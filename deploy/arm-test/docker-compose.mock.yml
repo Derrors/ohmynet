@@ -1,0 +1,19 @@
+services:
+  mock-mihomo:
+    build:
+      context: .
+      dockerfile: Dockerfile.mock
+    image: ohmynet-test-mock-mihomo:local
+    container_name: ohmynet-test-mock-mihomo
+    restart: unless-stopped
+    cpus: 0.5
+    mem_limit: 256m
+    # 严禁映射任何宿主机端口；仅在 ohmynet-test-net bridge 内供 ohmynet-test-app 访问
+    networks:
+      - ohmynet-test-net
+    command:
+      - "--listen=0.0.0.0:9090"
+      - "--active=${MOCK_ACTIVE:-2000}"
+      - "--churn=${MOCK_CHURN:-50}"
+      - "--tick=${MOCK_TICK:-1s}"
+      - "--secret=${MOCK_SECRET:-arm-stress-mock-secret}"
