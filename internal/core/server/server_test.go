@@ -1,0 +1,210 @@
+package server_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/fstest"
+
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/server"
+	"github.com/Derrors/ohmynet/internal/core/version"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/apis"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+func setupServerTestMux(t *testing.T) (core.App, http.Handler) {
+	t.Helper()
+	rootDir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+		DataRootDir:    rootDir,
+		UseExplicitEnv: true,
+	})
+	if err != nil {
+		t.Fatalf("load key: %v", err)
+	}
+	svcs, err := server.NewServices(app, mk, nil)
+	if err != nil {
+		t.Fatalf("new services: %v", err)
+	}
+	server.RegisterHooks(svcs)
+
+	pbRouter, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+	webFS := fstest.MapFS{
+		"index.html":    {Data: []byte("<!doctype html><div id=\"root\">ohmynet-spa</div>")},
+		"assets/app.js": {Data: []byte("console.log('ok');")},
+	}
+	se := &core.ServeEvent{App: app, Router: pbRouter}
+	server.RegisterRoutes(se, svcs, webFS)
+
+	mux, err := pbRouter.BuildMux()
+	if err != nil {
+		t.Fatalf("build mux: %v", err)
+	}
+	return app, mux
+}
+
+func TestHealthEndpointGuestAndSuperuser(t *testing.T) {
+	origVer, origCommit, origTime := version.Version, version.Commit, version.BuildTime
+	version.Version = "0.1.0-test"
+	version.Commit = "abc1234"
+	version.BuildTime = "2026-12-09T12:00:00Z"
+	t.Cleanup(func() {
+		version.Version = origVer
+		version.Commit = origCommit
+		version.BuildTime = origTime
+	})
+
+	app, mux := setupServerTestMux(t)
+
+	// 1. 未登录可访问 /api/health，保留 PocketBase 外壳并在 data 中含版本三字段。
+	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("guest /api/health status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	var guestResp struct {
+		Code    int            `json:"code"`
+		Message string         `json:"message"`
+		Data    map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &guestResp); err != nil {
+		t.Fatalf("unmarshal guest health: %v", err)
+	}
+	if guestResp.Code != 200 || guestResp.Message == "" {
+		t.Fatalf("expected PocketBase envelope {code, message, data}, got: %+v", guestResp)
+	}
+	if guestResp.Data["version"] != "0.1.0-test" || guestResp.Data["commit"] != "abc1234" || guestResp.Data["build_time"] != "2026-12-09T12:00:00Z" {
+		t.Fatalf("unexpected version fields in guest health data: %+v", guestResp.Data)
+	}
+	if _, exists := guestResp.Data["canBackup"]; exists {
+		t.Fatalf("guest response should not expose superuser-only canBackup field")
+	}
+
+	// 2. Superuser 请求 /api/health 时，PocketBase 原有字段（canBackup、realIP、possibleProxyHeader）与版本三字段均存在。
+	suCol, err := app.FindCollectionByNameOrId(core.CollectionNameSuperusers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	su := core.NewRecord(suCol)
+	su.SetEmail("super@example.com")
+	su.SetPassword("SuperPass123!")
+	if err := app.Save(su); err != nil {
+		t.Fatal(err)
+	}
+	suToken, err := su.NewAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	req.Header.Set("Authorization", "Bearer "+suToken)
+	req.Header.Set("X-Forwarded-For", "192.0.2.50")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("superuser /api/health status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	var suResp struct {
+		Code    int            `json:"code"`
+		Message string         `json:"message"`
+		Data    map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &suResp); err != nil {
+		t.Fatalf("unmarshal superuser health: %v", err)
+	}
+	for _, field := range []string{"canBackup", "realIP", "possibleProxyHeader", "version", "commit", "build_time"} {
+		if _, ok := suResp.Data[field]; !ok {
+			t.Fatalf("superuser /api/health data missing field %q: %+v", field, suResp.Data)
+		}
+	}
+	if suResp.Data["possibleProxyHeader"] != "X-Forwarded-For" {
+		t.Fatalf("expected possibleProxyHeader=X-Forwarded-For, got %v", suResp.Data["possibleProxyHeader"])
+	}
+}
+
+func TestSPAFallbackExcludesAPIAndAdminPaths(t *testing.T) {
+	_, mux := setupServerTestMux(t)
+
+	// 客户端路由回退到 index.html。
+	for _, p := range []string{"/", "/settings/secrets", "/traffic"} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ohmynet-spa") {
+			t.Fatalf("path %q expected SPA fallback 200, got %d: %s", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 静态资源直出。
+	req := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "console.log") {
+		t.Fatalf("static asset failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 未匹配的 /api/* 和 /_/* 不得回退到 index.html，必须返回 404。
+	for _, p := range []string{"/api/does-not-exist", "/api/v1/unknown", "/_/nonexistent-page"} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("path %q must return 404 (not SPA fallback), got %d: %s", p, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "ohmynet-spa") {
+			t.Fatalf("path %q leaked SPA index.html", p)
+		}
+	}
+}
+
+func TestCLIDefaultFlagsAndDataDirMapping(t *testing.T) {
+	customDir := filepath.Join(t.TempDir(), "custom-root")
+	rt := server.NewRuntime([]string{"serve", "--dir", customDir}, nil)
+
+	if rt.DataRootDir != customDir {
+		t.Fatalf("DataRootDir = %q, want %q", rt.DataRootDir, customDir)
+	}
+	wantPBDir := filepath.Join(customDir, "pb_data")
+	if rt.App.DataDir() != wantPBDir {
+		t.Fatalf("App.DataDir() = %q, want %q", rt.App.DataDir(), wantPBDir)
+	}
+
+	// 验证 serve --help 展示唯一 --dir 与默认 127.0.0.1:8787。
+	var out bytes.Buffer
+	rt.RootCmd.SetOut(&out)
+	rt.RootCmd.SetErr(&out)
+	if err := rt.Execute([]string{"serve", "--help"}); err != nil {
+		t.Fatalf("serve --help error: %v", err)
+	}
+	help := out.String()
+	if !strings.Contains(help, "127.0.0.1:8787") {
+		t.Fatalf("serve --help missing default 127.0.0.1:8787:\n%s", help)
+	}
+	if !strings.Contains(help, "<dir>/pb_data") {
+		t.Fatalf("serve --help missing data root dir layout description:\n%s", help)
+	}
+	if strings.Count(help, "--dir ") != 1 {
+		t.Fatalf("expected exactly one --dir flag in serve --help, got %d:\n%s", strings.Count(help, "--dir "), help)
+	}
+}
