@@ -1,0 +1,182 @@
+{
+  "app": {
+    "name": "ohmynet",
+    "subtitle": "家庭网络统一控制面",
+    "statusHealthy": "控制面运行正常",
+    "statusUnhealthy": "控制面连接异常",
+    "statusUnknown": "正在检查控制面状态",
+    "loading": "加载中...",
+    "logout": "退出登录",
+    "loggedOut": "已退出登录"
+  },
+  "nav": {
+    "overview": "概览",
+    "traffic": "流量",
+    "reachability": "可达性",
+    "proxy": "代理",
+    "devices": "设备",
+    "diagnostics": "诊断",
+    "settings": "设置"
+  },
+  "theme": {
+    "toggle": "切换主题",
+    "light": "浅色",
+    "dark": "深色",
+    "system": "跟随系统"
+  },
+  "language": {
+    "label": "语言",
+    "zh": "中文",
+    "en": "English"
+  },
+  "auth": {
+    "setupTitle": "初始化 ohmynet",
+    "setupDescription": "创建首个管理员账号以启用家庭网络控制面。初始化仅可执行一次。",
+    "setupToken": "初始化令牌（Setup Token）",
+    "setupTokenPlaceholder": "粘贴启动日志或 setup.token 文件中的令牌",
+    "setupTokenHint": "令牌在首次启动日志中打印，同时保存于数据目录的 <dir>/setup.token（容器内为 /app/data/setup.token）。",
+    "setupTokenRequired": "请输入初始化令牌",
+    "loginTitle": "登录 ohmynet",
+    "loginDescription": "使用管理员凭据访问家庭网络控制面",
+    "email": "邮箱地址",
+    "emailPlaceholder": "admin@example.com",
+    "name": "显示名称",
+    "namePlaceholder": "管理员",
+    "password": "密码",
+    "passwordPlaceholder": "至少 8 位字符",
+    "confirmPassword": "确认密码",
+    "confirmPasswordPlaceholder": "再次输入密码",
+    "setupSubmit": "创建管理员并进入",
+    "setupSubmitting": "正在初始化...",
+    "loginSubmit": "登录",
+    "loginSubmitting": "正在验证...",
+    "passwordMismatch": "两次输入的密码不一致",
+    "passwordTooShort": "密码长度至少需要 8 位",
+    "setupSuccess": "管理员账号已创建",
+    "loginSuccess": "登录成功",
+    "rateLimited": "登录失败次数过多，请稍后再试"
+  },
+  "overview": {
+    "title": "概览",
+    "description": "家庭网络控制面运行状态与版本信息",
+    "controlPlaneStatus": "控制面状态",
+    "healthy": "健康",
+    "unavailable": "异常",
+    "version": "版本号",
+    "commit": "提交哈希",
+    "buildTime": "构建时间",
+    "stageNoticeTitle": "M0 骨架阶段",
+    "stageNoticeBody": "当前版本已就绪鉴权、密钥库、审计日志、快照与 Reconciler 基础框架。环境画像、实时速率、告警等业务面板将在后续里程碑中接入。",
+    "pillars": {
+      "reachability": "可达性（M1 / M3）",
+      "reachabilityDesc": "DDNS、ACME 证书、frp 穿透、IPv6 直连与统一入口",
+      "traffic": "流量分析（M2）",
+      "trafficDesc": "实时连接观测、域名/IP/代理/规则/设备/地区多维统计",
+      "proxy": "代理编排（M4）",
+      "proxyDesc": "订阅管理、策略编译、按设备分发与 mihomo 控制台"
+    }
+  },
+  "placeholder": {
+    "badge": "开发中",
+    "plannedItems": "规划功能",
+    "traffic": {
+      "title": "流量分析",
+      "description": "将在 M2 阶段移植 neko-master 流量采集与多维分析页面。",
+      "items": ["实时连接与速率", "域名 / IP / 代理 / 规则统计", "设备维度与全球地区分布图"]
+    },
+    "reachability": {
+      "title": "可达性",
+      "description": "将在 M1 与 M3 阶段交付 DDNS、证书、穿透与统一入口联动。",
+      "items": ["Cloudflare / 阿里云 DDNS", "ACME DNS-01 自动签发与续签", "frp 穿透、IPv6 直连与 Exposure 一键编排"]
+    },
+    "proxy": {
+      "title": "代理管理",
+      "description": "将在 M4 阶段支持订阅编译、规则管理与 mihomo 实时控制台。",
+      "items": ["订阅源抓取与去重分组", "策略组、规则与 YAML 片段编译", "按设备订阅分发与实时控制台"]
+    },
+    "devices": {
+      "title": "设备管理",
+      "description": "将在 M5 阶段提供局域网设备发现、光猫只读信息与拓扑视图。",
+      "items": ["ARP/NDP、mDNS、SSDP 自动发现", "设备清单与 IP 到设备名映射", "光猫状态与家庭网络拓扑图"]
+    },
+    "diagnostics": {
+      "title": "网络诊断",
+      "description": "将在 M1 阶段提供家庭网络环境画像与连通性检测。",
+      "items": ["双重 NAT / CGNAT / 公网 IPv4 识别", "公网 IPv6 前缀追踪与入站端口探测", "mihomo TUN 组播劫持检测与排除建议"]
+    }
+  },
+  "settings": {
+    "title": "设置",
+    "description": "管理凭据密钥库、审计日志与界面外观",
+    "tabs": {
+      "secrets": "密钥库",
+      "audit": "审计日志",
+      "appearance": "外观",
+      "users": "用户（开发中）",
+      "integrations": "集成（开发中）"
+    },
+    "secrets": {
+      "title": "密钥库",
+      "description": "采用 AES-256-GCM 加密存储外部凭据。明文仅支持写入，永不通过 API 返回。",
+      "create": "新建密钥",
+      "edit": "编辑密钥",
+      "empty": "尚未创建任何密钥",
+      "name": "名称",
+      "namePlaceholder": "例如 cloudflare-dns-token",
+      "kind": "类型",
+      "kindPlaceholder": "cloudflare / aliyun / mihomo / generic",
+      "descriptionLabel": "说明",
+      "descriptionPlaceholder": "用途备注（可选）",
+      "value": "密钥值",
+      "valueCreatePlaceholder": "输入凭据明文（仅写不读）",
+      "valueEditPlaceholder": "留空表示不修改当前密文",
+      "keyVersion": "密钥版本",
+      "updatedAt": "更新时间",
+      "actions": "操作",
+      "cancel": "取消",
+      "save": "保存",
+      "saving": "保存中...",
+      "deleteTitle": "确认删除密钥",
+      "deleteDescription": "确定要永久删除密钥「{{name}}」吗？删除后依赖它的模块将无法解密该凭据。",
+      "deleteConfirm": "确认删除",
+      "createdToast": "密钥已加密保存",
+      "updatedToast": "密钥已更新",
+      "deletedToast": "密钥已删除",
+      "requiredCreate": "名称和密钥值为必填项",
+      "requiredName": "名称不能为空",
+      "keyMismatchTitle": "主密钥不匹配",
+      "keyMismatchBody": "当前加载的主密钥与数据库记录的指纹不一致。为防止产生无法恢复的混合密文，已暂停新建密钥、修改密钥值及内部解密；请恢复原始 master.key 或 OHMYNET_MASTER_KEY 后重启服务。",
+      "valueBlockedPlaceholder": "主密钥不匹配，暂不允许修改密文值"
+    },
+    "audit": {
+      "title": "审计日志",
+      "description": "记录登录、初始化、密钥读写与 Reconciler 执行。日志不可通过 API 修改或删除。",
+      "filterAction": "按动作过滤",
+      "allActions": "全部动作",
+      "filterActor": "按操作者过滤（用户 ID 或 system:模块）",
+      "fromDate": "开始时间",
+      "toDate": "结束时间",
+      "search": "筛选",
+      "reset": "重置",
+      "empty": "暂无符合条件的审计日志",
+      "time": "时间",
+      "actor": "操作者",
+      "action": "动作",
+      "target": "目标",
+      "result": "结果",
+      "ip": "来源 IP",
+      "detail": "详情",
+      "pageSummary": "第 {{page}} / {{totalPages}} 页（共 {{totalItems}} 条）",
+      "prev": "上一页",
+      "next": "下一页"
+    },
+    "appearance": {
+      "title": "外观与语言",
+      "description": "自定义控制面的色彩主题与界面显示语言",
+      "themeTitle": "主题模式",
+      "themeDesc": "支持浅色、深色以及跟随操作系统偏好自动切换",
+      "languageTitle": "界面语言",
+      "languageDesc": "切换控制面使用的显示语言"
+    }
+  }
+}
