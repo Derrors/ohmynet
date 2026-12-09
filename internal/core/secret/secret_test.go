@@ -19,6 +19,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/migrations"
 
+	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
@@ -426,10 +427,28 @@ func TestWrongMasterKeyDoesNotCrashOrCorruptCiphertext(t *testing.T) {
 		t.Fatalf("service startup with different master key should not fail: %v", err)
 	}
 
-	// 元数据列表仍正常可读。
+	// 元数据列表仍正常可读，KeyMismatch 标记为 true。
+	if !wrongSvc.KeyMismatch() {
+		t.Fatalf("expected wrongSvc.KeyMismatch() to be true")
+	}
 	items, err := wrongSvc.List(ctx)
 	if err != nil || len(items) != 1 {
 		t.Fatalf("list should succeed even with wrong master key: items=%+v err=%v", items, err)
+	}
+
+	// 主密钥不匹配时，拒绝创建新密钥或更新密文值（防止混合密钥），原密文不变。
+	if _, err := wrongSvc.Create(ctx, "u1", "192.0.2.1", secret.CreateInput{
+		Name:  "mixed-key-secret",
+		Value: "must-not-be-encrypted",
+	}); !errors.Is(err, secret.ErrMasterKeyMismatch) {
+		t.Fatalf("expected ErrMasterKeyMismatch on Create, got: %v", err)
+	}
+
+	newVal := "attempt-overwrite"
+	if _, err := wrongSvc.Update(ctx, "u1", "192.0.2.1", created.ID, secret.UpdateInput{
+		Value: &newVal,
+	}); !errors.Is(err, secret.ErrMasterKeyMismatch) {
+		t.Fatalf("expected ErrMasterKeyMismatch on Update value, got: %v", err)
 	}
 
 	// Resolve 应返回明确的解密错误，且绝不篡改或删除数据库中的原密文。
@@ -446,10 +465,76 @@ func TestWrongMasterKeyDoesNotCrashOrCorruptCiphertext(t *testing.T) {
 		t.Fatalf("ciphertext or nonce was modified on failed decrypt")
 	}
 
-	// 换回原主密钥后仍可正常解密。
+	// 换回原主密钥后仍可正常解密，且 KeyMismatch 为 false。
+	if secSvc.KeyMismatch() {
+		t.Fatalf("expected original service KeyMismatch=false")
+	}
 	val, err := secSvc.Resolve(secret.WithCaller(ctx, "ddns"), created.ID)
 	if err != nil || val != "top-secret-value" {
 		t.Fatalf("expected original key to still decrypt intact ciphertext: val=%q err=%v", val, err)
+	}
+}
+
+func TestMissingMasterKeyFailsWhenSecretsExistAndFingerprintPersisted(t *testing.T) {
+	rootDir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	// 首次空库加载主密钥 -> 自动生成并写入指纹到 _params。
+	mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{
+		DataRootDir:    rootDir,
+		UseExplicitEnv: true,
+	})
+	if err != nil {
+		t.Fatalf("initial LoadMasterKeyForApp: %v", err)
+	}
+	svc, err := secret.NewService(app, mk, nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if svc.KeyMismatch() {
+		t.Fatalf("expected KeyMismatch=false on first init")
+	}
+
+	// 验证 _params 中已首次持久化主密钥指纹。
+	var rawFP string
+	if err := app.DB().Select("value").From("_params").Where(dbx.HashExp{"id": "ohmynet_master_key_fingerprint"}).Row(&rawFP); err != nil {
+		t.Fatalf("expected fingerprint persisted in _params: %v", err)
+	}
+	wantFP := secret.MasterKeyFingerprint(mk.Bytes)
+	if !strings.Contains(rawFP, wantFP) {
+		t.Fatalf("stored fingerprint %s does not contain expected %s", rawFP, wantFP)
+	}
+
+	// 写入一条密钥。
+	if _, err := svc.Create(context.Background(), "admin", "192.0.2.1", secret.CreateInput{
+		Name:  "existing-secret",
+		Value: "super-sensitive",
+	}); err != nil {
+		t.Fatalf("create secret: %v", err)
+	}
+
+	// 模拟 master.key 丢失：secrets 集合非空时必须报错退出，绝不能悄悄生成新密钥。
+	keyPath := filepath.Join(rootDir, secret.DefaultMasterKeyFilename)
+	if err := os.Remove(keyPath); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = secret.LoadMasterKeyForApp(app, secret.KeyConfig{
+		DataRootDir:    rootDir,
+		UseExplicitEnv: true,
+	})
+	if !errors.Is(err, secret.ErrMissingMasterKey) {
+		t.Fatalf("expected ErrMissingMasterKey when secrets exist and key is missing, got: %v", err)
+	}
+	if _, statErr := os.Stat(keyPath); !os.IsNotExist(statErr) {
+		t.Fatalf("must NOT silently auto-generate master.key when secrets exist")
 	}
 }
 

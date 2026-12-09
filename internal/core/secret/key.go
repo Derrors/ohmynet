@@ -10,7 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
+
+// ErrMissingMasterKey 表示密钥库中已有加密记录，但找不到任何主密钥来源，拒绝自动生成新密钥。
+var ErrMissingMasterKey = errors.New("master key is missing while encrypted secrets already exist")
 
 const (
 	// MasterKeySize 为 AES-256 所需的 32 字节主密钥长度。
@@ -36,8 +43,30 @@ type KeyConfig struct {
 	EnvKeyFile string
 	// UseExplicitEnv 为 true 时直接使用 EnvKey/EnvKeyFile 字段，不读取进程环境变量。
 	UseExplicitEnv bool
+	// DisallowAutoGenerate 为 true 时（如 secrets 集合非空），找不到主密钥来源时直接报错而不自动生成新密钥。
+	DisallowAutoGenerate bool
 	// Logger 用于输出自动生成主密钥的告警日志（只输出路径，不输出密钥内容）。
 	Logger *slog.Logger
+}
+
+// HasStoredSecrets 返回 secrets 集合中是否已存在加密记录。
+func HasStoredSecrets(app core.App) (bool, error) {
+	var count int
+	if err := app.DB().Select("COUNT(*)").From(migrations.CollectionSecrets).Row(&count); err != nil {
+		return false, fmt.Errorf("count stored secrets: %w", err)
+	}
+	return count > 0, nil
+}
+
+// LoadMasterKeyForApp 结合数据库当前是否已有密钥记录加载主密钥。
+// 当 secrets 集合非空时，严禁自动生成新主密钥，防止静默进入混合密钥状态。
+func LoadMasterKeyForApp(app core.App, cfg KeyConfig) (*MasterKey, error) {
+	hasSecrets, err := HasStoredSecrets(app)
+	if err != nil {
+		return nil, err
+	}
+	cfg.DisallowAutoGenerate = hasSecrets
+	return LoadOrGenerateMasterKey(cfg)
 }
 
 // MasterKey 保存已验证的 32 字节主密钥及其来源说明（不含明文）。
@@ -114,6 +143,10 @@ func LoadOrGenerateMasterKey(cfg KeyConfig) (*MasterKey, error) {
 		}, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("stat master key file %q: %w", defaultPath, err)
+	}
+
+	if cfg.DisallowAutoGenerate {
+		return nil, fmt.Errorf("%w: restore %q or configure %s / %s before starting", ErrMissingMasterKey, defaultPath, EnvMasterKeyFile, EnvMasterKey)
 	}
 
 	raw, created, err := generateMasterKeyFile(defaultPath)

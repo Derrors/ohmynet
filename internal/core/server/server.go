@@ -207,7 +207,7 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				return fmt.Errorf("run migrations: %w", err)
 			}
 
-			masterKey, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+			masterKey, err := secret.LoadMasterKeyForApp(rt.App, secret.KeyConfig{
 				DataRootDir: rt.DataRootDir,
 				Logger:      rt.Logger,
 			})
@@ -302,7 +302,7 @@ func RegisterHooks(svcs *Services) {
 
 // RegisterRoutes 注册健康检查增强、核心业务路由与嵌入式 SPA 静态资源。
 func RegisterRoutes(se *core.ServeEvent, svcs *Services, webFS fs.FS) {
-	se.Router.Bind(healthEnrichMiddleware())
+	se.Router.Bind(healthEnrichMiddleware(svcs.Secret.KeyMismatch))
 
 	svcs.Auth.RegisterRoutes(se)
 	svcs.Secret.RegisterRoutes(se)

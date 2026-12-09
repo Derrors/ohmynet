@@ -2,9 +2,12 @@ package secret
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -15,6 +18,8 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
+const masterKeyFingerprintParamID = "ohmynet_master_key_fingerprint"
+
 var (
 	// ErrNotFound 表示密钥记录不存在。
 	ErrNotFound = errors.New("secret not found")
@@ -22,7 +27,14 @@ var (
 	ErrAlreadyExists = errors.New("secret name already exists")
 	// ErrInvalidInput 表示创建或更新参数非法。
 	ErrInvalidInput = errors.New("invalid secret input")
+	// ErrMasterKeyMismatch 表示当前主密钥与持久化指纹不匹配，禁止写入新密文以避免混合密钥。
+	ErrMasterKeyMismatch = errors.New("master key mismatch: restore the original master key before creating or updating secret values")
 )
+
+type storedKeyFingerprint struct {
+	Fingerprint string `json:"fingerprint"`
+	KeyVersion  int    `json:"key_version"`
+}
 
 type callerContextKey struct{}
 
@@ -76,21 +88,113 @@ type Resolver interface {
 
 // Service 管理加密密钥的持久化、元数据查询与内部解密。
 type Service struct {
-	app   core.App
-	key   *MasterKey
-	audit audit.Recorder
+	app         core.App
+	key         *MasterKey
+	audit       audit.Recorder
+	keyMismatch bool
 }
 
-// NewService 创建密钥库服务实例。
+// NewService 创建密钥库服务实例，并校验或初始化主密钥指纹。
+// 若当前主密钥与持久化指纹不一致，启动不崩溃，而是进入 keyMismatch 状态：
+// 禁止创建新密钥或更新密文，避免密钥库进入不可恢复的混合密钥状态。
 func NewService(app core.App, key *MasterKey, recorder audit.Recorder) (*Service, error) {
 	if key == nil || len(key.Bytes) != MasterKeySize {
 		return nil, errors.New("valid 32-byte master key is required")
 	}
-	return &Service{
+
+	svc := &Service{
 		app:   app,
 		key:   key,
 		audit: recorder,
-	}, nil
+	}
+
+	mismatch, err := svc.verifyOrInitFingerprint()
+	if err != nil {
+		return nil, fmt.Errorf("verify master key fingerprint: %w", err)
+	}
+	svc.keyMismatch = mismatch
+	if mismatch {
+		slog.Error("master key fingerprint mismatch; secret creation, value updates, and decryption are blocked until the original master key is restored",
+			"source", key.Source,
+		)
+	}
+
+	return svc, nil
+}
+
+// KeyMismatch 返回当前加载的主密钥是否与数据库持久化的主密钥指纹不一致。
+func (s *Service) KeyMismatch() bool {
+	return s.keyMismatch
+}
+
+func (s *Service) verifyOrInitFingerprint() (bool, error) {
+	currentFP := MasterKeyFingerprint(s.key.Bytes)
+
+	var rawValue string
+	err := s.app.DB().
+		Select("value").
+		From("_params").
+		Where(dbx.HashExp{"id": masterKeyFingerprintParamID}).
+		Row(&rawValue)
+
+	if err == nil {
+		var stored storedKeyFingerprint
+		if unmarshalErr := json.Unmarshal([]byte(rawValue), &stored); unmarshalErr != nil {
+			return false, fmt.Errorf("decode stored master key fingerprint: %w", unmarshalErr)
+		}
+		if stored.Fingerprint == "" {
+			return false, errors.New("stored master key fingerprint is empty")
+		}
+		if subtle.ConstantTimeCompare([]byte(stored.Fingerprint), []byte(currentFP)) != 1 {
+			return true, nil
+		}
+		return false, nil
+	}
+
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("query stored master key fingerprint: %w", err)
+	}
+
+	// 尚未持久化指纹：若已有存量密钥（例如升级前的旧库），先尝试解密一条验证主密钥一致性，
+	// 防止用错误主密钥覆盖写入指纹；若为空库则直接首次写入指纹。
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSecrets)
+	if err != nil {
+		return false, fmt.Errorf("find secrets collection: %w", err)
+	}
+	var existing []*core.Record
+	if err := s.app.RecordQuery(col).Limit(1).All(&existing); err != nil {
+		return false, fmt.Errorf("check existing secrets: %w", err)
+	}
+	if len(existing) > 0 {
+		rec := existing[0]
+		if _, decErr := decryptValue(s.key.Bytes, rec.Id, rec.GetString("ciphertext"), rec.GetString("nonce")); decErr != nil {
+			return true, nil
+		}
+	}
+
+	payload, err := json.Marshal(storedKeyFingerprint{
+		Fingerprint: currentFP,
+		KeyVersion:  s.key.Version,
+	})
+	if err != nil {
+		return false, fmt.Errorf("encode master key fingerprint: %w", err)
+	}
+
+	nowStr := time.Now().UTC().Format("2006-01-02 15:04:05.000Z")
+	_, err = s.app.DB().NewQuery(`
+		INSERT INTO {{_params}} ([[id]], [[value]], [[created]], [[updated]])
+		VALUES ({:id}, {:value}, {:created}, {:updated})
+	`).Bind(dbx.Params{
+		"id":      masterKeyFingerprintParamID,
+		"value":   string(payload),
+		"created": nowStr,
+		"updated": nowStr,
+	}).Execute()
+	if err != nil {
+		return false, fmt.Errorf("persist master key fingerprint: %w", err)
+	}
+
+	return false, nil
 }
 
 // List 返回所有密钥的元数据列表（按创建时间倒序），永不含明文或密文。
@@ -122,8 +226,11 @@ func (s *Service) Get(_ context.Context, id string) (*Metadata, error) {
 	return &meta, nil
 }
 
-// Create 加密并保存一条新密钥。
+// Create 加密并保存一条新密钥。主密钥不匹配时拒绝写入。
 func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) (*Metadata, error) {
+	if s.keyMismatch {
+		return nil, ErrMasterKeyMismatch
+	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		return nil, fmt.Errorf("%w: name is required", ErrInvalidInput)
@@ -214,6 +321,9 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		rec.Set("description", strings.TrimSpace(*in.Description))
 	}
 	if in.Value != nil && *in.Value != "" {
+		if s.keyMismatch {
+			return nil, ErrMasterKeyMismatch
+		}
 		enc, err := encryptValue(s.key.Bytes, s.key.Version, rec.Id, *in.Value)
 		if err != nil {
 			return nil, fmt.Errorf("encrypt secret: %w", err)

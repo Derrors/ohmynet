@@ -16,8 +16,9 @@ const healthEnrichMiddlewareID = "ohmynetHealthEnrich"
 
 // healthEnrichMiddleware 包装 PocketBase 内置 GET /api/health 响应，
 // 在保持 {code, message, data} 结构及 superuser 原有字段（canBackup、realIP、possibleProxyHeader）不变的前提下，
-// 向 data 增量注入 version、commit、build_time，同时避免重复注册路由引发 panic。
-func healthEnrichMiddleware() *hook.Handler[*core.RequestEvent] {
+// 向 data 增量注入 version、commit、build_time 以及主密钥不匹配标记 secrets_key_mismatch，
+// 同时避免重复注册路由引发 panic。
+func healthEnrichMiddleware(keyMismatch func() bool) *hook.Handler[*core.RequestEvent] {
 	return &hook.Handler[*core.RequestEvent]{
 		Id:       healthEnrichMiddlewareID,
 		Priority: apis.DefaultLoadAuthTokenMiddlewarePriority + 1,
@@ -62,6 +63,9 @@ func healthEnrichMiddleware() *hook.Handler[*core.RequestEvent] {
 			dataMap["version"] = info.Version
 			dataMap["commit"] = info.Commit
 			dataMap["build_time"] = info.BuildTime
+			if keyMismatch != nil && keyMismatch() {
+				dataMap["secrets_key_mismatch"] = true
+			}
 			payload["data"] = dataMap
 
 			out, marshalErr := json.Marshal(payload)

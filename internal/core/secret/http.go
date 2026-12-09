@@ -95,6 +95,11 @@ func mapServiceError(e *core.RequestEvent, err error) error {
 			"code":    http.StatusConflict,
 			"message": "secret name already exists",
 		})
+	case errors.Is(err, ErrMasterKeyMismatch):
+		return e.JSON(http.StatusConflict, map[string]any{
+			"code":    http.StatusConflict,
+			"message": ErrMasterKeyMismatch.Error(),
+		})
 	case errors.Is(err, ErrInvalidInput):
 		return e.BadRequestError(err.Error(), nil)
 	default:

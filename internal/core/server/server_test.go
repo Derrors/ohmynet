@@ -2,6 +2,8 @@ package server_test
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -140,6 +142,74 @@ func TestHealthEndpointGuestAndSuperuser(t *testing.T) {
 	}
 	if suResp.Data["possibleProxyHeader"] != "X-Forwarded-For" {
 		t.Fatalf("expected possibleProxyHeader=X-Forwarded-For, got %v", suResp.Data["possibleProxyHeader"])
+	}
+}
+
+func TestHealthReportsMasterKeyMismatch(t *testing.T) {
+	rootDir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	// 首次初始化写入第一把主密钥指纹。
+	mk1, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{
+		DataRootDir:    rootDir,
+		UseExplicitEnv: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.NewServices(app, mk1, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 换用另一把主密钥启动服务：不崩溃，且 /api/health 返回 secrets_key_mismatch: true。
+	raw2 := make([]byte, 32)
+	_, _ = rand.Read(raw2)
+	mk2, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+		EnvKey:         base64.StdEncoding.EncodeToString(raw2),
+		UseExplicitEnv: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcs2, err := server.NewServices(app, mk2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !svcs2.Secret.KeyMismatch() {
+		t.Fatalf("expected KeyMismatch=true")
+	}
+
+	pbRouter, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.RegisterRoutes(&core.ServeEvent{App: app, Router: pbRouter}, svcs2, nil)
+	mux, err := pbRouter.BuildMux()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Data["secrets_key_mismatch"] != true {
+		t.Fatalf("expected secrets_key_mismatch=true in /api/health data, got %+v", resp.Data)
 	}
 }
 

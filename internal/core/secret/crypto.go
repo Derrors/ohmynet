@@ -3,11 +3,28 @@ package secret
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 )
+
+const (
+	masterKeyCheckMessage = "ohmynet-master-key-check"
+	fingerprintBytes      = 16
+)
+
+// MasterKeyFingerprint 计算主密钥的单向校验指纹（HMAC-SHA256 前 16 字节的 32 位十六进制字符串）。
+// 用于检测启动时主密钥是否与历史加密密钥一致，且不暴露主密钥材料。
+func MasterKeyFingerprint(key []byte) string {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(masterKeyCheckMessage))
+	sum := mac.Sum(nil)
+	return hex.EncodeToString(sum[:fingerprintBytes])
+}
 
 var (
 	// ErrDecryptFailed 表示无法用当前主密钥解密密文（主密钥不匹配或密文/AAD 被篡改）。
