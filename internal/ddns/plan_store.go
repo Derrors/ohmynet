@@ -12,20 +12,22 @@ import (
 
 // PendingPlan 保存在内存中的待确认预览计划（默认有效期 10 分钟、单次执行、绑定创建用户）。
 type PendingPlan struct {
-	ID                string
-	CreatedBy         string
-	CreatedAt         time.Time
-	ExpiresAt         time.Time
-	Used              bool
-	Action            string // create | update | sync | delete
-	RecordID          string
-	Draft             RecordDraft
-	DeleteRemote      bool
-	DesiredIP         string
-	OverwriteExisting bool
-	ExpectedRemote    *provider.Record
-	Plan              *reconcile.Plan
-	LockKeys          []string
+	ID                       string
+	CreatedBy                string
+	CreatedAt                time.Time
+	ExpiresAt                time.Time
+	Used                     bool
+	Action                   string // create | update | sync | delete
+	RecordID                 string
+	Draft                    RecordDraft
+	DeleteRemote             bool
+	DesiredIP                string
+	OverwriteExisting        bool
+	ExpectedRemote           *provider.Record
+	ExpectedLocalUpdated     string
+	ExpectedLocalFingerprint string
+	Plan                     *reconcile.Plan
+	LockKeys                 []string
 }
 
 type planStore struct {

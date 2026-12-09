@@ -289,6 +289,12 @@ func writeDDNSError(e *core.RequestEvent, err error) error {
 			"reason":  "plan_already_used",
 			"message": err.Error(),
 		})
+	case errors.Is(err, ErrPlanLocalDrifted):
+		return e.JSON(http.StatusConflict, map[string]any{
+			"code":    http.StatusConflict,
+			"reason":  "local_drifted",
+			"message": err.Error(),
+		})
 	case errors.Is(err, ErrPlanDrifted):
 		return e.JSON(http.StatusConflict, map[string]any{
 			"code":    http.StatusConflict,

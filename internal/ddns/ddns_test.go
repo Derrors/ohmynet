@@ -634,3 +634,231 @@ func TestDDNSConcurrentSyncMutexAndFakeHiddenByDefault(t *testing.T) {
 		t.Fatalf("expected single consistent remote record after concurrent syncs, got %+v", snap)
 	}
 }
+
+// TestSyncSingleRecordRelocksOnRenameAndRechecksEnabled 验证 M1：
+// 1. 定时同步列出记录后、加锁之前若记录被改名，必须释放旧键锁并用新键重试，写入远端时严格持有新键的锁；
+// 2. 加锁后重新检查 enabled 与 next_retry_at，刚停用或刚进入退避冷却的记录不得再被同步。
+func TestSyncSingleRecordRelocksOnRenameAndRechecksEnabled(t *testing.T) {
+	env := setupDDNSTestEnv(t, true, "")
+	ctx := context.Background()
+
+	prov, err := env.ddnsSvc.CreateProvider(ctx, env.adminID, "", ddns.ProviderInput{Name: "p1", Type: "fake"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := env.ddnsSvc.CreateIPSource(ctx, env.adminID, "", ddns.IPSourceInput{
+		Name:   "v6",
+		Kind:   ipsource.KindInterface,
+		Family: 6,
+		Params: json.RawMessage(`{"interface":"eth0"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prev, err := env.ddnsSvc.PreviewCreatePlan(ctx, env.adminID, ddns.RecordDraft{
+		Provider: prov.ID,
+		Zone:     "example.com",
+		Name:     "old",
+		Type:     "AAAA",
+		Source:   src.ID,
+		TTL:      300,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := env.ddnsSvc.ApplyPlan(ctx, env.adminID, "", prev.PlanID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recID := created.Record.ID
+
+	// 场景 1：在定时同步首次加锁前把记录改名为 renamed.example.com，同时接口 IP 发生变化。
+	env.sys.SetAddrs([]netx.IPAddrInfo{
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:8::88"), PrefixLen: 64, Scope: netx.ScopeGlobal, ValidLft: 7200},
+	})
+
+	var (
+		renamedOnce   bool
+		attemptedKeys []string
+		lockedName    string
+		newKeyHeld    bool
+		oldKeyHeld    bool
+	)
+	env.ddnsSvc.SetSyncLockHooks(
+		func(id, key string) {
+			attemptedKeys = append(attemptedKeys, key)
+			if !renamedOnce {
+				renamedOnce = true
+				rec, findErr := env.app.FindRecordById("dns_records", id)
+				if findErr != nil {
+					t.Errorf("find record for rename: %v", findErr)
+					return
+				}
+				rec.Set("name", "renamed.example.com")
+				rec.Set("remote_id", "")
+				if saveErr := env.app.Save(rec); saveErr != nil {
+					t.Errorf("save renamed record: %v", saveErr)
+				}
+			}
+		},
+		func(heldKey, recName string) {
+			lockedName = recName
+			newKeyHeld = env.ddnsSvc.IsLockKeyHeldForTest(prov.ID, "example.com", "renamed.example.com", "AAAA")
+			oldKeyHeld = env.ddnsSvc.IsLockKeyHeldForTest(prov.ID, "example.com", "old.example.com", "AAAA")
+			if !strings.Contains(heldKey, "renamed.example.com") {
+				t.Errorf("expected held lock key for renamed.example.com, got %q", heldKey)
+			}
+		},
+	)
+
+	if err := env.ddnsSvc.RunScheduledSync(ctx); err != nil {
+		t.Fatalf("RunScheduledSync failed: %v", err)
+	}
+	env.ddnsSvc.SetSyncLockHooks(nil, nil)
+
+	if len(attemptedKeys) != 2 {
+		t.Fatalf("expected 2 lock attempts (old key -> relock new key), got %v", attemptedKeys)
+	}
+	if lockedName != "renamed.example.com" || !newKeyHeld || oldKeyHeld {
+		t.Fatalf("expected sync to hold only new key lock for renamed.example.com; got name=%q newHeld=%v oldHeld=%v",
+			lockedName, newKeyHeld, oldKeyHeld)
+	}
+
+	var foundRenamed bool
+	for _, r := range env.ddnsSvc.Registry().FakeStore().Snapshot(prov.ID) {
+		if r.Name == "renamed.example.com" && r.Value == "2001:db8:8::88" {
+			foundRenamed = true
+		}
+	}
+	if !foundRenamed {
+		t.Fatalf("expected renamed.example.com to be synced to 2001:db8:8::88, got %+v",
+			env.ddnsSvc.Registry().FakeStore().Snapshot(prov.ID))
+	}
+
+	// 场景 2：在定时同步加锁前用户停用该记录，即使 IP 再次变化也不得再同步远端。
+	env.sys.SetAddrs([]netx.IPAddrInfo{
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:9::99"), PrefixLen: 64, Scope: netx.ScopeGlobal, ValidLft: 7200},
+	})
+	env.ddnsSvc.SetSyncLockHooks(func(id, _ string) {
+		if _, err := env.ddnsSvc.SetRecordEnabled(ctx, env.adminID, "", id, false); err != nil {
+			t.Errorf("disable record before lock: %v", err)
+		}
+	}, nil)
+	if err := env.ddnsSvc.RunScheduledSync(ctx); err != nil {
+		t.Fatalf("RunScheduledSync after disable failed: %v", err)
+	}
+	env.ddnsSvc.SetSyncLockHooks(nil, nil)
+
+	for _, r := range env.ddnsSvc.Registry().FakeStore().Snapshot(prov.ID) {
+		if r.Name == "renamed.example.com" && r.Value == "2001:db8:9::99" {
+			t.Fatalf("disabled record must NOT be synced to remote")
+		}
+	}
+
+	// 场景 3：重新启用后，在加锁前被写入未来退避时间 next_retry_at，定时同步同样应跳过。
+	if _, err := env.ddnsSvc.SetRecordEnabled(ctx, env.adminID, "", recID, true); err != nil {
+		t.Fatal(err)
+	}
+	env.ddnsSvc.SetSyncLockHooks(func(id, _ string) {
+		rec, findErr := env.app.FindRecordById("dns_records", id)
+		if findErr == nil {
+			rec.Set("next_retry_at", env.now.UTC().Add(5*time.Minute).Format(time.RFC3339))
+			_ = env.app.Save(rec)
+		}
+	}, nil)
+	if err := env.ddnsSvc.RunScheduledSync(ctx); err != nil {
+		t.Fatalf("RunScheduledSync with concurrent backoff failed: %v", err)
+	}
+	env.ddnsSvc.SetSyncLockHooks(nil, nil)
+
+	for _, r := range env.ddnsSvc.Registry().FakeStore().Snapshot(prov.ID) {
+		if r.Name == "renamed.example.com" && r.Value == "2001:db8:9::99" {
+			t.Fatalf("record in backoff window must NOT be synced to remote")
+		}
+	}
+}
+
+// TestApplyPlanDetectsLocalConfigDrift 验证 S1：同一记录存在两份并发更新预览时，
+// 先执行第一份（哪怕仅变更本地字段而不改远端），第二份执行时必须返回 409 Conflict 且不覆盖前一次修改。
+func TestApplyPlanDetectsLocalConfigDrift(t *testing.T) {
+	env := setupDDNSTestEnv(t, true, "")
+	ctx := context.Background()
+
+	prov, _ := env.ddnsSvc.CreateProvider(ctx, env.adminID, "", ddns.ProviderInput{Name: "p1", Type: "fake"})
+	src, _ := env.ddnsSvc.CreateIPSource(ctx, env.adminID, "", ddns.IPSourceInput{
+		Name:   "v6",
+		Kind:   ipsource.KindInterface,
+		Family: 6,
+		Params: json.RawMessage(`{"interface":"eth0"}`),
+	})
+
+	createPrev, err := env.ddnsSvc.PreviewCreatePlan(ctx, env.adminID, ddns.RecordDraft{
+		Provider: prov.ID,
+		Zone:     "example.com",
+		Name:     "drift",
+		Type:     "AAAA",
+		Source:   src.ID,
+		TTL:      300,
+		VerifyNS: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := env.ddnsSvc.ApplyPlan(ctx, env.adminID, "", createPrev.PlanID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recID := created.Record.ID
+
+	// 并发生成两份 update 预览：planA 仅打开 verify_ns（远端无变化），planB 修改 TTL 为 600 且 verify_ns=false。
+	planA, err := env.ddnsSvc.PreviewRecordPlan(ctx, env.adminID, recID, ddns.RecordPlanRequest{
+		Action: ddns.PlanActionUpdate,
+		Draft: &ddns.RecordDraft{
+			Provider: prov.ID,
+			Zone:     "example.com",
+			Name:     "drift",
+			Type:     "AAAA",
+			Source:   src.ID,
+			TTL:      300,
+			VerifyNS: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planB, err := env.ddnsSvc.PreviewRecordPlan(ctx, env.adminID, recID, ddns.RecordPlanRequest{
+		Action: ddns.PlanActionUpdate,
+		Draft: &ddns.RecordDraft{
+			Provider: prov.ID,
+			Zone:     "example.com",
+			Name:     "drift",
+			Type:     "AAAA",
+			Source:   src.ID,
+			TTL:      600,
+			VerifyNS: false,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 先执行 planA -> 成功
+	if _, err := env.ddnsSvc.ApplyPlan(ctx, env.adminID, "", planA.PlanID); err != nil {
+		t.Fatalf("apply planA failed: %v", err)
+	}
+
+	// 再通过 HTTP 执行 planB -> 必须返回 409 Conflict (local_drifted)，不能覆盖 planA 的 verify_ns=true！
+	w := env.do(http.MethodPost, "/api/ddns/plans/"+planB.PlanID+"/apply", env.adminTok, "")
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "local_drifted") {
+		t.Fatalf("expected 409 local_drifted when applying stale planB, got %d %s", w.Code, w.Body.String())
+	}
+
+	recAfter, err := env.ddnsSvc.GetRecord(recID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !recAfter.VerifyNS || recAfter.TTL != 300 {
+		t.Fatalf("expected planA changes preserved (verify_ns=true, ttl=300), got %+v", recAfter)
+	}
+}

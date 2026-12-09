@@ -23,6 +23,8 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
+const maxSyncRelockAttempts = 5
+
 // SecretStore 定义 ddns 依赖的最小密钥库接口，严格遵守模块边界（不直接查 secrets 表）。
 type SecretStore interface {
 	Get(ctx context.Context, id string) (*secret.Metadata, error)
@@ -70,6 +72,9 @@ type Service struct {
 
 	// localPersistHook 仅供单元测试注入「远端成功但本地落库失败」场景。
 	localPersistHook func(action string) error
+	// beforeSyncLockHook 与 onSyncLockedHook 仅供单元测试验证加锁重检与持锁键一致性。
+	beforeSyncLockHook func(recordID, lockKey string)
+	onSyncLockedHook   func(heldKey, recordName string)
 
 	schedMu     sync.Mutex
 	schedCancel context.CancelFunc
@@ -127,6 +132,28 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 // SetLocalPersistHook 仅供测试模拟本地落库异常。
 func (s *Service) SetLocalPersistHook(fn func(action string) error) {
 	s.localPersistHook = fn
+}
+
+// SetSyncLockHooks 仅供测试在同步加锁前/持稳正确锁后插入回调。
+func (s *Service) SetSyncLockHooks(beforeLock func(recordID, lockKey string), onLocked func(heldKey, recordName string)) {
+	s.beforeSyncLockHook = beforeLock
+	s.onSyncLockedHook = onLocked
+}
+
+// IsLockKeyHeldForTest 仅供测试非阻塞探测指定 (provider, zone, name, type) 的记录锁是否正被持有。
+func (s *Service) IsLockKeyHeldForTest(providerID, zone, name, recType string) bool {
+	key := recordLockKey(providerID, zone, name, recType)
+	s.locksMu.Lock()
+	m, ok := s.recordLocks[key]
+	s.locksMu.Unlock()
+	if !ok {
+		return false
+	}
+	if m.TryLock() {
+		m.Unlock()
+		return false
+	}
+	return true
 }
 
 // FakeProviderEnabled 返回当前环境是否启用了 dev/test 专用 fake 服务商。
@@ -654,14 +681,16 @@ func (s *Service) PreviewRecordPlan(ctx context.Context, actor, recordID string,
 			return nil, err
 		}
 		pending := s.plans.Put(&PendingPlan{
-			ID:             plan.ID,
-			CreatedBy:      actor,
-			Action:         PlanActionDelete,
-			RecordID:       rec.Id,
-			DeleteRemote:   req.DeleteRemote,
-			ExpectedRemote: existing,
-			Plan:           plan,
-			LockKeys:       []string{oldKey},
+			ID:                       plan.ID,
+			CreatedBy:                actor,
+			Action:                   PlanActionDelete,
+			RecordID:                 rec.Id,
+			DeleteRemote:             req.DeleteRemote,
+			ExpectedRemote:           existing,
+			ExpectedLocalUpdated:     rec.GetString("updated"),
+			ExpectedLocalFingerprint: recordLocalFingerprint(rec),
+			Plan:                     plan,
+			LockKeys:                 []string{oldKey},
 		})
 		return pendingToPreview(pending), nil
 	}
@@ -736,16 +765,18 @@ func (s *Service) PreviewRecordPlan(ctx context.Context, actor, recordID string,
 	lockKeys := uniqueSortedStrings(oldKey, newKey)
 
 	pending := s.plans.Put(&PendingPlan{
-		ID:                plan.ID,
-		CreatedBy:         actor,
-		Action:            action,
-		RecordID:          rec.Id,
-		Draft:             normDraft,
-		DesiredIP:         desiredIP.String(),
-		OverwriteExisting: existing != nil && (knownRemoteID == "" || existing.ID != knownRemoteID),
-		ExpectedRemote:    existing,
-		Plan:              plan,
-		LockKeys:          lockKeys,
+		ID:                       plan.ID,
+		CreatedBy:                actor,
+		Action:                   action,
+		RecordID:                 rec.Id,
+		Draft:                    normDraft,
+		DesiredIP:                desiredIP.String(),
+		OverwriteExisting:        existing != nil && (knownRemoteID == "" || existing.ID != knownRemoteID),
+		ExpectedRemote:           existing,
+		ExpectedLocalUpdated:     rec.GetString("updated"),
+		ExpectedLocalFingerprint: recordLocalFingerprint(rec),
+		Plan:                     plan,
+		LockKeys:                 lockKeys,
 	})
 	return pendingToPreview(pending), nil
 }
@@ -753,7 +784,7 @@ func (s *Service) PreviewRecordPlan(ctx context.Context, actor, recordID string,
 // ApplyPlan 执行预览过的内存 Plan：
 //   - 严格校验创建者（换用户返回 403）、10 分钟有效期、单次执行；
 //   - 与定时同步共用记录互斥锁；
-//   - 执行前重新 List 远端做漂移检测（发现漂移返回 409）；
+//   - 执行前校验本地记录配置（S1）并重新 List 远端做漂移检测（发现漂移返回 409）；
 //   - 经由 Reconciler 执行远端变更，随后落库本地配置；若远端成功而本地落库失败，明确写入审计与 ManualActions。
 func (s *Service) ApplyPlan(ctx context.Context, actor, ip, planID string) (*ApplyResponse, error) {
 	inspected, err := s.plans.InspectForApply(planID, actor)
@@ -764,19 +795,31 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, planID string) (*App
 	unlock := s.lockKeys(inspected.LockKeys)
 	defer unlock()
 
+	// 持锁后先校验本地记录是否在预览后发生变更或被删除（S1：防止并发预览互相覆盖）。
+	var currentLocalRec *core.Record
+	if inspected.RecordID != "" {
+		rec, findErr := s.app.FindRecordById(migrations.CollectionDNSRecords, inspected.RecordID)
+		if findErr != nil {
+			return nil, ErrPlanLocalDrifted
+		}
+		if rec.GetString("updated") != inspected.ExpectedLocalUpdated ||
+			recordLocalFingerprint(rec) != inspected.ExpectedLocalFingerprint {
+			return nil, ErrPlanLocalDrifted
+		}
+		currentLocalRec = rec
+	}
+
 	// 在持有记录锁后再次做远端漂移检查（除非是本地不删远端的删除操作）。
 	if inspected.Action != PlanActionDelete || inspected.DeleteRemote {
 		targetProvider := inspected.Draft.Provider
 		targetZone := inspected.Draft.Zone
 		targetName := inspected.Draft.Name
 		targetType := inspected.Draft.Type
-		if inspected.Action == PlanActionDelete {
-			if rec, findErr := s.app.FindRecordById(migrations.CollectionDNSRecords, inspected.RecordID); findErr == nil {
-				targetProvider = rec.GetString("provider")
-				targetZone = rec.GetString("zone")
-				targetName = rec.GetString("name")
-				targetType = rec.GetString("type")
-			}
+		if inspected.Action == PlanActionDelete && currentLocalRec != nil {
+			targetProvider = currentLocalRec.GetString("provider")
+			targetZone = currentLocalRec.GetString("zone")
+			targetName = currentLocalRec.GetString("name")
+			targetType = currentLocalRec.GetString("type")
 		}
 		p, err := s.buildProvider(ctx, targetProvider)
 		if err != nil {
@@ -925,15 +968,58 @@ func (s *Service) RunScheduledSync(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) syncSingleRecord(ctx context.Context, rec *core.Record, actor, ip string, forceCheckRemote bool) (*SyncResponse, error) {
-	lockKey := recordLockKey(rec.GetString("provider"), rec.GetString("zone"), rec.GetString("name"), rec.GetString("type"))
-	unlock := s.lockKeys([]string{lockKey})
+func (s *Service) syncSingleRecord(ctx context.Context, initialRec *core.Record, actor, ip string, forceCheckRemote bool) (*SyncResponse, error) {
+	// 加锁后必须重新加载记录并核对锁键：若记录在加锁前被改名/改区/改类型/换服务商，
+	// 释放旧锁并以最新键重试，确保写入远端时严格持有最新键的互斥锁（M1）。
+	cur := initialRec
+	var (
+		unlock  func()
+		heldKey string
+	)
+	for attempt := 0; attempt < maxSyncRelockAttempts; attempt++ {
+		lockKey := recordLockKey(cur.GetString("provider"), cur.GetString("zone"), cur.GetString("name"), cur.GetString("type"))
+		if s.beforeSyncLockHook != nil {
+			s.beforeSyncLockHook(cur.Id, lockKey)
+		}
+		u := s.lockKeys([]string{lockKey})
+
+		fresh, err := s.app.FindRecordById(migrations.CollectionDNSRecords, cur.Id)
+		if err != nil {
+			u()
+			return nil, ErrNotFound
+		}
+		freshKey := recordLockKey(fresh.GetString("provider"), fresh.GetString("zone"), fresh.GetString("name"), fresh.GetString("type"))
+		if freshKey == lockKey {
+			cur = fresh
+			heldKey = lockKey
+			unlock = u
+			break
+		}
+		u()
+		cur = fresh
+	}
+	if unlock == nil {
+		return nil, fmt.Errorf("%w: record lock key kept changing during sync", ErrConflict)
+	}
 	defer unlock()
 
-	// 重新加载最新记录状态，避免读到陈旧副本。
-	rec, err := s.app.FindRecordById(migrations.CollectionDNSRecords, rec.Id)
-	if err != nil {
-		return nil, ErrNotFound
+	rec := cur
+	if s.onSyncLockedHook != nil {
+		s.onSyncLockedHook(heldKey, rec.GetString("name"))
+	}
+
+	// 定时同步在持稳锁后重新检查 enabled 与退避时间 next_retry_at，避免刚停用或刚进入退避的记录仍被同步。
+	if !forceCheckRemote {
+		if !rec.GetBool("enabled") {
+			dto := s.enrichRecordDTO(rec)
+			return &SyncResponse{Changed: false, Record: &dto}, nil
+		}
+		if nextStr := strings.TrimSpace(rec.GetString("next_retry_at")); nextStr != "" {
+			if nextTime, err := time.Parse(time.RFC3339, nextStr); err == nil && s.now().UTC().Before(nextTime) {
+				dto := s.enrichRecordDTO(rec)
+				return &SyncResponse{Changed: false, Record: &dto}, nil
+			}
+		}
 	}
 
 	provRec, err := s.app.FindRecordById(migrations.CollectionDNSProviders, rec.GetString("provider"))
@@ -1552,6 +1638,21 @@ func (s *Service) takeAppliedRemoteID(providerID, zone, name, recType string) st
 
 func recordLockKey(providerID, zone, name, recType string) string {
 	return strings.ToLower(providerID + "|" + zone + "|" + name + "|" + recType)
+}
+
+func recordLocalFingerprint(rec *core.Record) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%d|%t|%t|%t|%s",
+		rec.GetString("provider"),
+		rec.GetString("zone"),
+		rec.GetString("name"),
+		rec.GetString("type"),
+		rec.GetString("source"),
+		rec.GetInt("ttl"),
+		rec.GetBool("proxied"),
+		rec.GetBool("enabled"),
+		rec.GetBool("verify_ns"),
+		rec.GetString("remote_id"),
+	)
 }
 
 func uniqueSortedStrings(xs ...string) []string {

@@ -5,6 +5,7 @@ package ddns
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
@@ -47,6 +48,8 @@ var (
 	ErrPlanAlreadyUsed = errors.New("plan has already been applied")
 	// ErrPlanDrifted 表示远端 DNS 状态在预览之后已发生变化，要求重新预览。
 	ErrPlanDrifted = errors.New("remote DNS state drifted since preview, please preview again")
+	// ErrPlanLocalDrifted 表示本地记录配置在预览之后已发生变化或被删除，要求重新预览。
+	ErrPlanLocalDrifted = fmt.Errorf("%w: local record changed since preview", ErrPlanDrifted)
 )
 
 // ReferenceError 表示尝试删除仍被 dns_records 引用的服务商或 IP 来源。
