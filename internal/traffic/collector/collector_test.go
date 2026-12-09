@@ -1,0 +1,671 @@
+// Ported from foru17/neko-master@a45e01de4f78 (MIT License):
+//   - apps/collector/src/modules/collector/connection-baseline.test.ts
+//   - apps/collector/src/modules/collector/gateway.collector.test.ts
+//   - apps/collector/src/modules/collector/outage-eviction.test.ts
+package collector_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/geoip"
+	"github.com/Derrors/ohmynet/internal/mihomo"
+	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/traffic/collector"
+	"github.com/Derrors/ohmynet/internal/traffic/realtime"
+	"github.com/Derrors/ohmynet/internal/traffic/storage"
+	"github.com/Derrors/ohmynet/internal/traffic/writer"
+	"github.com/coder/websocket"
+)
+
+func quietLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+type staticResolver struct {
+	mu  sync.RWMutex
+	cfg map[string]*mihomo.ConnectionConfig
+}
+
+func (r *staticResolver) ResolveConnectionConfig(_ context.Context, instanceID string) (*mihomo.ConnectionConfig, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	cfg := r.cfg[instanceID]
+	if cfg == nil {
+		return nil, mihomo.ErrNotFound
+	}
+	cp := *cfg
+	return &cp, nil
+}
+
+type fakeGeoLookup struct {
+	mu     sync.RWMutex
+	byIP   map[string]*geoip.Location
+	delay  time.Duration
+	called atomic.Int64
+}
+
+func (f *fakeGeoLookup) Lookup(ctx context.Context, ip string) (*geoip.Location, error) {
+	f.called.Add(1)
+	if f.delay > 0 {
+		select {
+		case <-time.After(f.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if loc := f.byIP[ip]; loc != nil {
+		cp := *loc
+		return &cp, nil
+	}
+	return &geoip.Location{Country: "Unknown", CountryName: "Unknown", Continent: "Unknown"}, nil
+}
+
+// -----------------------------------------------------------------------------
+// Ported: connection-baseline.test.ts
+// -----------------------------------------------------------------------------
+
+func TestConnectionStartParsingAndPreexistingCheck(t *testing.T) {
+	isoTS, _ := time.Parse(time.RFC3339, "2026-10-09T08:00:00.000Z")
+
+	if got, ok := collector.ParseConnectionStartMS("2026-10-09T08:00:00.000Z"); !ok || got != isoTS.UnixMilli() {
+		t.Fatalf("ISO parse failed: got=(%d, %v), want=%d", got, ok, isoTS.UnixMilli())
+	}
+	if got, ok := collector.ParseConnectionStartMS(1_760_000_000.5); !ok || got != 1_760_000_000_500 {
+		t.Fatalf("epoch sec parse failed: got=(%d, %v)", got, ok)
+	}
+	if got, ok := collector.ParseConnectionStartMS(int64(1_760_000_000_500)); !ok || got != 1_760_000_000_500 {
+		t.Fatalf("epoch ms parse failed: got=(%d, %v)", got, ok)
+	}
+
+	for _, invalid := range []any{nil, "", "not a date", 0, int64(-10), math.NaN()} {
+		if got, ok := collector.ParseConnectionStartMS(invalid); ok {
+			t.Fatalf("expected invalid %#v to return false, got %d", invalid, got)
+		}
+	}
+
+	startedAt := isoTS.UnixMilli()
+	if !collector.IsPreexistingConnection("2026-10-09T07:00:00.000Z", startedAt) {
+		t.Fatalf("1h older connection must be preexisting")
+	}
+	withinGrace := time.UnixMilli(startedAt - collector.PreexistingGraceMS + 1).UTC().Format(time.RFC3339Nano)
+	if collector.IsPreexistingConnection(withinGrace, startedAt) {
+		t.Fatalf("connection within grace window must NOT be preexisting")
+	}
+	if collector.IsPreexistingConnection("2026-10-09T08:00:01.000Z", startedAt) {
+		t.Fatalf("connection after start must NOT be preexisting")
+	}
+	if collector.IsPreexistingConnection("", startedAt) {
+		t.Fatalf("missing start must return false (never drop traffic)")
+	}
+}
+
+func TestGatewayCollectorRestartBaselineIssue50(t *testing.T) {
+	ctx := context.Background()
+	pushCh := make(chan string, 10)
+	connectedCh := make(chan struct{}, 2)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wsConn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer wsConn.CloseNow()
+		go func() {
+			for {
+				if _, _, err := wsConn.Read(r.Context()); err != nil {
+					return
+				}
+			}
+		}()
+		connectedCh <- struct{}{}
+		for {
+			select {
+			case msg, ok := <-pushCh:
+				if !ok {
+					return
+				}
+				if err := wsConn.Write(r.Context(), websocket.MessageText, []byte(msg)); err != nil {
+					return
+				}
+			case <-r.Context().Done():
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	rtStore := realtime.NewStore(180, quietLogger())
+	roClient := mihomo.NewReadOnlyClient(netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")}))
+	hub := mihomo.NewHub(mihomo.HubOptions{
+		Client: roClient,
+		Resolver: &staticResolver{cfg: map[string]*mihomo.ConnectionConfig{
+			"inst-50": {InstanceID: "inst-50", ControllerURL: srv.URL, Enabled: true},
+		}},
+		Logger: quietLogger(),
+	})
+	defer hub.Close()
+
+	sub, err := hub.Subscribe("inst-50")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	col := collector.New(collector.Options{
+		InstanceID:    "inst-50",
+		Realtime:      rtStore,
+		Logger:        quietLogger(),
+		FlushInterval: time.Hour,
+	})
+	col.Start(sub)
+	defer col.Stop(ctx)
+
+	select {
+	case <-connectedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for mock WS connection")
+	}
+
+	oldStart := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano)
+	newStart := time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)
+
+	makeConn := func(id, start string, up, down int64) map[string]any {
+		return map[string]any{
+			"id":          id,
+			"start":       start,
+			"upload":      up,
+			"download":    down,
+			"chains":      []string{"Proxy"},
+			"rule":        "Match",
+			"rulePayload": "",
+			"metadata": map[string]any{
+				"host":          id + ".example.com",
+				"destinationIP": "203.0.113.1",
+				"sourceIP":      "192.168.1.2",
+			},
+		}
+	}
+
+	// Snapshot 1: old (17GB history), idle preexisting (0/0), new (300/400)
+	frame1, _ := json.Marshal(map[string]any{
+		"connections": []any{
+			makeConn("old", oldStart, 17_000_000_000, 17_000_000_000),
+			makeConn("idle", oldStart, 0, 0),
+			makeConn("new", newStart, 300, 400),
+		},
+	})
+	pushCh <- string(frame1)
+
+	waitSummary := func(wantUp, wantDown, wantConns int64) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			up, down, conns := rtStore.SummaryDelta("inst-50")
+			if up == wantUp && down == wantDown && conns == wantConns {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		up, down, conns := rtStore.SummaryDelta("inst-50")
+		t.Fatalf("summary mismatch: got (%d, %d, %d), want (%d, %d, %d)", up, down, conns, wantUp, wantDown, wantConns)
+	}
+
+	// Only new connection counted!
+	waitSummary(300, 400, 1)
+
+	// Snapshot 2: old moves +1000 (conns=0), idle moves +50 (conns=1), new unchanged
+	frame2, _ := json.Marshal(map[string]any{
+		"connections": []any{
+			makeConn("old", oldStart, 17_000_001_000, 17_000_000_000),
+			makeConn("idle", oldStart, 50, 0),
+			makeConn("new", newStart, 300, 400),
+		},
+	})
+	pushCh <- string(frame2)
+
+	// Total: up=300+1000+50=1350, down=400, conns=1+0+1=2
+	waitSummary(1350, 400, 2)
+}
+
+// -----------------------------------------------------------------------------
+// Ported: outage-eviction.test.ts
+// -----------------------------------------------------------------------------
+
+func TestStaleConnectionEvictionDuringGatewayOutage(t *testing.T) {
+	now := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	rtStore := realtime.NewStore(180, quietLogger())
+	col := collector.New(collector.Options{
+		InstanceID: "inst-outage",
+		Realtime:   rtStore,
+		Logger:     quietLogger(),
+		Clock:      clock,
+	})
+	defer col.Stop(context.Background())
+
+	makeSnap := func(up, down int64) *mihomo.ConnectionsData {
+		return &mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{
+					ID:          "c1",
+					Upload:      up,
+					Download:    down,
+					Start:       "2026-11-11T00:00:10Z",
+					Chains:      []string{"HK01", "Auto", "Proxy"},
+					Rule:        "RuleSet",
+					RulePayload: "x",
+					Metadata: mihomo.ConnectionMetadata{
+						Host:          "big.example.com",
+						DestinationIP: "203.0.113.9",
+						SourceIP:      "192.168.1.2",
+					},
+				},
+			},
+		}
+	}
+
+	now = time.Date(2026, 11, 11, 0, 0, 20, 0, time.UTC)
+	col.ProcessSnapshot(makeSnap(1_000, 5_000_000_000))
+
+	// Link down for 6.5 minutes (> 5-minute stale timeout); cleanup timer keeps firing.
+	now = now.Add(2 * time.Minute)
+	if cleaned := col.CleanupStaleConnections(); cleaned != 0 {
+		t.Fatalf("must not evict during outage (2m), cleaned=%d", cleaned)
+	}
+	now = now.Add(2 * time.Minute)
+	if cleaned := col.CleanupStaleConnections(); cleaned != 0 {
+		t.Fatalf("must not evict during outage (4m), cleaned=%d", cleaned)
+	}
+	now = now.Add(150 * time.Second)
+	if cleaned := col.CleanupStaleConnections(); cleaned != 0 {
+		t.Fatalf("must not evict during outage (6.5m), cleaned=%d", cleaned)
+	}
+
+	// Reconnect: keepalive packet arrives first (nil Connections) -> must NOT clear active connections.
+	col.ProcessSnapshot(&mihomo.ConnectionsData{Memory: 2048})
+
+	// Next real snapshot after reconnect: only +100 / +500 moved!
+	col.ProcessSnapshot(makeSnap(1_100, 5_000_000_500))
+
+	up, down, conns := rtStore.SummaryDelta("inst-outage")
+	if up != 1_100 || down != 5_000_000_500 || conns != 1 {
+		t.Fatalf("outage reconnect re-counted cumulative bytes! got (%d, %d, %d), want (1100, 5000000500, 1)", up, down, conns)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Spec §6 E2E Replay Test: Mock mihomo WS -> Hub -> Collector -> Writer -> traffic.db
+// Covers: create, grow, idle, close, counter reset, reconnect, preexisting, GeoIP, Stash counters
+// -----------------------------------------------------------------------------
+
+func TestCollectorMockWSReplayEndToEndTrafficDB(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	w := writer.New(db, nil)
+	defer w.Close()
+
+	rtStore := realtime.NewStore(180, quietLogger())
+	geo := &fakeGeoLookup{
+		byIP: map[string]*geoip.Location{
+			"203.0.113.10": {Country: "US", CountryName: "United States", Continent: "NA"},
+			"198.51.100.2": {Country: "JP", CountryName: "Japan", Continent: "AS"},
+		},
+	}
+
+	var connSeq atomic.Int32
+	baseTime := time.Now().UTC()
+	oldStart := baseTime.Add(-2 * time.Hour).Format(time.RFC3339Nano)
+	newStart := baseTime.Add(2 * time.Second).Format(time.RFC3339Nano)
+
+	sendFrame2 := make(chan struct{})
+	phase2Done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seq := connSeq.Add(1)
+		wsConn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer wsConn.CloseNow()
+		go func() {
+			for {
+				if _, _, err := wsConn.Read(r.Context()); err != nil {
+					return
+				}
+			}
+		}()
+
+		sendRaw := func(raw string) {
+			_ = wsConn.Write(r.Context(), websocket.MessageText, []byte(raw))
+		}
+
+		if seq == 1 {
+			// Frame 1:
+			// - pre-1: preexisting with 999999 history (baselined, NOT counted)
+			// - c-grow: new Stash-style numeric ID + counter object (up=100, down=200) -> +100/+200, conns=1
+			// - c-idle: new idle connection (up=0, down=0) -> tracked, not counted yet
+			// - c-close: new connection that will close after frame 1 (up=50, down=60) -> +50/+60, conns=1
+			sendRaw(fmt.Sprintf(`{"connections":[
+				{"id":"pre-1","start":%q,"upload":999999,"download":888888,"chains":["NodeJP","Proxy"],"rule":"RuleSet","rulePayload":"JP","metadata":{"host":"old.example.com","destinationIP":"198.51.100.2","sourceIP":"192.168.1.10"}},
+				{"id":1001,"start":%q,"upload":{"current":0,"total":100},"download":{"current":0,"total":200},"chains":["NodeUS","Proxy"],"rule":"RuleSet","rulePayload":"US","metadata":{"host":"app.example.com","destinationIP":"203.0.113.10","sourceIP":"192.168.1.20"}},
+				{"id":"c-idle","start":%q,"upload":0,"download":0,"chains":["DIRECT"],"rule":"Match","rulePayload":"","metadata":{"sniffHost":"idle.example.com","destinationIP":"203.0.113.10","sourceIP":"192.168.1.20"}},
+				{"id":"c-close","start":%q,"upload":50,"download":60,"chains":["DIRECT"],"rule":"Domain","rulePayload":"close.example.com","metadata":{"host":"close.example.com","destinationIP":"198.51.100.2","sourceIP":"192.168.1.30"}}
+			]}`, oldStart, newStart, newStart, newStart))
+
+			select {
+			case <-sendFrame2:
+			case <-r.Context().Done():
+				return
+			}
+
+			// Keepalive packet (must be ignored)
+			sendRaw(`{"memory":4096}`)
+			time.Sleep(25 * time.Millisecond)
+
+			// Frame 2:
+			// - pre-1 grows by +10/+20 -> counted with conns=0
+			// - 1001 grows to 250/500 (+150/+300, conns=0)
+			// - c-idle wakes up with 40/80 (+40/+80, conns=1)
+			// - c-close disappears (closed -> natural last-delta loss)
+			sendRaw(fmt.Sprintf(`{"connections":[
+				{"id":"pre-1","start":%q,"upload":1000009,"download":888908,"chains":["NodeJP","Proxy"],"rule":"RuleSet","rulePayload":"JP","metadata":{"host":"old.example.com","destinationIP":"198.51.100.2","sourceIP":"192.168.1.10"}},
+				{"id":1001,"start":%q,"upload":250,"download":500,"chains":["NodeUS","Proxy"],"rule":"RuleSet","rulePayload":"US","metadata":{"host":"app.example.com","destinationIP":"203.0.113.10","sourceIP":"192.168.1.20"}},
+				{"id":"c-idle","start":%q,"upload":40,"download":80,"chains":["DIRECT"],"rule":"Match","rulePayload":"","metadata":{"sniffHost":"idle.example.com","destinationIP":"203.0.113.10","sourceIP":"192.168.1.20"}}
+			]}`, oldStart, newStart, newStart))
+
+			// 等待 Frame 2 被采集端消费后再模拟重启断开
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if u, d, c := rtStore.SummaryDelta("inst-e2e"); u == 350 && d == 660 && c == 3 {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			// Force disconnect to test Hub reconnect + collector continuity!
+			_ = wsConn.Close(websocket.StatusGoingAway, "simulated restart")
+			return
+		}
+
+		// Reconnected session (seq == 2):
+		// Frame 3:
+		// - 1001 counter reset (drops from 250/500 to 30/70) -> counted as +30/+70, conns=1!
+		// - pre-1 stays at 1000009/888908 (0 delta)
+		sendRaw(fmt.Sprintf(`{"connections":[
+			{"id":"pre-1","start":%q,"upload":1000009,"download":888908,"chains":["NodeJP","Proxy"],"rule":"RuleSet","rulePayload":"JP","metadata":{"host":"old.example.com","destinationIP":"198.51.100.2","sourceIP":"192.168.1.10"}},
+			{"id":1001,"start":%q,"upload":30,"download":70,"chains":["NodeUS","Proxy"],"rule":"RuleSet","rulePayload":"US","metadata":{"host":"app.example.com","destinationIP":"203.0.113.10","sourceIP":"192.168.1.20"}}
+		]}`, oldStart, newStart))
+		close(phase2Done)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	roClient := mihomo.NewReadOnlyClient(netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")}))
+	hub := mihomo.NewHub(mihomo.HubOptions{
+		Client: roClient,
+		Resolver: &staticResolver{cfg: map[string]*mihomo.ConnectionConfig{
+			"inst-e2e": {InstanceID: "inst-e2e", ControllerURL: srv.URL, Enabled: true},
+		}},
+		Logger:        quietLogger(),
+		ReconnectBase: 30 * time.Millisecond,
+		ReconnectMax:  80 * time.Millisecond,
+	})
+	defer hub.Close()
+
+	sub, err := hub.Subscribe("inst-e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	col := collector.New(collector.Options{
+		InstanceID:    "inst-e2e",
+		Writer:        w,
+		Realtime:      rtStore,
+		GeoLookup:     geo,
+		Logger:        quietLogger(),
+		FlushInterval: time.Hour,
+	})
+	col.Start(sub)
+
+	// 等待 Frame 1 被采集端完整处理后再触发 Frame 2
+	frame1Deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(frame1Deadline) {
+		if u, d, c := rtStore.SummaryDelta("inst-e2e"); u == 150 && d == 260 && c == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(sendFrame2)
+
+	select {
+	case <-phase2Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for reconnect replay")
+	}
+
+	// Wait briefly for Frame 3 to be processed by collector consumer loop
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if col.Status().CounterResets >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Stop triggers GeoIP drain + final flush to traffic.db!
+	out := col.Stop(ctx)
+	if !out.TrafficOK || !out.CountryOK {
+		t.Fatalf("final flush failed: %+v", out)
+	}
+
+	// Expected totals:
+	// - c-grow (1001): 100/200 (conns=1) + 150/300 (conns=0) + counter reset 30/70 (conns=1) = 280/570, conns=2
+	// - c-idle:        40/80 (conns=1)
+	// - c-close:       50/60 (conns=1)
+	// - pre-1:         10/20 (conns=0)
+	// Grand total:     up = 280+40+50+10 = 380, down = 570+80+60+20 = 730, conns = 2+1+1+0 = 4
+	assertQueryRow := func(label, q string, wantUp, wantDown, wantConns int64) {
+		t.Helper()
+		var up, down, conns int64
+		if err := db.ReadDB().QueryRow(q).Scan(&up, &down, &conns); err != nil {
+			t.Fatalf("%s query failed: %v", label, err)
+		}
+		if up != wantUp || down != wantDown || conns != wantConns {
+			t.Fatalf("%s mismatch: got (%d, %d, %d), want (%d, %d, %d)", label, up, down, conns, wantUp, wantDown, wantConns)
+		}
+	}
+
+	assertQueryRow("minute_stats", `SELECT COALESCE(SUM(upload),0), COALESCE(SUM(download),0), COALESCE(SUM(connections),0) FROM minute_stats WHERE instance_id='inst-e2e'`, 380, 730, 4)
+	assertQueryRow("hourly_stats", `SELECT COALESCE(SUM(upload),0), COALESCE(SUM(download),0), COALESCE(SUM(connections),0) FROM hourly_stats WHERE instance_id='inst-e2e'`, 380, 730, 4)
+	assertQueryRow("domain_stats total", `SELECT COALESCE(SUM(total_upload),0), COALESCE(SUM(total_download),0), COALESCE(SUM(total_connections),0) FROM domain_stats WHERE instance_id='inst-e2e'`, 380, 730, 4)
+	assertQueryRow("domain app.example.com", `SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-e2e' AND domain='app.example.com'`, 280, 570, 2)
+	assertQueryRow("domain idle.example.com (sniffHost)", `SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-e2e' AND domain='idle.example.com'`, 40, 80, 1)
+	assertQueryRow("domain old.example.com (preexisting)", `SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-e2e' AND domain='old.example.com'`, 10, 20, 0)
+	assertQueryRow("ip_stats total", `SELECT COALESCE(SUM(total_upload),0), COALESCE(SUM(total_download),0), COALESCE(SUM(total_connections),0) FROM ip_stats WHERE instance_id='inst-e2e'`, 380, 730, 4)
+	assertQueryRow("proxy_stats total", `SELECT COALESCE(SUM(total_upload),0), COALESCE(SUM(total_download),0), COALESCE(SUM(total_connections),0) FROM proxy_stats WHERE instance_id='inst-e2e'`, 380, 730, 4)
+	assertQueryRow("rule_stats Proxy (multi-hop top rule)", `SELECT total_upload, total_download, total_connections FROM rule_stats WHERE instance_id='inst-e2e' AND rule='Proxy'`, 290, 590, 2)
+	assertQueryRow("rule_stats Domain(close.example.com)", `SELECT total_upload, total_download, total_connections FROM rule_stats WHERE instance_id='inst-e2e' AND rule='Domain(close.example.com)'`, 50, 60, 1)
+	assertQueryRow("device_stats total", `SELECT COALESCE(SUM(total_upload),0), COALESCE(SUM(total_download),0), COALESCE(SUM(total_connections),0) FROM device_stats WHERE instance_id='inst-e2e'`, 380, 730, 4)
+	assertQueryRow("device_domain_stats total", `SELECT COALESCE(SUM(total_upload),0), COALESCE(SUM(total_download),0), COALESCE(SUM(total_connections),0) FROM device_domain_stats WHERE instance_id='inst-e2e'`, 380, 730, 4)
+	assertQueryRow("device_ip_stats total", `SELECT COALESCE(SUM(total_upload),0), COALESCE(SUM(total_download),0), COALESCE(SUM(total_connections),0) FROM device_ip_stats WHERE instance_id='inst-e2e'`, 380, 730, 4)
+	assertQueryRow("minute_dim_stats total", `SELECT COALESCE(SUM(upload),0), COALESCE(SUM(download),0), COALESCE(SUM(connections),0) FROM minute_dim_stats WHERE instance_id='inst-e2e'`, 380, 730, 4)
+	assertQueryRow("hourly_dim_stats total", `SELECT COALESCE(SUM(upload),0), COALESCE(SUM(download),0), COALESCE(SUM(connections),0) FROM hourly_dim_stats WHERE instance_id='inst-e2e'`, 380, 730, 4)
+
+	// Country stats: US = app(280/570,2) + idle(40/80,1) = 320/650,3; JP = old(10/20,0) + close(50/60,1) = 60/80,1
+	assertQueryRow("country US", `SELECT total_upload, total_download, total_connections FROM country_stats WHERE instance_id='inst-e2e' AND country='US'`, 320, 650, 3)
+	assertQueryRow("country JP", `SELECT total_upload, total_download, total_connections FROM country_stats WHERE instance_id='inst-e2e' AND country='JP'`, 60, 80, 1)
+	assertQueryRow("minute_country_stats total", `SELECT COALESCE(SUM(upload),0), COALESCE(SUM(download),0), COALESCE(SUM(connections),0) FROM minute_country_stats WHERE instance_id='inst-e2e'`, 380, 730, 4)
+	assertQueryRow("hourly_country_stats total", `SELECT COALESCE(SUM(upload),0), COALESCE(SUM(download),0), COALESCE(SUM(connections),0) FROM hourly_country_stats WHERE instance_id='inst-e2e'`, 380, 730, 4)
+
+	// Realtime store should be cleared after final flush
+	if u, d, c := rtStore.SummaryDelta("inst-e2e"); u != 0 || d != 0 || c != 0 {
+		t.Fatalf("expected realtime store cleared after final flush, got (%d, %d, %d)", u, d, c)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Spec §6 Concurrent Read/Write/Flush Consistency & -race Test
+// -----------------------------------------------------------------------------
+
+func TestCollectorConcurrentIngestFlushAndReadConsistency(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	w := writer.New(db, nil)
+	defer w.Close()
+
+	rtStore := realtime.NewStore(180, quietLogger())
+	geo := &fakeGeoLookup{
+		byIP: map[string]*geoip.Location{
+			"203.0.113.55": {Country: "SG", CountryName: "Singapore", Continent: "AS"},
+		},
+	}
+
+	col := collector.New(collector.Options{
+		InstanceID:           "inst-race",
+		Writer:               w,
+		Realtime:             rtStore,
+		GeoLookup:            geo,
+		Logger:               quietLogger(),
+		FlushInterval:        10 * time.Millisecond,
+		MaxActiveConnections: 200,
+	})
+
+	const iterations = 150
+	const connsPerStep = 10
+	const upStep int64 = 100
+	const downStep int64 = 250
+
+	stopReaders := make(chan struct{})
+	var readerWG sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+					var dbUp, dbDown int64
+					_ = db.ReadDB().QueryRow(`SELECT COALESCE(SUM(upload),0), COALESCE(SUM(download),0) FROM minute_stats WHERE instance_id='inst-race'`).Scan(&dbUp, &dbDown)
+					_, _, _ = rtStore.SummaryDelta("inst-race")
+					_ = rtStore.MergeDomains("inst-race", nil, 10)
+					_ = rtStore.MergeCountries("inst-race", nil, 10)
+					_ = col.Status()
+				}
+			}
+		}()
+	}
+
+	var flushWG sync.WaitGroup
+	stopFlusher := make(chan struct{})
+	flushWG.Add(1)
+	go func() {
+		defer flushWG.Done()
+		tk := time.NewTicker(8 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopFlusher:
+				return
+			case <-tk.C:
+				col.FlushNow(ctx)
+			}
+		}
+	}()
+
+	startStr := time.Now().UTC().Format(time.RFC3339Nano)
+	for step := 1; step <= iterations; step++ {
+		conns := make([]mihomo.Connection, 0, connsPerStep)
+		for i := 0; i < connsPerStep; i++ {
+			conns = append(conns, mihomo.Connection{
+				ID:          fmt.Sprintf("conn-%d", i),
+				Start:       startStr,
+				Upload:      int64(step) * upStep,
+				Download:    int64(step) * downStep,
+				Chains:      []string{"NodeSG", "Proxy"},
+				Rule:        "RuleSet",
+				RulePayload: "SG",
+				Metadata: mihomo.ConnectionMetadata{
+					Host:          fmt.Sprintf("svc-%d.example.com", i),
+					DestinationIP: "203.0.113.55",
+					SourceIP:      "192.168.1.99",
+				},
+			})
+		}
+		col.ProcessSnapshot(&mihomo.ConnectionsData{Connections: conns})
+		time.Sleep(1 * time.Millisecond)
+	}
+
+	close(stopFlusher)
+	flushWG.Wait()
+	col.Stop(ctx)
+	close(stopReaders)
+	readerWG.Wait()
+
+	wantUp := int64(iterations*connsPerStep) * upStep
+	wantDown := int64(iterations*connsPerStep) * downStep
+	wantConns := int64(connsPerStep)
+
+	var gotUp, gotDown, gotConns int64
+	if err := db.ReadDB().QueryRow(`SELECT COALESCE(SUM(upload),0), COALESCE(SUM(download),0), COALESCE(SUM(connections),0) FROM minute_stats WHERE instance_id='inst-race'`).Scan(&gotUp, &gotDown, &gotConns); err != nil {
+		t.Fatal(err)
+	}
+	if gotUp != wantUp || gotDown != wantDown || gotConns != wantConns {
+		t.Fatalf("final DB totals mismatch: got (%d, %d, %d), want (%d, %d, %d)", gotUp, gotDown, gotConns, wantUp, wantDown, wantConns)
+	}
+
+	var cUp, cDown, cConns int64
+	if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM country_stats WHERE instance_id='inst-race' AND country='SG'`).Scan(&cUp, &cDown, &cConns); err != nil {
+		t.Fatal(err)
+	}
+	if cUp != wantUp || cDown != wantDown || cConns != wantConns {
+		t.Fatalf("final country totals mismatch: got (%d, %d, %d), want (%d, %d, %d)", cUp, cDown, cConns, wantUp, wantDown, wantConns)
+	}
+}
+
+func TestCollectorActiveConnectionsCap(t *testing.T) {
+	col := collector.New(collector.Options{
+		InstanceID:           "inst-cap",
+		Logger:               quietLogger(),
+		MaxActiveConnections: 3,
+	})
+	defer col.Stop(context.Background())
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	col.ProcessSnapshot(&mihomo.ConnectionsData{
+		Connections: []mihomo.Connection{
+			{ID: "c1", Start: now, Upload: 10, Download: 10},
+			{ID: "c2", Start: now, Upload: 10, Download: 10},
+			{ID: "c3", Start: now, Upload: 10, Download: 10},
+			{ID: "c4", Start: now, Upload: 10, Download: 10},
+			{ID: "c5", Start: now, Upload: 10, Download: 10},
+		},
+	})
+	if st := col.Status(); st.TrackedConnections > 3 {
+		t.Fatalf("expected tracked connections capped at 3, got %d", st.TrackedConnections)
+	}
+}

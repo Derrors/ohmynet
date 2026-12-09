@@ -1,0 +1,297 @@
+// Package buffer 实现线程安全、崩溃不丢数据的流量批量聚合缓冲器。
+//
+// Ported from foru17/neko-master@a45e01de4f78 (MIT License):
+//   - apps/collector/src/modules/collector/batch-buffer.ts
+package buffer
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/geoip"
+	"github.com/Derrors/ohmynet/internal/traffic/normalize"
+	"github.com/Derrors/ohmynet/internal/traffic/writer"
+)
+
+// GeoResult 表示异步 GeoIP 查询返回后待刷盘的国家维度增量。
+type GeoResult struct {
+	IP          string
+	Geo         *geoip.Location
+	Upload      int64
+	Download    int64
+	Connections int64
+	TimestampMS int64
+}
+
+// FlushOutcome 描述一次 Flush 的执行结果。
+type FlushOutcome struct {
+	TrafficCount      int
+	CountryCount      int
+	UniqueDomains     int
+	UniqueRules       int
+	TrafficOK         bool
+	CountryOK         bool
+	HasTrafficUpdates bool
+	HasCountryUpdates bool
+	TrafficErr        error
+	CountryErr        error
+}
+
+// TrafficWriter 抽象写落库器接口，便于测试注入失败场景。
+type TrafficWriter interface {
+	WriteTrafficBatch(ctx context.Context, instanceID string, updates []writer.TrafficUpdate) error
+	WriteCountryBatch(ctx context.Context, instanceID string, updates []writer.CountryUpdate) error
+}
+
+// BatchBuffer 在内存中按分钟桶与全维度键聚合待刷盘的流量增量与国家增量。
+// 刷盘时使用 swap-and-restore：若落库事务失败，未提交的批次会无损合并回内存缓冲，等待下次重试。
+type BatchBuffer struct {
+	mu       sync.Mutex
+	entries  map[string]writer.TrafficUpdate
+	geoQueue []GeoResult
+}
+
+// New 创建空批量缓冲器。
+func New() *BatchBuffer {
+	return &BatchBuffer{
+		entries: make(map[string]writer.TrafficUpdate),
+	}
+}
+
+// Add 将一条流量增量合并进缓冲。
+func (b *BatchBuffer) Add(instanceID string, upd writer.TrafficUpdate) {
+	b.AddWithHook(instanceID, upd, nil)
+}
+
+// AddWithHook 在持有缓冲锁期间写入流量增量并执行可选同步回调（例如同步写入 realtime.Store），
+// 与 FlushWithHooks 的清空重放配合，保证刷盘并发窗口内既不漏记也不重复计数。
+func (b *BatchBuffer) AddWithHook(instanceID string, upd writer.TrafficUpdate, onAdded func(writer.TrafficUpdate)) {
+	tsMS := upd.TimestampMS
+	if tsMS <= 0 {
+		tsMS = time.Now().UTC().UnixMilli()
+		upd.TimestampMS = tsMS
+	}
+	conns := writer.NormalizeConnections(upd.Connections)
+	upd.Connections = writer.Int64Ptr(conns)
+
+	minuteKey := normalize.ToMinuteKey(time.UnixMilli(tsMS).UTC())
+	fullChain := strings.Join(upd.Chains, normalize.ChainSeparator)
+	key := makeEntryKey(instanceID, minuteKey, upd.Domain, upd.IP, upd.Chain, fullChain, upd.Rule, upd.RulePayload, upd.SourceIP)
+
+	b.mu.Lock()
+	b.mergeLocked(key, upd)
+	if onAdded != nil {
+		onAdded(upd)
+	}
+	b.mu.Unlock()
+}
+
+func (b *BatchBuffer) mergeLocked(key string, upd writer.TrafficUpdate) {
+	if existing, ok := b.entries[key]; ok {
+		existing.Upload += upd.Upload
+		existing.Download += upd.Download
+		existingConns := writer.NormalizeConnections(existing.Connections) + writer.NormalizeConnections(upd.Connections)
+		existing.Connections = writer.Int64Ptr(existingConns)
+		if upd.TimestampMS > existing.TimestampMS {
+			existing.TimestampMS = upd.TimestampMS
+		}
+		b.entries[key] = existing
+		return
+	}
+	cp := upd
+	if len(upd.Chains) > 0 {
+		cp.Chains = append([]string(nil), upd.Chains...)
+	}
+	conns := writer.NormalizeConnections(upd.Connections)
+	cp.Connections = writer.Int64Ptr(conns)
+	b.entries[key] = cp
+}
+
+// AddGeoResult 将一条 GeoIP 异步查询结果加入待刷盘国家队列。
+func (b *BatchBuffer) AddGeoResult(res GeoResult) {
+	b.AddGeoResultWithHook(res, nil)
+}
+
+// AddGeoResultWithHook 在持有缓冲锁期间写入国家维度增量并执行可选同步回调。
+func (b *BatchBuffer) AddGeoResultWithHook(res GeoResult, onAdded func(GeoResult)) {
+	if res.Geo == nil {
+		return
+	}
+	b.mu.Lock()
+	b.geoQueue = append(b.geoQueue, res)
+	if onAdded != nil {
+		onAdded(res)
+	}
+	b.mu.Unlock()
+}
+
+// Size 返回当前待刷盘流量聚合条目数。
+func (b *BatchBuffer) Size() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.entries)
+}
+
+// GeoSize 返回当前待刷盘国家增量条目数。
+func (b *BatchBuffer) GeoSize() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.geoQueue)
+}
+
+// HasPending 判断是否有待刷盘的流量或国家增量。
+func (b *BatchBuffer) HasPending() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.entries) > 0 || len(b.geoQueue) > 0
+}
+
+// Clear 清空内存缓冲。
+func (b *BatchBuffer) Clear() {
+	b.mu.Lock()
+	b.entries = make(map[string]writer.TrafficUpdate)
+	b.geoQueue = nil
+	b.mu.Unlock()
+}
+
+// FlushHooks 定义刷盘提交成功后的原子回调（在持有缓冲锁时触发，参数为刷盘期间新到达尚未落库的条目）。
+// 锁序约束：始终为 BatchBuffer.mu -> 回调内部锁，回调内禁止再次调用 BatchBuffer 方法。
+type FlushHooks struct {
+	OnTrafficCommitted func(remaining []writer.TrafficUpdate)
+	OnCountryCommitted func(remaining []GeoResult)
+}
+
+// Flush 将当前内存缓冲中的流量与国家增量落库；任一路径写入失败时将未提交批次无损合并回缓冲。
+func (b *BatchBuffer) Flush(ctx context.Context, w TrafficWriter, instanceID string) FlushOutcome {
+	return b.FlushWithHooks(ctx, w, instanceID, FlushHooks{})
+}
+
+// FlushWithHooks 执行刷盘，并在每个提交成功路径上原子回调 FlushHooks 以同步清理并重放实时增量。
+func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, instanceID string, hooks FlushHooks) FlushOutcome {
+	// 原子摘取当前待刷盘快照，避免阻塞采集循环写入新数据。
+	b.mu.Lock()
+	takenEntries := b.entries
+	if len(takenEntries) > 0 {
+		b.entries = make(map[string]writer.TrafficUpdate)
+	}
+	takenGeo := b.geoQueue
+	if len(takenGeo) > 0 {
+		b.geoQueue = nil
+	}
+	b.mu.Unlock()
+
+	out := FlushOutcome{
+		TrafficOK: true,
+		CountryOK: true,
+	}
+
+	if len(takenEntries) > 0 {
+		updates := make([]writer.TrafficUpdate, 0, len(takenEntries))
+		domains := make(map[string]struct{})
+		rules := make(map[string]struct{})
+		for _, upd := range takenEntries {
+			updates = append(updates, upd)
+			if upd.Domain != "" {
+				domains[upd.Domain] = struct{}{}
+			}
+			rn := normalize.BuildRuleName(normalize.RuleNameInput{
+				Rule:        upd.Rule,
+				RulePayload: upd.RulePayload,
+				Chains:      upd.Chains,
+			})
+			if rn == "" {
+				rn = "DIRECT"
+			}
+			rules[rn] = struct{}{}
+		}
+		out.HasTrafficUpdates = true
+		out.TrafficCount = len(updates)
+		out.UniqueDomains = len(domains)
+		out.UniqueRules = len(rules)
+
+		if err := w.WriteTrafficBatch(ctx, instanceID, updates); err != nil {
+			out.TrafficOK = false
+			out.TrafficErr = err
+			// 写失败：无损合并回当前缓冲，确保不丢数据且下次重试可合并新增量。
+			b.mu.Lock()
+			for k, upd := range takenEntries {
+				b.mergeLocked(k, upd)
+			}
+			b.mu.Unlock()
+		} else if hooks.OnTrafficCommitted != nil {
+			b.mu.Lock()
+			var remaining []writer.TrafficUpdate
+			if len(b.entries) > 0 {
+				remaining = make([]writer.TrafficUpdate, 0, len(b.entries))
+				for _, upd := range b.entries {
+					remaining = append(remaining, upd)
+				}
+			}
+			hooks.OnTrafficCommitted(remaining)
+			b.mu.Unlock()
+		}
+	}
+
+	if len(takenGeo) > 0 {
+		countryUpdates := make([]writer.CountryUpdate, 0, len(takenGeo))
+		for _, g := range takenGeo {
+			if g.Geo == nil {
+				continue
+			}
+			country := g.Geo.Country
+			if country == "" {
+				country = "Unknown"
+			}
+			countryName := g.Geo.CountryName
+			if countryName == "" {
+				countryName = country
+			}
+			continent := g.Geo.Continent
+			if continent == "" {
+				continent = "Unknown"
+			}
+			c := g.Connections
+			if c < 0 {
+				c = 0
+			}
+			countryUpdates = append(countryUpdates, writer.CountryUpdate{
+				Country:     country,
+				CountryName: countryName,
+				Continent:   continent,
+				Upload:      g.Upload,
+				Download:    g.Download,
+				Connections: writer.Int64Ptr(c),
+				TimestampMS: g.TimestampMS,
+			})
+		}
+
+		if len(countryUpdates) > 0 {
+			out.HasCountryUpdates = true
+			out.CountryCount = len(countryUpdates)
+			if err := w.WriteCountryBatch(ctx, instanceID, countryUpdates); err != nil {
+				out.CountryOK = false
+				out.CountryErr = err
+				// 国家落库失败：把原批次放回队列头部保留等待下次重试。
+				b.mu.Lock()
+				b.geoQueue = append(takenGeo, b.geoQueue...)
+				b.mu.Unlock()
+			} else if hooks.OnCountryCommitted != nil {
+				b.mu.Lock()
+				var remaining []GeoResult
+				if len(b.geoQueue) > 0 {
+					remaining = append([]GeoResult(nil), b.geoQueue...)
+				}
+				hooks.OnCountryCommitted(remaining)
+				b.mu.Unlock()
+			}
+		}
+	}
+
+	return out
+}
+
+func makeEntryKey(parts ...string) string {
+	return strings.Join(parts, "\x00")
+}
