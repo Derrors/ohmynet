@@ -500,4 +500,3 @@ func TestSecretUpdateValueAndDuplicateName(t *testing.T) {
 		t.Fatalf("expected new plaintext, got %q err=%v", got, err)
 	}
 }
-

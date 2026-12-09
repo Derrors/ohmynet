@@ -33,9 +33,11 @@ type fakeModule struct {
 	revertCtx []error
 }
 
-func (f *fakeModule) Name() string                                          { return f.name }
-func (f *fakeModule) Plan(context.Context, any) (*reconcile.Plan, error)    { return &reconcile.Plan{}, nil }
-func (f *fakeModule) Observe(context.Context) (any, error)                  { return nil, nil }
+func (f *fakeModule) Name() string { return f.name }
+func (f *fakeModule) Plan(context.Context, any) (*reconcile.Plan, error) {
+	return &reconcile.Plan{}, nil
+}
+func (f *fakeModule) Observe(context.Context) (any, error) { return nil, nil }
 func (f *fakeModule) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	*f.log = append(*f.log, "apply:"+f.name+":"+c.Target)
 	if f.applyFn != nil {

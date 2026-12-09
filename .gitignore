@@ -10,8 +10,8 @@ pb_data/
 *.db-wal
 
 # 构建产物与嵌入静态资源
-bin/
-dist/
+/bin/
+/dist/
 internal/webui/dist/*
 !internal/webui/dist/.gitkeep
 
