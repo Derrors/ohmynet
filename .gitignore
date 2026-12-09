@@ -1,2 +1,27 @@
 # 本地协作文档与环境信息（不入库）
 .local/
+
+# 运行时数据与主密钥
+data/
+pb_data/
+*.key
+*.db
+*.db-shm
+*.db-wal
+
+# 构建产物与嵌入静态资源
+bin/
+dist/
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep
+
+# 前端依赖与构建产物
+web/node_modules/
+web/dist/
+web/.vite/
+web/coverage/
+
+# 测试与临时文件
+coverage.out
+*.test
+.DS_Store
