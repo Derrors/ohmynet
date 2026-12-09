@@ -37,11 +37,16 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -o /out/ohmynet ./cmd/ohmynet
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata && mkdir -p /app/data
+RUN apk add --no-cache ca-certificates tzdata \
+    && addgroup -g 1000 -S ohmynet \
+    && adduser -u 1000 -S -G ohmynet ohmynet \
+    && mkdir -p /app/data \
+    && chown -R 1000:1000 /app
 
 WORKDIR /app
 COPY --from=go-builder /out/ohmynet /usr/local/bin/ohmynet
 
+USER 1000:1000
 EXPOSE 8787
 VOLUME ["/app/data"]
 

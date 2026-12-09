@@ -1,8 +1,15 @@
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata && mkdir -p /app/data
+RUN apk add --no-cache ca-certificates tzdata \
+    && addgroup -g 1000 -S ohmynet \
+    && adduser -u 1000 -S -G ohmynet ohmynet \
+    && mkdir -p /app/data \
+    && chown -R 1000:1000 /app
+
 WORKDIR /app
 COPY ohmynet /usr/local/bin/ohmynet
 RUN chmod +x /usr/local/bin/ohmynet
+
+USER 1000:1000
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/ohmynet"]
 CMD ["serve", "--http", "0.0.0.0:8787", "--dir", "/app/data"]

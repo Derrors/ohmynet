@@ -45,12 +45,14 @@ make dev           # 查看前后端联合开发启动说明
 在两个终端中分别启动：
 
 ```bash
-# 终端 1：后端（默认监听 127.0.0.1:8787）
+# 终端 1：后端（默认仅监听 127.0.0.1:8787，默认不启用 CORS）
 CGO_ENABLED=0 go run ./cmd/ohmynet serve --dev --dir ./data
 
 # 终端 2：前端（Vite 开发服务器 127.0.0.1:5173，自动代理 /api 与 /_）
 cd web && pnpm dev
 ```
+
+`ohmynet serve` 仅提供 HTTP 控制面监听（不支持域名参数、不提供 `--https` 与自动签发证书；TLS 与公网入口由后续 M3 `ingress` 模块负责）。默认关闭 CORS，仅在确有跨源调试需求时通过 `--origins http://127.0.0.1:5173` 显式开启。
 
 ## 3. 目录结构
 
@@ -76,15 +78,30 @@ ohmynet/
 <dir>/
 ├── pb_data/               # PocketBase 主库与内部文件（data.db / auxiliary.db）
 ├── master.key             # 默认主密钥文件（base64 编码的 32 字节，权限 0600）
+├── setup.token            # 仅在未初始化期间存在的一次性初始化令牌（权限 0600，初始化后自动删除）
 └── traffic.db             # 预留给 M2 流量分析模块的独立 SQLite 文件（不放进 pb_data）
 ```
 
-## 4. 鉴权与 PocketBase 管理后台 `/_/`
+## 4. 鉴权、初始化令牌与 PocketBase 管理后台 `/_/`
 
-ohmynet 区分两套认证身份：
+### 首次初始化令牌（防抢先初始化）
 
-1. **ohmynet 业务用户（`users` 集合）**：面向控制面 Web UI 与业务 API（`/api/secrets`、`/api/audit` 等）。首次访问时通过 `/setup`（`POST /api/auth/setup`）创建首个管理员；一旦存在用户，初始化接口将永久拒绝调用。普通用户无法通过 PocketBase 集合接口直接读写 `users`、`secrets`、`audit_logs` 或 `snapshots`。
-2. **PocketBase Superuser（`_superusers` 集合）**：仅用于运维调试访问 PocketBase 内置管理后台 `/_/`。日常使用 ohmynet 无需创建 superuser；如确需访问 `/_/`，可通过命令行创建：
+首次以空数据库启动 `ohmynet serve` 时，服务端会生成一次性随机 `setup token`：
+- 打印在启动日志中（附带 `/setup?token=...` 链接）；
+- 同时写入 `<dir>/setup.token`（权限 `0600`），容器部署时可通过 `docker exec <container> cat /app/data/setup.token` 读取。
+
+调用 `POST /api/auth/setup`（或前端 `/setup` 页面）必须提交该令牌；创建首个管理员成功后，内存令牌与磁盘文件都会立即删除，后续任何初始化调用均被永久拒绝。
+
+### 两套身份与角色控制
+
+ohmynet 严格隔离两套认证身份：
+
+1. **ohmynet 业务用户（`users` 集合）**：面向控制面 Web UI 与业务 API（`/api/secrets`、`/api/audit` 等）。
+   - 支持 `admin` 与 `viewer` 两种角色；角色字段为空或未知时按最小权限（`viewer`）处理；
+   - 所有写操作（如密钥的创建、更新、删除）均要求 `admin` 角色；
+   - 原生 PocketBase `users` 密码登录接口已关闭，统一通过 `/api/auth/login`（带原子账号/IP 限流与审计）登录；
+   - 令牌有效期 24 小时，调用 `/api/auth/logout` 时会轮换该用户的 `tokenKey`，使旧令牌立即失效。
+2. **PocketBase Superuser（`_superusers` 集合）**：仅用于运维调试访问 PocketBase 内置管理后台 `/_/`，**不可调用 ohmynet 业务 API**（返回 403）。日常使用无需创建 superuser；如确需访问 `/_/`，可通过命令行创建：
 
 ```bash
 ./bin/ohmynet superuser upsert admin@example.com '<strong-password>' --dir ./data
@@ -92,17 +109,26 @@ ohmynet 区分两套认证身份：
 
 > 禁止在 `/_/` 管理后台中手工修改集合字段或 API 规则；所有表结构变更必须通过 `migrations/` 管理。
 
-## 5. 主密钥管理
+## 5. 主密钥管理与混合密钥防护
 
 主密钥按以下优先级加载：
 
 1. 环境变量 `OHMYNET_MASTER_KEY`（base64 编码的 32 字节）；
 2. 环境变量 `OHMYNET_MASTER_KEY_FILE` 指向的文本文件（首尾空白自动忽略，文件权限不得宽于 `0600`）；
-3. `<dir>/master.key`；若均不存在则以 `O_CREATE|O_EXCL` 和 `0600` 权限自动生成，并在日志中告警提醒备份路径（绝不打印密钥内容）。
+3. `<dir>/master.key`；**仅当 `secrets` 集合为空时**才会以 `O_CREATE|O_EXCL` 和 `0600` 权限自动生成，并在日志中告警提醒备份路径（绝不打印密钥内容）。
 
-> **重要提示**：请务必妥善备份主密钥。丢失主密钥将无法解密密钥库中已保存的外部凭据；更换为错误主密钥重启时，服务仍可启动且不会破坏原密文，但任何读取解密操作都会返回明确错误。
+保护机制：
+- **主密钥丢失保护**：若 `secrets` 集合中已存在加密记录但找不到任何主密钥来源，服务端将**直接报错退出**，提示需要恢复 `<dir>/master.key` 或环境变量，绝不静默生成新密钥。
+- **主密钥指纹校验**：首次加载主密钥时会将其单向指纹（`HMAC-SHA256` 前 16 字节 hex）持久化在内部 `_params` 表中。后续启动若加载了与指纹不一致的主密钥，服务不崩溃且保留全部原密文，但会进入「主密钥不匹配」保护态：拒绝新建密钥或修改密文值，`/api/health` 返回 `secrets_key_mismatch: true`，前端密钥库页面展示警告横幅。
 
-## 6. 远程 arm64 隔离部署测试
+> **重要提示**：请务必妥善备份主密钥，丢失后无法解密历史凭据。
+
+## 6. 容器运行说明
+
+- 根目录 `Dockerfile` 与 `deploy/arm-test/Dockerfile.runtime` 均以非 root 用户 `1000:1000` 运行。若以宿主机目录 bind-mount 挂载 `/app/data`，请确保宿主机目录对 UID/GID `1000:1000` 可写。
+- 根目录 `Dockerfile` 的默认 `CMD` 为 `serve --dir /app/data`，默认监听容器内 `127.0.0.1:8787`，仅适用于 `network_mode: host` 部署场景。如果使用默认桥接网络配合 `-p 127.0.0.1:8787:8787` 端口映射，请显式覆写命令为 `serve --http 0.0.0.0:8787 --dir /app/data`。
+
+## 7. 远程 arm64 隔离部署测试
 
 `deploy/arm-test/` 提供用于在远程 arm64 主机上进行隔离验证的 Compose 与脚本：
 
@@ -114,6 +140,9 @@ ohmynet 区分两套认证身份：
 ```bash
 # 示例（使用占位主机名；实际测试时请传入真实 SSH 配置名）
 TARGET_HOST=user@example.com OHMYNET_PORT=18787 ./deploy/arm-test/deploy.sh
+
+# 读取一次性初始化令牌（首次部署时）
+ssh user@example.com 'sudo docker exec ohmynet-test-app cat /app/data/setup.token'
 
 # 通过本地隧道访问
 ssh -N -L 18787:127.0.0.1:18787 user@example.com

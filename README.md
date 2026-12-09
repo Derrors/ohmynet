@@ -20,6 +20,8 @@ make build
 ./bin/ohmynet serve --dir ./data
 ```
 
+> 首次启动时会在日志中打印一次性初始化令牌并写入 `<dir>/setup.token`（权限 `0600`），用于 `/setup` 创建首个管理员。Docker 镜像默认监听 `127.0.0.1:8787`（适用于 `network_mode: host`）；使用桥接网络 `-p` 映射端口时请显式传入 `serve --http 0.0.0.0:8787 --dir /app/data`，详见 [docs/development.md](docs/development.md)。
+
 ## 免责声明
 
 - 本项目仅面向家庭自托管网络运维与学习研究。
