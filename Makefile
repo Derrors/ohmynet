@@ -1,0 +1,58 @@
+SHELL := /bin/bash
+
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+BUILD_TIME ?= $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+LDFLAGS := -s -w \
+	-X github.com/Derrors/ohmynet/internal/core/version.Version=$(VERSION) \
+	-X github.com/Derrors/ohmynet/internal/core/version.Commit=$(COMMIT) \
+	-X github.com/Derrors/ohmynet/internal/core/version.BuildTime=$(BUILD_TIME)
+
+.PHONY: web-install web-build build build-arm64 test lint dev clean
+
+web/node_modules: web/package.json web/pnpm-lock.yaml
+	cd web && pnpm install --frozen-lockfile
+	@touch web/node_modules
+
+web-install:
+	cd web && pnpm install --frozen-lockfile
+	@touch web/node_modules
+
+web-build: web/node_modules
+	cd web && pnpm build
+	rm -rf internal/webui/dist/*
+	cp -R web/dist/. internal/webui/dist/
+	@touch internal/webui/dist/.gitkeep
+
+build: web-build
+	mkdir -p bin
+	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/ohmynet ./cmd/ohmynet
+
+build-arm64: web-build
+	mkdir -p bin
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/ohmynet-linux-arm64 ./cmd/ohmynet
+
+test: web/node_modules
+	CGO_ENABLED=0 go test -count=1 ./...
+	cd web && pnpm test
+
+lint: web/node_modules
+	@unformatted=$$(gofmt -l cmd internal migrations); \
+	if [ -n "$$unformatted" ]; then \
+		echo "The following Go files are not formatted with gofmt:"; \
+		echo "$$unformatted"; \
+		exit 1; \
+	fi
+	CGO_ENABLED=0 go vet ./...
+	cd web && pnpm typecheck && pnpm lint
+
+dev:
+	@echo "Start backend and frontend dev servers in two separate terminals:"
+	@echo "  Terminal 1 (backend, 127.0.0.1:8787): CGO_ENABLED=0 go run ./cmd/ohmynet serve --dev --dir ./data"
+	@echo "  Terminal 2 (frontend, 127.0.0.1:5173): cd web && pnpm dev"
+	@echo "Vite automatically proxies /api and /_ requests to http://127.0.0.1:8787."
+
+clean:
+	rm -rf bin web/dist internal/webui/dist/*
+	@touch internal/webui/dist/.gitkeep

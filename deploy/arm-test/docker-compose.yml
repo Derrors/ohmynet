@@ -1,0 +1,30 @@
+name: ohmynet-test
+
+services:
+  ohmynet:
+    build:
+      context: .
+      dockerfile: Dockerfile.runtime
+    image: ohmynet-test:local
+    container_name: ohmynet-test-app
+    restart: unless-stopped
+    cpus: 1.0
+    mem_limit: 1g
+    ports:
+      - "127.0.0.1:${OHMYNET_PORT:-18787}:8787"
+    environment:
+      - OHMYNET_MASTER_KEY_FILE=/app/data/master.key
+    volumes:
+      - ohmynet-test-data:/app/data
+    networks:
+      - ohmynet-test-net
+    command: ["serve", "--http", "0.0.0.0:8787", "--dir", "/app/data"]
+
+volumes:
+  ohmynet-test-data:
+    name: ohmynet-test-data
+
+networks:
+  ohmynet-test-net:
+    name: ohmynet-test-net
+    driver: bridge

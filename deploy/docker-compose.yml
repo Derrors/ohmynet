@@ -1,0 +1,14 @@
+# ohmynet 示例部署配置（参考 docs/design.md §8）
+# 仅作生产 NAS 参考模板，本地开发测试请勿直接运行 host 网络容器。
+services:
+  ohmynet:
+    image: ghcr.io/<owner>/ohmynet:<version>
+    container_name: ohmynet
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./data:/app/data
+      - /path/to/mihomo/config:/mihomo
+    environment:
+      - OHMYNET_MASTER_KEY_FILE=/app/data/master.key
+    command: ["serve", "--http", "127.0.0.1:8787", "--dir", "/app/data"]
