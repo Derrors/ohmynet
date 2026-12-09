@@ -1,0 +1,431 @@
+# ohmynet 设计文档
+
+> 状态：草案 v0.2 · 2026-12-09（v0.2：流量分析由「集成 neko-master」改为「移植进 ohmynet」）
+
+## 1. 定位
+
+ohmynet 是一个面向**「运营商光猫 + 家用路由器 + NAS」家庭网络**的统一控制面，自托管在 NAS 上，把分散在光猫后台、路由器后台、代理客户端、frp、DDNS、证书工具里的配置和状态收拢到一处，并让它们**互相联动**。
+
+三根支柱：
+
+| 支柱 | 解决的问题 |
+|---|---|
+| **可达性** | 把家里的服务暴露出去：DDNS、证书、frp 穿透、IPv6 直连、统一入口 |
+| **代理** | 订阅、节点、分组、规则、按设备分发，发布到 mihomo |
+| **观测** | 网络环境诊断、流量分析、设备清单、拓扑 |
+
+### 核心差异化
+
+不是把几个工具的界面拼到一起，而是**用一个声明联动多个系统**。典型例子：
+
+> 「把 `nas:5000` 暴露为 `nas.example.com`」
+> → 选择路径（IPv6 直连 / frp / 端口转发）→ 更新 DNS 记录 → 签发证书 → 配置 frp → 在 mihomo 里加直连规则与 fake-ip 过滤 → 把 frps 地址排除出 TUN
+
+这些步骤今天都要在 4~5 个地方手工完成，并且彼此之间的依赖关系（例如「加了 frps 就要改 mihomo 的 TUN 排除」）只存在于使用者脑子里。
+
+### 非目标
+
+- 不提供任何代理节点、订阅或机场服务；代理模块只做**配置管理**。
+- 不重写数据面引擎：mihomo、frp、ACME 客户端都复用现成实现。
+- 不追求覆盖所有路由器型号：优先标准协议，厂商适配以插件形式由社区贡献。
+- 不在开源仓库中提供光猫/路由器的破解、解锁、开 telnet 等手段。
+
+## 2. 参考环境
+
+首个开发与验证环境（也是国内最常见的家庭网络形态）：
+
+```
+       Internet
+          │
+   ┌──────┴──────┐
+   │ 运营商光猫    │  路由模式，拨号在光猫上
+   └──────┬──────┘
+          │  私网地址 → 路由器 WAN（双重 NAT，无公网 IPv4）
+   ┌──────┴──────┐
+   │ 家用 Wi-Fi 7  │  支持 UPnP IGD，无 OpenWrt
+   │   路由器      │  下发公网 IPv6（PD）
+   └──────┬──────┘
+          │
+   ┌──────┴──────┐
+   │ 轻管理交换机  │
+   └──┬───────┬──┘
+      │       │
+   ┌──┴──┐  其他设备（走 NAS 上 mihomo 的 mixed-port）
+   │ NAS │  Docker：mihomo(TUN, host 网络)、neko-master、podux、其他服务
+   └─────┘
+   + 1~N 台公网 VPS（运行 frps）
+```
+
+由此得出的约束：
+
+1. **无公网 IPv4 且双重 NAT** → IPv4 入站只能靠 frp；端口转发路径对该环境不可用，但对开源用户仍需保留。
+2. **有公网 IPv6** → 存在免费的 IPv6 直连路径，但运营商常封锁家宽入站 80/443，需使用非标端口。
+3. **NAS 上 mihomo 开启 TUN + auto-route** → ohmynet 自身的网络探测（公网 IP 回显、SSDP/mDNS 组播）会被 TUN 劫持，必须**显式绑定物理网卡/源地址**。
+4. 家用路由器与光猫没有官方 API → 先走标准协议（UPnP IGD、ARP/NDP、mDNS、SSDP），厂商接口只做可选插件。
+
+## 3. 总体架构
+
+```
+              浏览器（ohmynet Web UI，neko-master 设计语言）
+                              │ HTTPS / WS
+┌─────────────────────────────▼───────────────────────────────────────┐
+│ ohmynet（Go 单二进制，PocketBase，Docker host 网络，运行在 NAS）       │
+│                                                                      │
+│  core      鉴权 · 密钥库 · 审计 · 快照/回滚 · Reconciler · 调度 · 通知  │
+│  ───────────────────────────────────────────────────────────────────  │
+│  netdiag   ddns   acme   ingress   tunnel   exposure                 │
+│  mihomo    proxy  traffic  geoip   device   agent-client             │
+└──┬──────────────────────┬────────────┬───────────┬──────────────┬────┘
+   │                      │            │           │              │
+   │ 配置文件 + controller │ DNS API    │ UPnP/ARP  │ 内嵌 frpc     │ HTTPS(mTLS)
+   │ API + /connections WS │            │  /Web     │              │
+   ▼                      ▼            ▼           ▼              ▼
+ mihomo              Cloudflare/    路由器/光猫   frps ◄──────── ohmynet-agent
+ (容器)               阿里云 DNS                  (VPS 上，agent 内嵌 frps)
+```
+
+### 设计原则
+
+1. **只编排，不重写引擎。** frpc/frps 以 Go 库内嵌；mihomo 作为外部进程通过配置文件 + controller API 管理；ACME 用 lego。
+2. **声明式 + 先预览后应用。** 用户修改的是期望状态；Reconciler 生成 Plan（逐项 diff），确认后 Apply；每次 Apply 生成快照，可回滚。
+3. **控制面故障不影响数据面。** ohmynet 停机时，mihomo、frps 以及已下发的 DNS 记录、证书继续工作。唯一例外是内嵌的 frpc 和 ingress，它们与 ohmynet 同进程（与 podux 现状一致），需要可靠的重启策略。
+4. **能力驱动的适配器。** 每个设备/服务商适配器声明自己支持的能力，UI 和 Planner 按能力决定可用操作。
+5. **出站连接方向跟着公网走。** NAS 在双重 NAT 后，因此 **由 ohmynet 主动连接 VPS 上的 agent**（agent 有公网地址），而不是 agent 回连。
+6. **默认安全。** 管理界面只在局域网监听；所有凭据加密存储；写操作全部审计；管理界面永远不会被 Exposure 暴露，除非显式声明。
+
+## 4. 领域模型
+
+存储在 PocketBase（SQLite）中。首版只支持单站点，表结构预留 `site` 字段以便将来扩展多站点。
+
+```
+Secret ─────────────┐ 被以下对象引用（API 永不返回明文）
+                    │
+DNSProvider ──< DNSRecord >── IPSource
+    │                 ▲
+    └──< Certificate  │ owned_by
+                ▲     │
+Device ──< Service ──< Exposure >── FrpServer ──< FrpProxy
+  │                       │
+  │                       └──> MihomoInstance（联动规则）
+  └── adapter / capabilities
+
+MihomoInstance ──< ProxyProfile（订阅、节点、分组、规则、设备输出）
+MihomoInstance ──< 流量数据（traffic.db，按 instance 分区）
+
+Snapshot · AuditLog · Job · Notification
+```
+
+| 实体 | 关键字段 | 说明 |
+|---|---|---|
+| `Secret` | name, kind, ciphertext, nonce | AES-256-GCM 加密，主密钥来自环境变量或 0600 文件 |
+| `DNSProvider` | type(`cloudflare`/`aliyun`/`dnspod`), credential→Secret, zones | DDNS 与 ACME DNS-01 共用 |
+| `IPSource` | kind(`interface`/`upnp_wan`/`http_echo`/`neighbor`/`static`), params | 获取 IP 的方式；`neighbor` 用于按 MAC 取其他设备的 IPv6 |
+| `DNSRecord` | provider, zone, name, type(A/AAAA/CNAME), source, ttl, owned_by | `owned_by` 指向 Exposure 或为空（手动 DDNS），避免两处互相覆盖 |
+| `Certificate` | domains, provider, not_after, storage, deploy_targets | 到期前 30 天自动续签 |
+| `Device` | name, kind(`ont`/`router`/`switch`/`host`/`client`), mac, ips, vendor, adapter, capabilities, last_seen | 设备清单，也为流量分析提供「IP→设备名」 |
+| `Service` | device, name, scheme, host, port | 内网中的一个服务 |
+| `Exposure` | service, hostname, strategy, tls_mode, access, status | **核心实体**，见 §5.6 |
+| `FrpServer` / `FrpProxy` | 与 podux 一致 | 由共享的 frp 引擎包管理 |
+| `MihomoInstance` | config_path, controller_url, secret→Secret, managed_blocks | 被 proxy、exposure、traffic 三个模块共同引用 |
+| `Snapshot` | module, target, content, parent, applied_at | 配置版本，支持 diff 与回滚 |
+
+### Reconciler 接口（草案）
+
+```go
+type Change struct {
+    Module     string // 负责执行该步骤的模块名，Executor 据此路由（不解析 Target 字符串）
+    Target     string // 例如 "dns:cloudflare:nas.example.com/AAAA"，用于展示与审计
+    Op         string // create | update | delete | noop
+    Before     any    // 回滚所需的原状态
+    After      any
+    Reversible bool
+}
+
+type Plan struct {
+    ID      string
+    Source  string // 触发来源：exposure:<id> / ddns:<id> / proxy:<id>
+    Changes []Change
+    Warns   []string
+}
+
+type Module interface {
+    Name() string
+    Plan(ctx context.Context, desired any) (*Plan, error)
+    Observe(ctx context.Context) (any, error) // 观测实际状态，用于漂移检测
+    ApplyChange(ctx context.Context, c Change) error  // 必须幂等
+    RevertChange(ctx context.Context, c Change) error // 依据 c.Before 恢复；必须幂等
+}
+
+// Executor 持有按 Name() 注册的模块，逐条执行 Plan.Changes；
+// 失败或 ctx 取消时，按逆序对已成功且 Reversible 的步骤调用 RevertChange。
+```
+
+模块不提供整份 Plan 的 Apply：执行、回滚、审计统一由 Executor 负责，这样 Exposure 聚合多个模块的 Change 后，可以统一预览、按依赖顺序应用，任一步失败时按逆序回滚可回滚的步骤。
+
+## 5. 模块设计
+
+### 5.1 core
+
+- **鉴权**：PocketBase 内置用户体系；首次访问引导创建管理员（沿用 podux 的做法）；支持 OTP/MFA；登录限流。
+- **密钥库**：见 `Secret`；导出备份时密钥保持加密。
+- **审计**：所有 Apply、登录、密钥读取都会记录。
+- **通知**：沿用 podux 的通知渠道（Webhook、企业微信、钉钉、飞书、Telegram、Bark、邮件）。
+- **调度**：DDNS 轮询、证书续签、订阅刷新、诊断巡检。
+
+### 5.2 netdiag：网络环境诊断（第一个功能）
+
+| 检查项 | 方法 |
+|---|---|
+| 默认网关、路由器 | 路由表 + SSDP 发现 UPnP IGD（**绑定物理网卡源地址**，避开 TUN） |
+| 路由器 WAN 地址 | UPnP `GetExternalIPAddress` |
+| 公网出口 IPv4 | 多个 HTTP 回显源取多数，**绑定源地址直连**，避免拿到代理节点的 IP |
+| NAT 类型判定 | WAN 为私网 → 双重 NAT；为 `100.64.0.0/10` → CGNAT；与公网出口一致 → 有公网 IPv4 |
+| IPv6 | 全局地址、前缀长度、区分稳定地址与临时地址、前缀变化历史 |
+| 入站可达性 | 请 VPS agent 从外网反向探测 IPv6:端口 和 frps 代理端口；识别运营商封锁的端口 |
+| TUN 干扰 | 检测 mihomo TUN 是否劫持组播/局域网网段，给出 `route-exclude-address` 建议 |
+
+输出：一份环境画像 + 可用的暴露路径 + 改进建议（例如「光猫改桥接，由路由器拨号」「向运营商申请公网 IPv4」）。Exposure 的 `auto` 策略依赖这份画像。
+
+### 5.3 ddns
+
+- 服务商：首版支持 **Cloudflare、阿里云 DNS**，随后支持 DNSPod。接口：`ListRecords / Upsert / Delete`。
+- IP 来源：网卡地址（IPv6 只取非临时的全局地址）、UPnP WAN、HTTP 回显、邻居表（按 MAC 取其他设备的 IPv6）、静态值。
+- 只在 IP 变化时更新；更新后查询权威 DNS 校验；失败指数退避并发送通知。
+- 记录所有权：Exposure 生成的记录带 `owned_by`，手动 DDNS 不能覆盖这些记录，反之亦然。
+
+### 5.4 acme
+
+- 基于 lego，复用 `DNSProvider` 凭据走 DNS-01（家宽 80/443 不可达，因此不使用 HTTP-01）。
+- 证书存储在 ohmynet 数据目录；部署目标包括 ingress（进程内热加载）和文件导出（给其他服务使用）。
+
+### 5.5 ingress：统一入口
+
+一个内置的 Go 反向代理（`httputil.ReverseProxy` + 基于 SNI 的 `GetCertificate`），是**唯一的 TLS 终止点**：
+
+```
+IPv6 访客 ──► NAS [::]:<非标端口> ─┐
+                                   ├─► ingress（TLS 终止，按 Host 路由）──► 内网服务
+IPv4 访客 ──► VPS frps:443 ──frp──┘     （frp 使用 https 类型透传 TLS，VPS 看不到明文）
+```
+
+- 两条路径共用同一张证书和同一套路由；以后的访问控制（Basic Auth、IP 白名单、ForwardAuth）也只需在这一处实现。
+- 也支持「frpc 直连后端、不经过 ingress」的简单模式，兼容 podux 用户的习惯。
+
+### 5.6 exposure（核心）
+
+```yaml
+service: nas-web            # → 192.168.x.x:5000
+hostname: nas.example.com
+strategy: auto              # auto | ipv6 | frp | hybrid | port_forward
+frp_server: vps-1
+tls: acme                   # acme | passthrough | none
+access: public              # public | basic_auth | lan_only
+```
+
+| 策略 | DNS | 数据路径 | 适用条件 |
+|---|---|---|---|
+| `ipv6` | AAAA → NAS 的 IPv6（跟随前缀变化） | 直连 ingress 的非标端口 | 有公网 IPv6，且路由器放行 IPv6 入站 |
+| `frp` | A（以及 VPS 支持时的 AAAA）→ VPS | frps → frpc → ingress | 总是可用 |
+| `hybrid` | A → VPS，AAAA → NAS | IPv6 访客直连，IPv4 访客走 frp | 端口必须一致；适合省 VPS 带宽 |
+| `port_forward` | A → 公网 IPv4 | 通过 UPnP 映射端口 | 诊断结果为有公网 IPv4 且无双重 NAT（参考环境不可用，UI 会显示原因） |
+
+每个策略都会附带的**联动**：
+
+1. **ACME**：为 hostname 签发证书并部署到 ingress。
+2. **mihomo**：添加 `DOMAIN,<hostname>,DIRECT` 规则，并把 hostname 写入 `dns.fake-ip-filter`，避免局域网访问自家域名时绕到代理节点。
+3. **mihomo TUN**：frps 的 IP 写入 `tun.route-exclude-address`。
+4. **流量分析**：这个域名在流量页面上标注为「自有服务」。
+
+### 5.7 tunnel：frp
+
+- frp 引擎**与 podux 共享**：podux 把 frpc 引擎从 `internal/` 抽到公开包（暂定 `github.com/Derrors/podux/pkg/frpengine`），按 semver 发版；ohmynet 作为依赖引用。
+- podux 继续作为「只管 frp」的轻量版独立发布；ohmynet 提供从 podux 导入配置的功能。
+- **ohmynet-agent**（VPS 端）：单二进制，内嵌 frps，提供：frps 的配置与重启、frps 的统计数据、入站可达性探测。ohmynet 通过 HTTPS + 双向 TLS（或预共享 token）主动连接 agent。
+
+### 5.8 mihomo：配置托管
+
+分两个阶段：
+
+- **阶段一（托管块）**：ohmynet 不接管整份配置，只基于 YAML AST（`yaml.v3` Node，保留注释）维护少量**带标记的托管条目**，包括 `route-exclude-address`、`fake-ip-filter` 和直连规则。每次修改都先 diff 预览、自动备份，再通过 controller `PUT /configs` 重载。
+- **阶段二（proxy 模块完整接管）**：见 §5.9，托管块升级为编译流水线中的一等输入。
+
+运行要求：ohmynet 容器挂载 mihomo 的配置目录；controller secret 存在密钥库里。
+
+### 5.9 proxy：代理配置
+
+流程参考 neko-cube（MIT）：
+
+```
+订阅源 → 抓取快照 → 解析/过滤/去重 → 地域分组 → 策略组/规则/Rule Provider/YAML 片段
+      → 编译 → 预览（diff + 告警）→ 写入 → 重载 → 恢复 Selector 选择
+                                    └→ 按设备生成订阅（可轮换 token）
+```
+
+- 首次启用时**导入现有 `config.yaml` 和节点文件作为基线**，让迁移无感。
+- 实时控制台（切换节点、测速、查看连接与日志）由 ohmynet 后端转发 controller API，浏览器不直接访问 mihomo。
+- 首版只支持 mihomo；保留编译中间表示，便于以后支持 sing-box。
+
+### 5.10 traffic：流量分析（首版必备，从 neko-master 移植）
+
+**策略：把 neko-master（MIT）的采集、聚合、查询和页面整体移植进 ohmynet，用 Go 重写后端，不再依赖外部 neko-master 服务。** 移植以 neko-master 的行为为准（数据模型、算法、测试用例），而不是逐行翻译。
+
+```
+mihomo /connections (WS) ──► collector ──► delta/baseline ──► aggregator ──► batch writer ──► traffic.db
+        （每个 MihomoInstance 一条订阅，与代理控制台共用）          │
+                                                                  └──► realtime hub ──► 浏览器 WS
+浏览器 ──► /api/traffic/*（查询，接口形状兼容 neko-master /api/stats/*）
+ingress / frpc（进程内）──► 入站流量计数 ──► aggregator（ohmynet 独有维度，M3 起）
+```
+
+**保留并移植的部分**
+
+| 子模块 | 内容 |
+|---|---|
+| collector | 订阅 mihomo `/connections`；心跳看门狗；断线重连；WS 不可用时回退 HTTP 轮询 |
+| delta / baseline | 累计计数转增量；采集器启动前已存在的连接只建立基线（避免重启尖峰）；计数器回退处理；连接关闭时结算最终增量；网关掉线时驱逐过期连接 |
+| normalize | 规则名清洗、代理链、域名（host / sniffHost）与目标 IP、来源 IP |
+| aggregator | 维度：域名、IP、代理、规则、设备（来源 IP）、国家、ASN；交叉维度：设备×域名、设备×IP、域名×代理、IP×代理、规则→代理映射、规则链流向；时间粒度：分钟、小时 |
+| writer | 单写协程，按时间间隔批量 upsert；退出时刷盘 |
+| geoip | **本地 MMDB**（City / ASN / Country，自动下载与定时更新）**和在线查询**（移植 neko-master 的在线查询实现：请求队列、限速、失败冷却、内存缓存与数据库缓存）。模式可选：`local` / `online` / `local_first`（本地查不到再在线），默认 `local_first`。**私有和保留地址永不发往在线服务**；设置页需提示「在线查询会把访问过的公网 IP 发给第三方」 |
+| query API | `/api/traffic/*`，覆盖 neko-master `/api/stats/*` 的全部查询（约 30 个），参数与返回结构尽量兼容，便于前端组件直接移植 |
+| realtime | WebSocket 推送实时速率、活动连接与增量统计 |
+| retention | 分钟级 / 小时级数据分别设置保留期，定时清理 |
+
+**不移植的部分**：ClickHouse（家庭场景 SQLite 足够）、Surge 采集、neko-master 自带的鉴权与后端管理（由 ohmynet 的 core 与 `MihomoInstance` 取代）、agent 模式（以后并入 ohmynet-agent）、showcase 模式。
+
+**存储**：流量数据使用**独立的 SQLite 文件 `traffic.db`**（WAL 模式，纯 Go 驱动以保持 `CGO_ENABLED=0`），不放进 PocketBase 主库，避免高频写入与业务数据争用锁，备份和保留策略也可分开。表结构以 neko-master 的 schema 为基础，去掉上述不移植部分对应的表。
+
+**ohmynet 独有的增强**
+
+- 来源 IP 通过 `Device` 清单显示为设备名；
+- `Exposure` 的域名标注为「自有服务」；
+- M3 起，ingress 和内嵌 frpc 在进程内统计**入站流量**，按 Exposure / frp 隧道新增维度（neko-master 只能看到经过 mihomo 的出站流量）。
+
+**迁移与验证**
+
+- 提供 `ohmynet traffic import-neko --from <stats.db>`，把现有 neko-master 的历史数据导入 `traffic.db`。
+- **并行对照**：上线后让 ohmynet 与 neko-master 同时订阅同一个 mihomo，运行至少 7 天，按日对比各维度总量（目标偏差 ≤1%）；对照通过后再停用 neko-master。
+- neko-master 的 29 个测试文件作为行为样例移植成 Go 测试。
+
+**署名**：在 `NOTICE` 和 README 中注明采集逻辑与界面移植自 neko-master（MIT），保留其版权声明；建议公开发布前告知原作者。
+
+### 5.11 device：设备管理
+
+| 适配器 | 能力 | 阶段 |
+|---|---|---|
+| `upnp-igd`（通用） | `wan_status`、`port_mapping` | M1 起（netdiag 先用，端口映射以后用） |
+| `discovery`（通用） | ARP/NDP 邻居表（netlink）、mDNS、SSDP、OUI 厂商识别；结合 mihomo 连接的来源 IP | M5 |
+| `zte-ont-web`（插件） | 光猫只读：PON 状态、光功率、WAN 地址、在线时长 | M5 |
+| `zte-router-web`（插件） | 客户端列表、DHCP 静态分配 | M5 之后，可选 |
+
+适配器接口：
+
+```go
+type Adapter interface {
+    Capabilities() []Capability
+    Probe(ctx context.Context) (*DeviceInfo, error)
+}
+// 按能力实现可选接口：WANStatusReader、PortMapper、ClientLister、LeaseManager ...
+```
+
+## 6. 前端
+
+**目标：首版 UI/UX 沿用 neko-master 的设计。**
+
+| 选择 | 方案 | 理由 |
+|---|---|---|
+| 构建 | **Vite + React 19 + TypeScript** | 产物为静态文件，通过 `embed.FS` 打进 Go 二进制（与 podux 一致）；neko-master 的页面大多是客户端组件，移植成本低 |
+| 设计系统 | Tailwind 4 + shadcn/ui（Radix）+ lucide | 与 neko-master 相同，直接复用其设计变量（`@theme`）和 `components/ui` |
+| 数据 | TanStack Query + 原生 WebSocket hook | 与 neko-master 相同 |
+| 图表/可视化 | Recharts、@xyflow/react（拓扑）、react-simple-maps（地图）、framer-motion | 与 neko-master 相同 |
+| 路由 | React Router 7 | 与 podux 相同 |
+| 国际化 | i18next（中文 / 英文） | 与 podux 相同；移植 neko-master 文案时转换消息格式 |
+| 主题 | 浅色 / 深色 / 跟随系统 | 与 neko-master 一致 |
+
+移植时需要替换的 Next.js 依赖：`next/link`、`next/image`、`next-intl`、`next-themes`、`[locale]` 路由以及 PWA 插件。
+
+信息架构（侧边栏）：
+
+```
+概览        环境画像 · 实时速率 · 告警
+流量        概览 / 域名 / IP / 代理 / 规则 / 设备 / 地区   ← neko-master 移植
+可达性      服务暴露 / frp / DDNS / 证书 / 入口
+代理        订阅 / 节点 / 分组 / 规则 / 设备订阅 / 控制台
+设备        清单 / 拓扑 / 光猫 / 路由器
+诊断        网络环境 / 连通性测试
+设置        用户 · 密钥 · 通知 · 集成（mihomo 实例、DNS 服务商、VPS agent）· GeoIP · 备份
+```
+
+## 7. 安全
+
+- 主密钥：`OHMYNET_MASTER_KEY` 环境变量或 0600 权限的文件；丢失则无法解密密钥库（文档中明确说明）。
+- 管理界面默认只监听局域网；ingress 使用独立端口；管理界面不在可暴露的服务列表中。
+- 外部系统（mihomo、DNS 服务商、agent、在线 GeoIP）的凭据只在后端使用，不下发给浏览器。
+- 所有写操作需要预览确认，并写入审计日志。
+- 设备订阅 token 可轮换，停用后立即失效。
+- 开源分发：README 中加入免责声明，代理模块只做配置管理。
+
+## 8. 部署
+
+```yaml
+services:
+  ohmynet:
+    image: ghcr.io/<owner>/ohmynet:<version>
+    network_mode: host          # ingress 监听、组播发现、读取邻居表都需要
+    volumes:
+      - ./data:/app/data
+      - /path/to/mihomo/config:/mihomo   # 托管 mihomo 配置
+    environment:
+      - OHMYNET_MASTER_KEY_FILE=/app/data/master.key
+```
+
+运行时需要的能力：读取 netlink 邻居表；绑定源地址发送组播。不需要 `NET_ADMIN`（TUN 仍由 mihomo 容器负责）。
+
+## 9. 仓库结构
+
+```
+ohmynet/
+├── cmd/
+│   ├── ohmynet/            # 控制面
+│   └── ohmynet-agent/      # VPS agent（内嵌 frps）
+├── internal/
+│   ├── core/               # auth, secret, audit, snapshot, reconcile, notify, schedule
+│   ├── netdiag/
+│   ├── ddns/               # provider/{cloudflare,aliyun}, ipsource/
+│   ├── acme/
+│   ├── ingress/
+│   ├── tunnel/             # 适配 podux/pkg/frpengine
+│   ├── exposure/
+│   ├── mihomo/             # 配置 AST 编辑、controller 客户端
+│   ├── proxy/
+│   ├── traffic/            # collector, delta, aggregator, writer, query, realtime, importer（移植自 neko-master）
+│   ├── geoip/              # 本地 MMDB + 在线查询 + 缓存
+│   ├── device/             # adapter/{upnp,zte_ont,...}, discovery/
+│   └── agentproto/         # ohmynet ↔ agent 协议
+├── migrations/             # PocketBase 迁移
+├── web/                    # Vite + React
+├── docs/
+├── NOTICE                  # 第三方署名（neko-master、neko-cube 等）
+└── LICENSE                 # Apache-2.0
+```
+
+## 10. 路线图
+
+| 里程碑 | 内容 | 验收（在参考环境上） |
+|---|---|---|
+| **M0 骨架** | 仓库、PocketBase、鉴权、密钥库、审计、快照框架；前端外壳（neko-master 设计系统、布局、主题、国际化） | 能登录，界面风格与 neko-master 一致 |
+| **M1 诊断 + DDNS** | netdiag；Cloudflare + 阿里云 DDNS（IPv4/IPv6、IP 来源） | 正确识别双重 NAT、无公网 IPv4、有公网 IPv6；AAAA 记录跟随前缀变化 |
+| **M2a 流量后端** | collector、delta/baseline、aggregator、writer、geoip（本地 + 在线）、query API、realtime、retention、neko-master 数据导入；移植 neko-master 测试 | 移植的测试全部通过；与 neko-master 并行对照 7 天，按日各维度总量偏差 ≤1% |
+| **M2b 流量页面** | 移植 neko-master 全部流量页面（概览、域名、IP、代理、规则、设备、地区地图、实时）；设备名增强 | 日常看流量不再需要打开 neko-master，可以停用其容器 |
+| **M3 可达性** | podux 抽出 frp 引擎；ohmynet-agent；ACME；ingress；Exposure（`frp`/`ipv6`/`hybrid`）；mihomo 托管块联动 | 用 ohmynet 替代 podux 暴露现有服务；新增 frps 时 TUN 排除自动更新 |
+| **M4 代理** | 订阅、编译、发布、控制台、按设备订阅、导入现有配置 | 用 ohmynet 管理现有的 mihomo 配置 |
+| **M5 设备** | 设备发现、光猫只读适配、拓扑 | 设备清单完整，光猫状态可见 |
+| **M6 进阶** | 链路诊断、MCP server、`port_forward` 策略、评估自研流量采集 | — |
+
+## 11. 待定问题
+
+1. frp 引擎的共享方式：放在 podux 仓库的 `pkg/` 下，还是单独建仓库？（暂定前者）
+2. ingress 的 IPv6 对外端口选哪个，需要先实测运营商封锁了哪些端口（由 netdiag 完成）。
+3. VPS agent 与 ohmynet 之间的认证：双向 TLS 还是 token + TLS 证书固定？
+4. 上游 neko-master 后续的改进如何跟进：记录移植基准版本（commit），定期比对上游变更，择需移植。
+5. 项目名称与 Docker 镜像名称。
