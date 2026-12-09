@@ -1,0 +1,503 @@
+package secret_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/apis"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
+)
+
+func randomKeyB64(t *testing.T, n int) string {
+	t.Helper()
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+func TestLoadOrGenerateMasterKey(t *testing.T) {
+	t.Run("auto_generate_0600_and_warn_without_key_leak", func(t *testing.T) {
+		dir := t.TempDir()
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+		mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+			DataRootDir:    dir,
+			UseExplicitEnv: true,
+			Logger:         logger,
+		})
+		if err != nil {
+			t.Fatalf("auto generate: %v", err)
+		}
+		if len(mk.Bytes) != secret.MasterKeySize {
+			t.Fatalf("expected 32 bytes, got %d", len(mk.Bytes))
+		}
+
+		keyPath := filepath.Join(dir, secret.DefaultMasterKeyFilename)
+		info, err := os.Stat(keyPath)
+		if err != nil {
+			t.Fatalf("stat generated key: %v", err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 permissions, got %04o", info.Mode().Perm())
+		}
+
+		// 日志应告警并包含路径，但绝不包含密钥内容。
+		logOut := logBuf.String()
+		if !strings.Contains(logOut, keyPath) {
+			t.Fatalf("expected warning log to mention path %q, got: %s", keyPath, logOut)
+		}
+		keyB64 := base64.StdEncoding.EncodeToString(mk.Bytes)
+		if strings.Contains(logOut, keyB64) {
+			t.Fatalf("log must NEVER contain master key material")
+		}
+
+		// 再次加载应复用同一密钥，不覆盖已有文件。
+		mk2, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+			DataRootDir:    dir,
+			UseExplicitEnv: true,
+		})
+		if err != nil {
+			t.Fatalf("reload key: %v", err)
+		}
+		if !bytes.Equal(mk.Bytes, mk2.Bytes) {
+			t.Fatalf("expected reloaded key to match existing key")
+		}
+	})
+
+	t.Run("priority_env_over_file_over_default", func(t *testing.T) {
+		dir := t.TempDir()
+		defaultKey := randomKeyB64(t, 32)
+		fileKey := randomKeyB64(t, 32)
+		envKey := randomKeyB64(t, 32)
+
+		defaultPath := filepath.Join(dir, secret.DefaultMasterKeyFilename)
+		if err := os.WriteFile(defaultPath, []byte(defaultKey+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		customPath := filepath.Join(dir, "custom.key")
+		if err := os.WriteFile(customPath, []byte("  "+fileKey+"\r\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 优先级 1：OHMYNET_MASTER_KEY
+		mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+			DataRootDir:    dir,
+			EnvKey:         envKey,
+			EnvKeyFile:     customPath,
+			UseExplicitEnv: true,
+		})
+		if err != nil {
+			t.Fatalf("load env key: %v", err)
+		}
+		if base64.StdEncoding.EncodeToString(mk.Bytes) != envKey {
+			t.Fatalf("expected env key to win")
+		}
+
+		// 优先级 2：OHMYNET_MASTER_KEY_FILE（并验证首尾空白裁剪）
+		mk, err = secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+			DataRootDir:    dir,
+			EnvKeyFile:     customPath,
+			UseExplicitEnv: true,
+		})
+		if err != nil {
+			t.Fatalf("load env file key: %v", err)
+		}
+		if base64.StdEncoding.EncodeToString(mk.Bytes) != fileKey {
+			t.Fatalf("expected file key to win")
+		}
+
+		// 优先级 3：默认 <dir>/master.key
+		mk, err = secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+			DataRootDir:    dir,
+			UseExplicitEnv: true,
+		})
+		if err != nil {
+			t.Fatalf("load default key: %v", err)
+		}
+		if base64.StdEncoding.EncodeToString(mk.Bytes) != defaultKey {
+			t.Fatalf("expected default key to be loaded")
+		}
+	})
+
+	t.Run("reject_wide_permissions", func(t *testing.T) {
+		dir := t.TempDir()
+		keyPath := filepath.Join(dir, secret.DefaultMasterKeyFilename)
+		if err := os.WriteFile(keyPath, []byte(randomKeyB64(t, 32)+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(keyPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+			DataRootDir:    dir,
+			UseExplicitEnv: true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "permissions") {
+			t.Fatalf("expected insecure permissions error, got: %v", err)
+		}
+	})
+
+	t.Run("reject_wrong_length_or_bad_base64", func(t *testing.T) {
+		dir := t.TempDir()
+		_, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+			DataRootDir:    dir,
+			EnvKey:         randomKeyB64(t, 16),
+			UseExplicitEnv: true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "32 bytes") {
+			t.Fatalf("expected wrong length error, got: %v", err)
+		}
+
+		_, err = secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+			DataRootDir:    dir,
+			EnvKey:         "!!!not-base64!!!",
+			UseExplicitEnv: true,
+		})
+		if err == nil {
+			t.Fatalf("expected base64 error")
+		}
+	})
+}
+
+func setupSecretTestEnv(t *testing.T) (core.App, *audit.Service, *secret.Service, http.Handler, string) {
+	t.Helper()
+	rootDir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	auditSvc := audit.NewService(app, nil)
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+		DataRootDir:    rootDir,
+		UseExplicitEnv: true,
+	})
+	if err != nil {
+		t.Fatalf("load key: %v", err)
+	}
+
+	secSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatalf("new secret service: %v", err)
+	}
+
+	pbRouter, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+	se := &core.ServeEvent{App: app, Router: pbRouter}
+	secSvc.RegisterRoutes(se)
+
+	mux, err := pbRouter.BuildMux()
+	if err != nil {
+		t.Fatalf("build mux: %v", err)
+	}
+
+	// 创建一个普通用户用于测试鉴权与 API。
+	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := core.NewRecord(usersCol)
+	u.SetEmail("admin@example.com")
+	u.SetPassword("StrongPass123!")
+	u.Set("role", "admin")
+	if err := app.Save(u); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := u.NewAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return app, auditSvc, secSvc, mux, tok
+}
+
+func TestSecretCRUDAPIAndNoPlaintextOrCiphertextLeak(t *testing.T) {
+	app, auditSvc, secSvc, mux, token := setupSecretTestEnv(t)
+	ctx := context.Background()
+	const plainValue = "test-cloudflare-token-9f8e7d6c5b4a"
+
+	// 未登录访问 /api/secrets 返回 401。
+	req := httptest.NewRequest(http.MethodGet, "/api/secrets", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rec.Code)
+	}
+
+	// 普通用户直接访问 PocketBase 集合接口 /api/collections/secrets/records 返回 403。
+	req = httptest.NewRequest(http.MethodGet, "/api/collections/secrets/records", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on direct secrets collection API, got %d", rec.Code)
+	}
+
+	// 创建密钥。
+	createBody := `{"name":"cf-api","kind":"cloudflare","description":"DNS token","value":"` + plainValue + `"}`
+	req = httptest.NewRequest(http.MethodPost, "/api/secrets", strings.NewReader(createBody))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create failed (%d): %s", rec.Code, rec.Body.String())
+	}
+
+	var created secret.Metadata
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("unmarshal created: %v", err)
+	}
+	rawDBRec, err := app.FindRecordById(migrations.CollectionSecrets, created.ID)
+	if err != nil {
+		t.Fatalf("find raw secret record: %v", err)
+	}
+	storedCipher := rawDBRec.GetString("ciphertext")
+	storedNonce := rawDBRec.GetString("nonce")
+
+	// 校验数据库文件本身不含明文。
+	dbBytes, err := os.ReadFile(filepath.Join(app.DataDir(), "data.db"))
+	if err != nil {
+		t.Fatalf("read data.db: %v", err)
+	}
+	if bytes.Contains(dbBytes, []byte(plainValue)) {
+		t.Fatalf("data.db must NEVER contain plaintext secret value")
+	}
+
+	// 校验创建/列表/详情响应中绝不包含明文、密文或 nonce。
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{"create", "", rec.Body.String()},
+		{"list", "/api/secrets", ""},
+		{"detail", "/api/secrets/" + created.ID, ""},
+	} {
+		respText := tc.body
+		if tc.path != "" {
+			r := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			r.Header.Set("Authorization", "Bearer "+token)
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s failed (%d): %s", tc.name, w.Code, w.Body.String())
+			}
+			respText = w.Body.String()
+		}
+		for _, forbidden := range []string{plainValue, storedCipher, storedNonce, `"ciphertext"`, `"nonce"`, `"value"`} {
+			if strings.Contains(respText, forbidden) {
+				t.Fatalf("%s response leaked %q: %s", tc.name, forbidden, respText)
+			}
+		}
+	}
+
+	// 仅更新描述（value 留空）不应改动密文与 nonce。
+	req = httptest.NewRequest(http.MethodPatch, "/api/secrets/"+created.ID, strings.NewReader(`{"description":"updated desc","value":""}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch failed (%d): %s", rec.Code, rec.Body.String())
+	}
+	afterPatch, _ := app.FindRecordById(migrations.CollectionSecrets, created.ID)
+	if afterPatch.GetString("ciphertext") != storedCipher || afterPatch.GetString("nonce") != storedNonce {
+		t.Fatalf("empty value update must preserve existing ciphertext and nonce")
+	}
+
+	// 内部 Resolve 正确解密并记录调用模块审计（不含明文）。
+	resolved, err := secSvc.Resolve(secret.WithCaller(ctx, "ddns"), created.ID)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if resolved != plainValue {
+		t.Fatalf("resolved mismatch: got %q", resolved)
+	}
+
+	logs, err := auditSvc.Query(ctx, audit.QueryFilter{Action: audit.ActionSecretResolve})
+	if err != nil || logs.TotalItems != 1 {
+		t.Fatalf("expected 1 resolve audit log, got %+v, err=%v", logs, err)
+	}
+	if logs.Items[0].Actor != "system:ddns" || logs.Items[0].Result != audit.ResultOK {
+		t.Fatalf("unexpected resolve audit entry: %+v", logs.Items[0])
+	}
+	logJSON, _ := json.Marshal(logs.Items[0])
+	if strings.Contains(string(logJSON), plainValue) {
+		t.Fatalf("audit log must NEVER contain plaintext")
+	}
+
+	// 删除密钥。
+	req = httptest.NewRequest(http.MethodDelete, "/api/secrets/"+created.ID, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete failed (%d): %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSecretAADBindingPreventsCiphertextSwap(t *testing.T) {
+	app, _, secSvc, _, _ := setupSecretTestEnv(t)
+	ctx := context.Background()
+
+	s1, err := secSvc.Create(ctx, "u1", "192.0.2.1", secret.CreateInput{
+		Name:  "sec-one",
+		Value: "value-one",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := secSvc.Create(ctx, "u1", "192.0.2.1", secret.CreateInput{
+		Name:  "sec-two",
+		Value: "value-two",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟攻击者把 sec-one 的 ciphertext 与 nonce 复制到 sec-two 记录上。
+	rec1, _ := app.FindRecordById(migrations.CollectionSecrets, s1.ID)
+	rec2, _ := app.FindRecordById(migrations.CollectionSecrets, s2.ID)
+	rec2.Set("ciphertext", rec1.GetString("ciphertext"))
+	rec2.Set("nonce", rec1.GetString("nonce"))
+	if err := app.Save(rec2); err != nil {
+		t.Fatal(err)
+	}
+
+	// 因为 AAD 绑定了记录 ID，解密 sec-two 必须失败！
+	_, err = secSvc.Resolve(secret.WithCaller(ctx, "test"), s2.ID)
+	if !errors.Is(err, secret.ErrDecryptFailed) {
+		t.Fatalf("expected ErrDecryptFailed on copied ciphertext, got: %v", err)
+	}
+}
+
+func TestWrongMasterKeyDoesNotCrashOrCorruptCiphertext(t *testing.T) {
+	app, auditSvc, secSvc, _, _ := setupSecretTestEnv(t)
+	ctx := context.Background()
+
+	created, err := secSvc.Create(ctx, "u1", "192.0.2.1", secret.CreateInput{
+		Name:  "aliyun-ak",
+		Value: "top-secret-value",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before, _ := app.FindRecordById(migrations.CollectionSecrets, created.ID)
+	origCipher := before.GetString("ciphertext")
+	origNonce := before.GetString("nonce")
+
+	// 用另一把合法 32 字节主密钥构造新的 Service（模拟更换 master.key 重启）。
+	wrongKey, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+		EnvKey:         randomKeyB64(t, 32),
+		UseExplicitEnv: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongSvc, err := secret.NewService(app, wrongKey, auditSvc)
+	if err != nil {
+		t.Fatalf("service startup with different master key should not fail: %v", err)
+	}
+
+	// 元数据列表仍正常可读。
+	items, err := wrongSvc.List(ctx)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("list should succeed even with wrong master key: items=%+v err=%v", items, err)
+	}
+
+	// Resolve 应返回明确的解密错误，且绝不篡改或删除数据库中的原密文。
+	_, err = wrongSvc.Resolve(secret.WithCaller(ctx, "ddns"), created.ID)
+	if !errors.Is(err, secret.ErrDecryptFailed) {
+		t.Fatalf("expected ErrDecryptFailed, got: %v", err)
+	}
+
+	after, err := app.FindRecordById(migrations.CollectionSecrets, created.ID)
+	if err != nil {
+		t.Fatalf("secret record should still exist: %v", err)
+	}
+	if after.GetString("ciphertext") != origCipher || after.GetString("nonce") != origNonce {
+		t.Fatalf("ciphertext or nonce was modified on failed decrypt")
+	}
+
+	// 换回原主密钥后仍可正常解密。
+	val, err := secSvc.Resolve(secret.WithCaller(ctx, "ddns"), created.ID)
+	if err != nil || val != "top-secret-value" {
+		t.Fatalf("expected original key to still decrypt intact ciphertext: val=%q err=%v", val, err)
+	}
+}
+
+func TestSecretUpdateValueAndDuplicateName(t *testing.T) {
+	app, _, secSvc, mux, token := setupSecretTestEnv(t)
+	ctx := context.Background()
+
+	s, err := secSvc.Create(ctx, "u1", "192.0.2.1", secret.CreateInput{
+		Name:  "mihomo-secret",
+		Kind:  "mihomo",
+		Value: "old-secret-111",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 同名创建返回 409。
+	req := httptest.NewRequest(http.MethodPost, "/api/secrets", strings.NewReader(`{"name":"mihomo-secret","value":"other"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on duplicate name, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	before, _ := app.FindRecordById(migrations.CollectionSecrets, s.ID)
+	oldCipher := before.GetString("ciphertext")
+	oldNonce := before.GetString("nonce")
+
+	// 更新新值会重新生成随机 nonce 和密文。
+	req = httptest.NewRequest(http.MethodPatch, "/api/secrets/"+s.ID, strings.NewReader(`{"value":"new-secret-222"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on value update, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	after, _ := app.FindRecordById(migrations.CollectionSecrets, s.ID)
+	if after.GetString("ciphertext") == oldCipher || after.GetString("nonce") == oldNonce {
+		t.Fatalf("expected new ciphertext and nonce after value update")
+	}
+
+	got, err := secSvc.Resolve(secret.WithCaller(ctx, "mihomo"), s.ID)
+	if err != nil || got != "new-secret-222" {
+		t.Fatalf("expected new plaintext, got %q err=%v", got, err)
+	}
+}
+

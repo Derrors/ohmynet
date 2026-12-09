@@ -1,0 +1,99 @@
+package secret
+
+import (
+	"errors"
+	"net/http"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/apis"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+// RegisterRoutes 注册密钥库自定义接口，全部需要登录。
+func (s *Service) RegisterRoutes(se *core.ServeEvent) {
+	g := se.Router.Group("/api/secrets")
+	g.Bind(apis.RequireAuth())
+
+	g.GET("", s.handleList)
+	g.POST("", s.handleCreate)
+	g.GET("/{id}", s.handleGet)
+	g.PATCH("/{id}", s.handleUpdate)
+	g.PUT("/{id}", s.handleUpdate)
+	g.DELETE("/{id}", s.handleDelete)
+}
+
+func (s *Service) handleList(e *core.RequestEvent) error {
+	items, err := s.List(e.Request.Context())
+	if err != nil {
+		return e.InternalServerError("failed to list secrets", err)
+	}
+	return e.JSON(http.StatusOK, map[string]any{
+		"items": items,
+	})
+}
+
+func (s *Service) handleGet(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	meta, err := s.Get(e.Request.Context(), id)
+	if err != nil {
+		return mapServiceError(e, err)
+	}
+	return e.JSON(http.StatusOK, meta)
+}
+
+func (s *Service) handleCreate(e *core.RequestEvent) error {
+	var in CreateInput
+	if err := e.BindBody(&in); err != nil {
+		return e.BadRequestError("invalid request body", nil)
+	}
+
+	meta, err := s.Create(e.Request.Context(), requestActor(e), e.RealIP(), in)
+	if err != nil {
+		return mapServiceError(e, err)
+	}
+	return e.JSON(http.StatusCreated, meta)
+}
+
+func (s *Service) handleUpdate(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	var in UpdateInput
+	if err := e.BindBody(&in); err != nil {
+		return e.BadRequestError("invalid request body", nil)
+	}
+
+	meta, err := s.Update(e.Request.Context(), requestActor(e), e.RealIP(), id, in)
+	if err != nil {
+		return mapServiceError(e, err)
+	}
+	return e.JSON(http.StatusOK, meta)
+}
+
+func (s *Service) handleDelete(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	if err := s.Delete(e.Request.Context(), requestActor(e), e.RealIP(), id); err != nil {
+		return mapServiceError(e, err)
+	}
+	return e.NoContent(http.StatusNoContent)
+}
+
+func requestActor(e *core.RequestEvent) string {
+	if e.Auth != nil {
+		return e.Auth.Id
+	}
+	return ""
+}
+
+func mapServiceError(e *core.RequestEvent, err error) error {
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return e.NotFoundError("secret not found", nil)
+	case errors.Is(err, ErrAlreadyExists):
+		return e.JSON(http.StatusConflict, map[string]any{
+			"code":    http.StatusConflict,
+			"message": "secret name already exists",
+		})
+	case errors.Is(err, ErrInvalidInput):
+		return e.BadRequestError(err.Error(), nil)
+	default:
+		return e.InternalServerError("secret operation failed", nil)
+	}
+}
