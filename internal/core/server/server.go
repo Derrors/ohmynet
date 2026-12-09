@@ -221,6 +221,10 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 			}
 			RegisterHooks(svcs)
 
+			if _, _, err := svcs.Auth.EnsureSetupToken(cmd.Context(), rt.DataRootDir, httpAddr, rt.Logger); err != nil {
+				return fmt.Errorf("prepare setup token: %w", err)
+			}
+
 			rt.App.OnServe().BindFunc(func(se *core.ServeEvent) error {
 				RegisterRoutes(se, svcs, rt.webFS)
 				rt.Logger.Info("ohmynet server listening",
@@ -294,7 +298,6 @@ func NewServices(app core.App, masterKey *secret.MasterKey, logger *slog.Logger)
 // RegisterHooks 注册所有核心服务的 PocketBase 事件钩子。
 func RegisterHooks(svcs *Services) {
 	svcs.Audit.RegisterHooks()
-	svcs.Auth.RegisterHooks()
 }
 
 // RegisterRoutes 注册健康检查增强、核心业务路由与嵌入式 SPA 静态资源。

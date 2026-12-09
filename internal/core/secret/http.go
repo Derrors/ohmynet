@@ -4,21 +4,25 @@ import (
 	"errors"
 	"net/http"
 
-	"ganigeorgiev.com/pocketbase/pocketbase/apis"
+	"github.com/Derrors/ohmynet/internal/core/auth"
+
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// RegisterRoutes 注册密钥库自定义接口，全部需要登录。
+// RegisterRoutes 注册密钥库自定义接口。
+// 所有接口仅允许 ohmynet users 集合访问；写操作（创建/更新/删除）额外要求 admin 角色。
 func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	g := se.Router.Group("/api/secrets")
-	g.Bind(apis.RequireAuth())
+	g.Bind(auth.RequireUser())
 
 	g.GET("", s.handleList)
-	g.POST("", s.handleCreate)
 	g.GET("/{id}", s.handleGet)
-	g.PATCH("/{id}", s.handleUpdate)
-	g.PUT("/{id}", s.handleUpdate)
-	g.DELETE("/{id}", s.handleDelete)
+
+	adminOnly := auth.RequireRole(auth.RoleAdmin)
+	g.POST("", s.handleCreate).Bind(adminOnly)
+	g.PATCH("/{id}", s.handleUpdate).Bind(adminOnly)
+	g.PUT("/{id}", s.handleUpdate).Bind(adminOnly)
+	g.DELETE("/{id}", s.handleDelete).Bind(adminOnly)
 }
 
 func (s *Service) handleList(e *core.RequestEvent) error {

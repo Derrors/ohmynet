@@ -189,8 +189,15 @@ func TestAuditHTTPAuthAndImmutability(t *testing.T) {
 		t.Fatalf("expected 1 audit item, got %d", got.TotalItems)
 	}
 
-	// 普通用户和 superuser 都无法通过 API 修改或删除审计日志。
+	// 普通用户和 superuser 都无法通过 API 修改或删除审计日志；且 superuser token 不能调用业务 /api/audit。
 	suToken := createSuperuserToken(t, app)
+	req = httptest.NewRequest(http.MethodGet, "/api/audit", nil)
+	req.Header.Set("Authorization", "Bearer "+suToken)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for superuser token on business /api/audit, got %d", rec.Code)
+	}
 	for _, tc := range []struct {
 		name   string
 		token  string

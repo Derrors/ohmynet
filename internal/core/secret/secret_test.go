@@ -500,3 +500,65 @@ func TestSecretUpdateValueAndDuplicateName(t *testing.T) {
 		t.Fatalf("expected new plaintext, got %q err=%v", got, err)
 	}
 }
+
+func TestSecretRBACViewerAndSuperuserRejected(t *testing.T) {
+	app, _, _, mux, _ := setupSecretTestEnv(t)
+
+	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer := core.NewRecord(usersCol)
+	viewer.SetEmail("viewer@example.com")
+	viewer.SetPassword("StrongPass123!")
+	viewer.Set("role", "viewer")
+	if err := app.Save(viewer); err != nil {
+		t.Fatal(err)
+	}
+	viewerToken, err := viewer.NewAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// viewer 可以读取密钥列表，但写接口必须返回 403。
+	req := httptest.NewRequest(http.MethodGet, "/api/secrets", nil)
+	req.Header.Set("Authorization", "Bearer "+viewerToken)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("viewer GET /api/secrets expected 200, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/secrets", strings.NewReader(`{"name":"v-sec","value":"x"}`))
+	req.Header.Set("Authorization", "Bearer "+viewerToken)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("viewer POST /api/secrets expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// PocketBase superuser token 访问业务 /api/secrets 必须返回 403。
+	suCol, err := app.FindCollectionByNameOrId(core.CollectionNameSuperusers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	su := core.NewRecord(suCol)
+	su.SetEmail("super@example.com")
+	su.SetPassword("SuperPass123!")
+	if err := app.Save(su); err != nil {
+		t.Fatal(err)
+	}
+	suToken, err := su.NewAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/secrets", nil)
+	req.Header.Set("Authorization", "Bearer "+suToken)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("superuser GET /api/secrets expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

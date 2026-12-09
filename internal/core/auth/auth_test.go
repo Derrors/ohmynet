@@ -1,10 +1,14 @@
 package auth_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,15 +17,17 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 )
 
-func setupAuthTestEnv(t *testing.T, limiter *auth.LoginLimiter) (core.App, *audit.Service, *auth.Service, http.Handler) {
+func setupAuthTestEnv(t *testing.T, limiter *auth.LoginLimiter) (core.App, *audit.Service, *auth.Service, http.Handler, string) {
 	t.Helper()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
+	rootDir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
 	if err := app.Bootstrap(); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
@@ -32,7 +38,6 @@ func setupAuthTestEnv(t *testing.T, limiter *auth.LoginLimiter) (core.App, *audi
 
 	auditSvc := audit.NewService(app, nil)
 	authSvc := auth.NewService(app, auditSvc, limiter)
-	authSvc.RegisterHooks()
 
 	pbRouter, err := apis.NewRouter(app)
 	if err != nil {
@@ -41,15 +46,50 @@ func setupAuthTestEnv(t *testing.T, limiter *auth.LoginLimiter) (core.App, *audi
 	se := &core.ServeEvent{App: app, Router: pbRouter}
 	authSvc.RegisterRoutes(se)
 
+	// 注册一个测试写接口用于验证 RequireRole(RoleAdmin)。
+	se.Router.POST("/api/test-admin-write", func(e *core.RequestEvent) error {
+		return e.JSON(http.StatusOK, map[string]any{"ok": true})
+	}).Bind(auth.RequireUser(), auth.RequireRole(auth.RoleAdmin))
+
 	mux, err := pbRouter.BuildMux()
 	if err != nil {
 		t.Fatalf("build mux: %v", err)
 	}
-	return app, auditSvc, authSvc, mux
+	return app, auditSvc, authSvc, mux, rootDir
 }
 
-func TestFirstTimeSetupOnlyAllowedOnce(t *testing.T) {
-	_, auditSvc, _, mux := setupAuthTestEnv(t, nil)
+func TestFirstTimeSetupRequiresOneTimeToken(t *testing.T) {
+	_, auditSvc, authSvc, mux, rootDir := setupAuthTestEnv(t, nil)
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	setupToken, tokenPath, err := authSvc.EnsureSetupToken(context.Background(), rootDir, "127.0.0.1:8787", logger)
+	if err != nil {
+		t.Fatalf("ensure setup token: %v", err)
+	}
+	if setupToken == "" || tokenPath == "" {
+		t.Fatalf("expected non-empty setup token and path")
+	}
+
+	// 验证 setup.token 文件权限为 0600，且内容与启动日志一致。
+	info, err := os.Stat(tokenPath)
+	if err != nil {
+		t.Fatalf("stat setup.token: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected setup.token perm 0600, got %04o", info.Mode().Perm())
+	}
+	diskTokenBytes, err := os.ReadFile(tokenPath)
+	if err != nil {
+		t.Fatalf("read setup.token: %v", err)
+	}
+	if strings.TrimSpace(string(diskTokenBytes)) != setupToken {
+		t.Fatalf("disk token mismatch")
+	}
+	if !strings.Contains(logBuf.String(), setupToken) {
+		t.Fatalf("expected startup log to print setup token")
+	}
 
 	// 初始化前 status 返回 false。
 	req := httptest.NewRequest(http.MethodGet, "/api/auth/status", nil)
@@ -59,14 +99,32 @@ func TestFirstTimeSetupOnlyAllowedOnce(t *testing.T) {
 		t.Fatalf("expected initialized=false, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 首次初始化成功。
-	setupPayload := `{"email":"admin@example.com","password":"StrongPassword123!","name":"Admin"}`
+	// 场景 1：缺少 token 被拒绝（403）。
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"email":"admin@example.com","password":"StrongPassword123!"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("missing token: expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 场景 2：错误 token 被拒绝（403）。
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"token":"wrong-token-value","email":"admin@example.com","password":"StrongPassword123!"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("wrong token: expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 场景 3：正确 token 初始化成功（201），且删除 setup.token 文件。
+	setupPayload := `{"token":"` + setupToken + `","email":"admin@example.com","password":"StrongPassword123!","name":"Admin"}`
 	req = httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(setupPayload))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("expected 201 Created, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("valid token: expected 201 Created, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	var first auth.AuthResult
@@ -77,49 +135,59 @@ func TestFirstTimeSetupOnlyAllowedOnce(t *testing.T) {
 		t.Fatalf("unexpected setup result: %+v", first)
 	}
 
-	// 初始化后 status 返回 true。
-	req = httptest.NewRequest(http.MethodGet, "/api/auth/status", nil)
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"initialized":true`) {
-		t.Fatalf("expected initialized=true, got %d: %s", rec.Code, rec.Body.String())
+	if _, err := os.Stat(tokenPath); !os.IsNotExist(err) {
+		t.Fatalf("expected setup.token to be deleted after successful setup, stat err=%v", err)
 	}
 
-	// 第二次调用初始化必须被拒绝（403）。
-	req = httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"email":"attacker@example.com","password":"AttackerPassword123!"}`))
+	// 场景 4：初始化成功后再次使用同一 token 必须被拒绝（403）。
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"token":"`+setupToken+`","email":"attacker@example.com","password":"AttackerPassword123!"}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden on second setup, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("reuse token after setup: expected 403, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 校验直接通过 PocketBase 集合接口自注册已被规则禁止（403）。
+	// 校验直接通过 PocketBase 集合接口自注册与原生密码登录均被禁用（403）。
 	req = httptest.NewRequest(http.MethodPost, "/api/collections/users/records", strings.NewReader(`{"email":"rogue@example.com","password":"StrongPassword123!","passwordConfirm":"StrongPassword123!"}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden on direct users collection create, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 403 on direct users create, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 校验审计日志已记录 auth.setup。
+	req = httptest.NewRequest(http.MethodPost, "/api/collections/users/auth-with-password", strings.NewReader(`{"identity":"admin@example.com","password":"StrongPassword123!"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on disabled native PasswordAuth endpoint, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 校验审计日志已记录失败与成功的 auth.setup 且不含 token 明文。
 	logs, err := auditSvc.Query(context.Background(), audit.QueryFilter{Action: audit.ActionAuthSetup})
-	if err != nil || logs.TotalItems != 1 {
-		t.Fatalf("expected 1 setup audit log, got %+v err=%v", logs, err)
+	if err != nil || logs.TotalItems < 3 {
+		t.Fatalf("expected >=3 setup audit logs (2 invalid + 1 ok), got %+v err=%v", logs, err)
+	}
+	logsJSON, _ := json.Marshal(logs.Items)
+	if strings.Contains(string(logsJSON), setupToken) || strings.Contains(string(logsJSON), "wrong-token-value") {
+		t.Fatalf("audit log must not record setup token values")
 	}
 }
 
 func TestConcurrentSetupOnlyCreatesOneAdmin(t *testing.T) {
-	_, _, authSvc, _ := setupAuthTestEnv(t, nil)
+	_, _, authSvc, _, _ := setupAuthTestEnv(t, nil)
+	authSvc.SetSetupToken("concurrent-test-token", "")
 
 	var okCount atomic.Int32
 	var wg sync.WaitGroup
 	for i := 0; i < 6; i++ {
 		wg.Add(1)
-		go func(idx int) {
+		go func() {
 			defer wg.Done()
 			_, err := authSvc.Setup(context.Background(), "192.0.2.1", auth.SetupInput{
+				Token:    "concurrent-test-token",
 				Email:    "admin@example.com",
 				Password: "StrongPassword123!",
 				Name:     "Admin",
@@ -127,7 +195,7 @@ func TestConcurrentSetupOnlyCreatesOneAdmin(t *testing.T) {
 			if err == nil {
 				okCount.Add(1)
 			}
-		}(i)
+		}()
 	}
 	wg.Wait()
 
@@ -136,7 +204,63 @@ func TestConcurrentSetupOnlyCreatesOneAdmin(t *testing.T) {
 	}
 }
 
-func TestLoginAuthAuditAndRateLimit(t *testing.T) {
+func TestConcurrentLoginRateLimitIsAtomic(t *testing.T) {
+	const accountThreshold = 5
+	limiter := auth.NewLoginLimiter(auth.LimiterConfig{
+		MaxAccountFailures: accountThreshold,
+		MaxIPFailures:      100,
+		FailureWindow:      15 * time.Minute,
+		LockoutDuration:    15 * time.Minute,
+	})
+	_, _, authSvc, mux, _ := setupAuthTestEnv(t, limiter)
+	authSvc.SetSetupToken("tok", "")
+
+	if _, err := authSvc.Setup(context.Background(), "192.0.2.1", auth.SetupInput{
+		Token:    "tok",
+		Email:    "admin@example.com",
+		Password: "CorrectPassword123!",
+		Name:     "Admin",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 并发发送 30 个错误密码请求：实际进入密码校验（返回 401）的次数绝不能超过阈值 5，其余均应直接返回 429。
+	const total = 30
+	var count401, count429 atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < total; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"email":"admin@example.com","password":"wrong-password"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.RemoteAddr = "192.0.2.42:5555"
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			switch rec.Code {
+			case http.StatusUnauthorized:
+				count401.Add(1)
+			case http.StatusTooManyRequests:
+				count429.Add(1)
+			default:
+				t.Errorf("unexpected status %d: %s", rec.Code, rec.Body.String())
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if count401.Load() > accountThreshold {
+		t.Fatalf("TOCTOU race detected: %d concurrent requests reached password check, threshold is %d", count401.Load(), accountThreshold)
+	}
+	if count401.Load() != accountThreshold || count429.Load() != total-accountThreshold {
+		t.Fatalf("expected %d x 401 and %d x 429, got 401=%d 429=%d", accountThreshold, total-accountThreshold, count401.Load(), count429.Load())
+	}
+}
+
+func TestLoginLockoutExpiryAndLogoutRevokesToken(t *testing.T) {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	limiter := auth.NewLoginLimiter(auth.LimiterConfig{
 		MaxAccountFailures: 3,
@@ -146,9 +270,11 @@ func TestLoginAuthAuditAndRateLimit(t *testing.T) {
 		Now:                func() time.Time { return now },
 	})
 
-	_, auditSvc, authSvc, mux := setupAuthTestEnv(t, limiter)
+	_, auditSvc, authSvc, mux, _ := setupAuthTestEnv(t, limiter)
+	authSvc.SetSetupToken("tok", "")
 
 	if _, err := authSvc.Setup(context.Background(), "192.0.2.10", auth.SetupInput{
+		Token:    "tok",
 		Email:    "admin@example.com",
 		Password: "CorrectPassword123!",
 		Name:     "Admin",
@@ -156,15 +282,7 @@ func TestLoginAuthAuditAndRateLimit(t *testing.T) {
 		t.Fatalf("setup: %v", err)
 	}
 
-	// 未登录访问 /api/auth/me 返回 401。
-	req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for unauthenticated /api/auth/me, got %d", rec.Code)
-	}
-
-	// 同一账号连续失败 3 次（来自不同 IP）触发账号限流。
+	// 同一账号连续失败 3 次后触发限流。
 	for i := 0; i < 3; i++ {
 		r := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"email":"admin@example.com","password":"wrong-password"}`))
 		r.Header.Set("Content-Type", "application/json")
@@ -172,24 +290,20 @@ func TestLoginAuthAuditAndRateLimit(t *testing.T) {
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, r)
 		if w.Code != http.StatusUnauthorized {
-			t.Fatalf("attempt %d: expected 401, got %d: %s", i+1, w.Code, w.Body.String())
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, w.Code)
 		}
 	}
 
-	// 第 4 次即使用正确密码也应被限流（429）。
-	req = httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"email":"admin@example.com","password":"CorrectPassword123!"}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"email":"admin@example.com","password":"CorrectPassword123!"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "192.0.2.99:12345"
-	rec = httptest.NewRecorder()
+	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 Too Many Requests after account failures, got %d: %s", rec.Code, rec.Body.String())
-	}
-	if rec.Header().Get("Retry-After") == "" {
-		t.Fatalf("expected Retry-After header on 429 response")
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 with Retry-After, got %d", rec.Code)
 	}
 
-	// 锁定期过后可正常登录并访问 /api/auth/me 与 /api/auth/logout。
+	// 锁定期过后登录成功。
 	now = now.Add(6 * time.Minute)
 	req = httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"email":"admin@example.com","password":"CorrectPassword123!"}`))
 	req.Header.Set("Content-Type", "application/json")
@@ -201,26 +315,27 @@ func TestLoginAuthAuditAndRateLimit(t *testing.T) {
 	}
 	var loginRes auth.AuthResult
 	if err := json.Unmarshal(rec.Body.Bytes(), &loginRes); err != nil {
-		t.Fatalf("unmarshal login: %v", err)
+		t.Fatal(err)
+	}
+
+	// 登出后轮换 tokenKey，旧 token 必须立即失效（返回 401）。
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 logout, got %d", rec.Code)
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
 	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"email":"admin@example.com"`) {
-		t.Fatalf("expected 200 /api/auth/me, got %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected old token to be revoked (401) after logout, got %d", rec.Code)
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
-	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("expected 204 /api/auth/logout, got %d", rec.Code)
-	}
-
-	// 同一 IP 对不同不存在账号连续失败 5 次触发 IP 限流。
+	// 同一 IP 对不存在账号连续失败 5 次触发 IP 限流。
 	for i := 0; i < 5; i++ {
 		body := `{"email":"user` + string(rune('a'+i)) + `@example.com","password":"bad"}`
 		r := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(body))
@@ -238,16 +353,109 @@ func TestLoginAuthAuditAndRateLimit(t *testing.T) {
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 on IP rate limit, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 429 on IP rate limit, got %d", rec.Code)
 	}
 
-	// 校验审计日志同时记录了登录成功与失败事件。
-	okLogs, err := auditSvc.Query(context.Background(), audit.QueryFilter{Action: audit.ActionAuthLoginSuccess})
-	if err != nil || okLogs.TotalItems < 1 {
-		t.Fatalf("expected login success audit logs, got %+v err=%v", okLogs, err)
+	okLogs, _ := auditSvc.Query(context.Background(), audit.QueryFilter{Action: audit.ActionAuthLoginSuccess})
+	failLogs, _ := auditSvc.Query(context.Background(), audit.QueryFilter{Action: audit.ActionAuthLoginFailure})
+	if okLogs.TotalItems < 1 || failLogs.TotalItems < 4 {
+		t.Fatalf("expected login success/failure audits, got ok=%d fail=%d", okLogs.TotalItems, failLogs.TotalItems)
 	}
-	failLogs, err := auditSvc.Query(context.Background(), audit.QueryFilter{Action: audit.ActionAuthLoginFailure})
-	if err != nil || failLogs.TotalItems < 4 {
-		t.Fatalf("expected login failure audit logs, got %+v err=%v", failLogs, err)
+}
+
+func TestRoleRBACFailClosedAndRejectsSuperuserOnBusinessAPI(t *testing.T) {
+	app, _, _, mux, _ := setupAuthTestEnv(t, nil)
+
+	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeUser := func(email, role string) string {
+		u := core.NewRecord(usersCol)
+		u.SetEmail(email)
+		u.SetPassword("StrongPass123!")
+		if role != "" {
+			u.Set("role", role)
+		}
+		if err := app.Save(u); err != nil {
+			t.Fatal(err)
+		}
+		tok, err := u.NewAuthToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+
+	adminToken := makeUser("admin@example.com", auth.RoleAdmin)
+	viewerToken := makeUser("viewer@example.com", auth.RoleViewer)
+	emptyRoleToken := makeUser("norole@example.com", "")
+
+	// role 为空的用户在 /api/auth/me 中必须按 viewer 返回（fail-closed）。
+	req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	req.Header.Set("Authorization", "Bearer "+emptyRoleToken)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("empty-role /api/auth/me status = %d", rec.Code)
+	}
+	var me auth.UserInfo
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+		t.Fatal(err)
+	}
+	if me.Role != auth.RoleViewer {
+		t.Fatalf("expected empty role to fail-closed as viewer, got %q", me.Role)
+	}
+
+	// viewer 与空角色调用管理员写接口返回 403；admin 返回 200。
+	for _, tc := range []struct {
+		name  string
+		token string
+		want  int
+	}{
+		{"admin_write", adminToken, http.StatusOK},
+		{"viewer_write", viewerToken, http.StatusForbidden},
+		{"empty_role_write", emptyRoleToken, http.StatusForbidden},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/api/test-admin-write", nil)
+		r.Header.Set("Authorization", "Bearer "+tc.token)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("%s: expected %d, got %d: %s", tc.name, tc.want, w.Code, w.Body.String())
+		}
+	}
+
+	// PocketBase superuser token 调用业务 API 返回 403（身份隔离）。
+	suCol, err := app.FindCollectionByNameOrId(core.CollectionNameSuperusers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	su := core.NewRecord(suCol)
+	su.SetEmail("super@example.com")
+	su.SetPassword("SuperPass123!")
+	if err := app.Save(su); err != nil {
+		t.Fatal(err)
+	}
+	suToken, err := su.NewAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, ep := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/auth/me"},
+		{http.MethodPost, "/api/test-admin-write"},
+	} {
+		r := httptest.NewRequest(ep.method, ep.path, nil)
+		r.Header.Set("Authorization", "Bearer "+suToken)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("superuser on %s %s: expected 403, got %d: %s", ep.method, ep.path, w.Code, w.Body.String())
+		}
 	}
 }

@@ -2,10 +2,17 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/mail"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -13,22 +20,30 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/migrations"
 
+	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/hook"
 	"golang.org/x/crypto/bcrypt"
 )
 
 const (
 	// MinPasswordLength 管理员与普通用户密码的最小长度要求。
 	MinPasswordLength = 8
-	// RoleAdmin 管理员角色。
+	// RoleAdmin 管理员角色（允许读与写操作）。
 	RoleAdmin = "admin"
-	// RoleViewer 只读角色。
+	// RoleViewer 只读角色（默认角色，无写操作权限）。
 	RoleViewer = "viewer"
+	// DefaultSetupTokenFilename 为未初始化时写入数据根目录的一次性初始化令牌文件名。
+	DefaultSetupTokenFilename = "setup.token"
+	// setupTokenRandomBytes 为一次性 setup token 的随机字节数（48 位十六进制字符）。
+	setupTokenRandomBytes = 24
 )
 
 var (
 	// ErrAlreadyInitialized 表示系统已存在用户，拒绝重复初始化。
 	ErrAlreadyInitialized = errors.New("system is already initialized")
+	// ErrInvalidSetupToken 表示未提供初始化令牌或令牌不匹配。
+	ErrInvalidSetupToken = errors.New("invalid or missing setup token")
 	// ErrInvalidInput 表示请求参数不合法。
 	ErrInvalidInput = errors.New("invalid auth input")
 	// ErrInvalidCredentials 表示邮箱或密码错误。
@@ -56,8 +71,9 @@ type UserInfo struct {
 	Role  string `json:"role"`
 }
 
-// SetupInput 定义首次初始化创建管理员的输入。
+// SetupInput 定义首次初始化创建管理员的输入，必须携带启动生成的一次性 token。
 type SetupInput struct {
+	Token    string `json:"token"`
 	Email    string `json:"email"`
 	Password string `json:"password"`
 	Name     string `json:"name"`
@@ -75,12 +91,48 @@ type AuthResult struct {
 	User  UserInfo `json:"user"`
 }
 
-// Service 实现用户初始化、登录鉴权与限流审计。
+// UserRole 返回用户记录的有效角色。
+// 遵循最小权限原则（fail-closed）：仅当 role 字段明确为 "admin" 时返回 admin，空值或未知值一律按 viewer 处理。
+func UserRole(r *core.Record) string {
+	if r != nil && r.GetString("role") == RoleAdmin {
+		return RoleAdmin
+	}
+	return RoleViewer
+}
+
+// RequireUser 要求请求已通过 ohmynet users 集合鉴权（拒绝未登录 401，拒绝 superuser 等其他集合 403）。
+func RequireUser() *hook.Handler[*core.RequestEvent] {
+	return apis.RequireAuth(migrations.CollectionUsers)
+}
+
+// RequireRole 要求请求用户为 ohmynet users 集合且具备指定角色之一，否则返回 403。
+func RequireRole(allowedRoles ...string) *hook.Handler[*core.RequestEvent] {
+	return &hook.Handler[*core.RequestEvent]{
+		Id: "ohmynetRequireRole",
+		Func: func(e *core.RequestEvent) error {
+			if e.Auth == nil {
+				return e.UnauthorizedError("The request requires valid record authorization token.", nil)
+			}
+			if e.Auth.Collection().Name != migrations.CollectionUsers {
+				return e.ForbiddenError("The authorized record is not allowed to perform this action.", nil)
+			}
+			role := UserRole(e.Auth)
+			if !slices.Contains(allowedRoles, role) {
+				return e.ForbiddenError("Insufficient permissions for this operation.", nil)
+			}
+			return e.Next()
+		},
+	}
+}
+
+// Service 实现用户一次性初始化、登录鉴权、令牌吊销与原子限流审计。
 type Service struct {
-	app     core.App
-	audit   audit.Recorder
-	limiter *LoginLimiter
-	setupMu sync.Mutex
+	app            core.App
+	audit          audit.Recorder
+	limiter        *LoginLimiter
+	setupMu        sync.Mutex
+	setupToken     string
+	setupTokenPath string
 }
 
 // NewService 创建认证服务实例。
@@ -95,63 +147,90 @@ func NewService(app core.App, recorder audit.Recorder, limiter *LoginLimiter) *S
 	}
 }
 
-// RegisterHooks 挂接 PocketBase 内置密码登录钩子，确保直接调用集合登录接口也受同一限流与审计约束。
-func (s *Service) RegisterHooks() {
-	s.app.OnRecordAuthWithPasswordRequest(migrations.CollectionUsers).BindFunc(func(e *core.RecordAuthWithPasswordRequestEvent) error {
-		ip := e.RealIP()
-		if ok, retryAfter := s.limiter.Allow(e.Identity, ip); !ok {
-			s.recordAudit(e.Request.Context(), audit.Event{
-				Actor:  normalizeAccount(e.Identity),
-				Action: audit.ActionAuthLoginFailure,
-				Target: normalizeAccount(e.Identity),
-				Result: audit.ResultError,
-				Detail: map[string]any{
-					"reason":      "rate_limited",
-					"retry_after": int(retryAfter.Seconds()),
-					"via":         "pocketbase",
-				},
-				IP: ip,
-			})
-			return e.TooManyRequestsError("Too many failed login attempts. Please try again later.", nil)
-		}
+// SetSetupToken 直接配置当前内存中的一次性 setup token 及关联文件路径（供测试或自定义启动流程使用）。
+func (s *Service) SetSetupToken(token, tokenPath string) {
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+	s.setupToken = strings.TrimSpace(token)
+	s.setupTokenPath = tokenPath
+}
 
-		err := e.Next()
-		if err != nil {
-			s.limiter.RecordFailure(e.Identity, ip)
-			actor := normalizeAccount(e.Identity)
-			if e.Record != nil {
-				actor = e.Record.Id
-			}
-			s.recordAudit(e.Request.Context(), audit.Event{
-				Actor:  actor,
-				Action: audit.ActionAuthLoginFailure,
-				Target: normalizeAccount(e.Identity),
-				Result: audit.ResultError,
-				Detail: map[string]any{
-					"reason": "invalid_credentials",
-					"via":    "pocketbase",
-				},
-				IP: ip,
-			})
+// EnsureSetupToken 在服务启动时检查初始化状态：
+//   - 若尚未初始化，则使用 crypto/rand 生成一次性 setup token，写入 <dataRootDir>/setup.token（0600），
+//     并在启动日志中打印 token、文件路径和带参初始化链接；
+//   - 若已初始化，则清理残留的 setup.token 文件，不生成任何 token。
+func (s *Service) EnsureSetupToken(_ context.Context, dataRootDir, httpAddr string, logger *slog.Logger) (string, string, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+
+	tokenPath := filepath.Join(dataRootDir, DefaultSetupTokenFilename)
+
+	count, err := s.countUsers(s.app)
+	if err != nil {
+		return "", "", err
+	}
+	if count > 0 {
+		s.setupToken = ""
+		s.setupTokenPath = ""
+		_ = os.Remove(tokenPath)
+		return "", "", nil
+	}
+
+	raw := make([]byte, setupTokenRandomBytes)
+	if _, err := rand.Read(raw); err != nil {
+		return "", "", fmt.Errorf("generate setup token: %w", err)
+	}
+	token := hex.EncodeToString(raw)
+
+	if err := writeTokenFile0600(tokenPath, token+"\n"); err != nil {
+		return "", "", err
+	}
+
+	s.setupToken = token
+	s.setupTokenPath = tokenPath
+
+	setupURL := ""
+	if httpAddr != "" {
+		setupURL = fmt.Sprintf("http://%s/setup?token=%s", httpAddr, token)
+	}
+	logger.Info("ohmynet is not initialized; use this one-time setup token to create the first administrator",
+		"setup_token", token,
+		"token_file", tokenPath,
+		"setup_url", setupURL,
+	)
+
+	return token, tokenPath, nil
+}
+
+func writeTokenFile0600(path, content string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create setup token directory: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("write setup token file %q: %w", path, err)
+	}
+	writeErr := func() error {
+		if err := f.Chmod(0o600); err != nil {
 			return err
 		}
-
-		s.limiter.RecordSuccess(e.Identity, ip)
-		if e.Record != nil {
-			s.recordAudit(e.Request.Context(), audit.Event{
-				Actor:  e.Record.Id,
-				Action: audit.ActionAuthLoginSuccess,
-				Target: e.Record.Id,
-				Result: audit.ResultOK,
-				Detail: map[string]any{
-					"email": e.Record.Email(),
-					"via":   "pocketbase",
-				},
-				IP: ip,
-			})
+		if _, err := f.WriteString(content); err != nil {
+			return err
 		}
-		return nil
-	})
+		return f.Sync()
+	}()
+	closeErr := f.Close()
+	if writeErr != nil {
+		return fmt.Errorf("write setup token file %q: %w", path, writeErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close setup token file %q: %w", path, closeErr)
+	}
+	return nil
 }
 
 // IsInitialized 返回系统中是否已存在至少一个 ohmynet 用户。
@@ -163,8 +242,35 @@ func (s *Service) IsInitialized(_ context.Context) (bool, error) {
 	return count > 0, nil
 }
 
-// Setup 创建首个管理员用户。若系统中已存在任意用户，必须拒绝调用（互斥锁 + 事务防并发抢先）。
+// Setup 校验一次性 setup token 后创建首个管理员用户。
+// 若已存在用户或 token 缺失/不匹配均拒绝调用；成功后立即销毁内存与磁盘上的 setup token。
 func (s *Service) Setup(ctx context.Context, ip string, in SetupInput) (*AuthResult, error) {
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+
+	count, err := s.countUsers(s.app)
+	if err != nil {
+		return nil, err
+	}
+	if count > 0 {
+		return nil, ErrAlreadyInitialized
+	}
+
+	provided := strings.TrimSpace(in.Token)
+	if s.setupToken == "" || provided == "" || subtle.ConstantTimeCompare([]byte(s.setupToken), []byte(provided)) != 1 {
+		s.recordAudit(ctx, audit.Event{
+			Actor:  "anonymous",
+			Action: audit.ActionAuthSetup,
+			Target: "setup",
+			Result: audit.ResultError,
+			Detail: map[string]any{
+				"reason": "invalid_setup_token",
+			},
+			IP: ip,
+		})
+		return nil, ErrInvalidSetupToken
+	}
+
 	email := strings.ToLower(strings.TrimSpace(in.Email))
 	if _, err := mail.ParseAddress(email); err != nil {
 		return nil, fmt.Errorf("%w: valid email is required", ErrInvalidInput)
@@ -181,16 +287,13 @@ func (s *Service) Setup(ctx context.Context, ip string, in SetupInput) (*AuthRes
 		}
 	}
 
-	s.setupMu.Lock()
-	defer s.setupMu.Unlock()
-
 	var created *core.Record
-	err := s.app.RunInTransaction(func(txApp core.App) error {
-		count, err := s.countUsers(txApp)
+	err = s.app.RunInTransaction(func(txApp core.App) error {
+		txCount, err := s.countUsers(txApp)
 		if err != nil {
 			return err
 		}
-		if count > 0 {
+		if txCount > 0 {
 			return ErrAlreadyInitialized
 		}
 
@@ -216,6 +319,14 @@ func (s *Service) Setup(ctx context.Context, ip string, in SetupInput) (*AuthRes
 		return nil, err
 	}
 
+	// 初始化成功后立即作废内存令牌并删除磁盘文件。
+	tokenPath := s.setupTokenPath
+	s.setupToken = ""
+	s.setupTokenPath = ""
+	if tokenPath != "" {
+		_ = os.Remove(tokenPath)
+	}
+
 	token, err := created.NewAuthToken()
 	if err != nil {
 		return nil, fmt.Errorf("generate auth token: %w", err)
@@ -239,14 +350,15 @@ func (s *Service) Setup(ctx context.Context, ip string, in SetupInput) (*AuthRes
 	}, nil
 }
 
-// Login 校验邮箱与密码，受账号与 IP 双重限流保护，成功或失败均写入审计日志。
+// Login 校验邮箱与密码，受账号与 IP 原子限流保护，成功或失败均写入审计日志。
 func (s *Service) Login(ctx context.Context, ip string, in LoginInput) (*AuthResult, time.Duration, error) {
 	email := normalizeAccount(in.Email)
 	if email == "" || in.Password == "" {
 		return nil, 0, fmt.Errorf("%w: email and password are required", ErrInvalidInput)
 	}
 
-	if ok, retryAfter := s.limiter.Allow(email, ip); !ok {
+	// 原子检查并预占失败次数，消除并发登录请求绕过限流的 TOCTOU 窗口。
+	if ok, retryAfter := s.limiter.Acquire(email, ip); !ok {
 		s.recordAudit(ctx, audit.Event{
 			Actor:  email,
 			Action: audit.ActionAuthLoginFailure,
@@ -268,7 +380,6 @@ func (s *Service) Login(ctx context.Context, ip string, in LoginInput) (*AuthRes
 		}
 		// 账号不存在时执行恒定开销比较以减少时序差异。
 		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(in.Password))
-		s.limiter.RecordFailure(email, ip)
 		s.recordAudit(ctx, audit.Event{
 			Actor:  email,
 			Action: audit.ActionAuthLoginFailure,
@@ -283,7 +394,6 @@ func (s *Service) Login(ctx context.Context, ip string, in LoginInput) (*AuthRes
 	}
 
 	if !rec.ValidatePassword(in.Password) {
-		s.limiter.RecordFailure(email, ip)
 		s.recordAudit(ctx, audit.Event{
 			Actor:  rec.Id,
 			Action: audit.ActionAuthLoginFailure,
@@ -321,11 +431,16 @@ func (s *Service) Login(ctx context.Context, ip string, in LoginInput) (*AuthRes
 	}, 0, nil
 }
 
-// RecordLogout 记录用户登出审计日志。
-func (s *Service) RecordLogout(ctx context.Context, user *core.Record, ip string) {
+// Logout 轮换该用户的 tokenKey 以立即吊销全部旧 token，并写入登出审计日志。
+func (s *Service) Logout(ctx context.Context, user *core.Record, ip string) error {
 	if user == nil {
-		return
+		return nil
 	}
+	user.RefreshTokenKey()
+	if err := s.app.Save(user); err != nil {
+		return fmt.Errorf("revoke user tokens on logout: %w", err)
+	}
+
 	s.recordAudit(ctx, audit.Event{
 		Actor:  user.Id,
 		Action: audit.ActionAuthLogout,
@@ -336,6 +451,7 @@ func (s *Service) RecordLogout(ctx context.Context, user *core.Record, ip string
 		},
 		IP: ip,
 	})
+	return nil
 }
 
 func (s *Service) countUsers(app core.App) (int, error) {
@@ -354,14 +470,10 @@ func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
 }
 
 func recordToUserInfo(r *core.Record) UserInfo {
-	role := r.GetString("role")
-	if role == "" {
-		role = RoleAdmin
-	}
 	return UserInfo{
 		ID:    r.Id,
 		Email: r.Email(),
 		Name:  r.GetString("name"),
-		Role:  role,
+		Role:  UserRole(r),
 	}
 }

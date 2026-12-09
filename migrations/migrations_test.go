@@ -36,6 +36,12 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	if users.Fields.GetByName("role") == nil {
 		t.Fatalf("expected role field on users collection")
 	}
+	if users.PasswordAuth.Enabled {
+		t.Fatalf("expected native PasswordAuth on users collection to be disabled")
+	}
+	if users.AuthToken.Duration != 86400 {
+		t.Fatalf("expected users AuthToken.Duration = 86400, got %d", users.AuthToken.Duration)
+	}
 
 	// 验证 secrets 集合与规则。
 	secrets, err := app.FindCollectionByNameOrId(migrations.CollectionSecrets)

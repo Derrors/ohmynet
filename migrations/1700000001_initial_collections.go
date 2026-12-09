@@ -60,6 +60,8 @@ func downInitialCollections(app core.App) error {
 		users.CreateRule = types.Pointer("")
 		users.UpdateRule = types.Pointer(ownerRule)
 		users.DeleteRule = types.Pointer(ownerRule)
+		users.PasswordAuth.Enabled = true
+		users.AuthToken.Duration = 604800
 		if err := app.Save(users); err != nil {
 			return fmt.Errorf("restore users collection: %w", err)
 		}
@@ -68,7 +70,9 @@ func downInitialCollections(app core.App) error {
 }
 
 // configureUsersCollection 收紧默认 users 集合规则并补充 role 字段。
-// 禁止匿名注册或直接通过集合 API 篡改用户，初始化与登录走受控自定义接口。
+// - 禁止匿名注册或直接通过集合 API 读写用户；
+// - 关闭 PocketBase 原生 PasswordAuth 接口，使 /api/auth/login 成为唯一登录入口（减少攻击面）；
+// - 缩短 AuthToken 有效期至 24 小时（登出时会进一步轮换 tokenKey 立即吊销）。
 func configureUsersCollection(app core.App) error {
 	users, err := app.FindCollectionByNameOrId(CollectionUsers)
 	if err != nil {
@@ -80,6 +84,8 @@ func configureUsersCollection(app core.App) error {
 	users.CreateRule = nil
 	users.UpdateRule = nil
 	users.DeleteRule = nil
+	users.PasswordAuth.Enabled = false
+	users.AuthToken.Duration = 86400
 
 	if users.Fields.GetByName("role") == nil {
 		users.Fields.Add(&core.SelectField{

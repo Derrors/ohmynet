@@ -6,20 +6,19 @@ import (
 	"net/http"
 	"strconv"
 
-	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
 // RegisterRoutes 注册认证与初始化相关 HTTP 路由。
 // 显式免登录接口：GET /api/auth/status、POST /api/auth/setup、POST /api/auth/login。
-// 其余接口均通过 apis.RequireAuth() 要求登录。
+// 其余接口仅允许已认证的 ohmynet users 集合访问（拒绝 superuser 混用）。
 func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.GET("/api/auth/status", s.handleStatus)
 	se.Router.POST("/api/auth/setup", s.handleSetup)
 	se.Router.POST("/api/auth/login", s.handleLogin)
 
-	se.Router.POST("/api/auth/logout", s.handleLogout).Bind(apis.RequireAuth())
-	se.Router.GET("/api/auth/me", s.handleMe).Bind(apis.RequireAuth())
+	se.Router.POST("/api/auth/logout", s.handleLogout).Bind(RequireUser())
+	se.Router.GET("/api/auth/me", s.handleMe).Bind(RequireUser())
 }
 
 func (s *Service) handleStatus(e *core.RequestEvent) error {
@@ -43,6 +42,8 @@ func (s *Service) handleSetup(e *core.RequestEvent) error {
 		switch {
 		case errors.Is(err, ErrAlreadyInitialized):
 			return e.ForbiddenError("system is already initialized", nil)
+		case errors.Is(err, ErrInvalidSetupToken):
+			return e.ForbiddenError(ErrInvalidSetupToken.Error(), nil)
 		case errors.Is(err, ErrInvalidInput):
 			return e.BadRequestError(err.Error(), nil)
 		default:
@@ -85,7 +86,9 @@ func (s *Service) handleLogin(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleLogout(e *core.RequestEvent) error {
-	s.RecordLogout(e.Request.Context(), e.Auth, e.RealIP())
+	if err := s.Logout(e.Request.Context(), e.Auth, e.RealIP()); err != nil {
+		return e.InternalServerError("failed to logout", err)
+	}
 	return e.NoContent(http.StatusNoContent)
 }
 

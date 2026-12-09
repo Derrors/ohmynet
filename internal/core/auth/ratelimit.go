@@ -1,4 +1,4 @@
-// Package auth 提供 ohmynet 用户初始化、登录认证与失败限流能力。
+// Package auth 提供 ohmynet 用户初始化、登录认证、角色鉴权与原子失败限流能力。
 package auth
 
 import (
@@ -34,7 +34,8 @@ type failureState struct {
 	lastActivity time.Time
 }
 
-// LoginLimiter 按账号与来源 IP 分别统计连续登录失败并在超限时拒绝尝试。
+// LoginLimiter 按账号与来源 IP 分别统计连续登录尝试并在超限时拒绝。
+// 通过 Acquire 在同一互斥锁内原子完成「锁定检查 + 预扣计数」，避免并发请求绕过限流。
 type LoginLimiter struct {
 	mu                 sync.Mutex
 	maxAccountFailures int
@@ -75,53 +76,62 @@ func NewLoginLimiter(cfg LimiterConfig) *LoginLimiter {
 	}
 }
 
-// Allow 判断当前账号与 IP 是否允许尝试登录；若被限流返回剩余锁定时间。
-func (l *LoginLimiter) Allow(account, ip string) (bool, time.Duration) {
+// Acquire 在锁内原子地检查是否已锁定，若未锁定则立即预占一次失败尝试计数。
+// 第 limit 次预占本身允许进入密码校验，同时置位锁定截止时间，
+// 从而保证即使大量请求同时到达，实际进入密码校验的次数也绝不超过阈值。
+func (l *LoginLimiter) Acquire(account, ip string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	now := l.now()
+	accKey := normalizeAccount(account)
+	ipKey := strings.TrimSpace(ip)
+
 	var maxRetry time.Duration
-
-	if key := normalizeAccount(account); key != "" {
-		if retry := l.checkLocked(l.accounts, key, now); retry > maxRetry {
+	if accKey != "" {
+		if retry := l.checkLocked(l.accounts, accKey, now); retry > maxRetry {
 			maxRetry = retry
 		}
 	}
-	if key := strings.TrimSpace(ip); key != "" {
-		if retry := l.checkLocked(l.ips, key, now); retry > maxRetry {
+	if ipKey != "" {
+		if retry := l.checkLocked(l.ips, ipKey, now); retry > maxRetry {
 			maxRetry = retry
 		}
 	}
-
 	if maxRetry > 0 {
 		return false, maxRetry
 	}
+
+	if accKey != "" {
+		l.incrementLocked(l.accounts, accKey, l.maxAccountFailures, now)
+	}
+	if ipKey != "" {
+		l.incrementLocked(l.ips, ipKey, l.maxIPFailures, now)
+	}
+	l.pruneExpiredLocked(now)
 	return true, 0
 }
 
-// RecordFailure 记录一次登录失败。
-func (l *LoginLimiter) RecordFailure(account, ip string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	now := l.now()
-	if key := normalizeAccount(account); key != "" {
-		l.record(l.accounts, key, l.maxAccountFailures, now)
-	}
-	if key := strings.TrimSpace(ip); key != "" {
-		l.record(l.ips, key, l.maxIPFailures, now)
-	}
-	l.pruneExpiredLocked(now)
-}
-
-// RecordSuccess 登录成功后清除该账号的失败计数。
-func (l *LoginLimiter) RecordSuccess(account, _ string) {
+// RecordSuccess 登录成功后清除该账号失败计数，并退回本次预占的 IP 尝试计数。
+func (l *LoginLimiter) RecordSuccess(account, ip string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	if key := normalizeAccount(account); key != "" {
 		delete(l.accounts, key)
+	}
+	if key := strings.TrimSpace(ip); key != "" {
+		if st, ok := l.ips[key]; ok {
+			if st.count > 0 {
+				st.count--
+			}
+			if st.count < l.maxIPFailures {
+				st.lockedUntil = time.Time{}
+			}
+			if st.count == 0 {
+				delete(l.ips, key)
+			}
+		}
 	}
 }
 
@@ -134,7 +144,7 @@ func (l *LoginLimiter) checkLocked(store map[string]*failureState, key string, n
 		if now.Before(st.lockedUntil) {
 			return st.lockedUntil.Sub(now)
 		}
-		// 锁定已过期，清理状态。
+		// 锁定已过期，清理旧桶。
 		delete(store, key)
 		return 0
 	}
@@ -144,7 +154,7 @@ func (l *LoginLimiter) checkLocked(store map[string]*failureState, key string, n
 	return 0
 }
 
-func (l *LoginLimiter) record(store map[string]*failureState, key string, limit int, now time.Time) {
+func (l *LoginLimiter) incrementLocked(store map[string]*failureState, key string, limit int, now time.Time) {
 	st, ok := store[key]
 	if !ok || now.Sub(st.windowStart) > l.failureWindow || (!st.lockedUntil.IsZero() && !now.Before(st.lockedUntil)) {
 		st = &failureState{
@@ -162,7 +172,6 @@ func (l *LoginLimiter) record(store map[string]*failureState, key string, limit 
 }
 
 func (l *LoginLimiter) pruneExpiredLocked(now time.Time) {
-	// 控制内存增长：只在记录数较大时清理过期桶。
 	if len(l.accounts)+len(l.ips) < 256 {
 		return
 	}
