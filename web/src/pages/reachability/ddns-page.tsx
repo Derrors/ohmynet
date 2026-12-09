@@ -687,8 +687,8 @@ export function DDNSPage() {
                                   }
                                 >
                                   {r.enabled
-                                    ? t("ddns.records.disabled")
-                                    : t("ddns.records.enabled")}
+                                    ? t("ddns.records.actionDisable")
+                                    : t("ddns.records.actionEnable")}
                                 </Button>
                                 <Button
                                   variant="ghost"
@@ -798,8 +798,8 @@ export function DDNSPage() {
                             }
                           >
                             {r.enabled
-                              ? t("ddns.records.disabled")
-                              : t("ddns.records.enabled")}
+                              ? t("ddns.records.actionDisable")
+                              : t("ddns.records.actionEnable")}
                           </Button>
                           <Button
                             variant="outline"

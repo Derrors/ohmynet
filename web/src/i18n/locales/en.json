@@ -405,6 +405,8 @@
       "actions": "Actions",
       "enabled": "Enabled",
       "disabled": "Paused",
+      "actionEnable": "Enable",
+      "actionDisable": "Pause",
       "statusOK": "Synced",
       "statusError": "Error",
       "statusPending": "Pending",

@@ -1013,16 +1013,21 @@ function ProfileView({
             {(profile.public_ipv4.results ?? []).map((r) => (
               <div
                 key={r.source}
-                className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 rounded-lg border border-border/60 px-3 py-2 text-xs"
+                className="rounded-lg border border-border/60 px-3 py-2 text-xs space-y-1"
               >
-                <span className="font-mono truncate">{r.source}</span>
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="font-mono font-medium">
-                    {r.ip || r.error || "-"}
-                  </span>
-                  <span className="text-muted-foreground tabular-nums">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono truncate min-w-0">{r.source}</span>
+                  <span className="text-muted-foreground tabular-nums shrink-0">
                     {r.latency_ms}ms
                   </span>
+                </div>
+                <div
+                  className={cn(
+                    "font-mono break-all",
+                    r.error ? "text-rose-500" : "font-medium",
+                  )}
+                >
+                  {r.ip || r.error || "-"}
                 </div>
               </div>
             ))}
