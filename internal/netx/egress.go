@@ -1,0 +1,254 @@
+package netx
+
+import (
+	"fmt"
+	"math"
+	"net/netip"
+	"sort"
+)
+
+// EgressInfo 描述选定的物理出口网卡及其 IPv4/IPv6 源地址与网关信息。
+type EgressInfo struct {
+	Interface   string       `json:"interface"`
+	LinkIndex   int          `json:"link_index"`
+	IPv4        netip.Addr   `json:"ipv4,omitempty"`
+	IPv4Prefix  int          `json:"ipv4_prefix,omitempty"`
+	GatewayV4   netip.Addr   `json:"gateway_v4,omitempty"`
+	IPv6        netip.Addr   `json:"ipv6,omitempty"`
+	IPv6Prefix  int          `json:"ipv6_prefix,omitempty"`
+	GatewayV6   netip.Addr   `json:"gateway_v6,omitempty"`
+	IPv6Addrs   []IPAddrInfo `json:"ipv6_addrs,omitempty"`
+	AllIPv4     []IPAddrInfo `json:"all_ipv4,omitempty"`
+	HardwareMAC string       `json:"hardware_mac,omitempty"`
+}
+
+// SelectPhysicalEgress 从 main 路由表（254）中查找默认路由并排除 TUN 设备，
+// 返回物理出口网卡、默认网关与优先源地址（IPv4 及稳定全局 IPv6）。
+func SelectPhysicalEgress(sys SysNet) (*EgressInfo, error) {
+	if sys == nil {
+		return nil, fmt.Errorf("%w: sysnet is nil", ErrNoPhysicalEgress)
+	}
+	links, err := sys.Links()
+	if err != nil {
+		return nil, fmt.Errorf("select physical egress: %w", err)
+	}
+
+	linkByIdx := make(map[int]LinkInfo, len(links))
+	linkByName := make(map[string]LinkInfo, len(links))
+	for _, lk := range links {
+		linkByIdx[lk.Index] = lk
+		linkByName[lk.Name] = lk
+	}
+
+	v4Routes, err := sys.Routes(RouteTableMain, FamilyV4)
+	if err != nil {
+		return nil, fmt.Errorf("read main ipv4 routes: %w", err)
+	}
+	v6Routes, _ := sys.Routes(RouteTableMain, FamilyV6)
+
+	resolveLink := func(r RouteInfo) (LinkInfo, bool) {
+		if r.LinkName != "" {
+			if lk, ok := linkByName[r.LinkName]; ok {
+				return lk, true
+			}
+		}
+		if r.LinkIndex != 0 {
+			if lk, ok := linkByIdx[r.LinkIndex]; ok {
+				return lk, true
+			}
+		}
+		return LinkInfo{}, false
+	}
+
+	pickDefault := func(routes []RouteInfo) (RouteInfo, LinkInfo, bool) {
+		type candidate struct {
+			route RouteInfo
+			link  LinkInfo
+		}
+		cands := make([]candidate, 0, len(routes))
+		for _, r := range routes {
+			if !r.IsDefault {
+				continue
+			}
+			if r.Table != 0 && r.Table != RouteTableMain {
+				continue
+			}
+			lk, ok := resolveLink(r)
+			if !ok {
+				continue
+			}
+			if lk.IsTUN || lk.IsLoopback {
+				continue
+			}
+			cands = append(cands, candidate{route: r, link: lk})
+		}
+		if len(cands) == 0 {
+			return RouteInfo{}, LinkInfo{}, false
+		}
+		sort.Slice(cands, func(i, j int) bool {
+			if cands[i].route.Metric != cands[j].route.Metric {
+				return cands[i].route.Metric < cands[j].route.Metric
+			}
+			if cands[i].link.Index != cands[j].link.Index {
+				return cands[i].link.Index < cands[j].link.Index
+			}
+			return cands[i].link.Name < cands[j].link.Name
+		})
+		return cands[0].route, cands[0].link, true
+	}
+
+	v4Route, v4Link, hasV4 := pickDefault(v4Routes)
+	v6Route, v6Link, hasV6 := pickDefault(v6Routes)
+
+	if !hasV4 && !hasV6 {
+		return nil, ErrNoPhysicalEgress
+	}
+
+	egressLink := v4Link
+	if !hasV4 {
+		egressLink = v6Link
+	}
+
+	info := &EgressInfo{
+		Interface:   egressLink.Name,
+		LinkIndex:   egressLink.Index,
+		HardwareMAC: egressLink.HardwareAddr,
+	}
+	if hasV4 && v4Route.Gw.IsValid() {
+		info.GatewayV4 = v4Route.Gw
+	}
+	if hasV6 && v6Link.Name == egressLink.Name && v6Route.Gw.IsValid() {
+		info.GatewayV6 = v6Route.Gw
+	} else if hasV6 && !hasV4 && v6Route.Gw.IsValid() {
+		info.GatewayV6 = v6Route.Gw
+	}
+
+	addrs, err := sys.Addrs(egressLink.Name)
+	if err != nil {
+		return nil, fmt.Errorf("read addresses on %q: %w", egressLink.Name, err)
+	}
+
+	v4Candidates := make([]IPAddrInfo, 0, 2)
+	v6All := make([]IPAddrInfo, 0, 4)
+	for _, a := range addrs {
+		if a.LinkName != "" && a.LinkName != egressLink.Name {
+			continue
+		}
+		if !a.IP.IsValid() {
+			continue
+		}
+		ip := a.IP.Unmap()
+		a.IP = ip
+		if ip.Is4() {
+			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || IsFakeIP(ip) {
+				continue
+			}
+			v4Candidates = append(v4Candidates, a)
+		} else if ip.Is6() {
+			v6All = append(v6All, a)
+		}
+	}
+
+	info.AllIPv4 = v4Candidates
+	info.IPv6Addrs = v6All
+
+	if len(v4Candidates) > 0 {
+		chosen := v4Candidates[0]
+		foundPref := false
+		if hasV4 && v4Route.Src.IsValid() {
+			for _, c := range v4Candidates {
+				if c.IP == v4Route.Src.Unmap() {
+					chosen = c
+					foundPref = true
+					break
+				}
+			}
+		}
+		if !foundPref {
+			sort.Slice(v4Candidates, func(i, j int) bool {
+				return v4Candidates[i].IP.Compare(v4Candidates[j].IP) < 0
+			})
+			chosen = v4Candidates[0]
+		}
+		info.IPv4 = chosen.IP
+		info.IPv4Prefix = chosen.PrefixLen
+	}
+
+	if stableV6, ok := SelectStableGlobalIPv6(v6All, nil); ok {
+		info.IPv6 = stableV6.IP
+		info.IPv6Prefix = stableV6.PrefixLen
+	}
+
+	return info, nil
+}
+
+// SelectStableGlobalIPv6 从地址列表中按确定性规则挑选首选稳定全局 IPv6 地址：
+//  1. 排除非 IPv6、非全局单播、临时地址（IFA_F_TEMPORARY）、已弃用地址（IFA_F_DEPRECATED）和 ULA（fc00::/7）；
+//  2. 若提供了 matchPrefix，则只保留落入该前缀内的地址；
+//  3. 优先选择剩余有效时间（ValidLft / PreferedLft）最长的地址；
+//  4. 有效期相同时按地址字节序升序排列，保证结果完全确定。
+func SelectStableGlobalIPv6(addrs []IPAddrInfo, matchPrefix *netip.Prefix) (IPAddrInfo, bool) {
+	candidates := make([]IPAddrInfo, 0, len(addrs))
+	for _, a := range addrs {
+		if !a.IP.IsValid() {
+			continue
+		}
+		ip := a.IP.Unmap()
+		if !ip.Is6() {
+			continue
+		}
+		if a.Scope != ScopeGlobal {
+			continue
+		}
+		if a.Temporary || a.Deprecated {
+			continue
+		}
+		if a.Flags&FlagIPv6Tentative != 0 {
+			continue
+		}
+		if !IsPublicGlobalIP(ip) {
+			continue
+		}
+		if matchPrefix != nil && matchPrefix.IsValid() && !matchPrefix.Contains(ip) {
+			continue
+		}
+		a.IP = ip
+		candidates = append(candidates, a)
+	}
+	if len(candidates) == 0 {
+		return IPAddrInfo{}, false
+	}
+
+	effectiveLifetime := func(a IPAddrInfo) uint64 {
+		if a.Permanent && a.ValidLft <= 0 {
+			return math.MaxUint32
+		}
+		if a.ValidLft < 0 {
+			return math.MaxUint32
+		}
+		return uint64(a.ValidLft)
+	}
+	effectivePreferred := func(a IPAddrInfo) uint64 {
+		if a.Permanent && a.PreferedLft <= 0 {
+			return math.MaxUint32
+		}
+		if a.PreferedLft < 0 {
+			return math.MaxUint32
+		}
+		return uint64(a.PreferedLft)
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		li, lj := effectiveLifetime(candidates[i]), effectiveLifetime(candidates[j])
+		if li != lj {
+			return li > lj
+		}
+		pi, pj := effectivePreferred(candidates[i]), effectivePreferred(candidates[j])
+		if pi != pj {
+			return pi > pj
+		}
+		return candidates[i].IP.Compare(candidates[j].IP) < 0
+	})
+
+	return candidates[0], true
+}

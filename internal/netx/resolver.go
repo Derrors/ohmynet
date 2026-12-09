@@ -1,0 +1,373 @@
+package netx
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"strings"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+const (
+	defaultDNSTimeout = 4 * time.Second
+)
+
+// Resolver 是绑定物理网卡源地址的自建 DNS 解析器。
+// 绝不依赖系统解析器（避免被宿主机 mihomo fake-ip DNS 劫持），并显式拒绝 198.18.0.0/15 响应。
+type Resolver struct {
+	upstreams []string
+	sourceV4  netip.Addr
+	sourceV6  netip.Addr
+	timeout   time.Duration
+	tracer    *Tracer
+}
+
+// NewResolver 创建自建 DNS 解析器。
+func NewResolver(upstreams []string, sourceV4, sourceV6 netip.Addr, timeout time.Duration, tracer *Tracer) *Resolver {
+	if len(upstreams) == 0 {
+		upstreams = DefaultDNSUpstreams
+	}
+	if timeout <= 0 {
+		timeout = defaultDNSTimeout
+	}
+	norm := make([]string, 0, len(upstreams))
+	for _, u := range upstreams {
+		if addr, _, err := NormalizeDNSUpstream(u); err == nil {
+			norm = append(norm, addr)
+		}
+	}
+	if len(norm) == 0 {
+		norm = append([]string(nil), DefaultDNSUpstreams...)
+	}
+	return &Resolver{
+		upstreams: norm,
+		sourceV4:  sourceV4.Unmap(),
+		sourceV6:  sourceV6.Unmap(),
+		timeout:   timeout,
+		tracer:    tracer,
+	}
+}
+
+// Upstreams 返回当前生效的规范化上游列表。
+func (r *Resolver) Upstreams() []string {
+	out := make([]string, len(r.upstreams))
+	copy(out, r.upstreams)
+	return out
+}
+
+// LookupIP 使用自建解析器查询主机名对应的真实 IP 列表。
+// family 支持 FamilyV4（仅 A）、FamilyV6（仅 AAAA）或 FamilyAny（A 与 AAAA）。
+// 任何结果落入 198.18.0.0/15 时返回 ErrDNSFakeIPHijack。
+func (r *Resolver) LookupIP(ctx context.Context, host string, family int) ([]netip.Addr, error) {
+	host = strings.TrimSpace(strings.TrimSuffix(host, "."))
+	if host == "" {
+		return nil, errors.New("empty hostname")
+	}
+
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if IsFakeIP(ip) {
+			return nil, fmt.Errorf("%w: literal %s", ErrDNSFakeIPHijack, ip)
+		}
+		if family == FamilyV4 && !ip.Is4() {
+			return nil, fmt.Errorf("address %s is not IPv4", ip)
+		}
+		if family == FamilyV6 && !ip.Is6() {
+			return nil, fmt.Errorf("address %s is not IPv6", ip)
+		}
+		return []netip.Addr{ip}, nil
+	}
+
+	var qtypes []uint16
+	switch family {
+	case FamilyV4:
+		qtypes = []uint16{dns.TypeA}
+	case FamilyV6:
+		qtypes = []uint16{dns.TypeAAAA}
+	default:
+		qtypes = []uint16{dns.TypeA, dns.TypeAAAA}
+	}
+
+	seen := make(map[netip.Addr]struct{}, 4)
+	addrs := make([]netip.Addr, 0, 4)
+	var lastErr error
+
+	for _, qt := range qtypes {
+		ips, err := r.queryIPRecords(ctx, host, qt)
+		if err != nil {
+			if errors.Is(err, ErrDNSFakeIPHijack) {
+				return nil, err
+			}
+			lastErr = err
+			continue
+		}
+		for _, ip := range ips {
+			if _, ok := seen[ip]; !ok {
+				seen[ip] = struct{}{}
+				addrs = append(addrs, ip)
+			}
+		}
+	}
+
+	if len(addrs) == 0 {
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("no DNS records found for %q (family=%d)", host, family)
+	}
+	return addrs, nil
+}
+
+// LookupNS 查询指定域名的权威名称服务器主机名列表。
+func (r *Resolver) LookupNS(ctx context.Context, zone string) ([]string, error) {
+	zone = strings.TrimSpace(strings.TrimSuffix(zone, "."))
+	if zone == "" {
+		return nil, errors.New("empty zone")
+	}
+	resp, err := r.exchangeAnyUpstream(ctx, zone, dns.TypeNS)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{})
+	out := make([]string, 0, len(resp.Answer))
+	for _, rr := range resp.Answer {
+		if ns, ok := rr.(*dns.NS); ok {
+			host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(ns.Ns)), ".")
+			if host != "" {
+				if _, exists := seen[host]; !exists {
+					seen[host] = struct{}{}
+					out = append(out, host)
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no NS records found for zone %q", zone)
+	}
+	return out, nil
+}
+
+// LookupAtServer 直接向指定 DNS 服务器（IP:port）查询 A 或 AAAA 记录（供 DDNS 权威校验使用）。
+func (r *Resolver) LookupAtServer(ctx context.Context, serverAddr, name string, family int) ([]netip.Addr, error) {
+	normServer, _, err := NormalizeDNSUpstream(serverAddr)
+	if err != nil {
+		return nil, err
+	}
+	qtype := dns.TypeA
+	if family == FamilyV6 {
+		qtype = dns.TypeAAAA
+	}
+	resp, err := r.exchangeServer(ctx, normServer, name, qtype)
+	if err != nil {
+		return nil, err
+	}
+	return extractIPAnswers(resp, qtype)
+}
+
+func (r *Resolver) queryIPRecords(ctx context.Context, host string, qtype uint16) ([]netip.Addr, error) {
+	resp, err := r.exchangeAnyUpstream(ctx, host, qtype)
+	if err != nil {
+		return nil, err
+	}
+	return extractIPAnswers(resp, qtype)
+}
+
+func extractIPAnswers(resp *dns.Msg, qtype uint16) ([]netip.Addr, error) {
+	out := make([]netip.Addr, 0, len(resp.Answer))
+	for _, rr := range resp.Answer {
+		switch v := rr.(type) {
+		case *dns.A:
+			if qtype != dns.TypeA {
+				continue
+			}
+			ip, ok := netip.AddrFromSlice(v.A)
+			if !ok {
+				continue
+			}
+			ip = ip.Unmap()
+			if IsFakeIP(ip) {
+				return nil, fmt.Errorf("%w: got %s", ErrDNSFakeIPHijack, ip)
+			}
+			out = append(out, ip)
+		case *dns.AAAA:
+			if qtype != dns.TypeAAAA {
+				continue
+			}
+			ip, ok := netip.AddrFromSlice(v.AAAA)
+			if !ok {
+				continue
+			}
+			ip = ip.Unmap()
+			out = append(out, ip)
+		}
+	}
+	return out, nil
+}
+
+func (r *Resolver) exchangeAnyUpstream(ctx context.Context, name string, qtype uint16) (*dns.Msg, error) {
+	var lastErr error
+	for _, srv := range r.upstreams {
+		host, _, err := net.SplitHostPort(srv)
+		if err != nil {
+			continue
+		}
+		srvIP, err := netip.ParseAddr(host)
+		if err != nil {
+			continue
+		}
+		srvIP = srvIP.Unmap()
+		if srvIP.Is6() && !srvIP.IsLoopback() && !r.sourceV6.IsValid() {
+			continue
+		}
+
+		resp, err := r.exchangeServer(ctx, srv, name, qtype)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if _, checkErr := extractIPAnswers(resp, qtype); errors.Is(checkErr, ErrDNSFakeIPHijack) {
+			return nil, checkErr
+		}
+		return resp, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("no usable DNS upstream available for %q", name)
+}
+
+func (r *Resolver) exchangeServer(ctx context.Context, serverAddr, name string, qtype uint16) (*dns.Msg, error) {
+	msg := new(dns.Msg)
+	msg.SetQuestion(dns.Fqdn(name), qtype)
+	msg.RecursionDesired = true
+
+	resp, err := r.exchangeProto(ctx, "udp", serverAddr, msg, name)
+	if err != nil {
+		tcpResp, tcpErr := r.exchangeProto(ctx, "tcp", serverAddr, msg, name)
+		if tcpErr == nil {
+			return tcpResp, nil
+		}
+		return nil, err
+	}
+	if resp.Truncated {
+		tcpResp, tcpErr := r.exchangeProto(ctx, "tcp", serverAddr, msg, name)
+		if tcpErr == nil {
+			return tcpResp, nil
+		}
+	}
+	return resp, nil
+}
+
+func (r *Resolver) exchangeProto(ctx context.Context, proto, serverAddr string, msg *dns.Msg, qname string) (*dns.Msg, error) {
+	host, _, err := net.SplitHostPort(serverAddr)
+	if err != nil {
+		return nil, err
+	}
+	srvIP, err := netip.ParseAddr(host)
+	if err != nil {
+		return nil, err
+	}
+	srvIP = srvIP.Unmap()
+
+	network := proto + "4"
+	if srvIP.Is6() {
+		network = proto + "6"
+	}
+
+	var localAddr net.Addr
+	if src := chooseSourceForTarget(srvIP, r.sourceV4, r.sourceV6); src.IsValid() {
+		if proto == "udp" {
+			localAddr = &net.UDPAddr{IP: net.IP(src.AsSlice())}
+		} else {
+			localAddr = &net.TCPAddr{IP: net.IP(src.AsSlice())}
+		}
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	dialer := &net.Dialer{
+		Timeout:   r.timeout,
+		LocalAddr: localAddr,
+	}
+	rawConn, err := dialer.DialContext(dialCtx, network, serverAddr)
+	if err != nil {
+		return nil, fmt.Errorf("dial dns %s (%s): %w", serverAddr, network, err)
+	}
+	defer func() { _ = rawConn.Close() }()
+
+	if r.tracer.Enabled() {
+		r.tracer.Log(TraceEvent{
+			Kind:       "dns",
+			Proto:      network,
+			Host:       strings.TrimSuffix(qname, "."),
+			LocalAddr:  addrString(rawConn.LocalAddr()),
+			RemoteAddr: addrString(rawConn.RemoteAddr()),
+		})
+	}
+
+	deadline, ok := dialCtx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(r.timeout)
+	}
+	_ = rawConn.SetDeadline(deadline)
+
+	dnsConn := &dns.Conn{Conn: rawConn}
+	if err := dnsConn.WriteMsg(msg); err != nil {
+		return nil, fmt.Errorf("write dns query to %s: %w", serverAddr, err)
+	}
+	resp, err := dnsConn.ReadMsg()
+	if err != nil {
+		return nil, fmt.Errorf("read dns response from %s: %w", serverAddr, err)
+	}
+	if resp.Rcode != dns.RcodeSuccess {
+		return resp, fmt.Errorf("dns query %s to %s failed with rcode %s", qname, serverAddr, dns.RcodeToString[resp.Rcode])
+	}
+	return resp, nil
+}
+
+// ProbeSystemDNS 仅用于网络诊断检测「系统解析器是否被 fake-ip 劫持」。
+// 隔离在 internal/netx 包内，确保 netdiag 与 ddns 业务代码绝不直接调用系统默认解析器。
+func ProbeSystemDNS(ctx context.Context, host string) ([]netip.Addr, bool, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(probeCtx, "ip4", host)
+	if err != nil {
+		return nil, false, err
+	}
+	hijacked := false
+	out := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		out = append(out, ip)
+		if IsFakeIP(ip) {
+			hijacked = true
+		}
+	}
+	return out, hijacked, nil
+}
+
+func chooseSourceForTarget(target, srcV4, srcV6 netip.Addr) netip.Addr {
+	target = target.Unmap()
+	if target.IsLoopback() {
+		if target.Is6() {
+			return netip.MustParseAddr("::1")
+		}
+		return netip.MustParseAddr("127.0.0.1")
+	}
+	if target.Is6() {
+		return srcV6
+	}
+	return srcV4
+}
+
+func addrString(a net.Addr) string {
+	if a == nil {
+		return ""
+	}
+	return a.String()
+}
