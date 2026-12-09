@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -188,15 +189,25 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 		srcV6 = opts.SourceV6.Unmap()
 	}
 
-	upstreams := opts.DNSUpstreams
-	if len(upstreams) == 0 {
-		upstreams = m.DNSUpstreams()
-	}
-	resolver := NewResolver(upstreams, srcV4, srcV6, minDuration(opts.Timeout, 4*time.Second), m.tracer)
-
-	ips, err := resolver.LookupIP(ctx, host, opts.Family)
-	if err != nil {
-		return nil, fmt.Errorf("resolve %q: %w", host, err)
+	var ips []netip.Addr
+	trimmedHost := strings.TrimSpace(strings.TrimSuffix(host, "."))
+	if _, parseErr := netip.ParseAddr(trimmedHost); parseErr != nil && !strings.Contains(trimmedHost, ".") {
+		// 单标签本地主机名（如 localhost 或 Docker Compose 桥接网络内的容器名，无公网 TLD）：
+		// 仅此类无点号主机名允许走系统/容器内嵌 DNS，且下方仍强制拦截 fake-ip 段。
+		ips, err = net.DefaultResolver.LookupNetIP(ctx, "ip", trimmedHost)
+		if err != nil {
+			return nil, fmt.Errorf("resolve local host %q: %w", host, err)
+		}
+	} else {
+		upstreams := opts.DNSUpstreams
+		if len(upstreams) == 0 {
+			upstreams = m.DNSUpstreams()
+		}
+		resolver := NewResolver(upstreams, srcV4, srcV6, minDuration(opts.Timeout, 4*time.Second), m.tracer)
+		ips, err = resolver.LookupIP(ctx, host, opts.Family)
+		if err != nil {
+			return nil, fmt.Errorf("resolve %q: %w", host, err)
+		}
 	}
 
 	var lastErr error

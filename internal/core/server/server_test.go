@@ -43,6 +43,7 @@ func setupServerTestMux(t *testing.T) (core.App, http.Handler) {
 	if err != nil {
 		t.Fatalf("new services: %v", err)
 	}
+	t.Cleanup(svcs.Stop)
 	server.RegisterHooks(svcs)
 
 	pbRouter, err := apis.NewRouter(app)

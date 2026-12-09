@@ -1,0 +1,237 @@
+// Package traffic 编排 ohmynet 流量统计控制面：采集器生命周期、traffic.db 查询与实时合并、
+// GeoIP/保留期设置、WebSocket 一次性票据推送以及全部 /api/traffic/* 接口。
+package traffic
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"strings"
+
+	"github.com/Derrors/ohmynet/internal/core/settings"
+	"github.com/Derrors/ohmynet/internal/geoip"
+	"github.com/Derrors/ohmynet/internal/traffic/retention"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+const (
+	// SettingsKey 为存储在 PocketBase _params 中的流量与 GeoIP 统一配置键。
+	SettingsKey = "ohmynet.traffic.settings"
+	// ModuleName 为流量模块名称（用于审计日志标记）。
+	ModuleName = "traffic"
+
+	minRetentionDays    = 1
+	maxMinuteDays       = 90
+	maxHourlyDays       = 365
+	defaultMMDBSubdir   = "geoip"
+	trafficDBFilename   = "traffic.db"
+	wsTicketTTLSeconds  = 30
+	maxPendingWSTickets = 1000
+)
+
+var (
+	// ErrInvalidSettings 表示流量或 GeoIP 设置校验失败。
+	ErrInvalidSettings = errors.New("invalid traffic settings")
+	// ErrMissingMMDBFiles 表示切到 strict local 模式时必需的本地 MMDB 文件缺失。
+	ErrMissingMMDBFiles = errors.New("required local MMDB files are missing")
+	// ErrInstanceNotFound 表示请求的 mihomo 实例不存在或未配置。
+	ErrInstanceNotFound = errors.New("no mihomo instance specified or active")
+)
+
+// MissingMMDBError 携带缺失的 MMDB 文件清单，供 HTTP 层返回 400 结构化提示。
+type MissingMMDBError struct {
+	MMDBDir string
+	Missing []string
+}
+
+func (e *MissingMMDBError) Error() string {
+	return fmt.Sprintf("local GeoIP mode requires MMDB files in %q (missing: %s)", e.MMDBDir, strings.Join(e.Missing, ", "))
+}
+
+func (e *MissingMMDBError) Unwrap() error {
+	return ErrMissingMMDBFiles
+}
+
+// Settings 定义通过 /api/traffic/settings 管理的流量保留与 GeoIP 配置。
+// 注意：MaxMind License Key 仅保存密钥库 ID（geoip_maxmind_license_secret），绝不保存明文。
+type Settings struct {
+	RetentionMinuteDays       int    `json:"retention_minute_days"`
+	RetentionHourlyDays       int    `json:"retention_hourly_days"`
+	AutoCleanup               bool   `json:"auto_cleanup"`
+	GeoIPMode                 string `json:"geoip_mode"`
+	GeoIPMMDBDir              string `json:"geoip_mmdb_dir"`
+	GeoIPOnlineAPIURL         string `json:"geoip_online_api_url"`
+	GeoIPAutoDownload         bool   `json:"geoip_auto_download"`
+	GeoIPDownloadSource       string `json:"geoip_download_source"`
+	GeoIPMaxMindAccountID     string `json:"geoip_maxmind_account_id"`
+	GeoIPMaxMindLicenseSecret string `json:"geoip_maxmind_license_secret"`
+	GeoIPCustomCityURL        string `json:"geoip_custom_city_url"`
+	GeoIPCustomASNURL         string `json:"geoip_custom_asn_url"`
+	GeoIPCustomCountryURL     string `json:"geoip_custom_country_url"`
+}
+
+// SettingsResponse 为 GET/PUT /api/traffic/settings 返回的完整结构（含当前只读 GeoIP 状态）。
+type SettingsResponse struct {
+	Settings
+	GeoIPStatus geoip.Status `json:"geoip_status"`
+}
+
+// DefaultSettings 返回默认配置（7 天分钟级 / 30 天小时级 / local_first / 自动下载关闭）。
+func DefaultSettings(dataRootDir string) Settings {
+	defaultDir := ""
+	if dataRootDir != "" {
+		defaultDir = filepath.Join(dataRootDir, defaultMMDBSubdir)
+	}
+	return Settings{
+		RetentionMinuteDays: retention.DefaultMinuteRetentionDays,
+		RetentionHourlyDays: retention.DefaultHourlyRetentionDays,
+		AutoCleanup:         true,
+		GeoIPMode:           geoip.ModeLocalFirst,
+		GeoIPMMDBDir:        defaultDir,
+		GeoIPOnlineAPIURL:   geoip.DefaultOnlineAPIURL,
+		GeoIPAutoDownload:   false,
+		GeoIPDownloadSource: geoip.DownloadSourceMaxMind,
+	}
+}
+
+func (s Settings) toRetentionConfig() retention.Config {
+	return retention.Config{
+		MinuteDays:  s.RetentionMinuteDays,
+		HourlyDays:  s.RetentionHourlyDays,
+		AutoCleanup: s.AutoCleanup,
+	}
+}
+
+func (s Settings) toGeoIPConfig(defaultMMDBDir string) geoip.Config {
+	return geoip.NormalizeConfig(geoip.Config{
+		Mode:                      s.GeoIPMode,
+		MMDBDir:                   s.GeoIPMMDBDir,
+		OnlineAPIURL:              s.GeoIPOnlineAPIURL,
+		AutoDownload:              s.GeoIPAutoDownload,
+		DownloadSource:            s.GeoIPDownloadSource,
+		MaxMindAccountID:          s.GeoIPMaxMindAccountID,
+		MaxMindLicenseKeySecretID: s.GeoIPMaxMindLicenseSecret,
+		CustomCityURL:             s.GeoIPCustomCityURL,
+		CustomASNURL:              s.GeoIPCustomASNURL,
+		CustomCountryURL:          s.GeoIPCustomCountryURL,
+	}, defaultMMDBDir)
+}
+
+func normalizeAndValidateSettings(in Settings, defaultMMDBDir string) (Settings, error) {
+	if in.RetentionMinuteDays == 0 {
+		in.RetentionMinuteDays = retention.DefaultMinuteRetentionDays
+	}
+	if in.RetentionHourlyDays == 0 {
+		in.RetentionHourlyDays = retention.DefaultHourlyRetentionDays
+	}
+	if in.RetentionMinuteDays < minRetentionDays || in.RetentionMinuteDays > maxMinuteDays {
+		return in, fmt.Errorf("%w: retention_minute_days must be between %d and %d", ErrInvalidSettings, minRetentionDays, maxMinuteDays)
+	}
+	if in.RetentionHourlyDays < minRetentionDays || in.RetentionHourlyDays > maxHourlyDays {
+		return in, fmt.Errorf("%w: retention_hourly_days must be between %d and %d", ErrInvalidSettings, minRetentionDays, maxHourlyDays)
+	}
+	if in.RetentionHourlyDays < in.RetentionMinuteDays {
+		return in, fmt.Errorf("%w: retention_hourly_days must be >= retention_minute_days", ErrInvalidSettings)
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(in.GeoIPMode))
+	if mode == "" {
+		mode = geoip.ModeLocalFirst
+	}
+	switch mode {
+	case geoip.ModeLocal, geoip.ModeLocalFirst, geoip.ModeOnline:
+	default:
+		return in, fmt.Errorf("%w: unsupported geoip_mode %q (must be local, local_first, or online)", ErrInvalidSettings, in.GeoIPMode)
+	}
+	in.GeoIPMode = mode
+
+	in.GeoIPMMDBDir = strings.TrimSpace(in.GeoIPMMDBDir)
+	if in.GeoIPMMDBDir == "" {
+		in.GeoIPMMDBDir = defaultMMDBDir
+	}
+
+	in.GeoIPOnlineAPIURL = strings.TrimSpace(in.GeoIPOnlineAPIURL)
+	if in.GeoIPOnlineAPIURL == "" {
+		in.GeoIPOnlineAPIURL = geoip.DefaultOnlineAPIURL
+	}
+	if err := validateHTTPURL("geoip_online_api_url", in.GeoIPOnlineAPIURL); err != nil {
+		return in, err
+	}
+
+	src := strings.ToLower(strings.TrimSpace(in.GeoIPDownloadSource))
+	if src == "" {
+		src = geoip.DownloadSourceMaxMind
+	}
+	if src != geoip.DownloadSourceMaxMind && src != geoip.DownloadSourceCustom {
+		return in, fmt.Errorf("%w: geoip_download_source must be maxmind or custom", ErrInvalidSettings)
+	}
+	in.GeoIPDownloadSource = src
+
+	in.GeoIPMaxMindAccountID = strings.TrimSpace(in.GeoIPMaxMindAccountID)
+	in.GeoIPMaxMindLicenseSecret = strings.TrimSpace(in.GeoIPMaxMindLicenseSecret)
+	in.GeoIPCustomCityURL = strings.TrimSpace(in.GeoIPCustomCityURL)
+	in.GeoIPCustomASNURL = strings.TrimSpace(in.GeoIPCustomASNURL)
+	in.GeoIPCustomCountryURL = strings.TrimSpace(in.GeoIPCustomCountryURL)
+
+	for _, pair := range [][2]string{
+		{"geoip_custom_city_url", in.GeoIPCustomCityURL},
+		{"geoip_custom_asn_url", in.GeoIPCustomASNURL},
+		{"geoip_custom_country_url", in.GeoIPCustomCountryURL},
+	} {
+		if pair[1] != "" {
+			if err := validateHTTPURL(pair[0], pair[1]); err != nil {
+				return in, err
+			}
+		}
+	}
+
+	// 切换到严格 local 模式时校验本地 MMDB 文件存在，缺失时返回结构化错误（对照 neko-master geo.service.test.ts）。
+	if in.GeoIPMode == geoip.ModeLocal {
+		if missing := geoip.MissingMMDBFiles(in.GeoIPMMDBDir); len(missing) > 0 {
+			return in, &MissingMMDBError{MMDBDir: in.GeoIPMMDBDir, Missing: missing}
+		}
+	}
+
+	return in, nil
+}
+
+func validateHTTPURL(field, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%w: %s must be a valid http(s) URL", ErrInvalidSettings, field)
+	}
+	return nil
+}
+
+func loadSettingsFromApp(app core.App, dataRootDir string) Settings {
+	def := DefaultSettings(dataRootDir)
+	if app == nil {
+		return def
+	}
+	stored, found, err := settings.Get[Settings](app, SettingsKey)
+	if err != nil || !found {
+		return def
+	}
+	// 补齐新增或缺失字段的默认值
+	if stored.RetentionMinuteDays <= 0 {
+		stored.RetentionMinuteDays = def.RetentionMinuteDays
+	}
+	if stored.RetentionHourlyDays <= 0 {
+		stored.RetentionHourlyDays = def.RetentionHourlyDays
+	}
+	if stored.GeoIPMode == "" {
+		stored.GeoIPMode = def.GeoIPMode
+	}
+	if stored.GeoIPMMDBDir == "" {
+		stored.GeoIPMMDBDir = def.GeoIPMMDBDir
+	}
+	if stored.GeoIPOnlineAPIURL == "" {
+		stored.GeoIPOnlineAPIURL = def.GeoIPOnlineAPIURL
+	}
+	if stored.GeoIPDownloadSource == "" {
+		stored.GeoIPDownloadSource = def.GeoIPDownloadSource
+	}
+	return stored
+}

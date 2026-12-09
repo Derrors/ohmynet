@@ -92,7 +92,7 @@ type TrafficTrendPoint struct {
 	Time          string `json:"time"`
 	Upload        int64  `json:"upload"`
 	Download      int64  `json:"download"`
-	BucketMinutes int    `json:"bucketMinutes,omitempty"`
+	BucketMinutes int    `json:"bucketMinutes,omitzero"`
 }
 
 // ProxyTrafficStats 对应某域名或 IP 在各代理链上的流量拆解。
