@@ -65,8 +65,24 @@
     "version": "Version",
     "commit": "Commit",
     "buildTime": "Build Time",
-    "stageNoticeTitle": "M0 Skeleton Stage",
-    "stageNoticeBody": "Authentication, encrypted secret store, immutable audit logs, snapshots, and the Reconciler framework are ready. Environment profiling, live throughput, and alerts will arrive in upcoming milestones.",
+    "stageNoticeTitle": "M1 Diagnostics + DDNS Stage",
+    "stageNoticeBody": "Home network diagnostics (physical egress, TUN interference, read-only UPnP, multi-source echo, IPv6 prefix tracking, recommendations) and Cloudflare / Aliyun DDNS are now available.",
+    "networkSummary": {
+      "title": "Network Environment Profile",
+      "description": "Summary of egress, NAT, IPv6, and exposure paths from the latest diagnostic report",
+      "noReport": "No diagnostic report yet",
+      "noReportHint": "Open Diagnostics -> Network Environment to run a read-only check for NAT type, IPv6, and TUN interference.",
+      "goDiagnostics": "Open Diagnostics",
+      "goDDNS": "Manage DDNS",
+      "lastChecked": "Last checked: {{time}}",
+      "egress": "Physical Egress",
+      "natType": "NAT Type",
+      "publicIPv4": "Public IPv4",
+      "publicIPv6": "Public IPv6",
+      "availablePaths": "Exposure Paths",
+      "warningsCount": "{{count}} items need attention",
+      "allClear": "Core network checks healthy"
+    },
     "pillars": {
       "reachability": "Reachability (M1 / M3)",
       "reachabilityDesc": "DDNS, ACME TLS certificates, frp tunneling, IPv6 direct access, and unified ingress",
@@ -177,6 +193,341 @@
       "themeDesc": "Choose light, dark, or match your operating system preference",
       "languageTitle": "Language",
       "languageDesc": "Switch the interface display language"
+    }
+  },
+  "diagnostics": {
+    "title": "Network Diagnostics",
+    "description": "Inspect physical egress, TUN interference, read-only UPnP router WAN status, public IPv4/IPv6, and exposure paths",
+    "runNow": "Run Diagnostics",
+    "running": "Running...",
+    "cooldownWait": "Cooldown ({{seconds}}s)",
+    "runSuccess": "Network diagnostics completed",
+    "tabs": {
+      "profile": "Profile",
+      "history": "History",
+      "settings": "Settings"
+    },
+    "emptyTitle": "No diagnostic report yet",
+    "emptyDesc": "Click \"Run Diagnostics\" to run a read-only check using source-bound physical egress sockets and the custom public DNS resolver.",
+    "nat": {
+      "double_nat": "Double NAT",
+      "cgnat": "Carrier CGNAT",
+      "public": "Public IPv4",
+      "unknown": "Unknown"
+    },
+    "echoStatus": {
+      "ok": "Consensus",
+      "inconsistent": "Inconsistent",
+      "unavailable": "Unavailable"
+    },
+    "cards": {
+      "egress": "Physical Egress",
+      "nat": "NAT & Public IPv4",
+      "ipv6": "Public IPv6",
+      "tunDns": "TUN & DNS",
+      "noPublicV4": "No Public IPv4",
+      "hasPublicV4": "Public IPv4 Active",
+      "ipv6Ready": "Public IPv6 Ready",
+      "ipv6None": "No Public IPv6",
+      "tunDetected": "TUN Hijack Detected",
+      "tunClean": "No TUN Hijack",
+      "dnsHijacked": "System DNS Fake-IP Hijacked",
+      "dnsClean": "System DNS Clean",
+      "egressMatch": "Egress Matches Local",
+      "egressMismatch": "Egress Unverified",
+      "prefixChanged": "Prefix Changed"
+    },
+    "paths": {
+      "title": "Available Exposure Paths",
+      "description": "Feasibility of inbound exposure methods based on your current network profile",
+      "available": "Available",
+      "unavailable": "Unavailable",
+      "names": {
+        "ipv6_direct": "IPv6 Direct",
+        "frp": "frp Tunnel",
+        "port_forward": "IPv4 Port Forward"
+      },
+      "reasons": {
+        "ipv6_direct_available": "Physical NIC has a stable global IPv6 address matching public IPv6 egress.",
+        "ipv6_egress_unverified": "A global IPv6 address exists locally, but source-bound IPv6 echo did not confirm matching egress.",
+        "ipv6_unavailable": "No usable stable global IPv6 address was detected on the physical interface.",
+        "frp_always_available": "Outbound reverse tunnel through a VPS frps server works regardless of NAT or ISP restrictions.",
+        "port_forward_available": "Router WAN holds a direct public IPv4 address without double NAT.",
+        "port_forward_double_nat": "Router WAN has a private address (double NAT behind upstream ONT).",
+        "port_forward_cgnat": "Router WAN is inside 100.64.0.0/10 carrier-grade NAT.",
+        "port_forward_nat_unknown": "Could not verify direct public IPv4 on router WAN via UPnP."
+      }
+    },
+    "recommendations": {
+      "title": "Recommendations",
+      "description": "Actionable guidance generated from your network profile",
+      "none": "No urgent network issues were detected.",
+      "items": {
+        "double_nat_bridge_ont": {
+          "title": "Double NAT detected: consider switching ONT to bridge mode",
+          "body": "Your ISP ONT currently performs routing and hands a private WAN IP to the home router. Switching the ONT to bridge mode eliminates double NAT."
+        },
+        "no_public_ipv4_contact_isp": {
+          "title": "No direct public IPv4 detected",
+          "body": "Use frp tunneling for IPv4 inbound access, or contact your ISP if you require a dedicated public IPv4 address."
+        },
+        "cgnat_contact_isp": {
+          "title": "Carrier-Grade NAT (100.64.0.0/10) detected",
+          "body": "IPv4 port forwarding cannot work under CGNAT. Prefer IPv6 direct access or frp tunneling."
+        },
+        "tun_hijacks_multicast": {
+          "title": "TUN interface hijacks LAN multicast traffic",
+          "body": "Unbound SSDP (239.255.255.250) and mDNS (224.0.0.251) packets route into TUN ({{interfaces}}). ohmynet binds the physical source IP automatically; consider adding multicast and LAN ranges to mihomo route-exclude-address."
+        },
+        "tun_hijacks_unicast": {
+          "title": "TUN interface captures unbound outbound unicast traffic",
+          "body": "Policy routing sends default unbound unicast traffic into TUN ({{interfaces}}). ohmynet binds its physical source IP for diagnostics and DDNS."
+        },
+        "dns_fakeip_detected": {
+          "title": "System DNS resolver is hijacked by fake-ip (198.18.0.0/15)",
+          "body": "System DNS returned a fake-ip address. ohmynet uses its own source-bound public DNS resolver, so diagnostics and DDNS remain unaffected."
+        },
+        "custom_dns_unhealthy": {
+          "title": "Custom public DNS resolver check failed",
+          "body": "Verify that the public DNS upstream IP literals configured in Settings are reachable via your physical interface."
+        },
+        "ipv6_prefix_changed": {
+          "title": "Public IPv6 prefix changed",
+          "body": "The delegated prefix changed from {{previous}} to {{current}}. Enabled DDNS AAAA records will update automatically on the next sync."
+        },
+        "echo_inconsistent": {
+          "title": "Public IP echo sources disagree",
+          "body": "The first 3 responding echo services returned different IPs without a majority. Check the per-source breakdown below."
+        },
+        "upnp_unavailable": {
+          "title": "No UPnP IGD router discovered",
+          "body": "Router WAN IP could not be queried via SSDP/UPnP, so NAT type is unknown. Enabling UPnP on the router allows read-only WAN inspection."
+        },
+        "no_ipv6_check_router": {
+          "title": "No public IPv6 address detected",
+          "body": "Check whether IPv6 and Prefix Delegation (PD) are enabled on your ONT and router."
+        },
+        "ipv6_egress_mismatch": {
+          "title": "Local IPv6 does not match public IPv6 echo",
+          "body": "NAT66 or asymmetric egress may be active; IPv6 direct exposure is currently marked unavailable."
+        },
+        "plaintext_echo_sources": {
+          "title": "Some echo URLs use plaintext HTTP",
+          "body": "Prefer HTTPS echo endpoints to prevent in-transit tampering."
+        }
+      }
+    },
+    "details": {
+      "egressRouter": "Physical Egress & Router (Read-only UPnP)",
+      "interface": "Interface",
+      "gatewayV4": "IPv4 Gateway",
+      "gatewayV6": "IPv6 Gateway",
+      "routerModel": "Router Model",
+      "wanIP": "Router WAN IPv4",
+      "connStatus": "Status / Type",
+      "upnpNotFound": "No UPnP IGD router discovered",
+      "tunTitle": "TUN Interference & Kernel Route Lookups (RTM_GETROUTE)",
+      "tunInterfaces": "TUN Interfaces",
+      "policyRules": "Policy Rules",
+      "target": "Target",
+      "kind": "Kind",
+      "unboundDev": "Unbound Egress",
+      "boundDev": "Source-Bound Egress",
+      "status": "Verdict",
+      "hijackedRestored": "Hijacked by TUN -> Restored when bound",
+      "directPhysical": "Direct physical NIC",
+      "echoTitle": "Public IP Echo Breakdown",
+      "source": "Echo Source",
+      "resultIP": "Returned IP",
+      "latency": "Latency",
+      "ipv6Title": "Local IPv6 Addresses & Flags (/proc/net/if_inet6 + netlink)",
+      "prefix": "Active Prefix",
+      "stable": "Stable",
+      "temporary": "Temporary",
+      "deprecated": "Deprecated",
+      "ula": "ULA",
+      "selected": "Selected",
+      "dnsTitle": "DNS Resolver Comparison",
+      "systemDNS": "System Resolver",
+      "customDNS": "Custom Public DNS",
+      "probeHost": "Probe Host"
+    },
+    "history": {
+      "title": "Diagnostic History",
+      "description": "Retains up to the 500 most recent environment reports",
+      "empty": "No diagnostic reports recorded yet",
+      "time": "Timestamp",
+      "trigger": "Trigger",
+      "triggerManual": "Manual",
+      "triggerScheduled": "Scheduled",
+      "natType": "NAT Type",
+      "publicIPv4": "Public IPv4",
+      "ipv6": "IPv6",
+      "duration": "Duration",
+      "view": "Details",
+      "detailTitle": "Diagnostic Report Snapshot"
+    },
+    "settings": {
+      "title": "Diagnostic Settings",
+      "description": "Configure public IP echo endpoints, public DNS IP literals, and scheduled interval",
+      "privacyNoticeTitle": "Third-Party Echo Privacy Notice",
+      "privacyNoticeBody": "Default echo sources are third-party services and will see your public IP address during probes. You can replace them with your own endpoints at any time.",
+      "plaintextWarning": "One or more echo URLs use plaintext http://. Switch to https:// to avoid tampering.",
+      "echoV4Label": "IPv4 Echo URLs (one per line, 3-10 URLs, HTTPS preferred)",
+      "echoV6Label": "IPv6 Echo URLs (one per line, 2-10 URLs, HTTPS preferred)",
+      "dnsLabel": "Public DNS Upstreams (IP or IP:port literals only, 1-10 entries, no hostnames)",
+      "intervalLabel": "Scheduled Interval (minutes, minimum 10)",
+      "save": "Save Settings",
+      "saving": "Saving...",
+      "savedToast": "Diagnostic settings saved",
+      "adminOnly": "Only administrators can modify settings or trigger diagnostics"
+    }
+  },
+  "ddns": {
+    "title": "Dynamic DNS (DDNS)",
+    "description": "Manage Cloudflare and Aliyun DNS records with multiple IP sources; all remote changes go through Reconciler plan preview before apply",
+    "tabs": {
+      "records": "Records",
+      "sources": "IP Sources",
+      "providers": "Providers"
+    },
+    "records": {
+      "title": "DDNS Records",
+      "description": "Checks IP changes every 5 minutes and updates only on change. Create, edit, and delete operations preview a Reconciler Plan first.",
+      "create": "New Record",
+      "empty": "No DDNS records configured yet",
+      "domain": "Domain / Type",
+      "provider": "Provider",
+      "source": "IP Source",
+      "currentIP": "Current IP",
+      "lastSync": "Last Sync",
+      "status": "Status",
+      "actions": "Actions",
+      "enabled": "Enabled",
+      "disabled": "Paused",
+      "statusOK": "Synced",
+      "statusError": "Error",
+      "statusPending": "Pending",
+      "nextRetry": "Next retry: {{time}}",
+      "syncNow": "Sync Now",
+      "syncing": "Syncing...",
+      "syncChanged": "Updated remote record to {{ip}}",
+      "syncUnchanged": "Remote record is already up to date",
+      "nsWarnPrefix": "Authoritative NS warning: ",
+      "toggledToast": "Record enabled state updated",
+      "formCreateTitle": "Create DDNS Record (Plan Preview)",
+      "formEditTitle": "Edit DDNS Record (Plan Preview)",
+      "zoneLabel": "Zone",
+      "zonePlaceholder": "example.com",
+      "nameLabel": "Record Name (subdomain, @, or FQDN)",
+      "namePlaceholder": "nas or nas.example.com",
+      "typeLabel": "Record Type",
+      "providerLabel": "DNS Provider",
+      "sourceLabel": "IP Source (matching address family)",
+      "ttlLabel": "TTL (seconds)",
+      "proxiedLabel": "Enable Cloudflare Proxy",
+      "verifyNSLabel": "Verify authoritative NS after update (warn-only, no rollback)",
+      "previewBtn": "Preview Plan",
+      "previewing": "Comparing with remote...",
+      "deleteTitle": "Delete DDNS Record",
+      "deleteDesc": "Generates a delete plan. By default only the local DDNS config is removed while leaving remote DNS untouched.",
+      "deleteRemoteLabel": "Also delete remote DNS record (off by default)",
+      "previewDeleteBtn": "Preview Delete Plan",
+      "noProvidersHint": "Create at least one DNS Provider and IP Source first."
+    },
+    "plan": {
+      "title": "Confirm Reconciler Plan",
+      "description": "Review remote state and planned changes. Plans expire after 10 minutes and can only be applied once.",
+      "desiredIP": "Desired IP",
+      "expiresAt": "Expires at",
+      "overwriteTitle": "Will overwrite an existing remote record",
+      "overwriteBody": "A record already exists remotely ({{oldIP}}) and will be updated to {{newIP}}.",
+      "target": "Target",
+      "op": "Operation",
+      "before": "Before",
+      "after": "After",
+      "ops": {
+        "create": "Create",
+        "update": "Update",
+        "delete": "Delete Remote",
+        "noop": "No Remote Change"
+      },
+      "driftedTitle": "Remote State Drifted",
+      "driftedBody": "The remote DNS record changed after this preview was generated. Preview again before applying.",
+      "repreview": "Re-preview",
+      "manualActionTitle": "Remote Updated but Local DB Write Failed (Manual Check Required)",
+      "cancel": "Cancel",
+      "confirmApply": "Confirm & Apply",
+      "applying": "Applying...",
+      "appliedCreate": "DDNS record created and synced",
+      "appliedUpdate": "DDNS record updated and synced",
+      "appliedDelete": "DDNS record deleted"
+    },
+    "sources": {
+      "title": "IP Sources",
+      "description": "Select how IPv4/IPv6 addresses are resolved. Private, link-local, ULA, CGNAT, and fake-ip addresses are rejected for public DNS.",
+      "create": "New IP Source",
+      "edit": "Edit IP Source",
+      "empty": "No IP sources configured yet",
+      "name": "Name",
+      "kind": "Kind",
+      "family": "Family",
+      "params": "Parameters",
+      "actions": "Actions",
+      "kinds": {
+        "interface": "Network Interface (interface)",
+        "upnp_wan": "Router UPnP WAN (upnp_wan)",
+        "http_echo": "Multi-Source HTTP Echo (http_echo)",
+        "neighbor": "LAN NDP Neighbor (neighbor)",
+        "static": "Static IP (static)"
+      },
+      "interfaceLabel": "Interface Name (blank = auto physical egress)",
+      "ipv6SuffixLabel": "Static IPv6 Interface ID Suffix (optional)",
+      "ipv6SuffixPlaceholder": "::1234:5678:9abc:def0",
+      "prefixLenLabel": "Prefix Length (48-64, default 64)",
+      "matchPrefixLabel": "Match Prefix CIDR Filter (optional)",
+      "matchPrefixPlaceholder": "2001:db8::/48",
+      "suffixWarning": "Note: Splicing a prefix with a static interface ID does not guarantee the target host exists. Use the neighbor (NDP) source to verify a host's live presence.",
+      "macLabel": "Target Device MAC Address",
+      "macPlaceholder": "02:00:00:00:00:01",
+      "staticIPLabel": "Public Static IP",
+      "staticIPPlaceholder": "203.0.113.10 or 2001:db8::10",
+      "createdToast": "IP source created",
+      "updatedToast": "IP source updated",
+      "deletedToast": "IP source deleted",
+      "deleteTitle": "Delete IP Source",
+      "deleteDesc": "Delete IP source \"{{name}}\"? Deletion is blocked if any DDNS record references it.",
+      "inUseError": "Cannot delete: referenced by records {{records}}"
+    },
+    "providers": {
+      "title": "DNS Providers",
+      "description": "Configure Cloudflare or Aliyun DNS providers. Credentials are selected from the Secret Vault and decrypted only for each sync call.",
+      "create": "New Provider",
+      "edit": "Edit Provider",
+      "empty": "No DNS providers configured yet",
+      "name": "Name",
+      "type": "Provider Type",
+      "credential": "Secret",
+      "enabled": "Status",
+      "actions": "Actions",
+      "types": {
+        "cloudflare": "Cloudflare (API v4)",
+        "aliyun": "Aliyun DNS (OpenAPI V3)",
+        "fake": "Fake In-Memory (Dev/Test Only)"
+      },
+      "selectSecret": "Select secret from vault",
+      "noSecret": "No secret (fake only)",
+      "credentialHint": "Cloudflare: Bearer API Token. Aliyun: JSON {\"access_key_id\":\"...\",\"access_key_secret\":\"...\"}.",
+      "validate": "Validate",
+      "validating": "Validating...",
+      "validateOK": "Provider credentials verified",
+      "validateFail": "Credential validation failed: {{error}}",
+      "createdToast": "DNS provider created",
+      "updatedToast": "DNS provider updated",
+      "deletedToast": "DNS provider deleted",
+      "deleteTitle": "Delete DNS Provider",
+      "deleteDesc": "Delete provider \"{{name}}\"? Deletion is blocked if any DDNS record references it.",
+      "inUseError": "Cannot delete: referenced by records {{records}}"
     }
   }
 }

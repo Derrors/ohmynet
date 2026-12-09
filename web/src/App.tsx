@@ -9,6 +9,8 @@ import { SetupPage } from "@/pages/setup-page";
 import { LoginPage } from "@/pages/login-page";
 import { OverviewPage } from "@/pages/overview-page";
 import { PlaceholderPage } from "@/pages/placeholder-page";
+import { DiagnosticsPage } from "@/pages/diagnostics/diagnostics-page";
+import { DDNSPage } from "@/pages/reachability/ddns-page";
 import { SettingsLayout } from "@/pages/settings/settings-layout";
 import { SecretsPage } from "@/pages/settings/secrets-page";
 import { AuditPage } from "@/pages/settings/audit-page";
@@ -74,19 +76,14 @@ export function AppRoutes() {
           path="traffic"
           element={<PlaceholderPage moduleKey="traffic" />}
         />
-        <Route
-          path="reachability"
-          element={<PlaceholderPage moduleKey="reachability" />}
-        />
+        <Route path="reachability" element={<DDNSPage />} />
+        <Route path="reachability/ddns" element={<DDNSPage />} />
         <Route path="proxy" element={<PlaceholderPage moduleKey="proxy" />} />
         <Route
           path="devices"
           element={<PlaceholderPage moduleKey="devices" />}
         />
-        <Route
-          path="diagnostics"
-          element={<PlaceholderPage moduleKey="diagnostics" />}
-        />
+        <Route path="diagnostics" element={<DiagnosticsPage />} />
         <Route path="settings" element={<SettingsLayout />}>
           <Route index element={<Navigate to="/settings/secrets" replace />} />
           <Route path="secrets" element={<SecretsPage />} />

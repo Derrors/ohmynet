@@ -65,8 +65,24 @@
     "version": "版本号",
     "commit": "提交哈希",
     "buildTime": "构建时间",
-    "stageNoticeTitle": "M0 骨架阶段",
-    "stageNoticeBody": "当前版本已就绪鉴权、密钥库、审计日志、快照与 Reconciler 基础框架。环境画像、实时速率、告警等业务面板将在后续里程碑中接入。",
+    "stageNoticeTitle": "M1 网络诊断 + DDNS 阶段",
+    "stageNoticeBody": "当前版本已上线家庭网络环境诊断（物理出口、TUN 干扰、只读 UPnP、多源回显、IPv6 前缀追踪与建议引擎）以及 Cloudflare / 阿里云 DDNS 管理。",
+    "networkSummary": {
+      "title": "网络环境画像",
+      "description": "来自最近一次网络环境诊断的出口、NAT、IPv6 与暴露路径摘要",
+      "noReport": "尚未执行网络环境诊断",
+      "noReportHint": "前往「诊断 → 网络环境」运行一次只读检测，以获取双重 NAT、IPv6 与 TUN 干扰画像。",
+      "goDiagnostics": "查看完整诊断",
+      "goDDNS": "管理 DDNS",
+      "lastChecked": "最近检测：{{time}}",
+      "egress": "物理出口",
+      "natType": "NAT 类型",
+      "publicIPv4": "公网 IPv4",
+      "publicIPv6": "公网 IPv6",
+      "availablePaths": "可用暴露路径",
+      "warningsCount": "{{count}} 条待关注项",
+      "allClear": "网络基础检查正常"
+    },
     "pillars": {
       "reachability": "可达性（M1 / M3）",
       "reachabilityDesc": "DDNS、ACME 证书、frp 穿透、IPv6 直连与统一入口",
@@ -177,6 +193,341 @@
       "themeDesc": "支持浅色、深色以及跟随操作系统偏好自动切换",
       "languageTitle": "界面语言",
       "languageDesc": "切换控制面使用的显示语言"
+    }
+  },
+  "diagnostics": {
+    "title": "网络环境诊断",
+    "description": "检测物理出口、TUN 干扰、只读 UPnP 路由器 WAN 状态、公网 IPv4/IPv6 与可用暴露路径",
+    "runNow": "立即诊断",
+    "running": "诊断中...",
+    "cooldownWait": "冷却中（{{seconds}}s）",
+    "runSuccess": "网络环境诊断已完成",
+    "tabs": {
+      "profile": "环境画像",
+      "history": "历史报告",
+      "settings": "诊断设置"
+    },
+    "emptyTitle": "尚未运行网络环境诊断",
+    "emptyDesc": "点击右上角「立即诊断」运行一次只读检测（所有探测流量均绑定物理出口源地址并使用自建公共 DNS 解析器）。",
+    "nat": {
+      "double_nat": "双重 NAT",
+      "cgnat": "运营商 CGNAT",
+      "public": "直连公网 IPv4",
+      "unknown": "未知"
+    },
+    "echoStatus": {
+      "ok": "共识一致",
+      "inconsistent": "回显不一致",
+      "unavailable": "暂不可用"
+    },
+    "cards": {
+      "egress": "物理出口网卡",
+      "nat": "NAT 与公网 IPv4",
+      "ipv6": "公网 IPv6",
+      "tunDns": "TUN 与 DNS 状态",
+      "noPublicV4": "无公网 IPv4",
+      "hasPublicV4": "有公网 IPv4",
+      "ipv6Ready": "公网 IPv6 可用",
+      "ipv6None": "无公网 IPv6",
+      "tunDetected": "检测到 TUN 干扰",
+      "tunClean": "未见 TUN 干扰",
+      "dnsHijacked": "系统 DNS 被 fake-ip 劫持",
+      "dnsClean": "系统 DNS 正常",
+      "egressMatch": "公网出口一致",
+      "egressMismatch": "出口未确认一致",
+      "prefixChanged": "前缀已变更"
+    },
+    "paths": {
+      "title": "可用暴露路径",
+      "description": "根据当前网络环境自动评估各暴露方案的可行性",
+      "available": "可用",
+      "unavailable": "不可用",
+      "names": {
+        "ipv6_direct": "IPv6 直连",
+        "frp": "frp 穿透",
+        "port_forward": "IPv4 端口转发"
+      },
+      "reasons": {
+        "ipv6_direct_available": "物理网卡具备稳定公网 IPv6 地址，且绑定源地址回显与本机一致。",
+        "ipv6_egress_unverified": "本机存在全局 IPv6，但绑定源地址回显未能确认公网出口一致。",
+        "ipv6_unavailable": "物理出口网卡未检测到可用的稳定全局 IPv6 地址。",
+        "frp_always_available": "通过公网 VPS frps 反向隧道出站建立连接，不受双重 NAT 或运营商限制。",
+        "port_forward_available": "路由器 WAN 口直接持有公网 IPv4 且无双重 NAT。",
+        "port_forward_double_nat": "路由器 WAN 为私网地址（双重 NAT），光猫拦截 IPv4 入站。",
+        "port_forward_cgnat": "路由器 WAN 处于 100.64.0.0/10 运营商级 NAT，无法 IPv4 入站转发。",
+        "port_forward_nat_unknown": "未能通过 UPnP 确认路由器 WAN 口直连公网 IPv4。"
+      }
+    },
+    "recommendations": {
+      "title": "诊断建议",
+      "description": "规则引擎根据检测到的网络特征生成的改进建议",
+      "none": "当前环境没有需要立即处理的告警项。",
+      "items": {
+        "double_nat_bridge_ont": {
+          "title": "检测到双重 NAT：建议将光猫改为桥接模式",
+          "body": "当前由光猫拨号并向路由器分配私网地址。如需单层路由或降低转发损耗，可联系运营商将光猫改桥接由主路由器拨号。"
+        },
+        "no_public_ipv4_contact_isp": {
+          "title": "当前无直连公网 IPv4",
+          "body": "IPv4 入站暴露请使用 frp 穿透路径；如确实需要公网 IPv4 直连，可向宽带运营商咨询申请。"
+        },
+        "cgnat_contact_isp": {
+          "title": "检测到运营商 CGNAT（100.64.0.0/10）",
+          "body": "路由器 WAN 地址属于 RFC 6598 共享地址段，端口转发路径不可用，建议优先使用 IPv6 直连或 frp 穿透。"
+        },
+        "tun_hijacks_multicast": {
+          "title": "TUN 设备劫持了局域网组播流量",
+          "body": "未绑定物理源地址时，SSDP（239.255.255.250）与 mDNS（224.0.0.251）会被路由进 TUN（{{interfaces}}）。ohmynet 已自动绑定物理源地址绕开；建议在 mihomo 配置中将组播与局域网网段加入 route-exclude-address。"
+        },
+        "tun_hijacks_unicast": {
+          "title": "TUN 设备接管了未绑定源地址的出站单播流量",
+          "body": "宿主机策略路由会将默认单播流量导向 TUN（{{interfaces}}）。ohmynet 的诊断与 DDNS 请求已绑定物理出口源地址直连。"
+        },
+        "dns_fakeip_detected": {
+          "title": "检测到系统解析器被 fake-ip（198.18.0.0/15）劫持",
+          "body": "系统默认 DNS 返回了 fake-ip 假地址。ohmynet 已使用绑定物理出口的自建公共 DNS 解析器，诊断与 DDNS 请求不受影响。"
+        },
+        "custom_dns_unhealthy": {
+          "title": "自建公共 DNS 解析器探测失败",
+          "body": "请检查「诊断设置」中的公共 DNS 上游 IP 是否可从物理出口网卡直连访问。"
+        },
+        "ipv6_prefix_changed": {
+          "title": "检测到公网 IPv6 前缀发生变化",
+          "body": "前缀已从 {{previous}} 变更为 {{current}}。若已配置 DDNS AAAA 记录，系统将在下一轮同步时自动更新。"
+        },
+        "echo_inconsistent": {
+          "title": "多个公网 IP 回显源结果不一致",
+          "body": "前 3 个成功回显源返回了互不相同的地址，未形成多数决共识。请查看下方明细排查出口多线分流或劫持问题。"
+        },
+        "upnp_unavailable": {
+          "title": "未发现支持 UPnP IGD 的路由器",
+          "body": "未能通过 SSDP 读取路由器 WAN 地址，因此 NAT 类型标记为未知。可在路由器后台开启 UPnP（ohmynet 仅做只读查询）。"
+        },
+        "no_ipv6_check_router": {
+          "title": "未检测到公网 IPv6 地址",
+          "body": "请检查光猫与路由器是否已开启 IPv6 及前缀委派（PD）下发。"
+        },
+        "ipv6_egress_mismatch": {
+          "title": "本机 IPv6 与公网 IPv6 回显出口不一致",
+          "body": "可能存在 IPv6 NAT66 或临时出口映射，IPv6 直连路径暂标记为不可用。"
+        },
+        "plaintext_echo_sources": {
+          "title": "部分回显源使用了明文 HTTP",
+          "body": "建议将回显源地址全部替换为 HTTPS，以防中间网络篡改回显结果。"
+        }
+      }
+    },
+    "details": {
+      "egressRouter": "物理出口与路由器（只读 UPnP）",
+      "interface": "出口网卡",
+      "gatewayV4": "IPv4 网关",
+      "gatewayV6": "IPv6 网关",
+      "routerModel": "路由器型号",
+      "wanIP": "路由器 WAN IPv4",
+      "connStatus": "连接状态 / 类型",
+      "upnpNotFound": "未发现 UPnP IGD 路由器",
+      "tunTitle": "TUN 干扰与内核路由查询（RTM_GETROUTE）",
+      "tunInterfaces": "TUN 网卡",
+      "policyRules": "策略路由规则数",
+      "target": "探测目标",
+      "kind": "类型",
+      "unboundDev": "未绑定源出口",
+      "boundDev": "绑定物理源出口",
+      "status": "状态",
+      "hijackedRestored": "未绑定进 TUN → 绑定后恢复物理网卡",
+      "directPhysical": "直走物理网卡",
+      "echoTitle": "公网 IP 回显明细",
+      "source": "回显源",
+      "resultIP": "返回 IP",
+      "latency": "耗时",
+      "ipv6Title": "本机 IPv6 地址与标志（/proc/net/if_inet6 + netlink）",
+      "prefix": "当前前缀",
+      "stable": "稳定",
+      "temporary": "临时",
+      "deprecated": "已弃用",
+      "ula": "ULA",
+      "selected": "首选出口",
+      "dnsTitle": "DNS 解析器对比",
+      "systemDNS": "系统解析器",
+      "customDNS": "自建公共 DNS",
+      "probeHost": "测试域名"
+    },
+    "history": {
+      "title": "历史诊断报告",
+      "description": "最多保留最近 500 条环境画像报告",
+      "empty": "暂无历史报告",
+      "time": "诊断时间",
+      "trigger": "触发方式",
+      "triggerManual": "手动",
+      "triggerScheduled": "定时",
+      "natType": "NAT 类型",
+      "publicIPv4": "公网 IPv4",
+      "ipv6": "IPv6",
+      "duration": "耗时",
+      "view": "查看详情",
+      "detailTitle": "诊断报告快照"
+    },
+    "settings": {
+      "title": "诊断配置",
+      "description": "自定义公网回显源、公共 DNS 上游 IP 与定时巡检周期",
+      "privacyNoticeTitle": "第三方回显隐私提示",
+      "privacyNoticeBody": "默认回显源属于第三方服务，诊断与 DDNS 回显期间这些回显服务会看到你的公网 IP。你可以随时替换为自建或信任的回显地址。",
+      "plaintextWarning": "当前配置包含明文 http:// 回显源，存在被中间链路篡改的风险，建议改用 https://。",
+      "echoV4Label": "IPv4 回显源（每行一个 URL，3~10 个，优先 HTTPS）",
+      "echoV6Label": "IPv6 回显源（每行一个 URL，2~10 个，优先 HTTPS）",
+      "dnsLabel": "公共 DNS 上游（每行一个 IP 或 IP:port 字面量，1~10 个，禁止填域名）",
+      "intervalLabel": "定时诊断间隔（分钟，最短 10 分钟）",
+      "save": "保存设置",
+      "saving": "保存中...",
+      "savedToast": "诊断设置已保存并立即生效",
+      "adminOnly": "仅管理员可修改诊断设置或手动触发诊断"
+    }
+  },
+  "ddns": {
+    "title": "DDNS 动态域名",
+    "description": "管理 Cloudflare、阿里云 DNS 解析记录与多种 IP 来源；所有远端变更均经由 Reconciler 先预览后执行",
+    "tabs": {
+      "records": "解析记录",
+      "sources": "IP 来源",
+      "providers": "DNS 服务商"
+    },
+    "records": {
+      "title": "DDNS 解析记录",
+      "description": "定时每 5 分钟检查 IP 变化并仅在变化时自动更新。创建、编辑与删除均会先生成 Plan 预览。",
+      "create": "新建记录",
+      "empty": "尚未配置任何 DDNS 记录",
+      "domain": "域名 / 类型",
+      "provider": "服务商",
+      "source": "IP 来源",
+      "currentIP": "当前 IP",
+      "lastSync": "上次同步",
+      "status": "状态",
+      "actions": "操作",
+      "enabled": "已启用",
+      "disabled": "已停用",
+      "statusOK": "正常",
+      "statusError": "异常",
+      "statusPending": "待同步",
+      "nextRetry": "下次重试：{{time}}",
+      "syncNow": "立即同步",
+      "syncing": "同步中...",
+      "syncChanged": "已同步更新到 {{ip}}",
+      "syncUnchanged": "远端记录已是最新，无需更新",
+      "nsWarnPrefix": "权威 NS 校验告警：",
+      "toggledToast": "记录启用状态已更新",
+      "formCreateTitle": "新建 DDNS 记录（先预览计划）",
+      "formEditTitle": "编辑 DDNS 记录（先预览计划）",
+      "zoneLabel": "主域名（Zone）",
+      "zonePlaceholder": "example.com",
+      "nameLabel": "记录名称（子域、@ 或完整域名）",
+      "namePlaceholder": "nas 或 nas.example.com",
+      "typeLabel": "记录类型",
+      "providerLabel": "DNS 服务商",
+      "sourceLabel": "IP 来源（自动匹配地址族）",
+      "ttlLabel": "TTL（秒）",
+      "proxiedLabel": "启用 Cloudflare 代理（橙云）",
+      "verifyNSLabel": "更新后执行权威 NS 校验（不一致仅告警不回滚）",
+      "previewBtn": "生成变更预览（Plan）",
+      "previewing": "正在对比远端状态...",
+      "deleteTitle": "删除 DDNS 记录",
+      "deleteDesc": "将生成删除预览计划。默认仅删除本地 DDNS 配置，不会删除远端 DNS 解析记录。",
+      "deleteRemoteLabel": "同时删除远端 DNS 记录（默认关闭）",
+      "previewDeleteBtn": "预览删除计划",
+      "noProvidersHint": "请先在「DNS 服务商」与「IP 来源」页签创建配置。"
+    },
+    "plan": {
+      "title": "确认变更计划（Reconciler Plan）",
+      "description": "核对远端实际状态与待执行变更。计划在内存中保存 10 分钟，仅可执行一次。",
+      "desiredIP": "目标 IP",
+      "expiresAt": "计划有效期至",
+      "overwriteTitle": "将覆盖远端现有记录",
+      "overwriteBody": "远端服务商已存在同名记录（{{oldIP}}），确认后将更新为 {{newIP}}。",
+      "target": "目标资源",
+      "op": "动作",
+      "before": "变更前",
+      "after": "变更后",
+      "ops": {
+        "create": "新建",
+        "update": "更新",
+        "delete": "删除远端",
+        "noop": "无远端变更"
+      },
+      "driftedTitle": "远端状态已漂移",
+      "driftedBody": "预览后远端记录已发生变化，请重新生成预览后再执行。",
+      "repreview": "重新预览",
+      "manualActionTitle": "远端已变更但本地落库失败（需要人工核对）",
+      "cancel": "取消",
+      "confirmApply": "确认执行",
+      "applying": "正在执行...",
+      "appliedCreate": "DDNS 记录已创建并同步",
+      "appliedUpdate": "DDNS 记录已更新并同步",
+      "appliedDelete": "DDNS 记录已删除"
+    },
+    "sources": {
+      "title": "IP 来源",
+      "description": "为 DDNS 记录提供 IPv4/IPv6 地址来源；系统自动拒绝私网、链路本地、ULA 与 fake-ip 地址写入公网记录。",
+      "create": "新建 IP 来源",
+      "edit": "编辑 IP 来源",
+      "empty": "尚未创建任何 IP 来源",
+      "name": "名称",
+      "kind": "类型",
+      "family": "地址族",
+      "params": "参数摘要",
+      "actions": "操作",
+      "kinds": {
+        "interface": "网卡地址（interface）",
+        "upnp_wan": "路由器 UPnP WAN（upnp_wan）",
+        "http_echo": "公网多源回显（http_echo）",
+        "neighbor": "局域网 NDP 邻居（neighbor）",
+        "static": "固定静态地址（static）"
+      },
+      "interfaceLabel": "指定网卡名（留空自动选物理出口）",
+      "ipv6SuffixLabel": "静态 IPv6 接口 ID 后缀（可选）",
+      "ipv6SuffixPlaceholder": "::1234:5678:9abc:def0",
+      "prefixLenLabel": "保留前缀长度（48~64，默认 64）",
+      "matchPrefixLabel": "匹配前缀 CIDR 过滤（可选）",
+      "matchPrefixPlaceholder": "2001:db8::/48",
+      "suffixWarning": "注意：前缀与静态接口 ID 拼接出的 IPv6 地址不保证目标主机真实存在；如需验证内网目标设备存在性，请使用 neighbor（NDP）来源。",
+      "macLabel": "目标设备 MAC 地址",
+      "macPlaceholder": "02:00:00:00:00:01",
+      "staticIPLabel": "公网静态 IP 地址",
+      "staticIPPlaceholder": "203.0.113.10 或 2001:db8::10",
+      "createdToast": "IP 来源已创建",
+      "updatedToast": "IP 来源已更新",
+      "deletedToast": "IP 来源已删除",
+      "deleteTitle": "确认删除 IP 来源",
+      "deleteDesc": "确定要删除 IP 来源「{{name}}」吗？若仍有 DDNS 记录引用它，系统将阻止删除。",
+      "inUseError": "无法删除：仍被以下 DDNS 记录引用：{{records}}"
+    },
+    "providers": {
+      "title": "DNS 服务商",
+      "description": "配置 Cloudflare 或阿里云 DNS 服务商；凭据从密钥库选择，明文仅在单次同步期间在后端解密使用。",
+      "create": "新建服务商",
+      "edit": "编辑服务商",
+      "empty": "尚未配置任何 DNS 服务商",
+      "name": "名称",
+      "type": "服务商类型",
+      "credential": "关联密钥",
+      "enabled": "状态",
+      "actions": "操作",
+      "types": {
+        "cloudflare": "Cloudflare（API v4）",
+        "aliyun": "阿里云 DNS（OpenAPI V3）",
+        "fake": "模拟服务商（仅开发/测试）"
+      },
+      "selectSecret": "从密钥库选择凭据",
+      "noSecret": "不绑定密钥（仅 fake 可选）",
+      "credentialHint": "Cloudflare 密钥填写 Bearer Token；阿里云密钥填写 JSON：{\"access_key_id\":\"...\",\"access_key_secret\":\"...\"}。",
+      "validate": "校验凭据",
+      "validating": "校验中...",
+      "validateOK": "服务商凭据校验通过",
+      "validateFail": "凭据校验失败：{{error}}",
+      "createdToast": "DNS 服务商已创建",
+      "updatedToast": "DNS 服务商已更新",
+      "deletedToast": "DNS 服务商已删除",
+      "deleteTitle": "确认删除 DNS 服务商",
+      "deleteDesc": "确定要删除服务商「{{name}}」吗？若仍有 DDNS 记录引用它，系统将阻止删除。",
+      "inUseError": "无法删除：仍被以下 DDNS 记录引用：{{records}}"
     }
   }
 }
