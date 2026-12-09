@@ -1,9 +1,17 @@
 import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { KeyRound, Loader2, Pencil, Plus, Trash2 } from "lucide-react";
+import {
+  AlertTriangle,
+  KeyRound,
+  Loader2,
+  Pencil,
+  Plus,
+  Trash2,
+} from "lucide-react";
 import { toast } from "sonner";
 import { api, APIError, type SecretMetadata } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -45,8 +53,17 @@ import {
 
 export function SecretsPage() {
   const { t, i18n } = useTranslation();
+  const { user } = useAuth();
   const queryClient = useQueryClient();
   const locale = i18n.language?.startsWith("en") ? "en-US" : "zh-CN";
+  const isAdmin = user?.role === "admin";
+
+  const healthQuery = useQuery({
+    queryKey: ["health"],
+    queryFn: () => api.health(),
+    retry: 1,
+  });
+  const keyMismatch = Boolean(healthQuery.data?.data?.secrets_key_mismatch);
 
   const secretsQuery = useQuery({
     queryKey: ["secrets"],
@@ -164,7 +181,7 @@ export function SecretsPage() {
       kind: kind.trim(),
       description: description.trim(),
     };
-    if (value !== "") {
+    if (value !== "" && !keyMismatch) {
       payload.value = value;
     }
     updateMutation.mutate({ id: editing.id, body: payload });
@@ -174,7 +191,24 @@ export function SecretsPage() {
   const items = secretsQuery.data?.items ?? [];
 
   return (
-    <>
+    <div className="space-y-4">
+      {keyMismatch && (
+        <div
+          role="alert"
+          className="flex items-start gap-3 rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-destructive"
+        >
+          <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+          <div className="space-y-1 text-sm">
+            <p className="font-semibold">
+              {t("settings.secrets.keyMismatchTitle")}
+            </p>
+            <p className="text-destructive/90 leading-relaxed">
+              {t("settings.secrets.keyMismatchBody")}
+            </p>
+          </div>
+        </div>
+      )}
+
       <Card>
         <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div>
@@ -186,10 +220,16 @@ export function SecretsPage() {
               {t("settings.secrets.description")}
             </CardDescription>
           </div>
-          <Button onClick={openCreate} className="shrink-0">
-            <Plus className="w-4 h-4" />
-            {t("settings.secrets.create")}
-          </Button>
+          {isAdmin && (
+            <Button
+              onClick={openCreate}
+              disabled={keyMismatch}
+              className="shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              {t("settings.secrets.create")}
+            </Button>
+          )}
         </CardHeader>
 
         <CardContent>
@@ -203,66 +243,132 @@ export function SecretsPage() {
               {t("settings.secrets.empty")}
             </div>
           ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{t("settings.secrets.name")}</TableHead>
-                  <TableHead>{t("settings.secrets.kind")}</TableHead>
-                  <TableHead>{t("settings.secrets.descriptionLabel")}</TableHead>
-                  <TableHead>{t("settings.secrets.keyVersion")}</TableHead>
-                  <TableHead>{t("settings.secrets.updatedAt")}</TableHead>
-                  <TableHead className="text-right">
-                    {t("settings.secrets.actions")}
-                  </TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {items.map((item) => (
-                  <TableRow key={item.id}>
-                    <TableCell className="font-medium font-mono">
-                      {item.name}
-                    </TableCell>
-                    <TableCell>
-                      {item.kind ? (
-                        <Badge variant="secondary">{item.kind}</Badge>
-                      ) : (
-                        <span className="text-muted-foreground">-</span>
+            <>
+              {/* 桌面端表格视图 */}
+              <div className="hidden md:block">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>{t("settings.secrets.name")}</TableHead>
+                      <TableHead>{t("settings.secrets.kind")}</TableHead>
+                      <TableHead>
+                        {t("settings.secrets.descriptionLabel")}
+                      </TableHead>
+                      <TableHead>{t("settings.secrets.keyVersion")}</TableHead>
+                      <TableHead>{t("settings.secrets.updatedAt")}</TableHead>
+                      {isAdmin && (
+                        <TableHead className="text-right">
+                          {t("settings.secrets.actions")}
+                        </TableHead>
                       )}
-                    </TableCell>
-                    <TableCell className="max-w-xs truncate text-muted-foreground">
-                      {item.description || "-"}
-                    </TableCell>
-                    <TableCell className="font-mono tabular-nums">
-                      v{item.key_version}
-                    </TableCell>
-                    <TableCell className="text-muted-foreground tabular-nums">
-                      {formatTimestamp(item.updated, locale)}
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <div className="inline-flex items-center gap-1">
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          onClick={() => openEdit(item)}
-                          aria-label={t("settings.secrets.edit")}
-                        >
-                          <Pencil className="w-4 h-4" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          className="text-destructive hover:text-destructive"
-                          onClick={() => setDeleting(item)}
-                          aria-label={t("settings.secrets.deleteConfirm")}
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </Button>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {items.map((item) => (
+                      <TableRow key={item.id}>
+                        <TableCell className="font-medium font-mono">
+                          {item.name}
+                        </TableCell>
+                        <TableCell>
+                          {item.kind ? (
+                            <Badge variant="secondary">{item.kind}</Badge>
+                          ) : (
+                            <span className="text-muted-foreground">-</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="max-w-xs truncate text-muted-foreground">
+                          {item.description || "-"}
+                        </TableCell>
+                        <TableCell className="font-mono tabular-nums">
+                          v{item.key_version}
+                        </TableCell>
+                        <TableCell className="text-muted-foreground tabular-nums">
+                          {formatTimestamp(item.updated, locale)}
+                        </TableCell>
+                        {isAdmin && (
+                          <TableCell className="text-right">
+                            <div className="inline-flex items-center gap-1">
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                onClick={() => openEdit(item)}
+                                aria-label={t("settings.secrets.edit")}
+                              >
+                                <Pencil className="w-4 h-4" />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                className="text-destructive hover:text-destructive"
+                                onClick={() => setDeleting(item)}
+                                aria-label={t("settings.secrets.deleteConfirm")}
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </Button>
+                            </div>
+                          </TableCell>
+                        )}
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+
+              {/* 移动端卡片列表（390px 宽度无需横向滚动即可直接操作） */}
+              <div className="md:hidden space-y-3">
+                {items.map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-xl border border-border/60 bg-secondary/20 p-4 space-y-2.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-medium font-mono text-sm truncate">
+                          {item.name}
+                        </p>
+                        <div className="flex items-center gap-2 mt-1">
+                          {item.kind && (
+                            <Badge variant="secondary">{item.kind}</Badge>
+                          )}
+                          <span className="text-xs font-mono text-muted-foreground tabular-nums">
+                            v{item.key_version}
+                          </span>
+                        </div>
                       </div>
-                    </TableCell>
-                  </TableRow>
+                      {isAdmin && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            onClick={() => openEdit(item)}
+                            aria-label={t("settings.secrets.edit")}
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            className="text-destructive hover:text-destructive"
+                            onClick={() => setDeleting(item)}
+                            aria-label={t("settings.secrets.deleteConfirm")}
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                    {item.description && (
+                      <p className="text-xs text-muted-foreground break-words">
+                        {item.description}
+                      </p>
+                    )}
+                    <p className="text-[11px] text-muted-foreground/80 font-mono tabular-nums">
+                      {formatTimestamp(item.updated, locale)}
+                    </p>
+                  </div>
                 ))}
-              </TableBody>
-            </Table>
+              </div>
+            </>
           )}
         </CardContent>
       </Card>
@@ -328,12 +434,14 @@ export function SecretsPage() {
                 value={value}
                 onChange={(e) => setValue(e.target.value)}
                 placeholder={
-                  editing
-                    ? t("settings.secrets.valueEditPlaceholder")
-                    : t("settings.secrets.valueCreatePlaceholder")
+                  keyMismatch
+                    ? t("settings.secrets.valueBlockedPlaceholder")
+                    : editing
+                      ? t("settings.secrets.valueEditPlaceholder")
+                      : t("settings.secrets.valueCreatePlaceholder")
                 }
                 required={!editing}
-                disabled={saving}
+                disabled={saving || keyMismatch}
               />
             </div>
 
@@ -352,7 +460,7 @@ export function SecretsPage() {
               >
                 {t("settings.secrets.cancel")}
               </Button>
-              <Button type="submit" disabled={saving}>
+              <Button type="submit" disabled={saving || (!editing && keyMismatch)}>
                 {saving && <Loader2 className="w-4 h-4 animate-spin" />}
                 {saving
                   ? t("settings.secrets.saving")
@@ -397,6 +505,6 @@ export function SecretsPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </>
+    </div>
   );
 }

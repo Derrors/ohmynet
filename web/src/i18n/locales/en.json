@@ -32,6 +32,10 @@
   "auth": {
     "setupTitle": "Initialize ohmynet",
     "setupDescription": "Create the first administrator account to unlock the control plane. Initialization can only run once.",
+    "setupToken": "Setup Token",
+    "setupTokenPlaceholder": "Paste the one-time token from startup logs or setup.token",
+    "setupTokenHint": "Find the token in the startup logs or read <dir>/setup.token (in Docker: /app/data/setup.token).",
+    "setupTokenRequired": "Setup token is required",
     "loginTitle": "Sign in to ohmynet",
     "loginDescription": "Use your administrator credentials to access the control plane",
     "email": "Email",
@@ -139,7 +143,10 @@
       "updatedToast": "Secret updated",
       "deletedToast": "Secret deleted",
       "requiredCreate": "Name and secret value are required",
-      "requiredName": "Name cannot be empty"
+      "requiredName": "Name cannot be empty",
+      "keyMismatchTitle": "Master Key Mismatch",
+      "keyMismatchBody": "The active master key does not match the fingerprint stored in the database. Creating new secrets, updating secret values, and decryption are blocked to prevent mixed-key corruption. Restore the original master.key or OHMYNET_MASTER_KEY and restart.",
+      "valueBlockedPlaceholder": "Disabled while master key is mismatched"
     },
     "audit": {
       "title": "Audit Logs",

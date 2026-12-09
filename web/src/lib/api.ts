@@ -19,6 +19,7 @@ export interface HealthResponse {
     version: string;
     commit: string;
     build_time: string;
+    secrets_key_mismatch?: boolean;
     canBackup?: boolean;
     realIP?: string;
     possibleProxyHeader?: string;
@@ -147,6 +148,7 @@ export const api = {
   },
 
   setup(body: {
+    token: string;
     email: string;
     password: string;
     name?: string;

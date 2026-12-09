@@ -1,7 +1,14 @@
 import * as React from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { AlertCircle, Eye, EyeOff, Loader2, ShieldCheck } from "lucide-react";
+import {
+  AlertCircle,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Loader2,
+  ShieldCheck,
+} from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/lib/auth";
 import { APIError } from "@/lib/api";
@@ -22,7 +29,11 @@ export function SetupPage() {
   const { t } = useTranslation();
   const { setup } = useAuth();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
 
+  const [setupToken, setSetupToken] = React.useState(
+    () => searchParams.get("token")?.trim() ?? "",
+  );
   const [email, setEmail] = React.useState("");
   const [name, setName] = React.useState("");
   const [password, setPassword] = React.useState("");
@@ -35,6 +46,10 @@ export function SetupPage() {
     e.preventDefault();
     setError("");
 
+    if (!setupToken.trim()) {
+      setError(t("auth.setupTokenRequired"));
+      return;
+    }
     if (password.length < 8) {
       setError(t("auth.passwordTooShort"));
       return;
@@ -46,7 +61,7 @@ export function SetupPage() {
 
     setSubmitting(true);
     try {
-      await setup(email.trim(), password, name.trim());
+      await setup(setupToken.trim(), email.trim(), password, name.trim());
       toast.success(t("auth.setupSuccess"));
       navigate("/", { replace: true });
     } catch (err) {
@@ -90,6 +105,28 @@ export function SetupPage() {
 
           <CardContent>
             <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+              <div className="space-y-2">
+                <Label htmlFor="setup-token" className="flex items-center gap-1.5">
+                  <KeyRound className="w-3.5 h-3.5 text-primary" />
+                  {t("auth.setupToken")}
+                </Label>
+                <Input
+                  id="setup-token"
+                  type="text"
+                  required
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={t("auth.setupTokenPlaceholder")}
+                  value={setupToken}
+                  onChange={(e) => setSetupToken(e.target.value)}
+                  disabled={submitting}
+                  className="font-mono text-xs"
+                />
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  {t("auth.setupTokenHint")}
+                </p>
+              </div>
+
               <div className="space-y-2">
                 <Label htmlFor="setup-email">{t("auth.email")}</Label>
                 <Input

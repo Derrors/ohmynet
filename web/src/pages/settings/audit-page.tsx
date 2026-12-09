@@ -52,6 +52,21 @@ const KNOWN_ACTIONS = [
 const ALL_ACTION_VALUE = "__all__";
 const PER_PAGE = 15;
 
+// 将 YYYY-MM-DD 转为浏览器本地时区当天起止时间的 RFC3339 字符串，避免跨时区偏差。
+function localDateToRFC3339(dateStr: string, endOfDay: boolean): string | undefined {
+  if (!dateStr) return undefined;
+  const parts = dateStr.split("-").map(Number);
+  if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) {
+    return undefined;
+  }
+  const [year, month, day] = parts;
+  const d = endOfDay
+    ? new Date(year, month - 1, day, 23, 59, 59, 999)
+    : new Date(year, month - 1, day, 0, 0, 0, 0);
+  if (Number.isNaN(d.getTime())) return undefined;
+  return d.toISOString();
+}
+
 export function AuditPage() {
   const { t, i18n } = useTranslation();
   const locale = i18n.language?.startsWith("en") ? "en-US" : "zh-CN";
@@ -77,8 +92,8 @@ export function AuditPage() {
         perPage: PER_PAGE,
         action: filters.action || undefined,
         actor: filters.actor || undefined,
-        from: filters.from || undefined,
-        to: filters.to || undefined,
+        from: localDateToRFC3339(filters.from, false),
+        to: localDateToRFC3339(filters.to, true),
       }),
   });
 

@@ -32,6 +32,10 @@
   "auth": {
     "setupTitle": "初始化 ohmynet",
     "setupDescription": "创建首个管理员账号以启用家庭网络控制面。初始化仅可执行一次。",
+    "setupToken": "初始化令牌（Setup Token）",
+    "setupTokenPlaceholder": "粘贴启动日志或 setup.token 文件中的令牌",
+    "setupTokenHint": "令牌在首次启动日志中打印，同时保存于数据目录的 <dir>/setup.token（容器内为 /app/data/setup.token）。",
+    "setupTokenRequired": "请输入初始化令牌",
     "loginTitle": "登录 ohmynet",
     "loginDescription": "使用管理员凭据访问家庭网络控制面",
     "email": "邮箱地址",
@@ -139,7 +143,10 @@
       "updatedToast": "密钥已更新",
       "deletedToast": "密钥已删除",
       "requiredCreate": "名称和密钥值为必填项",
-      "requiredName": "名称不能为空"
+      "requiredName": "名称不能为空",
+      "keyMismatchTitle": "主密钥不匹配",
+      "keyMismatchBody": "当前加载的主密钥与数据库记录的指纹不一致。为防止产生无法恢复的混合密文，已暂停新建密钥、修改密钥值及内部解密；请恢复原始 master.key 或 OHMYNET_MASTER_KEY 后重启服务。",
+      "valueBlockedPlaceholder": "主密钥不匹配，暂不允许修改密文值"
     },
     "audit": {
       "title": "审计日志",

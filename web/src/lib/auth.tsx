@@ -12,7 +12,12 @@ interface AuthContextValue {
   user: UserInfo | null;
   loading: boolean;
   login: (email: string, password: string) => Promise<void>;
-  setup: (email: string, password: string, name: string) => Promise<void>;
+  setup: (
+    token: string,
+    email: string,
+    password: string,
+    name: string,
+  ) => Promise<void>;
   logout: () => Promise<void>;
   refresh: () => Promise<void>;
 }
@@ -65,8 +70,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [refresh]);
 
   const setup = React.useCallback(
-    async (email: string, password: string, name: string) => {
-      const res = await api.setup({ email, password, name });
+    async (token: string, email: string, password: string, name: string) => {
+      const res = await api.setup({ token, email, password, name });
       setStoredToken(res.token);
       setInitialized(true);
       setUser(res.user);
