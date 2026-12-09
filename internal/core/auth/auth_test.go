@@ -186,7 +186,7 @@ func TestConcurrentSetupOnlyCreatesOneAdmin(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := authSvc.Setup(context.Background(), "192.0.2.1", auth.SetupInput{
+			_, _, err := authSvc.Setup(context.Background(), "192.0.2.1", auth.SetupInput{
 				Token:    "concurrent-test-token",
 				Email:    "admin@example.com",
 				Password: "StrongPassword123!",
@@ -204,6 +204,61 @@ func TestConcurrentSetupOnlyCreatesOneAdmin(t *testing.T) {
 	}
 }
 
+func TestSetupRateLimitPerIP(t *testing.T) {
+	_, _, authSvc, mux, _ := setupAuthTestEnv(t, nil)
+	authSvc.SetSetupToken("valid-setup-token", "")
+	authSvc.SetSetupLimiter(auth.NewLoginLimiter(auth.LimiterConfig{
+		MaxIPFailures:   3,
+		FailureWindow:   10 * time.Minute,
+		LockoutDuration: 5 * time.Minute,
+	}))
+
+	// 同一 IP 并发发送 10 次错误 token 请求，最多 3 次进入校验返回 403，其余返回 429 并携带 Retry-After。
+	const total = 10
+	var count403, count429 atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < total; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			req := httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"token":"wrong-token","email":"admin@example.com","password":"StrongPassword123!"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.RemoteAddr = "192.0.2.88:4444"
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			switch rec.Code {
+			case http.StatusForbidden:
+				count403.Add(1)
+			case http.StatusTooManyRequests:
+				if rec.Header().Get("Retry-After") == "" {
+					t.Errorf("expected Retry-After header on 429")
+				}
+				count429.Add(1)
+			default:
+				t.Errorf("unexpected status %d: %s", rec.Code, rec.Body.String())
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if count403.Load() != 3 || count429.Load() != total-3 {
+		t.Fatalf("expected 3 x 403 and %d x 429, got 403=%d 429=%d", total-3, count403.Load(), count429.Load())
+	}
+
+	// 另一来源 IP 仍可凭正确 token 完成初始化。
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"token":"valid-setup-token","email":"admin@example.com","password":"StrongPassword123!"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "192.0.2.89:5555"
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected setup from different IP to succeed with 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestConcurrentLoginRateLimitIsAtomic(t *testing.T) {
 	const accountThreshold = 5
 	limiter := auth.NewLoginLimiter(auth.LimiterConfig{
@@ -215,7 +270,7 @@ func TestConcurrentLoginRateLimitIsAtomic(t *testing.T) {
 	_, _, authSvc, mux, _ := setupAuthTestEnv(t, limiter)
 	authSvc.SetSetupToken("tok", "")
 
-	if _, err := authSvc.Setup(context.Background(), "192.0.2.1", auth.SetupInput{
+	if _, _, err := authSvc.Setup(context.Background(), "192.0.2.1", auth.SetupInput{
 		Token:    "tok",
 		Email:    "admin@example.com",
 		Password: "CorrectPassword123!",
@@ -273,7 +328,7 @@ func TestLoginLockoutExpiryAndLogoutRevokesToken(t *testing.T) {
 	_, auditSvc, authSvc, mux, _ := setupAuthTestEnv(t, limiter)
 	authSvc.SetSetupToken("tok", "")
 
-	if _, err := authSvc.Setup(context.Background(), "192.0.2.10", auth.SetupInput{
+	if _, _, err := authSvc.Setup(context.Background(), "192.0.2.10", auth.SetupInput{
 		Token:    "tok",
 		Email:    "admin@example.com",
 		Password: "CorrectPassword123!",

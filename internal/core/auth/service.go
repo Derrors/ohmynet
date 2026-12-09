@@ -130,6 +130,7 @@ type Service struct {
 	app            core.App
 	audit          audit.Recorder
 	limiter        *LoginLimiter
+	setupLimiter   *LoginLimiter
 	setupMu        sync.Mutex
 	setupToken     string
 	setupTokenPath string
@@ -141,10 +142,21 @@ func NewService(app core.App, recorder audit.Recorder, limiter *LoginLimiter) *S
 		limiter = NewLoginLimiter(LimiterConfig{})
 	}
 	return &Service{
-		app:     app,
-		audit:   recorder,
-		limiter: limiter,
+		app:          app,
+		audit:        recorder,
+		limiter:      limiter,
+		setupLimiter: NewLoginLimiter(LimiterConfig{}),
 	}
+}
+
+// SetSetupLimiter 允许替换初始化接口专用按 IP 限流器（供测试或自定义限流策略使用）。
+func (s *Service) SetSetupLimiter(limiter *LoginLimiter) {
+	if limiter == nil {
+		limiter = NewLoginLimiter(LimiterConfig{})
+	}
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+	s.setupLimiter = limiter
 }
 
 // SetSetupToken 直接配置当前内存中的一次性 setup token 及关联文件路径（供测试或自定义启动流程使用）。
@@ -242,18 +254,39 @@ func (s *Service) IsInitialized(_ context.Context) (bool, error) {
 	return count > 0, nil
 }
 
-// Setup 校验一次性 setup token 后创建首个管理员用户。
+// Setup 校验一次性 setup token 后创建首个管理员用户，并受按 IP 原子限流保护。
 // 若已存在用户或 token 缺失/不匹配均拒绝调用；成功后立即销毁内存与磁盘上的 setup token。
-func (s *Service) Setup(ctx context.Context, ip string, in SetupInput) (*AuthResult, error) {
+func (s *Service) Setup(ctx context.Context, ip string, in SetupInput) (*AuthResult, time.Duration, error) {
+	s.setupMu.Lock()
+	limiter := s.setupLimiter
+	s.setupMu.Unlock()
+
+	if limiter != nil {
+		if ok, retryAfter := limiter.Acquire("", ip); !ok {
+			s.recordAudit(ctx, audit.Event{
+				Actor:  "anonymous",
+				Action: audit.ActionAuthSetup,
+				Target: "setup",
+				Result: audit.ResultError,
+				Detail: map[string]any{
+					"reason":              "rate_limited",
+					"retry_after_seconds": int(retryAfter.Seconds()),
+				},
+				IP: ip,
+			})
+			return nil, retryAfter, ErrRateLimited
+		}
+	}
+
 	s.setupMu.Lock()
 	defer s.setupMu.Unlock()
 
 	count, err := s.countUsers(s.app)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if count > 0 {
-		return nil, ErrAlreadyInitialized
+		return nil, 0, ErrAlreadyInitialized
 	}
 
 	provided := strings.TrimSpace(in.Token)
@@ -268,15 +301,15 @@ func (s *Service) Setup(ctx context.Context, ip string, in SetupInput) (*AuthRes
 			},
 			IP: ip,
 		})
-		return nil, ErrInvalidSetupToken
+		return nil, 0, ErrInvalidSetupToken
 	}
 
 	email := strings.ToLower(strings.TrimSpace(in.Email))
 	if _, err := mail.ParseAddress(email); err != nil {
-		return nil, fmt.Errorf("%w: valid email is required", ErrInvalidInput)
+		return nil, 0, fmt.Errorf("%w: valid email is required", ErrInvalidInput)
 	}
 	if len(in.Password) < MinPasswordLength {
-		return nil, fmt.Errorf("%w: password must be at least %d characters", ErrInvalidInput, MinPasswordLength)
+		return nil, 0, fmt.Errorf("%w: password must be at least %d characters", ErrInvalidInput, MinPasswordLength)
 	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
@@ -316,7 +349,11 @@ func (s *Service) Setup(ctx context.Context, ip string, in SetupInput) (*AuthRes
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+
+	if limiter != nil {
+		limiter.RecordSuccess("", ip)
 	}
 
 	// 初始化成功后立即作废内存令牌并删除磁盘文件。
@@ -329,7 +366,7 @@ func (s *Service) Setup(ctx context.Context, ip string, in SetupInput) (*AuthRes
 
 	token, err := created.NewAuthToken()
 	if err != nil {
-		return nil, fmt.Errorf("generate auth token: %w", err)
+		return nil, 0, fmt.Errorf("generate auth token: %w", err)
 	}
 
 	s.recordAudit(ctx, audit.Event{
@@ -347,7 +384,7 @@ func (s *Service) Setup(ctx context.Context, ip string, in SetupInput) (*AuthRes
 	return &AuthResult{
 		Token: token,
 		User:  recordToUserInfo(created),
-	}, nil
+	}, 0, nil
 }
 
 // Login 校验邮箱与密码，受账号与 IP 原子限流保护，成功或失败均写入审计日志。

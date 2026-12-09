@@ -100,7 +100,7 @@ ohmynet 严格隔离两套认证身份：
    - 支持 `admin` 与 `viewer` 两种角色；角色字段为空或未知时按最小权限（`viewer`）处理；
    - 所有写操作（如密钥的创建、更新、删除）均要求 `admin` 角色；
    - 原生 PocketBase `users` 密码登录接口已关闭，统一通过 `/api/auth/login`（带原子账号/IP 限流与审计）登录；
-   - 令牌有效期 24 小时，调用 `/api/auth/logout` 时会轮换该用户的 `tokenKey`，使旧令牌立即失效。
+   - 令牌有效期 24 小时；调用 `/api/auth/logout` 时会轮换该用户的 `tokenKey`，因此会**使该用户在所有设备上的全部现有会话同时失效**（不仅限于当前请求携带的令牌）。
 2. **PocketBase Superuser（`_superusers` 集合）**：仅用于运维调试访问 PocketBase 内置管理后台 `/_/`，**不可调用 ohmynet 业务 API**（返回 403）。日常使用无需创建 superuser；如确需访问 `/_/`，可通过命令行创建：
 
 ```bash
