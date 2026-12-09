@@ -1,0 +1,214 @@
+// Package provider 定义 DDNS 服务商适配接口及 Cloudflare、阿里云 DNS、开发态内存 fake 实现。
+package provider
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+
+const (
+	TypeCloudflare = "cloudflare"
+	TypeAliyun     = "aliyun"
+	TypeFake       = "fake"
+
+	// DefaultProviderTimeout 为服务商 HTTP 请求默认超时（10 秒）。
+	DefaultProviderTimeout = 10 * time.Second
+)
+
+var (
+	// ErrUnsupportedProvider 表示不支持或未启用的服务商类型。
+	ErrUnsupportedProvider = errors.New("unsupported dns provider type")
+	// ErrInvalidCredential 表示凭据格式不合法或校验未通过。
+	ErrInvalidCredential = errors.New("invalid dns provider credential")
+	// ErrZoneNotFound 表示远端服务商未找到指定域名 Zone。
+	ErrZoneNotFound = errors.New("dns zone not found")
+	// ErrRecordNotFound 表示远端服务商未找到目标 DNS 记录。
+	ErrRecordNotFound = errors.New("dns record not found")
+)
+
+// Record 表示远端 DNS 服务商中的单条 A / AAAA 解析记录。
+type Record struct {
+	ID      string `json:"id,omitempty"`
+	Zone    string `json:"zone"`
+	Name    string `json:"name"` // 规范化 FQDN（小写，无尾随点），如 nas.example.com 或 example.com
+	Type    string `json:"type"` // A | AAAA
+	Value   string `json:"value"`
+	TTL     int    `json:"ttl"`
+	Proxied bool   `json:"proxied,omitempty"`
+}
+
+// Provider 定义 DDNS 服务商必须实现的标准接口。
+// 安全约定：返回的 error 文本严禁包含任何 API Token、AccessKeyId 或 AccessKeySecret。
+type Provider interface {
+	Type() string
+	List(ctx context.Context, zone, name, recordType string) ([]Record, error)
+	Upsert(ctx context.Context, rec Record) (Record, error)
+	Delete(ctx context.Context, rec Record) error
+	ValidateCredential(ctx context.Context) error
+}
+
+// Registry 负责按服务商类型构造单次调用生命周期的 Provider 实例。
+// fake 服务商默认不注册，仅当 enableFake 为 true（--dev 或 OHMYNET_ENABLE_FAKE_DNS=1）时可见。
+type Registry struct {
+	netMgr     *netx.Manager
+	timeout    time.Duration
+	enableFake bool
+	fakeStore  *FakeStore
+	cfBaseURL  string
+	aliBaseURL string
+	cfZoneMap  *zoneIDCache
+}
+
+// RegistryConfig 配置服务商注册中心。
+type RegistryConfig struct {
+	NetMgr          *netx.Manager
+	Timeout         time.Duration
+	EnableFake      bool
+	FakeStore       *FakeStore
+	CloudflareBase  string // 仅测试覆盖使用
+	AliyunBase      string // 仅测试覆盖使用
+}
+
+// NewRegistry 创建服务商注册中心。
+func NewRegistry(cfg RegistryConfig) *Registry {
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = DefaultProviderTimeout
+	}
+	var fakeStore *FakeStore
+	if cfg.EnableFake {
+		fakeStore = cfg.FakeStore
+		if fakeStore == nil {
+			fakeStore = NewFakeStore()
+		}
+	}
+	return &Registry{
+		netMgr:     cfg.NetMgr,
+		timeout:    timeout,
+		enableFake: cfg.EnableFake,
+		fakeStore:  fakeStore,
+		cfBaseURL:  cfg.CloudflareBase,
+		aliBaseURL: cfg.AliyunBase,
+		cfZoneMap:  newZoneIDCache(),
+	}
+}
+
+// FakeEnabled 返回当前运行时是否允许使用 fake 服务商。
+func (r *Registry) FakeEnabled() bool {
+	return r != nil && r.enableFake
+}
+
+// FakeStore 返回内置 fake 存储（未启用时返回 nil）。
+func (r *Registry) FakeStore() *FakeStore {
+	if r == nil || !r.enableFake {
+		return nil
+	}
+	return r.fakeStore
+}
+
+// SupportedTypes 返回当前允许创建和使用的服务商类型列表。
+func (r *Registry) SupportedTypes() []string {
+	types := []string{TypeCloudflare, TypeAliyun}
+	if r.enableFake {
+		types = append(types, TypeFake)
+	}
+	return types
+}
+
+// IsSupported 判断给定服务商类型在当前配置下是否可见可用。
+func (r *Registry) IsSupported(providerType string) bool {
+	switch providerType {
+	case TypeCloudflare, TypeAliyun:
+		return true
+	case TypeFake:
+		return r.enableFake
+	default:
+		return false
+	}
+}
+
+// Build 根据类型与当次解密后的明文凭据构造一次性 Provider 实例（不缓存明文凭据）。
+func (r *Registry) Build(providerType, providerID, credentialPlaintext string) (Provider, error) {
+	if !r.IsSupported(providerType) {
+		return nil, fmt.Errorf("%w: %q", ErrUnsupportedProvider, providerType)
+	}
+
+	httpClient := r.newHTTPClient()
+	switch providerType {
+	case TypeCloudflare:
+		return NewCloudflare(CloudflareConfig{
+			BaseURL:    r.cfBaseURL,
+			Token:      credentialPlaintext,
+			HTTPClient: httpClient,
+			ZoneCache:  r.cfZoneMap,
+		})
+	case TypeAliyun:
+		return NewAliyun(AliyunConfig{
+			BaseURL:    r.aliBaseURL,
+			Credential: credentialPlaintext,
+			HTTPClient: httpClient,
+		})
+	case TypeFake:
+		return NewFakeProvider(providerID, r.fakeStore), nil
+	default:
+		return nil, fmt.Errorf("%w: %q", ErrUnsupportedProvider, providerType)
+	}
+}
+
+func (r *Registry) newHTTPClient() *http.Client {
+	if r.netMgr != nil {
+		return r.netMgr.NewHTTPClient(netx.HTTPClientOptions{
+			Timeout: r.timeout,
+			Family:  netx.FamilyAny,
+		})
+	}
+	// 无 netMgr 注入时的降级路径（仅单测直接构造 Provider 时使用）。
+	return netx.NewManager(netx.Config{}).NewHTTPClient(netx.HTTPClientOptions{
+		Timeout: r.timeout,
+		Family:  netx.FamilyAny,
+	})
+}
+
+// NormalizeZoneAndName 将 zone 与记录名（支持 "@"、相对主机记录如 "nas" 或完整 FQDN 如 "nas.example.com"）
+// 规范化为 (zone, fqdn, rr)。
+func NormalizeZoneAndName(zone, name string) (normZone, fqdn, rr string, err error) {
+	normZone = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zone), "."))
+	if normZone == "" || !strings.Contains(normZone, ".") {
+		return "", "", "", fmt.Errorf("invalid dns zone %q", zone)
+	}
+
+	raw := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+	if raw == "" || raw == "@" || raw == normZone {
+		return normZone, normZone, "@", nil
+	}
+	if strings.HasSuffix(raw, "."+normZone) {
+		rel := strings.TrimSuffix(raw, "."+normZone)
+		if rel == "" {
+			return "", "", "", fmt.Errorf("invalid dns record name %q for zone %q", name, normZone)
+		}
+		return normZone, raw, rel, nil
+	}
+	// 相对子域名（不含 zone 后缀）
+	if strings.ContainsAny(raw, " \t/\\") {
+		return "", "", "", fmt.Errorf("invalid dns record name %q", name)
+	}
+	return normZone, raw + "." + normZone, raw, nil
+}
+
+// scrubSecrets 确保返回给调用方或写入审计/数据库的错误信息中不泄露明文凭据。
+func scrubSecrets(msg string, secrets ...string) string {
+	out := msg
+	for _, s := range secrets {
+		s = strings.TrimSpace(s)
+		if len(s) >= 4 {
+			out = strings.ReplaceAll(out, s, "[REDACTED]")
+		}
+	}
+	return out
+}
