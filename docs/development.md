@@ -207,18 +207,18 @@ sqlite3 /tmp/neko-snapshot/stats.db "SELECT id, name FROM backend_configs;"
 # 按完整自然日（Asia/Shanghai）对照
 go run ./tools/traffic-compare \
   --neko /tmp/neko-snapshot/stats.db \
-  --neko-backend 1 \
+  --backend-id 1 \
   --ohmynet ~/ohmynet-compare/traffic.db \
   --instance <ohmynet-instance-id> \
   --date 2026-12-10 \
   --tz Asia/Shanghai \
-  --json-out .local/compare-2026-12-10.json \
-  --text-out .local/compare-2026-12-10.txt
+  --out-json .local/compare-2026-12-10.json \
+  --out-text .local/compare-2026-12-10.txt
 
 # 或按显式起止时间（例如 6 小时窗口）对照
 go run ./tools/traffic-compare \
   --neko /tmp/neko-snapshot/stats.db \
-  --neko-backend 1 \
+  --backend-id 1 \
   --ohmynet ~/ohmynet-compare/traffic.db \
   --instance <ohmynet-instance-id> \
   --start 2026-12-10T04:00:00+08:00 \

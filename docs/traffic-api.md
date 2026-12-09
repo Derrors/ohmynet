@@ -183,10 +183,10 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 |---|---|---|---|
 | `GET /api/traffic/domains` | 无 | `instance`, `start`, `end`, `offset`(0), `limit`(50, max 200), `sortBy`(`domain`\|`totalDownload`\|`totalUpload`\|`totalTraffic`\|`totalConnections`\|`lastSeen`), `sortOrder`(`asc`\|`desc`), `search` | `{ "data": DomainStats[], "total": number }` |
 | `GET /api/traffic/domains/proxy-stats` | `domain` | `instance`, `start`, `end`, `sourceIP`, `sourceChain` | `ProxyTrafficStats[]` |
-| `GET /api/traffic/domains/ip-details` | `domain` | `instance`, `start`, `end`, `sourceIP`, `sourceChain`, `limit`(100, max 2000) | `IPStats[]` |
+| `GET /api/traffic/domains/ip-details` | `domain` | `instance`, `start`, `end`, `sourceIP`, `sourceChain`, `limit`(100, max 2000) | `DomainIPDetail[]`（`ip`, `totalUpload`, `totalDownload`, `totalConnections`, `lastSeen`, `asn?`, `geoIP?`, `chains?`） |
 | `GET /api/traffic/ips` | 无 | `instance`, `start`, `end`, `offset`(0), `limit`(50, max 200), `sortBy`(`ip`\|`totalDownload`\|`totalUpload`\|`totalTraffic`\|`totalConnections`\|`lastSeen`), `sortOrder`, `search` | `{ "data": IPStats[], "total": number }` |
 | `GET /api/traffic/ips/proxy-stats` | `ip` | `instance`, `start`, `end`, `sourceIP`, `sourceChain` | `ProxyTrafficStats[]` |
-| `GET /api/traffic/ips/domain-details` | `ip` | `instance`, `start`, `end`, `sourceIP`, `sourceChain`, `limit`(100, max 2000) | `DomainStats[]` |
+| `GET /api/traffic/ips/domain-details` | `ip` | `instance`, `start`, `end`, `sourceIP`, `sourceChain`, `limit`(100, max 2000) | `IPDomainDetail[]`（`domain`, `totalUpload`, `totalDownload`, `totalConnections`, `lastSeen`, `chains?`, `rules?`） |
 
 ### 4.3 代理链、规则、流向图与规则映射
 
@@ -199,9 +199,9 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 | `GET /api/traffic/rules/domains` | `rule` | `instance`, `start`, `end`, `limit`(5000, max 20000) | `DomainStats[]` |
 | `GET /api/traffic/rules/ips` | `rule` | `instance`, `start`, `end`, `limit`(5000, max 20000) | `IPStats[]` |
 | `GET /api/traffic/rules/domains/proxy-stats` | `rule`, `domain` | `instance`, `start`, `end` | `ProxyTrafficStats[]` |
-| `GET /api/traffic/rules/domains/ip-details` | `rule`, `domain` | `instance`, `start`, `end`, `limit`(100, max 2000) | `IPStats[]` |
+| `GET /api/traffic/rules/domains/ip-details` | `rule`, `domain` | `instance`, `start`, `end`, `limit`(100, max 2000) | `DomainIPDetail[]` |
 | `GET /api/traffic/rules/ips/proxy-stats` | `rule`, `ip` | `instance`, `start`, `end` | `ProxyTrafficStats[]` |
-| `GET /api/traffic/rules/ips/domain-details` | `rule`, `ip` | `instance`, `start`, `end`, `limit`(100, max 2000) | `DomainStats[]` |
+| `GET /api/traffic/rules/ips/domain-details` | `rule`, `ip` | `instance`, `start`, `end`, `limit`(100, max 2000) | `IPDomainDetail[]` |
 | `GET /api/traffic/rules/chain-flow` | `rule` | `instance`, `start`, `end` | `{ "nodes": [...], "links": [...], "maxLayer": number }` |
 | `GET /api/traffic/rules/chain-flow-all` | 无 | `instance`, `start`, `end` | `{ "nodes": [...], "links": [...], "rulePaths": { [rule]: { nodeIndices, linkIndices } }, "maxLayer": number }` |
 | `GET /api/traffic/rule-proxy-map` | 无 | `instance` | `Array<{ "rule": string, "proxies": string[] }>` |
