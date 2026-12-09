@@ -1,0 +1,148 @@
+// Ported from foru17/neko-master@a45e01de4f78 (MIT License):
+// apps/collector/src/database/repositories/retention.test.ts
+package retention_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/traffic/retention"
+	"github.com/Derrors/ohmynet/internal/traffic/storage"
+)
+
+const instID = "inst-ret"
+
+func seedDimRows(t *testing.T, db *storage.DB, isoMinute string) {
+	t.Helper()
+	hour := isoMinute[:13] + ":00:00"
+	_, err := db.WriteDB().Exec(`
+		INSERT INTO minute_dim_stats (instance_id, minute, domain, ip, source_ip, chain, rule, upload, download, connections)
+		VALUES (?, ?, 'a.example.com', '203.0.113.1', '', 'ProxyA', 'RuleA', 1, 1, 1)
+	`, instID, isoMinute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.WriteDB().Exec(`
+		INSERT INTO hourly_dim_stats (instance_id, hour, domain, ip, source_ip, chain, rule, upload, download, connections)
+		VALUES (?, ?, 'a.example.com', '203.0.113.1', '', 'ProxyA', 'RuleA', 1, 1, 1)
+	`, instID, hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.WriteDB().Exec(`
+		INSERT INTO hourly_country_stats (instance_id, hour, country, country_name, continent, upload, download, connections)
+		VALUES (?, ?, 'US', 'United States', 'NA', 1, 1, 1)
+	`, instID, hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func countTable(t *testing.T, db *storage.DB, table string) int {
+	t.Helper()
+	var c int
+	if err := db.ReadDB().QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&c); err != nil {
+		t.Fatalf("count %s: %v", table, err)
+	}
+	return c
+}
+
+func TestTieredRetentionPortedFromNekoMaster(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("minute cutoff must not touch hourly dim/country tables", func(t *testing.T) {
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		seedDimRows(t, db, "2026-06-01T00:00:00")
+		svc := retention.New(db, retention.DefaultConfig(), nil, nil, nil)
+
+		if err := svc.DeleteOldMinuteStats(ctx, "2026-06-20T00:00:00.000Z", nil); err != nil {
+			t.Fatal(err)
+		}
+		if c := countTable(t, db, "minute_dim_stats"); c != 0 {
+			t.Fatalf("expected minute_dim_stats=0, got %d", c)
+		}
+		if c := countTable(t, db, "hourly_dim_stats"); c != 1 {
+			t.Fatalf("expected hourly_dim_stats=1 untouched, got %d", c)
+		}
+		if c := countTable(t, db, "hourly_country_stats"); c != 1 {
+			t.Fatalf("expected hourly_country_stats=1 untouched, got %d", c)
+		}
+	})
+
+	t.Run("hourly cutoff cleans hourly_stats plus hourly dim/country tables", func(t *testing.T) {
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		seedDimRows(t, db, "2026-06-01T00:00:00")
+		_, _ = db.WriteDB().Exec(`INSERT INTO hourly_stats (instance_id, hour, upload, download, connections) VALUES (?, '2026-06-01T00:00:00', 1, 1, 1)`, instID)
+		svc := retention.New(db, retention.DefaultConfig(), nil, nil, nil)
+
+		if err := svc.DeleteOldHourlyStats(ctx, "2026-06-20T00:00:00", nil); err != nil {
+			t.Fatal(err)
+		}
+		if countTable(t, db, "hourly_stats") != 0 || countTable(t, db, "hourly_dim_stats") != 0 || countTable(t, db, "hourly_country_stats") != 0 {
+			t.Fatalf("expected all hourly tables cleared")
+		}
+	})
+
+	t.Run("hourly cutoff keeps rows newer than the window", func(t *testing.T) {
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		seedDimRows(t, db, "2026-06-25T00:00:00")
+		svc := retention.New(db, retention.DefaultConfig(), nil, nil, nil)
+
+		if err := svc.DeleteOldHourlyStats(ctx, "2026-06-20T00:00:00", nil); err != nil {
+			t.Fatal(err)
+		}
+		if c := countTable(t, db, "hourly_dim_stats"); c != 1 {
+			t.Fatalf("expected newer hourly_dim_stats kept, got %d", c)
+		}
+	})
+
+	t.Run("autoCleanup=false skips cleanup and UpdateConfig syncs minute retention callback", func(t *testing.T) {
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		seedDimRows(t, db, "2026-06-01T00:00:00")
+		var observedDays int
+		now := time.Date(2026, 6, 20, 0, 0, 0, 0, time.UTC)
+		svc := retention.New(db, retention.Config{MinuteDays: 7, HourlyDays: 30, AutoCleanup: false}, nil, func() time.Time { return now }, func(d int) {
+			observedDays = d
+		})
+		if observedDays != 7 {
+			t.Fatalf("expected callback synced 7, got %d", observedDays)
+		}
+		if _, err := svc.RunCleanup(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if c := countTable(t, db, "minute_dim_stats"); c != 1 {
+			t.Fatalf("expected autoCleanup=false to skip delete, got count=%d", c)
+		}
+		svc.UpdateConfig(retention.Config{MinuteDays: 14, HourlyDays: 60, AutoCleanup: true})
+		if observedDays != 14 {
+			t.Fatalf("expected callback updated to 14, got %d", observedDays)
+		}
+		if _, err := svc.RunCleanup(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if c := countTable(t, db, "minute_dim_stats"); c != 0 {
+			t.Fatalf("expected old minute row cleaned after enabling autoCleanup, got %d", c)
+		}
+	})
+}
