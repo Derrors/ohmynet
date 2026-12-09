@@ -277,4 +277,106 @@ func TestCLIDefaultFlagsAndDataDirMapping(t *testing.T) {
 	if strings.Count(help, "--dir ") != 1 {
 		t.Fatalf("expected exactly one --dir flag in serve --help, got %d:\n%s", strings.Count(help, "--dir "), help)
 	}
+	// M3：不得暴露 --https 或域名参数。
+	if strings.Contains(help, "--https") || strings.Contains(help, "domain(s)") {
+		t.Fatalf("serve --help must not include --https or domain args:\n%s", help)
+	}
+	if !strings.Contains(help, "disabled by default") {
+		t.Fatalf("serve --help should state CORS is disabled by default:\n%s", help)
+	}
+
+	// 验证传入域名位置参数时 serve 拒绝执行（M3）。
+	rt2 := server.NewRuntime([]string{"serve", "--dir", customDir, "example.com"}, nil)
+	var errOut bytes.Buffer
+	rt2.RootCmd.SetOut(&errOut)
+	rt2.RootCmd.SetErr(&errOut)
+	if err := rt2.Execute([]string{"serve", "--dir", customDir, "example.com"}); err == nil {
+		t.Fatalf("expected serve to reject positional domain argument")
+	}
+}
+
+func TestCORSDisabledByDefaultAndExplicitOriginsWork(t *testing.T) {
+	rootDir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{
+		DataRootDir:    rootDir,
+		UseExplicitEnv: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcs, err := server.NewServices(app, mk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 默认配置：即使模拟 apis.Serve 预先挂载了 PocketBase 默认通配 CORS，RegisterRoutes 也必须卸载它。
+	pbRouter, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pbRouter.Bind(apis.CORS(apis.CORSConfig{}))
+	server.RegisterRoutes(&core.ServeEvent{App: app, Router: pbRouter}, svcs, nil)
+	mux, err := pbRouter.BuildMux()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	preflight := httptest.NewRequest(http.MethodOptions, "/api/auth/setup", nil)
+	preflight.Header.Set("Origin", "https://evil.example.com")
+	preflight.Header.Set("Access-Control-Request-Method", "POST")
+	preflight.Header.Set("Access-Control-Request-Headers", "content-type,authorization")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, preflight)
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("default preflight must NOT return Access-Control-Allow-Origin, got %q", got)
+	}
+
+	healthReq := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	healthReq.Header.Set("Origin", "https://evil.example.com")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, healthReq)
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("default GET must NOT return Access-Control-Allow-Origin, got %q", got)
+	}
+
+	// 2. 显式传入 AllowedOrigins 时仅放行白名单来源。
+	pbRouter2, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pbRouter2.Bind(apis.CORS(apis.CORSConfig{}))
+	server.RegisterRoutesWithOptions(&core.ServeEvent{App: app, Router: pbRouter2}, svcs, nil, server.RouteOptions{
+		AllowedOrigins: []string{"https://trusted.example.com"},
+	})
+	mux2, err := pbRouter2.BuildMux()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	trustedPreflight := httptest.NewRequest(http.MethodOptions, "/api/auth/setup", nil)
+	trustedPreflight.Header.Set("Origin", "https://trusted.example.com")
+	trustedPreflight.Header.Set("Access-Control-Request-Method", "POST")
+	rec = httptest.NewRecorder()
+	mux2.ServeHTTP(rec, trustedPreflight)
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://trusted.example.com" {
+		t.Fatalf("expected trusted origin allowed, got %q", got)
+	}
+
+	evilPreflight := httptest.NewRequest(http.MethodOptions, "/api/auth/setup", nil)
+	evilPreflight.Header.Set("Origin", "https://evil.example.com")
+	evilPreflight.Header.Set("Access-Control-Request-Method", "POST")
+	rec = httptest.NewRecorder()
+	mux2.ServeHTTP(rec, evilPreflight)
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("untrusted origin must NOT be allowed, got %q", got)
+	}
 }

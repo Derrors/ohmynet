@@ -182,23 +182,15 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 	var (
 		allowedOrigins []string
 		httpAddr       string
-		httpsAddr      string
 	)
 
 	cmd := &cobra.Command{
-		Use:          "serve [domain(s)]",
-		Args:         cobra.ArbitraryArgs,
+		Use:          "serve",
+		Args:         cobra.NoArgs,
 		Short:        fmt.Sprintf("Start the ohmynet control plane server (default %s)", DefaultHTTPAddr),
 		SilenceUsage: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) > 0 {
-				if !cmd.Flags().Changed("http") {
-					httpAddr = "0.0.0.0:80"
-				}
-				if httpsAddr == "" {
-					httpsAddr = "0.0.0.0:443"
-				}
-			} else if httpAddr == "" {
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if httpAddr == "" {
 				httpAddr = DefaultHTTPAddr
 			}
 
@@ -226,22 +218,24 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 			}
 
 			rt.App.OnServe().BindFunc(func(se *core.ServeEvent) error {
-				RegisterRoutes(se, svcs, rt.webFS)
+				RegisterRoutesWithOptions(se, svcs, rt.webFS, RouteOptions{
+					AllowedOrigins: allowedOrigins,
+				})
 				rt.Logger.Info("ohmynet server listening",
 					"http", httpAddr,
 					"data_dir", rt.DataRootDir,
 					"pb_data", rt.App.DataDir(),
+					"cors_enabled", len(cleanOrigins(allowedOrigins)) > 0,
 					"version", version.Version,
 				)
 				return se.Next()
 			})
 
+			// 管理面禁止自动绑定 0.0.0.0:80/443 或启用 autocert；
+			// TLS 与公网入口由后续 M3 ingress 模块负责。
 			err = apis.Serve(rt.App, apis.ServeConfig{
-				HttpAddr:           httpAddr,
-				HttpsAddr:          httpsAddr,
-				ShowStartBanner:    rt.devMode,
-				AllowedOrigins:     allowedOrigins,
-				CertificateDomains: args,
+				HttpAddr:        httpAddr,
+				ShowStartBanner: rt.devMode,
 			})
 			if errors.Is(err, http.ErrServerClosed) {
 				return nil
@@ -253,20 +247,14 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 	cmd.Flags().StringSliceVar(
 		&allowedOrigins,
 		"origins",
-		[]string{"*"},
-		"CORS allowed domain origins list",
+		nil,
+		"explicitly enable CORS for the listed origins (disabled by default)",
 	)
 	cmd.Flags().StringVar(
 		&httpAddr,
 		"http",
 		DefaultHTTPAddr,
 		"TCP address to listen for the HTTP server",
-	)
-	cmd.Flags().StringVar(
-		&httpsAddr,
-		"https",
-		"",
-		"TCP address to listen for the HTTPS server (optional)",
 	)
 
 	return cmd
@@ -300,8 +288,34 @@ func RegisterHooks(svcs *Services) {
 	svcs.Audit.RegisterHooks()
 }
 
-// RegisterRoutes 注册健康检查增强、核心业务路由与嵌入式 SPA 静态资源。
+// RouteOptions 控制路由注册时的可选行为（如显式开启 CORS）。
+type RouteOptions struct {
+	AllowedOrigins []string
+}
+
+// RegisterRoutes 使用默认选项（不启用 CORS）注册健康检查增强、核心业务路由与嵌入式 SPA 静态资源。
 func RegisterRoutes(se *core.ServeEvent, svcs *Services, webFS fs.FS) {
+	RegisterRoutesWithOptions(se, svcs, webFS, RouteOptions{})
+}
+
+// RegisterRoutesWithOptions 注册路由并根据选项配置 CORS：
+// 先卸载 PocketBase apis.Serve 默认绑定的通配 CORS 中间件，仅在显式配置非空 AllowedOrigins 时启用 CORS。
+func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS, opts RouteOptions) {
+	se.Router.Unbind(apis.DefaultCorsMiddlewareId)
+	if origins := cleanOrigins(opts.AllowedOrigins); len(origins) > 0 {
+		se.Router.Bind(apis.CORS(apis.CORSConfig{
+			AllowOrigins: origins,
+			AllowMethods: []string{
+				http.MethodGet,
+				http.MethodHead,
+				http.MethodPut,
+				http.MethodPatch,
+				http.MethodPost,
+				http.MethodDelete,
+			},
+		}))
+	}
+
 	se.Router.Bind(healthEnrichMiddleware(svcs.Secret.KeyMismatch))
 
 	svcs.Auth.RegisterRoutes(se)
@@ -311,6 +325,16 @@ func RegisterRoutes(se *core.ServeEvent, svcs *Services, webFS fs.FS) {
 	if webFS != nil {
 		se.Router.GET("/{path...}", spaHandler(webFS))
 	}
+}
+
+func cleanOrigins(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	for _, o := range raw {
+		if trimmed := strings.TrimSpace(o); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 // spaHandler 提供前端静态文件与 SPA 路由回退，同时显式排除 /api/* 与 /_/* 避免被回退覆盖。
