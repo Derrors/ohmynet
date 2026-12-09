@@ -10,6 +10,16 @@ const (
 	OpNoop   = "noop"
 )
 
+// IsValidOp 检查变更动作 op 是否为受支持的值。
+func IsValidOp(op string) bool {
+	switch op {
+	case OpCreate, OpUpdate, OpDelete, OpNoop:
+		return true
+	default:
+		return false
+	}
+}
+
 // StepStatus 表示单条变更在一次 Plan 执行中的最终状态。
 type StepStatus string
 
@@ -71,6 +81,9 @@ type Result struct {
 
 // Module 定义接入 Reconciler 的业务模块接口。
 // 模块不直接提供整份 Plan 的 Apply：执行、逆序回滚和审计统一由 Executor 负责。
+//
+// 安全约定：所有方法返回的 error 文本可能被持久化到审计日志 detail 中，
+// 实现者必须确保错误信息中绝不包含任何密钥、token、密码或敏感凭据明文。
 type Module interface {
 	// Name 返回模块唯一名称，用于 Executor 路由。
 	Name() string
@@ -80,6 +93,6 @@ type Module interface {
 	Observe(ctx context.Context) (any, error)
 	// ApplyChange 执行单条变更。实现必须满足幂等性（重复执行同一变更不产生副作用）。
 	ApplyChange(ctx context.Context, c Change) error
-	// RevertChange 依据 c.Before 回滚已执行的单条变更。实现必须满足幂等性。
+	// RevertChange 依据 c.Before 回滚已执行或部分生效的单条变更。实现必须满足幂等性。
 	RevertChange(ctx context.Context, c Change) error
 }

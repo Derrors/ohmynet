@@ -19,6 +19,8 @@ const (
 var (
 	// ErrInvalidPlan 表示传入的 Plan 为空或结构非法。
 	ErrInvalidPlan = errors.New("invalid reconcile plan")
+	// ErrInvalidOp 表示 Change.Op 取值不在允许范围内。
+	ErrInvalidOp = errors.New("invalid reconcile change op")
 	// ErrModuleNotRegistered 表示 Plan 引用了尚未注册的模块。
 	ErrModuleNotRegistered = errors.New("reconcile module not registered")
 	// ErrModuleAlreadyRegistered 表示重复注册同名模块。
@@ -80,8 +82,10 @@ func (e *Executor) Register(m Module) error {
 }
 
 // Execute 校验并按顺序执行 Plan 中的每一步变更。
-// 执行前先校验所有引用模块均已注册；任一步失败或 ctx 取消时，停止执行后续步骤，
-// 并使用脱离原取消状态的独立超时上下文，按逆序回滚已成功且 Reversible=true 的步骤。
+// 执行前先整体校验所有步骤的 Op 合法性与模块注册情况；
+// 任一步失败或 ctx 取消时，停止执行后续步骤，并使用脱离原取消状态的独立超时上下文按逆序回滚：
+// - 失败的那一步（可能已部分生效）若可回滚则最先回滚，若不可回滚则记入 ManualActions；
+// - 随后按逆序回滚此前已成功执行的步骤。
 func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result, error) {
 	if p == nil {
 		return nil, ErrInvalidPlan
@@ -99,7 +103,12 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 		}
 	}
 
-	// 1. 执行前整体校验所有步骤涉及的模块是否均已注册。
+	// 1. 执行前整体校验 Op 取值与模块注册。
+	if err := validateChanges(p.Changes); err != nil {
+		res.Err = err
+		e.writeAudit(ctx, actor, p, res)
+		return res, err
+	}
 	resolvedMods, err := e.resolveModules(p.Changes)
 	if err != nil {
 		res.Err = err
@@ -109,6 +118,7 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 
 	// 2. 顺序执行每一步变更。
 	var appliedIndices []int
+	failedIdx := -1
 	var execErr error
 
 	for i, c := range p.Changes {
@@ -125,6 +135,7 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 		if err := resolvedMods[i].ApplyChange(ctx, c); err != nil {
 			res.Steps[i].Status = StatusFailed
 			res.Steps[i].Error = err.Error()
+			failedIdx = i
 			execErr = fmt.Errorf("apply step %d (%s/%s): %w", i, c.Module, c.Target, err)
 			break
 		}
@@ -133,8 +144,6 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 		appliedIndices = append(appliedIndices, i)
 	}
 
-	// 若最后一步成功返回期间 ctx 刚好被取消且未全部完成，上面循环下一轮会捕获；
-	// 若全部步骤已执行完但没有失败，则直接成功返回。
 	if execErr == nil {
 		res.Success = true
 		e.writeAudit(ctx, actor, p, res)
@@ -146,6 +155,29 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 	defer cancel()
 
 	var rollbackErrs []error
+
+	// 若某一步在 ApplyChange 中返回错误，该步可能已部分生效，必须最先回滚（或提示人工处理）。
+	if failedIdx >= 0 {
+		c := p.Changes[failedIdx]
+		if !c.Reversible {
+			res.ManualActions = append(res.ManualActions, ManualAction{
+				Change: c,
+				Reason: "step failed during apply and is not reversible; partial changes may remain and require manual intervention",
+			})
+		} else if err := resolvedMods[failedIdx].RevertChange(rollbackCtx, c); err != nil {
+			res.Steps[failedIdx].Status = StatusRevertFailed
+			res.Steps[failedIdx].RollbackError = err.Error()
+			res.ManualActions = append(res.ManualActions, ManualAction{
+				Change: c,
+				Reason: fmt.Sprintf("rollback of failed step failed: %v", err),
+			})
+			rollbackErrs = append(rollbackErrs, fmt.Errorf("revert failed step %d (%s/%s): %w", failedIdx, c.Module, c.Target, err))
+		} else {
+			res.Steps[failedIdx].Status = StatusReverted
+		}
+	}
+
+	// 再按逆序回滚之前已成功的步骤。
 	for j := len(appliedIndices) - 1; j >= 0; j-- {
 		idx := appliedIndices[j]
 		c := p.Changes[idx]
@@ -180,6 +212,15 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 
 	e.writeAudit(rollbackCtx, actor, p, res)
 	return res, res.Err
+}
+
+func validateChanges(changes []Change) error {
+	for i, c := range changes {
+		if !IsValidOp(c.Op) {
+			return fmt.Errorf("%w: step %d (%s) has unsupported op %q", ErrInvalidOp, i, c.Target, c.Op)
+		}
+	}
+	return nil
 }
 
 func (e *Executor) resolveModules(changes []Change) ([]Module, error) {
