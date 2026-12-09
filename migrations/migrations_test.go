@@ -82,10 +82,58 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		}
 	}
 
-	// 验证回滚后再迁移可正常执行。
+	// 验证 M1 新增集合（netdiag_reports / dns_providers / ip_sources / dns_records）及其 API 规则均为 nil。
+	m1Checks := map[string][]string{
+		migrations.CollectionNetdiagReports: {"report_json", "nat_type", "has_public_ipv4", "has_ipv6", "trigger", "duration_ms", "error", "created", "updated"},
+		migrations.CollectionDNSProviders:   {"name", "type", "credential", "enabled", "created", "updated"},
+		migrations.CollectionIPSources:      {"name", "kind", "family", "params", "created", "updated"},
+		migrations.CollectionDNSRecords:     {"provider", "zone", "name", "type", "source", "ttl", "proxied", "owned_by", "enabled", "verify_ns", "last_ip", "last_sync", "last_error", "remote_id", "next_retry_at", "fail_count", "created", "updated"},
+	}
+	for colName, fields := range m1Checks {
+		col, err := app.FindCollectionByNameOrId(colName)
+		if err != nil {
+			t.Fatalf("find %s collection: %v", colName, err)
+		}
+		if col.ListRule != nil || col.ViewRule != nil || col.CreateRule != nil || col.UpdateRule != nil || col.DeleteRule != nil {
+			t.Fatalf("expected %s API rules to be nil (custom API only)", colName)
+		}
+		for _, field := range fields {
+			if col.Fields.GetByName(field) == nil {
+				t.Fatalf("missing %s field %q", colName, field)
+			}
+		}
+	}
+
+	// 验证 dns_records (provider, zone, name, type) 唯一约束。
+	recCol, _ := app.FindCollectionByNameOrId(migrations.CollectionDNSRecords)
+	r1 := core.NewRecord(recCol)
+	r1.Set("provider", "p1")
+	r1.Set("zone", "example.com")
+	r1.Set("name", "nas.example.com")
+	r1.Set("type", "AAAA")
+	r1.Set("source", "s1")
+	r1.Set("ttl", 300)
+	if err := app.Save(r1); err != nil {
+		t.Fatalf("save first dns_record: %v", err)
+	}
+	r2 := core.NewRecord(recCol)
+	r2.Set("provider", "p1")
+	r2.Set("zone", "example.com")
+	r2.Set("name", "nas.example.com")
+	r2.Set("type", "AAAA")
+	r2.Set("source", "s2")
+	r2.Set("ttl", 300)
+	if err := app.Save(r2); err == nil {
+		t.Fatalf("expected unique constraint failure on duplicate (provider, zone, name, type)")
+	}
+
+	// 验证回滚后再迁移可正常执行（含 M1 与 M0 全部迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(1); err != nil {
+	if _, err := runner.Down(2); err != nil {
 		t.Fatalf("migration down: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionDNSRecords); err == nil {
+		t.Fatalf("expected dns_records collection to be deleted on down migration")
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionSecrets); err == nil {
 		t.Fatalf("expected secrets collection to be deleted on down migration")
@@ -95,5 +143,8 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionSecrets); err != nil {
 		t.Fatalf("expected secrets collection after re-up: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionDNSRecords); err != nil {
+		t.Fatalf("expected dns_records collection after re-up: %v", err)
 	}
 }

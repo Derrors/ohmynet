@@ -1,0 +1,24 @@
+{
+  "result": [
+    {
+      "id": "372e67954025e0ba6aaa6d586b9e0b59",
+      "zone_id": "023e105f4ecef8ad9ca31a8372d0c353",
+      "zone_name": "example.com",
+      "name": "nas.example.com",
+      "type": "AAAA",
+      "content": "2001:db8::10",
+      "proxied": false,
+      "ttl": 300
+    }
+  ],
+  "result_info": {
+    "count": 1,
+    "page": 1,
+    "per_page": 100,
+    "total_count": 2,
+    "total_pages": 2
+  },
+  "success": true,
+  "errors": [],
+  "messages": []
+}

@@ -380,3 +380,60 @@ func TestCORSDisabledByDefaultAndExplicitOriginsWork(t *testing.T) {
 		t.Fatalf("untrusted origin must NOT be allowed, got %q", got)
 	}
 }
+
+func TestM1RoutesRegisteredAndFakeProviderVisibility(t *testing.T) {
+	rootDir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{
+		DataRootDir:    rootDir,
+		UseExplicitEnv: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 默认配置：fake_provider_enabled 必须为 false，且未登录访问 netdiag/ddns 均返回 401。
+	svcsDefault, err := server.NewServices(app, mk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svcsDefault.DDNS.FakeProviderEnabled() {
+		t.Fatalf("expected fake DNS disabled by default")
+	}
+
+	r1, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.RegisterRoutes(&core.ServeEvent{App: app, Router: r1}, svcsDefault, nil)
+	mux1, err := r1.BuildMux()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{"/api/netdiag/latest", "/api/netdiag/reports", "/api/ddns/meta", "/api/ddns/records"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		w := httptest.NewRecorder()
+		mux1.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on unauthenticated %s, got %d", path, w.Code)
+		}
+	}
+
+	// 2. 启用 EnableFakeDNS 后，meta 暴露 fake 服务商。
+	svcsDev, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{EnableFakeDNS: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !svcsDev.DDNS.FakeProviderEnabled() {
+		t.Fatalf("expected fake DNS enabled when EnableFakeDNS=true")
+	}
+}

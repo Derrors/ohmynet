@@ -37,9 +37,20 @@ func (s *Service) handleSetup(e *core.RequestEvent) error {
 		return e.BadRequestError("invalid request body", nil)
 	}
 
-	res, err := s.Setup(e.Request.Context(), e.RealIP(), in)
+	res, retryAfter, err := s.Setup(e.Request.Context(), e.RealIP(), in)
 	if err != nil {
 		switch {
+		case errors.Is(err, ErrRateLimited):
+			secs := int(math.Ceil(retryAfter.Seconds()))
+			if secs < 1 {
+				secs = 1
+			}
+			e.Response.Header().Set("Retry-After", strconv.Itoa(secs))
+			return e.JSON(http.StatusTooManyRequests, map[string]any{
+				"code":        http.StatusTooManyRequests,
+				"message":     ErrRateLimited.Error(),
+				"retry_after": secs,
+			})
 		case errors.Is(err, ErrAlreadyInitialized):
 			return e.ForbiddenError("system is already initialized", nil)
 		case errors.Is(err, ErrInvalidSetupToken):

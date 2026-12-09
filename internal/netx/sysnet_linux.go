@@ -1,0 +1,360 @@
+//go:build linux
+
+package netx
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+)
+
+// LinuxSysNet 基于 netlink、/sys/class/net 与 /proc/net/if_inet6 读取真实宿主机网络信息。
+type LinuxSysNet struct{}
+
+// NewLinuxSysNet 创建 Linux 系统网络读取实现。
+func NewLinuxSysNet() *LinuxSysNet {
+	return &LinuxSysNet{}
+}
+
+func isTUNInterface(link netlink.Link) bool {
+	if link == nil {
+		return false
+	}
+	name := link.Attrs().Name
+	if name != "" {
+		if _, err := os.Stat(filepath.Join("/sys/class/net", name, "tun_flags")); err == nil {
+			return true
+		}
+	}
+	t := strings.ToLower(link.Type())
+	return t == "tun" || t == "tuntap"
+}
+
+// Links 读取全部网络接口及其 TUN/状态标识。
+func (l *LinuxSysNet) Links() ([]LinkInfo, error) {
+	links, err := netlink.LinkList()
+	if err != nil {
+		return nil, fmt.Errorf("list links: %w", err)
+	}
+	out := make([]LinkInfo, 0, len(links))
+	for _, lk := range links {
+		attrs := lk.Attrs()
+		out = append(out, LinkInfo{
+			Index:        attrs.Index,
+			Name:         attrs.Name,
+			Type:         lk.Type(),
+			HardwareAddr: attrs.HardwareAddr.String(),
+			IsTUN:        isTUNInterface(lk),
+			IsUp:         attrs.Flags&net.FlagUp != 0,
+			IsLoopback:   attrs.Flags&net.FlagLoopback != 0,
+		})
+	}
+	return out, nil
+}
+
+// Addrs 读取指定网卡（或全部网卡）的 IPv4 与 IPv6 地址。
+// IPv6 地址结合 /proc/net/if_inet6 的标志/前缀长度与 netlink 的有效期信息。
+func (l *LinuxSysNet) Addrs(linkName string) ([]IPAddrInfo, error) {
+	links, err := netlink.LinkList()
+	if err != nil {
+		return nil, fmt.Errorf("list links for addrs: %w", err)
+	}
+
+	var procV6 []IPAddrInfo
+	if f, err := os.Open("/proc/net/if_inet6"); err == nil {
+		parsed, parseErr := ParseProcIfInet6(f)
+		_ = f.Close()
+		if parseErr == nil {
+			procV6 = parsed
+		}
+	}
+
+	type v6Key struct {
+		link string
+		ip   netip.Addr
+	}
+	procMap := make(map[v6Key]IPAddrInfo, len(procV6))
+	for _, item := range procV6 {
+		procMap[v6Key{link: item.LinkName, ip: item.IP}] = item
+	}
+
+	out := make([]IPAddrInfo, 0, 16)
+	seenV6 := make(map[v6Key]bool, len(procV6))
+
+	for _, lk := range links {
+		name := lk.Attrs().Name
+		if linkName != "" && name != linkName {
+			continue
+		}
+		nlAddrs, err := netlink.AddrList(lk, netlink.FAMILY_ALL)
+		if err != nil {
+			continue
+		}
+		for _, a := range nlAddrs {
+			if a.IPNet == nil {
+				continue
+			}
+			ip, ok := netip.AddrFromSlice(a.IPNet.IP)
+			if !ok {
+				continue
+			}
+			ip = ip.Unmap()
+			ones, _ := a.IPNet.Mask.Size()
+			flags := uint32(a.Flags)
+			info := IPAddrInfo{
+				LinkIndex:   lk.Attrs().Index,
+				LinkName:    name,
+				IP:          ip,
+				PrefixLen:   ones,
+				Scope:       a.Scope,
+				Flags:       flags,
+				Temporary:   flags&FlagIPv6Temporary != 0,
+				Deprecated:  flags&FlagIPv6Deprecated != 0,
+				Permanent:   flags&FlagIPv6Permanent != 0,
+				PreferedLft: a.PreferedLft,
+				ValidLft:    a.ValidLft,
+			}
+			if ip.Is6() {
+				k := v6Key{link: name, ip: ip}
+				if pInfo, ok := procMap[k]; ok {
+					info.Flags |= pInfo.Flags
+					info.Temporary = info.Temporary || pInfo.Temporary
+					info.Deprecated = info.Deprecated || pInfo.Deprecated
+					info.Permanent = info.Permanent || pInfo.Permanent
+					if info.PrefixLen == 0 {
+						info.PrefixLen = pInfo.PrefixLen
+					}
+					info.Scope = pInfo.Scope
+				}
+				seenV6[k] = true
+			}
+			out = append(out, info)
+		}
+	}
+
+	for _, item := range procV6 {
+		if linkName != "" && item.LinkName != linkName {
+			continue
+		}
+		k := v6Key{link: item.LinkName, ip: item.IP}
+		if !seenV6[k] {
+			out = append(out, item)
+		}
+	}
+
+	return out, nil
+}
+
+// Routes 读取指定路由表和地址族的路由项。
+func (l *LinuxSysNet) Routes(table int, family int) ([]RouteInfo, error) {
+	nlFamily := toNetlinkFamily(family)
+	filter := &netlink.Route{Table: table}
+	mask := uint64(0)
+	if table > 0 {
+		mask |= netlink.RT_FILTER_TABLE
+	}
+
+	routes, err := netlink.RouteListFiltered(nlFamily, filter, mask)
+	if err != nil {
+		return nil, fmt.Errorf("list routes table=%d family=%d: %w", table, family, err)
+	}
+
+	linkNames := l.linkIndexMap()
+	out := make([]RouteInfo, 0, len(routes))
+	for _, r := range routes {
+		ri := RouteInfo{
+			Table:     r.Table,
+			Family:    fromNetlinkFamily(r.Family),
+			LinkIndex: r.LinkIndex,
+			LinkName:  linkNames[r.LinkIndex],
+			Metric:    r.Priority,
+			Protocol:  int(r.Protocol),
+		}
+		if r.Dst == nil {
+			ri.IsDefault = true
+		} else {
+			if p, ok := ipNetToPrefix(r.Dst); ok {
+				ri.Dst = p
+				if p.Bits() == 0 {
+					ri.IsDefault = true
+				}
+			}
+		}
+		if gw, ok := ipToAddr(r.Gw); ok {
+			ri.Gw = gw
+		}
+		if src, ok := ipToAddr(r.Src); ok {
+			ri.Src = src
+		}
+		out = append(out, ri)
+	}
+	return out, nil
+}
+
+// Rules 读取 Linux 策略路由规则。
+func (l *LinuxSysNet) Rules(family int) ([]RuleInfo, error) {
+	nlFamily := toNetlinkFamily(family)
+	rules, err := netlink.RuleListFiltered(nlFamily, nil, 0)
+	if err != nil {
+		return nil, fmt.Errorf("list policy rules family=%d: %w", family, err)
+	}
+	out := make([]RuleInfo, 0, len(rules))
+	for _, r := range rules {
+		info := RuleInfo{
+			Family:   fromNetlinkFamily(r.Family),
+			Priority: r.Priority,
+			Table:    r.Table,
+			IifName:  r.IifName,
+			OifName:  r.OifName,
+		}
+		if r.Src != nil {
+			if p, ok := ipNetToPrefix(r.Src); ok {
+				info.Src = p
+			}
+		}
+		if r.Dst != nil {
+			if p, ok := ipNetToPrefix(r.Dst); ok {
+				info.Dst = p
+			}
+		}
+		out = append(out, info)
+	}
+	return out, nil
+}
+
+// RouteGet 调用内核 RTM_GETROUTE 查询到达目标地址的出口网卡（可选指定源地址）。
+func (l *LinuxSysNet) RouteGet(dst netip.Addr, src netip.Addr) (RouteLookupResult, error) {
+	if !dst.IsValid() {
+		return RouteLookupResult{}, fmt.Errorf("invalid destination address")
+	}
+	dstIP := net.IP(dst.AsSlice())
+	var (
+		routes []netlink.Route
+		err    error
+	)
+	if src.IsValid() {
+		routes, err = netlink.RouteGetWithOptions(dstIP, &netlink.RouteGetOptions{
+			SrcAddr: net.IP(src.AsSlice()),
+		})
+	} else {
+		routes, err = netlink.RouteGet(dstIP)
+	}
+	if err != nil {
+		return RouteLookupResult{}, fmt.Errorf("route get dst=%s src=%s: %w", dst, src, err)
+	}
+	if len(routes) == 0 {
+		return RouteLookupResult{}, fmt.Errorf("route get dst=%s src=%s: no route returned", dst, src)
+	}
+
+	r := routes[0]
+	linkNames := l.linkIndexMap()
+	res := RouteLookupResult{
+		LinkIndex: r.LinkIndex,
+		LinkName:  linkNames[r.LinkIndex],
+		Table:     r.Table,
+	}
+	if gw, ok := ipToAddr(r.Gw); ok {
+		res.Gw = gw
+	}
+	if s, ok := ipToAddr(r.Src); ok {
+		res.Src = s
+	}
+	return res, nil
+}
+
+// Neighbors 读取 ARP/NDP 邻居表。
+func (l *LinuxSysNet) Neighbors(linkName string, family int) ([]NeighInfo, error) {
+	linkIndex := 0
+	linkNames := l.linkIndexMap()
+	if linkName != "" {
+		lk, err := netlink.LinkByName(linkName)
+		if err != nil {
+			return nil, fmt.Errorf("find link %q: %w", linkName, err)
+		}
+		linkIndex = lk.Attrs().Index
+	}
+
+	neighs, err := netlink.NeighList(linkIndex, toNetlinkFamily(family))
+	if err != nil {
+		return nil, fmt.Errorf("list neighbors link=%q family=%d: %w", linkName, family, err)
+	}
+
+	out := make([]NeighInfo, 0, len(neighs))
+	for _, n := range neighs {
+		ip, ok := ipToAddr(n.IP)
+		if !ok {
+			continue
+		}
+		out = append(out, NeighInfo{
+			LinkIndex: n.LinkIndex,
+			LinkName:  linkNames[n.LinkIndex],
+			IP:        ip,
+			MAC:       strings.ToLower(n.HardwareAddr.String()),
+			State:     n.State,
+		})
+	}
+	return out, nil
+}
+
+func (l *LinuxSysNet) linkIndexMap() map[int]string {
+	links, err := netlink.LinkList()
+	if err != nil {
+		return map[int]string{}
+	}
+	m := make(map[int]string, len(links))
+	for _, lk := range links {
+		m[lk.Attrs().Index] = lk.Attrs().Name
+	}
+	return m
+}
+
+func toNetlinkFamily(family int) int {
+	switch family {
+	case FamilyV4:
+		return unix.AF_INET
+	case FamilyV6:
+		return unix.AF_INET6
+	default:
+		return unix.AF_UNSPEC
+	}
+}
+
+func fromNetlinkFamily(nlFamily int) int {
+	switch nlFamily {
+	case unix.AF_INET:
+		return FamilyV4
+	case unix.AF_INET6:
+		return FamilyV6
+	default:
+		return FamilyAny
+	}
+}
+
+func ipToAddr(ip net.IP) (netip.Addr, bool) {
+	if len(ip) == 0 {
+		return netip.Addr{}, false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func ipNetToPrefix(n *net.IPNet) (netip.Prefix, bool) {
+	if n == nil {
+		return netip.Prefix{}, false
+	}
+	addr, ok := ipToAddr(n.IP)
+	if !ok {
+		return netip.Prefix{}, false
+	}
+	ones, _ := n.Mask.Size()
+	return netip.PrefixFrom(addr, ones), true
+}

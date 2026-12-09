@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,11 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/core/version"
+	"github.com/Derrors/ohmynet/internal/ddns"
+	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
+	"github.com/Derrors/ohmynet/internal/ddns/provider"
+	"github.com/Derrors/ohmynet/internal/netdiag"
+	"github.com/Derrors/ohmynet/internal/netx"
 	_ "github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -37,15 +43,27 @@ const (
 	DefaultHTTPAddr = "127.0.0.1:8787"
 	// DefaultDataDir 为 ohmynet 默认数据根目录。
 	DefaultDataDir = "./data"
+	// EnvEnableFakeDNS 控制是否在非 --dev 模式下启用内存模拟 DDNS 服务商（默认关闭）。
+	EnvEnableFakeDNS = "OHMYNET_ENABLE_FAKE_DNS"
 )
 
-// Services 聚合 M0 核心子服务，供路由注册与后续业务模块装配使用。
+// Services 聚合核心子服务与业务模块，供路由注册与生命周期调度使用。
 type Services struct {
 	Audit      *audit.Service
 	Auth       *auth.Service
 	Secret     *secret.Service
 	Snapshot   *snapshot.Service
 	Reconciler *reconcile.Executor
+	Netx       *netx.Manager
+	Netdiag    *netdiag.Service
+	DDNS       *ddns.Service
+}
+
+// ServiceOptions 控制业务模块初始化选项（如测试/演示开关）。
+type ServiceOptions struct {
+	EnableFakeDNS bool
+	SysNet        netx.SysNet
+	NetTracer     *netx.Tracer
 }
 
 // Runtime 封装 ohmynet 应用实例与命令行入口。
@@ -207,7 +225,10 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				return fmt.Errorf("load master key: %w", err)
 			}
 
-			svcs, err := NewServices(rt.App, masterKey, rt.Logger)
+			enableFakeDNS := rt.devMode || envTruthy(EnvEnableFakeDNS)
+			svcs, err := NewServicesWithOptions(rt.App, masterKey, rt.Logger, ServiceOptions{
+				EnableFakeDNS: enableFakeDNS,
+			})
 			if err != nil {
 				return err
 			}
@@ -217,15 +238,27 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				return fmt.Errorf("prepare setup token: %w", err)
 			}
 
+			schedCtx, schedCancel := context.WithCancel(context.Background())
+			rt.App.OnTerminate().BindFunc(func(te *core.TerminateEvent) error {
+				schedCancel()
+				svcs.DDNS.Stop()
+				svcs.Netdiag.Stop()
+				return te.Next()
+			})
+
 			rt.App.OnServe().BindFunc(func(se *core.ServeEvent) error {
 				RegisterRoutesWithOptions(se, svcs, rt.webFS, RouteOptions{
 					AllowedOrigins: allowedOrigins,
 				})
+				svcs.Netdiag.Start(schedCtx)
+				svcs.DDNS.Start(schedCtx)
 				rt.Logger.Info("ohmynet server listening",
 					"http", httpAddr,
 					"data_dir", rt.DataRootDir,
 					"pb_data", rt.App.DataDir(),
 					"cors_enabled", len(cleanOrigins(allowedOrigins)) > 0,
+					"fake_dns_enabled", enableFakeDNS,
+					"net_trace_enabled", netx.TraceEnabledFromEnv(),
 					"version", version.Version,
 				)
 				return se.Next()
@@ -260,8 +293,13 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 	return cmd
 }
 
-// NewServices 初始化 M0 核心服务集合。
+// NewServices 使用默认选项（关闭 fake DNS 服务商）初始化核心与业务服务。
 func NewServices(app core.App, masterKey *secret.MasterKey, logger *slog.Logger) (*Services, error) {
+	return NewServicesWithOptions(app, masterKey, logger, ServiceOptions{})
+}
+
+// NewServicesWithOptions 初始化核心与 M1 业务服务（netx、netdiag、ddns）。
+func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *slog.Logger, opts ServiceOptions) (*Services, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -274,12 +312,49 @@ func NewServices(app core.App, masterKey *secret.MasterKey, logger *slog.Logger)
 	snapshotSvc := snapshot.NewService(app)
 	reconciler := reconcile.NewExecutor(auditSvc)
 
+	tracer := opts.NetTracer
+	if tracer == nil {
+		tracer = netx.NewTracer(netx.TraceEnabledFromEnv(), logger, nil)
+	}
+	netMgr := netx.NewManager(netx.Config{
+		Sys:    opts.SysNet,
+		Tracer: tracer,
+	})
+	netdiagSvc := netdiag.NewService(netdiag.ServiceConfig{
+		App:    app,
+		NetMgr: netMgr,
+		Audit:  auditSvc,
+		Logger: logger,
+	})
+
+	ddnsReg := provider.NewRegistry(provider.RegistryConfig{
+		NetMgr:     netMgr,
+		EnableFake: opts.EnableFakeDNS,
+	})
+	ipRes := ipsource.NewResolver(netMgr, netdiagSvc.UPnPClient(), netdiagSvc)
+	ddnsSvc, err := ddns.NewService(ddns.ServiceConfig{
+		App:        app,
+		NetMgr:     netMgr,
+		Secrets:    secretSvc,
+		Audit:      auditSvc,
+		Reconciler: reconciler,
+		Registry:   ddnsReg,
+		IPResolver: ipRes,
+		Logger:     logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init ddns service: %w", err)
+	}
+
 	return &Services{
 		Audit:      auditSvc,
 		Auth:       authSvc,
 		Secret:     secretSvc,
 		Snapshot:   snapshotSvc,
 		Reconciler: reconciler,
+		Netx:       netMgr,
+		Netdiag:    netdiagSvc,
+		DDNS:       ddnsSvc,
 	}, nil
 }
 
@@ -321,10 +396,21 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 	svcs.Auth.RegisterRoutes(se)
 	svcs.Secret.RegisterRoutes(se)
 	svcs.Audit.RegisterRoutes(se)
+	if svcs.Netdiag != nil {
+		svcs.Netdiag.RegisterRoutes(se)
+	}
+	if svcs.DDNS != nil {
+		svcs.DDNS.RegisterRoutes(se)
+	}
 
 	if webFS != nil {
 		se.Router.GET("/{path...}", spaHandler(webFS))
 	}
+}
+
+func envTruthy(name string) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(name)))
+	return v == "1" || v == "true"
 }
 
 func cleanOrigins(raw []string) []string {

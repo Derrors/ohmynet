@@ -1,0 +1,399 @@
+package netx_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/miekg/dns"
+)
+
+type fakeSysNet struct {
+	links     []netx.LinkInfo
+	addrs     []netx.IPAddrInfo
+	routes    []netx.RouteInfo
+	rules     []netx.RuleInfo
+	neighbors []netx.NeighInfo
+	routeGet  func(dst, src netip.Addr) (netx.RouteLookupResult, error)
+}
+
+func (f *fakeSysNet) Links() ([]netx.LinkInfo, error) { return f.links, nil }
+func (f *fakeSysNet) Addrs(linkName string) ([]netx.IPAddrInfo, error) {
+	if linkName == "" {
+		return f.addrs, nil
+	}
+	out := make([]netx.IPAddrInfo, 0, len(f.addrs))
+	for _, a := range f.addrs {
+		if a.LinkName == linkName {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+func (f *fakeSysNet) Routes(table int, family int) ([]netx.RouteInfo, error) {
+	out := make([]netx.RouteInfo, 0, len(f.routes))
+	for _, r := range f.routes {
+		if table > 0 && r.Table != table {
+			continue
+		}
+		if family != netx.FamilyAny && r.Family != family {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+func (f *fakeSysNet) Rules(family int) ([]netx.RuleInfo, error) {
+	out := make([]netx.RuleInfo, 0, len(f.rules))
+	for _, r := range f.rules {
+		if family != netx.FamilyAny && r.Family != family {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+func (f *fakeSysNet) RouteGet(dst, src netip.Addr) (netx.RouteLookupResult, error) {
+	if f.routeGet != nil {
+		return f.routeGet(dst, src)
+	}
+	return netx.RouteLookupResult{}, errors.New("not configured")
+}
+func (f *fakeSysNet) Neighbors(linkName string, family int) ([]netx.NeighInfo, error) {
+	out := make([]netx.NeighInfo, 0, len(f.neighbors))
+	for _, n := range f.neighbors {
+		if linkName != "" && n.LinkName != linkName {
+			continue
+		}
+		if family == netx.FamilyV4 && !n.IP.Is4() {
+			continue
+		}
+		if family == netx.FamilyV6 && !n.IP.Is6() {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+func referenceFixtureSysNet() *fakeSysNet {
+	return &fakeSysNet{
+		links: []netx.LinkInfo{
+			{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true},
+			{Index: 2, Name: "eth0", Type: "device", HardwareAddr: "02:00:00:00:00:01", IsUp: true},
+			{Index: 9, Name: "Meta", Type: "tun", IsTUN: true, IsUp: true},
+		},
+		routes: []netx.RouteInfo{
+			{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 9, LinkName: "Meta", Metric: 1},
+			{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, Gw: netip.MustParseAddr("192.168.1.1"), LinkIndex: 2, LinkName: "eth0", Metric: 100},
+			{Table: netx.RouteTableMain, Family: netx.FamilyV6, IsDefault: true, Gw: netip.MustParseAddr("fe80::1"), LinkIndex: 2, LinkName: "eth0", Metric: 100},
+			{Table: 2022, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 9, LinkName: "Meta", Metric: 0},
+		},
+		rules: []netx.RuleInfo{
+			{Family: netx.FamilyV4, Priority: 11, Table: 11, Src: netip.MustParsePrefix("192.168.1.10/32")},
+			{Family: netx.FamilyV4, Priority: 9002, Table: 2022, IifName: "lo"},
+			{Family: netx.FamilyV4, Priority: 32766, Table: netx.RouteTableMain},
+		},
+		addrs: []netx.IPAddrInfo{
+			{LinkIndex: 9, LinkName: "Meta", IP: netip.MustParseAddr("198.18.0.1"), PrefixLen: 30, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:1::9999"), PrefixLen: 64, Scope: netx.ScopeGlobal, Flags: netx.FlagIPv6Temporary, Temporary: true, ValidLft: 86400},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:1::8888"), PrefixLen: 64, Scope: netx.ScopeGlobal, Flags: netx.FlagIPv6Deprecated, Deprecated: true, ValidLft: 86400},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("fd00:1234::10"), PrefixLen: 64, Scope: netx.ScopeGlobal, ValidLft: 86400},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:1::10"), PrefixLen: 64, Scope: netx.ScopeGlobal, ValidLft: 1200, PreferedLft: 600},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:1::20"), PrefixLen: 64, Scope: netx.ScopeGlobal, ValidLft: 7200, PreferedLft: 3600},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("fe80::10"), PrefixLen: 64, Scope: 0x20, Permanent: true},
+		},
+	}
+}
+
+func TestSelectPhysicalEgressExcludesTUNAndSelectsStableIPv6(t *testing.T) {
+	egress, err := netx.SelectPhysicalEgress(referenceFixtureSysNet())
+	if err != nil {
+		t.Fatalf("SelectPhysicalEgress: %v", err)
+	}
+	if egress.Interface != "eth0" {
+		t.Fatalf("expected physical interface eth0, got %q", egress.Interface)
+	}
+	if egress.IPv4 != netip.MustParseAddr("192.168.1.10") {
+		t.Fatalf("expected IPv4 192.168.1.10, got %s", egress.IPv4)
+	}
+	if egress.GatewayV4 != netip.MustParseAddr("192.168.1.1") {
+		t.Fatalf("expected GatewayV4 192.168.1.1, got %s", egress.GatewayV4)
+	}
+	if egress.IPv6 != netip.MustParseAddr("2001:db8:1::20") {
+		t.Fatalf("expected stable IPv6 2001:db8:1::20, got %s", egress.IPv6)
+	}
+	if egress.IPv6Prefix != 64 {
+		t.Fatalf("expected IPv6 prefix 64, got %d", egress.IPv6Prefix)
+	}
+}
+
+func TestSelectStableGlobalIPv6TieBreakAndMatchPrefix(t *testing.T) {
+	addrs := []netx.IPAddrInfo{
+		{IP: netip.MustParseAddr("2001:db8:2::b"), PrefixLen: 64, Scope: netx.ScopeGlobal, ValidLft: 3600},
+		{IP: netip.MustParseAddr("2001:db8:2::a"), PrefixLen: 64, Scope: netx.ScopeGlobal, ValidLft: 3600},
+		{IP: netip.MustParseAddr("2001:db8:9::1"), PrefixLen: 64, Scope: netx.ScopeGlobal, ValidLft: 9999},
+	}
+
+	got, ok := netx.SelectStableGlobalIPv6(addrs, nil)
+	if !ok || got.IP != netip.MustParseAddr("2001:db8:9::1") {
+		t.Fatalf("expected longest lifetime 2001:db8:9::1, got %+v ok=%v", got, ok)
+	}
+
+	prefix := netip.MustParsePrefix("2001:db8:2::/48")
+	got, ok = netx.SelectStableGlobalIPv6(addrs, &prefix)
+	if !ok || got.IP != netip.MustParseAddr("2001:db8:2::a") {
+		t.Fatalf("expected tie-broken 2001:db8:2::a inside 2001:db8:2::/48, got %+v ok=%v", got, ok)
+	}
+}
+
+func TestParseProcIfInet6(t *testing.T) {
+	sample := strings.Join([]string{
+		"20010db8000100000000000000000010 02 40 00 00 eth0",
+		"20010db8000100000000000000000020 02 40 00 01 eth0",
+		"20010db8000100000000000000000030 02 40 00 20 eth0",
+		"fe800000000000000000000000000001 02 40 20 80 eth0",
+	}, "\n")
+
+	got, err := netx.ParseProcIfInet6(strings.NewReader(sample))
+	if err != nil {
+		t.Fatalf("ParseProcIfInet6: %v", err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("expected 4 entries, got %d", len(got))
+	}
+	if got[0].IP != netip.MustParseAddr("2001:db8:1::10") || got[0].PrefixLen != 64 || got[0].Temporary || got[0].Deprecated {
+		t.Fatalf("unexpected entry[0]: %+v", got[0])
+	}
+	if !got[1].Temporary {
+		t.Fatalf("expected entry[1] Temporary=true, got %+v", got[1])
+	}
+	if !got[2].Deprecated {
+		t.Fatalf("expected entry[2] Deprecated=true, got %+v", got[2])
+	}
+	if got[3].Scope != 0x20 || !got[3].Permanent {
+		t.Fatalf("expected entry[3] link-local permanent, got %+v", got[3])
+	}
+}
+
+func TestValidateDNSUpstreamRejectsHostnamesAndFakeIP(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"203.0.113.53", "203.0.113.53:53"},
+		{"203.0.113.53:5353", "203.0.113.53:5353"},
+		{"2001:db8::53", "[2001:db8::53]:53"},
+		{"[2001:db8::53]:5353", "[2001:db8::53]:5353"},
+	}
+	for _, tc := range valid {
+		got, _, err := netx.NormalizeDNSUpstream(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("NormalizeDNSUpstream(%q) = %q, %v; want %q", tc.in, got, err, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"dns.example.com",
+		"dns.example.com:53",
+		"198.18.0.2",
+		"198.19.1.1:53",
+		"203.0.113.53:99999",
+		"203.0.113.53:0",
+	}
+	for _, in := range invalid {
+		if got, _, err := netx.NormalizeDNSUpstream(in); err == nil {
+			t.Errorf("NormalizeDNSUpstream(%q) unexpectedly succeeded with %q", in, got)
+		}
+	}
+}
+
+func startLocalDNSServer(t *testing.T, handler dns.HandlerFunc) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	addr := pc.LocalAddr().String()
+	tcpLn, err := net.Listen("tcp4", addr)
+	if err != nil {
+		_ = pc.Close()
+		t.Fatalf("listen tcp: %v", err)
+	}
+
+	udpSrv := &dns.Server{PacketConn: pc, Handler: handler}
+	tcpSrv := &dns.Server{Listener: tcpLn, Handler: handler}
+
+	udpReady := make(chan struct{})
+	tcpReady := make(chan struct{})
+	udpSrv.NotifyStartedFunc = func() { close(udpReady) }
+	tcpSrv.NotifyStartedFunc = func() { close(tcpReady) }
+
+	go func() { _ = udpSrv.ActivateAndServe() }()
+	go func() { _ = tcpSrv.ActivateAndServe() }()
+	<-udpReady
+	<-tcpReady
+
+	t.Cleanup(func() {
+		_ = udpSrv.Shutdown()
+		_ = tcpSrv.Shutdown()
+	})
+	return addr
+}
+
+func TestCustomResolverA_AAAA_FakeIPAndTrace(t *testing.T) {
+	dnsAddr := startLocalDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, q := range r.Question {
+			switch {
+			case q.Name == "real.example.com." && q.Qtype == dns.TypeA:
+				m.Answer = append(m.Answer, &dns.A{
+					Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("203.0.113.42"),
+				})
+			case q.Name == "real.example.com." && q.Qtype == dns.TypeAAAA:
+				m.Answer = append(m.Answer, &dns.AAAA{
+					Hdr:  dns.RR_Header{Name: q.Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60},
+					AAAA: net.ParseIP("2001:db8::42"),
+				})
+			case q.Name == "hijacked.example.com." && q.Qtype == dns.TypeA:
+				m.Answer = append(m.Answer, &dns.A{
+					Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("198.18.0.99"),
+				})
+			case q.Name == "example.com." && q.Qtype == dns.TypeNS:
+				m.Answer = append(m.Answer, &dns.NS{
+					Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 60},
+					Ns:  "ns1.example.com.",
+				})
+			}
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	var (
+		mu     sync.Mutex
+		events []netx.TraceEvent
+	)
+	tracer := netx.NewTracer(false, nil, func(ev netx.TraceEvent) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	})
+
+	res := netx.NewResolver([]string{dnsAddr}, netip.MustParseAddr("127.0.0.1"), netip.Addr{}, 3*time.Second, tracer)
+
+	ips4, err := res.LookupIP(context.Background(), "real.example.com", netx.FamilyV4)
+	if err != nil || len(ips4) != 1 || ips4[0] != netip.MustParseAddr("203.0.113.42") {
+		t.Fatalf("LookupIP v4 = %v, %v", ips4, err)
+	}
+
+	ips6, err := res.LookupIP(context.Background(), "real.example.com", netx.FamilyV6)
+	if err != nil || len(ips6) != 1 || ips6[0] != netip.MustParseAddr("2001:db8::42") {
+		t.Fatalf("LookupIP v6 via IPv4 upstream = %v, %v", ips6, err)
+	}
+
+	if _, err := res.LookupIP(context.Background(), "hijacked.example.com", netx.FamilyV4); !errors.Is(err, netx.ErrDNSFakeIPHijack) {
+		t.Fatalf("expected ErrDNSFakeIPHijack, got %v", err)
+	}
+
+	ns, err := res.LookupNS(context.Background(), "example.com")
+	if err != nil || len(ns) != 1 || ns[0] != "ns1.example.com" {
+		t.Fatalf("LookupNS = %v, %v", ns, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) < 3 {
+		t.Fatalf("expected trace events for DNS queries, got %d", len(events))
+	}
+	for _, ev := range events {
+		if ev.Kind != "dns" || !strings.HasPrefix(ev.LocalAddr, "127.0.0.1:") || ev.RemoteAddr != dnsAddr {
+			t.Fatalf("unexpected DNS trace event (must carry actual kernel socket addr): %+v", ev)
+		}
+	}
+}
+
+func TestHTTPClientUsesCustomResolverAndLogsKernelAddrsWithoutQuery(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "203.0.113.9")
+	}))
+	defer srv.Close()
+
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dnsAddr := startLocalDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, q := range r.Question {
+			if q.Name == "echo.example.com." && q.Qtype == dns.TypeA {
+				m.Answer = append(m.Answer, &dns.A{
+					Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("127.0.0.1"),
+				})
+			}
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	var (
+		mu     sync.Mutex
+		events []netx.TraceEvent
+	)
+	mgr := netx.NewManager(netx.Config{
+		Sys:          referenceFixtureSysNet(),
+		DNSUpstreams: []string{dnsAddr},
+		Tracer: netx.NewTracer(false, nil, func(ev netx.TraceEvent) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		}),
+	})
+
+	client := mgr.NewHTTPClient(netx.HTTPClientOptions{
+		Timeout: 3 * time.Second,
+		Family:  netx.FamilyV4,
+	})
+	resp, err := client.Get("http://echo.example.com:" + port + "/ip?token=super-secret-value")
+	if err != nil {
+		t.Fatalf("http get via netx client: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "203.0.113.9" {
+		t.Fatalf("unexpected response body %q", string(body))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	sawDial := false
+	for _, ev := range events {
+		if strings.Contains(ev.Host, "super-secret-value") || strings.Contains(ev.Host, "?") {
+			t.Fatalf("trace event leaked query/secret: %+v", ev)
+		}
+		if ev.Kind == "dial" {
+			sawDial = true
+			if !strings.HasPrefix(ev.LocalAddr, "127.0.0.1:") || !strings.HasPrefix(ev.RemoteAddr, "127.0.0.1:"+port) {
+				t.Fatalf("expected actual kernel socket addrs in dial trace, got %+v", ev)
+			}
+		}
+	}
+	if !sawDial {
+		t.Fatalf("expected at least one dial trace event")
+	}
+}

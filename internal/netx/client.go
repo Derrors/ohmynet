@@ -1,0 +1,341 @@
+package netx
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Config 配置 netx 管理器。
+type Config struct {
+	Sys              SysNet
+	DNSUpstreams     []string
+	Tracer           *Tracer
+	OverrideSourceV4 netip.Addr
+	OverrideSourceV6 netip.Addr
+}
+
+// Manager 统一管理物理出口选择、自建解析器、绑定源地址的 Dialer/HTTP 客户端与组播 socket。
+type Manager struct {
+	mu           sync.RWMutex
+	sys          SysNet
+	dnsUpstreams []string
+	tracer       *Tracer
+	overrideV4   netip.Addr
+	overrideV6   netip.Addr
+}
+
+// NewManager 创建 netx 管理器实例。
+func NewManager(cfg Config) *Manager {
+	sys := cfg.Sys
+	if sys == nil {
+		sys = NewLinuxSysNet()
+	}
+	tracer := cfg.Tracer
+	if tracer == nil {
+		tracer = NewTracer(TraceEnabledFromEnv(), nil, nil)
+	}
+	upstreams := DefaultDNSUpstreams
+	if len(cfg.DNSUpstreams) > 0 {
+		upstreams = append([]string(nil), cfg.DNSUpstreams...)
+	}
+	return &Manager{
+		sys:          sys,
+		dnsUpstreams: upstreams,
+		tracer:       tracer,
+		overrideV4:   cfg.OverrideSourceV4.Unmap(),
+		overrideV6:   cfg.OverrideSourceV6.Unmap(),
+	}
+}
+
+// Sys 返回底层 SysNet 实现。
+func (m *Manager) Sys() SysNet {
+	return m.sys
+}
+
+// Tracer 返回出站追踪器。
+func (m *Manager) Tracer() *Tracer {
+	return m.tracer
+}
+
+// SetDNSUpstreams 动态更新自建解析器使用的公共 DNS 上游列表（来自 netdiag 设置）。
+func (m *Manager) SetDNSUpstreams(upstreams []string) {
+	cleaned := make([]string, 0, len(upstreams))
+	for _, u := range upstreams {
+		if norm, _, err := NormalizeDNSUpstream(u); err == nil {
+			cleaned = append(cleaned, norm)
+		}
+	}
+	if len(cleaned) == 0 {
+		cleaned = append([]string(nil), DefaultDNSUpstreams...)
+	}
+	m.mu.Lock()
+	m.dnsUpstreams = cleaned
+	m.mu.Unlock()
+}
+
+// DNSUpstreams 返回当前配置的公共 DNS 上游副本。
+func (m *Manager) DNSUpstreams() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]string, len(m.dnsUpstreams))
+	copy(out, m.dnsUpstreams)
+	return out
+}
+
+// PhysicalEgress 实时从 main 路由表探测物理出口网卡及其源地址。
+func (m *Manager) PhysicalEgress() (*EgressInfo, error) {
+	egress, err := SelectPhysicalEgress(m.sys)
+	if err != nil {
+		if m.overrideV4.IsValid() || m.overrideV6.IsValid() {
+			return &EgressInfo{
+				Interface: "override",
+				IPv4:      m.overrideV4,
+				IPv6:      m.overrideV6,
+			}, nil
+		}
+		return nil, err
+	}
+	if m.overrideV4.IsValid() {
+		egress.IPv4 = m.overrideV4
+	}
+	if m.overrideV6.IsValid() {
+		egress.IPv6 = m.overrideV6
+	}
+	return egress, nil
+}
+
+// Resolver 返回绑定当前物理出口源地址的自建 DNS 解析器。
+func (m *Manager) Resolver(timeout time.Duration) *Resolver {
+	srcV4, srcV6 := m.currentSourceIPs()
+	return NewResolver(m.DNSUpstreams(), srcV4, srcV6, timeout, m.tracer)
+}
+
+// ResolverWithUpstreams 使用指定上游列表创建绑定当前物理出口源地址的自建 DNS 解析器。
+func (m *Manager) ResolverWithUpstreams(upstreams []string, timeout time.Duration) *Resolver {
+	srcV4, srcV6 := m.currentSourceIPs()
+	return NewResolver(upstreams, srcV4, srcV6, timeout, m.tracer)
+}
+
+// HTTPClientOptions 配置绑定源地址的 HTTP 客户端行为。
+type HTTPClientOptions struct {
+	Timeout         time.Duration
+	Family          int // FamilyAny | FamilyV4 | FamilyV6
+	DNSUpstreams    []string
+	SourceV4        netip.Addr
+	SourceV6        netip.Addr
+	DisableRedirect bool
+}
+
+// NewHTTPClient 构建使用自建解析器 + 绑定物理出口源地址 Dialer 的 HTTP 客户端。
+// 禁用环境变量代理（Proxy: nil），绝不使用 SO_BINDTODEVICE，并在开启追踪时打印实际内核地址。
+func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	transport := &http.Transport{
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   minDuration(timeout, 5*time.Second),
+		ResponseHeaderTimeout: timeout,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return m.dialResolved(ctx, addr, opts)
+		},
+	}
+
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+	}
+	if opts.DisableRedirect {
+		client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	return client
+}
+
+func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClientOptions) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid target address %q: %w", addr, err)
+	}
+
+	srcV4, srcV6 := m.currentSourceIPs()
+	if opts.SourceV4.IsValid() {
+		srcV4 = opts.SourceV4.Unmap()
+	}
+	if opts.SourceV6.IsValid() {
+		srcV6 = opts.SourceV6.Unmap()
+	}
+
+	upstreams := opts.DNSUpstreams
+	if len(upstreams) == 0 {
+		upstreams = m.DNSUpstreams()
+	}
+	resolver := NewResolver(upstreams, srcV4, srcV6, minDuration(opts.Timeout, 4*time.Second), m.tracer)
+
+	ips, err := resolver.LookupIP(ctx, host, opts.Family)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %q: %w", host, err)
+	}
+
+	var lastErr error
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if IsFakeIP(ip) {
+			return nil, fmt.Errorf("%w: target %s resolved to %s", ErrDNSFakeIPHijack, host, ip)
+		}
+		if opts.Family == FamilyV4 && !ip.Is4() {
+			continue
+		}
+		if opts.Family == FamilyV6 && !ip.Is6() {
+			continue
+		}
+
+		targetNet := "tcp4"
+		if ip.Is6() {
+			targetNet = "tcp6"
+		}
+		chosenSrc := chooseSourceForTarget(ip, srcV4, srcV6)
+		if !ip.IsLoopback() && !chosenSrc.IsValid() {
+			lastErr = fmt.Errorf("no physical source IP available for family %s", targetNet)
+			continue
+		}
+
+		var localAddr net.Addr
+		if chosenSrc.IsValid() {
+			localAddr = &net.TCPAddr{IP: net.IP(chosenSrc.AsSlice())}
+		}
+		dialer := &net.Dialer{
+			Timeout:   minDuration(opts.Timeout, 5*time.Second),
+			KeepAlive: 15 * time.Second,
+			LocalAddr: localAddr,
+		}
+		conn, dialErr := dialer.DialContext(ctx, targetNet, net.JoinHostPort(ip.String(), port))
+		if dialErr != nil {
+			lastErr = dialErr
+			continue
+		}
+
+		if m.tracer.Enabled() {
+			m.tracer.Log(TraceEvent{
+				Kind:       "dial",
+				Proto:      targetNet,
+				Host:       host,
+				LocalAddr:  addrString(conn.LocalAddr()),
+				RemoteAddr: addrString(conn.RemoteAddr()),
+			})
+		}
+		return conn, nil
+	}
+
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("no reachable address after custom DNS resolution")
+}
+
+// ListenMulticastUDP4 创建绑定物理 IPv4 源地址并设置 IP_MULTICAST_IF 的 UDP4 socket（供 SSDP 发现使用）。
+// 绝不使用 SO_BINDTODEVICE。
+func (m *Manager) ListenMulticastUDP4(srcIP netip.Addr) (*net.UDPConn, error) {
+	if !srcIP.IsValid() {
+		v4, _ := m.currentSourceIPs()
+		srcIP = v4
+	}
+	srcIP = srcIP.Unmap()
+	if !srcIP.IsValid() || !srcIP.Is4() {
+		return nil, errors.New("valid physical IPv4 source address is required for multicast UDP")
+	}
+
+	lc := net.ListenConfig{
+		Control: func(_, _ string, c syscall.RawConn) error {
+			var sockErr error
+			if err := c.Control(func(fd uintptr) {
+				var ip4 [4]byte
+				copy(ip4[:], srcIP.AsSlice())
+				if err := syscall.SetsockoptInet4Addr(int(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_IF, ip4); err != nil {
+					sockErr = fmt.Errorf("setsockopt IP_MULTICAST_IF: %w", err)
+					return
+				}
+				if err := syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_TTL, 2); err != nil {
+					sockErr = fmt.Errorf("setsockopt IP_MULTICAST_TTL: %w", err)
+					return
+				}
+			}); err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+
+	pc, err := lc.ListenPacket(context.Background(), "udp4", net.JoinHostPort(srcIP.String(), "0"))
+	if err != nil {
+		return nil, fmt.Errorf("listen multicast udp4 on %s: %w", srcIP, err)
+	}
+	udpConn, ok := pc.(*net.UDPConn)
+	if !ok {
+		_ = pc.Close()
+		return nil, errors.New("unexpected packet conn type")
+	}
+	return udpConn, nil
+}
+
+// TraceUDP 记录一次 UDP/SSDP 发包的内核实际本地地址与目标地址。
+func (m *Manager) TraceUDP(kind string, conn net.PacketConn, remote net.Addr) {
+	if m == nil || !m.tracer.Enabled() || conn == nil {
+		return
+	}
+	m.tracer.Log(TraceEvent{
+		Kind:       kind,
+		Proto:      "udp4",
+		LocalAddr:  addrString(conn.LocalAddr()),
+		RemoteAddr: addrString(remote),
+	})
+}
+
+func (m *Manager) currentSourceIPs() (netip.Addr, netip.Addr) {
+	if m.overrideV4.IsValid() || m.overrideV6.IsValid() {
+		v4, v6 := m.overrideV4, m.overrideV6
+		if !v4.IsValid() || !v6.IsValid() {
+			if egress, err := SelectPhysicalEgress(m.sys); err == nil {
+				if !v4.IsValid() {
+					v4 = egress.IPv4
+				}
+				if !v6.IsValid() {
+					v6 = egress.IPv6
+				}
+			}
+		}
+		return v4, v6
+	}
+	egress, err := SelectPhysicalEgress(m.sys)
+	if err != nil {
+		return netip.Addr{}, netip.Addr{}
+	}
+	return egress.IPv4, egress.IPv6
+}
+
+func minDuration(a, b time.Duration) time.Duration {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 || a < b {
+		return a
+	}
+	return b
+}

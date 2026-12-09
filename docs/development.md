@@ -54,6 +54,16 @@ cd web && pnpm dev
 
 `ohmynet serve` 仅提供 HTTP 控制面监听（不支持域名参数、不提供 `--https` 与自动签发证书；TLS 与公网入口由后续 M3 `ingress` 模块负责）。默认关闭 CORS，仅在确有跨源调试需求时通过 `--origins http://127.0.0.1:5173` 显式开启。
 
+### M1 调试环境变量（默认均关闭）
+
+- `OHMYNET_ENABLE_FAKE_DNS=1`（或启动时传入 `--dev`）：注册内存模拟 DDNS 服务商 `fake`，用于离线端到端演示与测试；生产默认配置下不可见。
+- `OHMYNET_NET_TRACE=1`：输出 `internal/netx` 底层建立连接后的内核实际 `LocalAddr` / `RemoteAddr` 与 DNS 查询追踪日志（不含 URL query 与凭据），用于核验出站绑定与无 fake-ip 泄露。
+
+### DDNS 凭据格式（存入密钥库）
+
+- **Cloudflare**：直接填写 Bearer API Token 字符串，或 JSON `{"api_token":"..."}`。
+- **阿里云 DNS（OpenAPI V3 `ACS3-HMAC-SHA256`）**：填写 JSON `{"access_key_id":"...","access_key_secret":"..."}`（或简写 `access_key_id:access_key_secret`）。
+
 ## 3. 目录结构
 
 ### 仓库结构
@@ -62,7 +72,10 @@ cd web && pnpm dev
 ohmynet/
 ├── cmd/ohmynet/           # 控制面入口
 ├── internal/
-│   ├── core/              # 核心地基（audit, auth, reconcile, secret, server, snapshot, version）
+│   ├── core/              # 核心地基（audit, auth, reconcile, secret, server, settings, snapshot, version）
+│   ├── netx/              # 物理出口选择、绑定源地址 Dialer/HTTP 客户端、自建 DNS 解析器与追踪
+│   ├── netdiag/           # 网络环境诊断（TUN 检测、只读 UPnP IGD、多源回显共识、IPv6 与规则引擎）
+│   ├── ddns/              # DDNS 服务商适配（Cloudflare / 阿里云 / dev fake）、IP 来源与 Reconciler
 │   └── webui/             # embed.FS 嵌入的前端产物目录
 ├── migrations/            # PocketBase 集合迁移（表结构唯一来源）
 ├── web/                   # Vite + React 19 + TypeScript + Tailwind 4 前端
@@ -100,7 +113,7 @@ ohmynet 严格隔离两套认证身份：
    - 支持 `admin` 与 `viewer` 两种角色；角色字段为空或未知时按最小权限（`viewer`）处理；
    - 所有写操作（如密钥的创建、更新、删除）均要求 `admin` 角色；
    - 原生 PocketBase `users` 密码登录接口已关闭，统一通过 `/api/auth/login`（带原子账号/IP 限流与审计）登录；
-   - 令牌有效期 24 小时，调用 `/api/auth/logout` 时会轮换该用户的 `tokenKey`，使旧令牌立即失效。
+   - 令牌有效期 24 小时；调用 `/api/auth/logout` 时会轮换该用户的 `tokenKey`，因此会**使该用户在所有设备上的全部现有会话同时失效**（不仅限于当前请求携带的令牌）。
 2. **PocketBase Superuser（`_superusers` 集合）**：仅用于运维调试访问 PocketBase 内置管理后台 `/_/`，**不可调用 ohmynet 业务 API**（返回 403）。日常使用无需创建 superuser；如确需访问 `/_/`，可通过命令行创建：
 
 ```bash

@@ -1,0 +1,20 @@
+{
+  "RequestId": "536E9CAD-DB30-4647-AC87-AA5CC38C5382",
+  "TotalCount": 1,
+  "PageNumber": 1,
+  "PageSize": 100,
+  "DomainRecords": {
+    "Record": [
+      {
+        "RecordId": "9999985",
+        "DomainName": "example.com",
+        "RR": "nas",
+        "Type": "AAAA",
+        "Value": "2001:db8::10",
+        "TTL": 600,
+        "Status": "ENABLE",
+        "Line": "default"
+      }
+    ]
+  }
+}
