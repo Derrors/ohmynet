@@ -187,19 +187,27 @@ type PageOptions struct {
 	Search    string `json:"search,omitempty"`
 }
 
+// InstanceSummaryInfo 描述 /api/traffic/summary 中返回的实例基本信息（对应 neko-master 的 backend 字段）。
+type InstanceSummaryInfo struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Enabled        bool   `json:"enabled"`
+	CollectTraffic bool   `json:"collect_traffic"`
+}
+
 // GlobalSummary 对应 /api/traffic/global 跨实例全局汇总响应。
 type GlobalSummary struct {
 	TotalUpload      int64 `json:"totalUpload"`
 	TotalDownload    int64 `json:"totalDownload"`
 	TotalConnections int64 `json:"totalConnections"`
-	TotalDomains     int   `json:"totalDomains"`
-	TotalIPs         int   `json:"totalIPs"`
-	BackendCount     int   `json:"backendCount"`
+	UniqueDomains    int   `json:"uniqueDomains"`
+	UniqueIPs        int   `json:"uniqueIPs"`
 	InstanceCount    int   `json:"instanceCount"`
 }
 
 // StatsSummary 对应 /api/traffic/summary 及 WebSocket stats 推送负载。
 type StatsSummary struct {
+	Instance             *InstanceSummaryInfo  `json:"instance,omitempty"`
 	TotalUpload          int64                 `json:"totalUpload"`
 	TotalDownload        int64                 `json:"totalDownload"`
 	TotalConnections     int64                 `json:"totalConnections"`
@@ -232,6 +240,15 @@ type StatsSummary struct {
 	TrendStats           []TrafficTrendPoint   `json:"trendStats,omitempty"`
 	RuleStats            []RuleStats           `json:"ruleStats,omitempty"`
 	HourlyStats          []HourlyStats         `json:"hourlyStats"`
+}
+
+// RuleChainRow 描述单条 rule × fullChain 的流量聚合（用于规则流向图实时增量合并）。
+type RuleChainRow struct {
+	Rule             string
+	Chain            string
+	TotalUpload      int64
+	TotalDownload    int64
+	TotalConnections int64
 }
 
 // TrafficMeta 为向 RealtimeStore 记录未刷盘流量增量的输入结构。

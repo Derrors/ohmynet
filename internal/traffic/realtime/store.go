@@ -631,6 +631,50 @@ func (s *Store) GlobalSummaryDelta() (int64, int64, int64) {
 	return up, down, conns
 }
 
+// TodayDelta 返回指定实例今日（UTC 日期前缀匹配）尚未刷盘的上传与下载字节增量。
+func (s *Store) TodayDelta(instanceID string, now time.Time) (int64, int64) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	todayPrefix := now.UTC().Format("2006-01-02")
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	inst := s.byInstance[instanceID]
+	if inst == nil || len(inst.minutes) == 0 {
+		return 0, 0
+	}
+	var up, down int64
+	for mKey, b := range inst.minutes {
+		if strings.HasPrefix(mKey, todayPrefix) {
+			up += b.upload
+			down += b.download
+		}
+	}
+	return up, down
+}
+
+// RuleChainDeltas 返回指定实例未刷盘的 rule × chain 增量快照（供规则流向图合并）。
+func (s *Store) RuleChainDeltas(instanceID string) []RuleChainRow {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	inst := s.byInstance[instanceID]
+	if inst == nil || len(inst.ruleChains) == 0 {
+		return nil
+	}
+	out := make([]RuleChainRow, 0, len(inst.ruleChains))
+	for _, rc := range inst.ruleChains {
+		out = append(out, RuleChainRow{
+			Rule:             rc.rule,
+			Chain:            rc.chain,
+			TotalUpload:      rc.totalUpload,
+			TotalDownload:    rc.totalDownload,
+			TotalConnections: rc.totalConnections,
+		})
+	}
+	return out
+}
+
 // BucketMinuteKey 将 UTC 分钟桶键按 bucketMinutes 与本地时区偏移对齐（移植自 realtime.merger.ts）。
 func BucketMinuteKey(minuteKey string, bucketMinutes, tzOffsetMinutes int) string {
 	if bucketMinutes <= 1 {
