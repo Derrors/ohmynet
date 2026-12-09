@@ -1,0 +1,188 @@
+// Package netdiag 实现家庭网络环境诊断（物理出口、TUN 干扰、只读 UPnP IGD、
+// 多源公网 IPv4/IPv6 回显共识、NAT 类型、IPv6 前缀变化、DNS fake-ip 劫持与规则引擎建议）。
+package netdiag
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+
+	"github.com/Derrors/ohmynet/internal/core/settings"
+	"github.com/Derrors/ohmynet/internal/netx"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+const (
+	// SettingsKey 为 netdiag 配置在 core/settings 中的持久化键名。
+	SettingsKey = "ohmynet.netdiag.settings"
+
+	// DefaultIntervalMinutes 为默认定时诊断间隔（30 分钟）。
+	DefaultIntervalMinutes = 30
+	// MinIntervalMinutes 为允许的最短定时诊断间隔（10 分钟）。
+	MinIntervalMinutes = 10
+	// MaxIntervalMinutes 为允许的最长定时诊断间隔（24 小时）。
+	MaxIntervalMinutes = 1440
+
+	// MinEchoSourcesV4 为 IPv4 回显源最少条数（至少 3 个以支持多数决）。
+	MinEchoSourcesV4 = 3
+	// MinEchoSourcesV6 为 IPv6 回显源最少条数（至少 2 个以支持多数决共识）。
+	MinEchoSourcesV6 = 2
+	// MaxEchoSources 为回显源列表最大长度上限。
+	MaxEchoSources = 10
+	// MaxDNSUpstreams 为 DNS 上游列表最大长度上限。
+	MaxDNSUpstreams = 10
+)
+
+// DefaultEchoSourcesV4 为默认 IPv4 公网回显源（纯文本 HTTPS，含中国大陆直连可用源与海外回退源）。
+var DefaultEchoSourcesV4 = []string{
+	"https://ip.3322.net",
+	"https://myip.ipip.net/s",
+	"https://ifconfig.me/ip",
+	"https://v4.ident.me",
+	"https://ipv4.icanhazip.com",
+}
+
+// DefaultEchoSourcesV6 为默认 IPv6 公网回显源（纯文本 HTTPS）。
+var DefaultEchoSourcesV6 = []string{
+	"https://ipv6.ddnspod.com",
+	"https://v6.ident.me",
+	"https://ipv6.icanhazip.com",
+	"https://api6.ipify.org",
+	"https://v6.ip.zxinc.org/getip",
+}
+
+// ErrInvalidSettings 表示诊断配置校验失败。
+var ErrInvalidSettings = errors.New("invalid netdiag settings")
+
+// Settings 定义网络诊断可持久化配置项。
+type Settings struct {
+	EchoSourcesV4   []string `json:"echo_sources_v4"`
+	EchoSourcesV6   []string `json:"echo_sources_v6"`
+	DNSUpstreams    []string `json:"dns_upstreams"`
+	IntervalMinutes int      `json:"interval_minutes"`
+}
+
+// DefaultSettings 返回默认诊断配置副本。
+func DefaultSettings() Settings {
+	return Settings{
+		EchoSourcesV4:   append([]string(nil), DefaultEchoSourcesV4...),
+		EchoSourcesV6:   append([]string(nil), DefaultEchoSourcesV6...),
+		DNSUpstreams:    append([]string(nil), netx.DefaultDNSUpstreams...),
+		IntervalMinutes: DefaultIntervalMinutes,
+	}
+}
+
+// ValidateAndNormalizeSettings 严格校验并规范化诊断配置，并返回非阻断告警（如 http:// 明文回显源）。
+func ValidateAndNormalizeSettings(in Settings) (Settings, []string, error) {
+	if in.IntervalMinutes < MinIntervalMinutes || in.IntervalMinutes > MaxIntervalMinutes {
+		return Settings{}, nil, fmt.Errorf("%w: interval_minutes must be between %d and %d", ErrInvalidSettings, MinIntervalMinutes, MaxIntervalMinutes)
+	}
+
+	v4, warnsV4, err := validateEchoURLList("echo_sources_v4", in.EchoSourcesV4, MinEchoSourcesV4, MaxEchoSources)
+	if err != nil {
+		return Settings{}, nil, err
+	}
+	v6, warnsV6, err := validateEchoURLList("echo_sources_v6", in.EchoSourcesV6, MinEchoSourcesV6, MaxEchoSources)
+	if err != nil {
+		return Settings{}, nil, err
+	}
+
+	if len(in.DNSUpstreams) == 0 || len(in.DNSUpstreams) > MaxDNSUpstreams {
+		return Settings{}, nil, fmt.Errorf("%w: dns_upstreams must contain between 1 and %d IP literals", ErrInvalidSettings, MaxDNSUpstreams)
+	}
+	dnsSeen := make(map[string]struct{}, len(in.DNSUpstreams))
+	dnsNorm := make([]string, 0, len(in.DNSUpstreams))
+	for _, raw := range in.DNSUpstreams {
+		norm, _, err := netx.NormalizeDNSUpstream(raw)
+		if err != nil {
+			return Settings{}, nil, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
+		}
+		if _, dup := dnsSeen[norm]; !dup {
+			dnsSeen[norm] = struct{}{}
+			dnsNorm = append(dnsNorm, norm)
+		}
+	}
+
+	var warns []string
+	warns = append(warns, warnsV4...)
+	warns = append(warns, warnsV6...)
+
+	return Settings{
+		EchoSourcesV4:   v4,
+		EchoSourcesV6:   v6,
+		DNSUpstreams:    dnsNorm,
+		IntervalMinutes: in.IntervalMinutes,
+	}, warns, nil
+}
+
+func validateEchoURLList(field string, list []string, minLen, maxLen int) ([]string, []string, error) {
+	if len(list) < minLen || len(list) > maxLen {
+		return nil, nil, fmt.Errorf("%w: %s must contain between %d and %d URLs", ErrInvalidSettings, field, minLen, maxLen)
+	}
+	seen := make(map[string]struct{}, len(list))
+	out := make([]string, 0, len(list))
+	var warns []string
+	hasHTTP := false
+
+	for _, raw := range list {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return nil, nil, fmt.Errorf("%w: %s contains empty URL", ErrInvalidSettings, field)
+		}
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" {
+			return nil, nil, fmt.Errorf("%w: %s has invalid URL %q", ErrInvalidSettings, field, s)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "https" && scheme != "http" {
+			return nil, nil, fmt.Errorf("%w: %s URL %q must use https:// or http://", ErrInvalidSettings, field, s)
+		}
+		if u.User != nil {
+			return nil, nil, fmt.Errorf("%w: %s URL %q must not embed credentials", ErrInvalidSettings, field, s)
+		}
+		if scheme == "http" {
+			hasHTTP = true
+		}
+		if _, dup := seen[s]; !dup {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	if len(out) < minLen {
+		return nil, nil, fmt.Errorf("%w: %s must contain at least %d distinct URLs", ErrInvalidSettings, field, minLen)
+	}
+	if hasHTTP {
+		warns = append(warns, fmt.Sprintf("%s_uses_plaintext_http", field))
+	}
+	return out, warns, nil
+}
+
+// LoadSettings 从 core/settings 读取持久化诊断配置；未配置时返回默认值。
+func LoadSettings(app core.App) (Settings, []string, error) {
+	stored, found, err := settings.Get[Settings](app, SettingsKey)
+	if err != nil {
+		return DefaultSettings(), nil, err
+	}
+	if !found {
+		return DefaultSettings(), nil, nil
+	}
+	norm, warns, err := ValidateAndNormalizeSettings(stored)
+	if err != nil {
+		return DefaultSettings(), nil, nil
+	}
+	return norm, warns, nil
+}
+
+// SaveSettings 校验并持久化诊断配置到 core/settings。
+func SaveSettings(app core.App, in Settings) (Settings, []string, error) {
+	norm, warns, err := ValidateAndNormalizeSettings(in)
+	if err != nil {
+		return Settings{}, nil, err
+	}
+	if err := settings.Set(app, SettingsKey, norm); err != nil {
+		return Settings{}, nil, err
+	}
+	return norm, warns, nil
+}
