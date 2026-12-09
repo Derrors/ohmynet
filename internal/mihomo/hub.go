@@ -514,9 +514,6 @@ func (r *instanceRunner) runSession(ctx context.Context, cfg *ConnectionConfig) 
 	if err != nil {
 		return false, err
 	}
-	defer func() {
-		_ = conn.Close(websocket.StatusNormalClosure, "")
-	}()
 
 	r.setState(true, "")
 	r.hub.logger.Info("mihomo /connections websocket connected", "instance_id", r.instanceID)
@@ -525,7 +522,6 @@ func (r *instanceRunner) runSession(ctx context.Context, cfg *ConnectionConfig) 
 	lastActivity.Store(time.Now().UnixNano())
 
 	hbCtx, hbCancel := context.WithCancel(ctx)
-	defer hbCancel()
 	var hbWG sync.WaitGroup
 	hbWG.Add(1)
 	go func() {
@@ -563,7 +559,11 @@ func (r *instanceRunner) runSession(ctx context.Context, cfg *ConnectionConfig) 
 			}
 		}
 	}()
-	defer hbWG.Wait()
+	defer func() {
+		hbCancel()
+		_ = conn.CloseNow()
+		hbWG.Wait()
+	}()
 
 	for {
 		msgType, payload, err := conn.Read(ctx)
