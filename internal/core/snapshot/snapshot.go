@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Derrors/ohmynet/migrations"
@@ -58,7 +59,8 @@ type Store interface {
 
 // Service 实现基于 PocketBase snapshots 集合的快照存储。
 type Service struct {
-	app core.App
+	app    core.App
+	saveMu sync.Mutex
 }
 
 // NewService 创建快照服务实例。
@@ -68,6 +70,7 @@ func NewService(app core.App) *Service {
 
 // Save 保存一条配置快照。若同 (module, target) 最新快照的 SHA-256 哈希与本次内容相同，
 // 则不重复创建记录，直接返回该最新快照且 created=false。
+// 查询最新快照、比对哈希与写入新记录在同一数据库事务内串行执行，避免并发保存导致 parent 链分叉。
 func (s *Service) Save(_ context.Context, in SaveInput) (*Snapshot, bool, error) {
 	module := strings.TrimSpace(in.Module)
 	target := strings.TrimSpace(in.Target)
@@ -78,50 +81,66 @@ func (s *Service) Save(_ context.Context, in SaveInput) (*Snapshot, bool, error)
 		return nil, false, fmt.Errorf("%w: target is required", ErrInvalidInput)
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSnapshots)
-	if err != nil {
-		return nil, false, fmt.Errorf("find snapshots collection: %w", err)
-	}
-
 	hash := sha256Hex(in.Content)
 
-	var latestRecords []*core.Record
-	err = s.app.RecordQuery(col).
-		AndWhere(dbx.HashExp{"module": module, "target": target}).
-		OrderBy("created DESC", "rowid DESC").
-		Limit(1).
-		All(&latestRecords)
-	if err != nil {
-		return nil, false, fmt.Errorf("find latest snapshot: %w", err)
-	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 
-	parentID := ""
-	if len(latestRecords) > 0 {
-		latest := recordToSnapshot(latestRecords[0])
-		if latest.ContentHash == hash {
-			return &latest, false, nil
+	var result Snapshot
+	var created bool
+
+	err := s.app.RunInTransaction(func(txApp core.App) error {
+		col, err := txApp.FindCollectionByNameOrId(migrations.CollectionSnapshots)
+		if err != nil {
+			return fmt.Errorf("find snapshots collection: %w", err)
 		}
-		parentID = latest.ID
+
+		var latestRecords []*core.Record
+		err = txApp.RecordQuery(col).
+			AndWhere(dbx.HashExp{"module": module, "target": target}).
+			OrderBy("created DESC", "rowid DESC").
+			Limit(1).
+			All(&latestRecords)
+		if err != nil {
+			return fmt.Errorf("find latest snapshot: %w", err)
+		}
+
+		parentID := ""
+		if len(latestRecords) > 0 {
+			latest := recordToSnapshot(latestRecords[0])
+			if latest.ContentHash == hash {
+				result = latest
+				created = false
+				return nil
+			}
+			parentID = latest.ID
+		}
+
+		rec := core.NewRecord(col)
+		rec.Set("module", module)
+		rec.Set("target", target)
+		rec.Set("content", in.Content)
+		rec.Set("content_hash", hash)
+		rec.Set("parent", parentID)
+		rec.Set("created_by", strings.TrimSpace(in.CreatedBy))
+		if in.AppliedAt != nil && !in.AppliedAt.IsZero() {
+			rec.Set("applied_at", in.AppliedAt.UTC())
+		}
+		rec.Set("note", strings.TrimSpace(in.Note))
+
+		if err := txApp.Save(rec); err != nil {
+			return fmt.Errorf("save snapshot: %w", err)
+		}
+
+		result = recordToSnapshot(rec)
+		created = true
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
 	}
 
-	rec := core.NewRecord(col)
-	rec.Set("module", module)
-	rec.Set("target", target)
-	rec.Set("content", in.Content)
-	rec.Set("content_hash", hash)
-	rec.Set("parent", parentID)
-	rec.Set("created_by", strings.TrimSpace(in.CreatedBy))
-	if in.AppliedAt != nil && !in.AppliedAt.IsZero() {
-		rec.Set("applied_at", in.AppliedAt.UTC())
-	}
-	rec.Set("note", strings.TrimSpace(in.Note))
-
-	if err := s.app.Save(rec); err != nil {
-		return nil, false, fmt.Errorf("save snapshot: %w", err)
-	}
-
-	snap := recordToSnapshot(rec)
-	return &snap, true, nil
+	return &result, created, nil
 }
 
 // Get 按 ID 获取单条快照。

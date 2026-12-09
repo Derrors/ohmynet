@@ -2,7 +2,9 @@ package snapshot_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -155,5 +157,58 @@ func TestSnapshotDiff(t *testing.T) {
 		if !strings.Contains(d, want) {
 			t.Fatalf("unified diff missing %q:\n%s", want, d)
 		}
+	}
+}
+
+func TestSnapshotConcurrentSavePreservesLinearParentChain(t *testing.T) {
+	svc := newSnapshotTestSvc(t)
+	ctx := context.Background()
+
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, _, err := svc.Save(ctx, snapshot.SaveInput{
+				Module:  "mihomo",
+				Target:  "concurrent/config.yaml",
+				Content: fmt.Sprintf("version: %d\n", idx),
+			})
+			if err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent save failed: %v", err)
+	}
+
+	list, err := svc.List(ctx, "concurrent/config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != n {
+		t.Fatalf("expected %d snapshots, got %d", n, len(list))
+	}
+
+	// 验证 parent 链线性无分叉：每个 parent 最多出现一次，且恰好 1 个根节点（parent==""）。
+	parentSeen := make(map[string]int)
+	roots := 0
+	for _, s := range list {
+		if s.Parent == "" {
+			roots++
+		} else {
+			parentSeen[s.Parent]++
+			if parentSeen[s.Parent] > 1 {
+				t.Fatalf("parent chain forked at %s", s.Parent)
+			}
+		}
+	}
+	if roots != 1 {
+		t.Fatalf("expected exactly 1 root snapshot, got %d", roots)
 	}
 }
