@@ -1,0 +1,273 @@
+// Package audit 提供不可变审计日志的写入与分页查询能力。
+package audit
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+const (
+	ResultOK    = "ok"
+	ResultError = "error"
+
+	ActionAuthSetup        = "auth.setup"
+	ActionAuthLoginSuccess = "auth.login.success"
+	ActionAuthLoginFailure = "auth.login.failure"
+	ActionAuthLogout       = "auth.logout"
+	ActionSecretCreate     = "secret.create"
+	ActionSecretUpdate     = "secret.update"
+	ActionSecretDelete     = "secret.delete"
+	ActionSecretResolve    = "secret.resolve"
+	ActionReconcileExecute = "reconcile.execute"
+
+	defaultPage    = 1
+	defaultPerPage = 20
+	maxPerPage     = 100
+)
+
+// SystemActor 返回系统模块调用者标识（形如 "system:<module>"）。
+func SystemActor(module string) string {
+	module = strings.TrimSpace(module)
+	if module == "" {
+		module = "unknown"
+	}
+	return "system:" + module
+}
+
+// Event 表示待记录的一条审计事件。Detail 中不得包含任何凭据明文。
+type Event struct {
+	Time   time.Time
+	Actor  string
+	Action string
+	Target string
+	Result string
+	Detail map[string]any
+	IP     string
+}
+
+// Entry 表示持久化的审计日志条目。
+type Entry struct {
+	ID     string         `json:"id"`
+	Time   time.Time      `json:"time"`
+	Actor  string         `json:"actor"`
+	Action string         `json:"action"`
+	Target string         `json:"target"`
+	Result string         `json:"result"`
+	Detail map[string]any `json:"detail"`
+	IP     string         `json:"ip"`
+}
+
+// QueryFilter 定义审计日志分页查询条件。
+type QueryFilter struct {
+	Action  string
+	Actor   string
+	From    *time.Time
+	To      *time.Time
+	Page    int
+	PerPage int
+}
+
+// PageResult 表示审计日志的分页查询结果。
+type PageResult struct {
+	Page       int     `json:"page"`
+	PerPage    int     `json:"perPage"`
+	TotalItems int     `json:"totalItems"`
+	TotalPages int     `json:"totalPages"`
+	Items      []Entry `json:"items"`
+}
+
+// Recorder 定义其他模块依赖的审计写入接口。
+type Recorder interface {
+	Record(ctx context.Context, ev Event) error
+}
+
+// Service 实现审计日志的持久化、不可变保护和查询。
+type Service struct {
+	app    core.App
+	logger *slog.Logger
+}
+
+// NewService 创建审计服务实例。
+func NewService(app core.App, logger *slog.Logger) *Service {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Service{
+		app:    app,
+		logger: logger,
+	}
+}
+
+// RegisterHooks 注册集合请求钩子，禁止通过 API 修改或删除审计日志（包括 superuser）。
+func (s *Service) RegisterHooks() {
+	s.app.OnRecordUpdateRequest(migrations.CollectionAuditLogs).BindFunc(func(e *core.RecordRequestEvent) error {
+		return e.ForbiddenError("Audit logs are immutable and cannot be modified.", nil)
+	})
+	s.app.OnRecordDeleteRequest(migrations.CollectionAuditLogs).BindFunc(func(e *core.RecordRequestEvent) error {
+		return e.ForbiddenError("Audit logs are immutable and cannot be deleted.", nil)
+	})
+}
+
+// Record 将审计事件写入 audit_logs 集合。
+func (s *Service) Record(_ context.Context, ev Event) error {
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionAuditLogs)
+	if err != nil {
+		return fmt.Errorf("find audit_logs collection: %w", err)
+	}
+
+	ts := ev.Time.UTC()
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+
+	result := ev.Result
+	if result != ResultOK && result != ResultError {
+		result = ResultOK
+	}
+
+	actor := strings.TrimSpace(ev.Actor)
+	if actor == "" {
+		actor = SystemActor("unknown")
+	}
+
+	detail := ev.Detail
+	if detail == nil {
+		detail = map[string]any{}
+	}
+
+	rec := core.NewRecord(col)
+	rec.Set("time", ts)
+	rec.Set("actor", actor)
+	rec.Set("action", ev.Action)
+	rec.Set("target", ev.Target)
+	rec.Set("result", result)
+	rec.Set("detail", detail)
+	rec.Set("ip", ev.IP)
+
+	if err := s.app.Save(rec); err != nil {
+		s.logger.Error("failed to persist audit log",
+			"action", ev.Action,
+			"actor", actor,
+			"error", err,
+		)
+		return fmt.Errorf("save audit log: %w", err)
+	}
+
+	return nil
+}
+
+// Query 按过滤条件分页查询审计日志（按时间倒序）。
+func (s *Service) Query(_ context.Context, filter QueryFilter) (*PageResult, error) {
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionAuditLogs)
+	if err != nil {
+		return nil, fmt.Errorf("find audit_logs collection: %w", err)
+	}
+
+	page := filter.Page
+	if page < 1 {
+		page = defaultPage
+	}
+	perPage := filter.PerPage
+	if perPage < 1 {
+		perPage = defaultPerPage
+	}
+	if perPage > maxPerPage {
+		perPage = maxPerPage
+	}
+
+	var conds []string
+	params := dbx.Params{}
+
+	if action := strings.TrimSpace(filter.Action); action != "" {
+		conds = append(conds, "[[action]] = {:action}")
+		params["action"] = action
+	}
+	if actor := strings.TrimSpace(filter.Actor); actor != "" {
+		conds = append(conds, "[[actor]] = {:actor}")
+		params["actor"] = actor
+	}
+	if filter.From != nil {
+		// PocketBase DateField 在 SQLite 中以 "2006-01-02 15:04:05.000Z" 文本格式存储。
+		conds = append(conds, "[[time]] >= {:from}")
+		params["from"] = formatPBTime(filter.From.UTC())
+	}
+	if filter.To != nil {
+		conds = append(conds, "[[time]] <= {:to}")
+		params["to"] = formatPBTime(filter.To.UTC())
+	}
+
+	whereClause := ""
+	if len(conds) > 0 {
+		whereClause = strings.Join(conds, " AND ")
+	}
+
+	var total int
+	countQ := s.app.DB().Select("COUNT(*)").From(col.Name)
+	if whereClause != "" {
+		countQ.Where(dbx.NewExp(whereClause, params))
+	}
+	if err := countQ.Row(&total); err != nil {
+		return nil, fmt.Errorf("count audit logs: %w", err)
+	}
+
+	offset := (page - 1) * perPage
+	q := s.app.RecordQuery(col)
+	if whereClause != "" {
+		q.AndWhere(dbx.NewExp(whereClause, params))
+	}
+	q.OrderBy("time DESC", "id DESC").Limit(int64(perPage)).Offset(int64(offset))
+
+	var records []*core.Record
+	if err := q.All(&records); err != nil {
+		return nil, fmt.Errorf("query audit logs: %w", err)
+	}
+
+	items := make([]Entry, 0, len(records))
+	for _, r := range records {
+		items = append(items, recordToEntry(r))
+	}
+
+	totalPages := 0
+	if total > 0 {
+		totalPages = int(math.Ceil(float64(total) / float64(perPage)))
+	}
+
+	return &PageResult{
+		Page:       page,
+		PerPage:    perPage,
+		TotalItems: total,
+		TotalPages: totalPages,
+		Items:      items,
+	}, nil
+}
+
+func formatPBTime(t time.Time) string {
+	return t.UTC().Format("2006-01-02 15:04:05.000Z")
+}
+
+func recordToEntry(r *core.Record) Entry {
+	detail := map[string]any{}
+	if raw := r.GetString("detail"); raw != "" && raw != "null" {
+		_ = json.Unmarshal([]byte(raw), &detail)
+	}
+	return Entry{
+		ID:     r.Id,
+		Time:   r.GetDateTime("time").Time().UTC(),
+		Actor:  r.GetString("actor"),
+		Action: r.GetString("action"),
+		Target: r.GetString("target"),
+		Result: r.GetString("result"),
+		Detail: detail,
+		IP:     r.GetString("ip"),
+	}
+}
