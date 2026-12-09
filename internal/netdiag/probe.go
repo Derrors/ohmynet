@@ -252,6 +252,14 @@ func classifyNAT(router RouterReport, echoV4 EchoSummary) NATReport {
 			Detail:        reason,
 		}
 	}
+	if !router.IsDefaultGateway {
+		return NATReport{
+			Type:          NATUnknown,
+			HasPublicIPv4: false,
+			Basis:         "upnp_not_default_gateway",
+			Detail:        fmt.Sprintf("Discovered UPnP IGD (%s) is not the default gateway; excluded from NAT classification", router.SenderIP),
+		}
+	}
 
 	wanIP, err := netip.ParseAddr(router.WANIPv4)
 	if err != nil {
@@ -389,20 +397,37 @@ func (e *Engine) probeIPv6(ctx context.Context, egress *netx.EgressInfo, cfg Set
 func (e *Engine) probeDNS(ctx context.Context, upstreams []string, srcV4, srcV6 netip.Addr) DNSReport {
 	rep := DNSReport{
 		ProbeHost:       e.dnsProbeHost,
+		SystemStatus:    DNSStatusFailed,
 		CustomUpstreams: append([]string(nil), upstreams...),
 	}
 
-	// 1. 探测系统默认解析器是否返回 fake-ip (198.18.0.0/15)
+	// 1. 探测系统默认解析器（三态：hijacked / ok / failed）
 	if e.systemDNSProber != nil {
 		sysIPs, hijacked, err := e.systemDNSProber(ctx, e.dnsProbeHost)
 		if err != nil {
+			rep.SystemStatus = DNSStatusFailed
 			rep.SystemError = err.Error()
+			rep.SystemFakeIPHijacked = false
 		} else {
-			rep.SystemFakeIPHijacked = hijacked
 			for _, ip := range sysIPs {
 				rep.SystemIPs = append(rep.SystemIPs, ip.String())
 			}
+			switch {
+			case hijacked:
+				rep.SystemStatus = DNSStatusHijacked
+				rep.SystemFakeIPHijacked = true
+			case len(sysIPs) > 0:
+				rep.SystemStatus = DNSStatusOK
+				rep.SystemFakeIPHijacked = false
+			default:
+				rep.SystemStatus = DNSStatusFailed
+				rep.SystemError = "system resolver returned no IP addresses"
+				rep.SystemFakeIPHijacked = false
+			}
 		}
+	} else {
+		rep.SystemStatus = DNSStatusFailed
+		rep.SystemError = "system DNS prober not configured"
 	}
 
 	// 2. 验证自建公共 DNS 解析器（绑定物理出口源地址）返回真实公网地址
@@ -529,10 +554,16 @@ func evaluateRecommendations(p *Profile, settingsWarns []string) []Recommendatio
 		})
 	}
 
-	if p.DNS.SystemFakeIPHijacked {
+	if p.DNS.SystemStatus == DNSStatusHijacked || p.DNS.SystemFakeIPHijacked {
 		recs = append(recs, Recommendation{
 			Code:     RecDNSFakeIPDetected,
 			Severity: SeverityWarn,
+		})
+	} else if p.DNS.SystemStatus == DNSStatusFailed {
+		recs = append(recs, Recommendation{
+			Code:     RecSystemDNSFailed,
+			Severity: SeverityInfo,
+			Params:   map[string]string{"error": p.DNS.SystemError},
 		})
 	}
 	if !p.DNS.CustomHealthy {
@@ -553,6 +584,12 @@ func evaluateRecommendations(p *Profile, settingsWarns []string) []Recommendatio
 		recs = append(recs, Recommendation{
 			Code:     RecUPnPUnavailable,
 			Severity: SeverityInfo,
+		})
+	} else if !p.Router.IsDefaultGateway {
+		recs = append(recs, Recommendation{
+			Code:     RecUPnPNotDefaultGateway,
+			Severity: SeverityWarn,
+			Params:   map[string]string{"sender": p.Router.SenderIP},
 		})
 	}
 

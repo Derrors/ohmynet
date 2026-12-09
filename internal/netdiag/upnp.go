@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -44,8 +45,16 @@ var allowedReadOnlySOAPActions = map[string]struct{}{
 var (
 	// ErrActionNotAllowed 表示尝试调用白名单之外的 UPnP SOAP 动作。
 	ErrActionNotAllowed = errors.New("upnp soap action is not in the read-only whitelist")
-	// ErrIGDNotFound 表示局域网内未发现支持 UPnP IGD 的路由器。
-	ErrIGDNotFound = errors.New("no UPnP IGD router discovered")
+	// ErrIGDNotFound 表示局域网内未发现可信的 UPnP IGD 路由器。
+	ErrIGDNotFound = errors.New("no trusted UPnP IGD router discovered")
+	// ErrUntrustedSSDPOrigin 表示 SSDP LOCATION 不满足 IP 字面量、发送方一致或同子网安全校验。
+	ErrUntrustedSSDPOrigin = errors.New("untrusted SSDP location or sender origin")
+	// ErrIGDNotDefaultGateway 表示应答设备不是 main 表默认网关（upnp_wan 来源严格拒绝）。
+	ErrIGDNotDefaultGateway = errors.New("UPnP IGD responder is not the default gateway")
+	// ErrControlURLOriginMismatch 表示 UPnP controlURL 与 LOCATION 不同源（跨主机/端口/协议）。
+	ErrControlURLOriginMismatch = errors.New("UPnP controlURL origin does not match LOCATION")
+	// ErrRedirectNotAllowed 表示 UPnP 描述或 SOAP 响应返回了被禁止的 HTTP 重定向。
+	ErrRedirectNotAllowed = errors.New("HTTP redirects are forbidden for UPnP requests")
 )
 
 // IsAllowedReadOnlySOAPAction 返回给定 UPnP 动作名是否在只读白名单中。
@@ -68,12 +77,19 @@ type SOAPCallLog struct {
 	ControlURL  string `json:"control_url"`
 }
 
-// ReadOnlyUPnPClient 是严格只读的 SSDP + UPnP IGD 客户端。
+// SSDPCandidate 表示单条 SSDP 应答中的 LOCATION 与 UDP 发送方源 IP。
+type SSDPCandidate struct {
+	Location string
+	SenderIP netip.Addr
+}
+
+// ReadOnlyUPnPClient 是严格只读并执行来源/子网/网关/同源校验的 SSDP + UPnP IGD 客户端。
 type ReadOnlyUPnPClient struct {
-	netMgr     *netx.Manager
-	logger     *slog.Logger
-	timeout    time.Duration
-	onSOAPCall func(SOAPCallLog)
+	netMgr            *netx.Manager
+	logger            *slog.Logger
+	timeout           time.Duration
+	onSOAPCall        func(SOAPCallLog)
+	httpClientFactory func(srcV4 netip.Addr) *http.Client
 }
 
 // NewReadOnlyUPnPClient 创建绑定物理出口源地址的只读 UPnP 客户端。
@@ -93,14 +109,20 @@ func (c *ReadOnlyUPnPClient) SetSOAPCallHook(fn func(SOAPCallLog)) {
 	c.onSOAPCall = fn
 }
 
-// ExternalIPv4 通过只读 SSDP + GetExternalIPAddress 获取路由器 WAN IPv4 地址。
+// SetHTTPClientFactory 仅用于单元测试注入自定义 HTTP 客户端（仍会强制禁用重定向）。
+func (c *ReadOnlyUPnPClient) SetHTTPClientFactory(fn func(srcV4 netip.Addr) *http.Client) {
+	c.httpClientFactory = fn
+}
+
+// ExternalIPv4 通过只读 SSDP + GetExternalIPAddress 获取路由器 WAN IPv4 地址（供 DDNS upnp_wan 使用）。
+// 安全约束（B1）：必须校验发送方与 LOCATION IP 字面量一致、在出口子网内、且必须等于 main 表默认网关。
 func (c *ReadOnlyUPnPClient) ExternalIPv4(ctx context.Context) (netip.Addr, error) {
-	info, err := c.DiscoverAndQuery(ctx)
+	info, err := c.discoverAndQuery(ctx, true)
 	if err != nil {
 		return netip.Addr{}, err
 	}
-	if !info.Discovered || info.WANIPv4 == "" {
-		return netip.Addr{}, ErrIGDNotFound
+	if !info.Discovered || !info.IsDefaultGateway || info.WANIPv4 == "" {
+		return netip.Addr{}, ErrIGDNotDefaultGateway
 	}
 	ip, err := netip.ParseAddr(info.WANIPv4)
 	if err != nil {
@@ -110,8 +132,13 @@ func (c *ReadOnlyUPnPClient) ExternalIPv4(ctx context.Context) (netip.Addr, erro
 }
 
 // DiscoverAndQuery 使用绑定物理 IPv4 源地址的 SSDP 发现 IGD 路由器，
-// 读取设备描述 XML，并按只读白名单依次查询 WAN 地址、连接状态与连接类型。
+// 严格校验 LOCATION 来源与 controlURL 同源，并按只读白名单查询 WAN 信息。
+// 优先采用来自默认网关的应答；若仅收到同子网非网关设备应答，仍返回供诊断展示但标记 IsDefaultGateway=false。
 func (c *ReadOnlyUPnPClient) DiscoverAndQuery(ctx context.Context) (*RouterReport, error) {
+	return c.discoverAndQuery(ctx, false)
+}
+
+func (c *ReadOnlyUPnPClient) discoverAndQuery(ctx context.Context, requireGateway bool) (*RouterReport, error) {
 	if c.netMgr == nil {
 		return nil, errors.New("netx manager is nil")
 	}
@@ -123,19 +150,27 @@ func (c *ReadOnlyUPnPClient) DiscoverAndQuery(ctx context.Context) (*RouterRepor
 		return nil, errors.New("physical egress has no IPv4 address for SSDP")
 	}
 
-	locations, err := c.discoverSSDP(ctx, egress.IPv4)
+	candidates, err := c.discoverSSDP(ctx, egress.IPv4)
 	if err != nil {
 		return nil, err
 	}
-	if len(locations) == 0 {
+	if len(candidates) == 0 {
 		return nil, ErrIGDNotFound
 	}
 
+	// 若同时收到多个应答，默认网关排在最前优先验证。
+	gw := egress.GatewayV4.Unmap()
+	sort.SliceStable(candidates, func(i, j int) bool {
+		gi := gw.IsValid() && candidates[i].SenderIP.Unmap() == gw
+		gj := gw.IsValid() && candidates[j].SenderIP.Unmap() == gw
+		return gi && !gj
+	})
+
 	var lastErr error
-	for _, loc := range locations {
-		report, err := c.QueryDescriptionURL(ctx, loc, egress.IPv4)
-		if err != nil {
-			lastErr = err
+	for _, cand := range candidates {
+		report, qErr := c.QueryDescriptionURL(ctx, cand.Location, cand.SenderIP, egress, requireGateway)
+		if qErr != nil {
+			lastErr = qErr
 			continue
 		}
 		if report != nil && report.Discovered {
@@ -148,7 +183,103 @@ func (c *ReadOnlyUPnPClient) DiscoverAndQuery(ctx context.Context) (*RouterRepor
 	return nil, ErrIGDNotFound
 }
 
-func (c *ReadOnlyUPnPClient) discoverSSDP(ctx context.Context, srcV4 netip.Addr) ([]string, error) {
+// ValidateSSDPLocation 严格校验 SSDP 应答中的 LOCATION URL 与发送方地址：
+//  1. LOCATION 必须使用 http/https，且不含内嵌凭据；
+//  2. LOCATION 的 host 必须是 IPv4 字面量（拒绝域名/主机名）；
+//  3. LOCATION 的 IP 必须严格等于 UDP 应答发送方 IP（防伪造指向第三方或 127.0.0.1）；
+//  4. 拒绝回环、链路本地、多播、未指定与 fake-ip；
+//  5. 发送方 IP 必须落在物理出口网卡的 IPv4 子网内；
+//  6. requireGateway 为 true 时（upnp_wan 来源），发送方还必须等于 main 表的默认网关。
+func ValidateSSDPLocation(descURL string, senderIP netip.Addr, egress *netx.EgressInfo, requireGateway bool) (*url.URL, bool, error) {
+	if egress == nil || !egress.IPv4.IsValid() {
+		return nil, false, fmt.Errorf("%w: physical egress IPv4 unavailable", ErrUntrustedSSDPOrigin)
+	}
+	if !senderIP.IsValid() {
+		return nil, false, fmt.Errorf("%w: missing SSDP sender IP", ErrUntrustedSSDPOrigin)
+	}
+	senderIP = senderIP.Unmap()
+	if !senderIP.Is4() {
+		return nil, false, fmt.Errorf("%w: SSDP sender %s is not IPv4", ErrUntrustedSSDPOrigin, senderIP)
+	}
+
+	u, err := url.Parse(strings.TrimSpace(descURL))
+	if err != nil || u.Host == "" {
+		return nil, false, fmt.Errorf("%w: invalid LOCATION URL %q", ErrUntrustedSSDPOrigin, descURL)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, false, fmt.Errorf("%w: unsupported LOCATION scheme %q", ErrUntrustedSSDPOrigin, u.Scheme)
+	}
+	if u.User != nil {
+		return nil, false, fmt.Errorf("%w: LOCATION must not embed credentials", ErrUntrustedSSDPOrigin)
+	}
+
+	host := u.Hostname()
+	locIP, err := netip.ParseAddr(host)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: LOCATION host %q must be an IP literal, not a hostname", ErrUntrustedSSDPOrigin, host)
+	}
+	locIP = locIP.Unmap()
+	if !locIP.Is4() {
+		return nil, false, fmt.Errorf("%w: LOCATION IP %s must be IPv4", ErrUntrustedSSDPOrigin, locIP)
+	}
+	if locIP.IsLoopback() || locIP.IsUnspecified() || locIP.IsMulticast() || locIP.IsLinkLocalUnicast() || netx.IsFakeIP(locIP) {
+		return nil, false, fmt.Errorf("%w: LOCATION IP %s is forbidden", ErrUntrustedSSDPOrigin, locIP)
+	}
+	if locIP != senderIP {
+		return nil, false, fmt.Errorf("%w: LOCATION IP %s does not match SSDP sender %s", ErrUntrustedSSDPOrigin, locIP, senderIP)
+	}
+
+	// 检查发送方是否在物理出口网卡的 IPv4 子网内。
+	prefixLen := egress.IPv4Prefix
+	if prefixLen <= 0 || prefixLen > 32 {
+		return nil, false, fmt.Errorf("%w: physical egress IPv4 subnet prefix length unknown", ErrUntrustedSSDPOrigin)
+	}
+	subnet := netip.PrefixFrom(egress.IPv4.Unmap(), prefixLen).Masked()
+	if !subnet.Contains(senderIP) {
+		return nil, false, fmt.Errorf("%w: SSDP sender %s is outside egress subnet %s", ErrUntrustedSSDPOrigin, senderIP, subnet)
+	}
+
+	isGateway := egress.GatewayV4.IsValid() && senderIP == egress.GatewayV4.Unmap()
+	if requireGateway && !isGateway {
+		return nil, false, fmt.Errorf("%w: sender %s != default gateway %s", ErrIGDNotDefaultGateway, senderIP, egress.GatewayV4)
+	}
+
+	return u, isGateway, nil
+}
+
+// ValidateControlURLSameOrigin 解析 controlURL 并断言其 scheme、host 与有效端口均与 LOCATION 严格同源。
+func ValidateControlURLSameOrigin(locationURL *url.URL, rawControlURL string) (string, error) {
+	if locationURL == nil {
+		return "", fmt.Errorf("%w: nil location URL", ErrControlURLOriginMismatch)
+	}
+	ctrlRef, err := url.Parse(strings.TrimSpace(rawControlURL))
+	if err != nil {
+		return "", fmt.Errorf("%w: parse controlURL %q: %v", ErrControlURLOriginMismatch, rawControlURL, err)
+	}
+	if ctrlRef.User != nil {
+		return "", fmt.Errorf("%w: controlURL must not embed credentials", ErrControlURLOriginMismatch)
+	}
+	resolved := locationURL.ResolveReference(ctrlRef)
+	if !strings.EqualFold(resolved.Scheme, locationURL.Scheme) ||
+		!strings.EqualFold(resolved.Hostname(), locationURL.Hostname()) ||
+		effectivePort(resolved) != effectivePort(locationURL) {
+		return "", fmt.Errorf("%w: controlURL %q escapes LOCATION origin %s", ErrControlURLOriginMismatch, resolved.String(), locationURL.Host)
+	}
+	return resolved.String(), nil
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func (c *ReadOnlyUPnPClient) discoverSSDP(ctx context.Context, srcV4 netip.Addr) ([]SSDPCandidate, error) {
 	conn, err := c.netMgr.ListenMulticastUDP4(srcV4)
 	if err != nil {
 		return nil, fmt.Errorf("open SSDP socket: %w", err)
@@ -176,7 +307,7 @@ func (c *ReadOnlyUPnPClient) discoverSSDP(ctx context.Context, srcV4 netip.Addr)
 	_ = conn.SetDeadline(deadline)
 
 	seen := make(map[string]struct{})
-	locations := make([]string, 0, 2)
+	candidates := make([]SSDPCandidate, 0, 2)
 
 	for _, st := range targets {
 		req := fmt.Sprintf(
@@ -193,28 +324,40 @@ func (c *ReadOnlyUPnPClient) discoverSSDP(ctx context.Context, srcV4 netip.Addr)
 	for {
 		select {
 		case <-ctx.Done():
-			return locations, ctx.Err()
+			return candidates, ctx.Err()
 		default:
 		}
-		n, _, err := conn.ReadFromUDP(buf)
+		n, raddr, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
 				break
 			}
-			if len(locations) > 0 {
+			if len(candidates) > 0 {
 				break
 			}
 			return nil, fmt.Errorf("read SSDP response: %w", err)
 		}
+		if raddr == nil {
+			continue
+		}
+		senderIP, ok := netip.AddrFromSlice(raddr.IP)
+		if !ok {
+			continue
+		}
+		senderIP = senderIP.Unmap()
 		if loc := parseSSDPLocation(buf[:n]); loc != "" {
-			if _, ok := seen[loc]; !ok {
-				seen[loc] = struct{}{}
-				locations = append(locations, loc)
+			key := senderIP.String() + "|" + loc
+			if _, exists := seen[key]; !exists {
+				seen[key] = struct{}{}
+				candidates = append(candidates, SSDPCandidate{
+					Location: loc,
+					SenderIP: senderIP,
+				})
 			}
 		}
 	}
-	return locations, nil
+	return candidates, nil
 }
 
 func parseSSDPLocation(raw []byte) string {
@@ -225,7 +368,7 @@ func parseSSDPLocation(raw []byte) string {
 		if strings.HasPrefix(lower, "location:") {
 			val := strings.TrimSpace(line[len("location:"):])
 			u, err := url.Parse(val)
-			if err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+			if err == nil && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) && u.Host != "" {
 				return val
 			}
 		}
@@ -233,22 +376,45 @@ func parseSSDPLocation(raw []byte) string {
 	return ""
 }
 
-// QueryDescriptionURL 读取指定设备描述 XML URL 并调用只读白名单 SOAP 动作查询 WAN 信息。
-// 对外暴露以便单元测试直接指向本地 httptest 服务器。
-func (c *ReadOnlyUPnPClient) QueryDescriptionURL(ctx context.Context, descURL string, srcV4 netip.Addr) (*RouterReport, error) {
-	u, err := url.Parse(descURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("invalid UPnP description URL %q", descURL)
+func (c *ReadOnlyUPnPClient) newHTTPClient(srcV4 netip.Addr) *http.Client {
+	if c.httpClientFactory != nil {
+		cl := c.httpClientFactory(srcV4)
+		// 即使在测试工厂注入客户端时也强制禁止跟随 HTTP 重定向。
+		cl.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		return cl
 	}
-
-	httpClient := c.netMgr.NewHTTPClient(netx.HTTPClientOptions{
+	return c.netMgr.NewHTTPClient(netx.HTTPClientOptions{
 		Timeout:         5 * time.Second,
 		Family:          netx.FamilyV4,
 		SourceV4:        srcV4,
 		DisableRedirect: true,
 	})
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, descURL, nil)
+// QueryDescriptionURL 在严格校验 LOCATION 来源、子网/网关归属与 controlURL 同源后，
+// 读取设备描述 XML 并调用只读白名单 SOAP 动作查询 WAN 信息（全程禁止 HTTP 重定向）。
+func (c *ReadOnlyUPnPClient) QueryDescriptionURL(
+	ctx context.Context,
+	descURL string,
+	senderIP netip.Addr,
+	egress *netx.EgressInfo,
+	requireGateway bool,
+) (*RouterReport, error) {
+	locURL, isGateway, err := ValidateSSDPLocation(descURL, senderIP, egress, requireGateway)
+	if err != nil {
+		c.logger.Warn("rejected untrusted SSDP LOCATION",
+			"location", descURL,
+			"sender_ip", senderIP.String(),
+			"error", err,
+		)
+		return nil, err
+	}
+
+	httpClient := c.newHTTPClient(egress.IPv4)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, locURL.String(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -260,6 +426,9 @@ func (c *ReadOnlyUPnPClient) QueryDescriptionURL(ctx context.Context, descURL st
 	_ = resp.Body.Close()
 	if readErr != nil {
 		return nil, fmt.Errorf("read UPnP description: %w", readErr)
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, fmt.Errorf("%w: description returned HTTP %d", ErrRedirectNotAllowed, resp.StatusCode)
 	}
 	if len(body) > maxUPnPDescBytes {
 		return nil, errors.New("UPnP description XML exceeds size limit")
@@ -276,20 +445,26 @@ func (c *ReadOnlyUPnPClient) QueryDescriptionURL(ctx context.Context, descURL st
 		return nil, ErrIGDNotFound
 	}
 
-	ctrlRef, err := url.Parse(desc.ControlURL)
+	ctrlURL, err := ValidateControlURLSameOrigin(locURL, desc.ControlURL)
 	if err != nil {
-		return nil, fmt.Errorf("parse UPnP controlURL %q: %w", desc.ControlURL, err)
+		c.logger.Warn("rejected cross-origin UPnP controlURL",
+			"location", locURL.String(),
+			"control_url", desc.ControlURL,
+			"error", err,
+		)
+		return nil, err
 	}
-	ctrlURL := u.ResolveReference(ctrlRef).String()
 
 	report := &RouterReport{
-		Discovered:   true,
-		Manufacturer: desc.Manufacturer,
-		ModelName:    desc.ModelName,
-		FriendlyName: desc.FriendlyName,
-		Location:     descURL,
-		ControlURL:   ctrlURL,
-		ServiceType:  desc.ServiceType,
+		Discovered:       true,
+		SenderIP:         senderIP.Unmap().String(),
+		IsDefaultGateway: isGateway,
+		Manufacturer:     desc.Manufacturer,
+		ModelName:        desc.ModelName,
+		FriendlyName:     desc.FriendlyName,
+		Location:         locURL.String(),
+		ControlURL:       ctrlURL,
+		ServiceType:      desc.ServiceType,
 	}
 
 	// 1. GetExternalIPAddress
@@ -333,11 +508,7 @@ func (c *ReadOnlyUPnPClient) CallReadOnlySOAP(
 		return nil, fmt.Errorf("%w: %q", ErrActionNotAllowed, action)
 	}
 	if httpClient == nil {
-		httpClient = c.netMgr.NewHTTPClient(netx.HTTPClientOptions{
-			Timeout:         5 * time.Second,
-			Family:          netx.FamilyV4,
-			DisableRedirect: true,
-		})
+		httpClient = c.newHTTPClient(netip.Addr{})
 	}
 
 	soapAction := fmt.Sprintf(`"%s#%s"`, serviceType, action)
@@ -378,6 +549,9 @@ func (c *ReadOnlyUPnPClient) CallReadOnlySOAP(
 	_ = resp.Body.Close()
 	if readErr != nil {
 		return nil, fmt.Errorf("read upnp soap %s response: %w", action, readErr)
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, fmt.Errorf("%w: upnp soap %s returned HTTP %d", ErrRedirectNotAllowed, action, resp.StatusCode)
 	}
 	if len(body) > maxUPnPSOAPBytes {
 		return nil, fmt.Errorf("upnp soap %s response exceeds limit", action)

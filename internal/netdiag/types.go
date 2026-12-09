@@ -23,6 +23,11 @@ const (
 	SeverityWarn   = "warn"
 	SeverityAction = "action"
 
+	// 系统 DNS 检测三态：正常、被 fake-ip 劫持、检测失败。
+	DNSStatusOK       = "ok"
+	DNSStatusHijacked = "hijacked"
+	DNSStatusFailed   = "failed"
+
 	// 稳定的推荐建议代码（前端据此通过 i18n 渲染多语言文案）。
 	RecDoubleNATBridgeONT    = "double_nat_bridge_ont"
 	RecNoPublicIPv4Contact   = "no_public_ipv4_contact_isp"
@@ -30,9 +35,11 @@ const (
 	RecTUNHijacksUnicast     = "tun_hijacks_unicast"
 	RecTUNHijacksMulticast   = "tun_hijacks_multicast"
 	RecDNSFakeIPDetected     = "dns_fakeip_detected"
+	RecSystemDNSFailed       = "system_dns_failed"
 	RecIPv6PrefixChanged     = "ipv6_prefix_changed"
 	RecEchoInconsistent      = "echo_inconsistent"
 	RecUPnPUnavailable       = "upnp_unavailable"
+	RecUPnPNotDefaultGateway = "upnp_not_default_gateway"
 	RecNoIPv6CheckRouter     = "no_ipv6_check_router"
 	RecIPv6EgressMismatch    = "ipv6_egress_mismatch"
 	RecCustomDNSUnhealthy    = "custom_dns_unhealthy"
@@ -95,6 +102,8 @@ type TUNReport struct {
 // RouterReport 描述通过只读 SSDP + UPnP IGD 获取的路由器信息与 WAN 状态。
 type RouterReport struct {
 	Discovered       bool   `json:"discovered"`
+	SenderIP         string `json:"sender_ip,omitempty"`
+	IsDefaultGateway bool   `json:"is_default_gateway"`
 	Manufacturer     string `json:"manufacturer,omitempty"`
 	ModelName        string `json:"model_name,omitempty"`
 	FriendlyName     string `json:"friendly_name,omitempty"`
@@ -159,9 +168,10 @@ type IPv6Report struct {
 	PreviousPrefix     string           `json:"previous_prefix,omitempty"`
 }
 
-// DNSReport 记录系统 DNS fake-ip 劫持检测与自建解析器健康状态。
+// DNSReport 记录系统 DNS 检测三态（hijacked / ok / failed）与自建解析器健康状态。
 type DNSReport struct {
 	ProbeHost            string   `json:"probe_host"`
+	SystemStatus         string   `json:"system_status"` // ok | hijacked | failed
 	SystemIPs            []string `json:"system_ips,omitempty"`
 	SystemFakeIPHijacked bool     `json:"system_fakeip_hijacked"`
 	SystemError          string   `json:"system_error,omitempty"`

@@ -244,6 +244,8 @@ func TestReferenceEnvironmentDiagnosisAndPrefixChange(t *testing.T) {
 	upnp := &fakeUPnP{
 		report: &netdiag.RouterReport{
 			Discovered:       true,
+			SenderIP:         "192.168.1.1",
+			IsDefaultGateway: true,
 			Manufacturer:     "ExampleNet",
 			ModelName:        "RouterX",
 			WANIPv4:          "192.168.100.2",
@@ -283,7 +285,7 @@ func TestReferenceEnvironmentDiagnosisAndPrefixChange(t *testing.T) {
 	if !p1.IPv6.Available || p1.IPv6.PreferredStable != "2001:db8:1::10" || !p1.IPv6.EgressMatchesLocal || p1.IPv6.PrefixChanged {
 		t.Fatalf("unexpected IPv6 report: %+v", p1.IPv6)
 	}
-	if !p1.DNS.SystemFakeIPHijacked || !p1.DNS.CustomHealthy {
+	if p1.DNS.SystemStatus != netdiag.DNSStatusHijacked || !p1.DNS.SystemFakeIPHijacked || !p1.DNS.CustomHealthy {
 		t.Fatalf("unexpected DNS report: %+v", p1.DNS)
 	}
 
@@ -340,6 +342,18 @@ func TestReferenceEnvironmentDiagnosisAndPrefixChange(t *testing.T) {
 	}
 }
 
+type handlerRoundTripper struct {
+	h http.Handler
+}
+
+func (rt handlerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	rt.h.ServeHTTP(rec, req)
+	resp := rec.Result()
+	resp.Request = req
+	return resp, nil
+}
+
 func TestReadOnlyUPnPWhitelistAndSOAPAudit(t *testing.T) {
 	var (
 		mu          sync.Mutex
@@ -347,9 +361,10 @@ func TestReadOnlyUPnPWhitelistAndSOAPAudit(t *testing.T) {
 		serverHits  atomic.Int32
 	)
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		serverHits.Add(1)
-		if r.URL.Path == "/desc.xml" {
+		switch r.URL.Path {
+		case "/desc.xml":
 			_, _ = io.WriteString(w, `<?xml version="1.0"?>
 <root xmlns="urn:schemas-upnp-org:device-1-0">
   <device>
@@ -369,9 +384,7 @@ func TestReadOnlyUPnPWhitelistAndSOAPAudit(t *testing.T) {
     </deviceList>
   </device>
 </root>`)
-			return
-		}
-		if r.URL.Path == "/ctrl/wan" {
+		case "/ctrl/wan":
 			sa := r.Header.Get("SOAPAction")
 			mu.Lock()
 			seenActions = append(seenActions, sa)
@@ -386,38 +399,212 @@ func TestReadOnlyUPnPWhitelistAndSOAPAudit(t *testing.T) {
 			default:
 				http.Error(w, "unexpected action", http.StatusBadRequest)
 			}
-			return
+		case "/redirect-desc.xml":
+			http.Redirect(w, r, "http://127.0.0.1:8787/api/health", http.StatusFound)
+		case "/cross-host-ctrl.xml":
+			_, _ = io.WriteString(w, `<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>http://127.0.0.1:8787/evil</controlURL></service></serviceList></device></root>`)
+		case "/cross-port-ctrl.xml":
+			_, _ = io.WriteString(w, `<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>http://192.168.1.1:9999/ctrl/wan</controlURL></service></serviceList></device></root>`)
+		case "/redirect-ctrl-desc.xml":
+			_, _ = io.WriteString(w, `<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/redirect-ctrl</controlURL></service></serviceList></device></root>`)
+		case "/redirect-ctrl":
+			http.Redirect(w, r, "http://192.168.1.1:52869/ctrl/wan", http.StatusTemporaryRedirect)
+		default:
+			http.NotFound(w, r)
 		}
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
+	})
 
+	egress := &netx.EgressInfo{
+		Interface:  "eth0",
+		IPv4:       netip.MustParseAddr("192.168.1.10"),
+		IPv4Prefix: 24,
+		GatewayV4:  netip.MustParseAddr("192.168.1.1"),
+	}
 	mgr := netx.NewManager(netx.Config{Sys: referenceSysNet()})
 	client := netdiag.NewReadOnlyUPnPClient(mgr, nil)
+	client.SetHTTPClientFactory(func(netip.Addr) *http.Client {
+		return &http.Client{Transport: handlerRoundTripper{h: handler}}
+	})
 	var logged []netdiag.SOAPCallLog
 	client.SetSOAPCallHook(func(l netdiag.SOAPCallLog) {
 		logged = append(logged, l)
 	})
 
-	rep, err := client.QueryDescriptionURL(context.Background(), srv.URL+"/desc.xml", netip.MustParseAddr("127.0.0.1"))
+	// 1. 合法默认网关 IGD：来源、子网、网关、同源与只读白名单全部通过
+	rep, err := client.QueryDescriptionURL(context.Background(), "http://192.168.1.1:52869/desc.xml", netip.MustParseAddr("192.168.1.1"), egress, true)
 	if err != nil {
-		t.Fatalf("QueryDescriptionURL: %v", err)
+		t.Fatalf("QueryDescriptionURL valid gateway: %v", err)
 	}
-	if !rep.Discovered || rep.Manufacturer != "ExampleRouter" || rep.WANIPv4 != "192.168.1.2" || rep.ConnectionStatus != "Connected" || rep.ConnectionType != "IP_Routed" || rep.UptimeSeconds != 3600 {
+	if !rep.Discovered || !rep.IsDefaultGateway || rep.SenderIP != "192.168.1.1" || rep.Manufacturer != "ExampleRouter" || rep.WANIPv4 != "192.168.1.2" || rep.ConnectionStatus != "Connected" || rep.ConnectionType != "IP_Routed" || rep.UptimeSeconds != 3600 {
 		t.Fatalf("unexpected UPnP report: %+v", rep)
 	}
 	if len(logged) != 3 || len(seenActions) != 3 {
 		t.Fatalf("expected 3 read-only SOAP calls, got logged=%d server=%d", len(logged), len(seenActions))
 	}
 
-	// 验证任何非白名单动作在发包前即被拒绝（服务端不会收到请求）。
+	// 2. 验证任何非白名单动作在发包前即被拒绝（服务端不会收到请求）。
 	hitsBefore := serverHits.Load()
-	_, err = client.CallReadOnlySOAP(context.Background(), nil, srv.URL+"/ctrl/wan", "urn:schemas-upnp-org:service:WANIPConnection:1", "MutateRouterState")
+	_, err = client.CallReadOnlySOAP(context.Background(), nil, "http://192.168.1.1:52869/ctrl/wan", "urn:schemas-upnp-org:service:WANIPConnection:1", "MutateRouterState")
 	if !errors.Is(err, netdiag.ErrActionNotAllowed) {
 		t.Fatalf("expected ErrActionNotAllowed for non-whitelisted action, got %v", err)
 	}
 	if serverHits.Load() != hitsBefore {
 		t.Fatalf("non-whitelisted SOAP action must be blocked before sending any HTTP request")
+	}
+
+	// 3. B1 安全用例：全部伪造来源、主机名、回环 SSRF、跨子网、跨源 controlURL、重定向与非网关 upnp_wan 必须被拒！
+	t.Run("B1_rejects_spoofed_sender", func(t *testing.T) {
+		before := serverHits.Load()
+		_, err := client.QueryDescriptionURL(context.Background(), "http://192.168.1.1:52869/desc.xml", netip.MustParseAddr("192.168.1.50"), egress, false)
+		if !errors.Is(err, netdiag.ErrUntrustedSSDPOrigin) {
+			t.Fatalf("expected ErrUntrustedSSDPOrigin for mismatched sender, got %v", err)
+		}
+		if serverHits.Load() != before {
+			t.Fatalf("must reject spoofed sender before making HTTP request")
+		}
+	})
+
+	t.Run("B1_rejects_hostname_location", func(t *testing.T) {
+		before := serverHits.Load()
+		_, err := client.QueryDescriptionURL(context.Background(), "http://router.example.com:52869/desc.xml", netip.MustParseAddr("192.168.1.1"), egress, false)
+		if !errors.Is(err, netdiag.ErrUntrustedSSDPOrigin) {
+			t.Fatalf("expected ErrUntrustedSSDPOrigin for hostname LOCATION, got %v", err)
+		}
+		if serverHits.Load() != before {
+			t.Fatalf("must reject hostname LOCATION before making HTTP request")
+		}
+	})
+
+	t.Run("B1_rejects_loopback_location", func(t *testing.T) {
+		before := serverHits.Load()
+		_, err := client.QueryDescriptionURL(context.Background(), "http://127.0.0.1:8787/desc.xml", netip.MustParseAddr("127.0.0.1"), egress, false)
+		if !errors.Is(err, netdiag.ErrUntrustedSSDPOrigin) {
+			t.Fatalf("expected ErrUntrustedSSDPOrigin for loopback LOCATION, got %v", err)
+		}
+		if serverHits.Load() != before {
+			t.Fatalf("must reject loopback LOCATION before making HTTP request")
+		}
+	})
+
+	t.Run("B1_rejects_out_of_subnet_sender", func(t *testing.T) {
+		before := serverHits.Load()
+		_, err := client.QueryDescriptionURL(context.Background(), "http://192.168.99.1:52869/desc.xml", netip.MustParseAddr("192.168.99.1"), egress, false)
+		if !errors.Is(err, netdiag.ErrUntrustedSSDPOrigin) {
+			t.Fatalf("expected ErrUntrustedSSDPOrigin for out-of-subnet sender, got %v", err)
+		}
+		if serverHits.Load() != before {
+			t.Fatalf("must reject out-of-subnet sender before making HTTP request")
+		}
+	})
+
+	t.Run("B1_rejects_cross_host_and_cross_port_controlURL", func(t *testing.T) {
+		for _, path := range []string{"/cross-host-ctrl.xml", "/cross-port-ctrl.xml"} {
+			loggedBefore := len(logged)
+			_, err := client.QueryDescriptionURL(context.Background(), "http://192.168.1.1:52869"+path, netip.MustParseAddr("192.168.1.1"), egress, false)
+			if !errors.Is(err, netdiag.ErrControlURLOriginMismatch) {
+				t.Fatalf("%s: expected ErrControlURLOriginMismatch, got %v", path, err)
+			}
+			if len(logged) != loggedBefore {
+				t.Fatalf("%s: must block cross-origin controlURL before issuing any SOAP call", path)
+			}
+		}
+	})
+
+	t.Run("B1_rejects_http_redirects", func(t *testing.T) {
+		_, err := client.QueryDescriptionURL(context.Background(), "http://192.168.1.1:52869/redirect-desc.xml", netip.MustParseAddr("192.168.1.1"), egress, false)
+		if !errors.Is(err, netdiag.ErrRedirectNotAllowed) {
+			t.Fatalf("expected ErrRedirectNotAllowed on description redirect, got %v", err)
+		}
+		rep2, err := client.QueryDescriptionURL(context.Background(), "http://192.168.1.1:52869/redirect-ctrl-desc.xml", netip.MustParseAddr("192.168.1.1"), egress, false)
+		if err != nil {
+			t.Fatalf("unexpected top-level error on SOAP redirect: %v", err)
+		}
+		if rep2.WANIPv4 != "" || !strings.Contains(rep2.Error, netdiag.ErrRedirectNotAllowed.Error()) {
+			t.Fatalf("expected SOAP redirect blocked without WAN IP, got %+v", rep2)
+		}
+	})
+
+	t.Run("B1_non_gateway_rejected_for_upnp_wan_and_flagged_for_netdiag", func(t *testing.T) {
+		// requireGateway=true（upnp_wan 来源）必须直接拒绝非网关设备
+		_, err := client.QueryDescriptionURL(context.Background(), "http://192.168.1.50:52869/desc.xml", netip.MustParseAddr("192.168.1.50"), egress, true)
+		if !errors.Is(err, netdiag.ErrIGDNotDefaultGateway) {
+			t.Fatalf("expected ErrIGDNotDefaultGateway for upnp_wan from non-gateway device, got %v", err)
+		}
+		// requireGateway=false（netdiag 展示）可返回但标记 IsDefaultGateway=false
+		repNonGW, err := client.QueryDescriptionURL(context.Background(), "http://192.168.1.50:52869/desc.xml", netip.MustParseAddr("192.168.1.50"), egress, false)
+		if err != nil {
+			t.Fatalf("expected non-gateway allowed for netdiag display, got %v", err)
+		}
+		if repNonGW.IsDefaultGateway || repNonGW.SenderIP != "192.168.1.50" {
+			t.Fatalf("expected IsDefaultGateway=false and SenderIP=192.168.1.50, got %+v", repNonGW)
+		}
+	})
+}
+
+func TestNonGatewayIGDExcludedFromNATAndSystemDNSTriState(t *testing.T) {
+	dnsAddr := startLocalDNS(t, "203.0.113.10")
+	netMgr := netx.NewManager(netx.Config{
+		Sys:              referenceSysNet(),
+		DNSUpstreams:     []string{dnsAddr},
+		OverrideSourceV4: netip.MustParseAddr("127.0.0.1"),
+	})
+	cfg := netdiag.DefaultSettings()
+	cfg.DNSUpstreams = []string{dnsAddr}
+
+	// 1. 非默认网关的伪造 IGD 返回公网 IPv4（匹配回显）也不能被判为 public NAT；同时系统 DNS 超时应为 failed 并生成建议。
+	eng := netdiag.NewEngine(netdiag.EngineConfig{
+		NetMgr: netMgr,
+		UPnP: &fakeUPnP{
+			report: &netdiag.RouterReport{
+				Discovered:       true,
+				SenderIP:         "192.168.1.50",
+				IsDefaultGateway: false,
+				WANIPv4:          "203.0.113.50",
+			},
+		},
+		Echo: &fakeEcho{
+			v4: netdiag.EchoSummary{Status: netdiag.EchoStatusOK, IP: "203.0.113.50", Consistent: true},
+		},
+		SystemDNSProber: func(context.Context, string) ([]netip.Addr, bool, error) {
+			return nil, false, errors.New("lookup example.com: i/o timeout")
+		},
+	})
+
+	p := eng.RunProbe(context.Background(), cfg, nil, nil, netdiag.TriggerManual)
+	if p.NAT.Type != netdiag.NATUnknown || p.NAT.HasPublicIPv4 || p.NAT.Basis != "upnp_not_default_gateway" {
+		t.Fatalf("non-gateway IGD must not be trusted for NAT classification, got %+v", p.NAT)
+	}
+	if p.DNS.SystemStatus != netdiag.DNSStatusFailed || p.DNS.SystemFakeIPHijacked || !p.DNS.CustomHealthy {
+		t.Fatalf("expected DNS SystemStatus=failed and CustomHealthy=true, got %+v", p.DNS)
+	}
+	codes := map[string]string{}
+	for _, r := range p.Recommendations {
+		codes[r.Code] = r.Severity
+	}
+	if codes[netdiag.RecUPnPNotDefaultGateway] != netdiag.SeverityWarn {
+		t.Fatalf("expected warn recommendation %s, got %+v", netdiag.RecUPnPNotDefaultGateway, p.Recommendations)
+	}
+	if codes[netdiag.RecSystemDNSFailed] != netdiag.SeverityInfo {
+		t.Fatalf("expected info recommendation %s, got %+v", netdiag.RecSystemDNSFailed, p.Recommendations)
+	}
+
+	// 2. 系统 DNS 正常解析出公网 IP 时应为 ok，不生成 failed 或 fake-ip 建议。
+	engOK := netdiag.NewEngine(netdiag.EngineConfig{
+		NetMgr: netMgr,
+		UPnP:   &fakeUPnP{report: &netdiag.RouterReport{Discovered: false}},
+		Echo:   &fakeEcho{v4: netdiag.EchoSummary{Status: netdiag.EchoStatusOK, IP: "203.0.113.50", Consistent: true}},
+		SystemDNSProber: func(context.Context, string) ([]netip.Addr, bool, error) {
+			return []netip.Addr{netip.MustParseAddr("203.0.113.10")}, false, nil
+		},
+	})
+	pOK := engOK.RunProbe(context.Background(), cfg, nil, nil, netdiag.TriggerManual)
+	if pOK.DNS.SystemStatus != netdiag.DNSStatusOK || pOK.DNS.SystemFakeIPHijacked {
+		t.Fatalf("expected DNS SystemStatus=ok, got %+v", pOK.DNS)
+	}
+	for _, r := range pOK.Recommendations {
+		if r.Code == netdiag.RecSystemDNSFailed || r.Code == netdiag.RecDNSFakeIPDetected {
+			t.Fatalf("unexpected DNS failure/hijack recommendation when status=ok: %+v", r)
+		}
 	}
 }
 
