@@ -459,7 +459,11 @@ export function DDNSPage() {
     },
     onError: (err) => {
       if (err instanceof APIError) {
-        if (err.status === 409 && err.data?.reason === "remote_drifted") {
+        if (
+          err.status === 409 &&
+          (err.data?.reason === "remote_drifted" ||
+            err.data?.reason === "local_drifted")
+        ) {
           setPlanDrifted(true);
           toast.warning(t("ddns.plan.driftedTitle"));
           return;

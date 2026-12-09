@@ -23,6 +23,7 @@ import {
 import {
   api,
   APIError,
+  getSystemDNSStatus,
   type NetdiagProfile,
   type NetdiagReportRecord,
   type NetdiagSettings,
@@ -620,6 +621,7 @@ function ProfileView({
   locale: string;
 }) {
   const { t } = useTranslation();
+  const dnsStatus = getSystemDNSStatus(profile.dns);
 
   return (
     <div className="space-y-6">
@@ -703,7 +705,8 @@ function ProfileView({
               {t("diagnostics.cards.tunDns")}
             </CardDescription>
             {profile.tun.hijacks_multicast ||
-            profile.dns.system_fakeip_hijacked ? (
+            dnsStatus === "hijacked" ||
+            dnsStatus === "failed" ? (
               <ShieldAlert className="w-4 h-4 text-amber-500" />
             ) : (
               <ShieldCheck className="w-4 h-4 text-emerald-500" />
@@ -716,10 +719,20 @@ function ProfileView({
                 ? t("diagnostics.cards.tunDetected")
                 : t("diagnostics.cards.tunClean")}
             </div>
-            <div className="text-xs text-muted-foreground">
-              {profile.dns.system_fakeip_hijacked
+            <div
+              className={cn(
+                "text-xs",
+                dnsStatus === "failed"
+                  ? "text-amber-600 dark:text-amber-400"
+                  : "text-muted-foreground",
+              )}
+              title={dnsStatus === "failed" ? profile.dns.system_error : undefined}
+            >
+              {dnsStatus === "hijacked"
                 ? t("diagnostics.cards.dnsHijacked")
-                : t("diagnostics.cards.dnsClean")}
+                : dnsStatus === "failed"
+                  ? t("diagnostics.cards.dnsFailed")
+                  : t("diagnostics.cards.dnsClean")}
             </div>
           </CardContent>
         </Card>
@@ -862,6 +875,18 @@ function ProfileView({
                   : t("diagnostics.details.upnpNotFound")
               }
             />
+            {profile.router.discovered &&
+              profile.router.is_default_gateway === false && (
+                <div className="flex items-center justify-end gap-2">
+                  <Badge
+                    variant="outline"
+                    className="bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30"
+                  >
+                    <AlertTriangle className="w-3 h-3 mr-1" />
+                    {t("diagnostics.details.notDefaultGateway")}
+                  </Badge>
+                </div>
+              )}
             <DetailRow
               label={t("diagnostics.details.wanIP")}
               value={profile.router.wan_ipv4 || "-"}

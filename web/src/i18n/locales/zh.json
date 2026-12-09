@@ -232,6 +232,7 @@
       "tunDetected": "检测到 TUN 干扰",
       "tunClean": "未见 TUN 干扰",
       "dnsHijacked": "系统 DNS 被 fake-ip 劫持",
+      "dnsFailed": "系统 DNS 检测失败",
       "dnsClean": "系统 DNS 正常",
       "egressMatch": "公网出口一致",
       "egressMismatch": "出口未确认一致",
@@ -287,6 +288,10 @@
           "title": "检测到系统解析器被 fake-ip（198.18.0.0/15）劫持",
           "body": "系统默认 DNS 返回了 fake-ip 假地址。ohmynet 已使用绑定物理出口的自建公共 DNS 解析器，诊断与 DDNS 请求不受影响。"
         },
+        "system_dns_failed": {
+          "title": "系统 DNS 解析器不可用",
+          "body": "系统默认解析器探测失败（{{error}}）。这不影响 ohmynet 自身，诊断与 DDNS 均使用绑定物理出口的自建公共 DNS 解析器。"
+        },
         "custom_dns_unhealthy": {
           "title": "自建公共 DNS 解析器探测失败",
           "body": "请检查「诊断设置」中的公共 DNS 上游 IP 是否可从物理出口网卡直连访问。"
@@ -302,6 +307,10 @@
         "upnp_unavailable": {
           "title": "未发现支持 UPnP IGD 的路由器",
           "body": "未能通过 SSDP 读取路由器 WAN 地址，因此 NAT 类型标记为未知。可在路由器后台开启 UPnP（ohmynet 仅做只读查询）。"
+        },
+        "upnp_not_default_gateway": {
+          "title": "发现的 UPnP IGD 设备不是默认网关",
+          "body": "收到来自 {{sender}} 的 SSDP 应答，但该设备与本机默认网关不一致。为防范局域网伪造，该设备已排除在 NAT 判定与 DDNS upnp_wan 来源之外。"
         },
         "no_ipv6_check_router": {
           "title": "未检测到公网 IPv6 地址",
@@ -326,6 +335,7 @@
       "wanIP": "路由器 WAN IPv4",
       "connStatus": "连接状态 / 类型",
       "upnpNotFound": "未发现 UPnP IGD 路由器",
+      "notDefaultGateway": "非默认网关（已排除 NAT 判定）",
       "tunTitle": "TUN 干扰与内核路由查询（RTM_GETROUTE）",
       "tunInterfaces": "TUN 网卡",
       "policyRules": "策略路由规则数",

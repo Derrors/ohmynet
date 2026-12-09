@@ -167,4 +167,116 @@ describe("DiagnosticsPage", () => {
     });
     expect(screen.getByRole("note").textContent).toContain("回显服务会看到你的公网 IP");
   });
+
+  it("displays system DNS failed status and non-gateway IGD warning instead of clean status [B1, M2]", async () => {
+    window.localStorage.setItem("ohmynet-auth-token", "test-tok");
+    vi.spyOn(api, "authStatus").mockResolvedValue({ initialized: true });
+    vi.spyOn(api, "me").mockResolvedValue({
+      id: "u1",
+      email: "admin@example.com",
+      name: "Admin",
+      role: "admin",
+    });
+    vi.spyOn(api, "netdiagLatest").mockResolvedValue({
+      report: {
+        id: "r2",
+        created: "2026-12-10T01:00:00Z",
+        trigger: "manual",
+        duration_ms: 410,
+        nat_type: "unknown",
+        has_public_ipv4: false,
+        has_ipv6: false,
+        profile: {
+          generated_at: "2026-12-10T01:00:00Z",
+          trigger: "manual",
+          duration_ms: 410,
+          egress: {
+            interface: "eth0",
+            ipv4: "192.168.1.2",
+            gateway_v4: "192.168.1.1",
+          },
+          tun: {
+            present: false,
+            policy_rule_count: 3,
+            hijacks_unicast: false,
+            hijacks_multicast: false,
+            bound_restores_physical: false,
+          },
+          router: {
+            discovered: true,
+            sender_ip: "192.168.1.50",
+            is_default_gateway: false,
+            manufacturer: "RogueBox",
+            model_name: "FakeIGD",
+            wan_ipv4: "198.51.100.20",
+          },
+          public_ipv4: {
+            status: "ok",
+            ip: "203.0.113.10",
+            consistent: true,
+          },
+          nat: {
+            type: "unknown",
+            has_public_ipv4: false,
+            basis: "upnp_not_default_gateway",
+            detail: "ignored non-gateway IGD",
+          },
+          ipv6: {
+            available: false,
+            echo: { status: "unavailable", consistent: false },
+            egress_matches_local: false,
+            prefix_changed: false,
+          },
+          dns: {
+            probe_host: "example.com",
+            system_status: "failed",
+            system_fakeip_hijacked: false,
+            system_error: "lookup example.com: i/o timeout",
+            custom_ips: ["203.0.113.20"],
+            custom_healthy: true,
+          },
+          exposure_paths: [
+            {
+              path: "frp",
+              available: true,
+              reason_code: "frp_always_available",
+              reason: "ok",
+            },
+          ],
+          recommendations: [
+            {
+              code: "system_dns_failed",
+              severity: "info",
+              params: { error: "lookup example.com: i/o timeout" },
+            },
+            {
+              code: "upnp_not_default_gateway",
+              severity: "warn",
+              params: { sender: "192.168.1.50" },
+            },
+          ],
+        },
+      },
+    });
+    vi.spyOn(api, "netdiagGetSettings").mockResolvedValue({
+      settings: {
+        echo_sources_v4: ["https://a.example.com"],
+        echo_sources_v6: ["https://a6.example.com"],
+        dns_upstreams: ["203.0.113.53:53"],
+        interval_minutes: 30,
+      },
+      warnings: [],
+    });
+
+    await i18n.changeLanguage("zh");
+    renderDiagnostics();
+
+    await waitFor(() => {
+      expect(screen.getByText("系统 DNS 检测失败")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("系统 DNS 正常")).not.toBeInTheDocument();
+    expect(screen.getByText("系统 DNS 解析器不可用")).toBeInTheDocument();
+    expect(screen.getByText("发现的 UPnP IGD 设备不是默认网关")).toBeInTheDocument();
+    expect(screen.getByText("非默认网关（已排除 NAT 判定）")).toBeInTheDocument();
+  });
 });

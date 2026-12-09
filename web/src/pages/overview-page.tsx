@@ -13,7 +13,7 @@ import {
   Tag,
   XCircle,
 } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, getSystemDNSStatus } from "@/lib/api";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -228,9 +228,16 @@ export function OverviewPage() {
                       : t("overview.networkSummary.allClear")}
                   </div>
                   <div className="text-xs text-muted-foreground truncate">
-                    {profile.dns.system_fakeip_hijacked
-                      ? t("diagnostics.cards.dnsHijacked")
-                      : t("diagnostics.cards.dnsClean")}
+                    {(() => {
+                      const status = getSystemDNSStatus(profile.dns);
+                      if (status === "hijacked") {
+                        return t("diagnostics.cards.dnsHijacked");
+                      }
+                      if (status === "failed") {
+                        return t("diagnostics.cards.dnsFailed");
+                      }
+                      return t("diagnostics.cards.dnsClean");
+                    })()}
                   </div>
                 </div>
               </div>

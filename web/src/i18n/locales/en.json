@@ -232,6 +232,7 @@
       "tunDetected": "TUN Hijack Detected",
       "tunClean": "No TUN Hijack",
       "dnsHijacked": "System DNS Fake-IP Hijacked",
+      "dnsFailed": "System DNS Failed",
       "dnsClean": "System DNS Clean",
       "egressMatch": "Egress Matches Local",
       "egressMismatch": "Egress Unverified",
@@ -287,6 +288,10 @@
           "title": "System DNS resolver is hijacked by fake-ip (198.18.0.0/15)",
           "body": "System DNS returned a fake-ip address. ohmynet uses its own source-bound public DNS resolver, so diagnostics and DDNS remain unaffected."
         },
+        "system_dns_failed": {
+          "title": "System DNS resolver is unavailable",
+          "body": "The system DNS probe failed ({{error}}). ohmynet itself is unaffected because diagnostics and DDNS use its own source-bound public DNS resolver."
+        },
         "custom_dns_unhealthy": {
           "title": "Custom public DNS resolver check failed",
           "body": "Verify that the public DNS upstream IP literals configured in Settings are reachable via your physical interface."
@@ -302,6 +307,10 @@
         "upnp_unavailable": {
           "title": "No UPnP IGD router discovered",
           "body": "Router WAN IP could not be queried via SSDP/UPnP, so NAT type is unknown. Enabling UPnP on the router allows read-only WAN inspection."
+        },
+        "upnp_not_default_gateway": {
+          "title": "Discovered UPnP IGD is not the default gateway",
+          "body": "Received an SSDP response from {{sender}}, which does not match the default gateway. To prevent LAN spoofing, it is excluded from NAT classification and DDNS upnp_wan."
         },
         "no_ipv6_check_router": {
           "title": "No public IPv6 address detected",
@@ -326,6 +335,7 @@
       "wanIP": "Router WAN IPv4",
       "connStatus": "Status / Type",
       "upnpNotFound": "No UPnP IGD router discovered",
+      "notDefaultGateway": "Not Default Gateway (Excluded from NAT)",
       "tunTitle": "TUN Interference & Kernel Route Lookups (RTM_GETROUTE)",
       "tunInterfaces": "TUN Interfaces",
       "policyRules": "Policy Rules",

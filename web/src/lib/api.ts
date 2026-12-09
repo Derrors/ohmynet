@@ -151,6 +151,8 @@ export interface NetdiagProfile {
   };
   router: {
     discovered: boolean;
+    sender_ip?: string;
+    is_default_gateway?: boolean;
     manufacturer?: string;
     model_name?: string;
     friendly_name?: string;
@@ -183,6 +185,7 @@ export interface NetdiagProfile {
   };
   dns: {
     probe_host: string;
+    system_status?: "ok" | "hijacked" | "failed";
     system_ips?: string[];
     system_fakeip_hijacked: boolean;
     system_error?: string;
@@ -195,6 +198,28 @@ export interface NetdiagProfile {
   recommendations: Recommendation[];
   warnings?: string[];
   error?: string;
+}
+
+export type SystemDNSStatus = "ok" | "hijacked" | "failed";
+
+/** 统一推导系统 DNS 三态（兼容早期不含 system_status 字段的历史报告）。 */
+export function getSystemDNSStatus(
+  dns: NetdiagProfile["dns"],
+): SystemDNSStatus {
+  if (
+    dns.system_status === "hijacked" ||
+    dns.system_status === "failed" ||
+    dns.system_status === "ok"
+  ) {
+    return dns.system_status;
+  }
+  if (dns.system_fakeip_hijacked) {
+    return "hijacked";
+  }
+  if (dns.system_error || !dns.system_ips || dns.system_ips.length === 0) {
+    return "failed";
+  }
+  return "ok";
 }
 
 export interface NetdiagReportRecord {
