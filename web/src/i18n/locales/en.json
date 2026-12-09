@@ -1,0 +1,175 @@
+{
+  "app": {
+    "name": "ohmynet",
+    "subtitle": "Home Network Control Plane",
+    "statusHealthy": "Control plane healthy",
+    "statusUnhealthy": "Control plane unreachable",
+    "statusUnknown": "Checking control plane status",
+    "loading": "Loading...",
+    "logout": "Sign out",
+    "loggedOut": "Signed out"
+  },
+  "nav": {
+    "overview": "Overview",
+    "traffic": "Traffic",
+    "reachability": "Reachability",
+    "proxy": "Proxy",
+    "devices": "Devices",
+    "diagnostics": "Diagnostics",
+    "settings": "Settings"
+  },
+  "theme": {
+    "toggle": "Toggle theme",
+    "light": "Light",
+    "dark": "Dark",
+    "system": "System"
+  },
+  "language": {
+    "label": "Language",
+    "zh": "中文",
+    "en": "English"
+  },
+  "auth": {
+    "setupTitle": "Initialize ohmynet",
+    "setupDescription": "Create the first administrator account to unlock the control plane. Initialization can only run once.",
+    "loginTitle": "Sign in to ohmynet",
+    "loginDescription": "Use your administrator credentials to access the control plane",
+    "email": "Email",
+    "emailPlaceholder": "admin@example.com",
+    "name": "Display Name",
+    "namePlaceholder": "Admin",
+    "password": "Password",
+    "passwordPlaceholder": "At least 8 characters",
+    "confirmPassword": "Confirm Password",
+    "confirmPasswordPlaceholder": "Re-enter password",
+    "setupSubmit": "Create Administrator",
+    "setupSubmitting": "Initializing...",
+    "loginSubmit": "Sign In",
+    "loginSubmitting": "Signing in...",
+    "passwordMismatch": "Passwords do not match",
+    "passwordTooShort": "Password must be at least 8 characters",
+    "setupSuccess": "Administrator account created",
+    "loginSuccess": "Signed in successfully",
+    "rateLimited": "Too many failed attempts. Please try again later."
+  },
+  "overview": {
+    "title": "Overview",
+    "description": "Control plane runtime health and build information",
+    "controlPlaneStatus": "Control Plane",
+    "healthy": "Healthy",
+    "unavailable": "Unavailable",
+    "version": "Version",
+    "commit": "Commit",
+    "buildTime": "Build Time",
+    "stageNoticeTitle": "M0 Skeleton Stage",
+    "stageNoticeBody": "Authentication, encrypted secret store, immutable audit logs, snapshots, and the Reconciler framework are ready. Environment profiling, live throughput, and alerts will arrive in upcoming milestones.",
+    "pillars": {
+      "reachability": "Reachability (M1 / M3)",
+      "reachabilityDesc": "DDNS, ACME TLS certificates, frp tunneling, IPv6 direct access, and unified ingress",
+      "traffic": "Traffic Analytics (M2)",
+      "trafficDesc": "Real-time connections and breakdowns by domain, IP, proxy, rule, device, and region",
+      "proxy": "Proxy Orchestration (M4)",
+      "proxyDesc": "Subscriptions, rule compilation, per-device feeds, and mihomo control console"
+    }
+  },
+  "placeholder": {
+    "badge": "In Development",
+    "plannedItems": "Planned Capabilities",
+    "traffic": {
+      "title": "Traffic Analytics",
+      "description": "Porting neko-master traffic collector and multi-dimensional analytics views in M2.",
+      "items": ["Live connections and throughput", "Domain / IP / Proxy / Rule breakdowns", "Per-device stats and world traffic map"]
+    },
+    "reachability": {
+      "title": "Reachability",
+      "description": "DDNS, ACME DNS-01 certificates, frp tunnels, and Exposure orchestration in M1 & M3.",
+      "items": ["Cloudflare & Aliyun DDNS", "ACME DNS-01 certificate lifecycle", "frp, IPv6 direct & hybrid Exposure plans"]
+    },
+    "proxy": {
+      "title": "Proxy Management",
+      "description": "Subscription compilation, rule management, and mihomo controller console in M4.",
+      "items": ["Subscription snapshots & filtering", "Policy groups, rules & YAML fragments", "Per-device subscription links & live console"]
+    },
+    "devices": {
+      "title": "Devices",
+      "description": "LAN discovery, read-only ONT metrics, and home network topology in M5.",
+      "items": ["ARP/NDP, mDNS & SSDP discovery", "Device inventory & IP-to-device mapping", "ONT status & interactive topology view"]
+    },
+    "diagnostics": {
+      "title": "Diagnostics",
+      "description": "Home network profiling and reachability probes in M1.",
+      "items": ["Double NAT / CGNAT / public IPv4 detection", "Public IPv6 prefix tracking & inbound probes", "mihomo TUN hijack detection & route exclusions"]
+    }
+  },
+  "settings": {
+    "title": "Settings",
+    "description": "Manage encrypted secrets, audit logs, and interface appearance",
+    "tabs": {
+      "secrets": "Secrets",
+      "audit": "Audit Logs",
+      "appearance": "Appearance",
+      "users": "Users (WIP)",
+      "integrations": "Integrations (WIP)"
+    },
+    "secrets": {
+      "title": "Secret Vault",
+      "description": "External credentials encrypted with AES-256-GCM. Values are write-only and never returned by APIs.",
+      "create": "New Secret",
+      "edit": "Edit Secret",
+      "empty": "No secrets stored yet",
+      "name": "Name",
+      "namePlaceholder": "e.g. cloudflare-dns-token",
+      "kind": "Kind",
+      "kindPlaceholder": "cloudflare / aliyun / mihomo / generic",
+      "descriptionLabel": "Description",
+      "descriptionPlaceholder": "Optional notes",
+      "value": "Secret Value",
+      "valueCreatePlaceholder": "Enter secret plaintext (write-only)",
+      "valueEditPlaceholder": "Leave blank to keep existing value unchanged",
+      "keyVersion": "Key Ver",
+      "updatedAt": "Updated",
+      "actions": "Actions",
+      "cancel": "Cancel",
+      "save": "Save",
+      "saving": "Saving...",
+      "deleteTitle": "Delete Secret",
+      "deleteDescription": "Permanently delete secret \"{{name}}\"? Modules referencing it will no longer be able to decrypt it.",
+      "deleteConfirm": "Delete",
+      "createdToast": "Secret encrypted and saved",
+      "updatedToast": "Secret updated",
+      "deletedToast": "Secret deleted",
+      "requiredCreate": "Name and secret value are required",
+      "requiredName": "Name cannot be empty"
+    },
+    "audit": {
+      "title": "Audit Logs",
+      "description": "Tracks authentication, setup, secret operations, and Reconciler executions. Logs are immutable via API.",
+      "filterAction": "Filter by action",
+      "allActions": "All actions",
+      "filterActor": "Filter by actor (user ID or system:module)",
+      "fromDate": "From",
+      "toDate": "To",
+      "search": "Filter",
+      "reset": "Reset",
+      "empty": "No matching audit logs found",
+      "time": "Time",
+      "actor": "Actor",
+      "action": "Action",
+      "target": "Target",
+      "result": "Result",
+      "ip": "IP",
+      "detail": "Detail",
+      "pageSummary": "Page {{page}} / {{totalPages}} ({{totalItems}} entries)",
+      "prev": "Previous",
+      "next": "Next"
+    },
+    "appearance": {
+      "title": "Appearance & Language",
+      "description": "Customize the control plane color theme and display language",
+      "themeTitle": "Theme",
+      "themeDesc": "Choose light, dark, or match your operating system preference",
+      "languageTitle": "Language",
+      "languageDesc": "Switch the interface display language"
+    }
+  }
+}
