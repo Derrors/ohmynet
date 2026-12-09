@@ -1,6 +1,7 @@
 package netx_test
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -13,8 +14,11 @@ import (
 )
 
 // TestOutboundNetworkASTGuard 使用 go/ast 静态校验：
-//   - internal/netdiag 与 internal/ddns（含服务商与 IP 来源子包）严禁直接绕过 netx 使用
+//   - internal/netdiag、internal/ddns、internal/mihomo、internal/traffic、internal/geoip
+//     以及所有非测试生产代码（cmd/、internal/ 中除 internal/netx 外）严禁直接绕过 netx 使用
 //     http.DefaultClient、http.Get/Post/Head、net.Dial*、net.DefaultResolver、net.Lookup*；
+//   - 所有非测试生产代码（及严格业务包）调用 github.com/coder/websocket.Dial 时，
+//     必须显式在 DialOptions 中传入非 nil 的 HTTPClient（走 netx），否则拒绝；
 //   - 全仓库源码（除本测试的禁用清单常量本身外）严禁出现任何 UPnP 写动作名称。
 func TestOutboundNetworkASTGuard(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)
@@ -24,7 +28,7 @@ func TestOutboundNetworkASTGuard(t *testing.T) {
 	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
 	thisAbs, _ := filepath.Abs(thisFile)
 
-	// 1. AST 禁止清单：netdiag 与 ddns（及全部业务模块）不得绕过 netx 直接发起网络出站或系统 DNS 解析。
+	// 1. AST 禁止清单：所有业务模块不得绕过 netx 直接发起网络出站或系统 DNS 解析。
 	forbiddenSelectors := map[string]map[string]bool{
 		"net/http": {
 			"DefaultClient": true,
@@ -57,6 +61,13 @@ func TestOutboundNetworkASTGuard(t *testing.T) {
 		filepath.Join(repoRoot, "internal"),
 	}
 	netxDir := filepath.Join(repoRoot, "internal", "netx")
+	strictPkgs := []string{
+		filepath.Join(repoRoot, "internal", "netdiag"),
+		filepath.Join(repoRoot, "internal", "ddns"),
+		filepath.Join(repoRoot, "internal", "mihomo"),
+		filepath.Join(repoRoot, "internal", "traffic"),
+		filepath.Join(repoRoot, "internal", "geoip"),
+	}
 
 	fset := token.NewFileSet()
 	for _, dir := range checkedDirs {
@@ -73,11 +84,17 @@ func TestOutboundNetworkASTGuard(t *testing.T) {
 			if !strings.HasSuffix(path, ".go") {
 				return nil
 			}
-			// 仅允许非 netdiag/ddns 包的 _test.go 使用 net.Dial/http.Get 做端到端测试；
-			// internal/netdiag 与 internal/ddns（含测试）及全部非测试生产代码严格禁用直连。
-			inStrictPkg := strings.HasPrefix(path, filepath.Join(repoRoot, "internal", "netdiag")) ||
-				strings.HasPrefix(path, filepath.Join(repoRoot, "internal", "ddns"))
-			if strings.HasSuffix(path, "_test.go") && !inStrictPkg {
+			isTest := strings.HasSuffix(path, "_test.go")
+			inStrictPkg := false
+			for _, p := range strictPkgs {
+				if strings.HasPrefix(path, p) {
+					inStrictPkg = true
+					break
+				}
+			}
+			// 非严格包的测试允许使用本地 HTTP/WS 客户端做端到端测试；
+			// 全部生产代码（!isTest）与严格业务包测试（对直连 net/http 禁止清单）受守卫保护。
+			if isTest && !inStrictPkg {
 				return nil
 			}
 			fileAST, parseErr := parser.ParseFile(fset, path, nil, 0)
@@ -85,42 +102,53 @@ func TestOutboundNetworkASTGuard(t *testing.T) {
 				t.Errorf("parse %s: %v", path, parseErr)
 				return nil
 			}
+
 			aliasToPkg := make(map[string]string)
+			wsAliases := make(map[string]bool)
 			for _, imp := range fileAST.Imports {
 				pkgPath := strings.Trim(imp.Path.Value, `"`)
-				if _, watched := forbiddenSelectors[pkgPath]; !watched {
-					continue
-				}
 				alias := filepath.Base(pkgPath)
 				if imp.Name != nil && imp.Name.Name != "" && imp.Name.Name != "." && imp.Name.Name != "_" {
 					alias = imp.Name.Name
 				}
-				aliasToPkg[alias] = pkgPath
-			}
-			if len(aliasToPkg) == 0 {
-				return nil
+				if _, watched := forbiddenSelectors[pkgPath]; watched {
+					aliasToPkg[alias] = pkgPath
+				}
+				if pkgPath == "github.com/coder/websocket" {
+					wsAliases[alias] = true
+				}
 			}
 
-			ast.Inspect(fileAST, func(n ast.Node) bool {
-				sel, ok := n.(*ast.SelectorExpr)
-				if !ok {
+			if len(aliasToPkg) > 0 {
+				ast.Inspect(fileAST, func(n ast.Node) bool {
+					sel, ok := n.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					ident, ok := sel.X.(*ast.Ident)
+					if !ok {
+						return true
+					}
+					pkgPath, watched := aliasToPkg[ident.Name]
+					if !watched {
+						return true
+					}
+					if forbiddenSelectors[pkgPath][sel.Sel.Name] {
+						pos := fset.Position(sel.Pos())
+						rel, _ := filepath.Rel(repoRoot, pos.Filename)
+						t.Errorf("forbidden direct network/DNS call %s.%s at %s:%d (must go through internal/netx)", pkgPath, sel.Sel.Name, rel, pos.Line)
+					}
 					return true
+				})
+			}
+
+			// 对所有生产代码强制校验 coder/websocket.Dial 必须传入带非 nil HTTPClient 的 DialOptions。
+			if !isTest && len(wsAliases) > 0 {
+				for _, msg := range inspectWebsocketDials(fset, fileAST, wsAliases) {
+					rel, _ := filepath.Rel(repoRoot, path)
+					t.Errorf("%s: %s", rel, msg)
 				}
-				ident, ok := sel.X.(*ast.Ident)
-				if !ok {
-					return true
-				}
-				pkgPath, watched := aliasToPkg[ident.Name]
-				if !watched {
-					return true
-				}
-				if forbiddenSelectors[pkgPath][sel.Sel.Name] {
-					pos := fset.Position(sel.Pos())
-					rel, _ := filepath.Rel(repoRoot, pos.Filename)
-					t.Errorf("forbidden direct network/DNS call %s.%s at %s:%d (must go through internal/netx)", pkgPath, sel.Sel.Name, rel, pos.Line)
-				}
-				return true
-			})
+			}
 			return nil
 		})
 		if err != nil {
@@ -180,5 +208,150 @@ func TestOutboundNetworkASTGuard(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("walk repo root for UPnP write check: %v", err)
+	}
+}
+
+// inspectWebsocketDials 检查文件内所有 github.com/coder/websocket.Dial 调用，
+// 确保第 3 个参数 DialOptions 显式配置了非 nil 的 HTTPClient（走 netx）。
+func inspectWebsocketDials(fset *token.FileSet, fileAST *ast.File, wsAliases map[string]bool) []string {
+	var violations []string
+	var inspectBlock func(node ast.Node, varsWithHTTPClient map[string]bool)
+	inspectBlock = func(node ast.Node, varsWithHTTPClient map[string]bool) {
+		ast.Inspect(node, func(n ast.Node) bool {
+			// 记录局部声明或赋值中设置了非 nil HTTPClient 的 DialOptions 变量。
+			switch stmt := n.(type) {
+			case *ast.AssignStmt:
+				for i, lhs := range stmt.Lhs {
+					if i < len(stmt.Rhs) {
+						if id, ok := lhs.(*ast.Ident); ok {
+							if exprHasNonNilHTTPClient(stmt.Rhs[i]) {
+								varsWithHTTPClient[id.Name] = true
+							}
+						}
+						if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "HTTPClient" {
+							if id, ok := sel.X.(*ast.Ident); ok && !isNilIdent(stmt.Rhs[i]) {
+								varsWithHTTPClient[id.Name] = true
+							}
+						}
+					}
+				}
+			case *ast.ValueSpec:
+				for i, name := range stmt.Names {
+					if i < len(stmt.Values) && exprHasNonNilHTTPClient(stmt.Values[i]) {
+						varsWithHTTPClient[name.Name] = true
+					}
+				}
+			case *ast.CallExpr:
+				sel, ok := stmt.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				pkgID, ok := sel.X.(*ast.Ident)
+				if !ok || !wsAliases[pkgID.Name] || sel.Sel.Name != "Dial" {
+					return true
+				}
+				pos := fset.Position(stmt.Pos())
+				if len(stmt.Args) < 3 {
+					violations = append(violations, fmt.Sprintf("line %d: websocket.Dial missing DialOptions with netx HTTPClient", pos.Line))
+					return true
+				}
+				optArg := stmt.Args[2]
+				if isNilIdent(optArg) {
+					violations = append(violations, fmt.Sprintf("line %d: websocket.Dial called with nil DialOptions (must pass netx HTTPClient)", pos.Line))
+					return true
+				}
+				if exprHasNonNilHTTPClient(optArg) {
+					return true
+				}
+				// 支持传递变量 `opts` 或 `&opts`
+				if id := unwrapIdentOrAddr(optArg); id != "" && varsWithHTTPClient[id] {
+					return true
+				}
+				violations = append(violations, fmt.Sprintf("line %d: websocket.Dial DialOptions does not set non-nil HTTPClient (must pass netx HTTPClient)", pos.Line))
+			}
+			return true
+		})
+	}
+
+	for _, decl := range fileAST.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
+			inspectBlock(fn.Body, make(map[string]bool))
+		}
+	}
+	return violations
+}
+
+func isNilIdent(expr ast.Expr) bool {
+	id, ok := expr.(*ast.Ident)
+	return ok && id.Name == "nil"
+}
+
+func unwrapIdentOrAddr(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e.Name
+	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			if id, ok := e.X.(*ast.Ident); ok {
+				return id.Name
+			}
+		}
+	}
+	return ""
+}
+
+func exprHasNonNilHTTPClient(expr ast.Expr) bool {
+	if u, ok := expr.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		expr = u.X
+	}
+	lit, ok := expr.(*ast.CompositeLit)
+	if !ok {
+		return false
+	}
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "HTTPClient" && !isNilIdent(kv.Value) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestWebsocketDialASTGuardDetectsMissingHTTPClient 验证 websocket.Dial 守卫规则自身有效。
+func TestWebsocketDialASTGuardDetectsMissingHTTPClient(t *testing.T) {
+	src := `package sample
+import (
+	"context"
+	"net/http"
+	"github.com/coder/websocket"
+)
+func badNil(ctx context.Context) {
+	_, _, _ = websocket.Dial(ctx, "ws://127.0.0.1:9090/connections", nil)
+}
+func badEmptyOpts(ctx context.Context) {
+	_, _, _ = websocket.Dial(ctx, "ws://127.0.0.1:9090/connections", &websocket.DialOptions{})
+}
+func badNilClient(ctx context.Context) {
+	_, _, _ = websocket.Dial(ctx, "ws://127.0.0.1:9090/connections", &websocket.DialOptions{HTTPClient: nil})
+}
+func goodLiteral(ctx context.Context, c *http.Client) {
+	_, _, _ = websocket.Dial(ctx, "ws://127.0.0.1:9090/connections", &websocket.DialOptions{HTTPClient: c})
+}
+func goodVar(ctx context.Context, c *http.Client) {
+	opts := &websocket.DialOptions{HTTPClient: c}
+	_, _, _ = websocket.Dial(ctx, "ws://127.0.0.1:9090/connections", opts)
+}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "sample.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	violations := inspectWebsocketDials(fset, f, map[string]bool{"websocket": true})
+	if len(violations) != 3 {
+		t.Fatalf("expected exactly 3 violations (badNil, badEmptyOpts, badNilClient), got %d: %v", len(violations), violations)
 	}
 }

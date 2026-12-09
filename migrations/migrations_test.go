@@ -82,14 +82,15 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		}
 	}
 
-	// 验证 M1 新增集合（netdiag_reports / dns_providers / ip_sources / dns_records）及其 API 规则均为 nil。
-	m1Checks := map[string][]string{
-		migrations.CollectionNetdiagReports: {"report_json", "nat_type", "has_public_ipv4", "has_ipv6", "trigger", "duration_ms", "error", "created", "updated"},
-		migrations.CollectionDNSProviders:   {"name", "type", "credential", "enabled", "created", "updated"},
-		migrations.CollectionIPSources:      {"name", "kind", "family", "params", "created", "updated"},
-		migrations.CollectionDNSRecords:     {"provider", "zone", "name", "type", "source", "ttl", "proxied", "owned_by", "enabled", "verify_ns", "last_ip", "last_sync", "last_error", "remote_id", "next_retry_at", "fail_count", "created", "updated"},
+	// 验证 M1 与 M2a 新增集合及其 API 规则均为 nil。
+	customCollections := map[string][]string{
+		migrations.CollectionNetdiagReports:  {"report_json", "nat_type", "has_public_ipv4", "has_ipv6", "trigger", "duration_ms", "error", "created", "updated"},
+		migrations.CollectionDNSProviders:    {"name", "type", "credential", "enabled", "created", "updated"},
+		migrations.CollectionIPSources:       {"name", "kind", "family", "params", "created", "updated"},
+		migrations.CollectionDNSRecords:      {"provider", "zone", "name", "type", "source", "ttl", "proxied", "owned_by", "enabled", "verify_ns", "last_ip", "last_sync", "last_error", "remote_id", "next_retry_at", "fail_count", "created", "updated"},
+		migrations.CollectionMihomoInstances: {"name", "controller_url", "secret", "config_path", "enabled", "collect_traffic", "created", "updated"},
 	}
-	for colName, fields := range m1Checks {
+	for colName, fields := range customCollections {
 		col, err := app.FindCollectionByNameOrId(colName)
 		if err != nil {
 			t.Fatalf("find %s collection: %v", colName, err)
@@ -127,10 +128,30 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate (provider, zone, name, type)")
 	}
 
-	// 验证回滚后再迁移可正常执行（含 M1 与 M0 全部迁移）。
+	// 验证 mihomo_instances name 唯一约束。
+	mihomoCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	m1 := core.NewRecord(mihomoCol)
+	m1.Set("name", "home-mihomo")
+	m1.Set("controller_url", "http://127.0.0.1:9090")
+	m1.Set("enabled", true)
+	m1.Set("collect_traffic", true)
+	if err := app.Save(m1); err != nil {
+		t.Fatalf("save first mihomo_instance: %v", err)
+	}
+	m2 := core.NewRecord(mihomoCol)
+	m2.Set("name", "home-mihomo")
+	m2.Set("controller_url", "http://192.168.1.2:9090")
+	if err := app.Save(m2); err == nil {
+		t.Fatalf("expected unique constraint failure on duplicate mihomo_instances name")
+	}
+
+	// 验证回滚后再迁移可正常执行（含 M2a、M1 与 M0 全部迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(2); err != nil {
+	if _, err := runner.Down(3); err != nil {
 		t.Fatalf("migration down: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err == nil {
+		t.Fatalf("expected mihomo_instances collection to be deleted on down migration")
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionDNSRecords); err == nil {
 		t.Fatalf("expected dns_records collection to be deleted on down migration")
@@ -146,5 +167,8 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionDNSRecords); err != nil {
 		t.Fatalf("expected dns_records collection after re-up: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err != nil {
+		t.Fatalf("expected mihomo_instances collection after re-up: %v", err)
 	}
 }
