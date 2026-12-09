@@ -126,12 +126,13 @@ func (m *Manager) ResolverWithUpstreams(upstreams []string, timeout time.Duratio
 
 // HTTPClientOptions 配置绑定源地址的 HTTP 客户端行为。
 type HTTPClientOptions struct {
-	Timeout         time.Duration
-	Family          int // FamilyAny | FamilyV4 | FamilyV6
-	DNSUpstreams    []string
-	SourceV4        netip.Addr
-	SourceV6        netip.Addr
-	DisableRedirect bool
+	Timeout              time.Duration
+	Family               int // FamilyAny | FamilyV4 | FamilyV6
+	DNSUpstreams         []string
+	SourceV4             netip.Addr
+	SourceV6             netip.Addr
+	DisableRedirect      bool
+	DisableClientTimeout bool // 为 WebSocket 长连接与大文件流式下载保留握手超时但关闭整体请求超时
 }
 
 // NewHTTPClient 构建使用自建解析器 + 绑定物理出口源地址 Dialer 的 HTTP 客户端。
@@ -157,9 +158,13 @@ func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
 		},
 	}
 
+	clientTimeout := timeout
+	if opts.DisableClientTimeout {
+		clientTimeout = 0
+	}
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   timeout,
+		Timeout:   clientTimeout,
 	}
 	if opts.DisableRedirect {
 		client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
