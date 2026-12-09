@@ -186,11 +186,11 @@ type ApplyResponse struct {
 
 // SyncResponse 为 POST /api/ddns/records/{id}/sync 的响应结果。
 type SyncResponse struct {
-	Changed    bool             `json:"changed"`
-	Record     *RecordDTO       `json:"record"`
+	Changed    bool              `json:"changed"`
+	Record     *RecordDTO        `json:"record"`
 	Result     *reconcile.Result `json:"result,omitempty"`
-	Warnings   []string         `json:"warnings,omitempty"`
-	NSVerified *bool            `json:"ns_verified,omitempty"`
+	Warnings   []string          `json:"warnings,omitempty"`
+	NSVerified *bool             `json:"ns_verified,omitempty"`
 }
 
 // ChangeState 存储在 reconcile.Change.Before / After 中的完整远端记录状态。

@@ -437,7 +437,7 @@ func TestMultiSourceEchoConsensusLimitsAndInconsistent(t *testing.T) {
 	// 1. 多数决：2 个一致 + 1 个超 4KB + 1 个返回 IPv6（地址族不匹配）+ 1 个备选一致 -> 确定结论。
 	s1 := makeSrv("203.0.113.7\n", http.StatusOK)
 	s2 := makeSrv(strings.Repeat("a", 4097), http.StatusOK) // >4KB 丢弃
-	s3 := makeSrv("2001:db8::1", http.StatusOK)              // 非 IPv4 丢弃
+	s3 := makeSrv("2001:db8::1", http.StatusOK)             // 非 IPv4 丢弃
 	s4 := makeSrv("203.0.113.7", http.StatusOK)
 	s5 := makeSrv("198.51.100.9", http.StatusOK)
 

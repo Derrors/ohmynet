@@ -67,12 +67,12 @@ type Registry struct {
 
 // RegistryConfig 配置服务商注册中心。
 type RegistryConfig struct {
-	NetMgr          *netx.Manager
-	Timeout         time.Duration
-	EnableFake      bool
-	FakeStore       *FakeStore
-	CloudflareBase  string // 仅测试覆盖使用
-	AliyunBase      string // 仅测试覆盖使用
+	NetMgr         *netx.Manager
+	Timeout        time.Duration
+	EnableFake     bool
+	FakeStore      *FakeStore
+	CloudflareBase string // 仅测试覆盖使用
+	AliyunBase     string // 仅测试覆盖使用
 }
 
 // NewRegistry 创建服务商注册中心。
