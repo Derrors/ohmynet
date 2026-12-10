@@ -22,7 +22,7 @@ var (
 	prefixThisNetV4   = netip.MustParsePrefix("0.0.0.0/8")
 	prefixBroadcastV4 = netip.MustParsePrefix("255.255.255.255/32")
 
-	// fake-ip、RFC 5737 / RFC 3849 文档地址与其他保留地址归为 RESERVED，永远不得发往在线服务。
+	// fake-ip、RFC 5737 / RFC 3849 文档地址、内嵌私网 IPv4 的过渡段与其他保留地址归为 RESERVED，永远不得发往在线服务。
 	reservedPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("198.18.0.0/15"),   // mihomo fake-ip / RFC 2544 benchmark
 		netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
@@ -35,6 +35,12 @@ var (
 		netip.MustParsePrefix("240.0.0.0/4"),     // IPv4 Future Reserved
 		netip.MustParsePrefix("ff00::/8"),        // IPv6 Multicast
 		netip.MustParsePrefix("100::/64"),        // RFC 6666 Discard-Only
+		netip.MustParsePrefix("::/96"),           // Deprecated IPv4-compatible IPv6 (::a.b.c.d; :: 与 ::1 已先归为 LOCAL)
+		netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 Well-Known NAT64 (可能内嵌私网 IPv4)
+		netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 Local-Use NAT64
+		netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4 (可能内嵌私网 IPv4)
+		netip.MustParsePrefix("2001::/32"),       // RFC 4380 Teredo
+		netip.MustParsePrefix("fec0::/10"),       // RFC 3879 Deprecated Site-Local
 	}
 )
 

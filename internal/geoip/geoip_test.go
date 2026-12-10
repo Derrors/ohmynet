@@ -5,13 +5,17 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -127,6 +131,14 @@ func TestPrivateReservedFakeIPAndDocAddressesNeverSentOnline(t *testing.T) {
 		"ff02::1",
 		"::ffff:198.18.0.10",
 		"::ffff:203.0.113.5",
+		// S5 新增 IPv6 过渡与保留段（可能内嵌私有 IPv4）
+		"::192.168.1.1",
+		"::10.0.0.1",
+		"64:ff9b::192.168.1.1",
+		"64:ff9b:1::10.0.0.1",
+		"2002:c0a8:0101::1",
+		"2001:0000:4136:e378::1",
+		"fec0::1",
 	}
 	for _, ip := range reservedCases {
 		loc := svc.Lookup(context.Background(), ip)
@@ -359,23 +371,41 @@ func TestLocalMMDBHotReloadAndVerifiedDownload(t *testing.T) {
 
 	var (
 		corruptCity atomic.Bool
+		badSHA      atomic.Bool
 		seenUser    string
 		seenPass    string
 		authMu      sync.Mutex
 	)
+	sha256Hex := func(data []byte) string {
+		s := sha256.Sum256(data)
+		return hex.EncodeToString(s[:])
+	}
 	dlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, p, _ := r.BasicAuth()
 		authMu.Lock()
 		seenUser, seenPass = u, p
 		authMu.Unlock()
-		switch {
-		case filepath.Base(filepath.Dir(r.URL.Path)) == "GeoLite2-City":
+		suffix := r.URL.Query().Get("suffix")
+		switch filepath.Base(filepath.Dir(r.URL.Path)) {
+		case "GeoLite2-City":
+			payload := cityV2TarGz
 			if corruptCity.Load() {
-				_, _ = w.Write([]byte("corrupt-not-a-valid-mmdb"))
+				payload = []byte("corrupt-not-a-valid-mmdb")
+			}
+			if suffix == "tar.gz.sha256" {
+				if badSHA.Load() {
+					_, _ = w.Write([]byte(strings.Repeat("0", 64) + "  GeoLite2-City.tar.gz\n"))
+					return
+				}
+				_, _ = w.Write([]byte(sha256Hex(payload) + "  GeoLite2-City.tar.gz\n"))
 				return
 			}
-			_, _ = w.Write(cityV2TarGz)
-		case filepath.Base(filepath.Dir(r.URL.Path)) == "GeoLite2-ASN":
+			_, _ = w.Write(payload)
+		case "GeoLite2-ASN":
+			if suffix == "tar.gz.sha256" {
+				_, _ = w.Write([]byte(sha256Hex(asnV2TarGz) + "  GeoLite2-ASN.tar.gz\n"))
+				return
+			}
 			_, _ = w.Write(asnV2TarGz)
 		default:
 			http.NotFound(w, r)
@@ -404,13 +434,19 @@ func TestLocalMMDBHotReloadAndVerifiedDownload(t *testing.T) {
 		t.Fatalf("unexpected V1 MMDB result: %+v", loc1)
 	}
 
-	// 2. 若远端返回损坏文件，DownloadMMDB 必须拒绝且不得覆盖现有可用 MMDB。
+	// 2. 若远端返回损坏文件或 SHA-256 校验不匹配，DownloadMMDB 必须拒绝且不得覆盖现有可用 MMDB。
 	corruptCity.Store(true)
 	if _, err := svc.DownloadMMDB(context.Background()); err == nil {
 		t.Fatalf("expected DownloadMMDB to reject corrupt mmdb file")
 	}
+	corruptCity.Store(false)
+	badSHA.Store(true)
+	if _, err := svc.DownloadMMDB(context.Background()); err == nil || !strings.Contains(err.Error(), "sha256") {
+		t.Fatalf("expected DownloadMMDB to reject sha256 mismatch, got %v", err)
+	}
+	badSHA.Store(false)
 	if err := geoip.ValidateMMDBFile(filepath.Join(mmdbDir, geoip.CityMMDBFile)); err != nil {
-		t.Fatalf("corrupt download must not overwrite existing valid MMDB: %v", err)
+		t.Fatalf("corrupt/mismatched download must not overwrite existing valid MMDB: %v", err)
 	}
 
 	// 3. 合法 tar.gz 下载校验成功后原子替换并触发热加载，查询新 IP（8.8.4.4）立刻命中 V2（US / AS15169）！
@@ -439,6 +475,160 @@ func TestNormalizeGeoIPArrayPreservesEmptyCity(t *testing.T) {
 	info := geoip.NormalizeGeoIPArray([]string{"US", "United States", "", "Google LLC"})
 	if info == nil || info.CountryCode != "US" || info.CountryName != "United States" || info.City != "" || info.ASOrganization != "Google LLC" {
 		t.Fatalf("unexpected normalized GeoIPInfo: %+v", info)
+	}
+}
+
+// TestSwitchToLocalDrainsQueuedOnlineRequests 验证 B4：
+// 从 online 模式切到严格 local 模式后，已排队的在线查询必须立即被清空且返回 nil，
+// 后续绝不能向模拟在线服务端发出任何请求。
+func TestSwitchToLocalDrainsQueuedOnlineRequests(t *testing.T) {
+	var (
+		hits        atomic.Int32
+		firstArriv  = make(chan struct{})
+		releaseGate = make(chan struct{})
+		firstOnce   sync.Once
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		firstOnce.Do(func() {
+			close(firstArriv)
+			select {
+			case <-releaseGate:
+			case <-r.Context().Done():
+			}
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"country": "US", "country_name": "United States"})
+	}))
+	defer srv.Close()
+
+	mmdbDir := t.TempDir()
+	svc := geoip.NewService(geoip.ServiceOptions{
+		Config: geoip.Config{
+			Mode:         geoip.ModeOnline,
+			MMDBDir:      mmdbDir,
+			OnlineAPIURL: srv.URL,
+		},
+		NetMgr:            newTestNetMgr(),
+		OnlineMinInterval: 500 * time.Millisecond,
+		MaxQueueSize:      16,
+	})
+	defer svc.Close()
+
+	// 1. 先让第一个请求卡在服务端占住单 worker，确保后续 4 个公网 DNS IP 全部进入等待队列。
+	var firstWG sync.WaitGroup
+	firstWG.Add(1)
+	go func() {
+		defer firstWG.Done()
+		_ = svc.Lookup(context.Background(), "8.8.8.8")
+	}()
+	<-firstArriv
+
+	queuedIPs := []string{"1.1.1.1", "8.8.4.4", "9.9.9.9", "223.5.5.5"}
+	results := make([]*geoip.Location, len(queuedIPs))
+	var wg sync.WaitGroup
+	for i, ip := range queuedIPs {
+		wg.Add(1)
+		go func(idx int, target string) {
+			defer wg.Done()
+			results[idx] = svc.Lookup(context.Background(), target)
+		}(i, ip)
+	}
+	// 等排队 goroutine 全部入队后再切到 local 模式。
+	time.Sleep(50 * time.Millisecond)
+
+	svc.UpdateConfig(geoip.Config{
+		Mode:         geoip.ModeLocal,
+		MMDBDir:      mmdbDir,
+		OnlineAPIURL: srv.URL,
+	})
+	close(releaseGate)
+
+	wg.Wait()
+	firstWG.Wait()
+
+	// 仅允许切换前已发出的那 1 个请求触达服务端，排队的 4 个请求必须 0 次发出且全部返回 nil！
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected 0 queued requests sent after switching to local (total hits=1), got %d", got)
+	}
+	for i, res := range results {
+		if res != nil {
+			t.Fatalf("queued lookup %s expected nil after switch to local, got %+v", queuedIPs[i], res)
+		}
+	}
+}
+
+// TestGeoIPURLValidationAndDownloadHardening 验证 M5 & S4：
+// URL 严禁 userinfo 与凭据 query 参数；自定义下载仅允许 HTTPS；tar 条目超限被拒绝。
+func TestGeoIPURLValidationAndDownloadHardening(t *testing.T) {
+	badURLs := []string{
+		"https://user:pass@api.example.com/ipinfo",
+		"https://api.example.com/ipinfo?token=secret123",
+		"https://api.example.com/ipinfo?api_key=abc",
+		"https://api.example.com/ipinfo?license_key=xyz",
+		"https://api.example.com/ipinfo?secret=s1",
+		"ftp://api.example.com/GeoLite2-City.mmdb",
+	}
+	for _, u := range badURLs {
+		if _, err := geoip.ValidateSafeURL("test_url", u, false); err == nil {
+			t.Fatalf("expected unsafe URL %q to be rejected", u)
+		}
+	}
+
+	// 自定义下载 URL 仅允许 https（S4）
+	if _, err := geoip.ValidateSafeURL("geoip_custom_city_url", "http://downloads.example.com/GeoLite2-City.mmdb", true); err == nil {
+		t.Fatalf("expected plain http custom MMDB URL to be rejected")
+	}
+	if safe, err := geoip.ValidateSafeURL("geoip_custom_city_url", "https://downloads.example.com/GeoLite2-City.mmdb", true); err != nil || safe != "https://downloads.example.com/GeoLite2-City.mmdb" {
+		t.Fatalf("expected valid https custom URL accepted, got %q err=%v", safe, err)
+	}
+
+	// SanitizeURLForError 剥离 userinfo 和 query
+	sanitized := geoip.SanitizeURLForError("https://u:p@api.example.com/path?token=supersecret#frag")
+	if strings.Contains(sanitized, "supersecret") || strings.Contains(sanitized, "u:p") || sanitized != "https://api.example.com/path" {
+		t.Fatalf("unexpected sanitized URL: %q", sanitized)
+	}
+
+	// 验证 tar 条目数超限拒绝解压（S4）
+	var bomb bytes.Buffer
+	gzw := gzip.NewWriter(&bomb)
+	tw := tar.NewWriter(gzw)
+	for i := 0; i < 70; i++ {
+		name := fmt.Sprintf("junk/file-%03d.txt", i)
+		_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: 1})
+		_, _ = tw.Write([]byte("x"))
+	}
+	_ = tw.Close()
+	_ = gzw.Close()
+	bombBytes := bomb.Bytes()
+	bombSum := sha256.Sum256(bombBytes)
+	bombHex := hex.EncodeToString(bombSum[:])
+
+	dlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("suffix") == "tar.gz.sha256" {
+			_, _ = w.Write([]byte(bombHex + "  GeoLite2-City.tar.gz\n"))
+			return
+		}
+		_, _ = w.Write(bombBytes)
+	}))
+	defer dlSrv.Close()
+
+	svc := geoip.NewService(geoip.ServiceOptions{
+		Config: geoip.Config{
+			Mode:                      geoip.ModeLocal,
+			MMDBDir:                   t.TempDir(),
+			DownloadSource:            geoip.DownloadSourceMaxMind,
+			MaxMindAccountID:          "123",
+			MaxMindLicenseKeySecretID: "sec-1",
+		},
+		NetMgr:         newTestNetMgr(),
+		Secrets:        &stubSecretResolver{values: map[string]string{"sec-1": "lic"}},
+		MaxMindBaseURL: dlSrv.URL,
+	})
+	defer svc.Close()
+
+	if _, err := svc.DownloadMMDB(context.Background()); err == nil || !strings.Contains(err.Error(), "entry limit") {
+		t.Fatalf("expected tar entry limit error, got %v", err)
 	}
 }
 

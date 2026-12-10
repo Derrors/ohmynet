@@ -90,10 +90,15 @@ type Service struct {
 	inflightMu sync.Mutex
 	inflight   map[string]*inflightCall
 
-	queueMu     sync.Mutex
-	queue       []onlineJob
-	queueSignal chan struct{}
-	closed      bool
+	queueMu        sync.Mutex
+	queue          []onlineJob
+	queueSignal    chan struct{}
+	onlineDisabled bool
+	closed         bool
+
+	onlineMu     sync.Mutex
+	onlineCtx    context.Context
+	onlineCancel context.CancelFunc
 
 	workerCtx    context.Context
 	workerCancel context.CancelFunc
@@ -138,6 +143,8 @@ func NewService(opts ServiceOptions) *Service {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	onlineCtx, onlineCancel := context.WithCancel(ctx)
+	normCfg := NormalizeConfig(opts.Config, opts.DefaultMMDBDir)
 	s := &Service{
 		netMgr:           netMgr,
 		cache:            opts.Cache,
@@ -151,12 +158,15 @@ func NewService(opts ServiceOptions) *Service {
 		memCacheMax:      memMax,
 		downloadInterval: dlInterval,
 		maxMindBaseURL:   opts.MaxMindBaseURL,
-		cfg:              NormalizeConfig(opts.Config, opts.DefaultMMDBDir),
+		cfg:              normCfg,
 		mmdb:             newMMDBManager(opts.MMDBRecheck, nowFn, logger),
 		memCache:         make(map[string]*Location),
 		failedIPs:        make(map[string]time.Time),
 		inflight:         make(map[string]*inflightCall),
 		queueSignal:      make(chan struct{}, 1),
+		onlineDisabled:   normCfg.Mode == ModeLocal,
+		onlineCtx:        onlineCtx,
+		onlineCancel:     onlineCancel,
 		workerCtx:        ctx,
 		workerCancel:     cancel,
 	}
@@ -178,6 +188,7 @@ func (s *Service) Config() Config {
 }
 
 // UpdateConfig 动态更新 GeoIP 配置，并在目录变化时重新检测 MMDB。
+// 当切到严格 local 模式时，立即清空待发在线队列并取消在途在线请求，保证严格不出网（B4）。
 func (s *Service) UpdateConfig(next Config) Config {
 	norm := NormalizeConfig(next, s.defaultMMDBDir)
 	s.cfgMu.Lock()
@@ -185,6 +196,14 @@ func (s *Service) UpdateConfig(next Config) Config {
 	oldMode := s.cfg.Mode
 	s.cfg = norm
 	s.cfgMu.Unlock()
+
+	if norm.Mode == ModeLocal {
+		s.disableAndDrainOnline()
+	} else {
+		s.queueMu.Lock()
+		s.onlineDisabled = false
+		s.queueMu.Unlock()
+	}
 
 	if norm.MMDBDir != oldDir {
 		_ = s.mmdb.Reload(norm.MMDBDir)
@@ -194,6 +213,37 @@ func (s *Service) UpdateConfig(next Config) Config {
 		s.purgeUnknownFromMemCache()
 	}
 	return norm
+}
+
+func (s *Service) disableAndDrainOnline() {
+	s.queueMu.Lock()
+	s.onlineDisabled = true
+	pending := s.queue
+	s.queue = nil
+	s.queueMu.Unlock()
+
+	// 取消当前在途的在线查询 ctx，并预建新的 onlineCtx 供后续切回在线模式时使用。
+	s.onlineMu.Lock()
+	oldCancel := s.onlineCancel
+	s.onlineCtx, s.onlineCancel = context.WithCancel(s.workerCtx)
+	s.onlineMu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+
+	for _, job := range pending {
+		job.result <- nil
+	}
+}
+
+func (s *Service) currentOnlineContext() context.Context {
+	s.onlineMu.Lock()
+	ctx := s.onlineCtx
+	s.onlineMu.Unlock()
+	if ctx == nil {
+		return s.workerCtx
+	}
+	return ctx
 }
 
 // Status 返回当前 GeoIP 的无副作用只读状态（兼容 neko-master configuredProvider/effectiveProvider 语义）。
@@ -346,7 +396,10 @@ func (s *Service) Close() {
 }
 
 func (s *Service) lookupOnlineSingleflight(ctx context.Context, ip string) *Location {
-	// 二次安全防线：发往在线队列前再次确认只放行公网单播 IP。
+	// 二次安全防线：发往在线队列前再次确认当前非严格 local 模式，且只放行公网单播 IP。
+	if s.Config().Mode == ModeLocal {
+		return nil
+	}
 	if cls, _ := ClassifyIP(ip); cls != IPClassPublic {
 		return nil
 	}
@@ -384,11 +437,13 @@ func (s *Service) enqueueOnline(ctx context.Context, ip string) *Location {
 	resCh := make(chan *Location, 1)
 
 	s.queueMu.Lock()
-	if s.closed || len(s.queue) >= s.maxQueueSize {
+	if s.closed || s.onlineDisabled {
 		s.queueMu.Unlock()
-		if !s.closed {
-			s.logger.Warn("geoip online queue overflow, dropping lookup", "max_queue", s.maxQueueSize)
-		}
+		return nil
+	}
+	if len(s.queue) >= s.maxQueueSize {
+		s.queueMu.Unlock()
+		s.logger.Warn("geoip online queue overflow, dropping lookup", "max_queue", s.maxQueueSize)
 		return nil
 	}
 	s.queue = append(s.queue, onlineJob{ip: ip, result: resCh})
@@ -425,21 +480,34 @@ func (s *Service) runOnlineWorker() {
 		}
 
 		// 限速：确保两次在线请求间隔不少于 onlineMinInt（默认 100ms）。
+		if s.Config().Mode == ModeLocal {
+			job.result <- nil
+			continue
+		}
 		if !lastReq.IsZero() && s.onlineMinInt > 0 {
 			wait := s.onlineMinInt - s.now().Sub(lastReq)
 			if wait > 0 {
+				onlineCtx := s.currentOnlineContext()
 				timer := time.NewTimer(wait)
 				select {
 				case <-s.workerCtx.Done():
 					timer.Stop()
 					job.result <- nil
 					return
+				case <-onlineCtx.Done():
+					timer.Stop()
+					job.result <- nil
+					continue
 				case <-timer.C:
 				}
 			}
 		}
 
-		loc := s.fetchOnline(s.workerCtx, job.ip)
+		if s.Config().Mode == ModeLocal {
+			job.result <- nil
+			continue
+		}
+		loc := s.fetchOnline(s.currentOnlineContext(), job.ip)
 		lastReq = s.now()
 		s.maybeCleanupFailedIPs()
 		job.result <- loc
@@ -458,12 +526,15 @@ func (s *Service) popNextJob() (onlineJob, bool) {
 }
 
 func (s *Service) fetchOnline(ctx context.Context, ip string) *Location {
-	// 终极安全防线：发起 HTTP 请求前再次核验 IPClassPublic。
+	// 终极安全防线：发起 HTTP 请求前再次核验当前模式非严格 local 且目标为公网单播 IP（B4）。
+	cfg := s.Config()
+	if cfg.Mode == ModeLocal {
+		return nil
+	}
 	if cls, _ := ClassifyIP(ip); cls != IPClassPublic {
 		return nil
 	}
 
-	cfg := s.Config()
 	lookupURL, err := buildOnlineLookupURL(cfg.OnlineAPIURL, ip)
 	if err != nil {
 		s.markFailed(ip)
@@ -485,7 +556,10 @@ func (s *Service) fetchOnline(ctx context.Context, ip string) *Location {
 	})
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		s.markFailed(ip)
+		// 若因切到 local 模式被主动取消，不写入失败冷却表。
+		if s.Config().Mode != ModeLocal {
+			s.markFailed(ip)
+		}
 		return nil
 	}
 	defer resp.Body.Close()
@@ -644,9 +718,13 @@ func (s *Service) maybeCleanupFailedIPs() {
 }
 
 func buildOnlineLookupURL(baseURL, ip string) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(baseURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", fmt.Errorf("invalid geoip online api url %q", baseURL)
+	safeBase, err := ValidateSafeURL("geoip_online_api_url", baseURL, false)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(safeBase)
+	if err != nil {
+		return "", fmt.Errorf("invalid geoip online api url")
 	}
 	q := u.Query()
 	q.Set("ip", ip)

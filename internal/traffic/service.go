@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/geoip"
 	"github.com/Derrors/ohmynet/internal/mihomo"
@@ -102,6 +103,7 @@ type Service struct {
 	dataRootDir    string
 	defaultMMDBDir string
 	mihomo         InstanceProvider
+	secrets        geoip.SecretResolver
 	audit          audit.Recorder
 	logger         *slog.Logger
 	clock          func() time.Time
@@ -215,6 +217,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		dataRootDir:        cfg.DataRootDir,
 		defaultMMDBDir:     defaultMMDBDir,
 		mihomo:             cfg.Mihomo,
+		secrets:            cfg.Secrets,
 		audit:              cfg.Audit,
 		logger:             logger,
 		clock:              clock,
@@ -412,6 +415,20 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in
 	norm, err := normalizeAndValidateSettings(in, s.defaultMMDBDir)
 	if err != nil {
 		return SettingsResponse{}, err
+	}
+	if norm.GeoIPMaxMindLicenseSecret != "" && s.secrets != nil {
+		if getter, ok := s.secrets.(interface {
+			Get(ctx context.Context, id string) (secret.Metadata, error)
+		}); ok {
+			meta, err := getter.Get(ctx, norm.GeoIPMaxMindLicenseSecret)
+			if err != nil {
+				return SettingsResponse{}, fmt.Errorf("%w: referenced geoip_maxmind_license_secret %q not found", ErrInvalidSettings, norm.GeoIPMaxMindLicenseSecret)
+			}
+			kind := strings.ToLower(strings.TrimSpace(meta.Kind))
+			if kind != "geoip" && kind != "maxmind" {
+				return SettingsResponse{}, fmt.Errorf("%w: secret %q has kind %q (must be geoip or maxmind)", ErrInvalidSettings, norm.GeoIPMaxMindLicenseSecret, meta.Kind)
+			}
+		}
 	}
 
 	if s.app != nil {

@@ -5,7 +5,6 @@ package traffic
 import (
 	"errors"
 	"fmt"
-	"net/url"
 	"path/filepath"
 	"strings"
 
@@ -156,8 +155,10 @@ func normalizeAndValidateSettings(in Settings, defaultMMDBDir string) (Settings,
 	if in.GeoIPOnlineAPIURL == "" {
 		in.GeoIPOnlineAPIURL = geoip.DefaultOnlineAPIURL
 	}
-	if err := validateHTTPURL("geoip_online_api_url", in.GeoIPOnlineAPIURL); err != nil {
-		return in, err
+	if safe, err := geoip.ValidateSafeURL("geoip_online_api_url", in.GeoIPOnlineAPIURL, false); err != nil {
+		return in, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
+	} else {
+		in.GeoIPOnlineAPIURL = safe
 	}
 
 	src := strings.ToLower(strings.TrimSpace(in.GeoIPDownloadSource))
@@ -175,15 +176,20 @@ func normalizeAndValidateSettings(in Settings, defaultMMDBDir string) (Settings,
 	in.GeoIPCustomASNURL = strings.TrimSpace(in.GeoIPCustomASNURL)
 	in.GeoIPCustomCountryURL = strings.TrimSpace(in.GeoIPCustomCountryURL)
 
-	for _, pair := range [][2]string{
-		{"geoip_custom_city_url", in.GeoIPCustomCityURL},
-		{"geoip_custom_asn_url", in.GeoIPCustomASNURL},
-		{"geoip_custom_country_url", in.GeoIPCustomCountryURL},
+	for _, pair := range []struct {
+		field string
+		ptr   *string
+	}{
+		{"geoip_custom_city_url", &in.GeoIPCustomCityURL},
+		{"geoip_custom_asn_url", &in.GeoIPCustomASNURL},
+		{"geoip_custom_country_url", &in.GeoIPCustomCountryURL},
 	} {
-		if pair[1] != "" {
-			if err := validateHTTPURL(pair[0], pair[1]); err != nil {
-				return in, err
+		if *pair.ptr != "" {
+			safe, err := geoip.ValidateSafeURL(pair.field, *pair.ptr, true)
+			if err != nil {
+				return in, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
 			}
+			*pair.ptr = safe
 		}
 	}
 
@@ -195,14 +201,6 @@ func normalizeAndValidateSettings(in Settings, defaultMMDBDir string) (Settings,
 	}
 
 	return in, nil
-}
-
-func validateHTTPURL(field, raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("%w: %s must be a valid http(s) URL", ErrInvalidSettings, field)
-	}
-	return nil
 }
 
 func loadSettingsFromApp(app core.App, dataRootDir string) Settings {

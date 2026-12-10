@@ -6,6 +6,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -24,6 +26,8 @@ import (
 const (
 	defaultMaxMindBaseURL = "https://download.maxmind.com/geoip/databases"
 	maxMMDBDownloadBytes  = 256 * 1024 * 1024 // 256 MiB 安全上限
+	maxSHA256BodyBytes    = 4 * 1024
+	maxTarEntries         = 64
 )
 
 // DownloadResult 记录一次 MMDB 更新下载的结果。
@@ -46,6 +50,8 @@ func (s *Service) DownloadMMDB(ctx context.Context) (*DownloadResult, error) {
 	type downloadTarget struct {
 		fileName  string
 		url       string
+		sha256URL string
+		httpsOnly bool
 		basicUser string
 		basicPass string
 		optional  bool
@@ -55,13 +61,13 @@ func (s *Service) DownloadMMDB(ctx context.Context) (*DownloadResult, error) {
 	switch cfg.DownloadSource {
 	case DownloadSourceCustom:
 		if u := strings.TrimSpace(cfg.CustomCityURL); u != "" {
-			targets = append(targets, downloadTarget{fileName: CityMMDBFile, url: u})
+			targets = append(targets, downloadTarget{fileName: CityMMDBFile, url: u, httpsOnly: true})
 		}
 		if u := strings.TrimSpace(cfg.CustomASNURL); u != "" {
-			targets = append(targets, downloadTarget{fileName: ASNMMDBFile, url: u})
+			targets = append(targets, downloadTarget{fileName: ASNMMDBFile, url: u, httpsOnly: true})
 		}
 		if u := strings.TrimSpace(cfg.CustomCountryURL); u != "" {
-			targets = append(targets, downloadTarget{fileName: CountryMMDBFile, url: u, optional: true})
+			targets = append(targets, downloadTarget{fileName: CountryMMDBFile, url: u, httpsOnly: true, optional: true})
 		}
 		if len(targets) == 0 {
 			return nil, errors.New("custom download source requires at least one MMDB URL")
@@ -75,30 +81,50 @@ func (s *Service) DownloadMMDB(ctx context.Context) (*DownloadResult, error) {
 		if s.secrets == nil {
 			return nil, errors.New("secret store unavailable")
 		}
+		if getter, ok := s.secrets.(interface {
+			Get(ctx context.Context, id string) (secret.Metadata, error)
+		}); ok {
+			meta, err := getter.Get(ctx, secID)
+			if err != nil {
+				return nil, fmt.Errorf("lookup maxmind license secret: %w", err)
+			}
+			kind := strings.ToLower(strings.TrimSpace(meta.Kind))
+			if kind != "geoip" && kind != "maxmind" {
+				return nil, fmt.Errorf("secret %q has kind %q; maxmind download requires kind geoip or maxmind", secID, meta.Kind)
+			}
+		}
 		licenseKey, err := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), secID)
 		if err != nil {
 			return nil, fmt.Errorf("resolve maxmind license key: %w", err)
 		}
 		base := strings.TrimRight(s.maxMindBaseURL, "/")
+		httpsOnly := false
 		if base == "" {
 			base = defaultMaxMindBaseURL
+			httpsOnly = true
 		}
 		targets = []downloadTarget{
 			{
 				fileName:  CityMMDBFile,
 				url:       base + "/GeoLite2-City/download?suffix=tar.gz",
+				sha256URL: base + "/GeoLite2-City/download?suffix=tar.gz.sha256",
+				httpsOnly: httpsOnly,
 				basicUser: accountID,
 				basicPass: licenseKey,
 			},
 			{
 				fileName:  ASNMMDBFile,
 				url:       base + "/GeoLite2-ASN/download?suffix=tar.gz",
+				sha256URL: base + "/GeoLite2-ASN/download?suffix=tar.gz.sha256",
+				httpsOnly: httpsOnly,
 				basicUser: accountID,
 				basicPass: licenseKey,
 			},
 			{
 				fileName:  CountryMMDBFile,
 				url:       base + "/GeoLite2-Country/download?suffix=tar.gz",
+				sha256URL: base + "/GeoLite2-Country/download?suffix=tar.gz.sha256",
+				httpsOnly: httpsOnly,
 				basicUser: accountID,
 				basicPass: licenseKey,
 				optional:  true,
@@ -108,7 +134,7 @@ func (s *Service) DownloadMMDB(ctx context.Context) (*DownloadResult, error) {
 
 	res := &DownloadResult{}
 	for _, tgt := range targets {
-		if err := s.downloadAndInstallSingleMMDB(ctx, cfg.MMDBDir, tgt.fileName, tgt.url, tgt.basicUser, tgt.basicPass); err != nil {
+		if err := s.downloadAndInstallSingleMMDB(ctx, cfg.MMDBDir, tgt.fileName, tgt.url, tgt.sha256URL, tgt.httpsOnly, tgt.basicUser, tgt.basicPass); err != nil {
 			if tgt.optional {
 				s.logger.Warn("optional GeoIP MMDB download failed", "file", tgt.fileName, "error", err)
 				res.Skipped = append(res.Skipped, tgt.fileName)
@@ -127,30 +153,79 @@ func (s *Service) DownloadMMDB(ctx context.Context) (*DownloadResult, error) {
 	return res, nil
 }
 
-func (s *Service) downloadAndInstallSingleMMDB(
-	ctx context.Context,
-	dir, fileName, rawURL, basicUser, basicPass string,
-) error {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return fmt.Errorf("invalid download URL %q", rawURL)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+func (s *Service) fetchExpectedSHA256(ctx context.Context, httpClient *http.Client, shaURL, basicUser, basicPass string, httpsOnly bool) (string, error) {
+	safeURL, err := ValidateSafeURL("mmdb_sha256_url", shaURL, httpsOnly)
 	if err != nil {
-		return err
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, safeURL, nil)
+	if err != nil {
+		return "", sanitizeHTTPError(err)
 	}
 	if basicUser != "" || basicPass != "" {
 		req.SetBasicAuth(basicUser, basicPass)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("fetch sha256 checksum: %w", sanitizeHTTPError(err))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("sha256 checksum server returned HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSHA256BodyBytes))
+	if err != nil {
+		return "", fmt.Errorf("read sha256 checksum: %w", err)
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return "", errors.New("sha256 checksum response is empty")
+	}
+	digest := strings.ToLower(strings.TrimSpace(fields[0]))
+	if len(digest) != sha256.Size*2 {
+		return "", errors.New("invalid sha256 checksum length")
+	}
+	if _, err := hex.DecodeString(digest); err != nil {
+		return "", errors.New("invalid sha256 checksum encoding")
+	}
+	return digest, nil
+}
+
+func (s *Service) downloadAndInstallSingleMMDB(
+	ctx context.Context,
+	dir, fileName, rawURL, sha256URL string,
+	httpsOnly bool,
+	basicUser, basicPass string,
+) error {
+	safeURL, err := ValidateSafeURL("mmdb_download_url", rawURL, httpsOnly)
+	if err != nil {
+		return err
 	}
 
 	httpClient := s.netMgr.NewHTTPClient(netx.HTTPClientOptions{
 		Timeout:              30 * time.Second,
 		DisableClientTimeout: true,
 	})
+
+	var expectedSHA string
+	if sha256URL != "" {
+		expectedSHA, err = s.fetchExpectedSHA256(ctx, httpClient, sha256URL, basicUser, basicPass, httpsOnly)
+		if err != nil {
+			return err
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, safeURL, nil)
+	if err != nil {
+		return sanitizeHTTPError(err)
+	}
+	if basicUser != "" || basicPass != "" {
+		req.SetBasicAuth(basicUser, basicPass)
+	}
+
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return err
+		return sanitizeHTTPError(err)
 	}
 	defer resp.Body.Close()
 
@@ -168,8 +243,10 @@ func (s *Service) downloadAndInstallSingleMMDB(
 		}
 	}()
 
+	hasher := sha256.New()
 	limited := io.LimitReader(resp.Body, maxMMDBDownloadBytes+1)
-	bufReader := bufio.NewReader(limited)
+	stream := io.TeeReader(limited, hasher)
+	bufReader := bufio.NewReader(stream)
 	magic, err := bufReader.Peek(2)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return fmt.Errorf("peek download stream: %w", err)
@@ -182,8 +259,12 @@ func (s *Service) downloadAndInstallSingleMMDB(
 
 	var written int64
 	if len(magic) >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
-		// gzip 压缩包：按 tar.gz 解包并提取其中的 .mmdb 文件
+		// gzip 压缩包：按 tar.gz 解包并仅提取其中的 .mmdb 文件（不解压其他条目）
 		written, err = extractMMDBFromTarGz(bufReader, outFile, maxMMDBDownloadBytes)
+		if err == nil && expectedSHA != "" {
+			// 读完剩余压缩流尾部（tar 零块与 gzip trailer），确保 SHA-256 覆盖完整响应体。
+			_, _ = io.Copy(io.Discard, bufReader)
+		}
 	} else {
 		written, err = io.Copy(outFile, io.LimitReader(bufReader, maxMMDBDownloadBytes+1))
 		if err == nil && written > maxMMDBDownloadBytes {
@@ -201,6 +282,13 @@ func (s *Service) downloadAndInstallSingleMMDB(
 		return errors.New("downloaded mmdb file is empty")
 	}
 
+	if expectedSHA != "" {
+		actualSHA := hex.EncodeToString(hasher.Sum(nil))
+		if subtle.ConstantTimeCompare([]byte(actualSHA), []byte(expectedSHA)) != 1 {
+			return fmt.Errorf("sha256 checksum mismatch for %s", fileName)
+		}
+	}
+
 	// 校验临时文件能够被 maxminddb 正常打开，避免损坏文件覆盖现有库。
 	if err := ValidateMMDBFile(tmpPath); err != nil {
 		return err
@@ -214,6 +302,17 @@ func (s *Service) downloadAndInstallSingleMMDB(
 	return nil
 }
 
+func sanitizeHTTPError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("%s %s: %v", ue.Op, SanitizeURLForError(ue.URL), ue.Err)
+	}
+	return err
+}
+
 func extractMMDBFromTarGz(r io.Reader, dst io.Writer, maxBytes int64) (int64, error) {
 	gzr, err := gzip.NewReader(r)
 	if err != nil {
@@ -222,6 +321,7 @@ func extractMMDBFromTarGz(r io.Reader, dst io.Writer, maxBytes int64) (int64, er
 	defer gzr.Close()
 
 	tr := tar.NewReader(gzr)
+	entries := 0
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -230,13 +330,22 @@ func extractMMDBFromTarGz(r io.Reader, dst io.Writer, maxBytes int64) (int64, er
 		if err != nil {
 			return 0, fmt.Errorf("read tar entry: %w", err)
 		}
+		entries++
+		if entries > maxTarEntries {
+			return 0, fmt.Errorf("tar.gz archive exceeds maximum entry limit (%d)", maxTarEntries)
+		}
+		// 仅允许普通文件，跳过目录/符号链接等非普通条目，且不解压任何非 .mmdb 条目。
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		if strings.HasSuffix(strings.ToLower(hdr.Name), ".mmdb") {
+		cleanName := filepath.ToSlash(filepath.Clean(hdr.Name))
+		if strings.HasPrefix(cleanName, "/") || strings.HasPrefix(cleanName, "..") || strings.Contains(cleanName, "/../") {
+			return 0, errors.New("tar.gz archive contains unsafe entry path")
+		}
+		if strings.HasSuffix(strings.ToLower(cleanName), ".mmdb") {
 			n, copyErr := io.Copy(dst, io.LimitReader(tr, maxBytes+1))
 			if copyErr != nil {
-				return 0, fmt.Errorf("extract %s: %w", hdr.Name, copyErr)
+				return 0, fmt.Errorf("extract %s: %w", filepath.Base(cleanName), copyErr)
 			}
 			if n > maxBytes {
 				return 0, errors.New("extracted mmdb exceeds size limit")

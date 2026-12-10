@@ -9,6 +9,8 @@ package geoip
 
 import (
 	"context"
+	"fmt"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -154,4 +156,69 @@ type CacheStore interface {
 // SecretResolver 按需从密钥库解析 MaxMind License Key（不直接查 secrets 表）。
 type SecretResolver interface {
 	Resolve(ctx context.Context, id string) (string, error)
+}
+
+var sensitiveQueryKeyFragments = []string{
+	"token",
+	"secret",
+	"key",
+	"license",
+	"auth",
+	"password",
+	"passwd",
+	"pwd",
+	"credential",
+	"signature",
+	"sig",
+}
+
+// ValidateSafeURL 校验 GeoIP 在线查询与自定义 MMDB 下载 URL：
+//   - 仅允许 http/https（httpsOnly 为 true 时仅允许 https）；
+//   - 严禁内嵌 userinfo（user:pass@host）；
+//   - 严禁在 query 参数中携带 token/secret/key/license/auth/password 等凭据参数（M5）。
+func ValidateSafeURL(field, raw string, httpsOnly bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("%s is required", field)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("%s must be a valid URL", field)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if httpsOnly {
+		if scheme != "https" {
+			return "", fmt.Errorf("%s must use https scheme", field)
+		}
+	} else if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("%s must be a valid http(s) URL", field)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("%s must not embed credentials in URL", field)
+	}
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			for _, frag := range sensitiveQueryKeyFragments {
+				if lk == frag || strings.Contains(lk, frag) {
+					return "", fmt.Errorf("%s must not carry credential query parameter %q; store secrets in secret vault", field, k)
+				}
+			}
+		}
+	}
+	u.Fragment = ""
+	return u.String(), nil
+}
+
+// SanitizeURLForError 去除 URL 中的 userinfo、query 与 fragment，防止日志/审计/错误响应泄露凭据。
+func SanitizeURLForError(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "<invalid-url>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
