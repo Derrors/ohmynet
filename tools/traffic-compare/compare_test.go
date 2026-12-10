@@ -779,3 +779,399 @@ func TestHourlyReferenceClippedToWindowAndAnnotated(t *testing.T) {
 		t.Fatalf("expected unclipped partial label in hourly mode summary:\n%s", repHourly.FormatTextSummary())
 	}
 }
+
+// TestFastFewConnEventExclusionQ9 验证 qa.md Q9 高速少连接按事件排除（覆盖第 6 条全部 5 种场景 + 不豁免项 + 适用顺序）：
+//  1. 两边逐字节相等的大下载（|Σohm - Σneko| < 5 MiB）被识别为锚点但【不排除】；
+//  2. 锚点 + 下一分钟 connections=0 续传行合并为同一事件（11:54/11:55 形态），合计差 < 5 MiB 时【不排除】；
+//  3. 锚点差很小 + 下一分钟 connections=0 续传行差很大（04:25/04:26 形态），合并后合计差 >= 5 MiB，【整段排除】；
+//  4. 锚点仅在 neko 一侧满足时同样成立并整段排除；
+//  5. 超出 10 事件/24h 或 20% 下载总量约束时判为无效并回退原始判定；
+//  6. 不豁免项（原始上传/连接数、Q6 原始上限判据、扣除排除事件后 Q6 捕获率差 >= -0.5pp）严格生效；
+//  7. 与 Q7 同开且 Q7 无效时，裁定自动落到 Q9 并列出 Raw / Q7 / Q9 三套结果。
+func TestFastFewConnEventExclusionQ9(t *testing.T) {
+	ctx := context.Background()
+	loc := time.FixedZone("Asia/Shanghai", 8*3600)
+	startUTC := time.Date(2026, 12, 9, 16, 0, 0, 0, time.UTC)
+	endUTC := startUTC.Add(24 * time.Hour)
+	const miB int64 = 1024 * 1024
+
+	insertOneSide := func(
+		nekoDB *sql.DB, w *writer.Writer, ts time.Time,
+		domain, nekoIP, ohmIP, srcIP, chain, country string,
+		nUp, nDn, nConns, oUp, oDn, oConns int64,
+	) {
+		t.Helper()
+		minStr := ts.UTC().Format("2006-01-02T15:04:00")
+		if nUp+nDn > 0 || nConns > 0 {
+			if _, err := nekoDB.Exec(
+				`INSERT INTO minute_stats (backend_id, minute, upload, download, connections) VALUES (1, ?, ?, ?, ?)
+				 ON CONFLICT(backend_id, minute) DO UPDATE SET upload=upload+excluded.upload, download=download+excluded.download, connections=connections+excluded.connections`,
+				minStr, nUp, nDn, nConns,
+			); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := nekoDB.Exec(
+				`INSERT INTO minute_dim_stats (backend_id, minute, domain, ip, source_ip, chain, rule, upload, download, connections) VALUES (1, ?, ?, ?, ?, ?, 'Proxy', ?, ?, ?)
+				 ON CONFLICT(backend_id, minute, domain, ip, source_ip, chain, rule) DO UPDATE SET upload=upload+excluded.upload, download=download+excluded.download, connections=connections+excluded.connections`,
+				minStr, domain, nekoIP, srcIP, chain, nUp, nDn, nConns,
+			); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := nekoDB.Exec(
+				`INSERT INTO minute_country_stats (backend_id, minute, country, country_name, continent, upload, download, connections) VALUES (1, ?, ?, ?, 'NA', ?, ?, ?)
+				 ON CONFLICT(backend_id, minute, country) DO UPDATE SET upload=upload+excluded.upload, download=download+excluded.download, connections=connections+excluded.connections`,
+				minStr, country, country, nUp, nDn, nConns,
+			); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := nekoDB.Exec(
+				`INSERT OR IGNORE INTO geoip_cache (ip, country, country_name, city, asn, as_name, as_domain, continent, continent_name) VALUES (?, ?, ?, '', 'AS64500', 'Ex', '', 'NA', 'NA')`,
+				nekoIP, country, country,
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if oUp+oDn > 0 || oConns > 0 {
+			if err := w.WriteTrafficBatch(ctx, "inst-q9", []writer.TrafficUpdate{{
+				Domain: domain, IP: ohmIP, SourceIP: srcIP,
+				Chain: chain, Chains: []string{chain}, Rule: "Proxy",
+				Upload: oUp, Download: oDn, Connections: writer.Int64Ptr(oConns), TimestampMS: ts.UnixMilli(),
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.WriteCountryBatch(ctx, "inst-q9", []writer.CountryUpdate{{
+				Country: country, CountryName: country, Continent: "NA",
+				Upload: oUp, Download: oDn, Connections: writer.Int64Ptr(oConns), TimestampMS: ts.UnixMilli(),
+			}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	seedGeo := func(ohmDB *storage.DB) {
+		t.Helper()
+		for _, pair := range [][2]string{
+			{"203.0.113.10", "US"},
+			{"198.51.100.20", "JP"},
+			{"198.51.100.21", "JP"},
+		} {
+			if _, err := ohmDB.WriteDB().Exec(
+				`INSERT OR IGNORE INTO geoip_cache (ip, country, country_name, city, asn, as_name, as_domain, continent, continent_name) VALUES (?, ?, ?, '', 'AS64500', 'Ex', '', 'NA', 'NA')`,
+				pair[0], pair[1], pair[1],
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	t.Run("q9_event_semantics_equal_skip_crossmin_cancel_0425_0426_and_neko_only_anchor", func(t *testing.T) {
+		tmp := t.TempDir()
+		nekoPath := filepath.Join(tmp, "neko-q9.db")
+		ohmPath := filepath.Join(tmp, "ohm-q9.db")
+		nekoDB := createEmptyNekoSchema(t, nekoPath)
+		ohmDB, err := storage.Open(ohmPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedGeo(ohmDB)
+		w := writer.New(ohmDB, nil)
+
+		// 基线普通流量：100 分钟 × 20 MiB = 2000 MiB 下载，10 连接/分钟（非锚点），确保被排除事件总下载 <= 20%
+		for i := 0; i < 100; i++ {
+			ts := startUTC.Add(time.Duration(i) * time.Minute)
+			insertOneSide(nekoDB, w, ts, "steady.example.com", "203.0.113.10", "203.0.113.10", "192.168.1.10", "NodeUS", "US",
+				2*miB, 20*miB, 10, 2*miB, 20*miB, 10)
+		}
+
+		// 场景 1：两边完全相等的大下载（conns=1, 300 MiB, diff=0）-> 识别为锚点事件，但 diff < 5 MiB，不得排除！
+		equalTS := time.Date(2026, 12, 9, 19, 10, 0, 0, time.UTC)
+		insertOneSide(nekoDB, w, equalTS, "equal-big.example.com", "203.0.113.10", "203.0.113.10", "192.168.1.10", "NodeUS", "US",
+			0, 300*miB, 1, 0, 300*miB, 1)
+
+		// 场景 2：锚点 + 次分钟 conns=0 续传行合并成一个事件，合计差仅 +0.3 MiB (< 5 MiB，11:54/11:55 形态) -> 不得排除！
+		cancelMin1 := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
+		cancelMin2 := cancelMin1.Add(time.Minute)
+		insertOneSide(nekoDB, w, cancelMin1, "cross-cancel.example.com", "203.0.113.10", "203.0.113.10", "192.168.1.20", "NodeUS", "US",
+			0, 72*miB, 1, 0, 86*miB, 1) // +14 MiB
+		insertOneSide(nekoDB, w, cancelMin2, "cross-cancel.example.com", "203.0.113.10", "203.0.113.10", "192.168.1.20", "NodeUS", "US",
+			0, 145*miB, 0, 0, 131*miB+300*1024, 0) // -13.7 MiB -> 合计差 +0.3 MiB < 5 MiB
+
+		// 场景 3：04:25/04:26 形态 —— 锚点分钟差很小 (-16 KiB)，次分钟 conns=0 续传行差很大 (+20 MiB) -> 整段 2 分钟合并后一起排除！
+		contMin1 := time.Date(2026, 12, 9, 21, 25, 0, 0, time.UTC)
+		contMin2 := contMin1.Add(time.Minute)
+		insertOneSide(nekoDB, w, contMin1, "cont-loss.example.com", "198.51.100.20", "198.51.100.20", "192.168.1.30", "NodeJP", "JP",
+			0, 22*miB+16*1024, 2, 0, 22*miB, 2)
+		insertOneSide(nekoDB, w, contMin2, "cont-loss.example.com", "198.51.100.20", "198.51.100.20", "192.168.1.30", "NodeJP", "JP",
+			0, 80*miB, 0, 0, 100*miB, 0) // 合计 diff = +19.98 MiB >= 5 MiB
+
+		// 场景 4：锚点仅在 neko 一侧满足（neko conns=2, dn=60 MiB -> 30 MiB/conn >= 10 MiB；
+		//        ohmynet 同一分钟仅捕到 14 MiB -> 7 MiB/conn < 10 MiB，未达锚点线，且 IP 不同）-> 必须识别为 neko 锚点事件并双库排除！
+		//        同时该事件 + cont-loss 合计造成原始下载差及维度超标，且 Q7 因包含 cancelMin1/2 等大分钟字节 >5% 无效，自动回落 Q9！
+		nekoOnlyTS := time.Date(2026, 12, 9, 22, 2, 0, 0, time.UTC)
+		insertOneSide(nekoDB, w, nekoOnlyTS, "neko-anchor.example.com", "198.51.100.21", "198.51.100.20", "192.168.1.40", "NodeJP", "JP",
+			0, 60*miB, 2, 0, 14*miB, 2)
+
+		_ = nekoDB.Close()
+		w.Close()
+		_ = ohmDB.Close()
+
+		// Q6 真值窗口 [22:00Z, 22:10Z) 覆盖 nekoOnlyTS（真值 80 MiB，ohm 捕 14 MiB，neko 捕 60 MiB；扣除 nekoOnlyTS 后两边均 0，差 0.00pp >= -0.5pp）
+		truthPath := filepath.Join(tmp, "truth-q9.jsonl")
+		truthBody := fmt.Sprintf(
+			"{\"ts_utc\":\"2026-12-09T22:00:00.100Z\",\"ok\":true,\"uploadTotal\":0,\"downloadTotal\":1000000,\"reset\":false}\n"+
+				"{\"ts_utc\":\"2026-12-09T22:10:00.100Z\",\"ok\":true,\"uploadTotal\":0,\"downloadTotal\":%d,\"reset\":false}\n",
+			1000000+80*miB,
+		)
+		if err := os.WriteFile(truthPath, []byte(truthBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := RunCompare(ctx, CompareOptions{
+			NekoDBPath:               nekoPath,
+			OhmynetDBPath:            ohmPath,
+			TotalsJSONLPath:          truthPath,
+			BackendID:                1,
+			InstanceID:               "inst-q9",
+			StartUTC:                 startUTC,
+			EndUTC:                   endUTC,
+			Location:                 loc,
+			ExcludeBurstMinutes:      true,
+			ExcludeFastFewConnEvents: true,
+		})
+		if err != nil {
+			t.Fatalf("RunCompare failed: %v", err)
+		}
+		if rep.RawAllPassed {
+			t.Fatalf("expected raw comparison to FAIL before Q9 exclusion")
+		}
+		if rep.BurstExclusion == nil || rep.BurstExclusion.Applied {
+			t.Fatalf("expected Q7 burst exclusion to be INVALID (>5%% bytes), got %+v", rep.BurstExclusion)
+		}
+
+		qe := rep.FastFewConnExclusion
+		if qe == nil || !qe.ConstraintsMet || !qe.Applied {
+			t.Fatalf("expected Q9 exclusion valid & applied, got %+v", qe)
+		}
+		// 共检出 4 个锚点事件：2 个跳过（equal-big、cross-cancel），2 个排除（cont-loss 2分钟整段、neko-anchor 1分钟）
+		if qe.DetectedEventCount != 4 || qe.ExcludedEventCount != 2 || qe.SkippedEventCount != 2 {
+			t.Fatalf("expected detected=4 excluded=2 skipped=2, got detected=%d excluded=%d skipped=%d events=%+v",
+				qe.DetectedEventCount, qe.ExcludedEventCount, qe.SkippedEventCount, qe.Events)
+		}
+
+		byDomain := make(map[string]FastFewConnEventDetail, len(qe.Events))
+		for _, ev := range qe.Events {
+			byDomain[ev.Domain] = ev
+		}
+		// 1) equal-big: 检测到了但未排除
+		if ev, ok := byDomain["equal-big.example.com"]; !ok || ev.Excluded || ev.MinuteCount != 1 {
+			t.Fatalf("expected equal-big detected and NOT excluded, got %+v", ev)
+		}
+		// 2) cross-cancel: 2 分钟合并成一个事件且未排除
+		if ev, ok := byDomain["cross-cancel.example.com"]; !ok || ev.Excluded || ev.MinuteCount != 2 || ev.AnchorCount != 1 {
+			t.Fatalf("expected cross-cancel merged into 2m event and NOT excluded, got %+v", ev)
+		}
+		// 3) cont-loss (04:25/04:26): 2 分钟整段合并且已排除
+		if ev, ok := byDomain["cont-loss.example.com"]; !ok || !ev.Excluded || ev.MinuteCount != 2 || ev.AnchorCount != 1 || ev.Minutes[1].Role != "continuation" {
+			t.Fatalf("expected cont-loss merged into 2m event (anchor+continuation) and excluded, got %+v", ev)
+		}
+		// 4) neko-anchor: 仅 neko 侧满足锚点条件，同样已排除且附带真值窗口
+		if ev, ok := byDomain["neko-anchor.example.com"]; !ok || !ev.Excluded || ev.Minutes[0].AnchorSides != "neko" || ev.Minutes[0].TruthWindow == nil {
+			t.Fatalf("expected neko-anchor detected via neko side with truth window and excluded, got %+v", ev)
+		}
+
+		// 确认未排除的两个事件（equal-big 和 cross-cancel）依然保留在排除后 domain 维度中，而被排除的两个事件已完全移除
+		postDom := qe.Dimensions["domain"]
+		foundEqual, foundCancel, foundCont, foundNekoOnly := false, false, false, false
+		for _, it := range postDom.Items {
+			switch it.Key {
+			case "equal-big.example.com":
+				foundEqual = it.OhmBytes == 300*miB && it.NekoBytes == 300*miB
+			case "cross-cancel.example.com":
+				foundCancel = it.OhmBytes == 217*miB+300*1024 && it.NekoBytes == 217*miB
+			case "cont-loss.example.com":
+				foundCont = true
+			case "neko-anchor.example.com":
+				foundNekoOnly = true
+			}
+		}
+		if !foundEqual || !foundCancel || foundCont || foundNekoOnly {
+			t.Fatalf("unexpected post-Q9 domain membership: equal=%v cancel=%v cont=%v nekoOnly=%v",
+				foundEqual, foundCancel, foundCont, foundNekoOnly)
+		}
+
+		if !rep.AllPassed || rep.VerdictSource != "q9_fast_few_conn_events" {
+			t.Fatalf("expected final verdict PASS via q9_fast_few_conn_events, got pass=%v source=%q failures=%v",
+				rep.AllPassed, rep.VerdictSource, rep.FailureReasons)
+		}
+		txt := rep.FormatTextSummary()
+		for _, want := range []string{
+			"8. Fast Few-Connection Event Exclusion (qa.md Q9) [APPLIED -> PASS]",
+			"q7=INVALID, q9=PASS",
+			"[SKIPPED]",
+			"equal-big.example.com",
+			"cross-cancel.example.com",
+			"[EXCLUDED]",
+			"cont-loss.example.com",
+			"neko-anchor.example.com",
+			"anchor:neko",
+		} {
+			if !strings.Contains(txt, want) {
+				t.Fatalf("expected %q in Q9 text summary:\n%s", want, txt)
+			}
+		}
+	})
+
+	t.Run("constraint_violations_invalidate_q9_and_fallback_to_raw", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			events      int
+			evDownMiB   int64
+			baseDownMiB int64
+			wantSubstr  string
+		}{
+			{
+				name:        "exceeds_10_events_per_24h",
+				events:      11,
+				evDownMiB:   10,
+				baseDownMiB: 2000, // 110 / 2110 = 5.2% <= 20%, triggers >10 events/24h
+				wantSubstr:  "excluded fast few-conn events in a 24h span = 11 > max 10",
+			},
+			{
+				name:        "exceeds_20_percent_download",
+				events:      1,
+				evDownMiB:   30,
+				baseDownMiB: 100, // 30 / 130 = 23.08% > 20%
+				wantSubstr:  "> 20.0%",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tmp := t.TempDir()
+				nekoPath := filepath.Join(tmp, "neko.db")
+				ohmPath := filepath.Join(tmp, "ohm.db")
+				nekoDB := createEmptyNekoSchema(t, nekoPath)
+				ohmDB, err := storage.Open(ohmPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				seedGeo(ohmDB)
+				w := writer.New(ohmDB, nil)
+
+				perMin := tc.baseDownMiB / 10
+				for i := 0; i < 10; i++ {
+					ts := startUTC.Add(time.Duration(i) * time.Minute)
+					insertOneSide(nekoDB, w, ts, "base.example.com", "203.0.113.10", "203.0.113.10", "192.168.1.10", "NodeUS", "US",
+						1*miB, perMin*miB, 20, 1*miB, perMin*miB, 20)
+				}
+				// 间隔 2 分钟写入彼此独立的事件，确保各成独立事件
+				for e := 0; e < tc.events; e++ {
+					ts := startUTC.Add(time.Duration(120+e*2) * time.Minute)
+					dom := fmt.Sprintf("fast-ev-%d.example.com", e)
+					insertOneSide(nekoDB, w, ts, dom, "198.51.100.20", "198.51.100.20", "192.168.1.50", "NodeJP", "JP",
+						0, 0, 0, 0, tc.evDownMiB*miB, 1)
+				}
+				_ = nekoDB.Close()
+				w.Close()
+				_ = ohmDB.Close()
+
+				rep, err := RunCompare(ctx, CompareOptions{
+					NekoDBPath:               nekoPath,
+					OhmynetDBPath:            ohmPath,
+					BackendID:                1,
+					InstanceID:               "inst-q9",
+					StartUTC:                 startUTC,
+					EndUTC:                   endUTC,
+					Location:                 loc,
+					ExcludeFastFewConnEvents: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				qe := rep.FastFewConnExclusion
+				if qe == nil || qe.ConstraintsMet || qe.Applied {
+					t.Fatalf("expected Q9 invalid for %s, got %+v", tc.name, qe)
+				}
+				joined := strings.Join(qe.ConstraintViolations, "; ")
+				if !strings.Contains(joined, tc.wantSubstr) {
+					t.Fatalf("expected violation containing %q, got %q", tc.wantSubstr, joined)
+				}
+				if rep.AllPassed || rep.VerdictSource != "raw" {
+					t.Fatalf("expected fallback to raw FAIL, got pass=%v source=%q", rep.AllPassed, rep.VerdictSource)
+				}
+			})
+		}
+	})
+
+	t.Run("non_exempt_raw_upload_and_q6_ceiling_and_capture_delta_enforced", func(t *testing.T) {
+		tmp := t.TempDir()
+		nekoPath := filepath.Join(tmp, "neko-nonexempt.db")
+		ohmPath := filepath.Join(tmp, "ohm-nonexempt.db")
+		nekoDB := createEmptyNekoSchema(t, nekoPath)
+		ohmDB, err := storage.Open(ohmPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedGeo(ohmDB)
+		w := writer.New(ohmDB, nil)
+
+		for i := 0; i < 10; i++ {
+			ts := startUTC.Add(time.Duration(i) * time.Minute)
+			insertOneSide(nekoDB, w, ts, "steady.example.com", "203.0.113.10", "203.0.113.10", "192.168.1.10", "NodeUS", "US",
+				10*miB, 50*miB, 10, 10*miB, 50*miB, 10)
+		}
+		fastTS := time.Date(2026, 12, 9, 20, 2, 0, 0, time.UTC)
+		insertOneSide(nekoDB, w, fastTS, "fast-up.example.com", "198.51.100.20", "198.51.100.20", "192.168.1.50", "NodeJP", "JP",
+			0, 30*miB, 1, 5*miB, 20*miB, 1)
+
+		midTS := time.Date(2026, 12, 9, 20, 5, 0, 0, time.UTC)
+		insertOneSide(nekoDB, w, midTS, "steady.example.com", "203.0.113.10", "203.0.113.10", "192.168.1.10", "NodeUS", "US",
+			0, 10*miB, 10, 0, 5*miB, 10)
+
+		_ = nekoDB.Close()
+		w.Close()
+		_ = ohmDB.Close()
+
+		truthPath := filepath.Join(tmp, "truth-nonexempt.jsonl")
+		truthBody := fmt.Sprintf(
+			"{\"ts_utc\":\"2026-12-09T20:00:00.100Z\",\"ok\":true,\"uploadTotal\":0,\"downloadTotal\":0,\"reset\":false}\n"+
+				"{\"ts_utc\":\"2026-12-09T20:10:00.100Z\",\"ok\":true,\"uploadTotal\":%d,\"downloadTotal\":%d,\"reset\":false}\n",
+			5*miB, 20*miB,
+		)
+		if err := os.WriteFile(truthPath, []byte(truthBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := RunCompare(ctx, CompareOptions{
+			NekoDBPath:               nekoPath,
+			OhmynetDBPath:            ohmPath,
+			TotalsJSONLPath:          truthPath,
+			BackendID:                1,
+			InstanceID:               "inst-q9",
+			StartUTC:                 startUTC,
+			EndUTC:                   endUTC,
+			Location:                 loc,
+			ExcludeFastFewConnEvents: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		qe := rep.FastFewConnExclusion
+		if qe == nil || !qe.Applied {
+			t.Fatalf("expected Q9 constraints met and applied, got %+v", qe)
+		}
+		if qe.AllPassed || rep.AllPassed {
+			t.Fatalf("expected Q9 to FAIL due to non-exempt raw upload, Q6 ceiling, and Q6 capture delta")
+		}
+		joined := strings.Join(qe.FailureReasons, "; ")
+		for _, want := range []string{
+			"non-exempt raw upload diff",
+			"non-exempt Q6 ground-truth interior ceiling exceeded",
+			"non-exempt Q6 adjusted capture delta",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("expected non-exempt failure %q in %q", want, joined)
+			}
+		}
+	})
+}

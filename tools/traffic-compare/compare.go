@@ -33,18 +33,19 @@ const (
 
 // CompareOptions 配置一次离线对照的参数。
 type CompareOptions struct {
-	NekoDBPath          string
-	OhmynetDBPath       string
-	TotalsJSONLPath     string // 可选：qa.md Q6 的 mihomo-totals.jsonl 真值采样文件路径
-	BackendID           int64
-	InstanceID          string
-	StartUTC            time.Time
-	EndUTC              time.Time
-	Location            *time.Location
-	TopN                int
-	TableMode           string // auto | minute | hourly
-	ExcludeBurstMinutes bool   // qa.md Q7：启用突发分钟（|ohm - neko| >= 5 MiB）双库排除与重算
-	BurstThresholdBytes int64  // 可选：突发分钟字节阈值（<= 0 时默认 BurstMinuteThresholdBytes = 5 MiB）
+	NekoDBPath               string
+	OhmynetDBPath            string
+	TotalsJSONLPath          string // 可选：qa.md Q6 的 mihomo-totals.jsonl 真值采样文件路径
+	BackendID                int64
+	InstanceID               string
+	StartUTC                 time.Time
+	EndUTC                   time.Time
+	Location                 *time.Location
+	TopN                     int
+	TableMode                string // auto | minute | hourly
+	ExcludeBurstMinutes      bool   // qa.md Q7：启用突发分钟（|ohm - neko| >= 5 MiB）双库排除与重算
+	BurstThresholdBytes      int64  // 可选：突发分钟字节阈值（<= 0 时默认 BurstMinuteThresholdBytes = 5 MiB）
+	ExcludeFastFewConnEvents bool   // qa.md Q9：启用高速少连接事件（锚点 + 续传行，|Σohm_dn - Σneko_dn| >= 5 MiB）按事件排除与重算
 }
 
 // MetricComparison 描述单个标量指标的两侧数值与相对偏差。
@@ -127,28 +128,30 @@ type HourlyComparison struct {
 
 // CompareReport 为对照工具完整 JSON 输出结构。
 type CompareReport struct {
-	GeneratedAtUTC    string                         `json:"generated_at_utc"`
-	Timezone          string                         `json:"timezone"`
-	WindowStartLocal  string                         `json:"window_start_local"`
-	WindowEndLocal    string                         `json:"window_end_local"`
-	WindowStartUTC    string                         `json:"window_start_utc"`
-	WindowEndUTC      string                         `json:"window_end_utc"`
-	TableGranularity  string                         `json:"table_granularity"`
-	NekoBackendID     int64                          `json:"neko_backend_id"`
-	OhmInstanceID     string                         `json:"ohmynet_instance_id"`
-	NekoIntegrityOK   bool                           `json:"neko_integrity_ok"`
-	TopN              int                            `json:"top_n"`
-	Totals            TotalsComparison               `json:"totals"`
-	Dimensions        map[string]DimensionComparison `json:"dimensions"`
-	CountryDetail     CountryAdjustment              `json:"country_detail"`
-	Hourly            []HourlyComparison             `json:"hourly"`
-	MinuteDiffs       *MinuteDiffSummary             `json:"minute_diffs,omitempty"`
-	GroundTruth       *GroundTruthReport             `json:"ground_truth,omitempty"`
-	BurstExclusion    *BurstExclusionReport          `json:"burst_exclusion,omitempty"`
-	RawAllPassed      bool                           `json:"raw_all_passed"`
-	RawFailureReasons []string                       `json:"raw_failure_reasons,omitempty"`
-	AllPassed         bool                           `json:"all_passed"`
-	FailureReasons    []string                       `json:"failure_reasons,omitempty"`
+	GeneratedAtUTC       string                         `json:"generated_at_utc"`
+	Timezone             string                         `json:"timezone"`
+	WindowStartLocal     string                         `json:"window_start_local"`
+	WindowEndLocal       string                         `json:"window_end_local"`
+	WindowStartUTC       string                         `json:"window_start_utc"`
+	WindowEndUTC         string                         `json:"window_end_utc"`
+	TableGranularity     string                         `json:"table_granularity"`
+	NekoBackendID        int64                          `json:"neko_backend_id"`
+	OhmInstanceID        string                         `json:"ohmynet_instance_id"`
+	NekoIntegrityOK      bool                           `json:"neko_integrity_ok"`
+	TopN                 int                            `json:"top_n"`
+	Totals               TotalsComparison               `json:"totals"`
+	Dimensions           map[string]DimensionComparison `json:"dimensions"`
+	CountryDetail        CountryAdjustment              `json:"country_detail"`
+	Hourly               []HourlyComparison             `json:"hourly"`
+	MinuteDiffs          *MinuteDiffSummary             `json:"minute_diffs,omitempty"`
+	GroundTruth          *GroundTruthReport             `json:"ground_truth,omitempty"`
+	BurstExclusion       *BurstExclusionReport          `json:"burst_exclusion,omitempty"`
+	FastFewConnExclusion *FastFewConnExclusionReport    `json:"fast_few_conn_exclusion,omitempty"`
+	VerdictSource        string                         `json:"verdict_source"`
+	RawAllPassed         bool                           `json:"raw_all_passed"`
+	RawFailureReasons    []string                       `json:"raw_failure_reasons,omitempty"`
+	AllPassed            bool                           `json:"all_passed"`
+	FailureReasons       []string                       `json:"failure_reasons,omitempty"`
 }
 
 func openReadOnlySQLite(ctx context.Context, path string) (*sql.DB, error) {
@@ -406,36 +409,67 @@ func RunCompare(ctx context.Context, opts CompareOptions) (*CompareReport, error
 		burstExclusion = be
 	}
 
+	// 7. qa.md Q9：高速少连接按事件排除（--exclude-fast-few-conn-events）
+	var fastFewConnExclusion *FastFewConnExclusionReport
+	if opts.ExcludeFastFewConnEvents {
+		qe, qeErr := evaluateFastFewConnExclusion(
+			ctx, nekoDB, ohmDB, backendID, instanceID,
+			opts.StartUTC, opts.EndUTC, opts.Location, opts.TopN,
+			useHourly,
+			totals, dims, countryAdj, rawFailures,
+			groundTruth,
+		)
+		if qeErr != nil {
+			return nil, fmt.Errorf("evaluate fast few-connection event exclusion: %w", qeErr)
+		}
+		fastFewConnExclusion = qe
+	}
+
+	// qa.md Q9 #4：适用顺序 原始 -> Q7 -> Q9，取第一个有效且达标的结果；均未达标时保留最后一个有效排障裁定，全部无效回退原始。
+	verdictSource := "raw"
 	finalAllPassed := rawAllPassed
 	finalFailures := rawFailures
-	if burstExclusion != nil && burstExclusion.Applied {
-		finalAllPassed = burstExclusion.AllPassed
-		finalFailures = burstExclusion.FailureReasons
+	if !rawAllPassed {
+		if burstExclusion != nil && burstExclusion.Applied && burstExclusion.AllPassed {
+			finalAllPassed = true
+			finalFailures = burstExclusion.FailureReasons
+			verdictSource = "q7_burst_minutes"
+		} else if fastFewConnExclusion != nil && fastFewConnExclusion.Applied {
+			finalAllPassed = fastFewConnExclusion.AllPassed
+			finalFailures = fastFewConnExclusion.FailureReasons
+			verdictSource = "q9_fast_few_conn_events"
+		} else if burstExclusion != nil && burstExclusion.Applied {
+			finalAllPassed = burstExclusion.AllPassed
+			finalFailures = burstExclusion.FailureReasons
+			verdictSource = "q7_burst_minutes"
+		}
 	}
 
 	return &CompareReport{
-		GeneratedAtUTC:    time.Now().UTC().Format(time.RFC3339),
-		Timezone:          opts.Location.String(),
-		WindowStartLocal:  opts.StartUTC.In(opts.Location).Format(time.RFC3339),
-		WindowEndLocal:    opts.EndUTC.In(opts.Location).Format(time.RFC3339),
-		WindowStartUTC:    opts.StartUTC.UTC().Format(time.RFC3339),
-		WindowEndUTC:      opts.EndUTC.UTC().Format(time.RFC3339),
-		TableGranularity:  granularity,
-		NekoBackendID:     backendID,
-		OhmInstanceID:     instanceID,
-		NekoIntegrityOK:   true,
-		TopN:              opts.TopN,
-		Totals:            totals,
-		Dimensions:        dims,
-		CountryDetail:     countryAdj,
-		Hourly:            hourly,
-		MinuteDiffs:       minuteDiffs,
-		GroundTruth:       groundTruth,
-		BurstExclusion:    burstExclusion,
-		RawAllPassed:      rawAllPassed,
-		RawFailureReasons: rawFailures,
-		AllPassed:         finalAllPassed,
-		FailureReasons:    finalFailures,
+		GeneratedAtUTC:       time.Now().UTC().Format(time.RFC3339),
+		Timezone:             opts.Location.String(),
+		WindowStartLocal:     opts.StartUTC.In(opts.Location).Format(time.RFC3339),
+		WindowEndLocal:       opts.EndUTC.In(opts.Location).Format(time.RFC3339),
+		WindowStartUTC:       opts.StartUTC.UTC().Format(time.RFC3339),
+		WindowEndUTC:         opts.EndUTC.UTC().Format(time.RFC3339),
+		TableGranularity:     granularity,
+		NekoBackendID:        backendID,
+		OhmInstanceID:        instanceID,
+		NekoIntegrityOK:      true,
+		TopN:                 opts.TopN,
+		Totals:               totals,
+		Dimensions:           dims,
+		CountryDetail:        countryAdj,
+		Hourly:               hourly,
+		MinuteDiffs:          minuteDiffs,
+		GroundTruth:          groundTruth,
+		BurstExclusion:       burstExclusion,
+		FastFewConnExclusion: fastFewConnExclusion,
+		VerdictSource:        verdictSource,
+		RawAllPassed:         rawAllPassed,
+		RawFailureReasons:    rawFailures,
+		AllPassed:            finalAllPassed,
+		FailureReasons:       finalFailures,
 	}, nil
 }
 
@@ -1042,7 +1076,24 @@ func maxInt64(a, b int64) int64 {
 func (r *CompareReport) FormatTextSummary() string {
 	var sb strings.Builder
 	verdict := passTag(r.AllPassed)
-	if r.BurstExclusion != nil {
+	if r.FastFewConnExclusion != nil {
+		var parts []string
+		parts = append(parts, fmt.Sprintf("source=%s", r.VerdictSource))
+		parts = append(parts, fmt.Sprintf("raw=%s", passTag(r.RawAllPassed)))
+		if r.BurstExclusion != nil {
+			if r.BurstExclusion.Applied {
+				parts = append(parts, fmt.Sprintf("q7=%s", passTag(r.BurstExclusion.AllPassed)))
+			} else {
+				parts = append(parts, "q7=INVALID")
+			}
+		}
+		if r.FastFewConnExclusion.Applied {
+			parts = append(parts, fmt.Sprintf("q9=%s", passTag(r.FastFewConnExclusion.AllPassed)))
+		} else {
+			parts = append(parts, "q9=INVALID")
+		}
+		fmt.Fprintf(&sb, "=== Traffic Comparison Report [%s] (%s) ===\n", verdict, strings.Join(parts, ", "))
+	} else if r.BurstExclusion != nil {
 		if r.BurstExclusion.Applied {
 			fmt.Fprintf(&sb, "=== Traffic Comparison Report [%s] (raw=%s, after_burst_exclusion=%s) ===\n",
 				verdict, passTag(r.RawAllPassed), passTag(r.BurstExclusion.AllPassed))
@@ -1056,8 +1107,8 @@ func (r *CompareReport) FormatTextSummary() string {
 	fmt.Fprintf(&sb, "Window (%s): %s -> %s (granularity=%s)\n", r.Timezone, r.WindowStartLocal, r.WindowEndLocal, r.TableGranularity)
 	fmt.Fprintf(&sb, "Sources: neko backend_id=%d (integrity=ok) vs ohmynet instance_id=%s\n\n", r.NekoBackendID, r.OhmInstanceID)
 
-	if r.BurstExclusion != nil {
-		fmt.Fprintf(&sb, "1. Totals (Raw / Before Burst Exclusion):\n")
+	if r.BurstExclusion != nil || r.FastFewConnExclusion != nil {
+		fmt.Fprintf(&sb, "1. Totals (Raw / Before Exclusion):\n")
 	} else {
 		fmt.Fprintf(&sb, "1. Totals:\n")
 	}
@@ -1105,9 +1156,10 @@ func (r *CompareReport) FormatTextSummary() string {
 
 	formatQ6TextSection(&sb, r)
 	formatBurstExclusionTextSection(&sb, r)
+	formatFastFewConnExclusionTextSection(&sb, r)
 
-	if r.BurstExclusion != nil && r.BurstExclusion.Applied && len(r.RawFailureReasons) > 0 {
-		fmt.Fprintf(&sb, "\nRaw Failures (before burst exclusion):\n")
+	if r.VerdictSource != "" && r.VerdictSource != "raw" && len(r.RawFailureReasons) > 0 {
+		fmt.Fprintf(&sb, "\nRaw Failures (before exclusion):\n")
 		for _, f := range r.RawFailureReasons {
 			fmt.Fprintf(&sb, "   - %s\n", f)
 		}

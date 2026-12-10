@@ -13,20 +13,21 @@ import (
 
 func main() {
 	var (
-		nekoPath            string
-		ohmPath             string
-		totalsJSONLPath     string
-		backendID           int64
-		instanceID          string
-		dateStr             string
-		startStr            string
-		endStr              string
-		tzName              string
-		topN                int
-		tableMode           string
-		excludeBurstMinutes bool
-		outJSON             string
-		outText             string
+		nekoPath                 string
+		ohmPath                  string
+		totalsJSONLPath          string
+		backendID                int64
+		instanceID               string
+		dateStr                  string
+		startStr                 string
+		endStr                   string
+		tzName                   string
+		topN                     int
+		tableMode                string
+		excludeBurstMinutes      bool
+		excludeFastFewConnEvents bool
+		outJSON                  string
+		outText                  string
 	)
 
 	flag.StringVar(&nekoPath, "neko", "", "path to a COPIED neko-master stats.db file (never the live file)")
@@ -41,6 +42,7 @@ func main() {
 	flag.IntVar(&topN, "top", 50, "Top N items per dimension")
 	flag.StringVar(&tableMode, "table", "auto", "fact table granularity: auto | minute | hourly")
 	flag.BoolVar(&excludeBurstMinutes, "exclude-burst-minutes", false, "exclude burst minutes where |ohmynet - neko| total bytes >= 5 MiB (<=10/24h, <=5% bytes) and re-evaluate totals & all dimensions (qa.md Q7)")
+	flag.BoolVar(&excludeFastFewConnEvents, "exclude-fast-few-conn-events", false, "exclude fast few-connection events (anchor 1<=conns<=5 & dn/conns>=10 MiB in either DB + contiguous 0/0-conn continuations, |Σohm_dn - Σneko_dn|>=5 MiB; <=10 events/24h, <=20% download) and re-evaluate totals & all dimensions (qa.md Q9)")
 	flag.StringVar(&outJSON, "out-json", "", "optional path to write JSON report")
 	flag.StringVar(&outText, "out-text", "", "optional path to write text summary")
 	flag.Parse()
@@ -70,17 +72,18 @@ func main() {
 	defer cancel()
 
 	report, err := RunCompare(ctx, CompareOptions{
-		NekoDBPath:          nekoPath,
-		OhmynetDBPath:       ohmPath,
-		TotalsJSONLPath:     totalsJSONLPath,
-		BackendID:           backendID,
-		InstanceID:          instanceID,
-		StartUTC:            startUTC,
-		EndUTC:              endUTC,
-		Location:            loc,
-		TopN:                topN,
-		TableMode:           tableMode,
-		ExcludeBurstMinutes: excludeBurstMinutes,
+		NekoDBPath:               nekoPath,
+		OhmynetDBPath:            ohmPath,
+		TotalsJSONLPath:          totalsJSONLPath,
+		BackendID:                backendID,
+		InstanceID:               instanceID,
+		StartUTC:                 startUTC,
+		EndUTC:                   endUTC,
+		Location:                 loc,
+		TopN:                     topN,
+		TableMode:                tableMode,
+		ExcludeBurstMinutes:      excludeBurstMinutes,
+		ExcludeFastFewConnEvents: excludeFastFewConnEvents,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
