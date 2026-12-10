@@ -73,7 +73,14 @@ function formatAPIError(
   if (err instanceof APIError && err.status === 409 && err.data) {
     const refs = err.data.referencing_records as RefRecordItem[] | undefined;
     if (Array.isArray(refs) && refs.length > 0) {
-      const list = refs.map((r) => `${r.name} (${r.type})`).join(", ");
+      const list = refs
+        .map((r) => {
+          const translatedType = t(`ddns.refTypes.${r.type}`, {
+            defaultValue: r.type,
+          });
+          return `${r.name} (${translatedType})`;
+        })
+        .join(", ");
       return t(inUseKey, { records: list });
     }
   }
@@ -1056,6 +1063,7 @@ export function DDNSPage() {
                                   variant="ghost"
                                   size="icon"
                                   className="text-rose-500 hover:text-rose-600"
+                                  aria-label={t("ddns.providers.deleteTitle")}
                                   onClick={() => setDeletingProv(p)}
                                 >
                                   <Trash2 className="w-4 h-4" />
@@ -1105,6 +1113,7 @@ export function DDNSPage() {
                             variant="outline"
                             size="sm"
                             className="text-rose-500"
+                            aria-label={t("ddns.providers.deleteTitle")}
                             onClick={() => setDeletingProv(p)}
                           >
                             <Trash2 className="w-3.5 h-3.5" />

@@ -176,4 +176,108 @@ describe("CertificatesPage", () => {
     expect(alertDialog.textContent).toContain("app.example.com");
     expect(alertDialog.textContent).toMatch(/路由|routes/i);
   });
+
+  it("shows effective-on-next-issue banner with Reissue Now button after editing key_type (R2)", async () => {
+    const user = userEvent.setup();
+
+    vi.spyOn(m3aApi, "listCertificates").mockResolvedValue({
+      export_enabled: true,
+      items: [
+        {
+          id: "cert-1",
+          domains: ["app.example.com"],
+          account: "acc-1",
+          account_ca: "custom",
+          dns_provider: "prov-1",
+          dns_provider_name: "fake-pebble",
+          dns_provider_type: "fake",
+          key_type: "ec256",
+          status: "valid",
+          not_after: "2027-03-01T00:00:00Z",
+          fail_count: 0,
+          daily_attempts: 1,
+          deploy_ingress: true,
+          created: "2026-12-10T00:00:00Z",
+          updated: "2026-12-10T00:00:00Z",
+        },
+      ],
+    });
+    vi.spyOn(m3aApi, "listACMEAccounts").mockResolvedValue({
+      export_enabled: true,
+      items: [
+        {
+          id: "acc-1",
+          ca: "custom",
+          directory_url: "https://127.0.0.1:14000/dir",
+          email: "ops@example.com",
+          key: "sec-acc",
+          registration_uri: "https://127.0.0.1:14000/acct/1",
+          has_ca_bundle: true,
+          created: "2026-12-10T00:00:00Z",
+          updated: "2026-12-10T00:00:00Z",
+        },
+      ],
+    });
+    vi.spyOn(api, "ddnsListProviders").mockResolvedValue({
+      items: [
+        {
+          id: "prov-1",
+          name: "fake-pebble",
+          type: "fake",
+          credential: "",
+          credential_name: "",
+          enabled: true,
+          created: "2026-12-10T00:00:00Z",
+          updated: "2026-12-10T00:00:00Z",
+        },
+      ],
+    });
+
+    vi.spyOn(m3aApi, "updateCertificate").mockResolvedValue({
+      id: "cert-1",
+      domains: ["app.example.com"],
+      account: "acc-1",
+      dns_provider: "prov-1",
+      key_type: "ec384",
+      status: "valid",
+      fail_count: 0,
+      daily_attempts: 1,
+      deploy_ingress: true,
+      effective_on_next_issue: true,
+      created: "2026-12-10T00:00:00Z",
+      updated: "2026-12-10T00:01:00Z",
+    });
+
+    const previewSpy = vi
+      .spyOn(m3aApi, "previewCertificateIssue")
+      .mockResolvedValue({
+        plan_id: "reissue-plan-1",
+        expires_at: "2026-12-10T18:00:00Z",
+        certificate_id: "cert-1",
+        domains: ["app.example.com"],
+        ca: "custom",
+        directory_url: "https://127.0.0.1:14000/dir",
+        dns_provider_id: "prov-1",
+        dns_provider_name: "fake-pebble",
+        dns_provider_type: "fake",
+        challenge_records: ["_acme-challenge.app.example.com"],
+        deploy_ingress: true,
+      });
+
+    renderCertificates();
+
+    const editBtn = await screen.findByRole("button", {
+      name: /编辑证书|Edit Certificate/,
+    });
+    await user.click(editBtn);
+    await user.click(screen.getByRole("button", { name: /^保存$|^Save$/ }));
+
+    const statusBanner = await screen.findByRole("status");
+    expect(statusBanner.textContent).toMatch(/下次签发时生效|next issuance/i);
+
+    await user.click(
+      screen.getByRole("button", { name: /立即重新签发|Reissue Now/ }),
+    );
+    await waitFor(() => expect(previewSpy).toHaveBeenCalledWith("cert-1"));
+  });
 });

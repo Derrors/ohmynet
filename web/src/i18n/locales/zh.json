@@ -799,8 +799,12 @@
       "updatedToast": "DNS 服务商已更新",
       "deletedToast": "DNS 服务商已删除",
       "deleteTitle": "确认删除 DNS 服务商",
-      "deleteDesc": "确定要删除服务商「{{name}}」吗？若仍有 DDNS 记录引用它，系统将阻止删除。",
-      "inUseError": "无法删除：仍被以下 DDNS 记录引用：{{records}}"
+      "deleteDesc": "确定要删除服务商「{{name}}」吗？若仍有 DDNS 记录或 ACME 证书引用它，系统将阻止删除。",
+      "inUseError": "无法删除：仍被以下资源引用：{{records}}"
+    },
+    "refTypes": {
+      "acme_certificate": "ACME 证书",
+      "acme_pending_txt": "ACME 待清理 TXT"
     }
   },
   "traffic": {
@@ -1143,6 +1147,11 @@
     "deleteInUseWarningBody": "以下路由依赖此证书：{{routes}}。删除后这些路由将因缺少可用证书而无法完成 TLS 握手。",
     "createdToast": "证书配置已创建",
     "updatedToast": "证书配置已更新",
+    "updatedEffectiveNextIssueToast": "证书配置已更新，将在下次签发时生效",
+    "effectiveOnNextIssueTitle": "配置已保存，将在下次签发时生效",
+    "effectiveOnNextIssueBody": "证书（{{domains}}）的域名、密钥算法或账户变更将在下次签发时生效；在重新签发前，已生效的旧证书将继续服务其原覆盖域名。",
+    "reissueNow": "立即重新签发",
+    "dismiss": "关闭",
     "deletedToast": "证书已删除",
     "deletedWithRoutesToast": "证书已删除；请注意受影响的入口路由：{{routes}}",
     "issuedToast": "证书签发成功并已生效",
@@ -1236,6 +1245,12 @@
       "rollback_reverts_unmanaged": "本次回滚将整份替换配置文件，并同时回退托管条目以外的 {{lines}} 行手工修改。",
       "rollback_db_out_of_sync": "回滚后配置文件将与数据库中的托管条目列表不同步；下次执行应用时会按当前数据库条目重新写入。",
       "rollback_store_selected_disabled": "目标快照未开启 profile.store-selected，回滚重载后策略组选择可能重置，ohmynet 将自动尝试恢复。",
+      "selector_query_failed": "重载后查询策略组状态失败，无法自动恢复策略组选择：{{error}}",
+      "selector_option_missing": "策略组「{{group}}」原选项「{{option}}」在重载后已不存在，未恢复。",
+      "selector_restore_failed": "恢复策略组「{{group}}」为「{{option}}」失败：{{error}}",
+      "verify_missing_direct_rules": "mihomo 重载后规则列表中缺少直连规则：{{missing}}（如采用容器部署，请检查是否错误使用了单文件挂载而非目录挂载）。",
+      "manual_rollback_read_failed": "无法读取配置文件，请使用加密快照 {{snapshot_id}} 手动恢复（{{error}}）。",
+      "manual_rollback_external_edit": "配置文件在写入后已被外部修改，拒绝自动覆盖，请使用加密快照 {{snapshot_id}} 手动恢复。",
       "drift": {
         "missing_in_file": "托管条目「{{rendered}}」在配置文件中缺失（可能已被手工删除或尚未应用）。",
         "modified_externally": "配置文件中的托管行已被外部修改：当前为「{{actual}}」，期望为「{{expected}}」。",
@@ -1244,7 +1259,13 @@
     },
     "acme": {
       "le_production_rate_limit": "正在使用 Let's Encrypt 正式环境（Production），请留意每周 50 张/注册域与每日 5 次重复证书速率限制；测试建议优先使用 Staging 或 Pebble。",
-      "export_root_not_set": "证书配置了导出目录「{{export_dir}}」，但服务端尚未设置环境变量 {{env_var}}，签发后不会写入导出文件。"
+      "export_root_not_set": "证书配置了导出目录「{{export_dir}}」，但服务端尚未设置环境变量 {{env_var}}，签发后不会写入导出文件。",
+      "ingress_reload_failed": "证书已入库，但通知入口热更新失败：{{error}}",
+      "export_failed": "证书已入库，但导出到目录「{{export_dir}}」失败：{{error}}"
+    },
+    "reconcile": {
+      "manual_irreversible_failed": "步骤执行失败且不支持自动回滚，可能残留部分变更，请人工核查。",
+      "manual_irreversible": "该步骤不支持自动回滚，请人工介入处理。"
     }
   }
 }

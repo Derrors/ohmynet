@@ -2,7 +2,8 @@ import { describe, expect, it, vi, afterEach } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "@/i18n";
-import { api } from "@/lib/api";
+import { toast } from "sonner";
+import { api, APIError } from "@/lib/api";
 import { AuthProvider } from "@/lib/auth";
 import { DDNSPage } from "./ddns-page";
 
@@ -166,5 +167,72 @@ describe("DDNSPage", () => {
     await waitFor(() => {
       expect(applySpy).toHaveBeenCalledWith("ddns-plan-123");
     });
+  });
+
+  it("translates ACME certificate reference type when DNS provider deletion returns 409 (S2-5)", async () => {
+    window.localStorage.setItem("ohmynet-auth-token", "test-tok");
+    vi.spyOn(api, "authStatus").mockResolvedValue({ initialized: true });
+    vi.spyOn(api, "me").mockResolvedValue({
+      id: "u1",
+      email: "admin@example.com",
+      name: "Admin",
+      role: "admin",
+    });
+    vi.spyOn(api, "ddnsMeta").mockResolvedValue({
+      fake_provider_enabled: false,
+      provider_types: ["cloudflare", "aliyun"],
+      ip_source_kinds: ["interface"],
+    });
+    vi.spyOn(api, "ddnsListProviders").mockResolvedValue({
+      items: [
+        {
+          id: "p1",
+          name: "cf-main",
+          type: "cloudflare",
+          credential: "sec1",
+          credential_name: "cf-token",
+          enabled: true,
+          created: "2026-12-09T10:00:00Z",
+          updated: "2026-12-09T10:00:00Z",
+        },
+      ],
+    });
+    vi.spyOn(api, "ddnsListIPSources").mockResolvedValue({ items: [] });
+    vi.spyOn(api, "ddnsListRecords").mockResolvedValue({ items: [] });
+    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+
+    vi.spyOn(api, "ddnsDeleteProvider").mockRejectedValue(
+      new APIError("cannot delete", 409, undefined, {
+        referencing_records: [
+          {
+            id: "cert-1",
+            zone: "",
+            name: "app.example.com",
+            type: "acme_certificate",
+          },
+        ],
+      }),
+    );
+    const toastErrSpy = vi.spyOn(toast, "error").mockImplementation(() => "");
+
+    await i18n.changeLanguage("zh");
+    renderDDNS();
+
+    fireEvent.click(await screen.findByRole("button", { name: /DNS 服务商/ }));
+    await waitFor(() => {
+      expect(screen.getAllByText("cf-main").length).toBeGreaterThan(0);
+    });
+
+    const delBtns = screen.getAllByRole("button", { name: /删除/ });
+    fireEvent.click(delBtns[0]);
+    const confirmBtn = await screen.findByRole("button", { name: /确认删除|删除/ });
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => expect(toastErrSpy).toHaveBeenCalled());
+    const msg = String(toastErrSpy.mock.calls[0][0]);
+    expect(msg).toContain("ACME 证书");
+    expect(msg).toContain("app.example.com");
+    expect(msg).not.toContain("acme_certificate");
+    expect(msg).not.toContain("DDNS 记录");
   });
 });

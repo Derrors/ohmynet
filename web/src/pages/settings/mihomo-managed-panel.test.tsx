@@ -3,6 +3,7 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "@/i18n";
+import { APIError } from "@/lib/api";
 import { m3aApi } from "@/lib/m3a-api";
 import type { MihomoInstanceDTO } from "@/lib/traffic-types";
 import { MihomoManagedPanel } from "./mihomo-managed-panel";
@@ -290,5 +291,123 @@ describe("MihomoManagedPanel", () => {
       name: /预览变更|Preview Changes/,
     });
     expect(previewBtn).toBeDisabled();
+  });
+
+  it("translates apply step warning_codes and verify/manual-action error_codes in English UI (R3)", async () => {
+    const user = userEvent.setup();
+    await i18n.changeLanguage("en");
+
+    vi.spyOn(m3aApi, "listManagedEntries").mockResolvedValue({ items: [] });
+    vi.spyOn(m3aApi, "observeManagedDrift").mockResolvedValue({
+      instance_id: "inst-1",
+      instance_name: "test-mihomo",
+      config_path: "/tmp/mihomo/config.yaml",
+      manage_config: true,
+      file_sha256: "aaaa1111bbbb2222",
+      file_entries: [],
+      drifts: [],
+      in_sync: true,
+    });
+    vi.spyOn(m3aApi, "listManagedSnapshots").mockResolvedValue({ items: [] });
+    vi.spyOn(m3aApi, "previewManagedApply").mockResolvedValue({
+      plan_id: "plan-r3-1",
+      instance_id: "inst-1",
+      instance_name: "test-mihomo",
+      target: "mihomo:test-mihomo:config",
+      mode: "apply",
+      before_sha256: "aaaa1111bbbb2222",
+      after_sha256: "cccc3333dddd4444",
+      noop: false,
+      changes: [
+        {
+          section: "rules",
+          kind: "rule_direct",
+          action: "add",
+          value: "r3.example.com",
+          rendered: "DOMAIN,r3.example.com,DIRECT",
+        },
+      ],
+      warnings: [{ code: "mihomo.reload_tun_interrupt" }],
+    });
+
+    const applySpy = vi
+      .spyOn(m3aApi, "applyManagedPlan")
+      .mockResolvedValueOnce({
+        plan_id: "plan-r3-1",
+        success: true,
+        steps: [
+          {
+            status: "applied",
+            warning_codes: [
+              {
+                code: "mihomo.selector_option_missing",
+                params: { group: "ProxyGroup", option: "OldNode" },
+              },
+              {
+                code: "mihomo.selector_restore_failed",
+                params: {
+                  group: "ProxyGroup",
+                  option: "NodeB",
+                  error: "502 bad gateway",
+                },
+              },
+            ],
+          },
+        ],
+      })
+      .mockRejectedValueOnce(
+        new APIError("verify failed", 502, undefined, {
+          error_code: "mihomo.verify_missing_direct_rules",
+          error_params: { missing: "r3.example.com" },
+          result: {
+            plan_id: "plan-r3-1",
+            success: false,
+            steps: [
+              {
+                status: "revert_failed",
+                error_code: "mihomo.verify_missing_direct_rules",
+                error_params: { missing: "r3.example.com" },
+              },
+            ],
+            manual_actions: [
+              {
+                reason: "fallback",
+                code: "mihomo.manual_rollback_external_edit",
+                params: { snapshot_id: "snap-xyz" },
+              },
+            ],
+          },
+        }),
+      );
+
+    renderPanel();
+
+    // 1. Apply succeeds with structured step warning_codes -> translated English, zero Chinese
+    await user.click(
+      await screen.findByRole("button", { name: /Preview Changes/ }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: /Confirm Apply & Reload/ }),
+    );
+    await waitFor(() => expect(applySpy).toHaveBeenCalledTimes(1));
+
+    expect(
+      await screen.findByText(/Previous option "OldNode" in proxy group "ProxyGroup" no longer exists/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Failed to restore proxy group "ProxyGroup" to "NodeB": 502 bad gateway/i),
+    ).toBeInTheDocument();
+
+    // 2. Apply fails with error_code + manual_actions -> translated English error + manual rollback guidance
+    await user.click(screen.getByRole("button", { name: /Preview Changes/ }));
+    await user.click(
+      await screen.findByRole("button", { name: /Confirm Apply & Reload/ }),
+    );
+    await waitFor(() => expect(applySpy).toHaveBeenCalledTimes(2));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/Direct rules missing from mihomo after reload: r3\.example\.com/i);
+    expect(alert.textContent).toMatch(/Restore manually from encrypted snapshot snap-xyz/i);
+    expect(alert.textContent).not.toMatch(/[一-鿿]/);
   });
 });

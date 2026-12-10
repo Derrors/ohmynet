@@ -20,11 +20,13 @@ import { APIError } from "@/lib/api";
 import {
   formatM3aDrift,
   formatM3aWarning,
+  formatReconcileError,
   m3aApi,
   type ManagedEntryDTO,
   type ManagedEntryInput,
   type ManagedEntryKind,
   type ManagedPlanPreview,
+  type WarningItem,
 } from "@/lib/m3a-api";
 import type { MihomoInstanceDTO } from "@/lib/traffic-types";
 import { formatTimestamp } from "@/lib/utils";
@@ -119,9 +121,13 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
 
   const [preview, setPreview] = React.useState<ManagedPlanPreview | null>(null);
   const [previewError, setPreviewError] = React.useState("");
-  const [lastApplyWarnings, setLastApplyWarnings] = React.useState<string[]>(
-    [],
-  );
+  const [lastApplyWarnings, setLastApplyWarnings] = React.useState<
+    Array<WarningItem | string>
+  >([]);
+  const [lastApplyError, setLastApplyError] = React.useState<{
+    summary: string;
+    manualActions: string[];
+  } | null>(null);
 
   const invalidateAll = () => {
     void queryClient.invalidateQueries({
@@ -224,9 +230,11 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
     mutationFn: (planId: string) =>
       m3aApi.applyManagedPlan(instance.id, planId),
     onSuccess: (res) => {
-      const stepWarnings = (res.steps ?? []).flatMap((s) => s.warnings ?? []);
-      const allWarnings = [...(res.warnings ?? []), ...stepWarnings];
-      setLastApplyWarnings(allWarnings);
+      const stepWarnings: Array<WarningItem | string> = (res.steps ?? []).flatMap(
+        (s) => [...(s.warning_codes ?? []), ...(s.warnings ?? [])],
+      );
+      setLastApplyWarnings(stepWarnings);
+      setLastApplyError(null);
       setPreview(null);
       invalidateAll();
       toast.success(
@@ -236,7 +244,10 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
       );
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      const parsed = formatReconcileError(t, err);
+      setLastApplyError(parsed);
+      setPreview(null);
+      toast.error(parsed.summary);
     },
   });
 
@@ -344,6 +355,23 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
         </div>
       )}
 
+      {/* Post-apply error & manual actions */}
+      {lastApplyError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive space-y-1"
+        >
+          <div className="font-medium">{lastApplyError.summary}</div>
+          {lastApplyError.manualActions.length > 0 && (
+            <ul className="list-disc pl-4 space-y-0.5">
+              {lastApplyError.manualActions.map((msg, idx) => (
+                <li key={idx}>{msg}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       {/* Post-apply warnings */}
       {lastApplyWarnings.length > 0 && (
         <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300 space-y-1">
@@ -352,7 +380,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
           </div>
           <ul className="list-disc pl-4 space-y-0.5">
             {lastApplyWarnings.map((w, idx) => (
-              <li key={idx}>{w}</li>
+              <li key={idx}>{formatM3aWarning(t, w)}</li>
             ))}
           </ul>
         </div>

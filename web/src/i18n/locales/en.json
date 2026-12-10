@@ -799,8 +799,12 @@
       "updatedToast": "DNS provider updated",
       "deletedToast": "DNS provider deleted",
       "deleteTitle": "Delete DNS Provider",
-      "deleteDesc": "Delete provider \"{{name}}\"? Deletion is blocked if any DDNS record references it.",
-      "inUseError": "Cannot delete: referenced by records {{records}}"
+      "deleteDesc": "Delete provider \"{{name}}\"? Deletion is blocked if any DDNS record or ACME certificate references it.",
+      "inUseError": "Cannot delete: still referenced by {{records}}"
+    },
+    "refTypes": {
+      "acme_certificate": "ACME Certificate",
+      "acme_pending_txt": "ACME Pending TXT"
     }
   },
   "traffic": {
@@ -1143,6 +1147,11 @@
     "deleteInUseWarningBody": "Affected ingress routes: {{routes}}. Deleting this certificate will cause TLS handshakes for those hostnames to fail.",
     "createdToast": "Certificate configuration created",
     "updatedToast": "Certificate configuration updated",
+    "updatedEffectiveNextIssueToast": "Certificate updated; changes will take effect on the next issuance",
+    "effectiveOnNextIssueTitle": "Changes Saved — Effective on Next Issuance",
+    "effectiveOnNextIssueBody": "Updated domains, key type, or ACME account for ({{domains}}) will take effect on the next issuance. The existing valid certificate continues serving its covered domains until reissued.",
+    "reissueNow": "Reissue Now",
+    "dismiss": "Dismiss",
     "deletedToast": "Certificate deleted",
     "deletedWithRoutesToast": "Certificate deleted; affected ingress routes: {{routes}}",
     "issuedToast": "Certificate issued and activated",
@@ -1236,6 +1245,12 @@
       "rollback_reverts_unmanaged": "This rollback replaces the entire file and will also revert {{lines}} manually edited line(s) outside managed entries.",
       "rollback_db_out_of_sync": "After rollback, the file will be out of sync with the managed entries stored in the database; the next Apply will rewrite them from the database.",
       "rollback_store_selected_disabled": "profile.store-selected is not enabled in the target snapshot; proxy group selections may reset after rollback and ohmynet will attempt to restore them.",
+      "selector_query_failed": "Failed to query proxy groups after reload; could not restore selector choices: {{error}}",
+      "selector_option_missing": "Previous option \"{{option}}\" in proxy group \"{{group}}\" no longer exists after reload; left unchanged.",
+      "selector_restore_failed": "Failed to restore proxy group \"{{group}}\" to \"{{option}}\": {{error}}",
+      "verify_missing_direct_rules": "Direct rules missing from mihomo after reload: {{missing}} (for Docker deployments, ensure the config directory—not a single file—is bind-mounted).",
+      "manual_rollback_read_failed": "Could not read config file for automatic rollback; restore manually from encrypted snapshot {{snapshot_id}} ({{error}}).",
+      "manual_rollback_external_edit": "Config file was modified externally after write; refusing automatic overwrite. Restore manually from encrypted snapshot {{snapshot_id}}.",
       "drift": {
         "missing_in_file": "Managed entry \"{{rendered}}\" is missing from config.yaml (manually removed or not yet applied).",
         "modified_externally": "Managed line in config.yaml was modified externally: found \"{{actual}}\", expected \"{{expected}}\".",
@@ -1244,7 +1259,13 @@
     },
     "acme": {
       "le_production_rate_limit": "Using Let's Encrypt Production CA; mind rate limits (50 certs/registered domain/week, 5 duplicate certs/week). Use Staging or Pebble for testing.",
-      "export_root_not_set": "Certificate specifies export directory \"{{export_dir}}\", but {{env_var}} is not configured on the server; files will not be exported."
+      "export_root_not_set": "Certificate specifies export directory \"{{export_dir}}\", but {{env_var}} is not configured on the server; files will not be exported.",
+      "ingress_reload_failed": "Certificate was stored, but hot-reloading ingress failed: {{error}}",
+      "export_failed": "Certificate was stored, but exporting files to \"{{export_dir}}\" failed: {{error}}"
+    },
+    "reconcile": {
+      "manual_irreversible_failed": "Step failed during apply and cannot be rolled back automatically; inspect for partial changes.",
+      "manual_irreversible": "This step is not reversible; manual intervention is required."
     }
   }
 }

@@ -163,6 +163,10 @@ export function CertificatesPage() {
   );
   const [previewingId, setPreviewingId] = React.useState<string | null>(null);
   const [renewingId, setRenewingId] = React.useState<string | null>(null);
+  const [reissueNoticeCert, setReissueNoticeCert] = React.useState<{
+    id: string;
+    domains: string[];
+  } | null>(null);
   const [deleting, setDeleting] = React.useState<CertificateDTO | null>(null);
 
   const exportEnabled = Boolean(certsQuery.data?.export_enabled);
@@ -210,9 +214,15 @@ export function CertificatesPage() {
   const updateMutation = useMutation({
     mutationFn: ({ id, body }: { id: string; body: CertificateInput }) =>
       m3aApi.updateCertificate(id, body),
-    onSuccess: () => {
+    onSuccess: (updated) => {
       void queryClient.invalidateQueries({ queryKey: ["acme", "certificates"] });
-      toast.success(t("certificates.updatedToast"));
+      void queryClient.invalidateQueries({ queryKey: ["ingress"] });
+      if (updated.effective_on_next_issue) {
+        setReissueNoticeCert({ id: updated.id, domains: updated.domains });
+        toast.info(t("certificates.updatedEffectiveNextIssueToast"));
+      } else {
+        toast.success(t("certificates.updatedToast"));
+      }
       setDialogOpen(false);
     },
     onError: (err) => {
@@ -355,6 +365,53 @@ export function CertificatesPage() {
           )}
         </div>
       </div>
+
+      {reissueNoticeCert && isAdmin && (
+        <div
+          role="status"
+          className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <div className="space-y-0.5">
+            <div className="font-semibold">
+              {t("certificates.effectiveOnNextIssueTitle")}
+            </div>
+            <div>
+              {t("certificates.effectiveOnNextIssueBody", {
+                domains: reissueNoticeCert.domains.join(", "),
+              })}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <Button
+              type="button"
+              size="sm"
+              className="h-7 text-xs gap-1"
+              disabled={previewingId === reissueNoticeCert.id}
+              onClick={() => {
+                const targetId = reissueNoticeCert.id;
+                setReissueNoticeCert(null);
+                void handlePreview(targetId);
+              }}
+            >
+              {previewingId === reissueNoticeCert.id ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <Eye className="w-3 h-3" />
+              )}
+              {t("certificates.reissueNow")}
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 text-xs"
+              onClick={() => setReissueNoticeCert(null)}
+            >
+              {t("certificates.dismiss")}
+            </Button>
+          </div>
+        </div>
+      )}
 
       <Card>
         <CardHeader>
