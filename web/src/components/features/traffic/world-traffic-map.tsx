@@ -245,20 +245,64 @@ export function WorldTrafficMap({ data }: WorldTrafficMapProps) {
           )}
         </div>
 
-        {/* Color scale legend */}
-        <div className="flex items-center justify-end gap-2 text-xs text-muted-foreground">
-          <span>{t("traffic.map.traffic")}</span>
-          <span>{t("traffic.map.low")}</span>
-          <div className="flex items-center gap-0.5">
-            {mapTheme.scale.map((hex) => (
-              <span
-                key={hex}
-                className="w-4 h-2.5 rounded-[2px]"
-                style={{ backgroundColor: hex }}
-              />
-            ))}
+        {/* Color scale legend & Top 5 countries inline summary (matching neko-master) */}
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
+          <div className="flex items-center gap-2">
+            <span>{t("traffic.map.traffic")}</span>
+            <span>{t("traffic.map.low")}</span>
+            <div className="flex items-center gap-0.5">
+              {mapTheme.scale.map((hex) => (
+                <span
+                  key={hex}
+                  className="w-4 h-2.5 rounded-[2px]"
+                  style={{ backgroundColor: hex }}
+                />
+              ))}
+            </div>
+            <span>{t("traffic.map.high")}</span>
           </div>
-          <span>{t("traffic.map.high")}</span>
+
+          {data.length > 0 && (
+            <div className="flex flex-wrap items-center gap-3">
+              {[...data]
+                .filter(
+                  (c) =>
+                    c.country !== "UNKNOWN" &&
+                    c.country !== "LOCAL" &&
+                    c.country !== "PRIVATE" &&
+                    c.country !== "RESERVED",
+                )
+                .sort(
+                  (a, b) =>
+                    b.totalDownload +
+                    b.totalUpload -
+                    (a.totalDownload + a.totalUpload),
+                )
+                .slice(0, 5)
+                .map((c, idx) => (
+                  <span
+                    key={c.country}
+                    className="inline-flex items-center gap-1 tabular-nums"
+                  >
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{
+                        backgroundColor:
+                          mapTheme.scale[
+                            Math.max(0, mapTheme.scale.length - 1 - Math.min(idx, mapTheme.scale.length - 1))
+                          ],
+                      }}
+                    />
+                    <span className="text-foreground/90">
+                      {countryName(c.country) || c.countryName}
+                    </span>
+                    <span className="font-medium text-foreground">
+                      {formatBytes(c.totalDownload + c.totalUpload)}
+                    </span>
+                  </span>
+                ))}
+            </div>
+          )}
         </div>
       </CardContent>
     </Card>

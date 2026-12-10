@@ -23,8 +23,6 @@ export default function TrafficCountriesPage() {
     <div className="space-y-6">
       <WorldTrafficMap data={countryData} />
 
-      <CountryTrafficChart data={countryData} />
-
       <Card className="border-border/50">
         <CardHeader className="pb-3">
           <div className="flex items-center justify-between gap-3">
@@ -69,6 +67,8 @@ export default function TrafficCountriesPage() {
           <CountryTrafficList data={countryData} sortBy={sortBy} />
         </CardContent>
       </Card>
+
+      <CountryTrafficChart data={countryData} />
     </div>
   );
 }

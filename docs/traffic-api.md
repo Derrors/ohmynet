@@ -1,6 +1,6 @@
-# 流量统计 API 与 WebSocket 协议参考（M2a）
+# 流量统计 API、WebSocket 协议与前端偏差参考（M2a / M2b）
 
-本文档定义 ohmynet 流量后端（`/api/traffic/*` 与 `/api/mihomo/*`）的全部 HTTP 接口、WebSocket 协议、参数校验、响应结构以及与基准版本 `foru17/neko-master@a45e01de4f78` 的全部差异。后续 M2b 移植前端流量页面时以本文档为准。
+本文档定义 ohmynet 流量后端（`/api/traffic/*`、`/api/mihomo/*`）、设备清单接口（`/api/devices`）、WebSocket 协议、参数校验、响应结构以及与基准版本 `foru17/neko-master@a45e01de4f78` 的全部后端与前端 UI 差异。
 
 ---
 
@@ -307,6 +307,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
   "geoip_custom_city_url": "",
   "geoip_custom_asn_url": "",
   "geoip_custom_country_url": "",
+  "favicon_provider": "off",
   "geoip_status": {
     "configured_mode": "local_first",
     "effective_mode": "local",
@@ -332,3 +333,68 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 ### `GET /api/traffic/status`
 
 返回各受管 mihomo 实例的连接状态、跟踪连接数、待刷盘缓冲大小、Hub 快照覆盖丢弃计数（`dropped_snapshots`）、重连次数、错误码与详情（`last_error_code` / `last_error`，如密钥类型不符返回 `secret_scope_mismatch`）、计数器回退/基线/容量驱逐计数（`counter_resets`/`baselined_connections`/`capacity_evictions`）、刷盘指标（总次数、失败次数、最近/P95/最大刷盘耗时、超 5s 慢刷盘计数、以及提交锁等待的最近/P95/最大耗时 `last_lock_wait_ms`/`p95_lock_wait_ms`/`max_lock_wait_ms`）、GeoIP 状态及活跃 WS 客户端数。
+
+---
+
+## 7. M2b 新增接口（Gateway 只读代理、Favicon 后端代理、设备清单）
+
+### 7.1 mihomo Gateway 只读代理（`RequireUser`）
+
+用于支撑代理页节点/分组信息展示与规则页活跃策略链高亮，仅允许 `GET` 方法（沿用只读白名单，严禁发写请求），并在服务端按 `(instanceID, endpoint)` 缓存 **10 秒**（实例或关联密钥更新/删除时立即失效），仅透传前端所需字段，剥离 `secret`、`config_path`、上游 URL 与本地文件路径等敏感信息：
+
+| 路径 | 权限 | 说明 |
+|---|---|---|
+| `GET /api/mihomo/instances/{id}/gateway/proxies` | `RequireUser` | 返回 `{ "proxies": { [name]: { name, type, alive, now?, all?, history?: [{ time, delay }] } } }` |
+| `GET /api/mihomo/instances/{id}/gateway/rules` | `RequireUser` | 返回 `{ "rules": [{ type, payload, proxy, size? }] }` |
+| `GET /api/mihomo/instances/{id}/gateway/providers/proxies` | `RequireUser` | 返回 `{ "providers": { [name]: { name, type, vehicleType, proxies: [...] } } }` |
+
+### 7.2 网站图标（Favicon）后端代理（`RequireUser`）
+
+| 路径 | 权限 | 说明 |
+|---|---|---|
+| `GET /api/traffic/favicon/config` | `RequireUser` | 零出网轻量配置视图，返回 `{ "enabled": boolean, "provider": "off" \| "faviconim" \| "google" }`（供 `viewer` 与 `admin` 读取当前开关状态，不暴露 admin 流量设置） |
+| `GET /api/traffic/favicon?domain=<host>` | `RequireUser` | 后端代理拉取域名图标，返回二进制 `image/*` 响应与 `Cache-Control: private, max-age=86400` |
+
+安全与隐私约束：
+- **默认关闭**（`favicon_provider: "off"`）：关闭时 `GET /api/traffic/favicon` 直接返回 `403 Forbidden`，零出网；前端不发起图标请求，统一渲染首字母占位头像。
+- 管理员在 `/settings/traffic` 开启前必须经过二次确认弹窗明确告知「开启后，访问过的域名会发送给 `<服务商>`」。
+- 开启后仅由后端通过 `netx` 出网请求所选服务商（`https://favicon.im/<domain>` 或 `https://www.google.com/s2/favicons?domain=<domain>&sz=64`），**绝不直接访问目标域名**（无 SSRF），拒绝 IP 字面量与 `.local`/`.lan`/`.internal`/`.arpa`/`localhost` 等内网后缀。
+- 强制关闭 HTTP 重定向（`DisableRedirect: true`）、响应体上限 **64 KiB**、仅接受 `image/*`（含内容嗅探拒绝 HTML/脚本）、本地磁盘缓存于 `<dir>/favicons/`（TTL 7 天，容量上限 50 MiB LRU 清理）、单域名失败冷却 10 分钟、全局上游抓取限流 60 次/分钟。
+- 前端使用 `Authorization: Bearer <JWT>` 调用 `GET /api/traffic/favicon?domain=...`（票据与 JWT 绝不放进 URL）并转为 `data:` URI 渲染（满足严格 CSP `img-src 'self' data:`），附带内存缓存与同域名并发去重。
+
+### 7.3 设备清单（`/api/devices`）
+
+由独立模块 `internal/device` 管理 PocketBase `devices` 集合（迁移 `1700000005_m2b_devices.go`），`traffic` 模块不读 `devices` 表，由前端拉取 `/api/devices` 后在本地按 RFC 5952 / `netip` 规范化规则（IPv4、IPv6 压缩/展开与 `::ffff:` 映射等价）与来源 IP 合并展示设备名：
+
+| 路径 | 权限 | 说明 |
+|---|---|---|
+| `GET /api/devices` | `RequireUser` | 列出全部受管设备，返回 `{ "items": DeviceDTO[], "allowed_kinds": ["ont","router","switch","host","client"] }` |
+| `GET /api/devices/{id}` | `RequireUser` | 获取单台设备详情 |
+| `POST /api/devices` | admin | 新建设备（`name` 必填，`kind` 默认 `client`，`mac` 可选规范化小写冒号格式且非空唯一，`ips` 按 `netip` 规范化且跨设备唯一，冲突返回 `409 Conflict`），写入 `device.create` 审计日志 |
+| `PATCH /api/devices/{id}` / `PUT /api/devices/{id}` | admin | 更新设备，写入 `device.update` 审计日志 |
+| `DELETE /api/devices/{id}` | admin | 删除设备，写入 `device.delete` 审计日志 |
+
+> **关于 IPv6 隐私地址的说明**：终端设备的 IPv6 临时隐私地址会定期轮换，M2b 阶段需在 `/devices` 或 `/traffic/devices` 手动维护设备的 IP 列表；M5 阶段将通过局域网 ARP/NDP 邻居表按 MAC 自动发现与关联设备。
+
+---
+
+## 8. 前端 UI 与 neko-master 的全部有意偏差表（M2b）
+
+ohmynet 流量前端基于 `foru17/neko-master@a45e01de4f78`（MIT）的视觉设计与交互移植，以下列出全部有意偏差及理由：
+
+| 项目 | neko-master | ohmynet | 理由 |
+|---|---|---|---|
+| **网站图标（Favicon）** | 默认 `faviconim`，浏览器直接请求第三方 `favicon.im/<domain>` | 默认关闭（首字母占位）；管理员确认隐私提示后方可开启，且改为后端代理 + 磁盘/内存缓存 | 防止浏览器默认将全部访问过的域名泄露给第三方；满足运行时第三方请求为 0 |
+| **字体与静态资源** | Next.js `next/font/google` + 本地 topojson / country-flag-icons | `@fontsource-variable/geist` 与 `geist-mono`、`/topojson/countries-110m.json`、`country-flag-icons` 全部本地打包 | 零外网静态依赖，离线局域网环境完全可用 |
+| **内容安全策略（CSP）** | 未下发严格 HTML CSP | Go 静态服务对全部 HTML 响应下发严格 CSP（`default-src 'self'; img-src 'self' data:; connect-src 'self' ws://<host> wss://<host>; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`，不含 `unsafe-eval`） | 纵深防御 XSS 与意外第三方外发 |
+| **健康页（`health`）** | 独立健康页依赖 `backend_health_logs` | 不移植健康页；mihomo 实例连接状态、重连次数、丢帧数与脱敏错误整合至 `/settings/mihomo`，采集器与写库状态整合至 `/settings/traffic` | 按 design §5.10 不移植 `backend_health_logs`；运维状态集中在管理员设置页 |
+| **网络页（`network`）** | 占位 coming soon 页面 | 不移植 | 避免无实际功能的占位标签 |
+| **PWA / Service Worker** | 启用 `@ducanh2912/next-pwa` 与 `sw.js` | 不移植 | 按 design §6，避免离线缓存干扰控制面版本更新与安全策略 |
+| **版本检查与 About 外链** | 启动后请求 GitHub API / `raw.githubusercontent.com` 检查新版本 | 不移植 | 满足运行时零第三方请求（实测隔离对照中拦截了 neko 8 次 GitHub 请求与 51 次 `favicon.im` 请求） |
+| **语言支持** | 中文 / 英文 / 俄文 | 中文 / 英文（798 个 key 严格对齐） | 按 M2b 规格不做俄文 |
+| **信息架构与路由** | 顶层单栏平铺流量各标签 + `[locale]` 路由前缀 | 侧边栏一级菜单按 design §6 划分（「概览 / 流量（含 6 子页）/ 可达性 / 代理 / 设备 / 诊断 / 设置」），语言存为前端设置项 | 承载家庭网络统一控制面的多模块导航 |
+| **设备名增强** | 设备页与详情仅显示原始 `sourceIP` | 新增 `/devices` 受管设备清单（viewer 只读、admin 增删改）；`/traffic/devices` 及详情表按规范化 IPv4/IPv6 前端合并显示设备名，支持按设备名/IP 搜索，管理员可在设备行直接「命名此设备」 | ohmynet 核心增强，让家庭网络成员可读设备而非记忆 IP |
+| **登录、后端与设置页** | neko 内置登录/Showcase/后端配置对话框/Agent 安装 | 由 ohmynet Core 登录与 RBAC 取代；设置页新增仅 admin 可见的 `/settings/mihomo`（含删除流量二次确认、密钥仅引用不回显）与 `/settings/traffic`（含在线 GeoIP 醒目隐私提示、MMDB 下载与 Favicon 代理），viewer 隐藏入口且直访显示 403 | 统一安全边界与凭据管理 |
+| **离线/停用实例的 Gateway 查询** | 仍发 `/api/gateway/*` 请求导致 502 | 实例 `enabled=false` 时自动跳过实时 `/gateway/*` 查询，无报错离线浏览历史数据 | 提升历史数据浏览体验，消除控制台 502 噪声 |
+| **前端构建与拆包** | Next.js App Router | Vite + React 19 + 全路由 `React.lazy` + `manualChunks`（`recharts`、`@xyflow/react`、`world-map`、`country-flags` 独立拆包并配自动体积守卫 `check-bundle-size.mjs`） | 静态产物直接嵌入 Go 单二进制，首屏 JS ≤ 250KB gzip |
+

@@ -51,6 +51,7 @@ import type {
 interface InteractiveRuleStatsProps {
   data?: RuleStats[];
   activeInstanceId?: string;
+  gatewayEnabled?: boolean;
   timeRange?: TimeRange;
   backendStatus?: "healthy" | "unhealthy" | "unknown";
   autoRefresh?: boolean;
@@ -101,6 +102,7 @@ function renderBarLabel(props: {
 export function InteractiveRuleStats({
   data,
   activeInstanceId,
+  gatewayEnabled = true,
   timeRange,
   backendStatus,
   autoRefresh = true,
@@ -122,7 +124,7 @@ export function InteractiveRuleStats({
   const gatewayRulesQuery = useQuery({
     queryKey: ["gateway", "rules", activeInstanceId ?? null],
     queryFn: () => trafficApi.getGatewayRules(activeInstanceId!),
-    enabled: !!activeInstanceId,
+    enabled: !!activeInstanceId && gatewayEnabled,
     staleTime: 60_000,
     retry: false,
   });
@@ -350,14 +352,6 @@ export function InteractiveRuleStats({
 
   return (
     <div className="space-y-6">
-      {/* Interactive Rule Chain Flow Graph (@xyflow/react) */}
-      <UnifiedRuleChainFlow
-        selectedRule={selectedRule}
-        activeInstanceId={activeInstanceId}
-        timeRange={timeRange}
-        autoRefresh={autoRefresh}
-      />
-
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-12 gap-6">
         {/* Left: Rule Traffic Donut */}
         <Card className="md:col-span-1 xl:col-span-3 border-border/50">
@@ -580,6 +574,15 @@ export function InteractiveRuleStats({
           </CardContent>
         </Card>
       </div>
+
+      {/* Interactive Rule Chain Flow Graph (@xyflow/react, matching neko-master placement) */}
+      <UnifiedRuleChainFlow
+        selectedRule={selectedRule}
+        activeInstanceId={activeInstanceId}
+        gatewayEnabled={gatewayEnabled}
+        timeRange={timeRange}
+        autoRefresh={autoRefresh}
+      />
 
       {/* Bottom drill-down tabs */}
       {selectedRule && selectedRuleItem?.hasTraffic && (

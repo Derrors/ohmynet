@@ -311,6 +311,8 @@ ingress / frpc（进程内）──► 入站流量计数 ──► aggregator�
 
 ### 5.11 device：设备管理
 
+> **M2b 进展**：M2b 已建立 `devices` 集合（迁移 `1700000005_m2b_devices.go`，一步对齐 §4 `Device` 结构，保留 `vendor`/`adapter`/`capabilities`/`last_seen` 供 M5 填充）与 `/api/devices`、`/devices` 手动维护清单，供流量页面按规范化 IPv4/IPv6 在前端合并展示设备名。IPv6 隐私地址会定期轮换，M2b 阶段需手动维护 IP 映射，M5 将按 MAC（ARP/NDP）自动发现与关联。
+
 | 适配器 | 能力 | 阶段 |
 |---|---|---|
 | `upnp-igd`（通用） | `wan_status`、`port_mapping` | M1 起（netdiag 先用，端口映射以后用） |
@@ -416,7 +418,7 @@ ohmynet/
 | **M0 骨架** | 仓库、PocketBase、鉴权、密钥库、审计、快照框架；前端外壳（neko-master 设计系统、布局、主题、国际化） | 能登录，界面风格与 neko-master 一致 |
 | **M1 诊断 + DDNS** | netdiag；Cloudflare + 阿里云 DDNS（IPv4/IPv6、IP 来源） | 正确识别双重 NAT、无公网 IPv4、有公网 IPv6；AAAA 记录跟随前缀变化 |
 | **M2a 流量后端** | collector、delta/baseline、aggregator、writer、geoip（本地 + 在线）、query API、realtime、retention、neko-master 数据导入；移植 neko-master 测试 | M2a-1：移植的测试全部通过，与 neko-master 并行对照至少 24 小时达标，arm 压测达标 → 合并，开始 M2b。M2a-2：并行对照累计 7 个有效日窗口，按日总量偏差 ≤1%，这是停用 neko-master 的前提。 |
-| **M2b 流量页面** | 移植 neko-master 全部流量页面（概览、域名、IP、代理、规则、设备、地区地图、实时）；设备名增强 | 日常看流量不再需要打开 neko-master，可以停用其容器 |
+| **M2b 流量页面** | 移植 neko-master 全部流量页面（概览、域名、IP、代理、规则、设备、地区地图、实时）；设备名增强；mihomo/流量/GeoIP/Favicon 设置页；前端拆包（S4） | 日常看流量不再需要打开 neko-master，可以停用其容器（**M2b 实现与自测已完成，待验收**） |
 | **M3 可达性** | podux 抽出 frp 引擎；ohmynet-agent；ACME；ingress；Exposure（`frp`/`ipv6`/`hybrid`）；mihomo 托管块联动 | 用 ohmynet 替代 podux 暴露现有服务；新增 frps 时 TUN 排除自动更新 |
 | **M4 代理** | 订阅、编译、发布、控制台、按设备订阅、导入现有配置 | 用 ohmynet 管理现有的 mihomo 配置 |
 | **M5 设备** | 设备发现、光猫只读适配、拓扑 | 设备清单完整，光猫状态可见 |

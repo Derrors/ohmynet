@@ -416,13 +416,16 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
       }
     };
 
-    const scheduleReconnect = () => {
+    const scheduleReconnect = (minDelayMs = 0) => {
       if (disposedRef.current) return;
       if (!getStoredToken() && !createWebSocketRef.current) {
         setStatus("disconnected");
         return;
       }
-      const delay = computeReconnectDelayMs(reconnectAttemptRef.current);
+      const delay = Math.max(
+        computeReconnectDelayMs(reconnectAttemptRef.current),
+        minDelayMs,
+      );
       reconnectAttemptRef.current += 1;
       reconnectTimerRef.current = setTimeout(() => {
         reconnectTimerRef.current = null;
@@ -448,6 +451,16 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
           return;
         }
         setStatus("error");
+        if (statusCode === 429) {
+          const retryAfterSec =
+            typeof err === "object" && err !== null && "retryAfter" in err
+              ? Number((err as { retryAfter?: unknown }).retryAfter)
+              : 0;
+          scheduleReconnect(
+            Math.max(15_000, Number.isFinite(retryAfterSec) ? retryAfterSec * 1000 : 0),
+          );
+          return;
+        }
         scheduleReconnect();
         return;
       }

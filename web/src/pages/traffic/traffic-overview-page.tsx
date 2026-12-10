@@ -133,7 +133,9 @@ export default function TrafficOverviewPage() {
     [parsedRange.durationMs, timePreset],
   );
   const canUseTrendSelector =
-    trendTimeOptions.length > 1 && parsedRange.durationMs <= ONE_DAY_MS + 60_000;
+    timePreset !== "custom" &&
+    trendTimeOptions.length > 1 &&
+    parsedRange.durationMs <= ONE_DAY_MS + 60_000;
 
   useEffect(() => {
     if (!canUseTrendSelector) return;

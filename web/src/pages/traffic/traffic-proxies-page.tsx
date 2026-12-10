@@ -3,6 +3,7 @@ import { useTrafficContext } from "./traffic-context";
 
 export default function TrafficProxiesPage() {
   const {
+    activeInstance,
     activeInstanceId,
     timeRange,
     autoRefresh,
@@ -15,6 +16,7 @@ export default function TrafficProxiesPage() {
     <InteractiveProxyStats
       data={summary?.proxyStats}
       activeInstanceId={activeInstanceId}
+      gatewayEnabled={Boolean(activeInstance?.enabled)}
       timeRange={timeRange}
       backendStatus={backendStatus}
       autoRefresh={autoRefresh}

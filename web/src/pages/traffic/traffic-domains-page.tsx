@@ -29,6 +29,7 @@ import { trafficApi } from "@/lib/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
 import { useTrafficWebSocket } from "@/lib/use-traffic-ws";
 import { getDomainsQueryKey, getIPsQueryKey } from "@/lib/stats-query-keys";
+import { QUERY_CONFIG } from "@/lib/query-config";
 import {
   COLORS,
   type DomainSortKey,
@@ -352,6 +353,8 @@ export default function TrafficDomainsPage() {
   const initialTab = searchParams.get("tab") === "ips" ? "ips" : "domains";
   const [tab, setTab] = useState<string>(initialTab);
   const [sharedPageSize, setSharedPageSize] = useState<PageSize>(10);
+  const [chartLimit, setChartLimit] = useState<10 | 20 | 50 | 100>(10);
+  const stableRange = useStableTimeRange(timeRange, { roundToMinute: true });
 
   useEffect(() => {
     const paramTab = searchParams.get("tab");
@@ -360,29 +363,80 @@ export default function TrafficDomainsPage() {
     }
   }, [searchParams]);
 
+  const topChartQuery = useQuery({
+    queryKey: [
+      "traffic",
+      "domains-top-chart",
+      activeInstanceId ?? null,
+      chartLimit,
+      stableRange?.start ?? null,
+      stableRange?.end ?? null,
+    ],
+    queryFn: () =>
+      trafficApi.getDomains(activeInstanceId, {
+        offset: 0,
+        limit: chartLimit,
+        sortBy: "totalDownload",
+        sortOrder: "desc",
+        start: stableRange?.start,
+        end: stableRange?.end,
+      }),
+    enabled: !!activeInstanceId && chartLimit > 10,
+    staleTime: QUERY_CONFIG.STALE_TIME.DETAIL,
+    placeholderData: keepPreviousData,
+  });
+
   const topChartData = useMemo(() => {
-    return (summary?.topDomains ?? [])
-      .slice(0, 10)
+    const list =
+      chartLimit > 10
+        ? (topChartQuery.data?.data ?? summary?.topDomains ?? [])
+        : (summary?.topDomains ?? []);
+    return [...list]
+      .sort(
+        (a, b) =>
+          b.totalDownload + b.totalUpload - (a.totalDownload + a.totalUpload),
+      )
+      .slice(0, chartLimit)
       .map((d, idx) => ({
         name: d.domain.length > 28 ? `${d.domain.slice(0, 25)}...` : d.domain,
         fullDomain: d.domain,
         total: d.totalDownload + d.totalUpload,
         color: COLORS[idx % COLORS.length],
       }));
-  }, [summary?.topDomains]);
+  }, [chartLimit, topChartQuery.data?.data, summary?.topDomains]);
+
+  const chartHeight = Math.min(560, Math.max(240, topChartData.length * 24));
 
   return (
     <div className="space-y-6">
       {topChartData.length > 0 && (
         <Card className="border-border/50">
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-2">
-              <BarChart3 className="w-4 h-4 text-primary" />
-              {t("traffic.domains.topDomainsByTraffic")}
-            </CardTitle>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-2">
+                <BarChart3 className="w-4 h-4 text-primary" />
+                {t("traffic.domains.topDomainsByTraffic")}
+              </CardTitle>
+              <div className="inline-flex items-center gap-0.5 rounded-lg bg-muted/60 p-0.5 text-xs">
+                {([10, 20, 50, 100] as const).map((limit) => (
+                  <button
+                    key={limit}
+                    type="button"
+                    onClick={() => setChartLimit(limit)}
+                    className={`px-2 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                      chartLimit === limit
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    Top {limit}
+                  </button>
+                ))}
+              </div>
+            </div>
           </CardHeader>
           <CardContent>
-            <div className="h-[240px] w-full">
+            <div style={{ height: `${chartHeight}px` }} className="w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
                   data={topChartData}

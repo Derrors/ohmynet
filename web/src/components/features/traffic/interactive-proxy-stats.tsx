@@ -56,6 +56,7 @@ import type {
 interface InteractiveProxyStatsProps {
   data?: ProxyStats[];
   activeInstanceId?: string;
+  gatewayEnabled?: boolean;
   timeRange?: TimeRange;
   backendStatus?: "healthy" | "unhealthy" | "unknown";
   autoRefresh?: boolean;
@@ -117,6 +118,7 @@ function renderBarLabel(props: {
 export function InteractiveProxyStats({
   data,
   activeInstanceId,
+  gatewayEnabled = true,
   timeRange,
   backendStatus,
   autoRefresh = true,
@@ -135,11 +137,11 @@ export function InteractiveProxyStats({
     staleTime: QUERY_CONFIG.STALE_TIME.REALTIME,
   });
 
-  // 只读 gateway /proxies + /providers/proxies（10s 后端缓存），展示节点类型/选中项/最近延迟
+  // 只读 gateway /proxies + /providers/proxies（10s 后端缓存），仅对启用中的实例查询
   const gatewayProxiesQuery = useQuery({
     queryKey: ["gateway", "proxies", activeInstanceId ?? null],
     queryFn: () => trafficApi.getGatewayProxies(activeInstanceId!),
-    enabled: !!activeInstanceId,
+    enabled: !!activeInstanceId && gatewayEnabled,
     staleTime: 60_000,
     retry: false,
   });

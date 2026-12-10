@@ -69,6 +69,7 @@ interface AllChainFlowData {
 interface UnifiedRuleChainFlowProps {
   selectedRule: string | null;
   activeInstanceId?: string;
+  gatewayEnabled?: boolean;
   timeRange?: TimeRange;
   autoRefresh?: boolean;
   visibleRuleNames?: Set<string>;
@@ -564,6 +565,7 @@ function FlowRenderer({
 export function UnifiedRuleChainFlow({
   selectedRule,
   activeInstanceId,
+  gatewayEnabled = true,
   timeRange,
   autoRefresh = true,
 }: UnifiedRuleChainFlowProps) {
@@ -605,25 +607,25 @@ export function UnifiedRuleChainFlow({
     staleTime: QUERY_CONFIG.STALE_TIME.DETAIL,
   });
 
-  // 只读 gateway 接口（10s 缓存）用于高亮当前活跃策略链
+  // 只读 gateway 接口（10s 缓存）用于高亮当前活跃策略链，仅对启用中的实例查询
   const gwProvidersQuery = useQuery({
     queryKey: ["gateway", "providers", activeInstanceId ?? null],
     queryFn: () => trafficApi.getGatewayProviders(activeInstanceId!),
-    enabled: !!activeInstanceId,
+    enabled: !!activeInstanceId && gatewayEnabled,
     staleTime: 60_000,
     retry: false,
   });
   const gwProxiesQuery = useQuery({
     queryKey: ["gateway", "proxies", activeInstanceId ?? null],
     queryFn: () => trafficApi.getGatewayProxies(activeInstanceId!),
-    enabled: !!activeInstanceId,
+    enabled: !!activeInstanceId && gatewayEnabled,
     staleTime: 60_000,
     retry: false,
   });
   const gwRulesQuery = useQuery({
     queryKey: ["gateway", "rules", activeInstanceId ?? null],
     queryFn: () => trafficApi.getGatewayRules(activeInstanceId!),
-    enabled: !!activeInstanceId,
+    enabled: !!activeInstanceId && gatewayEnabled,
     staleTime: 60_000,
     retry: false,
   });
