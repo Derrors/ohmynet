@@ -1027,8 +1027,11 @@ func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
 // 只要 allow_admin_ui=false，DialContext 拨号期仍会拦截指向管理界面的连接并返回 403，管理端收到 0 次请求。
 func TestIngressAdminUIProtectionAtDialTime(t *testing.T) {
 	var adminHits atomic.Int64
-	mockAdmin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		adminHits.Add(1)
+	mockAdmin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 仅统计测试目标路径 /api/health，忽略宿主机本地端口探测器发往 GET / 的无关探针
+		if r.URL.Path == "/api/health" {
+			adminHits.Add(1)
+		}
 		_, _ = w.Write([]byte("secret-admin-ui"))
 	}))
 	defer mockAdmin.Close()
