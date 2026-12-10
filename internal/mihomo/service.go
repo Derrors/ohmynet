@@ -129,6 +129,25 @@ func (s *Service) Stop() {
 	}
 }
 
+// NotifySecretChanged 在密钥元数据（如 kind）或密文变更时通知引用该密钥的 mihomo 实例立即重连（R2）。
+func (s *Service) NotifySecretChanged(secretID string) {
+	secretID = strings.TrimSpace(secretID)
+	if secretID == "" || s.app == nil || s.hub == nil {
+		return
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	if err != nil {
+		return
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).Where(dbx.HashExp{"secret": secretID}).All(&recs); err != nil {
+		return
+	}
+	for _, r := range recs {
+		s.hub.NotifyInstanceChanged(r.Id)
+	}
+}
+
 // ResolveConnectionConfig 实现 ConfigResolver：按需从 PocketBase 读取配置并从密钥库解析 secret。
 func (s *Service) ResolveConnectionConfig(ctx context.Context, instanceID string) (*ConnectionConfig, error) {
 	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, instanceID)
@@ -419,9 +438,13 @@ func (s *Service) TestInstance(ctx context.Context, actor, ip, id string) (*Test
 		}
 		val, err := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), secID)
 		if err != nil {
+			errMsg := "failed to resolve secret credential"
+			if errors.Is(err, secret.ErrScopeMismatch) {
+				errMsg = err.Error()
+			}
 			return &TestResult{
 				OK:    false,
-				Error: "failed to resolve secret credential",
+				Error: errMsg,
 			}, nil
 		}
 		secretPlain = val
@@ -469,7 +492,7 @@ func (s *Service) validateSecretRef(ctx context.Context, secretID string) error 
 		return fmt.Errorf("%w: referenced secret %q not found", ErrInvalidInput, secretID)
 	}
 	if !secret.IsKindAllowedForModule(ModuleName, meta.Kind) {
-		return fmt.Errorf("%w: secret %q has kind %q (mihomo instance requires kind \"mihomo\")", ErrInvalidInput, secretID, meta.Kind)
+		return fmt.Errorf("%w: %w", ErrInvalidInput, secret.ScopeMismatchError(ModuleName, secretID, meta.Kind))
 	}
 	return nil
 }

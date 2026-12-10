@@ -500,6 +500,15 @@ func RegisterHooks(svcs *Services) {
 			}
 			return e.Next()
 		})
+		// R2：修复密钥 kind 或轮换密文后，立即通知引用该密钥的 mihomo 实例触发 Hub 重连。
+		if svcs.Mihomo != nil {
+			app.OnRecordAfterUpdateSuccess(migrations.CollectionSecrets).BindFunc(func(e *core.RecordEvent) error {
+				if e.Record != nil {
+					svcs.Mihomo.NotifySecretChanged(e.Record.Id)
+				}
+				return e.Next()
+			})
+		}
 	}
 }
 

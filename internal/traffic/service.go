@@ -74,6 +74,7 @@ type InstanceStatusView struct {
 	LastSnapshotAt       time.Time `json:"last_snapshot_at,omitempty"`
 	LastFlushAt          time.Time `json:"last_flush_at,omitempty"`
 	LastError            string    `json:"last_error,omitempty"`
+	LastErrorCode        string    `json:"last_error_code,omitempty"`
 	LastFlushError       string    `json:"last_flush_error,omitempty"`
 }
 
@@ -427,9 +428,8 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in
 			if err != nil || meta == nil {
 				return SettingsResponse{}, fmt.Errorf("%w: referenced geoip_maxmind_license_secret %q not found", ErrInvalidSettings, norm.GeoIPMaxMindLicenseSecret)
 			}
-			kind := strings.ToLower(strings.TrimSpace(meta.Kind))
-			if kind != "geoip" && kind != "maxmind" {
-				return SettingsResponse{}, fmt.Errorf("%w: secret %q has kind %q (must be geoip or maxmind)", ErrInvalidSettings, norm.GeoIPMaxMindLicenseSecret, meta.Kind)
+			if !secret.IsKindAllowedForModule(geoip.ModuleName, meta.Kind) {
+				return SettingsResponse{}, fmt.Errorf("%w: %w", ErrInvalidSettings, secret.ScopeMismatchError(geoip.ModuleName, norm.GeoIPMaxMindLicenseSecret, meta.Kind))
 			}
 		}
 	}
@@ -525,6 +525,7 @@ func (s *Service) Status(ctx context.Context) (StatusResponse, error) {
 			v.ReconnectCount = hs.ReconnectCount
 			v.LastMessageAt = hs.LastMessageAt
 			v.LastError = hs.LastError
+			v.LastErrorCode = hs.LastErrorCode
 		}
 		if c := colMap[inst.ID]; c != nil {
 			cs := c.Status()

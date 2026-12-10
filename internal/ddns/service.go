@@ -1449,7 +1449,7 @@ func (s *Service) validateProviderCredentialRef(ctx context.Context, pType, cred
 		return fmt.Errorf("%w: referenced secret %q not found", ErrInvalidInput, credID)
 	}
 	if !secret.IsKindAllowedForModule(ModuleName, meta.Kind) {
-		return fmt.Errorf("%w: secret %q has kind %q which is not permitted for ddns provider", ErrInvalidInput, credID, meta.Kind)
+		return fmt.Errorf("%w: %w", ErrInvalidInput, secret.ScopeMismatchError(ModuleName, credID, meta.Kind))
 	}
 	return nil
 }

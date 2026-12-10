@@ -88,9 +88,8 @@ func (s *Service) DownloadMMDB(ctx context.Context) (*DownloadResult, error) {
 			if err != nil || meta == nil {
 				return nil, fmt.Errorf("lookup maxmind license secret: %w", err)
 			}
-			kind := strings.ToLower(strings.TrimSpace(meta.Kind))
-			if kind != "geoip" && kind != "maxmind" {
-				return nil, fmt.Errorf("secret %q has kind %q; maxmind download requires kind geoip or maxmind", secID, meta.Kind)
+			if !secret.IsKindAllowedForModule(ModuleName, meta.Kind) {
+				return nil, secret.ScopeMismatchError(ModuleName, secID, meta.Kind)
 			}
 		}
 		licenseKey, err := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), secID)

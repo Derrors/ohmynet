@@ -12,7 +12,19 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/coder/websocket"
+)
+
+const (
+	// ErrorCodeSecretScopeMismatch 标识实例引用的密钥 kind 与 mihomo 不匹配（R2）。
+	ErrorCodeSecretScopeMismatch = "secret_scope_mismatch"
+	// ErrorCodeSecretResolveFailed 标识密钥解析或解密失败。
+	ErrorCodeSecretResolveFailed = "secret_resolve_failed"
+	// ErrorCodeConnectFailed 标识连接或订阅 mihomo controller 失败。
+	ErrorCodeConnectFailed = "connect_failed"
+	// ErrorCodeInstanceDisabled 标识实例已禁用。
+	ErrorCodeInstanceDisabled = "instance_disabled"
 )
 
 const (
@@ -150,6 +162,7 @@ type instanceRunner struct {
 	connected     bool
 	lastMessageAt time.Time
 	lastError     string
+	lastErrorCode string
 	activeCancel  context.CancelFunc
 }
 
@@ -329,6 +342,7 @@ func (h *Hub) Status(instanceID string) HubInstanceStatus {
 		st.Connected = runner.connected
 		st.LastMessageAt = runner.lastMessageAt
 		st.LastError = runner.lastError
+		st.LastErrorCode = runner.lastErrorCode
 		runner.stateMu.RUnlock()
 	}
 	return st
@@ -401,11 +415,12 @@ func (r *instanceRunner) triggerReload() {
 	}
 }
 
-func (r *instanceRunner) setState(connected bool, lastErr string) {
+func (r *instanceRunner) setState(connected bool, errCode, lastErr string) {
 	r.stateMu.Lock()
 	r.connected = connected
 	if lastErr != "" || connected {
 		r.lastError = lastErr
+		r.lastErrorCode = errCode
 	}
 	r.stateMu.Unlock()
 }
@@ -416,7 +431,7 @@ func (r *instanceRunner) run(ctx context.Context) {
 	attempt := 0
 	for {
 		if ctx.Err() != nil {
-			r.setState(false, "")
+			r.setState(false, "", "")
 			return
 		}
 
@@ -427,20 +442,28 @@ func (r *instanceRunner) run(ctx context.Context) {
 		}
 
 		if r.hub.resolver == nil {
-			r.setState(false, "mihomo config resolver unavailable")
+			r.setState(false, ErrorCodeConnectFailed, "mihomo config resolver unavailable")
 			return
 		}
 
 		cfg, err := r.hub.resolver.ResolveConnectionConfig(ctx, r.instanceID)
 		if err != nil {
-			r.setState(false, err.Error())
+			errCode := ErrorCodeSecretResolveFailed
+			if errors.Is(err, secret.ErrScopeMismatch) {
+				errCode = ErrorCodeSecretScopeMismatch
+				r.hub.logger.Warn("mihomo instance secret kind mismatch; collection paused until secret kind is fixed",
+					"instance_id", r.instanceID,
+					"error", err,
+				)
+			}
+			r.setState(false, errCode, err.Error())
 			if !r.waitBackoffOrReload(ctx, &attempt) {
 				return
 			}
 			continue
 		}
 		if cfg == nil || !cfg.Enabled {
-			r.setState(false, "instance disabled")
+			r.setState(false, ErrorCodeInstanceDisabled, "instance disabled")
 			attempt = 0
 			// 停用状态下等待配置变更或取消订阅，不忙等重连。
 			select {
@@ -464,7 +487,7 @@ func (r *instanceRunner) run(ctx context.Context) {
 		sessCancel()
 
 		if ctx.Err() != nil {
-			r.setState(false, "")
+			r.setState(false, "", "")
 			return
 		}
 
@@ -481,9 +504,9 @@ func (r *instanceRunner) run(ctx context.Context) {
 			attempt = 0
 		}
 		if runErr != nil {
-			r.setState(false, runErr.Error())
+			r.setState(false, ErrorCodeConnectFailed, runErr.Error())
 		} else {
-			r.setState(false, "websocket closed")
+			r.setState(false, ErrorCodeConnectFailed, "websocket closed")
 		}
 		r.hub.incReconnect(r.instanceID)
 		if !r.waitBackoffOrReload(ctx, &attempt) {
@@ -515,7 +538,7 @@ func (r *instanceRunner) runSession(ctx context.Context, cfg *ConnectionConfig) 
 		return false, err
 	}
 
-	r.setState(true, "")
+	r.setState(true, "", "")
 	r.hub.logger.Info("mihomo /connections websocket connected", "instance_id", r.instanceID)
 
 	var lastActivity atomic.Int64

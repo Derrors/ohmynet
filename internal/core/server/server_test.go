@@ -17,6 +17,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/core/version"
+	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -803,4 +804,298 @@ func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
 			t.Fatalf("expected pong on live WS after non-auth update, got %q err=%v", string(msg), err)
 		}
 	})
+}
+
+// TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus 验证 R2 端到端：
+//  1. 升级前库中存在空 kind 的密钥且被 mihomo_instances 引用；运行迁移 1700000004 后启动服务，
+//     迁移将其补写为 "mihomo"，Hub 正常建连 mock mihomo 并采集流量；
+//  2. 若实例引用的密钥 kind 不符（如双模块共用被迁移跳过），Hub 状态（/api/traffic/status）与
+//     /api/mihomo/instances/{id}/test 必须明确显示 secret_scope_mismatch 及「密钥类型不符，请把 kind 改为 mihomo」；
+//  3. 管理员通过 PATCH /api/secrets/{id} 将 kind 改为 "mihomo" 后，Hub 自动重连并恢复采集。
+func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testing.T) {
+	const wantSecret = "legacy-mihomo-token-777"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 启动模拟 mihomo controller（校验 Authorization: Bearer 头）
+	mockMihomo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+wantSecret {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/version" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":"v1.18.0-mock","meta":true}`))
+			return
+		}
+		if r.URL.Path == "/connections" {
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			snap := map[string]any{
+				"downloadTotal": 4096,
+				"uploadTotal":   512,
+				"connections": []map[string]any{
+					{
+						"id":       "conn-legacy-1",
+						"upload":   512,
+						"download": 4096,
+						"start":    time.Now().UTC().Format(time.RFC3339Nano),
+						"chains":   []string{"NodeUS", "Proxy"},
+						"rule":     "RuleSet",
+						"metadata": map[string]any{
+							"host":          "upgrade.example.com",
+							"destinationIP": "203.0.113.10",
+							"sourceIP":      "192.168.1.10",
+						},
+					},
+				},
+			}
+			raw, _ := json.Marshal(snap)
+			_ = conn.Write(r.Context(), websocket.MessageText, raw)
+			// 保持连接直到客户端断开或测试结束
+			<-r.Context().Done()
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockMihomo.Close()
+
+	// 1. 构造「迁移 1700000004 之前」的旧数据库：存在空 kind 的密钥并被 mihomo_instances 引用。
+	rootDir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	runner := core.NewMigrationsRunner(app, core.AppMigrations)
+	if _, err := runner.Up(); err != nil {
+		t.Fatal(err)
+	}
+	// 回滚最后 1 条（1700000004）以模拟升级前状态
+	if _, err := runner.Down(1); err != nil {
+		t.Fatal(err)
+	}
+
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+		DataRootDir:    rootDir,
+		UseExplicitEnv: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preSecSvc, err := secret.NewService(app, mk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySec, err := preSecSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+		Name:  "legacy-mihomo-sec",
+		Kind:  secret.KindGeneric,
+		Value: wantSecret,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 强制将数据库里的 kind 改为空字符串，精确复现 M2a 之前自由文本留空的旧记录。
+	secRec, err := app.FindRecordById(migrations.CollectionSecrets, legacySec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secRec.Set("kind", "")
+	if err := app.Save(secRec); err != nil {
+		t.Fatal(err)
+	}
+
+	mihomoCol, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instRec := core.NewRecord(mihomoCol)
+	instRec.Set("name", "legacy-home-mihomo")
+	instRec.Set("controller_url", mockMihomo.URL)
+	instRec.Set("secret", legacySec.ID)
+	instRec.Set("enabled", true)
+	instRec.Set("collect_traffic", true)
+	if err := app.Save(instRec); err != nil {
+		t.Fatal(err)
+	}
+
+	// 同时创建一条 kind=cloudflare 的密钥并被第二个实例引用（模拟双模块共用、迁移跳过后仍不匹配的场景）。
+	wrongSec, err := preSecSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+		Name:  "shared-wrong-kind-sec",
+		Kind:  secret.KindCloudflare,
+		Value: wantSecret,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnsCol, err := app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnsRec := core.NewRecord(dnsCol)
+	dnsRec.Set("name", "shared-cf-provider")
+	dnsRec.Set("type", "cloudflare")
+	dnsRec.Set("credential", wrongSec.ID)
+	dnsRec.Set("enabled", true)
+	if err := app.Save(dnsRec); err != nil {
+		t.Fatal(err)
+	}
+	badInstRec := core.NewRecord(mihomoCol)
+	badInstRec.Set("name", "mismatch-mihomo")
+	badInstRec.Set("controller_url", mockMihomo.URL)
+	badInstRec.Set("secret", wrongSec.ID)
+	badInstRec.Set("enabled", true)
+	badInstRec.Set("collect_traffic", true)
+	if err := app.Save(badInstRec); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 模拟新版本启动：执行全部迁移（1700000004 生效）并启动全部服务与采集。
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatalf("upgrade RunAllMigrations failed: %v", err)
+	}
+
+	reloadedLegacy, err := app.FindRecordById(migrations.CollectionSecrets, legacySec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloadedLegacy.GetString("kind") != secret.KindMihomo {
+		t.Fatalf("expected legacy empty-kind secret backfilled to mihomo, got %q", reloadedLegacy.GetString("kind"))
+	}
+	reloadedWrong, err := app.FindRecordById(migrations.CollectionSecrets, wrongSec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloadedWrong.GetString("kind") != secret.KindCloudflare {
+		t.Fatalf("expected multi-module shared secret kind left untouched (cloudflare), got %q", reloadedWrong.GetString("kind"))
+	}
+
+	svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{
+		DataRootDir: rootDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svcs.Stop()
+	server.RegisterHooks(svcs)
+
+	pbRouter, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	se := &core.ServeEvent{App: app, Router: pbRouter}
+	server.RegisterRoutes(se, svcs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+	mux, err := pbRouter.BuildMux()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 创建管理员 token 用于调用 API
+	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	adminRec := core.NewRecord(usersCol)
+	adminRec.SetEmail("r2-admin@example.com")
+	adminRec.SetPassword("StrongPass123!")
+	adminRec.Set("role", "admin")
+	if err := app.Save(adminRec); err != nil {
+		t.Fatal(err)
+	}
+	adminTok, err := adminRec.NewAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svcs.Traffic.Start(ctx)
+
+	// 3. 轮询验证：
+	//    - instRec（迁移补写后）正常建连并采到 4096B 下载流量；
+	//    - badInstRec（kind 不符）在 Hub / /api/traffic/status 显示 secret_scope_mismatch 及明确修复提示。
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		req := httptest.NewRequest(http.MethodGet, "/api/traffic/status", nil)
+		req.Header.Set("Authorization", "Bearer "+adminTok)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/traffic/status: %d %s", rec.Code, rec.Body.String())
+		}
+		var st struct {
+			Instances []struct {
+				InstanceID    string `json:"instance_id"`
+				Connected     bool   `json:"connected"`
+				LastError     string `json:"last_error"`
+				LastErrorCode string `json:"last_error_code"`
+			} `json:"instances"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+			t.Fatal(err)
+		}
+
+		legacyOK, mismatchOK := false, false
+		for _, inst := range st.Instances {
+			if inst.InstanceID == instRec.Id && inst.Connected && inst.LastError == "" && inst.LastErrorCode == "" {
+				legacyOK = true
+			}
+			if inst.InstanceID == badInstRec.Id &&
+				!inst.Connected &&
+				inst.LastErrorCode == mihomo.ErrorCodeSecretScopeMismatch &&
+				strings.Contains(inst.LastError, "密钥类型不符，请把 kind 改为 mihomo") {
+				mismatchOK = true
+			}
+		}
+
+		if legacyOK && mismatchOK {
+			// 再确认 legacy 实例的流量已进入 summary
+			sReq := httptest.NewRequest(http.MethodGet, "/api/traffic/summary?instance="+instRec.Id, nil)
+			sReq.Header.Set("Authorization", "Bearer "+adminTok)
+			sRec := httptest.NewRecorder()
+			mux.ServeHTTP(sRec, sReq)
+			var sum struct {
+				TotalDownload int64 `json:"totalDownload"`
+				TotalUpload   int64 `json:"totalUpload"`
+			}
+			_ = json.Unmarshal(sRec.Body.Bytes(), &sum)
+			if sum.TotalDownload >= 4096 && sum.TotalUpload >= 512 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for migrated instance traffic and scope mismatch status; last status=%s", rec.Body.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// 4. 验证 POST /api/mihomo/instances/{badInst}/test 也返回明确指引而非泛泛的解析失败。
+	testReq := httptest.NewRequest(http.MethodPost, "/api/mihomo/instances/"+badInstRec.Id+"/test", nil)
+	testReq.Header.Set("Authorization", "Bearer "+adminTok)
+	testRec := httptest.NewRecorder()
+	mux.ServeHTTP(testRec, testReq)
+	if testRec.Code != http.StatusOK || !strings.Contains(testRec.Body.String(), "密钥类型不符，请把 kind 改为 mihomo") {
+		t.Fatalf("expected TestInstance to surface scope mismatch guidance, got %d %s", testRec.Code, testRec.Body.String())
+	}
+
+	// 5. 管理员将 wrongSec 的 kind 改为 "mihomo" 后，Hub 通过 secrets 更新钩子立即重连并恢复正常。
+	patchReq := httptest.NewRequest(http.MethodPatch, "/api/secrets/"+wrongSec.ID, strings.NewReader(`{"kind":"mihomo"}`))
+	patchReq.Header.Set("Authorization", "Bearer "+adminTok)
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchRec := httptest.NewRecorder()
+	mux.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/secrets/%s failed: %d %s", wrongSec.ID, patchRec.Code, patchRec.Body.String())
+	}
+
+	reconnectDeadline := time.Now().Add(5 * time.Second)
+	for {
+		hs := svcs.Mihomo.HubStatus(badInstRec.Id)
+		if hs.Connected && hs.LastError == "" && hs.LastErrorCode == "" {
+			break
+		}
+		if time.Now().After(reconnectDeadline) {
+			t.Fatalf("expected badInst to reconnect after fixing secret kind, got status=%+v", hs)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }

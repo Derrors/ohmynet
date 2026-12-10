@@ -1,10 +1,15 @@
 package migrations_test
 
 import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/Derrors/ohmynet/migrations"
 
+	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 )
@@ -145,9 +150,9 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate mihomo_instances name")
 	}
 
-	// 验证回滚后再迁移可正常执行（含 M2a、M1 与 M0 全部迁移）。
+	// 验证回滚后再迁移可正常执行（含 M2a 密钥补写、M2a 实例、M1 与 M0 全部迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(3); err != nil {
+	if _, err := runner.Down(4); err != nil {
 		t.Fatalf("migration down: %v", err)
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err == nil {
@@ -170,5 +175,136 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err != nil {
 		t.Fatalf("expected mihomo_instances collection after re-up: %v", err)
+	}
+}
+
+// TestMigrationBackfillSecretKindsAndMultiModuleConflict 验证 R2 迁移 1700000004：
+// 1. mihomo_instances.secret 引用的空/旧 kind 密钥补写为 mihomo；
+// 2. _params[ohmynet.traffic.settings].geoip_maxmind_license_secret 引用的补写为 maxmind；
+// 3. dns_providers.credential 引用的保留原非空值，空值补写为 provider.type（fake 写 generic）；
+// 4. 同时被两个模块引用的密钥不改 kind 并输出警告日志；
+// 5. 未被引用的密钥保持原值不变。
+func TestMigrationBackfillSecretKindsAndMultiModuleConflict(t *testing.T) {
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	// 先运行全部迁移再回滚第 4 条（仅保留 1..3 迁移态，模拟升级前数据库）。
+	runner := core.NewMigrationsRunner(app, core.AppMigrations)
+	if _, err := runner.Up(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.Down(1); err != nil {
+		t.Fatal(err)
+	}
+
+	secCol, err := app.FindCollectionByNameOrId(migrations.CollectionSecrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertSecret := func(name, kind string) string {
+		rec := core.NewRecord(secCol)
+		rec.Set("name", name)
+		rec.Set("kind", kind)
+		rec.Set("ciphertext", "dummy-cipher")
+		rec.Set("nonce", "dummy-nonce")
+		rec.Set("key_version", 1)
+		if err := app.Save(rec); err != nil {
+			t.Fatalf("save secret %s: %v", name, err)
+		}
+		return rec.Id
+	}
+
+	idMihomoEmpty := insertSecret("mihomo-empty", "")
+	idMihomoCustom := insertSecret("mihomo-custom", "legacy-freeform")
+	idGeoEmpty := insertSecret("geo-empty", "")
+	idDNSEmptyCF := insertSecret("dns-empty-cf", "")
+	idDNSEmptyFake := insertSecret("dns-empty-fake", "")
+	idDNSKeepLegacy := insertSecret("dns-keep-legacy", "my-custom-dns")
+	idConflict := insertSecret("shared-conflict", "")
+	idUnreferenced := insertSecret("unreferenced", "")
+
+	// 插入 mihomo_instances 引用
+	mihomoCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	for _, pair := range []struct{ name, sec string }{
+		{"inst-empty", idMihomoEmpty},
+		{"inst-custom", idMihomoCustom},
+		{"inst-conflict", idConflict},
+	} {
+		r := core.NewRecord(mihomoCol)
+		r.Set("name", pair.name)
+		r.Set("controller_url", "http://127.0.0.1:9090")
+		r.Set("secret", pair.sec)
+		r.Set("enabled", true)
+		r.Set("collect_traffic", true)
+		if err := app.Save(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 插入 GeoIP _params 引用
+	geoSettings, _ := json.Marshal(map[string]any{
+		"geoip_mode":                   "local_first",
+		"geoip_maxmind_license_secret": idGeoEmpty,
+	})
+	if _, err := app.DB().NewQuery(`
+		INSERT INTO {{_params}} ([[id]], [[value]], [[created]], [[updated]])
+		VALUES ({:id}, {:val}, '2026-12-10 00:00:00.000Z', '2026-12-10 00:00:00.000Z')
+	`).Bind(dbx.Params{"id": "ohmynet.traffic.settings", "val": string(geoSettings)}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 插入 dns_providers 引用
+	dnsCol, _ := app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	for _, pair := range []struct{ name, pType, cred string }{
+		{"cf-prov", "cloudflare", idDNSEmptyCF},
+		{"fake-prov", "fake", idDNSEmptyFake},
+		{"legacy-prov", "aliyun", idDNSKeepLegacy},
+		{"conflict-prov", "cloudflare", idConflict},
+	} {
+		r := core.NewRecord(dnsCol)
+		r.Set("name", pair.name)
+		r.Set("type", pair.pType)
+		r.Set("credential", pair.cred)
+		r.Set("enabled", true)
+		if err := app.Save(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 捕获迁移日志，断言多模块冲突密钥产生警告。
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer slog.SetDefault(prevLogger)
+
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatalf("run migration 1700000004: %v", err)
+	}
+
+	expectKind := func(id, want string) {
+		t.Helper()
+		rec, err := app.FindRecordById(migrations.CollectionSecrets, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := rec.GetString("kind"); got != want {
+			t.Fatalf("secret %s (%s): expected kind=%q, got %q", id, rec.GetString("name"), want, got)
+		}
+	}
+
+	expectKind(idMihomoEmpty, "mihomo")
+	expectKind(idMihomoCustom, "mihomo")
+	expectKind(idGeoEmpty, "maxmind")
+	expectKind(idDNSEmptyCF, "cloudflare")
+	expectKind(idDNSEmptyFake, "generic")
+	expectKind(idDNSKeepLegacy, "my-custom-dns")
+	expectKind(idConflict, "")     // 多模块共用不得自动改写
+	expectKind(idUnreferenced, "") // 未被引用保持原样
+
+	if !strings.Contains(logBuf.String(), idConflict) || !strings.Contains(logBuf.String(), "multiple modules") {
+		t.Fatalf("expected warning log for multi-module conflict secret %s, got: %s", idConflict, logBuf.String())
 	}
 }

@@ -248,4 +248,5 @@ type HubInstanceStatus struct {
 	DroppedSnapshots int64     `json:"dropped_snapshots"`
 	LastMessageAt    time.Time `json:"last_message_at,omitempty"`
 	LastError        string    `json:"last_error,omitempty"`
+	LastErrorCode    string    `json:"last_error_code,omitempty"`
 }
