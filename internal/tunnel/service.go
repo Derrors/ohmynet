@@ -151,6 +151,11 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		ReloadDelay:         cfg.ReloadDelay,
 		StartupStableWindow: cfg.StartupStableWindow,
 		ProxyCheckInterval:  cfg.ProxyCheckInterval,
+		OnBeforeReconnect: func(ctx context.Context, serverID string) {
+			if rec, err := svc.findServerRecord(serverID); err == nil {
+				_ = svc.refreshSingleServer(ctx, rec, false)
+			}
+		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init frp engine: %w", err)

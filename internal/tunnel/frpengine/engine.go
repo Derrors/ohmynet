@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fatedier/frp/client"
@@ -93,6 +95,8 @@ type Options struct {
 	ProxyCheckInterval  time.Duration
 	// ConnectorCreator 可选覆盖底层 frp Connector 构造器（默认会防御性清零 ProxyURL 与 DNSServer）。
 	ConnectorCreator func(context.Context, *v1.ClientCommonConfig) client.Connector
+	// OnBeforeReconnect 在 frpc 断线重连（第 2 次及以后建立控制会话）前回调，供上层触发 DNS 重新解析（§3 #4）。
+	OnBeforeReconnect func(ctx context.Context, serverID string)
 }
 
 type instance struct {
@@ -124,6 +128,7 @@ type Engine struct {
 	startupStableWindow time.Duration
 	proxyCheckInterval  time.Duration
 	connectorCreator    func(context.Context, *v1.ClientCommonConfig) client.Connector
+	onBeforeReconnect   func(context.Context, string)
 
 	instances    map[string]*instance
 	reloadTimers map[string]*time.Timer
@@ -179,6 +184,7 @@ func New(opts Options) (*Engine, error) {
 		startupStableWindow: stableWin,
 		proxyCheckInterval:  checkInterval,
 		connectorCreator:    connCreator,
+		onBeforeReconnect:   opts.OnBeforeReconnect,
 		instances:           make(map[string]*instance),
 		reloadTimers:        make(map[string]*time.Timer),
 		ctx:                 ctx,
@@ -328,12 +334,85 @@ func (e *Engine) buildService(serverID string) (*client.Service, *RuntimeBundle,
 	svr, err := client.NewService(client.ServiceOptions{
 		Common:                 bundle.Common,
 		ConfigSourceAggregator: frpcsource.NewAggregator(configSrc),
-		ConnectorCreator:       e.connectorCreator,
+		ConnectorCreator:       e.wrapSessionConnector(serverID, bundle.BoundLocalIP),
 	})
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	return svr, bundle, pluginCertFileNames(bundle.Proxies), nil
+}
+
+type observedConnector struct {
+	inner        client.Connector
+	engine       *Engine
+	serverID     string
+	boundLocalIP string
+	everOpened   *atomic.Bool
+	opened       atomic.Bool
+}
+
+func (c *observedConnector) Open() error {
+	if err := c.inner.Open(); err != nil {
+		if c.everOpened.Load() && c.engine.isSessionLive(c.serverID) && c.engine.observer != nil {
+			c.engine.observer.OnServerState(c.serverID, ServerStateError, c.boundLocalIP, sanitizeErrorText(err.Error()))
+		}
+		return err
+	}
+	c.opened.Store(true)
+	wasOpened := c.everOpened.Swap(true)
+	if wasOpened && c.engine.isSessionLive(c.serverID) && c.engine.observer != nil {
+		c.engine.observer.OnServerState(c.serverID, ServerStateRunning, c.boundLocalIP, "")
+	}
+	return nil
+}
+
+func (c *observedConnector) Connect() (net.Conn, error) {
+	return c.inner.Connect()
+}
+
+func (c *observedConnector) Close() error {
+	err := c.inner.Close()
+	if c.opened.Swap(false) && c.engine.isSessionLive(c.serverID) && c.engine.observer != nil {
+		c.engine.observer.OnServerState(c.serverID, ServerStateError, c.boundLocalIP, "disconnected from server; reconnecting")
+		c.engine.mu.Lock()
+		var monitored []ProxyIdentity
+		if inst := c.engine.instances[c.serverID]; inst != nil {
+			monitored = append([]ProxyIdentity(nil), inst.monitored...)
+		}
+		c.engine.mu.Unlock()
+		if len(monitored) > 0 {
+			offline := make([]ProxyRuntimeState, 0, len(monitored))
+			for _, p := range monitored {
+				offline = append(offline, ProxyRuntimeState{ID: p.ID, Name: p.Name, Online: false, Phase: "closed"})
+			}
+			c.engine.observer.OnProxiesObserved(c.serverID, offline)
+		}
+	}
+	return err
+}
+
+func (e *Engine) isSessionLive(serverID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	inst := e.instances[serverID]
+	return !e.closing && inst != nil && !inst.stopRequested && !inst.restartRequested && !inst.exiting
+}
+
+func (e *Engine) wrapSessionConnector(serverID, boundLocalIP string) func(context.Context, *v1.ClientCommonConfig) client.Connector {
+	var attempts atomic.Int64
+	var everOpened atomic.Bool
+	return func(ctx context.Context, cfg *v1.ClientCommonConfig) client.Connector {
+		if attempts.Add(1) > 1 && e.onBeforeReconnect != nil && e.isSessionLive(serverID) {
+			go e.onBeforeReconnect(ctx, serverID)
+		}
+		return &observedConnector{
+			inner:        e.connectorCreator(ctx, cfg),
+			engine:       e,
+			serverID:     serverID,
+			boundLocalIP: boundLocalIP,
+			everOpened:   &everOpened,
+		}
+	}
 }
 
 // RequestReload 调度 300ms 合并热加载，将批量编辑合并为一次 Reconcile。
