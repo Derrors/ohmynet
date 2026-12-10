@@ -1,6 +1,6 @@
-// Package importer 实现将 neko-master stats.db 副本只读导入至 ohmynet traffic.db 的工具逻辑。
-// 重要：调用方必须先用 cp 复制 stats.db、stats.db-wal、stats.db-shm 至临时目录再执行导入，
-// 绝不可直接指向正在运行的 neko-master 原始数据库文件（WAL 模式下即使只读打开也会写入 -shm）。
+// Package importer 实现将 neko-master stats.db 副本安全只读导入至 ohmynet traffic.db 的工具逻辑。
+// 内部始终先将源 stats.db 及相邻的 -wal/-shm 复制到隔离临时目录，在副本上执行 PRAGMA integrity_check
+// 后只读查询，确保绝不在源库目录创建或修改 -wal/-shm 等任何文件（M2）。
 package importer
 
 import (
@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -117,8 +118,22 @@ func ImportNeko(ctx context.Context, targetDB *storage.DB, opts Options) (*Repor
 		return nil, fmt.Errorf("source database %q not found or is a directory", absFrom)
 	}
 
+	// S10：若目标数据目录正被运行中的 ohmynet serve 持有进程锁，拒绝离线导入，避免与活跃采集写入并发冲突。
+	if targetPath := targetDB.Path(); targetPath != "" && targetPath != ":memory:" && !strings.HasPrefix(targetPath, "file::memory:") {
+		if err := storage.CheckServeNotRunning(filepath.Dir(targetPath)); err != nil {
+			return nil, err
+		}
+	}
+
 	startedAt := time.Now()
-	srcDB, err := openSourceReadOnly(ctx, absFrom)
+	// M2：将源库及其 -wal/-shm 复制到隔离临时目录后再打开与校验，绝不触碰源目录。
+	stagedPath, cleanupStage, err := stageSourceCopy(absFrom)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupStage()
+
+	srcDB, err := openStagedSource(ctx, stagedPath)
 	if err != nil {
 		return nil, err
 	}
@@ -188,26 +203,92 @@ func ImportNeko(ctx context.Context, targetDB *storage.DB, opts Options) (*Repor
 	return report, nil
 }
 
-// openSourceReadOnly 严格以 mode=ro 与 PRAGMA query_only=ON 打开源 SQLite 副本。
-func openSourceReadOnly(ctx context.Context, absPath string) (*sql.DB, error) {
+// stageSourceCopy 将源 SQLite 文件及其同目录下可能存在的 -wal/-shm 以纯只读方式复制到隔离临时目录，
+// 确保 SQLite 打开与 WAL 恢复只发生在临时副本内，源目录文件列表和 mtime 完全不变（M2）。
+func stageSourceCopy(absFrom string) (string, func(), error) {
+	tmpDir, err := os.MkdirTemp("", "ohmynet-neko-import-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("create import staging dir: %w", err)
+	}
+	cleanup := func() {
+		_ = os.RemoveAll(tmpDir)
+	}
+
+	baseName := filepath.Base(absFrom)
+	stagedMain := filepath.Join(tmpDir, baseName)
+	if err := copyFileReadOnly(absFrom, stagedMain); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("stage source database: %w", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		sidecar := absFrom + suffix
+		st, statErr := os.Stat(sidecar)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				continue
+			}
+			cleanup()
+			return "", nil, fmt.Errorf("stat source sidecar %s: %w", suffix, statErr)
+		}
+		if st.IsDir() {
+			continue
+		}
+		if err := copyFileReadOnly(sidecar, stagedMain+suffix); err != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("stage source sidecar %s: %w", suffix, err)
+		}
+	}
+	return stagedMain, cleanup, nil
+}
+
+func copyFileReadOnly(srcPath, dstPath string) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		return err
+	}
+	return dst.Close()
+}
+
+// openStagedSource 打开隔离临时目录中的副本并执行 PRAGMA integrity_check。
+// 副本目录完全隔离，因此 WAL 恢复不会触碰源目录，同时 query_only(1) 禁止对副本执行任何 SQL 写操作。
+func openStagedSource(ctx context.Context, stagedPath string) (*sql.DB, error) {
 	u := url.URL{
 		Scheme: "file",
-		Path:   absPath,
+		Path:   stagedPath,
 	}
 	q := u.Query()
-	q.Set("mode", "ro")
 	q.Add("_pragma", "query_only(1)")
 	q.Add("_pragma", "busy_timeout(5000)")
 	u.RawQuery = q.Encode()
 
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
-		return nil, fmt.Errorf("open source sqlite read-only: %w", err)
+		return nil, fmt.Errorf("open staged source sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(1)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("ping source sqlite: %w", err)
+		return nil, fmt.Errorf("ping staged source sqlite: %w", err)
+	}
+
+	var checkResult string
+	if err := db.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&checkResult); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("source database integrity_check error: %w", err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(checkResult), "ok") {
+		_ = db.Close()
+		return nil, fmt.Errorf("source database failed integrity_check: %s", checkResult)
 	}
 	return db, nil
 }
@@ -299,8 +380,13 @@ func copyTable(ctx context.Context, srcDB *sql.DB, dstTx *sql.Tx, tbl tableSpec,
 	for i := range placeholders {
 		placeholders[i] = "?"
 	}
-	insertQ := fmt.Sprintf(`INSERT OR REPLACE INTO %s (%s) VALUES (%s)`,
-		tbl.name, strings.Join(dstCols, ", "), strings.Join(placeholders, ", "))
+	insertVerb := "INSERT OR REPLACE"
+	if !tbl.instanceKey {
+		// S10：geoip_cache / asn_cache 为全局共享缓存表，导入历史库时不覆盖目标库已有缓存记录。
+		insertVerb = "INSERT OR IGNORE"
+	}
+	insertQ := fmt.Sprintf(`%s INTO %s (%s) VALUES (%s)`,
+		insertVerb, tbl.name, strings.Join(dstCols, ", "), strings.Join(placeholders, ", "))
 
 	stmt, err := dstTx.PrepareContext(ctx, insertQ)
 	if err != nil {
@@ -332,10 +418,15 @@ func copyTable(ctx context.Context, srcDB *sql.DB, dstTx *sql.Tx, tbl tableSpec,
 		} else {
 			copy(execArgs, rawVals)
 		}
-		if _, err := stmt.ExecContext(ctx, execArgs...); err != nil {
+		res, err := stmt.ExecContext(ctx, execArgs...)
+		if err != nil {
 			return count, err
 		}
-		count++
+		if n, raErr := res.RowsAffected(); raErr == nil {
+			count += n
+		} else {
+			count++
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return count, err

@@ -239,6 +239,13 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				httpAddr = DefaultHTTPAddr
 			}
 
+			// 获取数据根目录进程锁，供离线命令（如 traffic import-neko）检测服务是否仍在运行（S10）。
+			releaseServeLock, err := storage.AcquireServeLock(rt.DataRootDir)
+			if err != nil {
+				return fmt.Errorf("acquire data directory lock: %w", err)
+			}
+			defer releaseServeLock()
+
 			// 必须先运行迁移，再初始化依赖集合的服务与主密钥。
 			if err := rt.App.RunAllMigrations(); err != nil {
 				return fmt.Errorf("run migrations: %w", err)
@@ -342,6 +349,9 @@ func (rt *Runtime) newTrafficCommand() *cobra.Command {
 			"Never point --from directly at a running neko-master database file.",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := storage.CheckServeNotRunning(rt.DataRootDir); err != nil {
+				return err
+			}
 			if err := os.MkdirAll(rt.DataRootDir, 0o700); err != nil {
 				return fmt.Errorf("create data root %q: %w", rt.DataRootDir, err)
 			}

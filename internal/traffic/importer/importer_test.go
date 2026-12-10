@@ -6,8 +6,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Derrors/ohmynet/internal/traffic/importer"
 	"github.com/Derrors/ohmynet/internal/traffic/storage"
@@ -125,5 +127,211 @@ func TestImportNekoReadOnlyAtomicAndForceGuard(t *testing.T) {
 	}
 	if rep2.HourlyUpload != 1000 || rep2.HourlyDownload != 5000 {
 		t.Fatalf("force re-import changed totals: %+v", rep2)
+	}
+}
+
+func listDirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	slices.Sort(names)
+	return names
+}
+
+// TestImportNekoDoesNotTouchSourceWALDirAndPreservesWALData 验证 M2：
+// 1. WAL 模式源库即使原本没有 -wal/-shm，导入前后源目录文件列表和 mtime 必须完全不变；
+// 2. 带有未 checkpoint -wal 的源库能够完整导入 WAL 中的最新数据，且仍不修改源目录；
+// 3. 损坏源库在 integrity_check 阶段被拒绝。
+func TestImportNekoDoesNotTouchSourceWALDirAndPreservesWALData(t *testing.T) {
+	ctx := context.Background()
+
+	// 场景 1：WAL 模式源库（已关闭，无 -wal/-shm 文件）
+	srcDir1 := filepath.Join(t.TempDir(), "src-wal-clean")
+	if err := os.MkdirAll(srcDir1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcPath1 := filepath.Join(srcDir1, "stats.db")
+	createFakeNekoDB(t, srcPath1)
+	wdb, err := sql.Open("sqlite", srcPath1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wdb.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+		t.Fatal(err)
+	}
+	if err := wdb.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// 确认源目录此时确实只有 stats.db（无 -wal/-shm）
+	_ = os.Remove(srcPath1 + "-wal")
+	_ = os.Remove(srcPath1 + "-shm")
+
+	// 固定源文件和源目录 mtime 为过去时间，便于精确断言导入不会触碰源目录。
+	fixedTime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Chtimes(srcPath1, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(srcDir1, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	beforeFiles1 := listDirNames(t, srcDir1)
+	beforeFileStat1, _ := os.Stat(srcPath1)
+	beforeDirStat1, _ := os.Stat(srcDir1)
+
+	dstDB1, err := storage.Open(filepath.Join(t.TempDir(), "traffic.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstDB1.Close()
+
+	rep1, err := importer.ImportNeko(ctx, dstDB1, importer.Options{
+		FromPath:   srcPath1,
+		BackendID:  1,
+		InstanceID: "inst-wal-clean",
+	})
+	if err != nil {
+		t.Fatalf("ImportNeko on clean WAL db failed: %v", err)
+	}
+	if rep1.HourlyDownload != 5000 {
+		t.Fatalf("unexpected imported download: %+v", rep1)
+	}
+
+	afterFiles1 := listDirNames(t, srcDir1)
+	afterFileStat1, _ := os.Stat(srcPath1)
+	afterDirStat1, _ := os.Stat(srcDir1)
+	if !slices.Equal(beforeFiles1, afterFiles1) {
+		t.Fatalf("source directory files changed after import! before=%v after=%v", beforeFiles1, afterFiles1)
+	}
+	if !beforeFileStat1.ModTime().Equal(afterFileStat1.ModTime()) {
+		t.Fatalf("source db mtime changed: before=%v after=%v", beforeFileStat1.ModTime(), afterFileStat1.ModTime())
+	}
+	if !beforeDirStat1.ModTime().Equal(afterDirStat1.ModTime()) {
+		t.Fatalf("source dir mtime changed: before=%v after=%v", beforeDirStat1.ModTime(), afterDirStat1.ModTime())
+	}
+
+	// 场景 2：WAL 模式源库含未 checkpoint 的 -wal 数据（模拟运行中副本）
+	srcDir2 := filepath.Join(t.TempDir(), "src-wal-dirty")
+	if err := os.MkdirAll(srcDir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcPath2 := filepath.Join(srcDir2, "stats.db")
+	createFakeNekoDB(t, srcPath2)
+	liveDB, err := sql.Open("sqlite", srcPath2+"?_pragma=journal_mode(WAL)&_pragma=wal_autocheckpoint(0)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := liveDB.Exec(`INSERT INTO hourly_stats VALUES (1, '2026-12-09T11:00:00', 2222, 8888, 7)`); err != nil {
+		t.Fatal(err)
+	}
+	// 保持 liveDB 打开（此时新数据仅在 stats.db-wal 中，尚未刷回主文件）。
+	defer liveDB.Close()
+
+	dstDB2, err := storage.Open(filepath.Join(t.TempDir(), "traffic.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstDB2.Close()
+
+	rep2, err := importer.ImportNeko(ctx, dstDB2, importer.Options{
+		FromPath:   srcPath2,
+		BackendID:  1,
+		InstanceID: "inst-wal-dirty",
+	})
+	if err != nil {
+		t.Fatalf("ImportNeko on uncheckpointed WAL db failed: %v", err)
+	}
+	if rep2.HourlyDownload != 5000+8888 || rep2.HourlyUpload != 1000+2222 {
+		t.Fatalf("expected WAL data to be imported (up=3222 down=13888), got %+v", rep2)
+	}
+
+	// 场景 3：损坏数据库文件被 PRAGMA integrity_check 拒绝
+	corruptPath := filepath.Join(t.TempDir(), "corrupt.db")
+	if err := os.WriteFile(corruptPath, []byte("this is definitely not a valid sqlite database"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := importer.ImportNeko(ctx, dstDB1, importer.Options{
+		FromPath:   corruptPath,
+		BackendID:  1,
+		InstanceID: "inst-corrupt",
+	}); err == nil {
+		t.Fatalf("expected corrupt source db to be rejected")
+	}
+}
+
+// TestImportNekoPreservesExistingGeoCacheAndRefusesRunningServer 验证 S10：
+// 1. geoip_cache / asn_cache 使用 INSERT OR IGNORE，绝不覆盖目标库已有缓存；
+// 2. 目标目录被 ohmynet serve 锁占用时拒绝导入，释放锁后正常成功。
+func TestImportNekoPreservesExistingGeoCacheAndRefusesRunningServer(t *testing.T) {
+	ctx := context.Background()
+	srcPath := filepath.Join(t.TempDir(), "neko.db")
+	createFakeNekoDB(t, srcPath)
+
+	targetDir := t.TempDir()
+	dstPath := filepath.Join(targetDir, "traffic.db")
+	dstDB, err := storage.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstDB.Close()
+
+	// 预置目标库中 203.0.113.10 的更新缓存值（与源库的 Seattle / Example Org 不同）。
+	if _, err := dstDB.WriteDB().Exec(`
+		INSERT INTO geoip_cache (ip, country, country_name, city, asn, as_name, as_domain, continent, continent_name, queried_at)
+		VALUES ('203.0.113.10', 'JP', 'Japan', 'Tokyo', 'AS64511', 'Local Newer Org', 'newer.example.com', 'AS', 'Asia', '2026-12-10T00:00:00Z')
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dstDB.WriteDB().Exec(`
+		INSERT INTO asn_cache (ip, asn, org, queried_at)
+		VALUES ('203.0.113.10', 'AS64511', 'Local Newer Org', '2026-12-10T00:00:00Z')
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 模拟 ohmynet serve 正在运行（持有数据目录独占锁）：ImportNeko 必须拒绝并返回 ErrServeRunning！
+	releaseLock, err := storage.AcquireServeLock(targetDir)
+	if err != nil {
+		t.Fatalf("AcquireServeLock failed: %v", err)
+	}
+	_, err = importer.ImportNeko(ctx, dstDB, importer.Options{
+		FromPath:   srcPath,
+		BackendID:  1,
+		InstanceID: "inst-lock-test",
+	})
+	if !errors.Is(err, storage.ErrServeRunning) {
+		releaseLock()
+		t.Fatalf("expected ErrServeRunning while serve lock held, got %v", err)
+	}
+	releaseLock()
+
+	// 2. 释放锁后导入成功，且既有 geoip_cache / asn_cache 未被覆盖。
+	rep, err := importer.ImportNeko(ctx, dstDB, importer.Options{
+		FromPath:   srcPath,
+		BackendID:  1,
+		InstanceID: "inst-lock-test",
+	})
+	if err != nil {
+		t.Fatalf("ImportNeko after lock release failed: %v", err)
+	}
+	if rep.TableRows["geoip_cache"] != 0 || rep.TableRows["asn_cache"] != 0 {
+		t.Fatalf("expected 0 overwritten cache rows with INSERT OR IGNORE, got geoip=%d asn=%d",
+			rep.TableRows["geoip_cache"], rep.TableRows["asn_cache"])
+	}
+
+	var city, asnOrg string
+	if err := dstDB.ReadDB().QueryRow(`SELECT city FROM geoip_cache WHERE ip = '203.0.113.10'`).Scan(&city); err != nil {
+		t.Fatal(err)
+	}
+	if err := dstDB.ReadDB().QueryRow(`SELECT org FROM asn_cache WHERE ip = '203.0.113.10'`).Scan(&asnOrg); err != nil {
+		t.Fatal(err)
+	}
+	if city != "Tokyo" || asnOrg != "Local Newer Org" {
+		t.Fatalf("existing cache was overwritten! city=%q asnOrg=%q", city, asnOrg)
 	}
 }
