@@ -20,6 +20,7 @@ const (
 	defaultHTTPTimeout    = 8 * time.Second
 	defaultDialTimeout    = 10 * time.Second
 	maxVersionBodyBytes   = 64 * 1024
+	maxGatewayBodyBytes   = 16 * 1024 * 1024 // 兼容包含数千规则与数百代理节点的 controller JSON 响应
 	maxWSMessageReadBytes = 32 * 1024 * 1024 // 兼容数千并发连接的大型 /connections 帧
 )
 
@@ -78,11 +79,19 @@ func ValidateControllerURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
-// DoReadOnlyJSON 执行经过方法白名单校验的只读 HTTP 请求（仅允许 GET）。
+// DoReadOnlyJSON 执行经过方法白名单校验的只读 HTTP 请求（仅允许 GET，响应体上限 64 KiB）。
 func (c *ReadOnlyClient) DoReadOnlyJSON(ctx context.Context, method, controllerURL, path, secret string, out any) error {
+	return c.DoReadOnlyJSONWithLimit(ctx, method, controllerURL, path, secret, maxVersionBodyBytes, out)
+}
+
+// DoReadOnlyJSONWithLimit 执行经过方法白名单校验的只读 HTTP 请求（仅允许 GET），并限制响应体最大字节数。
+func (c *ReadOnlyClient) DoReadOnlyJSONWithLimit(ctx context.Context, method, controllerURL, path, secret string, maxBytes int64, out any) error {
 	upperMethod := strings.ToUpper(strings.TrimSpace(method))
 	if !allowedControllerMethods[upperMethod] {
 		return fmt.Errorf("%w: method %q is not in read-only whitelist", ErrWriteMethodForbidden, upperMethod)
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxVersionBodyBytes
 	}
 
 	baseURL, err := ValidateControllerURL(controllerURL)
@@ -113,9 +122,12 @@ func (c *ReadOnlyClient) DoReadOnlyJSON(ctx context.Context, method, controllerU
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxVersionBodyBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return fmt.Errorf("read mihomo controller response: %w", err)
+	}
+	if int64(len(body)) > maxBytes {
+		return fmt.Errorf("mihomo controller %s response exceeds size limit (%d bytes)", path, maxBytes)
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return fmt.Errorf("mihomo controller authentication failed (HTTP %d)", resp.StatusCode)

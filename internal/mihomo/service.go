@@ -35,12 +35,14 @@ type InstanceHooks struct {
 
 // ServiceConfig 配置 mihomo 实例管理与共享连接服务。
 type ServiceConfig struct {
-	App        core.App
-	NetMgr     *netx.Manager
-	Secrets    SecretStore
-	Audit      audit.Recorder
-	Logger     *slog.Logger
-	HubOptions *HubOptions
+	App             core.App
+	NetMgr          *netx.Manager
+	Secrets         SecretStore
+	Audit           audit.Recorder
+	Logger          *slog.Logger
+	HubOptions      *HubOptions
+	GatewayCacheTTL time.Duration
+	GatewayNow      func() time.Time
 }
 
 // Service 管理 mihomo_instances CRUD、只读连通测试与共享 /connections 订阅 Hub。
@@ -51,6 +53,7 @@ type Service struct {
 	logger  *slog.Logger
 	client  *ReadOnlyClient
 	hub     *Hub
+	gwCache *gatewayCache
 
 	hooksMu sync.RWMutex
 	hooks   []InstanceHooks
@@ -72,6 +75,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		audit:   cfg.Audit,
 		logger:  logger,
 		client:  client,
+		gwCache: newGatewayCache(cfg.GatewayCacheTTL, cfg.GatewayNow),
 	}
 
 	hubOpts := HubOptions{
@@ -144,6 +148,9 @@ func (s *Service) NotifySecretChanged(secretID string) {
 		return
 	}
 	for _, r := range recs {
+		if s.gwCache != nil {
+			s.gwCache.invalidateInstance(r.Id)
+		}
 		s.hub.NotifyInstanceChanged(r.Id)
 	}
 }
@@ -364,6 +371,9 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	}
 
 	dto := s.recordToDTO(ctx, rec)
+	if s.gwCache != nil {
+		s.gwCache.invalidateInstance(rec.Id)
+	}
 	s.hub.NotifyInstanceChanged(rec.Id)
 	s.notifyChanged(dto)
 	s.recordAudit(ctx, audit.Event{
@@ -403,7 +413,10 @@ func (s *Service) DeleteInstance(ctx context.Context, actor, ip, id string, dele
 		}
 	}
 
-	// 2. 强制断开该实例在 Hub 中的连接并清理指标。
+	// 2. 强制断开该实例在 Hub 中的连接并清理指标与 gateway 缓存。
+	if s.gwCache != nil {
+		s.gwCache.invalidateInstance(id)
+	}
 	s.hub.DisconnectInstance(id)
 
 	// 3. 删除实例记录并写入审计日志。

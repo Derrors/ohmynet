@@ -5,9 +5,10 @@
  * Adapted: React Router navigation, ohmynet IA (docs/design.md §6), no PWA.
  */
 
+import { useState } from "react";
 import { NavLink, useLocation } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { LogOut } from "lucide-react";
+import { ChevronDown, LogOut } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
   Tooltip,
@@ -30,6 +31,9 @@ export function Navigation({
 }: NavigationProps) {
   const { t } = useTranslation();
   const location = useLocation();
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(
+    {},
+  );
 
   const statusClass =
     healthStatus === "healthy"
@@ -115,25 +119,88 @@ export function Navigation({
         </div>
 
         {/* Nav Items */}
-        <nav className="flex-1 p-4 space-y-1 overflow-y-auto" aria-label="Main Navigation">
+        <nav
+          className="flex-1 p-4 space-y-1 overflow-y-auto"
+          aria-label="Main Navigation"
+        >
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = isActivePath(item);
+            const hasChildren = Boolean(item.children && item.children.length > 0);
+            const isExpanded = hasChildren
+              ? (expandedGroups[item.id] ?? active)
+              : false;
+
             return (
-              <NavLink
-                key={item.id}
-                to={item.to}
-                end={item.end}
-                className={cn(
-                  "w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition-all",
-                  active
-                    ? "bg-primary text-primary-foreground shadow-sm"
-                    : "text-muted-foreground hover:bg-secondary hover:text-foreground",
+              <div key={item.id} className="space-y-1">
+                <div className="flex items-center gap-1">
+                  <NavLink
+                    to={item.to}
+                    end={item.end}
+                    className={cn(
+                      "flex-1 min-w-0 flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition-all",
+                      active
+                        ? "bg-primary text-primary-foreground shadow-sm"
+                        : "text-muted-foreground hover:bg-secondary hover:text-foreground",
+                    )}
+                  >
+                    <Icon className="w-5 h-5 shrink-0" />
+                    <span className="truncate">{t(`nav.${item.id}`)}</span>
+                  </NavLink>
+                  {hasChildren && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedGroups((prev) => ({
+                          ...prev,
+                          [item.id]: !isExpanded,
+                        }))
+                      }
+                      aria-label={t(`nav.${item.id}`)}
+                      aria-expanded={isExpanded}
+                      className={cn(
+                        "p-2 rounded-lg transition-colors cursor-pointer",
+                        active
+                          ? "text-primary hover:bg-primary/10"
+                          : "text-muted-foreground hover:bg-secondary hover:text-foreground",
+                      )}
+                    >
+                      <ChevronDown
+                        className={cn(
+                          "w-4 h-4 transition-transform duration-200",
+                          isExpanded && "rotate-180",
+                        )}
+                      />
+                    </button>
+                  )}
+                </div>
+
+                {hasChildren && isExpanded && (
+                  <div className="ml-4 pl-3 border-l border-border/50 space-y-0.5 py-0.5">
+                    {item.children!.map((child) => {
+                      const ChildIcon = child.icon;
+                      return (
+                        <NavLink
+                          key={child.id}
+                          to={child.to}
+                          end={child.end}
+                          className={({ isActive }) =>
+                            cn(
+                              "w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all",
+                              isActive
+                                ? "bg-secondary text-foreground shadow-2xs"
+                                : "text-muted-foreground hover:bg-secondary/60 hover:text-foreground",
+                            )
+                          }
+                        >
+                          <ChildIcon className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">{t(child.labelKey)}</span>
+                        </NavLink>
+                      );
+                    })}
+                  </div>
                 )}
-              >
-                <Icon className="w-5 h-5 shrink-0" />
-                <span className="truncate">{t(`nav.${item.id}`)}</span>
-              </NavLink>
+              </div>
             );
           })}
         </nav>

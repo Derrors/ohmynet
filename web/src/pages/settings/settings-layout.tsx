@@ -1,16 +1,36 @@
 import { NavLink, Outlet } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { KeyRound, ScrollText, Palette } from "lucide-react";
+import {
+  Activity,
+  KeyRound,
+  Palette,
+  ScrollText,
+  Server,
+  type LucideIcon,
+} from "lucide-react";
+import { useAuth } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 
-const SETTINGS_TABS = [
+interface SettingsTab {
+  id: string;
+  to: string;
+  icon: LucideIcon;
+  adminOnly?: boolean;
+}
+
+const SETTINGS_TABS: SettingsTab[] = [
   { id: "secrets", to: "/settings/secrets", icon: KeyRound },
+  { id: "mihomo", to: "/settings/mihomo", icon: Server, adminOnly: true },
+  { id: "traffic", to: "/settings/traffic", icon: Activity, adminOnly: true },
   { id: "audit", to: "/settings/audit", icon: ScrollText },
   { id: "appearance", to: "/settings/appearance", icon: Palette },
 ];
 
 export function SettingsLayout() {
   const { t } = useTranslation();
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
+  const visibleTabs = SETTINGS_TABS.filter((tab) => !tab.adminOnly || isAdmin);
 
   return (
     <div className="space-y-6">
@@ -26,7 +46,7 @@ export function SettingsLayout() {
       {/* Sub-navigation tabs */}
       <div className="overflow-x-auto pb-1">
         <div className="inline-flex items-center gap-1 rounded-xl bg-muted/80 p-1 border border-border/50">
-          {SETTINGS_TABS.map((tab) => {
+          {visibleTabs.map((tab) => {
             const Icon = tab.icon;
             return (
               <NavLink

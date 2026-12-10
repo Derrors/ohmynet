@@ -69,6 +69,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     void refresh();
   }, [refresh]);
 
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onUnauthorized = () => {
+      setStoredToken(null);
+      setUser(null);
+    };
+    window.addEventListener("ohmynet:unauthorized", onUnauthorized);
+    return () => {
+      window.removeEventListener("ohmynet:unauthorized", onUnauthorized);
+    };
+  }, []);
+
   const setup = React.useCallback(
     async (token: string, email: string, password: string, name: string) => {
       const res = await api.setup({ token, email, password, name });

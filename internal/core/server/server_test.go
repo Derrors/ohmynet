@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -875,8 +876,8 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 	if _, err := runner.Up(); err != nil {
 		t.Fatal(err)
 	}
-	// 回滚最后 1 条（1700000004）以模拟升级前状态
-	if _, err := runner.Down(1); err != nil {
+	// 清除 1700000004 迁移记录以模拟升级前状态（不依赖后续迁移数量）
+	if _, err := app.DB().NewQuery(`DELETE FROM {{_migrations}} WHERE [[file]] LIKE '1700000004_%'`).Execute(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1097,5 +1098,275 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 			t.Fatalf("expected badInst to reconnect after fixing secret kind, got status=%+v", hs)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestFrontendHTMLCSPHeaderAndDeviceRouteWiring 验证 M2b §3.3 与 §4.2：
+// 1. 前端 HTML 响应（根路径、SPA 路由回退）带有严格 Content-Security-Policy 头，含全部必选指令且不含 unsafe-eval；
+// 2. connect-src 按请求 Host 动态补齐 ws:/wss:，且恶意 Host 头被过滤防止 CSP 注入；
+// 3. /api/devices 路由已正确装配。
+func TestFrontendHTMLCSPHeaderAndDeviceRouteWiring(t *testing.T) {
+	_, mux := setupServerTestMux(t)
+
+	for _, p := range []string{"/", "/traffic", "/traffic/domains", "/devices"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787"+p, nil)
+		req.Host = "127.0.0.1:8787"
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s expected 200, got %d", p, rec.Code)
+		}
+		csp := rec.Header().Get("Content-Security-Policy")
+		if csp == "" {
+			t.Fatalf("GET %s missing Content-Security-Policy header", p)
+		}
+		for _, directive := range []string{
+			"default-src 'self'",
+			"img-src 'self' data:",
+			"connect-src 'self' ws://127.0.0.1:8787 wss://127.0.0.1:8787",
+			"style-src 'self' 'unsafe-inline'",
+			"object-src 'none'",
+			"base-uri 'self'",
+			"frame-ancestors 'none'",
+		} {
+			if !strings.Contains(csp, directive) {
+				t.Fatalf("GET %s CSP missing directive %q: %s", p, directive, csp)
+			}
+		}
+		if strings.Contains(csp, "unsafe-eval") {
+			t.Fatalf("GET %s CSP must NOT contain unsafe-eval: %s", p, csp)
+		}
+	}
+
+	// HTTPS 反代头仅下发 wss://
+	reqHTTPS := httptest.NewRequest(http.MethodGet, "http://nas.example.com/traffic", nil)
+	reqHTTPS.Host = "nas.example.com"
+	reqHTTPS.Header.Set("X-Forwarded-Proto", "https")
+	recHTTPS := httptest.NewRecorder()
+	mux.ServeHTTP(recHTTPS, reqHTTPS)
+	if csp := recHTTPS.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "connect-src 'self' wss://nas.example.com;") {
+		t.Fatalf("expected wss-only connect-src under X-Forwarded-Proto=https, got: %s", csp)
+	}
+
+	// 恶意 Host 头（含分号/空格试图注入指令）必须被忽略回退到 'self'
+	reqEvil := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/", nil)
+	reqEvil.Host = "evil.example.com; script-src 'unsafe-eval'"
+	recEvil := httptest.NewRecorder()
+	mux.ServeHTTP(recEvil, reqEvil)
+	if csp := recEvil.Header().Get("Content-Security-Policy"); strings.Contains(csp, "evil.example.com") || strings.Contains(csp, "unsafe-eval") {
+		t.Fatalf("malicious Host header injected into CSP: %s", csp)
+	}
+
+	// /api/devices 已挂载并要求登录（未登录返回 401 而非 SPA 200）
+	reqDev := httptest.NewRequest(http.MethodGet, "/api/devices", nil)
+	recDev := httptest.NewRecorder()
+	mux.ServeHTTP(recDev, reqDev)
+	if recDev.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/devices without auth expected 401, got %d", recDev.Code)
+	}
+}
+
+// TestAPICreatedMihomoInstanceExactReconciliation 验证 R2-M1：
+// 通过 HTTP POST /api/mihomo/instances 动态创建并启用实例后，仅建立 1 条 Hub WS 订阅、
+// 仅运行 1 个采集器，且 summary 与 chain-flow-all DAG 每个节点的字节与连接数与上游流精确对账（零重复计数）。
+func TestAPICreatedMihomoInstanceExactReconciliation(t *testing.T) {
+	app, svcs, mux := setupServerTestEnv(t)
+
+	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	adminRec := core.NewRecord(usersCol)
+	adminRec.SetEmail("r2m1-admin@example.com")
+	adminRec.SetPassword("StrongPass123!")
+	adminRec.Set("role", "admin")
+	if err := app.Save(adminRec); err != nil {
+		t.Fatal(err)
+	}
+	adminTok, err := adminRec.NewAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wsConnects atomic.Int64
+	var activeWS atomic.Int64
+	var maxConcurrentWS atomic.Int64
+	allSent := make(chan struct{})
+	var closeSent atomic.Bool
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/version" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":"mock-r2m1","meta":true}`))
+			return
+		}
+		if r.URL.Path != "/connections" {
+			http.NotFound(w, r)
+			return
+		}
+		wsConnects.Add(1)
+		cur := activeWS.Add(1)
+		for {
+			prev := maxConcurrentWS.Load()
+			if cur <= prev || maxConcurrentWS.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer activeWS.Add(-1)
+
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		// 使用略晚于建连的时间戳，确保全部 3 条连接均被正常计入（而非基线化）
+		start := time.Now().UTC().Add(50 * time.Millisecond).Format(time.RFC3339Nano)
+		frames := []string{
+			`{"downloadTotal":30000,"uploadTotal":3000,"connections":[` +
+				`{"id":"c1","metadata":{"network":"tcp","sourceIP":"192.0.2.10","destinationIP":"198.51.100.1","host":"a.example.com"},"upload":1000,"download":10000,"start":"` + start + `","chains":["NodeUS-01","Auto","Proxy"],"rule":"RuleSet","rulePayload":"Global"},` +
+				`{"id":"c2","metadata":{"network":"tcp","sourceIP":"192.0.2.10","destinationIP":"198.51.100.2","host":"b.example.com"},"upload":1000,"download":10000,"start":"` + start + `","chains":["NodeJP-02","Auto","Proxy"],"rule":"RuleSet","rulePayload":"Media"},` +
+				`{"id":"c3","metadata":{"network":"tcp","sourceIP":"192.0.2.11","destinationIP":"198.51.100.3","host":"c.example.com"},"upload":1000,"download":10000,"start":"` + start + `","chains":["DIRECT"],"rule":"Match","rulePayload":""}` +
+				`]}`,
+			`{"downloadTotal":60000,"uploadTotal":6000,"connections":[` +
+				`{"id":"c1","metadata":{"network":"tcp","sourceIP":"192.0.2.10","destinationIP":"198.51.100.1","host":"a.example.com"},"upload":3000,"download":30000,"start":"` + start + `","chains":["NodeUS-01","Auto","Proxy"],"rule":"RuleSet","rulePayload":"Global"},` +
+				`{"id":"c2","metadata":{"network":"tcp","sourceIP":"192.0.2.10","destinationIP":"198.51.100.2","host":"b.example.com"},"upload":2000,"download":20000,"start":"` + start + `","chains":["NodeJP-02","Auto","Proxy"],"rule":"RuleSet","rulePayload":"Media"},` +
+				`{"id":"c3","metadata":{"network":"tcp","sourceIP":"192.0.2.11","destinationIP":"198.51.100.3","host":"c.example.com"},"upload":1000,"download":10000,"start":"` + start + `","chains":["DIRECT"],"rule":"Match","rulePayload":""}` +
+				`]}`,
+		}
+		for _, f := range frames {
+			if err := conn.Write(r.Context(), websocket.MessageText, []byte(f)); err != nil {
+				return
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		if closeSent.CompareAndSwap(false, true) {
+			close(allSent)
+		}
+		for {
+			if _, _, err := conn.Read(r.Context()); err != nil {
+				return
+			}
+		}
+	}))
+	defer mockSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svcs.Traffic.Start(ctx)
+
+	// 1. 通过 HTTP API 动态创建并启用 mihomo 实例
+	createBody := `{"name":"API Created Mock","controller_url":"` + mockSrv.URL + `","enabled":true,"collect_traffic":true}`
+	createReq := httptest.NewRequest(http.MethodPost, "/api/mihomo/instances", strings.NewReader(createBody))
+	createReq.Header.Set("Authorization", "Bearer "+adminTok)
+	createReq.Header.Set("Content-Type", "application/json")
+	createRec := httptest.NewRecorder()
+	mux.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/mihomo/instances failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil || created.ID == "" {
+		t.Fatalf("invalid create response: %s", createRec.Body.String())
+	}
+
+	// 等待 2 帧全部发出并被采集器处理
+	select {
+	case <-allSent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for mock frames")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		sReq := httptest.NewRequest(http.MethodGet, "/api/traffic/summary?instance="+created.ID, nil)
+		sReq.Header.Set("Authorization", "Bearer "+adminTok)
+		sRec := httptest.NewRecorder()
+		mux.ServeHTTP(sRec, sReq)
+		var sum struct {
+			TotalDownload    int64 `json:"totalDownload"`
+			TotalUpload      int64 `json:"totalUpload"`
+			TotalConnections int64 `json:"totalConnections"`
+		}
+		if err := json.Unmarshal(sRec.Body.Bytes(), &sum); err == nil && sum.TotalDownload == 60000 {
+			if sum.TotalUpload != 6000 || sum.TotalConnections != 3 {
+				t.Fatalf("unexpected summary totals: %+v", sum)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for exact summary 60000/6000/3, last=%s", sRec.Body.String())
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	// 2. 断言创建后仅存在 1 次 WS 连接且最大并发连接数为 1（绝无重复采集器或重复订阅）
+	if got := wsConnects.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 WS connect after POST create, got %d", got)
+	}
+	if got := maxConcurrentWS.Load(); got != 1 {
+		t.Fatalf("expected max concurrent WS == 1, got %d", got)
+	}
+
+	// 3. 验证 chain-flow-all DAG 每个节点的非对称字节分配与连接数完全精确
+	dagReq := httptest.NewRequest(http.MethodGet, "/api/traffic/rules/chain-flow-all?instance="+created.ID, nil)
+	dagReq.Header.Set("Authorization", "Bearer "+adminTok)
+	dagRec := httptest.NewRecorder()
+	mux.ServeHTTP(dagRec, dagReq)
+	if dagRec.Code != http.StatusOK {
+		t.Fatalf("GET chain-flow-all failed: %d %s", dagRec.Code, dagRec.Body.String())
+	}
+	var dag struct {
+		Nodes []struct {
+			Name             string `json:"name"`
+			TotalDownload    int64  `json:"totalDownload"`
+			TotalUpload      int64  `json:"totalUpload"`
+			TotalConnections int64  `json:"totalConnections"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(dagRec.Body.Bytes(), &dag); err != nil {
+		t.Fatalf("decode chain-flow-all: %v", err)
+	}
+	wantNodes := map[string][3]int64{
+		"Proxy":     {50000, 5000, 2},
+		"Auto":      {50000, 5000, 2},
+		"NodeUS-01": {30000, 3000, 1},
+		"NodeJP-02": {20000, 2000, 1},
+		"Match":     {10000, 1000, 1},
+		"DIRECT":    {10000, 1000, 1},
+	}
+	if len(dag.Nodes) != len(wantNodes) {
+		t.Fatalf("expected %d DAG nodes, got %d: %+v", len(wantNodes), len(dag.Nodes), dag.Nodes)
+	}
+	for _, n := range dag.Nodes {
+		want, ok := wantNodes[n.Name]
+		if !ok {
+			t.Fatalf("unexpected DAG node %q", n.Name)
+		}
+		got := [3]int64{n.TotalDownload, n.TotalUpload, n.TotalConnections}
+		if got != want {
+			t.Fatalf("DAG node %q mismatch: got (down=%d, up=%d, conns=%d), want %+v",
+				n.Name, got[0], got[1], got[2], want)
+		}
+	}
+
+	// 4. 更新实例元数据（PUT）只触发单连接重载，重载后活跃 WS 连接数仍保持 1（旧连接被关闭，不会叠加双连接）
+	updateBody := `{"name":"API Created Mock Renamed","controller_url":"` + mockSrv.URL + `","enabled":true,"collect_traffic":true}`
+	updReq := httptest.NewRequest(http.MethodPut, "/api/mihomo/instances/"+created.ID, strings.NewReader(updateBody))
+	updReq.Header.Set("Authorization", "Bearer "+adminTok)
+	updReq.Header.Set("Content-Type", "application/json")
+	updRec := httptest.NewRecorder()
+	mux.ServeHTTP(updRec, updReq)
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/mihomo/instances failed: %d %s", updRec.Code, updRec.Body.String())
+	}
+	reloadDeadline := time.Now().Add(3 * time.Second)
+	for {
+		if activeWS.Load() == 1 && wsConnects.Load() == 2 {
+			break
+		}
+		if time.Now().After(reloadDeadline) {
+			t.Fatalf("expected activeWS==1 and wsConnects==2 after PUT reload, got active=%d total=%d", activeWS.Load(), wsConnects.Load())
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }

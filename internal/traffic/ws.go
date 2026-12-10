@@ -40,6 +40,14 @@ const (
 // ErrWSTicketRateLimited 表示单用户短时间内申请过多一次性 WS 票据（S1）。
 var ErrWSTicketRateLimited = errors.New("too many WebSocket ticket requests, please retry later")
 
+// WSTicketRateLimitError 携带按滑动窗口计算的精确退避等待秒数（M6）。
+type WSTicketRateLimitError struct {
+	RetryAfterSeconds int
+}
+
+func (e *WSTicketRateLimitError) Error() string { return ErrWSTicketRateLimited.Error() }
+func (e *WSTicketRateLimitError) Unwrap() error { return ErrWSTicketRateLimited }
+
 // WSTicketResponse 为 POST /api/traffic/ws-ticket 返回结构。
 type WSTicketResponse struct {
 	Ticket    string `json:"ticket"`
@@ -233,8 +241,17 @@ func (s *WSServer) IssueTicket(userID, tokenKey string) (WSTicketResponse, error
 	hist = hist[keepFrom:]
 	if len(hist) >= maxWSTicketsPerUserPerMin {
 		s.ticketRate[userID] = hist
+		retrySec := 60
+		if len(hist) > 0 {
+			rem := hist[0].Add(wsTicketRateWindow).Sub(now)
+			if sec := int(math.Ceil(rem.Seconds())); sec > 0 && sec <= 60 {
+				retrySec = sec
+			} else if sec <= 0 {
+				retrySec = 1
+			}
+		}
 		s.ticketMu.Unlock()
-		return WSTicketResponse{}, ErrWSTicketRateLimited
+		return WSTicketResponse{}, &WSTicketRateLimitError{RetryAfterSeconds: retrySec}
 	}
 	s.ticketRate[userID] = append(hist, now)
 

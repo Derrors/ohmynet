@@ -1,26 +1,81 @@
 import {
-  LayoutDashboard,
   Activity,
+  BarChart3,
   Globe,
-  Route,
-  Smartphone,
   HeartPulse,
+  LayoutDashboard,
+  MapPin,
+  Route,
   Settings,
+  Smartphone,
+  Waypoints,
   type LucideIcon,
 } from "lucide-react";
+
+export interface NavChildItem {
+  id: string;
+  labelKey: string;
+  to: string;
+  icon: LucideIcon;
+  end?: boolean;
+}
 
 export interface NavItem {
   id: string;
   to: string;
   icon: LucideIcon;
   end?: boolean;
+  children?: NavChildItem[];
 }
 
 export type HealthStatus = "healthy" | "unhealthy" | "unknown";
 
 export const NAV_ITEMS: NavItem[] = [
   { id: "overview", to: "/", icon: LayoutDashboard, end: true },
-  { id: "traffic", to: "/traffic", icon: Activity },
+  {
+    id: "traffic",
+    to: "/traffic",
+    icon: Activity,
+    children: [
+      {
+        id: "overview",
+        labelKey: "nav.trafficSub.overview",
+        to: "/traffic",
+        icon: BarChart3,
+        end: true,
+      },
+      {
+        id: "domains",
+        labelKey: "nav.trafficSub.domains",
+        to: "/traffic/domains",
+        icon: Globe,
+      },
+      {
+        id: "countries",
+        labelKey: "nav.trafficSub.countries",
+        to: "/traffic/countries",
+        icon: MapPin,
+      },
+      {
+        id: "proxies",
+        labelKey: "nav.trafficSub.proxies",
+        to: "/traffic/proxies",
+        icon: Waypoints,
+      },
+      {
+        id: "rules",
+        labelKey: "nav.trafficSub.rules",
+        to: "/traffic/rules",
+        icon: Route,
+      },
+      {
+        id: "devices",
+        labelKey: "nav.trafficSub.devices",
+        to: "/traffic/devices",
+        icon: Smartphone,
+      },
+    ],
+  },
   { id: "reachability", to: "/reachability", icon: Globe },
   { id: "proxy", to: "/proxy", icon: Route },
   { id: "devices", to: "/devices", icon: Smartphone },

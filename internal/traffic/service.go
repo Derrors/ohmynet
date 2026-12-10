@@ -52,6 +52,7 @@ type ServiceConfig struct {
 	// 测试调优钩子（零值使用默认值）
 	FlushInterval      time.Duration
 	FlushMaxBufferSize int
+	FaviconOptions     *FaviconProxyOptions
 }
 
 // InstanceStatusView 描述 /api/traffic/status 中单个实例的完整采集与连接指标。
@@ -119,6 +120,7 @@ type Service struct {
 	geo       *geoip.Service
 	retention *retention.Service
 	ws        *WSServer
+	favicon   *faviconProxy
 
 	settingsMu sync.RWMutex
 	settings   Settings
@@ -213,6 +215,44 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		repo.Router().SetMinuteRetentionDays,
 	)
 
+	favOpts := FaviconProxyOptions{
+		NetMgr: cfg.NetMgr,
+		Now:    clock,
+	}
+	if cfg.DataRootDir != "" {
+		favOpts.CacheDir = filepath.Join(cfg.DataRootDir, faviconCacheSubdir)
+	}
+	if cfg.FaviconOptions != nil {
+		override := *cfg.FaviconOptions
+		if override.CacheDir != "" {
+			favOpts.CacheDir = override.CacheDir
+		}
+		if override.NetMgr != nil {
+			favOpts.NetMgr = override.NetMgr
+		}
+		if override.Now != nil {
+			favOpts.Now = override.Now
+		}
+		if override.CacheTTL > 0 {
+			favOpts.CacheTTL = override.CacheTTL
+		}
+		if override.MaxCacheBytes > 0 {
+			favOpts.MaxCacheBytes = override.MaxCacheBytes
+		}
+		if override.FailCooldown > 0 {
+			favOpts.FailCooldown = override.FailCooldown
+		}
+		if override.MaxReqPerMinute > 0 {
+			favOpts.MaxReqPerMinute = override.MaxReqPerMinute
+		}
+		if override.FaviconIMBase != "" {
+			favOpts.FaviconIMBase = override.FaviconIMBase
+		}
+		if override.GoogleBase != "" {
+			favOpts.GoogleBase = override.GoogleBase
+		}
+	}
+
 	svc := &Service{
 		app:                cfg.App,
 		dataRootDir:        cfg.DataRootDir,
@@ -230,6 +270,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		repo:               repo,
 		geo:                geoSvc,
 		retention:          retSvc,
+		favicon:            newFaviconProxy(favOpts),
 		settings:           initialSettings,
 		collectors:         make(map[string]*collector.Collector),
 		instLocks:          make(map[string]*sync.RWMutex),
@@ -413,6 +454,29 @@ func (s *Service) handleInstanceBeforeDelete(ctx context.Context, instanceID str
 // Settings & Status
 // -----------------------------------------------------------------------------
 
+// GetFaviconConfig 返回只读网站图标开关视图（供已登录用户包括 viewer 查询，零出网请求）。
+func (s *Service) GetFaviconConfig() FaviconConfigView {
+	s.settingsMu.RLock()
+	prov := s.settings.FaviconProvider
+	s.settingsMu.RUnlock()
+	if prov == "" {
+		prov = FaviconProviderOff
+	}
+	return FaviconConfigView{
+		Enabled:  prov != FaviconProviderOff,
+		Provider: prov,
+	}
+}
+
+// FetchFavicon 按当前配置代理拉取指定域名的网站图标；关闭时直接返回 ErrFaviconDisabled。
+func (s *Service) FetchFavicon(ctx context.Context, domain string) (*FaviconResult, error) {
+	cfg := s.GetFaviconConfig()
+	if !cfg.Enabled || s.favicon == nil {
+		return nil, ErrFaviconDisabled
+	}
+	return s.favicon.Fetch(ctx, cfg.Provider, domain)
+}
+
 // GetSettings 返回当前生效的流量与 GeoIP 配置及状态（若存在历史不安全 URL 则自动打码，R2 S2）。
 func (s *Service) GetSettings() SettingsResponse {
 	s.settingsMu.RLock()
@@ -454,6 +518,10 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in
 	s.settings = norm
 	s.settingsMu.Unlock()
 
+	if norm.FaviconProvider == FaviconProviderOff && s.favicon != nil {
+		s.favicon.ClearCache()
+	}
+
 	s.geo.UpdateConfig(norm.toGeoIPConfig(s.defaultMMDBDir))
 	s.retention.UpdateConfig(norm.toRetentionConfig())
 	s.repo.Router().SetMinuteRetentionDays(norm.RetentionMinuteDays)
@@ -471,6 +539,7 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in
 				"auto_cleanup":          norm.AutoCleanup,
 				"geoip_mode":            norm.GeoIPMode,
 				"geoip_auto_download":   norm.GeoIPAutoDownload,
+				"favicon_provider":      norm.FaviconProvider,
 			},
 		})
 	}

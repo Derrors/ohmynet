@@ -1,0 +1,270 @@
+import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { getStoredToken } from "./api";
+import { isValidIP } from "./device-ip";
+import { trafficApi } from "./traffic-api";
+import type { FaviconConfigView, FaviconProvider } from "./traffic-types";
+
+export const FAVICON_CONFIG_QUERY_KEY = ["traffic", "favicon-config"] as const;
+export const FAVICON_MEMORY_MAX_ENTRIES = 200;
+export const FAVICON_MEMORY_MAX_BYTES = 4 * 1024 * 1024; // 4 MiB data-URL LRU budget
+export const FAVICON_FAILURE_TTL_MS = 60_000; // 60s failure cache TTL (429/5xx never cached)
+const FAVICON_FAILURE_MAX_ENTRIES = 500;
+
+// 有界 LRU 内存缓存 + 短 TTL 失败冷却表 + 并发去重（M7）
+const faviconDataCache = new Map<string, string>();
+let faviconCacheBytes = 0;
+const faviconFailureCache = new Map<string, number>();
+const faviconInflight = new Map<string, Promise<string | null>>();
+
+export function clearFaviconMemoryCache() {
+  faviconDataCache.clear();
+  faviconCacheBytes = 0;
+  faviconFailureCache.clear();
+  faviconInflight.clear();
+}
+
+export function getFaviconCacheStats() {
+  return {
+    entries: faviconDataCache.size,
+    bytes: faviconCacheBytes,
+    failureEntries: faviconFailureCache.size,
+  };
+}
+
+function getCachedFavicon(
+  cacheKey: string,
+  now = Date.now(),
+): { hit: boolean; value: string | null } {
+  const cached = faviconDataCache.get(cacheKey);
+  if (cached !== undefined) {
+    // LRU touch：移至 Map 尾部标记最近使用
+    faviconDataCache.delete(cacheKey);
+    faviconDataCache.set(cacheKey, cached);
+    return { hit: true, value: cached };
+  }
+  const failUntil = faviconFailureCache.get(cacheKey);
+  if (failUntil !== undefined) {
+    if (now < failUntil) {
+      return { hit: true, value: null };
+    }
+    faviconFailureCache.delete(cacheKey);
+  }
+  return { hit: false, value: null };
+}
+
+function setCachedFavicon(cacheKey: string, dataUrl: string) {
+  faviconFailureCache.delete(cacheKey);
+  const existing = faviconDataCache.get(cacheKey);
+  if (existing !== undefined) {
+    faviconCacheBytes -= existing.length;
+    faviconDataCache.delete(cacheKey);
+  }
+  if (dataUrl.length > FAVICON_MEMORY_MAX_BYTES) {
+    return;
+  }
+  faviconDataCache.set(cacheKey, dataUrl);
+  faviconCacheBytes += dataUrl.length;
+
+  while (
+    faviconDataCache.size > FAVICON_MEMORY_MAX_ENTRIES ||
+    faviconCacheBytes > FAVICON_MEMORY_MAX_BYTES
+  ) {
+    const oldestKey = faviconDataCache.keys().next().value as
+      | string
+      | undefined;
+    if (oldestKey === undefined) break;
+    const oldestVal = faviconDataCache.get(oldestKey);
+    faviconDataCache.delete(oldestKey);
+    if (oldestVal !== undefined) {
+      faviconCacheBytes -= oldestVal.length;
+    }
+  }
+}
+
+function setFailedFavicon(cacheKey: string, now = Date.now()) {
+  if (faviconFailureCache.has(cacheKey)) {
+    faviconFailureCache.delete(cacheKey);
+  }
+  faviconFailureCache.set(cacheKey, now + FAVICON_FAILURE_TTL_MS);
+  while (faviconFailureCache.size > FAVICON_FAILURE_MAX_ENTRIES) {
+    const oldestKey = faviconFailureCache.keys().next().value as
+      | string
+      | undefined;
+    if (oldestKey === undefined) break;
+    faviconFailureCache.delete(oldestKey);
+  }
+}
+
+export function cleanFaviconDomain(raw: string): string {
+  return (raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/^www\./, "")
+    .split("/")[0]
+    .replace(/:\d+$/, "")
+    .replace(/\.+$/, "");
+}
+
+function isLookupableDomain(domain: string): boolean {
+  if (!domain || domain.length > 253 || !domain.includes(".")) return false;
+  if (isValidIP(domain)) return false;
+  if (
+    domain === "localhost" ||
+    domain.endsWith(".local") ||
+    domain.endsWith(".lan") ||
+    domain.endsWith(".internal") ||
+    domain.endsWith(".arpa") ||
+    domain.endsWith(".localhost") ||
+    domain.endsWith(".localdomain")
+  ) {
+    return false;
+  }
+  if (!/^[a-z0-9.-]+$/.test(domain)) return false;
+  const labels = domain.split(".");
+  const lastLabel = labels[labels.length - 1] ?? "";
+  if (/^\d+$/.test(lastLabel)) return false;
+  return true;
+}
+
+function blobToDataURL(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === "string") {
+        resolve(reader.result);
+      } else {
+        reject(new Error("failed to encode favicon as data URL"));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("FileReader error"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function fetchFaviconDataURL(
+  provider: FaviconProvider,
+  domain: string,
+): Promise<string | null> {
+  const cacheKey = `${provider}:${domain}`;
+  const cached = getCachedFavicon(cacheKey);
+  if (cached.hit) {
+    return cached.value;
+  }
+
+  const existing = faviconInflight.get(cacheKey);
+  if (existing) {
+    return existing;
+  }
+
+  const promise = (async () => {
+    try {
+      const headers = new Headers();
+      const token = getStoredToken();
+      if (token) {
+        headers.set("Authorization", `Bearer ${token}`);
+      }
+      const res = await fetch(
+        `/api/traffic/favicon?domain=${encodeURIComponent(domain)}`,
+        { headers },
+      );
+      if (!res.ok) {
+        // 429 与 5xx 属于临时故障，绝不缓存，等待后续重试（M7）
+        if (res.status !== 429 && res.status < 500) {
+          setFailedFavicon(cacheKey);
+        }
+        return null;
+      }
+      const ct = (res.headers.get("Content-Type") || "").toLowerCase();
+      if (!ct.startsWith("image/") || ct.includes("svg")) {
+        setFailedFavicon(cacheKey);
+        return null;
+      }
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) {
+        setFailedFavicon(cacheKey);
+        return null;
+      }
+      const dataUrl = await blobToDataURL(blob);
+      setCachedFavicon(cacheKey, dataUrl);
+      return dataUrl;
+    } catch {
+      setFailedFavicon(cacheKey);
+      return null;
+    } finally {
+      faviconInflight.delete(cacheKey);
+    }
+  })();
+
+  faviconInflight.set(cacheKey, promise);
+  return promise;
+}
+
+const DEFAULT_FAVICON_CONFIG: FaviconConfigView = {
+  enabled: false,
+  provider: "off",
+};
+
+/**
+ * 查询只读的网站图标开关配置（RequireUser，viewer 可读，零出网）。
+ */
+export function useFaviconConfig(enabled = true) {
+  const query = useQuery({
+    queryKey: FAVICON_CONFIG_QUERY_KEY,
+    queryFn: () => trafficApi.getFaviconConfig(),
+    enabled,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  return query.data ?? DEFAULT_FAVICON_CONFIG;
+}
+
+/**
+ * 为单个域名返回后端代理并转为 data: URI 的图标地址。
+ * - 默认关闭（enabled=false）时绝不发任何 /api/traffic/favicon 请求；
+ * - 同一域名在同一 provider 下做并发去重 + 有界 LRU 内存缓存 + 短 TTL 失败冷却。
+ */
+export function useDomainFavicon(domain: string): {
+  dataUrl: string | null;
+  enabled: boolean;
+} {
+  const config = useFaviconConfig(true);
+  const cleaned = cleanFaviconDomain(domain);
+  const canFetch =
+    config.enabled &&
+    config.provider !== "off" &&
+    isLookupableDomain(cleaned);
+  const cacheKey = `${config.provider}:${cleaned}`;
+
+  const [dataUrl, setDataUrl] = useState<string | null>(() => {
+    if (!canFetch) return null;
+    const cached = getCachedFavicon(cacheKey);
+    return cached.hit ? cached.value : null;
+  });
+
+  useEffect(() => {
+    if (!canFetch) {
+      setDataUrl(null);
+      return;
+    }
+    const cached = getCachedFavicon(cacheKey);
+    if (cached.hit) {
+      setDataUrl(cached.value);
+      return;
+    }
+
+    let cancelled = false;
+    void fetchFaviconDataURL(config.provider, cleaned).then((url) => {
+      if (!cancelled) {
+        setDataUrl(url);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [canFetch, cacheKey, config.provider, cleaned]);
+
+  return { dataUrl: canFetch ? dataUrl : null, enabled: config.enabled };
+}

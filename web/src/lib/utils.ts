@@ -36,6 +36,50 @@ export function formatNumber(num: number): string {
   return num.toString();
 }
 
+export function parseApiTimestamp(dateString: string): Date {
+  const raw = (dateString || "").trim();
+  if (!raw) return new Date(Number.NaN);
+
+  const hasTimezone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(raw);
+  if (hasTimezone) {
+    return new Date(raw);
+  }
+
+  const isoNoTimezone = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(raw);
+  if (isoNoTimezone) {
+    return new Date(`${raw}Z`);
+  }
+
+  const sqliteUtc = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw);
+  if (sqliteUtc) {
+    return new Date(raw.replace(" ", "T") + "Z");
+  }
+
+  return new Date(raw);
+}
+
+export function formatDuration(dateString: string): string {
+  const date = parseApiTimestamp(dateString);
+  if (Number.isNaN(date.getTime())) return "-";
+
+  const now = new Date();
+  const diff = Math.max(0, now.getTime() - date.getTime());
+
+  const seconds = Math.floor(diff / 1000);
+  const minutes = Math.floor(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+  const days = Math.floor(hours / 24);
+
+  if (days > 0) return `${days}d ago`;
+  if (hours > 0) return `${hours}h ago`;
+  if (minutes > 0) return `${minutes}m ago`;
+  return `${seconds}s ago`;
+}
+
+export function formatBytesPerSecond(bytesPerSecond: number): string {
+  return `${formatBytes(bytesPerSecond)}/s`;
+}
+
 export function formatTimestamp(value: string, locale = "zh-CN"): string {
   if (!value) return "-";
   const date = new Date(value);

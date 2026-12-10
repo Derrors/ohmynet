@@ -209,14 +209,122 @@ func (s *Simulator) Stats() SimStats {
 	return st
 }
 
-// Handler 返回提供 /version、/connections (WS)、/stats、/freeze 的 HTTP Handler。
+// Handler 返回提供 /version、/connections (WS)、/proxies、/rules、/providers/proxies、/stats、/freeze 的 HTTP Handler。
 func (s *Simulator) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/version", s.handleVersion)
 	mux.HandleFunc("/connections", s.handleConnections)
+	mux.HandleFunc("/proxies", s.handleProxies)
+	mux.HandleFunc("/rules", s.handleRules)
+	mux.HandleFunc("/providers/proxies", s.handleProviderProxies)
 	mux.HandleFunc("/stats", s.handleStats)
 	mux.HandleFunc("/freeze", s.handleFreeze)
 	return mux
+}
+
+func (s *Simulator) handleProxies(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.authorize(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	resp := map[string]any{
+		"proxies": map[string]any{
+			"Proxy": map[string]any{
+				"name":  "Proxy",
+				"type":  "Selector",
+				"alive": true,
+				"now":   "Auto",
+				"all":   []string{"Auto", "NodeSG-03", "DIRECT"},
+			},
+			"Auto": map[string]any{
+				"name":  "Auto",
+				"type":  "URLTest",
+				"alive": true,
+				"now":   "NodeUS-01",
+				"all":   []string{"NodeUS-01", "NodeJP-02"},
+			},
+			"NodeUS-01": map[string]any{
+				"name":    "NodeUS-01",
+				"type":    "Shadowsocks",
+				"alive":   true,
+				"history": []map[string]any{{"time": now, "delay": 145}},
+			},
+			"NodeJP-02": map[string]any{
+				"name":    "NodeJP-02",
+				"type":    "Shadowsocks",
+				"alive":   true,
+				"history": []map[string]any{{"time": now, "delay": 78}},
+			},
+			"NodeSG-03": map[string]any{
+				"name":    "NodeSG-03",
+				"type":    "VMess",
+				"alive":   true,
+				"history": []map[string]any{{"time": now, "delay": 92}},
+			},
+			"DIRECT": map[string]any{
+				"name":  "DIRECT",
+				"type":  "Direct",
+				"alive": true,
+			},
+		},
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Simulator) handleRules(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.authorize(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	resp := map[string]any{
+		"rules": []map[string]any{
+			{"type": "RuleSet", "payload": "Global", "proxy": "Proxy", "size": 1200},
+			{"type": "RuleSet", "payload": "Media", "proxy": "Proxy", "size": 450},
+			{"type": "DomainSuffix", "payload": "example.com", "proxy": "Proxy"},
+			{"type": "GeoIP", "payload": "LOCAL", "proxy": "DIRECT"},
+			{"type": "Match", "payload": "", "proxy": "DIRECT"},
+		},
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Simulator) handleProviderProxies(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.authorize(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	resp := map[string]any{
+		"providers": map[string]any{
+			"default": map[string]any{
+				"name":        "default",
+				"type":        "Proxy",
+				"vehicleType": "Compatible",
+				"proxies": []map[string]any{
+					{"name": "NodeUS-01", "type": "Shadowsocks", "alive": true, "history": []map[string]any{{"time": now, "delay": 145}}},
+					{"name": "NodeJP-02", "type": "Shadowsocks", "alive": true, "history": []map[string]any{{"time": now, "delay": 78}}},
+					{"name": "NodeSG-03", "type": "VMess", "alive": true, "history": []map[string]any{{"time": now, "delay": 92}}},
+				},
+			},
+		},
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (s *Simulator) authorize(r *http.Request) bool {
