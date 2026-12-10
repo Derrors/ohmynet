@@ -57,10 +57,47 @@ type Plan struct {
 
 // StepResult 记录 Plan 中单一步骤的执行与回滚结果。
 type StepResult struct {
-	Change        Change     `json:"change"`
-	Status        StepStatus `json:"status"`
-	Error         string     `json:"error,omitempty"`
-	RollbackError string     `json:"rollback_error,omitempty"`
+	Change        Change         `json:"change"`
+	Status        StepStatus     `json:"status"`
+	Error         string         `json:"error,omitempty"`
+	RollbackError string         `json:"rollback_error,omitempty"`
+	Warnings      []string       `json:"warnings,omitempty"`
+	Detail        map[string]any `json:"detail,omitempty"`
+}
+
+type stepRecorder struct {
+	warnings []string
+	detail   map[string]any
+}
+
+type stepRecorderKey struct{}
+
+// withStepRecorder 在执行单步变更时绑定上下文记录器，供模块向 StepResult 报告非致命告警与摘要。
+func withStepRecorder(ctx context.Context, rec *stepRecorder) context.Context {
+	return context.WithValue(ctx, stepRecorderKey{}, rec)
+}
+
+// AddStepWarning 在 ApplyChange 执行期间向当前 StepResult 追加一条非致命告警（如策略组选择恢复失败）。
+func AddStepWarning(ctx context.Context, warning string) {
+	if ctx == nil || warning == "" {
+		return
+	}
+	if rec, ok := ctx.Value(stepRecorderKey{}).(*stepRecorder); ok && rec != nil {
+		rec.warnings = append(rec.warnings, warning)
+	}
+}
+
+// SetStepDetail 在 ApplyChange 执行期间向当前 StepResult 附加结构化摘要字段（严禁写入密文或配置正文）。
+func SetStepDetail(ctx context.Context, key string, value any) {
+	if ctx == nil || key == "" {
+		return
+	}
+	if rec, ok := ctx.Value(stepRecorderKey{}).(*stepRecorder); ok && rec != nil {
+		if rec.detail == nil {
+			rec.detail = make(map[string]any)
+		}
+		rec.detail[key] = value
+	}
 }
 
 // ManualAction 表示回滚过程中无法自动恢复、需要人工处理的步骤。

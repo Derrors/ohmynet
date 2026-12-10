@@ -132,15 +132,21 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 			continue
 		}
 
-		if err := resolvedMods[i].ApplyChange(ctx, c); err != nil {
+		rec := &stepRecorder{}
+		stepCtx := withStepRecorder(ctx, rec)
+		if err := resolvedMods[i].ApplyChange(stepCtx, c); err != nil {
 			res.Steps[i].Status = StatusFailed
 			res.Steps[i].Error = err.Error()
+			res.Steps[i].Warnings = rec.warnings
+			res.Steps[i].Detail = rec.detail
 			failedIdx = i
 			execErr = fmt.Errorf("apply step %d (%s/%s): %w", i, c.Module, c.Target, err)
 			break
 		}
 
 		res.Steps[i].Status = StatusApplied
+		res.Steps[i].Warnings = rec.warnings
+		res.Steps[i].Detail = rec.detail
 		appliedIndices = append(appliedIndices, i)
 	}
 
@@ -276,6 +282,12 @@ func (e *Executor) writeAudit(ctx context.Context, actor string, p *Plan, res *R
 		}
 		if st.RollbackError != "" {
 			entry["rollback_error"] = st.RollbackError
+		}
+		if len(st.Warnings) > 0 {
+			entry["warnings"] = st.Warnings
+		}
+		if len(st.Detail) > 0 {
+			entry["detail"] = st.Detail
 		}
 		stepSummary = append(stepSummary, entry)
 	}

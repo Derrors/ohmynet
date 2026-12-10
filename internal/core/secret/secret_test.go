@@ -723,12 +723,16 @@ func TestSecretKindEnumValidationAndAllowedKindsAPI(t *testing.T) {
 		t.Fatalf("expected empty kind to default to generic, got %q", defSec.Kind)
 	}
 
-	// 4. 全部 7 个枚举值（含大写输入）均可正常创建并归一化为小写
+	// 4. 全部枚举值（含大写输入）均可正常创建并归一化为小写
 	for _, k := range secret.AllowedKinds {
+		val := "val-" + k
+		if k == secret.KindBasicAuth {
+			val = `{"username":"alice","password":"demo-pass-val"}`
+		}
 		created, err := secSvc.Create(ctx, "u1", "192.0.2.1", secret.CreateInput{
 			Name:  "enum-" + k,
 			Kind:  strings.ToUpper(k),
-			Value: "val-" + k,
+			Value: val,
 		})
 		if err != nil {
 			t.Fatalf("create with valid kind %q failed: %v", k, err)
@@ -765,5 +769,104 @@ func TestSecretKindEnumValidationAndAllowedKindsAPI(t *testing.T) {
 	_, err = secSvc.Resolve(secret.WithCaller(ctx, "mihomo"), defSec.ID)
 	if !errors.Is(err, secret.ErrScopeMismatch) || !strings.Contains(err.Error(), "密钥类型不符，请把 kind 改为 mihomo") {
 		t.Fatalf("expected actionable scope mismatch error, got: %v", err)
+	}
+}
+
+func TestM3aSecretScopesAndBasicAuthBcrypt(t *testing.T) {
+	_, _, secSvc, _, _ := setupSecretTestEnv(t)
+	ctx := context.Background()
+
+	// 1. 作用域矩阵（M3a §3.1）
+	cases := []struct {
+		module  string
+		kind    string
+		allowed bool
+	}{
+		{"acme", secret.KindACMEAccount, true},
+		{"acme", secret.KindTLSKey, true},
+		{"acme", secret.KindCloudflare, true},
+		{"acme", secret.KindAliyun, true},
+		{"acme", secret.KindDNSPod, true},
+		{"acme", secret.KindGeneric, true},
+		{"acme", secret.KindMihomo, false},
+		{"acme", secret.KindGeoIP, false},
+		{"acme", secret.KindMaxMind, false},
+		{"acme", secret.KindBasicAuth, false},
+
+		{"ingress", secret.KindTLSKey, true},
+		{"ingress", secret.KindBasicAuth, true},
+		{"ingress", secret.KindACMEAccount, false},
+		{"ingress", secret.KindCloudflare, false},
+		{"ingress", secret.KindMihomo, false},
+		{"ingress", secret.KindGeneric, false},
+
+		{"ddns", secret.KindCloudflare, true},
+		{"ddns", secret.KindAliyun, true},
+		{"ddns", secret.KindGeneric, true},
+		{"ddns", secret.KindACMEAccount, false},
+		{"ddns", secret.KindTLSKey, false},
+		{"ddns", secret.KindBasicAuth, false},
+		{"ddns", secret.KindMihomo, false},
+
+		{"mihomo_config", secret.KindMihomo, true},
+		{"mihomo_config", secret.KindTLSKey, false},
+	}
+	for _, tc := range cases {
+		if got := secret.IsKindAllowedForModule(tc.module, tc.kind); got != tc.allowed {
+			t.Errorf("IsKindAllowedForModule(%q, %q) = %v, want %v", tc.module, tc.kind, got, tc.allowed)
+		}
+	}
+
+	// 2. basic_auth 仅存 bcrypt 哈希，永不存明文密码（M3a §4.6 / C3）
+	sentinelPlain := "SENTINEL-BASIC-AUTH-PASS-9942"
+	created, err := secSvc.Create(ctx, "admin1", "192.0.2.1", secret.CreateInput{
+		Name:  "ingress-admin-auth",
+		Kind:  secret.KindBasicAuth,
+		Value: `{"username":"bob","password":"` + sentinelPlain + `"}`,
+	})
+	if err != nil {
+		t.Fatalf("create basic_auth secret: %v", err)
+	}
+
+	// ddns / acme 不得解密 basic_auth
+	for _, deniedMod := range []string{"ddns", "acme", "mihomo", "geoip"} {
+		if _, err := secSvc.Resolve(secret.WithCaller(ctx, deniedMod), created.ID); !errors.Is(err, secret.ErrScopeMismatch) {
+			t.Fatalf("expected ErrScopeMismatch for module %q resolving basic_auth, got %v", deniedMod, err)
+		}
+	}
+
+	// ingress 允许解密，且解密后不含明文密码、仅含 bcrypt 哈希
+	resolved, err := secSvc.Resolve(secret.WithCaller(ctx, "ingress"), created.ID)
+	if err != nil {
+		t.Fatalf("ingress resolve basic_auth failed: %v", err)
+	}
+	if strings.Contains(resolved, sentinelPlain) {
+		t.Fatalf("basic_auth decrypted payload must not contain plaintext password: %s", resolved)
+	}
+	if !strings.Contains(resolved, "$2a$") && !strings.Contains(resolved, "$2b$") {
+		t.Fatalf("expected bcrypt hash in stored basic_auth payload, got: %s", resolved)
+	}
+	if !secret.VerifyBasicAuth(resolved, "bob", sentinelPlain) {
+		t.Fatalf("VerifyBasicAuth failed for valid credentials")
+	}
+	if secret.VerifyBasicAuth(resolved, "bob", "wrong-pass") {
+		t.Fatalf("VerifyBasicAuth unexpectedly succeeded for wrong password")
+	}
+	if secret.VerifyBasicAuth(resolved, "mallory", sentinelPlain) {
+		t.Fatalf("VerifyBasicAuth unexpectedly succeeded for wrong username")
+	}
+
+	// 非法 kind 切换为 basic_auth 不提供新值时必须拒绝
+	other, err := secSvc.Create(ctx, "admin1", "192.0.2.1", secret.CreateInput{
+		Name:  "plain-generic",
+		Kind:  secret.KindGeneric,
+		Value: "not-hashed",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baKind := secret.KindBasicAuth
+	if _, err := secSvc.Update(ctx, "admin1", "192.0.2.1", other.ID, secret.UpdateInput{Kind: &baKind}); !errors.Is(err, secret.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput switching generic->basic_auth without new credential, got %v", err)
 	}
 }

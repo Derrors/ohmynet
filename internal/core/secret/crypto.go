@@ -104,3 +104,24 @@ func decryptValue(key []byte, recordID string, ciphertextB64 string, nonceB64 st
 	}
 	return string(plain), nil
 }
+
+// SealRecord 使用主密钥对任意记录载荷做 AES-256-GCM 加密，并将 recordID 绑定为 AAD。
+// 供 core/snapshot 等内部模块复用主密钥加密敏感全文快照（D4）。
+func SealRecord(key *MasterKey, recordID, plaintext string) (ciphertextB64, nonceB64 string, keyVersion int, err error) {
+	if key == nil || len(key.Bytes) != MasterKeySize {
+		return "", "", 0, errors.New("valid 32-byte master key is required")
+	}
+	enc, err := encryptValue(key.Bytes, key.Version, recordID, plaintext)
+	if err != nil {
+		return "", "", 0, err
+	}
+	return enc.Ciphertext, enc.Nonce, enc.KeyVersion, nil
+}
+
+// OpenRecord 使用主密钥解密由 SealRecord 加密的记录载荷，强制校验 recordID AAD。
+func OpenRecord(key *MasterKey, recordID, ciphertextB64, nonceB64 string) (string, error) {
+	if key == nil || len(key.Bytes) != MasterKeySize {
+		return "", ErrDecryptFailed
+	}
+	return decryptValue(key.Bytes, recordID, ciphertextB64, nonceB64)
+}

@@ -411,7 +411,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	if err != nil {
 		return nil, fmt.Errorf("init secret service: %w", err)
 	}
-	snapshotSvc := snapshot.NewService(app)
+	snapshotSvc := snapshot.NewServiceWithKey(app, masterKey)
 	reconciler := reconcile.NewExecutor(auditSvc)
 
 	tracer := opts.NetTracer

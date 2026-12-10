@@ -21,17 +21,20 @@ import (
 const (
 	masterKeyFingerprintParamID = "ohmynet_master_key_fingerprint"
 
-	// 密钥类型枚举值（R2）。
-	KindMihomo     = "mihomo"
-	KindGeoIP      = "geoip"
-	KindMaxMind    = "maxmind"
-	KindCloudflare = "cloudflare"
-	KindAliyun     = "aliyun"
-	KindDNSPod     = "dnspod"
-	KindGeneric    = "generic"
+	// 密钥类型枚举值（R2 / M3a）。
+	KindMihomo      = "mihomo"
+	KindGeoIP       = "geoip"
+	KindMaxMind     = "maxmind"
+	KindCloudflare  = "cloudflare"
+	KindAliyun      = "aliyun"
+	KindDNSPod      = "dnspod"
+	KindACMEAccount = "acme_account"
+	KindTLSKey      = "tls_key"
+	KindBasicAuth   = "basic_auth"
+	KindGeneric     = "generic"
 )
 
-// AllowedKinds 定义新建和修改密钥时允许的 kind 枚举值（R2）。
+// AllowedKinds 定义新建和修改密钥时允许的 kind 枚举值（R2 / M3a）。
 var AllowedKinds = []string{
 	KindMihomo,
 	KindGeoIP,
@@ -39,17 +42,23 @@ var AllowedKinds = []string{
 	KindCloudflare,
 	KindAliyun,
 	KindDNSPod,
+	KindACMEAccount,
+	KindTLSKey,
+	KindBasicAuth,
 	KindGeneric,
 }
 
 var allowedKindsSet = map[string]bool{
-	KindMihomo:     true,
-	KindGeoIP:      true,
-	KindMaxMind:    true,
-	KindCloudflare: true,
-	KindAliyun:     true,
-	KindDNSPod:     true,
-	KindGeneric:    true,
+	KindMihomo:      true,
+	KindGeoIP:       true,
+	KindMaxMind:     true,
+	KindCloudflare:  true,
+	KindAliyun:      true,
+	KindDNSPod:      true,
+	KindACMEAccount: true,
+	KindTLSKey:      true,
+	KindBasicAuth:   true,
+	KindGeneric:     true,
 }
 
 var (
@@ -85,15 +94,19 @@ func ValidateKind(raw string, allowEmpty bool) (string, error) {
 	return k, nil
 }
 
-// ExpectedKindHint 返回指定模块期望的密钥 kind 提示文本（用于可操作错误消息，R2）。
+// ExpectedKindHint 返回指定模块期望的密钥 kind 提示文本（用于可操作错误消息，R2 / M3a）。
 func ExpectedKindHint(module string) string {
 	switch strings.ToLower(strings.TrimSpace(module)) {
-	case "mihomo":
+	case "mihomo", "mihomo_config":
 		return KindMihomo
 	case "geoip":
 		return KindMaxMind + " 或 " + KindGeoIP
 	case "ddns":
 		return KindCloudflare + "/" + KindAliyun + "/" + KindDNSPod + "/" + KindGeneric
+	case "acme":
+		return KindACMEAccount + "/" + KindTLSKey + "/" + KindCloudflare + "/" + KindAliyun + "/" + KindDNSPod + "/" + KindGeneric
+	case "ingress":
+		return KindTLSKey + " 或 " + KindBasicAuth
 	default:
 		return KindGeneric
 	}
@@ -110,20 +123,36 @@ func ScopeMismatchError(module, secretID, actualKind string) error {
 		ErrScopeMismatch, expected, secretID, actual, module)
 }
 
-// IsKindAllowedForModule 校验密钥类型（kind）是否允许被指定业务模块引用与解密（S7）：
-//   - mihomo：仅允许 kind == "mihomo"
+// IsKindAllowedForModule 校验密钥类型（kind）是否允许被指定业务模块引用与解密（S7 / M3a §3.1）：
+//   - mihomo / mihomo_config：仅允许 kind == "mihomo"
 //   - geoip：仅允许 kind == "geoip" 或 "maxmind"
-//   - ddns：禁止使用 mihomo / geoip / maxmind 专用密钥，其余 DNS 服务商、generic 或迁移保留的旧 DNS kind 允许
+//   - ddns：禁止使用 mihomo / geoip / maxmind / acme_account / tls_key / basic_auth 专用密钥，其余 DNS 服务商、generic 或迁移保留的旧 DNS kind 允许
+//   - acme：仅允许 acme_account、tls_key 与 DNS 服务商 kind（cloudflare / aliyun / dnspod / generic）
+//   - ingress：仅允许 tls_key、basic_auth
 func IsKindAllowedForModule(module, kind string) bool {
 	m := strings.ToLower(strings.TrimSpace(module))
 	k := strings.ToLower(strings.TrimSpace(kind))
 	switch m {
-	case "mihomo":
+	case "mihomo", "mihomo_config":
 		return k == KindMihomo
 	case "geoip":
 		return k == KindGeoIP || k == KindMaxMind
 	case "ddns":
-		return k != KindMihomo && k != KindGeoIP && k != KindMaxMind
+		return k != KindMihomo &&
+			k != KindGeoIP &&
+			k != KindMaxMind &&
+			k != KindACMEAccount &&
+			k != KindTLSKey &&
+			k != KindBasicAuth
+	case "acme":
+		switch k {
+		case KindACMEAccount, KindTLSKey, KindCloudflare, KindAliyun, KindDNSPod, KindGeneric:
+			return true
+		default:
+			return false
+		}
+	case "ingress":
+		return k == KindTLSKey || k == KindBasicAuth
 	default:
 		return true
 	}
@@ -340,6 +369,14 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	if err != nil {
 		return nil, err
 	}
+	valueToStore := in.Value
+	if kind == KindBasicAuth {
+		prepared, err := PrepareBasicAuthValue(in.Value)
+		if err != nil {
+			return nil, err
+		}
+		valueToStore = prepared
+	}
 
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSecrets)
 	if err != nil {
@@ -354,7 +391,7 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 
 	// 预先生成固定记录 ID，使加密 AAD 在首次保存前即与数据库记录 ID 绑定。
 	recordID := core.GenerateDefaultRandomId()
-	enc, err := encryptValue(s.key.Bytes, s.key.Version, recordID, in.Value)
+	enc, err := encryptValue(s.key.Bytes, s.key.Version, recordID, valueToStore)
 	if err != nil {
 		return nil, fmt.Errorf("encrypt secret: %w", err)
 	}
@@ -416,21 +453,36 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 			rec.Set("name", name)
 		}
 	}
+	prevKind := rec.GetString("kind")
+	effectiveKind := prevKind
 	if in.Kind != nil {
 		kind, err := ValidateKind(*in.Kind, false)
 		if err != nil {
 			return nil, err
 		}
+		effectiveKind = kind
 		rec.Set("kind", kind)
 	}
 	if in.Description != nil {
 		rec.Set("description", strings.TrimSpace(*in.Description))
 	}
-	if in.Value != nil && *in.Value != "" {
+	hasNewValue := in.Value != nil && *in.Value != ""
+	if effectiveKind == KindBasicAuth && prevKind != KindBasicAuth && !hasNewValue {
+		return nil, fmt.Errorf("%w: changing kind to basic_auth requires a new username/password value", ErrInvalidInput)
+	}
+	if hasNewValue {
 		if s.keyMismatch {
 			return nil, ErrMasterKeyMismatch
 		}
-		enc, err := encryptValue(s.key.Bytes, s.key.Version, rec.Id, *in.Value)
+		valueToStore := *in.Value
+		if effectiveKind == KindBasicAuth {
+			prepared, err := PrepareBasicAuthValue(*in.Value)
+			if err != nil {
+				return nil, err
+			}
+			valueToStore = prepared
+		}
+		enc, err := encryptValue(s.key.Bytes, s.key.Version, rec.Id, valueToStore)
 		if err != nil {
 			return nil, fmt.Errorf("encrypt secret: %w", err)
 		}

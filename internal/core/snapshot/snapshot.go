@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -23,15 +24,21 @@ var (
 	ErrNotFound = errors.New("snapshot not found")
 	// ErrInvalidInput 表示保存快照时的必填字段缺失。
 	ErrInvalidInput = errors.New("invalid snapshot input")
+	// ErrEncryptionKeyRequired 表示保存或解密加密快照时未提供有效主密钥。
+	ErrEncryptionKeyRequired = errors.New("master key is required for encrypted snapshot")
+	// ErrEncryptedSnapshotDiffForbidden 表示禁止对加密快照执行明文 Diff（M3a §2.4）。
+	ErrEncryptedSnapshotDiffForbidden = errors.New("diff is forbidden on encrypted snapshots")
 )
 
 // Snapshot 表示一次持久化配置快照。
+// 当 Encrypted 为 true 时，对外返回的 Content 始终为空，防止含密全文通过 API 泄露。
 type Snapshot struct {
 	ID          string     `json:"id"`
 	Module      string     `json:"module"`
 	Target      string     `json:"target"`
-	Content     string     `json:"content"`
+	Content     string     `json:"content,omitempty"`
 	ContentHash string     `json:"content_hash"`
+	Encrypted   bool       `json:"encrypted"`
 	Parent      string     `json:"parent"`
 	CreatedBy   string     `json:"created_by"`
 	AppliedAt   *time.Time `json:"applied_at,omitempty"`
@@ -44,6 +51,7 @@ type SaveInput struct {
 	Module    string
 	Target    string
 	Content   string
+	Encrypted bool
 	CreatedBy string
 	AppliedAt *time.Time
 	Note      string
@@ -53,19 +61,29 @@ type SaveInput struct {
 type Store interface {
 	Save(ctx context.Context, in SaveInput) (*Snapshot, bool, error)
 	Get(ctx context.Context, id string) (*Snapshot, error)
+	GetDecrypted(ctx context.Context, id string) (*Snapshot, string, error)
 	List(ctx context.Context, target string) ([]Snapshot, error)
 	Diff(a, b Snapshot) string
 }
 
 // Service 实现基于 PocketBase snapshots 集合的快照存储。
 type Service struct {
-	app    core.App
-	saveMu sync.Mutex
+	app       core.App
+	masterKey *secret.MasterKey
+	saveMu    sync.Mutex
 }
 
-// NewService 创建快照服务实例。
+// NewService 创建快照服务实例（仅支持明文快照；含密快照请使用 NewServiceWithKey）。
 func NewService(app core.App) *Service {
 	return &Service{app: app}
+}
+
+// NewServiceWithKey 创建绑定主密钥的快照服务实例，支持 AES-256-GCM 加密快照（M3a D4）。
+func NewServiceWithKey(app core.App, key *secret.MasterKey) *Service {
+	return &Service{
+		app:       app,
+		masterKey: key,
+	}
 }
 
 // Save 保存一条配置快照。若同 (module, target) 最新快照的 SHA-256 哈希与本次内容相同，
@@ -79,6 +97,10 @@ func (s *Service) Save(_ context.Context, in SaveInput) (*Snapshot, bool, error)
 	}
 	if target == "" {
 		return nil, false, fmt.Errorf("%w: target is required", ErrInvalidInput)
+	}
+
+	if in.Encrypted && (s.masterKey == nil || len(s.masterKey.Bytes) != secret.MasterKeySize) {
+		return nil, false, ErrEncryptionKeyRequired
 	}
 
 	hash := sha256Hex(in.Content)
@@ -108,7 +130,7 @@ func (s *Service) Save(_ context.Context, in SaveInput) (*Snapshot, bool, error)
 		parentID := ""
 		if len(latestRecords) > 0 {
 			latest := recordToSnapshot(latestRecords[0])
-			if latest.ContentHash == hash {
+			if latest.ContentHash == hash && latest.Encrypted == in.Encrypted {
 				result = latest
 				created = false
 				return nil
@@ -119,7 +141,21 @@ func (s *Service) Save(_ context.Context, in SaveInput) (*Snapshot, bool, error)
 		rec := core.NewRecord(col)
 		rec.Set("module", module)
 		rec.Set("target", target)
-		rec.Set("content", in.Content)
+		if in.Encrypted {
+			recordID := core.GenerateDefaultRandomId()
+			ciphertext, nonce, keyVersion, encErr := secret.SealRecord(s.masterKey, recordID, in.Content)
+			if encErr != nil {
+				return fmt.Errorf("encrypt snapshot: %w", encErr)
+			}
+			rec.Id = recordID
+			rec.Set("content", ciphertext)
+			rec.Set("encrypted", true)
+			rec.Set("nonce", nonce)
+			rec.Set("key_version", keyVersion)
+		} else {
+			rec.Set("content", in.Content)
+			rec.Set("encrypted", false)
+		}
 		rec.Set("content_hash", hash)
 		rec.Set("parent", parentID)
 		rec.Set("created_by", strings.TrimSpace(in.CreatedBy))
@@ -143,7 +179,7 @@ func (s *Service) Save(_ context.Context, in SaveInput) (*Snapshot, bool, error)
 	return &result, created, nil
 }
 
-// Get 按 ID 获取单条快照。
+// Get 按 ID 获取单条快照元数据（加密快照的 Content 始终为空，绝不泄露明文或密文）。
 func (s *Service) Get(_ context.Context, id string) (*Snapshot, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -160,7 +196,34 @@ func (s *Service) Get(_ context.Context, id string) (*Snapshot, error) {
 	return &snap, nil
 }
 
-// List 按 target 查询全部历史快照（按最新在前排序）。
+// GetDecrypted 仅供内部受控回滚路径读取快照正文；对于加密快照使用主密钥解密并校验记录 ID AAD。
+func (s *Service) GetDecrypted(_ context.Context, id string) (*Snapshot, string, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, "", ErrNotFound
+	}
+	rec, err := s.app.FindRecordById(migrations.CollectionSnapshots, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, "", ErrNotFound
+		}
+		return nil, "", fmt.Errorf("get snapshot %q: %w", id, err)
+	}
+	snap := recordToSnapshot(rec)
+	if !snap.Encrypted {
+		return &snap, rec.GetString("content"), nil
+	}
+	if s.masterKey == nil || len(s.masterKey.Bytes) != secret.MasterKeySize {
+		return nil, "", ErrEncryptionKeyRequired
+	}
+	plain, err := secret.OpenRecord(s.masterKey, rec.Id, rec.GetString("content"), rec.GetString("nonce"))
+	if err != nil {
+		return nil, "", fmt.Errorf("decrypt snapshot %q: %w", id, err)
+	}
+	return &snap, plain, nil
+}
+
+// List 按 target 查询全部历史快照（按最新在前排序；加密快照的 Content 始终为空）。
 func (s *Service) List(_ context.Context, target string) ([]Snapshot, error) {
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSnapshots)
 	if err != nil {
@@ -182,19 +245,22 @@ func (s *Service) List(_ context.Context, target string) ([]Snapshot, error) {
 	return items, nil
 }
 
-// Diff 返回从快照 a 到快照 b 的统一 diff 文本。
+// Diff 返回从快照 a 到快照 b 的统一 diff 文本；任一快照加密时返回空字符串。
 func (s *Service) Diff(a, b Snapshot) string {
 	return Diff(a, b)
 }
 
-// Diff 返回从快照 a 到快照 b 的统一 diff 文本；内容相同时返回空字符串。
+// Diff 返回从快照 a 到快照 b 的统一 diff 文本；内容相同或任一快照加密时返回空字符串。
 func Diff(a, b Snapshot) string {
+	if a.Encrypted || b.Encrypted {
+		return ""
+	}
 	labelA := formatSnapshotLabel("a", a)
 	labelB := formatSnapshotLabel("b", b)
 	return UnifiedDiff(labelA, a.Content, labelB, b.Content)
 }
 
-// DiffByID 按快照 ID 加载并生成统一 diff 文本。
+// DiffByID 按快照 ID 加载并生成统一 diff 文本；若任一快照已加密则拒绝并返回 ErrEncryptedSnapshotDiffForbidden。
 func (s *Service) DiffByID(ctx context.Context, idA, idB string) (string, error) {
 	a, err := s.Get(ctx, idA)
 	if err != nil {
@@ -203,6 +269,9 @@ func (s *Service) DiffByID(ctx context.Context, idA, idB string) (string, error)
 	b, err := s.Get(ctx, idB)
 	if err != nil {
 		return "", err
+	}
+	if a.Encrypted || b.Encrypted {
+		return "", ErrEncryptedSnapshotDiffForbidden
 	}
 	return Diff(*a, *b), nil
 }
@@ -224,12 +293,18 @@ func sha256Hex(content string) string {
 }
 
 func recordToSnapshot(r *core.Record) Snapshot {
+	encrypted := r.GetBool("encrypted")
+	content := r.GetString("content")
+	if encrypted {
+		content = ""
+	}
 	snap := Snapshot{
 		ID:          r.Id,
 		Module:      r.GetString("module"),
 		Target:      r.GetString("target"),
-		Content:     r.GetString("content"),
+		Content:     content,
 		ContentHash: r.GetString("content_hash"),
+		Encrypted:   encrypted,
 		Parent:      r.GetString("parent"),
 		CreatedBy:   r.GetString("created_by"),
 		Note:        r.GetString("note"),

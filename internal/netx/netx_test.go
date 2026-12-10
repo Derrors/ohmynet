@@ -513,3 +513,47 @@ func TestSingleLabelLocalHostnameTraceFakeIPRejectionAndDottedCustomDNS(t *testi
 		t.Fatalf("expected system-local DNS trace events for single-label hosts, got %+v", events)
 	}
 }
+
+func TestResolverLookupTXTAtServer(t *testing.T) {
+	dnsAddr := startLocalDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, q := range r.Question {
+			if q.Qtype == dns.TypeTXT && strings.EqualFold(q.Name, "_acme-challenge.example.com.") {
+				m.Answer = append(m.Answer,
+					&dns.TXT{
+						Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60},
+						Txt: []string{"token-one"},
+					},
+					&dns.TXT{
+						Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60},
+						Txt: []string{"token-", "two"},
+					},
+				)
+			}
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	res := netx.NewResolver([]string{dnsAddr}, netip.Addr{}, netip.Addr{}, 2*time.Second, nil)
+	vals, err := res.LookupTXTAtServer(context.Background(), dnsAddr, "_acme-challenge.example.com")
+	if err != nil {
+		t.Fatalf("LookupTXTAtServer failed: %v", err)
+	}
+	if len(vals) != 2 || vals[0] != "token-one" || vals[1] != "token-two" {
+		t.Fatalf("unexpected TXT values: %#v", vals)
+	}
+}
+
+func TestManagerLocalGlobalIPv6Prefixes(t *testing.T) {
+	mgr := netx.NewManager(netx.Config{
+		Sys: referenceFixtureSysNet(),
+	})
+	prefixes, err := mgr.LocalGlobalIPv6Prefixes()
+	if err != nil {
+		t.Fatalf("LocalGlobalIPv6Prefixes failed: %v", err)
+	}
+	if len(prefixes) != 1 || prefixes[0].String() != "2001:db8:1::/64" {
+		t.Fatalf("unexpected local global IPv6 prefixes: %v", prefixes)
+	}
+}

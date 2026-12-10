@@ -168,6 +168,30 @@ func (r *Resolver) LookupAtServer(ctx context.Context, serverAddr, name string, 
 	return extractIPAnswers(resp, qtype)
 }
 
+// LookupTXTAtServer 直接向指定 DNS 服务器（IP:port）查询 TXT 记录（供 ACME DNS-01 权威传播检查使用，M3a §3.2）。
+// 绑定物理出口源地址，绝不依赖系统解析器。
+func (r *Resolver) LookupTXTAtServer(ctx context.Context, serverAddr, name string) ([]string, error) {
+	normServer, _, err := NormalizeDNSUpstream(serverAddr)
+	if err != nil {
+		return nil, err
+	}
+	name = strings.TrimSpace(strings.TrimSuffix(name, "."))
+	if name == "" {
+		return nil, errors.New("empty dns name")
+	}
+	resp, err := r.exchangeServer(ctx, normServer, name, dns.TypeTXT)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(resp.Answer))
+	for _, rr := range resp.Answer {
+		if txt, ok := rr.(*dns.TXT); ok {
+			out = append(out, strings.Join(txt.Txt, ""))
+		}
+	}
+	return out, nil
+}
+
 func (r *Resolver) queryIPRecords(ctx context.Context, host string, qtype uint16) ([]netip.Addr, error) {
 	resp, err := r.exchangeAnyUpstream(ctx, host, qtype)
 	if err != nil {
