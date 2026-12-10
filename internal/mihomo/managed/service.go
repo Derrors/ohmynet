@@ -64,20 +64,20 @@ func actorFromCtx(ctx context.Context) string {
 }
 
 type pendingPlan struct {
-	id                  string
-	instanceID          string
-	instanceName        string
-	target              string
-	mode                string // apply | rollback
-	rollbackSnapshotID  string
-	beforeSHA256        string
-	afterSHA256         string
-	newBytes            []byte // 仅驻留内存，绝不序列化到 JSON / DB / Audit
-	expectedDirectVals  []string
-	snapNote            string
-	plan                *reconcile.Plan
-	preview             *PlanPreviewResponse
-	expiresAt           time.Time
+	id                 string
+	instanceID         string
+	instanceName       string
+	target             string
+	mode               string // apply | rollback
+	rollbackSnapshotID string
+	beforeSHA256       string
+	afterSHA256        string
+	newBytes           []byte // 仅驻留内存，绝不序列化到 JSON / DB / Audit
+	expectedDirectVals []string
+	snapNote           string
+	plan               *reconcile.Plan
+	preview            *PlanPreviewResponse
+	expiresAt          time.Time
 }
 
 type writtenState struct {

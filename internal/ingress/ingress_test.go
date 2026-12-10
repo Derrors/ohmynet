@@ -282,14 +282,14 @@ func TestIngressSNIHost421XFFOverwriteAndCertHotReload(t *testing.T) {
 	// 回显上游，返回它收到的所有关键请求头
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"xff":          r.Header.Values("X-Forwarded-For"),
-			"xfp":          r.Header.Get("X-Forwarded-Proto"),
-			"xfh":          r.Header.Get("X-Forwarded-Host"),
-			"x_real_ip":    r.Header.Get("X-Real-IP"),
-			"forwarded":    r.Header.Get("Forwarded"),
-			"auth":         r.Header.Get("Authorization"),
-			"path":         r.URL.Path,
-			"raw_query":    r.URL.RawQuery,
+			"xff":       r.Header.Values("X-Forwarded-For"),
+			"xfp":       r.Header.Get("X-Forwarded-Proto"),
+			"xfh":       r.Header.Get("X-Forwarded-Host"),
+			"x_real_ip": r.Header.Get("X-Real-IP"),
+			"forwarded": r.Header.Get("Forwarded"),
+			"auth":      r.Header.Get("Authorization"),
+			"path":      r.URL.Path,
+			"raw_query": r.URL.RawQuery,
 		})
 	}))
 	defer upstream.Close()

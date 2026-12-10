@@ -26,6 +26,7 @@ const (
 //   - PUT /proxies/{name}
 //   - GET /proxies
 //   - GET /rules
+//
 // 其他任何 HTTP 方法或路径均返回 ErrWriteMethodForbidden。
 type ConfigClient struct {
 	netMgr *netx.Manager

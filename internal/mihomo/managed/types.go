@@ -102,16 +102,16 @@ type DriftItem struct {
 
 // ObserveReport 表示对单个 mihomo 实例配置文件的观测与漂移对比结果（不含文件正文）。
 type ObserveReport struct {
-	InstanceID     string        `json:"instance_id"`
-	InstanceName   string        `json:"instance_name"`
-	ConfigPath     string        `json:"config_path"`
-	ManageConfig   bool          `json:"manage_config"`
-	FileSHA256     string        `json:"file_sha256,omitempty"`
-	FileEntries    []ManagedItem `json:"file_entries"`
-	Drifts         []DriftItem   `json:"drifts"`
-	InSync         bool          `json:"in_sync"`
-	Warnings       []string      `json:"warnings,omitempty"`
-	Error          string        `json:"error,omitempty"`
+	InstanceID   string        `json:"instance_id"`
+	InstanceName string        `json:"instance_name"`
+	ConfigPath   string        `json:"config_path"`
+	ManageConfig bool          `json:"manage_config"`
+	FileSHA256   string        `json:"file_sha256,omitempty"`
+	FileEntries  []ManagedItem `json:"file_entries"`
+	Drifts       []DriftItem   `json:"drifts"`
+	InSync       bool          `json:"in_sync"`
+	Warnings     []string      `json:"warnings,omitempty"`
+	Error        string        `json:"error,omitempty"`
 }
 
 // SnapshotSummary 表示对外返回的加密快照元数据（永不返回 content）。
