@@ -192,7 +192,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		logger.Warn("cleanup misattributed rule names failed", "error", err)
 	}
 
-	initialSettings := loadSettingsFromApp(cfg.App, cfg.DataRootDir)
+	initialSettings := loadSettingsFromApp(cfg.App, cfg.DataRootDir, logger)
 	rtStore := realtime.NewStore(180, logger)
 	w := writer.New(db, clock)
 	repo := query.NewRepository(db, clock)
@@ -360,11 +360,16 @@ func (s *Service) syncInstanceCollector(inst mihomo.InstanceDTO) {
 
 	instID := inst.ID
 	col := collector.New(collector.Options{
-		InstanceID:         instID,
-		Writer:             s.writer,
-		Realtime:           s.realtime,
-		GeoLookup:          geoLookupAdapter{svc: s.geo},
-		CommitLock:         func() func() { return s.LockInstanceWrite(instID) },
+		InstanceID: instID,
+		Writer:     s.writer,
+		Realtime:   s.realtime,
+		GeoLookup:  geoLookupAdapter{svc: s.geo},
+		CommitLock: func() func() {
+			waitStart := time.Now()
+			unlock := s.LockInstanceWrite(instID)
+			s.writer.RecordLockWait(time.Since(waitStart))
+			return unlock
+		},
 		OnTrafficUpdate:    s.ws.NotifyTrafficUpdate,
 		Logger:             s.logger,
 		Clock:              s.clock,
@@ -396,6 +401,11 @@ func (s *Service) handleInstanceBeforeDelete(ctx context.Context, instanceID str
 			return fmt.Errorf("delete instance traffic data: %w", err)
 		}
 	}
+
+	// 3. 清理该实例的一致性读写锁条目（R2 S6；在途读请求仍持有本地指针，解锁无影响）。
+	s.instLocksMu.Lock()
+	delete(s.instLocks, instanceID)
+	s.instLocksMu.Unlock()
 	return nil
 }
 
@@ -403,13 +413,13 @@ func (s *Service) handleInstanceBeforeDelete(ctx context.Context, instanceID str
 // Settings & Status
 // -----------------------------------------------------------------------------
 
-// GetSettings 返回当前生效的流量与 GeoIP 配置及状态。
+// GetSettings 返回当前生效的流量与 GeoIP 配置及状态（若存在历史不安全 URL 则自动打码，R2 S2）。
 func (s *Service) GetSettings() SettingsResponse {
 	s.settingsMu.RLock()
 	cfg := s.settings
 	s.settingsMu.RUnlock()
 	return SettingsResponse{
-		Settings:    cfg,
+		Settings:    cfg.maskedForResponse(),
 		GeoIPStatus: s.geo.Status(),
 	}
 }

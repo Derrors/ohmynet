@@ -158,24 +158,55 @@ type SecretResolver interface {
 	Resolve(ctx context.Context, id string) (string, error)
 }
 
-var sensitiveQueryKeyFragments = []string{
-	"token",
-	"secret",
-	"key",
-	"license",
-	"auth",
-	"password",
-	"passwd",
-	"pwd",
-	"credential",
-	"signature",
-	"sig",
+var sensitiveQueryTokens = map[string]bool{
+	"token":       true,
+	"secret":      true,
+	"key":         true,
+	"license":     true,
+	"auth":        true,
+	"password":    true,
+	"passwd":      true,
+	"pwd":         true,
+	"credential":  true,
+	"credentials": true,
+	"signature":   true,
+	"sig":         true,
+}
+
+var sensitiveQueryExact = map[string]bool{
+	"apikey":       true,
+	"accesstoken":  true,
+	"licensekey":   true,
+	"authtoken":    true,
+	"clientsecret": true,
+	"privatekey":   true,
+	"bearertoken":  true,
+}
+
+// isSensitiveQueryKey 按参数名精确匹配或按 "_" / "-" 分词后再匹配敏感凭据词，
+// 避免子串匹配误伤合法参数名（如 design、author、monkey 等，R2 S2）。
+func isSensitiveQueryKey(rawKey string) bool {
+	lk := strings.ToLower(strings.TrimSpace(rawKey))
+	if lk == "" {
+		return false
+	}
+	if sensitiveQueryTokens[lk] || sensitiveQueryExact[lk] {
+		return true
+	}
+	for _, tok := range strings.FieldsFunc(lk, func(r rune) bool {
+		return r == '_' || r == '-'
+	}) {
+		if sensitiveQueryTokens[tok] || sensitiveQueryExact[tok] {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidateSafeURL 校验 GeoIP 在线查询与自定义 MMDB 下载 URL：
 //   - 仅允许 http/https（httpsOnly 为 true 时仅允许 https）；
 //   - 严禁内嵌 userinfo（user:pass@host）；
-//   - 严禁在 query 参数中携带 token/secret/key/license/auth/password 等凭据参数（M5）。
+//   - 严禁在 query 参数中携带凭据参数（按精确名或 _/- 分词匹配，M5、R2 S2）。
 func ValidateSafeURL(field, raw string, httpsOnly bool) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -199,16 +230,43 @@ func ValidateSafeURL(field, raw string, httpsOnly bool) (string, error) {
 	if u.RawQuery != "" {
 		q := u.Query()
 		for k := range q {
-			lk := strings.ToLower(strings.TrimSpace(k))
-			for _, frag := range sensitiveQueryKeyFragments {
-				if lk == frag || strings.Contains(lk, frag) {
-					return "", fmt.Errorf("%s must not carry credential query parameter %q; store secrets in secret vault", field, k)
-				}
+			if isSensitiveQueryKey(k) {
+				return "", fmt.Errorf("%s must not carry credential query parameter %q; store secrets in secret vault", field, k)
 			}
 		}
 	}
 	u.Fragment = ""
 	return u.String(), nil
+}
+
+// MaskUnsafeURL 对已存储但不符合安全规范的 URL 进行凭据打码（用于 GET 响应脱敏，R2 S2）。
+// 若 URL 合法原样返回且 unsafe=false；若不合法返回打码后的 URL 且 unsafe=true。
+func MaskUnsafeURL(field, raw string, httpsOnly bool) (masked string, unsafe bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if _, err := ValidateSafeURL(field, trimmed, httpsOnly); err == nil {
+		return trimmed, false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return "<redacted-invalid-url>", true
+	}
+	if u.User != nil {
+		u.User = url.User("REDACTED")
+	}
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			if isSensitiveQueryKey(k) {
+				q.Set(k, "REDACTED")
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+	u.Fragment = ""
+	return u.String(), true
 }
 
 // SanitizeURLForError 去除 URL 中的 userinfo、query 与 fragment，防止日志/审计/错误响应泄露凭据。

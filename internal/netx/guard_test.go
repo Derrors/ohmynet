@@ -48,8 +48,9 @@ var prodExtraForbiddenSelectors = map[string]map[string]bool{
 		"DefaultTransport": true,
 	},
 	"net": {
-		"ListenUDP":    true,
-		"ListenPacket": true,
+		"ListenUDP":          true,
+		"ListenPacket":       true,
+		"ListenMulticastUDP": true,
 	},
 	"crypto/tls": {
 		"Dial":           true,
@@ -306,6 +307,13 @@ func inspectFileForOutboundViolations(fset *token.FileSet, fileAST *ast.File, st
 						violations = append(violations, fmt.Sprintf("line %d: forbidden value field/param of %s.%s outside internal/netx (use pointer from netx)", pos.Line, pkgPath, typeName))
 					}
 				}
+			case *ast.TypeSpec:
+				if strictProd && node.Type != nil {
+					if pkgPath, typeName, bad := isForbiddenType(node.Type); bad {
+						pos := fset.Position(node.Pos())
+						violations = append(violations, fmt.Sprintf("line %d: forbidden type alias/definition of %s.%s outside internal/netx", pos.Line, pkgPath, typeName))
+					}
+				}
 			}
 			return true
 		})
@@ -343,25 +351,66 @@ func inspectWebsocketDials(fset *token.FileSet, fileAST *ast.File, wsAliases, ht
 		return true
 	})
 
-	// Pass 2：按语句执行顺序递归检查所有声明、函数体与闭包，执行流敏感的变量追踪。
-	var checkExpr func(expr ast.Expr, valid map[string]bool)
-	var checkStmt func(stmt ast.Stmt, valid map[string]bool)
-	var checkStmtList func(stmts []ast.Stmt, valid map[string]bool)
+	// Pass 2：按语句执行顺序递归检查所有声明、函数体与闭包，执行流敏感的变量追踪（含未初始化 nil 客户端与闭包/别名失效，R2 S3）。
+	type flowState struct {
+		validOpts  map[string]bool // 确定携带有效非 nil netx HTTPClient 的 DialOptions 变量
+		nilClients map[string]bool // 已知为 nil（或未初始化）的 *http.Client 变量
+	}
+	newFlowState := func() *flowState {
+		return &flowState{
+			validOpts:  make(map[string]bool),
+			nilClients: make(map[string]bool),
+		}
+	}
+	cloneFlowState := func(s *flowState) *flowState {
+		return &flowState{
+			validOpts:  maps.Clone(s.validOpts),
+			nilClients: maps.Clone(s.nilClients),
+		}
+	}
 
-	checkExpr = func(expr ast.Expr, valid map[string]bool) {
+	var checkExpr func(expr ast.Expr, st *flowState)
+	var checkStmt func(stmt ast.Stmt, st *flowState)
+	var checkStmtList func(stmts []ast.Stmt, st *flowState)
+
+	checkExpr = func(expr ast.Expr, st *flowState) {
 		if expr == nil {
 			return
 		}
 		switch e := expr.(type) {
 		case *ast.FuncLit:
-			// 闭包开始时不继承外层可能被后续修改的变量状态，独立检查闭包体。
+			// 闭包独立检查自身语句；若闭包体中对外层变量重新赋值或把任意 .HTTPClient 设为无效值，
+			// 则立即撤销外层对应变量的有效状态，防止闭包篡改绕过（R2 S3）。
 			if e.Body != nil {
-				checkStmtList(e.Body.List, make(map[string]bool))
+				ast.Inspect(e.Body, func(n ast.Node) bool {
+					assign, ok := n.(*ast.AssignStmt)
+					if !ok {
+						return true
+					}
+					for i, lhs := range assign.Lhs {
+						var rhs ast.Expr
+						if i < len(assign.Rhs) {
+							rhs = assign.Rhs[i]
+						}
+						switch t := lhs.(type) {
+						case *ast.Ident:
+							if assign.Tok == token.ASSIGN {
+								delete(st.validOpts, t.Name)
+							}
+						case *ast.SelectorExpr:
+							if t.Sel.Name == "HTTPClient" && (rhs == nil || !isValidHTTPClientExpr(rhs, httpAliases, st.nilClients)) {
+								clear(st.validOpts)
+							}
+						}
+					}
+					return true
+				})
+				checkStmtList(e.Body.List, newFlowState())
 			}
 		case *ast.CallExpr:
-			checkExpr(e.Fun, valid)
+			checkExpr(e.Fun, st)
 			for _, arg := range e.Args {
-				checkExpr(arg, valid)
+				checkExpr(arg, st)
 			}
 			if sel, ok := e.Fun.(*ast.SelectorExpr); ok && isWSDialSelector(sel, wsAliases) {
 				pos := fset.Position(e.Pos())
@@ -374,73 +423,76 @@ func inspectWebsocketDials(fset *token.FileSet, fileAST *ast.File, wsAliases, ht
 					violations = append(violations, fmt.Sprintf("line %d: websocket.Dial called with nil DialOptions (must pass netx HTTPClient)", pos.Line))
 					return
 				}
-				if exprHasValidHTTPClient(optArg, httpAliases) {
+				if exprHasValidHTTPClient(optArg, httpAliases, st.nilClients) {
 					return
 				}
-				if id := unwrapIdentOrAddr(optArg); id != "" && valid[id] {
+				if id := unwrapIdentOrAddr(optArg); id != "" && st.validOpts[id] {
 					return
 				}
 				violations = append(violations, fmt.Sprintf("line %d: websocket.Dial DialOptions does not have a verified non-nil netx HTTPClient", pos.Line))
 			}
 		case *ast.CompositeLit:
 			for _, elt := range e.Elts {
-				checkExpr(elt, valid)
+				checkExpr(elt, st)
 			}
 		case *ast.KeyValueExpr:
-			checkExpr(e.Key, valid)
-			checkExpr(e.Value, valid)
+			checkExpr(e.Key, st)
+			checkExpr(e.Value, st)
 		case *ast.UnaryExpr:
-			checkExpr(e.X, valid)
+			checkExpr(e.X, st)
 		case *ast.BinaryExpr:
-			checkExpr(e.X, valid)
-			checkExpr(e.Y, valid)
+			checkExpr(e.X, st)
+			checkExpr(e.Y, st)
 		case *ast.ParenExpr:
-			checkExpr(e.X, valid)
+			checkExpr(e.X, st)
 		case *ast.SelectorExpr:
-			checkExpr(e.X, valid)
+			checkExpr(e.X, st)
 		case *ast.IndexExpr:
-			checkExpr(e.X, valid)
-			checkExpr(e.Index, valid)
+			checkExpr(e.X, st)
+			checkExpr(e.Index, st)
 		case *ast.IndexListExpr:
-			checkExpr(e.X, valid)
+			checkExpr(e.X, st)
 			for _, idx := range e.Indices {
-				checkExpr(idx, valid)
+				checkExpr(idx, st)
 			}
 		case *ast.SliceExpr:
-			checkExpr(e.X, valid)
-			checkExpr(e.Low, valid)
-			checkExpr(e.High, valid)
-			checkExpr(e.Max, valid)
+			checkExpr(e.X, st)
+			checkExpr(e.Low, st)
+			checkExpr(e.High, st)
+			checkExpr(e.Max, st)
 		case *ast.TypeAssertExpr:
-			checkExpr(e.X, valid)
+			checkExpr(e.X, st)
 		case *ast.StarExpr:
-			checkExpr(e.X, valid)
+			checkExpr(e.X, st)
 		}
 	}
 
-	// checkBranch 在分支内使用外层 valid 的拷贝检查；分支内任何使外层变量失效的操作都会回写到外层 valid，
-	// 而在单分支内新建/赋值的变量绝不提升到外层 valid。
-	checkBranch := func(stmts []ast.Stmt, outer map[string]bool) {
-		branch := maps.Clone(outer)
+	// checkBranch 在分支内使用外层状态拷贝检查；分支内任何使外层变量失效或变为 nil 的操作都会回写外层，
+	// 而在单分支内新建/赋值的有效变量绝不提升到外层。
+	checkBranch := func(stmts []ast.Stmt, outer *flowState) {
+		branch := cloneFlowState(outer)
 		checkStmtList(stmts, branch)
-		for k := range outer {
-			if !branch[k] {
-				delete(outer, k)
+		for k := range outer.validOpts {
+			if !branch.validOpts[k] {
+				delete(outer.validOpts, k)
 			}
 		}
+		for k := range branch.nilClients {
+			outer.nilClients[k] = true
+		}
 	}
 
-	checkStmt = func(stmt ast.Stmt, valid map[string]bool) {
+	checkStmt = func(stmt ast.Stmt, st *flowState) {
 		if stmt == nil {
 			return
 		}
 		switch s := stmt.(type) {
 		case *ast.AssignStmt:
 			for _, rhs := range s.Rhs {
-				checkExpr(rhs, valid)
+				checkExpr(rhs, st)
 			}
 			for _, lhs := range s.Lhs {
-				checkExpr(lhs, valid)
+				checkExpr(lhs, st)
 			}
 			for i, lhs := range s.Lhs {
 				var rhs ast.Expr
@@ -449,22 +501,28 @@ func inspectWebsocketDials(fset *token.FileSet, fileAST *ast.File, wsAliases, ht
 				}
 				switch target := lhs.(type) {
 				case *ast.Ident:
-					if rhs != nil && exprHasValidHTTPClient(rhs, httpAliases) {
-						valid[target.Name] = true
-					} else if rhs != nil && valid[unwrapIdentOrAddr(rhs)] {
-						valid[target.Name] = true
+					if rhs == nil || !isValidHTTPClientExpr(rhs, httpAliases, st.nilClients) {
+						st.nilClients[target.Name] = true
+					} else {
+						delete(st.nilClients, target.Name)
+					}
+					if rhs != nil && exprHasValidHTTPClient(rhs, httpAliases, st.nilClients) {
+						st.validOpts[target.Name] = true
+					} else if rhs != nil && st.validOpts[unwrapIdentOrAddr(rhs)] {
+						st.validOpts[target.Name] = true
 					} else {
 						// 重新赋值为 nil、空结构或未知来源时，立即撤销先前有效状态。
-						delete(valid, target.Name)
+						delete(st.validOpts, target.Name)
 					}
 				case *ast.SelectorExpr:
 					if target.Sel.Name == "HTTPClient" {
-						if id, ok := target.X.(*ast.Ident); ok {
-							if rhs != nil && isValidHTTPClientExpr(rhs, httpAliases) {
-								valid[id.Name] = true
-							} else {
-								delete(valid, id.Name)
+						if rhs != nil && isValidHTTPClientExpr(rhs, httpAliases, st.nilClients) {
+							if id, ok := target.X.(*ast.Ident); ok {
+								st.validOpts[id.Name] = true
 							}
+						} else {
+							// 任何 .HTTPClient = nil/无效值（含通过别名写入）均保守撤销全部追踪的 opts，防止别名绕过（R2 S3）。
+							clear(st.validOpts)
 						}
 					}
 				}
@@ -477,92 +535,97 @@ func inspectWebsocketDials(fset *token.FileSet, fileAST *ast.File, wsAliases, ht
 						continue
 					}
 					for _, val := range vs.Values {
-						checkExpr(val, valid)
+						checkExpr(val, st)
 					}
 					for i, name := range vs.Names {
-						if i < len(vs.Values) && exprHasValidHTTPClient(vs.Values[i], httpAliases) {
-							valid[name.Name] = true
-						} else if i < len(vs.Values) && valid[unwrapIdentOrAddr(vs.Values[i])] {
-							valid[name.Name] = true
+						if i >= len(vs.Values) || !isValidHTTPClientExpr(vs.Values[i], httpAliases, st.nilClients) {
+							st.nilClients[name.Name] = true
 						} else {
-							delete(valid, name.Name)
+							delete(st.nilClients, name.Name)
+						}
+						if i < len(vs.Values) && exprHasValidHTTPClient(vs.Values[i], httpAliases, st.nilClients) {
+							st.validOpts[name.Name] = true
+						} else if i < len(vs.Values) && st.validOpts[unwrapIdentOrAddr(vs.Values[i])] {
+							st.validOpts[name.Name] = true
+						} else {
+							delete(st.validOpts, name.Name)
 						}
 					}
 				}
 			}
 		case *ast.ExprStmt:
-			checkExpr(s.X, valid)
+			checkExpr(s.X, st)
 		case *ast.ReturnStmt:
 			for _, res := range s.Results {
-				checkExpr(res, valid)
+				checkExpr(res, st)
 			}
 		case *ast.DeferStmt:
-			checkExpr(s.Call, valid)
+			checkExpr(s.Call, st)
 		case *ast.GoStmt:
-			checkExpr(s.Call, valid)
+			checkExpr(s.Call, st)
 		case *ast.SendStmt:
-			checkExpr(s.Chan, valid)
-			checkExpr(s.Value, valid)
+			checkExpr(s.Chan, st)
+			checkExpr(s.Value, st)
 		case *ast.BlockStmt:
-			checkStmtList(s.List, valid)
+			checkStmtList(s.List, st)
 		case *ast.LabeledStmt:
-			checkStmt(s.Stmt, valid)
+			checkStmt(s.Stmt, st)
 		case *ast.IfStmt:
 			if s.Init != nil {
-				checkStmt(s.Init, valid)
+				checkStmt(s.Init, st)
 			}
-			checkExpr(s.Cond, valid)
+			checkExpr(s.Cond, st)
 			if s.Body != nil {
-				checkBranch(s.Body.List, valid)
+				checkBranch(s.Body.List, st)
 			}
 			if s.Else != nil {
 				switch eb := s.Else.(type) {
 				case *ast.BlockStmt:
-					checkBranch(eb.List, valid)
+					checkBranch(eb.List, st)
 				default:
-					checkBranch([]ast.Stmt{eb}, valid)
+					checkBranch([]ast.Stmt{eb}, st)
 				}
 			}
 		case *ast.ForStmt:
 			if s.Init != nil {
-				checkStmt(s.Init, valid)
+				checkStmt(s.Init, st)
 			}
-			checkExpr(s.Cond, valid)
+			checkExpr(s.Cond, st)
 			if s.Body != nil {
-				checkBranch(s.Body.List, valid)
+				checkBranch(s.Body.List, st)
 			}
 			if s.Post != nil {
-				checkBranch([]ast.Stmt{s.Post}, valid)
+				checkBranch([]ast.Stmt{s.Post}, st)
 			}
 		case *ast.RangeStmt:
-			checkExpr(s.X, valid)
+			checkExpr(s.X, st)
 			if s.Body != nil {
-				checkBranch(s.Body.List, valid)
+				checkBranch(s.Body.List, st)
 			}
 		case *ast.SwitchStmt:
 			if s.Init != nil {
-				checkStmt(s.Init, valid)
+				checkStmt(s.Init, st)
 			}
-			checkExpr(s.Tag, valid)
+			checkExpr(s.Tag, st)
 			if s.Body != nil {
 				for _, clause := range s.Body.List {
 					if cc, ok := clause.(*ast.CaseClause); ok {
 						for _, e := range cc.List {
-							checkExpr(e, valid)
+							checkExpr(e, st)
 						}
-						checkBranch(cc.Body, valid)
+						checkBranch(cc.Body, st)
 					}
 				}
 			}
 		case *ast.TypeSwitchStmt:
 			if s.Init != nil {
-				checkStmt(s.Init, valid)
+				checkStmt(s.Init, st)
 			}
-			checkStmt(s.Assign, valid)
+			checkStmt(s.Assign, st)
 			if s.Body != nil {
 				for _, clause := range s.Body.List {
 					if cc, ok := clause.(*ast.CaseClause); ok {
-						checkBranch(cc.Body, valid)
+						checkBranch(cc.Body, st)
 					}
 				}
 			}
@@ -571,18 +634,18 @@ func inspectWebsocketDials(fset *token.FileSet, fileAST *ast.File, wsAliases, ht
 				for _, clause := range s.Body.List {
 					if cc, ok := clause.(*ast.CommClause); ok {
 						if cc.Comm != nil {
-							checkStmt(cc.Comm, valid)
+							checkStmt(cc.Comm, st)
 						}
-						checkBranch(cc.Body, valid)
+						checkBranch(cc.Body, st)
 					}
 				}
 			}
 		}
 	}
 
-	checkStmtList = func(stmts []ast.Stmt, valid map[string]bool) {
+	checkStmtList = func(stmts []ast.Stmt, st *flowState) {
 		for _, stmt := range stmts {
-			checkStmt(stmt, valid)
+			checkStmt(stmt, st)
 		}
 	}
 
@@ -590,13 +653,13 @@ func inspectWebsocketDials(fset *token.FileSet, fileAST *ast.File, wsAliases, ht
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
 			if d.Body != nil {
-				checkStmtList(d.Body.List, make(map[string]bool))
+				checkStmtList(d.Body.List, newFlowState())
 			}
 		case *ast.GenDecl:
 			for _, spec := range d.Specs {
 				if vs, ok := spec.(*ast.ValueSpec); ok {
 					for _, val := range vs.Values {
-						checkExpr(val, make(map[string]bool))
+						checkExpr(val, newFlowState())
 					}
 				}
 			}
@@ -612,11 +675,25 @@ func isWSDialSelector(sel *ast.SelectorExpr, wsAliases map[string]bool) bool {
 }
 
 func isNilIdent(expr ast.Expr) bool {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = p.X
+	}
 	id, ok := expr.(*ast.Ident)
 	return ok && id.Name == "nil"
 }
 
 func unwrapIdentOrAddr(expr ast.Expr) string {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = p.X
+	}
 	switch e := expr.(type) {
 	case *ast.Ident:
 		return e.Name
@@ -630,9 +707,16 @@ func unwrapIdentOrAddr(expr ast.Expr) string {
 	return ""
 }
 
-// isValidHTTPClientExpr 确保传入 DialOptions.HTTPClient 的表达式既不是 nil，也不是绕过 netx 的
-// http.DefaultClient、&http.Client{} 或 new(http.Client)。
-func isValidHTTPClientExpr(expr ast.Expr, httpAliases map[string]bool) bool {
+// isValidHTTPClientExpr 确保传入 DialOptions.HTTPClient 的表达式既不是 nil / (*http.Client)(nil) / 未初始化变量，
+// 也不是绕过 netx 的 http.DefaultClient、&http.Client{} 或 new(http.Client)。
+func isValidHTTPClientExpr(expr ast.Expr, httpAliases map[string]bool, nilClients map[string]bool) bool {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = p.X
+	}
 	if expr == nil || isNilIdent(expr) {
 		return false
 	}
@@ -640,6 +724,10 @@ func isValidHTTPClientExpr(expr ast.Expr, httpAliases map[string]bool) bool {
 		expr = u.X
 	}
 	switch e := expr.(type) {
+	case *ast.Ident:
+		if nilClients[e.Name] {
+			return false
+		}
 	case *ast.SelectorExpr:
 		if id, ok := e.X.(*ast.Ident); ok && httpAliases[id.Name] && e.Sel.Name == "DefaultClient" {
 			return false
@@ -651,6 +739,10 @@ func isValidHTTPClientExpr(expr ast.Expr, httpAliases map[string]bool) bool {
 			}
 		}
 	case *ast.CallExpr:
+		// 拦截显式类型转换的 nil，如 (*http.Client)(nil)（R2 S3）。
+		if len(e.Args) == 1 && isNilIdent(e.Args[0]) {
+			return false
+		}
 		if id, ok := e.Fun.(*ast.Ident); ok && id.Name == "new" && len(e.Args) == 1 {
 			if sel, ok := e.Args[0].(*ast.SelectorExpr); ok {
 				if pkgID, ok := sel.X.(*ast.Ident); ok && httpAliases[pkgID.Name] && sel.Sel.Name == "Client" {
@@ -662,7 +754,14 @@ func isValidHTTPClientExpr(expr ast.Expr, httpAliases map[string]bool) bool {
 	return true
 }
 
-func exprHasValidHTTPClient(expr ast.Expr, httpAliases map[string]bool) bool {
+func exprHasValidHTTPClient(expr ast.Expr, httpAliases map[string]bool, nilClients map[string]bool) bool {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = p.X
+	}
 	if u, ok := expr.(*ast.UnaryExpr); ok && u.Op == token.AND {
 		expr = u.X
 	}
@@ -675,7 +774,7 @@ func exprHasValidHTTPClient(expr ast.Expr, httpAliases map[string]bool) bool {
 		if !ok {
 			continue
 		}
-		if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "HTTPClient" && isValidHTTPClientExpr(kv.Value, httpAliases) {
+		if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "HTTPClient" && isValidHTTPClientExpr(kv.Value, httpAliases, nilClients) {
 			return true
 		}
 	}
@@ -812,6 +911,63 @@ func f() { _, _ = tls.Dial("tcp", "example.com:443", nil) }
 			src: `package sample
 import . "net/http"
 var _ = StatusOK
+`,
+		},
+		{
+			name: "net.ListenMulticastUDP",
+			src: `package sample
+import "net"
+func f() { _, _ = net.ListenMulticastUDP("udp4", nil, nil) }
+`,
+		},
+		{
+			name: "type alias of http.Client",
+			src: `package sample
+import "net/http"
+type C = http.Client
+var _ *C
+`,
+		},
+		{
+			name: "typed nil (*http.Client)(nil) in DialOptions",
+			src: `package sample
+import ("context"; "net/http"; "github.com/coder/websocket")
+func f(ctx context.Context) {
+	_, _, _ = websocket.Dial(ctx, "ws://127.0.0.1:9090/connections", &websocket.DialOptions{HTTPClient: (*http.Client)(nil)})
+}
+`,
+		},
+		{
+			name: "uninitialized var c *http.Client passed as HTTPClient",
+			src: `package sample
+import ("context"; "net/http"; "github.com/coder/websocket")
+func f(ctx context.Context) {
+	var c *http.Client
+	_, _, _ = websocket.Dial(ctx, "ws://127.0.0.1:9090/connections", &websocket.DialOptions{HTTPClient: c})
+}
+`,
+		},
+		{
+			name: "closure clears opts.HTTPClient to nil",
+			src: `package sample
+import ("context"; "net/http"; "github.com/coder/websocket")
+func f(ctx context.Context, c *http.Client) {
+	opts := &websocket.DialOptions{HTTPClient: c}
+	func() { opts.HTTPClient = nil }()
+	_, _, _ = websocket.Dial(ctx, "ws://127.0.0.1:9090/connections", opts)
+}
+`,
+		},
+		{
+			name: "alias clears opts.HTTPClient to nil",
+			src: `package sample
+import ("context"; "net/http"; "github.com/coder/websocket")
+func f(ctx context.Context, c *http.Client) {
+	opts := &websocket.DialOptions{HTTPClient: c}
+	alias := opts
+	alias.HTTPClient = nil
+	_, _, _ = websocket.Dial(ctx, "ws://127.0.0.1:9090/connections", opts)
+}
 `,
 		},
 	}

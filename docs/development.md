@@ -66,7 +66,15 @@ cd web && pnpm dev
 - **常规域名（包含点号 `.`，无论公网域名或 `.local` 等多标签域名）**：强制通过绑定物理出口源地址的自建 DNS 解析器向公共 DNS 上游直连查询，不走系统 `resolv.conf` 或 mihomo TUN，且自动拒绝 `198.18.0.0/15` fake-ip 劫持结果。
 - **单标签本地主机名例外（不含点号，如 `localhost` 或 Docker Compose 桥接网络内的容器服务名）**：为了支持容器内通过服务名访问同网络中的 mihomo / 模拟节点，仅此类无点号主机名允许回退至系统/容器内嵌 DNS（`net.DefaultResolver`）；该路径同样写入 `OHMYNET_NET_TRACE`（`kind=dns proto=system-local`），并在拨号前强制拦截任何解析到 fake-ip（`198.18.0.0/15`）的结果。
 
-### DDNS 凭据格式（存入密钥库）
+### 密钥库 `kind` 枚举与凭据格式
+
+通过 `/api/secrets` 创建或修改密钥时，`kind` 仅接受以下枚举值（由 `GET /api/secrets` 的 `allowed_kinds` 返回；新建留空默认归入 `generic`）：
+
+- `mihomo`：受管 mihomo controller secret（仅 `mihomo` 模块可解密）
+- `geoip` / `maxmind`：MaxMind License Key（仅 `geoip` 模块可解密）
+- `cloudflare` / `aliyun` / `dnspod` / `generic`：DDNS 服务商或通用凭据
+
+DDNS 凭据值格式：
 
 - **Cloudflare**：直接填写 Bearer API Token 字符串，或 JSON `{"api_token":"..."}`。
 - **阿里云 DNS（OpenAPI V3 `ACS3-HMAC-SHA256`）**：填写 JSON `{"access_key_id":"...","access_key_secret":"..."}`（或简写 `access_key_id:access_key_secret`）。
@@ -185,7 +193,7 @@ ssh user@example.com 'cd ~/ohmynet-test && sudo docker compose -p ohmynet-test d
 
 ### 8.1 从 neko-master 历史库导入（`import-neko`）
 
-> **重要安全说明**：如果源 `neko-master` 实例正在运行，仍强烈建议先用 `cp` 同时复制 `stats.db`、`stats.db-wal` 和 `stats.db-shm` 到独立快照目录再导入，确保拿到一致性快照。此外，`ohmynet traffic import-neko` 内部会自动将 `--from` 及其相邻 `-wal`/`-shm` 只读复制到隔离临时目录并执行 `PRAGMA integrity_check` 后再读取，**绝不会在源目录创建或修改 `-wal`/`-shm`**；导入前会检查 `<dir>/.ohmynet.lock`，若目标 `ohmynet serve` 仍在运行则拒绝导入；共享缓存表 `geoip_cache`/`asn_cache` 使用 `INSERT OR IGNORE`，不覆盖目标库已有缓存。
+> **重要安全警告**：**严禁将 `--from` 直接指向正在运行的 `neko-master` 数据库文件**。必须先停止 `neko-master`，或先用 `cp` 同时复制 `stats.db`、`stats.db-wal` 和 `stats.db-shm` 到静态快照目录并对副本执行完整性校验后再导入。作为纵深防御，`ohmynet traffic import-neko` 内部还会把源文件只读暂存到目标数据目录下的 `<dir>/.import-tmp-*`（避免占用小型 tmpfs），在复制前后比对 `db` 和 `-wal` 的 `stat`（size、mtime、inode，不一致重试最多 3 次，仍不一致则报错）并执行 `PRAGMA integrity_check`；同时导入全过程持有 `<dir>/.ohmynet.lock` 排他锁（防止 `ohmynet serve` 运行中导入或在导入中途启动）；共享缓存表 `geoip_cache`/`asn_cache` 使用 `INSERT OR IGNORE`，不覆盖目标库已有缓存。
 
 ```bash
 # 1. 复制完整 WAL 文件三件套到独立副本目录

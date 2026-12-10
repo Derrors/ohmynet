@@ -742,4 +742,39 @@ func TestCollectorActiveConnectionsCapAndEvictionRebaseline(t *testing.T) {
 	if up != 125 || down != 240 || conns != 1 {
 		t.Fatalf("expected evicted-reappeared conn not double-counted (125/240/1), got (%d/%d/%d)", up, down, conns)
 	}
+
+	// R2 S4：验证同一连接被驱逐两次后，较旧 FIFO 条目淘汰时不得把较新的驱逐记录从 evictedIDs 中误删。
+	// 当前 active={c1, c2}，evictedOrder=[{c1,1}]，evictedIDs={}。
+	// t=4s: 刷新 c2，加入 c4 挤出 c1（c1 第二次被驱逐 -> seq=2，FIFO=[{c1,1},{c1,2}]）。
+	now = now.Add(time.Second)
+	col.ProcessSnapshot(&mihomo.ConnectionsData{
+		Connections: []mihomo.Connection{
+			{ID: "c2", Start: startStr, Upload: 50, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "203.0.113.2"}},
+			{ID: "c4", Start: startStr, Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "d.example.com", DestinationIP: "203.0.113.4"}},
+		},
+	})
+	// t=5s: 刷新 c4，加入 c5 挤出 c2（seq=3，FIFO 溢出淘汰最旧的 {c1,1} -> 必须保留 {c1,2}！）。
+	now = now.Add(time.Second)
+	col.ProcessSnapshot(&mihomo.ConnectionsData{
+		Connections: []mihomo.Connection{
+			{ID: "c4", Start: startStr, Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "d.example.com", DestinationIP: "203.0.113.4"}},
+			{ID: "c5", Start: startStr, Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "e.example.com", DestinationIP: "203.0.113.5"}},
+		},
+	})
+	// t=6s: c1 带着累计值 (125/240) 再次重入 -> 因为 {c1,2} 仍受保护，必须按基线处理不重复计数！
+	now = now.Add(time.Second)
+	col.ProcessSnapshot(&mihomo.ConnectionsData{
+		Connections: []mihomo.Connection{
+			{ID: "c1", Start: startStr, Upload: 125, Download: 240, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "203.0.113.1"}},
+			{ID: "c5", Start: startStr, Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "e.example.com", DestinationIP: "203.0.113.5"}},
+		},
+	})
+	col.FlushNow(ctx)
+
+	if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-cap' AND domain='a.example.com'`).Scan(&up, &down, &conns); err != nil {
+		t.Fatal(err)
+	}
+	if up != 125 || down != 240 || conns != 1 {
+		t.Fatalf("expected double-evicted conn still re-baselined without double count (125/240/1), got (%d/%d/%d)", up, down, conns)
+	}
 }

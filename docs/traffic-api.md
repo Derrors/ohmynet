@@ -18,12 +18,13 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 | **WebSocket 认证与防滥用** | URL `?token=` 或 Cookie | `POST /api/traffic/ws-ticket`（30 秒一次性、绑定 `userID` + `tokenKey`，每用户最多 10 张待用/30 次每分钟）+ `?ticket=`（记录请求日志前剥离）或 `Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>` + 同源 `Origin` 校验 + 每用户最多 8 条并发 WS + subscribe 250ms 节流 | **严禁在 URL 中传递长期 JWT**；跨站 `Origin` 在消耗票据前返回 `403`；用户登出、改密或删除后活跃 WS 立即收到 `4003` 断开且旧票据失效 |
 | **GeoIP `local` 模式（有意偏离采集行为）** | MMDB 未就绪或未命中时**会回退在线查询**（`geo.service.ts:242-258`） | `local` 模式**严格只查本地 MMDB**，绝不向任何第三方发送 IP（切到 `local` 时立即清空已排队在线请求并取消在途请求）；未命中记为 `Unknown`。另补充 IPv6 过渡/保留段（`::/96`、`64:ff9b::/96`、`64:ff9b:1::/48`、`2002::/16`、`2001::/32`、`fec0::/10`）归 `RESERVED` | 需先本地后在线回退时请选择 `local_first`（新安装默认值）；纯在线为 `online` |
 | **响应附加字段** | 概览无 `activeConnections`；单规则流向无 `maxLayer`/`layer` | `GET /api/traffic/summary` 附带 `activeConnections`（当前追踪活动连接数）；规则流向图节点含 `layer`、顶层含 `maxLayer` | 便于 M2b 前端直接渲染连接数与多层流向图，向后兼容 |
-| **实时分页合并与排序口径** | `stats.service.ts:470-490` & `realtime.store.ts:823-950`；JS `localeCompare` | `/api/traffic/domains` 与 `/api/traffic/ips` 按调用方实际 `offset`/`limit` 查库，实时增量合入当页匹配键，仅在第 0 页注入实时新键，`total = dbTotal + addedCount`（与 neko-master 语义一致）；字符串排序与并列次序采用 Go UTF-8 字节序（留待 M2b 前端核对） | `/api/traffic/global`、`/api/traffic/hourly` 与 `summary.hourlyStats` 与 neko-master 一致，仅读库不合并实时增量；刷盘提交与清空实时增量受每实例读写锁保护，消除并发双计/漏计窗口 |
+| **实时分页合并与排序口径** | `stats.service.ts:470-490` & `realtime.store.ts:823-950`；JS `localeCompare` | `/api/traffic/domains` 与 `/api/traffic/ips` 按调用方实际 `offset`/`limit` 查库，实时增量合入当页匹配键，仅在第 0 页注入实时新键，`total = dbTotal + addedCount`（**与 neko-master 一致，包含其已知两个边界缺陷**：库中排在后续页但有实时增量的键会以增量值注入第 0 页并在后续页再次出现；按 `asc` 或名称排序时第 0 页注入的新键会把当页末尾行挤出展示窗口，上述均不影响落库准确性，留待 M2b 决定是否改为补查库值）；字符串排序与并列次序采用 Go UTF-8 字节序（留待 M2b 前端核对） | `/api/traffic/global`、`/api/traffic/hourly` 与 `summary.hourlyStats` 与 neko-master 一致，仅读库不合并实时增量；刷盘提交与清空实时增量受每实例读写锁保护，消除并发双计/漏计窗口 |
+| **实时 IP 的 `domains` 占位值** | 实时层当域名为空时会向 IP 的 `domains` 列表加入 `"unknown"` | 实时层忽略空域名，不写入 `"unknown"`（与数据库 `ip_stats` 表保持一致） | 避免未刷盘期间出现与落库后不一致的 `"unknown"` 占位域名 |
 | **分层保留清理周期与方式** | 每 24 小时执行一次，整表删除 | 每 6 小时执行一次；按 `rowid` 每批 5,000 行分批删除（批间释放写锁），以被动 WAL checkpoint + `PRAGMA optimize` 替代写锁下整库 `VACUUM` | 缩短磁盘回收延迟，同时避免大批量清理阻塞采集刷盘 |
-| **活动连接表上限与驱逐保护** | `activeConnections` Map 无上限 | 单实例上限 `50,000` 条活动连接；超限时驱逐最旧一条并记录被驱逐 ID（有界 FIFO），若该连接仍存活再次出现时按基线处理不重复计数；累计驱逐次数通过 `/api/traffic/status` 的 `capacity_evictions` 暴露 | 防止异常洪峰下内存无限增长，同时避免被驱逐长连接重复计入累计流量 |
+| **活动连接表上限与驱逐保护** | `activeConnections` Map 无上限 | 单实例上限 `50,000` 条活动连接；超限时驱逐最旧一条并记录被驱逐 ID（带代数的有界 FIFO），若该连接仍存活再次出现时按基线处理不重复计数；累计驱逐次数通过 `/api/traffic/status` 的 `capacity_evictions` 暴露 | 防止异常洪峰下内存无限增长，同时避免被驱逐长连接重复计入累计流量 |
 | **`connection_logs` 废弃表** | schema 仍保留旧表，已停写，`/connections` 返回 `[]` | `traffic.db` 不创建 `connection_logs` 表，`/api/traffic/connections` 固定返回 `[]` | 保持前端接口兼容而不浪费表结构 |
 | **多引擎 / 代理范围** | 支持 ClickHouse、Surge、Agent | 仅 SQLite（`traffic.db` WAL）与 mihomo controller | 聚焦家庭网络 mihomo 场景 |
-| **mihomo 访问权限与密钥作用域** | 可访问任意 controller 路径 | M2a 阶段仅允许只读 `GET`（方法白名单）、`Authorization: Bearer` 头传 secret，HTTP 与 WS 均禁用重定向；密钥库按模块隔离作用域（mihomo 仅限 `kind=mihomo`，GeoIP 仅限 `geoip`/`maxmind`） | 禁止写配置、切节点等写操作，防止凭据跨模块或经重定向泄露 |
+| **mihomo 访问权限与密钥作用域** | 可访问任意 controller 路径 | M2a 阶段仅允许只读 `GET`（方法白名单）、`Authorization: Bearer` 头传 secret，HTTP 与 WS 均禁用重定向；密钥库 `kind` 改为枚举（`mihomo`/`geoip`/`maxmind`/`cloudflare`/`aliyun`/`dnspod`/`generic`，由 `GET /api/secrets` 的 `allowed_kinds` 返回）并按模块隔离作用域（mihomo 仅限 `mihomo`，GeoIP 仅限 `geoip`/`maxmind`）；若类型不符，在 Hub 状态与 `/api/traffic/status` 返回 `last_error_code: "secret_scope_mismatch"` 及明确指引 | 禁止写配置、切节点等写操作，防止凭据跨模块或经重定向泄露 |
 | **`/connections` 1s 轮询相位与关闭损失** | 独立 WS 连接按 1s 轮询，关闭前不足 1s 的末段流量自然损失 | 与 neko-master 保持相同采集语义（不人为对齐相位、不做额外补采） | 两个独立订阅客户端之间存在毫秒级采样相位差，对 1 秒内完成并关闭的高速短连接会在单个分钟上造成采集差异，属于 mihomo `/connections` 轮询固有特性 |
 
 ---
@@ -321,8 +322,8 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 - 校验规则：
   - `retention_minute_days` ∈ `[1, 90]`，`retention_hourly_days` ∈ `[1, 365]`，且 `retention_hourly_days >= retention_minute_days`。
   - 切换 `geoip_mode` 为 `"local"` 时，若 `geoip_mmdb_dir` 缺少必需的 MMDB 文件，返回 `400 Bad Request` 与 `missing_mmdb_files` 列表；切换生效后立即清空在途与排队的在线查询。
-  - `geoip_online_api_url` 与自定义 MMDB 下载 URL 严禁包含 userinfo（`user:pass@`）或凭据查询参数（`token`/`key`/`api_key`/`secret`/`license_key`/`auth` 等）；自定义下载源仅允许 `https://`。
-  - `geoip_maxmind_license_secret` 仅保存密钥库记录 ID（且密钥 `kind` 必须为 `geoip` 或 `maxmind`），不接受也不保存明文 License Key。
+  - `geoip_online_api_url` 与自定义 MMDB 下载 URL 严禁包含 userinfo（`user:pass@`）或凭据查询参数（按精确参数名或 `_`/`-` 分词匹配 `token`/`key`/`secret`/`license`/`auth`/`password`/`sig` 等，避免误伤 `design`/`author` 等无害参数）；自定义下载源仅允许 `https://`；若历史配置中存在不安全 URL，启动加载时会输出告警且在 GET 响应中自动打码。
+  - `geoip_maxmind_license_secret` 仅保存密钥库记录 ID（且密钥 `kind` 必须为 `geoip` 或 `maxmind`），不接受也不保存明文 License Key。密钥库 `kind` 允许枚举值：`mihomo`、`geoip`、`maxmind`、`cloudflare`、`aliyun`、`dnspod`、`generic`（由 `GET /api/secrets` 的 `allowed_kinds` 字段返回；新建留空默认 `generic`）。
 
 ### `POST /api/traffic/geoip/download`
 
@@ -330,4 +331,4 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 
 ### `GET /api/traffic/status`
 
-返回各受管 mihomo 实例的连接状态、跟踪连接数、待刷盘缓冲大小、Hub 快照覆盖丢弃计数（`dropped_snapshots`）、重连次数、计数器回退/基线/容量驱逐计数（`counter_resets`/`baselined_connections`/`capacity_evictions`）、刷盘指标（总次数、失败次数、平均/P95/最大耗时、超 5s 慢刷盘计数）、GeoIP 状态及活跃 WS 客户端数。
+返回各受管 mihomo 实例的连接状态、跟踪连接数、待刷盘缓冲大小、Hub 快照覆盖丢弃计数（`dropped_snapshots`）、重连次数、错误码与详情（`last_error_code` / `last_error`，如密钥类型不符返回 `secret_scope_mismatch`）、计数器回退/基线/容量驱逐计数（`counter_resets`/`baselined_connections`/`capacity_evictions`）、刷盘指标（总次数、失败次数、最近/P95/最大刷盘耗时、超 5s 慢刷盘计数、以及提交锁等待的最近/P95/最大耗时 `last_lock_wait_ms`/`p95_lock_wait_ms`/`max_lock_wait_ms`）、GeoIP 状态及活跃 WS 客户端数。

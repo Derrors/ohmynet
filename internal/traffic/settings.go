@@ -5,6 +5,7 @@ package traffic
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strings"
 
@@ -203,7 +204,16 @@ func normalizeAndValidateSettings(in Settings, defaultMMDBDir string) (Settings,
 	return in, nil
 }
 
-func loadSettingsFromApp(app core.App, dataRootDir string) Settings {
+func (s Settings) maskedForResponse() Settings {
+	out := s
+	out.GeoIPOnlineAPIURL, _ = geoip.MaskUnsafeURL("geoip_online_api_url", out.GeoIPOnlineAPIURL, false)
+	out.GeoIPCustomCityURL, _ = geoip.MaskUnsafeURL("geoip_custom_city_url", out.GeoIPCustomCityURL, true)
+	out.GeoIPCustomASNURL, _ = geoip.MaskUnsafeURL("geoip_custom_asn_url", out.GeoIPCustomASNURL, true)
+	out.GeoIPCustomCountryURL, _ = geoip.MaskUnsafeURL("geoip_custom_country_url", out.GeoIPCustomCountryURL, true)
+	return out
+}
+
+func loadSettingsFromApp(app core.App, dataRootDir string, logger *slog.Logger) Settings {
 	def := DefaultSettings(dataRootDir)
 	if app == nil {
 		return def
@@ -230,6 +240,32 @@ func loadSettingsFromApp(app core.App, dataRootDir string) Settings {
 	}
 	if stored.GeoIPDownloadSource == "" {
 		stored.GeoIPDownloadSource = def.GeoIPDownloadSource
+	}
+
+	// R2 S2：加载存量设置时执行同样的 URL 安全校验；不通过时记录告警（脱敏 URL，不落凭据）并在 GET 响应中打码。
+	if logger == nil {
+		logger = slog.Default()
+	}
+	for _, chk := range []struct {
+		field     string
+		val       string
+		httpsOnly bool
+	}{
+		{"geoip_online_api_url", stored.GeoIPOnlineAPIURL, false},
+		{"geoip_custom_city_url", stored.GeoIPCustomCityURL, true},
+		{"geoip_custom_asn_url", stored.GeoIPCustomASNURL, true},
+		{"geoip_custom_country_url", stored.GeoIPCustomCountryURL, true},
+	} {
+		if strings.TrimSpace(chk.val) == "" {
+			continue
+		}
+		if _, vErr := geoip.ValidateSafeURL(chk.field, chk.val, chk.httpsOnly); vErr != nil {
+			logger.Warn("stored traffic setting URL failed safety validation and will be masked in API responses; please update it to remove embedded credentials",
+				"field", chk.field,
+				"url", geoip.SanitizeURLForError(chk.val),
+				"reason", vErr.Error(),
+			)
+		}
 	}
 	return stored
 }

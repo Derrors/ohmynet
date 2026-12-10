@@ -5,6 +5,7 @@
 package traffic_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/traffic"
@@ -873,5 +875,66 @@ func TestWSTicketHardeningAndSettingsSecurityGuards(t *testing.T) {
 	}
 	if !hit429 {
 		t.Fatalf("expected 429 rate limit after >30 ticket requests per minute")
+	}
+}
+
+// TestStoredUnsafeGeoIPURLWarnsAndMasksOnGET 验证 R2 S2：
+// 若数据库中已存有历史不安全 GeoIP URL（含 userinfo 或敏感 query 参数），启动加载时输出告警（不含明文凭据），
+// 且 GET /api/traffic/settings 与 GET /api/traffic/status 返回打码后的 URL，绝不泄露明文凭据。
+func TestStoredUnsafeGeoIPURLWarnsAndMasksOnGET(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	env := newTrafficTestEnv(t, now)
+
+	// 模拟升级前直接写入 _params 的不安全 URL 配置
+	legacy := traffic.DefaultSettings(t.TempDir())
+	legacy.GeoIPOnlineAPIURL = "https://legacyuser:legacypass@geo.example.com/ip?token=leak999&author=ok"
+	legacy.GeoIPCustomCityURL = "https://dl.example.com/city.mmdb?license_key=citysecret888&design=v2"
+	if err := settings.Set(env.app, traffic.SettingsKey, legacy); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	warnLogger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	svc2, err := traffic.NewService(traffic.ServiceConfig{
+		App:         env.app,
+		DataRootDir: t.TempDir(),
+		DBPath:      ":memory:",
+		Logger:      warnLogger,
+		Clock:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc2.Stop()
+
+	// 1. 启动加载日志包含告警且绝不含明文凭据
+	logText := logBuf.String()
+	if !strings.Contains(logText, "failed safety validation") {
+		t.Fatalf("expected safety validation warning in logs, got: %s", logText)
+	}
+	for _, secretStr := range []string{"legacypass", "leak999", "citysecret888"} {
+		if strings.Contains(logText, secretStr) {
+			t.Fatalf("plaintext credential %q leaked into warning log: %s", secretStr, logText)
+		}
+	}
+
+	// 2. GetSettings() 与 Status() 均已打码明文凭据并保留无害参数
+	got := svc2.GetSettings()
+	rawResp, _ := json.Marshal(got)
+	respStr := string(rawResp)
+	for _, secretStr := range []string{"legacypass", "leak999", "citysecret888"} {
+		if strings.Contains(respStr, secretStr) {
+			t.Fatalf("plaintext credential %q leaked into GetSettings response: %s", secretStr, respStr)
+		}
+	}
+	if !strings.Contains(got.GeoIPOnlineAPIURL, "REDACTED") || !strings.Contains(got.GeoIPOnlineAPIURL, "author=ok") {
+		t.Fatalf("expected masked online URL keeping benign params, got %q", got.GeoIPOnlineAPIURL)
+	}
+	if !strings.Contains(got.GeoIPCustomCityURL, "REDACTED") || !strings.Contains(got.GeoIPCustomCityURL, "design=v2") {
+		t.Fatalf("expected masked custom city URL keeping benign params, got %q", got.GeoIPCustomCityURL)
+	}
+	if strings.Contains(got.GeoIPStatus.OnlineAPIURL, "legacypass") || strings.Contains(got.GeoIPStatus.OnlineAPIURL, "leak999") {
+		t.Fatalf("plaintext credential leaked in geoip_status.online_api_url: %q", got.GeoIPStatus.OnlineAPIURL)
 	}
 }

@@ -54,7 +54,7 @@ type CleanupResult struct {
 	HourlyStatsDeleted   int64
 	HourlyDimDeleted     int64
 	HourlyCountryDeleted int64
-	Vacuumed             bool
+	Checkpointed         bool
 }
 
 // Service 负责定时与按需清理过期的分钟级和小时级统计行。
@@ -216,6 +216,8 @@ func (s *Service) RunCleanupForce(ctx context.Context, minuteDays, hourlyDays in
 		// 不在写锁下执行全库 VACUUM（会导致长时间阻塞流量刷盘），改为非阻塞被动 WAL checkpoint + PRAGMA optimize。
 		if err := s.db.CheckpointPassive(ctx); err != nil {
 			s.logger.Warn("traffic.db passive checkpoint after cleanup failed", "error", err)
+		} else {
+			res.Checkpointed = true
 		}
 	}
 	return res, nil

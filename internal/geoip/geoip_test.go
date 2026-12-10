@@ -567,12 +567,32 @@ func TestGeoIPURLValidationAndDownloadHardening(t *testing.T) {
 		"https://api.example.com/ipinfo?api_key=abc",
 		"https://api.example.com/ipinfo?license_key=xyz",
 		"https://api.example.com/ipinfo?secret=s1",
+		"https://api.example.com/ipinfo?sig=deadbeef",
+		"https://api.example.com/ipinfo?x-auth-token=abc",
+		"https://api.example.com/ipinfo?apikey=abc",
 		"ftp://api.example.com/GeoLite2-City.mmdb",
 	}
 	for _, u := range badURLs {
 		if _, err := geoip.ValidateSafeURL("test_url", u, false); err == nil {
 			t.Fatalf("expected unsafe URL %q to be rejected", u)
 		}
+	}
+
+	// R2 S2：合法参数名（design、author、monkey 等）不得被子串匹配误伤！
+	goodURLs := []string{
+		"https://api.example.com/ipinfo?design=v2&author=team&monkey=1&lang=en",
+		"https://downloads.example.com/GeoLite2-City.mmdb?format=mmdb&version=2026",
+	}
+	for _, u := range goodURLs {
+		if got, err := geoip.ValidateSafeURL("test_url", u, true); err != nil || got != u {
+			t.Fatalf("expected benign URL %q accepted, got %q err=%v", u, got, err)
+		}
+	}
+
+	// MaskUnsafeURL 对不安全 URL 打码凭据并保留无害参数
+	masked, wasUnsafe := geoip.MaskUnsafeURL("geoip_online_api_url", "https://alice:topsecret@api.example.com/ip?token=mysecret&lang=en", false)
+	if !wasUnsafe || strings.Contains(masked, "topsecret") || strings.Contains(masked, "mysecret") || !strings.Contains(masked, "lang=en") || !strings.Contains(masked, "REDACTED") {
+		t.Fatalf("unexpected MaskUnsafeURL result: masked=%q unsafe=%v", masked, wasUnsafe)
 	}
 
 	// 自定义下载 URL 仅允许 https（S4）

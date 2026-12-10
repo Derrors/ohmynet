@@ -61,13 +61,18 @@ type CountryUpdate struct {
 	TimestampMS int64
 }
 
-// FlushMetrics 记录刷盘次数、最近刷盘时间及刷盘耗时分位数（供状态接口与压测报告使用）。
+// FlushMetrics 记录刷盘次数、最近刷盘时间、刷盘耗时与提交锁等待耗时分位数（供状态接口、压测与慢查询排查使用，R2 S5）。
 type FlushMetrics struct {
-	FlushCount    int64     `json:"flush_count"`
-	FailedFlushes int64     `json:"failed_flushes"`
-	LastFlushAt   time.Time `json:"last_flush_at,omitempty"`
-	LastDuration  int64     `json:"last_duration_ms"`
-	P95DurationMS int64     `json:"p95_duration_ms"`
+	FlushCount     int64     `json:"flush_count"`
+	FailedFlushes  int64     `json:"failed_flushes"`
+	SlowFlushCount int64     `json:"slow_flush_count"`
+	LastFlushAt    time.Time `json:"last_flush_at,omitempty"`
+	LastDuration   int64     `json:"last_duration_ms"`
+	P95DurationMS  int64     `json:"p95_duration_ms"`
+	MaxDurationMS  int64     `json:"max_duration_ms"`
+	LastLockWaitMS int64     `json:"last_lock_wait_ms"`
+	P95LockWaitMS  int64     `json:"p95_lock_wait_ms"`
+	MaxLockWaitMS  int64     `json:"max_lock_wait_ms"`
 }
 
 const (
@@ -76,6 +81,7 @@ const (
 	jobCanceled int32 = 2
 
 	defaultJobExecTimeout = 30 * time.Second
+	slowFlushThreshold    = 5 * time.Second
 )
 
 type writeJob struct {
@@ -99,12 +105,17 @@ type Writer struct {
 	hookMu           sync.RWMutex
 	beforeCommitHook func(tx *sql.Tx) error
 
-	metricsMu     sync.Mutex
-	flushCount    int64
-	failedFlushes int64
-	lastFlushAt   time.Time
-	lastDuration  time.Duration
-	durations     []time.Duration // 保留最近 200 次刷盘耗时计算 P95
+	metricsMu      sync.Mutex
+	flushCount     int64
+	failedFlushes  int64
+	slowFlushCount int64
+	lastFlushAt    time.Time
+	lastDuration   time.Duration
+	maxDuration    time.Duration
+	durations      []time.Duration // 保留最近 200 次刷盘耗时计算 P95
+	lastLockWait   time.Duration
+	maxLockWait    time.Duration
+	lockWaits      []time.Duration // 保留最近 200 次提交锁等待耗时计算 P95（R2 S5）
 }
 
 // New 创建并启动单写协程 Writer。
@@ -204,22 +215,52 @@ func (w *Writer) enqueue(ctx context.Context, fn func(context.Context) error) er
 	}
 }
 
-// Metrics 返回累计刷盘指标与最近 200 次刷盘的 P95 耗时。
+// RecordLockWait 记录一次刷盘提交阶段等待实例写锁的耗时（用于排查慢查询拖住刷盘，R2 S5）。
+func (w *Writer) RecordLockWait(wait time.Duration) {
+	if wait < 0 {
+		wait = 0
+	}
+	w.metricsMu.Lock()
+	defer w.metricsMu.Unlock()
+	w.lastLockWait = wait
+	if wait > w.maxLockWait {
+		w.maxLockWait = wait
+	}
+	const maxSamples = 200
+	if len(w.lockWaits) >= maxSamples {
+		copy(w.lockWaits, w.lockWaits[1:])
+		w.lockWaits[maxSamples-1] = wait
+	} else {
+		w.lockWaits = append(w.lockWaits, wait)
+	}
+}
+
+// Metrics 返回累计刷盘指标、最近 200 次刷盘耗时与提交锁等待耗时分位数。
 func (w *Writer) Metrics() FlushMetrics {
 	w.metricsMu.Lock()
 	defer w.metricsMu.Unlock()
 
 	m := FlushMetrics{
-		FlushCount:    w.flushCount,
-		FailedFlushes: w.failedFlushes,
-		LastFlushAt:   w.lastFlushAt,
-		LastDuration:  w.lastDuration.Milliseconds(),
+		FlushCount:     w.flushCount,
+		FailedFlushes:  w.failedFlushes,
+		SlowFlushCount: w.slowFlushCount,
+		LastFlushAt:    w.lastFlushAt,
+		LastDuration:   w.lastDuration.Milliseconds(),
+		MaxDurationMS:  w.maxDuration.Milliseconds(),
+		LastLockWaitMS: w.lastLockWait.Milliseconds(),
+		MaxLockWaitMS:  w.maxLockWait.Milliseconds(),
 	}
 	if len(w.durations) > 0 {
 		cp := append([]time.Duration(nil), w.durations...)
 		sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
 		idx := int(float64(len(cp)-1) * 0.95)
 		m.P95DurationMS = cp[idx].Milliseconds()
+	}
+	if len(w.lockWaits) > 0 {
+		cp := append([]time.Duration(nil), w.lockWaits...)
+		sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+		idx := int(float64(len(cp)-1) * 0.95)
+		m.P95LockWaitMS = cp[idx].Milliseconds()
 	}
 	return m
 }
@@ -234,6 +275,12 @@ func (w *Writer) recordFlushMetric(dur time.Duration, ok bool) {
 	w.flushCount++
 	w.lastFlushAt = w.now().UTC()
 	w.lastDuration = dur
+	if dur > w.maxDuration {
+		w.maxDuration = dur
+	}
+	if dur >= slowFlushThreshold {
+		w.slowFlushCount++
+	}
 	const maxSamples = 200
 	if len(w.durations) >= maxSamples {
 		copy(w.durations, w.durations[1:])

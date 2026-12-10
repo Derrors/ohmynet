@@ -385,3 +385,16 @@ func TestWriterEnqueueCanceledBeforeStartSkipsWrite(t *testing.T) {
 		t.Fatalf("expected canceled queued batch to be skipped (0 rows), got %d", cnt)
 	}
 }
+
+// TestWriterLockWaitMetrics 验证 R2 S5：Writer 准确记录提交锁等待耗时分位数与最大值。
+func TestWriterLockWaitMetrics(t *testing.T) {
+	_, w := newTestWriter(t)
+	w.RecordLockWait(5 * time.Millisecond)
+	w.RecordLockWait(25 * time.Millisecond)
+	w.RecordLockWait(12 * time.Millisecond)
+
+	m := w.Metrics()
+	if m.LastLockWaitMS != 12 || m.MaxLockWaitMS != 25 || m.P95LockWaitMS < 12 {
+		t.Fatalf("unexpected lock wait metrics: %+v", m)
+	}
+}

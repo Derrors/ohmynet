@@ -262,13 +262,14 @@ func (s *Service) Status() Status {
 	}
 	// 注意：ModeLocal 下即使 MMDB 未就绪，effective 仍为 ModeLocal（绝不回退在线）。
 
+	safeOnlineURL, _ := MaskUnsafeURL("geoip_online_api_url", cfg.OnlineAPIURL, false)
 	return Status{
 		ConfiguredMode:   cfg.Mode,
 		EffectiveMode:    effective,
 		MMDBDir:          cfg.MMDBDir,
 		LocalMMDBReady:   ready,
 		MissingMMDBFiles: missing,
-		OnlineAPIURL:     cfg.OnlineAPIURL,
+		OnlineAPIURL:     safeOnlineURL,
 		AutoDownload:     cfg.AutoDownload,
 	}
 }

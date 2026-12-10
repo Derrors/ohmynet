@@ -102,6 +102,11 @@ type trackedConnection struct {
 	lastSeenMS    int64
 }
 
+type evictedEntry struct {
+	id  string
+	seq uint64
+}
+
 type geoTrafficAgg struct {
 	upload      int64
 	download    int64
@@ -131,10 +136,11 @@ type Collector struct {
 
 	connMu            sync.Mutex
 	activeConnections map[string]*trackedConnection
-	// evictedIDs 记录因触及 maxActiveConnections 上限而被驱逐的连接 ID（有界 FIFO），
-	// 若这些仍存活的连接再次出现在快照中则按基线处理，避免将其历史累计值重复计入流量（M8）。
-	evictedIDs       map[string]struct{}
-	evictedOrder     []string
+	// evictedIDs 记录因触及 maxActiveConnections 上限而被驱逐的连接 ID 及其最新驱逐代数（有界 FIFO），
+	// 若这些仍存活的连接再次出现在快照中则按基线处理，避免将其历史累计值重复计入流量（M8、R2 S4）。
+	evictedSeq       uint64
+	evictedIDs       map[string]uint64
+	evictedOrder     []evictedEntry
 	startedAtMS      int64
 	lastSnapshotAtMS int64
 	lastBroadcastMS  int64
@@ -220,7 +226,7 @@ func New(opts Options) *Collector {
 		maxActiveConnections:   maxConns,
 		batchBuffer:            buffer.New(),
 		activeConnections:      make(map[string]*trackedConnection),
-		evictedIDs:             make(map[string]struct{}),
+		evictedIDs:             make(map[string]uint64),
 		startedAtMS:            nowMS,
 		lastSnapshotAtMS:       nowMS,
 		flushTrigger:           make(chan struct{}, 1),
@@ -560,15 +566,17 @@ func (c *Collector) enforceMaxActiveConnectionsLocked() {
 }
 
 func (c *Collector) recordCapacityEvictedLocked(connID string) {
-	if _, exists := c.evictedIDs[connID]; exists {
-		return
-	}
-	c.evictedIDs[connID] = struct{}{}
-	c.evictedOrder = append(c.evictedOrder, connID)
+	c.evictedSeq++
+	seq := c.evictedSeq
+	c.evictedIDs[connID] = seq
+	c.evictedOrder = append(c.evictedOrder, evictedEntry{id: connID, seq: seq})
 	for len(c.evictedOrder) > c.maxActiveConnections {
 		drop := c.evictedOrder[0]
 		c.evictedOrder = c.evictedOrder[1:]
-		delete(c.evictedIDs, drop)
+		// 仅当 FIFO 头部条目仍是该 ID 的最新驱逐代数时才移除，防止重复驱逐时旧条目误删新记录（R2 S4）。
+		if cur, ok := c.evictedIDs[drop.id]; ok && cur == drop.seq {
+			delete(c.evictedIDs, drop.id)
+		}
 	}
 }
 
