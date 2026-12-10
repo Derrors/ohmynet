@@ -33,16 +33,18 @@ const (
 
 // CompareOptions 配置一次离线对照的参数。
 type CompareOptions struct {
-	NekoDBPath      string
-	OhmynetDBPath   string
-	TotalsJSONLPath string // 可选：qa.md Q6 的 mihomo-totals.jsonl 真值采样文件路径
-	BackendID       int64
-	InstanceID      string
-	StartUTC        time.Time
-	EndUTC          time.Time
-	Location        *time.Location
-	TopN            int
-	TableMode       string // auto | minute | hourly
+	NekoDBPath          string
+	OhmynetDBPath       string
+	TotalsJSONLPath     string // 可选：qa.md Q6 的 mihomo-totals.jsonl 真值采样文件路径
+	BackendID           int64
+	InstanceID          string
+	StartUTC            time.Time
+	EndUTC              time.Time
+	Location            *time.Location
+	TopN                int
+	TableMode           string // auto | minute | hourly
+	ExcludeBurstMinutes bool   // qa.md Q7：启用突发分钟（|ohm - neko| >= 5 MiB）双库排除与重算
+	BurstThresholdBytes int64  // 可选：突发分钟字节阈值（<= 0 时默认 BurstMinuteThresholdBytes = 5 MiB）
 }
 
 // MetricComparison 描述单个标量指标的两侧数值与相对偏差。
@@ -105,41 +107,48 @@ type CountryAdjustment struct {
 }
 
 // HourlyComparison 记录按本地时区小时切片的参考偏差（不设阈值）。
+// 当分钟级表可用时，该小时数值严格裁剪到对照窗口 [StartUTC, EndUTC) 内；不完整小时标记 Partial=true。
 type HourlyComparison struct {
-	HourLocal     string  `json:"hour_local"`
-	HourUTC       string  `json:"hour_utc"`
-	NekoUpload    int64   `json:"neko_upload"`
-	OhmUpload     int64   `json:"ohmynet_upload"`
-	UploadDiffPct float64 `json:"upload_diff_pct"`
-	NekoDownload  int64   `json:"neko_download"`
-	OhmDownload   int64   `json:"ohmynet_download"`
-	DownDiffPct   float64 `json:"download_diff_pct"`
-	NekoConns     int64   `json:"neko_connections"`
-	OhmConns      int64   `json:"ohmynet_connections"`
-	ConnsDiffPct  float64 `json:"connections_diff_pct"`
+	HourLocal      string  `json:"hour_local"`
+	HourUTC        string  `json:"hour_utc"`
+	MinutesCovered int     `json:"minutes_covered,omitempty"`
+	Partial        bool    `json:"partial,omitempty"`
+	Clipped        bool    `json:"clipped,omitempty"`
+	NekoUpload     int64   `json:"neko_upload"`
+	OhmUpload      int64   `json:"ohmynet_upload"`
+	UploadDiffPct  float64 `json:"upload_diff_pct"`
+	NekoDownload   int64   `json:"neko_download"`
+	OhmDownload    int64   `json:"ohmynet_download"`
+	DownDiffPct    float64 `json:"download_diff_pct"`
+	NekoConns      int64   `json:"neko_connections"`
+	OhmConns       int64   `json:"ohmynet_connections"`
+	ConnsDiffPct   float64 `json:"connections_diff_pct"`
 }
 
 // CompareReport 为对照工具完整 JSON 输出结构。
 type CompareReport struct {
-	GeneratedAtUTC   string                         `json:"generated_at_utc"`
-	Timezone         string                         `json:"timezone"`
-	WindowStartLocal string                         `json:"window_start_local"`
-	WindowEndLocal   string                         `json:"window_end_local"`
-	WindowStartUTC   string                         `json:"window_start_utc"`
-	WindowEndUTC     string                         `json:"window_end_utc"`
-	TableGranularity string                         `json:"table_granularity"`
-	NekoBackendID    int64                          `json:"neko_backend_id"`
-	OhmInstanceID    string                         `json:"ohmynet_instance_id"`
-	NekoIntegrityOK  bool                           `json:"neko_integrity_ok"`
-	TopN             int                            `json:"top_n"`
-	Totals           TotalsComparison               `json:"totals"`
-	Dimensions       map[string]DimensionComparison `json:"dimensions"`
-	CountryDetail    CountryAdjustment              `json:"country_detail"`
-	Hourly           []HourlyComparison             `json:"hourly"`
-	MinuteDiffs      *MinuteDiffSummary             `json:"minute_diffs,omitempty"`
-	GroundTruth      *GroundTruthReport             `json:"ground_truth,omitempty"`
-	AllPassed        bool                           `json:"all_passed"`
-	FailureReasons   []string                       `json:"failure_reasons,omitempty"`
+	GeneratedAtUTC    string                         `json:"generated_at_utc"`
+	Timezone          string                         `json:"timezone"`
+	WindowStartLocal  string                         `json:"window_start_local"`
+	WindowEndLocal    string                         `json:"window_end_local"`
+	WindowStartUTC    string                         `json:"window_start_utc"`
+	WindowEndUTC      string                         `json:"window_end_utc"`
+	TableGranularity  string                         `json:"table_granularity"`
+	NekoBackendID     int64                          `json:"neko_backend_id"`
+	OhmInstanceID     string                         `json:"ohmynet_instance_id"`
+	NekoIntegrityOK   bool                           `json:"neko_integrity_ok"`
+	TopN              int                            `json:"top_n"`
+	Totals            TotalsComparison               `json:"totals"`
+	Dimensions        map[string]DimensionComparison `json:"dimensions"`
+	CountryDetail     CountryAdjustment              `json:"country_detail"`
+	Hourly            []HourlyComparison             `json:"hourly"`
+	MinuteDiffs       *MinuteDiffSummary             `json:"minute_diffs,omitempty"`
+	GroundTruth       *GroundTruthReport             `json:"ground_truth,omitempty"`
+	BurstExclusion    *BurstExclusionReport          `json:"burst_exclusion,omitempty"`
+	RawAllPassed      bool                           `json:"raw_all_passed"`
+	RawFailureReasons []string                       `json:"raw_failure_reasons,omitempty"`
+	AllPassed         bool                           `json:"all_passed"`
+	FailureReasons    []string                       `json:"failure_reasons,omitempty"`
 }
 
 func openReadOnlySQLite(ctx context.Context, path string) (*sql.DB, error) {
@@ -325,16 +334,11 @@ func RunCompare(ctx context.Context, opts CompareOptions) (*CompareReport, error
 	}
 	dims["country"] = countryAdj.AdjustedCountryCompare
 
-	// 4. 小时级参考偏差
-	hourly, err := queryHourlyComparison(ctx, nekoDB, ohmDB, backendID, instanceID, opts.StartUTC, opts.EndUTC, opts.Location)
-	if err != nil {
-		return nil, fmt.Errorf("query hourly comparison: %w", err)
-	}
-
-	// 4.5 qa.md Q6 & Q6 补充：逐分钟偏差与相位分布，以及基于采样边界的 minute_stats 真值核验。
+	// 4. 加载 minute_stats（供小时参考裁剪、Q6 逐分钟分析、真值核验及 Q7 突发分钟排除共用）
 	var (
 		nMinMap     map[string]minuteRow
 		oMinMap     map[string]minuteRow
+		minLoaded   bool
 		minuteDiffs *MinuteDiffSummary
 	)
 	totalsPath := strings.TrimSpace(opts.TotalsJSONLPath)
@@ -343,19 +347,35 @@ func RunCompare(ctx context.Context, opts CompareOptions) (*CompareReport, error
 		minEndKey := opts.EndUTC.UTC().Truncate(time.Minute).Format("2006-01-02T15:04:00")
 		var mErr error
 		nMinMap, mErr = queryMinuteStatsMap(ctx, nekoDB, "backend_id", backendID, minStartKey, minEndKey)
-		if mErr != nil && totalsPath != "" {
-			return nil, fmt.Errorf("query neko minute_stats for ground truth: %w", mErr)
+		if mErr != nil && (totalsPath != "" || opts.ExcludeBurstMinutes) {
+			return nil, fmt.Errorf("query neko minute_stats: %w", mErr)
 		}
 		if mErr == nil {
 			oMinMap, mErr = queryMinuteStatsMap(ctx, ohmDB, "instance_id", instanceID, minStartKey, minEndKey)
-			if mErr != nil && totalsPath != "" {
-				return nil, fmt.Errorf("query ohmynet minute_stats for ground truth: %w", mErr)
+			if mErr != nil && (totalsPath != "" || opts.ExcludeBurstMinutes) {
+				return nil, fmt.Errorf("query ohmynet minute_stats: %w", mErr)
 			}
 		}
-		if mErr == nil && !useHourly {
-			minuteDiffs = buildMinuteDiffSummary(ctx, nekoDB, ohmDB, backendID, instanceID, nMinMap, oMinMap, opts.Location)
+		if mErr == nil {
+			minLoaded = true
+			if !useHourly {
+				minuteDiffs = buildMinuteDiffSummary(ctx, nekoDB, ohmDB, backendID, instanceID, nMinMap, oMinMap, opts.Location)
+			}
 		}
 	}
+
+	// 4.1 小时级参考偏差：分钟表可用时直接按窗口裁剪聚合（qa.md Q7 #4），否则读取 hourly_stats 并标注不完整边界小时。
+	var hourly []HourlyComparison
+	if !useHourly && minLoaded {
+		hourly = buildClippedHourlyComparison(nMinMap, oMinMap, opts.StartUTC, opts.EndUTC, opts.Location)
+	} else {
+		hourly, err = queryHourlyComparison(ctx, nekoDB, ohmDB, backendID, instanceID, opts.StartUTC, opts.EndUTC, opts.Location)
+		if err != nil {
+			return nil, fmt.Errorf("query hourly comparison: %w", err)
+		}
+	}
+
+	// 4.5 qa.md Q6 & Q6 补充：基于采样边界的 minute_stats 真值核验。
 	var groundTruth *GroundTruthReport
 	if totalsPath != "" {
 		gt, gtErr := evaluateGroundTruth(totalsPath, nMinMap, oMinMap, opts.StartUTC, opts.EndUTC, opts.Location)
@@ -365,7 +385,61 @@ func RunCompare(ctx context.Context, opts CompareOptions) (*CompareReport, error
 		groundTruth = gt
 	}
 
-	// 5. 汇总达标结论
+	// 5. 原始达标结论
+	rawFailures := evaluateCriteria(totals, dims, opts.TopN)
+	rawAllPassed := len(rawFailures) == 0
+
+	// 6. qa.md Q7：突发分钟排除（--exclude-burst-minutes）
+	var burstExclusion *BurstExclusionReport
+	if opts.ExcludeBurstMinutes {
+		be, beErr := evaluateBurstExclusion(
+			ctx, nekoDB, ohmDB, backendID, instanceID,
+			opts.StartUTC, opts.EndUTC, opts.Location, opts.TopN,
+			useHourly, opts.BurstThresholdBytes,
+			nMinMap, oMinMap,
+			totals, dims, countryAdj, rawFailures,
+			minuteDiffs, groundTruth,
+		)
+		if beErr != nil {
+			return nil, fmt.Errorf("evaluate burst minute exclusion: %w", beErr)
+		}
+		burstExclusion = be
+	}
+
+	finalAllPassed := rawAllPassed
+	finalFailures := rawFailures
+	if burstExclusion != nil && burstExclusion.Applied {
+		finalAllPassed = burstExclusion.AllPassed
+		finalFailures = burstExclusion.FailureReasons
+	}
+
+	return &CompareReport{
+		GeneratedAtUTC:    time.Now().UTC().Format(time.RFC3339),
+		Timezone:          opts.Location.String(),
+		WindowStartLocal:  opts.StartUTC.In(opts.Location).Format(time.RFC3339),
+		WindowEndLocal:    opts.EndUTC.In(opts.Location).Format(time.RFC3339),
+		WindowStartUTC:    opts.StartUTC.UTC().Format(time.RFC3339),
+		WindowEndUTC:      opts.EndUTC.UTC().Format(time.RFC3339),
+		TableGranularity:  granularity,
+		NekoBackendID:     backendID,
+		OhmInstanceID:     instanceID,
+		NekoIntegrityOK:   true,
+		TopN:              opts.TopN,
+		Totals:            totals,
+		Dimensions:        dims,
+		CountryDetail:     countryAdj,
+		Hourly:            hourly,
+		MinuteDiffs:       minuteDiffs,
+		GroundTruth:       groundTruth,
+		BurstExclusion:    burstExclusion,
+		RawAllPassed:      rawAllPassed,
+		RawFailureReasons: rawFailures,
+		AllPassed:         finalAllPassed,
+		FailureReasons:    finalFailures,
+	}, nil
+}
+
+func evaluateCriteria(totals TotalsComparison, dims map[string]DimensionComparison, topN int) []string {
 	var failures []string
 	if !totals.Upload.Pass {
 		failures = append(failures, fmt.Sprintf("total upload diff %.2f%% > %.1f%%", totals.Upload.RelDiffPct, ThresholdTotalBytesPct))
@@ -379,54 +453,45 @@ func RunCompare(ctx context.Context, opts CompareOptions) (*CompareReport, error
 	for _, dimName := range []string{"domain", "ip", "chain", "rule", "source_ip", "country"} {
 		dc := dims[dimName]
 		if !dc.OverlapPass {
-			failures = append(failures, fmt.Sprintf("dimension %s top-%d overlap %.2f%% < %.1f%%", dimName, opts.TopN, dc.OverlapPct, ThresholdTopOverlapPct))
+			failures = append(failures, fmt.Sprintf("dimension %s top-%d overlap %.2f%% < %.1f%%", dimName, topN, dc.OverlapPct, ThresholdTopOverlapPct))
 		}
 		if dc.MajorFailCount > 0 {
 			failures = append(failures, fmt.Sprintf("dimension %s has %d major item(s) (>=1%% share) exceeding %.1f%% diff", dimName, dc.MajorFailCount, ThresholdMajorItemPct))
 		}
 	}
-
-	return &CompareReport{
-		GeneratedAtUTC:   time.Now().UTC().Format(time.RFC3339),
-		Timezone:         opts.Location.String(),
-		WindowStartLocal: opts.StartUTC.In(opts.Location).Format(time.RFC3339),
-		WindowEndLocal:   opts.EndUTC.In(opts.Location).Format(time.RFC3339),
-		WindowStartUTC:   opts.StartUTC.UTC().Format(time.RFC3339),
-		WindowEndUTC:     opts.EndUTC.UTC().Format(time.RFC3339),
-		TableGranularity: granularity,
-		NekoBackendID:    backendID,
-		OhmInstanceID:    instanceID,
-		NekoIntegrityOK:  true,
-		TopN:             opts.TopN,
-		Totals:           totals,
-		Dimensions:       dims,
-		CountryDetail:    countryAdj,
-		Hourly:           hourly,
-		MinuteDiffs:      minuteDiffs,
-		GroundTruth:      groundTruth,
-		AllPassed:        len(failures) == 0,
-		FailureReasons:   failures,
-	}, nil
+	return failures
 }
 
 func queryTotals(ctx context.Context, db *sql.DB, table, idCol string, idVal any, timeCol, startKey, endKey string) (int64, int64, int64, error) {
+	return queryTotalsExcluding(ctx, db, table, idCol, idVal, timeCol, startKey, endKey, nil)
+}
+
+func queryTotalsExcluding(ctx context.Context, db *sql.DB, table, idCol string, idVal any, timeCol, startKey, endKey string, excluded []string) (int64, int64, int64, error) {
 	var up, down, conns int64
+	clause, extraArgs := buildNotInClause(timeCol, excluded)
 	q := fmt.Sprintf(`
 		SELECT COALESCE(SUM(upload), 0), COALESCE(SUM(download), 0), COALESCE(SUM(connections), 0)
-		FROM %s WHERE %s = ? AND %s >= ? AND %s < ?
-	`, table, idCol, timeCol, timeCol)
-	err := db.QueryRowContext(ctx, q, idVal, startKey, endKey).Scan(&up, &down, &conns)
+		FROM %s WHERE %s = ? AND %s >= ? AND %s < ?%s
+	`, table, idCol, timeCol, timeCol, clause)
+	args := append([]any{idVal, startKey, endKey}, extraArgs...)
+	err := db.QueryRowContext(ctx, q, args...).Scan(&up, &down, &conns)
 	return up, down, conns, err
 }
 
 func queryDimTotals(ctx context.Context, db *sql.DB, table, idCol string, idVal any, timeCol, startKey, endKey, dimCol string) (map[string]int64, error) {
+	return queryDimTotalsExcluding(ctx, db, table, idCol, idVal, timeCol, startKey, endKey, dimCol, nil)
+}
+
+func queryDimTotalsExcluding(ctx context.Context, db *sql.DB, table, idCol string, idVal any, timeCol, startKey, endKey, dimCol string, excluded []string) (map[string]int64, error) {
+	clause, extraArgs := buildNotInClause(timeCol, excluded)
 	q := fmt.Sprintf(`
 		SELECT %s, COALESCE(SUM(upload + download), 0)
 		FROM %s
-		WHERE %s = ? AND %s >= ? AND %s < ? AND %s != ''
+		WHERE %s = ? AND %s >= ? AND %s < ? AND %s != ''%s
 		GROUP BY %s
-	`, dimCol, table, idCol, timeCol, timeCol, dimCol, dimCol)
-	rows, err := db.QueryContext(ctx, q, idVal, startKey, endKey)
+	`, dimCol, table, idCol, timeCol, timeCol, dimCol, clause, dimCol)
+	args := append([]any{idVal, startKey, endKey}, extraArgs...)
+	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -446,13 +511,19 @@ func queryDimTotals(ctx context.Context, db *sql.DB, table, idCol string, idVal 
 }
 
 func queryCountryRaw(ctx context.Context, db *sql.DB, table, idCol string, idVal any, timeCol, startKey, endKey string) (map[string]int64, error) {
+	return queryCountryRawExcluding(ctx, db, table, idCol, idVal, timeCol, startKey, endKey, nil)
+}
+
+func queryCountryRawExcluding(ctx context.Context, db *sql.DB, table, idCol string, idVal any, timeCol, startKey, endKey string, excluded []string) (map[string]int64, error) {
+	clause, extraArgs := buildNotInClause(timeCol, excluded)
 	q := fmt.Sprintf(`
 		SELECT country, COALESCE(SUM(upload + download), 0)
 		FROM %s
-		WHERE %s = ? AND %s >= ? AND %s < ? AND country != ''
+		WHERE %s = ? AND %s >= ? AND %s < ? AND country != ''%s
 		GROUP BY country
-	`, table, idCol, timeCol, timeCol)
-	rows, err := db.QueryContext(ctx, q, idVal, startKey, endKey)
+	`, table, idCol, timeCol, timeCol, clause)
+	args := append([]any{idVal, startKey, endKey}, extraArgs...)
+	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -483,14 +554,23 @@ func queryIPCountryBytes(ctx context.Context, db *sql.DB, dimTable, idCol string
 	country string
 	bytes   int64
 }, error) {
+	return queryIPCountryBytesExcluding(ctx, db, dimTable, idCol, idVal, timeCol, startKey, endKey, nil)
+}
+
+func queryIPCountryBytesExcluding(ctx context.Context, db *sql.DB, dimTable, idCol string, idVal any, timeCol, startKey, endKey string, excluded []string) (map[string]struct {
+	country string
+	bytes   int64
+}, error) {
+	clause, extraArgs := buildNotInClause("m."+timeCol, excluded)
 	q := fmt.Sprintf(`
 		SELECT m.ip, COALESCE(g.country, 'Unknown'), COALESCE(SUM(m.upload + m.download), 0)
 		FROM %s m
 		LEFT JOIN geoip_cache g ON m.ip = g.ip
-		WHERE m.%s = ? AND m.%s >= ? AND m.%s < ? AND m.ip != ''
+		WHERE m.%s = ? AND m.%s >= ? AND m.%s < ? AND m.ip != ''%s
 		GROUP BY m.ip
-	`, dimTable, idCol, timeCol, timeCol)
-	rows, err := db.QueryContext(ctx, q, idVal, startKey, endKey)
+	`, dimTable, idCol, timeCol, timeCol, clause)
+	args := append([]any{idVal, startKey, endKey}, extraArgs...)
+	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -524,22 +604,34 @@ func compareCountryWithUnknownExclusion(
 	dimTable, countryTable, timeCol, startKey, endKey string,
 	topN int,
 ) (CountryAdjustment, error) {
-	rawNeko, err := queryCountryRaw(ctx, nekoDB, countryTable, "backend_id", backendID, timeCol, startKey, endKey)
+	return compareCountryWithUnknownExclusionFiltered(ctx, nekoDB, ohmDB, backendID, instanceID, dimTable, countryTable, timeCol, startKey, endKey, topN, nil)
+}
+
+func compareCountryWithUnknownExclusionFiltered(
+	ctx context.Context,
+	nekoDB, ohmDB *sql.DB,
+	backendID int64,
+	instanceID string,
+	dimTable, countryTable, timeCol, startKey, endKey string,
+	topN int,
+	excluded []string,
+) (CountryAdjustment, error) {
+	rawNeko, err := queryCountryRawExcluding(ctx, nekoDB, countryTable, "backend_id", backendID, timeCol, startKey, endKey, excluded)
 	if err != nil {
 		return CountryAdjustment{}, err
 	}
-	rawOhm, err := queryCountryRaw(ctx, ohmDB, countryTable, "instance_id", instanceID, timeCol, startKey, endKey)
+	rawOhm, err := queryCountryRawExcluding(ctx, ohmDB, countryTable, "instance_id", instanceID, timeCol, startKey, endKey, excluded)
 	if err != nil {
 		return CountryAdjustment{}, err
 	}
 	rawCmp := compareDimension("country_raw", rawNeko, rawOhm, topN)
 
 	// 从 dim_stats LEFT JOIN geoip_cache 精确识别 ohmynet 判为 Unknown 的目标 IP 集合
-	ohmIPs, err := queryIPCountryBytes(ctx, ohmDB, dimTable, "instance_id", instanceID, timeCol, startKey, endKey)
+	ohmIPs, err := queryIPCountryBytesExcluding(ctx, ohmDB, dimTable, "instance_id", instanceID, timeCol, startKey, endKey, excluded)
 	if err != nil {
 		return CountryAdjustment{}, err
 	}
-	nekoIPs, err := queryIPCountryBytes(ctx, nekoDB, dimTable, "backend_id", backendID, timeCol, startKey, endKey)
+	nekoIPs, err := queryIPCountryBytesExcluding(ctx, nekoDB, dimTable, "backend_id", backendID, timeCol, startKey, endKey, excluded)
 	if err != nil {
 		return CountryAdjustment{}, err
 	}
@@ -591,6 +683,91 @@ func compareCountryWithUnknownExclusion(
 	}, nil
 }
 
+// buildClippedHourlyComparison 由严格落在 [startUTC, endUTC) 内的 minute_stats 按小时汇总，
+// 确保第 4 节「小时参考」严格裁剪到窗口内，并标注不足 60 分钟的边界小时（qa.md Q7 #4）。
+func buildClippedHourlyComparison(
+	nMinMap, oMinMap map[string]minuteRow,
+	startUTC, endUTC time.Time,
+	loc *time.Location,
+) []HourlyComparison {
+	minStart := startUTC.UTC().Truncate(time.Minute)
+	minEnd := endUTC.UTC().Truncate(time.Minute)
+
+	type agg struct{ up, down, conns int64 }
+	nHour := make(map[string]agg)
+	oHour := make(map[string]agg)
+	hourSet := make(map[string]struct{})
+
+	addMap := func(src map[string]minuteRow, dst map[string]agg) {
+		for mKey, r := range src {
+			t, err := time.Parse("2006-01-02T15:04:05", mKey)
+			if err != nil {
+				continue
+			}
+			hKey := t.UTC().Truncate(time.Hour).Format("2006-01-02T15:00:00")
+			cur := dst[hKey]
+			cur.up += r.up
+			cur.down += r.down
+			cur.conns += r.conns
+			dst[hKey] = cur
+			hourSet[hKey] = struct{}{}
+		}
+	}
+	addMap(nMinMap, nHour)
+	addMap(oMinMap, oHour)
+
+	hours := make([]string, 0, len(hourSet))
+	for h := range hourSet {
+		hours = append(hours, h)
+	}
+	sort.Strings(hours)
+
+	out := make([]HourlyComparison, 0, len(hours))
+	for _, h := range hours {
+		n := nHour[h]
+		o := oHour[h]
+		localStr := h
+		covered := 60
+		partial := false
+		if t, err := time.Parse("2006-01-02T15:04:05", h); err == nil {
+			hStart := t.UTC()
+			hEnd := hStart.Add(time.Hour)
+			localStr = hStart.In(loc).Format("2006-01-02 15:04 MST")
+			ovStart := hStart
+			if minStart.After(ovStart) {
+				ovStart = minStart
+			}
+			ovEnd := hEnd
+			if minEnd.Before(ovEnd) {
+				ovEnd = minEnd
+			}
+			if ovEnd.After(ovStart) {
+				covered = int(ovEnd.Sub(ovStart) / time.Minute)
+			} else {
+				covered = 0
+			}
+			partial = covered < 60
+		}
+		out = append(out, HourlyComparison{
+			HourLocal:      localStr,
+			HourUTC:        h,
+			MinutesCovered: covered,
+			Partial:        partial,
+			Clipped:        true,
+			NekoUpload:     n.up,
+			OhmUpload:      o.up,
+			UploadDiffPct:  relDiffPct(n.up, o.up),
+			NekoDownload:   n.down,
+			OhmDownload:    o.down,
+			DownDiffPct:    relDiffPct(n.down, o.down),
+			NekoConns:      n.conns,
+			OhmConns:       o.conns,
+			ConnsDiffPct:   relDiffPct(n.conns, o.conns),
+		})
+	}
+	return out
+}
+
 func queryHourlyComparison(
 	ctx context.Context,
 	nekoDB, ohmDB *sql.DB,
@@ -599,8 +776,13 @@ func queryHourlyComparison(
 	startUTC, endUTC time.Time,
 	loc *time.Location,
 ) ([]HourlyComparison, error) {
-	startHour := startUTC.UTC().Truncate(time.Hour).Format("2006-01-02T15:00:00")
-	endHour := endUTC.UTC().Format("2006-01-02T15:00:00")
+	startHourTime := startUTC.UTC().Truncate(time.Hour)
+	endHourTime := endUTC.UTC().Truncate(time.Hour)
+	if endUTC.UTC().After(endHourTime) {
+		endHourTime = endHourTime.Add(time.Hour)
+	}
+	startHour := startHourTime.Format("2006-01-02T15:00:00")
+	endHour := endHourTime.Format("2006-01-02T15:00:00")
 
 	type agg struct{ up, down, conns int64 }
 	load := func(db *sql.DB, idCol string, idVal any) (map[string]agg, error) {
@@ -654,21 +836,42 @@ func queryHourlyComparison(
 		n := nMap[h]
 		o := oMap[h]
 		localStr := h
+		covered := 60
+		partial := false
 		if t, err := time.Parse("2006-01-02T15:04:05", h); err == nil {
-			localStr = t.UTC().In(loc).Format("2006-01-02 15:04 MST")
+			hStart := t.UTC()
+			hEnd := hStart.Add(time.Hour)
+			localStr = hStart.In(loc).Format("2006-01-02 15:04 MST")
+			ovStart := hStart
+			if startUTC.UTC().After(ovStart) {
+				ovStart = startUTC.UTC()
+			}
+			ovEnd := hEnd
+			if endUTC.UTC().Before(ovEnd) {
+				ovEnd = endUTC.UTC()
+			}
+			if ovEnd.After(ovStart) {
+				covered = int(math.Round(ovEnd.Sub(ovStart).Minutes()))
+			} else {
+				covered = 0
+			}
+			partial = hStart.Before(startUTC.UTC()) || hEnd.After(endUTC.UTC())
 		}
 		out = append(out, HourlyComparison{
-			HourLocal:     localStr,
-			HourUTC:       h,
-			NekoUpload:    n.up,
-			OhmUpload:     o.up,
-			UploadDiffPct: relDiffPct(n.up, o.up),
-			NekoDownload:  n.down,
-			OhmDownload:   o.down,
-			DownDiffPct:   relDiffPct(n.down, o.down),
-			NekoConns:     n.conns,
-			OhmConns:      o.conns,
-			ConnsDiffPct:  relDiffPct(n.conns, o.conns),
+			HourLocal:      localStr,
+			HourUTC:        h,
+			MinutesCovered: covered,
+			Partial:        partial,
+			Clipped:        false,
+			NekoUpload:     n.up,
+			OhmUpload:      o.up,
+			UploadDiffPct:  relDiffPct(n.up, o.up),
+			NekoDownload:   n.down,
+			OhmDownload:    o.down,
+			DownDiffPct:    relDiffPct(n.down, o.down),
+			NekoConns:      n.conns,
+			OhmConns:       o.conns,
+			ConnsDiffPct:   relDiffPct(n.conns, o.conns),
 		})
 	}
 	return out, nil
@@ -838,15 +1041,26 @@ func maxInt64(a, b int64) int64 {
 // FormatTextSummary 输出简洁可读的对照摘要（不含额外敏感信息，详细域名/IP 仅存在 JSON 输出中）。
 func (r *CompareReport) FormatTextSummary() string {
 	var sb strings.Builder
-	verdict := "PASS"
-	if !r.AllPassed {
-		verdict = "FAIL"
+	verdict := passTag(r.AllPassed)
+	if r.BurstExclusion != nil {
+		if r.BurstExclusion.Applied {
+			fmt.Fprintf(&sb, "=== Traffic Comparison Report [%s] (raw=%s, after_burst_exclusion=%s) ===\n",
+				verdict, passTag(r.RawAllPassed), passTag(r.BurstExclusion.AllPassed))
+		} else {
+			fmt.Fprintf(&sb, "=== Traffic Comparison Report [%s] (raw=%s, burst_exclusion=INVALID) ===\n",
+				verdict, passTag(r.RawAllPassed))
+		}
+	} else {
+		fmt.Fprintf(&sb, "=== Traffic Comparison Report [%s] ===\n", verdict)
 	}
-	fmt.Fprintf(&sb, "=== Traffic Comparison Report [%s] ===\n", verdict)
 	fmt.Fprintf(&sb, "Window (%s): %s -> %s (granularity=%s)\n", r.Timezone, r.WindowStartLocal, r.WindowEndLocal, r.TableGranularity)
 	fmt.Fprintf(&sb, "Sources: neko backend_id=%d (integrity=ok) vs ohmynet instance_id=%s\n\n", r.NekoBackendID, r.OhmInstanceID)
 
-	fmt.Fprintf(&sb, "1. Totals:\n")
+	if r.BurstExclusion != nil {
+		fmt.Fprintf(&sb, "1. Totals (Raw / Before Burst Exclusion):\n")
+	} else {
+		fmt.Fprintf(&sb, "1. Totals:\n")
+	}
 	fmt.Fprintf(&sb, "   Upload      : neko=%d  ohmynet=%d  diff=%+.2f%% (<=%.1f%%) [%s]\n",
 		r.Totals.Upload.Neko, r.Totals.Upload.Ohmynet, r.Totals.Upload.RelDiffPct, r.Totals.Upload.Threshold, passTag(r.Totals.Upload.Pass))
 	fmt.Fprintf(&sb, "   Download    : neko=%d  ohmynet=%d  diff=%+.2f%% (<=%.1f%%) [%s]\n",
@@ -874,15 +1088,30 @@ func (r *CompareReport) FormatTextSummary() string {
 		r.CountryDetail.AdjustedCountryCompare.OverlapPct, r.CountryDetail.AdjustedCountryCompare.MajorFailCount)
 
 	if len(r.Hourly) > 0 {
-		fmt.Fprintf(&sb, "\n4. Hourly Reference (no threshold):\n")
+		fmt.Fprintf(&sb, "\n4. Hourly Reference (window-clipped, no threshold):\n")
 		for _, h := range r.Hourly {
-			fmt.Fprintf(&sb, "   %s : up=%.2f%% (%d vs %d)  down=%.2f%% (%d vs %d)  conns=%.2f%% (%d vs %d)\n",
-				h.HourLocal, h.UploadDiffPct, h.NekoUpload, h.OhmUpload, h.DownDiffPct, h.NekoDownload, h.OhmDownload, h.ConnsDiffPct, h.NekoConns, h.OhmConns)
+			tag := ""
+			if h.Partial {
+				if h.Clipped {
+					tag = fmt.Sprintf(" [partial: %dm]", h.MinutesCovered)
+				} else {
+					tag = fmt.Sprintf(" [partial: unclipped hourly row, window covers %dm]", h.MinutesCovered)
+				}
+			}
+			fmt.Fprintf(&sb, "   %s%s : up=%.2f%% (%d vs %d)  down=%.2f%% (%d vs %d)  conns=%.2f%% (%d vs %d)\n",
+				h.HourLocal, tag, h.UploadDiffPct, h.NekoUpload, h.OhmUpload, h.DownDiffPct, h.NekoDownload, h.OhmDownload, h.ConnsDiffPct, h.NekoConns, h.OhmConns)
 		}
 	}
 
 	formatQ6TextSection(&sb, r)
+	formatBurstExclusionTextSection(&sb, r)
 
+	if r.BurstExclusion != nil && r.BurstExclusion.Applied && len(r.RawFailureReasons) > 0 {
+		fmt.Fprintf(&sb, "\nRaw Failures (before burst exclusion):\n")
+		for _, f := range r.RawFailureReasons {
+			fmt.Fprintf(&sb, "   - %s\n", f)
+		}
+	}
 	if len(r.FailureReasons) > 0 {
 		fmt.Fprintf(&sb, "\nFailures:\n")
 		for _, f := range r.FailureReasons {

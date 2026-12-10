@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -412,5 +414,368 @@ func TestQ6GroundTruthDelayedSampleResetInvalidationAndCaptureFloor(t *testing.T
 	}
 	if !gtLag.AllWindowsWithinCeiling || gtLag.Q6CriteriaPass || gtLag.CaptureDeltaPP >= Q6CaptureFloorDeltaPP {
 		t.Fatalf("expected Q6CriteriaPass=false when ohmynet lags neko by >0.5pp, got %+v", gtLag)
+	}
+}
+
+func createEmptyNekoSchema(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmts := []string{
+		`CREATE TABLE backend_configs (id INTEGER PRIMARY KEY, name TEXT, is_active INTEGER, listening INTEGER)`,
+		`INSERT INTO backend_configs VALUES (1, 'home', 1, 1)`,
+		`CREATE TABLE minute_stats (backend_id INTEGER, minute TEXT, upload INTEGER, download INTEGER, connections INTEGER, PRIMARY KEY (backend_id, minute))`,
+		`CREATE TABLE hourly_stats (backend_id INTEGER, hour TEXT, upload INTEGER, download INTEGER, connections INTEGER, PRIMARY KEY (backend_id, hour))`,
+		`CREATE TABLE minute_dim_stats (backend_id INTEGER, minute TEXT, domain TEXT, ip TEXT, source_ip TEXT, chain TEXT, rule TEXT, upload INTEGER, download INTEGER, connections INTEGER, PRIMARY KEY (backend_id, minute, domain, ip, source_ip, chain, rule))`,
+		`CREATE TABLE hourly_dim_stats (backend_id INTEGER, hour TEXT, domain TEXT, ip TEXT, source_ip TEXT, chain TEXT, rule TEXT, upload INTEGER, download INTEGER, connections INTEGER, PRIMARY KEY (backend_id, hour, domain, ip, source_ip, chain, rule))`,
+		`CREATE TABLE minute_country_stats (backend_id INTEGER, minute TEXT, country TEXT, country_name TEXT, continent TEXT, upload INTEGER, download INTEGER, connections INTEGER, PRIMARY KEY (backend_id, minute, country))`,
+		`CREATE TABLE hourly_country_stats (backend_id INTEGER, hour TEXT, country TEXT, country_name TEXT, continent TEXT, upload INTEGER, download INTEGER, connections INTEGER, PRIMARY KEY (backend_id, hour, country))`,
+		`CREATE TABLE domain_stats (backend_id INTEGER, domain TEXT, total_upload INTEGER, total_download INTEGER, total_connections INTEGER, last_seen TEXT, PRIMARY KEY (backend_id, domain))`,
+		`CREATE TABLE geoip_cache (ip TEXT PRIMARY KEY, country TEXT, country_name TEXT, city TEXT, asn TEXT, as_name TEXT, as_domain TEXT, continent TEXT, continent_name TEXT)`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("exec %q: %v", s, err)
+		}
+	}
+	return db
+}
+
+// TestBurstMinuteExclusionBidirectionalAndConstraints 验证 qa.md Q7：
+// 1. 双向判定（ohm > neko 与 neko > ohm 且 |diff| >= 5 MiB）同时在双库排除，总量和全部 6 个维度均重算达标；
+// 2. 排除分钟附带 Q6 真值采样窗口上限判据结果与相位证据；
+// 3. 超出每 24h 最多 10 分钟或被排除字节 > 5% 任一约束时，排除无效并回退原始结果。
+func TestBurstMinuteExclusionBidirectionalAndConstraints(t *testing.T) {
+	ctx := context.Background()
+	loc := time.FixedZone("CST", 8*3600)
+	// 2026-12-10 full day CST = [2026-12-09T16:00:00Z, 2026-12-10T16:00:00Z)
+	startUTC := time.Date(2026, 12, 9, 16, 0, 0, 0, time.UTC)
+	endUTC := startUTC.Add(24 * time.Hour)
+
+	insertPair := func(nekoDB *sql.DB, w *writer.Writer, ts time.Time, domain, ip, chain, country string, nUp, nDn, oUp, oDn, conns int64) {
+		t.Helper()
+		minKey := ts.UTC().Format("2006-01-02T15:04:00")
+		hourKey := ts.UTC().Truncate(time.Hour).Format("2006-01-02T15:00:00")
+		_, err := nekoDB.Exec(`INSERT INTO minute_stats VALUES (1, ?, ?, ?, ?) ON CONFLICT(backend_id, minute) DO UPDATE SET upload=upload+excluded.upload, download=download+excluded.download, connections=connections+excluded.connections`, minKey, nUp, nDn, conns)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = nekoDB.Exec(`INSERT INTO hourly_stats VALUES (1, ?, ?, ?, ?) ON CONFLICT(backend_id, hour) DO UPDATE SET upload=upload+excluded.upload, download=download+excluded.download, connections=connections+excluded.connections`, hourKey, nUp, nDn, conns)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = nekoDB.Exec(`INSERT INTO minute_dim_stats VALUES (1, ?, ?, ?, '192.168.1.10', ?, 'Proxy', ?, ?, ?) ON CONFLICT DO UPDATE SET upload=upload+excluded.upload, download=download+excluded.download, connections=connections+excluded.connections`, minKey, domain, ip, chain+" > Proxy", nUp, nDn, conns)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = nekoDB.Exec(`INSERT INTO minute_country_stats VALUES (1, ?, ?, ?, 'NA', ?, ?, ?) ON CONFLICT DO UPDATE SET upload=upload+excluded.upload, download=download+excluded.download, connections=connections+excluded.connections`, minKey, country, country, nUp, nDn, conns)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = nekoDB.Exec(`INSERT OR IGNORE INTO geoip_cache VALUES (?, ?, ?, '', 'AS64500', 'Example', 'example.com', 'NA', 'North America')`, ip, country, country)
+
+		if err := w.WriteTrafficBatch(ctx, "inst-q7", []writer.TrafficUpdate{{
+			Domain: domain, IP: ip, SourceIP: "192.168.1.10",
+			Chain: chain, Chains: []string{chain, "Proxy"}, Rule: "RuleSet", RulePayload: "Proxy",
+			Upload: oUp, Download: oDn, Connections: writer.Int64Ptr(conns), TimestampMS: ts.UnixMilli(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.WriteCountryBatch(ctx, "inst-q7", []writer.CountryUpdate{{
+			Country: country, CountryName: country, Continent: "NA",
+			Upload: oUp, Download: oDn, Connections: writer.Int64Ptr(conns), TimestampMS: ts.UnixMilli(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("valid_bidirectional_exclusion_passes_and_attaches_truth", func(t *testing.T) {
+		tmp := t.TempDir()
+		nekoPath := filepath.Join(tmp, "neko.db")
+		ohmPath := filepath.Join(tmp, "ohm.db")
+		nekoDB := createEmptyNekoSchema(t, nekoPath)
+		ohmDB, err := storage.Open(ohmPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := writer.New(ohmDB, nil)
+		if _, err := ohmDB.WriteDB().Exec(`INSERT OR IGNORE INTO geoip_cache (ip, country, country_name, city, asn, as_name, as_domain, continent, continent_name) VALUES ('203.0.113.10', 'US', 'US', '', 'AS64500', 'Ex', '', 'NA', 'NA')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ohmDB.WriteDB().Exec(`INSERT OR IGNORE INTO geoip_cache (ip, country, country_name, city, asn, as_name, as_domain, continent, continent_name) VALUES ('198.51.100.20', 'JP', 'JP', '', 'AS64501', 'Ex', '', 'AS', 'AS')`); err != nil {
+			t.Fatal(err)
+		}
+
+		// 基线流量：100 个正常分钟，每分钟 5 MiB（总计 500 MiB），确保 2 个突发分钟（共 ~20 MiB）占比 < 5%。
+		const miB int64 = 1024 * 1024
+		for i := 0; i < 100; i++ {
+			ts := startUTC.Add(time.Duration(i) * time.Minute)
+			insertPair(nekoDB, w, ts, "steady.example.com", "203.0.113.10", "NodeUS", "US", 1*miB, 4*miB, 1*miB, 4*miB, 10)
+		}
+		// 突发分钟 1（22:02 UTC = 06:02 CST）：ohmynet 比 neko 多采 +10 MiB（下载，正向突发）
+		burst1 := time.Date(2026, 12, 9, 22, 2, 0, 0, time.UTC)
+		insertPair(nekoDB, w, burst1, "burst-pos.example.com", "198.51.100.20", "NodeJP", "JP", 0, 2*miB, 0, 12*miB, 4)
+
+		// 突发分钟 2（23:05 UTC = 07:05 CST）：neko 比 ohmynet 多采 +6 MiB（下载，反向突发，验证双向排除）
+		burst2 := time.Date(2026, 12, 9, 23, 5, 0, 0, time.UTC)
+		insertPair(nekoDB, w, burst2, "burst-neg.example.com", "198.51.100.20", "NodeJP", "JP", 0, 7*miB, 0, 1*miB, 3)
+
+		// 非突发差异分钟（23:20 UTC）：差异仅 500 KiB (< 5 MiB)，不得被排除
+		smallDiff := time.Date(2026, 12, 9, 23, 20, 0, 0, time.UTC)
+		insertPair(nekoDB, w, smallDiff, "steady.example.com", "203.0.113.10", "NodeUS", "US", 0, 1*miB, 0, 1*miB+512*1024, 2)
+
+		_ = nekoDB.Close()
+		w.Close()
+		_ = ohmDB.Close()
+
+		// 覆盖 burst1 的 Q6 真值采样窗口 [22:00Z, 22:10Z)
+		truthPath := filepath.Join(tmp, "truth.jsonl")
+		truthBody := fmt.Sprintf(
+			"{\"ts_utc\":\"2026-12-09T22:00:00.100Z\",\"ok\":true,\"uploadTotal\":1000000,\"downloadTotal\":10000000,\"reset\":false}\n"+
+				"{\"ts_utc\":\"2026-12-09T22:10:00.100Z\",\"ok\":true,\"uploadTotal\":1000000,\"downloadTotal\":%d,\"reset\":false}\n",
+			10000000+13*miB,
+		)
+		if err := os.WriteFile(truthPath, []byte(truthBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := RunCompare(ctx, CompareOptions{
+			NekoDBPath:          nekoPath,
+			OhmynetDBPath:       ohmPath,
+			TotalsJSONLPath:     truthPath,
+			BackendID:           1,
+			InstanceID:          "inst-q7",
+			StartUTC:            startUTC,
+			EndUTC:              endUTC,
+			Location:            loc,
+			ExcludeBurstMinutes: true,
+		})
+		if err != nil {
+			t.Fatalf("RunCompare failed: %v", err)
+		}
+		if rep.RawAllPassed {
+			t.Fatalf("expected raw comparison to fail before burst exclusion (download +10MiB -6MiB on 409MiB + dim fails)")
+		}
+		if rep.BurstExclusion == nil || !rep.BurstExclusion.ConstraintsMet || !rep.BurstExclusion.Applied {
+			t.Fatalf("expected burst exclusion valid & applied, got %+v", rep.BurstExclusion)
+		}
+		if rep.BurstExclusion.ExcludedCount != 2 || rep.BurstExclusion.MaxCountInAny24h != 2 {
+			t.Fatalf("expected exactly 2 bidirectional burst minutes excluded, got %+v", rep.BurstExclusion)
+		}
+		if rep.BurstExclusion.Minutes[0].TotalDiff <= 0 || rep.BurstExclusion.Minutes[1].TotalDiff >= 0 {
+			t.Fatalf("expected one positive and one negative burst minute, got %+v", rep.BurstExclusion.Minutes)
+		}
+		if rep.BurstExclusion.Minutes[0].TruthWindow == nil || !rep.BurstExclusion.Minutes[0].TruthWindow.WithinCeiling {
+			t.Fatalf("expected TruthWindow ceiling check attached to burst1, got %+v", rep.BurstExclusion.Minutes[0].TruthWindow)
+		}
+		if !rep.AllPassed || !rep.BurstExclusion.AllPassed {
+			t.Fatalf("expected post-exclusion verdict to PASS, failures=%v summary=\n%s", rep.FailureReasons, rep.FormatTextSummary())
+		}
+		txt := rep.FormatTextSummary()
+		if !strings.Contains(txt, "7. Burst-Minute Exclusion (qa.md Q7) [APPLIED -> PASS]") || !strings.Contains(txt, "ceil=OK") {
+			t.Fatalf("unexpected text summary:\n%s", txt)
+		}
+	})
+
+	t.Run("exceeding_10_minutes_per_24h_invalidates_exclusion", func(t *testing.T) {
+		tmp := t.TempDir()
+		nekoPath := filepath.Join(tmp, "neko-11.db")
+		ohmPath := filepath.Join(tmp, "ohm-11.db")
+		nekoDB := createEmptyNekoSchema(t, nekoPath)
+		ohmDB, err := storage.Open(ohmPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := writer.New(ohmDB, nil)
+		const miB int64 = 1024 * 1024
+		// 大基线 3000 MiB，确保 11 个突发分钟总字节（约 66 MiB = 2.2%）未超 5%，专门触发 >10 分钟/24h 约束！
+		for i := 0; i < 60; i++ {
+			ts := startUTC.Add(time.Duration(i) * time.Minute)
+			insertPair(nekoDB, w, ts, "steady.example.com", "203.0.113.10", "NodeUS", "US", 10*miB, 40*miB, 10*miB, 40*miB, 10)
+		}
+		for i := 0; i < 11; i++ {
+			ts := startUTC.Add(time.Duration(120+i) * time.Minute)
+			insertPair(nekoDB, w, ts, "burst.example.com", "203.0.113.10", "NodeUS", "US", 0, 0, 0, 6*miB, 1)
+		}
+		_ = nekoDB.Close()
+		w.Close()
+		_ = ohmDB.Close()
+
+		rep, err := RunCompare(ctx, CompareOptions{
+			NekoDBPath:          nekoPath,
+			OhmynetDBPath:       ohmPath,
+			BackendID:           1,
+			InstanceID:          "inst-q7",
+			StartUTC:            startUTC,
+			EndUTC:              endUTC,
+			Location:            loc,
+			ExcludeBurstMinutes: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.BurstExclusion == nil || rep.BurstExclusion.ConstraintsMet || rep.BurstExclusion.Applied {
+			t.Fatalf("expected exclusion invalid when 11 burst minutes in 24h, got %+v", rep.BurstExclusion)
+		}
+		if rep.BurstExclusion.MaxCountInAny24h != 11 {
+			t.Fatalf("expected MaxCountInAny24h=11, got %d", rep.BurstExclusion.MaxCountInAny24h)
+		}
+		if rep.AllPassed {
+			t.Fatalf("expected fallback to failing raw verdict when exclusion invalid")
+		}
+	})
+
+	t.Run("exceeding_5_percent_bytes_invalidates_exclusion", func(t *testing.T) {
+		tmp := t.TempDir()
+		nekoPath := filepath.Join(tmp, "neko-5pct.db")
+		ohmPath := filepath.Join(tmp, "ohm-5pct.db")
+		nekoDB := createEmptyNekoSchema(t, nekoPath)
+		ohmDB, err := storage.Open(ohmPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := writer.New(ohmDB, nil)
+		const miB int64 = 1024 * 1024
+		// 基线 100 MiB，仅 1 个突发分钟占 10 MiB（> 5%）-> count=1 <= 10 但字节占比超 5%，排除必须无效！
+		for i := 0; i < 10; i++ {
+			ts := startUTC.Add(time.Duration(i) * time.Minute)
+			insertPair(nekoDB, w, ts, "steady.example.com", "203.0.113.10", "NodeUS", "US", 2*miB, 8*miB, 2*miB, 8*miB, 5)
+		}
+		burstTS := startUTC.Add(60 * time.Minute)
+		insertPair(nekoDB, w, burstTS, "burst.example.com", "203.0.113.10", "NodeUS", "US", 0, 2*miB, 0, 10*miB, 1)
+		_ = nekoDB.Close()
+		w.Close()
+		_ = ohmDB.Close()
+
+		rep, err := RunCompare(ctx, CompareOptions{
+			NekoDBPath:          nekoPath,
+			OhmynetDBPath:       ohmPath,
+			BackendID:           1,
+			InstanceID:          "inst-q7",
+			StartUTC:            startUTC,
+			EndUTC:              endUTC,
+			Location:            loc,
+			ExcludeBurstMinutes: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.BurstExclusion == nil || rep.BurstExclusion.ConstraintsMet || rep.BurstExclusion.Applied {
+			t.Fatalf("expected exclusion invalid when excluded bytes > 5%%, got %+v", rep.BurstExclusion)
+		}
+		if rep.AllPassed {
+			t.Fatalf("expected fallback to failing raw verdict when excluded bytes > 5%%")
+		}
+	})
+}
+
+// TestHourlyReferenceClippedToWindowAndAnnotated 验证 qa.md Q7 #4：
+// 非整点起止窗口（如 02:30–04:15 CST）的第 4 节「小时参考」必须严格裁剪到窗口内，
+// 不混入 02:00–02:29 窗口前流量，且标注不完整小时覆盖分钟数；hourly 模式下则标注未裁剪的不完整小时。
+func TestHourlyReferenceClippedToWindowAndAnnotated(t *testing.T) {
+	ctx := context.Background()
+	loc := time.FixedZone("CST", 8*3600)
+	tmp := t.TempDir()
+	nekoPath := filepath.Join(tmp, "neko-clip.db")
+	ohmPath := filepath.Join(tmp, "ohm-clip.db")
+
+	nekoDB := createEmptyNekoSchema(t, nekoPath)
+	ohmDB, err := storage.Open(ohmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := writer.New(ohmDB, nil)
+
+	// 02:05 CST (18:05Z) —— 落在窗口 02:30 之前：neko 有 100MB 历史流量，ohmynet 尚未启动（0 字节）！
+	_, _ = nekoDB.Exec(`INSERT INTO minute_stats VALUES (1, '2026-12-09T18:05:00', 10000000, 90000000, 500)`)
+	_, _ = nekoDB.Exec(`INSERT INTO hourly_stats VALUES (1, '2026-12-09T18:00:00', 11000000, 91000000, 510)`)
+	// 02:35 CST (18:35Z) —— 窗口内：两边完全一致 1MB/1MB
+	_, _ = nekoDB.Exec(`INSERT INTO minute_stats VALUES (1, '2026-12-09T18:35:00', 1000000, 1000000, 10)`)
+	// 03:10 CST (19:10Z) —— 完整小时内：两边完全一致 2MB/2MB
+	_, _ = nekoDB.Exec(`INSERT INTO minute_stats VALUES (1, '2026-12-09T19:10:00', 2000000, 2000000, 20)`)
+	_, _ = nekoDB.Exec(`INSERT INTO hourly_stats VALUES (1, '2026-12-09T19:00:00', 2000000, 2000000, 20)`)
+	// 04:05 CST (20:05Z) —— 窗口末尾 04:00..04:15 内：两边完全一致 500KB/500KB
+	_, _ = nekoDB.Exec(`INSERT INTO minute_stats VALUES (1, '2026-12-09T20:05:00', 500000, 500000, 5)`)
+	_, _ = nekoDB.Exec(`INSERT INTO hourly_stats VALUES (1, '2026-12-09T20:00:00', 500000, 500000, 5)`)
+	_ = nekoDB.Close()
+
+	for _, item := range []struct {
+		ts            time.Time
+		up, dn, conns int64
+	}{
+		{time.Date(2026, 12, 9, 18, 35, 0, 0, time.UTC), 1000000, 1000000, 10},
+		{time.Date(2026, 12, 9, 19, 10, 0, 0, time.UTC), 2000000, 2000000, 20},
+		{time.Date(2026, 12, 9, 20, 5, 0, 0, time.UTC), 500000, 500000, 5},
+	} {
+		if err := w.WriteTrafficBatch(ctx, "inst-clip", []writer.TrafficUpdate{{
+			Domain: "clip.example.com", IP: "203.0.113.10", SourceIP: "192.168.1.10",
+			Chain: "DIRECT", Chains: []string{"DIRECT"}, Rule: "Match",
+			Upload: item.up, Download: item.dn, Connections: writer.Int64Ptr(item.conns), TimestampMS: item.ts.UnixMilli(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Close()
+	_ = ohmDB.Close()
+
+	// 窗口 [02:30 CST, 04:15 CST) == [18:30Z, 20:15Z)
+	startUTC := time.Date(2026, 12, 9, 18, 30, 0, 0, time.UTC)
+	endUTC := time.Date(2026, 12, 9, 20, 15, 0, 0, time.UTC)
+
+	repMin, err := RunCompare(ctx, CompareOptions{
+		NekoDBPath:    nekoPath,
+		OhmynetDBPath: ohmPath,
+		BackendID:     1,
+		InstanceID:    "inst-clip",
+		StartUTC:      startUTC,
+		EndUTC:        endUTC,
+		Location:      loc,
+		TableMode:     "minute",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repMin.Hourly) != 3 {
+		t.Fatalf("expected 3 clipped hourly rows (02:00, 03:00, 04:00), got %+v", repMin.Hourly)
+	}
+	// 02:00 CST 裁剪掉 02:05 的窗口前 100MB，两侧严格为 1MB/1MB（0% 差）并标记 partial: 30m！
+	h0 := repMin.Hourly[0]
+	if !h0.Partial || !h0.Clipped || h0.MinutesCovered != 30 || h0.NekoDownload != 1000000 || h0.DownDiffPct != 0 {
+		t.Fatalf("expected clipped partial 02:00 hour (30m, 0%% diff), got %+v", h0)
+	}
+	h1 := repMin.Hourly[1]
+	if h1.Partial || h1.MinutesCovered != 60 {
+		t.Fatalf("expected full 03:00 hour (60m), got %+v", h1)
+	}
+	h2 := repMin.Hourly[2]
+	if !h2.Partial || !h2.Clipped || h2.MinutesCovered != 15 || h2.NekoDownload != 500000 {
+		t.Fatalf("expected clipped partial 04:00 hour (15m), got %+v", h2)
+	}
+	txtMin := repMin.FormatTextSummary()
+	if !strings.Contains(txtMin, "[partial: 30m]") || !strings.Contains(txtMin, "[partial: 15m]") {
+		t.Fatalf("expected partial annotations in text summary:\n%s", txtMin)
+	}
+
+	// hourly 模式下，不完整小时应明确标注 unclipped hourly row
+	repHourly, err := RunCompare(ctx, CompareOptions{
+		NekoDBPath:    nekoPath,
+		OhmynetDBPath: ohmPath,
+		BackendID:     1,
+		InstanceID:    "inst-clip",
+		StartUTC:      startUTC,
+		EndUTC:        endUTC,
+		Location:      loc,
+		TableMode:     "hourly",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repHourly.Hourly) != 3 || !repHourly.Hourly[0].Partial || repHourly.Hourly[0].Clipped {
+		t.Fatalf("expected unclipped partial annotation in hourly mode, got %+v", repHourly.Hourly)
+	}
+	if !strings.Contains(repHourly.FormatTextSummary(), "unclipped hourly row") {
+		t.Fatalf("expected unclipped partial label in hourly mode summary:\n%s", repHourly.FormatTextSummary())
 	}
 }
