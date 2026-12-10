@@ -845,16 +845,24 @@ function FlowRenderer({
     const duration = isFirstRender.current ? 0 : 400;
     isFirstRender.current = false;
 
-    // @xyflow/react v13 interprets numeric padding as pixels (Math.floor(0.15) === 0px),
-    // whereas string percentage "15%" matches neko-master's v12 `padding: 0.15` (15% of viewport).
+    // @xyflow/react v13 treats numeric padding as px and string "%" as per-side viewport %.
+    // Explicit px padding (extra top headroom for -top-3 PROXY/DIRECT badges) with maxZoom
+    // keeps rendered card sizes aligned with neko-master (~170-195px) without clipping badges.
+    const fitPadding = {
+      top: "28px",
+      bottom: "20px",
+      left: "32px",
+      right: "32px",
+    } as const;
     const doFitView = () => {
       if (showAll || !activeIndices) {
-        fitView({ duration, padding: "15%" });
+        fitView({ duration, padding: fitPadding, maxZoom: 1.15 });
       } else {
         fitView({
           nodes: activeIndices.nodeIndices.map((i) => ({ id: String(i) })),
           duration,
-          padding: "15%",
+          padding: fitPadding,
+          maxZoom: 1.15,
         });
       }
     };
@@ -901,14 +909,21 @@ function FlowRenderer({
 
   useEffect(() => {
     if (!reactFlowReady.current) return;
+    const fitPadding = {
+      top: "28px",
+      bottom: "20px",
+      left: "32px",
+      right: "32px",
+    } as const;
     const doFitView = () => {
       if (showAll || !activeIndices) {
-        fitView({ duration: 300, padding: "15%" });
+        fitView({ duration: 300, padding: fitPadding, maxZoom: 1.15 });
       } else {
         fitView({
           nodes: activeIndices.nodeIndices.map((i) => ({ id: String(i) })),
           duration: 300,
-          padding: "15%",
+          padding: fitPadding,
+          maxZoom: 1.15,
         });
       }
     };
