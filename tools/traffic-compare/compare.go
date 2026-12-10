@@ -33,15 +33,16 @@ const (
 
 // CompareOptions 配置一次离线对照的参数。
 type CompareOptions struct {
-	NekoDBPath    string
-	OhmynetDBPath string
-	BackendID     int64
-	InstanceID    string
-	StartUTC      time.Time
-	EndUTC        time.Time
-	Location      *time.Location
-	TopN          int
-	TableMode     string // auto | minute | hourly
+	NekoDBPath      string
+	OhmynetDBPath   string
+	TotalsJSONLPath string // 可选：qa.md Q6 的 mihomo-totals.jsonl 真值采样文件路径
+	BackendID       int64
+	InstanceID      string
+	StartUTC        time.Time
+	EndUTC          time.Time
+	Location        *time.Location
+	TopN            int
+	TableMode       string // auto | minute | hourly
 }
 
 // MetricComparison 描述单个标量指标的两侧数值与相对偏差。
@@ -135,6 +136,8 @@ type CompareReport struct {
 	Dimensions       map[string]DimensionComparison `json:"dimensions"`
 	CountryDetail    CountryAdjustment              `json:"country_detail"`
 	Hourly           []HourlyComparison             `json:"hourly"`
+	MinuteDiffs      *MinuteDiffSummary             `json:"minute_diffs,omitempty"`
+	GroundTruth      *GroundTruthReport             `json:"ground_truth,omitempty"`
 	AllPassed        bool                           `json:"all_passed"`
 	FailureReasons   []string                       `json:"failure_reasons,omitempty"`
 }
@@ -328,6 +331,22 @@ func RunCompare(ctx context.Context, opts CompareOptions) (*CompareReport, error
 		return nil, fmt.Errorf("query hourly comparison: %w", err)
 	}
 
+	// 4.5 qa.md Q6：逐分钟偏差与相位分布，以及可选的 mihomo 全局累计真值核验。
+	var minuteDiffs *MinuteDiffSummary
+	if !useHourly {
+		if md, mdErr := queryMinuteDiffSummary(ctx, nekoDB, ohmDB, backendID, instanceID, opts.StartUTC, opts.EndUTC, opts.Location); mdErr == nil {
+			minuteDiffs = md
+		}
+	}
+	var groundTruth *GroundTruthReport
+	if tp := strings.TrimSpace(opts.TotalsJSONLPath); tp != "" {
+		gt, gtErr := evaluateGroundTruth(tp, hourly, opts.Location)
+		if gtErr != nil {
+			return nil, fmt.Errorf("evaluate ground truth %q: %w", tp, gtErr)
+		}
+		groundTruth = gt
+	}
+
 	// 5. 汇总达标结论
 	var failures []string
 	if !totals.Upload.Pass {
@@ -365,6 +384,8 @@ func RunCompare(ctx context.Context, opts CompareOptions) (*CompareReport, error
 		Dimensions:       dims,
 		CountryDetail:    countryAdj,
 		Hourly:           hourly,
+		MinuteDiffs:      minuteDiffs,
+		GroundTruth:      groundTruth,
 		AllPassed:        len(failures) == 0,
 		FailureReasons:   failures,
 	}, nil
@@ -841,6 +862,8 @@ func (r *CompareReport) FormatTextSummary() string {
 				h.HourLocal, h.UploadDiffPct, h.NekoUpload, h.OhmUpload, h.DownDiffPct, h.NekoDownload, h.OhmDownload, h.ConnsDiffPct, h.NekoConns, h.OhmConns)
 		}
 	}
+
+	formatQ6TextSection(&sb, r)
 
 	if len(r.FailureReasons) > 0 {
 		fmt.Fprintf(&sb, "\nFailures:\n")

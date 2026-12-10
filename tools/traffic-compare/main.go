@@ -13,22 +13,24 @@ import (
 
 func main() {
 	var (
-		nekoPath   string
-		ohmPath    string
-		backendID  int64
-		instanceID string
-		dateStr    string
-		startStr   string
-		endStr     string
-		tzName     string
-		topN       int
-		tableMode  string
-		outJSON    string
-		outText    string
+		nekoPath        string
+		ohmPath         string
+		totalsJSONLPath string
+		backendID       int64
+		instanceID      string
+		dateStr         string
+		startStr        string
+		endStr          string
+		tzName          string
+		topN            int
+		tableMode       string
+		outJSON         string
+		outText         string
 	)
 
 	flag.StringVar(&nekoPath, "neko", "", "path to a COPIED neko-master stats.db file (never the live file)")
 	flag.StringVar(&ohmPath, "ohmynet", "", "path to ohmynet traffic.db")
+	flag.StringVar(&totalsJSONLPath, "totals-jsonl", "", "optional path to mihomo-totals.jsonl ground-truth samples (qa.md Q6)")
 	flag.Int64Var(&backendID, "backend-id", 0, "neko-master backend_id (0 = auto-detect from backend_configs)")
 	flag.StringVar(&instanceID, "instance", "", "ohmynet instance_id (empty = auto-detect)")
 	flag.StringVar(&dateStr, "date", "", "full local day YYYY-MM-DD in --tz (mutually exclusive with --start/--end)")
@@ -66,15 +68,16 @@ func main() {
 	defer cancel()
 
 	report, err := RunCompare(ctx, CompareOptions{
-		NekoDBPath:    nekoPath,
-		OhmynetDBPath: ohmPath,
-		BackendID:     backendID,
-		InstanceID:    instanceID,
-		StartUTC:      startUTC,
-		EndUTC:        endUTC,
-		Location:      loc,
-		TopN:          topN,
-		TableMode:     tableMode,
+		NekoDBPath:      nekoPath,
+		OhmynetDBPath:   ohmPath,
+		TotalsJSONLPath: totalsJSONLPath,
+		BackendID:       backendID,
+		InstanceID:      instanceID,
+		StartUTC:        startUTC,
+		EndUTC:          endUTC,
+		Location:        loc,
+		TopN:            topN,
+		TableMode:       tableMode,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)

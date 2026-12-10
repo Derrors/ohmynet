@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -128,5 +129,86 @@ func TestRunCompareExactMatchAndCountryUnknownExclusion(t *testing.T) {
 	}
 	if !rep.CountryDetail.AdjustedCountryCompare.Pass || rep.CountryDetail.AdjustedCountryCompare.OverlapPct != 100.0 {
 		t.Fatalf("expected adjusted country comparison to pass at 100%%, got %+v", rep.CountryDetail.AdjustedCountryCompare)
+	}
+}
+
+// TestQ6GroundTruthCeilingResetInvalidationAndCaptureRate 验证 qa.md Q6 真值评估逻辑：
+// 1. 正常小时满足 ohmynet <= truth * 1.001 且捕获率差 >= -0.5pp；
+// 2. 任一小时超过 1.001（重复计数迹象）即判 AllHoursWithinCeiling=false / Q6CriteriaPass=false；
+// 3. 遇到 mihomo 累计值回退时，相邻小时自动作废不参与真值判定。
+func TestQ6GroundTruthCeilingResetInvalidationAndCaptureRate(t *testing.T) {
+	loc := time.FixedZone("Asia/Shanghai", 8*3600)
+	hourly := []HourlyComparison{
+		{
+			HourLocal: "2026-12-10 10:00 CST", HourUTC: "2026-12-10T02:00:00",
+			NekoUpload: 1000, OhmUpload: 1000, NekoDownload: 9500, OhmDownload: 9900,
+		},
+		{
+			HourLocal: "2026-12-10 11:00 CST", HourUTC: "2026-12-10T03:00:00",
+			NekoUpload: 500, OhmUpload: 500, NekoDownload: 5000, OhmDownload: 5000,
+		},
+	}
+
+	// 场景 1：无回退、两个整小时都在 <= 100.1% 内且 ohmynet 捕获率高于 neko
+	jsonl1 := filepath.Join(t.TempDir(), "truth-ok.jsonl")
+	content1 := `{"ts_utc":"2026-12-10T02:00:01Z","ok":true,"uploadTotal":10000,"downloadTotal":100000,"reset":false}
+{"ts_utc":"2026-12-10T03:00:02Z","ok":true,"uploadTotal":11000,"downloadTotal":110000,"reset":false}
+{"ts_utc":"2026-12-10T04:00:01Z","ok":true,"uploadTotal":11500,"downloadTotal":115000,"reset":false}
+`
+	if err := os.WriteFile(jsonl1, []byte(content1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gt1, err := evaluateGroundTruth(jsonl1, hourly, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gt1.Q6CriteriaPass || !gt1.AllHoursWithinCeiling || gt1.ValidHours != 2 || gt1.CaptureDeltaPP <= 0 {
+		t.Fatalf("expected Q6 pass with 2 valid hours, got %+v", gt1)
+	}
+
+	// 场景 2：第 1 小时 ohmynet 下载超过 truth * 1.001（10050 > 10010）-> 必须判不通过！
+	hourlyOver := append([]HourlyComparison(nil), hourly...)
+	hourlyOver[0].OhmDownload = 10050
+	gtOver, err := evaluateGroundTruth(jsonl1, hourlyOver, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gtOver.AllHoursWithinCeiling || gtOver.Q6CriteriaPass || len(gtOver.ExceededHours) != 1 {
+		t.Fatalf("expected ceiling violation when ohmynet > truth*1.001, got %+v", gtOver)
+	}
+
+	// 场景 3：第 2 小时内发生 mihomo 累计值回退 -> 第 2 小时作废，仅第 1 小时有效。
+	jsonlReset := filepath.Join(t.TempDir(), "truth-reset.jsonl")
+	contentReset := `{"ts_utc":"2026-12-10T02:00:01Z","ok":true,"uploadTotal":10000,"downloadTotal":100000,"reset":false}
+{"ts_utc":"2026-12-10T03:00:02Z","ok":true,"uploadTotal":11000,"downloadTotal":110000,"reset":false}
+{"ts_utc":"2026-12-10T03:30:00Z","ok":true,"uploadTotal":200,"downloadTotal":2000,"reset":true}
+{"ts_utc":"2026-12-10T04:00:01Z","ok":true,"uploadTotal":600,"downloadTotal":6000,"reset":false}
+`
+	if err := os.WriteFile(jsonlReset, []byte(contentReset), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gtReset, err := evaluateGroundTruth(jsonlReset, hourly, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gtReset.ValidHours != 1 || gtReset.InvalidHours != 1 {
+		t.Fatalf("expected 1 valid hour and 1 invalidated reset hour, got valid=%d invalid=%d", gtReset.ValidHours, gtReset.InvalidHours)
+	}
+
+	// 场景 4：整点边界采样发生回退 -> 前后相邻两个小时全部作废。
+	jsonlBoundary := filepath.Join(t.TempDir(), "truth-boundary-reset.jsonl")
+	contentBoundary := `{"ts_utc":"2026-12-10T02:00:01Z","ok":true,"uploadTotal":10000,"downloadTotal":100000,"reset":false}
+{"ts_utc":"2026-12-10T03:00:02Z","ok":true,"uploadTotal":500,"downloadTotal":5000,"reset":true}
+{"ts_utc":"2026-12-10T04:00:01Z","ok":true,"uploadTotal":1000,"downloadTotal":10000,"reset":false}
+`
+	if err := os.WriteFile(jsonlBoundary, []byte(contentBoundary), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gtBoundary, err := evaluateGroundTruth(jsonlBoundary, hourly, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gtBoundary.ValidHours != 0 || gtBoundary.InvalidHours != 2 {
+		t.Fatalf("expected both adjacent hours invalidated on boundary reset, got valid=%d invalid=%d", gtBoundary.ValidHours, gtBoundary.InvalidHours)
 	}
 }

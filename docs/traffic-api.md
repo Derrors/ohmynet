@@ -24,6 +24,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 | **`connection_logs` 废弃表** | schema 仍保留旧表，已停写，`/connections` 返回 `[]` | `traffic.db` 不创建 `connection_logs` 表，`/api/traffic/connections` 固定返回 `[]` | 保持前端接口兼容而不浪费表结构 |
 | **多引擎 / 代理范围** | 支持 ClickHouse、Surge、Agent | 仅 SQLite（`traffic.db` WAL）与 mihomo controller | 聚焦家庭网络 mihomo 场景 |
 | **mihomo 访问权限与密钥作用域** | 可访问任意 controller 路径 | M2a 阶段仅允许只读 `GET`（方法白名单）、`Authorization: Bearer` 头传 secret，HTTP 与 WS 均禁用重定向；密钥库按模块隔离作用域（mihomo 仅限 `kind=mihomo`，GeoIP 仅限 `geoip`/`maxmind`） | 禁止写配置、切节点等写操作，防止凭据跨模块或经重定向泄露 |
+| **`/connections` 1s 轮询相位与关闭损失** | 独立 WS 连接按 1s 轮询，关闭前不足 1s 的末段流量自然损失 | 与 neko-master 保持相同采集语义（不人为对齐相位、不做额外补采） | 两个独立订阅客户端之间存在毫秒级采样相位差，对 1 秒内完成并关闭的高速短连接会在单个分钟上造成采集差异，属于 mihomo `/connections` 轮询固有特性 |
 
 ---
 
