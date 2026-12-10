@@ -1,0 +1,1151 @@
+import * as React from "react";
+import { Link } from "react-router-dom";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  Download,
+  FileUp,
+  Globe,
+  Loader2,
+  Lock,
+  Network,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCw,
+  ScrollText,
+  Square,
+  Trash2,
+  XCircle,
+} from "lucide-react";
+import { toast } from "sonner";
+import { api, APIError } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
+import {
+  tunnelApi,
+  type FRPProxyDTO,
+  type FRPServerDTO,
+  type FRPVisitorDTO,
+} from "@/lib/tunnel-api";
+import {
+  ExportTomlDialog,
+  ImportPoduxDialog,
+  ProxyFormDialog,
+  ServerFormDialog,
+  ServerLogsDialog,
+  VisitorFormDialog,
+} from "./frp-dialogs";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+
+export function FRPPage() {
+  const { t } = useTranslation();
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
+  const isAdmin = user?.role === "admin";
+
+  const serversQuery = useQuery({
+    queryKey: ["tunnel", "servers"],
+    queryFn: () => tunnelApi.listServers(),
+    refetchInterval: 10_000,
+  });
+
+  const managedStatusQuery = useQuery({
+    queryKey: ["mihomo", "managed", "status"],
+    queryFn: () => tunnelApi.getManagedStatus(),
+    refetchInterval: 15_000,
+  });
+
+  const secretsQuery = useQuery({
+    queryKey: ["secrets"],
+    queryFn: () => api.listSecrets(),
+    enabled: isAdmin,
+  });
+
+  const frpSecrets = React.useMemo(
+    () =>
+      (secretsQuery.data?.items ?? []).filter(
+        (s) => s.kind.toLowerCase() === "frp",
+      ),
+    [secretsQuery.data?.items],
+  );
+
+  const servers = React.useMemo(
+    () => serversQuery.data?.items ?? [],
+    [serversQuery.data?.items],
+  );
+  const [selectedServerId, setSelectedServerId] = React.useState<string>("");
+
+  React.useEffect(() => {
+    if (servers.length === 0) {
+      setSelectedServerId("");
+      return;
+    }
+    if (!selectedServerId || !servers.some((s) => s.id === selectedServerId)) {
+      setSelectedServerId(servers[0].id);
+    }
+  }, [servers, selectedServerId]);
+
+  const selectedServer = React.useMemo(
+    () => servers.find((s) => s.id === selectedServerId) ?? null,
+    [servers, selectedServerId],
+  );
+
+  const proxiesQuery = useQuery({
+    queryKey: ["tunnel", "proxies", selectedServerId],
+    queryFn: () => tunnelApi.listProxies(selectedServerId),
+    enabled: Boolean(selectedServerId),
+    refetchInterval: 10_000,
+  });
+
+  const visitorsQuery = useQuery({
+    queryKey: ["tunnel", "visitors", selectedServerId],
+    queryFn: () => tunnelApi.listVisitors(selectedServerId),
+    enabled: Boolean(selectedServerId),
+    refetchInterval: 10_000,
+  });
+
+  // Dialogs & selections
+  const [serverDialogOpen, setServerDialogOpen] = React.useState(false);
+  const [editingServer, setEditingServer] = React.useState<FRPServerDTO | null>(
+    null,
+  );
+  const [deletingServer, setDeletingServer] =
+    React.useState<FRPServerDTO | null>(null);
+
+  const [proxyDialogOpen, setProxyDialogOpen] = React.useState(false);
+  const [editingProxy, setEditingProxy] = React.useState<FRPProxyDTO | null>(
+    null,
+  );
+  const [deletingProxy, setDeletingProxy] = React.useState<FRPProxyDTO | null>(
+    null,
+  );
+  const [selectedProxyIds, setSelectedProxyIds] = React.useState<string[]>([]);
+
+  const [visitorDialogOpen, setVisitorDialogOpen] = React.useState(false);
+  const [editingVisitor, setEditingVisitor] =
+    React.useState<FRPVisitorDTO | null>(null);
+  const [deletingVisitor, setDeletingVisitor] =
+    React.useState<FRPVisitorDTO | null>(null);
+  const [selectedVisitorIds, setSelectedVisitorIds] = React.useState<string[]>(
+    [],
+  );
+
+  const [importOpen, setImportOpen] = React.useState(false);
+  const [exportServer, setExportServer] = React.useState<FRPServerDTO | null>(
+    null,
+  );
+  const [logsServer, setLogsServer] = React.useState<FRPServerDTO | null>(null);
+
+  React.useEffect(() => {
+    setSelectedProxyIds([]);
+    setSelectedVisitorIds([]);
+  }, [selectedServerId]);
+
+  const invalidateAll = () => {
+    void queryClient.invalidateQueries({ queryKey: ["tunnel"] });
+    void queryClient.invalidateQueries({
+      queryKey: ["mihomo", "managed", "status"],
+    });
+  };
+
+  const startMutation = useMutation({
+    mutationFn: (id: string) => tunnelApi.startServer(id),
+    onSuccess: () => {
+      toast.success(t("tunnel.serverStarted"));
+      invalidateAll();
+    },
+    onError: (err) =>
+      toast.error(err instanceof APIError ? err.message : String(err)),
+  });
+
+  const stopMutation = useMutation({
+    mutationFn: (id: string) => tunnelApi.stopServer(id),
+    onSuccess: () => {
+      toast.success(t("tunnel.serverStopped"));
+      invalidateAll();
+    },
+    onError: (err) =>
+      toast.error(err instanceof APIError ? err.message : String(err)),
+  });
+
+  const restartMutation = useMutation({
+    mutationFn: (id: string) => tunnelApi.restartServer(id),
+    onSuccess: () => {
+      toast.success(t("tunnel.serverRestarted"));
+      invalidateAll();
+    },
+    onError: (err) =>
+      toast.error(err instanceof APIError ? err.message : String(err)),
+  });
+
+  const resolveMutation = useMutation({
+    mutationFn: (id: string) => tunnelApi.resolveServer(id),
+    onSuccess: () => {
+      toast.success(t("tunnel.serverResolved"));
+      invalidateAll();
+    },
+    onError: (err) =>
+      toast.error(err instanceof APIError ? err.message : String(err)),
+  });
+
+  const deleteServerMutation = useMutation({
+    mutationFn: (id: string) => tunnelApi.deleteServer(id),
+    onSuccess: () => {
+      toast.success(t("tunnel.serverDeleted"));
+      setDeletingServer(null);
+      invalidateAll();
+    },
+    onError: (err) =>
+      toast.error(err instanceof APIError ? err.message : String(err)),
+  });
+
+  const deleteProxyMutation = useMutation({
+    mutationFn: (id: string) => tunnelApi.deleteProxy(id),
+    onSuccess: () => {
+      toast.success(t("tunnel.proxyDeleted"));
+      setDeletingProxy(null);
+      invalidateAll();
+    },
+    onError: (err) =>
+      toast.error(err instanceof APIError ? err.message : String(err)),
+  });
+
+  const batchProxyMutation = useMutation({
+    mutationFn: ({ ids, enabled }: { ids: string[]; enabled: boolean }) =>
+      tunnelApi.batchProxies(ids, enabled),
+    onSuccess: (res) => {
+      toast.success(t("tunnel.batchUpdated", { count: res.updated }));
+      setSelectedProxyIds([]);
+      invalidateAll();
+    },
+    onError: (err) =>
+      toast.error(err instanceof APIError ? err.message : String(err)),
+  });
+
+  const deleteVisitorMutation = useMutation({
+    mutationFn: (id: string) => tunnelApi.deleteVisitor(id),
+    onSuccess: () => {
+      toast.success(t("tunnel.visitorDeleted"));
+      setDeletingVisitor(null);
+      invalidateAll();
+    },
+    onError: (err) =>
+      toast.error(err instanceof APIError ? err.message : String(err)),
+  });
+
+  const batchVisitorMutation = useMutation({
+    mutationFn: ({ ids, enabled }: { ids: string[]; enabled: boolean }) =>
+      tunnelApi.batchVisitors(ids, enabled),
+    onSuccess: (res) => {
+      toast.success(t("tunnel.batchUpdated", { count: res.updated }));
+      setSelectedVisitorIds([]);
+      invalidateAll();
+    },
+    onError: (err) =>
+      toast.error(err instanceof APIError ? err.message : String(err)),
+  });
+
+  const managedStatus = managedStatusQuery.data;
+  const showUnmanagedBanner = Boolean(
+    managedStatus &&
+      (managedStatus.unmanaged_instances > 0 ||
+        managedStatus.managed_instances === 0),
+  );
+  const showPendingBanner = Boolean(managedStatus?.has_any_pending_changes);
+
+  const proxies = proxiesQuery.data?.items ?? [];
+  const visitors = visitorsQuery.data?.items ?? [];
+
+  const toggleProxySelection = (id: string) => {
+    setSelectedProxyIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  };
+
+  const toggleVisitorSelection = (id: string) => {
+    setSelectedVisitorIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  };
+
+  const renderServerStatusBadge = (srv: FRPServerDTO) => {
+    if (!srv.enabled) {
+      return <Badge variant="secondary">{t("tunnel.statusDisabled")}</Badge>;
+    }
+    switch (srv.status) {
+      case "running":
+        return (
+          <Badge className="bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 gap-1">
+            <CheckCircle2 className="w-3 h-3" />
+            {t("tunnel.statusRunning")}
+          </Badge>
+        );
+      case "starting":
+        return (
+          <Badge variant="outline" className="gap-1">
+            <Loader2 className="w-3 h-3 animate-spin" />
+            {t("tunnel.statusStarting")}
+          </Badge>
+        );
+      case "error":
+        return (
+          <Badge variant="destructive" className="gap-1">
+            <XCircle className="w-3 h-3" />
+            {t("tunnel.statusError")}
+          </Badge>
+        );
+      default:
+        return <Badge variant="secondary">{t("tunnel.statusStopped")}</Badge>;
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold flex items-center gap-2">
+            <Network className="w-5 h-5 text-primary" />
+            {t("tunnel.title")}
+          </h2>
+          <p className="text-sm text-muted-foreground mt-0.5">
+            {t("tunnel.subtitle")}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => invalidateAll()}
+            className="gap-1.5"
+          >
+            <RefreshCw className="w-4 h-4" />
+            {t("common.refresh")}
+          </Button>
+          {isAdmin && (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setImportOpen(true)}
+                className="gap-1.5"
+              >
+                <FileUp className="w-4 h-4" />
+                {t("tunnel.importPodux")}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  setEditingServer(null);
+                  setServerDialogOpen(true);
+                }}
+                className="gap-1.5"
+              >
+                <Plus className="w-4 h-4" />
+                {t("tunnel.addServer")}
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* §5 TUN Exclude Status Banners */}
+      {showUnmanagedBanner && (
+        <div
+          role="alert"
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{t("tunnel.tunUnmanagedWarning")}</span>
+          </div>
+          <Link
+            to="/settings/mihomo"
+            className="inline-flex items-center gap-1 font-medium underline shrink-0"
+          >
+            {t("tunnel.goToMihomoSettings")}
+            <ArrowRight className="w-3.5 h-3.5" />
+          </Link>
+        </div>
+      )}
+
+      {showPendingBanner && managedStatus && (
+        <div
+          role="status"
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl border border-sky-500/40 bg-sky-500/10 px-4 py-3 text-xs text-sky-900 dark:text-sky-200"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              {t("tunnel.tunPendingBanner", {
+                count: managedStatus.pending_instances,
+              })}
+            </span>
+          </div>
+          <Link
+            to="/settings/mihomo"
+            className="inline-flex items-center gap-1 font-medium underline shrink-0"
+          >
+            {t("tunnel.previewAndApply")}
+            <ArrowRight className="w-3.5 h-3.5" />
+          </Link>
+        </div>
+      )}
+
+      {/* Server List */}
+      {serversQuery.isLoading ? (
+        <div className="py-12 flex justify-center">
+          <Loader2 className="w-5 h-5 animate-spin text-primary" />
+        </div>
+      ) : servers.length === 0 ? (
+        <Card>
+          <CardContent className="py-10 text-center space-y-2">
+            <p className="text-sm text-muted-foreground">
+              {t("tunnel.noServers")}
+            </p>
+            {isAdmin && (
+              <div className="flex justify-center gap-2 pt-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => {
+                    setEditingServer(null);
+                    setServerDialogOpen(true);
+                  }}
+                >
+                  <Plus className="w-4 h-4 mr-1" />
+                  {t("tunnel.addServer")}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setImportOpen(true)}
+                >
+                  <FileUp className="w-4 h-4 mr-1" />
+                  {t("tunnel.importPodux")}
+                </Button>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {servers.map((srv) => {
+            const active = srv.id === selectedServerId;
+            return (
+              <Card
+                key={srv.id}
+                className={`cursor-pointer transition-all ${
+                  active
+                    ? "ring-2 ring-primary/60 border-primary/40"
+                    : "hover:border-border"
+                }`}
+                onClick={() => setSelectedServerId(srv.id)}
+              >
+                <CardHeader className="pb-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <CardTitle className="text-base truncate">
+                          {srv.name}
+                        </CardTitle>
+                        {renderServerStatusBadge(srv)}
+                        <Badge variant="outline" className="text-[11px] font-mono">
+                          {srv.transport?.protocol || "tcp"}
+                        </Badge>
+                        {srv.owned_by && (
+                          <Badge variant="secondary" className="gap-1 text-[10px]">
+                            <Lock className="w-2.5 h-2.5" />
+                            {srv.owned_by}
+                          </Badge>
+                        )}
+                      </div>
+                      <CardDescription className="font-mono text-xs">
+                        {srv.server_addr}:{srv.server_port}
+                      </CardDescription>
+                    </div>
+
+                    <div
+                      className="flex flex-wrap items-center gap-1 shrink-0"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {isAdmin &&
+                        (srv.status === "running" || srv.status === "starting" ? (
+                          <>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => restartMutation.mutate(srv.id)}
+                              disabled={restartMutation.isPending}
+                              title={t("tunnel.restart")}
+                            >
+                              <RotateCw className="w-3.5 h-3.5" />
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => stopMutation.mutate(srv.id)}
+                              disabled={stopMutation.isPending}
+                              title={t("tunnel.stop")}
+                            >
+                              <Square className="w-3.5 h-3.5" />
+                            </Button>
+                          </>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => startMutation.mutate(srv.id)}
+                            disabled={
+                              !srv.enabled ||
+                              Boolean(srv.unsupported_reason) ||
+                              startMutation.isPending
+                            }
+                            title={t("tunnel.start")}
+                          >
+                            <Play className="w-3.5 h-3.5" />
+                          </Button>
+                        ))}
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setLogsServer(srv)}
+                        title={t("tunnel.logs")}
+                      >
+                        <ScrollText className="w-3.5 h-3.5" />
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setExportServer(srv)}
+                        title={t("tunnel.export")}
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                      </Button>
+                      {isAdmin && (
+                        <>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => resolveMutation.mutate(srv.id)}
+                            disabled={resolveMutation.isPending}
+                            title={t("tunnel.resolveNow")}
+                          >
+                            <Globe className="w-3.5 h-3.5" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              setEditingServer(srv);
+                              setServerDialogOpen(true);
+                            }}
+                            title={t("common.edit")}
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="text-destructive hover:text-destructive"
+                            disabled={Boolean(srv.owned_by)}
+                            onClick={() => setDeletingServer(srv)}
+                            title={t("common.delete")}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </CardHeader>
+
+                <CardContent className="space-y-2.5 pt-0 text-xs">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-lg bg-muted/40 border border-border/50 p-2.5">
+                    <div>
+                      <div className="text-muted-foreground">
+                        {t("tunnel.resolvedIPs")}
+                      </div>
+                      <div className="font-mono mt-0.5 truncate">
+                        {srv.resolved_ips?.length
+                          ? srv.resolved_ips.join(", ")
+                          : "—"}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">
+                        {t("tunnel.boundLocalIP")}
+                      </div>
+                      <div className="font-mono mt-0.5 truncate">
+                        {srv.bound_local_ip || "—"}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">
+                        {t("tunnel.proxies")}
+                      </div>
+                      <div className="font-mono font-medium mt-0.5">
+                        {srv.online_proxy_count} / {srv.proxy_count}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">
+                        {t("tunnel.visitors")}
+                      </div>
+                      <div className="font-mono font-medium mt-0.5">
+                        {srv.visitor_count}
+                      </div>
+                    </div>
+                  </div>
+
+                  {srv.unsupported_reason && (
+                    <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-800 dark:text-amber-300">
+                      {srv.unsupported_reason}
+                    </div>
+                  )}
+
+                  {srv.last_error && (
+                    <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-destructive break-words">
+                      {srv.last_error}
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Selected Server Detail: Proxies & Visitors */}
+      {selectedServer && (
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base">
+              {selectedServer.name} — {t("tunnel.resourcesTitle")}
+            </CardTitle>
+            <CardDescription className="font-mono text-xs">
+              {selectedServer.server_addr}:{selectedServer.server_port}
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Tabs defaultValue="proxies" className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <TabsList>
+                  <TabsTrigger value="proxies">
+                    {t("tunnel.proxies")} ({proxies.length})
+                  </TabsTrigger>
+                  <TabsTrigger value="visitors">
+                    {t("tunnel.visitors")} ({visitors.length})
+                  </TabsTrigger>
+                </TabsList>
+              </div>
+
+              <TabsContent value="proxies" className="space-y-3">
+                {isAdmin && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      {selectedProxyIds.length > 0 && (
+                        <>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              batchProxyMutation.mutate({
+                                ids: selectedProxyIds,
+                                enabled: true,
+                              })
+                            }
+                          >
+                            {t("tunnel.batchEnable")} ({selectedProxyIds.length})
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              batchProxyMutation.mutate({
+                                ids: selectedProxyIds,
+                                enabled: false,
+                              })
+                            }
+                          >
+                            {t("tunnel.batchDisable")} ({selectedProxyIds.length})
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => {
+                        setEditingProxy(null);
+                        setProxyDialogOpen(true);
+                      }}
+                      className="gap-1.5"
+                    >
+                      <Plus className="w-4 h-4" />
+                      {t("tunnel.addProxy")}
+                    </Button>
+                  </div>
+                )}
+
+                {proxies.length === 0 ? (
+                  <p className="text-sm text-muted-foreground py-6 text-center">
+                    {t("tunnel.noProxies")}
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          {isAdmin && <TableHead className="w-8" />}
+                          <TableHead>{t("tunnel.name")}</TableHead>
+                          <TableHead>{t("tunnel.proxyType")}</TableHead>
+                          <TableHead>{t("tunnel.localTarget")}</TableHead>
+                          <TableHead>{t("tunnel.remoteTarget")}</TableHead>
+                          <TableHead>{t("tunnel.status")}</TableHead>
+                          {isAdmin && (
+                            <TableHead className="text-right">
+                              {t("tunnel.actions")}
+                            </TableHead>
+                          )}
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {proxies.map((p) => {
+                          const plugType =
+                            typeof p.plugin?.type === "string"
+                              ? p.plugin.type
+                              : "";
+                          const localTarget = plugType
+                            ? `plugin:${plugType}`
+                            : `${p.local_ip || "127.0.0.1"}:${p.local_port}`;
+                          const remoteTarget =
+                            p.custom_domains?.length > 0
+                              ? p.custom_domains.join(", ")
+                              : p.subdomain
+                                ? `*.${p.subdomain}`
+                                : p.remote_port > 0
+                                  ? `:${p.remote_port}`
+                                  : "—";
+                          return (
+                            <TableRow key={p.id}>
+                              {isAdmin && (
+                                <TableCell>
+                                  <input
+                                    type="checkbox"
+                                    aria-label={p.name}
+                                    checked={selectedProxyIds.includes(p.id)}
+                                    onChange={() => toggleProxySelection(p.id)}
+                                  />
+                                </TableCell>
+                              )}
+                              <TableCell className="font-mono font-medium">
+                                <div>{p.name}</div>
+                                {p.owned_by && (
+                                  <Badge
+                                    variant="secondary"
+                                    className="text-[10px] gap-1 mt-0.5"
+                                  >
+                                    <Lock className="w-2.5 h-2.5" />
+                                    {p.owned_by}
+                                  </Badge>
+                                )}
+                              </TableCell>
+                              <TableCell>
+                                <Badge variant="outline" className="font-mono text-xs">
+                                  {p.proxy_type}
+                                </Badge>
+                              </TableCell>
+                              <TableCell className="font-mono text-xs">
+                                {localTarget}
+                              </TableCell>
+                              <TableCell className="font-mono text-xs max-w-[200px] truncate">
+                                {remoteTarget}
+                              </TableCell>
+                              <TableCell>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {!p.enabled ? (
+                                    <Badge variant="secondary">
+                                      {t("tunnel.statusDisabled")}
+                                    </Badge>
+                                  ) : p.boot_status === "online" ? (
+                                    <Badge className="bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30">
+                                      {t("tunnel.proxyOnline")}
+                                    </Badge>
+                                  ) : p.boot_status === "error" ? (
+                                    <Badge variant="destructive">
+                                      {t("tunnel.statusError")}
+                                    </Badge>
+                                  ) : (
+                                    <Badge variant="secondary">
+                                      {t("tunnel.proxyOffline")}
+                                    </Badge>
+                                  )}
+                                </div>
+                                {(p.unsupported_reason || p.last_error) && (
+                                  <div className="text-[11px] text-destructive mt-1 max-w-[240px] break-words">
+                                    {p.unsupported_reason || p.last_error}
+                                  </div>
+                                )}
+                              </TableCell>
+                              {isAdmin && (
+                                <TableCell className="text-right space-x-1">
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => {
+                                      setEditingProxy(p);
+                                      setProxyDialogOpen(true);
+                                    }}
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    className="text-destructive hover:text-destructive"
+                                    disabled={Boolean(p.owned_by)}
+                                    onClick={() => setDeletingProxy(p)}
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </Button>
+                                </TableCell>
+                              )}
+                            </TableRow>
+                          );
+                        })}
+                      </TableBody>
+                    </Table>
+                  </div>
+                )}
+              </TabsContent>
+
+              <TabsContent value="visitors" className="space-y-3">
+                {isAdmin && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      {selectedVisitorIds.length > 0 && (
+                        <>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              batchVisitorMutation.mutate({
+                                ids: selectedVisitorIds,
+                                enabled: true,
+                              })
+                            }
+                          >
+                            {t("tunnel.batchEnable")} (
+                            {selectedVisitorIds.length})
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              batchVisitorMutation.mutate({
+                                ids: selectedVisitorIds,
+                                enabled: false,
+                              })
+                            }
+                          >
+                            {t("tunnel.batchDisable")} (
+                            {selectedVisitorIds.length})
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => {
+                        setEditingVisitor(null);
+                        setVisitorDialogOpen(true);
+                      }}
+                      className="gap-1.5"
+                    >
+                      <Plus className="w-4 h-4" />
+                      {t("tunnel.addVisitor")}
+                    </Button>
+                  </div>
+                )}
+
+                {visitors.length === 0 ? (
+                  <p className="text-sm text-muted-foreground py-6 text-center">
+                    {t("tunnel.noVisitors")}
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          {isAdmin && <TableHead className="w-8" />}
+                          <TableHead>{t("tunnel.name")}</TableHead>
+                          <TableHead>{t("tunnel.visitorType")}</TableHead>
+                          <TableHead>{t("tunnel.visitorServerName")}</TableHead>
+                          <TableHead>{t("tunnel.bindTarget")}</TableHead>
+                          <TableHead>{t("tunnel.status")}</TableHead>
+                          {isAdmin && (
+                            <TableHead className="text-right">
+                              {t("tunnel.actions")}
+                            </TableHead>
+                          )}
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {visitors.map((v) => (
+                          <TableRow key={v.id}>
+                            {isAdmin && (
+                              <TableCell>
+                                <input
+                                  type="checkbox"
+                                  aria-label={v.name}
+                                  checked={selectedVisitorIds.includes(v.id)}
+                                  onChange={() => toggleVisitorSelection(v.id)}
+                                />
+                              </TableCell>
+                            )}
+                            <TableCell className="font-mono font-medium">
+                              {v.name}
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant="outline" className="font-mono text-xs">
+                                {v.visitor_type}
+                              </Badge>
+                            </TableCell>
+                            <TableCell className="font-mono text-xs">
+                              {v.server_name}
+                            </TableCell>
+                            <TableCell className="font-mono text-xs">
+                              {v.bind_addr || "127.0.0.1"}:{v.bind_port}
+                            </TableCell>
+                            <TableCell>
+                              <Badge
+                                variant={v.enabled ? "default" : "secondary"}
+                              >
+                                {v.enabled
+                                  ? t("tunnel.enabled")
+                                  : t("tunnel.statusDisabled")}
+                              </Badge>
+                              {v.unsupported_reason && (
+                                <div className="text-[11px] text-destructive mt-1">
+                                  {v.unsupported_reason}
+                                </div>
+                              )}
+                            </TableCell>
+                            {isAdmin && (
+                              <TableCell className="text-right space-x-1">
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => {
+                                    setEditingVisitor(v);
+                                    setVisitorDialogOpen(true);
+                                  }}
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  className="text-destructive hover:text-destructive"
+                                  disabled={Boolean(v.owned_by)}
+                                  onClick={() => setDeletingVisitor(v)}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </Button>
+                              </TableCell>
+                            )}
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                )}
+              </TabsContent>
+            </Tabs>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Dialogs */}
+      <ServerFormDialog
+        open={serverDialogOpen}
+        onOpenChange={setServerDialogOpen}
+        editing={editingServer}
+        frpSecrets={frpSecrets}
+        onSaved={invalidateAll}
+      />
+
+      {selectedServer && (
+        <>
+          <ProxyFormDialog
+            open={proxyDialogOpen}
+            onOpenChange={setProxyDialogOpen}
+            serverId={selectedServer.id}
+            editing={editingProxy}
+            frpSecrets={frpSecrets}
+            onSaved={invalidateAll}
+          />
+          <VisitorFormDialog
+            open={visitorDialogOpen}
+            onOpenChange={setVisitorDialogOpen}
+            serverId={selectedServer.id}
+            editing={editingVisitor}
+            frpSecrets={frpSecrets}
+            onSaved={invalidateAll}
+          />
+        </>
+      )}
+
+      <ImportPoduxDialog
+        open={importOpen}
+        onOpenChange={setImportOpen}
+        onImported={invalidateAll}
+      />
+      <ExportTomlDialog
+        server={exportServer}
+        onClose={() => setExportServer(null)}
+        isAdmin={isAdmin}
+      />
+      <ServerLogsDialog
+        server={logsServer}
+        onClose={() => setLogsServer(null)}
+      />
+
+      {/* Delete Confirmations */}
+      <AlertDialog
+        open={Boolean(deletingServer)}
+        onOpenChange={(o) => !o && setDeletingServer(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("tunnel.deleteServerTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("tunnel.deleteServerDesc", {
+                name: deletingServer?.name ?? "",
+              })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() =>
+                deletingServer && deleteServerMutation.mutate(deletingServer.id)
+              }
+            >
+              {t("common.delete")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={Boolean(deletingProxy)}
+        onOpenChange={(o) => !o && setDeletingProxy(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("tunnel.deleteProxyTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("tunnel.deleteProxyDesc", { name: deletingProxy?.name ?? "" })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() =>
+                deletingProxy && deleteProxyMutation.mutate(deletingProxy.id)
+              }
+            >
+              {t("common.delete")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={Boolean(deletingVisitor)}
+        onOpenChange={(o) => !o && setDeletingVisitor(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t("tunnel.deleteVisitorTitle")}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("tunnel.deleteVisitorDesc", {
+                name: deletingVisitor?.name ?? "",
+              })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() =>
+                deletingVisitor &&
+                deleteVisitorMutation.mutate(deletingVisitor.id)
+              }
+            >
+              {t("common.delete")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  );
+}
+
+export default FRPPage;

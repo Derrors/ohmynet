@@ -39,6 +39,7 @@ const CertificatesPage = lazy(
   () => import("@/pages/reachability/certificates-page"),
 );
 const IngressPage = lazy(() => import("@/pages/reachability/ingress-page"));
+const FRPPage = lazy(() => import("@/pages/reachability/frp-page"));
 const DevicesPage = lazy(() => import("@/pages/devices/devices-page"));
 const SettingsLayout = lazy(() =>
   import("@/pages/settings/settings-layout").then((m) => ({
@@ -267,6 +268,14 @@ export function AppRoutes() {
             element={
               <LazyPage>
                 <IngressPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="frp"
+            element={
+              <LazyPage>
+                <FRPPage />
               </LazyPage>
             }
           />

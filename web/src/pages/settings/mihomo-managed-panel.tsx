@@ -133,6 +133,9 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
     void queryClient.invalidateQueries({
       queryKey: ["mihomo", "managed", instance.id],
     });
+    void queryClient.invalidateQueries({
+      queryKey: ["mihomo", "managed", "status"],
+    });
   };
 
   const openCreateEntry = () => {

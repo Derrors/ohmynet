@@ -320,6 +320,7 @@ export interface MihomoInstanceDTO {
   config_path: string;
   reload_path?: string;
   manage_config?: boolean;
+  auto_apply_owned?: boolean;
   enabled: boolean;
   collect_traffic: boolean;
   created: string;
@@ -333,6 +334,7 @@ export interface MihomoInstanceInput {
   config_path?: string | null;
   reload_path?: string | null;
   manage_config?: boolean;
+  auto_apply_owned?: boolean;
   enabled?: boolean;
   collect_traffic?: boolean;
 }

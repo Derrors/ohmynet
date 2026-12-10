@@ -22,6 +22,7 @@ import { toast } from "sonner";
 import { api, APIError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { trafficApi } from "@/lib/traffic-api";
+import { tunnelApi, type ManagedStatusInstance } from "@/lib/tunnel-api";
 import { formatTimestamp } from "@/lib/utils";
 import type {
   InstanceStatusView,
@@ -98,6 +99,21 @@ export function MihomoSettingsPage() {
     enabled: isAdmin,
   });
 
+  const managedStatusQuery = useQuery({
+    queryKey: ["mihomo", "managed", "status"],
+    queryFn: () => tunnelApi.getManagedStatus(),
+    enabled: isAdmin,
+    refetchInterval: 15_000,
+  });
+
+  const managedStatusById = React.useMemo(() => {
+    const map = new Map<string, ManagedStatusInstance>();
+    for (const item of managedStatusQuery.data?.instances ?? []) {
+      map.set(item.instance_id, item);
+    }
+    return map;
+  }, [managedStatusQuery.data?.instances]);
+
   const mihomoSecrets = React.useMemo(
     () =>
       (secretsQuery.data?.items ?? []).filter(
@@ -122,6 +138,7 @@ export function MihomoSettingsPage() {
   const [configPath, setConfigPath] = React.useState("");
   const [reloadPath, setReloadPath] = React.useState("");
   const [manageConfig, setManageConfig] = React.useState(false);
+  const [autoApplyOwned, setAutoApplyOwned] = React.useState(false);
   const [enabled, setEnabled] = React.useState(true);
   const [collectTraffic, setCollectTraffic] = React.useState(true);
   const [formError, setFormError] = React.useState("");
@@ -148,6 +165,7 @@ export function MihomoSettingsPage() {
     setConfigPath("");
     setReloadPath("");
     setManageConfig(false);
+    setAutoApplyOwned(false);
     setEnabled(true);
     setCollectTraffic(true);
     setFormError("");
@@ -163,6 +181,7 @@ export function MihomoSettingsPage() {
     setConfigPath(inst.config_path || "");
     setReloadPath(inst.reload_path || "");
     setManageConfig(Boolean(inst.manage_config));
+    setAutoApplyOwned(Boolean(inst.auto_apply_owned));
     setEnabled(inst.enabled);
     setCollectTraffic(inst.collect_traffic);
     setFormError("");
@@ -264,6 +283,7 @@ export function MihomoSettingsPage() {
       config_path: configPath.trim(),
       reload_path: reloadPath.trim(),
       manage_config: manageConfig,
+      auto_apply_owned: manageConfig ? autoApplyOwned : false,
       enabled,
       collect_traffic: collectTraffic,
     };
@@ -382,6 +402,24 @@ export function MihomoSettingsPage() {
                           >
                             <Layers className="w-3 h-3" />
                             {t("settings.mihomo.manageConfigBadge")}
+                          </Badge>
+                        )}
+                        {inst.manage_config && inst.auto_apply_owned && (
+                          <Badge
+                            variant="outline"
+                            className="gap-1 text-xs border-sky-500/40 text-sky-700 dark:text-sky-300"
+                          >
+                            {t("settings.mihomo.autoApplyOwnedBadge")}
+                          </Badge>
+                        )}
+                        {managedStatusById.get(inst.id)?.has_pending_changes && (
+                          <Badge className="gap-1 text-xs bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40 hover:bg-amber-500/20">
+                            <AlertTriangle className="w-3 h-3" />
+                            {t("settings.mihomo.pendingChangesBadge", {
+                              count:
+                                managedStatusById.get(inst.id)
+                                  ?.pending_change_count ?? 1,
+                            })}
                           </Badge>
                         )}
                       </div>
@@ -662,11 +700,34 @@ export function MihomoSettingsPage() {
                   <Switch
                     id="mihomo-manage-config"
                     checked={manageConfig}
-                    onCheckedChange={setManageConfig}
+                    onCheckedChange={(checked) => {
+                      setManageConfig(checked);
+                      if (!checked) setAutoApplyOwned(false);
+                    }}
                   />
                 </div>
                 <p className="text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
                   {t("settings.mihomo.manageConfigRisk")}
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-border/60 px-3 py-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label
+                    htmlFor="mihomo-auto-apply-owned"
+                    className="cursor-pointer font-medium"
+                  >
+                    {t("settings.mihomo.autoApplyOwned")}
+                  </Label>
+                  <Switch
+                    id="mihomo-auto-apply-owned"
+                    checked={manageConfig && autoApplyOwned}
+                    disabled={!manageConfig}
+                    onCheckedChange={setAutoApplyOwned}
+                  />
+                </div>
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  {t("settings.mihomo.autoApplyOwnedHint")}
                 </p>
               </div>
 
