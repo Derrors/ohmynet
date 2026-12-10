@@ -17,6 +17,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
+	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/core/version"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/migrations"
@@ -1368,5 +1369,218 @@ func TestAPICreatedMihomoInstanceExactReconciliation(t *testing.T) {
 			t.Fatalf("expected activeWS==1 and wsConnects==2 after PUT reload, got active=%d total=%d", activeWS.Load(), wsConnects.Load())
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// TestM3aCrossModuleWiringAndHTTPEndpoints 验证 M3a 第 1 轮跨模块装配与 HTTP 合约：
+//   - M3：删除 mihomo 实例经由 InstanceHooks 级联清理 mihomo_managed_entries 与 snapshots；
+//   - M11：POST /api/acme/certificates/{id}/apply 畸形 JSON 或空 plan_id 均返回 400；
+//   - M12：DELETE /api/ddns/providers/{id} 在被 ACME 证书或待清理 TXT 引用时返回 409 并列出引用对象；
+//   - S2：系统托管密钥（acme_account / tls_key）禁止通过 API 修改 kind/value（403），普通密钥禁止改为这两种 kind（403）；
+//   - S13：被 mihomo / ddns / acme / ingress 引用的密钥通过 DELETE /api/secrets/{id} 删除时返回 409。
+func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
+	app, svcs, mux := setupServerTestEnv(t)
+	ctx := context.Background()
+
+	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	adminRec := core.NewRecord(usersCol)
+	adminRec.SetEmail("m3a-wire-admin@example.com")
+	adminRec.SetPassword("StrongPass123!")
+	adminRec.Set("role", "admin")
+	if err := app.Save(adminRec); err != nil {
+		t.Fatal(err)
+	}
+	adminTok, err := adminRec.NewAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doJSON := func(method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+adminTok)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. S2 + S13：创建各类密钥并引用到业务对象
+	mihomoSec, err := svcs.Secret.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+		Name: "wire-mihomo-sec", Kind: secret.KindMihomo, Value: "tok-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfSec, err := svcs.Secret.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+		Name: "wire-cf-sec", Kind: secret.KindCloudflare, Value: "cf-tok-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	basicSec, err := svcs.Secret.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+		Name: "wire-basic-sec", Kind: secret.KindBasicAuth, Value: "alice:pass-123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acmeAccKey, err := svcs.Secret.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+		Name: "wire-acme-acc-key", Kind: secret.KindACMEAccount, Value: "fake-acc-pem",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsKey, err := svcs.Secret.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+		Name: "wire-tls-key", Kind: secret.KindTLSKey, Value: "fake-tls-pem",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// S2：PATCH 修改系统托管密钥 kind/value 返回 403；将普通密钥改成 tls_key 也返回 403
+	if rec := doJSON(http.MethodPatch, "/api/secrets/"+tlsKey.ID, `{"kind":"mihomo"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("S2: expected 403 changing tls_key kind, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(http.MethodPatch, "/api/secrets/"+acmeAccKey.ID, `{"value":"hijacked"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("S2: expected 403 changing acme_account value, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(http.MethodPatch, "/api/secrets/"+mihomoSec.ID, `{"kind":"tls_key"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("S2: expected 403 changing secret kind to tls_key, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. 创建 mihomo 实例、托管条目和快照，验证 S13 拦截删除 mihomoSec，以及 M3 删实例级联清理
+	instCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instRec := core.NewRecord(instCol)
+	instRec.Set("name", "wire-mihomo")
+	instRec.Set("controller_url", "http://127.0.0.1:19999")
+	instRec.Set("secret", mihomoSec.ID)
+	instRec.Set("enabled", false)
+	if err := app.Save(instRec); err != nil {
+		t.Fatal(err)
+	}
+	entryCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	entRec := core.NewRecord(entryCol)
+	entRec.Set("instance", instRec.Id)
+	entRec.Set("kind", "rule_direct")
+	entRec.Set("value", "cascade.example.com")
+	entRec.Set("enabled", true)
+	if err := app.Save(entRec); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svcs.Snapshot.Save(ctx, snapshot.SaveInput{
+		Module:    "mihomo_config",
+		Target:    "mihomo_config:" + instRec.Id,
+		Content:   "mixed-port: 7890\n",
+		Encrypted: true,
+		CreatedBy: "admin",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// S13：mihomoSec 被实例引用 -> DELETE 返回 409
+	if rec := doJSON(http.MethodDelete, "/api/secrets/"+mihomoSec.ID, ""); rec.Code != http.StatusConflict {
+		t.Fatalf("S13: expected 409 deleting secret referenced by mihomo instance, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// M3：DELETE /api/mihomo/instances/{id} 必须级联删除托管条目和加密快照
+	if rec := doJSON(http.MethodDelete, "/api/mihomo/instances/"+instRec.Id, ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("M3: DELETE mihomo instance failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := app.FindRecordById(migrations.CollectionMihomoManagedEntries, entRec.Id); err == nil {
+		t.Fatalf("M3: expected managed entry deleted when mihomo instance is deleted")
+	}
+	snaps, err := svcs.Snapshot.List(ctx, "mihomo_config:"+instRec.Id)
+	if err != nil || len(snaps) != 0 {
+		t.Fatalf("M3: expected 0 snapshots remaining after instance deletion, got %d err=%v", len(snaps), err)
+	}
+	// 实例删除后，不再被引用的 mihomoSec 现在可以成功删除
+	if rec := doJSON(http.MethodDelete, "/api/secrets/"+mihomoSec.ID, ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("S13: expected 204 deleting unreferenced mihomo secret, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. M12 + M11 + S13：DNS 服务商、ACME 账户、证书、待清理 TXT、Ingress 路由
+	provCol, _ := app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	provRec := core.NewRecord(provCol)
+	provRec.Set("name", "wire-cf-provider")
+	provRec.Set("type", "cloudflare")
+	provRec.Set("credential", cfSec.ID)
+	provRec.Set("enabled", true)
+	if err := app.Save(provRec); err != nil {
+		t.Fatal(err)
+	}
+	accCol, _ := app.FindCollectionByNameOrId(migrations.CollectionACMEAccounts)
+	accRec := core.NewRecord(accCol)
+	accRec.Set("ca", "custom")
+	accRec.Set("directory_url", "https://127.0.0.1:14000/dir")
+	accRec.Set("email", "wire@example.com")
+	accRec.Set("key", acmeAccKey.ID)
+	if err := app.Save(accRec); err != nil {
+		t.Fatal(err)
+	}
+	certCol, _ := app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	certRec := core.NewRecord(certCol)
+	certRec.Set("domains", `["wire.example.com"]`)
+	certRec.Set("account", accRec.Id)
+	certRec.Set("dns_provider", provRec.Id)
+	certRec.Set("key_type", "ec256")
+	certRec.Set("status", "pending")
+	certRec.Set("key", tlsKey.ID)
+	if err := app.Save(certRec); err != nil {
+		t.Fatal(err)
+	}
+	routeCol, _ := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	routeRec := core.NewRecord(routeCol)
+	routeRec.Set("hostname", "wire.example.com")
+	routeRec.Set("upstream", "http://127.0.0.1:9099")
+	routeRec.Set("access", "basic_auth")
+	routeRec.Set("basic_auth", basicSec.ID)
+	routeRec.Set("enabled", true)
+	if err := app.Save(routeRec); err != nil {
+		t.Fatal(err)
+	}
+
+	// M11：POST /api/acme/certificates/{id}/apply 畸形 JSON 或缺失 plan_id 返回 400
+	if rec := doJSON(http.MethodPost, "/api/acme/certificates/"+certRec.Id+"/apply", `{bad-json`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("M11: expected 400 for malformed JSON body on /apply, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(http.MethodPost, "/api/acme/certificates/"+certRec.Id+"/apply", `{}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("M11: expected 400 for empty plan_id on /apply, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// M12：删除被 ACME 证书引用的 DNS 服务商 -> 409 且响应含 acme_certificate
+	recProv409 := doJSON(http.MethodDelete, "/api/ddns/providers/"+provRec.Id, "")
+	if recProv409.Code != http.StatusConflict || !strings.Contains(recProv409.Body.String(), "acme_certificate") {
+		t.Fatalf("M12: expected 409 with acme_certificate reference, got %d %s", recProv409.Code, recProv409.Body.String())
+	}
+
+	// S13：仍被引用的 tls_key、ddns、acme_account、ingress basic_auth 密钥均返回 409
+	for name, secID := range map[string]string{
+		"tls_key":      tlsKey.ID,
+		"ddns":         cfSec.ID,
+		"acme_account": acmeAccKey.ID,
+		"ingress":      basicSec.ID,
+	} {
+		if rec := doJSON(http.MethodDelete, "/api/secrets/"+secID, ""); rec.Code != http.StatusConflict {
+			t.Fatalf("S13: expected 409 deleting referenced %s secret, got %d %s", name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 删掉证书但保留一条 acme_pending_txt 引用 -> 删除 DNS 服务商仍返回 409 且含 acme_pending_txt
+	if err := app.Delete(certRec); err != nil {
+		t.Fatal(err)
+	}
+	txtCol, _ := app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	txtRec := core.NewRecord(txtCol)
+	txtRec.Set("provider", provRec.Id)
+	txtRec.Set("zone", "example.com")
+	txtRec.Set("fqdn", "_acme-challenge.wire.example.com")
+	txtRec.Set("value", "pending-val")
+	if err := app.Save(txtRec); err != nil {
+		t.Fatal(err)
+	}
+	recProvTXT409 := doJSON(http.MethodDelete, "/api/ddns/providers/"+provRec.Id, "")
+	if recProvTXT409.Code != http.StatusConflict || !strings.Contains(recProvTXT409.Body.String(), "acme_pending_txt") {
+		t.Fatalf("M12: expected 409 with acme_pending_txt reference, got %d %s", recProvTXT409.Code, recProvTXT409.Body.String())
 	}
 }

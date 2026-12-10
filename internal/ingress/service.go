@@ -2,11 +2,17 @@ package ingress
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,7 +24,15 @@ import (
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
 
+	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+const (
+	// basicAuthVerifiedCacheTTL 为 M4 要求：Basic Auth 成功凭据的 HMAC 缓存有效期（5 分钟）。
+	basicAuthVerifiedCacheTTL = 5 * time.Minute
+	// basicAuthVerifiedCacheMax 限制内存缓存条目上限，避免异常流量耗尽内存。
+	basicAuthVerifiedCacheMax = 1024
 )
 
 // ServiceConfig 配置统一入口服务。
@@ -31,34 +45,40 @@ type ServiceConfig struct {
 	Logger            *slog.Logger
 	AccessLogger      *slog.Logger
 	LANPrefixCacheTTL time.Duration
-	LocalV6Prefixes   func() ([]netip.Prefix, error) // 仅测试覆盖使用，默认 netMgr.LocalGlobalIPv6Prefixes
-	LocalAllIPs       func() ([]netip.Addr, error)   // 仅测试覆盖使用，默认 netMgr.LocalAllIPs
+	LocalV6Prefixes   func() ([]netip.Prefix, error)       // 仅测试覆盖使用，默认 netMgr.LocalGlobalIPv6Prefixes
+	LocalAllIPs       func() ([]netip.Addr, error)         // 仅测试覆盖使用，默认 netMgr.LocalAllIPs
+	VerifyBasicAuth   func(stored, user, pass string) bool // 仅测试覆盖使用，默认 secret.VerifyBasicAuth
 	Now               func() time.Time
 }
 
 // Service 管理 ingress 监听设置、TLS 证书热更新、入口路由 CRUD 与反向代理转发。
 // 路由与监听修改为进程内生效操作，不经由 Reconciler，但均记录审计并立即生效。
 type Service struct {
-	app           core.App
-	netMgr        *netx.Manager
-	secrets       SecretStore
-	audit         audit.Recorder
-	adminHTTPAddr string
-	logger        *slog.Logger
-	accessLogger  *slog.Logger
-	now           func() time.Time
-	localAllIPsFn func() ([]netip.Addr, error)
+	app               core.App
+	netMgr            *netx.Manager
+	secrets           SecretStore
+	audit             audit.Recorder
+	adminHTTPAddr     string
+	logger            *slog.Logger
+	accessLogger      *slog.Logger
+	now               func() time.Time
+	localAllIPsFn     func() ([]netip.Addr, error)
+	verifyBasicAuthFn func(stored, user, pass string) bool
+	basicAuthHMACKey  [32]byte
 
-	certStore           *CertStore
-	lanChecker          *LANChecker
-	rateLimiter         *BasicAuthRateLimiter
-	transportSecure     *http.Transport
-	transportSkipVerify *http.Transport
+	certStore                  *CertStore
+	lanChecker                 *LANChecker
+	rateLimiter                *BasicAuthRateLimiter
+	transportSecure            *http.Transport
+	transportSkipVerify        *http.Transport
+	transportSecureNoAdmin     *http.Transport
+	transportSkipVerifyNoAdmin *http.Transport
 
 	routes atomic.Pointer[routeTable]
 
-	authCacheMu sync.RWMutex
-	authCache   map[string]string // secretID -> stored JSON (user + bcrypt hash, never plaintext password)
+	authCacheMu       sync.RWMutex
+	authCache         map[string]string      // secretID -> stored JSON (user + bcrypt hash, never plaintext password)
+	authVerifiedCache map[[32]byte]time.Time // HMAC-SHA256(key, secretID|user|pass) -> expiresAt（仅存验证成功，M4）
 
 	listenerMu  sync.Mutex
 	started     bool
@@ -98,20 +118,31 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if allIPsFn == nil {
 		allIPsFn = netMgr.LocalAllIPs
 	}
+	verifyFn := cfg.VerifyBasicAuth
+	if verifyFn == nil {
+		verifyFn = secret.VerifyBasicAuth
+	}
+
+	var hmacKey [32]byte
+	if _, err := rand.Read(hmacKey[:]); err != nil {
+		return nil, fmt.Errorf("generate ingress basic_auth cache HMAC key: %w", err)
+	}
 
 	svc := &Service{
-		app:           cfg.App,
-		netMgr:        netMgr,
-		secrets:       cfg.Secrets,
-		audit:         cfg.Audit,
-		adminHTTPAddr: strings.TrimSpace(cfg.AdminHTTPAddr),
-		logger:        logger,
-		accessLogger:  accessLogger,
-		now:           nowFn,
-		localAllIPsFn: allIPsFn,
-		certStore:     NewCertStore(nowFn),
-		lanChecker:    NewLANChecker(prefixFn, cfg.LANPrefixCacheTTL, nowFn),
-		rateLimiter:   NewBasicAuthRateLimiter(nowFn),
+		app:               cfg.App,
+		netMgr:            netMgr,
+		secrets:           cfg.Secrets,
+		audit:             cfg.Audit,
+		adminHTTPAddr:     strings.TrimSpace(cfg.AdminHTTPAddr),
+		logger:            logger,
+		accessLogger:      accessLogger,
+		now:               nowFn,
+		localAllIPsFn:     allIPsFn,
+		verifyBasicAuthFn: verifyFn,
+		basicAuthHMACKey:  hmacKey,
+		certStore:         NewCertStore(nowFn),
+		lanChecker:        NewLANChecker(prefixFn, cfg.LANPrefixCacheTTL, nowFn),
+		rateLimiter:       NewBasicAuthRateLimiter(nowFn),
 		transportSecure: netMgr.NewReverseProxyTransport(netx.HTTPClientOptions{
 			Family: netx.FamilyAny,
 		}),
@@ -119,8 +150,16 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 			Family:             netx.FamilyAny,
 			InsecureSkipVerify: true,
 		}),
-		authCache: make(map[string]string),
+		authCache:         make(map[string]string),
+		authVerifiedCache: make(map[[32]byte]time.Time),
 	}
+	svc.transportSecureNoAdmin = svc.wrapAdminUIGuardTransport(netMgr.NewReverseProxyTransport(netx.HTTPClientOptions{
+		Family: netx.FamilyAny,
+	}))
+	svc.transportSkipVerifyNoAdmin = svc.wrapAdminUIGuardTransport(netMgr.NewReverseProxyTransport(netx.HTTPClientOptions{
+		Family:             netx.FamilyAny,
+		InsecureSkipVerify: true,
+	}))
 	svc.routes.Store(&routeTable{
 		exact:     make(map[string]*compiledRoute),
 		wildcards: make(map[string]*compiledRoute),
@@ -167,6 +206,8 @@ func (s *Service) Stop() {
 	}
 	s.transportSecure.CloseIdleConnections()
 	s.transportSkipVerify.CloseIdleConnections()
+	s.transportSecureNoAdmin.CloseIdleConnections()
+	s.transportSkipVerifyNoAdmin.CloseIdleConnections()
 }
 
 // ReloadCertificates 从数据库热重载所有 deploy_ingress=true 且 status=valid 的证书（不重启监听器）。
@@ -174,10 +215,11 @@ func (s *Service) ReloadCertificates(ctx context.Context) error {
 	return s.certStore.Reload(ctx, s.app, s.secrets, s.logger)
 }
 
-// InvalidateSecretCache 清空内存中的 basic_auth 哈希缓存（密钥更新/删除后调用）。
+// InvalidateSecretCache 清空内存中的 basic_auth 哈希缓存及已验证凭据 HMAC 缓存（密钥更新/删除后调用，M4）。
 func (s *Service) InvalidateSecretCache() {
 	s.authCacheMu.Lock()
 	s.authCache = make(map[string]string)
+	s.authVerifiedCache = make(map[[32]byte]time.Time)
 	s.authCacheMu.Unlock()
 }
 
@@ -214,6 +256,7 @@ func (s *Service) ReloadRoutes(_ context.Context) error {
 			continue
 		}
 		skipVerify := rec.GetBool("upstream_tls_skip_verify")
+		allowAdmin := rec.GetBool("allow_admin_ui")
 		cr := &compiledRoute{
 			id:                    rec.Id,
 			hostname:              host,
@@ -221,7 +264,7 @@ func (s *Service) ReloadRoutes(_ context.Context) error {
 			upstreamTLSSkipVerify: skipVerify,
 			access:                access,
 			basicAuthSecretID:     strings.TrimSpace(rec.GetString("basic_auth")),
-			proxy:                 s.buildReverseProxy(targetURL, skipVerify, access == AccessBasicAuth),
+			proxy:                 s.buildReverseProxy(targetURL, skipVerify, access == AccessBasicAuth, allowAdmin),
 		}
 		if strings.HasPrefix(host, "*.") {
 			next.wildcards[strings.TrimPrefix(host, "*.")] = cr
@@ -609,31 +652,16 @@ func (s *Service) DeleteRoute(ctx context.Context, actor, ip, id string) error {
 // 管理界面保护与辅助逻辑
 // -----------------------------------------------------------------------------
 
-// checkAdminUIProtection 实现 M3a §4.4 管理界面保护：
+// checkAdminUIProtection 实现 M3a §4.4 管理界面保护（保存时检查）：
 // 解析上游地址，若其指向 ohmynet 管理界面的监听地址（包括通配 0.0.0.0 / :: 对应本机所有地址），
 // 拒绝保存除非显式开启 allow_admin_ui=true。
 func (s *Service) checkAdminUIProtection(ctx context.Context, upstreamHost string, upstreamPort int) error {
 	if s.adminHTTPAddr == "" {
 		return nil
 	}
-	adminHost, adminPort, err := parseAddrPort(s.adminHTTPAddr)
+	_, adminPort, err := parseAddrPort(s.adminHTTPAddr)
 	if err != nil || adminPort == 0 || upstreamPort != adminPort {
 		return nil
-	}
-
-	adminIPs := make(map[netip.Addr]struct{})
-	if isWildcardBindHost(adminHost) {
-		adminIPs[netip.MustParseAddr("127.0.0.1")] = struct{}{}
-		adminIPs[netip.MustParseAddr("::1")] = struct{}{}
-		if s.localAllIPsFn != nil {
-			if localIPs, err := s.localAllIPsFn(); err == nil {
-				for _, ip := range localIPs {
-					adminIPs[ip.Unmap()] = struct{}{}
-				}
-			}
-		}
-	} else if ip, err := netip.ParseAddr(adminHost); err == nil {
-		adminIPs[ip.Unmap()] = struct{}{}
 	}
 
 	var upstreamIPs []netip.Addr
@@ -656,17 +684,164 @@ func (s *Service) checkAdminUIProtection(ctx context.Context, upstreamHost strin
 	}
 
 	for _, uip := range upstreamIPs {
-		uip = uip.Unmap()
-		if _, matched := adminIPs[uip]; matched {
+		if s.isAdminUIAddr(uip, upstreamPort) {
 			return ErrAdminUIProtected
-		}
-		if uip.IsLoopback() {
-			if _, hasV4Loop := adminIPs[netip.MustParseAddr("127.0.0.1")]; hasV4Loop && uip.Is4() {
-				return ErrAdminUIProtected
-			}
 		}
 	}
 	return nil
+}
+
+// isAdminUIAddr 判断给定目标 IP 与端口是否指向 ohmynet 管理界面监听地址（供保存时与拨号时复用，S10）。
+func (s *Service) isAdminUIAddr(ip netip.Addr, port int) bool {
+	if s.adminHTTPAddr == "" || !ip.IsValid() || port <= 0 {
+		return false
+	}
+	adminHost, adminPort, err := parseAddrPort(s.adminHTTPAddr)
+	if err != nil || adminPort == 0 || port != adminPort {
+		return false
+	}
+	uip := ip.Unmap()
+
+	if isWildcardBindHost(adminHost) {
+		if uip.IsLoopback() {
+			return true
+		}
+		if s.localAllIPsFn != nil {
+			if localIPs, err := s.localAllIPsFn(); err == nil {
+				for _, lip := range localIPs {
+					if uip == lip.Unmap() {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+
+	if adminIP, err := netip.ParseAddr(adminHost); err == nil {
+		adminIP = adminIP.Unmap()
+		if uip == adminIP {
+			return true
+		}
+		if adminIP.IsLoopback() && uip.IsLoopback() && adminIP.Is4() && uip.Is4() {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) isConnToAdminUI(conn net.Conn) bool {
+	if conn == nil || conn.RemoteAddr() == nil {
+		return false
+	}
+	if tcpAddr, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+		ap := tcpAddr.AddrPort()
+		return s.isAdminUIAddr(ap.Addr(), int(ap.Port()))
+	}
+	host, portStr, err := net.SplitHostPort(conn.RemoteAddr().String())
+	if err != nil {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"))
+	if err != nil {
+		return false
+	}
+	return s.isAdminUIAddr(ip, port)
+}
+
+// wrapAdminUIGuardTransport 为未开启 allow_admin_ui 的路由包裹拨号期管理界面保护（S10）：
+// 防止上游域名在保存时解析失败或 DNS 变更后绕过管理界面保护。
+func (s *Service) wrapAdminUIGuardTransport(tr *http.Transport) *http.Transport {
+	baseDial := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if host, portStr, splitErr := net.SplitHostPort(addr); splitErr == nil {
+			if port, pErr := strconv.Atoi(portStr); pErr == nil {
+				cleanHost := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+				if ip, ipErr := netip.ParseAddr(cleanHost); ipErr == nil {
+					if s.isAdminUIAddr(ip, port) {
+						return nil, ErrAdminUIProtected
+					}
+				}
+			}
+		}
+		conn, err := baseDial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if s.isConnToAdminUI(conn) {
+			_ = conn.Close()
+			return nil, ErrAdminUIProtected
+		}
+		return conn, nil
+	}
+	return tr
+}
+
+// FindSecretReferences 返回引用指定 basic_auth 密钥的入口路由列表，供密钥库删除前检查（S13）。
+func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]string, error) {
+	cleanID := strings.TrimSpace(secretID)
+	if cleanID == "" || s.app == nil {
+		return nil, nil
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).
+		Where(dbx.HashExp{"basic_auth": cleanID}).
+		OrderBy("hostname ASC", "id ASC").
+		All(&recs); err != nil {
+		return nil, err
+	}
+	refs := make([]string, 0, len(recs))
+	for _, r := range recs {
+		refs = append(refs, fmt.Sprintf("ingress_route:%s(%s)", r.GetString("hostname"), r.Id))
+	}
+	return refs, nil
+}
+
+func (s *Service) basicAuthCacheKey(secretID, user, pass string) [32]byte {
+	mac := hmac.New(sha256.New, s.basicAuthHMACKey[:])
+	var lenBuf [8]byte
+	for _, part := range []string{secretID, user, pass} {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(part)))
+		_, _ = mac.Write(lenBuf[:])
+		_, _ = mac.Write([]byte(part))
+	}
+	var sum [32]byte
+	mac.Sum(sum[:0])
+	return sum
+}
+
+func (s *Service) isBasicAuthVerifiedCached(key [32]byte) bool {
+	now := s.now()
+	s.authCacheMu.RLock()
+	exp, ok := s.authVerifiedCache[key]
+	s.authCacheMu.RUnlock()
+	return ok && now.Before(exp)
+}
+
+func (s *Service) cacheBasicAuthVerified(key [32]byte) {
+	now := s.now()
+	exp := now.Add(basicAuthVerifiedCacheTTL)
+	s.authCacheMu.Lock()
+	defer s.authCacheMu.Unlock()
+	if len(s.authVerifiedCache) >= basicAuthVerifiedCacheMax {
+		for k, v := range s.authVerifiedCache {
+			if !now.Before(v) {
+				delete(s.authVerifiedCache, k)
+			}
+		}
+		if len(s.authVerifiedCache) >= basicAuthVerifiedCacheMax {
+			s.authVerifiedCache = make(map[[32]byte]time.Time)
+		}
+	}
+	s.authVerifiedCache[key] = exp
 }
 
 func (s *Service) validateBasicAuthBinding(ctx context.Context, access, secretID string) error {

@@ -16,7 +16,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Derrors/ohmynet/internal/core/secret"
 	proxyproto "github.com/pires/go-proxyproto"
 )
 
@@ -67,10 +66,17 @@ type activeListener struct {
 	errMsg       string
 }
 
-func (s *Service) buildReverseProxy(targetURL *url.URL, skipVerify bool, stripAuth bool) *httputil.ReverseProxy {
-	transport := s.transportSecure
-	if skipVerify {
+func (s *Service) buildReverseProxy(targetURL *url.URL, skipVerify bool, stripAuth bool, allowAdminUI bool) *httputil.ReverseProxy {
+	var transport *http.Transport
+	switch {
+	case allowAdminUI && skipVerify:
 		transport = s.transportSkipVerify
+	case allowAdminUI && !skipVerify:
+		transport = s.transportSecure
+	case !allowAdminUI && skipVerify:
+		transport = s.transportSkipVerifyNoAdmin
+	default:
+		transport = s.transportSecureNoAdmin
 	}
 
 	return &httputil.ReverseProxy{
@@ -105,6 +111,14 @@ func (s *Service) buildReverseProxy(targetURL *url.URL, skipVerify bool, stripAu
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, context.Canceled) {
+				return
+			}
+			if errors.Is(err, ErrAdminUIProtected) {
+				s.logger.Warn("ingress blocked upstream request targeting admin UI at dial time",
+					"host", stripHostPortLower(r.Host),
+					"path", r.URL.Path,
+				)
+				http.Error(w, "forbidden: upstream targets ohmynet admin UI", http.StatusForbidden)
 				return
 			}
 			s.logger.Warn("ingress upstream proxy error",
@@ -205,6 +219,11 @@ func (s *Service) checkBasicAuth(ctx context.Context, w http.ResponseWriter, r *
 		return false
 	}
 
+	cacheKey := s.basicAuthCacheKey(route.basicAuthSecretID, user, pass)
+	if s.isBasicAuthVerifiedCached(cacheKey) {
+		return true
+	}
+
 	stored, err := s.resolveBasicAuthSecret(ctx, route.basicAuthSecretID)
 	if err != nil {
 		s.logger.Warn("failed to resolve basic_auth secret for ingress route", "route_id", route.id, "error", err)
@@ -213,7 +232,7 @@ func (s *Service) checkBasicAuth(ctx context.Context, w http.ResponseWriter, r *
 		return false
 	}
 
-	if !secret.VerifyBasicAuth(stored, user, pass) {
+	if !s.verifyBasicAuthFn(stored, user, pass) {
 		exceeded := s.rateLimiter.RecordFailure(clientIP)
 		if exceeded {
 			w.Header().Set("Retry-After", "60")
@@ -224,6 +243,7 @@ func (s *Service) checkBasicAuth(ctx context.Context, w http.ResponseWriter, r *
 		http.Error(w, "invalid credentials", http.StatusUnauthorized)
 		return false
 	}
+	s.cacheBasicAuthVerified(cacheKey)
 	return true
 }
 

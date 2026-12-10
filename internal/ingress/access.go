@@ -2,6 +2,7 @@ package ingress
 
 import (
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 )
@@ -124,29 +125,44 @@ func NewBasicAuthRateLimiter(nowFn func() time.Time) *BasicAuthRateLimiter {
 	}
 }
 
-// IsLimited 判断该客户端 IP 在最近 1 分钟内的失败次数是否已超过阈值（>= 10 次）。
+// rateLimitKey 将客户端 IP 规范化为限流桶键：IPv4 按单地址计数，IPv6 按 /64 前缀计数（S18）。
+func rateLimitKey(clientIP string) string {
+	trimmed := strings.TrimSpace(clientIP)
+	if ip, err := netip.ParseAddr(trimmed); err == nil {
+		ip = ip.Unmap()
+		if ip.Is6() {
+			return netip.PrefixFrom(ip, 64).Masked().String()
+		}
+		return ip.String()
+	}
+	return trimmed
+}
+
+// IsLimited 判断该客户端 IP（IPv6 按 /64）在最近 1 分钟内的失败次数是否已超过阈值（>= 10 次）。
 func (l *BasicAuthRateLimiter) IsLimited(clientIP string) bool {
+	key := rateLimitKey(clientIP)
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	kept := pruneTimestamps(l.failures[clientIP], now.Add(-basicAuthWindow))
+	kept := pruneTimestamps(l.failures[key], now.Add(-basicAuthWindow))
 	if len(kept) == 0 {
-		delete(l.failures, clientIP)
+		delete(l.failures, key)
 		return false
 	}
-	l.failures[clientIP] = kept
+	l.failures[key] = kept
 	return len(kept) >= basicAuthMaxFails
 }
 
 // RecordFailure 记录一次认证失败并返回记录后是否已超过每分钟 10 次上限。
 func (l *BasicAuthRateLimiter) RecordFailure(clientIP string) bool {
+	key := rateLimitKey(clientIP)
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	cutoff := now.Add(-basicAuthWindow)
-	kept := pruneTimestamps(l.failures[clientIP], cutoff)
+	kept := pruneTimestamps(l.failures[key], cutoff)
 	kept = append(kept, now)
-	l.failures[clientIP] = kept
+	l.failures[key] = kept
 	return len(kept) > basicAuthMaxFails
 }
 

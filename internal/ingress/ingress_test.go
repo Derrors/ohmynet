@@ -24,6 +24,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -761,5 +762,341 @@ func TestIngressAdminUIProtectionAndSettingsValidation(t *testing.T) {
 		if _, err := env.svc.UpdateSettings(ctx, "admin", "127.0.0.1", bad); !errors.Is(err, ingress.ErrInvalidInput) {
 			t.Fatalf("expected ErrInvalidInput for settings %+v, got %v", bad, err)
 		}
+	}
+}
+
+// TestIngressBasicAuthHMACCacheAndInvalidation 验证 M4：
+// 1. 同一凭据第二次请求命中进程内 HMAC 缓存，不再重复调用 bcrypt；
+// 2. 失败凭据绝不缓存；
+// 3. 密钥更新并调用 InvalidateSecretCache 后缓存立即失效，旧密码被拒、新密码重新校验并缓存；
+// 4. 超过 5 分钟 TTL 后缓存自动失效并重新校验。
+func TestIngressBasicAuthHMACCacheAndInvalidation(t *testing.T) {
+	dir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	t.Cleanup(func() { _ = app.ResetBootstrapState() })
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+
+	auditSvc := audit.NewService(app, nil)
+	keyBytes := make([]byte, secret.MasterKeySize)
+	if _, err := rand.Read(keyBytes); err != nil {
+		t.Fatal(err)
+	}
+	mk := &secret.MasterKey{Bytes: keyBytes, Version: 1, Source: "test"}
+	secSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netMgr := netx.NewManager(netx.Config{})
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	var bcryptCalls atomic.Int64
+	svc, err := ingress.NewService(ingress.ServiceConfig{
+		App:           app,
+		NetMgr:        netMgr,
+		Secrets:       secSvc,
+		Audit:         auditSvc,
+		AdminHTTPAddr: "0.0.0.0:8090",
+		Now:           nowFn,
+		VerifyBasicAuth: func(stored, user, pass string) bool {
+			bcryptCalls.Add(1)
+			return secret.VerifyBasicAuth(stored, user, pass)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Stop)
+
+	st, err := svc.UpdateSettings(context.Background(), "admin", "127.0.0.1", ingress.Settings{
+		DirectListen: []string{"127.0.0.1:0"},
+	})
+	if err != nil || len(st.Listeners) == 0 || !st.Listeners[0].Listening {
+		t.Fatalf("start direct listener failed: err=%v st=%+v", err, st)
+	}
+	env := &ingressTestEnv{
+		app:        app,
+		secrets:    secSvc,
+		auditSvc:   auditSvc,
+		netMgr:     netMgr,
+		svc:        svc,
+		directAddr: st.Listeners[0].BoundAddr,
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("cached-ok"))
+	}))
+	defer upstream.Close()
+
+	secMeta, err := secSvc.Create(context.Background(), "admin", "127.0.0.1", secret.CreateInput{
+		Name:  "m4-basic-auth",
+		Kind:  secret.KindBasicAuth,
+		Value: "bob:pass-one-123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pool := env.insertValidCert(t, []string{"cache.example.com"}, 7001, true)
+	if _, err := svc.CreateRoute(context.Background(), "admin", "127.0.0.1", ingress.RouteInput{
+		Hostname:          "cache.example.com",
+		Upstream:          upstream.URL,
+		Access:            ingress.AccessBasicAuth,
+		BasicAuthSecretID: secMeta.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	authV1 := "Basic " + base64.StdEncoding.EncodeToString([]byte("bob:pass-one-123"))
+	authBad := "Basic " + base64.StdEncoding.EncodeToString([]byte("bob:wrong-pass"))
+
+	// 第 1 次成功请求触发 bcrypt (calls=1)
+	resp, body, _, err := env.doTLSRequest(t, env.directAddr, "cache.example.com", "cache.example.com", "/a", map[string]string{"Authorization": authV1}, pool, nil)
+	if err != nil || resp.StatusCode != http.StatusOK || body != "cached-ok" {
+		t.Fatalf("first valid request failed: err=%v resp=%v body=%q", err, resp, body)
+	}
+	if got := bcryptCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 bcrypt call on first request, got %d", got)
+	}
+
+	// 第 2 次相同凭据请求必须命中缓存，bcrypt 次数不变 (calls=1)
+	resp, _, _, err = env.doTLSRequest(t, env.directAddr, "cache.example.com", "cache.example.com", "/b", map[string]string{"Authorization": authV1}, pool, nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("second valid request failed: err=%v resp=%v", err, resp)
+	}
+	if got := bcryptCalls.Load(); got != 1 {
+		t.Fatalf("expected cached hit without extra bcrypt call, got %d calls", got)
+	}
+
+	// 失败结果不缓存：连续两次错误密码均调用 bcrypt (calls=2, 3)
+	for wantCalls := int64(2); wantCalls <= 3; wantCalls++ {
+		resp, _, _, err = env.doTLSRequest(t, env.directAddr, "cache.example.com", "cache.example.com", "/bad", map[string]string{"Authorization": authBad}, pool, nil)
+		if err != nil || resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for bad creds, got err=%v resp=%v", err, resp)
+		}
+		if got := bcryptCalls.Load(); got != wantCalls {
+			t.Fatalf("failed credentials must not be cached: expected %d bcrypt calls, got %d", wantCalls, got)
+		}
+	}
+
+	// 更新密钥密码并清空缓存：旧密码必须立即失效并触发 bcrypt (calls=4)
+	newVal := "bob:pass-two-456"
+	if _, err := secSvc.Update(context.Background(), "admin", "127.0.0.1", secMeta.ID, secret.UpdateInput{
+		Value: &newVal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc.InvalidateSecretCache()
+
+	resp, _, _, err = env.doTLSRequest(t, env.directAddr, "cache.example.com", "cache.example.com", "/old", map[string]string{"Authorization": authV1}, pool, nil)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected old credentials rejected after secret update + cache invalidation, got err=%v resp=%v", err, resp)
+	}
+	if got := bcryptCalls.Load(); got != 4 {
+		t.Fatalf("expected 4 bcrypt calls after invalidation, got %d", got)
+	}
+
+	// 新密码首次通过 (calls=5)，第二次命中缓存 (calls=5)
+	authV2 := "Basic " + base64.StdEncoding.EncodeToString([]byte(newVal))
+	resp, _, _, err = env.doTLSRequest(t, env.directAddr, "cache.example.com", "cache.example.com", "/new1", map[string]string{"Authorization": authV2}, pool, nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected new credentials accepted, got err=%v resp=%v", err, resp)
+	}
+	resp, _, _, err = env.doTLSRequest(t, env.directAddr, "cache.example.com", "cache.example.com", "/new2", map[string]string{"Authorization": authV2}, pool, nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected cached new credentials accepted, got err=%v resp=%v", err, resp)
+	}
+	if got := bcryptCalls.Load(); got != 5 {
+		t.Fatalf("expected 5 bcrypt calls after caching new creds, got %d", got)
+	}
+
+	// 推进时钟超过 5 分钟 TTL 后缓存失效，再次请求重新校验 (calls=6)
+	advanceClock(6 * time.Minute)
+	resp, _, _, err = env.doTLSRequest(t, env.directAddr, "cache.example.com", "cache.example.com", "/ttl", map[string]string{"Authorization": authV2}, pool, nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected valid creds accepted after TTL expiry, got err=%v resp=%v", err, resp)
+	}
+	if got := bcryptCalls.Load(); got != 6 {
+		t.Fatalf("expected bcrypt re-run after 5m TTL expiry (6 calls), got %d", got)
+	}
+}
+
+// TestIngressTLSLeafSANOnlyAndRuntimeExpiration 验证 M6 与 S12：
+// 1. ingress 仅按叶子证书 SAN（Leaf.DNSNames）建立 SNI 映射，忽略数据库 domains 字段的篡改/修改；
+// 2. 即使不重新调用 ReloadCertificates，只要当前时间超过证书 NotAfter，GetCertificate 立即拒绝握手。
+func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
+	dir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	t.Cleanup(func() { _ = app.ResetBootstrapState() })
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+
+	auditSvc := audit.NewService(app, nil)
+	keyBytes := make([]byte, secret.MasterKeySize)
+	if _, err := rand.Read(keyBytes); err != nil {
+		t.Fatal(err)
+	}
+	mk := &secret.MasterKey{Bytes: keyBytes, Version: 1, Source: "test"}
+	secSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var clockMu sync.Mutex
+	curNow := time.Now().UTC()
+	cs := ingress.NewCertStore(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	})
+
+	// 签发仅覆盖 real.example.com 的自签证书，但数据库中 domains 写为 fake.example.com
+	certPEM, keyPEM, _ := makeSelfSignedCert(t, []string{"real.example.com"}, 8001)
+	secMeta, err := secSvc.Create(context.Background(), "admin", "127.0.0.1", secret.CreateInput{
+		Name:  "tls-leaf-san-only",
+		Kind:  secret.KindTLSKey,
+		Value: string(keyPEM),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	col, err := app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := core.NewRecord(col)
+	rec.Set("domains", `["fake.example.com"]`)
+	rec.Set("account", "acc-test")
+	rec.Set("dns_provider", "prov-test")
+	rec.Set("key_type", "ec256")
+	rec.Set("status", "valid")
+	rec.Set("cert_pem", string(certPEM))
+	rec.Set("key", secMeta.ID)
+	rec.Set("deploy_ingress", true)
+	if err := app.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cs.Reload(context.Background(), app, secSvc, nil); err != nil {
+		t.Fatalf("Reload failed: %v", err)
+	}
+
+	// M6：数据库里的 fake.example.com 不在叶子 SAN 中，绝不可下发旧证书
+	if _, err := cs.GetCertificate(&tls.ClientHelloInfo{ServerName: "fake.example.com"}); err == nil {
+		t.Fatalf("expected GetCertificate to reject DB-only domain fake.example.com not in Leaf.DNSNames")
+	}
+	// 叶子 SAN 实际覆盖的 real.example.com 可以匹配
+	if _, err := cs.GetCertificate(&tls.ClientHelloInfo{ServerName: "real.example.com"}); err != nil {
+		t.Fatalf("expected GetCertificate to match Leaf.DNSNames real.example.com, got: %v", err)
+	}
+
+	// S12：不调用 Reload，推进时钟超过证书 48h NotAfter -> GetCertificate 必须立即拒绝
+	clockMu.Lock()
+	curNow = curNow.Add(72 * time.Hour)
+	clockMu.Unlock()
+
+	if _, err := cs.GetCertificate(&tls.ClientHelloInfo{ServerName: "real.example.com"}); err == nil {
+		t.Fatalf("expected GetCertificate to reject expired certificate without needing Reload")
+	}
+}
+
+// TestIngressAdminUIProtectionAtDialTime 验证 S10：
+// 即使数据库路由绕过了保存期检查（如保存时 DNS 解析失败或事后 DNS 变更），
+// 只要 allow_admin_ui=false，DialContext 拨号期仍会拦截指向管理界面的连接并返回 403，管理端收到 0 次请求。
+func TestIngressAdminUIProtectionAtDialTime(t *testing.T) {
+	var adminHits atomic.Int64
+	mockAdmin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		adminHits.Add(1)
+		_, _ = w.Write([]byte("secret-admin-ui"))
+	}))
+	defer mockAdmin.Close()
+
+	adminAddr := strings.TrimPrefix(mockAdmin.URL, "http://")
+	env, _ := setupIngressTestEnv(t, adminAddr)
+	_, pool := env.insertValidCert(t, []string{"sneaky.example.com"}, 8501, true)
+
+	// 直接写入数据库路由（allow_admin_ui=false），模拟保存时未解析出管理地址的情形
+	col, err := env.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := core.NewRecord(col)
+	rec.Set("hostname", "sneaky.example.com")
+	rec.Set("upstream", mockAdmin.URL)
+	rec.Set("access", ingress.AccessPublic)
+	rec.Set("allow_admin_ui", false)
+	rec.Set("enabled", true)
+	if err := env.app.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.svc.ReloadRoutes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, _, _, err := env.doTLSRequest(t, env.directAddr, "sneaky.example.com", "sneaky.example.com", "/api/health", nil, pool, nil)
+	if err != nil {
+		t.Fatalf("TLS request failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden from dial-time admin UI protection, got %d", resp.StatusCode)
+	}
+	if got := adminHits.Load(); got != 0 {
+		t.Fatalf("expected 0 requests reaching admin UI, got %d", got)
+	}
+
+	// 开启 allow_admin_ui=true 并重载后，请求放行
+	rec.Set("allow_admin_ui", true)
+	if err := env.app.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.svc.ReloadRoutes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	resp2, body2, _, err := env.doTLSRequest(t, env.directAddr, "sneaky.example.com", "sneaky.example.com", "/api/health", nil, pool, nil)
+	if err != nil || resp2.StatusCode != http.StatusOK || body2 != "secret-admin-ui" {
+		t.Fatalf("expected 200 OK when allow_admin_ui=true, got err=%v resp=%v body=%q", err, resp2, body2)
+	}
+	if got := adminHits.Load(); got != 1 {
+		t.Fatalf("expected 1 hit to admin UI when explicitly allowed, got %d", got)
+	}
+}
+
+// TestBasicAuthRateLimiterIPv6Slash64Bucketing 验证 S18：
+// 同一 IPv6 /64 前缀下的不同主机地址共享每分钟 10 次失败限流桶，不同 /64 互不影响。
+func TestBasicAuthRateLimiterIPv6Slash64Bucketing(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	rl := ingress.NewBasicAuthRateLimiter(func() time.Time { return now })
+
+	for i := 1; i <= 10; i++ {
+		addr := fmt.Sprintf("2001:db8:cafe:1::%x", i)
+		rl.RecordFailure(addr)
+	}
+	if !rl.IsLimited("2001:db8:cafe:1::ffff") {
+		t.Fatalf("expected distinct host in same IPv6 /64 to be rate-limited after 10 failures")
+	}
+	if rl.IsLimited("2001:db8:cafe:2::1") {
+		t.Fatalf("expected different IPv6 /64 not to be affected")
 	}
 }

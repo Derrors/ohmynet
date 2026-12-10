@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -93,20 +92,27 @@ func (cs *CertStore) Reload(ctx context.Context, app core.App, secrets SecretSto
 			logger.Warn("failed to parse X509 key pair for ingress certificate", "cert_id", rec.Id, "error", err)
 			continue
 		}
-		if len(pair.Certificate) > 0 {
-			if leaf, err := x509.ParseCertificate(pair.Certificate[0]); err == nil {
-				pair.Leaf = leaf
-			}
+		if len(pair.Certificate) == 0 {
+			logger.Warn("ingress certificate missing leaf x509 block", "cert_id", rec.Id)
+			continue
 		}
+		leaf, err := x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			logger.Warn("failed to parse leaf x509 certificate for ingress", "cert_id", rec.Id, "error", err)
+			continue
+		}
+		pair.Leaf = leaf
 
-		var notAfter time.Time
-		if pair.Leaf != nil {
-			notAfter = pair.Leaf.NotAfter.UTC()
-		} else if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(rec.GetString("not_after"))); err == nil {
-			notAfter = parsed.UTC()
-		}
+		notAfter := pair.Leaf.NotAfter.UTC()
 		if !notAfter.IsZero() && !notAfter.After(now) {
 			// 已过期证书不再提供给新 TLS 握手
+			continue
+		}
+
+		// M6：严格仅使用叶子证书 SAN（Leaf.DNSNames）中实际覆盖的域名建立 SNI 映射，
+		// 绝不信任数据库中的 domains 字段，避免改域名后对新域名下发旧证书。
+		if len(pair.Leaf.DNSNames) == 0 {
+			logger.Warn("ingress leaf certificate has no DNS SAN entries", "cert_id", rec.Id)
 			continue
 		}
 
@@ -115,18 +121,13 @@ func (cs *CertStore) Reload(ctx context.Context, app core.App, secrets SecretSto
 			notAfter: notAfter,
 			tlsCert:  &pair,
 		}
-		next.total++
-
-		var domains []string
-		_ = json.Unmarshal([]byte(rec.GetString("domains")), &domains)
-		if len(domains) == 0 && pair.Leaf != nil {
-			domains = pair.Leaf.DNSNames
-		}
-		for _, rawD := range domains {
+		added := false
+		for _, rawD := range pair.Leaf.DNSNames {
 			d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawD), "."))
 			if d == "" {
 				continue
 			}
+			added = true
 			if strings.HasPrefix(d, "*.") {
 				suffix := strings.TrimPrefix(d, "*.")
 				if existing, ok := next.wildcards[suffix]; !ok || entry.notAfter.After(existing.notAfter) {
@@ -138,6 +139,9 @@ func (cs *CertStore) Reload(ctx context.Context, app core.App, secrets SecretSto
 				}
 			}
 		}
+		if added {
+			next.total++
+		}
 	}
 
 	cs.snap.Store(next)
@@ -145,7 +149,8 @@ func (cs *CertStore) Reload(ctx context.Context, app core.App, secrets SecretSto
 }
 
 // GetCertificate 实现 tls.Config.GetCertificate：
-// 严格按 SNI 选择证书（精确匹配优先，其次单层通配符），无匹配时返回错误使握手失败，绝不返回默认证书。
+// 严格按 SNI 选择证书（精确匹配优先，其次单层通配符），同时实时校验证书未过期（S12），
+// 无有效匹配时返回错误使握手失败，绝不返回默认证书。
 func (cs *CertStore) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	if hello == nil {
 		return nil, errors.New("tls: missing ClientHelloInfo")
@@ -154,11 +159,37 @@ func (cs *CertStore) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificat
 	if sni == "" {
 		return nil, errors.New("tls: SNI server name is required")
 	}
-	entry := cs.matchEntry(sni)
+	now := cs.now().UTC()
+	entry := cs.matchValidEntry(sni, now)
 	if entry == nil || entry.tlsCert == nil {
 		return nil, fmt.Errorf("tls: no valid ingress certificate matching SNI %q", sni)
 	}
 	return entry.tlsCert, nil
+}
+
+func (cs *CertStore) matchValidEntry(hostname string, now time.Time) *loadedCertEntry {
+	snap := cs.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	isFresh := func(e *loadedCertEntry) bool {
+		return e != nil && e.tlsCert != nil && (e.notAfter.IsZero() || e.notAfter.After(now))
+	}
+	if strings.HasPrefix(hostname, "*.") {
+		if e := snap.wildcards[strings.TrimPrefix(hostname, "*.")]; isFresh(e) {
+			return e
+		}
+		return nil
+	}
+	if exact, ok := snap.exact[hostname]; ok && isFresh(exact) {
+		return exact
+	}
+	if dot := strings.IndexByte(hostname, '.'); dot > 0 && dot+1 < len(hostname) {
+		if wc, ok := snap.wildcards[hostname[dot+1:]]; ok && isFresh(wc) {
+			return wc
+		}
+	}
+	return nil
 }
 
 // LookupStatus 返回指定路由 hostname 当前匹配的证书状态（用于 UI 展示与无证标红）。

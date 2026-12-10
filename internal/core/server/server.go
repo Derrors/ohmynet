@@ -548,6 +548,35 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return nil, fmt.Errorf("init traffic service: %w", err)
 	}
 
+	// M3a M3：删除 mihomo 实例时经由 InstanceHooks 级联清理该实例的托管条目与加密快照（不破坏 mihomo 与 managed 的单向依赖）。
+	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
+		OnBeforeDelete: mihomoManagedSvc.OnBeforeDeleteInstance,
+	})
+
+	// M3a M12：删除 DNS 服务商前通过注入接口询问 ACME 模块是否仍有证书或待清理 TXT 引用（遵守 design §9 模块边界）。
+	ddnsSvc.RegisterProviderRefChecker(func(ctx context.Context, providerID string) ([]ddns.RefRecord, error) {
+		acmeRefs, err := acmeSvc.FindDNSProviderReferences(ctx, providerID)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]ddns.RefRecord, 0, len(acmeRefs))
+		for _, r := range acmeRefs {
+			out = append(out, ddns.RefRecord{
+				ID:   r.ID,
+				Zone: r.Zone,
+				Name: r.Name,
+				Type: r.Type,
+			})
+		}
+		return out, nil
+	})
+
+	// M3a S13：删除密钥前检查所有业务模块的引用关系（mihomo、ddns、acme、ingress），有引用时返回 409。
+	secretSvc.RegisterRefChecker(mihomoSvc.FindSecretReferences)
+	secretSvc.RegisterRefChecker(ddnsSvc.FindSecretReferences)
+	secretSvc.RegisterRefChecker(acmeSvc.FindSecretReferences)
+	secretSvc.RegisterRefChecker(ingressSvc.FindSecretReferences)
+
 	return &Services{
 		Audit:         auditSvc,
 		Auth:          authSvc,
