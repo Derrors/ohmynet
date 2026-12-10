@@ -1008,8 +1008,51 @@ func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
 		t.Fatalf("expected GetCertificate to reject DB-only domain fake.example.com not in Leaf.DNSNames")
 	}
 	// 叶子 SAN 实际覆盖的 real.example.com 可以匹配
-	if _, err := cs.GetCertificate(&tls.ClientHelloInfo{ServerName: "real.example.com"}); err != nil {
+	certValid, err := cs.GetCertificate(&tls.ClientHelloInfo{ServerName: "real.example.com"})
+	if err != nil {
 		t.Fatalf("expected GetCertificate to match Leaf.DNSNames real.example.com, got: %v", err)
+	}
+
+	// R2 裁定：status=pending 或 renewing 时，只要 deploy_ingress=true 且叶子证书未过期，
+	// 仍按叶子证书 SAN 继续服务旧域名，且绝不下发给未覆盖的新域名；status=failed 时卸载。
+	for _, st := range []string{"pending", "renewing"} {
+		rec.Set("status", st)
+		if err := app.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+		if err := cs.Reload(context.Background(), app, secSvc, nil); err != nil {
+			t.Fatalf("Reload with status=%s failed: %v", st, err)
+		}
+		gotCert, err := cs.GetCertificate(&tls.ClientHelloInfo{ServerName: "real.example.com"})
+		if err != nil {
+			t.Fatalf("R2: expected status=%s unexpired cert to keep serving real.example.com, got: %v", st, err)
+		}
+		if !bytes.Equal(gotCert.Certificate[0], certValid.Certificate[0]) {
+			t.Fatalf("R2: expected same leaf certificate served for status=%s", st)
+		}
+		if _, err := cs.GetCertificate(&tls.ClientHelloInfo{ServerName: "fake.example.com"}); err == nil {
+			t.Fatalf("R2: expected DB-only fake.example.com still rejected for status=%s", st)
+		}
+	}
+
+	rec.Set("status", "failed")
+	if err := app.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.Reload(context.Background(), app, secSvc, nil); err != nil {
+		t.Fatalf("Reload with status=failed failed: %v", err)
+	}
+	if _, err := cs.GetCertificate(&tls.ClientHelloInfo{ServerName: "real.example.com"}); err == nil {
+		t.Fatalf("R2: expected status=failed cert to not be loaded")
+	}
+
+	// 切回 valid 再验证 S12 运行时过期检查
+	rec.Set("status", "valid")
+	if err := app.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.Reload(context.Background(), app, secSvc, nil); err != nil {
+		t.Fatalf("Reload back to valid failed: %v", err)
 	}
 
 	// S12：不调用 Reload，推进时钟超过证书 48h NotAfter -> GetCertificate 必须立即拒绝

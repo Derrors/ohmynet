@@ -24,13 +24,15 @@ type SecretStore interface {
 	Resolve(ctx context.Context, id string) (string, error)
 }
 
-// InstanceHooks 允许下游模块（如 traffic）监听 mihomo 实例的增删改生命周期事件。
+// InstanceHooks 允许下游模块（如 traffic、managed）监听 mihomo 实例的增删改生命周期事件。
 type InstanceHooks struct {
 	// OnInstanceChanged 在实例创建或更新后调用。
 	OnInstanceChanged func(dto InstanceDTO)
 	// OnBeforeDelete 在删除实例记录前调用：应先停止采集并等待最后一次刷盘完成，
 	// 若 deleteTraffic 为 true 则在同一事务内清理该实例的流量数据。
 	OnBeforeDelete func(ctx context.Context, instanceID string, deleteTraffic bool) error
+	// OnAfterDelete 在实例记录删除成功后调用（建议 3：避免删实例失败时提前清除托管条目与快照）。
+	OnAfterDelete func(ctx context.Context, instanceID string, deleteTraffic bool) error
 }
 
 // ServiceConfig 配置 mihomo 实例管理与共享连接服务。
@@ -464,6 +466,14 @@ func (s *Service) DeleteInstance(ctx context.Context, actor, ip, id string, dele
 	// 3. 删除实例记录并写入审计日志。
 	if err := s.app.Delete(rec); err != nil {
 		return fmt.Errorf("delete mihomo instance: %w", err)
+	}
+	// 4. 实例删除成功后再通知下游执行级联清理（如托管条目与加密快照），避免删实例失败提前丢数据（建议 3）。
+	for _, h := range hooks {
+		if h.OnAfterDelete != nil {
+			if hookErr := h.OnAfterDelete(ctx, id, deleteTraffic); hookErr != nil {
+				s.logger.Warn("post-delete cleanup hook failed for mihomo instance", "instance_id", id, "error", hookErr)
+			}
+		}
 	}
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,

@@ -399,8 +399,8 @@ func TestEditorSpecialCases(t *testing.T) {
 		}{
 			{"standalone_CR", "\r"},
 			{"NEL_U0085", "\u0085"},
-			{"LS_U2028", " "},
-			{"PS_U2029", " "},
+			{"LS_U2028", string(rune(0x2028))},
+			{"PS_U2029", string(rune(0x2029))},
 		}
 		for _, tc := range chars {
 			t.Run(tc.name, func(t *testing.T) {
@@ -585,18 +585,18 @@ func TestEditorRandomizedSpecialCharsAndMultilineInvariant(t *testing.T) {
 	}
 
 	rng := rand.New(rand.NewSource(20261210))
-	specialBreaks := []string{"\r", "\u0085", " ", " "}
+	specialBreaks := []string{"\r", string(rune(0x0085)), string(rune(0x2028)), string(rune(0x2029))}
 	multilineItems := []string{
 		"    - \"multi-dq.example.com\n      cont\"\n",
 		"    - 'multi-sq.example.com\n      cont''end'\n",
 		"    - multi-plain.example.com\n      cont-plain\n",
 	}
 
-	for iter := 0; iter < 60; iter++ {
+	for iter := 0; iter < 80; iter++ {
 		fx := string(baseFixtures[iter%len(baseFixtures)])
 		var mutated string
 
-		switch iter % 3 {
+		switch iter % 4 {
 		case 0:
 			// 注入非标准换行符（必须被拒绝，绝不能破坏用户数据）
 			brk := specialBreaks[rng.Intn(len(specialBreaks))]
@@ -615,6 +615,9 @@ func TestEditorRandomizedSpecialCharsAndMultilineInvariant(t *testing.T) {
 		case 2:
 			// 在文件顶部注入含跨行双引号标量的自定义注释/字段
 			mutated = "custom-note: \"line1\n  line2\"\n" + strings.TrimPrefix(fx, string([]byte{0xEF, 0xBB, 0xBF}))
+		case 3:
+			// R5：去掉文件末尾换行符，且让末尾段可能是 route-exclude-address 或 rules
+			mutated = strings.TrimRight(fx, "\r\n")
 		}
 
 		addRes, err := managed.EditConfig([]byte(mutated), desired)
@@ -675,5 +678,68 @@ func TestReviewerWhitelistRemovesManaged(t *testing.T) {
 	}
 	if strings.Contains(string(res.NewBytes), "ohmynet:managed") {
 		t.Fatalf("managed line left in whitelist mode")
+	}
+}
+
+// TestReviewerNoTrailingNewlineRoundTrip 验证 R5：
+// 原文件末尾无换行（如 tun.route-exclude-address 为最后一段、或末尾新建托管段）时，
+// 添加托管条目后再删除必须逐字节还原（不多出末尾 \n），且添加态本身也不带额外尾换行。
+func TestReviewerNoTrailingNewlineRoundTrip(t *testing.T) {
+	cases := []struct {
+		name    string
+		orig    string
+		entries []managed.Entry
+	}{
+		{
+			name: "tun route-exclude-address at EOF without trailing LF",
+			orig: "mixed-port: 7890\ntun:\n  enable: true\n  route-exclude-address:\n    - 192.0.2.0/24",
+			entries: []managed.Entry{
+				{Kind: managed.KindRouteExclude, Value: "198.51.100.1/32", Enabled: true},
+				{Kind: managed.KindRouteExclude, Value: "203.0.113.2/32", Enabled: true},
+			},
+		},
+		{
+			name: "tun without route-exclude-address at EOF without trailing LF (creates managed-section)",
+			orig: "mixed-port: 7890\ntun:\n  enable: true",
+			entries: []managed.Entry{
+				{Kind: managed.KindRouteExclude, Value: "198.51.100.9/32", Enabled: true},
+			},
+		},
+		{
+			name: "CRLF file without trailing CRLF and rules created at EOF",
+			orig: "mixed-port: 7890\r\ndns:\r\n  enable: true\r\n  enhanced-mode: fake-ip\r\n  fake-ip-filter:\r\n    - '*.lan'",
+			entries: []managed.Entry{
+				{Kind: managed.KindRuleDirect, Value: "eof.example.com", Enabled: true},
+				{Kind: managed.KindFakeIPFilter, Value: "+.eof.example.com", Enabled: true},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			addRes, err := managed.EditConfig([]byte(tc.orig), tc.entries)
+			if err != nil {
+				t.Fatalf("add failed: %v", err)
+			}
+			if bytes.HasSuffix(addRes.NewBytes, []byte("\n")) {
+				t.Fatalf("added output must preserve lack of trailing newline, got:\n%q", string(addRes.NewBytes))
+			}
+			// 二次应用应完全幂等
+			idemRes, err := managed.EditConfig(addRes.NewBytes, tc.entries)
+			if err != nil {
+				t.Fatalf("idempotent edit failed: %v", err)
+			}
+			if !bytes.Equal(idemRes.NewBytes, addRes.NewBytes) {
+				t.Fatalf("second apply not byte-identical:\n%q\nvs\n%q", string(idemRes.NewBytes), string(addRes.NewBytes))
+			}
+			// 删除全部托管条目后必须与原文件逐字节完全相等
+			delRes, err := managed.EditConfig(addRes.NewBytes, nil)
+			if err != nil {
+				t.Fatalf("delete failed: %v", err)
+			}
+			if string(delRes.NewBytes) != tc.orig {
+				t.Fatalf("not restored byte-for-byte:\ngot:  %q\nwant: %q", string(delRes.NewBytes), tc.orig)
+			}
+		})
 	}
 }

@@ -250,7 +250,7 @@ func setupManagedTestEnv(t *testing.T, manageConfig bool) *managedTestEnv {
 		t.Fatal(err)
 	}
 	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
-		OnBeforeDelete: managedSvc.OnBeforeDeleteInstance,
+		OnAfterDelete: managedSvc.OnAfterDeleteInstance,
 	})
 
 	origConfig := []byte(
@@ -553,8 +553,14 @@ func TestVerifyFailureTriggersRollbackAndExternalEditProducesManualAction(t *tes
 		if res.Steps[0].Status != reconcile.StatusRevertFailed || len(res.ManualActions) == 0 {
 			t.Fatalf("expected StatusRevertFailed and ManualActions, got res=%+v", res)
 		}
-		if !strings.Contains(res.ManualActions[0].Reason, "加密快照") {
-			t.Fatalf("expected ManualAction naming backup snapshot, got: %+v", res.ManualActions[0])
+		if res.Steps[0].ErrorCode != managed.ErrCodeVerifyMissingDirectRules {
+			t.Fatalf("R3: expected step ErrorCode=%q, got %q (step=%+v)", managed.ErrCodeVerifyMissingDirectRules, res.Steps[0].ErrorCode, res.Steps[0])
+		}
+		if res.ManualActions[0].Code != managed.ErrCodeManualRollbackExternalEdit {
+			t.Fatalf("R3: expected ManualAction Code=%q, got %+v", managed.ErrCodeManualRollbackExternalEdit, res.ManualActions[0])
+		}
+		if res.ManualActions[0].Params["snapshot_id"] == "" {
+			t.Fatalf("R3: expected snapshot_id param in ManualAction, got %+v", res.ManualActions[0])
 		}
 		cur, _ := os.ReadFile(env.configPath)
 		if !bytes.Equal(cur, tampered) {
@@ -580,8 +586,11 @@ func TestVerifyFailureTriggersRollbackAndExternalEditProducesManualAction(t *tes
 		if err != nil || !res.Success {
 			t.Fatalf("selector restore failure must not fail apply, got err=%v res=%+v", err, res)
 		}
-		if len(res.Steps[0].Warnings) == 0 {
-			t.Fatalf("expected warning in StepResult when selector restore fails")
+		if len(res.Steps[0].WarningCodes) == 0 || res.Steps[0].WarningCodes[0].Code != managed.WarnSelectorRestoreFailed {
+			t.Fatalf("R3: expected structured WarningCodes[%q] when selector restore fails, got %+v", managed.WarnSelectorRestoreFailed, res.Steps[0].WarningCodes)
+		}
+		if len(res.Steps[0].Warnings) != 0 {
+			t.Fatalf("R3: expected no hardcoded raw Warnings strings, got %+v", res.Steps[0].Warnings)
 		}
 	})
 }

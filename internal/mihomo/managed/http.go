@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -106,11 +107,18 @@ func (s *Service) handleApplyPlan(e *core.RequestEvent) error {
 			} else if errors.Is(err, ErrVerifyFailed) {
 				status = http.StatusBadGateway
 			}
-			return e.JSON(status, map[string]any{
+			body := map[string]any{
 				"code":    status,
 				"message": err.Error(),
 				"result":  res,
-			})
+			}
+			if code, params, ok := reconcile.ExtractCodedError(err); ok {
+				body["error_code"] = code
+				if len(params) > 0 {
+					body["error_params"] = params
+				}
+			}
+			return e.JSON(status, body)
 		}
 		return s.writeError(e, err)
 	}

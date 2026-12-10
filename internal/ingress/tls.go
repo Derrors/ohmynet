@@ -49,7 +49,8 @@ func NewCertStore(nowFn func() time.Time) *CertStore {
 	return cs
 }
 
-// Reload 从数据库重新加载所有 deploy_ingress=true 且 status=valid 的证书并原子切换内存快照。
+// Reload 从数据库重新加载所有 deploy_ingress=true、叶子证书未过期且 status ∈ {valid, pending, renewing} 的证书并原子切换内存快照（R2 裁定）。
+// 叶子证书 SAN 映射已保证绝不会把旧证书下发给它未覆盖的新域名。
 func (cs *CertStore) Reload(ctx context.Context, app core.App, secrets SecretStore, logger *slog.Logger) error {
 	if app == nil || secrets == nil {
 		return nil
@@ -63,7 +64,10 @@ func (cs *CertStore) Reload(ctx context.Context, app core.App, secrets SecretSto
 	}
 	var recs []*core.Record
 	if err := app.RecordQuery(col).
-		Where(dbx.HashExp{"deploy_ingress": true, "status": "valid"}).
+		Where(dbx.HashExp{
+			"deploy_ingress": true,
+			"status":         []any{"valid", "pending", "renewing"},
+		}).
 		OrderBy("updated DESC", "id DESC").
 		All(&recs); err != nil {
 		return err

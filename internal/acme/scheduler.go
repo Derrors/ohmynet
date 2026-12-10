@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -71,7 +72,8 @@ func (s *Service) Start(ctx context.Context) {
 				return
 			case <-ticker.C:
 				cCtx, cCancel := context.WithTimeout(runCtx, 60*time.Second)
-				if cleaned := s.CleanupAllPendingTXT(cCtx); cleaned > 0 {
+				// R1：定时清理仅处理超出安全年龄且当前无签发锁占用的陈旧 TXT 记录，避免误删进行中的 DNS-01 挑战。
+				if cleaned := s.CleanupStalePendingTXT(cCtx); cleaned > 0 {
 					s.logger.Info("cleaned up stale pending ACME TXT records during periodic sweep", "count", cleaned)
 				}
 				cCancel()
@@ -180,9 +182,27 @@ func (s *Service) RenewDueCertificates(ctx context.Context) RenewSummary {
 			s.logger.Warn("scheduled ACME certificate renewal failed", "cert_id", certID, "error", execErr)
 			continue
 		}
+		// 建议 1：若在签发锁内重检发现证书已不再到期（所有步骤均为 StatusSkipped），单独计入 Skipped 而非 Succeeded。
+		if allStepsSkipped(rep) {
+			summary.Attempted--
+			summary.Skipped++
+			continue
+		}
 		summary.Succeeded++
 	}
 	return summary
+}
+
+func allStepsSkipped(rep *reconcile.Result) bool {
+	if rep == nil || len(rep.Steps) == 0 {
+		return false
+	}
+	for _, st := range rep.Steps {
+		if st.Status != reconcile.StatusSkipped {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) evaluateRenewalEligibility(rec *core.Record, now time.Time, today string) (due bool, expired bool) {

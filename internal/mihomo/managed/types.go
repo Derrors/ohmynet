@@ -65,6 +65,15 @@ const (
 	DriftCodeMissingInFile      = "mihomo.drift.missing_in_file"
 	DriftCodeModifiedExternally = "mihomo.drift.modified_externally"
 	DriftCodeOrphanInFile       = "mihomo.drift.orphan_in_file"
+
+	// R3：Apply 步骤告警码与失败/人工介入错误码（前端统一经 m3aWarnings.* 翻译）
+	WarnSelectorQueryFailed   = "mihomo.selector_query_failed"
+	WarnSelectorOptionMissing = "mihomo.selector_option_missing"
+	WarnSelectorRestoreFailed = "mihomo.selector_restore_failed"
+
+	ErrCodeVerifyMissingDirectRules   = "mihomo.verify_missing_direct_rules"
+	ErrCodeManualRollbackReadFailed   = "mihomo.manual_rollback_read_failed"
+	ErrCodeManualRollbackExternalEdit = "mihomo.manual_rollback_external_edit"
 )
 
 // WarningItem 表示带告警码与参数的结构化告警（供前端按 locale 翻译，M13）。

@@ -548,9 +548,9 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return nil, fmt.Errorf("init traffic service: %w", err)
 	}
 
-	// M3a M3：删除 mihomo 实例时经由 InstanceHooks 级联清理该实例的托管条目与加密快照（不破坏 mihomo 与 managed 的单向依赖）。
+	// M3a M3 / 建议 3：删除 mihomo 实例成功后再经由 InstanceHooks 级联清理该实例的托管条目与加密快照（不破坏单向依赖，且删实例失败不丢快照）。
 	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
-		OnBeforeDelete: mihomoManagedSvc.OnBeforeDeleteInstance,
+		OnAfterDelete: mihomoManagedSvc.OnAfterDeleteInstance,
 	})
 
 	// M3a M12：删除 DNS 服务商前通过注入接口询问 ACME 模块是否仍有证书或待清理 TXT 引用（遵守 design §9 模块边界）。

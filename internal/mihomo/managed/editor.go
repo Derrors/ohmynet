@@ -502,11 +502,11 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 		outBytes = outBody
 	}
 
-	// B1 要求 4（写回前双重不变量校验）：
-	// 1. 输入与输出各自去掉托管行（含 managed-section 段头）后剩余字节完全相等；
+	// B1 要求 4（写回前双重不变量校验，R5 移除 eofSepOK 特例）：
+	// 1. 输入与输出的尾换行状态及各自去掉托管行（含 managed-section 段头）后剩余字节必须完全相等；
 	// 2. 三个目标列表中非托管条目的值与顺序完全一致；
 	// 3. 输出可被 yaml.v3 正常解析。
-	if err := verifyEditInvariants(raw, outBytes, root, lines, defaultEOL); err != nil {
+	if err := verifyEditInvariants(raw, outBytes, root, lines); err != nil {
 		return nil, err
 	}
 
@@ -529,8 +529,10 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 	}, nil
 }
 
-// verifyEditInvariants 强制验证 B1 要求的两项写回不变量。
-func verifyEditInvariants(origRaw, outRaw []byte, origRoot *yaml.Node, origLines []rawLine, defaultEOL string) error {
+// verifyEditInvariants 强制验证 B1/R5 要求的两项写回不变量（无任何特例）：
+// 1. UTF-8 BOM 与尾换行状态不变，且输入与输出各自去掉托管行（含 managed-section 段头）后剩余字节完全相等；
+// 2. 三个目标列表中非托管条目的值与顺序完全一致。
+func verifyEditInvariants(origRaw, outRaw []byte, origRoot *yaml.Node, origLines []rawLine) error {
 	if bytes.HasPrefix(origRaw, utf8BOM) != bytes.HasPrefix(outRaw, utf8BOM) {
 		return fmt.Errorf("%w: UTF-8 BOM presence changed", ErrEditInvariantViolation)
 	}
@@ -541,19 +543,18 @@ func verifyEditInvariants(origRaw, outRaw []byte, origRoot *yaml.Node, origLines
 	}
 	afterRoot := afterDoc.Content[0]
 
-	// 不变量 1：各自去掉带标记的托管行（含 managed-section 段头）后，剩余字节必须完全相等。
-	origBody := bytes.TrimPrefix(origRaw, utf8BOM)
+	origHasTrailingEOL := len(origLines) > 0 && origLines[len(origLines)-1].eol != ""
+	outHasTrailingEOL := len(afterLines) > 0 && afterLines[len(afterLines)-1].eol != ""
+	if origHasTrailingEOL != outHasTrailingEOL {
+		return fmt.Errorf("%w: trailing newline presence changed (before=%v after=%v)",
+			ErrEditInvariantViolation, origHasTrailingEOL, outHasTrailingEOL)
+	}
+
+	// 不变量 1：各自去掉带标记的托管行（含 managed-section 段头）后，剩余字节必须完全相等（R5：移除 eofSepOK 特例）。
 	origStripped := stripManagedLinesFromBody(origLines)
 	outStripped := stripManagedLinesFromBody(afterLines)
 	if !bytes.Equal(origStripped, outStripped) {
-		// 唯一合法特例：原文件最后一行原本无换行符，但编辑在文件末尾追加了托管行，从而在原末行后补齐了 1 个换行分隔符。
-		eofSepOK := !bytes.HasSuffix(origBody, []byte("\n")) &&
-			len(afterLines) > 0 &&
-			isRawLineManaged(afterLines[len(afterLines)-1].text) &&
-			bytes.Equal(append(append([]byte(nil), origStripped...), defaultEOL...), outStripped)
-		if !eofSepOK {
-			return fmt.Errorf("%w: non-managed bytes changed between input and output", ErrEditInvariantViolation)
-		}
+		return fmt.Errorf("%w: non-managed bytes changed between input and output", ErrEditInvariantViolation)
 	}
 
 	// 不变量 2：三个目标列表中非托管条目的值与顺序必须完全一致。
@@ -597,11 +598,20 @@ func extractUnmanagedSequenceSnapshot(root *yaml.Node, lines []rawLine, section 
 }
 
 func stripManagedLinesFromBody(lines []rawLine) []byte {
-	var buf bytes.Buffer
+	hasTrailingEOL := len(lines) > 0 && lines[len(lines)-1].eol != ""
+	kept := make([]rawLine, 0, len(lines))
 	for _, ln := range lines {
 		if isRawLineManaged(ln.text) {
 			continue
 		}
+		kept = append(kept, ln)
+	}
+	if !hasTrailingEOL && len(kept) > 0 {
+		// R5：若原文件本身不带末尾换行，且末尾的托管行已剥离，恢复剩余末行的无换行状态。
+		kept[len(kept)-1].eol = ""
+	}
+	var buf bytes.Buffer
+	for _, ln := range kept {
 		buf.WriteString(ln.text)
 		buf.WriteString(ln.eol)
 	}
@@ -625,7 +635,7 @@ func validateLineBreaks(body []byte) error {
 			continue
 		}
 		r, size := utf8.DecodeRune(body[i:])
-		if r == '\u0085' || r == ' ' || r == ' ' {
+		if r == 0x0085 || r == 0x2028 || r == 0x2029 {
 			return fmt.Errorf("%w: config contains non-standard Unicode line-break character U+%04X; remove or escape it before managing", ErrUnsupportedYAML, r)
 		}
 		i += size
@@ -688,27 +698,41 @@ func splitRawLines(s string) ([]rawLine, string) {
 }
 
 func renderEditedLines(lines []rawLine, deleteSet map[int]bool, insertAfter map[int][]rawLine, appendAtEOF []rawLine, defaultEOL string) []byte {
-	var buf bytes.Buffer
+	origHasTrailingEOL := len(lines) > 0 && lines[len(lines)-1].eol != ""
+
+	outLines := make([]rawLine, 0, len(lines)+len(appendAtEOF))
 	for i, ln := range lines {
-		ins := insertAfter[i]
-		isLast := i == len(lines)-1
 		if !deleteSet[i] {
-			buf.WriteString(ln.text)
-			if ln.eol != "" {
-				buf.WriteString(ln.eol)
-			} else if len(ins) > 0 || (isLast && len(appendAtEOF) > 0) {
-				// 原始最后一行无末尾换行但需要在其后追加新行时，补齐换行分隔
-				buf.WriteString(defaultEOL)
-			}
+			outLines = append(outLines, ln)
 		}
-		for _, added := range ins {
-			buf.WriteString(added.text)
-			buf.WriteString(added.eol)
+		if ins := insertAfter[i]; len(ins) > 0 {
+			outLines = append(outLines, ins...)
 		}
 	}
-	for _, added := range appendAtEOF {
-		buf.WriteString(added.text)
-		buf.WriteString(added.eol)
+	if len(appendAtEOF) > 0 {
+		outLines = append(outLines, appendAtEOF...)
+	}
+
+	// R5：中间行缺失换行时补齐 defaultEOL；最后一行严格保持与原文件一致的尾换行状态
+	// （原文件末尾无换行时，追加到末尾的最后一条托管行不带换行；删掉末尾托管行后剩余末行也同步去掉换行）。
+	for i := 0; i < len(outLines); i++ {
+		if i < len(outLines)-1 {
+			if outLines[i].eol == "" {
+				outLines[i].eol = defaultEOL
+			}
+		} else {
+			if !origHasTrailingEOL {
+				outLines[i].eol = ""
+			} else if outLines[i].eol == "" {
+				outLines[i].eol = defaultEOL
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	for _, ln := range outLines {
+		buf.WriteString(ln.text)
+		buf.WriteString(ln.eol)
 	}
 	return buf.Bytes()
 }

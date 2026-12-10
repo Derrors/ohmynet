@@ -135,9 +135,21 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 		rec := &stepRecorder{}
 		stepCtx := withStepRecorder(ctx, rec)
 		if err := resolvedMods[i].ApplyChange(stepCtx, c); err != nil {
+			if errors.Is(err, ErrStepSkipped) {
+				res.Steps[i].Status = StatusSkipped
+				res.Steps[i].Warnings = rec.warnings
+				res.Steps[i].WarningCodes = rec.warningCodes
+				res.Steps[i].Detail = rec.detail
+				continue
+			}
 			res.Steps[i].Status = StatusFailed
 			res.Steps[i].Error = err.Error()
+			if code, params, ok := ExtractCodedError(err); ok {
+				res.Steps[i].ErrorCode = code
+				res.Steps[i].ErrorParams = params
+			}
 			res.Steps[i].Warnings = rec.warnings
+			res.Steps[i].WarningCodes = rec.warningCodes
 			res.Steps[i].Detail = rec.detail
 			failedIdx = i
 			execErr = fmt.Errorf("apply step %d (%s/%s): %w", i, c.Module, c.Target, err)
@@ -146,6 +158,7 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 
 		res.Steps[i].Status = StatusApplied
 		res.Steps[i].Warnings = rec.warnings
+		res.Steps[i].WarningCodes = rec.warningCodes
 		res.Steps[i].Detail = rec.detail
 		appliedIndices = append(appliedIndices, i)
 	}
@@ -169,14 +182,20 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 			res.ManualActions = append(res.ManualActions, ManualAction{
 				Change: c,
 				Reason: "step failed during apply and is not reversible; partial changes may remain and require manual intervention",
+				Code:   "reconcile.manual_irreversible_failed",
 			})
 		} else if err := resolvedMods[failedIdx].RevertChange(rollbackCtx, c); err != nil {
 			res.Steps[failedIdx].Status = StatusRevertFailed
 			res.Steps[failedIdx].RollbackError = err.Error()
-			res.ManualActions = append(res.ManualActions, ManualAction{
+			ma := ManualAction{
 				Change: c,
 				Reason: fmt.Sprintf("rollback of failed step failed: %v", err),
-			})
+			}
+			if code, params, ok := ExtractCodedError(err); ok {
+				ma.Code = code
+				ma.Params = params
+			}
+			res.ManualActions = append(res.ManualActions, ma)
 			rollbackErrs = append(rollbackErrs, fmt.Errorf("revert failed step %d (%s/%s): %w", failedIdx, c.Module, c.Target, err))
 		} else {
 			res.Steps[failedIdx].Status = StatusReverted
@@ -192,6 +211,7 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 			res.ManualActions = append(res.ManualActions, ManualAction{
 				Change: c,
 				Reason: "step is not reversible; manual intervention required",
+				Code:   "reconcile.manual_irreversible",
 			})
 			continue
 		}
@@ -199,10 +219,15 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 		if err := resolvedMods[idx].RevertChange(rollbackCtx, c); err != nil {
 			res.Steps[idx].Status = StatusRevertFailed
 			res.Steps[idx].RollbackError = err.Error()
-			res.ManualActions = append(res.ManualActions, ManualAction{
+			ma := ManualAction{
 				Change: c,
 				Reason: fmt.Sprintf("rollback failed: %v", err),
-			})
+			}
+			if code, params, ok := ExtractCodedError(err); ok {
+				ma.Code = code
+				ma.Params = params
+			}
+			res.ManualActions = append(res.ManualActions, ma)
 			rollbackErrs = append(rollbackErrs, fmt.Errorf("revert step %d (%s/%s): %w", idx, c.Module, c.Target, err))
 			continue
 		}
@@ -280,11 +305,17 @@ func (e *Executor) writeAudit(ctx context.Context, actor string, p *Plan, res *R
 		if st.Error != "" {
 			entry["error"] = st.Error
 		}
+		if st.ErrorCode != "" {
+			entry["error_code"] = st.ErrorCode
+		}
 		if st.RollbackError != "" {
 			entry["rollback_error"] = st.RollbackError
 		}
 		if len(st.Warnings) > 0 {
 			entry["warnings"] = st.Warnings
+		}
+		if len(st.WarningCodes) > 0 {
+			entry["warning_codes"] = st.WarningCodes
 		}
 		if len(st.Detail) > 0 {
 			entry["detail"] = st.Detail

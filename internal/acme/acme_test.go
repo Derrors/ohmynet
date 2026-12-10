@@ -104,6 +104,12 @@ func (e *acmeTestEnv) advance(d time.Duration) {
 	e.now = e.now.Add(d)
 }
 
+func (e *acmeTestEnv) setNow(ts time.Time) {
+	e.clockMu.Lock()
+	defer e.clockMu.Unlock()
+	e.now = ts
+}
+
 func (e *acmeTestEnv) createFakeDNSProvider(t *testing.T, name string) string {
 	t.Helper()
 	col, err := e.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
@@ -320,8 +326,8 @@ func TestPendingTXTCleanupOnFailureAndStartup(t *testing.T) {
 	})
 
 	// 执行失败签发 -> 失败路径必须清理 fail-txt-1 与 fail-txt-2，并保留 keep-other-txt-value
-	if _, err := svc.ApplyIssue(ctx, "admin", "127.0.0.1", cert.ID, ""); err == nil {
-		t.Fatalf("expected ApplyIssue to fail")
+	if _, err := svc.RenewNow(ctx, "admin", "127.0.0.1", cert.ID); err == nil {
+		t.Fatalf("expected RenewNow to fail")
 	}
 
 	snap := env.fakeStore.Snapshot(dnsProvID)
@@ -867,25 +873,36 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 		t.Fatalf("omitting export_dir in UpdateCertificate should preserve %q, got %q", updatedDir, partialUpd.ExportDir)
 	}
 
-	// M6: 修改 domains / key_type 后状态必须重置为 pending
-	reloadsBefore := reloads.Load()
+	// R2/M6: 修改 domains 后状态重置为 pending 且返回 EffectiveOnNextIssue=true；旧证仍保留给 ingress 按 Leaf SAN 服务旧域名
 	reUpd, err := svc.UpdateCertificate(ctx, "admin", "127.0.0.1", cert.ID, acme.CertificateInput{
 		Domains: []string{"b.example.com"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reUpd.Status != acme.StatusPending {
-		t.Fatalf("expected status=pending after changing domains, got %q", reUpd.Status)
-	}
-	if reloads.Load() <= reloadsBefore {
-		t.Fatalf("expected OnCertUpdated called when valid cert became pending")
+	if reUpd.Status != acme.StatusPending || !reUpd.EffectiveOnNextIssue {
+		t.Fatalf("expected status=pending and effective_on_next_issue=true after changing domains, got status=%q eff=%v", reUpd.Status, reUpd.EffectiveOnNextIssue)
 	}
 
 	// M11: RenewNow 可以不经预览直接执行签发
 	blockIssue.Store(false)
 	if rep, err := svc.RenewNow(ctx, "admin", "127.0.0.1", cert.ID); err != nil || rep == nil || !rep.Success {
 		t.Fatalf("expected RenewNow to succeed without plan_id, got rep=%+v err=%v", rep, err)
+	}
+
+	// R2 裁定：只改 key_type 时保持 valid 状态、不卸载证书，并返回 EffectiveOnNextIssue=true
+	reloadsBeforeKey := reloads.Load()
+	ktUpd, err := svc.UpdateCertificate(ctx, "admin", "127.0.0.1", cert.ID, acme.CertificateInput{
+		KeyType: acme.KeyTypeEC384,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ktUpd.Status != acme.StatusValid || !ktUpd.EffectiveOnNextIssue {
+		t.Fatalf("R2: expected status=valid and effective_on_next_issue=true when only changing key_type, got status=%q eff=%v", ktUpd.Status, ktUpd.EffectiveOnNextIssue)
+	}
+	if reloads.Load() != reloadsBeforeKey {
+		t.Fatalf("R2: changing only key_type must not trigger ingress unload/reload")
 	}
 
 	// M12: 通过 ddns.Service 删除被证书或 pending TXT 引用的 DNS 服务商必须被拒绝
@@ -938,5 +955,426 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 	_ = env.app.Delete(ptRec)
 	if err := ddnsSvc.DeleteProvider(ctx, "admin", "127.0.0.1", dnsProvID); err != nil {
 		t.Fatalf("expected DeleteProvider to succeed once no references remain, got %v", err)
+	}
+}
+
+// TestPeriodicCleanupSkipsActiveIssueLockAndFreshTXT 验证 R1：
+// 1. 正在签发中的证书（签发锁被占用）即使 TXT 已超过 propagationTimeout+5m 也不得被定时清理误删；
+// 2. 创建时间未超过 propagationTimeout+5m 的新鲜记录即使无锁也不得被定时清理删除；
+// 3. 签发结束释放锁且超龄后，定时清理能顺利清除并从远端移除。
+func TestPeriodicCleanupSkipsActiveIssueLockAndFreshTXT(t *testing.T) {
+	env := newACMETestEnv(t, nil)
+	dnsProvID := env.createFakeDNSProvider(t, "fake-r1")
+
+	inIssue := make(chan struct{})
+	releaseIssue := make(chan struct{})
+
+	svc, err := acme.NewService(acme.ServiceConfig{
+		App:                env.app,
+		NetMgr:             env.netMgr,
+		Secrets:            env.secrets,
+		Audit:              env.auditSvc,
+		Reconciler:         env.reconciler,
+		Registry:           env.registry,
+		PropagationTimeout: 2 * time.Minute,
+		Now:                env.nowFn,
+		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
+			return "https://acme.example.test/acct/r1", nil
+		},
+		IssueFunc: func(_ context.Context, req acme.IssueRequest) (*acme.IssueResult, error) {
+			close(inIssue)
+			<-releaseIssue
+			certPEM, keyPEM := generateTestCertPair(t, req.Domains, env.nowFn(), env.nowFn().Add(90*24*time.Hour))
+			return &acme.IssueResult{CertPEM: certPEM, KeyPEM: keyPEM}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	acc, err := svc.CreateAccount(ctx, "admin", "127.0.0.1", acme.AccountInput{
+		CA:           acme.CACustom,
+		DirectoryURL: "https://127.0.0.1:14000/dir",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := svc.CreateCertificate(ctx, "admin", "127.0.0.1", acme.CertificateInput{
+		Domains:       []string{"lock.example.com"},
+		AccountID:     acc.ID,
+		DNSProviderID: dnsProvID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 插入一条与该证书关联的待清理 TXT（同步写入 fake DNS）
+	const challengeFQDN = "_acme-challenge.lock.example.com"
+	const challengeVal = "active-challenge-token"
+	env.fakeStore.Seed(dnsProvID, provider.Record{
+		Zone:  "example.com",
+		Name:  challengeFQDN,
+		Type:  "TXT",
+		Value: challengeVal,
+		TTL:   60,
+	})
+
+	pendingCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptRec := core.NewRecord(pendingCol)
+	ptRec.Set("provider", dnsProvID)
+	ptRec.Set("zone", "example.com")
+	ptRec.Set("fqdn", challengeFQDN)
+	ptRec.Set("value", challengeVal)
+	ptRec.Set("cert_id", cert.ID)
+	if err := env.app.Save(ptRec); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 新鲜记录（年龄 < propagationTimeout + 5m = 7m），即便无锁也不清理
+	env.setNow(time.Now().UTC().Add(3 * time.Minute))
+	if cleaned := svc.CleanupStalePendingTXT(ctx); cleaned != 0 {
+		t.Fatalf("R1: expected 0 cleaned for fresh TXT record, got %d", cleaned)
+	}
+	if len(env.fakeStore.Snapshot(dnsProvID)) != 1 {
+		t.Fatalf("R1: fresh TXT record should still exist in fake DNS")
+	}
+
+	// 2. 启动签发占用 cert.ID 的签发锁，并将时钟拨快 20 分钟（远超 7m），定时清理必须因 TryLock 失败而跳过
+	errCh := make(chan error, 1)
+	go func() {
+		_, rErr := svc.RenewNow(ctx, "admin", "127.0.0.1", cert.ID)
+		errCh <- rErr
+	}()
+	<-inIssue
+
+	env.setNow(time.Now().UTC().Add(20 * time.Minute))
+	if cleaned := svc.CleanupStalePendingTXT(ctx); cleaned != 0 {
+		t.Fatalf("R1: expected 0 cleaned while issue lock is held, got %d", cleaned)
+	}
+	if len(env.fakeStore.Snapshot(dnsProvID)) != 1 {
+		t.Fatalf("R1: active challenge TXT must NOT be deleted while issuance is running")
+	}
+
+	// 释放签发锁等待完成
+	close(releaseIssue)
+	if rErr := <-errCh; rErr != nil {
+		t.Fatalf("RenewNow failed: %v", rErr)
+	}
+
+	// 3. 签发完成后再插入一条超龄陈旧孤儿 TXT（无签发锁占用），定时清理应成功清除
+	env.fakeStore.Seed(dnsProvID, provider.Record{
+		Zone:  "example.com",
+		Name:  challengeFQDN,
+		Type:  "TXT",
+		Value: "stale-leftover-token",
+		TTL:   60,
+	})
+	ptStale := core.NewRecord(pendingCol)
+	ptStale.Set("provider", dnsProvID)
+	ptStale.Set("zone", "example.com")
+	ptStale.Set("fqdn", challengeFQDN)
+	ptStale.Set("value", "stale-leftover-token")
+	ptStale.Set("cert_id", cert.ID)
+	if err := env.app.Save(ptStale); err != nil {
+		t.Fatal(err)
+	}
+	env.setNow(time.Now().UTC().Add(30 * time.Minute))
+	if cleaned := svc.CleanupStalePendingTXT(ctx); cleaned != 1 {
+		t.Fatalf("R1: expected 1 cleaned for stale unlocked TXT, got %d", cleaned)
+	}
+	if len(env.fakeStore.Snapshot(dnsProvID)) != 0 {
+		t.Fatalf("R1: stale TXT should have been removed from fake DNS, got %+v", env.fakeStore.Snapshot(dnsProvID))
+	}
+}
+
+// TestR2DomainChangeFailureKeyTypeRetentionAndConcurrentKeyChange 验证 R2 裁定全部场景：
+// 1. 改 domains 后签发失败，状态不得回到 valid（保留 pending；从未成功签发过为 failed）；
+// 2. 只改 key_type 后保持 valid，签发失败也保持 valid；
+// 3. 签发期间并发修改 key_type，签发结束后状态必须为 pending（不得为 valid）。
+func TestR2DomainChangeFailureKeyTypeRetentionAndConcurrentKeyChange(t *testing.T) {
+	env := newACMETestEnv(t, nil)
+	dnsProvID := env.createFakeDNSProvider(t, "fake-r2")
+
+	var failNext atomic.Bool
+	var blockOnce atomic.Bool
+	inIssue := make(chan struct{})
+	releaseIssue := make(chan struct{})
+
+	svc, err := acme.NewService(acme.ServiceConfig{
+		App:        env.app,
+		NetMgr:     env.netMgr,
+		Secrets:    env.secrets,
+		Audit:      env.auditSvc,
+		Reconciler: env.reconciler,
+		Registry:   env.registry,
+		Now:        env.nowFn,
+		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
+			return "https://acme.example.test/acct/r2", nil
+		},
+		IssueFunc: func(_ context.Context, req acme.IssueRequest) (*acme.IssueResult, error) {
+			if blockOnce.CompareAndSwap(true, false) {
+				close(inIssue)
+				<-releaseIssue
+			}
+			if failNext.Load() {
+				return nil, errors.New("simulated CA failure")
+			}
+			certPEM, keyPEM := generateTestCertPair(t, req.Domains, env.nowFn(), env.nowFn().Add(90*24*time.Hour))
+			return &acme.IssueResult{CertPEM: certPEM, KeyPEM: keyPEM}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	acc, err := svc.CreateAccount(ctx, "admin", "127.0.0.1", acme.AccountInput{
+		CA:           acme.CACustom,
+		DirectoryURL: "https://127.0.0.1:14000/dir",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 先签发覆盖 a.example.com 的有效证书
+	cert, err := svc.CreateCertificate(ctx, "admin", "127.0.0.1", acme.CertificateInput{
+		Domains:       []string{"a.example.com"},
+		AccountID:     acc.ID,
+		DNSProviderID: dnsProvID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RenewNow(ctx, "admin", "127.0.0.1", cert.ID); err != nil {
+		t.Fatalf("initial issue failed: %v", err)
+	}
+
+	// 场景 1：改 domains 为 b.example.com -> status=pending -> 签发失败 -> 状态必须保持 pending，绝不得回到 valid
+	upd, err := svc.UpdateCertificate(ctx, "admin", "127.0.0.1", cert.ID, acme.CertificateInput{
+		Domains: []string{"b.example.com"},
+	})
+	if err != nil || upd.Status != acme.StatusPending || !upd.EffectiveOnNextIssue {
+		t.Fatalf("expected pending + effective_on_next_issue after domain edit, got %+v err=%v", upd, err)
+	}
+	failNext.Store(true)
+	_, _ = svc.RenewNow(ctx, "admin", "127.0.0.1", cert.ID)
+	afterFail, err := svc.GetCertificate(ctx, cert.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterFail.Status == acme.StatusValid || afterFail.Status != acme.StatusPending {
+		t.Fatalf("R2: after domain change + failed issuance, status must stay pending (never valid), got %q", afterFail.Status)
+	}
+
+	// 从未成功签发过的草稿证书改 domains 后签发失败 -> status=failed
+	freshDraft, err := svc.CreateCertificate(ctx, "admin", "127.0.0.1", acme.CertificateInput{
+		Domains:       []string{"never1.example.com"},
+		AccountID:     acc.ID,
+		DNSProviderID: dnsProvID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = svc.UpdateCertificate(ctx, "admin", "127.0.0.1", freshDraft.ID, acme.CertificateInput{
+		Domains: []string{"never2.example.com"},
+	})
+	_, _ = svc.RenewNow(ctx, "admin", "127.0.0.1", freshDraft.ID)
+	draftAfterFail, _ := svc.GetCertificate(ctx, freshDraft.ID)
+	if draftAfterFail.Status != acme.StatusFailed {
+		t.Fatalf("R2: never-issued cert after failed issuance should be failed, got %q", draftAfterFail.Status)
+	}
+
+	// 先成功签发 b.example.com 使其变为 valid
+	failNext.Store(false)
+	if _, err := svc.RenewNow(ctx, "admin", "127.0.0.1", cert.ID); err != nil {
+		t.Fatalf("issue b.example.com failed: %v", err)
+	}
+
+	// 场景 2：只改 key_type -> 保持 valid，即便重新签发失败也保持 valid（旧证仍覆盖 b.example.com）
+	ktUpd, err := svc.UpdateCertificate(ctx, "admin", "127.0.0.1", cert.ID, acme.CertificateInput{
+		KeyType: acme.KeyTypeEC384,
+	})
+	if err != nil || ktUpd.Status != acme.StatusValid || !ktUpd.EffectiveOnNextIssue {
+		t.Fatalf("R2: key_type-only edit should keep status=valid and set effective_on_next_issue, got %+v err=%v", ktUpd, err)
+	}
+	failNext.Store(true)
+	_, _ = svc.RenewNow(ctx, "admin", "127.0.0.1", cert.ID)
+	afterKTFail, _ := svc.GetCertificate(ctx, cert.ID)
+	if afterKTFail.Status != acme.StatusValid {
+		t.Fatalf("R2: key_type-only edit + failed reissue must preserve status=valid, got %q", afterKTFail.Status)
+	}
+
+	// 场景 3：签发期间并发修改 key_type -> Phase 3 写回时检测到配置变更，状态保持 pending（不得写成 valid）
+	// 前述 4 次签发已触及当日 4 次上限，推进时钟跨过 UTC 次日以重置每日计数。
+	env.advance(25 * time.Hour)
+	failNext.Store(false)
+	blockOnce.Store(true)
+	doneCh := make(chan error, 1)
+	go func() {
+		_, rErr := svc.RenewNow(ctx, "admin", "127.0.0.1", cert.ID)
+		doneCh <- rErr
+	}()
+	select {
+	case <-inIssue:
+	case rErr := <-doneCh:
+		t.Fatalf("RenewNow exited before entering IssueFunc: %v", rErr)
+	}
+	if _, err := svc.UpdateCertificate(ctx, "admin", "127.0.0.1", cert.ID, acme.CertificateInput{
+		KeyType: acme.KeyTypeRSA2048,
+	}); err != nil {
+		t.Fatalf("concurrent key_type edit during issue failed: %v", err)
+	}
+	close(releaseIssue)
+	if rErr := <-doneCh; rErr != nil {
+		t.Fatalf("RenewNow with concurrent key_type edit failed: %v", rErr)
+	}
+	afterConcurrentKT, err := svc.GetCertificate(ctx, cert.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterConcurrentKT.Status == acme.StatusValid || afterConcurrentKT.Status != acme.StatusPending {
+		t.Fatalf("R2: changing key_type during issuance must leave status=pending (not valid), got %q", afterConcurrentKT.Status)
+	}
+}
+
+// TestM9DeleteDuringIssueAndSchedulerSkipAlreadyRenewed 验证建议 1 与建议 7（M9 另外两个并发场景）：
+//  1. 签发期间删除证书，结束后不产生孤儿 tls_key 且不复活已删除记录；
+//  2. 调度器在进入签发锁前证书已被并发续签为 90 天有效期，调度器重检后返回 StatusSkipped，
+//     不重复签发，summary.Skipped 计数且 summary.Succeeded == 0。
+func TestM9DeleteDuringIssueAndSchedulerSkipAlreadyRenewed(t *testing.T) {
+	env := newACMETestEnv(t, nil)
+	dnsProvID := env.createFakeDNSProvider(t, "fake-m9-extra")
+
+	var blockIssue atomic.Bool
+	var issueCalls atomic.Int32
+	inIssue := make(chan struct{})
+	releaseIssue := make(chan struct{})
+
+	svc, err := acme.NewService(acme.ServiceConfig{
+		App:        env.app,
+		NetMgr:     env.netMgr,
+		Secrets:    env.secrets,
+		Audit:      env.auditSvc,
+		Reconciler: env.reconciler,
+		Registry:   env.registry,
+		Now:        env.nowFn,
+		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
+			return "https://acme.example.test/acct/m9extra", nil
+		},
+		IssueFunc: func(_ context.Context, req acme.IssueRequest) (*acme.IssueResult, error) {
+			issueCalls.Add(1)
+			if blockIssue.CompareAndSwap(true, false) {
+				close(inIssue)
+				<-releaseIssue
+			}
+			certPEM, keyPEM := generateTestCertPair(t, req.Domains, env.nowFn(), env.nowFn().Add(90*24*time.Hour))
+			return &acme.IssueResult{CertPEM: certPEM, KeyPEM: keyPEM}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	acc, err := svc.CreateAccount(ctx, "admin", "127.0.0.1", acme.AccountInput{
+		CA:           acme.CACustom,
+		DirectoryURL: "https://127.0.0.1:14000/dir",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 场景 1：签发期间删除证书 -> 不产生孤儿 tls_key，记录不复活
+	certDel, err := svc.CreateCertificate(ctx, "admin", "127.0.0.1", acme.CertificateInput{
+		Domains:       []string{"del-mid-issue.example.com"},
+		AccountID:     acc.ID,
+		DNSProviderID: dnsProvID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockIssue.Store(true)
+	delIssueErr := make(chan error, 1)
+	go func() {
+		_, rErr := svc.RenewNow(ctx, "admin", "127.0.0.1", certDel.ID)
+		delIssueErr <- rErr
+	}()
+	<-inIssue
+	if _, err := svc.DeleteCertificate(ctx, "admin", "127.0.0.1", certDel.ID); err != nil {
+		t.Fatalf("DeleteCertificate during issue failed: %v", err)
+	}
+	close(releaseIssue)
+	if err := <-delIssueErr; !errors.Is(err, acme.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound when cert deleted mid-issue, got %v", err)
+	}
+	if _, err := svc.GetCertificate(ctx, certDel.ID); !errors.Is(err, acme.ErrNotFound) {
+		t.Fatalf("deleted cert must not be resurrected, got err=%v", err)
+	}
+	secs, err := env.secrets.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range secs {
+		if s.Kind == secret.KindTLSKey {
+			t.Fatalf("orphan tls_key secret left after mid-issue deletion: %+v", s)
+		}
+	}
+
+	// 场景 2：两张证书（cert1 正在签发阻塞，cert2 已到期但会在调度器轮到它之前被并发续签）
+	// 调度器遍历 [cert1, cert2] 时，cert1 的签发期间外部把 cert2 续签为 90 天有效；
+	// 调度器轮到 cert2 并重检，发现不再到期 -> 跳过不重复签发；
+	// 另外再直接测同一张到期证书：手动签发占用签发锁的同时，调度器排在锁后，拿到锁后重检返回 StatusSkipped（建议 1）。
+	certRace, err := svc.CreateCertificate(ctx, "admin", "127.0.0.1", acme.CertificateInput{
+		Domains:       []string{"race-renew.example.com"},
+		AccountID:     acc.ID,
+		DNSProviderID: dnsProvID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 先签发一张只剩 5 天过期的证书
+	if _, err := svc.RenewNow(ctx, "admin", "127.0.0.1", certRace.ID); err != nil {
+		t.Fatal(err)
+	}
+	// 将时钟推进 85 天，使证书只剩 5 天到期（触发调度器续签）
+	env.setNow(env.nowFn().Add(85 * 24 * time.Hour))
+
+	issueCalls.Store(0)
+	inIssue = make(chan struct{})
+	releaseIssue = make(chan struct{})
+	blockIssue.Store(true)
+
+	// 手动续签先拿到签发锁（并阻塞在 CA 请求中，此时 DB 里 not_after 仍是 5 天后）
+	manualDone := make(chan error, 1)
+	go func() {
+		_, rErr := svc.RenewNow(ctx, "admin", "127.0.0.1", certRace.ID)
+		manualDone <- rErr
+	}()
+	<-inIssue
+
+	// 调度器启动巡检：在 Phase 0 读到 certRace 仍剩 5 天到期，于是进入 ApplyChange 等待签发锁
+	schedDone := make(chan acme.RenewSummary, 1)
+	go func() {
+		schedDone <- svc.RenewDueCertificates(ctx)
+	}()
+	// 稍等让调度器进入 ApplyChange 的 issueLock 等待队列
+	time.Sleep(80 * time.Millisecond)
+
+	// 放行手动续签完成（将 not_after 刷新为新的 +90 天），随后调度器拿到签发锁并重检
+	close(releaseIssue)
+	if err := <-manualDone; err != nil {
+		t.Fatalf("manual RenewNow failed: %v", err)
+	}
+	summary := <-schedDone
+
+	if issueCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 CA issue call (scheduler must skip after recheck), got %d", issueCalls.Load())
+	}
+	if summary.Succeeded != 0 || summary.Skipped < 1 || summary.Failed != 0 {
+		t.Fatalf("S2-1: expected scheduler skip counted in Skipped (Succeeded=0, Failed=0), got %+v", summary)
 	}
 }

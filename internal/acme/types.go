@@ -58,9 +58,11 @@ const (
 	// EnvCertExportRoot 指定允许导出证书文件的根目录；未设置时禁用文件导出。
 	EnvCertExportRoot = "OHMYNET_CERT_EXPORT_ROOT"
 
-	// 结构化告警码（M13：由前端按当前语言环境翻译）。
+	// 结构化告警码（M13 / R3：由前端按当前语言环境翻译）。
 	WarnLEProductionRateLimit = "acme.le_production_rate_limit"
 	WarnExportRootNotSet      = "acme.export_root_not_set"
+	WarnIngressReloadFailed   = "acme.ingress_reload_failed"
+	WarnExportFailed          = "acme.export_failed"
 )
 
 // WarningItem 表示 ACME 签发预览中的结构化告警（告警码 + 参数，M13）。
@@ -127,30 +129,31 @@ type AccountInput struct {
 
 // CertificateDTO 为 API 返回的证书视图（cert_pem 为公开链，绝不含私钥明文）。
 type CertificateDTO struct {
-	ID                string   `json:"id"`
-	Domains           []string `json:"domains"`
-	AccountID         string   `json:"account"`
-	AccountCA         string   `json:"account_ca,omitempty"`
-	DNSProviderID     string   `json:"dns_provider"`
-	DNSProviderName   string   `json:"dns_provider_name,omitempty"`
-	DNSProviderType   string   `json:"dns_provider_type,omitempty"`
-	KeyType           string   `json:"key_type"`
-	Status            string   `json:"status"`
-	CertPEM           string   `json:"cert_pem,omitempty"`
-	KeyID             string   `json:"key,omitempty"`
-	NotBefore         string   `json:"not_before,omitempty"`
-	NotAfter          string   `json:"not_after,omitempty"`
-	LastError         string   `json:"last_error,omitempty"`
-	FailCount         int      `json:"fail_count"`
-	NextAttemptAt     string   `json:"next_attempt_at,omitempty"`
-	DailyAttempts     int      `json:"daily_attempts"`
-	DailyAttemptsDate string   `json:"daily_attempts_date,omitempty"`
-	DeployIngress     bool     `json:"deploy_ingress"`
-	ExportDir         string   `json:"export_dir,omitempty"`
-	OwnedBy           string   `json:"owned_by,omitempty"`
-	IngressRoutes     []string `json:"ingress_routes,omitempty"` // 当前引用/匹配此证书的 ingress 路由主机名提示
-	Created           string   `json:"created"`
-	Updated           string   `json:"updated"`
+	ID                   string   `json:"id"`
+	Domains              []string `json:"domains"`
+	AccountID            string   `json:"account"`
+	AccountCA            string   `json:"account_ca,omitempty"`
+	DNSProviderID        string   `json:"dns_provider"`
+	DNSProviderName      string   `json:"dns_provider_name,omitempty"`
+	DNSProviderType      string   `json:"dns_provider_type,omitempty"`
+	KeyType              string   `json:"key_type"`
+	Status               string   `json:"status"`
+	CertPEM              string   `json:"cert_pem,omitempty"`
+	KeyID                string   `json:"key,omitempty"`
+	NotBefore            string   `json:"not_before,omitempty"`
+	NotAfter             string   `json:"not_after,omitempty"`
+	LastError            string   `json:"last_error,omitempty"`
+	FailCount            int      `json:"fail_count"`
+	NextAttemptAt        string   `json:"next_attempt_at,omitempty"`
+	DailyAttempts        int      `json:"daily_attempts"`
+	DailyAttemptsDate    string   `json:"daily_attempts_date,omitempty"`
+	DeployIngress        bool     `json:"deploy_ingress"`
+	ExportDir            string   `json:"export_dir,omitempty"`
+	OwnedBy              string   `json:"owned_by,omitempty"`
+	IngressRoutes        []string `json:"ingress_routes,omitempty"`          // 当前引用/匹配此证书的 ingress 路由主机名提示
+	EffectiveOnNextIssue bool     `json:"effective_on_next_issue,omitempty"` // R2：配置变更将在下次签发时生效的提示标志
+	Created              string   `json:"created"`
+	Updated              string   `json:"updated"`
 }
 
 // CertificateInput 为创建/更新证书配置的请求体。
@@ -346,6 +349,36 @@ func ParseLeafCertificateValidity(certPEM []byte) (time.Time, time.Time, error) 
 		return time.Time{}, time.Time{}, fmt.Errorf("parse leaf x509 certificate: %w", err)
 	}
 	return cert.NotBefore.UTC(), cert.NotAfter.UTC(), nil
+}
+
+// ParseLeafDNSNames 解析证书 PEM 链中首个叶子证书实际包含的 DNS SAN 列表。
+func ParseLeafDNSNames(certPEM []byte) ([]string, error) {
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return nil, errors.New("certificate PEM contains no PEM block")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse leaf x509 certificate: %w", err)
+	}
+	return cert.DNSNames, nil
+}
+
+// CertCoversAllDomains 判断叶子证书的 DNS SAN 是否完整覆盖期望域名列表中的每一项（R2）。
+func CertCoversAllDomains(certPEM []byte, domains []string) bool {
+	if len(certPEM) == 0 || len(domains) == 0 {
+		return false
+	}
+	sanNames, err := ParseLeafDNSNames(certPEM)
+	if err != nil || len(sanNames) == 0 {
+		return false
+	}
+	for _, d := range domains {
+		if !DomainMatchesCert(d, sanNames) {
+			return false
+		}
+	}
+	return true
 }
 
 // DomainMatchesCert 判断给定 hostname 是否能被证书的域名列表（支持精确匹配和单层通配符）覆盖。

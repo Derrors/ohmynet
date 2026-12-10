@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -709,6 +710,19 @@ func TestSecretKindEnumValidationAndAllowedKindsAPI(t *testing.T) {
 	mux.ServeHTTP(recBad, reqBad)
 	if recBad.Code != http.StatusBadRequest || !strings.Contains(recBad.Body.String(), "mihomo") || !strings.Contains(recBad.Body.String(), "generic") {
 		t.Fatalf("expected 400 with allowed kinds hint, got %d %s", recBad.Code, recBad.Body.String())
+	}
+
+	// 2b. R4/S2: HTTP POST /api/secrets 禁止用户手动新建 tls_key 与 acme_account（含大写），返回 403
+	for _, sysKind := range []string{secret.KindTLSKey, "TLS_KEY", secret.KindACMEAccount, "ACME_ACCOUNT"} {
+		body := fmt.Sprintf(`{"name":"api-block-%s","kind":%q,"value":"dummy-pem"}`, strings.ToLower(sysKind), sysKind)
+		reqSys := httptest.NewRequest(http.MethodPost, "/api/secrets", strings.NewReader(body))
+		reqSys.Header.Set("Authorization", "Bearer "+adminToken)
+		reqSys.Header.Set("Content-Type", "application/json")
+		recSys := httptest.NewRecorder()
+		mux.ServeHTTP(recSys, reqSys)
+		if recSys.Code != http.StatusForbidden {
+			t.Fatalf("R4: expected 403 creating system-managed kind %q via POST /api/secrets, got %d %s", sysKind, recSys.Code, recSys.Body.String())
+		}
 	}
 
 	// 3. 空 kind 新建默认归入 generic

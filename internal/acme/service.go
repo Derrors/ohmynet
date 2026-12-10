@@ -552,7 +552,10 @@ func (s *Service) CreateCertificate(ctx context.Context, actor, ip string, in Ce
 }
 
 // UpdateCertificate 更新手动证书配置（owned_by 非空时拒绝修改）。
-// M6：domains / account / key_type 任一变更时重置状态为 pending 并通知 ingress 卸载旧证；
+// R2 裁定：
+// - 修改 domains 时状态改为 pending（旧证书仍保留，ingress 按叶子证书 SAN 继续服务它实际覆盖的旧域名）；
+// - 仅修改 key_type 或 account 时保持原状态（如 valid），不从 ingress 卸载有效证书；
+// - domains / key_type / account 任一变更时返回 EffectiveOnNextIssue=true 供 UI 提示「将在下次签发时生效」；
 // M9：持有证书记录锁，与并发签发/续签互斥，防止覆盖；
 // S8：未提供 export_dir 时保留原值，仅显式传入时更新或清空。
 func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, in CertificateInput) (*CertificateDTO, error) {
@@ -574,9 +577,9 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 	prevAccount := rec.GetString("account")
 	prevKeyType := rec.GetString("key_type")
 	prevDeploy := rec.GetBool("deploy_ingress")
-	prevStatus := rec.GetString("status")
 
-	materialChanged := false
+	domainsChanged := false
+	reissueConfigChanged := false
 	if len(in.Domains) > 0 {
 		domains, err := NormalizeDomains(in.Domains)
 		if err != nil {
@@ -584,7 +587,7 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 			return nil, err
 		}
 		if !slices.Equal(prevDomains, domains) {
-			materialChanged = true
+			domainsChanged = true
 		}
 		b, _ := json.Marshal(domains)
 		rec.Set("domains", string(b))
@@ -596,7 +599,7 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 			return nil, fmt.Errorf("%w: invalid account: %v", ErrInvalidInput, err)
 		}
 		if accID != prevAccount {
-			materialChanged = true
+			reissueConfigChanged = true
 		}
 		rec.Set("account", accID)
 	}
@@ -614,7 +617,7 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 			return nil, err
 		}
 		if kt != prevKeyType {
-			materialChanged = true
+			reissueConfigChanged = true
 		}
 		rec.Set("key_type", kt)
 	}
@@ -630,7 +633,7 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 		rec.Set("export_dir", exportDir)
 	}
 
-	if materialChanged {
+	if domainsChanged {
 		rec.Set("status", StatusPending)
 		rec.Set("last_error", "")
 		rec.Set("fail_count", 0)
@@ -643,9 +646,12 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 	}
 	newDeploy := rec.GetBool("deploy_ingress")
 	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(), s.loadIngressHostnames())
+	if domainsChanged || reissueConfigChanged {
+		dto.EffectiveOnNextIssue = true
+	}
 	recMu.Unlock()
 
-	if prevDeploy != newDeploy || (materialChanged && prevStatus == StatusValid) {
+	if prevDeploy != newDeploy {
 		_ = s.notifyCertUpdated(ctx)
 	}
 
@@ -655,11 +661,13 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 		Target: dto.ID,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
-			"domains":          dto.Domains,
-			"deploy_ingress":   dto.DeployIngress,
-			"export_dir":       dto.ExportDir,
-			"material_changed": materialChanged,
-			"status":           dto.Status,
+			"domains":                 dto.Domains,
+			"deploy_ingress":          dto.DeployIngress,
+			"export_dir":              dto.ExportDir,
+			"domains_changed":         domainsChanged,
+			"reissue_config_changed":  reissueConfigChanged,
+			"effective_on_next_issue": dto.EffectiveOnNextIssue,
+			"status":                  dto.Status,
 		},
 		IP: ip,
 	})
@@ -892,10 +900,12 @@ func (s *Service) ApplyChange(ctx context.Context, change reconcile.Change) erro
 		due, _ := s.evaluateRenewalEligibility(rec, now, today)
 		if !due {
 			recMu.Unlock()
-			return nil
+			reconcile.SetStepDetail(ctx, "skipped_reason", "no_longer_due")
+			return reconcile.ErrStepSkipped
 		}
 	}
-	acc, err := s.findAccountRecord(rec.GetString("account"))
+	accountID := rec.GetString("account")
+	acc, err := s.findAccountRecord(accountID)
 	if err != nil {
 		recMu.Unlock()
 		return err
@@ -916,7 +926,7 @@ func (s *Service) ApplyChange(ctx context.Context, change reconcile.Change) erro
 	}
 
 	domains := decodeDomains(rec.GetString("domains"))
-	_, legoKeyType, err := NormalizeKeyType(rec.GetString("key_type"))
+	normKeyType, legoKeyType, err := NormalizeKeyType(rec.GetString("key_type"))
 	if err != nil {
 		recMu.Unlock()
 		s.recordIssueFailureByID(certID, now, err)
@@ -997,17 +1007,18 @@ func (s *Service) ApplyChange(ctx context.Context, change reconcile.Change) erro
 		return err
 	}
 
-	// Phase 3（持记录锁重读最新记录）：防止覆盖签发期间对 export_dir/deploy_ingress 的修改，并在证书已被删除或域名已改时避免写入孤儿私钥。
+	// Phase 3（持记录锁重读最新记录）：防止覆盖签发期间对 export_dir/deploy_ingress 的修改，并在证书已被删除时避免写入孤儿私钥。
+	// R2 裁定：比较 domains、key_type、account 三个字段，签发期间任一字段被改过时不把状态写成 valid，而是保持 pending。
 	recMu.Lock()
 	freshRec, err := s.findCertRecord(certID)
 	if err != nil {
 		recMu.Unlock()
 		return err
 	}
-	if !slices.Equal(decodeDomains(freshRec.GetString("domains")), domains) {
-		recMu.Unlock()
-		return fmt.Errorf("%w: certificate domains changed during issuance; please re-issue", ErrConflict)
-	}
+	freshKeyType, _, _ := NormalizeKeyType(freshRec.GetString("key_type"))
+	configChangedDuringIssue := !slices.Equal(decodeDomains(freshRec.GetString("domains")), domains) ||
+		freshRec.GetString("account") != accountID ||
+		freshKeyType != normKeyType
 
 	oldKeyID := freshRec.GetString("key")
 	newKeyName := fmt.Sprintf("acme-tls-key-%s-%s", freshRec.Id, core.GenerateDefaultRandomId())
@@ -1023,7 +1034,11 @@ func (s *Service) ApplyChange(ctx context.Context, change reconcile.Change) erro
 		return err
 	}
 
-	freshRec.Set("status", StatusValid)
+	if configChangedDuringIssue {
+		freshRec.Set("status", StatusPending)
+	} else {
+		freshRec.Set("status", StatusValid)
+	}
 	freshRec.Set("cert_pem", string(res.CertPEM))
 	freshRec.Set("key", newKeyMeta.ID)
 	freshRec.Set("not_before", notBefore.Format(time.RFC3339))
@@ -1050,7 +1065,9 @@ func (s *Service) ApplyChange(ctx context.Context, change reconcile.Change) erro
 	// 2. 热更新 ingress 内存证书表
 	if deployIngress {
 		if hookErr := s.notifyCertUpdated(ctx); hookErr != nil {
-			reconcile.AddStepWarning(ctx, fmt.Sprintf("certificate stored but ingress hot-reload failed: %v", hookErr))
+			reconcile.AddStepWarningCode(ctx, WarnIngressReloadFailed, map[string]any{
+				"error": hookErr.Error(),
+			})
 		}
 	}
 
@@ -1058,11 +1075,17 @@ func (s *Service) ApplyChange(ctx context.Context, change reconcile.Change) erro
 	exportedPath := ""
 	if exportDir != "" {
 		if s.exportRoot == "" {
-			reconcile.AddStepWarning(ctx, fmt.Sprintf("%s is not set; skipped export to %q", EnvCertExportRoot, exportDir))
+			reconcile.AddStepWarningCode(ctx, WarnExportRootNotSet, map[string]any{
+				"export_dir": exportDir,
+				"env_var":    EnvCertExportRoot,
+			})
 		} else {
 			outDir, expErr := ExportCertificate(s.exportRoot, exportDir, res.CertPEM, res.KeyPEM)
 			if expErr != nil {
-				reconcile.AddStepWarning(ctx, fmt.Sprintf("certificate stored but export to %q failed: %v", exportDir, expErr))
+				reconcile.AddStepWarningCode(ctx, WarnExportFailed, map[string]any{
+					"export_dir": exportDir,
+					"error":      expErr.Error(),
+				})
 			} else {
 				exportedPath = outDir
 			}
@@ -1073,6 +1096,9 @@ func (s *Service) ApplyChange(ctx context.Context, change reconcile.Change) erro
 	reconcile.SetStepDetail(ctx, "domains", domains)
 	reconcile.SetStepDetail(ctx, "not_before", notBefore.Format(time.RFC3339))
 	reconcile.SetStepDetail(ctx, "not_after", notAfter.Format(time.RFC3339))
+	if configChangedDuringIssue {
+		reconcile.SetStepDetail(ctx, "config_changed_during_issue", true)
+	}
 	if exportedPath != "" {
 		reconcile.SetStepDetail(ctx, "exported_dir", exportedPath)
 	}
@@ -1161,7 +1187,7 @@ func (s *Service) issueWithLego(ctx context.Context, req IssueRequest) (*IssueRe
 // 待清理 TXT 记录补清（失败路径 + 启动补清）
 // -----------------------------------------------------------------------------
 
-// CleanupAllPendingTXT 扫描 acme_pending_txt 中残留的挑战 TXT 记录并逐条按值清理（进程启动时调用）。
+// CleanupAllPendingTXT 扫描 acme_pending_txt 中残留的挑战 TXT 记录并逐条按值清理（仅进程启动时调用，此时无进行中的签发）。
 func (s *Service) CleanupAllPendingTXT(ctx context.Context) int {
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
 	if err != nil {
@@ -1173,6 +1199,64 @@ func (s *Service) CleanupAllPendingTXT(ctx context.Context) int {
 		return 0
 	}
 	return s.cleanupPendingRecords(ctx, recs)
+}
+
+// CleanupStalePendingTXT 供 12 小时定时巡检调用（R1）：
+// 1. 仅清理创建时间早于 propagationTimeout + 5 分钟的陈旧记录；
+// 2. 对每张关联证书先 TryLock 签发锁，锁被占用说明正在签发中，直接跳过，绝不误删进行中的 DNS-01 挑战 TXT。
+func (s *Service) CleanupStalePendingTXT(ctx context.Context) int {
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	if err != nil {
+		return 0
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).OrderBy("created ASC").All(&recs); err != nil {
+		s.logger.Warn("failed to query acme_pending_txt for periodic cleanup", "error", err)
+		return 0
+	}
+	if len(recs) == 0 {
+		return 0
+	}
+
+	now := s.now().UTC()
+	minAge := s.propagationTimeout + 5*time.Minute
+
+	var orphanGroup []*core.Record
+	byCert := make(map[string][]*core.Record)
+	certOrder := make([]string, 0)
+
+	for _, r := range recs {
+		created := r.GetDateTime("created").Time().UTC()
+		if !created.IsZero() && now.Sub(created) < minAge {
+			continue
+		}
+		certID := strings.TrimSpace(r.GetString("cert_id"))
+		if certID == "" {
+			orphanGroup = append(orphanGroup, r)
+			continue
+		}
+		if _, exists := byCert[certID]; !exists {
+			certOrder = append(certOrder, certID)
+		}
+		byCert[certID] = append(byCert[certID], r)
+	}
+
+	cleaned := 0
+	if len(orphanGroup) > 0 {
+		cleaned += s.cleanupPendingRecords(ctx, orphanGroup)
+	}
+	for _, certID := range certOrder {
+		if ctx.Err() != nil {
+			break
+		}
+		issueMu := s.issueLockForCert(certID)
+		if !issueMu.TryLock() {
+			continue
+		}
+		cleaned += s.cleanupPendingRecords(ctx, byCert[certID])
+		issueMu.Unlock()
+	}
+	return cleaned
 }
 
 func (s *Service) cleanupPendingTXTForCert(ctx context.Context, certID string) int {
@@ -1291,10 +1375,16 @@ func (s *Service) recordIssueFailureByID(certID string, now time.Time, issueErr 
 	rec.Set("next_attempt_at", nextAt)
 	rec.Set("last_error", truncateError(issueErr.Error(), 2048))
 
-	// 若现有证书仍在有效期内，保持 status=valid 以免中断正在服务的 HTTPS 入口；
-	// 仅当从未签发成功或已过期时置为 failed / expired。
+	// R2 裁定：
+	// - 若现有证书仍在有效期内且叶子证书 SAN 完整覆盖当前配置的全部 domains（例如续签或仅改 key_type/account 失败），保持 valid；
+	// - 若现有证书有效但不覆盖修改后的 domains，保持 pending，绝不得写回 valid；
+	// - 若已过期置为 expired；从未签发成功过置为 failed。
 	if hasCurrentlyValidCert(rec, now) {
-		rec.Set("status", StatusValid)
+		if CertCoversAllDomains([]byte(rec.GetString("cert_pem")), decodeDomains(rec.GetString("domains"))) {
+			rec.Set("status", StatusValid)
+		} else {
+			rec.Set("status", StatusPending)
+		}
 	} else if isCertExpired(rec, now) {
 		rec.Set("status", StatusExpired)
 	} else {

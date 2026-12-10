@@ -898,8 +898,12 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 		return fmt.Errorf("%w: query GET /rules after reload: %v", ErrVerifyFailed, err)
 	}
 	if missing := findMissingDirectRules(rules, pending.expectedDirectVals); len(missing) > 0 {
-		return fmt.Errorf("%w: mihomo 重载后规则列表中缺少直连规则 %s（如采用容器部署，请检查是否错误使用了单文件挂载而非目录挂载）",
-			ErrVerifyFailed, strings.Join(missing, ", "))
+		joined := strings.Join(missing, ", ")
+		return reconcile.WrapCodedError(
+			fmt.Errorf("%w: direct rules missing after mihomo reload: %s", ErrVerifyFailed, joined),
+			ErrCodeVerifyMissingDirectRules,
+			map[string]any{"missing": joined},
+		)
 	}
 
 	// 写入与校验全部通过，清理回滚暂存态
@@ -930,12 +934,25 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 
 	curBytes, _, err := readRegularConfigFile(st.configPath)
 	if err != nil {
-		return fmt.Errorf("%w: 无法读取配置文件，请使用加密快照 %s 手动恢复 (%v)",
-			ErrManualRollbackRequired, st.backupSnapshotID, err)
+		return reconcile.WrapCodedError(
+			fmt.Errorf("%w: failed to read config file; restore manually from encrypted snapshot %s (%v)",
+				ErrManualRollbackRequired, st.backupSnapshotID, err),
+			ErrCodeManualRollbackReadFailed,
+			map[string]any{
+				"snapshot_id": st.backupSnapshotID,
+				"error":       err.Error(),
+			},
+		)
 	}
 	if SHA256Hex(curBytes) != st.writtenHash {
-		return fmt.Errorf("%w: 配置文件在写入后已被外部修改，拒绝自动覆盖，请使用加密快照 %s 手动恢复",
-			ErrManualRollbackRequired, st.backupSnapshotID)
+		return reconcile.WrapCodedError(
+			fmt.Errorf("%w: config file was modified externally after write; refusing automatic overwrite — restore manually from encrypted snapshot %s",
+				ErrManualRollbackRequired, st.backupSnapshotID),
+			ErrCodeManualRollbackExternalEdit,
+			map[string]any{
+				"snapshot_id": st.backupSnapshotID,
+			},
+		)
 	}
 
 	_, origContent, err := s.snapshots.GetDecrypted(ctx, st.backupSnapshotID)
@@ -991,9 +1008,9 @@ func (s *Service) ListSnapshots(ctx context.Context, instanceID string) ([]Snaps
 	return out, nil
 }
 
-// OnBeforeDeleteInstance 供 mihomo.Service.RegisterHooks 注册的实例删除前级联清理钩子（M3）：
-// 清理该实例的全部托管条目、该实例归档的加密快照（mihomo_config:<id>）与未执行 Plan，并写入审计日志。
-func (s *Service) OnBeforeDeleteInstance(ctx context.Context, instanceID string, _ bool) error {
+// OnAfterDeleteInstance 供 mihomo.Service.RegisterHooks 注册的实例删除后级联清理钩子（M3 / 建议 3）：
+// 在实例记录已确认删除后再清理该实例的全部托管条目、该实例归档的加密快照（mihomo_config:<id>）与未执行 Plan，并写入审计日志。
+func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, _ bool) error {
 	id := strings.TrimSpace(instanceID)
 	if id == "" {
 		return nil
@@ -1054,7 +1071,9 @@ func (s *Service) restoreSelectors(ctx context.Context, controllerURL, secretPla
 	}
 	afterProxies, err := s.client.GetProxies(ctx, controllerURL, secretPlain)
 	if err != nil {
-		reconcile.AddStepWarning(ctx, fmt.Sprintf("重载后查询策略组状态失败，无法自动恢复策略组选择: %v", err))
+		reconcile.AddStepWarningCode(ctx, WarnSelectorQueryFailed, map[string]any{
+			"error": err.Error(),
+		})
 		return
 	}
 
@@ -1075,11 +1094,18 @@ func (s *Service) restoreSelectors(ctx context.Context, controllerURL, secretPla
 			continue
 		}
 		if !containsString(afterInfo.All, prevNow) {
-			reconcile.AddStepWarning(ctx, fmt.Sprintf("策略组 %q 原选项 %q 在重载后已不存在，未恢复", group, prevNow))
+			reconcile.AddStepWarningCode(ctx, WarnSelectorOptionMissing, map[string]any{
+				"group":  group,
+				"option": prevNow,
+			})
 			continue
 		}
 		if err := s.client.SelectProxy(ctx, controllerURL, secretPlain, group, prevNow); err != nil {
-			reconcile.AddStepWarning(ctx, fmt.Sprintf("恢复策略组 %q 为 %q 失败: %v", group, prevNow, err))
+			reconcile.AddStepWarningCode(ctx, WarnSelectorRestoreFailed, map[string]any{
+				"group":  group,
+				"option": prevNow,
+				"error":  err.Error(),
+			})
 			continue
 		}
 		restored = append(restored, fmt.Sprintf("%s=%s", group, prevNow))
