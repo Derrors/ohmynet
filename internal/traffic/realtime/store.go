@@ -842,48 +842,72 @@ func (s *Store) MergeDomains(instanceID string, base []DomainStats, limit int) [
 	return out
 }
 
-// MergeDomainsPage 将未刷盘域名增量合并到全量/筛选结果并执行排序与分页。
-func (s *Store) MergeDomainsPage(instanceID string, base []DomainStats, opts PageOptions) PaginatedDomainStats {
-	search := strings.ToLower(strings.TrimSpace(opts.Search))
+// MergeDomainsPage 将未刷盘域名增量合并到数据库分页结果中（严格对齐 neko-master realtime.store.ts:823-887）：
+// 数据库已按 offset/limit 取出当页，实时增量合并进当页已存在的键；
+// 仅在第 0 页（offset==0）注入实时新出现的键以避免翻页边界漂移，总数为 dbTotal + addedCount（B1）。
+func (s *Store) MergeDomainsPage(instanceID string, base PaginatedDomainStats, opts PageOptions) PaginatedDomainStats {
 	s.mu.RLock()
 	inst := s.byInstance[instanceID]
-	merged := make(map[string]DomainStats, len(base))
-	for _, d := range base {
+	if inst == nil || len(inst.domains) == 0 {
+		s.mu.RUnlock()
+		return base
+	}
+
+	offset := opts.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = len(base.Data)
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	search := strings.ToLower(strings.TrimSpace(opts.Search))
+
+	merged := make(map[string]DomainStats, len(base.Data))
+	for _, d := range base.Data {
 		if search != "" && !strings.Contains(strings.ToLower(d.Domain), search) {
 			continue
 		}
 		merged[d.Domain] = d
 	}
-	if inst != nil {
-		for dom, delta := range inst.domains {
-			if search != "" && !strings.Contains(strings.ToLower(dom), search) {
-				continue
-			}
-			cur, exists := merged[dom]
-			if exists {
-				cur.TotalUpload += delta.totalUpload
-				cur.TotalDownload += delta.totalDownload
-				cur.TotalConnections += delta.totalConnections
-				if delta.lastSeen > cur.LastSeen {
-					cur.LastSeen = delta.lastSeen
-				}
-				cur.IPs = mergeStringSet(cur.IPs, delta.ips)
-				cur.Rules = mergeStringSet(cur.Rules, delta.rules)
-				cur.Chains = mergeStringSet(cur.Chains, delta.chains)
-				merged[dom] = cur
-			} else {
-				merged[dom] = DomainStats{
-					Domain:           dom,
-					IPs:              setToSlice(delta.ips),
-					TotalUpload:      delta.totalUpload,
-					TotalDownload:    delta.totalDownload,
-					TotalConnections: delta.totalConnections,
-					LastSeen:         delta.lastSeen,
-					Rules:            setToSlice(delta.rules),
-					Chains:           setToSlice(delta.chains),
-				}
-			}
+
+	addedCount := 0
+	for dom, delta := range inst.domains {
+		if search != "" && !strings.Contains(strings.ToLower(dom), search) {
+			continue
 		}
+		cur, exists := merged[dom]
+		if exists {
+			cur.TotalUpload += delta.totalUpload
+			cur.TotalDownload += delta.totalDownload
+			cur.TotalConnections += delta.totalConnections
+			if delta.lastSeen > cur.LastSeen {
+				cur.LastSeen = delta.lastSeen
+			}
+			cur.IPs = mergeStringSet(cur.IPs, delta.ips)
+			cur.Rules = mergeStringSet(cur.Rules, delta.rules)
+			cur.Chains = mergeStringSet(cur.Chains, delta.chains)
+			merged[dom] = cur
+			continue
+		}
+		// 非首页不注入实时新增键，避免后续页边界漂移（对齐 neko-master）。
+		if offset > 0 {
+			continue
+		}
+		merged[dom] = DomainStats{
+			Domain:           dom,
+			IPs:              setToSlice(delta.ips),
+			TotalUpload:      delta.totalUpload,
+			TotalDownload:    delta.totalDownload,
+			TotalConnections: delta.totalConnections,
+			LastSeen:         delta.lastSeen,
+			Rules:            setToSlice(delta.rules),
+			Chains:           setToSlice(delta.chains),
+		}
+		addedCount++
 	}
 	s.mu.RUnlock()
 
@@ -892,8 +916,10 @@ func (s *Store) MergeDomainsPage(instanceID string, base []DomainStats, opts Pag
 		all = append(all, d)
 	}
 	sortDomains(all, opts.SortBy, opts.SortOrder)
-	total := len(all)
-	return PaginatedDomainStats{Data: slicePage(all, opts.Offset, opts.Limit), Total: total}
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	return PaginatedDomainStats{Data: all, Total: base.Total + addedCount}
 }
 
 // MergeIPs 合并目标 IP 统计并按总流量降序截取 limit 条。
@@ -953,48 +979,70 @@ func (s *Store) MergeIPs(instanceID string, base []IPStats, limit int) []IPStats
 	return out
 }
 
-// MergeIPsPage 将未刷盘 IP 增量合并到列表并执行排序与分页。
-func (s *Store) MergeIPsPage(instanceID string, base []IPStats, opts PageOptions) PaginatedIPStats {
-	search := strings.ToLower(strings.TrimSpace(opts.Search))
+// MergeIPsPage 将未刷盘 IP 增量合并到数据库分页结果中（严格对齐 neko-master realtime.store.ts:889-950，B1）。
+func (s *Store) MergeIPsPage(instanceID string, base PaginatedIPStats, opts PageOptions) PaginatedIPStats {
 	s.mu.RLock()
 	inst := s.byInstance[instanceID]
-	merged := make(map[string]IPStats, len(base))
-	for _, item := range base {
+	if inst == nil || len(inst.ips) == 0 {
+		s.mu.RUnlock()
+		return base
+	}
+
+	offset := opts.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = len(base.Data)
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	search := strings.ToLower(strings.TrimSpace(opts.Search))
+
+	merged := make(map[string]IPStats, len(base.Data))
+	for _, item := range base.Data {
 		if !matchesIPSearch(item.IP, item.Domains, search) {
 			continue
 		}
 		merged[item.IP] = item
 	}
-	if inst != nil {
-		for ip, delta := range inst.ips {
-			if !matchesIPSearchSet(ip, delta.domains, search) {
-				continue
-			}
-			cur, exists := merged[ip]
-			if exists {
-				cur.TotalUpload += delta.totalUpload
-				cur.TotalDownload += delta.totalDownload
-				cur.TotalConnections += delta.totalConnections
-				if delta.lastSeen > cur.LastSeen {
-					cur.LastSeen = delta.lastSeen
-				}
-				cur.Domains = mergeStringSet(cur.Domains, delta.domains)
-				cur.Chains = mergeStringSet(cur.Chains, delta.chains)
-				cur.Rules = mergeStringSet(cur.Rules, delta.rules)
-				merged[ip] = cur
-			} else {
-				merged[ip] = IPStats{
-					IP:               ip,
-					Domains:          setToSlice(delta.domains),
-					TotalUpload:      delta.totalUpload,
-					TotalDownload:    delta.totalDownload,
-					TotalConnections: delta.totalConnections,
-					LastSeen:         delta.lastSeen,
-					Chains:           setToSlice(delta.chains),
-					Rules:            setToSlice(delta.rules),
-				}
-			}
+
+	addedCount := 0
+	for ip, delta := range inst.ips {
+		if !matchesIPSearchSet(ip, delta.domains, search) {
+			continue
 		}
+		cur, exists := merged[ip]
+		if exists {
+			cur.TotalUpload += delta.totalUpload
+			cur.TotalDownload += delta.totalDownload
+			cur.TotalConnections += delta.totalConnections
+			if delta.lastSeen > cur.LastSeen {
+				cur.LastSeen = delta.lastSeen
+			}
+			cur.Domains = mergeStringSet(cur.Domains, delta.domains)
+			cur.Chains = mergeStringSet(cur.Chains, delta.chains)
+			cur.Rules = mergeStringSet(cur.Rules, delta.rules)
+			merged[ip] = cur
+			continue
+		}
+		// 非首页不注入实时新增键，避免后续页边界漂移（对齐 neko-master）。
+		if offset > 0 {
+			continue
+		}
+		merged[ip] = IPStats{
+			IP:               ip,
+			Domains:          setToSlice(delta.domains),
+			TotalUpload:      delta.totalUpload,
+			TotalDownload:    delta.totalDownload,
+			TotalConnections: delta.totalConnections,
+			LastSeen:         delta.lastSeen,
+			Chains:           setToSlice(delta.chains),
+			Rules:            setToSlice(delta.rules),
+		}
+		addedCount++
 	}
 	s.mu.RUnlock()
 
@@ -1003,8 +1051,10 @@ func (s *Store) MergeIPsPage(instanceID string, base []IPStats, opts PageOptions
 		all = append(all, item)
 	}
 	sortIPs(all, opts.SortBy, opts.SortOrder)
-	total := len(all)
-	return PaginatedIPStats{Data: slicePage(all, opts.Offset, opts.Limit), Total: total}
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	return PaginatedIPStats{Data: all, Total: base.Total + addedCount}
 }
 
 // MergeProxies 合并代理统计。

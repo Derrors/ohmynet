@@ -471,3 +471,57 @@ func TestRepositoryFullDimensionsAndRuleChainFlowDAG(t *testing.T) {
 		t.Fatalf("unexpected devices: %+v err=%v", devs, err)
 	}
 }
+
+// TestAllTimeIPsExpandShortChainsAndNFKCRuleFlow 验证 M9（全量 /ips 展开短链）与 S8（NFKC 规则流向标签规范化）。
+func TestAllTimeIPsExpandShortChainsAndNFKCRuleFlow(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// 1. M9: ip_stats 存的是短链 "NodeUS" + rule "Proxy"，rule_chain_traffic 中存有完整链 "NodeUS > AutoUS > Proxy"。
+	if _, err := db.WriteDB().Exec(`
+		INSERT INTO ip_stats (instance_id, ip, domains, total_upload, total_download, total_connections, last_seen, chains, rules)
+		VALUES ('inst-1', '203.0.113.42', 'app.example.com', 100, 2000, 3, '2026-12-10T00:00:00Z', 'NodeUS', 'Proxy')
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.WriteDB().Exec(`
+		INSERT INTO rule_chain_traffic (instance_id, rule, chain, total_upload, total_download, total_connections, last_seen)
+		VALUES ('inst-1', 'Proxy', 'NodeUS > AutoUS > Proxy', 100, 2000, 3, '2026-12-10T00:00:00Z')
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := query.NewRepository(db, nil)
+	page, err := repo.GetIPStatsPaginated(ctx, "inst-1", realtime.PageOptions{Offset: 0, Limit: 10}, "", "")
+	if err != nil || len(page.Data) != 1 {
+		t.Fatalf("all-time GetIPStatsPaginated failed: %+v err=%v", page, err)
+	}
+	if len(page.Data[0].Chains) != 1 || page.Data[0].Chains[0] != "NodeUS > AutoUS > Proxy" {
+		t.Fatalf("expected all-time /ips to expand short chain to full chain, got %v", page.Data[0].Chains)
+	}
+
+	// 2. S8: 全角字符 "Ｐｒｏｘｙ" 经 NFKC 规范化后与 "Proxy" 等价，建图时不应重复拆成两个节点。
+	if _, err := db.WriteDB().Exec(`
+		INSERT INTO rule_chain_traffic (instance_id, rule, chain, total_upload, total_download, total_connections, last_seen)
+		VALUES ('inst-1', 'Proxy', 'NodeJP > Ｐｒｏｘｙ', 50, 500, 1, '2026-12-10T00:00:00Z')
+	`); err != nil {
+		t.Fatal(err)
+	}
+	flow, err := repo.GetRuleChainFlow(ctx, "inst-1", "Proxy", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 链 "NodeJP > Ｐｒｏｘｙ" 应识别尾节点与规则 "Proxy" 等价，不额外添加重复前缀节点。
+	for _, n := range flow.Nodes {
+		if n.Name == "Proxy" && n.Layer != 0 {
+			t.Fatalf("unexpected non-root Proxy node: %+v", flow.Nodes)
+		}
+	}
+	if len(flow.Links) < 3 {
+		t.Fatalf("expected links covering both NodeUS and NodeJP paths, got %+v", flow)
+	}
+}

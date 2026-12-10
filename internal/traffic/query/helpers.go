@@ -15,6 +15,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/geoip"
 	"github.com/Derrors/ohmynet/internal/traffic/normalize"
 	"github.com/Derrors/ohmynet/internal/traffic/realtime"
+	"golang.org/x/text/unicode/norm"
 )
 
 // ParseGeoIPArrayJSON 解析 SQLite 查询返回的 4 元组 JSON 数组 [country, countryName, city, asOrg]，
@@ -121,7 +122,9 @@ func getChainFirstHop(chain string) string {
 }
 
 func normalizeFlowLabel(label string) string {
-	trimmed := strings.TrimLeftFunc(label, func(r rune) bool {
+	// 对齐 neko-master base.repository.ts:219：先做 NFKC 规范化再剥离前导符号与折叠空白。
+	normalized := norm.NFKC.String(label)
+	trimmed := strings.TrimLeftFunc(normalized, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
 	})
 	fields := strings.Fields(trimmed)

@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -11,13 +12,16 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/core/version"
+	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"github.com/coder/websocket"
 )
 
 func setupServerTestMux(t *testing.T) (core.App, http.Handler) {
@@ -436,5 +440,149 @@ func TestM1RoutesRegisteredAndFakeProviderVisibility(t *testing.T) {
 	}
 	if !svcsDev.DDNS.FakeProviderEnabled() {
 		t.Fatalf("expected fake DNS enabled when EnableFakeDNS=true")
+	}
+}
+
+// TestTrafficWSRevokedOnRealLogoutAndUserDeleteAndTicketRedactedInLogs 验证 B3 & S3：
+// 1. 真正调用 POST /api/auth/logout 后，已建连流量 WS 立即收到 Close Code 4003，且登出前签发的票据不能再兑换（401）；
+// 2. 修改非鉴权字段（name）不会误断开已建连的 WS；
+// 3. 删除用户记录后，活跃 WS 立即收到 4003，未用票据返回 401；
+// 4. PocketBase 请求日志不会记录明文 ?ticket=。
+func TestTrafficWSRevokedOnRealLogoutAndUserDeleteAndTicketRedactedInLogs(t *testing.T) {
+	ctx := context.Background()
+	app, mux := setupServerTestMux(t)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 创建业务用户并签发登录 JWT
+	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createUser := func(email, role string) (*core.Record, string) {
+		rec := core.NewRecord(usersCol)
+		rec.SetEmail(email)
+		rec.SetPassword("StrongPass123!")
+		rec.Set("name", "Tester")
+		rec.Set("role", role)
+		if err := app.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+		tok, err := rec.NewAuthToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec, tok
+	}
+
+	userA, tokA := createUser("usera@example.com", "viewer")
+	userB, tokB := createUser("userb@example.com", "viewer")
+
+	issueTicket := func(jwt string) string {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/traffic/ws-ticket", nil)
+		req.Header.Set("Authorization", "Bearer "+jwt)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/traffic/ws-ticket status=%d", resp.StatusCode)
+		}
+		var out struct {
+			Ticket string `json:"ticket"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Ticket
+	}
+
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/traffic/ws"
+	dialWS := func(ticket string) (*websocket.Conn, *http.Response, error) {
+		return websocket.Dial(ctx, wsBase+"?ticket="+ticket, &websocket.DialOptions{
+			HTTPClient: srv.Client(),
+			HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+		})
+	}
+
+	// 1. userA 签发两张票据：ticketA1 建连，ticketA2 保留待登出后测试兑换。
+	ticketA1 := issueTicket(tokA)
+	ticketA2 := issueTicket(tokA)
+	connA, _, err := dialWS(ticketA1)
+	if err != nil {
+		t.Fatalf("dial WS for userA failed: %v", err)
+	}
+	defer connA.CloseNow()
+
+	// 先验证仅修改 name（未改 tokenKey）不会断开 connA
+	userA.Set("name", "TesterRenamed")
+	if err := app.Save(userA); err != nil {
+		t.Fatal(err)
+	}
+	if err := connA.Write(ctx, websocket.MessageText, []byte(`{"type":"ping"}`)); err != nil {
+		t.Fatalf("connA should remain open after non-auth update: %v", err)
+	}
+	rCtx0, c0 := context.WithTimeout(ctx, 2*time.Second)
+	_, pongMsg, err := connA.Read(rCtx0)
+	c0()
+	if err != nil || !strings.Contains(string(pongMsg), `"pong"`) {
+		t.Fatalf("expected pong after name update, got %q err=%v", string(pongMsg), err)
+	}
+
+	// 2. 真正调用 POST /api/auth/logout -> RegisterHooks 触发 RevokeUserIfTokenKeyChanged -> connA 收到 4003！
+	logoutReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/auth/logout", nil)
+	logoutReq.Header.Set("Authorization", "Bearer "+tokA)
+	logoutResp, err := srv.Client().Do(logoutReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = logoutResp.Body.Close()
+	if logoutResp.StatusCode != http.StatusOK && logoutResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("POST /api/auth/logout unexpected status=%d", logoutResp.StatusCode)
+	}
+
+	rCtx1, c1 := context.WithTimeout(ctx, 2*time.Second)
+	_, _, readErr := connA.Read(rCtx1)
+	c1()
+	if gotCode := websocket.CloseStatus(readErr); gotCode != websocket.StatusCode(4003) {
+		t.Fatalf("expected WS close code 4003 after /api/auth/logout, got code=%d err=%v", gotCode, readErr)
+	}
+
+	// 登出前签发的 ticketA2 不得再兑换！
+	_, respA2, errA2 := dialWS(ticketA2)
+	if errA2 == nil || respA2 == nil || respA2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for pre-logout ticket, got resp=%v err=%v", respA2, errA2)
+	}
+
+	// 3. 删除 userB -> 活跃 WS 收到 4003，未用票据返回 401！
+	ticketB1 := issueTicket(tokB)
+	ticketB2 := issueTicket(tokB)
+	connB, _, err := dialWS(ticketB1)
+	if err != nil {
+		t.Fatalf("dial WS for userB failed: %v", err)
+	}
+	defer connB.CloseNow()
+
+	if err := app.Delete(userB); err != nil {
+		t.Fatal(err)
+	}
+	rCtx2, c2 := context.WithTimeout(ctx, 2*time.Second)
+	_, _, readErrB := connB.Read(rCtx2)
+	c2()
+	if gotCode := websocket.CloseStatus(readErrB); gotCode != websocket.StatusCode(4003) {
+		t.Fatalf("expected WS close code 4003 after user delete, got code=%d err=%v", gotCode, readErrB)
+	}
+	_, respB2, errB2 := dialWS(ticketB2)
+	if errB2 == nil || respB2 == nil || respB2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for pre-delete ticket, got resp=%v err=%v", respB2, errB2)
+	}
+
+	// 4. S3：检查 PocketBase _logs 中不含明文票据值。
+	var leaked int
+	if err := app.AuxDB().NewQuery(`SELECT COUNT(*) FROM _logs WHERE data LIKE {:q1} OR data LIKE {:q2}`).
+		Bind(map[string]any{"q1": "%" + ticketA1 + "%", "q2": "%" + ticketB1 + "%"}).
+		Row(&leaked); err == nil && leaked > 0 {
+		t.Fatalf("found %d PocketBase request log entries containing plaintext WS ticket!", leaked)
 	}
 }

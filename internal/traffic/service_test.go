@@ -7,6 +7,7 @@ package traffic_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -43,6 +44,7 @@ type trafficTestEnv struct {
 	app        core.App
 	mux        http.Handler
 	server     *httptest.Server
+	secretSvc  *secret.Service
 	mihomoSvc  *mihomo.Service
 	trafficSvc *traffic.Service
 	adminTok   string
@@ -154,6 +156,7 @@ func newTrafficTestEnv(t *testing.T, initialNow time.Time) *trafficTestEnv {
 
 	env := &trafficTestEnv{
 		app:       app,
+		secretSvc: secretSvc,
 		mihomoSvc: mihomoSvc,
 		adminTok:  adminRes.Token,
 		adminID:   adminRes.User.ID,
@@ -644,5 +647,231 @@ func TestTrafficSettingsRBACStatusAndDeleteTrafficLifecycle(t *testing.T) {
 	_ = env.trafficSvc.DB().ReadDB().QueryRow(`SELECT COUNT(*) FROM domain_stats WHERE instance_id = 'inst-keep'`).Scan(&keptCnt)
 	if wipedCnt != 0 || keptCnt != 1 {
 		t.Fatalf("delete_traffic=true check failed: wipedCnt=%d keptCnt=%d", wipedCnt, keptCnt)
+	}
+}
+
+// TestDomainsAndIPsPaginationPast200WithRealtimeMerge 验证 B1：
+// 合并实时增量时，域名与 IP 分页必须按实际 offset/limit 查库，total 正确且 offset>=200 的页面正常返回，
+// 实时新增键仅在第 0 页注入（与 neko-master realtime.store.ts:823-950 一致）。
+func TestDomainsAndIPsPaginationPast200WithRealtimeMerge(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	env := newTrafficTestEnv(t, now)
+
+	const dbCount = 250
+	updates := make([]writer.TrafficUpdate, 0, dbCount)
+	for i := 0; i < dbCount; i++ {
+		// 使用 RFC 5737 三个文档段构造 250 个唯一目标 IP
+		var ip string
+		switch {
+		case i < 100:
+			ip = fmt.Sprintf("192.0.2.%d", i+1)
+		case i < 200:
+			ip = fmt.Sprintf("198.51.100.%d", i-99)
+		default:
+			ip = fmt.Sprintf("203.0.113.%d", i-199)
+		}
+		updates = append(updates, writer.TrafficUpdate{
+			Domain:      fmt.Sprintf("d-%03d.example.com", i),
+			IP:          ip,
+			Chain:       "NodeUS",
+			Chains:      []string{"NodeUS", "Proxy"},
+			Rule:        "RuleSet",
+			RulePayload: "Global",
+			Upload:      int64(1000 - i),
+			Download:    int64((dbCount - i) * 100), // d-000 最大，d-249 最小
+			SourceIP:    "192.168.1.10",
+			TimestampMS: now.UnixMilli(),
+		})
+	}
+	if err := env.trafficSvc.Writer().WriteTrafficBatch(ctx, env.instID, updates); err != nil {
+		t.Fatal(err)
+	}
+
+	// 实时层写入：1 条已存在于第 0 页的更新（d-000），1 条已存在于第 5 页（offset=200）的更新（d-200），
+	// 以及 1 条全新的未刷盘域名与 IP（new-rt.example.com / 203.0.113.250）。
+	env.trafficSvc.Realtime().RecordTraffic(env.instID, realtime.TrafficMeta{
+		Domain: "d-000.example.com", IP: "192.0.2.1", SourceIP: "192.168.1.10",
+		Chains: []string{"NodeUS", "Proxy"}, Rule: "RuleSet", RulePayload: "Global",
+		Upload: 50, Download: 500,
+	}, 1, now.UnixMilli())
+	env.trafficSvc.Realtime().RecordTraffic(env.instID, realtime.TrafficMeta{
+		Domain: "d-200.example.com", IP: "203.0.113.1", SourceIP: "192.168.1.10",
+		Chains: []string{"NodeUS", "Proxy"}, Rule: "RuleSet", RulePayload: "Global",
+		Upload: 10, Download: 50,
+	}, 1, now.UnixMilli())
+	env.trafficSvc.Realtime().RecordTraffic(env.instID, realtime.TrafficMeta{
+		Domain: "new-rt.example.com", IP: "203.0.113.250", SourceIP: "192.168.1.10",
+		Chains: []string{"NodeUS", "Proxy"}, Rule: "RuleSet", RulePayload: "Global",
+		Upload: 999999, Download: 9999999,
+	}, 1, now.UnixMilli())
+
+	// 1. 域名第 0 页（offset=0, limit=50）：对齐 neko-master，realtime 中不在第 0 页的 d-200 与 new-rt 计入 addedCount=2，
+	//    故 total=250+2=252；实时新增大流量键排在首位，d-000 含增量。
+	recDom0 := env.doReq(http.MethodGet, "/api/traffic/domains?offset=0&limit=50&sortBy=totalDownload&sortOrder=desc", env.viewerTok, "")
+	if recDom0.Code != http.StatusOK {
+		t.Fatalf("GET /api/traffic/domains page 0 failed: %d %s", recDom0.Code, recDom0.Body.String())
+	}
+	var domPage0 realtime.PaginatedDomainStats
+	if err := json.Unmarshal(recDom0.Body.Bytes(), &domPage0); err != nil {
+		t.Fatal(err)
+	}
+	if domPage0.Total != 252 || len(domPage0.Data) != 50 {
+		t.Fatalf("page 0 expected total=252 len=50, got total=%d len=%d", domPage0.Total, len(domPage0.Data))
+	}
+	if domPage0.Data[0].Domain != "new-rt.example.com" {
+		t.Fatalf("expected new realtime domain at top of page 0, got %q", domPage0.Data[0].Domain)
+	}
+	if domPage0.Data[1].Domain != "d-000.example.com" || domPage0.Data[1].TotalDownload != 25000+500 {
+		t.Fatalf("expected merged d-000 download=25500, got %+v", domPage0.Data[1])
+	}
+
+	// 2. 域名第 5 页（offset=200, limit=50）：此前被截断为空，修复后应返回 50 条且 total=250，d-200 含实时增量。
+	recDom5 := env.doReq(http.MethodGet, "/api/traffic/domains?offset=200&limit=50&sortBy=totalDownload&sortOrder=desc", env.viewerTok, "")
+	if recDom5.Code != http.StatusOK {
+		t.Fatalf("GET /api/traffic/domains page 5 failed: %d %s", recDom5.Code, recDom5.Body.String())
+	}
+	var domPage5 realtime.PaginatedDomainStats
+	if err := json.Unmarshal(recDom5.Body.Bytes(), &domPage5); err != nil {
+		t.Fatal(err)
+	}
+	if domPage5.Total != 250 || len(domPage5.Data) != 50 {
+		t.Fatalf("page 5 (offset=200) expected total=250 len=50, got total=%d len=%d", domPage5.Total, len(domPage5.Data))
+	}
+	if domPage5.Data[0].Domain != "d-200.example.com" || domPage5.Data[0].TotalDownload != 5000+50 {
+		t.Fatalf("expected merged d-200 download=5050 at page 5 head, got %+v", domPage5.Data[0])
+	}
+
+	// 3. 域名末页（offset=240, limit=50）：返回最后 10 条。
+	recDomLast := env.doReq(http.MethodGet, "/api/traffic/domains?offset=240&limit=50&sortBy=totalDownload&sortOrder=desc", env.viewerTok, "")
+	var domLast realtime.PaginatedDomainStats
+	if err := json.Unmarshal(recDomLast.Body.Bytes(), &domLast); err != nil {
+		t.Fatal(err)
+	}
+	if domLast.Total != 250 || len(domLast.Data) != 10 {
+		t.Fatalf("last page (offset=240) expected total=250 len=10, got total=%d len=%d", domLast.Total, len(domLast.Data))
+	}
+
+	// 4. IP 第 0 页（offset=0, limit=50）与第 5 页（offset=200, limit=50）同样验证。
+	recIP0 := env.doReq(http.MethodGet, "/api/traffic/ips?offset=0&limit=50&sortBy=totalDownload&sortOrder=desc", env.viewerTok, "")
+	var ipPage0 realtime.PaginatedIPStats
+	if err := json.Unmarshal(recIP0.Body.Bytes(), &ipPage0); err != nil {
+		t.Fatal(err)
+	}
+	if ipPage0.Total != 252 || len(ipPage0.Data) != 50 || ipPage0.Data[0].IP != "203.0.113.250" {
+		t.Fatalf("IP page 0 unexpected: total=%d len=%d first=%+v", ipPage0.Total, len(ipPage0.Data), ipPage0.Data[0])
+	}
+
+	recIP5 := env.doReq(http.MethodGet, "/api/traffic/ips?offset=200&limit=50&sortBy=totalDownload&sortOrder=desc", env.viewerTok, "")
+	var ipPage5 realtime.PaginatedIPStats
+	if err := json.Unmarshal(recIP5.Body.Bytes(), &ipPage5); err != nil {
+		t.Fatal(err)
+	}
+	if ipPage5.Total != 250 || len(ipPage5.Data) != 50 || ipPage5.Data[0].IP != "203.0.113.1" || ipPage5.Data[0].TotalDownload != 5050 {
+		t.Fatalf("IP page 5 (offset=200) unexpected: total=%d len=%d first=%+v", ipPage5.Total, len(ipPage5.Data), ipPage5.Data[0])
+	}
+}
+
+// TestWSTicketHardeningAndSettingsSecurityGuards 验证 S1/S2/S3 与 M5/S4/S7 HTTP 层约束。
+func TestWSTicketHardeningAndSettingsSecurityGuards(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	env := newTrafficTestEnv(t, now)
+
+	// 1. M5/S4：设置接口拒绝含 userinfo 或凭据 query 的 GeoIP URL，以及非 HTTPS 自定义下载源。
+	for _, body := range []string{
+		`{"geoip_mode":"online","geoip_online_api_url":"https://user:pass@api.example.com/ipinfo"}`,
+		`{"geoip_mode":"online","geoip_online_api_url":"https://api.example.com/ipinfo?token=secret"}`,
+		`{"geoip_mode":"local_first","geoip_download_source":"custom","geoip_custom_city_url":"http://dl.example.com/city.mmdb"}`,
+		`{"geoip_mode":"local_first","geoip_download_source":"custom","geoip_custom_city_url":"https://dl.example.com/city.mmdb?license_key=abc"}`,
+	} {
+		rec := env.doReq(http.MethodPut, "/api/traffic/settings", env.adminTok, body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for unsafe GeoIP URL payload %s, got %d %s", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. S7：禁止将 cloudflare 类型的 DDNS 密钥绑定为 geoip_maxmind_license_secret。
+	ddnsSec, err := env.secretSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+		Name: "cf-ddns-tok", Kind: "cloudflare", Value: "cf-token-value",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recWrongKind := env.doReq(http.MethodPut, "/api/traffic/settings", env.adminTok, fmt.Sprintf(`{
+		"geoip_mode": "local_first",
+		"geoip_maxmind_license_secret": %q
+	}`, ddnsSec.ID))
+	if recWrongKind.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when binding cloudflare secret to maxmind license, got %d %s", recWrongKind.Code, recWrongKind.Body.String())
+	}
+
+	// 3. S3：支持通过 Sec-WebSocket-Protocol: ohmynet-ticket.<ticket> 传递票据且不落入 URL query。
+	srv := httptest.NewServer(env.mux)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/traffic/ws"
+
+	recT := env.doReq(http.MethodPost, "/api/traffic/ws-ticket", env.viewerTok, "")
+	if recT.Code != http.StatusOK {
+		t.Fatalf("issue ticket failed: %d", recT.Code)
+	}
+	var tk traffic.WSTicketResponse
+	_ = json.Unmarshal(recT.Body.Bytes(), &tk)
+
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPClient:   srv.Client(),
+		HTTPHeader:   http.Header{"Origin": []string{srv.URL}},
+		Subprotocols: []string{"ohmynet-ticket." + tk.Ticket},
+	})
+	if err != nil {
+		t.Fatalf("WS connect via Sec-WebSocket-Protocol ticket failed: %v", err)
+	}
+	_ = conn.Close(websocket.StatusNormalClosure, "done")
+
+	// 4. S2：单用户并发 WS 连接数上限为 8，第 9 条应返回 429。
+	conns := make([]*websocket.Conn, 0, 8)
+	defer func() {
+		for _, c := range conns {
+			_ = c.CloseNow()
+		}
+	}()
+	for i := 0; i < 8; i++ {
+		r := env.doReq(http.MethodPost, "/api/traffic/ws-ticket", env.adminTok, "")
+		if r.Code != http.StatusOK {
+			t.Fatalf("ticket %d failed: %d", i, r.Code)
+		}
+		var tResp traffic.WSTicketResponse
+		_ = json.Unmarshal(r.Body.Bytes(), &tResp)
+		c, _, err := websocket.Dial(ctx, wsURL+"?ticket="+tResp.Ticket, &websocket.DialOptions{
+			HTTPClient: srv.Client(),
+			HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+		})
+		if err != nil {
+			t.Fatalf("conn %d failed: %v", i, err)
+		}
+		conns = append(conns, c)
+	}
+	r9 := env.doReq(http.MethodPost, "/api/traffic/ws-ticket", env.adminTok, "")
+	var t9 traffic.WSTicketResponse
+	_ = json.Unmarshal(r9.Body.Bytes(), &t9)
+	_, resp9, err9 := websocket.Dial(ctx, wsURL+"?ticket="+t9.Ticket, &websocket.DialOptions{
+		HTTPClient: srv.Client(),
+		HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+	})
+	if err9 == nil || resp9 == nil || resp9.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for 9th concurrent WS conn, got resp=%v err=%v", resp9, err9)
+	}
+
+	// 5. S1：单用户 1 分钟内超过 30 次票据申请应触发 429 限流。
+	hit429 := false
+	for i := 0; i < 35; i++ {
+		r := env.doReq(http.MethodPost, "/api/traffic/ws-ticket", env.viewerTok, "")
+		if r.Code == http.StatusTooManyRequests {
+			hit429 = true
+			break
+		}
+	}
+	if !hit429 {
+		t.Fatalf("expected 429 rate limit after >30 ticket requests per minute")
 	}
 }

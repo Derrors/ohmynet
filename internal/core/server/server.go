@@ -31,7 +31,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/traffic"
 	"github.com/Derrors/ohmynet/internal/traffic/importer"
 	"github.com/Derrors/ohmynet/internal/traffic/storage"
-	_ "github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	pbcmd "ganigeorgiev.com/pocketbase/pocketbase/cmd"
@@ -475,6 +475,22 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 // RegisterHooks 注册所有核心服务的 PocketBase 事件钩子。
 func RegisterHooks(svcs *Services) {
 	svcs.Audit.RegisterHooks()
+	if svcs.Traffic != nil && svcs.Traffic.App() != nil {
+		app := svcs.Traffic.App()
+		// B3：用户登出、改密（tokenKey 轮换）或被删除时，立即断开其活跃流量 WS（4003）并作废旧票据。
+		app.OnRecordAfterUpdateSuccess(migrations.CollectionUsers).BindFunc(func(e *core.RecordEvent) error {
+			if e.Record != nil {
+				svcs.Traffic.RevokeUserIfTokenKeyChanged(e.Record.Id, e.Record.TokenKey())
+			}
+			return e.Next()
+		})
+		app.OnRecordAfterDeleteSuccess(migrations.CollectionUsers).BindFunc(func(e *core.RecordEvent) error {
+			if e.Record != nil {
+				svcs.Traffic.RevokeUser(e.Record.Id)
+			}
+			return e.Next()
+		})
+	}
 }
 
 // RouteOptions 控制路由注册时的可选行为（如显式开启 CORS）。

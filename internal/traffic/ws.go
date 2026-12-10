@@ -26,10 +26,19 @@ import (
 )
 
 const (
-	wsBroadcastMinInterval = 1 * time.Second
-	wsWriteTimeout         = 5 * time.Second
-	wsReadLimitBytes       = 64 * 1024
+	wsBroadcastMinInterval     = 1 * time.Second
+	wsWriteTimeout             = 5 * time.Second
+	wsReadLimitBytes           = 64 * 1024
+	wsSubprotocolTicketPrefix  = "ohmynet-ticket."
+	maxPendingWSTicketsPerUser = 10
+	maxWSTicketsPerUserPerMin  = 30
+	wsTicketRateWindow         = 1 * time.Minute
+	maxWSConnsPerUser          = 8
+	wsSubscribeMinPushInterval = 250 * time.Millisecond
 )
+
+// ErrWSTicketRateLimited 表示单用户短时间内申请过多一次性 WS 票据（S1）。
+var ErrWSTicketRateLimited = errors.New("too many WebSocket ticket requests, please retry later")
 
 // WSTicketResponse 为 POST /api/traffic/ws-ticket 返回结构。
 type WSTicketResponse struct {
@@ -39,6 +48,7 @@ type WSTicketResponse struct {
 
 type wsTicket struct {
 	userID    string
+	tokenKey  string
 	expiresAt time.Time
 }
 
@@ -122,14 +132,16 @@ type wsClientState struct {
 }
 
 type wsClient struct {
-	id         uint64
-	userID     string
-	conn       *websocket.Conn
-	cancel     context.CancelFunc
-	sendCh     chan []byte // 1-slot 最新覆盖缓冲，防止慢浏览器撑爆内存或阻塞广播
-	mu         sync.Mutex
-	state      wsClientState
-	lastSentAt time.Time
+	id            uint64
+	userID        string
+	tokenKey      string
+	conn          *websocket.Conn
+	cancel        context.CancelFunc
+	sendCh        chan []byte // 1-slot 最新覆盖缓冲，防止慢浏览器撑爆内存或阻塞广播
+	mu            sync.Mutex
+	state         wsClientState
+	lastSentAt    time.Time
+	lastSubPushAt time.Time
 }
 
 func (c *wsClient) enqueue(payload []byte) {
@@ -152,8 +164,11 @@ func (c *wsClient) enqueue(payload []byte) {
 type WSServer struct {
 	svc *Service
 
-	ticketMu sync.Mutex
-	tickets  map[string]wsTicket
+	ticketMu      sync.Mutex
+	tickets       map[string]wsTicket
+	ticketOrder   []string            // FIFO 顺序，O(1) 均摊淘汰过期/超限票据（S1）
+	ticketsByUser map[string][]string // 每用户待用票据 FIFO，限制单用户最多 maxPendingWSTicketsPerUser 张
+	ticketRate    map[string][]time.Time
 
 	mu         sync.Mutex
 	closed     bool
@@ -166,10 +181,12 @@ type WSServer struct {
 
 func newWSServer(svc *Service) *WSServer {
 	s := &WSServer{
-		svc:        svc,
-		tickets:    make(map[string]wsTicket),
-		clients:    make(map[uint64]*wsClient),
-		lastPushAt: make(map[string]time.Time),
+		svc:           svc,
+		tickets:       make(map[string]wsTicket),
+		ticketsByUser: make(map[string][]string),
+		ticketRate:    make(map[string][]time.Time),
+		clients:       make(map[uint64]*wsClient),
+		lastPushAt:    make(map[string]time.Time),
 	}
 	if svc != nil && svc.realtime != nil {
 		s.unsubClear = svc.realtime.OnCleared(func(instanceID string) {
@@ -179,9 +196,10 @@ func newWSServer(svc *Service) *WSServer {
 	return s
 }
 
-// IssueTicket 为已登录用户签发 30 秒有效的一次性 WebSocket 握手票据。
-func (s *WSServer) IssueTicket(userID string) (WSTicketResponse, error) {
-	if strings.TrimSpace(userID) == "" {
+// IssueTicket 为已登录用户签发 30 秒有效、绑定当前 tokenKey 的一次性 WebSocket 握手票据（B3、S1）。
+func (s *WSServer) IssueTicket(userID, tokenKey string) (WSTicketResponse, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
 		return WSTicketResponse{}, errors.New("user ID required")
 	}
 	var raw [32]byte
@@ -192,31 +210,63 @@ func (s *WSServer) IssueTicket(userID string) (WSTicketResponse, error) {
 	now := s.svc.clock().UTC()
 
 	s.ticketMu.Lock()
-	for k, v := range s.tickets {
-		if !now.Before(v.expiresAt) {
-			delete(s.tickets, k)
+	// 1. 按用户滑动窗口限速（防止单 viewer 挤爆全局配额）。
+	cutoff := now.Add(-wsTicketRateWindow)
+	hist := s.ticketRate[userID]
+	keepFrom := 0
+	for keepFrom < len(hist) && !hist[keepFrom].After(cutoff) {
+		keepFrom++
+	}
+	hist = hist[keepFrom:]
+	if len(hist) >= maxWSTicketsPerUserPerMin {
+		s.ticketRate[userID] = hist
+		s.ticketMu.Unlock()
+		return WSTicketResponse{}, ErrWSTicketRateLimited
+	}
+	s.ticketRate[userID] = append(hist, now)
+
+	// 2. 均摊 O(1) 清理全局 FIFO 头部已消费或已过期的条目，不再全表遍历 map。
+	for len(s.ticketOrder) > 0 {
+		head := s.ticketOrder[0]
+		t, exists := s.tickets[head]
+		if !exists || !now.Before(t.expiresAt) {
+			delete(s.tickets, head)
+			s.ticketOrder = s.ticketOrder[1:]
+			continue
+		}
+		break
+	}
+
+	// 3. 限制单用户待用票据上限（10 张），超出时先清掉过期项，再淘汰该用户最早一张。
+	userList := s.ticketsByUser[userID]
+	validUserList := userList[:0]
+	for _, tk := range userList {
+		if t, ok := s.tickets[tk]; ok && now.Before(t.expiresAt) {
+			validUserList = append(validUserList, tk)
+		} else {
+			delete(s.tickets, tk)
 		}
 	}
-	if len(s.tickets) >= maxPendingWSTickets {
-		// 达到待用票据上限时清理最早过期的条目，防止内存膨胀。
-		var oldestKey string
-		var oldestExp time.Time
-		first := true
-		for k, v := range s.tickets {
-			if first || v.expiresAt.Before(oldestExp) {
-				oldestKey = k
-				oldestExp = v.expiresAt
-				first = false
-			}
-		}
-		if oldestKey != "" {
-			delete(s.tickets, oldestKey)
-		}
+	for len(validUserList) >= maxPendingWSTicketsPerUser {
+		evict := validUserList[0]
+		validUserList = validUserList[1:]
+		delete(s.tickets, evict)
 	}
+
+	// 4. 限制全局待用票据总数上限（1000 张），从 FIFO 头部 O(1) 淘汰最早条目。
+	for len(s.tickets) >= maxPendingWSTickets && len(s.ticketOrder) > 0 {
+		evict := s.ticketOrder[0]
+		s.ticketOrder = s.ticketOrder[1:]
+		delete(s.tickets, evict)
+	}
+
 	s.tickets[token] = wsTicket{
 		userID:    userID,
+		tokenKey:  tokenKey,
 		expiresAt: now.Add(wsTicketTTLSeconds * time.Second),
 	}
+	s.ticketOrder = append(s.ticketOrder, token)
+	s.ticketsByUser[userID] = append(validUserList, token)
 	s.ticketMu.Unlock()
 
 	return WSTicketResponse{
@@ -226,10 +276,10 @@ func (s *WSServer) IssueTicket(userID string) (WSTicketResponse, error) {
 }
 
 // ConsumeTicket 原子消费一张一次性票据；票据不存在、已使用或已过期均返回 false。
-func (s *WSServer) ConsumeTicket(token string) (string, bool) {
+func (s *WSServer) ConsumeTicket(token string) (wsTicket, bool) {
 	token = strings.TrimSpace(token)
 	if token == "" {
-		return "", false
+		return wsTicket{}, false
 	}
 	now := s.svc.clock().UTC()
 
@@ -241,9 +291,9 @@ func (s *WSServer) ConsumeTicket(token string) (string, bool) {
 	s.ticketMu.Unlock()
 
 	if !ok || !now.Before(t.expiresAt) {
-		return "", false
+		return wsTicket{}, false
 	}
-	return t.userID, true
+	return t, true
 }
 
 // VerifySameOrigin 强制校验浏览器的 Origin 请求头与 Host 同源，防御跨站 WebSocket 劫持（CSWSH）。
@@ -284,43 +334,98 @@ func normalizeHostPort(hostport, scheme string) string {
 	return net.JoinHostPort(strings.Trim(host, "[]"), port)
 }
 
+// extractAndRedactTicket 提取一次性票据（支持 ?ticket= 或 Sec-WebSocket-Protocol: ohmynet-ticket.<t>），
+// 并立即从 r.URL.RawQuery 与 r.RequestURI 中剥离 ticket 参数，避免 PocketBase 请求日志明文记录票据（S3）。
+func extractAndRedactTicket(r *http.Request) (ticket string, matchedSubprotocol string) {
+	if r.URL != nil && r.URL.RawQuery != "" {
+		q := r.URL.Query()
+		if v := strings.TrimSpace(q.Get("ticket")); v != "" {
+			ticket = v
+		}
+		if q.Has("ticket") {
+			q.Del("ticket")
+			r.URL.RawQuery = q.Encode()
+			r.RequestURI = r.URL.RequestURI()
+		}
+	}
+	if ticket != "" {
+		return ticket, ""
+	}
+	for _, hdr := range r.Header.Values("Sec-WebSocket-Protocol") {
+		for _, part := range strings.Split(hdr, ",") {
+			p := strings.TrimSpace(part)
+			if strings.HasPrefix(p, wsSubprotocolTicketPrefix) {
+				if t := strings.TrimSpace(strings.TrimPrefix(p, wsSubprotocolTicketPrefix)); t != "" {
+					return t, p
+				}
+			}
+		}
+	}
+	return "", ""
+}
+
 // ServeHTTP 处理 GET /api/traffic/ws 握手与连接生命周期。
 func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 0. 无论后续成功或拒绝，第一时间从 URL 中剥离 ?ticket= 避免落入 PocketBase 请求日志（S3）。
+	ticket, matchedProto := extractAndRedactTicket(r)
+
 	// 1. 先执行同源校验，避免跨站攻击探测或消耗一次性票据。
 	if !VerifySameOrigin(r) {
 		http.Error(w, "cross-origin WebSocket connection rejected", http.StatusForbidden)
 		return
 	}
 
-	// 2. 强制要求一次性 ticket 参数；绝不接受 ?token= 长期凭据。
-	ticket := r.URL.Query().Get("ticket")
+	// 2. 强制要求一次性 ticket；绝不接受 ?token= 长期凭据。
 	if ticket == "" {
 		http.Error(w, "WebSocket ticket is required", http.StatusUnauthorized)
 		return
 	}
-	userID, ok := s.ConsumeTicket(ticket)
+	tk, ok := s.ConsumeTicket(ticket)
 	if !ok {
 		http.Error(w, "invalid or expired WebSocket ticket", http.StatusUnauthorized)
 		return
 	}
 
-	// 3. 确认绑定用户仍然有效（未被删除）。
+	// 3. 确认绑定用户仍然有效且 tokenKey 未变化（登出/改密/删号后旧票据立即失效，B3）。
+	currentTokenKey := tk.tokenKey
 	if s.svc.app != nil {
-		if _, err := s.svc.app.FindRecordById("users", userID); err != nil {
+		rec, err := s.svc.app.FindRecordById("users", tk.userID)
+		if err != nil {
 			http.Error(w, "user no longer valid", http.StatusUnauthorized)
+			return
+		}
+		currentTokenKey = rec.TokenKey()
+		if tk.tokenKey != "" && currentTokenKey != tk.tokenKey {
+			http.Error(w, "WebSocket ticket revoked after session change", http.StatusUnauthorized)
 			return
 		}
 	}
 
+	// 4. 检查服务关闭状态与单用户并发连接上限（S2）。
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
 		return
 	}
+	userConns := 0
+	for _, cl := range s.clients {
+		if cl.userID == tk.userID {
+			userConns++
+		}
+	}
+	if userConns >= maxWSConnsPerUser {
+		s.mu.Unlock()
+		http.Error(w, "too many concurrent WebSocket connections for user", http.StatusTooManyRequests)
+		return
+	}
 	s.mu.Unlock()
 
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{})
+	acceptOpts := &websocket.AcceptOptions{}
+	if matchedProto != "" {
+		acceptOpts.Subprotocols = []string{matchedProto}
+	}
+	conn, err := websocket.Accept(w, r, acceptOpts)
 	if err != nil {
 		return
 	}
@@ -328,10 +433,11 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	connCtx, cancel := context.WithCancel(context.Background())
 	client := &wsClient{
-		userID: userID,
-		conn:   conn,
-		cancel: cancel,
-		sendCh: make(chan []byte, 1),
+		userID:   tk.userID,
+		tokenKey: currentTokenKey,
+		conn:     conn,
+		cancel:   cancel,
+		sendCh:   make(chan []byte, 1),
 		state: wsClientState{
 			includeSummary: true,
 			summaryFields:  defaultSummaryFieldMask(),
@@ -343,6 +449,19 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		cancel()
 		_ = conn.CloseNow()
+		return
+	}
+	// 再次在锁下核对并发连接数上限，防止并发握手同时放行超限。
+	userConns = 0
+	for _, cl := range s.clients {
+		if cl.userID == tk.userID {
+			userConns++
+		}
+	}
+	if userConns >= maxWSConnsPerUser {
+		s.mu.Unlock()
+		cancel()
+		_ = conn.Close(websocket.StatusPolicyViolation, "too many concurrent connections")
 		return
 	}
 	s.nextID++
@@ -383,7 +502,7 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 建立连接后立即推送首帧快照。
 	s.pushClientStats(connCtx, client, true)
 
-	// 读循环：处理 ping 与 subscribe 消息。
+	// 读循环：处理 ping 与 subscribe 消息（subscribe 触发同步推送受最小间隔节流，S2）。
 	for {
 		_, data, err := conn.Read(connCtx)
 		if err != nil {
@@ -402,7 +521,16 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			client.enqueue(pong)
 		case "subscribe":
 			if s.applySubscribe(client, msg) {
-				s.pushClientStats(connCtx, client, true)
+				now := s.svc.clock().UTC()
+				client.mu.Lock()
+				allowPush := client.lastSubPushAt.IsZero() || now.Sub(client.lastSubPushAt) >= wsSubscribeMinPushInterval
+				if allowPush {
+					client.lastSubPushAt = now
+				}
+				client.mu.Unlock()
+				if allowPush {
+					s.pushClientStats(connCtx, client, true)
+				}
 			}
 		}
 	}
@@ -776,7 +904,7 @@ func (s *WSServer) pushClientStats(ctx context.Context, c *wsClient, force bool)
 	c.enqueue(payload)
 }
 
-// RevokeUser 断开指定用户的全部活跃 WebSocket 连接并作废其尚未使用的票据（如登出或改密时调用，对应 neko-master websocket.server.auth.test.ts）。
+// RevokeUser 断开指定用户的全部活跃 WebSocket 连接并作废其尚未使用的票据（如删号时调用，对应 neko-master websocket.server.auth.test.ts）。
 func (s *WSServer) RevokeUser(userID string) int {
 	s.ticketMu.Lock()
 	for k, v := range s.tickets {
@@ -784,12 +912,54 @@ func (s *WSServer) RevokeUser(userID string) int {
 			delete(s.tickets, k)
 		}
 	}
+	delete(s.ticketsByUser, userID)
 	s.ticketMu.Unlock()
 
 	s.mu.Lock()
 	var victim []*wsClient
 	for _, c := range s.clients {
 		if c.userID == userID {
+			victim = append(victim, c)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, c := range victim {
+		go func(cl *wsClient) {
+			_ = cl.conn.Close(websocket.StatusCode(4003), "Session revoked")
+			cl.cancel()
+		}(c)
+	}
+	return len(victim)
+}
+
+// RevokeUserIfTokenKeyChanged 在用户 tokenKey 变更（登出、改密）时断开所有绑定旧 tokenKey 的活跃连接并作废旧票据（B3）。
+func (s *WSServer) RevokeUserIfTokenKeyChanged(userID, currentTokenKey string) int {
+	s.ticketMu.Lock()
+	for k, v := range s.tickets {
+		if v.userID == userID && (currentTokenKey == "" || v.tokenKey != currentTokenKey) {
+			delete(s.tickets, k)
+		}
+	}
+	if list, ok := s.ticketsByUser[userID]; ok {
+		kept := list[:0]
+		for _, k := range list {
+			if _, exists := s.tickets[k]; exists {
+				kept = append(kept, k)
+			}
+		}
+		if len(kept) == 0 {
+			delete(s.ticketsByUser, userID)
+		} else {
+			s.ticketsByUser[userID] = kept
+		}
+	}
+	s.ticketMu.Unlock()
+
+	s.mu.Lock()
+	var victim []*wsClient
+	for _, c := range s.clients {
+		if c.userID == userID && (currentTokenKey == "" || c.tokenKey != currentTokenKey) {
 			victim = append(victim, c)
 		}
 	}

@@ -189,53 +189,6 @@ func (r *Router) ResolveCountryFactTable(startTime, endTime time.Time) FactTable
 	return spec
 }
 
-// ResolveFactTableSplit 将超过 2 小时且跨越当前小时的查询拆分为「已完成小时段 + 当前小时分钟尾段」。
-func (r *Router) ResolveFactTableSplit(startTime, endTime time.Time) []FactTableSpec {
-	rangeMS := endTime.UnixMilli() - startTime.UnixMilli()
-	if rangeMS <= TwoHoursMS && !r.IsBeforeMinuteRetention(startTime.UnixMilli(), r.clock().UTC().UnixMilli()) {
-		return []FactTableSpec{{
-			Table:    "minute_dim_stats",
-			TimeCol:  "minute",
-			StartKey: normalize.ToMinuteKey(startTime),
-			EndKey:   normalize.ToMinuteKey(endTime),
-		}}
-	}
-
-	now := r.clock().UTC()
-	currentHourStart := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, time.UTC)
-
-	if endTime.Before(currentHourStart) {
-		return []FactTableSpec{{
-			Table:    "hourly_dim_stats",
-			TimeCol:  "hour",
-			StartKey: normalize.ToHourKey(startTime),
-			EndKey:   normalize.ToHourKey(endTime),
-		}}
-	}
-
-	var segs []FactTableSpec
-	if startTime.Before(currentHourStart) {
-		lastCompletedHour := currentHourStart.Add(-time.Millisecond)
-		segs = append(segs, FactTableSpec{
-			Table:    "hourly_dim_stats",
-			TimeCol:  "hour",
-			StartKey: normalize.ToHourKey(startTime),
-			EndKey:   normalize.ToHourKey(lastCompletedHour),
-		})
-	}
-	minSegStart := currentHourStart
-	if !startTime.Before(currentHourStart) {
-		minSegStart = startTime
-	}
-	segs = append(segs, FactTableSpec{
-		Table:    "minute_dim_stats",
-		TimeCol:  "minute",
-		StartKey: normalize.ToMinuteKey(minSegStart),
-		EndKey:   normalize.ToMinuteKey(endTime),
-	})
-	return segs
-}
-
 // ShouldIncludeRealtime 判断给定时间范围是否接近当前时间（默认 120s 宽限），决定是否合并内存实时增量。
 func (r *Router) ShouldIncludeRealtime(tr TimeRange) bool {
 	if !tr.Active {

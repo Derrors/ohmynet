@@ -249,6 +249,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return svc, nil
 }
 
+// App 返回底层 PocketBase App 实例（供 server.RegisterHooks 挂载用户生命周期钩子）。
+func (s *Service) App() core.App { return s.app }
+
 // DB 返回底层 traffic.db 封装（供测试与诊断检查使用）。
 func (s *Service) DB() *storage.DB { return s.db }
 
@@ -418,10 +421,10 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in
 	}
 	if norm.GeoIPMaxMindLicenseSecret != "" && s.secrets != nil {
 		if getter, ok := s.secrets.(interface {
-			Get(ctx context.Context, id string) (secret.Metadata, error)
+			Get(ctx context.Context, id string) (*secret.Metadata, error)
 		}); ok {
 			meta, err := getter.Get(ctx, norm.GeoIPMaxMindLicenseSecret)
-			if err != nil {
+			if err != nil || meta == nil {
 				return SettingsResponse{}, fmt.Errorf("%w: referenced geoip_maxmind_license_secret %q not found", ErrInvalidSettings, norm.GeoIPMaxMindLicenseSecret)
 			}
 			kind := strings.ToLower(strings.TrimSpace(meta.Kind))
@@ -630,12 +633,10 @@ func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr q
 		ruleStats = s.realtime.MergeRules(inst.ID, ruleStats)
 	}
 
+	// hourlyStats 与 neko-master stats.service.ts:277 保持一致，直接读取落库小时统计（不合并未刷盘内存增量）。
 	hourlyStats, err := s.repo.GetHourlyStats(ctx, inst.ID, 24, tr.Start, tr.End)
 	if err != nil {
 		return realtime.StatsSummary{}, err
-	}
-	if includeRT {
-		hourlyStats = s.realtime.MergeHourly(inst.ID, hourlyStats, 24)
 	}
 
 	todayUp, todayDown, err := s.repo.GetTrafficInRange(ctx, inst.ID, tr.Start, tr.End)
@@ -673,7 +674,7 @@ func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr q
 	}, nil
 }
 
-// GetGlobalSummary 查询所有实例的全局流量汇总并合并全局实时增量。
+// GetGlobalSummary 查询所有实例的全局流量汇总（与 neko-master stats.service.ts:464 一致，直接读库不合并实时增量）。
 func (s *Service) GetGlobalSummary(ctx context.Context) (realtime.GlobalSummary, error) {
 	instCount := 0
 	if s.mihomo != nil {
@@ -681,57 +682,43 @@ func (s *Service) GetGlobalSummary(ctx context.Context) (realtime.GlobalSummary,
 			instCount = len(list)
 		}
 	}
-	glob, err := s.repo.GetGlobalSummary(ctx, instCount)
-	if err != nil {
-		return realtime.GlobalSummary{}, err
-	}
-	up, down, conns := s.realtime.GlobalSummaryDelta()
-	glob.TotalUpload += up
-	glob.TotalDownload += down
-	glob.TotalConnections += conns
-	return glob, nil
+	return s.repo.GetGlobalSummary(ctx, instCount)
 }
 
-// GetDomainsPaginated 分页查询域名统计并按需合并实时增量。
+// GetDomainsPaginated 分页查询域名统计并按需合并实时增量（对齐 neko-master stats.service.ts:470-490，B1）。
 func (s *Service) GetDomainsPaginated(ctx context.Context, instanceID string, tr query.TimeRange, opts realtime.PageOptions) (realtime.PaginatedDomainStats, error) {
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
 		unlock := s.LockInstanceRead(instanceID)
 		defer unlock()
-		dbRes, err := s.repo.GetDomainStatsPaginated(ctx, instanceID, realtime.PageOptions{
-			Offset:    0,
-			Limit:     5000,
-			SortBy:    opts.SortBy,
-			SortOrder: opts.SortOrder,
-			Search:    opts.Search,
-		}, tr.Start, tr.End)
-		if err != nil {
-			return realtime.PaginatedDomainStats{Data: []realtime.DomainStats{}}, err
-		}
-		return s.realtime.MergeDomainsPage(instanceID, dbRes.Data, opts), nil
 	}
-	return s.repo.GetDomainStatsPaginated(ctx, instanceID, opts, tr.Start, tr.End)
+	dbRes, err := s.repo.GetDomainStatsPaginated(ctx, instanceID, opts, tr.Start, tr.End)
+	if err != nil {
+		return realtime.PaginatedDomainStats{Data: []realtime.DomainStats{}}, err
+	}
+	if includeRT {
+		return s.realtime.MergeDomainsPage(instanceID, dbRes, opts), nil
+	}
+	return dbRes, nil
 }
 
-// GetIPsPaginated 分页查询目标 IP 统计并按需合并实时增量与 GeoIP 缓存。
+// GetIPsPaginated 分页查询目标 IP 统计并按需合并实时增量与 GeoIP 缓存（对齐 neko-master stats.service.ts:537-557，B1）。
 func (s *Service) GetIPsPaginated(ctx context.Context, instanceID string, tr query.TimeRange, opts realtime.PageOptions) (realtime.PaginatedIPStats, error) {
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
 		unlock := s.LockInstanceRead(instanceID)
 		defer unlock()
-		dbRes, err := s.repo.GetIPStatsPaginated(ctx, instanceID, realtime.PageOptions{
-			Offset:    0,
-			Limit:     5000,
-			SortBy:    opts.SortBy,
-			SortOrder: opts.SortOrder,
-			Search:    opts.Search,
-		}, tr.Start, tr.End)
-		if err != nil {
-			return realtime.PaginatedIPStats{Data: []realtime.IPStats{}}, err
-		}
-		merged := s.realtime.MergeIPsPage(instanceID, dbRes.Data, opts)
+	}
+	dbRes, err := s.repo.GetIPStatsPaginated(ctx, instanceID, opts, tr.Start, tr.End)
+	if err != nil {
+		return realtime.PaginatedIPStats{Data: []realtime.IPStats{}}, err
+	}
+	if includeRT {
+		merged := s.realtime.MergeIPsPage(instanceID, dbRes, opts)
 		merged.Data = s.repo.PopulateGeoIPs(ctx, merged.Data)
 		return merged, nil
 	}
-	return s.repo.GetIPStatsPaginated(ctx, instanceID, opts, tr.Start, tr.End)
+	return dbRes, nil
 }
 
 // GetProxyStats 查询代理统计并按首跳合并实时增量。
@@ -926,21 +913,25 @@ func (s *Service) GetDeviceIPs(ctx context.Context, instanceID, sourceIP string,
 	return base, nil
 }
 
-// GetHourlyStats 查询小时统计并合并实时增量。
+// GetHourlyStats 查询小时统计（与 neko-master stats.service.ts:1428 一致，直接读库）。
 func (s *Service) GetHourlyStats(ctx context.Context, instanceID string, tr query.TimeRange, hours int) ([]realtime.HourlyStats, error) {
-	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
+	return s.repo.GetHourlyStats(ctx, instanceID, hours, tr.Start, tr.End)
+}
+
+// RevokeUser 断开指定用户的全部活跃流量 WebSocket 连接并作废其所有未消费票据（B3）。
+func (s *Service) RevokeUser(userID string) int {
+	if s == nil || s.ws == nil {
+		return 0
 	}
-	base, err := s.repo.GetHourlyStats(ctx, instanceID, hours, tr.Start, tr.End)
-	if err != nil {
-		return nil, err
+	return s.ws.RevokeUser(userID)
+}
+
+// RevokeUserIfTokenKeyChanged 仅断开并作废与当前用户 tokenKey 不匹配的旧会话 WS 与票据（B3）。
+func (s *Service) RevokeUserIfTokenKeyChanged(userID, currentTokenKey string) int {
+	if s == nil || s.ws == nil {
+		return 0
 	}
-	if includeRT {
-		return s.realtime.MergeHourly(instanceID, base, hours), nil
-	}
-	return base, nil
+	return s.ws.RevokeUserIfTokenKeyChanged(userID, currentTokenKey)
 }
 
 // GetTrafficTrend 查询原始粒度流量趋势并合并实时增量。

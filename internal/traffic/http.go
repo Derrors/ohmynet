@@ -553,8 +553,11 @@ func (s *Service) handleIssueWSTicket(e *core.RequestEvent) error {
 	if e.Auth == nil {
 		return e.JSON(http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 	}
-	res, err := s.ws.IssueTicket(e.Auth.Id)
+	res, err := s.ws.IssueTicket(e.Auth.Id, e.Auth.TokenKey())
 	if err != nil {
+		if errors.Is(err, ErrWSTicketRateLimited) {
+			return e.JSON(http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+		}
 		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
 	return e.JSON(http.StatusOK, res)

@@ -639,7 +639,8 @@ func (r *Repository) GetIPStatsPaginated(ctx context.Context, instanceID string,
 		SELECT i.ip, i.domains, i.total_upload, i.total_download, i.total_connections, i.last_seen,
 		       COALESCE(i.asn, g.asn),
 		       %s,
-		       i.chains
+		       i.chains,
+		       i.rules
 		FROM ip_stats i
 		LEFT JOIN geoip_cache g ON i.ip = g.ip
 		%s
@@ -652,7 +653,7 @@ func (r *Repository) GetIPStatsPaginated(ctx context.Context, instanceID string,
 		return realtime.PaginatedIPStats{Data: []realtime.IPStats{}}, err
 	}
 	defer rows.Close()
-	withRaw, err := scanAllTimeIPs(rows)
+	withRaw, err := r.scanFullIPsWithRules(ctx, instanceID, rows)
 	return realtime.PaginatedIPStats{Data: stripRawGeo(withRaw), Total: total}, err
 }
 

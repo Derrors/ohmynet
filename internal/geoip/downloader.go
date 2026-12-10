@@ -82,10 +82,10 @@ func (s *Service) DownloadMMDB(ctx context.Context) (*DownloadResult, error) {
 			return nil, errors.New("secret store unavailable")
 		}
 		if getter, ok := s.secrets.(interface {
-			Get(ctx context.Context, id string) (secret.Metadata, error)
+			Get(ctx context.Context, id string) (*secret.Metadata, error)
 		}); ok {
 			meta, err := getter.Get(ctx, secID)
-			if err != nil {
+			if err != nil || meta == nil {
 				return nil, fmt.Errorf("lookup maxmind license secret: %w", err)
 			}
 			kind := strings.ToLower(strings.TrimSpace(meta.Kind))
