@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -1162,5 +1163,210 @@ func TestFrontendHTMLCSPHeaderAndDeviceRouteWiring(t *testing.T) {
 	mux.ServeHTTP(recDev, reqDev)
 	if recDev.Code != http.StatusUnauthorized {
 		t.Fatalf("GET /api/devices without auth expected 401, got %d", recDev.Code)
+	}
+}
+
+// TestAPICreatedMihomoInstanceExactReconciliation 验证 R2-M1：
+// 通过 HTTP POST /api/mihomo/instances 动态创建并启用实例后，仅建立 1 条 Hub WS 订阅、
+// 仅运行 1 个采集器，且 summary 与 chain-flow-all DAG 每个节点的字节与连接数与上游流精确对账（零重复计数）。
+func TestAPICreatedMihomoInstanceExactReconciliation(t *testing.T) {
+	app, svcs, mux := setupServerTestEnv(t)
+
+	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	adminRec := core.NewRecord(usersCol)
+	adminRec.SetEmail("r2m1-admin@example.com")
+	adminRec.SetPassword("StrongPass123!")
+	adminRec.Set("role", "admin")
+	if err := app.Save(adminRec); err != nil {
+		t.Fatal(err)
+	}
+	adminTok, err := adminRec.NewAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wsConnects atomic.Int64
+	var activeWS atomic.Int64
+	var maxConcurrentWS atomic.Int64
+	allSent := make(chan struct{})
+	var closeSent atomic.Bool
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/version" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":"mock-r2m1","meta":true}`))
+			return
+		}
+		if r.URL.Path != "/connections" {
+			http.NotFound(w, r)
+			return
+		}
+		wsConnects.Add(1)
+		cur := activeWS.Add(1)
+		for {
+			prev := maxConcurrentWS.Load()
+			if cur <= prev || maxConcurrentWS.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer activeWS.Add(-1)
+
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		// 使用略晚于建连的时间戳，确保全部 3 条连接均被正常计入（而非基线化）
+		start := time.Now().UTC().Add(50 * time.Millisecond).Format(time.RFC3339Nano)
+		frames := []string{
+			`{"downloadTotal":30000,"uploadTotal":3000,"connections":[` +
+				`{"id":"c1","metadata":{"network":"tcp","sourceIP":"192.0.2.10","destinationIP":"198.51.100.1","host":"a.example.com"},"upload":1000,"download":10000,"start":"` + start + `","chains":["NodeUS-01","Auto","Proxy"],"rule":"RuleSet","rulePayload":"Global"},` +
+				`{"id":"c2","metadata":{"network":"tcp","sourceIP":"192.0.2.10","destinationIP":"198.51.100.2","host":"b.example.com"},"upload":1000,"download":10000,"start":"` + start + `","chains":["NodeJP-02","Auto","Proxy"],"rule":"RuleSet","rulePayload":"Media"},` +
+				`{"id":"c3","metadata":{"network":"tcp","sourceIP":"192.0.2.11","destinationIP":"198.51.100.3","host":"c.example.com"},"upload":1000,"download":10000,"start":"` + start + `","chains":["DIRECT"],"rule":"Match","rulePayload":""}` +
+				`]}`,
+			`{"downloadTotal":60000,"uploadTotal":6000,"connections":[` +
+				`{"id":"c1","metadata":{"network":"tcp","sourceIP":"192.0.2.10","destinationIP":"198.51.100.1","host":"a.example.com"},"upload":3000,"download":30000,"start":"` + start + `","chains":["NodeUS-01","Auto","Proxy"],"rule":"RuleSet","rulePayload":"Global"},` +
+				`{"id":"c2","metadata":{"network":"tcp","sourceIP":"192.0.2.10","destinationIP":"198.51.100.2","host":"b.example.com"},"upload":2000,"download":20000,"start":"` + start + `","chains":["NodeJP-02","Auto","Proxy"],"rule":"RuleSet","rulePayload":"Media"},` +
+				`{"id":"c3","metadata":{"network":"tcp","sourceIP":"192.0.2.11","destinationIP":"198.51.100.3","host":"c.example.com"},"upload":1000,"download":10000,"start":"` + start + `","chains":["DIRECT"],"rule":"Match","rulePayload":""}` +
+				`]}`,
+		}
+		for _, f := range frames {
+			if err := conn.Write(r.Context(), websocket.MessageText, []byte(f)); err != nil {
+				return
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		if closeSent.CompareAndSwap(false, true) {
+			close(allSent)
+		}
+		for {
+			if _, _, err := conn.Read(r.Context()); err != nil {
+				return
+			}
+		}
+	}))
+	defer mockSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svcs.Traffic.Start(ctx)
+
+	// 1. 通过 HTTP API 动态创建并启用 mihomo 实例
+	createBody := `{"name":"API Created Mock","controller_url":"` + mockSrv.URL + `","enabled":true,"collect_traffic":true}`
+	createReq := httptest.NewRequest(http.MethodPost, "/api/mihomo/instances", strings.NewReader(createBody))
+	createReq.Header.Set("Authorization", "Bearer "+adminTok)
+	createReq.Header.Set("Content-Type", "application/json")
+	createRec := httptest.NewRecorder()
+	mux.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/mihomo/instances failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil || created.ID == "" {
+		t.Fatalf("invalid create response: %s", createRec.Body.String())
+	}
+
+	// 等待 2 帧全部发出并被采集器处理
+	select {
+	case <-allSent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for mock frames")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		sReq := httptest.NewRequest(http.MethodGet, "/api/traffic/summary?instance="+created.ID, nil)
+		sReq.Header.Set("Authorization", "Bearer "+adminTok)
+		sRec := httptest.NewRecorder()
+		mux.ServeHTTP(sRec, sReq)
+		var sum struct {
+			TotalDownload    int64 `json:"totalDownload"`
+			TotalUpload      int64 `json:"totalUpload"`
+			TotalConnections int64 `json:"totalConnections"`
+		}
+		if err := json.Unmarshal(sRec.Body.Bytes(), &sum); err == nil && sum.TotalDownload == 60000 {
+			if sum.TotalUpload != 6000 || sum.TotalConnections != 3 {
+				t.Fatalf("unexpected summary totals: %+v", sum)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for exact summary 60000/6000/3, last=%s", sRec.Body.String())
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	// 2. 断言创建后仅存在 1 次 WS 连接且最大并发连接数为 1（绝无重复采集器或重复订阅）
+	if got := wsConnects.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 WS connect after POST create, got %d", got)
+	}
+	if got := maxConcurrentWS.Load(); got != 1 {
+		t.Fatalf("expected max concurrent WS == 1, got %d", got)
+	}
+
+	// 3. 验证 chain-flow-all DAG 每个节点的非对称字节分配与连接数完全精确
+	dagReq := httptest.NewRequest(http.MethodGet, "/api/traffic/rules/chain-flow-all?instance="+created.ID, nil)
+	dagReq.Header.Set("Authorization", "Bearer "+adminTok)
+	dagRec := httptest.NewRecorder()
+	mux.ServeHTTP(dagRec, dagReq)
+	if dagRec.Code != http.StatusOK {
+		t.Fatalf("GET chain-flow-all failed: %d %s", dagRec.Code, dagRec.Body.String())
+	}
+	var dag struct {
+		Nodes []struct {
+			Name             string `json:"name"`
+			TotalDownload    int64  `json:"totalDownload"`
+			TotalUpload      int64  `json:"totalUpload"`
+			TotalConnections int64  `json:"totalConnections"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(dagRec.Body.Bytes(), &dag); err != nil {
+		t.Fatalf("decode chain-flow-all: %v", err)
+	}
+	wantNodes := map[string][3]int64{
+		"Proxy":     {50000, 5000, 2},
+		"Auto":      {50000, 5000, 2},
+		"NodeUS-01": {30000, 3000, 1},
+		"NodeJP-02": {20000, 2000, 1},
+		"Match":     {10000, 1000, 1},
+		"DIRECT":    {10000, 1000, 1},
+	}
+	if len(dag.Nodes) != len(wantNodes) {
+		t.Fatalf("expected %d DAG nodes, got %d: %+v", len(wantNodes), len(dag.Nodes), dag.Nodes)
+	}
+	for _, n := range dag.Nodes {
+		want, ok := wantNodes[n.Name]
+		if !ok {
+			t.Fatalf("unexpected DAG node %q", n.Name)
+		}
+		got := [3]int64{n.TotalDownload, n.TotalUpload, n.TotalConnections}
+		if got != want {
+			t.Fatalf("DAG node %q mismatch: got (down=%d, up=%d, conns=%d), want %+v",
+				n.Name, got[0], got[1], got[2], want)
+		}
+	}
+
+	// 4. 更新实例元数据（PUT）只触发单连接重载，重载后活跃 WS 连接数仍保持 1（旧连接被关闭，不会叠加双连接）
+	updateBody := `{"name":"API Created Mock Renamed","controller_url":"` + mockSrv.URL + `","enabled":true,"collect_traffic":true}`
+	updReq := httptest.NewRequest(http.MethodPut, "/api/mihomo/instances/"+created.ID, strings.NewReader(updateBody))
+	updReq.Header.Set("Authorization", "Bearer "+adminTok)
+	updReq.Header.Set("Content-Type", "application/json")
+	updRec := httptest.NewRecorder()
+	mux.ServeHTTP(updRec, updReq)
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/mihomo/instances failed: %d %s", updRec.Code, updRec.Body.String())
+	}
+	reloadDeadline := time.Now().Add(3 * time.Second)
+	for {
+		if activeWS.Load() == 1 && wsConnects.Load() == 2 {
+			break
+		}
+		if time.Now().After(reloadDeadline) {
+			t.Fatalf("expected activeWS==1 and wsConnects==2 after PUT reload, got active=%d total=%d", activeWS.Load(), wsConnects.Load())
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }

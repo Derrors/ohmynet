@@ -845,14 +845,16 @@ function FlowRenderer({
     const duration = isFirstRender.current ? 0 : 400;
     isFirstRender.current = false;
 
+    // @xyflow/react v13 interprets numeric padding as pixels (Math.floor(0.15) === 0px),
+    // whereas string percentage "15%" matches neko-master's v12 `padding: 0.15` (15% of viewport).
     const doFitView = () => {
       if (showAll || !activeIndices) {
-        fitView({ duration, padding: 0.15 });
+        fitView({ duration, padding: "15%" });
       } else {
         fitView({
           nodes: activeIndices.nodeIndices.map((i) => ({ id: String(i) })),
           duration,
-          padding: 0.15,
+          padding: "15%",
         });
       }
     };
@@ -901,12 +903,12 @@ function FlowRenderer({
     if (!reactFlowReady.current) return;
     const doFitView = () => {
       if (showAll || !activeIndices) {
-        fitView({ duration: 300, padding: 0.15 });
+        fitView({ duration: 300, padding: "15%" });
       } else {
         fitView({
           nodes: activeIndices.nodeIndices.map((i) => ({ id: String(i) })),
           duration: 300,
-          padding: 0.15,
+          padding: "15%",
         });
       }
     };
