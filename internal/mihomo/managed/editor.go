@@ -160,6 +160,7 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 	var beforeManaged []ManagedItem
 	var effectiveDirectVals []string
 	var appendAtEOF []rawLine
+	eofBlockScalar := endsWithUnterminatedBlockScalar(root, lines)
 
 	// -------------------------------------------------------------------------
 	// 1. rule_direct -> rules:（插到最前面，按 value 排序）
@@ -317,6 +318,9 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 				if anchorErr != nil {
 					return nil, anchorErr
 				}
+				if eofBlockScalar && anchorLineIdx == len(lines)-1 {
+					anchorLineIdx = fKey.Line - 1
+				}
 				secChanges, removedAll := applyAppendSectionEdits(KindFakeIPFilter, managedInFile, filteredDesired, itemIndent, defaultEOL, anchorLineIdx, deleteSet, insertAfter)
 				changes = append(changes, secChanges...)
 
@@ -334,6 +338,9 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 				anchorLineIdx, anchorErr := nodeEndLineIndex(dnsKey, dnsVal, lines, root)
 				if anchorErr != nil {
 					return nil, anchorErr
+				}
+				if eofBlockScalar && anchorLineIdx == len(lines)-1 {
+					anchorLineIdx = dnsKey.Line - 1
 				}
 
 				newLines := make([]rawLine, 0, len(fakeDesired)+1)
@@ -447,6 +454,9 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 			if anchorErr != nil {
 				return nil, anchorErr
 			}
+			if eofBlockScalar && anchorLineIdx == len(lines)-1 {
+				anchorLineIdx = rKey.Line - 1
+			}
 			secChanges, removedAll := applyAppendSectionEdits(KindRouteExclude, managedInFile, filteredDesired, itemIndent, defaultEOL, anchorLineIdx, deleteSet, insertAfter)
 			changes = append(changes, secChanges...)
 
@@ -459,6 +469,9 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 			anchorLineIdx, anchorErr := nodeEndLineIndex(tunKey, tunVal, lines, root)
 			if anchorErr != nil {
 				return nil, anchorErr
+			}
+			if eofBlockScalar && anchorLineIdx == len(lines)-1 {
+				anchorLineIdx = tunKey.Line - 1
 			}
 
 			newLines := make([]rawLine, 0, len(routeDesired)+1)
@@ -491,8 +504,14 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 		}
 	}
 
-	// 应用全部行删除与行插入（保留非托管行每一个原始字节）
-	outBody := renderEditedLines(lines, deleteSet, insertAfter, appendAtEOF, defaultEOL)
+	// 应用全部行删除与行插入（保留非托管行每一个原始字节）。
+	// 当文件末尾是没有尾换行的 literal/folded 块标量时，不能在 EOF 补换行追加新顶级段
+	// （否则会改变该块标量的解码值，多出一个尾换行）；改为插入到首个顶级键之前。
+	prependAt := -1
+	if eofBlockScalar && len(appendAtEOF) > 0 && len(root.Content) > 0 && root.Content[0].Line >= 1 {
+		prependAt = root.Content[0].Line - 1
+	}
+	outBody := renderEditedLines(lines, deleteSet, insertAfter, appendAtEOF, prependAt, defaultEOL)
 	var outBytes []byte
 	if hasBOM {
 		outBytes = make([]byte, 0, len(utf8BOM)+len(outBody))
@@ -697,11 +716,40 @@ func splitRawLines(s string) ([]rawLine, string) {
 	return out, defaultEOL
 }
 
-func renderEditedLines(lines []rawLine, deleteSet map[int]bool, insertAfter map[int][]rawLine, appendAtEOF []rawLine, defaultEOL string) []byte {
+func endsWithUnterminatedBlockScalar(root *yaml.Node, lines []rawLine) bool {
+	if root == nil || len(lines) == 0 || lines[len(lines)-1].eol != "" {
+		return false
+	}
+	cur := root
+	for cur != nil {
+		switch cur.Kind {
+		case yaml.MappingNode:
+			if len(cur.Content) < 2 {
+				return false
+			}
+			cur = cur.Content[len(cur.Content)-1]
+		case yaml.SequenceNode:
+			if len(cur.Content) == 0 {
+				return false
+			}
+			cur = cur.Content[len(cur.Content)-1]
+		case yaml.ScalarNode:
+			return cur.Style == yaml.LiteralStyle || cur.Style == yaml.FoldedStyle
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func renderEditedLines(lines []rawLine, deleteSet map[int]bool, insertAfter map[int][]rawLine, appendAtEOF []rawLine, prependAt int, defaultEOL string) []byte {
 	origHasTrailingEOL := len(lines) > 0 && lines[len(lines)-1].eol != ""
 
 	outLines := make([]rawLine, 0, len(lines)+len(appendAtEOF))
 	for i, ln := range lines {
+		if prependAt == i && len(appendAtEOF) > 0 {
+			outLines = append(outLines, appendAtEOF...)
+		}
 		if !deleteSet[i] {
 			outLines = append(outLines, ln)
 		}
@@ -709,7 +757,7 @@ func renderEditedLines(lines []rawLine, deleteSet map[int]bool, insertAfter map[
 			outLines = append(outLines, ins...)
 		}
 	}
-	if len(appendAtEOF) > 0 {
+	if prependAt < 0 && len(appendAtEOF) > 0 {
 		outLines = append(outLines, appendAtEOF...)
 	}
 

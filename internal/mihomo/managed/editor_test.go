@@ -743,3 +743,107 @@ func TestReviewerNoTrailingNewlineRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+// TestEditConfigPreservesEOFBlockScalarValueWithoutTrailingNewline 回归 M3a review-3 建议 1：
+// 当原文件以不带尾换行的 literal (|) 或 folded (>) 块标量结尾时，新增顶级托管段或父段子键
+// 不得在块标量后补换行而改变其 YAML 解码值（如 "a\nb" 变为 "a\nb\n"），且应幂等并可逐字节删除还原。
+func TestEditConfigPreservesEOFBlockScalarValueWithoutTrailingNewline(t *testing.T) {
+	cases := []struct {
+		name      string
+		orig      string
+		entries   []managed.Entry
+		checkPath []string
+		wantVal   string
+	}{
+		{
+			name: "top-level literal block scalar at EOF when creating rules and dns",
+			orig: "# leading comment\nmode: rule\nscript: |\n  a\n  b",
+			entries: []managed.Entry{
+				{Kind: managed.KindRuleDirect, Value: "eof.example.com", Enabled: true},
+				{Kind: managed.KindFakeIPFilter, Value: "+.eof.example.com", Enabled: true},
+			},
+			checkPath: []string{"script"},
+			wantVal:   "a\nb",
+		},
+		{
+			name: "top-level folded block scalar at EOF with BOM and document header",
+			orig: "\xef\xbb\xbf---\nmode: rule\nnote: >\n  hello\n  world",
+			entries: []managed.Entry{
+				{Kind: managed.KindRuleDirect, Value: "folded.example.com", Enabled: true},
+			},
+			checkPath: []string{"note"},
+			wantVal:   "hello world",
+		},
+		{
+			name: "dns mapping ends with unterminated literal block scalar",
+			orig: "mode: rule\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  note: |\n    line1\n    line2",
+			entries: []managed.Entry{
+				{Kind: managed.KindFakeIPFilter, Value: "blk.example.com", Enabled: true},
+			},
+			checkPath: []string{"dns", "note"},
+			wantVal:   "line1\nline2",
+		},
+		{
+			name: "tun mapping ends with unterminated literal block scalar",
+			orig: "mode: rule\ntun:\n  enable: true\n  note: |\n    t1\n    t2",
+			entries: []managed.Entry{
+				{Kind: managed.KindRouteExclude, Value: "198.51.100.7/32", Enabled: true},
+			},
+			checkPath: []string{"tun", "note"},
+			wantVal:   "t1\nt2",
+		},
+	}
+
+	readPath := func(t *testing.T, data []byte, path []string) string {
+		t.Helper()
+		var doc map[string]any
+		if err := yaml.Unmarshal(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}), &doc); err != nil {
+			t.Fatalf("yaml.Unmarshal failed: %v\n%s", err, string(data))
+		}
+		var cur any = doc
+		for _, k := range path {
+			m, ok := cur.(map[string]any)
+			if !ok {
+				t.Fatalf("expected mapping at %q, got %T", k, cur)
+			}
+			cur = m[k]
+		}
+		s, ok := cur.(string)
+		if !ok {
+			t.Fatalf("expected string at %v, got %T (%v)", path, cur, cur)
+		}
+		return s
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if gotOrig := readPath(t, []byte(tc.orig), tc.checkPath); gotOrig != tc.wantVal {
+				t.Fatalf("fixture sanity check failed: got %q want %q", gotOrig, tc.wantVal)
+			}
+
+			addRes, err := managed.EditConfig([]byte(tc.orig), tc.entries)
+			if err != nil {
+				t.Fatalf("add failed: %v", err)
+			}
+			if gotAfter := readPath(t, addRes.NewBytes, tc.checkPath); gotAfter != tc.wantVal {
+				t.Fatalf("EOF block scalar value mutated after add: got %q want %q\noutput:\n%q", gotAfter, tc.wantVal, string(addRes.NewBytes))
+			}
+
+			idemRes, err := managed.EditConfig(addRes.NewBytes, tc.entries)
+			if err != nil {
+				t.Fatalf("idempotent edit failed: %v", err)
+			}
+			if !bytes.Equal(idemRes.NewBytes, addRes.NewBytes) {
+				t.Fatalf("second apply not idempotent:\n%q\nvs\n%q", string(idemRes.NewBytes), string(addRes.NewBytes))
+			}
+
+			delRes, err := managed.EditConfig(addRes.NewBytes, nil)
+			if err != nil {
+				t.Fatalf("delete failed: %v", err)
+			}
+			if string(delRes.NewBytes) != tc.orig {
+				t.Fatalf("delete did not restore byte-for-byte:\ngot:  %q\nwant: %q", string(delRes.NewBytes), tc.orig)
+			}
+		})
+	}
+}
