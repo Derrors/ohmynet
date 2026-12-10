@@ -1,0 +1,725 @@
+import * as React from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  KeyRound,
+  Loader2,
+  Pencil,
+  PlugZap,
+  Plus,
+  RefreshCw,
+  Server,
+  Trash2,
+  WifiOff,
+} from "lucide-react";
+import { toast } from "sonner";
+import { api, APIError } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
+import { trafficApi } from "@/lib/traffic-api";
+import { formatTimestamp } from "@/lib/utils";
+import type {
+  InstanceStatusView,
+  MihomoInstanceDTO,
+  MihomoInstanceInput,
+  MihomoTestResult,
+} from "@/lib/traffic-types";
+import { AdminOnlyGuard } from "./admin-only-guard";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+
+const SECRET_KEEP = "__keep__";
+const SECRET_CLEAR = "__clear__";
+
+export function MihomoSettingsPage() {
+  const { t, i18n } = useTranslation();
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
+  const locale = i18n.language?.startsWith("en") ? "en-US" : "zh-CN";
+  const isAdmin = user?.role === "admin";
+
+  const instancesQuery = useQuery({
+    queryKey: ["mihomo", "instances"],
+    queryFn: () => trafficApi.listMihomoInstances(),
+    enabled: isAdmin,
+  });
+
+  const statusQuery = useQuery({
+    queryKey: ["traffic", "status"],
+    queryFn: () => trafficApi.getTrafficStatus(),
+    enabled: isAdmin,
+    refetchInterval: 10_000,
+  });
+
+  const secretsQuery = useQuery({
+    queryKey: ["secrets"],
+    queryFn: () => api.listSecrets(),
+    enabled: isAdmin,
+  });
+
+  const mihomoSecrets = React.useMemo(
+    () =>
+      (secretsQuery.data?.items ?? []).filter(
+        (s) => s.kind.toLowerCase() === "mihomo",
+      ),
+    [secretsQuery.data?.items],
+  );
+
+  const statusById = React.useMemo(() => {
+    const map = new Map<string, InstanceStatusView>();
+    for (const st of statusQuery.data?.instances ?? []) {
+      map.set(st.instance_id, st);
+    }
+    return map;
+  }, [statusQuery.data?.instances]);
+
+  const [dialogOpen, setDialogOpen] = React.useState(false);
+  const [editing, setEditing] = React.useState<MihomoInstanceDTO | null>(null);
+  const [name, setName] = React.useState("");
+  const [controllerUrl, setControllerUrl] = React.useState("");
+  const [secretChoice, setSecretChoice] = React.useState<string>(SECRET_CLEAR);
+  const [configPath, setConfigPath] = React.useState("");
+  const [enabled, setEnabled] = React.useState(true);
+  const [collectTraffic, setCollectTraffic] = React.useState(true);
+  const [formError, setFormError] = React.useState("");
+
+  // 逐实例测试状态与结果
+  const [testingId, setTestingId] = React.useState<string | null>(null);
+  const [testResults, setTestResults] = React.useState<
+    Record<string, MihomoTestResult>
+  >({});
+
+  // 删除二次确认状态（先选是否同时删流量，再二次确认）
+  const [deleting, setDeleting] = React.useState<MihomoInstanceDTO | null>(null);
+  const [deleteTraffic, setDeleteTraffic] = React.useState(false);
+  const [deleteStep, setDeleteStep] = React.useState<1 | 2>(1);
+
+  const openCreate = () => {
+    setEditing(null);
+    setName("");
+    setControllerUrl("");
+    setSecretChoice(SECRET_CLEAR);
+    setConfigPath("");
+    setEnabled(true);
+    setCollectTraffic(true);
+    setFormError("");
+    setDialogOpen(true);
+  };
+
+  const openEdit = (inst: MihomoInstanceDTO) => {
+    setEditing(inst);
+    setName(inst.name);
+    setControllerUrl(inst.controller_url);
+    // 绝不回显明文；默认保持当前密钥不变
+    setSecretChoice(SECRET_KEEP);
+    setConfigPath(inst.config_path || "");
+    setEnabled(inst.enabled);
+    setCollectTraffic(inst.collect_traffic);
+    setFormError("");
+    setDialogOpen(true);
+  };
+
+  const openDelete = (inst: MihomoInstanceDTO) => {
+    setDeleting(inst);
+    setDeleteTraffic(false);
+    setDeleteStep(1);
+  };
+
+  const createMutation = useMutation({
+    mutationFn: (body: MihomoInstanceInput) =>
+      trafficApi.createMihomoInstance(body),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["mihomo", "instances"] });
+      void queryClient.invalidateQueries({ queryKey: ["traffic", "status"] });
+      toast.success(t("settings.mihomo.createdToast"));
+      setDialogOpen(false);
+    },
+    onError: (err) => {
+      setFormError(err instanceof APIError ? err.message : String(err));
+    },
+  });
+
+  const updateMutation = useMutation({
+    mutationFn: ({ id, body }: { id: string; body: MihomoInstanceInput }) =>
+      trafficApi.updateMihomoInstance(id, body),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["mihomo", "instances"] });
+      void queryClient.invalidateQueries({ queryKey: ["traffic", "status"] });
+      toast.success(t("settings.mihomo.updatedToast"));
+      setDialogOpen(false);
+    },
+    onError: (err) => {
+      setFormError(err instanceof APIError ? err.message : String(err));
+    },
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: ({ id, withTraffic }: { id: string; withTraffic: boolean }) =>
+      trafficApi.deleteMihomoInstance(id, withTraffic),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["mihomo", "instances"] });
+      void queryClient.invalidateQueries({ queryKey: ["traffic", "status"] });
+      toast.success(t("settings.mihomo.deletedToast"));
+      setDeleting(null);
+      setDeleteStep(1);
+    },
+    onError: (err) => {
+      toast.error(err instanceof APIError ? err.message : String(err));
+    },
+  });
+
+  const handleTest = async (inst: MihomoInstanceDTO) => {
+    setTestingId(inst.id);
+    try {
+      const res = await trafficApi.testMihomoInstance(inst.id);
+      setTestResults((prev) => ({ ...prev, [inst.id]: res }));
+      if (res.ok) {
+        toast.success(
+          t("settings.mihomo.testOk", {
+            latency: res.latency_ms,
+            version: res.version?.version || "unknown",
+          }),
+        );
+      } else {
+        toast.error(
+          t("settings.mihomo.testFail", {
+            error: res.error || "unknown error",
+          }),
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof APIError ? err.message : String(err);
+      setTestResults((prev) => ({
+        ...prev,
+        [inst.id]: { ok: false, latency_ms: 0, error: msg },
+      }));
+      toast.error(t("settings.mihomo.testFail", { error: msg }));
+    } finally {
+      setTestingId(null);
+    }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = name.trim();
+    const trimmedUrl = controllerUrl.trim();
+    if (!trimmedName || !trimmedUrl) {
+      setFormError(t("settings.mihomo.requiredFields"));
+      return;
+    }
+
+    const payload: MihomoInstanceInput = {
+      name: trimmedName,
+      controller_url: trimmedUrl,
+      config_path: configPath.trim(),
+      enabled,
+      collect_traffic: collectTraffic,
+    };
+
+    if (editing) {
+      if (secretChoice === SECRET_CLEAR) {
+        payload.secret = "";
+      } else if (secretChoice !== SECRET_KEEP) {
+        payload.secret = secretChoice;
+      }
+      updateMutation.mutate({ id: editing.id, body: payload });
+    } else {
+      payload.secret = secretChoice === SECRET_CLEAR ? "" : secretChoice;
+      createMutation.mutate(payload);
+    }
+  };
+
+  if (!isAdmin) {
+    return <AdminOnlyGuard />;
+  }
+
+  const instances = instancesQuery.data?.items ?? [];
+  const isSaving = createMutation.isPending || updateMutation.isPending;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold flex items-center gap-2">
+            <Server className="w-5 h-5 text-primary" />
+            {t("settings.mihomo.title")}
+          </h2>
+          <p className="text-sm text-muted-foreground mt-0.5">
+            {t("settings.mihomo.description")}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              void instancesQuery.refetch();
+              void statusQuery.refetch();
+            }}
+            disabled={statusQuery.isFetching}
+            className="gap-1.5"
+          >
+            <RefreshCw
+              className={`w-4 h-4 ${statusQuery.isFetching ? "animate-spin" : ""}`}
+            />
+            {t("settings.mihomo.refreshStatus")}
+          </Button>
+          <Button size="sm" onClick={openCreate} className="gap-1.5">
+            <Plus className="w-4 h-4" />
+            {t("settings.mihomo.create")}
+          </Button>
+        </div>
+      </div>
+
+      {instancesQuery.isLoading ? (
+        <Card>
+          <CardContent className="py-12 flex items-center justify-center gap-2 text-muted-foreground">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            <span className="text-sm">{t("app.loading")}</span>
+          </CardContent>
+        </Card>
+      ) : instances.length === 0 ? (
+        <Card>
+          <CardContent className="py-12 text-center space-y-2">
+            <Server className="w-10 h-10 mx-auto text-muted-foreground/40" />
+            <p className="text-sm font-medium">{t("settings.mihomo.empty")}</p>
+            <p className="text-xs text-muted-foreground max-w-md mx-auto">
+              {t("settings.mihomo.emptyHint")}
+            </p>
+          </CardContent>
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 gap-4">
+          {instances.map((inst) => {
+            const st = statusById.get(inst.id);
+            const testRes = testResults[inst.id];
+            const isTesting = testingId === inst.id;
+            return (
+              <Card key={inst.id}>
+                <CardHeader className="pb-3">
+                  <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <CardTitle className="text-base">{inst.name}</CardTitle>
+                        {!inst.enabled ? (
+                          <Badge variant="secondary">
+                            {t("settings.mihomo.disabled")}
+                          </Badge>
+                        ) : st?.connected ? (
+                          <Badge className="bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/20">
+                            <CheckCircle2 className="w-3 h-3 mr-1" />
+                            {t("settings.mihomo.connected")}
+                          </Badge>
+                        ) : (
+                          <Badge variant="destructive" className="gap-1">
+                            <WifiOff className="w-3 h-3" />
+                            {t("settings.mihomo.disconnected")}
+                          </Badge>
+                        )}
+                        {inst.enabled && inst.collect_traffic && (
+                          <Badge variant="outline" className="gap-1 text-xs">
+                            <Activity className="w-3 h-3 text-primary" />
+                            {t("settings.mihomo.collecting")}
+                          </Badge>
+                        )}
+                      </div>
+                      <CardDescription className="font-mono text-xs break-all">
+                        {inst.controller_url}
+                      </CardDescription>
+                      <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground pt-1">
+                        <span className="inline-flex items-center gap-1">
+                          <KeyRound className="w-3.5 h-3.5" />
+                          {inst.secret
+                            ? t("settings.mihomo.secretConfigured", {
+                                name: inst.secret_name || inst.secret,
+                              })
+                            : t("settings.mihomo.secretUnset")}
+                        </span>
+                        {inst.config_path && (
+                          <span className="font-mono">
+                            {inst.config_path}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => void handleTest(inst)}
+                        disabled={isTesting}
+                        className="gap-1.5"
+                      >
+                        {isTesting ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <PlugZap className="w-3.5 h-3.5" />
+                        )}
+                        {isTesting
+                          ? t("settings.mihomo.testing")
+                          : t("settings.mihomo.test")}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => openEdit(inst)}
+                        className="gap-1"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        {t("settings.mihomo.edit")}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="text-destructive hover:text-destructive"
+                        onClick={() => openDelete(inst)}
+                        aria-label={t("settings.mihomo.deleteTitle")}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+                </CardHeader>
+
+                <CardContent className="space-y-3 pt-0">
+                  {/* Hub Runtime Status */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-xl bg-muted/40 border border-border/50 p-3 text-xs">
+                    <div>
+                      <div className="text-muted-foreground">
+                        {t("settings.mihomo.hubStatus")}
+                      </div>
+                      <div className="font-medium mt-0.5">
+                        {st?.connected
+                          ? t("settings.mihomo.connected")
+                          : t("settings.mihomo.disconnected")}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">
+                        {t("settings.mihomo.lastMessage")}
+                      </div>
+                      <div className="font-mono mt-0.5">
+                        {st?.last_message_at
+                          ? formatTimestamp(st.last_message_at, locale)
+                          : "—"}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">
+                        {t("settings.mihomo.reconnects")}
+                      </div>
+                      <div className="font-mono font-medium mt-0.5">
+                        {st?.reconnect_count ?? 0}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">
+                        {t("settings.mihomo.droppedFrames")}
+                      </div>
+                      <div className="font-mono font-medium mt-0.5">
+                        {st?.dropped_snapshots ?? 0}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Sanitized Hub Error */}
+                  {st?.last_error && (
+                    <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <span className="font-medium">
+                          {t("settings.mihomo.lastError")}:{" "}
+                        </span>
+                        <span className="break-words">{st.last_error}</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Latest Test Result */}
+                  {testRes && (
+                    <div
+                      className={`rounded-lg border px-3 py-2 text-xs ${
+                        testRes.ok
+                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : "border-destructive/40 bg-destructive/10 text-destructive"
+                      }`}
+                    >
+                      {testRes.ok
+                        ? t("settings.mihomo.testOk", {
+                            latency: testRes.latency_ms,
+                            version: testRes.version?.version || "unknown",
+                          })
+                        : t("settings.mihomo.testFail", {
+                            error: testRes.error || "unknown error",
+                          })}
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Create / Edit Instance Dialog */}
+      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <DialogHeader>
+              <DialogTitle>
+                {editing
+                  ? t("settings.mihomo.edit")
+                  : t("settings.mihomo.create")}
+              </DialogTitle>
+              <DialogDescription>
+                {t("settings.mihomo.description")}
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="mihomo-name">{t("settings.mihomo.name")}</Label>
+                <Input
+                  id="mihomo-name"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder={t("settings.mihomo.namePlaceholder")}
+                  required
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="mihomo-url">
+                  {t("settings.mihomo.controllerUrl")}
+                </Label>
+                <Input
+                  id="mihomo-url"
+                  value={controllerUrl}
+                  onChange={(e) => setControllerUrl(e.target.value)}
+                  placeholder={t("settings.mihomo.controllerUrlPlaceholder")}
+                  className="font-mono text-sm"
+                  required
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  {t("settings.mihomo.controllerUrlHint")}
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label>{t("settings.mihomo.secret")}</Label>
+                <Select value={secretChoice} onValueChange={setSecretChoice}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {editing && (
+                      <SelectItem value={SECRET_KEEP}>
+                        {t("settings.mihomo.secretKeep")}
+                      </SelectItem>
+                    )}
+                    <SelectItem value={SECRET_CLEAR}>
+                      {editing
+                        ? t("settings.mihomo.secretClear")
+                        : t("settings.mihomo.secretNone")}
+                    </SelectItem>
+                    {mihomoSecrets.map((s) => (
+                      <SelectItem key={s.id} value={s.id}>
+                        {s.name} ({s.kind})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-[11px] text-muted-foreground">
+                  {t("settings.mihomo.secretHint")}
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="mihomo-config-path">
+                  {t("settings.mihomo.configPath")}
+                </Label>
+                <Input
+                  id="mihomo-config-path"
+                  value={configPath}
+                  onChange={(e) => setConfigPath(e.target.value)}
+                  placeholder={t("settings.mihomo.configPathPlaceholder")}
+                  className="font-mono text-sm"
+                />
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg border border-border/60 px-3 py-2.5">
+                <Label htmlFor="mihomo-enabled" className="cursor-pointer">
+                  {t("settings.mihomo.enabled")}
+                </Label>
+                <Switch
+                  id="mihomo-enabled"
+                  checked={enabled}
+                  onCheckedChange={setEnabled}
+                />
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg border border-border/60 px-3 py-2.5">
+                <Label
+                  htmlFor="mihomo-collect-traffic"
+                  className="cursor-pointer"
+                >
+                  {t("settings.mihomo.collectTraffic")}
+                </Label>
+                <Switch
+                  id="mihomo-collect-traffic"
+                  checked={collectTraffic}
+                  onCheckedChange={setCollectTraffic}
+                />
+              </div>
+
+              {formError && (
+                <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                  {formError}
+                </div>
+              )}
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setDialogOpen(false)}
+                disabled={isSaving}
+              >
+                {t("settings.mihomo.cancel")}
+              </Button>
+              <Button type="submit" disabled={isSaving}>
+                {isSaving
+                  ? t("settings.mihomo.saving")
+                  : t("settings.mihomo.save")}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Two-step Delete Confirmation with delete_traffic option (Spec §5.1) */}
+      <AlertDialog
+        open={Boolean(deleting)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDeleting(null);
+            setDeleteStep(1);
+          }
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t("settings.mihomo.deleteTitle")}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {deleteStep === 1
+                ? t("settings.mihomo.deleteDesc", {
+                    name: deleting?.name ?? "",
+                  })
+                : t("settings.mihomo.deleteConfirmPrompt", {
+                    name: deleting?.name ?? "",
+                  })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+
+          {deleteStep === 1 ? (
+            <label className="flex items-start gap-2.5 rounded-lg border border-border/60 bg-muted/40 p-3 text-sm cursor-pointer">
+              <input
+                type="checkbox"
+                checked={deleteTraffic}
+                onChange={(e) => setDeleteTraffic(e.target.checked)}
+                className="mt-1 h-4 w-4 accent-destructive"
+              />
+              <span>{t("settings.mihomo.deleteTrafficLabel")}</span>
+            </label>
+          ) : (
+            <div
+              className={`rounded-lg border p-3 text-xs ${
+                deleteTraffic
+                  ? "border-destructive/50 bg-destructive/10 text-destructive"
+                  : "border-border/60 bg-muted/40 text-muted-foreground"
+              }`}
+            >
+              {deleteTraffic
+                ? t("settings.mihomo.deleteConfirmWithData")
+                : t("settings.mihomo.deleteConfirmKeepData")}
+            </div>
+          )}
+
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("settings.mihomo.cancel")}</AlertDialogCancel>
+            {deleteStep === 1 ? (
+              <Button
+                variant="destructive"
+                onClick={() => setDeleteStep(2)}
+              >
+                {deleteTraffic
+                  ? t("settings.mihomo.deleteConfirmWithData")
+                  : t("settings.mihomo.deleteConfirmKeepData")}
+              </Button>
+            ) : (
+              <AlertDialogAction
+                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                onClick={() => {
+                  if (deleting) {
+                    deleteMutation.mutate({
+                      id: deleting.id,
+                      withTraffic: deleteTraffic,
+                    });
+                  }
+                }}
+              >
+                {deleteTraffic
+                  ? t("settings.mihomo.deleteConfirmWithData")
+                  : t("settings.mihomo.deleteConfirmKeepData")}
+              </AlertDialogAction>
+            )}
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  );
+}
+
+export default MihomoSettingsPage;

@@ -1,0 +1,60 @@
+import { useMemo } from "react";
+import { useSearchParams } from "react-router-dom";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { InsightThreePanelSkeleton } from "@/components/ui/insight-skeleton";
+import { InteractiveDeviceStats } from "@/components/features/traffic/interactive-device-stats";
+import { trafficApi } from "@/lib/traffic-api";
+import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
+import { getDevicesQueryKey } from "@/lib/stats-query-keys";
+import { QUERY_CONFIG } from "@/lib/query-config";
+import { useTrafficContext } from "./traffic-context";
+
+export default function TrafficDevicesPage() {
+  const [searchParams] = useSearchParams();
+  const initialIP = searchParams.get("ip");
+  const {
+    activeInstanceId,
+    timeRange,
+    autoRefresh,
+    backendStatus,
+    summary,
+    managedDevices,
+    allowedDeviceKinds,
+    deviceIPMap,
+  } = useTrafficContext();
+
+  const stableTimeRange = useStableTimeRange(timeRange, {
+    roundToMinute: true,
+  });
+
+  const devicesQuery = useQuery({
+    queryKey: getDevicesQueryKey(activeInstanceId, 50, stableTimeRange),
+    queryFn: () => trafficApi.getDevices(activeInstanceId, 50, stableTimeRange),
+    enabled: !!activeInstanceId && !summary?.deviceStats,
+    staleTime: QUERY_CONFIG.STALE_TIME.REALTIME,
+    placeholderData: keepPreviousData,
+  });
+
+  const deviceStats = useMemo(
+    () => summary?.deviceStats ?? devicesQuery.data ?? [],
+    [summary?.deviceStats, devicesQuery.data],
+  );
+
+  if (!summary?.deviceStats && devicesQuery.isLoading && !devicesQuery.data) {
+    return <InsightThreePanelSkeleton />;
+  }
+
+  return (
+    <InteractiveDeviceStats
+      data={deviceStats}
+      managedDevices={managedDevices}
+      allowedKinds={allowedDeviceKinds}
+      deviceIPMap={deviceIPMap}
+      initialSelectedIP={initialIP}
+      activeInstanceId={activeInstanceId}
+      timeRange={timeRange}
+      backendStatus={backendStatus}
+      autoRefresh={autoRefresh}
+    />
+  );
+}

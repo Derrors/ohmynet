@@ -1,0 +1,669 @@
+/*
+ * Ported and adapted from foru17/neko-master@a45e01de4f78 (MIT)
+ * Source: apps/web/lib/api.ts
+ * Adapted: maps 1-to-1 function names onto ohmynet's /api/traffic/*,
+ * /api/mihomo/*, and /api/devices endpoints with Bearer JWT auth.
+ */
+
+import { APIError, getStoredToken } from "./api";
+import type {
+  CountryStats,
+  DeviceCreateInput,
+  DeviceDTO,
+  DevicesListResponse,
+  DeviceStats,
+  DeviceUpdateInput,
+  DomainStats,
+  FaviconConfigView,
+  GatewayProvider,
+  GatewayProviderProxy,
+  GatewayProvidersResponse,
+  GatewayProxiesResponse,
+  GatewayRule,
+  GatewayRulesResponse,
+  GlobalStatsSummary,
+  HourlyStats,
+  IPStats,
+  MihomoInstanceDTO,
+  MihomoInstanceInput,
+  MihomoTestResult,
+  ProxyStats,
+  ProxyTrafficStats,
+  RuleChainFlowAll,
+  RuleProxyMapping,
+  RuleStats,
+  StatsSummary,
+  TimeRange,
+  TrafficSettings,
+  TrafficSettingsResponse,
+  TrafficStatusResponse,
+  TrafficTrendPoint,
+  WSTicketResponse,
+} from "./traffic-types";
+
+export type {
+  TimeRange,
+  GatewayProvider,
+  GatewayProviderProxy,
+  GatewayProvidersResponse,
+  GatewayProxiesResponse,
+  GatewayRule,
+  GatewayRulesResponse,
+};
+
+const DETAIL_FETCH_LIMIT = 5000;
+const inflightGetRequests = new Map<string, Promise<unknown>>();
+
+function buildUrl(
+  base: string,
+  params: Record<string, string | number | boolean | undefined>,
+): string {
+  const searchParams = new URLSearchParams();
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== undefined && value !== "") {
+      searchParams.set(key, String(value));
+    }
+  });
+  const query = searchParams.toString();
+  return query ? `${base}?${query}` : base;
+}
+
+async function fetchJson<T>(
+  url: string,
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" = "GET",
+  body?: unknown,
+): Promise<T> {
+  if (method === "GET") {
+    const inflight = inflightGetRequests.get(url);
+    if (inflight) {
+      return inflight as Promise<T>;
+    }
+  }
+
+  const headers = new Headers();
+  const token = getStoredToken();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+
+  const init: RequestInit = { method, headers };
+  if (body !== undefined && method !== "GET") {
+    headers.set("Content-Type", "application/json");
+    init.body = JSON.stringify(body);
+  }
+
+  const requestPromise = (async () => {
+    const res = await fetch(url, init);
+    if (res.status === 204) {
+      return undefined as T;
+    }
+
+    const text = await res.text();
+    let parsed: Record<string, unknown> | null = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (!res.ok) {
+      if (res.status === 401 && typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("ohmynet:unauthorized"));
+      }
+      const msg =
+        (parsed && typeof parsed.message === "string" && parsed.message) ||
+        (parsed && typeof parsed.error === "string" && parsed.error) ||
+        res.statusText ||
+        `HTTP ${res.status}`;
+      const retryAfter =
+        parsed && typeof parsed.retry_after === "number"
+          ? parsed.retry_after
+          : undefined;
+      throw new APIError(msg, res.status, retryAfter, parsed ?? undefined);
+    }
+
+    return (parsed ?? {}) as T;
+  })();
+
+  if (method === "GET") {
+    inflightGetRequests.set(url, requestPromise as Promise<unknown>);
+  }
+
+  try {
+    return await requestPromise;
+  } finally {
+    if (method === "GET") {
+      inflightGetRequests.delete(url);
+    }
+  }
+}
+
+export const trafficApi = {
+  // ---------- Traffic stats (1-to-1 with neko-master lib/api.ts) ----------
+
+  getSummary: (instance?: string, range?: TimeRange) =>
+    fetchJson<StatsSummary>(
+      buildUrl("/api/traffic/summary", {
+        instance,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getGlobal: () => fetchJson<GlobalStatsSummary>("/api/traffic/global"),
+
+  getDomains: (
+    instance?: string,
+    opts?: {
+      offset?: number;
+      limit?: number;
+      sortBy?: string;
+      sortOrder?: string;
+      search?: string;
+      start?: string;
+      end?: string;
+    },
+  ) =>
+    fetchJson<{ data: DomainStats[]; total: number }>(
+      buildUrl("/api/traffic/domains", { instance, ...opts }),
+    ),
+
+  getIPs: (
+    instance?: string,
+    opts?: {
+      offset?: number;
+      limit?: number;
+      sortBy?: string;
+      sortOrder?: string;
+      search?: string;
+      start?: string;
+      end?: string;
+    },
+  ) =>
+    fetchJson<{ data: IPStats[]; total: number }>(
+      buildUrl("/api/traffic/ips", { instance, ...opts }),
+    ),
+
+  getProxies: (instance?: string, limit = 50, range?: TimeRange) =>
+    fetchJson<ProxyStats[]>(
+      buildUrl("/api/traffic/proxies", {
+        instance,
+        limit,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getRules: (instance?: string, limit = 50, range?: TimeRange) =>
+    fetchJson<RuleStats[]>(
+      buildUrl("/api/traffic/rules", {
+        instance,
+        limit,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getCountries: (instance?: string, limit = 50, range?: TimeRange) =>
+    fetchJson<CountryStats[]>(
+      buildUrl("/api/traffic/countries", {
+        instance,
+        limit,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getHourly: (instance?: string, hours = 24, range?: TimeRange) =>
+    fetchJson<HourlyStats[]>(
+      buildUrl("/api/traffic/hourly", {
+        instance,
+        hours,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getTrafficTrendAggregated: (
+    instance?: string,
+    minutes = 30,
+    bucketMinutes = 1,
+    range?: TimeRange,
+    tzOffsetMinutes?: number,
+  ) =>
+    fetchJson<TrafficTrendPoint[]>(
+      buildUrl("/api/traffic/trend/aggregated", {
+        instance,
+        minutes,
+        bucketMinutes,
+        tzOffsetMinutes: bucketMinutes >= 1440 ? tzOffsetMinutes : undefined,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getDomainProxyStats: (
+    domain: string,
+    instance?: string,
+    range?: TimeRange,
+    sourceIP?: string,
+    sourceChain?: string,
+  ) =>
+    fetchJson<ProxyTrafficStats[]>(
+      buildUrl("/api/traffic/domains/proxy-stats", {
+        domain,
+        instance,
+        start: range?.start,
+        end: range?.end,
+        sourceIP,
+        sourceChain,
+      }),
+    ),
+
+  getDomainIPDetails: (
+    domain: string,
+    instance?: string,
+    range?: TimeRange,
+    sourceIP?: string,
+    sourceChain?: string,
+  ) =>
+    fetchJson<IPStats[]>(
+      buildUrl("/api/traffic/domains/ip-details", {
+        domain,
+        instance,
+        start: range?.start,
+        end: range?.end,
+        sourceIP,
+        sourceChain,
+      }),
+    ),
+
+  getIPProxyStats: (
+    ip: string,
+    instance?: string,
+    range?: TimeRange,
+    sourceIP?: string,
+    sourceChain?: string,
+  ) =>
+    fetchJson<ProxyTrafficStats[]>(
+      buildUrl("/api/traffic/ips/proxy-stats", {
+        ip,
+        instance,
+        start: range?.start,
+        end: range?.end,
+        sourceIP,
+        sourceChain,
+      }),
+    ),
+
+  getIPDomainDetails: (
+    ip: string,
+    instance?: string,
+    range?: TimeRange,
+    sourceIP?: string,
+    limit = DETAIL_FETCH_LIMIT,
+    sourceChain?: string,
+  ) =>
+    fetchJson<DomainStats[]>(
+      buildUrl("/api/traffic/ips/domain-details", {
+        ip,
+        limit,
+        instance,
+        start: range?.start,
+        end: range?.end,
+        sourceIP,
+        sourceChain,
+      }),
+    ),
+
+  getProxyDomains: (
+    chain: string,
+    instance?: string,
+    range?: TimeRange,
+    limit = DETAIL_FETCH_LIMIT,
+  ) =>
+    fetchJson<DomainStats[]>(
+      buildUrl("/api/traffic/proxies/domains", {
+        chain,
+        limit,
+        instance,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getProxyIPs: (
+    chain: string,
+    instance?: string,
+    range?: TimeRange,
+    limit = DETAIL_FETCH_LIMIT,
+  ) =>
+    fetchJson<IPStats[]>(
+      buildUrl("/api/traffic/proxies/ips", {
+        chain,
+        limit,
+        instance,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getDevices: (instance?: string, limit = 50, range?: TimeRange) =>
+    fetchJson<DeviceStats[]>(
+      buildUrl("/api/traffic/devices", {
+        instance,
+        limit,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getDeviceDomains: (
+    sourceIP: string,
+    instance?: string,
+    range?: TimeRange,
+    limit = DETAIL_FETCH_LIMIT,
+  ) =>
+    fetchJson<DomainStats[]>(
+      buildUrl("/api/traffic/devices/domains", {
+        sourceIP,
+        limit,
+        instance,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getDeviceIPs: (
+    sourceIP: string,
+    instance?: string,
+    range?: TimeRange,
+    limit = DETAIL_FETCH_LIMIT,
+  ) =>
+    fetchJson<IPStats[]>(
+      buildUrl("/api/traffic/devices/ips", {
+        sourceIP,
+        limit,
+        instance,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getRuleDomains: (
+    rule: string,
+    instance?: string,
+    range?: TimeRange,
+    limit = DETAIL_FETCH_LIMIT,
+  ) =>
+    fetchJson<DomainStats[]>(
+      buildUrl("/api/traffic/rules/domains", {
+        rule,
+        limit,
+        instance,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getRuleIPs: (
+    rule: string,
+    instance?: string,
+    range?: TimeRange,
+    limit = DETAIL_FETCH_LIMIT,
+  ) =>
+    fetchJson<IPStats[]>(
+      buildUrl("/api/traffic/rules/ips", {
+        rule,
+        limit,
+        instance,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getRuleDomainProxyStats: (
+    rule: string,
+    domain: string,
+    instance?: string,
+    range?: TimeRange,
+  ) =>
+    fetchJson<ProxyTrafficStats[]>(
+      buildUrl("/api/traffic/rules/domains/proxy-stats", {
+        rule,
+        domain,
+        instance,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getRuleDomainIPDetails: (
+    rule: string,
+    domain: string,
+    instance?: string,
+    range?: TimeRange,
+    limit = DETAIL_FETCH_LIMIT,
+  ) =>
+    fetchJson<IPStats[]>(
+      buildUrl("/api/traffic/rules/domains/ip-details", {
+        rule,
+        domain,
+        limit,
+        instance,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getRuleIPProxyStats: (
+    rule: string,
+    ip: string,
+    instance?: string,
+    range?: TimeRange,
+  ) =>
+    fetchJson<ProxyTrafficStats[]>(
+      buildUrl("/api/traffic/rules/ips/proxy-stats", {
+        rule,
+        ip,
+        instance,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getRuleIPDomainDetails: (
+    rule: string,
+    ip: string,
+    instance?: string,
+    range?: TimeRange,
+    limit = DETAIL_FETCH_LIMIT,
+  ) =>
+    fetchJson<DomainStats[]>(
+      buildUrl("/api/traffic/rules/ips/domain-details", {
+        rule,
+        ip,
+        limit,
+        instance,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getAllRuleChainFlows: (instance?: string, range?: TimeRange) =>
+    fetchJson<RuleChainFlowAll>(
+      buildUrl("/api/traffic/rules/chain-flow-all", {
+        instance,
+        start: range?.start,
+        end: range?.end,
+      }),
+    ),
+
+  getRuleProxyMap: (instance?: string) =>
+    fetchJson<RuleProxyMapping[]>(
+      buildUrl("/api/traffic/rule-proxy-map", { instance }),
+    ),
+
+  // ---------- Gateway read-only proxy (M2b §6) ----------
+
+  getGatewayProviders: (instanceId: string) =>
+    fetchJson<GatewayProvidersResponse>(
+      `/api/mihomo/instances/${encodeURIComponent(instanceId)}/gateway/providers/proxies`,
+    ),
+
+  getGatewayRules: (instanceId: string) =>
+    fetchJson<GatewayRulesResponse>(
+      `/api/mihomo/instances/${encodeURIComponent(instanceId)}/gateway/rules`,
+    ),
+
+  getGatewayProxies: (instanceId: string) =>
+    fetchJson<GatewayProxiesResponse>(
+      `/api/mihomo/instances/${encodeURIComponent(instanceId)}/gateway/proxies`,
+    ),
+
+  // ---------- WS ticket & Favicon config ----------
+
+  issueWSTicket: () =>
+    fetchJson<WSTicketResponse>("/api/traffic/ws-ticket", "POST", {}),
+
+  getFaviconConfig: () =>
+    fetchJson<FaviconConfigView>("/api/traffic/favicon/config"),
+
+  // ---------- Mihomo instances (/api/mihomo/instances) ----------
+
+  listMihomoInstances: () =>
+    fetchJson<{ items: MihomoInstanceDTO[] }>("/api/mihomo/instances"),
+
+  createMihomoInstance: (body: MihomoInstanceInput) =>
+    fetchJson<MihomoInstanceDTO>("/api/mihomo/instances", "POST", body),
+
+  updateMihomoInstance: (id: string, body: MihomoInstanceInput) =>
+    fetchJson<MihomoInstanceDTO>(
+      `/api/mihomo/instances/${encodeURIComponent(id)}`,
+      "PUT",
+      body,
+    ),
+
+  deleteMihomoInstance: (id: string, deleteTraffic = false) =>
+    fetchJson<void>(
+      buildUrl(`/api/mihomo/instances/${encodeURIComponent(id)}`, {
+        delete_traffic: deleteTraffic ? "true" : "false",
+      }),
+      "DELETE",
+    ),
+
+  testMihomoInstance: (id: string) =>
+    fetchJson<MihomoTestResult>(
+      `/api/mihomo/instances/${encodeURIComponent(id)}/test`,
+      "POST",
+      {},
+    ),
+
+  // ---------- Traffic / GeoIP / Retention / Status (admin-only) ----------
+
+  getTrafficSettings: () =>
+    fetchJson<TrafficSettingsResponse>("/api/traffic/settings"),
+
+  updateTrafficSettings: (body: Partial<TrafficSettings>) =>
+    fetchJson<TrafficSettingsResponse>("/api/traffic/settings", "PUT", body),
+
+  downloadGeoIP: () =>
+    fetchJson<{ status: string; geoip_status?: unknown; message?: string }>(
+      "/api/traffic/geoip/download",
+      "POST",
+      {},
+    ),
+
+  getTrafficStatus: () =>
+    fetchJson<TrafficStatusResponse>("/api/traffic/status"),
+
+  // ---------- Managed Devices (/api/devices, M2b §4) ----------
+
+  listManagedDevices: () => fetchJson<DevicesListResponse>("/api/devices"),
+
+  getManagedDevice: (id: string) =>
+    fetchJson<DeviceDTO>(`/api/devices/${encodeURIComponent(id)}`),
+
+  createManagedDevice: (body: DeviceCreateInput) =>
+    fetchJson<DeviceDTO>("/api/devices", "POST", body),
+
+  updateManagedDevice: (id: string, body: DeviceUpdateInput) =>
+    fetchJson<DeviceDTO>(
+      `/api/devices/${encodeURIComponent(id)}`,
+      "PATCH",
+      body,
+    ),
+
+  deleteManagedDevice: (id: string) =>
+    fetchJson<void>(`/api/devices/${encodeURIComponent(id)}`, "DELETE"),
+};
+
+// Helper functions ported from neko-master lib/api.ts
+export function getPresetTimeRange(
+  preset: "1m" | "5m" | "15m" | "30m" | "1h" | "7d" | "30d" | "24h" | "today",
+): TimeRange {
+  const now = new Date();
+  const end = new Date(now);
+  end.setMilliseconds(0);
+  end.setSeconds(0);
+
+  const getStartOfToday = () => {
+    const d = new Date(now);
+    d.setHours(0, 0, 0, 0);
+    return d;
+  };
+
+  let start: Date;
+
+  switch (preset) {
+    case "1m":
+      start = new Date(end);
+      start.setMinutes(start.getMinutes() - 1);
+      break;
+    case "5m":
+      start = new Date(end);
+      start.setMinutes(start.getMinutes() - 5);
+      break;
+    case "15m":
+      start = new Date(end);
+      start.setMinutes(start.getMinutes() - 15);
+      break;
+    case "30m":
+      start = new Date(end);
+      start.setMinutes(start.getMinutes() - 30);
+      break;
+    case "1h":
+      start = new Date(end);
+      start.setHours(start.getHours() - 1);
+      break;
+    case "7d":
+      start = new Date(end);
+      start.setDate(start.getDate() - 7);
+      break;
+    case "30d":
+      start = new Date(end);
+      start.setDate(start.getDate() - 30);
+      break;
+    case "24h":
+      start = new Date(end);
+      start.setHours(start.getHours() - 24);
+      break;
+    case "today":
+      start = getStartOfToday();
+      break;
+    default:
+      start = new Date(end);
+      start.setHours(start.getHours() - 24);
+  }
+
+  return {
+    start: start.toISOString(),
+    end: end.toISOString(),
+  };
+}
+
+export function formatDateTimeForInput(date: Date): string {
+  return date.toISOString().slice(0, 16);
+}

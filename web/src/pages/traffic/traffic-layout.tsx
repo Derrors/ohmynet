@@ -1,0 +1,430 @@
+/*
+ * Adapted from foru17/neko-master@a45e01de4f78 (MIT)
+ * Source: apps/web/app/[locale]/dashboard/hooks/use-dashboard.ts & components/header
+ */
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link, NavLink, Outlet } from "react-router-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
+import {
+  Activity,
+  Globe,
+  Pause,
+  Play,
+  RefreshCw,
+  Route,
+  Server,
+  Settings,
+  Smartphone,
+  Waypoints,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { TimeRangePicker } from "@/components/common/time-range-picker";
+import { useAuth } from "@/lib/auth";
+import { cn } from "@/lib/utils";
+import { getPresetTimeRange, trafficApi } from "@/lib/traffic-api";
+import { useManagedDevices } from "@/lib/use-devices";
+import { useTrafficWebSocket } from "@/lib/use-traffic-ws";
+import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
+import {
+  getCountriesQueryKey,
+  getSummaryQueryKey,
+} from "@/lib/stats-query-keys";
+import { QUERY_CONFIG } from "@/lib/query-config";
+import type {
+  StatsSummary,
+  TimePreset,
+  TimeRange,
+} from "@/lib/traffic-types";
+import { TrafficContext, type TrafficContextValue } from "./traffic-context";
+
+const INSTANCE_STORAGE_KEY = "ohmynet-traffic-instance";
+
+const MOBILE_TRAFFIC_TABS = [
+  { id: "overview", to: "/traffic", end: true, icon: Activity },
+  { id: "domains", to: "/traffic/domains", icon: Globe },
+  { id: "countries", to: "/traffic/countries", icon: Globe },
+  { id: "proxies", to: "/traffic/proxies", icon: Waypoints },
+  { id: "rules", to: "/traffic/rules", icon: Route },
+  { id: "devices", to: "/traffic/devices", icon: Smartphone },
+];
+
+export function TrafficLayout() {
+  const { t } = useTranslation();
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
+  const queryClient = useQueryClient();
+
+  const [selectedInstanceId, setSelectedInstanceId] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(INSTANCE_STORAGE_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
+  const [timePreset, setTimePreset] = useState<TimePreset>("24h");
+  const [timeRange, setTimeRangeState] = useState<TimeRange>(() =>
+    getPresetTimeRange("24h"),
+  );
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [isManualRefreshing, setIsManualRefreshing] = useState(false);
+
+  const instancesQuery = useQuery({
+    queryKey: ["mihomo", "instances"],
+    queryFn: () => trafficApi.listMihomoInstances(),
+    enabled: !!user,
+    staleTime: 30_000,
+  });
+
+  const instances = useMemo(
+    () => instancesQuery.data?.items ?? [],
+    [instancesQuery.data?.items],
+  );
+
+  // 自动选择有效实例（优先已保存、否则第一个 enabled && collect_traffic、再否则第一个）
+  const activeInstance = useMemo(() => {
+    if (instances.length === 0) return undefined;
+    const saved = instances.find((i) => i.id === selectedInstanceId);
+    if (saved) return saved;
+    return (
+      instances.find((i) => i.enabled && i.collect_traffic) ?? instances[0]
+    );
+  }, [instances, selectedInstanceId]);
+
+  const activeInstanceId = activeInstance?.id;
+
+  const setActiveInstanceId = useCallback((id: string) => {
+    setSelectedInstanceId(id);
+    try {
+      window.localStorage.setItem(INSTANCE_STORAGE_KEY, id);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleTimeRangeChange = useCallback(
+    (nextRange: TimeRange, nextPreset: TimePreset) => {
+      setTimeRangeState(nextRange);
+      setTimePreset(nextPreset);
+    },
+    [],
+  );
+
+  // 滚动预设窗口每分钟向前推进一次（与 neko-master 一致）
+  useEffect(() => {
+    if (!autoRefresh || timePreset === "custom") return;
+    const timer = setInterval(() => {
+      setTimeRangeState(getPresetTimeRange(timePreset));
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [autoRefresh, timePreset]);
+
+  const stableRange = useStableTimeRange(timeRange, { roundToMinute: true });
+
+  const wsEnabled = !!user && autoRefresh && !!activeInstanceId;
+  const { status: wsStatus } = useTrafficWebSocket({
+    instance: activeInstanceId,
+    range: stableRange,
+    minPushIntervalMs: 2500,
+    includeSummary: true,
+    enabled: wsEnabled,
+    onMessage: useCallback(
+      (payload: StatsSummary) => {
+        if (!activeInstanceId) return;
+        queryClient.setQueryData(
+          getSummaryQueryKey(activeInstanceId, stableRange),
+          payload,
+        );
+        if (payload.countryStats) {
+          queryClient.setQueryData(
+            getCountriesQueryKey(activeInstanceId, 50, stableRange),
+            payload.countryStats,
+          );
+        }
+      },
+      [activeInstanceId, stableRange, queryClient],
+    ),
+  });
+
+  const summaryQuery = useQuery({
+    queryKey: getSummaryQueryKey(activeInstanceId, stableRange),
+    queryFn: () => trafficApi.getSummary(activeInstanceId, stableRange),
+    enabled: !!user && !!activeInstanceId,
+    staleTime: QUERY_CONFIG.STALE_TIME.REALTIME,
+    refetchInterval:
+      autoRefresh && wsStatus !== "connected" ? 15_000 : false,
+  });
+
+  const countriesQuery = useQuery({
+    queryKey: getCountriesQueryKey(activeInstanceId, 50, stableRange),
+    queryFn: () => trafficApi.getCountries(activeInstanceId, 50, stableRange),
+    enabled: !!user && !!activeInstanceId,
+    staleTime: QUERY_CONFIG.STALE_TIME.REALTIME,
+    refetchInterval:
+      autoRefresh && wsStatus !== "connected" ? 30_000 : false,
+  });
+
+  const {
+    devices: managedDevices,
+    allowedKinds: allowedDeviceKinds,
+    ipMap: deviceIPMap,
+  } = useManagedDevices(!!user);
+
+  const refreshNow = useCallback(() => {
+    if (!activeInstanceId) return;
+    setIsManualRefreshing(true);
+    const nextRange =
+      timePreset !== "custom" ? getPresetTimeRange(timePreset) : timeRange;
+    if (timePreset !== "custom") {
+      setTimeRangeState(nextRange);
+    }
+    void Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["stats"] }),
+      queryClient.invalidateQueries({ queryKey: ["gateway"] }),
+    ]).finally(() => {
+      setTimeout(() => setIsManualRefreshing(false), 300);
+    });
+  }, [activeInstanceId, timePreset, timeRange, queryClient]);
+
+  const backendStatus: "healthy" | "unhealthy" | "unknown" = useMemo(() => {
+    if (!activeInstance) return "unknown";
+    if (summaryQuery.isError) return "unhealthy";
+    if (summaryQuery.isSuccess || wsStatus === "connected") return "healthy";
+    return "unknown";
+  }, [activeInstance, summaryQuery.isError, summaryQuery.isSuccess, wsStatus]);
+
+  const countryData = useMemo(
+    () => countriesQuery.data ?? summaryQuery.data?.countryStats ?? [],
+    [countriesQuery.data, summaryQuery.data?.countryStats],
+  );
+
+  const contextValue = useMemo<TrafficContextValue>(
+    () => ({
+      instances,
+      activeInstance,
+      activeInstanceId,
+      setActiveInstanceId,
+      timeRange,
+      timePreset,
+      setTimeRange: handleTimeRangeChange,
+      autoRefresh,
+      setAutoRefresh,
+      wsStatus,
+      backendStatus,
+      summary: summaryQuery.data ?? null,
+      countryData,
+      summaryError: summaryQuery.isError
+        ? summaryQuery.error instanceof Error
+          ? summaryQuery.error.message
+          : "Failed to load traffic summary"
+        : null,
+      isLoading:
+        instancesQuery.isLoading ||
+        (!!activeInstanceId && summaryQuery.isLoading && !summaryQuery.data),
+      isRefreshing: isManualRefreshing || summaryQuery.isFetching,
+      refreshNow,
+      managedDevices,
+      allowedDeviceKinds,
+      deviceIPMap,
+    }),
+    [
+      instances,
+      activeInstance,
+      activeInstanceId,
+      setActiveInstanceId,
+      timeRange,
+      timePreset,
+      handleTimeRangeChange,
+      autoRefresh,
+      wsStatus,
+      backendStatus,
+      summaryQuery.data,
+      summaryQuery.isError,
+      summaryQuery.error,
+      summaryQuery.isLoading,
+      summaryQuery.isFetching,
+      countryData,
+      instancesQuery.isLoading,
+      isManualRefreshing,
+      refreshNow,
+      managedDevices,
+      allowedDeviceKinds,
+      deviceIPMap,
+    ],
+  );
+
+  const wsDotClass =
+    !autoRefresh
+      ? "bg-slate-400"
+      : wsStatus === "connected"
+        ? "bg-emerald-500"
+        : wsStatus === "connecting"
+          ? "bg-amber-500 animate-pulse"
+          : "bg-rose-500";
+
+  return (
+    <TrafficContext.Provider value={contextValue}>
+      <div className="space-y-5">
+        {/* Traffic toolbar: instance selector, time range picker, live toggle, manual refresh */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            {instances.length > 0 && (
+              <Select
+                value={activeInstanceId ?? ""}
+                onValueChange={setActiveInstanceId}
+              >
+                <SelectTrigger
+                  className="h-9 w-[190px] sm:w-[220px] rounded-xl bg-secondary/45 border-border/50"
+                  aria-label={t("traffic.toolbar.selectInstance")}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Server className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                    <SelectValue
+                      placeholder={t("traffic.toolbar.selectInstance")}
+                    />
+                  </div>
+                </SelectTrigger>
+                <SelectContent>
+                  {instances.map((inst) => (
+                    <SelectItem key={inst.id} value={inst.id}>
+                      <span className="flex items-center gap-2">
+                        <span
+                          className={cn(
+                            "w-2 h-2 rounded-full",
+                            inst.enabled && inst.collect_traffic
+                              ? "bg-emerald-500"
+                              : "bg-slate-400",
+                          )}
+                        />
+                        <span>{inst.name}</span>
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <TimeRangePicker
+              value={timeRange}
+              onChange={handleTimeRangeChange}
+            />
+
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-9 rounded-xl border border-border/50 bg-secondary/45 px-3 gap-2 text-xs"
+              onClick={() => setAutoRefresh((prev) => !prev)}
+              title={
+                autoRefresh
+                  ? t("traffic.toolbar.clickToPause")
+                  : t("traffic.toolbar.clickToResume")
+              }
+            >
+              <span className={cn("w-2 h-2 rounded-full shrink-0", wsDotClass)} />
+              {autoRefresh ? (
+                <>
+                  <Pause className="w-3.5 h-3.5 text-muted-foreground" />
+                  <span className="hidden sm:inline">
+                    {t("traffic.toolbar.autoRefresh")}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3.5 h-3.5 text-muted-foreground" />
+                  <span className="hidden sm:inline">
+                    {t("traffic.toolbar.paused")}
+                  </span>
+                </>
+              )}
+            </Button>
+
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-9 w-9 rounded-xl border border-border/50 bg-secondary/45"
+              onClick={refreshNow}
+              title={t("traffic.toolbar.refresh")}
+              aria-label={t("traffic.toolbar.refresh")}
+            >
+              <RefreshCw
+                className={cn(
+                  "h-4 w-4 text-muted-foreground",
+                  isManualRefreshing && "animate-spin",
+                )}
+              />
+            </Button>
+          </div>
+        </div>
+
+        {/* Mobile sub-page switcher (desktop uses sidebar sub-items under Traffic) */}
+        <div className="lg:hidden overflow-x-auto pb-1 -mx-1 px-1">
+          <div className="inline-flex items-center gap-1 rounded-xl bg-muted/70 p-1 border border-border/50">
+            {MOBILE_TRAFFIC_TABS.map((tab) => {
+              const Icon = tab.icon;
+              return (
+                <NavLink
+                  key={tab.id}
+                  to={tab.to}
+                  end={tab.end}
+                  className={({ isActive }) =>
+                    cn(
+                      "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-all",
+                      isActive
+                        ? "bg-card text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )
+                  }
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{t(`nav.trafficSub.${tab.id}`)}</span>
+                </NavLink>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Empty state when no mihomo instance is configured */}
+        {!instancesQuery.isLoading && instances.length === 0 ? (
+          <Card className="border-dashed border-border/60">
+            <CardContent className="py-16 text-center space-y-4">
+              <Server className="w-10 h-10 text-muted-foreground/40 mx-auto" />
+              <div className="space-y-1 max-w-md mx-auto">
+                <h2 className="text-base font-semibold">
+                  {t("traffic.toolbar.noInstanceTitle")}
+                </h2>
+                <p className="text-sm text-muted-foreground">
+                  {isAdmin
+                    ? t("traffic.toolbar.noInstanceDescAdmin")
+                    : t("traffic.toolbar.noInstanceDescViewer")}
+                </p>
+              </div>
+              {isAdmin && (
+                <Button asChild size="sm" className="gap-1.5">
+                  <Link to="/settings/mihomo">
+                    <Settings className="h-4 w-4" />
+                    {t("traffic.toolbar.goMihomoSettings")}
+                  </Link>
+                </Button>
+              )}
+            </CardContent>
+          </Card>
+        ) : (
+          <Outlet />
+        )}
+      </div>
+    </TrafficContext.Provider>
+  );
+}

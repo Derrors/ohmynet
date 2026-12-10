@@ -1,3 +1,4 @@
+import { lazy, Suspense, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
@@ -5,16 +6,82 @@ import { ThemeProvider } from "@/components/providers/theme-provider";
 import { Toaster } from "@/components/ui/sonner";
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { AppShell } from "@/components/layout/app-shell";
-import { SetupPage } from "@/pages/setup-page";
-import { LoginPage } from "@/pages/login-page";
-import { OverviewPage } from "@/pages/overview-page";
-import { PlaceholderPage } from "@/pages/placeholder-page";
-import { DiagnosticsPage } from "@/pages/diagnostics/diagnostics-page";
-import { DDNSPage } from "@/pages/reachability/ddns-page";
-import { SettingsLayout } from "@/pages/settings/settings-layout";
-import { SecretsPage } from "@/pages/settings/secrets-page";
-import { AuditPage } from "@/pages/settings/audit-page";
-import { AppearancePage } from "@/pages/settings/appearance-page";
+
+// 全部路由页面均按需懒加载，保持首屏（登录/概览）体积满足 M2b §7 预算
+const SetupPage = lazy(() =>
+  import("@/pages/setup-page").then((m) => ({ default: m.SetupPage })),
+);
+const LoginPage = lazy(() =>
+  import("@/pages/login-page").then((m) => ({ default: m.LoginPage })),
+);
+const OverviewPage = lazy(() =>
+  import("@/pages/overview-page").then((m) => ({ default: m.OverviewPage })),
+);
+const PlaceholderPage = lazy(() =>
+  import("@/pages/placeholder-page").then((m) => ({
+    default: m.PlaceholderPage,
+  })),
+);
+const DiagnosticsPage = lazy(() =>
+  import("@/pages/diagnostics/diagnostics-page").then((m) => ({
+    default: m.DiagnosticsPage,
+  })),
+);
+const DDNSPage = lazy(() =>
+  import("@/pages/reachability/ddns-page").then((m) => ({
+    default: m.DDNSPage,
+  })),
+);
+const DevicesPage = lazy(() => import("@/pages/devices/devices-page"));
+const SettingsLayout = lazy(() =>
+  import("@/pages/settings/settings-layout").then((m) => ({
+    default: m.SettingsLayout,
+  })),
+);
+const SecretsPage = lazy(() =>
+  import("@/pages/settings/secrets-page").then((m) => ({
+    default: m.SecretsPage,
+  })),
+);
+const MihomoSettingsPage = lazy(
+  () => import("@/pages/settings/mihomo-settings-page"),
+);
+const TrafficSettingsPage = lazy(
+  () => import("@/pages/settings/traffic-settings-page"),
+);
+const AuditPage = lazy(() =>
+  import("@/pages/settings/audit-page").then((m) => ({ default: m.AuditPage })),
+);
+const AppearancePage = lazy(() =>
+  import("@/pages/settings/appearance-page").then((m) => ({
+    default: m.AppearancePage,
+  })),
+);
+
+// 流量分析子页（地图、规则流向图、Recharts 图表按子页拆包懒加载）
+const TrafficLayout = lazy(() =>
+  import("@/pages/traffic/traffic-layout").then((m) => ({
+    default: m.TrafficLayout,
+  })),
+);
+const TrafficOverviewPage = lazy(
+  () => import("@/pages/traffic/traffic-overview-page"),
+);
+const TrafficDomainsPage = lazy(
+  () => import("@/pages/traffic/traffic-domains-page"),
+);
+const TrafficCountriesPage = lazy(
+  () => import("@/pages/traffic/traffic-countries-page"),
+);
+const TrafficProxiesPage = lazy(
+  () => import("@/pages/traffic/traffic-proxies-page"),
+);
+const TrafficRulesPage = lazy(
+  () => import("@/pages/traffic/traffic-rules-page"),
+);
+const TrafficDevicesPage = lazy(
+  () => import("@/pages/traffic/traffic-devices-page"),
+);
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -33,7 +100,19 @@ function FullScreenLoading() {
   );
 }
 
-function ProtectedRoute({ children }: { children: React.ReactNode }) {
+function PageLoading() {
+  return (
+    <div className="min-h-[40vh] flex items-center justify-center">
+      <Loader2 className="w-5 h-5 animate-spin text-primary" />
+    </div>
+  );
+}
+
+function LazyPage({ children }: { children: ReactNode }) {
+  return <Suspense fallback={<PageLoading />}>{children}</Suspense>;
+}
+
+function ProtectedRoute({ children }: { children: ReactNode }) {
   const { initialized, user, loading } = useAuth();
   if (loading) return <FullScreenLoading />;
   if (initialized === false) return <Navigate to="/setup" replace />;
@@ -47,7 +126,11 @@ function SetupRoute() {
   if (initialized === true) {
     return <Navigate to={user ? "/" : "/login"} replace />;
   }
-  return <SetupPage />;
+  return (
+    <Suspense fallback={<FullScreenLoading />}>
+      <SetupPage />
+    </Suspense>
+  );
 }
 
 function LoginRoute() {
@@ -55,7 +138,11 @@ function LoginRoute() {
   if (loading) return <FullScreenLoading />;
   if (initialized === false) return <Navigate to="/setup" replace />;
   if (user) return <Navigate to="/" replace />;
-  return <LoginPage />;
+  return (
+    <Suspense fallback={<FullScreenLoading />}>
+      <LoginPage />
+    </Suspense>
+  );
 }
 
 export function AppRoutes() {
@@ -71,24 +158,164 @@ export function AppRoutes() {
           </ProtectedRoute>
         }
       >
-        <Route index element={<OverviewPage />} />
+        <Route
+          index
+          element={
+            <LazyPage>
+              <OverviewPage />
+            </LazyPage>
+          }
+        />
         <Route
           path="traffic"
-          element={<PlaceholderPage moduleKey="traffic" />}
+          element={
+            <LazyPage>
+              <TrafficLayout />
+            </LazyPage>
+          }
+        >
+          <Route
+            index
+            element={
+              <LazyPage>
+                <TrafficOverviewPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="domains"
+            element={
+              <LazyPage>
+                <TrafficDomainsPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="ips"
+            element={<Navigate to="/traffic/domains?tab=ips" replace />}
+          />
+          <Route
+            path="countries"
+            element={
+              <LazyPage>
+                <TrafficCountriesPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="proxies"
+            element={
+              <LazyPage>
+                <TrafficProxiesPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="rules"
+            element={
+              <LazyPage>
+                <TrafficRulesPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="devices"
+            element={
+              <LazyPage>
+                <TrafficDevicesPage />
+              </LazyPage>
+            }
+          />
+        </Route>
+        <Route
+          path="reachability"
+          element={
+            <LazyPage>
+              <DDNSPage />
+            </LazyPage>
+          }
         />
-        <Route path="reachability" element={<DDNSPage />} />
-        <Route path="reachability/ddns" element={<DDNSPage />} />
-        <Route path="proxy" element={<PlaceholderPage moduleKey="proxy" />} />
+        <Route
+          path="reachability/ddns"
+          element={
+            <LazyPage>
+              <DDNSPage />
+            </LazyPage>
+          }
+        />
+        <Route
+          path="proxy"
+          element={
+            <LazyPage>
+              <PlaceholderPage moduleKey="proxy" />
+            </LazyPage>
+          }
+        />
         <Route
           path="devices"
-          element={<PlaceholderPage moduleKey="devices" />}
+          element={
+            <LazyPage>
+              <DevicesPage />
+            </LazyPage>
+          }
         />
-        <Route path="diagnostics" element={<DiagnosticsPage />} />
-        <Route path="settings" element={<SettingsLayout />}>
+        <Route
+          path="diagnostics"
+          element={
+            <LazyPage>
+              <DiagnosticsPage />
+            </LazyPage>
+          }
+        />
+        <Route
+          path="settings"
+          element={
+            <LazyPage>
+              <SettingsLayout />
+            </LazyPage>
+          }
+        >
           <Route index element={<Navigate to="/settings/secrets" replace />} />
-          <Route path="secrets" element={<SecretsPage />} />
-          <Route path="audit" element={<AuditPage />} />
-          <Route path="appearance" element={<AppearancePage />} />
+          <Route
+            path="secrets"
+            element={
+              <LazyPage>
+                <SecretsPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="mihomo"
+            element={
+              <LazyPage>
+                <MihomoSettingsPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="traffic"
+            element={
+              <LazyPage>
+                <TrafficSettingsPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="audit"
+            element={
+              <LazyPage>
+                <AuditPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="appearance"
+            element={
+              <LazyPage>
+                <AppearancePage />
+              </LazyPage>
+            }
+          />
         </Route>
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

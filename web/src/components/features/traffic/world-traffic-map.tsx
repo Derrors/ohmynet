@@ -1,0 +1,266 @@
+/*
+ * Ported from foru17/neko-master@a45e01de4f78 (MIT)
+ * Source: apps/web/components/features/countries/world-traffic-map.tsx
+ * Adapted: uses local /topojson/countries-110m.json, ThemeProvider, react-i18next.
+ */
+
+import { useMemo, useState } from "react";
+import {
+  ComposableMap,
+  Geographies,
+  Geography,
+  ZoomableGroup,
+} from "react-simple-maps";
+import { scaleLinear } from "d3-scale";
+import { Globe, Info } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { useTheme } from "@/components/providers/theme-provider";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { formatBytes, formatNumber } from "@/lib/utils";
+import { useCountryName } from "@/lib/i18n-country";
+import type { CountryStats } from "@/lib/traffic-types";
+
+interface WorldTrafficMapProps {
+  data: CountryStats[];
+}
+
+const GEO_URL = "/topojson/countries-110m.json";
+
+const COUNTRY_NAME_MAPPING: Record<string, string> = {
+  US: "United States of America",
+  CN: "China",
+  JP: "Japan",
+  SG: "Singapore",
+  HK: "Hong Kong",
+  TW: "Taiwan",
+  KR: "South Korea",
+  GB: "United Kingdom",
+  DE: "Germany",
+  FR: "France",
+  NL: "Netherlands",
+  CA: "Canada",
+  AU: "Australia",
+  IN: "India",
+  BR: "Brazil",
+  RU: "Russia",
+  SE: "Sweden",
+  CH: "Switzerland",
+  IL: "Israel",
+};
+
+const MAP_THEME = {
+  light: {
+    noData: "#f1f5f9",
+    stroke: "#cbd5e1",
+    scale: ["#e0e7ff", "#818cf8", "#6366f1", "#4f46e5"],
+  },
+  dark: {
+    noData: "#1e2536",
+    stroke: "rgba(148, 163, 184, 0.18)",
+    scale: ["#312e81", "#4f46e5", "#818cf8", "#c7d2fe"],
+  },
+} as const;
+
+interface GeoFeatureLike {
+  rsmKey: string;
+  properties: {
+    name?: string;
+    ISO_A2?: string;
+    iso_a2?: string;
+  };
+}
+
+export function WorldTrafficMap({ data }: WorldTrafficMapProps) {
+  const { t } = useTranslation();
+  const { resolvedTheme } = useTheme();
+  const mapTheme = resolvedTheme === "dark" ? MAP_THEME.dark : MAP_THEME.light;
+  const countryName = useCountryName();
+  const [hoveredCountry, setHoveredCountry] = useState<string | null>(null);
+  const [tooltipData, setTooltipData] = useState<{
+    country: string;
+    traffic: number;
+    download: number;
+    upload: number;
+    connections: number;
+  } | null>(null);
+
+  const maxTraffic = useMemo(() => {
+    if (!data || data.length === 0) return 1;
+    return Math.max(1, ...data.map((d) => d.totalDownload + d.totalUpload));
+  }, [data]);
+
+  const colorScale = useMemo(() => {
+    return scaleLinear<string>()
+      .domain([0, maxTraffic * 0.1, maxTraffic * 0.5, maxTraffic])
+      .range([...mapTheme.scale]);
+  }, [maxTraffic, mapTheme]);
+
+  const countryMap = useMemo(() => {
+    const map = new Map<string, CountryStats>();
+    if (!data) return map;
+    data.forEach((country) => {
+      map.set(country.country, country);
+      const fullName = COUNTRY_NAME_MAPPING[country.country];
+      if (fullName) {
+        map.set(fullName, country);
+      }
+    });
+    return map;
+  }, [data]);
+
+  const lookupCountry = (geo: GeoFeatureLike): CountryStats | undefined => {
+    const geoName = geo.properties?.name ?? "";
+    const isoCode = geo.properties?.ISO_A2 || geo.properties?.iso_a2 || "";
+    return (isoCode ? countryMap.get(isoCode) : undefined) ?? countryMap.get(geoName);
+  };
+
+  const getFillColor = (geo: GeoFeatureLike) => {
+    const countryData = lookupCountry(geo);
+    if (
+      countryData &&
+      countryData.country !== "LOCAL" &&
+      countryData.country !== "Unknown" &&
+      countryData.country !== "UNKNOWN"
+    ) {
+      return colorScale(countryData.totalDownload + countryData.totalUpload);
+    }
+    return mapTheme.noData;
+  };
+
+  const handleMouseEnter = (geo: GeoFeatureLike) => {
+    const countryData = lookupCountry(geo);
+    if (countryData && countryData.country !== "LOCAL") {
+      setTooltipData({
+        country: countryName(countryData.country),
+        traffic: countryData.totalDownload + countryData.totalUpload,
+        download: countryData.totalDownload,
+        upload: countryData.totalUpload,
+        connections: countryData.totalConnections,
+      });
+      setHoveredCountry(geo.properties?.name ?? null);
+    }
+  };
+
+  const handleMouseLeave = () => {
+    setHoveredCountry(null);
+    setTooltipData(null);
+  };
+
+  return (
+    <Card className="border-border/50">
+      <CardHeader className="pb-2">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <CardTitle className="text-lg font-semibold flex items-center gap-2">
+            <Globe className="h-5 w-5 text-primary" />
+            {t("traffic.map.title")}
+          </CardTitle>
+          <span className="text-xs text-muted-foreground inline-flex items-center gap-1">
+            <Info className="h-3.5 w-3.5" />
+            {t("traffic.map.hoverHint")}
+          </span>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="relative aspect-[2/1] w-full bg-slate-50 dark:bg-slate-900/50 rounded-lg overflow-hidden">
+          <ComposableMap
+            projection="geoMercator"
+            projectionConfig={{ scale: 150, center: [0, 40] }}
+            style={{ width: "100%", height: "100%" }}
+          >
+            <ZoomableGroup>
+              <Geographies geography={GEO_URL}>
+                {({ geographies }) =>
+                  geographies.map((geo) => {
+                    const featureLike: GeoFeatureLike = {
+                      rsmKey: geo.rsmKey,
+                      properties:
+                        (geo.properties as GeoFeatureLike["properties"]) ?? {},
+                    };
+                    const isHovered =
+                      Boolean(hoveredCountry) &&
+                      hoveredCountry === featureLike.properties?.name;
+                    return (
+                      <Geography
+                        key={geo.rsmKey}
+                        geography={geo}
+                        fill={
+                          isHovered ? "#f59e0b" : getFillColor(featureLike)
+                        }
+                        stroke={mapTheme.stroke}
+                        strokeWidth={0.5}
+                        style={{
+                          outline: "none",
+                          transition: "fill 200ms ease",
+                          cursor: "pointer",
+                        }}
+                        onMouseEnter={() => handleMouseEnter(featureLike)}
+                        onMouseLeave={handleMouseLeave}
+                      />
+                    );
+                  })
+                }
+              </Geographies>
+            </ZoomableGroup>
+          </ComposableMap>
+
+          {tooltipData && (
+            <div
+              className="absolute z-50 pointer-events-none"
+              style={{ left: "50%", top: "16px", transform: "translateX(-50%)" }}
+            >
+              <div className="bg-popover/95 border border-border px-4 py-3 rounded-lg shadow-lg min-w-[200px]">
+                <p className="font-semibold text-sm mb-2">
+                  {tooltipData.country}
+                </p>
+                <div className="space-y-1 text-xs tabular-nums">
+                  <div className="flex justify-between gap-4">
+                    <span className="text-muted-foreground">
+                      {t("traffic.map.total")}:
+                    </span>
+                    <span className="font-medium">
+                      {formatBytes(tooltipData.traffic)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-4">
+                    <span className="text-blue-500">
+                      ↓ {t("traffic.map.download")}:
+                    </span>
+                    <span>{formatBytes(tooltipData.download)}</span>
+                  </div>
+                  <div className="flex justify-between gap-4">
+                    <span className="text-purple-500">
+                      ↑ {t("traffic.map.upload")}:
+                    </span>
+                    <span>{formatBytes(tooltipData.upload)}</span>
+                  </div>
+                  <div className="flex justify-between gap-4">
+                    <span className="text-emerald-500">
+                      {t("traffic.map.connections")}:
+                    </span>
+                    <span>{formatNumber(tooltipData.connections)}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Color scale legend */}
+        <div className="flex items-center justify-end gap-2 text-xs text-muted-foreground">
+          <span>{t("traffic.map.traffic")}</span>
+          <span>{t("traffic.map.low")}</span>
+          <div className="flex items-center gap-0.5">
+            {mapTheme.scale.map((hex) => (
+              <span
+                key={hex}
+                className="w-4 h-2.5 rounded-[2px]"
+                style={{ backgroundColor: hex }}
+              />
+            ))}
+          </div>
+          <span>{t("traffic.map.high")}</span>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}

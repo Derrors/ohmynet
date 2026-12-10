@@ -6,7 +6,7 @@ afterEach(() => {
   cleanup();
 });
 
-// jsdom 默认不提供 matchMedia，使用普通函数提供默认实现，避免被 vi.restoreAllMocks() 清空。
+// jsdom 默认不提供 matchMedia 与 ResizeObserver，提供轻量 polyfill 供 Radix UI 与主题测试使用。
 if (typeof window !== "undefined" && !window.matchMedia) {
   Object.defineProperty(window, "matchMedia", {
     writable: true,
@@ -21,4 +21,12 @@ if (typeof window !== "undefined" && !window.matchMedia) {
       dispatchEvent: () => false,
     }),
   });
+}
+
+if (typeof globalThis.ResizeObserver === "undefined") {
+  globalThis.ResizeObserver = class ResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
 }
