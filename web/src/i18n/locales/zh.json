@@ -183,6 +183,8 @@
       "testing": "测试中...",
       "testOk": "连接成功（{{latency}} ms，版本 {{version}}）",
       "testFail": "连接失败：{{error}}",
+      "unknownVersion": "未知版本",
+      "unknownError": "未知错误",
       "save": "保存",
       "saving": "保存中...",
       "cancel": "取消",
@@ -786,6 +788,7 @@
       "connections": "连接",
       "lastSeen": "最后访问",
       "topDomainsByTraffic": "按流量排序的热门域名",
+      "mostBandwidthConsuming": "最消耗带宽的域名",
       "domain": "域名",
       "download": "下载",
       "upload": "上传",
@@ -823,6 +826,7 @@
       "proxy": "代理节点",
       "proxyTraffic": "代理节点流量明细",
       "associatedDomains": "关联域名",
+      "associatedIPs": "关联 IP 地址",
       "download": "下载",
       "upload": "上传",
       "connections": "连接",
@@ -890,7 +894,7 @@
       "exitFullscreen": "退出全屏"
     },
     "devices": {
-      "title": "设备流量",
+      "title": "设备",
       "distribution": "设备流量分布",
       "deviceList": "设备列表",
       "topDomains": "热门域名",

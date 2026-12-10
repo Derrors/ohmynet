@@ -518,6 +518,10 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in
 	s.settings = norm
 	s.settingsMu.Unlock()
 
+	if norm.FaviconProvider == FaviconProviderOff && s.favicon != nil {
+		s.favicon.ClearCache()
+	}
+
 	s.geo.UpdateConfig(norm.toGeoIPConfig(s.defaultMMDBDir))
 	s.retention.UpdateConfig(norm.toRetentionConfig())
 	s.repo.Router().SetMinuteRetentionDays(norm.RetentionMinuteDays)
@@ -535,6 +539,7 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in
 				"auto_cleanup":          norm.AutoCleanup,
 				"geoip_mode":            norm.GeoIPMode,
 				"geoip_auto_download":   norm.GeoIPAutoDownload,
+				"favicon_provider":      norm.FaviconProvider,
 			},
 		})
 	}

@@ -1,6 +1,6 @@
 /*
- * Adapted from foru17/neko-master@a45e01de4f78 (MIT)
- * Source: apps/web/app/[locale]/dashboard/hooks/use-dashboard.ts & components/header
+ * 参考 foru17/neko-master@a45e01de4f78 (MIT) 的仪表盘顶栏交互设计，按 ohmynet 控制面信息架构独立编写。
+ * Source reference: apps/web/app/[locale]/dashboard/hooks/use-dashboard.ts & components/header
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -225,7 +225,7 @@ export function TrafficLayout() {
       summaryError: summaryQuery.isError
         ? summaryQuery.error instanceof Error
           ? summaryQuery.error.message
-          : "Failed to load traffic summary"
+          : t("traffic.stats.loadErrorTitle")
         : null,
       isLoading:
         instancesQuery.isLoading ||
@@ -259,6 +259,7 @@ export function TrafficLayout() {
       managedDevices,
       allowedDeviceKinds,
       deviceIPMap,
+      t,
     ],
   );
 

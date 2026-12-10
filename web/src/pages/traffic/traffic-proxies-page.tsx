@@ -1,9 +1,13 @@
+/*
+ * Ported from foru17/neko-master@a45e01de4f78 (MIT)
+ * Source: apps/web/app/[locale]/dashboard/components/content/index.tsx (ProxiesContent)
+ */
+
 import { InteractiveProxyStats } from "@/components/features/traffic/interactive-proxy-stats";
 import { useTrafficContext } from "./traffic-context";
 
 export default function TrafficProxiesPage() {
   const {
-    activeInstance,
     activeInstanceId,
     timeRange,
     autoRefresh,
@@ -16,7 +20,6 @@ export default function TrafficProxiesPage() {
     <InteractiveProxyStats
       data={summary?.proxyStats}
       activeInstanceId={activeInstanceId}
-      gatewayEnabled={Boolean(activeInstance?.enabled)}
       timeRange={timeRange}
       backendStatus={backendStatus}
       autoRefresh={autoRefresh}

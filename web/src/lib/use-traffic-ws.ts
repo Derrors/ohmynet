@@ -1,10 +1,12 @@
 /*
- * Adapted from foru17/neko-master@a45e01de4f78 (MIT)
+ * Ported from foru17/neko-master@a45e01de4f78 (MIT)
  * Source: apps/web/lib/websocket.ts
  * Adapted for ohmynet (M2b §2.5 & §7.4):
  *   - Issues one-time ticket via POST /api/traffic/ws-ticket
  *   - Passes ticket ONLY in Sec-WebSocket-Protocol: ohmynet-ticket.<ticket> (never in URL)
- *   - Re-issues a fresh ticket on every exponential-backoff reconnect
+ *   - Re-issues a fresh ticket on every full-jitter exponential-backoff reconnect
+ *   - Uses effect-local disposal state so StrictMode double-mount and instance switches never leak sockets (B1)
+ *   - Resets backoff counter only after stable open window (S8)
  *   - Handles close code 4003 by stopping reconnect and redirecting to /login
  *   - Throttles message delivery to <= 2 renders/sec (500ms) and pauses while document.hidden
  *   - Stops immediately when disabled or logged out
@@ -47,6 +49,8 @@ export const WS_TICKET_SUBPROTOCOL_PREFIX = "ohmynet-ticket.";
 export const WS_THROTTLE_INTERVAL_MS = 500; // <= 2 renders/sec (M2b §7.4)
 export const WS_INITIAL_BACKOFF_MS = 1000;
 export const WS_MAX_BACKOFF_MS = 30_000;
+export const WS_MIN_JITTER_MS = 250;
+export const WS_STABLE_OPEN_RESET_MS = 5_000;
 
 export interface WebSocketLike {
   readonly readyState: number;
@@ -108,6 +112,8 @@ export interface UseTrafficWebSocketOptions {
   issueTicket?: () => Promise<WSTicketResponse>;
   /** Test seam: override WebSocket constructor */
   createWebSocket?: (url: string, protocols: string[]) => WebSocketLike;
+  /** Test seam: override random generator for full-jitter backoff */
+  random?: () => number;
 }
 
 function sameInstant(a?: string, b?: string): boolean {
@@ -147,12 +153,22 @@ export function buildTrafficWSUrl(): string {
   return `${proto}://${window.location.host}/api/traffic/ws`;
 }
 
-export function computeReconnectDelayMs(attempt: number): number {
+export function computeReconnectDelayMs(
+  attempt: number,
+  rng: () => number = Math.random,
+): number {
   const safeAttempt = Math.max(0, Math.floor(attempt));
-  return Math.min(
+  const cap = Math.min(
     WS_INITIAL_BACKOFF_MS * Math.pow(2, safeAttempt),
     WS_MAX_BACKOFF_MS,
   );
+  // Full jitter in [WS_MIN_JITTER_MS, cap] to avoid thundering-herd 429s on restart (M6)
+  const sample = rng();
+  const clampedSample = Number.isFinite(sample)
+    ? Math.min(1, Math.max(0, sample))
+    : 1;
+  const jittered = Math.floor(clampedSample * cap);
+  return Math.max(WS_MIN_JITTER_MS, Math.min(cap, jittered));
 }
 
 export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
@@ -195,6 +211,7 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
     onUnauthorized,
     issueTicket = trafficApi.issueWSTicket,
     createWebSocket,
+    random,
   } = options;
 
   const [status, setStatus] = useState<ConnectionStatus>("disconnected");
@@ -278,12 +295,13 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
   );
 
   const wsRef = useRef<WebSocketLike | null>(null);
-  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const throttleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastDeliveredAtRef = useRef<number>(0);
   const pendingPayloadRef = useRef<StatsSummary | null>(null);
   const reconnectAttemptRef = useRef<number>(0);
-  const disposedRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
+  const enabledRef = useRef<boolean>(enabled);
+  enabledRef.current = enabled;
 
   const subscribePayloadRef = useRef(subscribePayload);
   subscribePayloadRef.current = subscribePayload;
@@ -301,9 +319,18 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
   issueTicketRef.current = issueTicket;
   const createWebSocketRef = useRef(createWebSocket);
   createWebSocketRef.current = createWebSocket;
+  const randomRef = useRef(random);
+  randomRef.current = random;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const flushPending = useCallback(() => {
-    if (disposedRef.current) return;
+    if (!mountedRef.current || !enabledRef.current) return;
     if (typeof document !== "undefined" && document.hidden) {
       return;
     }
@@ -370,44 +397,62 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
     }
   }, [subscribePayload]);
 
-  // 连接生命周期管理（enabled / instance 切换或登出时立即清理）
+  // 连接生命周期管理：使用 effect 局部变量 disposed / activeWS / timers 隔离每一轮挂载与实例切换（B1）
   useEffect(() => {
-    disposedRef.current = false;
+    let disposed = false;
+    let activeWS: WebSocketLike | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let stabilityTimer: ReturnType<typeof setTimeout> | null = null;
+    reconnectAttemptRef.current = 0;
 
-    const cleanup = () => {
-      if (reconnectTimerRef.current) {
-        clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
+    const clearEffectTimers = () => {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
       }
+      if (stabilityTimer) {
+        clearTimeout(stabilityTimer);
+        stabilityTimer = null;
+      }
+    };
+
+    const closeActiveSocket = () => {
+      if (!activeWS) return;
+      const sock = activeWS;
+      activeWS = null;
+      if (wsRef.current === sock) {
+        wsRef.current = null;
+      }
+      sock.onopen = null;
+      sock.onmessage = null;
+      sock.onerror = null;
+      sock.onclose = null;
+      try {
+        sock.close(1000, "client cleanup");
+      } catch {
+        // ignore
+      }
+    };
+
+    const cleanupEffect = () => {
+      clearEffectTimers();
       if (throttleTimerRef.current) {
         clearTimeout(throttleTimerRef.current);
         throttleTimerRef.current = null;
       }
       pendingPayloadRef.current = null;
-      if (wsRef.current) {
-        const sock = wsRef.current;
-        wsRef.current = null;
-        sock.onopen = null;
-        sock.onmessage = null;
-        sock.onerror = null;
-        sock.onclose = null;
-        try {
-          sock.close(1000, "client cleanup");
-        } catch {
-          // ignore
-        }
-      }
+      closeActiveSocket();
     };
 
     if (!enabled || !instance) {
-      cleanup();
+      cleanupEffect();
       setStatus("disconnected");
       return;
     }
 
     const triggerUnauthorized = () => {
-      disposedRef.current = true;
-      cleanup();
+      disposed = true;
+      cleanupEffect();
       setStatus("disconnected");
       if (onUnauthorizedRef.current) {
         onUnauthorizedRef.current();
@@ -417,31 +462,37 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
     };
 
     const scheduleReconnect = (minDelayMs = 0) => {
-      if (disposedRef.current) return;
+      if (disposed) return;
       if (!getStoredToken() && !createWebSocketRef.current) {
         setStatus("disconnected");
         return;
       }
-      const delay = Math.max(
-        computeReconnectDelayMs(reconnectAttemptRef.current),
-        minDelayMs,
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      const jittered = computeReconnectDelayMs(
+        reconnectAttemptRef.current,
+        randomRef.current ?? Math.random,
       );
+      const delay = Math.max(jittered, minDelayMs);
       reconnectAttemptRef.current += 1;
-      reconnectTimerRef.current = setTimeout(() => {
-        reconnectTimerRef.current = null;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (disposed) return;
         void connect();
       }, delay);
     };
 
     const connect = async () => {
-      if (disposedRef.current) return;
+      if (disposed) return;
       setStatus("connecting");
 
       let ticketRes: WSTicketResponse;
       try {
         ticketRes = await issueTicketRef.current();
       } catch (err: unknown) {
-        if (disposedRef.current) return;
+        if (disposed) return;
         const statusCode =
           typeof err === "object" && err !== null && "status" in err
             ? Number((err as { status?: unknown }).status)
@@ -455,17 +506,19 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
           const retryAfterSec =
             typeof err === "object" && err !== null && "retryAfter" in err
               ? Number((err as { retryAfter?: unknown }).retryAfter)
-              : 0;
-          scheduleReconnect(
-            Math.max(15_000, Number.isFinite(retryAfterSec) ? retryAfterSec * 1000 : 0),
-          );
+              : NaN;
+          const minDelayMs =
+            Number.isFinite(retryAfterSec) && retryAfterSec > 0
+              ? retryAfterSec * 1000
+              : 15_000;
+          scheduleReconnect(minDelayMs);
           return;
         }
         scheduleReconnect();
         return;
       }
 
-      if (disposedRef.current) return;
+      if (disposed) return;
       if (!ticketRes?.ticket) {
         setStatus("error");
         scheduleReconnect();
@@ -482,16 +535,38 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
           ? createWebSocketRef.current(url, protocols)
           : new WebSocket(url, protocols);
       } catch {
+        if (disposed) return;
         setStatus("error");
         scheduleReconnect();
         return;
       }
 
+      if (disposed) {
+        try {
+          ws.close(1000, "client cleanup");
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      closeActiveSocket();
+      activeWS = ws;
       wsRef.current = ws;
 
       ws.onopen = () => {
-        if (disposedRef.current || wsRef.current !== ws) return;
-        reconnectAttemptRef.current = 0;
+        if (disposed || activeWS !== ws) return;
+        // 连接需保持稳定打开至少 WS_STABLE_OPEN_RESET_MS 后才重置退避计数，避免「接受即关闭」循环（S8）
+        if (stabilityTimer) {
+          clearTimeout(stabilityTimer);
+        }
+        stabilityTimer = setTimeout(() => {
+          stabilityTimer = null;
+          if (!disposed && activeWS === ws) {
+            reconnectAttemptRef.current = 0;
+          }
+        }, WS_STABLE_OPEN_RESET_MS);
+
         setStatus("connected");
         try {
           ws.send(JSON.stringify(subscribePayloadRef.current));
@@ -502,7 +577,7 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
       };
 
       ws.onmessage = (event: MessageEvent) => {
-        if (disposedRef.current || wsRef.current !== ws) return;
+        if (disposed || activeWS !== ws) return;
         if (typeof event.data !== "string") return;
         try {
           const msg = JSON.parse(event.data) as WSServerMessage;
@@ -520,15 +595,22 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
       };
 
       ws.onerror = () => {
-        if (disposedRef.current || wsRef.current !== ws) return;
+        if (disposed || activeWS !== ws) return;
         setStatus("error");
       };
 
       ws.onclose = (event: CloseEvent) => {
+        if (stabilityTimer) {
+          clearTimeout(stabilityTimer);
+          stabilityTimer = null;
+        }
+        if (activeWS === ws) {
+          activeWS = null;
+        }
         if (wsRef.current === ws) {
           wsRef.current = null;
         }
-        if (disposedRef.current) return;
+        if (disposed) return;
 
         onDisconnectRef.current?.();
 
@@ -545,8 +627,8 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
     void connect();
 
     return () => {
-      disposedRef.current = true;
-      cleanup();
+      disposed = true;
+      cleanupEffect();
     };
   }, [enabled, instance, scheduleDelivery]);
 

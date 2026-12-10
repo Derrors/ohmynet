@@ -148,8 +148,11 @@ func NormalizeIP(raw string) (string, error) {
 	return addr.Unmap().String(), nil
 }
 
-// NormalizeIPs 规范化并去重 IP 列表（保留输入顺序，忽略空白条目）。
+// NormalizeIPs 规范化并去重 IP 列表（保留输入顺序，忽略空白条目；先校验输入条数上限以防畸形大数组）。
 func NormalizeIPs(raw []string) ([]string, error) {
+	if len(raw) > maxIPsPerDev {
+		return nil, fmt.Errorf("%w: too many IPs (%d > max %d)", ErrInvalidInput, len(raw), maxIPsPerDev)
+	}
 	out := make([]string, 0, len(raw))
 	seen := make(map[string]struct{}, len(raw))
 	for _, item := range raw {
@@ -165,9 +168,6 @@ func NormalizeIPs(raw []string) ([]string, error) {
 		}
 		seen[norm] = struct{}{}
 		out = append(out, norm)
-	}
-	if len(out) > maxIPsPerDev {
-		return nil, fmt.Errorf("%w: too many IPs (%d > max %d)", ErrInvalidInput, len(out), maxIPsPerDev)
 	}
 	return out, nil
 }

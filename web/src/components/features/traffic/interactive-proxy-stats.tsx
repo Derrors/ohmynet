@@ -1,7 +1,6 @@
 /*
  * Ported from foru17/neko-master@a45e01de4f78 (MIT)
  * Source: apps/web/components/features/proxies/interactive-proxy-stats.tsx
- * Adapted: enriches proxy cards with read-only mihomo gateway proxy/provider info (M2b §6).
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -23,7 +22,7 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Badge } from "@/components/ui/badge";
+import { Favicon } from "@/components/common/favicon";
 import { CountryFlag } from "@/components/common/country-flag";
 import {
   extractCountryCodeFromText,
@@ -56,7 +55,6 @@ import type {
 interface InteractiveProxyStatsProps {
   data?: ProxyStats[];
   activeInstanceId?: string;
-  gatewayEnabled?: boolean;
   timeRange?: TimeRange;
   backendStatus?: "healthy" | "unhealthy" | "unknown";
   autoRefresh?: boolean;
@@ -118,7 +116,6 @@ function renderBarLabel(props: {
 export function InteractiveProxyStats({
   data,
   activeInstanceId,
-  gatewayEnabled = true,
   timeRange,
   backendStatus,
   autoRefresh = true,
@@ -137,15 +134,6 @@ export function InteractiveProxyStats({
     staleTime: QUERY_CONFIG.STALE_TIME.REALTIME,
   });
 
-  // 只读 gateway /proxies + /providers/proxies（10s 后端缓存），仅对启用中的实例查询
-  const gatewayProxiesQuery = useQuery({
-    queryKey: ["gateway", "proxies", activeInstanceId ?? null],
-    queryFn: () => trafficApi.getGatewayProxies(activeInstanceId!),
-    enabled: !!activeInstanceId && gatewayEnabled,
-    staleTime: 60_000,
-    retry: false,
-  });
-
   const proxyData = useMemo(
     () => data ?? listQuery.data ?? [],
     [data, listQuery.data],
@@ -160,10 +148,6 @@ export function InteractiveProxyStats({
     () =>
       proxyData.map((proxy, index) => {
         const cleanRaw = normalizeProxyName(proxy.chain);
-        const gwNode = gatewayProxiesQuery.data?.proxies?.[cleanRaw];
-        const latestDelay = gwNode?.history?.length
-          ? gwNode.history[gwNode.history.length - 1]?.delay
-          : undefined;
         return {
           name: simplifyProxyName(proxy.chain),
           rawName: proxy.chain,
@@ -174,13 +158,10 @@ export function InteractiveProxyStats({
           connections: proxy.totalConnections,
           color: COLORS[index % COLORS.length],
           countryCode: getProxyCountryCode(proxy.chain),
-          gwType: gwNode?.type,
-          gwNow: gwNode?.now,
-          gwDelay: latestDelay,
           rank: index,
         };
       }),
-    [proxyData, gatewayProxiesQuery.data],
+    [proxyData],
   );
 
   const totalTraffic = useMemo(
@@ -303,12 +284,20 @@ export function InteractiveProxyStats({
         .slice(0, 10)
         .map((d, i) => ({
           name:
-            d.domain.length > 26 ? `${d.domain.slice(0, 23)}...` : d.domain,
+            d.domain.length > 25 ? `${d.domain.slice(0, 22)}...` : d.domain,
           fullName: d.domain,
           total: d.totalDownload + d.totalUpload,
+          download: d.totalDownload,
+          upload: d.totalUpload,
+          connections: d.totalConnections,
           color: COLORS[i % COLORS.length],
         })),
     [proxyDomains],
+  );
+
+  const topProxies = useMemo(
+    () => [...chartData].sort((a, b) => b.value - a.value).slice(0, 4),
+    [chartData],
   );
 
   if (listLoading) {
@@ -336,15 +325,15 @@ export function InteractiveProxyStats({
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-12 gap-6">
-        {/* Left: Donut distribution */}
-        <Card className="md:col-span-1 xl:col-span-3 border-border/50">
+        {/* Left: Donut distribution (matches neko-master interactive-proxy-stats.tsx) */}
+        <Card className="min-w-0 md:col-span-1 xl:col-span-3">
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
-              {t("traffic.proxies.distribution")}
+              {t("traffic.proxies.title")}
             </CardTitle>
           </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="h-[190px] w-full">
+          <CardContent className="pt-2 pb-4">
+            <div className="h-[165px] w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <PieChart>
                   <Pie
@@ -353,8 +342,8 @@ export function InteractiveProxyStats({
                     nameKey="name"
                     cx="50%"
                     cy="50%"
-                    innerRadius={48}
-                    outerRadius={78}
+                    innerRadius={50}
+                    outerRadius={80}
                     paddingAngle={2}
                     isAnimationActive={false}
                     onClick={(_entry, index) => {
@@ -366,149 +355,173 @@ export function InteractiveProxyStats({
                       <Cell
                         key={entry.rawName}
                         fill={entry.color}
-                        opacity={
-                          !selectedProxy || selectedProxy === entry.rawName
-                            ? 1
-                            : 0.45
-                        }
                         className="cursor-pointer"
                       />
                     ))}
                   </Pie>
                   <RechartsTooltip
-                    formatter={(value) => formatBytes(Number(value))}
-                    contentStyle={{
-                      backgroundColor: "var(--popover)",
-                      border: "1px solid var(--border)",
-                      borderRadius: "8px",
-                      fontSize: "12px",
+                    content={({ active, payload }) => {
+                      if (!active || !payload?.length) return null;
+                      const item = payload[0].payload as (typeof chartData)[number];
+                      return (
+                        <div className="bg-background border border-border p-3 rounded-lg shadow-lg">
+                          <div className="mb-1 inline-flex items-center gap-1.5">
+                            <CountryFlag
+                              country={item.countryCode}
+                              className="h-3.5 w-5"
+                            />
+                            <p className="font-medium text-sm">{item.name}</p>
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            {formatBytes(item.value)}
+                          </p>
+                        </div>
+                      );
                     }}
                   />
                 </PieChart>
               </ResponsiveContainer>
             </div>
-            <div className="space-y-1.5">
-              {chartData.slice(0, 4).map((item) => (
-                <button
-                  key={item.rawName}
-                  type="button"
-                  onClick={() => setSelectedProxy(item.rawName)}
-                  className={cn(
-                    "w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs transition-colors cursor-pointer",
-                    selectedProxy === item.rawName
-                      ? "bg-primary/10 text-primary font-medium"
-                      : "hover:bg-muted/60 text-muted-foreground",
-                  )}
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <span
-                      className="w-2.5 h-2.5 rounded-full shrink-0"
-                      style={{ backgroundColor: item.color }}
-                    />
-                    <span className="truncate">{item.name}</span>
-                  </span>
-                  <span className="tabular-nums shrink-0">
-                    {((item.value / totalTraffic) * 100).toFixed(1)}%
-                  </span>
-                </button>
-              ))}
-            </div>
+            {topProxies.length > 0 && (
+              <div className="mt-2">
+                <p className="text-[10px] text-muted-foreground uppercase tracking-wider text-center">
+                  Top 4
+                </p>
+                <div className="mt-1 space-y-1.5">
+                  {topProxies.map((item, idx) => {
+                    const rankBadgeClass =
+                      idx === 0
+                        ? "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+                        : idx === 1
+                          ? "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          : idx === 2
+                            ? "bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-300"
+                            : "bg-muted text-muted-foreground";
+                    return (
+                      <div
+                        key={item.rawName}
+                        title={item.name}
+                        className="flex items-center gap-1.5 min-w-0 cursor-pointer"
+                        onClick={() => setSelectedProxy(item.rawName)}
+                      >
+                        <span
+                          className={cn(
+                            "w-5 h-5 rounded-md text-[10px] font-bold flex items-center justify-center shrink-0",
+                            rankBadgeClass,
+                          )}
+                        >
+                          {idx + 1}
+                        </span>
+                        <span
+                          className="px-1.5 py-0.5 rounded-md text-[10px] font-medium text-white/90 truncate min-w-0 inline-flex items-center gap-1"
+                          style={{ backgroundColor: item.color }}
+                        >
+                          <CountryFlag
+                            country={item.countryCode}
+                            className="h-3 w-4 shrink-0"
+                          />
+                          <span className="truncate">{item.name}</span>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </CardContent>
         </Card>
 
-        {/* Middle: Interactive proxy node list */}
-        <Card className="md:col-span-1 xl:col-span-4 border-border/50">
+        {/* Middle: Interactive proxy node list (matches neko-master interactive-proxy-stats.tsx) */}
+        <Card className="min-w-0 md:col-span-1 xl:col-span-4">
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-2">
-              <Waypoints className="w-4 h-4" />
-              {t("traffic.proxies.proxyNodes")} ({chartData.length})
+            <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
+              {t("traffic.proxies.title")}
             </CardTitle>
           </CardHeader>
-          <CardContent className="p-0">
-            <ScrollArea className="h-[340px] px-4 pb-4">
+          <CardContent className="p-3">
+            <ScrollArea className="h-[280px] pr-3">
               <div className="space-y-2">
                 {chartData.map((item) => {
-                  const active = selectedProxy === item.rawName;
-                  const pct = (item.value / maxTotal) * 100;
+                  const percentage =
+                    totalTraffic > 0 ? (item.value / totalTraffic) * 100 : 0;
+                  const barPercent = (item.value / maxTotal) * 100;
+                  const isSelected = selectedProxy === item.rawName;
+                  const badgeColor =
+                    item.rank === 0
+                      ? "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400"
+                      : item.rank === 1
+                        ? "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                        : item.rank === 2
+                          ? "bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400"
+                          : "bg-muted text-muted-foreground";
                   return (
                     <button
                       key={item.rawName}
                       type="button"
                       onClick={() => setSelectedProxy(item.rawName)}
                       className={cn(
-                        "w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer",
-                        active
-                          ? "border-primary/50 bg-primary/8 shadow-xs"
-                          : "border-border/50 bg-card/50 hover:bg-card",
+                        "w-full p-2.5 rounded-xl border text-left transition-all duration-200 overflow-hidden cursor-pointer",
+                        isSelected
+                          ? "border-primary bg-primary/5 ring-1 ring-primary/20"
+                          : "border-border/50 bg-card/50 hover:bg-card hover:border-primary/30",
                       )}
                     >
-                      <div className="flex items-center justify-between gap-2 mb-1">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <CountryFlag
-                            country={item.countryCode}
-                            className="h-3.5 w-5"
-                          />
-                          <span
-                            className="text-sm font-medium truncate"
-                            title={item.rawName}
-                          >
-                            {item.name}
-                          </span>
-                        </div>
-                        <span className="text-sm font-bold tabular-nums shrink-0">
+                      <div className="flex items-center gap-2 mb-1.5 min-w-0">
+                        <span
+                          className={cn(
+                            "w-5 h-5 rounded-md text-[10px] font-bold flex items-center justify-center shrink-0",
+                            badgeColor,
+                          )}
+                        >
+                          {item.rank + 1}
+                        </span>
+                        <CountryFlag
+                          country={item.countryCode}
+                          className="h-3.5 w-5 shrink-0"
+                        />
+                        <span
+                          className="flex-1 text-sm font-medium truncate min-w-0"
+                          title={item.rawName}
+                        >
+                          {item.name}
+                        </span>
+                        <span className="text-sm font-bold tabular-nums shrink-0 whitespace-nowrap ml-auto">
                           {formatBytes(item.value)}
                         </span>
                       </div>
 
-                      {(item.gwType || item.gwNow || item.gwDelay) && (
-                        <div className="flex items-center gap-1.5 flex-wrap mb-1.5">
-                          {item.gwType && (
-                            <Badge
-                              variant="secondary"
-                              className="text-[10px] px-1.5 py-0 h-4"
-                            >
-                              {item.gwType}
-                            </Badge>
-                          )}
-                          {item.gwNow && (
-                            <Badge
-                              variant="outline"
-                              className="text-[10px] px-1.5 py-0 h-4 max-w-[140px] truncate"
-                            >
-                              → {item.gwNow}
-                            </Badge>
-                          )}
-                          {typeof item.gwDelay === "number" &&
-                            item.gwDelay > 0 && (
-                              <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
-                                {item.gwDelay}ms
-                              </span>
-                            )}
+                      <div className="pl-7 space-y-1">
+                        <div className="h-1.5 rounded-full bg-muted overflow-hidden flex">
+                          <div
+                            className="h-full bg-blue-500 dark:bg-blue-400"
+                            style={{
+                              width: `${item.value > 0 ? (item.download / item.value) * barPercent : 0}%`,
+                            }}
+                          />
+                          <div
+                            className="h-full bg-purple-500 dark:bg-purple-400"
+                            style={{
+                              width: `${item.value > 0 ? (item.upload / item.value) * barPercent : 0}%`,
+                            }}
+                          />
                         </div>
-                      )}
-
-                      <div className="h-1.5 rounded-full bg-muted overflow-hidden mb-1">
-                        <div
-                          className="h-full rounded-full"
-                          style={{
-                            width: `${pct}%`,
-                            backgroundColor: item.color,
-                          }}
-                        />
-                      </div>
-                      <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
-                        <div className="flex items-center gap-2">
-                          <span className="text-blue-500">
-                            ↓ {formatBytes(item.download)}
-                          </span>
-                          <span className="text-purple-500">
-                            ↑ {formatBytes(item.upload)}
+                        <div className="grid grid-cols-1 min-[300px]:grid-cols-[1fr_auto] gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="text-blue-500 dark:text-blue-400 whitespace-nowrap tabular-nums">
+                              ↓ {formatBytes(item.download)}
+                            </span>
+                            <span className="text-purple-500 dark:text-purple-400 whitespace-nowrap tabular-nums">
+                              ↑ {formatBytes(item.upload)}
+                            </span>
+                            <span className="flex items-center gap-1 tabular-nums">
+                              <Link2 className="w-3 h-3" />
+                              {formatNumber(item.connections)}
+                            </span>
+                          </div>
+                          <span className="tabular-nums text-right">
+                            {percentage.toFixed(1)}%
                           </span>
                         </div>
-                        <span className="inline-flex items-center gap-1">
-                          <Link2 className="w-3 h-3" />
-                          {formatNumber(item.connections)}
-                        </span>
                       </div>
                     </button>
                   );
@@ -519,54 +532,113 @@ export function InteractiveProxyStats({
         </Card>
 
         {/* Right: Top domains for selected proxy */}
-        <Card className="md:col-span-2 xl:col-span-5 border-border/50">
+        <Card className="min-w-0 md:col-span-2 xl:col-span-5">
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-2">
-              <BarChart3 className="w-4 h-4" />
-              <span className="truncate">
-                {t("traffic.proxies.topDomains")}
-                {selectedProxyData ? ` · ${selectedProxyData.name}` : ""}
-              </span>
-            </CardTitle>
+            <div className="flex items-center justify-between gap-2">
+              <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-2">
+                <BarChart3 className="h-4 w-4" />
+                {t("traffic.domains.title")}
+              </CardTitle>
+              {selectedProxyData && (
+                <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground truncate max-w-[180px]">
+                  <CountryFlag
+                    country={selectedProxyData.countryCode}
+                    className="h-3.5 w-5 shrink-0"
+                  />
+                  <span className="truncate">{selectedProxyData.name}</span>
+                </span>
+              )}
+            </div>
           </CardHeader>
-          <CardContent>
+          <CardContent className="pt-0">
             {detailLoading ? (
               <InsightChartSkeleton />
             ) : domainChartData.length === 0 ? (
-              <div className="h-[300px] flex items-center justify-center text-sm text-muted-foreground">
-                {t("traffic.domains.noData")}
+              <div className="h-[280px] rounded-xl border border-dashed border-border/60 bg-card/30 px-4 py-5 flex flex-col items-center justify-center text-center">
+                <BarChart3 className="h-5 w-5 text-muted-foreground/70 mb-2" />
+                <p className="text-sm font-medium text-muted-foreground">
+                  {t("traffic.domains.noData")}
+                </p>
               </div>
             ) : (
-              <div className="h-[310px] w-full">
+              <div className="h-[280px] w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart
                     data={domainChartData}
                     layout="vertical"
-                    margin={{ top: 4, right: 64, left: 4, bottom: 4 }}
+                    margin={{ left: 0, right: 70, top: 5, bottom: 5 }}
                   >
                     <XAxis type="number" hide />
                     <YAxis
                       type="category"
                       dataKey="name"
-                      width={130}
-                      tick={{ fontSize: 11, fill: "var(--muted-foreground)" }}
+                      width={120}
+                      tick={{ fontSize: 11 }}
                       tickLine={false}
                       axisLine={false}
                     />
                     <RechartsTooltip
-                      formatter={(val) => formatBytes(Number(val))}
-                      contentStyle={{
-                        backgroundColor: "var(--popover)",
-                        border: "1px solid var(--border)",
-                        borderRadius: "8px",
-                        fontSize: "12px",
+                      cursor={{ fill: "rgba(128, 128, 128, 0.1)" }}
+                      content={({ active, payload }) => {
+                        if (!active || !payload?.length) return null;
+                        const item = payload[0].payload as (typeof domainChartData)[number];
+                        return (
+                          <div className="bg-background border border-border p-3 rounded-lg shadow-lg min-w-[160px]">
+                            <div className="flex items-center gap-2 mb-2 pb-2 border-b border-border/50">
+                              <Favicon domain={item.fullName} size="sm" />
+                              <span
+                                className="font-medium text-sm truncate max-w-[180px]"
+                                title={item.fullName}
+                              >
+                                {item.fullName}
+                              </span>
+                            </div>
+                            <div className="space-y-1.5 text-xs tabular-nums">
+                              <div className="flex justify-between items-center">
+                                <span className="text-muted-foreground">
+                                  {t("traffic.proxies.total")}
+                                </span>
+                                <span className="font-semibold">
+                                  {formatBytes(item.total)}
+                                </span>
+                              </div>
+                              <div className="flex justify-between items-center">
+                                <span className="text-blue-500">
+                                  {t("traffic.proxies.download")}
+                                </span>
+                                <span>{formatBytes(item.download)}</span>
+                              </div>
+                              <div className="flex justify-between items-center">
+                                <span className="text-purple-500">
+                                  {t("traffic.proxies.upload")}
+                                </span>
+                                <span>{formatBytes(item.upload)}</span>
+                              </div>
+                              <div className="flex justify-between items-center pt-1 border-t border-border/50">
+                                <span className="text-emerald-500">
+                                  {t("traffic.proxies.connections")}
+                                </span>
+                                <span>{formatNumber(item.connections)}</span>
+                              </div>
+                            </div>
+                          </div>
+                        );
                       }}
                     />
-                    <Bar dataKey="total" radius={[0, 4, 4, 0]} isAnimationActive={false}>
+                    <Bar
+                      dataKey="total"
+                      radius={[0, 4, 4, 0]}
+                      maxBarSize={24}
+                      isAnimationActive={false}
+                    >
                       {domainChartData.map((entry, idx) => (
                         <Cell key={idx} fill={entry.color} />
                       ))}
-                      <LabelList content={renderBarLabel} />
+                      <LabelList
+                        dataKey="total"
+                        position="right"
+                        content={renderBarLabel}
+                      />
                     </Bar>
                   </BarChart>
                 </ResponsiveContainer>
@@ -576,22 +648,21 @@ export function InteractiveProxyStats({
         </Card>
       </div>
 
-      {/* Bottom drill-down tabs: Domains & IPs */}
+      {/* Bottom drill-down tabs (simplified TabsList matching neko-master) */}
       {selectedProxy && (
         <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
-          <TabsList>
+          <TabsList className="glass">
             <TabsTrigger value="domains">
-              {t("traffic.domains.domainList")} ({proxyDomains.length})
+              {t("traffic.domains.domainList")}
             </TabsTrigger>
             <TabsTrigger value="ips">
-              {t("traffic.domains.ipList")} ({proxyIPs.length})
+              {t("traffic.domains.ipList")}
             </TabsTrigger>
           </TabsList>
           <TabsContent value="domains" className="mt-4">
             <DomainStatsTable
               domains={proxyDomains}
               loading={detailLoading}
-              title={selectedProxyData?.name}
               activeInstanceId={activeInstanceId}
               timeRange={timeRange}
               sourceChain={selectedProxy}
@@ -609,7 +680,6 @@ export function InteractiveProxyStats({
             <IPStatsTable
               ips={proxyIPs}
               loading={detailLoading}
-              title={selectedProxyData?.name}
               activeInstanceId={activeInstanceId}
               timeRange={timeRange}
               sourceChain={selectedProxy}

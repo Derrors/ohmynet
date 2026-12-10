@@ -2,7 +2,7 @@ import type { DeviceDTO } from "./traffic-types";
 
 /**
  * RFC 5952 / Go netip.ParseAddr().Unmap().String() 兼容的前端 IP 规范化工具：
- * - IPv4 去除前导零并校验每段 0..255
+ * - IPv4 拒绝前导零并校验每段 0..255（与 Go netip.ParseAddr 行为严格一致）
  * - IPv6 去除可选方括号/zone、解包 IPv4-mapped (::ffff:a.b.c.d -> a.b.c.d)、
  *   小写化并压缩最长连续全零段（长度 >= 2），保证与 Go 端规范化结果严格一致。
  * 非法输入返回 trim 后的原串，避免渲染异常。
@@ -166,7 +166,7 @@ function formatCanonicalIPv6(groups: number[]): string {
   return `${left}::${right}`;
 }
 
-/** 根据受管设备清单构建 规范化IP -> DeviceDTO 映射表。 */
+/** 根据受管设备清单构建 规范化IP -> DeviceDTO 映射表（同一 IP 冲突时保留首个设备并输出警告，S7）。 */
 export function buildDeviceIPMap(
   devices: readonly DeviceDTO[] | undefined,
 ): Map<string, DeviceDTO> {
@@ -175,9 +175,15 @@ export function buildDeviceIPMap(
   for (const dev of devices) {
     for (const ip of dev.ips || []) {
       const norm = normalizeIP(ip);
-      if (norm) {
-        map.set(norm, dev);
+      if (!norm) continue;
+      const existing = map.get(norm);
+      if (existing && existing.id !== dev.id) {
+        console.warn(
+          `[ohmynet] duplicate device IP ${norm}: keeping "${existing.name}" (${existing.id}), ignoring "${dev.name}" (${dev.id})`,
+        );
+        continue;
       }
+      map.set(norm, dev);
     }
   }
   return map;

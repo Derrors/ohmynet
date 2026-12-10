@@ -74,6 +74,12 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 		case "fake-img.example.com":
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write([]byte("<!doctype html><html><body>xss</body></html>"))
+		case "svg.example.com":
+			w.Header().Set("Content-Type", "image/svg+xml")
+			_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`))
+		case "svg-disguised.example.com":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`))
 		case "fail.example.com":
 			http.Error(w, "upstream error", http.StatusInternalServerError)
 		default:
@@ -208,8 +214,13 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 		t.Fatalf("expected 401 without auth, got %d", rUnauth.Code)
 	}
 
-	// 3. 非法域名 / IP / 本地后缀必须返回 400 且绝不出网
-	for _, bad := range []string{"", "192.168.1.1", "203.0.113.5", "2001:db8::1", "https://example.com", "a/b.com", "nas.local", "router.lan", "localhost"} {
+	// 3. 非法域名 / IP / 全数字尾标签 / .arpa 及本地后缀必须返回 400 且绝不出网（S2）
+	for _, bad := range []string{
+		"", "192.168.1.1", "203.0.113.5", "2001:db8::1",
+		"192.168.1", "127.1", "10.0.1",
+		"1.2.3.4.in-addr.arpa", "foo.ip6.arpa", "nas.home.arpa",
+		"https://example.com", "a/b.com", "nas.local", "router.lan", "localhost",
+	} {
 		rBad := doReq(http.MethodGet, "/api/traffic/favicon?domain="+bad, viewerTok, "")
 		if rBad.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for invalid domain %q, got %d %s", bad, rBad.Code, rBad.Body.String())
@@ -219,7 +230,7 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 		t.Fatalf("invalid domains must never trigger upstream requests, got %d", fimHits.Load())
 	}
 
-	// 4. 正常拉取命中上游并写入磁盘缓存，二次请求命中缓存不打上游
+	// 4. 正常拉取命中上游并写入磁盘缓存，二次请求命中缓存不打上游，并带安全响应头（S3）
 	r1 := doReq(http.MethodGet, "/api/traffic/favicon?domain=Example.COM", viewerTok, "")
 	if r1.Code != http.StatusOK || r1.Header().Get("Content-Type") != "image/png" || !bytes.Equal(r1.Body.Bytes(), minimalValidPNG) {
 		t.Fatalf("first favicon fetch failed: status=%d ct=%q len=%d", r1.Code, r1.Header().Get("Content-Type"), r1.Body.Len())
@@ -227,12 +238,15 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 	if r1.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("expected nosniff header on favicon response")
 	}
+	if r1.Header().Get("Content-Disposition") != "inline" {
+		t.Fatalf("expected Content-Disposition: inline header, got %q", r1.Header().Get("Content-Disposition"))
+	}
 	r2 := doReq(http.MethodGet, "/api/traffic/favicon?domain=example.com", viewerTok, "")
 	if r2.Code != http.StatusOK || fimHits.Load() != 1 {
 		t.Fatalf("expected second fetch to hit disk cache (hits=1), got status=%d hits=%d", r2.Code, fimHits.Load())
 	}
 
-	// 5. 禁用重定向、拒绝 >64KB、拒绝非 image/*、拒绝 HTML 伪装、失败冷却
+	// 5. 禁用重定向、拒绝 >64KB、拒绝非位图(SVG)、拒绝 HTML/SVG 伪装、失败冷却
 	if rRedir := doReq(http.MethodGet, "/api/traffic/favicon?domain=redirect.example.com", viewerTok, ""); rRedir.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502 on upstream redirect, got %d", rRedir.Code)
 	}
@@ -247,6 +261,12 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 	}
 	if rFake := doReq(http.MethodGet, "/api/traffic/favicon?domain=fake-img.example.com", viewerTok, ""); rFake.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502 on HTML sniffed under image/png, got %d", rFake.Code)
+	}
+	if rSVG := doReq(http.MethodGet, "/api/traffic/favicon?domain=svg.example.com", viewerTok, ""); rSVG.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on image/svg+xml response, got %d", rSVG.Code)
+	}
+	if rSVGDisguised := doReq(http.MethodGet, "/api/traffic/favicon?domain=svg-disguised.example.com", viewerTok, ""); rSVGDisguised.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on disguised SVG under image/png, got %d", rSVGDisguised.Code)
 	}
 
 	// 失败冷却：fail.example.com 首次打上游失败，冷却期内二次请求不再打上游
@@ -291,12 +311,15 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 		t.Fatalf("expected disk cache pruned to <= 350 bytes, got %d bytes", diskTotal)
 	}
 
-	// 7. 触发每分钟上游速率限制（429 Too Many Requests）
+	// 7. 触发每分钟上游速率限制（429 Too Many Requests 且携带标准 Retry-After 响应头）
 	advance(2 * time.Minute)
 	hit429 := false
 	for i := 0; i < 12; i++ {
 		r := doReq(http.MethodGet, fmt.Sprintf("/api/traffic/favicon?domain=rate-%d.example.com", i), viewerTok, "")
 		if r.Code == http.StatusTooManyRequests {
+			if ra := r.Header().Get("Retry-After"); ra == "" {
+				t.Fatalf("expected Retry-After header on favicon 429 response")
+			}
 			hit429 = true
 			break
 		}
@@ -314,5 +337,35 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 	rG := doReq(http.MethodGet, "/api/traffic/favicon?domain=google-test.example.com", viewerTok, "")
 	if rG.Code != http.StatusOK || googleHits.Load() != 1 {
 		t.Fatalf("expected google provider hit=1, got status=%d hits=%d", rG.Code, googleHits.Load())
+	}
+
+	// 9. S1：关闭 favicon（切回 off）时清空磁盘缓存目录，防止残留历史访问域名痕迹
+	rDisable := doReq(http.MethodPut, "/api/traffic/settings", adminTok, `{"favicon_provider":"off"}`)
+	if rDisable.Code != http.StatusOK {
+		t.Fatalf("disable favicon failed: %d %s", rDisable.Code, rDisable.Body.String())
+	}
+	remaining, err := os.ReadDir(cacheDir)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("expected favicon cache dir to be empty after turning off, found %d files", len(remaining))
+	}
+
+	// 10. M6：POST /api/traffic/ws-ticket 触发 429 时返回标准 Retry-After 整数秒头
+	hitWS429 := false
+	for i := 0; i < 35; i++ {
+		rT := doReq(http.MethodPost, "/api/traffic/ws-ticket", viewerTok, "")
+		if rT.Code == http.StatusTooManyRequests {
+			ra := rT.Header().Get("Retry-After")
+			if ra == "" {
+				t.Fatalf("expected Retry-After header on ws-ticket 429")
+			}
+			hitWS429 = true
+			break
+		}
+	}
+	if !hitWS429 {
+		t.Fatalf("expected 429 Too Many Requests on ws-ticket rate limit")
 	}
 }

@@ -15,7 +15,7 @@ import {
   ChevronUp,
   Download,
   Rows3,
-  Search,
+  Server,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Card, CardContent } from "@/components/ui/card";
@@ -309,76 +309,52 @@ export function DomainStatsTable({
   const pageNumbers = getPageNumbers(safePage, totalPages);
   const showingFrom = totalCount === 0 ? 0 : (safePage - 1) * pageSize + 1;
   const showingTo = Math.min(safePage * pageSize, totalCount);
+  const domainColumnClass = showProxyColumn ? "col-span-3" : "col-span-5";
+  const uploadColumnClass = showLastSeenColumn ? "col-span-1" : "col-span-2";
+  const ipCountColumnClass = "col-span-2";
 
   return (
-    <Card className="overflow-hidden border-border/50">
+    <Card>
       {showHeader && (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 border-b border-border/50">
-          <div className="flex items-center gap-2 min-w-0">
-            {title && (
-              <h3 className="text-base font-semibold tracking-tight truncate">
-                {title}
+        <div className="p-4 border-b border-border/50">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h3 className="text-base font-semibold">
+                {title || t("traffic.domains.associatedDomains")}
               </h3>
-            )}
-            <span className="text-xs text-muted-foreground tabular-nums">
-              ({formatNumber(totalCount)} {t("traffic.domains.domainsCount")})
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
-            <div className="relative flex-1 sm:w-56">
-              <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <Input
-                value={search}
-                onChange={(e) => handleSearch(e.target.value)}
-                placeholder={t("traffic.domains.search")}
-                className="h-8 pl-8 text-xs bg-secondary/40"
-              />
+              <p className="text-sm text-muted-foreground tabular-nums">
+                {formatNumber(totalCount)} {t("traffic.domains.domainsCount")}
+              </p>
             </div>
-
-            {!isRemoteMode && processedLocal.length > 0 && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-8 text-xs gap-1.5"
-                onClick={() =>
-                  downloadTextFile(
-                    getDomainsExportFilename(exportName),
-                    processedLocal.map((d) => d.domain).filter(Boolean),
-                  )
-                }
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">
-                  {t("traffic.domains.exportDomains")}
-                </span>
-              </Button>
-            )}
-
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1 sm:flex-none">
+                <Input
+                  value={search}
+                  onChange={(e) => handleSearch(e.target.value)}
+                  placeholder={t("traffic.domains.search")}
+                  className="h-9 w-full sm:w-[240px] bg-secondary/50 border-0"
+                />
+              </div>
+              {!isRemoteMode && (
                 <Button
                   type="button"
                   variant="outline"
-                  size="sm"
-                  className="h-8 gap-1.5 text-xs tabular-nums"
+                  size="icon"
+                  className="h-9 w-9 shrink-0"
+                  disabled={processedLocal.length === 0}
+                  aria-label={t("traffic.domains.exportDomains")}
+                  title={t("traffic.domains.exportDomains")}
+                  onClick={() =>
+                    downloadTextFile(
+                      getDomainsExportFilename(exportName),
+                      processedLocal.map((d) => d.domain).filter(Boolean),
+                    )
+                  }
                 >
-                  <Rows3 className="h-3.5 w-3.5" />
-                  {pageSize}
+                  <Download className="h-4 w-4" />
                 </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                {PAGE_SIZE_OPTIONS.map((size) => (
-                  <DropdownMenuItem
-                    key={size}
-                    onClick={() => handlePageSize(size)}
-                  >
-                    {size} / {t("traffic.domains.page")}
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -387,111 +363,107 @@ export function DomainStatsTable({
         {loading ? (
           <InsightTableSkeleton />
         ) : visibleRows.length === 0 ? (
-          <div className="py-12 px-4 text-center">
-            <p className="text-sm font-medium text-muted-foreground">
-              {search.trim()
-                ? t("traffic.domains.noResults")
-                : t("traffic.domains.noData")}
-            </p>
-            <p className="text-xs text-muted-foreground/80 mt-1">
-              {t("traffic.domains.noDataHint")}
-            </p>
+          <div className="py-12 px-4 text-center text-muted-foreground">
+            {search.trim()
+              ? t("traffic.domains.noResults")
+              : t("traffic.domains.noData")}
           </div>
         ) : (
-          <div className="divide-y divide-border/40">
-            {/* Desktop table header */}
-            <div className="hidden md:grid md:grid-cols-12 gap-2 items-center px-4 py-2.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground bg-muted/30">
-              <div className={showProxyColumn ? "col-span-4" : "col-span-5"}>
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
-                  onClick={() => handleSort("domain")}
-                >
-                  {t("traffic.domains.domain")}
-                  {renderSortIcon("domain")}
-                </button>
+          <>
+            {/* Desktop table header (matches neko-master domain-stats-table.tsx) */}
+            <div className="hidden sm:grid grid-cols-12 gap-3 px-5 py-3 bg-secondary/30 text-xs font-medium text-muted-foreground uppercase tracking-wider">
+              <div
+                className={cn(
+                  domainColumnClass,
+                  "flex items-center cursor-pointer hover:text-foreground transition-colors",
+                )}
+                onClick={() => handleSort("domain")}
+              >
+                {t("traffic.domains.domain")}
+                <span className="ml-1">{renderSortIcon("domain")}</span>
               </div>
               {showProxyColumn && (
-                <div className="col-span-2">{t("traffic.domains.proxy")}</div>
+                <div className="col-span-2 flex items-center">
+                  {t("traffic.domains.proxy")}
+                </div>
               )}
-              <div className="col-span-2 text-right">
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
-                  onClick={() => handleSort("totalDownload")}
-                >
-                  {t("traffic.domains.download")}
-                  {renderSortIcon("totalDownload")}
-                </button>
-              </div>
-              <div className="col-span-2 text-right">
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
-                  onClick={() => handleSort("totalUpload")}
-                >
-                  {t("traffic.domains.upload")}
-                  {renderSortIcon("totalUpload")}
-                </button>
+              <div
+                className="col-span-2 flex items-center justify-end cursor-pointer hover:text-foreground transition-colors"
+                onClick={() => handleSort("totalDownload")}
+              >
+                {t("traffic.domains.download")}
+                <span className="ml-1">{renderSortIcon("totalDownload")}</span>
               </div>
               <div
                 className={cn(
-                  showProxyColumn ? "col-span-1" : "col-span-2",
-                  "text-right",
+                  uploadColumnClass,
+                  "flex items-center justify-end cursor-pointer hover:text-foreground transition-colors",
+                )}
+                onClick={() => handleSort("totalUpload")}
+              >
+                {t("traffic.domains.upload")}
+                <span className="ml-1">{renderSortIcon("totalUpload")}</span>
+              </div>
+              <div
+                className="col-span-1 flex items-center justify-end cursor-pointer hover:text-foreground transition-colors"
+                onClick={() => handleSort("totalConnections")}
+              >
+                {t("traffic.domains.conn")}
+                <span className="ml-1">
+                  {renderSortIcon("totalConnections")}
+                </span>
+              </div>
+              {showLastSeenColumn && (
+                <div className="col-span-1 flex items-center justify-end">
+                  {t("traffic.domains.last")}
+                </div>
+              )}
+              <div
+                className={cn(
+                  ipCountColumnClass,
+                  "flex items-center justify-end",
                 )}
               >
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
-                  onClick={() => handleSort("totalConnections")}
-                >
-                  {t("traffic.domains.conn")}
-                  {renderSortIcon("totalConnections")}
-                </button>
-              </div>
-              <div className="col-span-1 text-right">
-                {showLastSeenColumn
-                  ? t("traffic.domains.last")
-                  : t("traffic.domains.ipCount")}
+                {t("traffic.domains.ipCount")}
               </div>
             </div>
 
-            {visibleRows.map((row) => {
-              const isExpanded = expandedDomain === row.domain;
-              return (
-                <div key={row.domain} className="transition-colors">
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    onClick={() =>
-                      setExpandedDomain(isExpanded ? null : row.domain)
-                    }
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        setExpandedDomain(isExpanded ? null : row.domain);
-                      }
-                    }}
-                    className={cn(
-                      "px-4 py-3 hover:bg-muted/35 cursor-pointer transition-colors",
-                      isExpanded && "bg-muted/25",
-                    )}
-                  >
+            <div className="divide-y divide-border/30">
+              {visibleRows.map((row) => {
+                const isExpanded = expandedDomain === row.domain;
+                return (
+                  <div key={row.domain} className="group">
                     {/* Desktop row */}
-                    <div className="hidden md:grid md:grid-cols-12 gap-2 items-center">
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() =>
+                        setExpandedDomain(isExpanded ? null : row.domain)
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setExpandedDomain(isExpanded ? null : row.domain);
+                        }
+                      }}
+                      className={cn(
+                        "hidden sm:grid grid-cols-12 gap-3 px-5 py-4 items-center hover:bg-secondary/20 transition-colors cursor-pointer",
+                        isExpanded && "bg-secondary/10",
+                      )}
+                    >
                       <div
                         className={cn(
-                          showProxyColumn ? "col-span-4" : "col-span-5",
-                          "flex items-center gap-2.5 min-w-0",
+                          domainColumnClass,
+                          "flex items-center gap-3 min-w-0",
                         )}
                       >
-                        {isExpanded ? (
-                          <ChevronUp className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                        ) : (
-                          <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                        )}
-                        <Favicon domain={row.domain} size="sm" />
+                        <Favicon
+                          domain={row.domain}
+                          size="sm"
+                          className="shrink-0"
+                        />
                         <DomainPreview
+                          className="flex-1"
                           domain={row.domain}
                           unknownLabel={t("traffic.domains.unknown")}
                           copyLabel={t("traffic.domains.copyDomain")}
@@ -500,36 +472,90 @@ export function DomainStatsTable({
                       </div>
 
                       {showProxyColumn && (
-                        <div className="col-span-2 min-w-0">
+                        <div className="col-span-2 flex items-center gap-1.5 min-w-0">
                           <ProxyChainBadge chains={row.chains} />
                         </div>
                       )}
 
-                      <div className="col-span-2 text-right text-sm font-medium tabular-nums text-blue-600 dark:text-blue-400">
-                        {formatBytes(row.totalDownload)}
+                      <div className="col-span-2 text-right tabular-nums text-sm whitespace-nowrap">
+                        <span className="text-blue-500">
+                          {formatBytes(row.totalDownload)}
+                        </span>
                       </div>
-                      <div className="col-span-2 text-right text-sm font-medium tabular-nums text-purple-600 dark:text-purple-400">
-                        {formatBytes(row.totalUpload)}
-                      </div>
+
                       <div
                         className={cn(
-                          showProxyColumn ? "col-span-1" : "col-span-2",
-                          "text-right text-sm tabular-nums text-muted-foreground",
+                          uploadColumnClass,
+                          "text-right tabular-nums text-sm whitespace-nowrap",
                         )}
                       >
-                        {formatNumber(row.totalConnections)}
+                        <span className="text-purple-500">
+                          {formatBytes(row.totalUpload)}
+                        </span>
                       </div>
-                      <div className="col-span-1 text-right text-xs tabular-nums text-muted-foreground">
-                        {showLastSeenColumn
-                          ? formatDuration(row.lastSeen)
-                          : (row.ips?.length ?? 0)}
+
+                      <div className="col-span-1 flex items-center justify-end">
+                        <span className="px-2 py-0.5 rounded-full bg-secondary text-xs font-medium tabular-nums">
+                          {formatNumber(row.totalConnections)}
+                        </span>
+                      </div>
+
+                      {showLastSeenColumn && (
+                        <div className="col-span-1 text-right text-xs text-muted-foreground whitespace-nowrap tabular-nums">
+                          {formatDuration(row.lastSeen)}
+                        </div>
+                      )}
+
+                      <div
+                        className={cn(
+                          ipCountColumnClass,
+                          "flex items-center justify-end",
+                        )}
+                      >
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className={cn(
+                            "h-7 px-2 gap-1 text-xs font-medium transition-all",
+                            isExpanded
+                              ? "bg-primary/10 text-primary hover:bg-primary/20"
+                              : "bg-secondary/50 text-muted-foreground hover:text-foreground hover:bg-secondary",
+                          )}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setExpandedDomain(isExpanded ? null : row.domain);
+                          }}
+                        >
+                          <Server className="h-3 w-3" />
+                          <span className="tabular-nums">
+                            {row.ips?.length ?? 0}
+                          </span>
+                          {isExpanded ? (
+                            <ChevronUp className="h-3 w-3" />
+                          ) : (
+                            <ChevronDown className="h-3 w-3" />
+                          )}
+                        </Button>
                       </div>
                     </div>
 
                     {/* Mobile row */}
-                    <div className="md:hidden space-y-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <Favicon domain={row.domain} size="sm" />
+                    <div
+                      className={cn(
+                        "sm:hidden px-4 py-3 hover:bg-secondary/20 transition-colors cursor-pointer",
+                        isExpanded && "bg-secondary/10",
+                      )}
+                      onClick={() =>
+                        setExpandedDomain(isExpanded ? null : row.domain)
+                      }
+                    >
+                      <div className="flex items-center gap-2.5 mb-2">
+                        <Favicon
+                          domain={row.domain}
+                          size="sm"
+                          className="shrink-0"
+                        />
                         <DomainPreview
                           domain={row.domain}
                           unknownLabel={t("traffic.domains.unknown")}
@@ -537,105 +563,154 @@ export function DomainStatsTable({
                           copiedLabel={t("traffic.domains.copied")}
                           className="flex-1"
                         />
-                        <span className="text-sm font-semibold tabular-nums shrink-0">
-                          {formatBytes(row.totalDownload + row.totalUpload)}
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 px-2 gap-1 text-xs shrink-0"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setExpandedDomain(isExpanded ? null : row.domain);
+                          }}
+                        >
+                          <Server className="h-3 w-3" />
+                          {row.ips?.length ?? 0}
+                          {isExpanded ? (
+                            <ChevronUp className="h-3 w-3" />
+                          ) : (
+                            <ChevronDown className="h-3 w-3" />
+                          )}
+                        </Button>
+                      </div>
+                      {showProxyColumn && row.chains && row.chains.length > 0 && (
+                        <div className="flex items-center gap-1.5 mb-2 pl-[30px]">
+                          <ProxyChainBadge chains={row.chains} />
+                        </div>
+                      )}
+                      <div className="flex items-center justify-between text-xs pl-[30px]">
+                        <span className="text-blue-500 tabular-nums whitespace-nowrap">
+                          ↓ {formatBytes(row.totalDownload)}
+                        </span>
+                        <span className="text-purple-500 tabular-nums whitespace-nowrap">
+                          ↑ {formatBytes(row.totalUpload)}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-secondary text-muted-foreground font-medium tabular-nums">
+                          {formatNumber(row.totalConnections)}{" "}
+                          {t("traffic.domains.conn")}
                         </span>
                       </div>
-                      <div className="flex items-center justify-between text-xs text-muted-foreground pl-7">
-                        <div className="flex items-center gap-2.5 tabular-nums">
-                          <span className="text-blue-500">
-                            ↓ {formatBytes(row.totalDownload)}
-                          </span>
-                          <span className="text-purple-500">
-                            ↑ {formatBytes(row.totalUpload)}
-                          </span>
+                    </div>
+
+                    {isExpanded && (
+                      <ExpandReveal className="px-5 py-3 bg-muted/20 border-t border-border/30">
+                        <DomainExpandedDetails
+                          domain={row}
+                          deviceIPMap={deviceIPMap}
+                          richExpand={richExpand}
+                          proxyStats={expandedDomainProxyQuery.data}
+                          proxyStatsLoading={expandedDomainProxyQuery.isLoading}
+                          ipDetails={expandedDomainIPDetailsQuery.data}
+                          ipDetailsLoading={
+                            expandedDomainIPDetailsQuery.isLoading
+                          }
+                          showProxyTraffic={showProxyTrafficInExpand}
+                          labels={{
+                            proxyTraffic: t("traffic.domains.proxyTraffic"),
+                            associatedIPs: t("traffic.domains.associatedIPs"),
+                            conn: t("traffic.domains.conn"),
+                          }}
+                        />
+                      </ExpandReveal>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Pagination footer (matches neko-master domain-stats-table.tsx) */}
+            {totalCount > 0 && (
+              <div className="p-3 border-t border-border/50 bg-secondary/20">
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-8 gap-1.5 text-muted-foreground hover:text-foreground"
+                        >
+                          <Rows3 className="h-4 w-4" />
                           <span>
-                            {formatNumber(row.totalConnections)}{" "}
-                            {t("traffic.domains.conn")}
+                            {pageSize} / {t("traffic.domains.page")}
                           </span>
-                        </div>
-                        {showProxyColumn && (
-                          <ProxyChainBadge chains={row.chains} />
-                        )}
-                      </div>
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="start">
+                        {PAGE_SIZE_OPTIONS.map((size) => (
+                          <DropdownMenuItem
+                            key={size}
+                            onClick={() => handlePageSize(size)}
+                            className={pageSize === size ? "bg-primary/10" : ""}
+                          >
+                            {size} / {t("traffic.domains.page")}
+                          </DropdownMenuItem>
+                        ))}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </div>
+                  <div className="flex flex-col sm:flex-row items-center gap-1 sm:gap-2">
+                    <p className="text-xs text-muted-foreground whitespace-nowrap shrink-0 tabular-nums">
+                      {showingFrom}-{showingTo} / {formatNumber(totalCount)}
+                    </p>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8"
+                        disabled={safePage <= 1}
+                        onClick={() => handlePage(safePage - 1)}
+                      >
+                        <ChevronLeft className="h-4 w-4" />
+                      </Button>
+                      {pageNumbers.map((p, idx) =>
+                        p === "..." ? (
+                          <span
+                            key={`ellipsis-${idx}`}
+                            className="px-1 text-muted-foreground text-xs"
+                          >
+                            ...
+                          </span>
+                        ) : (
+                          <Button
+                            key={p}
+                            type="button"
+                            variant={p === safePage ? "default" : "ghost"}
+                            size="sm"
+                            className="h-8 w-8 px-0 text-xs tabular-nums"
+                            onClick={() => handlePage(p)}
+                          >
+                            {p}
+                          </Button>
+                        ),
+                      )}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8"
+                        disabled={safePage >= totalPages}
+                        onClick={() => handlePage(safePage + 1)}
+                      >
+                        <ChevronRight className="h-4 w-4" />
+                      </Button>
                     </div>
                   </div>
-
-                  {isExpanded && (
-                    <ExpandReveal className="px-4 py-3 bg-muted/20 border-t border-border/30">
-                      <DomainExpandedDetails
-                        domain={row}
-                        deviceIPMap={deviceIPMap}
-                        richExpand={richExpand}
-                        proxyStats={expandedDomainProxyQuery.data}
-                        proxyStatsLoading={expandedDomainProxyQuery.isLoading}
-                        ipDetails={expandedDomainIPDetailsQuery.data}
-                        ipDetailsLoading={
-                          expandedDomainIPDetailsQuery.isLoading
-                        }
-                        showProxyTraffic={showProxyTrafficInExpand}
-                        labels={{
-                          proxyTraffic: t("traffic.domains.proxyTraffic"),
-                          associatedIPs: t("traffic.domains.associatedIPs"),
-                          conn: t("traffic.domains.conn"),
-                        }}
-                      />
-                    </ExpandReveal>
-                  )}
                 </div>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Pagination footer */}
-        {totalCount > 0 && (
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-4 py-3 border-t border-border/40 text-xs text-muted-foreground">
-            <span className="tabular-nums">
-              {t("traffic.domains.showing")} {showingFrom}-{showingTo}{" "}
-              {t("traffic.domains.of")} {formatNumber(totalCount)}
-            </span>
-            <div className="flex items-center gap-1">
-              <Button
-                type="button"
-                variant="outline"
-                size="icon"
-                className="h-7 w-7"
-                disabled={safePage <= 1}
-                onClick={() => handlePage(safePage - 1)}
-              >
-                <ChevronLeft className="h-3.5 w-3.5" />
-              </Button>
-              {pageNumbers.map((p, idx) =>
-                p === "..." ? (
-                  <span key={`ellipsis-${idx}`} className="px-1.5">
-                    ...
-                  </span>
-                ) : (
-                  <Button
-                    key={p}
-                    type="button"
-                    variant={p === safePage ? "default" : "outline"}
-                    size="sm"
-                    className="h-7 min-w-7 px-2 text-xs tabular-nums"
-                    onClick={() => handlePage(p)}
-                  >
-                    {p}
-                  </Button>
-                ),
-              )}
-              <Button
-                type="button"
-                variant="outline"
-                size="icon"
-                className="h-7 w-7"
-                disabled={safePage >= totalPages}
-                onClick={() => handlePage(safePage + 1)}
-              >
-                <ChevronRight className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          </div>
+              </div>
+            )}
+          </>
         )}
       </CardContent>
     </Card>

@@ -1,10 +1,54 @@
+import fs from "node:fs";
 import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
+import type { Plugin } from "vite";
 import { defineConfig } from "vitest/config";
 
+/**
+ * Serves and emits country-flag-icons/3x2/*.svg as same-origin static /flags/<CODE>.svg assets
+ * instead of bundling 265 React SVG components into every traffic route's JS chunk.
+ * Zero third-party requests; strictly allowed by CSP img-src 'self' data:.
+ */
+function countryFlagsAssetsPlugin(): Plugin {
+  const srcDir = path.resolve(
+    __dirname,
+    "node_modules/country-flag-icons/3x2",
+  );
+  return {
+    name: "ohmynet-country-flags-assets",
+    configureServer(server) {
+      server.middlewares.use("/flags", (req, res, next) => {
+        const clean = (req.url || "").replace(/^\/+/, "").split("?")[0];
+        if (!/^[A-Z0-9-]+\.svg$/.test(clean)) {
+          next();
+          return;
+        }
+        const filePath = path.join(srcDir, clean);
+        if (!fs.existsSync(filePath)) {
+          next();
+          return;
+        }
+        res.setHeader("Content-Type", "image/svg+xml");
+        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        fs.createReadStream(filePath).pipe(res);
+      });
+    },
+    writeBundle(options) {
+      const outDir = options.dir
+        ? path.resolve(options.dir, "flags")
+        : path.resolve(__dirname, "dist/flags");
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const name of fs.readdirSync(srcDir)) {
+        if (!name.endsWith(".svg")) continue;
+        fs.copyFileSync(path.join(srcDir, name), path.join(outDir, name));
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), countryFlagsAssetsPlugin()],
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),

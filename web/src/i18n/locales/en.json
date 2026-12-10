@@ -183,6 +183,8 @@
       "testing": "Testing...",
       "testOk": "Connected ({{latency}} ms, version {{version}})",
       "testFail": "Connection failed: {{error}}",
+      "unknownVersion": "unknown",
+      "unknownError": "unknown error",
       "save": "Save",
       "saving": "Saving...",
       "cancel": "Cancel",
@@ -786,6 +788,7 @@
       "connections": "connections",
       "lastSeen": "Last seen",
       "topDomainsByTraffic": "Top Domains by Traffic",
+      "mostBandwidthConsuming": "Most bandwidth consuming domains",
       "domain": "Domain",
       "download": "Download",
       "upload": "Upload",
@@ -823,6 +826,7 @@
       "proxy": "Proxy",
       "proxyTraffic": "Proxy Traffic Breakdown",
       "associatedDomains": "Associated Domains",
+      "associatedIPs": "Associated IP Addresses",
       "download": "Download",
       "upload": "Upload",
       "connections": "Connections",
@@ -890,7 +894,7 @@
       "exitFullscreen": "Exit fullscreen"
     },
     "devices": {
-      "title": "Device Traffic",
+      "title": "Devices",
       "distribution": "Device Traffic Distribution",
       "deviceList": "Devices",
       "topDomains": "Top Domains",

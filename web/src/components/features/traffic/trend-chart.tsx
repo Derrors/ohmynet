@@ -211,21 +211,11 @@ export const TrafficTrendChart = React.memo(function TrafficTrendChart({
   return (
     <Card className="border-border/50">
       <CardHeader className="pb-2">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-3 flex-wrap">
-            <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-2">
-              <Activity className="w-4 h-4 text-primary" />
-              {t("traffic.trend.title")}
-            </CardTitle>
-            <div className="flex items-center gap-3 text-xs tabular-nums">
-              <span className="text-blue-500">
-                ↓ {formatBytes(stats.totalDownload)}
-              </span>
-              <span className="text-purple-500">
-                ↑ {formatBytes(stats.totalUpload)}
-              </span>
-            </div>
-          </div>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-2">
+            <Activity className="w-4 h-4 text-primary" />
+            {t("traffic.trend.title")}
+          </CardTitle>
 
           <div className="flex items-center gap-2 flex-wrap">
             {/* Traffic / Speed mode toggle */}
@@ -288,6 +278,28 @@ export const TrafficTrendChart = React.memo(function TrafficTrendChart({
               </div>
             )}
           </div>
+        </div>
+        <div className="flex items-center justify-between gap-3 pt-1 text-xs tabular-nums flex-wrap">
+          <div className="flex items-center gap-4">
+            <span className="text-muted-foreground">
+              {t("traffic.trend.totalDownload")}:{" "}
+              <span className="font-semibold text-blue-500">
+                {formatBytes(stats.totalDownload)}
+              </span>
+            </span>
+            <span className="text-muted-foreground">
+              {t("traffic.trend.totalUpload")}:{" "}
+              <span className="font-semibold text-purple-500">
+                {formatBytes(stats.totalUpload)}
+              </span>
+            </span>
+          </div>
+          <span className="text-muted-foreground">
+            {t("traffic.trend.total")}:{" "}
+            <span className="font-semibold text-foreground">
+              {formatBytes(stats.totalDownload + stats.totalUpload)}
+            </span>
+          </span>
         </div>
       </CardHeader>
 

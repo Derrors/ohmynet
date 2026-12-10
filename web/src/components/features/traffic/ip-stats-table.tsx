@@ -14,7 +14,7 @@ import {
   ChevronRight,
   ChevronUp,
   Rows3,
-  Search,
+  Server,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Card, CardContent } from "@/components/ui/card";
@@ -316,56 +316,31 @@ export function IPStatsTable({
   const pageNumbers = getPageNumbers(safePage, totalPages);
   const showingFrom = totalCount === 0 ? 0 : (safePage - 1) * pageSize + 1;
   const showingTo = Math.min(safePage * pageSize, totalCount);
+  const ipColumnClass = showProxyColumn ? "col-span-3" : "col-span-4";
+  const locationColumnClass = "col-span-2";
+  const domainCountColumnClass = showProxyColumn ? "col-span-1" : "col-span-2";
 
   return (
-    <Card className="overflow-hidden border-border/50">
+    <Card>
       {showHeader && (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 border-b border-border/50">
-          <div className="flex items-center gap-2 min-w-0">
-            {title && (
-              <h3 className="text-base font-semibold tracking-tight truncate">
-                {title}
+        <div className="p-4 border-b border-border/50">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h3 className="text-base font-semibold">
+                {title || t("traffic.ips.associatedIPs")}
               </h3>
-            )}
-            <span className="text-xs text-muted-foreground tabular-nums">
-              ({formatNumber(totalCount)} {t("traffic.ips.ipsCount")})
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
-            <div className="relative flex-1 sm:w-56">
-              <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <p className="text-sm text-muted-foreground tabular-nums">
+                {formatNumber(totalCount)} {t("traffic.ips.ipsCount")}
+              </p>
+            </div>
+            <div className="relative">
               <Input
                 value={search}
                 onChange={(e) => handleSearch(e.target.value)}
                 placeholder={t("traffic.ips.search")}
-                className="h-8 pl-8 text-xs bg-secondary/40"
+                className="h-9 w-full sm:w-[240px] bg-secondary/50 border-0"
               />
             </div>
-
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-8 gap-1.5 text-xs tabular-nums"
-                >
-                  <Rows3 className="h-3.5 w-3.5" />
-                  {pageSize}
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                {PAGE_SIZE_OPTIONS.map((size) => (
-                  <DropdownMenuItem
-                    key={size}
-                    onClick={() => handlePageSize(size)}
-                  >
-                    {size} / {t("traffic.ips.page")}
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
           </div>
         </div>
       )}
@@ -374,113 +349,107 @@ export function IPStatsTable({
         {loading ? (
           <InsightTableSkeleton />
         ) : visibleRows.length === 0 ? (
-          <div className="py-12 px-4 text-center">
-            <p className="text-sm font-medium text-muted-foreground">
-              {search.trim()
-                ? t("traffic.ips.noResults")
-                : t("traffic.ips.noData")}
-            </p>
-            <p className="text-xs text-muted-foreground/80 mt-1">
-              {t("traffic.ips.noDataHint")}
-            </p>
+          <div className="py-12 px-4 text-center text-muted-foreground">
+            {search.trim()
+              ? t("traffic.ips.noResults")
+              : t("traffic.ips.noData")}
           </div>
         ) : (
-          <div className="divide-y divide-border/40">
-            <div className="hidden md:grid md:grid-cols-12 gap-2 items-center px-4 py-2.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground bg-muted/30">
-              <div className={showProxyColumn ? "col-span-3" : "col-span-4"}>
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
-                  onClick={() => handleSort("ip")}
-                >
-                  {t("traffic.ips.ip")}
-                  {renderSortIcon("ip")}
-                </button>
+          <>
+            <div className="hidden sm:grid grid-cols-12 gap-3 px-5 py-3 bg-secondary/30 text-xs font-medium text-muted-foreground uppercase tracking-wider">
+              <div
+                className={cn(
+                  ipColumnClass,
+                  "flex items-center cursor-pointer hover:text-foreground transition-colors",
+                )}
+                onClick={() => handleSort("ip")}
+              >
+                {t("traffic.ips.ip")}
+                <span className="ml-1">{renderSortIcon("ip")}</span>
               </div>
-              <div className="col-span-2">{t("traffic.ips.location")}</div>
               {showProxyColumn && (
-                <div className="col-span-2">{t("traffic.ips.proxy")}</div>
+                <div className="col-span-2 flex items-center">
+                  {t("traffic.ips.proxy")}
+                </div>
               )}
-              <div className="col-span-2 text-right">
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
-                  onClick={() => handleSort("totalDownload")}
-                >
-                  {t("traffic.ips.download")}
-                  {renderSortIcon("totalDownload")}
-                </button>
+              <div className={cn(locationColumnClass, "flex items-center")}>
+                {t("traffic.ips.location")}
               </div>
-              <div className="col-span-1 text-right">
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
-                  onClick={() => handleSort("totalUpload")}
-                >
-                  {t("traffic.ips.upload")}
-                  {renderSortIcon("totalUpload")}
-                </button>
+              <div
+                className="col-span-2 flex items-center justify-end cursor-pointer hover:text-foreground transition-colors"
+                onClick={() => handleSort("totalDownload")}
+              >
+                {t("traffic.ips.download")}
+                <span className="ml-1">{renderSortIcon("totalDownload")}</span>
+              </div>
+              <div
+                className="col-span-1 flex items-center justify-end cursor-pointer hover:text-foreground transition-colors"
+                onClick={() => handleSort("totalUpload")}
+              >
+                {t("traffic.ips.upload")}
+                <span className="ml-1">{renderSortIcon("totalUpload")}</span>
+              </div>
+              <div
+                className="col-span-1 flex items-center justify-end cursor-pointer hover:text-foreground transition-colors"
+                onClick={() => handleSort("totalConnections")}
+              >
+                {t("traffic.ips.conn")}
+                <span className="ml-1">
+                  {renderSortIcon("totalConnections")}
+                </span>
               </div>
               <div
                 className={cn(
-                  showProxyColumn ? "col-span-1" : "col-span-2",
-                  "text-right",
+                  domainCountColumnClass,
+                  "flex items-center justify-end",
                 )}
               >
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
-                  onClick={() => handleSort("totalConnections")}
-                >
-                  {t("traffic.ips.conn")}
-                  {renderSortIcon("totalConnections")}
-                </button>
-              </div>
-              <div className="col-span-1 text-right">
                 {t("traffic.ips.domainCount")}
               </div>
             </div>
 
-            {visibleRows.map((row) => {
-              const isExpanded = expandedIP === row.ip;
-              const geo = normalizeGeoIP(row.geoIP);
-              const matchedDev = deviceIPMap
-                ? resolveDeviceByIP(row.ip, deviceIPMap)
-                : undefined;
+            <div className="divide-y divide-border/30">
+              {visibleRows.map((row) => {
+                const isExpanded = expandedIP === row.ip;
+                const geo = normalizeGeoIP(row.geoIP);
+                const locationName = geo?.countryCode
+                  ? localizedName(geo.countryCode)
+                  : null;
+                const matchedDev = deviceIPMap
+                  ? resolveDeviceByIP(row.ip, deviceIPMap)
+                  : undefined;
 
-              return (
-                <div key={row.ip} className="transition-colors">
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => setExpandedIP(isExpanded ? null : row.ip)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        setExpandedIP(isExpanded ? null : row.ip);
-                      }
-                    }}
-                    className={cn(
-                      "px-4 py-3 hover:bg-muted/35 cursor-pointer transition-colors",
-                      isExpanded && "bg-muted/25",
-                    )}
-                  >
+                return (
+                  <div key={row.ip} className="group">
                     {/* Desktop row */}
-                    <div className="hidden md:grid md:grid-cols-12 gap-2 items-center">
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() =>
+                        setExpandedIP(isExpanded ? null : row.ip)
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setExpandedIP(isExpanded ? null : row.ip);
+                        }
+                      }}
+                      className={cn(
+                        "hidden sm:grid grid-cols-12 gap-3 px-5 py-4 items-center hover:bg-secondary/20 transition-colors cursor-pointer",
+                        isExpanded && "bg-secondary/10",
+                      )}
+                    >
                       <div
                         className={cn(
-                          showProxyColumn ? "col-span-3" : "col-span-4",
-                          "flex items-center gap-2 min-w-0",
+                          ipColumnClass,
+                          "flex items-center gap-3 min-w-0",
                         )}
                       >
-                        {isExpanded ? (
-                          <ChevronUp className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                        ) : (
-                          <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                        )}
-                        <span
-                          className={`w-2.5 h-2.5 rounded-full bg-gradient-to-br shrink-0 ${getIPGradient(row.ip)}`}
-                        />
+                        <div
+                          className={`w-5 h-5 rounded-md bg-gradient-to-br ${getIPGradient(row.ip)} flex items-center justify-center shrink-0`}
+                        >
+                          <Server className="w-3 h-3 text-white" />
+                        </div>
                         <IPPreview
                           ip={row.ip}
                           device={matchedDev}
@@ -494,57 +463,106 @@ export function IPStatsTable({
                           cityLabel={t("traffic.ips.city")}
                           asnLabel={t("traffic.ips.asn")}
                           asOrganizationLabel={t("traffic.ips.asOrganization")}
-                          triggerClassName="font-mono text-xs"
+                          className="flex-1"
+                          triggerClassName="font-mono"
                         />
                       </div>
 
-                      <div className="col-span-2 flex items-center gap-1.5 min-w-0 text-xs text-muted-foreground">
-                        {geo?.countryCode ? (
-                          <>
-                            <CountryFlag
-                              country={geo.countryCode}
-                              className="h-3.5 w-5"
-                            />
-                            <span className="truncate">
-                              {localizedName(geo.countryCode)}
-                            </span>
-                          </>
-                        ) : (
-                          <span>-</span>
-                        )}
-                      </div>
-
                       {showProxyColumn && (
-                        <div className="col-span-2 min-w-0">
+                        <div className="col-span-2 flex items-center gap-1.5 min-w-0">
                           <ProxyChainBadge chains={row.chains} />
                         </div>
                       )}
 
-                      <div className="col-span-2 text-right text-sm font-medium tabular-nums text-blue-600 dark:text-blue-400">
-                        {formatBytes(row.totalDownload)}
-                      </div>
-                      <div className="col-span-1 text-right text-sm font-medium tabular-nums text-purple-600 dark:text-purple-400">
-                        {formatBytes(row.totalUpload)}
-                      </div>
                       <div
                         className={cn(
-                          showProxyColumn ? "col-span-1" : "col-span-2",
-                          "text-right text-sm tabular-nums text-muted-foreground",
+                          locationColumnClass,
+                          "flex items-center gap-1.5 min-w-0",
                         )}
                       >
-                        {formatNumber(row.totalConnections)}
+                        {locationName ? (
+                          <>
+                            <CountryFlag
+                              country={geo?.countryCode || "UN"}
+                              className="h-3.5 w-5"
+                              title={locationName}
+                            />
+                            <span className="text-xs whitespace-nowrap truncate">
+                              {locationName}
+                            </span>
+                          </>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">-</span>
+                        )}
                       </div>
-                      <div className="col-span-1 text-right text-xs tabular-nums text-muted-foreground">
-                        {row.domains?.length ?? 0}
+
+                      <div className="col-span-2 text-right tabular-nums text-sm whitespace-nowrap">
+                        <span className="text-blue-500">
+                          {formatBytes(row.totalDownload)}
+                        </span>
+                      </div>
+
+                      <div className="col-span-1 text-right tabular-nums text-sm whitespace-nowrap">
+                        <span className="text-purple-500">
+                          {formatBytes(row.totalUpload)}
+                        </span>
+                      </div>
+
+                      <div className="col-span-1 flex items-center justify-end">
+                        <span className="px-2 py-0.5 rounded-full bg-secondary text-xs font-medium tabular-nums">
+                          {formatNumber(row.totalConnections)}
+                        </span>
+                      </div>
+
+                      <div
+                        className={cn(
+                          domainCountColumnClass,
+                          "flex items-center justify-end",
+                        )}
+                      >
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className={cn(
+                            "h-7 px-2 gap-1 text-xs font-medium transition-all",
+                            isExpanded
+                              ? "bg-primary/10 text-primary hover:bg-primary/20"
+                              : "bg-secondary/50 text-muted-foreground hover:text-foreground hover:bg-secondary",
+                          )}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setExpandedIP(isExpanded ? null : row.ip);
+                          }}
+                        >
+                          <span className="tabular-nums">
+                            {row.domains?.length ?? 0}
+                          </span>
+                          {isExpanded ? (
+                            <ChevronUp className="h-3 w-3" />
+                          ) : (
+                            <ChevronDown className="h-3 w-3" />
+                          )}
+                        </Button>
                       </div>
                     </div>
 
                     {/* Mobile row */}
-                    <div className="md:hidden space-y-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className={`w-2.5 h-2.5 rounded-full bg-gradient-to-br shrink-0 ${getIPGradient(row.ip)}`}
-                        />
+                    <div
+                      className={cn(
+                        "sm:hidden px-4 py-3 hover:bg-secondary/20 transition-colors cursor-pointer",
+                        isExpanded && "bg-secondary/10",
+                      )}
+                      onClick={() =>
+                        setExpandedIP(isExpanded ? null : row.ip)
+                      }
+                    >
+                      <div className="flex items-center gap-2.5 mb-2">
+                        <div
+                          className={`w-5 h-5 rounded-md bg-gradient-to-br ${getIPGradient(row.ip)} flex items-center justify-center shrink-0`}
+                        >
+                          <Server className="w-3 h-3 text-white" />
+                        </div>
                         <IPPreview
                           ip={row.ip}
                           device={matchedDev}
@@ -565,7 +583,7 @@ export function IPStatsTable({
                           {formatBytes(row.totalDownload + row.totalUpload)}
                         </span>
                       </div>
-                      <div className="flex items-center justify-between text-xs text-muted-foreground pl-4">
+                      <div className="flex items-center justify-between text-xs text-muted-foreground pl-7">
                         <div className="flex items-center gap-2 tabular-nums">
                           {geo?.countryCode && (
                             <CountryFlag
@@ -585,83 +603,119 @@ export function IPStatsTable({
                         )}
                       </div>
                     </div>
+
+                    {isExpanded && (
+                      <ExpandReveal className="px-5 py-3 bg-muted/20 border-t border-border/30">
+                        <IPExpandedDetails
+                          ip={row}
+                          deviceIPMap={deviceIPMap}
+                          richExpand={richExpand}
+                          proxyStats={expandedIPProxyQuery.data}
+                          proxyStatsLoading={expandedIPProxyQuery.isLoading}
+                          domainDetails={expandedIPDomainDetailsQuery.data}
+                          domainDetailsLoading={
+                            expandedIPDomainDetailsQuery.isLoading
+                          }
+                          showProxyTraffic={showProxyTrafficInExpand}
+                          showIPLookupDetails
+                          labels={{
+                            proxyTraffic: t("traffic.ips.proxyTraffic"),
+                            associatedDomains: t(
+                              "traffic.ips.associatedDomains",
+                            ),
+                            conn: t("traffic.ips.conn"),
+                          }}
+                        />
+                      </ExpandReveal>
+                    )}
                   </div>
-
-                  {isExpanded && (
-                    <ExpandReveal className="px-4 py-3 bg-muted/20 border-t border-border/30">
-                      <IPExpandedDetails
-                        ip={row}
-                        deviceIPMap={deviceIPMap}
-                        richExpand={richExpand}
-                        proxyStats={expandedIPProxyQuery.data}
-                        proxyStatsLoading={expandedIPProxyQuery.isLoading}
-                        domainDetails={expandedIPDomainDetailsQuery.data}
-                        domainDetailsLoading={
-                          expandedIPDomainDetailsQuery.isLoading
-                        }
-                        showProxyTraffic={showProxyTrafficInExpand}
-                        showIPLookupDetails
-                        labels={{
-                          proxyTraffic: t("traffic.ips.proxyTraffic"),
-                          associatedDomains: t("traffic.ips.associatedDomains"),
-                          conn: t("traffic.ips.conn"),
-                        }}
-                      />
-                    </ExpandReveal>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {totalCount > 0 && (
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-4 py-3 border-t border-border/40 text-xs text-muted-foreground">
-            <span className="tabular-nums">
-              {t("traffic.ips.showing")} {showingFrom}-{showingTo}{" "}
-              {t("traffic.ips.of")} {formatNumber(totalCount)}
-            </span>
-            <div className="flex items-center gap-1">
-              <Button
-                type="button"
-                variant="outline"
-                size="icon"
-                className="h-7 w-7"
-                disabled={safePage <= 1}
-                onClick={() => handlePage(safePage - 1)}
-              >
-                <ChevronLeft className="h-3.5 w-3.5" />
-              </Button>
-              {pageNumbers.map((p, idx) =>
-                p === "..." ? (
-                  <span key={`ellipsis-${idx}`} className="px-1.5">
-                    ...
-                  </span>
-                ) : (
-                  <Button
-                    key={p}
-                    type="button"
-                    variant={p === safePage ? "default" : "outline"}
-                    size="sm"
-                    className="h-7 min-w-7 px-2 text-xs tabular-nums"
-                    onClick={() => handlePage(p)}
-                  >
-                    {p}
-                  </Button>
-                ),
-              )}
-              <Button
-                type="button"
-                variant="outline"
-                size="icon"
-                className="h-7 w-7"
-                disabled={safePage >= totalPages}
-                onClick={() => handlePage(safePage + 1)}
-              >
-                <ChevronRight className="h-3.5 w-3.5" />
-              </Button>
+                );
+              })}
             </div>
-          </div>
+
+            {totalCount > 0 && (
+              <div className="p-3 border-t border-border/50 bg-secondary/20">
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-8 gap-1.5 text-muted-foreground hover:text-foreground"
+                        >
+                          <Rows3 className="h-4 w-4" />
+                          <span>
+                            {pageSize} / {t("traffic.ips.page")}
+                          </span>
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="start">
+                        {PAGE_SIZE_OPTIONS.map((size) => (
+                          <DropdownMenuItem
+                            key={size}
+                            onClick={() => handlePageSize(size)}
+                            className={pageSize === size ? "bg-primary/10" : ""}
+                          >
+                            {size} / {t("traffic.ips.page")}
+                          </DropdownMenuItem>
+                        ))}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </div>
+                  <div className="flex flex-col sm:flex-row items-center gap-1 sm:gap-2">
+                    <p className="text-xs text-muted-foreground whitespace-nowrap shrink-0 tabular-nums">
+                      {showingFrom}-{showingTo} / {formatNumber(totalCount)}
+                    </p>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8"
+                        disabled={safePage <= 1}
+                        onClick={() => handlePage(safePage - 1)}
+                      >
+                        <ChevronLeft className="h-4 w-4" />
+                      </Button>
+                      {pageNumbers.map((p, idx) =>
+                        p === "..." ? (
+                          <span
+                            key={`ellipsis-${idx}`}
+                            className="px-1 text-muted-foreground text-xs"
+                          >
+                            ...
+                          </span>
+                        ) : (
+                          <Button
+                            key={p}
+                            type="button"
+                            variant={p === safePage ? "default" : "ghost"}
+                            size="sm"
+                            className="h-8 w-8 px-0 text-xs tabular-nums"
+                            onClick={() => handlePage(p)}
+                          >
+                            {p}
+                          </Button>
+                        ),
+                      )}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8"
+                        disabled={safePage >= totalPages}
+                        onClick={() => handlePage(safePage + 1)}
+                      >
+                        <ChevronRight className="h-4 w-4" />
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </>
         )}
       </CardContent>
     </Card>

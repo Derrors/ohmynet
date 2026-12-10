@@ -1,24 +1,14 @@
 /*
  * Ported from foru17/neko-master@a45e01de4f78 (MIT)
  * Source: apps/web/components/features/countries/country-flag.tsx
- * Note: uses country-flag-icons local SVG bundle — zero third-party requests.
+ * Note: renders same-origin /flags/<CODE>.svg bundled locally from country-flag-icons/3x2
+ * at build time — zero third-party requests and zero SVG JS bundle overhead.
  */
 
-import type { ComponentType, SVGProps } from "react";
 import { Globe2, Home, Lock } from "lucide-react";
 import { hasFlag } from "country-flag-icons";
-import * as FlagIcons from "country-flag-icons/react/3x2";
 import { cn } from "@/lib/utils";
 import { normalizeCountryCode } from "@/lib/country-code";
-
-type FlagCode = keyof typeof FlagIcons;
-
-function toFlagCode(countryCode: string): FlagCode | null {
-  if (!hasFlag(countryCode)) {
-    return null;
-  }
-  return countryCode as FlagCode;
-}
 
 interface CountryFlagProps {
   country?: string | null;
@@ -47,13 +37,18 @@ export function CountryFlag({ country, className, title }: CountryFlagProps) {
     );
   }
 
-  const flagCode = normalized ? toFlagCode(normalized) : null;
-  if (flagCode) {
-    const Flag = FlagIcons[flagCode] as ComponentType<SVGProps<SVGSVGElement>>;
+  if (normalized && hasFlag(normalized)) {
     return (
-      <Flag
-        aria-label={title ?? normalized ?? undefined}
-        className={cn("inline-block h-3.5 w-5 shrink-0 rounded-[3px]", className)}
+      <img
+        src={`/flags/${normalized}.svg`}
+        alt={title ?? normalized}
+        title={title ?? normalized}
+        loading="lazy"
+        decoding="async"
+        className={cn(
+          "inline-block h-3.5 w-5 shrink-0 rounded-[3px] object-cover select-none",
+          className,
+        )}
       />
     );
   }

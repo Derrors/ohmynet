@@ -1,3 +1,8 @@
+/*
+ * Ported from foru17/neko-master@a45e01de4f78 (MIT)
+ * Source: apps/web/app/[locale]/dashboard/components/content/index.tsx (RulesContent)
+ */
+
 import { InteractiveRuleStats } from "@/components/features/traffic/interactive-rule-stats";
 import { useTrafficContext } from "./traffic-context";
 

@@ -1,3 +1,8 @@
+/*
+ * Ported from foru17/neko-master@a45e01de4f78 (MIT)
+ * Source: apps/web/app/[locale]/dashboard/components/content/index.tsx (DevicesContent)
+ */
+
 import { useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/migrations"
@@ -89,7 +90,7 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	if name == "" {
 		return nil, fmt.Errorf("%w: name is required", ErrInvalidInput)
 	}
-	if len(name) > maxNameLength {
+	if utf8.RuneCountInString(name) > maxNameLength {
 		return nil, fmt.Errorf("%w: name exceeds %d characters", ErrInvalidInput, maxNameLength)
 	}
 	kind, err := ValidateKind(in.Kind, true)
@@ -105,11 +106,11 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 		return nil, err
 	}
 	notes := strings.TrimSpace(in.Notes)
-	if len(notes) > maxNotesLength {
+	if utf8.RuneCountInString(notes) > maxNotesLength {
 		return nil, fmt.Errorf("%w: notes exceeds %d characters", ErrInvalidInput, maxNotesLength)
 	}
 	site := strings.TrimSpace(in.Site)
-	if len(site) > maxSiteLength {
+	if utf8.RuneCountInString(site) > maxSiteLength {
 		return nil, fmt.Errorf("%w: site exceeds %d characters", ErrInvalidInput, maxSiteLength)
 	}
 
@@ -188,7 +189,7 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		if name == "" {
 			return nil, fmt.Errorf("%w: name cannot be empty", ErrInvalidInput)
 		}
-		if len(name) > maxNameLength {
+		if utf8.RuneCountInString(name) > maxNameLength {
 			return nil, fmt.Errorf("%w: name exceeds %d characters", ErrInvalidInput, maxNameLength)
 		}
 	}
@@ -215,13 +216,13 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 	}
 	if in.Notes != nil {
 		notes = strings.TrimSpace(*in.Notes)
-		if len(notes) > maxNotesLength {
+		if utf8.RuneCountInString(notes) > maxNotesLength {
 			return nil, fmt.Errorf("%w: notes exceeds %d characters", ErrInvalidInput, maxNotesLength)
 		}
 	}
 	if in.Site != nil {
 		site = strings.TrimSpace(*in.Site)
-		if len(site) > maxSiteLength {
+		if utf8.RuneCountInString(site) > maxSiteLength {
 			return nil, fmt.Errorf("%w: site exceeds %d characters", ErrInvalidInput, maxSiteLength)
 		}
 	}

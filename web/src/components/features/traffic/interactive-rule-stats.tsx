@@ -10,6 +10,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Bar,
   BarChart,
+  CartesianGrid,
   Cell,
   LabelList,
   Pie,
@@ -22,7 +23,7 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Badge } from "@/components/ui/badge";
+import { Favicon } from "@/components/common/favicon";
 import {
   InsightChartSkeleton,
   InsightThreePanelSkeleton,
@@ -69,6 +70,7 @@ interface RuleChartItem {
   connections: number;
   finalProxy?: string;
   color: string;
+  rank: number;
   hasTraffic: boolean;
 }
 
@@ -157,6 +159,7 @@ export function InteractiveRuleStats({
         connections: rule.totalConnections,
         finalProxy: rule.finalProxy,
         color: COLORS[index % COLORS.length],
+        rank: index,
         hasTraffic: true,
       });
     });
@@ -176,6 +179,7 @@ export function InteractiveRuleStats({
           connections: 0,
           finalProxy: proxyTarget,
           color: "#94A3B8",
+          rank: items.length,
           hasTraffic: false,
         });
       }
@@ -183,6 +187,11 @@ export function InteractiveRuleStats({
 
     return items;
   }, [rulesData, gatewayRulesQuery.data]);
+
+  const visibleRuleNames = useMemo(
+    () => new Set(chartData.map((item) => item.rawName)),
+    [chartData],
+  );
 
   const trafficChartItems = useMemo(
     () => chartData.filter((item) => item.hasTraffic && item.value > 0),
@@ -320,12 +329,20 @@ export function InteractiveRuleStats({
         .slice(0, 10)
         .map((d, i) => ({
           name:
-            d.domain.length > 26 ? `${d.domain.slice(0, 23)}...` : d.domain,
+            d.domain.length > 18 ? `${d.domain.slice(0, 15)}...` : d.domain,
           fullName: d.domain,
           total: d.totalDownload + d.totalUpload,
+          download: d.totalDownload,
+          upload: d.totalUpload,
+          connections: d.totalConnections,
           color: COLORS[i % COLORS.length],
         })),
     [ruleDomains],
+  );
+
+  const topRules = useMemo(
+    () => [...trafficChartItems].sort((a, b) => b.value - a.value).slice(0, 4),
+    [trafficChartItems],
   );
 
   if (listLoading) {
@@ -353,15 +370,15 @@ export function InteractiveRuleStats({
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-12 gap-6">
-        {/* Left: Rule Traffic Donut */}
-        <Card className="md:col-span-1 xl:col-span-3 border-border/50">
+        {/* Left: Rule Traffic Donut (matches neko-master interactive-rule-stats.tsx) */}
+        <Card className="min-w-0 md:col-span-1 xl:col-span-3">
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
               {t("traffic.rules.distribution")}
             </CardTitle>
           </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="h-[190px] w-full">
+          <CardContent className="pt-2 pb-4">
+            <div className="h-[165px] w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <PieChart>
                   <Pie
@@ -370,8 +387,8 @@ export function InteractiveRuleStats({
                     nameKey="name"
                     cx="50%"
                     cy="50%"
-                    innerRadius={48}
-                    outerRadius={78}
+                    innerRadius={50}
+                    outerRadius={80}
                     paddingAngle={2}
                     isAnimationActive={false}
                     onClick={(_entry, index) => {
@@ -383,132 +400,175 @@ export function InteractiveRuleStats({
                       <Cell
                         key={entry.rawName}
                         fill={entry.color}
-                        opacity={
-                          !selectedRule || selectedRule === entry.rawName
-                            ? 1
-                            : 0.45
-                        }
                         className="cursor-pointer"
                       />
                     ))}
                   </Pie>
                   <RechartsTooltip
-                    formatter={(value) => formatBytes(Number(value))}
-                    contentStyle={{
-                      backgroundColor: "var(--popover)",
-                      border: "1px solid var(--border)",
-                      borderRadius: "8px",
-                      fontSize: "12px",
+                    content={({ active, payload }) => {
+                      if (!active || !payload?.length) return null;
+                      const item = payload[0].payload as RuleChartItem;
+                      return (
+                        <div className="bg-background border border-border p-3 rounded-lg shadow-lg">
+                          <p className="font-medium text-sm mb-1">{item.name}</p>
+                          <p className="text-xs text-muted-foreground">
+                            {formatBytes(item.value)}
+                          </p>
+                        </div>
+                      );
                     }}
                   />
                 </PieChart>
               </ResponsiveContainer>
             </div>
 
-            <div className="space-y-1.5">
-              {trafficChartItems.slice(0, 4).map((item) => (
-                <button
-                  key={item.rawName}
-                  type="button"
-                  onClick={() => setSelectedRule(item.rawName)}
-                  className={cn(
-                    "w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs transition-colors cursor-pointer",
-                    selectedRule === item.rawName
-                      ? "bg-primary/10 text-primary font-medium"
-                      : "hover:bg-muted/60 text-muted-foreground",
-                  )}
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <span
-                      className="w-2.5 h-2.5 rounded-full shrink-0"
-                      style={{ backgroundColor: item.color }}
-                    />
-                    <span className="truncate">{item.name}</span>
-                  </span>
-                  <span className="tabular-nums shrink-0">
-                    {((item.value / totalTraffic) * 100).toFixed(1)}%
-                  </span>
-                </button>
-              ))}
-            </div>
+            {topRules.length > 0 && (
+              <div className="mt-2">
+                <p className="text-[10px] text-muted-foreground uppercase tracking-wider text-center">
+                  Top 4
+                </p>
+                <div className="mt-1 space-y-1.5">
+                  {topRules.map((item, idx) => {
+                    const rankBadgeClass =
+                      idx === 0
+                        ? "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+                        : idx === 1
+                          ? "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          : idx === 2
+                            ? "bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-300"
+                            : "bg-muted text-muted-foreground";
+                    return (
+                      <div
+                        key={item.rawName}
+                        title={item.name}
+                        className="flex items-center gap-1.5 min-w-0 cursor-pointer"
+                        onClick={() => setSelectedRule(item.rawName)}
+                      >
+                        <span
+                          className={cn(
+                            "w-5 h-5 rounded-md text-[10px] font-bold flex items-center justify-center shrink-0",
+                            rankBadgeClass,
+                          )}
+                        >
+                          {idx + 1}
+                        </span>
+                        <span
+                          className="px-1.5 py-0.5 rounded-md text-[10px] font-medium text-white/90 truncate min-w-0"
+                          style={{ backgroundColor: item.color }}
+                        >
+                          {item.name}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </CardContent>
         </Card>
 
-        {/* Middle: Rule List */}
-        <Card className="md:col-span-1 xl:col-span-4 border-border/50">
+        {/* Middle: Rule List (matches neko-master interactive-rule-stats.tsx) */}
+        <Card className="min-w-0 md:col-span-1 xl:col-span-4">
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-2">
-              <Waypoints className="w-4 h-4" />
-              {t("traffic.rules.ruleList")} ({chartData.length})
+            <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
+              {t("traffic.rules.ruleList")}
             </CardTitle>
           </CardHeader>
-          <CardContent className="p-0">
-            <ScrollArea className="h-[340px] px-4 pb-4">
+          <CardContent className="p-3">
+            <ScrollArea className="h-[280px] pr-3">
               <div className="space-y-2">
                 {chartData.map((item) => {
-                  const active = selectedRule === item.rawName;
-                  const pct = item.hasTraffic
-                    ? (item.value / maxTotal) * 100
-                    : 0;
+                  const percentage =
+                    totalTraffic > 0 ? (item.value / totalTraffic) * 100 : 0;
+                  const barPercent =
+                    maxTotal > 0 ? (item.value / maxTotal) * 100 : 0;
+                  const isSelected = selectedRule === item.rawName;
+                  const noTraffic = !item.hasTraffic;
+                  const badgeColor = noTraffic
+                    ? "bg-muted text-muted-foreground"
+                    : item.rank === 0
+                      ? "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400"
+                      : item.rank === 1
+                        ? "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                        : item.rank === 2
+                          ? "bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400"
+                          : "bg-muted text-muted-foreground";
+
                   return (
                     <button
                       key={item.rawName}
                       type="button"
-                      onClick={() => setSelectedRule(item.rawName)}
+                      onClick={() => !noTraffic && setSelectedRule(item.rawName)}
                       className={cn(
-                        "w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer",
-                        active
-                          ? "border-primary/50 bg-primary/8 shadow-xs"
-                          : "border-border/50 bg-card/50 hover:bg-card",
-                        !item.hasTraffic && "opacity-70",
+                        "w-full p-2.5 rounded-xl border text-left transition-all duration-200 overflow-hidden",
+                        noTraffic
+                          ? "border-border/30 bg-card/30 opacity-50 cursor-default"
+                          : isSelected
+                            ? "border-primary bg-primary/5 ring-1 ring-primary/20 cursor-pointer"
+                            : "border-border/50 bg-card/50 hover:bg-card hover:border-primary/30 cursor-pointer",
                       )}
                     >
-                      <div className="flex items-center justify-between gap-2 mb-1">
+                      <div className="flex items-center gap-2 mb-1.5 min-w-0">
                         <span
-                          className="text-sm font-medium truncate"
+                          className={cn(
+                            "w-5 h-5 rounded-md text-[10px] font-bold flex items-center justify-center shrink-0",
+                            badgeColor,
+                          )}
+                        >
+                          {noTraffic ? "–" : item.rank + 1}
+                        </span>
+                        <span
+                          className="flex-1 text-sm font-medium truncate min-w-0"
                           title={item.name}
                         >
                           {item.name}
                         </span>
-                        <span className="text-sm font-bold tabular-nums shrink-0">
-                          {item.hasTraffic ? formatBytes(item.value) : "0 B"}
+                        <span className="text-sm font-bold tabular-nums shrink-0 whitespace-nowrap ml-auto">
+                          {noTraffic ? (
+                            <span className="text-xs font-normal text-muted-foreground">
+                              {t("traffic.rules.noTrafficRecord")}
+                            </span>
+                          ) : (
+                            formatBytes(item.value)
+                          )}
                         </span>
                       </div>
 
-                      {item.finalProxy && (
-                        <div className="mb-1.5">
-                          <Badge
-                            variant="secondary"
-                            className="text-[10px] px-1.5 py-0 h-4 max-w-full truncate"
-                          >
-                            → {item.finalProxy}
-                          </Badge>
+                      {!noTraffic && (
+                        <div className="pl-7 space-y-1">
+                          <div className="h-1.5 rounded-full bg-muted overflow-hidden flex">
+                            <div
+                              className="h-full bg-blue-500 dark:bg-blue-400"
+                              style={{
+                                width: `${item.value > 0 ? (item.download / item.value) * barPercent : 0}%`,
+                              }}
+                            />
+                            <div
+                              className="h-full bg-purple-500 dark:bg-purple-400"
+                              style={{
+                                width: `${item.value > 0 ? (item.upload / item.value) * barPercent : 0}%`,
+                              }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between text-xs text-muted-foreground">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                              <span className="text-blue-500 dark:text-blue-400 whitespace-nowrap tabular-nums">
+                                ↓ {formatBytes(item.download)}
+                              </span>
+                              <span className="text-purple-500 dark:text-purple-400 whitespace-nowrap tabular-nums">
+                                ↑ {formatBytes(item.upload)}
+                              </span>
+                              <span className="flex items-center gap-1 tabular-nums">
+                                <Link2 className="w-3 h-3" />
+                                {formatNumber(item.connections)}
+                              </span>
+                            </div>
+                            <span className="tabular-nums">
+                              {percentage.toFixed(1)}%
+                            </span>
+                          </div>
                         </div>
                       )}
-
-                      <div className="h-1.5 rounded-full bg-muted overflow-hidden mb-1">
-                        <div
-                          className="h-full rounded-full"
-                          style={{
-                            width: `${pct}%`,
-                            backgroundColor: item.color,
-                          }}
-                        />
-                      </div>
-                      <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
-                        <div className="flex items-center gap-2">
-                          <span className="text-blue-500">
-                            ↓ {formatBytes(item.download)}
-                          </span>
-                          <span className="text-purple-500">
-                            ↑ {formatBytes(item.upload)}
-                          </span>
-                        </div>
-                        <span className="inline-flex items-center gap-1">
-                          <Link2 className="w-3 h-3" />
-                          {formatNumber(item.connections)}
-                        </span>
-                      </div>
                     </button>
                   );
                 })}
@@ -517,55 +577,119 @@ export function InteractiveRuleStats({
           </CardContent>
         </Card>
 
-        {/* Right: Top domains under selected rule */}
-        <Card className="md:col-span-2 xl:col-span-5 border-border/50">
+        {/* Right: Top domains under selected rule (matches neko-master interactive-rule-stats.tsx) */}
+        <Card className="min-w-0 md:col-span-2 xl:col-span-5 h-full">
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-2">
-              <BarChart3 className="w-4 h-4" />
-              <span className="truncate">
+            <div className="flex items-center justify-between gap-2">
+              <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-2">
+                <BarChart3 className="h-4 w-4" />
                 {t("traffic.rules.topDomains")}
-                {selectedRuleItem ? ` · ${selectedRuleItem.name}` : ""}
-              </span>
-            </CardTitle>
+              </CardTitle>
+              {selectedRuleItem && (
+                <span className="text-xs text-muted-foreground truncate max-w-[160px]">
+                  {selectedRuleItem.name}
+                </span>
+              )}
+            </div>
           </CardHeader>
           <CardContent>
             {detailLoading ? (
               <InsightChartSkeleton />
             ) : domainChartData.length === 0 ? (
-              <div className="h-[300px] flex items-center justify-center text-sm text-muted-foreground">
-                {t("traffic.rules.noTrafficRecord")}
+              <div className="h-[280px] rounded-xl border border-dashed border-border/60 bg-card/30 px-4 py-5 flex flex-col items-center justify-center text-center">
+                <BarChart3 className="h-5 w-5 text-muted-foreground/70 mb-2" />
+                <p className="text-sm font-medium text-muted-foreground">
+                  {t("traffic.domains.noData")}
+                </p>
               </div>
             ) : (
-              <div className="h-[310px] w-full">
+              <div className="h-[280px] w-full min-w-0 overflow-hidden sm:overflow-visible">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart
                     data={domainChartData}
                     layout="vertical"
-                    margin={{ top: 4, right: 64, left: 4, bottom: 4 }}
+                    margin={{ top: 5, right: 60, left: 0, bottom: 5 }}
                   >
-                    <XAxis type="number" hide />
+                    <CartesianGrid
+                      strokeDasharray="3 3"
+                      stroke="#888888"
+                      opacity={0.2}
+                      horizontal={false}
+                    />
+                    <XAxis
+                      type="number"
+                      tickFormatter={(value) => formatBytes(Number(value), 0)}
+                      tick={{ fill: "#888888", fontSize: 10 }}
+                      tickLine={false}
+                      axisLine={false}
+                    />
                     <YAxis
                       type="category"
                       dataKey="name"
-                      width={130}
-                      tick={{ fontSize: 11, fill: "var(--muted-foreground)" }}
+                      width={120}
+                      tick={{ fontSize: 10, fill: "currentColor" }}
                       tickLine={false}
                       axisLine={false}
                     />
                     <RechartsTooltip
-                      formatter={(val) => formatBytes(Number(val))}
-                      contentStyle={{
-                        backgroundColor: "var(--popover)",
-                        border: "1px solid var(--border)",
-                        borderRadius: "8px",
-                        fontSize: "12px",
+                      cursor={{ fill: "rgba(128, 128, 128, 0.1)" }}
+                      content={({ active, payload }) => {
+                        if (!active || !payload?.length) return null;
+                        const item = payload[0].payload as (typeof domainChartData)[number];
+                        return (
+                          <div className="bg-background border border-border p-3 rounded-lg shadow-lg min-w-[200px]">
+                            <div className="flex items-center gap-2 mb-2 pb-2 border-b border-border/50">
+                              <Favicon domain={item.fullName} size="sm" />
+                              <span className="font-medium text-sm truncate max-w-[200px]">
+                                {item.fullName}
+                              </span>
+                            </div>
+                            <div className="space-y-1.5 text-xs tabular-nums">
+                              <div className="flex justify-between items-center">
+                                <span className="text-muted-foreground">
+                                  {t("traffic.rules.total")}
+                                </span>
+                                <span className="font-semibold">
+                                  {formatBytes(item.total)}
+                                </span>
+                              </div>
+                              <div className="flex justify-between items-center">
+                                <span className="text-blue-500">
+                                  {t("traffic.rules.download")}
+                                </span>
+                                <span>{formatBytes(item.download)}</span>
+                              </div>
+                              <div className="flex justify-between items-center">
+                                <span className="text-purple-500">
+                                  {t("traffic.rules.upload")}
+                                </span>
+                                <span>{formatBytes(item.upload)}</span>
+                              </div>
+                              <div className="flex justify-between items-center pt-1 border-t border-border/50">
+                                <span className="text-emerald-500">
+                                  {t("traffic.rules.connections")}
+                                </span>
+                                <span>{formatNumber(item.connections)}</span>
+                              </div>
+                            </div>
+                          </div>
+                        );
                       }}
                     />
-                    <Bar dataKey="total" radius={[0, 4, 4, 0]} isAnimationActive={false}>
+                    <Bar
+                      dataKey="total"
+                      radius={[0, 4, 4, 0]}
+                      maxBarSize={24}
+                      isAnimationActive={false}
+                    >
                       {domainChartData.map((entry, idx) => (
                         <Cell key={idx} fill={entry.color} />
                       ))}
-                      <LabelList content={renderBarLabel} />
+                      <LabelList
+                        dataKey="total"
+                        position="right"
+                        content={renderBarLabel}
+                      />
                     </Bar>
                   </BarChart>
                 </ResponsiveContainer>
@@ -582,24 +706,24 @@ export function InteractiveRuleStats({
         gatewayEnabled={gatewayEnabled}
         timeRange={timeRange}
         autoRefresh={autoRefresh}
+        visibleRuleNames={visibleRuleNames}
       />
 
-      {/* Bottom drill-down tabs */}
+      {/* Bottom drill-down tabs (simplified TabsList matching neko-master) */}
       {selectedRule && selectedRuleItem?.hasTraffic && (
         <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
-          <TabsList>
+          <TabsList className="glass">
             <TabsTrigger value="domains">
-              {t("traffic.domains.domainList")} ({ruleDomains.length})
+              {t("traffic.domains.domainList")}
             </TabsTrigger>
             <TabsTrigger value="ips">
-              {t("traffic.domains.ipList")} ({ruleIPs.length})
+              {t("traffic.domains.ipList")}
             </TabsTrigger>
           </TabsList>
           <TabsContent value="domains" className="mt-4">
             <DomainStatsTable
               domains={ruleDomains}
               loading={detailLoading}
-              title={selectedRuleItem.name}
               activeInstanceId={activeInstanceId}
               timeRange={timeRange}
               ruleName={selectedRule}
@@ -615,7 +739,6 @@ export function InteractiveRuleStats({
             <IPStatsTable
               ips={ruleIPs}
               loading={detailLoading}
-              title={selectedRuleItem.name}
               activeInstanceId={activeInstanceId}
               timeRange={timeRange}
               ruleName={selectedRule}

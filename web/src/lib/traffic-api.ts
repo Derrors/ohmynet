@@ -68,6 +68,22 @@ function buildUrl(
   return query ? `${base}?${query}` : base;
 }
 
+function parseRetryAfterHeader(res: Response): number | undefined {
+  const raw = res.headers.get("Retry-After");
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const sec = Number.parseInt(trimmed, 10);
+    return Number.isFinite(sec) && sec > 0 ? sec : undefined;
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate)) {
+    const delta = Math.ceil((parsedDate - Date.now()) / 1000);
+    return delta > 0 ? delta : undefined;
+  }
+  return undefined;
+}
+
 async function fetchJson<T>(
   url: string,
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" = "GET",
@@ -117,10 +133,7 @@ async function fetchJson<T>(
         (parsed && typeof parsed.error === "string" && parsed.error) ||
         res.statusText ||
         `HTTP ${res.status}`;
-      const retryAfter =
-        parsed && typeof parsed.retry_after === "number"
-          ? parsed.retry_after
-          : undefined;
+      const retryAfter = parseRetryAfterHeader(res);
       throw new APIError(msg, res.status, retryAfter, parsed ?? undefined);
     }
 

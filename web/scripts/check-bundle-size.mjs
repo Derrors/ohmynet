@@ -20,6 +20,7 @@ const indexHtmlPath = path.join(distDir, "index.html");
 
 const FIRST_SCREEN_BUDGET_BYTES = 250 * 1024;
 const SINGLE_CHUNK_BUDGET_BYTES = 300 * 1024;
+const ROUTE_INCREMENTAL_BUDGET_BYTES = 300 * 1024;
 const FORBIDDEN_INITIAL_CHUNKS = [
   "recharts",
   "xyflow",
@@ -148,22 +149,51 @@ console.log(
   `  Overview screen (${overviewClosure.length} chunks): ${formatKB(overviewGzip)} / 250.00 KB`,
 );
 
+let failed = false;
+
+if (initialSeeds.size === 0) {
+  console.error("FAIL: no initial JS entry scripts found in dist/index.html.");
+  failed = true;
+}
+
+if (!loginChunk) {
+  console.error("FAIL: required login-page chunk not found in dist/assets.");
+  failed = true;
+}
+
+if (!overviewChunk) {
+  console.error("FAIL: required overview-page chunk not found in dist/assets.");
+  failed = true;
+}
+
 console.log("\n=== Per-Route Lazy Incremental JS (excluding Entry Shell) ===");
 const routeClosures = new Map();
 for (const prefix of ROUTE_CHUNK_PREFIXES) {
   const routeFile = jsFiles.find((f) => f.startsWith(prefix));
-  if (!routeFile) continue;
+  if (!routeFile) {
+    console.error(
+      `FAIL: required route chunk missing for prefix "${prefix}" in dist/assets.`,
+    );
+    failed = true;
+    continue;
+  }
   const incremental = collectClosure([routeFile]).filter(
     (f) => !entrySet.has(f),
   );
   routeClosures.set(prefix, incremental);
   const incGzip = sumGzip(incremental);
+  const marker =
+    incGzip > ROUTE_INCREMENTAL_BUDGET_BYTES ? " [EXCEEDS 300 KB]" : "";
   console.log(
-    `  ${prefix.replace(/-$/, "").padEnd(28)} ${formatKB(incGzip).padStart(10)} gzip  (${incremental.length} lazy chunks)`,
+    `  ${prefix.replace(/-$/, "").padEnd(28)} ${formatKB(incGzip).padStart(10)} gzip / 300.00 KB  (${incremental.length} lazy chunks)${marker}`,
   );
+  if (incGzip > ROUTE_INCREMENTAL_BUDGET_BYTES) {
+    console.error(
+      `FAIL: Route ${prefix.replace(/-$/, "")} lazy incremental JS (${formatKB(incGzip)}) exceeds 300 KB gzip budget.`,
+    );
+    failed = true;
+  }
 }
-
-let failed = false;
 
 // Ensure heavy feature chunks stay isolated to the routes that use them (M2b §7.1)
 for (const [prefix, incremental] of routeClosures.entries()) {

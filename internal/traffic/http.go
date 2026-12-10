@@ -567,13 +567,19 @@ func (s *Service) handleGetFavicon(e *core.RequestEvent) error {
 		case errors.Is(err, ErrFaviconInvalidDomain):
 			return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 		case errors.Is(err, ErrFaviconRateLimited):
-			e.Response.Header().Set("Retry-After", "60")
+			retryAfter := 60
+			var rlErr *FaviconRateLimitError
+			if errors.As(err, &rlErr) && rlErr.RetryAfterSeconds > 0 {
+				retryAfter = rlErr.RetryAfterSeconds
+			}
+			e.Response.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 			return e.JSON(http.StatusTooManyRequests, map[string]string{"error": err.Error()})
 		default:
 			return e.JSON(http.StatusBadGateway, map[string]string{"error": "failed to fetch favicon"})
 		}
 	}
 	e.Response.Header().Set("Cache-Control", "private, max-age=86400")
+	e.Response.Header().Set("Content-Disposition", "inline")
 	e.Response.Header().Set("X-Content-Type-Options", "nosniff")
 	e.Response.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	return e.Blob(http.StatusOK, res.ContentType, res.Data)
@@ -586,6 +592,12 @@ func (s *Service) handleIssueWSTicket(e *core.RequestEvent) error {
 	res, err := s.ws.IssueTicket(e.Auth.Id, e.Auth.TokenKey())
 	if err != nil {
 		if errors.Is(err, ErrWSTicketRateLimited) {
+			retryAfter := 60
+			var rlErr *WSTicketRateLimitError
+			if errors.As(err, &rlErr) && rlErr.RetryAfterSeconds > 0 {
+				retryAfter = rlErr.RetryAfterSeconds
+			}
+			e.Response.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 			return e.JSON(http.StatusTooManyRequests, map[string]string{"error": err.Error()})
 		}
 		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})

@@ -1,16 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
+import { APIError } from "./api";
 import {
   computeReconnectDelayMs,
   useTrafficWebSocket,
   WS_CLOSE_UNAUTHORIZED,
   WS_INITIAL_BACKOFF_MS,
   WS_MAX_BACKOFF_MS,
+  WS_MIN_JITTER_MS,
+  WS_STABLE_OPEN_RESET_MS,
   WS_THROTTLE_INTERVAL_MS,
   WS_TICKET_SUBPROTOCOL_PREFIX,
   type WebSocketLike,
 } from "./use-traffic-ws";
-import type { StatsSummary } from "./traffic-types";
+import type { StatsSummary, WSTicketResponse } from "./traffic-types";
 
 class FakeWebSocket implements WebSocketLike {
   readyState = 0; // CONNECTING
@@ -79,11 +82,29 @@ describe("useTrafficWebSocket (M2b §2.5 & §7.4)", () => {
     vi.restoreAllMocks();
   });
 
-  it("computes capped exponential backoff delays", () => {
-    expect(computeReconnectDelayMs(0)).toBe(WS_INITIAL_BACKOFF_MS);
-    expect(computeReconnectDelayMs(1)).toBe(WS_INITIAL_BACKOFF_MS * 2);
-    expect(computeReconnectDelayMs(2)).toBe(WS_INITIAL_BACKOFF_MS * 4);
-    expect(computeReconnectDelayMs(20)).toBe(WS_MAX_BACKOFF_MS);
+  it("computes capped full-jitter exponential backoff delays within expected bounds (M6)", () => {
+    // Deterministic boundary checks via injected rng
+    expect(computeReconnectDelayMs(0, () => 1)).toBe(WS_INITIAL_BACKOFF_MS);
+    expect(computeReconnectDelayMs(1, () => 1)).toBe(WS_INITIAL_BACKOFF_MS * 2);
+    expect(computeReconnectDelayMs(2, () => 1)).toBe(WS_INITIAL_BACKOFF_MS * 4);
+    expect(computeReconnectDelayMs(20, () => 1)).toBe(WS_MAX_BACKOFF_MS);
+    expect(computeReconnectDelayMs(0, () => 0)).toBe(WS_MIN_JITTER_MS);
+    expect(computeReconnectDelayMs(3, () => 0.5)).toBe(
+      Math.floor(0.5 * WS_INITIAL_BACKOFF_MS * 8),
+    );
+
+    // Randomized full-jitter samples always stay in [WS_MIN_JITTER_MS, cap]
+    for (const attempt of [0, 1, 2, 5, 12]) {
+      const cap = Math.min(WS_INITIAL_BACKOFF_MS * Math.pow(2, attempt), WS_MAX_BACKOFF_MS);
+      const seen = new Set<number>();
+      for (let i = 0; i < 40; i++) {
+        const d = computeReconnectDelayMs(attempt);
+        expect(d).toBeGreaterThanOrEqual(WS_MIN_JITTER_MS);
+        expect(d).toBeLessThanOrEqual(cap);
+        seen.add(d);
+      }
+      expect(seen.size).toBeGreaterThan(1);
+    }
   });
 
   it("issues a one-time ticket and passes it ONLY in Sec-WebSocket-Protocol (never in URL)", async () => {
@@ -186,6 +207,7 @@ describe("useTrafficWebSocket (M2b §2.5 & §7.4)", () => {
         instance: "inst-1",
         enabled: true,
         issueTicket,
+        random: () => 1,
         createWebSocket: (url, protocols) => {
           const sock = new FakeWebSocket(url, protocols);
           sockets.push(sock);
@@ -302,5 +324,296 @@ describe("useTrafficWebSocket (M2b §2.5 & §7.4)", () => {
     // Disabling immediately closes socket (e.g. on logout)
     rerender({ enabled: false });
     expect(sockets[0].closedWith).not.toBeNull();
+  });
+
+  it("does not leak sockets or timers under React.StrictMode double mount (B1)", async () => {
+    const sockets: FakeWebSocket[] = [];
+    const resolvers: Array<(res: WSTicketResponse) => void> = [];
+    const issueTicket = vi.fn(
+      () =>
+        new Promise<WSTicketResponse>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+
+    const { unmount } = renderHook(
+      () =>
+        useTrafficWebSocket({
+          instance: "inst-strict",
+          enabled: true,
+          issueTicket,
+          random: () => 1,
+          createWebSocket: (url, protocols) => {
+            const sock = new FakeWebSocket(url, protocols);
+            sockets.push(sock);
+            return sock;
+          },
+        }),
+      { reactStrictMode: true },
+    );
+
+    // StrictMode runs mount -> cleanup -> mount, so two ticket calls are in flight
+    expect(resolvers).toHaveLength(2);
+
+    // Resolve the STALE first mount ticket AFTER cleanup already ran
+    await act(async () => {
+      resolvers[0]({ ticket: "stale-mount-ticket", expires_in: 30 });
+      await flushMicrotasks();
+    });
+    expect(sockets).toHaveLength(0);
+
+    // Resolve the ACTIVE second mount ticket
+    await act(async () => {
+      resolvers[1]({ ticket: "active-mount-ticket", expires_in: 30 });
+      await flushMicrotasks();
+    });
+
+    const openSockets = sockets.filter((s) => s.closedWith === null);
+    expect(sockets).toHaveLength(1);
+    expect(openSockets).toHaveLength(1);
+    expect(openSockets[0].protocols).toEqual([
+      `${WS_TICKET_SUBPROTOCOL_PREFIX}active-mount-ticket`,
+    ]);
+
+    act(() => {
+      openSockets[0].triggerOpen();
+    });
+    expect(vi.getTimerCount()).toBe(1); // only stability reset timer
+
+    unmount();
+    expect(openSockets[0].closedWith).not.toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("ignores stale ticket when switching instance before issueTicket resolves (B1)", async () => {
+    const sockets: FakeWebSocket[] = [];
+    const resolvers: Array<(res: WSTicketResponse) => void> = [];
+    const issueTicket = vi.fn(
+      () =>
+        new Promise<WSTicketResponse>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+
+    const { rerender, unmount } = renderHook(
+      ({ instance }) =>
+        useTrafficWebSocket({
+          instance,
+          enabled: true,
+          issueTicket,
+          random: () => 1,
+          createWebSocket: (url, protocols) => {
+            const sock = new FakeWebSocket(url, protocols);
+            sockets.push(sock);
+            return sock;
+          },
+        }),
+      { initialProps: { instance: "inst-a" } },
+    );
+    expect(resolvers).toHaveLength(1);
+
+    // Switch instance while inst-a's ticket request is still in flight
+    rerender({ instance: "inst-b" });
+    expect(resolvers).toHaveLength(2);
+
+    // Resolve inst-b first, then stale inst-a
+    await act(async () => {
+      resolvers[1]({ ticket: "ticket-b", expires_in: 30 });
+      resolvers[0]({ ticket: "ticket-a-stale", expires_in: 30 });
+      await flushMicrotasks();
+    });
+
+    const openSockets = sockets.filter((s) => s.closedWith === null);
+    expect(sockets).toHaveLength(1);
+    expect(openSockets).toHaveLength(1);
+    expect(openSockets[0].protocols).toEqual([
+      `${WS_TICKET_SUBPROTOCOL_PREFIX}ticket-b`,
+    ]);
+
+    act(() => {
+      openSockets[0].triggerOpen();
+    });
+    expect(JSON.parse(openSockets[0].sent[0])).toMatchObject({
+      type: "subscribe",
+      instance: "inst-b",
+    });
+
+    unmount();
+    expect(openSockets[0].closedWith).not.toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("honors Retry-After backoff on 429 ws-ticket response (M6)", async () => {
+    const sockets: FakeWebSocket[] = [];
+    let attempt = 0;
+    const issueTicket = vi.fn().mockImplementation(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new APIError("too many requests", 429, 22);
+      }
+      return { ticket: "after-429-ticket", expires_in: 30 };
+    });
+
+    const { unmount } = renderHook(() =>
+      useTrafficWebSocket({
+        instance: "inst-429",
+        enabled: true,
+        issueTicket,
+        random: () => 1,
+        createWebSocket: (url, protocols) => {
+          const sock = new FakeWebSocket(url, protocols);
+          sockets.push(sock);
+          return sock;
+        },
+      }),
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(issueTicket).toHaveBeenCalledTimes(1);
+    expect(sockets).toHaveLength(0);
+
+    // Must not retry before Retry-After (22s)
+    await act(async () => {
+      vi.advanceTimersByTime(21_000);
+      await flushMicrotasks();
+    });
+    expect(issueTicket).toHaveBeenCalledTimes(1);
+
+    // Retries once 22s elapses
+    await act(async () => {
+      vi.advanceTimersByTime(1_000);
+      await flushMicrotasks();
+    });
+    expect(issueTicket).toHaveBeenCalledTimes(2);
+    expect(sockets).toHaveLength(1);
+    unmount();
+  });
+
+  it("pauses delivery while document.hidden and flushes latest frame on visibilitychange (M6)", async () => {
+    const sockets: FakeWebSocket[] = [];
+    const onMessage = vi.fn();
+    const issueTicket = vi
+      .fn()
+      .mockResolvedValue({ ticket: "tok-vis", expires_in: 30 });
+
+    let hiddenState = true;
+    const hiddenGetter = vi
+      .spyOn(document, "hidden", "get")
+      .mockImplementation(() => hiddenState);
+
+    const { unmount } = renderHook(() =>
+      useTrafficWebSocket({
+        instance: "inst-vis",
+        enabled: true,
+        onMessage,
+        issueTicket,
+        createWebSocket: (url, protocols) => {
+          const sock = new FakeWebSocket(url, protocols);
+          sockets.push(sock);
+          return sock;
+        },
+      }),
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    act(() => {
+      sockets[0].triggerOpen();
+      sockets[0].triggerMessage({
+        type: "stats",
+        data: { ...SAMPLE_SUMMARY, totalDownload: 111 },
+      });
+      sockets[0].triggerMessage({
+        type: "stats",
+        data: { ...SAMPLE_SUMMARY, totalDownload: 999 },
+      });
+    });
+
+    // While hidden, no frame is delivered
+    expect(onMessage).not.toHaveBeenCalled();
+
+    // Becoming visible immediately flushes the latest buffered frame
+    act(() => {
+      hiddenState = false;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(onMessage).toHaveBeenCalledTimes(1);
+    expect(onMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ totalDownload: 999 }),
+    );
+
+    hiddenGetter.mockRestore();
+    unmount();
+  });
+
+  it("only resets backoff attempt after stable open duration (S8)", async () => {
+    const sockets: FakeWebSocket[] = [];
+    let n = 0;
+    const issueTicket = vi.fn().mockImplementation(async () => ({
+      ticket: `stable-${++n}`,
+      expires_in: 30,
+    }));
+
+    const { unmount } = renderHook(() =>
+      useTrafficWebSocket({
+        instance: "inst-s8",
+        enabled: true,
+        issueTicket,
+        random: () => 1,
+        createWebSocket: (url, protocols) => {
+          const sock = new FakeWebSocket(url, protocols);
+          sockets.push(sock);
+          return sock;
+        },
+      }),
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    // Open then close immediately (before 5s stability threshold)
+    act(() => {
+      sockets[0].triggerOpen();
+      sockets[0].triggerClose(1006);
+    });
+    // Attempt 0 -> 1000ms
+    await act(async () => {
+      vi.advanceTimersByTime(WS_INITIAL_BACKOFF_MS);
+      await flushMicrotasks();
+    });
+    expect(sockets).toHaveLength(2);
+
+    // Again open and immediately close -> attempt was NOT reset, so next delay must be 2000ms
+    act(() => {
+      sockets[1].triggerOpen();
+      sockets[1].triggerClose(1006);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(WS_INITIAL_BACKOFF_MS);
+      await flushMicrotasks();
+    });
+    expect(sockets).toHaveLength(2);
+    await act(async () => {
+      vi.advanceTimersByTime(WS_INITIAL_BACKOFF_MS);
+      await flushMicrotasks();
+    });
+    expect(sockets).toHaveLength(3);
+
+    // Stay open >= WS_STABLE_OPEN_RESET_MS -> resets attempt back to 0 (next delay 1000ms)
+    act(() => {
+      sockets[2].triggerOpen();
+      vi.advanceTimersByTime(WS_STABLE_OPEN_RESET_MS + 100);
+      sockets[2].triggerClose(1006);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(WS_INITIAL_BACKOFF_MS);
+      await flushMicrotasks();
+    });
+    expect(sockets).toHaveLength(4);
+    unmount();
   });
 });

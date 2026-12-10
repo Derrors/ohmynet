@@ -149,19 +149,17 @@ export function WorldTrafficMap({ data }: WorldTrafficMapProps) {
   return (
     <Card className="border-border/50">
       <CardHeader className="pb-2">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <CardTitle className="text-lg font-semibold flex items-center gap-2">
-            <Globe className="h-5 w-5 text-primary" />
-            {t("traffic.map.title")}
-          </CardTitle>
-          <span className="text-xs text-muted-foreground inline-flex items-center gap-1">
-            <Info className="h-3.5 w-3.5" />
-            {t("traffic.map.hoverHint")}
-          </span>
-        </div>
+        <CardTitle className="text-lg font-semibold flex items-center gap-2">
+          <Globe className="h-5 w-5 text-primary" />
+          {t("traffic.map.title")}
+        </CardTitle>
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="relative aspect-[2/1] w-full bg-slate-50 dark:bg-slate-900/50 rounded-lg overflow-hidden">
+          <span className="absolute bottom-2 left-2 z-10 inline-flex items-center gap-1 rounded-md bg-background/80 backdrop-blur-xs px-2 py-1 text-[11px] text-muted-foreground pointer-events-none">
+            <Info className="h-3 w-3" />
+            {t("traffic.map.hoverHint")}
+          </span>
           <ComposableMap
             projection="geoMercator"
             projectionConfig={{ scale: 150, center: [0, 40] }}
@@ -265,13 +263,17 @@ export function WorldTrafficMap({ data }: WorldTrafficMapProps) {
           {data.length > 0 && (
             <div className="flex flex-wrap items-center gap-3">
               {[...data]
-                .filter(
-                  (c) =>
-                    c.country !== "UNKNOWN" &&
-                    c.country !== "LOCAL" &&
-                    c.country !== "PRIVATE" &&
-                    c.country !== "RESERVED",
-                )
+                .filter((c) => {
+                  const code = (c.country || "").toUpperCase();
+                  return (
+                    code !== "" &&
+                    code !== "UN" &&
+                    code !== "UNKNOWN" &&
+                    code !== "LOCAL" &&
+                    code !== "PRIVATE" &&
+                    code !== "RESERVED"
+                  );
+                })
                 .sort(
                   (a, b) =>
                     b.totalDownload +

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"net/netip"
@@ -52,6 +53,30 @@ var (
 	// ErrFaviconUpstream 表示上游服务商返回失败、非图片或超限响应。
 	ErrFaviconUpstream = errors.New("favicon upstream fetch failed")
 )
+
+// FaviconRateLimitError 携带按滑动窗口计算的精确退避秒数（M6）。
+type FaviconRateLimitError struct {
+	RetryAfterSeconds int
+}
+
+func (e *FaviconRateLimitError) Error() string { return ErrFaviconRateLimited.Error() }
+func (e *FaviconRateLimitError) Unwrap() error { return ErrFaviconRateLimited }
+
+// allowedFaviconContentTypes 仅允许常见位图与 ico 图标类型，显式拒绝 SVG 等脚本化图片格式（S3）。
+var allowedFaviconContentTypes = map[string]bool{
+	"image/png":                true,
+	"image/x-icon":             true,
+	"image/vnd.microsoft.icon": true,
+	"image/jpeg":               true,
+	"image/gif":                true,
+	"image/webp":               true,
+	"image/bmp":                true,
+	"image/avif":               true,
+}
+
+func isAllowedFaviconContentType(mediaType string) bool {
+	return allowedFaviconContentTypes[strings.ToLower(strings.TrimSpace(mediaType))]
+}
 
 // FaviconConfigView 返回给已登录用户（含 viewer）的只读网站图标配置视图（零出网）。
 type FaviconConfigView struct {
@@ -156,7 +181,9 @@ func newFaviconProxy(opts FaviconProxyOptions) *faviconProxy {
 	}
 }
 
-// normalizeFaviconDomain 严格校验域名：拒绝 IP 字面量、URL/路径、单标签主机及局域网保留后缀（.local/.lan/.home.arpa/.internal/.localhost）。
+// normalizeFaviconDomain 严格校验域名：拒绝 IP 字面量、URL/路径、单标签主机、
+// 全数字尾标签（如 192.168.1、127.1）及局域网/基础设施保留后缀（.local/.lan/.arpa/.internal/.localhost/.localdomain）。
+// IDN 需由调用方先行转为 punycode（xn--...）后再请求。
 func normalizeFaviconDomain(raw string) (string, error) {
 	d := strings.ToLower(strings.TrimSpace(raw))
 	d = strings.TrimSuffix(d, ".")
@@ -172,7 +199,7 @@ func normalizeFaviconDomain(raw string) (string, error) {
 	if !strings.Contains(d, ".") {
 		return "", ErrFaviconInvalidDomain
 	}
-	for _, suffix := range []string{".local", ".lan", ".home.arpa", ".internal", ".localhost", ".localdomain"} {
+	for _, suffix := range []string{".local", ".lan", ".arpa", ".internal", ".localhost", ".localdomain"} {
 		if strings.HasSuffix(d, suffix) {
 			return "", ErrFaviconInvalidDomain
 		}
@@ -193,7 +220,42 @@ func normalizeFaviconDomain(raw string) (string, error) {
 			}
 		}
 	}
+	// 拒绝最后一段全为数字的主机名（避免 192.168.1、127.1 等简写/不完整内网地址泄露给第三方，S2）。
+	lastLabel := labels[len(labels)-1]
+	allDigits := true
+	for i := 0; i < len(lastLabel); i++ {
+		if lastLabel[i] < '0' || lastLabel[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return "", ErrFaviconInvalidDomain
+	}
 	return d, nil
+}
+
+// ClearCache 清空磁盘缓存目录与内存失败冷却表（关闭 favicon 代理时调用，S1）。
+func (p *faviconProxy) ClearCache() {
+	p.mu.Lock()
+	clear(p.failed)
+	p.mu.Unlock()
+
+	if p.cacheDir == "" {
+		return
+	}
+	p.diskMu.Lock()
+	defer p.diskMu.Unlock()
+	entries, err := os.ReadDir(p.cacheDir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		_ = os.Remove(filepath.Join(p.cacheDir, ent.Name()))
+	}
 }
 
 func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*FaviconResult, error) {
@@ -236,10 +298,10 @@ func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*
 		}
 	}
 
-	// 3. 校验每分钟上游请求速率上限
-	if !p.allowUpstreamRateLocked() {
+	// 3. 校验每分钟上游请求速率上限（顺带清理过期失败冷却项，S4）
+	if retryAfterSec, allowed := p.allowUpstreamRateLocked(); !allowed {
 		p.mu.Unlock()
-		return nil, ErrFaviconRateLimited
+		return nil, &FaviconRateLimitError{RetryAfterSeconds: retryAfterSec}
 	}
 
 	call := &faviconInflight{done: make(chan struct{})}
@@ -265,8 +327,14 @@ func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*
 	return res, fetchErr
 }
 
-func (p *faviconProxy) allowUpstreamRateLocked() bool {
+func (p *faviconProxy) allowUpstreamRateLocked() (retryAfterSec int, allowed bool) {
 	now := p.now()
+	// 顺带清理过期的失败冷却表，避免长期运行堆积旧域名条目（S4）。
+	for k, until := range p.failed {
+		if !now.Before(until) {
+			delete(p.failed, k)
+		}
+	}
 	cutoff := now.Add(-time.Minute)
 	kept := p.rateHits[:0]
 	for _, ts := range p.rateHits {
@@ -276,10 +344,19 @@ func (p *faviconProxy) allowUpstreamRateLocked() bool {
 	}
 	p.rateHits = kept
 	if len(p.rateHits) >= p.maxReqPerMin {
-		return false
+		retrySec := 60
+		if len(p.rateHits) > 0 {
+			rem := p.rateHits[0].Add(time.Minute).Sub(now)
+			if sec := int(math.Ceil(rem.Seconds())); sec > 0 && sec <= 60 {
+				retrySec = sec
+			} else if sec <= 0 {
+				retrySec = 1
+			}
+		}
+		return retrySec, false
 	}
 	p.rateHits = append(p.rateHits, now)
-	return true
+	return 0, true
 }
 
 func (p *faviconProxy) upstreamURL(provider, domain string) string {
@@ -297,7 +374,7 @@ func (p *faviconProxy) fetchFromUpstream(ctx context.Context, provider, domain s
 	if err != nil {
 		return nil, fmt.Errorf("%w: build request: %v", ErrFaviconUpstream, err)
 	}
-	req.Header.Set("Accept", "image/*")
+	req.Header.Set("Accept", "image/png,image/x-icon,image/vnd.microsoft.icon,image/webp,image/jpeg,image/gif,image/avif,*/*;q=0.1")
 
 	// 严格经由 netx 客户端出网且禁用重定向（M2b §3.2）
 	client := p.netMgr.NewHTTPClient(netx.HTTPClientOptions{
@@ -315,7 +392,7 @@ func (p *faviconProxy) fetchFromUpstream(ctx context.Context, provider, domain s
 	}
 
 	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || !strings.HasPrefix(strings.ToLower(mediaType), "image/") {
+	if err != nil || !isAllowedFaviconContentType(mediaType) {
 		return nil, fmt.Errorf("%w: unsupported content-type %q", ErrFaviconUpstream, resp.Header.Get("Content-Type"))
 	}
 
@@ -329,9 +406,14 @@ func (p *faviconProxy) fetchFromUpstream(ctx context.Context, provider, domain s
 	if len(body) > faviconMaxBodyBytes {
 		return nil, fmt.Errorf("%w: favicon exceeds %d bytes limit", ErrFaviconUpstream, faviconMaxBodyBytes)
 	}
-	// 防止恶意/错误上游以 image/* 头返回 HTML 文档
-	if sniffed := strings.ToLower(http.DetectContentType(body)); strings.HasPrefix(sniffed, "text/html") {
-		return nil, fmt.Errorf("%w: response body sniffed as HTML", ErrFaviconUpstream)
+	// 防止恶意/错误上游以位图头返回 HTML 或 XML/SVG 文档（S3）
+	sniffed := strings.ToLower(http.DetectContentType(body))
+	if strings.HasPrefix(sniffed, "text/html") || strings.HasPrefix(sniffed, "text/xml") || strings.HasPrefix(sniffed, "application/xml") {
+		return nil, fmt.Errorf("%w: response body sniffed as %s", ErrFaviconUpstream, sniffed)
+	}
+	trimmedHead := strings.ToLower(strings.TrimSpace(string(body[:min(len(body), 512)])))
+	if strings.Contains(trimmedHead, "<svg") {
+		return nil, fmt.Errorf("%w: response body contains SVG markup", ErrFaviconUpstream)
 	}
 
 	return &FaviconResult{
@@ -371,7 +453,7 @@ func (p *faviconProxy) readDiskCache(provider, domain string) (*FaviconResult, b
 		_ = os.Remove(metaPath)
 		return nil, false
 	}
-	if !strings.HasPrefix(strings.ToLower(meta.ContentType), "image/") {
+	if !isAllowedFaviconContentType(meta.ContentType) {
 		return nil, false
 	}
 	data, err := os.ReadFile(binPath)

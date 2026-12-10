@@ -214,13 +214,13 @@ export function MihomoSettingsPage() {
         toast.success(
           t("settings.mihomo.testOk", {
             latency: res.latency_ms,
-            version: res.version?.version || "unknown",
+            version: res.version?.version || t("settings.mihomo.unknownVersion"),
           }),
         );
       } else {
         toast.error(
           t("settings.mihomo.testFail", {
-            error: res.error || "unknown error",
+            error: res.error || t("settings.mihomo.unknownError"),
           }),
         );
       }
@@ -486,10 +486,13 @@ export function MihomoSettingsPage() {
                       {testRes.ok
                         ? t("settings.mihomo.testOk", {
                             latency: testRes.latency_ms,
-                            version: testRes.version?.version || "unknown",
+                            version:
+                              testRes.version?.version ||
+                              t("settings.mihomo.unknownVersion"),
                           })
                         : t("settings.mihomo.testFail", {
-                            error: testRes.error || "unknown error",
+                            error:
+                              testRes.error || t("settings.mihomo.unknownError"),
                           })}
                     </div>
                   )}

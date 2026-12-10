@@ -1,9 +1,9 @@
 /*
- * Adapted from foru17/neko-master@a45e01de4f78 (MIT)
+ * Ported from foru17/neko-master@a45e01de4f78 (MIT)
  * Source: apps/web/components/common/favicon.tsx
  * Adapted (M2b §3.2): default off shows initial-letter gradient avatar and makes
  * ZERO third-party or /api/traffic/favicon requests; when enabled by admin,
- * fetches via authenticated backend proxy -> data: URI with in-memory cache & dedupe.
+ * fetches via authenticated backend proxy -> data: URI with bounded LRU cache & dedupe.
  */
 
 import { useState } from "react";
@@ -75,9 +75,10 @@ export function DomainInitial({ domain, size = "md", className }: FaviconProps) 
 export function Favicon({ domain, size = "md", className }: FaviconProps) {
   const cleanedDomain = cleanFaviconDomain(domain);
   const { dataUrl, enabled } = useDomainFavicon(cleanedDomain);
-  const [imgError, setImgError] = useState(false);
+  const [failedKey, setFailedKey] = useState<string | null>(null);
+  const currentKey = `${cleanedDomain}:${dataUrl ?? ""}`;
 
-  if (!enabled || !dataUrl || imgError || !cleanedDomain) {
+  if (!enabled || !dataUrl || failedKey === currentKey || !cleanedDomain) {
     return (
       <DomainInitial domain={cleanedDomain} size={size} className={className} />
     );
@@ -92,11 +93,11 @@ export function Favicon({ domain, size = "md", className }: FaviconProps) {
       )}
     >
       <img
-        key={dataUrl}
+        key={currentKey}
         src={dataUrl}
         alt={cleanedDomain}
         className="w-full h-full object-cover p-0.5"
-        onError={() => setImgError(true)}
+        onError={() => setFailedKey(currentKey)}
       />
     </div>
   );
