@@ -170,23 +170,28 @@ type WSServer struct {
 	ticketsByUser map[string][]string // 每用户待用票据 FIFO，限制单用户最多 maxPendingWSTicketsPerUser 张
 	ticketRate    map[string][]time.Time
 
-	mu         sync.Mutex
-	closed     bool
-	nextID     uint64
-	clients    map[uint64]*wsClient
-	lastPushAt map[string]time.Time
-	unsubClear func()
-	clientWG   sync.WaitGroup
+	mu              sync.Mutex
+	closed          bool
+	nextID          uint64
+	clients         map[uint64]*wsClient
+	revokeGen       map[string]uint64 // R1：每用户无条件吊销代数（如删号），防止握手与吊销竞态
+	latestTokenKey  map[string]string // R1：每用户最新已观测到的 tokenKey（登出/改密钩子写入）
+	afterAcceptHook func(userID string)
+	lastPushAt      map[string]time.Time
+	unsubClear      func()
+	clientWG        sync.WaitGroup
 }
 
 func newWSServer(svc *Service) *WSServer {
 	s := &WSServer{
-		svc:           svc,
-		tickets:       make(map[string]wsTicket),
-		ticketsByUser: make(map[string][]string),
-		ticketRate:    make(map[string][]time.Time),
-		clients:       make(map[uint64]*wsClient),
-		lastPushAt:    make(map[string]time.Time),
+		svc:            svc,
+		tickets:        make(map[string]wsTicket),
+		ticketsByUser:  make(map[string][]string),
+		ticketRate:     make(map[string][]time.Time),
+		clients:        make(map[uint64]*wsClient),
+		revokeGen:      make(map[string]uint64),
+		latestTokenKey: make(map[string]string),
+		lastPushAt:     make(map[string]time.Time),
 	}
 	if svc != nil && svc.realtime != nil {
 		s.unsubClear = svc.realtime.OnCleared(func(instanceID string) {
@@ -194,6 +199,14 @@ func newWSServer(svc *Service) *WSServer {
 		})
 	}
 	return s
+}
+
+// SetAfterAcceptHook 仅供测试在 websocket.Accept 完成、连接尚未登记进 clients 前注入同步点，
+// 用于确定性验证握手与并发登出/删号竞态（R1）。
+func (s *WSServer) SetAfterAcceptHook(fn func(userID string)) {
+	s.mu.Lock()
+	s.afterAcceptHook = fn
+	s.mu.Unlock()
 }
 
 // IssueTicket 为已登录用户签发 30 秒有效、绑定当前 tokenKey 的一次性 WebSocket 握手票据（B3、S1）。
@@ -401,13 +414,20 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 4. 检查服务关闭状态与单用户并发连接上限（S2）。
+	// 4. 检查服务关闭状态、并发吊销状态与单用户并发连接上限（R1、S2），并记录握手起始吊销代数。
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
 		return
 	}
+	if latest, ok := s.latestTokenKey[tk.userID]; ok && currentTokenKey != "" && latest != currentTokenKey {
+		s.mu.Unlock()
+		http.Error(w, "WebSocket ticket revoked after session change", http.StatusUnauthorized)
+		return
+	}
+	startGen := s.revokeGen[tk.userID]
+	afterAccept := s.afterAcceptHook
 	userConns := 0
 	for _, cl := range s.clients {
 		if cl.userID == tk.userID {
@@ -431,6 +451,10 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(wsReadLimitBytes)
 
+	if afterAccept != nil {
+		afterAccept(tk.userID)
+	}
+
 	connCtx, cancel := context.WithCancel(context.Background())
 	client := &wsClient{
 		userID:   tk.userID,
@@ -449,6 +473,19 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		cancel()
 		_ = conn.CloseNow()
+		return
+	}
+	// R1：若握手 I/O 期间发生用户删号（revokeGen 递增）或登出/改密（latestTokenKey 变化），立即以 4003 拒绝。
+	if s.revokeGen[tk.userID] != startGen {
+		s.mu.Unlock()
+		cancel()
+		_ = conn.Close(websocket.StatusCode(4003), "Session revoked")
+		return
+	}
+	if latest, ok := s.latestTokenKey[tk.userID]; ok && currentTokenKey != "" && latest != currentTokenKey {
+		s.mu.Unlock()
+		cancel()
+		_ = conn.Close(websocket.StatusCode(4003), "Session revoked")
 		return
 	}
 	// 再次在锁下核对并发连接数上限，防止并发握手同时放行超限。
@@ -478,6 +515,16 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = conn.CloseNow()
 		s.clientWG.Done()
 	}()
+
+	// R1：登记进 clients 之后、启动写协程与首帧推送之前，再复核一次用户记录与 tokenKey，
+	// 彻底封死「DB 已轮换 tokenKey 但钩子尚未执行」的窗口。
+	if s.svc.app != nil {
+		rec, err := s.svc.app.FindRecordById("users", tk.userID)
+		if err != nil || (currentTokenKey != "" && rec.TokenKey() != currentTokenKey) {
+			_ = conn.Close(websocket.StatusCode(4003), "Session revoked")
+			return
+		}
+	}
 
 	// 启动独立写协程（配合 1-slot 最新覆盖缓冲避免阻塞广播）。
 	writeDone := make(chan struct{})
@@ -916,6 +963,8 @@ func (s *WSServer) RevokeUser(userID string) int {
 	s.ticketMu.Unlock()
 
 	s.mu.Lock()
+	s.revokeGen[userID]++
+	delete(s.latestTokenKey, userID)
 	var victim []*wsClient
 	for _, c := range s.clients {
 		if c.userID == userID {
@@ -933,7 +982,7 @@ func (s *WSServer) RevokeUser(userID string) int {
 	return len(victim)
 }
 
-// RevokeUserIfTokenKeyChanged 在用户 tokenKey 变更（登出、改密）时断开所有绑定旧 tokenKey 的活跃连接并作废旧票据（B3）。
+// RevokeUserIfTokenKeyChanged 在用户 tokenKey 变更（登出、改密）时断开所有绑定旧 tokenKey 的活跃连接并作废旧票据（B3、R1）。
 func (s *WSServer) RevokeUserIfTokenKeyChanged(userID, currentTokenKey string) int {
 	s.ticketMu.Lock()
 	for k, v := range s.tickets {
@@ -957,6 +1006,12 @@ func (s *WSServer) RevokeUserIfTokenKeyChanged(userID, currentTokenKey string) i
 	s.ticketMu.Unlock()
 
 	s.mu.Lock()
+	if currentTokenKey == "" {
+		s.revokeGen[userID]++
+		delete(s.latestTokenKey, userID)
+	} else {
+		s.latestTokenKey[userID] = currentTokenKey
+	}
 	var victim []*wsClient
 	for _, c := range s.clients {
 		if c.userID == userID && (currentTokenKey == "" || c.tokenKey != currentTokenKey) {

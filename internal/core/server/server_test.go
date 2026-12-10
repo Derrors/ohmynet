@@ -24,7 +24,7 @@ import (
 	"github.com/coder/websocket"
 )
 
-func setupServerTestMux(t *testing.T) (core.App, http.Handler) {
+func setupServerTestEnv(t *testing.T) (core.App, *server.Services, http.Handler) {
 	t.Helper()
 	rootDir := t.TempDir()
 	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
@@ -65,6 +65,12 @@ func setupServerTestMux(t *testing.T) (core.App, http.Handler) {
 	if err != nil {
 		t.Fatalf("build mux: %v", err)
 	}
+	return app, svcs, mux
+}
+
+func setupServerTestMux(t *testing.T) (core.App, http.Handler) {
+	t.Helper()
+	app, _, mux := setupServerTestEnv(t)
 	return app, mux
 }
 
@@ -585,4 +591,216 @@ func TestTrafficWSRevokedOnRealLogoutAndUserDeleteAndTicketRedactedInLogs(t *tes
 		Row(&leaked); err == nil && leaked > 0 {
 		t.Fatalf("found %d PocketBase request log entries containing plaintext WS ticket!", leaked)
 	}
+}
+
+// TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003 验证 R1：
+// 握手卡在 websocket.Accept 完成、连接尚未登记进 clients 期间发生并发登出、删号或 DB tokenKey 轮换时，
+// 连接必须在首帧推送之前收到 Close Code 4003；而并发修改非鉴权字段（name）则不受影响。
+func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
+	ctx := context.Background()
+	app, svcs, mux := setupServerTestEnv(t)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createUser := func(email string) (*core.Record, string) {
+		rec := core.NewRecord(usersCol)
+		rec.SetEmail(email)
+		rec.SetPassword("StrongPass123!")
+		rec.Set("name", "RaceTester")
+		rec.Set("role", "viewer")
+		if err := app.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+		tok, err := rec.NewAuthToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec, tok
+	}
+
+	issueTicket := func(jwt string) string {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/traffic/ws-ticket", nil)
+		req.Header.Set("Authorization", "Bearer "+jwt)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/traffic/ws-ticket status=%d", resp.StatusCode)
+		}
+		var out struct {
+			Ticket string `json:"ticket"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Ticket
+	}
+
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/traffic/ws"
+	dialWS := func(ticket string) *websocket.Conn {
+		conn, _, err := websocket.Dial(ctx, wsBase+"?ticket="+ticket, &websocket.DialOptions{
+			HTTPClient: srv.Client(),
+			HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+		})
+		if err != nil {
+			t.Fatalf("dial WS failed: %v", err)
+		}
+		return conn
+	}
+
+	// 场景 1：握手卡在 Accept 之后、登记之前 -> 并发 POST /api/auth/logout -> 放行后立刻收到 4003（无数据帧）。
+	t.Run("logout_during_accept_returns_4003", func(t *testing.T) {
+		_, tok := createUser("race-logout@example.com")
+		ticket := issueTicket(tok)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+			close(entered)
+			<-release
+		})
+		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+
+		conn := dialWS(ticket)
+		defer conn.CloseNow()
+
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for server to reach afterAcceptHook")
+		}
+
+		// 在连接尚未登记进 clients 时执行真正登出
+		logoutReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/auth/logout", nil)
+		logoutReq.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := srv.Client().Do(logoutReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("logout failed: status=%d", resp.StatusCode)
+		}
+
+		close(release)
+
+		rCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, msg, readErr := conn.Read(rCtx)
+		if readErr == nil {
+			t.Fatalf("expected 4003 close before any frame, unexpectedly received message: %s", string(msg))
+		}
+		if code := websocket.CloseStatus(readErr); code != websocket.StatusCode(4003) {
+			t.Fatalf("expected close code 4003 after concurrent logout during accept, got code=%d err=%v", code, readErr)
+		}
+	})
+
+	// 场景 2：握手卡在 Accept 之后 -> 并发删号 -> 放行后收到 4003。
+	t.Run("delete_during_accept_returns_4003", func(t *testing.T) {
+		userRec, tok := createUser("race-delete@example.com")
+		ticket := issueTicket(tok)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+			close(entered)
+			<-release
+		})
+		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+
+		conn := dialWS(ticket)
+		defer conn.CloseNow()
+		<-entered
+
+		if err := app.Delete(userRec); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+
+		rCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, msg, readErr := conn.Read(rCtx)
+		if readErr == nil {
+			t.Fatalf("expected 4003 close before any frame, unexpectedly received message: %s", string(msg))
+		}
+		if code := websocket.CloseStatus(readErr); code != websocket.StatusCode(4003) {
+			t.Fatalf("expected close code 4003 after concurrent delete during accept, got code=%d err=%v", code, readErr)
+		}
+	})
+
+	// 场景 3：握手卡在 Accept 之后 -> 模拟 DB 已轮换 tokenKey 但钩子尚未执行 -> 登记后复核必须以 4003 拦截。
+	t.Run("db_tokenkey_rotated_before_hook_caught_by_post_register_check", func(t *testing.T) {
+		userRec, tok := createUser("race-dbonly@example.com")
+		ticket := issueTicket(tok)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+			close(entered)
+			<-release
+		})
+		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+
+		conn := dialWS(ticket)
+		defer conn.CloseNow()
+		<-entered
+
+		// 绕过 PocketBase Update Hook 直接在数据库修改 tokenKey，模拟「DB 已提交但钩子尚未入锁」的最坏交错。
+		if _, err := app.DB().NewQuery(`UPDATE users SET tokenKey = {:tk} WHERE id = {:id}`).
+			Bind(map[string]any{"tk": "rotated-without-hook-yet-0123456789", "id": userRec.Id}).
+			Execute(); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+
+		rCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, msg, readErr := conn.Read(rCtx)
+		if readErr == nil {
+			t.Fatalf("expected 4003 close from post-register DB tokenKey check, received message: %s", string(msg))
+		}
+		if code := websocket.CloseStatus(readErr); code != websocket.StatusCode(4003) {
+			t.Fatalf("expected close code 4003, got code=%d err=%v", code, readErr)
+		}
+	})
+
+	// 场景 4：握手卡在 Accept 之后 -> 仅修改非鉴权字段 name（tokenKey 不变）-> 连接不得被误杀，ping 正常返回 pong。
+	t.Run("non_auth_update_during_accept_stays_open", func(t *testing.T) {
+		userRec, tok := createUser("race-name@example.com")
+		ticket := issueTicket(tok)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+			close(entered)
+			<-release
+		})
+		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+
+		conn := dialWS(ticket)
+		defer conn.CloseNow()
+		<-entered
+
+		userRec.Set("name", "UpdatedDisplayName")
+		if err := app.Save(userRec); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"ping"}`)); err != nil {
+			t.Fatalf("write ping failed: %v", err)
+		}
+		rCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, msg, err := conn.Read(rCtx)
+		if err != nil || !strings.Contains(string(msg), `"pong"`) {
+			t.Fatalf("expected pong on live WS after non-auth update, got %q err=%v", string(msg), err)
+		}
+	})
 }
