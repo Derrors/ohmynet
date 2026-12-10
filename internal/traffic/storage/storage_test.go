@@ -93,3 +93,17 @@ func TestTrafficDBWALSchemaVersionAndGeoCache(t *testing.T) {
 		t.Fatalf("expected persisted cache after reopen, got %+v", got2)
 	}
 }
+
+func TestOpenHandlesQuestionMarkInPath(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "traffic?v1.db")
+	db, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open traffic.db with '?' in path: %v", err)
+	}
+	defer db.Close()
+
+	ver, err := db.SchemaVersion()
+	if err != nil || ver != storage.CurrentSchemaVersion {
+		t.Fatalf("expected schema version %d on path with '?', got %d err=%v", storage.CurrentSchemaVersion, ver, err)
+	}
+}

@@ -4,6 +4,7 @@ package retention_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -143,6 +144,47 @@ func TestTieredRetentionPortedFromNekoMaster(t *testing.T) {
 		}
 		if c := countTable(t, db, "minute_dim_stats"); c != 0 {
 			t.Fatalf("expected old minute row cleaned after enabling autoCleanup, got %d", c)
+		}
+	})
+
+	t.Run("batched deletion deletes all expired rows across multiple batches without touching fresh rows", func(t *testing.T) {
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		for i := 0; i < 25; i++ {
+			m := fmt.Sprintf("2026-06-01T00:%02d:00", i)
+			if _, err := db.WriteDB().Exec(`
+				INSERT INTO minute_dim_stats (instance_id, minute, domain, ip, source_ip, chain, rule, upload, download, connections)
+				VALUES (?, ?, ?, '203.0.113.1', '', 'ProxyA', 'RuleA', 1, 1, 1)
+			`, instID, m, fmt.Sprintf("old-%d.example.com", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := 0; i < 3; i++ {
+			m := fmt.Sprintf("2026-06-19T00:%02d:00", i)
+			if _, err := db.WriteDB().Exec(`
+				INSERT INTO minute_dim_stats (instance_id, minute, domain, ip, source_ip, chain, rule, upload, download, connections)
+				VALUES (?, ?, ?, '203.0.113.2', '', 'ProxyA', 'RuleA', 1, 1, 1)
+			`, instID, m, fmt.Sprintf("new-%d.example.com", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		now := time.Date(2026, 6, 20, 0, 0, 0, 0, time.UTC)
+		svc := retention.New(db, retention.Config{MinuteDays: 7, HourlyDays: 30, AutoCleanup: true}, nil, func() time.Time { return now }, nil)
+		svc.SetBatchSize(6) // 25 行需要 5 个独立事务批次完成删除
+		res, err := svc.RunCleanup(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.MinuteDimDeleted != 25 {
+			t.Fatalf("expected 25 expired rows deleted across batches, got %d", res.MinuteDimDeleted)
+		}
+		if c := countTable(t, db, "minute_dim_stats"); c != 3 {
+			t.Fatalf("expected 3 fresh rows preserved, got %d", c)
 		}
 	})
 }

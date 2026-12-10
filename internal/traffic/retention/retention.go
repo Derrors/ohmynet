@@ -24,8 +24,10 @@ const (
 	DefaultHourlyRetentionDays = 30
 	// DefaultCleanupInterval 默认自动清理检查周期（6 小时）。
 	DefaultCleanupInterval = 6 * time.Hour
-	// vacuumThresholdRows 单轮清理删除超过该行数时触发 VACUUM。
-	vacuumThresholdRows = 10000
+	// defaultDeleteBatchSize 每批按 rowid 删除的最大行数，批间释放写锁以免阻塞并发流量刷盘（S6）。
+	defaultDeleteBatchSize = 5000
+	// checkpointThresholdRows 单轮清理删除超过该行数时执行非阻塞被动 WAL checkpoint 与 PRAGMA optimize。
+	checkpointThresholdRows = 10000
 )
 
 // Config 定义分层数据保留策略。
@@ -57,10 +59,11 @@ type CleanupResult struct {
 
 // Service 负责定时与按需清理过期的分钟级和小时级统计行。
 type Service struct {
-	db       *storage.DB
-	logger   *slog.Logger
-	now      func() time.Time
-	interval time.Duration
+	db        *storage.DB
+	logger    *slog.Logger
+	now       func() time.Time
+	interval  time.Duration
+	batchSize int
 
 	cfgMu        sync.RWMutex
 	cfg          Config
@@ -90,8 +93,16 @@ func New(db *storage.DB, cfg Config, logger *slog.Logger, nowFn func() time.Time
 		logger:       logger,
 		now:          nowFn,
 		interval:     DefaultCleanupInterval,
+		batchSize:    defaultDeleteBatchSize,
 		cfg:          cfg,
 		onMinuteDays: onMinuteDays,
+	}
+}
+
+// SetBatchSize 设置单批删除行数（主要用于单元测试验证多批次分批删除）。
+func (s *Service) SetBatchSize(n int) {
+	if n > 0 {
+		s.batchSize = n
 	}
 }
 
@@ -199,15 +210,47 @@ func (s *Service) RunCleanupForce(ctx context.Context, minuteDays, hourlyDays in
 		return res, err
 	}
 
-	totalDeleted := res.MinuteStatsDeleted + res.HourlyStatsDeleted
-	if totalDeleted > vacuumThresholdRows {
-		if err := s.db.Vacuum(ctx); err != nil {
-			s.logger.Warn("traffic.db vacuum after cleanup failed", "error", err)
-		} else {
-			res.Vacuumed = true
+	totalDeleted := res.MinuteStatsDeleted + res.MinuteDimDeleted + res.MinuteCountryDeleted +
+		res.HourlyStatsDeleted + res.HourlyDimDeleted + res.HourlyCountryDeleted
+	if totalDeleted > checkpointThresholdRows {
+		// 不在写锁下执行全库 VACUUM（会导致长时间阻塞流量刷盘），改为非阻塞被动 WAL checkpoint + PRAGMA optimize。
+		if err := s.db.CheckpointPassive(ctx); err != nil {
+			s.logger.Warn("traffic.db passive checkpoint after cleanup failed", "error", err)
 		}
 	}
 	return res, nil
+}
+
+// deleteTableInBatches 按 rowid 分批删除过期记录，批间释放写锁以让并发流量刷盘及时完成（S6）。
+func (s *Service) deleteTableInBatches(ctx context.Context, table, timeCol, cutoff string) (int64, error) {
+	batchSize := s.batchSize
+	if batchSize <= 0 {
+		batchSize = defaultDeleteBatchSize
+	}
+	q := fmt.Sprintf(`DELETE FROM %s WHERE rowid IN (SELECT rowid FROM %s WHERE %s < ? LIMIT ?)`, table, table, timeCol)
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		var deleted int64
+		err := s.db.WithWriteTx(ctx, func(tx *sql.Tx) error {
+			res, err := tx.ExecContext(ctx, q, cutoff, batchSize)
+			if err != nil {
+				return fmt.Errorf("delete old %s: %w", table, err)
+			}
+			deleted, _ = res.RowsAffected()
+			return nil
+		})
+		if err != nil {
+			return total, err
+		}
+		total += deleted
+		if deleted < int64(batchSize) {
+			break
+		}
+	}
+	return total, nil
 }
 
 // DeleteOldMinuteStats 仅清理分钟级事实表（minute_stats / minute_dim_stats / minute_country_stats），
@@ -217,26 +260,24 @@ func (s *Service) DeleteOldMinuteStats(ctx context.Context, cutoffISO string, ou
 	if len(cutoffISO) >= 16 {
 		minuteCutoff = cutoffISO[:16] + ":00"
 	}
-	return s.db.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		r1, err := tx.ExecContext(ctx, `DELETE FROM minute_dim_stats WHERE minute < ?`, minuteCutoff)
-		if err != nil {
-			return fmt.Errorf("delete old minute_dim_stats: %w", err)
-		}
-		r2, err := tx.ExecContext(ctx, `DELETE FROM minute_country_stats WHERE minute < ?`, minuteCutoff)
-		if err != nil {
-			return fmt.Errorf("delete old minute_country_stats: %w", err)
-		}
-		r3, err := tx.ExecContext(ctx, `DELETE FROM minute_stats WHERE minute < ?`, minuteCutoff)
-		if err != nil {
-			return fmt.Errorf("delete old minute_stats: %w", err)
-		}
-		if out != nil {
-			out.MinuteDimDeleted, _ = r1.RowsAffected()
-			out.MinuteCountryDeleted, _ = r2.RowsAffected()
-			out.MinuteStatsDeleted, _ = r3.RowsAffected()
-		}
-		return nil
-	})
+	d1, err := s.deleteTableInBatches(ctx, "minute_dim_stats", "minute", minuteCutoff)
+	if err != nil {
+		return err
+	}
+	d2, err := s.deleteTableInBatches(ctx, "minute_country_stats", "minute", minuteCutoff)
+	if err != nil {
+		return err
+	}
+	d3, err := s.deleteTableInBatches(ctx, "minute_stats", "minute", minuteCutoff)
+	if err != nil {
+		return err
+	}
+	if out != nil {
+		out.MinuteDimDeleted = d1
+		out.MinuteCountryDeleted = d2
+		out.MinuteStatsDeleted = d3
+	}
+	return nil
 }
 
 // DeleteOldHourlyStats 清理小时级事实表（hourly_stats / hourly_dim_stats / hourly_country_stats）。
@@ -245,24 +286,22 @@ func (s *Service) DeleteOldHourlyStats(ctx context.Context, cutoffHour string, o
 	if len(cutoffHour) >= 13 {
 		hourCutoff = cutoffHour[:13] + ":00:00"
 	}
-	return s.db.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		r1, err := tx.ExecContext(ctx, `DELETE FROM hourly_dim_stats WHERE hour < ?`, hourCutoff)
-		if err != nil {
-			return fmt.Errorf("delete old hourly_dim_stats: %w", err)
-		}
-		r2, err := tx.ExecContext(ctx, `DELETE FROM hourly_country_stats WHERE hour < ?`, hourCutoff)
-		if err != nil {
-			return fmt.Errorf("delete old hourly_country_stats: %w", err)
-		}
-		r3, err := tx.ExecContext(ctx, `DELETE FROM hourly_stats WHERE hour < ?`, hourCutoff)
-		if err != nil {
-			return fmt.Errorf("delete old hourly_stats: %w", err)
-		}
-		if out != nil {
-			out.HourlyDimDeleted, _ = r1.RowsAffected()
-			out.HourlyCountryDeleted, _ = r2.RowsAffected()
-			out.HourlyStatsDeleted, _ = r3.RowsAffected()
-		}
-		return nil
-	})
+	d1, err := s.deleteTableInBatches(ctx, "hourly_dim_stats", "hour", hourCutoff)
+	if err != nil {
+		return err
+	}
+	d2, err := s.deleteTableInBatches(ctx, "hourly_country_stats", "hour", hourCutoff)
+	if err != nil {
+		return err
+	}
+	d3, err := s.deleteTableInBatches(ctx, "hourly_stats", "hour", hourCutoff)
+	if err != nil {
+		return err
+	}
+	if out != nil {
+		out.HourlyDimDeleted = d1
+		out.HourlyCountryDeleted = d2
+		out.HourlyStatsDeleted = d3
+	}
+	return nil
 }

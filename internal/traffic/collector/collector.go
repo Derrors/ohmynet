@@ -56,6 +56,7 @@ type Options struct {
 	Writer                 buffer.TrafficWriter
 	Realtime               *realtime.Store
 	GeoLookup              GeoLookup
+	CommitLock             func() (unlock func()) // M1：刷盘提交与实时清空期间持有的实例写锁
 	OnTrafficUpdate        func(instanceID string)
 	Logger                 *slog.Logger
 	Clock                  func() time.Time
@@ -79,6 +80,7 @@ type Status struct {
 	CounterResets        int64     `json:"counter_resets"`
 	BaselinedConnections int64     `json:"baselined_connections"`
 	StaleCleaned         int64     `json:"stale_cleaned"`
+	CapacityEvictions    int64     `json:"capacity_evictions"`
 	LastSnapshotAt       time.Time `json:"last_snapshot_at,omitempty"`
 	LastFlushAt          time.Time `json:"last_flush_at,omitempty"`
 	LastFlushError       string    `json:"last_flush_error,omitempty"`
@@ -113,6 +115,7 @@ type Collector struct {
 	writer                 buffer.TrafficWriter
 	realtime               *realtime.Store
 	geoLookup              GeoLookup
+	commitLock             func() (unlock func())
 	onTrafficUpdate        func(instanceID string)
 	logger                 *slog.Logger
 	clock                  func() time.Time
@@ -128,17 +131,22 @@ type Collector struct {
 
 	connMu            sync.Mutex
 	activeConnections map[string]*trackedConnection
-	startedAtMS       int64
-	lastSnapshotAtMS  int64
-	lastBroadcastMS   int64
+	// evictedIDs 记录因触及 maxActiveConnections 上限而被驱逐的连接 ID（有界 FIFO），
+	// 若这些仍存活的连接再次出现在快照中则按基线处理，避免将其历史累计值重复计入流量（M8）。
+	evictedIDs       map[string]struct{}
+	evictedOrder     []string
+	startedAtMS      int64
+	lastSnapshotAtMS int64
+	lastBroadcastMS  int64
 
-	flushMu       sync.Mutex
-	lastPruneMS   int64
-	lastFlushAt   atomic.Int64 // UnixMilli
-	lastFlushErr  atomic.Value // string
-	counterResets atomic.Int64
-	baselined     atomic.Int64
-	staleCleaned  atomic.Int64
+	flushMu           sync.Mutex
+	lastPruneMS       int64
+	lastFlushAt       atomic.Int64 // UnixMilli
+	lastFlushErr      atomic.Value // string
+	counterResets     atomic.Int64
+	baselined         atomic.Int64
+	staleCleaned      atomic.Int64
+	capacityEvictions atomic.Int64
 
 	runMu        sync.Mutex
 	running      bool
@@ -199,6 +207,7 @@ func New(opts Options) *Collector {
 		writer:                 opts.Writer,
 		realtime:               opts.Realtime,
 		geoLookup:              opts.GeoLookup,
+		commitLock:             opts.CommitLock,
 		onTrafficUpdate:        opts.OnTrafficUpdate,
 		logger:                 logger,
 		clock:                  clock,
@@ -211,6 +220,7 @@ func New(opts Options) *Collector {
 		maxActiveConnections:   maxConns,
 		batchBuffer:            buffer.New(),
 		activeConnections:      make(map[string]*trackedConnection),
+		evictedIDs:             make(map[string]struct{}),
 		startedAtMS:            nowMS,
 		lastSnapshotAtMS:       nowMS,
 		flushTrigger:           make(chan struct{}, 1),
@@ -405,8 +415,10 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 		existing, ok := c.activeConnections[conn.ID]
 		if !ok {
 			preexisting := IsPreexistingConnection(conn.Start, c.startedAtMS)
-			hasInitialTraffic := !preexisting && (conn.Upload > 0 || conn.Download > 0)
-			if preexisting {
+			wasEvicted := c.consumeCapacityEvictedLocked(conn.ID)
+			rebaselined := preexisting || wasEvicted
+			hasInitialTraffic := !rebaselined && (conn.Upload > 0 || conn.Download > 0)
+			if rebaselined {
 				baselinedCount++
 			}
 
@@ -422,8 +434,9 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 				lastDownload:  conn.Download,
 				totalUpload:   conn.Upload,
 				totalDownload: conn.Download,
-				// 启动前已产生流量的连接由旧进程计过连接数；启动前完全空闲(0/0)的连接在首次产生流量时再计 1 次连接。
-				counted:    hasInitialTraffic || (preexisting && (conn.Upload > 0 || conn.Download > 0)),
+				// 启动前已产生流量的连接由旧进程计过连接数；容量驱逐后再次出现的连接同样只建立基线避免重复记账；
+				// 启动前完全空闲(0/0)的连接在首次产生流量时再计 1 次连接。
+				counted:    hasInitialTraffic || (rebaselined && (conn.Upload > 0 || conn.Download > 0)),
 				sourceIP:   sourceIP,
 				lastSeenMS: nowMS,
 			}
@@ -541,7 +554,30 @@ func (c *Collector) enforceMaxActiveConnectionsLocked() {
 	}
 	if oldestID != "" {
 		delete(c.activeConnections, oldestID)
+		c.recordCapacityEvictedLocked(oldestID)
+		c.capacityEvictions.Add(1)
 	}
+}
+
+func (c *Collector) recordCapacityEvictedLocked(connID string) {
+	if _, exists := c.evictedIDs[connID]; exists {
+		return
+	}
+	c.evictedIDs[connID] = struct{}{}
+	c.evictedOrder = append(c.evictedOrder, connID)
+	for len(c.evictedOrder) > c.maxActiveConnections {
+		drop := c.evictedOrder[0]
+		c.evictedOrder = c.evictedOrder[1:]
+		delete(c.evictedIDs, drop)
+	}
+}
+
+func (c *Collector) consumeCapacityEvictedLocked(connID string) bool {
+	if _, ok := c.evictedIDs[connID]; ok {
+		delete(c.evictedIDs, connID)
+		return true
+	}
+	return false
 }
 
 func (c *Collector) recordDelta(
@@ -670,7 +706,9 @@ func (c *Collector) FlushNow(ctx context.Context) buffer.FlushOutcome {
 
 	var out buffer.FlushOutcome
 	if c.writer != nil && c.batchBuffer.HasPending() {
-		hooks := buffer.FlushHooks{}
+		hooks := buffer.FlushHooks{
+			CommitLock: c.commitLock,
+		}
 		if c.realtime != nil {
 			hooks.OnTrafficCommitted = func(remaining []writer.TrafficUpdate) {
 				c.realtime.ClearTraffic(c.instanceID)
@@ -748,6 +786,7 @@ func (c *Collector) Status() Status {
 		CounterResets:        c.counterResets.Load(),
 		BaselinedConnections: c.baselined.Load(),
 		StaleCleaned:         c.staleCleaned.Load(),
+		CapacityEvictions:    c.capacityEvictions.Load(),
 	}
 	if lastSnapMS > 0 {
 		st.LastSnapshotAt = time.UnixMilli(lastSnapMS).UTC()

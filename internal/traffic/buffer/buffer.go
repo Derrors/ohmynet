@@ -45,6 +45,12 @@ type TrafficWriter interface {
 	WriteCountryBatch(ctx context.Context, instanceID string, updates []writer.CountryUpdate) error
 }
 
+// CommitAwareWriter 为支持自定义提交临界区的写落库器扩展接口（M1：使事务提交与内存实时清空原子化）。
+type CommitAwareWriter interface {
+	WriteTrafficBatchWithCommit(ctx context.Context, instanceID string, updates []writer.TrafficUpdate, commitFn func(commit func() error) error) error
+	WriteCountryBatchWithCommit(ctx context.Context, instanceID string, updates []writer.CountryUpdate, commitFn func(commit func() error) error) error
+}
+
 // BatchBuffer 在内存中按分钟桶与全维度键聚合待刷盘的流量增量与国家增量。
 // 刷盘时使用 swap-and-restore：若落库事务失败，未提交的批次会无损合并回内存缓冲，等待下次重试。
 type BatchBuffer struct {
@@ -157,10 +163,37 @@ func (b *BatchBuffer) Clear() {
 }
 
 // FlushHooks 定义刷盘提交成功后的原子回调（在持有缓冲锁时触发，参数为刷盘期间新到达尚未落库的条目）。
-// 锁序约束：始终为 BatchBuffer.mu -> 回调内部锁，回调内禁止再次调用 BatchBuffer 方法。
+// 锁序约束：始终为 storage.writeMu -> CommitLock(W) -> BatchBuffer.mu -> RealtimeStore.mu，
+// 回调内禁止再次调用 BatchBuffer 方法。
 type FlushHooks struct {
+	// CommitLock 在提交 DB 事务与清理实时增量期间持有（通常为按实例的写锁），
+	// 使并发查询在「读 DB + 读实时增量」时绝不会观测到半提交状态（M1）。
+	CommitLock         func() (unlock func())
 	OnTrafficCommitted func(remaining []writer.TrafficUpdate)
 	OnCountryCommitted func(remaining []GeoResult)
+}
+
+func (b *BatchBuffer) fireTrafficCommitted(cb func(remaining []writer.TrafficUpdate)) {
+	b.mu.Lock()
+	var remaining []writer.TrafficUpdate
+	if len(b.entries) > 0 {
+		remaining = make([]writer.TrafficUpdate, 0, len(b.entries))
+		for _, upd := range b.entries {
+			remaining = append(remaining, upd)
+		}
+	}
+	cb(remaining)
+	b.mu.Unlock()
+}
+
+func (b *BatchBuffer) fireCountryCommitted(cb func(remaining []GeoResult)) {
+	b.mu.Lock()
+	var remaining []GeoResult
+	if len(b.geoQueue) > 0 {
+		remaining = append([]GeoResult(nil), b.geoQueue...)
+	}
+	cb(remaining)
+	b.mu.Unlock()
 }
 
 // Flush 将当前内存缓冲中的流量与国家增量落库；任一路径写入失败时将未提交批次无损合并回缓冲。
@@ -211,7 +244,28 @@ func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, insta
 		out.UniqueDomains = len(domains)
 		out.UniqueRules = len(rules)
 
-		if err := w.WriteTrafficBatch(ctx, instanceID, updates); err != nil {
+		var err error
+		hookRan := false
+		if cw, ok := w.(CommitAwareWriter); ok && (hooks.CommitLock != nil || hooks.OnTrafficCommitted != nil) {
+			err = cw.WriteTrafficBatchWithCommit(ctx, instanceID, updates, func(commit func() error) error {
+				if hooks.CommitLock != nil {
+					unlock := hooks.CommitLock()
+					defer unlock()
+				}
+				if cErr := commit(); cErr != nil {
+					return cErr
+				}
+				if hooks.OnTrafficCommitted != nil {
+					b.fireTrafficCommitted(hooks.OnTrafficCommitted)
+				}
+				hookRan = true
+				return nil
+			})
+		} else {
+			err = w.WriteTrafficBatch(ctx, instanceID, updates)
+		}
+
+		if err != nil {
 			out.TrafficOK = false
 			out.TrafficErr = err
 			// 写失败：无损合并回当前缓冲，确保不丢数据且下次重试可合并新增量。
@@ -220,17 +274,14 @@ func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, insta
 				b.mergeLocked(k, upd)
 			}
 			b.mu.Unlock()
-		} else if hooks.OnTrafficCommitted != nil {
-			b.mu.Lock()
-			var remaining []writer.TrafficUpdate
-			if len(b.entries) > 0 {
-				remaining = make([]writer.TrafficUpdate, 0, len(b.entries))
-				for _, upd := range b.entries {
-					remaining = append(remaining, upd)
-				}
+		} else if !hookRan && hooks.OnTrafficCommitted != nil {
+			if hooks.CommitLock != nil {
+				unlock := hooks.CommitLock()
+				b.fireTrafficCommitted(hooks.OnTrafficCommitted)
+				unlock()
+			} else {
+				b.fireTrafficCommitted(hooks.OnTrafficCommitted)
 			}
-			hooks.OnTrafficCommitted(remaining)
-			b.mu.Unlock()
 		}
 	}
 
@@ -270,21 +321,42 @@ func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, insta
 		if len(countryUpdates) > 0 {
 			out.HasCountryUpdates = true
 			out.CountryCount = len(countryUpdates)
-			if err := w.WriteCountryBatch(ctx, instanceID, countryUpdates); err != nil {
+			var err error
+			hookRan := false
+			if cw, ok := w.(CommitAwareWriter); ok && (hooks.CommitLock != nil || hooks.OnCountryCommitted != nil) {
+				err = cw.WriteCountryBatchWithCommit(ctx, instanceID, countryUpdates, func(commit func() error) error {
+					if hooks.CommitLock != nil {
+						unlock := hooks.CommitLock()
+						defer unlock()
+					}
+					if cErr := commit(); cErr != nil {
+						return cErr
+					}
+					if hooks.OnCountryCommitted != nil {
+						b.fireCountryCommitted(hooks.OnCountryCommitted)
+					}
+					hookRan = true
+					return nil
+				})
+			} else {
+				err = w.WriteCountryBatch(ctx, instanceID, countryUpdates)
+			}
+
+			if err != nil {
 				out.CountryOK = false
 				out.CountryErr = err
 				// 国家落库失败：把原批次放回队列头部保留等待下次重试。
 				b.mu.Lock()
 				b.geoQueue = append(takenGeo, b.geoQueue...)
 				b.mu.Unlock()
-			} else if hooks.OnCountryCommitted != nil {
-				b.mu.Lock()
-				var remaining []GeoResult
-				if len(b.geoQueue) > 0 {
-					remaining = append([]GeoResult(nil), b.geoQueue...)
+			} else if !hookRan && hooks.OnCountryCommitted != nil {
+				if hooks.CommitLock != nil {
+					unlock := hooks.CommitLock()
+					b.fireCountryCommitted(hooks.OnCountryCommitted)
+					unlock()
+				} else {
+					b.fireCountryCommitted(hooks.OnCountryCommitted)
 				}
-				hooks.OnCountryCommitted(remaining)
-				b.mu.Unlock()
 			}
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/traffic/normalize"
@@ -69,20 +70,30 @@ type FlushMetrics struct {
 	P95DurationMS int64     `json:"p95_duration_ms"`
 }
 
+const (
+	jobPending  int32 = 0
+	jobRunning  int32 = 1
+	jobCanceled int32 = 2
+
+	defaultJobExecTimeout = 30 * time.Second
+)
+
 type writeJob struct {
-	ctx  context.Context
-	fn   func(ctx context.Context) error
-	done chan error
+	ctx   context.Context
+	fn    func(ctx context.Context) error
+	done  chan error
+	state atomic.Int32
 }
 
 // Writer 封装单写协程，保证所有针对 traffic.db 的批量写事务严格串行且原子。
 type Writer struct {
-	db      *storage.DB
-	now     func() time.Time
-	jobs    chan writeJob
-	closed  bool
-	closeMu sync.Mutex
-	wg      sync.WaitGroup
+	db          *storage.DB
+	now         func() time.Time
+	execTimeout time.Duration
+	jobs        chan *writeJob
+	closed      bool
+	closeMu     sync.Mutex
+	wg          sync.WaitGroup
 
 	// beforeCommitHook 仅供测试在事务提交前注入故障以验证回滚与缓冲重试安全。
 	hookMu           sync.RWMutex
@@ -102,9 +113,10 @@ func New(db *storage.DB, nowFn func() time.Time) *Writer {
 		nowFn = time.Now
 	}
 	w := &Writer{
-		db:   db,
-		now:  nowFn,
-		jobs: make(chan writeJob, 128),
+		db:          db,
+		now:         nowFn,
+		execTimeout: defaultJobExecTimeout,
+		jobs:        make(chan *writeJob, 128),
 	}
 	w.wg.Add(1)
 	go w.loop()
@@ -144,25 +156,51 @@ func (w *Writer) Close() {
 func (w *Writer) loop() {
 	defer w.wg.Done()
 	for job := range w.jobs {
-		job.done <- job.fn(job.ctx)
+		// 仅当任务仍处于 pending 状态才认领执行；若调用方在开始前已超时取消，直接跳过。
+		if !job.state.CompareAndSwap(jobPending, jobRunning) {
+			continue
+		}
+		// 一旦写协程接手任务，脱离调用方 ctx 取消信号并赋予独立执行超时，
+		// 保证事务提交/回滚结果唯一确定，调用方始终等待真实结果而不发生二次写库（B2）。
+		execCtx, cancel := context.WithTimeout(context.WithoutCancel(job.ctx), w.execTimeout)
+		err := job.fn(execCtx)
+		cancel()
+		job.done <- err
 	}
 }
 
 func (w *Writer) enqueue(ctx context.Context, fn func(context.Context) error) error {
-	done := make(chan error, 1)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	job := &writeJob{
+		ctx:  ctx,
+		fn:   fn,
+		done: make(chan error, 1),
+	}
 	w.closeMu.Lock()
 	if w.closed {
 		w.closeMu.Unlock()
 		return errors.New("traffic writer is closed")
 	}
-	w.jobs <- writeJob{ctx: ctx, fn: fn, done: done}
-	w.closeMu.Unlock()
+	select {
+	case w.jobs <- job:
+		w.closeMu.Unlock()
+	case <-ctx.Done():
+		w.closeMu.Unlock()
+		return ctx.Err()
+	}
 
 	select {
-	case err := <-done:
+	case err := <-job.done:
 		return err
 	case <-ctx.Done():
-		return ctx.Err()
+		// 仅在写协程尚未开始执行前允许取消；若写协程已接手，必须等待真实提交结果，
+		// 杜绝「事务提交成功同时 ctx 到期导致上层误判失败并二次落库」的竞态。
+		if job.state.CompareAndSwap(jobPending, jobCanceled) {
+			return ctx.Err()
+		}
+		return <-job.done
 	}
 }
 
@@ -212,12 +250,18 @@ func (w *Writer) WriteSingle(ctx context.Context, instanceID string, upd Traffic
 
 // WriteTrafficBatch 将一批流量更新经由单写协程在单个事务中 upsert 到所有聚合表与事实表。
 func (w *Writer) WriteTrafficBatch(ctx context.Context, instanceID string, updates []TrafficUpdate) error {
+	return w.WriteTrafficBatchWithCommit(ctx, instanceID, updates, nil)
+}
+
+// WriteTrafficBatchWithCommit 与 WriteTrafficBatch 相同，但允许在提交临界区内注入 commitFn
+// 以将 tx.Commit() 与内存实时增量清空包裹在同一实例写锁内原子完成（M1）。
+func (w *Writer) WriteTrafficBatchWithCommit(ctx context.Context, instanceID string, updates []TrafficUpdate, commitFn func(commit func() error) error) error {
 	if len(updates) == 0 {
 		return nil
 	}
 	return w.enqueue(ctx, func(runCtx context.Context) error {
 		start := time.Now()
-		err := w.writeTrafficBatchTx(runCtx, instanceID, updates)
+		err := w.writeTrafficBatchTx(runCtx, instanceID, updates, commitFn)
 		w.recordFlushMetric(time.Since(start), err == nil)
 		return err
 	})
@@ -225,11 +269,16 @@ func (w *Writer) WriteTrafficBatch(ctx context.Context, instanceID string, updat
 
 // WriteCountryBatch 将一批国家维度更新经由单写协程在单个事务中 upsert 到 country_stats / minute_country_stats / hourly_country_stats。
 func (w *Writer) WriteCountryBatch(ctx context.Context, instanceID string, updates []CountryUpdate) error {
+	return w.WriteCountryBatchWithCommit(ctx, instanceID, updates, nil)
+}
+
+// WriteCountryBatchWithCommit 与 WriteCountryBatch 相同，支持传入 commitFn 将事务提交与实时国家增量清空原子化（M1）。
+func (w *Writer) WriteCountryBatchWithCommit(ctx context.Context, instanceID string, updates []CountryUpdate, commitFn func(commit func() error) error) error {
 	if len(updates) == 0 {
 		return nil
 	}
 	return w.enqueue(ctx, func(runCtx context.Context) error {
-		return w.writeCountryBatchTx(runCtx, instanceID, updates)
+		return w.writeCountryBatchTx(runCtx, instanceID, updates, commitFn)
 	})
 }
 
@@ -240,7 +289,7 @@ func (w *Writer) DeleteInstanceData(ctx context.Context, instanceID string) erro
 	})
 }
 
-func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, updates []TrafficUpdate) error {
+func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, updates []TrafficUpdate, commitFn func(commit func() error) error) error {
 	now := w.now().UTC()
 	timestamp := now.Format(time.RFC3339Nano)
 
@@ -662,7 +711,7 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 		return nil
 	}
 
-	return w.db.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	return w.db.WithWriteTxCommit(ctx, func(tx *sql.Tx) error {
 		// 1. domain_stats
 		if len(domainMap) > 0 {
 			stmt, err := tx.PrepareContext(ctx, `
@@ -1066,10 +1115,10 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 		}
 
 		return w.runBeforeCommitHook(tx)
-	})
+	}, commitFn)
 }
 
-func (w *Writer) writeCountryBatchTx(ctx context.Context, instanceID string, results []CountryUpdate) error {
+func (w *Writer) writeCountryBatchTx(ctx context.Context, instanceID string, results []CountryUpdate, commitFn func(commit func() error) error) error {
 	now := w.now().UTC()
 	type countryBucket struct {
 		timeKey     string
@@ -1159,7 +1208,7 @@ func (w *Writer) writeCountryBatchTx(ctx context.Context, instanceID string, res
 		return nil
 	}
 
-	return w.db.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	return w.db.WithWriteTxCommit(ctx, func(tx *sql.Tx) error {
 		cumStmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO country_stats (instance_id, country, country_name, continent, total_upload, total_download, total_connections, last_seen)
 			VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
@@ -1219,5 +1268,5 @@ func (w *Writer) writeCountryBatchTx(ctx context.Context, instanceID string, res
 		_ = hrStmt.Close()
 
 		return w.runBeforeCommitHook(tx)
-	})
+	}, commitFn)
 }

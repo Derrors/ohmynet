@@ -527,7 +527,8 @@ func TestCollectorMockWSReplayEndToEndTrafficDB(t *testing.T) {
 
 func TestCollectorConcurrentIngestFlushAndReadConsistency(t *testing.T) {
 	ctx := context.Background()
-	db, err := storage.Open(":memory:")
+	// 使用真实文件 WAL 数据库，使读写连接池并发运行以严格验证 M1 刷盘提交与实时清空的原子性。
+	db, err := storage.Open(t.TempDir() + "/traffic.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,11 +544,13 @@ func TestCollectorConcurrentIngestFlushAndReadConsistency(t *testing.T) {
 		},
 	}
 
+	var instMu sync.RWMutex
 	col := collector.New(collector.Options{
 		InstanceID:           "inst-race",
 		Writer:               w,
 		Realtime:             rtStore,
 		GeoLookup:            geo,
+		CommitLock:           func() func() { instMu.Lock(); return instMu.Unlock },
 		Logger:               quietLogger(),
 		FlushInterval:        10 * time.Millisecond,
 		MaxActiveConnections: 200,
@@ -560,20 +563,37 @@ func TestCollectorConcurrentIngestFlushAndReadConsistency(t *testing.T) {
 
 	stopReaders := make(chan struct{})
 	var readerWG sync.WaitGroup
+	errCh := make(chan string, 16)
 	for r := 0; r < 4; r++ {
 		readerWG.Add(1)
 		go func() {
 			defer readerWG.Done()
+			var prevUp, prevDown, prevConns int64
 			for {
 				select {
 				case <-stopReaders:
 					return
 				default:
-					var dbUp, dbDown int64
-					_ = db.ReadDB().QueryRow(`SELECT COALESCE(SUM(upload),0), COALESCE(SUM(download),0) FROM minute_stats WHERE instance_id='inst-race'`).Scan(&dbUp, &dbDown)
-					_, _, _ = rtStore.SummaryDelta("inst-race")
+					instMu.RLock()
+					var dbUp, dbDown, dbConns int64
+					_ = db.ReadDB().QueryRow(`SELECT COALESCE(SUM(upload),0), COALESCE(SUM(download),0), COALESCE(SUM(connections),0) FROM minute_stats WHERE instance_id='inst-race'`).Scan(&dbUp, &dbDown, &dbConns)
+					rtUp, rtDown, rtConns := rtStore.SummaryDelta("inst-race")
 					_ = rtStore.MergeDomains("inst-race", nil, 10)
 					_ = rtStore.MergeCountries("inst-race", nil, 10)
+					instMu.RUnlock()
+
+					curUp := dbUp + rtUp
+					curDown := dbDown + rtDown
+					curConns := dbConns + rtConns
+					if curUp < prevUp || curDown < prevDown || curConns < prevConns {
+						select {
+						case errCh <- fmt.Sprintf("non-monotonic totals during concurrent flush: prev=(%d,%d,%d) cur=(%d,%d,%d) db=(%d,%d,%d) rt=(%d,%d,%d)",
+							prevUp, prevDown, prevConns, curUp, curDown, curConns, dbUp, dbDown, dbConns, rtUp, rtDown, rtConns):
+						default:
+						}
+						return
+					}
+					prevUp, prevDown, prevConns = curUp, curDown, curConns
 					_ = col.Status()
 				}
 			}
@@ -585,7 +605,7 @@ func TestCollectorConcurrentIngestFlushAndReadConsistency(t *testing.T) {
 	flushWG.Add(1)
 	go func() {
 		defer flushWG.Done()
-		tk := time.NewTicker(8 * time.Millisecond)
+		tk := time.NewTicker(4 * time.Millisecond)
 		defer tk.Stop()
 		for {
 			select {
@@ -626,6 +646,12 @@ func TestCollectorConcurrentIngestFlushAndReadConsistency(t *testing.T) {
 	close(stopReaders)
 	readerWG.Wait()
 
+	select {
+	case msg := <-errCh:
+		t.Fatal(msg)
+	default:
+	}
+
 	wantUp := int64(iterations*connsPerStep) * upStep
 	wantDown := int64(iterations*connsPerStep) * downStep
 	wantConns := int64(connsPerStep)
@@ -647,25 +673,73 @@ func TestCollectorConcurrentIngestFlushAndReadConsistency(t *testing.T) {
 	}
 }
 
-func TestCollectorActiveConnectionsCap(t *testing.T) {
+func TestCollectorActiveConnectionsCapAndEvictionRebaseline(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	w := writer.New(db, nil)
+	defer w.Close()
+
+	base := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	now := base
 	col := collector.New(collector.Options{
 		InstanceID:           "inst-cap",
+		Writer:               w,
 		Logger:               quietLogger(),
-		MaxActiveConnections: 3,
+		Clock:                func() time.Time { return now },
+		MaxActiveConnections: 2,
 	})
-	defer col.Stop(context.Background())
+	defer col.Stop(ctx)
 
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	startStr := now.Add(time.Second).Format(time.RFC3339Nano)
+	// t=0: c1(100/200), c2(50/60) — 占满上限 2
 	col.ProcessSnapshot(&mihomo.ConnectionsData{
 		Connections: []mihomo.Connection{
-			{ID: "c1", Start: now, Upload: 10, Download: 10},
-			{ID: "c2", Start: now, Upload: 10, Download: 10},
-			{ID: "c3", Start: now, Upload: 10, Download: 10},
-			{ID: "c4", Start: now, Upload: 10, Download: 10},
-			{ID: "c5", Start: now, Upload: 10, Download: 10},
+			{ID: "c1", Start: startStr, Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "203.0.113.1"}},
+			{ID: "c2", Start: startStr, Upload: 50, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "203.0.113.2"}},
 		},
 	})
-	if st := col.Status(); st.TrackedConnections > 3 {
-		t.Fatalf("expected tracked connections capped at 3, got %d", st.TrackedConnections)
+
+	// t=1s: c2 刷新 lastSeenMS，c3 挤出最旧的 c1（c1 被容量驱逐）
+	now = now.Add(time.Second)
+	col.ProcessSnapshot(&mihomo.ConnectionsData{
+		Connections: []mihomo.Connection{
+			{ID: "c2", Start: startStr, Upload: 50, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "203.0.113.2"}},
+			{ID: "c3", Start: startStr, Upload: 10, Download: 20, Metadata: mihomo.ConnectionMetadata{Host: "c.example.com", DestinationIP: "203.0.113.3"}},
+		},
+	})
+	if st := col.Status(); st.TrackedConnections != 2 || st.CapacityEvictions != 1 {
+		t.Fatalf("expected tracked=2, capacity_evictions=1, got %+v", st)
+	}
+
+	// t=2s: 仍存活的 c1 带着累计值 (100/200) 再次出现 -> 按基线处理，绝不重复计入 100/200！
+	now = now.Add(time.Second)
+	col.ProcessSnapshot(&mihomo.ConnectionsData{
+		Connections: []mihomo.Connection{
+			{ID: "c1", Start: startStr, Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "203.0.113.1"}},
+			{ID: "c2", Start: startStr, Upload: 50, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "203.0.113.2"}},
+		},
+	})
+
+	// t=3s: c1 产生新增量 +25/+40 -> 仅计入新增量 25/40（总计 125/240，连接数仍为 1）。
+	now = now.Add(time.Second)
+	col.ProcessSnapshot(&mihomo.ConnectionsData{
+		Connections: []mihomo.Connection{
+			{ID: "c1", Start: startStr, Upload: 125, Download: 240, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "203.0.113.1"}},
+			{ID: "c2", Start: startStr, Upload: 50, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "203.0.113.2"}},
+		},
+	})
+
+	col.FlushNow(ctx)
+
+	var up, down, conns int64
+	if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-cap' AND domain='a.example.com'`).Scan(&up, &down, &conns); err != nil {
+		t.Fatal(err)
+	}
+	if up != 125 || down != 240 || conns != 1 {
+		t.Fatalf("expected evicted-reappeared conn not double-counted (125/240/1), got (%d/%d/%d)", up, down, conns)
 	}
 }

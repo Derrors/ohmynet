@@ -68,6 +68,7 @@ type InstanceStatusView struct {
 	ReconnectCount       int64     `json:"reconnect_count"`
 	CounterResets        int64     `json:"counter_resets"`
 	BaselinedConnections int64     `json:"baselined_connections"`
+	CapacityEvictions    int64     `json:"capacity_evictions"`
 	LastMessageAt        time.Time `json:"last_message_at,omitempty"`
 	LastSnapshotAt       time.Time `json:"last_snapshot_at,omitempty"`
 	LastFlushAt          time.Time `json:"last_flush_at,omitempty"`
@@ -123,6 +124,36 @@ type Service struct {
 	started    bool
 	stopped    bool
 	collectors map[string]*collector.Collector
+
+	// instLocksMu 保护按实例维度的读写锁（M1）：
+	// 写路径在 tx.Commit() 与清空 RealtimeStore 期间持写锁；查询在「读 DB + 读 RealtimeStore」全程持读锁。
+	instLocksMu sync.Mutex
+	instLocks   map[string]*sync.RWMutex
+}
+
+func (s *Service) instanceLock(instanceID string) *sync.RWMutex {
+	s.instLocksMu.Lock()
+	mu, ok := s.instLocks[instanceID]
+	if !ok {
+		mu = &sync.RWMutex{}
+		s.instLocks[instanceID] = mu
+	}
+	s.instLocksMu.Unlock()
+	return mu
+}
+
+// LockInstanceRead 获取指定实例的查询一致性读锁并返回解锁函数。
+func (s *Service) LockInstanceRead(instanceID string) func() {
+	mu := s.instanceLock(instanceID)
+	mu.RLock()
+	return mu.RUnlock
+}
+
+// LockInstanceWrite 获取指定实例的刷盘提交一致性写锁并返回解锁函数。
+func (s *Service) LockInstanceWrite(instanceID string) func() {
+	mu := s.instanceLock(instanceID)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // NewService 初始化流量服务及其内部组件（打开独立的 traffic.db 并完成迁移）。
@@ -197,6 +228,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		retention:          retSvc,
 		settings:           initialSettings,
 		collectors:         make(map[string]*collector.Collector),
+		instLocks:          make(map[string]*sync.RWMutex),
 	}
 	svc.ws = newWSServer(svc)
 
@@ -319,11 +351,13 @@ func (s *Service) syncInstanceCollector(inst mihomo.InstanceDTO) {
 		return
 	}
 
+	instID := inst.ID
 	col := collector.New(collector.Options{
-		InstanceID:         inst.ID,
+		InstanceID:         instID,
 		Writer:             s.writer,
 		Realtime:           s.realtime,
 		GeoLookup:          geoLookupAdapter{svc: s.geo},
+		CommitLock:         func() func() { return s.LockInstanceWrite(instID) },
 		OnTrafficUpdate:    s.ws.NotifyTrafficUpdate,
 		Logger:             s.logger,
 		Clock:              s.clock,
@@ -483,6 +517,7 @@ func (s *Service) Status(ctx context.Context) (StatusResponse, error) {
 			}
 			v.CounterResets = cs.CounterResets
 			v.BaselinedConnections = cs.BaselinedConnections
+			v.CapacityEvictions = cs.CapacityEvictions
 			v.LastSnapshotAt = cs.LastSnapshotAt
 			v.LastFlushAt = cs.LastFlushAt
 			v.LastFlushError = cs.LastFlushError
@@ -530,6 +565,10 @@ func (s *Service) trackedConnectionsCount(instanceID string) int {
 // GetSummary 查询单实例概览统计并合并实时内存增量。
 func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr query.TimeRange) (realtime.StatsSummary, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(inst.ID)
+		defer unlock()
+	}
 
 	sum, err := s.repo.GetSummary(ctx, inst.ID, tr.Start, tr.End)
 	if err != nil {
@@ -639,6 +678,8 @@ func (s *Service) GetGlobalSummary(ctx context.Context) (realtime.GlobalSummary,
 // GetDomainsPaginated 分页查询域名统计并按需合并实时增量。
 func (s *Service) GetDomainsPaginated(ctx context.Context, instanceID string, tr query.TimeRange, opts realtime.PageOptions) (realtime.PaginatedDomainStats, error) {
 	if s.repo.Router().ShouldIncludeRealtime(tr) {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
 		dbRes, err := s.repo.GetDomainStatsPaginated(ctx, instanceID, realtime.PageOptions{
 			Offset:    0,
 			Limit:     5000,
@@ -657,6 +698,8 @@ func (s *Service) GetDomainsPaginated(ctx context.Context, instanceID string, tr
 // GetIPsPaginated 分页查询目标 IP 统计并按需合并实时增量与 GeoIP 缓存。
 func (s *Service) GetIPsPaginated(ctx context.Context, instanceID string, tr query.TimeRange, opts realtime.PageOptions) (realtime.PaginatedIPStats, error) {
 	if s.repo.Router().ShouldIncludeRealtime(tr) {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
 		dbRes, err := s.repo.GetIPStatsPaginated(ctx, instanceID, realtime.PageOptions{
 			Offset:    0,
 			Limit:     5000,
@@ -676,11 +719,16 @@ func (s *Service) GetIPsPaginated(ctx context.Context, instanceID string, tr que
 
 // GetProxyStats 查询代理统计并按首跳合并实时增量。
 func (s *Service) GetProxyStats(ctx context.Context, instanceID string, tr query.TimeRange) ([]realtime.ProxyStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
 	base, err := s.repo.GetProxyStats(ctx, instanceID, tr.Start, tr.End)
 	if err != nil {
 		return nil, err
 	}
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
+	if includeRT {
 		return mergeProxyStatsFirstHop(s.realtime.MergeProxies(instanceID, base)), nil
 	}
 	return base, nil
@@ -688,11 +736,16 @@ func (s *Service) GetProxyStats(ctx context.Context, instanceID string, tr query
 
 // GetProxyDomains 查询某代理链下域名排行并合并实时增量。
 func (s *Service) GetProxyDomains(ctx context.Context, instanceID, chain string, tr query.TimeRange, limit int) ([]realtime.DomainStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
 	base, err := s.repo.GetProxyDomains(ctx, instanceID, chain, limit, tr.Start, tr.End)
 	if err != nil {
 		return nil, err
 	}
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
+	if includeRT {
 		return s.realtime.MergeProxyDomains(instanceID, chain, base, limit), nil
 	}
 	return base, nil
@@ -700,11 +753,16 @@ func (s *Service) GetProxyDomains(ctx context.Context, instanceID, chain string,
 
 // GetProxyIPs 查询某代理链下 IP 排行并合并实时增量。
 func (s *Service) GetProxyIPs(ctx context.Context, instanceID, chain string, tr query.TimeRange, limit int) ([]realtime.IPStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
 	base, err := s.repo.GetProxyIPs(ctx, instanceID, chain, limit, tr.Start, tr.End)
 	if err != nil {
 		return nil, err
 	}
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
+	if includeRT {
 		return s.repo.PopulateGeoIPs(ctx, s.realtime.MergeProxyIPs(instanceID, chain, base, limit)), nil
 	}
 	return base, nil
@@ -712,11 +770,16 @@ func (s *Service) GetProxyIPs(ctx context.Context, instanceID, chain string, tr 
 
 // GetRuleStats 查询规则统计并合并实时增量。
 func (s *Service) GetRuleStats(ctx context.Context, instanceID string, tr query.TimeRange) ([]realtime.RuleStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
 	base, err := s.repo.GetRuleStats(ctx, instanceID, tr.Start, tr.End)
 	if err != nil {
 		return nil, err
 	}
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
+	if includeRT {
 		return s.realtime.MergeRules(instanceID, base), nil
 	}
 	return base, nil
@@ -724,11 +787,16 @@ func (s *Service) GetRuleStats(ctx context.Context, instanceID string, tr query.
 
 // GetRuleDomains 查询某规则下域名排行并合并实时增量。
 func (s *Service) GetRuleDomains(ctx context.Context, instanceID, rule string, tr query.TimeRange, limit int) ([]realtime.DomainStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
 	base, err := s.repo.GetRuleDomains(ctx, instanceID, rule, limit, tr.Start, tr.End)
 	if err != nil {
 		return nil, err
 	}
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
+	if includeRT {
 		return s.realtime.MergeRuleDomains(instanceID, rule, base, limit), nil
 	}
 	return base, nil
@@ -736,11 +804,16 @@ func (s *Service) GetRuleDomains(ctx context.Context, instanceID, rule string, t
 
 // GetRuleIPs 查询某规则下 IP 排行并合并实时增量。
 func (s *Service) GetRuleIPs(ctx context.Context, instanceID, rule string, tr query.TimeRange, limit int) ([]realtime.IPStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
 	base, err := s.repo.GetRuleIPs(ctx, instanceID, rule, limit, tr.Start, tr.End)
 	if err != nil {
 		return nil, err
 	}
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
+	if includeRT {
 		return s.repo.PopulateGeoIPs(ctx, s.realtime.MergeRuleIPs(instanceID, rule, base, limit)), nil
 	}
 	return base, nil
@@ -750,6 +823,8 @@ func (s *Service) GetRuleIPs(ctx context.Context, instanceID, rule string, tr qu
 func (s *Service) GetRuleChainFlow(ctx context.Context, instanceID, rule string, tr query.TimeRange) (realtime.RuleChainFlow, error) {
 	var rtRows []realtime.RuleChainRow
 	if s.repo.Router().ShouldIncludeRealtime(tr) {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
 		rtRows = s.realtime.RuleChainDeltas(instanceID)
 	}
 	return s.repo.GetRuleChainFlow(ctx, instanceID, rule, tr.Start, tr.End, rtRows)
@@ -759,6 +834,8 @@ func (s *Service) GetRuleChainFlow(ctx context.Context, instanceID, rule string,
 func (s *Service) GetAllRuleChainFlows(ctx context.Context, instanceID string, tr query.TimeRange) (realtime.RuleChainFlowAll, error) {
 	var rtRows []realtime.RuleChainRow
 	if s.repo.Router().ShouldIncludeRealtime(tr) {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
 		rtRows = s.realtime.RuleChainDeltas(instanceID)
 	}
 	return s.repo.GetAllRuleChainFlows(ctx, instanceID, tr.Start, tr.End, rtRows)
@@ -766,11 +843,16 @@ func (s *Service) GetAllRuleChainFlows(ctx context.Context, instanceID string, t
 
 // GetCountryStats 查询国家/地区流量统计并合并实时增量。
 func (s *Service) GetCountryStats(ctx context.Context, instanceID string, tr query.TimeRange, limit int) ([]realtime.CountryStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
 	base, err := s.repo.GetCountryStats(ctx, instanceID, limit, tr.Start, tr.End)
 	if err != nil {
 		return nil, err
 	}
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
+	if includeRT {
 		return s.realtime.MergeCountries(instanceID, base, limit), nil
 	}
 	return base, nil
@@ -778,11 +860,16 @@ func (s *Service) GetCountryStats(ctx context.Context, instanceID string, tr que
 
 // GetDeviceStats 查询设备流量统计并合并实时增量。
 func (s *Service) GetDeviceStats(ctx context.Context, instanceID string, tr query.TimeRange, limit int) ([]realtime.DeviceStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
 	base, err := s.repo.GetDevices(ctx, instanceID, limit, tr.Start, tr.End)
 	if err != nil {
 		return nil, err
 	}
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
+	if includeRT {
 		return s.realtime.MergeDevices(instanceID, base, limit), nil
 	}
 	return base, nil
@@ -790,11 +877,16 @@ func (s *Service) GetDeviceStats(ctx context.Context, instanceID string, tr quer
 
 // GetDeviceDomains 查询指定设备的域名排行并合并实时增量。
 func (s *Service) GetDeviceDomains(ctx context.Context, instanceID, sourceIP string, tr query.TimeRange, limit int) ([]realtime.DomainStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
 	base, err := s.repo.GetDeviceDomains(ctx, instanceID, sourceIP, limit, tr.Start, tr.End)
 	if err != nil {
 		return nil, err
 	}
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
+	if includeRT {
 		return s.realtime.MergeDeviceDomains(instanceID, sourceIP, base, limit), nil
 	}
 	return base, nil
@@ -802,11 +894,16 @@ func (s *Service) GetDeviceDomains(ctx context.Context, instanceID, sourceIP str
 
 // GetDeviceIPs 查询指定设备的 IP 排行并合并实时增量。
 func (s *Service) GetDeviceIPs(ctx context.Context, instanceID, sourceIP string, tr query.TimeRange, limit int) ([]realtime.IPStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
 	base, err := s.repo.GetDeviceIPs(ctx, instanceID, sourceIP, limit, tr.Start, tr.End)
 	if err != nil {
 		return nil, err
 	}
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
+	if includeRT {
 		return s.repo.PopulateGeoIPs(ctx, s.realtime.MergeDeviceIPs(instanceID, sourceIP, base, limit)), nil
 	}
 	return base, nil
@@ -814,11 +911,16 @@ func (s *Service) GetDeviceIPs(ctx context.Context, instanceID, sourceIP string,
 
 // GetHourlyStats 查询小时统计并合并实时增量。
 func (s *Service) GetHourlyStats(ctx context.Context, instanceID string, tr query.TimeRange, hours int) ([]realtime.HourlyStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
 	base, err := s.repo.GetHourlyStats(ctx, instanceID, hours, tr.Start, tr.End)
 	if err != nil {
 		return nil, err
 	}
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
+	if includeRT {
 		return s.realtime.MergeHourly(instanceID, base, hours), nil
 	}
 	return base, nil
@@ -826,11 +928,16 @@ func (s *Service) GetHourlyStats(ctx context.Context, instanceID string, tr quer
 
 // GetTrafficTrend 查询原始粒度流量趋势并合并实时增量。
 func (s *Service) GetTrafficTrend(ctx context.Context, instanceID string, tr query.TimeRange, minutes int) ([]realtime.TrafficTrendPoint, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
 	base, err := s.repo.GetTrafficTrend(ctx, instanceID, minutes, tr.Start, tr.End)
 	if err != nil {
 		return nil, err
 	}
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
+	if includeRT {
 		return s.realtime.MergeTrend(instanceID, base, minutes, 1, s.clock().UTC().UnixMilli(), 0), nil
 	}
 	return base, nil
@@ -846,12 +953,17 @@ func (s *Service) GetTrafficTrendAggregated(
 	bucketMinutes int,
 	tzOffsetMinutes int,
 ) ([]realtime.TrafficTrendPoint, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
 	base, effectiveBucket, err := s.repo.GetTrafficTrendAggregated(ctx, instanceID, minutes, bucketMinutes, tr.Start, tr.End, tzOffsetMinutes)
 	if err != nil {
 		return nil, err
 	}
 	points := base
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
+	if includeRT {
 		points = s.realtime.MergeTrend(instanceID, base, minutes, effectiveBucket, s.clock().UTC().UnixMilli(), tzOffsetMinutes)
 	}
 	if effectiveBucket != bucketMinutes {

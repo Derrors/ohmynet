@@ -48,15 +48,11 @@ func Open(path string) (*DB, error) {
 		}
 	}
 
-	pragmas := "?_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)"
+	writeParams := "_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)"
 	if !isMemory {
-		pragmas += "&_pragma=journal_mode(WAL)"
+		writeParams += "&_pragma=journal_mode(WAL)"
 	}
-
-	writeDSN := path + pragmas
-	if strings.Contains(path, "?") {
-		writeDSN = path + "&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)"
-	}
+	writeDSN := appendDSNParams(path, writeParams)
 
 	writeDB, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
@@ -83,7 +79,7 @@ func Open(path string) (*DB, error) {
 	if isMemory {
 		readDB = writeDB
 	} else {
-		readDSN := path + "?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)"
+		readDSN := appendDSNParams(path, "_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)")
 		readDB, err = sql.Open("sqlite", readDSN)
 		if err != nil {
 			_ = writeDB.Close()
@@ -152,6 +148,12 @@ func (d *DB) WithWriteLock(fn func(db *sql.DB) error) error {
 
 // WithWriteTx 在写互斥锁与单个 SQLite 事务中执行写逻辑，出错自动回滚。
 func (d *DB) WithWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	return d.WithWriteTxCommit(ctx, fn, nil)
+}
+
+// WithWriteTxCommit 在写互斥锁与单个 SQLite 事务中执行写逻辑；
+// 若提供 commitFn，则由调用方在自定义同步临界区（如实例读写锁）内触发 tx.Commit() 并原子清理内存实时增量。
+func (d *DB) WithWriteTxCommit(ctx context.Context, fn func(tx *sql.Tx) error, commitFn func(commit func() error) error) error {
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
 
@@ -163,18 +165,54 @@ func (d *DB) WithWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 		_ = tx.Rollback()
 		return err
 	}
+	if commitFn != nil {
+		if err := commitFn(tx.Commit); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		return nil
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit traffic.db tx: %w", err)
 	}
 	return nil
 }
 
-// Vacuum 在写锁保护下执行 SQLite VACUUM 回收空间。
+// Vacuum 在写锁保护下执行 SQLite VACUUM 回收空间（仅供离线或手动维护调用，日常定时清理避免在写锁下全库重写）。
 func (d *DB) Vacuum(ctx context.Context) error {
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
 	_, err := d.writeDB.ExecContext(ctx, `VACUUM`)
 	return err
+}
+
+// CheckpointPassive 在写锁下执行非阻塞被动 WAL checkpoint 与 PRAGMA optimize，不阻塞并发读且不会引发长时间写锁停顿。
+func (d *DB) CheckpointPassive(ctx context.Context) error {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	if _, err := d.writeDB.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`); err != nil {
+		return err
+	}
+	_, err := d.writeDB.ExecContext(ctx, `PRAGMA optimize`)
+	return err
+}
+
+func appendDSNParams(path, params string) string {
+	// 对于已使用 file: URI 的路径按 ? / & 追加参数；普通本地文件路径若含 '?' 则先转为 file: URI 并转义 '?'，
+	// 防止 modernc.org/sqlite 将文件名中的 '?' 误解析为查询分隔符或拼接出两个 '?'。
+	if strings.HasPrefix(path, "file:") {
+		if strings.Contains(path, "?") {
+			return path + "&" + params
+		}
+		return path + "?" + params
+	}
+	if strings.Contains(path, "?") {
+		escaped := strings.ReplaceAll(path, "%", "%25")
+		escaped = strings.ReplaceAll(escaped, "?", "%3F")
+		escaped = strings.ReplaceAll(escaped, "#", "%23")
+		return "file:" + escaped + "?" + params
+	}
+	return path + "?" + params
 }
 
 // Close 关闭读写连接。
