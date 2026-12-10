@@ -94,7 +94,7 @@ func TestPebbleDNS01ZeroLegoDNSQueries(t *testing.T) {
 	legoDNSQueries.Store(0)
 
 	// S3 自检 2（反向对照）：打开 CNAME 跟随时，lego 的 GetChallengeInfo 确实会向计数 DNS 发起未绑定查询（计数 > 0）
-	if _, err := dns01.NewChallenge(nil, nil, dns01.AddRecursiveNameservers([]string{countingAddr})); err != nil {
+	if err := dns01.AddRecursiveNameservers([]string{countingAddr})(nil); err != nil {
 		t.Fatalf("configure lego recursive nameserver for reverse control: %v", err)
 	}
 	_ = os.Setenv("LEGO_DISABLE_CNAME_SUPPORT", "false")
@@ -102,6 +102,7 @@ func TestPebbleDNS01ZeroLegoDNSQueries(t *testing.T) {
 	if ctrlQueries := legoDNSQueries.Load(); ctrlQueries <= 0 {
 		t.Fatalf("reverse control expected >0 queries when LEGO_DISABLE_CNAME_SUPPORT=false, got %d", ctrlQueries)
 	}
+	t.Logf("reverse control verified: CNAME-enabled lego made %d DNS queries to counting DNS", legoDNSQueries.Load())
 	_ = os.Setenv("LEGO_DISABLE_CNAME_SUPPORT", "true")
 	legoDNSQueries.Store(0)
 
