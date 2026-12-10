@@ -1,0 +1,731 @@
+// Ported and adapted from Derrors/podux@b8b12a47085c (Apache-2.0):
+//   - internal/frpconfig/common.go
+//   - internal/application/frpc/service.go (proxy/visitor config assembly)
+package frpengine
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"path/filepath"
+	"strings"
+
+	"github.com/Derrors/ohmynet/internal/netx"
+
+	v1 "github.com/fatedier/frp/pkg/config/v1"
+	"github.com/fatedier/frp/pkg/config/v1/validation"
+)
+
+var (
+	// ErrInvalidConfig 表示 frp 配置参数不合法。
+	ErrInvalidConfig = errors.New("invalid frp configuration")
+	// ErrFakeIPRejected 表示解析出的服务端 IP 落在 fake-ip 网段（198.18.0.0/15），拒绝启动。
+	ErrFakeIPRejected = errors.New("resolved server IP is in fake-ip range")
+	// ErrUnsupportedProtocol 表示传输协议不在出站绑定白名单内（kcp/quic 忽略 connectServerLocalIP，M3b §3/Q1）。
+	ErrUnsupportedProtocol = errors.New("transport protocol is disabled because frp cannot bind connectServerLocalIP")
+	// ErrUnsupportedAuthMethod 表示认证方式在运行期禁用（oidc 使用写死的未绑定 http.DefaultClient，M3b Q1）。
+	ErrUnsupportedAuthMethod = errors.New("auth method is disabled because frp cannot bind outbound HTTP client")
+	// ErrUnsupportedProxyType 表示代理或访问者类型在运行期禁用（xtcp 依赖未绑定 STUN UDP，M3b §3/Q1）。
+	ErrUnsupportedProxyType = errors.New("proxy/visitor type is disabled because STUN NAT hole punching cannot be bound")
+	// ErrUnsupportedPlugin 表示客户端插件在运行期禁用（http_proxy/socks5 允许未绑定出站代理，M3b Q1）。
+	ErrUnsupportedPlugin = errors.New("client plugin type is disabled for outbound binding safety")
+	// ErrLocalHostNotLiteral 表示代理 local_ip 或插件 localAddr 使用了域名而非 IP 字面量或 localhost（M3b Q1 #4）。
+	ErrLocalHostNotLiteral = errors.New("local target host must be an IP literal or localhost (domains are forbidden)")
+	// ErrProxyURLForbidden 表示配置包含被禁止的 transport.proxyURL（M3b §3 #3）。
+	ErrProxyURLForbidden = errors.New("transport.proxyURL is forbidden")
+)
+
+// AllowedRuntimeProtocols 为经绑定测试验证确实遵循 ConnectServerLocalIP 的传输协议白名单（§3 #3、Q1 #1）。
+var AllowedRuntimeProtocols = map[string]bool{
+	"tcp":       true,
+	"websocket": true,
+	"wss":       true,
+}
+
+// AllowedRuntimeProxyTypes 为本阶段运行期允许的代理类型白名单（xtcp 禁用，Q1 #1）。
+var AllowedRuntimeProxyTypes = map[string]bool{
+	"tcp":    true,
+	"udp":    true,
+	"http":   true,
+	"https":  true,
+	"tcpmux": true,
+	"stcp":   true,
+	"sudp":   true,
+}
+
+// AllowedRuntimeVisitorTypes 为本阶段运行期允许的访问者类型白名单（xtcp 禁用，Q1 #1）。
+var AllowedRuntimeVisitorTypes = map[string]bool{
+	"stcp": true,
+	"sudp": true,
+}
+
+// AllowedRuntimePlugins 为本阶段运行期允许的 7 个本地服务类客户端插件白名单（Q1 #3）。
+var AllowedRuntimePlugins = map[string]bool{
+	v1.PluginHTTPS2HTTP:       true,
+	v1.PluginHTTPS2HTTPS:      true,
+	v1.PluginHTTP2HTTP:        true,
+	v1.PluginHTTP2HTTPS:       true,
+	v1.PluginTLS2Raw:          true,
+	v1.PluginStaticFile:       true,
+	v1.PluginUnixDomainSocket: true,
+}
+
+// AllStoredProxyTypes 为数据模型与导入导出保留支持的全部 podux 代理类型。
+var AllStoredProxyTypes = map[string]bool{
+	"tcp": true, "udp": true, "http": true, "https": true,
+	"tcpmux": true, "stcp": true, "xtcp": true, "sudp": true,
+}
+
+// AllStoredVisitorTypes 为数据模型与导入导出保留支持的全部 podux 访问者类型。
+var AllStoredVisitorTypes = map[string]bool{
+	"stcp": true, "sudp": true, "xtcp": true,
+}
+
+// TransportSpec 描述与 frpc 传输相关的持久化配置白名单字段（不含 proxyURL）。
+type TransportSpec struct {
+	Protocol                string       `json:"protocol,omitempty"`
+	TCPMux                  *bool        `json:"tcp_mux,omitempty"`
+	TCPMuxKeepaliveInterval int64        `json:"tcp_mux_keepalive_interval,omitempty"`
+	DialServerTimeout       int64        `json:"dial_server_timeout,omitempty"`
+	DialServerKeepAlive     int64        `json:"dial_server_keepalive,omitempty"`
+	HeartbeatInterval       int64        `json:"heartbeat_interval,omitempty"`
+	HeartbeatTimeout        int64        `json:"heartbeat_timeout,omitempty"`
+	PoolCount               int          `json:"pool_count,omitempty"`
+	ProxyURL                string       `json:"proxy_url,omitempty"`
+	TLS                     TLSTransport `json:"tls,omitempty"`
+}
+
+// TLSTransport 描述 frpc 与 frps 之间的 TLS 配置（不含私钥明文）。
+type TLSTransport struct {
+	Enable                    *bool  `json:"enable,omitempty"`
+	DisableCustomTLSFirstByte *bool  `json:"disable_custom_tls_first_byte,omitempty"`
+	ServerName                string `json:"server_name,omitempty"`
+}
+
+// AuthSpec 描述认证的非敏感配置与解密后的运行时凭据（仅在内存中传递，绝不持久化明文）。
+type AuthSpec struct {
+	Method                 string            `json:"method,omitempty"` // token | oidc | none
+	Token                  string            `json:"-"`                // 仅内存中由密钥库解密注入
+	AdditionalScopes       []string          `json:"additional_scopes,omitempty"`
+	OIDCClientID           string            `json:"oidc_client_id,omitempty"`
+	OIDCClientSecret       string            `json:"-"` // 仅内存中由密钥库解密注入
+	OIDCAudience           string            `json:"oidc_audience,omitempty"`
+	OIDCScope              string            `json:"oidc_scope,omitempty"`
+	OIDCTokenEndpointURL   string            `json:"oidc_token_endpoint_url,omitempty"`
+	OIDCAdditionalParams   map[string]string `json:"oidc_additional_params,omitempty"`
+	OIDCTrustedCAPEM       string            `json:"oidc_trusted_ca,omitempty"`
+	OIDCInsecureSkipVerify bool              `json:"oidc_insecure_skip_verify,omitempty"`
+}
+
+// LogSpec 描述 frpc 日志级别与保留天数。
+type LogSpec struct {
+	Level   string `json:"level,omitempty"`
+	MaxDays int64  `json:"max_days,omitempty"`
+}
+
+// ServerSpec 是传给 BuildClientCommonConfig 的完整输入。
+// 运行期调用时，ResolvedIP 与 ConnectLocalIP 必填且必须为非 fake-ip 的 IP 字面量；
+// 导出模式（ForExport=true）下允许保留原始 ServerAddr 且放行 oidc/kcp/quic 以便完整导出备份。
+type ServerSpec struct {
+	OriginalAddr   string
+	ResolvedIP     string
+	ConnectLocalIP string
+	ServerPort     int
+	User           string
+	Auth           AuthSpec
+	Transport      TransportSpec
+	Log            LogSpec
+	Metadatas      map[string]string
+	TLSClientCert  string
+	TLSClientKey   string // 仅内存中由密钥库解密注入
+	TLSTrustedCA   string
+	ForExport      bool
+}
+
+// FormatConnectServerLocalIP 将源 IP 格式化为 github.com/fatedier/golib/net.newTCPDialer 可正确解析的格式。
+// golib/net/dial.go:99 使用 fmt.Sprintf("%s:", op.laddr) 调用 net.ResolveTCPAddr，裸 IPv6（如 ::1）会因冒号冲突
+// 解析失败并静默退化为未绑定；给 IPv6 补方括号（"[::1]"）后，"[::1]:" 可正确绑定 IPv6 源地址。
+func FormatConnectServerLocalIP(ip netip.Addr) string {
+	ip = ip.Unmap()
+	if ip.Is6() {
+		return "[" + ip.String() + "]"
+	}
+	return ip.String()
+}
+
+// BuildClientCommonConfig 是 internal/tunnel 及 internal/tunnel/frpengine 中唯一允许构造
+// v1.ClientCommonConfig 的函数（由 §3 #6 AST 守卫强制检查）。
+// 它统一强约束：
+//  1. ServerAddr 使用经 netx.Resolver 解析并拒绝 fake-ip 的 IP 字面量（非导出模式）；
+//  2. Transport.ConnectServerLocalIP 绑定物理出口同族源地址（IPv6 自动补方括号）；
+//  3. Transport.TLS.ServerName 在启用 TLS 时设为原始域名（或显式配置的 server_name）；
+//  4. DNSServer 固定留空、Transport.ProxyURL 固定留空并拒绝配置 proxyURL；
+//  5. 运行期强制校验协议白名单（tcp/websocket/wss）与认证白名单（token/none，拒绝 oidc）。
+func BuildClientCommonConfig(spec ServerSpec) (*v1.ClientCommonConfig, error) {
+	if spec.ServerPort < 1 || spec.ServerPort > 65535 {
+		return nil, fmt.Errorf("%w: invalid server_port %d", ErrInvalidConfig, spec.ServerPort)
+	}
+	if strings.TrimSpace(spec.Transport.ProxyURL) != "" {
+		return nil, ErrProxyURLForbidden
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(spec.Transport.Protocol))
+	if proto == "" {
+		proto = "tcp"
+	}
+	if !spec.ForExport && !AllowedRuntimeProtocols[proto] {
+		return nil, fmt.Errorf("%w: %q (allowed: tcp, websocket, wss)", ErrUnsupportedProtocol, proto)
+	}
+
+	authMethod := strings.ToLower(strings.TrimSpace(spec.Auth.Method))
+	if authMethod == "" {
+		authMethod = "token"
+	}
+	if !spec.ForExport && authMethod == "oidc" {
+		return nil, fmt.Errorf("%w: oidc", ErrUnsupportedAuthMethod)
+	}
+
+	var serverAddr string
+	var connectLocalIP string
+	origAddr := strings.TrimSpace(spec.OriginalAddr)
+
+	if spec.ForExport {
+		serverAddr = origAddr
+		if serverAddr == "" {
+			serverAddr = strings.TrimSpace(spec.ResolvedIP)
+		}
+		if serverAddr == "" {
+			return nil, fmt.Errorf("%w: server_addr is required", ErrInvalidConfig)
+		}
+		connectLocalIP = ""
+	} else {
+		resolvedStr := strings.TrimSpace(spec.ResolvedIP)
+		resolvedIP, err := netip.ParseAddr(resolvedStr)
+		if err != nil {
+			return nil, fmt.Errorf("%w: resolved_ip %q must be an IP literal", ErrInvalidConfig, resolvedStr)
+		}
+		resolvedIP = resolvedIP.Unmap()
+		if netx.IsFakeIP(resolvedIP) {
+			return nil, fmt.Errorf("%w: %s", ErrFakeIPRejected, resolvedIP)
+		}
+		serverAddr = resolvedIP.String()
+
+		localStr := strings.TrimSpace(spec.ConnectLocalIP)
+		if localStr == "" {
+			return nil, fmt.Errorf("%w: connect_local_ip is required for outbound binding", ErrInvalidConfig)
+		}
+		localIP, err := netip.ParseAddr(strings.Trim(localStr, "[]"))
+		if err != nil {
+			return nil, fmt.Errorf("%w: connect_local_ip %q must be an IP literal", ErrInvalidConfig, localStr)
+		}
+		localIP = localIP.Unmap()
+		if netx.IsFakeIP(localIP) {
+			return nil, fmt.Errorf("%w: local bind IP %s is in fake-ip range", ErrFakeIPRejected, localIP)
+		}
+		if resolvedIP.Is4() != localIP.Is4() {
+			return nil, fmt.Errorf("%w: address family mismatch between resolved_ip %s and connect_local_ip %s", ErrInvalidConfig, resolvedIP, localIP)
+		}
+		connectLocalIP = FormatConnectServerLocalIP(localIP)
+	}
+
+	// 决定 TLS ServerName：显式配置优先，其次使用原始 server_addr（仅当不是 IP 字面量或需要用于 SNI 时保留原始主机名）。
+	tlsServerName := strings.TrimSpace(spec.Transport.TLS.ServerName)
+	if tlsServerName == "" && origAddr != "" {
+		tlsServerName = origAddr
+	}
+
+	c := &v1.ClientCommonConfig{
+		ServerAddr: serverAddr,
+		ServerPort: spec.ServerPort,
+		User:       strings.TrimSpace(spec.User),
+		DNSServer:  "", // §3 #5：严禁设置 dnsServer，避免修改全局 net.DefaultResolver
+	}
+
+	// Auth
+	switch authMethod {
+	case "none":
+		c.Auth = v1.AuthClientConfig{Method: v1.AuthMethodToken}
+	case "token":
+		c.Auth.Method = v1.AuthMethodToken
+		c.Auth.Token = spec.Auth.Token
+		for _, s := range spec.Auth.AdditionalScopes {
+			if st := strings.TrimSpace(s); st != "" {
+				c.Auth.AdditionalScopes = append(c.Auth.AdditionalScopes, v1.AuthScope(st))
+			}
+		}
+	case "oidc":
+		c.Auth.Method = v1.AuthMethodOIDC
+		c.Auth.OIDC = v1.AuthOIDCClientConfig{
+			ClientID:                 spec.Auth.OIDCClientID,
+			ClientSecret:             spec.Auth.OIDCClientSecret,
+			Audience:                 spec.Auth.OIDCAudience,
+			Scope:                    spec.Auth.OIDCScope,
+			TokenEndpointURL:         spec.Auth.OIDCTokenEndpointURL,
+			TrustedCaFile:            spec.Auth.OIDCTrustedCAPEM,
+			InsecureSkipVerify:       spec.Auth.OIDCInsecureSkipVerify,
+			AdditionalEndpointParams: copyStringMap(spec.Auth.OIDCAdditionalParams),
+		}
+		for _, s := range spec.Auth.AdditionalScopes {
+			if st := strings.TrimSpace(s); st != "" {
+				c.Auth.AdditionalScopes = append(c.Auth.AdditionalScopes, v1.AuthScope(st))
+			}
+		}
+	default:
+		return nil, fmt.Errorf("%w: invalid auth_method %q", ErrInvalidConfig, authMethod)
+	}
+
+	// Log
+	c.Log.Level = strings.TrimSpace(spec.Log.Level)
+	if c.Log.Level == "" {
+		c.Log.Level = "info"
+	}
+	c.Log.MaxDays = spec.Log.MaxDays
+	if c.Log.MaxDays <= 0 {
+		c.Log.MaxDays = 3
+	}
+
+	// Transport
+	c.Transport.Protocol = proto
+	c.Transport.ConnectServerLocalIP = connectLocalIP
+	c.Transport.ProxyURL = "" // §3 #3：严禁设置 proxyURL
+	c.Transport.TCPMux = spec.Transport.TCPMux
+	c.Transport.TCPMuxKeepaliveInterval = spec.Transport.TCPMuxKeepaliveInterval
+	c.Transport.DialServerTimeout = spec.Transport.DialServerTimeout
+	c.Transport.DialServerKeepAlive = spec.Transport.DialServerKeepAlive
+	c.Transport.HeartbeatInterval = spec.Transport.HeartbeatInterval
+	c.Transport.HeartbeatTimeout = spec.Transport.HeartbeatTimeout
+	c.Transport.PoolCount = spec.Transport.PoolCount
+
+	c.Transport.TLS.Enable = spec.Transport.TLS.Enable
+	c.Transport.TLS.DisableCustomTLSFirstByte = spec.Transport.TLS.DisableCustomTLSFirstByte
+	c.Transport.TLS.Complete()
+
+	tlsEnabled := (c.Transport.TLS.Enable != nil && *c.Transport.TLS.Enable) || proto == "wss"
+	if tlsEnabled {
+		c.Transport.TLS.ServerName = tlsServerName
+		if strings.TrimSpace(spec.TLSClientCert) != "" && strings.TrimSpace(spec.TLSClientKey) != "" {
+			c.Transport.TLS.CertFile = spec.TLSClientCert
+			c.Transport.TLS.KeyFile = spec.TLSClientKey
+		}
+		if strings.TrimSpace(spec.TLSTrustedCA) != "" {
+			c.Transport.TLS.TrustedCaFile = spec.TLSTrustedCA
+		}
+	} else {
+		// 关闭 TLS 时剥离残留材料，防止导出或运行期泄露（对齐 podux TestDisabledTLSExportDropsResidualMaterial）
+		c.Transport.TLS.ServerName = ""
+		c.Transport.TLS.CertFile = ""
+		c.Transport.TLS.KeyFile = ""
+		c.Transport.TLS.TrustedCaFile = ""
+	}
+
+	if len(spec.Metadatas) > 0 {
+		c.Metadatas = copyStringMap(spec.Metadatas)
+	}
+
+	// 在副本上执行 Complete + Validate，避免 os.Getenv("http_proxy") 污染配置对象（对齐 podux NormalizeCommon）。
+	validateCopy := *c
+	if err := validateCopy.Complete(); err != nil {
+		return nil, fmt.Errorf("%w: complete common config: %v", ErrInvalidConfig, err)
+	}
+	validateCopy.Transport.ProxyURL = ""
+	if _, err := validation.NewConfigValidator(nil).ValidateClientCommonConfig(&validateCopy); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	}
+	return c, nil
+}
+
+// CommonConfigHash 计算公共配置（含解析 IP、绑定源 IP、凭据和证书 PEM）的 SHA-256，用于判定热重载是否需要整路重启。
+func CommonConfigHash(c *v1.ClientCommonConfig) [32]byte {
+	b, _ := json.Marshal(c)
+	return sha256.Sum256(b)
+}
+
+// ValidateLocalTargetHost 检查代理 local_ip 或插件 localAddr 中的主机部分是否仅为 IP 字面量或 localhost（M3b Q1 #4）。
+// 禁止域名，避免 frpc 用系统 DNS 解析落入 mihomo fake-ip 网段。
+func ValidateLocalTargetHost(host string) error {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return nil // 空值由 frp 默认补 127.0.0.1
+	}
+	if strings.EqualFold(h, "localhost") {
+		return nil
+	}
+	unbracketed := strings.Trim(h, "[]")
+	ip, err := netip.ParseAddr(unbracketed)
+	if err != nil {
+		return fmt.Errorf("%w: %q", ErrLocalHostNotLiteral, h)
+	}
+	if netx.IsFakeIP(ip.Unmap()) {
+		return fmt.Errorf("%w: %s", ErrFakeIPRejected, ip.Unmap())
+	}
+	return nil
+}
+
+// ValidateLocalAddr 检查 host:port 形式的插件 localAddr，确保主机部分是 IP 字面量或 localhost 且端口合法。
+func ValidateLocalAddr(addr string) error {
+	a := strings.TrimSpace(addr)
+	if a == "" {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(a)
+	if err != nil {
+		// 兼容仅传 host 的场景
+		return ValidateLocalTargetHost(a)
+	}
+	return ValidateLocalTargetHost(host)
+}
+
+// proxyOptionKeys 为每种代理类型允许从 options 合并进入 frp 配置的键白名单（移植自 podux）。
+var proxyOptionKeys = map[string][]string{
+	"tcp":    {"loadBalancer"},
+	"http":   {"locations", "httpUser", "httpPassword", "hostHeaderRewrite", "requestHeaders", "responseHeaders", "routeByHTTPUser", "loadBalancer"},
+	"tcpmux": {"httpUser", "httpPassword", "routeByHTTPUser", "multiplexer", "loadBalancer"},
+}
+
+var legacyTransportKeys = map[string]string{
+	"use_encryption":         "useEncryption",
+	"use_compression":        "useCompression",
+	"bandwidth_limit":        "bandwidthLimit",
+	"bandwidth_limit_mode":   "bandwidthLimitMode",
+	"proxy_protocol_version": "proxyProtocolVersion",
+}
+
+var legacyOptionKeys = map[string]string{
+	"http_user":           "httpUser",
+	"http_password":       "httpPassword",
+	"host_header_rewrite": "hostHeaderRewrite",
+	"request_headers":     "requestHeaders",
+	"response_headers":    "responseHeaders",
+	"route_by_http_user":  "routeByHTTPUser",
+	"load_balancer":       "loadBalancer",
+}
+
+var legacyHealthCheckKeys = map[string]string{
+	"timeout_seconds":  "timeoutSeconds",
+	"max_failed":       "maxFailed",
+	"interval_seconds": "intervalSeconds",
+	"http_headers":     "httpHeaders",
+}
+
+var legacyPluginKeys = map[string]string{
+	"local_addr":          "localAddr",
+	"crt_path":            "crtPath",
+	"key_path":            "keyPath",
+	"host_header_rewrite": "hostHeaderRewrite",
+	"request_headers":     "requestHeaders",
+	"local_path":          "localPath",
+	"strip_path_prefix":   "stripPathPrefix",
+	"http_user":           "httpUser",
+	"http_password":       "httpPassword",
+	"unix_path":           "unixPath",
+}
+
+// ProxySpec 描述一条待组装为 frp ProxyConfigurer 的代理输入（凭据已由上层从密钥库解密注入）。
+type ProxySpec struct {
+	ID             string
+	Name           string // 裸 name，不再拼 -<id>（Q2）
+	ProxyType      string
+	LocalIP        string
+	LocalPort      int
+	RemotePort     int
+	Subdomain      string
+	CustomDomains  []string
+	Transport      map[string]any
+	Plugin         map[string]any
+	SecretKey      string // 仅内存注入（stcp/xtcp/sudp）
+	HTTPPassword   string // 仅内存注入（http/tcpmux options.httpPassword，Q3）
+	PluginPassword string // 仅内存注入（static_file 等插件 httpPassword，Q3）
+	PluginTLSKey   string // 仅内存注入（https2http/https2https/tls2raw 私钥 PEM，Q3）
+	AllowUsers     []string
+	HealthCheck    map[string]any
+	Options        map[string]any
+	ForExport      bool
+}
+
+// BuildProxyConfig 将 ProxySpec 组装并校验为 frp v1.ProxyConfigurer（使用裸 Name，遵循 Q1/Q2/Q3）。
+func BuildProxyConfig(spec ProxySpec) (v1.ProxyConfigurer, error) {
+	pType := strings.ToLower(strings.TrimSpace(spec.ProxyType))
+	if pType == "" {
+		pType = "tcp"
+	}
+	if !AllStoredProxyTypes[pType] {
+		return nil, fmt.Errorf("%w: unsupported proxy type %q", ErrInvalidConfig, pType)
+	}
+	if !spec.ForExport && !AllowedRuntimeProxyTypes[pType] {
+		return nil, fmt.Errorf("%w: %q", ErrUnsupportedProxyType, pType)
+	}
+	name := strings.TrimSpace(spec.Name)
+	if name == "" {
+		return nil, fmt.Errorf("%w: proxy name is required", ErrInvalidConfig)
+	}
+
+	if !spec.ForExport {
+		if err := ValidateLocalTargetHost(spec.LocalIP); err != nil {
+			return nil, fmt.Errorf("proxy %s local_ip: %w", name, err)
+		}
+	}
+
+	proxyData := map[string]any{
+		"name": name,
+		"type": pType,
+	}
+	if strings.TrimSpace(spec.LocalIP) != "" {
+		proxyData["localIP"] = strings.TrimSpace(spec.LocalIP)
+	}
+	if spec.LocalPort > 0 {
+		proxyData["localPort"] = spec.LocalPort
+	}
+	if spec.RemotePort > 0 {
+		proxyData["remotePort"] = spec.RemotePort
+	}
+	if strings.TrimSpace(spec.Subdomain) != "" {
+		proxyData["subdomain"] = strings.TrimSpace(spec.Subdomain)
+	}
+	if len(spec.CustomDomains) > 0 {
+		proxyData["customDomains"] = spec.CustomDomains
+	}
+	if spec.SecretKey != "" {
+		proxyData["secretKey"] = spec.SecretKey
+	}
+	if len(spec.AllowUsers) > 0 {
+		proxyData["allowUsers"] = spec.AllowUsers
+	}
+
+	// 规范化 transport（兼容 snake_case -> camelCase）
+	if len(spec.Transport) > 0 {
+		tr := normalizeMapKeys(spec.Transport, legacyTransportKeys)
+		if len(tr) > 0 {
+			proxyData["transport"] = tr
+		}
+	}
+
+	// 合并 options 白名单键 + 注入密钥库解密后的 httpPassword（Q3）
+	opts := normalizeMapKeys(spec.Options, legacyOptionKeys)
+	if spec.HTTPPassword != "" && (pType == "http" || pType == "tcpmux") {
+		if opts == nil {
+			opts = map[string]any{}
+		}
+		opts["httpPassword"] = spec.HTTPPassword
+	}
+	for _, key := range proxyOptionKeys[pType] {
+		if v, ok := opts[key]; ok && !isEmptyOption(v) {
+			proxyData[key] = v
+		}
+	}
+
+	// 按代理类型清理不适用字段（与 podux 一致）
+	switch pType {
+	case "http", "https":
+		delete(proxyData, "remotePort")
+		delete(proxyData, "secretKey")
+		delete(proxyData, "allowUsers")
+	case "tcpmux":
+		delete(proxyData, "remotePort")
+		delete(proxyData, "secretKey")
+		delete(proxyData, "allowUsers")
+		if proxyData["multiplexer"] == nil {
+			proxyData["multiplexer"] = string(v1.TCPMultiplexerHTTPConnect)
+		}
+	case "stcp", "sudp", "xtcp":
+		delete(proxyData, "remotePort")
+		delete(proxyData, "subdomain")
+		delete(proxyData, "customDomains")
+	default:
+		delete(proxyData, "secretKey")
+		delete(proxyData, "allowUsers")
+	}
+
+	// 规范化 plugin 并检查白名单、localAddr、static_file 绝对路径及注入密钥库私钥/密码（Q1/Q3）
+	if len(spec.Plugin) > 0 {
+		plug := normalizeMapKeys(spec.Plugin, legacyPluginKeys)
+		plugType, _ := plug["type"].(string)
+		plugType = strings.TrimSpace(plugType)
+		if plugType != "" {
+			if !spec.ForExport && !AllowedRuntimePlugins[plugType] {
+				return nil, fmt.Errorf("%w: plugin %q", ErrUnsupportedPlugin, plugType)
+			}
+			if !spec.ForExport {
+				if localAddr, ok := plug["localAddr"].(string); ok && strings.TrimSpace(localAddr) != "" {
+					if err := ValidateLocalAddr(localAddr); err != nil {
+						return nil, fmt.Errorf("proxy %s plugin.localAddr: %w", name, err)
+					}
+				}
+				if plugType == v1.PluginStaticFile {
+					lp, _ := plug["localPath"].(string)
+					if !filepath.IsAbs(strings.TrimSpace(lp)) {
+						return nil, fmt.Errorf("%w: static_file plugin localPath must be an absolute path", ErrInvalidConfig)
+					}
+				}
+			}
+			if spec.PluginPassword != "" {
+				plug["httpPassword"] = spec.PluginPassword
+			}
+			if spec.PluginTLSKey != "" && (plugType == v1.PluginHTTPS2HTTP || plugType == v1.PluginHTTPS2HTTPS || plugType == v1.PluginTLS2Raw) {
+				plug["keyPath"] = spec.PluginTLSKey
+			}
+			proxyData["plugin"] = plug
+		}
+	}
+
+	// 规范化 healthCheck
+	if len(spec.HealthCheck) > 0 {
+		hc := normalizeMapKeys(spec.HealthCheck, legacyHealthCheckKeys)
+		if t, _ := hc["type"].(string); strings.TrimSpace(t) != "" {
+			proxyData["healthCheck"] = hc
+		}
+	}
+
+	jsonBytes, err := json.Marshal(proxyData)
+	if err != nil {
+		return nil, fmt.Errorf("marshal proxy %s: %w", name, err)
+	}
+	cfg := v1.NewProxyConfigurerByType(v1.ProxyType(pType))
+	if cfg == nil {
+		return nil, fmt.Errorf("%w: unsupported proxy type %q", ErrInvalidConfig, pType)
+	}
+	if err := json.Unmarshal(jsonBytes, cfg); err != nil {
+		return nil, fmt.Errorf("proxy %s: %w", name, err)
+	}
+	cfg.Complete()
+	if err := validation.ValidateProxyConfigurerForClient(cfg); err != nil {
+		return nil, fmt.Errorf("%w: proxy %s: %v", ErrInvalidConfig, name, err)
+	}
+	return cfg, nil
+}
+
+// VisitorSpec 描述一条待组装为 frp VisitorConfigurer 的访问者输入。
+type VisitorSpec struct {
+	ID                string
+	Name              string // 裸 name（Q2）
+	VisitorType       string
+	ServerName        string
+	ServerUser        string
+	SecretKey         string // 仅内存注入
+	BindAddr          string
+	BindPort          int
+	KeepTunnelOpen    bool
+	FallbackToName    string // 已解析为目标访问者的裸 name
+	FallbackTimeoutMs int
+	Transport         map[string]any
+	ForExport         bool
+}
+
+// BuildVisitorConfig 将 VisitorSpec 组装并校验为 frp v1.VisitorConfigurer（使用裸 Name，遵循 Q1/Q2）。
+func BuildVisitorConfig(spec VisitorSpec) (v1.VisitorConfigurer, error) {
+	vType := strings.ToLower(strings.TrimSpace(spec.VisitorType))
+	if !AllStoredVisitorTypes[vType] {
+		return nil, fmt.Errorf("%w: unsupported visitor type %q", ErrInvalidConfig, vType)
+	}
+	if !spec.ForExport && !AllowedRuntimeVisitorTypes[vType] {
+		return nil, fmt.Errorf("%w: visitor type %q", ErrUnsupportedProxyType, vType)
+	}
+	name := strings.TrimSpace(spec.Name)
+	if name == "" {
+		return nil, fmt.Errorf("%w: visitor name is required", ErrInvalidConfig)
+	}
+	bindAddr := strings.TrimSpace(spec.BindAddr)
+	if bindAddr == "" {
+		bindAddr = "127.0.0.1"
+	}
+	if !spec.ForExport {
+		if err := ValidateLocalTargetHost(bindAddr); err != nil {
+			return nil, fmt.Errorf("visitor %s bind_addr: %w", name, err)
+		}
+	}
+
+	data := map[string]any{
+		"name":       name,
+		"type":       vType,
+		"serverName": strings.TrimSpace(spec.ServerName),
+		"secretKey":  spec.SecretKey,
+		"bindAddr":   bindAddr,
+		"bindPort":   spec.BindPort,
+	}
+	if strings.TrimSpace(spec.ServerUser) != "" {
+		data["serverUser"] = strings.TrimSpace(spec.ServerUser)
+	}
+	if len(spec.Transport) > 0 {
+		tr := normalizeMapKeys(spec.Transport, legacyTransportKeys)
+		if len(tr) > 0 {
+			data["transport"] = tr
+		}
+	}
+	if vType == "xtcp" {
+		data["keepTunnelOpen"] = spec.KeepTunnelOpen
+		if strings.TrimSpace(spec.FallbackToName) != "" {
+			data["fallbackTo"] = strings.TrimSpace(spec.FallbackToName)
+			if spec.FallbackTimeoutMs > 0 {
+				data["fallbackTimeoutMs"] = spec.FallbackTimeoutMs
+			}
+		}
+	}
+
+	jsonBytes, err := json.Marshal(data)
+	if err != nil {
+		return nil, fmt.Errorf("marshal visitor %s: %w", name, err)
+	}
+	cfg := v1.NewVisitorConfigurerByType(v1.VisitorType(vType))
+	if cfg == nil {
+		return nil, fmt.Errorf("%w: unsupported visitor type %q", ErrInvalidConfig, vType)
+	}
+	if err := json.Unmarshal(jsonBytes, cfg); err != nil {
+		return nil, fmt.Errorf("visitor %s: %w", name, err)
+	}
+	cfg.Complete()
+	if err := validation.ValidateVisitorConfigurer(cfg); err != nil {
+		return nil, fmt.Errorf("%w: visitor %s: %v", ErrInvalidConfig, name, err)
+	}
+	return cfg, nil
+}
+
+func copyStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		if k != "" {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func normalizeMapKeys(in map[string]any, mapping map[string]string) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		if target, ok := mapping[k]; ok {
+			if _, exists := in[target]; !exists {
+				out[target] = v
+			}
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func isEmptyOption(v any) bool {
+	if v == nil {
+		return true
+	}
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x) == ""
+	case []any:
+		return len(x) == 0
+	case map[string]any:
+		return len(x) == 0
+	default:
+		return false
+	}
+}
