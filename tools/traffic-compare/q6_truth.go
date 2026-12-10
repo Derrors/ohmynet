@@ -14,12 +14,10 @@ import (
 )
 
 const (
-	// Q6CeilingRatio 为 qa.md Q6 定义的整小时真值上限倍率（ohmynet <= truth * 1.001，容差 0.1%）。
+	// Q6CeilingRatio 为 qa.md Q6 定义的真值上限倍率（内部分钟 ohmynet <= truth * 1.001，容差 0.1%）。
 	Q6CeilingRatio = 1.001
 	// Q6CaptureFloorDeltaPP 为 qa.md Q6 定义的捕获率下限（ohmynet >= neko - 0.5pp）。
 	Q6CaptureFloorDeltaPP = -0.5
-	// truthBoundaryTolerance 允许采样时刻与整小时边界的最大偏差（90s）。
-	truthBoundaryTolerance = 90 * time.Second
 )
 
 // MinuteDiffItem 记录单分钟 ohmynet 与 neko 的流量差值（ohmynet - neko，供 qa.md Q6 分析）。
@@ -66,14 +64,49 @@ type TruthSample struct {
 	parsedUTC time.Time
 }
 
-// HourlyTruthComparison 记录单个整小时窗口对照 mihomo 全局累计真值的捕获率与上限核验（qa.md Q6）。
-type HourlyTruthComparison struct {
+// TruthWindowComparison 记录相邻两个有效真值采样 (A, B) 构成的单窗口核验结果（qa.md Q6 补充）：
+//   - 上限判据仅统计严格位于 A、B 之间的内部分钟 (minA, minB)，不含 A 和 B 所在分钟；
+//   - 捕获率按无重叠半开区间 [minA, minB) 累加，跨窗口求和时中间边界误差互相抵消。
+type TruthWindowComparison struct {
+	StartUTC            string  `json:"start_utc"`
+	EndUTC              string  `json:"end_utc"`
+	StartLocal          string  `json:"start_local"`
+	EndLocal            string  `json:"end_local"`
 	HourLocal           string  `json:"hour_local"`
 	HourUTC             string  `json:"hour_utc"`
+	CaptureStartMinUTC  string  `json:"capture_start_min_utc"`
+	CaptureEndMinUTC    string  `json:"capture_end_min_utc"`
+	InteriorMinutes     int     `json:"interior_minutes"`
+	CaptureMinutes      int     `json:"capture_minutes"`
 	Valid               bool    `json:"valid"`
 	InvalidReason       string  `json:"invalid_reason,omitempty"`
 	TruthUpload         int64   `json:"truth_upload"`
 	TruthDownload       int64   `json:"truth_download"`
+	OhmInteriorUpload   int64   `json:"ohmynet_interior_upload"`
+	OhmInteriorDownload int64   `json:"ohmynet_interior_download"`
+	OhmCeilingUpRatio   float64 `json:"ohmynet_ceiling_upload_ratio_pct"`
+	OhmCeilingDownRatio float64 `json:"ohmynet_ceiling_download_ratio_pct"`
+	WithinCeiling       bool    `json:"within_ceiling"`
+	OhmCaptureUpload    int64   `json:"ohmynet_capture_upload"`
+	OhmCaptureDownload  int64   `json:"ohmynet_capture_download"`
+	NekoCaptureUpload   int64   `json:"neko_capture_upload"`
+	NekoCaptureDownload int64   `json:"neko_capture_download"`
+}
+
+// HourlyTruthComparison 按小时汇总采样窗口的真值上限核验与捕获率（供汇总表展示，qa.md Q6 补充）。
+type HourlyTruthComparison struct {
+	HourLocal           string  `json:"hour_local"`
+	HourUTC             string  `json:"hour_utc"`
+	Valid               bool    `json:"valid"`
+	ValidWindows        int     `json:"valid_windows"`
+	InvalidWindows      int     `json:"invalid_windows"`
+	ExceededWindows     int     `json:"exceeded_windows"`
+	InvalidReason       string  `json:"invalid_reason,omitempty"`
+	TruthUpload         int64   `json:"truth_upload"`
+	TruthDownload       int64   `json:"truth_download"`
+	OhmInteriorUpload   int64   `json:"ohmynet_interior_upload"`
+	OhmInteriorDownload int64   `json:"ohmynet_interior_download"`
+	MaxWindowCeilingPct float64 `json:"max_window_ceiling_pct"`
 	NekoUpload          int64   `json:"neko_upload"`
 	NekoDownload        int64   `json:"neko_download"`
 	OhmUpload           int64   `json:"ohmynet_upload"`
@@ -87,55 +120,48 @@ type HourlyTruthComparison struct {
 	WithinCeiling       bool    `json:"within_ceiling"`
 }
 
-// GroundTruthReport 汇总时间窗口内所有有效真值整小时的捕获率与上限判据结果（qa.md Q6）。
+// GroundTruthReport 汇总时间窗口内所有真值采样窗口的上限判据与捕获率结果（qa.md Q6 & Q6 补充）。
 type GroundTruthReport struct {
-	TotalsPath             string                  `json:"totals_path"`
-	SamplesLoaded          int                     `json:"samples_loaded"`
-	ValidHours             int                     `json:"valid_hours"`
-	InvalidHours           int                     `json:"invalid_hours"`
-	TruthUpload            int64                   `json:"truth_upload"`
-	TruthDownload          int64                   `json:"truth_download"`
-	NekoUpload             int64                   `json:"neko_upload"`
-	NekoDownload           int64                   `json:"neko_download"`
-	OhmUpload              int64                   `json:"ohmynet_upload"`
-	OhmDownload            int64                   `json:"ohmynet_download"`
-	OhmUploadCapturePct    float64                 `json:"ohmynet_upload_capture_pct"`
-	OhmDownloadCapturePct  float64                 `json:"ohmynet_download_capture_pct"`
-	OhmTotalCapturePct     float64                 `json:"ohmynet_total_capture_pct"`
-	NekoUploadCapturePct   float64                 `json:"neko_upload_capture_pct"`
-	NekoDownloadCapturePct float64                 `json:"neko_download_capture_pct"`
-	NekoTotalCapturePct    float64                 `json:"neko_total_capture_pct"`
-	CaptureDeltaPP         float64                 `json:"capture_delta_pp"`
-	AllHoursWithinCeiling  bool                    `json:"all_hours_within_ceiling"`
-	ExceededHours          []string                `json:"exceeded_hours,omitempty"`
-	Q6CriteriaPass         bool                    `json:"q6_criteria_pass"`
-	Hours                  []HourlyTruthComparison `json:"hours"`
+	TotalsPath              string                  `json:"totals_path"`
+	SamplesLoaded           int                     `json:"samples_loaded"`
+	ValidWindows            int                     `json:"valid_windows"`
+	InvalidWindows          int                     `json:"invalid_windows"`
+	ValidHours              int                     `json:"valid_hours"`
+	InvalidHours            int                     `json:"invalid_hours"`
+	TruthUpload             int64                   `json:"truth_upload"`
+	TruthDownload           int64                   `json:"truth_download"`
+	OhmInteriorUpload       int64                   `json:"ohmynet_interior_upload"`
+	OhmInteriorDownload     int64                   `json:"ohmynet_interior_download"`
+	NekoUpload              int64                   `json:"neko_upload"`
+	NekoDownload            int64                   `json:"neko_download"`
+	OhmUpload               int64                   `json:"ohmynet_upload"`
+	OhmDownload             int64                   `json:"ohmynet_download"`
+	OhmUploadCapturePct     float64                 `json:"ohmynet_upload_capture_pct"`
+	OhmDownloadCapturePct   float64                 `json:"ohmynet_download_capture_pct"`
+	OhmTotalCapturePct      float64                 `json:"ohmynet_total_capture_pct"`
+	NekoUploadCapturePct    float64                 `json:"neko_upload_capture_pct"`
+	NekoDownloadCapturePct  float64                 `json:"neko_download_capture_pct"`
+	NekoTotalCapturePct     float64                 `json:"neko_total_capture_pct"`
+	CaptureDeltaPP          float64                 `json:"capture_delta_pp"`
+	AllWindowsWithinCeiling bool                    `json:"all_windows_within_ceiling"`
+	ExceededWindows         []string                `json:"exceeded_windows,omitempty"`
+	Q6CriteriaPass          bool                    `json:"q6_criteria_pass"`
+	Hours                   []HourlyTruthComparison `json:"hours"`
+	Windows                 []TruthWindowComparison `json:"windows"`
 }
 
 type minuteRow struct {
 	up, down, conns int64
 }
 
-func queryMinuteDiffSummary(
+func buildMinuteDiffSummary(
 	ctx context.Context,
 	nekoDB, ohmDB *sql.DB,
 	backendID int64,
 	instanceID string,
-	startUTC, endUTC time.Time,
+	nMap, oMap map[string]minuteRow,
 	loc *time.Location,
-) (*MinuteDiffSummary, error) {
-	startKey := startUTC.UTC().Format("2006-01-02T15:04:00")
-	endKey := endUTC.UTC().Format("2006-01-02T15:04:00")
-
-	nMap, err := queryMinuteStatsMap(ctx, nekoDB, "backend_id", backendID, startKey, endKey)
-	if err != nil {
-		return nil, err
-	}
-	oMap, err := queryMinuteStatsMap(ctx, ohmDB, "instance_id", instanceID, startKey, endKey)
-	if err != nil {
-		return nil, err
-	}
-
+) *MinuteDiffSummary {
 	keys := make(map[string]struct{}, len(nMap)+len(oMap))
 	for k := range nMap {
 		keys[k] = struct{}{}
@@ -220,7 +246,7 @@ func queryMinuteDiffSummary(
 		TopAbsDiffs:     topAbs,
 		TopNekoHigher:   nekoHigh,
 		Phase:           phase,
-	}, nil
+	}
 }
 
 func queryMinuteStatsMap(ctx context.Context, db *sql.DB, idCol string, idVal any, startKey, endKey string) (map[string]minuteRow, error) {
@@ -305,139 +331,272 @@ func loadTruthSamples(path string) ([]TruthSample, error) {
 	return out, nil
 }
 
+// evaluateGroundTruth 按 qa.md Q6 及 Q6 补充执行基于真值采样边界的分钟级核验：
+//  1. 窗口由相邻两个有效采样 (A, B) 构成（偏离 :x0 超过 30s 的采样点照常使用，不丢弃）；
+//  2. 在完整采样序列上识别累计值回退点，含回退的窗口以及回退点两侧的窗口全部作废；
+//  3. 上限判据仅汇总严格位于 A、B 之间的内部分钟 (minA, minB)（不含 minA 与 minB），
+//     要求 ohmynet <= truth(B-A) * 1.001，任一有效窗口超出即判不通过；
+//  4. 捕获率按无重叠半开区间 [minA, minB) 累加并在整段/整周求和，相邻窗口边界误差互相抵消；
+//  5. 按 minA 所在小时汇总为 Hours 列表供汇总表展示。
 func evaluateGroundTruth(
 	path string,
-	hourly []HourlyComparison,
+	nekoMinutes, ohmMinutes map[string]minuteRow,
+	startUTC, endUTC time.Time,
 	loc *time.Location,
 ) (*GroundTruthReport, error) {
+	if loc == nil {
+		loc = time.UTC
+	}
 	samples, err := loadTruthSamples(path)
 	if err != nil {
 		return nil, err
 	}
+
 	rep := &GroundTruthReport{
-		TotalsPath:            path,
-		SamplesLoaded:         len(samples),
-		AllHoursWithinCeiling: true,
-		Hours:                 make([]HourlyTruthComparison, 0, len(hourly)),
+		TotalsPath:              path,
+		SamplesLoaded:           len(samples),
+		AllWindowsWithinCeiling: true,
+		Hours:                   make([]HourlyTruthComparison, 0),
+		Windows:                 make([]TruthWindowComparison, 0),
 	}
 
-	// 预先标记采样序列中所有累计值回退点，按 Q6 要求相邻的两个采样窗口作废。
-	resetIdx := make(map[int]bool)
+	// 在完整排序后的采样序列上预先标记所有累计值回退点（含跨目标窗口起始边界的回退）。
+	resetSample := make([]bool, len(samples))
 	for i, s := range samples {
 		if s.Reset {
-			resetIdx[i] = true
+			resetSample[i] = true
 		}
 		if i > 0 && (s.UploadTotal < samples[i-1].UploadTotal || s.DownloadTotal < samples[i-1].DownloadTotal) {
-			resetIdx[i] = true
+			resetSample[i] = true
 		}
 	}
 
-	findNearest := func(target time.Time) (int, bool) {
-		bestIdx := -1
-		bestDelta := truthBoundaryTolerance + time.Nanosecond
-		for i, s := range samples {
-			d := s.parsedUTC.Sub(target)
-			if d < 0 {
-				d = -d
-			}
-			if d <= truthBoundaryTolerance && d < bestDelta {
-				bestDelta = d
-				bestIdx = i
-			}
+	minStart := startUTC.UTC().Truncate(time.Minute)
+	minEnd := endUTC.UTC().Truncate(time.Minute)
+
+	type hourBucket struct {
+		key     string
+		summary HourlyTruthComparison
+	}
+	hourIndex := make(map[string]int)
+	var buckets []hourBucket
+
+	getHourBucket := func(minA time.Time) *HourlyTruthComparison {
+		hourUTC := minA.UTC().Truncate(time.Hour)
+		key := hourUTC.Format("2006-01-02T15:00:00")
+		if idx, ok := hourIndex[key]; ok {
+			return &buckets[idx].summary
 		}
-		return bestIdx, bestIdx >= 0
+		hourIndex[key] = len(buckets)
+		buckets = append(buckets, hourBucket{
+			key: key,
+			summary: HourlyTruthComparison{
+				HourLocal:     hourUTC.In(loc).Format("2006-01-02 15:00 MST"),
+				HourUTC:       key,
+				WithinCeiling: true,
+			},
+		})
+		return &buckets[len(buckets)-1].summary
 	}
 
-	for _, h := range hourly {
-		tStart, err := time.Parse("2006-01-02T15:00:00", h.HourUTC)
-		if err != nil {
-			continue
-		}
-		tStart = tStart.UTC()
-		tEnd := tStart.Add(time.Hour)
+	for i := 0; i+1 < len(samples); i++ {
+		a := samples[i]
+		b := samples[i+1]
+		minA := a.parsedUTC.UTC().Truncate(time.Minute)
+		minB := b.parsedUTC.UTC().Truncate(time.Minute)
 
-		iStart, okStart := findNearest(tStart)
-		iEnd, okEnd := findNearest(tEnd)
-		if !okStart || !okEnd || iEnd <= iStart {
+		// 仅纳入捕获区间 [minA, minB) 完全落入查询范围 [minStart, minEnd] 内的采样窗口。
+		if minA.Before(minStart) || minB.After(minEnd) {
 			continue
 		}
 
-		hc := HourlyTruthComparison{
-			HourLocal:    h.HourLocal,
-			HourUTC:      h.HourUTC,
-			NekoUpload:   h.NekoUpload,
-			NekoDownload: h.NekoDownload,
-			OhmUpload:    h.OhmUpload,
-			OhmDownload:  h.OhmDownload,
+		hourUTC := minA.UTC().Truncate(time.Hour)
+		w := TruthWindowComparison{
+			StartUTC:           a.parsedUTC.UTC().Format(time.RFC3339Nano),
+			EndUTC:             b.parsedUTC.UTC().Format(time.RFC3339Nano),
+			StartLocal:         a.parsedUTC.In(loc).Format("2006-01-02 15:04:05 MST"),
+			EndLocal:           b.parsedUTC.In(loc).Format("2006-01-02 15:04:05 MST"),
+			HourLocal:          hourUTC.In(loc).Format("2006-01-02 15:00 MST"),
+			HourUTC:            hourUTC.Format("2006-01-02T15:00:00"),
+			CaptureStartMinUTC: minA.Format("2006-01-02T15:04:00"),
+			CaptureEndMinUTC:   minB.Format("2006-01-02T15:04:00"),
 		}
+		hb := getHourBucket(minA)
 
-		// 检查 [iStart, iEnd] 区间（含两端整点边界采样点）是否存在累计值回退：
-		// 若回退发生在整点边界采样点上，则其前后相邻的两个整小时窗口均包含该边界并自动双双作废；
-		// 若回退发生在某小时内部，则该小时自动作废。
-		hasReset := false
-		for idx := iStart; idx <= iEnd; idx++ {
-			if resetIdx[idx] {
-				hasReset = true
-				break
+		// 同一窗口内发生累计值回退（resetSample[i+1]）或紧邻前一窗口的回退点（resetSample[i]），
+		// 回退窗口及其两侧窗口均作废。
+		if resetSample[i] || resetSample[i+1] {
+			w.Valid = false
+			if resetSample[i+1] {
+				w.InvalidReason = "mihomo counter reset occurred within sampling window"
+			} else {
+				w.InvalidReason = "adjacent to preceding mihomo counter reset"
 			}
-		}
-		if hasReset {
-			hc.Valid = false
-			hc.InvalidReason = "mihomo counter reset detected in or adjacent to hour window"
-			rep.InvalidHours++
-			rep.Hours = append(rep.Hours, hc)
+			rep.InvalidWindows++
+			hb.InvalidWindows++
+			rep.Windows = append(rep.Windows, w)
 			continue
 		}
 
-		truthUp := samples[iEnd].UploadTotal - samples[iStart].UploadTotal
-		truthDown := samples[iEnd].DownloadTotal - samples[iStart].DownloadTotal
+		truthUp := b.UploadTotal - a.UploadTotal
+		truthDown := b.DownloadTotal - a.DownloadTotal
 		if truthUp < 0 || truthDown < 0 {
-			hc.Valid = false
-			hc.InvalidReason = "negative truth delta"
-			rep.InvalidHours++
-			rep.Hours = append(rep.Hours, hc)
+			w.Valid = false
+			w.InvalidReason = "negative truth delta"
+			rep.InvalidWindows++
+			hb.InvalidWindows++
+			rep.Windows = append(rep.Windows, w)
 			continue
 		}
 
-		hc.Valid = true
-		hc.TruthUpload = truthUp
-		hc.TruthDownload = truthDown
-		hc.OhmUploadRatio = ratioPct(h.OhmUpload, truthUp)
-		hc.OhmDownloadRatio = ratioPct(h.OhmDownload, truthDown)
-		hc.NekoUploadRatio = ratioPct(h.NekoUpload, truthUp)
-		hc.NekoDownloadRatio = ratioPct(h.NekoDownload, truthDown)
-		hc.OhmTotalCapturePct = ratioPct(h.OhmUpload+h.OhmDownload, truthUp+truthDown)
-		hc.NekoTotalCapturePct = ratioPct(h.NekoUpload+h.NekoDownload, truthUp+truthDown)
+		// 上限判据：仅统计严格位于 A、B 之间的内部分钟 (minA, minB)，即 [minA+1m, minB)。
+		interiorStart := minA.Add(time.Minute)
+		ohmIntUp, ohmIntDown, intMins := sumMinuteRange(ohmMinutes, interiorStart, minB)
 
-		upCeilingOK := truthUp == 0 && h.OhmUpload == 0 || float64(h.OhmUpload) <= float64(truthUp)*Q6CeilingRatio
-		downCeilingOK := truthDown == 0 && h.OhmDownload == 0 || float64(h.OhmDownload) <= float64(truthDown)*Q6CeilingRatio
-		hc.WithinCeiling = upCeilingOK && downCeilingOK
-		if !hc.WithinCeiling {
-			rep.AllHoursWithinCeiling = false
-			rep.ExceededHours = append(rep.ExceededHours, h.HourLocal)
+		// 捕获率判据：按无重叠半开区间 [minA, minB) 汇总 ohmynet 和 neko 的 minute_stats。
+		ohmCapUp, ohmCapDown, capMins := sumMinuteRange(ohmMinutes, minA, minB)
+		nekoCapUp, nekoCapDown, _ := sumMinuteRange(nekoMinutes, minA, minB)
+
+		w.Valid = true
+		w.InteriorMinutes = intMins
+		w.CaptureMinutes = capMins
+		w.TruthUpload = truthUp
+		w.TruthDownload = truthDown
+		w.OhmInteriorUpload = ohmIntUp
+		w.OhmInteriorDownload = ohmIntDown
+		w.OhmCeilingUpRatio = ceilingRatioPct(ohmIntUp, truthUp)
+		w.OhmCeilingDownRatio = ceilingRatioPct(ohmIntDown, truthDown)
+		w.WithinCeiling = withinCeiling(ohmIntUp, truthUp) && withinCeiling(ohmIntDown, truthDown)
+		w.OhmCaptureUpload = ohmCapUp
+		w.OhmCaptureDownload = ohmCapDown
+		w.NekoCaptureUpload = nekoCapUp
+		w.NekoCaptureDownload = nekoCapDown
+
+		if !w.WithinCeiling {
+			rep.AllWindowsWithinCeiling = false
+			hb.WithinCeiling = false
+			hb.ExceededWindows++
+			rep.ExceededWindows = append(rep.ExceededWindows, fmt.Sprintf(
+				"%s -> %s (interior=%dmin, up=%d/%d %.2f%%, down=%d/%d %.2f%%)",
+				w.StartLocal, w.EndLocal, w.InteriorMinutes,
+				w.OhmInteriorUpload, w.TruthUpload, w.OhmCeilingUpRatio,
+				w.OhmInteriorDownload, w.TruthDownload, w.OhmCeilingDownRatio,
+			))
 		}
 
-		rep.ValidHours++
+		maxWinCeil := math.Max(w.OhmCeilingUpRatio, w.OhmCeilingDownRatio)
+		if maxWinCeil > hb.MaxWindowCeilingPct {
+			hb.MaxWindowCeilingPct = maxWinCeil
+		}
+
+		hb.ValidWindows++
+		hb.TruthUpload += truthUp
+		hb.TruthDownload += truthDown
+		hb.OhmInteriorUpload += ohmIntUp
+		hb.OhmInteriorDownload += ohmIntDown
+		hb.OhmUpload += ohmCapUp
+		hb.OhmDownload += ohmCapDown
+		hb.NekoUpload += nekoCapUp
+		hb.NekoDownload += nekoCapDown
+
+		rep.ValidWindows++
 		rep.TruthUpload += truthUp
 		rep.TruthDownload += truthDown
-		rep.NekoUpload += h.NekoUpload
-		rep.NekoDownload += h.NekoDownload
-		rep.OhmUpload += h.OhmUpload
-		rep.OhmDownload += h.OhmDownload
-		rep.Hours = append(rep.Hours, hc)
+		rep.OhmInteriorUpload += ohmIntUp
+		rep.OhmInteriorDownload += ohmIntDown
+		rep.OhmUpload += ohmCapUp
+		rep.OhmDownload += ohmCapDown
+		rep.NekoUpload += nekoCapUp
+		rep.NekoDownload += nekoCapDown
+		rep.Windows = append(rep.Windows, w)
 	}
 
-	rep.OhmUploadCapturePct = ratioPct(rep.OhmUpload, rep.TruthUpload)
-	rep.OhmDownloadCapturePct = ratioPct(rep.OhmDownload, rep.TruthDownload)
-	rep.OhmTotalCapturePct = ratioPct(rep.OhmUpload+rep.OhmDownload, rep.TruthUpload+rep.TruthDownload)
-	rep.NekoUploadCapturePct = ratioPct(rep.NekoUpload, rep.TruthUpload)
-	rep.NekoDownloadCapturePct = ratioPct(rep.NekoDownload, rep.TruthDownload)
-	rep.NekoTotalCapturePct = ratioPct(rep.NekoUpload+rep.NekoDownload, rep.TruthUpload+rep.TruthDownload)
-	rep.CaptureDeltaPP = round2(rep.OhmTotalCapturePct - rep.NekoTotalCapturePct)
-	rep.Q6CriteriaPass = rep.ValidHours > 0 && rep.AllHoursWithinCeiling && rep.CaptureDeltaPP >= Q6CaptureFloorDeltaPP
+	for i := range buckets {
+		hb := buckets[i].summary
+		if hb.ValidWindows == 0 {
+			hb.Valid = false
+			hb.WithinCeiling = true
+			hb.InvalidReason = fmt.Sprintf("all %d window(s) invalidated by mihomo counter reset", hb.InvalidWindows)
+			rep.InvalidHours++
+		} else {
+			hb.Valid = true
+			if hb.InvalidWindows > 0 {
+				hb.InvalidReason = fmt.Sprintf("%d/%d window(s) invalidated by mihomo counter reset", hb.InvalidWindows, hb.ValidWindows+hb.InvalidWindows)
+			}
+			hb.OhmUploadRatio = ratioPct(hb.OhmUpload, hb.TruthUpload)
+			hb.OhmDownloadRatio = ratioPct(hb.OhmDownload, hb.TruthDownload)
+			hb.NekoUploadRatio = ratioPct(hb.NekoUpload, hb.TruthUpload)
+			hb.NekoDownloadRatio = ratioPct(hb.NekoDownload, hb.TruthDownload)
+			hb.OhmTotalCapturePct = ratioPct(hb.OhmUpload+hb.OhmDownload, hb.TruthUpload+hb.TruthDownload)
+			hb.NekoTotalCapturePct = ratioPct(hb.NekoUpload+hb.NekoDownload, hb.TruthUpload+hb.TruthDownload)
+			rep.ValidHours++
+		}
+		rep.Hours = append(rep.Hours, hb)
+	}
 
-	_ = loc
+	if rep.ValidWindows > 0 {
+		rep.OhmUploadCapturePct = ratioPct(rep.OhmUpload, rep.TruthUpload)
+		rep.OhmDownloadCapturePct = ratioPct(rep.OhmDownload, rep.TruthDownload)
+		rep.OhmTotalCapturePct = ratioPct(rep.OhmUpload+rep.OhmDownload, rep.TruthUpload+rep.TruthDownload)
+		rep.NekoUploadCapturePct = ratioPct(rep.NekoUpload, rep.TruthUpload)
+		rep.NekoDownloadCapturePct = ratioPct(rep.NekoDownload, rep.TruthDownload)
+		rep.NekoTotalCapturePct = ratioPct(rep.NekoUpload+rep.NekoDownload, rep.TruthUpload+rep.TruthDownload)
+		rep.CaptureDeltaPP = round2(rep.OhmTotalCapturePct - rep.NekoTotalCapturePct)
+	}
+	rep.Q6CriteriaPass = rep.ValidWindows > 0 && rep.AllWindowsWithinCeiling && rep.CaptureDeltaPP >= Q6CaptureFloorDeltaPP
+
 	return rep, nil
+}
+
+func sumMinuteRange(m map[string]minuteRow, startMin, endMin time.Time) (up, down int64, count int) {
+	if !endMin.After(startMin) {
+		return 0, 0, 0
+	}
+	count = int(endMin.Sub(startMin) / time.Minute)
+	if len(m) == 0 {
+		return 0, 0, count
+	}
+	if count <= len(m) {
+		for cur := startMin.UTC(); cur.Before(endMin); cur = cur.Add(time.Minute) {
+			if r, ok := m[cur.Format("2006-01-02T15:04:00")]; ok {
+				up += r.up
+				down += r.down
+			}
+		}
+		return up, down, count
+	}
+	startKey := startMin.UTC().Format("2006-01-02T15:04:00")
+	endKey := endMin.UTC().Format("2006-01-02T15:04:00")
+	for k, r := range m {
+		if k >= startKey && k < endKey {
+			up += r.up
+			down += r.down
+		}
+	}
+	return up, down, count
+}
+
+func withinCeiling(interior, truth int64) bool {
+	if truth < 0 || interior < 0 {
+		return false
+	}
+	if truth == 0 {
+		return interior == 0
+	}
+	if truth <= math.MaxInt64/1001 && interior <= math.MaxInt64/1000 {
+		return interior*1000 <= truth*1001
+	}
+	return float64(interior) <= float64(truth)*Q6CeilingRatio
+}
+
+func ceilingRatioPct(interior, truth int64) float64 {
+	if truth <= 0 {
+		if interior <= 0 {
+			return 0
+		}
+		return 999.99
+	}
+	return round2(float64(interior) / float64(truth) * 100.0)
 }
 
 func ratioPct(part, truth int64) float64 {
@@ -491,31 +650,39 @@ func formatQ6TextSection(sb *strings.Builder, r *CompareReport) {
 	if r.GroundTruth != nil {
 		gt := r.GroundTruth
 		verdict := "PASS"
-		if !gt.Q6CriteriaPass {
+		if gt.ValidWindows == 0 && gt.InvalidWindows == 0 {
+			verdict = "NO_DATA"
+		} else if !gt.Q6CriteriaPass {
 			verdict = "FAIL"
 		}
 		fmt.Fprintf(sb, "\n6. Ground-Truth Capture & Ceiling Check (qa.md Q6) [%s]:\n", verdict)
-		fmt.Fprintf(sb, "   valid_hours=%d invalid_hours=%d samples=%d all_within_100.1%%=%v\n",
-			gt.ValidHours, gt.InvalidHours, gt.SamplesLoaded, gt.AllHoursWithinCeiling)
-		if gt.ValidHours > 0 {
+		fmt.Fprintf(sb, "   windows: valid=%d invalid=%d (hours: valid=%d invalid=%d) samples=%d all_within_100.1%%=%v\n",
+			gt.ValidWindows, gt.InvalidWindows, gt.ValidHours, gt.InvalidHours, gt.SamplesLoaded, gt.AllWindowsWithinCeiling)
+		if gt.ValidWindows > 0 {
 			fmt.Fprintf(sb, "   Total Capture : ohmynet=%.2f%% (up=%.2f%% down=%.2f%%) vs neko=%.2f%% (up=%.2f%% down=%.2f%%) | delta=%+.2fpp (>=-0.50pp)\n",
 				gt.OhmTotalCapturePct, gt.OhmUploadCapturePct, gt.OhmDownloadCapturePct,
 				gt.NekoTotalCapturePct, gt.NekoUploadCapturePct, gt.NekoDownloadCapturePct,
 				gt.CaptureDeltaPP)
 			for _, h := range gt.Hours {
+				totalW := h.ValidWindows + h.InvalidWindows
 				if !h.Valid {
-					fmt.Fprintf(sb, "     %s : INVALID (%s)\n", h.HourLocal, h.InvalidReason)
+					fmt.Fprintf(sb, "     %s (w=0/%d) : INVALID (%s)\n", h.HourLocal, totalW, h.InvalidReason)
 					continue
 				}
 				tag := "OK"
 				if !h.WithinCeiling {
-					tag = "EXCEEDED>100.1%"
+					tag = fmt.Sprintf("EXCEEDED>100.1%% (%d win)", h.ExceededWindows)
 				}
-				fmt.Fprintf(sb, "     %s : truth_dn=%d ohm=%.2f%% neko=%.2f%% | truth_up=%d ohm=%.2f%% neko=%.2f%% [%s]\n",
-					h.HourLocal, h.TruthDownload, h.OhmDownloadRatio, h.NekoDownloadRatio,
-					h.TruthUpload, h.OhmUploadRatio, h.NekoUploadRatio, tag)
+				fmt.Fprintf(sb, "     %s (w=%d/%d) : truth_dn=%d ohm=%.2f%% neko=%.2f%% | truth_up=%d ohm=%.2f%% neko=%.2f%% | max_ceil=%.2f%% [%s]\n",
+					h.HourLocal, h.ValidWindows, totalW, h.TruthDownload, h.OhmDownloadRatio, h.NekoDownloadRatio,
+					h.TruthUpload, h.OhmUploadRatio, h.NekoUploadRatio, h.MaxWindowCeilingPct, tag)
+			}
+		}
+		if len(gt.ExceededWindows) > 0 {
+			fmt.Fprintf(sb, "   Exceeded Windows (>100.1%% interior ceiling):\n")
+			for _, ew := range gt.ExceededWindows {
+				fmt.Fprintf(sb, "     - %s\n", ew)
 			}
 		}
 	}
-	_ = math.Abs
 }

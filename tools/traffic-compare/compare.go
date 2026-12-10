@@ -331,18 +331,36 @@ func RunCompare(ctx context.Context, opts CompareOptions) (*CompareReport, error
 		return nil, fmt.Errorf("query hourly comparison: %w", err)
 	}
 
-	// 4.5 qa.md Q6：逐分钟偏差与相位分布，以及可选的 mihomo 全局累计真值核验。
-	var minuteDiffs *MinuteDiffSummary
-	if !useHourly {
-		if md, mdErr := queryMinuteDiffSummary(ctx, nekoDB, ohmDB, backendID, instanceID, opts.StartUTC, opts.EndUTC, opts.Location); mdErr == nil {
-			minuteDiffs = md
+	// 4.5 qa.md Q6 & Q6 补充：逐分钟偏差与相位分布，以及基于采样边界的 minute_stats 真值核验。
+	var (
+		nMinMap     map[string]minuteRow
+		oMinMap     map[string]minuteRow
+		minuteDiffs *MinuteDiffSummary
+	)
+	totalsPath := strings.TrimSpace(opts.TotalsJSONLPath)
+	if !useHourly || totalsPath != "" {
+		minStartKey := opts.StartUTC.UTC().Truncate(time.Minute).Format("2006-01-02T15:04:00")
+		minEndKey := opts.EndUTC.UTC().Truncate(time.Minute).Format("2006-01-02T15:04:00")
+		var mErr error
+		nMinMap, mErr = queryMinuteStatsMap(ctx, nekoDB, "backend_id", backendID, minStartKey, minEndKey)
+		if mErr != nil && totalsPath != "" {
+			return nil, fmt.Errorf("query neko minute_stats for ground truth: %w", mErr)
+		}
+		if mErr == nil {
+			oMinMap, mErr = queryMinuteStatsMap(ctx, ohmDB, "instance_id", instanceID, minStartKey, minEndKey)
+			if mErr != nil && totalsPath != "" {
+				return nil, fmt.Errorf("query ohmynet minute_stats for ground truth: %w", mErr)
+			}
+		}
+		if mErr == nil && !useHourly {
+			minuteDiffs = buildMinuteDiffSummary(ctx, nekoDB, ohmDB, backendID, instanceID, nMinMap, oMinMap, opts.Location)
 		}
 	}
 	var groundTruth *GroundTruthReport
-	if tp := strings.TrimSpace(opts.TotalsJSONLPath); tp != "" {
-		gt, gtErr := evaluateGroundTruth(tp, hourly, opts.Location)
+	if totalsPath != "" {
+		gt, gtErr := evaluateGroundTruth(totalsPath, nMinMap, oMinMap, opts.StartUTC, opts.EndUTC, opts.Location)
 		if gtErr != nil {
-			return nil, fmt.Errorf("evaluate ground truth %q: %w", tp, gtErr)
+			return nil, fmt.Errorf("evaluate ground truth %q: %w", totalsPath, gtErr)
 		}
 		groundTruth = gt
 	}
