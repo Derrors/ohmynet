@@ -73,6 +73,35 @@ var AllowedRuntimePlugins = map[string]bool{
 	v1.PluginUnixDomainSocket: true,
 }
 
+// AllowedRuntimeAuthMethods 为本阶段运行期允许的认证方式白名单（oidc 禁用，Q1 #2）。
+var AllowedRuntimeAuthMethods = map[string]bool{
+	"token": true,
+	"none":  true,
+}
+
+// AllStoredProtocols 为数据模型与导入导出保留支持的全部 frp 传输协议。
+var AllStoredProtocols = map[string]bool{
+	"tcp": true, "websocket": true, "wss": true, "kcp": true, "quic": true,
+}
+
+// AllStoredAuthMethods 为数据模型与导入导出保留支持的全部 frp 认证方式。
+var AllStoredAuthMethods = map[string]bool{
+	"token": true, "oidc": true, "none": true,
+}
+
+// AllStoredPlugins 为数据模型与导入导出保留支持的全部 frp 客户端插件。
+var AllStoredPlugins = map[string]bool{
+	v1.PluginHTTPS2HTTP:       true,
+	v1.PluginHTTPS2HTTPS:      true,
+	v1.PluginHTTP2HTTP:        true,
+	v1.PluginHTTP2HTTPS:       true,
+	v1.PluginTLS2Raw:          true,
+	v1.PluginStaticFile:       true,
+	v1.PluginUnixDomainSocket: true,
+	v1.PluginHTTPProxy:        true,
+	v1.PluginSocks5:           true,
+}
+
 // AllStoredProxyTypes 为数据模型与导入导出保留支持的全部 podux 代理类型。
 var AllStoredProxyTypes = map[string]bool{
 	"tcp": true, "udp": true, "http": true, "https": true,

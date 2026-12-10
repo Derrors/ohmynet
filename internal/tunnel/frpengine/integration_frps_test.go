@@ -212,7 +212,7 @@ func startInProcessFRPS(t *testing.T, bindAddr, token, certPEM, keyPEM string, w
 	// 等待 frps 端口监听就绪
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		c, err := net.DialTimeout("tcp", net.JoinHostPort(bindAddr, fmt.Sprintf("%d", bindPort)), 100*time.Millisecond)
+		c, err := (&net.Dialer{Timeout: 100 * time.Millisecond}).DialContext(context.Background(), "tcp", net.JoinHostPort(bindAddr, fmt.Sprintf("%d", bindPort)))
 		if err == nil {
 			_ = c.Close()
 			return f
@@ -276,7 +276,7 @@ func startObservedForwarder(t *testing.T, targetAddr string, terminateOuterTLS b
 				}
 				mu.Unlock()
 
-				up, err := net.DialTimeout("tcp", targetAddr, 2*time.Second)
+				up, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(context.Background(), "tcp", targetAddr)
 				if err != nil {
 					return
 				}
@@ -705,7 +705,7 @@ func TestInProcessFRPSE2EAndHotReloadPreservesExistingConnections(t *testing.T) 
 	}
 
 	// 建立 tcp-1 长连接并先发一帧
-	longConn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", remotePort1), 2*time.Second)
+	longConn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(context.Background(), "tcp", fmt.Sprintf("127.0.0.1:%d", remotePort1))
 	if err != nil {
 		t.Fatalf("dial tcp-1 remote port: %v", err)
 	}
@@ -758,7 +758,7 @@ func TestInProcessFRPSE2EAndHotReloadPreservesExistingConnections(t *testing.T) 
 	}
 
 	// 验证 tcp-2 通
-	c2, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", remotePort2), 2*time.Second)
+	c2, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(context.Background(), "tcp", fmt.Sprintf("127.0.0.1:%d", remotePort2))
 	if err != nil {
 		t.Fatalf("dial tcp-2 failed: %v", err)
 	}

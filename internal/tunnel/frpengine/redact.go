@@ -54,6 +54,10 @@ func findPlaintextSecret(v any, path string) (string, bool) {
 				childPath = path + "." + k
 			}
 			if IsSecretKey(k) {
+				// loadBalancer.groupKey 尚未拆分为独立密钥库列，允许存入 options（脱敏导出时仍由 Redact 替换为 <redacted>）。
+				if normalizedSecretKey(k) == "groupkey" && strings.HasSuffix(strings.ToLower(path), "loadbalancer") {
+					continue
+				}
 				if s, ok := val.(string); ok && strings.TrimSpace(s) != "" {
 					return childPath, true
 				}

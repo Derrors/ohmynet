@@ -131,6 +131,95 @@ func (m *Manager) ResolverWithUpstreams(upstreams []string, timeout time.Duratio
 	return NewResolver(upstreams, srcV4, srcV6, timeout, m.tracer)
 }
 
+// ResolveHost 按 netx 统一规则解析主机名或校验 IP 字面量：
+//   - IP 字面量：校验非 fake-ip 后直接返回；
+//   - 单标签本地主机名（无点号，如 localhost 或容器名）：使用容器/系统本地解析并强制拦截 fake-ip；
+//   - 带点号的域名：仅通过绑定物理出口源地址的自建 DNS 解析器查询，并强制拦截 fake-ip。
+func (m *Manager) ResolveHost(ctx context.Context, host string, family int, timeout time.Duration) ([]netip.Addr, error) {
+	trimmed := strings.TrimSpace(strings.TrimSuffix(host, "."))
+	if trimmed == "" {
+		return nil, errors.New("empty host")
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+
+	var ips []netip.Addr
+	if ip, err := netip.ParseAddr(trimmed); err == nil {
+		ips = []netip.Addr{ip.Unmap()}
+	} else if !strings.Contains(trimmed, ".") {
+		lookupFn := m.localHostLookup
+		if lookupFn == nil {
+			lookupFn = func(lctx context.Context, h string) ([]netip.Addr, error) {
+				return net.DefaultResolver.LookupNetIP(lctx, "ip", h)
+			}
+		}
+		lctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		var lerr error
+		ips, lerr = lookupFn(lctx, trimmed)
+		if lerr != nil {
+			if m.tracer.Enabled() {
+				m.tracer.Log(TraceEvent{
+					Kind:       "dns",
+					Proto:      "system-local",
+					Host:       trimmed,
+					LocalAddr:  "system",
+					RemoteAddr: "system",
+					Err:        lerr.Error(),
+				})
+			}
+			return nil, fmt.Errorf("resolve local host %q: %w", host, lerr)
+		}
+		if m.tracer.Enabled() {
+			ipStrs := make([]string, 0, len(ips))
+			for _, ip := range ips {
+				ipStrs = append(ipStrs, ip.Unmap().String())
+			}
+			m.tracer.Log(TraceEvent{
+				Kind:       "dns",
+				Proto:      "system-local",
+				Host:       trimmed,
+				LocalAddr:  "system",
+				RemoteAddr: strings.Join(ipStrs, ","),
+			})
+		}
+	} else {
+		var rerr error
+		ips, rerr = m.Resolver(timeout).LookupIP(ctx, trimmed, family)
+		if rerr != nil {
+			return nil, fmt.Errorf("resolve %q: %w", host, rerr)
+		}
+	}
+
+	seen := make(map[netip.Addr]struct{}, len(ips))
+	out := make([]netip.Addr, 0, len(ips))
+	for _, raw := range ips {
+		ip := raw.Unmap()
+		if !ip.IsValid() {
+			continue
+		}
+		if IsFakeIP(ip) {
+			return nil, fmt.Errorf("%w: target %s resolved to %s", ErrDNSFakeIPHijack, host, ip)
+		}
+		if family == FamilyV4 && !ip.Is4() {
+			continue
+		}
+		if family == FamilyV6 && !ip.Is6() {
+			continue
+		}
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		out = append(out, ip)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no IP addresses resolved for %q (family=%d)", host, family)
+	}
+	return out, nil
+}
+
 // HTTPClientOptions 配置绑定源地址的 HTTP 客户端行为。
 type HTTPClientOptions struct {
 	Timeout              time.Duration
