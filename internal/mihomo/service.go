@@ -24,13 +24,15 @@ type SecretStore interface {
 	Resolve(ctx context.Context, id string) (string, error)
 }
 
-// InstanceHooks 允许下游模块（如 traffic）监听 mihomo 实例的增删改生命周期事件。
+// InstanceHooks 允许下游模块（如 traffic、managed）监听 mihomo 实例的增删改生命周期事件。
 type InstanceHooks struct {
 	// OnInstanceChanged 在实例创建或更新后调用。
 	OnInstanceChanged func(dto InstanceDTO)
 	// OnBeforeDelete 在删除实例记录前调用：应先停止采集并等待最后一次刷盘完成，
 	// 若 deleteTraffic 为 true 则在同一事务内清理该实例的流量数据。
 	OnBeforeDelete func(ctx context.Context, instanceID string, deleteTraffic bool) error
+	// OnAfterDelete 在实例记录删除成功后调用（建议 3：避免删实例失败时提前清除托管条目与快照）。
+	OnAfterDelete func(ctx context.Context, instanceID string, deleteTraffic bool) error
 }
 
 // ServiceConfig 配置 mihomo 实例管理与共享连接服务。
@@ -153,6 +155,27 @@ func (s *Service) NotifySecretChanged(secretID string) {
 		}
 		s.hub.NotifyInstanceChanged(r.Id)
 	}
+}
+
+// FindSecretReferences 返回所有引用了指定密钥 ID 的 mihomo 实例名称（供 secret.Service 删除前检查，S13）。
+func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]string, error) {
+	secretID = strings.TrimSpace(secretID)
+	if secretID == "" || s.app == nil {
+		return nil, nil
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	if err != nil {
+		return nil, nil
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).Where(dbx.HashExp{"secret": secretID}).All(&recs); err != nil {
+		return nil, err
+	}
+	refs := make([]string, 0, len(recs))
+	for _, r := range recs {
+		refs = append(refs, fmt.Sprintf("mihomo_instance:%s", r.GetString("name")))
+	}
+	return refs, nil
 }
 
 // ResolveConnectionConfig 实现 ConfigResolver：按需从 PocketBase 读取配置并从密钥库解析 secret。
@@ -285,12 +308,18 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	if in.CollectTraffic != nil {
 		collectTraffic = *in.CollectTraffic
 	}
+	manageConfig := false
+	if in.ManageConfig != nil {
+		manageConfig = *in.ManageConfig
+	}
 
 	rec := core.NewRecord(col)
 	rec.Set("name", name)
 	rec.Set("controller_url", ctrlURL)
 	rec.Set("secret", secretID)
 	rec.Set("config_path", strings.TrimSpace(in.ConfigPath.Value))
+	rec.Set("reload_path", strings.TrimSpace(in.ReloadPath.Value))
+	rec.Set("manage_config", manageConfig)
 	rec.Set("enabled", enabled)
 	rec.Set("collect_traffic", collectTraffic)
 
@@ -309,6 +338,7 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 			"controller_url":  dto.ControllerURL,
 			"enabled":         dto.Enabled,
 			"collect_traffic": dto.CollectTraffic,
+			"manage_config":   dto.ManageConfig,
 			"has_secret":      dto.Secret != "",
 		},
 		IP: ip,
@@ -347,6 +377,10 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	if in.ConfigPath.Set {
 		configPath = strings.TrimSpace(in.ConfigPath.Value)
 	}
+	reloadPath := rec.GetString("reload_path")
+	if in.ReloadPath.Set {
+		reloadPath = strings.TrimSpace(in.ReloadPath.Value)
+	}
 
 	col := rec.Collection()
 	if exists, err := s.nameExists(col, name, rec.Id); err != nil {
@@ -355,10 +389,15 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 		return nil, fmt.Errorf("%w: mihomo instance name %q already exists", ErrConflict, name)
 	}
 
+	prevManageConfig := rec.GetBool("manage_config")
 	rec.Set("name", name)
 	rec.Set("controller_url", ctrlURL)
 	rec.Set("secret", secretID)
 	rec.Set("config_path", configPath)
+	rec.Set("reload_path", reloadPath)
+	if in.ManageConfig != nil {
+		rec.Set("manage_config", *in.ManageConfig)
+	}
 	if in.Enabled != nil {
 		rec.Set("enabled", *in.Enabled)
 	}
@@ -376,19 +415,24 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	}
 	s.hub.NotifyInstanceChanged(rec.Id)
 	s.notifyChanged(dto)
+	auditDetail := map[string]any{
+		"name":            dto.Name,
+		"controller_url":  dto.ControllerURL,
+		"enabled":         dto.Enabled,
+		"collect_traffic": dto.CollectTraffic,
+		"manage_config": map[string]any{
+			"from": prevManageConfig,
+			"to":   dto.ManageConfig,
+		},
+		"has_secret": dto.Secret != "",
+	}
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: "mihomo.instance.update",
 		Target: rec.Id,
 		Result: audit.ResultOK,
-		Detail: map[string]any{
-			"name":            dto.Name,
-			"controller_url":  dto.ControllerURL,
-			"enabled":         dto.Enabled,
-			"collect_traffic": dto.CollectTraffic,
-			"has_secret":      dto.Secret != "",
-		},
-		IP: ip,
+		Detail: auditDetail,
+		IP:     ip,
 	})
 	return &dto, nil
 }
@@ -422,6 +466,14 @@ func (s *Service) DeleteInstance(ctx context.Context, actor, ip, id string, dele
 	// 3. 删除实例记录并写入审计日志。
 	if err := s.app.Delete(rec); err != nil {
 		return fmt.Errorf("delete mihomo instance: %w", err)
+	}
+	// 4. 实例删除成功后再通知下游执行级联清理（如托管条目与加密快照），避免删实例失败提前丢数据（建议 3）。
+	for _, h := range hooks {
+		if h.OnAfterDelete != nil {
+			if hookErr := h.OnAfterDelete(ctx, id, deleteTraffic); hookErr != nil {
+				s.logger.Warn("post-delete cleanup hook failed for mihomo instance", "instance_id", id, "error", hookErr)
+			}
+		}
 	}
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
@@ -537,6 +589,8 @@ func (s *Service) recordToDTO(ctx context.Context, r *core.Record) InstanceDTO {
 		Secret:         secID,
 		SecretName:     secName,
 		ConfigPath:     r.GetString("config_path"),
+		ReloadPath:     r.GetString("reload_path"),
+		ManageConfig:   r.GetBool("manage_config"),
 		Enabled:        r.GetBool("enabled"),
 		CollectTraffic: r.GetBool("collect_traffic"),
 		Created:        r.GetString("created"),

@@ -1,8 +1,13 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,21 +60,62 @@ func (s *FakeStore) Snapshot(providerID string) []Record {
 	return out
 }
 
-// FakeProvider 是内存模拟 DDNS 服务商实现。
+// FakeProviderOptions 配置 fake 服务商（支持可选的 pebble-challtestsrv 管理 API 同步）。
+type FakeProviderOptions struct {
+	ProviderID      string
+	Store           *FakeStore
+	ChalltestsrvURL string       // 如 http://127.0.0.1:8055；为空时仅使用内存存储
+	HTTPClient      *http.Client // 来自 netx.Manager，仅在 ChalltestsrvURL 非空时使用
+}
+
+// FakeProvider 是内存模拟 DDNS / ACME DNS-01 服务商实现。
+// 当配置了 ChalltestsrvURL 时，AddTXT / RemoveTXT 还会同步到 pebble-challtestsrv 管理 API。
 type FakeProvider struct {
-	providerID string
-	store      *FakeStore
+	providerID      string
+	store           *FakeStore
+	challtestsrvURL string
+	httpClient      *http.Client
 }
 
 // NewFakeProvider 创建指向共享 FakeStore 的模拟服务商。
 func NewFakeProvider(providerID string, store *FakeStore) *FakeProvider {
+	return NewFakeProviderWithOptions(FakeProviderOptions{
+		ProviderID: providerID,
+		Store:      store,
+	})
+}
+
+// NewFakeProviderWithOptions 创建带可选 challtestsrv 同步能力的模拟服务商。
+func NewFakeProviderWithOptions(opts FakeProviderOptions) *FakeProvider {
+	store := opts.Store
 	if store == nil {
 		store = NewFakeStore()
 	}
 	return &FakeProvider{
-		providerID: providerID,
-		store:      store,
+		providerID:      opts.ProviderID,
+		store:           store,
+		challtestsrvURL: strings.TrimRight(strings.TrimSpace(opts.ChalltestsrvURL), "/"),
+		httpClient:      opts.HTTPClient,
 	}
+}
+
+type fakeCredentialJSON struct {
+	ChalltestsrvURL string `json:"challtestsrv_url"`
+}
+
+func parseFakeChalltestsrvURL(credentialPlaintext, fallback string) string {
+	trimmed := strings.TrimSpace(credentialPlaintext)
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed fakeCredentialJSON
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+			if u := strings.TrimRight(strings.TrimSpace(parsed.ChalltestsrvURL), "/"); u != "" {
+				if parsedURL, err := url.Parse(u); err == nil && (parsedURL.Scheme == "http" || parsedURL.Scheme == "https") && parsedURL.Host != "" {
+					return u
+				}
+			}
+		}
+	}
+	return strings.TrimRight(strings.TrimSpace(fallback), "/")
 }
 
 // Type 返回服务商类型标识 "fake"。
@@ -160,6 +206,123 @@ func (p *FakeProvider) Delete(_ context.Context, rec Record) error {
 		if existing.Zone == normZone && existing.Name == fqdn && (rt == "" || existing.Type == rt) {
 			delete(bucket, id)
 		}
+	}
+	return nil
+}
+
+// AddTXT 新增一条 TXT 记录（严格按值共存，不覆盖同 FQDN 的其他 TXT 记录）。
+// 若配置了 pebble-challtestsrv 管理 API，同时调用 POST /set-txt。
+func (p *FakeProvider) AddTXT(ctx context.Context, zone, fqdn, value string, ttl int) error {
+	normZone, normFQDN, _, err := NormalizeZoneAndName(zone, fqdn)
+	if err != nil {
+		return err
+	}
+	val := NormalizeTXTValue(value)
+	if val == "" {
+		return fmt.Errorf("fake AddTXT: value is required")
+	}
+	if ttl <= 0 {
+		ttl = 60
+	}
+
+	if p.challtestsrvURL != "" {
+		if err := p.postChalltestsrv(ctx, "/set-txt", map[string]string{
+			"host":  normFQDN + ".",
+			"value": val,
+		}); err != nil {
+			return err
+		}
+	}
+
+	p.store.mu.Lock()
+	defer p.store.mu.Unlock()
+	if p.store.records[p.providerID] == nil {
+		p.store.records[p.providerID] = make(map[string]Record)
+	}
+	bucket := p.store.records[p.providerID]
+	for _, existing := range bucket {
+		if existing.Zone == normZone && existing.Name == normFQDN && existing.Type == "TXT" && NormalizeTXTValue(existing.Value) == val {
+			return nil
+		}
+	}
+	id := fmt.Sprintf("fake-txt-%d", p.store.seq.Add(1))
+	bucket[id] = Record{
+		ID:    id,
+		Zone:  normZone,
+		Name:  normFQDN,
+		Type:  "TXT",
+		Value: val,
+		TTL:   ttl,
+	}
+	return nil
+}
+
+// RemoveTXT 仅删除值完全匹配的 TXT 记录；保留同 FQDN 下其他值。
+// 若配置了 pebble-challtestsrv 管理 API，先清理该 host 再重放剩余活跃值，避免 /clear-txt 误删并发挑战值。
+func (p *FakeProvider) RemoveTXT(ctx context.Context, zone, fqdn, value string) error {
+	normZone, normFQDN, _, err := NormalizeZoneAndName(zone, fqdn)
+	if err != nil {
+		return err
+	}
+	want := NormalizeTXTValue(value)
+	if want == "" {
+		return nil
+	}
+
+	p.store.mu.Lock()
+	bucket := p.store.records[p.providerID]
+	for id, existing := range bucket {
+		if existing.Zone == normZone && existing.Name == normFQDN && existing.Type == "TXT" && NormalizeTXTValue(existing.Value) == want {
+			delete(bucket, id)
+		}
+	}
+	var remaining []string
+	for _, existing := range bucket {
+		if existing.Name == normFQDN && existing.Type == "TXT" {
+			remaining = append(remaining, existing.Value)
+		}
+	}
+	p.store.mu.Unlock()
+
+	if p.challtestsrvURL != "" {
+		if err := p.postChalltestsrv(ctx, "/clear-txt", map[string]string{
+			"host": normFQDN + ".",
+		}); err != nil {
+			return err
+		}
+		for _, remVal := range remaining {
+			if err := p.postChalltestsrv(ctx, "/set-txt", map[string]string{
+				"host":  normFQDN + ".",
+				"value": remVal,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (p *FakeProvider) postChalltestsrv(ctx context.Context, endpoint string, payload map[string]string) error {
+	if p.httpClient == nil {
+		return fmt.Errorf("fake challtestsrv mode requires a netx http client")
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.challtestsrvURL+endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("challtestsrv %s failed: %w", endpoint, err)
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("challtestsrv %s returned HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
 }

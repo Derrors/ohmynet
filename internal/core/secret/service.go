@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
@@ -21,17 +22,20 @@ import (
 const (
 	masterKeyFingerprintParamID = "ohmynet_master_key_fingerprint"
 
-	// 密钥类型枚举值（R2）。
-	KindMihomo     = "mihomo"
-	KindGeoIP      = "geoip"
-	KindMaxMind    = "maxmind"
-	KindCloudflare = "cloudflare"
-	KindAliyun     = "aliyun"
-	KindDNSPod     = "dnspod"
-	KindGeneric    = "generic"
+	// 密钥类型枚举值（R2 / M3a）。
+	KindMihomo      = "mihomo"
+	KindGeoIP       = "geoip"
+	KindMaxMind     = "maxmind"
+	KindCloudflare  = "cloudflare"
+	KindAliyun      = "aliyun"
+	KindDNSPod      = "dnspod"
+	KindACMEAccount = "acme_account"
+	KindTLSKey      = "tls_key"
+	KindBasicAuth   = "basic_auth"
+	KindGeneric     = "generic"
 )
 
-// AllowedKinds 定义新建和修改密钥时允许的 kind 枚举值（R2）。
+// AllowedKinds 定义新建和修改密钥时允许的 kind 枚举值（R2 / M3a）。
 var AllowedKinds = []string{
 	KindMihomo,
 	KindGeoIP,
@@ -39,17 +43,23 @@ var AllowedKinds = []string{
 	KindCloudflare,
 	KindAliyun,
 	KindDNSPod,
+	KindACMEAccount,
+	KindTLSKey,
+	KindBasicAuth,
 	KindGeneric,
 }
 
 var allowedKindsSet = map[string]bool{
-	KindMihomo:     true,
-	KindGeoIP:      true,
-	KindMaxMind:    true,
-	KindCloudflare: true,
-	KindAliyun:     true,
-	KindDNSPod:     true,
-	KindGeneric:    true,
+	KindMihomo:      true,
+	KindGeoIP:       true,
+	KindMaxMind:     true,
+	KindCloudflare:  true,
+	KindAliyun:      true,
+	KindDNSPod:      true,
+	KindACMEAccount: true,
+	KindTLSKey:      true,
+	KindBasicAuth:   true,
+	KindGeneric:     true,
 }
 
 var (
@@ -63,7 +73,34 @@ var (
 	ErrMasterKeyMismatch = errors.New("master key mismatch: restore the original master key before creating or updating secret values")
 	// ErrScopeMismatch 表示调用模块无权引用或解密该 kind 的密钥（S7、R2）。
 	ErrScopeMismatch = errors.New("secret kind does not match caller module scope")
+	// ErrImmutableSecret 表示系统自动生成的私钥类密钥（tls_key、acme_account）禁止通过 API 修改 kind 或密文值（M3a S2）。
+	ErrImmutableSecret = errors.New("system-managed secret kind and value cannot be modified")
+	// ErrInUse 表示密钥仍被其他业务资源引用，拒绝删除（M3a S13）。
+	ErrInUse = errors.New("secret is still referenced by active resources")
 )
+
+// InUseError 携带阻止删除密钥的引用对象列表。
+type InUseError struct {
+	SecretID   string   `json:"secret_id"`
+	References []string `json:"references"`
+}
+
+func (e *InUseError) Error() string {
+	return fmt.Sprintf("%s: %s", ErrInUse.Error(), strings.Join(e.References, ", "))
+}
+
+func (e *InUseError) Unwrap() error {
+	return ErrInUse
+}
+
+// RefChecker 由各业务模块注入，用于在删除密钥前检查是否存在活跃引用（遵循模块边界，secret 包不直接查业务表）。
+type RefChecker func(ctx context.Context, secretID string) ([]string, error)
+
+// IsSystemManagedKind 返回该 kind 是否为系统自动生成的托管私钥类型（禁止通过外部 API 修改 kind 或值）。
+func IsSystemManagedKind(kind string) bool {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	return k == KindTLSKey || k == KindACMEAccount
+}
 
 // IsValidKind 检查 kind 是否在允许的枚举集合内（大小写不敏感）。
 func IsValidKind(kind string) bool {
@@ -85,15 +122,19 @@ func ValidateKind(raw string, allowEmpty bool) (string, error) {
 	return k, nil
 }
 
-// ExpectedKindHint 返回指定模块期望的密钥 kind 提示文本（用于可操作错误消息，R2）。
+// ExpectedKindHint 返回指定模块期望的密钥 kind 提示文本（用于可操作错误消息，R2 / M3a）。
 func ExpectedKindHint(module string) string {
 	switch strings.ToLower(strings.TrimSpace(module)) {
-	case "mihomo":
+	case "mihomo", "mihomo_config":
 		return KindMihomo
 	case "geoip":
 		return KindMaxMind + " 或 " + KindGeoIP
 	case "ddns":
 		return KindCloudflare + "/" + KindAliyun + "/" + KindDNSPod + "/" + KindGeneric
+	case "acme":
+		return KindACMEAccount + "/" + KindTLSKey + "/" + KindCloudflare + "/" + KindAliyun + "/" + KindDNSPod + "/" + KindGeneric
+	case "ingress":
+		return KindTLSKey + " 或 " + KindBasicAuth
 	default:
 		return KindGeneric
 	}
@@ -110,22 +151,39 @@ func ScopeMismatchError(module, secretID, actualKind string) error {
 		ErrScopeMismatch, expected, secretID, actual, module)
 }
 
-// IsKindAllowedForModule 校验密钥类型（kind）是否允许被指定业务模块引用与解密（S7）：
-//   - mihomo：仅允许 kind == "mihomo"
+// IsKindAllowedForModule 校验密钥类型（kind）是否允许被指定业务模块引用与解密（S7 / M3a §3.1）：
+//   - mihomo / mihomo_config：仅允许 kind == "mihomo"
 //   - geoip：仅允许 kind == "geoip" 或 "maxmind"
-//   - ddns：禁止使用 mihomo / geoip / maxmind 专用密钥，其余 DNS 服务商、generic 或迁移保留的旧 DNS kind 允许
+//   - ddns：禁止使用 mihomo / geoip / maxmind / acme_account / tls_key / basic_auth 专用密钥，其余 DNS 服务商、generic 或迁移保留的旧 DNS kind 允许
+//   - acme：仅允许 acme_account、tls_key 与 DNS 服务商 kind（cloudflare / aliyun / dnspod / generic）
+//   - ingress：仅允许 tls_key、basic_auth
 func IsKindAllowedForModule(module, kind string) bool {
 	m := strings.ToLower(strings.TrimSpace(module))
 	k := strings.ToLower(strings.TrimSpace(kind))
 	switch m {
-	case "mihomo":
+	case "mihomo", "mihomo_config":
 		return k == KindMihomo
 	case "geoip":
 		return k == KindGeoIP || k == KindMaxMind
 	case "ddns":
-		return k != KindMihomo && k != KindGeoIP && k != KindMaxMind
+		return k != KindMihomo &&
+			k != KindGeoIP &&
+			k != KindMaxMind &&
+			k != KindACMEAccount &&
+			k != KindTLSKey &&
+			k != KindBasicAuth
+	case "acme":
+		switch k {
+		case KindACMEAccount, KindTLSKey, KindCloudflare, KindAliyun, KindDNSPod, KindGeneric:
+			return true
+		default:
+			return false
+		}
+	case "ingress":
+		return k == KindTLSKey || k == KindBasicAuth
 	default:
-		return true
+		// M3a S1：未知模块（含未携带 caller 的 "unknown"）绝不允许解密高敏私钥或入口认证凭据。
+		return k != KindTLSKey && k != KindACMEAccount && k != KindBasicAuth
 	}
 }
 
@@ -190,6 +248,19 @@ type Service struct {
 	key         *MasterKey
 	audit       audit.Recorder
 	keyMismatch bool
+
+	refCheckersMu sync.RWMutex
+	refCheckers   []RefChecker
+}
+
+// RegisterRefChecker 注册删除密钥前的跨模块引用检查回调（M3a S13）。
+func (s *Service) RegisterRefChecker(fn RefChecker) {
+	if fn == nil {
+		return
+	}
+	s.refCheckersMu.Lock()
+	s.refCheckers = append(s.refCheckers, fn)
+	s.refCheckersMu.Unlock()
 }
 
 // NewService 创建密钥库服务实例，并校验或初始化主密钥指纹。
@@ -340,6 +411,14 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	if err != nil {
 		return nil, err
 	}
+	valueToStore := in.Value
+	if kind == KindBasicAuth {
+		prepared, err := PrepareBasicAuthValue(in.Value)
+		if err != nil {
+			return nil, err
+		}
+		valueToStore = prepared
+	}
 
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSecrets)
 	if err != nil {
@@ -354,7 +433,7 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 
 	// 预先生成固定记录 ID，使加密 AAD 在首次保存前即与数据库记录 ID 绑定。
 	recordID := core.GenerateDefaultRandomId()
-	enc, err := encryptValue(s.key.Bytes, s.key.Version, recordID, in.Value)
+	enc, err := encryptValue(s.key.Bytes, s.key.Version, recordID, valueToStore)
 	if err != nil {
 		return nil, fmt.Errorf("encrypt secret: %w", err)
 	}
@@ -416,21 +495,45 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 			rec.Set("name", name)
 		}
 	}
+	prevKind := rec.GetString("kind")
+	effectiveKind := prevKind
 	if in.Kind != nil {
 		kind, err := ValidateKind(*in.Kind, false)
 		if err != nil {
 			return nil, err
 		}
+		if IsSystemManagedKind(prevKind) && kind != prevKind {
+			return nil, fmt.Errorf("%w: cannot change kind of system-managed secret %q from %q to %q", ErrImmutableSecret, rec.Id, prevKind, kind)
+		}
+		if !IsSystemManagedKind(prevKind) && IsSystemManagedKind(kind) {
+			return nil, fmt.Errorf("%w: cannot change secret kind to system-managed kind %q", ErrImmutableSecret, kind)
+		}
+		effectiveKind = kind
 		rec.Set("kind", kind)
 	}
 	if in.Description != nil {
 		rec.Set("description", strings.TrimSpace(*in.Description))
 	}
-	if in.Value != nil && *in.Value != "" {
+	hasNewValue := in.Value != nil && *in.Value != ""
+	if IsSystemManagedKind(prevKind) && hasNewValue {
+		return nil, fmt.Errorf("%w: cannot modify value of system-managed secret %q (%s)", ErrImmutableSecret, rec.Id, prevKind)
+	}
+	if effectiveKind == KindBasicAuth && prevKind != KindBasicAuth && !hasNewValue {
+		return nil, fmt.Errorf("%w: changing kind to basic_auth requires a new username/password value", ErrInvalidInput)
+	}
+	if hasNewValue {
 		if s.keyMismatch {
 			return nil, ErrMasterKeyMismatch
 		}
-		enc, err := encryptValue(s.key.Bytes, s.key.Version, rec.Id, *in.Value)
+		valueToStore := *in.Value
+		if effectiveKind == KindBasicAuth {
+			prepared, err := PrepareBasicAuthValue(*in.Value)
+			if err != nil {
+				return nil, err
+			}
+			valueToStore = prepared
+		}
+		enc, err := encryptValue(s.key.Bytes, s.key.Version, rec.Id, valueToStore)
 		if err != nil {
 			return nil, fmt.Errorf("encrypt secret: %w", err)
 		}
@@ -464,12 +567,31 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 	return &meta, nil
 }
 
-// Delete 删除指定密钥记录。
+// Delete 删除指定密钥记录；若仍被任何业务资源引用，返回 InUseError（HTTP 409）。
 func (s *Service) Delete(ctx context.Context, actor, ip, id string) error {
 	rec, err := s.findByID(id)
 	if err != nil {
 		return err
 	}
+
+	s.refCheckersMu.RLock()
+	checkers := append([]RefChecker(nil), s.refCheckers...)
+	s.refCheckersMu.RUnlock()
+	var refs []string
+	for _, fn := range checkers {
+		found, checkErr := fn(ctx, rec.Id)
+		if checkErr != nil {
+			return fmt.Errorf("check secret references: %w", checkErr)
+		}
+		refs = append(refs, found...)
+	}
+	if len(refs) > 0 {
+		return &InUseError{
+			SecretID:   rec.Id,
+			References: refs,
+		}
+	}
+
 	name := rec.GetString("name")
 	if err := s.app.Delete(rec); err != nil {
 		return fmt.Errorf("delete secret: %w", err)

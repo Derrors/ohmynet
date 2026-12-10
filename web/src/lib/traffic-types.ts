@@ -318,6 +318,8 @@ export interface MihomoInstanceDTO {
   secret: string;
   secret_name?: string;
   config_path: string;
+  reload_path?: string;
+  manage_config?: boolean;
   enabled: boolean;
   collect_traffic: boolean;
   created: string;
@@ -329,6 +331,8 @@ export interface MihomoInstanceInput {
   controller_url: string;
   secret?: string | null;
   config_path?: string | null;
+  reload_path?: string | null;
+  manage_config?: boolean;
   enabled?: boolean;
   collect_traffic?: boolean;
 }

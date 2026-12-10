@@ -193,10 +193,13 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate non-empty device mac")
 	}
 
-	// 验证回滚后再迁移可正常执行（含 M2b 设备、M2a 密钥补写、M2a 实例、M1 与 M0 全部迁移）。
+	// 验证回滚后再迁移可正常执行（含 M3a、M2b 设备、M2a 密钥补写、M2a 实例、M1 与 M0 全部迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(5); err != nil {
+	if _, err := runner.Down(6); err != nil {
 		t.Fatalf("migration down: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes); err == nil {
+		t.Fatalf("expected ingress_routes collection to be deleted on down migration")
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionDevices); err == nil {
 		t.Fatalf("expected devices collection to be deleted on down migration")
@@ -224,6 +227,9 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionDevices); err != nil {
 		t.Fatalf("expected devices collection after re-up: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes); err != nil {
+		t.Fatalf("expected ingress_routes collection after re-up: %v", err)
 	}
 }
 
@@ -355,5 +361,154 @@ func TestMigrationBackfillSecretKindsAndMultiModuleConflict(t *testing.T) {
 
 	if !strings.Contains(logBuf.String(), idConflict) || !strings.Contains(logBuf.String(), "multiple modules") {
 		t.Fatalf("expected warning log for multi-module conflict secret %s, got: %s", idConflict, logBuf.String())
+	}
+}
+
+func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
+	app := newTestApp(t)
+
+	// 1. 验证 snapshots 与 mihomo_instances 新增字段。
+	snapCol, err := app.FindCollectionByNameOrId(migrations.CollectionSnapshots)
+	if err != nil {
+		t.Fatalf("find snapshots: %v", err)
+	}
+	for _, field := range []string{"encrypted", "nonce", "key_version"} {
+		if snapCol.Fields.GetByName(field) == nil {
+			t.Fatalf("missing snapshots M3a field %q", field)
+		}
+	}
+	if f := snapCol.Fields.GetByName("nonce"); f == nil || !f.GetHidden() {
+		t.Fatalf("expected snapshots.nonce to be hidden")
+	}
+
+	mihomoCol, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	if err != nil {
+		t.Fatalf("find mihomo_instances: %v", err)
+	}
+	for _, field := range []string{"manage_config", "reload_path"} {
+		if mihomoCol.Fields.GetByName(field) == nil {
+			t.Fatalf("missing mihomo_instances M3a field %q", field)
+		}
+	}
+
+	// 2. 验证 M3a 新增的 5 个集合字段清单与 API 规则全为 nil（仅自定义 API 访问）。
+	m3aCollections := map[string][]string{
+		migrations.CollectionMihomoManagedEntries: {
+			"instance", "kind", "value", "owned_by", "note", "enabled", "created", "updated",
+		},
+		migrations.CollectionACMEAccounts: {
+			"ca", "directory_url", "email", "key", "registration_uri", "ca_bundle", "created", "updated",
+		},
+		migrations.CollectionCertificates: {
+			"domains", "account", "dns_provider", "key_type", "status", "cert_pem", "key",
+			"not_before", "not_after", "last_error", "fail_count", "next_attempt_at",
+			"daily_attempts", "daily_attempts_date", "deploy_ingress", "export_dir", "owned_by",
+			"created", "updated",
+		},
+		migrations.CollectionACMEPendingTXT: {
+			"provider", "zone", "fqdn", "value", "cert_id", "created",
+		},
+		migrations.CollectionIngressRoutes: {
+			"hostname", "upstream", "upstream_tls_skip_verify", "access", "basic_auth",
+			"allow_admin_ui", "enabled", "owned_by", "created", "updated",
+		},
+	}
+	for colName, fields := range m3aCollections {
+		col, err := app.FindCollectionByNameOrId(colName)
+		if err != nil {
+			t.Fatalf("find %s collection: %v", colName, err)
+		}
+		if col.ListRule != nil || col.ViewRule != nil || col.CreateRule != nil || col.UpdateRule != nil || col.DeleteRule != nil {
+			t.Fatalf("expected %s API rules to be nil (custom API only)", colName)
+		}
+		for _, field := range fields {
+			if col.Fields.GetByName(field) == nil {
+				t.Fatalf("missing %s field %q", colName, field)
+			}
+		}
+	}
+
+	// 3. 验证唯一约束：mihomo_managed_entries (instance, kind, value)
+	meCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	me1 := core.NewRecord(meCol)
+	me1.Set("instance", "inst1")
+	me1.Set("kind", "rule_direct")
+	me1.Set("value", "app.example.com")
+	me1.Set("enabled", true)
+	if err := app.Save(me1); err != nil {
+		t.Fatalf("save managed entry 1: %v", err)
+	}
+	meDup := core.NewRecord(meCol)
+	meDup.Set("instance", "inst1")
+	meDup.Set("kind", "rule_direct")
+	meDup.Set("value", "app.example.com")
+	if err := app.Save(meDup); err == nil {
+		t.Fatalf("expected unique violation on duplicate (instance, kind, value)")
+	}
+
+	// 4. 验证唯一约束：acme_accounts (directory_url, email)
+	accCol, _ := app.FindCollectionByNameOrId(migrations.CollectionACMEAccounts)
+	a1 := core.NewRecord(accCol)
+	a1.Set("ca", "custom")
+	a1.Set("directory_url", "https://127.0.0.1:14000/dir")
+	a1.Set("email", "ops@example.com")
+	a1.Set("key", "sec1")
+	if err := app.Save(a1); err != nil {
+		t.Fatalf("save acme account 1: %v", err)
+	}
+	aDup := core.NewRecord(accCol)
+	aDup.Set("ca", "custom")
+	aDup.Set("directory_url", "https://127.0.0.1:14000/dir")
+	aDup.Set("email", "ops@example.com")
+	aDup.Set("key", "sec2")
+	if err := app.Save(aDup); err == nil {
+		t.Fatalf("expected unique violation on duplicate (directory_url, email)")
+	}
+
+	// 5. 验证唯一约束：ingress_routes (hostname)
+	irCol, _ := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	r1 := core.NewRecord(irCol)
+	r1.Set("hostname", "app.example.com")
+	r1.Set("upstream", "http://127.0.0.1:8080")
+	r1.Set("access", "public")
+	r1.Set("enabled", true)
+	if err := app.Save(r1); err != nil {
+		t.Fatalf("save ingress route 1: %v", err)
+	}
+	rDup := core.NewRecord(irCol)
+	rDup.Set("hostname", "app.example.com")
+	rDup.Set("upstream", "http://127.0.0.1:8081")
+	rDup.Set("access", "public")
+	if err := app.Save(rDup); err == nil {
+		t.Fatalf("expected unique violation on duplicate ingress hostname")
+	}
+
+	// 6. 验证唯一约束：acme_pending_txt (provider, fqdn, value)
+	ptCol, _ := app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	p1 := core.NewRecord(ptCol)
+	p1.Set("provider", "prov1")
+	p1.Set("zone", "example.com")
+	p1.Set("fqdn", "_acme-challenge.example.com")
+	p1.Set("value", "token-a")
+	if err := app.Save(p1); err != nil {
+		t.Fatalf("save pending txt 1: %v", err)
+	}
+	// 同 fqdn 不同 value 允许共存
+	p2 := core.NewRecord(ptCol)
+	p2.Set("provider", "prov1")
+	p2.Set("zone", "example.com")
+	p2.Set("fqdn", "_acme-challenge.example.com")
+	p2.Set("value", "token-b")
+	if err := app.Save(p2); err != nil {
+		t.Fatalf("save pending txt 2 (distinct value): %v", err)
+	}
+	// 同 provider/fqdn/value 拒绝重复
+	pDup := core.NewRecord(ptCol)
+	pDup.Set("provider", "prov1")
+	pDup.Set("zone", "example.com")
+	pDup.Set("fqdn", "_acme-challenge.example.com")
+	pDup.Set("value", "token-a")
+	if err := app.Save(pDup); err == nil {
+		t.Fatalf("expected unique violation on duplicate pending txt")
 	}
 }

@@ -304,6 +304,77 @@ func (p *CloudflareProvider) Delete(ctx context.Context, rec Record) error {
 	return nil
 }
 
+// AddTXT 新增一条 Cloudflare TXT 记录（严格 POST 新建，不覆写同名已有 TXT 记录）。
+func (p *CloudflareProvider) AddTXT(ctx context.Context, zone, fqdn, value string, ttl int) error {
+	normZone, normFQDN, _, err := NormalizeZoneAndName(zone, fqdn)
+	if err != nil {
+		return err
+	}
+	val := NormalizeTXTValue(value)
+	if val == "" {
+		return fmt.Errorf("cloudflare AddTXT: value is required")
+	}
+	zoneID, err := p.resolveZoneID(ctx, normZone)
+	if err != nil {
+		return err
+	}
+	if ttl <= 0 {
+		ttl = 120
+	}
+	payload := map[string]any{
+		"type":    "TXT",
+		"name":    normFQDN,
+		"content": val,
+		"ttl":     ttl,
+	}
+	var env cfEnvelope[cfDNSRecord]
+	path := fmt.Sprintf("/zones/%s/dns_records", url.PathEscape(zoneID))
+	if err := p.doJSON(ctx, http.MethodPost, path, payload, &env); err != nil {
+		// 81057 = Record already exists（幂等容忍）
+		if strings.Contains(err.Error(), "[81057]") || strings.Contains(strings.ToLower(err.Error()), "already exists") {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// RemoveTXT 仅删除 Cloudflare 上与指定 value 完全匹配的 TXT 记录，保留同域名下的其他 TXT 记录。
+func (p *CloudflareProvider) RemoveTXT(ctx context.Context, zone, fqdn, value string) error {
+	normZone, normFQDN, _, err := NormalizeZoneAndName(zone, fqdn)
+	if err != nil {
+		return err
+	}
+	want := NormalizeTXTValue(value)
+	if want == "" {
+		return nil
+	}
+	zoneID, err := p.resolveZoneID(ctx, normZone)
+	if err != nil {
+		return err
+	}
+	existing, err := p.List(ctx, normZone, normFQDN, "TXT")
+	if err != nil {
+		return err
+	}
+	for _, rec := range existing {
+		if NormalizeTXTValue(rec.Value) != want {
+			continue
+		}
+		var env cfEnvelope[struct {
+			ID string `json:"id"`
+		}]
+		path := fmt.Sprintf("/zones/%s/dns_records/%s", url.PathEscape(zoneID), url.PathEscape(rec.ID))
+		if err := p.doJSON(ctx, http.MethodDelete, path, nil, &env); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "81044") || strings.Contains(strings.ToLower(err.Error()), "not found") {
+				continue
+			}
+			return err
+		}
+	}
+	return nil
+}
+
 func (p *CloudflareProvider) resolveZoneID(ctx context.Context, normZone string) (string, error) {
 	cacheKey := p.baseURL + "|" + normZone
 	if id, ok := p.zoneCache.get(cacheKey); ok {

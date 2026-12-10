@@ -3,11 +3,13 @@ package netx
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -137,7 +139,9 @@ type HTTPClientOptions struct {
 	SourceV4             netip.Addr
 	SourceV6             netip.Addr
 	DisableRedirect      bool
-	DisableClientTimeout bool // 为 WebSocket 长连接与大文件流式下载保留握手超时但关闭整体请求超时
+	DisableClientTimeout bool           // 为 WebSocket 长连接与大文件流式下载保留握手超时但关闭整体请求超时
+	RootCAs              *x509.CertPool // 可选自定义信任根（如 ACME custom CA / Pebble）
+	InsecureSkipVerify   bool           // 仅在显式配置 upstream_tls_skip_verify 时使用
 }
 
 // NewHTTPClient 构建使用自建解析器 + 绑定物理出口源地址 Dialer 的 HTTP 客户端。
@@ -156,7 +160,9 @@ func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
 		TLSHandshakeTimeout:   minDuration(timeout, 5*time.Second),
 		ResponseHeaderTimeout: timeout,
 		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
+			MinVersion:         tls.VersionTLS12,
+			RootCAs:            opts.RootCAs,
+			InsecureSkipVerify: opts.InsecureSkipVerify, //nolint:gosec // controlled by explicit user setting
 		},
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			return m.dialResolved(ctx, addr, opts)
@@ -177,6 +183,109 @@ func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
 		}
 	}
 	return client
+}
+
+// NewReverseProxyTransport 构建供 ingress httputil.ReverseProxy 使用的 Transport：
+// 所有上游连接走 netx 拨号（禁用代理与系统 DNS fake-ip），不设 ResponseHeaderTimeout 以支持流式响应，
+// 保持 ForceAttemptHTTP2=false 以原生支持 WebSocket Upgrade。
+func (m *Manager) NewReverseProxyTransport(opts HTTPClientOptions) *http.Transport {
+	dialTimeout := opts.Timeout
+	if dialTimeout <= 0 {
+		dialTimeout = 10 * time.Second
+	}
+	dialOpts := opts
+	dialOpts.Timeout = dialTimeout
+	return &http.Transport{
+		Proxy:               nil,
+		ForceAttemptHTTP2:   false,
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: minDuration(dialTimeout, 10*time.Second),
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			RootCAs:            opts.RootCAs,
+			InsecureSkipVerify: opts.InsecureSkipVerify, //nolint:gosec // controlled by explicit upstream_tls_skip_verify
+		},
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return m.dialResolved(ctx, addr, dialOpts)
+		},
+	}
+}
+
+// HasIPv6Source 返回当前物理出口是否具备可用的全局 IPv6 源地址（供 ACME 传播检查跳过无 IPv6 连通时的 AAAA NS）。
+func (m *Manager) HasIPv6Source() bool {
+	if m == nil {
+		return false
+	}
+	_, srcV6 := m.currentSourceIPs()
+	return srcV6.IsValid()
+}
+
+// LocalGlobalIPv6Prefixes 返回 netx 选定物理出口网卡上全部有效全局单播 IPv6 前缀集合（忽略短于 /48 的过宽前缀，排除 docker/wireguard/TUN 等无关网卡，供 ingress lan_only 放行使用，M3a §4.5 / S9）。
+func (m *Manager) LocalGlobalIPv6Prefixes() ([]netip.Prefix, error) {
+	if m == nil || m.sys == nil {
+		return nil, nil
+	}
+	egress, err := SelectPhysicalEgress(m.sys)
+	if err != nil || egress == nil || egress.Interface == "" {
+		return nil, err
+	}
+	addrs, err := m.sys.Addrs(egress.Interface)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[netip.Prefix]struct{})
+	out := make([]netip.Prefix, 0, 4)
+	for _, a := range addrs {
+		if a.LinkName != "" && a.LinkName != egress.Interface {
+			continue
+		}
+		ip := a.IP.Unmap()
+		if !ip.IsValid() || !ip.Is6() || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback() {
+			continue
+		}
+		if a.Scope != ScopeGlobal || a.Deprecated || (a.Flags&FlagIPv6Tentative) != 0 {
+			continue
+		}
+		bits := a.PrefixLen
+		if bits < 48 || bits > 128 {
+			continue
+		}
+		pfx := netip.PrefixFrom(ip, bits).Masked()
+		if _, ok := seen[pfx]; !ok {
+			seen[pfx] = struct{}{}
+			out = append(out, pfx)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
+	return out, nil
+}
+
+// LocalAllIPs 返回本机所有网卡上的 IP 地址集合（包含回环地址，供 ingress 管理界面保护比对使用，M3a §4.4）。
+func (m *Manager) LocalAllIPs() ([]netip.Addr, error) {
+	seen := map[netip.Addr]struct{}{
+		netip.MustParseAddr("127.0.0.1"): {},
+		netip.MustParseAddr("::1"):       {},
+	}
+	if m != nil && m.sys != nil {
+		addrs, err := m.sys.Addrs("")
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range addrs {
+			ip := a.IP.Unmap()
+			if ip.IsValid() {
+				seen[ip] = struct{}{}
+			}
+		}
+	}
+	out := make([]netip.Addr, 0, len(seen))
+	for ip := range seen {
+		out = append(out, ip)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Compare(out[j]) < 0 })
+	return out, nil
 }
 
 func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClientOptions) (net.Conn, error) {

@@ -258,4 +258,6 @@ sudo docker compose -p ohmynet-test -f docker-compose.yml -f docker-compose.mock
 - **mihomo 控制器只读限制**：`internal/mihomo` 的控制器客户端内置 HTTP 方法白名单，仅允许 `GET`（含 WebSocket `GET /connections`），并强制通过 `Authorization: Bearer <secret>` 请求头传递密钥；M2a 阶段不向 mihomo 发起任何写操作。
 - **WebSocket 鉴权边界**：`/api/traffic/ws` 使用短期（30 秒）一次性票据完成握手，并强制严格同源校验（仅允许与请求 `Host` 同源的 `Origin`）；长期 JWT 绝不出现在 URL query 中；用户登出时会立即以关闭码 `4003` 踢掉其所有活跃 WebSocket 连接。
 - **控制面默认绑定**：`ohmynet serve` 默认仅监听 `127.0.0.1:8787` 且默认关闭 CORS，不支持自动申请公网证书或自动绑定 `80/443`。
+- **ACME 边界与 CNAME 委托限制**：`internal/acme` 在进程内设置 `LEGO_DISABLE_CNAME_SUPPORT=true`，确保 lego 在 DNS-01 流程中不发起任何未绑定 `netx` 的系统 DNS 查询；因此**不支持通过 CNAME 委托 `_acme-challenge` 记录**。另外，自定义 ACME CA 的 `directory_url` 仅允许 `https://`，管理员可指向内网地址（例如隔离测试中的 Pebble）；请仅配置受信任的 CA 目录地址。
+- **统一入口（Ingress）`lan_only` 与网络模式**：`lan_only` 依赖客户端真实源 IP 判定是否来自局域网或本机当前物理出口 IPv6 前缀。生产部署必须使用 `network_mode: host`（参见 `docs/design.md §8`）；若运行在 Docker 桥接网络下并通过端口映射暴露，外部访客源 IP 可能被改写为网桥网关地址（如 `172.x`），导致 `lan_only` 隔离失效。
 

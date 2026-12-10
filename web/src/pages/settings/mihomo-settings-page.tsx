@@ -5,7 +5,10 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   KeyRound,
+  Layers,
   Loader2,
   Pencil,
   PlugZap,
@@ -27,6 +30,7 @@ import type {
   MihomoTestResult,
 } from "@/lib/traffic-types";
 import { AdminOnlyGuard } from "./admin-only-guard";
+import { MihomoManagedPanel } from "./mihomo-managed-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -116,9 +120,14 @@ export function MihomoSettingsPage() {
   const [controllerUrl, setControllerUrl] = React.useState("");
   const [secretChoice, setSecretChoice] = React.useState<string>(SECRET_CLEAR);
   const [configPath, setConfigPath] = React.useState("");
+  const [reloadPath, setReloadPath] = React.useState("");
+  const [manageConfig, setManageConfig] = React.useState(false);
   const [enabled, setEnabled] = React.useState(true);
   const [collectTraffic, setCollectTraffic] = React.useState(true);
   const [formError, setFormError] = React.useState("");
+  const [expandedManagedId, setExpandedManagedId] = React.useState<
+    string | null
+  >(null);
 
   // 逐实例测试状态与结果
   const [testingId, setTestingId] = React.useState<string | null>(null);
@@ -137,6 +146,8 @@ export function MihomoSettingsPage() {
     setControllerUrl("");
     setSecretChoice(SECRET_CLEAR);
     setConfigPath("");
+    setReloadPath("");
+    setManageConfig(false);
     setEnabled(true);
     setCollectTraffic(true);
     setFormError("");
@@ -150,6 +161,8 @@ export function MihomoSettingsPage() {
     // 绝不回显明文；默认保持当前密钥不变
     setSecretChoice(SECRET_KEEP);
     setConfigPath(inst.config_path || "");
+    setReloadPath(inst.reload_path || "");
+    setManageConfig(Boolean(inst.manage_config));
     setEnabled(inst.enabled);
     setCollectTraffic(inst.collect_traffic);
     setFormError("");
@@ -249,6 +262,8 @@ export function MihomoSettingsPage() {
       name: trimmedName,
       controller_url: trimmedUrl,
       config_path: configPath.trim(),
+      reload_path: reloadPath.trim(),
+      manage_config: manageConfig,
       enabled,
       collect_traffic: collectTraffic,
     };
@@ -360,6 +375,15 @@ export function MihomoSettingsPage() {
                             {t("settings.mihomo.collecting")}
                           </Badge>
                         )}
+                        {inst.manage_config && (
+                          <Badge
+                            variant="outline"
+                            className="gap-1 text-xs border-amber-500/40 text-amber-700 dark:text-amber-300"
+                          >
+                            <Layers className="w-3 h-3" />
+                            {t("settings.mihomo.manageConfigBadge")}
+                          </Badge>
+                        )}
                       </div>
                       <CardDescription className="font-mono text-xs break-all">
                         {inst.controller_url}
@@ -382,6 +406,24 @@ export function MihomoSettingsPage() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() =>
+                          setExpandedManagedId((cur) =>
+                            cur === inst.id ? null : inst.id,
+                          )
+                        }
+                        className="gap-1.5"
+                      >
+                        <Layers className="w-3.5 h-3.5" />
+                        {t("settings.mihomo.managed.toggleButton")}
+                        {expandedManagedId === inst.id ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                      </Button>
                       <Button
                         variant="outline"
                         size="sm"
@@ -496,6 +538,10 @@ export function MihomoSettingsPage() {
                           })}
                     </div>
                   )}
+
+                  {expandedManagedId === inst.id && (
+                    <MihomoManagedPanel instance={inst} />
+                  )}
                 </CardContent>
               </Card>
             );
@@ -587,6 +633,41 @@ export function MihomoSettingsPage() {
                   placeholder={t("settings.mihomo.configPathPlaceholder")}
                   className="font-mono text-sm"
                 />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="mihomo-reload-path">
+                  {t("settings.mihomo.reloadPath")}
+                </Label>
+                <Input
+                  id="mihomo-reload-path"
+                  value={reloadPath}
+                  onChange={(e) => setReloadPath(e.target.value)}
+                  placeholder={t("settings.mihomo.reloadPathPlaceholder")}
+                  className="font-mono text-sm"
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  {t("settings.mihomo.reloadPathHint")}
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/5 px-3 py-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label
+                    htmlFor="mihomo-manage-config"
+                    className="cursor-pointer font-medium"
+                  >
+                    {t("settings.mihomo.manageConfig")}
+                  </Label>
+                  <Switch
+                    id="mihomo-manage-config"
+                    checked={manageConfig}
+                    onCheckedChange={setManageConfig}
+                  />
+                </div>
+                <p className="text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
+                  {t("settings.mihomo.manageConfigRisk")}
+                </p>
               </div>
 
               <div className="flex items-center justify-between rounded-lg border border-border/60 px-3 py-2.5">

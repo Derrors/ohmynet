@@ -102,6 +102,8 @@ func TestOutboundNetworkASTGuard(t *testing.T) {
 		filepath.Join(repoRoot, "internal", "mihomo"),
 		filepath.Join(repoRoot, "internal", "traffic"),
 		filepath.Join(repoRoot, "internal", "geoip"),
+		filepath.Join(repoRoot, "internal", "acme"),
+		filepath.Join(repoRoot, "internal", "ingress"),
 	}
 
 	fset := token.NewFileSet()
@@ -1010,5 +1012,288 @@ func goodVar(ctx context.Context, c *http.Client) {
 	}
 	if violations := inspectFileForOutboundViolations(fset, goodFile, true); len(violations) != 0 {
 		t.Fatalf("expected 0 violations on valid code, got: %v", violations)
+	}
+}
+
+// TestLegoConfigHTTPClientASTGuard 验证 M3a §3.2 守卫要求：
+// 全仓库所有生产代码中每次构造 lego.Config（lego.NewConfig(...) 或 lego.Config{...}）
+// 均必须显式将 HTTPClient 设置为非 nil 且非默认直连的客户端（来自 netx）。
+func TestLegoConfigHTTPClientASTGuard(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("unable to locate guard_test.go")
+	}
+	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
+	fset := token.NewFileSet()
+
+	for _, dir := range []string{filepath.Join(repoRoot, "cmd"), filepath.Join(repoRoot, "internal")} {
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			fileAST, parseErr := parser.ParseFile(fset, path, nil, 0)
+			if parseErr != nil {
+				t.Errorf("parse %s: %v", path, parseErr)
+				return nil
+			}
+			for _, v := range inspectLegoConfigHTTPClient(fset, fileAST) {
+				t.Errorf("%s: %s", path, v)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", dir, err)
+		}
+	}
+
+	// 自测守卫本身可拦截遗漏 HTTPClient 或赋值为 nil/DefaultClient 的写法
+	badCases := []string{
+		`package p
+import "github.com/go-acme/lego/v4/lego"
+func f(u any) { cfg := lego.NewConfig(nil); _, _ = lego.NewClient(cfg) }`,
+		`package p
+import "github.com/go-acme/lego/v4/lego"
+func f() { cfg := &lego.Config{}; _, _ = lego.NewClient(cfg) }`,
+		`package p
+import ("net/http"; "github.com/go-acme/lego/v4/lego")
+func f() { cfg := lego.NewConfig(nil); cfg.HTTPClient = http.DefaultClient; _, _ = lego.NewClient(cfg) }`,
+		`package p
+import "github.com/go-acme/lego/v4/lego"
+func f() { var cfg = lego.NewConfig(nil); _, _ = lego.NewClient(cfg) }`,
+		`package p
+import "github.com/go-acme/lego/v4/lego"
+func f() { var cfg = &lego.Config{}; _, _ = lego.NewClient(cfg) }`,
+	}
+	for i, src := range badCases {
+		fs2 := token.NewFileSet()
+		af, err := parser.ParseFile(fs2, "bad.go", src, 0)
+		if err != nil {
+			t.Fatalf("parse bad case %d: %v", i, err)
+		}
+		if vs := inspectLegoConfigHTTPClient(fs2, af); len(vs) == 0 {
+			t.Fatalf("expected lego HTTPClient guard violation for bad case %d, got none", i)
+		}
+	}
+	goodSrc := `package p
+import ("net/http"; "github.com/go-acme/lego/v4/lego")
+func f(hc *http.Client) { cfg := lego.NewConfig(nil); cfg.HTTPClient = hc; _, _ = lego.NewClient(cfg) }`
+	fs3 := token.NewFileSet()
+	af3, err := parser.ParseFile(fs3, "good.go", goodSrc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := inspectLegoConfigHTTPClient(fs3, af3); len(vs) != 0 {
+		t.Fatalf("expected 0 violations on valid lego.Config usage, got: %v", vs)
+	}
+}
+
+func inspectLegoConfigHTTPClient(fset *token.FileSet, fileAST *ast.File) []string {
+	legoAliases := make(map[string]bool)
+	httpAliases := make(map[string]bool)
+	for _, imp := range fileAST.Imports {
+		impPath := strings.Trim(imp.Path.Value, `"`)
+		name := ""
+		if imp.Name != nil {
+			name = imp.Name.Name
+		}
+		switch impPath {
+		case "github.com/go-acme/lego/v4/lego":
+			if name == "" {
+				name = "lego"
+			}
+			legoAliases[name] = true
+		case "net/http":
+			if name == "" {
+				name = "http"
+			}
+			httpAliases[name] = true
+		}
+	}
+	if len(legoAliases) == 0 {
+		return nil
+	}
+
+	var violations []string
+	for _, decl := range fileAST.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		// 追踪本函数内构造的 lego.Config 变量名 -> 是否已赋值合法 HTTPClient
+		cfgVars := make(map[string]bool)
+		varPos := make(map[string]token.Pos)
+		nilClients := make(map[string]bool)
+
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			switch stmt := n.(type) {
+			case *ast.ValueSpec:
+				// 形如 var cfg = lego.NewConfig(...) 或 var cfg = &lego.Config{...}
+				for i, rhs := range stmt.Values {
+					if i >= len(stmt.Names) {
+						break
+					}
+					name := stmt.Names[i].Name
+					if isLegoNewConfigCall(rhs, legoAliases) {
+						if name != "_" {
+							cfgVars[name] = false
+							varPos[name] = stmt.Pos()
+						} else {
+							violations = append(violations, fmt.Sprintf("line %d: lego.NewConfig result must be bound and assigned netx HTTPClient", fset.Position(stmt.Pos()).Line))
+						}
+					} else if lit, isLit := unwrapLegoConfigLit(rhs, legoAliases); isLit {
+						hasClient := exprHasValidHTTPClient(lit, httpAliases, nilClients)
+						if name != "_" {
+							cfgVars[name] = hasClient
+							varPos[name] = stmt.Pos()
+						} else if !hasClient {
+							violations = append(violations, fmt.Sprintf("line %d: lego.Config literal missing valid netx HTTPClient", fset.Position(stmt.Pos()).Line))
+						}
+					}
+				}
+			case *ast.AssignStmt:
+				for i, rhs := range stmt.Rhs {
+					if i >= len(stmt.Lhs) {
+						break
+					}
+					// 形如 cfg := lego.NewConfig(...) 或 cfg := &lego.Config{...}
+					if isLegoNewConfigCall(rhs, legoAliases) {
+						if id, ok := stmt.Lhs[i].(*ast.Ident); ok {
+							cfgVars[id.Name] = false
+							varPos[id.Name] = stmt.Pos()
+						} else {
+							violations = append(violations, fmt.Sprintf("line %d: lego.NewConfig result must be bound and assigned netx HTTPClient", fset.Position(stmt.Pos()).Line))
+						}
+					} else if lit, isLit := unwrapLegoConfigLit(rhs, legoAliases); isLit {
+						hasClient := exprHasValidHTTPClient(lit, httpAliases, nilClients)
+						if id, ok := stmt.Lhs[i].(*ast.Ident); ok {
+							cfgVars[id.Name] = hasClient
+							varPos[id.Name] = stmt.Pos()
+						} else if !hasClient {
+							violations = append(violations, fmt.Sprintf("line %d: lego.Config literal missing valid netx HTTPClient", fset.Position(stmt.Pos()).Line))
+						}
+					}
+					// 形如 cfg.HTTPClient = hc
+					if sel, ok := stmt.Lhs[i].(*ast.SelectorExpr); ok && sel.Sel.Name == "HTTPClient" {
+						if id, ok := sel.X.(*ast.Ident); ok {
+							if _, tracked := cfgVars[id.Name]; tracked {
+								cfgVars[id.Name] = isValidHTTPClientExpr(rhs, httpAliases, nilClients)
+							}
+						}
+					}
+				}
+			case *ast.CallExpr:
+				// 检查直接内联 lego.NewClient(lego.NewConfig(...)) 或 lego.NewClient(&lego.Config{})
+				if sel, ok := stmt.Fun.(*ast.SelectorExpr); ok {
+					if pkgID, ok := sel.X.(*ast.Ident); ok && legoAliases[pkgID.Name] && sel.Sel.Name == "NewClient" && len(stmt.Args) == 1 {
+						arg := stmt.Args[0]
+						if isLegoNewConfigCall(arg, legoAliases) {
+							violations = append(violations, fmt.Sprintf("line %d: lego.NewConfig passed directly to NewClient without setting HTTPClient", fset.Position(stmt.Pos()).Line))
+						} else if lit, isLit := unwrapLegoConfigLit(arg, legoAliases); isLit && !exprHasValidHTTPClient(lit, httpAliases, nilClients) {
+							violations = append(violations, fmt.Sprintf("line %d: lego.Config passed to NewClient missing valid netx HTTPClient", fset.Position(stmt.Pos()).Line))
+						}
+					}
+				}
+			}
+			return true
+		})
+
+		for name, hasClient := range cfgVars {
+			if !hasClient {
+				violations = append(violations, fmt.Sprintf("line %d: lego.Config variable %q does not set a valid netx HTTPClient", fset.Position(varPos[name]).Line, name))
+			}
+		}
+	}
+	return violations
+}
+
+func isLegoNewConfigCall(expr ast.Expr, legoAliases map[string]bool) bool {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && legoAliases[id.Name] && sel.Sel.Name == "NewConfig"
+}
+
+func unwrapLegoConfigLit(expr ast.Expr, legoAliases map[string]bool) (*ast.CompositeLit, bool) {
+	if u, ok := expr.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		expr = u.X
+	}
+	lit, ok := expr.(*ast.CompositeLit)
+	if !ok {
+		return nil, false
+	}
+	sel, ok := lit.Type.(*ast.SelectorExpr)
+	if !ok {
+		return nil, false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return lit, ok && legoAliases[id.Name] && sel.Sel.Name == "Config"
+}
+
+// TestMihomoWriteClientIsolationGuard 验证 M3a §2.5 / C4 守卫要求：
+// internal/traffic/... 以及 internal/mihomo 内的只读模块（client.go、gateway.go、hub.go、http.go、service.go）
+// 不得引用 mihomo 写客户端（internal/mihomo/managed 或 ConfigClient）。
+func TestMihomoWriteClientIsolationGuard(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("unable to locate guard_test.go")
+	}
+	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
+	fset := token.NewFileSet()
+
+	checkFile := func(path string) {
+		fileAST, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Errorf("parse %s: %v", path, err)
+			return
+		}
+		for _, imp := range fileAST.Imports {
+			impPath := strings.Trim(imp.Path.Value, `"`)
+			if strings.Contains(impPath, "internal/mihomo/managed") {
+				t.Errorf("%s: forbidden import of mihomo write client package %q", path, impPath)
+			}
+		}
+		ast.Inspect(fileAST, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == "ConfigClient" {
+				t.Errorf("%s:%d: forbidden reference to ConfigClient in read-only module", path, fset.Position(id.Pos()).Line)
+			}
+			return true
+		})
+	}
+
+	// 1. internal/traffic 全目录（含所有子包生产代码）
+	trafficDir := filepath.Join(repoRoot, "internal", "traffic")
+	if err := filepath.WalkDir(trafficDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		checkFile(path)
+		return nil
+	}); err != nil {
+		t.Fatalf("walk traffic dir: %v", err)
+	}
+
+	// 2. internal/mihomo 根包所有只读文件
+	mihomoDir := filepath.Join(repoRoot, "internal", "mihomo")
+	entries, err := os.ReadDir(mihomoDir)
+	if err != nil {
+		t.Fatalf("read mihomo dir: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		checkFile(filepath.Join(mihomoDir, entry.Name()))
 	}
 }

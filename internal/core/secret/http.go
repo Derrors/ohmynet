@@ -2,7 +2,9 @@ package secret
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
 
@@ -50,6 +52,13 @@ func (s *Service) handleCreate(e *core.RequestEvent) error {
 	var in CreateInput
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
+	}
+	// R4 / S2：系统托管密钥（tls_key / acme_account）禁止经 HTTP API 手动新建，仅允许 ACME 等内部模块通过 Service 创建。
+	if IsSystemManagedKind(in.Kind) {
+		return e.JSON(http.StatusForbidden, map[string]any{
+			"code":    http.StatusForbidden,
+			"message": fmt.Sprintf("%s: cannot create system-managed secret kind %q via API", ErrImmutableSecret.Error(), strings.ToLower(strings.TrimSpace(in.Kind))),
+		})
 	}
 
 	meta, err := s.Create(e.Request.Context(), requestActor(e), e.RealIP(), in)
@@ -101,6 +110,22 @@ func mapServiceError(e *core.RequestEvent, err error) error {
 		return e.JSON(http.StatusConflict, map[string]any{
 			"code":    http.StatusConflict,
 			"message": ErrMasterKeyMismatch.Error(),
+		})
+	case errors.Is(err, ErrImmutableSecret):
+		return e.JSON(http.StatusForbidden, map[string]any{
+			"code":    http.StatusForbidden,
+			"message": err.Error(),
+		})
+	case errors.Is(err, ErrInUse):
+		var inUse *InUseError
+		refs := []string{}
+		if errors.As(err, &inUse) {
+			refs = inUse.References
+		}
+		return e.JSON(http.StatusConflict, map[string]any{
+			"code":       http.StatusConflict,
+			"message":    err.Error(),
+			"references": refs,
 		})
 	case errors.Is(err, ErrInvalidInput):
 		return e.BadRequestError(err.Error(), nil)

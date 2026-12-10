@@ -53,26 +53,36 @@ type Provider interface {
 	ValidateCredential(ctx context.Context) error
 }
 
+// TXTProvider 是供 ACME DNS-01 挑战使用的可选扩展接口。
+// 与 DDNS 的 Upsert 不同，AddTXT 与 RemoveTXT 严格按值操作，确保同一 _acme-challenge
+// 名称下的多个 TXT 值（例如同时申请 example.com 与 *.example.com）互不覆盖。
+type TXTProvider interface {
+	AddTXT(ctx context.Context, zone, fqdn, value string, ttl int) error
+	RemoveTXT(ctx context.Context, zone, fqdn, value string) error
+}
+
 // Registry 负责按服务商类型构造单次调用生命周期的 Provider 实例。
 // fake 服务商默认不注册，仅当 enableFake 为 true（--dev 或 OHMYNET_ENABLE_FAKE_DNS=1）时可见。
 type Registry struct {
-	netMgr     *netx.Manager
-	timeout    time.Duration
-	enableFake bool
-	fakeStore  *FakeStore
-	cfBaseURL  string
-	aliBaseURL string
-	cfZoneMap  *zoneIDCache
+	netMgr              *netx.Manager
+	timeout             time.Duration
+	enableFake          bool
+	fakeStore           *FakeStore
+	fakeChalltestsrvURL string
+	cfBaseURL           string
+	aliBaseURL          string
+	cfZoneMap           *zoneIDCache
 }
 
 // RegistryConfig 配置服务商注册中心。
 type RegistryConfig struct {
-	NetMgr         *netx.Manager
-	Timeout        time.Duration
-	EnableFake     bool
-	FakeStore      *FakeStore
-	CloudflareBase string // 仅测试覆盖使用
-	AliyunBase     string // 仅测试覆盖使用
+	NetMgr              *netx.Manager
+	Timeout             time.Duration
+	EnableFake          bool
+	FakeStore           *FakeStore
+	FakeChalltestsrvURL string // fake 服务商写入 pebble-challtestsrv 管理 API 的默认基地址（可选）
+	CloudflareBase      string // 仅测试覆盖使用
+	AliyunBase          string // 仅测试覆盖使用
 }
 
 // NewRegistry 创建服务商注册中心。
@@ -89,13 +99,14 @@ func NewRegistry(cfg RegistryConfig) *Registry {
 		}
 	}
 	return &Registry{
-		netMgr:     cfg.NetMgr,
-		timeout:    timeout,
-		enableFake: cfg.EnableFake,
-		fakeStore:  fakeStore,
-		cfBaseURL:  cfg.CloudflareBase,
-		aliBaseURL: cfg.AliyunBase,
-		cfZoneMap:  newZoneIDCache(),
+		netMgr:              cfg.NetMgr,
+		timeout:             timeout,
+		enableFake:          cfg.EnableFake,
+		fakeStore:           fakeStore,
+		fakeChalltestsrvURL: strings.TrimRight(strings.TrimSpace(cfg.FakeChalltestsrvURL), "/"),
+		cfBaseURL:           cfg.CloudflareBase,
+		aliBaseURL:          cfg.AliyunBase,
+		cfZoneMap:           newZoneIDCache(),
 	}
 }
 
@@ -155,7 +166,13 @@ func (r *Registry) Build(providerType, providerID, credentialPlaintext string) (
 			HTTPClient: httpClient,
 		})
 	case TypeFake:
-		return NewFakeProvider(providerID, r.fakeStore), nil
+		challURL := parseFakeChalltestsrvURL(credentialPlaintext, r.fakeChalltestsrvURL)
+		return NewFakeProviderWithOptions(FakeProviderOptions{
+			ProviderID:      providerID,
+			Store:           r.fakeStore,
+			ChalltestsrvURL: challURL,
+			HTTPClient:      httpClient,
+		}), nil
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedProvider, providerType)
 	}
@@ -199,6 +216,52 @@ func NormalizeZoneAndName(zone, name string) (normZone, fqdn, rr string, err err
 		return "", "", "", fmt.Errorf("invalid dns record name %q", name)
 	}
 	return normZone, raw + "." + normZone, raw, nil
+}
+
+// NormalizeTXTValue 规范化 DNS TXT 记录值，剥离 Cloudflare 等服务商返回的外层双引号并还原转义字符。
+// 支持单段 `"token"` 及多段拼接 `"part1" "part2"` 格式。
+func NormalizeTXTValue(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.HasPrefix(s, `"`) {
+		return s
+	}
+	var out strings.Builder
+	i := 0
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		if s[i] != '"' {
+			// 非严格双引号分段，退回原样去首尾引号
+			return strings.Trim(s, `"`)
+		}
+		i++
+		closed := false
+		for i < len(s) {
+			if s[i] == '\\' && i+1 < len(s) {
+				out.WriteByte(s[i+1])
+				i += 2
+				continue
+			}
+			if s[i] == '"' {
+				i++
+				closed = true
+				break
+			}
+			out.WriteByte(s[i])
+			i++
+		}
+		if !closed {
+			return strings.Trim(s, `"`)
+		}
+	}
+	return out.String()
 }
 
 // scrubSecrets 确保返回给调用方或写入审计/数据库的错误信息中不泄露明文凭据。

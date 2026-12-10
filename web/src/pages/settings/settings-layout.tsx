@@ -6,6 +6,7 @@ import {
   Palette,
   ScrollText,
   Server,
+  ShieldCheck,
   type LucideIcon,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
@@ -21,6 +22,7 @@ interface SettingsTab {
 const SETTINGS_TABS: SettingsTab[] = [
   { id: "secrets", to: "/settings/secrets", icon: KeyRound },
   { id: "mihomo", to: "/settings/mihomo", icon: Server, adminOnly: true },
+  { id: "acme", to: "/settings/acme", icon: ShieldCheck, adminOnly: true },
   { id: "traffic", to: "/settings/traffic", icon: Activity, adminOnly: true },
   { id: "audit", to: "/settings/audit", icon: ScrollText },
   { id: "appearance", to: "/settings/appearance", icon: Palette },

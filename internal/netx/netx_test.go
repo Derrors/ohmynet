@@ -513,3 +513,77 @@ func TestSingleLabelLocalHostnameTraceFakeIPRejectionAndDottedCustomDNS(t *testi
 		t.Fatalf("expected system-local DNS trace events for single-label hosts, got %+v", events)
 	}
 }
+
+func TestResolverLookupTXTAtServer(t *testing.T) {
+	dnsAddr := startLocalDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, q := range r.Question {
+			if q.Qtype == dns.TypeTXT && strings.EqualFold(q.Name, "_acme-challenge.example.com.") {
+				m.Answer = append(m.Answer,
+					&dns.TXT{
+						Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60},
+						Txt: []string{"token-one"},
+					},
+					&dns.TXT{
+						Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60},
+						Txt: []string{"token-", "two"},
+					},
+				)
+			}
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	res := netx.NewResolver([]string{dnsAddr}, netip.Addr{}, netip.Addr{}, 2*time.Second, nil)
+	vals, err := res.LookupTXTAtServer(context.Background(), dnsAddr, "_acme-challenge.example.com")
+	if err != nil {
+		t.Fatalf("LookupTXTAtServer failed: %v", err)
+	}
+	if len(vals) != 2 || vals[0] != "token-one" || vals[1] != "token-two" {
+		t.Fatalf("unexpected TXT values: %#v", vals)
+	}
+
+	// S7: SERVFAIL 必须返回错误，NXDOMAIN 视为尚无记录（nil, nil）
+	errDNSAddr := startLocalDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		if len(r.Question) > 0 && strings.Contains(r.Question[0].Name, "servfail") {
+			m.Rcode = dns.RcodeServerFailure
+		} else {
+			m.Rcode = dns.RcodeNameError
+		}
+		_ = w.WriteMsg(m)
+	})
+	if _, err := res.LookupTXTAtServer(context.Background(), errDNSAddr, "_acme-challenge.servfail.example.com"); err == nil {
+		t.Fatalf("expected error on SERVFAIL rcode, got nil")
+	}
+	nxVals, err := res.LookupTXTAtServer(context.Background(), errDNSAddr, "_acme-challenge.missing.example.com")
+	if err != nil || len(nxVals) != 0 {
+		t.Fatalf("expected empty nil error on NXDOMAIN, got vals=%v err=%v", nxVals, err)
+	}
+}
+
+func TestManagerLocalGlobalIPv6Prefixes(t *testing.T) {
+	sys := referenceFixtureSysNet()
+	// S9: 添加非物理出口网卡（docker0/wg0）与过宽前缀（/32），应全部被过滤，仅保留物理出口网卡上的 >= /48 前缀
+	sys.links = append(sys.links,
+		netx.LinkInfo{Index: 10, Name: "docker0", Type: "bridge", IsUp: true},
+		netx.LinkInfo{Index: 11, Name: "wg0", Type: "wireguard", IsUp: true},
+	)
+	sys.addrs = append(sys.addrs,
+		netx.IPAddrInfo{LinkIndex: 10, LinkName: "docker0", IP: netip.MustParseAddr("2001:db8:d0c::1"), PrefixLen: 64, Scope: netx.ScopeGlobal},
+		netx.IPAddrInfo{LinkIndex: 11, LinkName: "wg0", IP: netip.MustParseAddr("2001:db8:999::1"), PrefixLen: 64, Scope: netx.ScopeGlobal},
+		netx.IPAddrInfo{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:2::1"), PrefixLen: 32, Scope: netx.ScopeGlobal},
+	)
+	mgr := netx.NewManager(netx.Config{
+		Sys: sys,
+	})
+	prefixes, err := mgr.LocalGlobalIPv6Prefixes()
+	if err != nil {
+		t.Fatalf("LocalGlobalIPv6Prefixes failed: %v", err)
+	}
+	if len(prefixes) != 1 || prefixes[0].String() != "2001:db8:1::/64" {
+		t.Fatalf("unexpected local global IPv6 prefixes: %v", prefixes)
+	}
+}

@@ -2,14 +2,18 @@ package snapshot_test
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
-	_ "github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
@@ -210,5 +214,148 @@ func TestSnapshotConcurrentSavePreservesLinearParentChain(t *testing.T) {
 	}
 	if roots != 1 {
 		t.Fatalf("expected exactly 1 root snapshot, got %d", roots)
+	}
+}
+
+func TestEncryptedSnapshotStorageRedactionAndDiffGuard(t *testing.T) {
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	keyBytes := make([]byte, secret.MasterKeySize)
+	if _, err := rand.Read(keyBytes); err != nil {
+		t.Fatal(err)
+	}
+	mk := &secret.MasterKey{Bytes: keyBytes, Version: 1, Source: "test"}
+	svc := snapshot.NewServiceWithKey(app, mk)
+	ctx := context.Background()
+
+	sentinel := "SENTINEL-MIHOMO-NODE-PASSWORD-7741"
+	plainYAML := "secret: " + sentinel + "\nrules:\n  - MATCH,DIRECT\n"
+
+	s1, created, err := svc.Save(ctx, snapshot.SaveInput{
+		Module:    "mihomo_config",
+		Target:    "mihomo:demo:config",
+		Content:   plainYAML,
+		Encrypted: true,
+		CreatedBy: "admin1",
+		Note:      "before apply",
+	})
+	if err != nil {
+		t.Fatalf("save encrypted snapshot: %v", err)
+	}
+	if !created || !s1.Encrypted || s1.Content != "" {
+		t.Fatalf("expected encrypted snapshot with redacted Content, got created=%v snap=%+v", created, s1)
+	}
+
+	// 1. 直接读取数据库集合记录：content 必须不是明文、不含哨兵字符串，且有 nonce 与 encrypted=true
+	rawRec, err := app.FindRecordById(migrations.CollectionSnapshots, s1.ID)
+	if err != nil {
+		t.Fatalf("find raw record: %v", err)
+	}
+	if !rawRec.GetBool("encrypted") {
+		t.Fatalf("expected encrypted=true in DB")
+	}
+	if rawRec.GetString("nonce") == "" {
+		t.Fatalf("expected non-empty nonce in DB")
+	}
+	if strings.Contains(rawRec.GetString("content"), sentinel) {
+		t.Fatalf("DB content column contains plaintext sentinel!")
+	}
+
+	// 2. 相同内容重复保存应按明文哈希去重
+	s1Dup, created2, err := svc.Save(ctx, snapshot.SaveInput{
+		Module:    "mihomo_config",
+		Target:    "mihomo:demo:config",
+		Content:   plainYAML,
+		Encrypted: true,
+		CreatedBy: "admin1",
+	})
+	if err != nil || created2 || s1Dup.ID != s1.ID {
+		t.Fatalf("expected deduplication for encrypted snapshot, got id=%v created=%v err=%v", s1Dup, created2, err)
+	}
+
+	// 3. Get、List、JSON 序列化均不得包含密文或明文哨兵
+	got, err := svc.Get(ctx, s1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Content != "" {
+		t.Fatalf("Get on encrypted snapshot leaked content: %q", got.Content)
+	}
+	list, err := svc.List(ctx, "mihomo:demo:config")
+	if err != nil || len(list) != 1 || list[0].Content != "" {
+		t.Fatalf("List on encrypted snapshot leaked content or wrong count: %+v err=%v", list, err)
+	}
+	blob, _ := json.Marshal(list)
+	if strings.Contains(string(blob), sentinel) || strings.Contains(string(blob), rawRec.GetString("content")) {
+		t.Fatalf("JSON serialization leaked plaintext or ciphertext")
+	}
+
+	// 4. GetDecrypted 正常解密回原始明文
+	decSnap, decContent, err := svc.GetDecrypted(ctx, s1.ID)
+	if err != nil || !decSnap.Encrypted || decContent != plainYAML {
+		t.Fatalf("GetDecrypted mismatch: err=%v got=%q", err, decContent)
+	}
+
+	// 5. Diff 和 DiffByID 禁止用于加密快照
+	s2, _, err := svc.Save(ctx, snapshot.SaveInput{
+		Module:    "mihomo_config",
+		Target:    "mihomo:demo:config",
+		Content:   plainYAML + "# v2\n",
+		Encrypted: true,
+		CreatedBy: "admin1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := svc.Diff(*s1, *s2); d != "" {
+		t.Fatalf("expected empty Diff for encrypted snapshots, got %q", d)
+	}
+	if _, err := svc.DiffByID(ctx, s1.ID, s2.ID); !errors.Is(err, snapshot.ErrEncryptedSnapshotDiffForbidden) {
+		t.Fatalf("expected ErrEncryptedSnapshotDiffForbidden, got %v", err)
+	}
+
+	// S15: 快照密文使用域前缀 AAD ("snapshot:<id>")，不得与裸 <id>（secrets 域）互通解密
+	if _, err := secret.OpenRecord(mk, rawRec.Id, rawRec.GetString("content"), rawRec.GetString("nonce")); !errors.Is(err, secret.ErrDecryptFailed) {
+		t.Fatalf("expected snapshot ciphertext to fail decryption with bare recordID AAD, got %v", err)
+	}
+
+	// M3: DeleteByTarget 级联删除该目标下的全部快照，且不影响其他目标
+	otherSnap, _, err := svc.Save(ctx, snapshot.SaveInput{
+		Module:    "mihomo_config",
+		Target:    "mihomo_config:other-inst",
+		Content:   "other: true\n",
+		Encrypted: true,
+		CreatedBy: "admin1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nDeleted, err := svc.DeleteByTarget(ctx, "mihomo_config", "mihomo:demo:config")
+	if err != nil || nDeleted != 2 {
+		t.Fatalf("expected DeleteByTarget to delete 2 snapshots, got count=%d err=%v", nDeleted, err)
+	}
+	if rem, err := svc.List(ctx, "mihomo:demo:config"); err != nil || len(rem) != 0 {
+		t.Fatalf("expected 0 remaining snapshots for deleted target, got %+v err=%v", rem, err)
+	}
+	if _, err := svc.Get(ctx, otherSnap.ID); err != nil {
+		t.Fatalf("unrelated target snapshot should remain intact: %v", err)
+	}
+
+	// 6. 无主密钥时拒绝保存加密快照
+	noKeySvc := snapshot.NewService(app)
+	if _, _, err := noKeySvc.Save(ctx, snapshot.SaveInput{
+		Module:    "mihomo_config",
+		Target:    "mihomo:demo:config",
+		Content:   "secret: x\n",
+		Encrypted: true,
+	}); !errors.Is(err, snapshot.ErrEncryptionKeyRequired) {
+		t.Fatalf("expected ErrEncryptionKeyRequired without key, got %v", err)
 	}
 }

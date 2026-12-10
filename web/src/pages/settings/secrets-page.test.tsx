@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import "@/i18n";
@@ -59,6 +60,66 @@ describe("SecretsPage master key mismatch warning", () => {
     await waitFor(() => {
       expect(createBtn).toBeDisabled();
     });
+  });
+
+  it("locks kind and value inputs when editing system-managed tls_key secret (S2)", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(authModule, "useAuth").mockReturnValue({
+      initialized: true,
+      user: {
+        id: "u1",
+        email: "admin@example.com",
+        name: "Admin",
+        role: "admin",
+      },
+      loading: false,
+      login: vi.fn(),
+      setup: vi.fn(),
+      logout: vi.fn(),
+      refresh: vi.fn(),
+    });
+    vi.spyOn(api, "health").mockResolvedValue({
+      code: 200,
+      message: "API is healthy.",
+      data: {
+        version: "0.1.0",
+        commit: "abc1234",
+        build_time: "2026-12-09T15:00:00Z",
+        secrets_key_mismatch: false,
+      },
+    });
+    vi.spyOn(api, "listSecrets").mockResolvedValue({
+      items: [
+        {
+          id: "sec-tls-1",
+          name: "acme-tls-key-1",
+          kind: "tls_key",
+          description: "managed cert key",
+          key_version: 1,
+          created: "2026-12-10T00:00:00Z",
+          updated: "2026-12-10T00:00:00Z",
+        },
+      ],
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <SecretsPage />
+      </QueryClientProvider>,
+    );
+
+    const editBtns = await screen.findAllByRole("button", {
+      name: /编辑密钥|Edit Secret/,
+    });
+    await user.click(editBtns[0]);
+
+    expect(
+      await screen.findByText(/系统托管|System-managed/),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText(/密文值|Secret Value/)).toBeDisabled();
   });
 });
 

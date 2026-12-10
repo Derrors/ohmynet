@@ -351,8 +351,8 @@ func (p *AliyunProvider) Upsert(ctx context.Context, rec Record) (Record, error)
 		return Record{}, err
 	}
 	ttl := rec.TTL
-	if ttl <= 0 {
-		ttl = 600 // 阿里云免费版默认最低 TTL 为 600 秒
+	if ttl < 600 {
+		ttl = 600 // 阿里云免费版最低 TTL 为 600 秒（M8）
 	}
 	recType := strings.ToUpper(strings.TrimSpace(rec.Type))
 	val := strings.TrimSpace(rec.Value)
@@ -414,6 +414,67 @@ func (p *AliyunProvider) Delete(ctx context.Context, rec Record) error {
 			return nil
 		}
 		return err
+	}
+	return nil
+}
+
+// AddTXT 新增一条阿里云 TXT 记录（严格调用 AddDomainRecord，不覆盖同名已有 TXT 记录）。
+func (p *AliyunProvider) AddTXT(ctx context.Context, zone, fqdn, value string, ttl int) error {
+	normZone, _, rr, err := NormalizeZoneAndName(zone, fqdn)
+	if err != nil {
+		return err
+	}
+	val := NormalizeTXTValue(value)
+	if val == "" {
+		return fmt.Errorf("aliyun AddTXT: value is required")
+	}
+	if ttl < 600 {
+		ttl = 600 // 阿里云免费版最低 TTL 为 600 秒（M8）
+	}
+	var resp aliyunRecordIDResp
+	err = p.doAction(ctx, "AddDomainRecord", map[string]string{
+		"DomainName": normZone,
+		"RR":         rr,
+		"Type":       "TXT",
+		"Value":      val,
+		"TTL":        strconv.Itoa(ttl),
+	}, &resp)
+	if err != nil {
+		if strings.Contains(err.Error(), "DomainRecordDuplicate") {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// RemoveTXT 仅删除阿里云上与指定 value 完全匹配的 TXT 记录，保留同域名下的其他 TXT 记录。
+func (p *AliyunProvider) RemoveTXT(ctx context.Context, zone, fqdn, value string) error {
+	normZone, normFQDN, _, err := NormalizeZoneAndName(zone, fqdn)
+	if err != nil {
+		return err
+	}
+	want := NormalizeTXTValue(value)
+	if want == "" {
+		return nil
+	}
+	existing, err := p.List(ctx, normZone, normFQDN, "TXT")
+	if err != nil {
+		return err
+	}
+	for _, rec := range existing {
+		if NormalizeTXTValue(rec.Value) != want {
+			continue
+		}
+		var resp aliyunRecordIDResp
+		if err := p.doAction(ctx, "DeleteDomainRecord", map[string]string{
+			"RecordId": rec.ID,
+		}, &resp); err != nil {
+			if strings.Contains(err.Error(), "DomainRecordNotBelongToUser") || strings.Contains(strings.ToLower(err.Error()), "not exist") {
+				continue
+			}
+			return err
+		}
 	}
 	return nil
 }

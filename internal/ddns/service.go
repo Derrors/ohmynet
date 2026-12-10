@@ -31,6 +31,9 @@ type SecretStore interface {
 	Resolve(ctx context.Context, id string) (string, error)
 }
 
+// ProviderRefChecker 由外部模块（如 acme）注入，在删除 DNS 服务商前检查跨模块引用，遵循模块边界（M12）。
+type ProviderRefChecker func(ctx context.Context, providerID string) ([]RefRecord, error)
+
 // ServiceConfig 配置 DDNS 业务服务。
 type ServiceConfig struct {
 	App                      core.App
@@ -79,6 +82,9 @@ type Service struct {
 	schedMu     sync.Mutex
 	schedCancel context.CancelFunc
 	schedDone   chan struct{}
+
+	refCheckersMu       sync.RWMutex
+	providerRefCheckers []ProviderRefChecker
 }
 
 // NewService 创建 DDNS 服务并将自身作为 "ddns" 模块注册到 Reconciler。
@@ -304,7 +310,38 @@ func (s *Service) UpdateProvider(ctx context.Context, actor, ip, id string, in P
 	return &dto, nil
 }
 
-// DeleteProvider 删除 DNS 服务商；若仍被任何 dns_records 引用，返回 409 ReferenceError。
+// RegisterProviderRefChecker 注册删除 DNS 服务商前的跨模块引用检查器（供 acme 检查证书与待清理 TXT，M12）。
+func (s *Service) RegisterProviderRefChecker(fn ProviderRefChecker) {
+	if fn == nil {
+		return
+	}
+	s.refCheckersMu.Lock()
+	s.providerRefCheckers = append(s.providerRefCheckers, fn)
+	s.refCheckersMu.Unlock()
+}
+
+// FindSecretReferences 返回引用指定密钥 ID 的 DNS 服务商列表（供 secret.Service 删除前检查，S13）。
+func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]string, error) {
+	secretID = strings.TrimSpace(secretID)
+	if secretID == "" || s.app == nil {
+		return nil, nil
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	if err != nil {
+		return nil, nil
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).Where(dbx.HashExp{"credential": secretID}).All(&recs); err != nil {
+		return nil, err
+	}
+	refs := make([]string, 0, len(recs))
+	for _, r := range recs {
+		refs = append(refs, fmt.Sprintf("dns_provider:%s", r.GetString("name")))
+	}
+	return refs, nil
+}
+
+// DeleteProvider 删除 DNS 服务商；若仍被任何 dns_records 或外部模块（如 ACME 证书、待清理 TXT）引用，返回 409 ReferenceError。
 func (s *Service) DeleteProvider(ctx context.Context, actor, ip, id string) error {
 	rec, err := s.app.FindRecordById(migrations.CollectionDNSProviders, id)
 	if err != nil {
@@ -313,6 +350,16 @@ func (s *Service) DeleteProvider(ctx context.Context, actor, ip, id string) erro
 	refs, err := s.findReferencingRecords("provider", id)
 	if err != nil {
 		return err
+	}
+	s.refCheckersMu.RLock()
+	checkers := append([]ProviderRefChecker(nil), s.providerRefCheckers...)
+	s.refCheckersMu.RUnlock()
+	for _, check := range checkers {
+		extRefs, extErr := check(ctx, id)
+		if extErr != nil {
+			return fmt.Errorf("check external references for dns provider %s: %w", id, extErr)
+		}
+		refs = append(refs, extRefs...)
 	}
 	if len(refs) > 0 {
 		return &ReferenceError{Resource: "dns_provider", Records: refs}
