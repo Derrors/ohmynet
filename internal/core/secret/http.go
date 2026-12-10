@@ -102,6 +102,22 @@ func mapServiceError(e *core.RequestEvent, err error) error {
 			"code":    http.StatusConflict,
 			"message": ErrMasterKeyMismatch.Error(),
 		})
+	case errors.Is(err, ErrImmutableSecret):
+		return e.JSON(http.StatusForbidden, map[string]any{
+			"code":    http.StatusForbidden,
+			"message": err.Error(),
+		})
+	case errors.Is(err, ErrInUse):
+		var inUse *InUseError
+		refs := []string{}
+		if errors.As(err, &inUse) {
+			refs = inUse.References
+		}
+		return e.JSON(http.StatusConflict, map[string]any{
+			"code":       http.StatusConflict,
+			"message":    err.Error(),
+			"references": refs,
+		})
 	case errors.Is(err, ErrInvalidInput):
 		return e.BadRequestError(err.Error(), nil)
 	default:

@@ -321,6 +321,33 @@ func TestEncryptedSnapshotStorageRedactionAndDiffGuard(t *testing.T) {
 		t.Fatalf("expected ErrEncryptedSnapshotDiffForbidden, got %v", err)
 	}
 
+	// S15: 快照密文使用域前缀 AAD ("snapshot:<id>")，不得与裸 <id>（secrets 域）互通解密
+	if _, err := secret.OpenRecord(mk, rawRec.Id, rawRec.GetString("content"), rawRec.GetString("nonce")); !errors.Is(err, secret.ErrDecryptFailed) {
+		t.Fatalf("expected snapshot ciphertext to fail decryption with bare recordID AAD, got %v", err)
+	}
+
+	// M3: DeleteByTarget 级联删除该目标下的全部快照，且不影响其他目标
+	otherSnap, _, err := svc.Save(ctx, snapshot.SaveInput{
+		Module:    "mihomo_config",
+		Target:    "mihomo_config:other-inst",
+		Content:   "other: true\n",
+		Encrypted: true,
+		CreatedBy: "admin1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nDeleted, err := svc.DeleteByTarget(ctx, "mihomo_config", "mihomo:demo:config")
+	if err != nil || nDeleted != 2 {
+		t.Fatalf("expected DeleteByTarget to delete 2 snapshots, got count=%d err=%v", nDeleted, err)
+	}
+	if rem, err := svc.List(ctx, "mihomo:demo:config"); err != nil || len(rem) != 0 {
+		t.Fatalf("expected 0 remaining snapshots for deleted target, got %+v err=%v", rem, err)
+	}
+	if _, err := svc.Get(ctx, otherSnap.ID); err != nil {
+		t.Fatalf("unrelated target snapshot should remain intact: %v", err)
+	}
+
 	// 6. 无主密钥时拒绝保存加密快照
 	noKeySvc := snapshot.NewService(app)
 	if _, _, err := noKeySvc.Save(ctx, snapshot.SaveInput{

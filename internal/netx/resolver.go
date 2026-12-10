@@ -16,6 +16,9 @@ const (
 	defaultDNSTimeout = 4 * time.Second
 )
 
+// ErrDNSNXDOMAIN 表示权威或上游 DNS 明确返回 NXDOMAIN（域名或记录不存在）。
+var ErrDNSNXDOMAIN = errors.New("dns query returned NXDOMAIN")
+
 // Resolver 是绑定物理网卡源地址的自建 DNS 解析器。
 // 绝不依赖系统解析器（避免被宿主机 mihomo fake-ip DNS 劫持），并显式拒绝 198.18.0.0/15 响应。
 type Resolver struct {
@@ -181,7 +184,17 @@ func (r *Resolver) LookupTXTAtServer(ctx context.Context, serverAddr, name strin
 	}
 	resp, err := r.exchangeServer(ctx, normServer, name, dns.TypeTXT)
 	if err != nil {
+		if errors.Is(err, ErrDNSNXDOMAIN) {
+			// NXDOMAIN 表示 TXT 记录尚未生效，并非服务端错误
+			return nil, nil
+		}
 		return nil, err
+	}
+	if resp.Rcode == dns.RcodeNameError {
+		return nil, nil
+	}
+	if resp.Rcode != dns.RcodeSuccess {
+		return nil, fmt.Errorf("DNS TXT query at %s returned rcode %s", normServer, dns.RcodeToString[resp.Rcode])
 	}
 	out := make([]string, 0, len(resp.Answer))
 	for _, rr := range resp.Answer {
@@ -271,6 +284,10 @@ func (r *Resolver) exchangeServer(ctx context.Context, serverAddr, name string, 
 
 	resp, err := r.exchangeProto(ctx, "udp", serverAddr, msg, name)
 	if err != nil {
+		// 若 UDP 已收到权威/上游明确的 DNS Rcode 响应（如 NXDOMAIN / SERVFAIL / REFUSED），无需重复回退 TCP。
+		if resp != nil && !resp.Truncated {
+			return resp, err
+		}
 		tcpResp, tcpErr := r.exchangeProto(ctx, "tcp", serverAddr, msg, name)
 		if tcpErr == nil {
 			return tcpResp, nil
@@ -347,6 +364,9 @@ func (r *Resolver) exchangeProto(ctx context.Context, proto, serverAddr string, 
 	resp, err := dnsConn.ReadMsg()
 	if err != nil {
 		return nil, fmt.Errorf("read dns response from %s: %w", serverAddr, err)
+	}
+	if resp.Rcode == dns.RcodeNameError {
+		return resp, fmt.Errorf("%w: %s at %s", ErrDNSNXDOMAIN, qname, serverAddr)
 	}
 	if resp.Rcode != dns.RcodeSuccess {
 		return resp, fmt.Errorf("dns query %s to %s failed with rcode %s", qname, serverAddr, dns.RcodeToString[resp.Rcode])

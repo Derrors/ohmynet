@@ -213,29 +213,32 @@ func (m *Manager) NewReverseProxyTransport(opts HTTPClientOptions) *http.Transpo
 	}
 }
 
-// LocalGlobalIPv6Prefixes 返回当前物理非 TUN、非回环网卡上全部有效全局单播 IPv6 前缀集合（供 ingress lan_only 放行使用，M3a §4.5）。
+// HasIPv6Source 返回当前物理出口是否具备可用的全局 IPv6 源地址（供 ACME 传播检查跳过无 IPv6 连通时的 AAAA NS）。
+func (m *Manager) HasIPv6Source() bool {
+	if m == nil {
+		return false
+	}
+	_, srcV6 := m.currentSourceIPs()
+	return srcV6.IsValid()
+}
+
+// LocalGlobalIPv6Prefixes 返回 netx 选定物理出口网卡上全部有效全局单播 IPv6 前缀集合（忽略短于 /48 的过宽前缀，排除 docker/wireguard/TUN 等无关网卡，供 ingress lan_only 放行使用，M3a §4.5 / S9）。
 func (m *Manager) LocalGlobalIPv6Prefixes() ([]netip.Prefix, error) {
 	if m == nil || m.sys == nil {
 		return nil, nil
 	}
-	links, err := m.sys.Links()
-	if err != nil {
+	egress, err := SelectPhysicalEgress(m.sys)
+	if err != nil || egress == nil || egress.Interface == "" {
 		return nil, err
 	}
-	excluded := make(map[string]bool, len(links))
-	for _, lnk := range links {
-		if lnk.IsTUN || lnk.IsLoopback {
-			excluded[lnk.Name] = true
-		}
-	}
-	addrs, err := m.sys.Addrs("")
+	addrs, err := m.sys.Addrs(egress.Interface)
 	if err != nil {
 		return nil, err
 	}
 	seen := make(map[netip.Prefix]struct{})
 	out := make([]netip.Prefix, 0, 4)
 	for _, a := range addrs {
-		if excluded[a.LinkName] {
+		if a.LinkName != "" && a.LinkName != egress.Interface {
 			continue
 		}
 		ip := a.IP.Unmap()
@@ -246,7 +249,7 @@ func (m *Manager) LocalGlobalIPv6Prefixes() ([]netip.Prefix, error) {
 			continue
 		}
 		bits := a.PrefixLen
-		if bits <= 0 || bits > 128 {
+		if bits < 48 || bits > 128 {
 			continue
 		}
 		pfx := netip.PrefixFrom(ip, bits).Masked()

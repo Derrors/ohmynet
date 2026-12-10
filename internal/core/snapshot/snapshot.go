@@ -63,7 +63,12 @@ type Store interface {
 	Get(ctx context.Context, id string) (*Snapshot, error)
 	GetDecrypted(ctx context.Context, id string) (*Snapshot, string, error)
 	List(ctx context.Context, target string) ([]Snapshot, error)
+	DeleteByTarget(ctx context.Context, module, target string) (int, error)
 	Diff(a, b Snapshot) string
+}
+
+func snapshotAAD(recordID string) string {
+	return "snapshot:" + recordID
 }
 
 // Service 实现基于 PocketBase snapshots 集合的快照存储。
@@ -143,7 +148,7 @@ func (s *Service) Save(_ context.Context, in SaveInput) (*Snapshot, bool, error)
 		rec.Set("target", target)
 		if in.Encrypted {
 			recordID := core.GenerateDefaultRandomId()
-			ciphertext, nonce, keyVersion, encErr := secret.SealRecord(s.masterKey, recordID, in.Content)
+			ciphertext, nonce, keyVersion, encErr := secret.SealRecord(s.masterKey, snapshotAAD(recordID), in.Content)
 			if encErr != nil {
 				return fmt.Errorf("encrypt snapshot: %w", encErr)
 			}
@@ -216,11 +221,47 @@ func (s *Service) GetDecrypted(_ context.Context, id string) (*Snapshot, string,
 	if s.masterKey == nil || len(s.masterKey.Bytes) != secret.MasterKeySize {
 		return nil, "", ErrEncryptionKeyRequired
 	}
-	plain, err := secret.OpenRecord(s.masterKey, rec.Id, rec.GetString("content"), rec.GetString("nonce"))
+	plain, err := secret.OpenRecord(s.masterKey, snapshotAAD(rec.Id), rec.GetString("content"), rec.GetString("nonce"))
 	if err != nil {
 		return nil, "", fmt.Errorf("decrypt snapshot %q: %w", id, err)
 	}
 	return &snap, plain, nil
+}
+
+// DeleteByTarget 删除指定 (module, target) 下的全部快照（供实例删除时级联清理，M3）。
+func (s *Service) DeleteByTarget(_ context.Context, module, target string) (int, error) {
+	module = strings.TrimSpace(module)
+	target = strings.TrimSpace(target)
+	if module == "" || target == "" {
+		return 0, fmt.Errorf("%w: module and target are required", ErrInvalidInput)
+	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
+	deleted := 0
+	err := s.app.RunInTransaction(func(txApp core.App) error {
+		col, err := txApp.FindCollectionByNameOrId(migrations.CollectionSnapshots)
+		if err != nil {
+			return fmt.Errorf("find snapshots collection: %w", err)
+		}
+		var recs []*core.Record
+		if err := txApp.RecordQuery(col).
+			AndWhere(dbx.HashExp{"module": module, "target": target}).
+			All(&recs); err != nil {
+			return fmt.Errorf("list snapshots for deletion: %w", err)
+		}
+		for _, r := range recs {
+			if err := txApp.Delete(r); err != nil {
+				return fmt.Errorf("delete snapshot %s: %w", r.Id, err)
+			}
+			deleted++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return deleted, nil
 }
 
 // List 按 target 查询全部历史快照（按最新在前排序；加密快照的 Content 始终为空）。

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
@@ -72,7 +73,34 @@ var (
 	ErrMasterKeyMismatch = errors.New("master key mismatch: restore the original master key before creating or updating secret values")
 	// ErrScopeMismatch 表示调用模块无权引用或解密该 kind 的密钥（S7、R2）。
 	ErrScopeMismatch = errors.New("secret kind does not match caller module scope")
+	// ErrImmutableSecret 表示系统自动生成的私钥类密钥（tls_key、acme_account）禁止通过 API 修改 kind 或密文值（M3a S2）。
+	ErrImmutableSecret = errors.New("system-managed secret kind and value cannot be modified")
+	// ErrInUse 表示密钥仍被其他业务资源引用，拒绝删除（M3a S13）。
+	ErrInUse = errors.New("secret is still referenced by active resources")
 )
+
+// InUseError 携带阻止删除密钥的引用对象列表。
+type InUseError struct {
+	SecretID   string   `json:"secret_id"`
+	References []string `json:"references"`
+}
+
+func (e *InUseError) Error() string {
+	return fmt.Sprintf("%s: %s", ErrInUse.Error(), strings.Join(e.References, ", "))
+}
+
+func (e *InUseError) Unwrap() error {
+	return ErrInUse
+}
+
+// RefChecker 由各业务模块注入，用于在删除密钥前检查是否存在活跃引用（遵循模块边界，secret 包不直接查业务表）。
+type RefChecker func(ctx context.Context, secretID string) ([]string, error)
+
+// IsSystemManagedKind 返回该 kind 是否为系统自动生成的托管私钥类型（禁止通过外部 API 修改 kind 或值）。
+func IsSystemManagedKind(kind string) bool {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	return k == KindTLSKey || k == KindACMEAccount
+}
 
 // IsValidKind 检查 kind 是否在允许的枚举集合内（大小写不敏感）。
 func IsValidKind(kind string) bool {
@@ -154,7 +182,8 @@ func IsKindAllowedForModule(module, kind string) bool {
 	case "ingress":
 		return k == KindTLSKey || k == KindBasicAuth
 	default:
-		return true
+		// M3a S1：未知模块（含未携带 caller 的 "unknown"）绝不允许解密高敏私钥或入口认证凭据。
+		return k != KindTLSKey && k != KindACMEAccount && k != KindBasicAuth
 	}
 }
 
@@ -219,6 +248,19 @@ type Service struct {
 	key         *MasterKey
 	audit       audit.Recorder
 	keyMismatch bool
+
+	refCheckersMu sync.RWMutex
+	refCheckers   []RefChecker
+}
+
+// RegisterRefChecker 注册删除密钥前的跨模块引用检查回调（M3a S13）。
+func (s *Service) RegisterRefChecker(fn RefChecker) {
+	if fn == nil {
+		return
+	}
+	s.refCheckersMu.Lock()
+	s.refCheckers = append(s.refCheckers, fn)
+	s.refCheckersMu.Unlock()
 }
 
 // NewService 创建密钥库服务实例，并校验或初始化主密钥指纹。
@@ -460,6 +502,12 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		if err != nil {
 			return nil, err
 		}
+		if IsSystemManagedKind(prevKind) && kind != prevKind {
+			return nil, fmt.Errorf("%w: cannot change kind of system-managed secret %q from %q to %q", ErrImmutableSecret, rec.Id, prevKind, kind)
+		}
+		if !IsSystemManagedKind(prevKind) && IsSystemManagedKind(kind) {
+			return nil, fmt.Errorf("%w: cannot change secret kind to system-managed kind %q", ErrImmutableSecret, kind)
+		}
 		effectiveKind = kind
 		rec.Set("kind", kind)
 	}
@@ -467,6 +515,9 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		rec.Set("description", strings.TrimSpace(*in.Description))
 	}
 	hasNewValue := in.Value != nil && *in.Value != ""
+	if IsSystemManagedKind(prevKind) && hasNewValue {
+		return nil, fmt.Errorf("%w: cannot modify value of system-managed secret %q (%s)", ErrImmutableSecret, rec.Id, prevKind)
+	}
 	if effectiveKind == KindBasicAuth && prevKind != KindBasicAuth && !hasNewValue {
 		return nil, fmt.Errorf("%w: changing kind to basic_auth requires a new username/password value", ErrInvalidInput)
 	}
@@ -516,12 +567,31 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 	return &meta, nil
 }
 
-// Delete 删除指定密钥记录。
+// Delete 删除指定密钥记录；若仍被任何业务资源引用，返回 InUseError（HTTP 409）。
 func (s *Service) Delete(ctx context.Context, actor, ip, id string) error {
 	rec, err := s.findByID(id)
 	if err != nil {
 		return err
 	}
+
+	s.refCheckersMu.RLock()
+	checkers := append([]RefChecker(nil), s.refCheckers...)
+	s.refCheckersMu.RUnlock()
+	var refs []string
+	for _, fn := range checkers {
+		found, checkErr := fn(ctx, rec.Id)
+		if checkErr != nil {
+			return fmt.Errorf("check secret references: %w", checkErr)
+		}
+		refs = append(refs, found...)
+	}
+	if len(refs) > 0 {
+		return &InUseError{
+			SecretID:   rec.Id,
+			References: refs,
+		}
+	}
+
 	name := rec.GetString("name")
 	if err := s.app.Delete(rec); err != nil {
 		return fmt.Errorf("delete secret: %w", err)

@@ -810,6 +810,14 @@ func TestM3aSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 
 		{"mihomo_config", secret.KindMihomo, true},
 		{"mihomo_config", secret.KindTLSKey, false},
+
+		// S1: 未知模块（含未设置 caller 时的 "unknown"）禁止解密高敏密钥
+		{"unknown", secret.KindTLSKey, false},
+		{"unknown", secret.KindACMEAccount, false},
+		{"unknown", secret.KindBasicAuth, false},
+		{"some_unknown_mod", secret.KindTLSKey, false},
+		{"some_unknown_mod", secret.KindACMEAccount, false},
+		{"some_unknown_mod", secret.KindBasicAuth, false},
 	}
 	for _, tc := range cases {
 		if got := secret.IsKindAllowedForModule(tc.module, tc.kind); got != tc.allowed {
@@ -828,11 +836,14 @@ func TestM3aSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 		t.Fatalf("create basic_auth secret: %v", err)
 	}
 
-	// ddns / acme 不得解密 basic_auth
-	for _, deniedMod := range []string{"ddns", "acme", "mihomo", "geoip"} {
+	// ddns / acme / mihomo / geoip / unknown(裸 ctx) 均不得解密 basic_auth
+	for _, deniedMod := range []string{"ddns", "acme", "mihomo", "geoip", "unknown"} {
 		if _, err := secSvc.Resolve(secret.WithCaller(ctx, deniedMod), created.ID); !errors.Is(err, secret.ErrScopeMismatch) {
 			t.Fatalf("expected ErrScopeMismatch for module %q resolving basic_auth, got %v", deniedMod, err)
 		}
+	}
+	if _, err := secSvc.Resolve(ctx, created.ID); !errors.Is(err, secret.ErrScopeMismatch) {
+		t.Fatalf("expected ErrScopeMismatch for unlabeled ctx (unknown caller) resolving basic_auth, got %v", err)
 	}
 
 	// ingress 允许解密，且解密后不含明文密码、仅含 bcrypt 哈希
@@ -868,5 +879,52 @@ func TestM3aSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 	baKind := secret.KindBasicAuth
 	if _, err := secSvc.Update(ctx, "admin1", "192.0.2.1", other.ID, secret.UpdateInput{Kind: &baKind}); !errors.Is(err, secret.ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput switching generic->basic_auth without new credential, got %v", err)
+	}
+
+	// S2: 系统托管私钥（tls_key / acme_account）禁止修改 kind 或 value，且普通密钥禁止改 kind 为系统托管类型
+	for _, sysKind := range []string{secret.KindTLSKey, secret.KindACMEAccount} {
+		sysSec, err := secSvc.Create(ctx, "system:acme", "", secret.CreateInput{
+			Name:  "sys-" + sysKind,
+			Kind:  sysKind,
+			Value: "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----",
+		})
+		if err != nil {
+			t.Fatalf("create %s: %v", sysKind, err)
+		}
+		// S1: 未知 caller 不得解密
+		if _, err := secSvc.Resolve(ctx, sysSec.ID); !errors.Is(err, secret.ErrScopeMismatch) {
+			t.Fatalf("expected ErrScopeMismatch for unknown caller resolving %s, got %v", sysKind, err)
+		}
+		// 禁止把 kind 改成 mihomo
+		mihomoKind := secret.KindMihomo
+		if _, err := secSvc.Update(ctx, "admin1", "192.0.2.1", sysSec.ID, secret.UpdateInput{Kind: &mihomoKind}); !errors.Is(err, secret.ErrImmutableSecret) {
+			t.Fatalf("expected ErrImmutableSecret changing %s kind to mihomo, got %v", sysKind, err)
+		}
+		// 禁止修改密文值
+		newVal := "hijacked"
+		if _, err := secSvc.Update(ctx, "admin1", "192.0.2.1", sysSec.ID, secret.UpdateInput{Value: &newVal}); !errors.Is(err, secret.ErrImmutableSecret) {
+			t.Fatalf("expected ErrImmutableSecret updating %s value, got %v", sysKind, err)
+		}
+		// 允许修改描述
+		newDesc := "updated description"
+		if _, err := secSvc.Update(ctx, "admin1", "192.0.2.1", sysSec.ID, secret.UpdateInput{Description: &newDesc}); err != nil {
+			t.Fatalf("expected description update on %s to succeed, got %v", sysKind, err)
+		}
+		// 禁止把普通密钥 kind 改成 tls_key / acme_account
+		targetSys := sysKind
+		if _, err := secSvc.Update(ctx, "admin1", "192.0.2.1", other.ID, secret.UpdateInput{Kind: &targetSys}); !errors.Is(err, secret.ErrImmutableSecret) {
+			t.Fatalf("expected ErrImmutableSecret switching generic->%s, got %v", sysKind, err)
+		}
+	}
+
+	// S13: 删除被业务模块引用的密钥必须返回 ErrInUse
+	secSvc.RegisterRefChecker(func(_ context.Context, secretID string) ([]string, error) {
+		if secretID == created.ID {
+			return []string{"ingress_route:portal.example.com"}, nil
+		}
+		return nil, nil
+	})
+	if err := secSvc.Delete(ctx, "admin1", "192.0.2.1", created.ID); !errors.Is(err, secret.ErrInUse) {
+		t.Fatalf("expected ErrInUse deleting referenced secret, got %v", err)
 	}
 }

@@ -1060,6 +1060,12 @@ func f() { cfg := &lego.Config{}; _, _ = lego.NewClient(cfg) }`,
 		`package p
 import ("net/http"; "github.com/go-acme/lego/v4/lego")
 func f() { cfg := lego.NewConfig(nil); cfg.HTTPClient = http.DefaultClient; _, _ = lego.NewClient(cfg) }`,
+		`package p
+import "github.com/go-acme/lego/v4/lego"
+func f() { var cfg = lego.NewConfig(nil); _, _ = lego.NewClient(cfg) }`,
+		`package p
+import "github.com/go-acme/lego/v4/lego"
+func f() { var cfg = &lego.Config{}; _, _ = lego.NewClient(cfg) }`,
 	}
 	for i, src := range badCases {
 		fs2 := token.NewFileSet()
@@ -1123,6 +1129,30 @@ func inspectLegoConfigHTTPClient(fset *token.FileSet, fileAST *ast.File) []strin
 
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			switch stmt := n.(type) {
+			case *ast.ValueSpec:
+				// 形如 var cfg = lego.NewConfig(...) 或 var cfg = &lego.Config{...}
+				for i, rhs := range stmt.Values {
+					if i >= len(stmt.Names) {
+						break
+					}
+					name := stmt.Names[i].Name
+					if isLegoNewConfigCall(rhs, legoAliases) {
+						if name != "_" {
+							cfgVars[name] = false
+							varPos[name] = stmt.Pos()
+						} else {
+							violations = append(violations, fmt.Sprintf("line %d: lego.NewConfig result must be bound and assigned netx HTTPClient", fset.Position(stmt.Pos()).Line))
+						}
+					} else if lit, isLit := unwrapLegoConfigLit(rhs, legoAliases); isLit {
+						hasClient := exprHasValidHTTPClient(lit, httpAliases, nilClients)
+						if name != "_" {
+							cfgVars[name] = hasClient
+							varPos[name] = stmt.Pos()
+						} else if !hasClient {
+							violations = append(violations, fmt.Sprintf("line %d: lego.Config literal missing valid netx HTTPClient", fset.Position(stmt.Pos()).Line))
+						}
+					}
+				}
 			case *ast.AssignStmt:
 				for i, rhs := range stmt.Rhs {
 					if i >= len(stmt.Lhs) {
