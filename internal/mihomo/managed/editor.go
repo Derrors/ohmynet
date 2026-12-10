@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -30,7 +32,7 @@ type EditResult struct {
 	BeforeManaged       []ManagedItem
 	AfterManaged        []ManagedItem
 	Changes             []EntryChange
-	Warnings            []string
+	Warnings            []WarningItem
 	StoreSelected       bool
 	EffectiveDirectVals []string // 写后校验所需确认存在于 GET /rules 的 rule_direct 域名列表
 }
@@ -40,13 +42,32 @@ type InspectResult struct {
 	SHA256        string
 	ManagedItems  []ManagedItem
 	StoreSelected bool
-	Warnings      []string
+	Warnings      []WarningItem
 }
 
 // SHA256Hex 计算字节切片的 SHA-256 十六进制摘要。
 func SHA256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// StripManagedLinesBytes 返回去掉所有带 # ohmynet:managed / # ohmynet:managed-section 行尾标记后的原始字节，
+// 供写回前不变量校验（B1）与回滚预览检测非托管手工修改行数（M2）使用。
+func StripManagedLinesBytes(raw []byte) []byte {
+	hasBOM := bytes.HasPrefix(raw, utf8BOM)
+	body := raw
+	if hasBOM {
+		body = body[len(utf8BOM):]
+	}
+	lines, _ := splitRawLines(string(body))
+	stripped := stripManagedLinesFromBody(lines)
+	if !hasBOM {
+		return stripped
+	}
+	out := make([]byte, 0, len(utf8BOM)+len(stripped))
+	out = append(out, utf8BOM...)
+	out = append(out, stripped...)
+	return out
 }
 
 // InspectConfig 只读解析 mihomo 配置文件，提取带 # ohmynet:managed 标记的条目与哈希。
@@ -57,24 +78,24 @@ func InspectConfig(raw []byte) (*InspectResult, error) {
 	}
 	root := doc.Content[0]
 	var items []ManagedItem
-	var warnings []string
+	var warnings []WarningItem
 
 	// rules
 	if _, val := findMapKey(root, "rules"); val != nil && val.Kind == yaml.SequenceNode && val.Style != yaml.FlowStyle {
-		parsed, _ := inspectManagedSequence(KindRuleDirect, val, lines)
+		parsed, _ := inspectManagedSequence(KindRuleDirect, val, lines, root)
 		items = append(items, parsed...)
 	}
 	// dns.fake-ip-filter
 	if _, dnsVal := findMapKey(root, "dns"); dnsVal != nil && dnsVal.Kind == yaml.MappingNode {
 		if _, val := findMapKey(dnsVal, "fake-ip-filter"); val != nil && val.Kind == yaml.SequenceNode && val.Style != yaml.FlowStyle {
-			parsed, _ := inspectManagedSequence(KindFakeIPFilter, val, lines)
+			parsed, _ := inspectManagedSequence(KindFakeIPFilter, val, lines, root)
 			items = append(items, parsed...)
 		}
 	}
 	// tun.route-exclude-address
 	if _, tunVal := findMapKey(root, "tun"); tunVal != nil && tunVal.Kind == yaml.MappingNode {
 		if _, val := findMapKey(tunVal, "route-exclude-address"); val != nil && val.Kind == yaml.SequenceNode && val.Style != yaml.FlowStyle {
-			parsed, _ := inspectManagedSequence(KindRouteExclude, val, lines)
+			parsed, _ := inspectManagedSequence(KindRouteExclude, val, lines, root)
 			items = append(items, parsed...)
 		}
 	}
@@ -88,8 +109,9 @@ func InspectConfig(raw []byte) (*InspectResult, error) {
 	}, nil
 }
 
-// EditConfig 使用 yaml.v3 AST 定位目标列表并在原始字节行上精确增删带标记的托管行（M3a §2.2）。
-// 非托管行字节（含注释、缩进、引号、流式写法、锚点、CRLF 与 UTF-8 BOM）全部原样保留。
+// EditConfig 使用 yaml.v3 AST 定位目标列表并在原始字节行上精确增删带标记的托管行（M3a §2.2 / B1）。
+// 非托管行字节（含注释、缩进、引号、流式写法、锚点、CRLF 与 UTF-8 BOM）全部原样保留，
+// 写回前强制执行双重不变量校验（去掉托管行后字节完全一致 + 三大目标列表非托管项值与顺序完全一致）。
 func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 	hasBOM := bytes.HasPrefix(raw, utf8BOM)
 	doc, lines, defaultEOL, err := parseSingleYAMLDoc(raw)
@@ -125,11 +147,11 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 	}
 
 	storeSelected := isStoreSelectedEnabled(root)
-	warnings := []string{
-		"重载配置会使 mihomo 重建监听器，开启 TUN 模式时将造成短暂断网",
+	warnings := []WarningItem{
+		{Code: WarnReloadTunInterrupt},
 	}
 	if !storeSelected {
-		warnings = append(warnings, "配置中 profile.store-selected 未开启，重载后策略组选择可能丢失；ohmynet 将在重载后尝试恢复")
+		warnings = append(warnings, WarningItem{Code: WarnStoreSelectedDisabled})
 	}
 
 	deleteSet := make(map[int]bool)
@@ -137,7 +159,6 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 	var changes []EntryChange
 	var beforeManaged []ManagedItem
 	var effectiveDirectVals []string
-
 	var appendAtEOF []rawLine
 
 	// -------------------------------------------------------------------------
@@ -148,24 +169,16 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 		effectiveDirectVals = append(effectiveDirectVals, e.Value)
 	}
 	rulesKey, rulesVal := findMapKey(root, "rules")
-	if rulesKey != nil && (len(rulesDesired) > 0 || hasManagedInSeqNode(rulesVal, KindRuleDirect, lines)) {
-		if err := validateTargetNode("rules", rulesKey, rulesVal); err != nil {
+	if rulesKey != nil && (len(rulesDesired) > 0 || hasManagedInSeqNode(rulesVal, KindRuleDirect, lines, root)) {
+		if err := validateTargetNode("rules", rulesKey, rulesVal, lines, root); err != nil {
 			return nil, err
 		}
 	}
-	if rulesKey != nil && (len(rulesDesired) > 0 || hasManagedInSeqNode(rulesVal, KindRuleDirect, lines)) {
-		managedInFile, unmanagedEquiv := inspectSectionSequence(KindRuleDirect, rulesVal, lines)
+	if rulesKey != nil && (len(rulesDesired) > 0 || hasManagedInSeqNode(rulesVal, KindRuleDirect, lines, root)) {
+		managedInFile, unmanagedEquiv := inspectSectionSequence(KindRuleDirect, rulesVal, lines, root)
 		beforeManaged = append(beforeManaged, managedInFile...)
 
-		filteredDesired := make([]Entry, 0, len(rulesDesired))
-		for _, d := range rulesDesired {
-			canon := canonicalEquivKey(KindRuleDirect, RenderEntryValue(KindRuleDirect, d.Value))
-			if orig, exists := unmanagedEquiv[canon]; exists {
-				warnings = append(warnings, fmt.Sprintf("rules 中已存在未标记的等价条目 %q（由用户管理），已跳过添加", orig))
-				continue
-			}
-			filteredDesired = append(filteredDesired, d)
-		}
+		filteredDesired := filterUnmanagedDuplicates(KindRuleDirect, rulesDesired, unmanagedEquiv, &warnings)
 
 		// 检查是否已在最前面且与期望完全一致（幂等）
 		if !isRuleDirectExactTopMatch(rulesVal, managedInFile, filteredDesired) {
@@ -219,8 +232,8 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 	// -------------------------------------------------------------------------
 	fakeDesired := desiredByKind[KindFakeIPFilter]
 	dnsKey, dnsVal := findMapKey(root, "dns")
-	if dnsKey != nil && (len(fakeDesired) > 0 || hasManagedInNestedSeq(dnsVal, "fake-ip-filter", KindFakeIPFilter, lines)) {
-		if err := validateParentMapping("dns", dnsKey, dnsVal); err != nil {
+	if dnsKey != nil && (len(fakeDesired) > 0 || hasManagedInNestedSeq(dnsVal, "fake-ip-filter", KindFakeIPFilter, lines, root)) {
+		if err := validateParentMapping("dns", dnsKey, dnsVal, lines, root); err != nil {
 			return nil, err
 		}
 	}
@@ -239,37 +252,71 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 	}
 
 	if whitelistMode {
-		if len(fakeDesired) > 0 {
-			warnings = append(warnings, "dns.fake-ip-filter-mode 为 whitelist，此模式下写入列表的域名反而会使用 fake-ip；已跳过所有 fake_ip_filter 托管条目")
-		}
-		// 即使跳过写入，仍需把现有文件里已有的 managed fake_ip_filter 计入 beforeManaged 供漂移/摘要参考
+		// M1：whitelist 模式下，fake_ip_filter 期望集合视为空——不仅跳过新增，还必须删除文件中已有的托管行并给出告警。
+		removedCount := 0
 		if dnsVal != nil && dnsVal.Kind == yaml.MappingNode {
-			if _, fVal := findMapKey(dnsVal, "fake-ip-filter"); fVal != nil && fVal.Kind == yaml.SequenceNode && fVal.Style != yaml.FlowStyle {
-				managedInFile, _ := inspectManagedSequence(KindFakeIPFilter, fVal, lines)
+			fKey, fVal := findMapKey(dnsVal, "fake-ip-filter")
+			if fKey != nil && hasManagedInSeqNode(fVal, KindFakeIPFilter, lines, root) {
+				if err := validateTargetNode("dns.fake-ip-filter", fKey, fVal, lines, root); err != nil {
+					return nil, err
+				}
+				managedInFile, unmanagedEquiv := inspectSectionSequence(KindFakeIPFilter, fVal, lines, root)
 				beforeManaged = append(beforeManaged, managedInFile...)
+
+				for _, m := range managedInFile {
+					deleteSet[m.Line-1] = true
+					removedCount++
+					changes = append(changes, EntryChange{
+						Section:  SectionForKind(KindFakeIPFilter),
+						Kind:     KindFakeIPFilter,
+						Action:   "remove",
+						Value:    m.Value,
+						Rendered: m.Rendered,
+						OwnedBy:  m.OwnedBy,
+					})
+				}
+				if len(unmanagedEquiv) == 0 && len(managedInFile) > 0 && isManagedSectionLine(lines[fKey.Line-1].text) {
+					deleteSet[fKey.Line-1] = true
+					if len(dnsVal.Content) == 2 && isManagedSectionLine(lines[dnsKey.Line-1].text) {
+						deleteSet[dnsKey.Line-1] = true
+					}
+				}
 			}
+		}
+		if len(fakeDesired) > 0 || removedCount > 0 {
+			warnings = append(warnings, WarningItem{
+				Code: WarnFakeIPWhitelistSkipped,
+				Params: map[string]any{
+					"skipped_count": len(fakeDesired),
+					"removed_count": removedCount,
+				},
+			})
 		}
 	} else {
 		if len(fakeDesired) > 0 && !strings.EqualFold(enhancedMode, "fake-ip") {
-			modeDesc := enhancedMode
-			if modeDesc == "" {
-				modeDesc = "未设置"
-			}
-			warnings = append(warnings, fmt.Sprintf("dns.enhanced-mode 当前为 %s（非 fake-ip），fake_ip_filter 托管条目将照常写入但当前不会生效", modeDesc))
+			warnings = append(warnings, WarningItem{
+				Code: WarnEnhancedModeNotFakeIP,
+				Params: map[string]any{
+					"mode": enhancedMode,
+				},
+			})
 		}
 
 		if dnsKey != nil && dnsVal != nil && dnsVal.Kind == yaml.MappingNode {
 			fKey, fVal := findMapKey(dnsVal, "fake-ip-filter")
-			if fKey != nil && (len(fakeDesired) > 0 || hasManagedInSeqNode(fVal, KindFakeIPFilter, lines)) {
-				if err := validateTargetNode("dns.fake-ip-filter", fKey, fVal); err != nil {
+			if fKey != nil && (len(fakeDesired) > 0 || hasManagedInSeqNode(fVal, KindFakeIPFilter, lines, root)) {
+				if err := validateTargetNode("dns.fake-ip-filter", fKey, fVal, lines, root); err != nil {
 					return nil, err
 				}
-				managedInFile, unmanagedEquiv := inspectSectionSequence(KindFakeIPFilter, fVal, lines)
+				managedInFile, unmanagedEquiv := inspectSectionSequence(KindFakeIPFilter, fVal, lines, root)
 				beforeManaged = append(beforeManaged, managedInFile...)
 
 				filteredDesired := filterUnmanagedDuplicates(KindFakeIPFilter, fakeDesired, unmanagedEquiv, &warnings)
 				itemIndent := detectSeqItemIndent(fKey, fVal, lines, indentStep)
-				anchorLineIdx := seqEndLineIndex(fKey, fVal, lines)
+				anchorLineIdx, anchorErr := seqEndLineIndex(fKey, fVal, lines, root)
+				if anchorErr != nil {
+					return nil, anchorErr
+				}
 				secChanges, removedAll := applyAppendSectionEdits(KindFakeIPFilter, managedInFile, filteredDesired, itemIndent, defaultEOL, anchorLineIdx, deleteSet, insertAfter)
 				changes = append(changes, secChanges...)
 
@@ -284,7 +331,10 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 				// dns: 存在但缺少 fake-ip-filter -> 在 dns 映射末尾新建
 				childIndent := detectMappingChildIndent(dnsKey, dnsVal, lines, indentStep)
 				itemIndent := childIndent + indentStep
-				anchorLineIdx := nodeEndLineIndex(dnsKey, dnsVal, lines)
+				anchorLineIdx, anchorErr := nodeEndLineIndex(dnsKey, dnsVal, lines, root)
+				if anchorErr != nil {
+					return nil, anchorErr
+				}
 
 				newLines := make([]rawLine, 0, len(fakeDesired)+1)
 				newLines = append(newLines, rawLine{
@@ -369,31 +419,34 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 
 	if !tunEnabled {
 		if len(routeDesired) > 0 {
-			warnings = append(warnings, "tun 段不存在或 tun.enable 不是 true，已跳过 route_exclude 托管条目（不会自动创建 tun 段）")
+			warnings = append(warnings, WarningItem{Code: WarnTunDisabledSkipped})
 		}
 		if tunVal != nil && tunVal.Kind == yaml.MappingNode {
 			if _, rVal := findMapKey(tunVal, "route-exclude-address"); rVal != nil && rVal.Kind == yaml.SequenceNode && rVal.Style != yaml.FlowStyle {
-				managedInFile, _ := inspectManagedSequence(KindRouteExclude, rVal, lines)
+				managedInFile, _ := inspectManagedSequence(KindRouteExclude, rVal, lines, root)
 				beforeManaged = append(beforeManaged, managedInFile...)
 			}
 		}
 	} else {
-		if err := validateParentMapping("tun", tunKey, tunVal); err != nil {
-			if len(routeDesired) > 0 || hasManagedInNestedSeq(tunVal, "route-exclude-address", KindRouteExclude, lines) {
+		if err := validateParentMapping("tun", tunKey, tunVal, lines, root); err != nil {
+			if len(routeDesired) > 0 || hasManagedInNestedSeq(tunVal, "route-exclude-address", KindRouteExclude, lines, root) {
 				return nil, err
 			}
 		}
 		rKey, rVal := findMapKey(tunVal, "route-exclude-address")
-		if rKey != nil && (len(routeDesired) > 0 || hasManagedInSeqNode(rVal, KindRouteExclude, lines)) {
-			if err := validateTargetNode("tun.route-exclude-address", rKey, rVal); err != nil {
+		if rKey != nil && (len(routeDesired) > 0 || hasManagedInSeqNode(rVal, KindRouteExclude, lines, root)) {
+			if err := validateTargetNode("tun.route-exclude-address", rKey, rVal, lines, root); err != nil {
 				return nil, err
 			}
-			managedInFile, unmanagedEquiv := inspectSectionSequence(KindRouteExclude, rVal, lines)
+			managedInFile, unmanagedEquiv := inspectSectionSequence(KindRouteExclude, rVal, lines, root)
 			beforeManaged = append(beforeManaged, managedInFile...)
 
 			filteredDesired := filterUnmanagedDuplicates(KindRouteExclude, routeDesired, unmanagedEquiv, &warnings)
 			itemIndent := detectSeqItemIndent(rKey, rVal, lines, indentStep)
-			anchorLineIdx := seqEndLineIndex(rKey, rVal, lines)
+			anchorLineIdx, anchorErr := seqEndLineIndex(rKey, rVal, lines, root)
+			if anchorErr != nil {
+				return nil, anchorErr
+			}
 			secChanges, removedAll := applyAppendSectionEdits(KindRouteExclude, managedInFile, filteredDesired, itemIndent, defaultEOL, anchorLineIdx, deleteSet, insertAfter)
 			changes = append(changes, secChanges...)
 
@@ -403,7 +456,10 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 		} else if rKey == nil && len(routeDesired) > 0 {
 			childIndent := detectMappingChildIndent(tunKey, tunVal, lines, indentStep)
 			itemIndent := childIndent + indentStep
-			anchorLineIdx := nodeEndLineIndex(tunKey, tunVal, lines)
+			anchorLineIdx, anchorErr := nodeEndLineIndex(tunKey, tunVal, lines, root)
+			if anchorErr != nil {
+				return nil, anchorErr
+			}
 
 			newLines := make([]rawLine, 0, len(routeDesired)+1)
 			newLines = append(newLines, rawLine{
@@ -428,6 +484,13 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 		}
 	}
 
+	// B1 要求 3（删除前硬核对）：每一行在删除前都必须确认原始文本里带有合法托管行尾标记，否则立即中止。
+	for idx := range deleteSet {
+		if idx < 0 || idx >= len(lines) || !isRawLineManaged(lines[idx].text) {
+			return nil, fmt.Errorf("%w: refusing to delete non-managed line %d", ErrEditInvariantViolation, idx+1)
+		}
+	}
+
 	// 应用全部行删除与行插入（保留非托管行每一个原始字节）
 	outBody := renderEditedLines(lines, deleteSet, insertAfter, appendAtEOF, defaultEOL)
 	var outBytes []byte
@@ -439,7 +502,14 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 		outBytes = outBody
 	}
 
-	// 写回前用 yaml.v3 自检结果可正常解析
+	// B1 要求 4（写回前双重不变量校验）：
+	// 1. 输入与输出各自去掉托管行（含 managed-section 段头）后剩余字节完全相等；
+	// 2. 三个目标列表中非托管条目的值与顺序完全一致；
+	// 3. 输出可被 yaml.v3 正常解析。
+	if err := verifyEditInvariants(raw, outBytes, root, lines, defaultEOL); err != nil {
+		return nil, err
+	}
+
 	afterInspect, err := InspectConfig(outBytes)
 	if err != nil {
 		return nil, fmt.Errorf("edited yaml validation failed: %w", err)
@@ -459,6 +529,110 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 	}, nil
 }
 
+// verifyEditInvariants 强制验证 B1 要求的两项写回不变量。
+func verifyEditInvariants(origRaw, outRaw []byte, origRoot *yaml.Node, origLines []rawLine, defaultEOL string) error {
+	if bytes.HasPrefix(origRaw, utf8BOM) != bytes.HasPrefix(outRaw, utf8BOM) {
+		return fmt.Errorf("%w: UTF-8 BOM presence changed", ErrEditInvariantViolation)
+	}
+
+	afterDoc, afterLines, _, err := parseSingleYAMLDoc(outRaw)
+	if err != nil {
+		return fmt.Errorf("%w: edited output is not valid YAML: %v", ErrEditInvariantViolation, err)
+	}
+	afterRoot := afterDoc.Content[0]
+
+	// 不变量 1：各自去掉带标记的托管行（含 managed-section 段头）后，剩余字节必须完全相等。
+	origBody := bytes.TrimPrefix(origRaw, utf8BOM)
+	origStripped := stripManagedLinesFromBody(origLines)
+	outStripped := stripManagedLinesFromBody(afterLines)
+	if !bytes.Equal(origStripped, outStripped) {
+		// 唯一合法特例：原文件最后一行原本无换行符，但编辑在文件末尾追加了托管行，从而在原末行后补齐了 1 个换行分隔符。
+		eofSepOK := !bytes.HasSuffix(origBody, []byte("\n")) &&
+			len(afterLines) > 0 &&
+			isRawLineManaged(afterLines[len(afterLines)-1].text) &&
+			bytes.Equal(append(append([]byte(nil), origStripped...), defaultEOL...), outStripped)
+		if !eofSepOK {
+			return fmt.Errorf("%w: non-managed bytes changed between input and output", ErrEditInvariantViolation)
+		}
+	}
+
+	// 不变量 2：三个目标列表中非托管条目的值与顺序必须完全一致。
+	for _, section := range []string{"rules", "dns.fake-ip-filter", "tun.route-exclude-address"} {
+		beforeVals := extractUnmanagedSequenceSnapshot(origRoot, origLines, section)
+		afterVals := extractUnmanagedSequenceSnapshot(afterRoot, afterLines, section)
+		if !slices.Equal(beforeVals, afterVals) {
+			return fmt.Errorf("%w: unmanaged entries in %s changed (before=%d after=%d)",
+				ErrEditInvariantViolation, section, len(beforeVals), len(afterVals))
+		}
+	}
+
+	return nil
+}
+
+func extractUnmanagedSequenceSnapshot(root *yaml.Node, lines []rawLine, section string) []string {
+	var seq *yaml.Node
+	switch section {
+	case "rules":
+		_, seq = findMapKey(root, "rules")
+	case "dns.fake-ip-filter":
+		if _, dnsVal := findMapKey(root, "dns"); dnsVal != nil && dnsVal.Kind == yaml.MappingNode {
+			_, seq = findMapKey(dnsVal, "fake-ip-filter")
+		}
+	case "tun.route-exclude-address":
+		if _, tunVal := findMapKey(root, "tun"); tunVal != nil && tunVal.Kind == yaml.MappingNode {
+			_, seq = findMapKey(tunVal, "route-exclude-address")
+		}
+	}
+	if seq == nil || seq.Kind != yaml.SequenceNode {
+		return nil
+	}
+	out := make([]string, 0, len(seq.Content))
+	for _, item := range seq.Content {
+		if item.Line >= 1 && item.Line <= len(lines) && isRawLineManaged(lines[item.Line-1].text) {
+			continue
+		}
+		out = append(out, fmt.Sprintf("%d:%s:%s", item.Kind, item.Tag, item.Value))
+	}
+	return out
+}
+
+func stripManagedLinesFromBody(lines []rawLine) []byte {
+	var buf bytes.Buffer
+	for _, ln := range lines {
+		if isRawLineManaged(ln.text) {
+			continue
+		}
+		buf.WriteString(ln.text)
+		buf.WriteString(ln.eol)
+	}
+	return buf.Bytes()
+}
+
+// validateLineBreaks 拒绝会与 yaml.v3（libyaml）产生行号错位的非标准换行符（B1 要求 1）：
+// 单独的 CR（\r 未紧跟 \n）、NEL（U+0085）、LS（U+2028）、PS（U+2029）。
+func validateLineBreaks(body []byte) error {
+	for i := 0; i < len(body); {
+		b := body[i]
+		if b == '\r' {
+			if i+1 >= len(body) || body[i+1] != '\n' {
+				return fmt.Errorf("%w: config contains standalone CR (\\r) line break; normalize line endings to LF or CRLF before managing", ErrUnsupportedYAML)
+			}
+			i += 2
+			continue
+		}
+		if b < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(body[i:])
+		if r == '\u0085' || r == ' ' || r == ' ' {
+			return fmt.Errorf("%w: config contains non-standard Unicode line-break character U+%04X; remove or escape it before managing", ErrUnsupportedYAML, r)
+		}
+		i += size
+	}
+	return nil
+}
+
 func parseSingleYAMLDoc(raw []byte) (*yaml.Node, []rawLine, string, error) {
 	body := raw
 	if bytes.HasPrefix(body, utf8BOM) {
@@ -466,6 +640,9 @@ func parseSingleYAMLDoc(raw []byte) (*yaml.Node, []rawLine, string, error) {
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil, nil, "\n", fmt.Errorf("%w: YAML config file is empty", ErrUnsupportedYAML)
+	}
+	if err := validateLineBreaks(body); err != nil {
+		return nil, nil, "\n", err
 	}
 
 	dec := yaml.NewDecoder(bytes.NewReader(body))
@@ -550,9 +727,26 @@ func findMapKey(mapping *yaml.Node, key string) (*yaml.Node, *yaml.Node) {
 	return nil, nil
 }
 
-func validateParentMapping(section string, keyNode, valNode *yaml.Node) error {
+func validateSingleLineKey(section string, keyNode *yaml.Node, lines []rawLine, root *yaml.Node) error {
+	if keyNode == nil {
+		return nil
+	}
+	endLine, err := maxNodeLine(keyNode, keyNode, lines, root)
+	if err != nil {
+		return fmt.Errorf("%w: %s key has unsupported multiline layout: %v", ErrUnsupportedYAML, section, err)
+	}
+	if endLine != keyNode.Line {
+		return fmt.Errorf("%w: %s key spans multiple lines; please convert it to a single-line key before managing", ErrUnsupportedYAML, section)
+	}
+	return nil
+}
+
+func validateParentMapping(section string, keyNode, valNode *yaml.Node, lines []rawLine, root *yaml.Node) error {
 	if keyNode != nil && (keyNode.Kind == yaml.AliasNode || keyNode.Anchor != "") {
 		return fmt.Errorf("%w: %s uses YAML anchor or alias; please expand it before managing", ErrUnsupportedYAML, section)
+	}
+	if err := validateSingleLineKey(section, keyNode, lines, root); err != nil {
+		return err
 	}
 	if valNode == nil {
 		return nil
@@ -577,9 +771,12 @@ func validateParentMapping(section string, keyNode, valNode *yaml.Node) error {
 	return nil
 }
 
-func validateTargetNode(section string, keyNode, valNode *yaml.Node) error {
+func validateTargetNode(section string, keyNode, valNode *yaml.Node, lines []rawLine, root *yaml.Node) error {
 	if keyNode != nil && (keyNode.Kind == yaml.AliasNode || keyNode.Anchor != "") {
 		return fmt.Errorf("%w: %s uses YAML anchor or alias; please expand it before managing", ErrUnsupportedYAML, section)
+	}
+	if err := validateSingleLineKey(section, keyNode, lines, root); err != nil {
+		return err
 	}
 	if valNode == nil {
 		return nil
@@ -588,7 +785,7 @@ func validateTargetNode(section string, keyNode, valNode *yaml.Node) error {
 		return fmt.Errorf("%w: %s uses YAML anchor or alias; please expand it before managing", ErrUnsupportedYAML, section)
 	}
 	if valNode.Style == yaml.FlowStyle {
-		return fmt.Errorf("%w: %s 使用了流式列表写法（如 [a, b]），请手动改为块格式后再托管", ErrUnsupportedYAML, section)
+		return fmt.Errorf("%w: %s uses flow style list ([a, b]); please convert it to block style before managing", ErrUnsupportedYAML, section)
 	}
 	if valNode.Kind == yaml.ScalarNode && valNode.Tag == "!!null" {
 		return nil
@@ -604,30 +801,30 @@ func validateTargetNode(section string, keyNode, valNode *yaml.Node) error {
 	return nil
 }
 
-func hasManagedInSeqNode(val *yaml.Node, kind string, lines []rawLine) bool {
+func hasManagedInSeqNode(val *yaml.Node, kind string, lines []rawLine, root *yaml.Node) bool {
 	if val == nil || val.Kind != yaml.SequenceNode || val.Style == yaml.FlowStyle {
 		return false
 	}
-	items, _ := inspectManagedSequence(kind, val, lines)
+	items, _ := inspectManagedSequence(kind, val, lines, root)
 	return len(items) > 0
 }
 
-func hasManagedInNestedSeq(parentMap *yaml.Node, childKey, kind string, lines []rawLine) bool {
+func hasManagedInNestedSeq(parentMap *yaml.Node, childKey, kind string, lines []rawLine, root *yaml.Node) bool {
 	if parentMap == nil || parentMap.Kind != yaml.MappingNode {
 		return false
 	}
 	_, val := findMapKey(parentMap, childKey)
-	return hasManagedInSeqNode(val, kind, lines)
+	return hasManagedInSeqNode(val, kind, lines, root)
 }
 
-func inspectSectionSequence(kind string, valNode *yaml.Node, lines []rawLine) ([]ManagedItem, map[string]string) {
+func inspectSectionSequence(kind string, valNode *yaml.Node, lines []rawLine, root *yaml.Node) ([]ManagedItem, map[string]string) {
 	if valNode == nil || valNode.Kind != yaml.SequenceNode {
 		return nil, map[string]string{}
 	}
-	return inspectManagedSequence(kind, valNode, lines)
+	return inspectManagedSequence(kind, valNode, lines, root)
 }
 
-func inspectManagedSequence(kind string, seqNode *yaml.Node, lines []rawLine) ([]ManagedItem, map[string]string) {
+func inspectManagedSequence(kind string, seqNode *yaml.Node, lines []rawLine, root *yaml.Node) ([]ManagedItem, map[string]string) {
 	var managed []ManagedItem
 	unmanagedEquiv := make(map[string]string)
 
@@ -635,11 +832,12 @@ func inspectManagedSequence(kind string, seqNode *yaml.Node, lines []rawLine) ([
 		if item.Kind != yaml.ScalarNode {
 			continue
 		}
-		comment := item.LineComment
-		if comment == "" && item.Line >= 1 && item.Line <= len(lines) {
-			comment = extractTrailingComment(lines[item.Line-1].text)
+		// B1 要求 3：必须直接核对原始行文本尾部是否带有合法托管标记，绝不盲信 AST 的 LineComment。
+		rawComment := ""
+		if item.Line >= 1 && item.Line <= len(lines) {
+			rawComment = extractTrailingComment(lines[item.Line-1].text)
 		}
-		if ok, owner := parseManagedMarker(comment); ok && isSingleLineSeqItem(item, lines) {
+		if ok, owner := parseManagedMarker(rawComment); ok && isSingleLineSeqItem(item, lines, root) {
 			val := extractManagedEntryValue(kind, item.Value)
 			managed = append(managed, ManagedItem{
 				Section:  SectionForKind(kind),
@@ -659,7 +857,7 @@ func inspectManagedSequence(kind string, seqNode *yaml.Node, lines []rawLine) ([
 	return managed, unmanagedEquiv
 }
 
-func isSingleLineSeqItem(item *yaml.Node, lines []rawLine) bool {
+func isSingleLineSeqItem(item *yaml.Node, lines []rawLine, root *yaml.Node) bool {
 	if item.Line < 1 || item.Line > len(lines) {
 		return false
 	}
@@ -667,7 +865,11 @@ func isSingleLineSeqItem(item *yaml.Node, lines []rawLine) bool {
 	if !strings.HasPrefix(trimmed, "-") {
 		return false
 	}
-	return nodeEndLineIndex(nil, item, lines) == item.Line-1
+	endIdx, err := nodeEndLineIndex(nil, item, lines, root)
+	if err != nil {
+		return false
+	}
+	return endIdx == item.Line-1
 }
 
 func parseManagedMarker(comment string) (bool, string) {
@@ -691,8 +893,15 @@ func parseManagedMarker(comment string) (bool, string) {
 }
 
 func isManagedSectionLine(lineText string) bool {
-	trimmed := strings.TrimRight(lineText, " \t")
-	return strings.HasSuffix(trimmed, ManagedSectionMarker)
+	return extractTrailingComment(lineText) == ManagedSectionMarker
+}
+
+func isRawLineManaged(lineText string) bool {
+	if isManagedSectionLine(lineText) {
+		return true
+	}
+	ok, _ := parseManagedMarker(extractTrailingComment(lineText))
+	return ok
 }
 
 func extractTrailingComment(lineText string) string {
@@ -800,13 +1009,19 @@ func formatManagedLine(kind, indent, normValue, ownedBy string) string {
 	}
 }
 
-func filterUnmanagedDuplicates(kind string, desired []Entry, unmanagedEquiv map[string]string, warnings *[]string) []Entry {
+func filterUnmanagedDuplicates(kind string, desired []Entry, unmanagedEquiv map[string]string, warnings *[]WarningItem) []Entry {
 	out := make([]Entry, 0, len(desired))
 	sec := SectionForKind(kind)
 	for _, d := range desired {
 		canon := canonicalEquivKey(kind, RenderEntryValue(kind, d.Value))
 		if orig, exists := unmanagedEquiv[canon]; exists {
-			*warnings = append(*warnings, fmt.Sprintf("%s 中已存在未标记的等价条目 %q（由用户管理），已跳过添加", sec, orig))
+			*warnings = append(*warnings, WarningItem{
+				Code: WarnUnmanagedDuplicateSkip,
+				Params: map[string]any{
+					"section": sec,
+					"entry":   orig,
+				},
+			})
 			continue
 		}
 		out = append(out, d)
@@ -1043,88 +1258,331 @@ func detectMappingChildIndent(keyNode, mapVal *yaml.Node, lines []rawLine, inden
 	return indentStep
 }
 
-func seqEndLineIndex(keyNode, seqVal *yaml.Node, lines []rawLine) int {
+func seqEndLineIndex(keyNode, seqVal *yaml.Node, lines []rawLine, root *yaml.Node) (int, error) {
 	if seqVal != nil && seqVal.Kind == yaml.SequenceNode && len(seqVal.Content) > 0 {
 		last := seqVal.Content[len(seqVal.Content)-1]
-		return nodeEndLineIndex(keyNode, last, lines)
+		return nodeEndLineIndex(keyNode, last, lines, root)
 	}
 	if keyNode != nil && keyNode.Line >= 1 {
-		return keyNode.Line - 1
+		return keyNode.Line - 1, nil
 	}
-	return len(lines) - 1
+	return len(lines) - 1, nil
 }
 
-// nodeEndLineIndex 计算 YAML 节点在原始行数组中的最后一行索引（0-based），
-// 正确处理嵌套映射/序列、多行标量与多行流式结构。
-func nodeEndLineIndex(keyNode, n *yaml.Node, lines []rawLine) int {
+// nodeEndLineIndex 精确计算 YAML 节点在原始行数组中的最后一行索引（0-based），
+// 完整支持多行双引号标量、多行单引号标量、多行 plain 标量、块标量（|/>）与多行流式集合（B1 要求 2）。
+func nodeEndLineIndex(keyNode, n *yaml.Node, lines []rawLine, root *yaml.Node) (int, error) {
 	endLine := 1
 	if keyNode != nil && keyNode.Line > endLine {
 		endLine = keyNode.Line
 	}
 	if n != nil {
-		if l := maxNodeLine(n, lines); l > endLine {
+		l, err := maxNodeLine(keyNode, n, lines, root)
+		if err != nil {
+			return 0, err
+		}
+		if l > endLine {
 			endLine = l
 		}
 	}
 	if endLine < 1 {
-		return 0
+		return 0, nil
 	}
 	if endLine > len(lines) {
-		return len(lines) - 1
+		return len(lines) - 1, nil
 	}
-	return endLine - 1
+	return endLine - 1, nil
 }
 
-func maxNodeLine(n *yaml.Node, lines []rawLine) int {
+func maxNodeLine(parentKey, n *yaml.Node, lines []rawLine, root *yaml.Node) (int, error) {
 	if n == nil {
-		return 0
+		return 0, nil
 	}
 	maxL := n.Line
-	for _, c := range n.Content {
-		if cl := maxNodeLine(c, lines); cl > maxL {
-			maxL = cl
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k := n.Content[i]
+			v := n.Content[i+1]
+			kl, err := maxNodeLine(k, k, lines, root)
+			if err != nil {
+				return 0, err
+			}
+			if kl > maxL {
+				maxL = kl
+			}
+			vl, err := maxNodeLine(k, v, lines, root)
+			if err != nil {
+				return 0, err
+			}
+			if vl > maxL {
+				maxL = vl
+			}
+		}
+	} else {
+		for _, c := range n.Content {
+			cl, err := maxNodeLine(parentKey, c, lines, root)
+			if err != nil {
+				return 0, err
+			}
+			if cl > maxL {
+				maxL = cl
+			}
 		}
 	}
-	// 处理多行标量（如 |、> 或包含换行的引号标量）
+
 	if n.Kind == yaml.ScalarNode && n.Line >= 1 && n.Line <= len(lines) {
-		if n.Style == yaml.LiteralStyle || n.Style == yaml.FoldedStyle {
-			parentIndent := len(leadingWhitespace(lines[n.Line-1].text))
-			lastNonEmpty := n.Line
-			for l := n.Line + 1; l <= len(lines); l++ {
-				t := lines[l-1].text
-				if strings.TrimSpace(t) == "" {
+		sl, err := scalarEndLine(parentKey, n, lines, root)
+		if err != nil {
+			return 0, err
+		}
+		if sl > maxL {
+			maxL = sl
+		}
+	}
+
+	if (n.Kind == yaml.SequenceNode || n.Kind == yaml.MappingNode) && n.Style == yaml.FlowStyle && n.Line >= 1 && n.Line <= len(lines) {
+		fl, err := flowCollectionEndLine(n, lines)
+		if err != nil {
+			return 0, err
+		}
+		if fl > maxL {
+			maxL = fl
+		}
+	}
+	return maxL, nil
+}
+
+// scalarEndLine 精确计算各类 YAML 标量（双引号、单引号、块标量、多行 plain 标量）在原始行中的结束行号（1-based）。
+func scalarEndLine(parentKey, n *yaml.Node, lines []rawLine, root *yaml.Node) (int, error) {
+	startIdx := n.Line - 1
+	if startIdx < 0 || startIdx >= len(lines) {
+		return n.Line, nil
+	}
+
+	switch n.Style {
+	case yaml.DoubleQuotedStyle:
+		return scanDoubleQuotedEndLine(n.Line, n.Column, lines)
+	case yaml.SingleQuotedStyle:
+		return scanSingleQuotedEndLine(n.Line, n.Column, lines)
+	case yaml.LiteralStyle, yaml.FoldedStyle:
+		parentIndent := len(leadingWhitespace(lines[startIdx].text))
+		if parentKey != nil && parentKey.Line >= 1 && parentKey.Line <= len(lines) && parentKey.Line <= n.Line {
+			pkIndent := len(leadingWhitespace(lines[parentKey.Line-1].text))
+			if pkIndent < parentIndent {
+				parentIndent = pkIndent
+			}
+		}
+		lastNonEmpty := n.Line
+		for l := n.Line + 1; l <= len(lines); l++ {
+			t := lines[l-1].text
+			if strings.TrimSpace(t) == "" {
+				continue
+			}
+			if len(leadingWhitespace(t)) <= parentIndent {
+				break
+			}
+			lastNonEmpty = l
+		}
+		return lastNonEmpty, nil
+	default:
+		// Plain 标量：扫描直至下一个 AST 节点起始行之前，捕获所有合法续行（B1 要求 2）。
+		nextNodeLine := nextASTNodeLineAfter(root, n.Line, len(lines)+1)
+		startText := lines[startIdx].text
+		startIndent := len(leadingWhitespace(startText))
+		startsOnOwnLine := !strings.HasPrefix(strings.TrimLeft(startText, " \t"), "-") &&
+			(parentKey == nil || parentKey.Line != n.Line)
+		// 如果当前行有行尾注释，则 plain 标量不可能跨行继续
+		if extractTrailingComment(startText) != "" {
+			return n.Line, nil
+		}
+		endLine := n.Line
+		for l := n.Line + 1; l < nextNodeLine && l <= len(lines); l++ {
+			t := lines[l-1].text
+			trimmed := strings.TrimSpace(t)
+			if trimmed == "" {
+				continue
+			}
+			if strings.HasPrefix(trimmed, "#") {
+				break
+			}
+			indent := len(leadingWhitespace(t))
+			if startsOnOwnLine {
+				if indent < startIndent {
+					break
+				}
+			} else if indent <= startIndent {
+				break
+			}
+			endLine = l
+			if extractTrailingComment(t) != "" {
+				break
+			}
+		}
+		return endLine, nil
+	}
+}
+
+func scanDoubleQuotedEndLine(startLine, startCol int, lines []rawLine) (int, error) {
+	bytePos, ok := runeColToByteOffset(lines[startLine-1].text, startCol-1)
+	if !ok || bytePos >= len(lines[startLine-1].text) || lines[startLine-1].text[bytePos] != '"' {
+		return 0, fmt.Errorf("%w: cannot locate opening double quote at line %d col %d", ErrUnsupportedYAML, startLine, startCol)
+	}
+	for l := startLine - 1; l < len(lines); l++ {
+		text := lines[l].text
+		i := 0
+		if l == startLine-1 {
+			i = bytePos + 1
+		}
+		escaped := false
+		for ; i < len(text); i++ {
+			c := text[i]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				return l + 1, nil
+			}
+		}
+		// 若行末是反斜杠（YAML 折行转义），转义作用于换行符本身，下一行首字符不再处于转义态。
+	}
+	return 0, fmt.Errorf("%w: unterminated double-quoted scalar starting at line %d", ErrUnsupportedYAML, startLine)
+}
+
+func scanSingleQuotedEndLine(startLine, startCol int, lines []rawLine) (int, error) {
+	bytePos, ok := runeColToByteOffset(lines[startLine-1].text, startCol-1)
+	if !ok || bytePos >= len(lines[startLine-1].text) || lines[startLine-1].text[bytePos] != '\'' {
+		return 0, fmt.Errorf("%w: cannot locate opening single quote at line %d col %d", ErrUnsupportedYAML, startLine, startCol)
+	}
+	for l := startLine - 1; l < len(lines); l++ {
+		text := lines[l].text
+		i := 0
+		if l == startLine-1 {
+			i = bytePos + 1
+		}
+		for ; i < len(text); i++ {
+			if text[i] == '\'' {
+				if i+1 < len(text) && text[i+1] == '\'' {
+					i++ // YAML 单引号内 '' 表示转义后的单个单引号
 					continue
 				}
-				if len(leadingWhitespace(t)) <= parentIndent {
-					break
-				}
-				lastNonEmpty = l
-			}
-			if lastNonEmpty > maxL {
-				maxL = lastNonEmpty
-			}
-		} else if nl := strings.Count(n.Value, "\n"); nl > 0 {
-			if n.Line+nl > maxL && n.Line+nl <= len(lines) {
-				maxL = n.Line + nl
+				return l + 1, nil
 			}
 		}
 	}
-	// 处理跨多行的流式集合（寻找闭合 ] 或 }）
-	if (n.Kind == yaml.SequenceNode || n.Kind == yaml.MappingNode) && n.Style == yaml.FlowStyle && maxL >= 1 && maxL <= len(lines) {
-		closer := byte(']')
-		if n.Kind == yaml.MappingNode {
-			closer = '}'
+	return 0, fmt.Errorf("%w: unterminated single-quoted scalar starting at line %d", ErrUnsupportedYAML, startLine)
+}
+
+func flowCollectionEndLine(n *yaml.Node, lines []rawLine) (int, error) {
+	openCh := byte('[')
+	closeCh := byte(']')
+	if n.Kind == yaml.MappingNode {
+		openCh = '{'
+		closeCh = '}'
+	}
+	startIdx := n.Line - 1
+	bytePos, ok := runeColToByteOffset(lines[startIdx].text, n.Column-1)
+	if !ok || bytePos >= len(lines[startIdx].text) || lines[startIdx].text[bytePos] != openCh {
+		return 0, fmt.Errorf("%w: cannot locate flow collection delimiter %c at line %d col %d", ErrUnsupportedYAML, openCh, n.Line, n.Column)
+	}
+
+	depth := 0
+	inSingle := false
+	inDouble := false
+	for l := startIdx; l < len(lines); l++ {
+		text := lines[l].text
+		i := 0
+		if l == startIdx {
+			i = bytePos
 		}
-		if !strings.ContainsRune(lines[maxL-1].text, rune(closer)) {
-			for l := maxL + 1; l <= len(lines); l++ {
-				if strings.ContainsRune(lines[l-1].text, rune(closer)) {
-					maxL = l
-					break
+		escaped := false
+		for ; i < len(text); i++ {
+			c := text[i]
+			if inDouble {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					continue
+				}
+				if c == '"' {
+					inDouble = false
+				}
+				continue
+			}
+			if inSingle {
+				if c == '\'' {
+					if i+1 < len(text) && text[i+1] == '\'' {
+						i++
+						continue
+					}
+					inSingle = false
+				}
+				continue
+			}
+			if c == '"' {
+				inDouble = true
+				continue
+			}
+			if c == '\'' {
+				inSingle = true
+				continue
+			}
+			if c == '#' && (i == 0 || text[i-1] == ' ' || text[i-1] == '\t') {
+				break
+			}
+			if c == openCh {
+				depth++
+			} else if c == closeCh {
+				depth--
+				if depth == 0 {
+					return l + 1, nil
 				}
 			}
 		}
 	}
-	return maxL
+	return 0, fmt.Errorf("%w: unterminated flow collection starting at line %d", ErrUnsupportedYAML, n.Line)
+}
+
+func runeColToByteOffset(s string, runeCol int) (int, bool) {
+	if runeCol < 0 {
+		return 0, false
+	}
+	rIdx := 0
+	for byteIdx := range s {
+		if rIdx == runeCol {
+			return byteIdx, true
+		}
+		rIdx++
+	}
+	if rIdx == runeCol {
+		return len(s), true
+	}
+	return 0, false
+}
+
+func nextASTNodeLineAfter(root *yaml.Node, afterLine, limit int) int {
+	best := limit
+	var walk func(node *yaml.Node)
+	walk = func(node *yaml.Node) {
+		if node == nil {
+			return
+		}
+		if node.Line > afterLine && node.Line < best {
+			best = node.Line
+		}
+		for _, c := range node.Content {
+			walk(c)
+		}
+	}
+	walk(root)
+	return best
 }
 
 func sortManagedItems(items []ManagedItem) {

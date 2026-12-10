@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
@@ -67,7 +68,8 @@ type pendingPlan struct {
 	id                 string
 	instanceID         string
 	instanceName       string
-	target             string
+	target             string // Change.Target（mihomo:<name>:config，仅用于展示与审计）
+	snapshotTarget     string // 快照归属键（mihomo_config:<instance_id>，M3）
 	mode               string // apply | rollback
 	rollbackSnapshotID string
 	beforeSHA256       string
@@ -87,6 +89,9 @@ type writtenState struct {
 	controllerURL    string
 	secretID         string
 	origMode         os.FileMode
+	origUID          int
+	origGID          int
+	hasOrigOwner     bool
 	writtenHash      string
 	backupSnapshotID string
 	wroteFile        bool
@@ -388,7 +393,7 @@ func (s *Service) ObserveInstance(_ context.Context, instanceID string) (*Observ
 		return nil, err
 	}
 	if rep.ConfigPath == "" {
-		rep.Error = "实例未配置 config_path"
+		rep.Error = "config_path is not configured for this instance"
 		rep.InSync = len(dbEntries) == 0
 		return rep, nil
 	}
@@ -435,7 +440,11 @@ func (s *Service) ObserveInstance(_ context.Context, instanceID string) (*Observ
 					Value:    matchedDB.Value,
 					Rendered: fm.Rendered,
 					OwnedBy:  fm.OwnedBy,
-					Message:  fmt.Sprintf("托管条目在文件中被外部修改为 %q（期望 %q）", fm.Rendered, RenderEntryValue(matchedDB.Kind, matchedDB.Value)),
+					Code:     DriftCodeModifiedExternally,
+					Params: map[string]any{
+						"actual":   fm.Rendered,
+						"expected": RenderEntryValue(matchedDB.Kind, matchedDB.Value),
+					},
 				})
 				continue
 			}
@@ -446,7 +455,10 @@ func (s *Service) ObserveInstance(_ context.Context, instanceID string) (*Observ
 				Value:    fm.Value,
 				Rendered: fm.Rendered,
 				OwnedBy:  fm.OwnedBy,
-				Message:  fmt.Sprintf("配置文件中存在数据库未记录的托管残留条目 %q", fm.Rendered),
+				Code:     DriftCodeOrphanInFile,
+				Params: map[string]any{
+					"rendered": fm.Rendered,
+				},
 			})
 			continue
 		}
@@ -461,7 +473,11 @@ func (s *Service) ObserveInstance(_ context.Context, instanceID string) (*Observ
 				Value:    dbItem.Value,
 				Rendered: fm.Rendered,
 				OwnedBy:  fm.OwnedBy,
-				Message:  fmt.Sprintf("托管条目标记或内容被外部修改（当前 %q owner=%q）", fm.Rendered, fm.OwnedBy),
+				Code:     DriftCodeModifiedExternally,
+				Params: map[string]any{
+					"actual":   fm.Rendered,
+					"expected": expectedRendered,
+				},
 			})
 		}
 	}
@@ -475,14 +491,18 @@ func (s *Service) ObserveInstance(_ context.Context, instanceID string) (*Observ
 		if fileMatched[k] {
 			continue
 		}
+		rendered := RenderEntryValue(e.Kind, e.Value)
 		rep.Drifts = append(rep.Drifts, DriftItem{
 			Type:     "missing_in_file",
 			Section:  SectionForKind(e.Kind),
 			Kind:     e.Kind,
 			Value:    e.Value,
-			Rendered: RenderEntryValue(e.Kind, e.Value),
+			Rendered: rendered,
 			OwnedBy:  e.OwnedBy,
-			Message:  fmt.Sprintf("托管条目 %q 在配置文件中缺失（可能尚未应用或标记已被外部删除）", RenderEntryValue(e.Kind, e.Value)),
+			Code:     DriftCodeMissingInFile,
+			Params: map[string]any{
+				"rendered": rendered,
+			},
 		})
 	}
 
@@ -531,6 +551,7 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		return nil, err
 	}
 	target := targetForInstance(inst.GetString("name"))
+	snapTarget := snapshotTargetForInstance(inst.Id)
 
 	origBytes, _, err := readRegularConfigFile(configPath)
 	if err != nil {
@@ -548,7 +569,7 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		}
 		return nil, err
 	}
-	if snap.Module != ModuleName || snap.Target != target {
+	if snap.Module != ModuleName || snap.Target != snapTarget {
 		return nil, fmt.Errorf("%w: snapshot %q does not belong to instance %q", ErrInvalidInput, snapshotID, inst.GetString("name"))
 	}
 
@@ -558,13 +579,33 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		return nil, fmt.Errorf("snapshot content is not valid YAML: %w", err)
 	}
 
-	latestSnapID := s.latestSnapshotID(ctx, target)
+	latestSnapID := s.latestSnapshotID(ctx, snapTarget)
 	changes := diffManagedSnapshots(curInspected.ManagedItems, targetInspected.ManagedItems)
-	warnings := []string{
-		"重载配置会使 mihomo 重建监听器，开启 TUN 模式时将造成短暂断网",
+	warnings := []WarningItem{
+		{Code: WarnReloadTunInterrupt},
 	}
 	if !targetInspected.StoreSelected {
-		warnings = append(warnings, "目标快照中 profile.store-selected 未开启，重载后策略组选择可能丢失；ohmynet 将在重载后尝试恢复")
+		warnings = append(warnings, WarningItem{Code: WarnRollbackStoreSelectedOff})
+	}
+
+	// M2：比较去掉托管行后的非托管正文哈希，若有差异则仅返回变动行数（绝不返回正文内容），并提示数据库条目不同步。
+	unmanagedChangedLines := 0
+	curUnmanaged := StripManagedLinesBytes(origBytes)
+	targetUnmanaged := StripManagedLinesBytes(snapBytes)
+	if SHA256Hex(curUnmanaged) != SHA256Hex(targetUnmanaged) {
+		unmanagedChangedLines = countChangedLines(string(curUnmanaged), string(targetUnmanaged))
+		if unmanagedChangedLines < 1 {
+			unmanagedChangedLines = 1
+		}
+		warnings = append(warnings, WarningItem{
+			Code:   WarnRollbackRevertsUnmanaged,
+			Params: map[string]any{"lines": unmanagedChangedLines},
+		})
+	}
+
+	noop := curInspected.SHA256 == targetInspected.SHA256
+	if !noop {
+		warnings = append(warnings, WarningItem{Code: WarnRollbackDBOutOfSync})
 	}
 
 	var expectedDirect []string
@@ -575,7 +616,6 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 	}
 
 	planID := core.GenerateDefaultRandomId()
-	noop := curInspected.SHA256 == targetInspected.SHA256
 	op := reconcile.OpUpdate
 	if noop {
 		op = reconcile.OpNoop
@@ -592,6 +632,7 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		After: map[string]any{
 			"sha256":                  targetInspected.SHA256,
 			"rollback_to_snapshot_id": snap.ID,
+			"unmanaged_changed_lines": unmanagedChangedLines,
 			"entries":                 summarizeManagedItems(targetInspected.ManagedItems),
 			"changes":                 changes,
 		},
@@ -602,20 +643,21 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		ID:      planID,
 		Source:  fmt.Sprintf("mihomo_config:rollback:%s:%s", inst.Id, snap.ID),
 		Changes: []reconcile.Change{change},
-		Warns:   warnings,
+		Warns:   FormatPlanWarns(warnings),
 	}
 	preview := &PlanPreviewResponse{
-		PlanID:             planID,
-		InstanceID:         inst.Id,
-		InstanceName:       inst.GetString("name"),
-		Target:             target,
-		Mode:               "rollback",
-		RollbackSnapshotID: snap.ID,
-		BeforeSHA256:       curInspected.SHA256,
-		AfterSHA256:        targetInspected.SHA256,
-		Noop:               noop,
-		Changes:            nonNilChanges(changes),
-		Warnings:           warnings,
+		PlanID:                planID,
+		InstanceID:            inst.Id,
+		InstanceName:          inst.GetString("name"),
+		Target:                target,
+		Mode:                  "rollback",
+		RollbackSnapshotID:    snap.ID,
+		BeforeSHA256:          curInspected.SHA256,
+		AfterSHA256:           targetInspected.SHA256,
+		Noop:                  noop,
+		UnmanagedChangedLines: unmanagedChangedLines,
+		Changes:               nonNilChanges(changes),
+		Warnings:              warnings,
 	}
 
 	pending := &pendingPlan{
@@ -623,13 +665,14 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		instanceID:         inst.Id,
 		instanceName:       inst.GetString("name"),
 		target:             target,
+		snapshotTarget:     snapTarget,
 		mode:               "rollback",
 		rollbackSnapshotID: snap.ID,
 		beforeSHA256:       curInspected.SHA256,
 		afterSHA256:        targetInspected.SHA256,
 		newBytes:           snapBytes,
 		expectedDirectVals: expectedDirect,
-		snapNote:           fmt.Sprintf("回滚前自动备份（目标快照 %s）", snap.ID),
+		snapNote:           fmt.Sprintf("backup before rollback to %s", snap.ID),
 		plan:               plan,
 		preview:            preview,
 		expiresAt:          s.now().Add(s.planTTL),
@@ -644,6 +687,7 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 		return nil, err
 	}
 	target := targetForInstance(inst.GetString("name"))
+	snapTarget := snapshotTargetForInstance(inst.Id)
 
 	origBytes, _, err := readRegularConfigFile(configPath)
 	if err != nil {
@@ -659,7 +703,7 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 		return nil, err
 	}
 
-	latestSnapID := s.latestSnapshotID(ctx, target)
+	latestSnapID := s.latestSnapshotID(ctx, snapTarget)
 	planID := core.GenerateDefaultRandomId()
 	noop := editRes.BeforeSHA256 == editRes.AfterSHA256
 	op := reconcile.OpUpdate
@@ -668,7 +712,7 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 	}
 
 	addCount, removeCount := countChanges(editRes.Changes)
-	snapNote := fmt.Sprintf("应用托管条目变更前备份（+%d / -%d）", addCount, removeCount)
+	snapNote := fmt.Sprintf("backup before apply (+%d / -%d)", addCount, removeCount)
 
 	change := reconcile.Change{
 		Module: ModuleName,
@@ -690,7 +734,7 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 		ID:      planID,
 		Source:  fmt.Sprintf("mihomo_config:apply:%s", inst.Id),
 		Changes: []reconcile.Change{change},
-		Warns:   editRes.Warnings,
+		Warns:   FormatPlanWarns(editRes.Warnings),
 	}
 	preview := &PlanPreviewResponse{
 		PlanID:       planID,
@@ -710,6 +754,7 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 		instanceID:         inst.Id,
 		instanceName:       inst.GetString("name"),
 		target:             target,
+		snapshotTarget:     snapTarget,
 		mode:               "apply",
 		beforeSHA256:       editRes.BeforeSHA256,
 		afterSHA256:        editRes.AfterSHA256,
@@ -775,21 +820,24 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 		return err
 	}
 
-	// 第 1 步：前置哈希检查
-	origBytes, origMode, err := readRegularConfigFile(configPath)
+	// 第 1 步：前置哈希检查（同时读取权限与属主，拒绝符号链接 S11）
+	origBytes, origStat, err := readRegularConfigFile(configPath)
 	if err != nil {
 		return err
 	}
+	origMode := origStat.Mode().Perm()
+	origUID, origGID, hasOrigOwner := extractFileOwner(origStat)
+
 	curHash := SHA256Hex(origBytes)
 	if curHash != pending.beforeSHA256 {
-		return fmt.Errorf("%w: 配置文件已被外部修改，请重新生成 Plan", ErrConfigModifiedExternally)
+		return fmt.Errorf("%w: config file was modified externally, please re-preview plan", ErrConfigModifiedExternally)
 	}
 
-	// 第 2 步：加密保存当前全文快照（D4）
+	// 第 2 步：加密保存当前全文快照（D4，M3：按实例 ID 归档 mihomo_config:<instance_id>）
 	now := s.now().UTC()
 	snapRec, _, err := s.snapshots.Save(ctx, snapshot.SaveInput{
 		Module:    ModuleName,
-		Target:    pending.target,
+		Target:    pending.snapshotTarget,
 		Content:   string(origBytes),
 		Encrypted: true,
 		CreatedBy: actorFromCtx(ctx),
@@ -816,8 +864,8 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	}
 	beforeSelectors := extractSelectorChoices(beforeProxies)
 
-	// 第 3 步：同目录临时文件 + fsync + rename 原子写入，保留原权限位
-	if err := atomicWriteFilePreserveMode(configPath, pending.newBytes, origMode); err != nil {
+	// 第 3 步：同目录临时文件 + fsync + rename 原子写入，保留原权限位与属主（尽力 chown）
+	if err := atomicWriteFilePreserveMode(configPath, pending.newBytes, origMode, origUID, origGID, hasOrigOwner); err != nil {
 		return fmt.Errorf("atomic write mihomo config: %w", err)
 	}
 
@@ -830,6 +878,9 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 		controllerURL:    controllerURL,
 		secretID:         secretID,
 		origMode:         origMode,
+		origUID:          origUID,
+		origGID:          origGID,
+		hasOrigOwner:     hasOrigOwner,
 		writtenHash:      pending.afterSHA256,
 		backupSnapshotID: snapRec.ID,
 		wroteFile:        true,
@@ -891,7 +942,7 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 	if err != nil {
 		return fmt.Errorf("decrypt backup snapshot %s: %w", st.backupSnapshotID, err)
 	}
-	if err := atomicWriteFilePreserveMode(st.configPath, []byte(origContent), st.origMode); err != nil {
+	if err := atomicWriteFilePreserveMode(st.configPath, []byte(origContent), st.origMode, st.origUID, st.origGID, st.hasOrigOwner); err != nil {
 		return fmt.Errorf("restore backup snapshot %s to disk: %w", st.backupSnapshotID, err)
 	}
 
@@ -906,14 +957,14 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 	return nil
 }
 
-// ListSnapshots 列出指定实例的加密快照历史（仅返回时间、操作者、摘要，永不含正文）。
+// ListSnapshots 列出指定实例的加密快照历史（仅返回时间、操作者、摘要，永不含正文；按实例 ID 归档，M3）。
 func (s *Service) ListSnapshots(ctx context.Context, instanceID string) ([]SnapshotSummary, error) {
 	inst, err := s.findInstanceRecord(instanceID)
 	if err != nil {
 		return nil, err
 	}
-	target := targetForInstance(inst.GetString("name"))
-	list, err := s.snapshots.List(ctx, target)
+	snapTarget := snapshotTargetForInstance(inst.Id)
+	list, err := s.snapshots.List(ctx, snapTarget)
 	if err != nil {
 		return nil, err
 	}
@@ -938,6 +989,59 @@ func (s *Service) ListSnapshots(ctx context.Context, instanceID string) ([]Snaps
 		out = append(out, item)
 	}
 	return out, nil
+}
+
+// OnBeforeDeleteInstance 供 mihomo.Service.RegisterHooks 注册的实例删除前级联清理钩子（M3）：
+// 清理该实例的全部托管条目、该实例归档的加密快照（mihomo_config:<id>）与未执行 Plan，并写入审计日志。
+func (s *Service) OnBeforeDeleteInstance(ctx context.Context, instanceID string, _ bool) error {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return nil
+	}
+	lock := s.instanceLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+
+	entriesDeleted := 0
+	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries); err == nil {
+		var recs []*core.Record
+		if err := s.app.RecordQuery(col).Where(dbx.HashExp{"instance": id}).All(&recs); err != nil {
+			return fmt.Errorf("list managed entries for deleted instance %s: %w", id, err)
+		}
+		for _, r := range recs {
+			if err := s.app.Delete(r); err != nil {
+				return fmt.Errorf("delete managed entry %s: %w", r.Id, err)
+			}
+			entriesDeleted++
+		}
+	}
+
+	snapTarget := snapshotTargetForInstance(id)
+	snapshotsDeleted, err := s.snapshots.DeleteByTarget(ctx, ModuleName, snapTarget)
+	if err != nil {
+		return fmt.Errorf("delete snapshots for instance %s: %w", id, err)
+	}
+
+	s.plansMu.Lock()
+	for pid, p := range s.plans {
+		if p.instanceID == id {
+			delete(s.plans, pid)
+		}
+	}
+	s.plansMu.Unlock()
+
+	s.recordAudit(ctx, audit.Event{
+		Actor:  audit.SystemActor(ModuleName),
+		Action: "mihomo.managed.instance.cleanup",
+		Target: snapTarget,
+		Result: audit.ResultOK,
+		Detail: map[string]any{
+			"instance_id":       id,
+			"entries_deleted":   entriesDeleted,
+			"snapshots_deleted": snapshotsDeleted,
+		},
+	})
+	return nil
 }
 
 // -----------------------------------------------------------------------------
@@ -1021,7 +1125,7 @@ func findMissingDirectRules(rules []RuleInfo, expectedDomains []string) []string
 	return missing
 }
 
-func atomicWriteFilePreserveMode(path string, data []byte, mode os.FileMode) error {
+func atomicWriteFilePreserveMode(path string, data []byte, mode os.FileMode, uid, gid int, hasOwner bool) error {
 	if mode == 0 {
 		mode = 0o600
 	}
@@ -1042,6 +1146,10 @@ func atomicWriteFilePreserveMode(path string, data []byte, mode os.FileMode) err
 		_ = tmp.Close()
 		return err
 	}
+	if hasOwner {
+		// S11: 尽力保留原文件属主（非 root 环境下忽略 EPERM）
+		_ = tmp.Chown(uid, gid)
+	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
@@ -1060,23 +1168,37 @@ func atomicWriteFilePreserveMode(path string, data []byte, mode os.FileMode) err
 	return nil
 }
 
-func readRegularConfigFile(path string) ([]byte, os.FileMode, error) {
+func extractFileOwner(info os.FileInfo) (uid, gid int, ok bool) {
+	if info == nil {
+		return 0, 0, false
+	}
+	if st, matched := info.Sys().(*syscall.Stat_t); matched && st != nil {
+		return int(st.Uid), int(st.Gid), true
+	}
+	return 0, 0, false
+}
+
+func readRegularConfigFile(path string) ([]byte, os.FileInfo, error) {
 	cleaned := strings.TrimSpace(path)
 	if cleaned == "" {
-		return nil, 0, fmt.Errorf("%w: config_path is empty", ErrInvalidInput)
+		return nil, nil, fmt.Errorf("%w: config_path is empty", ErrInvalidInput)
 	}
-	info, err := os.Stat(cleaned)
+	// S11: 使用 Lstat 明确拒绝符号链接，防止原子 rename 破坏符号链接或跨目录篡改
+	info, err := os.Lstat(cleaned)
 	if err != nil {
-		return nil, 0, fmt.Errorf("%w: stat config_path %q: %v", ErrInvalidInput, cleaned, err)
+		return nil, nil, fmt.Errorf("%w: stat config_path %q: %v", ErrInvalidInput, cleaned, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, fmt.Errorf("%w: config_path %q must not be a symlink; configure the real file path directly", ErrInvalidInput, cleaned)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, 0, fmt.Errorf("%w: config_path %q is not a regular file", ErrInvalidInput, cleaned)
+		return nil, nil, fmt.Errorf("%w: config_path %q is not a regular file", ErrInvalidInput, cleaned)
 	}
 	raw, err := os.ReadFile(cleaned)
 	if err != nil {
-		return nil, 0, fmt.Errorf("read config_path %q: %w", cleaned, err)
+		return nil, nil, fmt.Errorf("read config_path %q: %w", cleaned, err)
 	}
-	return raw, info.Mode().Perm(), nil
+	return raw, info, nil
 }
 
 func (s *Service) requireManagedInstance(instanceID string) (*core.Record, string, error) {
@@ -1085,18 +1207,24 @@ func (s *Service) requireManagedInstance(instanceID string) (*core.Record, strin
 		return nil, "", err
 	}
 	if !inst.GetBool("enabled") {
-		return nil, "", fmt.Errorf("%w: mihomo 实例 %q 未启用", ErrInvalidInput, inst.GetString("name"))
+		return nil, "", fmt.Errorf("%w: mihomo instance %q is disabled", ErrInvalidInput, inst.GetString("name"))
 	}
 	if !inst.GetBool("manage_config") {
-		return nil, "", fmt.Errorf("%w: mihomo 实例 %q 未开启 manage_config，请先在实例设置中显式开启后再预览或应用托管条目", ErrManageConfigDisabled, inst.GetString("name"))
+		return nil, "", fmt.Errorf("%w: mihomo instance %q has manage_config disabled", ErrManageConfigDisabled, inst.GetString("name"))
 	}
 	configPath := strings.TrimSpace(inst.GetString("config_path"))
 	if configPath == "" {
-		return nil, "", fmt.Errorf("%w: mihomo 实例 %q 未配置 config_path", ErrInvalidInput, inst.GetString("name"))
+		return nil, "", fmt.Errorf("%w: mihomo instance %q has no config_path configured", ErrInvalidInput, inst.GetString("name"))
 	}
-	info, err := os.Stat(configPath)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, "", fmt.Errorf("%w: mihomo 实例 %q 的 config_path 不可读或不是普通文件", ErrInvalidInput, inst.GetString("name"))
+	info, err := os.Lstat(configPath)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: config_path for instance %q is unreadable: %v", ErrInvalidInput, inst.GetString("name"), err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, "", fmt.Errorf("%w: config_path for instance %q must not be a symlink", ErrInvalidInput, inst.GetString("name"))
+	}
+	if !info.Mode().IsRegular() {
+		return nil, "", fmt.Errorf("%w: config_path for instance %q is not a regular file", ErrInvalidInput, inst.GetString("name"))
 	}
 	return inst, configPath, nil
 }
@@ -1240,6 +1368,28 @@ func writeStateKey(target, beforeHash, afterHash string) string {
 
 func targetForInstance(instanceName string) string {
 	return "mihomo:" + strings.TrimSpace(instanceName) + ":config"
+}
+
+func snapshotTargetForInstance(instanceID string) string {
+	return ModuleName + ":" + strings.TrimSpace(instanceID)
+}
+
+// countChangedLines 计算两份非托管正文之间的差异行数（仅统计增删行总数，绝不返回任何正文内容，M2）。
+func countChangedLines(a, b string) int {
+	diff := snapshot.UnifiedDiff("current", a, "snapshot", b)
+	if diff == "" {
+		return 0
+	}
+	count := 0
+	for _, line := range strings.Split(diff, "\n") {
+		if len(line) == 0 {
+			continue
+		}
+		if (line[0] == '+' && !strings.HasPrefix(line, "+++")) || (line[0] == '-' && !strings.HasPrefix(line, "---")) {
+			count++
+		}
+	}
+	return count
 }
 
 func recordToEntry(r *core.Record) Entry {

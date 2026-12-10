@@ -249,6 +249,9 @@ func setupManagedTestEnv(t *testing.T, manageConfig bool) *managedTestEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
+		OnBeforeDelete: managedSvc.OnBeforeDeleteInstance,
+	})
 
 	origConfig := []byte(
 		"# Test mihomo config\n" +
@@ -619,10 +622,199 @@ func TestObserveDriftAllThreeCategories(t *testing.T) {
 	seen := map[string]bool{}
 	for _, d := range rep.Drifts {
 		seen[d.Type] = true
+		if d.Code == "" {
+			t.Fatalf("expected structured drift code on %+v", d)
+		}
 	}
 	for _, want := range []string{"missing_in_file", "modified_externally", "orphan_in_file"} {
 		if !seen[want] {
 			t.Fatalf("expected drift type %q, got drifts=%+v", want, rep.Drifts)
 		}
+	}
+}
+
+func TestRollbackPreviewWarnsOnUnmanagedEdits(t *testing.T) {
+	env := setupManagedTestEnv(t, true)
+	ctx := context.Background()
+
+	// 先添加并应用一条托管条目，生成加密快照
+	if _, err := env.managedSvc.CreateEntry(ctx, "admin1", "192.0.2.1", env.instanceID, managed.EntryInput{
+		Kind: managed.KindRuleDirect, Value: "svc.example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	prev1, err := env.managedSvc.PreviewApply(ctx, env.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.managedSvc.ApplyPlan(ctx, "admin1", "192.0.2.1", env.instanceID, prev1.PlanID); err != nil {
+		t.Fatal(err)
+	}
+	// 再做一次 apply 生成带托管条目的快照，然后手工改动非托管行（不改托管行）
+	if _, err := env.managedSvc.CreateEntry(ctx, "admin1", "192.0.2.1", env.instanceID, managed.EntryInput{
+		Kind: managed.KindFakeIPFilter, Value: "+.svc.example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	prev2, err := env.managedSvc.PreviewApply(ctx, env.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.managedSvc.ApplyPlan(ctx, "admin1", "192.0.2.1", env.instanceID, prev2.PlanID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 找到第 2 条快照（快照里恰好只有 svc.example.com），先手工改文件把节点密码和非托管规则改掉，同时保持托管条目完全一致
+	snaps, err := env.managedSvc.ListSnapshots(ctx, env.instanceID)
+	if err != nil || len(snaps) < 2 {
+		t.Fatalf("expected >= 2 snapshots, got %+v err=%v", snaps, err)
+	}
+	targetSnap := snaps[0] // 最新备份快照（第 2 次 apply 前的全文）
+
+	// 把磁盘文件恢复为与 targetSnap 托管条目一致，但额外插入 2 行非托管手工修改（含哨兵密码）
+	_, snapContent, err := env.snapSvc.GetDecrypted(ctx, targetSnap.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manualSentinel := "SENTINEL-MANUAL-EDIT-3301"
+	manuallyEdited := snapContent + "# manual comment " + manualSentinel + "\n"
+	if err := os.WriteFile(env.configPath, []byte(manuallyEdited), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	rbPrev, err := env.managedSvc.PreviewRollback(ctx, env.instanceID, targetSnap.ID)
+	if err != nil {
+		t.Fatalf("PreviewRollback failed: %v", err)
+	}
+	if rbPrev.Noop {
+		t.Fatalf("expected noop=false when unmanaged lines differ")
+	}
+	if len(rbPrev.Changes) != 0 {
+		t.Fatalf("expected 0 managed entry changes, got %+v", rbPrev.Changes)
+	}
+	if rbPrev.UnmanagedChangedLines <= 0 {
+		t.Fatalf("expected UnmanagedChangedLines > 0, got %d", rbPrev.UnmanagedChangedLines)
+	}
+	hasUnmanagedWarn := false
+	hasDBSyncWarn := false
+	for _, w := range rbPrev.Warnings {
+		if w.Code == managed.WarnRollbackRevertsUnmanaged {
+			hasUnmanagedWarn = true
+			if w.Params["lines"] != rbPrev.UnmanagedChangedLines {
+				t.Fatalf("expected lines param=%d, got %+v", rbPrev.UnmanagedChangedLines, w.Params)
+			}
+		}
+		if w.Code == managed.WarnRollbackDBOutOfSync {
+			hasDBSyncWarn = true
+		}
+	}
+	if !hasUnmanagedWarn || !hasDBSyncWarn {
+		t.Fatalf("expected both unmanaged & db-out-of-sync rollback warnings, got %+v", rbPrev.Warnings)
+	}
+
+	// 哨兵文本不得泄露到回滚预览 JSON 中
+	blob, _ := json.Marshal(rbPrev)
+	if strings.Contains(string(blob), manualSentinel) || strings.Contains(string(blob), sentinelNodePassword) {
+		t.Fatalf("rollback preview leaked config text: %s", string(blob))
+	}
+}
+
+func TestSnapshotScopedByInstanceIDRenameAndDeleteCascade(t *testing.T) {
+	env := setupManagedTestEnv(t, true)
+	ctx := context.Background()
+
+	// 为实例 lab 创建条目并应用，产生快照
+	if _, err := env.managedSvc.CreateEntry(ctx, "admin1", "192.0.2.1", env.instanceID, managed.EntryInput{
+		Kind: managed.KindRuleDirect, Value: "m3-test.example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	prev, err := env.managedSvc.PreviewApply(ctx, env.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.managedSvc.ApplyPlan(ctx, "admin1", "192.0.2.1", env.instanceID, prev.PlanID); err != nil {
+		t.Fatal(err)
+	}
+
+	snapsBefore, err := env.managedSvc.ListSnapshots(ctx, env.instanceID)
+	if err != nil || len(snapsBefore) != 1 {
+		t.Fatalf("expected 1 snapshot before rename, got %+v err=%v", snapsBefore, err)
+	}
+	snapID := snapsBefore[0].ID
+
+	// 1. 重命名实例后，快照历史仍然存在且归属同一实例 ID（M3），且 manage_config 变更审计记录 {from, to}（S14）
+	mcFalse := false
+	if _, err := env.mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", env.instanceID, mihomo.InstanceInput{
+		Name:         "lab-renamed",
+		ManageConfig: &mcFalse,
+	}); err != nil {
+		t.Fatalf("rename instance: %v", err)
+	}
+	snapsAfterRename, err := env.managedSvc.ListSnapshots(ctx, env.instanceID)
+	if err != nil || len(snapsAfterRename) != 1 || snapsAfterRename[0].ID != snapID {
+		t.Fatalf("expected snapshot history preserved after rename, got %+v err=%v", snapsAfterRename, err)
+	}
+
+	// 验证 S14：审计中记录 manage_config: {from: true, to: false}
+	auditLogs, err := env.auditSvc.Query(ctx, audit.QueryFilter{Action: "mihomo.instance.update", Page: 1, PerPage: 5})
+	if err != nil || len(auditLogs.Items) == 0 {
+		t.Fatalf("expected mihomo.instance.update audit log, got %+v err=%v", auditLogs, err)
+	}
+	mcMap, ok := auditLogs.Items[0].Detail["manage_config"].(map[string]any)
+	if !ok || mcMap["from"] != true || mcMap["to"] != false {
+		t.Fatalf("expected audit manage_config {from:true, to:false}, got %#v", auditLogs.Items[0].Detail["manage_config"])
+	}
+
+	// 2. 删除实例 A：应级联清理该实例的托管条目和快照，并写审计
+	if err := env.mihomoSvc.DeleteInstance(ctx, "admin1", "192.0.2.1", env.instanceID, false); err != nil {
+		t.Fatalf("delete instance: %v", err)
+	}
+	// 旧快照已从数据库删除
+	if _, err := env.snapSvc.Get(ctx, snapID); !errors.Is(err, snapshot.ErrNotFound) {
+		t.Fatalf("expected snapshot %s deleted on instance deletion, got err=%v", snapID, err)
+	}
+
+	// 3. 用相同名称新建实例 B（指向另一个配置文件）：看不到 A 的快照，也不能回滚到 A 的快照
+	cfgB := filepath.Join(t.TempDir(), "config-b.yaml")
+	if err := os.WriteFile(cfgB, []byte("rules:\n  - MATCH,DIRECT\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	mcTrue := true
+	enabled := true
+	instB, err := env.mihomoSvc.CreateInstance(ctx, "admin1", "192.0.2.1", mihomo.InstanceInput{
+		Name:          "lab-renamed",
+		ControllerURL: env.ctrlSrv.URL,
+		ConfigPath:    mihomo.StringOpt(cfgB),
+		ManageConfig:  &mcTrue,
+		Enabled:       &enabled,
+	})
+	if err != nil {
+		t.Fatalf("recreate instance with same name: %v", err)
+	}
+	snapsB, err := env.managedSvc.ListSnapshots(ctx, instB.ID)
+	if err != nil || len(snapsB) != 0 {
+		t.Fatalf("new instance with same name must not see old snapshots, got %+v err=%v", snapsB, err)
+	}
+	if _, err := env.managedSvc.PreviewRollback(ctx, instB.ID, snapID); err == nil {
+		t.Fatalf("expected rollback to deleted instance's snapshot to fail")
+	}
+}
+
+func TestConfigPathSymlinkRejected(t *testing.T) {
+	env := setupManagedTestEnv(t, true)
+	ctx := context.Background()
+
+	symPath := filepath.Join(t.TempDir(), "symlink-config.yaml")
+	if err := os.Symlink(env.configPath, symPath); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+	if _, err := env.mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", env.instanceID, mihomo.InstanceInput{
+		ConfigPath: mihomo.StringOpt(symPath),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.managedSvc.PreviewApply(ctx, env.instanceID); !errors.Is(err, managed.ErrInvalidInput) || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlink config_path rejected with ErrInvalidInput, got %v", err)
 	}
 }

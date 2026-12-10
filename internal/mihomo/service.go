@@ -155,6 +155,27 @@ func (s *Service) NotifySecretChanged(secretID string) {
 	}
 }
 
+// FindSecretReferences 返回所有引用了指定密钥 ID 的 mihomo 实例名称（供 secret.Service 删除前检查，S13）。
+func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]string, error) {
+	secretID = strings.TrimSpace(secretID)
+	if secretID == "" || s.app == nil {
+		return nil, nil
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	if err != nil {
+		return nil, nil
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).Where(dbx.HashExp{"secret": secretID}).All(&recs); err != nil {
+		return nil, err
+	}
+	refs := make([]string, 0, len(recs))
+	for _, r := range recs {
+		refs = append(refs, fmt.Sprintf("mihomo_instance:%s", r.GetString("name")))
+	}
+	return refs, nil
+}
+
 // ResolveConnectionConfig 实现 ConfigResolver：按需从 PocketBase 读取配置并从密钥库解析 secret。
 func (s *Service) ResolveConnectionConfig(ctx context.Context, instanceID string) (*ConnectionConfig, error) {
 	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, instanceID)
@@ -366,6 +387,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 		return nil, fmt.Errorf("%w: mihomo instance name %q already exists", ErrConflict, name)
 	}
 
+	prevManageConfig := rec.GetBool("manage_config")
 	rec.Set("name", name)
 	rec.Set("controller_url", ctrlURL)
 	rec.Set("secret", secretID)
@@ -391,20 +413,24 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	}
 	s.hub.NotifyInstanceChanged(rec.Id)
 	s.notifyChanged(dto)
+	auditDetail := map[string]any{
+		"name":            dto.Name,
+		"controller_url":  dto.ControllerURL,
+		"enabled":         dto.Enabled,
+		"collect_traffic": dto.CollectTraffic,
+		"manage_config": map[string]any{
+			"from": prevManageConfig,
+			"to":   dto.ManageConfig,
+		},
+		"has_secret": dto.Secret != "",
+	}
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: "mihomo.instance.update",
 		Target: rec.Id,
 		Result: audit.ResultOK,
-		Detail: map[string]any{
-			"name":            dto.Name,
-			"controller_url":  dto.ControllerURL,
-			"enabled":         dto.Enabled,
-			"collect_traffic": dto.CollectTraffic,
-			"manage_config":   dto.ManageConfig,
-			"has_secret":      dto.Secret != "",
-		},
-		IP: ip,
+		Detail: auditDetail,
+		IP:     ip,
 	})
 	return &dto, nil
 }

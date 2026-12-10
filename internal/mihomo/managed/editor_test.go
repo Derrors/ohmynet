@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/rand"
 	"strings"
 	"testing"
 
@@ -306,7 +307,7 @@ func TestEditorSpecialCases(t *testing.T) {
 		_, err := managed.EditConfig(raw, []managed.Entry{
 			{Kind: managed.KindRuleDirect, Value: "app.example.com", Enabled: true},
 		})
-		if !errors.Is(err, managed.ErrUnsupportedYAML) || !strings.Contains(err.Error(), "流式") {
+		if !errors.Is(err, managed.ErrUnsupportedYAML) || !strings.Contains(strings.ToLower(err.Error()), "flow") {
 			t.Fatalf("expected ErrUnsupportedYAML mentioning flow style, got: %v", err)
 		}
 	})
@@ -322,8 +323,36 @@ func TestEditorSpecialCases(t *testing.T) {
 		if !bytes.Equal(res.NewBytes, raw) {
 			t.Fatalf("expected file untouched in whitelist mode, got:\n%s", string(res.NewBytes))
 		}
-		if !containsSubstring(res.Warnings, "whitelist") {
-			t.Fatalf("expected whitelist warning, got: %v", res.Warnings)
+		if !hasWarningCode(res.Warnings, managed.WarnFakeIPWhitelistSkipped) {
+			t.Fatalf("expected %s warning, got: %+v", managed.WarnFakeIPWhitelistSkipped, res.Warnings)
+		}
+	})
+
+	t.Run("M1 whitelist mode removes previously written managed fake_ip_filter entries", func(t *testing.T) {
+		orig := "dns:\n  enhanced-mode: fake-ip\n  fake-ip-filter-mode: whitelist\n  fake-ip-filter:\n    - '*.lan'\n    - '+.svc.example.com' # ohmynet:managed\n"
+		res, err := managed.EditConfig([]byte(orig), []managed.Entry{
+			{Kind: managed.KindFakeIPFilter, Value: "+.svc.example.com", Enabled: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(res.NewBytes), "ohmynet:managed") {
+			t.Fatalf("managed line left in whitelist mode:\n%s", res.NewBytes)
+		}
+		if len(res.Changes) != 1 || res.Changes[0].Action != "remove" || res.Changes[0].Value != "+.svc.example.com" {
+			t.Fatalf("expected remove change for whitelist managed line, got: %+v", res.Changes)
+		}
+		if !hasWarningCode(res.Warnings, managed.WarnFakeIPWhitelistSkipped) {
+			t.Fatalf("expected %s warning, got: %+v", managed.WarnFakeIPWhitelistSkipped, res.Warnings)
+		}
+
+		// 即使 desired 为空也必须删除
+		resEmpty, err := managed.EditConfig([]byte(orig), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(resEmpty.NewBytes), "ohmynet:managed") {
+			t.Fatalf("managed line left in whitelist mode with empty desired:\n%s", resEmpty.NewBytes)
 		}
 	})
 
@@ -338,8 +367,8 @@ func TestEditorSpecialCases(t *testing.T) {
 		if !strings.Contains(string(res.NewBytes), "'app.example.com' # ohmynet:managed") {
 			t.Fatalf("expected fake_ip_filter still written, got:\n%s", string(res.NewBytes))
 		}
-		if !containsSubstring(res.Warnings, "enhanced-mode") {
-			t.Fatalf("expected enhanced-mode warning, got: %v", res.Warnings)
+		if !hasWarningCode(res.Warnings, managed.WarnEnhancedModeNotFakeIP) {
+			t.Fatalf("expected %s warning, got: %+v", managed.WarnEnhancedModeNotFakeIP, res.Warnings)
 		}
 	})
 
@@ -357,9 +386,90 @@ func TestEditorSpecialCases(t *testing.T) {
 			if !bytes.Equal(res.NewBytes, raw) {
 				t.Fatalf("expected file unchanged when tun disabled/missing, got:\n%s", string(res.NewBytes))
 			}
-			if !containsSubstring(res.Warnings, "tun") {
-				t.Fatalf("expected tun warning, got: %v", res.Warnings)
+			if !hasWarningCode(res.Warnings, managed.WarnTunDisabledSkipped) {
+				t.Fatalf("expected %s warning, got: %+v", managed.WarnTunDisabledSkipped, res.Warnings)
 			}
+		}
+	})
+
+	t.Run("B1 non-standard line breaks rejected (standalone CR, NEL, LS, PS)", func(t *testing.T) {
+		chars := []struct {
+			name string
+			ch   string
+		}{
+			{"standalone_CR", "\r"},
+			{"NEL_U0085", "\u0085"},
+			{"LS_U2028", " "},
+			{"PS_U2029", " "},
+		}
+		for _, tc := range chars {
+			t.Run(tc.name, func(t *testing.T) {
+				orig := "proxies:\n  - {name: \"a" + tc.ch + "b\", type: direct}\nrules:\n  - DOMAIN,keep-a.example.com,DIRECT\n  - DOMAIN,keep-b.example.com,DIRECT\n  - MATCH,DIRECT\n"
+				_, err := managed.EditConfig([]byte(orig), []managed.Entry{
+					{Kind: managed.KindRuleDirect, Value: "managed.example.com", Enabled: true},
+				})
+				if !errors.Is(err, managed.ErrUnsupportedYAML) {
+					t.Fatalf("expected ErrUnsupportedYAML for %s, got: %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("B1 multiline quoted and plain last items append after closing line and restore byte-for-byte", func(t *testing.T) {
+		cases := []struct {
+			name string
+			orig string
+		}{
+			{
+				name: "double_quoted_multiline",
+				orig: "dns:\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - '*.lan'\n    - \"a.example.com\n      b\"\n  nameserver:\n    - 192.0.2.53\n",
+			},
+			{
+				name: "single_quoted_multiline",
+				orig: "dns:\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - '*.lan'\n    - 'a.example.com\n      b''c'\n  nameserver:\n    - 192.0.2.53\n",
+			},
+			{
+				name: "plain_multiline",
+				orig: "dns:\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - '*.lan'\n    - a.example.com\n      b.example.com\n  nameserver:\n    - 192.0.2.53\n",
+			},
+			{
+				name: "plain_multiline_after_dash_newline",
+				orig: "dns:\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - '*.lan'\n    -\n      a.example.com\n      b.example.com\n  nameserver:\n    - 192.0.2.53\n",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				add, err := managed.EditConfig([]byte(tc.orig), []managed.Entry{
+					{Kind: managed.KindFakeIPFilter, Value: "+.svc.example.com", Enabled: true},
+				})
+				if err != nil {
+					t.Fatalf("EditConfig add failed: %v", err)
+				}
+				if strings.Contains(string(add.NewBytes), "a.example.com\n    - '+.svc") {
+					t.Fatalf("managed line inserted inside multiline scalar:\n%s", add.NewBytes)
+				}
+				assertOnlyManagedLinesChanged(t, tc.name, []byte(tc.orig), add.NewBytes)
+
+				var parsed struct {
+					DNS struct {
+						FakeIPFilter []string `yaml:"fake-ip-filter"`
+					} `yaml:"dns"`
+				}
+				if err := yaml.Unmarshal(bytes.TrimPrefix(add.NewBytes, []byte{0xEF, 0xBB, 0xBF}), &parsed); err != nil {
+					t.Fatalf("unmarshal failed: %v\n%s", err, add.NewBytes)
+				}
+				if len(parsed.DNS.FakeIPFilter) != 3 || parsed.DNS.FakeIPFilter[2] != "+.svc.example.com" {
+					t.Fatalf("unexpected fake-ip-filter after add: %#v", parsed.DNS.FakeIPFilter)
+				}
+
+				del, err := managed.EditConfig(add.NewBytes, nil)
+				if err != nil {
+					t.Fatalf("EditConfig delete failed: %v", err)
+				}
+				if string(del.NewBytes) != tc.orig {
+					t.Fatalf("not restored byte-for-byte:\ngot:\n%s\nwant:\n%s", del.NewBytes, tc.orig)
+				}
+			})
 		}
 	})
 
@@ -441,11 +551,129 @@ func TestEditorSpecialCases(t *testing.T) {
 	})
 }
 
-func containsSubstring(list []string, sub string) bool {
-	for _, s := range list {
-		if strings.Contains(s, sub) {
+func hasWarningCode(list []managed.WarningItem, code string) bool {
+	for _, w := range list {
+		if w.Code == code {
 			return true
 		}
 	}
 	return false
+}
+
+// TestEditorRandomizedSpecialCharsAndMultilineInvariant 实现 B1 要求 5 的随机模糊测试：
+// 在 7 份基准 fixture 上随机注入 CR / NEL / LS / PS 与跨行双引号/单引号/plain 标量，
+// 断言 EditConfig 要么报错拒绝，要么严格满足双重不变量（去掉托管行后非托管字节逐字节相等，且删除后逐字节还原）。
+func TestEditorRandomizedSpecialCharsAndMultilineInvariant(t *testing.T) {
+	baseFixtures := [][]byte{
+		[]byte("mixed-port: 7890\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - '*.lan'\ntun:\n  enable: true\n  route-exclude-address:\n    - 192.0.2.0/24\nrules:\n  - DOMAIN,keep-a.example.com,DIRECT\n  - MATCH,DIRECT\n"),
+		[]byte("port: 7890\nproxies:\n    - {name: \"n1\", type: direct}\ndns:\n    enable: true\n    enhanced-mode: fake-ip\n    fake-ip-filter:\n        - '*.lan'\ntun:\n    enable: true\n    route-exclude-address:\n        - 198.51.100.0/24\nrules:\n    - MATCH,DIRECT\n"),
+		[]byte(strings.ReplaceAll("mixed-port: 7890\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - '*.lan'\ntun:\n  enable: true\n  route-exclude-address:\n    - 203.0.113.0/24\nrules:\n  - MATCH,DIRECT\n", "\n", "\r\n")),
+		append([]byte{0xEF, 0xBB, 0xBF}, []byte("dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n  - '*.lan'\ntun:\n  enable: true\n  route-exclude-address:\n  - 192.0.2.1/32\nrules:\n- MATCH,DIRECT\n")...),
+		[]byte("mixed-port: 7890\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver:\n    - 223.5.5.5\ntun:\n  enable: true\n  stack: system\n"),
+		[]byte("p_base: &p\n  type: direct\nproxies:\n  - <<: *p\n    name: edge\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - '*.lan'\ntun:\n  enable: true\n  route-exclude-address:\n    - 2001:db8:1::/48\nrules:\n  - MATCH,DIRECT\n"),
+		buildRealistic2000RulesFixture()[:2500],
+	}
+	// 确保截取后的第 7 份以完整行结束
+	if idx := bytes.LastIndexByte(baseFixtures[6], '\n'); idx > 0 {
+		baseFixtures[6] = append(append([]byte(nil), baseFixtures[6][:idx+1]...), []byte("  - MATCH,DIRECT\n")...)
+	}
+
+	desired := []managed.Entry{
+		{Kind: managed.KindRuleDirect, Value: "fuzz.example.com", Enabled: true},
+		{Kind: managed.KindFakeIPFilter, Value: "+.fuzz.example.com", Enabled: true},
+		{Kind: managed.KindRouteExclude, Value: "203.0.113.77/32", Enabled: true},
+	}
+
+	rng := rand.New(rand.NewSource(20261210))
+	specialBreaks := []string{"\r", "\u0085", " ", " "}
+	multilineItems := []string{
+		"    - \"multi-dq.example.com\n      cont\"\n",
+		"    - 'multi-sq.example.com\n      cont''end'\n",
+		"    - multi-plain.example.com\n      cont-plain\n",
+	}
+
+	for iter := 0; iter < 60; iter++ {
+		fx := string(baseFixtures[iter%len(baseFixtures)])
+		var mutated string
+
+		switch iter % 3 {
+		case 0:
+			// 注入非标准换行符（必须被拒绝，绝不能破坏用户数据）
+			brk := specialBreaks[rng.Intn(len(specialBreaks))]
+			lines := strings.Split(fx, "\n")
+			pos := rng.Intn(max(1, len(lines)-1))
+			lines[pos] = lines[pos] + " # note" + brk + "tail"
+			mutated = strings.Join(lines, "\n")
+		case 1:
+			// 在 fake-ip-filter 中注入跨行标量项
+			if strings.Contains(fx, "    - '*.lan'\n") {
+				item := multilineItems[rng.Intn(len(multilineItems))]
+				mutated = strings.Replace(fx, "    - '*.lan'\n", "    - '*.lan'\n"+item, 1)
+			} else {
+				mutated = fx
+			}
+		case 2:
+			// 在文件顶部注入含跨行双引号标量的自定义注释/字段
+			mutated = "custom-note: \"line1\n  line2\"\n" + strings.TrimPrefix(fx, string([]byte{0xEF, 0xBB, 0xBF}))
+		}
+
+		addRes, err := managed.EditConfig([]byte(mutated), desired)
+		if err != nil {
+			continue // 拒绝是完全合法且安全的结果
+		}
+
+		// 不变量 1：去掉托管行后字节必须逐字节相等
+		inStripped := managed.StripManagedLinesBytes([]byte(mutated))
+		outStripped := managed.StripManagedLinesBytes(addRes.NewBytes)
+		if !bytes.Equal(inStripped, outStripped) {
+			t.Fatalf("iter %d: non-managed bytes differ after add!", iter)
+		}
+
+		// 不变量 2：删除全部托管条目后必须逐字节还原原文件
+		delRes, err := managed.EditConfig(addRes.NewBytes, nil)
+		if err != nil {
+			t.Fatalf("iter %d: delete after successful add failed: %v", iter, err)
+		}
+		if !bytes.Equal(delRes.NewBytes, []byte(mutated)) {
+			t.Fatalf("iter %d: round-trip delete did not restore original bytes!", iter)
+		}
+	}
+}
+
+// 附录：审阅方提供的 3 个复现测试（B1 + M1）。
+func TestReviewerLineBreakMisalignment(t *testing.T) {
+	orig := "proxies:\n  - {name: \"a\u0085b\", type: direct}\nrules:\n  - DOMAIN,keep-a.example.com,DIRECT\n  - DOMAIN,keep-b.example.com,DIRECT\n  - MATCH,DIRECT\n"
+	add, err := managed.EditConfig([]byte(orig), []managed.Entry{{Kind: managed.KindRuleDirect, Value: "managed.example.com", Enabled: true}})
+	if err != nil {
+		return // 拒绝是可接受的结果
+	}
+	del, err := managed.EditConfig(add.NewBytes, nil)
+	if err != nil {
+		return
+	}
+	if string(del.NewBytes) != orig {
+		t.Fatalf("not restored byte-for-byte:\n%s", del.NewBytes)
+	}
+}
+
+func TestReviewerMultilineQuotedLastItem(t *testing.T) {
+	orig := "dns:\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - '*.lan'\n    - \"a.example.com\n      b\"\n  nameserver:\n    - 192.0.2.53\n"
+	add, err := managed.EditConfig([]byte(orig), []managed.Entry{{Kind: managed.KindFakeIPFilter, Value: "+.svc.example.com", Enabled: true}})
+	if err != nil {
+		return
+	}
+	if strings.Contains(string(add.NewBytes), "a.example.com\n    - '+.svc") {
+		t.Fatalf("managed line inserted inside quoted scalar:\n%s", add.NewBytes)
+	}
+}
+
+func TestReviewerWhitelistRemovesManaged(t *testing.T) {
+	orig := "dns:\n  enhanced-mode: fake-ip\n  fake-ip-filter-mode: whitelist\n  fake-ip-filter:\n    - '*.lan'\n    - '+.svc.example.com' # ohmynet:managed\n"
+	res, err := managed.EditConfig([]byte(orig), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(res.NewBytes), "ohmynet:managed") {
+		t.Fatalf("managed line left in whitelist mode")
+	}
 }

@@ -46,7 +46,44 @@ var (
 	ErrVerifyFailed = errors.New("post-reload verification failed")
 	// ErrManualRollbackRequired 表示回滚时发现文件在写入后又被外部修改，需要人工使用加密快照恢复。
 	ErrManualRollbackRequired = errors.New("manual rollback required")
+	// ErrEditInvariantViolation 表示写回前不变量校验未通过（非托管字节或非托管列表顺序发生变化），已中止写入（B1）。
+	ErrEditInvariantViolation = errors.New("managed config edit invariant check failed")
 )
+
+// 结构化告警码与漂移码（M13：由前端按当前语言环境翻译，后端不再输出写死中文）。
+const (
+	WarnReloadTunInterrupt       = "mihomo.reload_tun_interrupt"
+	WarnStoreSelectedDisabled    = "mihomo.store_selected_disabled"
+	WarnUnmanagedDuplicateSkip   = "mihomo.unmanaged_duplicate_skipped"
+	WarnFakeIPWhitelistSkipped   = "mihomo.fake_ip_whitelist_skipped"
+	WarnEnhancedModeNotFakeIP    = "mihomo.enhanced_mode_not_fake_ip"
+	WarnTunDisabledSkipped       = "mihomo.tun_disabled_skipped"
+	WarnRollbackRevertsUnmanaged = "mihomo.rollback_reverts_unmanaged"
+	WarnRollbackDBOutOfSync      = "mihomo.rollback_db_out_of_sync"
+	WarnRollbackStoreSelectedOff = "mihomo.rollback_store_selected_disabled"
+
+	DriftCodeMissingInFile      = "mihomo.drift.missing_in_file"
+	DriftCodeModifiedExternally = "mihomo.drift.modified_externally"
+	DriftCodeOrphanInFile       = "mihomo.drift.orphan_in_file"
+)
+
+// WarningItem 表示带告警码与参数的结构化告警（供前端按 locale 翻译，M13）。
+type WarningItem struct {
+	Code   string         `json:"code"`
+	Params map[string]any `json:"params,omitempty"`
+}
+
+// FormatPlanWarns 将结构化告警转成仅含告警码与参数的纯文本列表（用于 reconciler.Plan.Warns）。
+func FormatPlanWarns(items []WarningItem) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, w := range items {
+		out = append(out, w.Code)
+	}
+	return out
+}
 
 // Entry 表示持久化的一条声明式托管条目。
 type Entry struct {
@@ -89,15 +126,16 @@ type ManagedItem struct {
 	Line     int    `json:"line"`
 }
 
-// DriftItem 表示配置文件与数据库对比发现的单条漂移项。
+// DriftItem 表示配置文件与数据库对比发现的单条漂移项（使用结构化 code + params 由前端翻译，M13）。
 type DriftItem struct {
-	Type     string `json:"type"` // missing_in_file | modified_externally | orphan_in_file
-	Section  string `json:"section"`
-	Kind     string `json:"kind"`
-	Value    string `json:"value"`
-	Rendered string `json:"rendered"`
-	OwnedBy  string `json:"owned_by,omitempty"`
-	Message  string `json:"message"`
+	Type     string         `json:"type"` // missing_in_file | modified_externally | orphan_in_file
+	Section  string         `json:"section"`
+	Kind     string         `json:"kind"`
+	Value    string         `json:"value"`
+	Rendered string         `json:"rendered"`
+	OwnedBy  string         `json:"owned_by,omitempty"`
+	Code     string         `json:"code"`
+	Params   map[string]any `json:"params,omitempty"`
 }
 
 // ObserveReport 表示对单个 mihomo 实例配置文件的观测与漂移对比结果（不含文件正文）。
@@ -110,7 +148,7 @@ type ObserveReport struct {
 	FileEntries  []ManagedItem `json:"file_entries"`
 	Drifts       []DriftItem   `json:"drifts"`
 	InSync       bool          `json:"in_sync"`
-	Warnings     []string      `json:"warnings,omitempty"`
+	Warnings     []WarningItem `json:"warnings,omitempty"`
 	Error        string        `json:"error,omitempty"`
 }
 
@@ -129,17 +167,18 @@ type SnapshotSummary struct {
 
 // PlanPreviewResponse 表示预览（应用或回滚）接口的返回体，严禁包含任何文件正文或 diff 上下文。
 type PlanPreviewResponse struct {
-	PlanID             string        `json:"plan_id"`
-	InstanceID         string        `json:"instance_id"`
-	InstanceName       string        `json:"instance_name"`
-	Target             string        `json:"target"`
-	Mode               string        `json:"mode"` // apply | rollback
-	RollbackSnapshotID string        `json:"rollback_snapshot_id,omitempty"`
-	BeforeSHA256       string        `json:"before_sha256"`
-	AfterSHA256        string        `json:"after_sha256"`
-	Noop               bool          `json:"noop"`
-	Changes            []EntryChange `json:"changes"`
-	Warnings           []string      `json:"warnings"`
+	PlanID                string        `json:"plan_id"`
+	InstanceID            string        `json:"instance_id"`
+	InstanceName          string        `json:"instance_name"`
+	Target                string        `json:"target"`
+	Mode                  string        `json:"mode"` // apply | rollback
+	RollbackSnapshotID    string        `json:"rollback_snapshot_id,omitempty"`
+	BeforeSHA256          string        `json:"before_sha256"`
+	AfterSHA256           string        `json:"after_sha256"`
+	Noop                  bool          `json:"noop"`
+	UnmanagedChangedLines int           `json:"unmanaged_changed_lines,omitempty"`
+	Changes               []EntryChange `json:"changes"`
+	Warnings              []WarningItem `json:"warnings"`
 }
 
 // ApplyRequest 表示执行已预览 Plan 的请求体。
