@@ -70,6 +70,7 @@ type Settings struct {
 	GeoIPCustomCityURL        string `json:"geoip_custom_city_url"`
 	GeoIPCustomASNURL         string `json:"geoip_custom_asn_url"`
 	GeoIPCustomCountryURL     string `json:"geoip_custom_country_url"`
+	FaviconProvider           string `json:"favicon_provider"`
 }
 
 // SettingsResponse 为 GET/PUT /api/traffic/settings 返回的完整结构（含当前只读 GeoIP 状态）。
@@ -93,6 +94,7 @@ func DefaultSettings(dataRootDir string) Settings {
 		GeoIPOnlineAPIURL:   geoip.DefaultOnlineAPIURL,
 		GeoIPAutoDownload:   false,
 		GeoIPDownloadSource: geoip.DownloadSourceMaxMind,
+		FaviconProvider:     FaviconProviderOff,
 	}
 }
 
@@ -194,6 +196,18 @@ func normalizeAndValidateSettings(in Settings, defaultMMDBDir string) (Settings,
 		}
 	}
 
+	// 校验网站图标代理开关（默认 off，仅允许 off / faviconim / google，M2b §3.2）
+	favProv := strings.ToLower(strings.TrimSpace(in.FaviconProvider))
+	if favProv == "" {
+		favProv = FaviconProviderOff
+	}
+	switch favProv {
+	case FaviconProviderOff, FaviconProviderFaviconIM, FaviconProviderGoogle:
+	default:
+		return in, fmt.Errorf("%w: unsupported favicon_provider %q (must be off, faviconim, or google)", ErrInvalidSettings, in.FaviconProvider)
+	}
+	in.FaviconProvider = favProv
+
 	// 切换到严格 local 模式时校验本地 MMDB 文件存在，缺失时返回结构化错误（对照 neko-master geo.service.test.ts）。
 	if in.GeoIPMode == geoip.ModeLocal {
 		if missing := geoip.MissingMMDBFiles(in.GeoIPMMDBDir); len(missing) > 0 {
@@ -240,6 +254,9 @@ func loadSettingsFromApp(app core.App, dataRootDir string, logger *slog.Logger) 
 	}
 	if stored.GeoIPDownloadSource == "" {
 		stored.GeoIPDownloadSource = def.GeoIPDownloadSource
+	}
+	if stored.FaviconProvider == "" {
+		stored.FaviconProvider = def.FaviconProvider
 	}
 
 	// R2 S2：加载存量设置时执行同样的 URL 安全校验；不通过时记录告警（脱敏 URL，不落凭据）并在 GET 响应中打码。

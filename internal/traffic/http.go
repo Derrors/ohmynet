@@ -58,6 +58,10 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.GET("/api/traffic/trend/aggregated", s.handleTrendAggregated).Bind(userAuth)
 	se.Router.GET("/api/traffic/connections", s.handleConnections).Bind(userAuth)
 
+	// 网站图标代理与只读状态（RequireUser；默认关闭，开启后仅由后端经 netx 代理所选服务商）
+	se.Router.GET("/api/traffic/favicon/config", s.handleGetFaviconConfig).Bind(userAuth)
+	se.Router.GET("/api/traffic/favicon", s.handleGetFavicon).Bind(userAuth)
+
 	// 实时 WebSocket 一次性票据签发（登录用户）与握手入口（票据 + 同源校验）
 	se.Router.POST("/api/traffic/ws-ticket", s.handleIssueWSTicket).Bind(userAuth)
 	se.Router.GET("/api/traffic/ws", s.handleWSUpgrade)
@@ -547,6 +551,32 @@ func (s *Service) handleConnections(e *core.RequestEvent) error {
 	}
 	limit := parseQueryLimit(e.Request.URL.Query().Get("limit"), 100, 2000)
 	return e.JSON(http.StatusOK, s.repo.GetRecentConnections(e.Request.Context(), inst.ID, limit))
+}
+
+func (s *Service) handleGetFaviconConfig(e *core.RequestEvent) error {
+	return e.JSON(http.StatusOK, s.GetFaviconConfig())
+}
+
+func (s *Service) handleGetFavicon(e *core.RequestEvent) error {
+	domain := e.Request.URL.Query().Get("domain")
+	res, err := s.FetchFavicon(e.Request.Context(), domain)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrFaviconDisabled):
+			return e.JSON(http.StatusForbidden, map[string]string{"error": err.Error()})
+		case errors.Is(err, ErrFaviconInvalidDomain):
+			return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		case errors.Is(err, ErrFaviconRateLimited):
+			e.Response.Header().Set("Retry-After", "60")
+			return e.JSON(http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+		default:
+			return e.JSON(http.StatusBadGateway, map[string]string{"error": "failed to fetch favicon"})
+		}
+	}
+	e.Response.Header().Set("Cache-Control", "private, max-age=86400")
+	e.Response.Header().Set("X-Content-Type-Options", "nosniff")
+	e.Response.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	return e.Blob(http.StatusOK, res.ContentType, res.Data)
 }
 
 func (s *Service) handleIssueWSTicket(e *core.RequestEvent) error {

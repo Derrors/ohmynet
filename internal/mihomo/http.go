@@ -22,6 +22,11 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.PUT("/api/mihomo/instances/{id}", s.handleUpdateInstance).Bind(adminOnly)
 	se.Router.DELETE("/api/mihomo/instances/{id}", s.handleDeleteInstance).Bind(adminOnly)
 	se.Router.POST("/api/mihomo/instances/{id}/test", s.handleTestInstance).Bind(adminOnly)
+
+	// M2b §6：只读 gateway 代理接口（RequireUser，仅 GET，服务端 10s 缓存，剥离敏感字段）
+	se.Router.GET("/api/mihomo/instances/{id}/gateway/proxies", s.handleGatewayProxies).Bind(userAuth)
+	se.Router.GET("/api/mihomo/instances/{id}/gateway/rules", s.handleGatewayRules).Bind(userAuth)
+	se.Router.GET("/api/mihomo/instances/{id}/gateway/providers/proxies", s.handleGatewayProviderProxies).Bind(userAuth)
 }
 
 func (s *Service) handleListInstances(e *core.RequestEvent) error {
@@ -85,6 +90,33 @@ func (s *Service) handleTestInstance(e *core.RequestEvent) error {
 	return e.JSON(http.StatusOK, res)
 }
 
+func (s *Service) handleGatewayProxies(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	raw, err := s.GetGatewayProxies(e.Request.Context(), id)
+	if err != nil {
+		return writeMihomoError(e, err)
+	}
+	return e.Blob(http.StatusOK, "application/json", raw)
+}
+
+func (s *Service) handleGatewayRules(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	raw, err := s.GetGatewayRules(e.Request.Context(), id)
+	if err != nil {
+		return writeMihomoError(e, err)
+	}
+	return e.Blob(http.StatusOK, "application/json", raw)
+}
+
+func (s *Service) handleGatewayProviderProxies(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	raw, err := s.GetGatewayProviderProxies(e.Request.Context(), id)
+	if err != nil {
+		return writeMihomoError(e, err)
+	}
+	return e.Blob(http.StatusOK, "application/json", raw)
+}
+
 func actorID(e *core.RequestEvent) string {
 	if e.Auth != nil {
 		return e.Auth.Id
@@ -105,6 +137,11 @@ func writeMihomoError(e *core.RequestEvent, err error) error {
 		return e.BadRequestError(err.Error(), nil)
 	case errors.Is(err, ErrWriteMethodForbidden):
 		return e.ForbiddenError(err.Error(), nil)
+	case errors.Is(err, ErrGatewayUpstream):
+		return e.JSON(http.StatusBadGateway, map[string]any{
+			"code":    http.StatusBadGateway,
+			"message": err.Error(),
+		})
 	default:
 		return e.InternalServerError(err.Error(), nil)
 	}

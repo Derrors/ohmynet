@@ -150,10 +150,56 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate mihomo_instances name")
 	}
 
-	// 验证回滚后再迁移可正常执行（含 M2a 密钥补写、M2a 实例、M1 与 M0 全部迁移）。
+	// 验证 M2b 新增的 devices 集合结构、全封闭 API 规则及非空 MAC 唯一索引。
+	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	if err != nil {
+		t.Fatalf("devices collection missing: %v", err)
+	}
+	if devCol.ListRule != nil || devCol.ViewRule != nil || devCol.CreateRule != nil || devCol.UpdateRule != nil || devCol.DeleteRule != nil {
+		t.Fatalf("expected devices API rules to be locked (nil)")
+	}
+	for _, fieldName := range []string{"name", "kind", "mac", "ips", "vendor", "adapter", "capabilities", "last_seen", "notes", "site"} {
+		if devCol.Fields.GetByName(fieldName) == nil {
+			t.Fatalf("devices collection missing expected field %q", fieldName)
+		}
+	}
+	// 允许多个空 MAC 记录，拒绝重复非空 MAC
+	d1 := core.NewRecord(devCol)
+	d1.Set("name", "NoMAC-1")
+	d1.Set("kind", "client")
+	d1.Set("mac", "")
+	if err := app.Save(d1); err != nil {
+		t.Fatalf("save first empty-mac device: %v", err)
+	}
+	d2 := core.NewRecord(devCol)
+	d2.Set("name", "NoMAC-2")
+	d2.Set("kind", "client")
+	d2.Set("mac", "")
+	if err := app.Save(d2); err != nil {
+		t.Fatalf("save second empty-mac device: %v", err)
+	}
+	d3 := core.NewRecord(devCol)
+	d3.Set("name", "WithMAC-1")
+	d3.Set("kind", "host")
+	d3.Set("mac", "aa:bb:cc:dd:ee:01")
+	if err := app.Save(d3); err != nil {
+		t.Fatalf("save first non-empty mac device: %v", err)
+	}
+	d4 := core.NewRecord(devCol)
+	d4.Set("name", "WithMAC-Dup")
+	d4.Set("kind", "host")
+	d4.Set("mac", "aa:bb:cc:dd:ee:01")
+	if err := app.Save(d4); err == nil {
+		t.Fatalf("expected unique constraint failure on duplicate non-empty device mac")
+	}
+
+	// 验证回滚后再迁移可正常执行（含 M2b 设备、M2a 密钥补写、M2a 实例、M1 与 M0 全部迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(4); err != nil {
+	if _, err := runner.Down(5); err != nil {
 		t.Fatalf("migration down: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionDevices); err == nil {
+		t.Fatalf("expected devices collection to be deleted on down migration")
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err == nil {
 		t.Fatalf("expected mihomo_instances collection to be deleted on down migration")
@@ -176,6 +222,9 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err != nil {
 		t.Fatalf("expected mihomo_instances collection after re-up: %v", err)
 	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionDevices); err != nil {
+		t.Fatalf("expected devices collection after re-up: %v", err)
+	}
 }
 
 // TestMigrationBackfillSecretKindsAndMultiModuleConflict 验证 R2 迁移 1700000004：
@@ -191,12 +240,12 @@ func TestMigrationBackfillSecretKindsAndMultiModuleConflict(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = app.ClearBootstrap() })
 
-	// 先运行全部迁移再回滚第 4 条（仅保留 1..3 迁移态，模拟升级前数据库）。
+	// 先运行全部迁移，再清除 1700000004 的迁移执行记录以精确模拟升级前数据库状态。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 	if _, err := runner.Up(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runner.Down(1); err != nil {
+	if _, err := app.DB().NewQuery(`DELETE FROM {{_migrations}} WHERE [[file]] LIKE '1700000004_%'`).Execute(); err != nil {
 		t.Fatal(err)
 	}
 

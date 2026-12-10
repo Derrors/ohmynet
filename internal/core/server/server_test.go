@@ -875,8 +875,8 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 	if _, err := runner.Up(); err != nil {
 		t.Fatal(err)
 	}
-	// 回滚最后 1 条（1700000004）以模拟升级前状态
-	if _, err := runner.Down(1); err != nil {
+	// 清除 1700000004 迁移记录以模拟升级前状态（不依赖后续迁移数量）
+	if _, err := app.DB().NewQuery(`DELETE FROM {{_migrations}} WHERE [[file]] LIKE '1700000004_%'`).Execute(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1097,5 +1097,70 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 			t.Fatalf("expected badInst to reconnect after fixing secret kind, got status=%+v", hs)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestFrontendHTMLCSPHeaderAndDeviceRouteWiring 验证 M2b §3.3 与 §4.2：
+// 1. 前端 HTML 响应（根路径、SPA 路由回退）带有严格 Content-Security-Policy 头，含全部必选指令且不含 unsafe-eval；
+// 2. connect-src 按请求 Host 动态补齐 ws:/wss:，且恶意 Host 头被过滤防止 CSP 注入；
+// 3. /api/devices 路由已正确装配。
+func TestFrontendHTMLCSPHeaderAndDeviceRouteWiring(t *testing.T) {
+	_, mux := setupServerTestMux(t)
+
+	for _, p := range []string{"/", "/traffic", "/traffic/domains", "/devices"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787"+p, nil)
+		req.Host = "127.0.0.1:8787"
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s expected 200, got %d", p, rec.Code)
+		}
+		csp := rec.Header().Get("Content-Security-Policy")
+		if csp == "" {
+			t.Fatalf("GET %s missing Content-Security-Policy header", p)
+		}
+		for _, directive := range []string{
+			"default-src 'self'",
+			"img-src 'self' data:",
+			"connect-src 'self' ws://127.0.0.1:8787 wss://127.0.0.1:8787",
+			"style-src 'self' 'unsafe-inline'",
+			"object-src 'none'",
+			"base-uri 'self'",
+			"frame-ancestors 'none'",
+		} {
+			if !strings.Contains(csp, directive) {
+				t.Fatalf("GET %s CSP missing directive %q: %s", p, directive, csp)
+			}
+		}
+		if strings.Contains(csp, "unsafe-eval") {
+			t.Fatalf("GET %s CSP must NOT contain unsafe-eval: %s", p, csp)
+		}
+	}
+
+	// HTTPS 反代头仅下发 wss://
+	reqHTTPS := httptest.NewRequest(http.MethodGet, "http://nas.example.com/traffic", nil)
+	reqHTTPS.Host = "nas.example.com"
+	reqHTTPS.Header.Set("X-Forwarded-Proto", "https")
+	recHTTPS := httptest.NewRecorder()
+	mux.ServeHTTP(recHTTPS, reqHTTPS)
+	if csp := recHTTPS.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "connect-src 'self' wss://nas.example.com;") {
+		t.Fatalf("expected wss-only connect-src under X-Forwarded-Proto=https, got: %s", csp)
+	}
+
+	// 恶意 Host 头（含分号/空格试图注入指令）必须被忽略回退到 'self'
+	reqEvil := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/", nil)
+	reqEvil.Host = "evil.example.com; script-src 'unsafe-eval'"
+	recEvil := httptest.NewRecorder()
+	mux.ServeHTTP(recEvil, reqEvil)
+	if csp := recEvil.Header().Get("Content-Security-Policy"); strings.Contains(csp, "evil.example.com") || strings.Contains(csp, "unsafe-eval") {
+		t.Fatalf("malicious Host header injected into CSP: %s", csp)
+	}
+
+	// /api/devices 已挂载并要求登录（未登录返回 401 而非 SPA 200）
+	reqDev := httptest.NewRequest(http.MethodGet, "/api/devices", nil)
+	recDev := httptest.NewRecorder()
+	mux.ServeHTTP(recDev, reqDev)
+	if recDev.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/devices without auth expected 401, got %d", recDev.Code)
 	}
 }
