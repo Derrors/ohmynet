@@ -1,0 +1,222 @@
+package ingress
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+type loadedCertEntry struct {
+	certID   string
+	notAfter time.Time
+	tlsCert  *tls.Certificate
+}
+
+type certSnapshot struct {
+	exact     map[string]*loadedCertEntry
+	wildcards map[string]*loadedCertEntry // suffix without "*.", e.g. "example.com"
+	total     int
+}
+
+// CertStore 维护 ingress 在内存中加载的 TLS 证书集合，支持原子热更新与严格 SNI 匹配（绝不提供默认证书）。
+type CertStore struct {
+	snap atomic.Pointer[certSnapshot]
+	now  func() time.Time
+}
+
+// NewCertStore 创建空的内存证书存储。
+func NewCertStore(nowFn func() time.Time) *CertStore {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	cs := &CertStore{now: nowFn}
+	cs.snap.Store(&certSnapshot{
+		exact:     make(map[string]*loadedCertEntry),
+		wildcards: make(map[string]*loadedCertEntry),
+	})
+	return cs
+}
+
+// Reload 从数据库重新加载所有 deploy_ingress=true 且 status=valid 的证书并原子切换内存快照。
+func (cs *CertStore) Reload(ctx context.Context, app core.App, secrets SecretStore, logger *slog.Logger) error {
+	if app == nil || secrets == nil {
+		return nil
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	col, err := app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	if err != nil {
+		return err
+	}
+	var recs []*core.Record
+	if err := app.RecordQuery(col).
+		Where(dbx.HashExp{"deploy_ingress": true, "status": "valid"}).
+		OrderBy("updated DESC", "id DESC").
+		All(&recs); err != nil {
+		return err
+	}
+
+	next := &certSnapshot{
+		exact:     make(map[string]*loadedCertEntry),
+		wildcards: make(map[string]*loadedCertEntry),
+	}
+	ingCtx := secret.WithCaller(ctx, ModuleName)
+	now := cs.now().UTC()
+
+	for _, rec := range recs {
+		certPEM := strings.TrimSpace(rec.GetString("cert_pem"))
+		keyID := strings.TrimSpace(rec.GetString("key"))
+		if certPEM == "" || keyID == "" {
+			continue
+		}
+		keyPEM, err := secrets.Resolve(ingCtx, keyID)
+		if err != nil {
+			logger.Warn("failed to resolve TLS private key for ingress certificate", "cert_id", rec.Id, "error", err)
+			continue
+		}
+		pair, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+		if err != nil {
+			logger.Warn("failed to parse X509 key pair for ingress certificate", "cert_id", rec.Id, "error", err)
+			continue
+		}
+		if len(pair.Certificate) > 0 {
+			if leaf, err := x509.ParseCertificate(pair.Certificate[0]); err == nil {
+				pair.Leaf = leaf
+			}
+		}
+
+		var notAfter time.Time
+		if pair.Leaf != nil {
+			notAfter = pair.Leaf.NotAfter.UTC()
+		} else if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(rec.GetString("not_after"))); err == nil {
+			notAfter = parsed.UTC()
+		}
+		if !notAfter.IsZero() && !notAfter.After(now) {
+			// 已过期证书不再提供给新 TLS 握手
+			continue
+		}
+
+		entry := &loadedCertEntry{
+			certID:   rec.Id,
+			notAfter: notAfter,
+			tlsCert:  &pair,
+		}
+		next.total++
+
+		var domains []string
+		_ = json.Unmarshal([]byte(rec.GetString("domains")), &domains)
+		if len(domains) == 0 && pair.Leaf != nil {
+			domains = pair.Leaf.DNSNames
+		}
+		for _, rawD := range domains {
+			d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawD), "."))
+			if d == "" {
+				continue
+			}
+			if strings.HasPrefix(d, "*.") {
+				suffix := strings.TrimPrefix(d, "*.")
+				if existing, ok := next.wildcards[suffix]; !ok || entry.notAfter.After(existing.notAfter) {
+					next.wildcards[suffix] = entry
+				}
+			} else {
+				if existing, ok := next.exact[d]; !ok || entry.notAfter.After(existing.notAfter) {
+					next.exact[d] = entry
+				}
+			}
+		}
+	}
+
+	cs.snap.Store(next)
+	return nil
+}
+
+// GetCertificate 实现 tls.Config.GetCertificate：
+// 严格按 SNI 选择证书（精确匹配优先，其次单层通配符），无匹配时返回错误使握手失败，绝不返回默认证书。
+func (cs *CertStore) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if hello == nil {
+		return nil, errors.New("tls: missing ClientHelloInfo")
+	}
+	sni := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hello.ServerName), "."))
+	if sni == "" {
+		return nil, errors.New("tls: SNI server name is required")
+	}
+	entry := cs.matchEntry(sni)
+	if entry == nil || entry.tlsCert == nil {
+		return nil, fmt.Errorf("tls: no valid ingress certificate matching SNI %q", sni)
+	}
+	return entry.tlsCert, nil
+}
+
+// LookupStatus 返回指定路由 hostname 当前匹配的证书状态（用于 UI 展示与无证标红）。
+func (cs *CertStore) LookupStatus(hostname string) (status string, certID string, notAfter string) {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
+	if h == "" {
+		return CertStatusMissing, "", ""
+	}
+	entry := cs.matchEntry(h)
+	if entry == nil {
+		return CertStatusMissing, "", ""
+	}
+	now := cs.now().UTC()
+	if !entry.notAfter.IsZero() {
+		notAfter = entry.notAfter.Format(time.RFC3339)
+		if !entry.notAfter.After(now) {
+			return CertStatusExpired, entry.certID, notAfter
+		}
+		if entry.notAfter.Before(now.Add(15 * 24 * time.Hour)) {
+			return CertStatusExpiring, entry.certID, notAfter
+		}
+	}
+	return CertStatusValid, entry.certID, notAfter
+}
+
+// LoadedCount 返回当前内存中已加载的有效证书张数。
+func (cs *CertStore) LoadedCount() int {
+	return cs.snap.Load().total
+}
+
+func (cs *CertStore) matchEntry(hostname string) *loadedCertEntry {
+	snap := cs.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	// 如果路由本身是通配符 *.example.com，直接按通配符后缀查
+	if strings.HasPrefix(hostname, "*.") {
+		return snap.wildcards[strings.TrimPrefix(hostname, "*.")]
+	}
+	if exact, ok := snap.exact[hostname]; ok {
+		return exact
+	}
+	// 单层通配符匹配：sub.example.com -> suffix "example.com"
+	if dot := strings.IndexByte(hostname, '.'); dot > 0 && dot+1 < len(hostname) {
+		suffix := hostname[dot+1:]
+		if wc, ok := snap.wildcards[suffix]; ok {
+			return wc
+		}
+	}
+	return nil
+}
+
+// BuildTLSConfig 构造符合 M3a §4.3 安全要求的 tls.Config：
+// TLS 最低 1.2，ALPN 为 h2 + http/1.1，严禁配置默认证书。
+func (cs *CertStore) BuildTLSConfig() *tls.Config {
+	return &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		NextProtos:     []string{"h2", "http/1.1"},
+		GetCertificate: cs.GetCertificate,
+	}
+}

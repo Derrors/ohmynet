@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/acme"
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
@@ -27,7 +28,9 @@ import (
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/device"
+	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/mihomo"
+	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/traffic"
@@ -51,27 +54,40 @@ const (
 	DefaultDataDir = "./data"
 	// EnvEnableFakeDNS 控制是否在非 --dev 模式下启用内存模拟 DDNS 服务商（默认关闭）。
 	EnvEnableFakeDNS = "OHMYNET_ENABLE_FAKE_DNS"
+	// EnvFakeChalltestsrvURL 为 fake DNS 服务商同步 TXT 到 pebble-challtestsrv 的默认管理地址（仅隔离测试使用）。
+	EnvFakeChalltestsrvURL = "OHMYNET_FAKE_DNS_CHALLTESTSRV_URL"
+	// EnvACMEAuthDNS 为 ACME DNS-01 传播检查的权威 DNS 覆盖地址（IP:port，仅隔离 Pebble/challtestsrv 测试使用）。
+	EnvACMEAuthDNS = "OHMYNET_ACME_AUTH_DNS"
 )
 
 // Services 聚合核心子服务与业务模块，供路由注册与生命周期调度使用。
 type Services struct {
-	Audit      *audit.Service
-	Auth       *auth.Service
-	Secret     *secret.Service
-	Snapshot   *snapshot.Service
-	Reconciler *reconcile.Executor
-	Netx       *netx.Manager
-	Netdiag    *netdiag.Service
-	DDNS       *ddns.Service
-	Device     *device.Service
-	Mihomo     *mihomo.Service
-	Traffic    *traffic.Service
+	Audit         *audit.Service
+	Auth          *auth.Service
+	Secret        *secret.Service
+	Snapshot      *snapshot.Service
+	Reconciler    *reconcile.Executor
+	Netx          *netx.Manager
+	Netdiag       *netdiag.Service
+	DDNS          *ddns.Service
+	Device        *device.Service
+	Mihomo        *mihomo.Service
+	MihomoManaged *managed.Service
+	ACME          *acme.Service
+	Ingress       *ingress.Service
+	Traffic       *traffic.Service
 }
 
-// Stop 按依赖逆序优雅停止全部业务子服务（先停流量采集并刷盘，再停 mihomo Hub、DDNS 与诊断）。
+// Stop 按依赖逆序优雅停止全部业务子服务。
 func (s *Services) Stop() {
 	if s == nil {
 		return
+	}
+	if s.Ingress != nil {
+		s.Ingress.Stop()
+	}
+	if s.ACME != nil {
+		s.ACME.Stop()
 	}
 	if s.Traffic != nil {
 		s.Traffic.Stop()
@@ -90,6 +106,7 @@ func (s *Services) Stop() {
 // ServiceOptions 控制业务模块初始化选项（如测试/演示开关）。
 type ServiceOptions struct {
 	DataRootDir   string
+	AdminHTTPAddr string
 	EnableFakeDNS bool
 	SysNet        netx.SysNet
 	NetTracer     *netx.Tracer
@@ -265,6 +282,7 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 			enableFakeDNS := rt.devMode || envTruthy(EnvEnableFakeDNS)
 			svcs, err := NewServicesWithOptions(rt.App, masterKey, rt.Logger, ServiceOptions{
 				DataRootDir:   rt.DataRootDir,
+				AdminHTTPAddr: httpAddr,
 				EnableFakeDNS: enableFakeDNS,
 			})
 			if err != nil {
@@ -290,6 +308,10 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				svcs.Netdiag.Start(schedCtx)
 				svcs.DDNS.Start(schedCtx)
 				svcs.Traffic.Start(schedCtx)
+				svcs.ACME.Start(schedCtx)
+				if startErr := svcs.Ingress.Start(schedCtx); startErr != nil {
+					rt.Logger.Warn("ingress startup encountered error", "error", startErr)
+				}
 				rt.Logger.Info("ohmynet server listening",
 					"http", httpAddr,
 					"data_dir", rt.DataRootDir,
@@ -430,8 +452,9 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	})
 
 	ddnsReg := provider.NewRegistry(provider.RegistryConfig{
-		NetMgr:     netMgr,
-		EnableFake: opts.EnableFakeDNS,
+		NetMgr:              netMgr,
+		EnableFake:          opts.EnableFakeDNS,
+		FakeChalltestsrvURL: strings.TrimSpace(os.Getenv(EnvFakeChalltestsrvURL)),
 	})
 	ipRes := ipsource.NewResolver(netMgr, netdiagSvc.UPnPClient(), netdiagSvc)
 	ddnsSvc, err := ddns.NewService(ddns.ServiceConfig{
@@ -468,6 +491,49 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return nil, fmt.Errorf("init mihomo service: %w", err)
 	}
 
+	mihomoManagedSvc, err := managed.NewService(managed.ServiceConfig{
+		App:        app,
+		NetMgr:     netMgr,
+		Secrets:    secretSvc,
+		Snapshots:  snapshotSvc,
+		Audit:      auditSvc,
+		Reconciler: reconciler,
+		Logger:     logger,
+	})
+	if err != nil {
+		mihomoSvc.Stop()
+		return nil, fmt.Errorf("init mihomo managed service: %w", err)
+	}
+
+	ingressSvc, err := ingress.NewService(ingress.ServiceConfig{
+		App:           app,
+		NetMgr:        netMgr,
+		Secrets:       secretSvc,
+		Audit:         auditSvc,
+		AdminHTTPAddr: opts.AdminHTTPAddr,
+		Logger:        logger,
+	})
+	if err != nil {
+		mihomoSvc.Stop()
+		return nil, fmt.Errorf("init ingress service: %w", err)
+	}
+
+	acmeSvc, err := acme.NewService(acme.ServiceConfig{
+		App:                      app,
+		NetMgr:                   netMgr,
+		Secrets:                  secretSvc,
+		Audit:                    auditSvc,
+		Reconciler:               reconciler,
+		Registry:                 ddnsReg,
+		Logger:                   logger,
+		AuthoritativeDNSOverride: strings.TrimSpace(os.Getenv(EnvACMEAuthDNS)),
+		OnCertUpdated:            ingressSvc.ReloadCertificates,
+	})
+	if err != nil {
+		mihomoSvc.Stop()
+		return nil, fmt.Errorf("init acme service: %w", err)
+	}
+
 	trafficSvc, err := traffic.NewService(traffic.ServiceConfig{
 		App:         app,
 		DataRootDir: dataRootDir,
@@ -483,17 +549,20 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	}
 
 	return &Services{
-		Audit:      auditSvc,
-		Auth:       authSvc,
-		Secret:     secretSvc,
-		Snapshot:   snapshotSvc,
-		Reconciler: reconciler,
-		Netx:       netMgr,
-		Netdiag:    netdiagSvc,
-		DDNS:       ddnsSvc,
-		Device:     deviceSvc,
-		Mihomo:     mihomoSvc,
-		Traffic:    trafficSvc,
+		Audit:         auditSvc,
+		Auth:          authSvc,
+		Secret:        secretSvc,
+		Snapshot:      snapshotSvc,
+		Reconciler:    reconciler,
+		Netx:          netMgr,
+		Netdiag:       netdiagSvc,
+		DDNS:          ddnsSvc,
+		Device:        deviceSvc,
+		Mihomo:        mihomoSvc,
+		MihomoManaged: mihomoManagedSvc,
+		ACME:          acmeSvc,
+		Ingress:       ingressSvc,
+		Traffic:       trafficSvc,
 	}, nil
 }
 
@@ -515,15 +584,27 @@ func RegisterHooks(svcs *Services) {
 			}
 			return e.Next()
 		})
-		// R2：修复密钥 kind 或轮换密文后，立即通知引用该密钥的 mihomo 实例触发 Hub 重连。
-		if svcs.Mihomo != nil {
-			app.OnRecordAfterUpdateSuccess(migrations.CollectionSecrets).BindFunc(func(e *core.RecordEvent) error {
-				if e.Record != nil {
+		// R2 / M3a：修复密钥 kind 或轮换密文后，立即通知引用该密钥的 mihomo 实例重连并刷新 ingress 凭据/证书缓存。
+		app.OnRecordAfterUpdateSuccess(migrations.CollectionSecrets).BindFunc(func(e *core.RecordEvent) error {
+			if e.Record != nil {
+				if svcs.Mihomo != nil {
 					svcs.Mihomo.NotifySecretChanged(e.Record.Id)
 				}
-				return e.Next()
-			})
-		}
+				if svcs.Ingress != nil {
+					svcs.Ingress.InvalidateSecretCache()
+					if e.Record.GetString("kind") == secret.KindTLSKey {
+						_ = svcs.Ingress.ReloadCertificates(context.Background())
+					}
+				}
+			}
+			return e.Next()
+		})
+		app.OnRecordAfterDeleteSuccess(migrations.CollectionSecrets).BindFunc(func(e *core.RecordEvent) error {
+			if e.Record != nil && svcs.Ingress != nil {
+				svcs.Ingress.InvalidateSecretCache()
+			}
+			return e.Next()
+		})
 	}
 }
 
@@ -571,6 +652,15 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 	}
 	if svcs.Mihomo != nil {
 		svcs.Mihomo.RegisterRoutes(se)
+	}
+	if svcs.MihomoManaged != nil {
+		svcs.MihomoManaged.RegisterRoutes(se)
+	}
+	if svcs.ACME != nil {
+		svcs.ACME.RegisterRoutes(se)
+	}
+	if svcs.Ingress != nil {
+		svcs.Ingress.RegisterRoutes(se)
 	}
 	if svcs.Traffic != nil {
 		svcs.Traffic.RegisterRoutes(se)

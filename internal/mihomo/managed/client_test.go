@@ -5,15 +5,23 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/Derrors/ohmynet/internal/netx"
 )
 
 func TestConfigClientWhitelistEnforcement(t *testing.T) {
-	hits := 0
+	var (
+		mu   sync.Mutex
+		hits []string
+	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
+		if r.Header.Get("Authorization") == "Bearer tok" {
+			mu.Lock()
+			hits = append(hits, r.Method+" "+r.URL.RequestURI())
+			mu.Unlock()
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer srv.Close()
@@ -37,12 +45,15 @@ func TestConfigClientWhitelistEnforcement(t *testing.T) {
 			t.Errorf("expected allowed %s %s to succeed, got %v", tc.method, tc.path, err)
 		}
 	}
-	if hits != len(allowed) {
-		t.Fatalf("expected %d hits for allowed requests, got %d", len(allowed), hits)
+	mu.Lock()
+	gotAllowed := len(hits)
+	mu.Unlock()
+	if gotAllowed != len(allowed) {
+		t.Fatalf("expected %d hits for allowed requests, got %d (%v)", len(allowed), gotAllowed, hits)
 	}
 
 	// 拒绝列表（绝不能发出网络请求）
-	beforeHits := hits
+	beforeHits := gotAllowed
 	forbidden := []struct {
 		method string
 		path   string
@@ -67,7 +78,10 @@ func TestConfigClientWhitelistEnforcement(t *testing.T) {
 			t.Errorf("expected ErrWriteMethodForbidden for %s %s, got %v", tc.method, tc.path, err)
 		}
 	}
-	if hits != beforeHits {
-		t.Fatalf("forbidden endpoints unexpectedly hit HTTP server (%d extra calls)", hits-beforeHits)
+	mu.Lock()
+	afterHits := len(hits)
+	mu.Unlock()
+	if afterHits != beforeHits {
+		t.Fatalf("forbidden endpoints unexpectedly hit HTTP server (%d extra calls: %v)", afterHits-beforeHits, hits[beforeHits:])
 	}
 }

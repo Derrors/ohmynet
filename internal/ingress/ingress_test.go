@@ -1,0 +1,765 @@
+package ingress_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/ingress"
+	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
+	"github.com/coder/websocket"
+	proxyproto "github.com/pires/go-proxyproto"
+)
+
+type ingressTestEnv struct {
+	app        *core.BaseApp
+	secrets    *secret.Service
+	auditSvc   *audit.Service
+	netMgr     *netx.Manager
+	svc        *ingress.Service
+	directAddr string
+	frpAddr    string
+	prefixMu   sync.Mutex
+	v6Prefixes []netip.Prefix
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func setupIngressTestEnv(t *testing.T, adminAddr string) (*ingressTestEnv, *syncBuffer) {
+	t.Helper()
+	dir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	t.Cleanup(func() { _ = app.ResetBootstrapState() })
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+
+	auditSvc := audit.NewService(app, nil)
+	keyBytes := make([]byte, secret.MasterKeySize)
+	if _, err := rand.Read(keyBytes); err != nil {
+		t.Fatal(err)
+	}
+	mk := &secret.MasterKey{Bytes: keyBytes, Version: 1, Source: "test"}
+	secSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netMgr := netx.NewManager(netx.Config{})
+
+	logBuf := &syncBuffer{}
+	accessLogger := slog.New(slog.NewJSONHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	env := &ingressTestEnv{
+		app:        app,
+		secrets:    secSvc,
+		auditSvc:   auditSvc,
+		netMgr:     netMgr,
+		v6Prefixes: []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/64")},
+	}
+
+	svc, err := ingress.NewService(ingress.ServiceConfig{
+		App:               app,
+		NetMgr:            netMgr,
+		Secrets:           secSvc,
+		Audit:             auditSvc,
+		AdminHTTPAddr:     adminAddr,
+		AccessLogger:      accessLogger,
+		LANPrefixCacheTTL: 0, // 测试中每次立即读取最新前缀
+		LocalV6Prefixes: func() ([]netip.Prefix, error) {
+			env.prefixMu.Lock()
+			defer env.prefixMu.Unlock()
+			return append([]netip.Prefix(nil), env.v6Prefixes...), nil
+		},
+		LocalAllIPs: func() ([]netip.Addr, error) {
+			return []netip.Addr{
+				netip.MustParseAddr("127.0.0.1"),
+				netip.MustParseAddr("::1"),
+				netip.MustParseAddr("192.0.2.10"),
+				netip.MustParseAddr("2001:db8:1::10"),
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.svc = svc
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Stop)
+
+	st, err := svc.UpdateSettings(context.Background(), "admin", "127.0.0.1", ingress.Settings{
+		DirectListen: []string{"127.0.0.1:0"},
+		FRPListen:    "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings failed: %v", err)
+	}
+	for _, ln := range st.Listeners {
+		if !ln.Listening {
+			t.Fatalf("listener %s failed to listen: %s", ln.Type, ln.Error)
+		}
+		if ln.Type == ingress.ListenerDirect {
+			env.directAddr = ln.BoundAddr
+		}
+		if ln.Type == ingress.ListenerFRP {
+			env.frpAddr = ln.BoundAddr
+		}
+	}
+	return env, logBuf
+}
+
+func makeSelfSignedCert(t *testing.T, domains []string, serial int64) (certPEM, keyPEM []byte, pool *x509.CertPool) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(serial),
+		Subject:               pkix.Name{CommonName: domains[0]},
+		DNSNames:              domains,
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	pool = x509.NewCertPool()
+	pool.AppendCertsFromPEM(certPEM)
+	return certPEM, keyPEM, pool
+}
+
+func (e *ingressTestEnv) insertValidCert(t *testing.T, domains []string, serial int64, deployIngress bool) (string, *x509.CertPool) {
+	t.Helper()
+	certPEM, keyPEM, pool := makeSelfSignedCert(t, domains, serial)
+	secMeta, err := e.secrets.Create(context.Background(), "admin", "127.0.0.1", secret.CreateInput{
+		Name:  fmt.Sprintf("tls-key-%d-%d", serial, time.Now().UnixNano()),
+		Kind:  secret.KindTLSKey,
+		Value: string(keyPEM),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	col, err := e.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domainsJSON, _ := json.Marshal(domains)
+	rec := core.NewRecord(col)
+	rec.Set("domains", string(domainsJSON))
+	rec.Set("account", "acc-test")
+	rec.Set("dns_provider", "prov-test")
+	rec.Set("key_type", "ec256")
+	rec.Set("status", "valid")
+	rec.Set("cert_pem", string(certPEM))
+	rec.Set("key", secMeta.ID)
+	rec.Set("not_before", time.Now().Add(-time.Hour).UTC().Format(time.RFC3339))
+	rec.Set("not_after", time.Now().Add(48*time.Hour).UTC().Format(time.RFC3339))
+	rec.Set("deploy_ingress", deployIngress)
+	if err := e.app.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.ReloadCertificates(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return rec.Id, pool
+}
+
+// doTLSRequest 通过 netx.Manager.DialContext 向指定 TCP 地址发起带可选 PROXY 头的 TLS + HTTP/1.1 请求。
+func (e *ingressTestEnv) doTLSRequest(t *testing.T, targetAddr, sni, hostHeader, path string, extraHeaders map[string]string, rootCAs *x509.CertPool, proxyHeader []byte) (*http.Response, string, *x509.Certificate, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	tr := e.netMgr.NewReverseProxyTransport(netx.HTTPClientOptions{Timeout: 5 * time.Second})
+	rawConn, err := tr.DialContext(ctx, "tcp4", targetAddr)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	defer func() { _ = rawConn.Close() }()
+
+	if len(proxyHeader) > 0 {
+		if _, err := rawConn.Write(proxyHeader); err != nil {
+			return nil, "", nil, err
+		}
+	}
+
+	tlsConn := tls.Client(rawConn, &tls.Config{
+		ServerName: sni,
+		RootCAs:    rootCAs,
+		MinVersion: tls.VersionTLS12,
+	})
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return nil, "", nil, err
+	}
+	var leaf *x509.Certificate
+	if st := tlsConn.ConnectionState(); len(st.PeerCertificates) > 0 {
+		leaf = st.PeerCertificates[0]
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+hostHeader+path, nil)
+	if err != nil {
+		return nil, "", leaf, err
+	}
+	req.Host = hostHeader
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
+	}
+	if err := req.Write(tlsConn); err != nil {
+		return nil, "", leaf, err
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), req)
+	if err != nil {
+		return nil, "", leaf, err
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	return resp, string(body), leaf, nil
+}
+
+func TestIngressSNIHost421XFFOverwriteAndCertHotReload(t *testing.T) {
+	env, accessLog := setupIngressTestEnv(t, "0.0.0.0:8090")
+
+	// 回显上游，返回它收到的所有关键请求头
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"xff":          r.Header.Values("X-Forwarded-For"),
+			"xfp":          r.Header.Get("X-Forwarded-Proto"),
+			"xfh":          r.Header.Get("X-Forwarded-Host"),
+			"x_real_ip":    r.Header.Get("X-Real-IP"),
+			"forwarded":    r.Header.Get("Forwarded"),
+			"auth":         r.Header.Get("Authorization"),
+			"path":         r.URL.Path,
+			"raw_query":    r.URL.RawQuery,
+		})
+	}))
+	defer upstream.Close()
+
+	certID, pool1 := env.insertValidCert(t, []string{"app.example.com", "*.app.example.com"}, 1001, true)
+
+	_, err := env.svc.CreateRoute(context.Background(), "admin", "127.0.0.1", ingress.RouteInput{
+		Hostname: "app.example.com",
+		Upstream: upstream.URL,
+		Access:   ingress.AccessPublic,
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute failed: %v", err)
+	}
+	// 同时建一条通配路由验证通配符 SNI 与 Host
+	_, err = env.svc.CreateRoute(context.Background(), "admin", "127.0.0.1", ingress.RouteInput{
+		Hostname: "*.app.example.com",
+		Upstream: upstream.URL,
+		Access:   ingress.AccessPublic,
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute wildcard failed: %v", err)
+	}
+
+	// 1. 无匹配证书的 SNI -> TLS 握手必须直接失败（绝不提供默认证书）
+	if _, _, _, err := env.doTLSRequest(t, env.directAddr, "nocert.example.com", "nocert.example.com", "/", nil, pool1, nil); err == nil {
+		t.Fatalf("expected TLS handshake failure when no matching certificate exists")
+	}
+
+	// 2. Host 与 SNI 不一致 -> 返回 421 Misdirected Request
+	resp421, _, _, err := env.doTLSRequest(t, env.directAddr, "app.example.com", "sub.app.example.com", "/", nil, pool1, nil)
+	if err != nil {
+		t.Fatalf("TLS handshake unexpectedly failed: %v", err)
+	}
+	if resp421.StatusCode != http.StatusMisdirectedRequest {
+		t.Fatalf("expected 421 Misdirected Request for Host != SNI, got %d", resp421.StatusCode)
+	}
+
+	// 3. 正常请求（带端口与大小写混合 Host）+ 客户端伪造 XFF / X-Real-IP / Forwarded -> XFF 必须被覆盖而非追加
+	respOK, body, leaf1, err := env.doTLSRequest(t, env.directAddr, "app.example.com", "APP.Example.COM:8443", "/hello?secret=SHOULD_NOT_LOG", map[string]string{
+		"X-Forwarded-For": "1.2.3.4, 5.6.7.8",
+		"X-Real-IP":       "9.9.9.9",
+		"Forwarded":       "for=203.0.113.99",
+	}, pool1, nil)
+	if err != nil {
+		t.Fatalf("valid direct request failed: %v", err)
+	}
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d (%s)", respOK.StatusCode, body)
+	}
+	if leaf1 == nil || leaf1.SerialNumber.Int64() != 1001 {
+		t.Fatalf("expected cert serial 1001, got %v", leaf1)
+	}
+	var echo struct {
+		XFF       []string `json:"xff"`
+		XFP       string   `json:"xfp"`
+		XRealIP   string   `json:"x_real_ip"`
+		Forwarded string   `json:"forwarded"`
+	}
+	if err := json.Unmarshal([]byte(body), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if len(echo.XFF) != 1 || echo.XFF[0] != "127.0.0.1" {
+		t.Fatalf("expected X-Forwarded-For strictly overwritten to [127.0.0.1], got %v", echo.XFF)
+	}
+	if echo.XRealIP != "" || echo.Forwarded != "" {
+		t.Fatalf("expected spoofed X-Real-IP and Forwarded stripped, got x_real_ip=%q forwarded=%q", echo.XRealIP, echo.Forwarded)
+	}
+	if echo.XFP != "https" {
+		t.Fatalf("expected X-Forwarded-Proto=https, got %q", echo.XFP)
+	}
+
+	// 验证访问日志不含查询串
+	if strings.Contains(accessLog.String(), "SHOULD_NOT_LOG") {
+		t.Fatalf("access log leaked query string: %s", accessLog.String())
+	}
+
+	// 4. 证书热更新：替换为序列号 2002 的新证书并 ReloadCertificates -> 新握手立即拿到 2002（无需重启监听）
+	newCertPEM, newKeyPEM, pool2 := makeSelfSignedCert(t, []string{"app.example.com", "*.app.example.com"}, 2002)
+	newKeyMeta, err := env.secrets.Create(context.Background(), "admin", "127.0.0.1", secret.CreateInput{
+		Name:  "tls-key-2002",
+		Kind:  secret.KindTLSKey,
+		Value: string(newKeyPEM),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	certRec, err := env.app.FindRecordById(migrations.CollectionCertificates, certID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certRec.Set("cert_pem", string(newCertPEM))
+	certRec.Set("key", newKeyMeta.ID)
+	if err := env.app.Save(certRec); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.svc.ReloadCertificates(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	respReloaded, _, leaf2, err := env.doTLSRequest(t, env.directAddr, "sub.app.example.com", "sub.app.example.com", "/", nil, pool2, nil)
+	if err != nil {
+		t.Fatalf("request after cert hot-reload failed: %v", err)
+	}
+	if respReloaded.StatusCode != http.StatusOK || leaf2 == nil || leaf2.SerialNumber.Int64() != 2002 {
+		t.Fatalf("expected 200 OK with hot-reloaded cert serial 2002, got status=%d serial=%v", respReloaded.StatusCode, leaf2)
+	}
+}
+
+func TestIngressProxyProtocolOnFRPAndIgnoredOnDirect(t *testing.T) {
+	env, _ := setupIngressTestEnv(t, "0.0.0.0:8090")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"xff": r.Header.Get("X-Forwarded-For"),
+		})
+	}))
+	defer upstream.Close()
+
+	_, pool := env.insertValidCert(t, []string{"frp.example.com"}, 3001, true)
+	_, err := env.svc.CreateRoute(context.Background(), "admin", "127.0.0.1", ingress.RouteInput{
+		Hostname: "frp.example.com",
+		Upstream: upstream.URL,
+		Access:   ingress.AccessPublic,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. frp 监听缺少 PROXY 头 -> 连接必须失败/关闭
+	if _, _, _, err := env.doTLSRequest(t, env.frpAddr, "frp.example.com", "frp.example.com", "/", nil, pool, nil); err == nil {
+		t.Fatalf("expected frp listener to reject connection without PROXY protocol header")
+	}
+
+	// 2. frp 监听发送 PROXY v1 头 -> 成功，上游看到的 XFF 是 PROXY 头里的真实公网 IP（覆盖伪造头）
+	v1Header := []byte("PROXY TCP4 198.51.100.77 127.0.0.1 54321 18443\r\n")
+	respV1, bodyV1, _, err := env.doTLSRequest(t, env.frpAddr, "frp.example.com", "frp.example.com", "/", map[string]string{
+		"X-Forwarded-For": "203.0.113.1",
+	}, pool, v1Header)
+	if err != nil || respV1.StatusCode != http.StatusOK {
+		t.Fatalf("frp listener with PROXY v1 failed: err=%v resp=%v", err, respV1)
+	}
+	var outV1 map[string]string
+	_ = json.Unmarshal([]byte(bodyV1), &outV1)
+	if outV1["xff"] != "198.51.100.77" {
+		t.Fatalf("expected XFF=198.51.100.77 from PROXY v1 header, got %q", outV1["xff"])
+	}
+
+	// 3. frp 监听发送 PROXY v2 头 -> 同样成功并提取源地址
+	hdrV2 := &proxyproto.Header{
+		Version:           2,
+		Command:           proxyproto.PROXY,
+		TransportProtocol: proxyproto.TCPv4,
+		SourceAddr:        &net.TCPAddr{IP: net.ParseIP("203.0.113.88"), Port: 44444},
+		DestinationAddr:   &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 18443},
+	}
+	var v2Buf bytes.Buffer
+	if _, err := hdrV2.WriteTo(&v2Buf); err != nil {
+		t.Fatal(err)
+	}
+	respV2, bodyV2, _, err := env.doTLSRequest(t, env.frpAddr, "frp.example.com", "frp.example.com", "/", nil, pool, v2Buf.Bytes())
+	if err != nil || respV2.StatusCode != http.StatusOK {
+		t.Fatalf("frp listener with PROXY v2 failed: err=%v resp=%v", err, respV2)
+	}
+	var outV2 map[string]string
+	_ = json.Unmarshal([]byte(bodyV2), &outV2)
+	if outV2["xff"] != "203.0.113.88" {
+		t.Fatalf("expected XFF=203.0.113.88 from PROXY v2 header, got %q", outV2["xff"])
+	}
+
+	// 4. direct 监听不解析 PROXY 头：发 PROXY 头给 direct 监听会导致 TLS 握手失败（绝不信任客户端 PROXY 头）
+	if _, _, _, err := env.doTLSRequest(t, env.directAddr, "frp.example.com", "frp.example.com", "/", nil, pool, v1Header); err == nil {
+		t.Fatalf("expected direct listener to NOT parse PROXY protocol header")
+	}
+}
+
+func TestIngressLANOnlyAllCases(t *testing.T) {
+	// 单元测试 LANChecker：全局 IPv6 前缀内放行、前缀外拒绝、前缀变化后动态切换、frp 监听一律拒绝
+	var (
+		mu       sync.Mutex
+		prefixes = []netip.Prefix{netip.MustParsePrefix("2001:db8:100::/64")}
+	)
+	checker := ingress.NewLANChecker(func() ([]netip.Prefix, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]netip.Prefix(nil), prefixes...), nil
+	}, 0, nil)
+
+	// 1. direct 监听 + 当前全局 IPv6 前缀内 -> 放行
+	if !checker.Allow(ingress.ListenerDirect, netip.MustParseAddr("2001:db8:100::42")) {
+		t.Fatalf("expected IPv6 address inside local global prefix to be allowed on direct")
+	}
+	// RFC1918 / ULA / fe80 / loopback -> 放行
+	for _, okIP := range []string{"10.1.2.3", "172.16.5.6", "192.168.1.9", "127.0.0.1", "::1", "fd12::1", "fe80::1"} {
+		if !checker.Allow(ingress.ListenerDirect, netip.MustParseAddr(okIP)) {
+			t.Fatalf("expected LAN IP %s allowed on direct", okIP)
+		}
+	}
+
+	// 2. direct 监听 + 前缀外公网 IPv6 / 公网 IPv4 -> 拒绝
+	for _, denyIP := range []string{"2001:db8:999::1", "198.51.100.1", "203.0.113.9"} {
+		if checker.Allow(ingress.ListenerDirect, netip.MustParseAddr(denyIP)) {
+			t.Fatalf("expected external IP %s denied on direct", denyIP)
+		}
+	}
+
+	// 3. 全局 IPv6 前缀变化后，旧前缀拒绝、新前缀放行
+	mu.Lock()
+	prefixes = []netip.Prefix{netip.MustParsePrefix("2001:db8:200::/64")}
+	mu.Unlock()
+	if checker.Allow(ingress.ListenerDirect, netip.MustParseAddr("2001:db8:100::42")) {
+		t.Fatalf("expected old global IPv6 prefix to be denied after prefix change")
+	}
+	if !checker.Allow(ingress.ListenerDirect, netip.MustParseAddr("2001:db8:200::42")) {
+		t.Fatalf("expected new global IPv6 prefix to be allowed after prefix change")
+	}
+
+	// 4. frp 监听即使声称私网/回环 IP 也一律拒绝（端到端验证 HTTP 403）
+	env, _ := setupIngressTestEnv(t, "0.0.0.0:8090")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("lan-secret"))
+	}))
+	defer upstream.Close()
+
+	_, pool := env.insertValidCert(t, []string{"lan.example.com"}, 4001, true)
+	_, err := env.svc.CreateRoute(context.Background(), "admin", "127.0.0.1", ingress.RouteInput{
+		Hostname: "lan.example.com",
+		Upstream: upstream.URL,
+		Access:   ingress.AccessLANOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// direct 从 127.0.0.1 访问 -> 200 OK
+	respDirect, _, _, err := env.doTLSRequest(t, env.directAddr, "lan.example.com", "lan.example.com", "/", nil, pool, nil)
+	if err != nil || respDirect.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on direct loopback for lan_only, got err=%v resp=%v", err, respDirect)
+	}
+
+	// frp 即使 PROXY 头声称 192.168.1.5 -> 必须返回 403 Forbidden
+	lanProxyHdr := []byte("PROXY TCP4 192.168.1.5 127.0.0.1 12345 18443\r\n")
+	respFRP, _, _, err := env.doTLSRequest(t, env.frpAddr, "lan.example.com", "lan.example.com", "/", nil, pool, lanProxyHdr)
+	if err != nil || respFRP.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden on frp listener for lan_only route, got err=%v resp=%v", err, respFRP)
+	}
+}
+
+func TestIngressBasicAuthRateLimitHeaderStripAndSentinel(t *testing.T) {
+	env, accessLog := setupIngressTestEnv(t, "0.0.0.0:8090")
+
+	var upstreamSawAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamSawAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte("protected-ok"))
+	}))
+	defer upstream.Close()
+
+	const sentinelPlainPass = "SENTINEL-BASICAUTH-PASS-9918"
+	secMeta, err := env.secrets.Create(context.Background(), "admin", "127.0.0.1", secret.CreateInput{
+		Name:  "ingress-basic-auth",
+		Kind:  secret.KindBasicAuth,
+		Value: "alice:" + sentinelPlainPass,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, pool := env.insertValidCert(t, []string{"auth.example.com"}, 5001, true)
+	routeDTO, err := env.svc.CreateRoute(context.Background(), "admin", "127.0.0.1", ingress.RouteInput{
+		Hostname:          "auth.example.com",
+		Upstream:          upstream.URL,
+		Access:            ingress.AccessBasicAuth,
+		BasicAuthSecretID: secMeta.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 正确凭据 -> 200 OK，且上游收到的 Authorization 头必须为空（已剥离）
+	goodHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:"+sentinelPlainPass))
+	respOK, bodyOK, _, err := env.doTLSRequest(t, env.directAddr, "auth.example.com", "auth.example.com", "/secret", map[string]string{
+		"Authorization": goodHeader,
+	}, pool, nil)
+	if err != nil || respOK.StatusCode != http.StatusOK || bodyOK != "protected-ok" {
+		t.Fatalf("valid basic_auth failed: err=%v resp=%v body=%q", err, respOK, bodyOK)
+	}
+	if upstreamSawAuth != "" {
+		t.Fatalf("expected Authorization header stripped before proxying upstream, got %q", upstreamSawAuth)
+	}
+
+	// 2. 错误凭据前 10 次 -> 401；第 11 次（超过 10 次/分钟）-> 429 Too Many Requests
+	badHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:wrong-password"))
+	for i := 1; i <= 10; i++ {
+		resp, _, _, err := env.doTLSRequest(t, env.directAddr, "auth.example.com", "auth.example.com", "/", map[string]string{
+			"Authorization": badHeader,
+		}, pool, nil)
+		if err != nil || resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got err=%v status=%v", i, err, resp)
+		}
+	}
+	resp429, _, _, err := env.doTLSRequest(t, env.directAddr, "auth.example.com", "auth.example.com", "/", map[string]string{
+		"Authorization": badHeader,
+	}, pool, nil)
+	if err != nil || resp429.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("11th attempt: expected 429 Too Many Requests, got err=%v resp=%v", err, resp429)
+	}
+
+	// 3. 哨兵检查（C3）：明文密码绝不出现在路由 API、访问日志或 secrets 表原始字段中
+	routeJSON, _ := json.Marshal(routeDTO)
+	secRec, _ := env.app.FindRecordById(migrations.CollectionSecrets, secMeta.ID)
+	if strings.Contains(string(routeJSON), sentinelPlainPass) ||
+		strings.Contains(accessLog.String(), sentinelPlainPass) ||
+		strings.Contains(secRec.GetString("ciphertext"), sentinelPlainPass) {
+		t.Fatalf("basic_auth plaintext password leaked!")
+	}
+}
+
+func TestIngressWebSocketAndStreamingResponse(t *testing.T) {
+	env, _ := setupIngressTestEnv(t, "0.0.0.0:8090")
+
+	chunk2Gate := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ws":
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer func() { _ = c.CloseNow() }()
+			msgType, data, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			_ = c.Write(r.Context(), msgType, append([]byte("echo:"), data...))
+			_ = c.Close(websocket.StatusNormalClosure, "bye")
+		case "/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			_, _ = w.Write([]byte("data: chunk-1\n\n"))
+			flusher.Flush()
+			// 等待客户端确认已实时收到 chunk-1 后再发 chunk-2，证明未缓冲整段响应
+			select {
+			case <-chunk2Gate:
+			case <-time.After(3 * time.Second):
+			}
+			_, _ = w.Write([]byte("data: chunk-2\n\n"))
+			flusher.Flush()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	_, pool := env.insertValidCert(t, []string{"stream.example.com"}, 6001, true)
+	_, err := env.svc.CreateRoute(context.Background(), "admin", "127.0.0.1", ingress.RouteInput{
+		Hostname: "stream.example.com",
+		Upstream: upstream.URL,
+		Access:   ingress.AccessPublic,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. WebSocket Upgrade 回显（通过 netx HTTPClient + 自定义 Resolve）
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 通过 netx.DialContext 建连并做 TLS 握手供 HTTP/WS 客户端复用
+	baseDial := env.netMgr.NewReverseProxyTransport(netx.HTTPClientOptions{Timeout: 5 * time.Second}).DialContext
+	wsTransport := env.netMgr.NewReverseProxyTransport(netx.HTTPClientOptions{
+		RootCAs: pool,
+	})
+	wsTransport.DialContext = func(dctx context.Context, _ string, _ string) (net.Conn, error) {
+		return baseDial(dctx, "tcp4", env.directAddr)
+	}
+	wsHTTPClient := env.netMgr.NewHTTPClient(netx.HTTPClientOptions{Timeout: 5 * time.Second, RootCAs: pool})
+	wsHTTPClient.Transport = wsTransport
+
+	wsConn, _, err := websocket.Dial(ctx, "wss://stream.example.com/ws", &websocket.DialOptions{
+		HTTPClient: wsHTTPClient,
+	})
+	if err != nil {
+		t.Fatalf("WebSocket over ingress failed: %v", err)
+	}
+	if err := wsConn.Write(ctx, websocket.MessageText, []byte("hello-ws")); err != nil {
+		t.Fatalf("ws write: %v", err)
+	}
+	_, reply, err := wsConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("ws read: %v", err)
+	}
+	_ = wsConn.Close(websocket.StatusNormalClosure, "")
+	if string(reply) != "echo:hello-ws" {
+		t.Fatalf("unexpected ws echo reply: %q", string(reply))
+	}
+
+	// 2. 流式响应（SSE）：必须在 chunk-2 发送前先读到 chunk-1
+	streamClient := env.netMgr.NewHTTPClient(netx.HTTPClientOptions{Timeout: 10 * time.Second, RootCAs: pool})
+	streamClient.Transport = wsTransport
+	resp, err := streamClient.Get("https://stream.example.com/stream")
+	if err != nil {
+		t.Fatalf("stream request failed: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	reader := bufio.NewReader(resp.Body)
+	line1, err := reader.ReadString('\n')
+	if err != nil || strings.TrimSpace(line1) != "data: chunk-1" {
+		t.Fatalf("expected immediate chunk-1 before chunk-2 sent, got err=%v line=%q", err, line1)
+	}
+	close(chunk2Gate)
+	rest, err := io.ReadAll(reader)
+	if err != nil || !strings.Contains(string(rest), "data: chunk-2") {
+		t.Fatalf("expected chunk-2 in stream tail, got err=%v rest=%q", err, string(rest))
+	}
+}
+
+func TestIngressAdminUIProtectionAndSettingsValidation(t *testing.T) {
+	env, _ := setupIngressTestEnv(t, "0.0.0.0:8090")
+	ctx := context.Background()
+
+	// 1. 管理界面保护：0.0.0.0:8090 应拒绝 127.0.0.1:8090、localhost:8090、[::1]:8090 以及本机网卡地址 192.0.2.10:8090
+	for _, blocked := range []string{
+		"http://127.0.0.1:8090",
+		"http://localhost:8090",
+		"http://[::1]:8090",
+		"http://192.0.2.10:8090",
+		"http://[2001:db8:1::10]:8090",
+	} {
+		_, err := env.svc.CreateRoute(ctx, "admin", "127.0.0.1", ingress.RouteInput{
+			Hostname: "admin-blocked.example.com",
+			Upstream: blocked,
+			Access:   ingress.AccessPublic,
+		})
+		if !errors.Is(err, ingress.ErrAdminUIProtected) {
+			t.Fatalf("expected ErrAdminUIProtected for upstream %q, got %v", blocked, err)
+		}
+	}
+
+	// 显式 allow_admin_ui=true 时允许保存
+	allowTrue := true
+	created, err := env.svc.CreateRoute(ctx, "admin", "127.0.0.1", ingress.RouteInput{
+		Hostname:     "admin-explicit.example.com",
+		Upstream:     "http://127.0.0.1:8090",
+		Access:       ingress.AccessPublic,
+		AllowAdminUI: &allowTrue,
+	})
+	if err != nil || !created.AllowAdminUI {
+		t.Fatalf("expected allow_admin_ui=true to succeed, got err=%v dto=%+v", err, created)
+	}
+
+	// 不同端口的上游默认放行
+	if _, err := env.svc.CreateRoute(ctx, "admin", "127.0.0.1", ingress.RouteInput{
+		Hostname: "other-port.example.com",
+		Upstream: "http://127.0.0.1:9090",
+		Access:   ingress.AccessPublic,
+	}); err != nil {
+		t.Fatalf("expected non-admin port upstream to succeed, got %v", err)
+	}
+
+	// 2. 监听设置校验：frp_listen 禁止非回环地址，direct/frp 禁止与管理端口冲突
+	for _, bad := range []ingress.Settings{
+		{FRPListen: "0.0.0.0:18443"},
+		{FRPListen: "192.0.2.10:18443"},
+		{DirectListen: []string{"127.0.0.1:8090"}},
+		{FRPListen: "127.0.0.1:8090"},
+		{DirectListen: []string{"127.0.0.1:9443"}, FRPListen: "127.0.0.1:9443"},
+	} {
+		if _, err := env.svc.UpdateSettings(ctx, "admin", "127.0.0.1", bad); !errors.Is(err, ingress.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for settings %+v, got %v", bad, err)
+		}
+	}
+}
