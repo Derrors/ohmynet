@@ -12,8 +12,8 @@ import (
 
 const serveLockFilename = ".ohmynet.lock"
 
-// ErrServeRunning 表示目标数据目录正被运行中的 ohmynet serve 进程占用（S10）。
-var ErrServeRunning = errors.New("ohmynet serve is currently running on this data directory; stop it before running import-neko")
+// ErrServeRunning 表示目标数据目录锁正被运行中的 ohmynet serve 或另一离线导入任务占用（S10、R3）。
+var ErrServeRunning = errors.New("data directory is locked by another ohmynet process (stop running ohmynet serve or wait for ongoing import-neko to finish)")
 
 // AcquireServeLock 在数据根目录获取独占非阻塞文件锁（flock），用于标识 ohmynet serve 正在运行。
 // 返回的 release 函数应在服务退出时调用。

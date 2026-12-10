@@ -335,3 +335,109 @@ func TestImportNekoPreservesExistingGeoCacheAndRefusesRunningServer(t *testing.T
 		t.Fatalf("existing cache was overwritten! city=%q asnOrg=%q", city, asnOrg)
 	}
 }
+
+// TestImportNekoStatConsistencyRetryExclusiveLockAndDataDirStaging 验证 R3：
+// 1. 临时副本放在目标数据目录 <dir>/.import-tmp-* 下而非 os.TempDir()，导入结束自动清理；
+// 2. 导入全过程持有 <dir>/.ohmynet.lock 排他锁，并发调用 AcquireServeLock 必须被拒；
+// 3. 复制前后对 db 与 -wal 做 stat 比对：前两次变化时自动重试并在第 3 次成功；连续 3 次变化时返回 ErrSourceModified 并提示先停服或 cp。
+func TestImportNekoStatConsistencyRetryExclusiveLockAndDataDirStaging(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	srcPath := filepath.Join(srcDir, "stats.db")
+	createFakeNekoDB(t, srcPath)
+
+	targetDir := t.TempDir()
+	dstDB, err := storage.Open(filepath.Join(targetDir, "traffic.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstDB.Close()
+
+	// 场景 1：前两次暂存期间模拟 -wal 发生变化（如并发写入），第 3 次稳定 -> 重试成功；
+	// 同时在导入期间断言：(a) 临时副本位于 targetDir/.import-tmp-*，(b) targetDir 排他锁正被持有。
+	var observedAttempts []int
+	var observedStageDir string
+	var lockBusyDuringImport bool
+
+	restore := importer.SetStageHooksForTest(func(attempt int, stageDir string) {
+		observedAttempts = append(observedAttempts, attempt)
+		observedStageDir = stageDir
+		// 检查导入期间排他锁确实由 ImportNeko 持有，阻止 serve 中途启动。
+		if rel, lockErr := storage.AcquireServeLock(targetDir); errors.Is(lockErr, storage.ErrServeRunning) {
+			lockBusyDuringImport = true
+		} else if lockErr == nil {
+			rel()
+		}
+		if attempt < 3 {
+			// 改变源 -wal 的 size/mtime 触发 stat 不一致重试
+			_ = os.WriteFile(srcPath+"-wal", []byte(strings.Repeat("x", attempt*16)), 0o600)
+			// 清理掉假 -wal 以便第 3 次得到干净副本
+			if attempt == 2 {
+				_ = os.Remove(srcPath + "-wal")
+			}
+		}
+	}, 0)
+	defer restore()
+
+	rep, err := importer.ImportNeko(ctx, dstDB, importer.Options{
+		FromPath:   srcPath,
+		BackendID:  1,
+		InstanceID: "inst-r3-retry-ok",
+	})
+	if err != nil {
+		t.Fatalf("expected import to succeed on 3rd retry, got: %v", err)
+	}
+	if rep.HourlyDownload != 5000 {
+		t.Fatalf("unexpected imported download: %+v", rep)
+	}
+	if len(observedAttempts) != 3 {
+		t.Fatalf("expected 3 staging attempts, got %v", observedAttempts)
+	}
+	if !lockBusyDuringImport {
+		t.Fatalf("expected ImportNeko to hold exclusive data-dir lock during import")
+	}
+	if filepath.Dir(observedStageDir) != targetDir || !strings.HasPrefix(filepath.Base(observedStageDir), ".import-tmp-") {
+		t.Fatalf("expected staging dir under %q/.import-tmp-*, got %q", targetDir, observedStageDir)
+	}
+
+	// 导入完成后：锁已释放，且目标目录不残留任何 .import-tmp-* 临时目录。
+	relAfter, err := storage.AcquireServeLock(targetDir)
+	if err != nil {
+		t.Fatalf("expected data-dir lock released after import, got: %v", err)
+	}
+	relAfter()
+	for _, name := range listDirNames(t, targetDir) {
+		if strings.HasPrefix(name, ".import-tmp-") {
+			t.Fatalf("leftover staging dir %q found in target dir after import", name)
+		}
+	}
+
+	// 场景 2：3 次暂存期间源文件持续变化 -> 返回 ErrSourceModified 且包含明确操作指引，无残留临时目录。
+	var failAttempts int
+	restoreFail := importer.SetStageHooksForTest(func(attempt int, _ string) {
+		failAttempts = attempt
+		tMod := time.Now().Add(time.Duration(attempt) * time.Second)
+		_ = os.Chtimes(srcPath, tMod, tMod)
+	}, 0)
+	defer restoreFail()
+
+	_, err = importer.ImportNeko(ctx, dstDB, importer.Options{
+		FromPath:   srcPath,
+		BackendID:  1,
+		InstanceID: "inst-r3-fail",
+	})
+	if !errors.Is(err, importer.ErrSourceModified) {
+		t.Fatalf("expected ErrSourceModified after 3 unstable attempts, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "请先停止 neko-master，或先用 cp 复制一份再导入") {
+		t.Fatalf("expected actionable guidance in ErrSourceModified, got: %v", err)
+	}
+	if failAttempts != 3 {
+		t.Fatalf("expected 3 attempts before failing, got %d", failAttempts)
+	}
+	for _, name := range listDirNames(t, targetDir) {
+		if strings.HasPrefix(name, ".import-tmp-") {
+			t.Fatalf("leftover staging dir %q found in target dir after failed import", name)
+		}
+	}
+}

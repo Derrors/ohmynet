@@ -1,6 +1,7 @@
-// Package importer 实现将 neko-master stats.db 副本安全只读导入至 ohmynet traffic.db 的工具逻辑。
-// 内部始终先将源 stats.db 及相邻的 -wal/-shm 复制到隔离临时目录，在副本上执行 PRAGMA integrity_check
-// 后只读查询，确保绝不在源库目录创建或修改 -wal/-shm 等任何文件（M2）。
+// Package importer 实现将静态复制出的 neko-master stats.db 副本导入至 ohmynet traffic.db 的离线工具逻辑。
+// 使用前必须先停止 neko-master，或先用 cp 同时复制 stats.db、stats.db-wal、stats.db-shm 到静态快照目录；
+// 导入器内部仍会将源文件只读暂存到目标数据目录下的 .import-tmp-* 并在复制前后比对 stat 一致性及执行
+// PRAGMA integrity_check，同时全程持有 <dir>/.ohmynet.lock 排他锁，确保源目录不受触碰、半写入副本被拒绝且与 serve 互斥（M2、R3）。
 package importer
 
 import (
@@ -14,10 +15,16 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/traffic/storage"
 	_ "modernc.org/sqlite"
+)
+
+const (
+	maxStageAttempts       = 3
+	defaultStageRetryDelay = 100 * time.Millisecond
 )
 
 var (
@@ -25,14 +32,39 @@ var (
 	ErrTargetNotEmpty = errors.New("target instance already has traffic data (pass --force to overwrite)")
 	// ErrInvalidArgs 表示导入参数缺失或不合法。
 	ErrInvalidArgs = errors.New("invalid import arguments")
+	// ErrSourceModified 表示源库或其 -wal 在复制暂存期间发生变化（多次重试仍不一致，R3）。
+	ErrSourceModified = errors.New("source database changed during staging copy: 请先停止 neko-master，或先用 cp 复制一份再导入")
+
+	stageTestMu     sync.Mutex
+	stageAfterCopy  func(attempt int, stageDir string)
+	stageRetryDelay = defaultStageRetryDelay
 )
+
+// SetStageHooksForTest 仅供单元测试在暂存复制完成后、第二次 stat 之前注入同步/变更钩子（R3）。
+func SetStageHooksForTest(afterCopy func(attempt int, stageDir string), retryDelay time.Duration) func() {
+	stageTestMu.Lock()
+	prevHook := stageAfterCopy
+	prevDelay := stageRetryDelay
+	stageAfterCopy = afterCopy
+	if retryDelay >= 0 {
+		stageRetryDelay = retryDelay
+	}
+	stageTestMu.Unlock()
+	return func() {
+		stageTestMu.Lock()
+		stageAfterCopy = prevHook
+		stageRetryDelay = prevDelay
+		stageTestMu.Unlock()
+	}
+}
 
 // Options 描述一次 neko-master 历史数据导入的参数。
 type Options struct {
-	FromPath   string
-	BackendID  int64
-	InstanceID string
-	Force      bool
+	FromPath        string
+	BackendID       int64
+	InstanceID      string
+	Force           bool
+	SkipDataDirLock bool // 若调用方（如 CLI）已在打开 traffic.db 前持有 AcquireServeLock，则置 true 避免同进程重复加锁
 }
 
 // Report 记录一次导入各表行数及汇总流量，用于导入后核对一致性。
@@ -118,16 +150,24 @@ func ImportNeko(ctx context.Context, targetDB *storage.DB, opts Options) (*Repor
 		return nil, fmt.Errorf("source database %q not found or is a directory", absFrom)
 	}
 
-	// S10：若目标数据目录正被运行中的 ohmynet serve 持有进程锁，拒绝离线导入，避免与活跃采集写入并发冲突。
+	// R3 & S10：目标为磁盘路径时，在导入全过程持有 <dir>/.ohmynet.lock 排他锁（防 serve 中途启动），
+	// 并将临时暂存副本放在目标数据目录（<dir>/.import-tmp-*）下，避免占用可能容量受限的 tmpfs。
+	targetDir := ""
 	if targetPath := targetDB.Path(); targetPath != "" && targetPath != ":memory:" && !strings.HasPrefix(targetPath, "file::memory:") {
-		if err := storage.CheckServeNotRunning(filepath.Dir(targetPath)); err != nil {
-			return nil, err
+		targetDir = filepath.Dir(targetPath)
+		if !opts.SkipDataDirLock {
+			releaseLock, lockErr := storage.AcquireServeLock(targetDir)
+			if lockErr != nil {
+				return nil, lockErr
+			}
+			defer releaseLock()
 		}
 	}
 
 	startedAt := time.Now()
-	// M2：将源库及其 -wal/-shm 复制到隔离临时目录后再打开与校验，绝不触碰源目录。
-	stagedPath, cleanupStage, err := stageSourceCopy(absFrom)
+	// M2 & R3：将源库及其 -wal/-shm 只读复制到目标数据目录下的 .import-tmp-*，
+	// 复制前后比对 db 与 -wal 的 stat（size、mtime、inode），不一致最多重试 3 次，绝不触碰源目录。
+	stagedPath, cleanupStage, err := stageSourceCopy(ctx, absFrom, targetDir)
 	if err != nil {
 		return nil, err
 	}
@@ -203,42 +243,114 @@ func ImportNeko(ctx context.Context, targetDB *storage.DB, opts Options) (*Repor
 	return report, nil
 }
 
-// stageSourceCopy 将源 SQLite 文件及其同目录下可能存在的 -wal/-shm 以纯只读方式复制到隔离临时目录，
-// 确保 SQLite 打开与 WAL 恢复只发生在临时副本内，源目录文件列表和 mtime 完全不变（M2）。
-func stageSourceCopy(absFrom string) (string, func(), error) {
-	tmpDir, err := os.MkdirTemp("", "ohmynet-neko-import-*")
-	if err != nil {
-		return "", nil, fmt.Errorf("create import staging dir: %w", err)
-	}
-	cleanup := func() {
-		_ = os.RemoveAll(tmpDir)
-	}
-
+// stageSourceCopy 将源 SQLite 文件及其同目录下可能存在的 -wal/-shm 以纯只读方式复制到目标数据目录下的
+// 隔离临时目录（<targetDir>/.import-tmp-*），确保 SQLite 打开与 WAL 恢复只发生在临时副本内，源目录完全不变（M2）；
+// 同时在每次复制前后分别对 db 和 -wal 做 stat（size、mtime、dev、inode）比对，若期间发生写入或 checkpoint
+// 导致不一致则自动重试（最多 3 次），仍不一致返回 ErrSourceModified（R3）。
+func stageSourceCopy(ctx context.Context, absFrom, stageParentDir string) (string, func(), error) {
+	walPath := absFrom + "-wal"
+	shmPath := absFrom + "-shm"
 	baseName := filepath.Base(absFrom)
-	stagedMain := filepath.Join(tmpDir, baseName)
-	if err := copyFileReadOnly(absFrom, stagedMain); err != nil {
-		cleanup()
-		return "", nil, fmt.Errorf("stage source database: %w", err)
-	}
-	for _, suffix := range []string{"-wal", "-shm"} {
-		sidecar := absFrom + suffix
-		st, statErr := os.Stat(sidecar)
-		if statErr != nil {
-			if os.IsNotExist(statErr) {
+
+	stageTestMu.Lock()
+	afterCopy := stageAfterCopy
+	retryDelay := stageRetryDelay
+	stageTestMu.Unlock()
+
+	for attempt := 1; attempt <= maxStageAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return "", nil, err
+		}
+
+		beforeDB, err := statSignature(absFrom)
+		if err != nil {
+			return "", nil, fmt.Errorf("stat source database before copy: %w", err)
+		}
+		if !beforeDB.exists {
+			return "", nil, fmt.Errorf("source database %q not found", absFrom)
+		}
+		beforeWAL, err := statSignature(walPath)
+		if err != nil {
+			return "", nil, fmt.Errorf("stat source -wal before copy: %w", err)
+		}
+
+		var tmpDir string
+		if stageParentDir != "" {
+			if err := os.MkdirAll(stageParentDir, 0o700); err != nil {
+				return "", nil, fmt.Errorf("prepare import staging parent dir: %w", err)
+			}
+			tmpDir, err = os.MkdirTemp(stageParentDir, ".import-tmp-*")
+		} else {
+			tmpDir, err = os.MkdirTemp("", "ohmynet-neko-import-*")
+		}
+		if err != nil {
+			return "", nil, fmt.Errorf("create import staging dir: %w", err)
+		}
+		cleanup := func() {
+			_ = os.RemoveAll(tmpDir)
+		}
+
+		stagedMain := filepath.Join(tmpDir, baseName)
+		if err := copyFileReadOnly(absFrom, stagedMain); err != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("stage source database: %w", err)
+		}
+		for _, pair := range []struct {
+			suffix string
+			src    string
+		}{
+			{"-wal", walPath},
+			{"-shm", shmPath},
+		} {
+			st, statErr := os.Stat(pair.src)
+			if statErr != nil {
+				if os.IsNotExist(statErr) {
+					continue
+				}
+				cleanup()
+				return "", nil, fmt.Errorf("stat source sidecar %s: %w", pair.suffix, statErr)
+			}
+			if st.IsDir() {
 				continue
 			}
-			cleanup()
-			return "", nil, fmt.Errorf("stat source sidecar %s: %w", suffix, statErr)
+			if err := copyFileReadOnly(pair.src, stagedMain+pair.suffix); err != nil {
+				cleanup()
+				return "", nil, fmt.Errorf("stage source sidecar %s: %w", pair.suffix, err)
+			}
 		}
-		if st.IsDir() {
-			continue
+
+		if afterCopy != nil {
+			afterCopy(attempt, tmpDir)
 		}
-		if err := copyFileReadOnly(sidecar, stagedMain+suffix); err != nil {
+
+		afterDB, err := statSignature(absFrom)
+		if err != nil {
 			cleanup()
-			return "", nil, fmt.Errorf("stage source sidecar %s: %w", suffix, err)
+			return "", nil, fmt.Errorf("stat source database after copy: %w", err)
+		}
+		afterWAL, err := statSignature(walPath)
+		if err != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("stat source -wal after copy: %w", err)
+		}
+
+		if beforeDB == afterDB && beforeWAL == afterWAL {
+			return stagedMain, cleanup, nil
+		}
+
+		cleanup()
+		if attempt < maxStageAttempts && retryDelay > 0 {
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", nil, ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
-	return stagedMain, cleanup, nil
+
+	return "", nil, ErrSourceModified
 }
 
 func copyFileReadOnly(srcPath, dstPath string) error {

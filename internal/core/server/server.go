@@ -344,17 +344,18 @@ func (rt *Runtime) newTrafficCommand() *cobra.Command {
 	importCmd := &cobra.Command{
 		Use:   "import-neko",
 		Short: "Import historical traffic data from a copied neko-master stats.db (read-only)",
-		Long: "Import time-series, dimension tables, and geoip/asn caches from a COPIED neko-master stats.db into <dir>/traffic.db.\n" +
-			"IMPORTANT: Always copy stats.db, stats.db-wal, and stats.db-shm to a temporary directory first.\n" +
-			"Never point --from directly at a running neko-master database file.",
+		Long: "Import time-series, dimension tables, and geoip/asn caches from a static COPIED neko-master stats.db into <dir>/traffic.db.\n" +
+			"IMPORTANT: Stop neko-master first, or copy stats.db, stats.db-wal, and stats.db-shm together to a static snapshot directory with cp before importing.\n" +
+			"Do NOT point --from at a live running neko-master database; ohmynet serve must also be stopped during import.",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := storage.CheckServeNotRunning(rt.DataRootDir); err != nil {
+			// R3：导入全过程持有 <dir>/.ohmynet.lock 排他锁，防止 ohmynet serve 在导入中途启动。
+			releaseLock, err := storage.AcquireServeLock(rt.DataRootDir)
+			if err != nil {
 				return err
 			}
-			if err := os.MkdirAll(rt.DataRootDir, 0o700); err != nil {
-				return fmt.Errorf("create data root %q: %w", rt.DataRootDir, err)
-			}
+			defer releaseLock()
+
 			dbPath := filepath.Join(rt.DataRootDir, "traffic.db")
 			dstDB, err := storage.Open(dbPath)
 			if err != nil {
@@ -363,10 +364,11 @@ func (rt *Runtime) newTrafficCommand() *cobra.Command {
 			defer dstDB.Close()
 
 			rep, err := importer.ImportNeko(cmd.Context(), dstDB, importer.Options{
-				FromPath:   fromPath,
-				BackendID:  backendID,
-				InstanceID: instanceID,
-				Force:      force,
+				FromPath:        fromPath,
+				BackendID:       backendID,
+				InstanceID:      instanceID,
+				Force:           force,
+				SkipDataDirLock: true, // CLI 已在打开 traffic.db 前持有排他锁
 			})
 			if err != nil {
 				return err
