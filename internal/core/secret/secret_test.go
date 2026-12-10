@@ -584,6 +584,31 @@ func TestSecretUpdateValueAndDuplicateName(t *testing.T) {
 	if err != nil || got != "new-secret-222" {
 		t.Fatalf("expected new plaintext, got %q err=%v", got, err)
 	}
+
+	// S7：跨模块作用域隔离——ddns/geoip 不得解密 mihomo 密钥，mihomo 不得解密 cloudflare 密钥。
+	if _, err := secSvc.Resolve(secret.WithCaller(ctx, "ddns"), s.ID); !errors.Is(err, secret.ErrScopeMismatch) {
+		t.Fatalf("expected ErrScopeMismatch for ddns resolving mihomo secret, got %v", err)
+	}
+	if _, err := secSvc.Resolve(secret.WithCaller(ctx, "geoip"), s.ID); !errors.Is(err, secret.ErrScopeMismatch) {
+		t.Fatalf("expected ErrScopeMismatch for geoip resolving mihomo secret, got %v", err)
+	}
+	cf, err := secSvc.Create(ctx, "u1", "192.0.2.1", secret.CreateInput{
+		Name:  "cf-scope-check",
+		Kind:  "cloudflare",
+		Value: "cf-tok-999",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := secSvc.Resolve(secret.WithCaller(ctx, "mihomo"), cf.ID); !errors.Is(err, secret.ErrScopeMismatch) {
+		t.Fatalf("expected ErrScopeMismatch for mihomo resolving cloudflare secret, got %v", err)
+	}
+	if _, err := secSvc.Resolve(secret.WithCaller(ctx, "geoip"), cf.ID); !errors.Is(err, secret.ErrScopeMismatch) {
+		t.Fatalf("expected ErrScopeMismatch for geoip resolving cloudflare secret, got %v", err)
+	}
+	if val, err := secSvc.Resolve(secret.WithCaller(ctx, "ddns"), cf.ID); err != nil || val != "cf-tok-999" {
+		t.Fatalf("expected ddns to resolve cloudflare secret, got %q err=%v", val, err)
+	}
 }
 
 func TestSecretRBACViewerAndSuperuserRejected(t *testing.T) {

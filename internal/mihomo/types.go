@@ -44,14 +44,47 @@ type InstanceDTO struct {
 	Updated        string `json:"updated"`
 }
 
+// OptionalString 区分 JSON 字段「未传（保留原值）」「显式传 null 或空串（清空）」与「显式传非空串（更新）」（M6）。
+type OptionalString struct {
+	Set   bool
+	Value string
+}
+
+// StringOpt 构造显式赋值的 OptionalString（便于 Go 测试与调用方使用）。
+func StringOpt(v string) OptionalString {
+	return OptionalString{Set: true, Value: v}
+}
+
+// UnmarshalJSON 在字段出现在 JSON 对象中时将 Set 置为 true；null 与 "" 均解码为空字符串。
+func (o *OptionalString) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		o.Value = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	o.Value = s
+	return nil
+}
+
+// MarshalJSON 序列化为 JSON 字符串。
+func (o OptionalString) MarshalJSON() ([]byte, error) {
+	return json.Marshal(o.Value)
+}
+
 // InstanceInput 定义创建或更新 mihomo 实例的请求体。
+// 更新时，未传入 secret 或 config_path 将保留原值；显式传入 "" 或 null 才会清空（M6）。
 type InstanceInput struct {
-	Name           string `json:"name"`
-	ControllerURL  string `json:"controller_url"`
-	Secret         string `json:"secret"`
-	ConfigPath     string `json:"config_path"`
-	Enabled        *bool  `json:"enabled,omitempty"`
-	CollectTraffic *bool  `json:"collect_traffic,omitempty"`
+	Name           string         `json:"name"`
+	ControllerURL  string         `json:"controller_url"`
+	Secret         OptionalString `json:"secret"`
+	ConfigPath     OptionalString `json:"config_path"`
+	Enabled        *bool          `json:"enabled,omitempty"`
+	CollectTraffic *bool          `json:"collect_traffic,omitempty"`
 }
 
 // VersionInfo 表示 mihomo controller GET /version 返回信息。

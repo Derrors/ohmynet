@@ -21,16 +21,19 @@ type Config struct {
 	Tracer           *Tracer
 	OverrideSourceV4 netip.Addr
 	OverrideSourceV6 netip.Addr
+	// LocalHostLookup 可选覆盖单标签本地主机名（无点号，如 localhost 或 Docker 容器名）的解析器（主要用于单元测试，M7）。
+	LocalHostLookup func(ctx context.Context, host string) ([]netip.Addr, error)
 }
 
 // Manager 统一管理物理出口选择、自建解析器、绑定源地址的 Dialer/HTTP 客户端与组播 socket。
 type Manager struct {
-	mu           sync.RWMutex
-	sys          SysNet
-	dnsUpstreams []string
-	tracer       *Tracer
-	overrideV4   netip.Addr
-	overrideV6   netip.Addr
+	mu              sync.RWMutex
+	sys             SysNet
+	dnsUpstreams    []string
+	tracer          *Tracer
+	overrideV4      netip.Addr
+	overrideV6      netip.Addr
+	localHostLookup func(ctx context.Context, host string) ([]netip.Addr, error)
 }
 
 // NewManager 创建 netx 管理器实例。
@@ -48,11 +51,12 @@ func NewManager(cfg Config) *Manager {
 		upstreams = append([]string(nil), cfg.DNSUpstreams...)
 	}
 	return &Manager{
-		sys:          sys,
-		dnsUpstreams: upstreams,
-		tracer:       tracer,
-		overrideV4:   cfg.OverrideSourceV4.Unmap(),
-		overrideV6:   cfg.OverrideSourceV6.Unmap(),
+		sys:             sys,
+		dnsUpstreams:    upstreams,
+		tracer:          tracer,
+		overrideV4:      cfg.OverrideSourceV4.Unmap(),
+		overrideV6:      cfg.OverrideSourceV6.Unmap(),
+		localHostLookup: cfg.LocalHostLookup,
 	}
 }
 
@@ -192,11 +196,40 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 	var ips []netip.Addr
 	trimmedHost := strings.TrimSpace(strings.TrimSuffix(host, "."))
 	if _, parseErr := netip.ParseAddr(trimmedHost); parseErr != nil && !strings.Contains(trimmedHost, ".") {
-		// 单标签本地主机名（如 localhost 或 Docker Compose 桥接网络内的容器名，无公网 TLD）：
-		// 仅此类无点号主机名允许走系统/容器内嵌 DNS，且下方仍强制拦截 fake-ip 段。
-		ips, err = net.DefaultResolver.LookupNetIP(ctx, "ip", trimmedHost)
+		// M7：单标签本地主机名（如 localhost 或 Docker Compose 桥接网络内的容器名，无公网 TLD）：
+		// 仅此类无点号主机名允许走系统/容器内嵌 DNS，记录 OHMYNET_NET_TRACE 追踪事件，且下方仍强制拦截 fake-ip 段。
+		lookupFn := m.localHostLookup
+		if lookupFn == nil {
+			lookupFn = func(lctx context.Context, h string) ([]netip.Addr, error) {
+				return net.DefaultResolver.LookupNetIP(lctx, "ip", h)
+			}
+		}
+		ips, err = lookupFn(ctx, trimmedHost)
 		if err != nil {
+			if m.tracer.Enabled() {
+				m.tracer.Log(TraceEvent{
+					Kind:       "dns",
+					Proto:      "system-local",
+					Host:       trimmedHost,
+					LocalAddr:  "system",
+					RemoteAddr: "system",
+					Err:        err.Error(),
+				})
+			}
 			return nil, fmt.Errorf("resolve local host %q: %w", host, err)
+		}
+		if m.tracer.Enabled() {
+			ipStrs := make([]string, 0, len(ips))
+			for _, ip := range ips {
+				ipStrs = append(ipStrs, ip.Unmap().String())
+			}
+			m.tracer.Log(TraceEvent{
+				Kind:       "dns",
+				Proto:      "system-local",
+				Host:       trimmedHost,
+				LocalAddr:  "system",
+				RemoteAddr: strings.Join(ipStrs, ","),
+			})
 		}
 	} else {
 		upstreams := opts.DNSUpstreams

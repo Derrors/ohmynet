@@ -397,3 +397,119 @@ func TestHTTPClientUsesCustomResolverAndLogsKernelAddrsWithoutQuery(t *testing.T
 		t.Fatalf("expected at least one dial trace event")
 	}
 }
+
+// TestSingleLabelLocalHostnameTraceFakeIPRejectionAndDottedCustomDNS 验证 M7：
+// 1. 单标签主机名（如 Docker 容器名）走本地解析路径并写入 tracer（OHMYNET_NET_TRACE）；
+// 2. 单标签主机名若解析到 fake-ip（198.18.0.0/15），必须被 ErrDNSFakeIPHijack 拒绝连接；
+// 3. 带点的域名（如 app.example.com / host.local）绝不走单标签本地分支，仍强制走自建公共 DNS 解析器。
+func TestSingleLabelLocalHostnameTraceFakeIPRejectionAndDottedCustomDNS(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok-from-container")
+	}))
+	defer srv.Close()
+
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu              sync.Mutex
+		customDNSHits   int
+		events          []netx.TraceEvent
+		localLookupHits []string
+		fakeIPHost      = "hijacked-container"
+		goodHost        = "mock-mihomo"
+	)
+	dnsAddr := startLocalDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		mu.Lock()
+		customDNSHits++
+		mu.Unlock()
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, q := range r.Question {
+			if q.Qtype == dns.TypeA {
+				m.Answer = append(m.Answer, &dns.A{
+					Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("127.0.0.1"),
+				})
+			}
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	mgr := netx.NewManager(netx.Config{
+		Sys:          referenceFixtureSysNet(),
+		DNSUpstreams: []string{dnsAddr},
+		Tracer: netx.NewTracer(false, nil, func(ev netx.TraceEvent) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		}),
+		LocalHostLookup: func(_ context.Context, host string) ([]netip.Addr, error) {
+			mu.Lock()
+			localLookupHits = append(localLookupHits, host)
+			mu.Unlock()
+			switch host {
+			case fakeIPHost:
+				return []netip.Addr{netip.MustParseAddr("198.18.0.55")}, nil
+			case goodHost:
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			default:
+				return nil, errors.New("unknown local host")
+			}
+		},
+	})
+
+	client := mgr.NewHTTPClient(netx.HTTPClientOptions{
+		Timeout: 3 * time.Second,
+		Family:  netx.FamilyV4,
+	})
+
+	// 1. 单标签名解析到 fake-ip -> 拒绝连接并返回 ErrDNSFakeIPHijack，同时已记录 system-local trace。
+	if _, err := client.Get("http://" + fakeIPHost + ":" + port + "/version"); !errors.Is(err, netx.ErrDNSFakeIPHijack) {
+		t.Fatalf("expected ErrDNSFakeIPHijack for single-label host resolving to fake-ip, got %v", err)
+	}
+
+	// 2. 单标签名解析到 127.0.0.1 -> 成功建连并输出 system-local DNS trace + dial trace。
+	resp, err := client.Get("http://" + goodHost + ":" + port + "/version")
+	if err != nil {
+		t.Fatalf("single-label local host dial failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "ok-from-container" {
+		t.Fatalf("unexpected response body %q", string(body))
+	}
+
+	// 3. 带点的域名（无论 .local 还是公网域名）绝不能调用 LocalHostLookup，必须走自建解析器。
+	respDot, err := client.Get("http://mihomo.local:" + port + "/version")
+	if err != nil {
+		t.Fatalf("dotted host via custom DNS failed: %v", err)
+	}
+	_ = respDot.Body.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if customDNSHits == 0 {
+		t.Fatalf("expected dotted hostname to query custom DNS resolver")
+	}
+	for _, h := range localLookupHits {
+		if strings.Contains(h, ".") {
+			t.Fatalf("dotted hostname %q unexpectedly entered single-label local lookup path", h)
+		}
+	}
+	sawFakeTrace := false
+	sawGoodLocalDNSTrace := false
+	for _, ev := range events {
+		if ev.Kind == "dns" && ev.Proto == "system-local" && ev.Host == fakeIPHost && ev.RemoteAddr == "198.18.0.55" {
+			sawFakeTrace = true
+		}
+		if ev.Kind == "dns" && ev.Proto == "system-local" && ev.Host == goodHost && ev.RemoteAddr == "127.0.0.1" {
+			sawGoodLocalDNSTrace = true
+		}
+	}
+	if !sawFakeTrace || !sawGoodLocalDNSTrace {
+		t.Fatalf("expected system-local DNS trace events for single-label hosts, got %+v", events)
+	}
+}

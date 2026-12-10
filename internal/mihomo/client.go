@@ -171,6 +171,7 @@ func (c *ReadOnlyClient) DialConnections(ctx context.Context, controllerURL, sec
 
 	httpClient := c.netMgr.NewHTTPClient(netx.HTTPClientOptions{
 		Timeout:              defaultDialTimeout,
+		DisableRedirect:      true, // M4：禁止跟随重定向，避免 Authorization: Bearer 头被转发到其他端口或降级到 HTTP
 		DisableClientTimeout: true, // WS 长连接不能设置整体 http.Client.Timeout
 	})
 	dialCtx, cancel := context.WithTimeout(ctx, defaultDialTimeout)

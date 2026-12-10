@@ -29,7 +29,28 @@ var (
 	ErrInvalidInput = errors.New("invalid secret input")
 	// ErrMasterKeyMismatch 表示当前主密钥与持久化指纹不匹配，禁止写入新密文以避免混合密钥。
 	ErrMasterKeyMismatch = errors.New("master key mismatch: restore the original master key before creating or updating secret values")
+	// ErrScopeMismatch 表示调用模块无权引用或解密该 kind 的密钥（S7）。
+	ErrScopeMismatch = errors.New("secret kind does not match caller module scope")
 )
+
+// IsKindAllowedForModule 校验密钥类型（kind）是否允许被指定业务模块引用与解密（S7）：
+//   - mihomo：仅允许 kind == "mihomo"
+//   - geoip：仅允许 kind == "geoip" 或 "maxmind"
+//   - ddns：禁止使用 mihomo / geoip / maxmind 专用密钥，其余 DNS 服务商或 generic 类型允许
+func IsKindAllowedForModule(module, kind string) bool {
+	m := strings.ToLower(strings.TrimSpace(module))
+	k := strings.ToLower(strings.TrimSpace(kind))
+	switch m {
+	case "mihomo":
+		return k == "mihomo"
+	case "geoip":
+		return k == "geoip" || k == "maxmind"
+	case "ddns":
+		return k != "mihomo" && k != "geoip" && k != "maxmind"
+	default:
+		return true
+	}
+}
 
 type storedKeyFingerprint struct {
 	Fingerprint string `json:"fingerprint"`
@@ -401,6 +422,21 @@ func (s *Service) Resolve(ctx context.Context, id string) (string, error) {
 			},
 		})
 		return "", err
+	}
+
+	if !IsKindAllowedForModule(caller, rec.GetString("kind")) {
+		s.recordAudit(ctx, audit.Event{
+			Actor:  actor,
+			Action: audit.ActionSecretResolve,
+			Target: id,
+			Result: audit.ResultError,
+			Detail: map[string]any{
+				"module": caller,
+				"kind":   rec.GetString("kind"),
+				"reason": "scope_mismatch",
+			},
+		})
+		return "", fmt.Errorf("%w: module %q cannot resolve secret kind %q", ErrScopeMismatch, caller, rec.GetString("kind"))
 	}
 
 	plaintext, err := decryptValue(

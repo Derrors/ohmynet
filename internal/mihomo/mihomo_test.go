@@ -156,6 +156,27 @@ func TestReadOnlyClientWhitelistAndHeaderAuth(t *testing.T) {
 			t.Fatalf("expected invalid URL %q rejected, got %v", bad, err)
 		}
 	}
+
+	// 5. M4：WS /connections 禁止跟随 HTTP 302 重定向，防止 Authorization: Bearer 泄露到目标端口/明文地址。
+	var redirectTargetHits atomic.Int32
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectTargetHits.Add(1)
+		http.Error(w, "must never be reached", http.StatusInternalServerError)
+	}))
+	defer redirectTarget.Close()
+
+	redirectingCtrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirectTarget.URL+"/connections", http.StatusFound)
+	}))
+	defer redirectingCtrl.Close()
+
+	if conn, err := client.DialConnections(ctx, redirectingCtrl.URL, "secret-must-not-forward"); err == nil {
+		_ = conn.CloseNow()
+		t.Fatalf("expected DialConnections to reject HTTP redirect")
+	}
+	if got := redirectTargetHits.Load(); got != 0 {
+		t.Fatalf("WS dial followed redirect and sent %d requests to target!", got)
+	}
 }
 
 // TestConnectionUnmarshalNormalizesStashCountersAndNumericIDs 验证对数字 ID 与 Stash 风格对象计数器的归一化。
@@ -615,6 +636,63 @@ func TestMihomoInstancesServiceCRUDResolveAndDeleteHooks(t *testing.T) {
 	_ = json.Unmarshal(wTest.Body.Bytes(), &testRes)
 	if !testRes.OK || testRes.Version == nil || testRes.Version.Version != "1.19.1" {
 		t.Fatalf("unexpected test result: %+v", testRes)
+	}
+
+	// M6：PUT 更新实例名称时不传 secret 字段，必须保留原有 secret 引用且 /test 仍成功。
+	wUpdKeep := doReq(http.MethodPut, "/api/mihomo/instances/"+inst2.ID, adminRes.Token,
+		`{"name":"active-home-renamed"}`)
+	if wUpdKeep.Code != http.StatusOK {
+		t.Fatalf("update rename without secret failed: %d %s", wUpdKeep.Code, wUpdKeep.Body.String())
+	}
+	var inst2Renamed mihomo.InstanceDTO
+	_ = json.Unmarshal(wUpdKeep.Body.Bytes(), &inst2Renamed)
+	if inst2Renamed.Name != "active-home-renamed" || inst2Renamed.Secret != secMeta.ID {
+		t.Fatalf("expected secret %q preserved when omitted in PUT, got %+v", secMeta.ID, inst2Renamed)
+	}
+	wTestAfterRename := doReq(http.MethodPost, "/api/mihomo/instances/"+inst2.ID+"/test", adminRes.Token, "")
+	var testResAfter mihomo.TestResult
+	_ = json.Unmarshal(wTestAfterRename.Body.Bytes(), &testResAfter)
+	if !testResAfter.OK {
+		t.Fatalf("expected /test still OK after secret-omitted PUT, got %+v", testResAfter)
+	}
+
+	// M6：显式传 "secret": "" 清除 secret；重新绑定后，显式传 "secret": null 也清除 secret。
+	wClearEmpty := doReq(http.MethodPut, "/api/mihomo/instances/"+inst2.ID, adminRes.Token, `{"secret":""}`)
+	if wClearEmpty.Code != http.StatusOK {
+		t.Fatalf("clear secret with empty string failed: %d %s", wClearEmpty.Code, wClearEmpty.Body.String())
+	}
+	var inst2Cleared mihomo.InstanceDTO
+	_ = json.Unmarshal(wClearEmpty.Body.Bytes(), &inst2Cleared)
+	if inst2Cleared.Secret != "" {
+		t.Fatalf("expected secret cleared on explicit empty string, got %q", inst2Cleared.Secret)
+	}
+	wRebind := doReq(http.MethodPut, "/api/mihomo/instances/"+inst2.ID, adminRes.Token, `{"secret":"`+secMeta.ID+`"}`)
+	if wRebind.Code != http.StatusOK {
+		t.Fatalf("rebind secret failed: %d %s", wRebind.Code, wRebind.Body.String())
+	}
+	wClearNull := doReq(http.MethodPut, "/api/mihomo/instances/"+inst2.ID, adminRes.Token, `{"secret":null}`)
+	if wClearNull.Code != http.StatusOK {
+		t.Fatalf("clear secret with null failed: %d %s", wClearNull.Code, wClearNull.Body.String())
+	}
+	var inst2ClearedNull mihomo.InstanceDTO
+	_ = json.Unmarshal(wClearNull.Body.Bytes(), &inst2ClearedNull)
+	if inst2ClearedNull.Secret != "" {
+		t.Fatalf("expected secret cleared on explicit null, got %q", inst2ClearedNull.Secret)
+	}
+
+	// S7：禁止将 DDNS（cloudflare）类型的密钥绑定到 mihomo 实例（防止凭据以 Bearer 头发往任意主机）。
+	cfSec, err := secSvc.Create(ctx, adminRes.User.ID, "127.0.0.1", secret.CreateInput{
+		Name:  "cf-ddns-token",
+		Kind:  "cloudflare",
+		Value: "cf-super-secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wBadScope := doReq(http.MethodPost, "/api/mihomo/instances", adminRes.Token,
+		`{"name":"bad-scope","controller_url":"`+mockCtrl.URL+`","secret":"`+cfSec.ID+`"}`)
+	if wBadScope.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when binding cloudflare secret to mihomo instance, got %d %s", wBadScope.Code, wBadScope.Body.String())
 	}
 
 	// DELETE ?delete_traffic=true 应触发 OnBeforeDelete 且传 deleteTraffic=true

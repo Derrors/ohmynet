@@ -236,7 +236,7 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	if err != nil {
 		return nil, err
 	}
-	secretID := strings.TrimSpace(in.Secret)
+	secretID := strings.TrimSpace(in.Secret.Value)
 	if err := s.validateSecretRef(ctx, secretID); err != nil {
 		return nil, err
 	}
@@ -264,7 +264,7 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	rec.Set("name", name)
 	rec.Set("controller_url", ctrlURL)
 	rec.Set("secret", secretID)
-	rec.Set("config_path", strings.TrimSpace(in.ConfigPath))
+	rec.Set("config_path", strings.TrimSpace(in.ConfigPath.Value))
 	rec.Set("enabled", enabled)
 	rec.Set("collect_traffic", collectTraffic)
 
@@ -309,9 +309,17 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 			return nil, err
 		}
 	}
-	secretID := strings.TrimSpace(in.Secret)
-	if err := s.validateSecretRef(ctx, secretID); err != nil {
-		return nil, err
+	// M6：未传 secret 字段时保留原值；显式传 "" 或 null 时清空，传非空 ID 时校验并更新。
+	secretID := rec.GetString("secret")
+	if in.Secret.Set {
+		secretID = strings.TrimSpace(in.Secret.Value)
+		if err := s.validateSecretRef(ctx, secretID); err != nil {
+			return nil, err
+		}
+	}
+	configPath := rec.GetString("config_path")
+	if in.ConfigPath.Set {
+		configPath = strings.TrimSpace(in.ConfigPath.Value)
 	}
 
 	col := rec.Collection()
@@ -324,7 +332,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	rec.Set("name", name)
 	rec.Set("controller_url", ctrlURL)
 	rec.Set("secret", secretID)
-	rec.Set("config_path", strings.TrimSpace(in.ConfigPath))
+	rec.Set("config_path", configPath)
 	if in.Enabled != nil {
 		rec.Set("enabled", *in.Enabled)
 	}
@@ -456,8 +464,12 @@ func (s *Service) validateSecretRef(ctx context.Context, secretID string) error 
 	if s.secrets == nil {
 		return errors.New("secret store unavailable")
 	}
-	if _, err := s.secrets.Get(ctx, secretID); err != nil {
+	meta, err := s.secrets.Get(ctx, secretID)
+	if err != nil || meta == nil {
 		return fmt.Errorf("%w: referenced secret %q not found", ErrInvalidInput, secretID)
+	}
+	if !secret.IsKindAllowedForModule(ModuleName, meta.Kind) {
+		return fmt.Errorf("%w: secret %q has kind %q (mihomo instance requires kind \"mihomo\")", ErrInvalidInput, secretID, meta.Kind)
 	}
 	return nil
 }
