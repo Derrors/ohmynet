@@ -121,9 +121,12 @@ const ROUTE_CHUNK_PREFIXES = [
   "traffic-devices-page-",
   "devices-page-",
   "mihomo-settings-page-",
+  "acme-settings-page-",
   "traffic-settings-page-",
   "diagnostics-page-",
   "ddns-page-",
+  "certificates-page-",
+  "ingress-page-",
 ];
 
 console.log("=== Bundle Size Report (gzip) ===");

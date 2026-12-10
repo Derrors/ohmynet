@@ -43,6 +43,13 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
   Table,
   TableBody,
   TableCell,
@@ -50,6 +57,19 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+
+const SECRET_KINDS = [
+  "generic",
+  "mihomo",
+  "cloudflare",
+  "aliyun",
+  "dnspod",
+  "maxmind",
+  "geoip",
+  "basic_auth",
+  "acme_account",
+  "tls_key",
+] as const;
 
 export function SecretsPage() {
   const { t, i18n } = useTranslation();
@@ -75,17 +95,21 @@ export function SecretsPage() {
   const [deleting, setDeleting] = React.useState<SecretMetadata | null>(null);
 
   const [name, setName] = React.useState("");
-  const [kind, setKind] = React.useState("");
+  const [kind, setKind] = React.useState("generic");
   const [description, setDescription] = React.useState("");
   const [value, setValue] = React.useState("");
+  const [basicUser, setBasicUser] = React.useState("");
+  const [basicPass, setBasicPass] = React.useState("");
   const [formError, setFormError] = React.useState("");
 
   const openCreate = () => {
     setEditing(null);
     setName("");
-    setKind("");
+    setKind("generic");
     setDescription("");
     setValue("");
+    setBasicUser("");
+    setBasicPass("");
     setFormError("");
     setDialogOpen(true);
   };
@@ -93,10 +117,12 @@ export function SecretsPage() {
   const openEdit = (item: SecretMetadata) => {
     setEditing(item);
     setName(item.name);
-    setKind(item.kind);
+    setKind(item.kind || "generic");
     setDescription(item.description);
     // 明文仅写不读，编辑时始终清空，留空表示不修改。
     setValue("");
+    setBasicUser("");
+    setBasicPass("");
     setFormError("");
     setDialogOpen(true);
   };
@@ -152,9 +178,28 @@ export function SecretsPage() {
     e.preventDefault();
     setFormError("");
     const trimmedName = name.trim();
+    const isBasicAuth = kind.trim() === "basic_auth";
+
+    let finalValue = value;
+    if (isBasicAuth) {
+      const trimmedUser = basicUser.trim();
+      const hasAnyBasicInput = trimmedUser !== "" || basicPass !== "";
+      if (!editing || hasAnyBasicInput) {
+        if (!trimmedUser || !basicPass) {
+          setFormError(t("settings.secrets.basicAuthRequired"));
+          return;
+        }
+        finalValue = JSON.stringify({
+          username: trimmedUser,
+          password: basicPass,
+        });
+      } else {
+        finalValue = "";
+      }
+    }
 
     if (!editing) {
-      if (!trimmedName || !value) {
+      if (!trimmedName || !finalValue) {
         setFormError(t("settings.secrets.requiredCreate"));
         return;
       }
@@ -162,7 +207,7 @@ export function SecretsPage() {
         name: trimmedName,
         kind: kind.trim(),
         description: description.trim(),
-        value,
+        value: finalValue,
       });
       return;
     }
@@ -181,8 +226,8 @@ export function SecretsPage() {
       kind: kind.trim(),
       description: description.trim(),
     };
-    if (value !== "" && !keyMismatch) {
-      payload.value = value;
+    if (finalValue !== "" && !keyMismatch) {
+      payload.value = finalValue;
     }
     updateMutation.mutate({ id: editing.id, body: payload });
   };
@@ -401,13 +446,24 @@ export function SecretsPage() {
 
             <div className="space-y-2">
               <Label htmlFor="secret-kind">{t("settings.secrets.kind")}</Label>
-              <Input
-                id="secret-kind"
-                value={kind}
-                onChange={(e) => setKind(e.target.value)}
-                placeholder={t("settings.secrets.kindPlaceholder")}
+              <Select
+                value={kind || "generic"}
+                onValueChange={setKind}
                 disabled={saving}
-              />
+              >
+                <SelectTrigger id="secret-kind">
+                  <SelectValue
+                    placeholder={t("settings.secrets.kindPlaceholder")}
+                  />
+                </SelectTrigger>
+                <SelectContent>
+                  {SECRET_KINDS.map((k) => (
+                    <SelectItem key={k} value={k}>
+                      {t(`settings.secrets.kinds.${k}`)} ({k})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
 
             <div className="space-y-2">
@@ -423,27 +479,70 @@ export function SecretsPage() {
               />
             </div>
 
-            <div className="space-y-2">
-              <Label htmlFor="secret-value">
-                {t("settings.secrets.value")}
-              </Label>
-              <Input
-                id="secret-value"
-                type="password"
-                autoComplete="new-password"
-                value={value}
-                onChange={(e) => setValue(e.target.value)}
-                placeholder={
-                  keyMismatch
-                    ? t("settings.secrets.valueBlockedPlaceholder")
-                    : editing
-                      ? t("settings.secrets.valueEditPlaceholder")
-                      : t("settings.secrets.valueCreatePlaceholder")
-                }
-                required={!editing}
-                disabled={saving || keyMismatch}
-              />
-            </div>
+            {kind === "basic_auth" ? (
+              <div className="space-y-3 rounded-lg border border-border/60 bg-muted/30 p-3">
+                <div className="space-y-1.5">
+                  <Label htmlFor="secret-basic-user">
+                    {t("settings.secrets.basicAuthUsername")}
+                  </Label>
+                  <Input
+                    id="secret-basic-user"
+                    value={basicUser}
+                    onChange={(e) => setBasicUser(e.target.value)}
+                    placeholder={t(
+                      "settings.secrets.basicAuthUsernamePlaceholder",
+                    )}
+                    autoComplete="off"
+                    required={!editing}
+                    disabled={saving || keyMismatch}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="secret-basic-pass">
+                    {t("settings.secrets.basicAuthPassword")}
+                  </Label>
+                  <Input
+                    id="secret-basic-pass"
+                    type="password"
+                    autoComplete="new-password"
+                    value={basicPass}
+                    onChange={(e) => setBasicPass(e.target.value)}
+                    placeholder={
+                      editing
+                        ? t("settings.secrets.valueEditPlaceholder")
+                        : t("settings.secrets.basicAuthPasswordPlaceholder")
+                    }
+                    required={!editing}
+                    disabled={saving || keyMismatch}
+                  />
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  {t("settings.secrets.basicAuthBcryptHint")}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <Label htmlFor="secret-value">
+                  {t("settings.secrets.value")}
+                </Label>
+                <Input
+                  id="secret-value"
+                  type="password"
+                  autoComplete="new-password"
+                  value={value}
+                  onChange={(e) => setValue(e.target.value)}
+                  placeholder={
+                    keyMismatch
+                      ? t("settings.secrets.valueBlockedPlaceholder")
+                      : editing
+                        ? t("settings.secrets.valueEditPlaceholder")
+                        : t("settings.secrets.valueCreatePlaceholder")
+                  }
+                  required={!editing}
+                  disabled={saving || keyMismatch}
+                />
+              </div>
+            )}
 
             {formError && (
               <p role="alert" className="text-sm text-destructive">

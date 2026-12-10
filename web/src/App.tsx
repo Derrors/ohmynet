@@ -27,11 +27,18 @@ const DiagnosticsPage = lazy(() =>
     default: m.DiagnosticsPage,
   })),
 );
+const ReachabilityLayout = lazy(
+  () => import("@/pages/reachability/reachability-layout"),
+);
 const DDNSPage = lazy(() =>
   import("@/pages/reachability/ddns-page").then((m) => ({
     default: m.DDNSPage,
   })),
 );
+const CertificatesPage = lazy(
+  () => import("@/pages/reachability/certificates-page"),
+);
+const IngressPage = lazy(() => import("@/pages/reachability/ingress-page"));
 const DevicesPage = lazy(() => import("@/pages/devices/devices-page"));
 const SettingsLayout = lazy(() =>
   import("@/pages/settings/settings-layout").then((m) => ({
@@ -45,6 +52,9 @@ const SecretsPage = lazy(() =>
 );
 const MihomoSettingsPage = lazy(
   () => import("@/pages/settings/mihomo-settings-page"),
+);
+const ACMESettingsPage = lazy(
+  () => import("@/pages/settings/acme-settings-page"),
 );
 const TrafficSettingsPage = lazy(
   () => import("@/pages/settings/traffic-settings-page"),
@@ -231,18 +241,36 @@ export function AppRoutes() {
           path="reachability"
           element={
             <LazyPage>
-              <DDNSPage />
+              <ReachabilityLayout />
             </LazyPage>
           }
-        />
-        <Route
-          path="reachability/ddns"
-          element={
-            <LazyPage>
-              <DDNSPage />
-            </LazyPage>
-          }
-        />
+        >
+          <Route index element={<Navigate to="/reachability/ddns" replace />} />
+          <Route
+            path="ddns"
+            element={
+              <LazyPage>
+                <DDNSPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="certificates"
+            element={
+              <LazyPage>
+                <CertificatesPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="ingress"
+            element={
+              <LazyPage>
+                <IngressPage />
+              </LazyPage>
+            }
+          />
+        </Route>
         <Route
           path="proxy"
           element={
@@ -289,6 +317,14 @@ export function AppRoutes() {
             element={
               <LazyPage>
                 <MihomoSettingsPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="acme"
+            element={
+              <LazyPage>
+                <ACMESettingsPage />
               </LazyPage>
             }
           />
