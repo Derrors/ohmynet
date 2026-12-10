@@ -38,6 +38,8 @@ type InstanceDTO struct {
 	Secret         string `json:"secret"`
 	SecretName     string `json:"secret_name,omitempty"`
 	ConfigPath     string `json:"config_path"`
+	ReloadPath     string `json:"reload_path"`
+	ManageConfig   bool   `json:"manage_config"`
 	Enabled        bool   `json:"enabled"`
 	CollectTraffic bool   `json:"collect_traffic"`
 	Created        string `json:"created"`
@@ -77,12 +79,14 @@ func (o OptionalString) MarshalJSON() ([]byte, error) {
 }
 
 // InstanceInput 定义创建或更新 mihomo 实例的请求体。
-// 更新时，未传入 secret 或 config_path 将保留原值；显式传入 "" 或 null 才会清空（M6）。
+// 更新时，未传入 secret、config_path 或 reload_path 将保留原值；显式传入 "" 或 null 才会清空（M6）。
 type InstanceInput struct {
 	Name           string         `json:"name"`
 	ControllerURL  string         `json:"controller_url"`
 	Secret         OptionalString `json:"secret"`
 	ConfigPath     OptionalString `json:"config_path"`
+	ReloadPath     OptionalString `json:"reload_path"`
+	ManageConfig   *bool          `json:"manage_config,omitempty"`
 	Enabled        *bool          `json:"enabled,omitempty"`
 	CollectTraffic *bool          `json:"collect_traffic,omitempty"`
 }

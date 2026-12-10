@@ -285,12 +285,18 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	if in.CollectTraffic != nil {
 		collectTraffic = *in.CollectTraffic
 	}
+	manageConfig := false
+	if in.ManageConfig != nil {
+		manageConfig = *in.ManageConfig
+	}
 
 	rec := core.NewRecord(col)
 	rec.Set("name", name)
 	rec.Set("controller_url", ctrlURL)
 	rec.Set("secret", secretID)
 	rec.Set("config_path", strings.TrimSpace(in.ConfigPath.Value))
+	rec.Set("reload_path", strings.TrimSpace(in.ReloadPath.Value))
+	rec.Set("manage_config", manageConfig)
 	rec.Set("enabled", enabled)
 	rec.Set("collect_traffic", collectTraffic)
 
@@ -309,6 +315,7 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 			"controller_url":  dto.ControllerURL,
 			"enabled":         dto.Enabled,
 			"collect_traffic": dto.CollectTraffic,
+			"manage_config":   dto.ManageConfig,
 			"has_secret":      dto.Secret != "",
 		},
 		IP: ip,
@@ -347,6 +354,10 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	if in.ConfigPath.Set {
 		configPath = strings.TrimSpace(in.ConfigPath.Value)
 	}
+	reloadPath := rec.GetString("reload_path")
+	if in.ReloadPath.Set {
+		reloadPath = strings.TrimSpace(in.ReloadPath.Value)
+	}
 
 	col := rec.Collection()
 	if exists, err := s.nameExists(col, name, rec.Id); err != nil {
@@ -359,6 +370,10 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	rec.Set("controller_url", ctrlURL)
 	rec.Set("secret", secretID)
 	rec.Set("config_path", configPath)
+	rec.Set("reload_path", reloadPath)
+	if in.ManageConfig != nil {
+		rec.Set("manage_config", *in.ManageConfig)
+	}
 	if in.Enabled != nil {
 		rec.Set("enabled", *in.Enabled)
 	}
@@ -386,6 +401,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 			"controller_url":  dto.ControllerURL,
 			"enabled":         dto.Enabled,
 			"collect_traffic": dto.CollectTraffic,
+			"manage_config":   dto.ManageConfig,
 			"has_secret":      dto.Secret != "",
 		},
 		IP: ip,
@@ -537,6 +553,8 @@ func (s *Service) recordToDTO(ctx context.Context, r *core.Record) InstanceDTO {
 		Secret:         secID,
 		SecretName:     secName,
 		ConfigPath:     r.GetString("config_path"),
+		ReloadPath:     r.GetString("reload_path"),
+		ManageConfig:   r.GetBool("manage_config"),
 		Enabled:        r.GetBool("enabled"),
 		CollectTraffic: r.GetBool("collect_traffic"),
 		Created:        r.GetString("created"),
