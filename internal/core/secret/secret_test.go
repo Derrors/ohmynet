@@ -584,6 +584,31 @@ func TestSecretUpdateValueAndDuplicateName(t *testing.T) {
 	if err != nil || got != "new-secret-222" {
 		t.Fatalf("expected new plaintext, got %q err=%v", got, err)
 	}
+
+	// S7：跨模块作用域隔离——ddns/geoip 不得解密 mihomo 密钥，mihomo 不得解密 cloudflare 密钥。
+	if _, err := secSvc.Resolve(secret.WithCaller(ctx, "ddns"), s.ID); !errors.Is(err, secret.ErrScopeMismatch) {
+		t.Fatalf("expected ErrScopeMismatch for ddns resolving mihomo secret, got %v", err)
+	}
+	if _, err := secSvc.Resolve(secret.WithCaller(ctx, "geoip"), s.ID); !errors.Is(err, secret.ErrScopeMismatch) {
+		t.Fatalf("expected ErrScopeMismatch for geoip resolving mihomo secret, got %v", err)
+	}
+	cf, err := secSvc.Create(ctx, "u1", "192.0.2.1", secret.CreateInput{
+		Name:  "cf-scope-check",
+		Kind:  "cloudflare",
+		Value: "cf-tok-999",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := secSvc.Resolve(secret.WithCaller(ctx, "mihomo"), cf.ID); !errors.Is(err, secret.ErrScopeMismatch) {
+		t.Fatalf("expected ErrScopeMismatch for mihomo resolving cloudflare secret, got %v", err)
+	}
+	if _, err := secSvc.Resolve(secret.WithCaller(ctx, "geoip"), cf.ID); !errors.Is(err, secret.ErrScopeMismatch) {
+		t.Fatalf("expected ErrScopeMismatch for geoip resolving cloudflare secret, got %v", err)
+	}
+	if val, err := secSvc.Resolve(secret.WithCaller(ctx, "ddns"), cf.ID); err != nil || val != "cf-tok-999" {
+		t.Fatalf("expected ddns to resolve cloudflare secret, got %q err=%v", val, err)
+	}
 }
 
 func TestSecretRBACViewerAndSuperuserRejected(t *testing.T) {
@@ -645,5 +670,100 @@ func TestSecretRBACViewerAndSuperuserRejected(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("superuser GET /api/secrets expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestSecretKindEnumValidationAndAllowedKindsAPI 验证 R2：
+// 1. GET /api/secrets 返回完整的 allowed_kinds 枚举清单；
+// 2. 新建支持全部 7 个枚举值（大小写归一），空值默认 "generic"，非法值返回 400 并列出允许值；
+// 3. 更新修改 kind 时拒绝空值与非法值；
+// 4. ErrScopeMismatch 错误消息明确指明「密钥类型不符，请把 kind 改为 X」。
+func TestSecretKindEnumValidationAndAllowedKindsAPI(t *testing.T) {
+	_, _, secSvc, mux, adminToken := setupSecretTestEnv(t)
+	ctx := context.Background()
+
+	// 1. GET /api/secrets 包含 allowed_kinds
+	req := httptest.NewRequest(http.MethodGet, "/api/secrets", nil)
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/secrets status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var listResp struct {
+		Items        []secret.Metadata `json:"items"`
+		AllowedKinds []string          `json:"allowed_kinds"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.AllowedKinds) != len(secret.AllowedKinds) {
+		t.Fatalf("expected %d allowed_kinds, got %v", len(secret.AllowedKinds), listResp.AllowedKinds)
+	}
+
+	// 2. 非法 kind 新建返回 400 且提示允许值
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/secrets", strings.NewReader(`{"name":"bad-kind","kind":"custom-freeform","value":"v1"}`))
+	reqBad.Header.Set("Authorization", "Bearer "+adminToken)
+	reqBad.Header.Set("Content-Type", "application/json")
+	recBad := httptest.NewRecorder()
+	mux.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest || !strings.Contains(recBad.Body.String(), "mihomo") || !strings.Contains(recBad.Body.String(), "generic") {
+		t.Fatalf("expected 400 with allowed kinds hint, got %d %s", recBad.Code, recBad.Body.String())
+	}
+
+	// 3. 空 kind 新建默认归入 generic
+	defSec, err := secSvc.Create(ctx, "u1", "192.0.2.1", secret.CreateInput{
+		Name:  "default-kind",
+		Value: "v-default",
+	})
+	if err != nil {
+		t.Fatalf("create with empty kind failed: %v", err)
+	}
+	if defSec.Kind != secret.KindGeneric {
+		t.Fatalf("expected empty kind to default to generic, got %q", defSec.Kind)
+	}
+
+	// 4. 全部 7 个枚举值（含大写输入）均可正常创建并归一化为小写
+	for _, k := range secret.AllowedKinds {
+		created, err := secSvc.Create(ctx, "u1", "192.0.2.1", secret.CreateInput{
+			Name:  "enum-" + k,
+			Kind:  strings.ToUpper(k),
+			Value: "val-" + k,
+		})
+		if err != nil {
+			t.Fatalf("create with valid kind %q failed: %v", k, err)
+		}
+		if created.Kind != k {
+			t.Fatalf("expected normalized kind %q, got %q", k, created.Kind)
+		}
+	}
+
+	// 5. Update 修改 kind 时拒绝空值与非法值，接受合法枚举值
+	emptyKind := ""
+	if _, err := secSvc.Update(ctx, "u1", "192.0.2.1", defSec.ID, secret.UpdateInput{Kind: &emptyKind}); !errors.Is(err, secret.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for empty kind update, got %v", err)
+	}
+	badKind := "not-a-kind"
+	if _, err := secSvc.Update(ctx, "u1", "192.0.2.1", defSec.ID, secret.UpdateInput{Kind: &badKind}); !errors.Is(err, secret.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for invalid kind update, got %v", err)
+	}
+	goodKind := "MIHOMO"
+	updated, err := secSvc.Update(ctx, "u1", "192.0.2.1", defSec.ID, secret.UpdateInput{Kind: &goodKind})
+	if err != nil || updated.Kind != secret.KindMihomo {
+		t.Fatalf("expected update kind to mihomo, got %+v err=%v", updated, err)
+	}
+
+	// 6. ErrScopeMismatch 包含明确操作提示
+	_, err = secSvc.Resolve(secret.WithCaller(ctx, "mihomo"), defSec.ID)
+	if err != nil {
+		t.Fatalf("expected mihomo resolve to succeed after kind updated to mihomo, got %v", err)
+	}
+	cfKind := secret.KindCloudflare
+	if _, err := secSvc.Update(ctx, "u1", "192.0.2.1", defSec.ID, secret.UpdateInput{Kind: &cfKind}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = secSvc.Resolve(secret.WithCaller(ctx, "mihomo"), defSec.ID)
+	if !errors.Is(err, secret.ErrScopeMismatch) || !strings.Contains(err.Error(), "密钥类型不符，请把 kind 改为 mihomo") {
+		t.Fatalf("expected actionable scope mismatch error, got: %v", err)
 	}
 }

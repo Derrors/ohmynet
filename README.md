@@ -2,7 +2,7 @@
 
 面向「运营商光猫 + 家用路由器 + NAS」家庭网络的统一控制面。
 
-> **当前状态：开发中（M1 网络诊断 + DDNS 阶段）**。目前已完成核心框架（PocketBase 后端、鉴权、密钥库、审计、快照、Reconciler、前端外壳）以及网络环境诊断（`netdiag`）与 DDNS（Cloudflare / 阿里云 DNS）模块；流量分析、服务暴露、代理配置与设备发现将按路线图继续实现。完整架构与路线图见 [docs/design.md](docs/design.md)。
+> **当前状态：开发中（M2a 流量分析后端阶段）**。目前已完成核心框架（PocketBase 后端、鉴权、密钥库、审计、快照、Reconciler、前端外壳）、网络环境诊断（`netdiag`）、DDNS（Cloudflare / 阿里云 DNS）以及流量分析后端（mihomo 只读采集、独立 `traffic.db` 聚合存储、三模式 GeoIP、`/api/traffic/*` 与 WebSocket 实时推送、neko-master 历史导入）；流量前端、服务暴露、代理配置与设备发现将按路线图继续实现。完整架构与路线图见 [docs/design.md](docs/design.md)，流量接口契约见 [docs/traffic-api.md](docs/traffic-api.md)。
 
 ## 核心定位
 
@@ -25,6 +25,11 @@ make build
 ## 免责声明与隐私说明
 
 - **第三方公网 IP 回显说明**：网络诊断（`netdiag`）与 `http_echo` IP 来源默认使用第三方公网 IP 回显服务，探测期间这些回显服务会看到你的公网 IP。你可以在「诊断 → 网络环境 → 设置」中随时修改回显源列表或替换为自建回显服务。
+- **GeoIP 查询隐私说明**：流量分析模块支持三种 GeoIP 查询模式，可在 `/api/traffic/settings` 中随时切换：
+  - `local_first`（默认）：优先查本地 MaxMind MMDB，仅当本地库未就绪或未命中时，才会将**公网目标 IP**发往配置的第三方在线 GeoIP API（默认 `https://api.ipinfo.es/ipinfo`）；
+  - `online`：仅使用配置的在线 GeoIP API 查询公网目标 IP；
+  - `local`：严格仅查本地 MMDB，**未命中时绝不回退到在线服务**（此为与 `neko-master` 唯一有意保持差异的隐私保护设计，详见 [docs/traffic-api.md](docs/traffic-api.md)）。
+  - 所有私有地址、回环、链路本地、CGNAT（`100.64.0.0/10`）、fake-ip（`198.18.0.0/15`）、文档保留段（RFC 5737 / RFC 3849）与组播地址均在本地直接归类为 `LOCAL` 或 `RESERVED`，**绝不会发往任何外部在线 GeoIP 服务**；MMDB 自动下载默认关闭（`geoip_auto_download: false`）。
 - 本项目仅面向家庭自托管网络运维与学习研究。
 - **代理模块仅提供配置文件与规则管理能力，不提供、不内置、不推荐任何代理节点、订阅链接或代理服务。**
 - 本项目不提供任何光猫或路由器的破解、提权、解锁或绕过限制手段。

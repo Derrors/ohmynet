@@ -30,8 +30,10 @@ func (s *Service) handleList(e *core.RequestEvent) error {
 	if err != nil {
 		return e.InternalServerError("failed to list secrets", err)
 	}
+	kinds := append([]string(nil), AllowedKinds...)
 	return e.JSON(http.StatusOK, map[string]any{
-		"items": items,
+		"items":         items,
+		"allowed_kinds": kinds,
 	})
 }
 

@@ -1,0 +1,12 @@
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata \
+    && addgroup -g 1000 -S ohmynet \
+    && adduser -u 1000 -S -G ohmynet ohmynet
+
+WORKDIR /app
+COPY mock-mihomo /usr/local/bin/mock-mihomo
+RUN chmod +x /usr/local/bin/mock-mihomo
+
+USER 1000:1000
+ENTRYPOINT ["/usr/local/bin/mock-mihomo"]
+CMD ["--listen", "0.0.0.0:9090", "--active", "2000", "--churn", "50", "--tick", "1s", "--secret", "arm-stress-mock-secret"]

@@ -1,0 +1,1033 @@
+package traffic
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/settings"
+	"github.com/Derrors/ohmynet/internal/geoip"
+	"github.com/Derrors/ohmynet/internal/mihomo"
+	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/traffic/collector"
+	"github.com/Derrors/ohmynet/internal/traffic/normalize"
+	"github.com/Derrors/ohmynet/internal/traffic/query"
+	"github.com/Derrors/ohmynet/internal/traffic/realtime"
+	"github.com/Derrors/ohmynet/internal/traffic/retention"
+	"github.com/Derrors/ohmynet/internal/traffic/storage"
+	"github.com/Derrors/ohmynet/internal/traffic/writer"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+// InstanceProvider 定义 traffic 模块对 mihomo 模块的最小接口依赖（遵循设计文档 §9 模块边界）。
+type InstanceProvider interface {
+	ListInstances(ctx context.Context) ([]mihomo.InstanceDTO, error)
+	ResolveInstance(ctx context.Context, raw string) (*mihomo.InstanceDTO, error)
+	Subscribe(instanceID string) (*mihomo.Subscription, error)
+	HubStatus(instanceID string) mihomo.HubInstanceStatus
+	RegisterHooks(hooks mihomo.InstanceHooks)
+}
+
+// ServiceConfig 配置流量控制面服务。
+type ServiceConfig struct {
+	App         core.App
+	DataRootDir string
+	DBPath      string // 可选覆盖 traffic.db 路径（测试可用 ":memory:"）
+	Mihomo      InstanceProvider
+	NetMgr      *netx.Manager
+	Secrets     geoip.SecretResolver
+	Audit       audit.Recorder
+	Logger      *slog.Logger
+	Clock       func() time.Time
+
+	// 测试调优钩子（零值使用默认值）
+	FlushInterval      time.Duration
+	FlushMaxBufferSize int
+}
+
+// InstanceStatusView 描述 /api/traffic/status 中单个实例的完整采集与连接指标。
+type InstanceStatusView struct {
+	InstanceID           string    `json:"instance_id"`
+	Name                 string    `json:"name"`
+	Enabled              bool      `json:"enabled"`
+	CollectTraffic       bool      `json:"collect_traffic"`
+	Connected            bool      `json:"connected"`
+	CollectorRunning     bool      `json:"collector_running"`
+	TrackedConnections   int       `json:"tracked_connections"`
+	BufferSize           int       `json:"buffer_size"`
+	GeoBufferSize        int       `json:"geo_buffer_size"`
+	DroppedSnapshots     int64     `json:"dropped_snapshots"`
+	ReconnectCount       int64     `json:"reconnect_count"`
+	CounterResets        int64     `json:"counter_resets"`
+	BaselinedConnections int64     `json:"baselined_connections"`
+	CapacityEvictions    int64     `json:"capacity_evictions"`
+	LastMessageAt        time.Time `json:"last_message_at,omitempty"`
+	LastSnapshotAt       time.Time `json:"last_snapshot_at,omitempty"`
+	LastFlushAt          time.Time `json:"last_flush_at,omitempty"`
+	LastError            string    `json:"last_error,omitempty"`
+	LastErrorCode        string    `json:"last_error_code,omitempty"`
+	LastFlushError       string    `json:"last_flush_error,omitempty"`
+}
+
+// StatusResponse 为 GET /api/traffic/status 的返回结构。
+type StatusResponse struct {
+	Instances []InstanceStatusView `json:"instances"`
+	Writer    writer.FlushMetrics  `json:"writer"`
+	GeoIP     geoip.Status         `json:"geoip"`
+	WSClients int                  `json:"ws_clients"`
+}
+
+type geoLookupAdapter struct {
+	svc *geoip.Service
+}
+
+func (a geoLookupAdapter) Lookup(ctx context.Context, ip string) (*geoip.Location, error) {
+	if a.svc == nil {
+		return nil, nil
+	}
+	return a.svc.Lookup(ctx, ip), nil
+}
+
+// Service 聚合 traffic.db、单写落库器、实时内存视图、只读查询仓储、GeoIP、分层保留、
+// 每实例采集器与 WebSocket 实时推送服务。
+type Service struct {
+	app            core.App
+	dataRootDir    string
+	defaultMMDBDir string
+	mihomo         InstanceProvider
+	secrets        geoip.SecretResolver
+	audit          audit.Recorder
+	logger         *slog.Logger
+	clock          func() time.Time
+
+	flushInterval      time.Duration
+	flushMaxBufferSize int
+
+	db        *storage.DB
+	writer    *writer.Writer
+	realtime  *realtime.Store
+	repo      *query.Repository
+	geo       *geoip.Service
+	retention *retention.Service
+	ws        *WSServer
+
+	settingsMu sync.RWMutex
+	settings   Settings
+
+	colMu      sync.Mutex
+	started    bool
+	stopped    bool
+	collectors map[string]*collector.Collector
+
+	// instLocksMu 保护按实例维度的读写锁（M1）：
+	// 写路径在 tx.Commit() 与清空 RealtimeStore 期间持写锁；查询在「读 DB + 读 RealtimeStore」全程持读锁。
+	instLocksMu sync.Mutex
+	instLocks   map[string]*sync.RWMutex
+}
+
+func (s *Service) instanceLock(instanceID string) *sync.RWMutex {
+	s.instLocksMu.Lock()
+	mu, ok := s.instLocks[instanceID]
+	if !ok {
+		mu = &sync.RWMutex{}
+		s.instLocks[instanceID] = mu
+	}
+	s.instLocksMu.Unlock()
+	return mu
+}
+
+// LockInstanceRead 获取指定实例的查询一致性读锁并返回解锁函数。
+func (s *Service) LockInstanceRead(instanceID string) func() {
+	mu := s.instanceLock(instanceID)
+	mu.RLock()
+	return mu.RUnlock
+}
+
+// LockInstanceWrite 获取指定实例的刷盘提交一致性写锁并返回解锁函数。
+func (s *Service) LockInstanceWrite(instanceID string) func() {
+	mu := s.instanceLock(instanceID)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// NewService 初始化流量服务及其内部组件（打开独立的 traffic.db 并完成迁移）。
+func NewService(cfg ServiceConfig) (*Service, error) {
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	clock := cfg.Clock
+	if clock == nil {
+		clock = time.Now
+	}
+
+	dbPath := cfg.DBPath
+	if dbPath == "" {
+		if cfg.DataRootDir == "" {
+			return nil, errors.New("traffic service requires DataRootDir or DBPath")
+		}
+		dbPath = filepath.Join(cfg.DataRootDir, trafficDBFilename)
+	}
+	defaultMMDBDir := ""
+	if cfg.DataRootDir != "" {
+		defaultMMDBDir = filepath.Join(cfg.DataRootDir, defaultMMDBSubdir)
+	}
+
+	db, err := storage.Open(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open traffic.db: %w", err)
+	}
+
+	// 启动时清理历史误归属的裸规则名（幂等且空库几乎 0 耗时）。
+	if _, err := normalize.CleanupMisattributedRuleNames(context.Background(), db.WriteDB()); err != nil {
+		logger.Warn("cleanup misattributed rule names failed", "error", err)
+	}
+
+	initialSettings := loadSettingsFromApp(cfg.App, cfg.DataRootDir, logger)
+	rtStore := realtime.NewStore(180, logger)
+	w := writer.New(db, clock)
+	repo := query.NewRepository(db, clock)
+	geoSvc := geoip.NewService(geoip.ServiceOptions{
+		Config:         initialSettings.toGeoIPConfig(defaultMMDBDir),
+		DefaultMMDBDir: defaultMMDBDir,
+		NetMgr:         cfg.NetMgr,
+		Cache:          db,
+		Secrets:        cfg.Secrets,
+		Logger:         logger,
+		Now:            clock,
+	})
+	retSvc := retention.New(
+		db,
+		initialSettings.toRetentionConfig(),
+		logger,
+		clock,
+		repo.Router().SetMinuteRetentionDays,
+	)
+
+	svc := &Service{
+		app:                cfg.App,
+		dataRootDir:        cfg.DataRootDir,
+		defaultMMDBDir:     defaultMMDBDir,
+		mihomo:             cfg.Mihomo,
+		secrets:            cfg.Secrets,
+		audit:              cfg.Audit,
+		logger:             logger,
+		clock:              clock,
+		flushInterval:      cfg.FlushInterval,
+		flushMaxBufferSize: cfg.FlushMaxBufferSize,
+		db:                 db,
+		writer:             w,
+		realtime:           rtStore,
+		repo:               repo,
+		geo:                geoSvc,
+		retention:          retSvc,
+		settings:           initialSettings,
+		collectors:         make(map[string]*collector.Collector),
+		instLocks:          make(map[string]*sync.RWMutex),
+	}
+	svc.ws = newWSServer(svc)
+
+	if cfg.Mihomo != nil {
+		cfg.Mihomo.RegisterHooks(mihomo.InstanceHooks{
+			OnInstanceChanged: func(dto mihomo.InstanceDTO) {
+				svc.syncInstanceCollector(dto)
+			},
+			OnBeforeDelete: func(ctx context.Context, instanceID string, deleteTraffic bool) error {
+				return svc.handleInstanceBeforeDelete(ctx, instanceID, deleteTraffic)
+			},
+		})
+	}
+
+	return svc, nil
+}
+
+// App 返回底层 PocketBase App 实例（供 server.RegisterHooks 挂载用户生命周期钩子）。
+func (s *Service) App() core.App { return s.app }
+
+// DB 返回底层 traffic.db 封装（供测试与诊断检查使用）。
+func (s *Service) DB() *storage.DB { return s.db }
+
+// Writer 返回单写落库器（供测试注入刷盘钩子使用）。
+func (s *Service) Writer() *writer.Writer { return s.writer }
+
+// Realtime 返回内存实时增量存储。
+func (s *Service) Realtime() *realtime.Store { return s.realtime }
+
+// Repo 返回只读查询仓储。
+func (s *Service) Repo() *query.Repository { return s.repo }
+
+// GeoIP 返回 GeoIP 服务。
+func (s *Service) GeoIP() *geoip.Service { return s.geo }
+
+// WS 返回 WebSocket 推送与一次性票据服务。
+func (s *Service) WS() *WSServer { return s.ws }
+
+// Start 启动所有已启用采集的 mihomo 实例采集器以及分层保留清理后台任务。
+func (s *Service) Start(ctx context.Context) {
+	s.colMu.Lock()
+	if s.started || s.stopped {
+		s.colMu.Unlock()
+		return
+	}
+	s.started = true
+	s.colMu.Unlock()
+
+	s.retention.Start(ctx)
+
+	if s.mihomo != nil {
+		instances, err := s.mihomo.ListInstances(ctx)
+		if err != nil {
+			s.logger.Warn("failed to list mihomo instances on traffic start", "error", err)
+		} else {
+			for _, inst := range instances {
+				s.syncInstanceCollector(inst)
+			}
+		}
+	}
+}
+
+// Stop 优雅关闭所有采集器（含最终刷盘）、WebSocket 连接、保留任务、GeoIP 协程、写落库器与 traffic.db。
+func (s *Service) Stop() {
+	s.colMu.Lock()
+	if s.stopped {
+		s.colMu.Unlock()
+		return
+	}
+	s.stopped = true
+	cols := make([]*collector.Collector, 0, len(s.collectors))
+	for _, c := range s.collectors {
+		cols = append(cols, c)
+	}
+	s.collectors = make(map[string]*collector.Collector)
+	s.colMu.Unlock()
+
+	s.retention.Stop()
+	s.ws.Close()
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	for _, c := range cols {
+		c.Stop(stopCtx)
+	}
+	cancel()
+
+	s.geo.Close()
+	s.writer.Close()
+	if err := s.db.Close(); err != nil {
+		s.logger.Warn("failed to close traffic.db cleanly", "error", err)
+	}
+}
+
+func (s *Service) syncInstanceCollector(inst mihomo.InstanceDTO) {
+	shouldCollect := inst.Enabled && inst.CollectTraffic
+
+	s.colMu.Lock()
+	if s.stopped || !s.started {
+		s.colMu.Unlock()
+		return
+	}
+	existing := s.collectors[inst.ID]
+	if !shouldCollect {
+		delete(s.collectors, inst.ID)
+		s.colMu.Unlock()
+		if existing != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			existing.Stop(ctx)
+			cancel()
+		}
+		return
+	}
+	if existing != nil {
+		// 实例已在采集：配置变更已由 mihomo Hub 触发自动重连，保留采集器基线避免重复记账。
+		s.colMu.Unlock()
+		return
+	}
+
+	sub, err := s.mihomo.Subscribe(inst.ID)
+	if err != nil {
+		s.colMu.Unlock()
+		s.logger.Warn("failed to subscribe mihomo instance for traffic collection", "instance_id", inst.ID, "error", err)
+		return
+	}
+
+	instID := inst.ID
+	col := collector.New(collector.Options{
+		InstanceID: instID,
+		Writer:     s.writer,
+		Realtime:   s.realtime,
+		GeoLookup:  geoLookupAdapter{svc: s.geo},
+		CommitLock: func() func() {
+			waitStart := time.Now()
+			unlock := s.LockInstanceWrite(instID)
+			s.writer.RecordLockWait(time.Since(waitStart))
+			return unlock
+		},
+		OnTrafficUpdate:    s.ws.NotifyTrafficUpdate,
+		Logger:             s.logger,
+		Clock:              s.clock,
+		FlushInterval:      s.flushInterval,
+		FlushMaxBufferSize: s.flushMaxBufferSize,
+	})
+	s.collectors[inst.ID] = col
+	s.colMu.Unlock()
+
+	col.Start(sub)
+	s.logger.Info("started traffic collector for mihomo instance", "instance_id", inst.ID, "name", inst.Name)
+}
+
+func (s *Service) handleInstanceBeforeDelete(ctx context.Context, instanceID string, deleteTraffic bool) error {
+	// 1. 先停止采集并等待最后一次刷盘完成（qa.md Q3）。
+	s.colMu.Lock()
+	col := s.collectors[instanceID]
+	delete(s.collectors, instanceID)
+	s.colMu.Unlock()
+
+	if col != nil {
+		col.Stop(ctx)
+	}
+	s.realtime.ClearInstance(instanceID)
+
+	// 2. 若 delete_traffic=true，则在单事务内清理该实例的全部流量记录。
+	if deleteTraffic {
+		if err := s.db.DeleteInstanceData(ctx, instanceID); err != nil {
+			return fmt.Errorf("delete instance traffic data: %w", err)
+		}
+	}
+
+	// 3. 清理该实例的一致性读写锁条目（R2 S6；在途读请求仍持有本地指针，解锁无影响）。
+	s.instLocksMu.Lock()
+	delete(s.instLocks, instanceID)
+	s.instLocksMu.Unlock()
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+// Settings & Status
+// -----------------------------------------------------------------------------
+
+// GetSettings 返回当前生效的流量与 GeoIP 配置及状态（若存在历史不安全 URL 则自动打码，R2 S2）。
+func (s *Service) GetSettings() SettingsResponse {
+	s.settingsMu.RLock()
+	cfg := s.settings
+	s.settingsMu.RUnlock()
+	return SettingsResponse{
+		Settings:    cfg.maskedForResponse(),
+		GeoIPStatus: s.geo.Status(),
+	}
+}
+
+// UpdateSettings 校验、持久化并热应用流量与 GeoIP 设置，同时写入审计日志。
+func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in Settings) (SettingsResponse, error) {
+	norm, err := normalizeAndValidateSettings(in, s.defaultMMDBDir)
+	if err != nil {
+		return SettingsResponse{}, err
+	}
+	if norm.GeoIPMaxMindLicenseSecret != "" && s.secrets != nil {
+		if getter, ok := s.secrets.(interface {
+			Get(ctx context.Context, id string) (*secret.Metadata, error)
+		}); ok {
+			meta, err := getter.Get(ctx, norm.GeoIPMaxMindLicenseSecret)
+			if err != nil || meta == nil {
+				return SettingsResponse{}, fmt.Errorf("%w: referenced geoip_maxmind_license_secret %q not found", ErrInvalidSettings, norm.GeoIPMaxMindLicenseSecret)
+			}
+			if !secret.IsKindAllowedForModule(geoip.ModuleName, meta.Kind) {
+				return SettingsResponse{}, fmt.Errorf("%w: %w", ErrInvalidSettings, secret.ScopeMismatchError(geoip.ModuleName, norm.GeoIPMaxMindLicenseSecret, meta.Kind))
+			}
+		}
+	}
+
+	if s.app != nil {
+		if err := settings.Set(s.app, SettingsKey, norm); err != nil {
+			return SettingsResponse{}, fmt.Errorf("save traffic settings: %w", err)
+		}
+	}
+
+	s.settingsMu.Lock()
+	s.settings = norm
+	s.settingsMu.Unlock()
+
+	s.geo.UpdateConfig(norm.toGeoIPConfig(s.defaultMMDBDir))
+	s.retention.UpdateConfig(norm.toRetentionConfig())
+	s.repo.Router().SetMinuteRetentionDays(norm.RetentionMinuteDays)
+
+	if s.audit != nil {
+		_ = s.audit.Record(ctx, audit.Event{
+			Actor:  actor,
+			Action: "traffic.settings.update",
+			Target: SettingsKey,
+			Result: audit.ResultOK,
+			IP:     sourceIP,
+			Detail: map[string]any{
+				"retention_minute_days": norm.RetentionMinuteDays,
+				"retention_hourly_days": norm.RetentionHourlyDays,
+				"auto_cleanup":          norm.AutoCleanup,
+				"geoip_mode":            norm.GeoIPMode,
+				"geoip_auto_download":   norm.GeoIPAutoDownload,
+			},
+		})
+	}
+
+	return s.GetSettings(), nil
+}
+
+// DownloadGeoIP 手动触发一次 MMDB 下载校验与热加载并写入审计日志。
+func (s *Service) DownloadGeoIP(ctx context.Context, actor, sourceIP string) (*geoip.DownloadResult, error) {
+	res, err := s.geo.DownloadMMDB(ctx)
+	if s.audit != nil {
+		result := audit.ResultOK
+		detail := map[string]any{}
+		if err != nil {
+			result = audit.ResultError
+			detail["error"] = err.Error()
+		} else if res != nil {
+			detail["updated"] = res.Updated
+		}
+		_ = s.audit.Record(ctx, audit.Event{
+			Actor:  actor,
+			Action: "traffic.geoip.download",
+			Target: "geoip_mmdb",
+			Result: result,
+			IP:     sourceIP,
+			Detail: detail,
+		})
+	}
+	return res, err
+}
+
+// Status 返回所有受管 mihomo 实例的采集状态、落库性能指标与 GeoIP 状态。
+func (s *Service) Status(ctx context.Context) (StatusResponse, error) {
+	var instances []mihomo.InstanceDTO
+	if s.mihomo != nil {
+		var err error
+		instances, err = s.mihomo.ListInstances(ctx)
+		if err != nil {
+			return StatusResponse{}, err
+		}
+	}
+
+	s.colMu.Lock()
+	colMap := make(map[string]*collector.Collector, len(s.collectors))
+	for id, c := range s.collectors {
+		colMap[id] = c
+	}
+	s.colMu.Unlock()
+
+	views := make([]InstanceStatusView, 0, len(instances))
+	for _, inst := range instances {
+		v := InstanceStatusView{
+			InstanceID:     inst.ID,
+			Name:           inst.Name,
+			Enabled:        inst.Enabled,
+			CollectTraffic: inst.CollectTraffic,
+		}
+		if s.mihomo != nil {
+			hs := s.mihomo.HubStatus(inst.ID)
+			v.Connected = hs.Connected
+			v.DroppedSnapshots = hs.DroppedSnapshots
+			v.ReconnectCount = hs.ReconnectCount
+			v.LastMessageAt = hs.LastMessageAt
+			v.LastError = hs.LastError
+			v.LastErrorCode = hs.LastErrorCode
+		}
+		if c := colMap[inst.ID]; c != nil {
+			cs := c.Status()
+			v.CollectorRunning = cs.Running
+			v.TrackedConnections = cs.TrackedConnections
+			v.BufferSize = cs.BufferSize
+			v.GeoBufferSize = cs.GeoBufferSize
+			if cs.DroppedSnapshots > v.DroppedSnapshots {
+				v.DroppedSnapshots = cs.DroppedSnapshots
+			}
+			v.CounterResets = cs.CounterResets
+			v.BaselinedConnections = cs.BaselinedConnections
+			v.CapacityEvictions = cs.CapacityEvictions
+			v.LastSnapshotAt = cs.LastSnapshotAt
+			v.LastFlushAt = cs.LastFlushAt
+			v.LastFlushError = cs.LastFlushError
+		}
+		views = append(views, v)
+	}
+
+	return StatusResponse{
+		Instances: views,
+		Writer:    s.writer.Metrics(),
+		GeoIP:     s.geo.Status(),
+		WSClients: s.ws.ClientCount(),
+	}, nil
+}
+
+// -----------------------------------------------------------------------------
+// Instance Resolution & Query Facade (DB + Realtime Merge)
+// -----------------------------------------------------------------------------
+
+// ResolveInstance 按 ID 或名称解析目标实例；raw 为空时按 created ASC, id ASC 选首个已启用采集实例。
+func (s *Service) ResolveInstance(ctx context.Context, raw string) (*mihomo.InstanceDTO, error) {
+	if s.mihomo == nil {
+		return nil, ErrInstanceNotFound
+	}
+	dto, err := s.mihomo.ResolveInstance(ctx, raw)
+	if err != nil {
+		if errors.Is(err, mihomo.ErrNotFound) {
+			return nil, ErrInstanceNotFound
+		}
+		return nil, err
+	}
+	return dto, nil
+}
+
+func (s *Service) trackedConnectionsCount(instanceID string) int {
+	s.colMu.Lock()
+	c := s.collectors[instanceID]
+	s.colMu.Unlock()
+	if c == nil {
+		return 0
+	}
+	return c.Status().TrackedConnections
+}
+
+// GetSummary 查询单实例概览统计并合并实时内存增量。
+func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr query.TimeRange) (realtime.StatsSummary, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(inst.ID)
+		defer unlock()
+	}
+
+	sum, err := s.repo.GetSummary(ctx, inst.ID, tr.Start, tr.End)
+	if err != nil {
+		return realtime.StatsSummary{}, err
+	}
+	if includeRT {
+		up, down, conns := s.realtime.SummaryDelta(inst.ID)
+		sum.TotalUpload += up
+		sum.TotalDownload += down
+		sum.TotalConnections += conns
+	}
+
+	topDomains, err := s.repo.GetTopDomainsLight(ctx, inst.ID, 10, tr.Start, tr.End)
+	if err != nil {
+		return realtime.StatsSummary{}, err
+	}
+	if includeRT {
+		topDomains = s.realtime.MergeDomains(inst.ID, topDomains, 10)
+	}
+
+	topIPs, err := s.repo.GetTopIPsLight(ctx, inst.ID, 10, tr.Start, tr.End)
+	if err != nil {
+		return realtime.StatsSummary{}, err
+	}
+	if includeRT {
+		topIPs = s.repo.PopulateGeoIPs(ctx, s.realtime.MergeIPs(inst.ID, topIPs, 10))
+	}
+
+	proxyStats, err := s.repo.GetProxyStats(ctx, inst.ID, tr.Start, tr.End)
+	if err != nil {
+		return realtime.StatsSummary{}, err
+	}
+	if includeRT {
+		proxyStats = mergeProxyStatsFirstHop(s.realtime.MergeProxies(inst.ID, proxyStats))
+	}
+
+	ruleStats, err := s.repo.GetRuleStats(ctx, inst.ID, tr.Start, tr.End)
+	if err != nil {
+		return realtime.StatsSummary{}, err
+	}
+	if includeRT {
+		ruleStats = s.realtime.MergeRules(inst.ID, ruleStats)
+	}
+
+	// hourlyStats 与 neko-master stats.service.ts:277 保持一致，直接读取落库小时统计（不合并未刷盘内存增量）。
+	hourlyStats, err := s.repo.GetHourlyStats(ctx, inst.ID, 24, tr.Start, tr.End)
+	if err != nil {
+		return realtime.StatsSummary{}, err
+	}
+
+	todayUp, todayDown, err := s.repo.GetTrafficInRange(ctx, inst.ID, tr.Start, tr.End)
+	if err != nil {
+		return realtime.StatsSummary{}, err
+	}
+	if includeRT {
+		dUp, dDown := s.realtime.TodayDelta(inst.ID, s.clock())
+		todayUp += dUp
+		todayDown += dDown
+	}
+
+	return realtime.StatsSummary{
+		Instance: &realtime.InstanceSummaryInfo{
+			ID:             inst.ID,
+			Name:           inst.Name,
+			Enabled:        inst.Enabled,
+			CollectTraffic: inst.CollectTraffic,
+		},
+		TotalConnections:  sum.TotalConnections,
+		TotalUpload:       sum.TotalUpload,
+		TotalDownload:     sum.TotalDownload,
+		TotalDomains:      sum.UniqueDomains,
+		TotalIPs:          sum.UniqueIPs,
+		TotalRules:        len(ruleStats),
+		TotalProxies:      len(proxyStats),
+		TodayUpload:       todayUp,
+		TodayDownload:     todayDown,
+		ActiveConnections: s.trackedConnectionsCount(inst.ID),
+		TopDomains:        topDomains,
+		TopIPs:            topIPs,
+		ProxyStats:        proxyStats,
+		RuleStats:         ruleStats,
+		HourlyStats:       hourlyStats,
+	}, nil
+}
+
+// GetGlobalSummary 查询所有实例的全局流量汇总（与 neko-master stats.service.ts:464 一致，直接读库不合并实时增量）。
+func (s *Service) GetGlobalSummary(ctx context.Context) (realtime.GlobalSummary, error) {
+	instCount := 0
+	if s.mihomo != nil {
+		if list, err := s.mihomo.ListInstances(ctx); err == nil {
+			instCount = len(list)
+		}
+	}
+	return s.repo.GetGlobalSummary(ctx, instCount)
+}
+
+// GetDomainsPaginated 分页查询域名统计并按需合并实时增量（对齐 neko-master stats.service.ts:470-490，B1）。
+func (s *Service) GetDomainsPaginated(ctx context.Context, instanceID string, tr query.TimeRange, opts realtime.PageOptions) (realtime.PaginatedDomainStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
+	dbRes, err := s.repo.GetDomainStatsPaginated(ctx, instanceID, opts, tr.Start, tr.End)
+	if err != nil {
+		return realtime.PaginatedDomainStats{Data: []realtime.DomainStats{}}, err
+	}
+	if includeRT {
+		return s.realtime.MergeDomainsPage(instanceID, dbRes, opts), nil
+	}
+	return dbRes, nil
+}
+
+// GetIPsPaginated 分页查询目标 IP 统计并按需合并实时增量与 GeoIP 缓存（对齐 neko-master stats.service.ts:537-557，B1）。
+func (s *Service) GetIPsPaginated(ctx context.Context, instanceID string, tr query.TimeRange, opts realtime.PageOptions) (realtime.PaginatedIPStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
+	dbRes, err := s.repo.GetIPStatsPaginated(ctx, instanceID, opts, tr.Start, tr.End)
+	if err != nil {
+		return realtime.PaginatedIPStats{Data: []realtime.IPStats{}}, err
+	}
+	if includeRT {
+		merged := s.realtime.MergeIPsPage(instanceID, dbRes, opts)
+		merged.Data = s.repo.PopulateGeoIPs(ctx, merged.Data)
+		return merged, nil
+	}
+	return dbRes, nil
+}
+
+// GetProxyStats 查询代理统计并按首跳合并实时增量。
+func (s *Service) GetProxyStats(ctx context.Context, instanceID string, tr query.TimeRange) ([]realtime.ProxyStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
+	base, err := s.repo.GetProxyStats(ctx, instanceID, tr.Start, tr.End)
+	if err != nil {
+		return nil, err
+	}
+	if includeRT {
+		return mergeProxyStatsFirstHop(s.realtime.MergeProxies(instanceID, base)), nil
+	}
+	return base, nil
+}
+
+// GetProxyDomains 查询某代理链下域名排行并合并实时增量。
+func (s *Service) GetProxyDomains(ctx context.Context, instanceID, chain string, tr query.TimeRange, limit int) ([]realtime.DomainStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
+	base, err := s.repo.GetProxyDomains(ctx, instanceID, chain, limit, tr.Start, tr.End)
+	if err != nil {
+		return nil, err
+	}
+	if includeRT {
+		return s.realtime.MergeProxyDomains(instanceID, chain, base, limit), nil
+	}
+	return base, nil
+}
+
+// GetProxyIPs 查询某代理链下 IP 排行并合并实时增量。
+func (s *Service) GetProxyIPs(ctx context.Context, instanceID, chain string, tr query.TimeRange, limit int) ([]realtime.IPStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
+	base, err := s.repo.GetProxyIPs(ctx, instanceID, chain, limit, tr.Start, tr.End)
+	if err != nil {
+		return nil, err
+	}
+	if includeRT {
+		return s.repo.PopulateGeoIPs(ctx, s.realtime.MergeProxyIPs(instanceID, chain, base, limit)), nil
+	}
+	return base, nil
+}
+
+// GetRuleStats 查询规则统计并合并实时增量。
+func (s *Service) GetRuleStats(ctx context.Context, instanceID string, tr query.TimeRange) ([]realtime.RuleStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
+	base, err := s.repo.GetRuleStats(ctx, instanceID, tr.Start, tr.End)
+	if err != nil {
+		return nil, err
+	}
+	if includeRT {
+		return s.realtime.MergeRules(instanceID, base), nil
+	}
+	return base, nil
+}
+
+// GetRuleDomains 查询某规则下域名排行并合并实时增量。
+func (s *Service) GetRuleDomains(ctx context.Context, instanceID, rule string, tr query.TimeRange, limit int) ([]realtime.DomainStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
+	base, err := s.repo.GetRuleDomains(ctx, instanceID, rule, limit, tr.Start, tr.End)
+	if err != nil {
+		return nil, err
+	}
+	if includeRT {
+		return s.realtime.MergeRuleDomains(instanceID, rule, base, limit), nil
+	}
+	return base, nil
+}
+
+// GetRuleIPs 查询某规则下 IP 排行并合并实时增量。
+func (s *Service) GetRuleIPs(ctx context.Context, instanceID, rule string, tr query.TimeRange, limit int) ([]realtime.IPStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
+	base, err := s.repo.GetRuleIPs(ctx, instanceID, rule, limit, tr.Start, tr.End)
+	if err != nil {
+		return nil, err
+	}
+	if includeRT {
+		return s.repo.PopulateGeoIPs(ctx, s.realtime.MergeRuleIPs(instanceID, rule, base, limit)), nil
+	}
+	return base, nil
+}
+
+// GetRuleChainFlow 查询单规则链流向图并按需合并实时增量。
+func (s *Service) GetRuleChainFlow(ctx context.Context, instanceID, rule string, tr query.TimeRange) (realtime.RuleChainFlow, error) {
+	var rtRows []realtime.RuleChainRow
+	if s.repo.Router().ShouldIncludeRealtime(tr) {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+		rtRows = s.realtime.RuleChainDeltas(instanceID)
+	}
+	return s.repo.GetRuleChainFlow(ctx, instanceID, rule, tr.Start, tr.End, rtRows)
+}
+
+// GetAllRuleChainFlows 查询全量规则链流向 DAG 并按需合并实时增量。
+func (s *Service) GetAllRuleChainFlows(ctx context.Context, instanceID string, tr query.TimeRange) (realtime.RuleChainFlowAll, error) {
+	var rtRows []realtime.RuleChainRow
+	if s.repo.Router().ShouldIncludeRealtime(tr) {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+		rtRows = s.realtime.RuleChainDeltas(instanceID)
+	}
+	return s.repo.GetAllRuleChainFlows(ctx, instanceID, tr.Start, tr.End, rtRows)
+}
+
+// GetCountryStats 查询国家/地区流量统计并合并实时增量。
+func (s *Service) GetCountryStats(ctx context.Context, instanceID string, tr query.TimeRange, limit int) ([]realtime.CountryStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
+	base, err := s.repo.GetCountryStats(ctx, instanceID, limit, tr.Start, tr.End)
+	if err != nil {
+		return nil, err
+	}
+	if includeRT {
+		return s.realtime.MergeCountries(instanceID, base, limit), nil
+	}
+	return base, nil
+}
+
+// GetDeviceStats 查询设备流量统计并合并实时增量。
+func (s *Service) GetDeviceStats(ctx context.Context, instanceID string, tr query.TimeRange, limit int) ([]realtime.DeviceStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
+	base, err := s.repo.GetDevices(ctx, instanceID, limit, tr.Start, tr.End)
+	if err != nil {
+		return nil, err
+	}
+	if includeRT {
+		return s.realtime.MergeDevices(instanceID, base, limit), nil
+	}
+	return base, nil
+}
+
+// GetDeviceDomains 查询指定设备的域名排行并合并实时增量。
+func (s *Service) GetDeviceDomains(ctx context.Context, instanceID, sourceIP string, tr query.TimeRange, limit int) ([]realtime.DomainStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
+	base, err := s.repo.GetDeviceDomains(ctx, instanceID, sourceIP, limit, tr.Start, tr.End)
+	if err != nil {
+		return nil, err
+	}
+	if includeRT {
+		return s.realtime.MergeDeviceDomains(instanceID, sourceIP, base, limit), nil
+	}
+	return base, nil
+}
+
+// GetDeviceIPs 查询指定设备的 IP 排行并合并实时增量。
+func (s *Service) GetDeviceIPs(ctx context.Context, instanceID, sourceIP string, tr query.TimeRange, limit int) ([]realtime.IPStats, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
+	base, err := s.repo.GetDeviceIPs(ctx, instanceID, sourceIP, limit, tr.Start, tr.End)
+	if err != nil {
+		return nil, err
+	}
+	if includeRT {
+		return s.repo.PopulateGeoIPs(ctx, s.realtime.MergeDeviceIPs(instanceID, sourceIP, base, limit)), nil
+	}
+	return base, nil
+}
+
+// GetHourlyStats 查询小时统计（与 neko-master stats.service.ts:1428 一致，直接读库）。
+func (s *Service) GetHourlyStats(ctx context.Context, instanceID string, tr query.TimeRange, hours int) ([]realtime.HourlyStats, error) {
+	return s.repo.GetHourlyStats(ctx, instanceID, hours, tr.Start, tr.End)
+}
+
+// RevokeUser 断开指定用户的全部活跃流量 WebSocket 连接并作废其所有未消费票据（B3）。
+func (s *Service) RevokeUser(userID string) int {
+	if s == nil || s.ws == nil {
+		return 0
+	}
+	return s.ws.RevokeUser(userID)
+}
+
+// RevokeUserIfTokenKeyChanged 仅断开并作废与当前用户 tokenKey 不匹配的旧会话 WS 与票据（B3）。
+func (s *Service) RevokeUserIfTokenKeyChanged(userID, currentTokenKey string) int {
+	if s == nil || s.ws == nil {
+		return 0
+	}
+	return s.ws.RevokeUserIfTokenKeyChanged(userID, currentTokenKey)
+}
+
+// GetTrafficTrend 查询原始粒度流量趋势并合并实时增量。
+func (s *Service) GetTrafficTrend(ctx context.Context, instanceID string, tr query.TimeRange, minutes int) ([]realtime.TrafficTrendPoint, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
+	base, err := s.repo.GetTrafficTrend(ctx, instanceID, minutes, tr.Start, tr.End)
+	if err != nil {
+		return nil, err
+	}
+	if includeRT {
+		return s.realtime.MergeTrend(instanceID, base, minutes, 1, s.clock().UTC().UnixMilli(), 0), nil
+	}
+	return base, nil
+}
+
+// GetTrafficTrendAggregated 查询分桶聚合流量趋势；当实际分桶与请求分桶不同（如超过分钟保留期自动升档至 60m）
+// 时在每个点上标注 bucketMinutes（对照 stats.service.test.ts）。
+func (s *Service) GetTrafficTrendAggregated(
+	ctx context.Context,
+	instanceID string,
+	tr query.TimeRange,
+	minutes int,
+	bucketMinutes int,
+	tzOffsetMinutes int,
+) ([]realtime.TrafficTrendPoint, error) {
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	if includeRT {
+		unlock := s.LockInstanceRead(instanceID)
+		defer unlock()
+	}
+	base, effectiveBucket, err := s.repo.GetTrafficTrendAggregated(ctx, instanceID, minutes, bucketMinutes, tr.Start, tr.End, tzOffsetMinutes)
+	if err != nil {
+		return nil, err
+	}
+	points := base
+	if includeRT {
+		points = s.realtime.MergeTrend(instanceID, base, minutes, effectiveBucket, s.clock().UTC().UnixMilli(), tzOffsetMinutes)
+	}
+	if effectiveBucket != bucketMinutes {
+		out := make([]realtime.TrafficTrendPoint, len(points))
+		for i, pt := range points {
+			pt.BucketMinutes = effectiveBucket
+			out[i] = pt
+		}
+		return out, nil
+	}
+	return points, nil
+}
+
+func mergeProxyStatsFirstHop(rows []realtime.ProxyStats) []realtime.ProxyStats {
+	merged := make(map[string]realtime.ProxyStats, len(rows))
+	for _, r := range rows {
+		hop := strings.TrimSpace(strings.Split(r.Chain, ">")[0])
+		if hop == "" {
+			hop = "DIRECT"
+		}
+		cur, exists := merged[hop]
+		if exists {
+			cur.TotalUpload += r.TotalUpload
+			cur.TotalDownload += r.TotalDownload
+			cur.TotalConnections += r.TotalConnections
+			if r.LastSeen > cur.LastSeen {
+				cur.LastSeen = r.LastSeen
+			}
+			merged[hop] = cur
+		} else {
+			r.Chain = hop
+			merged[hop] = r
+		}
+	}
+	out := make([]realtime.ProxyStats, 0, len(merged))
+	for _, p := range merged {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ti := out[i].TotalUpload + out[i].TotalDownload
+		tj := out[j].TotalUpload + out[j].TotalDownload
+		if ti != tj {
+			return ti > tj
+		}
+		return out[i].Chain < out[j].Chain
+	})
+	return out
+}

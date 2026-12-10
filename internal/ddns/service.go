@@ -1444,8 +1444,12 @@ func (s *Service) validateProviderCredentialRef(ctx context.Context, pType, cred
 	if s.secrets == nil {
 		return errors.New("secret store unavailable")
 	}
-	if _, err := s.secrets.Get(ctx, credID); err != nil {
+	meta, err := s.secrets.Get(ctx, credID)
+	if err != nil || meta == nil {
 		return fmt.Errorf("%w: referenced secret %q not found", ErrInvalidInput, credID)
+	}
+	if !secret.IsKindAllowedForModule(ModuleName, meta.Kind) {
+		return fmt.Errorf("%w: %w", ErrInvalidInput, secret.ScopeMismatchError(ModuleName, credID, meta.Kind))
 	}
 	return nil
 }

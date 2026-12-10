@@ -1,0 +1,552 @@
+package mihomo
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+// SecretStore 定义 mihomo 模块依赖的最小密钥库接口，遵循模块边界（不直接读写 secrets 表）。
+type SecretStore interface {
+	Get(ctx context.Context, id string) (*secret.Metadata, error)
+	Resolve(ctx context.Context, id string) (string, error)
+}
+
+// InstanceHooks 允许下游模块（如 traffic）监听 mihomo 实例的增删改生命周期事件。
+type InstanceHooks struct {
+	// OnInstanceChanged 在实例创建或更新后调用。
+	OnInstanceChanged func(dto InstanceDTO)
+	// OnBeforeDelete 在删除实例记录前调用：应先停止采集并等待最后一次刷盘完成，
+	// 若 deleteTraffic 为 true 则在同一事务内清理该实例的流量数据。
+	OnBeforeDelete func(ctx context.Context, instanceID string, deleteTraffic bool) error
+}
+
+// ServiceConfig 配置 mihomo 实例管理与共享连接服务。
+type ServiceConfig struct {
+	App        core.App
+	NetMgr     *netx.Manager
+	Secrets    SecretStore
+	Audit      audit.Recorder
+	Logger     *slog.Logger
+	HubOptions *HubOptions
+}
+
+// Service 管理 mihomo_instances CRUD、只读连通测试与共享 /connections 订阅 Hub。
+type Service struct {
+	app     core.App
+	secrets SecretStore
+	audit   audit.Recorder
+	logger  *slog.Logger
+	client  *ReadOnlyClient
+	hub     *Hub
+
+	hooksMu sync.RWMutex
+	hooks   []InstanceHooks
+}
+
+// NewService 创建 mihomo 服务实例。
+func NewService(cfg ServiceConfig) (*Service, error) {
+	if cfg.App == nil {
+		return nil, errors.New("mihomo service requires app")
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	client := NewReadOnlyClient(cfg.NetMgr)
+	svc := &Service{
+		app:     cfg.App,
+		secrets: cfg.Secrets,
+		audit:   cfg.Audit,
+		logger:  logger,
+		client:  client,
+	}
+
+	hubOpts := HubOptions{
+		Client:   client,
+		Resolver: svc,
+		Logger:   logger,
+	}
+	if cfg.HubOptions != nil {
+		hubOpts = *cfg.HubOptions
+		if hubOpts.Client == nil {
+			hubOpts.Client = client
+		}
+		if hubOpts.Resolver == nil {
+			hubOpts.Resolver = svc
+		}
+		if hubOpts.Logger == nil {
+			hubOpts.Logger = logger
+		}
+	}
+	svc.hub = NewHub(hubOpts)
+	return svc, nil
+}
+
+// Client 返回底层只读 controller 客户端。
+func (s *Service) Client() *ReadOnlyClient {
+	return s.client
+}
+
+// Hub 返回共享 /connections 订阅 Hub。
+func (s *Service) Hub() *Hub {
+	return s.hub
+}
+
+// Subscribe 订阅指定 mihomo 实例的 /connections 快照流（实现 traffic 模块的订阅接口）。
+func (s *Service) Subscribe(instanceID string) (*Subscription, error) {
+	return s.hub.Subscribe(instanceID)
+}
+
+// HubStatus 返回指定实例当前的 Hub 状态与丢弃统计。
+func (s *Service) HubStatus(instanceID string) HubInstanceStatus {
+	return s.hub.Status(instanceID)
+}
+
+// RegisterHooks 注册实例生命周期回调（供 traffic 等模块同步启停采集或删除数据）。
+func (s *Service) RegisterHooks(h InstanceHooks) {
+	s.hooksMu.Lock()
+	s.hooks = append(s.hooks, h)
+	s.hooksMu.Unlock()
+}
+
+// Stop 关闭 Hub 与全部底层 WS 连接。
+func (s *Service) Stop() {
+	if s.hub != nil {
+		s.hub.Close()
+	}
+}
+
+// NotifySecretChanged 在密钥元数据（如 kind）或密文变更时通知引用该密钥的 mihomo 实例立即重连（R2）。
+func (s *Service) NotifySecretChanged(secretID string) {
+	secretID = strings.TrimSpace(secretID)
+	if secretID == "" || s.app == nil || s.hub == nil {
+		return
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	if err != nil {
+		return
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).Where(dbx.HashExp{"secret": secretID}).All(&recs); err != nil {
+		return
+	}
+	for _, r := range recs {
+		s.hub.NotifyInstanceChanged(r.Id)
+	}
+}
+
+// ResolveConnectionConfig 实现 ConfigResolver：按需从 PocketBase 读取配置并从密钥库解析 secret。
+func (s *Service) ResolveConnectionConfig(ctx context.Context, instanceID string) (*ConnectionConfig, error) {
+	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, instanceID)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	cfg := &ConnectionConfig{
+		InstanceID:    rec.Id,
+		ControllerURL: rec.GetString("controller_url"),
+		Enabled:       rec.GetBool("enabled"),
+	}
+	if !cfg.Enabled {
+		return cfg, nil
+	}
+	if secID := strings.TrimSpace(rec.GetString("secret")); secID != "" {
+		if s.secrets == nil {
+			return nil, errors.New("secret store unavailable")
+		}
+		plain, err := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), secID)
+		if err != nil {
+			return nil, fmt.Errorf("resolve mihomo secret: %w", err)
+		}
+		cfg.Secret = plain
+	}
+	return cfg, nil
+}
+
+// ListInstances 按 created ASC, id ASC 的确定顺序返回全部 mihomo 实例。
+func (s *Service) ListInstances(ctx context.Context) ([]InstanceDTO, error) {
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).OrderBy("created ASC", "id ASC").All(&recs); err != nil {
+		return nil, err
+	}
+	out := make([]InstanceDTO, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, s.recordToDTO(ctx, r))
+	}
+	return out, nil
+}
+
+// GetInstance 按 ID 获取单个 mihomo 实例元数据。
+func (s *Service) GetInstance(ctx context.Context, id string) (*InstanceDTO, error) {
+	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	dto := s.recordToDTO(ctx, rec)
+	return &dto, nil
+}
+
+// ResolveInstance 解析实例标识（遵循 qa.md Q3）：
+//   - 当 idOrName 非空时：先按 ID 匹配，再按唯一 name 匹配；
+//   - 当 idOrName 为空时：按 created ASC, id ASC 取第一个 enabled=true && collect_traffic=true 的实例，
+//     若无则兜底取第一个实例；全空返回 ErrNotFound。
+func (s *Service) ResolveInstance(ctx context.Context, idOrName string) (*InstanceDTO, error) {
+	key := strings.TrimSpace(idOrName)
+	if key != "" {
+		if rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, key); err == nil {
+			dto := s.recordToDTO(ctx, rec)
+			return &dto, nil
+		}
+		col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+		if err != nil {
+			return nil, err
+		}
+		var byName []*core.Record
+		if err := s.app.RecordQuery(col).Where(dbx.HashExp{"name": key}).Limit(1).All(&byName); err != nil {
+			return nil, err
+		}
+		if len(byName) > 0 {
+			dto := s.recordToDTO(ctx, byName[0])
+			return &dto, nil
+		}
+		return nil, ErrNotFound
+	}
+
+	all, err := s.ListInstances(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(all) == 0 {
+		return nil, ErrNotFound
+	}
+	for i := range all {
+		if all[i].Enabled && all[i].CollectTraffic {
+			cp := all[i]
+			return &cp, nil
+		}
+	}
+	cp := all[0]
+	return &cp, nil
+}
+
+// CreateInstance 新建 mihomo 实例记录并通知下游订阅者。
+func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in InstanceInput) (*InstanceDTO, error) {
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		return nil, fmt.Errorf("%w: instance name is required", ErrInvalidInput)
+	}
+	ctrlURL, err := ValidateControllerURL(in.ControllerURL)
+	if err != nil {
+		return nil, err
+	}
+	secretID := strings.TrimSpace(in.Secret.Value)
+	if err := s.validateSecretRef(ctx, secretID); err != nil {
+		return nil, err
+	}
+
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	if err != nil {
+		return nil, err
+	}
+	if exists, err := s.nameExists(col, name, ""); err != nil {
+		return nil, err
+	} else if exists {
+		return nil, fmt.Errorf("%w: mihomo instance name %q already exists", ErrConflict, name)
+	}
+
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	collectTraffic := true
+	if in.CollectTraffic != nil {
+		collectTraffic = *in.CollectTraffic
+	}
+
+	rec := core.NewRecord(col)
+	rec.Set("name", name)
+	rec.Set("controller_url", ctrlURL)
+	rec.Set("secret", secretID)
+	rec.Set("config_path", strings.TrimSpace(in.ConfigPath.Value))
+	rec.Set("enabled", enabled)
+	rec.Set("collect_traffic", collectTraffic)
+
+	if err := s.app.Save(rec); err != nil {
+		return nil, fmt.Errorf("create mihomo instance: %w", err)
+	}
+
+	dto := s.recordToDTO(ctx, rec)
+	s.recordAudit(ctx, audit.Event{
+		Actor:  actor,
+		Action: "mihomo.instance.create",
+		Target: rec.Id,
+		Result: audit.ResultOK,
+		Detail: map[string]any{
+			"name":            dto.Name,
+			"controller_url":  dto.ControllerURL,
+			"enabled":         dto.Enabled,
+			"collect_traffic": dto.CollectTraffic,
+			"has_secret":      dto.Secret != "",
+		},
+		IP: ip,
+	})
+	s.notifyChanged(dto)
+	return &dto, nil
+}
+
+// UpdateInstance 更新 mihomo 实例配置，并触发 Hub 自动重连及下游钩子同步。
+func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in InstanceInput) (*InstanceDTO, error) {
+	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		name = rec.GetString("name")
+	}
+	ctrlURL := rec.GetString("controller_url")
+	if strings.TrimSpace(in.ControllerURL) != "" {
+		ctrlURL, err = ValidateControllerURL(in.ControllerURL)
+		if err != nil {
+			return nil, err
+		}
+	}
+	// M6：未传 secret 字段时保留原值；显式传 "" 或 null 时清空，传非空 ID 时校验并更新。
+	secretID := rec.GetString("secret")
+	if in.Secret.Set {
+		secretID = strings.TrimSpace(in.Secret.Value)
+		if err := s.validateSecretRef(ctx, secretID); err != nil {
+			return nil, err
+		}
+	}
+	configPath := rec.GetString("config_path")
+	if in.ConfigPath.Set {
+		configPath = strings.TrimSpace(in.ConfigPath.Value)
+	}
+
+	col := rec.Collection()
+	if exists, err := s.nameExists(col, name, rec.Id); err != nil {
+		return nil, err
+	} else if exists {
+		return nil, fmt.Errorf("%w: mihomo instance name %q already exists", ErrConflict, name)
+	}
+
+	rec.Set("name", name)
+	rec.Set("controller_url", ctrlURL)
+	rec.Set("secret", secretID)
+	rec.Set("config_path", configPath)
+	if in.Enabled != nil {
+		rec.Set("enabled", *in.Enabled)
+	}
+	if in.CollectTraffic != nil {
+		rec.Set("collect_traffic", *in.CollectTraffic)
+	}
+
+	if err := s.app.Save(rec); err != nil {
+		return nil, fmt.Errorf("update mihomo instance: %w", err)
+	}
+
+	dto := s.recordToDTO(ctx, rec)
+	s.hub.NotifyInstanceChanged(rec.Id)
+	s.notifyChanged(dto)
+	s.recordAudit(ctx, audit.Event{
+		Actor:  actor,
+		Action: "mihomo.instance.update",
+		Target: rec.Id,
+		Result: audit.ResultOK,
+		Detail: map[string]any{
+			"name":            dto.Name,
+			"controller_url":  dto.ControllerURL,
+			"enabled":         dto.Enabled,
+			"collect_traffic": dto.CollectTraffic,
+			"has_secret":      dto.Secret != "",
+		},
+		IP: ip,
+	})
+	return &dto, nil
+}
+
+// DeleteInstance 删除 mihomo 实例：先停止采集与订阅并等待最后一次刷盘，再按 deleteTraffic 在单事务内清理流量数据。
+func (s *Service) DeleteInstance(ctx context.Context, actor, ip, id string, deleteTraffic bool) error {
+	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	if err != nil {
+		return ErrNotFound
+	}
+	name := rec.GetString("name")
+
+	// 1. 先通知下游模块停止采集、等待最后一次刷盘完成，并按需在单事务内清理流量数据。
+	s.hooksMu.RLock()
+	hooks := append([]InstanceHooks(nil), s.hooks...)
+	s.hooksMu.RUnlock()
+	for _, h := range hooks {
+		if h.OnBeforeDelete != nil {
+			if err := h.OnBeforeDelete(ctx, id, deleteTraffic); err != nil {
+				return fmt.Errorf("stop collector / cleanup traffic for instance %s: %w", id, err)
+			}
+		}
+	}
+
+	// 2. 强制断开该实例在 Hub 中的连接并清理指标。
+	s.hub.DisconnectInstance(id)
+
+	// 3. 删除实例记录并写入审计日志。
+	if err := s.app.Delete(rec); err != nil {
+		return fmt.Errorf("delete mihomo instance: %w", err)
+	}
+	s.recordAudit(ctx, audit.Event{
+		Actor:  actor,
+		Action: "mihomo.instance.delete",
+		Target: id,
+		Result: audit.ResultOK,
+		Detail: map[string]any{
+			"name":           name,
+			"delete_traffic": deleteTraffic,
+		},
+		IP: ip,
+	})
+	return nil
+}
+
+// TestInstance 只读调用 GET /version 校验实例地址和 secret 是否可用。
+func (s *Service) TestInstance(ctx context.Context, actor, ip, id string) (*TestResult, error) {
+	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+
+	secretPlain := ""
+	if secID := strings.TrimSpace(rec.GetString("secret")); secID != "" {
+		if s.secrets == nil {
+			return nil, errors.New("secret store unavailable")
+		}
+		val, err := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), secID)
+		if err != nil {
+			errMsg := "failed to resolve secret credential"
+			if errors.Is(err, secret.ErrScopeMismatch) {
+				errMsg = err.Error()
+			}
+			return &TestResult{
+				OK:    false,
+				Error: errMsg,
+			}, nil
+		}
+		secretPlain = val
+	}
+
+	start := time.Now()
+	ver, err := s.client.TestVersion(ctx, rec.GetString("controller_url"), secretPlain)
+	latency := time.Since(start).Milliseconds()
+
+	res := &TestResult{
+		OK:        err == nil,
+		LatencyMS: latency,
+		Version:   ver,
+	}
+	auditResult := audit.ResultOK
+	if err != nil {
+		res.Error = err.Error()
+		auditResult = audit.ResultError
+	}
+
+	s.recordAudit(ctx, audit.Event{
+		Actor:  actor,
+		Action: "mihomo.instance.test",
+		Target: id,
+		Result: auditResult,
+		Detail: map[string]any{
+			"name":       rec.GetString("name"),
+			"latency_ms": latency,
+			"ok":         res.OK,
+		},
+		IP: ip,
+	})
+	return res, nil
+}
+
+func (s *Service) validateSecretRef(ctx context.Context, secretID string) error {
+	if secretID == "" {
+		return nil
+	}
+	if s.secrets == nil {
+		return errors.New("secret store unavailable")
+	}
+	meta, err := s.secrets.Get(ctx, secretID)
+	if err != nil || meta == nil {
+		return fmt.Errorf("%w: referenced secret %q not found", ErrInvalidInput, secretID)
+	}
+	if !secret.IsKindAllowedForModule(ModuleName, meta.Kind) {
+		return fmt.Errorf("%w: %w", ErrInvalidInput, secret.ScopeMismatchError(ModuleName, secretID, meta.Kind))
+	}
+	return nil
+}
+
+func (s *Service) nameExists(col *core.Collection, name, excludeID string) (bool, error) {
+	var existing []*core.Record
+	q := s.app.RecordQuery(col).Where(dbx.HashExp{"name": name})
+	if excludeID != "" {
+		q = q.AndWhere(dbx.Not(dbx.HashExp{"id": excludeID}))
+	}
+	if err := q.Limit(1).All(&existing); err != nil {
+		return false, err
+	}
+	return len(existing) > 0, nil
+}
+
+func (s *Service) recordToDTO(ctx context.Context, r *core.Record) InstanceDTO {
+	secID := r.GetString("secret")
+	secName := ""
+	if secID != "" && s.secrets != nil {
+		if meta, err := s.secrets.Get(ctx, secID); err == nil && meta != nil {
+			secName = meta.Name
+		}
+	}
+	return InstanceDTO{
+		ID:             r.Id,
+		Name:           r.GetString("name"),
+		ControllerURL:  r.GetString("controller_url"),
+		Secret:         secID,
+		SecretName:     secName,
+		ConfigPath:     r.GetString("config_path"),
+		Enabled:        r.GetBool("enabled"),
+		CollectTraffic: r.GetBool("collect_traffic"),
+		Created:        r.GetString("created"),
+		Updated:        r.GetString("updated"),
+	}
+}
+
+func (s *Service) notifyChanged(dto InstanceDTO) {
+	s.hooksMu.RLock()
+	hooks := append([]InstanceHooks(nil), s.hooks...)
+	s.hooksMu.RUnlock()
+	for _, h := range hooks {
+		if h.OnInstanceChanged != nil {
+			h.OnInstanceChanged(dto)
+		}
+	}
+}
+
+func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
+	if s.audit == nil {
+		return
+	}
+	if err := s.audit.Record(ctx, ev); err != nil {
+		s.logger.Warn("failed to record mihomo audit event", "action", ev.Action, "error", err)
+	}
+}

@@ -1,0 +1,252 @@
+// Package mihomo 提供受管 mihomo 实例元数据管理、只读 controller HTTP/WebSocket 客户端
+// 以及按实例复用的 /connections 快照订阅 Hub（供流量采集和后续代理控制台共享）。
+//
+// Connection snapshot data structures and counter normalization are ported from
+// foru17/neko-master@a45e01de4f78 (MIT License).
+package mihomo
+
+import (
+	"encoding/json"
+	"errors"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	// ModuleName 为 mihomo 模块名称（用于审计与密钥库调用方标记）。
+	ModuleName = "mihomo"
+)
+
+var (
+	// ErrNotFound 表示目标 mihomo 实例不存在。
+	ErrNotFound = errors.New("mihomo instance not found")
+	// ErrInvalidInput 表示请求参数不合法。
+	ErrInvalidInput = errors.New("invalid mihomo instance input")
+	// ErrConflict 表示实例名称冲突。
+	ErrConflict = errors.New("mihomo instance conflict")
+	// ErrWriteMethodForbidden 表示尝试向 mihomo controller 发送非只读 HTTP 方法（M2a 严格禁止写操作）。
+	ErrWriteMethodForbidden = errors.New("mihomo controller write operations are forbidden (only GET is allowed)")
+)
+
+// InstanceDTO 表示对外返回的 mihomo 实例元数据（绝不含凭据明文）。
+type InstanceDTO struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	ControllerURL  string `json:"controller_url"`
+	Secret         string `json:"secret"`
+	SecretName     string `json:"secret_name,omitempty"`
+	ConfigPath     string `json:"config_path"`
+	Enabled        bool   `json:"enabled"`
+	CollectTraffic bool   `json:"collect_traffic"`
+	Created        string `json:"created"`
+	Updated        string `json:"updated"`
+}
+
+// OptionalString 区分 JSON 字段「未传（保留原值）」「显式传 null 或空串（清空）」与「显式传非空串（更新）」（M6）。
+type OptionalString struct {
+	Set   bool
+	Value string
+}
+
+// StringOpt 构造显式赋值的 OptionalString（便于 Go 测试与调用方使用）。
+func StringOpt(v string) OptionalString {
+	return OptionalString{Set: true, Value: v}
+}
+
+// UnmarshalJSON 在字段出现在 JSON 对象中时将 Set 置为 true；null 与 "" 均解码为空字符串。
+func (o *OptionalString) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		o.Value = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	o.Value = s
+	return nil
+}
+
+// MarshalJSON 序列化为 JSON 字符串。
+func (o OptionalString) MarshalJSON() ([]byte, error) {
+	return json.Marshal(o.Value)
+}
+
+// InstanceInput 定义创建或更新 mihomo 实例的请求体。
+// 更新时，未传入 secret 或 config_path 将保留原值；显式传入 "" 或 null 才会清空（M6）。
+type InstanceInput struct {
+	Name           string         `json:"name"`
+	ControllerURL  string         `json:"controller_url"`
+	Secret         OptionalString `json:"secret"`
+	ConfigPath     OptionalString `json:"config_path"`
+	Enabled        *bool          `json:"enabled,omitempty"`
+	CollectTraffic *bool          `json:"collect_traffic,omitempty"`
+}
+
+// VersionInfo 表示 mihomo controller GET /version 返回信息。
+type VersionInfo struct {
+	Version string `json:"version"`
+	Meta    bool   `json:"meta,omitempty"`
+	Premium bool   `json:"premium,omitempty"`
+}
+
+// TestResult 表示实例连通性测试结果。
+type TestResult struct {
+	OK        bool         `json:"ok"`
+	LatencyMS int64        `json:"latency_ms"`
+	Version   *VersionInfo `json:"version,omitempty"`
+	Error     string       `json:"error,omitempty"`
+}
+
+// ConnectionMetadata 描述 mihomo /connections 推送的单条连接元数据。
+type ConnectionMetadata struct {
+	Network           string `json:"network"`
+	Type              string `json:"type"`
+	SourceIP          string `json:"sourceIP"`
+	DestinationIP     string `json:"destinationIP"`
+	SourcePort        string `json:"sourcePort"`
+	DestinationPort   string `json:"destinationPort"`
+	InboundIP         string `json:"inboundIP"`
+	InboundPort       string `json:"inboundPort"`
+	InboundName       string `json:"inboundName"`
+	InboundUser       string `json:"inboundUser"`
+	Host              string `json:"host"`
+	DNSMode           string `json:"dnsMode"`
+	UID               int    `json:"uid"`
+	Process           string `json:"process"`
+	ProcessPath       string `json:"processPath"`
+	SpecialProxy      string `json:"specialProxy"`
+	SpecialRules      string `json:"specialRules"`
+	RemoteDestination string `json:"remoteDestination"`
+	DSCP              int    `json:"dscp"`
+	SniffHost         string `json:"sniffHost"`
+}
+
+// Connection 表示归一化后的单条活动连接快照。
+type Connection struct {
+	ID          string             `json:"id"`
+	Metadata    ConnectionMetadata `json:"metadata"`
+	Upload      int64              `json:"upload"`
+	Download    int64              `json:"download"`
+	Start       string             `json:"start"`
+	Chains      []string           `json:"chains"`
+	Rule        string             `json:"rule"`
+	RulePayload string             `json:"rulePayload"`
+}
+
+// ConnectionsData 表示一次 mihomo /connections WebSocket 帧的完整内容。
+type ConnectionsData struct {
+	DownloadTotal int64        `json:"downloadTotal"`
+	UploadTotal   int64        `json:"uploadTotal"`
+	Connections   []Connection `json:"connections"`
+	Memory        int64        `json:"memory,omitempty"`
+}
+
+// UnmarshalJSON 兼容 Clash/mihomo 数值计数器与 Stash 风格 {current, max, total, last} 对象计数器，
+// 同时兼容数字型与字符串型 connection id（行为与 neko-master normalizeConnections 保持一致）。
+func (c *Connection) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		ID          json.RawMessage    `json:"id"`
+		Metadata    ConnectionMetadata `json:"metadata"`
+		Upload      json.RawMessage    `json:"upload"`
+		Download    json.RawMessage    `json:"download"`
+		Start       json.RawMessage    `json:"start"`
+		Chains      []string           `json:"chains"`
+		Rule        string             `json:"rule"`
+		RulePayload string             `json:"rulePayload"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+
+	c.ID = parseFlexibleID(raw.ID)
+	c.Metadata = raw.Metadata
+	c.Upload = parseFlexibleCounter(raw.Upload)
+	c.Download = parseFlexibleCounter(raw.Download)
+	c.Start = parseFlexibleStart(raw.Start)
+	c.Chains = raw.Chains
+	c.Rule = raw.Rule
+	c.RulePayload = raw.RulePayload
+	return nil
+}
+
+func parseFlexibleID(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return ""
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err == nil {
+		return str
+	}
+	var num json.Number
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	if err := dec.Decode(&num); err == nil {
+		return num.String()
+	}
+	return ""
+}
+
+func parseFlexibleStart(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return ""
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err == nil {
+		return str
+	}
+	var num float64
+	if err := json.Unmarshal(raw, &num); err == nil && !math.IsNaN(num) && !math.IsInf(num, 0) && num > 0 {
+		return strconv.FormatInt(int64(math.Round(num)), 10)
+	}
+	return ""
+}
+
+func parseFlexibleCounter(raw json.RawMessage) int64 {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return 0
+	}
+	var num float64
+	if err := json.Unmarshal(raw, &num); err == nil {
+		if math.IsNaN(num) || math.IsInf(num, 0) || num < 0 {
+			return 0
+		}
+		return int64(num)
+	}
+	var obj struct {
+		Total float64 `json:"total"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		if math.IsNaN(obj.Total) || math.IsInf(obj.Total, 0) || obj.Total < 0 {
+			return 0
+		}
+		return int64(obj.Total)
+	}
+	return 0
+}
+
+// Snapshot 封装从 mihomo /connections 收到的一次归一化连接快照及其接收时间。
+type Snapshot struct {
+	InstanceID string
+	ReceivedAt time.Time
+	Data       *ConnectionsData
+}
+
+// HubInstanceStatus 描述 Hub 中某个 mihomo 实例的实时连接与订阅指标。
+type HubInstanceStatus struct {
+	InstanceID       string    `json:"instance_id"`
+	Connected        bool      `json:"connected"`
+	SubscriberCount  int       `json:"subscriber_count"`
+	ReconnectCount   int64     `json:"reconnect_count"`
+	DroppedSnapshots int64     `json:"dropped_snapshots"`
+	LastMessageAt    time.Time `json:"last_message_at,omitempty"`
+	LastError        string    `json:"last_error,omitempty"`
+	LastErrorCode    string    `json:"last_error_code,omitempty"`
+}

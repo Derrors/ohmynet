@@ -25,9 +25,13 @@ import (
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
+	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
-	_ "github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/traffic"
+	"github.com/Derrors/ohmynet/internal/traffic/importer"
+	"github.com/Derrors/ohmynet/internal/traffic/storage"
+	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	pbcmd "ganigeorgiev.com/pocketbase/pocketbase/cmd"
@@ -57,10 +61,32 @@ type Services struct {
 	Netx       *netx.Manager
 	Netdiag    *netdiag.Service
 	DDNS       *ddns.Service
+	Mihomo     *mihomo.Service
+	Traffic    *traffic.Service
+}
+
+// Stop 按依赖逆序优雅停止全部业务子服务（先停流量采集并刷盘，再停 mihomo Hub、DDNS 与诊断）。
+func (s *Services) Stop() {
+	if s == nil {
+		return
+	}
+	if s.Traffic != nil {
+		s.Traffic.Stop()
+	}
+	if s.Mihomo != nil {
+		s.Mihomo.Stop()
+	}
+	if s.DDNS != nil {
+		s.DDNS.Stop()
+	}
+	if s.Netdiag != nil {
+		s.Netdiag.Stop()
+	}
 }
 
 // ServiceOptions 控制业务模块初始化选项（如测试/演示开关）。
 type ServiceOptions struct {
+	DataRootDir   string
 	EnableFakeDNS bool
 	SysNet        netx.SysNet
 	NetTracer     *netx.Tracer
@@ -152,6 +178,7 @@ func NewRuntime(args []string, webFS fs.FS) *Runtime {
 
 	rootCmd.AddCommand(pbcmd.NewSuperuserCommand(app))
 	rootCmd.AddCommand(rt.newServeCommand())
+	rootCmd.AddCommand(rt.newTrafficCommand())
 
 	return rt
 }
@@ -212,6 +239,13 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				httpAddr = DefaultHTTPAddr
 			}
 
+			// 获取数据根目录进程锁，供离线命令（如 traffic import-neko）检测服务是否仍在运行（S10）。
+			releaseServeLock, err := storage.AcquireServeLock(rt.DataRootDir)
+			if err != nil {
+				return fmt.Errorf("acquire data directory lock: %w", err)
+			}
+			defer releaseServeLock()
+
 			// 必须先运行迁移，再初始化依赖集合的服务与主密钥。
 			if err := rt.App.RunAllMigrations(); err != nil {
 				return fmt.Errorf("run migrations: %w", err)
@@ -227,6 +261,7 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 
 			enableFakeDNS := rt.devMode || envTruthy(EnvEnableFakeDNS)
 			svcs, err := NewServicesWithOptions(rt.App, masterKey, rt.Logger, ServiceOptions{
+				DataRootDir:   rt.DataRootDir,
 				EnableFakeDNS: enableFakeDNS,
 			})
 			if err != nil {
@@ -241,8 +276,7 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 			schedCtx, schedCancel := context.WithCancel(context.Background())
 			rt.App.OnTerminate().BindFunc(func(te *core.TerminateEvent) error {
 				schedCancel()
-				svcs.DDNS.Stop()
-				svcs.Netdiag.Stop()
+				svcs.Stop()
 				return te.Next()
 			})
 
@@ -252,6 +286,7 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				})
 				svcs.Netdiag.Start(schedCtx)
 				svcs.DDNS.Start(schedCtx)
+				svcs.Traffic.Start(schedCtx)
 				rt.Logger.Info("ohmynet server listening",
 					"http", httpAddr,
 					"data_dir", rt.DataRootDir,
@@ -293,16 +328,80 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 	return cmd
 }
 
+func (rt *Runtime) newTrafficCommand() *cobra.Command {
+	trafficCmd := &cobra.Command{
+		Use:   "traffic",
+		Short: "Traffic database management commands",
+	}
+
+	var (
+		fromPath   string
+		backendID  int64
+		instanceID string
+		force      bool
+	)
+
+	importCmd := &cobra.Command{
+		Use:   "import-neko",
+		Short: "Import historical traffic data from a copied neko-master stats.db (read-only)",
+		Long: "Import time-series, dimension tables, and geoip/asn caches from a static COPIED neko-master stats.db into <dir>/traffic.db.\n" +
+			"IMPORTANT: Stop neko-master first, or copy stats.db, stats.db-wal, and stats.db-shm together to a static snapshot directory with cp before importing.\n" +
+			"Do NOT point --from at a live running neko-master database; ohmynet serve must also be stopped during import.",
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			// R3：导入全过程持有 <dir>/.ohmynet.lock 排他锁，防止 ohmynet serve 在导入中途启动。
+			releaseLock, err := storage.AcquireServeLock(rt.DataRootDir)
+			if err != nil {
+				return err
+			}
+			defer releaseLock()
+
+			dbPath := filepath.Join(rt.DataRootDir, "traffic.db")
+			dstDB, err := storage.Open(dbPath)
+			if err != nil {
+				return fmt.Errorf("open target traffic.db: %w", err)
+			}
+			defer dstDB.Close()
+
+			rep, err := importer.ImportNeko(cmd.Context(), dstDB, importer.Options{
+				FromPath:        fromPath,
+				BackendID:       backendID,
+				InstanceID:      instanceID,
+				Force:           force,
+				SkipDataDirLock: true, // CLI 已在打开 traffic.db 前持有排他锁
+			})
+			if err != nil {
+				return err
+			}
+			_, _ = fmt.Fprint(cmd.OutOrStdout(), rep.FormatSummary())
+			return nil
+		},
+	}
+
+	importCmd.Flags().StringVar(&fromPath, "from", "", "path to a copied neko-master stats.db file (required)")
+	importCmd.Flags().Int64Var(&backendID, "backend-id", 0, "source backend_id in neko-master stats.db (required)")
+	importCmd.Flags().StringVar(&instanceID, "instance", "", "target ohmynet mihomo instance ID (required)")
+	importCmd.Flags().BoolVar(&force, "force", false, "overwrite existing traffic rows for the target instance")
+
+	trafficCmd.AddCommand(importCmd)
+	return trafficCmd
+}
+
 // NewServices 使用默认选项（关闭 fake DNS 服务商）初始化核心与业务服务。
 func NewServices(app core.App, masterKey *secret.MasterKey, logger *slog.Logger) (*Services, error) {
 	return NewServicesWithOptions(app, masterKey, logger, ServiceOptions{})
 }
 
-// NewServicesWithOptions 初始化核心与 M1 业务服务（netx、netdiag、ddns）。
+// NewServicesWithOptions 初始化核心与业务服务（netx、netdiag、ddns、mihomo、traffic）。
 func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *slog.Logger, opts ServiceOptions) (*Services, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	dataRootDir := strings.TrimSpace(opts.DataRootDir)
+	if dataRootDir == "" && app != nil && app.DataDir() != "" {
+		dataRootDir = filepath.Dir(app.DataDir())
+	}
+
 	auditSvc := audit.NewService(app, logger)
 	authSvc := auth.NewService(app, auditSvc, nil)
 	secretSvc, err := secret.NewService(app, masterKey, auditSvc)
@@ -346,6 +445,31 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return nil, fmt.Errorf("init ddns service: %w", err)
 	}
 
+	mihomoSvc, err := mihomo.NewService(mihomo.ServiceConfig{
+		App:     app,
+		NetMgr:  netMgr,
+		Secrets: secretSvc,
+		Audit:   auditSvc,
+		Logger:  logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init mihomo service: %w", err)
+	}
+
+	trafficSvc, err := traffic.NewService(traffic.ServiceConfig{
+		App:         app,
+		DataRootDir: dataRootDir,
+		Mihomo:      mihomoSvc,
+		NetMgr:      netMgr,
+		Secrets:     secretSvc,
+		Audit:       auditSvc,
+		Logger:      logger,
+	})
+	if err != nil {
+		mihomoSvc.Stop()
+		return nil, fmt.Errorf("init traffic service: %w", err)
+	}
+
 	return &Services{
 		Audit:      auditSvc,
 		Auth:       authSvc,
@@ -355,12 +479,39 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		Netx:       netMgr,
 		Netdiag:    netdiagSvc,
 		DDNS:       ddnsSvc,
+		Mihomo:     mihomoSvc,
+		Traffic:    trafficSvc,
 	}, nil
 }
 
 // RegisterHooks 注册所有核心服务的 PocketBase 事件钩子。
 func RegisterHooks(svcs *Services) {
 	svcs.Audit.RegisterHooks()
+	if svcs.Traffic != nil && svcs.Traffic.App() != nil {
+		app := svcs.Traffic.App()
+		// B3：用户登出、改密（tokenKey 轮换）或被删除时，立即断开其活跃流量 WS（4003）并作废旧票据。
+		app.OnRecordAfterUpdateSuccess(migrations.CollectionUsers).BindFunc(func(e *core.RecordEvent) error {
+			if e.Record != nil {
+				svcs.Traffic.RevokeUserIfTokenKeyChanged(e.Record.Id, e.Record.TokenKey())
+			}
+			return e.Next()
+		})
+		app.OnRecordAfterDeleteSuccess(migrations.CollectionUsers).BindFunc(func(e *core.RecordEvent) error {
+			if e.Record != nil {
+				svcs.Traffic.RevokeUser(e.Record.Id)
+			}
+			return e.Next()
+		})
+		// R2：修复密钥 kind 或轮换密文后，立即通知引用该密钥的 mihomo 实例触发 Hub 重连。
+		if svcs.Mihomo != nil {
+			app.OnRecordAfterUpdateSuccess(migrations.CollectionSecrets).BindFunc(func(e *core.RecordEvent) error {
+				if e.Record != nil {
+					svcs.Mihomo.NotifySecretChanged(e.Record.Id)
+				}
+				return e.Next()
+			})
+		}
+	}
 }
 
 // RouteOptions 控制路由注册时的可选行为（如显式开启 CORS）。
@@ -401,6 +552,12 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 	}
 	if svcs.DDNS != nil {
 		svcs.DDNS.RegisterRoutes(se)
+	}
+	if svcs.Mihomo != nil {
+		svcs.Mihomo.RegisterRoutes(se)
+	}
+	if svcs.Traffic != nil {
+		svcs.Traffic.RegisterRoutes(se)
 	}
 
 	if webFS != nil {
@@ -448,6 +605,9 @@ func (rt *Runtime) skipBootstrap(args []string) bool {
 	flags := []string{"-h", "--help", "-v", "--version"}
 	cmd, _, err := rt.RootCmd.Find(args)
 	if err != nil {
+		return true
+	}
+	if cmd != nil && (cmd.Name() == "traffic" || (cmd.Parent() != nil && cmd.Parent().Name() == "traffic")) {
 		return true
 	}
 	for _, arg := range args {

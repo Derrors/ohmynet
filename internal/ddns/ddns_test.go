@@ -242,7 +242,7 @@ func TestDDNSFullFakeLifecycleScheduledSyncAndPlanGuardrails(t *testing.T) {
 	const secretPlain = "fake-dns-token-never-expose-in-api"
 	secMeta, err := env.secretSvc.Create(ctx, env.adminID, "192.0.2.1", secret.CreateInput{
 		Name:  "fake-ddns-cred",
-		Kind:  "fake",
+		Kind:  secret.KindGeneric,
 		Value: secretPlain,
 	})
 	if err != nil {

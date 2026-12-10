@@ -18,7 +18,39 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-const masterKeyFingerprintParamID = "ohmynet_master_key_fingerprint"
+const (
+	masterKeyFingerprintParamID = "ohmynet_master_key_fingerprint"
+
+	// 密钥类型枚举值（R2）。
+	KindMihomo     = "mihomo"
+	KindGeoIP      = "geoip"
+	KindMaxMind    = "maxmind"
+	KindCloudflare = "cloudflare"
+	KindAliyun     = "aliyun"
+	KindDNSPod     = "dnspod"
+	KindGeneric    = "generic"
+)
+
+// AllowedKinds 定义新建和修改密钥时允许的 kind 枚举值（R2）。
+var AllowedKinds = []string{
+	KindMihomo,
+	KindGeoIP,
+	KindMaxMind,
+	KindCloudflare,
+	KindAliyun,
+	KindDNSPod,
+	KindGeneric,
+}
+
+var allowedKindsSet = map[string]bool{
+	KindMihomo:     true,
+	KindGeoIP:      true,
+	KindMaxMind:    true,
+	KindCloudflare: true,
+	KindAliyun:     true,
+	KindDNSPod:     true,
+	KindGeneric:    true,
+}
 
 var (
 	// ErrNotFound 表示密钥记录不存在。
@@ -29,7 +61,73 @@ var (
 	ErrInvalidInput = errors.New("invalid secret input")
 	// ErrMasterKeyMismatch 表示当前主密钥与持久化指纹不匹配，禁止写入新密文以避免混合密钥。
 	ErrMasterKeyMismatch = errors.New("master key mismatch: restore the original master key before creating or updating secret values")
+	// ErrScopeMismatch 表示调用模块无权引用或解密该 kind 的密钥（S7、R2）。
+	ErrScopeMismatch = errors.New("secret kind does not match caller module scope")
 )
+
+// IsValidKind 检查 kind 是否在允许的枚举集合内（大小写不敏感）。
+func IsValidKind(kind string) bool {
+	return allowedKindsSet[strings.ToLower(strings.TrimSpace(kind))]
+}
+
+// ValidateKind 校验并规范化密钥类型枚举；allowEmpty 为 true 时空值默认回退为 "generic"（用于新建兼容）。
+func ValidateKind(raw string, allowEmpty bool) (string, error) {
+	k := strings.ToLower(strings.TrimSpace(raw))
+	if k == "" {
+		if allowEmpty {
+			return KindGeneric, nil
+		}
+		return "", fmt.Errorf("%w: kind is required (allowed: %s)", ErrInvalidInput, strings.Join(AllowedKinds, ", "))
+	}
+	if !allowedKindsSet[k] {
+		return "", fmt.Errorf("%w: invalid kind %q (allowed: %s)", ErrInvalidInput, raw, strings.Join(AllowedKinds, ", "))
+	}
+	return k, nil
+}
+
+// ExpectedKindHint 返回指定模块期望的密钥 kind 提示文本（用于可操作错误消息，R2）。
+func ExpectedKindHint(module string) string {
+	switch strings.ToLower(strings.TrimSpace(module)) {
+	case "mihomo":
+		return KindMihomo
+	case "geoip":
+		return KindMaxMind + " 或 " + KindGeoIP
+	case "ddns":
+		return KindCloudflare + "/" + KindAliyun + "/" + KindDNSPod + "/" + KindGeneric
+	default:
+		return KindGeneric
+	}
+}
+
+// ScopeMismatchError 构造携带明确修复指引的 ErrScopeMismatch 错误（R2）。
+func ScopeMismatchError(module, secretID, actualKind string) error {
+	expected := ExpectedKindHint(module)
+	actual := strings.TrimSpace(actualKind)
+	if actual == "" {
+		actual = "<empty>"
+	}
+	return fmt.Errorf("%w: 密钥类型不符，请把 kind 改为 %s (secret=%q current_kind=%q module=%q)",
+		ErrScopeMismatch, expected, secretID, actual, module)
+}
+
+// IsKindAllowedForModule 校验密钥类型（kind）是否允许被指定业务模块引用与解密（S7）：
+//   - mihomo：仅允许 kind == "mihomo"
+//   - geoip：仅允许 kind == "geoip" 或 "maxmind"
+//   - ddns：禁止使用 mihomo / geoip / maxmind 专用密钥，其余 DNS 服务商、generic 或迁移保留的旧 DNS kind 允许
+func IsKindAllowedForModule(module, kind string) bool {
+	m := strings.ToLower(strings.TrimSpace(module))
+	k := strings.ToLower(strings.TrimSpace(kind))
+	switch m {
+	case "mihomo":
+		return k == KindMihomo
+	case "geoip":
+		return k == KindGeoIP || k == KindMaxMind
+	case "ddns":
+		return k != KindMihomo && k != KindGeoIP && k != KindMaxMind
+	default:
+		return true
+	}
+}
 
 type storedKeyFingerprint struct {
 	Fingerprint string `json:"fingerprint"`
@@ -238,6 +336,10 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	if in.Value == "" {
 		return nil, fmt.Errorf("%w: value is required", ErrInvalidInput)
 	}
+	kind, err := ValidateKind(in.Kind, true)
+	if err != nil {
+		return nil, err
+	}
 
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSecrets)
 	if err != nil {
@@ -260,7 +362,7 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	rec := core.NewRecord(col)
 	rec.Id = recordID
 	rec.Set("name", name)
-	rec.Set("kind", strings.TrimSpace(in.Kind))
+	rec.Set("kind", kind)
 	rec.Set("description", strings.TrimSpace(in.Description))
 	rec.Set("ciphertext", enc.Ciphertext)
 	rec.Set("nonce", enc.Nonce)
@@ -315,7 +417,11 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		}
 	}
 	if in.Kind != nil {
-		rec.Set("kind", strings.TrimSpace(*in.Kind))
+		kind, err := ValidateKind(*in.Kind, false)
+		if err != nil {
+			return nil, err
+		}
+		rec.Set("kind", kind)
 	}
 	if in.Description != nil {
 		rec.Set("description", strings.TrimSpace(*in.Description))
@@ -401,6 +507,21 @@ func (s *Service) Resolve(ctx context.Context, id string) (string, error) {
 			},
 		})
 		return "", err
+	}
+
+	if !IsKindAllowedForModule(caller, rec.GetString("kind")) {
+		s.recordAudit(ctx, audit.Event{
+			Actor:  actor,
+			Action: audit.ActionSecretResolve,
+			Target: id,
+			Result: audit.ResultError,
+			Detail: map[string]any{
+				"module": caller,
+				"kind":   rec.GetString("kind"),
+				"reason": "scope_mismatch",
+			},
+		})
+		return "", ScopeMismatchError(caller, rec.Id, rec.GetString("kind"))
 	}
 
 	plaintext, err := decryptValue(

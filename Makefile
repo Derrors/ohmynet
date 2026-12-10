@@ -44,6 +44,7 @@ lint: web/node_modules
 		echo "$$unformatted"; \
 		exit 1; \
 	fi
+	CGO_ENABLED=0 go mod tidy -diff
 	CGO_ENABLED=0 go vet ./...
 	cd web && pnpm typecheck && pnpm lint
 

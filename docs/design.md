@@ -282,7 +282,7 @@ ingress / frpc（进程内）──► 入站流量计数 ──► aggregator�
 | 子模块 | 内容 |
 |---|---|
 | collector | 订阅 mihomo `/connections`；心跳看门狗；断线重连；WS 不可用时回退 HTTP 轮询 |
-| delta / baseline | 累计计数转增量；采集器启动前已存在的连接只建立基线（避免重启尖峰）；计数器回退处理；连接关闭时结算最终增量；网关掉线时驱逐过期连接 |
+| delta / baseline | 累计计数转增量；采集器启动前已存在的连接只建立基线（避免重启尖峰）；计数器回退处理；连接关闭前最后一次采样之后的增量无法获得（`/connections` 不提供已关闭连接的最终计数），与 neko-master 相同；实测两边约捕获 mihomo 下载总量的 93–95%、上传总量的 99.5% 以上，差额主要来自两次采样之间就已开始并结束的短连接；网关掉线时驱逐过期连接 |
 | normalize | 规则名清洗、代理链、域名（host / sniffHost）与目标 IP、来源 IP |
 | aggregator | 维度：域名、IP、代理、规则、设备（来源 IP）、国家、ASN；交叉维度：设备×域名、设备×IP、域名×代理、IP×代理、规则→代理映射、规则链流向；时间粒度：分钟、小时 |
 | writer | 单写协程，按时间间隔批量 upsert；退出时刷盘 |
@@ -415,7 +415,7 @@ ohmynet/
 |---|---|---|
 | **M0 骨架** | 仓库、PocketBase、鉴权、密钥库、审计、快照框架；前端外壳（neko-master 设计系统、布局、主题、国际化） | 能登录，界面风格与 neko-master 一致 |
 | **M1 诊断 + DDNS** | netdiag；Cloudflare + 阿里云 DDNS（IPv4/IPv6、IP 来源） | 正确识别双重 NAT、无公网 IPv4、有公网 IPv6；AAAA 记录跟随前缀变化 |
-| **M2a 流量后端** | collector、delta/baseline、aggregator、writer、geoip（本地 + 在线）、query API、realtime、retention、neko-master 数据导入；移植 neko-master 测试 | 移植的测试全部通过；与 neko-master 并行对照 7 天，按日各维度总量偏差 ≤1% |
+| **M2a 流量后端** | collector、delta/baseline、aggregator、writer、geoip（本地 + 在线）、query API、realtime、retention、neko-master 数据导入；移植 neko-master 测试 | M2a-1：移植的测试全部通过，与 neko-master 并行对照至少 24 小时达标，arm 压测达标 → 合并，开始 M2b。M2a-2：并行对照累计 7 个有效日窗口，按日总量偏差 ≤1%，这是停用 neko-master 的前提。 |
 | **M2b 流量页面** | 移植 neko-master 全部流量页面（概览、域名、IP、代理、规则、设备、地区地图、实时）；设备名增强 | 日常看流量不再需要打开 neko-master，可以停用其容器 |
 | **M3 可达性** | podux 抽出 frp 引擎；ohmynet-agent；ACME；ingress；Exposure（`frp`/`ipv6`/`hybrid`）；mihomo 托管块联动 | 用 ohmynet 替代 podux 暴露现有服务；新增 frps 时 TUN 排除自动更新 |
 | **M4 代理** | 订阅、编译、发布、控制台、按设备订阅、导入现有配置 | 用 ohmynet 管理现有的 mihomo 配置 |

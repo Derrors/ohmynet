@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -11,16 +12,20 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/core/version"
+	"github.com/Derrors/ohmynet/internal/mihomo"
+	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"github.com/coder/websocket"
 )
 
-func setupServerTestMux(t *testing.T) (core.App, http.Handler) {
+func setupServerTestEnv(t *testing.T) (core.App, *server.Services, http.Handler) {
 	t.Helper()
 	rootDir := t.TempDir()
 	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
@@ -43,6 +48,7 @@ func setupServerTestMux(t *testing.T) (core.App, http.Handler) {
 	if err != nil {
 		t.Fatalf("new services: %v", err)
 	}
+	t.Cleanup(svcs.Stop)
 	server.RegisterHooks(svcs)
 
 	pbRouter, err := apis.NewRouter(app)
@@ -60,6 +66,12 @@ func setupServerTestMux(t *testing.T) (core.App, http.Handler) {
 	if err != nil {
 		t.Fatalf("build mux: %v", err)
 	}
+	return app, svcs, mux
+}
+
+func setupServerTestMux(t *testing.T) (core.App, http.Handler) {
+	t.Helper()
+	app, _, mux := setupServerTestEnv(t)
 	return app, mux
 }
 
@@ -435,5 +447,655 @@ func TestM1RoutesRegisteredAndFakeProviderVisibility(t *testing.T) {
 	}
 	if !svcsDev.DDNS.FakeProviderEnabled() {
 		t.Fatalf("expected fake DNS enabled when EnableFakeDNS=true")
+	}
+}
+
+// TestTrafficWSRevokedOnRealLogoutAndUserDeleteAndTicketRedactedInLogs 验证 B3 & S3：
+// 1. 真正调用 POST /api/auth/logout 后，已建连流量 WS 立即收到 Close Code 4003，且登出前签发的票据不能再兑换（401）；
+// 2. 修改非鉴权字段（name）不会误断开已建连的 WS；
+// 3. 删除用户记录后，活跃 WS 立即收到 4003，未用票据返回 401；
+// 4. PocketBase 请求日志不会记录明文 ?ticket=。
+func TestTrafficWSRevokedOnRealLogoutAndUserDeleteAndTicketRedactedInLogs(t *testing.T) {
+	ctx := context.Background()
+	app, mux := setupServerTestMux(t)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 创建业务用户并签发登录 JWT
+	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createUser := func(email, role string) (*core.Record, string) {
+		rec := core.NewRecord(usersCol)
+		rec.SetEmail(email)
+		rec.SetPassword("StrongPass123!")
+		rec.Set("name", "Tester")
+		rec.Set("role", role)
+		if err := app.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+		tok, err := rec.NewAuthToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec, tok
+	}
+
+	userA, tokA := createUser("usera@example.com", "viewer")
+	userB, tokB := createUser("userb@example.com", "viewer")
+
+	issueTicket := func(jwt string) string {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/traffic/ws-ticket", nil)
+		req.Header.Set("Authorization", "Bearer "+jwt)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/traffic/ws-ticket status=%d", resp.StatusCode)
+		}
+		var out struct {
+			Ticket string `json:"ticket"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Ticket
+	}
+
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/traffic/ws"
+	dialWS := func(ticket string) (*websocket.Conn, *http.Response, error) {
+		return websocket.Dial(ctx, wsBase+"?ticket="+ticket, &websocket.DialOptions{
+			HTTPClient: srv.Client(),
+			HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+		})
+	}
+
+	// 1. userA 签发两张票据：ticketA1 建连，ticketA2 保留待登出后测试兑换。
+	ticketA1 := issueTicket(tokA)
+	ticketA2 := issueTicket(tokA)
+	connA, _, err := dialWS(ticketA1)
+	if err != nil {
+		t.Fatalf("dial WS for userA failed: %v", err)
+	}
+	defer connA.CloseNow()
+
+	// 先验证仅修改 name（未改 tokenKey）不会断开 connA
+	userA.Set("name", "TesterRenamed")
+	if err := app.Save(userA); err != nil {
+		t.Fatal(err)
+	}
+	if err := connA.Write(ctx, websocket.MessageText, []byte(`{"type":"ping"}`)); err != nil {
+		t.Fatalf("connA should remain open after non-auth update: %v", err)
+	}
+	rCtx0, c0 := context.WithTimeout(ctx, 2*time.Second)
+	_, pongMsg, err := connA.Read(rCtx0)
+	c0()
+	if err != nil || !strings.Contains(string(pongMsg), `"pong"`) {
+		t.Fatalf("expected pong after name update, got %q err=%v", string(pongMsg), err)
+	}
+
+	// 2. 真正调用 POST /api/auth/logout -> RegisterHooks 触发 RevokeUserIfTokenKeyChanged -> connA 收到 4003！
+	logoutReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/auth/logout", nil)
+	logoutReq.Header.Set("Authorization", "Bearer "+tokA)
+	logoutResp, err := srv.Client().Do(logoutReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = logoutResp.Body.Close()
+	if logoutResp.StatusCode != http.StatusOK && logoutResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("POST /api/auth/logout unexpected status=%d", logoutResp.StatusCode)
+	}
+
+	rCtx1, c1 := context.WithTimeout(ctx, 2*time.Second)
+	_, _, readErr := connA.Read(rCtx1)
+	c1()
+	if gotCode := websocket.CloseStatus(readErr); gotCode != websocket.StatusCode(4003) {
+		t.Fatalf("expected WS close code 4003 after /api/auth/logout, got code=%d err=%v", gotCode, readErr)
+	}
+
+	// 登出前签发的 ticketA2 不得再兑换！
+	_, respA2, errA2 := dialWS(ticketA2)
+	if errA2 == nil || respA2 == nil || respA2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for pre-logout ticket, got resp=%v err=%v", respA2, errA2)
+	}
+
+	// 3. 删除 userB -> 活跃 WS 收到 4003，未用票据返回 401！
+	ticketB1 := issueTicket(tokB)
+	ticketB2 := issueTicket(tokB)
+	connB, _, err := dialWS(ticketB1)
+	if err != nil {
+		t.Fatalf("dial WS for userB failed: %v", err)
+	}
+	defer connB.CloseNow()
+
+	if err := app.Delete(userB); err != nil {
+		t.Fatal(err)
+	}
+	rCtx2, c2 := context.WithTimeout(ctx, 2*time.Second)
+	_, _, readErrB := connB.Read(rCtx2)
+	c2()
+	if gotCode := websocket.CloseStatus(readErrB); gotCode != websocket.StatusCode(4003) {
+		t.Fatalf("expected WS close code 4003 after user delete, got code=%d err=%v", gotCode, readErrB)
+	}
+	_, respB2, errB2 := dialWS(ticketB2)
+	if errB2 == nil || respB2 == nil || respB2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for pre-delete ticket, got resp=%v err=%v", respB2, errB2)
+	}
+
+	// 4. S3：检查 PocketBase _logs 中不含明文票据值。
+	var leaked int
+	if err := app.AuxDB().NewQuery(`SELECT COUNT(*) FROM _logs WHERE data LIKE {:q1} OR data LIKE {:q2}`).
+		Bind(map[string]any{"q1": "%" + ticketA1 + "%", "q2": "%" + ticketB1 + "%"}).
+		Row(&leaked); err == nil && leaked > 0 {
+		t.Fatalf("found %d PocketBase request log entries containing plaintext WS ticket!", leaked)
+	}
+}
+
+// TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003 验证 R1：
+// 握手卡在 websocket.Accept 完成、连接尚未登记进 clients 期间发生并发登出、删号或 DB tokenKey 轮换时，
+// 连接必须在首帧推送之前收到 Close Code 4003；而并发修改非鉴权字段（name）则不受影响。
+func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
+	ctx := context.Background()
+	app, svcs, mux := setupServerTestEnv(t)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createUser := func(email string) (*core.Record, string) {
+		rec := core.NewRecord(usersCol)
+		rec.SetEmail(email)
+		rec.SetPassword("StrongPass123!")
+		rec.Set("name", "RaceTester")
+		rec.Set("role", "viewer")
+		if err := app.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+		tok, err := rec.NewAuthToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec, tok
+	}
+
+	issueTicket := func(jwt string) string {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/traffic/ws-ticket", nil)
+		req.Header.Set("Authorization", "Bearer "+jwt)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/traffic/ws-ticket status=%d", resp.StatusCode)
+		}
+		var out struct {
+			Ticket string `json:"ticket"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Ticket
+	}
+
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/traffic/ws"
+	dialWS := func(ticket string) *websocket.Conn {
+		conn, _, err := websocket.Dial(ctx, wsBase+"?ticket="+ticket, &websocket.DialOptions{
+			HTTPClient: srv.Client(),
+			HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+		})
+		if err != nil {
+			t.Fatalf("dial WS failed: %v", err)
+		}
+		return conn
+	}
+
+	// 场景 1：握手卡在 Accept 之后、登记之前 -> 并发 POST /api/auth/logout -> 放行后立刻收到 4003（无数据帧）。
+	t.Run("logout_during_accept_returns_4003", func(t *testing.T) {
+		_, tok := createUser("race-logout@example.com")
+		ticket := issueTicket(tok)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+			close(entered)
+			<-release
+		})
+		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+
+		conn := dialWS(ticket)
+		defer conn.CloseNow()
+
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for server to reach afterAcceptHook")
+		}
+
+		// 在连接尚未登记进 clients 时执行真正登出
+		logoutReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/auth/logout", nil)
+		logoutReq.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := srv.Client().Do(logoutReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("logout failed: status=%d", resp.StatusCode)
+		}
+
+		close(release)
+
+		rCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, msg, readErr := conn.Read(rCtx)
+		if readErr == nil {
+			t.Fatalf("expected 4003 close before any frame, unexpectedly received message: %s", string(msg))
+		}
+		if code := websocket.CloseStatus(readErr); code != websocket.StatusCode(4003) {
+			t.Fatalf("expected close code 4003 after concurrent logout during accept, got code=%d err=%v", code, readErr)
+		}
+	})
+
+	// 场景 2：握手卡在 Accept 之后 -> 并发删号 -> 放行后收到 4003。
+	t.Run("delete_during_accept_returns_4003", func(t *testing.T) {
+		userRec, tok := createUser("race-delete@example.com")
+		ticket := issueTicket(tok)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+			close(entered)
+			<-release
+		})
+		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+
+		conn := dialWS(ticket)
+		defer conn.CloseNow()
+		<-entered
+
+		if err := app.Delete(userRec); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+
+		rCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, msg, readErr := conn.Read(rCtx)
+		if readErr == nil {
+			t.Fatalf("expected 4003 close before any frame, unexpectedly received message: %s", string(msg))
+		}
+		if code := websocket.CloseStatus(readErr); code != websocket.StatusCode(4003) {
+			t.Fatalf("expected close code 4003 after concurrent delete during accept, got code=%d err=%v", code, readErr)
+		}
+	})
+
+	// 场景 3：握手卡在 Accept 之后 -> 模拟 DB 已轮换 tokenKey 但钩子尚未执行 -> 登记后复核必须以 4003 拦截。
+	t.Run("db_tokenkey_rotated_before_hook_caught_by_post_register_check", func(t *testing.T) {
+		userRec, tok := createUser("race-dbonly@example.com")
+		ticket := issueTicket(tok)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+			close(entered)
+			<-release
+		})
+		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+
+		conn := dialWS(ticket)
+		defer conn.CloseNow()
+		<-entered
+
+		// 绕过 PocketBase Update Hook 直接在数据库修改 tokenKey，模拟「DB 已提交但钩子尚未入锁」的最坏交错。
+		if _, err := app.DB().NewQuery(`UPDATE users SET tokenKey = {:tk} WHERE id = {:id}`).
+			Bind(map[string]any{"tk": "rotated-without-hook-yet-0123456789", "id": userRec.Id}).
+			Execute(); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+
+		rCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, msg, readErr := conn.Read(rCtx)
+		if readErr == nil {
+			t.Fatalf("expected 4003 close from post-register DB tokenKey check, received message: %s", string(msg))
+		}
+		if code := websocket.CloseStatus(readErr); code != websocket.StatusCode(4003) {
+			t.Fatalf("expected close code 4003, got code=%d err=%v", code, readErr)
+		}
+	})
+
+	// 场景 4：握手卡在 Accept 之后 -> 仅修改非鉴权字段 name（tokenKey 不变）-> 连接不得被误杀，ping 正常返回 pong。
+	t.Run("non_auth_update_during_accept_stays_open", func(t *testing.T) {
+		userRec, tok := createUser("race-name@example.com")
+		ticket := issueTicket(tok)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+			close(entered)
+			<-release
+		})
+		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+
+		conn := dialWS(ticket)
+		defer conn.CloseNow()
+		<-entered
+
+		userRec.Set("name", "UpdatedDisplayName")
+		if err := app.Save(userRec); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"ping"}`)); err != nil {
+			t.Fatalf("write ping failed: %v", err)
+		}
+		rCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, msg, err := conn.Read(rCtx)
+		if err != nil || !strings.Contains(string(msg), `"pong"`) {
+			t.Fatalf("expected pong on live WS after non-auth update, got %q err=%v", string(msg), err)
+		}
+	})
+}
+
+// TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus 验证 R2 端到端：
+//  1. 升级前库中存在空 kind 的密钥且被 mihomo_instances 引用；运行迁移 1700000004 后启动服务，
+//     迁移将其补写为 "mihomo"，Hub 正常建连 mock mihomo 并采集流量；
+//  2. 若实例引用的密钥 kind 不符（如双模块共用被迁移跳过），Hub 状态（/api/traffic/status）与
+//     /api/mihomo/instances/{id}/test 必须明确显示 secret_scope_mismatch 及「密钥类型不符，请把 kind 改为 mihomo」；
+//  3. 管理员通过 PATCH /api/secrets/{id} 将 kind 改为 "mihomo" 后，Hub 自动重连并恢复采集。
+func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testing.T) {
+	const wantSecret = "legacy-mihomo-token-777"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 启动模拟 mihomo controller（校验 Authorization: Bearer 头）
+	mockMihomo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+wantSecret {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/version" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":"v1.18.0-mock","meta":true}`))
+			return
+		}
+		if r.URL.Path == "/connections" {
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			snap := map[string]any{
+				"downloadTotal": 4096,
+				"uploadTotal":   512,
+				"connections": []map[string]any{
+					{
+						"id":       "conn-legacy-1",
+						"upload":   512,
+						"download": 4096,
+						"start":    time.Now().UTC().Format(time.RFC3339Nano),
+						"chains":   []string{"NodeUS", "Proxy"},
+						"rule":     "RuleSet",
+						"metadata": map[string]any{
+							"host":          "upgrade.example.com",
+							"destinationIP": "203.0.113.10",
+							"sourceIP":      "192.168.1.10",
+						},
+					},
+				},
+			}
+			raw, _ := json.Marshal(snap)
+			_ = conn.Write(r.Context(), websocket.MessageText, raw)
+			// 保持连接直到客户端断开或测试结束
+			<-r.Context().Done()
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockMihomo.Close()
+
+	// 1. 构造「迁移 1700000004 之前」的旧数据库：存在空 kind 的密钥并被 mihomo_instances 引用。
+	rootDir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	runner := core.NewMigrationsRunner(app, core.AppMigrations)
+	if _, err := runner.Up(); err != nil {
+		t.Fatal(err)
+	}
+	// 回滚最后 1 条（1700000004）以模拟升级前状态
+	if _, err := runner.Down(1); err != nil {
+		t.Fatal(err)
+	}
+
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+		DataRootDir:    rootDir,
+		UseExplicitEnv: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preSecSvc, err := secret.NewService(app, mk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySec, err := preSecSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+		Name:  "legacy-mihomo-sec",
+		Kind:  secret.KindGeneric,
+		Value: wantSecret,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 强制将数据库里的 kind 改为空字符串，精确复现 M2a 之前自由文本留空的旧记录。
+	secRec, err := app.FindRecordById(migrations.CollectionSecrets, legacySec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secRec.Set("kind", "")
+	if err := app.Save(secRec); err != nil {
+		t.Fatal(err)
+	}
+
+	mihomoCol, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instRec := core.NewRecord(mihomoCol)
+	instRec.Set("name", "legacy-home-mihomo")
+	instRec.Set("controller_url", mockMihomo.URL)
+	instRec.Set("secret", legacySec.ID)
+	instRec.Set("enabled", true)
+	instRec.Set("collect_traffic", true)
+	if err := app.Save(instRec); err != nil {
+		t.Fatal(err)
+	}
+
+	// 同时创建一条 kind=cloudflare 的密钥并被第二个实例引用（模拟双模块共用、迁移跳过后仍不匹配的场景）。
+	wrongSec, err := preSecSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+		Name:  "shared-wrong-kind-sec",
+		Kind:  secret.KindCloudflare,
+		Value: wantSecret,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnsCol, err := app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnsRec := core.NewRecord(dnsCol)
+	dnsRec.Set("name", "shared-cf-provider")
+	dnsRec.Set("type", "cloudflare")
+	dnsRec.Set("credential", wrongSec.ID)
+	dnsRec.Set("enabled", true)
+	if err := app.Save(dnsRec); err != nil {
+		t.Fatal(err)
+	}
+	badInstRec := core.NewRecord(mihomoCol)
+	badInstRec.Set("name", "mismatch-mihomo")
+	badInstRec.Set("controller_url", mockMihomo.URL)
+	badInstRec.Set("secret", wrongSec.ID)
+	badInstRec.Set("enabled", true)
+	badInstRec.Set("collect_traffic", true)
+	if err := app.Save(badInstRec); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 模拟新版本启动：执行全部迁移（1700000004 生效）并启动全部服务与采集。
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatalf("upgrade RunAllMigrations failed: %v", err)
+	}
+
+	reloadedLegacy, err := app.FindRecordById(migrations.CollectionSecrets, legacySec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloadedLegacy.GetString("kind") != secret.KindMihomo {
+		t.Fatalf("expected legacy empty-kind secret backfilled to mihomo, got %q", reloadedLegacy.GetString("kind"))
+	}
+	reloadedWrong, err := app.FindRecordById(migrations.CollectionSecrets, wrongSec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloadedWrong.GetString("kind") != secret.KindCloudflare {
+		t.Fatalf("expected multi-module shared secret kind left untouched (cloudflare), got %q", reloadedWrong.GetString("kind"))
+	}
+
+	svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{
+		DataRootDir: rootDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svcs.Stop()
+	server.RegisterHooks(svcs)
+
+	pbRouter, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	se := &core.ServeEvent{App: app, Router: pbRouter}
+	server.RegisterRoutes(se, svcs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+	mux, err := pbRouter.BuildMux()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 创建管理员 token 用于调用 API
+	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	adminRec := core.NewRecord(usersCol)
+	adminRec.SetEmail("r2-admin@example.com")
+	adminRec.SetPassword("StrongPass123!")
+	adminRec.Set("role", "admin")
+	if err := app.Save(adminRec); err != nil {
+		t.Fatal(err)
+	}
+	adminTok, err := adminRec.NewAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svcs.Traffic.Start(ctx)
+
+	// 3. 轮询验证：
+	//    - instRec（迁移补写后）正常建连并采到 4096B 下载流量；
+	//    - badInstRec（kind 不符）在 Hub / /api/traffic/status 显示 secret_scope_mismatch 及明确修复提示。
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		req := httptest.NewRequest(http.MethodGet, "/api/traffic/status", nil)
+		req.Header.Set("Authorization", "Bearer "+adminTok)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/traffic/status: %d %s", rec.Code, rec.Body.String())
+		}
+		var st struct {
+			Instances []struct {
+				InstanceID    string `json:"instance_id"`
+				Connected     bool   `json:"connected"`
+				LastError     string `json:"last_error"`
+				LastErrorCode string `json:"last_error_code"`
+			} `json:"instances"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+			t.Fatal(err)
+		}
+
+		legacyOK, mismatchOK := false, false
+		for _, inst := range st.Instances {
+			if inst.InstanceID == instRec.Id && inst.Connected && inst.LastError == "" && inst.LastErrorCode == "" {
+				legacyOK = true
+			}
+			if inst.InstanceID == badInstRec.Id &&
+				!inst.Connected &&
+				inst.LastErrorCode == mihomo.ErrorCodeSecretScopeMismatch &&
+				strings.Contains(inst.LastError, "密钥类型不符，请把 kind 改为 mihomo") {
+				mismatchOK = true
+			}
+		}
+
+		if legacyOK && mismatchOK {
+			// 再确认 legacy 实例的流量已进入 summary
+			sReq := httptest.NewRequest(http.MethodGet, "/api/traffic/summary?instance="+instRec.Id, nil)
+			sReq.Header.Set("Authorization", "Bearer "+adminTok)
+			sRec := httptest.NewRecorder()
+			mux.ServeHTTP(sRec, sReq)
+			var sum struct {
+				TotalDownload int64 `json:"totalDownload"`
+				TotalUpload   int64 `json:"totalUpload"`
+			}
+			_ = json.Unmarshal(sRec.Body.Bytes(), &sum)
+			if sum.TotalDownload >= 4096 && sum.TotalUpload >= 512 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for migrated instance traffic and scope mismatch status; last status=%s", rec.Body.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// 4. 验证 POST /api/mihomo/instances/{badInst}/test 也返回明确指引而非泛泛的解析失败。
+	testReq := httptest.NewRequest(http.MethodPost, "/api/mihomo/instances/"+badInstRec.Id+"/test", nil)
+	testReq.Header.Set("Authorization", "Bearer "+adminTok)
+	testRec := httptest.NewRecorder()
+	mux.ServeHTTP(testRec, testReq)
+	if testRec.Code != http.StatusOK || !strings.Contains(testRec.Body.String(), "密钥类型不符，请把 kind 改为 mihomo") {
+		t.Fatalf("expected TestInstance to surface scope mismatch guidance, got %d %s", testRec.Code, testRec.Body.String())
+	}
+
+	// 5. 管理员将 wrongSec 的 kind 改为 "mihomo" 后，Hub 通过 secrets 更新钩子立即重连并恢复正常。
+	patchReq := httptest.NewRequest(http.MethodPatch, "/api/secrets/"+wrongSec.ID, strings.NewReader(`{"kind":"mihomo"}`))
+	patchReq.Header.Set("Authorization", "Bearer "+adminTok)
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchRec := httptest.NewRecorder()
+	mux.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/secrets/%s failed: %d %s", wrongSec.ID, patchRec.Code, patchRec.Body.String())
+	}
+
+	reconnectDeadline := time.Now().Add(5 * time.Second)
+	for {
+		hs := svcs.Mihomo.HubStatus(badInstRec.Id)
+		if hs.Connected && hs.LastError == "" && hs.LastErrorCode == "" {
+			break
+		}
+		if time.Now().After(reconnectDeadline) {
+			t.Fatalf("expected badInst to reconnect after fixing secret kind, got status=%+v", hs)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
