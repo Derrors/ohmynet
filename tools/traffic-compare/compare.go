@@ -476,13 +476,13 @@ func RunCompare(ctx context.Context, opts CompareOptions) (*CompareReport, error
 func evaluateCriteria(totals TotalsComparison, dims map[string]DimensionComparison, topN int) []string {
 	var failures []string
 	if !totals.Upload.Pass {
-		failures = append(failures, fmt.Sprintf("total upload diff %.2f%% > %.1f%%", totals.Upload.RelDiffPct, ThresholdTotalBytesPct))
+		failures = append(failures, fmt.Sprintf("total upload diff %+.2f%% (|diff| > %.1f%%)", totals.Upload.RelDiffPct, ThresholdTotalBytesPct))
 	}
 	if !totals.Download.Pass {
-		failures = append(failures, fmt.Sprintf("total download diff %.2f%% > %.1f%%", totals.Download.RelDiffPct, ThresholdTotalBytesPct))
+		failures = append(failures, fmt.Sprintf("total download diff %+.2f%% (|diff| > %.1f%%)", totals.Download.RelDiffPct, ThresholdTotalBytesPct))
 	}
 	if !totals.Connections.Pass {
-		failures = append(failures, fmt.Sprintf("total connections diff %.2f%% > %.1f%%", totals.Connections.RelDiffPct, ThresholdConnectionsPct))
+		failures = append(failures, fmt.Sprintf("total connections diff %+.2f%% (|diff| > %.1f%%)", totals.Connections.RelDiffPct, ThresholdConnectionsPct))
 	}
 	for _, dimName := range []string{"domain", "ip", "chain", "rule", "source_ip", "country"} {
 		dc := dims[dimName]
@@ -919,7 +919,7 @@ func compareMetric(neko, ohm int64, thresholdPct float64) MetricComparison {
 		Diff:       ohm - neko,
 		RelDiffPct: rel,
 		Threshold:  thresholdPct,
-		Pass:       rel <= thresholdPct,
+		Pass:       math.Abs(rel) <= thresholdPct,
 	}
 }
 
@@ -997,7 +997,7 @@ func compareDimension(name string, nekoMap, ohmMap map[string]int64, topN int) D
 		os := sharePct(ov, oTotal)
 		rel := relDiffPct(nv, ov)
 		major := ns >= MajorItemShareThresholdPct || os >= MajorItemShareThresholdPct
-		pass := !major || rel <= ThresholdMajorItemPct
+		pass := !major || math.Abs(rel) <= ThresholdMajorItemPct
 		if major {
 			majorCount++
 			if !pass {
@@ -1043,15 +1043,24 @@ func compareDimension(name string, nekoMap, ohmMap map[string]int64, topN int) D
 	}
 }
 
+// relDiffPct 返回带符号的相对偏差百分比 (ohm - neko) / |neko| * 100；
+// 正值表示 ohmynet 高于 neko，负值表示 ohmynet 低于 neko。
 func relDiffPct(neko, ohm int64) float64 {
 	if neko == ohm {
 		return 0
 	}
 	base := math.Abs(float64(neko))
 	if base == 0 {
-		return 100.0
+		if ohm > 0 {
+			return 100.0
+		}
+		return -100.0
 	}
-	return round2(math.Abs(float64(ohm-neko)) / base * 100.0)
+	v := round2(float64(ohm-neko) / base * 100.0)
+	if v == 0 {
+		return 0 // 消除 IEEE 754 -0.0
+	}
+	return v
 }
 
 func sharePct(part, total int64) float64 {
@@ -1149,7 +1158,7 @@ func (r *CompareReport) FormatTextSummary() string {
 					tag = fmt.Sprintf(" [partial: unclipped hourly row, window covers %dm]", h.MinutesCovered)
 				}
 			}
-			fmt.Fprintf(&sb, "   %s%s : up=%.2f%% (%d vs %d)  down=%.2f%% (%d vs %d)  conns=%.2f%% (%d vs %d)\n",
+			fmt.Fprintf(&sb, "   %s%s : up=%+.2f%% (%d vs %d)  down=%+.2f%% (%d vs %d)  conns=%+.2f%% (%d vs %d)\n",
 				h.HourLocal, tag, h.UploadDiffPct, h.NekoUpload, h.OhmUpload, h.DownDiffPct, h.NekoDownload, h.OhmDownload, h.ConnsDiffPct, h.NekoConns, h.OhmConns)
 		}
 	}

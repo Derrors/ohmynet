@@ -1175,3 +1175,23 @@ func TestFastFewConnEventExclusionQ9(t *testing.T) {
 		}
 	})
 }
+
+func TestSignedRelDiffPctAndThresholds(t *testing.T) {
+	if got := relDiffPct(1000, 987); got != -1.30 {
+		t.Fatalf("expected -1.30 when ohm < neko, got %v", got)
+	}
+	if got := relDiffPct(1000, 1013); got != 1.30 {
+		t.Fatalf("expected +1.30 when ohm > neko, got %v", got)
+	}
+	if got := relDiffPct(1000000, 999999); got != 0 {
+		t.Fatalf("expected 0 (no -0.0) for tiny negative diff, got %v", got)
+	}
+	negFail := compareMetric(1000, 980, 1.0)
+	if negFail.RelDiffPct != -2.0 || negFail.Pass {
+		t.Fatalf("expected negative -2.0%% to fail 1.0%% threshold, got %+v", negFail)
+	}
+	negPass := compareMetric(1000, 995, 1.0)
+	if negPass.RelDiffPct != -0.5 || !negPass.Pass {
+		t.Fatalf("expected negative -0.5%% to pass 1.0%% threshold, got %+v", negPass)
+	}
+}

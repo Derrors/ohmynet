@@ -995,12 +995,12 @@ func evaluateQ9TruthAdjustment(
 func appendQ9NonExemptFailures(failures []string, rawTotals TotalsComparison, truthAdj *Q9TruthAdjustment) []string {
 	if !rawTotals.Upload.Pass {
 		failures = append(failures, fmt.Sprintf(
-			"non-exempt raw upload diff %.2f%% > %.1f%%", rawTotals.Upload.RelDiffPct, ThresholdTotalBytesPct,
+			"non-exempt raw upload diff %+.2f%% (|diff| > %.1f%%)", rawTotals.Upload.RelDiffPct, ThresholdTotalBytesPct,
 		))
 	}
 	if !rawTotals.Connections.Pass {
 		failures = append(failures, fmt.Sprintf(
-			"non-exempt raw connections diff %.2f%% > %.1f%%", rawTotals.Connections.RelDiffPct, ThresholdConnectionsPct,
+			"non-exempt raw connections diff %+.2f%% (|diff| > %.1f%%)", rawTotals.Connections.RelDiffPct, ThresholdConnectionsPct,
 		))
 	}
 	if truthAdj != nil {
