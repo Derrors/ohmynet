@@ -22,6 +22,7 @@ import { toast } from "sonner";
 import { api, APIError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import {
+  formatM3aWarning,
   m3aApi,
   type ACMEKeyType,
   type CertificateDTO,
@@ -302,7 +303,7 @@ export function CertificatesPage() {
       dns_provider: providerId,
       key_type: keyType,
       deploy_ingress: deployIngress,
-      export_dir: exportEnabled ? exportDir.trim() : "",
+      ...(exportEnabled ? { export_dir: exportDir.trim() } : {}),
     };
     if (editing) {
       updateMutation.mutate({ id: editing.id, body: payload });
@@ -761,7 +762,7 @@ export function CertificatesPage() {
                   className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-amber-900 dark:text-amber-200 space-y-1"
                 >
                   {preview.warnings.map((w, idx) => (
-                    <div key={idx}>• {w}</div>
+                    <div key={idx}>• {formatM3aWarning(t, w)}</div>
                   ))}
                 </div>
               )}

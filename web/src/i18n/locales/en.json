@@ -236,6 +236,11 @@
         "planWarnings": "Pre-Apply Warnings",
         "entryChanges": "Per-Entry Changes",
         "noChanges": "Configuration is already up to date; no writes required.",
+        "sha256Label": "SHA-256: {{hash}}",
+        "beforeHash": "Before: {{hash}}",
+        "afterHash": "After: {{hash}}",
+        "fullFileReplaceNoManagedDiff": "Managed entries have no additions or removals, but this rollback will replace the entire file and revert {{lines}} manually edited line(s) outside managed entries.",
+        "fullFileReplaceGeneric": "Managed entries have no additions or removals, but the file content differs and will be rewritten in full.",
         "confirmApply": "Confirm Apply & Reload",
         "confirmRollback": "Confirm Rollback & Reload",
         "planApplied": "Managed configuration applied and reloaded",
@@ -416,7 +421,9 @@
       "basicAuthPassword": "Password",
       "basicAuthPasswordPlaceholder": "Enter password (server stores bcrypt hash only)",
       "basicAuthBcryptHint": "The server immediately hashes the password with bcrypt before encrypting; plaintext passwords are never stored.",
-      "basicAuthRequired": "Both username and password are required for Basic Auth"
+      "basicAuthRequired": "Both username and password are required for Basic Auth",
+      "systemManagedHint": "System-managed ACME account and TLS private keys have their kind and secret value locked and cannot be edited here.",
+      "systemManagedValueBlocked": "System-managed private key values cannot be edited"
     },
     "audit": {
       "title": "Audit Logs",
@@ -1215,6 +1222,29 @@
       "upstreamNoCredentials": "Upstream URL must not embed credentials",
       "basicAuthRequired": "A basic_auth secret must be selected when access mode is basic_auth",
       "adminUIConfirmRequired": "You must check the confirmation box before enabling allow_admin_ui"
+    },
+    "lanOnlyHostNetworkNotice": "Note: lan_only relies on the real client source IP. Docker deployments must use network_mode: host; bridge port-mapping can rewrite external IPs to 172.x gateway addresses and bypass LAN-only isolation."
+  },
+  "m3aWarnings": {
+    "mihomo": {
+      "reload_tun_interrupt": "Reloading mihomo rebuilds listeners and briefly interrupts active proxy connections and TUN traffic.",
+      "store_selected_disabled": "profile.store-selected is not enabled; proxy group selections may reset on reload. ohmynet will attempt to restore your current selections automatically.",
+      "unmanaged_duplicate_skipped": "An equivalent unmanaged entry \"{{entry}}\" already exists in {{section}}; skipped writing a duplicate.",
+      "fake_ip_whitelist_skipped": "dns.fake-ip-filter-mode is set to whitelist; skipped {{skipped_count}} fake_ip_filter managed entry(ies) and removed {{removed_count}} existing managed line(s) so those domains are not routed into fake-ip.",
+      "enhanced_mode_not_fake_ip": "dns.enhanced-mode is currently \"{{mode}}\" (not fake-ip); fake-ip-filter entries only take effect in fake-ip mode.",
+      "tun_disabled_skipped": "tun.enable is not true in this config; skipped writing tun.route-exclude-address managed entries.",
+      "rollback_reverts_unmanaged": "This rollback replaces the entire file and will also revert {{lines}} manually edited line(s) outside managed entries.",
+      "rollback_db_out_of_sync": "After rollback, the file will be out of sync with the managed entries stored in the database; the next Apply will rewrite them from the database.",
+      "rollback_store_selected_disabled": "profile.store-selected is not enabled in the target snapshot; proxy group selections may reset after rollback and ohmynet will attempt to restore them.",
+      "drift": {
+        "missing_in_file": "Managed entry \"{{rendered}}\" is missing from config.yaml (manually removed or not yet applied).",
+        "modified_externally": "Managed line in config.yaml was modified externally: found \"{{actual}}\", expected \"{{expected}}\".",
+        "orphan_in_file": "Orphaned managed line \"{{rendered}}\" remains in config.yaml and is no longer tracked."
+      }
+    },
+    "acme": {
+      "le_production_rate_limit": "Using Let's Encrypt Production CA; mind rate limits (50 certs/registered domain/week, 5 duplicate certs/week). Use Staging or Pebble for testing.",
+      "export_root_not_set": "Certificate specifies export directory \"{{export_dir}}\", but {{env_var}} is not configured on the server; files will not be exported."
     }
   }
 }

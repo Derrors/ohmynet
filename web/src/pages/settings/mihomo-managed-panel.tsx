@@ -18,6 +18,8 @@ import {
 import { toast } from "sonner";
 import { APIError } from "@/lib/api";
 import {
+  formatM3aDrift,
+  formatM3aWarning,
   m3aApi,
   type ManagedEntryDTO,
   type ManagedEntryInput,
@@ -374,7 +376,9 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
               <span>{t("settings.mihomo.managed.inSync")}</span>
               {drift.file_sha256 && (
                 <span className="ml-auto font-mono opacity-80">
-                  SHA-256: {shortHash(drift.file_sha256)}
+                  {t("settings.mihomo.managed.sha256Label", {
+                    hash: shortHash(drift.file_sha256),
+                  })}
                 </span>
               )}
             </div>
@@ -392,19 +396,22 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
                 </span>
               </div>
               <ul className="space-y-1 pl-5 list-disc">
-                {drift.drifts.map((d, idx) => (
-                  <li key={`${d.type}-${d.section}-${d.value}-${idx}`}>
-                    <Badge
-                      variant="outline"
-                      className="mr-1.5 text-[10px] py-0"
-                    >
-                      {t(`settings.mihomo.managed.driftTypes.${d.type}`)}
-                    </Badge>
-                    <span className="font-mono">{d.section}</span>:{" "}
-                    <span className="font-mono">{d.rendered || d.value}</span>
-                    {d.message ? ` — ${d.message}` : ""}
-                  </li>
-                ))}
+                {drift.drifts.map((d, idx) => {
+                  const detail = formatM3aDrift(t, d);
+                  return (
+                    <li key={`${d.type}-${d.section}-${d.value}-${idx}`}>
+                      <Badge
+                        variant="outline"
+                        className="mr-1.5 text-[10px] py-0"
+                      >
+                        {t(`settings.mihomo.managed.driftTypes.${d.type}`)}
+                      </Badge>
+                      <span className="font-mono">{d.section}</span>:{" "}
+                      <span className="font-mono">{d.rendered || d.value}</span>
+                      {detail ? ` — ${detail}` : ""}
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           )}
@@ -412,7 +419,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
           {drift.warnings && drift.warnings.length > 0 && (
             <div className="rounded-lg border border-border/60 bg-muted/40 px-3 py-2 text-xs text-muted-foreground space-y-0.5">
               {drift.warnings.map((w, idx) => (
-                <div key={idx}>• {w}</div>
+                <div key={idx}>• {formatM3aWarning(t, w)}</div>
               ))}
             </div>
           )}
@@ -732,9 +739,17 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
           {preview && (
             <div className="space-y-3 text-xs">
               <div className="flex flex-wrap gap-3 rounded-lg bg-muted/40 border border-border/50 px-3 py-2 font-mono">
-                <span>Before: {shortHash(preview.before_sha256)}</span>
+                <span>
+                  {t("settings.mihomo.managed.beforeHash", {
+                    hash: shortHash(preview.before_sha256),
+                  })}
+                </span>
                 <span>→</span>
-                <span>After: {shortHash(preview.after_sha256)}</span>
+                <span>
+                  {t("settings.mihomo.managed.afterHash", {
+                    hash: shortHash(preview.after_sha256),
+                  })}
+                </span>
               </div>
 
               {preview.warnings && preview.warnings.length > 0 && (
@@ -748,7 +763,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
                   </div>
                   <ul className="list-disc pl-5 space-y-0.5">
                     {preview.warnings.map((w, idx) => (
-                      <li key={idx}>{w}</li>
+                      <li key={idx}>{formatM3aWarning(t, w)}</li>
                     ))}
                   </ul>
                 </div>
@@ -758,10 +773,23 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
                 <div className="font-medium">
                   {t("settings.mihomo.managed.entryChanges")}
                 </div>
-                {preview.noop || preview.changes.length === 0 ? (
+                {preview.noop ? (
                   <p className="text-muted-foreground py-2">
                     {t("settings.mihomo.managed.noChanges")}
                   </p>
+                ) : preview.changes.length === 0 ? (
+                  <div
+                    role="status"
+                    className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-900 dark:text-amber-200"
+                  >
+                    {preview.unmanaged_changed_lines &&
+                    preview.unmanaged_changed_lines > 0
+                      ? t(
+                          "settings.mihomo.managed.fullFileReplaceNoManagedDiff",
+                          { lines: preview.unmanaged_changed_lines },
+                        )
+                      : t("settings.mihomo.managed.fullFileReplaceGeneric")}
+                  </div>
                 ) : (
                   <div className="max-h-60 overflow-y-auto rounded-lg border border-border/60 divide-y divide-border/50">
                     {preview.changes.map((ch, idx) => (

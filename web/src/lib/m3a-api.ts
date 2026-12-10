@@ -44,6 +44,44 @@ async function m3aRequest<T>(
   return parsed as T;
 }
 
+// ---------- Shared Structured Warnings (M3a M13) ----------
+
+export interface WarningItem {
+  code: string;
+  params?: Record<string, string | number>;
+}
+
+type TranslateFn = (
+  key: string,
+  options?: Record<string, unknown>,
+) => string;
+
+export function formatM3aWarning(
+  t: TranslateFn,
+  warning: WarningItem | string,
+): string {
+  if (typeof warning === "string") {
+    return warning;
+  }
+  return t(`m3aWarnings.${warning.code}`, {
+    ...(warning.params ?? {}),
+    defaultValue: warning.code,
+  });
+}
+
+export function formatM3aDrift(
+  t: TranslateFn,
+  drift: ManagedDriftItem,
+): string {
+  if (drift.code) {
+    return t(`m3aWarnings.${drift.code}`, {
+      ...(drift.params ?? {}),
+      defaultValue: drift.message || drift.code,
+    });
+  }
+  return drift.message || "";
+}
+
 // ---------- Mihomo Managed Config Types (M3a §2) ----------
 
 export type ManagedEntryKind =
@@ -95,7 +133,9 @@ export interface ManagedDriftItem {
   value: string;
   rendered: string;
   owned_by?: string;
-  message: string;
+  code: string;
+  params?: Record<string, string | number>;
+  message?: string;
 }
 
 export interface ManagedObserveReport {
@@ -107,7 +147,7 @@ export interface ManagedObserveReport {
   file_entries: ManagedItemDTO[];
   drifts: ManagedDriftItem[];
   in_sync: boolean;
-  warnings?: string[];
+  warnings?: WarningItem[];
   error?: string;
 }
 
@@ -133,8 +173,9 @@ export interface ManagedPlanPreview {
   before_sha256: string;
   after_sha256: string;
   noop: boolean;
+  unmanaged_changed_lines?: number;
   changes: ManagedEntryChange[];
-  warnings: string[];
+  warnings: WarningItem[];
 }
 
 export interface ReconcileStepResult {
@@ -234,7 +275,7 @@ export interface CertificateIssuePreview {
   challenge_records: string[];
   deploy_ingress: boolean;
   export_dir?: string;
-  warnings?: string[];
+  warnings?: WarningItem[];
 }
 
 export interface CertificateDeleteResponse {

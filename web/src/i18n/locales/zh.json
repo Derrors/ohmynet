@@ -236,6 +236,11 @@
         "planWarnings": "执行前告警",
         "entryChanges": "按条目变更清单",
         "noChanges": "当前配置已是最新，无需写入。",
+        "sha256Label": "SHA-256：{{hash}}",
+        "beforeHash": "变更前：{{hash}}",
+        "afterHash": "变更后：{{hash}}",
+        "fullFileReplaceNoManagedDiff": "托管条目本身没有增删差异，但本次回滚将整份覆盖配置文件，并同时回退托管条目以外的 {{lines}} 行手工修改。",
+        "fullFileReplaceGeneric": "托管条目本身没有增删差异，但文件内容存在变化，确认后将整份写回配置文件。",
         "confirmApply": "确认应用并重载",
         "confirmRollback": "确认回滚并重载",
         "planApplied": "托管配置已应用并重载成功",
@@ -416,7 +421,9 @@
       "basicAuthPassword": "密码",
       "basicAuthPasswordPlaceholder": "输入访问密码（服务端仅保存 bcrypt 哈希）",
       "basicAuthBcryptHint": "密码将在服务端即时计算 bcrypt 哈希后再加密落库，绝不保存明文密码。",
-      "basicAuthRequired": "Basic Auth 凭据需要同时填写用户名和密码"
+      "basicAuthRequired": "Basic Auth 凭据需要同时填写用户名和密码",
+      "systemManagedHint": "系统托管的 ACME 账户私钥与 TLS 证书私钥已锁定类型与密文值，不可通过此表单修改。",
+      "systemManagedValueBlocked": "系统托管私钥不支持修改密文值"
     },
     "audit": {
       "title": "审计日志",
@@ -1215,6 +1222,29 @@
       "upstreamNoCredentials": "上游地址禁止内嵌用户名或密码",
       "basicAuthRequired": "选择 basic_auth 访问控制时必须选择一个 Basic Auth 密钥",
       "adminUIConfirmRequired": "开启允许代理管理界面前必须勾选风险二次确认"
+    },
+    "lanOnlyHostNetworkNotice": "提示：仅局域网 (lan_only) 依赖客户端真实源 IP；容器化部署必须使用 network_mode: host，在 Docker 桥接端口映射下外部请求可能被改写为 172.x 网桥地址导致隔离失效。"
+  },
+  "m3aWarnings": {
+    "mihomo": {
+      "reload_tun_interrupt": "重载配置会使 mihomo 重建监听器，活跃代理连接和 TUN 流量会短暂中断。",
+      "store_selected_disabled": "未开启 profile.store-selected，重载后策略组选择可能重置；应用成功后 ohmynet 将自动尝试恢复当前选择。",
+      "unmanaged_duplicate_skipped": "{{section}} 中已存在未标记的等价条目「{{entry}}」，本次跳过写入。",
+      "fake_ip_whitelist_skipped": "当前 dns.fake-ip-filter-mode 为 whitelist，已跳过写入 {{skipped_count}} 条 fake_ip_filter 托管条目，并清理文件中已有的 {{removed_count}} 条托管条目以避免反向将域名纳入 fake-ip。",
+      "enhanced_mode_not_fake_ip": "当前 dns.enhanced-mode 为「{{mode}}」（非 fake-ip），fake-ip-filter 条目仅在 fake-ip 模式下生效。",
+      "tun_disabled_skipped": "当前配置未启用 tun（tun.enable 非 true），已跳过写入 tun.route-exclude-address 托管条目。",
+      "rollback_reverts_unmanaged": "本次回滚将整份替换配置文件，并同时回退托管条目以外的 {{lines}} 行手工修改。",
+      "rollback_db_out_of_sync": "回滚后配置文件将与数据库中的托管条目列表不同步；下次执行应用时会按当前数据库条目重新写入。",
+      "rollback_store_selected_disabled": "目标快照未开启 profile.store-selected，回滚重载后策略组选择可能重置，ohmynet 将自动尝试恢复。",
+      "drift": {
+        "missing_in_file": "托管条目「{{rendered}}」在配置文件中缺失（可能已被手工删除或尚未应用）。",
+        "modified_externally": "配置文件中的托管行已被外部修改：当前为「{{actual}}」，期望为「{{expected}}」。",
+        "orphan_in_file": "配置文件中存在已不在托管清单里的孤儿托管行「{{rendered}}」。"
+      }
+    },
+    "acme": {
+      "le_production_rate_limit": "正在使用 Let's Encrypt 正式环境（Production），请留意每周 50 张/注册域与每日 5 次重复证书速率限制；测试建议优先使用 Staging 或 Pebble。",
+      "export_root_not_set": "证书配置了导出目录「{{export_dir}}」，但服务端尚未设置环境变量 {{env_var}}，签发后不会写入导出文件。"
     }
   }
 }

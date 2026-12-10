@@ -206,10 +206,11 @@ describe("IngressPage & route validation", () => {
 
     renderIngress();
 
-    // Missing cert route displays red alert badge
+    // Missing cert route displays red alert badge and S9 lan_only host-network notice
     expect(await screen.findByText("nocert.example.com")).toBeInTheDocument();
     const missingBadge = screen.getByText(/缺少证书|No Certificate/);
     expect(missingBadge).toHaveAttribute("data-cert-alert", "red");
+    expect(screen.getByText(/network_mode: host/)).toBeInTheDocument();
 
     // Open New Route dialog
     await user.click(

@@ -122,6 +122,16 @@ describe("CertificatesPage", () => {
         dns_provider_type: "fake",
         challenge_records: ["_acme-challenge.app.example.com"],
         deploy_ingress: true,
+        warnings: [
+          { code: "acme.le_production_rate_limit" },
+          {
+            code: "acme.export_root_not_set",
+            params: {
+              export_dir: "app-cert",
+              env_var: "OHMYNET_CERT_EXPORT_ROOT",
+            },
+          },
+        ],
       });
 
     renderCertificates();
@@ -137,7 +147,7 @@ describe("CertificatesPage", () => {
     expect(screen.getByText(/失败|Failed/)).toBeInTheDocument();
     expect(screen.getByText(/已过期|Expired/)).toBeInTheDocument();
 
-    // Preview issue displays temporary _acme-challenge TXT record
+    // Preview issue displays temporary _acme-challenge TXT record and translated structured warnings
     const previewBtns = screen.getAllByRole("button", {
       name: /预览签发|Preview Issue/,
     });
@@ -145,6 +155,12 @@ describe("CertificatesPage", () => {
     await waitFor(() => expect(previewSpy).toHaveBeenCalledWith("cert-valid"));
     expect(
       await screen.findByText(/TXT _acme-challenge\.app\.example\.com/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/OHMYNET_CERT_EXPORT_ROOT/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/rate limits|速率限制/i),
     ).toBeInTheDocument();
 
     // Close preview modal

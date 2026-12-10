@@ -431,6 +431,16 @@ export function IngressPage() {
             </span>
           </div>
 
+          {routes.some((r) => r.enabled && r.access === "lan_only") && (
+            <div
+              role="note"
+              className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{t("ingress.lanOnlyHostNetworkNotice")}</span>
+            </div>
+          )}
+
           {isAdmin && (
             <form
               onSubmit={handleSettingsSubmit}
@@ -724,6 +734,16 @@ export function IngressPage() {
                   </SelectContent>
                 </Select>
               </div>
+
+              {access === "lan_only" && (
+                <div
+                  role="note"
+                  className="flex items-start gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{t("ingress.lanOnlyHostNetworkNotice")}</span>
+                </div>
+              )}
 
               {access === "basic_auth" && (
                 <div className="space-y-1.5">

@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import "@/i18n";
+import i18n from "@/i18n";
 import { m3aApi } from "@/lib/m3a-api";
 import type { MihomoInstanceDTO } from "@/lib/traffic-types";
 import { MihomoManagedPanel } from "./mihomo-managed-panel";
@@ -34,12 +34,15 @@ function renderPanel(inst: MihomoInstanceDTO = MOCK_INSTANCE) {
 }
 
 describe("MihomoManagedPanel", () => {
-  afterEach(() => {
+  afterEach(async () => {
+    cleanup();
     vi.restoreAllMocks();
+    await i18n.changeLanguage("zh");
   });
 
   it("displays drift alerts, enforces read-only on owned_by entries, and previews & applies plan", async () => {
     const user = userEvent.setup();
+    await i18n.changeLanguage("en");
 
     vi.spyOn(m3aApi, "listManagedEntries").mockResolvedValue({
       items: [
@@ -82,7 +85,8 @@ describe("MihomoManagedPanel", () => {
           kind: "rule_direct",
           value: "app.example.com",
           rendered: "DOMAIN,app.example.com,DIRECT",
-          message: "missing in config.yaml",
+          code: "mihomo.drift.missing_in_file",
+          params: { rendered: "DOMAIN,app.example.com,DIRECT" },
         },
         {
           type: "orphan_in_file",
@@ -90,7 +94,8 @@ describe("MihomoManagedPanel", () => {
           kind: "rule_direct",
           value: "stale.example.com",
           rendered: "DOMAIN,stale.example.com,DIRECT",
-          message: "stale managed line",
+          code: "mihomo.drift.orphan_in_file",
+          params: { rendered: "DOMAIN,stale.example.com,DIRECT" },
         },
       ],
       in_sync: false,
@@ -100,7 +105,7 @@ describe("MihomoManagedPanel", () => {
       items: [
         {
           id: "snap-1",
-          target: "mihomo:test-mihomo:config",
+          target: "mihomo_config:inst-1",
           content_hash: "1111222233334444",
           encrypted: true,
           parent: "",
@@ -139,7 +144,11 @@ describe("MihomoManagedPanel", () => {
           },
         ],
         warnings: [
-          "Reloading mihomo rebuilds listeners and briefly interrupts TUN traffic.",
+          { code: "mihomo.reload_tun_interrupt" },
+          {
+            code: "mihomo.unmanaged_duplicate_skipped",
+            params: { section: "rules", entry: "DOMAIN,dup.example.com,DIRECT" },
+          },
         ],
       });
 
@@ -151,31 +160,36 @@ describe("MihomoManagedPanel", () => {
 
     renderPanel();
 
-    // Entries loaded and drift alert shown
+    // Entries loaded and drift alert shown in English (M13: no hardcoded Chinese!)
     expect(await screen.findByText("app.example.com")).toBeInTheDocument();
     expect(screen.getByText("+.nas.example.com")).toBeInTheDocument();
     expect(screen.getByText(/exposure:exp-1/)).toBeInTheDocument();
 
-    // Drift banner displays both missing & orphan drifts
+    // Drift banner displays translated English drift messages
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("DOMAIN,app.example.com,DIRECT");
-    expect(alert.textContent).toContain("DOMAIN,stale.example.com,DIRECT");
+    expect(alert.textContent).toContain("is missing from config.yaml");
+    expect(alert.textContent).toContain("Orphaned managed line");
+    expect(alert.textContent).not.toMatch(/[一-鿿]/);
 
     // owned_by entry edit/delete buttons are disabled
     const editButtons = screen.getAllByRole("button", {
-      name: /编辑条目|Edit Entry/,
+      name: /Edit Entry/,
     });
     expect(editButtons[0]).toBeEnabled();
     expect(editButtons[1]).toBeDisabled();
 
-    // Click Preview -> Plan modal renders warnings + add/remove entry changes
+    // Click Preview -> Plan modal renders translated English warnings + add/remove entry changes
     await user.click(
-      screen.getByRole("button", { name: /预览变更|Preview Changes/ }),
+      screen.getByRole("button", { name: /Preview Changes/ }),
     );
     await waitFor(() => expect(previewSpy).toHaveBeenCalledWith("inst-1"));
 
     expect(
-      await screen.findByText(/briefly interrupts TUN traffic/i),
+      await screen.findByText(/briefly interrupts active proxy connections/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/An equivalent unmanaged entry "DOMAIN,dup\.example\.com,DIRECT"/),
     ).toBeInTheDocument();
     expect(
       screen.getAllByText("DOMAIN,app.example.com,DIRECT").length,
@@ -183,11 +197,78 @@ describe("MihomoManagedPanel", () => {
 
     // Click Confirm Apply -> sends plan_id
     await user.click(
-      screen.getByRole("button", { name: /确认应用并重载|Confirm Apply & Reload/ }),
+      screen.getByRole("button", { name: /Confirm Apply & Reload/ }),
     );
     await waitFor(() =>
       expect(applySpy).toHaveBeenCalledWith("inst-1", "plan-managed-42"),
     );
+  });
+
+  it("warns explicitly on full-file rollback when managed changes are empty but !noop (M2)", async () => {
+    const user = userEvent.setup();
+    await i18n.changeLanguage("en");
+
+    vi.spyOn(m3aApi, "listManagedEntries").mockResolvedValue({ items: [] });
+    vi.spyOn(m3aApi, "observeManagedDrift").mockResolvedValue({
+      instance_id: "inst-1",
+      instance_name: "test-mihomo",
+      config_path: "/tmp/mihomo/config.yaml",
+      manage_config: true,
+      file_sha256: "aaaa1111bbbb2222",
+      file_entries: [],
+      drifts: [],
+      in_sync: true,
+    });
+    vi.spyOn(m3aApi, "listManagedSnapshots").mockResolvedValue({
+      items: [
+        {
+          id: "snap-rb-1",
+          target: "mihomo_config:inst-1",
+          content_hash: "9999888877776666",
+          encrypted: true,
+          parent: "",
+          created_by: "admin-1",
+          note: "manual snapshot",
+          created: "2026-12-10T01:00:00Z",
+        },
+      ],
+    });
+    vi.spyOn(m3aApi, "previewManagedRollback").mockResolvedValue({
+      plan_id: "plan-rb-99",
+      instance_id: "inst-1",
+      instance_name: "test-mihomo",
+      target: "mihomo:test-mihomo:config",
+      mode: "rollback",
+      rollback_snapshot_id: "snap-rb-1",
+      before_sha256: "aaaa1111bbbb2222",
+      after_sha256: "9999888877776666",
+      noop: false,
+      unmanaged_changed_lines: 3,
+      changes: [],
+      warnings: [
+        { code: "mihomo.reload_tun_interrupt" },
+        { code: "mihomo.rollback_reverts_unmanaged", params: { lines: 3 } },
+        { code: "mihomo.rollback_db_out_of_sync" },
+      ],
+    });
+
+    renderPanel();
+
+    const rbBtn = await screen.findByRole("button", {
+      name: /Rollback to This Version/,
+    });
+    await user.click(rbBtn);
+
+    // Must NOT show "already up to date"; must show explicit full-file revert notice & DB out-of-sync warning
+    expect(
+      await screen.findByText(/replace the entire file and revert 3 manually edited/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/out of sync with the managed entries stored in the database/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/already up to date/i),
+    ).not.toBeInTheDocument();
   });
 
   it("disables Preview button when manage_config is false", async () => {

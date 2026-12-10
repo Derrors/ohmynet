@@ -71,6 +71,11 @@ const SECRET_KINDS = [
   "tls_key",
 ] as const;
 
+const SYSTEM_MANAGED_KINDS = new Set<string>(["acme_account", "tls_key"]);
+const USER_SELECTABLE_KINDS = SECRET_KINDS.filter(
+  (k) => !SYSTEM_MANAGED_KINDS.has(k),
+);
+
 export function SecretsPage() {
   const { t, i18n } = useTranslation();
   const { user } = useAuth();
@@ -216,6 +221,7 @@ export function SecretsPage() {
       setFormError(t("settings.secrets.requiredName"));
       return;
     }
+    const editingSystemManaged = SYSTEM_MANAGED_KINDS.has(editing.kind);
     const payload: {
       name?: string;
       kind?: string;
@@ -223,16 +229,24 @@ export function SecretsPage() {
       value?: string;
     } = {
       name: trimmedName,
-      kind: kind.trim(),
       description: description.trim(),
     };
-    if (finalValue !== "" && !keyMismatch) {
-      payload.value = finalValue;
+    if (!editingSystemManaged) {
+      payload.kind = kind.trim();
+      if (finalValue !== "" && !keyMismatch) {
+        payload.value = finalValue;
+      }
     }
     updateMutation.mutate({ id: editing.id, body: payload });
   };
 
   const saving = createMutation.isPending || updateMutation.isPending;
+  const isEditingSystemManaged = Boolean(
+    editing && SYSTEM_MANAGED_KINDS.has(editing.kind),
+  );
+  const selectableKinds = isEditingSystemManaged
+    ? SECRET_KINDS
+    : USER_SELECTABLE_KINDS;
   const items = secretsQuery.data?.items ?? [];
 
   return (
@@ -449,7 +463,7 @@ export function SecretsPage() {
               <Select
                 value={kind || "generic"}
                 onValueChange={setKind}
-                disabled={saving}
+                disabled={saving || isEditingSystemManaged}
               >
                 <SelectTrigger id="secret-kind">
                   <SelectValue
@@ -457,13 +471,18 @@ export function SecretsPage() {
                   />
                 </SelectTrigger>
                 <SelectContent>
-                  {SECRET_KINDS.map((k) => (
+                  {selectableKinds.map((k) => (
                     <SelectItem key={k} value={k}>
                       {t(`settings.secrets.kinds.${k}`)} ({k})
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
+              {isEditingSystemManaged && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                  {t("settings.secrets.systemManagedHint")}
+                </p>
+              )}
             </div>
 
             <div className="space-y-2">
@@ -532,14 +551,16 @@ export function SecretsPage() {
                   value={value}
                   onChange={(e) => setValue(e.target.value)}
                   placeholder={
-                    keyMismatch
-                      ? t("settings.secrets.valueBlockedPlaceholder")
-                      : editing
-                        ? t("settings.secrets.valueEditPlaceholder")
-                        : t("settings.secrets.valueCreatePlaceholder")
+                    isEditingSystemManaged
+                      ? t("settings.secrets.systemManagedValueBlocked")
+                      : keyMismatch
+                        ? t("settings.secrets.valueBlockedPlaceholder")
+                        : editing
+                          ? t("settings.secrets.valueEditPlaceholder")
+                          : t("settings.secrets.valueCreatePlaceholder")
                   }
                   required={!editing}
-                  disabled={saving || keyMismatch}
+                  disabled={saving || keyMismatch || isEditingSystemManaged}
                 />
               </div>
             )}
