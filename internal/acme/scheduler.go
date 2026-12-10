@@ -12,9 +12,24 @@ import (
 
 const schedulerActor = "system:scheduler"
 
+type schedulerOriginKey struct{}
+
+func withSchedulerOrigin(ctx context.Context) context.Context {
+	return context.WithValue(ctx, schedulerOriginKey{}, true)
+}
+
+func isSchedulerOrigin(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(schedulerOriginKey{}).(bool)
+	return v
+}
+
 // Start 启动 ACME 后台任务：
 // 1. 启动时立即补清 acme_pending_txt 中因上次异常中断而残留的 TXT 记录；
-// 2. 启动周期性自动续签调度器（默认每 12 小时巡检一次）。
+// 2. 启动约 1 分钟后先执行一次自动续签巡检（M5，防止频繁重启导致 12h ticker 永远不触发）；
+// 3. 随后按 renewCheckInterval（默认 12h）周期巡检续签并重试远端 TXT 残留清理（S6）。
 func (s *Service) Start(ctx context.Context) {
 	s.schedMu.Lock()
 	defer s.schedMu.Unlock()
@@ -36,7 +51,17 @@ func (s *Service) Start(ctx context.Context) {
 		}
 		cancelCleanup()
 
-		// 启动后延迟少量时间做一次续签检查，然后按 renewCheckInterval 周期执行
+		// M5：启动延迟（默认 1 分钟）后先检查一次
+		initialTimer := time.NewTimer(s.initialRenewDelay)
+		select {
+		case <-runCtx.Done():
+			initialTimer.Stop()
+			return
+		case <-initialTimer.C:
+			s.RenewDueCertificates(runCtx)
+		}
+
+		// 随后按 renewCheckInterval 周期执行续签巡检与残留 TXT 补清（S6）
 		ticker := time.NewTicker(s.renewCheckInterval)
 		defer ticker.Stop()
 
@@ -45,6 +70,11 @@ func (s *Service) Start(ctx context.Context) {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
+				cCtx, cCancel := context.WithTimeout(runCtx, 60*time.Second)
+				if cleaned := s.CleanupAllPendingTXT(cCtx); cleaned > 0 {
+					s.logger.Info("cleaned up stale pending ACME TXT records during periodic sweep", "count", cleaned)
+				}
+				cCancel()
 				s.RenewDueCertificates(runCtx)
 			}
 		}
@@ -79,6 +109,7 @@ type RenewSummary struct {
 
 // RenewDueCertificates 巡检全部已签发证书，对距 not_after <= RenewBefore（默认 30 天）
 // 且未处于退避期、当日尝试次数未达上限（4 次/日）的证书，以 system:scheduler 身份通过 Executor 自动续签。
+// M9：处理每张证书前在记录锁下重新读取最新数据库状态，防止覆盖并发续签或手工编辑。
 func (s *Service) RenewDueCertificates(ctx context.Context) RenewSummary {
 	var summary RenewSummary
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
@@ -91,19 +122,44 @@ func (s *Service) RenewDueCertificates(ctx context.Context) RenewSummary {
 		return summary
 	}
 
-	now := s.now().UTC()
-	today := now.Format("2006-01-02")
+	certIDs := make([]string, 0, len(recs))
+	for _, r := range recs {
+		certIDs = append(certIDs, r.Id)
+	}
 
-	for _, rec := range recs {
+	for _, certID := range certIDs {
 		if ctx.Err() != nil {
 			break
 		}
 		summary.Checked++
 
-		due, expired := s.evaluateRenewalEligibility(rec, now, today)
-		if expired && rec.GetString("status") == StatusValid {
-			rec.Set("status", StatusExpired)
-			_ = s.app.Save(rec)
+		// M9：每张证书处理前加记录锁重新读取最新记录再判断，避免用过期快照覆写状态
+		now := s.now().UTC()
+		today := now.Format("2006-01-02")
+		due := false
+		markedExpired := false
+
+		recMu := s.recordLockForCert(certID)
+		recMu.Lock()
+		freshRec, findErr := s.findCertRecord(certID)
+		if findErr == nil {
+			var expired bool
+			due, expired = s.evaluateRenewalEligibility(freshRec, now, today)
+			if expired && freshRec.GetString("status") == StatusValid {
+				freshRec.Set("status", StatusExpired)
+				if saveErr := s.app.Save(freshRec); saveErr == nil {
+					markedExpired = true
+				}
+			}
+		}
+		recMu.Unlock()
+
+		if findErr != nil {
+			summary.Skipped++
+			continue
+		}
+		if markedExpired {
+			_ = s.notifyCertUpdated(ctx)
 		}
 		if !due {
 			summary.Skipped++
@@ -111,17 +167,17 @@ func (s *Service) RenewDueCertificates(ctx context.Context) RenewSummary {
 		}
 
 		summary.Attempted++
-		pending, err := s.buildIssuePlan(ctx, rec.Id)
+		pending, err := s.buildIssuePlan(ctx, certID)
 		if err != nil {
-			s.logger.Warn("failed to build ACME renewal plan", "cert_id", rec.Id, "error", err)
+			s.logger.Warn("failed to build ACME renewal plan", "cert_id", certID, "error", err)
 			summary.Failed++
 			continue
 		}
 
-		rep, execErr := s.reconciler.Execute(ctx, schedulerActor, pending.plan)
+		rep, execErr := s.reconciler.Execute(withSchedulerOrigin(ctx), schedulerActor, pending.plan)
 		if execErr != nil || rep == nil || !rep.Success {
 			summary.Failed++
-			s.logger.Warn("scheduled ACME certificate renewal failed", "cert_id", rec.Id, "error", execErr)
+			s.logger.Warn("scheduled ACME certificate renewal failed", "cert_id", certID, "error", execErr)
 			continue
 		}
 		summary.Succeeded++

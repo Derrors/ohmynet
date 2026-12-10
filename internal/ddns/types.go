@@ -52,14 +52,14 @@ var (
 	ErrPlanLocalDrifted = fmt.Errorf("%w: local record changed since preview", ErrPlanDrifted)
 )
 
-// ReferenceError 表示尝试删除仍被 dns_records 引用的服务商或 IP 来源。
+// ReferenceError 表示尝试删除仍被 DDNS 记录或外部模块（如 ACME 证书、待清理 TXT）引用的服务商或 IP 来源。
 type ReferenceError struct {
 	Resource string      `json:"resource"`
 	Records  []RefRecord `json:"referencing_records"`
 }
 
 func (e *ReferenceError) Error() string {
-	return "cannot delete " + e.Resource + ": still referenced by dns records"
+	return "cannot delete " + e.Resource + ": still referenced by active records"
 }
 
 func (e *ReferenceError) Unwrap() error {

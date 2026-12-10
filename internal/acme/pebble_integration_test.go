@@ -81,6 +81,30 @@ func TestPebbleDNS01ZeroLegoDNSQueries(t *testing.T) {
 	go func() { _ = countingSrv.ActivateAndServe() }()
 	defer func() { _ = countingSrv.Shutdown() }()
 
+	// S3 自检 1：直接向计数 DNS 发一次查询，确认计数器确实能统计到
+	probeMsg := new(dns.Msg)
+	probeMsg.SetQuestion("selfcheck.example.com.", dns.TypeTXT)
+	probeClient := &dns.Client{Net: "udp4", Timeout: 2 * time.Second}
+	if _, _, err := probeClient.Exchange(probeMsg, countingAddr); err != nil {
+		t.Fatalf("counting DNS self-check failed: %v", err)
+	}
+	if got := legoDNSQueries.Load(); got != 1 {
+		t.Fatalf("counting DNS self-check expected 1 query, got %d", got)
+	}
+	legoDNSQueries.Store(0)
+
+	// S3 自检 2（反向对照）：打开 CNAME 跟随时，lego 的 GetChallengeInfo 确实会向计数 DNS 发起未绑定查询（计数 > 0）
+	if _, err := dns01.NewChallenge(nil, nil, dns01.AddRecursiveNameservers([]string{countingAddr})); err != nil {
+		t.Fatalf("configure lego recursive nameserver for reverse control: %v", err)
+	}
+	_ = os.Setenv("LEGO_DISABLE_CNAME_SUPPORT", "false")
+	_ = dns01.GetChallengeInfo("test.example.com", "reverse-control-keyauth")
+	if ctrlQueries := legoDNSQueries.Load(); ctrlQueries <= 0 {
+		t.Fatalf("reverse control expected >0 queries when LEGO_DISABLE_CNAME_SUPPORT=false, got %d", ctrlQueries)
+	}
+	_ = os.Setenv("LEGO_DISABLE_CNAME_SUPPORT", "true")
+	legoDNSQueries.Store(0)
+
 	// 初始化完整 PocketBase + core + netx + fake(challtestsrv) + acme
 	dir := t.TempDir()
 	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir})

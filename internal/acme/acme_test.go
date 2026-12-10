@@ -25,6 +25,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
@@ -485,12 +486,13 @@ func TestRenewalSchedulerThresholdBackoffDailyLimitAndSentinel(t *testing.T) {
 	}
 
 	deploy := true
+	exportSub := "renew-app"
 	cert, err := svc.CreateCertificate(ctx, "admin", "127.0.0.1", acme.CertificateInput{
 		Domains:       []string{"renew.example.com"},
 		AccountID:     acc.ID,
 		DNSProviderID: dnsProvID,
 		DeployIngress: &deploy,
-		ExportDir:     "renew-app",
+		ExportDir:     &exportSub,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -662,5 +664,279 @@ func TestRenewalSchedulerThresholdBackoffDailyLimitAndSentinel(t *testing.T) {
 	}
 	if !foundScheduler {
 		t.Fatalf("expected audit log entry from system:scheduler on renewal")
+	}
+}
+
+func TestSchedulerStartRunsInitialCheckWithoutWaiting12Hours(t *testing.T) {
+	env := newACMETestEnv(t, nil)
+	dnsProvID := env.createFakeDNSProvider(t, "fake-start")
+
+	var issuedCount atomic.Int32
+	renewedCh := make(chan struct{}, 2)
+
+	svc, err := acme.NewService(acme.ServiceConfig{
+		App:                env.app,
+		NetMgr:             env.netMgr,
+		Secrets:            env.secrets,
+		Audit:              env.auditSvc,
+		Reconciler:         env.reconciler,
+		Registry:           env.registry,
+		Now:                env.nowFn,
+		InitialRenewDelay:  20 * time.Millisecond,
+		RenewCheckInterval: 12 * time.Hour,
+		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
+			return "https://acme.example.test/acct/start", nil
+		},
+		IssueFunc: func(_ context.Context, req acme.IssueRequest) (*acme.IssueResult, error) {
+			c := issuedCount.Add(1)
+			days := 15
+			if c > 1 {
+				days = 90
+			}
+			certPEM, keyPEM := generateTestCertPair(t, req.Domains, env.nowFn(), env.nowFn().Add(time.Duration(days)*24*time.Hour))
+			if c > 1 {
+				select {
+				case renewedCh <- struct{}{}:
+				default:
+				}
+			}
+			return &acme.IssueResult{CertPEM: certPEM, KeyPEM: keyPEM}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	acc, err := svc.CreateAccount(ctx, "admin", "127.0.0.1", acme.AccountInput{
+		CA:           acme.CACustom,
+		DirectoryURL: "https://127.0.0.1:14000/dir",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := svc.CreateCertificate(ctx, "admin", "127.0.0.1", acme.CertificateInput{
+		Domains:       []string{"startup-renew.example.com"},
+		AccountID:     acc.ID,
+		DNSProviderID: dnsProvID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, err := svc.PreviewIssue(ctx, cert.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ApplyIssue(ctx, "admin", "127.0.0.1", cert.ID, prev.PlanID); err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	svc.Start(runCtx)
+	defer func() {
+		cancel()
+		svc.Stop()
+	}()
+
+	select {
+	case <-renewedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected Start() initial delayed check to renew expiring cert without waiting 12h")
+	}
+}
+
+func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t *testing.T) {
+	env := newACMETestEnv(t, nil)
+	dnsProvID := env.createFakeDNSProvider(t, "fake-m6m9")
+	exportRoot := t.TempDir()
+
+	inIssueCh := make(chan struct{})
+	releaseIssueCh := make(chan struct{})
+	var blockIssue atomic.Bool
+	var reloads atomic.Int32
+
+	svc, err := acme.NewService(acme.ServiceConfig{
+		App:        env.app,
+		NetMgr:     env.netMgr,
+		Secrets:    env.secrets,
+		Audit:      env.auditSvc,
+		Reconciler: env.reconciler,
+		Registry:   env.registry,
+		ExportRoot: exportRoot,
+		Now:        env.nowFn,
+		OnCertUpdated: func(_ context.Context) error {
+			reloads.Add(1)
+			return nil
+		},
+		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
+			return "https://acme.example.test/acct/m6m9", nil
+		},
+		IssueFunc: func(_ context.Context, req acme.IssueRequest) (*acme.IssueResult, error) {
+			if blockIssue.Load() {
+				close(inIssueCh)
+				<-releaseIssueCh
+			}
+			certPEM, keyPEM := generateTestCertPair(t, req.Domains, env.nowFn(), env.nowFn().Add(90*24*time.Hour))
+			return &acme.IssueResult{CertPEM: certPEM, KeyPEM: keyPEM}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	// S5: custom CA 仅允许 https 且规范化尾斜杠
+	if _, _, err := acme.DirectoryURLForCA(acme.CACustom, "http://127.0.0.1:14000/dir"); !errors.Is(err, acme.ErrInvalidInput) {
+		t.Fatalf("expected http custom directory_url rejected, got %v", err)
+	}
+	_, normURL, err := acme.DirectoryURLForCA(acme.CACustom, "https://PEBBLE.TEST:14000/dir/")
+	if err != nil || normURL != "https://pebble.test:14000/dir" {
+		t.Fatalf("expected normalized https directory_url, got %q err=%v", normURL, err)
+	}
+
+	acc, err := svc.CreateAccount(ctx, "admin", "127.0.0.1", acme.AccountInput{
+		CA:           acme.CACustom,
+		DirectoryURL: "https://127.0.0.1:14000/dir/",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	initDir := "initial-export"
+	deployTrue := true
+	cert, err := svc.CreateCertificate(ctx, "admin", "127.0.0.1", acme.CertificateInput{
+		Domains:       []string{"a.example.com"},
+		AccountID:     acc.ID,
+		DNSProviderID: dnsProvID,
+		DeployIngress: &deployTrue,
+		ExportDir:     &initDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// M11: ApplyIssue 不带 plan_id 必须报错，绝不跳过预览
+	if _, err := svc.ApplyIssue(ctx, "admin", "127.0.0.1", cert.ID, ""); !errors.Is(err, acme.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when ApplyIssue called without plan_id, got %v", err)
+	}
+
+	// M9: 签发期间并发修改 export_dir，签发结束后修改不得丢失且会导出到新目录
+	blockIssue.Store(true)
+	prev, err := svc.PreviewIssue(ctx, cert.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		_, applyErr := svc.ApplyIssue(ctx, "admin", "127.0.0.1", cert.ID, prev.PlanID)
+		errCh <- applyErr
+	}()
+
+	<-inIssueCh
+	updatedDir := "concurrent-export"
+	if _, err := svc.UpdateCertificate(ctx, "admin", "127.0.0.1", cert.ID, acme.CertificateInput{
+		ExportDir: &updatedDir,
+	}); err != nil {
+		t.Fatalf("concurrent UpdateCertificate failed: %v", err)
+	}
+	close(releaseIssueCh)
+	if applyErr := <-errCh; applyErr != nil {
+		t.Fatalf("ApplyIssue failed: %v", applyErr)
+	}
+
+	afterIssue, err := svc.GetCertificate(ctx, cert.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterIssue.Status != acme.StatusValid || afterIssue.ExportDir != updatedDir {
+		t.Fatalf("concurrent export_dir edit lost after issuance: status=%s export_dir=%q", afterIssue.Status, afterIssue.ExportDir)
+	}
+	if _, err := os.Stat(filepath.Join(exportRoot, updatedDir, "fullchain.pem")); err != nil {
+		t.Fatalf("expected cert exported to updated export_dir %q: %v", updatedDir, err)
+	}
+
+	// S8: 部分更新省略 ExportDir 时保留原值
+	deployFalse := false
+	partialUpd, err := svc.UpdateCertificate(ctx, "admin", "127.0.0.1", cert.ID, acme.CertificateInput{
+		DeployIngress: &deployFalse,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if partialUpd.ExportDir != updatedDir {
+		t.Fatalf("omitting export_dir in UpdateCertificate should preserve %q, got %q", updatedDir, partialUpd.ExportDir)
+	}
+
+	// M6: 修改 domains / key_type 后状态必须重置为 pending
+	reloadsBefore := reloads.Load()
+	reUpd, err := svc.UpdateCertificate(ctx, "admin", "127.0.0.1", cert.ID, acme.CertificateInput{
+		Domains: []string{"b.example.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reUpd.Status != acme.StatusPending {
+		t.Fatalf("expected status=pending after changing domains, got %q", reUpd.Status)
+	}
+	if reloads.Load() <= reloadsBefore {
+		t.Fatalf("expected OnCertUpdated called when valid cert became pending")
+	}
+
+	// M11: RenewNow 可以不经预览直接执行签发
+	blockIssue.Store(false)
+	if rep, err := svc.RenewNow(ctx, "admin", "127.0.0.1", cert.ID); err != nil || rep == nil || !rep.Success {
+		t.Fatalf("expected RenewNow to succeed without plan_id, got rep=%+v err=%v", rep, err)
+	}
+
+	// M12: 通过 ddns.Service 删除被证书或 pending TXT 引用的 DNS 服务商必须被拒绝
+	ddnsSvc, err := ddns.NewService(ddns.ServiceConfig{
+		App:        env.app,
+		NetMgr:     env.netMgr,
+		Secrets:    env.secrets,
+		Audit:      env.auditSvc,
+		Reconciler: env.reconciler,
+		Registry:   env.registry,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ddnsSvc.RegisterProviderRefChecker(func(c context.Context, pid string) ([]ddns.RefRecord, error) {
+		refs, rErr := svc.FindDNSProviderReferences(c, pid)
+		if rErr != nil {
+			return nil, rErr
+		}
+		out := make([]ddns.RefRecord, 0, len(refs))
+		for _, r := range refs {
+			out = append(out, ddns.RefRecord{ID: r.ID, Zone: r.Zone, Name: r.Name, Type: r.Type})
+		}
+		return out, nil
+	})
+
+	// 1) 有证书引用 -> 拒绝删除
+	if err := ddnsSvc.DeleteProvider(ctx, "admin", "127.0.0.1", dnsProvID); !errors.Is(err, ddns.ErrConflict) {
+		t.Fatalf("expected ErrConflict deleting DNS provider referenced by certificate, got %v", err)
+	}
+
+	// 2) 删除证书但仍存在 acme_pending_txt -> 仍拒绝删除
+	if _, err := svc.DeleteCertificate(ctx, "admin", "127.0.0.1", cert.ID); err != nil {
+		t.Fatal(err)
+	}
+	pendingCol, _ := env.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	ptRec := core.NewRecord(pendingCol)
+	ptRec.Set("provider", dnsProvID)
+	ptRec.Set("zone", "example.com")
+	ptRec.Set("fqdn", "_acme-challenge.b.example.com")
+	ptRec.Set("value", "leftover-val")
+	if err := env.app.Save(ptRec); err != nil {
+		t.Fatal(err)
+	}
+	if err := ddnsSvc.DeleteProvider(ctx, "admin", "127.0.0.1", dnsProvID); !errors.Is(err, ddns.ErrConflict) {
+		t.Fatalf("expected ErrConflict deleting DNS provider referenced by acme_pending_txt, got %v", err)
+	}
+
+	// 3) 清理 pending TXT 后即可正常删除
+	_ = env.app.Delete(ptRec)
+	if err := ddnsSvc.DeleteProvider(ctx, "admin", "127.0.0.1", dnsProvID); err != nil {
+		t.Fatalf("expected DeleteProvider to succeed once no references remain, got %v", err)
 	}
 }

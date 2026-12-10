@@ -44,6 +44,8 @@ const (
 	DefaultRenewBefore = 30 * 24 * time.Hour
 	// DefaultRenewCheckInterval 默认每 12 小时巡检一次待续签证书。
 	DefaultRenewCheckInterval = 12 * time.Hour
+	// DefaultInitialRenewDelay 默认服务启动后首次续签检查的延迟时长（1 分钟，M5）。
+	DefaultInitialRenewDelay = 1 * time.Minute
 	// DefaultPlanTTL 默认预览 Plan 有效期。
 	DefaultPlanTTL = 10 * time.Minute
 	// MaxDailyAttempts 单张证书每 UTC 自然日最多尝试签发/续签次数（防撞 CA 限频）。
@@ -55,7 +57,29 @@ const (
 
 	// EnvCertExportRoot 指定允许导出证书文件的根目录；未设置时禁用文件导出。
 	EnvCertExportRoot = "OHMYNET_CERT_EXPORT_ROOT"
+
+	// 结构化告警码（M13：由前端按当前语言环境翻译）。
+	WarnLEProductionRateLimit = "acme.le_production_rate_limit"
+	WarnExportRootNotSet      = "acme.export_root_not_set"
 )
+
+// WarningItem 表示 ACME 签发预览中的结构化告警（告警码 + 参数，M13）。
+type WarningItem struct {
+	Code   string         `json:"code"`
+	Params map[string]any `json:"params,omitempty"`
+}
+
+// FormatPlanWarns 将结构化告警转换为 Plan.Warns 使用的纯代码列表。
+func FormatPlanWarns(items []WarningItem) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, w := range items {
+		out = append(out, w.Code)
+	}
+	return out
+}
 
 var (
 	// ErrNotFound 表示请求的 ACME 账户或证书记录不存在。
@@ -130,34 +154,35 @@ type CertificateDTO struct {
 }
 
 // CertificateInput 为创建/更新证书配置的请求体。
+// ExportDir 使用指针以支持部分更新语义（省略字段时保留原值，显式传 "" 时清空，S8）。
 type CertificateInput struct {
 	Domains       []string `json:"domains"`
 	AccountID     string   `json:"account"`
 	DNSProviderID string   `json:"dns_provider"`
 	KeyType       string   `json:"key_type,omitempty"`
 	DeployIngress *bool    `json:"deploy_ingress,omitempty"`
-	ExportDir     string   `json:"export_dir,omitempty"`
+	ExportDir     *string  `json:"export_dir,omitempty"`
 }
 
 // IssuePreviewResponse 为签发/续签 Plan 预览响应（绝不含私钥）。
 type IssuePreviewResponse struct {
-	PlanID           string   `json:"plan_id"`
-	ExpiresAt        string   `json:"expires_at"`
-	CertificateID    string   `json:"certificate_id"`
-	Domains          []string `json:"domains"`
-	CA               string   `json:"ca"`
-	DirectoryURL     string   `json:"directory_url"`
-	DNSProviderID    string   `json:"dns_provider_id"`
-	DNSProviderName  string   `json:"dns_provider_name"`
-	DNSProviderType  string   `json:"dns_provider_type"`
-	ChallengeRecords []string `json:"challenge_records"`
-	DeployIngress    bool     `json:"deploy_ingress"`
-	ExportDir        string   `json:"export_dir,omitempty"`
-	Warnings         []string `json:"warnings,omitempty"`
-	Plan             any      `json:"plan"`
+	PlanID           string        `json:"plan_id"`
+	ExpiresAt        string        `json:"expires_at"`
+	CertificateID    string        `json:"certificate_id"`
+	Domains          []string      `json:"domains"`
+	CA               string        `json:"ca"`
+	DirectoryURL     string        `json:"directory_url"`
+	DNSProviderID    string        `json:"dns_provider_id"`
+	DNSProviderName  string        `json:"dns_provider_name"`
+	DNSProviderType  string        `json:"dns_provider_type"`
+	ChallengeRecords []string      `json:"challenge_records"`
+	DeployIngress    bool          `json:"deploy_ingress"`
+	ExportDir        string        `json:"export_dir,omitempty"`
+	Warnings         []WarningItem `json:"warnings,omitempty"`
+	Plan             any           `json:"plan"`
 }
 
-// DirectoryURLForCA 根据 CA 类型规范化并校验 ACME directory URL。
+// DirectoryURLForCA 根据 CA 类型规范化并校验 ACME directory URL（S5：自定义 CA 仅允许 https 且规范化 URL）。
 func DirectoryURLForCA(ca, customURL string) (string, string, error) {
 	normCA := strings.ToLower(strings.TrimSpace(ca))
 	switch normCA {
@@ -175,11 +200,17 @@ func DirectoryURLForCA(ca, customURL string) (string, string, error) {
 			return "", "", fmt.Errorf("%w: invalid custom directory_url %q", ErrInvalidInput, customURL)
 		}
 		scheme := strings.ToLower(u.Scheme)
-		if scheme != "https" && scheme != "http" {
-			return "", "", fmt.Errorf("%w: directory_url scheme must be https or http", ErrInvalidInput)
+		if scheme != "https" {
+			return "", "", fmt.Errorf("%w: custom directory_url scheme must be https", ErrInvalidInput)
 		}
 		if u.User != nil {
 			return "", "", fmt.Errorf("%w: directory_url must not embed credentials", ErrInvalidInput)
+		}
+		u.Scheme = "https"
+		u.Host = strings.ToLower(u.Host)
+		u.Fragment = ""
+		if len(u.Path) > 1 {
+			u.Path = strings.TrimRight(u.Path, "/")
 		}
 		return CACustom, u.String(), nil
 	default:

@@ -3,6 +3,7 @@ package acme
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/secret"
@@ -137,7 +138,12 @@ type applyIssueRequest struct {
 
 func (s *Service) handleApplyIssue(e *core.RequestEvent) error {
 	var req applyIssueRequest
-	_ = e.BindBody(&req)
+	if err := e.BindBody(&req); err != nil {
+		return e.BadRequestError("invalid request body", nil)
+	}
+	if strings.TrimSpace(req.PlanID) == "" {
+		return e.BadRequestError("plan_id is required; preview issuance first", nil)
+	}
 	rep, err := s.ApplyIssue(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"), req.PlanID)
 	if err != nil {
 		if rep != nil {
@@ -149,7 +155,7 @@ func (s *Service) handleApplyIssue(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleRenewNow(e *core.RequestEvent) error {
-	rep, err := s.ApplyIssue(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"), "")
+	rep, err := s.RenewNow(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"))
 	if err != nil {
 		if rep != nil {
 			return e.JSON(http.StatusConflict, rep)

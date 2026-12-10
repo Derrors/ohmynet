@@ -351,8 +351,8 @@ func (p *AliyunProvider) Upsert(ctx context.Context, rec Record) (Record, error)
 		return Record{}, err
 	}
 	ttl := rec.TTL
-	if ttl <= 0 {
-		ttl = 600 // 阿里云免费版默认最低 TTL 为 600 秒
+	if ttl < 600 {
+		ttl = 600 // 阿里云免费版最低 TTL 为 600 秒（M8）
 	}
 	recType := strings.ToUpper(strings.TrimSpace(rec.Type))
 	val := strings.TrimSpace(rec.Value)
@@ -428,8 +428,8 @@ func (p *AliyunProvider) AddTXT(ctx context.Context, zone, fqdn, value string, t
 	if val == "" {
 		return fmt.Errorf("aliyun AddTXT: value is required")
 	}
-	if ttl <= 0 {
-		ttl = 600
+	if ttl < 600 {
+		ttl = 600 // 阿里云免费版最低 TTL 为 600 秒（M8）
 	}
 	var resp aliyunRecordIDResp
 	err = p.doAction(ctx, "AddDomainRecord", map[string]string{

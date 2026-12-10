@@ -52,6 +52,7 @@ type dns01ChallengeProvider struct {
 	providerType       string
 	certID             string
 	authNSOverride     string
+	nsPortFn           func(nsHost string) string // 仅 package 内部单元测试覆盖权威 NS 端口（生产始终为 "53"）
 	propagationTimeout time.Duration
 	pollingInterval    time.Duration
 	logger             *slog.Logger
@@ -164,21 +165,25 @@ func (p *dns01ChallengeProvider) CleanUp(domain, _ /*token*/, keyAuth string) er
 
 // PreCheck 供 dns01.WrapPreCheck 使用：完全替代 lego 默认传播检查，绝不调用 lego 内置 precheck 回调。
 // 通过 netx.Resolver 向 zone 的全部权威 NS 发起绑定源地址的 TXT 查询，所有权威 NS 均返回期望值方可通过。
+// M7：若 ctx 已取消或超时，返回 (true, ctx.Err()) 使 lego wait.For 立即停止轮询。
 func (p *dns01ChallengeProvider) PreCheck(domain, fqdn, value string, _ dns01.PreCheckFunc) (bool, error) {
 	if err := p.ctx.Err(); err != nil {
-		return false, err
+		return true, err
 	}
 	cleanFQDN := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fqdn)), ".")
 	wantVal := provider.NormalizeTXTValue(value)
 	if cleanFQDN == "" || wantVal == "" {
-		return false, fmt.Errorf("invalid ACME precheck target fqdn=%q", fqdn)
+		return true, fmt.Errorf("invalid ACME precheck target fqdn=%q", fqdn)
 	}
 
-	resolver := p.netMgr.Resolver(5 * time.Second)
+	// S7：单次 NS 探测使用 2.5s 超时避免黑洞 IP 拖慢轮询，并在无全局 IPv6 出口时跳过非回环 IPv6 NS IP
+	resolver := p.netMgr.Resolver(2500 * time.Millisecond)
 	if p.authNSOverride != "" {
 		vals, err := resolver.LookupTXTAtServer(p.ctx, p.authNSOverride, cleanFQDN)
+		if p.ctx.Err() != nil {
+			return true, p.ctx.Err()
+		}
 		if err != nil {
-			// 等待传播，不中断轮询
 			return false, nil
 		}
 		return txtValuesContain(vals, wantVal), nil
@@ -186,21 +191,47 @@ func (p *dns01ChallengeProvider) PreCheck(domain, fqdn, value string, _ dns01.Pr
 
 	base := normalizeChallengeBaseDomain(domain)
 	zone, nsHosts, err := discoverZoneAndNS(p.ctx, base, resolver)
+	if p.ctx.Err() != nil {
+		return true, p.ctx.Err()
+	}
 	if err != nil || len(nsHosts) == 0 {
 		p.logger.Debug("acme precheck waiting for authoritative NS lookup", "domain", domain, "zone", zone, "error", err)
 		return false, nil
 	}
 
+	hasV6 := p.netMgr.HasIPv6Source()
 	for _, nsHost := range nsHosts {
+		if p.ctx.Err() != nil {
+			return true, p.ctx.Err()
+		}
 		ips, ipErr := resolver.LookupIP(p.ctx, nsHost, netx.FamilyAny)
+		if p.ctx.Err() != nil {
+			return true, p.ctx.Err()
+		}
 		if ipErr != nil || len(ips) == 0 {
 			p.logger.Debug("acme precheck failed to resolve NS IP", "ns", nsHost, "error", ipErr)
 			return false, nil
 		}
 		nsMatched := false
 		for _, ip := range ips {
-			serverAddr := net.JoinHostPort(ip.String(), "53")
+			if p.ctx.Err() != nil {
+				return true, p.ctx.Err()
+			}
+			// S7：本机无 IPv6 出口源地址时，跳过非回环 IPv6 NS IP 以免白等超时
+			if ip.Is6() && !ip.IsLoopback() && !hasV6 {
+				continue
+			}
+			port := "53"
+			if p.nsPortFn != nil {
+				if customPort := p.nsPortFn(nsHost); customPort != "" {
+					port = customPort
+				}
+			}
+			serverAddr := net.JoinHostPort(ip.String(), port)
 			vals, qErr := resolver.LookupTXTAtServer(p.ctx, serverAddr, cleanFQDN)
+			if p.ctx.Err() != nil {
+				return true, p.ctx.Err()
+			}
 			if qErr != nil {
 				continue
 			}

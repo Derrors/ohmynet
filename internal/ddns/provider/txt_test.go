@@ -191,6 +191,24 @@ func TestAliyunTXTCoexistenceAndExactValueRemoval(t *testing.T) {
 
 		switch action {
 		case "AddDomainRecord":
+			ttlVal := 0
+			if rawTTL := q.Get("TTL"); rawTTL != "" {
+				for _, ch := range rawTTL {
+					if ch >= '0' && ch <= '9' {
+						ttlVal = ttlVal*10 + int(ch-'0')
+					}
+				}
+			}
+			// M8：模拟阿里云真实校验，低于 600 的 TTL 返回 InvalidTTL.ValueOutOfRange 错误
+			if ttlVal < 600 || ttlVal > 86400 {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"RequestId": "req-ttl-err",
+					"Code":      "InvalidTTL.ValueOutOfRange",
+					"Message":   "The TTL value is out of range [600, 86400].",
+				})
+				return
+			}
 			seq++
 			id := "ali-rec-" + string(rune('0'+seq))
 			records[id] = aliRec{
@@ -199,7 +217,7 @@ func TestAliyunTXTCoexistenceAndExactValueRemoval(t *testing.T) {
 				RR:         q.Get("RR"),
 				Type:       q.Get("Type"),
 				Value:      q.Get("Value"),
-				TTL:        600,
+				TTL:        ttlVal,
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"RequestId": "req-1", "RecordId": id})
 		case "DescribeSubDomainRecords":
@@ -241,16 +259,22 @@ func TestAliyunTXTCoexistenceAndExactValueRemoval(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	if err := ali.AddTXT(ctx, "example.com", "_acme-challenge.example.com", "ali-token-A", 600); err != nil {
-		t.Fatalf("AddTXT A: %v", err)
+	// M8：传入 ACME 默认的 ttl=60，AliyunProvider 必须自动钳位到 600 秒，否则上面的模拟服务会返回 400 InvalidTTL.ValueOutOfRange
+	if err := ali.AddTXT(ctx, "example.com", "_acme-challenge.example.com", "ali-token-A", 60); err != nil {
+		t.Fatalf("AddTXT A with ttl=60 (should clamp to 600): %v", err)
 	}
-	if err := ali.AddTXT(ctx, "example.com", "_acme-challenge.example.com", "ali-token-B", 600); err != nil {
-		t.Fatalf("AddTXT B: %v", err)
+	if err := ali.AddTXT(ctx, "example.com", "_acme-challenge.example.com", "ali-token-B", 60); err != nil {
+		t.Fatalf("AddTXT B with ttl=60 (should clamp to 600): %v", err)
 	}
 
 	mu.Lock()
 	if len(records) != 2 {
 		t.Fatalf("expected 2 Aliyun TXT records, got %d", len(records))
+	}
+	for _, rec := range records {
+		if rec.TTL != 600 {
+			t.Fatalf("expected Aliyun TXT TTL clamped to 600, got %d", rec.TTL)
+		}
 	}
 	for _, act := range actions {
 		if act == "UpdateDomainRecord" {
