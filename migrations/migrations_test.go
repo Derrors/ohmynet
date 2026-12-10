@@ -193,10 +193,113 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate non-empty device mac")
 	}
 
-	// 验证回滚后再迁移可正常执行（含 M3a、M2b 设备、M2a 密钥补写、M2a 实例、M1 与 M0 全部迁移）。
+	// 验证 M3b 新增的 frp_servers / frp_proxies / frp_visitors 集合、字段清单、唯一索引及 mihomo_instances.auto_apply_owned。
+	if mihomoCol.Fields.GetByName("auto_apply_owned") == nil {
+		t.Fatalf("mihomo_instances collection missing expected field auto_apply_owned")
+	}
+	frpSrvCol, err := app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	if err != nil {
+		t.Fatalf("frp_servers collection missing: %v", err)
+	}
+	if frpSrvCol.ListRule != nil || frpSrvCol.ViewRule != nil || frpSrvCol.CreateRule != nil || frpSrvCol.UpdateRule != nil || frpSrvCol.DeleteRule != nil {
+		t.Fatalf("expected frp_servers API rules to be locked (nil)")
+	}
+	for _, fieldName := range []string{
+		"name", "server_addr", "server_port", "user", "auth_method", "auth_secret", "auth_config",
+		"transport", "log_config", "metadatas", "tls_client_key", "tls_client_cert", "tls_trusted_ca",
+		"description", "enabled", "auto_start", "owned_by", "status", "last_error", "resolved_ips", "resolved_at", "bound_local_ip",
+	} {
+		if frpSrvCol.Fields.GetByName(fieldName) == nil {
+			t.Fatalf("frp_servers collection missing expected field %q", fieldName)
+		}
+	}
+	fs1 := core.NewRecord(frpSrvCol)
+	fs1.Set("name", "vps-alpha")
+	fs1.Set("server_addr", "198.51.100.10")
+	fs1.Set("server_port", 7000)
+	fs1.Set("auth_method", "token")
+	if err := app.Save(fs1); err != nil {
+		t.Fatalf("save first frp_server: %v", err)
+	}
+	fs2 := core.NewRecord(frpSrvCol)
+	fs2.Set("name", "vps-alpha")
+	fs2.Set("server_addr", "198.51.100.11")
+	fs2.Set("server_port", 7000)
+	fs2.Set("auth_method", "token")
+	if err := app.Save(fs2); err == nil {
+		t.Fatalf("expected unique constraint failure on duplicate frp_servers name")
+	}
+
+	frpProxyCol, err := app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+	if err != nil {
+		t.Fatalf("frp_proxies collection missing: %v", err)
+	}
+	for _, fieldName := range []string{
+		"server", "name", "proxy_type", "local_ip", "local_port", "remote_port", "subdomain",
+		"custom_domains", "transport", "plugin", "secret_key", "http_password", "plugin_password", "plugin_tls_key",
+		"allow_users", "health_check", "options", "description", "enabled", "boot_status", "last_error", "owned_by",
+	} {
+		if frpProxyCol.Fields.GetByName(fieldName) == nil {
+			t.Fatalf("frp_proxies collection missing expected field %q", fieldName)
+		}
+	}
+	fp1 := core.NewRecord(frpProxyCol)
+	fp1.Set("server", fs1.Id)
+	fp1.Set("name", "ssh")
+	fp1.Set("proxy_type", "tcp")
+	if err := app.Save(fp1); err != nil {
+		t.Fatalf("save first frp_proxy: %v", err)
+	}
+	fp2 := core.NewRecord(frpProxyCol)
+	fp2.Set("server", fs1.Id)
+	fp2.Set("name", "ssh")
+	fp2.Set("proxy_type", "tcp")
+	if err := app.Save(fp2); err == nil {
+		t.Fatalf("expected unique constraint failure on duplicate frp_proxies (server, name)")
+	}
+
+	frpVisitorCol, err := app.FindCollectionByNameOrId(migrations.CollectionFRPVisitors)
+	if err != nil {
+		t.Fatalf("frp_visitors collection missing: %v", err)
+	}
+	for _, fieldName := range []string{
+		"server", "name", "visitor_type", "server_name", "server_user", "secret_key", "bind_addr",
+		"bind_port", "keep_tunnel_open", "fallback_to", "fallback_timeout_ms", "transport", "description", "enabled", "owned_by",
+	} {
+		if frpVisitorCol.Fields.GetByName(fieldName) == nil {
+			t.Fatalf("frp_visitors collection missing expected field %q", fieldName)
+		}
+	}
+	fv1 := core.NewRecord(frpVisitorCol)
+	fv1.Set("server", fs1.Id)
+	fv1.Set("name", "nas-stcp")
+	fv1.Set("visitor_type", "stcp")
+	fv1.Set("server_name", "nas-priv")
+	if err := app.Save(fv1); err != nil {
+		t.Fatalf("save first frp_visitor: %v", err)
+	}
+	fv2 := core.NewRecord(frpVisitorCol)
+	fv2.Set("server", fs1.Id)
+	fv2.Set("name", "nas-stcp")
+	fv2.Set("visitor_type", "stcp")
+	fv2.Set("server_name", "nas-priv")
+	if err := app.Save(fv2); err == nil {
+		t.Fatalf("expected unique constraint failure on duplicate frp_visitors (server, name)")
+	}
+
+	// 验证回滚后再迁移可正常执行（含 M3b、M3a、M2b 设备、M2a 密钥补写、M2a 实例、M1 与 M0 全部迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(6); err != nil {
+	if _, err := runner.Down(7); err != nil {
 		t.Fatalf("migration down: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPServers); err == nil {
+		t.Fatalf("expected frp_servers collection to be deleted on down migration")
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPProxies); err == nil {
+		t.Fatalf("expected frp_proxies collection to be deleted on down migration")
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPVisitors); err == nil {
+		t.Fatalf("expected frp_visitors collection to be deleted on down migration")
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes); err == nil {
 		t.Fatalf("expected ingress_routes collection to be deleted on down migration")
@@ -230,6 +333,15 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes); err != nil {
 		t.Fatalf("expected ingress_routes collection after re-up: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPServers); err != nil {
+		t.Fatalf("expected frp_servers collection after re-up: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPProxies); err != nil {
+		t.Fatalf("expected frp_proxies collection after re-up: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPVisitors); err != nil {
+		t.Fatalf("expected frp_visitors collection after re-up: %v", err)
 	}
 }
 

@@ -1,0 +1,343 @@
+package managed
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+// OwnerEntrySpec 描述由外部模块（如 tunnel 的 frp_server:<id>）声明的一条期望托管条目。
+type OwnerEntrySpec struct {
+	Kind  string
+	Value string
+	Note  string
+}
+
+// OwnerSyncInstanceResult 描述单个受管 mihomo 实例同步外部所有者条目后的结果。
+type OwnerSyncInstanceResult struct {
+	InstanceID      string        `json:"instance_id"`
+	InstanceName    string        `json:"instance_name"`
+	Added           int           `json:"added"`
+	Removed         int           `json:"removed"`
+	SkippedConflict int           `json:"skipped_conflict"`
+	PlanID          string        `json:"plan_id,omitempty"`
+	HasChanges      bool          `json:"has_changes"`
+	AutoApplied     bool          `json:"auto_applied"`
+	Warnings        []WarningItem `json:"warnings,omitempty"`
+	PlanError       string        `json:"plan_error,omitempty"`
+	ApplyError      string        `json:"apply_error,omitempty"`
+}
+
+// OwnerSyncResult 汇总一次 OwnerSync 对全部 mihomo 实例的同步结果。
+type OwnerSyncResult struct {
+	Owner          string                    `json:"owner"`
+	ManagedCount   int                       `json:"managed_count"`
+	UnmanagedCount int                       `json:"unmanaged_count"`
+	Instances      []OwnerSyncInstanceResult `json:"instances"`
+}
+
+// ManagedStatusInstance 描述单个 mihomo 实例的托管状态与待应用变更摘要。
+type ManagedStatusInstance struct {
+	InstanceID         string        `json:"instance_id"`
+	InstanceName       string        `json:"instance_name"`
+	ManageConfig       bool          `json:"manage_config"`
+	AutoApplyOwned     bool          `json:"auto_apply_owned"`
+	Enabled            bool          `json:"enabled"`
+	HasPendingChanges  bool          `json:"has_pending_changes"`
+	PendingChangeCount int           `json:"pending_change_count"`
+	Warnings           []WarningItem `json:"warnings,omitempty"`
+	Error              string        `json:"error,omitempty"`
+}
+
+// ManagedStatusSummary 汇总全局 mihomo 托管配置状态，供 tunnel 页和托管页展示「有待应用的变更」或「未启用托管」提示。
+type ManagedStatusSummary struct {
+	TotalInstances       int                     `json:"total_instances"`
+	ManagedInstances     int                     `json:"managed_instances"`
+	UnmanagedInstances   int                     `json:"unmanaged_instances"`
+	PendingInstances     int                     `json:"pending_instances"`
+	HasAnyPendingChanges bool                    `json:"has_any_pending_changes"`
+	Instances            []ManagedStatusInstance `json:"instances"`
+}
+
+type normalizedOwnerEntry struct {
+	kind  string
+	value string
+	note  string
+}
+
+func normalizeOwnerEntries(entries []OwnerEntrySpec) ([]normalizedOwnerEntry, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	seen := make(map[entryKey]struct{}, len(entries))
+	out := make([]normalizedOwnerEntry, 0, len(entries))
+	for _, raw := range entries {
+		kind, normVal, err := ValidateAndNormalizeEntry(raw.Kind, raw.Value)
+		if err != nil {
+			return nil, err
+		}
+		k := entryKey{kind: kind, value: normVal}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, normalizedOwnerEntry{
+			kind:  kind,
+			value: normVal,
+			note:  strings.TrimSpace(raw.Note),
+		})
+	}
+	return out, nil
+}
+
+// OwnerSync 将指定外部所有者（例如 "frp_server:<id>"）的期望托管条目同步到所有开启 manage_config=true 的 mihomo 实例。
+//   - 不直接允许外部模块读写 mihomo_managed_entries 表（遵循 design §9 模块边界）；
+//   - 对 manage_config=false 的实例跳过且不写库；
+//   - 默认仅写库并生成 Plan 供用户预览确认，不自动 Apply；
+//   - 若某实例显式开启了 auto_apply_owned=true 且 Plan 有变更，则以 actor（如 "system:tunnel"）经由 Reconciler 自动 Apply 并写审计。
+func (s *Service) OwnerSync(ctx context.Context, actor, owner string, entries []OwnerEntrySpec) (*OwnerSyncResult, error) {
+	cleanOwner := strings.TrimSpace(owner)
+	if cleanOwner == "" {
+		return nil, fmt.Errorf("%w: owner is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		actor = "system:" + cleanOwner
+	}
+	normEntries, err := normalizeOwnerEntries(entries)
+	if err != nil {
+		return nil, err
+	}
+
+	instCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	if err != nil {
+		return nil, err
+	}
+	var instances []*core.Record
+	if err := s.app.RecordQuery(instCol).OrderBy("created ASC", "id ASC").All(&instances); err != nil {
+		return nil, err
+	}
+
+	res := &OwnerSyncResult{
+		Owner:     cleanOwner,
+		Instances: make([]OwnerSyncInstanceResult, 0, len(instances)),
+	}
+	for _, inst := range instances {
+		if !inst.GetBool("manage_config") {
+			res.UnmanagedCount++
+			continue
+		}
+		res.ManagedCount++
+		instRes, syncErr := s.syncOwnerForInstance(ctx, actor, inst, cleanOwner, normEntries)
+		if syncErr != nil {
+			return nil, syncErr
+		}
+		res.Instances = append(res.Instances, *instRes)
+	}
+	return res, nil
+}
+
+// OwnerSyncInstance 将指定外部所有者的期望条目同步到单个 mihomo 实例（常用于实例从 manage_config=false 切到 true 时补齐）。
+func (s *Service) OwnerSyncInstance(ctx context.Context, actor, instanceID, owner string, entries []OwnerEntrySpec) (*OwnerSyncInstanceResult, error) {
+	cleanOwner := strings.TrimSpace(owner)
+	if cleanOwner == "" {
+		return nil, fmt.Errorf("%w: owner is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		actor = "system:" + cleanOwner
+	}
+	normEntries, err := normalizeOwnerEntries(entries)
+	if err != nil {
+		return nil, err
+	}
+	inst, err := s.findInstanceRecord(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	if !inst.GetBool("manage_config") {
+		return &OwnerSyncInstanceResult{
+			InstanceID:   inst.Id,
+			InstanceName: inst.GetString("name"),
+		}, nil
+	}
+	return s.syncOwnerForInstance(ctx, actor, inst, cleanOwner, normEntries)
+}
+
+func (s *Service) syncOwnerForInstance(
+	ctx context.Context,
+	actor string,
+	inst *core.Record,
+	owner string,
+	desired []normalizedOwnerEntry,
+) (*OwnerSyncInstanceResult, error) {
+	out := &OwnerSyncInstanceResult{
+		InstanceID:   inst.Id,
+		InstanceName: inst.GetString("name"),
+	}
+
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	if err != nil {
+		return nil, err
+	}
+
+	desiredMap := make(map[entryKey]normalizedOwnerEntry, len(desired))
+	for _, d := range desired {
+		desiredMap[entryKey{kind: d.kind, value: d.value}] = d
+	}
+
+	if err := s.app.RunInTransaction(func(txApp core.App) error {
+		var existingAll []*core.Record
+		if err := txApp.RecordQuery(col).
+			Where(dbx.HashExp{"instance": inst.Id}).
+			OrderBy("created ASC", "id ASC").
+			All(&existingAll); err != nil {
+			return err
+		}
+
+		byKey := make(map[entryKey]*core.Record, len(existingAll))
+		ownedByMe := make(map[entryKey]*core.Record)
+		for _, r := range existingAll {
+			k := entryKey{kind: r.GetString("kind"), value: r.GetString("value")}
+			byKey[k] = r
+			if strings.TrimSpace(r.GetString("owned_by")) == owner {
+				ownedByMe[k] = r
+			}
+		}
+
+		// 1. 删除本 owner 不再需要的条目
+		for k, r := range ownedByMe {
+			if _, stillWanted := desiredMap[k]; !stillWanted {
+				if err := txApp.Delete(r); err != nil {
+					return fmt.Errorf("delete stale owned entry (%s, %s): %w", k.kind, k.value, err)
+				}
+				delete(byKey, k)
+				out.Removed++
+			}
+		}
+
+		// 2. 新增或更新期望条目；若同 (instance, kind, value) 已由手动或其他 owner 持有，跳过避免冲突与覆盖
+		for _, d := range desired {
+			k := entryKey{kind: d.kind, value: d.value}
+			if existing, exists := byKey[k]; exists {
+				if strings.TrimSpace(existing.GetString("owned_by")) != owner {
+					out.SkippedConflict++
+					continue
+				}
+				if existing.GetString("note") != d.note || !existing.GetBool("enabled") {
+					existing.Set("note", d.note)
+					existing.Set("enabled", true)
+					if err := txApp.Save(existing); err != nil {
+						return fmt.Errorf("update owned entry (%s, %s): %w", d.kind, d.value, err)
+					}
+				}
+				continue
+			}
+
+			rec := core.NewRecord(col)
+			rec.Set("instance", inst.Id)
+			rec.Set("kind", d.kind)
+			rec.Set("value", d.value)
+			rec.Set("owned_by", owner)
+			rec.Set("note", d.note)
+			rec.Set("enabled", true)
+			if err := txApp.Save(rec); err != nil {
+				return fmt.Errorf("create owned entry (%s, %s): %w", d.kind, d.value, err)
+			}
+			byKey[k] = rec
+			out.Added++
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	if out.Added > 0 || out.Removed > 0 {
+		s.recordAudit(ctx, audit.Event{
+			Actor:  actor,
+			Action: "mihomo.managed.owner_sync",
+			Target: targetForInstance(inst.GetString("name")),
+			Result: audit.ResultOK,
+			Detail: map[string]any{
+				"instance_id":      inst.Id,
+				"owner":            owner,
+				"added":            out.Added,
+				"removed":          out.Removed,
+				"skipped_conflict": out.SkippedConflict,
+				"desired_count":    len(desired),
+			},
+			IP: "127.0.0.1",
+		})
+	}
+
+	// 只生成 Plan，不自动 Apply（除非实例显式开启 auto_apply_owned=true）
+	preview, planErr := s.PreviewApply(ctx, inst.Id)
+	if planErr != nil {
+		out.PlanError = planErr.Error()
+		return out, nil
+	}
+	out.PlanID = preview.PlanID
+	out.HasChanges = !preview.Noop
+	out.Warnings = preview.Warnings
+
+	if inst.GetBool("auto_apply_owned") && out.HasChanges {
+		if _, applyErr := s.ApplyPlan(ctx, actor, "127.0.0.1", inst.Id, preview.PlanID); applyErr != nil {
+			out.ApplyError = applyErr.Error()
+		} else {
+			out.AutoApplied = true
+			out.HasChanges = false
+		}
+	}
+	return out, nil
+}
+
+// ManagedStatusSummary 汇总全部 mihomo 实例的托管状态与待应用变更（只读，不修改配置文件也不产生额外 pendingPlan）。
+func (s *Service) ManagedStatusSummary(ctx context.Context) (*ManagedStatusSummary, error) {
+	instCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	if err != nil {
+		return nil, err
+	}
+	var instances []*core.Record
+	if err := s.app.RecordQuery(instCol).OrderBy("created ASC", "id ASC").All(&instances); err != nil {
+		return nil, err
+	}
+
+	summary := &ManagedStatusSummary{
+		TotalInstances: len(instances),
+		Instances:      make([]ManagedStatusInstance, 0, len(instances)),
+	}
+
+	for _, inst := range instances {
+		item := ManagedStatusInstance{
+			InstanceID:     inst.Id,
+			InstanceName:   inst.GetString("name"),
+			ManageConfig:   inst.GetBool("manage_config"),
+			AutoApplyOwned: inst.GetBool("auto_apply_owned"),
+			Enabled:        inst.GetBool("enabled"),
+		}
+		if !item.ManageConfig {
+			summary.UnmanagedInstances++
+			summary.Instances = append(summary.Instances, item)
+			continue
+		}
+		summary.ManagedInstances++
+		pending, err := s.buildApplyPlan(ctx, inst.Id)
+		if err != nil {
+			item.Error = err.Error()
+		} else if pending != nil && pending.preview != nil {
+			item.HasPendingChanges = !pending.preview.Noop
+			item.PendingChangeCount = len(pending.preview.Changes)
+			item.Warnings = pending.preview.Warnings
+			if item.HasPendingChanges {
+				summary.PendingInstances++
+				summary.HasAnyPendingChanges = true
+			}
+		}
+		summary.Instances = append(summary.Instances, item)
+	}
+	return summary, nil
+}

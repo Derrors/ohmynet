@@ -827,3 +827,109 @@ func TestConfigPathSymlinkRejected(t *testing.T) {
 		t.Fatalf("expected symlink config_path rejected with ErrInvalidInput, got %v", err)
 	}
 }
+
+func TestOwnerSyncManagedUnmanagedAutoApplyAndConflict(t *testing.T) {
+	env := setupManagedTestEnv(t, true)
+	ctx := context.Background()
+
+	// 再建一个 manage_config=false 的实例，OwnerSync 不应向其写条目
+	unmanagedCfg := filepath.Join(t.TempDir(), "unmanaged.yaml")
+	if err := os.WriteFile(unmanagedCfg, []byte("tun:\n  enable: true\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	mcFalse := false
+	enabled := true
+	unmanagedInst, err := env.mihomoSvc.CreateInstance(ctx, "admin1", "192.0.2.1", mihomo.InstanceInput{
+		Name:          "unmanaged-lab",
+		ControllerURL: env.ctrlSrv.URL,
+		ConfigPath:    mihomo.StringOpt(unmanagedCfg),
+		ManageConfig:  &mcFalse,
+		Enabled:       &enabled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 手动条目先占一个 IP，OwnerSync 不得覆盖手动条目
+	if _, err := env.managedSvc.CreateEntry(ctx, "admin1", "192.0.2.1", env.instanceID, managed.EntryInput{
+		Kind:  managed.KindRouteExclude,
+		Value: "198.51.100.1/32",
+		Note:  "manual entry",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 默认 auto_apply_owned=false：OwnerSync 只写库并生成 Plan，不自动修改配置文件
+	origBytes, _ := os.ReadFile(env.configPath)
+	syncRes, err := env.managedSvc.OwnerSync(ctx, "system:tunnel", "frp_server:srv1", []managed.OwnerEntrySpec{
+		{Kind: managed.KindRouteExclude, Value: "198.51.100.1/32", Note: "shared with manual"},
+		{Kind: managed.KindRouteExclude, Value: "198.51.100.20/32", Note: "vps1"},
+	})
+	if err != nil {
+		t.Fatalf("OwnerSync failed: %v", err)
+	}
+	if syncRes.ManagedCount != 1 || syncRes.UnmanagedCount != 1 {
+		t.Fatalf("expected 1 managed + 1 unmanaged, got %+v", syncRes)
+	}
+	if len(syncRes.Instances) != 1 || syncRes.Instances[0].Added != 1 || syncRes.Instances[0].SkippedConflict != 1 || !syncRes.Instances[0].HasChanges || syncRes.Instances[0].AutoApplied {
+		t.Fatalf("unexpected sync instance result: %+v", syncRes.Instances)
+	}
+	afterSyncBytes, _ := os.ReadFile(env.configPath)
+	if string(afterSyncBytes) != string(origBytes) {
+		t.Fatalf("auto_apply_owned=false must NOT modify config file on OwnerSync")
+	}
+	// unmanaged 实例不得有任何条目
+	unmanagedEntries, _ := env.managedSvc.ListEntries(ctx, unmanagedInst.ID)
+	if len(unmanagedEntries) != 0 {
+		t.Fatalf("unmanaged instance should have 0 entries, got %d", len(unmanagedEntries))
+	}
+
+	// StatusSummary 应报告有待应用变更与未托管实例
+	sum, err := env.managedSvc.ManagedStatusSummary(ctx)
+	if err != nil {
+		t.Fatalf("ManagedStatusSummary failed: %v", err)
+	}
+	if !sum.HasAnyPendingChanges || sum.PendingInstances != 1 || sum.UnmanagedInstances != 1 {
+		t.Fatalf("unexpected status summary: %+v", sum)
+	}
+
+	// 2. 开启 auto_apply_owned=true 后，OwnerSync 应经由 Reconciler 自动应用并写配置文件
+	aaTrue := true
+	if _, err := env.mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", env.instanceID, mihomo.InstanceInput{
+		AutoApplyOwned: &aaTrue,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	syncRes2, err := env.managedSvc.OwnerSync(ctx, "system:tunnel", "frp_server:srv1", []managed.OwnerEntrySpec{
+		{Kind: managed.KindRouteExclude, Value: "198.51.100.21/32", Note: "vps1-updated"},
+	})
+	if err != nil {
+		t.Fatalf("OwnerSync with auto_apply_owned failed: %v", err)
+	}
+	if !syncRes2.Instances[0].AutoApplied || syncRes2.Instances[0].HasChanges {
+		t.Fatalf("expected auto_applied=true and has_changes=false, got %+v", syncRes2.Instances[0])
+	}
+	appliedBytes, _ := os.ReadFile(env.configPath)
+	if !strings.Contains(string(appliedBytes), "198.51.100.21/32 # ohmynet:managed owner=frp_server:srv1") {
+		t.Fatalf("expected auto-applied route_exclude in config.yaml, got:\n%s", string(appliedBytes))
+	}
+	if strings.Contains(string(appliedBytes), "198.51.100.20/32") {
+		t.Fatalf("old IP 198.51.100.20/32 should have been removed")
+	}
+
+	// 3. 删除 owner 条目（传空列表）：自动应用并移除；手动条目 198.51.100.1/32 必须保留
+	syncRes3, err := env.managedSvc.OwnerSync(ctx, "system:tunnel", "frp_server:srv1", nil)
+	if err != nil {
+		t.Fatalf("OwnerSync delete failed: %v", err)
+	}
+	if syncRes3.Instances[0].Removed != 1 || !syncRes3.Instances[0].AutoApplied {
+		t.Fatalf("expected removed=1 and auto_applied=true, got %+v", syncRes3.Instances[0])
+	}
+	afterDelBytes, _ := os.ReadFile(env.configPath)
+	if strings.Contains(string(afterDelBytes), "198.51.100.21/32") {
+		t.Fatalf("deleted owner entry still in config.yaml")
+	}
+	if !strings.Contains(string(afterDelBytes), "198.51.100.1/32") {
+		t.Fatalf("manual entry 198.51.100.1/32 must be preserved")
+	}
+}

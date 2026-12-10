@@ -825,13 +825,26 @@ func TestM3aSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 		{"mihomo_config", secret.KindMihomo, true},
 		{"mihomo_config", secret.KindTLSKey, false},
 
-		// S1: 未知模块（含未设置 caller 时的 "unknown"）禁止解密高敏密钥
+		// S1 / M3b D5: 未知模块（含未设置 caller 时的 "unknown"）禁止解密高敏密钥与 frp 凭据；
+		// frp 仅允许 tunnel 模块解密，且 tunnel 不得解密其他 kind。
+		{"tunnel", secret.KindFRP, true},
+		{"tunnel", secret.KindGeneric, false},
+		{"tunnel", secret.KindMihomo, false},
+		{"tunnel", secret.KindTLSKey, false},
+		{"ddns", secret.KindFRP, false},
+		{"acme", secret.KindFRP, false},
+		{"ingress", secret.KindFRP, false},
+		{"mihomo", secret.KindFRP, false},
+		{"mihomo_config", secret.KindFRP, false},
+		{"geoip", secret.KindFRP, false},
 		{"unknown", secret.KindTLSKey, false},
 		{"unknown", secret.KindACMEAccount, false},
 		{"unknown", secret.KindBasicAuth, false},
+		{"unknown", secret.KindFRP, false},
 		{"some_unknown_mod", secret.KindTLSKey, false},
 		{"some_unknown_mod", secret.KindACMEAccount, false},
 		{"some_unknown_mod", secret.KindBasicAuth, false},
+		{"some_unknown_mod", secret.KindFRP, false},
 	}
 	for _, tc := range cases {
 		if got := secret.IsKindAllowedForModule(tc.module, tc.kind); got != tc.allowed {
