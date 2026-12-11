@@ -59,6 +59,8 @@ const SAMPLE_AGENTS: AgentDTO[] = [
     frp_version: "0.71.1",
     public_ips: { ipv4: ["203.0.113.10"], ipv4_available: true, ipv6_available: false },
     allow_private_probe_targets: true,
+    self_addr_configured: false,
+    in_container: true,
     frps_ca_cert_configured: true,
     frps_ca_changed_at: "2026-12-11T08:50:00Z",
     last_frps_status: {
@@ -115,6 +117,8 @@ const SAMPLE_AGENTS: AgentDTO[] = [
     last_error: "SPKI fingerprint mismatch",
     public_ips: { ipv4_available: false, ipv6_available: false },
     allow_private_probe_targets: false,
+    self_addr_configured: true,
+    in_container: true,
     frps_ca_cert_configured: true,
     created: "2026-12-11T00:00:00Z",
     updated: "2026-12-11T09:00:00Z",
@@ -130,6 +134,8 @@ const SAMPLE_AGENTS: AgentDTO[] = [
     last_error: "agent authentication failed",
     public_ips: { ipv4_available: false, ipv6_available: false },
     allow_private_probe_targets: false,
+    self_addr_configured: true,
+    in_container: true,
     frps_ca_cert_configured: true,
     created: "2026-12-11T00:00:00Z",
     updated: "2026-12-11T09:00:00Z",
@@ -211,11 +217,15 @@ describe("AgentsSettingsPage", () => {
     expect(screen.getByText("指纹不符")).toBeTruthy();
     expect(screen.getByText("认证失败")).toBeTruthy();
 
-    // Q1 #4 CA rotation notice & private probe test-mode warning
+    // Q1 #4 CA rotation notice, M2 container missing --self-addr warning & private probe test-mode warning
     expect(
       screen.getByText(/agent 的 frps 证书已更换/),
     ).toBeTruthy();
     expect(screen.getByText("测试模式：允许私网探测")).toBeTruthy();
+    expect(screen.getByText("未配置 --self-addr")).toBeTruthy();
+    expect(
+      screen.getByText(/容器内且未配置 --self-addr/),
+    ).toBeTruthy();
 
     // Q2 #4 metrics scope note & online proxy row (selectedAgent updates in effect)
     expect(
@@ -277,5 +287,42 @@ describe("AgentsSettingsPage", () => {
     expect(await screen.findByText("vps-edge-1")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "配对新 Agent" })).toBeNull();
     expect(screen.queryByRole("button", { name: "保存并预览应用" })).toBeNull();
+  });
+
+  it("renders structured expected and actual SPKI fields on fingerprint_mismatch (S8)", async () => {
+    mockRole("admin");
+    vi.spyOn(agentApi, "list").mockResolvedValue({ items: [] });
+    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(agentApi, "pair").mockRejectedValue(
+      new APIError("peer SPKI SHA-256 fingerprint mismatch", 502, undefined, {
+        code: "fingerprint_mismatch",
+        expected_spki: "sha256:0000expected",
+        actual_spki: "sha256:9999observed",
+      }),
+    );
+
+    renderAgentsPage();
+    const pairBtns = await screen.findAllByRole("button", {
+      name: "配对新 Agent",
+    });
+    fireEvent.click(pairBtns[0]);
+
+    fireEvent.change(screen.getByLabelText("名称"), {
+      target: { value: "edge-x" },
+    });
+    fireEvent.change(screen.getByLabelText("Agent HTTPS 地址"), {
+      target: { value: "https://203.0.113.10:9443" },
+    });
+    fireEvent.change(screen.getByLabelText("SPKI SHA-256 指纹"), {
+      target: { value: "sha256:0000expected" },
+    });
+    fireEvent.change(screen.getByLabelText("一次性配对码"), {
+      target: { value: "PAIR-CODE-1234" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "验证指纹并配对" }));
+
+    expect(await screen.findByText(/SPKI 公钥指纹不匹配/)).toBeTruthy();
+    expect(screen.getByText(/sha256:0000expected/)).toBeTruthy();
+    expect(screen.getByText(/sha256:9999observed/)).toBeTruthy();
   });
 });

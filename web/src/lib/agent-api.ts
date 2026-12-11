@@ -132,6 +132,8 @@ export interface AgentDTO {
   resolved_ips?: string[];
   resolved_at?: string;
   allow_private_probe_targets: boolean;
+  self_addr_configured: boolean;
+  in_container: boolean;
   frps_ca_cert_configured: boolean;
   frps_ca_changed_at?: string;
   last_frps_status?: FRPSStatusResponse;

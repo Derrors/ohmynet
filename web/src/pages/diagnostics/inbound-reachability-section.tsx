@@ -64,6 +64,7 @@ function probeStatusBadgeClass(status: string): string {
     case "open":
       return "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30";
     case "skipped_in_use":
+    case "skipped":
       return "bg-sky-500/15 text-sky-700 dark:text-sky-400 border-sky-500/30";
     case "blocked":
     case "refused":

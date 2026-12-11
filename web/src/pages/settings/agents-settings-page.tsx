@@ -180,6 +180,10 @@ export function AgentsSettingsPage() {
   const [pairCode, setPairCode] = React.useState("");
   const [showPairCode, setShowPairCode] = React.useState(false);
   const [pairError, setPairError] = React.useState("");
+  const [pairMismatch, setPairMismatch] = React.useState<{
+    expected: string;
+    actual: string;
+  } | null>(null);
 
   // Desired frps config form state
   const [bindPort, setBindPort] = React.useState("7000");
@@ -279,10 +283,25 @@ export function AgentsSettingsPage() {
       setPairSPKI("");
       setPairCode("");
       setPairError("");
+      setPairMismatch(null);
       setSelectedId(created.id);
       invalidateAgents();
     },
     onError: (err) => {
+      if (
+        err instanceof APIError &&
+        err.data?.code === "fingerprint_mismatch" &&
+        typeof err.data?.expected_spki === "string" &&
+        typeof err.data?.actual_spki === "string"
+      ) {
+        setPairMismatch({
+          expected: err.data.expected_spki,
+          actual: err.data.actual_spki,
+        });
+        setPairError(t("agents.spkiMismatchTitle"));
+        return;
+      }
+      setPairMismatch(null);
       setPairError(err instanceof APIError ? err.message : String(err));
     },
   });
@@ -549,6 +568,7 @@ export function AgentsSettingsPage() {
             size="sm"
             onClick={() => {
               setPairError("");
+              setPairMismatch(null);
               setPairOpen(true);
             }}
             className="gap-1.5 self-start sm:self-auto"
@@ -621,6 +641,15 @@ export function AgentsSettingsPage() {
                             {t("agents.privateProbeWarningBadge")}
                           </Badge>
                         )}
+                        {ag.in_container && !ag.self_addr_configured && (
+                          <Badge
+                            variant="outline"
+                            className="gap-1 text-[10px] bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40"
+                          >
+                            <AlertTriangle className="w-2.5 h-2.5" />
+                            {t("agents.missingSelfAddrBadge")}
+                          </Badge>
+                        )}
                       </div>
                       <CardDescription className="font-mono text-xs truncate">
                         {ag.url}
@@ -669,6 +698,16 @@ export function AgentsSettingsPage() {
                   </div>
                 </CardHeader>
                 <CardContent className="space-y-2 text-xs">
+                  {ag.in_container && !ag.self_addr_configured && (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-900 dark:text-amber-200"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>{t("agents.missingSelfAddrNotice")}</span>
+                    </div>
+                  )}
+
                   {ag.frps_ca_changed_at && (
                     <div
                       role="alert"
@@ -1267,9 +1306,28 @@ export function AgentsSettingsPage() {
             </div>
 
             {pairError && (
-              <p className="text-xs text-destructive" role="alert">
-                {pairError}
-              </p>
+              <div
+                className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive space-y-1.5"
+                role="alert"
+              >
+                <p className="font-medium">{pairError}</p>
+                {pairMismatch && (
+                  <div className="space-y-1 font-mono text-[11px] break-all">
+                    <div>
+                      <span className="font-sans text-muted-foreground">
+                        {t("agents.spkiExpectedLabel")}:{" "}
+                      </span>
+                      {pairMismatch.expected}
+                    </div>
+                    <div>
+                      <span className="font-sans text-muted-foreground">
+                        {t("agents.spkiActualLabel")}:{" "}
+                      </span>
+                      {pairMismatch.actual}
+                    </div>
+                  </div>
+                )}
+              </div>
             )}
 
             <DialogFooter>
