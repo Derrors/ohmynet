@@ -6,6 +6,7 @@ require (
 	ganigeorgiev.com/pocketbase/dbx v1.13.0
 	ganigeorgiev.com/pocketbase/pocketbase v0.41.1
 	github.com/coder/websocket v1.8.16
+	github.com/dlclark/regexp2 v1.12.0
 	github.com/fatedier/frp v0.71.1
 	github.com/fatedier/golib v0.8.2
 	github.com/go-acme/lego/v4 v4.35.2

@@ -1,14 +1,14 @@
 package proxy
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"net/url"
 	"path"
-	"regexp"
 	"strings"
+	"time"
 
+	"github.com/dlclark/regexp2"
 	"gopkg.in/yaml.v3"
 )
 
@@ -23,6 +23,9 @@ const (
 	// MinDeviceSubUpdateIntervalHours / MaxDeviceSubUpdateIntervalHours 更新周期上下界。
 	MinDeviceSubUpdateIntervalHours = 1
 	MaxDeviceSubUpdateIntervalHours = 720
+
+	// deviceFilterMatchTimeout 为 regexp2 单次匹配超时上限，防止病态正则导致 CPU 饥饿（M11）。
+	deviceFilterMatchTimeout = 100 * time.Millisecond
 )
 
 // DefaultDeviceSubTemplate 为按设备订阅的内置默认客户端模板（§3.2）。
@@ -59,6 +62,14 @@ var ForbiddenDeviceTemplateKeys = []string{
 	"routing-mark",
 }
 
+// DeviceSubStrippedNASFields 列出设备订阅编译阶段从节点、策略组、provider 与 provider.override 中剥离的 NAS 本机专用字段（D4 / M7）。
+var DeviceSubStrippedNASFields = []string{
+	"interface-name",
+	"routing-mark",
+	"dialer-proxy (when target does not exist in compiled device profile)",
+	"proxy (on kept provider/rule-provider when target does not exist in compiled device profile)",
+}
+
 // IsForbiddenDeviceTemplateKey 判断经 NormalizeMihomoKey 规范化后的模板顶层键是否被 §3.2 禁止。
 func IsForbiddenDeviceTemplateKey(key string) bool {
 	norm := NormalizeMihomoKey(key)
@@ -74,10 +85,11 @@ func IsForbiddenDeviceTemplateKey(key string) bool {
 	return false
 }
 
-// ValidateDeviceSubTemplate 校验按设备订阅自定义模板（§3.2）：
+// ValidateDeviceSubTemplate 校验按设备订阅自定义模板（§3.2 / M8）：
 //   - 允许为空（回退 DefaultDeviceSubTemplate）；
 //   - 非空时必须为合法 YAML 顶层映射；
-//   - 禁止任何 YAML 锚点（&anchor）或别名（*alias）；
+//   - 禁止任何层级的 YAML 锚点（&anchor）、别名（*alias）、合并键（<<）与 !!merge 标签；
+//   - 顶层键仅接受无显式标签或 !!str 标签的普通标量（拒绝 !!binary 等绕过）；
 //   - 键名经 NormalizeMihomoKey 规范化后禁止 5 个接管键、external-controller*、external-ui*、secret、interface-name、routing-mark；
 //   - 禁止重复的规范化顶层键。
 func ValidateDeviceSubTemplate(raw string) (*yaml.Node, error) {
@@ -93,7 +105,7 @@ func ValidateDeviceSubTemplate(raw string) (*yaml.Node, error) {
 	if root == nil || root.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("%w: template must be a YAML mapping at top level", ErrInvalidInput)
 	}
-	if err := rejectAnchorsAndAliases(root); err != nil {
+	if err := rejectForbiddenTemplateFeatures(root); err != nil {
 		return nil, err
 	}
 
@@ -102,6 +114,16 @@ func ValidateDeviceSubTemplate(raw string) (*yaml.Node, error) {
 		kNode := root.Content[i]
 		if kNode.Kind != yaml.ScalarNode {
 			return nil, fmt.Errorf("%w: template top-level keys must be strings", ErrInvalidInput)
+		}
+		// M8：顶层键仅接受普通字符串标量（拒绝 !!binary、!!merge、!!int 等标签绕过）。
+		if tag := kNode.ShortTag(); tag != "" && tag != "!!str" {
+			return nil, fmt.Errorf("%w: template top-level key tag %q is forbidden (only plain strings are allowed)", ErrForbiddenField, tag)
+		}
+		if kNode.Tag != "" && kNode.Tag != "!!str" {
+			return nil, fmt.Errorf("%w: template top-level key tag %q is forbidden (only plain strings are allowed)", ErrForbiddenField, kNode.Tag)
+		}
+		if kNode.Value == "<<" {
+			return nil, fmt.Errorf("%w: YAML merge key '<<' is forbidden in device template", ErrForbiddenField)
 		}
 		norm := NormalizeMihomoKey(kNode.Value)
 		if norm == "" {
@@ -118,7 +140,8 @@ func ValidateDeviceSubTemplate(raw string) (*yaml.Node, error) {
 	return cloneYAMLNodeNoComments(root), nil
 }
 
-func rejectAnchorsAndAliases(n *yaml.Node) error {
+// rejectForbiddenTemplateFeatures 递归拒绝模板任意层级的锚点、别名、合并键 `<<` 及 `!!merge` 标签（§3.2 / M8）。
+func rejectForbiddenTemplateFeatures(n *yaml.Node) error {
 	if n == nil {
 		return nil
 	}
@@ -128,8 +151,26 @@ func rejectAnchorsAndAliases(n *yaml.Node) error {
 	if n.Kind == yaml.AliasNode {
 		return fmt.Errorf("%w: YAML alias *%s is forbidden in device template", ErrForbiddenField, n.Value)
 	}
+	if n.Tag == "!!merge" || n.ShortTag() == "!!merge" {
+		return fmt.Errorf("%w: YAML merge tag '!!merge' is forbidden in device template", ErrForbiddenField)
+	}
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			kNode := n.Content[i]
+			if kNode.Kind == yaml.ScalarNode && (kNode.Value == "<<" || kNode.Tag == "!!merge" || kNode.ShortTag() == "!!merge") {
+				return fmt.Errorf("%w: YAML merge key '<<' is forbidden in device template", ErrForbiddenField)
+			}
+			if err := rejectForbiddenTemplateFeatures(kNode); err != nil {
+				return err
+			}
+			if err := rejectForbiddenTemplateFeatures(n.Content[i+1]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	for _, ch := range n.Content {
-		if err := rejectAnchorsAndAliases(ch); err != nil {
+		if err := rejectForbiddenTemplateFeatures(ch); err != nil {
 			return err
 		}
 	}
@@ -158,8 +199,8 @@ type DeviceSubCompileOutput struct {
 	HasUserInfoHeader bool
 }
 
-// CompileDeviceSubscription 根据已部署记录生成按设备下发的 mihomo 配置或 provider 节点列表（D4/D5/§3.2/§3.3/A3）。
-// 纯函数：相同输入保证逐字节相同输出，并在返回前重新解析最终 YAML 确认合法性。
+// CompileDeviceSubscription 根据已部署记录生成按设备下发的 mihomo 配置或 provider 节点列表（D4/D5/§3.2/§3.3/A3/M4-M8/M11/S8）。
+// 纯函数：相同输入保证逐字节相同输出，并在返回前重新解码最终 YAML 确认合法性与无禁止顶层键。
 func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutput, error) {
 	if in.Artifact == nil {
 		return nil, ErrDeployedArtifactMissing
@@ -209,27 +250,54 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		return nil, fmt.Errorf("parse deployed rules: %w", err)
 	}
 
-	// 2. 内联手动节点 + ohmynet 托管 file provider 节点，并按 D5 分类处理 proxy-providers。
+	// M4：预占全部策略组名以及内置策略名（DIRECT/REJECT/REJECT-DROP/PASS/COMPATIBLE/GLOBAL），
+	// 防止来自上游订阅的内联节点与组名或内置策略重名导致客户端 mihomo 拒绝加载。
+	deployedGroupNames := make(map[string]bool, len(deployedGroups))
+	reservedNames := map[string]bool{
+		"DIRECT":      true,
+		"REJECT":      true,
+		"REJECT-DROP": true,
+		"PASS":        true,
+		"COMPATIBLE":  true,
+		"GLOBAL":      true,
+	}
+	for _, g := range deployedGroups {
+		if gn := strings.TrimSpace(mapStringVal(g, "name")); gn != "" {
+			deployedGroupNames[gn] = true
+			reservedNames[gn] = true
+		}
+	}
+
+	// 2. 内联手动节点 + ohmynet 托管 file provider 节点 + inline provider 节点（S8），按 D5 分类处理 proxy-providers。
 	inlinedProxies := make([]ProxyNode, 0, len(manualProxies))
 	inlinedNameSet := make(map[string]bool)
 	inlinedNodeTypeByName := make(map[string]string)
+	renamedManualNodes := make(map[string]string)
 
-	appendInlinedNode := func(node ProxyNode, disambiguateTag string) string {
+	appendInlinedNode := func(node ProxyNode, isManual bool) string {
 		clean := stripNASOnlyNodeFields(node)
-		name := clean.Name()
-		if name == "" {
+		origName := clean.Name()
+		if origName == "" {
 			return ""
 		}
-		if inlinedNameSet[name] {
-			candidate := name
-			if disambiguateTag != "" {
-				candidate = fmt.Sprintf("%s (%s)", name, disambiguateTag)
+		name := origName
+		if reservedNames[name] || inlinedNameSet[name] {
+			for seq := 2; ; seq++ {
+				candidate := fmt.Sprintf("%s (%d)", origName, seq)
+				if !reservedNames[candidate] && !inlinedNameSet[candidate] {
+					name = candidate
+					break
+				}
 			}
-			for seq := 2; inlinedNameSet[candidate]; seq++ {
-				candidate = fmt.Sprintf("%s (%s #%d)", name, disambiguateTag, seq)
-			}
-			name = candidate
 			clean["name"] = name
+			if isManual && !reservedNames[origName] {
+				renamedManualNodes[origName] = name
+			}
+			warnings = append(warnings, CompileWarning{
+				Code:    "inlined_node_renamed_collision",
+				Message: fmt.Sprintf("内联节点 %q 与策略组、内置策略或已有节点重名，已改名为 %q", origName, name),
+				Detail:  map[string]any{"original": origName, "renamed": name},
+			})
 		}
 		inlinedNameSet[name] = true
 		inlinedNodeTypeByName[name] = clean.Type()
@@ -238,7 +306,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 	}
 
 	for _, mn := range manualProxies {
-		appendInlinedNode(mn, "manual")
+		appendInlinedNode(mn, true)
 	}
 
 	inlinedByProvider := make(map[string][]string)
@@ -277,7 +345,29 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 			provNodeNames := make([]string, 0, len(fileNodes))
 			for _, fn := range fileNodes {
 				nodeCopy := applySafeProviderOverride(fn, overrideMap)
-				if finalName := appendInlinedNode(nodeCopy, pName); finalName != "" {
+				if finalName := appendInlinedNode(nodeCopy, false); finalName != "" {
+					provNodeNames = append(provNodeNames, finalName)
+				}
+			}
+			inlinedByProvider[pName] = provNodeNames
+
+		case "inline":
+			// S8：type: inline 的 proxy-provider 节点直接在配置 payload 中，按内联节点展开下发。
+			inlineNodes := extractInlineProviderNodes(pMap)
+			if len(inlineNodes) == 0 {
+				omittedProxyProviders[pName] = true
+				warnings = append(warnings, CompileWarning{
+					Code:    "inline_provider_empty_omitted",
+					Message: fmt.Sprintf("inline 类型 provider %q 不含有效节点，已省略", pName),
+					Detail:  map[string]any{"provider": pName},
+				})
+				continue
+			}
+			overrideMap := mapSubMapVal(pMap, "override")
+			provNodeNames := make([]string, 0, len(inlineNodes))
+			for _, inNode := range inlineNodes {
+				nodeCopy := applySafeProviderOverride(inNode, overrideMap)
+				if finalName := appendInlinedNode(nodeCopy, false); finalName != "" {
 					provNodeNames = append(provNodeNames, finalName)
 				}
 			}
@@ -293,12 +383,12 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 				})
 				continue
 			}
-			cp := cloneMapNormalizeClientPath(pMap, "./providers", pName)
+			// M7：保留的 HTTP provider 必须剥离顶层与 override 内的 NAS 出口字段（interface-name / routing-mark 等）。
+			cp := sanitizeKeptProviderMap(cloneMapNormalizeClientPath(pMap, "./providers", pName))
 			keptProxyProviders = append(keptProxyProviders, namedMapEntry{Name: pName, Value: cp})
 			keptProxyProviderSet[pName] = true
 
 		default:
-			// inline 或其他未知类型 provider：默认不透传未知路径，若含 payload/proxies 可按安全方式忽略并告警
 			omittedProxyProviders[pName] = true
 			warnings = append(warnings, CompileWarning{
 				Code:    "unsupported_provider_omitted",
@@ -312,6 +402,8 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 
 	// 3. mihomo_provider 格式（A3 #3）：仅输出 proxies 列表，忽略 include_groups 与 exclude_rules_with_policies。
 	if format == DeviceSubFormatProvider {
+		// M7：在 provider 模式下检查内联节点的 dialer-proxy，若指向未内联的外部名称则剥离并告警。
+		stripInvalidDialerProxies(inlinedProxies, inlinedNameSet, nil, &warnings)
 		if len(inlinedProxies) == 0 {
 			warnings = append(warnings, CompileWarning{
 				Code:    "empty_provider_output",
@@ -322,7 +414,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		if err != nil {
 			return nil, fmt.Errorf("render mihomo_provider yaml: %w", err)
 		}
-		if err := verifyValidYAMLMapping(yamlBytes); err != nil {
+		if err := verifyCompiledDeviceYAML(yamlBytes, true); err != nil {
 			return nil, fmt.Errorf("verify compiled mihomo_provider yaml: %w", err)
 		}
 		return &DeviceSubCompileOutput{
@@ -359,10 +451,9 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 				})
 				continue
 			}
-			cp := cloneMapNormalizeClientPath(rpMap, "./ruleset", rpName)
+			cp := sanitizeKeptProviderMap(cloneMapNormalizeClientPath(rpMap, "./ruleset", rpName))
 			keptRuleProviders = append(keptRuleProviders, namedMapEntry{Name: rpName, Value: cp})
 		default:
-			// inline rule-provider（直接包含 payload）无凭据风险，可原样下发
 			if rpType == "inline" {
 				cp, _ := deepCopyValue(rpMap).(map[string]any)
 				keptRuleProviders = append(keptRuleProviders, namedMapEntry{Name: rpName, Value: cp})
@@ -377,17 +468,12 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		}
 	}
 
-	// 5. 按 include_groups 裁剪策略组、展开已内联的 file provider、剔除被去掉的组引用并为空组补 DIRECT（§3.3 #2）。
+	// 5. 按 include_groups 裁剪策略组、展开已内联的 provider（使用 regexp2，M11）、处理 include-all*（M5）、
+	//    剔除被去掉的组引用并为空组补 DIRECT（§3.3 #2）。
 	includeGroupSet := make(map[string]bool)
 	for _, g := range in.IncludeGroups {
 		if trimmed := strings.TrimSpace(g); trimmed != "" {
 			includeGroupSet[trimmed] = true
-		}
-	}
-	deployedGroupNames := make(map[string]bool, len(deployedGroups))
-	for _, g := range deployedGroups {
-		if gn := strings.TrimSpace(mapStringVal(g, "name")); gn != "" {
-			deployedGroupNames[gn] = true
 		}
 	}
 	if len(includeGroupSet) > 0 {
@@ -417,6 +503,33 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		keptGroupNames[gn] = true
 	}
 
+	// M7：确定最终保留的策略目标集合，检查并剥离节点 dialer-proxy 与保留 provider 的无效 proxy/dialer-proxy 引用。
+	validDeviceTargets := make(map[string]bool, len(BuiltinPolicies)+len(keptGroupNames)+len(inlinedNameSet))
+	for bp := range BuiltinPolicies {
+		validDeviceTargets[bp] = true
+	}
+	for gn := range keptGroupNames {
+		validDeviceTargets[gn] = true
+	}
+	for nn := range inlinedNameSet {
+		validDeviceTargets[nn] = true
+	}
+	stripInvalidDialerProxies(inlinedProxies, inlinedNameSet, keptGroupNames, &warnings)
+	for i := range keptProxyProviders {
+		stripInvalidProviderTargetRefs(keptProxyProviders[i].Name, keptProxyProviders[i].Value, validDeviceTargets, &warnings)
+	}
+	for i := range keptRuleProviders {
+		stripInvalidProviderTargetRefs(keptRuleProviders[i].Name, keptRuleProviders[i].Value, validDeviceTargets, &warnings)
+	}
+
+	// 构建所有已内联节点的有序列表（用于 include-all / include-all-proxies 校验）
+	allInlinedNames := make([]string, 0, len(inlinedProxies))
+	for _, n := range inlinedProxies {
+		if nn := n.Name(); nn != "" {
+			allInlinedNames = append(allInlinedNames, nn)
+		}
+	}
+
 	finalGroups := make([]map[string]any, 0, len(keptGroupNames))
 	for _, g := range deployedGroups {
 		gn := strings.TrimSpace(mapStringVal(g, "name"))
@@ -424,13 +537,8 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 			continue
 		}
 		gc, _ := deepCopyValue(g).(map[string]any)
-		// 删除 NAS 本地出口绑定字段（防御性兜底）
-		for k := range gc {
-			nk := NormalizeMihomoKey(k)
-			if nk == "interface-name" || nk == "routing-mark" {
-				delete(gc, k)
-			}
-		}
+		// D4 / M7：剥离组上的 NAS 出口绑定字段
+		stripNASFieldsFromMap(gc)
 
 		origMembers := mapStringSliceVal(gc, "proxies")
 		origUse := mapStringSliceVal(gc, "use")
@@ -440,6 +548,18 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		includeAll := mapBoolVal(gc, "include-all")
 		includeAllProxies := mapBoolVal(gc, "include-all-proxies")
 		includeAllProviders := mapBoolVal(gc, "include-all-providers")
+
+		// M11：按 mihomo 语义使用 regexp2 预编译 filter / exclude-filter（反引号拆分、regexp2.None）。
+		// 若任一正则编译失败，按「不确定」处理：绝不放宽为全量展开，不展开 provider 节点，必要时回退 DIRECT 并告警。
+		compiledFilter, filterErr := compileMihomoGroupFilter(filterExpr, excludeExpr, excludeTypeExpr)
+		filterUncertain := filterErr != nil
+		if filterUncertain {
+			warnings = append(warnings, CompileWarning{
+				Code:    "group_filter_compile_failed",
+				Message: fmt.Sprintf("策略组 %q 的过滤正则编译失败（%v）；为避免泄露应排除节点，已停止展开动态节点并按需回退 DIRECT", gn, filterErr),
+				Detail:  map[string]any{"group": gn},
+			})
+		}
 
 		newMembers := make([]string, 0, len(origMembers))
 		memberSeen := make(map[string]bool)
@@ -451,49 +571,112 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 			newMembers = append(newMembers, m)
 		}
 
-		// 保留未被裁剪的显式成员（过滤掉已删除的策略组引用）
+		// 保留未被裁剪的显式成员（过滤掉已删除的策略组引用；同步改写因重名改名的手动节点）
 		for _, m := range origMembers {
 			if removedGroups[m] {
 				continue
 			}
+			if renamed, ok := renamedManualNodes[m]; ok {
+				m = renamed
+			}
 			addMember(m)
 		}
 
-		// 处理 use：file provider 按组过滤规则展开为内联成员；保留的 HTTP provider 继续留在 use；省略的 provider 去除
+		// 处理 use：仅在正则有效时展开已内联的 file/inline provider；省略的 provider 去除；保留的 HTTP provider 留在 use
 		newUse := make([]string, 0, len(origUse))
 		useSeen := make(map[string]bool)
-		for _, u := range origUse {
-			if nodes, isInlined := inlinedByProvider[u]; isInlined {
-				for _, nodeName := range filterNodeNamesForGroup(nodes, inlinedNodeTypeByName, filterExpr, excludeExpr, excludeTypeExpr) {
-					addMember(nodeName)
+		if !filterUncertain {
+			for _, u := range origUse {
+				if nodes, isInlined := inlinedByProvider[u]; isInlined {
+					matched, matchErr := compiledFilter.apply(nodes, inlinedNodeTypeByName)
+					if matchErr != nil {
+						filterUncertain = true
+						warnings = append(warnings, CompileWarning{
+							Code:    "group_filter_match_failed",
+							Message: fmt.Sprintf("策略组 %q 的过滤正则匹配异常（%v）；已停止展开动态节点并按需回退 DIRECT", gn, matchErr),
+							Detail:  map[string]any{"group": gn},
+						})
+						break
+					}
+					for _, nodeName := range matched {
+						addMember(nodeName)
+					}
+					continue
 				}
-				continue
-			}
-			if omittedProxyProviders[u] {
-				continue
-			}
-			if keptProxyProviderSet[u] && !useSeen[u] {
-				useSeen[u] = true
-				newUse = append(newUse, u)
+				if omittedProxyProviders[u] {
+					continue
+				}
+				if keptProxyProviderSet[u] && !useSeen[u] {
+					useSeen[u] = true
+					newUse = append(newUse, u)
+				}
 			}
 		}
 
-		// 若组使用了 include-all-providers 且存在被内联的 file provider，同步将匹配节点展开到 proxies 中
-		if includeAllProviders && len(inlinedByProvider) > 0 {
-			for _, ent := range deployedProxyProviders {
-				if nodes, ok := inlinedByProvider[ent.Name]; ok {
-					for _, nodeName := range filterNodeNamesForGroup(nodes, inlinedNodeTypeByName, filterExpr, excludeExpr, excludeTypeExpr) {
-						addMember(nodeName)
+		// M5：按实际剩余的 keptProxyProviders 与 inlinedProxies 重新评估 include-all / include-all-proxies / include-all-providers。
+		if filterUncertain {
+			// 正则不确定时清除所有动态展开指令，防止客户端运行时放宽过滤
+			deleteNormalizedKey(gc, "include-all")
+			deleteNormalizedKey(gc, "include-all-proxies")
+			deleteNormalizedKey(gc, "include-all-providers")
+			includeAll = false
+			includeAllProxies = false
+			includeAllProviders = false
+			newUse = nil
+		} else {
+			if includeAllProviders {
+				// 将原本通过 provider 引入但已被内联的节点展开到 proxies 中
+				if len(inlinedByProvider) > 0 {
+					for _, ent := range deployedProxyProviders {
+						if nodes, ok := inlinedByProvider[ent.Name]; ok {
+							matched, matchErr := compiledFilter.apply(nodes, inlinedNodeTypeByName)
+							if matchErr == nil {
+								for _, nodeName := range matched {
+									addMember(nodeName)
+								}
+							}
+						}
+					}
+				}
+				// M5 关键修复：若不再有任何保留的 proxy-providers，必须去掉 include-all-providers，否则 mihomo 报缺 proxies/use！
+				if len(keptProxyProviders) == 0 {
+					deleteNormalizedKey(gc, "include-all-providers")
+					includeAllProviders = false
+				}
+			}
+
+			if includeAllProxies {
+				if len(allInlinedNames) == 0 {
+					deleteNormalizedKey(gc, "include-all-proxies")
+					includeAllProxies = false
+				} else if compiledFilter.hasAny() {
+					matched, matchErr := compiledFilter.apply(allInlinedNames, inlinedNodeTypeByName)
+					if matchErr != nil || len(matched) == 0 {
+						deleteNormalizedKey(gc, "include-all-proxies")
+						includeAllProxies = false
 					}
 				}
 			}
-			if len(keptProxyProviders) == 0 {
-				deleteNormalizedKey(gc, "include-all-providers")
-				includeAllProviders = false
+
+			if includeAll {
+				if len(keptProxyProviders) == 0 && len(allInlinedNames) == 0 {
+					deleteNormalizedKey(gc, "include-all")
+					includeAll = false
+				} else if len(keptProxyProviders) == 0 && compiledFilter.hasAny() {
+					matched, matchErr := compiledFilter.apply(allInlinedNames, inlinedNodeTypeByName)
+					if matchErr != nil || len(matched) == 0 {
+						deleteNormalizedKey(gc, "include-all")
+						includeAll = false
+					}
+				}
 			}
 		}
 
-		hasDynamicSource := len(newUse) > 0 || includeAll || includeAllProxies || includeAllProviders
+		hasDynamicSource := len(newUse) > 0 ||
+			(includeAllProviders && len(keptProxyProviders) > 0) ||
+			(includeAllProxies && len(allInlinedNames) > 0) ||
+			(includeAll && (len(keptProxyProviders) > 0 || len(allInlinedNames) > 0))
+
 		if len(newMembers) == 0 && !hasDynamicSource {
 			addMember("DIRECT")
 			warnings = append(warnings, CompileWarning{
@@ -511,7 +694,6 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		if len(newUse) > 0 {
 			gc["use"] = newUse
 		}
-		// 若组已无动态 provider/include-all 来源，去掉仅用于动态过滤的 filter/exclude-filter/exclude-type，保持输出整洁
 		if !hasDynamicSource {
 			deleteNormalizedKey(gc, "filter")
 			deleteNormalizedKey(gc, "exclude-filter")
@@ -520,21 +702,11 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		finalGroups = append(finalGroups, gc)
 	}
 
-	// 6. 组装 rules（§3.3 #2/#3 + A3 #1）：
+	// 6. 组装 rules（§3.3 #2/#3 + A3 #1 + M6）：
 	//    - 托管块 rule_direct 始终保留在最前面，任何情况下都不受 exclude_rules_with_policies 影响；
-	//    - 用户规则依次检查：是否命中省略的 rule-provider、是否命中 exclude_rules_with_policies（区分大小写）、策略目标是否存在；
-	//    - 最终若不存在 MATCH 规则，在预览中告警（mihomo 仍可加载）。
-	validRuleTargets := make(map[string]bool, len(BuiltinPolicies)+len(keptGroupNames)+len(inlinedNameSet))
-	for bp := range BuiltinPolicies {
-		validRuleTargets[bp] = true
-	}
-	for gn := range keptGroupNames {
-		validRuleTargets[gn] = true
-	}
-	for nn := range inlinedNameSet {
-		validRuleTargets[nn] = true
-	}
-
+	//    - 顶层及 AND/OR/NOT 逻辑规则内任意层级引用的 RULE-SET 若指向被省略的 rule-provider，整条删除并告警（M6）；
+	//    - 本阶段不支持 SUB-RULE，出现时删除并告警（M6）；
+	//    - 排除策略按精确大小写匹配，仅作用于用户规则；最终若无 MATCH 规则则告警（A3 #1）。
 	excludedPolicies := make(map[string]bool, len(in.ExcludeRulesWithPolicies))
 	for _, p := range in.ExcludeRulesWithPolicies {
 		if trimmed := strings.TrimSpace(p); trimmed != "" {
@@ -545,7 +717,6 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 	finalRules := make([]string, 0, len(in.Artifact.ManagedDirectRules)+len(deployedUserRules))
 	hasMatchRule := false
 
-	// 托管 rule_direct 放最前（绝不删除）
 	for _, mr := range in.Artifact.ManagedDirectRules {
 		clean := strings.TrimSpace(mr)
 		if clean == "" {
@@ -561,34 +732,56 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		}
 		parsed, pErr := ParseAndValidateRule(clean)
 		if pErr != nil {
-			// 保守处理：解析异常的规则直接跳过并告警，避免下发不可加载配置
 			warnings = append(warnings, CompileWarning{
 				Code:    "rule_dropped_invalid",
 				Message: fmt.Sprintf("规则 %q 解析失败，已跳过：%v", clean, pErr),
 			})
 			continue
 		}
-		if parsed.Type == "RULE-SET" && omittedRuleProviders[parsed.RuleSetName] {
+		// M6：SUB-RULE 暂不支持设备订阅，删除并告警，不得静默下发。
+		ruleSets, hasSubRule := extractRuleSetsAndSubRules(parsed)
+		if hasSubRule {
+			warnings = append(warnings, CompileWarning{
+				Code:    "rule_dropped_sub_rule_unsupported",
+				Message: fmt.Sprintf("设备订阅暂不支持 SUB-RULE，已删除规则 %q", clean),
+				Detail:  map[string]any{"rule": clean},
+			})
+			continue
+		}
+		// M6：顶层 RULE-SET 与 AND/OR/NOT 内任意嵌套 RULE-SET 只要引用了被省略的 rule-provider，删除整条规则并告警。
+		omittedRP := ""
+		for _, rsName := range ruleSets {
+			if omittedRuleProviders[rsName] {
+				omittedRP = rsName
+				break
+			}
+		}
+		if omittedRP != "" {
 			warnings = append(warnings, CompileWarning{
 				Code:    "rule_dropped_omitted_rule_provider",
-				Message: fmt.Sprintf("规则 %q 引用的 rule-provider %q 未下发，已删除该规则", clean, parsed.RuleSetName),
-				Detail:  map[string]any{"rule": clean, "rule_provider": parsed.RuleSetName},
+				Message: fmt.Sprintf("规则 %q 引用的 rule-provider %q 未下发，已删除该规则", clean, omittedRP),
+				Detail:  map[string]any{"rule": clean, "rule_provider": omittedRP},
 			})
 			continue
 		}
-		if excludedPolicies[parsed.Policy] {
+		policy := parsed.Policy
+		if renamed, ok := renamedManualNodes[policy]; ok {
+			clean = rewriteRuleTargetPolicy(clean, policy, renamed)
+			policy = renamed
+		}
+		if excludedPolicies[policy] {
 			warnings = append(warnings, CompileWarning{
 				Code:    "rule_excluded_by_policy",
-				Message: fmt.Sprintf("规则 %q 命中排除策略 %q，已删除", clean, parsed.Policy),
-				Detail:  map[string]any{"rule": clean, "policy": parsed.Policy},
+				Message: fmt.Sprintf("规则 %q 命中排除策略 %q，已删除", clean, policy),
+				Detail:  map[string]any{"rule": clean, "policy": policy},
 			})
 			continue
 		}
-		if !validRuleTargets[parsed.Policy] {
+		if !validDeviceTargets[policy] {
 			warnings = append(warnings, CompileWarning{
 				Code:    "rule_dropped_missing_policy",
-				Message: fmt.Sprintf("规则 %q 引用的策略 %q 不存在于裁剪后的配置中，已删除该规则", clean, parsed.Policy),
-				Detail:  map[string]any{"rule": clean, "policy": parsed.Policy},
+				Message: fmt.Sprintf("规则 %q 引用的策略 %q 不存在于裁剪后的配置中，已删除该规则", clean, policy),
+				Detail:  map[string]any{"rule": clean, "policy": policy},
 			})
 			continue
 		}
@@ -680,8 +873,8 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 	if err != nil {
 		return nil, fmt.Errorf("encode compiled device profile yaml: %w", err)
 	}
-	// §3.2：下发前完整重新解析一遍，确认合并后的输出为合法 YAML 映射。
-	if err := verifyValidYAMLMapping(yamlBytes); err != nil {
+	// §3.2 & M8 最后一道关：将最终输出完整解码为 map[string]any，再次核验合法性并拒绝任何被禁止的顶层键。
+	if err := verifyCompiledDeviceYAML(yamlBytes, false); err != nil {
 		return nil, fmt.Errorf("verify compiled device profile yaml: %w", err)
 	}
 
@@ -756,10 +949,262 @@ func ExtractDeployedGroupNames(art *DeployedArtifact) []string {
 }
 
 // -----------------------------------------------------------------------------
-// 内部解析与过滤辅助函数
+// M11：与 mihomo 一致的 regexp2 组过滤器（反引号拆分、regexp2.None、超时保护）
 // -----------------------------------------------------------------------------
 
-func verifyValidYAMLMapping(raw []byte) error {
+type mihomoGroupFilter struct {
+	filterRegs        []*regexp2.Regexp
+	excludeFilterRegs []*regexp2.Regexp
+	excludeTypes      map[string]bool
+}
+
+func (f *mihomoGroupFilter) hasAny() bool {
+	return len(f.filterRegs) > 0 || len(f.excludeFilterRegs) > 0 || len(f.excludeTypes) > 0
+}
+
+// compileMihomoGroupFilter 对照 MetaCubeX/mihomo adapter/outboundgroup/groupbase.go：
+//   - filter / exclude-filter 按反引号 ` 拆分为多段，每段用 regexp2.Compile(seg, regexp2.None) 编译；
+//   - exclude-type 按 | 拆分，大小写无关匹配（兼容 YAML 协议简称与 mihomo Type().String() 全称）。
+func compileMihomoGroupFilter(filterExpr, excludeExpr, excludeTypeExpr string) (*mihomoGroupFilter, error) {
+	out := &mihomoGroupFilter{}
+	if filterExpr != "" {
+		parts := strings.Split(filterExpr, "`")
+		out.filterRegs = make([]*regexp2.Regexp, 0, len(parts))
+		for _, part := range parts {
+			re, err := regexp2.Compile(part, regexp2.None)
+			if err != nil {
+				return nil, fmt.Errorf("compile filter %q: %w", part, err)
+			}
+			re.MatchTimeout = deviceFilterMatchTimeout
+			out.filterRegs = append(out.filterRegs, re)
+		}
+	}
+	if excludeExpr != "" {
+		parts := strings.Split(excludeExpr, "`")
+		out.excludeFilterRegs = make([]*regexp2.Regexp, 0, len(parts))
+		for _, part := range parts {
+			re, err := regexp2.Compile(part, regexp2.None)
+			if err != nil {
+				return nil, fmt.Errorf("compile exclude-filter %q: %w", part, err)
+			}
+			re.MatchTimeout = deviceFilterMatchTimeout
+			out.excludeFilterRegs = append(out.excludeFilterRegs, re)
+		}
+	}
+	if excludeTypeExpr != "" {
+		out.excludeTypes = make(map[string]bool)
+		for _, part := range strings.Split(excludeTypeExpr, "|") {
+			if t := strings.ToLower(strings.TrimSpace(part)); t != "" {
+				out.excludeTypes[t] = true
+			}
+		}
+	}
+	return out, nil
+}
+
+func (f *mihomoGroupFilter) isExcludedType(nodeType string) bool {
+	if len(f.excludeTypes) == 0 {
+		return false
+	}
+	nt := strings.ToLower(strings.TrimSpace(nodeType))
+	if f.excludeTypes[nt] {
+		return true
+	}
+	// 兼容 mihomo Type().String() 名称（如 Shadowsocks 对应 ss）
+	switch nt {
+	case "ss":
+		return f.excludeTypes["shadowsocks"]
+	case "ssr":
+		return f.excludeTypes["shadowsocksr"]
+	case "hy2":
+		return f.excludeTypes["hysteria2"]
+	case "wg":
+		return f.excludeTypes["wireguard"]
+	}
+	return false
+}
+
+func (f *mihomoGroupFilter) isExcludedName(name string) (bool, error) {
+	for _, re := range f.excludeFilterRegs {
+		mat, err := re.MatchString(name)
+		if err != nil {
+			return false, err
+		}
+		if mat {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *mihomoGroupFilter) apply(nodes []string, nodeTypes map[string]string) ([]string, error) {
+	// 先按 exclude-type 与 exclude-filter 剔除被排除节点
+	candidates := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if f.isExcludedType(nodeTypes[n]) {
+			continue
+		}
+		excl, err := f.isExcludedName(n)
+		if err != nil {
+			return nil, err
+		}
+		if excl {
+			continue
+		}
+		candidates = append(candidates, n)
+	}
+	if len(f.filterRegs) == 0 {
+		return candidates, nil
+	}
+	// 与 mihomo groupbase.go 一致：按反引号拆分后的 filter 顺序依次匹配并按名称去重
+	out := make([]string, 0, len(candidates))
+	seen := make(map[string]bool, len(candidates))
+	for _, re := range f.filterRegs {
+		for _, n := range candidates {
+			if seen[n] {
+				continue
+			}
+			mat, err := re.MatchString(n)
+			if err != nil {
+				return nil, err
+			}
+			if mat {
+				seen[n] = true
+				out = append(out, n)
+			}
+		}
+	}
+	return out, nil
+}
+
+// -----------------------------------------------------------------------------
+// M6：递归解析逻辑规则（AND/OR/NOT）中的 RULE-SET 与 SUB-RULE
+// -----------------------------------------------------------------------------
+
+func extractRuleSetsAndSubRules(parsed *ParsedRule) (ruleSets []string, hasSubRule bool) {
+	if parsed == nil {
+		return nil, false
+	}
+	switch parsed.Type {
+	case "SUB-RULE":
+		return nil, true
+	case "RULE-SET":
+		if parsed.RuleSetName != "" {
+			return []string{parsed.RuleSetName}, false
+		}
+		return nil, false
+	case "AND", "OR", "NOT":
+		walkLogicRuleExpr(parsed.Payload, &ruleSets, &hasSubRule)
+		return ruleSets, hasSubRule
+	default:
+		return nil, false
+	}
+}
+
+func walkLogicRuleExpr(expr string, ruleSets *[]string, hasSubRule *bool) {
+	s := strings.TrimSpace(expr)
+	// 去掉最外层成对括号
+	for strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") && wrapsEntireExpr(s) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if s == "" {
+		return
+	}
+
+	// 若是由逗号分隔的多个括号子表达式，如 (RULE-SET,local-rp),(NETWORK,tcp)
+	children := splitTopLevelCSV(s)
+	if len(children) > 1 && strings.HasPrefix(strings.TrimSpace(children[0]), "(") {
+		for _, ch := range children {
+			walkLogicRuleExpr(ch, ruleSets, hasSubRule)
+		}
+		return
+	}
+
+	// 单个子规则原子或嵌套逻辑：TYPE,PAYLOAD...
+	parts := splitTopLevelCSV(s)
+	if len(parts) < 2 {
+		return
+	}
+	subType := strings.ToUpper(strings.TrimSpace(parts[0]))
+	switch subType {
+	case "RULE-SET":
+		if name := strings.TrimSpace(parts[1]); name != "" {
+			*ruleSets = append(*ruleSets, name)
+		}
+	case "SUB-RULE":
+		*hasSubRule = true
+	case "AND", "OR", "NOT":
+		walkLogicRuleExpr(parts[1], ruleSets, hasSubRule)
+	}
+}
+
+func wrapsEntireExpr(s string) bool {
+	if len(s) < 2 || s[0] != '(' || s[len(s)-1] != ')' {
+		return false
+	}
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 && i < len(s)-1 {
+				return false
+			}
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
+func splitTopLevelCSV(s string) []string {
+	var out []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	out = append(out, s[start:])
+	return out
+}
+
+func rewriteRuleTargetPolicy(rawRule, oldPolicy, newPolicy string) string {
+	parts := splitRuleCSV(rawRule)
+	if len(parts) < 2 {
+		return rawRule
+	}
+	if strings.EqualFold(strings.TrimSpace(parts[0]), "MATCH") {
+		if strings.TrimSpace(parts[1]) == oldPolicy {
+			parts[1] = newPolicy
+		}
+	} else if len(parts) >= 3 && strings.TrimSpace(parts[2]) == oldPolicy {
+		parts[2] = newPolicy
+	}
+	return strings.Join(parts, ",")
+}
+
+// -----------------------------------------------------------------------------
+// M7 / M8 / S8：最终输出校验、NAS 字段剥离与解析辅助函数
+// -----------------------------------------------------------------------------
+
+// verifyCompiledDeviceYAML 在下发前将最终 YAML 完整解码为 map[string]any（M8 最后一道关）：
+// 校验语法合法性，并断言顶层绝不含任何被禁止的非接管键（secret / external-controller* / external-ui* / interface-name / routing-mark）。
+func verifyCompiledDeviceYAML(raw []byte, providerOnly bool) error {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return err
@@ -768,7 +1213,47 @@ func verifyValidYAMLMapping(raw []byte) error {
 	if root == nil || root.Kind != yaml.MappingNode {
 		return errors.New("compiled YAML root is not a mapping")
 	}
+	var decoded map[string]any
+	if err := yaml.Unmarshal(raw, &decoded); err != nil {
+		return err
+	}
+	if decoded == nil {
+		return errors.New("compiled YAML decoded to nil mapping")
+	}
+	for k := range decoded {
+		nk := NormalizeMihomoKey(k)
+		if providerOnly {
+			if nk != "proxies" {
+				return fmt.Errorf("%w: mihomo_provider output contains unexpected top-level key %q", ErrForbiddenField, k)
+			}
+			continue
+		}
+		if IsForbiddenDeviceTemplateKey(nk) && !isManagedTopLevelKey(nk) {
+			return fmt.Errorf("%w: compiled device profile contains forbidden top-level key %q", ErrForbiddenField, k)
+		}
+	}
 	return nil
+}
+
+func extractInlineProviderNodes(pMap map[string]any) []ProxyNode {
+	var rawPayload any
+	for k, v := range pMap {
+		if NormalizeMihomoKey(k) == "payload" {
+			rawPayload = v
+			break
+		}
+	}
+	items, ok := rawPayload.([]any)
+	if !ok || len(items) == 0 {
+		return nil
+	}
+	out := make([]ProxyNode, 0, len(items))
+	for _, it := range items {
+		if m, ok := it.(map[string]any); ok && len(m) > 0 {
+			out = append(out, ProxyNode(m))
+		}
+	}
+	return out
 }
 
 func parseSectionProxies(raw string) ([]ProxyNode, error) {
@@ -916,15 +1401,110 @@ func lookupDeployedProviderFile(files map[string]string, rawPath string) (string
 	return "", false
 }
 
-func stripNASOnlyNodeFields(node ProxyNode) ProxyNode {
-	cp := node.Clone()
-	for k := range cp {
+func stripNASFieldsFromMap(m map[string]any) {
+	if m == nil {
+		return
+	}
+	for k, v := range m {
 		nk := NormalizeMihomoKey(k)
 		if nk == "interface-name" || nk == "routing-mark" {
-			delete(cp, k)
+			delete(m, k)
+			continue
+		}
+		if sub, ok := v.(map[string]any); ok {
+			stripNASFieldsFromMap(sub)
 		}
 	}
+}
+
+func stripNASOnlyNodeFields(node ProxyNode) ProxyNode {
+	cp := node.Clone()
+	stripNASFieldsFromMap(map[string]any(cp))
 	return cp
+}
+
+// sanitizeKeptProviderMap 剥离保留的 http proxy-provider / rule-provider 顶层与 override 中的 NAS 本机出口绑定字段（M7）。
+func sanitizeKeptProviderMap(m map[string]any) map[string]any {
+	if m == nil {
+		return map[string]any{}
+	}
+	stripNASFieldsFromMap(m)
+	// 若 override 剥离后变空，直接删除空的 override 键保持输出干净
+	for k, v := range m {
+		if NormalizeMihomoKey(k) == "override" {
+			if om, ok := v.(map[string]any); ok && len(om) == 0 {
+				delete(m, k)
+			}
+		}
+	}
+	return m
+}
+
+func stripInvalidDialerProxies(nodes []ProxyNode, inlinedNames, keptGroups map[string]bool, warnings *[]CompileWarning) {
+	for _, n := range nodes {
+		for k, v := range n {
+			if NormalizeMihomoKey(k) != "dialer-proxy" {
+				continue
+			}
+			dp, ok := v.(string)
+			dp = strings.TrimSpace(dp)
+			if !ok || dp == "" {
+				continue
+			}
+			if !inlinedNames[dp] && !keptGroups[dp] && !BuiltinPolicies[dp] {
+				delete(n, k)
+				*warnings = append(*warnings, CompileWarning{
+					Code:    "node_dialer_proxy_stripped",
+					Message: fmt.Sprintf("节点 %q 的 dialer-proxy=%q 在设备配置中不存在，已剥离", n.Name(), dp),
+					Detail:  map[string]any{"node": n.Name(), "dialer_proxy": dp},
+				})
+			}
+		}
+	}
+}
+
+func stripInvalidProviderTargetRefs(provName string, m map[string]any, validTargets map[string]bool, warnings *[]CompileWarning) {
+	if m == nil {
+		return
+	}
+	for k, v := range m {
+		nk := NormalizeMihomoKey(k)
+		if nk == "proxy" {
+			if target, ok := v.(string); ok && strings.TrimSpace(target) != "" {
+				t := strings.TrimSpace(target)
+				if !validTargets[t] {
+					delete(m, k)
+					*warnings = append(*warnings, CompileWarning{
+						Code:    "provider_proxy_ref_stripped",
+						Message: fmt.Sprintf("provider %q 的 proxy=%q 在设备配置中不存在，已剥离", provName, t),
+						Detail:  map[string]any{"provider": provName, "proxy": t},
+					})
+				}
+			}
+		}
+		if nk == "override" {
+			if om, ok := v.(map[string]any); ok {
+				for okKey, okVal := range om {
+					if NormalizeMihomoKey(okKey) == "dialer-proxy" {
+						if dp, ok := okVal.(string); ok && strings.TrimSpace(dp) != "" {
+							d := strings.TrimSpace(dp)
+							if !validTargets[d] {
+								delete(om, okKey)
+								*warnings = append(*warnings, CompileWarning{
+									Code:    "provider_override_dialer_proxy_stripped",
+									Message: fmt.Sprintf("provider %q 的 override.dialer-proxy=%q 在设备配置中不存在，已剥离", provName, d),
+									Detail:  map[string]any{"provider": provName, "dialer_proxy": d},
+								})
+							}
+						}
+					}
+				}
+				if len(om) == 0 {
+					delete(m, k)
+				}
+			}
+		}
+	}
 }
 
 func applySafeProviderOverride(node ProxyNode, override map[string]any) ProxyNode {
@@ -995,42 +1575,6 @@ func cloneMapNormalizeClientPath(m map[string]any, relDir, fallbackName string) 
 	return cp
 }
 
-func filterNodeNamesForGroup(nodes []string, nodeTypes map[string]string, filterExpr, excludeExpr, excludeTypeExpr string) []string {
-	var filterRe, excludeRe *regexp.Regexp
-	if filterExpr != "" {
-		filterRe, _ = regexp.Compile(filterExpr)
-	}
-	if excludeExpr != "" {
-		excludeRe, _ = regexp.Compile(excludeExpr)
-	}
-	excludeTypes := map[string]bool{}
-	if excludeTypeExpr != "" {
-		for _, part := range strings.Split(excludeTypeExpr, "|") {
-			if t := strings.ToLower(strings.TrimSpace(part)); t != "" {
-				excludeTypes[t] = true
-			}
-		}
-	}
-
-	out := make([]string, 0, len(nodes))
-	for _, n := range nodes {
-		if filterRe != nil && !filterRe.MatchString(n) {
-			continue
-		}
-		if excludeRe != nil && excludeRe.MatchString(n) {
-			continue
-		}
-		if len(excludeTypes) > 0 {
-			nt := strings.ToLower(strings.TrimSpace(nodeTypes[n]))
-			if excludeTypes[nt] {
-				continue
-			}
-		}
-		out = append(out, n)
-	}
-	return out
-}
-
 func mapStringVal(m map[string]any, key string) string {
 	want := NormalizeMihomoKey(key)
 	for k, v := range m {
@@ -1096,5 +1640,3 @@ func deleteNormalizedKey(m map[string]any, key string) {
 		}
 	}
 }
-
-var _ = bytes.NewBuffer

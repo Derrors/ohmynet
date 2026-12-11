@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -364,6 +365,14 @@ func normalizeDecodedYAMLValue(v any) any {
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, val := range x {
+			if isWeakNumericField(k) {
+				if s, ok := val.(string); ok {
+					if iv, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
+						out[k] = iv
+						continue
+					}
+				}
+			}
 			out[k] = normalizeDecodedYAMLValue(val)
 		}
 		return out
