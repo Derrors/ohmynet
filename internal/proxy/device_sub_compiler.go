@@ -796,6 +796,20 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 			Code:    "no_match_rule_remaining",
 			Message: "最终规则中不再包含 MATCH 兜底规则（mihomo 可正常加载，未命中流量将默认直连）",
 		})
+	} else if unreachable := collectUnreachableRulesAfterMatch(finalRules); len(unreachable) > 0 {
+		// M4c R4：位于第一条 MATCH 之后的规则在客户端同样永远不会命中，保留原样并告警。
+		warnings = append(warnings, CompileWarning{
+			Code: "rule_unreachable_after_match",
+			Message: fmt.Sprintf(
+				"以下 %d 条规则位于 MATCH 兜底规则之后，永远不会生效：%s",
+				len(unreachable),
+				strings.Join(unreachable, "; "),
+			),
+			Detail: map[string]any{
+				"rules": unreachable,
+				"count": len(unreachable),
+			},
+		})
 	}
 
 	// 7. 合并模板顶层映射 + 5 个编译出的接管键（固定顺序，确保输出确定性，§3.2 / §3.3 #4）。
