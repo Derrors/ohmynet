@@ -68,6 +68,7 @@ const SECRET_KINDS = [
   "geoip",
   "basic_auth",
   "frp",
+  "proxy",
   "agent",
   "acme_account",
   "tls_key",
