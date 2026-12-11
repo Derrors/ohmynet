@@ -193,6 +193,75 @@ func TestMDNSOneShotQuerySemanticsBoundsAndMalformed(t *testing.T) {
 	}
 }
 
+// TestMDNSRejectsCrossHostSpoofedARecordAndRespectsCtxCancel 覆盖 M14（本链路主机不得冒充他机 IP）与 S2（ctx 取消立刻返回）。
+func TestMDNSRejectsCrossHostSpoofedARecordAndRespectsCtxCancel(t *testing.T) {
+	sys := &fakeSysNet{
+		links:  []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}},
+		routes: []netx.RouteInfo{{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1")}},
+		addrs:  []netx.IPAddrInfo{{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.2"), PrefixLen: 24}},
+	}
+	netMgr := netx.NewManager(netx.Config{Sys: sys})
+
+	// 1. M14：192.168.1.50（本链路内）发送 A 记录声称自己是网关 192.168.1.1 -> 必须丢弃该 A 记录，192.168.1.1 不得获得主机名。
+	spoofPkt := buildTestMDNSResponse("FakeGateway.local.", "_http._tcp.local.", "FakeGateway._http._tcp.local.", [4]byte{192, 168, 1, 1})
+	conn := &fakePacketConn{
+		local:    &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50010},
+		incoming: []fakePacket{{data: spoofPkt, from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 50), Port: 5353}}},
+	}
+	cli := discovery.NewMDNSClient(netMgr, discovery.MDNSOptions{
+		ServiceTypes:  []string{"_http._tcp.local."},
+		CollectWindow: 50 * time.Millisecond,
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+	})
+	obs, _, err := cli.Discover(context.Background(), "", time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range obs {
+		if o.IP == "192.168.1.1" {
+			t.Fatalf("M14: on-link host 192.168.1.50 spoofed A record for gateway 192.168.1.1: %+v", obs)
+		}
+	}
+
+	// 2. S2：ctx 取消时阻塞中的 ReadFrom 必须被 Close 立刻唤醒，不等待 5 秒 CollectWindow。
+	bConn := newBlockingPacketConn(&net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50011})
+	cliSlow := discovery.NewMDNSClient(netMgr, discovery.MDNSOptions{
+		ServiceTypes:  []string{"_http._tcp.local."},
+		CollectWindow: 5 * time.Second,
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return bConn, nil },
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, _, _ = cliSlow.Discover(ctx, "", time.Now())
+	if elapsed := time.Since(start); elapsed > 1*time.Second {
+		t.Fatalf("S2: mDNS Discover did not unblock promptly on ctx cancel (took %v)", elapsed)
+	}
+}
+
+type blockingPacketConn struct {
+	local  *net.UDPAddr
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newBlockingPacketConn(local *net.UDPAddr) *blockingPacketConn {
+	return &blockingPacketConn{local: local, closed: make(chan struct{})}
+}
+func (b *blockingPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	<-b.closed
+	return 0, nil, net.ErrClosed
+}
+func (b *blockingPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+func (b *blockingPacketConn) Close() error                              { b.once.Do(func() { close(b.closed) }); return nil }
+func (b *blockingPacketConn) LocalAddr() net.Addr                       { return b.local }
+func (b *blockingPacketConn) SetDeadline(time.Time) error               { return nil }
+func (b *blockingPacketConn) SetReadDeadline(time.Time) error           { return nil }
+func (b *blockingPacketConn) SetWriteDeadline(time.Time) error          { return nil }
+
 // FuzzParseMDNSMessage 覆盖 M5 §7 #2 fuzz 测试：任意畸形字节输入均不得 panic 或死循环。
 func FuzzParseMDNSMessage(f *testing.F) {
 	f.Add(buildTestMDNSResponse("NAS.local.", "_http._tcp.local.", "NAS._http._tcp.local.", [4]byte{192, 168, 1, 2}))

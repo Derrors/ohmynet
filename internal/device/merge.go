@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -71,6 +72,14 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 		devByID[rec.Id] = rec
 		if m, mErr := NormalizeMAC(rec.GetString("mac")); mErr == nil && m != "" {
 			devByMAC[m] = rec
+		}
+		// B2：同时按 alias_macs 建立 MAC 索引，确保合并进附属 MAC 的随机/多网卡 MAC 归并回原设备。
+		for _, am := range decodeStringArrayField(rec, "alias_macs") {
+			if nm, aErr := NormalizeMAC(am); aErr == nil && nm != "" {
+				if _, exists := devByMAC[nm]; !exists {
+					devByMAC[nm] = rec
+				}
+			}
 		}
 		for _, ipStr := range decodeStringArrayField(rec, "ips") {
 			if norm, ipErr := NormalizeIP(ipStr); ipErr == nil {
@@ -227,6 +236,7 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 			rec.Set("name", defaultDiscoveredName(hostname, mac))
 			rec.Set("kind", KindClient)
 			rec.Set("mac", mac)
+			rec.Set("alias_macs", []string{})
 			rec.Set("ips", []string{})
 			rec.Set("source", SourceDiscovered)
 			rec.Set("confirmed", false)
@@ -251,7 +261,12 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 			res.CreatedDevices++
 		} else {
 			// D1：严格只更新发现字段，绝不触碰 name、kind、notes、手动 ips、site。
-			randomized := IsRandomizedMAC(mac)
+			// B2：当通过 alias_macs 匹配到原设备时，mac_randomized 与 OUI 归属以主 MAC 为准，避免随机附属 MAC 覆盖主 MAC 标记。
+			primaryMAC, _ := NormalizeMAC(rec.GetString("mac"))
+			if primaryMAC == "" {
+				primaryMAC = mac
+			}
+			randomized := IsRandomizedMAC(primaryMAC)
 			if rec.GetBool("mac_randomized") != randomized {
 				rec.Set("mac_randomized", randomized)
 				dirtyIDs[rec.Id] = true
@@ -259,9 +274,9 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 			if !randomized {
 				curVendor := strings.TrimSpace(rec.GetString("vendor"))
 				curVendorSrc := strings.TrimSpace(rec.GetString("vendor_source"))
-				// 仅当 vendor 为空或来源为 OUI 时允许刷新；用户手动维护过（manual 或存量非空）绝不覆盖。
-				if curVendor == "" || curVendorSrc == VendorSourceOUI {
-					if v := s.lookupOUI(mac); v != "" {
+				// M12 裁定：用户手动维护过（包括主动清空使 vendor="" 且 vendor_source="manual"）绝不回填 OUI。
+				if curVendorSrc != VendorSourceManual && (curVendor == "" || curVendorSrc == VendorSourceOUI) {
+					if v := s.lookupOUI(primaryMAC); v != "" {
 						v = truncateRunes(v, maxVendorLength)
 						if v != curVendor || curVendorSrc != VendorSourceOUI {
 							rec.Set("vendor", v)
@@ -404,11 +419,19 @@ func (s *Service) ListObservations(_ context.Context, deviceID string, limit int
 		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDeviceObservations, err)
 	}
 
-	mac := strings.TrimSpace(rec.GetString("mac"))
+	macs := make([]any, 0, 1+maxAliasMACsPerDev)
+	if mac := strings.TrimSpace(rec.GetString("mac")); mac != "" {
+		macs = append(macs, mac)
+	}
+	for _, am := range decodeStringArrayField(rec, "alias_macs") {
+		if nm, mErr := NormalizeMAC(am); mErr == nil && nm != "" {
+			macs = append(macs, nm)
+		}
+	}
 	var recs []*core.Record
-	if mac != "" {
+	if len(macs) > 0 {
 		if err := s.app.RecordQuery(obsCol).
-			Where(dbx.HashExp{"mac": mac}).
+			Where(dbx.In("mac", macs...)).
 			OrderBy("last_seen DESC", "id DESC").
 			Limit(int64(limit)).
 			All(&recs); err != nil {
@@ -765,11 +788,12 @@ func defaultDiscoveredName(hostname, mac string) string {
 }
 
 func sanitizeHostname(raw string) string {
-	s := strings.TrimSpace(raw)
+	s := redact.SanitizeDisplayString(raw, maxHostnameLength)
 	s = strings.TrimSuffix(s, ".")
-	s = strings.TrimSuffix(s, ".local")
-	s = strings.TrimSpace(s)
-	return truncateRunes(s, maxHostnameLength)
+	if strings.HasSuffix(strings.ToLower(s), ".local") {
+		s = s[:len(s)-len(".local")]
+	}
+	return redact.SanitizeDisplayString(s, maxHostnameLength)
 }
 
 func truncateRunes(s string, maxRunes int) string {

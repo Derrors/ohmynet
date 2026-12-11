@@ -17,7 +17,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
 
-	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
@@ -60,9 +59,7 @@ type Service struct {
 	discDeps   DiscoveryRunnerDeps
 	discState  discoveryState
 
-	ontPollMu      sync.Mutex
-	ontAlertMu     sync.Mutex
-	ontAlertActive map[string]bool
+	ontPollMu sync.Mutex
 
 	schedMu       sync.Mutex
 	schedCancel   context.CancelFunc
@@ -90,20 +87,19 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		notifier = notify.NewAuditLogNotifier(cfg.Audit, logger)
 	}
 	return &Service{
-		app:            cfg.App,
-		audit:          cfg.Audit,
-		secrets:        cfg.Secrets,
-		notifier:       notifier,
-		logger:         logger,
-		netMgr:         cfg.NetMgr,
-		ouiLookup:      cfg.OUILookup,
-		ontFactory:     cfg.ONTFactory,
-		netdiag:        cfg.Netdiag,
-		now:            nowFn,
-		discDeps:       cfg.DiscoveryDeps,
-		ontAlertActive: make(map[string]bool),
-		schedReset:     make(chan struct{}, 1),
-		ontSchedReset:  make(chan struct{}, 1),
+		app:           cfg.App,
+		audit:         cfg.Audit,
+		secrets:       cfg.Secrets,
+		notifier:      notifier,
+		logger:        logger,
+		netMgr:        cfg.NetMgr,
+		ouiLookup:     cfg.OUILookup,
+		ontFactory:    cfg.ONTFactory,
+		netdiag:       cfg.Netdiag,
+		now:           nowFn,
+		discDeps:      cfg.DiscoveryDeps,
+		schedReset:    make(chan struct{}, 1),
+		ontSchedReset: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -227,7 +223,7 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	if err != nil {
 		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDevices, err)
 	}
-	if err := s.checkUniquenessLocked(col, "", mac, ips); err != nil {
+	if err := s.checkUniquenessLocked(col, "", mac, nil, ips); err != nil {
 		return nil, err
 	}
 
@@ -246,6 +242,7 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	rec.Set("name", name)
 	rec.Set("kind", kind)
 	rec.Set("mac", mac)
+	rec.Set("alias_macs", []string{})
 	rec.Set("ips", ips)
 	rec.Set("discovered_ips", []DiscoveredIP{})
 	rec.Set("source", SourceManual)
@@ -307,6 +304,7 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 	name := cur.Name
 	kind := cur.Kind
 	mac := cur.MAC
+	aliasMACs := append([]string(nil), cur.AliasMACs...)
 	ips := cur.IPs
 	vendor := cur.Vendor
 	vendorSource := cur.VendorSource
@@ -335,6 +333,19 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 			return nil, err
 		}
 		mac = m
+		// 若新主 MAC 原先在 alias_macs 中，自动去重
+		normAliases, aErr := NormalizeAliasMACs(mac, aliasMACs)
+		if aErr != nil {
+			return nil, aErr
+		}
+		aliasMACs = normAliases
+	}
+	if in.AliasMACs != nil {
+		normAliases, err := NormalizeAliasMACs(mac, *in.AliasMACs)
+		if err != nil {
+			return nil, err
+		}
+		aliasMACs = normAliases
 	}
 	if in.IPs != nil {
 		normIPs, err := NormalizeIPs(*in.IPs)
@@ -343,17 +354,23 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		}
 		ips = normIPs
 	}
-	if in.Vendor != nil {
+	if in.ResetVendorAuto != nil && *in.ResetVendorAuto {
+		// M12：用户主动点击「恢复自动识别」将 vendor_source 改回 oui 并立即尝试用 OUI 填充。
+		vendor = ""
+		vendorSource = VendorSourceOUI
+		if mac != "" && !IsRandomizedMAC(mac) {
+			if v := s.lookupOUI(mac); v != "" {
+				vendor = truncateRunes(v, maxVendorLength)
+			}
+		}
+	} else if in.Vendor != nil {
 		v := strings.TrimSpace(*in.Vendor)
 		if utf8.RuneCountInString(v) > maxVendorLength {
 			return nil, fmt.Errorf("%w: vendor exceeds %d characters", ErrInvalidInput, maxVendorLength)
 		}
+		// M12 裁定：用户清空 vendor 也算编辑，vendor_source 保持 manual，OUI 不再回填。
 		vendor = v
-		if vendor != "" {
-			vendorSource = VendorSourceManual
-		} else {
-			vendorSource = ""
-		}
+		vendorSource = VendorSourceManual
 	}
 	if in.Notes != nil {
 		notes = strings.TrimSpace(*in.Notes)
@@ -368,13 +385,14 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		}
 	}
 
-	if err := s.checkUniquenessLocked(col, rec.Id, mac, ips); err != nil {
+	if err := s.checkUniquenessLocked(col, rec.Id, mac, aliasMACs, ips); err != nil {
 		return nil, err
 	}
 
 	rec.Set("name", name)
 	rec.Set("kind", kind)
 	rec.Set("mac", mac)
+	rec.Set("alias_macs", aliasMACs)
 	rec.Set("mac_randomized", IsRandomizedMAC(mac))
 	rec.Set("ips", ips)
 	rec.Set("vendor", vendor)
@@ -428,7 +446,7 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 	return &dto, nil
 }
 
-// Delete 删除设备记录并写入审计日志。
+// Delete 删除设备记录、清理关联的光猫 device 凭据（M3）并写入审计日志。
 func (s *Service) Delete(ctx context.Context, actor, ip, id string) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -443,8 +461,19 @@ func (s *Service) Delete(ctx context.Context, actor, ip, id string) error {
 		return ErrNotFound
 	}
 	name := rec.GetString("name")
+	var oldSecretID string
+	if prev := decodeStoredAdapterConfig(rec); prev != nil {
+		oldSecretID = strings.TrimSpace(prev.PasswordSecretID)
+	}
+
+	// M3：先删设备记录释放引用检查，再删除关联的 kind=device 密钥。
 	if err := s.app.Delete(rec); err != nil {
 		return fmt.Errorf("delete device: %w", err)
+	}
+	if oldSecretID != "" && s.secrets != nil {
+		if dErr := s.secrets.Delete(ctx, actor, ip, oldSecretID); dErr != nil {
+			s.logger.Warn("failed to delete ONT adapter secret after deleting device", "device_id", id, "error", dErr)
+		}
 	}
 
 	s.recordAudit(ctx, audit.Event{
@@ -460,47 +489,61 @@ func (s *Service) Delete(ctx context.Context, actor, ip, id string) error {
 	return nil
 }
 
-func (s *Service) checkUniquenessLocked(col *core.Collection, excludeID, mac string, ips []string) error {
+// checkUniquenessLocked 按 B2 要求校验主 MAC、全部 alias_macs 与手动 IP 的全局唯一性（冲突返回 ErrConflict / 409）。
+func (s *Service) checkUniquenessLocked(col *core.Collection, excludeID, mac string, aliasMACs, ips []string) error {
+	wantMACs := make(map[string]struct{}, 1+len(aliasMACs))
 	if mac != "" {
-		q := s.app.RecordQuery(col).Where(dbx.HashExp{"mac": mac})
-		if excludeID != "" {
-			q = q.AndWhere(dbx.NewExp("id != {:id}", dbx.Params{"id": excludeID}))
-		}
-		var dup []*core.Record
-		if err := q.Limit(1).All(&dup); err != nil {
-			return fmt.Errorf("check device mac uniqueness: %w", err)
-		}
-		if len(dup) > 0 {
-			return fmt.Errorf("%w: MAC address %q is already assigned to device %q (%s)",
-				ErrConflict, mac, dup[0].GetString("name"), dup[0].Id)
+		wantMACs[mac] = struct{}{}
+	}
+	for _, am := range aliasMACs {
+		if norm, err := NormalizeMAC(am); err == nil && norm != "" {
+			wantMACs[norm] = struct{}{}
 		}
 	}
 
-	if len(ips) == 0 {
-		return nil
-	}
-
-	want := make(map[string]struct{}, len(ips))
+	wantIPs := make(map[string]struct{}, len(ips))
 	for _, addr := range ips {
-		want[addr] = struct{}{}
+		wantIPs[addr] = struct{}{}
+	}
+
+	if len(wantMACs) == 0 && len(wantIPs) == 0 {
+		return nil
 	}
 
 	var all []*core.Record
 	if err := s.app.RecordQuery(col).All(&all); err != nil {
-		return fmt.Errorf("check device IP uniqueness: %w", err)
+		return fmt.Errorf("check device uniqueness: %w", err)
 	}
 	for _, r := range all {
 		if r.Id == excludeID {
 			continue
 		}
-		for _, existingIP := range decodeStringArrayField(r, "ips") {
-			norm, err := NormalizeIP(existingIP)
-			if err != nil {
-				norm = existingIP
+		if len(wantMACs) > 0 {
+			if existingMAC, err := NormalizeMAC(r.GetString("mac")); err == nil && existingMAC != "" {
+				if _, conflict := wantMACs[existingMAC]; conflict {
+					return fmt.Errorf("%w: MAC address %q is already assigned to device %q (%s)",
+						ErrConflict, existingMAC, r.GetString("name"), r.Id)
+				}
 			}
-			if _, conflict := want[norm]; conflict {
-				return fmt.Errorf("%w: IP address %q is already assigned to device %q (%s)",
-					ErrConflict, norm, r.GetString("name"), r.Id)
+			for _, existingAlias := range decodeStringArrayField(r, "alias_macs") {
+				if normAlias, err := NormalizeMAC(existingAlias); err == nil && normAlias != "" {
+					if _, conflict := wantMACs[normAlias]; conflict {
+						return fmt.Errorf("%w: MAC address %q is already assigned as alias to device %q (%s)",
+							ErrConflict, normAlias, r.GetString("name"), r.Id)
+					}
+				}
+			}
+		}
+		if len(wantIPs) > 0 {
+			for _, existingIP := range decodeStringArrayField(r, "ips") {
+				norm, err := NormalizeIP(existingIP)
+				if err != nil {
+					norm = existingIP
+				}
+				if _, conflict := wantIPs[norm]; conflict {
+					return fmt.Errorf("%w: IP address %q is already assigned to device %q (%s)",
+						ErrConflict, norm, r.GetString("name"), r.Id)
+				}
 			}
 		}
 	}
@@ -508,13 +551,15 @@ func (s *Service) checkUniquenessLocked(col *core.Collection, excludeID, mac str
 }
 
 type storedAdapterConfig struct {
-	Adapter                string  `json:"adapter"`
-	Address                string  `json:"address"`
-	Username               string  `json:"username"`
-	PasswordSecretID       string  `json:"password_secret_id,omitempty"`
-	PollIntervalSec        int     `json:"poll_interval_sec"`
-	LowRxPowerThresholdDBm float64 `json:"low_rx_power_threshold_dbm"`
-	Enabled                bool    `json:"enabled"`
+	Adapter                string            `json:"adapter"`
+	Address                string            `json:"address"`
+	Username               string            `json:"username"`
+	PasswordSecretID       string            `json:"password_secret_id,omitempty"`
+	PollIntervalSec        int               `json:"poll_interval_sec"`
+	LowRxPowerThresholdDBm float64           `json:"low_rx_power_threshold_dbm"`
+	Enabled                bool              `json:"enabled"`
+	FirmwareFamily         string            `json:"firmware_family,omitempty"`
+	ResolvedEndpoints      map[string]string `json:"resolved_endpoints,omitempty"`
 }
 
 func decodeStoredAdapterConfig(r *core.Record) *storedAdapterConfig {
@@ -562,6 +607,10 @@ func recordToDTO(r *core.Record) DeviceDTO {
 	if ips == nil {
 		ips = []string{}
 	}
+	aliasMACs := decodeStringArrayField(r, "alias_macs")
+	if aliasMACs == nil {
+		aliasMACs = []string{}
+	}
 	discoveredIPs := decodeDiscoveredIPsField(r)
 	caps := decodeStringArrayField(r, "capabilities")
 	firstSeen := ""
@@ -591,6 +640,7 @@ func recordToDTO(r *core.Record) DeviceDTO {
 		Name:          r.GetString("name"),
 		Kind:          kind,
 		MAC:           r.GetString("mac"),
+		AliasMACs:     aliasMACs,
 		IPs:           ips,
 		DiscoveredIPs: discoveredIPs,
 		Source:        source,

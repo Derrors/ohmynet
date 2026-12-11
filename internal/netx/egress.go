@@ -24,7 +24,8 @@ type EgressInfo struct {
 	HardwareMAC   string       `json:"hardware_mac,omitempty"`
 }
 
-// IsVirtualLink 判断网络接口是否为 TUN、回环、Docker、veth、bridge 或隧道等虚拟网卡（M5 §3.1 #1）。
+// IsVirtualLink 判断网络接口是否为 TUN、回环、Docker、veth、bridge、macvlan、ipvlan、ovs-system 或隧道等虚拟网卡（M5 §3.1 #1 / S5）。
+// 注意：Open vSwitch 内部端口（如承载宿主机局域网 IP 的 enp*-ovs）不视为虚拟隔离接口，仅排除内核数据面控制口 ovs-system。
 func IsVirtualLink(lk LinkInfo) bool {
 	if lk.IsTUN || lk.IsLoopback {
 		return true
@@ -32,11 +33,12 @@ func IsVirtualLink(lk LinkInfo) bool {
 	typ := strings.ToLower(strings.TrimSpace(lk.Type))
 	switch typ {
 	case "tun", "tuntap", "veth", "bridge", "dummy", "wireguard", "vxlan",
-		"gre", "gretap", "ip6gre", "sit", "ip6tnl", "ipip", "xfrm", "ifb", "nlmon", "vrf":
+		"gre", "gretap", "ip6gre", "sit", "ip6tnl", "ipip", "xfrm", "ifb", "nlmon", "vrf",
+		"macvlan", "ipvlan":
 		return true
 	}
 	name := strings.ToLower(strings.TrimSpace(lk.Name))
-	if name == "" || name == "lo" {
+	if name == "" || name == "lo" || name == "ovs-system" {
 		return true
 	}
 	for _, pfx := range []string{
@@ -125,7 +127,8 @@ func SelectPhysicalEgress(sys SysNet) (*EgressInfo, error) {
 			if !ok {
 				continue
 			}
-			if lk.IsTUN || lk.IsLoopback {
+			// S5：统一使用 IsVirtualLink 排除 TUN/回环/网桥/veth/macvlan/ipvlan/ovs-system 等虚拟接口。
+			if IsVirtualLink(lk) {
 				continue
 			}
 			cands = append(cands, candidate{route: r, link: lk})

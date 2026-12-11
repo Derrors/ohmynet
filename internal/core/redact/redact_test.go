@@ -81,3 +81,16 @@ func TestDeriveHMACKeyDeterministicPerInstallation(t *testing.T) {
 		t.Fatalf("different installation keys must produce distinct tags: %q == %q", t1, t3)
 	}
 }
+
+func TestSanitizeDisplayStringStripsControlCharsAndCapsLength(t *testing.T) {
+	in := "  \x00\x1b[2Jevil\nhost\x7f\u0085\u009bOK  "
+	got := redact.SanitizeDisplayString(in, 64)
+	if got != "[2JevilhostOK" {
+		t.Fatalf("unexpected sanitized string: %q", got)
+	}
+	long := strings.Repeat("中", 100)
+	capped := redact.SanitizeDisplayString(long, 64)
+	if len([]rune(capped)) != 64 {
+		t.Fatalf("expected 64 runes, got %d", len([]rune(capped)))
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // DomainProxyPreview 为安装级脱敏标签 HMAC 密钥的默认派生域（与 M4a 预览脱敏标签保持一致）。
@@ -284,4 +285,30 @@ func UpstreamErrorMessageWithKey(key []byte, raw []byte, allowPlainText bool, ma
 		return string(runes[:maxRunes])
 	}
 	return redacted
+}
+
+// SanitizeDisplayString 过滤所有 C0 (0x00–0x1F)、DEL (0x7F) 与 C1 (0x80–0x9F) 控制字符，
+// 去除首尾空白，并在 maxRunes > 0 时按 Unicode 字符数截断（M5 M7 / S1 共享清洗函数）。
+func SanitizeDisplayString(raw string, maxRunes int) string {
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	started := false
+	count := 0
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) {
+			continue
+		}
+		if !started && unicode.IsSpace(r) {
+			continue
+		}
+		started = true
+		if maxRunes > 0 && count >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimRightFunc(b.String(), unicode.IsSpace)
 }

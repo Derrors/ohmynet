@@ -54,6 +54,7 @@ const (
 	maxIgnoreNoteLength    = 512
 	maxSiteLength          = 64
 	maxIPsPerDev           = 128
+	maxAliasMACsPerDev     = 16
 	maxDiscoveredIPsPerDev = 64
 	maxObsDetailBytes      = 8 * 1024
 
@@ -125,7 +126,7 @@ type AdapterConfigView struct {
 	Enabled                bool    `json:"enabled"`
 }
 
-// AdapterStatus 存储设备适配器最近一次只读探测结果与错误分类（M5 §2 / §4.3）。
+// AdapterStatus 存储设备适配器最近一次只读探测结果与错误分类（M5 §2 / §4.3 / M1）。
 type AdapterStatus struct {
 	State           string   `json:"state"` // ok | auth_failed | unreachable | parse_failed | rate_limited | unsupported_firmware | idle
 	LastReadAt      string   `json:"last_read_at,omitempty"`
@@ -133,6 +134,8 @@ type AdapterStatus struct {
 	ErrorCategory   string   `json:"error_category,omitempty"`
 	ErrorMessage    string   `json:"error_message,omitempty"`
 	AutoPollPaused  bool     `json:"auto_poll_paused"`
+	AlertActive     bool     `json:"alert_active"`
+	AlertReason     string   `json:"alert_reason,omitempty"`
 	PONStatus       string   `json:"pon_status,omitempty"`
 	PONRegistered   *bool    `json:"pon_registered,omitempty"`
 	RxPowerDBm      *float64 `json:"rx_power_dbm,omitempty"`
@@ -154,6 +157,7 @@ type DeviceDTO struct {
 	Name          string             `json:"name"`
 	Kind          string             `json:"kind"`
 	MAC           string             `json:"mac"`
+	AliasMACs     []string           `json:"alias_macs"`
 	IPs           []string           `json:"ips"`
 	DiscoveredIPs []DiscoveredIP     `json:"discovered_ips"`
 	Source        string             `json:"source"`
@@ -188,13 +192,15 @@ type CreateInput struct {
 
 // UpdateInput 定义更新设备的请求参数（指针字段支持部分更新 PATCH 与全量 PUT）。
 type UpdateInput struct {
-	Name   *string   `json:"name,omitempty"`
-	Kind   *string   `json:"kind,omitempty"`
-	MAC    *string   `json:"mac,omitempty"`
-	IPs    *[]string `json:"ips,omitempty"`
-	Vendor *string   `json:"vendor,omitempty"`
-	Notes  *string   `json:"notes,omitempty"`
-	Site   *string   `json:"site,omitempty"`
+	Name            *string   `json:"name,omitempty"`
+	Kind            *string   `json:"kind,omitempty"`
+	MAC             *string   `json:"mac,omitempty"`
+	AliasMACs       *[]string `json:"alias_macs,omitempty"`
+	IPs             *[]string `json:"ips,omitempty"`
+	Vendor          *string   `json:"vendor,omitempty"`
+	ResetVendorAuto *bool     `json:"reset_vendor_auto,omitempty"`
+	Notes           *string   `json:"notes,omitempty"`
+	Site            *string   `json:"site,omitempty"`
 }
 
 // ConfirmInput 定义确认待确认设备时的可选参数。
@@ -307,6 +313,40 @@ func NormalizeMAC(raw string) (string, error) {
 	return fmt.Sprintf("%s:%s:%s:%s:%s:%s",
 		lower[0:2], lower[2:4], lower[4:6], lower[6:8], lower[8:10], lower[10:12],
 	), nil
+}
+
+// NormalizeAliasMACs 规范化并去重附属 MAC 列表（B2：剔除空串与主 MAC 自身，上限 maxAliasMACsPerDev）。
+func NormalizeAliasMACs(primaryMAC string, raw []string) ([]string, error) {
+	if len(raw) > maxAliasMACsPerDev {
+		return nil, fmt.Errorf("%w: too many alias MACs (%d > max %d)", ErrInvalidInput, len(raw), maxAliasMACsPerDev)
+	}
+	normPrimary, _ := NormalizeMAC(primaryMAC)
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw)+1)
+	if normPrimary != "" {
+		seen[normPrimary] = struct{}{}
+	}
+	for _, item := range raw {
+		if strings.TrimSpace(item) == "" {
+			continue
+		}
+		norm, err := NormalizeMAC(item)
+		if err != nil {
+			return nil, err
+		}
+		if norm == "" {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	if len(out) > maxAliasMACsPerDev {
+		return nil, fmt.Errorf("%w: too many alias MACs (%d > max %d)", ErrInvalidInput, len(out), maxAliasMACsPerDev)
+	}
+	return out, nil
 }
 
 // IsRandomizedMAC 判断 MAC 地址是否为本地管理（locally administered）随机单播 MAC（M5 D4）。

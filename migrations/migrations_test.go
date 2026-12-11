@@ -466,7 +466,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	if col, err := app.FindCollectionByNameOrId(migrations.CollectionDevices); err != nil {
 		t.Fatalf("devices collection missing: %v", err)
 	} else {
-		for _, f := range []string{"source", "confirmed", "discovered_ips", "hostname", "hostname_source", "mac_randomized", "first_seen", "vendor_source", "adapter_config", "adapter_status"} {
+		for _, f := range []string{"source", "confirmed", "alias_macs", "discovered_ips", "hostname", "hostname_source", "mac_randomized", "first_seen", "vendor_source", "adapter_config", "adapter_status"} {
 			if col.Fields.GetByName(f) == nil {
 				t.Fatalf("devices missing M5 field %q", f)
 			}

@@ -107,6 +107,7 @@ func TestZTEONTEndpointWhitelistAndAddressValidation(t *testing.T) {
 		{http.MethodGet, "/getpage.gch?pid=1002&nextpage=manager_dev_conf_t.gch"},
 		{http.MethodGet, "/getpage.gch?pid=1002&nextpage=web_shell_cmd.gch"},
 		{http.MethodPost, "/getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch"},
+		{http.MethodGet, "/logout.gch"},
 		{http.MethodGet, "/web_shell_cmd.gch"},
 		{http.MethodGet, "/backup.cfg"},
 		{http.MethodGet, "/getpage.gch?pid=1002&nextpage=../etc/passwd"},
@@ -359,5 +360,259 @@ func TestZTEONTGCHFlowCrossHostRedirectAndOpticalRangeValidation(t *testing.T) {
 	}
 	if len(warnings) != 2 {
 		t.Fatalf("expected 2 out-of-range warnings, got %v", warnings)
+	}
+}
+
+// TestZTEONTFailClosedLoginMatrix 覆盖 B1 #4：
+// 登录响应为 JSON、HTML、空体、错误 XML，以及登录后状态页重定向、登录页特征、会话超时、readOK==0 全部归为 auth_failed。
+func TestZTEONTFailClosedLoginMatrix(t *testing.T) {
+	cases := []struct {
+		name      string
+		loginCT   string
+		loginBody string
+		menuFn    func(w http.ResponseWriter, r *http.Request)
+	}{
+		{
+			name:      "login_json",
+			loginCT:   "application/json",
+			loginBody: `{"loginErrMsg":"bad"}`,
+		},
+		{
+			name:      "login_html",
+			loginCT:   "text/html",
+			loginBody: `<html><body><form id="loginForm"></form></body></html>`,
+		},
+		{
+			name:      "login_empty_body",
+			loginCT:   "application/xml",
+			loginBody: ``,
+		},
+		{
+			name:      "login_xml_error_field",
+			loginCT:   "application/xml",
+			loginBody: `<ajax_response_xml_root><IF_ERRORSTR>AuthError</IF_ERRORSTR></ajax_response_xml_root>`,
+		},
+		{
+			name:      "status_redirect_to_login",
+			loginCT:   "application/xml",
+			loginBody: `<ajax_response_xml_root/>`,
+			menuFn: func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "/login.gch", http.StatusFound)
+			},
+		},
+		{
+			name:      "status_returns_login_html",
+			loginCT:   "application/xml",
+			loginBody: `<ajax_response_xml_root/>`,
+			menuFn: func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`<html><title>Login</title><input id="Frm_Logintoken" value="1"></html>`))
+			},
+		},
+		{
+			name:      "status_session_timeout_need_refresh_only",
+			loginCT:   "application/xml",
+			loginBody: `<ajax_response_xml_root/>`,
+			menuFn: func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`<ajax_response_xml_root><login_need_refresh>1</login_need_refresh></ajax_response_xml_root>`))
+			},
+		},
+		{
+			name:      "status_all_empty_readOK_zero",
+			loginCT:   "application/xml",
+			loginBody: `<ajax_response_xml_root/>`,
+			menuFn: func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`<ajax_response_xml_root></ajax_response_xml_root>`))
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logins atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				switch {
+				case r.Method == http.MethodGet && q.Get("_tag") == "login_entry":
+					_, _ = w.Write(loadFixture(t, "lua_login_entry.xml"))
+				case r.Method == http.MethodGet && q.Get("_tag") == "login_token":
+					_, _ = w.Write(loadFixture(t, "lua_login_token.xml"))
+				case r.Method == http.MethodPost && q.Get("_tag") == "login_entry":
+					logins.Add(1)
+					if tc.loginCT != "" {
+						w.Header().Set("Content-Type", tc.loginCT)
+					}
+					_, _ = w.Write([]byte(tc.loginBody))
+				case r.Method == http.MethodPost && q.Get("_tag") == "logout_entry":
+					_, _ = w.Write([]byte(`<ajax_response_xml_root/>`))
+				case r.Method == http.MethodGet && q.Get("_type") == "menuData":
+					if tc.menuFn != nil {
+						tc.menuFn(w, r)
+					} else {
+						http.NotFound(w, r)
+					}
+				case r.Method == http.MethodGet && (r.URL.Path == "/login.gch" || r.URL.Path == "/"):
+					_, _ = w.Write([]byte(`<html><title>Login</title><form id="loginForm"></form></html>`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			adp, err := NewAdapter(Config{
+				NetMgr:               netx.NewManager(netx.Config{}),
+				Address:              srv.URL,
+				Username:             "user",
+				Password:             "pass",
+				allowLoopbackForTest: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = adp.ReadSnapshot(context.Background())
+			if logins.Load() != 1 {
+				t.Fatalf("expected 1 login attempt, got %d", logins.Load())
+			}
+			if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryAuthFailed {
+				t.Fatalf("expected auth_failed, got %q (err=%v)", got, err)
+			}
+		})
+	}
+}
+
+// TestZTEONTParsingUnitsMultiWANScrubAndLogoutOnTransportError 覆盖 M4/M7/M10/S8 与 qa.md A1 #1-#5。
+func TestZTEONTParsingUnitsMultiWANScrubAndLogoutOnTransportError(t *testing.T) {
+	// 1. M4：uW / mW / dBm 换算与未知单位置空告警
+	opt, warns := ParseOpticalFromParams(map[string]string{
+		"RegStatus": "O5\x1b[31m\n" + strings.Repeat("X", 100),
+		"RxPower":   "0.0158 mW",
+		"TxPower":   "1580 uW",
+	})
+	if opt == nil || opt.RxPowerDBm == nil || *opt.RxPowerDBm > -17.5 || *opt.RxPowerDBm < -18.5 {
+		t.Fatalf("expected RxPower ~-18.01 dBm, got %+v", opt)
+	}
+	if opt.TxPowerDBm == nil || *opt.TxPowerDBm < 1.5 || *opt.TxPowerDBm > 2.5 {
+		t.Fatalf("expected TxPower ~1.99 dBm, got %+v", opt)
+	}
+	if len([]rune(opt.PONStatus)) > 64 || strings.ContainsAny(opt.PONStatus, "\x1b\n") {
+		t.Fatalf("M7/S1: PONStatus not capped or sanitized: %q", opt.PONStatus)
+	}
+	if len(warns) != 0 {
+		t.Fatalf("unexpected warnings for valid units: %v", warns)
+	}
+
+	optUnk, warnsUnk := ParseOpticalFromParams(map[string]string{
+		"RegStatus": "O5",
+		"RxPower":   "0.5 W",
+	})
+	if optUnk == nil || optUnk.RxPowerDBm != nil || len(warnsUnk) == 0 {
+		t.Fatalf("M4: unrecognized unit must be nil with warning, got opt=%+v warns=%v", optUnk, warnsUnk)
+	}
+
+	// 2. M7：ConnectionState 不得退化到通用键 Status
+	wanNoStatus := ParseWANStatusFromParams(map[string]string{"Status": "Up"})
+	if wanNoStatus != nil {
+		t.Fatalf("M7: generic Status key must not populate ConnectionState: %+v", wanNoStatus)
+	}
+
+	// 3. M10：多 WAN 实例（TR069 + INTERNET）必须挑选 INTERNET 实例；仅非 INTERNET 或无 INTERNET 必须置空并告警
+	multiWAN := []byte(`<ajax_response_xml_root><ID_WAN_STATUS>
+		<Instance>
+			<ParaName>WANCName</ParaName><ParaValue>1_TR069_R_VID_46</ParaValue>
+			<ParaName>ServList</ParaName><ParaValue>TR069</ParaValue>
+			<ParaName>ConnStatus</ParaName><ParaValue>Connected</ParaValue>
+			<ParaName>IPAddress</ParaName><ParaValue>192.0.2.99</ParaValue>
+		</Instance>
+		<Instance>
+			<ParaName>WANCName</ParaName><ParaValue>2_INTERNET_R_VID_41</ParaValue>
+			<ParaName>ServList</ParaName><ParaValue>INTERNET</ParaValue>
+			<ParaName>ConnStatus</ParaName><ParaValue>Connected</ParaValue>
+			<ParaName>IPAddress</ParaName><ParaValue>198.51.100.88</ParaValue>
+		</Instance>
+	</ID_WAN_STATUS></ajax_response_xml_root>`)
+	wan, wWarns, err := ParseWANStatusFromLuaXML(multiWAN)
+	if err != nil || len(wWarns) != 0 || wan == nil || wan.IPv4 != "198.51.100.88" {
+		t.Fatalf("M10: expected INTERNET WAN 198.51.100.88, got wan=%+v warns=%v err=%v", wan, wWarns, err)
+	}
+
+	tr069Only := []byte(`<ajax_response_xml_root><ID_WAN_STATUS>
+		<Instance>
+			<ParaName>ServList</ParaName><ParaValue>TR069</ParaValue>
+			<ParaName>IPAddress</ParaName><ParaValue>192.0.2.99</ParaValue>
+		</Instance>
+		<Instance>
+			<ParaName>ServList</ParaName><ParaValue>IPTV</ParaValue>
+			<ParaName>IPAddress</ParaName><ParaValue>192.0.2.100</ParaValue>
+		</Instance>
+	</ID_WAN_STATUS></ajax_response_xml_root>`)
+	wanNone, noneWarns, err := ParseWANStatusFromLuaXML(tr069Only)
+	if err != nil || wanNone != nil || len(noneWarns) == 0 {
+		t.Fatalf("M10: expected nil WAN + warning when no INTERNET instance exists, got wan=%+v warns=%v err=%v", wanNone, noneWarns, err)
+	}
+
+	// 4. qa.md A1 #3：落盘前脱敏 ScrubCaptureBytes 覆盖所有敏感字段名
+	rawCapture := []byte(`<ajax_response_xml_root>
+		<ParaName>Username</ParaName><ParaValue>real_pppoe_user</ParaValue>
+		<ParaName>Password</ParaName><ParaValue>real_pppoe_pwd</ParaValue>
+		<ParaName>LOID</ParaName><ParaValue>REAL_LOID_1234</ParaValue>
+		<ParaName>SerialNumber</ParaName><ParaValue>ZTEG12345678</ParaValue>
+		<ParaName>DeviceSN</ParaName><ParaValue>SN998877</ParaValue>
+		<ParaName>WlanPSK</ParaName><ParaValue>wifi_secret</ParaValue>
+		<_sessionTmpToken>TOK_SECRET</_sessionTmpToken>
+		<ParaName>ModelName</ParaName><ParaValue>ZXHN F7607P</ParaValue>
+	</ajax_response_xml_root>`)
+	scrubbed := string(ScrubCaptureBytes(rawCapture))
+	for _, secret := range []string{"real_pppoe_user", "real_pppoe_pwd", "REAL_LOID_1234", "ZTEG12345678", "SN998877", "wifi_secret", "TOK_SECRET"} {
+		if strings.Contains(scrubbed, secret) {
+			t.Fatalf("A1 #3: ScrubCaptureBytes leaked %q in %s", secret, scrubbed)
+		}
+	}
+	if !strings.Contains(scrubbed, "ZXHN F7607P") {
+		t.Fatalf("A1 #3: ScrubCaptureBytes over-scrubbed non-sensitive ModelName: %s", scrubbed)
+	}
+
+	// 5. S8：登录 POST 传输断开时依然触发登出 POST
+	var logoutHit atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch {
+		case r.Method == http.MethodGet && q.Get("_tag") == "login_entry":
+			_, _ = w.Write(loadFixture(t, "lua_login_entry.xml"))
+		case r.Method == http.MethodGet && q.Get("_tag") == "login_token":
+			_, _ = w.Write(loadFixture(t, "lua_login_token.xml"))
+		case r.Method == http.MethodPost && q.Get("_tag") == "login_entry":
+			hj, ok := w.(http.Hijacker)
+			if ok {
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		case r.Method == http.MethodPost && q.Get("_tag") == "logout_entry":
+			logoutHit.Store(true)
+			_, _ = w.Write([]byte(`<ajax_response_xml_root/>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var logBuf bytes.Buffer
+	adp, err := NewAdapter(Config{
+		NetMgr:               netx.NewManager(netx.Config{}),
+		Address:              srv.URL,
+		Username:             "user",
+		Password:             "pass",
+		Logger:               slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		allowLoopbackForTest: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adp.ReadSnapshot(context.Background()); err == nil {
+		t.Fatal("expected transport error when login connection drops")
+	}
+	if !logoutHit.Load() {
+		t.Fatal("S8: expected logout POST even when login POST encountered transport error")
 	}
 }

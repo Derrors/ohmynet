@@ -1,11 +1,15 @@
 package zteont
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +26,9 @@ type Config struct {
 	Interface            string
 	Timeout              time.Duration
 	InsecureSkipVerify   bool
+	FirmwareFamily       string            // 已持久化的固件代际（"lua_xml" | "gch"），非空时跳过代际识别 GET（qa.md A1 #1）
+	ResolvedEndpoints    map[string]string // 已确认的状态页端点（optical/dev_info/wan），非空时仅请求已确认端点（qa.md A1 #2）
+	Logger               *slog.Logger      // 用于 S8 登出失败 debug 日志
 	Clock                func() time.Time
 	allowLoopbackForTest bool
 }
@@ -98,12 +105,18 @@ func (a *Adapter) ReadUptime(ctx context.Context) (*adapter.UptimeStatus, error)
 	return snap.Uptime, nil
 }
 
-// ReadSnapshot 执行完整的一次「无状态会话：检测固件代际 → 单次登录 → 读取只读状态页 → 强制登出」（M5 D8）。
+// ReadSnapshot 执行完整的一次「无状态会话：识别固件代际 → 单次登录 → 读取只读状态页 → 强制登出」（M5 D8 / B1 / qa.md A1）。
 // 严格规则：
-//   - 每次调用新建独立内存 CookieJar，返回前必须尝试登出并丢弃会话；
-//   - 绝不尝试多种密码哈希或重试登录：登录失败一次即立即返回 auth_failed；
+//   - 每次调用新建独立内存 CookieJar，返回前必须尝试登出并丢弃会话（S8：发送登录 POST 后即注册登出）；
+//   - 固件代际仅使用 GET 识别，且登录只尝试识别出的那一代一次，绝不猜测或跨代重试；
+//   - 登录判定 fail-closed（B1）：非预期响应、重定向回登录页、登录页特征、会话超时标记或 readOK==0 均归为 auth_failed；
 //   - 返回错误与告警中绝不出现密码、Cookie、会话令牌或原始页面正文。
 func (a *Adapter) ReadSnapshot(ctx context.Context) (*adapter.ONTSnapshot, error) {
+	maxReqs := probeMaxSessionRequests
+	if strings.TrimSpace(a.cfg.FirmwareFamily) != "" && len(a.cfg.ResolvedEndpoints) > 0 {
+		maxReqs = defaultMaxSessionRequests
+	}
+
 	cli, err := newWhitelistedClient(
 		a.cfg.NetMgr,
 		a.cfg.Address,
@@ -111,29 +124,66 @@ func (a *Adapter) ReadSnapshot(ctx context.Context) (*adapter.ONTSnapshot, error
 		a.cfg.Interface,
 		a.cfg.allowLoopbackForTest,
 		a.cfg.InsecureSkipVerify,
+		maxReqs,
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	// 1. 先只读探测 Lua/XML 登录入口（现代 ZTE 固件）或经典 /login.gch 入口，不提交任何凭据。
-	code, entryBody, err := cli.do(ctx, http.MethodGet, "/?_type=loginData&_tag=login_entry", nil, nil)
+	family := strings.ToLower(strings.TrimSpace(a.cfg.FirmwareFamily))
+
+	// qa.md A1 #1：若已持久化固件代际，直接按已识别代际执行，不再重复跨代探测。
+	if family == FirmwareFamilyLuaXML {
+		entryResp, err := cli.do(ctx, http.MethodGet, "/?_type=loginData&_tag=login_entry", nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		if entryResp.StatusCode == http.StatusOK && isLuaXMLLoginEntry(entryResp.Body) {
+			return a.readLuaXMLSession(ctx, cli, entryResp.Body)
+		}
+		return nil, &adapter.AdapterError{
+			Category: adapter.ErrCategoryUnsupportedFirmware,
+			Message:  "configured Lua/XML ONT login entry unavailable",
+		}
+	}
+	if family == FirmwareFamilyGCH {
+		gchResp, gchErr := cli.do(ctx, http.MethodGet, "/login.gch", nil, nil)
+		if gchErr == nil && gchResp.StatusCode == http.StatusOK && isGCHLoginPage(gchResp.Body) {
+			return a.readGCHSession(ctx, cli, gchResp.Body)
+		}
+		if gchErr != nil && (errors.Is(gchErr, ErrCrossHostRedirect) || adapter.ErrorCategory(gchErr) == adapter.ErrCategoryAuthFailed || adapter.ErrorCategory(gchErr) == adapter.ErrCategoryRateLimited) {
+			return nil, gchErr
+		}
+		rootResp, rootErr := cli.do(ctx, http.MethodGet, "/", nil, nil)
+		if rootErr == nil && rootResp.StatusCode == http.StatusOK && isGCHLoginPage(rootResp.Body) {
+			return a.readGCHSession(ctx, cli, rootResp.Body)
+		}
+		return nil, &adapter.AdapterError{
+			Category: adapter.ErrCategoryUnsupportedFirmware,
+			Message:  "configured .gch ONT login page unavailable",
+		}
+	}
+
+	// 首次识别（纯 GET）：Lua/XML 入口 → /login.gch → /
+	entryResp, err := cli.do(ctx, http.MethodGet, "/?_type=loginData&_tag=login_entry", nil, nil)
 	if err != nil {
 		return nil, err
 	}
-	if code == http.StatusOK && isLuaXMLLoginEntry(entryBody) {
-		return a.readLuaXMLSession(ctx, cli, entryBody)
+	if entryResp.StatusCode == http.StatusOK && isLuaXMLLoginEntry(entryResp.Body) {
+		return a.readLuaXMLSession(ctx, cli, entryResp.Body)
 	}
 
-	// 尝试经典 .gch 入口（只读 GET）
-	gchCode, gchBody, gchErr := cli.do(ctx, http.MethodGet, "/login.gch", nil, nil)
-	if gchErr == nil && gchCode == http.StatusOK && isGCHLoginPage(gchBody) {
-		return a.readGCHSession(ctx, cli, gchBody)
+	gchResp, gchErr := cli.do(ctx, http.MethodGet, "/login.gch", nil, nil)
+	if gchErr == nil && gchResp.StatusCode == http.StatusOK && isGCHLoginPage(gchResp.Body) {
+		return a.readGCHSession(ctx, cli, gchResp.Body)
+	}
+	if gchErr != nil && (errors.Is(gchErr, ErrCrossHostRedirect) || adapter.ErrorCategory(gchErr) == adapter.ErrCategoryAuthFailed || adapter.ErrorCategory(gchErr) == adapter.ErrCategoryRateLimited) {
+		return nil, gchErr
 	}
 
-	rootCode, rootBody, rootErr := cli.do(ctx, http.MethodGet, "/", nil, nil)
-	if rootErr == nil && rootCode == http.StatusOK && isGCHLoginPage(rootBody) {
-		return a.readGCHSession(ctx, cli, rootBody)
+	rootResp, rootErr := cli.do(ctx, http.MethodGet, "/", nil, nil)
+	if rootErr == nil && rootResp.StatusCode == http.StatusOK && isGCHLoginPage(rootResp.Body) {
+		return a.readGCHSession(ctx, cli, rootResp.Body)
 	}
 
 	return nil, &adapter.AdapterError{
@@ -148,67 +198,57 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 		return nil, err
 	}
 
-	// 若设备当前处于锁定状态（lockingTime > 0），立刻返回 rate_limited，绝不继续登录尝试。
-	if lockTime := strings.TrimSpace(entryParams["lockingTime"]); lockTime != "" && lockTime != "0" {
+	// qa.md A1 #4：登录前检查锁定状态（lockingTime > 0 或已锁定提示），直接返回 rate_limited，绝不提交登录。
+	if isONTResponseLocked(entryParams, entryBody) {
 		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryRateLimited, Message: "ONT web login is temporarily locked"}
 	}
 
 	// 获取一次性登录令牌（GET /?_type=loginData&_tag=login_token）
-	tokCode, tokBody, err := cli.do(ctx, http.MethodGet, "/?_type=loginData&_tag=login_token", nil, nil)
+	tokResp, err := cli.do(ctx, http.MethodGet, "/?_type=loginData&_tag=login_token", nil, nil)
 	if err != nil {
 		return nil, err
 	}
-	if tokCode != http.StatusOK {
-		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: "failed to retrieve ONT login token"}
+	if tokResp.StatusCode != http.StatusOK {
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnsupportedFirmware, Message: "failed to retrieve ONT login token"}
 	}
-	tokParams, err := ParseLuaXMLParams(tokBody)
+	tokParams, err := ParseLuaXMLParams(tokResp.Body)
 	if err != nil {
-		return nil, err
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnsupportedFirmware, Message: "failed to parse ONT login token response"}
 	}
 
+	// M6：拿不到 Frm_Logintoken 时立刻返回 unsupported_firmware，绝不回退为明文密码猜测登录。
 	loginToken := firstParam(tokParams, "Frm_Logintoken", "login_token", "ajax_response_xml_root")
+	if loginToken == "" {
+		return nil, &adapter.AdapterError{
+			Category: adapter.ErrCategoryUnsupportedFirmware,
+			Message:  "ONT Lua/XML login token missing; refusing plaintext password login",
+		}
+	}
+
 	sessionToken := firstParam(entryParams, "_sessionTmpToken", "sessionToken")
 	if sessionToken == "" {
 		sessionToken = firstParam(tokParams, "_sessionTmpToken", "sessionToken")
 	}
 
 	// ZTE Lua/XML 固件标准登录密码哈希：SHA-256(password + loginToken)（仅提交一次，绝不暴力试探）。
-	pwdPayload := a.cfg.Password
-	if loginToken != "" {
-		sum := sha256.Sum256([]byte(a.cfg.Password + loginToken))
-		pwdPayload = hex.EncodeToString(sum[:])
-	}
+	sum := sha256.Sum256([]byte(a.cfg.Password + loginToken))
+	pwdPayload := hex.EncodeToString(sum[:])
 
 	form := url.Values{}
 	form.Set("action", "login")
 	form.Set("Username", a.cfg.Username)
 	form.Set("Password", pwdPayload)
-	if loginToken != "" {
-		form.Set("Frm_Logintoken", loginToken)
-	}
+	form.Set("Frm_Logintoken", loginToken)
 	if sessionToken != "" {
 		form.Set("_sessionTOKEN", sessionToken)
 	}
 
-	loginCode, loginBody, err := cli.do(ctx, http.MethodPost, "/?_type=loginData&_tag=login_entry", form, nil)
-	if err != nil {
-		return nil, err
-	}
-	if loginCode != http.StatusOK {
-		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT login rejected"}
-	}
-	loginResp, pErr := ParseLuaXMLParams(loginBody)
-	if pErr == nil {
-		if errMsg := firstParam(loginResp, "loginErrMsg", "IF_ERRORSTR"); errMsg != "" && !strings.EqualFold(errMsg, "SUCC") {
-			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
-		}
-		if needRefresh := strings.TrimSpace(loginResp["login_need_refresh"]); needRefresh == "0" && strings.TrimSpace(loginResp["login_status"]) == "fail" {
-			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
-		}
-	}
-
-	// 无论后续读取成败，均尝试登出以释放网页会话（D8）。
+	// S8：在发出登录 POST 前即注册登出，即便 POST 出现传输错误也会尝试登出释放可能已建立的会话。
+	shouldLogout := true
 	defer func() {
+		if !shouldLogout {
+			return
+		}
 		logoutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		outForm := url.Values{}
@@ -216,68 +256,166 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 		if sessionToken != "" {
 			outForm.Set("_sessionTOKEN", sessionToken)
 		}
-		_, _, _ = cli.do(logoutCtx, http.MethodPost, "/?_type=loginData&_tag=logout_entry", outForm, nil)
+		if _, lErr := cli.do(logoutCtx, http.MethodPost, "/?_type=loginData&_tag=logout_entry", outForm, nil); lErr != nil && a.cfg.Logger != nil {
+			a.cfg.Logger.Debug("ONT Lua logout returned error", "category", adapter.ErrorCategory(lErr))
+		}
 	}()
 
-	snap := &adapter.ONTSnapshot{
-		ReadAt: a.cfg.Clock().UTC(),
+	loginResp, err := cli.do(ctx, http.MethodPost, "/?_type=loginData&_tag=login_entry", form, nil)
+	if err != nil {
+		return nil, err
 	}
 
-	// 只读查询光功率 / PON、设备信息 / 在线时长、WAN 状态
-	mergedParams := make(map[string]string)
-	readEndpoints := []string{
-		"/?_type=menuData&_tag=optical_info",
-		"/?_type=menuData&_tag=status_dev_info",
-		"/?_type=menuData&_tag=wan_status",
+	loginConfirmed, loginErr := evaluateLuaLoginResponse(cli, loginResp)
+	if loginErr != nil {
+		// 服务端已明确拒绝登录（未建会话），无需再发登出 POST
+		shouldLogout = false
+		return nil, loginErr
 	}
+
+	snap := &adapter.ONTSnapshot{
+		ReadAt:            a.cfg.Clock().UTC(),
+		FirmwareFamily:    FirmwareFamilyLuaXML,
+		ResolvedEndpoints: make(map[string]string, 3),
+	}
+
+	// M10 + qa.md A1 #2：按页面职责分别读取与解析，绝不把所有页面混进同一个扁平 map。
+	opticalEndpoints := resolveRoleEndpoints(a.cfg.ResolvedEndpoints, "optical", []string{
+		"/?_type=menuData&_tag=optical_info",
+		"/?_type=menuData&_tag=optical_info_lua",
+		"/?_type=menuData&_tag=pon_optical_info",
+	})
+	devInfoEndpoints := resolveRoleEndpoints(a.cfg.ResolvedEndpoints, "dev_info", []string{
+		"/?_type=menuData&_tag=status_dev_info",
+		"/?_type=menuData&_tag=dev_info",
+	})
+	wanEndpoints := resolveRoleEndpoints(a.cfg.ResolvedEndpoints, "wan", []string{
+		"/?_type=menuData&_tag=wan_status",
+		"/?_type=menuData&_tag=eth_wan_status",
+		"/?_type=menuData&_tag=pon_wan_status",
+		"/?_type=menuData&_tag=internet_wan_status",
+	})
+
 	readOK := 0
-	for _, ep := range readEndpoints {
-		sc, body, rErr := cli.do(ctx, http.MethodGet, ep, nil, nil)
-		if rErr != nil {
-			if adapter.ErrorCategory(rErr) == adapter.ErrCategoryAuthFailed {
-				return nil, rErr
-			}
-			continue
+
+	// 1. 光模块与 PON 状态页
+	for _, ep := range opticalEndpoints {
+		resp, kv, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep)
+		if authOrFatalErr != nil {
+			return nil, authOrFatalErr
 		}
-		if sc != http.StatusOK {
+		if !ok {
 			continue
-		}
-		kv, kErr := ParseLuaXMLParams(body)
-		if kErr != nil {
-			continue
-		}
-		if strings.EqualFold(kv["login_need_refresh"], "1") && kv["IF_ERRORSTR"] == "Session Timeout" {
-			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT session expired during read"}
 		}
 		readOK++
-		for k, v := range kv {
-			if _, exists := mergedParams[k]; !exists {
-				mergedParams[k] = v
-			}
+		opt, optWarnings := ParseOpticalFromParams(kv)
+		snap.Warnings = append(snap.Warnings, optWarnings...)
+		if opt != nil {
+			snap.Optical = opt
+			snap.ResolvedEndpoints["optical"] = ep
+			break
+		}
+		_ = resp
+	}
+
+	// 2. 设备信息与在线时长页
+	for _, ep := range devInfoEndpoints {
+		_, kv, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep)
+		if authOrFatalErr != nil {
+			return nil, authOrFatalErr
+		}
+		if !ok {
+			continue
+		}
+		readOK++
+		devInfo, uptime := ParseDeviceInfoAndUptimeFromParams(kv)
+		if devInfo != nil || uptime != nil {
+			snap.Device = devInfo
+			snap.Uptime = uptime
+			snap.ResolvedEndpoints["dev_info"] = ep
+			break
 		}
 	}
 
-	if readOK == 0 {
-		return nil, safeParseErr("no Lua/XML status endpoint returned readable data")
+	// 3. WAN 状态页（M10：支持多实例 INTERNET 筛选，绝不被 status_dev_info 覆盖）
+	for _, ep := range wanEndpoints {
+		resp, _, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep)
+		if authOrFatalErr != nil {
+			return nil, authOrFatalErr
+		}
+		if !ok {
+			continue
+		}
+		readOK++
+		wan, wanWarnings, wErr := ParseWANStatusFromLuaXML(resp.Body)
+		if wErr != nil {
+			continue
+		}
+		snap.Warnings = append(snap.Warnings, wanWarnings...)
+		if wan != nil || len(wanWarnings) > 0 {
+			snap.WAN = wan
+			snap.ResolvedEndpoints["wan"] = ep
+			break
+		}
 	}
 
-	opt, warnings := ParseOpticalFromParams(mergedParams)
-	devInfo, uptime := ParseDeviceInfoAndUptimeFromParams(mergedParams)
-	wan := ParseWANStatusFromParams(mergedParams)
-	snap.Optical = opt
-	snap.Device = devInfo
-	snap.Uptime = uptime
-	snap.WAN = wan
-	snap.Warnings = warnings
+	// B1 #2：登录后的所有状态页都读不到数据（readOK==0）一律归为 auth_failed 并暂停自动轮询。
+	if readOK == 0 {
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT status pages returned no authenticated data"}
+	}
 
 	if snap.Optical == nil && snap.WAN == nil && snap.Uptime == nil && snap.Device == nil {
-		return nil, safeParseErr("no recognizable ONT status fields found")
+		// B1 #3：仅当登录已收到明确成功信号（如会话 Cookie 或 SUCC）时才归为 parse_failed；否则 fail-closed 归为 auth_failed。
+		if loginConfirmed {
+			return nil, safeParseErr("no recognizable ONT status fields found")
+		}
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication unconfirmed and no status fields parsed"}
 	}
+
+	snap.EndpointStats = cli.endpointStats()
 	return snap, nil
+}
+
+func fetchLuaStatusPage(ctx context.Context, cli *whitelistedClient, ep string) (*clientResponse, map[string]string, bool, error) {
+	resp, err := cli.do(ctx, http.MethodGet, ep, nil, nil)
+	if err != nil {
+		if errors.Is(err, ErrCrossHostRedirect) || errors.Is(err, ErrEndpointNotAllowed) {
+			return nil, nil, false, err
+		}
+		cat := adapter.ErrorCategory(err)
+		if cat == adapter.ErrCategoryAuthFailed || cat == adapter.ErrCategoryRateLimited {
+			return nil, nil, false, err
+		}
+		return nil, nil, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, nil, false, nil
+	}
+	// B1 #2：重定向回登录页或命中登录页特征，立即归为 auth_failed
+	if isRedirectedToLogin(resp) || looksLikeLoginPage(resp.Body) {
+		return nil, nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT redirected status request to login page"}
+	}
+	if looksLikeSessionTimeout(resp.Body, nil) {
+		return nil, nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT session expired during read"}
+	}
+	kv, kErr := ParseLuaXMLParams(resp.Body)
+	if kErr != nil {
+		return nil, nil, false, nil
+	}
+	if looksLikeSessionTimeout(resp.Body, kv) {
+		return nil, nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT session expired during read"}
+	}
+	if len(kv) == 0 {
+		return nil, nil, false, nil
+	}
+	return resp, kv, true, nil
 }
 
 func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, loginPage []byte) (*adapter.ONTSnapshot, error) {
 	initParams := ParseGCHParams(loginPage)
+	if isONTResponseLocked(initParams, loginPage) {
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryRateLimited, Message: "ONT web login is temporarily locked"}
+	}
 	loginToken := firstParam(initParams, "Frm_Logintoken")
 
 	form := url.Values{}
@@ -288,75 +426,362 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 		form.Set("Frm_Logintoken", loginToken)
 	}
 
-	loginCode, loginResp, err := cli.do(ctx, http.MethodPost, "/login.gch", form, nil)
-	if err != nil {
-		return nil, err
-	}
-	if loginCode != http.StatusOK || looksLikeGCHLoginFailure(loginResp) {
-		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
-	}
-
-	// D8：读完立即登出释放会话。
+	// S8：登录 POST 发出前即注册登出，确保即便出现传输错误也尝试释放会话。
+	shouldLogout := true
 	defer func() {
+		if !shouldLogout {
+			return
+		}
 		logoutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		outForm := url.Values{}
 		outForm.Set("logout", "1")
-		_, _, _ = cli.do(logoutCtx, http.MethodPost, "/logout.gch", outForm, nil)
+		if _, lErr := cli.do(logoutCtx, http.MethodPost, "/logout.gch", outForm, nil); lErr != nil && a.cfg.Logger != nil {
+			a.cfg.Logger.Debug("ONT GCH logout returned error", "category", adapter.ErrorCategory(lErr))
+		}
 	}()
 
+	loginResp, err := cli.do(ctx, http.MethodPost, "/login.gch", form, nil)
+	if err != nil {
+		return nil, err
+	}
+	loginConfirmed, loginErr := evaluateGCHLoginResponse(cli, loginResp)
+	if loginErr != nil {
+		shouldLogout = false
+		return nil, loginErr
+	}
+
 	snap := &adapter.ONTSnapshot{
-		ReadAt: a.cfg.Clock().UTC(),
+		ReadAt:            a.cfg.Clock().UTC(),
+		FirmwareFamily:    FirmwareFamilyGCH,
+		ResolvedEndpoints: make(map[string]string, 3),
 	}
-	mergedParams := make(map[string]string)
-	pages := []string{
+
+	opticalEndpoints := resolveRoleEndpoints(a.cfg.ResolvedEndpoints, "optical", []string{
 		"/getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch",
+		"/getpage.gch?pid=1002&nextpage=pon_optical_info_t.gch",
+	})
+	devInfoEndpoints := resolveRoleEndpoints(a.cfg.ResolvedEndpoints, "dev_info", []string{
 		"/getpage.gch?pid=1002&nextpage=status_dev_info_t.gch",
+	})
+	wanEndpoints := resolveRoleEndpoints(a.cfg.ResolvedEndpoints, "wan", []string{
 		"/getpage.gch?pid=1002&nextpage=eth_wan_if_t.gch",
-	}
+		"/getpage.gch?pid=1002&nextpage=pon_wan_if_t.gch",
+		"/getpage.gch?pid=1002&nextpage=status_wan_if_t.gch",
+	})
+
 	readOK := 0
-	for _, ep := range pages {
-		sc, body, rErr := cli.do(ctx, http.MethodGet, ep, nil, nil)
-		if rErr != nil {
-			if adapter.ErrorCategory(rErr) == adapter.ErrCategoryAuthFailed {
-				return nil, rErr
-			}
+
+	for _, ep := range opticalEndpoints {
+		_, kv, ok, authOrFatalErr := fetchGCHStatusPage(ctx, cli, ep)
+		if authOrFatalErr != nil {
+			return nil, authOrFatalErr
+		}
+		if !ok {
 			continue
 		}
-		if sc != http.StatusOK {
+		readOK++
+		opt, optWarnings := ParseOpticalFromParams(kv)
+		snap.Warnings = append(snap.Warnings, optWarnings...)
+		if opt != nil {
+			snap.Optical = opt
+			snap.ResolvedEndpoints["optical"] = ep
+			break
+		}
+	}
+
+	for _, ep := range devInfoEndpoints {
+		_, kv, ok, authOrFatalErr := fetchGCHStatusPage(ctx, cli, ep)
+		if authOrFatalErr != nil {
+			return nil, authOrFatalErr
+		}
+		if !ok {
 			continue
 		}
-		if isGCHLoginPage(body) {
-			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT redirected to login page"}
+		readOK++
+		devInfo, uptime := ParseDeviceInfoAndUptimeFromParams(kv)
+		if devInfo != nil || uptime != nil {
+			snap.Device = devInfo
+			snap.Uptime = uptime
+			snap.ResolvedEndpoints["dev_info"] = ep
+			break
 		}
-		kv := ParseGCHParams(body)
-		if len(kv) > 0 {
-			readOK++
-			for k, v := range kv {
-				if _, exists := mergedParams[k]; !exists {
-					mergedParams[k] = v
-				}
-			}
+	}
+
+	for _, ep := range wanEndpoints {
+		resp, _, ok, authOrFatalErr := fetchGCHStatusPage(ctx, cli, ep)
+		if authOrFatalErr != nil {
+			return nil, authOrFatalErr
+		}
+		if !ok {
+			continue
+		}
+		readOK++
+		wan, wanWarnings := ParseWANStatusFromGCH(resp.Body)
+		snap.Warnings = append(snap.Warnings, wanWarnings...)
+		if wan != nil || len(wanWarnings) > 0 {
+			snap.WAN = wan
+			snap.ResolvedEndpoints["wan"] = ep
+			break
 		}
 	}
 
 	if readOK == 0 {
-		return nil, safeParseErr("no .gch status page returned readable data")
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT .gch status pages returned no authenticated data"}
 	}
-
-	opt, warnings := ParseOpticalFromParams(mergedParams)
-	devInfo, uptime := ParseDeviceInfoAndUptimeFromParams(mergedParams)
-	wan := ParseWANStatusFromParams(mergedParams)
-	snap.Optical = opt
-	snap.Device = devInfo
-	snap.Uptime = uptime
-	snap.WAN = wan
-	snap.Warnings = warnings
 
 	if snap.Optical == nil && snap.WAN == nil && snap.Uptime == nil && snap.Device == nil {
-		return nil, safeParseErr("no recognizable ONT status fields found")
+		if loginConfirmed {
+			return nil, safeParseErr("no recognizable ONT status fields found")
+		}
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication unconfirmed and no status fields parsed"}
 	}
+
+	snap.EndpointStats = cli.endpointStats()
 	return snap, nil
+}
+
+func fetchGCHStatusPage(ctx context.Context, cli *whitelistedClient, ep string) (*clientResponse, map[string]string, bool, error) {
+	resp, err := cli.do(ctx, http.MethodGet, ep, nil, nil)
+	if err != nil {
+		if errors.Is(err, ErrCrossHostRedirect) || errors.Is(err, ErrEndpointNotAllowed) {
+			return nil, nil, false, err
+		}
+		cat := adapter.ErrorCategory(err)
+		if cat == adapter.ErrCategoryAuthFailed || cat == adapter.ErrCategoryRateLimited {
+			return nil, nil, false, err
+		}
+		return nil, nil, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, nil, false, nil
+	}
+	if isRedirectedToLogin(resp) || isGCHLoginPage(resp.Body) || looksLikeLoginPage(resp.Body) {
+		return nil, nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT redirected to login page"}
+	}
+	if looksLikeSessionTimeout(resp.Body, nil) {
+		return nil, nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT session expired during read"}
+	}
+	kv := ParseGCHParams(resp.Body)
+	if len(kv) == 0 {
+		return nil, nil, false, nil
+	}
+	return resp, kv, true, nil
+}
+
+func resolveRoleEndpoints(resolved map[string]string, role string, candidates []string) []string {
+	if ep := strings.TrimSpace(resolved[role]); ep != "" {
+		return []string{ep}
+	}
+	return candidates
+}
+
+// evaluateLuaLoginResponse 按 B1 fail-closed 原则判定 Lua/XML 登录响应：
+//   - 空响应、非 200、JSON、HTML、非法 XML、含任何错误字段或登录页标记 -> 立刻返回 auth_failed（锁定则返回 rate_limited）；
+//   - 仅当出现明确成功信号（会话 Cookie、sess_token、IF_ERRORSTR=SUCC 等）时返回 confirmed=true；
+//   - 干净空 XML 根在无显式错误时返回 confirmed=false，后续状态页若无有效结构仍一律归为 auth_failed。
+func evaluateLuaLoginResponse(cli *whitelistedClient, resp *clientResponse) (bool, error) {
+	if resp == nil || resp.StatusCode != http.StatusOK {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT login rejected"}
+	}
+	trimmed := bytes.TrimSpace(resp.Body)
+	if len(trimmed) == 0 {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT login returned empty response"}
+	}
+	if isRedirectedToLogin(resp) {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT login redirected back to login page"}
+	}
+
+	lowerCT := strings.ToLower(resp.ContentType)
+	// JSON 响应不是 Lua/XML 正常登录成功响应，fail-closed 拒绝（若提示锁定则归 rate_limited）。
+	if strings.Contains(lowerCT, "json") || trimmed[0] == '{' || trimmed[0] == '[' {
+		if isBodyLockedJSONOrText(trimmed) {
+			return false, &adapter.AdapterError{Category: adapter.ErrCategoryRateLimited, Message: "ONT web login is temporarily locked"}
+		}
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
+	}
+	// HTML 响应（含登录表单或错误页）fail-closed 拒绝。
+	if strings.Contains(lowerCT, "html") || looksLikeHTMLDocument(trimmed) || looksLikeLoginPage(trimmed) {
+		if isBodyLockedJSONOrText(trimmed) {
+			return false, &adapter.AdapterError{Category: adapter.ErrCategoryRateLimited, Message: "ONT web login is temporarily locked"}
+		}
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
+	}
+
+	kv, err := ParseLuaXMLParams(trimmed)
+	if err != nil {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT login returned non-XML response"}
+	}
+	if isONTResponseLocked(kv, trimmed) {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryRateLimited, Message: "ONT web login is temporarily locked"}
+	}
+
+	if errMsg := firstParam(kv, "loginErrMsg", "errMsg", "errorMsg", "promptMsg"); errMsg != "" && !strings.EqualFold(errMsg, "SUCC") {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
+	}
+	if errStr := firstParam(kv, "IF_ERRORSTR"); errStr != "" && !strings.EqualFold(errStr, "SUCC") {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
+	}
+	if errType := firstParam(kv, "IF_ERRORTYPE"); errType != "" && errType != "0" && !strings.EqualFold(errType, "SUCC") {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
+	}
+	if st := strings.ToLower(firstParam(kv, "login_status", "loginResult", "result")); st == "fail" || st == "failed" || st == "error" || st == "false" || st == "0" {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
+	}
+	if firstParam(kv, "Frm_Logintoken") != "" {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
+	}
+
+	// 注意：ZTE Lua/XML 固件登录成功时常返回 Set-Cookie + <login_need_refresh>1</login_need_refresh> 通知前端跳转主界面；
+	// 仅在无错误字段且有明确会话 Cookie / SUCC / sess_token 时才认定 confirmed=true；无 Cookie 时由后续状态页 fail-closed 复核。
+	confirmed := cli.hasSessionCookie(resp.SetCookies) ||
+		strings.EqualFold(firstParam(kv, "IF_ERRORSTR"), "SUCC") ||
+		firstParam(kv, "sess_token", "SessToken", "sid") != "" ||
+		strings.EqualFold(firstParam(kv, "login_status", "loginResult"), "success") ||
+		strings.EqualFold(firstParam(kv, "login_status", "loginResult"), "ok")
+	return confirmed, nil
+}
+
+func evaluateGCHLoginResponse(cli *whitelistedClient, resp *clientResponse) (bool, error) {
+	if resp == nil || resp.StatusCode != http.StatusOK {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
+	}
+	trimmed := bytes.TrimSpace(resp.Body)
+	if len(trimmed) == 0 {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT login returned empty response"}
+	}
+	if trimmed[0] == '{' || trimmed[0] == '[' || strings.Contains(strings.ToLower(resp.ContentType), "json") {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
+	}
+	if isRedirectedToLogin(resp) || looksLikeGCHLoginFailure(trimmed) || isGCHLoginPage(trimmed) || looksLikeLoginPage(trimmed) {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
+	}
+	kv := ParseGCHParams(trimmed)
+	if isONTResponseLocked(kv, trimmed) {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryRateLimited, Message: "ONT web login is temporarily locked"}
+	}
+	confirmed := cli.hasSessionCookie(resp.SetCookies)
+	return confirmed, nil
+}
+
+func isRedirectedToLogin(resp *clientResponse) bool {
+	if resp == nil || !resp.Redirected || resp.FinalURL == nil {
+		return false
+	}
+	p := strings.ToLower(strings.TrimSpace(resp.FinalURL.Path))
+	q := resp.FinalURL.Query()
+	if p == "/login.gch" || p == "/index.gch" {
+		return true
+	}
+	if (p == "" || p == "/") && (resp.FinalURL.RawQuery == "" || strings.EqualFold(q.Get("_type"), "loginData")) {
+		return true
+	}
+	return false
+}
+
+func looksLikeHTMLDocument(trimmed []byte) bool {
+	lower := strings.ToLower(string(trimmed))
+	return strings.HasPrefix(lower, "<!doctype") ||
+		strings.HasPrefix(lower, "<html") ||
+		strings.Contains(lower, "<html") ||
+		strings.Contains(lower, "<form")
+}
+
+func looksLikeLoginPage(body []byte) bool {
+	lower := strings.ToLower(string(body))
+	for _, sig := range []string{
+		"frm_logintoken",
+		"frm_username",
+		"frm_password",
+		"loginform",
+		"id=\"loginform\"",
+		"id='loginform'",
+		"login_entry",
+		"login.gch",
+		"<title>login",
+		"action=\"login\"",
+		"action='login'",
+		"name=\"username\"",
+		"name=\"password\"",
+	} {
+		if strings.Contains(lower, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeSessionTimeout(body []byte, kv map[string]string) bool {
+	if kv != nil {
+		if strings.TrimSpace(kv["login_need_refresh"]) == "1" {
+			return true
+		}
+		if errStr := strings.TrimSpace(firstParam(kv, "IF_ERRORSTR", "loginErrMsg")); errStr != "" && !strings.EqualFold(errStr, "SUCC") {
+			return true
+		}
+		if errType := strings.TrimSpace(firstParam(kv, "IF_ERRORTYPE")); errType != "" && errType != "0" && !strings.EqualFold(errType, "SUCC") {
+			return true
+		}
+	}
+	lower := strings.ToLower(string(body))
+	for _, sig := range []string{
+		"sessiontimeout",
+		"session timeout",
+		"session_timeout",
+		"session expired",
+		"needlogin",
+		"need_login",
+		"not login",
+		"please login",
+		"re-login",
+		"login_need_refresh>1<",
+	} {
+		if strings.Contains(lower, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+func isONTResponseLocked(params map[string]string, body []byte) bool {
+	if params != nil {
+		if lockRaw := firstParam(params, "lockingTime", "lockTime", "lock_time"); lockRaw != "" {
+			if n, err := strconv.ParseFloat(lockRaw, 64); err == nil && n > 0 {
+				return true
+			}
+			if lockRaw != "0" {
+				return true
+			}
+		}
+		for _, k := range []string{"loginErrMsg", "promptMsg", "IF_ERRORSTR"} {
+			if v := strings.ToLower(firstParam(params, k)); v != "" {
+				if strings.Contains(v, "lock") || strings.Contains(v, "锁定") {
+					return true
+				}
+			}
+		}
+	}
+	return isBodyLockedJSONOrText(body)
+}
+
+func isBodyLockedJSONOrText(body []byte) bool {
+	lower := strings.ToLower(string(body))
+	// 检查 JSON 中显式非零 lockingTime
+	if idx := strings.Index(lower, "\"lockingtime\""); idx >= 0 {
+		rest := lower[idx+len("\"lockingtime\""):]
+		if colon := strings.IndexByte(rest, ':'); colon >= 0 {
+			num := floatExtract.FindString(rest[colon+1:])
+			if n, err := strconv.ParseFloat(num, 64); err == nil && n > 0 {
+				return true
+			}
+		}
+	}
+	for _, sig := range []string{"account is locked", "login is locked", "temporarily locked", "too many failed", "账号已锁定", "用户已锁定"} {
+		if strings.Contains(lower, sig) {
+			return true
+		}
+	}
+	return false
 }
 
 func isLuaXMLLoginEntry(body []byte) bool {

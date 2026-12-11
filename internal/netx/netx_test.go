@@ -587,3 +587,77 @@ func TestManagerLocalGlobalIPv6Prefixes(t *testing.T) {
 		t.Fatalf("unexpected local global IPv6 prefixes: %v", prefixes)
 	}
 }
+
+// TestIsVirtualLinkUnifiedWithSelectPhysicalEgressAndOverrideScope 覆盖 M5 review-pre S5 与 S6：
+//   - IsVirtualLink 与 SelectPhysicalEgress 使用同一套虚拟网卡判定（含 bridge、ovs-system、macvlan、ipvlan）；
+//   - OVS 内部承载宿主机 LAN 的端口（非 ovs-system）被保留为合法物理出口；
+//   - PhysicalEgressFor 指定网卡时不套用全局覆盖源 IP，仅空网卡名时套用。
+func TestIsVirtualLinkUnifiedWithSelectPhysicalEgressAndOverrideScope(t *testing.T) {
+	cases := []struct {
+		name        string
+		link        netx.LinkInfo
+		wantVirtual bool
+	}{
+		{"physical_eth0", netx.LinkInfo{Name: "eth0", Type: "device", IsUp: true}, false},
+		{"ovs_lan_internal", netx.LinkInfo{Name: "enp2s0-ovs", Type: "openvswitch", IsUp: true}, false},
+		{"ovs_system_control", netx.LinkInfo{Name: "ovs-system", Type: "openvswitch", IsUp: true}, true},
+		{"linux_bridge", netx.LinkInfo{Name: "br0", Type: "bridge", IsUp: true}, true},
+		{"docker_bridge", netx.LinkInfo{Name: "docker0", Type: "bridge", IsUp: true}, true},
+		{"macvlan", netx.LinkInfo{Name: "macvlan0", Type: "macvlan", IsUp: true}, true},
+		{"ipvlan", netx.LinkInfo{Name: "ipvlan0", Type: "ipvlan", IsUp: true}, true},
+		{"veth", netx.LinkInfo{Name: "veth12ab", Type: "veth", IsUp: true}, true},
+		{"tun", netx.LinkInfo{Name: "Meta", Type: "tun", IsTUN: true, IsUp: true}, true},
+		{"loopback", netx.LinkInfo{Name: "lo", Type: "loopback", IsLoopback: true, IsUp: true}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := netx.IsVirtualLink(tc.link); got != tc.wantVirtual {
+				t.Fatalf("IsVirtualLink(%+v) = %v, want %v", tc.link, got, tc.wantVirtual)
+			}
+		})
+	}
+
+	// SelectPhysicalEgress 必须同样跳过 bridge/macvlan/ipvlan/ovs-system 默认路由，选中 OVS LAN 内部口
+	sys := &fakeSysNet{
+		links: []netx.LinkInfo{
+			{Index: 1, Name: "lo", Type: "loopback", IsLoopback: true, IsUp: true},
+			{Index: 2, Name: "br0", Type: "bridge", IsUp: true},
+			{Index: 3, Name: "ovs-system", Type: "openvswitch", IsUp: true},
+			{Index: 4, Name: "macvlan0", Type: "macvlan", IsUp: true},
+			{Index: 5, Name: "ipvlan0", Type: "ipvlan", IsUp: true},
+			{Index: 6, Name: "enp2s0-ovs", Type: "openvswitch", IsUp: true},
+			{Index: 7, Name: "eth1", Type: "device", IsUp: true},
+		},
+		routes: []netx.RouteInfo{
+			{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "br0", Metric: 10, Gw: netip.MustParseAddr("192.168.1.1")},
+			{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 4, LinkName: "macvlan0", Metric: 20, Gw: netip.MustParseAddr("192.168.1.1")},
+			{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 6, LinkName: "enp2s0-ovs", Metric: 100, Gw: netip.MustParseAddr("192.168.1.1")},
+		},
+		addrs: []netx.IPAddrInfo{
+			{LinkIndex: 6, LinkName: "enp2s0-ovs", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+			{LinkIndex: 7, LinkName: "eth1", IP: netip.MustParseAddr("192.168.1.20"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+		},
+	}
+
+	eg, err := netx.SelectPhysicalEgress(sys)
+	if err != nil {
+		t.Fatalf("SelectPhysicalEgress: %v", err)
+	}
+	if eg.Interface != "enp2s0-ovs" {
+		t.Fatalf("expected enp2s0-ovs, got %q", eg.Interface)
+	}
+
+	// S6：显式指定网卡 eth1 时不应被 OverrideSourceV4 覆盖；空网卡名才应用覆盖
+	mgr := netx.NewManager(netx.Config{
+		Sys:              sys,
+		OverrideSourceV4: netip.MustParseAddr("192.168.1.99"),
+	})
+	defEg, err := mgr.PhysicalEgressFor("")
+	if err != nil || defEg.IPv4 != netip.MustParseAddr("192.168.1.99") {
+		t.Fatalf("expected override applied for empty iface, got %+v err=%v", defEg, err)
+	}
+	eth1Eg, err := mgr.PhysicalEgressFor("eth1")
+	if err != nil || eth1Eg.IPv4 != netip.MustParseAddr("192.168.1.20") {
+		t.Fatalf("S6: explicit interface must keep its own IPv4 192.168.1.20, got %+v err=%v", eth1Eg, err)
+	}
+}

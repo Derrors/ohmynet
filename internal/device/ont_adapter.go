@@ -55,20 +55,23 @@ type ONTAdapterConfigInput struct {
 	Enabled                bool     `json:"enabled"`
 }
 
-func (s *Service) defaultONTAdapterFactory(adapterID, address, username, password, iface string) (adapter.ONTSnapshotReader, error) {
-	switch strings.ToLower(strings.TrimSpace(adapterID)) {
+func (s *Service) buildDefaultONTAdapter(cfg *storedAdapterConfig, password, iface string) (adapter.ONTSnapshotReader, error) {
+	switch strings.ToLower(strings.TrimSpace(cfg.Adapter)) {
 	case zteont.AdapterID:
 		return zteont.NewAdapter(zteont.Config{
 			NetMgr:             s.netMgr,
-			Address:            address,
-			Username:           username,
+			Address:            cfg.Address,
+			Username:           cfg.Username,
 			Password:           password,
 			Interface:          iface,
 			InsecureSkipVerify: true,
+			FirmwareFamily:     cfg.FirmwareFamily,
+			ResolvedEndpoints:  cfg.ResolvedEndpoints,
+			Logger:             s.logger,
 			Clock:              s.now,
 		})
 	default:
-		return nil, fmt.Errorf("%w: unsupported adapter %q", ErrInvalidInput, adapterID)
+		return nil, fmt.Errorf("%w: unsupported adapter %q", ErrInvalidInput, cfg.Adapter)
 	}
 }
 
@@ -137,6 +140,7 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 	}
 
 	passwordUpdated := false
+	createdSecretID := ""
 	if in.Password != nil && *in.Password != "" {
 		plain := *in.Password
 		if secretID == "" {
@@ -151,6 +155,7 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 				return nil, fmt.Errorf("store ONT credential in secret vault: %w", cErr)
 			}
 			secretID = meta.ID
+			createdSecretID = meta.ID
 		} else {
 			if _, uErr := s.secrets.Update(ctx, actor, ip, secretID, secret.UpdateInput{
 				Value: &plain,
@@ -163,6 +168,18 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 		return nil, fmt.Errorf("%w: password is required when configuring ONT adapter for the first time", ErrInvalidInput)
 	}
 
+	var persistedFamily string
+	var persistedEndpoints map[string]string
+	if prevCfg != nil && prevCfg.Address == normURL.String() {
+		persistedFamily = prevCfg.FirmwareFamily
+		if len(prevCfg.ResolvedEndpoints) > 0 {
+			persistedEndpoints = make(map[string]string, len(prevCfg.ResolvedEndpoints))
+			for k, v := range prevCfg.ResolvedEndpoints {
+				persistedEndpoints[k] = v
+			}
+		}
+	}
+
 	newCfg := storedAdapterConfig{
 		Adapter:                adapterID,
 		Address:                normURL.String(),
@@ -171,6 +188,8 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 		PollIntervalSec:        pollSec,
 		LowRxPowerThresholdDBm: threshold,
 		Enabled:                in.Enabled,
+		FirmwareFamily:         persistedFamily,
+		ResolvedEndpoints:      persistedEndpoints,
 	}
 
 	caps := []string{
@@ -198,6 +217,10 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 	rec.Set("adapter_status", curStatus)
 
 	if err := s.app.Save(rec); err != nil {
+		// M3：Save 失败时回滚刚刚新建的 kind=device 密钥，绝不留下孤儿密钥。
+		if createdSecretID != "" {
+			_ = s.secrets.Delete(ctx, actor, ip, createdSecretID)
+		}
 		return nil, fmt.Errorf("save ONT adapter config: %w", err)
 	}
 
@@ -246,10 +269,6 @@ func (s *Service) DetachONTAdapter(ctx context.Context, actor, ip, deviceID stri
 	if err := s.app.Save(rec); err != nil {
 		return nil, fmt.Errorf("detach ONT adapter: %w", err)
 	}
-
-	s.ontAlertMu.Lock()
-	delete(s.ontAlertActive, deviceID)
-	s.ontAlertMu.Unlock()
 
 	// 先解绑再尝试删除关联的 device 密钥（容忍已被其他方式清理）
 	if oldSecretID != "" && s.secrets != nil {
@@ -343,26 +362,38 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 		return nil, false, fmt.Errorf("resolve device secret: %w", err)
 	}
 
-	factory := s.ontFactory
-	if factory == nil {
-		factory = s.defaultONTAdapterFactory
-	}
 	discSettings := s.GetDiscoverySettings()
-	adp, err := factory(cfg.Adapter, cfg.Address, cfg.Username, password, discSettings.Interface)
+	var adp adapter.ONTSnapshotReader
+	if s.ontFactory != nil {
+		adp, err = s.ontFactory(cfg.Adapter, cfg.Address, cfg.Username, password, discSettings.Interface)
+	} else {
+		adp, err = s.buildDefaultONTAdapter(cfg, password, discSettings.Interface)
+	}
 	if err != nil {
 		return nil, false, err
 	}
 
 	snap, readErr := adp.ReadSnapshot(ctx)
 
-	var nextStatus AdapterStatus
-	if prevStatus != nil {
-		nextStatus = *prevStatus
+	var (
+		nextStatus       AdapterStatus
+		wasAlert         = prevStatus != nil && prevStatus.AlertActive
+		hasOpticalSignal bool
+		lowPower         bool
+		ponDown          bool
+		threshold        = cfg.LowRxPowerThresholdDBm
+	)
+	if threshold == 0 {
+		threshold = defaultLowRxPowerThreshold
 	}
-	nextStatus.LastReadAt = now.Format(time.RFC3339)
 
 	if readErr != nil {
+		// 读取失败时保留上次元数据（如 LastSuccessAt、AlertActive/AlertReason），不误改告警状态（M1）。
+		if prevStatus != nil {
+			nextStatus = *prevStatus
+		}
 		cat := adapter.ErrorCategory(readErr)
+		nextStatus.LastReadAt = now.Format(time.RFC3339)
 		nextStatus.State = cat
 		nextStatus.ErrorCategory = cat
 		nextStatus.ErrorMessage = sanitizeONTErrorMessage(cat, readErr)
@@ -371,12 +402,14 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 			nextStatus.AutoPollPaused = true
 		}
 	} else {
-		nextStatus.State = ontAdapterStateOK
-		nextStatus.LastSuccessAt = now.Format(time.RFC3339)
-		nextStatus.ErrorCategory = ""
-		nextStatus.ErrorMessage = ""
-		nextStatus.AutoPollPaused = false
-		nextStatus.Warnings = append([]string(nil), snap.Warnings...)
+		// M2：读取成功时从空读数结构开始填，绝不把上一次的光功率/PON/WAN/uptime/型号带入本次成功结果。
+		nextStatus = AdapterStatus{
+			State:          ontAdapterStateOK,
+			LastReadAt:     now.Format(time.RFC3339),
+			LastSuccessAt:  now.Format(time.RFC3339),
+			AutoPollPaused: false,
+			Warnings:       append([]string(nil), snap.Warnings...),
+		}
 		if snap.Optical != nil {
 			nextStatus.PONStatus = snap.Optical.PONStatus
 			nextStatus.PONRegistered = snap.Optical.PONRegistered
@@ -394,22 +427,66 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 			nextStatus.UptimeSeconds = snap.Uptime.UptimeSeconds
 		}
 		if snap.Device != nil {
-			if snap.Device.Model != "" {
-				nextStatus.Model = snap.Device.Model
+			nextStatus.Model = snap.Device.Model
+			nextStatus.FirmwareVersion = snap.Device.FirmwareVersion
+		}
+
+		// M1：在落盘前依据本次读数计算并持久化 alert_active 与 alert_reason，重启后仍严格保持一致。
+		hasOpticalSignal = nextStatus.RxPowerDBm != nil || nextStatus.PONRegistered != nil
+		if hasOpticalSignal {
+			lowPower = nextStatus.RxPowerDBm != nil && *nextStatus.RxPowerDBm < threshold
+			ponDown = nextStatus.PONRegistered != nil && !*nextStatus.PONRegistered
+			if lowPower || ponDown {
+				reasons := make([]string, 0, 2)
+				if lowPower {
+					reasons = append(reasons, fmt.Sprintf("rx power %.2f dBm below %.2f dBm", *nextStatus.RxPowerDBm, threshold))
+				}
+				if ponDown {
+					reasons = append(reasons, fmt.Sprintf("PON unregistered (%s)", nextStatus.PONStatus))
+				}
+				nextStatus.AlertActive = true
+				nextStatus.AlertReason = strings.Join(reasons, "; ")
+			} else {
+				nextStatus.AlertActive = false
+				nextStatus.AlertReason = ""
 			}
-			if snap.Device.FirmwareVersion != "" {
-				nextStatus.FirmwareVersion = snap.Device.FirmwareVersion
-			}
+		} else if prevStatus != nil {
+			// 本次成功读数未包含光模块数据时，保持先前的持久化告警状态，避免误发恢复或重复告警。
+			nextStatus.AlertActive = prevStatus.AlertActive
+			nextStatus.AlertReason = prevStatus.AlertReason
 		}
 	}
 
-	// 持久化适配器状态，并在成功时更新设备 last_seen（§4.3 #5）。
+	// 持久化适配器状态（含 alert_active / alert_reason），成功时更新 last_seen 与已识别固件/端点（§4.3 #5 / qa.md A1 #1-#2）。
 	s.writeMu.Lock()
 	freshRec, fErr := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
 	if fErr == nil {
 		freshRec.Set("adapter_status", nextStatus)
 		if readErr == nil {
 			advanceLastSeen(freshRec, now)
+			if snap != nil && (snap.FirmwareFamily != "" || len(snap.ResolvedEndpoints) > 0) {
+				if freshCfg := decodeStoredAdapterConfig(freshRec); freshCfg != nil {
+					cfgChanged := false
+					if snap.FirmwareFamily != "" && freshCfg.FirmwareFamily != snap.FirmwareFamily {
+						freshCfg.FirmwareFamily = snap.FirmwareFamily
+						cfgChanged = true
+					}
+					if len(snap.ResolvedEndpoints) > 0 {
+						if freshCfg.ResolvedEndpoints == nil {
+							freshCfg.ResolvedEndpoints = make(map[string]string, len(snap.ResolvedEndpoints))
+						}
+						for k, v := range snap.ResolvedEndpoints {
+							if v != "" && freshCfg.ResolvedEndpoints[k] != v {
+								freshCfg.ResolvedEndpoints[k] = v
+								cfgChanged = true
+							}
+						}
+					}
+					if cfgChanged {
+						freshRec.Set("adapter_config", freshCfg)
+					}
+				}
+			}
 		}
 		if saveErr := s.app.Save(freshRec); saveErr != nil {
 			s.logger.Warn("failed to persist ONT adapter status", "device_id", deviceID, "error", saveErr)
@@ -417,8 +494,8 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 	}
 	s.writeMu.Unlock()
 
-	if readErr == nil {
-		s.evaluateONTNotification(ctx, deviceID, rec.GetString("name"), cfg.LowRxPowerThresholdDBm, prevStatus, &nextStatus, now)
+	if readErr == nil && hasOpticalSignal {
+		s.emitONTNotification(ctx, deviceID, rec.GetString("name"), threshold, wasAlert, lowPower, ponDown, &nextStatus, now)
 	}
 
 	if manual {
@@ -471,43 +548,24 @@ func (s *Service) PollONTAdaptersOnce(ctx context.Context) {
 	}
 }
 
-func (s *Service) evaluateONTNotification(
+func (s *Service) emitONTNotification(
 	ctx context.Context,
 	deviceID, deviceName string,
 	thresholdDBm float64,
-	prevStatus, nextStatus *AdapterStatus,
+	wasAlert, lowPower, ponDown bool,
+	nextStatus *AdapterStatus,
 	now time.Time,
 ) {
 	if s.notifier == nil || nextStatus == nil {
 		return
 	}
-	if thresholdDBm == 0 {
-		thresholdDBm = defaultLowRxPowerThreshold
-	}
-
-	lowPower := nextStatus.RxPowerDBm != nil && *nextStatus.RxPowerDBm < thresholdDBm
-	ponDown := nextStatus.PONRegistered != nil && !*nextStatus.PONRegistered
-	alertNow := lowPower || ponDown
-
-	s.ontAlertMu.Lock()
-	wasAlert, known := s.ontAlertActive[deviceID]
-	if !known && prevStatus != nil && prevStatus.State == ontAdapterStateOK {
-		prevLow := prevStatus.RxPowerDBm != nil && *prevStatus.RxPowerDBm < thresholdDBm
-		prevDown := prevStatus.PONRegistered != nil && !*prevStatus.PONRegistered
-		wasAlert = prevLow || prevDown
-	}
-	s.ontAlertActive[deviceID] = alertNow
-	s.ontAlertMu.Unlock()
-
+	alertNow := nextStatus.AlertActive
 	if !wasAlert && alertNow {
-		reasons := make([]string, 0, 2)
 		detail := map[string]any{"threshold_dbm": thresholdDBm}
-		if lowPower {
-			reasons = append(reasons, fmt.Sprintf("rx power %.2f dBm below %.2f dBm", *nextStatus.RxPowerDBm, thresholdDBm))
+		if lowPower && nextStatus.RxPowerDBm != nil {
 			detail["rx_power_dbm"] = *nextStatus.RxPowerDBm
 		}
 		if ponDown {
-			reasons = append(reasons, fmt.Sprintf("PON unregistered (%s)", nextStatus.PONStatus))
 			detail["pon_status"] = nextStatus.PONStatus
 		}
 		_ = s.notifier.Notify(ctx, notify.Event{
@@ -517,7 +575,7 @@ func (s *Service) evaluateONTNotification(
 			TargetID:   deviceID,
 			TargetName: deviceName,
 			Title:      "ONT optical / PON alert",
-			Message:    strings.Join(reasons, "; "),
+			Message:    nextStatus.AlertReason,
 			Detail:     detail,
 			OccurredAt: now,
 		})

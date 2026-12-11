@@ -23,7 +23,8 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 
 	se.Router.GET("/api/devices/discovery/settings", s.handleGetDiscoverySettings).Bind(adminOnly)
 	se.Router.PUT("/api/devices/discovery/settings", s.handleUpdateDiscoverySettings).Bind(adminOnly)
-	se.Router.GET("/api/devices/discovery/status", s.handleGetDiscoveryStatus).Bind(userAuth)
+	// S4：发现运行状态包含配置、网卡名与源错误明细，收紧为管理员专用。
+	se.Router.GET("/api/devices/discovery/status", s.handleGetDiscoveryStatus).Bind(adminOnly)
 	se.Router.POST("/api/devices/discovery/run", s.handleRunDiscovery).Bind(adminOnly)
 
 	se.Router.GET("/api/devices/{id}", s.handleGet).Bind(userAuth)
@@ -47,6 +48,11 @@ func (s *Service) handleList(e *core.RequestEvent) error {
 	if err != nil {
 		return writeDeviceError(e, err)
 	}
+	if !isAdminRequest(e) {
+		for i := range items {
+			redactAdapterConfigForViewer(&items[i])
+		}
+	}
 	kinds := append([]string(nil), AllowedKinds...)
 	return e.JSON(http.StatusOK, map[string]any{
 		"items":                 items,
@@ -60,6 +66,9 @@ func (s *Service) handleGet(e *core.RequestEvent) error {
 	item, err := s.Get(e.Request.Context(), id)
 	if err != nil {
 		return writeDeviceError(e, err)
+	}
+	if !isAdminRequest(e) {
+		redactAdapterConfigForViewer(item)
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -262,6 +271,21 @@ func actorID(e *core.RequestEvent) string {
 		return e.Auth.Id
 	}
 	return "unknown"
+}
+
+func isAdminRequest(e *core.RequestEvent) bool {
+	return e != nil && e.Auth != nil && e.Auth.GetString("role") == auth.RoleAdmin
+}
+
+// redactAdapterConfigForViewer 按 S9 对非管理员隐藏光猫管理地址与账号，仅保留只读状态与开关信息。
+func redactAdapterConfigForViewer(d *DeviceDTO) {
+	if d == nil || d.AdapterConfig == nil {
+		return
+	}
+	cp := *d.AdapterConfig
+	cp.Address = ""
+	cp.Username = ""
+	d.AdapterConfig = &cp
 }
 
 func writeDeviceError(e *core.RequestEvent, err error) error {

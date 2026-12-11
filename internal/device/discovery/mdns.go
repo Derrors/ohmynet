@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/netx"
 )
@@ -255,6 +256,11 @@ func (c *MDNSClient) queryFamily(
 		dst = &net.UDPAddr{IP: net.ParseIP("ff02::fb"), Port: mdnsPort, Zone: egress.Interface}
 	}
 	defer func() { _ = conn.Close() }()
+	// S2：ctx 取消时立即关闭 UDP socket，解除 ReadFrom 阻塞使 Stop 立刻返回。
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer stopClose()
 
 	// 安全守卫：绝不允许绑定 5353 端口（RFC 6762 §5.1 一次性查询要求临时端口，不干扰 avahi）。
 	if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok && ua != nil && ua.Port == mdnsPort {
@@ -310,19 +316,25 @@ func (c *MDNSClient) queryFamily(
 		}
 		stats.PacketsReceived++
 
+		// M14（RFC 6762 §11）：只接受来源 IP 位于出口网卡 IPv4 前缀或 IPv6 链路本地/本链路前缀内的应答，非本链路应答一律丢弃。
+		var senderAddr netip.Addr
+		if ua, ok := raddr.(*net.UDPAddr); ok && ua != nil {
+			if addr, aOK := netip.AddrFromSlice(ua.IP); aOK {
+				senderAddr = addr.Unmap()
+			}
+		}
+		if !isOnLinkMDNSSender(senderAddr, egress) {
+			stats.TruncatedOrSkipped++
+			continue
+		}
+
 		parsed, pErr := ParseMDNSMessage(buf[:n])
 		if pErr != nil {
 			stats.TruncatedOrSkipped++
 			continue
 		}
 
-		senderIP := ""
-		if ua, ok := raddr.(*net.UDPAddr); ok && ua != nil {
-			if ipNorm, _, isLL, valid := device.NormalizeDiscoveryIP(ua.IP.String()); valid && !isLL {
-				senderIP = ipNorm
-			}
-		}
-		mergeMDNSPacket(perIP, parsed, senderIP)
+		mergeMDNSPacket(perIP, parsed, senderAddr)
 	}
 	return nil
 }
@@ -532,10 +544,59 @@ func decodeDNSName(pkt []byte, offset int) (string, int, error) {
 	return strings.Join(labels, "."), nextOff, nil
 }
 
-func mergeMDNSPacket(perIP map[string]*mdnsHostAggregate, msg *ParsedMDNSMessage, senderIP string) {
-	if msg == nil || !msg.IsResponse || len(msg.Records) == 0 {
+// isOnLinkMDNSSender 按 RFC 6762 §11 与 M14 校验 mDNS 应答来源是否位于出口网卡本链路前缀内：
+//   - IPv4：必须落入出口网卡任一 IPv4 前缀内；
+//   - IPv6：必须是链路本地（fe80::/10）或落入出口网卡任一 IPv6 前缀内。
+func isOnLinkMDNSSender(sender netip.Addr, egress *netx.EgressInfo) bool {
+	if !sender.IsValid() || egress == nil {
+		return false
+	}
+	sender = sender.Unmap()
+	if sender.IsLoopback() || sender.IsUnspecified() || sender.IsMulticast() {
+		return false
+	}
+	if sender.Is4() {
+		if egress.IPv4.IsValid() && egress.IPv4.Is4() && egress.IPv4Prefix > 0 && egress.IPv4Prefix <= 32 {
+			if netip.PrefixFrom(egress.IPv4, egress.IPv4Prefix).Masked().Contains(sender) {
+				return true
+			}
+		}
+		for _, a := range egress.AllIPv4 {
+			ip := a.IP.Unmap()
+			if ip.IsValid() && ip.Is4() && a.PrefixLen > 0 && a.PrefixLen <= 32 {
+				if netip.PrefixFrom(ip, a.PrefixLen).Masked().Contains(sender) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if sender.Is6() {
+		if sender.IsLinkLocalUnicast() {
+			return true
+		}
+		if egress.IPv6.IsValid() && egress.IPv6.Is6() && egress.IPv6Prefix > 0 && egress.IPv6Prefix <= 128 {
+			if netip.PrefixFrom(egress.IPv6, egress.IPv6Prefix).Masked().Contains(sender) {
+				return true
+			}
+		}
+		for _, a := range egress.IPv6Addrs {
+			ip := a.IP.Unmap()
+			if ip.IsValid() && ip.Is6() && a.PrefixLen > 0 && a.PrefixLen <= 128 {
+				if netip.PrefixFrom(ip, a.PrefixLen).Masked().Contains(sender) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func mergeMDNSPacket(perIP map[string]*mdnsHostAggregate, msg *ParsedMDNSMessage, senderAddr netip.Addr) {
+	if msg == nil || !msg.IsResponse || len(msg.Records) == 0 || !senderAddr.IsValid() {
 		return
 	}
+	senderAddr = senderAddr.Unmap()
 
 	hostToIPs := make(map[string][]string)
 	services := make([]string, 0, 4)
@@ -547,6 +608,11 @@ func mergeMDNSPacket(perIP map[string]*mdnsHostAggregate, msg *ParsedMDNSMessage
 		case dnsTypeA, dnsTypeAAAA:
 			ipNorm, _, isLL, ok := device.NormalizeDiscoveryIP(rr.Target)
 			if !ok || isLL {
+				continue
+			}
+			// M14：A/AAAA 记录只接受与应答来源 IP 相同的地址，防止局域网内伪造他机或网关的主机名归属。
+			rrAddr, err := netip.ParseAddr(ipNorm)
+			if err != nil || rrAddr.Unmap() != senderAddr {
 				continue
 			}
 			host := cleanMDNSHostname(rr.Name)
@@ -563,7 +629,7 @@ func mergeMDNSPacket(perIP map[string]*mdnsHostAggregate, msg *ParsedMDNSMessage
 				if svc := cleanMDNSServiceType(rr.Name); svc != "" {
 					services = append(services, svc)
 				}
-				if inst := strings.TrimSpace(strings.TrimSuffix(rr.Target, ".local")); inst != "" {
+				if inst := cleanMDNSInstanceName(rr.Target); inst != "" {
 					instances = append(instances, inst)
 				}
 			}
@@ -603,6 +669,10 @@ func mergeMDNSPacket(perIP map[string]*mdnsHostAggregate, msg *ParsedMDNSMessage
 		}
 	}
 
+	senderIP := ""
+	if ipNorm, _, isLL, valid := device.NormalizeDiscoveryIP(senderAddr.String()); valid && !isLL {
+		senderIP = ipNorm
+	}
 	if !matchedAny && senderIP != "" && (len(srvHosts) > 0 || len(services) > 0) {
 		agg := ensureAgg(senderIP)
 		if agg.hostname == "" && len(srvHosts) > 0 {
@@ -618,12 +688,13 @@ func mergeMDNSPacket(perIP map[string]*mdnsHostAggregate, msg *ParsedMDNSMessage
 }
 
 func cleanMDNSHostname(raw string) string {
-	s := strings.TrimSpace(strings.TrimSuffix(raw, "."))
+	s := redact.SanitizeDisplayString(raw, maxMDNSNameLen)
+	s = strings.TrimSuffix(s, ".")
 	lower := strings.ToLower(s)
 	if strings.HasSuffix(lower, ".local") {
 		s = s[:len(s)-len(".local")]
 	}
-	s = strings.TrimSpace(s)
+	s = redact.SanitizeDisplayString(s, maxMDNSNameLen)
 	// 排除形如 _http._tcp 的纯服务名
 	if strings.HasPrefix(s, "_") {
 		return ""
@@ -632,14 +703,25 @@ func cleanMDNSHostname(raw string) string {
 }
 
 func cleanMDNSServiceType(raw string) string {
-	s := strings.TrimSpace(strings.TrimSuffix(raw, "."))
+	s := redact.SanitizeDisplayString(raw, maxMDNSNameLen)
+	s = strings.TrimSuffix(s, ".")
 	lower := strings.ToLower(s)
 	if strings.HasSuffix(lower, ".local") {
 		s = s[:len(s)-len(".local")]
 	}
-	s = strings.TrimSpace(s)
+	s = redact.SanitizeDisplayString(s, maxMDNSNameLen)
 	if !strings.HasPrefix(s, "_") {
 		return ""
 	}
 	return s
+}
+
+func cleanMDNSInstanceName(raw string) string {
+	s := redact.SanitizeDisplayString(raw, maxMDNSNameLen)
+	s = strings.TrimSuffix(s, ".")
+	lower := strings.ToLower(s)
+	if strings.HasSuffix(lower, ".local") {
+		s = s[:len(s)-len(".local")]
+	}
+	return redact.SanitizeDisplayString(s, maxMDNSNameLen)
 }

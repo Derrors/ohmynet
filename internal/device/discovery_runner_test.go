@@ -169,7 +169,7 @@ func TestDiscoveryRateLimitMasterSwitchFaultIsolationAndLogPrivacy(t *testing.T)
 func TestDiscoverySettingsHTTPRBAC(t *testing.T) {
 	env := setupDeviceTestEnv(t)
 
-	// viewer 不可读写发现设置或触发发现，但可读状态
+	// S4：viewer 不可读写发现设置、状态（含网卡名与错误明细）或触发发现
 	if r := env.doReq(http.MethodGet, "/api/devices/discovery/settings", env.viewerTok, ""); r.Code != http.StatusForbidden {
 		t.Fatalf("viewer GET discovery settings expected 403, got %d", r.Code)
 	}
@@ -179,12 +179,15 @@ func TestDiscoverySettingsHTTPRBAC(t *testing.T) {
 	if r := env.doReq(http.MethodPost, "/api/devices/discovery/run", env.viewerTok, ""); r.Code != http.StatusForbidden {
 		t.Fatalf("viewer POST discovery run expected 403, got %d", r.Code)
 	}
-	if r := env.doReq(http.MethodGet, "/api/devices/discovery/status", env.viewerTok, ""); r.Code != http.StatusOK {
-		t.Fatalf("viewer GET discovery status expected 200, got %d %s", r.Code, r.Body.String())
+	if r := env.doReq(http.MethodGet, "/api/devices/discovery/status", env.viewerTok, ""); r.Code != http.StatusForbidden {
+		t.Fatalf("viewer GET discovery status expected 403 (S4), got %d %s", r.Code, r.Body.String())
 	}
 
-	// admin 可读写设置
+	// admin 可读写设置与状态
 	if r := env.doReq(http.MethodGet, "/api/devices/discovery/settings", env.adminToken, ""); r.Code != http.StatusOK {
 		t.Fatalf("admin GET discovery settings expected 200, got %d", r.Code)
+	}
+	if r := env.doReq(http.MethodGet, "/api/devices/discovery/status", env.adminToken, ""); r.Code != http.StatusOK {
+		t.Fatalf("admin GET discovery status expected 200, got %d", r.Code)
 	}
 }

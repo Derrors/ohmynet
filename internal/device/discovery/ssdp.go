@@ -17,19 +17,22 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/netx"
 )
 
 const (
-	ssdpMulticastAddr        = "239.255.255.250:1900"
-	defaultSSDPCollectWindow = 2500 * time.Millisecond
-	defaultSSDPHTTPTimeout   = 3 * time.Second
-	maxSSDPDescBytes         = 64 * 1024 // M5 §3.1 #3：设备描述 XML 响应体上限 64 KiB
-	maxSSDPPacketBytes       = 8192
-	maxSSDPResponses         = 512
-	defaultSSDPCacheTTL      = 1 * time.Hour // M5 §3.1 #3：同一 LOCATION 缓存 1 小时
-	maxSSDPCacheEntries      = 512
+	ssdpMulticastAddr         = "239.255.255.250:1900"
+	defaultSSDPCollectWindow  = 2500 * time.Millisecond
+	defaultSSDPHTTPTimeout    = 3 * time.Second
+	defaultSSDPFetchBudget    = 10 * time.Second // M13：每轮 SSDP 描述抓取总时间预算 10 秒
+	maxSSDPLocationsPerSender = 4                // M13：每个发送方 IP 每轮最多抓取 4 个 LOCATION
+	maxSSDPDescBytes          = 64 * 1024        // M5 §3.1 #3：设备描述 XML 响应体上限 64 KiB
+	maxSSDPPacketBytes        = 8192
+	maxSSDPResponses          = 512
+	defaultSSDPCacheTTL       = 1 * time.Hour // M5 §3.1 #3：同一 LOCATION（含负缓存）缓存 1 小时
+	maxSSDPCacheEntries       = 512
 )
 
 var (
@@ -61,14 +64,16 @@ type SSDPDeviceDesc struct {
 
 type ssdpCacheEntry struct {
 	desc      *SSDPDeviceDesc
+	err       error // M13：负缓存（失败结果在 TTL 内不再重复 GET）
 	fetchedAt time.Time
 }
 
-// SSDPClient 实现绑定物理出口的 `ssdp:all` 发现与受限只读设备描述 GET（不跟随重定向、64 KiB 上限、1 小时缓存）。
+// SSDPClient 实现绑定物理出口的 `ssdp:all` 发现与受限只读设备描述 GET（不跟随重定向、64 KiB 上限、1 小时正负缓存、每发送方上限 4、每轮 10 秒预算）。
 type SSDPClient struct {
 	netMgr        *netx.Manager
 	collectWindow time.Duration
 	httpTimeout   time.Duration
+	fetchBudget   time.Duration
 	cacheTTL      time.Duration
 	now           func() time.Time
 
@@ -84,6 +89,7 @@ type SSDPClient struct {
 type SSDPOptions struct {
 	CollectWindow     time.Duration
 	HTTPTimeout       time.Duration
+	FetchBudget       time.Duration
 	CacheTTL          time.Duration
 	Clock             func() time.Time
 	OpenUDP4          func(srcIP netip.Addr) (net.PacketConn, error)
@@ -100,6 +106,10 @@ func NewSSDPClient(netMgr *netx.Manager, opts SSDPOptions) *SSDPClient {
 	if httpTO <= 0 {
 		httpTO = defaultSSDPHTTPTimeout
 	}
+	budget := opts.FetchBudget
+	if budget <= 0 {
+		budget = defaultSSDPFetchBudget
+	}
 	cacheTTL := opts.CacheTTL
 	if cacheTTL <= 0 {
 		cacheTTL = defaultSSDPCacheTTL
@@ -112,6 +122,7 @@ func NewSSDPClient(netMgr *netx.Manager, opts SSDPOptions) *SSDPClient {
 		netMgr:            netMgr,
 		collectWindow:     win,
 		httpTimeout:       httpTO,
+		fetchBudget:       budget,
 		cacheTTL:          cacheTTL,
 		now:               nowFn,
 		openUDP4:          opts.OpenUDP4,
@@ -202,6 +213,11 @@ func (c *SSDPClient) Discover(ctx context.Context, ifaceName string, now time.Ti
 		return nil, SSDPStats{}, fmt.Errorf("open ssdp udp4 socket: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
+	// S2：ctx 取消时立即关闭 UDP socket，解除 ReadFrom 阻塞使 Stop 立刻返回。
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer stopClose()
 
 	dst := &net.UDPAddr{IP: net.IPv4(239, 255, 255, 250), Port: 1900}
 	req := fmt.Sprintf(
@@ -274,6 +290,10 @@ func (c *SSDPClient) Discover(ctx context.Context, ifaceName string, now time.Ti
 	sort.Strings(keys)
 	stats.UniqueResponders = len(keys)
 
+	fetchCtx, fetchCancel := context.WithTimeout(ctx, c.fetchBudget)
+	defer fetchCancel()
+	fetchedPerSender := make(map[netip.Addr]int)
+
 	for _, k := range keys {
 		resp := responders[k]
 		if !isPrivateSSDPIP(resp.senderIP) {
@@ -284,11 +304,11 @@ func (c *SSDPClient) Discover(ctx context.Context, ifaceName string, now time.Ti
 		}
 
 		detail := map[string]any{}
-		if resp.server != "" {
-			detail["server"] = resp.server
+		if srvClean := redact.SanitizeDisplayString(resp.server, 255); srvClean != "" {
+			detail["server"] = srvClean
 		}
-		if resp.st != "" {
-			detail["st"] = resp.st
+		if stClean := redact.SanitizeDisplayString(resp.st, 255); stClean != "" {
+			detail["st"] = stClean
 		}
 		hostname := ""
 
@@ -296,8 +316,10 @@ func (c *SSDPClient) Discover(ctx context.Context, ifaceName string, now time.Ti
 			locURL, vErr := ValidateSSDPLocationStrict(resp.location, resp.senderIP)
 			if vErr != nil {
 				stats.RejectedLocations++
-			} else {
-				desc, fromCache, fErr := c.FetchDescription(ctx, locURL, egress.IPv4, now)
+			} else if fetchedPerSender[resp.senderIP] < maxSSDPLocationsPerSender && fetchCtx.Err() == nil {
+				// M13：每个发送方每轮最多抓取 4 个 LOCATION，且全轮受 10 秒总预算约束，超出留待下一轮。
+				fetchedPerSender[resp.senderIP]++
+				desc, fromCache, fErr := c.FetchDescription(fetchCtx, locURL, egress.IPv4, now)
 				if fromCache {
 					stats.CacheHits++
 				} else if fErr == nil {
@@ -374,9 +396,17 @@ func (c *SSDPClient) FetchDescription(ctx context.Context, locURL *url.URL, srcV
 	c.cacheMu.Lock()
 	if ent, ok := c.cache[cacheKey]; ok && now.Sub(ent.fetchedAt) < c.cacheTTL {
 		c.cacheMu.Unlock()
-		return ent.desc, true, nil
+		return ent.desc, true, ent.err
 	}
 	c.cacheMu.Unlock()
+
+	cacheFailure := func(fetchErr error) (*SSDPDeviceDesc, bool, error) {
+		// M13：仅当非上层 ctx 取消（关机或整轮预算耗尽）时记录 1 小时负缓存，避免坏设备每轮重复 GET。
+		if ctx.Err() == nil {
+			c.putCache(cacheKey, ssdpCacheEntry{err: fetchErr, fetchedAt: now}, now)
+		}
+		return nil, false, fetchErr
+	}
 
 	var client *http.Client
 	if c.httpClientFactory != nil {
@@ -404,38 +434,44 @@ func (c *SSDPClient) FetchDescription(ctx context.Context, locURL *url.URL, srcV
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, cacheKey, nil)
 	if err != nil {
-		return nil, false, err
+		return cacheFailure(err)
 	}
 	req.Header.Set("Accept", "text/xml, application/xml")
 	req.Header.Set("User-Agent", "ohmynet/1.0")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, false, err
+		return cacheFailure(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return nil, false, ErrSSDPRedirectForbidden
+		return cacheFailure(ErrSSDPRedirectForbidden)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, false, fmt.Errorf("ssdp description HTTP status %d", resp.StatusCode)
+		return cacheFailure(fmt.Errorf("ssdp description HTTP status %d", resp.StatusCode))
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSSDPDescBytes+1))
 	if err != nil {
-		return nil, false, err
+		return cacheFailure(err)
 	}
 	if len(body) > maxSSDPDescBytes {
-		return nil, false, ErrSSDPDescTooLarge
+		return cacheFailure(ErrSSDPDescTooLarge)
 	}
 
 	desc, err := ParseSSDPDeviceXML(body)
 	if err != nil {
-		return nil, false, err
+		return cacheFailure(err)
 	}
 
+	c.putCache(cacheKey, ssdpCacheEntry{desc: desc, fetchedAt: now}, now)
+	return desc, false, nil
+}
+
+func (c *SSDPClient) putCache(key string, entry ssdpCacheEntry, now time.Time) {
 	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
 	if len(c.cache) >= maxSSDPCacheEntries {
 		// 清理过期项，仍满时淘汰最旧条目保证缓存严格有界。
 		var oldestKey string
@@ -454,13 +490,10 @@ func (c *SSDPClient) FetchDescription(ctx context.Context, locURL *url.URL, srcV
 			delete(c.cache, oldestKey)
 		}
 	}
-	c.cache[cacheKey] = ssdpCacheEntry{desc: desc, fetchedAt: now}
-	c.cacheMu.Unlock()
-
-	return desc, false, nil
+	c.cache[key] = entry
 }
 
-// ParseSSDPDeviceXML 从 UPnP/SSDP 设备描述 XML 安全提取基础设备标识字段。
+// ParseSSDPDeviceXML 从 UPnP/SSDP 设备描述 XML 安全提取基础设备标识字段（S1：过滤 C0/C1 与 DEL 控制字符）。
 func ParseSSDPDeviceXML(data []byte) (*SSDPDeviceDesc, error) {
 	if len(data) == 0 {
 		return nil, errors.New("empty ssdp XML")
@@ -479,10 +512,10 @@ func ParseSSDPDeviceXML(data []byte) (*SSDPDeviceDesc, error) {
 		return nil, fmt.Errorf("parse ssdp XML: %w", err)
 	}
 	desc := &SSDPDeviceDesc{
-		FriendlyName: strings.TrimSpace(root.Device.FriendlyName),
-		Manufacturer: strings.TrimSpace(root.Device.Manufacturer),
-		ModelName:    strings.TrimSpace(root.Device.ModelName),
-		DeviceType:   strings.TrimSpace(root.Device.DeviceType),
+		FriendlyName: redact.SanitizeDisplayString(root.Device.FriendlyName, 255),
+		Manufacturer: redact.SanitizeDisplayString(root.Device.Manufacturer, 128),
+		ModelName:    redact.SanitizeDisplayString(root.Device.ModelName, 128),
+		DeviceType:   redact.SanitizeDisplayString(root.Device.DeviceType, 128),
 	}
 	if desc.FriendlyName == "" && desc.Manufacturer == "" && desc.ModelName == "" && desc.DeviceType == "" {
 		return nil, errors.New("ssdp XML contains no device metadata fields")

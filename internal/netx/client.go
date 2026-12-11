@@ -539,22 +539,13 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 }
 
 // PhysicalEgressFor 返回指定物理网卡（为空时为默认物理出口）的源地址与网关信息。
+// S6：仅当 ifaceName 为空（走默认出口）时才应用配置覆盖地址，显式指定网卡时始终使用该网卡真实地址。
 func (m *Manager) PhysicalEgressFor(ifaceName string) (*EgressInfo, error) {
 	ifaceName = strings.TrimSpace(ifaceName)
 	if ifaceName == "" {
 		return m.PhysicalEgress()
 	}
-	egress, err := SelectPhysicalEgressForInterface(m.sys, ifaceName)
-	if err != nil {
-		return nil, err
-	}
-	if m.overrideV4.IsValid() {
-		egress.IPv4 = m.overrideV4
-	}
-	if m.overrideV6.IsValid() {
-		egress.IPv6 = m.overrideV6
-	}
-	return egress, nil
+	return SelectPhysicalEgressForInterface(m.sys, ifaceName)
 }
 
 // ListenMulticastUDP4 创建绑定物理 IPv4 源地址并设置 IP_MULTICAST_IF 的 UDP4 socket（供 SSDP 发现使用）。

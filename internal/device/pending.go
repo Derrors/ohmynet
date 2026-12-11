@@ -70,9 +70,10 @@ func (s *Service) Confirm(ctx context.Context, actor, ip, id string, in ConfirmI
 	return &dto, nil
 }
 
-// MergeInto 将源设备（通常为待确认设备）合并到目标已有设备并删除源记录（M5 D3）：
-//   - 绝不覆写目标设备用户已维护的 name、kind、notes、手动 ips 与手动 vendor；
-//   - 若目标设备 MAC 为空而源设备有 MAC，则迁移 MAC 与 mac_randomized；
+// MergeInto 将待确认源设备合并到目标已有设备并删除源记录（M5 D3 / B2 / M11）：
+//   - M11：仅允许 confirmed=false 的待确认设备作为合并源，已确认设备返回 409 ErrConflict；
+//   - D1：绝不覆写目标设备用户已维护的 name、kind、notes、手动 ips 与手动 vendor（含用户主动清空的 vendor）；
+//   - B2：目标 MAC 为空时迁移源 MAC，目标已有 MAC 时把源 MAC 及源 alias_macs 并入目标 alias_macs（去重、上限 16、全局唯一冲突返回 409）；
 //   - 合并非冲突的 discovered_ips、空的 hostname/vendor 及时间边界。
 func (s *Service) MergeInto(ctx context.Context, actor, ip, sourceID, targetID string) (*DeviceDTO, error) {
 	sourceID = strings.TrimSpace(sourceID)
@@ -87,17 +88,77 @@ func (s *Service) MergeInto(ctx context.Context, actor, ip, sourceID, targetID s
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	srcRec, err := s.app.FindRecordById(migrations.CollectionDevices, sourceID)
+	devCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	if err != nil {
+		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDevices, err)
+	}
+	srcRec, err := s.app.FindRecordById(devCol, sourceID)
 	if err != nil {
 		return nil, ErrNotFound
 	}
-	dstRec, err := s.app.FindRecordById(migrations.CollectionDevices, targetID)
+	// M11：已确认设备不得作为合并源，防止丢失其名称、备注、手动 IP 与适配器配置。
+	if srcRec.GetBool("confirmed") {
+		return nil, fmt.Errorf("%w: confirmed device cannot be used as merge source", ErrConflict)
+	}
+	dstRec, err := s.app.FindRecordById(devCol, targetID)
 	if err != nil {
 		return nil, ErrNotFound
 	}
 
-	srcMAC := strings.TrimSpace(srcRec.GetString("mac"))
-	dstMAC := strings.TrimSpace(dstRec.GetString("mac"))
+	srcMAC, _ := NormalizeMAC(srcRec.GetString("mac"))
+	dstMAC, _ := NormalizeMAC(dstRec.GetString("mac"))
+	srcAliases := decodeStringArrayField(srcRec, "alias_macs")
+	dstAliases := decodeStringArrayField(dstRec, "alias_macs")
+
+	finalPrimaryMAC := dstMAC
+	migratedPrimary := false
+	rawMergedAliases := make([]string, 0, len(dstAliases)+len(srcAliases)+1)
+	rawMergedAliases = append(rawMergedAliases, dstAliases...)
+	if finalPrimaryMAC == "" && srcMAC != "" {
+		finalPrimaryMAC = srcMAC
+		migratedPrimary = true
+	} else if srcMAC != "" {
+		rawMergedAliases = append(rawMergedAliases, srcMAC)
+	}
+	rawMergedAliases = append(rawMergedAliases, srcAliases...)
+
+	finalAliases, aErr := NormalizeAliasMACs(finalPrimaryMAC, rawMergedAliases)
+	if aErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrConflict, aErr)
+	}
+
+	// B2：校验合并后的全部 MAC（主 MAC + alias_macs）不与任何第三台设备冲突（返回 409）。
+	wantMACs := make(map[string]struct{}, 1+len(finalAliases))
+	if finalPrimaryMAC != "" {
+		wantMACs[finalPrimaryMAC] = struct{}{}
+	}
+	for _, am := range finalAliases {
+		wantMACs[am] = struct{}{}
+	}
+	if len(wantMACs) > 0 {
+		var allDevs []*core.Record
+		if err := s.app.RecordQuery(devCol).All(&allDevs); err != nil {
+			return nil, fmt.Errorf("check merge MAC uniqueness: %w", err)
+		}
+		for _, r := range allDevs {
+			if r.Id == srcRec.Id || r.Id == dstRec.Id {
+				continue
+			}
+			if em, mErr := NormalizeMAC(r.GetString("mac")); mErr == nil && em != "" {
+				if _, conflict := wantMACs[em]; conflict {
+					return nil, fmt.Errorf("%w: MAC address %q is already assigned to device %q (%s)", ErrConflict, em, r.GetString("name"), r.Id)
+				}
+			}
+			for _, ea := range decodeStringArrayField(r, "alias_macs") {
+				if na, mErr := NormalizeMAC(ea); mErr == nil && na != "" {
+					if _, conflict := wantMACs[na]; conflict {
+						return nil, fmt.Errorf("%w: MAC address %q is already assigned as alias to device %q (%s)", ErrConflict, na, r.GetString("name"), r.Id)
+					}
+				}
+			}
+		}
+	}
+
 	srcDips := decodeDiscoveredIPsField(srcRec)
 	dstDips := decodeDiscoveredIPsField(dstRec)
 
@@ -131,16 +192,19 @@ func (s *Service) MergeInto(ctx context.Context, actor, ip, sourceID, targetID s
 			return fmt.Errorf("delete merged source device: %w", err)
 		}
 
-		if dstMAC == "" && srcMAC != "" {
-			dstRec.Set("mac", srcMAC)
-			dstRec.Set("mac_randomized", IsRandomizedMAC(srcMAC))
+		if migratedPrimary {
+			dstRec.Set("mac", finalPrimaryMAC)
+			dstRec.Set("mac_randomized", IsRandomizedMAC(finalPrimaryMAC))
 		}
+		dstRec.Set("alias_macs", finalAliases)
 		dstRec.Set("discovered_ips", dstDips)
 		if strings.TrimSpace(dstRec.GetString("hostname")) == "" && strings.TrimSpace(srcRec.GetString("hostname")) != "" {
 			dstRec.Set("hostname", srcRec.GetString("hostname"))
 			dstRec.Set("hostname_source", srcRec.GetString("hostname_source"))
 		}
-		if strings.TrimSpace(dstRec.GetString("vendor")) == "" && strings.TrimSpace(srcRec.GetString("vendor")) != "" {
+		if strings.TrimSpace(dstRec.GetString("vendor")) == "" &&
+			strings.TrimSpace(dstRec.GetString("vendor_source")) != VendorSourceManual &&
+			strings.TrimSpace(srcRec.GetString("vendor")) != "" {
 			dstRec.Set("vendor", srcRec.GetString("vendor"))
 			dstRec.Set("vendor_source", srcRec.GetString("vendor_source"))
 		}
@@ -281,17 +345,39 @@ func (s *Service) IgnoreMAC(ctx context.Context, actor, ip string, in IgnoreMACI
 		return nil, fmt.Errorf("%w: MAC %q is already ignored", ErrConflict, mac)
 	}
 
-	rec := core.NewRecord(ignCol)
-	rec.Set("mac", mac)
-	rec.Set("note", note)
-	if err := s.app.Save(rec); err != nil {
+	var saved *core.Record
+	err = s.app.RunInTransaction(func(txApp core.App) error {
+		rec := core.NewRecord(ignCol)
+		rec.Set("mac", mac)
+		rec.Set("note", note)
+		if err := txApp.Save(rec); err != nil {
+			return err
+		}
+		saved = rec
+
+		// S3：若已存在同 MAC 的待确认设备（confirmed=false），一并清理；绝不删除已确认设备。
+		if devCol, dErr := txApp.FindCollectionByNameOrId(migrations.CollectionDevices); dErr == nil {
+			var pending []*core.Record
+			if qErr := txApp.RecordQuery(devCol).
+				Where(dbx.HashExp{"mac": mac, "confirmed": false}).
+				All(&pending); qErr == nil {
+				for _, p := range pending {
+					if delErr := txApp.Delete(p); delErr != nil {
+						return delErr
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		if isUniqueConstraintErr(err) {
 			return nil, fmt.Errorf("%w: MAC %q is already ignored", ErrConflict, mac)
 		}
 		return nil, fmt.Errorf("save ignored mac: %w", err)
 	}
 
-	dto := ignoredMACRecordToDTO(rec)
+	dto := ignoredMACRecordToDTO(saved)
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: ActionDeviceIgnore,

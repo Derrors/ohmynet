@@ -87,14 +87,25 @@ type UptimeStatus struct {
 	UptimeSeconds *uint64 `json:"uptime_seconds,omitempty"`
 }
 
+// EndpointCallStat 记录单次光猫会话中某个只读端点的访问次数与最近 HTTP 状态码（qa.md A1 #2，不含任何响应体或凭据）。
+type EndpointCallStat struct {
+	Method     string `json:"method"`
+	Target     string `json:"target"`
+	StatusCode int    `json:"status_code"`
+	Count      int    `json:"count"`
+}
+
 // ONTSnapshot 汇总单次「登录 → 读取状态 → 登出」会话中获得的全部只读数据。
 type ONTSnapshot struct {
-	ReadAt   time.Time      `json:"read_at"`
-	Device   *DeviceInfo    `json:"device,omitempty"`
-	Optical  *OpticalStatus `json:"optical,omitempty"`
-	WAN      *WANStatus     `json:"wan,omitempty"`
-	Uptime   *UptimeStatus  `json:"uptime,omitempty"`
-	Warnings []string       `json:"warnings,omitempty"`
+	ReadAt            time.Time          `json:"read_at"`
+	Device            *DeviceInfo        `json:"device,omitempty"`
+	Optical           *OpticalStatus     `json:"optical,omitempty"`
+	WAN               *WANStatus         `json:"wan,omitempty"`
+	Uptime            *UptimeStatus      `json:"uptime,omitempty"`
+	Warnings          []string           `json:"warnings,omitempty"`
+	FirmwareFamily    string             `json:"firmware_family,omitempty"`
+	ResolvedEndpoints map[string]string  `json:"resolved_endpoints,omitempty"`
+	EndpointStats     []EndpointCallStat `json:"endpoint_stats,omitempty"`
 }
 
 // Adapter 定义设计文档 §5.11 的基础设备适配器接口。

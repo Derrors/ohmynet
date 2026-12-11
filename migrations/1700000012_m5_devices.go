@@ -52,6 +52,7 @@ func downM5Devices(app core.App) error {
 		for _, fieldName := range []string{
 			"source",
 			"confirmed",
+			"alias_macs",
 			"discovered_ips",
 			"hostname",
 			"hostname_source",
@@ -97,6 +98,13 @@ func upgradeDevicesForM5(app core.App) error {
 	if col.Fields.GetByName("confirmed") == nil {
 		col.Fields.Add(&core.BoolField{
 			Name: "confirmed",
+		})
+		changed = true
+	}
+	if col.Fields.GetByName("alias_macs") == nil {
+		col.Fields.Add(&core.JSONField{
+			Name:    "alias_macs",
+			MaxSize: 4 * 1024,
 		})
 		changed = true
 	}

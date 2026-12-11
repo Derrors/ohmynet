@@ -10,8 +10,10 @@ import (
 	"net/http/cookiejar"
 	"net/netip"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/device/adapter"
@@ -22,8 +24,15 @@ const (
 	// AdapterID 为中兴光猫只读适配器的稳定标识符（docs/design.md §5.11）。
 	AdapterID = "zte-ont-web"
 
-	defaultHTTPTimeout = 8 * time.Second
-	maxResponseBytes   = 256 * 1024 // 单页响应体上限 256 KiB
+	// FirmwareFamilyLuaXML 表示现代 ZTE Lua/XML Web 接口（/?_type=...&_tag=...）。
+	FirmwareFamilyLuaXML = "lua_xml"
+	// FirmwareFamilyGCH 表示经典 ZTE .gch Web 接口（/login.gch + /getpage.gch）。
+	FirmwareFamilyGCH = "gch"
+
+	defaultHTTPTimeout        = 8 * time.Second
+	maxResponseBytes          = 256 * 1024 // 单页响应体上限 256 KiB
+	defaultMaxSessionRequests = 10         // qa.md A1 #5：常规轮询单会话请求硬上限（含登出）
+	probeMaxSessionRequests   = 20         // qa.md A1 #5：首次试探单会话请求硬上限（含登出）
 )
 
 var (
@@ -33,6 +42,8 @@ var (
 	ErrInvalidAddress = errors.New("invalid ONT management address")
 	// ErrCrossHostRedirect 表示光猫返回了指向其他主机/端口或非白名单端点的重定向（M5 D7）。
 	ErrCrossHostRedirect = errors.New("ONT cross-host or non-whitelisted redirect is forbidden")
+	// ErrRequestBudgetExceeded 表示单次光猫会话请求数达到安全上限（qa.md A1 #5）。
+	ErrRequestBudgetExceeded = errors.New("ONT per-session request budget exceeded")
 )
 
 // allowedLuaStatusTags 仅允许读取只读状态 XML 标签（绝不含 WLAN、配置备份/恢复、升级、重启或任何写标签）。
@@ -58,9 +69,9 @@ var allowedGCHNextPages = map[string]bool{
 	"status_wan_if_t.gch":        true,
 }
 
-// ValidateManagementAddress 严格校验光猫管理地址（M5 §4.2）：
+// ValidateManagementAddress 严格校验光猫管理地址（M5 §4.2 / M5 review M5）：
 //   - 仅接受私网 IP 字面量（RFC 1918 IPv4 或 ULA IPv6）或 http(s)://<私网 IP>[:端口]；
-//   - 拒绝域名、回环、链路本地、多播、公网、CGNAT、fake-ip、userinfo、非根路径、query 或 fragment。
+//   - 拒绝域名、带 zone 的 IPv6、回环、链路本地、多播、公网、CGNAT、fake-ip、userinfo、非根路径、query 或 fragment。
 func ValidateManagementAddress(raw string) (*url.URL, netip.Addr, error) {
 	return validateManagementAddress(raw, false)
 }
@@ -74,8 +85,11 @@ func validateManagementAddress(raw string, allowLoopbackForTest bool) (*url.URL,
 		return nil, netip.Addr{}, fmt.Errorf("%w: whitespace is not allowed", ErrInvalidAddress)
 	}
 
-	// 支持裸 IP 字面量（自动补 http://）
+	// 支持裸 IP 字面量（自动补 http://），严格拒绝带 zone 的 IPv6（M5）。
 	if ip, err := netip.ParseAddr(trimmed); err == nil {
+		if ip.Zone() != "" {
+			return nil, netip.Addr{}, fmt.Errorf("%w: IPv6 zone identifier is forbidden", ErrInvalidAddress)
+		}
 		ip = ip.Unmap()
 		if !isAllowedONTIP(ip, allowLoopbackForTest) {
 			return nil, netip.Addr{}, fmt.Errorf("%w: IP must be a private LAN address", ErrInvalidAddress)
@@ -105,9 +119,15 @@ func validateManagementAddress(raw string, allowLoopbackForTest bool) (*url.URL,
 	if u.Path != "" && u.Path != "/" {
 		return nil, netip.Addr{}, fmt.Errorf("%w: base address must not contain a path", ErrInvalidAddress)
 	}
+	if strings.Contains(u.Host, "%") {
+		return nil, netip.Addr{}, fmt.Errorf("%w: IPv6 zone identifier is forbidden", ErrInvalidAddress)
+	}
 	ip, err := netip.ParseAddr(u.Hostname())
 	if err != nil {
 		return nil, netip.Addr{}, fmt.Errorf("%w: host must be an IP literal, not a domain name", ErrInvalidAddress)
+	}
+	if ip.Zone() != "" {
+		return nil, netip.Addr{}, fmt.Errorf("%w: IPv6 zone identifier is forbidden", ErrInvalidAddress)
 	}
 	ip = ip.Unmap()
 	if !isAllowedONTIP(ip, allowLoopbackForTest) {
@@ -128,7 +148,7 @@ func validateManagementAddress(raw string, allowLoopbackForTest bool) (*url.URL,
 }
 
 func isAllowedONTIP(ip netip.Addr, allowLoopbackForTest bool) bool {
-	if !ip.IsValid() {
+	if !ip.IsValid() || ip.Zone() != "" {
 		return false
 	}
 	ip = ip.Unmap()
@@ -141,7 +161,7 @@ func isAllowedONTIP(ip netip.Addr, allowLoopbackForTest bool) bool {
 	return netx.IsPrivateIPv4(ip) || netx.IsULA(ip)
 }
 
-// ValidateRequestTarget 严格校验单次光猫 HTTP 请求的方法、路径与查询参数是否在白名单内（M5 D7）。
+// ValidateRequestTarget 严格校验单次光猫 HTTP 请求的方法、路径与查询参数是否在白名单内（M5 D7 / S7）。
 // 绝不允许任何写配置、WLAN、备份/恢复、固件升级、重启、路径穿越或未知参数。
 func ValidateRequestTarget(method, pathWithQuery string) error {
 	m := strings.ToUpper(strings.TrimSpace(method))
@@ -169,7 +189,7 @@ func ValidateRequestTarget(method, pathWithQuery string) error {
 	switch u.Path {
 	case "/":
 		if u.RawQuery == "" {
-			// GET /（入口页识别固件代际与令牌）或 POST /（经典 .gch 登录/登出表单）
+			// GET /（入口页识别固件代际与令牌）或 POST /（经典 .gch 登录表单）
 			return nil
 		}
 		typ := q.Get("_type")
@@ -205,10 +225,14 @@ func ValidateRequestTarget(method, pathWithQuery string) error {
 		return nil // GET 或 POST
 
 	case "/logout.gch":
+		// S7：与 qa.md 清单一致，收紧为仅允许 POST。
+		if m != http.MethodPost {
+			return fmt.Errorf("%w: /logout.gch only allows POST", ErrEndpointNotAllowed)
+		}
 		if u.RawQuery != "" {
 			return fmt.Errorf("%w: /logout.gch forbids query parameters", ErrEndpointNotAllowed)
 		}
-		return nil // GET 或 POST
+		return nil
 
 	case "/getpage.gch":
 		if m != http.MethodGet {
@@ -226,12 +250,26 @@ func ValidateRequestTarget(method, pathWithQuery string) error {
 	}
 }
 
-// whitelistedClient 是包内私有的光猫白名单 HTTP 客户端（AST 守卫确保外部包无法构造或绕过）。
+type clientResponse struct {
+	StatusCode  int
+	Body        []byte
+	FinalURL    *url.URL
+	Redirected  bool
+	SetCookies  []*http.Cookie
+	ContentType string
+}
+
+// whitelistedClient 是包内私有的光猫白名单 HTTP 客户端（M8 AST 守卫确保所有 HTTP 调用仅通过本客户端发出）。
 type whitelistedClient struct {
 	baseURL       *url.URL
 	targetIP      netip.Addr
 	httpClient    *http.Client
 	allowLoopback bool
+
+	mu        sync.Mutex
+	reqBudget int
+	reqCount  int
+	stats     map[string]*adapter.EndpointCallStat
 }
 
 func newWhitelistedClient(
@@ -241,6 +279,7 @@ func newWhitelistedClient(
 	ifaceName string,
 	allowLoopbackForTest bool,
 	insecureSkipVerify bool,
+	maxRequests int,
 ) (*whitelistedClient, error) {
 	if netMgr == nil {
 		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnreachable, Message: "netx manager is nil"}
@@ -251,6 +290,9 @@ func newWhitelistedClient(
 	}
 	if timeout <= 0 {
 		timeout = defaultHTTPTimeout
+	}
+	if maxRequests <= 0 {
+		maxRequests = defaultMaxSessionRequests
 	}
 
 	var srcV4, srcV6 netip.Addr
@@ -307,23 +349,115 @@ func newWhitelistedClient(
 		targetIP:      targetIP,
 		httpClient:    httpCli,
 		allowLoopback: allowLoopbackForTest,
+		reqBudget:     maxRequests,
+		stats:         make(map[string]*adapter.EndpointCallStat),
 	}, nil
 }
 
-func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string, form url.Values, extraHeaders map[string]string) (int, []byte, error) {
+func isLogoutTarget(method, pathWithQuery string) bool {
+	if !strings.EqualFold(method, http.MethodPost) {
+		return false
+	}
+	return pathWithQuery == "/?_type=loginData&_tag=logout_entry" || pathWithQuery == "/logout.gch"
+}
+
+func (c *whitelistedClient) reserveBudget(isLogout bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	limit := c.reqBudget
+	if !isLogout && limit > 1 {
+		// 始终为登出预留 1 个请求额度，保证总请求数不超上限且登出可执行。
+		limit--
+	}
+	if c.reqCount >= limit {
+		return fmt.Errorf("%w: limit %d reached", ErrRequestBudgetExceeded, c.reqBudget)
+	}
+	c.reqCount++
+	return nil
+}
+
+func (c *whitelistedClient) recordStat(method, target string, statusCode int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := method + " " + target
+	st, ok := c.stats[key]
+	if !ok {
+		st = &adapter.EndpointCallStat{
+			Method: method,
+			Target: target,
+		}
+		c.stats[key] = st
+	}
+	st.Count++
+	st.StatusCode = statusCode
+}
+
+func (c *whitelistedClient) endpointStats() []adapter.EndpointCallStat {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.stats) == 0 {
+		return nil
+	}
+	out := make([]adapter.EndpointCallStat, 0, len(c.stats))
+	for _, st := range c.stats {
+		out = append(out, *st)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Target != out[j].Target {
+			return out[i].Target < out[j].Target
+		}
+		return out[i].Method < out[j].Method
+	})
+	return out
+}
+
+func (c *whitelistedClient) hasSessionCookie(respCookies []*http.Cookie) bool {
+	check := func(list []*http.Cookie) bool {
+		for _, ck := range list {
+			if ck == nil {
+				continue
+			}
+			name := strings.TrimSpace(ck.Name)
+			val := strings.TrimSpace(ck.Value)
+			if name == "" || val == "" || strings.EqualFold(val, "deleted") || val == "0" {
+				continue
+			}
+			if strings.EqualFold(name, "_TESTCOOKIESUPPORT") {
+				continue
+			}
+			if ck.MaxAge < 0 {
+				continue
+			}
+			return true
+		}
+		return false
+	}
+	if check(respCookies) {
+		return true
+	}
+	if c.httpClient != nil && c.httpClient.Jar != nil {
+		return check(c.httpClient.Jar.Cookies(c.baseURL))
+	}
+	return false
+}
+
+func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string, form url.Values, extraHeaders map[string]string) (*clientResponse, error) {
 	if err := ValidateRequestTarget(method, pathWithQuery); err != nil {
-		return 0, nil, err
+		return nil, err
+	}
+	if err := c.reserveBudget(isLogoutTarget(method, pathWithQuery)); err != nil {
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: "ONT per-session request budget exceeded"}
 	}
 
 	ref, err := url.Parse(pathWithQuery)
 	if err != nil {
-		return 0, nil, ErrEndpointNotAllowed
+		return nil, ErrEndpointNotAllowed
 	}
 	fullURL := c.baseURL.ResolveReference(ref)
 
 	// D7：最终 req.URL 发出前再次校验同源与白名单端点，防止任何拼接绕过。
 	if !sameOrigin(c.baseURL, fullURL) {
-		return 0, nil, ErrCrossHostRedirect
+		return nil, ErrCrossHostRedirect
 	}
 	finalTarget := fullURL.EscapedPath()
 	if finalTarget == "" {
@@ -333,7 +467,7 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		finalTarget += "?" + fullURL.RawQuery
 	}
 	if err := ValidateRequestTarget(method, finalTarget); err != nil {
-		return 0, nil, err
+		return nil, err
 	}
 
 	var body io.Reader
@@ -342,7 +476,7 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 	}
 	req, err := http.NewRequestWithContext(ctx, method, fullURL.String(), body)
 	if err != nil {
-		return 0, nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnreachable, Message: "failed to construct ONT request"}
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnreachable, Message: "failed to construct ONT request"}
 	}
 	req.Header.Set("User-Agent", "ohmynet/1.0")
 	req.Header.Set("Accept", "text/xml, application/xml, text/html, */*")
@@ -355,29 +489,47 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		c.recordStat(method, finalTarget, 0)
 		if errors.Is(err, ErrCrossHostRedirect) || errors.Is(err, ErrEndpointNotAllowed) {
-			return 0, nil, err
+			return nil, err
 		}
 		// 绝不把底层可能带 URL/凭据/Cookie 的原始错误透传出去
-		return 0, nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnreachable, Message: "ONT HTTP request failed"}
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnreachable, Message: "ONT HTTP request failed"}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	c.recordStat(method, finalTarget, resp.StatusCode)
+
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return resp.StatusCode, nil, &adapter.AdapterError{Category: adapter.ErrCategoryRateLimited, Message: "ONT rate limited request"}
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryRateLimited, Message: "ONT rate limited request"}
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return resp.StatusCode, nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT rejected credentials or session"}
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT rejected credentials or session"}
 	}
 
 	data, rErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if rErr != nil {
-		return resp.StatusCode, nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnreachable, Message: "failed to read ONT response"}
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnreachable, Message: "failed to read ONT response"}
 	}
 	if len(data) > maxResponseBytes {
-		return resp.StatusCode, nil, &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: "ONT response exceeded 256 KiB limit"}
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: "ONT response exceeded 256 KiB limit"}
 	}
-	return resp.StatusCode, data, nil
+
+	finalURL := fullURL
+	redirected := false
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL
+		redirected = finalURL.String() != fullURL.String()
+	}
+
+	return &clientResponse{
+		StatusCode:  resp.StatusCode,
+		Body:        data,
+		FinalURL:    finalURL,
+		Redirected:  redirected,
+		SetCookies:  resp.Cookies(),
+		ContentType: resp.Header.Get("Content-Type"),
+	}, nil
 }
 
 func sameOrigin(base, target *url.URL) bool {
