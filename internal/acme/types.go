@@ -88,6 +88,8 @@ var (
 	ErrNotFound = errors.New("acme resource not found")
 	// ErrConflict 表示存在唯一性冲突或对象被外部模块拥有/锁定。
 	ErrConflict = errors.New("acme resource conflict")
+	// ErrOwnerConflict 表示操作对象属于其他所有者，拒绝越权覆盖或删除（M3d §3）。
+	ErrOwnerConflict = errors.New("acme certificate owned by another owner")
 	// ErrInvalidInput 表示输入参数不合法。
 	ErrInvalidInput = errors.New("invalid acme input")
 	// ErrExportDisabled 表示未配置 OHMYNET_CERT_EXPORT_ROOT，证书导出已禁用。

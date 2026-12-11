@@ -1031,11 +1031,19 @@ func (s *Service) ResolveLinkedServerConfig(_ context.Context, agentID string) (
 	if caPEM == "" {
 		return nil, fmt.Errorf("%w: agent %q has no frps CA certificate yet; poll agent first", ErrInvalidInput, rec.GetString("name"))
 	}
+	var pubIPs agentproto.PublicIPInfo
+	if rawPub := strings.TrimSpace(rec.GetString("public_ips")); rawPub != "" && rawPub != "null" {
+		_ = json.Unmarshal([]byte(rawPub), &pubIPs)
+	}
 	return &LinkedFRPSServerConfig{
 		AgentID:         rec.Id,
 		AgentName:       rec.GetString("name"),
 		ServerAddr:      host,
 		ServerPort:      frpsCfg.BindPort,
+		VhostHTTPSPort:  frpsCfg.VhostHTTPSPort,
+		VhostHTTPPort:   frpsCfg.VhostHTTPPort,
+		PublicIPv4:      append([]string(nil), pubIPs.IPv4...),
+		PublicIPv6:      append([]string(nil), pubIPs.IPv6...),
 		AuthSecretID:    authSecID,
 		FRPSCACertPEM:   caPEM,
 		FRPSServerName:  agentproto.FRPSInternalServerName,

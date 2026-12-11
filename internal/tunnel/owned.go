@@ -1,0 +1,501 @@
+package tunnel
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+// OwnerConflictError 携带同名或同域名冲突的既有代理 ID 与所有者，供 Exposure 预检返回 409（M3d §3 / §4.2）。
+type OwnerConflictError struct {
+	ConflictID    string `json:"conflict_id"`
+	ConflictOwner string `json:"conflict_owner,omitempty"`
+	Resource      string `json:"resource"`
+	Detail        string `json:"detail"`
+}
+
+func (e *OwnerConflictError) Error() string { return e.Detail }
+func (e *OwnerConflictError) Unwrap() error { return ErrOwnerConflict }
+
+// OwnedProxySpec 描述外部所有者（如 exposure:<id>）声明的一条 frp 代理期望状态（M3d §3）。
+type OwnedProxySpec struct {
+	Name                 string   `json:"name"`
+	ProxyType            string   `json:"proxy_type"` // https | http
+	LocalIP              string   `json:"local_ip"`
+	LocalPort            int      `json:"local_port"`
+	CustomDomains        []string `json:"custom_domains"`
+	ProxyProtocolVersion string   `json:"proxy_protocol_version,omitempty"` // "v2" | ""
+	Description          string   `json:"description,omitempty"`
+	Enabled              bool     `json:"enabled"`
+}
+
+// OwnedProxyChangeState 存储在 reconcile.Change.Before / After 中的受管 frp 代理状态（绝不含凭据）。
+type OwnedProxyChangeState struct {
+	Owner                string   `json:"owned_by"`
+	ServerID             string   `json:"server_id"`
+	Name                 string   `json:"name"`
+	ProxyType            string   `json:"proxy_type"`
+	LocalIP              string   `json:"local_ip"`
+	LocalPort            int      `json:"local_port"`
+	CustomDomains        []string `json:"custom_domains"`
+	ProxyProtocolVersion string   `json:"proxy_protocol_version,omitempty"`
+	Description          string   `json:"description,omitempty"`
+	Enabled              bool     `json:"enabled"`
+}
+
+// RegisterServerRefChecker 注册删除 frp_server 前的跨模块引用检查器（供 exposure 注册，M3d）。
+func (s *Service) RegisterServerRefChecker(fn func(ctx context.Context, serverID string) ([]string, error)) {
+	if fn == nil {
+		return
+	}
+	s.serverRefCheckersMu.Lock()
+	s.serverRefCheckers = append(s.serverRefCheckers, fn)
+	s.serverRefCheckersMu.Unlock()
+}
+
+// IsServerRunning 返回指定 frp_server 当前在引擎中是否处于运行状态（供 Exposure 预检与健康检查使用）。
+func (s *Service) IsServerRunning(serverID string) bool {
+	return s.engine != nil && s.engine.IsRunning(strings.TrimSpace(serverID))
+}
+
+// Name 实现 reconcile.Module（M3d D2）。
+func (s *Service) Name() string {
+	return ModuleName
+}
+
+// Observe 实现 reconcile.Module，返回所有 frp_servers 摘要。
+func (s *Service) Observe(ctx context.Context) (any, error) {
+	return s.ListServers(ctx)
+}
+
+// Plan 实现 reconcile.Module：tunnel 仅作为聚合 Plan（如 Exposure）的受管步骤执行，手动代理沿用现有 CRUD 接口。
+func (s *Service) Plan(_ context.Context, _ any) (*reconcile.Plan, error) {
+	return nil, fmt.Errorf("%w: tunnel module only executes owned proxy changes as part of an aggregated plan", ErrInvalidInput)
+}
+
+// ApplyChange 实现 reconcile.Module：仅处理 owned_by 非空的受管代理变更（幂等，M3d D2 / §3）。
+func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
+	switch c.Op {
+	case reconcile.OpNoop:
+		return nil
+	case reconcile.OpCreate, reconcile.OpUpdate:
+		after, err := decodeOwnedProxyState(c.After)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(after.Owner) == "" {
+			return fmt.Errorf("%w: tunnel reconcile module only handles owned proxies", ErrInvalidInput)
+		}
+		dto, err := s.UpsertOwnedProxy(ctx, after.Owner, after.ServerID, OwnedProxySpec{
+			Name:                 after.Name,
+			ProxyType:            after.ProxyType,
+			LocalIP:              after.LocalIP,
+			LocalPort:            after.LocalPort,
+			CustomDomains:        after.CustomDomains,
+			ProxyProtocolVersion: after.ProxyProtocolVersion,
+			Description:          after.Description,
+			Enabled:              after.Enabled,
+		})
+		if err != nil {
+			return err
+		}
+		reconcile.SetStepDetail(ctx, "proxy_id", dto.ID)
+		reconcile.SetStepDetail(ctx, "server_id", dto.ServerID)
+		reconcile.SetStepDetail(ctx, "name", dto.Name)
+		return nil
+
+	case reconcile.OpDelete:
+		before, err := decodeOwnedProxyState(c.Before)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(before.Owner) == "" {
+			return fmt.Errorf("%w: tunnel reconcile module only handles owned proxies", ErrInvalidInput)
+		}
+		return s.DeleteOwnedProxy(ctx, before.Owner, before.ServerID, before.Name)
+
+	default:
+		return fmt.Errorf("unsupported tunnel change op %q", c.Op)
+	}
+}
+
+// RevertChange 实现 reconcile.Module：幂等回滚受管代理变更（M3d D2 / §3）。
+func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
+	switch c.Op {
+	case reconcile.OpNoop:
+		return nil
+	case reconcile.OpCreate:
+		after, err := decodeOwnedProxyState(c.After)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(after.Owner) == "" {
+			return fmt.Errorf("%w: tunnel reconcile module only handles owned proxies", ErrInvalidInput)
+		}
+		return s.DeleteOwnedProxy(ctx, after.Owner, after.ServerID, after.Name)
+
+	case reconcile.OpUpdate:
+		before, err := decodeOwnedProxyState(c.Before)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(before.Owner) == "" {
+			return fmt.Errorf("%w: tunnel reconcile module only handles owned proxies", ErrInvalidInput)
+		}
+		if after, aErr := decodeOwnedProxyState(c.After); aErr == nil && after.Owner == before.Owner &&
+			(after.ServerID != before.ServerID || after.Name != before.Name) {
+			_ = s.DeleteOwnedProxy(ctx, after.Owner, after.ServerID, after.Name)
+		}
+		_, err = s.UpsertOwnedProxy(ctx, before.Owner, before.ServerID, OwnedProxySpec{
+			Name:                 before.Name,
+			ProxyType:            before.ProxyType,
+			LocalIP:              before.LocalIP,
+			LocalPort:            before.LocalPort,
+			CustomDomains:        before.CustomDomains,
+			ProxyProtocolVersion: before.ProxyProtocolVersion,
+			Description:          before.Description,
+			Enabled:              before.Enabled,
+		})
+		return err
+
+	case reconcile.OpDelete:
+		before, err := decodeOwnedProxyState(c.Before)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(before.Owner) == "" {
+			return fmt.Errorf("%w: tunnel reconcile module only handles owned proxies", ErrInvalidInput)
+		}
+		_, err = s.UpsertOwnedProxy(ctx, before.Owner, before.ServerID, OwnedProxySpec{
+			Name:                 before.Name,
+			ProxyType:            before.ProxyType,
+			LocalIP:              before.LocalIP,
+			LocalPort:            before.LocalPort,
+			CustomDomains:        before.CustomDomains,
+			ProxyProtocolVersion: before.ProxyProtocolVersion,
+			Description:          before.Description,
+			Enabled:              before.Enabled,
+		})
+		return err
+
+	default:
+		return fmt.Errorf("unsupported tunnel revert op %q", c.Op)
+	}
+}
+
+// CheckManualProxyConflict 检查同一 frp_server 上是否已有手动代理或其他所有者代理使用了相同 custom_domain（M3d §3 / §4.2）。
+func (s *Service) CheckManualProxyConflict(serverID, hostname, owner string) (*OwnerConflictError, error) {
+	srvID := strings.TrimSpace(serverID)
+	wantDomain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
+	cleanOwner := strings.TrimSpace(owner)
+	if srvID == "" || wantDomain == "" {
+		return nil, nil
+	}
+	proxies, err := s.listProxyRecords(srvID)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range proxies {
+		existingOwner := strings.TrimSpace(p.GetString("owned_by"))
+		if existingOwner == cleanOwner {
+			continue
+		}
+		domains := lowerNonEmpty(decodeStringSlice(p, "custom_domains"))
+		if slices.Contains(domains, wantDomain) {
+			ownerDesc := "manual frp proxy"
+			if existingOwner != "" {
+				ownerDesc = fmt.Sprintf("owner %q", existingOwner)
+			}
+			return &OwnerConflictError{
+				ConflictID:    p.Id,
+				ConflictOwner: existingOwner,
+				Resource:      "frp_proxy",
+				Detail:        fmt.Sprintf("frp proxy custom_domain %q on server %s conflicts with existing %s %q (id=%s)", wantDomain, srvID, ownerDesc, p.GetString("name"), p.Id),
+			}, nil
+		}
+	}
+	return nil, nil
+}
+
+// UpsertOwnedProxy 按所有者幂等创建或更新一条受管 https/http frp 代理，并在服务器运行时热加载生效（M3d §3）。
+func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, spec OwnedProxySpec) (*ProxyDTO, error) {
+	cleanOwner := strings.TrimSpace(owner)
+	if cleanOwner == "" {
+		return nil, fmt.Errorf("%w: owner is required", ErrInvalidInput)
+	}
+	srv, err := s.findServerRecord(strings.TrimSpace(serverID))
+	if err != nil {
+		return nil, err
+	}
+	pType := strings.ToLower(strings.TrimSpace(spec.ProxyType))
+	if pType != "https" && pType != "http" {
+		return nil, fmt.Errorf("%w: owned proxy type must be https or http, got %q", ErrInvalidInput, spec.ProxyType)
+	}
+	if len(spec.CustomDomains) == 0 {
+		return nil, fmt.Errorf("%w: owned proxy requires custom_domains", ErrInvalidInput)
+	}
+	for _, d := range spec.CustomDomains {
+		if conflict, cErr := s.CheckManualProxyConflict(srv.Id, d, cleanOwner); cErr != nil {
+			return nil, cErr
+		} else if conflict != nil {
+			return nil, conflict
+		}
+	}
+
+	var transport map[string]any
+	if ppv := strings.ToLower(strings.TrimSpace(spec.ProxyProtocolVersion)); ppv != "" {
+		if ppv != "v1" && ppv != "v2" {
+			return nil, fmt.Errorf("%w: invalid proxy_protocol_version %q", ErrInvalidInput, spec.ProxyProtocolVersion)
+		}
+		transport = map[string]any{"proxyProtocolVersion": ppv}
+	}
+
+	proxyName := strings.TrimSpace(spec.Name)
+	if proxyName == "" {
+		proxyName = fmt.Sprintf("exp-%s-%s", strings.TrimPrefix(cleanOwner, "exposure:"), pType)
+	}
+	en := spec.Enabled
+	in := ProxyInput{
+		Name:          proxyName,
+		ProxyType:     pType,
+		LocalIP:       strings.TrimSpace(spec.LocalIP),
+		LocalPort:     spec.LocalPort,
+		CustomDomains: spec.CustomDomains,
+		Transport:     transport,
+		Description:   strings.TrimSpace(spec.Description),
+		Enabled:       &en,
+	}
+	norm, err := s.validateProxyInput(ctx, in, en)
+	if err != nil {
+		return nil, err
+	}
+
+	var saved *core.Record
+	if err := s.app.RunInTransaction(func(txApp core.App) error {
+		col, cErr := txApp.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+		if cErr != nil {
+			return cErr
+		}
+		var existing []*core.Record
+		if qErr := txApp.RecordQuery(col).Where(dbx.HashExp{"server": srv.Id, "name": norm.Name}).Limit(1).All(&existing); qErr != nil {
+			return qErr
+		}
+
+		var rec *core.Record
+		if len(existing) > 0 {
+			rec = existing[0]
+			existingOwner := strings.TrimSpace(rec.GetString("owned_by"))
+			if existingOwner != cleanOwner {
+				ownerDesc := "manual frp proxy"
+				if existingOwner != "" {
+					ownerDesc = fmt.Sprintf("owner %q", existingOwner)
+				}
+				return &OwnerConflictError{
+					ConflictID:    rec.Id,
+					ConflictOwner: existingOwner,
+					Resource:      "frp_proxy",
+					Detail:        fmt.Sprintf("frp proxy name %q on server %s conflicts with existing %s (id=%s)", norm.Name, srv.Id, ownerDesc, rec.Id),
+				}
+			}
+			applyProxyFields(rec, norm, en)
+			if err := checkProxyConflicts(txApp, rec); err != nil {
+				return err
+			}
+			if err := updateProxyColsTx(txApp, rec.Id, proxyConfigCols(norm, en)); err != nil {
+				return err
+			}
+		} else {
+			rec = core.NewRecord(col)
+			rec.Set("server", srv.Id)
+			applyProxyFields(rec, norm, en)
+			rec.Set("boot_status", "offline")
+			rec.Set("last_error", "")
+			rec.Set("owned_by", cleanOwner)
+			if err := checkProxyConflicts(txApp, rec); err != nil {
+				return err
+			}
+			if err := txApp.Save(rec); err != nil {
+				return err
+			}
+		}
+		saved = rec
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	if reloaded, rErr := s.findProxyRecord(saved.Id); rErr == nil {
+		saved = reloaded
+	}
+	if s.engine.IsRunning(srv.Id) {
+		s.engine.RequestReload(srv.Id)
+	}
+
+	s.recordAudit(ctx, audit.Event{
+		Actor:  audit.SystemActor(ModuleName),
+		Action: "tunnel.proxy.upsert_owned",
+		Target: saved.Id,
+		Result: audit.ResultOK,
+		Detail: map[string]any{
+			"owner":          cleanOwner,
+			"server_id":      srv.Id,
+			"name":           norm.Name,
+			"proxy_type":     norm.ProxyType,
+			"custom_domains": norm.CustomDomains,
+			"enabled":        en,
+		},
+	})
+	dto := s.recordToProxyDTO(saved)
+	return &dto, nil
+}
+
+// DeleteOwnedProxy 按所有者幂等删除受管 frp 代理，并在受影响服务器运行时触发热加载（M3d §3）。
+// 当 name 非空时仅删除 (serverID, name) 匹配的该代理；当 name 为空时删除该所有者（及可选 serverID）下的全部代理。
+func (s *Service) DeleteOwnedProxy(ctx context.Context, owner, serverID, name string) error {
+	cleanOwner := strings.TrimSpace(owner)
+	if cleanOwner == "" {
+		return fmt.Errorf("%w: owner is required", ErrInvalidInput)
+	}
+	srvID := strings.TrimSpace(serverID)
+	cleanName := strings.TrimSpace(name)
+
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+	if err != nil {
+		return err
+	}
+
+	if cleanName != "" && srvID != "" {
+		var recs []*core.Record
+		if err := s.app.RecordQuery(col).Where(dbx.HashExp{"server": srvID, "name": cleanName}).Limit(1).All(&recs); err != nil {
+			return err
+		}
+		if len(recs) == 0 {
+			return nil // 幂等
+		}
+		rec := recs[0]
+		existingOwner := strings.TrimSpace(rec.GetString("owned_by"))
+		if existingOwner != cleanOwner {
+			return &OwnerConflictError{
+				ConflictID:    rec.Id,
+				ConflictOwner: existingOwner,
+				Resource:      "frp_proxy",
+				Detail:        fmt.Sprintf("cannot delete frp proxy %q: owned by %q, not %q", cleanName, existingOwner, cleanOwner),
+			}
+		}
+		if err := s.app.Delete(rec); err != nil {
+			return fmt.Errorf("delete owned frp proxy: %w", err)
+		}
+		if s.engine.IsRunning(srvID) {
+			s.engine.RequestReload(srvID)
+		}
+		s.recordAudit(ctx, audit.Event{
+			Actor:  audit.SystemActor(ModuleName),
+			Action: "tunnel.proxy.delete_owned",
+			Target: rec.Id,
+			Result: audit.ResultOK,
+			Detail: map[string]any{"owner": cleanOwner, "server_id": srvID, "name": cleanName},
+		})
+		return nil
+	}
+
+	filter := dbx.HashExp{"owned_by": cleanOwner}
+	if srvID != "" {
+		filter["server"] = srvID
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).Where(filter).All(&recs); err != nil {
+		return err
+	}
+	affected := make(map[string]struct{})
+	for _, r := range recs {
+		affected[r.GetString("server")] = struct{}{}
+		if err := s.app.Delete(r); err != nil {
+			return fmt.Errorf("delete owned frp proxy %s: %w", r.Id, err)
+		}
+	}
+	for sid := range affected {
+		if s.engine.IsRunning(sid) {
+			s.engine.RequestReload(sid)
+		}
+	}
+	return nil
+}
+
+// ListOwned 列出属于指定所有者的全部 frp 代理（M3d §3）。
+func (s *Service) ListOwned(_ context.Context, owner string) ([]ProxyDTO, error) {
+	cleanOwner := strings.TrimSpace(owner)
+	if cleanOwner == "" {
+		return nil, fmt.Errorf("%w: owner is required", ErrInvalidInput)
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).
+		Where(dbx.HashExp{"owned_by": cleanOwner}).
+		OrderBy("created ASC", "id ASC").
+		All(&recs); err != nil {
+		return nil, err
+	}
+	out := make([]ProxyDTO, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, s.recordToProxyDTO(r))
+	}
+	return out, nil
+}
+
+// ListAllOwnedByPrefix 列出所有 owned_by 以指定前缀（如 "exposure:"）开头的 frp 代理，供孤儿扫描使用（M3d §3）。
+func (s *Service) ListAllOwnedByPrefix(_ context.Context, prefix string) ([]ProxyDTO, error) {
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).
+		Where(dbx.NewExp("[[owned_by]] LIKE {:pfx}", dbx.Params{"pfx": prefix + "%"})).
+		OrderBy("owned_by ASC", "created ASC", "id ASC").
+		All(&recs); err != nil {
+		return nil, err
+	}
+	out := make([]ProxyDTO, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, s.recordToProxyDTO(r))
+	}
+	return out, nil
+}
+
+func decodeOwnedProxyState(v any) (*OwnedProxyChangeState, error) {
+	if v == nil {
+		return nil, errors.New("tunnel owned change state is nil")
+	}
+	switch s := v.(type) {
+	case *OwnedProxyChangeState:
+		if s == nil {
+			return nil, errors.New("tunnel owned change state is nil")
+		}
+		return s, nil
+	case OwnedProxyChangeState:
+		return &s, nil
+	default:
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil, fmt.Errorf("encode tunnel change state: %w", err)
+		}
+		var out OwnedProxyChangeState
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, fmt.Errorf("decode tunnel change state: %w", err)
+		}
+		return &out, nil
+	}
+}

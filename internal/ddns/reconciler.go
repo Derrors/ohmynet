@@ -174,7 +174,8 @@ func (s *Service) Observe(_ context.Context) (any, error) {
 	return s.ListRecords()
 }
 
-// ApplyChange 执行单条 DDNS 远端变更（幂等，实现 reconcile.Module）。
+// ApplyChange 执行单条 DDNS 变更（幂等，实现 reconcile.Module）。
+// 当状态携带 Owner 非空时（如 Exposure 聚合 Plan），同步维护本地 owned dns_records 与 owned ip_sources。
 func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	switch c.Op {
 	case reconcile.OpNoop:
@@ -183,6 +184,9 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 		after, err := decodeChangeState(c.After)
 		if err != nil {
 			return err
+		}
+		if strings.TrimSpace(after.Owner) != "" {
+			return s.applyOwnedUpsert(ctx, after)
 		}
 		p, err := s.buildProvider(ctx, after.ProviderID)
 		if err != nil {
@@ -215,6 +219,9 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 		if err != nil {
 			return err
 		}
+		if strings.TrimSpace(before.Owner) != "" {
+			return s.applyOwnedDelete(ctx, before)
+		}
 		p, err := s.buildProvider(ctx, before.ProviderID)
 		if err != nil {
 			return err
@@ -231,11 +238,15 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	}
 }
 
-// RevertChange 依据 c.Before 回滚已执行或部分生效的远端 DNS 变更（幂等，实现 reconcile.Module）。
+// RevertChange 依据 c.Before 回滚已执行或部分生效的远端与本地 DNS 变更（幂等，实现 reconcile.Module）。
 func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
-	switch c.Op {
-	case reconcile.OpNoop:
+	if c.Op == reconcile.OpNoop {
 		return nil
+	}
+	if isOwnedDDNSChange(c) {
+		return s.revertOwnedChange(ctx, c)
+	}
+	switch c.Op {
 	case reconcile.OpCreate:
 		after, err := decodeChangeState(c.After)
 		if err != nil {
@@ -273,6 +284,20 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 	default:
 		return fmt.Errorf("unsupported ddns revert op %q", c.Op)
 	}
+}
+
+func isOwnedDDNSChange(c reconcile.Change) bool {
+	if c.After != nil {
+		if st, err := decodeChangeState(c.After); err == nil && strings.TrimSpace(st.Owner) != "" {
+			return true
+		}
+	}
+	if c.Before != nil {
+		if st, err := decodeChangeState(c.Before); err == nil && strings.TrimSpace(st.Owner) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // VerifyAuthoritativeNS 使用自建解析器查询 zone 的权威 NS 并直接验证目标记录是否已生效。

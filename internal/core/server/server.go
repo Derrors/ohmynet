@@ -527,6 +527,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		NetMgr:        netMgr,
 		Secrets:       secretSvc,
 		Audit:         auditSvc,
+		Reconciler:    reconciler,
 		AdminHTTPAddr: opts.AdminHTTPAddr,
 		Logger:        logger,
 	})
@@ -557,6 +558,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		NetMgr:        netMgr,
 		Secrets:       secretSvc,
 		MihomoManaged: mihomoManagedSvc,
+		Reconciler:    reconciler,
 		Audit:         auditSvc,
 		Logger:        logger,
 	})
@@ -796,6 +798,10 @@ func (a *tunnelAgentAdapter) ResolveLinkedServerConfig(ctx context.Context, agen
 		AgentName:       cfg.AgentName,
 		ServerAddr:      cfg.ServerAddr,
 		ServerPort:      cfg.ServerPort,
+		VhostHTTPSPort:  cfg.VhostHTTPSPort,
+		VhostHTTPPort:   cfg.VhostHTTPPort,
+		PublicIPv4:      cfg.PublicIPv4,
+		PublicIPv6:      cfg.PublicIPv6,
 		AuthSecretID:    cfg.AuthSecretID,
 		FRPSCACertPEM:   cfg.FRPSCACertPEM,
 		FRPSServerName:  cfg.FRPSServerName,

@@ -40,6 +40,10 @@ var (
 	ErrInvalidInput = errors.New("invalid ddns input")
 	// ErrConflict 表示存在唯一性冲突或资源正在被引用。
 	ErrConflict = errors.New("ddns resource conflict")
+	// ErrOwnerConflict 表示目标记录已被手动管理或其他所有者占用（M3d §3）。
+	ErrOwnerConflict = errors.New("ddns record owned by another owner or managed manually")
+	// ErrOwnedByReadOnly 表示受外部所有者托管的记录或 IP 来源禁止手动修改、启停、同步或删除（M3d D4）。
+	ErrOwnedByReadOnly = errors.New("ddns resource is managed by another module and is read-only")
 	// ErrPlanForbidden 表示当前用户不是该 Plan 的创建者，无权执行。
 	ErrPlanForbidden = errors.New("plan belongs to another user")
 	// ErrPlanExpired 表示预览 Plan 已过期，需要重新生成预览。
@@ -74,24 +78,42 @@ type RefRecord struct {
 	Type string `json:"type"`
 }
 
+// OwnerConflictError 携带同名冲突的既有对象 ID 与所有者信息，供 Exposure 预检返回 409（M3d §3 / §4.2）。
+type OwnerConflictError struct {
+	ConflictID    string `json:"conflict_id"`
+	ConflictOwner string `json:"conflict_owner,omitempty"`
+	Resource      string `json:"resource"`
+	Detail        string `json:"detail"`
+}
+
+func (e *OwnerConflictError) Error() string {
+	return e.Detail
+}
+
+func (e *OwnerConflictError) Unwrap() error {
+	return ErrOwnerConflict
+}
+
 // ProviderDTO 为对外返回的 DNS 服务商配置（绝不含凭据明文）。
 type ProviderDTO struct {
-	ID             string `json:"id"`
-	Name           string `json:"name"`
-	Type           string `json:"type"`
-	Credential     string `json:"credential"`                // secrets 记录 ID
-	CredentialName string `json:"credential_name,omitempty"` // 关联密钥名称（仅元数据）
-	Enabled        bool   `json:"enabled"`
-	Created        string `json:"created"`
-	Updated        string `json:"updated"`
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	Type           string   `json:"type"`
+	Credential     string   `json:"credential"`                // secrets 记录 ID
+	CredentialName string   `json:"credential_name,omitempty"` // 关联密钥名称（仅元数据）
+	Zones          []string `json:"zones"`                     // 显式配置的托管域名列表（M3d A1）
+	Enabled        bool     `json:"enabled"`
+	Created        string   `json:"created"`
+	Updated        string   `json:"updated"`
 }
 
 // ProviderInput 为创建或更新 DNS 服务商的请求体。
 type ProviderInput struct {
-	Name       string `json:"name"`
-	Type       string `json:"type"`
-	Credential string `json:"credential"`
-	Enabled    *bool  `json:"enabled"`
+	Name       string    `json:"name"`
+	Type       string    `json:"type"`
+	Credential string    `json:"credential"`
+	Zones      *[]string `json:"zones,omitempty"`
+	Enabled    *bool     `json:"enabled"`
 }
 
 // IPSourceDTO 为对外返回的 IP 来源配置。
@@ -101,6 +123,7 @@ type IPSourceDTO struct {
 	Kind    string          `json:"kind"`
 	Family  int             `json:"family"`
 	Params  json.RawMessage `json:"params"`
+	OwnedBy string          `json:"owned_by,omitempty"`
 	Created string          `json:"created"`
 	Updated string          `json:"updated"`
 }
@@ -196,15 +219,44 @@ type SyncResponse struct {
 	NSVerified *bool             `json:"ns_verified,omitempty"`
 }
 
+// OwnedRecordKey 唯一标识一条受外部所有者托管的 DNS 记录（M3d §3）。
+type OwnedRecordKey struct {
+	ProviderID string `json:"provider_id"`
+	Zone       string `json:"zone"`
+	Name       string `json:"name"`
+	Type       string `json:"type"`
+}
+
+// OwnedRecordSpec 描述外部所有者（如 exposure:<id>）声明的一条期望 DNS 记录（M3d §3 / A2）。
+type OwnedRecordSpec struct {
+	ProviderID       string `json:"provider_id"`
+	Zone             string `json:"zone"`
+	Name             string `json:"name"`
+	Type             string `json:"type"`                         // A | AAAA
+	SourceKind       string `json:"source_kind"`                  // static | interface | existing
+	StaticIP         string `json:"static_ip,omitempty"`          // SourceKind=static 时必填
+	ExistingSourceID string `json:"existing_source_id,omitempty"` // SourceKind=existing 时引用未托管的 ip_source
+	TTL              int    `json:"ttl"`
+	Proxied          bool   `json:"proxied"`
+	VerifyNS         bool   `json:"verify_ns"`
+}
+
 // ChangeState 存储在 reconcile.Change.Before / After 中的完整远端记录状态。
+// 当 Owner 非空时，ddns.ApplyChange / RevertChange 同步维护本地 dns_records 与 owned ip_sources。
 type ChangeState struct {
-	ProviderID   string `json:"provider_id"`
-	ProviderType string `json:"provider_type"`
-	Zone         string `json:"zone"`
-	Name         string `json:"name"`
-	Type         string `json:"type"`
-	Value        string `json:"value"`
-	TTL          int    `json:"ttl"`
-	Proxied      bool   `json:"proxied,omitempty"`
-	RemoteID     string `json:"remote_id,omitempty"`
+	ProviderID       string `json:"provider_id"`
+	ProviderType     string `json:"provider_type"`
+	Zone             string `json:"zone"`
+	Name             string `json:"name"`
+	Type             string `json:"type"`
+	Value            string `json:"value"`
+	TTL              int    `json:"ttl"`
+	Proxied          bool   `json:"proxied,omitempty"`
+	RemoteID         string `json:"remote_id,omitempty"`
+	Owner            string `json:"owner,omitempty"`
+	SourceKind       string `json:"source_kind,omitempty"`
+	StaticIP         string `json:"static_ip,omitempty"`
+	ExistingSourceID string `json:"existing_source_id,omitempty"`
+	VerifyNS         bool   `json:"verify_ns,omitempty"`
+	LocalRecordID    string `json:"local_record_id,omitempty"`
 }

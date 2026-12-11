@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
@@ -64,6 +65,7 @@ type ServiceConfig struct {
 	Secrets                     SecretStore
 	MihomoManaged               ManagedSyncer
 	AgentProvider               AgentProvider
+	Reconciler                  *reconcile.Executor // 可选：提供时将 tunnel 注册为 reconcile.Module（M3d D2，仅处理 owned 对象）
 	Audit                       audit.Recorder
 	Logger                      *slog.Logger
 	ResolveTimeout              time.Duration
@@ -112,6 +114,9 @@ type Service struct {
 
 	ticketsMu sync.Mutex
 	tickets   map[string]logTicketEntry
+
+	serverRefCheckersMu sync.RWMutex
+	serverRefCheckers   []func(ctx context.Context, serverID string) ([]string, error)
 }
 
 type refMutex struct {
@@ -216,6 +221,11 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		return nil, fmt.Errorf("init frp engine: %w", err)
 	}
 	svc.engine = eng
+	if cfg.Reconciler != nil {
+		if err := cfg.Reconciler.Register(svc); err != nil {
+			return nil, fmt.Errorf("register %s module in reconciler: %w", ModuleName, err)
+		}
+	}
 	return svc, nil
 }
 
@@ -1644,6 +1654,21 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 		}
 	}
 
+	s.serverRefCheckersMu.RLock()
+	refCheckers := append([]func(ctx context.Context, serverID string) ([]string, error)(nil), s.serverRefCheckers...)
+	s.serverRefCheckersMu.RUnlock()
+	for _, fn := range refCheckers {
+		extRefs, extErr := fn(ctx, rec.Id)
+		if extErr != nil {
+			unlock()
+			return fmt.Errorf("check external references for frp server %s: %w", rec.Id, extErr)
+		}
+		if len(extRefs) > 0 {
+			unlock()
+			return fmt.Errorf("%w: frp server is still referenced by %s", ErrConflict, strings.Join(extRefs, ", "))
+		}
+	}
+
 	// S3：停止运行中的 frpc；若停止超时失败则中止删除，避免遗留孤儿 frpc 实例。
 	if s.engine.IsRunning(rec.Id) {
 		if stopErr := s.engine.Stop(rec.Id); stopErr != nil {
@@ -1899,10 +1924,14 @@ func (s *Service) CreateProxy(ctx context.Context, actor, ip, serverID string, i
 }
 
 // UpdateProxy 更新单条代理配置，触发热加载，并清理被替换掉且不再被引用的旧密钥（Q3 #3）。
+// 拒绝手动修改 owned_by 非空的代理（M3d D4）。
 func (s *Service) UpdateProxy(ctx context.Context, actor, ip, id string, in ProxyInput) (*ProxyDTO, error) {
 	rec, err := s.findProxyRecord(id)
 	if err != nil {
 		return nil, err
+	}
+	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
+		return nil, fmt.Errorf("%w: proxy %q is owned by %q and cannot be modified manually", ErrOwnedByReadOnly, rec.GetString("name"), owner)
 	}
 	serverID := rec.GetString("server")
 	enabled := rec.GetBool("enabled")
@@ -2017,6 +2046,9 @@ func (s *Service) BatchSetProxiesEnabled(ctx context.Context, actor, ip string, 
 			rec, err := txApp.FindRecordById(migrations.CollectionFRPProxies, id)
 			if err != nil {
 				return fmt.Errorf("%w: proxy %s", ErrNotFound, id)
+			}
+			if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
+				return fmt.Errorf("%w: proxy %q is owned by %q and cannot be toggled manually", ErrOwnedByReadOnly, rec.GetString("name"), owner)
 			}
 			if in.Enabled {
 				if reason := proxyUnsupportedReason(rec.GetString("proxy_type"), rec.GetString("local_ip"), decodeJSONMap(rec, "plugin")); reason != "" {

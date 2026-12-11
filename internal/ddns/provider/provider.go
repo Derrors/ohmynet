@@ -61,6 +61,62 @@ type TXTProvider interface {
 	RemoveTXT(ctx context.Context, zone, fqdn, value string) error
 }
 
+// ZoneLister 是供 Exposure 与服务商表单读取该账号下所管理域名列表的可选扩展接口（M3d A1）。
+type ZoneLister interface {
+	ListZones(ctx context.Context) ([]string, error)
+}
+
+// NormalizeZones 校验并规范化 zone 列表（去空白、小写、去尾随点、去重排序）。
+func NormalizeZones(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, z := range raw {
+		norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(z), "."))
+		if norm == "" {
+			continue
+		}
+		if strings.Contains(norm, "*") || strings.ContainsAny(norm, " \t\r\n/:;@,") || !strings.Contains(norm, ".") {
+			return nil, fmt.Errorf("invalid dns zone %q", z)
+		}
+		labels := strings.Split(norm, ".")
+		for _, lbl := range labels {
+			if len(lbl) == 0 || len(lbl) > 63 || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+				return nil, fmt.Errorf("invalid dns zone %q", z)
+			}
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out, nil
+}
+
+// MatchLongestZone 在给定 zone 列表中按最长后缀匹配目标 hostname，返回匹配的 zone 与是否命中（M3d §2.2 / A1）。
+func MatchLongestZone(hostname string, zones []string) (string, bool) {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
+	if h == "" {
+		return "", false
+	}
+	best := ""
+	for _, rawZ := range zones {
+		z := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawZ), "."))
+		if z == "" {
+			continue
+		}
+		if h == z || strings.HasSuffix(h, "."+z) {
+			if len(z) > len(best) {
+				best = z
+			}
+		}
+	}
+	return best, best != ""
+}
+
 // Registry 负责按服务商类型构造单次调用生命周期的 Provider 实例。
 // fake 服务商默认不注册，仅当 enableFake 为 true（--dev 或 OHMYNET_ENABLE_FAKE_DNS=1）时可见。
 type Registry struct {

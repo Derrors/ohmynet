@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/netx"
@@ -42,7 +43,8 @@ type ServiceConfig struct {
 	NetMgr            *netx.Manager
 	Secrets           SecretStore
 	Audit             audit.Recorder
-	AdminHTTPAddr     string // ohmynet 管理界面实际监听地址，用于端口冲突校验与管理界面反代保护
+	Reconciler        *reconcile.Executor // 可选：提供时将 ingress 注册为 reconcile.Module（M3d D2，仅处理 owned 对象）
+	AdminHTTPAddr     string              // ohmynet 管理界面实际监听地址，用于端口冲突校验与管理界面反代保护
 	Logger            *slog.Logger
 	AccessLogger      *slog.Logger
 	LANPrefixCacheTTL time.Duration
@@ -165,6 +167,11 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		exact:     make(map[string]*compiledRoute),
 		wildcards: make(map[string]*compiledRoute),
 	})
+	if cfg.Reconciler != nil {
+		if err := cfg.Reconciler.Register(svc); err != nil {
+			return nil, fmt.Errorf("register %s module in reconciler: %w", ModuleName, err)
+		}
+	}
 	return svc, nil
 }
 
