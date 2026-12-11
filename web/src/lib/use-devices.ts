@@ -30,11 +30,16 @@ export function useManagedDevices(enabled = true) {
     [query.data?.allowed_kinds],
   );
   const ipMap = useMemo(() => buildDeviceIPMap(devices), [devices]);
+  const unmatchedTrafficIPs = useMemo(
+    () => query.data?.unmatched_traffic_ips ?? [],
+    [query.data?.unmatched_traffic_ips],
+  );
 
   return {
     ...query,
     devices,
     allowedKinds,
     ipMap,
+    unmatchedTrafficIPs,
   };
 }

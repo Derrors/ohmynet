@@ -53,7 +53,11 @@ const CertificatesPage = lazy(
 );
 const IngressPage = lazy(() => import("@/pages/reachability/ingress-page"));
 const FRPPage = lazy(() => import("@/pages/reachability/frp-page"));
+const DevicesLayout = lazy(() => import("@/pages/devices/devices-layout"));
 const DevicesPage = lazy(() => import("@/pages/devices/devices-page"));
+const DeviceTopologyPage = lazy(
+  () => import("@/pages/devices/device-topology-page"),
+);
 const SettingsLayout = lazy(() =>
   import("@/pages/settings/settings-layout").then((m) => ({
     default: m.SettingsLayout,
@@ -75,6 +79,9 @@ const ACMESettingsPage = lazy(
 );
 const TrafficSettingsPage = lazy(
   () => import("@/pages/settings/traffic-settings-page"),
+);
+const DiscoverySettingsPage = lazy(
+  () => import("@/pages/settings/discovery-settings-page"),
 );
 const AuditPage = lazy(() =>
   import("@/pages/settings/audit-page").then((m) => ({ default: m.AuditPage })),
@@ -385,10 +392,27 @@ export function AppRoutes() {
           path="devices"
           element={
             <LazyPage>
-              <DevicesPage />
+              <DevicesLayout />
             </LazyPage>
           }
-        />
+        >
+          <Route
+            index
+            element={
+              <LazyPage>
+                <DevicesPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="topology"
+            element={
+              <LazyPage>
+                <DeviceTopologyPage />
+              </LazyPage>
+            }
+          />
+        </Route>
         <Route
           path="diagnostics"
           element={
@@ -443,6 +467,14 @@ export function AppRoutes() {
             element={
               <LazyPage>
                 <TrafficSettingsPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="discovery"
+            element={
+              <LazyPage>
+                <DiscoverySettingsPage />
               </LazyPage>
             }
           />

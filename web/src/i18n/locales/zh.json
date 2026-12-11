@@ -41,6 +41,10 @@
       "rules": "规则",
       "console": "控制台",
       "subscriptions": "设备订阅"
+    },
+    "devicesSub": {
+      "list": "设备清单",
+      "topology": "逻辑拓扑"
     }
   },
   "theme": {
@@ -175,6 +179,7 @@
       "agents": "VPS Agent",
       "acme": "ACME 账户",
       "traffic": "流量与 GeoIP",
+      "discovery": "设备发现",
       "audit": "审计日志",
       "appearance": "外观",
       "users": "用户（开发中）",
@@ -458,7 +463,8 @@
         "agent": "VPS Agent 认证令牌",
         "acme_account": "ACME 账户私钥",
         "tls_key": "TLS 证书私钥",
-        "proxy": "代理订阅与规则集凭据"
+        "proxy": "代理订阅与规则集凭据",
+        "device": "设备适配器凭据（仅设备模块可用）"
       },
       "basicAuthUsername": "用户名",
       "basicAuthUsernamePlaceholder": "例如：alice",
@@ -1147,12 +1153,15 @@
   "devicesPage": {
     "title": "设备清单",
     "description": "维护局域网设备的名称、类型、MAC 与 IP 映射；流量分析页面会自动以设备名展示来源 IP。",
-    "ipv6Note": "提示：IPv6 隐私地址会定期变化，M2b 阶段需在此手动维护 IP 映射；M5 阶段将按 MAC（ARP/NDP）自动关联设备。",
+    "ipv6Note": "提示：系统已支持按 MAC（ARP/NDP）自动归并 IPv4 与轮换中的 IPv6 隐私地址；手动维护的名称、类型、备注与 IP 永不被发现流程覆盖。",
     "create": "添加设备",
+    "createTitle": "添加设备",
     "edit": "编辑设备",
+    "editTitle": "编辑设备",
+    "delete": "删除设备",
     "empty": "尚未添加任何受管设备",
-    "emptyHint": "添加设备并关联其局域网 IP 后，流量页面将自动显示可读的设备名称。",
-    "searchPlaceholder": "搜索设备名、IP、MAC 或备注...",
+    "emptyHint": "添加设备或开启设备发现后，流量页面将自动显示可读的设备名称。",
+    "searchPlaceholder": "搜索设备名、主机名、厂商、IP、MAC 或备注...",
     "viewTraffic": "查看流量",
     "name": "设备名称",
     "namePlaceholder": "例如：客厅 Apple TV",
@@ -1166,6 +1175,8 @@
     },
     "mac": "MAC 地址（可选）",
     "macPlaceholder": "aa:bb:cc:dd:ee:ff",
+    "vendor": "厂商（可选）",
+    "vendorPlaceholder": "手动填写后将不被 OUI 自动覆盖",
     "ips": "关联 IP 列表（IPv4 / IPv6）",
     "ipsPlaceholder": "输入 IP 后回车或点击添加，如 192.168.1.50",
     "addIp": "添加 IP",
@@ -1186,7 +1197,178 @@
     "requiredName": "设备名称不能为空",
     "readOnlyHint": "当前为只读视图（viewer），仅管理员可以增删改设备。",
     "linkedSubscriptions": "关联订阅",
-    "linkedSubsTooltip": "实例：{{instance}} · 已拉取 {{count}} 次"
+    "linkedSubsTooltip": "实例：{{instance}} · 已拉取 {{count}} 次",
+    "pendingBadge": "待确认",
+    "randomizedBadge": "随机 MAC",
+    "unmatchedTrafficHint": "检测到 {{count}} 个有近期流量但邻居表中不存在的源 IP（不会自动建设备）：",
+    "tabs": {
+      "confirmed": "已确认设备",
+      "pending": "待确认",
+      "ignored": "已忽略 MAC"
+    },
+    "pending": {
+      "description": "自动发现的未知 MAC 设备会先进入此列表，你可以确认加入、合并到已有设备或忽略该 MAC。",
+      "empty": "暂无待确认设备",
+      "confirm": "确认",
+      "merge": "合并",
+      "ignore": "忽略",
+      "confirmedToast": "设备已确认",
+      "mergedToast": "设备已合并",
+      "ignoredToast": "MAC 已加入忽略列表",
+      "mergeTitle": "合并到已有设备",
+      "mergeDesc": "将「{{name}}」的 MAC 与发现 IP 合并到指定设备（绝不覆盖目标设备的名称、备注与手动 IP）。",
+      "mergeTarget": "目标设备",
+      "mergeTargetPlaceholder": "选择要合并到的已有设备",
+      "mergeConfirm": "确认合并",
+      "ignoreTitle": "忽略该 MAC",
+      "ignoreDesc": "将 MAC「{{mac}}」加入忽略列表并移除此待确认记录，后续发现不再自动创建。",
+      "ignoreNotePlaceholder": "例如：访客手机（可选）",
+      "ignoreConfirm": "确认忽略"
+    },
+    "ignored": {
+      "title": "已忽略的 MAC 列表",
+      "description": "此处列出的 MAC 不会在后续发现中自动创建待确认设备。",
+      "empty": "暂无被忽略的 MAC",
+      "remove": "取消忽略",
+      "removedToast": "已从忽略列表移除"
+    },
+    "detail": {
+      "open": "详情",
+      "noMac": "未绑定 MAC",
+      "aliasMacs": "附属 MAC（合并记录）",
+      "removeAliasMac": "移除附属 MAC {{mac}}",
+      "aliasMacRemovedToast": "已移除附属 MAC",
+      "vendorManualBadge": "手动厂商",
+      "restoreVendorAuto": "恢复自动识别",
+      "vendorAutoRestoredToast": "已恢复 OUI 自动识别",
+      "randomizedMacHint": "检测到本地管理随机 MAC：同一手机在不同网络下 MAC 不同，已跳过 OUI 厂商查询。",
+      "hostnameSuggestion": "发现的主机名建议",
+      "adoptHostname": "采用为名称",
+      "hostnameAdoptedToast": "已将主机名设为设备名称",
+      "manualIps": "手动维护 IP（永不过期）",
+      "discoveredIps": "自动发现 IP（按 TTL 维护）",
+      "ipConflictTitle": "手动 IP 冲突提示（以手动为准）",
+      "ipConflictRow": "IP {{ip}} 已手动分配给「{{device}}」，发现结果未写入此设备。",
+      "observations": "最近观测记录",
+      "noObservations": "暂无观测记录"
+    },
+    "ont": {
+      "cardTitle": "光猫只读状态",
+      "refreshNow": "立即刷新",
+      "authFailedPaused": "上次登录光猫失败，已自动暂停轮询以防触发锁定；请核对并重新保存凭据后恢复。",
+      "ponStatus": "PON 状态",
+      "rxPower": "接收光功率 (Rx)",
+      "txPower": "发送光功率 (Tx)",
+      "wanIpv4": "WAN IPv4",
+      "wanIpv6": "WAN IPv6",
+      "uptime": "在线时长",
+      "state": "状态",
+      "lastRead": "最近读取",
+      "configTitle": "光猫只读适配器配置",
+      "address": "管理地址（仅私网 IP）",
+      "username": "用户名",
+      "password": "密码",
+      "passwordSet": "已设置",
+      "passwordPlaceholder": "输入光猫网页密码（只进密钥库）",
+      "passwordKeepPlaceholder": "留空保持现有密码不变",
+      "pollInterval": "轮询间隔（秒，≥300）",
+      "rxThreshold": "低光功率告警阈值 (dBm)",
+      "enableAutoPoll": "启用定时只读轮询",
+      "detach": "解除关联",
+      "saveConfig": "保存配置",
+      "requiredFields": "请填写私网管理地址和用户名",
+      "minIntervalError": "轮询间隔不得小于 300 秒（5 分钟）",
+      "passwordRequired": "首次配置光猫适配器时必须输入密码",
+      "savedToast": "光猫适配器配置已保存",
+      "detachedToast": "已解除光猫适配器关联",
+      "refreshedToast": "光猫只读状态已刷新",
+      "cachedToast": "距上次读取不足 5 分钟，已返回缓存状态",
+      "failedToast": "光猫读取失败：{{category}}"
+    }
+  },
+  "topologyPage": {
+    "title": "网络逻辑拓扑",
+    "description": "根据光猫只读状态、网络诊断画像与设备清单推理展示「光猫 → 路由器 → 局域网 → 设备」逻辑拓扑。",
+    "backToDevices": "返回设备清单",
+    "graphTitle": "逻辑拓扑视图",
+    "graphHint": "点击任意节点查看详情；虚线表示待确认设备或推测上游，灰色表示超过 TTL 离线。",
+    "pendingBadge": "待确认",
+    "offlineBadge": "离线",
+    "summary": {
+      "natType": "NAT 类型",
+      "onlineOffline": "在线 / 离线设备",
+      "confirmedPending": "已确认 / 待确认",
+      "subnets": "网段分组"
+    },
+    "nat": {
+      "double_nat": "双重 NAT",
+      "cgnat": "运营商 CGNAT",
+      "public": "公网 IPv4",
+      "unknown": "未知"
+    },
+    "role": {
+      "unknown_upstream": "未知上游",
+      "ont": "光猫",
+      "router": "路由器",
+      "subnet": "局域网段",
+      "nas": "NAS 控制面",
+      "device": "局域网设备"
+    },
+    "legend": {
+      "online": "在线",
+      "offline": "离线",
+      "pending": "待确认 / 虚线"
+    }
+  },
+  "discoverySettings": {
+    "title": "设备发现设置",
+    "description": "配置被动邻居表、低频一次性 mDNS/SSDP 发现与地址 TTL；默认关闭，所有网络查询绑定物理网卡。",
+    "adminOnly": "仅管理员可查看和修改设备发现设置。",
+    "runNow": "立即执行一轮发现",
+    "passiveSafetyNote": "安全说明：发现流程仅做被动邻居表读取和低频一次性 mDNS（临时端口，不占用 5353）/ SSDP（只读私网同源设备描述），不做主动 ARP/ping/端口扫描，且主动查询合计每分钟最多 1 次。",
+    "switchesCardTitle": "总开关与发现来源",
+    "switchesCardDesc": "总开关默认关闭；开启后才按计划运行。",
+    "masterSwitch": "启用设备发现",
+    "masterSwitchDesc": "关闭时不发起任何后台轮询或主动组播查询。",
+    "sources": {
+      "neighbor": {
+        "label": "ARP / NDP 邻居表",
+        "desc": "被动读取物理网卡内核邻居表，按 MAC 归并 IPv4 与 IPv6 隐私地址"
+      },
+      "mdns": {
+        "label": "mDNS 一次性查询",
+        "desc": "使用临时端口向 224.0.0.251 与 ff02::fb 发起低频查询，不占用 5353"
+      },
+      "ssdp": {
+        "label": "SSDP 设备发现",
+        "desc": "发送 ssdp:all，仅对响应方自身私网地址读取设备描述 XML"
+      },
+      "traffic": {
+        "label": "mihomo 流量源 IP",
+        "desc": "仅刷新已知 IP 的最后活跃时间并提示未匹配源 IP，不自动建设备"
+      }
+    },
+    "paramsCardTitle": "间隔、TTL 与出口网卡",
+    "neighborInterval": "邻居表读取间隔（秒，≥15）",
+    "activeInterval": "主动查询间隔（秒，≥60）",
+    "activeIntervalHint": "mDNS 与 SSDP 合并限频，硬下限 60 秒（默认 300 秒）。",
+    "ipv4Ttl": "发现 IPv4 TTL（小时）",
+    "ipv6Ttl": "发现 IPv6 TTL（小时）",
+    "interface": "绑定物理网卡",
+    "interfaceAuto": "自动选择默认物理出口（当前：{{iface}}）",
+    "activeIntervalMinError": "主动查询间隔不得小于 60 秒（每分钟最多 1 次）",
+    "neighborIntervalMinError": "邻居表读取间隔不得小于 15 秒",
+    "savedToast": "设备发现设置已保存",
+    "runDoneToast": "发现完成：新增 {{created}} 台待确认设备，更新 {{updated}} 台",
+    "runRateLimitedToast": "被动发现已完成；主动 mDNS/SSDP 距上次不足 1 分钟已限频跳过",
+    "lastRunTitle": "最近一轮发现统计（已脱敏）",
+    "stats": {
+      "runs": "累计轮次：{{count}}",
+      "neighbor": "邻居表命中：{{count}}",
+      "mdns": "mDNS 命中：{{count}}",
+      "ssdp": "SSDP 命中：{{count}}",
+      "rejectedSsdp": "累计拒绝 SSDP LOCATION：{{count}}"
+    }
   },
   "certificates": {
     "title": "TLS 证书",

@@ -166,12 +166,13 @@ function formatCanonicalIPv6(groups: number[]): string {
   return `${left}::${right}`;
 }
 
-/** 根据受管设备清单构建 规范化IP -> DeviceDTO 映射表（同一 IP 冲突时保留首个设备并输出警告，S7）。 */
+/** 根据受管设备清单构建 规范化IP -> DeviceDTO 映射表（M5 §2：同时纳入手动 ips 与 discovered_ips，手动优先；同一 IP 冲突时保留首个设备并输出警告，S7）。 */
 export function buildDeviceIPMap(
   devices: readonly DeviceDTO[] | undefined,
 ): Map<string, DeviceDTO> {
   const map = new Map<string, DeviceDTO>();
   if (!devices) return map;
+  // 第一遍：手动维护 ips 具有最高优先级
   for (const dev of devices) {
     for (const ip of dev.ips || []) {
       const norm = normalizeIP(ip);
@@ -183,6 +184,14 @@ export function buildDeviceIPMap(
         );
         continue;
       }
+      map.set(norm, dev);
+    }
+  }
+  // 第二遍：自动发现 discovered_ips（不覆盖任何手动 ips）
+  for (const dev of devices) {
+    for (const dip of dev.discovered_ips || []) {
+      const norm = normalizeIP(dip.ip);
+      if (!norm || map.has(norm)) continue;
       map.set(norm, dev);
     }
   }
@@ -236,6 +245,8 @@ export function matchesDeviceSearch(
   if (!dev) return false;
   if (dev.name.toLowerCase().includes(q)) return true;
   if (dev.mac && dev.mac.toLowerCase().includes(q)) return true;
+  if (dev.hostname && dev.hostname.toLowerCase().includes(q)) return true;
+  if (dev.vendor && dev.vendor.toLowerCase().includes(q)) return true;
   if (dev.notes && dev.notes.toLowerCase().includes(q)) return true;
   return false;
 }
