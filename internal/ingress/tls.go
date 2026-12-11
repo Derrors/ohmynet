@@ -224,6 +224,34 @@ func (cs *CertStore) LoadedCount() int {
 	return cs.snap.Load().total
 }
 
+// FirstValidCertTarget 返回任一张已加载有效证书的一个 SNI 域名及其叶子证书 SHA-256 指纹（供 netdiag §4.2 TLS 入站核验使用）。
+func (cs *CertStore) FirstValidCertTarget() (sni string, certSHA256 string, ok bool) {
+	snap := cs.snap.Load()
+	if snap == nil {
+		return "", "", false
+	}
+	now := cs.now().UTC()
+	for host, entry := range snap.exact {
+		if entry != nil && entry.tlsCert != nil && entry.tlsCert.Leaf != nil && (entry.notAfter.IsZero() || entry.notAfter.After(now)) {
+			return host, certLeafSHA256(entry.tlsCert.Leaf), true
+		}
+	}
+	for suffix, entry := range snap.wildcards {
+		if entry != nil && entry.tlsCert != nil && entry.tlsCert.Leaf != nil && (entry.notAfter.IsZero() || entry.notAfter.After(now)) {
+			return "probe." + suffix, certLeafSHA256(entry.tlsCert.Leaf), true
+		}
+	}
+	return "", "", false
+}
+
+func certLeafSHA256(leaf *x509.Certificate) string {
+	if leaf == nil {
+		return ""
+	}
+	sum := sha256Sum(leaf.Raw)
+	return "sha256:" + sum
+}
+
 func (cs *CertStore) matchEntry(hostname string) *loadedCertEntry {
 	snap := cs.snap.Load()
 	if snap == nil {

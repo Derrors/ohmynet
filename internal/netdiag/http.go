@@ -23,6 +23,9 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.POST("/api/netdiag/run", s.handleRun).Bind(auth.RequireRole(auth.RoleAdmin))
 	se.Router.GET("/api/netdiag/settings", s.handleGetSettings).Bind(auth.RequireUser())
 	se.Router.PUT("/api/netdiag/settings", s.handlePutSettings).Bind(auth.RequireRole(auth.RoleAdmin))
+	se.Router.GET("/api/netdiag/inbound/local-targets", s.handleInboundLocalTargets).Bind(auth.RequireUser())
+	se.Router.POST("/api/netdiag/inbound/candidate-ports", s.handleCandidatePortCheck).Bind(auth.RequireRole(auth.RoleAdmin))
+	se.Router.POST("/api/netdiag/inbound/probe", s.handleInboundPortProbe).Bind(auth.RequireRole(auth.RoleAdmin))
 }
 
 func (s *Service) handleLatest(e *core.RequestEvent) error {
@@ -110,4 +113,65 @@ func (s *Service) handlePutSettings(e *core.RequestEvent) error {
 		"settings": saved,
 		"warnings": warns,
 	})
+}
+
+func (s *Service) handleInboundLocalTargets(e *core.RequestEvent) error {
+	targets, defaultV6 := s.LocalProbeTargets(e.Request.Context())
+	return e.JSON(http.StatusOK, map[string]any{
+		"default_ipv6":  defaultV6,
+		"default_ports": DefaultCandidatePorts,
+		"targets":       targets,
+	})
+}
+
+func (s *Service) handleCandidatePortCheck(e *core.RequestEvent) error {
+	var in CandidatePortCheckInput
+	if err := e.BindBody(&in); err != nil {
+		return e.BadRequestError("invalid request body", nil)
+	}
+	actor := ""
+	if e.Auth != nil {
+		actor = e.Auth.Id
+	}
+	rep, err := s.RunCandidatePortCheck(e.Request.Context(), actor, e.RealIP(), in)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrNoAgentAvailable):
+			return e.JSON(http.StatusConflict, map[string]any{
+				"code":    http.StatusConflict,
+				"message": "no VPS agent configured; pair an agent first",
+			})
+		case errors.Is(err, ErrInboundInvalid):
+			return e.BadRequestError(err.Error(), nil)
+		default:
+			return e.InternalServerError(err.Error(), nil)
+		}
+	}
+	return e.JSON(http.StatusOK, rep)
+}
+
+func (s *Service) handleInboundPortProbe(e *core.RequestEvent) error {
+	var in InboundPortProbeInput
+	if err := e.BindBody(&in); err != nil {
+		return e.BadRequestError("invalid request body", nil)
+	}
+	actor := ""
+	if e.Auth != nil {
+		actor = e.Auth.Id
+	}
+	res, err := s.RunInboundPortProbe(e.Request.Context(), actor, e.RealIP(), in)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrNoAgentAvailable):
+			return e.JSON(http.StatusConflict, map[string]any{
+				"code":    http.StatusConflict,
+				"message": "no VPS agent configured; pair an agent first",
+			})
+		case errors.Is(err, ErrInboundInvalid):
+			return e.BadRequestError(err.Error(), nil)
+		default:
+			return e.InternalServerError(err.Error(), nil)
+		}
+	}
+	return e.JSON(http.StatusOK, res)
 }

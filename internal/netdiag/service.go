@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net"
 	"net/netip"
 	"sync"
 	"time"
@@ -81,6 +82,13 @@ type Service struct {
 	schedCancel   context.CancelFunc
 	schedDone     chan struct{}
 	settingsReset chan struct{}
+
+	inboundMu        sync.RWMutex
+	agentProber      InboundAgentProber
+	ingressInspector InboundIngressInspector
+	frpsInspector    InboundFRPSProxyInspector
+	listenTCPFn      func(network, addr string) (net.Listener, error)
+	candidateTimeout time.Duration
 }
 
 // ServiceConfig 配置 netdiag Service。
@@ -369,6 +377,7 @@ func (s *Service) executeAndStore(ctx context.Context, trigger, actor, ip string
 	}
 
 	profile := s.engine.RunProbe(ctx, cfg, warns, prevProfile, trigger)
+	profile.Inbound = s.buildInboundReport(ctx, profile, prevProfile)
 
 	payload, err := json.Marshal(profile)
 	if err != nil {

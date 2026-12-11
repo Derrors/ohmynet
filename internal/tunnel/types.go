@@ -170,6 +170,9 @@ type ServerDTO struct {
 	Enabled               bool                    `json:"enabled"`
 	AutoStart             bool                    `json:"auto_start"`
 	OwnedBy               string                  `json:"owned_by"`
+	AgentID               string                  `json:"agent_id,omitempty"`
+	AgentName             string                  `json:"agent_name,omitempty"`
+	AgentFRPSCAChangedAt  string                  `json:"agent_frps_ca_changed_at,omitempty"`
 	Status                string                  `json:"status"`
 	LastError             string                  `json:"last_error"`
 	ResolvedIPs           []string                `json:"resolved_ips"`
@@ -186,6 +189,7 @@ type ServerDTO struct {
 // ServerInput 描述创建/更新 frp_servers 的输入参数。
 type ServerInput struct {
 	Name                  string                  `json:"name"`
+	AgentID               string                  `json:"agent_id,omitempty"`
 	ServerAddr            string                  `json:"server_addr"`
 	ServerPort            int                     `json:"server_port"`
 	User                  string                  `json:"user"`
@@ -202,6 +206,28 @@ type ServerInput struct {
 	Description           string                  `json:"description"`
 	Enabled               *bool                   `json:"enabled"`
 	AutoStart             *bool                   `json:"auto_start"`
+}
+
+// AgentLinkedServerSpec 描述从 VPS agent 派生的只读 frp_server 连接字段（M3c §5.1、Q1 #3）。
+type AgentLinkedServerSpec struct {
+	AgentID         string
+	AgentName       string
+	ServerAddr      string
+	ServerPort      int
+	AuthSecretID    string
+	FRPSCACertPEM   string
+	FRPSServerName  string
+	FRPSCAChangedAt string
+}
+
+// AgentTCPProxyTarget 描述关联了 VPS agent 的 frp_server 上已启用的 TCP 代理端口，供 netdiag 执行 frps_port 探测（§4.2）。
+type AgentTCPProxyTarget struct {
+	AgentID    string `json:"agent_id"`
+	ServerID   string `json:"server_id"`
+	ServerName string `json:"server_name"`
+	ProxyID    string `json:"proxy_id"`
+	ProxyName  string `json:"proxy_name"`
+	RemotePort int    `json:"remote_port"`
 }
 
 // ProxyDTO 描述对外返回的 frp_proxies 视图（所有凭据仅为密钥库 ID）。

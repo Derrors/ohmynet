@@ -58,6 +58,7 @@ type Profile struct {
 	NAT             NATReport        `json:"nat"`
 	IPv6            IPv6Report       `json:"ipv6"`
 	DNS             DNSReport        `json:"dns"`
+	Inbound         *InboundReport   `json:"inbound,omitempty"`
 	ExposurePaths   []ExposurePath   `json:"exposure_paths"`
 	Recommendations []Recommendation `json:"recommendations"`
 	Warnings        []string         `json:"warnings,omitempty"`

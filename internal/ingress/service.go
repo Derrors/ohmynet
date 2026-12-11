@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -730,6 +731,51 @@ func (s *Service) isAdminUIAddr(ip netip.Addr, port int) bool {
 	return false
 }
 
+func sha256Sum(raw []byte) string {
+	s := sha256.Sum256(raw)
+	return hex.EncodeToString(s[:])
+}
+
+// DirectTLSProbeInfo 描述当前监听中的 direct 入口端口及其期望证书指纹，供 netdiag §4.2 入站可达性校验使用。
+type DirectTLSProbeInfo struct {
+	ListenAddr string
+	Port       int
+	SNI        string
+	CertSHA256 string
+}
+
+// ActiveDirectTLSInfo 返回所有运行中的 direct 监听器端口与当前加载证书的只读摘要（不暴露私钥）。
+func (s *Service) ActiveDirectTLSInfo() []DirectTLSProbeInfo {
+	sni, fp, ok := s.certStore.FirstValidCertTarget()
+	if !ok {
+		return nil
+	}
+	s.listenerMu.Lock()
+	defer s.listenerMu.Unlock()
+	var out []DirectTLSProbeInfo
+	for _, al := range s.listeners {
+		if al == nil || al.listenerType != ListenerDirect || al.rawListener == nil {
+			continue
+		}
+		bound := al.boundAddr
+		if bound == "" {
+			bound = al.rawListener.Addr().String()
+		}
+		_, port, err := parseAddrPort(bound)
+		if err != nil || port <= 0 {
+			continue
+		}
+		out = append(out, DirectTLSProbeInfo{
+			ListenAddr: al.configAddr,
+			Port:       port,
+			SNI:        sni,
+			CertSHA256: fp,
+		})
+	}
+	return out
+}
+
+// isConnToAdminUI checks whether an established connection targets admin UI.
 func (s *Service) isConnToAdminUI(conn net.Conn) bool {
 	if conn == nil || conn.RemoteAddr() == nil {
 		return false

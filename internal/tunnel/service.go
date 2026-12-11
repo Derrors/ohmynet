@@ -50,6 +50,11 @@ type ManagedSyncer interface {
 	ListOwnersByPrefix(ctx context.Context, prefix string) ([]string, error)
 }
 
+// AgentProvider 定义 tunnel 模块按 agent ID 读取派生 frps 连接配置的最小只读接口（design §9，禁止直接查询 agents 表）。
+type AgentProvider interface {
+	ResolveLinkedServerConfig(ctx context.Context, agentID string) (*AgentLinkedServerSpec, error)
+}
+
 // ServiceConfig 配置 tunnel 业务服务。
 type ServiceConfig struct {
 	App                         core.App
@@ -57,6 +62,7 @@ type ServiceConfig struct {
 	NetMgr                      *netx.Manager
 	Secrets                     SecretStore
 	MihomoManaged               ManagedSyncer
+	AgentProvider               AgentProvider
 	Audit                       audit.Recorder
 	Logger                      *slog.Logger
 	ResolveTimeout              time.Duration
@@ -84,6 +90,8 @@ type Service struct {
 	netMgr          *netx.Manager
 	secrets         SecretStore
 	mihomoManaged   ManagedSyncer
+	agentProviderMu sync.RWMutex
+	agentProvider   AgentProvider
 	audit           audit.Recorder
 	logger          *slog.Logger
 	engine          *frpengine.Engine
@@ -180,6 +188,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		netMgr:          cfg.NetMgr,
 		secrets:         cfg.Secrets,
 		mihomoManaged:   cfg.MihomoManaged,
+		agentProvider:   cfg.AgentProvider,
 		audit:           cfg.Audit,
 		logger:          logger,
 		resolveTimeout:  resolveTimeout,
@@ -207,6 +216,171 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 	svc.engine = eng
 	return svc, nil
+}
+
+// SetAgentProvider 在服务装配完成后注入 agent 模块的只读配置提供方（design §9）。
+func (s *Service) SetAgentProvider(p AgentProvider) {
+	s.agentProviderMu.Lock()
+	s.agentProvider = p
+	s.agentProviderMu.Unlock()
+}
+
+func (s *Service) getAgentProvider() AgentProvider {
+	s.agentProviderMu.RLock()
+	defer s.agentProviderMu.RUnlock()
+	return s.agentProvider
+}
+
+// applyAgentDerivedInput 在 frp_server 关联 VPS agent 时，从 agent 模块派生只读连接字段（M3c §5.1、Q1 #3）。
+func (s *Service) applyAgentDerivedInput(ctx context.Context, in ServerInput) (ServerInput, error) {
+	agentID := strings.TrimSpace(in.AgentID)
+	if agentID == "" {
+		in.AgentID = ""
+		return in, nil
+	}
+	prov := s.getAgentProvider()
+	if prov == nil {
+		return in, fmt.Errorf("%w: agent module is unavailable", ErrInvalidInput)
+	}
+	spec, err := prov.ResolveLinkedServerConfig(ctx, agentID)
+	if err != nil {
+		return in, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	in.AgentID = spec.AgentID
+	in.ServerAddr = spec.ServerAddr
+	in.ServerPort = spec.ServerPort
+	in.AuthMethod = "token"
+	in.AuthSecret = spec.AuthSecretID
+	in.TLSTrustedCA = spec.FRPSCACertPEM
+	in.TLSInsecureSkipVerify = false
+	tlsOn := true
+	in.Transport.TLS.Enable = &tlsOn
+	in.Transport.TLS.ServerName = spec.FRPSServerName
+	return in, nil
+}
+
+// CheckAgentReferences 列出所有关联了指定 agentID 的 frp_servers，供 agent 删除前强制检查（Q4 #1：返回 409）。
+func (s *Service) CheckAgentReferences(_ context.Context, agentID string) ([]string, error) {
+	cleanID := strings.TrimSpace(agentID)
+	if cleanID == "" {
+		return nil, nil
+	}
+	recs, err := s.app.FindAllRecords(migrations.CollectionFRPServers, dbx.HashExp{"agent": cleanID})
+	if err != nil {
+		return nil, err
+	}
+	refs := make([]string, 0, len(recs))
+	for _, r := range recs {
+		refs = append(refs, fmt.Sprintf("frp_server:%s (%s)", r.GetString("name"), r.Id))
+	}
+	return refs, nil
+}
+
+// ListAgentTCPProxyTargets 列出所有关联 VPS agent 的启用 frp_server 上已启用的 TCP 代理端口，供 netdiag 执行 frps_port 探测（§4.2）。
+func (s *Service) ListAgentTCPProxyTargets(_ context.Context) ([]AgentTCPProxyTarget, error) {
+	srvs, err := s.app.FindAllRecords(migrations.CollectionFRPServers)
+	if err != nil {
+		return nil, err
+	}
+	var out []AgentTCPProxyTarget
+	for _, srv := range srvs {
+		agentID := strings.TrimSpace(srv.GetString("agent"))
+		if agentID == "" || !srv.GetBool("enabled") {
+			continue
+		}
+		proxies, pErr := s.listProxyRecords(srv.Id)
+		if pErr != nil {
+			continue
+		}
+		for _, p := range proxies {
+			if !p.GetBool("enabled") || strings.ToLower(strings.TrimSpace(p.GetString("proxy_type"))) != "tcp" {
+				continue
+			}
+			rport := p.GetInt("remote_port")
+			if rport < 1 || rport > 65535 {
+				continue
+			}
+			out = append(out, AgentTCPProxyTarget{
+				AgentID:    agentID,
+				ServerID:   srv.Id,
+				ServerName: srv.GetString("name"),
+				ProxyID:    p.Id,
+				ProxyName:  p.GetString("name"),
+				RemotePort: rport,
+			})
+		}
+	}
+	return out, nil
+}
+
+// OnAgentFRPSConfigApplied 在 agent 的 frps 配置 Apply/Revert 成功或 frps CA 变化后，
+// 自动同步所有关联 frp_servers 的派生字段并热重载运行中的 frpc（§5.2、Q1 #4）。
+func (s *Service) OnAgentFRPSConfigApplied(ctx context.Context, agentID string) {
+	cleanID := strings.TrimSpace(agentID)
+	if cleanID == "" {
+		return
+	}
+	prov := s.getAgentProvider()
+	if prov == nil {
+		return
+	}
+	spec, err := prov.ResolveLinkedServerConfig(ctx, cleanID)
+	if err != nil {
+		s.logger.Warn("resolve linked agent frps config failed during hot-sync", "agent_id", cleanID, "error", err)
+		return
+	}
+	srvs, err := s.app.FindAllRecords(migrations.CollectionFRPServers, dbx.HashExp{"agent": cleanID})
+	if err != nil {
+		return
+	}
+	for _, srv := range srvs {
+		unlock := s.lockServer(srv.Id)
+		fresh, fErr := s.findServerRecord(srv.Id)
+		if fErr != nil {
+			unlock()
+			continue
+		}
+		prevAddr := strings.TrimSpace(fresh.GetString("server_addr"))
+		prevIPs := decodeStringSlice(fresh, "resolved_ips")
+		tr := decodeTransportSpec(fresh)
+		tlsOn := true
+		tr.TLS.Enable = &tlsOn
+		tr.TLS.ServerName = spec.FRPSServerName
+
+		addrChanged := !strings.EqualFold(prevAddr, spec.ServerAddr)
+		cols := map[string]any{
+			"server_addr":              spec.ServerAddr,
+			"server_port":              spec.ServerPort,
+			"auth_method":              "token",
+			"auth_secret":              spec.AuthSecretID,
+			"tls_trusted_ca":           spec.FRPSCACertPEM,
+			"tls_insecure_skip_verify": false,
+			"transport":                mustJSON(tr),
+		}
+		if addrChanged {
+			cols["resolved_ips"] = "[]"
+			cols["resolved_at"] = ""
+		}
+		if uErr := updateServerColsTx(s.app, fresh.Id, cols); uErr != nil {
+			s.logger.Warn("sync linked frp_server from agent failed", "server_id", fresh.Id, "agent_id", cleanID, "error", uErr)
+			unlock()
+			continue
+		}
+		enabled := fresh.GetBool("enabled")
+		unlock()
+
+		if enabled && addrChanged {
+			_ = s.refreshSingleServerByID(ctx, fresh.Id, prevIPs)
+		}
+		if enabled && s.engine.IsRunning(fresh.Id) {
+			// RequestReload 重新加载配置并通过 CommonConfigHash 自动重启至新端口/token/CA。
+			s.engine.RequestReload(fresh.Id)
+		} else if enabled && fresh.GetBool("auto_start") && fresh.GetString("status") == string(frpengine.ServerStateError) {
+			go func(id string) {
+				_ = s.engine.Start(id)
+			}(fresh.Id)
+		}
+	}
 }
 
 // Engine 返回底层 PocketBase 无关的 frpengine 实例（仅供测试与只读观测）。
@@ -1194,10 +1368,16 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 		autoStart = *in.AutoStart
 	}
 
+	in, err := s.applyAgentDerivedInput(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+
 	norm, err := s.validateServerInput(ctx, in, enabled)
 	if err != nil {
 		return nil, err
 	}
+	norm.AgentID = in.AgentID
 
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
 	if err != nil {
@@ -1289,11 +1469,18 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 		autoStart = *in.AutoStart
 	}
 
+	in, err = s.applyAgentDerivedInput(ctx, in)
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+
 	norm, err := s.validateServerInput(ctx, in, enabled)
 	if err != nil {
 		unlock()
 		return nil, err
 	}
+	norm.AgentID = in.AgentID
 	if err := s.ensureUniqueServerName(norm.Name, rec.Id); err != nil {
 		unlock()
 		return nil, err
@@ -2917,6 +3104,7 @@ func ensureUniqueVisitorNameTx(txApp core.App, serverID, name, excludeID string)
 
 func applyServerFields(rec *core.Record, in ServerInput, enabled, autoStart bool) {
 	rec.Set("name", in.Name)
+	rec.Set("agent", strings.TrimSpace(in.AgentID))
 	rec.Set("server_addr", in.ServerAddr)
 	rec.Set("server_port", in.ServerPort)
 	rec.Set("user", in.User)
@@ -2939,6 +3127,7 @@ func applyServerFields(rec *core.Record, in ServerInput, enabled, autoStart bool
 func serverConfigCols(in ServerInput, enabled, autoStart, addrChanged bool) map[string]any {
 	cols := map[string]any{
 		"name":                     in.Name,
+		"agent":                    strings.TrimSpace(in.AgentID),
 		"server_addr":              in.ServerAddr,
 		"server_port":              in.ServerPort,
 		"user":                     in.User,
@@ -3200,6 +3389,17 @@ func (s *Service) recordToServerDTO(r *core.Record) ServerDTO {
 	rawCert := r.GetString("tls_client_cert")
 	rawCA := r.GetString("tls_trusted_ca")
 	insecureSkip := r.GetBool("tls_insecure_skip_verify")
+	agentID := strings.TrimSpace(r.GetString("agent"))
+	agentName := ""
+	agentCAChangedAt := ""
+	if agentID != "" {
+		if prov := s.getAgentProvider(); prov != nil {
+			if spec, err := prov.ResolveLinkedServerConfig(context.Background(), agentID); err == nil && spec != nil {
+				agentName = spec.AgentName
+				agentCAChangedAt = spec.FRPSCAChangedAt
+			}
+		}
+	}
 
 	return ServerDTO{
 		ID:                    r.Id,
@@ -3222,6 +3422,9 @@ func (s *Service) recordToServerDTO(r *core.Record) ServerDTO {
 		Enabled:               r.GetBool("enabled"),
 		AutoStart:             r.GetBool("auto_start"),
 		OwnedBy:               r.GetString("owned_by"),
+		AgentID:               agentID,
+		AgentName:             agentName,
+		AgentFRPSCAChangedAt:  agentCAChangedAt,
 		Status:                status,
 		LastError:             r.GetString("last_error"),
 		ResolvedIPs:           decodeStringSlice(r, "resolved_ips"),

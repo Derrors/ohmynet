@@ -414,6 +414,15 @@ func (s *StateStore) ConfirmToken(rawPendingToken string) (string, error) {
 			}
 		}
 		if idx < 0 {
+			// 幂等确认：若 confirm 已在 agent 侧提交但响应丢包，ohmynet 重试 confirm 时若无新的 pending 且当前活跃 token 正是本次轮换后的 token，则视为确认成功。
+			for i := range s.state.Clients {
+				c := s.state.Clients[i]
+				if c.PendingTokenHash == "" && !c.RotatedAt.IsZero() && c.TokenHash != "" &&
+					subtle.ConstantTimeCompare([]byte(c.TokenHash), []byte(wantHash)) == 1 {
+					confirmedClientID = c.ID
+					return nil
+				}
+			}
 			return ErrInvalidPendingToken
 		}
 		if s.state.Clients[idx].PendingExpiresAt.IsZero() || now.After(s.state.Clients[idx].PendingExpiresAt) {

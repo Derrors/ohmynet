@@ -198,6 +198,14 @@ func createAgentFRPSConfigsCollection(app core.App) error {
 			Name: "auth_token",
 			Max:  64,
 		},
+		&core.JSONField{
+			Name:    "applied_config",
+			MaxSize: 64 * 1024,
+		},
+		&core.TextField{
+			Name: "applied_auth_token",
+			Max:  64,
+		},
 		&core.TextField{
 			Name: "applied_version",
 			Max:  64,

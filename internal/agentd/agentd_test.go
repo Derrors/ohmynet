@@ -813,3 +813,43 @@ func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
 		t.Fatalf("frps token sentinel leaked into agent logs!")
 	}
 }
+
+// TestConfirmTokenIdempotentAfterCommit 验证 Q4 #3 边界场景：
+// confirm 在 agent 侧已提交生效但 HTTP 响应丢包时，ohmynet 重试 confirm 仍返回 200 OK，
+// 同时未轮换过的初始 token 或已被淘汰的旧 token 绝不被 confirm 接受。
+func TestConfirmTokenIdempotentAfterCommit(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	store, initCode, err := agentd.OpenStateStore(t.TempDir(), func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientID, tok1, err := store.Pair(initCode, "ohmynet-idem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 从未轮换过的初始 token 调用 confirm 必须被拒绝
+	if _, err := store.ConfirmToken(tok1); !errors.Is(err, agentd.ErrInvalidPendingToken) {
+		t.Fatalf("expected unrotated initial token confirm to fail, got %v", err)
+	}
+
+	tok2, _, err := store.RotateToken(clientID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 存在 pending 时，用旧 token 调 confirm 必须失败
+	if _, err := store.ConfirmToken(tok1); !errors.Is(err, agentd.ErrInvalidPendingToken) {
+		t.Fatalf("expected old token confirm to fail while pending exists, got %v", err)
+	}
+	// 第一次 confirm 成功
+	if gotID, err := store.ConfirmToken(tok2); err != nil || gotID != clientID {
+		t.Fatalf("first confirm failed: id=%q err=%v", gotID, err)
+	}
+	// 模拟响应丢包后的重试：用 tok2 再次 confirm 应幂等成功
+	if gotID, err := store.ConfirmToken(tok2); err != nil || gotID != clientID {
+		t.Fatalf("idempotent retry confirm failed: id=%q err=%v", gotID, err)
+	}
+	// 旧 token 依然被拒绝
+	if _, err := store.ConfirmToken(tok1); !errors.Is(err, agentd.ErrInvalidPendingToken) {
+		t.Fatalf("expected superseded old token confirm to fail, got %v", err)
+	}
+}
