@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  Cloud,
   Download,
   FileUp,
   Globe,
@@ -24,6 +25,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api, APIError } from "@/lib/api";
+import { agentApi } from "@/lib/agent-api";
 import { useAuth } from "@/lib/auth";
 import {
   tunnelApi,
@@ -91,6 +93,17 @@ export function FRPPage() {
     queryFn: () => api.listSecrets(),
     enabled: isAdmin,
   });
+
+  const agentsQuery = useQuery({
+    queryKey: ["agents"],
+    queryFn: () => agentApi.list(),
+    enabled: isAdmin,
+  });
+
+  const agents = React.useMemo(
+    () => agentsQuery.data?.items ?? [],
+    [agentsQuery.data?.items],
+  );
 
   const frpSecrets = React.useMemo(
     () =>
@@ -493,6 +506,24 @@ export function FRPPage() {
                           <Badge variant="destructive" className="gap-1 text-[10px]">
                             <AlertTriangle className="w-2.5 h-2.5" />
                             {t("tunnel.tlsUnverifiedBadge")}
+                          </Badge>
+                        )}
+                        {srv.agent_id && (
+                          <Badge
+                            variant="outline"
+                            className="gap-1 text-[10px] bg-primary/10 text-primary border-primary/30"
+                          >
+                            <Cloud className="w-2.5 h-2.5" />
+                            {srv.agent_name || srv.agent_id}
+                          </Badge>
+                        )}
+                        {srv.agent_frps_ca_changed_at && (
+                          <Badge
+                            variant="outline"
+                            className="gap-1 text-[10px] bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40"
+                          >
+                            <AlertTriangle className="w-2.5 h-2.5" />
+                            {t("tunnel.agentCAChangedBadge")}
                           </Badge>
                         )}
                         {srv.owned_by && (
@@ -1046,6 +1077,7 @@ export function FRPPage() {
         onOpenChange={setServerDialogOpen}
         editing={editingServer}
         frpSecrets={frpSecrets}
+        agents={agents}
         onSaved={invalidateAll}
       />
 

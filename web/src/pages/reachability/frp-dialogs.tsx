@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { APIError, type SecretMetadata } from "@/lib/api";
+import type { AgentDTO } from "@/lib/agent-api";
 import {
   tunnelApi,
   type FRPImportConflictMode,
@@ -48,6 +49,15 @@ import {
 import { Switch } from "@/components/ui/switch";
 
 const SECRET_NONE = "__none__";
+const AGENT_NONE = "__none__";
+
+function extractHostFromAgentURL(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname;
+  } catch {
+    return "";
+  }
+}
 
 const SERVER_PROTOCOLS: Array<{ value: string; disabled?: boolean }> = [
   { value: "tcp" },
@@ -103,6 +113,7 @@ export interface ServerFormDialogProps {
   onOpenChange: (open: boolean) => void;
   editing: FRPServerDTO | null;
   frpSecrets: SecretMetadata[];
+  agents?: AgentDTO[];
   onSaved: () => void;
 }
 
@@ -111,10 +122,12 @@ export function ServerFormDialog({
   onOpenChange,
   editing,
   frpSecrets,
+  agents = [],
   onSaved,
 }: ServerFormDialogProps) {
   const { t } = useTranslation();
   const [name, setName] = React.useState("");
+  const [agentId, setAgentId] = React.useState(AGENT_NONE);
   const [serverAddr, setServerAddr] = React.useState("");
   const [serverPort, setServerPort] = React.useState("7000");
   const [user, setUser] = React.useState("");
@@ -132,10 +145,17 @@ export function ServerFormDialog({
   const [autoStart, setAutoStart] = React.useState(false);
   const [formError, setFormError] = React.useState("");
 
+  const isAgentLinked = agentId !== AGENT_NONE;
+  const linkedAgent = React.useMemo(
+    () => agents.find((a) => a.id === agentId) ?? null,
+    [agents, agentId],
+  );
+
   React.useEffect(() => {
     if (!open) return;
     if (editing) {
       setName(editing.name);
+      setAgentId(editing.agent_id || AGENT_NONE);
       setServerAddr(editing.server_addr);
       setServerPort(String(editing.server_port || 7000));
       setUser(editing.user || "");
@@ -153,6 +173,7 @@ export function ServerFormDialog({
       setAutoStart(editing.auto_start);
     } else {
       setName("");
+      setAgentId(AGENT_NONE);
       setServerAddr("");
       setServerPort("7000");
       setUser("");
@@ -171,6 +192,23 @@ export function ServerFormDialog({
     }
     setFormError("");
   }, [open, editing]);
+
+  const handleAgentChange = (val: string) => {
+    setAgentId(val);
+    if (val === AGENT_NONE) return;
+    const found = agents.find((a) => a.id === val);
+    if (!found) return;
+    const host = extractHostFromAgentURL(found.url);
+    if (host) setServerAddr(host);
+    const appliedPort = found.desired_frps_config?.applied_config?.bind_port;
+    if (appliedPort) setServerPort(String(appliedPort));
+    setAuthMethod("token");
+    const appliedSec = found.desired_frps_config?.applied_auth_token_secret_id;
+    if (appliedSec) setAuthSecret(appliedSec);
+    setTlsEnable(true);
+    setTlsServerName("ohmynet-frps.internal");
+    setTlsInsecureSkipVerify(false);
+  };
 
   const saveMutation = useMutation({
     mutationFn: (body: FRPServerInput) =>
@@ -198,28 +236,38 @@ export function ServerFormDialog({
     e.preventDefault();
     setFormError("");
     const port = Number(serverPort);
-    if (!name.trim() || !serverAddr.trim() || !Number.isInteger(port) || port < 1 || port > 65535) {
+    if (
+      !name.trim() ||
+      (!isAgentLinked &&
+        (!serverAddr.trim() ||
+          !Number.isInteger(port) ||
+          port < 1 ||
+          port > 65535))
+    ) {
       setFormError(t("tunnel.serverInvalidFields"));
       return;
     }
     saveMutation.mutate({
       name: name.trim(),
+      agent_id: isAgentLinked ? agentId : "",
       server_addr: serverAddr.trim(),
-      server_port: port,
+      server_port: Number.isInteger(port) && port >= 1 ? port : 7000,
       user: user.trim(),
-      auth_method: authMethod,
+      auth_method: isAgentLinked ? "token" : authMethod,
       auth_secret: authSecret === SECRET_NONE ? "" : authSecret,
       transport: {
         protocol,
         tls: {
-          enable: tlsEnable,
-          server_name: tlsServerName.trim() || undefined,
+          enable: isAgentLinked ? true : tlsEnable,
+          server_name: isAgentLinked
+            ? "ohmynet-frps.internal"
+            : tlsServerName.trim() || undefined,
         },
       },
       tls_client_key: tlsClientKey === SECRET_NONE ? "" : tlsClientKey,
       tls_client_cert: tlsClientCert.trim(),
       tls_trusted_ca: tlsTrustedCA.trim(),
-      tls_insecure_skip_verify: tlsInsecureSkipVerify,
+      tls_insecure_skip_verify: isAgentLinked ? false : tlsInsecureSkipVerify,
       description: description.trim(),
       enabled,
       auto_start: autoStart,
@@ -236,6 +284,49 @@ export function ServerFormDialog({
             </DialogTitle>
             <DialogDescription>{t("tunnel.serverDialogDesc")}</DialogDescription>
           </DialogHeader>
+
+          {agents.length > 0 && (
+            <div className="space-y-2 rounded-lg border border-border/60 bg-muted/30 p-3">
+              <div className="space-y-1.5">
+                <Label>{t("tunnel.linkAgent")}</Label>
+                <Select value={agentId} onValueChange={handleAgentChange}>
+                  <SelectTrigger aria-label={t("tunnel.linkAgent")}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={AGENT_NONE}>
+                      {t("tunnel.linkAgentNone")}
+                    </SelectItem>
+                    {agents.map((a) => {
+                      const ready = Boolean(
+                        a.desired_frps_config?.applied_config &&
+                          a.desired_frps_config?.applied_auth_token_secret_id,
+                      );
+                      return (
+                        <SelectItem
+                          key={a.id}
+                          value={a.id}
+                          disabled={!ready && editing?.agent_id !== a.id}
+                        >
+                          {a.name}
+                          {!ready
+                            ? ` (${t("tunnel.agentNotAppliedShort")})`
+                            : ""}
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectContent>
+                </Select>
+              </div>
+              {isAgentLinked && (
+                <p className="text-[11px] text-muted-foreground">
+                  {t("tunnel.agentDerivedFieldsHint", {
+                    name: linkedAgent?.name || editing?.agent_name || agentId,
+                  })}
+                </p>
+              )}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1.5">
@@ -265,7 +356,8 @@ export function ServerFormDialog({
                 onChange={(e) => setServerAddr(e.target.value)}
                 placeholder="frps.example.com"
                 className="font-mono text-sm"
-                required
+                disabled={isAgentLinked}
+                required={!isAgentLinked}
               />
             </div>
             <div className="space-y-1.5">
@@ -278,7 +370,8 @@ export function ServerFormDialog({
                 value={serverPort}
                 onChange={(e) => setServerPort(e.target.value)}
                 className="font-mono text-sm"
-                required
+                disabled={isAgentLinked}
+                required={!isAgentLinked}
               />
             </div>
 
@@ -308,7 +401,11 @@ export function ServerFormDialog({
 
             <div className="space-y-1.5">
               <Label>{t("tunnel.authMethod")}</Label>
-              <Select value={authMethod} onValueChange={setAuthMethod}>
+              <Select
+                value={authMethod}
+                onValueChange={setAuthMethod}
+                disabled={isAgentLinked}
+              >
                 <SelectTrigger aria-label={t("tunnel.authMethod")}>
                   <SelectValue />
                 </SelectTrigger>
@@ -334,7 +431,11 @@ export function ServerFormDialog({
           {authMethod !== "none" && (
             <div className="space-y-1.5">
               <Label>{t("tunnel.authSecret")}</Label>
-              <Select value={authSecret} onValueChange={setAuthSecret}>
+              <Select
+                value={authSecret}
+                onValueChange={setAuthSecret}
+                disabled={isAgentLinked}
+              >
                 <SelectTrigger>
                   <SelectValue />
                 </SelectTrigger>
@@ -360,22 +461,24 @@ export function ServerFormDialog({
               </Label>
               <Switch
                 id="frp-tls-enable"
-                checked={tlsEnable}
+                checked={isAgentLinked ? true : tlsEnable}
                 onCheckedChange={setTlsEnable}
+                disabled={isAgentLinked}
               />
             </div>
 
-            {(tlsEnable || protocol === "wss") && (
+            {(isAgentLinked || tlsEnable || protocol === "wss") && (
               <div className="space-y-3">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-1.5">
                     <Label htmlFor="frp-tls-sni">{t("tunnel.tlsServerName")}</Label>
                     <Input
                       id="frp-tls-sni"
-                      value={tlsServerName}
+                      value={isAgentLinked ? "ohmynet-frps.internal" : tlsServerName}
                       onChange={(e) => setTlsServerName(e.target.value)}
                       placeholder={t("tunnel.tlsServerNamePlaceholder")}
                       className="font-mono text-xs"
+                      disabled={isAgentLinked}
                     />
                   </div>
                   <div className="space-y-1.5">
@@ -400,9 +503,14 @@ export function ServerFormDialog({
                   <textarea
                     id="frp-tls-ca"
                     className={textareaClass}
-                    value={tlsTrustedCA}
+                    value={
+                      isAgentLinked && !tlsTrustedCA
+                        ? t("tunnel.agentCADerivedPlaceholder")
+                        : tlsTrustedCA
+                    }
                     onChange={(e) => setTlsTrustedCA(e.target.value)}
                     placeholder="-----BEGIN CERTIFICATE-----"
+                    disabled={isAgentLinked}
                   />
                 </div>
                 <div className="flex items-center justify-between rounded-lg border border-border/60 bg-background/60 px-3 py-2">
@@ -416,8 +524,9 @@ export function ServerFormDialog({
                   </div>
                   <Switch
                     id="frp-tls-insecure"
-                    checked={tlsInsecureSkipVerify}
+                    checked={isAgentLinked ? false : tlsInsecureSkipVerify}
                     onCheckedChange={setTlsInsecureSkipVerify}
+                    disabled={isAgentLinked}
                   />
                 </div>
                 {tlsInsecureSkipVerify && !tlsTrustedCA.trim() && (

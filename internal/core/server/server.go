@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/acme"
+	"github.com/Derrors/ohmynet/internal/agent"
+	"github.com/Derrors/ohmynet/internal/agentproto"
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
@@ -77,6 +79,7 @@ type Services struct {
 	ACME          *acme.Service
 	Ingress       *ingress.Service
 	Tunnel        *tunnel.Service
+	Agent         *agent.Service
 	Traffic       *traffic.Service
 }
 
@@ -87,6 +90,9 @@ func (s *Services) Stop() {
 	}
 	if s.Tunnel != nil {
 		s.Tunnel.Stop()
+	}
+	if s.Agent != nil {
+		s.Agent.Stop()
 	}
 	if s.Ingress != nil {
 		s.Ingress.Stop()
@@ -319,6 +325,9 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				}
 				if svcs.Tunnel != nil {
 					svcs.Tunnel.Start(schedCtx)
+				}
+				if svcs.Agent != nil {
+					svcs.Agent.Start(schedCtx)
 				}
 				rt.Logger.Info("ohmynet server listening",
 					"http", httpAddr,
@@ -556,6 +565,35 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return nil, fmt.Errorf("init tunnel service: %w", err)
 	}
 
+	agentSvc, err := agent.NewService(agent.ServiceConfig{
+		App:           app,
+		NetMgr:        netMgr,
+		Secrets:       secretSvc,
+		Snapshots:     snapshotSvc,
+		Executor:      reconciler,
+		MihomoManaged: mihomoManagedSvc,
+		Audit:         auditSvc,
+		Logger:        logger,
+	})
+	if err != nil {
+		tunnelSvc.Stop()
+		mihomoSvc.Stop()
+		return nil, fmt.Errorf("init agent service: %w", err)
+	}
+	if err := reconciler.Register(agentSvc); err != nil {
+		tunnelSvc.Stop()
+		mihomoSvc.Stop()
+		return nil, fmt.Errorf("register agent_frps reconciler module: %w", err)
+	}
+	tunnelSvc.SetAgentProvider(&tunnelAgentAdapter{svc: agentSvc})
+	agentSvc.SetFRPServerRefChecker(tunnelSvc.CheckAgentReferences)
+	agentSvc.SetOnFRPSConfigApplied(tunnelSvc.OnAgentFRPSConfigApplied)
+	netdiagSvc.SetInboundDeps(
+		&netdiagAgentAdapter{svc: agentSvc},
+		&netdiagIngressAdapter{svc: ingressSvc},
+		&netdiagTunnelAdapter{svc: tunnelSvc},
+	)
+
 	trafficSvc, err := traffic.NewService(traffic.ServiceConfig{
 		App:         app,
 		DataRootDir: dataRootDir,
@@ -566,16 +604,20 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		Logger:      logger,
 	})
 	if err != nil {
+		agentSvc.Stop()
 		tunnelSvc.Stop()
 		mihomoSvc.Stop()
 		return nil, fmt.Errorf("init traffic service: %w", err)
 	}
 
 	// M3a M3 / 建议 3：删除 mihomo 实例成功后再经由 InstanceHooks 级联清理该实例的托管条目与加密快照（不破坏单向依赖，且删实例失败不丢快照）。
-	// M3b Q4：当 mihomo 实例 manage_config 切换为 true 时，自动补齐所有已启用 frp 服务器的 TUN 排除条目（仅生成 Plan）。
+	// M3b Q4 / M3c D7：当 mihomo 实例 manage_config 切换为 true 时，自动补齐所有已启用 frp 服务器与 VPS agent 的 TUN 排除条目（仅生成 Plan）。
 	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
-		OnInstanceChanged: tunnelSvc.OnMihomoInstanceChanged,
-		OnAfterDelete:     mihomoManagedSvc.OnAfterDeleteInstance,
+		OnInstanceChanged: func(dto mihomo.InstanceDTO) {
+			tunnelSvc.OnMihomoInstanceChanged(dto)
+			agentSvc.OnMihomoInstanceChanged(context.Background())
+		},
+		OnAfterDelete: mihomoManagedSvc.OnAfterDeleteInstance,
 	})
 
 	// M3a M12：删除 DNS 服务商前通过注入接口询问 ACME 模块是否仍有证书或待清理 TXT 引用（遵守 design §9 模块边界）。
@@ -596,12 +638,13 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return out, nil
 	})
 
-	// M3a S13 / M3b Q3：删除密钥前检查所有业务模块的引用关系（mihomo、ddns、acme、ingress、tunnel），有引用时返回 409。
+	// M3a S13 / M3b Q3 / M3c §5.1：删除密钥前检查所有业务模块的引用关系（mihomo、ddns、acme、ingress、tunnel、agent），有引用时返回 409。
 	secretSvc.RegisterRefChecker(mihomoSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(ddnsSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(acmeSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(ingressSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(tunnelSvc.FindSecretReferences)
+	secretSvc.RegisterRefChecker(agentSvc.CheckSecretReferences)
 
 	return &Services{
 		Audit:         auditSvc,
@@ -618,6 +661,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		ACME:          acmeSvc,
 		Ingress:       ingressSvc,
 		Tunnel:        tunnelSvc,
+		Agent:         agentSvc,
 		Traffic:       trafficSvc,
 	}, nil
 }
@@ -724,6 +768,9 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 	if svcs.Tunnel != nil {
 		svcs.Tunnel.RegisterRoutes(se)
 	}
+	if svcs.Agent != nil {
+		svcs.Agent.RegisterRoutes(se)
+	}
 	if svcs.Traffic != nil {
 		svcs.Traffic.RegisterRoutes(se)
 	}
@@ -731,6 +778,99 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 	if webFS != nil {
 		se.Router.GET("/{path...}", spaHandler(webFS))
 	}
+}
+
+// M3c 跨模块轻量只读适配器（遵循 design §9，避免模块之间直接查询彼此的数据库表）。
+
+type tunnelAgentAdapter struct {
+	svc *agent.Service
+}
+
+func (a *tunnelAgentAdapter) ResolveLinkedServerConfig(ctx context.Context, agentID string) (*tunnel.AgentLinkedServerSpec, error) {
+	cfg, err := a.svc.ResolveLinkedServerConfig(ctx, agentID)
+	if err != nil {
+		return nil, err
+	}
+	return &tunnel.AgentLinkedServerSpec{
+		AgentID:         cfg.AgentID,
+		AgentName:       cfg.AgentName,
+		ServerAddr:      cfg.ServerAddr,
+		ServerPort:      cfg.ServerPort,
+		AuthSecretID:    cfg.AuthSecretID,
+		FRPSCACertPEM:   cfg.FRPSCACertPEM,
+		FRPSServerName:  cfg.FRPSServerName,
+		FRPSCAChangedAt: cfg.FRPSCAChangedAt,
+	}, nil
+}
+
+func (a *tunnelAgentAdapter) LockAgentLink(agentID string) func() {
+	return a.svc.LockAgentLink(agentID)
+}
+
+type netdiagAgentAdapter struct {
+	svc *agent.Service
+}
+
+func (a *netdiagAgentAdapter) ListProbeAgents(ctx context.Context) ([]netdiag.InboundAgentInfo, error) {
+	list, err := a.svc.ListProbeAgents(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netdiag.InboundAgentInfo, 0, len(list))
+	for _, item := range list {
+		out = append(out, netdiag.InboundAgentInfo{
+			ID:                       item.ID,
+			Name:                     item.Name,
+			Status:                   item.Status,
+			AllowPrivateProbeTargets: item.AllowPrivateProbeTargets,
+		})
+	}
+	return out, nil
+}
+
+func (a *netdiagAgentAdapter) ProbeTargets(ctx context.Context, agentID string, targets []agentproto.ProbeTarget) (*agentproto.ProbeResponse, error) {
+	return a.svc.ProbeTargets(ctx, agentID, targets)
+}
+
+type netdiagIngressAdapter struct {
+	svc *ingress.Service
+}
+
+func (a *netdiagIngressAdapter) ActiveDirectTLSInfo() []netdiag.InboundDirectTLSInfo {
+	infos := a.svc.ActiveDirectTLSInfo()
+	out := make([]netdiag.InboundDirectTLSInfo, 0, len(infos))
+	for _, i := range infos {
+		out = append(out, netdiag.InboundDirectTLSInfo{
+			ListenAddr: i.ListenAddr,
+			Port:       i.Port,
+			SNI:        i.SNI,
+			CertSHA256: i.CertSHA256,
+		})
+	}
+	return out
+}
+
+type netdiagTunnelAdapter struct {
+	svc *tunnel.Service
+}
+
+func (a *netdiagTunnelAdapter) ListAgentTCPProxyTargets(ctx context.Context) ([]netdiag.InboundFRPSProxyTarget, error) {
+	targets, err := a.svc.ListAgentTCPProxyTargets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netdiag.InboundFRPSProxyTarget, 0, len(targets))
+	for _, t := range targets {
+		out = append(out, netdiag.InboundFRPSProxyTarget{
+			AgentID:    t.AgentID,
+			ServerID:   t.ServerID,
+			ServerName: t.ServerName,
+			ProxyID:    t.ProxyID,
+			ProxyName:  t.ProxyName,
+			RemotePort: t.RemotePort,
+		})
+	}
+	return out, nil
 }
 
 func envTruthy(name string) bool {

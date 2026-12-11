@@ -126,6 +126,9 @@ export interface FRPServerDTO {
   enabled: boolean;
   auto_start: boolean;
   owned_by: string;
+  agent_id?: string;
+  agent_name?: string;
+  agent_frps_ca_changed_at?: string;
   status: "stopped" | "starting" | "running" | "error";
   last_error: string;
   resolved_ips: string[];
@@ -141,6 +144,7 @@ export interface FRPServerDTO {
 
 export interface FRPServerInput {
   name: string;
+  agent_id?: string;
   server_addr: string;
   server_port: number;
   user?: string;

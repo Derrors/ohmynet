@@ -1,3 +1,5 @@
+import type { InboundReport } from "./agent-api";
+
 export const AUTH_TOKEN_KEY = "ohmynet-auth-token";
 
 export class APIError extends Error {
@@ -196,6 +198,7 @@ export interface NetdiagProfile {
   };
   exposure_paths: ExposurePath[];
   recommendations: Recommendation[];
+  inbound?: InboundReport;
   warnings?: string[];
   error?: string;
 }

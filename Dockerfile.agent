@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1
+
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd/ohmynet-agent ./cmd/ohmynet-agent
+COPY internal/agentd ./internal/agentd
+COPY internal/agentproto ./internal/agentproto
+COPY internal/core/version ./internal/core/version
+
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=dev
+ARG COMMIT=unknown
+ARG BUILD_TIME=unknown
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
+    -ldflags "-s -w -X github.com/Derrors/ohmynet/internal/core/version.Version=${VERSION} -X github.com/Derrors/ohmynet/internal/core/version.Commit=${COMMIT} -X github.com/Derrors/ohmynet/internal/core/version.BuildTime=${BUILD_TIME}" \
+    -o /out/ohmynet-agent ./cmd/ohmynet-agent
+
+FROM gcr.io/distroless/static-debian12:nonroot
+
+COPY --from=builder /out/ohmynet-agent /usr/local/bin/ohmynet-agent
+
+USER 65532:65532
+VOLUME ["/data"]
+EXPOSE 9443
+
+ENTRYPOINT ["/usr/local/bin/ohmynet-agent"]
+CMD ["serve", "--data", "/data", "--listen", "0.0.0.0:9443"]

@@ -68,11 +68,16 @@ const SECRET_KINDS = [
   "geoip",
   "basic_auth",
   "frp",
+  "agent",
   "acme_account",
   "tls_key",
 ] as const;
 
-const SYSTEM_MANAGED_KINDS = new Set<string>(["acme_account", "tls_key"]);
+const SYSTEM_MANAGED_KINDS = new Set<string>([
+  "agent",
+  "acme_account",
+  "tls_key",
+]);
 const USER_SELECTABLE_KINDS = SECRET_KINDS.filter(
   (k) => !SYSTEM_MANAGED_KINDS.has(k),
 );

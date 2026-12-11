@@ -2,6 +2,7 @@ import { NavLink, Outlet } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import {
   Activity,
+  Cloud,
   KeyRound,
   Palette,
   ScrollText,
@@ -22,6 +23,7 @@ interface SettingsTab {
 const SETTINGS_TABS: SettingsTab[] = [
   { id: "secrets", to: "/settings/secrets", icon: KeyRound },
   { id: "mihomo", to: "/settings/mihomo", icon: Server, adminOnly: true },
+  { id: "agents", to: "/settings/agents", icon: Cloud },
   { id: "acme", to: "/settings/acme", icon: ShieldCheck, adminOnly: true },
   { id: "traffic", to: "/settings/traffic", icon: Activity, adminOnly: true },
   { id: "audit", to: "/settings/audit", icon: ScrollText },
