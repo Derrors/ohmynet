@@ -90,7 +90,7 @@ func isSubRequestPath(r *http.Request) bool {
 	if r == nil || r.URL == nil {
 		return false
 	}
-	candidates := make([]string, 0, 3)
+	candidates := make([]string, 0, 4)
 	if r.URL.Path != "" {
 		candidates = append(candidates, r.URL.Path)
 	}
@@ -99,37 +99,110 @@ func isSubRequestPath(r *http.Request) bool {
 	}
 	if r.RequestURI != "" {
 		rawTarget := r.RequestURI
-		if qIdx := strings.IndexByte(rawTarget, '?'); qIdx >= 0 {
+		if qIdx := strings.IndexAny(rawTarget, "?#"); qIdx >= 0 {
 			rawTarget = rawTarget[:qIdx]
 		}
 		if rawTarget != "" {
 			candidates = append(candidates, rawTarget)
+			if pathPart := extractPathFromPossibleAbsoluteTarget(rawTarget); pathPart != "" && pathPart != rawTarget {
+				candidates = append(candidates, pathPart)
+			}
 		}
 	}
 
 	for _, cand := range candidates {
-		if matchesSubPrefix(cand) {
+		if matchesSubPrefixIterative(cand) {
 			return true
-		}
-		if unescaped, err := url.PathUnescape(cand); err == nil && unescaped != cand {
-			if matchesSubPrefix(unescaped) {
-				return true
-			}
 		}
 	}
 	return false
+}
+
+// matchesSubPrefixIterative 迭代百分号解码（最多 8 轮，直到不再变化）并检查是否为 /sub 或 /sub/*（S6）。
+// 同时处理多级编码（如 /%252573ub/<t>）与矩阵路径参数（如 /sub;x/<t>）。
+func matchesSubPrefixIterative(raw string) bool {
+	cur := raw
+	for i := 0; i < 8; i++ {
+		if matchesSubPrefix(cur) {
+			return true
+		}
+		next := lenientPercentDecodeOnce(cur)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return matchesSubPrefix(cur)
 }
 
 func matchesSubPrefix(p string) bool {
 	if p == "" {
 		return false
 	}
+	if idx := strings.IndexAny(p, "?#"); idx >= 0 {
+		p = p[:idx]
+	}
+	if pathPart := extractPathFromPossibleAbsoluteTarget(p); pathPart != "" {
+		p = pathPart
+	}
 	normalized := strings.ReplaceAll(p, "\\", "/")
 	if !strings.HasPrefix(normalized, "/") {
 		normalized = "/" + normalized
 	}
-	cleaned := strings.ToLower(path.Clean(normalized))
+	// S6：剥离每个路径段中的矩阵参数（如 /sub;x/<t> -> /sub/<t>），再做 path.Clean 与大小写无关比较。
+	segs := strings.Split(normalized, "/")
+	for i, seg := range segs {
+		if semi := strings.IndexByte(seg, ';'); semi >= 0 {
+			segs[i] = seg[:semi]
+		}
+	}
+	cleaned := strings.ToLower(path.Clean(strings.Join(segs, "/")))
 	return cleaned == "/sub" || strings.HasPrefix(cleaned, "/sub/")
+}
+
+func extractPathFromPossibleAbsoluteTarget(target string) string {
+	if idx := strings.Index(target, "://"); idx > 0 {
+		rest := target[idx+3:]
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			return rest[slash:]
+		}
+		return "/"
+	}
+	return ""
+}
+
+func lenientPercentDecodeOnce(s string) string {
+	if !strings.ContainsRune(s, '%') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			hi, ok1 := hexNibble(s[i+1])
+			lo, ok2 := hexNibble(s[i+2])
+			if ok1 && ok2 {
+				b.WriteByte((hi << 4) | lo)
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func hexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 // extractCanonicalSubToken 仅放行严格规范的 `/sub/<single-segment>` 路径：
@@ -171,12 +244,12 @@ func scrubSubRefererHeader(r *http.Request) {
 	if ref == "" {
 		return
 	}
+	if matchesSubPrefixIterative(ref) {
+		r.Header.Set("Referer", subRedactedReferer)
+		return
+	}
 	if u, err := url.Parse(ref); err == nil {
-		if matchesSubPrefix(u.Path) || matchesSubPrefix(u.RawPath) {
-			r.Header.Set("Referer", subRedactedReferer)
-			return
-		}
-		if unesc, uErr := url.PathUnescape(u.RawPath); uErr == nil && matchesSubPrefix(unesc) {
+		if matchesSubPrefixIterative(u.Path) || matchesSubPrefixIterative(u.RawPath) {
 			r.Header.Set("Referer", subRedactedReferer)
 			return
 		}

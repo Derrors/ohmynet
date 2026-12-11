@@ -6,12 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net"
 	"net/http"
-	"net/url"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
 )
 
 const (
@@ -167,10 +169,31 @@ func (l *subFailRateLimiter) keyCount() int {
 	return len(l.entries)
 }
 
+// normalizeSubRateLimitKey 将来源 IP 规范化为限速键（S5）：
+//   - IPv4-mapped IPv6（::ffff:a.b.c.d）还原为 IPv4；
+//   - IPv6 统一按 /64 前缀计键，防止同一 /64 子网用不同主机地址灌满 4096 键表；
+//   - 非法/空地址回退原串。
+func normalizeSubRateLimitKey(rawIP string) string {
+	trimmed := strings.TrimSpace(rawIP)
+	if trimmed == "" {
+		return "unknown"
+	}
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
+}
+
 func (l *subFailRateLimiter) isBanned(ip string, now time.Time) (bool, int) {
+	key := normalizeSubRateLimitKey(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	ent, ok := l.entries[ip]
+	ent, ok := l.entries[key]
 	if !ok {
 		return false, 0
 	}
@@ -186,16 +209,22 @@ func (l *subFailRateLimiter) isBanned(ip string, now time.Time) (bool, int) {
 }
 
 func (l *subFailRateLimiter) recordFailure(ip string, now time.Time) (bool, int) {
+	key := normalizeSubRateLimitKey(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	ent, exists := l.entries[ip]
+	ent, exists := l.entries[key]
 	if !exists {
 		if len(l.entries) >= l.maxKeys {
 			l.evictLocked(now)
 		}
+		// S5：若全部 maxKeys 槽位均被处于封禁期内的条目占满，则绝不淘汰活跃封禁条目，
+		// 直接跳过插入新键以同时保证内存上界与封禁不被绕过。
+		if len(l.entries) >= l.maxKeys {
+			return false, 0
+		}
 		ent = &subFailEntry{}
-		l.entries[ip] = ent
+		l.entries[key] = ent
 	}
 
 	ent.lastSeen = now
@@ -229,18 +258,22 @@ func (l *subFailRateLimiter) evictLocked(now time.Time) {
 			delete(l.entries, k)
 		}
 	}
+	// S5：仅从非封禁条目中按最久未活跃顺序淘汰，仍在封禁期（now < bannedUntil）的条目绝不参与淘汰。
 	for len(l.entries) >= l.maxKeys {
 		var oldestKey string
 		var oldestSeen time.Time
-		first := true
+		found := false
 		for k, ent := range l.entries {
-			if first || ent.lastSeen.Before(oldestSeen) {
+			if now.Before(ent.bannedUntil) {
+				continue
+			}
+			if !found || ent.lastSeen.Before(oldestSeen) {
 				oldestKey = k
 				oldestSeen = ent.lastSeen
-				first = false
+				found = true
 			}
 		}
-		if first {
+		if !found {
 			break
 		}
 		delete(l.entries, oldestKey)
@@ -258,6 +291,11 @@ func (s *Service) SubRateLimiterKeyCount() int {
 // SetSubPanicHookForTest 仅供 A4 内部单测注入 /sub/ handler panic 验证脱敏恢复。
 func (s *Service) SetSubPanicHookForTest(fn func()) {
 	s.subPanic = fn
+}
+
+// SetBeforeSubFetchUpdateHookForTest 仅供 B2 内部单测在拉取统计定向 UPDATE 之前注入并发轮换或停用。
+func (s *Service) SetBeforeSubFetchUpdateHookForTest(fn func(subID string)) {
+	s.beforeSubFetchUpdate = fn
 }
 
 // -----------------------------------------------------------------------------
@@ -539,16 +577,9 @@ func (s *Service) CreateDeviceSubscription(ctx context.Context, actor, ip, insta
 	}, nil
 }
 
-// UpdateDeviceSubscription 更新按设备订阅配置（不改变 token）。
+// UpdateDeviceSubscription 更新按设备订阅配置（B2：事务内重读并定向只更新配置列，绝不覆盖 token_hash/token_prefix/rotated_at 或拉取统计）。
 func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID string, in DeviceSubscriptionInput) (*DeviceSubscriptionDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, strings.TrimSpace(subID))
-	if err != nil {
-		return nil, ErrNotFound
-	}
-	inst, err := s.findInstance(rec.GetString("instance"))
-	if err != nil {
-		return nil, err
-	}
+	cleanID := strings.TrimSpace(subID)
 	name, format, interval, err := validateDeviceSubInput(in)
 	if err != nil {
 		return nil, err
@@ -560,63 +591,124 @@ func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID
 		}
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyDeviceSubscriptions)
+	incGroupsJSON, err := json.Marshal(normalizeStringSliceTrim(in.IncludeGroups))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("marshal include_groups: %w", err)
 	}
-	var dup []*core.Record
-	if err := s.app.RecordQuery(col).
-		Where(dbx.HashExp{"instance": inst.Id, "name": name}).
-		Limit(2).
-		All(&dup); err == nil {
-		for _, d := range dup {
-			if d.Id != rec.Id {
-				return nil, fmt.Errorf("%w: device subscription %q already exists on this instance", ErrConflict, name)
+	excPoliciesJSON, err := json.Marshal(normalizeStringSliceTrim(in.ExcludeRulesWithPolicies))
+	if err != nil {
+		return nil, fmt.Errorf("marshal exclude_rules_with_policies: %w", err)
+	}
+
+	var (
+		updatedRec *core.Record
+		instID     string
+		instName   string
+		finalEn    bool
+	)
+	if err := s.app.RunInTransaction(func(txApp core.App) error {
+		rec, fErr := txApp.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, cleanID)
+		if fErr != nil {
+			return ErrNotFound
+		}
+		instRec, iErr := txApp.FindRecordById(migrations.CollectionMihomoInstances, rec.GetString("instance"))
+		if iErr != nil {
+			return ErrNotFound
+		}
+		instID = instRec.Id
+		instName = instRec.GetString("name")
+
+		col, cErr := txApp.FindCollectionByNameOrId(migrations.CollectionProxyDeviceSubscriptions)
+		if cErr != nil {
+			return cErr
+		}
+		var dup []*core.Record
+		if qErr := txApp.RecordQuery(col).
+			Where(dbx.HashExp{"instance": instID, "name": name}).
+			Limit(2).
+			All(&dup); qErr == nil {
+			for _, d := range dup {
+				if d.Id != rec.Id {
+					return fmt.Errorf("%w: device subscription %q already exists on this instance", ErrConflict, name)
+				}
 			}
 		}
-	}
 
-	enabled := rec.GetBool("enabled")
-	if in.Enabled != nil {
-		enabled = *in.Enabled
-	}
-	if in.UpdateIntervalHours == nil {
-		if existing := rec.GetInt("update_interval_hours"); existing > 0 {
-			interval = existing
+		enabled := rec.GetBool("enabled")
+		if in.Enabled != nil {
+			enabled = *in.Enabled
 		}
-	}
+		finalEn = enabled
+		finalInterval := interval
+		if in.UpdateIntervalHours == nil {
+			if existing := rec.GetInt("update_interval_hours"); existing > 0 {
+				finalInterval = existing
+			}
+		}
 
-	rec.Set("name", name)
-	rec.Set("device", devID)
-	rec.Set("enabled", enabled)
-	rec.Set("format", format)
-	rec.Set("template", in.Template)
-	rec.Set("include_upstream_urls", in.IncludeUpstreamURLs)
-	rec.Set("include_groups", normalizeStringSliceTrim(in.IncludeGroups))
-	rec.Set("exclude_rules_with_policies", normalizeStringSliceTrim(in.ExcludeRulesWithPolicies))
-	rec.Set("update_interval_hours", interval)
-	if err := s.app.Save(rec); err != nil {
-		return nil, fmt.Errorf("update device subscription: %w", err)
+		res, uErr := txApp.DB().NewQuery(`
+			UPDATE proxy_device_subscriptions
+			SET name = {:name},
+				device = {:device},
+				enabled = {:enabled},
+				format = {:format},
+				template = {:template},
+				include_upstream_urls = {:inc_up},
+				include_groups = {:inc_groups},
+				exclude_rules_with_policies = {:exc_pol},
+				update_interval_hours = {:interval},
+				updated = {:updated}
+			WHERE id = {:id}
+		`).Bind(dbx.Params{
+			"name":       name,
+			"device":     devID,
+			"enabled":    enabled,
+			"format":     format,
+			"template":   in.Template,
+			"inc_up":     in.IncludeUpstreamURLs,
+			"inc_groups": string(incGroupsJSON),
+			"exc_pol":    string(excPoliciesJSON),
+			"interval":   finalInterval,
+			"updated":    types.NowDateTime().String(),
+			"id":         rec.Id,
+		}).Execute()
+		if uErr != nil {
+			if strings.Contains(strings.ToLower(uErr.Error()), "unique") {
+				return fmt.Errorf("%w: device subscription %q already exists on this instance", ErrConflict, name)
+			}
+			return fmt.Errorf("update device subscription: %w", uErr)
+		}
+		if affected, rErr := res.RowsAffected(); rErr != nil || affected == 0 {
+			return ErrNotFound
+		}
+		fresh, rErr := txApp.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, rec.Id)
+		if rErr != nil {
+			return rErr
+		}
+		updatedRec = fresh
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: "proxy.device_sub.update",
-		Target: rec.Id,
+		Target: updatedRec.Id,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
-			"instance_id":           inst.Id,
+			"instance_id":           instID,
 			"sub_name":              name,
 			"device_id":             devID,
-			"token_prefix":          rec.GetString("token_prefix"),
+			"token_prefix":          updatedRec.GetString("token_prefix"),
 			"format":                format,
 			"include_upstream_urls": in.IncludeUpstreamURLs,
-			"enabled":               enabled,
+			"enabled":               finalEn,
 		},
 		IP: ip,
 	})
 
-	dto := s.deviceSubRecordToDTO(ctx, rec, inst.GetString("name"))
+	dto := s.deviceSubRecordToDTO(ctx, updatedRec, instName)
 	return &dto, nil
 }
 
@@ -647,9 +739,11 @@ func (s *Service) DeleteDeviceSubscription(ctx context.Context, actor, ip, subID
 	return nil
 }
 
-// RotateDeviceSubscription 轮换设备订阅 token：替换哈希，旧 token 立即失效，本次返回一次新明文（§3.5 / D7）。
+// RotateDeviceSubscription 轮换设备订阅 token：定向只更新 token_hash/token_prefix/rotated_at，旧 token 立即失效，
+// 绝不覆盖并发修改的 enabled/template/拉取统计（§3.5 / D7 / B2）。
 func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID string) (*DeviceSubscriptionWithTokenDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, strings.TrimSpace(subID))
+	cleanID := strings.TrimSpace(subID)
+	rec, err := s.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, cleanID)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -663,27 +757,45 @@ func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID
 		return nil, err
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339)
-	rec.Set("token_hash", tokHash)
-	rec.Set("token_prefix", newPrefix)
-	rec.Set("rotated_at", nowStr)
-	if err := s.app.Save(rec); err != nil {
+	res, err := s.app.DB().NewQuery(`
+		UPDATE proxy_device_subscriptions
+		SET token_hash = {:hash},
+			token_prefix = {:prefix},
+			rotated_at = {:rotated_at},
+			updated = {:updated}
+		WHERE id = {:id}
+	`).Bind(dbx.Params{
+		"hash":       tokHash,
+		"prefix":     newPrefix,
+		"rotated_at": nowStr,
+		"updated":    types.NowDateTime().String(),
+		"id":         rec.Id,
+	}).Execute()
+	if err != nil {
 		return nil, fmt.Errorf("rotate device subscription token: %w", err)
+	}
+	if affected, rErr := res.RowsAffected(); rErr != nil || affected == 0 {
+		return nil, ErrNotFound
+	}
+	fresh, err := s.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, rec.Id)
+	if err != nil {
+		return nil, ErrNotFound
 	}
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: "proxy.device_sub.rotate",
-		Target: rec.Id,
+		Target: fresh.Id,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
 			"instance_id": inst.Id,
-			"sub_name":    rec.GetString("name"),
+			"sub_name":    fresh.GetString("name"),
 			"old_prefix":  oldPrefix,
 			"new_prefix":  newPrefix,
 		},
 		IP: ip,
 	})
 	return &DeviceSubscriptionWithTokenDTO{
-		DeviceSubscriptionDTO: s.deviceSubRecordToDTO(ctx, rec, inst.GetString("name")),
+		DeviceSubscriptionDTO: s.deviceSubRecordToDTO(ctx, fresh, inst.GetString("name")),
 		Token:                 plainTok,
 	}, nil
 }
@@ -884,12 +996,34 @@ func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// 更新拉取统计（仅记 ID 与前缀，绝不记 token 明文）
-	subRec.Set("last_fetched_at", now.Format(time.RFC3339))
-	subRec.Set("last_fetched_ip", clientIP)
-	subRec.Set("fetch_count", subRec.GetInt("fetch_count")+1)
-	if saveErr := s.app.Save(subRec); saveErr != nil && s.logger != nil {
-		s.logger.Warn("failed to update device subscription fetch stats", "sub_id", subRec.Id, "error", saveErr)
+	// B2：在返回内容和写成功审计之前，用带 token_hash 与 enabled=1 条件的定向 UPDATE 原子递增拉取统计；
+	// 若影响 0 行（编译期间发生轮换、停用或删除），视同失败返回与未知 token 完全相同的 404，绝不复活旧 token 或停用状态。
+	if s.beforeSubFetchUpdate != nil {
+		s.beforeSubFetchUpdate(subRec.Id)
+	}
+	res, uErr := s.app.DB().NewQuery(`
+		UPDATE proxy_device_subscriptions
+		SET fetch_count = fetch_count + 1,
+			last_fetched_at = {:at},
+			last_fetched_ip = {:ip}
+		WHERE id = {:id} AND token_hash = {:hash} AND enabled = 1
+	`).Bind(dbx.Params{
+		"at":   now.Format(time.RFC3339),
+		"ip":   clientIP,
+		"id":   subRec.Id,
+		"hash": tokHash,
+	}).Execute()
+	if uErr != nil {
+		if s.logger != nil {
+			s.logger.Warn("failed to update device subscription fetch stats", "sub_id", subRec.Id, "error", uErr)
+		}
+		fail()
+		return
+	}
+	affected, rErr := res.RowsAffected()
+	if rErr != nil || affected != 1 {
+		fail()
+		return
 	}
 
 	// §3.4：每次成功拉取写审计（订阅 ID、token_prefix、来源 IP、User-Agent 前 64 字符）
@@ -994,5 +1128,26 @@ func formatSubContentDisposition(name string) string {
 	if asciiOnly {
 		return fmt.Sprintf(`attachment; filename="%s"`, asciiName)
 	}
-	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, asciiName, url.PathEscape(clean))
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, asciiName, encodeRFC5987AttrValue(clean))
+}
+
+// encodeRFC5987AttrValue 严格按 RFC 5987 §3.2.1 attr-char 集合编码 UTF-8 字符串（S7）：
+// 仅保留 ALPHA / DIGIT / ! # $ & + - . ^ _ ` | ~，其余字节一律以大写 %XX 百分号编码。
+func encodeRFC5987AttrValue(s string) string {
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s) * 2)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '!' || c == '#' || c == '$' || c == '&' || c == '+' || c == '-' || c == '.' ||
+			c == '^' || c == '_' || c == '`' || c == '|' || c == '~' {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(hexDigits[c>>4])
+		b.WriteByte(hexDigits[c&0x0f])
+	}
+	return b.String()
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/secret"
 
 	"gopkg.in/yaml.v3"
 )
@@ -208,49 +209,151 @@ func (s *Service) collectDeployedUserInfos(instanceID string, providerFiles map[
 	return out
 }
 
+// SetBeforeSaveDeployedHookForTest 仅供内部并发交错测试在写入已部署记录前注入时序控制钩子（M3）。
+func (s *Service) SetBeforeSaveDeployedHookForTest(fn func(instanceID string)) {
+	s.beforeSaveDeployedHook = fn
+}
+
 // saveDeployedArtifact 在 Apply / 回滚成功后保存加密已部署记录，并更新 mihomo_instances.last_proxy_apply_state.deployed_ref（A3）。
-func (s *Service) saveDeployedArtifact(ctx context.Context, actor, ip, instanceID string, configBytes []byte, providerFiles map[string][]byte) (*DeployedArtifact, error) {
+func (s *Service) saveDeployedArtifact(ctx context.Context, actor, ip, instanceID, mode string, configBytes []byte, providerFiles map[string][]byte) (*DeployedArtifact, error) {
 	lock := s.instanceLock(instanceID)
 	lock.Lock()
 	defer lock.Unlock()
-	return s.saveDeployedArtifactLocked(ctx, actor, ip, instanceID, configBytes, providerFiles)
+	return s.saveDeployedArtifactLocked(ctx, actor, ip, instanceID, mode, configBytes, providerFiles)
 }
 
-func (s *Service) saveDeployedArtifactLocked(ctx context.Context, actor, ip, instanceID string, configBytes []byte, providerFiles map[string][]byte) (*DeployedArtifact, error) {
+func (s *Service) saveDeployedArtifactLocked(ctx context.Context, actor, ip, instanceID, mode string, configBytes []byte, providerFiles map[string][]byte) (*DeployedArtifact, error) {
+	recordSaveFailure := func(cause error) error {
+		// M2：保存失败（含 M3 并发哈希移动）时必须清空旧的 deployed_ref 并删除旧密钥，
+		// 使后续 /sub 拉取在磁盘哈希一致时能够触发哈希补建，而非永久下发旧内容。
+		s.clearDeployedArtifactRefLocked(ctx, actor, ip, instanceID)
+		s.recordAudit(ctx, audit.Event{
+			Actor:  actor,
+			Action: "proxy.deployed_artifact.save_failed",
+			Target: instanceID,
+			Result: audit.ResultError,
+			Detail: map[string]any{
+				"instance_id": instanceID,
+				"mode":        mode,
+				"error":       cause.Error(),
+			},
+			IP: ip,
+		})
+		return cause
+	}
+
 	if s.secrets == nil {
-		return nil, errors.New("secret store unavailable for deployed artifact")
+		return nil, recordSaveFailure(errors.New("secret store unavailable for deployed artifact"))
+	}
+	if s.beforeSaveDeployedHook != nil {
+		s.beforeSaveDeployedHook(instanceID)
 	}
 	inst, err := s.findInstance(instanceID)
 	if err != nil {
-		return nil, err
+		return nil, recordSaveFailure(err)
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339)
 	userInfos := s.collectDeployedUserInfos(inst.Id, providerFiles)
 	art, err := ExtractDeployedArtifactFromFiles(configBytes, providerFiles, userInfos, nowStr)
 	if err != nil {
-		return nil, err
+		return nil, recordSaveFailure(err)
 	}
+
+	// M3：保存前核对实例当前 last_proxy_apply_sha256，防止并发写盘推进后较晚的旧记录覆盖较新的已部署记录。
+	lastApplySHA := strings.TrimSpace(inst.GetString("last_proxy_apply_sha256"))
+	if lastApplySHA != "" && lastApplySHA != art.ConfigSHA256 {
+		return nil, recordSaveFailure(fmt.Errorf("%w: instance config hash moved on before deployed artifact could be saved (artifact=%s, current=%s)", ErrExternalModification, art.ConfigSHA256, lastApplySHA))
+	}
+
 	rawJSON, err := json.Marshal(art)
 	if err != nil {
-		return nil, fmt.Errorf("marshal deployed artifact: %w", err)
+		return nil, recordSaveFailure(fmt.Errorf("marshal deployed artifact: %w", err))
 	}
 
 	state := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
-	secID, err := s.createOrUpdateManagedSecret(ctx, actor, ip, strings.TrimSpace(state.DeployedRef), "proxy-deployed-"+inst.Id, string(rawJSON))
+	prevRef := strings.TrimSpace(state.DeployedRef)
+	secID, err := s.createOrUpdateManagedSecret(ctx, actor, ip, prevRef, "proxy-deployed-"+inst.Id, string(rawJSON))
 	if err != nil {
-		return nil, fmt.Errorf("encrypt deployed artifact: %w", err)
+		return nil, recordSaveFailure(fmt.Errorf("encrypt deployed artifact: %w", err))
 	}
 
 	state.DeployedRef = secID
 	state.DeployedAt = nowStr
 	inst.Set("last_proxy_apply_state", state)
-	if strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")) == "" {
+	if lastApplySHA == "" {
 		inst.Set("last_proxy_apply_sha256", art.ConfigSHA256)
 	}
 	if err := s.app.Save(inst); err != nil {
-		return nil, fmt.Errorf("save deployed_ref on instance: %w", err)
+		if prevRef == "" && secID != "" {
+			_ = s.secrets.Delete(ctx, actor, ip, secID)
+		}
+		return nil, recordSaveFailure(fmt.Errorf("save deployed_ref on instance: %w", err))
 	}
+
+	// M9：若生成了新密钥 ID，立即删除被替换掉的旧密钥，并清扫该实例残留的 proxy-deployed-* 孤儿密钥。
+	if prevRef != "" && prevRef != secID {
+		_ = s.secrets.Delete(ctx, actor, ip, prevRef)
+	}
+	s.cleanupDeployedArtifactSecrets(ctx, actor, ip, inst.Id, secID)
 	return art, nil
+}
+
+// clearDeployedArtifactRefLocked 清空实例上的 deployed_ref / deployed_at 并删除关联及残留的 proxy-deployed-* 密钥（M2 / M9 / M10）。
+func (s *Service) clearDeployedArtifactRefLocked(ctx context.Context, actor, ip, instanceID string) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return
+	}
+	var oldRef string
+	if inst, err := s.findInstance(id); err == nil {
+		st := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+		oldRef = strings.TrimSpace(st.DeployedRef)
+		if oldRef != "" || st.DeployedAt != "" {
+			st.DeployedRef = ""
+			st.DeployedAt = ""
+			inst.Set("last_proxy_apply_state", st)
+			if saveErr := s.app.Save(inst); saveErr != nil && s.logger != nil {
+				s.logger.Warn("failed to clear deployed_ref on instance", "instance_id", id, "error", saveErr)
+			}
+		}
+	}
+	if oldRef != "" && s.secrets != nil {
+		_ = s.secrets.Delete(ctx, actor, ip, oldRef)
+	}
+	s.cleanupDeployedArtifactSecrets(ctx, actor, ip, id, "")
+}
+
+// invalidateDeployedArtifactLocked 在重新导入或切出 full 模式后使旧已部署记录失效并清理密钥（M10）。
+func (s *Service) invalidateDeployedArtifactLocked(ctx context.Context, actor, ip, instanceID string) {
+	s.clearDeployedArtifactRefLocked(ctx, actor, ip, instanceID)
+}
+
+// cleanupDeployedArtifactSecrets 删除密钥库中属于指定实例、且不是 keepSecretID 的所有 proxy-deployed-<instanceID>* 密钥（M9）。
+func (s *Service) cleanupDeployedArtifactSecrets(ctx context.Context, actor, ip, instanceID, keepSecretID string) {
+	if s.secrets == nil {
+		return
+	}
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return
+	}
+	metas, err := s.secrets.List(ctx)
+	if err != nil {
+		return
+	}
+	prefix := "proxy-deployed-" + id
+	keep := strings.TrimSpace(keepSecretID)
+	for _, m := range metas {
+		if m.Kind != secret.KindProxy {
+			continue
+		}
+		if keep != "" && m.ID == keep {
+			continue
+		}
+		if m.Name == prefix || strings.HasPrefix(m.Name, prefix+"-") {
+			_ = s.secrets.Delete(ctx, actor, ip, m.ID)
+		}
+	}
 }
 
 // LoadOrBackfillDeployedArtifact 加载实例的加密已部署记录（A3）：
@@ -324,7 +427,7 @@ func (s *Service) LoadOrBackfillDeployedArtifact(ctx context.Context, instanceID
 		return nil, false, ErrDeployedArtifactMissing
 	}
 
-	built, err := s.saveDeployedArtifactLocked(ctx, audit.SystemActor(ModuleName), "127.0.0.1", inst.Id, curCfg, curProvs)
+	built, err := s.saveDeployedArtifactLocked(ctx, audit.SystemActor(ModuleName), "127.0.0.1", inst.Id, "backfill", curCfg, curProvs)
 	if err != nil {
 		return nil, false, err
 	}

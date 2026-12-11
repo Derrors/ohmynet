@@ -1604,6 +1604,9 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		}
 	}
 
+	// M10：重新导入成功后清空旧的已部署记录引用并删除对应密钥，避免切回 full 模式后下发导入前的旧记录。
+	s.invalidateDeployedArtifactLocked(ctx, actor, ip, inst.Id)
+
 	dto := recordToImportDTO(impRec)
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,

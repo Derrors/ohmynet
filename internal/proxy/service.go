@@ -35,6 +35,7 @@ type SecretStore interface {
 	Update(ctx context.Context, actor, ip, id string, in secret.UpdateInput) (*secret.Metadata, error)
 	Delete(ctx context.Context, actor, ip, id string) error
 	Get(ctx context.Context, id string) (*secret.Metadata, error)
+	List(ctx context.Context) ([]secret.Metadata, error)
 	Resolve(ctx context.Context, id string) (string, error)
 }
 
@@ -132,9 +133,11 @@ type Service struct {
 	planTTL             time.Duration
 	now                 func() time.Time
 
-	console  *consoleState
-	subLimit *subFailRateLimiter
-	subPanic func() // 仅供 A4 内部单测注入 /sub/ handler panic 验证脱敏恢复
+	console                *consoleState
+	subLimit               *subFailRateLimiter
+	subPanic               func()              // 仅供 A4 内部单测注入 /sub/ handler panic 验证脱敏恢复
+	beforeSaveDeployedHook func(instID string) // 仅供 M3 内部单测注入 Apply 与自动应用交错同步点
+	beforeSubFetchUpdate   func(subID string)  // 仅供 B2 内部单测在拉取统计定向 UPDATE 前注入并发轮换/停用
 
 	instLocksMu sync.Mutex
 	instLocks   map[string]*sync.Mutex
@@ -352,14 +355,23 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 	if err != nil {
 		return nil, err
 	}
+	lock := s.instanceLock(inst.Id)
+	lock.Lock()
+	inst, err = s.findInstance(inst.Id)
+	if err != nil {
+		lock.Unlock()
+		return nil, err
+	}
 	prevMode := normalizeProxyMode(inst.GetString("proxy_mode"))
 
 	if mode == ProxyModeFull {
 		if !inst.GetBool("manage_config") {
+			lock.Unlock()
 			return nil, ErrManageConfigRequired
 		}
 		latestImp, err := s.latestImportRecord(inst.Id)
 		if err != nil || latestImp == nil || !latestImp.GetBool("round_trip_ok") {
+			lock.Unlock()
 			return nil, fmt.Errorf("%w: latest import must pass round-trip equivalence check before enabling full mode", ErrImportRequired)
 		}
 		// M4 #3：切换 full 模式前核对当前磁盘 config.yaml 哈希是否仍等于最近一次通过往返校验的导入哈希；
@@ -367,10 +379,12 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 		if s.mihomoConfig != nil {
 			_, curSHA, _, _, rErr := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
 			if rErr != nil {
+				lock.Unlock()
 				return nil, fmt.Errorf("read current config before enabling full mode: %w", rErr)
 			}
 			impSHA := strings.TrimSpace(latestImp.GetString("source_sha256"))
 			if impSHA == "" || curSHA != impSHA {
+				lock.Unlock()
 				return nil, fmt.Errorf("%w: config file changed since last import (imported=%s, current=%s); please re-import before enabling full mode", ErrImportRequired, impSHA, curSHA)
 			}
 			if strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")) == "" {
@@ -380,12 +394,29 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 	}
 
 	inst.Set("proxy_mode", mode)
+	var oldDeployedRef string
 	if mode == ProxyModeOff {
 		inst.Set("auto_apply_subscriptions", false)
+		// M10：切出 full 模式时清空 deployed_ref 并删除对应加密记录，避免后续重导再切回 full 下发旧记录。
+		st := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+		if strings.TrimSpace(st.DeployedRef) != "" || st.DeployedAt != "" {
+			oldDeployedRef = strings.TrimSpace(st.DeployedRef)
+			st.DeployedRef = ""
+			st.DeployedAt = ""
+			inst.Set("last_proxy_apply_state", st)
+		}
 	}
 	if err := s.app.Save(inst); err != nil {
+		lock.Unlock()
 		return nil, fmt.Errorf("update instance proxy_mode: %w", err)
 	}
+	if mode == ProxyModeOff {
+		if oldDeployedRef != "" && s.secrets != nil {
+			_ = s.secrets.Delete(ctx, actor, ip, oldDeployedRef)
+		}
+		s.cleanupDeployedArtifactSecrets(ctx, actor, ip, inst.Id, "")
+	}
+	lock.Unlock()
 
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
@@ -578,6 +609,9 @@ func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, 
 		}
 	}
 	s.plansMu.Unlock()
+
+	// M9：删除 mihomo 实例后清理密钥库中属于该实例的加密已部署记录（proxy-deployed-<id>*），不留孤儿密钥。
+	s.cleanupDeployedArtifactSecrets(ctx, audit.SystemActor(ModuleName), "127.0.0.1", id, "")
 
 	s.recordAudit(ctx, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),

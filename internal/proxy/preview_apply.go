@@ -67,6 +67,7 @@ type ApplyResponse struct {
 	Mode              string            `json:"mode"`
 	Success           bool              `json:"success"`
 	AfterConfigSHA256 string            `json:"after_config_sha256"`
+	Warnings          []string          `json:"warnings,omitempty"`
 	ReconcileResult   *reconcile.Result `json:"reconcile_result,omitempty"`
 }
 
@@ -135,6 +136,17 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 	if err != nil {
 		return nil, err
 	}
+	// M3：持 proxy 实例锁覆盖「ExecuteProxyFull + 保存已部署记录」整段，
+	// 与 RefreshSource / OnManagedDirectRulesChanged 的锁序（proxy.instanceLock -> managed.instanceLock）保持严格一致，
+	// 防止手动 Apply 与自动应用交错导致旧内容覆盖新的已部署记录。
+	lock := s.instanceLock(inst.Id)
+	lock.Lock()
+	defer lock.Unlock()
+
+	inst, err = s.findInstance(inst.Id)
+	if err != nil {
+		return nil, err
+	}
 	if !inst.GetBool("manage_config") {
 		return nil, ErrManageConfigRequired
 	}
@@ -169,11 +181,15 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 			ReconcileResult:   res,
 		}, err
 	}
-	// M4b A3：Apply（含 noop Apply 与 proxy_rollback）成功后，将实际部署内容加密保存为已部署记录，
-	// 作为按设备订阅生成的唯一输入源。
+	// M4b A3 / M2：Apply（含 noop Apply 与 proxy_rollback）成功后，将实际部署内容加密保存为已部署记录；
+	// 若保存失败，saveDeployedArtifactLocked 已清空 deployed_ref 并写审计，此处在响应中附带告警，后续 /sub 将按哈希补建。
+	var warnings []string
 	if s.secrets != nil {
-		if _, saveErr := s.saveDeployedArtifact(ctx, actor, ip, inst.Id, pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil && s.logger != nil {
-			s.logger.Warn("failed to persist encrypted deployed proxy artifact", "instance_id", inst.Id, "mode", pending.mode, "error", saveErr)
+		if _, saveErr := s.saveDeployedArtifactLocked(ctx, actor, ip, inst.Id, pending.mode, pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("failed to persist encrypted deployed proxy artifact", "instance_id", inst.Id, "mode", pending.mode, "error", saveErr)
+			}
+			warnings = append(warnings, fmt.Sprintf("已应用配置，但已部署记录保存失败（旧引用已清空，后续按设备订阅拉取将自动按哈希补建）：%v", saveErr))
 		}
 	}
 	return &ApplyResponse{
@@ -182,6 +198,7 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 		Mode:              pending.mode,
 		Success:           res == nil || res.Success,
 		AfterConfigSHA256: pending.afterConfigSHA,
+		Warnings:          warnings,
 		ReconcileResult:   res,
 	}, nil
 }
@@ -390,7 +407,7 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 		return pending.id, true, false, false, "", "", aErr.Error()
 	}
 	if s.secrets != nil {
-		if _, saveErr := s.saveDeployedArtifactLocked(ctx, actor, "127.0.0.1", inst.Id, pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil && s.logger != nil {
+		if _, saveErr := s.saveDeployedArtifactLocked(ctx, actor, "127.0.0.1", inst.Id, "owned_auto_apply", pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil && s.logger != nil {
 			s.logger.Warn("failed to persist deployed artifact after owned auto-apply", "instance_id", inst.Id, "error", saveErr)
 		}
 	}

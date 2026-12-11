@@ -335,13 +335,13 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 		if !mapsEqualString(origProvSHAs, spec.ExpectedProviderSHA256) {
 			return nil, fmt.Errorf("%w: provider files were modified externally since plan preview", ErrConfigModifiedExternally)
 		}
-		// M4b §4 #1 / A3：导入后首次 Apply 为 noop 时，若尚未建立基线 last_proxy_apply_sha256，则同步记录基线哈希，
-		// 使后续 D6 自动应用与设备订阅已部署记录补建均可正常衔接。
-		if strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")) == "" {
+		// M4b §4 #1 / A3 / M10：导入或重新导入后首次 Apply 为 noop 时，磁盘哈希已核对与 Plan 完全一致，
+		// 同步更新 last_proxy_apply_sha256 为当前哈希，使后续 D6 自动应用与设备订阅已部署记录均可正常衔接。
+		if strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")) != afterConfigSHA {
 			if freshInst, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id); findErr == nil {
 				freshInst.Set("last_proxy_apply_sha256", afterConfigSHA)
 				if saveErr := s.app.Save(freshInst); saveErr != nil {
-					s.logger.Warn("failed to initialize last_proxy_apply_sha256 on noop apply", "instance_id", inst.Id, "error", saveErr)
+					s.logger.Warn("failed to sync last_proxy_apply_sha256 on noop apply", "instance_id", inst.Id, "error", saveErr)
 				}
 			}
 		}
