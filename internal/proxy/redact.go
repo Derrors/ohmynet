@@ -2,33 +2,16 @@ package proxy
 
 import (
 	"bytes"
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"net/url"
-	"regexp"
-	"strings"
 
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"gopkg.in/yaml.v3"
 )
 
-const redactHMACDomain = "ohmynet:proxy:preview-redact:v1"
-
-// defaultRedactHMACKey 为进程级随机密钥，仅用于未传入主密钥的纯工具调用；
-// 运行期 Service 始终使用由 MasterKey 派生的安装级 HMAC 密钥（B2 #3）。
-var defaultRedactHMACKey = func() []byte {
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		// 极端情况下退回到固定域哈希，绝不使用无盐明文哈希。
-		s := sha256.Sum256([]byte(redactHMACDomain + ":fallback"))
-		return s[:]
-	}
-	return key
-}()
+// defaultRedactHMACKey 为进程级默认随机 HMAC 密钥（复用 internal/core/redact 单一实现）。
+var defaultRedactHMACKey = redact.DefaultHMACKey()
 
 // DeriveRedactHMACKey 从安装级主密钥派生用于预览与 API 脱敏标签的 HMAC-SHA256 密钥（B2 #3）。
 // 同一实例重启后派生结果保持一致，既避免跨实例彩虹表/弱密码猜测，又能稳定判断字段是否改动。
@@ -36,92 +19,44 @@ func DeriveRedactHMACKey(mk *secret.MasterKey) []byte {
 	if mk == nil || len(mk.Bytes) == 0 {
 		return defaultRedactHMACKey
 	}
-	mac := hmac.New(sha256.New, mk.Bytes)
-	_, _ = mac.Write([]byte(redactHMACDomain))
-	return mac.Sum(nil)
+	return redact.DeriveHMACKey(mk.Bytes, redact.DomainProxyPreview)
 }
 
 // RedactTokenWithKey 使用指定 HMAC 密钥生成脱敏占位符 `«redacted:<hmac前8位>»`（§7、B2 #3）。
 func RedactTokenWithKey(key []byte, plain string) string {
-	k := key
-	if len(k) == 0 {
-		k = defaultRedactHMACKey
-	}
-	mac := hmac.New(sha256.New, k)
-	_, _ = mac.Write([]byte(plain))
-	return fmt.Sprintf("«redacted:%s»", hex.EncodeToString(mac.Sum(nil))[:8])
+	return redact.TokenWithKey(key, plain)
 }
 
 // RedactToken 使用默认进程级 HMAC 密钥生成脱敏占位符 `«redacted:<hmac前8位>»`（§7、B2 #3）。
 func RedactToken(plain string) string {
-	return RedactTokenWithKey(defaultRedactHMACKey, plain)
+	return redact.TokenWithKey(defaultRedactHMACKey, plain)
 }
 
 // RedactURLQueryAndUserInfoWithKey 脱敏 URL 中的 userinfo 与 host 之后的全部内容（path、query、fragment，B2 #2）。
 // 保留 scheme 与 host，防止 DoH 路径 token、订阅路径 token 或 query/userinfo 凭据泄露。
 func RedactURLQueryAndUserInfoWithKey(key []byte, raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return RedactTokenWithKey(key, raw)
-	}
-	var b strings.Builder
-	b.WriteString(u.Scheme)
-	b.WriteString("://")
-	if u.User != nil {
-		b.WriteString(RedactTokenWithKey(key, u.User.String()))
-		b.WriteByte('@')
-	}
-	b.WriteString(u.Host)
-
-	escapedPath := u.EscapedPath()
-	hasNonRootPath := escapedPath != "" && escapedPath != "/"
-	if hasNonRootPath || u.RawQuery != "" || u.Fragment != "" {
-		var suffix strings.Builder
-		suffix.WriteString(escapedPath)
-		if u.RawQuery != "" {
-			suffix.WriteByte('?')
-			suffix.WriteString(u.RawQuery)
-		}
-		if u.Fragment != "" {
-			suffix.WriteByte('#')
-			suffix.WriteString(u.Fragment)
-		}
-		b.WriteByte('/')
-		b.WriteString(RedactTokenWithKey(key, suffix.String()))
-	} else if escapedPath == "/" {
-		b.WriteByte('/')
-	}
-	return b.String()
+	return redact.URLQueryAndUserInfoWithKey(key, raw)
 }
 
 // RedactURLQueryAndUserInfo 使用默认 HMAC 密钥脱敏 URL 中的 userinfo 及 host 之后的 path/query/fragment（B2 #2）。
 func RedactURLQueryAndUserInfo(raw string) string {
-	return RedactURLQueryAndUserInfoWithKey(defaultRedactHMACKey, raw)
+	return redact.URLQueryAndUserInfoWithKey(defaultRedactHMACKey, raw)
 }
 
-var inlineURLPattern = regexp.MustCompile(`(?i)\b(?:https?|tls|quic|h3|wss?|tcp|udp)://[^\s'"<>]+`)
+// RedactPublicOrURLWithKey 若 raw 为公开的、不含 userinfo/query/fragment 的 http(s) 地址则原样返回，
+// 否则按 RedactURLQueryAndUserInfoWithKey 脱敏（M4b S1：用于控制台测速响应与 debug 日志）。
+func RedactPublicOrURLWithKey(key []byte, raw string) string {
+	return redact.PublicOrURLWithKey(key, raw)
+}
 
-// RedactStringURLsWithKey 扫描任意字符串中嵌入的 URL，脱敏其 userinfo 与 host 之后全部路径/查询/片段（B2 #2）。
+// RedactStringURLsWithKey 扫描任意字符串中嵌入的 URL 与敏感凭据，脱敏其 userinfo、path/query/fragment 及敏感参数（M4a B2 #2 / M4b M1）。
 func RedactStringURLsWithKey(key []byte, s string) string {
-	if !strings.Contains(s, "://") {
-		return s
-	}
-	return inlineURLPattern.ReplaceAllStringFunc(s, func(match string) string {
-		u, err := url.Parse(match)
-		if err != nil {
-			return RedactTokenWithKey(key, match)
-		}
-		ep := u.EscapedPath()
-		if u.User == nil && (ep == "" || ep == "/") && u.RawQuery == "" && u.Fragment == "" {
-			return match
-		}
-		return RedactURLQueryAndUserInfoWithKey(key, match)
-	})
+	return redact.StringURLsWithKey(key, s)
 }
 
 // RedactStringURLs 使用默认 HMAC 密钥脱敏字符串中嵌入的 URL（B2 #2）。
 func RedactStringURLs(s string) string {
-	return RedactStringURLsWithKey(defaultRedactHMACKey, s)
+	return redact.StringURLsWithKey(defaultRedactHMACKey, s)
 }
 
 // RedactYAMLForPreviewWithKey 在生成全文预览 diff 之前，基于 YAML AST 对全部注释、敏感键与 URL/header 做彻底脱敏（§7、B2、B3）：
@@ -139,7 +74,7 @@ func RedactYAMLForPreviewWithKey(key []byte, raw []byte) (string, error) {
 	}
 	stripCommentsRecursive(&doc)
 	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
-		redactYAMLNode(key, doc.Content[0], false)
+		redactYAMLNode(key, doc.Content[0], false, nil)
 	}
 	out, err := encodeYAMLNode(&doc)
 	if err != nil {
@@ -165,14 +100,30 @@ func stripCommentsRecursive(n *yaml.Node) {
 	}
 }
 
-func redactYAMLNode(key []byte, n *yaml.Node, redactAllScalars bool) {
+// isPublicHealthCheckURL 判断 URL 是否是不含 userinfo/query/fragment 的公开 http/https 探测地址（M4b §4 #2）。
+func isPublicHealthCheckURL(raw string) bool {
+	return redact.IsPublicURL(raw)
+}
+
+// isExemptPublicHealthCheckURLPath 仅对 proxy-providers.<name>.health-check.url 与 proxy-groups[].url 放行公开无凭据探测 URL（M4b §4 #2）。
+func isExemptPublicHealthCheckURLPath(path []string) bool {
+	if len(path) == 3 && path[0] == "proxy-providers" && path[2] == "health-check" {
+		return true
+	}
+	if len(path) == 2 && path[0] == "proxy-groups" && path[1] == "[]" {
+		return true
+	}
+	return false
+}
+
+func redactYAMLNode(key []byte, n *yaml.Node, redactAllScalars bool, path []string) {
 	if n == nil {
 		return
 	}
 	switch n.Kind {
 	case yaml.DocumentNode:
 		for _, c := range n.Content {
-			redactYAMLNode(key, c, redactAllScalars)
+			redactYAMLNode(key, c, redactAllScalars, path)
 		}
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(n.Content); i += 2 {
@@ -180,18 +131,26 @@ func redactYAMLNode(key []byte, n *yaml.Node, redactAllScalars bool) {
 			vNode := n.Content[i+1]
 			keyNorm := NormalizeMihomoKey(kNode.Value)
 			if redactAllScalars || keyNorm == "header" || keyNorm == "headers" {
-				redactYAMLNode(key, vNode, true)
+				redactYAMLNode(key, vNode, true, append(path, keyNorm))
 				continue
 			}
-			if keyNorm == "url" || SensitiveRedactKeys[keyNorm] {
+			if keyNorm == "url" {
+				if vNode.Kind == yaml.ScalarNode && isExemptPublicHealthCheckURLPath(path) && isPublicHealthCheckURL(vNode.Value) {
+					continue
+				}
 				redactSubtreeScalars(key, vNode)
 				continue
 			}
-			redactYAMLNode(key, vNode, false)
+			if SensitiveRedactKeys[keyNorm] {
+				redactSubtreeScalars(key, vNode)
+				continue
+			}
+			redactYAMLNode(key, vNode, false, append(path, keyNorm))
 		}
 	case yaml.SequenceNode:
+		seqPath := append(path, "[]")
 		for _, item := range n.Content {
-			redactYAMLNode(key, item, redactAllScalars)
+			redactYAMLNode(key, item, redactAllScalars, seqPath)
 		}
 	case yaml.ScalarNode:
 		if redactAllScalars {

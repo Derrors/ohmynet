@@ -67,6 +67,7 @@ type ApplyResponse struct {
 	Mode              string            `json:"mode"`
 	Success           bool              `json:"success"`
 	AfterConfigSHA256 string            `json:"after_config_sha256"`
+	Warnings          []string          `json:"warnings,omitempty"`
 	ReconcileResult   *reconcile.Result `json:"reconcile_result,omitempty"`
 }
 
@@ -135,6 +136,17 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 	if err != nil {
 		return nil, err
 	}
+	// M3：持 proxy 实例锁覆盖「ExecuteProxyFull + 保存已部署记录」整段，
+	// 与 RefreshSource / OnManagedDirectRulesChanged 的锁序（proxy.instanceLock -> managed.instanceLock）保持严格一致，
+	// 防止手动 Apply 与自动应用交错导致旧内容覆盖新的已部署记录。
+	lock := s.instanceLock(inst.Id)
+	lock.Lock()
+	defer lock.Unlock()
+
+	inst, err = s.findInstance(inst.Id)
+	if err != nil {
+		return nil, err
+	}
 	if !inst.GetBool("manage_config") {
 		return nil, ErrManageConfigRequired
 	}
@@ -169,12 +181,24 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 			ReconcileResult:   res,
 		}, err
 	}
+	// M4b A3 / M2：Apply（含 noop Apply 与 proxy_rollback）成功后，将实际部署内容加密保存为已部署记录；
+	// 若保存失败，saveDeployedArtifactLocked 已清空 deployed_ref 并写审计，此处在响应中附带告警，后续 /sub 将按哈希补建。
+	var warnings []string
+	if s.secrets != nil {
+		if _, saveErr := s.saveDeployedArtifactLocked(ctx, actor, ip, inst.Id, pending.mode, pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("failed to persist encrypted deployed proxy artifact", "instance_id", inst.Id, "mode", pending.mode, "error", saveErr)
+			}
+			warnings = append(warnings, fmt.Sprintf("已应用配置，但已部署记录保存失败（旧引用已清空，后续按设备订阅拉取将自动按哈希补建）：%v", saveErr))
+		}
+	}
 	return &ApplyResponse{
 		PlanID:            pending.id,
 		InstanceID:        inst.Id,
 		Mode:              pending.mode,
 		Success:           res == nil || res.Success,
 		AfterConfigSHA256: pending.afterConfigSHA,
+		Warnings:          warnings,
 		ReconcileResult:   res,
 	}, nil
 }
@@ -382,6 +406,11 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 		s.storePendingPlan(pending)
 		return pending.id, true, false, false, "", "", aErr.Error()
 	}
+	if s.secrets != nil {
+		if _, saveErr := s.saveDeployedArtifactLocked(ctx, actor, "127.0.0.1", inst.Id, "owned_auto_apply", pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil && s.logger != nil {
+			s.logger.Warn("failed to persist deployed artifact after owned auto-apply", "instance_id", inst.Id, "error", saveErr)
+		}
+	}
 	return pending.id, false, true, false, "", "", ""
 }
 
@@ -458,6 +487,13 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 		})
 	}
 
+	// M4b §4 #1：若受管 provider 文件无变更，且新旧 config.yaml 在 5 个接管键语义、键序、空键与托管 rule_direct 标记上完全一致
+	// （仅存在受管区内的普通注释差异），保持原 config.yaml 字节不变，使导入后首次预览 Plan 为 noop 且 redacted_config_diff 为空。
+	if equalStringMaps(curManagedProvSHAs, desiredProvSHAs) && semanticEqualManagedConfigs(curCfg, newCfgBytes) {
+		newCfgBytes = curCfg
+		afterCfgSHA = curCfgSHA
+	}
+
 	redactedDiff, err := RedactedUnifiedDiffWithKey(s.redactKey, "current/config.yaml", curCfg, "compiled/config.yaml", newCfgBytes)
 	if err != nil {
 		return nil, err
@@ -529,6 +565,9 @@ func (s *Service) assembleCompileInput(ctx context.Context, instanceID string) (
 	in := CompileInput{
 		PlaceholderKeywords: s.placeholderKeywords,
 		Now:                 s.now().UTC(),
+	}
+	if inst, err := s.findInstance(instanceID); err == nil {
+		in.Layout = decodeJSONField[*ImportLayout](inst, "proxy_import_layout")
 	}
 
 	srcRecs, err := s.listSourceRecords(instanceID)
@@ -727,13 +766,13 @@ func computeSectionChangeSummary(
 		out.Sources = []SourceDiffSummary{}
 	}
 
-	// 2. 策略组增删改统计
-	beforeGroups := extractGroupYAMLByName(beforeCfg)
-	afterGroups := extractGroupYAMLByName(afterCfg)
-	for name, aVal := range afterGroups {
-		if bVal, ok := beforeGroups[name]; !ok {
+	// 2. 策略组增删改统计（按 YAML 语义比较，键序/格式变化不误报为 groups_changed，M4b §4 #1）
+	beforeGroups := extractGroupNodesByName(beforeCfg)
+	afterGroups := extractGroupNodesByName(afterCfg)
+	for name, aNode := range afterGroups {
+		if bNode, ok := beforeGroups[name]; !ok {
 			out.GroupsAdded = append(out.GroupsAdded, name)
-		} else if bVal != aVal {
+		} else if !semanticEqualYAMLNode(bNode, aNode) {
 			out.GroupsChanged = append(out.GroupsChanged, name)
 		}
 	}
@@ -809,28 +848,6 @@ func extractNodeNamesFromProviderYAML(raw []byte) []string {
 	out := make([]string, 0, len(parsed.Nodes))
 	for _, n := range parsed.Nodes {
 		out = append(out, n.Name())
-	}
-	return out
-}
-
-func extractGroupYAMLByName(cfgYAML []byte) map[string]string {
-	out := make(map[string]string)
-	root, _, err := parseRootMappingWithLines(cfgYAML)
-	if err != nil {
-		return out
-	}
-	seq := findYAMLMapValue(root, "proxy-groups")
-	if seq == nil {
-		return out
-	}
-	for _, item := range seq.Content {
-		nameNode := findYAMLMapValue(item, "name")
-		if nameNode == nil || strings.TrimSpace(nameNode.Value) == "" {
-			continue
-		}
-		if b, err := encodeYAMLNode(item); err == nil {
-			out[strings.TrimSpace(nameNode.Value)] = string(b)
-		}
 	}
 	return out
 }

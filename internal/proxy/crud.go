@@ -1519,6 +1519,14 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 			}
 		}
 
+		// 保存导入时的键序与空键元数据到 mihomo_instances.proxy_import_layout（M4b §4 #1，纯结构不含凭据）。
+		if freshInst, findErr := txApp.FindRecordById(migrations.CollectionMihomoInstances, inst.Id); findErr == nil {
+			freshInst.Set("proxy_import_layout", bundle.Layout)
+			if saveErr := txApp.Save(freshInst); saveErr != nil {
+				return saveErr
+			}
+		}
+
 		// 保存 proxy_imports 报告
 		impCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxyImports)
 		if err != nil {
@@ -1595,6 +1603,9 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 			_ = s.secrets.Delete(ctx, actor, ip, sid)
 		}
 	}
+
+	// M10：重新导入成功后清空旧的已部署记录引用并删除对应密钥，避免切回 full 模式后下发导入前的旧记录。
+	s.invalidateDeployedArtifactLocked(ctx, actor, ip, inst.Id)
 
 	dto := recordToImportDTO(impRec)
 	s.recordAudit(ctx, audit.Event{
@@ -1942,12 +1953,12 @@ func validateGroupInput(in GroupInput) error {
 		return fmt.Errorf("%w: unsupported group type %q", ErrInvalidInput, in.Type)
 	}
 	if strings.TrimSpace(in.Filter) != "" {
-		if _, err := regexp.Compile(in.Filter); err != nil {
+		if _, err := compileMihomoGroupFilter(in.Filter, "", ""); err != nil {
 			return fmt.Errorf("%w: invalid group filter regex: %v", ErrInvalidInput, err)
 		}
 	}
 	if strings.TrimSpace(in.ExcludeFilter) != "" {
-		if _, err := regexp.Compile(in.ExcludeFilter); err != nil {
+		if _, err := compileMihomoGroupFilter("", in.ExcludeFilter, ""); err != nil {
 			return fmt.Errorf("%w: invalid group exclude_filter regex: %v", ErrInvalidInput, err)
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -380,7 +381,7 @@ func compareYAMLNodesSemantic(path string, a, b *yaml.Node, res *RoundTripResult
 
 	switch a.Kind {
 	case yaml.ScalarNode:
-		if a.ShortTag() != b.ShortTag() || a.Value != b.Value {
+		if (a.ShortTag() != b.ShortTag() || a.Value != b.Value) && !weakNumericFieldEqual(path, a, b) {
 			res.DisallowedDiffs = append(res.DisallowedDiffs, RoundTripDiffItem{
 				Kind:     "value_mismatch",
 				Path:     path,
@@ -429,6 +430,35 @@ func compareYAMLNodesSemantic(path string, a, b *yaml.Node, res *RoundTripResult
 			compareYAMLNodesSemantic(childPath, av, bv, res)
 		}
 	}
+}
+
+func isWeakNumericField(fieldName string) bool {
+	switch NormalizeMihomoKey(fieldName) {
+	case "port", "alter-id", "alterid", "interval", "tolerance", "timeout", "max-failed-times", "size-limit", "mtu", "version":
+		return true
+	}
+	return false
+}
+
+// weakNumericFieldEqual 兼容 mihomo 对 port: "8389" 等带引号数字字段的弱类型解析（M4b S9）。
+func weakNumericFieldEqual(path string, a, b *yaml.Node) bool {
+	if a == nil || b == nil || a.Kind != yaml.ScalarNode || b.Kind != yaml.ScalarNode {
+		return false
+	}
+	at, bt := a.ShortTag(), b.ShortTag()
+	if !((at == "!!str" && bt == "!!int") || (at == "!!int" && bt == "!!str")) {
+		return false
+	}
+	lastKey := path
+	if idx := strings.LastIndexByte(path, '.'); idx >= 0 {
+		lastKey = path[idx+1:]
+	}
+	if !isWeakNumericField(lastKey) {
+		return false
+	}
+	ai, err1 := strconv.ParseInt(strings.TrimSpace(a.Value), 10, 64)
+	bi, err2 := strconv.ParseInt(strings.TrimSpace(b.Value), 10, 64)
+	return err1 == nil && err2 == nil && ai == bi
 }
 
 func safeDiffDisplayValue(path, val string) string {

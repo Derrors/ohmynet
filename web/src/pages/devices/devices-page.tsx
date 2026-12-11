@@ -1,10 +1,11 @@
 import * as React from "react";
 import { Link } from "react-router-dom";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
   Activity,
   Info,
+  Link2,
   Loader2,
   Pencil,
   Plus,
@@ -16,6 +17,7 @@ import {
 import { toast } from "sonner";
 import { APIError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { listDeviceLinkedSubscriptions } from "@/lib/proxy-api";
 import { trafficApi } from "@/lib/traffic-api";
 import { MANAGED_DEVICES_QUERY_KEY, useManagedDevices } from "@/lib/use-devices";
 import { isValidIP, normalizeIP } from "@/lib/device-ip";
@@ -64,6 +66,78 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+
+function DeviceLinkedSubscriptionsCell({
+  deviceId,
+  isAdmin,
+}: {
+  deviceId: string;
+  isAdmin: boolean;
+}) {
+  const { t } = useTranslation();
+  const subsQuery = useQuery({
+    queryKey: ["proxy", "device-linked-subs", deviceId],
+    queryFn: () => listDeviceLinkedSubscriptions(deviceId),
+    enabled: Boolean(deviceId),
+    retry: false,
+  });
+
+  if (subsQuery.isLoading) {
+    return <span className="text-xs text-muted-foreground">…</span>;
+  }
+
+  const items = subsQuery.data ?? [];
+  if (items.length === 0) {
+    return <span className="text-xs text-muted-foreground">—</span>;
+  }
+
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {items.map((sub) => {
+        const badgeContent = (
+          <Badge
+            variant={sub.enabled ? "outline" : "secondary"}
+            className="text-[11px] gap-1 font-normal"
+          >
+            <Link2 className="w-3 h-3 shrink-0" />
+            <span className="font-medium">{sub.name}</span>
+            <span className="font-mono text-[10px] text-muted-foreground">
+              {sub.token_prefix}…
+            </span>
+            {!sub.enabled && (
+              <span className="text-[10px] text-muted-foreground">
+                ({t("common.disabled")})
+              </span>
+            )}
+          </Badge>
+        );
+        return isAdmin ? (
+          <Link
+            key={sub.id}
+            to={`/proxy/subscriptions?instance=${encodeURIComponent(sub.instance)}`}
+            title={t("devicesPage.linkedSubsTooltip", {
+              instance: sub.instance_name || sub.instance,
+              count: sub.fetch_count,
+            })}
+            className="hover:opacity-80 transition-opacity"
+          >
+            {badgeContent}
+          </Link>
+        ) : (
+          <span
+            key={sub.id}
+            title={t("devicesPage.linkedSubsTooltip", {
+              instance: sub.instance_name || sub.instance,
+              count: sub.fetch_count,
+            })}
+          >
+            {badgeContent}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
 
 export function DevicesPage() {
   const { t } = useTranslation();
@@ -324,6 +398,7 @@ export function DevicesPage() {
                     <TableHead>{t("devicesPage.kind")}</TableHead>
                     <TableHead>{t("devicesPage.ips")}</TableHead>
                     <TableHead>MAC</TableHead>
+                    <TableHead>{t("devicesPage.linkedSubscriptions")}</TableHead>
                     <TableHead>{t("devicesPage.notes")}</TableHead>
                     <TableHead className="text-right">
                       {t("devicesPage.actions")}
@@ -369,6 +444,12 @@ export function DevicesPage() {
                         </TableCell>
                         <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap">
                           {dev.mac || "—"}
+                        </TableCell>
+                        <TableCell className="max-w-[240px]">
+                          <DeviceLinkedSubscriptionsCell
+                            deviceId={dev.id}
+                            isAdmin={isAdmin}
+                          />
                         </TableCell>
                         <TableCell className="text-xs text-muted-foreground max-w-[220px] truncate">
                           {dev.notes || "—"}

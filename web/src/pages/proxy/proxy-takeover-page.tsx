@@ -68,6 +68,7 @@ export function ProxyTakeoverPage() {
 
   const [stripForbidden, setStripForbidden] = useState(false);
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
+  const [applyWarnings, setApplyWarnings] = useState<string[]>([]);
   const [fullFileTargetSnap, setFullFileTargetSnap] =
     useState<ConfigSnapshotSummary | null>(null);
   const [fullFileConfirmed, setFullFileConfirmed] = useState(false);
@@ -152,6 +153,7 @@ export function ProxyTakeoverPage() {
   const previewMut = useMutation({
     mutationFn: () => previewProxyApply(instanceId),
     onSuccess: (res) => {
+      setApplyWarnings([]);
       setPreview(res);
       toast.success(t("proxy.takeover.previewGenerated"));
     },
@@ -181,10 +183,16 @@ export function ProxyTakeoverPage() {
 
   const applyMut = useMutation({
     mutationFn: (planId: string) => applyProxyPlan(instanceId, planId),
-    onSuccess: () => {
+    onSuccess: (res) => {
       setPreview(null);
+      const warns = res.warnings ?? [];
+      setApplyWarnings(warns);
       invalidateAll();
-      toast.success(t("proxy.takeover.applySuccess"));
+      if (warns.length > 0) {
+        toast.warning(t("proxy.takeover.applySuccessWithWarnings"));
+      } else {
+        toast.success(t("proxy.takeover.applySuccess"));
+      }
     },
     onError: (err: Error) => {
       toast.error(err.message);
@@ -552,6 +560,34 @@ export function ProxyTakeoverPage() {
         </CardHeader>
 
         <CardContent className="space-y-4">
+          {applyWarnings.length > 0 && (
+            <div
+              role="alert"
+              className="rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-medium text-amber-900 dark:text-amber-200">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>{t("proxy.takeover.applyWarningsTitle")}</span>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 px-2 text-xs"
+                  onClick={() => setApplyWarnings([])}
+                >
+                  {t("common.close")}
+                </Button>
+              </div>
+              <ul className="list-disc list-inside space-y-1 text-xs text-amber-900 dark:text-amber-200">
+                {applyWarnings.map((w, idx) => (
+                  <li key={idx}>{w}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {!preview ? (
             <p className="text-sm text-muted-foreground">
               {t("proxy.takeover.noPreviewYet")}

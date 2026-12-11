@@ -46,6 +46,8 @@ type ServiceConfig struct {
 	Logger     *slog.Logger
 	PlanTTL    time.Duration
 	Now        func() time.Time
+	// RedactKey 为安装级脱敏 HMAC 密钥（由组合根从 MasterKey 派生后注入，未注入时由 core/redact 回退进程随机密钥）。
+	RedactKey []byte
 }
 
 type actorCtxKey struct{}
@@ -155,13 +157,17 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		nowFn = time.Now
 	}
 
+	cfgClient := newConfigClient(cfg.NetMgr)
+	if len(cfg.RedactKey) > 0 {
+		cfgClient.setRedactKey(cfg.RedactKey)
+	}
 	svc := &Service{
 		app:               cfg.App,
 		secrets:           cfg.Secrets,
 		snapshots:         cfg.Snapshots,
 		audit:             cfg.Audit,
 		reconciler:        cfg.Reconciler,
-		client:            newConfigClient(cfg.NetMgr),
+		client:            cfgClient,
 		logger:            logger,
 		planTTL:           planTTL,
 		now:               nowFn,

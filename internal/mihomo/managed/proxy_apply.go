@@ -21,10 +21,13 @@ import (
 )
 
 // ProxyApplyState 持久化在 mihomo_instances.last_proxy_apply_state 中，
-// 记录上次成功 Apply 写入的 ohmynet 托管 provider 文件清单（M9）与各文件节点数基线（B4）。
+// 记录上次成功 Apply 写入的 ohmynet 托管 provider 文件清单（M9）、各文件节点数基线（B4）
+// 以及 M4b A3 加密已部署记录的密钥库引用（绝不存明文）。
 type ProxyApplyState struct {
 	ManagedProviderFiles []string       `json:"managed_provider_files,omitempty"`
 	ProviderNodeCounts   map[string]int `json:"provider_node_counts,omitempty"`
+	DeployedRef          string         `json:"deployed_ref,omitempty"`
+	DeployedAt           string         `json:"deployed_at,omitempty"`
 }
 
 // DecodeProxyApplyState 解析 mihomo_instances.last_proxy_apply_state JSON 字段。
@@ -332,6 +335,16 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 		if !mapsEqualString(origProvSHAs, spec.ExpectedProviderSHA256) {
 			return nil, fmt.Errorf("%w: provider files were modified externally since plan preview", ErrConfigModifiedExternally)
 		}
+		// M4b §4 #1 / A3 / M10：导入或重新导入后首次 Apply 为 noop 时，磁盘哈希已核对与 Plan 完全一致，
+		// 同步更新 last_proxy_apply_sha256 为当前哈希，使后续 D6 自动应用与设备订阅已部署记录均可正常衔接。
+		if strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")) != afterConfigSHA {
+			if freshInst, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id); findErr == nil {
+				freshInst.Set("last_proxy_apply_sha256", afterConfigSHA)
+				if saveErr := s.app.Save(freshInst); saveErr != nil {
+					s.logger.Warn("failed to sync last_proxy_apply_sha256 on noop apply", "instance_id", inst.Id, "error", saveErr)
+				}
+			}
+		}
 	}
 
 	execCtx := context.WithValue(withActor(ctx, actor), proxyFullExecCtxKey{}, payload)
@@ -595,10 +608,13 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 		_ = fs.SyncDir(provDir)
 	}
 
-	// B4 / M9：构造本次成功 Apply 后的托管文件清单与各 provider 文件节点数基线，持久化到 mihomo_instances。
+	// B4 / M9 / M4b A3：构造本次成功 Apply 后的托管文件清单与各 provider 文件节点数基线，
+	// 保留既有 deployed_ref/deployed_at（随后由 proxy 模块更新为本次加密已部署记录），持久化到 mihomo_instances。
 	nextApplyState := ProxyApplyState{
 		ManagedProviderFiles: desiredNames,
 		ProviderNodeCounts:   make(map[string]int, len(desiredNames)),
+		DeployedRef:          prevApplyState.DeployedRef,
+		DeployedAt:           prevApplyState.DeployedAt,
 	}
 	for _, fn := range desiredNames {
 		nextApplyState.ProviderNodeCounts[fn] = countYAMLProviderNodes(spec.DesiredProviderFiles[fn])

@@ -435,13 +435,13 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		}
 	}
 
-	// 验证 M4a 集合（1700000010）
+	// 验证 M4a/M4b 集合（1700000010 / 1700000011）
 	if col, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err != nil {
 		t.Fatalf("mihomo_instances collection missing: %v", err)
 	} else {
-		for _, f := range []string{"proxy_mode", "auto_apply_subscriptions", "last_proxy_apply_sha256"} {
+		for _, f := range []string{"proxy_mode", "auto_apply_subscriptions", "last_proxy_apply_sha256", "speedtest_url", "proxy_import_layout"} {
 			if col.Fields.GetByName(f) == nil {
-				t.Fatalf("mihomo_instances missing M4a field %q", f)
+				t.Fatalf("mihomo_instances missing M4a/M4b field %q", f)
 			}
 		}
 	}
@@ -453,18 +453,20 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		migrations.CollectionProxyRuleProviders,
 		migrations.CollectionProxyRules,
 		migrations.CollectionProxyImports,
+		migrations.CollectionProxyDeviceSubscriptions,
 	} {
 		if _, err := app.FindCollectionByNameOrId(colName); err != nil {
-			t.Fatalf("expected M4a collection %s: %v", colName, err)
+			t.Fatalf("expected M4a/M4b collection %s: %v", colName, err)
 		}
 	}
 
-	// 验证回滚后再迁移可正常执行（含 M4a 至 M0 共 10 份迁移）。
+	// 验证回滚后再迁移可正常执行（含 M4b 至 M0 共 11 份迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(10); err != nil {
+	if _, err := runner.Down(11); err != nil {
 		t.Fatalf("migration down: %v", err)
 	}
 	for _, colName := range []string{
+		migrations.CollectionProxyDeviceSubscriptions,
 		migrations.CollectionProxyImports,
 		migrations.CollectionProxyRules,
 		migrations.CollectionProxyRuleProviders,
@@ -898,9 +900,9 @@ func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	}
 
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	// 先回滚最新迁移（1700000010_m4a_proxy）及 M3d 迁移（1700000009_m3d_exposure）。
-	if _, err := runner.Down(2); err != nil {
-		t.Fatalf("down M4a+M3d migrations: %v", err)
+	// 先回滚 M4b（1700000011）、M4a（1700000010）及 M3d 迁移（1700000009_m3d_exposure）。
+	if _, err := runner.Down(3); err != nil {
+		t.Fatalf("down M4b+M4a+M3d migrations: %v", err)
 	}
 
 	if _, err := app.FindRecordById(migrations.CollectionIPSources, manual.Id); err != nil {

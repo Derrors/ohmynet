@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/url"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -103,6 +102,7 @@ type CompileInput struct {
 	RuleProviders       []CompileRuleProviderInput
 	Rules               []CompileRuleInput
 	ManagedDirectRules  []ManagedDirectRule
+	Layout              *ImportLayout // 导入时提取的键序/空键/风格元数据（M4b §4 #1，可空）
 	PlaceholderKeywords []string
 	Now                 time.Time
 }
@@ -687,42 +687,86 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 	out.ManagedRuleLines = managedLines
 	out.ExpectedRuleCount = len(managedLines) + len(validUserRules)
 
-	// 7. 渲染 5 个顶层键的确定性 YAML 块。
+	// 7. 渲染 5 个顶层键的确定性 YAML 块（保留导入时的原始键序、空键占位与风格，M4b §4 #1）。
+	renderEmptyIfImported := func(secKey string) {
+		if in.Layout == nil || in.Layout.EmptySections == nil {
+			return
+		}
+		if lit, ok := in.Layout.EmptySections[secKey]; ok {
+			if lit == "" {
+				out.Sections[secKey] = secKey + ":"
+			} else {
+				out.Sections[secKey] = secKey + ": " + lit
+			}
+			out.SectionPresent[secKey] = true
+		}
+	}
+
 	if len(activeManualNodes) > 0 {
-		s, err := renderTopLevelProxiesYAML(activeManualNodes)
+		var fmts map[string]*YAMLFormatNode
+		if in.Layout != nil {
+			fmts = in.Layout.ManualNodes
+		}
+		s, err := renderTopLevelProxiesYAMLWithLayout(activeManualNodes, fmts)
 		if err != nil {
 			return nil, err
 		}
 		out.Sections["proxies"] = s
 		out.SectionPresent["proxies"] = true
+	} else {
+		renderEmptyIfImported("proxies")
 	}
 	if len(compiledProviders) > 0 {
-		s, err := renderTopLevelNamedMappingYAML("proxy-providers", compiledProviders, providerFieldOrder)
+		var fmts map[string]*YAMLFormatNode
+		if in.Layout != nil {
+			fmts = in.Layout.Providers
+		}
+		s, err := renderTopLevelNamedMappingYAMLWithLayout("proxy-providers", compiledProviders, providerFieldOrder, fmts)
 		if err != nil {
 			return nil, err
 		}
 		out.Sections["proxy-providers"] = s
 		out.SectionPresent["proxy-providers"] = true
+	} else {
+		renderEmptyIfImported("proxy-providers")
 	}
 	if len(compiledGroups) > 0 {
-		s, err := renderTopLevelGroupsYAML(compiledGroups)
+		var fmts map[string]*YAMLFormatNode
+		if in.Layout != nil {
+			fmts = in.Layout.Groups
+		}
+		s, err := renderTopLevelGroupsYAMLWithLayout(compiledGroups, fmts)
 		if err != nil {
 			return nil, err
 		}
 		out.Sections["proxy-groups"] = s
 		out.SectionPresent["proxy-groups"] = true
+	} else {
+		renderEmptyIfImported("proxy-groups")
 	}
 	if len(compiledRuleProviders) > 0 {
-		s, err := renderTopLevelNamedMappingYAML("rule-providers", compiledRuleProviders, ruleProviderFieldOrder)
+		var fmts map[string]*YAMLFormatNode
+		if in.Layout != nil {
+			fmts = in.Layout.RuleProviders
+		}
+		s, err := renderTopLevelNamedMappingYAMLWithLayout("rule-providers", compiledRuleProviders, ruleProviderFieldOrder, fmts)
 		if err != nil {
 			return nil, err
 		}
 		out.Sections["rule-providers"] = s
 		out.SectionPresent["rule-providers"] = true
+	} else {
+		renderEmptyIfImported("rule-providers")
 	}
 	if len(managedLines) > 0 || len(validUserRules) > 0 {
-		out.Sections["rules"] = renderTopLevelRulesYAML(managedLines, validUserRules)
+		var ruleStyles map[string]uint32
+		if in.Layout != nil {
+			ruleStyles = in.Layout.RuleStyles
+		}
+		out.Sections["rules"] = renderTopLevelRulesYAMLWithLayout(managedLines, validUserRules, ruleStyles)
 		out.SectionPresent["rules"] = true
+	} else {
+		renderEmptyIfImported("rules")
 	}
 
 	return out, nil
@@ -790,44 +834,37 @@ func checkGroupFilterEmptiness(
 	sourceNodes map[string][]ProxyNode,
 	warnings *[]CompileWarning,
 ) error {
-	var filterRe, excludeRe *regexp.Regexp
-	var err error
-	if strings.TrimSpace(g.Filter) != "" {
-		filterRe, err = regexp.Compile(g.Filter)
-		if err != nil {
-			return fmt.Errorf("%w: group %q invalid filter regex %q: %v", ErrCompileFailed, g.Name, g.Filter, err)
-		}
+	if strings.TrimSpace(g.Filter) == "" && strings.TrimSpace(g.ExcludeFilter) == "" {
+		return nil
 	}
-	if strings.TrimSpace(g.ExcludeFilter) != "" {
-		excludeRe, err = regexp.Compile(g.ExcludeFilter)
-		if err != nil {
-			return fmt.Errorf("%w: group %q invalid exclude-filter regex %q: %v", ErrCompileFailed, g.Name, g.ExcludeFilter, err)
-		}
+	gf, err := compileMihomoGroupFilter(g.Filter, g.ExcludeFilter, "")
+	if err != nil {
+		return fmt.Errorf("%w: group %q invalid filter/exclude-filter regex: %v", ErrCompileFailed, g.Name, err)
 	}
-	if (filterRe == nil && excludeRe == nil) || len(validUse) == 0 || len(validMembers) > 0 {
+	if len(validUse) == 0 || len(validMembers) > 0 {
 		return nil
 	}
 	// 仅当该组引用的所有 provider 均为 ohmynet 已知节点集合（非 passthrough_http）时才统计过滤结果。
-	totalCandidates := 0
-	matched := 0
+	var candidateNames []string
+	nodeTypes := make(map[string]string)
 	for _, u := range validUse {
 		if sourceKinds[u] == SourceKindPassthroughHTTP {
 			return nil
 		}
-		nodes := sourceNodes[u]
-		totalCandidates += len(nodes)
-		for _, n := range nodes {
+		for _, n := range sourceNodes[u] {
 			name := n.Name()
-			if filterRe != nil && !filterRe.MatchString(name) {
-				continue
-			}
-			if excludeRe != nil && excludeRe.MatchString(name) {
-				continue
-			}
-			matched++
+			candidateNames = append(candidateNames, name)
+			nodeTypes[name] = n.Type()
 		}
 	}
-	if totalCandidates > 0 && matched == 0 {
+	if len(candidateNames) == 0 {
+		return nil
+	}
+	matched, err := gf.apply(candidateNames, nodeTypes)
+	if err != nil {
+		return fmt.Errorf("%w: group %q filter/exclude-filter evaluation failed: %v", ErrCompileFailed, g.Name, err)
+	}
+	if len(matched) == 0 {
 		*warnings = append(*warnings, CompileWarning{
 			Code:    "group_filter_empty",
 			Message: fmt.Sprintf("proxy group %q matched 0 nodes after filter/exclude-filter", g.Name),
@@ -924,21 +961,38 @@ func renderProviderFileYAML(nodes []ProxyNode) ([]byte, error) {
 	return encodeYAMLNode(root)
 }
 
-func renderTopLevelProxiesYAML(nodes []ProxyNode) (string, error) {
-	b, err := renderProviderFileYAML(nodes)
+func renderTopLevelProxiesYAMLWithLayout(nodes []ProxyNode, fmts map[string]*YAMLFormatNode) (string, error) {
+	root := &yaml.Node{Kind: yaml.MappingNode}
+	seq := &yaml.Node{Kind: yaml.SequenceNode}
+	for _, n := range nodes {
+		var fn *YAMLFormatNode
+		if fmts != nil {
+			fn = fmts[n.Name()]
+		}
+		seq.Content = append(seq.Content, buildOrderedMapNodeWithFormat(map[string]any(n), proxyNodeFieldOrder, fn))
+	}
+	root.Content = append(root.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "proxies"},
+		seq,
+	)
+	b, err := encodeYAMLNode(root)
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimRight(string(b), "\n"), nil
 }
 
-func renderTopLevelNamedMappingYAML(topKey string, entries []namedMapEntry, fieldOrder []string) (string, error) {
+func renderTopLevelNamedMappingYAMLWithLayout(topKey string, entries []namedMapEntry, fieldOrder []string, fmts map[string]*YAMLFormatNode) (string, error) {
 	root := &yaml.Node{Kind: yaml.MappingNode}
 	outer := &yaml.Node{Kind: yaml.MappingNode}
 	for _, ent := range entries {
+		var fn *YAMLFormatNode
+		if fmts != nil {
+			fn = fmts[ent.Name]
+		}
 		outer.Content = append(outer.Content,
 			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: ent.Name},
-			buildOrderedMapNode(ent.Value, fieldOrder),
+			buildOrderedMapNodeWithFormat(ent.Value, fieldOrder, fn),
 		)
 	}
 	root.Content = append(root.Content,
@@ -952,11 +1006,17 @@ func renderTopLevelNamedMappingYAML(topKey string, entries []namedMapEntry, fiel
 	return strings.TrimRight(string(b), "\n"), nil
 }
 
-func renderTopLevelGroupsYAML(groups []map[string]any) (string, error) {
+func renderTopLevelGroupsYAMLWithLayout(groups []map[string]any, fmts map[string]*YAMLFormatNode) (string, error) {
 	root := &yaml.Node{Kind: yaml.MappingNode}
 	seq := &yaml.Node{Kind: yaml.SequenceNode}
 	for _, g := range groups {
-		seq.Content = append(seq.Content, buildOrderedMapNode(g, groupFieldOrder))
+		var fn *YAMLFormatNode
+		if fmts != nil {
+			if gName, _ := g["name"].(string); gName != "" {
+				fn = fmts[gName]
+			}
+		}
+		seq.Content = append(seq.Content, buildOrderedMapNodeWithFormat(g, groupFieldOrder, fn))
 	}
 	root.Content = append(root.Content,
 		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "proxy-groups"},
@@ -969,7 +1029,7 @@ func renderTopLevelGroupsYAML(groups []map[string]any) (string, error) {
 	return strings.TrimRight(string(b), "\n"), nil
 }
 
-func renderTopLevelRulesYAML(managedLines, userRules []string) string {
+func renderTopLevelRulesYAMLWithLayout(managedLines, userRules []string, ruleStyles map[string]uint32) string {
 	var buf strings.Builder
 	buf.WriteString("rules:\n")
 	for _, ml := range managedLines {
@@ -979,6 +1039,13 @@ func renderTopLevelRulesYAML(managedLines, userRules []string) string {
 	}
 	for _, ur := range userRules {
 		buf.WriteString("  - ")
+		if ruleStyles != nil {
+			if st, ok := ruleStyles[ur]; ok && st != 0 {
+				buf.WriteString(renderYAMLScalarInlineWithStyle(ur, st))
+				buf.WriteByte('\n')
+				continue
+			}
+		}
 		buf.WriteString(renderYAMLScalarInline(ur))
 		buf.WriteByte('\n')
 	}

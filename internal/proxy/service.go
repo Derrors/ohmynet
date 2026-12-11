@@ -16,6 +16,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
 
@@ -34,6 +35,7 @@ type SecretStore interface {
 	Update(ctx context.Context, actor, ip, id string, in secret.UpdateInput) (*secret.Metadata, error)
 	Delete(ctx context.Context, actor, ip, id string) error
 	Get(ctx context.Context, id string) (*secret.Metadata, error)
+	List(ctx context.Context) ([]secret.Metadata, error)
 	Resolve(ctx context.Context, id string) (string, error)
 }
 
@@ -86,10 +88,12 @@ type MihomoConfigBridge interface {
 	ListUnknownProviderFiles(ctx context.Context, instanceID string, desiredFiles map[string]bool) ([]string, error)
 }
 
-// ProxyApplyState 映射 mihomo_instances.last_proxy_apply_state 字段（B4 节点数基线 / M9 托管文件清单）。
+// ProxyApplyState 映射 mihomo_instances.last_proxy_apply_state 字段（B4 节点数基线 / M9 托管文件清单 / M4b A3 已部署记录引用）。
 type ProxyApplyState struct {
 	ManagedProviderFiles []string       `json:"managed_provider_files,omitempty"`
 	ProviderNodeCounts   map[string]int `json:"provider_node_counts,omitempty"`
+	DeployedRef          string         `json:"deployed_ref,omitempty"`
+	DeployedAt           string         `json:"deployed_at,omitempty"`
 }
 
 // ServiceConfig 配置 proxy 模块服务。
@@ -100,6 +104,9 @@ type ServiceConfig struct {
 	Secrets             SecretStore
 	Audit               audit.Recorder
 	MihomoConfig        MihomoConfigBridge
+	RuntimeConsole      RuntimeConsoleBridge
+	UserLookup          func(userID string) (tokenKey string, ok bool)
+	DeviceLookup        func(ctx context.Context, deviceID string) (name string, exists bool, err error)
 	Notifier            Notifier
 	Fetcher             *SubscriptionFetcher
 	PlaceholderKeywords []string
@@ -108,7 +115,7 @@ type ServiceConfig struct {
 	Now                 func() time.Time
 }
 
-// Service 管理 M4a 代理配置（订阅、快照、手动节点、策略组、规则、导入往返校验、预览、Apply 与定时刷新）。
+// Service 管理 M4a/M4b 代理配置（订阅、快照、手动节点、策略组、规则、导入往返校验、预览、Apply、控制台与按设备订阅）。
 type Service struct {
 	app                 core.App
 	masterKey           *secret.MasterKey
@@ -116,12 +123,21 @@ type Service struct {
 	secrets             SecretStore
 	audit               audit.Recorder
 	mihomoConfig        MihomoConfigBridge
+	runtimeConsole      RuntimeConsoleBridge
+	userLookup          func(userID string) (tokenKey string, ok bool)
+	deviceLookup        func(ctx context.Context, deviceID string) (name string, exists bool, err error)
 	notifier            Notifier
 	fetcher             *SubscriptionFetcher
 	placeholderKeywords []string
 	logger              *slog.Logger
 	planTTL             time.Duration
 	now                 func() time.Time
+
+	console                *consoleState
+	subLimit               *subFailRateLimiter
+	subPanic               func()              // 仅供 A4 内部单测注入 /sub/ handler panic 验证脱敏恢复
+	beforeSaveDeployedHook func(instID string) // 仅供 M3 内部单测注入 Apply 与自动应用交错同步点
+	beforeSubFetchUpdate   func(subID string)  // 仅供 B2 内部单测在拉取统计定向 UPDATE 前注入并发轮换/停用
 
 	instLocksMu sync.Mutex
 	instLocks   map[string]*sync.Mutex
@@ -216,24 +232,31 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		secrets:             cfg.Secrets,
 		audit:               cfg.Audit,
 		mihomoConfig:        cfg.MihomoConfig,
+		runtimeConsole:      cfg.RuntimeConsole,
+		userLookup:          cfg.UserLookup,
+		deviceLookup:        cfg.DeviceLookup,
 		notifier:            notifier,
 		fetcher:             fetcher,
 		placeholderKeywords: append([]string(nil), cfg.PlaceholderKeywords...),
 		logger:              logger,
 		planTTL:             planTTL,
 		now:                 nowFn,
+		console:             newConsoleState(),
+		subLimit:            newSubFailRateLimiter(subRateLimiterMaxKeys),
 		instLocks:           make(map[string]*sync.Mutex),
 		plans:               make(map[string]*pendingProxyPlan),
 	}, nil
 }
 
-// InstanceProxyStatus 汇总单个 mihomo 实例的代理接管状态（供实例接管页与 Exposure 页展示）。
+// InstanceProxyStatus 汇总单个 mihomo 实例的代理接管状态（供实例接管页、控制台与 Exposure 页展示）。
 type InstanceProxyStatus struct {
 	InstanceID             string       `json:"instance_id"`
 	InstanceName           string       `json:"instance_name"`
 	ManageConfig           bool         `json:"manage_config"`
 	ProxyMode              string       `json:"proxy_mode"`
 	AutoApplySubscriptions bool         `json:"auto_apply_subscriptions"`
+	SpeedtestURL           string       `json:"speedtest_url,omitempty"`
+	EffectiveSpeedtestURL  string       `json:"effective_speedtest_url"`
 	LastProxyApplySHA256   string       `json:"last_proxy_apply_sha256,omitempty"`
 	CurrentConfigSHA256    string       `json:"current_config_sha256,omitempty"`
 	ExternallyModified     bool         `json:"externally_modified"`
@@ -253,12 +276,19 @@ func (s *Service) GetInstanceStatus(ctx context.Context, instanceID string) (*In
 		return nil, err
 	}
 	mode := normalizeProxyMode(inst.GetString("proxy_mode"))
+	speedtestURL := strings.TrimSpace(inst.GetString("speedtest_url"))
+	effectiveSpeedtestURL := speedtestURL
+	if effectiveSpeedtestURL == "" {
+		effectiveSpeedtestURL = mihomo.DefaultSpeedtestURL
+	}
 	st := &InstanceProxyStatus{
 		InstanceID:             inst.Id,
 		InstanceName:           inst.GetString("name"),
 		ManageConfig:           inst.GetBool("manage_config"),
 		ProxyMode:              mode,
 		AutoApplySubscriptions: inst.GetBool("auto_apply_subscriptions"),
+		SpeedtestURL:           speedtestURL,
+		EffectiveSpeedtestURL:  effectiveSpeedtestURL,
 		LastProxyApplySHA256:   strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")),
 	}
 
@@ -325,14 +355,23 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 	if err != nil {
 		return nil, err
 	}
+	lock := s.instanceLock(inst.Id)
+	lock.Lock()
+	inst, err = s.findInstance(inst.Id)
+	if err != nil {
+		lock.Unlock()
+		return nil, err
+	}
 	prevMode := normalizeProxyMode(inst.GetString("proxy_mode"))
 
 	if mode == ProxyModeFull {
 		if !inst.GetBool("manage_config") {
+			lock.Unlock()
 			return nil, ErrManageConfigRequired
 		}
 		latestImp, err := s.latestImportRecord(inst.Id)
 		if err != nil || latestImp == nil || !latestImp.GetBool("round_trip_ok") {
+			lock.Unlock()
 			return nil, fmt.Errorf("%w: latest import must pass round-trip equivalence check before enabling full mode", ErrImportRequired)
 		}
 		// M4 #3：切换 full 模式前核对当前磁盘 config.yaml 哈希是否仍等于最近一次通过往返校验的导入哈希；
@@ -340,10 +379,12 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 		if s.mihomoConfig != nil {
 			_, curSHA, _, _, rErr := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
 			if rErr != nil {
+				lock.Unlock()
 				return nil, fmt.Errorf("read current config before enabling full mode: %w", rErr)
 			}
 			impSHA := strings.TrimSpace(latestImp.GetString("source_sha256"))
 			if impSHA == "" || curSHA != impSHA {
+				lock.Unlock()
 				return nil, fmt.Errorf("%w: config file changed since last import (imported=%s, current=%s); please re-import before enabling full mode", ErrImportRequired, impSHA, curSHA)
 			}
 			if strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")) == "" {
@@ -353,12 +394,29 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 	}
 
 	inst.Set("proxy_mode", mode)
+	var oldDeployedRef string
 	if mode == ProxyModeOff {
 		inst.Set("auto_apply_subscriptions", false)
+		// M10：切出 full 模式时清空 deployed_ref 并删除对应加密记录，避免后续重导再切回 full 下发旧记录。
+		st := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+		if strings.TrimSpace(st.DeployedRef) != "" || st.DeployedAt != "" {
+			oldDeployedRef = strings.TrimSpace(st.DeployedRef)
+			st.DeployedRef = ""
+			st.DeployedAt = ""
+			inst.Set("last_proxy_apply_state", st)
+		}
 	}
 	if err := s.app.Save(inst); err != nil {
+		lock.Unlock()
 		return nil, fmt.Errorf("update instance proxy_mode: %w", err)
 	}
+	if mode == ProxyModeOff {
+		if oldDeployedRef != "" && s.secrets != nil {
+			_ = s.secrets.Delete(ctx, actor, ip, oldDeployedRef)
+		}
+		s.cleanupDeployedArtifactSecrets(ctx, actor, ip, inst.Id, "")
+	}
+	lock.Unlock()
 
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
@@ -375,30 +433,59 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 	return s.GetInstanceStatus(ctx, inst.Id)
 }
 
-// UpdateInstanceSettings 更新实例级代理设置（目前为 auto_apply_subscriptions，D6）。
+// InstanceSettingsInput 表示实例级代理设置的部分更新输入（M4a D6 + M4b A2）。
+type InstanceSettingsInput struct {
+	AutoApplySubscriptions *bool   `json:"auto_apply_subscriptions,omitempty"`
+	SpeedtestURL           *string `json:"speedtest_url,omitempty"`
+}
+
+// UpdateInstanceSettings 更新实例级 auto_apply_subscriptions 设置（保留 M4a 既有签名兼容性）。
 func (s *Service) UpdateInstanceSettings(ctx context.Context, actor, ip, instanceID string, autoApplySubs bool) (*InstanceProxyStatus, error) {
+	return s.ApplyInstanceSettings(ctx, actor, ip, instanceID, InstanceSettingsInput{
+		AutoApplySubscriptions: &autoApplySubs,
+	})
+}
+
+// ApplyInstanceSettings 更新实例级代理设置（auto_apply_subscriptions 与 speedtest_url，M4b A2）。
+func (s *Service) ApplyInstanceSettings(ctx context.Context, actor, ip, instanceID string, in InstanceSettingsInput) (*InstanceProxyStatus, error) {
 	inst, err := s.findInstance(instanceID)
 	if err != nil {
 		return nil, err
 	}
-	if autoApplySubs && normalizeProxyMode(inst.GetString("proxy_mode")) != ProxyModeFull {
-		return nil, fmt.Errorf("%w: auto_apply_subscriptions requires proxy_mode=full", ErrReadOnlyMode)
+	if in.AutoApplySubscriptions == nil && in.SpeedtestURL == nil {
+		return nil, fmt.Errorf("%w: at least one setting field is required", ErrInvalidInput)
 	}
-	prev := inst.GetBool("auto_apply_subscriptions")
-	inst.Set("auto_apply_subscriptions", autoApplySubs)
+	detail := map[string]any{
+		"instance_name": inst.GetString("name"),
+	}
+	if in.AutoApplySubscriptions != nil {
+		autoApplySubs := *in.AutoApplySubscriptions
+		if autoApplySubs && normalizeProxyMode(inst.GetString("proxy_mode")) != ProxyModeFull {
+			return nil, fmt.Errorf("%w: auto_apply_subscriptions requires proxy_mode=full", ErrReadOnlyMode)
+		}
+		prev := inst.GetBool("auto_apply_subscriptions")
+		inst.Set("auto_apply_subscriptions", autoApplySubs)
+		detail["auto_apply_subscriptions"] = map[string]bool{"from": prev, "to": autoApplySubs}
+	}
+	if in.SpeedtestURL != nil {
+		cleanURL, vErr := mihomo.ValidateSpeedtestURL(*in.SpeedtestURL, true)
+		if vErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidInput, vErr)
+		}
+		prevURL := strings.TrimSpace(inst.GetString("speedtest_url"))
+		inst.Set("speedtest_url", cleanURL)
+		detail["speedtest_url"] = map[string]string{"from": prevURL, "to": cleanURL}
+	}
 	if err := s.app.Save(inst); err != nil {
-		return nil, fmt.Errorf("update auto_apply_subscriptions: %w", err)
+		return nil, fmt.Errorf("update proxy instance settings: %w", err)
 	}
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: "proxy.instance.settings",
 		Target: inst.Id,
 		Result: audit.ResultOK,
-		Detail: map[string]any{
-			"instance_name":            inst.GetString("name"),
-			"auto_apply_subscriptions": map[string]bool{"from": prev, "to": autoApplySubs},
-		},
-		IP: ip,
+		Detail: detail,
+		IP:     ip,
 	})
 	return s.GetInstanceStatus(ctx, inst.Id)
 }
@@ -423,6 +510,10 @@ func (s *Service) OnInstanceConfigPathChanged(instanceID string) {
 	for _, r := range recs {
 		r.Set("round_trip_ok", false)
 		_ = s.app.Save(r)
+	}
+	if inst, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, id); findErr == nil {
+		inst.Set("proxy_import_layout", nil)
+		_ = s.app.Save(inst)
 	}
 }
 
@@ -453,6 +544,17 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 			}
 		}
 	}
+	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err == nil {
+		var insts []*core.Record
+		if err := s.app.RecordQuery(col).All(&insts); err == nil {
+			for _, inst := range insts {
+				st := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+				if strings.TrimSpace(st.DeployedRef) == sid {
+					refs = append(refs, fmt.Sprintf("proxy_deployed_artifact:%s", inst.GetString("name")))
+				}
+			}
+		}
+	}
 	return refs, nil
 }
 
@@ -480,6 +582,7 @@ func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, 
 		}
 	}
 	for _, colName := range []string{
+		migrations.CollectionProxyDeviceSubscriptions,
 		migrations.CollectionProxyImports,
 		migrations.CollectionProxyRules,
 		migrations.CollectionProxyRuleProviders,
@@ -506,6 +609,9 @@ func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, 
 		}
 	}
 	s.plansMu.Unlock()
+
+	// M9：删除 mihomo 实例后清理密钥库中属于该实例的加密已部署记录（proxy-deployed-<id>*），不留孤儿密钥。
+	s.cleanupDeployedArtifactSecrets(ctx, audit.SystemActor(ModuleName), "127.0.0.1", id, "")
 
 	s.recordAudit(ctx, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),

@@ -316,6 +316,7 @@ export interface MihomoInstanceDTO {
   id: string;
   name: string;
   controller_url: string;
+  controller_url_needs_resave?: boolean;
   secret: string;
   secret_name?: string;
   config_path: string;
@@ -325,6 +326,7 @@ export interface MihomoInstanceDTO {
   proxy_mode?: "off" | "full";
   auto_apply_subscriptions?: boolean;
   last_proxy_apply_sha256?: string;
+  speedtest_url?: string;
   enabled: boolean;
   collect_traffic: boolean;
   created: string;
@@ -339,6 +341,7 @@ export interface MihomoInstanceInput {
   reload_path?: string | null;
   manage_config?: boolean;
   auto_apply_owned?: boolean;
+  speedtest_url?: string | null;
   enabled?: boolean;
   collect_traffic?: boolean;
 }

@@ -21,11 +21,12 @@ import (
 
 // AutoApplyCheckResult 描述 D6 订阅自动应用的三个条件检查结论。
 type AutoApplyCheckResult struct {
-	Enabled  bool   `json:"enabled"`
-	Eligible bool   `json:"eligible"`
-	Applied  bool   `json:"applied"`
-	Reason   string `json:"reason,omitempty"`
-	PlanID   string `json:"plan_id,omitempty"`
+	Enabled  bool     `json:"enabled"`
+	Eligible bool     `json:"eligible"`
+	Applied  bool     `json:"applied"`
+	Reason   string   `json:"reason,omitempty"`
+	PlanID   string   `json:"plan_id,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // RefreshResult 描述单次订阅源刷新的结果（凭据不出现在任何字段中）。
@@ -419,8 +420,19 @@ func (s *Service) evaluateAndMaybeAutoApplySubscriptionLocked(
 		out.Reason = fmt.Sprintf("auto apply execution failed: %v", applyErr)
 		return out
 	}
+	if s.secrets != nil {
+		if _, saveErr := s.saveDeployedArtifactLocked(ctx, audit.SystemActor(ModuleName), "127.0.0.1", inst.Id, "subscription_auto_apply", pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("failed to persist deployed artifact after subscription auto-apply", "instance_id", inst.Id, "error", saveErr)
+			}
+			out.Warnings = append(out.Warnings, fmt.Sprintf("订阅已自动应用，但已部署记录保存失败（旧引用已清空，后续拉取将按哈希补建）：%v", saveErr))
+		}
+	}
 	out.Applied = true
 	out.Reason = "auto-applied subscription update"
+	if len(out.Warnings) > 0 {
+		out.Reason = "auto-applied subscription update (warning: deployed artifact save failed; cleared stale ref for hash backfill)"
+	}
 	return out
 }
 
@@ -549,7 +561,7 @@ func (s *Service) StartScheduler(ctx context.Context) {
 	}()
 }
 
-// Stop 停止定时刷新调度器并等待退出。
+// Stop 停止定时刷新调度器及活跃控制台日志 WebSocket 客户端并等待退出。
 func (s *Service) Stop() {
 	s.schedMu.Lock()
 	cancel := s.schedCancel
@@ -563,6 +575,7 @@ func (s *Service) Stop() {
 	if done != nil {
 		<-done
 	}
+	s.closeConsoleLogsWS()
 }
 
 func (s *Service) runDueRefreshes(ctx context.Context) {

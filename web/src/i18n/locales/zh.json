@@ -38,7 +38,9 @@
       "sources": "订阅来源",
       "nodes": "节点",
       "groups": "分组",
-      "rules": "规则"
+      "rules": "规则",
+      "console": "控制台",
+      "subscriptions": "设备订阅"
     }
   },
   "theme": {
@@ -315,7 +317,11 @@
       "updatedToast": "mihomo 实例已更新",
       "deletedToast": "mihomo 实例已删除",
       "requiredFields": "实例名称和 Controller 地址为必填项",
-      "refreshStatus": "刷新状态"
+      "refreshStatus": "刷新状态",
+      "controllerUrlNoQueryOrFragment": "controller 地址不得包含查询参数（?）或片段（#）",
+      "controllerUrlNeedsResaveBadge": "controller 地址需重新保存",
+      "controllerUrlNeedsResaveBanner": "当前保存的 controller 地址包含查询参数或片段，出于安全限制已拒绝所有请求，请重新编辑并保存合法地址。",
+      "resaveNow": "立即重新保存"
     },
     "acme": {
       "title": "ACME 账户",
@@ -1178,7 +1184,9 @@
     "updatedToast": "设备已更新",
     "deletedToast": "设备已删除",
     "requiredName": "设备名称不能为空",
-    "readOnlyHint": "当前为只读视图（viewer），仅管理员可以增删改设备。"
+    "readOnlyHint": "当前为只读视图（viewer），仅管理员可以增删改设备。",
+    "linkedSubscriptions": "关联订阅",
+    "linkedSubsTooltip": "实例：{{instance}} · 已拉取 {{count}} 次"
   },
   "certificates": {
     "title": "TLS 证书",
@@ -1961,7 +1969,9 @@
       "fullFileConfirmTitle": "确认执行整文件回滚（full_file）？",
       "fullFileConfirmDesc": "整文件回滚将覆盖整个 config.yaml，包括 dns、tun、sniffer 等非代理接管配置节！如果只需恢复代理节点、分组和规则，请使用默认的「仅回滚代理键」。",
       "fullFileConfirmCheckbox": "我已知晓此操作将覆盖 dns / tun 等非接管配置，确认生成整文件回滚预览",
-      "fullFileConfirmAction": "生成整文件回滚预览"
+      "fullFileConfirmAction": "生成整文件回滚预览",
+      "applySuccessWithWarnings": "配置已应用，但存在需要注意的告警",
+      "applyWarningsTitle": "本次 Apply 附带告警"
     },
     "sources": {
       "title": "订阅与节点来源",
@@ -2129,6 +2139,173 @@
       "providerDeleted": "规则集已删除",
       "deleteRuleConfirmTitle": "确认删除规则？",
       "deleteProviderConfirmTitle": "确认删除规则集？"
+    },
+    "console": {
+      "runtimeNotice": "运行时操作直接作用于当前运行中的 mihomo 实例，不改写配置文件、不经过 Plan 预览；写操作仅限管理员，并记录审计与限速。",
+      "readOnlyBadge": "只读模式（仅管理员可操作）",
+      "speedtestUrlLabel": "实例默认测速 URL（可选，留空使用全局默认）",
+      "speedtestUrlPlaceholder": "http://example.com/generate_204",
+      "speedtestUrlSaved": "默认测速 URL 已保存",
+      "speedtestTimeoutLabel": "超时（ms）",
+      "effectiveSpeedtestUrl": "生效测速地址",
+      "tabs": {
+        "groups": "策略组",
+        "providers": "Providers",
+        "connections": "活动连接",
+        "logs": "实时日志"
+      },
+      "groups": {
+        "searchPlaceholder": "搜索策略组或节点名称…",
+        "empty": "当前实例未返回策略组",
+        "memberCount": "{{count}} 个成员",
+        "testGroup": "整组测速",
+        "testNode": "单节点测速",
+        "testNodeAria": "测速节点 {{name}}",
+        "selectAria": "将策略组 {{group}} 切换到 {{member}}",
+        "alive": "存活",
+        "dead": "离线/未知",
+        "switchSuccess": "已将 {{group}} 切换为 {{now}}",
+        "nodeDelayResult": "{{name}} 延迟：{{delay}} ms",
+        "groupDelayResult": "策略组 {{group}} 测速完成（{{count}} 个可用结果）"
+      },
+      "providers": {
+        "title": "Proxy Providers",
+        "desc": "查看运行时节点提供者状态，支持手动触发刷新与健康检查（不暴露上游链接与凭据）。",
+        "empty": "当前实例未配置外部 Proxy Provider",
+        "name": "名称",
+        "type": "类型",
+        "nodeCount": "节点数",
+        "updatedAt": "最近更新",
+        "refresh": "刷新",
+        "healthCheck": "健康检查",
+        "refreshSuccess": "Provider {{name}} 已刷新（{{oldCount}} → {{newCount}} 个节点）",
+        "healthCheckSuccess": "Provider {{name}} 健康检查完成"
+      },
+      "connections": {
+        "title": "当前活动连接",
+        "autoRefresh": "每 5 秒刷新",
+        "closeAll": "关闭全部",
+        "filterHost": "按主机 / IP / 进程筛选…",
+        "filterRule": "按规则筛选…",
+        "filterGroup": "按策略组 / 链路筛选…",
+        "empty": "当前没有匹配的活动连接",
+        "colHost": "目标主机 / 来源",
+        "colRule": "命中规则",
+        "colChains": "代理链",
+        "colTraffic": "流量",
+        "closeOne": "关闭",
+        "closedOne": "已关闭连接",
+        "closedAll": "已关闭全部连接（原 {{count}} 条）",
+        "closeAllTitle": "确认关闭全部活动连接？",
+        "closeAllDesc": "将断开当前实例上的全部 {{count}} 条活动连接，正在进行的下载或会话可能会中断。",
+        "closeAllConfirm": "确认关闭全部"
+      },
+      "logs": {
+        "title": "实时日志流",
+        "levelLabel": "日志级别",
+        "pause": "暂停",
+        "resume": "继续",
+        "clear": "清空",
+        "reconnect": "重连",
+        "keywordPlaceholder": "按关键字过滤日志（URL 中的凭据已在服务端脱敏）…",
+        "empty": "暂无日志记录",
+        "wsError": "日志流连接失败或已断开，可点击重连",
+        "status": {
+          "connected": "已连接",
+          "connecting": "连接中",
+          "disconnected": "已断开",
+          "error": "连接异常"
+        }
+      }
+    },
+    "subscriptions": {
+      "title": "按设备订阅",
+      "desc": "为手机、电脑等设备生成独立的 mihomo 订阅链接：仅使用已部署记录，不含 NAS 本机设置；Token 只存哈希且不落任何日志。",
+      "requiresFullMode": "当前实例未开启全量代理接管（full 模式），设备订阅接口将返回 404。请先完成导入并切换到 full 模式。",
+      "needsApplyHint": "当前实例尚未生成已部署记录，请先在实例接管页执行一次 Apply，之后设备即可拉取订阅。",
+      "goTakeover": "前往实例接管",
+      "create": "新建订阅",
+      "createTitle": "新建按设备订阅",
+      "editTitle": "编辑按设备订阅",
+      "empty": "暂无按设备订阅",
+      "emptyHint": "创建订阅后将生成一次性完整链接与二维码，可供手机或电脑客户端扫码导入。",
+      "colName": "名称 / Token 前缀",
+      "colDevice": "关联设备",
+      "colFormat": "格式",
+      "colLastFetch": "最近拉取",
+      "colFetchCount": "拉取次数",
+      "colStatus": "启用",
+      "neverFetched": "从未拉取",
+      "upstreamEnabledBadge": "含上游链接",
+      "toggleEnabledAria": "切换订阅 {{name}} 启用状态",
+      "preview": "生成预览",
+      "rotate": "轮换 Token",
+      "createdToast": "设备订阅已创建，请立即保存一次性链接",
+      "updatedToast": "设备订阅已更新",
+      "rotatedToast": "Token 已轮换，旧链接已立即失效",
+      "deletedToast": "设备订阅已删除",
+      "formats": {
+        "mihomo_profile": "完整配置 (Profile)",
+        "mihomo_provider": "仅节点集 (Provider)"
+      },
+      "form": {
+        "desc": "配置下发格式、客户端模板与裁剪范围；默认仅内联 ohmynet 持有的节点，不泄露上游订阅链接。",
+        "name": "订阅名称",
+        "namePlaceholder": "例如：iPhone-日常 / MacBook",
+        "device": "关联设备（可选）",
+        "noDevice": "不关联设备",
+        "format": "下发格式",
+        "updateInterval": "更新间隔（小时）",
+        "enabled": "启用该订阅",
+        "includeUpstreamUrls": "包含上游订阅链接（include_upstream_urls）",
+        "includeUpstreamUrlsDesc": "默认关闭：仅内联 ohmynet 已抓取的节点；开启后将保留 HTTP proxy-provider 与含凭据 rule-provider 的上游链接。",
+        "includeUpstreamWarning": "安全提示：开启后，上游订阅链接及其中的查询参数/请求头凭据将随配置下发到设备端，离开 ohmynet 控制面。请仅对完全信任的自用设备开启。",
+        "includeGroups": "仅包含策略组（留空表示全部）",
+        "includeGroupsHint": "勾选要下发给该设备的策略组；未选中的组及引用它们的规则将被自动裁剪，空组自动补 DIRECT。",
+        "noDeployedGroups": "尚未检测到已部署策略组，请先在实例接管页执行一次 Apply。",
+        "excludePolicies": "排除命中这些策略的规则（逗号分隔）",
+        "excludePoliciesPlaceholder": "例如：REJECT, Direct-NAS",
+        "template": "客户端模板（YAML）",
+        "resetTemplate": "恢复默认模板",
+        "forbiddenKeysHint": "模板禁止包含以下顶层键（含大小写与下划线变体）以及锚点/合并键：{{keys}}",
+        "templateValidationTitle": "模板存在不允许的配置，请修正后再保存：",
+        "nameRequired": "请填写订阅名称",
+        "intervalInvalid": "更新间隔必须为 1 到 720 之间的整数",
+        "templateInvalid": "请先修正模板中的禁止键或不支持语法",
+        "issue": {
+          "forbidden_key": "禁止的顶层键：{{detail}}",
+          "merge_key": "禁止使用 YAML 合并键（<< / !!merge）：{{detail}}",
+          "anchor_or_alias": "禁止使用 YAML 锚点或别名（& / *）：{{detail}}",
+          "tagged_key": "顶层键禁止使用非 !!str 自定义标签：{{detail}}"
+        }
+      },
+      "tokenModal": {
+        "createdTitle": "订阅链接已生成（仅显示一次）",
+        "rotatedTitle": "新订阅链接已生成（仅显示一次）",
+        "desc": "订阅「{{name}}」已就绪，请复制链接或使用客户端扫描下方二维码。",
+        "onceWarning": "服务端仅保存 Token 哈希，关闭本窗口后将无法再次查看完整链接。如不慎遗失，请点击「轮换 Token」重新生成。",
+        "urlLabel": "完整订阅链接",
+        "copy": "复制链接",
+        "copied": "已复制",
+        "qrTitle": "设备订阅二维码",
+        "qrHint": "二维码由浏览器本地生成，不调用任何外部服务",
+        "closeConfirm": "我已保存，关闭窗口"
+      },
+      "previewModal": {
+        "title": "订阅下发预览：{{name}}",
+        "desc": "基于实例最近一次已部署记录编译，所有密码与上游凭据均已脱敏。",
+        "inlineProxies": "内联节点",
+        "keptProviders": "保留 Provider",
+        "groups": "策略组",
+        "rules": "规则数",
+        "warningsTitle": "编译与安全告警（{{count}} 条）",
+        "redactedNotice": "下方 YAML 已脱敏，仅用于核对结构、裁剪结果与告警（禁止直接复制使用）。"
+      },
+      "rotateConfirmTitle": "确认轮换订阅 Token？",
+      "rotateConfirmDesc": "轮换「{{name}}」后，旧订阅链接会立即失效并返回 404，已导入旧链接的设备需要重新导入新链接。",
+      "rotateConfirmAction": "确认轮换",
+      "deleteConfirmTitle": "确认删除设备订阅？",
+      "deleteConfirmDesc": "删除「{{name}}」后，该订阅链接会立即返回 404 且无法恢复。"
     }
   }
 }

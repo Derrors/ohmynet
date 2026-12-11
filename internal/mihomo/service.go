@@ -47,6 +47,8 @@ type ServiceConfig struct {
 	HubOptions      *HubOptions
 	GatewayCacheTTL time.Duration
 	GatewayNow      func() time.Time
+	// RedactKey 为安装级脱敏 HMAC 密钥（由组合根从 MasterKey 派生后注入，未注入时由 core/redact 回退进程随机密钥）。
+	RedactKey []byte
 }
 
 // Service 管理 mihomo_instances CRUD、只读连通测试与共享 /connections 订阅 Hub。
@@ -73,6 +75,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		logger = slog.Default()
 	}
 	client := NewReadOnlyClient(cfg.NetMgr)
+	if len(cfg.RedactKey) > 0 {
+		client.SetRedactKey(cfg.RedactKey)
+	}
 	svc := &Service{
 		app:     cfg.App,
 		secrets: cfg.Secrets,
@@ -322,6 +327,10 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	if in.AutoApplySubscriptions != nil && *in.AutoApplySubscriptions {
 		return nil, fmt.Errorf("%w: auto_apply_subscriptions requires proxy_mode=full", ErrInvalidInput)
 	}
+	speedtestURL, err := ValidateSpeedtestURL(in.SpeedtestURL.Value, true)
+	if err != nil {
+		return nil, err
+	}
 
 	rec := core.NewRecord(col)
 	rec.Set("name", name)
@@ -333,6 +342,7 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	rec.Set("auto_apply_owned", autoApplyOwned)
 	rec.Set("proxy_mode", "off")
 	rec.Set("auto_apply_subscriptions", false)
+	rec.Set("speedtest_url", speedtestURL)
 	rec.Set("enabled", enabled)
 	rec.Set("collect_traffic", collectTraffic)
 
@@ -395,6 +405,14 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	if in.ReloadPath.Set {
 		reloadPath = strings.TrimSpace(in.ReloadPath.Value)
 	}
+	speedtestURL := rec.GetString("speedtest_url")
+	if in.SpeedtestURL.Set {
+		validated, vErr := ValidateSpeedtestURL(in.SpeedtestURL.Value, true)
+		if vErr != nil {
+			return nil, vErr
+		}
+		speedtestURL = validated
+	}
 
 	col := rec.Collection()
 	if exists, err := s.nameExists(col, name, rec.Id); err != nil {
@@ -441,6 +459,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	rec.Set("secret", secretID)
 	rec.Set("config_path", configPath)
 	rec.Set("reload_path", reloadPath)
+	rec.Set("speedtest_url", speedtestURL)
 	rec.Set("manage_config", finalManageConfig)
 	if in.AutoApplyOwned != nil {
 		rec.Set("auto_apply_owned", *in.AutoApplyOwned)
@@ -648,23 +667,27 @@ func (s *Service) recordToDTO(ctx context.Context, r *core.Record) InstanceDTO {
 	if proxyMode == "" {
 		proxyMode = "off"
 	}
+	rawCtrlURL := r.GetString("controller_url")
+	_, ctrlURLErr := ValidateControllerURL(rawCtrlURL)
 	return InstanceDTO{
-		ID:                     r.Id,
-		Name:                   r.GetString("name"),
-		ControllerURL:          r.GetString("controller_url"),
-		Secret:                 secID,
-		SecretName:             secName,
-		ConfigPath:             r.GetString("config_path"),
-		ReloadPath:             r.GetString("reload_path"),
-		ManageConfig:           r.GetBool("manage_config"),
-		AutoApplyOwned:         r.GetBool("auto_apply_owned"),
-		ProxyMode:              proxyMode,
-		AutoApplySubscriptions: r.GetBool("auto_apply_subscriptions"),
-		LastProxyApplySHA256:   r.GetString("last_proxy_apply_sha256"),
-		Enabled:                r.GetBool("enabled"),
-		CollectTraffic:         r.GetBool("collect_traffic"),
-		Created:                r.GetString("created"),
-		Updated:                r.GetString("updated"),
+		ID:                       r.Id,
+		Name:                     r.GetString("name"),
+		ControllerURL:            rawCtrlURL,
+		ControllerURLNeedsResave: ctrlURLErr != nil,
+		Secret:                   secID,
+		SecretName:               secName,
+		ConfigPath:               r.GetString("config_path"),
+		ReloadPath:               r.GetString("reload_path"),
+		ManageConfig:             r.GetBool("manage_config"),
+		AutoApplyOwned:           r.GetBool("auto_apply_owned"),
+		ProxyMode:                proxyMode,
+		AutoApplySubscriptions:   r.GetBool("auto_apply_subscriptions"),
+		LastProxyApplySHA256:     r.GetString("last_proxy_apply_sha256"),
+		SpeedtestURL:             r.GetString("speedtest_url"),
+		Enabled:                  r.GetBool("enabled"),
+		CollectTraffic:           r.GetBool("collect_traffic"),
+		Created:                  r.GetString("created"),
+		Updated:                  r.GetString("updated"),
 	}
 }
 

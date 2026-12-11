@@ -23,6 +23,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/core/version"
@@ -34,6 +35,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
+	mihomoruntime "github.com/Derrors/ohmynet/internal/mihomo/runtime"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/proxy"
@@ -78,6 +80,8 @@ type Services struct {
 	Device        *device.Service
 	Mihomo        *mihomo.Service
 	MihomoManaged *managed.Service
+	MihomoRuntime *mihomoruntime.Client
+	MihomoLogHub  *mihomoruntime.LogHub
 	Proxy         *proxy.Service
 	ACME          *acme.Service
 	Ingress       *ingress.Service
@@ -97,6 +101,9 @@ func (s *Services) Stop() {
 	}
 	if s.Proxy != nil {
 		s.Proxy.Stop()
+	}
+	if s.MihomoLogHub != nil {
+		s.MihomoLogHub.Close()
 	}
 	if s.Tunnel != nil {
 		s.Tunnel.Stop()
@@ -354,7 +361,15 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 					"net_trace_enabled", netx.TraceEnabledFromEnv(),
 					"version", version.Version,
 				)
-				return se.Next()
+				if err := se.Next(); err != nil {
+					return err
+				}
+				// M4b §3.4 / A4：在 PocketBase Server.Handler 外层拦截 /sub/*，
+				// 使订阅 token 绝不进入 PocketBase 路由、_logs 表或默认 panic 日志。
+				if se.Server != nil && se.Server.Handler != nil && svcs.Proxy != nil {
+					se.Server.Handler = WrapSubHTTPHandler(se.Server.Handler, svcs.Proxy, rt.Logger)
+				}
+				return nil
 			})
 
 			// 管理面禁止自动绑定 0.0.0.0:80/443 或启用 autocert；
@@ -513,12 +528,20 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return nil, fmt.Errorf("init device service: %w", err)
 	}
 
+	var masterKeyBytes []byte
+	if masterKey != nil {
+		masterKeyBytes = masterKey.Bytes
+	}
+	// M4b review-1 B1：由安装级主密钥派生唯一脱敏 HMAC 密钥，统一注入只读/配置写/运行时三类 mihomo 客户端与日志 Hub。
+	redactKey := redact.DeriveHMACKey(masterKeyBytes, redact.DomainProxyPreview)
+
 	mihomoSvc, err := mihomo.NewService(mihomo.ServiceConfig{
-		App:     app,
-		NetMgr:  netMgr,
-		Secrets: secretSvc,
-		Audit:   auditSvc,
-		Logger:  logger,
+		App:       app,
+		NetMgr:    netMgr,
+		Secrets:   secretSvc,
+		Audit:     auditSvc,
+		Logger:    logger,
+		RedactKey: redactKey,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init mihomo service: %w", err)
@@ -532,6 +555,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		Audit:      auditSvc,
 		Reconciler: reconciler,
 		Logger:     logger,
+		RedactKey:  redactKey,
 	})
 	if err != nil {
 		mihomoSvc.Stop()
@@ -655,7 +679,19 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	trafficSvc.SetOwnDomainSource(exposureSvc)
 	exposureSvc.SetOnOwnDomainsChanged(trafficSvc.InvalidateOwnDomains)
 
-	// M4a：初始化代理配置接管服务，经由适配器桥接 mihomo_config 写能力与 full 模式托管规则联动（D2、A4 #3、A5）。
+	// M4b D2 / review-1 B1：初始化受端点白名单保护的 mihomo 运行时客户端与实时日志共享 Hub（共用安装级 core/redact HMAC 密钥）。
+	mihomoRuntimeClient := mihomoruntime.NewClient(netMgr)
+	mihomoRuntimeClient.SetRedactKey(redactKey)
+	mihomoLogHub := mihomoruntime.NewLogHub(mihomoruntime.LogHubOptions{
+		Client:   mihomoRuntimeClient,
+		Resolver: mihomoSvc,
+		Logger:   logger,
+		RedactPayload: func(line string) string {
+			return redact.StringURLsWithKey(redactKey, line)
+		},
+	})
+
+	// M4a/M4b：初始化代理配置接管与实时控制台服务，经由适配器桥接 mihomo_config 与 mihomo/runtime（D2、A4 #3、A5）。
 	proxySvc, err := proxy.NewService(proxy.ServiceConfig{
 		App:          app,
 		MasterKey:    masterKey,
@@ -663,9 +699,30 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		Secrets:      secretSvc,
 		Audit:        auditSvc,
 		MihomoConfig: &proxyMihomoConfigAdapter{svc: mihomoManagedSvc},
-		Logger:       logger,
+		RuntimeConsole: &proxyRuntimeConsoleAdapter{
+			mihomoSvc: mihomoSvc,
+			client:    mihomoRuntimeClient,
+			logHub:    mihomoLogHub,
+			logger:    logger,
+		},
+		UserLookup: func(userID string) (string, bool) {
+			rec, err := app.FindRecordById(migrations.CollectionUsers, userID)
+			if err != nil || rec == nil {
+				return "", false
+			}
+			return rec.TokenKey(), true
+		},
+		DeviceLookup: func(_ context.Context, deviceID string) (string, bool, error) {
+			rec, err := app.FindRecordById(migrations.CollectionDevices, deviceID)
+			if err != nil || rec == nil {
+				return "", false, nil
+			}
+			return rec.GetString("name"), true, nil
+		},
+		Logger: logger,
 	})
 	if err != nil {
+		mihomoLogHub.Close()
 		exposureSvc.Stop()
 		trafficSvc.Stop()
 		agentSvc.Stop()
@@ -675,16 +732,18 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	}
 	mihomoManagedSvc.SetFullModeProxyBridge(&managedFullModeProxyAdapter{svc: proxySvc})
 
-	// M3a M3 / 建议 3 / M4a：删除 mihomo 实例成功后再经由 InstanceHooks 级联清理该实例的托管条目、加密快照与代理接管配置。
+	// M3a M3 / 建议 3 / M4a / M4b：删除 mihomo 实例成功后再经由 InstanceHooks 级联清理该实例的托管条目、加密快照、日志流与代理接管配置。
 	// M3b Q4 / M3c D7 / M3d D3：当 mihomo 实例 manage_config 切换为 true 时，自动补齐所有已启用 frp 服务器、VPS agent 与 Exposure 的托管条目（仅生成 Plan）。
 	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
 		OnInstanceChanged: func(dto mihomo.InstanceDTO) {
+			mihomoLogHub.NotifyInstanceChanged(dto.ID)
 			tunnelSvc.OnMihomoInstanceChanged(dto)
 			agentSvc.OnMihomoInstanceChanged(context.Background())
 			exposureSvc.OnMihomoInstanceChanged(dto)
 		},
 		OnConfigPathChanged: proxySvc.OnInstanceConfigPathChanged,
 		OnAfterDelete: func(ctx context.Context, instanceID string, managed bool) error {
+			mihomoLogHub.DisconnectInstance(instanceID)
 			err1 := mihomoManagedSvc.OnAfterDeleteInstance(ctx, instanceID, managed)
 			err2 := proxySvc.OnAfterDeleteInstance(ctx, instanceID, managed)
 			return errors.Join(err1, err2)
@@ -735,6 +794,8 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		Device:        deviceSvc,
 		Mihomo:        mihomoSvc,
 		MihomoManaged: mihomoManagedSvc,
+		MihomoRuntime: mihomoRuntimeClient,
+		MihomoLogHub:  mihomoLogHub,
 		Proxy:         proxySvc,
 		ACME:          acmeSvc,
 		Ingress:       ingressSvc,
@@ -750,24 +811,42 @@ func RegisterHooks(svcs *Services) {
 	svcs.Audit.RegisterHooks()
 	if svcs.Traffic != nil && svcs.Traffic.App() != nil {
 		app := svcs.Traffic.App()
-		// B3：用户登出、改密（tokenKey 轮换）或被删除时，立即断开其活跃流量 WS（4003）并作废旧票据。
+		// B3 / M4b：用户登出、改密（tokenKey 轮换）或被删除时，立即断开其活跃流量 WS 与控制台日志 WS（4003）并作废旧票据。
 		app.OnRecordAfterUpdateSuccess(migrations.CollectionUsers).BindFunc(func(e *core.RecordEvent) error {
 			if e.Record != nil {
 				svcs.Traffic.RevokeUserIfTokenKeyChanged(e.Record.Id, e.Record.TokenKey())
+				if svcs.Proxy != nil {
+					svcs.Proxy.RevokeConsoleUserIfTokenKeyChanged(e.Record.Id, e.Record.TokenKey())
+				}
 			}
 			return e.Next()
 		})
 		app.OnRecordAfterDeleteSuccess(migrations.CollectionUsers).BindFunc(func(e *core.RecordEvent) error {
 			if e.Record != nil {
 				svcs.Traffic.RevokeUser(e.Record.Id)
+				if svcs.Proxy != nil {
+					svcs.Proxy.RevokeConsoleUser(e.Record.Id)
+				}
 			}
 			return e.Next()
 		})
-		// R2 / M3a：修复密钥 kind 或轮换密文后，立即通知引用该密钥的 mihomo 实例重连并刷新 ingress 凭据/证书缓存。
+		// R2 / M3a / M4b：修复密钥 kind 或轮换密文后，立即通知引用该密钥的 mihomo 实例（连接 Hub 与日志 Hub）重连并刷新 ingress 凭据/证书缓存。
 		app.OnRecordAfterUpdateSuccess(migrations.CollectionSecrets).BindFunc(func(e *core.RecordEvent) error {
 			if e.Record != nil {
 				if svcs.Mihomo != nil {
 					svcs.Mihomo.NotifySecretChanged(e.Record.Id)
+				}
+				if svcs.MihomoLogHub != nil {
+					if col, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err == nil {
+						var insts []*core.Record
+						if err := app.RecordQuery(col).All(&insts); err == nil {
+							for _, inst := range insts {
+								if inst.GetString("secret") == e.Record.Id {
+									svcs.MihomoLogHub.NotifyInstanceChanged(inst.Id)
+								}
+							}
+						}
+					}
 				}
 				if svcs.Ingress != nil {
 					svcs.Ingress.InvalidateSecretCache()
@@ -818,6 +897,7 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 		}))
 	}
 
+	se.Router.Bind(subLogsScrubMiddleware())
 	se.Router.Bind(healthEnrichMiddleware(svcs.Secret.KeyMismatch))
 
 	svcs.Auth.RegisterRoutes(se)

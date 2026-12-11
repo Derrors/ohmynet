@@ -52,14 +52,15 @@ func TestProxyModuleBoundaryASTGuard(t *testing.T) {
 	}
 
 	allowedMigrationConsts := map[string]bool{
-		"CollectionMihomoInstances":    true,
-		"CollectionProxySources":       true,
-		"CollectionProxySnapshots":     true,
-		"CollectionProxyNodesManual":   true,
-		"CollectionProxyGroups":        true,
-		"CollectionProxyRuleProviders": true,
-		"CollectionProxyRules":         true,
-		"CollectionProxyImports":       true,
+		"CollectionMihomoInstances":          true,
+		"CollectionProxySources":             true,
+		"CollectionProxySnapshots":           true,
+		"CollectionProxyNodesManual":         true,
+		"CollectionProxyGroups":              true,
+		"CollectionProxyRuleProviders":       true,
+		"CollectionProxyRules":               true,
+		"CollectionProxyImports":             true,
+		"CollectionProxyDeviceSubscriptions": true,
 	}
 
 	fset := token.NewFileSet()
@@ -77,11 +78,14 @@ func TestProxyModuleBoundaryASTGuard(t *testing.T) {
 			t.Fatalf("parse %s: %v", name, err)
 		}
 
-		// 1. 禁止导入 internal/mihomo/managed
+		// 1. 禁止导入 internal/mihomo/managed 与 internal/mihomo/runtime（D2）
 		for _, imp := range fileAST.Imports {
 			impPath := strings.Trim(imp.Path.Value, `"`)
 			if strings.Contains(impPath, "internal/mihomo/managed") {
 				t.Errorf("%s: forbidden import of %q in internal/proxy (must use MihomoConfigBridge)", name, impPath)
+			}
+			if strings.Contains(impPath, "internal/mihomo/runtime") {
+				t.Errorf("%s: forbidden import of %q in internal/proxy (must use injected RuntimeConsoleBridge)", name, impPath)
 			}
 		}
 

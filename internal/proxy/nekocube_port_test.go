@@ -20,6 +20,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/proxy"
+	"gopkg.in/yaml.v3"
 )
 
 func TestNekoCubeSubscriptionPortedCases(t *testing.T) {
@@ -319,6 +320,135 @@ func TestNekoCubeCompilePortedCases(t *testing.T) {
 			if !strings.Contains(got, want) {
 				t.Fatalf("expected missing managed key/content %q appended, got:\n%s", want, got)
 			}
+		}
+	})
+}
+
+// TestNekoCubeDeviceOverridePortedCases 移植 neko-cube compile.test.ts:398 与 :443（M4b §6 #8）：
+// 按 M4b 按设备模板（§3.2）语义改写：
+//   - compile.test.ts:398: 不同设备共用同一份已部署记录，通过各自设备模板覆盖默认 dns/tun/mixed-port 片段；
+//   - compile.test.ts:443: 某台设备可通过自定义精简模板关闭/省略默认模板中的全局片段（如 dns / ipv6），而其他设备不受影响。
+func TestNekoCubeDeviceOverridePortedCases(t *testing.T) {
+	baseNASConfig := `mixed-port: 17890
+external-controller: 127.0.0.1:9090
+secret: nas-only-secret
+dns:
+  enable: true
+  nameserver:
+    - 192.0.2.53
+proxies:
+  - name: HK-Edge
+    type: ss
+    server: 198.51.100.30
+    port: 443
+    cipher: aes-128-gcm
+    password: pw1
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - HK-Edge
+      - DIRECT
+rules:
+  - DOMAIN,nas.example.com,DIRECT # ohmynet:managed owner=exposure:exp1
+  - MATCH,PROXY
+`
+	art, err := proxy.ExtractDeployedArtifactFromFiles([]byte(baseNASConfig), nil, nil, "2026-12-11T12:00:00Z")
+	if err != nil {
+		t.Fatalf("ExtractDeployedArtifactFromFiles: %v", err)
+	}
+
+	t.Run("compile.test.ts:398 applies device-specific template overrides over default profile", func(t *testing.T) {
+		defaultOut, err := proxy.CompileDeviceSubscription(proxy.DeviceSubCompileInput{
+			Artifact: art,
+			Format:   proxy.DeviceSubFormatProfile,
+		})
+		if err != nil {
+			t.Fatalf("compile default device profile: %v", err)
+		}
+		phoneTemplate := `mixed-port: 7891
+allow-lan: false
+mode: rule
+tun:
+  enable: true
+  stack: system
+  auto-route: true
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://dns.example.com/phone-doh
+`
+		phoneOut, err := proxy.CompileDeviceSubscription(proxy.DeviceSubCompileInput{
+			Artifact: art,
+			Format:   proxy.DeviceSubFormatProfile,
+			Template: phoneTemplate,
+		})
+		if err != nil {
+			t.Fatalf("compile phone override profile: %v", err)
+		}
+
+		var defDoc, phoneDoc map[string]any
+		if err := yaml.Unmarshal(defaultOut.YAML, &defDoc); err != nil {
+			t.Fatalf("parse default yaml: %v", err)
+		}
+		if err := yaml.Unmarshal(phoneOut.YAML, &phoneDoc); err != nil {
+			t.Fatalf("parse phone yaml: %v", err)
+		}
+		if defDoc["mixed-port"] != 7890 {
+			t.Fatalf("default device mixed-port = %v, want 7890", defDoc["mixed-port"])
+		}
+		if _, hasTun := defDoc["tun"]; hasTun {
+			t.Fatalf("default template should not enable tun")
+		}
+		if phoneDoc["mixed-port"] != 7891 {
+			t.Fatalf("phone device mixed-port = %v, want 7891", phoneDoc["mixed-port"])
+		}
+		if phoneDoc["tun"] == nil {
+			t.Fatalf("phone device override should include tun section")
+		}
+		if !strings.Contains(string(phoneOut.YAML), "https://dns.example.com/phone-doh") {
+			t.Fatalf("phone override dns missing:\n%s", string(phoneOut.YAML))
+		}
+		// 两者均不下发 NAS 的 secret 与 192.0.2.53
+		for _, outStr := range []string{string(defaultOut.YAML), string(phoneOut.YAML)} {
+			if strings.Contains(outStr, "nas-only-secret") || strings.Contains(outStr, "192.0.2.53") {
+				t.Fatalf("NAS-only setting leaked into device profile:\n%s", outStr)
+			}
+		}
+	})
+
+	t.Run("compile.test.ts:443 can disable/omit global default dns section for a specific device", func(t *testing.T) {
+		// 某设备只需极简配置，不启用全局默认模板中的 dns 片段。
+		minimalTemplate := `mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: warning
+`
+		out, err := proxy.CompileDeviceSubscription(proxy.DeviceSubCompileInput{
+			Artifact: art,
+			Format:   proxy.DeviceSubFormatProfile,
+			Template: minimalTemplate,
+		})
+		if err != nil {
+			t.Fatalf("compile minimal device profile: %v", err)
+		}
+		var doc map[string]any
+		if err := yaml.Unmarshal(out.YAML, &doc); err != nil {
+			t.Fatalf("parse minimal yaml: %v", err)
+		}
+		if _, hasDNS := doc["dns"]; hasDNS {
+			t.Fatalf("device template omitted dns, so compiled profile must not include dns:\n%s", string(out.YAML))
+		}
+		if doc["log-level"] != "warning" {
+			t.Fatalf("expected device log-level=warning, got %v", doc["log-level"])
+		}
+		// 编译出的接管键与托管 rule_direct 仍完整存在
+		if doc["proxies"] == nil || doc["proxy-groups"] == nil || doc["rules"] == nil {
+			t.Fatalf("expected managed keys present in minimal device profile:\n%s", string(out.YAML))
+		}
+		if !strings.Contains(string(out.YAML), "DOMAIN,nas.example.com,DIRECT") {
+			t.Fatalf("expected managed rule_direct preserved in minimal device profile:\n%s", string(out.YAML))
 		}
 	})
 }
