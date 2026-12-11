@@ -50,6 +50,10 @@ const (
 	WarnHostnameLocalTarget       = "hostname_local_target"
 	WarnRelativeStaticFilePath    = "relative_static_file_path"
 	WarnPoduxSuffixStripped       = "podux_suffix_stripped"
+	WarnPoduxSuffixKept           = "podux_suffix_kept"
+	WarnTLSCAMissing              = "tls_ca_missing"
+	WarnObjectRejected            = "object_rejected"
+	WarnServerNameConflict        = "server_name_conflict"
 )
 
 var (
@@ -59,6 +63,8 @@ var (
 	ErrConflict = errors.New("tunnel resource conflict")
 	// ErrInvalidInput 表示请求参数不合法。
 	ErrInvalidInput = errors.New("invalid tunnel input")
+	// ErrPayloadTooLarge 表示导入载荷超出 1 MiB 上限（HTTP 413，review-1 M3）。
+	ErrPayloadTooLarge = errors.New("import payload exceeds 1 MiB limit")
 	// ErrOwnedByReadOnly 表示被其他模块（如未来 Exposure）通过 owned_by 持有的资源禁止手动删除。
 	ErrOwnedByReadOnly = errors.New("resource is managed by another module and cannot be deleted manually")
 	// ErrUnsupportedAtRuntime 表示该协议、认证方式、代理类型或插件在本阶段运行期已禁用（M3b Q1）。
@@ -143,55 +149,59 @@ func Capabilities() CapabilitiesDTO {
 
 // ServerDTO 描述对外返回的 frp_servers 视图（绝不包含密钥明文）。
 type ServerDTO struct {
-	ID                string                  `json:"id"`
-	Name              string                  `json:"name"`
-	ServerAddr        string                  `json:"server_addr"`
-	ServerPort        int                     `json:"server_port"`
-	User              string                  `json:"user"`
-	AuthMethod        string                  `json:"auth_method"`
-	AuthSecret        string                  `json:"auth_secret"`
-	AuthConfig        map[string]any          `json:"auth_config"`
-	Transport         frpengine.TransportSpec `json:"transport"`
-	LogConfig         frpengine.LogSpec       `json:"log_config"`
-	Metadatas         map[string]string       `json:"metadatas"`
-	TLSClientKey      string                  `json:"tls_client_key"`
-	TLSClientCert     string                  `json:"tls_client_cert"`
-	TLSTrustedCA      string                  `json:"tls_trusted_ca"`
-	Description       string                  `json:"description"`
-	Enabled           bool                    `json:"enabled"`
-	AutoStart         bool                    `json:"auto_start"`
-	OwnedBy           string                  `json:"owned_by"`
-	Status            string                  `json:"status"`
-	LastError         string                  `json:"last_error"`
-	ResolvedIPs       []string                `json:"resolved_ips"`
-	ResolvedAt        string                  `json:"resolved_at"`
-	BoundLocalIP      string                  `json:"bound_local_ip"`
-	ProxyCount        int                     `json:"proxy_count"`
-	OnlineProxyCount  int                     `json:"online_proxy_count"`
-	VisitorCount      int                     `json:"visitor_count"`
-	UnsupportedReason string                  `json:"unsupported_reason,omitempty"`
-	Created           string                  `json:"created"`
-	Updated           string                  `json:"updated"`
+	ID                    string                  `json:"id"`
+	Name                  string                  `json:"name"`
+	ServerAddr            string                  `json:"server_addr"`
+	ServerPort            int                     `json:"server_port"`
+	User                  string                  `json:"user"`
+	AuthMethod            string                  `json:"auth_method"`
+	AuthSecret            string                  `json:"auth_secret"`
+	AuthConfig            map[string]any          `json:"auth_config"`
+	Transport             frpengine.TransportSpec `json:"transport"`
+	LogConfig             frpengine.LogSpec       `json:"log_config"`
+	Metadatas             map[string]string       `json:"metadatas"`
+	TLSClientKey          string                  `json:"tls_client_key"`
+	TLSClientCert         string                  `json:"tls_client_cert"`
+	TLSTrustedCA          string                  `json:"tls_trusted_ca"`
+	TLSInsecureSkipVerify bool                    `json:"tls_insecure_skip_verify"`
+	TLSUnverified         bool                    `json:"tls_unverified"`
+	Warnings              []string                `json:"warnings,omitempty"`
+	Description           string                  `json:"description"`
+	Enabled               bool                    `json:"enabled"`
+	AutoStart             bool                    `json:"auto_start"`
+	OwnedBy               string                  `json:"owned_by"`
+	Status                string                  `json:"status"`
+	LastError             string                  `json:"last_error"`
+	ResolvedIPs           []string                `json:"resolved_ips"`
+	ResolvedAt            string                  `json:"resolved_at"`
+	BoundLocalIP          string                  `json:"bound_local_ip"`
+	ProxyCount            int                     `json:"proxy_count"`
+	OnlineProxyCount      int                     `json:"online_proxy_count"`
+	VisitorCount          int                     `json:"visitor_count"`
+	UnsupportedReason     string                  `json:"unsupported_reason,omitempty"`
+	Created               string                  `json:"created"`
+	Updated               string                  `json:"updated"`
 }
 
 // ServerInput 描述创建/更新 frp_servers 的输入参数。
 type ServerInput struct {
-	Name          string                  `json:"name"`
-	ServerAddr    string                  `json:"server_addr"`
-	ServerPort    int                     `json:"server_port"`
-	User          string                  `json:"user"`
-	AuthMethod    string                  `json:"auth_method"`
-	AuthSecret    string                  `json:"auth_secret"`
-	AuthConfig    map[string]any          `json:"auth_config"`
-	Transport     frpengine.TransportSpec `json:"transport"`
-	LogConfig     frpengine.LogSpec       `json:"log_config"`
-	Metadatas     map[string]string       `json:"metadatas"`
-	TLSClientKey  string                  `json:"tls_client_key"`
-	TLSClientCert string                  `json:"tls_client_cert"`
-	TLSTrustedCA  string                  `json:"tls_trusted_ca"`
-	Description   string                  `json:"description"`
-	Enabled       *bool                   `json:"enabled"`
-	AutoStart     *bool                   `json:"auto_start"`
+	Name                  string                  `json:"name"`
+	ServerAddr            string                  `json:"server_addr"`
+	ServerPort            int                     `json:"server_port"`
+	User                  string                  `json:"user"`
+	AuthMethod            string                  `json:"auth_method"`
+	AuthSecret            string                  `json:"auth_secret"`
+	AuthConfig            map[string]any          `json:"auth_config"`
+	Transport             frpengine.TransportSpec `json:"transport"`
+	LogConfig             frpengine.LogSpec       `json:"log_config"`
+	Metadatas             map[string]string       `json:"metadatas"`
+	TLSClientKey          string                  `json:"tls_client_key"`
+	TLSClientCert         string                  `json:"tls_client_cert"`
+	TLSTrustedCA          string                  `json:"tls_trusted_ca"`
+	TLSInsecureSkipVerify bool                    `json:"tls_insecure_skip_verify"`
+	Description           string                  `json:"description"`
+	Enabled               *bool                   `json:"enabled"`
+	AutoStart             *bool                   `json:"auto_start"`
 }
 
 // ProxyDTO 描述对外返回的 frp_proxies 视图（所有凭据仅为密钥库 ID）。
@@ -335,10 +345,13 @@ type ImportPreviewServer struct {
 	Protocol       string   `json:"protocol"`
 	TLSEnabled     bool     `json:"tls_enabled"`
 	IsDuplicate    bool     `json:"is_duplicate"`
+	NameConflict   bool     `json:"name_conflict,omitempty"`
 	ExistingID     string   `json:"existing_id,omitempty"`
 	SecretFields   []string `json:"secret_fields"`
 	WillDisable    bool     `json:"will_disable"`
 	DisableReasons []string `json:"disable_reasons,omitempty"`
+	WillReject     bool     `json:"will_reject,omitempty"`
+	RejectReasons  []string `json:"reject_reasons,omitempty"`
 }
 
 // ImportPreviewProxy 描述导入预览中的单条代理信息（绝不回显明文凭据）。
@@ -357,6 +370,8 @@ type ImportPreviewProxy struct {
 	SecretFields   []string `json:"secret_fields"`
 	WillDisable    bool     `json:"will_disable"`
 	DisableReasons []string `json:"disable_reasons,omitempty"`
+	WillReject     bool     `json:"will_reject,omitempty"`
+	RejectReasons  []string `json:"reject_reasons,omitempty"`
 }
 
 // ImportPreviewVisitor 描述导入预览中的单条访问者信息（绝不回显明文凭据）。
@@ -373,6 +388,8 @@ type ImportPreviewVisitor struct {
 	SecretFields       []string `json:"secret_fields"`
 	WillDisable        bool     `json:"will_disable"`
 	DisableReasons     []string `json:"disable_reasons,omitempty"`
+	WillReject         bool     `json:"will_reject,omitempty"`
+	RejectReasons      []string `json:"reject_reasons,omitempty"`
 }
 
 // ImportPreviewResponse 描述 podux 导入预览响应。
@@ -408,10 +425,12 @@ type ImportConfirmResult struct {
 	ProxiesRenamed   int             `json:"proxies_renamed"`
 	ProxiesSkipped   int             `json:"proxies_skipped"`
 	ProxiesDisabled  int             `json:"proxies_disabled"`
+	ProxiesRejected  int             `json:"proxies_rejected,omitempty"`
 	VisitorsCreated  int             `json:"visitors_created"`
 	VisitorsRenamed  int             `json:"visitors_renamed"`
 	VisitorsSkipped  int             `json:"visitors_skipped"`
 	VisitorsDisabled int             `json:"visitors_disabled"`
+	VisitorsRejected int             `json:"visitors_rejected,omitempty"`
 	SecretsCreated   int             `json:"secrets_created"`
 	Warnings         []ImportWarning `json:"warnings"`
 }
@@ -455,16 +474,19 @@ func proxyUnsupportedReason(proxyType, localIP string, plugin map[string]any) st
 		}
 	}
 	if len(plugin) > 0 {
-		if rawType, ok := plugin["type"].(string); ok && strings.TrimSpace(rawType) != "" {
-			plugType := strings.ToLower(strings.TrimSpace(rawType))
-			if !frpengine.AllowedRuntimePlugins[plugType] {
-				reasons = append(reasons, fmt.Sprintf("plugin %q is disabled at runtime (unbound outbound forward proxy)", plugType))
+		canonPlug, err := frpengine.CanonicalizePluginMap(plugin)
+		if err != nil {
+			reasons = append(reasons, fmt.Sprintf("plugin: %v", err))
+		} else {
+			if rawType, ok := canonPlug["type"].(string); ok && strings.TrimSpace(rawType) != "" {
+				plugType := strings.ToLower(strings.TrimSpace(rawType))
+				if !frpengine.AllowedRuntimePlugins[plugType] {
+					reasons = append(reasons, fmt.Sprintf("plugin %q is disabled at runtime (unbound outbound forward proxy)", plugType))
+				}
 			}
-		}
-		for _, k := range []string{"localAddr", "local_addr"} {
-			if rawAddr, ok := plugin[k].(string); ok && strings.TrimSpace(rawAddr) != "" {
+			if rawAddr, ok := canonPlug["localAddr"].(string); ok && strings.TrimSpace(rawAddr) != "" {
 				if err := frpengine.ValidateLocalAddr(rawAddr); err != nil {
-					reasons = append(reasons, fmt.Sprintf("plugin.%s: %v", k, err))
+					reasons = append(reasons, fmt.Sprintf("plugin.localAddr: %v", err))
 				}
 			}
 		}

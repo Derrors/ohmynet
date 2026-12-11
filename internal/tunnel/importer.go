@@ -167,6 +167,8 @@ type parsedImportServer struct {
 	tlsTrustedCA   string
 	willDisable    bool
 	disableReasons []string
+	willReject     bool
+	rejectReasons  []string
 	secretFields   []string
 }
 
@@ -191,6 +193,8 @@ type parsedImportProxy struct {
 	pluginType        string
 	willDisable       bool
 	disableReasons    []string
+	willReject        bool
+	rejectReasons     []string
 	secretFields      []string
 }
 
@@ -210,6 +214,8 @@ type parsedImportVisitor struct {
 	transport          map[string]any
 	willDisable        bool
 	disableReasons     []string
+	willReject         bool
+	rejectReasons      []string
 	secretFields       []string
 }
 
@@ -274,20 +280,32 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 
 	rollbackSecrets := func() {
 		for _, id := range createdSecretIDs {
-			_ = s.secrets.Delete(ctx, actor, ip, id)
+			if delErr := s.secrets.Delete(ctx, actor, ip, id); delErr != nil {
+				s.logger.Warn("rollback imported frp secret failed", "secret_id", id, "error", delErr)
+			}
 		}
 	}
 
-	// 1. 决定目标服务器（skip / rename / create）
-	existingSrv := s.findExistingServerForImport(bundle.server.name, bundle.server.serverAddr, bundle.server.serverPort)
+	// B4/B5：若服务器本身未通过明文凭据或证书校验，禁止导入（绝不静默丢弃、绝不明文入库、绝不回显凭据值）
+	if bundle.server.willReject {
+		joined := strings.Join(bundle.server.rejectReasons, "; ")
+		sentinel := ErrInvalidInput
+		if strings.Contains(strings.ToLower(joined), "plaintext") || strings.Contains(strings.ToLower(joined), "private key") {
+			sentinel = ErrPlaintextSecret
+		}
+		return nil, fmt.Errorf("%w: server %q cannot be imported: %s", sentinel, bundle.server.name, joined)
+	}
+
+	// 1. 决定目标服务器（S7：仅名称且地址端口全部相同时才匹配复用；仅名称相同但地址端口不同视为冲突）
+	exactSrv, nameConflictSrv := s.findExistingServerForImport(bundle.server.name, bundle.server.serverAddr, bundle.server.serverPort)
 	targetServerID := ""
 	targetServerName := bundle.server.name
 
-	if existingSrv != nil {
+	if exactSrv != nil {
 		switch mode {
 		case ConflictSkip:
-			targetServerID = existingSrv.Id
-			targetServerName = existingSrv.GetString("name")
+			targetServerID = exactSrv.Id
+			targetServerName = exactSrv.GetString("name")
 			res.ServerID = targetServerID
 			res.ServerName = targetServerName
 			res.ServerAction = "skipped"
@@ -295,8 +313,39 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			targetServerName = s.allocateUniqueServerName(bundle.server.name)
 			res.ServerAction = "renamed"
 		}
+	} else if nameConflictSrv != nil {
+		switch mode {
+		case ConflictSkip:
+			return nil, fmt.Errorf("%w: server name %q already exists with a different address/port; use rename mode or choose another server_name_override", ErrConflict, bundle.server.name)
+		case ConflictRename:
+			targetServerName = s.allocateUniqueServerName(bundle.server.name)
+			res.ServerAction = "renamed"
+		}
 	} else {
 		res.ServerAction = "created"
+	}
+
+	// B4：新建服务器前，先用与 API 相同的 validateServerInput 校验（不含尚未创建的密钥 ID）
+	var validatedServerInput ServerInput
+	srvEnabled := !bundle.server.willDisable
+	if targetServerID == "" {
+		preSrvIn := ServerInput{
+			Name:                  targetServerName,
+			ServerAddr:            bundle.server.serverAddr,
+			ServerPort:            bundle.server.serverPort,
+			User:                  bundle.server.user,
+			AuthMethod:            bundle.server.authMethod,
+			AuthConfig:            bundle.server.authConfig,
+			Transport:             bundle.server.transport,
+			LogConfig:             bundle.server.logConfig,
+			Metadatas:             bundle.server.metadatas,
+			TLSClientCert:         bundle.server.tlsClientCert,
+			TLSTrustedCA:          bundle.server.tlsTrustedCA,
+			TLSInsecureSkipVerify: false, // Q5 #4：导入绝不替用户打开跳过校验
+		}
+		if _, verr := s.validateServerInput(ctx, preSrvIn, srvEnabled); verr != nil {
+			return nil, fmt.Errorf("imported server %q rejected: %w", targetServerName, verr)
+		}
 	}
 
 	// 若需新建服务器，先为服务器凭据创建密钥，再写入数据库
@@ -318,17 +367,35 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			}
 			srvTLSKeySecID = id
 		}
+		var verr error
+		validatedServerInput, verr = s.validateServerInput(ctx, ServerInput{
+			Name:                  targetServerName,
+			ServerAddr:            bundle.server.serverAddr,
+			ServerPort:            bundle.server.serverPort,
+			User:                  bundle.server.user,
+			AuthMethod:            bundle.server.authMethod,
+			AuthSecret:            srvAuthSecID,
+			AuthConfig:            bundle.server.authConfig,
+			Transport:             bundle.server.transport,
+			LogConfig:             bundle.server.logConfig,
+			Metadatas:             bundle.server.metadatas,
+			TLSClientKey:          srvTLSKeySecID,
+			TLSClientCert:         bundle.server.tlsClientCert,
+			TLSTrustedCA:          bundle.server.tlsTrustedCA,
+			TLSInsecureSkipVerify: false,
+		}, srvEnabled)
+		if verr != nil {
+			rollbackSecrets()
+			return nil, fmt.Errorf("imported server %q rejected: %w", targetServerName, verr)
+		}
 	}
 
-	// 预先决定每条 proxy / visitor 是 create / rename / skip 并仅对将写入的条目创建密钥
+	// 预先决定每条 proxy / visitor 是 create / rename / skip / rejected 并仅对通过 validate*InputCore 的条目创建密钥
 	type plannedProxy struct {
 		item      parsedImportProxy
 		finalName string
-		action    string // created | renamed | skipped
-		secKeyID  string
-		httpPwdID string
-		plugPwdID string
-		plugTLSID string
+		action    string // created | renamed | skipped | rejected
+		validated ProxyInput
 	}
 	plannedProxies := make([]plannedProxy, 0, len(bundle.proxies))
 	usedProxyNames := map[string]bool{}
@@ -340,6 +407,10 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 		}
 	}
 	for _, p := range bundle.proxies {
+		if p.willReject {
+			plannedProxies = append(plannedProxies, plannedProxy{item: p, finalName: p.name, action: "rejected"})
+			continue
+		}
 		pp := plannedProxy{item: p, finalName: p.name, action: "created"}
 		if usedProxyNames[p.name] {
 			if mode == ConflictSkip {
@@ -350,45 +421,84 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			pp.finalName = allocateUniqueFromSet(p.name, usedProxyNames)
 			pp.action = "renamed"
 		}
+
+		// B4：在创建密钥之前先走与 API 相同的 validateProxyInputCore（明文凭据/私钥 PEM/键冲突在此拦截）
+		pEnabled := !p.willDisable
+		preProxyIn := ProxyInput{
+			Name:          pp.finalName,
+			ProxyType:     p.proxyType,
+			LocalIP:       p.localIP,
+			LocalPort:     p.localPort,
+			RemotePort:    p.remotePort,
+			Subdomain:     p.subdomain,
+			CustomDomains: p.customDomains,
+			Transport:     p.transport,
+			Plugin:        p.plugin,
+			AllowUsers:    p.allowUsers,
+			HealthCheck:   p.healthCheck,
+			Options:       p.options,
+		}
+		if _, verr := s.validateProxyInputCore(ctx, preProxyIn, pEnabled, true); verr != nil {
+			pp.action = "rejected"
+			res.Warnings = append(res.Warnings, ImportWarning{
+				Code:   WarnObjectRejected,
+				Target: pp.finalName,
+				Detail: verr.Error(),
+			})
+			plannedProxies = append(plannedProxies, pp)
+			continue
+		}
+
 		usedProxyNames[pp.finalName] = true
 
+		var secKeyID, httpPwdID, plugPwdID, plugTLSID string
 		var err error
 		if p.secretKeyVal != "" {
-			pp.secKeyID, err = createSecret(fmt.Sprintf("frp-%s-%s-sk", targetServerName, pp.finalName), p.secretKeyVal)
+			secKeyID, err = createSecret(fmt.Sprintf("frp-%s-%s-sk", targetServerName, pp.finalName), p.secretKeyVal)
 			if err != nil {
 				rollbackSecrets()
 				return nil, err
 			}
 		}
 		if p.httpPasswordVal != "" {
-			pp.httpPwdID, err = createSecret(fmt.Sprintf("frp-%s-%s-http-pwd", targetServerName, pp.finalName), p.httpPasswordVal)
+			httpPwdID, err = createSecret(fmt.Sprintf("frp-%s-%s-http-pwd", targetServerName, pp.finalName), p.httpPasswordVal)
 			if err != nil {
 				rollbackSecrets()
 				return nil, err
 			}
 		}
 		if p.pluginPasswordVal != "" {
-			pp.plugPwdID, err = createSecret(fmt.Sprintf("frp-%s-%s-plugin-pwd", targetServerName, pp.finalName), p.pluginPasswordVal)
+			plugPwdID, err = createSecret(fmt.Sprintf("frp-%s-%s-plugin-pwd", targetServerName, pp.finalName), p.pluginPasswordVal)
 			if err != nil {
 				rollbackSecrets()
 				return nil, err
 			}
 		}
 		if p.pluginTLSKeyVal != "" {
-			pp.plugTLSID, err = createSecret(fmt.Sprintf("frp-%s-%s-plugin-key", targetServerName, pp.finalName), p.pluginTLSKeyVal)
+			plugTLSID, err = createSecret(fmt.Sprintf("frp-%s-%s-plugin-key", targetServerName, pp.finalName), p.pluginTLSKeyVal)
 			if err != nil {
 				rollbackSecrets()
 				return nil, err
 			}
 		}
+		preProxyIn.SecretKey = secKeyID
+		preProxyIn.HTTPPassword = httpPwdID
+		preProxyIn.PluginPassword = plugPwdID
+		preProxyIn.PluginTLSKey = plugTLSID
+		validatedProxy, verr := s.validateProxyInputCore(ctx, preProxyIn, pEnabled, true)
+		if verr != nil {
+			rollbackSecrets()
+			return nil, fmt.Errorf("imported proxy %q rejected: %w", pp.finalName, verr)
+		}
+		pp.validated = validatedProxy
 		plannedProxies = append(plannedProxies, pp)
 	}
 
 	type plannedVisitor struct {
 		item      parsedImportVisitor
 		finalName string
-		action    string // created | renamed | skipped
-		secKeyID  string
+		action    string // created | renamed | skipped | rejected
+		validated VisitorInput
 	}
 	plannedVisitors := make([]plannedVisitor, 0, len(bundle.visitors))
 	usedVisitorNames := map[string]bool{}
@@ -401,6 +511,10 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 	}
 	visitorNameRemap := map[string]string{}
 	for _, v := range bundle.visitors {
+		if v.willReject {
+			plannedVisitors = append(plannedVisitors, plannedVisitor{item: v, finalName: v.name, action: "rejected"})
+			continue
+		}
 		pv := plannedVisitor{item: v, finalName: v.name, action: "created"}
 		if usedVisitorNames[v.name] {
 			if mode == ConflictSkip {
@@ -411,17 +525,48 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			pv.finalName = allocateUniqueFromSet(v.name, usedVisitorNames)
 			pv.action = "renamed"
 		}
+
+		vEnabled := !v.willDisable
+		preVisitorIn := VisitorInput{
+			Name:              pv.finalName,
+			VisitorType:       v.visitorType,
+			ServerName:        v.serverName,
+			ServerUser:        v.serverUser,
+			BindAddr:          v.bindAddr,
+			BindPort:          v.bindPort,
+			KeepTunnelOpen:    v.keepTunnelOpen,
+			FallbackTo:        "", // 第二遍按 ID 回填
+			FallbackTimeoutMs: v.fallbackTimeoutMs,
+			Transport:         v.transport,
+		}
+		if _, verr := s.validateVisitorInputCore(ctx, "", "", preVisitorIn, vEnabled, true); verr != nil {
+			pv.action = "rejected"
+			res.Warnings = append(res.Warnings, ImportWarning{
+				Code:   WarnObjectRejected,
+				Target: pv.finalName,
+				Detail: verr.Error(),
+			})
+			plannedVisitors = append(plannedVisitors, pv)
+			continue
+		}
+
 		usedVisitorNames[pv.finalName] = true
 		visitorNameRemap[v.name] = pv.finalName
 
 		if v.secretKeyVal != "" {
 			var err error
-			pv.secKeyID, err = createSecret(fmt.Sprintf("frp-%s-visitor-%s-sk", targetServerName, pv.finalName), v.secretKeyVal)
+			preVisitorIn.SecretKey, err = createSecret(fmt.Sprintf("frp-%s-visitor-%s-sk", targetServerName, pv.finalName), v.secretKeyVal)
 			if err != nil {
 				rollbackSecrets()
 				return nil, err
 			}
 		}
+		validatedVisitor, verr := s.validateVisitorInputCore(ctx, "", "", preVisitorIn, vEnabled, true)
+		if verr != nil {
+			rollbackSecrets()
+			return nil, fmt.Errorf("imported visitor %q rejected: %w", pv.finalName, verr)
+		}
+		pv.validated = validatedVisitor
 		plannedVisitors = append(plannedVisitors, pv)
 	}
 
@@ -433,24 +578,8 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 				return err
 			}
 			srvRec := core.NewRecord(srvCol)
-			srvEnabled := !bundle.server.willDisable
 			autoStart := opts.AutoStart && srvEnabled
-			in := ServerInput{
-				Name:          targetServerName,
-				ServerAddr:    bundle.server.serverAddr,
-				ServerPort:    bundle.server.serverPort,
-				User:          bundle.server.user,
-				AuthMethod:    bundle.server.authMethod,
-				AuthSecret:    srvAuthSecID,
-				AuthConfig:    bundle.server.authConfig,
-				Transport:     bundle.server.transport,
-				LogConfig:     bundle.server.logConfig,
-				Metadatas:     bundle.server.metadatas,
-				TLSClientKey:  srvTLSKeySecID,
-				TLSClientCert: bundle.server.tlsClientCert,
-				TLSTrustedCA:  bundle.server.tlsTrustedCA,
-			}
-			applyServerFields(srvRec, in, srvEnabled, autoStart)
+			applyServerFields(srvRec, validatedServerInput, srvEnabled, autoStart)
 			srvRec.Set("owned_by", "")
 			srvRec.Set("status", string(frpengine.ServerStateStopped))
 			srvRec.Set("resolved_ips", "[]")
@@ -476,6 +605,10 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			return err
 		}
 		for _, pp := range plannedProxies {
+			if pp.action == "rejected" {
+				res.ProxiesRejected++
+				continue
+			}
 			if pp.action == "skipped" {
 				res.ProxiesSkipped++
 				continue
@@ -483,25 +616,7 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			pRec := core.NewRecord(proxyCol)
 			pRec.Set("server", targetServerID)
 			pEnabled := !pp.item.willDisable
-			pIn := ProxyInput{
-				Name:           pp.finalName,
-				ProxyType:      pp.item.proxyType,
-				LocalIP:        pp.item.localIP,
-				LocalPort:      pp.item.localPort,
-				RemotePort:     pp.item.remotePort,
-				Subdomain:      pp.item.subdomain,
-				CustomDomains:  pp.item.customDomains,
-				Transport:      pp.item.transport,
-				Plugin:         pp.item.plugin,
-				SecretKey:      pp.secKeyID,
-				HTTPPassword:   pp.httpPwdID,
-				PluginPassword: pp.plugPwdID,
-				PluginTLSKey:   pp.plugTLSID,
-				AllowUsers:     pp.item.allowUsers,
-				HealthCheck:    pp.item.healthCheck,
-				Options:        pp.item.options,
-			}
-			applyProxyFields(pRec, pIn, pEnabled)
+			applyProxyFields(pRec, pp.validated, pEnabled)
 			pRec.Set("boot_status", "offline")
 			pRec.Set("owned_by", "")
 			if pp.item.willDisable {
@@ -546,6 +661,10 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 		}, 0)
 
 		for _, pv := range plannedVisitors {
+			if pv.action == "rejected" {
+				res.VisitorsRejected++
+				continue
+			}
 			if pv.action == "skipped" {
 				res.VisitorsSkipped++
 				continue
@@ -553,20 +672,7 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			vRec := core.NewRecord(visitorCol)
 			vRec.Set("server", targetServerID)
 			vEnabled := !pv.item.willDisable
-			vIn := VisitorInput{
-				Name:              pv.finalName,
-				VisitorType:       pv.item.visitorType,
-				ServerName:        pv.item.serverName,
-				ServerUser:        pv.item.serverUser,
-				SecretKey:         pv.secKeyID,
-				BindAddr:          pv.item.bindAddr,
-				BindPort:          pv.item.bindPort,
-				KeepTunnelOpen:    pv.item.keepTunnelOpen,
-				FallbackTo:        "", // 第二遍按 ID 回填
-				FallbackTimeoutMs: pv.item.fallbackTimeoutMs,
-				Transport:         pv.item.transport,
-			}
-			applyVisitorFields(vRec, vIn, vEnabled)
+			applyVisitorFields(vRec, pv.validated, vEnabled)
 			vRec.Set("owned_by", "")
 			if pv.item.willDisable {
 				res.VisitorsDisabled++
@@ -613,9 +719,7 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 
 	// 若新建了启用状态的服务器，立即按 Q4 执行 5s 解析与 TUN 排除同步
 	if createdNewServerID != "" && createdServerEnabled {
-		if srvRec, err := s.findServerRecord(createdNewServerID); err == nil {
-			_ = s.refreshSingleServer(ctx, srvRec, true)
-		}
+		_ = s.refreshSingleServerByID(ctx, createdNewServerID, nil)
 	} else if targetServerID != "" && s.engine.IsRunning(targetServerID) && (res.ProxiesCreated+res.ProxiesRenamed+res.VisitorsCreated+res.VisitorsRenamed) > 0 {
 		s.engine.RequestReload(targetServerID)
 	}
@@ -689,12 +793,12 @@ func extractImportZip(raw []byte) ([]byte, map[string]string, error) {
 	files := make(map[string][]byte, len(zr.File))
 
 	for _, f := range zr.File {
-		// 拒绝符号链接与其他非普通文件
-		if f.Mode()&0o170000 != 0 && !f.Mode().IsRegular() && !f.FileInfo().IsDir() {
-			return nil, nil, fmt.Errorf("%w: zip archive contains non-regular entry %q", ErrInvalidInput, f.Name)
-		}
+		// M2：严格拒绝符号链接与其他非普通文件（fs.FileMode 不使用 0o170000 掩码，直接判断 IsDir / IsRegular）
 		if f.FileInfo().IsDir() {
 			continue
+		}
+		if !f.Mode().IsRegular() {
+			return nil, nil, fmt.Errorf("%w: zip archive contains non-regular entry %q", ErrInvalidInput, f.Name)
 		}
 		cleanName, err := sanitizeZipEntryPath(f.Name)
 		if err != nil {
@@ -919,7 +1023,12 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 		if cfg.Auth.OIDC.InsecureSkipVerify {
 			srv.authConfig["oidc_insecure_skip_verify"] = true
 		}
-		if ca, ignored := resolveImportedPEM(cfg.Auth.OIDC.TrustedCaFile, zipCerts, false); ignored {
+		if ca, ignored, invalidErr := resolveImportedPEM(cfg.Auth.OIDC.TrustedCaFile, zipCerts, false); invalidErr != nil {
+			reason := fmt.Sprintf("auth.oidc.trustedCaFile: %v", invalidErr)
+			srv.willReject = true
+			srv.rejectReasons = append(srv.rejectReasons, reason)
+			addWarn(WarnObjectRejected, srv.name, reason)
+		} else if ignored {
 			addWarn(WarnTLSFilePathIgnored, srv.name, "auth.oidc.trustedCaFile file path ignored")
 		} else if ca != "" {
 			srv.authConfig["oidc_trusted_ca"] = ca
@@ -930,25 +1039,66 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 		}
 	}
 
-	// 服务器 TLS 证书与私钥（私钥仅进入密钥库，不落明文字段）
-	if certPEM, ignored := resolveImportedPEM(cfg.Transport.TLS.CertFile, zipCerts, false); ignored {
+	// 服务器 TLS 证书与私钥（私钥仅进入密钥库，不落明文字段；B5：zip 与内联 PEM 同等校验 CERTIFICATE 块）
+	if certPEM, ignored, invalidErr := resolveImportedPEM(cfg.Transport.TLS.CertFile, zipCerts, false); invalidErr != nil {
+		reason := fmt.Sprintf("transport.tls.certFile: %v", invalidErr)
+		srv.willReject = true
+		srv.rejectReasons = append(srv.rejectReasons, reason)
+		addWarn(WarnObjectRejected, srv.name, reason)
+	} else if ignored {
 		addWarn(WarnTLSFilePathIgnored, srv.name, "transport.tls.certFile file path ignored")
 	} else {
 		srv.tlsClientCert = certPEM
 	}
-	if keyPEM, ignored := resolveImportedPEM(cfg.Transport.TLS.KeyFile, zipCerts, true); ignored {
+	if keyPEM, ignored, invalidErr := resolveImportedPEM(cfg.Transport.TLS.KeyFile, zipCerts, true); invalidErr != nil {
+		reason := fmt.Sprintf("transport.tls.keyFile: %v", invalidErr)
+		srv.willReject = true
+		srv.rejectReasons = append(srv.rejectReasons, reason)
+		addWarn(WarnObjectRejected, srv.name, reason)
+	} else if ignored {
 		addWarn(WarnTLSFilePathIgnored, srv.name, "transport.tls.keyFile file path ignored")
 	} else if keyPEM != "" {
 		srv.tlsClientKey = keyPEM
 		srv.secretFields = append(srv.secretFields, "tls_client_key")
 	}
-	if caPEM, ignored := resolveImportedPEM(cfg.Transport.TLS.TrustedCaFile, zipCerts, false); ignored {
+	if caPEM, ignored, invalidErr := resolveImportedPEM(cfg.Transport.TLS.TrustedCaFile, zipCerts, false); invalidErr != nil {
+		reason := fmt.Sprintf("transport.tls.trustedCaFile: %v", invalidErr)
+		srv.willReject = true
+		srv.rejectReasons = append(srv.rejectReasons, reason)
+		addWarn(WarnObjectRejected, srv.name, reason)
+	} else if ignored {
 		addWarn(WarnTLSFilePathIgnored, srv.name, "transport.tls.trustedCaFile file path ignored")
 	} else {
 		srv.tlsTrustedCA = caPEM
 	}
 
-	// 代理列表解析（含 podux 后缀剥离、重名检测、Q1/Q3 检查）
+	// Q5 #4（review-1 B1）：TLS 开启（含 wss）但无 CA 时，导入设为 disabled 并提示需要补充 CA 或显式选择不校验；绝不替用户开启不校验。
+	if isServerTLSEnabled(srv.transport) && strings.TrimSpace(srv.tlsTrustedCA) == "" && !srv.willReject {
+		reason := "未提供 frps CA，无法校验证书；需要补充 CA，或显式选择不校验"
+		srv.willDisable = true
+		srv.disableReasons = append(srv.disableReasons, reason)
+		addWarn(WarnTLSCAMissing, srv.name, reason)
+	}
+
+	// B4：在预览阶段即用存储层同一规则检查 server JSON 字段（metadatas、auth_config），绝不静默丢弃、绝不明文入库
+	if err := checkNoPlaintextSecretsInJSON("auth_config", srv.authConfig); err != nil {
+		srv.willReject = true
+		srv.rejectReasons = append(srv.rejectReasons, err.Error())
+		addWarn(WarnObjectRejected, srv.name, err.Error())
+	}
+	if err := checkNoPlaintextSecretsInJSON("metadatas", stringMapToAny(srv.metadatas)); err != nil {
+		srv.willReject = true
+		srv.rejectReasons = append(srv.rejectReasons, err.Error())
+		addWarn(WarnObjectRejected, srv.name, err.Error())
+	}
+
+	// M7：只有当文件中所有有效代理名和访问者名都带 podux "-<15位ID>" 后缀时才整体剥离，避免把用户自定义名误剥成重名或断连
+	shouldStripPodux, anyMatchedPodux := detectPoduxSuffixConvention(cfg.Proxies, cfg.Visitors)
+	if !shouldStripPodux && anyMatchedPodux {
+		addWarn(WarnPoduxSuffixKept, srv.name, "mixed naming detected (not all proxies/visitors carry podux ID suffix); kept original names without stripping")
+	}
+
+	// 代理列表解析（含 M7 后缀剥离、重名检测、Q1/Q3/B4/B5/M1 检查）
 	seenProxyNames := map[string]bool{}
 	proxies := make([]parsedImportProxy, 0, len(cfg.Proxies))
 	for _, p := range cfg.Proxies {
@@ -964,9 +1114,12 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 		if rawName == "" {
 			return nil, fmt.Errorf("%w: proxy name is required", ErrInvalidInput)
 		}
-		cleanName, stripped := stripPoduxSuffix(rawName)
-		if stripped {
-			addWarn(WarnPoduxSuffixStripped, cleanName, fmt.Sprintf("stripped podux ID suffix from proxy %q", rawName))
+		cleanName, stripped := rawName, false
+		if shouldStripPodux {
+			cleanName, stripped = stripPoduxSuffix(rawName)
+			if stripped {
+				addWarn(WarnPoduxSuffixStripped, cleanName, fmt.Sprintf("stripped podux ID suffix from proxy %q", rawName))
+			}
 		}
 		if seenProxyNames[cleanName] {
 			return nil, fmt.Errorf("%w: duplicate proxy name %q in imported configuration", ErrInvalidInput, cleanName)
@@ -986,9 +1139,9 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 			remotePort:    p.RemotePort,
 			subdomain:     strings.TrimSpace(p.Subdomain),
 			customDomains: nonNilStrings(p.CustomDomains),
-			transport:     cleanPlainMap(p.Transport),
+			transport:     clonePlainMap(p.Transport),
 			allowUsers:    nonNilStrings(p.AllowUsers),
-			healthCheck:   cleanPlainMap(p.HealthCheck),
+			healthCheck:   clonePlainMap(p.HealthCheck),
 			options:       map[string]any{},
 			plugin:        map[string]any{},
 		}
@@ -1023,7 +1176,6 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 			pp.options["multiplexer"] = p.Multiplexer
 		}
 		if len(p.LoadBalancer) > 0 {
-			// 注意：loadBalancer.groupKey 是负载均衡组分组键，不属于用户密码但仍检查是否含敏感键
 			pp.options["loadBalancer"] = p.LoadBalancer
 		}
 		if sk := cleanImportedSecret(p.SecretKey); sk != "" {
@@ -1031,48 +1183,65 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 			pp.secretFields = append(pp.secretFields, "secret_key")
 		}
 
-		// Q3 + Q1：处理插件字段（抽取 plugin_password 与 plugin_tls_key，检查插件白名单、localAddr、static_file 路径）
+		// Q3 + Q1 + M1 + B5：先按不区分大小写/下划线规整 plugin 键名，再提取密钥库字段并保留未知字段供 B4 明文守卫拦截
 		if len(p.Plugin) > 0 {
-			for k, v := range p.Plugin {
-				switch strings.ToLower(strings.TrimSpace(k)) {
-				case "type":
-					if s, ok := v.(string); ok {
-						pp.pluginType = strings.ToLower(strings.TrimSpace(s))
-						pp.plugin["type"] = pp.pluginType
-					}
-				case "httppassword", "http_password", "httppasswd", "http_passwd", "password", "passwd":
-					if s, ok := v.(string); ok {
-						if pwd := cleanImportedSecret(s); pwd != "" {
-							pp.pluginPasswordVal = pwd
-							pp.secretFields = append(pp.secretFields, "plugin_password")
+			canonPlug, cerr := frpengine.CanonicalizePluginMap(p.Plugin)
+			if cerr != nil {
+				reason := fmt.Sprintf("plugin: %v", cerr)
+				pp.willReject = true
+				pp.rejectReasons = append(pp.rejectReasons, reason)
+				addWarn(WarnObjectRejected, cleanName, reason)
+			} else {
+				for k, v := range canonPlug {
+					switch k {
+					case "type":
+						if s, ok := v.(string); ok {
+							pp.pluginType = strings.ToLower(strings.TrimSpace(s))
+							pp.plugin["type"] = pp.pluginType
 						}
-					}
-				case "keypath", "key_path", "keyfile", "key_file":
-					if s, ok := v.(string); ok {
-						if keyPEM, ignored := resolveImportedPEM(s, zipCerts, true); ignored {
-							addWarn(WarnTLSFilePathIgnored, cleanName, "plugin.keyPath file path ignored")
-						} else if keyPEM != "" {
-							pp.pluginTLSKeyVal = keyPEM
-							pp.secretFields = append(pp.secretFields, "plugin_tls_key")
+					case "httpPassword":
+						if s, ok := v.(string); ok {
+							if pwd := cleanImportedSecret(s); pwd != "" {
+								pp.pluginPasswordVal = pwd
+								pp.secretFields = append(pp.secretFields, "plugin_password")
+							}
 						}
-					}
-				case "crtpath", "crt_path", "certfile", "cert_file", "certpem", "cert_pem":
-					if s, ok := v.(string); ok {
-						if crtPEM, ignored := resolveImportedPEM(s, zipCerts, false); ignored {
-							addWarn(WarnTLSFilePathIgnored, cleanName, "plugin.crtPath file path ignored")
-						} else if crtPEM != "" {
-							pp.plugin["crtPath"] = crtPEM
+					case "keyPath":
+						if s, ok := v.(string); ok {
+							if keyPEM, ignored, invalidErr := resolveImportedPEM(s, zipCerts, true); invalidErr != nil {
+								reason := fmt.Sprintf("plugin.keyPath: %v", invalidErr)
+								pp.willReject = true
+								pp.rejectReasons = append(pp.rejectReasons, reason)
+								addWarn(WarnObjectRejected, cleanName, reason)
+							} else if ignored {
+								addWarn(WarnTLSFilePathIgnored, cleanName, "plugin.keyPath file path ignored")
+							} else if keyPEM != "" {
+								pp.pluginTLSKeyVal = keyPEM
+								pp.secretFields = append(pp.secretFields, "plugin_tls_key")
+							}
 						}
-					}
-				default:
-					if !frpengine.IsSecretKey(k) {
+					case "crtPath":
+						if s, ok := v.(string); ok {
+							if crtPEM, ignored, invalidErr := resolveImportedPEM(s, zipCerts, false); invalidErr != nil {
+								reason := fmt.Sprintf("plugin.crtPath: %v", invalidErr)
+								pp.willReject = true
+								pp.rejectReasons = append(pp.rejectReasons, reason)
+								addWarn(WarnObjectRejected, cleanName, reason)
+							} else if ignored {
+								addWarn(WarnTLSFilePathIgnored, cleanName, "plugin.crtPath file path ignored")
+							} else if crtPEM != "" {
+								pp.plugin["crtPath"] = crtPEM
+							}
+						}
+					default:
+						// B4：不再静默丢弃未知凭据键，交由下方明文守卫显式拒绝该代理并在预览中列出原因
 						pp.plugin[k] = v
 					}
 				}
 			}
 		}
 
-		// Q1 运行期禁用检测
+		// Q1 + M1 运行期禁用检测（均读取规整后的规范键名）
 		if !frpengine.AllowedRuntimeProxyTypes[pType] {
 			reason := fmt.Sprintf("proxy type %q is disabled at runtime", pType)
 			pp.willDisable = true
@@ -1093,21 +1262,16 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 			pp.disableReasons = append(pp.disableReasons, reason)
 			addWarn(WarnUnsupportedPlugin, cleanName, reason)
 		}
-		for _, k := range []string{"localAddr", "local_addr"} {
-			if rawAddr, ok := pp.plugin[k].(string); ok && strings.TrimSpace(rawAddr) != "" {
-				if err := frpengine.ValidateLocalAddr(rawAddr); err != nil {
-					reason := fmt.Sprintf("plugin.%s %q rejected (must be IP literal or localhost)", k, rawAddr)
-					pp.willDisable = true
-					pp.disableReasons = append(pp.disableReasons, reason)
-					addWarn(WarnHostnameLocalTarget, cleanName, reason)
-				}
+		if rawAddr, ok := pp.plugin["localAddr"].(string); ok && strings.TrimSpace(rawAddr) != "" {
+			if err := frpengine.ValidateLocalAddr(rawAddr); err != nil {
+				reason := fmt.Sprintf("plugin.localAddr %q rejected (must be IP literal or localhost)", rawAddr)
+				pp.willDisable = true
+				pp.disableReasons = append(pp.disableReasons, reason)
+				addWarn(WarnHostnameLocalTarget, cleanName, reason)
 			}
 		}
 		if pp.pluginType == "static_file" {
 			lp, _ := pp.plugin["localPath"].(string)
-			if lp == "" {
-				lp, _ = pp.plugin["local_path"].(string)
-			}
 			if strings.TrimSpace(lp) == "" || !filepath.IsAbs(strings.TrimSpace(lp)) {
 				reason := "static_file localPath must be an absolute path"
 				pp.willDisable = true
@@ -1116,10 +1280,27 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 			}
 		}
 
+		// B4：在预览阶段即用与 API 相同的明文凭据规则校验代理 JSON 字段，未通过的对象标记拒绝并在预览说明原因
+		for _, pair := range []struct {
+			field string
+			val   map[string]any
+		}{
+			{"transport", pp.transport},
+			{"plugin", pp.plugin},
+			{"health_check", pp.healthCheck},
+			{"options", pp.options},
+		} {
+			if err := checkNoPlaintextSecretsInJSON(pair.field, pair.val); err != nil {
+				pp.willReject = true
+				pp.rejectReasons = append(pp.rejectReasons, err.Error())
+				addWarn(WarnObjectRejected, cleanName, err.Error())
+			}
+		}
+
 		proxies = append(proxies, pp)
 	}
 
-	// 访问者列表解析（含 podux 后缀剥离 name、serverName、fallbackTo，遵循 Q2）
+	// 访问者列表解析（M7：与代理共享同一剥离判定，遵循 Q2）
 	seenVisitorNames := map[string]bool{}
 	visitors := make([]parsedImportVisitor, 0, len(cfg.Visitors))
 	for _, v := range cfg.Visitors {
@@ -1132,20 +1313,24 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 		if rawName == "" {
 			return nil, fmt.Errorf("%w: visitor name is required", ErrInvalidInput)
 		}
-		cleanName, strippedName := stripPoduxSuffix(rawName)
-		if strippedName {
-			addWarn(WarnPoduxSuffixStripped, cleanName, fmt.Sprintf("stripped podux ID suffix from visitor %q", rawName))
+		cleanName, strippedName := rawName, false
+		cleanServerName, strippedSrvName := strings.TrimSpace(v.ServerName), false
+		cleanFallback := strings.TrimSpace(v.FallbackTo)
+		if shouldStripPodux {
+			cleanName, strippedName = stripPoduxSuffix(rawName)
+			if strippedName {
+				addWarn(WarnPoduxSuffixStripped, cleanName, fmt.Sprintf("stripped podux ID suffix from visitor %q", rawName))
+			}
+			cleanServerName, strippedSrvName = stripPoduxSuffix(v.ServerName)
+			if strippedSrvName {
+				addWarn(WarnPoduxSuffixStripped, cleanName, fmt.Sprintf("stripped podux ID suffix from visitor serverName %q", v.ServerName))
+			}
+			cleanFallback, _ = stripPoduxSuffix(v.FallbackTo)
 		}
 		if seenVisitorNames[cleanName] {
 			return nil, fmt.Errorf("%w: duplicate visitor name %q in imported configuration", ErrInvalidInput, cleanName)
 		}
 		seenVisitorNames[cleanName] = true
-
-		cleanServerName, strippedSrvName := stripPoduxSuffix(v.ServerName)
-		if strippedSrvName {
-			addWarn(WarnPoduxSuffixStripped, cleanName, fmt.Sprintf("stripped podux ID suffix from visitor serverName %q", v.ServerName))
-		}
-		cleanFallback, _ := stripPoduxSuffix(v.FallbackTo)
 
 		pv := parsedImportVisitor{
 			name:              cleanName,
@@ -1157,7 +1342,7 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 			keepTunnelOpen:    v.KeepTunnelOpen,
 			fallbackTo:        cleanFallback,
 			fallbackTimeoutMs: v.FallbackTimeoutMs,
-			transport:         cleanPlainMap(v.Transport),
+			transport:         clonePlainMap(v.Transport),
 		}
 		if strippedName {
 			pv.originalName = rawName
@@ -1183,6 +1368,11 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 				addWarn(WarnHostnameLocalTarget, cleanName, reason)
 			}
 		}
+		if err := checkNoPlaintextSecretsInJSON("transport", pv.transport); err != nil {
+			pv.willReject = true
+			pv.rejectReasons = append(pv.rejectReasons, err.Error())
+			addWarn(WarnObjectRejected, cleanName, err.Error())
+		}
 		visitors = append(visitors, pv)
 	}
 
@@ -1196,11 +1386,8 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 }
 
 func (s *Service) buildImportPreview(bundle *parsedImportBundle) *ImportPreviewResponse {
-	existingSrv := s.findExistingServerForImport(bundle.server.name, bundle.server.serverAddr, bundle.server.serverPort)
-	tlsOn := true
-	if bundle.server.transport.TLS.Enable != nil {
-		tlsOn = *bundle.server.transport.TLS.Enable
-	}
+	exactSrv, nameConflictSrv := s.findExistingServerForImport(bundle.server.name, bundle.server.serverAddr, bundle.server.serverPort)
+	tlsOn := isServerTLSEnabled(bundle.server.transport)
 
 	previewSrv := ImportPreviewServer{
 		Name:           bundle.server.name,
@@ -1213,22 +1400,33 @@ func (s *Service) buildImportPreview(bundle *parsedImportBundle) *ImportPreviewR
 		SecretFields:   nonNilStrings(bundle.server.secretFields),
 		WillDisable:    bundle.server.willDisable,
 		DisableReasons: bundle.server.disableReasons,
+		WillReject:     bundle.server.willReject,
+		RejectReasons:  bundle.server.rejectReasons,
 	}
+	warns := append([]ImportWarning(nil), bundle.warnings...)
 	existingProxies := map[string]string{}
 	existingVisitors := map[string]string{}
-	if existingSrv != nil {
+	if exactSrv != nil {
 		previewSrv.IsDuplicate = true
-		previewSrv.ExistingID = existingSrv.Id
-		if recs, err := s.listProxyRecords(existingSrv.Id); err == nil {
+		previewSrv.ExistingID = exactSrv.Id
+		if recs, err := s.listProxyRecords(exactSrv.Id); err == nil {
 			for _, r := range recs {
 				existingProxies[r.GetString("name")] = r.Id
 			}
 		}
-		if recs, err := s.listVisitorRecords(existingSrv.Id); err == nil {
+		if recs, err := s.listVisitorRecords(exactSrv.Id); err == nil {
 			for _, r := range recs {
 				existingVisitors[r.GetString("name")] = r.Id
 			}
 		}
+	} else if nameConflictSrv != nil {
+		previewSrv.NameConflict = true
+		previewSrv.ExistingID = nameConflictSrv.Id
+		warns = append(warns, ImportWarning{
+			Code:   WarnServerNameConflict,
+			Target: bundle.server.name,
+			Detail: fmt.Sprintf("server name %q already exists with a different address/port; use rename mode or change server name", bundle.server.name),
+		})
 	}
 
 	proxies := make([]ImportPreviewProxy, 0, len(bundle.proxies))
@@ -1246,6 +1444,8 @@ func (s *Service) buildImportPreview(bundle *parsedImportBundle) *ImportPreviewR
 			SecretFields:   nonNilStrings(p.secretFields),
 			WillDisable:    p.willDisable,
 			DisableReasons: p.disableReasons,
+			WillReject:     p.willReject,
+			RejectReasons:  p.rejectReasons,
 		}
 		if existID, dup := existingProxies[p.name]; dup {
 			item.IsDuplicate = true
@@ -1267,6 +1467,8 @@ func (s *Service) buildImportPreview(bundle *parsedImportBundle) *ImportPreviewR
 			SecretFields:       nonNilStrings(v.secretFields),
 			WillDisable:        v.willDisable,
 			DisableReasons:     v.disableReasons,
+			WillReject:         v.willReject,
+			RejectReasons:      v.rejectReasons,
 		}
 		if existID, dup := existingVisitors[v.name]; dup {
 			item.IsDuplicate = true
@@ -1275,7 +1477,6 @@ func (s *Service) buildImportPreview(bundle *parsedImportBundle) *ImportPreviewR
 		visitors = append(visitors, item)
 	}
 
-	warns := bundle.warnings
 	if warns == nil {
 		warns = []ImportWarning{}
 	}
@@ -1288,22 +1489,27 @@ func (s *Service) buildImportPreview(bundle *parsedImportBundle) *ImportPreviewR
 	}
 }
 
-func (s *Service) findExistingServerForImport(name, addr string, port int) *core.Record {
+// findExistingServerForImport 按 S7 区分精确匹配（名称且地址端口全相同）与仅名称冲突（名称相同但地址端口不同）。
+func (s *Service) findExistingServerForImport(name, addr string, port int) (exactMatch *core.Record, nameOnlyConflict *core.Record) {
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	var rec core.Record
+	var exact core.Record
 	if err := s.app.RecordQuery(col).
-		Where(dbx.Or(
-			dbx.HashExp{"name": name},
-			dbx.HashExp{"server_addr": addr, "server_port": port},
-		)).
+		Where(dbx.HashExp{"name": name, "server_addr": addr, "server_port": port}).
 		Limit(1).
-		One(&rec); err == nil {
-		return &rec
+		One(&exact); err == nil {
+		return &exact, nil
 	}
-	return nil
+	var byName core.Record
+	if err := s.app.RecordQuery(col).
+		Where(dbx.HashExp{"name": name}).
+		Limit(1).
+		One(&byName); err == nil {
+		return nil, &byName
+	}
+	return nil, nil
 }
 
 func (s *Service) allocateUniqueServerName(base string) string {
@@ -1368,46 +1574,96 @@ func cleanImportedSecret(val string) string {
 	return v
 }
 
-func resolveImportedPEM(raw string, zipCerts map[string]string, allowPrivateKey bool) (pem string, ignoredPath bool) {
-	v := strings.TrimSpace(raw)
-	if v == "" || v == frpengine.RedactedValue {
-		return "", false
-	}
-	if strings.Contains(v, "-----BEGIN ") {
-		if !allowPrivateKey && strings.Contains(strings.ToUpper(v), "PRIVATE KEY") {
-			return "", true
+// detectPoduxSuffixConvention 遵循 review-1 M7：仅当导入文件中所有有效代理与访问者的名字都符合 podux 后缀格式时才剥离。
+func detectPoduxSuffixConvention(proxies []tomlProxyConfig, visitors []tomlVisitorConfig) (allMatched bool, anyMatched bool) {
+	total := 0
+	all := true
+	for _, p := range proxies {
+		pType := strings.ToLower(strings.TrimSpace(p.Type))
+		if pType == "" {
+			pType = "tcp"
 		}
-		return v, false
-	}
-	// 查找 zip 中随附的相对证书文件（如 certs/cert.pem 或 certs/plugin-xxx.key）
-	cleaned := path.Clean(strings.TrimPrefix(v, "./"))
-	if content, ok := zipCerts[cleaned]; ok {
-		content = strings.TrimSpace(content)
-		if content == "" || content == frpengine.RedactedValue {
-			return "", false
+		if !frpengine.AllStoredProxyTypes[pType] {
+			continue
 		}
-		return content, false
-	}
-	if content, ok := zipCerts[v]; ok {
-		content = strings.TrimSpace(content)
-		if content == "" || content == frpengine.RedactedValue {
-			return "", false
+		rawName := strings.TrimSpace(p.Name)
+		if rawName == "" {
+			continue
 		}
-		return content, false
+		total++
+		if _, ok := stripPoduxSuffix(rawName); ok {
+			anyMatched = true
+		} else {
+			all = false
+		}
 	}
-	// 非 zip 附带的宿主机本地路径（如 /etc/frp/client.key）一律忽略并告警，防止任意文件读取！
-	return "", true
+	for _, v := range visitors {
+		vType := strings.ToLower(strings.TrimSpace(v.Type))
+		if !frpengine.AllStoredVisitorTypes[vType] {
+			continue
+		}
+		rawName := strings.TrimSpace(v.Name)
+		if rawName == "" {
+			continue
+		}
+		total++
+		if _, ok := stripPoduxSuffix(rawName); ok {
+			anyMatched = true
+		} else {
+			all = false
+		}
+	}
+	return total > 0 && all, anyMatched
 }
 
-func cleanPlainMap(in map[string]any) map[string]any {
+func resolveImportedPEM(raw string, zipCerts map[string]string, allowPrivateKey bool) (pemContent string, ignoredPath bool, invalidErr error) {
+	v := strings.TrimSpace(raw)
+	if v == "" || v == frpengine.RedactedValue {
+		return "", false, nil
+	}
+
+	content := ""
+	fromSource := false
+	if strings.Contains(v, "-----BEGIN ") {
+		content = v
+		fromSource = true
+	} else {
+		// 查找 zip 中随附的相对证书文件（如 certs/cert.pem 或 certs/plugin-xxx.key）
+		cleaned := path.Clean(strings.TrimPrefix(v, "./"))
+		if c, ok := zipCerts[cleaned]; ok {
+			content = strings.TrimSpace(c)
+			fromSource = true
+		} else if c, ok := zipCerts[v]; ok {
+			content = strings.TrimSpace(c)
+			fromSource = true
+		}
+	}
+	if !fromSource {
+		// 非 zip 附带的宿主机本地路径（如 /etc/frp/client.key）一律忽略并告警，防止任意文件读取！
+		return "", true, nil
+	}
+	if content == "" || content == frpengine.RedactedValue {
+		return "", false, nil
+	}
+	// B5：无论内联还是来自 zip 文件，公开证书/CA 字段只接受 CERTIFICATE PEM 块，严禁私钥或其他块进入公开列！
+	if !allowPrivateKey {
+		if err := frpengine.ValidatePublicCertificatePEM(content); err != nil {
+			return "", false, err
+		}
+		return content, false, nil
+	}
+	if !strings.Contains(strings.ToUpper(content), "-----BEGIN ") {
+		return "", false, errors.New("private key file does not contain PEM data")
+	}
+	return content, false, nil
+}
+
+func clonePlainMap(in map[string]any) map[string]any {
 	if len(in) == 0 {
 		return map[string]any{}
 	}
 	out := make(map[string]any, len(in))
 	for k, v := range in {
-		if frpengine.IsSecretKey(k) {
-			continue
-		}
 		out[k] = v
 	}
 	return out

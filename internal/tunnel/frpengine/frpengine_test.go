@@ -124,6 +124,7 @@ func TestFindPlaintextSecretField(t *testing.T) {
 }
 
 func TestBuildClientCommonConfigValidationAndWhitelist(t *testing.T) {
+	const testCertPEM = "-----BEGIN CERTIFICATE-----\nTUlJQg==\n-----END CERTIFICATE-----"
 	base := ServerSpec{
 		OriginalAddr:   "frps.example.test",
 		ResolvedIP:     "198.51.100.10",
@@ -131,6 +132,41 @@ func TestBuildClientCommonConfigValidationAndWhitelist(t *testing.T) {
 		ServerPort:     7000,
 		Auth:           AuthSpec{Method: "token", Token: "tok-1"},
 		Transport:      TransportSpec{Protocol: "tcp", TLS: TLSTransport{Enable: boolPtr(true)}},
+		TLSTrustedCA:   testCertPEM,
+	}
+
+	// Q5 / B1：开启 TLS（含 wss）但无 CA 且未开启 tls_insecure_skip_verify 时必须拒绝启动
+	noCASpec := base
+	noCASpec.TLSTrustedCA = ""
+	if _, err := BuildClientCommonConfig(noCASpec); !errors.Is(err, ErrTLSCAUnverified) {
+		t.Fatalf("Q5: expected ErrTLSCAUnverified when TLS enabled without CA, got %v", err)
+	}
+	wssNoCA := noCASpec
+	wssNoCA.Transport.Protocol = "wss"
+	wssNoCA.Transport.TLS.Enable = boolPtr(false) // wss 强制开启 TLS
+	if _, err := BuildClientCommonConfig(wssNoCA); !errors.Is(err, ErrTLSCAUnverified) {
+		t.Fatalf("Q5: expected ErrTLSCAUnverified for wss without CA, got %v", err)
+	}
+	// Q5：显式开启 tls_insecure_skip_verify=true 允许无 CA 启动，且导出顶部注明未校验服务端证书
+	insecureSpec := noCASpec
+	insecureSpec.TLSInsecureSkipVerify = true
+	if cfgInsec, err := BuildClientCommonConfig(insecureSpec); err != nil {
+		t.Fatalf("Q5: expected TLSInsecureSkipVerify=true without CA allowed, got %v", err)
+	} else if cfgInsec.Transport.TLS.TrustedCaFile != "" {
+		t.Fatalf("Q5: expected empty TrustedCaFile when no CA supplied, got %q", cfgInsec.Transport.TLS.TrustedCaFile)
+	}
+	if expOut, err := ExportToml(ExportInput{Server: insecureSpec}); err != nil {
+		t.Fatalf("Q5: export insecure server failed: %v", err)
+	} else if !strings.Contains(string(expOut.TOML), "未校验服务端证书") || strings.Contains(string(expOut.TOML), "trustedCaFile") {
+		t.Fatalf("Q5: expected unverified warning comment and no trustedCaFile in export:\n%s", string(expOut.TOML))
+	}
+	// Q5 #3：同时提供 CA 与 tls_insecure_skip_verify=true 时，以 CA 校验为准
+	bothSpec := base
+	bothSpec.TLSInsecureSkipVerify = true
+	if cfgBoth, err := BuildClientCommonConfig(bothSpec); err != nil {
+		t.Fatalf("Q5 #3: expected CA + insecure allowed, got %v", err)
+	} else if cfgBoth.Transport.TLS.TrustedCaFile != testCertPEM {
+		t.Fatalf("Q5 #3: expected TrustedCaFile preserved so CA takes precedence, got %q", cfgBoth.Transport.TLS.TrustedCaFile)
 	}
 
 	cfg, err := BuildClientCommonConfig(base)
@@ -283,6 +319,57 @@ func TestBuildProxyAndVisitorQ1Restrictions(t *testing.T) {
 	if !ok || httpCfg.HTTPPassword != "secret-pass" || httpCfg.HTTPUser != "alice" {
 		t.Fatalf("expected injected HTTPPassword and HTTPUser, got %+v", cfg)
 	}
+
+	// M1：插件键名大小写变体（如 LocalAddr / LOCAL_ADDR）不得绕过域名校验，且拒绝冲突重复键
+	for _, badKey := range []string{"LocalAddr", "LOCAL_ADDR", "localaddr", "local-addr"} {
+		if _, err := BuildProxyConfig(ProxySpec{
+			ID: "p-case", Name: "p-case", ProxyType: "http",
+			CustomDomains: []string{"a.example.test"},
+			Plugin:        map[string]any{"type": "http2https", badKey: "internal.example.com:443"},
+		}); !errors.Is(err, ErrLocalHostNotLiteral) {
+			t.Fatalf("M1: expected ErrLocalHostNotLiteral for plugin key %q, got %v", badKey, err)
+		}
+	}
+	if _, err := BuildProxyConfig(ProxySpec{
+		ID: "p-dup", Name: "p-dup", ProxyType: "http",
+		CustomDomains: []string{"a.example.test"},
+		Plugin:        map[string]any{"type": "http2https", "localAddr": "127.0.0.1:443", "LocalAddr": "127.0.0.1:8443"},
+	}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("M1: expected ErrInvalidConfig for colliding plugin keys, got %v", err)
+	}
+
+	// B5：ValidatePublicCertificatePEM 拒绝私钥与非 CERTIFICATE 块；非含凭据导出纵深脱敏私钥 PEM
+	if err := ValidatePublicCertificatePEM("-----BEGIN PRIVATE KEY-----\nTUlJQg==\n-----END PRIVATE KEY-----"); err == nil {
+		t.Fatalf("B5: expected private key rejected by ValidatePublicCertificatePEM")
+	}
+	if err := ValidatePublicCertificatePEM("-----BEGIN PUBLIC KEY-----\nTUlJQg==\n-----END PUBLIC KEY-----"); err == nil {
+		t.Fatalf("B5: expected non-CERTIFICATE PEM rejected by ValidatePublicCertificatePEM")
+	}
+	if err := ValidatePublicCertificatePEM("-----BEGIN CERTIFICATE-----\nTUlJQg==\n-----END CERTIFICATE-----"); err != nil {
+		t.Fatalf("B5: expected valid CERTIFICATE PEM accepted, got %v", err)
+	}
+	leakKey := "-----BEGIN PRIVATE KEY-----\nLEAK-DEFENSE-SENTINEL\n-----END PRIVATE KEY-----"
+	expDefense, err := ExportToml(ExportInput{
+		Server: ServerSpec{
+			OriginalAddr: "198.51.100.10", ServerPort: 7000,
+			Auth:         AuthSpec{Method: "none"},
+			Transport:    TransportSpec{Protocol: "tcp", TLS: TLSTransport{Enable: boolPtr(true)}},
+			TLSTrustedCA: leakKey,
+		},
+		Proxies: []ProxySpec{{
+			ID: "p1", Name: "s", ProxyType: "https", CustomDomains: []string{"a.example.test"},
+			Plugin: map[string]any{"type": "https2http", "localAddr": "127.0.0.1:80", "crtPath": leakKey},
+		}},
+		IncludeSecrets: false,
+	})
+	if err != nil {
+		t.Fatalf("B5 export defense: %v", err)
+	}
+	for _, cf := range expDefense.CertFiles {
+		if strings.Contains(cf.Content, "LEAK-DEFENSE-SENTINEL") {
+			t.Fatalf("B5: non-secret export leaked private key in %s", cf.RelPath)
+		}
+	}
 }
 
 func TestDisabledTLSExportDropsResidualMaterial(t *testing.T) {
@@ -392,7 +479,7 @@ func TestPluginCertIdentityRotationPruningAndSymlinkRejection(t *testing.T) {
 			Plugin: map[string]any{
 				"type":      "tls2raw",
 				"localAddr": "127.0.0.1:8080",
-				"crtPath":   fmt.Sprintf("-----BEGIN CERTIFICATE-----\nSYNTHETIC-%d\n-----END CERTIFICATE-----", n),
+				"crtPath":   fmt.Sprintf("-----BEGIN CERTIFICATE-----\nQUJDREVGRw%d=\n-----END CERTIFICATE-----", n),
 			},
 			PluginTLSKey: "-----BEGIN PRIVATE KEY-----\nSYNTHETIC-KEY\n-----END PRIVATE KEY-----",
 		})

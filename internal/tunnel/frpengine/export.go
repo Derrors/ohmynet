@@ -5,6 +5,7 @@ package frpengine
 import (
 	"bytes"
 	"fmt"
+	"strings"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/pelletier/go-toml/v2"
@@ -66,9 +67,15 @@ func ExportToml(in ExportInput) (*ExportOutput, error) {
 
 	var certFiles []ExportedCertFile
 	tlsCfg := &common.Transport.TLS
-	if tlsCfg.Enable == nil || *tlsCfg.Enable || common.Transport.Protocol == "wss" {
+	tlsEnabled := tlsCfg.Enable == nil || *tlsCfg.Enable || common.Transport.Protocol == "wss"
+	tlsInsecureExport := tlsEnabled && strings.TrimSpace(in.Server.TLSTrustedCA) == "" && in.Server.TLSInsecureSkipVerify
+	if tlsEnabled {
 		if tlsCfg.CertFile != "" && tlsCfg.KeyFile != "" {
-			certFiles = append(certFiles, ExportedCertFile{RelPath: exportCertFile, Content: tlsCfg.CertFile, IsKey: false})
+			certContent := tlsCfg.CertFile
+			if !in.IncludeSecrets {
+				certContent = RedactPublicPEM(certContent)
+			}
+			certFiles = append(certFiles, ExportedCertFile{RelPath: exportCertFile, Content: certContent, IsKey: false})
 			keyContent := RedactedValue
 			if in.IncludeSecrets {
 				keyContent = tlsCfg.KeyFile
@@ -79,13 +86,21 @@ func ExportToml(in ExportInput) (*ExportOutput, error) {
 			tlsCfg.CertFile, tlsCfg.KeyFile = "", ""
 		}
 		if tlsCfg.TrustedCaFile != "" {
-			certFiles = append(certFiles, ExportedCertFile{RelPath: exportCAFile, Content: tlsCfg.TrustedCaFile, IsKey: false})
+			caContent := tlsCfg.TrustedCaFile
+			if !in.IncludeSecrets {
+				caContent = RedactPublicPEM(caContent)
+			}
+			certFiles = append(certFiles, ExportedCertFile{RelPath: exportCAFile, Content: caContent, IsKey: false})
 			tlsCfg.TrustedCaFile = exportCAFile
 		}
 	}
 
 	if common.Auth.OIDC.TrustedCaFile != "" {
-		certFiles = append(certFiles, ExportedCertFile{RelPath: exportOIDCCAFile, Content: common.Auth.OIDC.TrustedCaFile, IsKey: false})
+		oidcCA := common.Auth.OIDC.TrustedCaFile
+		if !in.IncludeSecrets {
+			oidcCA = RedactPublicPEM(oidcCA)
+		}
+		certFiles = append(certFiles, ExportedCertFile{RelPath: exportOIDCCAFile, Content: oidcCA, IsKey: false})
 		common.Auth.OIDC.TrustedCaFile = exportOIDCCAFile
 	}
 
@@ -97,6 +112,9 @@ func ExportToml(in ExportInput) (*ExportOutput, error) {
 
 	var out bytes.Buffer
 	out.WriteString("# frpc configuration exported from ohmynet / 由 ohmynet 导出的 frpc 配置\n")
+	if tlsInsecureExport {
+		out.WriteString("# WARNING: TLS server certificate verification is disabled (tls_insecure_skip_verify=true) / 警告：未校验服务端证书\n")
+	}
 	if !in.IncludeSecrets {
 		fmt.Fprintf(&out, "# Secrets were replaced with %q; fill them in before use. / 密钥已替换为 %q，使用前请填写。\n", RedactedValue, RedactedValue)
 	}

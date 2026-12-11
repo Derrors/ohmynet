@@ -36,6 +36,8 @@ var (
 	ErrLocalHostNotLiteral = errors.New("local target host must be an IP literal or localhost (domains are forbidden)")
 	// ErrProxyURLForbidden 表示配置包含被禁止的 transport.proxyURL（M3b §3 #3）。
 	ErrProxyURLForbidden = errors.New("transport.proxyURL is forbidden")
+	// ErrTLSCAUnverified 表示启用 TLS（含 wss）但未提供 CA 证书且未显式开启 tls_insecure_skip_verify（M3b Q5 / review-1 B1）。
+	ErrTLSCAUnverified = errors.New("未提供 frps CA，无法校验证书；请填写 CA，或显式选择不校验")
 )
 
 // AllowedRuntimeProtocols 为经绑定测试验证确实遵循 ConnectServerLocalIP 的传输协议白名单（§3 #3、Q1 #1）。
@@ -159,19 +161,20 @@ type LogSpec struct {
 // 运行期调用时，ResolvedIP 与 ConnectLocalIP 必填且必须为非 fake-ip 的 IP 字面量；
 // 导出模式（ForExport=true）下允许保留原始 ServerAddr 且放行 oidc/kcp/quic 以便完整导出备份。
 type ServerSpec struct {
-	OriginalAddr   string
-	ResolvedIP     string
-	ConnectLocalIP string
-	ServerPort     int
-	User           string
-	Auth           AuthSpec
-	Transport      TransportSpec
-	Log            LogSpec
-	Metadatas      map[string]string
-	TLSClientCert  string
-	TLSClientKey   string // 仅内存中由密钥库解密注入
-	TLSTrustedCA   string
-	ForExport      bool
+	OriginalAddr          string
+	ResolvedIP            string
+	ConnectLocalIP        string
+	ServerPort            int
+	User                  string
+	Auth                  AuthSpec
+	Transport             TransportSpec
+	Log                   LogSpec
+	Metadatas             map[string]string
+	TLSClientCert         string
+	TLSClientKey          string // 仅内存中由密钥库解密注入
+	TLSTrustedCA          string
+	TLSInsecureSkipVerify bool // Q5：仅在未提供 CA 时生效；若同时提供 CA 则以 CA 校验为准
+	ForExport             bool
 }
 
 // FormatConnectServerLocalIP 将源 IP 格式化为 github.com/fatedier/golib/net.newTCPDialer 可正确解析的格式。
@@ -334,13 +337,33 @@ func BuildClientCommonConfig(spec ServerSpec) (*v1.ClientCommonConfig, error) {
 
 	tlsEnabled := (c.Transport.TLS.Enable != nil && *c.Transport.TLS.Enable) || proto == "wss"
 	if tlsEnabled {
+		trustedCA := strings.TrimSpace(spec.TLSTrustedCA)
+		clientCert := strings.TrimSpace(spec.TLSClientCert)
+		if !spec.ForExport {
+			// Q5 / review-1 B1：frp 在 TrustedCaFile 为空时默认 InsecureSkipVerify=true；
+			// 必须在运行期拒绝无 CA 且未显式勾选 tls_insecure_skip_verify 的连接。
+			if trustedCA == "" && !spec.TLSInsecureSkipVerify {
+				return nil, ErrTLSCAUnverified
+			}
+			if trustedCA != "" {
+				if err := ValidatePublicCertificatePEM(trustedCA); err != nil {
+					return nil, fmt.Errorf("%w: tls_trusted_ca: %v", ErrInvalidConfig, err)
+				}
+			}
+			if clientCert != "" {
+				if err := ValidatePublicCertificatePEM(clientCert); err != nil {
+					return nil, fmt.Errorf("%w: tls_client_cert: %v", ErrInvalidConfig, err)
+				}
+			}
+		}
 		c.Transport.TLS.ServerName = tlsServerName
-		if strings.TrimSpace(spec.TLSClientCert) != "" && strings.TrimSpace(spec.TLSClientKey) != "" {
-			c.Transport.TLS.CertFile = spec.TLSClientCert
+		if clientCert != "" && strings.TrimSpace(spec.TLSClientKey) != "" {
+			c.Transport.TLS.CertFile = clientCert
 			c.Transport.TLS.KeyFile = spec.TLSClientKey
 		}
-		if strings.TrimSpace(spec.TLSTrustedCA) != "" {
-			c.Transport.TLS.TrustedCaFile = spec.TLSTrustedCA
+		// Q5 #3：当 CA 与 tls_insecure_skip_verify 同时设置时，仍传入 TrustedCaFile，以 CA 严格校验为准。
+		if trustedCA != "" {
+			c.Transport.TLS.TrustedCaFile = trustedCA
 		}
 	} else {
 		// 关闭 TLS 时剥离残留材料，防止导出或运行期泄露（对齐 podux TestDisabledTLSExportDropsResidualMaterial）
@@ -414,42 +437,101 @@ var proxyOptionKeys = map[string][]string{
 	"tcpmux": {"httpUser", "httpPassword", "routeByHTTPUser", "multiplexer", "loadBalancer"},
 }
 
-var legacyTransportKeys = map[string]string{
-	"use_encryption":         "useEncryption",
-	"use_compression":        "useCompression",
-	"bandwidth_limit":        "bandwidthLimit",
-	"bandwidth_limit_mode":   "bandwidthLimitMode",
-	"proxy_protocol_version": "proxyProtocolVersion",
+var canonicalTransportKeys = map[string]string{
+	"useencryption":        "useEncryption",
+	"usecompression":       "useCompression",
+	"bandwidthlimit":       "bandwidthLimit",
+	"bandwidthlimitmode":   "bandwidthLimitMode",
+	"proxyprotocolversion": "proxyProtocolVersion",
 }
 
-var legacyOptionKeys = map[string]string{
-	"http_user":           "httpUser",
-	"http_password":       "httpPassword",
-	"host_header_rewrite": "hostHeaderRewrite",
-	"request_headers":     "requestHeaders",
-	"response_headers":    "responseHeaders",
-	"route_by_http_user":  "routeByHTTPUser",
-	"load_balancer":       "loadBalancer",
+var canonicalOptionKeys = map[string]string{
+	"locations":         "locations",
+	"httpuser":          "httpUser",
+	"httppassword":      "httpPassword",
+	"hostheaderrewrite": "hostHeaderRewrite",
+	"requestheaders":    "requestHeaders",
+	"responseheaders":   "responseHeaders",
+	"routebyhttpuser":   "routeByHTTPUser",
+	"multiplexer":       "multiplexer",
+	"loadbalancer":      "loadBalancer",
 }
 
-var legacyHealthCheckKeys = map[string]string{
-	"timeout_seconds":  "timeoutSeconds",
-	"max_failed":       "maxFailed",
-	"interval_seconds": "intervalSeconds",
-	"http_headers":     "httpHeaders",
+var canonicalHealthCheckKeys = map[string]string{
+	"type":            "type",
+	"timeoutseconds":  "timeoutSeconds",
+	"maxfailed":       "maxFailed",
+	"intervalseconds": "intervalSeconds",
+	"path":            "path",
+	"httpheaders":     "httpHeaders",
 }
 
-var legacyPluginKeys = map[string]string{
-	"local_addr":          "localAddr",
-	"crt_path":            "crtPath",
-	"key_path":            "keyPath",
-	"host_header_rewrite": "hostHeaderRewrite",
-	"request_headers":     "requestHeaders",
-	"local_path":          "localPath",
-	"strip_path_prefix":   "stripPathPrefix",
-	"http_user":           "httpUser",
-	"http_password":       "httpPassword",
-	"unix_path":           "unixPath",
+var canonicalPluginKeys = map[string]string{
+	"type":              "type",
+	"localaddr":         "localAddr",
+	"crtpath":           "crtPath",
+	"certfile":          "crtPath",
+	"certpem":           "crtPath",
+	"keypath":           "keyPath",
+	"keyfile":           "keyPath",
+	"hostheaderrewrite": "hostHeaderRewrite",
+	"requestheaders":    "requestHeaders",
+	"localpath":         "localPath",
+	"stripprefix":       "stripPrefix",
+	"strippathprefix":   "stripPathPrefix",
+	"httpuser":          "httpUser",
+	"httppassword":      "httpPassword",
+	"httppasswd":        "httpPassword",
+	"password":          "httpPassword",
+	"passwd":            "httpPassword",
+	"unixpath":          "unixPath",
+	"enablehttp2":       "enableHTTP2",
+}
+
+func normalizeConfigKey(k string) string {
+	return strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(strings.TrimSpace(k)))
+}
+
+func canonicalizeMapKeys(in map[string]any, canonical map[string]string) (map[string]any, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]any, len(in))
+	seenNorm := make(map[string]string, len(in))
+	for k, v := range in {
+		norm := normalizeConfigKey(k)
+		if prevKey, dup := seenNorm[norm]; dup {
+			return nil, fmt.Errorf("%w: conflicting duplicate keys %q and %q", ErrInvalidConfig, prevKey, k)
+		}
+		seenNorm[norm] = k
+		if target, ok := canonical[norm]; ok {
+			out[target] = v
+		} else {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
+// CanonicalizePluginMap 将插件配置键按去下划线/连字符并转小写规则统一规整为 frp 规范 camelCase 键（review-1 M1），
+// 防止通过大小写变体（如 LocalAddr）绕过 localAddr/localPath/crtPath 校验。
+func CanonicalizePluginMap(in map[string]any) (map[string]any, error) {
+	return canonicalizeMapKeys(in, canonicalPluginKeys)
+}
+
+// CanonicalizeOptionsMap 规整代理 options 顶层键名并拒绝大小写冲突键。
+func CanonicalizeOptionsMap(in map[string]any) (map[string]any, error) {
+	return canonicalizeMapKeys(in, canonicalOptionKeys)
+}
+
+// CanonicalizeTransportMap 规整代理/访问者 transport 顶层键名并拒绝大小写冲突键。
+func CanonicalizeTransportMap(in map[string]any) (map[string]any, error) {
+	return canonicalizeMapKeys(in, canonicalTransportKeys)
+}
+
+// CanonicalizeHealthCheckMap 规整代理 healthCheck 顶层键名并拒绝大小写冲突键。
+func CanonicalizeHealthCheckMap(in map[string]any) (map[string]any, error) {
+	return canonicalizeMapKeys(in, canonicalHealthCheckKeys)
 }
 
 // ProxySpec 描述一条待组装为 frp ProxyConfigurer 的代理输入（凭据已由上层从密钥库解密注入）。
@@ -523,16 +605,22 @@ func BuildProxyConfig(spec ProxySpec) (v1.ProxyConfigurer, error) {
 		proxyData["allowUsers"] = spec.AllowUsers
 	}
 
-	// 规范化 transport（兼容 snake_case -> camelCase）
+	// 规范化 transport（不区分大小写及 snake_case -> camelCase，拒绝冲突键，M1）
 	if len(spec.Transport) > 0 {
-		tr := normalizeMapKeys(spec.Transport, legacyTransportKeys)
+		tr, err := CanonicalizeTransportMap(spec.Transport)
+		if err != nil {
+			return nil, fmt.Errorf("proxy %s transport: %w", name, err)
+		}
 		if len(tr) > 0 {
 			proxyData["transport"] = tr
 		}
 	}
 
 	// 合并 options 白名单键 + 注入密钥库解密后的 httpPassword（Q3）
-	opts := normalizeMapKeys(spec.Options, legacyOptionKeys)
+	opts, err := CanonicalizeOptionsMap(spec.Options)
+	if err != nil {
+		return nil, fmt.Errorf("proxy %s options: %w", name, err)
+	}
 	if spec.HTTPPassword != "" && (pType == "http" || pType == "tcpmux") {
 		if opts == nil {
 			opts = map[string]any{}
@@ -567,12 +655,16 @@ func BuildProxyConfig(spec ProxySpec) (v1.ProxyConfigurer, error) {
 		delete(proxyData, "allowUsers")
 	}
 
-	// 规范化 plugin 并检查白名单、localAddr、static_file 绝对路径及注入密钥库私钥/密码（Q1/Q3）
+	// 规范化 plugin 并检查白名单、localAddr、static_file 绝对路径及注入密钥库私钥/密码（Q1/Q3/M1）
 	if len(spec.Plugin) > 0 {
-		plug := normalizeMapKeys(spec.Plugin, legacyPluginKeys)
+		plug, err := CanonicalizePluginMap(spec.Plugin)
+		if err != nil {
+			return nil, fmt.Errorf("proxy %s plugin: %w", name, err)
+		}
 		plugType, _ := plug["type"].(string)
-		plugType = strings.TrimSpace(plugType)
+		plugType = strings.ToLower(strings.TrimSpace(plugType))
 		if plugType != "" {
+			plug["type"] = plugType
 			if !spec.ForExport && !AllowedRuntimePlugins[plugType] {
 				return nil, fmt.Errorf("%w: plugin %q", ErrUnsupportedPlugin, plugType)
 			}
@@ -588,6 +680,11 @@ func BuildProxyConfig(spec ProxySpec) (v1.ProxyConfigurer, error) {
 						return nil, fmt.Errorf("%w: static_file plugin localPath must be an absolute path", ErrInvalidConfig)
 					}
 				}
+				if crtPath, ok := plug["crtPath"].(string); ok && strings.TrimSpace(crtPath) != "" && isPEM(crtPath) {
+					if err := ValidatePublicCertificatePEM(crtPath); err != nil {
+						return nil, fmt.Errorf("proxy %s plugin.crtPath: %w: %v", name, ErrInvalidConfig, err)
+					}
+				}
 			}
 			if spec.PluginPassword != "" {
 				plug["httpPassword"] = spec.PluginPassword
@@ -601,7 +698,10 @@ func BuildProxyConfig(spec ProxySpec) (v1.ProxyConfigurer, error) {
 
 	// 规范化 healthCheck
 	if len(spec.HealthCheck) > 0 {
-		hc := normalizeMapKeys(spec.HealthCheck, legacyHealthCheckKeys)
+		hc, err := CanonicalizeHealthCheckMap(spec.HealthCheck)
+		if err != nil {
+			return nil, fmt.Errorf("proxy %s healthCheck: %w", name, err)
+		}
 		if t, _ := hc["type"].(string); strings.TrimSpace(t) != "" {
 			proxyData["healthCheck"] = hc
 		}
@@ -619,10 +719,55 @@ func BuildProxyConfig(spec ProxySpec) (v1.ProxyConfigurer, error) {
 		return nil, fmt.Errorf("proxy %s: %w", name, err)
 	}
 	cfg.Complete()
+	if !spec.ForExport {
+		// M1 纵深防御：在 json.Unmarshal 到 frp 具体类型后再直接校验结构体字段，彻底阻断键名大小写绕过。
+		if err := validateBuiltProxyTargets(name, cfg); err != nil {
+			return nil, err
+		}
+	}
 	if err := validation.ValidateProxyConfigurerForClient(cfg); err != nil {
 		return nil, fmt.Errorf("%w: proxy %s: %v", ErrInvalidConfig, name, err)
 	}
 	return cfg, nil
+}
+
+func validateBuiltProxyTargets(name string, cfg v1.ProxyConfigurer) error {
+	base := cfg.GetBaseConfig()
+	if base == nil {
+		return nil
+	}
+	if err := ValidateLocalTargetHost(base.LocalIP); err != nil {
+		return fmt.Errorf("proxy %s local_ip: %w", name, err)
+	}
+	switch opt := base.Plugin.ClientPluginOptions.(type) {
+	case *v1.HTTP2HTTPSPluginOptions:
+		if err := ValidateLocalAddr(opt.LocalAddr); err != nil {
+			return fmt.Errorf("proxy %s plugin.localAddr: %w", name, err)
+		}
+	case *v1.HTTP2HTTPPluginOptions:
+		if err := ValidateLocalAddr(opt.LocalAddr); err != nil {
+			return fmt.Errorf("proxy %s plugin.localAddr: %w", name, err)
+		}
+	case *v1.HTTPS2HTTPPluginOptions:
+		if err := ValidateLocalAddr(opt.LocalAddr); err != nil {
+			return fmt.Errorf("proxy %s plugin.localAddr: %w", name, err)
+		}
+	case *v1.HTTPS2HTTPSPluginOptions:
+		if err := ValidateLocalAddr(opt.LocalAddr); err != nil {
+			return fmt.Errorf("proxy %s plugin.localAddr: %w", name, err)
+		}
+	case *v1.TLS2RawPluginOptions:
+		if err := ValidateLocalAddr(opt.LocalAddr); err != nil {
+			return fmt.Errorf("proxy %s plugin.localAddr: %w", name, err)
+		}
+	case *v1.StaticFilePluginOptions:
+		if !filepath.IsAbs(strings.TrimSpace(opt.LocalPath)) {
+			return fmt.Errorf("%w: static_file plugin localPath must be an absolute path", ErrInvalidConfig)
+		}
+	case *v1.HTTPProxyPluginOptions, *v1.Socks5PluginOptions:
+		return fmt.Errorf("%w: plugin %q", ErrUnsupportedPlugin, base.Plugin.Type)
+	}
+	return nil
 }
 
 // VisitorSpec 描述一条待组装为 frp VisitorConfigurer 的访问者输入。
@@ -677,7 +822,10 @@ func BuildVisitorConfig(spec VisitorSpec) (v1.VisitorConfigurer, error) {
 		data["serverUser"] = strings.TrimSpace(spec.ServerUser)
 	}
 	if len(spec.Transport) > 0 {
-		tr := normalizeMapKeys(spec.Transport, legacyTransportKeys)
+		tr, err := CanonicalizeTransportMap(spec.Transport)
+		if err != nil {
+			return nil, fmt.Errorf("visitor %s transport: %w", name, err)
+		}
 		if len(tr) > 0 {
 			data["transport"] = tr
 		}
@@ -704,6 +852,13 @@ func BuildVisitorConfig(spec VisitorSpec) (v1.VisitorConfigurer, error) {
 		return nil, fmt.Errorf("visitor %s: %w", name, err)
 	}
 	cfg.Complete()
+	if !spec.ForExport {
+		if base := cfg.GetBaseConfig(); base != nil {
+			if err := ValidateLocalTargetHost(base.BindAddr); err != nil {
+				return nil, fmt.Errorf("visitor %s bind_addr: %w", name, err)
+			}
+		}
+	}
 	if err := validation.ValidateVisitorConfigurer(cfg); err != nil {
 		return nil, fmt.Errorf("%w: visitor %s: %v", ErrInvalidConfig, name, err)
 	}
@@ -722,23 +877,6 @@ func copyStringMap(in map[string]string) map[string]string {
 	}
 	if len(out) == 0 {
 		return nil
-	}
-	return out
-}
-
-func normalizeMapKeys(in map[string]any, mapping map[string]string) map[string]any {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(map[string]any, len(in))
-	for k, v := range in {
-		if target, ok := mapping[k]; ok {
-			if _, exists := in[target]; !exists {
-				out[target] = v
-			}
-			continue
-		}
-		out[k] = v
 	}
 	return out
 }

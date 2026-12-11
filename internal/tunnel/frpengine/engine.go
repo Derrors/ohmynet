@@ -20,10 +20,11 @@ import (
 )
 
 const (
-	defaultStopTimeout         = 10 * time.Second
-	defaultReloadDelay         = 300 * time.Millisecond
-	defaultStartupStableWindow = 2 * time.Second
-	defaultProxyCheckInterval  = 3 * time.Second
+	defaultStopTimeout                 = 10 * time.Second
+	defaultReloadDelay                 = 300 * time.Millisecond
+	defaultStartupStableWindow         = 2 * time.Second
+	defaultProxyCheckInterval          = 3 * time.Second
+	defaultReconnectRefreshMinInterval = 1 * time.Minute
 )
 
 var (
@@ -95,8 +96,9 @@ type Options struct {
 	ProxyCheckInterval  time.Duration
 	// ConnectorCreator 可选覆盖底层 frp Connector 构造器（默认会防御性清零 ProxyURL 与 DNSServer）。
 	ConnectorCreator func(context.Context, *v1.ClientCommonConfig) client.Connector
-	// OnBeforeReconnect 在 frpc 断线重连（第 2 次及以后建立控制会话）前回调，供上层触发 DNS 重新解析（§3 #4）。
-	OnBeforeReconnect func(ctx context.Context, serverID string)
+	// OnBeforeReconnect 在 frpc 断线重连（第 2 次及以后建立控制会话）时并行触发，供上层重解析 DNS（地址变化后重启，按 server 去重并限流，§3 #4 / S1）。
+	OnBeforeReconnect           func(ctx context.Context, serverID string)
+	ReconnectRefreshMinInterval time.Duration
 }
 
 type instance struct {
@@ -118,17 +120,22 @@ type instance struct {
 // Engine 管理多个独立的 frpc 客户端生命周期、热加载、证书落盘、状态监控与日志流。
 // 严格不依赖 PocketBase（M3b D2）。
 type Engine struct {
-	mu                  sync.Mutex
-	dataDir             string
-	loader              ConfigLoader
-	observer            Observer
-	logger              *slog.Logger
-	reloadDelay         time.Duration
-	stopTimeout         time.Duration
-	startupStableWindow time.Duration
-	proxyCheckInterval  time.Duration
-	connectorCreator    func(context.Context, *v1.ClientCommonConfig) client.Connector
-	onBeforeReconnect   func(context.Context, string)
+	mu                          sync.Mutex
+	dataDir                     string
+	loader                      ConfigLoader
+	observer                    Observer
+	logger                      *slog.Logger
+	reloadDelay                 time.Duration
+	stopTimeout                 time.Duration
+	startupStableWindow         time.Duration
+	proxyCheckInterval          time.Duration
+	connectorCreator            func(context.Context, *v1.ClientCommonConfig) client.Connector
+	onBeforeReconnect           func(context.Context, string)
+	reconnectRefreshMinInterval time.Duration
+
+	reconnectMu       sync.Mutex
+	reconnectInFlight map[string]bool
+	reconnectLastAt   map[string]time.Time
 
 	instances    map[string]*instance
 	reloadTimers map[string]*time.Timer
@@ -172,23 +179,30 @@ func New(opts Options) (*Engine, error) {
 	if connCreator == nil {
 		connCreator = defaultSafeConnectorCreator
 	}
+	reconnectMinInterval := opts.ReconnectRefreshMinInterval
+	if reconnectMinInterval <= 0 {
+		reconnectMinInterval = defaultReconnectRefreshMinInterval
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Engine{
-		dataDir:             opts.DataDir,
-		loader:              opts.Loader,
-		observer:            opts.Observer,
-		logger:              logger,
-		reloadDelay:         reloadDelay,
-		stopTimeout:         stopTimeout,
-		startupStableWindow: stableWin,
-		proxyCheckInterval:  checkInterval,
-		connectorCreator:    connCreator,
-		onBeforeReconnect:   opts.OnBeforeReconnect,
-		instances:           make(map[string]*instance),
-		reloadTimers:        make(map[string]*time.Timer),
-		ctx:                 ctx,
-		cancel:              cancel,
+		dataDir:                     opts.DataDir,
+		loader:                      opts.Loader,
+		observer:                    opts.Observer,
+		logger:                      logger,
+		reloadDelay:                 reloadDelay,
+		stopTimeout:                 stopTimeout,
+		startupStableWindow:         stableWin,
+		proxyCheckInterval:          checkInterval,
+		connectorCreator:            connCreator,
+		onBeforeReconnect:           opts.OnBeforeReconnect,
+		reconnectRefreshMinInterval: reconnectMinInterval,
+		reconnectInFlight:           make(map[string]bool),
+		reconnectLastAt:             make(map[string]time.Time),
+		instances:                   make(map[string]*instance),
+		reloadTimers:                make(map[string]*time.Timer),
+		ctx:                         ctx,
+		cancel:                      cancel,
 	}, nil
 }
 
@@ -403,7 +417,7 @@ func (e *Engine) wrapSessionConnector(serverID, boundLocalIP string) func(contex
 	var everOpened atomic.Bool
 	return func(ctx context.Context, cfg *v1.ClientCommonConfig) client.Connector {
 		if attempts.Add(1) > 1 && e.onBeforeReconnect != nil && e.isSessionLive(serverID) {
-			go e.onBeforeReconnect(ctx, serverID)
+			e.triggerReconnectRefresh(ctx, serverID)
 		}
 		return &observedConnector{
 			inner:        e.connectorCreator(ctx, cfg),
@@ -413,6 +427,32 @@ func (e *Engine) wrapSessionConnector(serverID, boundLocalIP string) func(contex
 			everOpened:   &everOpened,
 		}
 	}
+}
+
+// triggerReconnectRefresh 按 server 去重并限流（默认 >= 1 分钟）地并行触发重连 DNS 刷新（review-1 S1）。
+func (e *Engine) triggerReconnectRefresh(ctx context.Context, serverID string) {
+	now := time.Now()
+	e.reconnectMu.Lock()
+	if e.reconnectInFlight[serverID] {
+		e.reconnectMu.Unlock()
+		return
+	}
+	if last, ok := e.reconnectLastAt[serverID]; ok && now.Sub(last) < e.reconnectRefreshMinInterval {
+		e.reconnectMu.Unlock()
+		return
+	}
+	e.reconnectInFlight[serverID] = true
+	e.reconnectLastAt[serverID] = now
+	e.reconnectMu.Unlock()
+
+	go func() {
+		defer func() {
+			e.reconnectMu.Lock()
+			delete(e.reconnectInFlight, serverID)
+			e.reconnectMu.Unlock()
+		}()
+		e.onBeforeReconnect(ctx, serverID)
+	}()
 }
 
 // RequestReload 调度 300ms 合并热加载，将批量编辑合并为一次 Reconcile。
@@ -705,14 +745,19 @@ func (e *Engine) Stop(serverID string) error {
 	}
 	inst, exists := e.instances[serverID]
 	var cancel context.CancelFunc
+	var svr *client.Service
 	if exists {
 		inst.stopRequested = true
 		inst.restartRequested = false
 		cancel = inst.cancel
+		svr = inst.svr
 	}
 	e.mu.Unlock()
 	if !exists {
 		return nil
+	}
+	if svr != nil {
+		svr.Close()
 	}
 	if cancel != nil {
 		cancel()

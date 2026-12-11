@@ -334,8 +334,10 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes); err != nil {
 		t.Fatalf("expected ingress_routes collection after re-up: %v", err)
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPServers); err != nil {
+	if col, err := app.FindCollectionByNameOrId(migrations.CollectionFRPServers); err != nil {
 		t.Fatalf("expected frp_servers collection after re-up: %v", err)
+	} else if col.Fields.GetByName("tls_insecure_skip_verify") == nil {
+		t.Fatalf("expected frp_servers.tls_insecure_skip_verify field after re-up")
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPProxies); err != nil {
 		t.Fatalf("expected frp_proxies collection after re-up: %v", err)

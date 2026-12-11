@@ -473,6 +473,7 @@ func TestQ4AndSection5TUNExcludeSyncLifecycle(t *testing.T) {
 
 	fakeSrv, err := env.tunnelSvc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
 		Name: "fake-edge", ServerAddr: "fake.example.test", ServerPort: 7000, AuthMethod: "none",
+		Transport: frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: boolPtr(false)}},
 	})
 	if err != nil {
 		t.Fatalf("fake-ip resolution failure must not block CreateServer (Q4 #2): %v", err)
@@ -884,4 +885,296 @@ func TestResolvedIPChangeRestartsRunningFRPCAndUpdatesTUNExclude(t *testing.T) {
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
+}
+
+func countManagedOwnerEntries(t *testing.T, env *tunnelTestEnv, instID, owner string) int {
+	t.Helper()
+	ents, err := env.managedSvc.ListEntries(context.Background(), instID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range ents {
+		if e.OwnedBy == owner {
+			n++
+		}
+	}
+	return n
+}
+
+// TestQ5TLSCAValidationAndInsecureAudit 回归 review-1 B1 / Q5：
+//   - TLS 开启但无 CA 且 tls_insecure_skip_verify=false 时拒绝启动并写明 last_error；
+//   - 同时填写 CA 与 tls_insecure_skip_verify=true 时，保存返回提示（以 CA 校验为准）；
+//   - 开启或关闭 tls_insecure_skip_verify 均记录 tunnel.server.tls_insecure_changed 审计日志；
+//   - API 校验拒绝插件 LocalAddr 大小写变体域名（M1）。
+func TestQ5TLSCAValidationAndInsecureAudit(t *testing.T) {
+	env := setupTunnelTestEnv(t)
+	ctx := context.Background()
+
+	const validCA = "-----BEGIN CERTIFICATE-----\nTUlJQg==\n-----END CERTIFICATE-----"
+
+	// 1. 无 CA + tls_insecure_skip_verify=false -> StartServer 拒绝并写明原因
+	srv, err := env.tunnelSvc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+		Name: "q5-no-ca", ServerAddr: "frps.example.test", ServerPort: 7000, AuthMethod: "none",
+		Transport: frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: boolPtr(true)}},
+	})
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	if srv.TLSUnverified {
+		t.Fatalf("expected TLSUnverified=false when tls_insecure_skip_verify=false")
+	}
+	if _, err := env.tunnelSvc.StartServer(ctx, "admin", "127.0.0.1", srv.ID); !errors.Is(err, frpengine.ErrTLSCAUnverified) {
+		t.Fatalf("Q5: expected ErrTLSCAUnverified on StartServer, got %v", err)
+	}
+	afterStart, _ := env.tunnelSvc.GetServer(ctx, srv.ID)
+	if !strings.Contains(afterStart.LastError, "未提供 frps CA") || afterStart.Status != "error" {
+		t.Fatalf("Q5: expected error status and explicit last_error, got status=%q last_error=%q", afterStart.Status, afterStart.LastError)
+	}
+
+	// 2. 开启 tls_insecure_skip_verify=true（无 CA）-> TLSUnverified=true 且记录审计；再关闭同样记录审计
+	upd1, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
+		Name: "q5-no-ca", ServerAddr: "frps.example.test", ServerPort: 7000, AuthMethod: "none",
+		Transport:             frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: boolPtr(true)}},
+		TLSInsecureSkipVerify: true,
+	})
+	if err != nil {
+		t.Fatalf("enable insecure skip verify: %v", err)
+	}
+	if !upd1.TLSUnverified {
+		t.Fatalf("expected TLSUnverified=true when TLS enabled, no CA, insecure=true")
+	}
+	// 同时提供 CA + insecure=true -> 返回以 CA 为准的保存提示且 TLSUnverified=false
+	updBoth, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
+		Name: "q5-no-ca", ServerAddr: "frps.example.test", ServerPort: 7000, AuthMethod: "none",
+		Transport:             frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: boolPtr(true)}},
+		TLSTrustedCA:          validCA,
+		TLSInsecureSkipVerify: true,
+	})
+	if err != nil {
+		t.Fatalf("update with CA + insecure: %v", err)
+	}
+	if updBoth.TLSUnverified || len(updBoth.Warnings) == 0 {
+		t.Fatalf("Q5 #3: expected TLSUnverified=false and warning when CA + insecure both set, got unverified=%v warnings=%v", updBoth.TLSUnverified, updBoth.Warnings)
+	}
+	// 关闭 tls_insecure_skip_verify -> 记录第二次变更审计
+	if _, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
+		Name: "q5-no-ca", ServerAddr: "frps.example.test", ServerPort: 7000, AuthMethod: "none",
+		Transport:             frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: boolPtr(true)}},
+		TLSTrustedCA:          validCA,
+		TLSInsecureSkipVerify: false,
+	}); err != nil {
+		t.Fatalf("disable insecure skip verify: %v", err)
+	}
+	logs, err := env.auditSvc.Query(ctx, audit.QueryFilter{Action: "tunnel.server.tls_insecure_changed", Page: 1, PerPage: 10})
+	if err != nil || len(logs.Items) != 2 {
+		t.Fatalf("Q5 #2/#6: expected 2 tls_insecure_changed audit records (on + off), got %d err=%v", len(logs.Items), err)
+	}
+
+	// 3. M1：API 校验必须拒绝 plugin.LocalAddr 大小写变体域名及冲突重复键
+	if _, err := env.tunnelSvc.CreateProxy(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ProxyInput{
+		Name: "case-bypass", ProxyType: "http", CustomDomains: []string{"a.example.test"},
+		Plugin: map[string]any{"type": "http2https", "LocalAddr": "internal.example.com:443"},
+	}); err == nil {
+		t.Fatalf("M1: expected API CreateProxy to reject plugin.LocalAddr domain")
+	}
+	if _, err := env.tunnelSvc.CreateProxy(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ProxyInput{
+		Name: "case-dup", ProxyType: "http", CustomDomains: []string{"b.example.test"},
+		Plugin: map[string]any{"type": "http2https", "localAddr": "127.0.0.1:443", "LocalAddr": "127.0.0.1:8443"},
+	}); err == nil {
+		t.Fatalf("M1: expected API CreateProxy to reject duplicate colliding plugin keys")
+	}
+}
+
+// TestConcurrentRefreshPreservesUserEditsAndDeletedServer 回归 review-1 B2、B3、S2、S4：
+//   - 解析阻塞期间用户修改 server_port 不得被定时刷新覆写（B2）；
+//   - 解析阻塞期间用户禁用 server 不得被还原或重写托管条目（B2）；
+//   - 解析阻塞期间用户删除 server 不得复活记录或残留永久删不掉的 frp_server:<id> 托管条目（B3）；
+//   - 关停取消上下文时不得把 context canceled 写入 last_error（S2）；
+//   - RefreshAllServers / OnMihomoInstanceChanged 兜底清理孤儿 frp_server:* 托管条目（B3/S4）。
+func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
+	t.Run("refresh preserves concurrent port edit", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		ctx := context.Background()
+		srv, err := env.tunnelSvc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+			Name: "edge", ServerAddr: "frps.example.test", ServerPort: 7000, AuthMethod: "none",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.dnsMu.Lock()
+		done := make(chan struct{})
+		go func() { env.tunnelSvc.RefreshAllServers(ctx); close(done) }()
+		time.Sleep(150 * time.Millisecond)
+		if _, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
+			Name: "edge", ServerAddr: "frps.example.test", ServerPort: 7443, AuthMethod: "none",
+		}); err != nil {
+			env.dnsMu.Unlock()
+			t.Fatal(err)
+		}
+		env.dnsMu.Unlock()
+		<-done
+		got, _ := env.tunnelSvc.GetServer(ctx, srv.ID)
+		if got.ServerPort != 7443 {
+			t.Fatalf("B2: periodic refresh reverted server_port to %d (want 7443)", got.ServerPort)
+		}
+	})
+
+	t.Run("refresh preserves concurrent disable", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		ctx := context.Background()
+		inst, _ := env.createMihomoInstance(t, "m1", true, false)
+		in := tunnel.ServerInput{Name: "edge", ServerAddr: "frps.example.test", ServerPort: 7000, AuthMethod: "none"}
+		srv, err := env.tunnelSvc.CreateServer(ctx, "admin", "127.0.0.1", in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.dnsMu.Lock()
+		env.dnsMap["frps.example.test"] = []netip.Addr{netip.MustParseAddr("198.51.100.77")}
+		done := make(chan struct{})
+		go func() { env.tunnelSvc.RefreshAllServers(ctx); close(done) }()
+		time.Sleep(150 * time.Millisecond)
+		in.Enabled = boolPtr(false)
+		if _, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, in); err != nil {
+			env.dnsMu.Unlock()
+			t.Fatal(err)
+		}
+		env.dnsMu.Unlock()
+		<-done
+		got, _ := env.tunnelSvc.GetServer(ctx, srv.ID)
+		n := countManagedOwnerEntries(t, env, inst.ID, "frp_server:"+srv.ID)
+		if got.Enabled || n != 0 {
+			t.Fatalf("B2: disable reverted: enabled=%v entries=%d", got.Enabled, n)
+		}
+	})
+
+	t.Run("refresh after delete never resurrects record or managed entry", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		ctx := context.Background()
+		inst, _ := env.createMihomoInstance(t, "m1", true, false)
+		srv, err := env.tunnelSvc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+			Name: "edge", ServerAddr: "frps.example.test", ServerPort: 7000, AuthMethod: "none",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner := "frp_server:" + srv.ID
+		env.dnsMu.Lock()
+		env.dnsMap["frps.example.test"] = []netip.Addr{netip.MustParseAddr("198.51.100.77")}
+		done := make(chan struct{})
+		go func() { env.tunnelSvc.RefreshAllServers(ctx); close(done) }()
+		time.Sleep(150 * time.Millisecond)
+		if err := env.tunnelSvc.DeleteServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
+			env.dnsMu.Unlock()
+			t.Fatal(err)
+		}
+		env.dnsMu.Unlock()
+		<-done
+		if n := countManagedOwnerEntries(t, env, inst.ID, owner); n != 0 {
+			t.Fatalf("B3: resurrected %d managed entries for deleted owner %s", n, owner)
+		}
+		if _, err := env.app.FindRecordById(migrations.CollectionFRPServers, srv.ID); err == nil {
+			t.Fatalf("B3: deleted server record resurrected")
+		}
+	})
+
+	t.Run("orphan owner cleanup and canceled context leaves last_error clean", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		ctx := context.Background()
+		inst, _ := env.createMihomoInstance(t, "m1", true, false)
+		// 人工注入一条孤儿 frp_server:ghost 托管条目，验证 RefreshAllServers 兜底清理（B3/S4）
+		if _, err := env.managedSvc.OwnerSync(ctx, "system:tunnel", "frp_server:ghostorphan123", []managed.OwnerEntrySpec{
+			{Kind: managed.KindRouteExclude, Value: "198.51.100.250/32", Note: "ghost"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if n := countManagedOwnerEntries(t, env, inst.ID, "frp_server:ghostorphan123"); n != 1 {
+			t.Fatalf("expected 1 orphan entry before cleanup, got %d", n)
+		}
+		env.tunnelSvc.RefreshAllServers(ctx)
+		if n := countManagedOwnerEntries(t, env, inst.ID, "frp_server:ghostorphan123"); n != 0 {
+			t.Fatalf("B3: expected orphan owner cleaned up, still has %d", n)
+		}
+
+		// S2：取消上下文时不把 context canceled 写进 last_error
+		srv, err := env.tunnelSvc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+			Name: "cancel-srv", ServerAddr: "frps.example.test", ServerPort: 7000, AuthMethod: "none",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cancelCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		_, _ = env.tunnelSvc.ResolveServer(cancelCtx, "admin", "127.0.0.1", srv.ID)
+		got, _ := env.tunnelSvc.GetServer(ctx, srv.ID)
+		if strings.Contains(strings.ToLower(got.LastError), "context canceled") {
+			t.Fatalf("S2: canceled context polluted last_error: %q", got.LastError)
+		}
+	})
+}
+
+// TestReenableAfterResolveFailureAndSharedIPHandoff 回归 review-1 M4、M5：
+//   - M4：禁用 -> 重新启用时解析失败 -> DNS 恢复且 IP 未变 -> 定时刷新必须补回 TUN 排除条目；
+//   - M5：A、B 共享同一 IP（条目由 A 持有），A 改地址后，共享 IP 必须自动交接给 B。
+func TestReenableAfterResolveFailureAndSharedIPHandoff(t *testing.T) {
+	t.Run("M4 re-enable after DNS failure recovers TUN exclude on periodic refresh", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		ctx := context.Background()
+		inst, _ := env.createMihomoInstance(t, "m1", true, false)
+		in := tunnel.ServerInput{Name: "edge", ServerAddr: "frps.example.test", ServerPort: 7000, AuthMethod: "none"}
+		srv, err := env.tunnelSvc.CreateServer(ctx, "admin", "127.0.0.1", in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner := "frp_server:" + srv.ID
+		in.Enabled = boolPtr(false)
+		if _, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, in); err != nil {
+			t.Fatal(err)
+		}
+		if n := countManagedOwnerEntries(t, env, inst.ID, owner); n != 0 {
+			t.Fatalf("expected 0 entries after disable, got %d", n)
+		}
+		env.dnsMu.Lock()
+		env.dnsErrs["frps.example.test"] = errors.New("SERVFAIL")
+		env.dnsMu.Unlock()
+		in.Enabled = boolPtr(true)
+		if _, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, in); err != nil {
+			t.Fatal(err)
+		}
+		env.dnsMu.Lock()
+		delete(env.dnsErrs, "frps.example.test")
+		env.dnsMu.Unlock()
+		env.tunnelSvc.RefreshAllServers(ctx)
+		if n := countManagedOwnerEntries(t, env, inst.ID, owner); n != 1 {
+			t.Fatalf("M4: re-enabled server failed to restore TUN exclude entry after DNS recovery (got %d)", n)
+		}
+	})
+
+	t.Run("M5 address change hands off shared IP to sibling server", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		ctx := context.Background()
+		inst, _ := env.createMihomoInstance(t, "m1", true, false)
+		a, err := env.tunnelSvc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{Name: "a", ServerAddr: "frps.example.test", ServerPort: 7000, AuthMethod: "none"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := env.tunnelSvc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{Name: "b", ServerAddr: "frps.example.test", ServerPort: 7001, AuthMethod: "none"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", a.ID, tunnel.ServerInput{Name: "a", ServerAddr: "frps2.example.test", ServerPort: 7000, AuthMethod: "none"}); err != nil {
+			t.Fatal(err)
+		}
+		ents, _ := env.managedSvc.ListEntries(ctx, inst.ID)
+		vals := map[string]string{}
+		for _, e := range ents {
+			vals[e.Value] = e.OwnedBy
+		}
+		if vals["198.51.100.10/32"] != "frp_server:"+b.ID {
+			t.Fatalf("M5: expected shared IP 198.51.100.10/32 handed off to server b (%s), got map=%v", b.ID, vals)
+		}
+		if vals["198.51.100.20/32"] != "frp_server:"+a.ID {
+			t.Fatalf("M5: expected new IP 198.51.100.20/32 owned by server a (%s), got map=%v", a.ID, vals)
+		}
+	})
 }

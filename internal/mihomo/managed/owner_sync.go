@@ -2,7 +2,9 @@ package managed
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
@@ -21,17 +23,20 @@ type OwnerEntrySpec struct {
 
 // OwnerSyncInstanceResult 描述单个受管 mihomo 实例同步外部所有者条目后的结果。
 type OwnerSyncInstanceResult struct {
-	InstanceID      string        `json:"instance_id"`
-	InstanceName    string        `json:"instance_name"`
-	Added           int           `json:"added"`
-	Removed         int           `json:"removed"`
-	SkippedConflict int           `json:"skipped_conflict"`
-	PlanID          string        `json:"plan_id,omitempty"`
-	HasChanges      bool          `json:"has_changes"`
-	AutoApplied     bool          `json:"auto_applied"`
-	Warnings        []WarningItem `json:"warnings,omitempty"`
-	PlanError       string        `json:"plan_error,omitempty"`
-	ApplyError      string        `json:"apply_error,omitempty"`
+	InstanceID          string        `json:"instance_id"`
+	InstanceName        string        `json:"instance_name"`
+	Added               int           `json:"added"`
+	Removed             int           `json:"removed"`
+	SkippedConflict     int           `json:"skipped_conflict"`
+	PlanID              string        `json:"plan_id,omitempty"`
+	HasChanges          bool          `json:"has_changes"`
+	AutoApplied         bool          `json:"auto_applied"`
+	AutoApplySkipped    bool          `json:"auto_apply_skipped,omitempty"`
+	AutoApplySkipReason string        `json:"auto_apply_skip_reason,omitempty"`
+	Warnings            []WarningItem `json:"warnings,omitempty"`
+	SyncError           string        `json:"sync_error,omitempty"`
+	PlanError           string        `json:"plan_error,omitempty"`
+	ApplyError          string        `json:"apply_error,omitempty"`
 }
 
 // OwnerSyncResult 汇总一次 OwnerSync 对全部 mihomo 实例的同步结果。
@@ -127,6 +132,7 @@ func (s *Service) OwnerSync(ctx context.Context, actor, owner string, entries []
 		Owner:     cleanOwner,
 		Instances: make([]OwnerSyncInstanceResult, 0, len(instances)),
 	}
+	var syncErrs []error
 	for _, inst := range instances {
 		if !inst.GetBool("manage_config") {
 			res.UnmanagedCount++
@@ -135,11 +141,50 @@ func (s *Service) OwnerSync(ctx context.Context, actor, owner string, entries []
 		res.ManagedCount++
 		instRes, syncErr := s.syncOwnerForInstance(ctx, actor, inst, cleanOwner, normEntries)
 		if syncErr != nil {
-			return nil, syncErr
+			syncErrs = append(syncErrs, fmt.Errorf("instance %s (%s): %w", inst.Id, inst.GetString("name"), syncErr))
+			res.Instances = append(res.Instances, OwnerSyncInstanceResult{
+				InstanceID:   inst.Id,
+				InstanceName: inst.GetString("name"),
+				SyncError:    syncErr.Error(),
+			})
+			continue
 		}
 		res.Instances = append(res.Instances, *instRes)
 	}
-	return res, nil
+	return res, errors.Join(syncErrs...)
+}
+
+// ListOwnersByPrefix 返回所有托管条目中 owned_by 以指定前缀开头的去重有序列表（供外部模块兜底清理孤儿条目，review-1 B3/S4）。
+func (s *Service) ListOwnersByPrefix(_ context.Context, prefix string) ([]string, error) {
+	p := strings.TrimSpace(prefix)
+	if p == "" {
+		return nil, fmt.Errorf("%w: owner prefix is required", ErrInvalidInput)
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).
+		Where(dbx.NewExp("[[owned_by]] LIKE {:prefix}", dbx.Params{"prefix": p + "%"})).
+		All(&recs); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(recs))
+	out := make([]string, 0, len(recs))
+	for _, r := range recs {
+		owner := strings.TrimSpace(r.GetString("owned_by"))
+		if owner == "" || !strings.HasPrefix(owner, p) {
+			continue
+		}
+		if _, dup := seen[owner]; dup {
+			continue
+		}
+		seen[owner] = struct{}{}
+		out = append(out, owner)
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 // OwnerSyncInstance 将指定外部所有者的期望条目同步到单个 mihomo 实例（常用于实例从 manage_config=false 切到 true 时补齐）。
@@ -183,6 +228,15 @@ func (s *Service) syncOwnerForInstance(
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
 	if err != nil {
 		return nil, err
+	}
+
+	// M6：若开启 auto_apply_owned，在写入本次 owner 变更前先检查当前配置文件是否与现有托管条目完全同步。
+	// 若同步前就已经存在未确认的手动改动（或其他未应用的变更），严禁自动 Apply 将其一并写入 mihomo。
+	autoApplyEligibleBefore := false
+	if inst.GetBool("auto_apply_owned") {
+		if beforePlan, beforeErr := s.buildApplyPlan(ctx, inst.Id); beforeErr == nil && beforePlan != nil && beforePlan.preview != nil && beforePlan.preview.Noop {
+			autoApplyEligibleBefore = true
+		}
 	}
 
 	desiredMap := make(map[entryKey]normalizedOwnerEntry, len(desired))
@@ -285,7 +339,17 @@ func (s *Service) syncOwnerForInstance(
 	out.Warnings = preview.Warnings
 
 	if inst.GetBool("auto_apply_owned") && out.HasChanges {
-		if _, applyErr := s.ApplyPlan(ctx, actor, "127.0.0.1", inst.Id, preview.PlanID); applyErr != nil {
+		allOwnedBySelf := len(preview.Changes) > 0
+		for _, ch := range preview.Changes {
+			if strings.TrimSpace(ch.OwnedBy) != owner {
+				allOwnedBySelf = false
+				break
+			}
+		}
+		if !autoApplyEligibleBefore || !allOwnedBySelf {
+			out.AutoApplySkipped = true
+			out.AutoApplySkipReason = "pending_unconfirmed_changes"
+		} else if _, applyErr := s.ApplyPlan(ctx, actor, "127.0.0.1", inst.Id, preview.PlanID); applyErr != nil {
 			out.ApplyError = applyErr.Error()
 		} else {
 			out.AutoApplied = true

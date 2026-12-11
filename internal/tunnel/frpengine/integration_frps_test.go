@@ -228,7 +228,8 @@ func startInProcessFRPS(t *testing.T, bindAddr, token, certPEM, keyPEM string, w
 // 且当 terminateOuterTLS=true 时用外层标准 TLS 终结 wss（模拟 nginx/caddy 反向代理）并记录客户端 SNI。
 func startObservedForwarder(t *testing.T, targetAddr string, terminateOuterTLS bool, certPEM, keyPEM string) (port int, observed func() (srcIPs []string, snis []string)) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	// 监听 127.0.0.4 而非 127.0.0.1，避免本机回环端口探测进程偶然向 127.0.0.1 发起无关连接干扰源 IP 断言。
+	ln, err := net.Listen("tcp", "127.0.0.4:0")
 	if err != nil {
 		t.Fatalf("listen forwarder: %v", err)
 	}
@@ -334,7 +335,7 @@ func TestOutboundBindingProtocolsAgainstInProcessFRPS(t *testing.T) {
 				Loader: func(_ context.Context, id string) (*frpengine.RuntimeBundle, error) {
 					common, err := frpengine.BuildClientCommonConfig(frpengine.ServerSpec{
 						OriginalAddr:   "frps.example.test",
-						ResolvedIP:     "127.0.0.1",
+						ResolvedIP:     "127.0.0.4",
 						ConnectLocalIP: "127.0.0.2",
 						ServerPort:     fwdPort,
 						Auth:           frpengine.AuthSpec{Method: "token", Token: "bind-test-tok"},
@@ -962,3 +963,140 @@ func TestFRPSHTTPSProxyWithIngressPROXYProtocolV2XFF(t *testing.T) {
 		t.Fatalf("expected upstream X-Forwarded-For restored via PROXY protocol v2 to be 127.0.0.3, got %+v", got)
 	}
 }
+
+// TestQ5TLSCAAndInsecureSkipVerifyAgainstInProcessFRPS 验证 Q5 #6（review-1 B1）：
+// 进程内 frps 使用自签 CA 签发的证书：
+//  1. 无 CA 且 tls_insecure_skip_verify=false -> 拒绝启动（ErrTLSCAUnverified）；
+//  2. 提供匹配 CA -> TLS 校验通过并成功连接；
+//  3. 提供不匹配 CA -> 握手失败，无法进入 running；
+//  4. 无 CA 且显式 tls_insecure_skip_verify=true -> 允许连接成功；
+//  5. 同时提供不匹配 CA 与 tls_insecure_skip_verify=true -> 以 CA 校验为准（Q5 #3），连接失败。
+func TestQ5TLSCAAndInsecureSkipVerifyAgainstInProcessFRPS(t *testing.T) {
+	goodCA, leafCert, leafKey := generateTestCAAndLeaf(t, []string{"frps-q5.example.test"}, []net.IP{net.ParseIP("127.0.0.1")})
+	wrongCA, _, _ := generateTestCAAndLeaf(t, []string{"other-ca.example.test"}, []net.IP{net.ParseIP("127.0.0.1")})
+
+	const tok = "q5-tls-test-token"
+	frps := startInProcessFRPS(t, "127.0.0.1", tok, leafCert, leafKey, false)
+
+	runCase := func(t *testing.T, serverID, caPEM string, insecure bool, wantBuildErr bool, wantOnline bool) {
+		t.Helper()
+		loginsBefore := len(frps.observedLoginIPs())
+		var stateMu sync.Mutex
+		curState := frpengine.ServerStateStopped
+		lastErr := ""
+		obs := &q5TestObserver{
+			onState: func(state frpengine.ServerState, errMsg string) {
+				stateMu.Lock()
+				curState = state
+				if errMsg != "" {
+					lastErr = errMsg
+				}
+				stateMu.Unlock()
+			},
+		}
+		eng, err := frpengine.New(frpengine.Options{
+			DataDir:             t.TempDir(),
+			Observer:            obs,
+			StartupStableWindow: 250 * time.Millisecond,
+			ProxyCheckInterval:  100 * time.Millisecond,
+			Loader: func(_ context.Context, id string) (*frpengine.RuntimeBundle, error) {
+				common, err := frpengine.BuildClientCommonConfig(frpengine.ServerSpec{
+					OriginalAddr:          "frps-q5.example.test",
+					ResolvedIP:            "127.0.0.1",
+					ConnectLocalIP:        "127.0.0.2",
+					ServerPort:            frps.bindPort,
+					Auth:                  frpengine.AuthSpec{Method: "token", Token: tok},
+					Transport:             frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: boolPtr(true)}},
+					TLSTrustedCA:          caPEM,
+					TLSInsecureSkipVerify: insecure,
+				})
+				if err != nil {
+					return nil, err
+				}
+				return &frpengine.RuntimeBundle{
+					ServerID:     id,
+					Common:       common,
+					CommonHash:   frpengine.CommonConfigHash(common),
+					BoundLocalIP: "127.0.0.2",
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng.StopAll()
+
+		startErr := eng.Start(serverID)
+		if wantBuildErr {
+			if startErr == nil || !strings.Contains(startErr.Error(), "未提供 frps CA") {
+				t.Fatalf("expected ErrTLSCAUnverified on start, got %v", startErr)
+			}
+			return
+		}
+		if startErr != nil {
+			if !wantOnline {
+				return
+			}
+			t.Fatalf("unexpected start error: %v", startErr)
+		}
+
+		deadline := time.Now().Add(2500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if wantOnline && len(frps.observedLoginIPs()) > loginsBefore {
+				break
+			}
+			if !wantOnline && !eng.IsRunning(serverID) {
+				break
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		stateMu.Lock()
+		finalState, finalErr := curState, lastErr
+		stateMu.Unlock()
+		loginsAfter := len(frps.observedLoginIPs())
+
+		if wantOnline {
+			if loginsAfter <= loginsBefore || !eng.IsRunning(serverID) {
+				t.Fatalf("expected server %s to login over TLS (logins %d->%d, running=%v, state=%s, err=%s)",
+					serverID, loginsBefore, loginsAfter, eng.IsRunning(serverID), finalState, finalErr)
+			}
+		} else {
+			if loginsAfter > loginsBefore {
+				t.Fatalf("expected server %s NOT to pass TLS handshake, but frps recorded login", serverID)
+			}
+			if eng.IsRunning(serverID) || finalState != frpengine.ServerStateError {
+				t.Fatalf("expected server %s to exit with error state on TLS mismatch, got running=%v state=%s err=%s",
+					serverID, eng.IsRunning(serverID), finalState, finalErr)
+			}
+		}
+	}
+
+	t.Run("no CA and insecure=false rejected", func(t *testing.T) {
+		runCase(t, "q5srv0000000001", "", false, true, false)
+	})
+	t.Run("matching CA connects", func(t *testing.T) {
+		runCase(t, "q5srv0000000002", goodCA, false, false, true)
+	})
+	t.Run("mismatched CA fails handshake", func(t *testing.T) {
+		runCase(t, "q5srv0000000003", wrongCA, false, false, false)
+	})
+	t.Run("no CA and insecure=true connects", func(t *testing.T) {
+		runCase(t, "q5srv0000000004", "", true, false, true)
+	})
+	t.Run("mismatched CA takes precedence over insecure=true", func(t *testing.T) {
+		runCase(t, "q5srv0000000005", wrongCA, true, false, false)
+	})
+}
+
+type q5TestObserver struct {
+	onState func(state frpengine.ServerState, errMsg string)
+}
+
+func (o *q5TestObserver) OnServerState(_ string, state frpengine.ServerState, _ string, lastErr string) {
+	if o.onState != nil {
+		o.onState(state, lastErr)
+	}
+}
+func (o *q5TestObserver) OnProxiesObserved(_ string, _ []frpengine.ProxyRuntimeState) {}
+func (o *q5TestObserver) OnUnexpectedExit(_ string, _ error)                          {}
+func (o *q5TestObserver) OnStopped(_ string)                                          {}

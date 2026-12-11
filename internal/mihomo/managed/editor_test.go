@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -843,6 +844,67 @@ func TestEditConfigPreservesEOFBlockScalarValueWithoutTrailingNewline(t *testing
 			}
 			if string(delRes.NewBytes) != tc.orig {
 				t.Fatalf("delete did not restore byte-for-byte:\ngot:  %q\nwant: %q", string(delRes.NewBytes), tc.orig)
+			}
+		})
+	}
+}
+
+func TestEditConfigEOFBlockScalarAdditionalVariants(t *testing.T) {
+	all := []managed.Entry{
+		{Kind: managed.KindRuleDirect, Value: "a.example.com", Enabled: true},
+		{Kind: managed.KindFakeIPFilter, Value: "+.a.example.com", Enabled: true},
+		{Kind: managed.KindRouteExclude, Value: "198.51.100.7/32", Enabled: true},
+	}
+	cases := map[string]string{
+		"seq-item-block-at-eof":      "mode: rule\nrules:\n  - MATCH,DIRECT\nproxies:\n  - name: a\n    script: |\n      x\n      y",
+		"keep-chomp-at-eof":          "mode: rule\nnote: |+\n  x\n  y",
+		"strip-chomp-at-eof":         "mode: rule\nnote: |-\n  x",
+		"dns-nested-map-block-eof":   "mode: rule\ndns:\n  enable: true\n  nameserver-policy:\n    x: |\n      y",
+		"tun-4space-block-eof":       "mode: rule\ntun:\n    enable: true\n    note: |\n        t1",
+		"tun-existing-list-then-blk": "mode: rule\ntun:\n  enable: true\n  route-exclude-address:\n    - 192.0.2.0/24\n  note: |\n    t1",
+		"comment-before-first-key":   "# head\n# more\nmode: rule\nnote: >\n  a\n  b",
+		"crlf-block-eof":             "mode: rule\r\nnote: |\r\n  a\r\n  b",
+		"indicator-block-eof":        "mode: rule\nnote: |2\n    a\n   b",
+	}
+	for name, orig := range cases {
+		t.Run(name, func(t *testing.T) {
+			res, err := managed.EditConfig([]byte(orig), all)
+			if err != nil {
+				t.Fatalf("EditConfig failed: %v", err)
+			}
+			var before, after map[string]any
+			if err := yaml.Unmarshal([]byte(orig), &before); err != nil {
+				t.Fatalf("orig parse: %v", err)
+			}
+			if err := yaml.Unmarshal(res.NewBytes, &after); err != nil {
+				t.Fatalf("after parse: %v\n%s", err, res.NewBytes)
+			}
+			for k, v := range before {
+				if k == "rules" || k == "dns" || k == "tun" {
+					continue
+				}
+				if !reflect.DeepEqual(v, after[k]) {
+					t.Errorf("top-level %q changed: %#v -> %#v", k, v, after[k])
+				}
+			}
+			for _, sec := range []string{"dns", "tun"} {
+				bm, _ := before[sec].(map[string]any)
+				am, _ := after[sec].(map[string]any)
+				for k, v := range bm {
+					if k == "fake-ip-filter" || k == "route-exclude-address" {
+						continue
+					}
+					if !reflect.DeepEqual(v, am[k]) {
+						t.Errorf("%s.%s changed: %#v -> %#v", sec, k, v, am[k])
+					}
+				}
+			}
+			back, err := managed.EditConfig(res.NewBytes, nil)
+			if err != nil {
+				t.Fatalf("remove: %v", err)
+			}
+			if !bytes.Equal(back.NewBytes, []byte(orig)) {
+				t.Errorf("not byte-restored:\n%q\n%q", orig, back.NewBytes)
 			}
 		})
 	}

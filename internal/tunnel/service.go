@@ -47,22 +47,24 @@ type SecretStore interface {
 type ManagedSyncer interface {
 	OwnerSync(ctx context.Context, actor, owner string, entries []managed.OwnerEntrySpec) (*managed.OwnerSyncResult, error)
 	OwnerSyncInstance(ctx context.Context, actor, instanceID, owner string, entries []managed.OwnerEntrySpec) (*managed.OwnerSyncInstanceResult, error)
+	ListOwnersByPrefix(ctx context.Context, prefix string) ([]string, error)
 }
 
 // ServiceConfig 配置 tunnel 业务服务。
 type ServiceConfig struct {
-	App                 core.App
-	DataRootDir         string
-	NetMgr              *netx.Manager
-	Secrets             SecretStore
-	MihomoManaged       ManagedSyncer
-	Audit               audit.Recorder
-	Logger              *slog.Logger
-	ResolveTimeout      time.Duration
-	ResolveInterval     time.Duration
-	StartupStableWindow time.Duration
-	ProxyCheckInterval  time.Duration
-	ReloadDelay         time.Duration
+	App                         core.App
+	DataRootDir                 string
+	NetMgr                      *netx.Manager
+	Secrets                     SecretStore
+	MihomoManaged               ManagedSyncer
+	Audit                       audit.Recorder
+	Logger                      *slog.Logger
+	ResolveTimeout              time.Duration
+	ResolveInterval             time.Duration
+	StartupStableWindow         time.Duration
+	ProxyCheckInterval          time.Duration
+	ReloadDelay                 time.Duration
+	ReconnectRefreshMinInterval time.Duration
 	// ResolveHostFunc 可选覆盖主机名解析逻辑（主要用于单元测试）。
 	ResolveHostFunc func(ctx context.Context, host string) ([]netip.Addr, error)
 	// SelectLocalIPFunc 可选覆盖物理出口源 IP 选择逻辑（主要用于单元测试）。
@@ -90,12 +92,23 @@ type Service struct {
 	resolveHostFn   func(ctx context.Context, host string) ([]netip.Addr, error)
 	selectLocalIPFn func(target netip.Addr) (netip.Addr, error)
 
+	// serverLocks 按 server ID 串行化 UpdateServer、DeleteServer 与解析结果写回/TUN 同步（review-1 B2/B3）。
+	// 网络 DNS 解析始终在锁外执行，避免慢解析阻塞其他操作。
+	serverLocks sync.Map // map[string]*sync.Mutex
+
 	schedMu     sync.Mutex
 	schedCancel context.CancelFunc
 	schedDone   chan struct{}
 
 	ticketsMu sync.Mutex
 	tickets   map[string]logTicketEntry
+}
+
+func (s *Service) lockServer(serverID string) func() {
+	v, _ := s.serverLocks.LoadOrStore(serverID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // NewService 初始化 tunnel 服务与底层 PocketBase 无关的 frpengine.Engine。
@@ -144,17 +157,16 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 
 	eng, err := frpengine.New(frpengine.Options{
-		DataDir:             tunnelDataDir,
-		Loader:              svc.loadRuntimeBundle,
-		Observer:            svc,
-		Logger:              logger,
-		ReloadDelay:         cfg.ReloadDelay,
-		StartupStableWindow: cfg.StartupStableWindow,
-		ProxyCheckInterval:  cfg.ProxyCheckInterval,
+		DataDir:                     tunnelDataDir,
+		Loader:                      svc.loadRuntimeBundle,
+		Observer:                    svc,
+		Logger:                      logger,
+		ReloadDelay:                 cfg.ReloadDelay,
+		StartupStableWindow:         cfg.StartupStableWindow,
+		ProxyCheckInterval:          cfg.ProxyCheckInterval,
+		ReconnectRefreshMinInterval: cfg.ReconnectRefreshMinInterval,
 		OnBeforeReconnect: func(ctx context.Context, serverID string) {
-			if rec, err := svc.findServerRecord(serverID); err == nil {
-				_ = svc.refreshSingleServer(ctx, rec, false)
-			}
+			_ = svc.refreshSingleServerByID(ctx, serverID, nil)
 		},
 	})
 	if err != nil {
@@ -173,39 +185,64 @@ func (s *Service) Engine() *frpengine.Engine {
 // 生命周期管理（M3b §4 #7、§3 #4）
 // -----------------------------------------------------------------------------
 
+// updateServerRuntimeCols 仅更新 frp_servers 的运行时列，绝不覆盖用户并发修改的配置列（review-1 B2）。
+func (s *Service) updateServerRuntimeCols(serverID string, cols map[string]any) error {
+	if strings.TrimSpace(serverID) == "" || len(cols) == 0 {
+		return nil
+	}
+	sets := make([]string, 0, len(cols)+1)
+	params := dbx.Params{
+		"id":  serverID,
+		"upd": time.Now().UTC().Format("2006-01-02 15:04:05.000Z"),
+	}
+	for k, v := range cols {
+		sets = append(sets, fmt.Sprintf("[[%s]] = {:%s}", k, k))
+		params[k] = v
+	}
+	sets = append(sets, "[[updated]] = {:upd}")
+	q := fmt.Sprintf("UPDATE {{%s}} SET %s WHERE [[id]] = {:id}", migrations.CollectionFRPServers, strings.Join(sets, ", "))
+	_, err := s.app.DB().NewQuery(q).Bind(params).Execute()
+	return err
+}
+
+// updateProxyRuntimeCols 仅更新 frp_proxies 的运行时列（boot_status / last_error），绝不覆盖配置列（review-1 B2）。
+func (s *Service) updateProxyRuntimeCols(proxyID string, cols map[string]any) error {
+	if strings.TrimSpace(proxyID) == "" || len(cols) == 0 {
+		return nil
+	}
+	sets := make([]string, 0, len(cols)+1)
+	params := dbx.Params{
+		"id":  proxyID,
+		"upd": time.Now().UTC().Format("2006-01-02 15:04:05.000Z"),
+	}
+	for k, v := range cols {
+		sets = append(sets, fmt.Sprintf("[[%s]] = {:%s}", k, k))
+		params[k] = v
+	}
+	sets = append(sets, "[[updated]] = {:upd}")
+	q := fmt.Sprintf("UPDATE {{%s}} SET %s WHERE [[id]] = {:id}", migrations.CollectionFRPProxies, strings.Join(sets, ", "))
+	_, err := s.app.DB().NewQuery(q).Bind(params).Execute()
+	return err
+}
+
 // ResetRuntimeStatus 在进程启动时将所有 server 状态重置为 stopped、所有代理状态重置为 offline。
 func (s *Service) ResetRuntimeStatus() error {
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers); err == nil {
-		var recs []*core.Record
-		if err := s.app.RecordQuery(col).All(&recs); err == nil {
-			for _, r := range recs {
-				if r.GetString("status") != string(frpengine.ServerStateStopped) || r.GetString("bound_local_ip") != "" {
-					r.Set("status", string(frpengine.ServerStateStopped))
-					r.Set("bound_local_ip", "")
-					_ = s.app.Save(r)
-				}
-			}
-		}
-	}
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies); err == nil {
-		var recs []*core.Record
-		if err := s.app.RecordQuery(col).All(&recs); err == nil {
-			for _, r := range recs {
-				if r.GetString("boot_status") != "offline" {
-					r.Set("boot_status", "offline")
-					_ = s.app.Save(r)
-				}
-			}
-		}
-	}
+	upd := time.Now().UTC().Format("2006-01-02 15:04:05.000Z")
+	_, _ = s.app.DB().NewQuery(
+		fmt.Sprintf("UPDATE {{%s}} SET [[status]] = {:st}, [[bound_local_ip]] = '', [[updated]] = {:upd} WHERE [[status]] != {:st} OR [[bound_local_ip]] != ''", migrations.CollectionFRPServers),
+	).Bind(dbx.Params{"st": string(frpengine.ServerStateStopped), "upd": upd}).Execute()
+	_, _ = s.app.DB().NewQuery(
+		fmt.Sprintf("UPDATE {{%s}} SET [[boot_status]] = 'offline', [[updated]] = {:upd} WHERE [[boot_status]] != 'offline'", migrations.CollectionFRPProxies),
+	).Bind(dbx.Params{"upd": upd}).Execute()
 	return nil
 }
 
-// Start 重置运行状态、启动 10 分钟定时重新解析循环，并异步自动启动所有 auto_start=true 的已启用服务器。
+// Start 重置运行状态、兜底清理孤儿 TUN 排除条目、启动 10 分钟定时重新解析循环，并异步自动启动所有 auto_start=true 的已启用服务器。
 func (s *Service) Start(ctx context.Context) {
 	if err := s.ResetRuntimeStatus(); err != nil {
 		s.logger.Warn("reset tunnel runtime status failed", "error", err)
 	}
+	s.reconcileOrphanTUNExcludeOwners(ctx)
 
 	s.schedMu.Lock()
 	if s.schedCancel != nil {
@@ -289,23 +326,21 @@ func (s *Service) autoStartServers(ctx context.Context) {
 // frpengine.Observer 实现（写回 DB 状态、写审计与日志）
 // -----------------------------------------------------------------------------
 
-// OnServerState 在 frpc 状态迁移时写回数据库。
+// OnServerState 在 frpc 状态迁移时仅写回运行时列（不覆写用户并发编辑的配置列，review-1 B2）。
 func (s *Service) OnServerState(serverID string, state frpengine.ServerState, boundLocalIP string, lastErr string) {
-	rec, err := s.app.FindRecordById(migrations.CollectionFRPServers, serverID)
-	if err != nil {
-		return
+	cols := map[string]any{
+		"status":         string(state),
+		"bound_local_ip": strings.TrimSpace(boundLocalIP),
 	}
-	rec.Set("status", string(state))
-	rec.Set("bound_local_ip", strings.TrimSpace(boundLocalIP))
 	if lastErr != "" || state == frpengine.ServerStateRunning || state == frpengine.ServerStateStarting {
-		rec.Set("last_error", truncateErr(lastErr))
+		cols["last_error"] = truncateErr(lastErr)
 	}
-	if err := s.app.Save(rec); err != nil {
+	if err := s.updateServerRuntimeCols(serverID, cols); err != nil {
 		s.logger.Warn("persist frp server state failed", "server_id", serverID, "state", state, "error", err)
 	}
 }
 
-// OnProxiesObserved 在代理在线/离线/错误状态变化时写回数据库并写入审计日志（M3b §4 #5）。
+// OnProxiesObserved 在代理在线/离线/错误状态变化时仅写回运行时列并写入审计日志（M3b §4 #5、review-1 B2）。
 func (s *Service) OnProxiesObserved(serverID string, states []frpengine.ProxyRuntimeState) {
 	for _, st := range states {
 		if st.ID == "" {
@@ -327,9 +362,10 @@ func (s *Service) OnProxiesObserved(serverID string, states []frpengine.ProxyRun
 		if prevStatus == nextStatus && prevErr == nextErr {
 			continue
 		}
-		rec.Set("boot_status", nextStatus)
-		rec.Set("last_error", nextErr)
-		if err := s.app.Save(rec); err != nil {
+		if err := s.updateProxyRuntimeCols(st.ID, map[string]any{
+			"boot_status": nextStatus,
+			"last_error":  nextErr,
+		}); err != nil {
 			s.logger.Warn("persist frp proxy state failed", "proxy_id", st.ID, "error", err)
 			continue
 		}
@@ -485,9 +521,9 @@ func (s *Service) chooseTargetAndSourceIP(ips []netip.Addr) (netip.Addr, netip.A
 	return netip.Addr{}, netip.Addr{}, errors.New("no resolved IP matched an available egress address family")
 }
 
-// RefreshAllServers 对所有已启用服务器执行一次定时重新解析（§3 #4、Q4 #2）：
-//   - 解析地址变化时更新 DB、触发 TUN 排除同步并重启运行中的 frpc；
-//   - 解析失败时若已有旧解析地址则沿用旧地址并告警；若此前无解析地址则写入 last_error 且不写排除条目。
+// RefreshAllServers 对所有已启用服务器执行一次定时重新解析（§3 #4、Q4 #2、review-1 B2/B3/M4）：
+//   - 解析成功后始终幂等同步 TUN 排除，地址变化时重启运行中的 frpc；
+//   - 结束时兜底清理所有不属于现存且启用服务器的孤儿 frp_server:* 托管条目（B3）。
 func (s *Service) RefreshAllServers(ctx context.Context) {
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
 	if err != nil {
@@ -508,17 +544,19 @@ func (s *Service) RefreshAllServers(ctx context.Context) {
 			return
 		default:
 		}
-		s.refreshSingleServer(ctx, rec, false)
+		_ = s.refreshSingleServerByID(ctx, rec.Id, nil)
+	}
+	if ctx.Err() == nil {
+		s.reconcileOrphanTUNExcludeOwners(ctx)
 	}
 }
 
 // ResolveServer 手动触发单台服务器的重新解析与 TUN 排除同步。
 func (s *Service) ResolveServer(ctx context.Context, actor, ip, serverID string) (*ServerDTO, error) {
-	rec, err := s.findServerRecord(serverID)
-	if err != nil {
+	if _, err := s.findServerRecord(serverID); err != nil {
 		return nil, err
 	}
-	resolveErr := s.refreshSingleServer(ctx, rec, true)
+	resolveErr := s.refreshSingleServerByID(ctx, serverID, nil)
 	reloaded, err := s.findServerRecord(serverID)
 	if err != nil {
 		return nil, err
@@ -548,48 +586,88 @@ func (s *Service) ResolveServer(ctx context.Context, actor, ip, serverID string)
 	return &dto, nil
 }
 
-func (s *Service) refreshSingleServer(ctx context.Context, rec *core.Record, forceSync bool) error {
-	addr := strings.TrimSpace(rec.GetString("server_addr"))
-	oldIPs := decodeStringSlice(rec, "resolved_ips")
+// refreshSingleServerByID 在锁外执行网络解析，并在 per-server 锁内重读最新记录：
+//   - 若解析期间记录已被删除、禁用或修改了 server_addr，直接丢弃本次结果（B2/B3）；
+//   - 若 ctx 已取消（如服务关停），不写入误导性的 context canceled 到 last_error（S2）；
+//   - 仅更新运行时列（resolved_ips/resolved_at/last_error），不覆盖用户并发修改的配置列（B2）；
+//   - 每次解析成功都幂等同步 TUN 排除并支持共享 IP 接管（M4/M5）。
+func (s *Service) refreshSingleServerByID(ctx context.Context, serverID string, prevIPsOverride []string) error {
+	unlock := s.lockServer(serverID)
+	snap, err := s.findServerRecord(serverID)
+	if err != nil || !snap.GetBool("enabled") {
+		unlock()
+		return nil
+	}
+	addr := strings.TrimSpace(snap.GetString("server_addr"))
+	snapOldIPs := decodeStringSlice(snap, "resolved_ips")
+	unlock()
 
-	ips, err := s.resolveServerAddr(ctx, addr)
-	if err != nil {
+	ips, resErr := s.resolveServerAddr(ctx, addr)
+	if ctx.Err() != nil {
+		// S2：服务关停/上下文取消期间不写库，避免将 context canceled 写入 last_error。
+		return ctx.Err()
+	}
+
+	unlock = s.lockServer(serverID)
+	fresh, err := s.app.FindRecordById(migrations.CollectionFRPServers, serverID)
+	if err != nil || !fresh.GetBool("enabled") || !strings.EqualFold(strings.TrimSpace(fresh.GetString("server_addr")), addr) {
+		// B2/B3：解析期间记录被删除、禁用或改地址，丢弃陈旧结果，绝不写回旧值也不复活托管条目。
+		unlock()
+		return nil
+	}
+	freshOldIPs := decodeStringSlice(fresh, "resolved_ips")
+
+	if resErr != nil {
 		s.logger.Warn("frp server DNS re-resolution failed; keeping previous resolved_ips if any",
-			"server_id", rec.Id,
+			"server_id", serverID,
 			"server_addr", addr,
-			"kept_ips", oldIPs,
-			"error", err,
+			"kept_ips", freshOldIPs,
+			"error", resErr,
 		)
-		if len(oldIPs) == 0 || !s.engine.IsRunning(rec.Id) {
-			rec.Set("last_error", truncateErr(err.Error()))
-			_ = s.app.Save(rec)
+		if len(freshOldIPs) == 0 || !s.engine.IsRunning(serverID) {
+			_ = s.updateServerRuntimeCols(serverID, map[string]any{
+				"last_error": truncateErr(resErr.Error()),
+			})
 		}
-		return err
+		unlock()
+		return resErr
 	}
 
 	newIPs := addrsToStrings(ips)
-	changed := !slices.Equal(oldIPs, newIPs)
+	changed := !slices.Equal(freshOldIPs, newIPs)
 
-	rec.Set("resolved_ips", mustJSON(newIPs))
-	rec.Set("resolved_at", time.Now().UTC().Format(time.RFC3339))
-	if rec.GetString("status") != string(frpengine.ServerStateError) || strings.Contains(rec.GetString("last_error"), "resolve") || strings.Contains(rec.GetString("last_error"), "fake-ip") {
-		rec.Set("last_error", "")
+	cols := map[string]any{
+		"resolved_ips": mustJSON(newIPs),
+		"resolved_at":  time.Now().UTC().Format(time.RFC3339),
 	}
-	if err := s.app.Save(rec); err != nil {
-		s.logger.Warn("save resolved_ips failed", "server_id", rec.Id, "error", err)
+	curLastErr := fresh.GetString("last_error")
+	if fresh.GetString("status") != string(frpengine.ServerStateError) ||
+		strings.Contains(curLastErr, "resolve") ||
+		strings.Contains(curLastErr, "fake-ip") {
+		cols["last_error"] = ""
+	}
+	if err := s.updateServerRuntimeCols(serverID, cols); err != nil {
+		s.logger.Warn("save resolved_ips failed", "server_id", serverID, "error", err)
+		unlock()
 		return err
 	}
 
-	if changed || forceSync {
-		s.syncServerTUNExclude(ctx, rec, oldIPs)
-		if changed && s.engine.IsRunning(rec.Id) {
-			s.logger.Info("frp server resolved IPs changed; restarting frpc",
-				"server_id", rec.Id,
-				"old_ips", oldIPs,
-				"new_ips", newIPs,
-			)
-			s.engine.RequestRestart(rec.Id)
-		}
+	// M5：把修改前/快照旧 IP 与当前旧 IP 合并，确保改地址后共享 IP 能交给同 IP 的其他服务器。
+	effectivePrev := dedupeNonEmpty(append(append(append([]string(nil), prevIPsOverride...), snapOldIPs...), freshOldIPs...))
+	// M4 + B3：在持有 per-server 锁期间始终幂等同步本 server 的 TUN 排除条目。
+	dropped := s.syncServerTUNExcludeOwnedLocked(ctx, serverID, fresh.GetString("name"), addr, true, newIPs, effectivePrev)
+	unlock()
+
+	if len(dropped) > 0 {
+		s.handoffSharedIPs(ctx, serverID, dropped)
+	}
+	if changed && s.engine.IsRunning(serverID) {
+		s.logger.Info("frp server resolved IPs changed; restarting frpc",
+			"server_id", serverID,
+			"old_ips", freshOldIPs,
+			"new_ips", newIPs,
+		)
+		s.engine.RequestRestart(serverID)
 	}
 	return nil
 }
@@ -630,46 +708,82 @@ func ipsToTUNExcludeEntries(serverName, serverAddr string, ips []string) []manag
 	return entries
 }
 
-func (s *Service) syncServerTUNExclude(ctx context.Context, rec *core.Record, prevIPs []string) {
-	if s.mihomoManaged == nil || rec == nil {
-		return
+// syncServerTUNExcludeOwnedLocked 在持有 serverID 锁的前提下同步本服务器的 TUN 排除条目，
+// 返回本次移除的旧 IP 列表，由调用方在释放锁后调用 handoffSharedIPs 交接给同 IP 的其他服务器（避免锁序反转）。
+func (s *Service) syncServerTUNExcludeOwnedLocked(
+	ctx context.Context,
+	serverID, serverName, serverAddr string,
+	enabled bool,
+	currentIPs, prevIPs []string,
+) []string {
+	if s.mihomoManaged == nil || strings.TrimSpace(serverID) == "" {
+		return nil
 	}
 	var entries []managed.OwnerEntrySpec
-	if rec.GetBool("enabled") {
-		entries = ipsToTUNExcludeEntries(rec.GetString("name"), rec.GetString("server_addr"), decodeStringSlice(rec, "resolved_ips"))
+	if enabled {
+		entries = ipsToTUNExcludeEntries(serverName, serverAddr, currentIPs)
 	}
-	if _, err := s.mihomoManaged.OwnerSync(ctx, SystemActorTunnel, ownerKeyForServer(rec.Id), entries); err != nil {
-		s.logger.Warn("sync mihomo TUN exclude for frp server failed", "server_id", rec.Id, "error", err)
+	if _, err := s.mihomoManaged.OwnerSync(ctx, SystemActorTunnel, ownerKeyForServer(serverID), entries); err != nil {
+		s.logger.Warn("sync mihomo TUN exclude for frp server failed", "server_id", serverID, "error", err)
 	}
-	// 若本服务器被禁用或移除了某些 IP，而其他已启用服务器共享同一 IP，则补同步对方以接管归属。
-	if len(prevIPs) > 0 {
-		curSet := make(map[string]struct{}, len(entries))
-		for _, ip := range decodeStringSlice(rec, "resolved_ips") {
-			if rec.GetBool("enabled") {
-				curSet[ip] = struct{}{}
-			}
-		}
-		dropped := make([]string, 0)
-		for _, old := range prevIPs {
-			if _, still := curSet[old]; !still {
-				dropped = append(dropped, old)
-			}
-		}
-		if len(dropped) > 0 {
-			s.handoffSharedIPs(ctx, rec.Id, dropped)
+	if len(prevIPs) == 0 {
+		return nil
+	}
+	curSet := make(map[string]struct{}, len(currentIPs))
+	if enabled {
+		for _, ip := range currentIPs {
+			curSet[ip] = struct{}{}
 		}
 	}
+	dropped := make([]string, 0)
+	for _, old := range prevIPs {
+		if _, still := curSet[old]; !still {
+			dropped = append(dropped, old)
+		}
+	}
+	return dropped
 }
 
-func (s *Service) clearServerTUNExclude(ctx context.Context, serverID string, prevIPs []string) {
+// reconcileOrphanTUNExcludeOwners 兜底扫描并清理所有不对应「现存且已启用 frp_servers」的 frp_server:* 托管条目（review-1 B3 / S4）。
+func (s *Service) reconcileOrphanTUNExcludeOwners(ctx context.Context) {
 	if s.mihomoManaged == nil {
 		return
 	}
-	if _, err := s.mihomoManaged.OwnerSync(ctx, SystemActorTunnel, ownerKeyForServer(serverID), nil); err != nil {
-		s.logger.Warn("clear mihomo TUN exclude for deleted frp server failed", "server_id", serverID, "error", err)
+	owners, err := s.mihomoManaged.ListOwnersByPrefix(ctx, OwnerPrefixFRPServer)
+	if err != nil {
+		s.logger.Warn("list frp_server managed owners failed", "error", err)
+		return
 	}
-	if len(prevIPs) > 0 {
-		s.handoffSharedIPs(ctx, serverID, prevIPs)
+	if len(owners) == 0 {
+		return
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	if err != nil {
+		return
+	}
+	var enabledRecs []*core.Record
+	if err := s.app.RecordQuery(col).Where(dbx.HashExp{"enabled": true}).All(&enabledRecs); err != nil {
+		return
+	}
+	activeOwners := make(map[string]struct{}, len(enabledRecs))
+	for _, r := range enabledRecs {
+		activeOwners[ownerKeyForServer(r.Id)] = struct{}{}
+	}
+	for _, owner := range owners {
+		if _, active := activeOwners[owner]; active {
+			continue
+		}
+		srvID := strings.TrimPrefix(owner, OwnerPrefixFRPServer)
+		unlock := s.lockServer(srvID)
+		// 锁内再次核对，防止与刚刚重新启用的 server 竞态
+		if fresh, err := s.app.FindRecordById(migrations.CollectionFRPServers, srvID); err == nil && fresh.GetBool("enabled") {
+			unlock()
+			continue
+		}
+		if _, err := s.mihomoManaged.OwnerSync(ctx, SystemActorTunnel, owner, nil); err != nil {
+			s.logger.Warn("cleanup orphan frp_server TUN exclude owner failed", "owner", owner, "error", err)
+		}
+		unlock()
 	}
 }
 
@@ -729,6 +843,8 @@ func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	// S4：先兜底清理该实例/全局残留的已禁用或已删除 server 孤儿条目，再补齐所有已启用 server。
+	s.reconcileOrphanTUNExcludeOwners(ctx)
 	for _, r := range recs {
 		entries := ipsToTUNExcludeEntries(r.GetString("name"), r.GetString("server_addr"), decodeStringSlice(r, "resolved_ips"))
 		if len(entries) == 0 {
@@ -745,64 +861,124 @@ func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 }
 
 // -----------------------------------------------------------------------------
-// frpengine.ConfigLoader（运行期组装：netx 解析、物理源 IP、密钥库解密、Q1 跳过）
+// frpengine.ConfigLoader（运行期组装：netx 解析、物理源 IP、密钥库解密、Q1/Q5 校验）
 // -----------------------------------------------------------------------------
 
+func isServerTLSEnabled(tr frpengine.TransportSpec) bool {
+	proto := strings.ToLower(strings.TrimSpace(tr.Protocol))
+	if proto == "wss" {
+		return true
+	}
+	if tr.TLS.Enable == nil {
+		return true
+	}
+	return *tr.TLS.Enable
+}
+
+func isServerTLSUnverified(tr frpengine.TransportSpec, caPEM string, insecureSkip bool) bool {
+	return isServerTLSEnabled(tr) && strings.TrimSpace(caPEM) == "" && insecureSkip
+}
+
+func isServerTLSMissingCA(tr frpengine.TransportSpec, caPEM string, insecureSkip bool) bool {
+	return isServerTLSEnabled(tr) && strings.TrimSpace(caPEM) == "" && !insecureSkip
+}
+
 func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpengine.RuntimeBundle, error) {
+	unlock := s.lockServer(serverID)
 	rec, err := s.findServerRecord(serverID)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
 	if !rec.GetBool("enabled") {
-		return nil, fmt.Errorf("%w: server %q is disabled", ErrConflict, rec.GetString("name"))
+		name := rec.GetString("name")
+		unlock()
+		return nil, fmt.Errorf("%w: server %q is disabled", ErrConflict, name)
 	}
-
 	transportSpec := decodeTransportSpec(rec)
 	authMethod := strings.ToLower(strings.TrimSpace(rec.GetString("auth_method")))
 	if reason := serverUnsupportedReason(authMethod, transportSpec); reason != "" {
-		rec.Set("last_error", truncateErr(reason))
-		_ = s.app.Save(rec)
+		_ = s.updateServerRuntimeCols(serverID, map[string]any{"last_error": truncateErr(reason)})
+		unlock()
 		return nil, fmt.Errorf("%w: %s", ErrUnsupportedAtRuntime, reason)
 	}
-
-	// 启动或重连前重新经由 netx.Resolver 解析（§3 #4），拒绝 fake-ip。
+	// Q5 / review-1 B1：开启 TLS（含 wss）但无 CA 且未显式开启不校验时拒绝启动
+	if isServerTLSMissingCA(transportSpec, rec.GetString("tls_trusted_ca"), rec.GetBool("tls_insecure_skip_verify")) {
+		_ = s.updateServerRuntimeCols(serverID, map[string]any{
+			"status":     string(frpengine.ServerStateError),
+			"last_error": frpengine.ErrTLSCAUnverified.Error(),
+		})
+		unlock()
+		return nil, frpengine.ErrTLSCAUnverified
+	}
+	addr := strings.TrimSpace(rec.GetString("server_addr"))
 	oldIPs := decodeStringSlice(rec, "resolved_ips")
-	resolvedAddrs, resErr := s.resolveServerAddr(ctx, rec.GetString("server_addr"))
+	unlock()
+
+	// 在锁外执行网络 DNS 解析（§3 #4），拒绝 fake-ip。
+	resolvedAddrs, resErr := s.resolveServerAddr(ctx, addr)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	unlock = s.lockServer(serverID)
+	fresh, err := s.app.FindRecordById(migrations.CollectionFRPServers, serverID)
+	if err != nil {
+		unlock()
+		return nil, fmt.Errorf("%w: server deleted during startup", ErrNotFound)
+	}
+	if !fresh.GetBool("enabled") {
+		name := fresh.GetString("name")
+		unlock()
+		return nil, fmt.Errorf("%w: server %q is disabled", ErrConflict, name)
+	}
+	if !strings.EqualFold(strings.TrimSpace(fresh.GetString("server_addr")), addr) {
+		unlock()
+		return nil, fmt.Errorf("%w: server_addr changed during resolution", ErrConflict)
+	}
+	freshOldIPs := decodeStringSlice(fresh, "resolved_ips")
+
+	var droppedIPs []string
 	if resErr != nil {
 		if errors.Is(resErr, ErrFakeIPRejected) {
-			rec.Set("last_error", truncateErr(resErr.Error()))
-			_ = s.app.Save(rec)
+			_ = s.updateServerRuntimeCols(serverID, map[string]any{"last_error": truncateErr(resErr.Error())})
+			unlock()
 			return nil, resErr
 		}
 		// 瞬时解析失败时，如已有上次有效且非 fake-ip 的缓存地址，沿用并告警（§3 #4）
-		cachedAddrs := parseNonFakeIPs(oldIPs)
+		cachedAddrs := parseNonFakeIPs(freshOldIPs)
 		if len(cachedAddrs) == 0 {
-			rec.Set("last_error", truncateErr(resErr.Error()))
-			_ = s.app.Save(rec)
-			return nil, fmt.Errorf("resolve server_addr %q: %w", rec.GetString("server_addr"), resErr)
+			_ = s.updateServerRuntimeCols(serverID, map[string]any{"last_error": truncateErr(resErr.Error())})
+			unlock()
+			return nil, fmt.Errorf("resolve server_addr %q: %w", addr, resErr)
 		}
 		s.logger.Warn("re-resolution before frpc connect failed; falling back to last resolved_ips",
 			"server_id", serverID,
-			"server_addr", rec.GetString("server_addr"),
-			"fallback_ips", oldIPs,
+			"server_addr", addr,
+			"fallback_ips", freshOldIPs,
 			"error", resErr,
 		)
 		resolvedAddrs = cachedAddrs
 	} else {
 		newIPs := addrsToStrings(resolvedAddrs)
-		changed := !slices.Equal(oldIPs, newIPs)
-		rec.Set("resolved_ips", mustJSON(newIPs))
-		rec.Set("resolved_at", time.Now().UTC().Format(time.RFC3339))
-		_ = s.app.Save(rec)
-		if changed {
-			s.syncServerTUNExclude(ctx, rec, oldIPs)
-		}
+		_ = s.updateServerRuntimeCols(serverID, map[string]any{
+			"resolved_ips": mustJSON(newIPs),
+			"resolved_at":  time.Now().UTC().Format(time.RFC3339),
+		})
+		effectivePrev := dedupeNonEmpty(append(append([]string(nil), oldIPs...), freshOldIPs...))
+		droppedIPs = s.syncServerTUNExcludeOwnedLocked(ctx, serverID, fresh.GetString("name"), addr, true, newIPs, effectivePrev)
+	}
+	rec = fresh
+	transportSpec = decodeTransportSpec(rec)
+	unlock()
+
+	if len(droppedIPs) > 0 {
+		s.handoffSharedIPs(ctx, serverID, droppedIPs)
 	}
 
 	targetIP, sourceIP, err := s.chooseTargetAndSourceIP(resolvedAddrs)
 	if err != nil {
-		rec.Set("last_error", truncateErr(err.Error()))
-		_ = s.app.Save(rec)
+		_ = s.updateServerRuntimeCols(serverID, map[string]any{"last_error": truncateErr(err.Error())})
 		return nil, err
 	}
 
@@ -826,18 +1002,19 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 	}
 
 	serverSpec := frpengine.ServerSpec{
-		OriginalAddr:   strings.TrimSpace(rec.GetString("server_addr")),
-		ResolvedIP:     targetIP.String(),
-		ConnectLocalIP: sourceIP.String(),
-		ServerPort:     rec.GetInt("server_port"),
-		User:           strings.TrimSpace(rec.GetString("user")),
-		Auth:           authSpec,
-		Transport:      transportSpec,
-		Log:            decodeLogSpec(rec),
-		Metadatas:      decodeStringMap(rec, "metadatas"),
-		TLSClientCert:  rec.GetString("tls_client_cert"),
-		TLSClientKey:   tlsKeyPEM,
-		TLSTrustedCA:   rec.GetString("tls_trusted_ca"),
+		OriginalAddr:          strings.TrimSpace(rec.GetString("server_addr")),
+		ResolvedIP:            targetIP.String(),
+		ConnectLocalIP:        sourceIP.String(),
+		ServerPort:            rec.GetInt("server_port"),
+		User:                  strings.TrimSpace(rec.GetString("user")),
+		Auth:                  authSpec,
+		Transport:             transportSpec,
+		Log:                   decodeLogSpec(rec),
+		Metadatas:             decodeStringMap(rec, "metadatas"),
+		TLSClientCert:         rec.GetString("tls_client_cert"),
+		TLSClientKey:          tlsKeyPEM,
+		TLSTrustedCA:          rec.GetString("tls_trusted_ca"),
+		TLSInsecureSkipVerify: rec.GetBool("tls_insecure_skip_verify"),
 	}
 
 	commonCfg, err := frpengine.BuildClientCommonConfig(serverSpec)
@@ -927,9 +1104,10 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 }
 
 func (s *Service) markProxyRuntimeError(p *core.Record, reason string) {
-	p.Set("boot_status", "error")
-	p.Set("last_error", truncateErr(reason))
-	_ = s.app.Save(p)
+	_ = s.updateProxyRuntimeCols(p.Id, map[string]any{
+		"boot_status": "error",
+		"last_error":  truncateErr(reason),
+	})
 }
 
 // -----------------------------------------------------------------------------
@@ -1002,7 +1180,7 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 
 	// Q4 #2：启用状态下立即执行一次解析（5s 超时）；解析失败或 fake-ip 不阻塞保存，不写 TUN 排除条目。
 	if enabled {
-		_ = s.refreshSingleServer(ctx, rec, true)
+		_ = s.refreshSingleServerByID(ctx, rec.Id, nil)
 		if reloaded, rerr := s.findServerRecord(rec.Id); rerr == nil {
 			rec = reloaded
 		}
@@ -1014,30 +1192,51 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 		Target: rec.Id,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
-			"name":        rec.GetString("name"),
-			"server_addr": rec.GetString("server_addr"),
-			"server_port": rec.GetInt("server_port"),
-			"auth_method": rec.GetString("auth_method"),
-			"enabled":     enabled,
-			"auto_start":  autoStart,
+			"name":                     rec.GetString("name"),
+			"server_addr":              rec.GetString("server_addr"),
+			"server_port":              rec.GetInt("server_port"),
+			"auth_method":              rec.GetString("auth_method"),
+			"enabled":                  enabled,
+			"auto_start":               autoStart,
+			"tls_insecure_skip_verify": norm.TLSInsecureSkipVerify,
 		},
 		IP: ip,
 	})
+	if norm.TLSInsecureSkipVerify {
+		s.recordAudit(ctx, audit.Event{
+			Actor:  actor,
+			Action: "tunnel.server.tls_insecure_changed",
+			Target: rec.Id,
+			Result: audit.ResultOK,
+			Detail: map[string]any{
+				"name": rec.GetString("name"),
+				"from": false,
+				"to":   true,
+			},
+			IP: ip,
+		})
+	}
 
 	dto := s.recordToServerDTO(rec)
+	if isServerTLSEnabled(norm.Transport) && norm.TLSTrustedCA != "" && norm.TLSInsecureSkipVerify {
+		dto.Warnings = append(dto.Warnings, "同时设置了 frps CA 与跳过证书校验，运行期将以 CA 严格校验为准")
+	}
 	return &dto, nil
 }
 
 // UpdateServer 更新 frp 服务器配置，按需立即重新解析、更新 TUN 排除并热重启运行中的 frpc。
 func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in ServerInput) (*ServerDTO, error) {
+	unlock := s.lockServer(id)
 	rec, err := s.findServerRecord(id)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
 
 	prevEnabled := rec.GetBool("enabled")
 	prevAddr := strings.TrimSpace(rec.GetString("server_addr"))
 	prevIPs := decodeStringSlice(rec, "resolved_ips")
+	prevInsecure := rec.GetBool("tls_insecure_skip_verify")
 
 	enabled := prevEnabled
 	if in.Enabled != nil {
@@ -1050,9 +1249,11 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 
 	norm, err := s.validateServerInput(ctx, in, enabled)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
 	if err := s.ensureUniqueServerName(norm.Name, rec.Id); err != nil {
+		unlock()
 		return nil, err
 	}
 
@@ -1063,32 +1264,50 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 		rec.Set("resolved_at", "")
 	}
 	if err := s.app.Save(rec); err != nil {
+		unlock()
 		return nil, mapSaveError(err, "server name already exists")
 	}
 
-	switch {
-	case !enabled:
+	var droppedForHandoff []string
+	if !enabled {
 		if s.engine.IsRunning(rec.Id) {
 			_ = s.engine.Stop(rec.Id)
 		}
 		if prevEnabled || len(prevIPs) > 0 {
-			s.syncServerTUNExclude(ctx, rec, prevIPs)
+			droppedForHandoff = s.syncServerTUNExcludeOwnedLocked(ctx, rec.Id, norm.Name, norm.ServerAddr, false, nil, prevIPs)
 		}
-	case addrChanged || !prevEnabled || len(prevIPs) == 0:
-		resErr := s.refreshSingleServer(ctx, rec, true)
-		if resErr != nil && addrChanged {
-			// 地址变更后新地址解析失败（或命中 fake-ip）：清掉旧地址的 TUN 排除并停止旧连接。
-			s.syncServerTUNExclude(ctx, rec, prevIPs)
-			if s.engine.IsRunning(rec.Id) {
-				_ = s.engine.Stop(rec.Id)
+		unlock()
+		if len(droppedForHandoff) > 0 {
+			s.handoffSharedIPs(ctx, rec.Id, droppedForHandoff)
+		}
+	} else {
+		unlock()
+		switch {
+		case addrChanged || !prevEnabled || len(prevIPs) == 0:
+			// M5：把修改前的 prevIPs 透传给 refreshSingleServerByID，确保改地址成功后共享 IP 交给其他同 IP 服务器。
+			resErr := s.refreshSingleServerByID(ctx, rec.Id, prevIPs)
+			if resErr != nil && addrChanged {
+				// 地址变更后新地址解析失败（或命中 fake-ip）：清掉旧地址的 TUN 排除、触发共享 IP 交接并停止旧连接。
+				u2 := s.lockServer(rec.Id)
+				var dropped []string
+				if cur, cerr := s.app.FindRecordById(migrations.CollectionFRPServers, rec.Id); cerr == nil && strings.EqualFold(strings.TrimSpace(cur.GetString("server_addr")), norm.ServerAddr) {
+					dropped = s.syncServerTUNExcludeOwnedLocked(ctx, rec.Id, cur.GetString("name"), norm.ServerAddr, false, nil, prevIPs)
+				}
+				u2()
+				if len(dropped) > 0 {
+					s.handoffSharedIPs(ctx, rec.Id, dropped)
+				}
+				if s.engine.IsRunning(rec.Id) {
+					_ = s.engine.Stop(rec.Id)
+				}
+			} else if resErr == nil && s.engine.IsRunning(rec.Id) {
+				s.engine.RequestRestart(rec.Id)
 			}
-		} else if resErr == nil && s.engine.IsRunning(rec.Id) {
-			s.engine.RequestRestart(rec.Id)
-		}
-	default:
-		// 地址未变且本来就已启用：若正在运行，通过 Reconcile 检测 common 变更触发重启或热重载。
-		if s.engine.IsRunning(rec.Id) {
-			s.engine.RequestReload(rec.Id)
+		default:
+			// 地址未变且本来就已启用：若正在运行，通过 Reconcile 检测 common 变更触发重启或热重载。
+			if s.engine.IsRunning(rec.Id) {
+				s.engine.RequestReload(rec.Id)
+			}
 		}
 	}
 
@@ -1102,52 +1321,80 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 		Target: rec.Id,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
-			"name":         rec.GetString("name"),
-			"server_addr":  rec.GetString("server_addr"),
-			"server_port":  rec.GetInt("server_port"),
-			"enabled":      enabled,
-			"addr_changed": addrChanged,
+			"name":                     rec.GetString("name"),
+			"server_addr":              rec.GetString("server_addr"),
+			"server_port":              rec.GetInt("server_port"),
+			"enabled":                  enabled,
+			"addr_changed":             addrChanged,
+			"tls_insecure_skip_verify": norm.TLSInsecureSkipVerify,
 		},
 		IP: ip,
 	})
+	if prevInsecure != norm.TLSInsecureSkipVerify {
+		s.recordAudit(ctx, audit.Event{
+			Actor:  actor,
+			Action: "tunnel.server.tls_insecure_changed",
+			Target: rec.Id,
+			Result: audit.ResultOK,
+			Detail: map[string]any{
+				"name": rec.GetString("name"),
+				"from": prevInsecure,
+				"to":   norm.TLSInsecureSkipVerify,
+			},
+			IP: ip,
+		})
+	}
 
 	dto := s.recordToServerDTO(rec)
+	if isServerTLSEnabled(norm.Transport) && norm.TLSTrustedCA != "" && norm.TLSInsecureSkipVerify {
+		dto.Warnings = append(dto.Warnings, "同时设置了 frps CA 与跳过证书校验，运行期将以 CA 严格校验为准")
+	}
 	return &dto, nil
 }
 
-// DeleteServer 停止 frpc、级联删除所属 proxies/visitors、移除 TUN 排除条目并清理不再被引用的关联密钥（§2、§5、Q3 #3）。
+// DeleteServer 停止 frpc、级联删除所属 proxies/visitors、移除 TUN 排除条目并清理不再被引用的关联密钥（§2、§5、Q3 #3、review-1 B3/S3）。
 func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error {
+	unlock := s.lockServer(id)
 	rec, err := s.findServerRecord(id)
 	if err != nil {
+		unlock()
 		return err
 	}
 	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
+		unlock()
 		return fmt.Errorf("%w: owned by %q", ErrOwnedByReadOnly, owner)
 	}
 
 	// 检查子代理/访问者是否有 owned_by 保护
 	proxies, err := s.listProxyRecords(rec.Id)
 	if err != nil {
+		unlock()
 		return err
 	}
 	for _, p := range proxies {
 		if owner := strings.TrimSpace(p.GetString("owned_by")); owner != "" {
+			unlock()
 			return fmt.Errorf("%w: proxy %q is owned by %q", ErrOwnedByReadOnly, p.GetString("name"), owner)
 		}
 	}
 	visitors, err := s.listVisitorRecords(rec.Id)
 	if err != nil {
+		unlock()
 		return err
 	}
 	for _, v := range visitors {
 		if owner := strings.TrimSpace(v.GetString("owned_by")); owner != "" {
+			unlock()
 			return fmt.Errorf("%w: visitor %q is owned by %q", ErrOwnedByReadOnly, v.GetString("name"), owner)
 		}
 	}
 
-	// 停止运行中的 frpc
+	// S3：停止运行中的 frpc；若停止超时失败则中止删除，避免遗留孤儿 frpc 实例。
 	if s.engine.IsRunning(rec.Id) {
-		_ = s.engine.Stop(rec.Id)
+		if stopErr := s.engine.Stop(rec.Id); stopErr != nil {
+			unlock()
+			return fmt.Errorf("stop frpc before delete: %w", stopErr)
+		}
 	}
 
 	prevIPs := decodeStringSlice(rec, "resolved_ips")
@@ -1167,16 +1414,25 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 		}
 		return txApp.Delete(rec)
 	}); err != nil {
+		unlock()
 		return fmt.Errorf("delete frp server: %w", err)
 	}
 
 	// 清理落盘的插件证书/TLS 临时目录
 	_ = os.RemoveAll(filepath.Join(s.dataDir, "certs", rec.Id))
 
-	// 移除 TUN 排除条目（并触发共享 IP 接管）
-	s.clearServerTUNExclude(ctx, rec.Id, prevIPs)
+	// B3：在持有 per-server 锁内同步清空 TUN 排除条目，彻底杜绝并发解析复活条目。
+	if s.mihomoManaged != nil {
+		if _, err := s.mihomoManaged.OwnerSync(ctx, SystemActorTunnel, ownerKeyForServer(rec.Id), nil); err != nil {
+			s.logger.Warn("clear mihomo TUN exclude for deleted frp server failed", "server_id", rec.Id, "error", err)
+		}
+	}
+	unlock()
 
-	// 级联清理不再被任何资源引用的关联密钥（Q3 #3）
+	// 锁外触发共享 IP 交接（M5）与未引用密钥清理（Q3 #3）
+	if len(prevIPs) > 0 {
+		s.handoffSharedIPs(ctx, rec.Id, prevIPs)
+	}
 	s.cleanupUnreferencedSecrets(ctx, actor, ip, secretIDs)
 
 	s.recordAudit(ctx, audit.Event{
@@ -1203,8 +1459,27 @@ func (s *Service) StartServer(ctx context.Context, actor, ip, id string) (*Serve
 	if !rec.GetBool("enabled") {
 		return nil, fmt.Errorf("%w: server %q is disabled", ErrConflict, rec.GetString("name"))
 	}
-	if reason := serverUnsupportedReason(rec.GetString("auth_method"), decodeTransportSpec(rec)); reason != "" {
+	tr := decodeTransportSpec(rec)
+	if reason := serverUnsupportedReason(rec.GetString("auth_method"), tr); reason != "" {
 		return nil, fmt.Errorf("%w: %s", ErrUnsupportedAtRuntime, reason)
+	}
+	if isServerTLSMissingCA(tr, rec.GetString("tls_trusted_ca"), rec.GetBool("tls_insecure_skip_verify")) {
+		_ = s.updateServerRuntimeCols(rec.Id, map[string]any{
+			"status":     string(frpengine.ServerStateError),
+			"last_error": frpengine.ErrTLSCAUnverified.Error(),
+		})
+		s.recordAudit(ctx, audit.Event{
+			Actor:  actor,
+			Action: "tunnel.server.start",
+			Target: rec.Id,
+			Result: audit.ResultError,
+			Detail: map[string]any{
+				"name":  rec.GetString("name"),
+				"error": frpengine.ErrTLSCAUnverified.Error(),
+			},
+			IP: ip,
+		})
+		return nil, frpengine.ErrTLSCAUnverified
 	}
 
 	startErr := s.engine.Start(rec.Id)
@@ -1797,17 +2072,18 @@ func (s *Service) ExportServerToml(ctx context.Context, actor, ip, serverID stri
 	}
 
 	srvSpec := frpengine.ServerSpec{
-		OriginalAddr:  strings.TrimSpace(rec.GetString("server_addr")),
-		ServerPort:    rec.GetInt("server_port"),
-		User:          strings.TrimSpace(rec.GetString("user")),
-		Auth:          authSpec,
-		Transport:     decodeTransportSpec(rec),
-		Log:           decodeLogSpec(rec),
-		Metadatas:     decodeStringMap(rec, "metadatas"),
-		TLSClientCert: rec.GetString("tls_client_cert"),
-		TLSClientKey:  tlsKeyPEM,
-		TLSTrustedCA:  rec.GetString("tls_trusted_ca"),
-		ForExport:     true,
+		OriginalAddr:          strings.TrimSpace(rec.GetString("server_addr")),
+		ServerPort:            rec.GetInt("server_port"),
+		User:                  strings.TrimSpace(rec.GetString("user")),
+		Auth:                  authSpec,
+		Transport:             decodeTransportSpec(rec),
+		Log:                   decodeLogSpec(rec),
+		Metadatas:             decodeStringMap(rec, "metadatas"),
+		TLSClientCert:         rec.GetString("tls_client_cert"),
+		TLSClientKey:          tlsKeyPEM,
+		TLSTrustedCA:          rec.GetString("tls_trusted_ca"),
+		TLSInsecureSkipVerify: rec.GetBool("tls_insecure_skip_verify"),
+		ForExport:             true,
 	}
 
 	proxyRecs, err := s.listProxyRecords(serverID)
@@ -2143,9 +2419,14 @@ func checkNoPlaintextSecretsInJSON(fieldName string, v any) error {
 }
 
 func checkNoPrivateKeyInPublicPEM(fieldName, pemText string) error {
-	upper := strings.ToUpper(pemText)
-	if strings.Contains(upper, "-----BEGIN") && strings.Contains(upper, "PRIVATE KEY") {
+	if strings.TrimSpace(pemText) == "" {
+		return nil
+	}
+	if frpengine.ContainsPrivateKeyPEM(pemText) {
 		return fmt.Errorf("%w: %s must contain only public certificate PEM, not a private key", ErrPlaintextSecret, fieldName)
+	}
+	if err := frpengine.ValidatePublicCertificatePEM(pemText); err != nil {
+		return fmt.Errorf("%w: %s: %v", ErrInvalidInput, fieldName, err)
 	}
 	return nil
 }
@@ -2243,6 +2524,10 @@ func (s *Service) validateServerInput(ctx context.Context, in ServerInput, enabl
 }
 
 func (s *Service) validateProxyInput(ctx context.Context, in ProxyInput, enabled bool) (ProxyInput, error) {
+	return s.validateProxyInputCore(ctx, in, enabled, false)
+}
+
+func (s *Service) validateProxyInputCore(ctx context.Context, in ProxyInput, enabled, fromImport bool) (ProxyInput, error) {
 	out := in
 	out.Name = strings.TrimSpace(in.Name)
 	out.ProxyType = strings.ToLower(strings.TrimSpace(in.ProxyType))
@@ -2266,14 +2551,41 @@ func (s *Service) validateProxyInput(ctx context.Context, in ProxyInput, enabled
 		return out, fmt.Errorf("%w: remote_port must be 0-65535", ErrInvalidInput)
 	}
 
-	// Q1 #4：local_ip 仅接受 IP 字面量或 localhost（禁用域名以防 frpc 调系统 DNS 解析到 fake-ip）
-	if out.LocalIP != "" {
+	// Q1 #4：API 校验时始终拒绝域名 local_ip；导入遇域名时已设为 enabled=false（由导入层标记禁用并提示）
+	if out.LocalIP != "" && (!fromImport || enabled) {
 		if err := frpengine.ValidateLocalTargetHost(out.LocalIP); err != nil {
 			return out, fmt.Errorf("%w: local_ip: %v", ErrInvalidInput, err)
 		}
 	}
 
-	// Q3：严禁 JSON 字段携带明文凭据（不回显哨兵值）
+	// M1：在凭据/字段校验前统一按去下划线/连字符并转小写规整键名，防止大小写变体绕过 localAddr/crtPath 等校验。
+	var err error
+	if len(out.Transport) > 0 {
+		out.Transport, err = frpengine.CanonicalizeTransportMap(out.Transport)
+		if err != nil {
+			return out, fmt.Errorf("%w: transport: %v", ErrInvalidInput, err)
+		}
+	}
+	if len(out.Plugin) > 0 {
+		out.Plugin, err = frpengine.CanonicalizePluginMap(out.Plugin)
+		if err != nil {
+			return out, fmt.Errorf("%w: plugin: %v", ErrInvalidInput, err)
+		}
+	}
+	if len(out.HealthCheck) > 0 {
+		out.HealthCheck, err = frpengine.CanonicalizeHealthCheckMap(out.HealthCheck)
+		if err != nil {
+			return out, fmt.Errorf("%w: health_check: %v", ErrInvalidInput, err)
+		}
+	}
+	if len(out.Options) > 0 {
+		out.Options, err = frpengine.CanonicalizeOptionsMap(out.Options)
+		if err != nil {
+			return out, fmt.Errorf("%w: options: %v", ErrInvalidInput, err)
+		}
+	}
+
+	// Q3：严禁 JSON 字段携带明文凭据（不回显哨兵值，API 与导入共享同一校验，review-1 B4）
 	if err := checkNoPlaintextSecretsInJSON("transport", out.Transport); err != nil {
 		return out, err
 	}
@@ -2287,29 +2599,30 @@ func (s *Service) validateProxyInput(ctx context.Context, in ProxyInput, enabled
 		return out, err
 	}
 
-	// 校验插件字段：localAddr 仅接受 IP/localhost；static_file localPath 必须绝对路径
+	// 校验插件字段：localAddr 仅接受 IP/localhost；static_file localPath 必须绝对路径；crtPath 只接受 CERTIFICATE PEM（B5/M1）
 	if len(out.Plugin) > 0 {
 		if rawType, ok := out.Plugin["type"].(string); ok && strings.TrimSpace(rawType) != "" {
 			pt := strings.ToLower(strings.TrimSpace(rawType))
+			out.Plugin["type"] = pt
 			if !frpengine.AllStoredPlugins[pt] {
 				return out, fmt.Errorf("%w: unsupported plugin type %q", ErrInvalidInput, pt)
 			}
-			if pt == "static_file" {
+			if pt == "static_file" && (!fromImport || enabled) {
 				lp, _ := out.Plugin["localPath"].(string)
-				if lp == "" {
-					lp, _ = out.Plugin["local_path"].(string)
-				}
 				lp = strings.TrimSpace(lp)
 				if lp == "" || !filepath.IsAbs(lp) {
 					return out, fmt.Errorf("%w: static_file plugin requires an absolute localPath", ErrInvalidInput)
 				}
 			}
 		}
-		for _, k := range []string{"localAddr", "local_addr"} {
-			if rawAddr, ok := out.Plugin[k].(string); ok && strings.TrimSpace(rawAddr) != "" {
-				if err := frpengine.ValidateLocalAddr(rawAddr); err != nil {
-					return out, fmt.Errorf("%w: plugin.%s: %v", ErrInvalidInput, k, err)
-				}
+		if rawAddr, ok := out.Plugin["localAddr"].(string); ok && strings.TrimSpace(rawAddr) != "" && (!fromImport || enabled) {
+			if err := frpengine.ValidateLocalAddr(rawAddr); err != nil {
+				return out, fmt.Errorf("%w: plugin.localAddr: %v", ErrInvalidInput, err)
+			}
+		}
+		if rawCrt, ok := out.Plugin["crtPath"].(string); ok && strings.Contains(strings.ToUpper(rawCrt), "-----BEGIN") {
+			if err := checkNoPrivateKeyInPublicPEM("plugin.crtPath", rawCrt); err != nil {
+				return out, err
 			}
 		}
 	}
@@ -2321,7 +2634,6 @@ func (s *Service) validateProxyInput(ctx context.Context, in ProxyInput, enabled
 	}
 
 	// 校验全部 4 个代理凭据引用（Q3）
-	var err error
 	if out.SecretKey, err = s.validateFRPSecretRef(ctx, "secret_key", out.SecretKey); err != nil {
 		return out, err
 	}
@@ -2383,6 +2695,10 @@ func (s *Service) validateProxyInput(ctx context.Context, in ProxyInput, enabled
 }
 
 func (s *Service) validateVisitorInput(ctx context.Context, serverID, selfID string, in VisitorInput, enabled bool) (VisitorInput, error) {
+	return s.validateVisitorInputCore(ctx, serverID, selfID, in, enabled, false)
+}
+
+func (s *Service) validateVisitorInputCore(ctx context.Context, serverID, selfID string, in VisitorInput, enabled, fromImport bool) (VisitorInput, error) {
 	out := in
 	out.Name = strings.TrimSpace(in.Name)
 	out.VisitorType = strings.ToLower(strings.TrimSpace(in.VisitorType))
@@ -2404,9 +2720,16 @@ func (s *Service) validateVisitorInput(ctx context.Context, serverID, selfID str
 	if out.BindPort < -1 || out.BindPort > 65535 {
 		return out, fmt.Errorf("%w: bind_port must be -1..65535", ErrInvalidInput)
 	}
-	if out.BindAddr != "" {
+	if out.BindAddr != "" && (!fromImport || enabled) {
 		if err := frpengine.ValidateLocalTargetHost(out.BindAddr); err != nil {
 			return out, fmt.Errorf("%w: bind_addr: %v", ErrInvalidInput, err)
+		}
+	}
+	var err error
+	if len(out.Transport) > 0 {
+		out.Transport, err = frpengine.CanonicalizeTransportMap(out.Transport)
+		if err != nil {
+			return out, fmt.Errorf("%w: transport: %v", ErrInvalidInput, err)
 		}
 	}
 	if err := checkNoPlaintextSecretsInJSON("transport", out.Transport); err != nil {
@@ -2418,12 +2741,11 @@ func (s *Service) validateVisitorInput(ctx context.Context, serverID, selfID str
 		}
 	}
 
-	var err error
 	if out.SecretKey, err = s.validateFRPSecretRef(ctx, "secret_key", out.SecretKey); err != nil {
 		return out, err
 	}
 
-	if out.FallbackTo != "" {
+	if out.FallbackTo != "" && serverID != "" {
 		if out.FallbackTo == selfID && selfID != "" {
 			return out, fmt.Errorf("%w: visitor cannot fallback to itself", ErrInvalidInput)
 		}
@@ -2568,6 +2890,7 @@ func applyServerFields(rec *core.Record, in ServerInput, enabled, autoStart bool
 	rec.Set("tls_client_key", in.TLSClientKey)
 	rec.Set("tls_client_cert", in.TLSClientCert)
 	rec.Set("tls_trusted_ca", in.TLSTrustedCA)
+	rec.Set("tls_insecure_skip_verify", in.TLSInsecureSkipVerify)
 	rec.Set("description", in.Description)
 	rec.Set("enabled", enabled)
 	rec.Set("auto_start", autoStart)
@@ -2778,41 +3101,47 @@ func (s *Service) recordToServerDTO(r *core.Record) ServerDTO {
 		boundIP = liveIP
 	}
 
+	rawCert := r.GetString("tls_client_cert")
+	rawCA := r.GetString("tls_trusted_ca")
+	insecureSkip := r.GetBool("tls_insecure_skip_verify")
+
 	return ServerDTO{
-		ID:                r.Id,
-		Name:              r.GetString("name"),
-		ServerAddr:        r.GetString("server_addr"),
-		ServerPort:        r.GetInt("server_port"),
-		User:              r.GetString("user"),
-		AuthMethod:        am,
-		AuthSecret:        r.GetString("auth_secret"),
-		AuthConfig:        decodeJSONMap(r, "auth_config"),
-		Transport:         tr,
-		LogConfig:         decodeLogSpec(r),
-		Metadatas:         decodeStringMap(r, "metadatas"),
-		TLSClientKey:      r.GetString("tls_client_key"),
-		TLSClientCert:     r.GetString("tls_client_cert"),
-		TLSTrustedCA:      r.GetString("tls_trusted_ca"),
-		Description:       r.GetString("description"),
-		Enabled:           r.GetBool("enabled"),
-		AutoStart:         r.GetBool("auto_start"),
-		OwnedBy:           r.GetString("owned_by"),
-		Status:            status,
-		LastError:         r.GetString("last_error"),
-		ResolvedIPs:       decodeStringSlice(r, "resolved_ips"),
-		ResolvedAt:        r.GetString("resolved_at"),
-		BoundLocalIP:      boundIP,
-		ProxyCount:        len(proxies),
-		OnlineProxyCount:  onlineCount,
-		VisitorCount:      len(visitors),
-		UnsupportedReason: serverUnsupportedReason(am, tr),
-		Created:           r.GetString("created"),
-		Updated:           r.GetString("updated"),
+		ID:                    r.Id,
+		Name:                  r.GetString("name"),
+		ServerAddr:            r.GetString("server_addr"),
+		ServerPort:            r.GetInt("server_port"),
+		User:                  r.GetString("user"),
+		AuthMethod:            am,
+		AuthSecret:            r.GetString("auth_secret"),
+		AuthConfig:            decodeJSONMap(r, "auth_config"),
+		Transport:             tr,
+		LogConfig:             decodeLogSpec(r),
+		Metadatas:             decodeStringMap(r, "metadatas"),
+		TLSClientKey:          r.GetString("tls_client_key"),
+		TLSClientCert:         frpengine.RedactPublicPEM(rawCert),
+		TLSTrustedCA:          frpengine.RedactPublicPEM(rawCA),
+		TLSInsecureSkipVerify: insecureSkip,
+		TLSUnverified:         isServerTLSUnverified(tr, rawCA, insecureSkip),
+		Description:           r.GetString("description"),
+		Enabled:               r.GetBool("enabled"),
+		AutoStart:             r.GetBool("auto_start"),
+		OwnedBy:               r.GetString("owned_by"),
+		Status:                status,
+		LastError:             r.GetString("last_error"),
+		ResolvedIPs:           decodeStringSlice(r, "resolved_ips"),
+		ResolvedAt:            r.GetString("resolved_at"),
+		BoundLocalIP:          boundIP,
+		ProxyCount:            len(proxies),
+		OnlineProxyCount:      onlineCount,
+		VisitorCount:          len(visitors),
+		UnsupportedReason:     serverUnsupportedReason(am, tr),
+		Created:               r.GetString("created"),
+		Updated:               r.GetString("updated"),
 	}
 }
 
 func (s *Service) recordToProxyDTO(r *core.Record) ProxyDTO {
-	plug := decodeJSONMap(r, "plugin")
+	plug := frpengine.RedactPrivateKeyPEMInMap(decodeJSONMap(r, "plugin"))
 	boot := r.GetString("boot_status")
 	if boot == "" {
 		boot = "offline"

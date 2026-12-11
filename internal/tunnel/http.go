@@ -9,10 +9,13 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
+	"github.com/Derrors/ohmynet/migrations"
 
+	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
@@ -60,9 +63,10 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.DELETE("/api/tunnel/visitors/{id}", s.handleDeleteVisitor).Bind(adminOnly)
 	se.Router.POST("/api/tunnel/visitors/batch", s.handleBatchVisitors).Bind(adminOnly)
 
-	// podux 导入（.toml 或 .zip，<= 1 MiB）
-	se.Router.POST("/api/tunnel/import/preview", s.handleImportPreview).Bind(adminOnly)
-	se.Router.POST("/api/tunnel/import/confirm", s.handleImportConfirm).Bind(adminOnly)
+	// podux 导入（.toml 或 .zip，<= 1 MiB；M3：在读取请求体前即生效 BodyLimit）
+	importBodyLimit := apis.BodyLimit(MaxImportUploadBytes + (64 << 10))
+	se.Router.POST("/api/tunnel/import/preview", s.handleImportPreview).Bind(adminOnly, importBodyLimit)
+	se.Router.POST("/api/tunnel/import/confirm", s.handleImportConfirm).Bind(adminOnly, importBodyLimit)
 }
 
 func (s *Service) handleCapabilities(e *core.RequestEvent) error {
@@ -153,7 +157,15 @@ func (s *Service) handleExportServer(e *core.RequestEvent) error {
 		strings.TrimSpace(e.Request.URL.Query().Get("include_secrets")) == "1"
 
 	if includeSecrets {
-		if e.Auth == nil || e.Auth.GetString("role") != auth.RoleAdmin {
+		if e.Auth == nil || e.Auth.Collection().Name != migrations.CollectionUsers || e.Auth.GetString("role") != auth.RoleAdmin {
+			s.recordAudit(e.Request.Context(), audit.Event{
+				Actor:  actorID(e),
+				Action: "tunnel.server.export_with_secrets",
+				Target: e.Request.PathValue("id"),
+				Result: audit.ResultError,
+				Detail: map[string]any{"status": http.StatusForbidden, "reason": "admin role required"},
+				IP:     e.RealIP(),
+			})
 			return e.ForbiddenError("exporting with secrets requires admin role", nil)
 		}
 	}
@@ -190,8 +202,8 @@ func (s *Service) handleIssueLogTicket(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleStreamLogs(e *core.RequestEvent) error {
-	// 支持一次性 ticket（供浏览器 EventSource）或已认证会话（Authorization 头）
-	authorized := e.Auth != nil
+	// 支持一次性 ticket（供浏览器 EventSource）或已认证 ohmynet users 会话（与 RequireUser 约定一致，S8）
+	authorized := e.Auth != nil && e.Auth.Collection().Name == migrations.CollectionUsers
 	if !authorized {
 		ticket := e.Request.URL.Query().Get("ticket")
 		if _, ok := s.ConsumeLogTicket(ticket); ok {
@@ -380,9 +392,13 @@ type jsonImportPayload struct {
 }
 
 func readImportRequest(e *core.RequestEvent) ([]byte, string, ImportConfirmOptions, error) {
+	const maxRequestBodyBytes = MaxImportUploadBytes + (64 << 10)
 	ct := strings.ToLower(e.Request.Header.Get("Content-Type"))
 	if strings.HasPrefix(ct, "multipart/form-data") {
-		if err := e.Request.ParseMultipartForm(MaxImportUploadBytes + (64 << 10)); err != nil {
+		if err := e.Request.ParseMultipartForm(maxRequestBodyBytes); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "too large") {
+				return nil, "", ImportConfirmOptions{}, ErrPayloadTooLarge
+			}
 			return nil, "", ImportConfirmOptions{}, fmt.Errorf("%w: failed to parse multipart form (max 1 MiB)", ErrInvalidInput)
 		}
 		file, header, err := e.Request.FormFile("file")
@@ -395,7 +411,7 @@ func readImportRequest(e *core.RequestEvent) ([]byte, string, ImportConfirmOptio
 			return nil, "", ImportConfirmOptions{}, fmt.Errorf("%w: read uploaded file failed", ErrInvalidInput)
 		}
 		if len(data) > MaxImportUploadBytes {
-			return nil, "", ImportConfirmOptions{}, fmt.Errorf("%w: file exceeds 1 MiB limit", ErrInvalidInput)
+			return nil, "", ImportConfirmOptions{}, ErrPayloadTooLarge
 		}
 		opts := ImportConfirmOptions{
 			ConflictMode:       ImportConflictMode(strings.TrimSpace(e.Request.FormValue("conflict_mode"))),
@@ -409,10 +425,17 @@ func readImportRequest(e *core.RequestEvent) ([]byte, string, ImportConfirmOptio
 		return data, filename, opts, nil
 	}
 
-	// JSON 载荷（适用于直接粘贴 frpc.toml 文本）
-	body, err := io.ReadAll(io.LimitReader(e.Request.Body, MaxImportUploadBytes+4096))
+	// JSON 载荷（适用于直接粘贴 frpc.toml 文本；M3：使用与 BodyLimit 一致的上限，超限明确报体积超限而非 invalid JSON）
+	body, err := io.ReadAll(io.LimitReader(e.Request.Body, maxRequestBodyBytes+1))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) || strings.Contains(strings.ToLower(err.Error()), "too large") {
+			return nil, "", ImportConfirmOptions{}, ErrPayloadTooLarge
+		}
 		return nil, "", ImportConfirmOptions{}, fmt.Errorf("%w: read request body failed", ErrInvalidInput)
+	}
+	if len(body) > maxRequestBodyBytes {
+		return nil, "", ImportConfirmOptions{}, ErrPayloadTooLarge
 	}
 	var payload jsonImportPayload
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -420,7 +443,7 @@ func readImportRequest(e *core.RequestEvent) ([]byte, string, ImportConfirmOptio
 	}
 	raw := []byte(payload.TomlContent)
 	if len(raw) > MaxImportUploadBytes {
-		return nil, "", ImportConfirmOptions{}, fmt.Errorf("%w: import content exceeds 1 MiB limit", ErrInvalidInput)
+		return nil, "", ImportConfirmOptions{}, ErrPayloadTooLarge
 	}
 	opts := ImportConfirmOptions{
 		ConflictMode:       payload.ConflictMode,
@@ -456,6 +479,11 @@ func (s *Service) writeTunnelError(e *core.RequestEvent, err error) error {
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return e.NotFoundError(err.Error(), nil)
+	case errors.Is(err, ErrPayloadTooLarge):
+		return e.JSON(http.StatusRequestEntityTooLarge, map[string]any{
+			"code":    http.StatusRequestEntityTooLarge,
+			"message": err.Error(),
+		})
 	case errors.Is(err, ErrOwnedByReadOnly):
 		return e.JSON(http.StatusConflict, map[string]any{
 			"code":    http.StatusConflict,
@@ -474,6 +502,7 @@ func (s *Service) writeTunnelError(e *core.RequestEvent, err error) error {
 		errors.Is(err, frpengine.ErrInvalidConfig),
 		errors.Is(err, frpengine.ErrFakeIPRejected),
 		errors.Is(err, frpengine.ErrProxyURLForbidden),
+		errors.Is(err, frpengine.ErrTLSCAUnverified),
 		errors.Is(err, frpengine.ErrUnsupportedProtocol),
 		errors.Is(err, frpengine.ErrUnsupportedAuthMethod),
 		errors.Is(err, frpengine.ErrUnsupportedProxyType),

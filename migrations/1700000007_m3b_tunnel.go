@@ -148,6 +148,9 @@ func createFRPServersCollection(app core.App) error {
 			Name: "tls_trusted_ca",
 			Max:  65536,
 		},
+		&core.BoolField{
+			Name: "tls_insecure_skip_verify",
+		},
 		&core.TextField{
 			Name: "description",
 			Max:  500,

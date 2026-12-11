@@ -15,6 +15,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
@@ -1688,9 +1689,22 @@ func TestM3bTunnelHTTPRoutesRBACAndSentinelNoLeak(t *testing.T) {
 	if rec := doReq(viewerTok, http.MethodGet, "/api/tunnel/servers/"+createdSrv.ID+"/export?include_secrets=true", ""); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for viewer include_secrets export, got %d %s", rec.Code, rec.Body.String())
 	}
+	// S9：viewer 导出凭据被 403 拒绝时必须记入审计日志
+	deniedAudit, err := svcs.Audit.Query(ctx, audit.QueryFilter{Action: "tunnel.server.export_with_secrets", Page: 1, PerPage: 10})
+	if err != nil || len(deniedAudit.Items) == 0 || deniedAudit.Items[0].Result != audit.ResultError {
+		t.Fatalf("S9: expected denied export audit log with result=error, got %+v err=%v", deniedAudit, err)
+	}
 	expAdmin := doReq(adminTok, http.MethodGet, "/api/tunnel/servers/"+createdSrv.ID+"/export?include_secrets=true", "")
 	if expAdmin.Code != http.StatusOK || !strings.Contains(expAdmin.Body.String(), authSentinel) {
 		t.Fatalf("admin include_secrets export failed: %d %s", expAdmin.Code, expAdmin.Body.String())
+	}
+
+	// M3：导入预览/确认超过 1 MiB 限制必须在读取前由 BodyLimit 拦截并返回 413（绝不报 invalid JSON）
+	oversizeJSON := `{"filename":"huge.toml","toml_content":"` + strings.Repeat("a", (1<<20)+(80<<10)) + `"}`
+	if rec := doReq(adminTok, http.MethodPost, "/api/tunnel/import/preview", oversizeJSON); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("M3: expected 413 for oversized JSON import preview, got %d %s", rec.Code, rec.Body.String())
+	} else if strings.Contains(strings.ToLower(rec.Body.String()), "invalid json") {
+		t.Fatalf("M3: oversized import must not report invalid JSON: %s", rec.Body.String())
 	}
 
 	// SSE 日志流无票据返回 401

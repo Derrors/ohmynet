@@ -251,7 +251,11 @@ func rewriteExportPluginCerts(items []ProxyItem, includeSecrets bool) ([]Exporte
 		}
 		if isPEM(*crt) {
 			rel := "certs/" + item.ID + ".crt"
-			files = append(files, ExportedCertFile{RelPath: rel, Content: *crt, IsKey: false})
+			crtContent := *crt
+			if !includeSecrets {
+				crtContent = RedactPublicPEM(crtContent)
+			}
+			files = append(files, ExportedCertFile{RelPath: rel, Content: crtContent, IsKey: false})
 			*crt = rel
 		}
 		if isPEM(*key) {

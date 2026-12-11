@@ -893,13 +893,37 @@ func TestOwnerSyncManagedUnmanagedAutoApplyAndConflict(t *testing.T) {
 		t.Fatalf("unexpected status summary: %+v", sum)
 	}
 
-	// 2. 开启 auto_apply_owned=true 后，OwnerSync 应经由 Reconciler 自动应用并写配置文件
+	// 2a. M6：存在未确认的手动条目 198.51.100.1/32 时，即使开启 auto_apply_owned=true 也不得自动应用
 	aaTrue := true
 	if _, err := env.mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", env.instanceID, mihomo.InstanceInput{
 		AutoApplyOwned: &aaTrue,
 	}); err != nil {
 		t.Fatal(err)
 	}
+	syncPending, err := env.managedSvc.OwnerSync(ctx, "system:tunnel", "frp_server:srv1", []managed.OwnerEntrySpec{
+		{Kind: managed.KindRouteExclude, Value: "198.51.100.20/32", Note: "vps1-still-pending"},
+	})
+	if err != nil {
+		t.Fatalf("OwnerSync with pending manual entry failed: %v", err)
+	}
+	if syncPending.Instances[0].AutoApplied || !syncPending.Instances[0].AutoApplySkipped || syncPending.Instances[0].AutoApplySkipReason != "pending_unconfirmed_changes" {
+		t.Fatalf("M6: expected auto-apply skipped when unconfirmed manual entry exists, got %+v", syncPending.Instances[0])
+	}
+	stillOrigBytes, _ := os.ReadFile(env.configPath)
+	if string(stillOrigBytes) != string(origBytes) {
+		t.Fatalf("M6: auto_apply_owned must NOT write unconfirmed manual entries into config.yaml")
+	}
+
+	// 用户显式预览并确认应用后，配置恢复与 DB 同步
+	manualPlan, err := env.managedSvc.PreviewApply(ctx, env.instanceID)
+	if err != nil {
+		t.Fatalf("PreviewApply manual entries: %v", err)
+	}
+	if _, err := env.managedSvc.ApplyPlan(ctx, "admin1", "192.0.2.1", env.instanceID, manualPlan.PlanID); err != nil {
+		t.Fatalf("ApplyPlan manual entries: %v", err)
+	}
+
+	// 2b. 无待确认手动改动时，auto_apply_owned=true 应经由 Reconciler 仅自动应用本 owner 变更
 	syncRes2, err := env.managedSvc.OwnerSync(ctx, "system:tunnel", "frp_server:srv1", []managed.OwnerEntrySpec{
 		{Kind: managed.KindRouteExclude, Value: "198.51.100.21/32", Note: "vps1-updated"},
 	})
@@ -917,6 +941,12 @@ func TestOwnerSyncManagedUnmanagedAutoApplyAndConflict(t *testing.T) {
 		t.Fatalf("old IP 198.51.100.20/32 should have been removed")
 	}
 
+	// ListOwnersByPrefix（B3/S4）：返回去重后的 frp_server:* 所有者列表
+	owners, err := env.managedSvc.ListOwnersByPrefix(ctx, "frp_server:")
+	if err != nil || len(owners) != 1 || owners[0] != "frp_server:srv1" {
+		t.Fatalf("expected ListOwnersByPrefix=[frp_server:srv1], got %v err=%v", owners, err)
+	}
+
 	// 3. 删除 owner 条目（传空列表）：自动应用并移除；手动条目 198.51.100.1/32 必须保留
 	syncRes3, err := env.managedSvc.OwnerSync(ctx, "system:tunnel", "frp_server:srv1", nil)
 	if err != nil {
@@ -931,5 +961,28 @@ func TestOwnerSyncManagedUnmanagedAutoApplyAndConflict(t *testing.T) {
 	}
 	if !strings.Contains(string(afterDelBytes), "198.51.100.1/32") {
 		t.Fatalf("manual entry 198.51.100.1/32 must be preserved")
+	}
+
+	// 4. M6 补充：用户再次新增未确认手动条目后，OwnerSync 必须再次跳过自动应用
+	if _, err := env.managedSvc.CreateEntry(ctx, "admin1", "192.0.2.1", env.instanceID, managed.EntryInput{
+		Kind:  managed.KindRouteExclude,
+		Value: "198.51.100.99/32",
+		Note:  "unconfirmed manual entry 2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	beforeSecondSync, _ := os.ReadFile(env.configPath)
+	syncRes4, err := env.managedSvc.OwnerSync(ctx, "system:tunnel", "frp_server:srv2", []managed.OwnerEntrySpec{
+		{Kind: managed.KindRouteExclude, Value: "198.51.100.22/32", Note: "vps2"},
+	})
+	if err != nil {
+		t.Fatalf("OwnerSync with second unconfirmed manual entry: %v", err)
+	}
+	if syncRes4.Instances[0].AutoApplied || !syncRes4.Instances[0].AutoApplySkipped {
+		t.Fatalf("M6: expected second unconfirmed manual entry to block auto-apply, got %+v", syncRes4.Instances[0])
+	}
+	afterSecondSync, _ := os.ReadFile(env.configPath)
+	if string(afterSecondSync) != string(beforeSecondSync) {
+		t.Fatalf("M6: config.yaml must remain unchanged when unconfirmed manual entry exists")
 	}
 }
