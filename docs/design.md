@@ -265,7 +265,7 @@ access: public              # public | basic_auth | lan_only
 ```
 
 - 首次启用时**导入现有 `config.yaml` 和节点文件作为基线**，让迁移无感。
-- 实时控制台（切换节点、测速、查看连接与日志）由 ohmynet 后端转发 controller API，浏览器不直接访问 mihomo。
+- 实时控制台（切换节点、测速、刷新 provider、查看和关闭连接、日志）由 ohmynet 后端调用 controller API，浏览器不直接访问 mihomo。这些属于「运行时操作」：不改写配置文件，不经过 Plan 预览，但只允许白名单中的接口，只对管理员开放，写操作记入审计并限速。按设备订阅只下发客户端侧的模板、编译出的代理配置和自有服务直连规则，不下发 NAS 本机的设置；ohmynet 持有的节点内联下发，上游订阅链接默认不离开 ohmynet。
 - 首版只支持 mihomo；保留编译中间表示，便于以后支持 sing-box。
 
 **M4a 的边界**：proxy 模块接管 `proxies`、`proxy-providers`、`proxy-groups`、`rules`、`rule-providers` 五个顶层键，其余顶层键的字节原样保留，由用户维护；托管块中的 `rule_direct` 作为编译输入排在规则最前。节点来源分两类：ohmynet 抓取的订阅（绑定物理网卡抓取，编译为 `ohmynet-providers/` 下的 `file` provider），以及由 mihomo 自己抓取的透传 `http` provider（导入现有配置时默认如此，保证迁移前后行为不变）。导入现有配置后必须通过往返等价比较，才能开启接管。写入仍然只经由 mihomo_config 模块：先写 provider 文件，再写 config.yaml，重载后校验节点数和规则数，失败时只恢复本次写过的文件。
@@ -371,7 +371,8 @@ type Adapter interface {
 - 管理界面默认只监听局域网；ingress 使用独立端口；管理界面不在可暴露的服务列表中。
 - 外部系统（mihomo、DNS 服务商、agent、在线 GeoIP）的凭据只在后端使用，不下发给浏览器。
 - 所有写操作需要预览确认，并写入审计日志。例外是按实例显式开启的两类自动应用：托管块的所有者变更（`auto_apply_owned`），以及订阅节点更新（`auto_apply_subscriptions`，只在变更仅涉及订阅 provider 文件、配置文件未被外部修改、节点数变化在限度内时生效）。自动应用同样写审计和快照。
-- 设备订阅 token 可轮换，停用后立即失效。
+- mihomo 控制台的运行时操作（切换节点、测速、刷新 provider、关闭连接）不改写配置，不经过预览，但同样只走白名单接口并写入审计。
+- 设备订阅 token 只保存哈希，明文只在创建或轮换时显示一次；可轮换，停用后立即失效；token 不进入任何日志。订阅接口只在管理监听上提供。
 - 开源分发：README 中加入免责声明，代理模块只做配置管理。
 
 ## 8. 部署
@@ -442,3 +443,4 @@ ohmynet/
 3. ~~VPS agent 与 ohmynet 之间的认证~~：已决定（2026-12-11）采用 TLS + SPKI 公钥固定 + 一次性配对码换 token，见 §5.7。
 4. 上游 neko-master 后续的改进如何跟进：记录移植基准版本（commit），定期比对上游变更，择需移植。
 5. 项目名称与 Docker 镜像名称。
+6. 设备在外网时如何拉取订阅：需要独立的监听、限流与访问控制设计，不能直接通过 Exposure 暴露管理监听。
