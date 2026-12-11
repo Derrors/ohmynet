@@ -1,0 +1,230 @@
+package proxy_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/x509"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/proxy"
+)
+
+func TestValidateSubscriptionTargetIPSSRFTable(t *testing.T) {
+	// §9 #3：覆盖每类被拒的 SSRF 地址，以及 allow_private 放行范围。
+	strictDenied := []string{
+		"127.0.0.1",
+		"127.255.255.254",
+		"::1",
+		"10.0.0.1",
+		"172.16.0.1",
+		"172.31.255.254",
+		"192.168.1.10",
+		"fc00::1",
+		"fd12:3456::1",
+		"169.254.1.1",
+		"169.254.169.254", // AWS/GCP/Azure metadata
+		"100.100.100.200", // Alibaba Cloud metadata
+		"fd00:ec2::254",   // AWS IPv6 metadata
+		"fe80::1",
+		"100.64.0.1",      // CGNAT
+		"198.18.0.1",      // fake-ip
+		"198.19.255.254",  // fake-ip
+		"224.0.0.1",       // multicast
+		"ff02::1",         // IPv6 multicast
+		"0.0.0.0",         // unspecified
+		"::",              // unspecified
+		"240.0.0.1",       // reserved
+		"255.255.255.255", // broadcast
+		"::ffff:127.0.0.1",
+		"::ffff:192.0.2.1",
+		"64:ff9b::192.0.2.1",
+		"2002:c000:0201::1",
+		"2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+	}
+	for _, raw := range strictDenied {
+		ip := netip.MustParseAddr(raw)
+		if err := proxy.ValidateSubscriptionTargetIP(ip, false); !errors.Is(err, proxy.ErrForbiddenSSRF) {
+			t.Errorf("strict SSRF expected ErrForbiddenSSRF for %s, got %v", raw, err)
+		}
+	}
+
+	strictAllowed := []string{
+		"192.0.2.10",
+		"198.51.100.20",
+		"203.0.113.30",
+		"2001:db8::10",
+	}
+	for _, raw := range strictAllowed {
+		ip := netip.MustParseAddr(raw)
+		if err := proxy.ValidateSubscriptionTargetIP(ip, false); err != nil {
+			t.Errorf("strict SSRF expected %s allowed, got %v", raw, err)
+		}
+	}
+
+	// allow_private=true 放行回环与私网，但仍拦截云元数据、组播、未指定、fake-ip。
+	for _, raw := range []string{"127.0.0.1", "::1", "10.0.0.5", "172.31.89.10", "192.168.1.20"} {
+		if err := proxy.ValidateSubscriptionTargetIP(netip.MustParseAddr(raw), true); err != nil {
+			t.Errorf("allow_private expected %s allowed, got %v", raw, err)
+		}
+	}
+	for _, raw := range []string{"169.254.169.254", "100.100.100.200", "fd00:ec2::254", "198.18.0.1", "0.0.0.0", "224.0.0.1"} {
+		if err := proxy.ValidateSubscriptionTargetIP(netip.MustParseAddr(raw), true); !errors.Is(err, proxy.ErrForbiddenSSRF) {
+			t.Errorf("allow_private expected %s still rejected, got %v", raw, err)
+		}
+	}
+}
+
+func TestSubscriptionFetcherSSRFRedirectsTimeoutLimitAndUserInfo(t *testing.T) {
+	ctx := context.Background()
+	netMgr := netx.NewManager(netx.Config{})
+
+	// 1. 严格模式下禁止直接访问回环或解析到私网的域名（绝不触达服务端）。
+	var unexpectedHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			if r.Header.Get("User-Agent") != proxy.DefaultUserAgent {
+				http.Error(w, "bad ua", http.StatusBadRequest)
+				return
+			}
+			if r.Header.Get("X-Custom") != "hello" {
+				http.Error(w, "missing custom header", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Subscription-Userinfo", "upload=100; download=200; total=10000; expire=1893456000")
+			_, _ = w.Write([]byte("proxies:\n  - {name: HK-1, type: ss, server: 192.0.2.1, port: 443, cipher: aes-256-gcm, password: p}\n"))
+		case "/redirect-meta":
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusFound)
+		case "/redirect-private-domain":
+			http.Redirect(w, r, "http://internal.example.com/sub", http.StatusFound)
+		case "/redirect-loop":
+			http.Redirect(w, r, "/redirect-loop", http.StatusFound)
+		case "/oversize":
+			_, _ = w.Write(bytes.Repeat([]byte("x"), 2048))
+		case "/slow":
+			time.Sleep(250 * time.Millisecond)
+			_, _ = w.Write([]byte("ok"))
+		default:
+			unexpectedHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	// 解析器：internal.example.com 解析到私网 10.0.0.9，public.example.com 解析到 127.0.0.1（模拟）。
+	privResolver := func(_ context.Context, host string, _ int) ([]netip.Addr, error) {
+		if strings.EqualFold(host, "internal.example.com") {
+			return []netip.Addr{netip.MustParseAddr("10.0.0.9")}, nil
+		}
+		if strings.EqualFold(host, "fakeip.example.com") {
+			return []netip.Addr{netip.MustParseAddr("198.18.0.55")}, nil
+		}
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+
+	fetcher := proxy.NewSubscriptionFetcher(netMgr, privResolver)
+
+	// 1a. allow_private=false 拦截回环与 DNS 解析到私网/fake-ip（服务端不应收到请求）。
+	for _, u := range []string{
+		srv.URL + "/blocked",
+		"http://internal.example.com/sub",
+		"http://fakeip.example.com/sub",
+		"http://localhost/sub",
+		"http://169.254.169.254/latest/meta-data",
+	} {
+		_, err := fetcher.Fetch(ctx, proxy.FetchRequest{URL: u, AllowPrivate: false})
+		if !errors.Is(err, proxy.ErrForbiddenSSRF) {
+			t.Errorf("expected ErrForbiddenSSRF for %s, got %v", u, err)
+		}
+	}
+	if unexpectedHits.Load() != 0 {
+		t.Fatalf("expected 0 hits on server for SSRF-blocked URLs, got %d", unexpectedHits.Load())
+	}
+
+	// 1b. 错误消息脱敏：包含私密 query token 的 URL 绝不能出现在错误文本中。
+	secretToken := "TOP_SECRET_SUB_TOKEN_999"
+	_, err := fetcher.Fetch(ctx, proxy.FetchRequest{
+		URL:          srv.URL + "/blocked?token=" + secretToken,
+		AllowPrivate: false,
+	})
+	if err == nil || strings.Contains(err.Error(), secretToken) {
+		t.Fatalf("expected error without secret token, got: %v", err)
+	}
+
+	// 2. allow_private=true 正常抓取 + User-Agent + 自定义 Header + subscription-userinfo 解析。
+	res, err := fetcher.Fetch(ctx, proxy.FetchRequest{
+		URL:          srv.URL + "/ok",
+		Headers:      map[string]string{"X-Custom": "hello"},
+		AllowPrivate: true,
+	})
+	if err != nil {
+		t.Fatalf("Fetch(/ok): %v", err)
+	}
+	if res.UserInfo == nil || res.UserInfo.Upload != 100 || res.UserInfo.Download != 200 || res.UserInfo.Total != 10000 || res.UserInfo.Expire != 1893456000 {
+		t.Fatalf("unexpected UserInfo: %+v", res.UserInfo)
+	}
+
+	// 3. 重定向到云元数据（169.254.169.254）即便 allow_private=true 也必须被 SSRF 拦截。
+	_, err = fetcher.Fetch(ctx, proxy.FetchRequest{
+		URL:          srv.URL + "/redirect-meta",
+		AllowPrivate: true,
+	})
+	if !errors.Is(err, proxy.ErrForbiddenSSRF) {
+		t.Fatalf("expected ErrForbiddenSSRF on redirect to metadata, got %v", err)
+	}
+
+	// 4. 超过 5 次重定向被拒绝。
+	_, err = fetcher.Fetch(ctx, proxy.FetchRequest{
+		URL:          srv.URL + "/redirect-loop",
+		AllowPrivate: true,
+	})
+	if !errors.Is(err, proxy.ErrTooManyRedirects) {
+		t.Fatalf("expected ErrTooManyRedirects, got %v", err)
+	}
+
+	// 5. 响应体超过上限中止报错。
+	_, err = fetcher.Fetch(ctx, proxy.FetchRequest{
+		URL:          srv.URL + "/oversize",
+		AllowPrivate: true,
+		MaxBytes:     1024,
+	})
+	if !errors.Is(err, proxy.ErrResponseTooLarge) {
+		t.Fatalf("expected ErrResponseTooLarge, got %v", err)
+	}
+
+	// 6. 超时返回错误。
+	_, err = fetcher.Fetch(ctx, proxy.FetchRequest{
+		URL:          srv.URL + "/slow",
+		AllowPrivate: true,
+		Timeout:      60 * time.Millisecond,
+	})
+	if err == nil {
+		t.Fatalf("expected timeout error")
+	}
+
+	// 7. HTTPS -> HTTP 降级重定向被拒绝（§3 #1）。
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL+"/ok", http.StatusFound)
+	}))
+	defer tlsSrv.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(tlsSrv.Certificate())
+	tlsFetcher := proxy.NewSubscriptionFetcher(netMgr, nil)
+	tlsFetcher.SetRootCAs(pool)
+
+	_, err = tlsFetcher.Fetch(ctx, proxy.FetchRequest{
+		URL:          tlsSrv.URL + "/downgrade",
+		AllowPrivate: true,
+	})
+	if !errors.Is(err, proxy.ErrHTTPSDowngrade) {
+		t.Fatalf("expected ErrHTTPSDowngrade on https->http redirect, got %v", err)
+	}
+}

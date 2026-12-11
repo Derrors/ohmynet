@@ -112,6 +112,7 @@ func TestOutboundNetworkASTGuard(t *testing.T) {
 		filepath.Join(repoRoot, "internal", "ingress"),
 		filepath.Join(repoRoot, "internal", "tunnel"),
 		filepath.Join(repoRoot, "internal", "agent"),
+		filepath.Join(repoRoot, "internal", "proxy"),
 	}
 
 	fset := token.NewFileSet()
@@ -1303,5 +1304,20 @@ func TestMihomoWriteClientIsolationGuard(t *testing.T) {
 			continue
 		}
 		checkFile(filepath.Join(mihomoDir, entry.Name()))
+	}
+
+	// 3. internal/proxy 全目录（M4a D2 / A4：proxy 不得导入 mihomo 写客户端或引用 ConfigClient）
+	proxyDir := filepath.Join(repoRoot, "internal", "proxy")
+	if err := filepath.WalkDir(proxyDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		checkFile(path)
+		return nil
+	}); err != nil {
+		t.Fatalf("walk proxy dir: %v", err)
 	}
 }

@@ -228,12 +228,18 @@ type HTTPClientOptions struct {
 	SourceV4              netip.Addr
 	SourceV6              netip.Addr
 	DisableRedirect       bool
-	DisableClientTimeout  bool           // 为 WebSocket 长连接与大文件流式下载保留握手超时但关闭整体请求超时
-	RootCAs               *x509.CertPool // 可选自定义信任根（如 ACME custom CA / Pebble）
-	InsecureSkipVerify    bool           // 仅在显式配置 upstream_tls_skip_verify 或搭配 VerifyPeerCertificate 做 SPKI 公钥固定时使用
-	TLSMinVersion         uint16         // 可选最低 TLS 版本（默认 TLS 1.2；agent 通道强制 TLS 1.3）
-	TLSServerName         string         // 可选 TLS SNI 覆盖
+	CheckRedirect         func(req *http.Request, via []*http.Request) error // 可选自定义重定向策略（DisableRedirect 为 true 时忽略）
+	DisableClientTimeout  bool                                               // 为 WebSocket 长连接与大文件流式下载保留握手超时但关闭整体请求超时
+	RootCAs               *x509.CertPool                                     // 可选自定义信任根（如 ACME custom CA / Pebble）
+	InsecureSkipVerify    bool                                               // 仅在显式配置 upstream_tls_skip_verify 或搭配 VerifyPeerCertificate 做 SPKI 公钥固定时使用
+	TLSMinVersion         uint16                                             // 可选最低 TLS 版本（默认 TLS 1.2；agent 通道强制 TLS 1.3）
+	TLSServerName         string                                             // 可选 TLS SNI 覆盖
 	VerifyPeerCertificate func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error
+	// ResolveHost 可选主机解析覆盖（主要用于单元测试注入解析结果，不访问真实网络）。
+	ResolveHost func(ctx context.Context, host string, family int) ([]netip.Addr, error)
+	// CheckTargetIP 可选目标 IP 校验回调：在拨号前对解析得到的每个目标 IP 执行校验（防 SSRF 与 DNS 重绑定）。
+	// 任一 IP 被拒绝即立即中止拨号。
+	CheckTargetIP func(ip netip.Addr) error
 }
 
 // NewHTTPClient 构建使用自建解析器 + 绑定物理出口源地址 Dialer 的 HTTP 客户端。
@@ -279,6 +285,8 @@ func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
 		client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		}
+	} else if opts.CheckRedirect != nil {
+		client.CheckRedirect = opts.CheckRedirect
 	}
 	return client
 }
@@ -402,7 +410,12 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 
 	var ips []netip.Addr
 	trimmedHost := strings.TrimSpace(strings.TrimSuffix(host, "."))
-	if _, parseErr := netip.ParseAddr(trimmedHost); parseErr != nil && !strings.Contains(trimmedHost, ".") {
+	if opts.ResolveHost != nil {
+		ips, err = opts.ResolveHost(ctx, trimmedHost, opts.Family)
+		if err != nil {
+			return nil, fmt.Errorf("resolve %q: %w", host, err)
+		}
+	} else if _, parseErr := netip.ParseAddr(trimmedHost); parseErr != nil && !strings.Contains(trimmedHost, ".") {
 		// M7：单标签本地主机名（如 localhost 或 Docker Compose 桥接网络内的容器名，无公网 TLD）：
 		// 仅此类无点号主机名允许走系统/容器内嵌 DNS，记录 OHMYNET_NET_TRACE 追踪事件，且下方仍强制拦截 fake-ip 段。
 		lookupFn := m.localHostLookup
@@ -447,6 +460,25 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 		ips, err = resolver.LookupIP(ctx, host, opts.Family)
 		if err != nil {
 			return nil, fmt.Errorf("resolve %q: %w", host, err)
+		}
+	}
+
+	// 拨号前先对解析得到的全部 IP 执行 fake-ip 与调用方自定义校验（如 SSRF 拦截），
+	// 防止目标域名同时返回合法 IP 与内网 IP 或在重绑定窗口绕过检查。
+	for _, rawIP := range ips {
+		ip := rawIP.Unmap()
+		if IsFakeIP(ip) {
+			return nil, fmt.Errorf("%w: target %s resolved to %s", ErrDNSFakeIPHijack, host, ip)
+		}
+		if opts.CheckTargetIP != nil {
+			if checkErr := opts.CheckTargetIP(rawIP); checkErr != nil {
+				return nil, checkErr
+			}
+			if ip != rawIP {
+				if checkErr := opts.CheckTargetIP(ip); checkErr != nil {
+					return nil, checkErr
+				}
+			}
 		}
 	}
 
