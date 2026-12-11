@@ -5,21 +5,69 @@ import (
 	"math"
 	"net/netip"
 	"sort"
+	"strings"
 )
 
 // EgressInfo 描述选定的物理出口网卡及其 IPv4/IPv6 源地址与网关信息。
 type EgressInfo struct {
-	Interface   string       `json:"interface"`
-	LinkIndex   int          `json:"link_index"`
-	IPv4        netip.Addr   `json:"ipv4,omitempty"`
-	IPv4Prefix  int          `json:"ipv4_prefix,omitempty"`
-	GatewayV4   netip.Addr   `json:"gateway_v4,omitempty"`
-	IPv6        netip.Addr   `json:"ipv6,omitempty"`
-	IPv6Prefix  int          `json:"ipv6_prefix,omitempty"`
-	GatewayV6   netip.Addr   `json:"gateway_v6,omitempty"`
-	IPv6Addrs   []IPAddrInfo `json:"ipv6_addrs,omitempty"`
-	AllIPv4     []IPAddrInfo `json:"all_ipv4,omitempty"`
-	HardwareMAC string       `json:"hardware_mac,omitempty"`
+	Interface     string       `json:"interface"`
+	LinkIndex     int          `json:"link_index"`
+	IPv4          netip.Addr   `json:"ipv4,omitempty"`
+	IPv4Prefix    int          `json:"ipv4_prefix,omitempty"`
+	GatewayV4     netip.Addr   `json:"gateway_v4,omitempty"`
+	IPv6          netip.Addr   `json:"ipv6,omitempty"`
+	IPv6Prefix    int          `json:"ipv6_prefix,omitempty"`
+	IPv6LinkLocal netip.Addr   `json:"ipv6_link_local,omitempty"`
+	GatewayV6     netip.Addr   `json:"gateway_v6,omitempty"`
+	IPv6Addrs     []IPAddrInfo `json:"ipv6_addrs,omitempty"`
+	AllIPv4       []IPAddrInfo `json:"all_ipv4,omitempty"`
+	HardwareMAC   string       `json:"hardware_mac,omitempty"`
+}
+
+// IsVirtualLink 判断网络接口是否为 TUN、回环、Docker、veth、bridge 或隧道等虚拟网卡（M5 §3.1 #1）。
+func IsVirtualLink(lk LinkInfo) bool {
+	if lk.IsTUN || lk.IsLoopback {
+		return true
+	}
+	typ := strings.ToLower(strings.TrimSpace(lk.Type))
+	switch typ {
+	case "tun", "tuntap", "veth", "bridge", "dummy", "wireguard", "vxlan",
+		"gre", "gretap", "ip6gre", "sit", "ip6tnl", "ipip", "xfrm", "ifb", "nlmon", "vrf":
+		return true
+	}
+	name := strings.ToLower(strings.TrimSpace(lk.Name))
+	if name == "" || name == "lo" {
+		return true
+	}
+	for _, pfx := range []string{
+		"docker", "br-", "veth", "virbr", "cni", "flannel", "calico",
+		"utun", "tun", "wg", "tailscale", "podman", "kube-", "dummy",
+	} {
+		if strings.HasPrefix(name, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// ListPhysicalLinks 返回所有非虚拟的可用物理网卡列表（按名称排序，供 M5 设备发现使用）。
+func ListPhysicalLinks(sys SysNet) ([]LinkInfo, error) {
+	if sys == nil {
+		return nil, fmt.Errorf("%w: sysnet is nil", ErrNoPhysicalEgress)
+	}
+	links, err := sys.Links()
+	if err != nil {
+		return nil, fmt.Errorf("list physical links: %w", err)
+	}
+	out := make([]LinkInfo, 0, len(links))
+	for _, lk := range links {
+		if IsVirtualLink(lk) || !lk.IsUp {
+			continue
+		}
+		out = append(out, lk)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
 }
 
 // SelectPhysicalEgress 从 main 路由表（254）中查找默认路由并排除 TUN 设备，
@@ -178,8 +226,119 @@ func SelectPhysicalEgress(sys SysNet) (*EgressInfo, error) {
 		info.IPv6 = stableV6.IP
 		info.IPv6Prefix = stableV6.PrefixLen
 	}
+	info.IPv6LinkLocal = pickIPv6LinkLocal(v6All)
 
 	return info, nil
+}
+
+// SelectPhysicalEgressForInterface 返回指定物理网卡（ifaceName 为空时回退默认物理出口）的源地址与网关信息。
+func SelectPhysicalEgressForInterface(sys SysNet, ifaceName string) (*EgressInfo, error) {
+	ifaceName = strings.TrimSpace(ifaceName)
+	if ifaceName == "" {
+		return SelectPhysicalEgress(sys)
+	}
+	if sys == nil {
+		return nil, fmt.Errorf("%w: sysnet is nil", ErrNoPhysicalEgress)
+	}
+	links, err := sys.Links()
+	if err != nil {
+		return nil, fmt.Errorf("list links: %w", err)
+	}
+	var target *LinkInfo
+	for i := range links {
+		if links[i].Name == ifaceName {
+			target = &links[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, fmt.Errorf("%w: interface %q not found", ErrNoPhysicalEgress, ifaceName)
+	}
+	if IsVirtualLink(*target) {
+		return nil, fmt.Errorf("%w: interface %q is a virtual/TUN interface", ErrNoPhysicalEgress, ifaceName)
+	}
+
+	info := &EgressInfo{
+		Interface:   target.Name,
+		LinkIndex:   target.Index,
+		HardwareMAC: target.HardwareAddr,
+	}
+
+	if v4Routes, rErr := sys.Routes(RouteTableMain, FamilyV4); rErr == nil {
+		for _, r := range v4Routes {
+			if r.IsDefault && (r.LinkName == target.Name || r.LinkIndex == target.Index) && r.Gw.IsValid() {
+				info.GatewayV4 = r.Gw.Unmap()
+				break
+			}
+		}
+	}
+	if v6Routes, rErr := sys.Routes(RouteTableMain, FamilyV6); rErr == nil {
+		for _, r := range v6Routes {
+			if r.IsDefault && (r.LinkName == target.Name || r.LinkIndex == target.Index) && r.Gw.IsValid() {
+				info.GatewayV6 = r.Gw.Unmap()
+				break
+			}
+		}
+	}
+
+	addrs, err := sys.Addrs(target.Name)
+	if err != nil {
+		return nil, fmt.Errorf("read addresses on %q: %w", target.Name, err)
+	}
+	v4Candidates := make([]IPAddrInfo, 0, 2)
+	v6All := make([]IPAddrInfo, 0, 4)
+	for _, a := range addrs {
+		if a.LinkName != "" && a.LinkName != target.Name {
+			continue
+		}
+		if !a.IP.IsValid() {
+			continue
+		}
+		ip := a.IP.Unmap()
+		a.IP = ip
+		if ip.Is4() {
+			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || IsFakeIP(ip) {
+				continue
+			}
+			v4Candidates = append(v4Candidates, a)
+		} else if ip.Is6() {
+			v6All = append(v6All, a)
+		}
+	}
+	info.AllIPv4 = v4Candidates
+	info.IPv6Addrs = v6All
+	if len(v4Candidates) > 0 {
+		sort.Slice(v4Candidates, func(i, j int) bool {
+			return v4Candidates[i].IP.Compare(v4Candidates[j].IP) < 0
+		})
+		info.IPv4 = v4Candidates[0].IP
+		info.IPv4Prefix = v4Candidates[0].PrefixLen
+	}
+	if stableV6, ok := SelectStableGlobalIPv6(v6All, nil); ok {
+		info.IPv6 = stableV6.IP
+		info.IPv6Prefix = stableV6.PrefixLen
+	}
+	info.IPv6LinkLocal = pickIPv6LinkLocal(v6All)
+	return info, nil
+}
+
+func pickIPv6LinkLocal(addrs []IPAddrInfo) netip.Addr {
+	cands := make([]netip.Addr, 0, 2)
+	for _, a := range addrs {
+		ip := a.IP.Unmap()
+		if !ip.IsValid() || !ip.Is6() || !ip.IsLinkLocalUnicast() {
+			continue
+		}
+		if a.Flags&FlagIPv6Tentative != 0 {
+			continue
+		}
+		cands = append(cands, ip)
+	}
+	if len(cands) == 0 {
+		return netip.Addr{}
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].Compare(cands[j]) < 0 })
+	return cands[0]
 }
 
 // SelectStableGlobalIPv6 从地址列表中按确定性规则挑选首选稳定全局 IPv6 地址：

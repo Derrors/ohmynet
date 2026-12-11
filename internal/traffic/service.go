@@ -1073,6 +1073,51 @@ func (s *Service) GetDeviceStats(ctx context.Context, instanceID string, tr quer
 	return base, nil
 }
 
+// RecentSourceIPs 返回最近 window 时间窗口内所有已启用 mihomo 实例上观测到的去重源 IP 列表（M5 D10 / §3.1 #4）。
+// 仅暴露源 IP 字符串，不包含任何连接明细、域名或流量计数；供 device 模块经最小接口只读消费。
+func (s *Service) RecentSourceIPs(ctx context.Context, window time.Duration) ([]string, error) {
+	if window <= 0 {
+		window = 10 * time.Minute
+	}
+	if window > 24*time.Hour {
+		window = 24 * time.Hour
+	}
+	if s.mihomo == nil {
+		return []string{}, nil
+	}
+	instances, err := s.mihomo.ListInstances(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list mihomo instances for recent source IPs: %w", err)
+	}
+	now := s.clock().UTC()
+	tr := query.TimeRange{
+		Start: now.Add(-window).Format(time.RFC3339),
+		End:   now.Format(time.RFC3339),
+	}
+	seen := make(map[string]struct{})
+	for _, inst := range instances {
+		if !inst.Enabled {
+			continue
+		}
+		devs, err := s.GetDeviceStats(ctx, inst.ID, tr, 500)
+		if err != nil {
+			continue
+		}
+		for _, d := range devs {
+			ip := strings.TrimSpace(d.SourceIP)
+			if ip != "" {
+				seen[ip] = struct{}{}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for ip := range seen {
+		out = append(out, ip)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // GetDeviceDomains 查询指定设备的域名排行并合并实时增量。
 func (s *Service) GetDeviceDomains(ctx context.Context, instanceID, sourceIP string, tr query.TimeRange, limit int) ([]realtime.DomainStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
