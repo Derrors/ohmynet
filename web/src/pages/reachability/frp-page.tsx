@@ -11,7 +11,6 @@ import {
   FileUp,
   Globe,
   Loader2,
-  Lock,
   Network,
   Pencil,
   Play,
@@ -27,6 +26,7 @@ import { toast } from "sonner";
 import { api, APIError } from "@/lib/api";
 import { agentApi } from "@/lib/agent-api";
 import { useAuth } from "@/lib/auth";
+import { OwnedByBadge } from "@/components/reachability/owned-by-badge";
 import {
   tunnelApi,
   type FRPProxyDTO,
@@ -527,10 +527,7 @@ export function FRPPage() {
                           </Badge>
                         )}
                         {srv.owned_by && (
-                          <Badge variant="secondary" className="gap-1 text-[10px]">
-                            <Lock className="w-2.5 h-2.5" />
-                            {srv.owned_by}
-                          </Badge>
+                          <OwnedByBadge ownedBy={srv.owned_by} />
                         )}
                       </div>
                       <CardDescription className="font-mono text-xs">
@@ -831,6 +828,7 @@ export function FRPPage() {
                                   <input
                                     type="checkbox"
                                     aria-label={p.name}
+                                    disabled={Boolean(p.owned_by)}
                                     checked={selectedProxyIds.includes(p.id)}
                                     onChange={() => toggleProxySelection(p.id)}
                                   />
@@ -839,13 +837,13 @@ export function FRPPage() {
                               <TableCell className="font-mono font-medium">
                                 <div>{p.name}</div>
                                 {p.owned_by && (
-                                  <Badge
-                                    variant="secondary"
-                                    className="text-[10px] gap-1 mt-0.5"
-                                  >
-                                    <Lock className="w-2.5 h-2.5" />
-                                    {p.owned_by}
-                                  </Badge>
+                                  <OwnedByBadge
+                                    ownedBy={p.owned_by}
+                                    targetLabel={
+                                      p.custom_domains?.[0] || p.name
+                                    }
+                                    className="mt-0.5"
+                                  />
                                 )}
                               </TableCell>
                               <TableCell>
@@ -891,6 +889,7 @@ export function FRPPage() {
                                     type="button"
                                     variant="ghost"
                                     size="sm"
+                                    disabled={Boolean(p.owned_by)}
                                     onClick={() => {
                                       setEditingProxy(p);
                                       setProxyDialogOpen(true);
@@ -1040,6 +1039,7 @@ export function FRPPage() {
                                   type="button"
                                   variant="ghost"
                                   size="sm"
+                                  disabled={Boolean(v.owned_by)}
                                   onClick={() => {
                                     setEditingVisitor(v);
                                     setVisitorDialogOpen(true);

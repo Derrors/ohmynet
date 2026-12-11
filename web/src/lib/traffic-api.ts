@@ -175,6 +175,7 @@ export const trafficApi = {
       sortBy?: string;
       sortOrder?: string;
       search?: string;
+      own_service?: boolean;
       start?: string;
       end?: string;
     },

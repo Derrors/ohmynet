@@ -266,6 +266,7 @@ export interface DNSProviderDTO {
   type: string;
   credential: string;
   credential_name?: string;
+  zones?: string[];
   enabled: boolean;
   created: string;
   updated: string;
@@ -277,6 +278,7 @@ export interface IPSourceDTO {
   kind: "interface" | "upnp_wan" | "http_echo" | "neighbor" | "static";
   family: 4 | 6;
   params: Record<string, unknown>;
+  owned_by?: string;
   created: string;
   updated: string;
 }
@@ -612,6 +614,7 @@ export const api = {
     name: string;
     type: string;
     credential: string;
+    zones?: string[];
     enabled?: boolean;
   }): Promise<DNSProviderDTO> {
     return request<DNSProviderDTO>(
@@ -627,6 +630,7 @@ export const api = {
       name: string;
       type: string;
       credential: string;
+      zones?: string[];
       enabled?: boolean;
     },
   ): Promise<DNSProviderDTO> {

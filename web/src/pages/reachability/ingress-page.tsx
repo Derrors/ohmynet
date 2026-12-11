@@ -6,7 +6,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   Loader2,
-  Lock,
   Pencil,
   Plus,
   Radio,
@@ -74,6 +73,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { validateIngressRouteForm } from "./ingress-validation";
+import { OwnedByBadge } from "@/components/reachability/owned-by-badge";
 
 function parseListenList(raw: string): string[] {
   return raw
@@ -558,13 +558,10 @@ export function IngressPage() {
                               {route.hostname}
                             </span>
                             {isReadOnly && (
-                              <Badge
-                                variant="outline"
-                                className="gap-1 text-[10px]"
-                              >
-                                <Lock className="w-2.5 h-2.5" />
-                                {route.owned_by}
-                              </Badge>
+                              <OwnedByBadge
+                                ownedBy={route.owned_by}
+                                targetLabel={route.hostname}
+                              />
                             )}
                             {route.allow_admin_ui && (
                               <Badge

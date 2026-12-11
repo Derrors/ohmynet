@@ -104,6 +104,7 @@ export interface DomainStats {
   lastSeen: string;
   rules: string[];
   chains: string[];
+  own_service?: boolean;
 }
 
 export interface IPStats {

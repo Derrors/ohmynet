@@ -30,6 +30,12 @@ const DiagnosticsPage = lazy(() =>
 const ReachabilityLayout = lazy(
   () => import("@/pages/reachability/reachability-layout"),
 );
+const ExposuresPage = lazy(
+  () => import("@/pages/reachability/exposures-page"),
+);
+const ServicesPage = lazy(
+  () => import("@/pages/reachability/services-page"),
+);
 const DDNSPage = lazy(() =>
   import("@/pages/reachability/ddns-page").then((m) => ({
     default: m.DDNSPage,
@@ -249,7 +255,26 @@ export function AppRoutes() {
             </LazyPage>
           }
         >
-          <Route index element={<Navigate to="/reachability/ddns" replace />} />
+          <Route
+            index
+            element={<Navigate to="/reachability/exposures" replace />}
+          />
+          <Route
+            path="exposures"
+            element={
+              <LazyPage>
+                <ExposuresPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="services"
+            element={
+              <LazyPage>
+                <ServicesPage />
+              </LazyPage>
+            }
+          />
           <Route
             path="ddns"
             element={
