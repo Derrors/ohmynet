@@ -121,6 +121,7 @@ const ROUTE_CHUNK_PREFIXES = [
   "traffic-devices-page-",
   "devices-page-",
   "mihomo-settings-page-",
+  "agents-settings-page-",
   "acme-settings-page-",
   "traffic-settings-page-",
   "diagnostics-page-",

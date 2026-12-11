@@ -1,0 +1,271 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
+import i18n from "@/i18n";
+import { api, APIError } from "@/lib/api";
+import { agentApi, type AgentDTO } from "@/lib/agent-api";
+import * as authModule from "@/lib/auth";
+import { AgentsSettingsPage } from "./agents-settings-page";
+
+function mockRole(role: "admin" | "viewer") {
+  vi.spyOn(authModule, "useAuth").mockReturnValue({
+    initialized: true,
+    user: {
+      id: role === "admin" ? "u-admin" : "u-viewer",
+      email: `${role}@example.com`,
+      name: role,
+      role,
+    },
+    loading: false,
+    login: vi.fn(),
+    setup: vi.fn(),
+    logout: vi.fn(),
+    refresh: vi.fn(),
+  });
+}
+
+function renderAgentsPage() {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={["/settings/agents"]}>
+        <AgentsSettingsPage />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+const SAMPLE_AGENTS: AgentDTO[] = [
+  {
+    id: "ag-online",
+    name: "vps-edge-1",
+    url: "https://vps1.example.com:9443",
+    spki_sha256: "sha256:11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
+    token_secret_id: "sec-ag-1",
+    has_pending_token: false,
+    enabled: true,
+    status: "online",
+    last_seen: "2026-12-11T09:00:00Z",
+    version: "v0.1.0",
+    frp_version: "0.71.1",
+    public_ips: { ipv4: ["203.0.113.10"], has_ipv4: true, has_ipv6: false },
+    allow_private_probe_targets: true,
+    frps_ca_cert_configured: true,
+    frps_ca_changed_at: "2026-12-11T08:50:00Z",
+    last_frps_status: {
+      running: true,
+      config_version: "2",
+      generation: 2,
+      bind_addr: "0.0.0.0",
+      bind_port: 7000,
+      client_counts: 1,
+      cur_conns: 2,
+      today_traffic_in: 4096,
+      today_traffic_out: 2048,
+      proxies: [
+        {
+          name: "web-tcp",
+          type: "tcp",
+          status: "online",
+          remote_port: 18080,
+          cur_conns: 1,
+          today_traffic_in: 2048,
+          today_traffic_out: 1024,
+        },
+      ],
+    },
+    desired_frps_config: {
+      config: {
+        bind_port: 7000,
+        vhost_http_port: 80,
+        vhost_https_port: 443,
+        transport_tls_force: true,
+        log_level: "info",
+      },
+      auth_token_secret_id: "sec-frp-1",
+      applied_config: {
+        bind_port: 7000,
+        transport_tls_force: true,
+        log_level: "info",
+      },
+      applied_auth_token_secret_id: "sec-frp-1",
+      applied_version: "2",
+      last_applied_at: "2026-12-11T08:00:00Z",
+    },
+    created: "2026-12-11T00:00:00Z",
+    updated: "2026-12-11T09:00:00Z",
+  },
+  {
+    id: "ag-fp",
+    name: "vps-fp-mismatch",
+    url: "https://vps2.example.com:9443",
+    spki_sha256: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    has_pending_token: false,
+    enabled: true,
+    status: "fingerprint_mismatch",
+    last_error: "SPKI fingerprint mismatch",
+    public_ips: { has_ipv4: false, has_ipv6: false },
+    allow_private_probe_targets: false,
+    frps_ca_cert_configured: true,
+    created: "2026-12-11T00:00:00Z",
+    updated: "2026-12-11T09:00:00Z",
+  },
+  {
+    id: "ag-auth",
+    name: "vps-auth-fail",
+    url: "https://vps3.example.com:9443",
+    spki_sha256: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    has_pending_token: false,
+    enabled: true,
+    status: "auth_failed",
+    last_error: "agent authentication failed",
+    public_ips: { has_ipv4: false, has_ipv6: false },
+    allow_private_probe_targets: false,
+    frps_ca_cert_configured: true,
+    created: "2026-12-11T00:00:00Z",
+    updated: "2026-12-11T09:00:00Z",
+  },
+];
+
+describe("AgentsSettingsPage", () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage("zh");
+  });
+
+  afterEach(async () => {
+    cleanup();
+    vi.restoreAllMocks();
+    await i18n.changeLanguage("zh");
+  });
+
+  it("renders distinct status badges, CA rotation notice, private probe warning, live frps stats, and preview/apply flow", async () => {
+    mockRole("admin");
+    vi.spyOn(agentApi, "list").mockResolvedValue({ items: SAMPLE_AGENTS });
+    vi.spyOn(api, "listSecrets").mockResolvedValue({
+      items: [
+        {
+          id: "sec-frp-1",
+          name: "frps-edge-token",
+          kind: "frp",
+          description: "",
+          key_version: 1,
+          created: "2026-12-11T00:00:00Z",
+          updated: "2026-12-11T00:00:00Z",
+        },
+      ],
+    });
+    vi.spyOn(agentApi, "listSnapshots").mockResolvedValue({
+      items: [
+        {
+          id: "snap-1",
+          module: "agent_frps",
+          target: "agent_frps:ag-online",
+          encrypted: true,
+          created_by: "system:agent",
+          note: "applied v1 (apply)",
+          created: "2026-12-11T07:00:00Z",
+        },
+      ],
+    });
+    const saveSpy = vi
+      .spyOn(agentApi, "saveFRPSConfig")
+      .mockResolvedValue(SAMPLE_AGENTS[0].desired_frps_config!);
+    const previewSpy = vi.spyOn(agentApi, "previewFRPS").mockResolvedValue({
+      plan_id: "plan-123",
+      agent_id: "ag-online",
+      agent_name: "vps-edge-1",
+      target: "agent_frps:ag-online",
+      mode: "apply",
+      current_version: "2",
+      current_configured: true,
+      noop: false,
+      diffs: [
+        { field: "bind_port", action: "update", before: "7000", after: "7001" },
+        { field: "auth.token", action: "unchanged", before: "<set>", after: "<unchanged>" },
+      ],
+    });
+    const applySpy = vi.spyOn(agentApi, "applyFRPS").mockResolvedValue({
+      plan_id: "plan-123",
+      success: true,
+    });
+
+    renderAgentsPage();
+
+    // Distinct status badges (online, fingerprint_mismatch, auth_failed)
+    expect(await screen.findByText("在线")).toBeTruthy();
+    expect(screen.getByText("指纹不符")).toBeTruthy();
+    expect(screen.getByText("认证失败")).toBeTruthy();
+
+    // Q1 #4 CA rotation notice & private probe test-mode warning
+    expect(
+      screen.getByText(/agent 的 frps 证书已更换/),
+    ).toBeTruthy();
+    expect(screen.getByText("测试模式：允许私网探测")).toBeTruthy();
+
+    // Q2 #4 metrics scope note & online proxy row
+    expect(screen.getByText(/今日累计（自 agent 进程启动以来/)).toBeTruthy();
+    expect(screen.getByText("web-tcp")).toBeTruthy();
+
+    // Snapshot list rendered
+    expect(await screen.findByText("applied v1 (apply)")).toBeTruthy();
+
+    // Trigger Save & Preview Apply flow
+    fireEvent.click(screen.getByRole("button", { name: "保存并预览应用" }));
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      expect(previewSpy).toHaveBeenCalledWith("ag-online");
+    });
+
+    // Diff dialog shows bind_port change and confirm button calls applyFRPS
+    expect(await screen.findByText("bind_port")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "确认应用" }));
+    await waitFor(() => {
+      expect(applySpy).toHaveBeenCalledWith("ag-online", "plan-123");
+    });
+  });
+
+  it("displays 409 referencing frp_servers list on unpair conflict and enforces viewer read-only mode", async () => {
+    mockRole("admin");
+    vi.spyOn(agentApi, "list").mockResolvedValue({ items: [SAMPLE_AGENTS[0]] });
+    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(agentApi, "listSnapshots").mockResolvedValue({ items: [] });
+    vi.spyOn(agentApi, "remove").mockRejectedValue(
+      new APIError("agent is still referenced by frp servers", 409, undefined, {
+        references: ["frp_server:edge-primary"],
+      }),
+    );
+
+    renderAgentsPage();
+    expect(await screen.findByText("vps-edge-1")).toBeTruthy();
+
+    fireEvent.click(screen.getByTitle("解除配对"));
+    const confirmBtns = await screen.findAllByRole("button", {
+      name: "解除配对",
+    });
+    fireEvent.click(confirmBtns[confirmBtns.length - 1]);
+
+    expect(await screen.findByText("frp_server:edge-primary")).toBeTruthy();
+
+    // Switch to viewer role -> write controls must be hidden
+    cleanup();
+    vi.restoreAllMocks();
+    mockRole("viewer");
+    vi.spyOn(agentApi, "list").mockResolvedValue({ items: [SAMPLE_AGENTS[0]] });
+    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(agentApi, "listSnapshots").mockResolvedValue({ items: [] });
+
+    renderAgentsPage();
+    expect(await screen.findByText("vps-edge-1")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "配对新 Agent" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "保存并预览应用" })).toBeNull();
+  });
+});

@@ -56,6 +56,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { InboundReachabilitySection } from "./inbound-reachability-section";
 
 type DiagTab = "profile" | "history" | "settings";
 
@@ -267,7 +268,7 @@ export function DiagnosticsPage() {
               </CardContent>
             </Card>
           ) : (
-            <ProfileView profile={profile} locale={locale} />
+            <ProfileView profile={profile} locale={locale} isAdmin={isAdmin} />
           )}
         </>
       )}
@@ -605,7 +606,11 @@ export function DiagnosticsPage() {
             </DialogDescription>
           </DialogHeader>
           {selectedReport?.profile && (
-            <ProfileView profile={selectedReport.profile} locale={locale} />
+            <ProfileView
+              profile={selectedReport.profile}
+              locale={locale}
+              isAdmin={false}
+            />
           )}
         </DialogContent>
       </Dialog>
@@ -616,9 +621,11 @@ export function DiagnosticsPage() {
 function ProfileView({
   profile,
   locale,
+  isAdmin,
 }: {
   profile: NetdiagProfile;
   locale: string;
+  isAdmin: boolean;
 }) {
   const { t } = useTranslation();
   const dnsStatus = getSystemDNSStatus(profile.dns);
@@ -786,6 +793,13 @@ function ProfileView({
           </div>
         </CardContent>
       </Card>
+
+      {/* Inbound Reachability (M3c) */}
+      <InboundReachabilitySection
+        inbound={profile.inbound}
+        isAdmin={isAdmin}
+        locale={locale}
+      />
 
       {/* Recommendations */}
       <Card>

@@ -54,6 +54,9 @@ const SecretsPage = lazy(() =>
 const MihomoSettingsPage = lazy(
   () => import("@/pages/settings/mihomo-settings-page"),
 );
+const AgentsSettingsPage = lazy(
+  () => import("@/pages/settings/agents-settings-page"),
+);
 const ACMESettingsPage = lazy(
   () => import("@/pages/settings/acme-settings-page"),
 );
@@ -326,6 +329,14 @@ export function AppRoutes() {
             element={
               <LazyPage>
                 <MihomoSettingsPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="agents"
+            element={
+              <LazyPage>
+                <AgentsSettingsPage />
               </LazyPage>
             }
           />
