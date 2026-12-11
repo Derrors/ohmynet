@@ -25,6 +25,10 @@ const ProxySourcesPage = lazy(() => import("@/pages/proxy/proxy-sources-page"));
 const ProxyNodesPage = lazy(() => import("@/pages/proxy/proxy-nodes-page"));
 const ProxyGroupsPage = lazy(() => import("@/pages/proxy/proxy-groups-page"));
 const ProxyRulesPage = lazy(() => import("@/pages/proxy/proxy-rules-page"));
+const ProxyConsolePage = lazy(() => import("@/pages/proxy/proxy-console-page"));
+const ProxySubscriptionsPage = lazy(
+  () => import("@/pages/proxy/proxy-subscriptions-page"),
+);
 const DiagnosticsPage = lazy(() =>
   import("@/pages/diagnostics/diagnostics-page").then((m) => ({
     default: m.DiagnosticsPage,
@@ -357,6 +361,22 @@ export function AppRoutes() {
             element={
               <LazyPage>
                 <ProxyRulesPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="console"
+            element={
+              <LazyPage>
+                <ProxyConsolePage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="subscriptions"
+            element={
+              <LazyPage>
+                <ProxySubscriptionsPage />
               </LazyPage>
             }
           />

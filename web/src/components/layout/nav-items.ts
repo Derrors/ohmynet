@@ -8,6 +8,7 @@ import {
   ListFilter,
   MapPin,
   Network,
+  QrCode,
   Route,
   Rss,
   Server,
@@ -15,6 +16,7 @@ import {
   Share2,
   ShieldCheck,
   Smartphone,
+  Terminal,
   Waypoints,
   type LucideIcon,
 } from "lucide-react";
@@ -136,6 +138,18 @@ export const NAV_ITEMS: NavItem[] = [
         labelKey: "nav.proxySub.takeover",
         to: "/proxy/takeover",
         icon: ShieldCheck,
+      },
+      {
+        id: "console",
+        labelKey: "nav.proxySub.console",
+        to: "/proxy/console",
+        icon: Terminal,
+      },
+      {
+        id: "subscriptions",
+        labelKey: "nav.proxySub.subscriptions",
+        to: "/proxy/subscriptions",
+        icon: QrCode,
       },
       {
         id: "sources",

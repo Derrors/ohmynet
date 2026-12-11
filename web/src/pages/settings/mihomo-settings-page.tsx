@@ -276,6 +276,10 @@ export function MihomoSettingsPage() {
       setFormError(t("settings.mihomo.requiredFields"));
       return;
     }
+    if (trimmedUrl.includes("?") || trimmedUrl.includes("#")) {
+      setFormError(t("settings.mihomo.controllerUrlNoQueryOrFragment"));
+      return;
+    }
 
     const payload: MihomoInstanceInput = {
       name: trimmedName,
@@ -422,10 +426,36 @@ export function MihomoSettingsPage() {
                             })}
                           </Badge>
                         )}
+                        {inst.controller_url_needs_resave && (
+                          <Badge variant="destructive" className="gap-1 text-xs">
+                            <AlertTriangle className="w-3 h-3" />
+                            {t("settings.mihomo.controllerUrlNeedsResaveBadge")}
+                          </Badge>
+                        )}
                       </div>
                       <CardDescription className="font-mono text-xs break-all">
                         {inst.controller_url}
                       </CardDescription>
+                      {inst.controller_url_needs_resave && (
+                        <div
+                          role="alert"
+                          className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/50 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                        >
+                          <span className="flex items-center gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            {t("settings.mihomo.controllerUrlNeedsResaveBanner")}
+                          </span>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-6 px-2 text-xs border-destructive/40 text-destructive hover:bg-destructive/10"
+                            onClick={() => openEdit(inst)}
+                          >
+                            {t("settings.mihomo.resaveNow")}
+                          </Button>
+                        </div>
+                      )}
                       <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground pt-1">
                         <span className="inline-flex items-center gap-1">
                           <KeyRound className="w-3.5 h-3.5" />

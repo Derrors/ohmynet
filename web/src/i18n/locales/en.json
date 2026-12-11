@@ -38,7 +38,9 @@
       "sources": "Sources",
       "nodes": "Nodes",
       "groups": "Groups",
-      "rules": "Rules"
+      "rules": "Rules",
+      "console": "Console",
+      "subscriptions": "Device Subscriptions"
     }
   },
   "theme": {
@@ -315,7 +317,11 @@
       "updatedToast": "mihomo instance updated",
       "deletedToast": "mihomo instance deleted",
       "requiredFields": "Instance name and controller URL are required",
-      "refreshStatus": "Refresh Status"
+      "refreshStatus": "Refresh Status",
+      "controllerUrlNoQueryOrFragment": "Controller URL must not contain query string (?) or fragment (#)",
+      "controllerUrlNeedsResaveBadge": "Controller URL needs re-save",
+      "controllerUrlNeedsResaveBanner": "The saved controller URL contains a query string or fragment and all requests are blocked. Please edit and re-save a valid address.",
+      "resaveNow": "Re-save now"
     },
     "acme": {
       "title": "ACME Accounts",
@@ -1178,7 +1184,9 @@
     "updatedToast": "Device updated",
     "deletedToast": "Device deleted",
     "requiredName": "Device name is required",
-    "readOnlyHint": "Read-only viewer mode. Only administrators can add, edit, or delete devices."
+    "readOnlyHint": "Read-only viewer mode. Only administrators can add, edit, or delete devices.",
+    "linkedSubscriptions": "Subscriptions",
+    "linkedSubsTooltip": "Instance: {{instance}} · {{count}} fetches"
   },
   "certificates": {
     "title": "TLS Certificates",
@@ -1961,7 +1969,9 @@
       "fullFileConfirmTitle": "Confirm Full-File Rollback (full_file)?",
       "fullFileConfirmDesc": "Full-file rollback overwrites the entire config.yaml, including unmanaged sections such as dns, tun, and sniffer! Use 'Rollback Proxy Keys' if you only want to revert proxy settings.",
       "fullFileConfirmCheckbox": "I understand this will overwrite unmanaged sections (dns / tun) and want to preview full-file rollback",
-      "fullFileConfirmAction": "Preview Full-File Rollback"
+      "fullFileConfirmAction": "Preview Full-File Rollback",
+      "applySuccessWithWarnings": "Configuration applied with warnings",
+      "applyWarningsTitle": "Apply Warnings"
     },
     "sources": {
       "title": "Subscription & Node Sources",
@@ -2129,6 +2139,173 @@
       "providerDeleted": "Rule provider deleted",
       "deleteRuleConfirmTitle": "Delete rule?",
       "deleteProviderConfirmTitle": "Delete rule provider?"
+    },
+    "console": {
+      "runtimeNotice": "Runtime operations act directly on the running mihomo instance without modifying config files or Plans. Write actions require admin privileges, are rate-limited, and audited.",
+      "readOnlyBadge": "Read-only (admin required for actions)",
+      "speedtestUrlLabel": "Instance default speedtest URL (optional)",
+      "speedtestUrlPlaceholder": "http://example.com/generate_204",
+      "speedtestUrlSaved": "Default speedtest URL saved",
+      "speedtestTimeoutLabel": "Timeout (ms)",
+      "effectiveSpeedtestUrl": "Effective URL",
+      "tabs": {
+        "groups": "Groups",
+        "providers": "Providers",
+        "connections": "Connections",
+        "logs": "Logs"
+      },
+      "groups": {
+        "searchPlaceholder": "Search groups or nodes…",
+        "empty": "No proxy groups returned by this instance",
+        "memberCount": "{{count}} members",
+        "testGroup": "Test Group",
+        "testNode": "Test Node",
+        "testNodeAria": "Test node {{name}}",
+        "selectAria": "Select {{member}} in group {{group}}",
+        "alive": "Alive",
+        "dead": "Offline / Unknown",
+        "switchSuccess": "Switched {{group}} to {{now}}",
+        "nodeDelayResult": "{{name}} latency: {{delay}} ms",
+        "groupDelayResult": "Group {{group}} speedtest finished ({{count}} results)"
+      },
+      "providers": {
+        "title": "Proxy Providers",
+        "desc": "Inspect runtime proxy providers and trigger refresh or health checks (upstream URLs and credentials are never exposed).",
+        "empty": "No external proxy providers on this instance",
+        "name": "Name",
+        "type": "Type",
+        "nodeCount": "Nodes",
+        "updatedAt": "Last Updated",
+        "refresh": "Refresh",
+        "healthCheck": "Health Check",
+        "refreshSuccess": "Provider {{name}} refreshed ({{oldCount}} → {{newCount}} nodes)",
+        "healthCheckSuccess": "Provider {{name}} health check completed"
+      },
+      "connections": {
+        "title": "Active Connections",
+        "autoRefresh": "Auto-refresh (5s)",
+        "closeAll": "Close All",
+        "filterHost": "Filter by host / IP / process…",
+        "filterRule": "Filter by rule…",
+        "filterGroup": "Filter by group / chain…",
+        "empty": "No matching active connections",
+        "colHost": "Host / Source",
+        "colRule": "Rule",
+        "colChains": "Chains",
+        "colTraffic": "Traffic",
+        "closeOne": "Close",
+        "closedOne": "Connection closed",
+        "closedAll": "Closed all connections (previously {{count}})",
+        "closeAllTitle": "Close all active connections?",
+        "closeAllDesc": "This will disconnect all {{count}} active connections on this instance. Ongoing downloads or sessions may be interrupted.",
+        "closeAllConfirm": "Confirm Close All"
+      },
+      "logs": {
+        "title": "Live Logs",
+        "levelLabel": "Log level",
+        "pause": "Pause",
+        "resume": "Resume",
+        "clear": "Clear",
+        "reconnect": "Reconnect",
+        "keywordPlaceholder": "Filter logs by keyword (URL credentials are redacted server-side)…",
+        "empty": "No log entries yet",
+        "wsError": "Log stream connection failed or closed. Click Reconnect to retry.",
+        "status": {
+          "connected": "Connected",
+          "connecting": "Connecting",
+          "disconnected": "Disconnected",
+          "error": "Error"
+        }
+      }
+    },
+    "subscriptions": {
+      "title": "Device Subscriptions",
+      "desc": "Generate per-device mihomo subscription links from the deployed artifact without NAS-local settings. Tokens are hashed at rest and excluded from all logs.",
+      "requiresFullMode": "This instance is not in full proxy takeover mode; /sub/ requests will return 404. Complete import and switch to full mode first.",
+      "needsApplyHint": "No deployed artifact exists for this instance yet. Run Apply once on the Takeover page before devices can fetch subscriptions.",
+      "goTakeover": "Go to Takeover",
+      "create": "New Subscription",
+      "createTitle": "Create Device Subscription",
+      "editTitle": "Edit Device Subscription",
+      "empty": "No device subscriptions yet",
+      "emptyHint": "Create a subscription to get a one-time URL and QR code for client import.",
+      "colName": "Name / Token Prefix",
+      "colDevice": "Device",
+      "colFormat": "Format",
+      "colLastFetch": "Last Fetch",
+      "colFetchCount": "Fetches",
+      "colStatus": "Enabled",
+      "neverFetched": "Never",
+      "upstreamEnabledBadge": "Upstream URLs",
+      "toggleEnabledAria": "Toggle enabled state for {{name}}",
+      "preview": "Preview",
+      "rotate": "Rotate Token",
+      "createdToast": "Device subscription created; save the one-time link now",
+      "updatedToast": "Device subscription updated",
+      "rotatedToast": "Token rotated; the previous link is now invalid",
+      "deletedToast": "Device subscription deleted",
+      "formats": {
+        "mihomo_profile": "Full Profile",
+        "mihomo_provider": "Proxy Provider Only"
+      },
+      "form": {
+        "desc": "Configure output format, client template, and filtering. By default only ohmynet-held nodes are inlined and upstream subscription URLs stay private.",
+        "name": "Name",
+        "namePlaceholder": "e.g. Phone-Daily / Laptop",
+        "device": "Linked Device (optional)",
+        "noDevice": "No linked device",
+        "format": "Format",
+        "updateInterval": "Update Interval (hours)",
+        "enabled": "Enabled",
+        "includeUpstreamUrls": "Include Upstream Subscription URLs",
+        "includeUpstreamUrlsDesc": "Off by default: only ohmynet-fetched nodes are inlined. Turn on to include upstream HTTP proxy-provider and credentialed rule-provider URLs.",
+        "includeUpstreamWarning": "Security warning: upstream subscription URLs and their query/header credentials will be included in the downloaded profile and leave ohmynet. Enable only for trusted personal devices.",
+        "includeGroups": "Include Groups (empty = all)",
+        "includeGroupsHint": "Select groups to include for this device. Unselected groups and rules referencing them will be pruned; empty groups fall back to DIRECT.",
+        "noDeployedGroups": "No deployed groups detected yet. Run Apply once on the Takeover page.",
+        "excludePolicies": "Exclude Rules Targeting Policies (comma-separated)",
+        "excludePoliciesPlaceholder": "e.g. REJECT, Direct-NAS",
+        "template": "Client Template (YAML)",
+        "resetTemplate": "Reset Default Template",
+        "forbiddenKeysHint": "Forbidden top-level keys (case/underscore-insensitive), anchors, and merge keys: {{keys}}",
+        "templateValidationTitle": "Template validation failed:",
+        "nameRequired": "Subscription name is required",
+        "intervalInvalid": "Update interval must be an integer between 1 and 720",
+        "templateInvalid": "Fix template validation errors before saving",
+        "issue": {
+          "forbidden_key": "Forbidden top-level key: {{detail}}",
+          "merge_key": "YAML merge keys (<< / !!merge) are forbidden: {{detail}}",
+          "anchor_or_alias": "YAML anchors and aliases (& / *) are forbidden: {{detail}}",
+          "tagged_key": "Non-!!str YAML tags on top-level keys are forbidden: {{detail}}"
+        }
+      },
+      "tokenModal": {
+        "createdTitle": "Subscription Link Created (Shown Once)",
+        "rotatedTitle": "New Subscription Link Generated (Shown Once)",
+        "desc": "Subscription \"{{name}}\" is ready. Copy the URL or scan the QR code below.",
+        "onceWarning": "Only the token hash is stored on the server. After closing this dialog, the full link cannot be viewed again—use Rotate Token to issue a new one.",
+        "urlLabel": "Full Subscription URL",
+        "copy": "Copy Link",
+        "copied": "Copied",
+        "qrTitle": "Device subscription QR code",
+        "qrHint": "QR code is generated locally in your browser without external services",
+        "closeConfirm": "I've saved it, close"
+      },
+      "previewModal": {
+        "title": "Subscription Preview: {{name}}",
+        "desc": "Compiled from the latest deployed artifact with passwords and upstream credentials redacted.",
+        "inlineProxies": "Inlined Nodes",
+        "keptProviders": "Kept Providers",
+        "groups": "Groups",
+        "rules": "Rules",
+        "warningsTitle": "Compile & Security Warnings ({{count}})",
+        "redactedNotice": "The YAML below is redacted for inspection only (copying is disabled)."
+      },
+      "rotateConfirmTitle": "Rotate subscription token?",
+      "rotateConfirmDesc": "Rotating \"{{name}}\" will immediately invalidate the previous link (404). Devices using it must re-import the new link.",
+      "rotateConfirmAction": "Rotate Token",
+      "deleteConfirmTitle": "Delete device subscription?",
+      "deleteConfirmDesc": "Deleting \"{{name}}\" immediately revokes its link (404) and cannot be undone."
     }
   }
 }

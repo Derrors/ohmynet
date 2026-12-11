@@ -132,6 +132,8 @@ const ROUTE_CHUNK_PREFIXES = [
   "ingress-page-",
   "frp-page-",
   "proxy-takeover-page-",
+  "proxy-console-page-",
+  "proxy-subscriptions-page-",
   "proxy-sources-page-",
   "proxy-nodes-page-",
   "proxy-groups-page-",

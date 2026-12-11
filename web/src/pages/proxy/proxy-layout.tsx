@@ -12,9 +12,11 @@ import {
   Layers,
   ListFilter,
   Loader2,
+  QrCode,
   Rss,
   Server,
   ShieldCheck,
+  Terminal,
   type LucideIcon,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
@@ -41,6 +43,8 @@ interface ProxyTab {
 
 const PROXY_TABS: ProxyTab[] = [
   { id: "takeover", to: "/proxy/takeover", icon: ShieldCheck },
+  { id: "console", to: "/proxy/console", icon: Terminal },
+  { id: "subscriptions", to: "/proxy/subscriptions", icon: QrCode },
   { id: "sources", to: "/proxy/sources", icon: Rss },
   { id: "nodes", to: "/proxy/nodes", icon: Server },
   { id: "groups", to: "/proxy/groups", icon: Layers },
