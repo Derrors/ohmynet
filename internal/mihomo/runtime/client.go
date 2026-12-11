@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/coder/websocket"
@@ -50,6 +51,27 @@ var (
 	// ErrUpstreamStatus 表示 mihomo controller 返回非 2xx HTTP 状态。
 	ErrUpstreamStatus = errors.New("mihomo controller returned error status")
 )
+
+// UpstreamStatusError 表示 mihomo controller 返回非 2xx HTTP 状态及其已脱敏的错误消息（M4b review-1 B1）。
+// Message 已经过 core/redact 统一脱敏，绝不含上游订阅 token、凭据或敏感 query 参数。
+type UpstreamStatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *UpstreamStatusError) Error() string {
+	if e == nil {
+		return ErrUpstreamStatus.Error()
+	}
+	if e.Message != "" {
+		return fmt.Sprintf("%s: HTTP %d: %s", ErrUpstreamStatus.Error(), e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("%s: HTTP %d", ErrUpstreamStatus.Error(), e.StatusCode)
+}
+
+func (e *UpstreamStatusError) Unwrap() error {
+	return ErrUpstreamStatus
+}
 
 // ProxyItem 为经过字段白名单裁剪的代理组/节点视图（§2.1 / D3：绝不含 server、port、password、uuid 等敏感定义）。
 type ProxyItem struct {
@@ -80,7 +102,8 @@ type DelayResult struct {
 // Client 为受严格端点白名单保护的 mihomo 运行时客户端（D2）。
 // 仅本包可构造此客户端，其他模块（如 internal/proxy）须通过注入接口调用。
 type Client struct {
-	netMgr *netx.Manager
+	netMgr    *netx.Manager
+	redactKey []byte
 }
 
 // NewClient 创建基于 netx 的 mihomo 运行时客户端。
@@ -89,6 +112,15 @@ func NewClient(netMgr *netx.Manager) *Client {
 		netMgr = netx.NewManager(netx.Config{})
 	}
 	return &Client{netMgr: netMgr}
+}
+
+// SetRedactKey 注入安装级脱敏 HMAC 密钥（用于脱敏控制器错误响应中的 URL 与凭据，M4b review-1 B1）。
+func (c *Client) SetRedactKey(key []byte) {
+	if len(key) == 0 {
+		c.redactKey = nil
+		return
+	}
+	c.redactKey = append([]byte(nil), key...)
 }
 
 // ValidateSegment 校验控制器 URL 路径段（组名、节点名、provider 名、连接 ID，§2.2）：
@@ -385,14 +417,17 @@ func (c *Client) doWhitelistedJSON(
 		return fmt.Errorf("%w: controller response exceeds %d bytes", ErrUpstreamStatus, maxRuntimeBodyBytes)
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return fmt.Errorf("%w: authentication failed (HTTP %d)", ErrUpstreamStatus, resp.StatusCode)
+		return &UpstreamStatusError{
+			StatusCode: resp.StatusCode,
+			Message:    "authentication failed",
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := extractUpstreamErrorMsg(raw)
-		if msg != "" {
-			return fmt.Errorf("%w: HTTP %d: %s", ErrUpstreamStatus, resp.StatusCode, msg)
+		msg := redact.UpstreamErrorMessageWithKey(c.redactKey, raw, true, 256)
+		return &UpstreamStatusError{
+			StatusCode: resp.StatusCode,
+			Message:    msg,
 		}
-		return fmt.Errorf("%w: HTTP %d", ErrUpstreamStatus, resp.StatusCode)
 	}
 	if out != nil && len(bytes.TrimSpace(raw)) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -400,20 +435,6 @@ func (c *Client) doWhitelistedJSON(
 		}
 	}
 	return nil
-}
-
-func extractUpstreamErrorMsg(raw []byte) string {
-	var obj struct {
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal(raw, &obj); err == nil && strings.TrimSpace(obj.Message) != "" {
-		m := strings.TrimSpace(obj.Message)
-		if len(m) > 256 {
-			m = m[:256]
-		}
-		return m
-	}
-	return ""
 }
 
 // GetProxies 调用 GET /proxies 并按字段白名单组装返回。

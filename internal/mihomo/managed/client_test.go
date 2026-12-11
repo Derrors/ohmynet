@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -128,5 +129,30 @@ func TestConfigClientRejectsControllerURLQueryAndFragment(t *testing.T) {
 	defer mu.Unlock()
 	if len(hits) != 0 {
 		t.Fatalf("ConfigClient unexpectedly sent %d requests for invalid base URLs: %v", len(hits), hits)
+	}
+}
+
+// TestConfigClientRedactsUpstreamErrorBody 覆盖 M4b review-1 B1：
+// PUT /configs 返回 400 且 body 带明文订阅 URL 时，错误信息必须保留已脱敏的 URL 且不含明文哨兵。
+func TestConfigClientRedactsUpstreamErrorBody(t *testing.T) {
+	const sentinel = "SENTINEL_MANAGED_CLIENT_TOK_400"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"Get \"http://sub.example.com/s?token=` + sentinel + `\": EOF"}`))
+	}))
+	defer srv.Close()
+
+	c := newConfigClient(netx.NewManager(netx.Config{}))
+	err := c.DoJSON(context.Background(), http.MethodPut, srv.URL, "/configs?force=true", "tok", map[string]string{"path": "/etc/mihomo/config.yaml"}, nil)
+	if err == nil {
+		t.Fatal("expected error for HTTP 400")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, sentinel) {
+		t.Fatalf("sentinel leaked in ConfigClient error: %s", msg)
+	}
+	if !strings.Contains(msg, "HTTP 400") || !strings.Contains(msg, "http://sub.example.com/«redacted:") {
+		t.Fatalf("expected HTTP 400 + redacted URL in ConfigClient error, got: %s", msg)
 	}
 }

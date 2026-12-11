@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
 )
@@ -29,7 +30,8 @@ const (
 //
 // 其他任何 HTTP 方法或路径均返回 ErrWriteMethodForbidden。
 type ConfigClient struct {
-	netMgr *netx.Manager
+	netMgr    *netx.Manager
+	redactKey []byte
 }
 
 // newConfigClient 使用未导出构造函数将写客户端限定在 managed 包内部使用。
@@ -38,6 +40,15 @@ func newConfigClient(netMgr *netx.Manager) *ConfigClient {
 		netMgr = netx.NewManager(netx.Config{})
 	}
 	return &ConfigClient{netMgr: netMgr}
+}
+
+// setRedactKey 注入安装级脱敏 HMAC 密钥（用于脱敏控制器错误正文中的 URL 与凭据，M4b review-1 B1）。
+func (c *ConfigClient) setRedactKey(key []byte) {
+	if len(key) == 0 {
+		c.redactKey = nil
+		return
+	}
+	c.redactKey = append([]byte(nil), key...)
 }
 
 // ProxyInfo 表示 GET /proxies 返回的单条策略组或节点信息。
@@ -154,7 +165,7 @@ func (c *ConfigClient) DoJSON(ctx context.Context, method, controllerURL, path, 
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxControllerRespBytes+1))
 	if err != nil {
-		return fmt.Errorf("read mihomo controller response: %w", err)
+		return fmt.Errorf("read mihomo controller %s response failed", finalRel)
 	}
 	if int64(len(body)) > maxControllerRespBytes {
 		return fmt.Errorf("mihomo controller response exceeds limit (%d bytes)", maxControllerRespBytes)
@@ -163,10 +174,7 @@ func (c *ConfigClient) DoJSON(ctx context.Context, method, controllerURL, path, 
 		return fmt.Errorf("mihomo controller authentication failed (HTTP %d)", resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(body))
-		if len(msg) > 256 {
-			msg = msg[:256]
-		}
+		msg := redact.UpstreamErrorMessageWithKey(c.redactKey, body, true, 256)
 		if msg != "" {
 			return fmt.Errorf("mihomo controller %s %s returned HTTP %d: %s", req.Method, finalRel, resp.StatusCode, msg)
 		}
@@ -174,7 +182,7 @@ func (c *ConfigClient) DoJSON(ctx context.Context, method, controllerURL, path, 
 	}
 	if out != nil && len(bytes.TrimSpace(body)) > 0 {
 		if err := json.Unmarshal(body, out); err != nil {
-			return fmt.Errorf("decode mihomo controller %s response: %w", finalRel, err)
+			return fmt.Errorf("decode mihomo controller %s response: %s", finalRel, redact.StringURLsWithKey(c.redactKey, err.Error()))
 		}
 	}
 	return nil

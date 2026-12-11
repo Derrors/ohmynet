@@ -233,7 +233,16 @@ func (a *proxyRuntimeConsoleAdapter) translateRuntimeError(op, instanceID string
 		if a.logger != nil {
 			a.logger.Warn("mihomo runtime upstream error", "op", op, "instance_id", instanceID, "error", err)
 		}
-		return fmt.Errorf("%w: %v", proxy.ErrUpstream, err)
+		// M4b review-1 B1：对外响应仅保留 HTTP 状态码与经 core/redact 脱敏后的上游消息，
+		// 传输层错误/超时等无状态码分支返回固定文案，绝不透传原始错误细节。
+		var upErr *mihomoruntime.UpstreamStatusError
+		if errors.As(err, &upErr) && upErr.StatusCode > 0 {
+			if upErr.Message != "" {
+				return fmt.Errorf("%w: HTTP %d: %s", proxy.ErrUpstream, upErr.StatusCode, upErr.Message)
+			}
+			return fmt.Errorf("%w: HTTP %d", proxy.ErrUpstream, upErr.StatusCode)
+		}
+		return fmt.Errorf("%w: mihomo controller request failed", proxy.ErrUpstream)
 	default:
 		if a.logger != nil {
 			a.logger.Warn("mihomo runtime console request failed", "op", op, "instance_id", instanceID, "error", err)

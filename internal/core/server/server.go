@@ -23,6 +23,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/core/version"
@@ -527,12 +528,20 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return nil, fmt.Errorf("init device service: %w", err)
 	}
 
+	var masterKeyBytes []byte
+	if masterKey != nil {
+		masterKeyBytes = masterKey.Bytes
+	}
+	// M4b review-1 B1：由安装级主密钥派生唯一脱敏 HMAC 密钥，统一注入只读/配置写/运行时三类 mihomo 客户端与日志 Hub。
+	redactKey := redact.DeriveHMACKey(masterKeyBytes, redact.DomainProxyPreview)
+
 	mihomoSvc, err := mihomo.NewService(mihomo.ServiceConfig{
-		App:     app,
-		NetMgr:  netMgr,
-		Secrets: secretSvc,
-		Audit:   auditSvc,
-		Logger:  logger,
+		App:       app,
+		NetMgr:    netMgr,
+		Secrets:   secretSvc,
+		Audit:     auditSvc,
+		Logger:    logger,
+		RedactKey: redactKey,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init mihomo service: %w", err)
@@ -546,6 +555,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		Audit:      auditSvc,
 		Reconciler: reconciler,
 		Logger:     logger,
+		RedactKey:  redactKey,
 	})
 	if err != nil {
 		mihomoSvc.Stop()
@@ -669,15 +679,15 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	trafficSvc.SetOwnDomainSource(exposureSvc)
 	exposureSvc.SetOnOwnDomainsChanged(trafficSvc.InvalidateOwnDomains)
 
-	// M4b D2：初始化受端点白名单保护的 mihomo 运行时客户端与实时日志共享 Hub（入缓冲前复用 M4a URL 脱敏规则）。
+	// M4b D2 / review-1 B1：初始化受端点白名单保护的 mihomo 运行时客户端与实时日志共享 Hub（共用安装级 core/redact HMAC 密钥）。
 	mihomoRuntimeClient := mihomoruntime.NewClient(netMgr)
-	logRedactKey := proxy.DeriveRedactHMACKey(masterKey)
+	mihomoRuntimeClient.SetRedactKey(redactKey)
 	mihomoLogHub := mihomoruntime.NewLogHub(mihomoruntime.LogHubOptions{
 		Client:   mihomoRuntimeClient,
 		Resolver: mihomoSvc,
 		Logger:   logger,
 		RedactPayload: func(line string) string {
-			return proxy.RedactStringURLsWithKey(logRedactKey, line)
+			return redact.StringURLsWithKey(redactKey, line)
 		},
 	})
 

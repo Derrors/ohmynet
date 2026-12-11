@@ -47,6 +47,8 @@ type ServiceConfig struct {
 	HubOptions      *HubOptions
 	GatewayCacheTTL time.Duration
 	GatewayNow      func() time.Time
+	// RedactKey 为安装级脱敏 HMAC 密钥（由组合根从 MasterKey 派生后注入，未注入时由 core/redact 回退进程随机密钥）。
+	RedactKey []byte
 }
 
 // Service 管理 mihomo_instances CRUD、只读连通测试与共享 /connections 订阅 Hub。
@@ -73,6 +75,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		logger = slog.Default()
 	}
 	client := NewReadOnlyClient(cfg.NetMgr)
+	if len(cfg.RedactKey) > 0 {
+		client.SetRedactKey(cfg.RedactKey)
+	}
 	svc := &Service{
 		app:     cfg.App,
 		secrets: cfg.Secrets,

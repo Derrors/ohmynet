@@ -801,7 +801,8 @@ func TestLegacyStoredControllerURLWithQueryFlagsNeedsResaveAndBlocksRequests(t *
 
 	var hits atomic.Int32
 	mockCtrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 忽略宿主机端口探测等对根路径的无关 HTML 探测，只统计来自 controller 客户端的请求。
+		// 忽略宿主机外部进程（如本地 IDE 端口转发自动发现守护进程）对新监听回环端口发起的
+		// 无认证 HTML `GET /` 探测，仅统计来自 controller 客户端的请求（M4b review-1 S2）。
 		if r.URL.Path != "/" || r.URL.RawQuery != "" || strings.Contains(r.Header.Get("Accept"), "application/json") || r.Header.Get("Authorization") != "" {
 			hits.Add(1)
 		}

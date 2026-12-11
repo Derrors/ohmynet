@@ -1,0 +1,287 @@
+// Package redact 提供全仓统一的凭据、URL 与控制器上游错误脱敏工具（纯标准库叶子包，无内部包依赖）。
+//
+// 所有模块（proxy、mihomo、mihomo/managed、mihomo/runtime 等）共用此实现，避免各自维护正则副本导致脱敏不一致。
+// HMAC 密钥由调用方从安装级 MasterKey 派生后注入；若未提供则自动回退到进程级 32 字节随机密钥，绝不使用无盐明文哈希。
+package redact
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+)
+
+// DomainProxyPreview 为安装级脱敏标签 HMAC 密钥的默认派生域（与 M4a 预览脱敏标签保持一致）。
+const DomainProxyPreview = "ohmynet:proxy:preview-redact:v1"
+
+const (
+	defaultMaxRawErrorBytes = 8192
+	defaultMaxErrorRunes    = 256
+)
+
+// defaultHMACKey 为进程级随机密钥，仅用于未注入安装级主密钥的纯工具调用或测试；
+// 运行期服务应始终通过 DeriveHMACKey 从 MasterKey 派生安装级密钥注入。
+var defaultHMACKey = func() []byte {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		s := sha256.Sum256([]byte(DomainProxyPreview + ":fallback"))
+		return s[:]
+	}
+	return key
+}()
+
+// DefaultHMACKey 返回进程级默认随机 HMAC 密钥的只读副本。
+func DefaultHMACKey() []byte {
+	return append([]byte(nil), defaultHMACKey...)
+}
+
+// DeriveHMACKey 从安装级主密钥原始字节派生指定域的 HMAC-SHA256 脱敏密钥。
+// 同一实例重启后派生结果保持一致，既避免跨实例彩虹表/弱密码猜测，又能稳定关联同一凭据指纹。
+func DeriveHMACKey(masterKeyBytes []byte, domain string) []byte {
+	if len(masterKeyBytes) == 0 {
+		return defaultHMACKey
+	}
+	if strings.TrimSpace(domain) == "" {
+		domain = DomainProxyPreview
+	}
+	mac := hmac.New(sha256.New, masterKeyBytes)
+	_, _ = mac.Write([]byte(domain))
+	return mac.Sum(nil)
+}
+
+// TokenWithKey 使用指定 HMAC 密钥生成脱敏占位符 `«redacted:<hmac前8位>»`。
+func TokenWithKey(key []byte, plain string) string {
+	k := key
+	if len(k) == 0 {
+		k = defaultHMACKey
+	}
+	mac := hmac.New(sha256.New, k)
+	_, _ = mac.Write([]byte(plain))
+	return fmt.Sprintf("«redacted:%s»", hex.EncodeToString(mac.Sum(nil))[:8])
+}
+
+// Token 使用进程级默认 HMAC 密钥生成脱敏占位符 `«redacted:<hmac前8位>»`。
+func Token(plain string) string {
+	return TokenWithKey(defaultHMACKey, plain)
+}
+
+// IsPublicURL 判断 raw 是否为不含 userinfo、query、fragment 的公开 http/https 地址。
+func IsPublicURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	return u.User == nil && u.RawQuery == "" && u.Fragment == ""
+}
+
+// URLQueryAndUserInfoWithKey 脱敏 URL 中的 userinfo 与 host 之后的全部内容（path、query、fragment）。
+// 仅保留 scheme 与 host，防止 DoH 路径 token、订阅路径 token 或 query/userinfo 凭据泄露。
+func URLQueryAndUserInfoWithKey(key []byte, raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return TokenWithKey(key, raw)
+	}
+	var b strings.Builder
+	b.WriteString(u.Scheme)
+	b.WriteString("://")
+	if u.User != nil {
+		b.WriteString(TokenWithKey(key, u.User.String()))
+		b.WriteByte('@')
+	}
+	b.WriteString(u.Host)
+
+	escapedPath := u.EscapedPath()
+	hasNonRootPath := escapedPath != "" && escapedPath != "/"
+	if hasNonRootPath || u.RawQuery != "" || u.Fragment != "" {
+		var suffix strings.Builder
+		suffix.WriteString(escapedPath)
+		if u.RawQuery != "" {
+			suffix.WriteByte('?')
+			suffix.WriteString(u.RawQuery)
+		}
+		if u.Fragment != "" {
+			suffix.WriteByte('#')
+			suffix.WriteString(u.Fragment)
+		}
+		b.WriteByte('/')
+		b.WriteString(TokenWithKey(key, suffix.String()))
+	} else if escapedPath == "/" {
+		b.WriteByte('/')
+	}
+	return b.String()
+}
+
+// URLQueryAndUserInfo 使用默认 HMAC 密钥脱敏 URL 中的 userinfo 及 host 之后的 path/query/fragment。
+func URLQueryAndUserInfo(raw string) string {
+	return URLQueryAndUserInfoWithKey(defaultHMACKey, raw)
+}
+
+// PublicOrURLWithKey 若 raw 为公开的、不含 userinfo/query/fragment 的 http(s) 地址则原样返回，
+// 否则按 URLQueryAndUserInfoWithKey 脱敏。
+func PublicOrURLWithKey(key []byte, raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if IsPublicURL(trimmed) {
+		return trimmed
+	}
+	return URLQueryAndUserInfoWithKey(key, trimmed)
+}
+
+var (
+	// inlineURLWithSpacedUserinfoPattern 匹配 userinfo 中含空格的 URL（如 https://user:pa ss@host/path?token=x）。
+	inlineURLWithSpacedUserinfoPattern = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^'"<>@\r\n]{1,128}@[^\s'"<>]+`)
+	// inlineURLPattern 匹配任意合法 scheme 的 URL（不要求词边界以覆盖 url_https:// 等前缀粘连，覆盖 socks5/ss 等协议）。
+	inlineURLPattern = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s'"<>]+`)
+	// inlineSensitiveParamPattern 兜底匹配不带 scheme 的 query/键值中的敏感参数。
+	inlineSensitiveParamPattern = regexp.MustCompile(`(?i)\b(token|key|secret|password|passwd|pass|auth|sig|signature|uuid)=([^\s&"'<>]+)`)
+	// inlineBareUserinfoPattern 兜底匹配不带 scheme 或残余的 user:pass@ 凭据片段。
+	inlineBareUserinfoPattern = regexp.MustCompile(`([^\s'"<>/:@]+):([^\s'"<>@]+)@`)
+)
+
+// StringURLsWithKey 扫描任意字符串中嵌入的 URL 与敏感凭据，脱敏其 userinfo、path/query/fragment 及敏感参数：
+//  1. 先还原 JSON 转义斜杠 `\/` -> `/`；
+//  2. 匹配任意 scheme（含带空格 userinfo、前缀粘连如 url_https://、socks5/ss 等全部协议）的 URL 并脱敏；
+//  3. 兜底打码无 scheme 的敏感 query 参数（token/key/secret/password/pass/auth/sig/uuid=...）与裸 user:pass@。
+func StringURLsWithKey(key []byte, s string) string {
+	if s == "" {
+		return s
+	}
+	out := s
+	if strings.Contains(out, `\/`) {
+		out = strings.ReplaceAll(out, `\/`, `/`)
+	}
+
+	if strings.Contains(out, "://") {
+		if strings.Contains(out, "@") {
+			out = inlineURLWithSpacedUserinfoPattern.ReplaceAllStringFunc(out, func(match string) string {
+				if strings.Contains(match, "«redacted:") {
+					return match
+				}
+				return redactRawURLFragment(key, match)
+			})
+		}
+		out = inlineURLPattern.ReplaceAllStringFunc(out, func(match string) string {
+			if strings.Contains(match, "«redacted:") {
+				return match
+			}
+			return redactRawURLFragment(key, match)
+		})
+	}
+
+	out = inlineSensitiveParamPattern.ReplaceAllStringFunc(out, func(match string) string {
+		eq := strings.IndexByte(match, '=')
+		if eq <= 0 {
+			return match
+		}
+		val := match[eq+1:]
+		if strings.HasPrefix(val, "«redacted:") {
+			return match
+		}
+		return match[:eq+1] + TokenWithKey(key, val)
+	})
+
+	if strings.Contains(out, "@") {
+		out = inlineBareUserinfoPattern.ReplaceAllStringFunc(out, func(match string) string {
+			if strings.Contains(match, "«redacted:") {
+				return match
+			}
+			return TokenWithKey(key, strings.TrimSuffix(match, "@")) + "@"
+		})
+	}
+	return out
+}
+
+// StringURLs 使用进程级默认 HMAC 密钥脱敏字符串中嵌入的 URL 与敏感参数。
+func StringURLs(s string) string {
+	return StringURLsWithKey(defaultHMACKey, s)
+}
+
+func redactRawURLFragment(key []byte, match string) string {
+	// 去除 URL 末尾常见标点、括弧与 JSON 转义反斜杠（如 \"），避免把包围符号吞进 URL。
+	trimmed := strings.TrimRight(match, `,;)]}\`)
+	trail := match[len(trimmed):]
+	// 若 userinfo 含空格导致 url.Parse 失败，手工按 scheme:// + @ + host/path 脱敏。
+	if schemeIdx := strings.Index(trimmed, "://"); schemeIdx > 0 {
+		rest := trimmed[schemeIdx+3:]
+		if atIdx := strings.IndexByte(rest, '@'); atIdx >= 0 && strings.ContainsAny(rest[:atIdx], " \t") {
+			hostAndRest := rest[atIdx+1:]
+			host := hostAndRest
+			suffix := ""
+			if slash := strings.IndexAny(hostAndRest, "/?#"); slash >= 0 {
+				host = hostAndRest[:slash]
+				suffix = hostAndRest[slash:]
+			}
+			var b strings.Builder
+			b.WriteString(trimmed[:schemeIdx+3])
+			b.WriteString(TokenWithKey(key, rest[:atIdx]))
+			b.WriteByte('@')
+			b.WriteString(host)
+			if suffix != "" && suffix != "/" {
+				b.WriteByte('/')
+				b.WriteString(TokenWithKey(key, suffix))
+			} else if suffix == "/" {
+				b.WriteByte('/')
+			}
+			b.WriteString(trail)
+			return b.String()
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return TokenWithKey(key, trimmed) + trail
+	}
+	ep := u.EscapedPath()
+	if u.User == nil && (ep == "" || ep == "/") && u.RawQuery == "" && u.Fragment == "" {
+		return match
+	}
+	return URLQueryAndUserInfoWithKey(key, trimmed) + trail
+}
+
+// UpstreamErrorMessageWithKey 从上游（如 mihomo controller）非 2xx 响应体中提取错误消息并执行脱敏（M4b review-1 B1）：
+//   - 优先解析 JSON `{"message": "..."}`；若非 JSON 且 allowPlainText 为 true，则取原始正文（上限 8 KiB）；
+//   - **先脱敏后截断**（StringURLsWithKey），保证 URL token 或敏感参数绝不会因截断边界泄露残片；
+//   - 将换行符归一化为空格，并按 rune 上限（默认 256）安全截断。
+func UpstreamErrorMessageWithKey(key []byte, raw []byte, allowPlainText bool, maxRunes int) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if maxRunes <= 0 {
+		maxRunes = defaultMaxErrorRunes
+	}
+	bounded := raw
+	if len(bounded) > defaultMaxRawErrorBytes {
+		bounded = bounded[:defaultMaxRawErrorBytes]
+	}
+
+	var msg string
+	var obj struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(bounded, &obj); err == nil && strings.TrimSpace(obj.Message) != "" {
+		msg = strings.TrimSpace(obj.Message)
+	} else if allowPlainText {
+		msg = strings.TrimSpace(string(bounded))
+	}
+	if msg == "" {
+		return ""
+	}
+
+	msg = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(msg)
+	redacted := StringURLsWithKey(key, msg)
+	runes := []rune(redacted)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes])
+	}
+	return redacted
+}

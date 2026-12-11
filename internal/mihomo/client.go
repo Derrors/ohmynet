@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/coder/websocket"
 )
@@ -36,7 +37,8 @@ var allowedControllerMethods = map[string]bool{
 // ReadOnlyClient 封装对 mihomo controller 的只读 HTTP/WebSocket 访问。
 // 所有出站连接均通过 internal/netx 发起；凭据仅经由 Authorization: Bearer 请求头传递，绝不写入 URL。
 type ReadOnlyClient struct {
-	netMgr *netx.Manager
+	netMgr    *netx.Manager
+	redactKey []byte
 }
 
 // NewReadOnlyClient 创建基于 netx 的只读 mihomo controller 客户端。
@@ -45,6 +47,15 @@ func NewReadOnlyClient(netMgr *netx.Manager) *ReadOnlyClient {
 		netMgr = netx.NewManager(netx.Config{})
 	}
 	return &ReadOnlyClient{netMgr: netMgr}
+}
+
+// SetRedactKey 注入安装级脱敏 HMAC 密钥（用于脱敏控制器非 2xx 错误响应中的 URL 与凭据，M4b review-1 B1）。
+func (c *ReadOnlyClient) SetRedactKey(key []byte) {
+	if len(key) == 0 {
+		c.redactKey = nil
+		return
+	}
+	c.redactKey = append([]byte(nil), key...)
 }
 
 // allowedReadOnlyPaths 定义只读客户端允许请求的端点白名单（仅 GET、无 query，M4b B1）。
@@ -256,11 +267,14 @@ func (c *ReadOnlyClient) DoReadOnlyJSONWithLimit(ctx context.Context, method, co
 		return fmt.Errorf("mihomo controller authentication failed (HTTP %d)", resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if msg := redact.UpstreamErrorMessageWithKey(c.redactKey, body, false, 256); msg != "" {
+			return fmt.Errorf("mihomo controller returned HTTP %d: %s", resp.StatusCode, msg)
+		}
 		return fmt.Errorf("mihomo controller returned HTTP %d", resp.StatusCode)
 	}
 	if out != nil {
 		if err := json.Unmarshal(body, out); err != nil {
-			return fmt.Errorf("decode mihomo controller %s response: %w", finalRel, err)
+			return fmt.Errorf("decode mihomo controller %s response: %s", finalRel, redact.StringURLsWithKey(c.redactKey, err.Error()))
 		}
 	}
 	return nil

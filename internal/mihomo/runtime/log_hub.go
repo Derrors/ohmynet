@@ -6,12 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/coder/websocket"
 )
@@ -149,7 +148,7 @@ func NewLogHub(opts LogHubOptions) *LogHub {
 	}
 	redactFn := opts.RedactPayload
 	if redactFn == nil {
-		redactFn = defaultRedactLogURLs
+		redactFn = redact.StringURLs
 	}
 	idle := opts.IdleDisconnect
 	if idle <= 0 {
@@ -549,37 +548,4 @@ func logLevelRank(level string) int {
 	default:
 		return 1
 	}
-}
-
-var defaultLogURLPattern = regexp.MustCompile(`(?i)\b(?:https?|tls|quic|h3|wss?|tcp|udp)://[^\s'"<>]+`)
-
-// defaultRedactLogURLs 为内置兜底 URL 脱敏器（去掉 userinfo 及 host 之后的 path/query/fragment）。
-func defaultRedactLogURLs(s string) string {
-	if !strings.Contains(s, "://") {
-		return s
-	}
-	return defaultLogURLPattern.ReplaceAllStringFunc(s, func(match string) string {
-		u, err := url.Parse(match)
-		if err != nil || u.Scheme == "" || u.Host == "" {
-			return "[redacted-url]"
-		}
-		ep := u.EscapedPath()
-		hasSuffix := (ep != "" && ep != "/") || u.RawQuery != "" || u.Fragment != ""
-		if u.User == nil && !hasSuffix {
-			return match
-		}
-		var b strings.Builder
-		b.WriteString(u.Scheme)
-		b.WriteString("://")
-		if u.User != nil {
-			b.WriteString("[redacted]@")
-		}
-		b.WriteString(u.Host)
-		if hasSuffix {
-			b.WriteString("/[redacted]")
-		} else if ep == "/" {
-			b.WriteByte('/')
-		}
-		return b.String()
-	})
 }
