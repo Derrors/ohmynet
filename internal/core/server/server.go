@@ -30,6 +30,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/device"
+	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
@@ -80,6 +81,7 @@ type Services struct {
 	Ingress       *ingress.Service
 	Tunnel        *tunnel.Service
 	Agent         *agent.Service
+	Exposure      *exposure.Service
 	Traffic       *traffic.Service
 }
 
@@ -87,6 +89,9 @@ type Services struct {
 func (s *Services) Stop() {
 	if s == nil {
 		return
+	}
+	if s.Exposure != nil {
+		s.Exposure.Stop()
 	}
 	if s.Tunnel != nil {
 		s.Tunnel.Stop()
@@ -328,6 +333,9 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				}
 				if svcs.Agent != nil {
 					svcs.Agent.Start(schedCtx)
+				}
+				if svcs.Exposure != nil {
+					svcs.Exposure.Start(schedCtx)
 				}
 				rt.Logger.Info("ohmynet server listening",
 					"http", httpAddr,
@@ -612,17 +620,45 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return nil, fmt.Errorf("init traffic service: %w", err)
 	}
 
+	exposureSvc, err := exposure.NewService(exposure.ServiceConfig{
+		App:           app,
+		Reconciler:    reconciler,
+		Audit:         auditSvc,
+		Logger:        logger,
+		Secrets:       secretSvc,
+		Devices:       deviceSvc,
+		DDNS:          ddnsSvc,
+		ACME:          acmeSvc,
+		Ingress:       ingressSvc,
+		Tunnel:        tunnelSvc,
+		Agent:         agentSvc,
+		Netdiag:       netdiagSvc,
+		MihomoManaged: mihomoManagedSvc,
+	})
+	if err != nil {
+		trafficSvc.Stop()
+		agentSvc.Stop()
+		tunnelSvc.Stop()
+		mihomoSvc.Stop()
+		return nil, fmt.Errorf("init exposure service: %w", err)
+	}
+
+	// M3d §3：将 Exposure 已启用域名集合接入 traffic 自有服务标注缓存，并在 Exposure 变更时失效缓存。
+	trafficSvc.SetOwnDomainSource(exposureSvc)
+	exposureSvc.SetOnOwnDomainsChanged(trafficSvc.InvalidateOwnDomains)
+
 	// M3a M3 / 建议 3：删除 mihomo 实例成功后再经由 InstanceHooks 级联清理该实例的托管条目与加密快照（不破坏单向依赖，且删实例失败不丢快照）。
-	// M3b Q4 / M3c D7：当 mihomo 实例 manage_config 切换为 true 时，自动补齐所有已启用 frp 服务器与 VPS agent 的 TUN 排除条目（仅生成 Plan）。
+	// M3b Q4 / M3c D7 / M3d D3：当 mihomo 实例 manage_config 切换为 true 时，自动补齐所有已启用 frp 服务器、VPS agent 与 Exposure 的托管条目（仅生成 Plan）。
 	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
 		OnInstanceChanged: func(dto mihomo.InstanceDTO) {
 			tunnelSvc.OnMihomoInstanceChanged(dto)
 			agentSvc.OnMihomoInstanceChanged(context.Background())
+			exposureSvc.OnMihomoInstanceChanged(dto)
 		},
 		OnAfterDelete: mihomoManagedSvc.OnAfterDeleteInstance,
 	})
 
-	// M3a M12：删除 DNS 服务商前通过注入接口询问 ACME 模块是否仍有证书或待清理 TXT 引用（遵守 design §9 模块边界）。
+	// M3a M12 / M3d：删除 DNS 服务商、IP 来源、ACME 账户、frp_server 前通过注入接口检查跨模块引用（遵守 design §9 模块边界）。
 	ddnsSvc.RegisterProviderRefChecker(func(ctx context.Context, providerID string) ([]ddns.RefRecord, error) {
 		acmeRefs, err := acmeSvc.FindDNSProviderReferences(ctx, providerID)
 		if err != nil {
@@ -639,14 +675,19 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		}
 		return out, nil
 	})
+	ddnsSvc.RegisterProviderRefChecker(exposureSvc.CheckDNSProviderReferences)
+	ddnsSvc.RegisterIPSourceRefChecker(exposureSvc.CheckIPSourceReferences)
+	acmeSvc.RegisterAccountRefChecker(exposureSvc.CheckACMEAccountReferences)
+	tunnelSvc.RegisterServerRefChecker(exposureSvc.CheckFRPServerReferences)
 
-	// M3a S13 / M3b Q3 / M3c §5.1：删除密钥前检查所有业务模块的引用关系（mihomo、ddns、acme、ingress、tunnel、agent），有引用时返回 409。
+	// M3a S13 / M3b Q3 / M3c §5.1 / M3d：删除密钥前检查所有业务模块的引用关系（mihomo、ddns、acme、ingress、tunnel、agent、exposure），有引用时返回 409。
 	secretSvc.RegisterRefChecker(mihomoSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(ddnsSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(acmeSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(ingressSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(tunnelSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(agentSvc.CheckSecretReferences)
+	secretSvc.RegisterRefChecker(exposureSvc.FindSecretReferences)
 
 	return &Services{
 		Audit:         auditSvc,
@@ -664,6 +705,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		Ingress:       ingressSvc,
 		Tunnel:        tunnelSvc,
 		Agent:         agentSvc,
+		Exposure:      exposureSvc,
 		Traffic:       trafficSvc,
 	}, nil
 }
@@ -772,6 +814,9 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 	}
 	if svcs.Agent != nil {
 		svcs.Agent.RegisterRoutes(se)
+	}
+	if svcs.Exposure != nil {
+		svcs.Exposure.RegisterRoutes(se)
 	}
 	if svcs.Traffic != nil {
 		svcs.Traffic.RegisterRoutes(se)
