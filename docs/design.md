@@ -241,7 +241,7 @@ access: public              # public | basic_auth | lan_only
 - frp 引擎先在 ohmynet 内实现：把 podux 的 frpc 引擎移植到 `internal/tunnel/frpengine`（同一作者，Apache-2.0），去掉对 PocketBase 的依赖，以接口对外。接口稳定后再抽成 podux 与 ohmynet 共用的公开包；在此之前两边各自维护，podux 的修复需要手动同步。
 - podux 继续作为「只管 frp」的轻量版独立发布；ohmynet 提供从 podux 导入配置的功能。
 - frpc 到 frps 的连接由 ohmynet 用绑定物理网卡的解析器解析成 IP，并设置 `connectServerLocalIP` 绑定源地址；不支持 `proxyURL`。
-- **ohmynet-agent**（VPS 端）：单二进制，内嵌 frps，提供：frps 的配置与重启、frps 的统计数据、入站可达性探测。ohmynet 通过 HTTPS + 双向 TLS（或预共享 token）主动连接 agent。
+- **ohmynet-agent**（VPS 端）：单二进制，内嵌 frps，提供：frps 的配置与重启、frps 的统计数据、入站可达性探测。ohmynet 通过 HTTPS 主动连接 agent：agent 使用自签证书，ohmynet 固定其公钥（SPKI SHA-256）；首次配对用 agent 打印的一次性配对码换取长期 token，token 存入密钥库。修改 frps 配置走 Reconciler。
 
 ### 5.8 mihomo：配置托管
 
@@ -422,7 +422,8 @@ ohmynet/
 | **M2b 流量页面** | 移植 neko-master 全部流量页面（概览、域名、IP、代理、规则、设备、地区地图、实时）；设备名增强；mihomo/流量/GeoIP/Favicon 设置页；前端拆包（S4） | 日常看流量不再需要打开 neko-master，可以停用其容器（**M2b 实现与自测已完成，待验收**） |
 | **M3a 积木** | mihomo 托管块、ACME、ingress | 三者在隔离环境中端到端跑通；不写本机 mihomo，不使用真实 CA 或真实域名 |
 | **M3b frp** | frp 引擎（移植自 podux）、tunnel 模块、podux 导入、frps 地址自动写入 TUN 排除 | 在隔离环境中用 ohmynet 完成 podux 的日常功能；新增 frps 时 TUN 排除自动更新 |
-| **M3c 可达性** | ohmynet-agent、入站可达性探测、Exposure（`frp`/`ipv6`/`hybrid`/`auto`）及联动 | 用 ohmynet 替代 podux 暴露现有服务。在参考环境上实测需要用户另行批准 |
+| **M3c agent** | ohmynet-agent（内嵌 frps）、配对与认证、frps 配置管理（经 Reconciler）、入站可达性探测 | 在隔离环境中，配对 agent 并推送 frps 配置后，frpc 自动连通；netdiag 能报告指定端口从公网是否可达 |
+| **M3d 可达性** | Service、Exposure（`frp`/`ipv6`/`hybrid`/`auto`）及联动 | 用 ohmynet 替代 podux 暴露现有服务。在参考环境上实测需要用户另行批准 |
 | **M4 代理** | 订阅、编译、发布、控制台、按设备订阅、导入现有配置 | 用 ohmynet 管理现有的 mihomo 配置 |
 | **M5 设备** | 设备发现、光猫只读适配、拓扑 | 设备清单完整，光猫状态可见 |
 | **M6 进阶** | 链路诊断、MCP server、`port_forward` 策略、评估自研流量采集 | — |
@@ -431,6 +432,6 @@ ohmynet/
 
 1. ~~frp 引擎的共享方式~~：已决定（2026-12-10）先放在 ohmynet 内，见 §5.7。
 2. ingress 的 IPv6 对外端口选哪个，需要先实测运营商封锁了哪些端口（由 netdiag 完成）。
-3. VPS agent 与 ohmynet 之间的认证：双向 TLS 还是 token + TLS 证书固定？
+3. ~~VPS agent 与 ohmynet 之间的认证~~：已决定（2026-12-11）采用 TLS + SPKI 公钥固定 + 一次性配对码换 token，见 §5.7。
 4. 上游 neko-master 后续的改进如何跟进：记录移植基准版本（commit），定期比对上游变更，择需移植。
 5. 项目名称与 Docker 镜像名称。
