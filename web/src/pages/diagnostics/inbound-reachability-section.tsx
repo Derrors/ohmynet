@@ -114,7 +114,7 @@ export function InboundReachabilitySection({
     [agentsQuery.data],
   );
   const localTargets = React.useMemo(
-    () => targetsQuery.data?.items ?? [],
+    () => targetsQuery.data?.targets ?? [],
     [targetsQuery.data],
   );
 
@@ -157,7 +157,7 @@ export function InboundReachabilitySection({
         }),
       );
       setDialogOpen(false);
-      void queryClient.invalidateQueries({ queryKey: ["netdiag-latest"] });
+      void queryClient.invalidateQueries({ queryKey: ["netdiag"] });
     },
     onError: (err) => {
       setFormError(err instanceof APIError ? err.message : String(err));

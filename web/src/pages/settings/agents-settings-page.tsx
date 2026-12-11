@@ -143,6 +143,19 @@ function shortenSPKI(spki: string): string {
   return `${spki.slice(0, 18)}…${spki.slice(-8)}`;
 }
 
+function formatDiffValue(val: unknown): string {
+  if (val === undefined || val === null) return "-";
+  if (typeof val === "string") return val === "" ? "-" : val;
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  if (Array.isArray(val)) {
+    if (val.length === 0) return "-";
+    const formattedPorts = formatAllowPorts(val as FRPSAllowPort[]);
+    if (formattedPorts) return formattedPorts;
+    return JSON.stringify(val);
+  }
+  return JSON.stringify(val);
+}
+
 export function AgentsSettingsPage() {
   const { t, i18n } = useTranslation();
   const { user } = useAuth();
@@ -228,9 +241,9 @@ export function AgentsSettingsPage() {
     setBindPort(String(cfg?.bind_port ?? 7000));
     setVhostHTTPPort(String(cfg?.vhost_http_port ?? 0));
     setVhostHTTPSPort(String(cfg?.vhost_https_port ?? 0));
-    setSubdomainHost(cfg?.subdomain_host ?? "");
-    setTlsForce(cfg?.transport_tls_force ?? true);
-    setMaxPoolCount(String(cfg?.transport_max_pool_count ?? 5));
+    setSubdomainHost(cfg?.sub_domain_host ?? "");
+    setTlsForce(cfg?.tls_force ?? true);
+    setMaxPoolCount(String(cfg?.max_pool_count ?? 5));
     setMaxPortsPerClient(String(cfg?.max_ports_per_client ?? 0));
     setAllowPortsText(formatAllowPorts(cfg?.allow_ports));
     setLogLevel(cfg?.log_level || "info");
@@ -247,7 +260,7 @@ export function AgentsSettingsPage() {
         queryKey: ["agent-snapshots", selectedId],
       });
     }
-    void queryClient.invalidateQueries({ queryKey: ["tunnel-servers"] });
+    void queryClient.invalidateQueries({ queryKey: ["tunnel", "servers"] });
   };
 
   const pairMutation = useMutation({
@@ -432,9 +445,9 @@ export function AgentsSettingsPage() {
       bind_port: bp,
       vhost_http_port: hp,
       vhost_https_port: hsp,
-      subdomain_host: subdomainHost.trim(),
-      transport_tls_force: tlsForce,
-      transport_max_pool_count: pool > 0 ? pool : 5,
+      sub_domain_host: subdomainHost.trim(),
+      tls_force: tlsForce,
+      max_pool_count: pool > 0 ? pool : 5,
       allow_ports: parsedAllow,
       max_ports_per_client: maxP >= 0 ? maxP : 0,
       log_level: logLevel,
@@ -1343,10 +1356,10 @@ export function AgentsSettingsPage() {
                           </Badge>
                         </TableCell>
                         <TableCell className="font-mono text-xs text-muted-foreground">
-                          {d.before || "-"}
+                          {formatDiffValue(d.before)}
                         </TableCell>
                         <TableCell className="font-mono text-xs text-foreground">
-                          {d.after || "-"}
+                          {formatDiffValue(d.after)}
                         </TableCell>
                       </TableRow>
                     ))}

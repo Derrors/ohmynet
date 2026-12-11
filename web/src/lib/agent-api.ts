@@ -43,8 +43,8 @@ async function agentRequest<T>(
 export interface AgentPublicIPInfo {
   ipv4?: string[];
   ipv6?: string[];
-  has_ipv4: boolean;
-  has_ipv6: boolean;
+  ipv4_available: boolean;
+  ipv6_available: boolean;
 }
 
 export interface FRPSAllowPort {
@@ -57,9 +57,9 @@ export interface FRPSConfig {
   bind_port: number;
   vhost_http_port?: number;
   vhost_https_port?: number;
-  subdomain_host?: string;
-  transport_tls_force?: boolean;
-  transport_max_pool_count?: number;
+  sub_domain_host?: string;
+  tls_force?: boolean;
+  max_pool_count?: number;
   allow_ports?: FRPSAllowPort[];
   max_ports_per_client?: number;
   log_level?: string;
@@ -162,8 +162,8 @@ export interface DesiredFRPSConfigInput {
 export interface ConfigFieldDiff {
   field: string;
   action: "add" | "update" | "remove" | "unchanged";
-  before?: string;
-  after?: string;
+  before?: unknown;
+  after?: unknown;
 }
 
 export interface FRPSPlanPreview {
@@ -270,7 +270,7 @@ export interface LocalTargetOption {
 }
 
 export interface LocalTargetsResponse {
-  items: LocalTargetOption[];
+  targets: LocalTargetOption[];
   default_ipv6: string;
   default_ports: number[];
 }

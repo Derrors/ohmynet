@@ -57,7 +57,7 @@ const SAMPLE_AGENTS: AgentDTO[] = [
     last_seen: "2026-12-11T09:00:00Z",
     version: "v0.1.0",
     frp_version: "0.71.1",
-    public_ips: { ipv4: ["203.0.113.10"], has_ipv4: true, has_ipv6: false },
+    public_ips: { ipv4: ["203.0.113.10"], ipv4_available: true, ipv6_available: false },
     allow_private_probe_targets: true,
     frps_ca_cert_configured: true,
     frps_ca_changed_at: "2026-12-11T08:50:00Z",
@@ -88,13 +88,13 @@ const SAMPLE_AGENTS: AgentDTO[] = [
         bind_port: 7000,
         vhost_http_port: 80,
         vhost_https_port: 443,
-        transport_tls_force: true,
+        tls_force: true,
         log_level: "info",
       },
       auth_token_secret_id: "sec-frp-1",
       applied_config: {
         bind_port: 7000,
-        transport_tls_force: true,
+        tls_force: true,
         log_level: "info",
       },
       applied_auth_token_secret_id: "sec-frp-1",
@@ -113,7 +113,7 @@ const SAMPLE_AGENTS: AgentDTO[] = [
     enabled: true,
     status: "fingerprint_mismatch",
     last_error: "SPKI fingerprint mismatch",
-    public_ips: { has_ipv4: false, has_ipv6: false },
+    public_ips: { ipv4_available: false, ipv6_available: false },
     allow_private_probe_targets: false,
     frps_ca_cert_configured: true,
     created: "2026-12-11T00:00:00Z",
@@ -128,7 +128,7 @@ const SAMPLE_AGENTS: AgentDTO[] = [
     enabled: true,
     status: "auth_failed",
     last_error: "agent authentication failed",
-    public_ips: { has_ipv4: false, has_ipv6: false },
+    public_ips: { ipv4_available: false, ipv6_available: false },
     allow_private_probe_targets: false,
     frps_ca_cert_configured: true,
     created: "2026-12-11T00:00:00Z",
@@ -189,8 +189,14 @@ describe("AgentsSettingsPage", () => {
       current_configured: true,
       noop: false,
       diffs: [
-        { field: "bind_port", action: "update", before: "7000", after: "7001" },
-        { field: "auth.token", action: "unchanged", before: "<set>", after: "<unchanged>" },
+        { field: "bind_port", action: "update", before: 7000, after: 7001 },
+        { field: "tls_force", action: "update", before: true, after: false },
+        {
+          field: "allow_ports",
+          action: "add",
+          after: [{ start: 16000, end: 16100 }, { single: 8080 }],
+        },
+        { field: "auth_token", action: "unchanged", before: "set", after: "unchanged" },
       ],
     });
     const applySpy = vi.spyOn(agentApi, "applyFRPS").mockResolvedValue({
@@ -225,8 +231,10 @@ describe("AgentsSettingsPage", () => {
       expect(previewSpy).toHaveBeenCalledWith("ag-online");
     });
 
-    // Diff dialog shows bind_port change and confirm button calls applyFRPS
+    // Diff dialog shows typed bind_port, boolean tls_force, and formatted allow_ports array
     expect(await screen.findByText("bind_port")).toBeTruthy();
+    expect(screen.getByText("false")).toBeTruthy();
+    expect(screen.getByText("16000-16100, 8080")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "确认应用" }));
     await waitFor(() => {
       expect(applySpy).toHaveBeenCalledWith("ag-online", "plan-123");
