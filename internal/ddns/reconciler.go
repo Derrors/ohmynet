@@ -186,7 +186,7 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 			return err
 		}
 		if strings.TrimSpace(after.Owner) != "" {
-			return s.applyOwnedUpsert(ctx, after)
+			return s.applyOwnedChange(ctx, c)
 		}
 		p, err := s.buildProvider(ctx, after.ProviderID)
 		if err != nil {
@@ -207,6 +207,8 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 				rec.ID = existingList[0].ID
 			}
 		}
+		// 清除旧缓存，避免失败后 RevertChange 误读历史 remote_id。
+		_ = s.takeAppliedRemoteID(after.ProviderID, after.Zone, after.Name, after.Type)
 		updated, err := p.Upsert(ctx, rec)
 		if err != nil {
 			return err
@@ -220,7 +222,10 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 			return err
 		}
 		if strings.TrimSpace(before.Owner) != "" {
-			return s.applyOwnedDelete(ctx, before)
+			return s.applyOwnedDelete(ctx, before, true)
+		}
+		if strings.TrimSpace(before.RemoteID) == "" {
+			return nil
 		}
 		p, err := s.buildProvider(ctx, before.ProviderID)
 		if err != nil {
@@ -252,12 +257,20 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 		if err != nil {
 			return err
 		}
+		remoteID := strings.TrimSpace(after.RemoteID)
+		if remoteID == "" {
+			remoteID = strings.TrimSpace(s.takeAppliedRemoteID(after.ProviderID, after.Zone, after.Name, after.Type))
+		}
+		// 若本步从未成功写入远端，不得按名称盲删。
+		if remoteID == "" {
+			return nil
+		}
 		p, err := s.buildProvider(ctx, after.ProviderID)
 		if err != nil {
 			return err
 		}
 		return p.Delete(ctx, provider.Record{
-			ID:   after.RemoteID,
+			ID:   remoteID,
 			Zone: after.Zone,
 			Name: after.Name,
 			Type: after.Type,

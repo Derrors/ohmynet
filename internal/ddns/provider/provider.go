@@ -30,6 +30,8 @@ var (
 	ErrZoneNotFound = errors.New("dns zone not found")
 	// ErrRecordNotFound 表示远端服务商未找到目标 DNS 记录。
 	ErrRecordNotFound = errors.New("dns record not found")
+	// ErrRecordIDRequired 表示删除远端 DNS 记录时必须提供明确的记录 ID，禁止按名称盲删（M3d B1）。
+	ErrRecordIDRequired = errors.New("dns record ID is required for delete")
 )
 
 // Record 表示远端 DNS 服务商中的单条 A / AAAA 解析记录。

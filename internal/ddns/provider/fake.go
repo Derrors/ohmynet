@@ -283,26 +283,17 @@ func (p *FakeProvider) Delete(_ context.Context, rec Record) error {
 	if err := p.store.checkFault(p.providerID, FakeFaultOpDelete); err != nil {
 		return err
 	}
+	recordID := strings.TrimSpace(rec.ID)
+	if recordID == "" {
+		return ErrRecordIDRequired
+	}
 	p.store.mu.Lock()
 	defer p.store.mu.Unlock()
 	bucket := p.store.records[p.providerID]
 	if bucket == nil {
 		return nil
 	}
-	if rec.ID != "" {
-		delete(bucket, rec.ID)
-		return nil
-	}
-	normZone, fqdn, _, err := NormalizeZoneAndName(rec.Zone, rec.Name)
-	if err != nil {
-		return err
-	}
-	rt := strings.ToUpper(strings.TrimSpace(rec.Type))
-	for id, existing := range bucket {
-		if existing.Zone == normZone && existing.Name == fqdn && (rt == "" || existing.Type == rt) {
-			delete(bucket, id)
-		}
-	}
+	delete(bucket, recordID)
 	return nil
 }
 

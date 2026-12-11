@@ -438,14 +438,7 @@ func (p *AliyunProvider) Upsert(ctx context.Context, rec Record) (Record, error)
 func (p *AliyunProvider) Delete(ctx context.Context, rec Record) error {
 	recordID := strings.TrimSpace(rec.ID)
 	if recordID == "" {
-		existing, err := p.List(ctx, rec.Zone, rec.Name, rec.Type)
-		if err != nil {
-			return err
-		}
-		if len(existing) == 0 {
-			return nil
-		}
-		recordID = existing[0].ID
+		return ErrRecordIDRequired
 	}
 	var resp aliyunRecordIDResp
 	err := p.doAction(ctx, "DeleteDomainRecord", map[string]string{

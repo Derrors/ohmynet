@@ -73,6 +73,10 @@ type Service struct {
 	remoteIDMu       sync.Mutex
 	appliedRemoteIDs map[string]string
 
+	// ownedStepsMu 记录单次 owned ApplyChange 实际写入远端的变更详情，供 RevertChange 精确回滚（M3d B1）。
+	ownedStepsMu      sync.Mutex
+	ownedAppliedSteps map[string]ownedStepMutation
+
 	// localPersistHook 仅供单元测试注入「远端成功但本地落库失败」场景。
 	localPersistHook func(action string) error
 	// beforeSyncLockHook 与 onSyncLockedHook 仅供单元测试验证加锁重检与持锁键一致性。
@@ -136,6 +140,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		authoritativeDNSOverride: cfg.AuthoritativeDNSOverride,
 		recordLocks:              make(map[string]*sync.Mutex),
 		appliedRemoteIDs:         make(map[string]string),
+		ownedAppliedSteps:        make(map[string]ownedStepMutation),
 		zoneCache:                make(map[string]cachedProviderZones),
 	}
 
@@ -539,6 +544,26 @@ func (s *Service) UpdateIPSource(ctx context.Context, actor, ip, id string, in I
 			}
 			if wantFam != family {
 				return nil, fmt.Errorf("%w: cannot change family to IPv%d while referenced by %s record %s", ErrConflict, family, rr.Type, rr.Name)
+			}
+		}
+	}
+
+	// M3d M7 #3：若被外部模块（如 exposure.ipv6_ip_source）引用，禁止改为违反 A2 约束的 family 或 kind。
+	if family != rec.GetInt("family") || kind != rec.GetString("kind") {
+		s.refCheckersMu.RLock()
+		checkers := append([]ProviderRefChecker(nil), s.ipSourceRefCheckers...)
+		s.refCheckersMu.RUnlock()
+		for _, check := range checkers {
+			extRefs, extErr := check(ctx, id)
+			if extErr != nil {
+				return nil, fmt.Errorf("check external references for ip source %s: %w", id, extErr)
+			}
+			for _, er := range extRefs {
+				if er.Type == "exposure_ipv6_source" {
+					if family != 6 || (kind != ipsource.KindInterface && kind != ipsource.KindStatic) {
+						return nil, fmt.Errorf("%w: ip source is referenced by exposure %q (%s) and must stay IPv6 interface or static", ErrConflict, er.Name, er.ID)
+					}
+				}
 			}
 		}
 	}

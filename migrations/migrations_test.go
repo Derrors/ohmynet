@@ -815,3 +815,41 @@ func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 		t.Fatalf("expected unique violation on duplicate pending txt")
 	}
 }
+
+func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
+	app := newTestApp(t)
+
+	ipCol, err := app.FindCollectionByNameOrId(migrations.CollectionIPSources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manual := core.NewRecord(ipCol)
+	manual.Set("name", "manual-v6")
+	manual.Set("kind", "static")
+	manual.Set("family", 6)
+	manual.Set("config", `{"address":"2001:db8::1"}`)
+	if err := app.Save(manual); err != nil {
+		t.Fatal(err)
+	}
+	ownedUnref := core.NewRecord(ipCol)
+	ownedUnref.Set("name", "owned-unref")
+	ownedUnref.Set("kind", "static")
+	ownedUnref.Set("family", 4)
+	ownedUnref.Set("config", `{"address":"198.51.100.10"}`)
+	ownedUnref.Set("owned_by", "exposure:exp1")
+	if err := app.Save(ownedUnref); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := core.NewMigrationsRunner(app, core.AppMigrations)
+	if _, err := runner.Down(1); err != nil {
+		t.Fatalf("down M3d migration: %v", err)
+	}
+
+	if _, err := app.FindRecordById(migrations.CollectionIPSources, manual.Id); err != nil {
+		t.Fatalf("manual ip_source must survive M3d down migration, got: %v", err)
+	}
+	if _, err := app.FindRecordById(migrations.CollectionIPSources, ownedUnref.Id); err == nil {
+		t.Fatalf("S3: unreferenced owned ip_source should be deleted on M3d down migration")
+	}
+}

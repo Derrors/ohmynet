@@ -103,4 +103,22 @@ func TestProviderListZonesAndLongestMatch(t *testing.T) {
 	if _, ok := provider.MatchLongestZone("notexample.org", aliZones); ok {
 		t.Fatalf("expected notexample.org not to match example.org")
 	}
+
+	// 4. B1 #4: 所有服务商（fake / cloudflare / aliyun）对空 Record ID 的 Delete 均统一拒绝，禁止按名称盲删。
+	emptyRec := provider.Record{Zone: "example.com", Name: "app.example.com", Type: "A"}
+	fakeStore := provider.NewFakeStore()
+	seeded := fakeStore.Seed("p-fake", provider.Record{Zone: "example.com", Name: "app.example.com", Type: "A", Value: "203.0.113.9"})
+	fakeProv := provider.NewFakeProvider("p-fake", fakeStore)
+	if err := fakeProv.Delete(ctx, emptyRec); err != provider.ErrRecordIDRequired {
+		t.Fatalf("fake Delete(empty ID) expected ErrRecordIDRequired, got: %v", err)
+	}
+	if snap := fakeStore.Snapshot("p-fake"); len(snap) != 1 || snap[0].ID != seeded.ID {
+		t.Fatalf("fake Delete(empty ID) mutated remote store: %+v", snap)
+	}
+	if err := cfProv.Delete(ctx, emptyRec); err != provider.ErrRecordIDRequired {
+		t.Fatalf("cloudflare Delete(empty ID) expected ErrRecordIDRequired, got: %v", err)
+	}
+	if err := aliProv.Delete(ctx, emptyRec); err != provider.ErrRecordIDRequired {
+		t.Fatalf("aliyun Delete(empty ID) expected ErrRecordIDRequired, got: %v", err)
+	}
 }

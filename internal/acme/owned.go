@@ -144,34 +144,39 @@ func (s *Service) CertificateCoversHostname(_ context.Context, certID, hostname 
 
 // EnsureOwnedCertificate 幂等创建或复用属于指定所有者的证书记录（owned_by=owner, deploy_ingress=true）。
 // 仅准备记录而不自动触发首次签发；首次签发由 Exposure 的 Apply（经 Reconciler ApplyChange）触发（M3d §3）。
-func (s *Service) EnsureOwnedCertificate(_ context.Context, owner string, domains []string, accountID, dnsProviderID string) (*CertificateDTO, error) {
+func (s *Service) EnsureOwnedCertificate(ctx context.Context, owner string, domains []string, accountID, dnsProviderID string) (*CertificateDTO, error) {
+	dto, _, err := s.ensureOwnedCertificate(ctx, owner, domains, accountID, dnsProviderID)
+	return dto, err
+}
+
+func (s *Service) ensureOwnedCertificate(_ context.Context, owner string, domains []string, accountID, dnsProviderID string) (*CertificateDTO, bool, error) {
 	cleanOwner := strings.TrimSpace(owner)
 	if cleanOwner == "" {
-		return nil, fmt.Errorf("%w: owner is required", ErrInvalidInput)
+		return nil, false, fmt.Errorf("%w: owner is required", ErrInvalidInput)
 	}
 	normDomains, err := NormalizeDomains(domains)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	accID := strings.TrimSpace(accountID)
 	if _, err := s.findAccountRecord(accID); err != nil {
-		return nil, fmt.Errorf("%w: invalid acme account: %v", ErrInvalidInput, err)
+		return nil, false, fmt.Errorf("%w: invalid acme account: %v", ErrInvalidInput, err)
 	}
 	provID := strings.TrimSpace(dnsProviderID)
 	if _, err := s.findAndCheckDNSProvider(provID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var ownedRecs []*core.Record
 	if err := s.app.RecordQuery(col).
 		Where(dbx.HashExp{"owned_by": cleanOwner}).
 		OrderBy("created ASC", "id ASC").
 		All(&ownedRecs); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for _, r := range ownedRecs {
 		if slices.Equal(decodeDomains(r.GetString("domains")), normDomains) {
@@ -198,12 +203,12 @@ func (s *Service) EnsureOwnedCertificate(_ context.Context, owner string, domain
 			if changed {
 				if saveErr := s.app.Save(fresh); saveErr != nil {
 					recMu.Unlock()
-					return nil, fmt.Errorf("update owned certificate: %w", saveErr)
+					return nil, false, fmt.Errorf("update owned certificate: %w", saveErr)
 				}
 			}
 			dto := s.recordToCertificateDTO(fresh, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(), s.loadIngressHostnames())
 			recMu.Unlock()
-			return &dto, nil
+			return &dto, false, nil
 		}
 	}
 
@@ -218,10 +223,10 @@ func (s *Service) EnsureOwnedCertificate(_ context.Context, owner string, domain
 	rec.Set("export_dir", "")
 	rec.Set("owned_by", cleanOwner)
 	if err := s.app.Save(rec); err != nil {
-		return nil, fmt.Errorf("create owned certificate: %w", err)
+		return nil, false, fmt.Errorf("create owned certificate: %w", err)
 	}
 	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(), s.loadIngressHostnames())
-	return &dto, nil
+	return &dto, true, nil
 }
 
 // ReleaseOwnedCertificate 幂等删除指定所有者持有的证书及其私钥并热重载 ingress（M3d §3）。
@@ -350,15 +355,21 @@ func (s *Service) applyOwnedChangeIfApplicable(ctx context.Context, change recon
 		return true, nil
 	}
 
-	// 1. 幂等准备或复用同 owner + domains 的 owned 证书记录
-	certDTO, err := s.EnsureOwnedCertificate(ctx, after.Owner, after.Domains, after.AccountID, after.DNSProviderID)
+	// 1. 先清除同 key 的历史跟踪，仅当本步新建了证书记录时才登记供回滚释放（M3d M2）。
+	trackKey := ownedCertTrackKey(after.Owner, change.Target)
+	s.ownedCertMu.Lock()
+	delete(s.ownedAppliedCerts, trackKey)
+	s.ownedCertMu.Unlock()
+
+	certDTO, created, err := s.ensureOwnedCertificate(ctx, after.Owner, after.Domains, after.AccountID, after.DNSProviderID)
 	if err != nil {
 		return true, err
 	}
-	trackKey := ownedCertTrackKey(after.Owner, change.Target)
-	s.ownedCertMu.Lock()
-	s.ownedAppliedCerts[trackKey] = certDTO.ID
-	s.ownedCertMu.Unlock()
+	if created {
+		s.ownedCertMu.Lock()
+		s.ownedAppliedCerts[trackKey] = certDTO.ID
+		s.ownedCertMu.Unlock()
+	}
 
 	// 幂等重入保护：若该 owned 证书已经处于 valid 且未过期且叶子 SAN 完整覆盖目标域名，则不再重复签发
 	if certDTO.Status == StatusValid && len(after.Domains) > 0 {
@@ -395,32 +406,17 @@ func (s *Service) revertOwnedChangeIfApplicable(ctx context.Context, change reco
 		return true, nil
 	}
 
+	// M3d M2：只有本步新建了该证书记录时才释放；本步未新建（复用既有 valid/failed/expired 证书）回滚时必须保留。
 	trackKey := ownedCertTrackKey(after.Owner, change.Target)
 	s.ownedCertMu.Lock()
-	certID := s.ownedAppliedCerts[trackKey]
+	certID, wasCreatedByThisStep := s.ownedAppliedCerts[trackKey]
 	delete(s.ownedAppliedCerts, trackKey)
 	s.ownedCertMu.Unlock()
 
-	if certID == "" {
-		certID = after.CertID
+	if !wasCreatedByThisStep || certID == "" {
+		return true, nil
 	}
-	if certID != "" {
-		return true, s.ReleaseOwnedCertificate(ctx, after.Owner, certID)
-	}
-
-	// 兜底：按 owner + domains 查找并释放（幂等）
-	if normDomains, err := NormalizeDomains(after.Domains); err == nil {
-		if owned, lErr := s.ListOwned(ctx, after.Owner); lErr == nil {
-			for _, c := range owned {
-				if slices.Equal(c.Domains, normDomains) {
-					if rErr := s.ReleaseOwnedCertificate(ctx, after.Owner, c.ID); rErr != nil {
-						return true, rErr
-					}
-				}
-			}
-		}
-	}
-	return true, nil
+	return true, s.ReleaseOwnedCertificate(ctx, after.Owner, certID)
 }
 
 func ownedCertTrackKey(owner, target string) string {

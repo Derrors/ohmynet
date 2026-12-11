@@ -244,19 +244,20 @@ type OwnedRecordSpec struct {
 // ChangeState 存储在 reconcile.Change.Before / After 中的完整远端记录状态。
 // 当 Owner 非空时，ddns.ApplyChange / RevertChange 同步维护本地 dns_records 与 owned ip_sources。
 type ChangeState struct {
-	ProviderID       string `json:"provider_id"`
-	ProviderType     string `json:"provider_type"`
-	Zone             string `json:"zone"`
-	Name             string `json:"name"`
-	Type             string `json:"type"`
-	Value            string `json:"value"`
-	TTL              int    `json:"ttl"`
-	Proxied          bool   `json:"proxied,omitempty"`
-	RemoteID         string `json:"remote_id,omitempty"`
-	Owner            string `json:"owner,omitempty"`
-	SourceKind       string `json:"source_kind,omitempty"`
-	StaticIP         string `json:"static_ip,omitempty"`
-	ExistingSourceID string `json:"existing_source_id,omitempty"`
-	VerifyNS         bool   `json:"verify_ns,omitempty"`
-	LocalRecordID    string `json:"local_record_id,omitempty"`
+	ProviderID       string           `json:"provider_id"`
+	ProviderType     string           `json:"provider_type"`
+	Zone             string           `json:"zone"`
+	Name             string           `json:"name"`
+	Type             string           `json:"type"`
+	Value            string           `json:"value"`
+	TTL              int              `json:"ttl"`
+	Proxied          bool             `json:"proxied,omitempty"`
+	RemoteID         string           `json:"remote_id,omitempty"`
+	Owner            string           `json:"owner,omitempty"`
+	SourceKind       string           `json:"source_kind,omitempty"`
+	StaticIP         string           `json:"static_ip,omitempty"`
+	ExistingSourceID string           `json:"existing_source_id,omitempty"`
+	VerifyNS         bool             `json:"verify_ns,omitempty"`
+	LocalRecordID    string           `json:"local_record_id,omitempty"`
+	ExistingRemote   *provider.Record `json:"existing_remote,omitempty"` // M3d B1: 用户显式确认覆盖的远端未纳管记录快照
 }

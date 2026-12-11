@@ -56,6 +56,10 @@ func downM3dExposureCollections(app core.App) error {
 	}
 
 	if col, err := app.FindCollectionByNameOrId(CollectionIPSources); err == nil {
+		// S3：回退删除 owned_by 字段前，先清理未被引用的受管 ip_sources 行，避免降级后残留可手动修改的孤立行。
+		_, _ = app.DB().NewQuery(
+			"DELETE FROM ip_sources WHERE owned_by != '' AND id NOT IN (SELECT source FROM dns_records WHERE source != '')",
+		).Execute()
 		col.Fields.RemoveByName("owned_by")
 		col.RemoveIndex("idx_ip_sources_owned_by")
 		if err := app.Save(col); err != nil {

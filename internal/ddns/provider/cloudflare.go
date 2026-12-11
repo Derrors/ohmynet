@@ -270,25 +270,17 @@ func (p *CloudflareProvider) Upsert(ctx context.Context, rec Record) (Record, er
 
 // Delete 删除指定的 Cloudflare DNS 记录（幂等：若 rec.ID 为空则尝试先 List 定位）。
 func (p *CloudflareProvider) Delete(ctx context.Context, rec Record) error {
-	normZone, fqdn, _, err := NormalizeZoneAndName(rec.Zone, rec.Name)
+	recordID := strings.TrimSpace(rec.ID)
+	if recordID == "" {
+		return ErrRecordIDRequired
+	}
+	normZone, _, _, err := NormalizeZoneAndName(rec.Zone, rec.Name)
 	if err != nil {
 		return err
 	}
 	zoneID, err := p.resolveZoneID(ctx, normZone)
 	if err != nil {
 		return err
-	}
-
-	recordID := strings.TrimSpace(rec.ID)
-	if recordID == "" {
-		existing, err := p.List(ctx, normZone, fqdn, rec.Type)
-		if err != nil {
-			return err
-		}
-		if len(existing) == 0 {
-			return nil
-		}
-		recordID = existing[0].ID
 	}
 
 	var env cfEnvelope[struct {
