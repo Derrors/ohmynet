@@ -874,6 +874,23 @@ func TestM3aSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 		{"geoip", secret.KindProxy, false},
 		{"unknown", secret.KindProxy, false},
 		{"some_unknown_mod", secret.KindProxy, false},
+
+		// M5 D8: device kind 仅允许 device 模块解密，其他模块及未知模块一律拒绝。
+		{"device", secret.KindDevice, true},
+		{"device", secret.KindGeneric, false},
+		{"device", secret.KindMihomo, false},
+		{"device", secret.KindProxy, false},
+		{"proxy", secret.KindDevice, false},
+		{"ddns", secret.KindDevice, false},
+		{"acme", secret.KindDevice, false},
+		{"ingress", secret.KindDevice, false},
+		{"tunnel", secret.KindDevice, false},
+		{"agent", secret.KindDevice, false},
+		{"mihomo", secret.KindDevice, false},
+		{"mihomo_config", secret.KindDevice, false},
+		{"geoip", secret.KindDevice, false},
+		{"unknown", secret.KindDevice, false},
+		{"some_unknown_mod", secret.KindDevice, false},
 	}
 	for _, tc := range cases {
 		if got := secret.IsKindAllowedForModule(tc.module, tc.kind); got != tc.allowed {

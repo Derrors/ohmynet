@@ -454,18 +454,33 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		migrations.CollectionProxyRules,
 		migrations.CollectionProxyImports,
 		migrations.CollectionProxyDeviceSubscriptions,
+		migrations.CollectionDeviceObservations,
+		migrations.CollectionDeviceIgnoredMACs,
 	} {
 		if _, err := app.FindCollectionByNameOrId(colName); err != nil {
-			t.Fatalf("expected M4a/M4b collection %s: %v", colName, err)
+			t.Fatalf("expected M4/M5 collection %s: %v", colName, err)
 		}
 	}
 
-	// 验证回滚后再迁移可正常执行（含 M4b 至 M0 共 11 份迁移）。
+	// 验证 M5 devices 新增字段（1700000012）
+	if col, err := app.FindCollectionByNameOrId(migrations.CollectionDevices); err != nil {
+		t.Fatalf("devices collection missing: %v", err)
+	} else {
+		for _, f := range []string{"source", "confirmed", "discovered_ips", "hostname", "hostname_source", "mac_randomized", "first_seen", "vendor_source", "adapter_config", "adapter_status"} {
+			if col.Fields.GetByName(f) == nil {
+				t.Fatalf("devices missing M5 field %q", f)
+			}
+		}
+	}
+
+	// 验证回滚后再迁移可正常执行（含 M5 至 M0 共 12 份迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(11); err != nil {
+	if _, err := runner.Down(12); err != nil {
 		t.Fatalf("migration down: %v", err)
 	}
 	for _, colName := range []string{
+		migrations.CollectionDeviceIgnoredMACs,
+		migrations.CollectionDeviceObservations,
 		migrations.CollectionProxyDeviceSubscriptions,
 		migrations.CollectionProxyImports,
 		migrations.CollectionProxyRules,
@@ -900,9 +915,9 @@ func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	}
 
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	// 先回滚 M4b（1700000011）、M4a（1700000010）及 M3d 迁移（1700000009_m3d_exposure）。
-	if _, err := runner.Down(3); err != nil {
-		t.Fatalf("down M4b+M4a+M3d migrations: %v", err)
+	// 先回滚 M5（1700000012）、M4b（1700000011）、M4a（1700000010）及 M3d 迁移（1700000009_m3d_exposure）。
+	if _, err := runner.Down(4); err != nil {
+		t.Fatalf("down M5+M4b+M4a+M3d migrations: %v", err)
 	}
 
 	if _, err := app.FindRecordById(migrations.CollectionIPSources, manual.Id); err != nil {
@@ -910,5 +925,107 @@ func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	}
 	if _, err := app.FindRecordById(migrations.CollectionIPSources, ownedUnref.Id); err == nil {
 		t.Fatalf("S3: unreferenced owned ip_source should be deleted on M3d down migration")
+	}
+}
+
+// TestMigrationM5ExistingDevicesBackfilledAndConstraints 覆盖 M5 §7 #10：
+// 现有设备在 1700000012 迁移后自动回填 source=manual、confirmed=true（且已有 vendor 标为 manual）；
+// 同时验证 device_observations (mac, ip, source) 与 device_ignored_macs (mac) 唯一约束。
+func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
+	app := newTestApp(t)
+	runner := core.NewMigrationsRunner(app, core.AppMigrations)
+
+	// 先回退 M5（1700000012）模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
+	if _, err := runner.Down(1); err != nil {
+		t.Fatalf("down M5 migration: %v", err)
+	}
+	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	if err != nil {
+		t.Fatalf("find devices before M5: %v", err)
+	}
+	legacy1 := core.NewRecord(devCol)
+	legacy1.Set("name", "Legacy NAS")
+	legacy1.Set("kind", "host")
+	legacy1.Set("mac", "00:00:5e:00:53:10")
+	legacy1.Set("ips", `["192.168.1.10"]`)
+	legacy1.Set("vendor", "Custom Vendor")
+	if err := app.Save(legacy1); err != nil {
+		t.Fatalf("save legacy1: %v", err)
+	}
+	legacy2 := core.NewRecord(devCol)
+	legacy2.Set("name", "Legacy Phone")
+	legacy2.Set("kind", "client")
+	legacy2.Set("ips", `["192.168.1.20"]`)
+	if err := app.Save(legacy2); err != nil {
+		t.Fatalf("save legacy2: %v", err)
+	}
+
+	// 重新执行 M5 迁移，验证存量设备全部回填 source=manual、confirmed=true。
+	if _, err := runner.Up(); err != nil {
+		t.Fatalf("re-run M5 migration: %v", err)
+	}
+	for _, tc := range []struct {
+		id               string
+		wantVendorSource string
+	}{
+		{legacy1.Id, "manual"},
+		{legacy2.Id, ""},
+	} {
+		rec, err := app.FindRecordById(migrations.CollectionDevices, tc.id)
+		if err != nil {
+			t.Fatalf("find migrated device %s: %v", tc.id, err)
+		}
+		if rec.GetString("source") != "manual" || !rec.GetBool("confirmed") {
+			t.Fatalf("expected migrated device %s source=manual confirmed=true, got source=%q confirmed=%v",
+				tc.id, rec.GetString("source"), rec.GetBool("confirmed"))
+		}
+		if rec.GetString("vendor_source") != tc.wantVendorSource {
+			t.Fatalf("device %s vendor_source=%q, want %q", tc.id, rec.GetString("vendor_source"), tc.wantVendorSource)
+		}
+	}
+
+	// 验证 device_observations 唯一约束 (mac, ip, source)
+	obsCol, err := app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+	if err != nil {
+		t.Fatalf("find device_observations: %v", err)
+	}
+	o1 := core.NewRecord(obsCol)
+	o1.Set("mac", "00:00:5e:00:53:10")
+	o1.Set("ip", "192.168.1.10")
+	o1.Set("source", "neighbor")
+	if err := app.Save(o1); err != nil {
+		t.Fatalf("save obs1: %v", err)
+	}
+	oDup := core.NewRecord(obsCol)
+	oDup.Set("mac", "00:00:5e:00:53:10")
+	oDup.Set("ip", "192.168.1.10")
+	oDup.Set("source", "neighbor")
+	if err := app.Save(oDup); err == nil {
+		t.Fatalf("expected unique constraint error on duplicate (mac, ip, source)")
+	}
+	// 同 mac/ip 不同 source 允许并存
+	oDiffSrc := core.NewRecord(obsCol)
+	oDiffSrc.Set("mac", "00:00:5e:00:53:10")
+	oDiffSrc.Set("ip", "192.168.1.10")
+	oDiffSrc.Set("source", "mdns")
+	if err := app.Save(oDiffSrc); err != nil {
+		t.Fatalf("expected distinct source allowed, got: %v", err)
+	}
+
+	// 验证 device_ignored_macs 唯一约束 (mac)
+	ignCol, err := app.FindCollectionByNameOrId(migrations.CollectionDeviceIgnoredMACs)
+	if err != nil {
+		t.Fatalf("find device_ignored_macs: %v", err)
+	}
+	ig1 := core.NewRecord(ignCol)
+	ig1.Set("mac", "02:00:00:00:00:99")
+	ig1.Set("note", "guest phone")
+	if err := app.Save(ig1); err != nil {
+		t.Fatalf("save ignored mac: %v", err)
+	}
+	igDup := core.NewRecord(ignCol)
+	igDup.Set("mac", "02:00:00:00:00:99")
+	if err := app.Save(igDup); err == nil {
+		t.Fatalf("expected unique constraint error on duplicate ignored mac")
 	}
 }

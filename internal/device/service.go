@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
@@ -20,18 +21,25 @@ import (
 
 // ServiceConfig 配置设备服务依赖。
 type ServiceConfig struct {
-	App    core.App
-	Audit  *audit.Service
-	Logger *slog.Logger
+	App       core.App
+	Audit     *audit.Service
+	Logger    *slog.Logger
+	OUILookup OUILookupFunc
+	Clock     func() time.Time
 }
 
-// Service 管理受管设备清单（CRUD、唯一性校验与审计）。
+// Service 管理受管设备清单（CRUD、唯一性校验、发现观测合并、待确认与忽略流程及审计）。
 type Service struct {
-	app    core.App
-	audit  *audit.Service
-	logger *slog.Logger
+	app       core.App
+	audit     *audit.Service
+	logger    *slog.Logger
+	ouiLookup OUILookupFunc
+	now       func() time.Time
 
 	writeMu sync.Mutex
+
+	trafficHintMu       sync.RWMutex
+	unmatchedTrafficIPs []string
 }
 
 // NewService 创建设备管理服务。
@@ -43,14 +51,54 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	nowFn := cfg.Clock
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &Service{
-		app:    cfg.App,
-		audit:  cfg.Audit,
-		logger: logger,
+		app:       cfg.App,
+		audit:     cfg.Audit,
+		logger:    logger,
+		ouiLookup: cfg.OUILookup,
+		now:       nowFn,
 	}, nil
 }
 
-// List 按名称升序返回全部设备记录。
+// SetOUILookup 动态注入或替换 OUI 厂商查询函数。
+func (s *Service) SetOUILookup(fn OUILookupFunc) {
+	s.writeMu.Lock()
+	s.ouiLookup = fn
+	s.writeMu.Unlock()
+}
+
+func (s *Service) lookupOUI(mac string) string {
+	if s.ouiLookup == nil || mac == "" || IsRandomizedMAC(mac) {
+		return ""
+	}
+	return strings.TrimSpace(s.ouiLookup(mac))
+}
+
+func (s *Service) setUnmatchedTrafficIPs(ips []string) {
+	s.trafficHintMu.Lock()
+	if len(ips) == 0 {
+		s.unmatchedTrafficIPs = nil
+	} else {
+		s.unmatchedTrafficIPs = append([]string(nil), ips...)
+	}
+	s.trafficHintMu.Unlock()
+}
+
+// UnmatchedTrafficIPs 返回最近一轮发现中「有流量但邻居表与设备清单中不存在」的源 IP 提示列表（§3.1 #4）。
+func (s *Service) UnmatchedTrafficIPs() []string {
+	s.trafficHintMu.RLock()
+	defer s.trafficHintMu.RUnlock()
+	if len(s.unmatchedTrafficIPs) == 0 {
+		return []string{}
+	}
+	return append([]string(nil), s.unmatchedTrafficIPs...)
+}
+
+// List 按名称升序返回全部设备记录（并附带当前手动 IP 冲突提示）。
 func (s *Service) List(_ context.Context) ([]DeviceDTO, error) {
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDevices)
 	if err != nil {
@@ -64,6 +112,7 @@ func (s *Service) List(_ context.Context) ([]DeviceDTO, error) {
 	for _, r := range recs {
 		items = append(items, recordToDTO(r))
 	}
+	s.attachIPConflicts(items)
 	return items, nil
 }
 
@@ -80,11 +129,21 @@ func (s *Service) Get(_ context.Context, id string) (*DeviceDTO, error) {
 		}
 		return nil, ErrNotFound
 	}
-	dto := recordToDTO(rec)
-	return &dto, nil
+	items := []DeviceDTO{recordToDTO(rec)}
+	// 当需精确计算跨设备手动冲突时仅在设备有 MAC 时比对全表
+	if items[0].MAC != "" {
+		if all, lErr := s.List(context.Background()); lErr == nil {
+			for i := range all {
+				if all[i].ID == id {
+					return &all[i], nil
+				}
+			}
+		}
+	}
+	return &items[0], nil
 }
 
-// Create 新建设备记录，执行类型/MAC/IP 规范化、跨设备 MAC/IP 冲突校验并写入审计日志。
+// Create 新建手动设备记录，执行类型/MAC/IP 规范化、跨设备 MAC/IP 冲突校验并写入审计日志。
 func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) (*DeviceDTO, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
@@ -104,6 +163,10 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	ips, err := NormalizeIPs(in.IPs)
 	if err != nil {
 		return nil, err
+	}
+	vendor := strings.TrimSpace(in.Vendor)
+	if utf8.RuneCountInString(vendor) > maxVendorLength {
+		return nil, fmt.Errorf("%w: vendor exceeds %d characters", ErrInvalidInput, maxVendorLength)
 	}
 	notes := strings.TrimSpace(in.Notes)
 	if utf8.RuneCountInString(notes) > maxNotesLength {
@@ -125,11 +188,28 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 		return nil, err
 	}
 
+	randomized := IsRandomizedMAC(mac)
+	vendorSource := ""
+	if vendor != "" {
+		vendorSource = VendorSourceManual
+	} else if mac != "" && !randomized {
+		if v := s.lookupOUI(mac); v != "" {
+			vendor = truncateRunes(v, maxVendorLength)
+			vendorSource = VendorSourceOUI
+		}
+	}
+
 	rec := core.NewRecord(col)
 	rec.Set("name", name)
 	rec.Set("kind", kind)
 	rec.Set("mac", mac)
 	rec.Set("ips", ips)
+	rec.Set("discovered_ips", []DiscoveredIP{})
+	rec.Set("source", SourceManual)
+	rec.Set("confirmed", true)
+	rec.Set("mac_randomized", randomized)
+	rec.Set("vendor", vendor)
+	rec.Set("vendor_source", vendorSource)
 	rec.Set("notes", notes)
 	rec.Set("site", site)
 
@@ -138,6 +218,10 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 			return nil, fmt.Errorf("%w: MAC address %q is already in use", ErrConflict, mac)
 		}
 		return nil, fmt.Errorf("save device: %w", err)
+	}
+
+	if err := s.stripManualIPsFromOtherDiscoveredLocked(col, rec.Id, ips); err != nil {
+		s.logger.Warn("failed to strip manual IPs from other discovered devices", "device_id", rec.Id, "error", err)
 	}
 
 	dto := recordToDTO(rec)
@@ -181,6 +265,8 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 	kind := cur.Kind
 	mac := cur.MAC
 	ips := cur.IPs
+	vendor := cur.Vendor
+	vendorSource := cur.VendorSource
 	notes := cur.Notes
 	site := cur.Site
 
@@ -214,6 +300,18 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		}
 		ips = normIPs
 	}
+	if in.Vendor != nil {
+		v := strings.TrimSpace(*in.Vendor)
+		if utf8.RuneCountInString(v) > maxVendorLength {
+			return nil, fmt.Errorf("%w: vendor exceeds %d characters", ErrInvalidInput, maxVendorLength)
+		}
+		vendor = v
+		if vendor != "" {
+			vendorSource = VendorSourceManual
+		} else {
+			vendorSource = ""
+		}
+	}
 	if in.Notes != nil {
 		notes = strings.TrimSpace(*in.Notes)
 		if utf8.RuneCountInString(notes) > maxNotesLength {
@@ -234,15 +332,40 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 	rec.Set("name", name)
 	rec.Set("kind", kind)
 	rec.Set("mac", mac)
+	rec.Set("mac_randomized", IsRandomizedMAC(mac))
 	rec.Set("ips", ips)
+	rec.Set("vendor", vendor)
+	rec.Set("vendor_source", vendorSource)
 	rec.Set("notes", notes)
 	rec.Set("site", site)
+
+	// 若新设置的手动 IP 也在本设备的 discovered_ips 中，从 discovered_ips 清理避免重复。
+	if len(ips) > 0 {
+		dips := decodeDiscoveredIPsField(rec)
+		if len(dips) > 0 {
+			manualSet := make(map[string]struct{}, len(ips))
+			for _, ipItem := range ips {
+				manualSet[ipItem] = struct{}{}
+			}
+			kept := make([]DiscoveredIP, 0, len(dips))
+			for _, d := range dips {
+				if _, dup := manualSet[d.IP]; !dup {
+					kept = append(kept, d)
+				}
+			}
+			rec.Set("discovered_ips", kept)
+		}
+	}
 
 	if err := s.app.Save(rec); err != nil {
 		if isUniqueConstraintErr(err) {
 			return nil, fmt.Errorf("%w: MAC address %q is already in use", ErrConflict, mac)
 		}
 		return nil, fmt.Errorf("update device: %w", err)
+	}
+
+	if err := s.stripManualIPsFromOtherDiscoveredLocked(col, rec.Id, ips); err != nil {
+		s.logger.Warn("failed to strip manual IPs from other discovered devices", "device_id", rec.Id, "error", err)
 	}
 
 	dto := recordToDTO(rec)
@@ -341,34 +464,108 @@ func (s *Service) checkUniquenessLocked(col *core.Collection, excludeID, mac str
 	return nil
 }
 
+type storedAdapterConfig struct {
+	Adapter                string  `json:"adapter"`
+	Address                string  `json:"address"`
+	Username               string  `json:"username"`
+	PasswordSecretID       string  `json:"password_secret_id,omitempty"`
+	PollIntervalSec        int     `json:"poll_interval_sec"`
+	LowRxPowerThresholdDBm float64 `json:"low_rx_power_threshold_dbm"`
+	Enabled                bool    `json:"enabled"`
+}
+
+func decodeStoredAdapterConfig(r *core.Record) *storedAdapterConfig {
+	raw := strings.TrimSpace(r.GetString("adapter_config"))
+	if raw == "" || raw == "null" {
+		return nil
+	}
+	var cfg storedAdapterConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return nil
+	}
+	if cfg.Adapter == "" && cfg.Address == "" && cfg.Username == "" && cfg.PasswordSecretID == "" {
+		return nil
+	}
+	return &cfg
+}
+
+func decodeAdapterStatus(r *core.Record) *AdapterStatus {
+	raw := strings.TrimSpace(r.GetString("adapter_status"))
+	if raw == "" || raw == "null" {
+		return nil
+	}
+	var st AdapterStatus
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		return nil
+	}
+	if st.State == "" && st.LastReadAt == "" && st.ErrorCategory == "" {
+		return nil
+	}
+	return &st
+}
+
 func recordToDTO(r *core.Record) DeviceDTO {
 	kind := r.GetString("kind")
 	if kind == "" {
 		kind = KindClient
 	}
+	source := r.GetString("source")
+	confirmed := r.GetBool("confirmed")
+	if source == "" {
+		source = SourceManual
+		confirmed = true
+	}
 	ips := decodeStringArrayField(r, "ips")
 	if ips == nil {
 		ips = []string{}
 	}
+	discoveredIPs := decodeDiscoveredIPsField(r)
 	caps := decodeStringArrayField(r, "capabilities")
+	firstSeen := ""
+	if dt := r.GetDateTime("first_seen"); !dt.IsZero() {
+		firstSeen = dt.String()
+	}
 	lastSeen := ""
 	if dt := r.GetDateTime("last_seen"); !dt.IsZero() {
 		lastSeen = dt.String()
 	}
+
+	var adapterCfgView *AdapterConfigView
+	if sc := decodeStoredAdapterConfig(r); sc != nil {
+		adapterCfgView = &AdapterConfigView{
+			Adapter:                sc.Adapter,
+			Address:                sc.Address,
+			Username:               sc.Username,
+			PasswordSet:            strings.TrimSpace(sc.PasswordSecretID) != "",
+			PollIntervalSec:        sc.PollIntervalSec,
+			LowRxPowerThresholdDBm: sc.LowRxPowerThresholdDBm,
+			Enabled:                sc.Enabled,
+		}
+	}
+
 	return DeviceDTO{
-		ID:           r.Id,
-		Name:         r.GetString("name"),
-		Kind:         kind,
-		MAC:          r.GetString("mac"),
-		IPs:          ips,
-		Vendor:       r.GetString("vendor"),
-		Adapter:      r.GetString("adapter"),
-		Capabilities: caps,
-		LastSeen:     lastSeen,
-		Notes:        r.GetString("notes"),
-		Site:         r.GetString("site"),
-		Created:      r.GetDateTime("created").String(),
-		Updated:      r.GetDateTime("updated").String(),
+		ID:            r.Id,
+		Name:          r.GetString("name"),
+		Kind:          kind,
+		MAC:           r.GetString("mac"),
+		IPs:           ips,
+		DiscoveredIPs: discoveredIPs,
+		Source:        source,
+		Confirmed:     confirmed,
+		Hostname:      r.GetString("hostname"),
+		MACRandomized: r.GetBool("mac_randomized"),
+		Vendor:        r.GetString("vendor"),
+		VendorSource:  r.GetString("vendor_source"),
+		Adapter:       r.GetString("adapter"),
+		AdapterConfig: adapterCfgView,
+		AdapterStatus: decodeAdapterStatus(r),
+		Capabilities:  caps,
+		FirstSeen:     firstSeen,
+		LastSeen:      lastSeen,
+		Notes:         r.GetString("notes"),
+		Site:          r.GetString("site"),
+		Created:       r.GetDateTime("created").String(),
+		Updated:       r.GetDateTime("updated").String(),
 	}
 }
 

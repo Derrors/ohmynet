@@ -1,0 +1,867 @@
+package device
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+// ApplyObservations 将一轮发现观测按 M5 D1–D4 与 §3.2 规则原子合并到设备清单与观测表：
+//   - D1：永不改写用户维护的 name、kind、notes、手动 ips 以及手动设置过的 vendor；
+//   - D2：以 MAC 为设备主键归并 IPv4 与轮换中的 IPv6 隐私地址；超 TTL 仅移除 discovered_ips；
+//   - D3：未知且未被忽略的 MAC 创建 source=discovered、confirmed=false 的待确认设备；
+//   - D4：随机 MAC 标记 mac_randomized=true，不做 OUI 查询；
+//   - §3.2：同一 IP 只出现在一个设备的 discovered_ips；与另一设备手动 ips 冲突时以手动为准且不写入；
+//     mDNS hostname 优先于 SSDP；traffic 无 MAC 观测仅刷新已知 IP 的 last_seen，不创建新设备。
+func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput, opts MergeOptions) (*MergeResult, error) {
+	now := opts.Now.UTC()
+	if now.IsZero() {
+		now = s.now().UTC()
+	}
+	ipv4TTL := opts.IPv4TTL
+	if ipv4TTL <= 0 {
+		ipv4TTL = DefaultIPv4TTL
+	}
+	ipv6TTL := opts.IPv6TTL
+	if ipv6TTL <= 0 {
+		ipv6TTL = DefaultIPv6TTL
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	devCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	if err != nil {
+		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDevices, err)
+	}
+	obsCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+	if err != nil {
+		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDeviceObservations, err)
+	}
+
+	ignoredSet, err := s.loadIgnoredMACSetLocked()
+	if err != nil {
+		return nil, err
+	}
+
+	var allDevs []*core.Record
+	if err := s.app.RecordQuery(devCol).All(&allDevs); err != nil {
+		return nil, fmt.Errorf("load devices for merge: %w", err)
+	}
+
+	devByID := make(map[string]*core.Record, len(allDevs))
+	devByMAC := make(map[string]*core.Record, len(allDevs))
+	manualIPOwner := make(map[string]*core.Record, len(allDevs)*2)
+	discIPsByID := make(map[string][]DiscoveredIP, len(allDevs))
+	discIPOwner := make(map[string]string, len(allDevs)*2)
+	dirtyIDs := make(map[string]bool)
+
+	for _, rec := range allDevs {
+		devByID[rec.Id] = rec
+		if m, mErr := NormalizeMAC(rec.GetString("mac")); mErr == nil && m != "" {
+			devByMAC[m] = rec
+		}
+		for _, ipStr := range decodeStringArrayField(rec, "ips") {
+			if norm, ipErr := NormalizeIP(ipStr); ipErr == nil {
+				if _, exists := manualIPOwner[norm]; !exists {
+					manualIPOwner[norm] = rec
+				}
+			}
+		}
+		dips := decodeDiscoveredIPsField(rec)
+		discIPsByID[rec.Id] = dips
+		for _, d := range dips {
+			if d.IP != "" {
+				discIPOwner[d.IP] = rec.Id
+			}
+		}
+	}
+
+	res := &MergeResult{}
+	conflictKeySeen := make(map[string]bool)
+	unmatchedTrafficSet := make(map[string]struct{})
+	createdIDs := make(map[string]bool)
+
+	// 按非 traffic 观测优先处理，这样同轮先由邻居表建立 MAC->IP 映射，再由 traffic 刷新 last_seen。
+	ordered := make([]ObservationInput, len(obs))
+	copy(ordered, obs)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		ti := strings.ToLower(strings.TrimSpace(ordered[i].Source)) == ObsSourceTraffic
+		tj := strings.ToLower(strings.TrimSpace(ordered[j].Source)) == ObsSourceTraffic
+		return !ti && tj
+	})
+
+	for _, item := range ordered {
+		src := normalizeObsSource(item.Source)
+		if src == "" {
+			continue
+		}
+		obsAt := item.ObservedAt.UTC()
+		if obsAt.IsZero() {
+			obsAt = now
+		}
+
+		if src == ObsSourceTraffic {
+			ipNorm, fam, isLL, ok := NormalizeDiscoveryIP(item.IP)
+			if !ok || isLL || fam == 0 {
+				continue
+			}
+			var target *core.Record
+			if owner, exists := manualIPOwner[ipNorm]; exists {
+				target = owner
+			} else if ownerID, exists := discIPOwner[ipNorm]; exists {
+				target = devByID[ownerID]
+			}
+			if target == nil {
+				unmatchedTrafficSet[ipNorm] = struct{}{}
+				continue
+			}
+			_ = s.upsertObservationLocked(obsCol, target.GetString("mac"), ipNorm, ObsSourceTraffic, "", item.Detail, item.Interface, obsAt)
+			if advanceLastSeen(target, obsAt) {
+				dirtyIDs[target.Id] = true
+			}
+			if _, isManual := manualIPOwner[ipNorm]; !isManual {
+				updated, changed := upsertDiscoveredIP(discIPsByID[target.Id], ipNorm, fam, ObsSourceTraffic, obsAt)
+				if changed {
+					discIPsByID[target.Id] = updated
+					dirtyIDs[target.Id] = true
+				}
+			}
+			continue
+		}
+
+		// 非 traffic 来源（neighbor / mdns / ssdp）：尝试按 MAC 归并；
+		// 若 mDNS/SSDP 仅携带 IP（未附带 MAC），则通过已有设备的 IP 反查 MAC，绝不凭无 MAC 的 IP 建新设备。
+		mac := ""
+		if strings.TrimSpace(item.MAC) != "" {
+			if IsInvalidDiscoveryMAC(item.MAC) {
+				continue
+			}
+			m, mErr := NormalizeMAC(item.MAC)
+			if mErr != nil || m == "" {
+				continue
+			}
+			mac = m
+		}
+
+		ipNorm, fam, isLL, ipOK := NormalizeDiscoveryIP(item.IP)
+		linkLocal := ""
+		if isLL && ipOK {
+			linkLocal = ipNorm
+			ipNorm = ""
+			ipOK = false
+		}
+		if item.LinkLocalIP != "" {
+			if llNorm, _, llFlag, llOK := NormalizeDiscoveryIP(item.LinkLocalIP); llOK && llFlag {
+				linkLocal = llNorm
+			}
+		}
+
+		if mac == "" && ipOK {
+			if owner, exists := manualIPOwner[ipNorm]; exists {
+				mac = owner.GetString("mac")
+			} else if ownerID, exists := discIPOwner[ipNorm]; exists && devByID[ownerID] != nil {
+				mac = devByID[ownerID].GetString("mac")
+			}
+		}
+		if mac == "" {
+			continue
+		}
+
+		if ignoredSet[mac] {
+			res.IgnoredMACs++
+			continue
+		}
+
+		hostname := sanitizeHostname(item.Hostname)
+		detail := cloneDetailMap(item.Detail)
+		if linkLocal != "" {
+			if detail == nil {
+				detail = map[string]any{}
+			}
+			detail["link_local_ipv6"] = linkLocal
+		}
+
+		obsIP := ipNorm
+		if obsIP == "" && linkLocal != "" {
+			obsIP = linkLocal
+		}
+		_ = s.upsertObservationLocked(obsCol, mac, obsIP, src, hostname, detail, strings.TrimSpace(item.Interface), obsAt)
+
+		rec, exists := devByMAC[mac]
+		if !exists {
+			randomized := IsRandomizedMAC(mac)
+			vendor := ""
+			vendorSource := ""
+			if !randomized {
+				if v := s.lookupOUI(mac); v != "" {
+					vendor = truncateRunes(v, maxVendorLength)
+					vendorSource = VendorSourceOUI
+				}
+			}
+			rec = core.NewRecord(devCol)
+			rec.Set("name", defaultDiscoveredName(hostname, mac))
+			rec.Set("kind", KindClient)
+			rec.Set("mac", mac)
+			rec.Set("ips", []string{})
+			rec.Set("source", SourceDiscovered)
+			rec.Set("confirmed", false)
+			rec.Set("mac_randomized", randomized)
+			rec.Set("vendor", vendor)
+			rec.Set("vendor_source", vendorSource)
+			if hostname != "" {
+				rec.Set("hostname", hostname)
+				rec.Set("hostname_source", hostnameSourceForObs(src))
+			}
+			rec.Set("first_seen", obsAt)
+			rec.Set("last_seen", obsAt)
+			rec.Set("discovered_ips", []DiscoveredIP{})
+
+			if err := s.app.Save(rec); err != nil {
+				return nil, fmt.Errorf("create discovered device for %s: %w", mac, err)
+			}
+			devByID[rec.Id] = rec
+			devByMAC[mac] = rec
+			discIPsByID[rec.Id] = nil
+			createdIDs[rec.Id] = true
+			res.CreatedDevices++
+		} else {
+			// D1：严格只更新发现字段，绝不触碰 name、kind、notes、手动 ips、site。
+			randomized := IsRandomizedMAC(mac)
+			if rec.GetBool("mac_randomized") != randomized {
+				rec.Set("mac_randomized", randomized)
+				dirtyIDs[rec.Id] = true
+			}
+			if !randomized {
+				curVendor := strings.TrimSpace(rec.GetString("vendor"))
+				curVendorSrc := strings.TrimSpace(rec.GetString("vendor_source"))
+				// 仅当 vendor 为空或来源为 OUI 时允许刷新；用户手动维护过（manual 或存量非空）绝不覆盖。
+				if curVendor == "" || curVendorSrc == VendorSourceOUI {
+					if v := s.lookupOUI(mac); v != "" {
+						v = truncateRunes(v, maxVendorLength)
+						if v != curVendor || curVendorSrc != VendorSourceOUI {
+							rec.Set("vendor", v)
+							rec.Set("vendor_source", VendorSourceOUI)
+							dirtyIDs[rec.Id] = true
+						}
+					}
+				}
+			}
+			if hostname != "" && shouldReplaceHostname(rec.GetString("hostname"), rec.GetString("hostname_source"), hostname, src) {
+				rec.Set("hostname", hostname)
+				rec.Set("hostname_source", hostnameSourceForObs(src))
+				dirtyIDs[rec.Id] = true
+			}
+			if rec.GetDateTime("first_seen").IsZero() {
+				rec.Set("first_seen", obsAt)
+				dirtyIDs[rec.Id] = true
+			}
+			if advanceLastSeen(rec, obsAt) {
+				dirtyIDs[rec.Id] = true
+			}
+		}
+
+		if ipOK && ipNorm != "" {
+			if manualOwner, isManual := manualIPOwner[ipNorm]; isManual {
+				if manualOwner.Id != rec.Id {
+					// §3.2：手动 ips 与另一设备发现 IP 冲突，以手动为准，不写入 discovered_ips。
+					ck := ipNorm + "|" + rec.Id + "|" + manualOwner.Id
+					if !conflictKeySeen[ck] {
+						conflictKeySeen[ck] = true
+						res.Conflicts = append(res.Conflicts, IPConflict{
+							IP:                 ipNorm,
+							ManualDeviceID:     manualOwner.Id,
+							ManualDeviceName:   manualOwner.GetString("name"),
+							DiscoveredDeviceID: rec.Id,
+							DiscoveredMAC:      mac,
+						})
+					}
+				}
+			} else {
+				// §3.2：IP 换了 MAC 时从旧设备的 discovered_ips 移除并记一条 info 日志。
+				if prevOwnerID, owned := discIPOwner[ipNorm]; owned && prevOwnerID != rec.Id {
+					filtered, removed := removeDiscoveredIP(discIPsByID[prevOwnerID], ipNorm)
+					if removed {
+						discIPsByID[prevOwnerID] = filtered
+						dirtyIDs[prevOwnerID] = true
+						res.IPMoves++
+						s.logger.Info("discovered IP moved to another device",
+							"family", fam,
+							"from_device_id", prevOwnerID,
+							"to_device_id", rec.Id,
+						)
+					}
+				}
+				updated, changed := upsertDiscoveredIP(discIPsByID[rec.Id], ipNorm, fam, src, obsAt)
+				if changed {
+					discIPsByID[rec.Id] = updated
+					discIPOwner[ipNorm] = rec.Id
+					dirtyIDs[rec.Id] = true
+				}
+			}
+		}
+	}
+
+	// D2：按 TTL 淘汰所有设备的过期 discovered_ips（手动 ips 永不受 TTL 影响）。
+	for id, dips := range discIPsByID {
+		if len(dips) == 0 {
+			continue
+		}
+		kept, expired := pruneExpiredDiscoveredIPs(dips, now, ipv4TTL, ipv6TTL)
+		if expired > 0 {
+			discIPsByID[id] = kept
+			dirtyIDs[id] = true
+			res.ExpiredIPs += expired
+		}
+	}
+
+	for id := range dirtyIDs {
+		rec := devByID[id]
+		if rec == nil {
+			continue
+		}
+		dips := discIPsByID[id]
+		if dips == nil {
+			dips = []DiscoveredIP{}
+		}
+		rec.Set("discovered_ips", dips)
+		if err := s.app.Save(rec); err != nil {
+			return nil, fmt.Errorf("save merged device %s: %w", id, err)
+		}
+		if !createdIDs[id] {
+			res.UpdatedDevices++
+		}
+	}
+
+	if len(unmatchedTrafficSet) > 0 {
+		res.UnmatchedTrafficIPs = make([]string, 0, len(unmatchedTrafficSet))
+		for ip := range unmatchedTrafficSet {
+			res.UnmatchedTrafficIPs = append(res.UnmatchedTrafficIPs, ip)
+		}
+		sort.Strings(res.UnmatchedTrafficIPs)
+	}
+
+	s.setUnmatchedTrafficIPs(res.UnmatchedTrafficIPs)
+	return res, nil
+}
+
+// PruneOldObservations 清理超过 retentionDays 天（默认 30 天）的 device_observations 观测记录（M5 §2）。
+func (s *Service) PruneOldObservations(_ context.Context, retentionDays int) (int64, error) {
+	if retentionDays <= 0 {
+		retentionDays = DefaultObservationRetentionDays
+	}
+	cutoff := s.now().UTC().AddDate(0, 0, -retentionDays).Format("2006-01-02 15:04:05.000Z")
+	res, err := s.app.DB().NewQuery(`
+		DELETE FROM {{device_observations}}
+		WHERE [[last_seen]] != '' AND [[last_seen]] < {:cutoff}
+	`).Bind(dbx.Params{"cutoff": cutoff}).Execute()
+	if err != nil {
+		return 0, fmt.Errorf("prune old device observations: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// ListObservations 返回指定设备关联的原始观测记录（按 last_seen 降序）。
+func (s *Service) ListObservations(_ context.Context, deviceID string, limit int) ([]ObservationDTO, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return nil, ErrNotFound
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rec, err := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	obsCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+	if err != nil {
+		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDeviceObservations, err)
+	}
+
+	mac := strings.TrimSpace(rec.GetString("mac"))
+	var recs []*core.Record
+	if mac != "" {
+		if err := s.app.RecordQuery(obsCol).
+			Where(dbx.HashExp{"mac": mac}).
+			OrderBy("last_seen DESC", "id DESC").
+			Limit(int64(limit)).
+			All(&recs); err != nil {
+			return nil, fmt.Errorf("list observations by mac: %w", err)
+		}
+	} else {
+		ips := decodeStringArrayField(rec, "ips")
+		if len(ips) == 0 {
+			return []ObservationDTO{}, nil
+		}
+		vals := make([]any, 0, len(ips))
+		for _, ip := range ips {
+			vals = append(vals, ip)
+		}
+		if err := s.app.RecordQuery(obsCol).
+			Where(dbx.In("ip", vals...)).
+			OrderBy("last_seen DESC", "id DESC").
+			Limit(int64(limit)).
+			All(&recs); err != nil {
+			return nil, fmt.Errorf("list observations by ips: %w", err)
+		}
+	}
+
+	out := make([]ObservationDTO, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, observationRecordToDTO(r))
+	}
+	return out, nil
+}
+
+func (s *Service) upsertObservationLocked(
+	obsCol *core.Collection,
+	mac, ip, source, hostname string,
+	detail map[string]any,
+	iface string,
+	observedAt time.Time,
+) error {
+	var existing []*core.Record
+	if err := s.app.RecordQuery(obsCol).
+		Where(dbx.HashExp{"mac": mac, "ip": ip, "source": source}).
+		Limit(1).
+		All(&existing); err != nil {
+		return err
+	}
+
+	var rec *core.Record
+	if len(existing) > 0 {
+		rec = existing[0]
+		if hostname != "" {
+			rec.Set("hostname", hostname)
+		}
+		if iface != "" {
+			rec.Set("interface", truncateRunes(iface, 64))
+		}
+		if len(detail) > 0 {
+			merged := decodeMapField(rec, "detail")
+			if merged == nil {
+				merged = map[string]any{}
+			}
+			maps.Copy(merged, detail)
+			rec.Set("detail", boundDetailMap(merged))
+		}
+		if rec.GetDateTime("first_seen").IsZero() {
+			rec.Set("first_seen", observedAt)
+		}
+		if prev := rec.GetDateTime("last_seen").Time(); prev.IsZero() || observedAt.After(prev) {
+			rec.Set("last_seen", observedAt)
+		}
+	} else {
+		rec = core.NewRecord(obsCol)
+		rec.Set("mac", mac)
+		rec.Set("ip", ip)
+		rec.Set("source", source)
+		rec.Set("hostname", hostname)
+		rec.Set("interface", truncateRunes(iface, 64))
+		if len(detail) > 0 {
+			rec.Set("detail", boundDetailMap(detail))
+		}
+		rec.Set("first_seen", observedAt)
+		rec.Set("last_seen", observedAt)
+	}
+	return s.app.Save(rec)
+}
+
+func (s *Service) loadIgnoredMACSetLocked() (map[string]bool, error) {
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDeviceIgnoredMACs)
+	if err != nil {
+		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDeviceIgnoredMACs, err)
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).All(&recs); err != nil {
+		return nil, fmt.Errorf("list ignored macs: %w", err)
+	}
+	set := make(map[string]bool, len(recs))
+	for _, r := range recs {
+		if m, err := NormalizeMAC(r.GetString("mac")); err == nil && m != "" {
+			set[m] = true
+		}
+	}
+	return set, nil
+}
+
+// stripManualIPsFromOtherDiscoveredLocked 在用户手动分配 ips 后，立即从其他设备的 discovered_ips 中移除相同 IP（§3.2 手动优先）。
+func (s *Service) stripManualIPsFromOtherDiscoveredLocked(col *core.Collection, ownerID string, manualIPs []string) error {
+	if len(manualIPs) == 0 {
+		return nil
+	}
+	want := make(map[string]struct{}, len(manualIPs))
+	for _, ip := range manualIPs {
+		want[ip] = struct{}{}
+	}
+	var all []*core.Record
+	if err := s.app.RecordQuery(col).All(&all); err != nil {
+		return err
+	}
+	for _, r := range all {
+		if r.Id == ownerID {
+			continue
+		}
+		dips := decodeDiscoveredIPsField(r)
+		if len(dips) == 0 {
+			continue
+		}
+		kept := make([]DiscoveredIP, 0, len(dips))
+		changed := false
+		for _, d := range dips {
+			if _, hit := want[d.IP]; hit {
+				changed = true
+				continue
+			}
+			kept = append(kept, d)
+		}
+		if changed {
+			r.Set("discovered_ips", kept)
+			if err := s.app.Save(r); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// attachIPConflicts 计算并返回每个设备当前存在的「发现观测 IP 与另一设备手动 IP 冲突」提示（§3.2）。
+func (s *Service) attachIPConflicts(items []DeviceDTO) {
+	if len(items) == 0 {
+		return
+	}
+	manualOwner := make(map[string]DeviceDTO)
+	devIdxByMAC := make(map[string]int, len(items))
+	for i, d := range items {
+		if d.MAC != "" {
+			devIdxByMAC[d.MAC] = i
+		}
+		for _, ip := range d.IPs {
+			if norm, err := NormalizeIP(ip); err == nil {
+				manualOwner[norm] = d
+			}
+		}
+	}
+	if len(manualOwner) == 0 || len(devIdxByMAC) == 0 {
+		return
+	}
+
+	obsCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+	if err != nil {
+		return
+	}
+	cutoff := s.now().UTC().Add(-DefaultIPv4TTL).Format("2006-01-02 15:04:05.000Z")
+	var obsRecs []*core.Record
+	if err := s.app.RecordQuery(obsCol).
+		Where(dbx.NewExp("mac != '' AND ip != '' AND last_seen >= {:cutoff}", dbx.Params{"cutoff": cutoff})).
+		All(&obsRecs); err != nil {
+		return
+	}
+
+	seen := make(map[string]bool)
+	for _, o := range obsRecs {
+		mac := strings.TrimSpace(o.GetString("mac"))
+		ipNorm, _, isLL, ok := NormalizeDiscoveryIP(o.GetString("ip"))
+		if !ok || isLL || mac == "" {
+			continue
+		}
+		owner, isManual := manualOwner[ipNorm]
+		if !isManual {
+			continue
+		}
+		idx, hasDev := devIdxByMAC[mac]
+		if !hasDev || items[idx].ID == owner.ID {
+			continue
+		}
+		key := items[idx].ID + "|" + ipNorm + "|" + owner.ID
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		items[idx].IPConflicts = append(items[idx].IPConflicts, IPConflict{
+			IP:                 ipNorm,
+			ManualDeviceID:     owner.ID,
+			ManualDeviceName:   owner.Name,
+			DiscoveredDeviceID: items[idx].ID,
+			DiscoveredMAC:      mac,
+		})
+	}
+}
+
+func upsertDiscoveredIP(list []DiscoveredIP, ip string, family int, source string, seenAt time.Time) ([]DiscoveredIP, bool) {
+	seenStr := seenAt.UTC().Format(time.RFC3339)
+	out := make([]DiscoveredIP, len(list))
+	copy(out, list)
+
+	for i := range out {
+		if out[i].IP == ip {
+			changed := false
+			if out[i].Family != family {
+				out[i].Family = family
+				changed = true
+			}
+			prevTime, _ := time.Parse(time.RFC3339, out[i].LastSeen)
+			if prevTime.IsZero() || seenAt.After(prevTime) {
+				out[i].LastSeen = seenStr
+				changed = true
+			}
+			if source != "" && !slices.Contains(out[i].Sources, source) {
+				out[i].Sources = append(out[i].Sources, source)
+				sort.Strings(out[i].Sources)
+				changed = true
+			}
+			return out, changed
+		}
+	}
+
+	sources := []string{}
+	if source != "" {
+		sources = []string{source}
+	}
+	out = append(out, DiscoveredIP{
+		IP:       ip,
+		Family:   family,
+		LastSeen: seenStr,
+		Sources:  sources,
+	})
+	// 严格限制单个设备的 discovered_ips 条数上限（M5 §2），超出时淘汰最久未见的条目。
+	if len(out) > maxDiscoveredIPsPerDev {
+		sort.SliceStable(out, func(i, j int) bool {
+			ti, _ := time.Parse(time.RFC3339, out[i].LastSeen)
+			tj, _ := time.Parse(time.RFC3339, out[j].LastSeen)
+			if !ti.Equal(tj) {
+				return ti.After(tj)
+			}
+			return out[i].IP < out[j].IP
+		})
+		out = out[:maxDiscoveredIPsPerDev]
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Family != out[j].Family {
+			return out[i].Family < out[j].Family
+		}
+		return out[i].IP < out[j].IP
+	})
+	return out, true
+}
+
+func removeDiscoveredIP(list []DiscoveredIP, ip string) ([]DiscoveredIP, bool) {
+	kept := make([]DiscoveredIP, 0, len(list))
+	removed := false
+	for _, item := range list {
+		if item.IP == ip {
+			removed = true
+			continue
+		}
+		kept = append(kept, item)
+	}
+	return kept, removed
+}
+
+func pruneExpiredDiscoveredIPs(list []DiscoveredIP, now time.Time, ipv4TTL, ipv6TTL time.Duration) ([]DiscoveredIP, int) {
+	kept := make([]DiscoveredIP, 0, len(list))
+	expired := 0
+	for _, item := range list {
+		ts, err := time.Parse(time.RFC3339, item.LastSeen)
+		if err != nil || ts.IsZero() {
+			kept = append(kept, item)
+			continue
+		}
+		ttl := ipv4TTL
+		if item.Family == 6 {
+			ttl = ipv6TTL
+		}
+		if now.Sub(ts) > ttl {
+			expired++
+			continue
+		}
+		kept = append(kept, item)
+	}
+	return kept, expired
+}
+
+func normalizeObsSource(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case ObsSourceNeighbor:
+		return ObsSourceNeighbor
+	case ObsSourceMDNS:
+		return ObsSourceMDNS
+	case ObsSourceSSDP:
+		return ObsSourceSSDP
+	case ObsSourceTraffic:
+		return ObsSourceTraffic
+	default:
+		return ""
+	}
+}
+
+func hostnameSourceForObs(src string) string {
+	switch src {
+	case ObsSourceMDNS:
+		return HostnameSourceMDNS
+	case ObsSourceSSDP:
+		return HostnameSourceSSDP
+	default:
+		return ""
+	}
+}
+
+// shouldReplaceHostname 落实 §3.2：mDNS 主机名优先于 SSDP；仅作为建议，绝不写 name。
+func shouldReplaceHostname(curHost, curSrc, newHost, obsSource string) bool {
+	if newHost == "" {
+		return false
+	}
+	newSrc := hostnameSourceForObs(obsSource)
+	if curHost == "" {
+		return true
+	}
+	if newSrc == HostnameSourceMDNS {
+		return curHost != newHost || curSrc != HostnameSourceMDNS
+	}
+	if newSrc == HostnameSourceSSDP {
+		if curSrc == HostnameSourceMDNS {
+			return false
+		}
+		return curHost != newHost || curSrc != HostnameSourceSSDP
+	}
+	return false
+}
+
+func defaultDiscoveredName(hostname, mac string) string {
+	if hostname != "" {
+		return truncateRunes(hostname, maxNameLength)
+	}
+	clean := strings.ReplaceAll(mac, ":", "")
+	if len(clean) >= 6 {
+		return "Device-" + strings.ToUpper(clean[len(clean)-6:])
+	}
+	return "Device"
+}
+
+func sanitizeHostname(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimSuffix(s, ".")
+	s = strings.TrimSuffix(s, ".local")
+	s = strings.TrimSpace(s)
+	return truncateRunes(s, maxHostnameLength)
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if count >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
+}
+
+func advanceLastSeen(rec *core.Record, t time.Time) bool {
+	if t.IsZero() {
+		return false
+	}
+	prev := rec.GetDateTime("last_seen").Time()
+	if prev.IsZero() || t.After(prev) {
+		rec.Set("last_seen", t)
+		return true
+	}
+	return false
+}
+
+func cloneDetailMap(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	maps.Copy(out, in)
+	return out
+}
+
+func boundDetailMap(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(in)
+	if err == nil && len(b) <= maxObsDetailBytes {
+		return in
+	}
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make(map[string]any, len(in))
+	for _, k := range keys {
+		out[k] = in[k]
+		if cur, mErr := json.Marshal(out); mErr == nil && len(cur) > maxObsDetailBytes {
+			delete(out, k)
+			out["_truncated"] = true
+			break
+		}
+	}
+	return out
+}
+
+func decodeDiscoveredIPsField(r *core.Record) []DiscoveredIP {
+	raw := strings.TrimSpace(r.GetString("discovered_ips"))
+	if raw == "" || raw == "null" {
+		return []DiscoveredIP{}
+	}
+	var out []DiscoveredIP
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
+		return []DiscoveredIP{}
+	}
+	return out
+}
+
+func decodeMapField(r *core.Record, field string) map[string]any {
+	raw := strings.TrimSpace(r.GetString(field))
+	if raw == "" || raw == "null" {
+		return nil
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func observationRecordToDTO(r *core.Record) ObservationDTO {
+	var firstSeen, lastSeen string
+	if dt := r.GetDateTime("first_seen"); !dt.IsZero() {
+		firstSeen = dt.String()
+	}
+	if dt := r.GetDateTime("last_seen"); !dt.IsZero() {
+		lastSeen = dt.String()
+	}
+	return ObservationDTO{
+		ID:        r.Id,
+		MAC:       r.GetString("mac"),
+		IP:        r.GetString("ip"),
+		Source:    r.GetString("source"),
+		Hostname:  r.GetString("hostname"),
+		Detail:    decodeMapField(r, "detail"),
+		Interface: r.GetString("interface"),
+		FirstSeen: firstSeen,
+		LastSeen:  lastSeen,
+	}
+}

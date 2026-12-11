@@ -3,6 +3,7 @@ package device
 import (
 	"errors"
 	"net/http"
+	"strconv"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
 
@@ -15,11 +16,20 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	adminOnly := auth.RequireRole(auth.RoleAdmin)
 
 	se.Router.GET("/api/devices", s.handleList).Bind(userAuth)
+	se.Router.GET("/api/devices/ignored-macs", s.handleListIgnoredMACs).Bind(userAuth)
+	se.Router.POST("/api/devices/ignored-macs", s.handleIgnoreMAC).Bind(adminOnly)
+	se.Router.DELETE("/api/devices/ignored-macs/{id}", s.handleUnignoreMAC).Bind(adminOnly)
+
 	se.Router.GET("/api/devices/{id}", s.handleGet).Bind(userAuth)
+	se.Router.GET("/api/devices/{id}/observations", s.handleListObservations).Bind(userAuth)
 	se.Router.POST("/api/devices", s.handleCreate).Bind(adminOnly)
 	se.Router.PUT("/api/devices/{id}", s.handleUpdate).Bind(adminOnly)
 	se.Router.PATCH("/api/devices/{id}", s.handleUpdate).Bind(adminOnly)
 	se.Router.DELETE("/api/devices/{id}", s.handleDelete).Bind(adminOnly)
+
+	se.Router.POST("/api/devices/{id}/confirm", s.handleConfirm).Bind(adminOnly)
+	se.Router.POST("/api/devices/{id}/merge", s.handleMerge).Bind(adminOnly)
+	se.Router.POST("/api/devices/{id}/ignore", s.handleIgnoreDevice).Bind(adminOnly)
 }
 
 func (s *Service) handleList(e *core.RequestEvent) error {
@@ -29,8 +39,9 @@ func (s *Service) handleList(e *core.RequestEvent) error {
 	}
 	kinds := append([]string(nil), AllowedKinds...)
 	return e.JSON(http.StatusOK, map[string]any{
-		"items":         items,
-		"allowed_kinds": kinds,
+		"items":                 items,
+		"allowed_kinds":         kinds,
+		"unmatched_traffic_ips": s.UnmatchedTrafficIPs(),
 	})
 }
 
@@ -41,6 +52,23 @@ func (s *Service) handleGet(e *core.RequestEvent) error {
 		return writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
+}
+
+func (s *Service) handleListObservations(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	limit := 50
+	if raw := e.Request.URL.Query().Get("limit"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			limit = v
+		}
+	}
+	items, err := s.ListObservations(e.Request.Context(), id, limit)
+	if err != nil {
+		return writeDeviceError(e, err)
+	}
+	return e.JSON(http.StatusOK, map[string]any{
+		"items": items,
+	})
 }
 
 func (s *Service) handleCreate(e *core.RequestEvent) error {
@@ -71,6 +99,79 @@ func (s *Service) handleUpdate(e *core.RequestEvent) error {
 func (s *Service) handleDelete(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := s.Delete(e.Request.Context(), actorID(e), e.RealIP(), id); err != nil {
+		return writeDeviceError(e, err)
+	}
+	return e.NoContent(http.StatusNoContent)
+}
+
+func (s *Service) handleConfirm(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	var in ConfirmInput
+	if e.Request.ContentLength > 0 {
+		if err := e.BindBody(&in); err != nil {
+			return e.BadRequestError("invalid request body", nil)
+		}
+	}
+	item, err := s.Confirm(e.Request.Context(), actorID(e), e.RealIP(), id, in)
+	if err != nil {
+		return writeDeviceError(e, err)
+	}
+	return e.JSON(http.StatusOK, item)
+}
+
+func (s *Service) handleMerge(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	var in MergeDeviceInput
+	if err := e.BindBody(&in); err != nil {
+		return e.BadRequestError("invalid request body", nil)
+	}
+	item, err := s.MergeInto(e.Request.Context(), actorID(e), e.RealIP(), id, in.TargetDeviceID)
+	if err != nil {
+		return writeDeviceError(e, err)
+	}
+	return e.JSON(http.StatusOK, item)
+}
+
+func (s *Service) handleIgnoreDevice(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	var in IgnoreInput
+	if e.Request.ContentLength > 0 {
+		if err := e.BindBody(&in); err != nil {
+			return e.BadRequestError("invalid request body", nil)
+		}
+	}
+	item, err := s.IgnoreDevice(e.Request.Context(), actorID(e), e.RealIP(), id, in.Note)
+	if err != nil {
+		return writeDeviceError(e, err)
+	}
+	return e.JSON(http.StatusOK, item)
+}
+
+func (s *Service) handleListIgnoredMACs(e *core.RequestEvent) error {
+	items, err := s.ListIgnoredMACs(e.Request.Context())
+	if err != nil {
+		return writeDeviceError(e, err)
+	}
+	return e.JSON(http.StatusOK, map[string]any{
+		"items": items,
+	})
+}
+
+func (s *Service) handleIgnoreMAC(e *core.RequestEvent) error {
+	var in IgnoreMACInput
+	if err := e.BindBody(&in); err != nil {
+		return e.BadRequestError("invalid request body", nil)
+	}
+	item, err := s.IgnoreMAC(e.Request.Context(), actorID(e), e.RealIP(), in)
+	if err != nil {
+		return writeDeviceError(e, err)
+	}
+	return e.JSON(http.StatusCreated, item)
+}
+
+func (s *Service) handleUnignoreMAC(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	if err := s.UnignoreMAC(e.Request.Context(), actorID(e), e.RealIP(), id); err != nil {
 		return writeDeviceError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
