@@ -9,7 +9,7 @@ LDFLAGS := -s -w \
 	-X github.com/Derrors/ohmynet/internal/core/version.Commit=$(COMMIT) \
 	-X github.com/Derrors/ohmynet/internal/core/version.BuildTime=$(BUILD_TIME)
 
-.PHONY: web-install web-build build build-arm64 test lint dev clean
+.PHONY: web-install web-build build build-arm64 build-agent build-agent-amd64 build-agent-arm64 test lint dev clean
 
 web/node_modules: web/package.json web/pnpm-lock.yaml
 	cd web && pnpm install --frozen-lockfile
@@ -32,6 +32,18 @@ build: web-build
 build-arm64: web-build
 	mkdir -p bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/ohmynet-linux-arm64 ./cmd/ohmynet
+
+build-agent:
+	mkdir -p bin
+	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/ohmynet-agent ./cmd/ohmynet-agent
+
+build-agent-amd64:
+	mkdir -p bin
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/ohmynet-agent-linux-amd64 ./cmd/ohmynet-agent
+
+build-agent-arm64:
+	mkdir -p bin
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/ohmynet-agent-linux-arm64 ./cmd/ohmynet-agent
 
 test: web/node_modules
 	CGO_ENABLED=0 go test -count=1 ./...
