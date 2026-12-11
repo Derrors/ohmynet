@@ -139,7 +139,7 @@ func RedactYAMLForPreviewWithKey(key []byte, raw []byte) (string, error) {
 	}
 	stripCommentsRecursive(&doc)
 	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
-		redactYAMLNode(key, doc.Content[0], false)
+		redactYAMLNode(key, doc.Content[0], false, nil)
 	}
 	out, err := encodeYAMLNode(&doc)
 	if err != nil {
@@ -165,14 +165,38 @@ func stripCommentsRecursive(n *yaml.Node) {
 	}
 }
 
-func redactYAMLNode(key []byte, n *yaml.Node, redactAllScalars bool) {
+// isPublicHealthCheckURL 判断 URL 是否是不含 userinfo/query/fragment 的公开 http/https 探测地址（M4b §4 #2）。
+func isPublicHealthCheckURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	return u.User == nil && u.RawQuery == "" && u.Fragment == ""
+}
+
+// isExemptPublicHealthCheckURLPath 仅对 proxy-providers.<name>.health-check.url 与 proxy-groups[].url 放行公开无凭据探测 URL（M4b §4 #2）。
+func isExemptPublicHealthCheckURLPath(path []string) bool {
+	if len(path) == 3 && path[0] == "proxy-providers" && path[2] == "health-check" {
+		return true
+	}
+	if len(path) == 2 && path[0] == "proxy-groups" && path[1] == "[]" {
+		return true
+	}
+	return false
+}
+
+func redactYAMLNode(key []byte, n *yaml.Node, redactAllScalars bool, path []string) {
 	if n == nil {
 		return
 	}
 	switch n.Kind {
 	case yaml.DocumentNode:
 		for _, c := range n.Content {
-			redactYAMLNode(key, c, redactAllScalars)
+			redactYAMLNode(key, c, redactAllScalars, path)
 		}
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(n.Content); i += 2 {
@@ -180,18 +204,26 @@ func redactYAMLNode(key []byte, n *yaml.Node, redactAllScalars bool) {
 			vNode := n.Content[i+1]
 			keyNorm := NormalizeMihomoKey(kNode.Value)
 			if redactAllScalars || keyNorm == "header" || keyNorm == "headers" {
-				redactYAMLNode(key, vNode, true)
+				redactYAMLNode(key, vNode, true, append(path, keyNorm))
 				continue
 			}
-			if keyNorm == "url" || SensitiveRedactKeys[keyNorm] {
+			if keyNorm == "url" {
+				if vNode.Kind == yaml.ScalarNode && isExemptPublicHealthCheckURLPath(path) && isPublicHealthCheckURL(vNode.Value) {
+					continue
+				}
 				redactSubtreeScalars(key, vNode)
 				continue
 			}
-			redactYAMLNode(key, vNode, false)
+			if SensitiveRedactKeys[keyNorm] {
+				redactSubtreeScalars(key, vNode)
+				continue
+			}
+			redactYAMLNode(key, vNode, false, append(path, keyNorm))
 		}
 	case yaml.SequenceNode:
+		seqPath := append(path, "[]")
 		for _, item := range n.Content {
-			redactYAMLNode(key, item, redactAllScalars)
+			redactYAMLNode(key, item, redactAllScalars, seqPath)
 		}
 	case yaml.ScalarNode:
 		if redactAllScalars {

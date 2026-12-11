@@ -105,6 +105,7 @@ type ParsedImportBundle struct {
 	RuleProviders     []ImportedRuleProvider
 	Rules             []ImportedRule
 	ManagedDirect     []ManagedDirectRule
+	Layout            *ImportLayout
 	OrigFileProviders map[string][]byte
 	Compiled          *CompileOutput
 	Report            *ImportReport
@@ -400,6 +401,9 @@ func ParseConfigForImport(configYAML []byte, configDir string, opts ImportOption
 		report.UnreferencedFiles = findUnreferencedYAMLFiles(configDir, referencedPaths)
 	}
 
+	// 提取导入时的键序/空键/标量风格元数据（纯结构，不含敏感值，M4b §4 #1）。
+	bundle.Layout = ExtractImportLayout(body)
+
 	// 立即编译并执行语义往返比较（§6 #3）。
 	compileIn := bundle.ToCompileInput()
 	compiled, err := Compile(compileIn)
@@ -429,6 +433,7 @@ func ParseConfigForImport(configYAML []byte, configDir string, opts ImportOption
 func (b *ParsedImportBundle) ToCompileInput() CompileInput {
 	in := CompileInput{
 		ManagedDirectRules: b.ManagedDirect,
+		Layout:             b.Layout,
 	}
 	for _, mn := range b.ManualNodes {
 		in.ManualNodes = append(in.ManualNodes, CompileManualNodeInput{

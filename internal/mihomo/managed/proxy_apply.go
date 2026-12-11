@@ -332,6 +332,16 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 		if !mapsEqualString(origProvSHAs, spec.ExpectedProviderSHA256) {
 			return nil, fmt.Errorf("%w: provider files were modified externally since plan preview", ErrConfigModifiedExternally)
 		}
+		// M4b §4 #1 / A3：导入后首次 Apply 为 noop 时，若尚未建立基线 last_proxy_apply_sha256，则同步记录基线哈希，
+		// 使后续 D6 自动应用与设备订阅已部署记录补建均可正常衔接。
+		if strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")) == "" {
+			if freshInst, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id); findErr == nil {
+				freshInst.Set("last_proxy_apply_sha256", afterConfigSHA)
+				if saveErr := s.app.Save(freshInst); saveErr != nil {
+					s.logger.Warn("failed to initialize last_proxy_apply_sha256 on noop apply", "instance_id", inst.Id, "error", saveErr)
+				}
+			}
+		}
 	}
 
 	execCtx := context.WithValue(withActor(ctx, actor), proxyFullExecCtxKey{}, payload)

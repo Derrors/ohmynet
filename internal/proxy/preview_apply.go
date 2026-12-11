@@ -458,6 +458,13 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 		})
 	}
 
+	// M4b §4 #1：若受管 provider 文件无变更，且新旧 config.yaml 在 5 个接管键语义、键序、空键与托管 rule_direct 标记上完全一致
+	// （仅存在受管区内的普通注释差异），保持原 config.yaml 字节不变，使导入后首次预览 Plan 为 noop 且 redacted_config_diff 为空。
+	if equalStringMaps(curManagedProvSHAs, desiredProvSHAs) && semanticEqualManagedConfigs(curCfg, newCfgBytes) {
+		newCfgBytes = curCfg
+		afterCfgSHA = curCfgSHA
+	}
+
 	redactedDiff, err := RedactedUnifiedDiffWithKey(s.redactKey, "current/config.yaml", curCfg, "compiled/config.yaml", newCfgBytes)
 	if err != nil {
 		return nil, err
@@ -529,6 +536,9 @@ func (s *Service) assembleCompileInput(ctx context.Context, instanceID string) (
 	in := CompileInput{
 		PlaceholderKeywords: s.placeholderKeywords,
 		Now:                 s.now().UTC(),
+	}
+	if inst, err := s.findInstance(instanceID); err == nil {
+		in.Layout = decodeJSONField[*ImportLayout](inst, "proxy_import_layout")
 	}
 
 	srcRecs, err := s.listSourceRecords(instanceID)
@@ -727,13 +737,13 @@ func computeSectionChangeSummary(
 		out.Sources = []SourceDiffSummary{}
 	}
 
-	// 2. 策略组增删改统计
-	beforeGroups := extractGroupYAMLByName(beforeCfg)
-	afterGroups := extractGroupYAMLByName(afterCfg)
-	for name, aVal := range afterGroups {
-		if bVal, ok := beforeGroups[name]; !ok {
+	// 2. 策略组增删改统计（按 YAML 语义比较，键序/格式变化不误报为 groups_changed，M4b §4 #1）
+	beforeGroups := extractGroupNodesByName(beforeCfg)
+	afterGroups := extractGroupNodesByName(afterCfg)
+	for name, aNode := range afterGroups {
+		if bNode, ok := beforeGroups[name]; !ok {
 			out.GroupsAdded = append(out.GroupsAdded, name)
-		} else if bVal != aVal {
+		} else if !semanticEqualYAMLNode(bNode, aNode) {
 			out.GroupsChanged = append(out.GroupsChanged, name)
 		}
 	}
@@ -809,28 +819,6 @@ func extractNodeNamesFromProviderYAML(raw []byte) []string {
 	out := make([]string, 0, len(parsed.Nodes))
 	for _, n := range parsed.Nodes {
 		out = append(out, n.Name())
-	}
-	return out
-}
-
-func extractGroupYAMLByName(cfgYAML []byte) map[string]string {
-	out := make(map[string]string)
-	root, _, err := parseRootMappingWithLines(cfgYAML)
-	if err != nil {
-		return out
-	}
-	seq := findYAMLMapValue(root, "proxy-groups")
-	if seq == nil {
-		return out
-	}
-	for _, item := range seq.Content {
-		nameNode := findYAMLMapValue(item, "name")
-		if nameNode == nil || strings.TrimSpace(nameNode.Value) == "" {
-			continue
-		}
-		if b, err := encodeYAMLNode(item); err == nil {
-			out[strings.TrimSpace(nameNode.Value)] = string(b)
-		}
 	}
 	return out
 }

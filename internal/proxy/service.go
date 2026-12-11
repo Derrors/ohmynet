@@ -424,6 +424,10 @@ func (s *Service) OnInstanceConfigPathChanged(instanceID string) {
 		r.Set("round_trip_ok", false)
 		_ = s.app.Save(r)
 	}
+	if inst, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, id); findErr == nil {
+		inst.Set("proxy_import_layout", nil)
+		_ = s.app.Save(inst)
+	}
 }
 
 // FindSecretReferences 实现 secret.RefChecker：阻止删除仍被 proxy_sources 或 proxy_rule_providers 引用的密钥。

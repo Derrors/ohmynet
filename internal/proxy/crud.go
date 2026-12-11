@@ -1519,6 +1519,14 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 			}
 		}
 
+		// 保存导入时的键序与空键元数据到 mihomo_instances.proxy_import_layout（M4b §4 #1，纯结构不含凭据）。
+		if freshInst, findErr := txApp.FindRecordById(migrations.CollectionMihomoInstances, inst.Id); findErr == nil {
+			freshInst.Set("proxy_import_layout", bundle.Layout)
+			if saveErr := txApp.Save(freshInst); saveErr != nil {
+				return saveErr
+			}
+		}
+
 		// 保存 proxy_imports 报告
 		impCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxyImports)
 		if err != nil {

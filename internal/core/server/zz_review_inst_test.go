@@ -50,6 +50,19 @@ func TestZZReviewConfigPathChangeKeepsFull(t *testing.T) {
 // 回归测试（M3）：full 模式下禁止走 M3a 的整文件 PreviewRollback（应改用 proxy 快照回滚接口）。
 func TestZZReviewFullModeRejectsM3aRollback(t *testing.T) {
 	e := zzSetupFull(t)
+	// M4b §4 #1 起导入后首次 Apply 为 noop（不写盘不产生多余快照）；此处新增一条规则并 Apply 以产生真实快照。
+	if _, err := e.svcs.Proxy.CreateRule(e.ctx, "admin1", "192.0.2.1", e.instID, proxy.RuleInput{
+		Raw: "DOMAIN-SUFFIX,m3-rollback-check.example.com,DIRECT",
+	}); err != nil {
+		t.Fatalf("CreateRule: %v", err)
+	}
+	prev, err := e.svcs.Proxy.PreviewApply(e.ctx, e.instID)
+	if err != nil {
+		t.Fatalf("PreviewApply: %v", err)
+	}
+	if _, err := e.svcs.Proxy.ApplyPlan(e.ctx, "admin1", "192.0.2.1", e.instID, prev.PlanID); err != nil {
+		t.Fatalf("ApplyPlan: %v", err)
+	}
 	snaps, err := e.svcs.MihomoManaged.ListSnapshots(e.ctx, e.instID)
 	if err != nil || len(snaps) == 0 {
 		t.Fatalf("expected at least 1 snapshot, got len=%d err=%v", len(snaps), err)
