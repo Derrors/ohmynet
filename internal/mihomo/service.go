@@ -322,6 +322,10 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	if in.AutoApplySubscriptions != nil && *in.AutoApplySubscriptions {
 		return nil, fmt.Errorf("%w: auto_apply_subscriptions requires proxy_mode=full", ErrInvalidInput)
 	}
+	speedtestURL, err := ValidateSpeedtestURL(in.SpeedtestURL.Value, true)
+	if err != nil {
+		return nil, err
+	}
 
 	rec := core.NewRecord(col)
 	rec.Set("name", name)
@@ -333,6 +337,7 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	rec.Set("auto_apply_owned", autoApplyOwned)
 	rec.Set("proxy_mode", "off")
 	rec.Set("auto_apply_subscriptions", false)
+	rec.Set("speedtest_url", speedtestURL)
 	rec.Set("enabled", enabled)
 	rec.Set("collect_traffic", collectTraffic)
 
@@ -395,6 +400,14 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	if in.ReloadPath.Set {
 		reloadPath = strings.TrimSpace(in.ReloadPath.Value)
 	}
+	speedtestURL := rec.GetString("speedtest_url")
+	if in.SpeedtestURL.Set {
+		validated, vErr := ValidateSpeedtestURL(in.SpeedtestURL.Value, true)
+		if vErr != nil {
+			return nil, vErr
+		}
+		speedtestURL = validated
+	}
 
 	col := rec.Collection()
 	if exists, err := s.nameExists(col, name, rec.Id); err != nil {
@@ -441,6 +454,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	rec.Set("secret", secretID)
 	rec.Set("config_path", configPath)
 	rec.Set("reload_path", reloadPath)
+	rec.Set("speedtest_url", speedtestURL)
 	rec.Set("manage_config", finalManageConfig)
 	if in.AutoApplyOwned != nil {
 		rec.Set("auto_apply_owned", *in.AutoApplyOwned)
@@ -661,6 +675,7 @@ func (s *Service) recordToDTO(ctx context.Context, r *core.Record) InstanceDTO {
 		ProxyMode:              proxyMode,
 		AutoApplySubscriptions: r.GetBool("auto_apply_subscriptions"),
 		LastProxyApplySHA256:   r.GetString("last_proxy_apply_sha256"),
+		SpeedtestURL:           r.GetString("speedtest_url"),
 		Enabled:                r.GetBool("enabled"),
 		CollectTraffic:         r.GetBool("collect_traffic"),
 		Created:                r.GetString("created"),

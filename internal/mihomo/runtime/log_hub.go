@@ -1,0 +1,585 @@
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/mihomo"
+	"github.com/coder/websocket"
+)
+
+const (
+	// MaxLogBufferLines 为单实例内存环形日志缓冲的最大行数（不落库，§2.1）。
+	MaxLogBufferLines = 1000
+	// DefaultLogIdleDisconnect 为最后一个订阅者离开后延迟断开上游 WS 的时间（60 秒，§2.1）。
+	DefaultLogIdleDisconnect = 60 * time.Second
+	logSubChanSize           = 128
+)
+
+// LogEntry 表示单条经过 URL 脱敏的 mihomo 运行时日志（§2.1 / §2.3）。
+type LogEntry struct {
+	Seq     uint64 `json:"seq"`
+	Time    string `json:"time"`
+	Type    string `json:"type"`
+	Payload string `json:"payload"`
+}
+
+// LogSubscription 表示单个浏览器消费者对实例实时日志的订阅。
+type LogSubscription struct {
+	hub        *LogHub
+	instanceID string
+	id         uint64
+	minRank    int
+
+	mu       sync.Mutex
+	closed   bool
+	ch       chan LogEntry
+	unsubOne sync.Once
+}
+
+// C 返回只读日志通道。
+func (s *LogSubscription) C() <-chan LogEntry { return s.ch }
+
+// Unsubscribe 退订该日志流；若为最后一个订阅者，将在 IdleDisconnect（默认 60 秒）后自动断开上游 WS。
+func (s *LogSubscription) Unsubscribe() {
+	s.unsubOne.Do(func() {
+		s.hub.unsubscribe(s.instanceID, s.id)
+		s.closeChan()
+	})
+}
+
+func (s *LogSubscription) closeChan() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.closed = true
+		close(s.ch)
+	}
+}
+
+func (s *LogSubscription) deliver(entry LogEntry) {
+	if logLevelRank(entry.Type) < s.minRank {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	select {
+	case s.ch <- entry:
+	default:
+		// 慢消费者丢弃最旧一条再写入最新一条，绝不阻塞上游 WS 读取。
+		select {
+		case <-s.ch:
+		default:
+		}
+		select {
+		case s.ch <- entry:
+		default:
+		}
+	}
+}
+
+// LogHubTimer 抽象可取消定时器（便于单测注入可控时钟验证 60 秒断连，§6 #5）。
+type LogHubTimer interface {
+	Stop() bool
+}
+
+// LogHubOptions 配置实时日志共享 Hub。
+type LogHubOptions struct {
+	Client         *Client
+	Resolver       mihomo.ConfigResolver
+	Logger         *slog.Logger
+	RedactPayload  func(string) string
+	IdleDisconnect time.Duration
+	MaxBufferLines int
+	NowFn          func() time.Time
+	AfterFunc      func(d time.Duration, fn func()) LogHubTimer
+}
+
+// LogHub 为每个 mihomo 实例维护最多一条 /logs 上游 WS 连接（有订阅时才建连、无订阅 60s 后断开、内存最多 1000 行、入缓冲前脱敏 URL）。
+type LogHub struct {
+	client         *Client
+	resolver       mihomo.ConfigResolver
+	logger         *slog.Logger
+	redactPayload  func(string) string
+	idleDisconnect time.Duration
+	maxBufferLines int
+	nowFn          func() time.Time
+	afterFunc      func(d time.Duration, fn func()) LogHubTimer
+
+	mu      sync.Mutex
+	closed  bool
+	nextSub uint64
+	runners map[string]*logInstanceRunner
+}
+
+type logInstanceRunner struct {
+	hub        *LogHub
+	instanceID string
+
+	mu          sync.Mutex
+	subs        map[uint64]*LogSubscription
+	ring        []LogEntry
+	nextSeq     uint64
+	upstreamLv  string
+	idleTimer   LogHubTimer
+	idleGen     uint64
+	cancel      context.CancelFunc
+	done        chan struct{}
+	reloadCh    chan struct{}
+	activeClean func()
+	stopped     bool
+}
+
+// NewLogHub 创建 mihomo 实时日志共享 Hub。
+func NewLogHub(opts LogHubOptions) *LogHub {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	redactFn := opts.RedactPayload
+	if redactFn == nil {
+		redactFn = defaultRedactLogURLs
+	}
+	idle := opts.IdleDisconnect
+	if idle <= 0 {
+		idle = DefaultLogIdleDisconnect
+	}
+	maxBuf := opts.MaxBufferLines
+	if maxBuf <= 0 {
+		maxBuf = MaxLogBufferLines
+	}
+	nowFn := opts.NowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	afterFn := opts.AfterFunc
+	if afterFn == nil {
+		afterFn = func(d time.Duration, fn func()) LogHubTimer {
+			return time.AfterFunc(d, fn)
+		}
+	}
+	return &LogHub{
+		client:         opts.Client,
+		resolver:       opts.Resolver,
+		logger:         logger,
+		redactPayload:  redactFn,
+		idleDisconnect: idle,
+		maxBufferLines: maxBuf,
+		nowFn:          nowFn,
+		afterFunc:      afterFn,
+		runners:        make(map[string]*logInstanceRunner),
+	}
+}
+
+// Subscribe 订阅指定实例的脱敏实时日志，同时返回内存环形缓冲中符合该级别的历史日志快照。
+func (h *LogHub) Subscribe(instanceID, level string) (*LogSubscription, []LogEntry, error) {
+	if strings.TrimSpace(instanceID) == "" {
+		return nil, nil, fmt.Errorf("%w: instance id is required", ErrInvalidParam)
+	}
+	cleanLv, err := ValidateLogLevel(level)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return nil, nil, errors.New("mihomo log hub is closed")
+	}
+
+	h.nextSub++
+	sub := &LogSubscription{
+		hub:        h,
+		instanceID: instanceID,
+		id:         h.nextSub,
+		minRank:    logLevelRank(cleanLv),
+		ch:         make(chan LogEntry, logSubChanSize),
+	}
+
+	runner, ok := h.runners[instanceID]
+	if !ok {
+		ctx, cancel := context.WithCancel(context.Background())
+		runner = &logInstanceRunner{
+			hub:        h,
+			instanceID: instanceID,
+			subs:       map[uint64]*LogSubscription{sub.id: sub},
+			upstreamLv: cleanLv,
+			cancel:     cancel,
+			done:       make(chan struct{}),
+			reloadCh:   make(chan struct{}, 1),
+		}
+		h.runners[instanceID] = runner
+		go runner.run(ctx)
+		return sub, nil, nil
+	}
+
+	runner.mu.Lock()
+	if runner.idleTimer != nil {
+		runner.idleTimer.Stop()
+		runner.idleTimer = nil
+		runner.idleGen++
+	}
+	runner.subs[sub.id] = sub
+	history := runner.filteredHistoryLocked(sub.minRank)
+	// 若新订阅者请求了更详细的日志级别（如 debug < info），触发上游重连升级级别，保持每实例仅一条上游 WS。
+	if logLevelRank(cleanLv) < logLevelRank(runner.upstreamLv) {
+		runner.upstreamLv = cleanLv
+		runner.signalReloadLocked()
+	}
+	runner.mu.Unlock()
+
+	return sub, history, nil
+}
+
+// BufferedEntries 返回当前实例环形缓冲中保留的脱敏日志副本（供测试与诊断）。
+func (h *LogHub) BufferedEntries(instanceID string) []LogEntry {
+	h.mu.Lock()
+	runner := h.runners[instanceID]
+	h.mu.Unlock()
+	if runner == nil {
+		return nil
+	}
+	runner.mu.Lock()
+	defer runner.mu.Unlock()
+	out := make([]LogEntry, len(runner.ring))
+	copy(out, runner.ring)
+	return out
+}
+
+// ActiveRunnerCount 返回当前保活上游连接的实例数（供测试验证 60 秒空闲断连）。
+func (h *LogHub) ActiveRunnerCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.runners)
+}
+
+func (h *LogHub) unsubscribe(instanceID string, subID uint64) {
+	h.mu.Lock()
+	runner, ok := h.runners[instanceID]
+	h.mu.Unlock()
+	if !ok {
+		return
+	}
+
+	runner.mu.Lock()
+	delete(runner.subs, subID)
+	if len(runner.subs) == 0 && !runner.stopped {
+		if runner.idleTimer != nil {
+			runner.idleTimer.Stop()
+		}
+		runner.idleGen++
+		gen := runner.idleGen
+		runner.idleTimer = h.afterFunc(h.idleDisconnect, func() {
+			h.stopRunnerIfIdle(instanceID, runner, gen)
+		})
+	}
+	runner.mu.Unlock()
+}
+
+func (h *LogHub) stopRunnerIfIdle(instanceID string, target *logInstanceRunner, expectedGen uint64) {
+	h.mu.Lock()
+	cur, ok := h.runners[instanceID]
+	if !ok || cur != target {
+		h.mu.Unlock()
+		return
+	}
+	target.mu.Lock()
+	if len(target.subs) > 0 || target.idleGen != expectedGen || target.stopped {
+		target.mu.Unlock()
+		h.mu.Unlock()
+		return
+	}
+	target.stopped = true
+	target.idleTimer = nil
+	cancel := target.cancel
+	target.mu.Unlock()
+
+	delete(h.runners, instanceID)
+	h.mu.Unlock()
+
+	cancel()
+	<-target.done
+}
+
+// NotifyInstanceChanged 在实例配置变更时触发活跃日志流重连。
+func (h *LogHub) NotifyInstanceChanged(instanceID string) {
+	h.mu.Lock()
+	runner := h.runners[instanceID]
+	h.mu.Unlock()
+	if runner == nil {
+		return
+	}
+	runner.mu.Lock()
+	runner.signalReloadLocked()
+	runner.mu.Unlock()
+}
+
+// DisconnectInstance 强制断开指定实例的日志上游连接（供实例删除时调用）。
+func (h *LogHub) DisconnectInstance(instanceID string) {
+	h.mu.Lock()
+	runner, ok := h.runners[instanceID]
+	if ok {
+		delete(h.runners, instanceID)
+	}
+	h.mu.Unlock()
+	if !ok {
+		return
+	}
+	runner.stopAndCloseAll()
+}
+
+// Close 优雅关闭 LogHub 及其全部上游日志连接。
+func (h *LogHub) Close() {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	h.closed = true
+	runners := make([]*logInstanceRunner, 0, len(h.runners))
+	for _, r := range h.runners {
+		runners = append(runners, r)
+	}
+	h.runners = make(map[string]*logInstanceRunner)
+	h.mu.Unlock()
+
+	for _, r := range runners {
+		r.stopAndCloseAll()
+	}
+}
+
+func (r *logInstanceRunner) stopAndCloseAll() {
+	r.mu.Lock()
+	r.stopped = true
+	if r.idleTimer != nil {
+		r.idleTimer.Stop()
+		r.idleTimer = nil
+	}
+	subs := make([]*LogSubscription, 0, len(r.subs))
+	for _, s := range r.subs {
+		subs = append(subs, s)
+	}
+	r.subs = make(map[uint64]*LogSubscription)
+	cancel := r.cancel
+	r.mu.Unlock()
+
+	cancel()
+	<-r.done
+	for _, s := range subs {
+		s.closeChan()
+	}
+}
+
+func (r *logInstanceRunner) signalReloadLocked() {
+	select {
+	case r.reloadCh <- struct{}{}:
+	default:
+	}
+	if r.activeClean != nil {
+		r.activeClean()
+	}
+}
+
+func (r *logInstanceRunner) filteredHistoryLocked(minRank int) []LogEntry {
+	if len(r.ring) == 0 {
+		return nil
+	}
+	out := make([]LogEntry, 0, len(r.ring))
+	for _, ent := range r.ring {
+		if logLevelRank(ent.Type) >= minRank {
+			out = append(out, ent)
+		}
+	}
+	return out
+}
+
+func (r *logInstanceRunner) appendAndBroadcast(logType, rawPayload string) {
+	// §2.3：进入环形缓冲之前先做 URL 脱敏，确保带上游 token 的 provider URL 绝不留存于内存缓冲或推送给浏览器。
+	cleanPayload := r.hub.redactPayload(rawPayload)
+	cleanType := strings.ToLower(strings.TrimSpace(logType))
+	if cleanType == "" {
+		cleanType = "info"
+	}
+
+	r.mu.Lock()
+	r.nextSeq++
+	entry := LogEntry{
+		Seq:     r.nextSeq,
+		Time:    r.hub.nowFn().UTC().Format(time.RFC3339),
+		Type:    cleanType,
+		Payload: cleanPayload,
+	}
+	if len(r.ring) >= r.hub.maxBufferLines {
+		copy(r.ring, r.ring[1:])
+		r.ring[len(r.ring)-1] = entry
+	} else {
+		r.ring = append(r.ring, entry)
+	}
+	subs := make([]*LogSubscription, 0, len(r.subs))
+	for _, s := range r.subs {
+		subs = append(subs, s)
+	}
+	r.mu.Unlock()
+
+	for _, s := range subs {
+		s.deliver(entry)
+	}
+}
+
+func (r *logInstanceRunner) run(ctx context.Context) {
+	defer close(r.done)
+
+	attempt := 0
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-r.reloadCh:
+		default:
+		}
+
+		if r.hub.resolver == nil || r.hub.client == nil {
+			return
+		}
+		cfg, err := r.hub.resolver.ResolveConnectionConfig(ctx, r.instanceID)
+		if err != nil || cfg == nil || !cfg.Enabled {
+			if !r.waitBackoff(ctx, &attempt) {
+				return
+			}
+			continue
+		}
+
+		r.mu.Lock()
+		level := r.upstreamLv
+		sessCtx, sessCancel := context.WithCancel(ctx)
+		r.activeClean = sessCancel
+		r.mu.Unlock()
+
+		connectedOnce := r.runSession(sessCtx, cfg, level)
+
+		r.mu.Lock()
+		r.activeClean = nil
+		r.mu.Unlock()
+		sessCancel()
+
+		if ctx.Err() != nil {
+			return
+		}
+		if connectedOnce {
+			attempt = 0
+		}
+		select {
+		case <-r.reloadCh:
+			attempt = 0
+			continue
+		default:
+		}
+		if !r.waitBackoff(ctx, &attempt) {
+			return
+		}
+	}
+}
+
+func (r *logInstanceRunner) runSession(ctx context.Context, cfg *mihomo.ConnectionConfig, level string) bool {
+	conn, err := r.hub.client.DialLogsWS(ctx, cfg.ControllerURL, cfg.Secret, level)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = conn.CloseNow() }()
+
+	for {
+		msgType, data, err := conn.Read(ctx)
+		if err != nil {
+			return true
+		}
+		if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
+			continue
+		}
+		var frame struct {
+			Type    string `json:"type"`
+			Payload string `json:"payload"`
+		}
+		if err := json.Unmarshal(data, &frame); err != nil {
+			continue
+		}
+		r.appendAndBroadcast(frame.Type, frame.Payload)
+	}
+}
+
+func (r *logInstanceRunner) waitBackoff(ctx context.Context, attempt *int) bool {
+	delay := mihomo.CalculateBackoffDelay(*attempt, time.Second, 30*time.Second, true)
+	*attempt++
+	t := time.NewTimer(delay)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-r.reloadCh:
+		*attempt = 0
+		return true
+	case <-t.C:
+		return true
+	}
+}
+
+func logLevelRank(level string) int {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug":
+		return 0
+	case "info":
+		return 1
+	case "warning", "warn":
+		return 2
+	case "error":
+		return 3
+	case "silent":
+		return 4
+	default:
+		return 1
+	}
+}
+
+var defaultLogURLPattern = regexp.MustCompile(`(?i)\b(?:https?|tls|quic|h3|wss?|tcp|udp)://[^\s'"<>]+`)
+
+// defaultRedactLogURLs 为内置兜底 URL 脱敏器（去掉 userinfo 及 host 之后的 path/query/fragment）。
+func defaultRedactLogURLs(s string) string {
+	if !strings.Contains(s, "://") {
+		return s
+	}
+	return defaultLogURLPattern.ReplaceAllStringFunc(s, func(match string) string {
+		u, err := url.Parse(match)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return "[redacted-url]"
+		}
+		ep := u.EscapedPath()
+		hasSuffix := (ep != "" && ep != "/") || u.RawQuery != "" || u.Fragment != ""
+		if u.User == nil && !hasSuffix {
+			return match
+		}
+		var b strings.Builder
+		b.WriteString(u.Scheme)
+		b.WriteString("://")
+		if u.User != nil {
+			b.WriteString("[redacted]@")
+		}
+		b.WriteString(u.Host)
+		if hasSuffix {
+			b.WriteString("/[redacted]")
+		} else if ep == "/" {
+			b.WriteByte('/')
+		}
+		return b.String()
+	})
+}

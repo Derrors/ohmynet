@@ -16,6 +16,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
 
@@ -100,6 +101,8 @@ type ServiceConfig struct {
 	Secrets             SecretStore
 	Audit               audit.Recorder
 	MihomoConfig        MihomoConfigBridge
+	RuntimeConsole      RuntimeConsoleBridge
+	UserLookup          func(userID string) (tokenKey string, ok bool)
 	Notifier            Notifier
 	Fetcher             *SubscriptionFetcher
 	PlaceholderKeywords []string
@@ -108,7 +111,7 @@ type ServiceConfig struct {
 	Now                 func() time.Time
 }
 
-// Service 管理 M4a 代理配置（订阅、快照、手动节点、策略组、规则、导入往返校验、预览、Apply 与定时刷新）。
+// Service 管理 M4a/M4b 代理配置（订阅、快照、手动节点、策略组、规则、导入往返校验、预览、Apply、控制台与按设备订阅）。
 type Service struct {
 	app                 core.App
 	masterKey           *secret.MasterKey
@@ -116,12 +119,16 @@ type Service struct {
 	secrets             SecretStore
 	audit               audit.Recorder
 	mihomoConfig        MihomoConfigBridge
+	runtimeConsole      RuntimeConsoleBridge
+	userLookup          func(userID string) (tokenKey string, ok bool)
 	notifier            Notifier
 	fetcher             *SubscriptionFetcher
 	placeholderKeywords []string
 	logger              *slog.Logger
 	planTTL             time.Duration
 	now                 func() time.Time
+
+	console *consoleState
 
 	instLocksMu sync.Mutex
 	instLocks   map[string]*sync.Mutex
@@ -216,24 +223,29 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		secrets:             cfg.Secrets,
 		audit:               cfg.Audit,
 		mihomoConfig:        cfg.MihomoConfig,
+		runtimeConsole:      cfg.RuntimeConsole,
+		userLookup:          cfg.UserLookup,
 		notifier:            notifier,
 		fetcher:             fetcher,
 		placeholderKeywords: append([]string(nil), cfg.PlaceholderKeywords...),
 		logger:              logger,
 		planTTL:             planTTL,
 		now:                 nowFn,
+		console:             newConsoleState(),
 		instLocks:           make(map[string]*sync.Mutex),
 		plans:               make(map[string]*pendingProxyPlan),
 	}, nil
 }
 
-// InstanceProxyStatus 汇总单个 mihomo 实例的代理接管状态（供实例接管页与 Exposure 页展示）。
+// InstanceProxyStatus 汇总单个 mihomo 实例的代理接管状态（供实例接管页、控制台与 Exposure 页展示）。
 type InstanceProxyStatus struct {
 	InstanceID             string       `json:"instance_id"`
 	InstanceName           string       `json:"instance_name"`
 	ManageConfig           bool         `json:"manage_config"`
 	ProxyMode              string       `json:"proxy_mode"`
 	AutoApplySubscriptions bool         `json:"auto_apply_subscriptions"`
+	SpeedtestURL           string       `json:"speedtest_url,omitempty"`
+	EffectiveSpeedtestURL  string       `json:"effective_speedtest_url"`
 	LastProxyApplySHA256   string       `json:"last_proxy_apply_sha256,omitempty"`
 	CurrentConfigSHA256    string       `json:"current_config_sha256,omitempty"`
 	ExternallyModified     bool         `json:"externally_modified"`
@@ -253,12 +265,19 @@ func (s *Service) GetInstanceStatus(ctx context.Context, instanceID string) (*In
 		return nil, err
 	}
 	mode := normalizeProxyMode(inst.GetString("proxy_mode"))
+	speedtestURL := strings.TrimSpace(inst.GetString("speedtest_url"))
+	effectiveSpeedtestURL := speedtestURL
+	if effectiveSpeedtestURL == "" {
+		effectiveSpeedtestURL = mihomo.DefaultSpeedtestURL
+	}
 	st := &InstanceProxyStatus{
 		InstanceID:             inst.Id,
 		InstanceName:           inst.GetString("name"),
 		ManageConfig:           inst.GetBool("manage_config"),
 		ProxyMode:              mode,
 		AutoApplySubscriptions: inst.GetBool("auto_apply_subscriptions"),
+		SpeedtestURL:           speedtestURL,
+		EffectiveSpeedtestURL:  effectiveSpeedtestURL,
 		LastProxyApplySHA256:   strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")),
 	}
 
@@ -375,30 +394,59 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 	return s.GetInstanceStatus(ctx, inst.Id)
 }
 
-// UpdateInstanceSettings 更新实例级代理设置（目前为 auto_apply_subscriptions，D6）。
+// InstanceSettingsInput 表示实例级代理设置的部分更新输入（M4a D6 + M4b A2）。
+type InstanceSettingsInput struct {
+	AutoApplySubscriptions *bool   `json:"auto_apply_subscriptions,omitempty"`
+	SpeedtestURL           *string `json:"speedtest_url,omitempty"`
+}
+
+// UpdateInstanceSettings 更新实例级 auto_apply_subscriptions 设置（保留 M4a 既有签名兼容性）。
 func (s *Service) UpdateInstanceSettings(ctx context.Context, actor, ip, instanceID string, autoApplySubs bool) (*InstanceProxyStatus, error) {
+	return s.ApplyInstanceSettings(ctx, actor, ip, instanceID, InstanceSettingsInput{
+		AutoApplySubscriptions: &autoApplySubs,
+	})
+}
+
+// ApplyInstanceSettings 更新实例级代理设置（auto_apply_subscriptions 与 speedtest_url，M4b A2）。
+func (s *Service) ApplyInstanceSettings(ctx context.Context, actor, ip, instanceID string, in InstanceSettingsInput) (*InstanceProxyStatus, error) {
 	inst, err := s.findInstance(instanceID)
 	if err != nil {
 		return nil, err
 	}
-	if autoApplySubs && normalizeProxyMode(inst.GetString("proxy_mode")) != ProxyModeFull {
-		return nil, fmt.Errorf("%w: auto_apply_subscriptions requires proxy_mode=full", ErrReadOnlyMode)
+	if in.AutoApplySubscriptions == nil && in.SpeedtestURL == nil {
+		return nil, fmt.Errorf("%w: at least one setting field is required", ErrInvalidInput)
 	}
-	prev := inst.GetBool("auto_apply_subscriptions")
-	inst.Set("auto_apply_subscriptions", autoApplySubs)
+	detail := map[string]any{
+		"instance_name": inst.GetString("name"),
+	}
+	if in.AutoApplySubscriptions != nil {
+		autoApplySubs := *in.AutoApplySubscriptions
+		if autoApplySubs && normalizeProxyMode(inst.GetString("proxy_mode")) != ProxyModeFull {
+			return nil, fmt.Errorf("%w: auto_apply_subscriptions requires proxy_mode=full", ErrReadOnlyMode)
+		}
+		prev := inst.GetBool("auto_apply_subscriptions")
+		inst.Set("auto_apply_subscriptions", autoApplySubs)
+		detail["auto_apply_subscriptions"] = map[string]bool{"from": prev, "to": autoApplySubs}
+	}
+	if in.SpeedtestURL != nil {
+		cleanURL, vErr := mihomo.ValidateSpeedtestURL(*in.SpeedtestURL, true)
+		if vErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidInput, vErr)
+		}
+		prevURL := strings.TrimSpace(inst.GetString("speedtest_url"))
+		inst.Set("speedtest_url", cleanURL)
+		detail["speedtest_url"] = map[string]string{"from": prevURL, "to": cleanURL}
+	}
 	if err := s.app.Save(inst); err != nil {
-		return nil, fmt.Errorf("update auto_apply_subscriptions: %w", err)
+		return nil, fmt.Errorf("update proxy instance settings: %w", err)
 	}
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: "proxy.instance.settings",
 		Target: inst.Id,
 		Result: audit.ResultOK,
-		Detail: map[string]any{
-			"instance_name":            inst.GetString("name"),
-			"auto_apply_subscriptions": map[string]bool{"from": prev, "to": autoApplySubs},
-		},
-		IP: ip,
+		Detail: detail,
+		IP:     ip,
 	})
 	return s.GetInstanceStatus(ctx, inst.Id)
 }
@@ -484,6 +532,7 @@ func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, 
 		}
 	}
 	for _, colName := range []string{
+		migrations.CollectionProxyDeviceSubscriptions,
 		migrations.CollectionProxyImports,
 		migrations.CollectionProxyRules,
 		migrations.CollectionProxyRuleProviders,

@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
+	mihomoruntime "github.com/Derrors/ohmynet/internal/mihomo/runtime"
 	"github.com/Derrors/ohmynet/internal/proxy"
 )
 
@@ -180,4 +184,324 @@ func (a *managedFullModeProxyAdapter) OnManagedDirectRulesChanged(ctx context.Co
 		PlanError:           planErr,
 		ApplyError:          applyErr,
 	}, nil
+}
+
+// proxyRuntimeConsoleAdapter 将 internal/mihomo/runtime 客户端、LogHub 与 internal/mihomo.Hub
+// 适配为 proxy.RuntimeConsoleBridge（M4b D2/D3/A1），使 internal/proxy 无需导入 internal/mihomo/runtime。
+type proxyRuntimeConsoleAdapter struct {
+	mihomoSvc *mihomo.Service
+	client    *mihomoruntime.Client
+	logHub    *mihomoruntime.LogHub
+}
+
+func (a *proxyRuntimeConsoleAdapter) resolveConfig(ctx context.Context, instanceID string) (*mihomo.ConnectionConfig, error) {
+	if a.mihomoSvc == nil || a.client == nil {
+		return nil, proxy.ErrConsoleUnavailable
+	}
+	cfg, err := a.mihomoSvc.ResolveConnectionConfig(ctx, instanceID)
+	if err != nil {
+		if errors.Is(err, mihomo.ErrNotFound) {
+			return nil, proxy.ErrNotFound
+		}
+		return nil, err
+	}
+	if cfg == nil || !cfg.Enabled {
+		return nil, fmt.Errorf("%w: mihomo instance is disabled", proxy.ErrConflict)
+	}
+	return cfg, nil
+}
+
+func translateRuntimeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, mihomoruntime.ErrInvalidParam),
+		errors.Is(err, mihomoruntime.ErrEndpointForbidden),
+		errors.Is(err, mihomo.ErrInvalidInput):
+		return fmt.Errorf("%w: %v", proxy.ErrInvalidInput, err)
+	case errors.Is(err, mihomo.ErrNotFound):
+		return fmt.Errorf("%w: %v", proxy.ErrNotFound, err)
+	case errors.Is(err, mihomoruntime.ErrUpstreamStatus):
+		return fmt.Errorf("%w: %v", proxy.ErrUpstream, err)
+	default:
+		return fmt.Errorf("%w: %v", proxy.ErrUpstream, err)
+	}
+}
+
+func convertRuntimeProxyItem(in mihomoruntime.ProxyItem) proxy.ConsoleProxyItem {
+	var all []string
+	if len(in.All) > 0 {
+		all = append([]string(nil), in.All...)
+	}
+	return proxy.ConsoleProxyItem{
+		Name:     in.Name,
+		Type:     in.Type,
+		Now:      in.Now,
+		All:      all,
+		Delay:    in.Delay,
+		Alive:    in.Alive,
+		UDP:      in.UDP,
+		Provider: in.Provider,
+	}
+}
+
+func convertMihomoConnectionsSnapshot(snap *mihomo.Snapshot) *proxy.ConsoleConnectionsSnapshot {
+	if snap == nil {
+		return &proxy.ConsoleConnectionsSnapshot{Connections: []proxy.ConsoleConnectionItem{}}
+	}
+	out := &proxy.ConsoleConnectionsSnapshot{
+		InstanceID:  snap.InstanceID,
+		CapturedAt:  snap.ReceivedAt.UTC().Format(time.RFC3339),
+		Connections: []proxy.ConsoleConnectionItem{},
+	}
+	if snap.Data == nil {
+		return out
+	}
+	out.DownloadTotal = snap.Data.DownloadTotal
+	out.UploadTotal = snap.Data.UploadTotal
+	out.Memory = snap.Data.Memory
+	out.Connections = make([]proxy.ConsoleConnectionItem, 0, len(snap.Data.Connections))
+	for _, c := range snap.Data.Connections {
+		chains := append([]string(nil), c.Chains...)
+		if chains == nil {
+			chains = []string{}
+		}
+		out.Connections = append(out.Connections, proxy.ConsoleConnectionItem{
+			ID: c.ID,
+			Metadata: proxy.ConsoleConnectionMetadata{
+				Network:         c.Metadata.Network,
+				Type:            c.Metadata.Type,
+				SourceIP:        c.Metadata.SourceIP,
+				SourcePort:      c.Metadata.SourcePort,
+				DestinationIP:   c.Metadata.DestinationIP,
+				DestinationPort: c.Metadata.DestinationPort,
+				Host:            c.Metadata.Host,
+				SniffHost:       c.Metadata.SniffHost,
+				DNSMode:         c.Metadata.DNSMode,
+				Process:         c.Metadata.Process,
+				InboundName:     c.Metadata.InboundName,
+			},
+			Upload:      c.Upload,
+			Download:    c.Download,
+			Start:       c.Start,
+			Chains:      chains,
+			Rule:        c.Rule,
+			RulePayload: c.RulePayload,
+		})
+	}
+	return out
+}
+
+func (a *proxyRuntimeConsoleAdapter) GetProxies(ctx context.Context, instanceID string) (map[string]proxy.ConsoleProxyItem, error) {
+	cfg, err := a.resolveConfig(ctx, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := a.client.GetProxies(ctx, cfg.ControllerURL, cfg.Secret)
+	if err != nil {
+		return nil, translateRuntimeError(err)
+	}
+	out := make(map[string]proxy.ConsoleProxyItem, len(raw))
+	for k, v := range raw {
+		out[k] = convertRuntimeProxyItem(v)
+	}
+	return out, nil
+}
+
+func (a *proxyRuntimeConsoleAdapter) GetProxy(ctx context.Context, instanceID, name string) (*proxy.ConsoleProxyItem, error) {
+	cfg, err := a.resolveConfig(ctx, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	item, err := a.client.GetProxy(ctx, cfg.ControllerURL, cfg.Secret, name)
+	if err != nil {
+		return nil, translateRuntimeError(err)
+	}
+	out := convertRuntimeProxyItem(*item)
+	return &out, nil
+}
+
+func (a *proxyRuntimeConsoleAdapter) SelectProxy(ctx context.Context, instanceID, group, member string) error {
+	cfg, err := a.resolveConfig(ctx, instanceID)
+	if err != nil {
+		return err
+	}
+	return translateRuntimeError(a.client.SelectProxy(ctx, cfg.ControllerURL, cfg.Secret, group, member))
+}
+
+func (a *proxyRuntimeConsoleAdapter) DelayProxy(ctx context.Context, instanceID, name, testURL string, timeoutMS int) (int, error) {
+	cfg, err := a.resolveConfig(ctx, instanceID)
+	if err != nil {
+		return 0, err
+	}
+	res, err := a.client.DelayProxy(ctx, cfg.ControllerURL, cfg.Secret, name, testURL, timeoutMS)
+	if err != nil {
+		return 0, translateRuntimeError(err)
+	}
+	return res.Delay, nil
+}
+
+func (a *proxyRuntimeConsoleAdapter) DelayGroup(ctx context.Context, instanceID, group, testURL string, timeoutMS int) (map[string]int, error) {
+	cfg, err := a.resolveConfig(ctx, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	res, err := a.client.DelayGroup(ctx, cfg.ControllerURL, cfg.Secret, group, testURL, timeoutMS)
+	if err != nil {
+		return nil, translateRuntimeError(err)
+	}
+	return res, nil
+}
+
+func (a *proxyRuntimeConsoleAdapter) GetProxyProviders(ctx context.Context, instanceID string) (map[string]proxy.ConsoleProviderItem, error) {
+	cfg, err := a.resolveConfig(ctx, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := a.client.GetProxyProviders(ctx, cfg.ControllerURL, cfg.Secret)
+	if err != nil {
+		return nil, translateRuntimeError(err)
+	}
+	out := make(map[string]proxy.ConsoleProviderItem, len(raw))
+	for k, v := range raw {
+		nodes := make([]proxy.ConsoleProxyItem, 0, len(v.Proxies))
+		for _, p := range v.Proxies {
+			nodes = append(nodes, convertRuntimeProxyItem(p))
+		}
+		out[k] = proxy.ConsoleProviderItem{
+			Name:        v.Name,
+			VehicleType: v.VehicleType,
+			UpdatedAt:   v.UpdatedAt,
+			Count:       v.Count,
+			Proxies:     nodes,
+		}
+	}
+	return out, nil
+}
+
+func (a *proxyRuntimeConsoleAdapter) UpdateProxyProvider(ctx context.Context, instanceID, name string) error {
+	cfg, err := a.resolveConfig(ctx, instanceID)
+	if err != nil {
+		return err
+	}
+	return translateRuntimeError(a.client.UpdateProxyProvider(ctx, cfg.ControllerURL, cfg.Secret, name))
+}
+
+func (a *proxyRuntimeConsoleAdapter) HealthCheckProxyProvider(ctx context.Context, instanceID, name string) error {
+	cfg, err := a.resolveConfig(ctx, instanceID)
+	if err != nil {
+		return err
+	}
+	return translateRuntimeError(a.client.HealthCheckProxyProvider(ctx, cfg.ControllerURL, cfg.Secret, name))
+}
+
+func (a *proxyRuntimeConsoleAdapter) GetConnectionsSnapshot(ctx context.Context, instanceID string) (*proxy.ConsoleConnectionsSnapshot, error) {
+	if a.mihomoSvc == nil || a.mihomoSvc.Hub() == nil {
+		return nil, proxy.ErrConsoleUnavailable
+	}
+	snap, err := a.mihomoSvc.Hub().GetConnectionsSnapshot(ctx, instanceID)
+	if err != nil {
+		return nil, translateRuntimeError(err)
+	}
+	return convertMihomoConnectionsSnapshot(snap), nil
+}
+
+func (a *proxyRuntimeConsoleAdapter) GetConnectionsForDeleteCheck(ctx context.Context, instanceID string) (*proxy.ConsoleConnectionsSnapshot, error) {
+	if a.mihomoSvc == nil || a.mihomoSvc.Hub() == nil {
+		return nil, proxy.ErrConsoleUnavailable
+	}
+	snap, err := a.mihomoSvc.Hub().GetConnectionsForDeleteCheck(ctx, instanceID)
+	if err != nil {
+		return nil, translateRuntimeError(err)
+	}
+	return convertMihomoConnectionsSnapshot(snap), nil
+}
+
+func (a *proxyRuntimeConsoleAdapter) DeleteConnection(ctx context.Context, instanceID, connID string) error {
+	cfg, err := a.resolveConfig(ctx, instanceID)
+	if err != nil {
+		return err
+	}
+	return translateRuntimeError(a.client.DeleteConnection(ctx, cfg.ControllerURL, cfg.Secret, connID))
+}
+
+func (a *proxyRuntimeConsoleAdapter) DeleteAllConnections(ctx context.Context, instanceID string) error {
+	cfg, err := a.resolveConfig(ctx, instanceID)
+	if err != nil {
+		return err
+	}
+	return translateRuntimeError(a.client.DeleteAllConnections(ctx, cfg.ControllerURL, cfg.Secret))
+}
+
+func (a *proxyRuntimeConsoleAdapter) InvalidateConnectionsCache(instanceID string) {
+	if a.mihomoSvc != nil && a.mihomoSvc.Hub() != nil {
+		a.mihomoSvc.Hub().InvalidateConnectionsCache(instanceID)
+	}
+}
+
+func (a *proxyRuntimeConsoleAdapter) SubscribeLogs(instanceID, level string) ([]proxy.ConsoleLogEntry, proxy.ConsoleLogSubscription, error) {
+	if a.logHub == nil {
+		return nil, nil, proxy.ErrConsoleUnavailable
+	}
+	sub, hist, err := a.logHub.Subscribe(instanceID, level)
+	if err != nil {
+		return nil, nil, translateRuntimeError(err)
+	}
+	backlog := make([]proxy.ConsoleLogEntry, 0, len(hist))
+	for _, h := range hist {
+		backlog = append(backlog, proxy.ConsoleLogEntry{
+			Seq:     h.Seq,
+			Time:    h.Time,
+			Type:    h.Type,
+			Payload: h.Payload,
+		})
+	}
+	adapter := &consoleLogSubAdapter{
+		sub:  sub,
+		ch:   make(chan proxy.ConsoleLogEntry, 128),
+		quit: make(chan struct{}),
+	}
+	go func() {
+		defer close(adapter.ch)
+		for {
+			select {
+			case <-adapter.quit:
+				return
+			case ent, ok := <-sub.C():
+				if !ok {
+					return
+				}
+				select {
+				case adapter.ch <- proxy.ConsoleLogEntry{
+					Seq:     ent.Seq,
+					Time:    ent.Time,
+					Type:    ent.Type,
+					Payload: ent.Payload,
+				}:
+				case <-adapter.quit:
+					return
+				}
+			}
+		}
+	}()
+	return backlog, adapter, nil
+}
+
+type consoleLogSubAdapter struct {
+	sub  *mihomoruntime.LogSubscription
+	ch   chan proxy.ConsoleLogEntry
+	quit chan struct{}
+	once sync.Once
+}
+
+func (a *consoleLogSubAdapter) C() <-chan proxy.ConsoleLogEntry {
+	return a.ch
+}
+
+func (a *consoleLogSubAdapter) Unsubscribe() {
+	a.once.Do(func() {
+		close(a.quit)
+		a.sub.Unsubscribe()
+	})
 }

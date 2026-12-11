@@ -3,6 +3,7 @@ package proxy
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
@@ -73,6 +74,9 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.POST(instBase+"/apply", s.handleApplyPlan).Bind(adminOnly)
 	se.Router.GET(instBase+"/config-snapshots", s.handleListConfigSnapshots).Bind(userAuth)
 	se.Router.POST(instBase+"/config-snapshots/{snapId}/preview-rollback", s.handlePreviewRollback).Bind(adminOnly)
+
+	// M4b：运行时控制台路由（D1/D2/D3）
+	s.registerConsoleRoutes(se, userAuth, adminOnly)
 }
 
 func (s *Service) handleValidateRule(e *core.RequestEvent) error {
@@ -125,13 +129,11 @@ func (s *Service) handleSwitchProxyMode(e *core.RequestEvent) error {
 
 func (s *Service) handleUpdateInstanceSettings(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
-	var body struct {
-		AutoApplySubscriptions bool `json:"auto_apply_subscriptions"`
-	}
+	var body InstanceSettingsInput
 	if err := e.BindBody(&body); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	st, err := s.UpdateInstanceSettings(e.Request.Context(), requestActor(e), e.RealIP(), id, body.AutoApplySubscriptions)
+	st, err := s.ApplyInstanceSettings(e.Request.Context(), requestActor(e), e.RealIP(), id, body)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -563,8 +565,13 @@ func (s *Service) statusForError(err error) int {
 		errors.Is(err, ErrExternalModification),
 		errors.Is(err, ErrPlanExpired):
 		return http.StatusConflict
-	case errors.Is(err, ErrVerifyFailed):
+	case errors.Is(err, ErrRateLimited):
+		return http.StatusTooManyRequests
+	case errors.Is(err, ErrVerifyFailed),
+		errors.Is(err, ErrUpstream):
 		return http.StatusBadGateway
+	case errors.Is(err, ErrConsoleUnavailable):
+		return http.StatusServiceUnavailable
 	default:
 		return http.StatusInternalServerError
 	}
@@ -577,7 +584,19 @@ func (s *Service) writeError(e *core.RequestEvent, err error) error {
 		return e.NotFoundError(err.Error(), nil)
 	case http.StatusBadRequest:
 		return e.BadRequestError(err.Error(), nil)
-	case http.StatusConflict, http.StatusBadGateway:
+	case http.StatusTooManyRequests:
+		var rlErr *RateLimitError
+		retryAfter := 60
+		if errors.As(err, &rlErr) && rlErr.RetryAfterSeconds > 0 {
+			retryAfter = rlErr.RetryAfterSeconds
+		}
+		e.Response.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		return e.JSON(http.StatusTooManyRequests, map[string]any{
+			"code":        http.StatusTooManyRequests,
+			"message":     err.Error(),
+			"retry_after": retryAfter,
+		})
+	case http.StatusConflict, http.StatusBadGateway, http.StatusServiceUnavailable:
 		body := map[string]any{
 			"code":    status,
 			"message": err.Error(),

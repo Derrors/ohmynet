@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +37,10 @@ const (
 	DefaultReconnectBase = 5 * time.Second
 	// DefaultReconnectMax 为断线重连最大退避间隔（与 neko-master 一致：60 秒）。
 	DefaultReconnectMax = 60 * time.Second
+	// DefaultHubSnapshotFreshness 为复用 Hub WS 缓存快照的最大鲜度（M4b A1：5 秒）。
+	DefaultHubSnapshotFreshness = 5 * time.Second
+	// DefaultFallbackConnectionsTTL 为 HTTP 回退快照的每实例缓存时间（M4b A1：10 秒）。
+	DefaultFallbackConnectionsTTL = 10 * time.Second
 )
 
 // ConnectionConfig 描述连接单个 mihomo 实例所需的运行时配置（明文 secret 仅在建连时按需解析）。
@@ -127,6 +132,18 @@ type HubOptions struct {
 	HeartbeatTimeout  time.Duration
 	ReconnectBase     time.Duration
 	ReconnectMax      time.Duration
+	NowFn             func() time.Time
+}
+
+type fallbackConnCacheEntry struct {
+	snap      Snapshot
+	fetchedAt time.Time
+}
+
+type fallbackConnCall struct {
+	done chan struct{}
+	snap Snapshot
+	err  error
 }
 
 // Hub 为每个 MihomoInstance 维护最多一条 /connections WebSocket 订阅并扇出给多个消费者。
@@ -138,6 +155,7 @@ type Hub struct {
 	heartbeatTimeout  time.Duration
 	reconnectBase     time.Duration
 	reconnectMax      time.Duration
+	nowFn             func() time.Time
 
 	mu       sync.Mutex
 	closed   bool
@@ -145,6 +163,10 @@ type Hub struct {
 	runners  map[string]*instanceRunner
 	statDrop map[string]*atomic.Int64
 	statRec  map[string]*atomic.Int64
+
+	fbMu       sync.Mutex
+	fbCache    map[string]fallbackConnCacheEntry
+	fbInflight map[string]*fallbackConnCall
 }
 
 type instanceRunner struct {
@@ -161,6 +183,7 @@ type instanceRunner struct {
 	stateMu       sync.RWMutex
 	connected     bool
 	lastMessageAt time.Time
+	latestSnap    *Snapshot
 	lastError     string
 	lastErrorCode string
 	activeCancel  context.CancelFunc
@@ -193,6 +216,11 @@ func NewHub(opts HubOptions) *Hub {
 		recMax = DefaultReconnectMax
 	}
 
+	nowFn := opts.NowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
 	return &Hub{
 		client:            client,
 		resolver:          opts.Resolver,
@@ -201,9 +229,12 @@ func NewHub(opts HubOptions) *Hub {
 		heartbeatTimeout:  hbTimeout,
 		reconnectBase:     recBase,
 		reconnectMax:      recMax,
+		nowFn:             nowFn,
 		runners:           make(map[string]*instanceRunner),
 		statDrop:          make(map[string]*atomic.Int64),
 		statRec:           make(map[string]*atomic.Int64),
+		fbCache:           make(map[string]fallbackConnCacheEntry),
+		fbInflight:        make(map[string]*fallbackConnCall),
 	}
 }
 
@@ -281,6 +312,7 @@ func (h *Hub) unsubscribe(instanceID string, subID uint64) {
 
 // NotifyInstanceChanged 通知 Hub 某实例的配置（URL、secret、enabled）已发生变化，触发自动重连或断开。
 func (h *Hub) NotifyInstanceChanged(instanceID string) {
+	h.InvalidateConnectionsCache(instanceID)
 	h.mu.Lock()
 	runner, ok := h.runners[instanceID]
 	h.mu.Unlock()
@@ -290,8 +322,147 @@ func (h *Hub) NotifyInstanceChanged(instanceID string) {
 	runner.triggerReload()
 }
 
+// InvalidateConnectionsCache 清除指定实例的 HTTP 连接快照回退缓存（供实例变更或关闭连接后调用）。
+func (h *Hub) InvalidateConnectionsCache(instanceID string) {
+	h.fbMu.Lock()
+	delete(h.fbCache, instanceID)
+	h.fbMu.Unlock()
+}
+
+// GetConnectionsSnapshot 按 M4b A1 回退顺序获取实例连接快照：
+//  1. Hub 中存在活跃 runner 且最新 WS 快照距今不超过 5 秒：直接复用（零额外请求）；
+//  2. 否则（未开 collect_traffic、runner 重连中或快照已过旧）：通过 ReadOnlyClient 发一次 GET /connections，
+//     每实例缓存 10 秒、并发请求合并（singleflight）、超时 5 秒、响应体上限 16 MiB。
+func (h *Hub) GetConnectionsSnapshot(ctx context.Context, instanceID string) (*Snapshot, error) {
+	return h.getConnectionsSnapshot(ctx, instanceID, DefaultHubSnapshotFreshness)
+}
+
+// GetConnectionsForDeleteCheck 获取用于 DELETE /connections/{id} 存在性校验的连接快照（A1：允许最多 10 秒过期）。
+func (h *Hub) GetConnectionsForDeleteCheck(ctx context.Context, instanceID string) (*Snapshot, error) {
+	return h.getConnectionsSnapshot(ctx, instanceID, DefaultFallbackConnectionsTTL)
+}
+
+func (h *Hub) getConnectionsSnapshot(ctx context.Context, instanceID string, runnerMaxAge time.Duration) (*Snapshot, error) {
+	if strings.TrimSpace(instanceID) == "" {
+		return nil, fmt.Errorf("%w: instance id is required", ErrInvalidInput)
+	}
+	now := h.nowFn()
+
+	// 1. 优先复用 Hub 中已有 runner 的最新 WS 快照
+	h.mu.Lock()
+	runner := h.runners[instanceID]
+	h.mu.Unlock()
+	if runner != nil {
+		runner.stateMu.RLock()
+		snap := runner.latestSnap
+		runner.stateMu.RUnlock()
+		if snap != nil && now.Sub(snap.ReceivedAt) <= runnerMaxAge {
+			cp := cloneSnapshot(*snap)
+			return &cp, nil
+		}
+	}
+
+	// 2. 回退 HTTP GET /connections（10 秒每实例缓存 + singleflight 并发合并）
+	h.fbMu.Lock()
+	if ent, ok := h.fbCache[instanceID]; ok && now.Sub(ent.fetchedAt) <= DefaultFallbackConnectionsTTL {
+		cp := cloneSnapshot(ent.snap)
+		h.fbMu.Unlock()
+		return &cp, nil
+	}
+	if inflight, ok := h.fbInflight[instanceID]; ok {
+		h.fbMu.Unlock()
+		select {
+		case <-inflight.done:
+			if inflight.err != nil {
+				return nil, inflight.err
+			}
+			cp := cloneSnapshot(inflight.snap)
+			return &cp, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	call := &fallbackConnCall{done: make(chan struct{})}
+	h.fbInflight[instanceID] = call
+	h.fbMu.Unlock()
+
+	go func() {
+		defer close(call.done)
+		// 使用与单个等待者解耦的 5s 超时上下文，防止首位调用者取消导致其余 singleflight 合并者全部失败。
+		fetchCtx, cancel := context.WithTimeout(context.Background(), connectionsFallbackTimeout)
+		defer cancel()
+
+		var fetched Snapshot
+		var fetchErr error
+		if h.resolver == nil {
+			fetchErr = errors.New("mihomo config resolver unavailable")
+		} else if cfg, err := h.resolver.ResolveConnectionConfig(fetchCtx, instanceID); err != nil {
+			fetchErr = err
+		} else if cfg == nil || !cfg.Enabled {
+			fetchErr = errors.New("mihomo instance is disabled")
+		} else if data, err := h.client.GetConnections(fetchCtx, cfg.ControllerURL, cfg.Secret); err != nil {
+			fetchErr = err
+		} else {
+			fetched = Snapshot{
+				InstanceID: instanceID,
+				ReceivedAt: h.nowFn(),
+				Data:       data,
+			}
+		}
+
+		call.snap = fetched
+		call.err = fetchErr
+
+		h.fbMu.Lock()
+		if fetchErr == nil {
+			h.fbCache[instanceID] = fallbackConnCacheEntry{
+				snap:      fetched,
+				fetchedAt: fetched.ReceivedAt,
+			}
+		}
+		delete(h.fbInflight, instanceID)
+		h.fbMu.Unlock()
+	}()
+
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return nil, call.err
+		}
+		cp := cloneSnapshot(call.snap)
+		return &cp, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func cloneSnapshot(s Snapshot) Snapshot {
+	out := Snapshot{
+		InstanceID: s.InstanceID,
+		ReceivedAt: s.ReceivedAt,
+	}
+	if s.Data == nil {
+		return out
+	}
+	d := *s.Data
+	if len(s.Data.Connections) > 0 {
+		d.Connections = make([]Connection, len(s.Data.Connections))
+		for i, c := range s.Data.Connections {
+			cp := c
+			if len(c.Chains) > 0 {
+				cp.Chains = append([]string(nil), c.Chains...)
+			}
+			d.Connections[i] = cp
+		}
+	}
+	out.Data = &d
+	return out
+}
+
 // DisconnectInstance 强制断开指定实例的所有订阅并清理其累计指标（供实例删除时调用）。
 func (h *Hub) DisconnectInstance(instanceID string) {
+	h.InvalidateConnectionsCache(instanceID)
 	h.mu.Lock()
 	runner, ok := h.runners[instanceID]
 	delete(h.runners, instanceID)
@@ -593,8 +764,8 @@ func (r *instanceRunner) runSession(ctx context.Context, cfg *ConnectionConfig) 
 		if err != nil {
 			return true, err
 		}
-		now := time.Now()
-		lastActivity.Store(now.UnixNano())
+		now := r.hub.nowFn()
+		lastActivity.Store(time.Now().UnixNano())
 		if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
 			continue
 		}
@@ -605,15 +776,18 @@ func (r *instanceRunner) runSession(ctx context.Context, cfg *ConnectionConfig) 
 			continue
 		}
 
-		r.stateMu.Lock()
-		r.lastMessageAt = now.UTC()
-		r.stateMu.Unlock()
-
 		snap := Snapshot{
 			InstanceID: r.instanceID,
 			ReceivedAt: now,
 			Data:       &data,
 		}
+
+		r.stateMu.Lock()
+		r.lastMessageAt = now.UTC()
+		snapCopy := snap
+		r.latestSnap = &snapCopy
+		r.stateMu.Unlock()
+
 		r.fanOut(snap)
 	}
 }

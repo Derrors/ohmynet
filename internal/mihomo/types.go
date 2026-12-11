@@ -44,6 +44,7 @@ type InstanceDTO struct {
 	ProxyMode              string `json:"proxy_mode"`
 	AutoApplySubscriptions bool   `json:"auto_apply_subscriptions"`
 	LastProxyApplySHA256   string `json:"last_proxy_apply_sha256,omitempty"`
+	SpeedtestURL           string `json:"speedtest_url,omitempty"`
 	Enabled                bool   `json:"enabled"`
 	CollectTraffic         bool   `json:"collect_traffic"`
 	Created                string `json:"created"`
@@ -93,6 +94,7 @@ type InstanceInput struct {
 	ManageConfig           *bool          `json:"manage_config,omitempty"`
 	AutoApplyOwned         *bool          `json:"auto_apply_owned,omitempty"`
 	AutoApplySubscriptions *bool          `json:"auto_apply_subscriptions,omitempty"`
+	SpeedtestURL           OptionalString `json:"speedtest_url"`
 	Enabled                *bool          `json:"enabled,omitempty"`
 	CollectTraffic         *bool          `json:"collect_traffic,omitempty"`
 }

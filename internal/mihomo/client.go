@@ -17,11 +17,13 @@ import (
 )
 
 const (
-	defaultHTTPTimeout    = 8 * time.Second
-	defaultDialTimeout    = 10 * time.Second
-	maxVersionBodyBytes   = 64 * 1024
-	maxGatewayBodyBytes   = 16 * 1024 * 1024 // 兼容包含数千规则与数百代理节点的 controller JSON 响应
-	maxWSMessageReadBytes = 32 * 1024 * 1024 // 兼容数千并发连接的大型 /connections 帧
+	defaultHTTPTimeout          = 8 * time.Second
+	connectionsFallbackTimeout  = 5 * time.Second
+	defaultDialTimeout          = 10 * time.Second
+	maxVersionBodyBytes         = 64 * 1024
+	maxConnectionsFallbackBytes = 16 * 1024 * 1024 // A1：连接快照 HTTP 回退上限 16 MiB，超限报错不截断
+	maxGatewayBodyBytes         = 16 * 1024 * 1024 // 兼容包含数千规则与数百代理节点的 controller JSON 响应
+	maxWSMessageReadBytes       = 32 * 1024 * 1024 // 兼容数千并发连接的大型 /connections 帧
 )
 
 // allowedControllerMethods 显式白名单：M2a 阶段仅允许对 mihomo controller 发起只读 GET 请求，
@@ -150,6 +152,18 @@ func (c *ReadOnlyClient) TestVersion(ctx context.Context, controllerURL, secret 
 		return nil, err
 	}
 	return &info, nil
+}
+
+// GetConnections 只读调用 GET /connections 获取当前活动连接快照（M4b A1 回退通道）：
+// 超时 5 秒、响应体上限 16 MiB（超限报错不截断），不另开 WebSocket。
+func (c *ReadOnlyClient) GetConnections(ctx context.Context, controllerURL, secret string) (*ConnectionsData, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, connectionsFallbackTimeout)
+	defer cancel()
+	var data ConnectionsData
+	if err := c.DoReadOnlyJSONWithLimit(reqCtx, http.MethodGet, controllerURL, "/connections", secret, maxConnectionsFallbackBytes, &data); err != nil {
+		return nil, err
+	}
+	return &data, nil
 }
 
 // DialConnections 订阅 mihomo /connections WebSocket（严格通过 netx HTTPClient 建连，

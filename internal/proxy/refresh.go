@@ -549,7 +549,7 @@ func (s *Service) StartScheduler(ctx context.Context) {
 	}()
 }
 
-// Stop 停止定时刷新调度器并等待退出。
+// Stop 停止定时刷新调度器及活跃控制台日志 WebSocket 客户端并等待退出。
 func (s *Service) Stop() {
 	s.schedMu.Lock()
 	cancel := s.schedCancel
@@ -563,6 +563,7 @@ func (s *Service) Stop() {
 	if done != nil {
 		<-done
 	}
+	s.closeConsoleLogsWS()
 }
 
 func (s *Service) runDueRefreshes(ctx context.Context) {

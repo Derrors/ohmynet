@@ -84,7 +84,28 @@ var (
 	ErrPlanExpired = errors.New("proxy plan expired or not found")
 	// ErrVerifyFailed 表示写入并触发 mihomo 重载或写后校验失败（已触发回滚）。
 	ErrVerifyFailed = errors.New("mihomo reload or post-apply verification failed")
+	// ErrRateLimited 表示操作触发速率或并发上限（429）。
+	ErrRateLimited = errors.New("rate limit exceeded")
+	// ErrUpstream 表示 mihomo controller 上游请求失败（502）。
+	ErrUpstream = errors.New("mihomo controller upstream error")
+	// ErrConsoleUnavailable 表示运行时控制台桥接未就绪。
+	ErrConsoleUnavailable = errors.New("mihomo runtime console is unavailable")
 )
+
+// RateLimitError 携带退避秒数的限速错误（429 Too Many Requests）。
+type RateLimitError struct {
+	RetryAfterSeconds int
+	Message           string
+}
+
+func (e *RateLimitError) Error() string {
+	if e != nil && strings.TrimSpace(e.Message) != "" {
+		return e.Message
+	}
+	return ErrRateLimited.Error()
+}
+
+func (e *RateLimitError) Unwrap() error { return ErrRateLimited }
 
 // AllowedProxyTypes 定义订阅与节点处理允许的协议类型白名单（§3 #3）。
 var AllowedProxyTypes = map[string]bool{
