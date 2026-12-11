@@ -712,8 +712,8 @@ func TestSecretKindEnumValidationAndAllowedKindsAPI(t *testing.T) {
 		t.Fatalf("expected 400 with allowed kinds hint, got %d %s", recBad.Code, recBad.Body.String())
 	}
 
-	// 2b. R4/S2: HTTP POST /api/secrets 禁止用户手动新建 tls_key 与 acme_account（含大写），返回 403
-	for _, sysKind := range []string{secret.KindTLSKey, "TLS_KEY", secret.KindACMEAccount, "ACME_ACCOUNT"} {
+	// 2b. R4/S2/M3c: HTTP POST /api/secrets 禁止用户手动新建 tls_key、acme_account 与 agent（含大写），返回 403
+	for _, sysKind := range []string{secret.KindTLSKey, "TLS_KEY", secret.KindACMEAccount, "ACME_ACCOUNT", secret.KindAgent, "AGENT"} {
 		body := fmt.Sprintf(`{"name":"api-block-%s","kind":%q,"value":"dummy-pem"}`, strings.ToLower(sysKind), sysKind)
 		reqSys := httptest.NewRequest(http.MethodPost, "/api/secrets", strings.NewReader(body))
 		reqSys.Header.Set("Authorization", "Bearer "+adminToken)
@@ -721,7 +721,20 @@ func TestSecretKindEnumValidationAndAllowedKindsAPI(t *testing.T) {
 		recSys := httptest.NewRecorder()
 		mux.ServeHTTP(recSys, reqSys)
 		if recSys.Code != http.StatusForbidden {
-			t.Fatalf("R4: expected 403 creating system-managed kind %q via POST /api/secrets, got %d %s", sysKind, recSys.Code, recSys.Body.String())
+			t.Fatalf("R4/M3c: expected 403 creating system-managed kind %q via POST /api/secrets, got %d %s", sysKind, recSys.Code, recSys.Body.String())
+		}
+	}
+
+	// M3c §3: kind=agent 仅允许 agent 模块使用，所有其他模块与 default 分支均拒绝。
+	if !secret.IsKindAllowedForModule("agent", secret.KindAgent) {
+		t.Fatalf("expected agent module to be allowed to use kind=agent")
+	}
+	if !secret.IsKindAllowedForModule("agent", secret.KindFRP) || !secret.IsKindAllowedForModule("agent_frps", secret.KindFRP) {
+		t.Fatalf("expected agent/agent_frps modules to be allowed to use kind=frp")
+	}
+	for _, otherMod := range []string{"tunnel", "ddns", "mihomo", "mihomo_config", "acme", "ingress", "geoip", "agent_frps", "", "unknown", "other"} {
+		if secret.IsKindAllowedForModule(otherMod, secret.KindAgent) {
+			t.Fatalf("expected module %q to be denied kind=agent", otherMod)
 		}
 	}
 

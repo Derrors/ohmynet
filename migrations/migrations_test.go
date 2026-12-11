@@ -287,10 +287,72 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate frp_visitors (server, name)")
 	}
 
-	// 验证回滚后再迁移可正常执行（含 M3b、M3a、M2b 设备、M2a 密钥补写、M2a 实例、M1 与 M0 全部迁移）。
+	// M3c：验证 agents、agent_frps_configs 与 frp_servers.agent 关联字段及唯一索引。
+	agentsCol, err := app.FindCollectionByNameOrId(migrations.CollectionAgents)
+	if err != nil {
+		t.Fatalf("agents collection missing: %v", err)
+	}
+	for _, fieldName := range []string{
+		"name", "url", "spki_sha256", "token", "pending_token", "enabled",
+		"status", "last_error", "last_seen", "version", "frp_version",
+		"capabilities", "public_ips", "resolved_ips", "resolved_at",
+		"allow_private_probe_targets", "frps_ca_cert_pem", "frps_ca_changed_at", "last_frps_status",
+	} {
+		if agentsCol.Fields.GetByName(fieldName) == nil {
+			t.Fatalf("agents collection missing expected field %q", fieldName)
+		}
+	}
+	ag1 := core.NewRecord(agentsCol)
+	ag1.Set("name", "vps-test-1")
+	ag1.Set("url", "https://198.51.100.10:9443")
+	ag1.Set("spki_sha256", "sha256:0000000000000000000000000000000000000000000000000000000000000000")
+	if err := app.Save(ag1); err != nil {
+		t.Fatalf("save first agent: %v", err)
+	}
+	ag2 := core.NewRecord(agentsCol)
+	ag2.Set("name", "vps-test-1")
+	ag2.Set("url", "https://198.51.100.11:9443")
+	ag2.Set("spki_sha256", "sha256:1111111111111111111111111111111111111111111111111111111111111111")
+	if err := app.Save(ag2); err == nil {
+		t.Fatalf("expected unique constraint failure on duplicate agents name")
+	}
+
+	agCfgCol, err := app.FindCollectionByNameOrId(migrations.CollectionAgentFRPSConfigs)
+	if err != nil {
+		t.Fatalf("agent_frps_configs collection missing: %v", err)
+	}
+	for _, fieldName := range []string{"agent", "config", "auth_token", "applied_version", "last_applied_at"} {
+		if agCfgCol.Fields.GetByName(fieldName) == nil {
+			t.Fatalf("agent_frps_configs collection missing expected field %q", fieldName)
+		}
+	}
+	ac1 := core.NewRecord(agCfgCol)
+	ac1.Set("agent", ag1.Id)
+	ac1.Set("config", `{"bind_port":7000}`)
+	if err := app.Save(ac1); err != nil {
+		t.Fatalf("save first agent_frps_config: %v", err)
+	}
+	ac2 := core.NewRecord(agCfgCol)
+	ac2.Set("agent", ag1.Id)
+	ac2.Set("config", `{"bind_port":7001}`)
+	if err := app.Save(ac2); err == nil {
+		t.Fatalf("expected unique constraint failure on duplicate agent_frps_configs agent")
+	}
+
+	if frpSrvCol.Fields.GetByName("agent") == nil {
+		t.Fatalf("frp_servers collection missing expected M3c field %q", "agent")
+	}
+
+	// 验证回滚后再迁移可正常执行（含 M3c、M3b、M3a、M2b 设备、M2a 密钥补写、M2a 实例、M1 与 M0 全部迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(7); err != nil {
+	if _, err := runner.Down(8); err != nil {
 		t.Fatalf("migration down: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionAgents); err == nil {
+		t.Fatalf("expected agents collection to be deleted on down migration")
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionAgentFRPSConfigs); err == nil {
+		t.Fatalf("expected agent_frps_configs collection to be deleted on down migration")
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPServers); err == nil {
 		t.Fatalf("expected frp_servers collection to be deleted on down migration")
@@ -336,8 +398,19 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 	if col, err := app.FindCollectionByNameOrId(migrations.CollectionFRPServers); err != nil {
 		t.Fatalf("expected frp_servers collection after re-up: %v", err)
-	} else if col.Fields.GetByName("tls_insecure_skip_verify") == nil {
-		t.Fatalf("expected frp_servers.tls_insecure_skip_verify field after re-up")
+	} else {
+		if col.Fields.GetByName("tls_insecure_skip_verify") == nil {
+			t.Fatalf("expected frp_servers.tls_insecure_skip_verify field after re-up")
+		}
+		if col.Fields.GetByName("agent") == nil {
+			t.Fatalf("expected frp_servers.agent field after re-up")
+		}
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionAgents); err != nil {
+		t.Fatalf("expected agents collection after re-up: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionAgentFRPSConfigs); err != nil {
+		t.Fatalf("expected agent_frps_configs collection after re-up: %v", err)
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPProxies); err != nil {
 		t.Fatalf("expected frp_proxies collection after re-up: %v", err)

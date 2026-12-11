@@ -222,15 +222,18 @@ func (m *Manager) ResolveHost(ctx context.Context, host string, family int, time
 
 // HTTPClientOptions 配置绑定源地址的 HTTP 客户端行为。
 type HTTPClientOptions struct {
-	Timeout              time.Duration
-	Family               int // FamilyAny | FamilyV4 | FamilyV6
-	DNSUpstreams         []string
-	SourceV4             netip.Addr
-	SourceV6             netip.Addr
-	DisableRedirect      bool
-	DisableClientTimeout bool           // 为 WebSocket 长连接与大文件流式下载保留握手超时但关闭整体请求超时
-	RootCAs              *x509.CertPool // 可选自定义信任根（如 ACME custom CA / Pebble）
-	InsecureSkipVerify   bool           // 仅在显式配置 upstream_tls_skip_verify 时使用
+	Timeout               time.Duration
+	Family                int // FamilyAny | FamilyV4 | FamilyV6
+	DNSUpstreams          []string
+	SourceV4              netip.Addr
+	SourceV6              netip.Addr
+	DisableRedirect       bool
+	DisableClientTimeout  bool           // 为 WebSocket 长连接与大文件流式下载保留握手超时但关闭整体请求超时
+	RootCAs               *x509.CertPool // 可选自定义信任根（如 ACME custom CA / Pebble）
+	InsecureSkipVerify    bool           // 仅在显式配置 upstream_tls_skip_verify 或搭配 VerifyPeerCertificate 做 SPKI 公钥固定时使用
+	TLSMinVersion         uint16         // 可选最低 TLS 版本（默认 TLS 1.2；agent 通道强制 TLS 1.3）
+	TLSServerName         string         // 可选 TLS SNI 覆盖
+	VerifyPeerCertificate func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error
 }
 
 // NewHTTPClient 构建使用自建解析器 + 绑定物理出口源地址 Dialer 的 HTTP 客户端。
@@ -239,6 +242,10 @@ func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
+	}
+	minTLS := opts.TLSMinVersion
+	if minTLS == 0 {
+		minTLS = tls.VersionTLS12
 	}
 
 	transport := &http.Transport{
@@ -249,9 +256,11 @@ func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
 		TLSHandshakeTimeout:   minDuration(timeout, 5*time.Second),
 		ResponseHeaderTimeout: timeout,
 		TLSClientConfig: &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			RootCAs:            opts.RootCAs,
-			InsecureSkipVerify: opts.InsecureSkipVerify, //nolint:gosec // controlled by explicit user setting
+			MinVersion:            minTLS,
+			RootCAs:               opts.RootCAs,
+			ServerName:            opts.TLSServerName,
+			InsecureSkipVerify:    opts.InsecureSkipVerify, //nolint:gosec // controlled by explicit user setting or SPKI pinning callback
+			VerifyPeerCertificate: opts.VerifyPeerCertificate,
 		},
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			return m.dialResolved(ctx, addr, opts)

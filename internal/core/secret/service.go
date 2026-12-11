@@ -33,10 +33,11 @@ const (
 	KindTLSKey      = "tls_key"
 	KindBasicAuth   = "basic_auth"
 	KindFRP         = "frp"
+	KindAgent       = "agent"
 	KindGeneric     = "generic"
 )
 
-// AllowedKinds 定义新建和修改密钥时允许的 kind 枚举值（R2 / M3a / M3b）。
+// AllowedKinds 定义新建和修改密钥时允许的 kind 枚举值（R2 / M3a / M3b / M3c）。
 var AllowedKinds = []string{
 	KindMihomo,
 	KindGeoIP,
@@ -48,6 +49,7 @@ var AllowedKinds = []string{
 	KindTLSKey,
 	KindBasicAuth,
 	KindFRP,
+	KindAgent,
 	KindGeneric,
 }
 
@@ -62,6 +64,7 @@ var allowedKindsSet = map[string]bool{
 	KindTLSKey:      true,
 	KindBasicAuth:   true,
 	KindFRP:         true,
+	KindAgent:       true,
 	KindGeneric:     true,
 }
 
@@ -99,10 +102,10 @@ func (e *InUseError) Unwrap() error {
 // RefChecker 由各业务模块注入，用于在删除密钥前检查是否存在活跃引用（遵循模块边界，secret 包不直接查业务表）。
 type RefChecker func(ctx context.Context, secretID string) ([]string, error)
 
-// IsSystemManagedKind 返回该 kind 是否为系统自动生成的托管私钥类型（禁止通过外部 API 修改 kind 或值）。
+// IsSystemManagedKind 返回该 kind 是否为系统自动生成的托管密钥类型（禁止通过外部 API 手动新建或修改 kind/值）。
 func IsSystemManagedKind(kind string) bool {
 	k := strings.ToLower(strings.TrimSpace(kind))
-	return k == KindTLSKey || k == KindACMEAccount
+	return k == KindTLSKey || k == KindACMEAccount || k == KindAgent
 }
 
 // IsValidKind 检查 kind 是否在允许的枚举集合内（大小写不敏感）。
@@ -140,6 +143,10 @@ func ExpectedKindHint(module string) string {
 		return KindTLSKey + " 或 " + KindBasicAuth
 	case "tunnel":
 		return KindFRP
+	case "agent":
+		return KindAgent + " 或 " + KindFRP
+	case "agent_frps":
+		return KindFRP
 	default:
 		return KindGeneric
 	}
@@ -156,13 +163,15 @@ func ScopeMismatchError(module, secretID, actualKind string) error {
 		ErrScopeMismatch, expected, secretID, actual, module)
 }
 
-// IsKindAllowedForModule 校验密钥类型（kind）是否允许被指定业务模块引用与解密（S7 / M3a §3.1 / M3b D5）：
+// IsKindAllowedForModule 校验密钥类型（kind）是否允许被指定业务模块引用与解密（S7 / M3a §3.1 / M3b D5 / M3c §3）：
 //   - mihomo / mihomo_config：仅允许 kind == "mihomo"
 //   - geoip：仅允许 kind == "geoip" 或 "maxmind"
-//   - ddns：禁止使用 mihomo / geoip / maxmind / acme_account / tls_key / basic_auth / frp 专用密钥，其余 DNS 服务商、generic 或迁移保留的旧 DNS kind 允许
+//   - ddns：禁止使用 mihomo / geoip / maxmind / acme_account / tls_key / basic_auth / frp / agent 专用密钥
 //   - acme：仅允许 acme_account、tls_key 与 DNS 服务商 kind（cloudflare / aliyun / dnspod / generic）
 //   - ingress：仅允许 tls_key、basic_auth
 //   - tunnel：仅允许 kind == "frp"（M3b D5）
+//   - agent：允许 kind == "agent"（配对 token，仅 agent 模块可用）与 kind == "frp"（agent_frps_configs.auth_token）
+//   - agent_frps：仅允许 kind == "frp"
 func IsKindAllowedForModule(module, kind string) bool {
 	m := strings.ToLower(strings.TrimSpace(module))
 	k := strings.ToLower(strings.TrimSpace(kind))
@@ -178,7 +187,8 @@ func IsKindAllowedForModule(module, kind string) bool {
 			k != KindACMEAccount &&
 			k != KindTLSKey &&
 			k != KindBasicAuth &&
-			k != KindFRP
+			k != KindFRP &&
+			k != KindAgent
 	case "acme":
 		switch k {
 		case KindACMEAccount, KindTLSKey, KindCloudflare, KindAliyun, KindDNSPod, KindGeneric:
@@ -190,9 +200,13 @@ func IsKindAllowedForModule(module, kind string) bool {
 		return k == KindTLSKey || k == KindBasicAuth
 	case "tunnel":
 		return k == KindFRP
+	case "agent":
+		return k == KindAgent || k == KindFRP
+	case "agent_frps":
+		return k == KindFRP
 	default:
-		// M3a S1 / M3b D5：未知模块（含未携带 caller 的 "unknown"）绝不允许解密高敏私钥、入口认证或 frp 隧道凭据。
-		return k != KindTLSKey && k != KindACMEAccount && k != KindBasicAuth && k != KindFRP
+		// M3a S1 / M3b D5 / M3c §3：未知模块（含未携带 caller 的 "unknown"）绝不允许解密高敏私钥、入口认证、frp 或 agent 凭据。
+		return k != KindTLSKey && k != KindACMEAccount && k != KindBasicAuth && k != KindFRP && k != KindAgent
 	}
 }
 
