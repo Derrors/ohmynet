@@ -272,13 +272,30 @@ func setupAgentTestEnv(t *testing.T, netCfg *netx.Config, resolveFn func(context
 
 func reserveFreeLoopbackPort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	return reserveDistinctLoopbackPorts(t, 1)[0]
+}
+
+// reserveDistinctLoopbackPorts 同时持有 n 个回环 TCP 监听后再统一关闭，
+// 由内核保证分配出的 n 个临时端口两两互异，避免串行 bind(:0)+close 在 SO_REUSEADDR 下
+// 偶发复用同一端口导致 port1 == port2（M4c R2）。
+func reserveDistinctLoopbackPorts(t *testing.T, n int) []int {
+	t.Helper()
+	lns := make([]net.Listener, 0, n)
+	ports := make([]int, 0, n)
+	defer func() {
+		for _, ln := range lns {
+			_ = ln.Close()
+		}
+	}()
+	for i := 0; i < n; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		lns = append(lns, ln)
+		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
+	return ports
 }
 
 func startLocalAgentD(t *testing.T, dataDir string, listenAddr string, nowFn func() time.Time, allowPrivate bool) *agentd.Server {
@@ -928,8 +945,8 @@ func TestFRPSApplyFailureDoesNotAlterLinkedServerAndIfMatchConflict(t *testing.T
 		t.Fatal(err)
 	}
 
-	port1 := reserveFreeLoopbackPort(t)
-	port2 := reserveFreeLoopbackPort(t)
+	ports := reserveDistinctLoopbackPorts(t, 2)
+	port1, port2 := ports[0], ports[1]
 	if _, err := env.agentSvc.SaveDesiredFRPSConfig(ctx, "admin", "127.0.0.1", dto.ID, agent.DesiredFRPSConfigInput{
 		Config:            agentproto.FRPSConfig{BindPort: port1, LogLevel: "info"},
 		AuthTokenSecretID: sec1.ID,
@@ -1158,9 +1175,8 @@ func TestAgentFullInProcessE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	port1 := reserveFreeLoopbackPort(t)
-	port2 := reserveFreeLoopbackPort(t)
-	remotePort := reserveFreeLoopbackPort(t)
+	ports := reserveDistinctLoopbackPorts(t, 3)
+	port1, port2, remotePort := ports[0], ports[1], ports[2]
 
 	// 1. 推送 v1 配置（port1）
 	if _, err := env.agentSvc.SaveDesiredFRPSConfig(ctx, "admin", "127.0.0.1", dto.ID, agent.DesiredFRPSConfigInput{
@@ -1263,6 +1279,9 @@ func TestAgentFullInProcessE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if prev2.Noop {
+		t.Fatalf("expected non-noop apply diff from port1=%d to port2=%d", port1, port2)
+	}
 	if _, err := env.agentSvc.ApplyFRPSPlan(ctx, "admin", "127.0.0.1", dto.ID, prev2.PlanID); err != nil {
 		t.Fatalf("Apply v2 (port2): %v", err)
 	}
@@ -1279,7 +1298,7 @@ func TestAgentFullInProcessE2E(t *testing.T) {
 		t.Fatalf("PreviewRevertFRPSConfig: %v", err)
 	}
 	if revPrev.Noop {
-		t.Fatalf("expected non-noop revert diff from port2 back to port1")
+		t.Fatalf("expected non-noop revert diff from port2=%d back to port1=%d (liveVer=%s)", port2, port1, revPrev.CurrentVersion)
 	}
 	if _, err := env.agentSvc.ApplyFRPSPlan(ctx, "admin", "127.0.0.1", dto.ID, revPrev.PlanID); err != nil {
 		t.Fatalf("Apply revert plan: %v", err)
