@@ -380,6 +380,9 @@ func normalizeStringSliceTrim(in []string) []string {
 	return out
 }
 
+// validateDeviceSubInput 校验设备订阅的业务字段。
+// 注意：UpdateDeviceSubscription / RotateDeviceSubscription / ServeDeviceSubscription 均通过定向 SQL UPDATE
+// 绕过 PocketBase app.Save 校验与记录钩子；后续若为 proxy_device_subscriptions 新增字段，必须同步在此补充长度/范围校验。
 func validateDeviceSubInput(in DeviceSubscriptionInput) (name, format string, interval int, err error) {
 	name = strings.TrimSpace(in.Name)
 	if name == "" || len(name) > 128 {
@@ -578,6 +581,8 @@ func (s *Service) CreateDeviceSubscription(ctx context.Context, actor, ip, insta
 }
 
 // UpdateDeviceSubscription 更新按设备订阅配置（B2：事务内重读并定向只更新配置列，绝不覆盖 token_hash/token_prefix/rotated_at 或拉取统计）。
+// 注意：本集合的更新通过定向 SQL UPDATE 执行，不走 app.Save，不会触发 PocketBase OnRecordUpdate 钩子或 realtime 广播；
+// 调用方与前端请使用查询刷新/失效机制，不要依赖记录钩子或 PocketBase realtime。
 func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID string, in DeviceSubscriptionInput) (*DeviceSubscriptionDTO, error) {
 	cleanID := strings.TrimSpace(subID)
 	name, format, interval, err := validateDeviceSubInput(in)
@@ -741,6 +746,7 @@ func (s *Service) DeleteDeviceSubscription(ctx context.Context, actor, ip, subID
 
 // RotateDeviceSubscription 轮换设备订阅 token：定向只更新 token_hash/token_prefix/rotated_at，旧 token 立即失效，
 // 绝不覆盖并发修改的 enabled/template/拉取统计（§3.5 / D7 / B2）。
+// 注意：本操作走定向 SQL UPDATE，不触发 PocketBase OnRecordUpdate 钩子与 realtime 事件。
 func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID string) (*DeviceSubscriptionWithTokenDTO, error) {
 	cleanID := strings.TrimSpace(subID)
 	rec, err := s.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, cleanID)
@@ -996,8 +1002,9 @@ func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// B2：在返回内容和写成功审计之前，用带 token_hash 与 enabled=1 条件的定向 UPDATE 原子递增拉取统计；
+	// B2：在返回内容和写成功审计之前，用带 token_hash 与 enabled=1 条件的定向 SQL UPDATE 原子递增拉取统计；
 	// 若影响 0 行（编译期间发生轮换、停用或删除），视同失败返回与未知 token 完全相同的 404，绝不复活旧 token 或停用状态。
+	// 注意：本更新走定向 SQL，不触发 PocketBase OnRecordUpdate 钩子与 realtime 事件。
 	if s.beforeSubFetchUpdate != nil {
 		s.beforeSubFetchUpdate(subRec.Id)
 	}
