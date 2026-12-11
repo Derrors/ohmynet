@@ -646,6 +646,23 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		}
 	}
 
+	// M4c R4：检测位于第一条 MATCH 之后的不可达规则（不删除，不破坏导入 noop，仅在预览中告警）。
+	// 托管的 rule_direct 始终排在用户规则最前面，不受影响。
+	if unreachable := collectUnreachableRulesAfterMatch(validUserRules); len(unreachable) > 0 {
+		out.Warnings = append(out.Warnings, CompileWarning{
+			Code: "rule_unreachable_after_match",
+			Message: fmt.Sprintf(
+				"%d rule(s) appear after MATCH and will never be matched: %s",
+				len(unreachable),
+				strings.Join(unreachable, "; "),
+			),
+			Detail: map[string]any{
+				"rules": unreachable,
+				"count": len(unreachable),
+			},
+		})
+	}
+
 	managedDirect := make([]ManagedDirectRule, 0, len(in.ManagedDirectRules))
 	seenManagedVal := make(map[string]bool, len(in.ManagedDirectRules))
 	for _, m := range in.ManagedDirectRules {
@@ -872,6 +889,27 @@ func checkGroupFilterEmptiness(
 		})
 	}
 	return nil
+}
+
+// collectUnreachableRulesAfterMatch 找出最终规则序列中位于第一条 MATCH 之后的全部规则（M4c R4）。
+// 仅用于生成告警，不修改或删除原规则。
+func collectUnreachableRulesAfterMatch(rules []string) []string {
+	seenMatch := false
+	var unreachable []string
+	for _, raw := range rules {
+		parsed, err := ParseAndValidateRule(raw)
+		if err != nil {
+			continue
+		}
+		if seenMatch {
+			unreachable = append(unreachable, parsed.Raw)
+			continue
+		}
+		if strings.EqualFold(parsed.Type, "MATCH") {
+			seenMatch = true
+		}
+	}
+	return unreachable
 }
 
 func checkUserInfoWarnings(sourceName string, info *UserInfo, now time.Time, warnings *[]CompileWarning) {

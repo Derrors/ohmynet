@@ -17,6 +17,7 @@ import * as proxyApi from "@/lib/proxy-api";
 import type { MihomoInstanceDTO } from "@/lib/traffic-types";
 import { ProxyLayout } from "./proxy-layout";
 import { ProxyConsolePage } from "./proxy-console-page";
+import { ProxyRulesPage } from "./proxy-rules-page";
 import { ProxySubscriptionsPage } from "./proxy-subscriptions-page";
 import { ProxyTakeoverPage } from "./proxy-takeover-page";
 import { validateDeviceTemplateClient } from "./device-template-validation";
@@ -92,6 +93,7 @@ function renderM4bProxyRoute(initialPath: string) {
         <Routes>
           <Route path="/proxy" element={<ProxyLayout />}>
             <Route path="takeover" element={<ProxyTakeoverPage />} />
+            <Route path="rules" element={<ProxyRulesPage />} />
             <Route path="console" element={<ProxyConsolePage />} />
             <Route path="subscriptions" element={<ProxySubscriptionsPage />} />
           </Route>
@@ -692,5 +694,130 @@ describe("M4b Console, Device Subscriptions, and Apply Warnings UI", () => {
     expect(kinds.has("merge_key")).toBe(true);
     expect(kinds.has("tagged_key")).toBe(true);
     expect(kinds.has("anchor_or_alias")).toBe(true);
+  });
+
+  it("M4c R4: RulesPage shows default insert-before-MATCH hint and both previews display rule_unreachable_after_match", async () => {
+    vi.spyOn(proxyApi, "listProxyRules").mockResolvedValue([
+      {
+        id: "r-match",
+        instance: "inst-1",
+        order: 1,
+        raw: "MATCH,PROXY",
+        enabled: true,
+        note: "",
+        created: "2026-12-12T00:00:00Z",
+        updated: "2026-12-12T00:00:00Z",
+      },
+    ]);
+    vi.spyOn(proxyApi, "listProxyManagedRules").mockResolvedValue([]);
+    vi.spyOn(proxyApi, "listProxyRuleProviders").mockResolvedValue([]);
+
+    // 1. RulesPage Create Rule dialog displays default insert-before-MATCH hint
+    const rulesView = renderM4bProxyRoute("/proxy/rules");
+    await screen.findByText("MATCH,PROXY");
+    fireEvent.click(screen.getByRole("button", { name: "新增规则" }));
+    await screen.findByText(/默认位置：未指定顺序时，新规则会自动插入到第一条 MATCH 规则之前/);
+    rulesView.unmount();
+
+    // 2. TakeoverPage NAS preview renders rule_unreachable_after_match banner with rule text
+    vi.spyOn(proxyApi, "listProxyImports").mockResolvedValue([]);
+    vi.spyOn(proxyApi, "listProxyConfigSnapshots").mockResolvedValue([]);
+    vi.spyOn(proxyApi, "previewProxyApply").mockResolvedValue({
+      plan_id: "prx_r4_1",
+      instance_id: "inst-1",
+      instance_name: "nas-mihomo",
+      mode: "apply",
+      scope: "proxy_keys",
+      noop: true,
+      before_config_sha256: "aaa",
+      after_config_sha256: "aaa",
+      externally_modified: false,
+      summary: {
+        sources: [],
+        groups_added: [],
+        groups_removed: [],
+        groups_changed: [],
+        rule_count_from: 2,
+        rule_count_to: 2,
+      },
+      redacted_config_diff: "",
+      warnings: [
+        {
+          code: "rule_unreachable_after_match",
+          message:
+            "1 rule(s) appear after MATCH and will never be matched: DOMAIN-SUFFIX,after-match.example.com,DIRECT",
+          detail: {
+            rules: ["DOMAIN-SUFFIX,after-match.example.com,DIRECT"],
+            count: 1,
+          },
+        },
+      ],
+      expires_at: "2026-12-12T01:00:00Z",
+    });
+
+    const takeoverView = renderM4bProxyRoute("/proxy/takeover");
+    await screen.findByRole("button", { name: "生成预览" });
+    fireEvent.click(screen.getByRole("button", { name: "生成预览" }));
+    await screen.findByText("检测到位于 MATCH 之后的不可达规则（不会自动删除）");
+    expect(screen.getByText("rule_unreachable_after_match")).toBeInTheDocument();
+    expect(
+      screen.getByText("DOMAIN-SUFFIX,after-match.example.com,DIRECT"),
+    ).toBeInTheDocument();
+    takeoverView.unmount();
+
+    // 3. SubscriptionsPage device preview renders rule_unreachable_after_match warning with rule text
+    vi.spyOn(proxyApi, "listDeviceSubscriptions").mockResolvedValue({
+      items: [
+        {
+          id: "sub-r4",
+          instance: "inst-1",
+          instance_name: "nas-mihomo",
+          name: "Phone-R4",
+          token_prefix: "r4tok1",
+          enabled: true,
+          format: "mihomo_profile",
+          include_upstream_urls: false,
+          include_groups: [],
+          exclude_rules_with_policies: [],
+          update_interval_hours: 24,
+          fetch_count: 0,
+        },
+      ],
+      proxy_mode: "full",
+      has_deployed_artifact: true,
+      deployed_at: "2026-12-12T00:00:00Z",
+      deployed_groups: ["PROXY"],
+      default_template: "mixed-port: 7890\n",
+      forbidden_template_keys: ["secret"],
+    });
+    vi.spyOn(proxyApi, "previewDeviceSubscription").mockResolvedValue({
+      subscription_id: "sub-r4",
+      format: "mihomo_profile",
+      redacted_yaml: "rules:\n  - MATCH,PROXY\n  - DOMAIN-SUFFIX,after-sub.example.com,DIRECT\n",
+      warnings: [
+        {
+          code: "rule_unreachable_after_match",
+          message:
+            "以下 1 条规则位于 MATCH 兜底规则之后，永远不会生效：DOMAIN-SUFFIX,after-sub.example.com,DIRECT",
+          detail: {
+            rules: ["DOMAIN-SUFFIX,after-sub.example.com,DIRECT"],
+            count: 1,
+          },
+        },
+      ],
+      inline_proxy_count: 1,
+      kept_provider_count: 0,
+      group_count: 1,
+      rule_count: 2,
+    });
+
+    renderM4bProxyRoute("/proxy/subscriptions");
+    await screen.findByText("Phone-R4");
+    fireEvent.click(screen.getByRole("button", { name: "生成预览" }));
+    await screen.findByText("以下规则位于 MATCH 兜底规则之后，永远不会生效：");
+    expect(screen.getByText("rule_unreachable_after_match")).toBeInTheDocument();
+    expect(
+      screen.getByText("DOMAIN-SUFFIX,after-sub.example.com,DIRECT"),
+    ).toBeInTheDocument();
   });
 });

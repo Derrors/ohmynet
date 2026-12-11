@@ -56,9 +56,8 @@ func TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	port1 := reserveFreeLoopbackPort(t)
-	port2 := reserveFreeLoopbackPort(t)
-	port4 := reserveFreeLoopbackPort(t)
+	ports := reserveDistinctLoopbackPorts(t, 3)
+	port1, port2, port4 := ports[0], ports[1], ports[2]
 
 	previewPlan := func(port int, secID string) string {
 		if _, err := env.agentSvc.SaveDesiredFRPSConfig(ctx, "admin", "", dto.ID, agent.DesiredFRPSConfigInput{

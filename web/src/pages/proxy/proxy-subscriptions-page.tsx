@@ -1065,17 +1065,39 @@ export function ProxySubscriptionsPage() {
                     })}
                   </div>
                   <ul className="space-y-1 text-xs text-amber-900 dark:text-amber-200">
-                    {previewData.warnings.map((w, idx) => (
-                      <li key={`${w.code}-${idx}`} className="flex gap-2">
-                        <Badge
-                          variant="outline"
-                          className="text-[10px] shrink-0 border-amber-500/40"
-                        >
-                          {w.code}
-                        </Badge>
-                        <span>{w.message}</span>
-                      </li>
-                    ))}
+                    {previewData.warnings.map((w, idx) => {
+                      const unreachableRules =
+                        w.code === "rule_unreachable_after_match" &&
+                        Array.isArray(w.detail?.rules)
+                          ? (w.detail.rules as string[])
+                          : null;
+                      return (
+                        <li key={`${w.code}-${idx}`} className="flex gap-2">
+                          <Badge
+                            variant="outline"
+                            className="text-[10px] shrink-0 border-amber-500/40 h-fit"
+                          >
+                            {w.code}
+                          </Badge>
+                          {unreachableRules ? (
+                            <div className="space-y-0.5">
+                              <span>
+                                {t(
+                                  "proxy.subscriptions.previewModal.unreachableAfterMatchLabel",
+                                )}
+                              </span>
+                              <ul className="list-disc list-inside font-mono">
+                                {unreachableRules.map((ruleLine, ri) => (
+                                  <li key={ri}>{ruleLine}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          ) : (
+                            <span>{w.message}</span>
+                          )}
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
               )}

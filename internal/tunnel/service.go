@@ -499,7 +499,8 @@ func (s *Service) Start(ctx context.Context) {
 	}()
 }
 
-// Stop 停止后台定时解析并优雅关闭所有运行中的 frpc 实例（最长等待 10s）。
+// Stop 停止后台定时解析并优雅关闭所有运行中的 frpc 实例（最长等待 10s），同时等待在途的
+// frpengine observer 回调结束（上限 5s）。返回之后，不会再有任何 observer 回调访问 app（M4c R1）。
 func (s *Service) Stop() {
 	s.schedMu.Lock()
 	cancel := s.schedCancel

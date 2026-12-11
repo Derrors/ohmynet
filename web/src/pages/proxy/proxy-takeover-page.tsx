@@ -203,8 +203,13 @@ export function ProxyTakeoverPage() {
   const unknownFileWarnings = (preview?.warnings ?? []).filter(
     (w) => w.code === "unknown_provider_dir_files",
   );
+  const unreachableRuleWarnings = (preview?.warnings ?? []).filter(
+    (w) => w.code === "rule_unreachable_after_match",
+  );
   const otherWarnings = (preview?.warnings ?? []).filter(
-    (w) => w.code !== "unknown_provider_dir_files",
+    (w) =>
+      w.code !== "unknown_provider_dir_files" &&
+      w.code !== "rule_unreachable_after_match",
   );
 
   const manageEnabled = Boolean(status?.manage_config);
@@ -625,6 +630,40 @@ export function ProxyTakeoverPage() {
                       {w.message}
                     </p>
                   ))}
+                </div>
+              )}
+
+              {/* M4c R4：位于 MATCH 之后的不可达规则告警 */}
+              {unreachableRuleWarnings.length > 0 && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-xs font-semibold text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      {t("proxy.takeover.unreachableAfterMatchTitle")}
+                    </p>
+                    <Badge
+                      variant="outline"
+                      className="font-mono text-[10px] border-amber-500/40"
+                    >
+                      rule_unreachable_after_match
+                    </Badge>
+                  </div>
+                  <p className="text-xs text-amber-800/90 dark:text-amber-200/90">
+                    {t("proxy.takeover.unreachableAfterMatchDesc")}
+                  </p>
+                  <ul className="list-disc list-inside space-y-0.5 text-xs font-mono text-amber-900 dark:text-amber-200">
+                    {unreachableRuleWarnings.flatMap((w, wi) => {
+                      const rulesList = Array.isArray(w.detail?.rules)
+                        ? (w.detail.rules as string[])
+                        : [w.message];
+                      return rulesList.map((ruleLine, ri) => (
+                        <li key={`${wi}-${ri}`}>{ruleLine}</li>
+                      ));
+                    })}
+                  </ul>
                 </div>
               )}
 

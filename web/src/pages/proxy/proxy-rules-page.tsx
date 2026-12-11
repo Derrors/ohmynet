@@ -566,6 +566,11 @@ export function ProxyRulesPage() {
           </DialogHeader>
 
           <div className="space-y-4 py-2">
+            {!editingRule && (
+              <p className="rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                {t("proxy.rules.defaultInsertBeforeMatchHint")}
+              </p>
+            )}
             <div className="space-y-1.5">
               <Label htmlFor="rule-raw">{t("proxy.rules.ruleText")}</Label>
               <div className="flex gap-2">

@@ -1134,6 +1134,14 @@ func (s *Service) ListRules(_ context.Context, instanceID string) ([]RuleDTO, er
 	return out, nil
 }
 
+func isMatchRuleRaw(raw string) bool {
+	parsed, err := ParseAndValidateRule(raw)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(parsed.Type, "MATCH")
+}
+
 func (s *Service) CreateRule(ctx context.Context, actor, ip, instanceID string, in RuleInput) (*RuleDTO, error) {
 	inst, err := s.findInstance(instanceID)
 	if err != nil {
@@ -1143,33 +1151,91 @@ func (s *Service) CreateRule(ctx context.Context, actor, ip, instanceID string, 
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyRules)
-	if err != nil {
-		return nil, err
-	}
-	existing, _ := s.listRuleRecords(inst.Id)
-	order := len(existing) + 1
-	if in.Order != nil && *in.Order > 0 {
-		order = *in.Order
-	}
 	enabled := true
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
-	rec := core.NewRecord(col)
-	rec.Set("instance", inst.Id)
-	rec.Set("order", order)
-	rec.Set("raw", parsed.Raw)
-	rec.Set("enabled", enabled)
-	rec.Set("note", strings.TrimSpace(in.Note))
-	if err := s.app.Save(rec); err != nil {
+
+	var createdRec *core.Record
+	err = s.app.RunInTransaction(func(txApp core.App) error {
+		col, cErr := txApp.FindCollectionByNameOrId(migrations.CollectionProxyRules)
+		if cErr != nil {
+			return cErr
+		}
+		var order int
+		if in.Order != nil && *in.Order > 0 {
+			// M4c R4：用户显式指定 order 时按原值保存，不调整其他规则顺序。
+			order = *in.Order
+		} else {
+			var existing []*core.Record
+			if qErr := txApp.RecordQuery(col).
+				Where(dbx.HashExp{"instance": inst.Id}).
+				OrderBy("order ASC", "id ASC").
+				All(&existing); qErr != nil {
+				return qErr
+			}
+			matchIdx := -1
+			for i, r := range existing {
+				if isMatchRuleRaw(r.GetString("raw")) {
+					matchIdx = i
+					break
+				}
+			}
+			if matchIdx >= 0 {
+				// M4c R4：未指定 order 且存在 MATCH 时，默认插到第一条 MATCH 规则之前，后续规则依次后移。
+				insertOrder := existing[matchIdx].GetInt("order")
+				if insertOrder <= 0 {
+					insertOrder = matchIdx + 1
+				}
+				if matchIdx > 0 {
+					if prevOrder := existing[matchIdx-1].GetInt("order"); prevOrder >= insertOrder {
+						insertOrder = prevOrder + 1
+					}
+				}
+				order = insertOrder
+				prevShifted := insertOrder
+				for _, r := range existing[matchIdx:] {
+					nextOrder := r.GetInt("order") + 1
+					if nextOrder <= prevShifted {
+						nextOrder = prevShifted + 1
+					}
+					r.Set("order", nextOrder)
+					if sErr := txApp.Save(r); sErr != nil {
+						return sErr
+					}
+					prevShifted = nextOrder
+				}
+			} else {
+				maxOrder := 0
+				for _, r := range existing {
+					if o := r.GetInt("order"); o > maxOrder {
+						maxOrder = o
+					}
+				}
+				order = maxOrder + 1
+			}
+		}
+
+		rec := core.NewRecord(col)
+		rec.Set("instance", inst.Id)
+		rec.Set("order", order)
+		rec.Set("raw", parsed.Raw)
+		rec.Set("enabled", enabled)
+		rec.Set("note", strings.TrimSpace(in.Note))
+		if sErr := txApp.Save(rec); sErr != nil {
+			return sErr
+		}
+		createdRec = rec
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	dto := recordToRuleDTO(rec)
+	dto := recordToRuleDTO(createdRec)
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: "proxy.rule.create",
-		Target: rec.Id,
+		Target: createdRec.Id,
 		Result: audit.ResultOK,
 		Detail: map[string]any{"instance_id": inst.Id, "order": dto.Order, "type": parsed.Type},
 		IP:     ip,
