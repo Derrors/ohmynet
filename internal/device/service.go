@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
 
@@ -24,21 +25,27 @@ import (
 type ServiceConfig struct {
 	App           core.App
 	Audit         *audit.Service
+	Secrets       SecretManager
+	Notifier      notify.Notifier
 	Logger        *slog.Logger
 	NetMgr        *netx.Manager
 	OUILookup     OUILookupFunc
 	DiscoveryDeps DiscoveryRunnerDeps
+	ONTFactory    ONTAdapterFactory
 	Clock         func() time.Time
 }
 
-// Service 管理受管设备清单（CRUD、唯一性校验、发现观测合并、待确认与忽略流程、调度与审计）。
+// Service 管理受管设备清单（CRUD、唯一性校验、发现观测合并、待确认与忽略流程、光猫适配器、调度与审计）。
 type Service struct {
-	app       core.App
-	audit     *audit.Service
-	logger    *slog.Logger
-	netMgr    *netx.Manager
-	ouiLookup OUILookupFunc
-	now       func() time.Time
+	app        core.App
+	audit      *audit.Service
+	secrets    SecretManager
+	notifier   notify.Notifier
+	logger     *slog.Logger
+	netMgr     *netx.Manager
+	ouiLookup  OUILookupFunc
+	ontFactory ONTAdapterFactory
+	now        func() time.Time
 
 	writeMu sync.Mutex
 
@@ -49,10 +56,16 @@ type Service struct {
 	discDeps   DiscoveryRunnerDeps
 	discState  discoveryState
 
-	schedMu     sync.Mutex
-	schedCancel context.CancelFunc
-	schedDone   chan struct{}
-	schedReset  chan struct{}
+	ontPollMu      sync.Mutex
+	ontAlertMu     sync.Mutex
+	ontAlertActive map[string]bool
+
+	schedMu       sync.Mutex
+	schedCancel   context.CancelFunc
+	schedDone     chan struct{}
+	ontSchedDone  chan struct{}
+	schedReset    chan struct{}
+	ontSchedReset chan struct{}
 }
 
 // NewService 创建设备管理服务。
@@ -68,15 +81,24 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	notifier := cfg.Notifier
+	if notifier == nil {
+		notifier = notify.NewAuditLogNotifier(cfg.Audit, logger)
+	}
 	return &Service{
-		app:        cfg.App,
-		audit:      cfg.Audit,
-		logger:     logger,
-		netMgr:     cfg.NetMgr,
-		ouiLookup:  cfg.OUILookup,
-		now:        nowFn,
-		discDeps:   cfg.DiscoveryDeps,
-		schedReset: make(chan struct{}, 1),
+		app:            cfg.App,
+		audit:          cfg.Audit,
+		secrets:        cfg.Secrets,
+		notifier:       notifier,
+		logger:         logger,
+		netMgr:         cfg.NetMgr,
+		ouiLookup:      cfg.OUILookup,
+		ontFactory:     cfg.ONTFactory,
+		now:            nowFn,
+		discDeps:       cfg.DiscoveryDeps,
+		ontAlertActive: make(map[string]bool),
+		schedReset:     make(chan struct{}, 1),
+		ontSchedReset:  make(chan struct{}, 1),
 	}, nil
 }
 

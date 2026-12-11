@@ -369,7 +369,7 @@ func TestPendingConfirmMergeIgnoreAndRBAC(t *testing.T) {
 	if r := env.doReq(http.MethodGet, "/api/devices/"+pConfirm.ID+"/observations", env.viewerTok, ""); r.Code != http.StatusOK {
 		t.Fatalf("viewer observations expected 200, got %d body=%s", r.Code, r.Body.String())
 	}
-	if r := env.doReq(http.MethodGet, "/api/devices/ignored-macs", env.viewerTok, ""); r.Code != http.StatusOK {
+	if r := env.doReq(http.MethodGet, "/api/devices/discovery/ignored-macs", env.viewerTok, ""); r.Code != http.StatusOK {
 		t.Fatalf("viewer ignored-macs expected 200, got %d body=%s", r.Code, r.Body.String())
 	}
 
@@ -423,7 +423,7 @@ func TestPendingConfirmMergeIgnoreAndRBAC(t *testing.T) {
 	}
 
 	// 5. 取消忽略后可重新发现
-	rUnign := env.doReq(http.MethodDelete, "/api/devices/ignored-macs/"+ignDTO.ID, env.adminToken, "")
+	rUnign := env.doReq(http.MethodDelete, "/api/devices/discovery/ignored-macs/"+ignDTO.ID, env.adminToken, "")
 	if rUnign.Code != http.StatusNoContent {
 		t.Fatalf("unignore status=%d body=%s", rUnign.Code, rUnign.Body.String())
 	}

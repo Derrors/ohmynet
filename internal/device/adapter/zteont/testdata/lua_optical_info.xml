@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ajax_response_xml_root>
+  <ID_PON_OPTICAL>
+    <Instance>
+      <ParaName>RegStatus</ParaName>
+      <ParaValue>O5 (Registered)</ParaValue>
+      <ParaName>RxPower</ParaName>
+      <ParaValue>-19.45 dBm</ParaValue>
+      <ParaName>TxPower</ParaName>
+      <ParaValue>2.18 dBm</ParaValue>
+      <ParaName>Temp</ParaName>
+      <ParaValue>44.5</ParaValue>
+      <ParaName>Volt</ParaName>
+      <ParaValue>3310 mV</ParaValue>
+      <ParaName>Current</ParaName>
+      <ParaValue>12.4 mA</ParaValue>
+      <ParaName>LOID</ParaName>
+      <ParaValue>LOID_EXAMPLE_0001</ParaValue>
+    </Instance>
+  </ID_PON_OPTICAL>
+</ajax_response_xml_root>

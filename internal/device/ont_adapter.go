@@ -1,0 +1,586 @@
+package device
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/notify"
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/device/adapter"
+	"github.com/Derrors/ohmynet/internal/device/adapter/zteont"
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+const (
+	// MinONTPollIntervalSec 为光猫轮询与手动刷新的硬下限（M5 §4.2：5 分钟）。
+	MinONTPollIntervalSec        = 300
+	defaultONTPollIntervalSec    = 300
+	maxONTPollIntervalSec        = 86400
+	defaultLowRxPowerThreshold   = -27.0 // M5 §4.3 #6：默认 -27 dBm
+	minLowRxPowerThreshold       = -40.0
+	maxLowRxPowerThreshold       = 0.0
+	ontAdapterStateIdle          = "idle"
+	ontAdapterStateOK            = "ok"
+	ontNotificationEventAlert    = "ont_optical_alert"
+	ontNotificationEventRecovery = "ont_optical_recovered"
+)
+
+// SecretManager 定义 device 模块管理 kind="device" 凭据所需的最小密钥库接口。
+type SecretManager interface {
+	Create(ctx context.Context, actor, ip string, in secret.CreateInput) (*secret.Metadata, error)
+	Update(ctx context.Context, actor, ip, id string, in secret.UpdateInput) (*secret.Metadata, error)
+	Delete(ctx context.Context, actor, ip, id string) error
+	Resolve(ctx context.Context, id string) (string, error)
+}
+
+// ONTAdapterFactory 允许按配置构造光猫只读适配器（生产默认使用 zteont.NewAdapter，单元测试可注入替身）。
+type ONTAdapterFactory func(adapterID, address, username, password, iface string) (adapter.ONTSnapshotReader, error)
+
+// ONTAdapterConfigInput 为配置或更新光猫只读适配器的请求体（密码只进密钥库 kind=device，永不回传）。
+type ONTAdapterConfigInput struct {
+	Adapter                string   `json:"adapter"`
+	Address                string   `json:"address"`
+	Username               string   `json:"username"`
+	Password               *string  `json:"password,omitempty"` // 更新其他参数时可留空复用已有密钥；新建时必填
+	PollIntervalSec        int      `json:"poll_interval_sec,omitempty"`
+	LowRxPowerThresholdDBm *float64 `json:"low_rx_power_threshold_dbm,omitempty"`
+	Enabled                bool     `json:"enabled"`
+}
+
+func (s *Service) defaultONTAdapterFactory(adapterID, address, username, password, iface string) (adapter.ONTSnapshotReader, error) {
+	switch strings.ToLower(strings.TrimSpace(adapterID)) {
+	case zteont.AdapterID:
+		return zteont.NewAdapter(zteont.Config{
+			NetMgr:             s.netMgr,
+			Address:            address,
+			Username:           username,
+			Password:           password,
+			Interface:          iface,
+			InsecureSkipVerify: true,
+			Clock:              s.now,
+		})
+	default:
+		return nil, fmt.Errorf("%w: unsupported adapter %q", ErrInvalidInput, adapterID)
+	}
+}
+
+// ConfigureONTAdapter 为 kind=ont 的设备关联或更新光猫只读适配器（M5 §4.2 / D8）：
+//   - 管理地址仅接受私网 IP 或 http(s)://<私网 IP>[:端口]，拒绝域名；
+//   - 密码加密存入密钥库（kind=device，仅 device 模块可解密），绝不明文落库或进日志；
+//   - 重新保存凭据后解除 auth_failed 自动轮询暂停状态。
+func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID string, in ONTAdapterConfigInput) (*DeviceDTO, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return nil, ErrNotFound
+	}
+	if s.secrets == nil {
+		return nil, fmt.Errorf("%w: secret service is unavailable", ErrConflict)
+	}
+
+	adapterID := strings.ToLower(strings.TrimSpace(in.Adapter))
+	if adapterID == "" {
+		adapterID = zteont.AdapterID
+	}
+	if adapterID != zteont.AdapterID {
+		return nil, fmt.Errorf("%w: unsupported ONT adapter %q (supported: %s)", ErrInvalidInput, in.Adapter, zteont.AdapterID)
+	}
+
+	normURL, _, addrErr := zteont.ValidateManagementAddress(in.Address)
+	if addrErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, addrErr)
+	}
+	username := strings.TrimSpace(in.Username)
+	if username == "" || len(username) > 128 {
+		return nil, fmt.Errorf("%w: username is required (max 128 chars)", ErrInvalidInput)
+	}
+
+	pollSec := in.PollIntervalSec
+	if pollSec == 0 {
+		pollSec = defaultONTPollIntervalSec
+	}
+	if pollSec < MinONTPollIntervalSec || pollSec > maxONTPollIntervalSec {
+		return nil, fmt.Errorf("%w: poll_interval_sec must be between %d and %d seconds", ErrInvalidInput, MinONTPollIntervalSec, maxONTPollIntervalSec)
+	}
+
+	threshold := defaultLowRxPowerThreshold
+	if in.LowRxPowerThresholdDBm != nil {
+		tVal := *in.LowRxPowerThresholdDBm
+		if math.IsNaN(tVal) || math.IsInf(tVal, 0) || tVal < minLowRxPowerThreshold || tVal > maxLowRxPowerThreshold {
+			return nil, fmt.Errorf("%w: low_rx_power_threshold_dbm must be between %.0f and %.0f dBm", ErrInvalidInput, minLowRxPowerThreshold, maxLowRxPowerThreshold)
+		}
+		threshold = math.Round(tVal*100) / 100
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	rec, err := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	if rec.GetString("kind") != KindONT {
+		return nil, fmt.Errorf("%w: ONT adapter can only be attached to devices with kind=ont", ErrInvalidInput)
+	}
+
+	prevCfg := decodeStoredAdapterConfig(rec)
+	secretID := ""
+	if prevCfg != nil {
+		secretID = strings.TrimSpace(prevCfg.PasswordSecretID)
+	}
+
+	passwordUpdated := false
+	if in.Password != nil && *in.Password != "" {
+		plain := *in.Password
+		if secretID == "" {
+			secName := fmt.Sprintf("device-ont-%s", deviceID)
+			meta, cErr := s.secrets.Create(ctx, actor, ip, secret.CreateInput{
+				Name:        secName,
+				Kind:        secret.KindDevice,
+				Description: "ONT web adapter credential (device module only)",
+				Value:       plain,
+			})
+			if cErr != nil {
+				return nil, fmt.Errorf("store ONT credential in secret vault: %w", cErr)
+			}
+			secretID = meta.ID
+		} else {
+			if _, uErr := s.secrets.Update(ctx, actor, ip, secretID, secret.UpdateInput{
+				Value: &plain,
+			}); uErr != nil {
+				return nil, fmt.Errorf("update ONT credential in secret vault: %w", uErr)
+			}
+		}
+		passwordUpdated = true
+	} else if secretID == "" {
+		return nil, fmt.Errorf("%w: password is required when configuring ONT adapter for the first time", ErrInvalidInput)
+	}
+
+	newCfg := storedAdapterConfig{
+		Adapter:                adapterID,
+		Address:                normURL.String(),
+		Username:               username,
+		PasswordSecretID:       secretID,
+		PollIntervalSec:        pollSec,
+		LowRxPowerThresholdDBm: threshold,
+		Enabled:                in.Enabled,
+	}
+
+	caps := []string{
+		string(adapter.CapOpticalStatus),
+		string(adapter.CapWANStatus),
+		string(adapter.CapUptime),
+	}
+
+	rec.Set("adapter", adapterID)
+	rec.Set("capabilities", caps)
+	rec.Set("adapter_config", newCfg)
+
+	// D8：用户重新保存凭据（或变更用户名/地址）后解除 auth_failed 自动轮询暂停状态。
+	curStatus := decodeAdapterStatus(rec)
+	if curStatus == nil {
+		curStatus = &AdapterStatus{State: ontAdapterStateIdle}
+	} else if passwordUpdated || (prevCfg != nil && (prevCfg.Username != username || prevCfg.Address != newCfg.Address)) {
+		if curStatus.AutoPollPaused || curStatus.State == adapter.ErrCategoryAuthFailed {
+			curStatus.AutoPollPaused = false
+			curStatus.State = ontAdapterStateIdle
+			curStatus.ErrorCategory = ""
+			curStatus.ErrorMessage = ""
+		}
+	}
+	rec.Set("adapter_status", curStatus)
+
+	if err := s.app.Save(rec); err != nil {
+		return nil, fmt.Errorf("save ONT adapter config: %w", err)
+	}
+
+	dto := recordToDTO(rec)
+	s.recordAudit(ctx, audit.Event{
+		Actor:  actor,
+		Action: ActionAdapterConfigure,
+		Target: deviceID,
+		Result: audit.ResultOK,
+		IP:     ip,
+		Detail: map[string]any{
+			"adapter":           adapterID,
+			"poll_interval_sec": pollSec,
+			"enabled":           in.Enabled,
+			"password_updated":  passwordUpdated,
+		},
+	})
+	s.signalSchedulerReset()
+	return &dto, nil
+}
+
+// DetachONTAdapter 解除设备的光猫适配器配置，并清理不再使用的 device 凭据。
+func (s *Service) DetachONTAdapter(ctx context.Context, actor, ip, deviceID string) (*DeviceDTO, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return nil, ErrNotFound
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	rec, err := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+
+	var oldSecretID string
+	if prev := decodeStoredAdapterConfig(rec); prev != nil {
+		oldSecretID = strings.TrimSpace(prev.PasswordSecretID)
+	}
+
+	rec.Set("adapter", "")
+	rec.Set("capabilities", []string{})
+	rec.Set("adapter_config", nil)
+	rec.Set("adapter_status", nil)
+	if err := s.app.Save(rec); err != nil {
+		return nil, fmt.Errorf("detach ONT adapter: %w", err)
+	}
+
+	s.ontAlertMu.Lock()
+	delete(s.ontAlertActive, deviceID)
+	s.ontAlertMu.Unlock()
+
+	// 先解绑再尝试删除关联的 device 密钥（容忍已被其他方式清理）
+	if oldSecretID != "" && s.secrets != nil {
+		_ = s.secrets.Delete(ctx, actor, ip, oldSecretID)
+	}
+
+	dto := recordToDTO(rec)
+	s.recordAudit(ctx, audit.Event{
+		Actor:  actor,
+		Action: ActionAdapterConfigure,
+		Target: deviceID,
+		Result: audit.ResultOK,
+		IP:     ip,
+		Detail: map[string]any{"detached": true},
+	})
+	return &dto, nil
+}
+
+// CheckSecretReferences 供 secret.Service 在删除密钥前检查是否仍被设备适配器引用（遵循模块边界）。
+func (s *Service) CheckSecretReferences(_ context.Context, secretID string) ([]string, error) {
+	secretID = strings.TrimSpace(secretID)
+	if secretID == "" {
+		return nil, nil
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	if err != nil {
+		return nil, nil
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).All(&recs); err != nil {
+		return nil, err
+	}
+	var refs []string
+	for _, r := range recs {
+		if cfg := decodeStoredAdapterConfig(r); cfg != nil && cfg.PasswordSecretID == secretID {
+			refs = append(refs, fmt.Sprintf("device:%s(%s)", r.GetString("name"), r.Id))
+		}
+	}
+	return refs, nil
+}
+
+// RefreshONTAdapter 执行单台光猫的只读轮询或手动刷新（M5 §4.2 / §4.3 / D8）：
+//   - 距上次读取不足 5 分钟时直接返回缓存状态（不触碰光猫，手动重试同样遵守）；
+//   - 登录失败一次立即置 state=auth_failed 且 auto_poll_paused=true，停止后续自动轮询；
+//   - 成功时写入 adapter_status 并更新设备的 last_seen；
+//   - 光功率低于阈值或 PON 未注册时发一次告警通知，恢复后再发一次，不重复通知。
+func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID string, manual bool) (*AdapterStatus, bool, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return nil, false, ErrNotFound
+	}
+
+	s.ontPollMu.Lock()
+	defer s.ontPollMu.Unlock()
+
+	rec, err := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
+	if err != nil {
+		return nil, false, ErrNotFound
+	}
+	cfg := decodeStoredAdapterConfig(rec)
+	if cfg == nil || cfg.Adapter == "" || cfg.Address == "" || cfg.PasswordSecretID == "" {
+		return nil, false, fmt.Errorf("%w: device has no configured ONT adapter", ErrConflict)
+	}
+
+	now := s.now().UTC()
+	prevStatus := decodeAdapterStatus(rec)
+
+	// 自动轮询：若处于禁用或 auth_failed 暂停状态，直接跳过。
+	if !manual {
+		if !cfg.Enabled || (prevStatus != nil && prevStatus.AutoPollPaused) {
+			return prevStatus, true, nil
+		}
+	}
+
+	// §4.2 & D8：硬最小间隔 5 分钟（手动刷新与重试同样受约束，不足 5 分钟返回缓存）。
+	minGap := time.Duration(MinONTPollIntervalSec) * time.Second
+	if !manual && cfg.PollIntervalSec > MinONTPollIntervalSec {
+		minGap = time.Duration(cfg.PollIntervalSec) * time.Second
+	}
+	if prevStatus != nil && prevStatus.LastReadAt != "" {
+		if lastRead, pErr := time.Parse(time.RFC3339, prevStatus.LastReadAt); pErr == nil && now.Sub(lastRead) < minGap {
+			return prevStatus, true, nil
+		}
+	}
+
+	if s.secrets == nil {
+		return nil, false, fmt.Errorf("%w: secret service unavailable", ErrConflict)
+	}
+	password, err := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), cfg.PasswordSecretID)
+	if err != nil {
+		return nil, false, fmt.Errorf("resolve device secret: %w", err)
+	}
+
+	factory := s.ontFactory
+	if factory == nil {
+		factory = s.defaultONTAdapterFactory
+	}
+	discSettings := s.GetDiscoverySettings()
+	adp, err := factory(cfg.Adapter, cfg.Address, cfg.Username, password, discSettings.Interface)
+	if err != nil {
+		return nil, false, err
+	}
+
+	snap, readErr := adp.ReadSnapshot(ctx)
+
+	var nextStatus AdapterStatus
+	if prevStatus != nil {
+		nextStatus = *prevStatus
+	}
+	nextStatus.LastReadAt = now.Format(time.RFC3339)
+
+	if readErr != nil {
+		cat := adapter.ErrorCategory(readErr)
+		nextStatus.State = cat
+		nextStatus.ErrorCategory = cat
+		nextStatus.ErrorMessage = sanitizeONTErrorMessage(cat, readErr)
+		if cat == adapter.ErrCategoryAuthFailed {
+			// D8：登录失败一次立即停止自动轮询！
+			nextStatus.AutoPollPaused = true
+		}
+	} else {
+		nextStatus.State = ontAdapterStateOK
+		nextStatus.LastSuccessAt = now.Format(time.RFC3339)
+		nextStatus.ErrorCategory = ""
+		nextStatus.ErrorMessage = ""
+		nextStatus.AutoPollPaused = false
+		nextStatus.Warnings = append([]string(nil), snap.Warnings...)
+		if snap.Optical != nil {
+			nextStatus.PONStatus = snap.Optical.PONStatus
+			nextStatus.PONRegistered = snap.Optical.PONRegistered
+			nextStatus.RxPowerDBm = snap.Optical.RxPowerDBm
+			nextStatus.TxPowerDBm = snap.Optical.TxPowerDBm
+			nextStatus.TemperatureC = snap.Optical.TemperatureC
+			nextStatus.VoltageV = snap.Optical.VoltageV
+			nextStatus.BiasCurrentMA = snap.Optical.BiasCurrentMA
+		}
+		if snap.WAN != nil {
+			nextStatus.WANIPv4 = snap.WAN.IPv4
+			nextStatus.WANIPv6 = snap.WAN.IPv6
+		}
+		if snap.Uptime != nil {
+			nextStatus.UptimeSeconds = snap.Uptime.UptimeSeconds
+		}
+		if snap.Device != nil {
+			if snap.Device.Model != "" {
+				nextStatus.Model = snap.Device.Model
+			}
+			if snap.Device.FirmwareVersion != "" {
+				nextStatus.FirmwareVersion = snap.Device.FirmwareVersion
+			}
+		}
+	}
+
+	// 持久化适配器状态，并在成功时更新设备 last_seen（§4.3 #5）。
+	s.writeMu.Lock()
+	freshRec, fErr := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
+	if fErr == nil {
+		freshRec.Set("adapter_status", nextStatus)
+		if readErr == nil {
+			advanceLastSeen(freshRec, now)
+		}
+		if saveErr := s.app.Save(freshRec); saveErr != nil {
+			s.logger.Warn("failed to persist ONT adapter status", "device_id", deviceID, "error", saveErr)
+		}
+	}
+	s.writeMu.Unlock()
+
+	if readErr == nil {
+		s.evaluateONTNotification(ctx, deviceID, rec.GetString("name"), cfg.LowRxPowerThresholdDBm, prevStatus, &nextStatus, now)
+	}
+
+	if manual {
+		resTag := audit.ResultOK
+		if readErr != nil {
+			resTag = audit.ResultError
+		}
+		s.recordAudit(ctx, audit.Event{
+			Actor:  actor,
+			Action: ActionAdapterRefresh,
+			Target: deviceID,
+			Result: resTag,
+			IP:     ip,
+			Detail: map[string]any{
+				"state":            nextStatus.State,
+				"error_category":   nextStatus.ErrorCategory,
+				"auto_poll_paused": nextStatus.AutoPollPaused,
+			},
+		})
+	}
+
+	return &nextStatus, false, nil
+}
+
+// PollONTAdaptersOnce 遍历所有启用了光猫适配器的设备，按最小间隔与暂停状态执行一次只读轮询。
+func (s *Service) PollONTAdaptersOnce(ctx context.Context) {
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	if err != nil {
+		return
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).All(&recs); err != nil {
+		return
+	}
+	for _, r := range recs {
+		if ctx.Err() != nil {
+			return
+		}
+		if r.GetString("kind") != KindONT {
+			continue
+		}
+		cfg := decodeStoredAdapterConfig(r)
+		if cfg == nil || !cfg.Enabled {
+			continue
+		}
+		if st := decodeAdapterStatus(r); st != nil && st.AutoPollPaused {
+			continue
+		}
+		_, _, _ = s.RefreshONTAdapter(ctx, audit.SystemActor(ModuleName), "127.0.0.1", r.Id, false)
+	}
+}
+
+func (s *Service) evaluateONTNotification(
+	ctx context.Context,
+	deviceID, deviceName string,
+	thresholdDBm float64,
+	prevStatus, nextStatus *AdapterStatus,
+	now time.Time,
+) {
+	if s.notifier == nil || nextStatus == nil {
+		return
+	}
+	if thresholdDBm == 0 {
+		thresholdDBm = defaultLowRxPowerThreshold
+	}
+
+	lowPower := nextStatus.RxPowerDBm != nil && *nextStatus.RxPowerDBm < thresholdDBm
+	ponDown := nextStatus.PONRegistered != nil && !*nextStatus.PONRegistered
+	alertNow := lowPower || ponDown
+
+	s.ontAlertMu.Lock()
+	wasAlert, known := s.ontAlertActive[deviceID]
+	if !known && prevStatus != nil && prevStatus.State == ontAdapterStateOK {
+		prevLow := prevStatus.RxPowerDBm != nil && *prevStatus.RxPowerDBm < thresholdDBm
+		prevDown := prevStatus.PONRegistered != nil && !*prevStatus.PONRegistered
+		wasAlert = prevLow || prevDown
+	}
+	s.ontAlertActive[deviceID] = alertNow
+	s.ontAlertMu.Unlock()
+
+	if !wasAlert && alertNow {
+		reasons := make([]string, 0, 2)
+		detail := map[string]any{"threshold_dbm": thresholdDBm}
+		if lowPower {
+			reasons = append(reasons, fmt.Sprintf("rx power %.2f dBm below %.2f dBm", *nextStatus.RxPowerDBm, thresholdDBm))
+			detail["rx_power_dbm"] = *nextStatus.RxPowerDBm
+		}
+		if ponDown {
+			reasons = append(reasons, fmt.Sprintf("PON unregistered (%s)", nextStatus.PONStatus))
+			detail["pon_status"] = nextStatus.PONStatus
+		}
+		_ = s.notifier.Notify(ctx, notify.Event{
+			Module:     ModuleName,
+			Event:      ontNotificationEventAlert,
+			Severity:   notify.SeverityWarn,
+			TargetID:   deviceID,
+			TargetName: deviceName,
+			Title:      "ONT optical / PON alert",
+			Message:    strings.Join(reasons, "; "),
+			Detail:     detail,
+			OccurredAt: now,
+		})
+	} else if wasAlert && !alertNow {
+		detail := map[string]any{"threshold_dbm": thresholdDBm}
+		if nextStatus.RxPowerDBm != nil {
+			detail["rx_power_dbm"] = *nextStatus.RxPowerDBm
+		}
+		if nextStatus.PONStatus != "" {
+			detail["pon_status"] = nextStatus.PONStatus
+		}
+		_ = s.notifier.Notify(ctx, notify.Event{
+			Module:     ModuleName,
+			Event:      ontNotificationEventRecovery,
+			Severity:   notify.SeverityInfo,
+			TargetID:   deviceID,
+			TargetName: deviceName,
+			Title:      "ONT optical / PON recovered",
+			Message:    "ONT optical power and PON registration returned to normal",
+			Detail:     detail,
+			OccurredAt: now,
+		})
+	}
+}
+
+func sanitizeONTErrorMessage(category string, err error) string {
+	var ae *adapter.AdapterError
+	if errors.As(err, &ae) && ae.Message != "" {
+		return ae.Message
+	}
+	switch category {
+	case adapter.ErrCategoryAuthFailed:
+		return "ONT authentication failed; automatic polling paused until credentials are re-saved"
+	case adapter.ErrCategoryRateLimited:
+		return "ONT login or status endpoint is rate limited"
+	case adapter.ErrCategoryParseFailed:
+		return "ONT status page could not be parsed"
+	case adapter.ErrCategoryUnsupportedFirmware:
+		return "ONT firmware web interface is not supported"
+	default:
+		return "ONT management interface is unreachable"
+	}
+}
+
+func (s *Service) ontPollLoop(ctx context.Context, done chan struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.ontSchedReset:
+			s.PollONTAdaptersOnce(ctx)
+		case <-ticker.C:
+			s.PollONTAdaptersOnce(ctx)
+		}
+	}
+}
+
+// MarshalAdapterConfigForLog 仅用于测试断言序列化结果中绝不包含凭据（非生产日志路径）。
+func MarshalAdapterConfigForLog(v *AdapterConfigView) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}

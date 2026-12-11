@@ -16,9 +16,9 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	adminOnly := auth.RequireRole(auth.RoleAdmin)
 
 	se.Router.GET("/api/devices", s.handleList).Bind(userAuth)
-	se.Router.GET("/api/devices/ignored-macs", s.handleListIgnoredMACs).Bind(userAuth)
-	se.Router.POST("/api/devices/ignored-macs", s.handleIgnoreMAC).Bind(adminOnly)
-	se.Router.DELETE("/api/devices/ignored-macs/{id}", s.handleUnignoreMAC).Bind(adminOnly)
+	se.Router.GET("/api/devices/discovery/ignored-macs", s.handleListIgnoredMACs).Bind(userAuth)
+	se.Router.POST("/api/devices/discovery/ignored-macs", s.handleIgnoreMAC).Bind(adminOnly)
+	se.Router.DELETE("/api/devices/discovery/ignored-macs/{id}", s.handleUnignoreMAC).Bind(adminOnly)
 
 	se.Router.GET("/api/devices/discovery/settings", s.handleGetDiscoverySettings).Bind(adminOnly)
 	se.Router.PUT("/api/devices/discovery/settings", s.handleUpdateDiscoverySettings).Bind(adminOnly)
@@ -35,6 +35,10 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.POST("/api/devices/{id}/confirm", s.handleConfirm).Bind(adminOnly)
 	se.Router.POST("/api/devices/{id}/merge", s.handleMerge).Bind(adminOnly)
 	se.Router.POST("/api/devices/{id}/ignore", s.handleIgnoreDevice).Bind(adminOnly)
+
+	se.Router.PUT("/api/devices/{id}/adapter", s.handleConfigureAdapter).Bind(adminOnly)
+	se.Router.DELETE("/api/devices/{id}/adapter", s.handleDetachAdapter).Bind(adminOnly)
+	se.Router.POST("/api/devices/{id}/adapter/refresh", s.handleRefreshAdapter).Bind(adminOnly)
 }
 
 func (s *Service) handleList(e *core.RequestEvent) error {
@@ -208,6 +212,40 @@ func (s *Service) handleRunDiscovery(e *core.RequestEvent) error {
 		return writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, sum)
+}
+
+func (s *Service) handleConfigureAdapter(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	var in ONTAdapterConfigInput
+	if err := e.BindBody(&in); err != nil {
+		return e.BadRequestError("invalid request body", nil)
+	}
+	dto, err := s.ConfigureONTAdapter(e.Request.Context(), actorID(e), e.RealIP(), id, in)
+	if err != nil {
+		return writeDeviceError(e, err)
+	}
+	return e.JSON(http.StatusOK, dto)
+}
+
+func (s *Service) handleDetachAdapter(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	dto, err := s.DetachONTAdapter(e.Request.Context(), actorID(e), e.RealIP(), id)
+	if err != nil {
+		return writeDeviceError(e, err)
+	}
+	return e.JSON(http.StatusOK, dto)
+}
+
+func (s *Service) handleRefreshAdapter(e *core.RequestEvent) error {
+	id := e.Request.PathValue("id")
+	status, cached, err := s.RefreshONTAdapter(e.Request.Context(), actorID(e), e.RealIP(), id, true)
+	if err != nil {
+		return writeDeviceError(e, err)
+	}
+	return e.JSON(http.StatusOK, map[string]any{
+		"status": status,
+		"cached": cached,
+	})
 }
 
 func actorID(e *core.RequestEvent) string {
