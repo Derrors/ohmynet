@@ -404,9 +404,17 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	rec.Set("reload_path", reloadPath)
 	if in.ManageConfig != nil {
 		rec.Set("manage_config", *in.ManageConfig)
+		// D3 不变量：关闭 manage_config 时强制回退 proxy_mode 到 off 并关闭订阅自动应用。
+		if !*in.ManageConfig {
+			rec.Set("proxy_mode", "off")
+			rec.Set("auto_apply_subscriptions", false)
+		}
 	}
 	if in.AutoApplyOwned != nil {
 		rec.Set("auto_apply_owned", *in.AutoApplyOwned)
+	}
+	if in.AutoApplySubscriptions != nil {
+		rec.Set("auto_apply_subscriptions", *in.AutoApplySubscriptions)
 	}
 	if in.Enabled != nil {
 		rec.Set("enabled", *in.Enabled)
@@ -596,20 +604,27 @@ func (s *Service) recordToDTO(ctx context.Context, r *core.Record) InstanceDTO {
 			secName = meta.Name
 		}
 	}
+	proxyMode := strings.TrimSpace(r.GetString("proxy_mode"))
+	if proxyMode == "" {
+		proxyMode = "off"
+	}
 	return InstanceDTO{
-		ID:             r.Id,
-		Name:           r.GetString("name"),
-		ControllerURL:  r.GetString("controller_url"),
-		Secret:         secID,
-		SecretName:     secName,
-		ConfigPath:     r.GetString("config_path"),
-		ReloadPath:     r.GetString("reload_path"),
-		ManageConfig:   r.GetBool("manage_config"),
-		AutoApplyOwned: r.GetBool("auto_apply_owned"),
-		Enabled:        r.GetBool("enabled"),
-		CollectTraffic: r.GetBool("collect_traffic"),
-		Created:        r.GetString("created"),
-		Updated:        r.GetString("updated"),
+		ID:                     r.Id,
+		Name:                   r.GetString("name"),
+		ControllerURL:          r.GetString("controller_url"),
+		Secret:                 secID,
+		SecretName:             secName,
+		ConfigPath:             r.GetString("config_path"),
+		ReloadPath:             r.GetString("reload_path"),
+		ManageConfig:           r.GetBool("manage_config"),
+		AutoApplyOwned:         r.GetBool("auto_apply_owned"),
+		ProxyMode:              proxyMode,
+		AutoApplySubscriptions: r.GetBool("auto_apply_subscriptions"),
+		LastProxyApplySHA256:   r.GetString("last_proxy_apply_sha256"),
+		Enabled:                r.GetBool("enabled"),
+		CollectTraffic:         r.GetBool("collect_traffic"),
+		Created:                r.GetString("created"),
+		Updated:                r.GetString("updated"),
 	}
 }
 
