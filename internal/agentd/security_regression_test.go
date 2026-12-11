@@ -384,6 +384,113 @@ func TestProbeConcurrencyAndDeadlineSkipped(t *testing.T) {
 	}
 }
 
+// TestProbeNonceParentDeadlineTruncationAllSkipped 回归验证 M3-r：
+// 当 nonce 读取分支的有效截止时间被父 ctx 截断时，即使 socket netpoll 读截止时间先于 ctx 计时器触发、
+// 返回 i/o timeout 时 ctx.Err() 仍为 nil，所有被父截止时间截断的目标也必须全部判为 skipped，不得误报 timeout。
+func TestProbeNonceParentDeadlineTruncationAllSkipped(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var connsMu sync.Mutex
+	var accepted []net.Conn
+	t.Cleanup(func() {
+		_ = ln.Close()
+		connsMu.Lock()
+		for _, c := range accepted {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+	})
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			// 接受连接但从不发送任何数据，模拟慢服务，精确触发 nonce ReadString 在 parentDL 处到期。
+			connsMu.Lock()
+			accepted = append(accepted, c)
+			connsMu.Unlock()
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	p := NewProber(ProberConfig{
+		AllowPrivateTargets: true,
+		MaxConcurrency:      8,
+		HasFamilyFn:         func(bool) bool { return true },
+		OwnIPsFn:            func() []netip.Addr { return nil },
+	})
+
+	t.Run("single_wave_parent_shorter_than_target", func(t *testing.T) {
+		targets := make([]agentproto.ProbeTarget, 8)
+		for i := range targets {
+			targets[i] = agentproto.ProbeTarget{
+				IP:         "127.0.0.1",
+				Port:       port,
+				Mode:       agentproto.ProbeModeNonce,
+				TimeoutSec: 5,
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+		defer cancel()
+
+		resp, err := p.Probe(ctx, agentproto.ProbeRequest{Targets: targets})
+		if err != nil {
+			t.Fatalf("Probe failed: %v", err)
+		}
+		for i, r := range resp.Results {
+			if r.Status != agentproto.ProbeStatusSkipped {
+				t.Errorf("target[%d] expected skipped when parent deadline < target timeout, got status=%s duration_ms=%d err=%q",
+					i, r.Status, r.DurationMS, r.Error)
+			}
+		}
+	})
+
+	t.Run("second_wave_truncated_by_parent_deadline", func(t *testing.T) {
+		// 16 个 nonce 目标、单目标 2s、并发 8、总 ctx 3s：
+		// 第一批（0..7）完整跑满 2s 应全部为真实 timeout；
+		// 第二批（8..15）在约 2s 时启动、仅剩 ~1s 即触达父 ctx 截止时间，必须全部为 skipped（不得出现 timeout）。
+		targets := make([]agentproto.ProbeTarget, 16)
+		for i := range targets {
+			targets[i] = agentproto.ProbeTarget{
+				IP:         "127.0.0.1",
+				Port:       port,
+				Mode:       agentproto.ProbeModeNonce,
+				TimeoutSec: 2,
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		resp, err := p.Probe(ctx, agentproto.ProbeRequest{Targets: targets})
+		if err != nil {
+			t.Fatalf("Probe failed: %v", err)
+		}
+		if len(resp.Results) != 16 {
+			t.Fatalf("expected 16 results, got %d", len(resp.Results))
+		}
+		for i := 0; i < 8; i++ {
+			r := resp.Results[i]
+			if r.Status != agentproto.ProbeStatusTimeout {
+				t.Errorf("first-wave target[%d] expected timeout, got status=%s duration_ms=%d err=%q",
+					i, r.Status, r.DurationMS, r.Error)
+			}
+			if r.DurationMS < 1500 {
+				t.Errorf("first-wave target[%d] returned premature timeout in %dms", i, r.DurationMS)
+			}
+		}
+		for i := 8; i < 16; i++ {
+			r := resp.Results[i]
+			if r.Status != agentproto.ProbeStatusSkipped {
+				t.Errorf("truncated second-wave target[%d] expected skipped, got status=%s duration_ms=%d err=%q",
+					i, r.Status, r.DurationMS, r.Error)
+			}
+		}
+	})
+}
+
 // TestAuthRateLimitPostValidationIPv6AggregationAndCap 回归验证 M4：
 // 1. 同一 NAT IP 发满 20 次错误 token 触发 429 后，同 IP 携带有效 token 的合法请求依然返回 200；
 // 2. 同一 IPv6 /64 子网内切换不同地址共享同一个限速桶；

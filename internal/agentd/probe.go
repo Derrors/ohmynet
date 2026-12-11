@@ -192,10 +192,15 @@ func (p *Prober) Probe(ctx context.Context, req agentproto.ProbeRequest) (*agent
 	ownIPs := p.effectiveOwnIPs()
 	results := make([]agentproto.ProbeResult, len(req.Targets))
 
+	parentDL, hasParentDL := ctx.Deadline()
+	isParentExpired := func() bool {
+		return ctx.Err() != nil || (hasParentDL && !time.Now().Before(parentDL))
+	}
+
 	sem := make(chan struct{}, p.maxConcurrency)
 	var wg sync.WaitGroup
 	for i, target := range req.Targets {
-		if ctx.Err() != nil {
+		if isParentExpired() {
 			results[i] = skippedProbeResult(target)
 			continue
 		}
@@ -209,7 +214,7 @@ func (p *Prober) Probe(ctx context.Context, req agentproto.ProbeRequest) (*agent
 		go func(idx int, tg agentproto.ProbeTarget) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if ctx.Err() != nil {
+			if isParentExpired() {
 				results[idx] = skippedProbeResult(tg)
 				return
 			}
@@ -362,19 +367,22 @@ func (p *Prober) probeOne(ctx context.Context, target agentproto.ProbeTarget, ow
 		res.DurationMS = time.Since(start).Milliseconds()
 	}()
 
-	if ctx.Err() != nil {
+	parentDL, hasParentDL := ctx.Deadline()
+	if ctx.Err() != nil || (hasParentDL && !start.Before(parentDL)) {
 		res.Status = agentproto.ProbeStatusSkipped
 		res.Error = "probe skipped: request deadline exceeded"
 		return res
 	}
 
 	targetDeadline := start.Add(timeout)
-	parentCutShort := false
-	if parentDL, ok := ctx.Deadline(); ok && parentDL.Before(targetDeadline) {
-		parentCutShort = true
-	}
+	parentCutShort := hasParentDL && parentDL.Before(targetDeadline)
 	isParentAborted := func() bool {
-		return ctx.Err() != nil && (parentCutShort || errors.Is(ctx.Err(), context.Canceled))
+		if ctx.Err() != nil && (parentCutShort || errors.Is(ctx.Err(), context.Canceled)) {
+			return true
+		}
+		// M3-r: 当有效截止时间来自父 ctx（如 nonce 读取将 socket 截止时间设为 parentDL）时，
+		// netpoll 到期唤醒读操作时 ctx.Err() 可能尚未写入，只要单调时钟已到达 parentDL 即判为 skipped。
+		return parentCutShort && !time.Now().Before(parentDL)
 	}
 
 	targetCtx, targetCancel := context.WithTimeout(ctx, timeout)
@@ -508,9 +516,9 @@ func (p *Prober) probeOne(ctx context.Context, target agentproto.ProbeTarget, ow
 			return res
 
 		case agentproto.ProbeModeNonce:
-			// 只读不写（不发送任何应用层字节，§4.1 / §4.2）；同时感知父 context 截止时间（M3）。
+			// 只读不写（不发送任何应用层字节，§4.1 / §4.2）；同时感知父 context 截止时间（M3 / M3-r）。
 			readDL := targetDeadline
-			if parentDL, ok := ctx.Deadline(); ok && parentDL.Before(readDL) {
+			if parentCutShort {
 				readDL = parentDL
 			}
 			_ = conn.SetReadDeadline(readDL)
