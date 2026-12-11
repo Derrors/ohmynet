@@ -1,0 +1,331 @@
+package proxy
+
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/snapshot"
+	"gopkg.in/yaml.v3"
+)
+
+const redactHMACDomain = "ohmynet:proxy:preview-redact:v1"
+
+// defaultRedactHMACKey 为进程级随机密钥，仅用于未传入主密钥的纯工具调用；
+// 运行期 Service 始终使用由 MasterKey 派生的安装级 HMAC 密钥（B2 #3）。
+var defaultRedactHMACKey = func() []byte {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		// 极端情况下退回到固定域哈希，绝不使用无盐明文哈希。
+		s := sha256.Sum256([]byte(redactHMACDomain + ":fallback"))
+		return s[:]
+	}
+	return key
+}()
+
+// DeriveRedactHMACKey 从安装级主密钥派生用于预览与 API 脱敏标签的 HMAC-SHA256 密钥（B2 #3）。
+// 同一实例重启后派生结果保持一致，既避免跨实例彩虹表/弱密码猜测，又能稳定判断字段是否改动。
+func DeriveRedactHMACKey(mk *secret.MasterKey) []byte {
+	if mk == nil || len(mk.Bytes) == 0 {
+		return defaultRedactHMACKey
+	}
+	mac := hmac.New(sha256.New, mk.Bytes)
+	_, _ = mac.Write([]byte(redactHMACDomain))
+	return mac.Sum(nil)
+}
+
+// RedactTokenWithKey 使用指定 HMAC 密钥生成脱敏占位符 `«redacted:<hmac前8位>»`（§7、B2 #3）。
+func RedactTokenWithKey(key []byte, plain string) string {
+	k := key
+	if len(k) == 0 {
+		k = defaultRedactHMACKey
+	}
+	mac := hmac.New(sha256.New, k)
+	_, _ = mac.Write([]byte(plain))
+	return fmt.Sprintf("«redacted:%s»", hex.EncodeToString(mac.Sum(nil))[:8])
+}
+
+// RedactToken 使用默认进程级 HMAC 密钥生成脱敏占位符 `«redacted:<hmac前8位>»`（§7、B2 #3）。
+func RedactToken(plain string) string {
+	return RedactTokenWithKey(defaultRedactHMACKey, plain)
+}
+
+// RedactURLQueryAndUserInfoWithKey 脱敏 URL 中的 userinfo 与 host 之后的全部内容（path、query、fragment，B2 #2）。
+// 保留 scheme 与 host，防止 DoH 路径 token、订阅路径 token 或 query/userinfo 凭据泄露。
+func RedactURLQueryAndUserInfoWithKey(key []byte, raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return RedactTokenWithKey(key, raw)
+	}
+	var b strings.Builder
+	b.WriteString(u.Scheme)
+	b.WriteString("://")
+	if u.User != nil {
+		b.WriteString(RedactTokenWithKey(key, u.User.String()))
+		b.WriteByte('@')
+	}
+	b.WriteString(u.Host)
+
+	escapedPath := u.EscapedPath()
+	hasNonRootPath := escapedPath != "" && escapedPath != "/"
+	if hasNonRootPath || u.RawQuery != "" || u.Fragment != "" {
+		var suffix strings.Builder
+		suffix.WriteString(escapedPath)
+		if u.RawQuery != "" {
+			suffix.WriteByte('?')
+			suffix.WriteString(u.RawQuery)
+		}
+		if u.Fragment != "" {
+			suffix.WriteByte('#')
+			suffix.WriteString(u.Fragment)
+		}
+		b.WriteByte('/')
+		b.WriteString(RedactTokenWithKey(key, suffix.String()))
+	} else if escapedPath == "/" {
+		b.WriteByte('/')
+	}
+	return b.String()
+}
+
+// RedactURLQueryAndUserInfo 使用默认 HMAC 密钥脱敏 URL 中的 userinfo 及 host 之后的 path/query/fragment（B2 #2）。
+func RedactURLQueryAndUserInfo(raw string) string {
+	return RedactURLQueryAndUserInfoWithKey(defaultRedactHMACKey, raw)
+}
+
+var inlineURLPattern = regexp.MustCompile(`(?i)\b(?:https?|tls|quic|h3|wss?|tcp|udp)://[^\s'"<>]+`)
+
+// RedactStringURLsWithKey 扫描任意字符串中嵌入的 URL，脱敏其 userinfo 与 host 之后全部路径/查询/片段（B2 #2）。
+func RedactStringURLsWithKey(key []byte, s string) string {
+	if !strings.Contains(s, "://") {
+		return s
+	}
+	return inlineURLPattern.ReplaceAllStringFunc(s, func(match string) string {
+		u, err := url.Parse(match)
+		if err != nil {
+			return RedactTokenWithKey(key, match)
+		}
+		ep := u.EscapedPath()
+		if u.User == nil && (ep == "" || ep == "/") && u.RawQuery == "" && u.Fragment == "" {
+			return match
+		}
+		return RedactURLQueryAndUserInfoWithKey(key, match)
+	})
+}
+
+// RedactStringURLs 使用默认 HMAC 密钥脱敏字符串中嵌入的 URL（B2 #2）。
+func RedactStringURLs(s string) string {
+	return RedactStringURLsWithKey(defaultRedactHMACKey, s)
+}
+
+// RedactYAMLForPreviewWithKey 在生成全文预览 diff 之前，基于 YAML AST 对全部注释、敏感键与 URL/header 做彻底脱敏（§7、B2、B3）：
+//   - 移除全部 YAML 注释（HeadComment / LineComment / FootComment），防止注释中残余旧密码或订阅 URL 泄露；
+//   - 键名先按 NormalizeMihomoKey 规范化（忽略大小写并将 _ 映射为 -），再匹配 SensitiveRedactKeys（含 authentication）、url、header/headers；
+//   - 任意标量若呈 URL 形态（如 dns.nameserver 中的 DoH 地址），一律剥离 userinfo 及 host 之后全部 path/query/fragment；
+//   - 脱敏标签使用安装级 HMAC-SHA256 截断 8 位 hex，杜绝离线弱密码猜测。
+func RedactYAMLForPreviewWithKey(key []byte, raw []byte) (string, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return "", nil
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return "", fmt.Errorf("parse YAML for redaction: %w", err)
+	}
+	stripCommentsRecursive(&doc)
+	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
+		redactYAMLNode(key, doc.Content[0], false)
+	}
+	out, err := encodeYAMLNode(&doc)
+	if err != nil {
+		return "", fmt.Errorf("encode redacted YAML: %w", err)
+	}
+	return string(out), nil
+}
+
+// RedactYAMLForPreview 使用默认 HMAC 密钥执行预览 YAML 脱敏。
+func RedactYAMLForPreview(raw []byte) (string, error) {
+	return RedactYAMLForPreviewWithKey(defaultRedactHMACKey, raw)
+}
+
+func stripCommentsRecursive(n *yaml.Node) {
+	if n == nil {
+		return
+	}
+	n.HeadComment = ""
+	n.LineComment = ""
+	n.FootComment = ""
+	for _, c := range n.Content {
+		stripCommentsRecursive(c)
+	}
+}
+
+func redactYAMLNode(key []byte, n *yaml.Node, redactAllScalars bool) {
+	if n == nil {
+		return
+	}
+	switch n.Kind {
+	case yaml.DocumentNode:
+		for _, c := range n.Content {
+			redactYAMLNode(key, c, redactAllScalars)
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			kNode := n.Content[i]
+			vNode := n.Content[i+1]
+			keyNorm := NormalizeMihomoKey(kNode.Value)
+			if redactAllScalars || keyNorm == "header" || keyNorm == "headers" {
+				redactYAMLNode(key, vNode, true)
+				continue
+			}
+			if keyNorm == "url" || SensitiveRedactKeys[keyNorm] {
+				redactSubtreeScalars(key, vNode)
+				continue
+			}
+			redactYAMLNode(key, vNode, false)
+		}
+	case yaml.SequenceNode:
+		for _, item := range n.Content {
+			redactYAMLNode(key, item, redactAllScalars)
+		}
+	case yaml.ScalarNode:
+		if redactAllScalars {
+			if n.Value != "" {
+				n.Tag = "!!str"
+				n.Style = 0
+				n.Value = RedactTokenWithKey(key, n.Value)
+			}
+			return
+		}
+		if n.Tag == "" || n.Tag == "!!str" {
+			n.Value = RedactStringURLsWithKey(key, n.Value)
+		}
+	}
+}
+
+func redactSubtreeScalars(key []byte, n *yaml.Node) {
+	if n == nil {
+		return
+	}
+	switch n.Kind {
+	case yaml.ScalarNode:
+		if n.Value != "" {
+			n.Tag = "!!str"
+			n.Style = 0
+			n.Value = RedactTokenWithKey(key, n.Value)
+		}
+	case yaml.SequenceNode:
+		for _, c := range n.Content {
+			redactSubtreeScalars(key, c)
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			redactSubtreeScalars(key, n.Content[i+1])
+		}
+	}
+}
+
+// RedactedUnifiedDiffWithKey 使用指定 HMAC 密钥先分别脱敏前后 YAML，再计算行级 unified diff（§7、B2）。
+func RedactedUnifiedDiffWithKey(key []byte, beforeName string, beforeRaw []byte, afterName string, afterRaw []byte) (string, error) {
+	beforeRedacted, err := RedactYAMLForPreviewWithKey(key, beforeRaw)
+	if err != nil {
+		return "", fmt.Errorf("redact before config: %w", err)
+	}
+	afterRedacted, err := RedactYAMLForPreviewWithKey(key, afterRaw)
+	if err != nil {
+		return "", fmt.Errorf("redact after config: %w", err)
+	}
+	return snapshot.UnifiedDiff(beforeName, beforeRedacted, afterName, afterRedacted), nil
+}
+
+// RedactedUnifiedDiff 使用默认 HMAC 密钥计算脱敏后的行级 unified diff（§7）。
+func RedactedUnifiedDiff(beforeName string, beforeRaw []byte, afterName string, afterRaw []byte) (string, error) {
+	return RedactedUnifiedDiffWithKey(defaultRedactHMACKey, beforeName, beforeRaw, afterName, afterRaw)
+}
+
+// RedactProxyNodeForAPIWithKey 返回可安全通过 HTTP API 展示的节点副本（使用安装级 HMAC 密钥脱敏）。
+func RedactProxyNodeForAPIWithKey(key []byte, node ProxyNode) ProxyNode {
+	if node == nil {
+		return nil
+	}
+	redacted, _ := redactAnyMap(key, map[string]any(node), false).(map[string]any)
+	return ProxyNode(redacted)
+}
+
+// RedactProxyNodeForAPI 返回可安全通过 HTTP API 展示的节点副本：所有敏感字段替换为 «redacted:<hmac8>»。
+func RedactProxyNodeForAPI(node ProxyNode) ProxyNode {
+	return RedactProxyNodeForAPIWithKey(defaultRedactHMACKey, node)
+}
+
+func redactAnyMap(key []byte, v any, redactAll bool) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			kn := NormalizeMihomoKey(k)
+			if redactAll || kn == "header" || kn == "headers" {
+				out[k] = redactAnyMap(key, val, true)
+				continue
+			}
+			if kn == "url" || SensitiveRedactKeys[kn] {
+				out[k] = redactAnyLeaf(key, val)
+				continue
+			}
+			out[k] = redactAnyMap(key, val, false)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = redactAnyMap(key, item, redactAll)
+		}
+		return out
+	case []string:
+		out := make([]string, len(x))
+		for i, s := range x {
+			if redactAll {
+				out[i] = RedactTokenWithKey(key, s)
+			} else {
+				out[i] = RedactStringURLsWithKey(key, s)
+			}
+		}
+		return out
+	case string:
+		if redactAll {
+			if x == "" {
+				return ""
+			}
+			return RedactTokenWithKey(key, x)
+		}
+		return RedactStringURLsWithKey(key, x)
+	default:
+		if redactAll && x != nil {
+			return RedactTokenWithKey(key, fmt.Sprint(x))
+		}
+		return x
+	}
+}
+
+func redactAnyLeaf(key []byte, v any) any {
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case map[string]any:
+		return redactAnyMap(key, x, true)
+	case []any:
+		return redactAnyMap(key, x, true)
+	case []string:
+		return redactAnyMap(key, x, true)
+	default:
+		s := fmt.Sprint(x)
+		if s == "" {
+			return ""
+		}
+		return RedactTokenWithKey(key, s)
+	}
+}

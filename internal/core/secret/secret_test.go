@@ -858,6 +858,22 @@ func TestM3aSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 		{"some_unknown_mod", secret.KindACMEAccount, false},
 		{"some_unknown_mod", secret.KindBasicAuth, false},
 		{"some_unknown_mod", secret.KindFRP, false},
+
+		// M4a D7: proxy kind 仅允许 proxy 模块解密，其他模块及未知模块一律拒绝。
+		{"proxy", secret.KindProxy, true},
+		{"proxy", secret.KindGeneric, false},
+		{"proxy", secret.KindMihomo, false},
+		{"proxy", secret.KindFRP, false},
+		{"ddns", secret.KindProxy, false},
+		{"acme", secret.KindProxy, false},
+		{"ingress", secret.KindProxy, false},
+		{"tunnel", secret.KindProxy, false},
+		{"agent", secret.KindProxy, false},
+		{"mihomo", secret.KindProxy, false},
+		{"mihomo_config", secret.KindProxy, false},
+		{"geoip", secret.KindProxy, false},
+		{"unknown", secret.KindProxy, false},
+		{"some_unknown_mod", secret.KindProxy, false},
 	}
 	for _, tc := range cases {
 		if got := secret.IsKindAllowedForModule(tc.module, tc.kind); got != tc.allowed {

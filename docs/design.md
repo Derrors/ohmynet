@@ -268,6 +268,8 @@ access: public              # public | basic_auth | lan_only
 - 实时控制台（切换节点、测速、查看连接与日志）由 ohmynet 后端转发 controller API，浏览器不直接访问 mihomo。
 - 首版只支持 mihomo；保留编译中间表示，便于以后支持 sing-box。
 
+**M4a 的边界**：proxy 模块接管 `proxies`、`proxy-providers`、`proxy-groups`、`rules`、`rule-providers` 五个顶层键，其余顶层键的字节原样保留，由用户维护；托管块中的 `rule_direct` 作为编译输入排在规则最前。节点来源分两类：ohmynet 抓取的订阅（绑定物理网卡抓取，编译为 `ohmynet-providers/` 下的 `file` provider），以及由 mihomo 自己抓取的透传 `http` provider（导入现有配置时默认如此，保证迁移前后行为不变）。导入现有配置后必须通过往返等价比较，才能开启接管。写入仍然只经由 mihomo_config 模块：先写 provider 文件，再写 config.yaml，重载后校验节点数和规则数，失败时只恢复本次写过的文件。
+
 ### 5.10 traffic：流量分析（首版必备，从 neko-master 移植）
 
 **策略：把 neko-master（MIT）的采集、聚合、查询和页面整体移植进 ohmynet，用 Go 重写后端，不再依赖外部 neko-master 服务。** 移植以 neko-master 的行为为准（数据模型、算法、测试用例），而不是逐行翻译。
@@ -368,7 +370,7 @@ type Adapter interface {
 - 主密钥：`OHMYNET_MASTER_KEY` 环境变量或 0600 权限的文件；丢失则无法解密密钥库（文档中明确说明）。
 - 管理界面默认只监听局域网；ingress 使用独立端口；管理界面不在可暴露的服务列表中。
 - 外部系统（mihomo、DNS 服务商、agent、在线 GeoIP）的凭据只在后端使用，不下发给浏览器。
-- 所有写操作需要预览确认，并写入审计日志。
+- 所有写操作需要预览确认，并写入审计日志。例外是按实例显式开启的两类自动应用：托管块的所有者变更（`auto_apply_owned`），以及订阅节点更新（`auto_apply_subscriptions`，只在变更仅涉及订阅 provider 文件、配置文件未被外部修改、节点数变化在限度内时生效）。自动应用同样写审计和快照。
 - 设备订阅 token 可轮换，停用后立即失效。
 - 开源分发：README 中加入免责声明，代理模块只做配置管理。
 
@@ -428,7 +430,8 @@ ohmynet/
 | **M3b frp** | frp 引擎（移植自 podux）、tunnel 模块、podux 导入、frps 地址自动写入 TUN 排除 | 在隔离环境中用 ohmynet 完成 podux 的日常功能；新增 frps 时 TUN 排除自动更新 |
 | **M3c agent** | ohmynet-agent（内嵌 frps）、配对与认证、frps 配置管理（经 Reconciler）、入站可达性探测 | 在隔离环境中，配对 agent 并推送 frps 配置后，frpc 自动连通；netdiag 能报告指定端口从公网是否可达 |
 | **M3d 可达性** | Service、Exposure（`frp`/`ipv6`/`hybrid`/`auto`）及联动 | 在隔离环境中用 ohmynet 完成 podux 暴露服务的全部操作，`frp`/`ipv6`/`hybrid`/`auto` 均端到端跑通。在参考环境上实测（M3d-R：替换 podux、使用真实域名和 DNS、修改本机 mihomo）需要用户另行批准。 |
-| **M4 代理** | 订阅、编译、发布、控制台、按设备订阅、导入现有配置 | 用 ohmynet 管理现有的 mihomo 配置 |
+| **M4a 代理配置接管** | 订阅、节点处理、策略组与规则、编译、预览、写入与回滚、导入现有配置 | 在隔离环境中导入与参考环境结构相同的配置，往返等价，修改后预览、Apply、回滚跑通。在参考环境上接管真实 mihomo 需要用户另行批准。 |
+| **M4b 控制台与设备订阅** | 切换节点、测速、provider 刷新、连接与日志，按设备订阅（可轮换 token） | 用 ohmynet 管理现有的 mihomo 配置 |
 | **M5 设备** | 设备发现、光猫只读适配、拓扑 | 设备清单完整，光猫状态可见 |
 | **M6 进阶** | 链路诊断、MCP server、`port_forward` 策略、评估自研流量采集 | — |
 

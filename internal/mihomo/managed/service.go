@@ -118,8 +118,14 @@ type Service struct {
 	plansMu sync.Mutex
 	plans   map[string]*pendingPlan
 
-	writesMu     sync.Mutex
-	activeWrites map[string]*writtenState
+	writesMu          sync.Mutex
+	activeWrites      map[string]*writtenState
+	activeProxyWrites map[string]*proxyWrittenState
+
+	fs FileSystem
+
+	bridgeMu    sync.RWMutex
+	proxyBridge FullModeProxyBridge
 
 	// 测试钩子：允许在写入后/回滚前确定性注入外部文件改动等故障场景。
 	beforeRevertHook func(configPath string)
@@ -150,18 +156,20 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 
 	svc := &Service{
-		app:           cfg.App,
-		secrets:       cfg.Secrets,
-		snapshots:     cfg.Snapshots,
-		audit:         cfg.Audit,
-		reconciler:    cfg.Reconciler,
-		client:        newConfigClient(cfg.NetMgr),
-		logger:        logger,
-		planTTL:       planTTL,
-		now:           nowFn,
-		instanceLocks: make(map[string]*sync.Mutex),
-		plans:         make(map[string]*pendingPlan),
-		activeWrites:  make(map[string]*writtenState),
+		app:               cfg.App,
+		secrets:           cfg.Secrets,
+		snapshots:         cfg.Snapshots,
+		audit:             cfg.Audit,
+		reconciler:        cfg.Reconciler,
+		client:            newConfigClient(cfg.NetMgr),
+		logger:            logger,
+		planTTL:           planTTL,
+		now:               nowFn,
+		fs:                osFileSystem{},
+		instanceLocks:     make(map[string]*sync.Mutex),
+		plans:             make(map[string]*pendingPlan),
+		activeWrites:      make(map[string]*writtenState),
+		activeProxyWrites: make(map[string]*proxyWrittenState),
 	}
 	if err := cfg.Reconciler.Register(svc); err != nil {
 		return nil, fmt.Errorf("register %s module in reconciler: %w", ModuleName, err)
@@ -550,6 +558,11 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 	if err != nil {
 		return nil, err
 	}
+	// M3：full 模式下禁用 M3a 整文件回滚（避免漏还原 provider 文件、跳过覆盖告警或破坏 last_proxy_apply_sha256），
+	// 请改用 proxy 配置快照回滚接口（支持 scope=proxy_keys 或 scope=full_file，A4 #2）。
+	if strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full") {
+		return nil, fmt.Errorf("%w: instance is in proxy_mode=full; use proxy snapshot rollback (scope=proxy_keys or full_file) instead", ErrConflict)
+	}
 	target := targetForInstance(inst.GetString("name"))
 	snapTarget := snapshotTargetForInstance(inst.Id)
 
@@ -573,7 +586,8 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		return nil, fmt.Errorf("%w: snapshot %q does not belong to instance %q", ErrInvalidInput, snapshotID, inst.GetString("name"))
 	}
 
-	snapBytes := []byte(plainContent)
+	bundle, _ := DecodeSnapshotBundle(plainContent)
+	snapBytes := []byte(bundle.ConfigYAML)
 	targetInspected, err := InspectConfig(snapBytes)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot content is not valid YAML: %w", err)
@@ -698,7 +712,10 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 		return nil, err
 	}
 
-	editRes, err := EditConfig(origBytes, entries)
+	editOpts := EditOptions{
+		SkipRules: strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full"),
+	}
+	editRes, err := EditConfigWithOptions(origBytes, entries, editOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -810,6 +827,9 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 
 // ApplyChange 实现 reconcile.Module：执行单步配置文件修改、加密快照、原子写回、重载、写后校验与策略组恢复。
 func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
+	if proxyPayload, ok := ctx.Value(proxyFullExecCtxKey{}).(*proxyFullExecPayload); ok && proxyPayload != nil {
+		return s.applyProxyFullChange(ctx, c, proxyPayload)
+	}
 	pending, _ := ctx.Value(planExecCtxKey{}).(*pendingPlan)
 	if pending == nil {
 		return fmt.Errorf("%w: missing pending plan payload for %s", ErrPlanExpired, c.Target)
@@ -833,12 +853,23 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 		return fmt.Errorf("%w: config file was modified externally, please re-preview plan", ErrConfigModifiedExternally)
 	}
 
-	// 第 2 步：加密保存当前全文快照（D4，M3：按实例 ID 归档 mihomo_config:<instance_id>）
+	// 第 2 步：加密保存当前全文快照（D4，M3：按实例 ID 归档 mihomo_config:<instance_id>）；
+	// full 模式下连同当前 provider 文件一起打包为 Bundle 快照，保持与 proxy 回滚路径一致。
 	now := s.now().UTC()
+	snapContent := string(origBytes)
+	isFullMode := strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full")
+	if isFullMode {
+		if origProvs, _, pErr := ReadAllManagedProviderFiles(s.getFS(), configPath); pErr == nil {
+			prevSt := DecodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+			if bJSON, bErr := EncodeSnapshotBundleWithManaged(origBytes, origProvs, prevSt.ManagedProviderFiles); bErr == nil {
+				snapContent = bJSON
+			}
+		}
+	}
 	snapRec, _, err := s.snapshots.Save(ctx, snapshot.SaveInput{
 		Module:    ModuleName,
 		Target:    pending.snapshotTarget,
-		Content:   string(origBytes),
+		Content:   snapContent,
 		Encrypted: true,
 		CreatedBy: actorFromCtx(ctx),
 		AppliedAt: &now,
@@ -909,6 +940,19 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	// 写入与校验全部通过，清理回滚暂存态
 	s.popWrittenState(stateKey)
 
+	// B1：full 模式下若托管块写入前的哈希等于 last_proxy_apply_sha256，同步推进 last_proxy_apply_sha256 到写入后哈希，
+	// 防止后续 A5 rule_direct 与 D6 订阅自动应用将其误判为「外部修改」而永久卡死。
+	if isFullMode {
+		if freshInst, fErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id); fErr == nil {
+			if strings.TrimSpace(freshInst.GetString("last_proxy_apply_sha256")) == pending.beforeSHA256 {
+				freshInst.Set("last_proxy_apply_sha256", pending.afterSHA256)
+				if saveErr := s.app.Save(freshInst); saveErr != nil {
+					s.logger.Warn("failed to advance last_proxy_apply_sha256 after managed apply", "instance_id", inst.Id, "error", saveErr)
+				}
+			}
+		}
+	}
+
 	// 第 6 步：恢复 Selector 策略组选择（失败仅告警，不回滚）
 	s.restoreSelectors(ctx, controllerURL, secretPlain, beforeSelectors)
 
@@ -921,6 +965,12 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 	beforeHash := mapString(c.Before, "sha256")
 	afterHash := mapString(c.After, "sha256")
 	stateKey := writeStateKey(c.Target, beforeHash, afterHash)
+
+	kind := mapString(c.After, "kind")
+	if kind == ChangeKindProxyFull || kind == ChangeKindProxyRollback {
+		pst := s.popProxyWrittenState(stateKey)
+		return s.revertProxyFullChange(ctx, pst)
+	}
 
 	st := s.popWrittenState(stateKey)
 	if st == nil || !st.wroteFile {

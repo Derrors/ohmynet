@@ -36,6 +36,7 @@ func TestConfigClientWhitelistEnforcement(t *testing.T) {
 	}{
 		{http.MethodGet, "/proxies"},
 		{http.MethodGet, "/rules"},
+		{http.MethodGet, "/providers/proxies"},
 		{http.MethodPut, "/configs"},
 		{http.MethodPut, "/configs?force=true"},
 		{http.MethodPut, "/proxies/Proxy"},

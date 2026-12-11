@@ -36,6 +36,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/traffic"
 	"github.com/Derrors/ohmynet/internal/traffic/importer"
 	"github.com/Derrors/ohmynet/internal/traffic/storage"
@@ -77,6 +78,7 @@ type Services struct {
 	Device        *device.Service
 	Mihomo        *mihomo.Service
 	MihomoManaged *managed.Service
+	Proxy         *proxy.Service
 	ACME          *acme.Service
 	Ingress       *ingress.Service
 	Tunnel        *tunnel.Service
@@ -92,6 +94,9 @@ func (s *Services) Stop() {
 	}
 	if s.Exposure != nil {
 		s.Exposure.Stop()
+	}
+	if s.Proxy != nil {
+		s.Proxy.Stop()
 	}
 	if s.Tunnel != nil {
 		s.Tunnel.Stop()
@@ -336,6 +341,9 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				}
 				if svcs.Exposure != nil {
 					svcs.Exposure.Start(schedCtx)
+				}
+				if svcs.Proxy != nil {
+					svcs.Proxy.StartScheduler(schedCtx)
 				}
 				rt.Logger.Info("ohmynet server listening",
 					"http", httpAddr,
@@ -647,7 +655,27 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	trafficSvc.SetOwnDomainSource(exposureSvc)
 	exposureSvc.SetOnOwnDomainsChanged(trafficSvc.InvalidateOwnDomains)
 
-	// M3a M3 / 建议 3：删除 mihomo 实例成功后再经由 InstanceHooks 级联清理该实例的托管条目与加密快照（不破坏单向依赖，且删实例失败不丢快照）。
+	// M4a：初始化代理配置接管服务，经由适配器桥接 mihomo_config 写能力与 full 模式托管规则联动（D2、A4 #3、A5）。
+	proxySvc, err := proxy.NewService(proxy.ServiceConfig{
+		App:          app,
+		MasterKey:    masterKey,
+		NetMgr:       netMgr,
+		Secrets:      secretSvc,
+		Audit:        auditSvc,
+		MihomoConfig: &proxyMihomoConfigAdapter{svc: mihomoManagedSvc},
+		Logger:       logger,
+	})
+	if err != nil {
+		exposureSvc.Stop()
+		trafficSvc.Stop()
+		agentSvc.Stop()
+		tunnelSvc.Stop()
+		mihomoSvc.Stop()
+		return nil, fmt.Errorf("init proxy service: %w", err)
+	}
+	mihomoManagedSvc.SetFullModeProxyBridge(&managedFullModeProxyAdapter{svc: proxySvc})
+
+	// M3a M3 / 建议 3 / M4a：删除 mihomo 实例成功后再经由 InstanceHooks 级联清理该实例的托管条目、加密快照与代理接管配置。
 	// M3b Q4 / M3c D7 / M3d D3：当 mihomo 实例 manage_config 切换为 true 时，自动补齐所有已启用 frp 服务器、VPS agent 与 Exposure 的托管条目（仅生成 Plan）。
 	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
 		OnInstanceChanged: func(dto mihomo.InstanceDTO) {
@@ -655,7 +683,12 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 			agentSvc.OnMihomoInstanceChanged(context.Background())
 			exposureSvc.OnMihomoInstanceChanged(dto)
 		},
-		OnAfterDelete: mihomoManagedSvc.OnAfterDeleteInstance,
+		OnConfigPathChanged: proxySvc.OnInstanceConfigPathChanged,
+		OnAfterDelete: func(ctx context.Context, instanceID string, managed bool) error {
+			err1 := mihomoManagedSvc.OnAfterDeleteInstance(ctx, instanceID, managed)
+			err2 := proxySvc.OnAfterDeleteInstance(ctx, instanceID, managed)
+			return errors.Join(err1, err2)
+		},
 	})
 
 	// M3a M12 / M3d：删除 DNS 服务商、IP 来源、ACME 账户、frp_server 前通过注入接口检查跨模块引用（遵守 design §9 模块边界）。
@@ -680,7 +713,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	acmeSvc.RegisterAccountRefChecker(exposureSvc.CheckACMEAccountReferences)
 	tunnelSvc.RegisterServerRefChecker(exposureSvc.CheckFRPServerReferences)
 
-	// M3a S13 / M3b Q3 / M3c §5.1 / M3d：删除密钥前检查所有业务模块的引用关系（mihomo、ddns、acme、ingress、tunnel、agent、exposure），有引用时返回 409。
+	// M3a S13 / M3b Q3 / M3c §5.1 / M3d / M4a：删除密钥前检查所有业务模块的引用关系，有引用时返回 409。
 	secretSvc.RegisterRefChecker(mihomoSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(ddnsSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(acmeSvc.FindSecretReferences)
@@ -688,6 +721,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	secretSvc.RegisterRefChecker(tunnelSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(agentSvc.CheckSecretReferences)
 	secretSvc.RegisterRefChecker(exposureSvc.FindSecretReferences)
+	secretSvc.RegisterRefChecker(proxySvc.FindSecretReferences)
 
 	return &Services{
 		Audit:         auditSvc,
@@ -701,6 +735,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		Device:        deviceSvc,
 		Mihomo:        mihomoSvc,
 		MihomoManaged: mihomoManagedSvc,
+		Proxy:         proxySvc,
 		ACME:          acmeSvc,
 		Ingress:       ingressSvc,
 		Tunnel:        tunnelSvc,
@@ -802,6 +837,9 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 	}
 	if svcs.MihomoManaged != nil {
 		svcs.MihomoManaged.RegisterRoutes(se)
+	}
+	if svcs.Proxy != nil {
+		svcs.Proxy.RegisterRoutes(se)
 	}
 	if svcs.ACME != nil {
 		svcs.ACME.RegisterRoutes(se)

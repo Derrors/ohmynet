@@ -17,11 +17,14 @@ const LoginPage = lazy(() =>
 const OverviewPage = lazy(() =>
   import("@/pages/overview-page").then((m) => ({ default: m.OverviewPage })),
 );
-const PlaceholderPage = lazy(() =>
-  import("@/pages/placeholder-page").then((m) => ({
-    default: m.PlaceholderPage,
-  })),
+const ProxyLayout = lazy(() => import("@/pages/proxy/proxy-layout"));
+const ProxyTakeoverPage = lazy(
+  () => import("@/pages/proxy/proxy-takeover-page"),
 );
+const ProxySourcesPage = lazy(() => import("@/pages/proxy/proxy-sources-page"));
+const ProxyNodesPage = lazy(() => import("@/pages/proxy/proxy-nodes-page"));
+const ProxyGroupsPage = lazy(() => import("@/pages/proxy/proxy-groups-page"));
+const ProxyRulesPage = lazy(() => import("@/pages/proxy/proxy-rules-page"));
 const DiagnosticsPage = lazy(() =>
   import("@/pages/diagnostics/diagnostics-page").then((m) => ({
     default: m.DiagnosticsPage,
@@ -312,10 +315,52 @@ export function AppRoutes() {
           path="proxy"
           element={
             <LazyPage>
-              <PlaceholderPage moduleKey="proxy" />
+              <ProxyLayout />
             </LazyPage>
           }
-        />
+        >
+          <Route index element={<Navigate to="/proxy/takeover" replace />} />
+          <Route
+            path="takeover"
+            element={
+              <LazyPage>
+                <ProxyTakeoverPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="sources"
+            element={
+              <LazyPage>
+                <ProxySourcesPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="nodes"
+            element={
+              <LazyPage>
+                <ProxyNodesPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="groups"
+            element={
+              <LazyPage>
+                <ProxyGroupsPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="rules"
+            element={
+              <LazyPage>
+                <ProxyRulesPage />
+              </LazyPage>
+            }
+          />
+        </Route>
         <Route
           path="devices"
           element={

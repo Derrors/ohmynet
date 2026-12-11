@@ -435,10 +435,47 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		}
 	}
 
-	// 验证回滚后再迁移可正常执行（含 M3d、M3c、M3b、M3a、M2b 设备、M2a 密钥补写、M2a 实例、M1 与 M0 全部迁移）。
+	// 验证 M4a 集合（1700000010）
+	if col, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err != nil {
+		t.Fatalf("mihomo_instances collection missing: %v", err)
+	} else {
+		for _, f := range []string{"proxy_mode", "auto_apply_subscriptions", "last_proxy_apply_sha256"} {
+			if col.Fields.GetByName(f) == nil {
+				t.Fatalf("mihomo_instances missing M4a field %q", f)
+			}
+		}
+	}
+	for _, colName := range []string{
+		migrations.CollectionProxySources,
+		migrations.CollectionProxySnapshots,
+		migrations.CollectionProxyNodesManual,
+		migrations.CollectionProxyGroups,
+		migrations.CollectionProxyRuleProviders,
+		migrations.CollectionProxyRules,
+		migrations.CollectionProxyImports,
+	} {
+		if _, err := app.FindCollectionByNameOrId(colName); err != nil {
+			t.Fatalf("expected M4a collection %s: %v", colName, err)
+		}
+	}
+
+	// 验证回滚后再迁移可正常执行（含 M4a 至 M0 共 10 份迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(9); err != nil {
+	if _, err := runner.Down(10); err != nil {
 		t.Fatalf("migration down: %v", err)
+	}
+	for _, colName := range []string{
+		migrations.CollectionProxyImports,
+		migrations.CollectionProxyRules,
+		migrations.CollectionProxyRuleProviders,
+		migrations.CollectionProxyGroups,
+		migrations.CollectionProxyNodesManual,
+		migrations.CollectionProxySnapshots,
+		migrations.CollectionProxySources,
+	} {
+		if _, err := app.FindCollectionByNameOrId(colName); err == nil {
+			t.Fatalf("expected %s collection to be deleted on down migration", colName)
+		}
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionExposureJobs); err == nil {
 		t.Fatalf("expected exposure_jobs collection to be deleted on down migration")
@@ -533,6 +570,25 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 	if col, err := app.FindCollectionByNameOrId(migrations.CollectionIPSources); err != nil || col.Fields.GetByName("owned_by") == nil {
 		t.Fatalf("expected ip_sources.owned_by after re-up: %v", err)
+	}
+	for _, colName := range []string{
+		migrations.CollectionProxySources,
+		migrations.CollectionProxySnapshots,
+		migrations.CollectionProxyNodesManual,
+		migrations.CollectionProxyGroups,
+		migrations.CollectionProxyRuleProviders,
+		migrations.CollectionProxyRules,
+		migrations.CollectionProxyImports,
+	} {
+		if _, err := app.FindCollectionByNameOrId(colName); err != nil {
+			t.Fatalf("expected %s collection after re-up: %v", colName, err)
+		}
+	}
+	if col, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err != nil ||
+		col.Fields.GetByName("proxy_mode") == nil ||
+		col.Fields.GetByName("auto_apply_subscriptions") == nil ||
+		col.Fields.GetByName("last_proxy_apply_sha256") == nil {
+		t.Fatalf("expected mihomo_instances M4a fields after re-up: %v", err)
 	}
 }
 
@@ -842,8 +898,9 @@ func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	}
 
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(1); err != nil {
-		t.Fatalf("down M3d migration: %v", err)
+	// 先回滚最新迁移（1700000010_m4a_proxy）及 M3d 迁移（1700000009_m3d_exposure）。
+	if _, err := runner.Down(2); err != nil {
+		t.Fatalf("down M4a+M3d migrations: %v", err)
 	}
 
 	if _, err := app.FindRecordById(migrations.CollectionIPSources, manual.Id); err != nil {

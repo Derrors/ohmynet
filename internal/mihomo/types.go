@@ -32,19 +32,22 @@ var (
 
 // InstanceDTO 表示对外返回的 mihomo 实例元数据（绝不含凭据明文）。
 type InstanceDTO struct {
-	ID             string `json:"id"`
-	Name           string `json:"name"`
-	ControllerURL  string `json:"controller_url"`
-	Secret         string `json:"secret"`
-	SecretName     string `json:"secret_name,omitempty"`
-	ConfigPath     string `json:"config_path"`
-	ReloadPath     string `json:"reload_path"`
-	ManageConfig   bool   `json:"manage_config"`
-	AutoApplyOwned bool   `json:"auto_apply_owned"`
-	Enabled        bool   `json:"enabled"`
-	CollectTraffic bool   `json:"collect_traffic"`
-	Created        string `json:"created"`
-	Updated        string `json:"updated"`
+	ID                     string `json:"id"`
+	Name                   string `json:"name"`
+	ControllerURL          string `json:"controller_url"`
+	Secret                 string `json:"secret"`
+	SecretName             string `json:"secret_name,omitempty"`
+	ConfigPath             string `json:"config_path"`
+	ReloadPath             string `json:"reload_path"`
+	ManageConfig           bool   `json:"manage_config"`
+	AutoApplyOwned         bool   `json:"auto_apply_owned"`
+	ProxyMode              string `json:"proxy_mode"`
+	AutoApplySubscriptions bool   `json:"auto_apply_subscriptions"`
+	LastProxyApplySHA256   string `json:"last_proxy_apply_sha256,omitempty"`
+	Enabled                bool   `json:"enabled"`
+	CollectTraffic         bool   `json:"collect_traffic"`
+	Created                string `json:"created"`
+	Updated                string `json:"updated"`
 }
 
 // OptionalString 区分 JSON 字段「未传（保留原值）」「显式传 null 或空串（清空）」与「显式传非空串（更新）」（M6）。
@@ -82,15 +85,16 @@ func (o OptionalString) MarshalJSON() ([]byte, error) {
 // InstanceInput 定义创建或更新 mihomo 实例的请求体。
 // 更新时，未传入 secret、config_path 或 reload_path 将保留原值；显式传入 "" 或 null 才会清空（M6）。
 type InstanceInput struct {
-	Name           string         `json:"name"`
-	ControllerURL  string         `json:"controller_url"`
-	Secret         OptionalString `json:"secret"`
-	ConfigPath     OptionalString `json:"config_path"`
-	ReloadPath     OptionalString `json:"reload_path"`
-	ManageConfig   *bool          `json:"manage_config,omitempty"`
-	AutoApplyOwned *bool          `json:"auto_apply_owned,omitempty"`
-	Enabled        *bool          `json:"enabled,omitempty"`
-	CollectTraffic *bool          `json:"collect_traffic,omitempty"`
+	Name                   string         `json:"name"`
+	ControllerURL          string         `json:"controller_url"`
+	Secret                 OptionalString `json:"secret"`
+	ConfigPath             OptionalString `json:"config_path"`
+	ReloadPath             OptionalString `json:"reload_path"`
+	ManageConfig           *bool          `json:"manage_config,omitempty"`
+	AutoApplyOwned         *bool          `json:"auto_apply_owned,omitempty"`
+	AutoApplySubscriptions *bool          `json:"auto_apply_subscriptions,omitempty"`
+	Enabled                *bool          `json:"enabled,omitempty"`
+	CollectTraffic         *bool          `json:"collect_traffic,omitempty"`
 }
 
 // VersionInfo 表示 mihomo controller GET /version 返回信息。

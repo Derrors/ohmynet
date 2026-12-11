@@ -28,6 +28,8 @@ type SecretStore interface {
 type InstanceHooks struct {
 	// OnInstanceChanged 在实例创建或更新后调用。
 	OnInstanceChanged func(dto InstanceDTO)
+	// OnConfigPathChanged 在实例 config_path 或 reload_path 发生变化时调用（M4a M4 #2：清除先前导入记录有效性）。
+	OnConfigPathChanged func(instanceID string)
 	// OnBeforeDelete 在删除实例记录前调用：应先停止采集并等待最后一次刷盘完成，
 	// 若 deleteTraffic 为 true 则在同一事务内清理该实例的流量数据。
 	OnBeforeDelete func(ctx context.Context, instanceID string, deleteTraffic bool) error
@@ -317,6 +319,10 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 		autoApplyOwned = *in.AutoApplyOwned
 	}
 
+	if in.AutoApplySubscriptions != nil && *in.AutoApplySubscriptions {
+		return nil, fmt.Errorf("%w: auto_apply_subscriptions requires proxy_mode=full", ErrInvalidInput)
+	}
+
 	rec := core.NewRecord(col)
 	rec.Set("name", name)
 	rec.Set("controller_url", ctrlURL)
@@ -325,6 +331,8 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	rec.Set("reload_path", strings.TrimSpace(in.ReloadPath.Value))
 	rec.Set("manage_config", manageConfig)
 	rec.Set("auto_apply_owned", autoApplyOwned)
+	rec.Set("proxy_mode", "off")
+	rec.Set("auto_apply_subscriptions", false)
 	rec.Set("enabled", enabled)
 	rec.Set("collect_traffic", collectTraffic)
 
@@ -397,14 +405,43 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 
 	prevManageConfig := rec.GetBool("manage_config")
 	prevAutoApplyOwned := rec.GetBool("auto_apply_owned")
+	prevConfigPath := strings.TrimSpace(rec.GetString("config_path"))
+	prevReloadPath := strings.TrimSpace(rec.GetString("reload_path"))
+	configPathChanged := configPath != prevConfigPath || reloadPath != prevReloadPath
+
+	finalManageConfig := prevManageConfig
+	if in.ManageConfig != nil {
+		finalManageConfig = *in.ManageConfig
+	}
+	finalProxyMode := strings.ToLower(strings.TrimSpace(rec.GetString("proxy_mode")))
+	if finalProxyMode != "full" {
+		finalProxyMode = "off"
+	}
+
+	// M4 #1 & #2：先执行复位（关闭 manage_config 或修改 config_path/reload_path 时强制退回 off 并清空基线），
+	// 再校验 auto_apply_subscriptions 必须要求最终 proxy_mode == full，防止同请求绕过不变量。
+	if !finalManageConfig || configPathChanged {
+		finalProxyMode = "off"
+		rec.Set("proxy_mode", "off")
+		rec.Set("auto_apply_subscriptions", false)
+		if configPathChanged {
+			rec.Set("last_proxy_apply_sha256", "")
+			rec.Set("last_proxy_apply_state", nil)
+		}
+	}
+	if in.AutoApplySubscriptions != nil {
+		if *in.AutoApplySubscriptions && finalProxyMode != "full" {
+			return nil, fmt.Errorf("%w: auto_apply_subscriptions requires proxy_mode=full", ErrInvalidInput)
+		}
+		rec.Set("auto_apply_subscriptions", *in.AutoApplySubscriptions)
+	}
+
 	rec.Set("name", name)
 	rec.Set("controller_url", ctrlURL)
 	rec.Set("secret", secretID)
 	rec.Set("config_path", configPath)
 	rec.Set("reload_path", reloadPath)
-	if in.ManageConfig != nil {
-		rec.Set("manage_config", *in.ManageConfig)
-	}
+	rec.Set("manage_config", finalManageConfig)
 	if in.AutoApplyOwned != nil {
 		rec.Set("auto_apply_owned", *in.AutoApplyOwned)
 	}
@@ -417,6 +454,17 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 
 	if err := s.app.Save(rec); err != nil {
 		return nil, fmt.Errorf("update mihomo instance: %w", err)
+	}
+
+	if configPathChanged {
+		s.hooksMu.RLock()
+		hooks := append([]InstanceHooks(nil), s.hooks...)
+		s.hooksMu.RUnlock()
+		for _, h := range hooks {
+			if h.OnConfigPathChanged != nil {
+				h.OnConfigPathChanged(rec.Id)
+			}
+		}
 	}
 
 	dto := s.recordToDTO(ctx, rec)
@@ -596,20 +644,27 @@ func (s *Service) recordToDTO(ctx context.Context, r *core.Record) InstanceDTO {
 			secName = meta.Name
 		}
 	}
+	proxyMode := strings.TrimSpace(r.GetString("proxy_mode"))
+	if proxyMode == "" {
+		proxyMode = "off"
+	}
 	return InstanceDTO{
-		ID:             r.Id,
-		Name:           r.GetString("name"),
-		ControllerURL:  r.GetString("controller_url"),
-		Secret:         secID,
-		SecretName:     secName,
-		ConfigPath:     r.GetString("config_path"),
-		ReloadPath:     r.GetString("reload_path"),
-		ManageConfig:   r.GetBool("manage_config"),
-		AutoApplyOwned: r.GetBool("auto_apply_owned"),
-		Enabled:        r.GetBool("enabled"),
-		CollectTraffic: r.GetBool("collect_traffic"),
-		Created:        r.GetString("created"),
-		Updated:        r.GetString("updated"),
+		ID:                     r.Id,
+		Name:                   r.GetString("name"),
+		ControllerURL:          r.GetString("controller_url"),
+		Secret:                 secID,
+		SecretName:             secName,
+		ConfigPath:             r.GetString("config_path"),
+		ReloadPath:             r.GetString("reload_path"),
+		ManageConfig:           r.GetBool("manage_config"),
+		AutoApplyOwned:         r.GetBool("auto_apply_owned"),
+		ProxyMode:              proxyMode,
+		AutoApplySubscriptions: r.GetBool("auto_apply_subscriptions"),
+		LastProxyApplySHA256:   r.GetString("last_proxy_apply_sha256"),
+		Enabled:                r.GetBool("enabled"),
+		CollectTraffic:         r.GetBool("collect_traffic"),
+		Created:                r.GetString("created"),
+		Updated:                r.GetString("updated"),
 	}
 }
 

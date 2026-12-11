@@ -1,0 +1,728 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+const (
+	defaultPlanTTL = 10 * time.Minute
+	maxPlanEntries = 64
+)
+
+// SecretStore 定义 proxy 模块依赖的最小密钥库接口（所有密钥限定 kind="proxy"，D7）。
+type SecretStore interface {
+	Create(ctx context.Context, actor, ip string, in secret.CreateInput) (*secret.Metadata, error)
+	Update(ctx context.Context, actor, ip, id string, in secret.UpdateInput) (*secret.Metadata, error)
+	Delete(ctx context.Context, actor, ip, id string) error
+	Get(ctx context.Context, id string) (*secret.Metadata, error)
+	Resolve(ctx context.Context, id string) (string, error)
+}
+
+// ConfigSnapshotSummary 描述 mihomo_config 加密快照元数据（不含正文）。
+type ConfigSnapshotSummary struct {
+	ID          string `json:"id"`
+	Target      string `json:"target"`
+	ContentHash string `json:"content_hash"`
+	Encrypted   bool   `json:"encrypted"`
+	Parent      string `json:"parent"`
+	CreatedBy   string `json:"created_by"`
+	AppliedAt   string `json:"applied_at,omitempty"`
+	Note        string `json:"note"`
+	Created     string `json:"created"`
+}
+
+// ConfigSnapshotBundle 表示从 mihomo_config 解密得到的多文件快照内容（仅驻留内存）。
+type ConfigSnapshotBundle struct {
+	Version       int
+	ConfigYAML    string
+	ProviderFiles map[string]string
+}
+
+// ConfigApplySpec 表示 proxy 模块提交给 mihomo_config 模块执行的写入规范（D2）。
+type ConfigApplySpec struct {
+	PlanID                 string
+	InstanceID             string
+	Mode                   string // proxy_full | proxy_rollback
+	ExpectedConfigSHA256   string
+	ExpectedProviderSHA256 map[string]string
+	NewConfigBytes         []byte
+	DesiredProviderFiles   map[string][]byte
+	ExpectedProviderCounts map[string]int
+	ExpectedRuleCount      int
+	SnapshotNote           string
+	AuditAction            string
+	AuditDetail            map[string]any
+}
+
+// MihomoConfigBridge 定义 proxy 模块访问 mihomo_config 写能力、加密快照与托管 rule_direct 的最小接口。
+// 通过该接口由 core/server 注入 managed.Service 适配器，使 internal/proxy 完全不导入 internal/mihomo/managed（D2、A4 #3）。
+type MihomoConfigBridge interface {
+	ReadConfigAndProviders(ctx context.Context, instanceID string) (configBytes []byte, configSHA string, providerFiles map[string][]byte, providerSHAs map[string]string, err error)
+	ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sectionPresent map[string]bool) (newBytes []byte, afterSHA string, err error)
+	ExtractTopLevelSections(raw []byte, keys []string) (sections map[string]string, present map[string]bool, err error)
+	ExecuteProxyFull(ctx context.Context, actor, ip string, spec ConfigApplySpec) (*reconcile.Result, error)
+	ListSnapshots(ctx context.Context, instanceID string) ([]ConfigSnapshotSummary, error)
+	ReadSnapshotBundle(ctx context.Context, instanceID, snapshotID string) (*ConfigSnapshotBundle, *ConfigSnapshotSummary, error)
+	ListEnabledDirectRules(ctx context.Context, instanceID string) ([]ManagedDirectRule, error)
+	ListUnknownProviderFiles(ctx context.Context, instanceID string, desiredFiles map[string]bool) ([]string, error)
+}
+
+// ProxyApplyState 映射 mihomo_instances.last_proxy_apply_state 字段（B4 节点数基线 / M9 托管文件清单）。
+type ProxyApplyState struct {
+	ManagedProviderFiles []string       `json:"managed_provider_files,omitempty"`
+	ProviderNodeCounts   map[string]int `json:"provider_node_counts,omitempty"`
+}
+
+// ServiceConfig 配置 proxy 模块服务。
+type ServiceConfig struct {
+	App                 core.App
+	MasterKey           *secret.MasterKey
+	NetMgr              *netx.Manager
+	Secrets             SecretStore
+	Audit               audit.Recorder
+	MihomoConfig        MihomoConfigBridge
+	Notifier            Notifier
+	Fetcher             *SubscriptionFetcher
+	PlaceholderKeywords []string
+	Logger              *slog.Logger
+	PlanTTL             time.Duration
+	Now                 func() time.Time
+}
+
+// Service 管理 M4a 代理配置（订阅、快照、手动节点、策略组、规则、导入往返校验、预览、Apply 与定时刷新）。
+type Service struct {
+	app                 core.App
+	masterKey           *secret.MasterKey
+	redactKey           []byte
+	secrets             SecretStore
+	audit               audit.Recorder
+	mihomoConfig        MihomoConfigBridge
+	notifier            Notifier
+	fetcher             *SubscriptionFetcher
+	placeholderKeywords []string
+	logger              *slog.Logger
+	planTTL             time.Duration
+	now                 func() time.Time
+
+	instLocksMu sync.Mutex
+	instLocks   map[string]*sync.Mutex
+
+	plansMu sync.Mutex
+	plans   map[string]*pendingProxyPlan
+
+	schedMu     sync.Mutex
+	schedCancel context.CancelFunc
+	schedDone   chan struct{}
+}
+
+// auditLogNotifier 是默认的最小 Notifier 实现（A1）：写审计事件并打告警日志，便于后续直接替换为 internal/core/notify。
+type auditLogNotifier struct {
+	audit  audit.Recorder
+	logger *slog.Logger
+}
+
+func (n *auditLogNotifier) Notify(ctx context.Context, ev NotifyEvent) error {
+	if n.logger != nil {
+		n.logger.Warn("proxy alert notification",
+			"event", ev.Event,
+			"severity", ev.Severity,
+			"instance_id", ev.InstanceID,
+			"source_id", ev.SourceID,
+			"source_name", ev.SourceName,
+			"title", ev.Title,
+			"message", ev.Message,
+		)
+	}
+	if n.audit != nil {
+		detail := map[string]any{
+			"event":       ev.Event,
+			"severity":    ev.Severity,
+			"instance_id": ev.InstanceID,
+			"source_id":   ev.SourceID,
+			"source_name": ev.SourceName,
+			"title":       ev.Title,
+			"message":     ev.Message,
+		}
+		for k, v := range ev.Detail {
+			detail[k] = v
+		}
+		action := "proxy.source.fetch_alert"
+		if ev.Event != "" && ev.Event != "subscription_fetch_failed" {
+			action = "proxy.notification." + ev.Event
+		}
+		_ = n.audit.Record(ctx, audit.Event{
+			Actor:  audit.SystemActor(ModuleName),
+			Action: action,
+			Target: ev.SourceID,
+			Result: audit.ResultOK,
+			Detail: detail,
+			IP:     "127.0.0.1",
+		})
+	}
+	return nil
+}
+
+// NewService 创建 proxy 模块服务实例。
+func NewService(cfg ServiceConfig) (*Service, error) {
+	if cfg.App == nil {
+		return nil, errors.New("proxy service requires app")
+	}
+	if cfg.MasterKey == nil || len(cfg.MasterKey.Bytes) != secret.MasterKeySize {
+		return nil, errors.New("proxy service requires valid master key")
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	planTTL := cfg.PlanTTL
+	if planTTL <= 0 {
+		planTTL = defaultPlanTTL
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	fetcher := cfg.Fetcher
+	if fetcher == nil {
+		fetcher = NewSubscriptionFetcher(cfg.NetMgr, nil)
+	}
+	notifier := cfg.Notifier
+	if notifier == nil {
+		notifier = &auditLogNotifier{audit: cfg.Audit, logger: logger}
+	}
+	return &Service{
+		app:                 cfg.App,
+		masterKey:           cfg.MasterKey,
+		redactKey:           DeriveRedactHMACKey(cfg.MasterKey),
+		secrets:             cfg.Secrets,
+		audit:               cfg.Audit,
+		mihomoConfig:        cfg.MihomoConfig,
+		notifier:            notifier,
+		fetcher:             fetcher,
+		placeholderKeywords: append([]string(nil), cfg.PlaceholderKeywords...),
+		logger:              logger,
+		planTTL:             planTTL,
+		now:                 nowFn,
+		instLocks:           make(map[string]*sync.Mutex),
+		plans:               make(map[string]*pendingProxyPlan),
+	}, nil
+}
+
+// InstanceProxyStatus 汇总单个 mihomo 实例的代理接管状态（供实例接管页与 Exposure 页展示）。
+type InstanceProxyStatus struct {
+	InstanceID             string       `json:"instance_id"`
+	InstanceName           string       `json:"instance_name"`
+	ManageConfig           bool         `json:"manage_config"`
+	ProxyMode              string       `json:"proxy_mode"`
+	AutoApplySubscriptions bool         `json:"auto_apply_subscriptions"`
+	LastProxyApplySHA256   string       `json:"last_proxy_apply_sha256,omitempty"`
+	CurrentConfigSHA256    string       `json:"current_config_sha256,omitempty"`
+	ExternallyModified     bool         `json:"externally_modified"`
+	CanEnableFull          bool         `json:"can_enable_full"`
+	LatestImportID         string       `json:"latest_import_id,omitempty"`
+	LatestImportAt         string       `json:"latest_import_at,omitempty"`
+	LatestRoundTripOK      bool         `json:"latest_round_trip_ok"`
+	Counts                 ImportCounts `json:"counts"`
+	HasPendingChanges      bool         `json:"has_pending_changes"`
+	PendingError           string       `json:"pending_error,omitempty"`
+}
+
+// GetInstanceStatus 查询实例当前的代理配置接管状态（只读）。
+func (s *Service) GetInstanceStatus(ctx context.Context, instanceID string) (*InstanceProxyStatus, error) {
+	inst, err := s.findInstance(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	mode := normalizeProxyMode(inst.GetString("proxy_mode"))
+	st := &InstanceProxyStatus{
+		InstanceID:             inst.Id,
+		InstanceName:           inst.GetString("name"),
+		ManageConfig:           inst.GetBool("manage_config"),
+		ProxyMode:              mode,
+		AutoApplySubscriptions: inst.GetBool("auto_apply_subscriptions"),
+		LastProxyApplySHA256:   strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")),
+	}
+
+	if srcs, err := s.listSourceRecords(inst.Id); err == nil {
+		st.Counts.Sources = len(srcs)
+	}
+	if mns, err := s.listManualNodeRecords(inst.Id); err == nil {
+		st.Counts.ManualNodes = len(mns)
+	}
+	if grps, err := s.listGroupRecords(inst.Id); err == nil {
+		st.Counts.Groups = len(grps)
+	}
+	if rps, err := s.listRuleProviderRecords(inst.Id); err == nil {
+		st.Counts.RuleProviders = len(rps)
+	}
+	if rules, err := s.listRuleRecords(inst.Id); err == nil {
+		st.Counts.Rules = len(rules)
+	}
+	if s.mihomoConfig != nil {
+		if mds, err := s.mihomoConfig.ListEnabledDirectRules(ctx, inst.Id); err == nil {
+			st.Counts.ManagedRules = len(mds)
+		}
+		if st.ManageConfig {
+			if _, curSHA, _, _, err := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id); err == nil {
+				st.CurrentConfigSHA256 = curSHA
+				if st.LastProxyApplySHA256 != "" && curSHA != st.LastProxyApplySHA256 {
+					st.ExternallyModified = true
+				}
+			}
+		}
+	}
+
+	importMatchesDisk := false
+	if latestImp, err := s.latestImportRecord(inst.Id); err == nil && latestImp != nil {
+		st.LatestImportID = latestImp.Id
+		st.LatestImportAt = latestImp.GetString("imported_at")
+		st.LatestRoundTripOK = latestImp.GetBool("round_trip_ok")
+		if st.LatestRoundTripOK {
+			impSHA := strings.TrimSpace(latestImp.GetString("source_sha256"))
+			importMatchesDisk = impSHA != "" && (st.CurrentConfigSHA256 == "" || impSHA == st.CurrentConfigSHA256)
+		}
+	}
+	st.CanEnableFull = st.ManageConfig && st.LatestRoundTripOK && importMatchesDisk
+
+	if mode == ProxyModeFull && st.ManageConfig && s.mihomoConfig != nil {
+		prev, pErr := s.buildPreviewOnly(ctx, inst.Id)
+		if pErr != nil {
+			st.PendingError = pErr.Error()
+		} else if prev != nil {
+			st.HasPendingChanges = !prev.Noop
+		}
+	}
+	return st, nil
+}
+
+// SwitchProxyMode 切换实例的 proxy_mode（off <-> full，D3）。
+// 切换到 full 前强制校验：manage_config=true 且最近一次导入通过语义往返等价校验（round_trip_ok=true）。
+func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, targetMode string) (*InstanceProxyStatus, error) {
+	mode := strings.ToLower(strings.TrimSpace(targetMode))
+	if mode != ProxyModeOff && mode != ProxyModeFull {
+		return nil, fmt.Errorf("%w: proxy_mode must be 'off' or 'full'", ErrInvalidInput)
+	}
+	inst, err := s.findInstance(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	prevMode := normalizeProxyMode(inst.GetString("proxy_mode"))
+
+	if mode == ProxyModeFull {
+		if !inst.GetBool("manage_config") {
+			return nil, ErrManageConfigRequired
+		}
+		latestImp, err := s.latestImportRecord(inst.Id)
+		if err != nil || latestImp == nil || !latestImp.GetBool("round_trip_ok") {
+			return nil, fmt.Errorf("%w: latest import must pass round-trip equivalence check before enabling full mode", ErrImportRequired)
+		}
+		// M4 #3：切换 full 模式前核对当前磁盘 config.yaml 哈希是否仍等于最近一次通过往返校验的导入哈希；
+		// 若导入后文件被改动过，必须重新导入并再次验证往返等价（返回 409）。
+		if s.mihomoConfig != nil {
+			_, curSHA, _, _, rErr := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
+			if rErr != nil {
+				return nil, fmt.Errorf("read current config before enabling full mode: %w", rErr)
+			}
+			impSHA := strings.TrimSpace(latestImp.GetString("source_sha256"))
+			if impSHA == "" || curSHA != impSHA {
+				return nil, fmt.Errorf("%w: config file changed since last import (imported=%s, current=%s); please re-import before enabling full mode", ErrImportRequired, impSHA, curSHA)
+			}
+			if strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")) == "" {
+				inst.Set("last_proxy_apply_sha256", curSHA)
+			}
+		}
+	}
+
+	inst.Set("proxy_mode", mode)
+	if mode == ProxyModeOff {
+		inst.Set("auto_apply_subscriptions", false)
+	}
+	if err := s.app.Save(inst); err != nil {
+		return nil, fmt.Errorf("update instance proxy_mode: %w", err)
+	}
+
+	s.recordAudit(ctx, audit.Event{
+		Actor:  actor,
+		Action: "proxy.instance.mode",
+		Target: inst.Id,
+		Result: audit.ResultOK,
+		Detail: map[string]any{
+			"instance_name": inst.GetString("name"),
+			"from":          prevMode,
+			"to":            mode,
+		},
+		IP: ip,
+	})
+	return s.GetInstanceStatus(ctx, inst.Id)
+}
+
+// UpdateInstanceSettings 更新实例级代理设置（目前为 auto_apply_subscriptions，D6）。
+func (s *Service) UpdateInstanceSettings(ctx context.Context, actor, ip, instanceID string, autoApplySubs bool) (*InstanceProxyStatus, error) {
+	inst, err := s.findInstance(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	if autoApplySubs && normalizeProxyMode(inst.GetString("proxy_mode")) != ProxyModeFull {
+		return nil, fmt.Errorf("%w: auto_apply_subscriptions requires proxy_mode=full", ErrReadOnlyMode)
+	}
+	prev := inst.GetBool("auto_apply_subscriptions")
+	inst.Set("auto_apply_subscriptions", autoApplySubs)
+	if err := s.app.Save(inst); err != nil {
+		return nil, fmt.Errorf("update auto_apply_subscriptions: %w", err)
+	}
+	s.recordAudit(ctx, audit.Event{
+		Actor:  actor,
+		Action: "proxy.instance.settings",
+		Target: inst.Id,
+		Result: audit.ResultOK,
+		Detail: map[string]any{
+			"instance_name":            inst.GetString("name"),
+			"auto_apply_subscriptions": map[string]bool{"from": prev, "to": autoApplySubs},
+		},
+		IP: ip,
+	})
+	return s.GetInstanceStatus(ctx, inst.Id)
+}
+
+// OnInstanceConfigPathChanged 在实例 config_path 或 reload_path 变化后使既有导入记录失效（M4 #2），
+// 确保重新开启 full 模式前必须对新配置文件重新执行导入与往返等价校验。
+func (s *Service) OnInstanceConfigPathChanged(instanceID string) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyImports)
+	if err != nil {
+		return
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).
+		Where(dbx.HashExp{"instance": id, "round_trip_ok": true}).
+		All(&recs); err != nil {
+		return
+	}
+	for _, r := range recs {
+		r.Set("round_trip_ok", false)
+		_ = s.app.Save(r)
+	}
+}
+
+// FindSecretReferences 实现 secret.RefChecker：阻止删除仍被 proxy_sources 或 proxy_rule_providers 引用的密钥。
+func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]string, error) {
+	sid := strings.TrimSpace(secretID)
+	if sid == "" {
+		return nil, nil
+	}
+	var refs []string
+	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxySources); err == nil {
+		var recs []*core.Record
+		if err := s.app.RecordQuery(col).
+			Where(dbx.Or(dbx.HashExp{"url_secret": sid}, dbx.HashExp{"headers_secret": sid})).
+			All(&recs); err == nil {
+			for _, r := range recs {
+				refs = append(refs, fmt.Sprintf("proxy_source:%s", r.GetString("name")))
+			}
+		}
+	}
+	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyRuleProviders); err == nil {
+		var recs []*core.Record
+		if err := s.app.RecordQuery(col).
+			Where(dbx.Or(dbx.HashExp{"url_secret": sid}, dbx.HashExp{"headers_secret": sid})).
+			All(&recs); err == nil {
+			for _, r := range recs {
+				refs = append(refs, fmt.Sprintf("proxy_rule_provider:%s", r.GetString("name")))
+			}
+		}
+	}
+	return refs, nil
+}
+
+// OnAfterDeleteInstance 在 mihomo 实例被删除后级联清理该实例关联的全部 proxy_* 数据及未执行 Plan。
+func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, _ bool) error {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return nil
+	}
+	lock := s.instanceLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+
+	// 先删除该实例下全部来源关联的快照，再删其他表。
+	if srcs, err := s.listSourceRecords(id); err == nil {
+		for _, src := range srcs {
+			if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxySnapshots); err == nil {
+				var snaps []*core.Record
+				if err := s.app.RecordQuery(col).Where(dbx.HashExp{"source": src.Id}).All(&snaps); err == nil {
+					for _, sn := range snaps {
+						_ = s.app.Delete(sn)
+					}
+				}
+			}
+		}
+	}
+	for _, colName := range []string{
+		migrations.CollectionProxyImports,
+		migrations.CollectionProxyRules,
+		migrations.CollectionProxyRuleProviders,
+		migrations.CollectionProxyGroups,
+		migrations.CollectionProxyNodesManual,
+		migrations.CollectionProxySources,
+	} {
+		col, err := s.app.FindCollectionByNameOrId(colName)
+		if err != nil {
+			continue
+		}
+		var recs []*core.Record
+		if err := s.app.RecordQuery(col).Where(dbx.HashExp{"instance": id}).All(&recs); err == nil {
+			for _, r := range recs {
+				_ = s.app.Delete(r)
+			}
+		}
+	}
+
+	s.plansMu.Lock()
+	for pid, p := range s.plans {
+		if p.instanceID == id {
+			delete(s.plans, pid)
+		}
+	}
+	s.plansMu.Unlock()
+
+	s.recordAudit(ctx, audit.Event{
+		Actor:  audit.SystemActor(ModuleName),
+		Action: "proxy.instance.cleanup",
+		Target: id,
+		Result: audit.ResultOK,
+		Detail: map[string]any{"instance_id": id},
+		IP:     "127.0.0.1",
+	})
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+// 内部通用辅助函数
+// -----------------------------------------------------------------------------
+
+func (s *Service) instanceLock(instanceID string) *sync.Mutex {
+	s.instLocksMu.Lock()
+	defer s.instLocksMu.Unlock()
+	m, ok := s.instLocks[instanceID]
+	if !ok {
+		m = &sync.Mutex{}
+		s.instLocks[instanceID] = m
+	}
+	return m
+}
+
+func (s *Service) findInstance(instanceID string) (*core.Record, error) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return nil, fmt.Errorf("%w: instance id is required", ErrInvalidInput)
+	}
+	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	return rec, nil
+}
+
+func normalizeProxyMode(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), ProxyModeFull) {
+		return ProxyModeFull
+	}
+	return ProxyModeOff
+}
+
+func (s *Service) resolveProxySecret(ctx context.Context, secretID string) (string, error) {
+	sid := strings.TrimSpace(secretID)
+	if sid == "" {
+		return "", nil
+	}
+	if s.secrets == nil {
+		return "", errors.New("secret store unavailable")
+	}
+	return s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), sid)
+}
+
+func (s *Service) validateProxySecretRef(ctx context.Context, secretID string) error {
+	sid := strings.TrimSpace(secretID)
+	if sid == "" {
+		return nil
+	}
+	if s.secrets == nil {
+		return errors.New("secret store unavailable")
+	}
+	meta, err := s.secrets.Get(ctx, sid)
+	if err != nil || meta == nil {
+		return fmt.Errorf("%w: secret %q not found", ErrInvalidInput, sid)
+	}
+	if !secret.IsKindAllowedForModule(ModuleName, meta.Kind) {
+		return fmt.Errorf("%w: %w", ErrInvalidInput, secret.ScopeMismatchError(ModuleName, sid, meta.Kind))
+	}
+	return nil
+}
+
+// createOrUpdateManagedSecret 将订阅 URL 或 Header JSON 写入 kind="proxy" 密钥库，永不落明文到业务表（D7）。
+func (s *Service) createOrUpdateManagedSecret(ctx context.Context, actor, ip, existingID, namePrefix, plainVal string) (string, error) {
+	if s.secrets == nil {
+		return "", errors.New("secret store unavailable")
+	}
+	if strings.TrimSpace(existingID) != "" {
+		kind := secret.KindProxy
+		val := plainVal
+		if _, err := s.secrets.Update(ctx, actor, ip, existingID, secret.UpdateInput{
+			Kind:  &kind,
+			Value: &val,
+		}); err != nil {
+			return "", err
+		}
+		return existingID, nil
+	}
+	meta, err := s.secrets.Create(ctx, actor, ip, secret.CreateInput{
+		Name:  fmt.Sprintf("%s-%s", namePrefix, core.GenerateDefaultRandomId()[:8]),
+		Kind:  secret.KindProxy,
+		Value: plainVal,
+	})
+	if err != nil {
+		return "", err
+	}
+	return meta.ID, nil
+}
+
+func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
+	if s.audit == nil {
+		return
+	}
+	if err := s.audit.Record(ctx, ev); err != nil && s.logger != nil {
+		s.logger.Warn("failed to record proxy audit event", "action", ev.Action, "error", err)
+	}
+}
+
+func decodeJSONField[T any](rec *core.Record, field string) T {
+	var zero T
+	raw := rec.GetRaw(field)
+	if raw == nil {
+		return zero
+	}
+	var b []byte
+	switch x := raw.(type) {
+	case string:
+		b = []byte(x)
+	case []byte:
+		b = x
+	default:
+		b, _ = json.Marshal(x)
+	}
+	if len(strings.TrimSpace(string(b))) == 0 || strings.TrimSpace(string(b)) == "null" {
+		return zero
+	}
+	// M10：对于动态 map[string]any 字段，使用 json.Decoder.UseNumber() 保留 64 位整数（如 > 2^53）的完整精度，
+	// 防止 JSON 反序列化为 float64 造成落库重编译与原文件失真。
+	var out T
+	if _, isAnyMap := any(out).(map[string]any); isAnyMap {
+		if m, err := decodeJSONMapWithExactNumbers(b); err == nil {
+			return any(m).(T)
+		}
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		return zero
+	}
+	return out
+}
+
+func decodeJSONMapWithExactNumbers(b []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var raw any
+	if err := dec.Decode(&raw); err != nil {
+		return nil, err
+	}
+	norm := normalizeJSONNumbers(raw)
+	if norm == nil {
+		return nil, nil
+	}
+	m, ok := norm.(map[string]any)
+	if !ok {
+		return nil, errors.New("expected JSON object")
+	}
+	return m, nil
+}
+
+func normalizeJSONNumbers(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = normalizeJSONNumbers(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = normalizeJSONNumbers(item)
+		}
+		return out
+	case json.Number:
+		s := x.String()
+		if !strings.ContainsAny(s, ".eE") {
+			if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
+				if iv >= math.MinInt && iv <= math.MaxInt {
+					return int(iv)
+				}
+				return iv
+			}
+			if uv, err := strconv.ParseUint(s, 10, 64); err == nil {
+				return uv
+			}
+		}
+		if fv, err := x.Float64(); err == nil {
+			return fv
+		}
+		return s
+	default:
+		return x
+	}
+}
+
+func decodeProxyApplyState(raw any) ProxyApplyState {
+	var out ProxyApplyState
+	if raw == nil {
+		return out
+	}
+	var b []byte
+	switch x := raw.(type) {
+	case string:
+		b = []byte(x)
+	case []byte:
+		b = x
+	default:
+		b, _ = json.Marshal(x)
+	}
+	if len(bytes.TrimSpace(b)) == 0 || string(bytes.TrimSpace(b)) == "null" {
+		return out
+	}
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
+func proxySnapshotAAD(id string) string { return "proxy_snapshot:" + id }
+func manualNodeAAD(id string) string    { return "proxy_manual_node:" + id }

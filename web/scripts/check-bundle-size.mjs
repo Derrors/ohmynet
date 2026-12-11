@@ -131,6 +131,11 @@ const ROUTE_CHUNK_PREFIXES = [
   "certificates-page-",
   "ingress-page-",
   "frp-page-",
+  "proxy-takeover-page-",
+  "proxy-sources-page-",
+  "proxy-nodes-page-",
+  "proxy-groups-page-",
+  "proxy-rules-page-",
 ];
 
 console.log("=== Bundle Size Report (gzip) ===");

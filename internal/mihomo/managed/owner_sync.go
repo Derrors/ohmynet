@@ -348,6 +348,8 @@ func (s *Service) syncOwnerForInstance(
 	out.HasChanges = !preview.Noop
 	out.Warnings = preview.Warnings
 
+	m3aAutoApplied := false
+	m3aSkipped := false
 	if inst.GetBool("auto_apply_owned") && out.HasChanges {
 		allOwnedBySelf := len(preview.Changes) > 0
 		for _, ch := range preview.Changes {
@@ -357,13 +359,58 @@ func (s *Service) syncOwnerForInstance(
 			}
 		}
 		if !autoApplyEligibleBefore || !allOwnedBySelf {
+			m3aSkipped = true
 			out.AutoApplySkipped = true
 			out.AutoApplySkipReason = "pending_unconfirmed_changes"
 		} else if _, applyErr := s.ApplyPlan(ctx, actor, "127.0.0.1", inst.Id, preview.PlanID); applyErr != nil {
 			out.ApplyError = applyErr.Error()
 		} else {
+			m3aAutoApplied = true
 			out.AutoApplied = true
 			out.HasChanges = false
+		}
+	}
+
+	// M4a A5 #2 / B1：proxy_mode=full 时，rule_direct 由 proxy 编译器负责；
+	// 上方托管块 Apply（如 fake-ip-filter / tun）已同步推进 last_proxy_apply_sha256，
+	// 此处再通知 proxy 桥接完成 rule_direct 协同，并保证合并后的 AutoApplied / AutoApplySkipped 标志绝不自相矛盾。
+	if strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full") {
+		if bridge := s.getFullModeProxyBridge(); bridge != nil {
+			pRes, bErr := bridge.OnManagedDirectRulesChanged(ctx, actor, inst.Id, owner, inst.GetBool("auto_apply_owned"))
+			if bErr != nil {
+				if out.ApplyError == "" {
+					out.ApplyError = bErr.Error()
+				}
+				out.AutoApplied = false
+			} else if pRes != nil {
+				if pRes.PlanError != "" && out.PlanError == "" {
+					out.PlanError = pRes.PlanError
+				}
+				if pRes.ApplyError != "" && out.ApplyError == "" {
+					out.ApplyError = pRes.ApplyError
+				}
+				if pRes.HasChanges {
+					out.HasChanges = true
+					if pRes.PlanID != "" {
+						out.PlanID = pRes.PlanID
+					}
+				}
+				proxySkipped := pRes.AutoApplySkipped
+				if proxySkipped {
+					out.AutoApplySkipped = true
+					if pRes.AutoApplySkipReason != "" {
+						out.AutoApplySkipReason = pRes.AutoApplySkipReason
+					}
+				}
+				// B1：标志不得自相矛盾——只有两段都没有跳过、没有报错且无残余待应用变更，并至少有一段自动应用时，AutoApplied 才为 true。
+				if m3aSkipped || proxySkipped || out.HasChanges || out.PlanError != "" || out.ApplyError != "" {
+					out.AutoApplied = false
+				} else if m3aAutoApplied || pRes.AutoApplied {
+					out.AutoApplied = true
+					out.AutoApplySkipped = false
+					out.AutoApplySkipReason = ""
+				}
+			}
 		}
 	}
 	return out, nil
@@ -506,6 +553,50 @@ func (s *Service) OwnerManagedStatus(ctx context.Context, owner string, expected
 				}
 			}
 		}
+		// M4a A5 #3 / M1：proxy_mode=full 时，buildApplyPlan 跳过了 rules 段，
+		// 因此需双向核对配置文件 rules：
+		//   1. 期望的 rule_direct 均已生效（若存在同名非托管用户规则，视同 M2 去重跳过不误报待确认）；
+		//   2. 配置文件中任何带 owner=<cleanOwner> 的托管 rule_direct 行，若已不在期望集合中（残留条目），均判为待确认！
+		if !ownerPending && strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full") {
+			_, cfgPath, cfgErr := s.requireManagedInstance(inst.Id)
+			if cfgErr != nil {
+				out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, cfgErr))
+				continue
+			}
+			rawCfg, _, rErr := ReadRegularConfigWithFS(s.getFS(), cfgPath)
+			if rErr != nil {
+				out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, rErr))
+				continue
+			}
+			inspected, iErr := InspectConfig(rawCfg)
+			if iErr != nil {
+				out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, iErr))
+				continue
+			}
+			presentDirect := make(map[string]bool)
+			for _, item := range inspected.ManagedItems {
+				if item.Kind != KindRuleDirect {
+					continue
+				}
+				presentDirect[item.Value] = true
+				// M1：检查该 owner 在配置文件中是否存在已删除但尚未移除的残留托管行
+				if strings.TrimSpace(item.OwnedBy) == cleanOwner {
+					if _, stillWanted := wantKeys[entryKey{kind: KindRuleDirect, value: item.Value}]; !stillWanted {
+						ownerPending = true
+						break
+					}
+				}
+			}
+			if !ownerPending {
+				unmanagedDirect := collectUnmanagedDirectRuleDomains(rawCfg)
+				for wk := range wantKeys {
+					if wk.kind == KindRuleDirect && !presentDirect[wk.value] && !unmanagedDirect[wk.value] {
+						ownerPending = true
+						break
+					}
+				}
+			}
+		}
 		if ownerPending {
 			out.PendingInstances++
 		} else {
@@ -513,4 +604,34 @@ func (s *Service) OwnerManagedStatus(ctx context.Context, owner string, expected
 		}
 	}
 	return out, nil
+}
+
+// collectUnmanagedDirectRuleDomains 扫描配置文件 rules 列表中不带 # ohmynet:managed 标记的 DOMAIN,<domain>,DIRECT 规则，
+// 用于在 full 模式下与 M2 重复规则过滤保持一致。
+func collectUnmanagedDirectRuleDomains(rawCfg []byte) map[string]bool {
+	out := make(map[string]bool)
+	doc, lines, _, err := parseSingleYAMLDoc(rawCfg)
+	if err != nil || doc == nil || len(doc.Content) == 0 {
+		return out
+	}
+	root := doc.Content[0]
+	_, seqVal := findMapKey(root, "rules")
+	if seqVal == nil {
+		return out
+	}
+	for _, item := range seqVal.Content {
+		if item.Line >= 1 && item.Line <= len(lines) {
+			if ok, _ := parseManagedMarker(lines[item.Line-1].text); ok {
+				continue
+			}
+		}
+		eq := canonicalEquivKey(KindRuleDirect, item.Value)
+		if strings.HasPrefix(eq, "DOMAIN,") && strings.HasSuffix(eq, ",DIRECT") {
+			dom := strings.TrimSuffix(strings.TrimPrefix(eq, "DOMAIN,"), ",DIRECT")
+			if dom != "" {
+				out[dom] = true
+			}
+		}
+	}
+	return out
 }

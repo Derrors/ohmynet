@@ -322,6 +322,9 @@ export interface MihomoInstanceDTO {
   reload_path?: string;
   manage_config?: boolean;
   auto_apply_owned?: boolean;
+  proxy_mode?: "off" | "full";
+  auto_apply_subscriptions?: boolean;
+  last_proxy_apply_sha256?: string;
   enabled: boolean;
   collect_traffic: boolean;
   created: string;

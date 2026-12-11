@@ -34,10 +34,11 @@ const (
 	KindBasicAuth   = "basic_auth"
 	KindFRP         = "frp"
 	KindAgent       = "agent"
+	KindProxy       = "proxy"
 	KindGeneric     = "generic"
 )
 
-// AllowedKinds 定义新建和修改密钥时允许的 kind 枚举值（R2 / M3a / M3b / M3c）。
+// AllowedKinds 定义新建和修改密钥时允许的 kind 枚举值（R2 / M3a / M3b / M3c / M4a）。
 var AllowedKinds = []string{
 	KindMihomo,
 	KindGeoIP,
@@ -50,6 +51,7 @@ var AllowedKinds = []string{
 	KindBasicAuth,
 	KindFRP,
 	KindAgent,
+	KindProxy,
 	KindGeneric,
 }
 
@@ -65,6 +67,7 @@ var allowedKindsSet = map[string]bool{
 	KindBasicAuth:   true,
 	KindFRP:         true,
 	KindAgent:       true,
+	KindProxy:       true,
 	KindGeneric:     true,
 }
 
@@ -147,6 +150,8 @@ func ExpectedKindHint(module string) string {
 		return KindAgent + " 或 " + KindFRP
 	case "agent_frps":
 		return KindFRP
+	case "proxy":
+		return KindProxy
 	default:
 		return KindGeneric
 	}
@@ -188,7 +193,8 @@ func IsKindAllowedForModule(module, kind string) bool {
 			k != KindTLSKey &&
 			k != KindBasicAuth &&
 			k != KindFRP &&
-			k != KindAgent
+			k != KindAgent &&
+			k != KindProxy
 	case "acme":
 		switch k {
 		case KindACMEAccount, KindTLSKey, KindCloudflare, KindAliyun, KindDNSPod, KindGeneric:
@@ -204,9 +210,11 @@ func IsKindAllowedForModule(module, kind string) bool {
 		return k == KindAgent || k == KindFRP
 	case "agent_frps":
 		return k == KindFRP
+	case "proxy":
+		return k == KindProxy
 	default:
-		// M3a S1 / M3b D5 / M3c §3：未知模块（含未携带 caller 的 "unknown"）绝不允许解密高敏私钥、入口认证、frp 或 agent 凭据。
-		return k != KindTLSKey && k != KindACMEAccount && k != KindBasicAuth && k != KindFRP && k != KindAgent
+		// M3a S1 / M3b D5 / M3c §3 / M4a D7：未知模块（含未携带 caller 的 "unknown"）绝不允许解密高敏私钥、入口认证、frp、agent 或 proxy 凭据。
+		return k != KindTLSKey && k != KindACMEAccount && k != KindBasicAuth && k != KindFRP && k != KindAgent && k != KindProxy
 	}
 }
 
