@@ -530,7 +530,7 @@ describe("M4a Proxy Pages", () => {
         id: "r-1",
         instance: "inst-1",
         order: 0,
-        raw: "DOMAIN-SUFFIX,google.com,Proxy",
+        raw: "DOMAIN-SUFFIX,example.com,Proxy",
         enabled: true,
         note: "",
         created: "",
