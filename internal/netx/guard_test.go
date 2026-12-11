@@ -99,8 +99,8 @@ func TestOutboundNetworkASTGuard(t *testing.T) {
 	// VPS 端独立二进制 ohmynet-agent（cmd/ohmynet-agent 与 internal/agentd）运行在远端 VPS 上而非家庭网关宿主机，
 	// 不使用也不依赖 netx；ohmynet 控制面连接 agent 的客户端位于 internal/agent（纳入下方 strictPkgs 强制走 netx）。
 	vpsAgentDirs := map[string]bool{
-		filepath.Join(repoRoot, "cmd", "ohmynet-agent"):  true,
-		filepath.Join(repoRoot, "internal", "agentd"):    true,
+		filepath.Join(repoRoot, "cmd", "ohmynet-agent"): true,
+		filepath.Join(repoRoot, "internal", "agentd"):   true,
 	}
 	strictPkgs := []string{
 		filepath.Join(repoRoot, "internal", "netdiag"),
