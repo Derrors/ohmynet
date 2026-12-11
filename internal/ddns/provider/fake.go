@@ -13,11 +13,21 @@ import (
 	"sync/atomic"
 )
 
+// FakeFaultOp 定义 fake 服务商支持注入写故障的操作类型（仅作用于写操作，M3d A1）。
+const (
+	FakeFaultOpAll       = "all"
+	FakeFaultOpUpsert    = "upsert"
+	FakeFaultOpDelete    = "delete"
+	FakeFaultOpAddTXT    = "add_txt"
+	FakeFaultOpRemoveTXT = "remove_txt"
+)
+
 // FakeStore 是仅供 --dev 或 OHMYNET_ENABLE_FAKE_DNS=1 使用的内存远端 DNS 存储。
 // 默认生产模式下不注册，不可见。
 type FakeStore struct {
 	mu      sync.RWMutex
 	records map[string]map[string]Record // providerID -> recordID -> Record
+	faults  map[string]map[string]string // providerID -> op -> error message
 	seq     atomic.Uint64
 }
 
@@ -25,7 +35,87 @@ type FakeStore struct {
 func NewFakeStore() *FakeStore {
 	return &FakeStore{
 		records: make(map[string]map[string]Record),
+		faults:  make(map[string]map[string]string),
 	}
+}
+
+// SetFault 按 providerID 与写操作类型注入故障（errMsg 为空表示清除该故障，M3d A1）。
+func (s *FakeStore) SetFault(providerID, op, errMsg string) error {
+	pid := strings.TrimSpace(providerID)
+	normOp := strings.ToLower(strings.TrimSpace(op))
+	if normOp == "" {
+		normOp = FakeFaultOpAll
+	}
+	switch normOp {
+	case FakeFaultOpAll, FakeFaultOpUpsert, FakeFaultOpDelete, FakeFaultOpAddTXT, FakeFaultOpRemoveTXT:
+	default:
+		return fmt.Errorf("unsupported fake fault op %q (allowed: all, upsert, delete, add_txt, remove_txt)", op)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.TrimSpace(errMsg) == "" {
+		if m := s.faults[pid]; m != nil {
+			delete(m, normOp)
+			if len(m) == 0 {
+				delete(s.faults, pid)
+			}
+		}
+		return nil
+	}
+	if s.faults[pid] == nil {
+		s.faults[pid] = make(map[string]string)
+	}
+	s.faults[pid][normOp] = strings.TrimSpace(errMsg)
+	return nil
+}
+
+// ClearFaults 清除指定 providerID（为空时清除全部）的所有写故障注入。
+func (s *FakeStore) ClearFaults(providerID string) {
+	pid := strings.TrimSpace(providerID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if pid == "" {
+		s.faults = make(map[string]map[string]string)
+		return
+	}
+	delete(s.faults, pid)
+}
+
+func (s *FakeStore) checkFault(providerID, op string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if m := s.faults[providerID]; m != nil {
+		if msg := m[op]; msg != "" {
+			return fmt.Errorf("fake dns injected %s fault: %s", op, msg)
+		}
+		if msg := m[FakeFaultOpAll]; msg != "" {
+			return fmt.Errorf("fake dns injected %s fault: %s", op, msg)
+		}
+	}
+	if m := s.faults[""]; m != nil {
+		if msg := m[op]; msg != "" {
+			return fmt.Errorf("fake dns injected %s fault: %s", op, msg)
+		}
+		if msg := m[FakeFaultOpAll]; msg != "" {
+			return fmt.Errorf("fake dns injected %s fault: %s", op, msg)
+		}
+	}
+	return nil
+}
+
+// SnapshotAll 返回全部 fake provider 的当前远端记录快照。
+func (s *FakeStore) SnapshotAll() map[string][]Record {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string][]Record, len(s.records))
+	for pid, bucket := range s.records {
+		list := make([]Record, 0, len(bucket))
+		for _, r := range bucket {
+			list = append(list, r)
+		}
+		out[pid] = list
+	}
+	return out
 }
 
 // Seed 在测试或演示中预先写入一条远端记录（如模拟外部已存在的同名记录）。
@@ -151,6 +241,9 @@ func (p *FakeProvider) List(_ context.Context, zone, name, recordType string) ([
 
 // Upsert 在内存中创建或更新远端记录（幂等）。
 func (p *FakeProvider) Upsert(_ context.Context, rec Record) (Record, error) {
+	if err := p.store.checkFault(p.providerID, FakeFaultOpUpsert); err != nil {
+		return Record{}, err
+	}
 	normZone, fqdn, _, err := NormalizeZoneAndName(rec.Zone, rec.Name)
 	if err != nil {
 		return Record{}, err
@@ -187,32 +280,29 @@ func (p *FakeProvider) Upsert(_ context.Context, rec Record) (Record, error) {
 
 // Delete 从内存存储中删除目标记录（幂等）。
 func (p *FakeProvider) Delete(_ context.Context, rec Record) error {
+	if err := p.store.checkFault(p.providerID, FakeFaultOpDelete); err != nil {
+		return err
+	}
+	recordID := strings.TrimSpace(rec.ID)
+	if recordID == "" {
+		return ErrRecordIDRequired
+	}
 	p.store.mu.Lock()
 	defer p.store.mu.Unlock()
 	bucket := p.store.records[p.providerID]
 	if bucket == nil {
 		return nil
 	}
-	if rec.ID != "" {
-		delete(bucket, rec.ID)
-		return nil
-	}
-	normZone, fqdn, _, err := NormalizeZoneAndName(rec.Zone, rec.Name)
-	if err != nil {
-		return err
-	}
-	rt := strings.ToUpper(strings.TrimSpace(rec.Type))
-	for id, existing := range bucket {
-		if existing.Zone == normZone && existing.Name == fqdn && (rt == "" || existing.Type == rt) {
-			delete(bucket, id)
-		}
-	}
+	delete(bucket, recordID)
 	return nil
 }
 
 // AddTXT 新增一条 TXT 记录（严格按值共存，不覆盖同 FQDN 的其他 TXT 记录）。
 // 若配置了 pebble-challtestsrv 管理 API，同时调用 POST /set-txt。
 func (p *FakeProvider) AddTXT(ctx context.Context, zone, fqdn, value string, ttl int) error {
+	if err := p.store.checkFault(p.providerID, FakeFaultOpAddTXT); err != nil {
+		return err
+	}
 	normZone, normFQDN, _, err := NormalizeZoneAndName(zone, fqdn)
 	if err != nil {
 		return err
@@ -260,6 +350,9 @@ func (p *FakeProvider) AddTXT(ctx context.Context, zone, fqdn, value string, ttl
 // RemoveTXT 仅删除值完全匹配的 TXT 记录；保留同 FQDN 下其他值。
 // 若配置了 pebble-challtestsrv 管理 API，先清理该 host 再重放剩余活跃值，避免 /clear-txt 误删并发挑战值。
 func (p *FakeProvider) RemoveTXT(ctx context.Context, zone, fqdn, value string) error {
+	if err := p.store.checkFault(p.providerID, FakeFaultOpRemoveTXT); err != nil {
+		return err
+	}
 	normZone, normFQDN, _, err := NormalizeZoneAndName(zone, fqdn)
 	if err != nil {
 		return err

@@ -125,6 +125,8 @@ const ROUTE_CHUNK_PREFIXES = [
   "acme-settings-page-",
   "traffic-settings-page-",
   "diagnostics-page-",
+  "exposures-page-",
+  "services-page-",
   "ddns-page-",
   "certificates-page-",
   "ingress-page-",

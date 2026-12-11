@@ -300,6 +300,48 @@ func (p *AliyunProvider) ValidateCredential(ctx context.Context) error {
 	return nil
 }
 
+// ListZones 调用 DescribeDomains 列出当前阿里云账号下托管的全部域名 Zone（分页查询，M3d A1）。
+func (p *AliyunProvider) ListZones(ctx context.Context) ([]string, error) {
+	type domainItem struct {
+		DomainName string `json:"DomainName"`
+	}
+	type describeDomainsResp struct {
+		RequestID  string `json:"RequestId"`
+		TotalCount int    `json:"TotalCount"`
+		PageNumber int    `json:"PageNumber"`
+		PageSize   int    `json:"PageSize"`
+		Domains    struct {
+			Domain []domainItem `json:"Domain"`
+		} `json:"Domains"`
+	}
+
+	seen := make(map[string]struct{})
+	out := make([]string, 0, 8)
+	for page := 1; page <= 20; page++ {
+		var resp describeDomainsResp
+		if err := p.doAction(ctx, "DescribeDomains", map[string]string{
+			"PageNumber": strconv.Itoa(page),
+			"PageSize":   "100",
+		}, &resp); err != nil {
+			return nil, err
+		}
+		for _, d := range resp.Domains.Domain {
+			name := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d.DomainName), "."))
+			if name == "" {
+				continue
+			}
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				out = append(out, name)
+			}
+		}
+		if len(resp.Domains.Domain) == 0 || page*100 >= resp.TotalCount {
+			break
+		}
+	}
+	return out, nil
+}
+
 // List 调用 DescribeSubDomainRecords 查询子域名解析记录（支持分页）。
 func (p *AliyunProvider) List(ctx context.Context, zone, name, recordType string) ([]Record, error) {
 	normZone, fqdn, _, err := NormalizeZoneAndName(zone, name)
@@ -396,14 +438,7 @@ func (p *AliyunProvider) Upsert(ctx context.Context, rec Record) (Record, error)
 func (p *AliyunProvider) Delete(ctx context.Context, rec Record) error {
 	recordID := strings.TrimSpace(rec.ID)
 	if recordID == "" {
-		existing, err := p.List(ctx, rec.Zone, rec.Name, rec.Type)
-		if err != nil {
-			return err
-		}
-		if len(existing) == 0 {
-			return nil
-		}
-		recordID = existing[0].ID
+		return ErrRecordIDRequired
 	}
 	var resp aliyunRecordIDResp
 	err := p.doAction(ctx, "DeleteDomainRecord", map[string]string{

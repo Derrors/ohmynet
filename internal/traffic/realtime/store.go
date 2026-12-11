@@ -871,12 +871,18 @@ func (s *Store) MergeDomainsPage(instanceID string, base PaginatedDomainStats, o
 		if search != "" && !strings.Contains(strings.ToLower(d.Domain), search) {
 			continue
 		}
+		if opts.OwnServiceOnly && !matchesOwnDomainSet(d.Domain, opts.OwnDomains) {
+			continue
+		}
 		merged[d.Domain] = d
 	}
 
 	addedCount := 0
 	for dom, delta := range inst.domains {
 		if search != "" && !strings.Contains(strings.ToLower(dom), search) {
+			continue
+		}
+		if opts.OwnServiceOnly && !matchesOwnDomainSet(dom, opts.OwnDomains) {
 			continue
 		}
 		cur, exists := merged[dom]
@@ -920,6 +926,15 @@ func (s *Store) MergeDomainsPage(instanceID string, base PaginatedDomainStats, o
 		all = all[:limit]
 	}
 	return PaginatedDomainStats{Data: all, Total: base.Total + addedCount}
+}
+
+func matchesOwnDomainSet(domain string, set map[string]struct{}) bool {
+	if len(set) == 0 {
+		return false
+	}
+	norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	_, ok := set[norm]
+	return ok
 }
 
 // MergeIPs 合并目标 IP 统计并按总流量降序截取 limit 条。

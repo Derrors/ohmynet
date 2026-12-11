@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -27,6 +28,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
@@ -526,5 +528,74 @@ func TestCandidatePortSkippedNonceMismatchAndConcurrentMutex(t *testing.T) {
 	}
 	if !errors.Is(secondErr, netdiag.ErrCandidateCheckInProgress) {
 		t.Fatalf("S3 violated: expected ErrCandidateCheckInProgress for concurrent check, got %v", secondErr)
+	}
+}
+
+func TestExposurePathsAndInboundIPv6PortFallback(t *testing.T) {
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(t.TempDir(), "pb_data")})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ResetBootstrapState() })
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	svc := netdiag.NewService(netdiag.ServiceConfig{
+		App:    app,
+		NetMgr: netx.NewManager(netx.Config{}),
+		Now:    func() time.Time { return now },
+	})
+
+	col, err := app.FindCollectionByNameOrId(migrations.CollectionNetdiagReports)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof := &netdiag.Profile{
+		GeneratedAt: now,
+		ExposurePaths: []netdiag.ExposurePath{
+			{Path: netdiag.PathIPv6Direct, Available: true, ReasonCode: "ok"},
+			{Path: netdiag.PathFRP, Available: true, ReasonCode: "ok"},
+		},
+		Inbound: &netdiag.InboundReport{
+			Status: netdiag.InboundStatusOK,
+			IngressChecks: []netdiag.InboundIngressCheck{
+				{Port: 8443, Status: agentproto.ProbeStatusOpen, CertMatched: true},
+			},
+			CandidatePorts: &netdiag.CandidatePortsReport{
+				CheckedAt: now.Add(5 * time.Minute),
+				Results: []netdiag.CandidatePortResult{
+					{Port: 8443, Status: netdiag.CandidateStatusSkippedInUse},
+					{Port: 2053, Status: netdiag.CandidateStatusOpen},
+					{Port: 443, Status: netdiag.CandidateStatusBlocked},
+				},
+			},
+		},
+	}
+	raw, _ := json.Marshal(prof)
+	rec := core.NewRecord(col)
+	rec.Set("report_json", string(raw))
+	rec.Set("nat_type", netdiag.NATDoubleNAT)
+	rec.Set("has_ipv6", true)
+	rec.Set("trigger", netdiag.TriggerManual)
+	if err := app.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	paths, genAt, ok := svc.ExposurePaths()
+	if !ok || len(paths) != 2 || !genAt.Equal(now) {
+		t.Fatalf("unexpected ExposurePaths: ok=%v genAt=%v paths=%+v", ok, genAt, paths)
+	}
+	if open, _, ok := svc.InboundIPv6Port(8443); !ok || !open {
+		t.Fatalf("expected 8443 open via IngressChecks fallback, got open=%v ok=%v", open, ok)
+	}
+	if open, _, ok := svc.InboundIPv6Port(2053); !ok || !open {
+		t.Fatalf("expected 2053 open via CandidatePorts, got open=%v ok=%v", open, ok)
+	}
+	if open, _, ok := svc.InboundIPv6Port(443); !ok || open {
+		t.Fatalf("expected 443 blocked via CandidatePorts, got open=%v ok=%v", open, ok)
+	}
+	if _, _, ok := svc.InboundIPv6Port(9999); ok {
+		t.Fatalf("expected unchecked port 9999 ok=false")
 	}
 }

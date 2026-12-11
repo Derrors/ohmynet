@@ -12,6 +12,7 @@ type PaginatedQueryParams = {
   sortBy?: string;
   sortOrder?: string;
   search?: string;
+  ownServiceOnly?: boolean;
 };
 
 function normalizeRange(range?: TimeRange) {
@@ -217,6 +218,7 @@ export function getDomainsQueryKey(
       sortBy: params?.sortBy ?? "totalDownload",
       sortOrder: params?.sortOrder ?? "desc",
       search: params?.search ?? "",
+      ownServiceOnly: params?.ownServiceOnly ?? false,
       ...normalizeRange(range),
     },
   ] as const;

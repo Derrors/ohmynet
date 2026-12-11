@@ -5,8 +5,11 @@ import {
   HeartPulse,
   LayoutDashboard,
   MapPin,
+  Network,
   Route,
+  Server,
   Settings,
+  Share2,
   ShieldCheck,
   Smartphone,
   Waypoints,
@@ -83,6 +86,18 @@ export const NAV_ITEMS: NavItem[] = [
     icon: Globe,
     children: [
       {
+        id: "exposures",
+        labelKey: "nav.reachabilitySub.exposures",
+        to: "/reachability/exposures",
+        icon: Share2,
+      },
+      {
+        id: "services",
+        labelKey: "nav.reachabilitySub.services",
+        to: "/reachability/services",
+        icon: Server,
+      },
+      {
         id: "ddns",
         labelKey: "nav.reachabilitySub.ddns",
         to: "/reachability/ddns",
@@ -99,6 +114,12 @@ export const NAV_ITEMS: NavItem[] = [
         labelKey: "nav.reachabilitySub.ingress",
         to: "/reachability/ingress",
         icon: Waypoints,
+      },
+      {
+        id: "frp",
+        labelKey: "nav.reachabilitySub.frp",
+        to: "/reachability/frp",
+        icon: Network,
       },
     ],
   },

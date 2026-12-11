@@ -3,6 +3,8 @@ import { useTranslation } from "react-i18next";
 import {
   Globe,
   Network,
+  Server,
+  Share2,
   ShieldCheck,
   Waypoints,
   type LucideIcon,
@@ -17,6 +19,8 @@ interface ReachabilityTab {
 }
 
 const REACHABILITY_TABS: ReachabilityTab[] = [
+  { id: "exposures", to: "/reachability/exposures", icon: Share2 },
+  { id: "services", to: "/reachability/services", icon: Server },
   { id: "ddns", to: "/reachability/ddns", icon: Globe },
   { id: "certificates", to: "/reachability/certificates", icon: ShieldCheck },
   { id: "ingress", to: "/reachability/ingress", icon: Waypoints },

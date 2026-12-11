@@ -22,6 +22,8 @@
     },
     "reachability": "Reachability",
     "reachabilitySub": {
+      "exposures": "Exposures",
+      "services": "Services",
       "ddns": "DDNS",
       "certificates": "Certificates",
       "ingress": "Ingress",
@@ -969,6 +971,8 @@
       "ipList": "IP Addresses",
       "associatedDomains": "Associated Domains",
       "exportDomains": "Export domains",
+      "ownServiceBadge": "Own Service",
+      "ownServiceFilter": "Own Services Only",
       "associatedIPs": "Associated IP Addresses",
       "search": "Search domains...",
       "noResults": "No domains found",
@@ -1606,5 +1610,228 @@
     "snapshotTime": "Applied At",
     "actions": "Actions",
     "previewRevert": "Preview Revert"
+  },
+  "services": {
+    "title": "Services",
+    "subtitle": "Register internal LAN applications (scheme, host, port) for reuse across Service Exposures.",
+    "addService": "Add Service",
+    "listTitle": "Internal Services",
+    "listDesc": "Updating a service marks active exposures as pending replan without silently mutating live routing.",
+    "empty": "No internal services registered yet.",
+    "createTitle": "Create Internal Service",
+    "editTitle": "Edit Internal Service",
+    "formDesc": "Specify the upstream scheme, LAN host/IP, and port; optionally associate a discovered device.",
+    "tlsSkipVerifyBadge": "Skip Upstream TLS Verify",
+    "columns": {
+      "name": "Name",
+      "upstream": "Upstream",
+      "device": "Device",
+      "exposures": "Exposures",
+      "note": "Note",
+      "actions": "Actions"
+    },
+    "fields": {
+      "name": "Service Name",
+      "scheme": "Scheme",
+      "host": "Host / IP",
+      "port": "Port",
+      "device": "Associated Device (optional)",
+      "deviceNone": "No linked device",
+      "tlsSkipVerify": "Skip upstream self-signed TLS verification",
+      "tlsSkipVerifyHint": "Only enable for trusted LAN upstreams using self-signed HTTPS certificates.",
+      "note": "Note",
+      "notePlaceholder": "e.g. NAS web UI or media server"
+    },
+    "errors": {
+      "nameRequired": "Service name is required",
+      "hostRequired": "Valid service name, upstream host, and port are required",
+      "portRange": "Port must be an integer between 1 and 65535"
+    },
+    "toasts": {
+      "created": "Service created",
+      "updated": "Service updated",
+      "deleted": "Service deleted"
+    },
+    "deleteTitle": "Delete Service",
+    "deleteConfirm": "Delete service \"{{name}}\"? Deletion will be rejected if any exposure still references it."
+  },
+  "exposure": {
+    "title": "Service Exposures",
+    "subtitle": "Orchestrate ACME certificates, unified ingress routes, frp tunnels, DDNS records, and mihomo direct rules together.",
+    "addExposure": "New Exposure",
+    "listTitle": "Exposures",
+    "listDesc": "Click a hostname to inspect component health, preview/apply changes, retry mihomo sync, or view job history.",
+    "empty": "No service exposures configured yet. Click \"New Exposure\" to start the wizard.",
+    "columns": {
+      "hostname": "Hostname",
+      "service": "Service",
+      "strategy": "Strategy",
+      "status": "Status",
+      "visitorUrls": "Visitor URLs",
+      "actions": "Actions"
+    },
+    "statuses": {
+      "draft": "Draft",
+      "pending": "Pending",
+      "applying": "Applying",
+      "active": "Active",
+      "degraded": "Degraded",
+      "disabled": "Disabled",
+      "error": "Error"
+    },
+    "healthStatuses": {
+      "ok": "Healthy",
+      "degraded": "Degraded",
+      "pending": "Pending Confirm",
+      "skipped": "Skipped",
+      "not_applicable": "N/A"
+    },
+    "strategies": {
+      "auto": "Auto",
+      "frp": "frp Tunnel",
+      "ipv6": "IPv6 Direct",
+      "hybrid": "Hybrid (Dual-Stack)"
+    },
+    "strategyHints": {
+      "auto": "Selects hybrid / frp / ipv6 at Plan time based on network diagnostics and open ports, recording the reason without auto-switching later.",
+      "frp": "Forwards traffic through VPS frps to local ingress or directly to upstream (supports IPv4 visitors).",
+      "ipv6": "Serves traffic directly over host public IPv6 with zero relay overhead (IPv4-only visitors cannot connect).",
+      "hybrid": "Routes IPv4 via frp and IPv6 directly; requires frps vhostHTTPSPort to equal the open direct ingress port."
+    },
+    "tlsModes": {
+      "acme": "ACME Auto TLS (Recommended)",
+      "passthrough": "TLS Passthrough (Simple Mode)",
+      "none": "Plain HTTP (Simple Mode)"
+    },
+    "accessModes": {
+      "public": "Public",
+      "basic_auth": "Basic Auth",
+      "lan_only": "LAN Only"
+    },
+    "actions": {
+      "apply": "Preview & Apply",
+      "enable": "Enable",
+      "disable": "Disable",
+      "delete": "Delete"
+    },
+    "modules": {
+      "acme": "ACME Certificate",
+      "ingress": "Ingress Route",
+      "tunnel": "frp Proxy",
+      "ddns": "DNS Records",
+      "mihomo": "mihomo Linkage"
+    },
+    "ownedBadge": {
+      "exposure": "Managed by exposure {{target}}",
+      "exposureTooltip": "Managed read-only by exposure {{id}}; click to view exposure details",
+      "generic": "Managed ({{owner}})",
+      "genericTooltip": "Read-only object managed by {{owner}}"
+    },
+    "fields": {
+      "hostname": "Hostname",
+      "hostnameHint": "Exact hostname (e.g. app.example.com); wildcards are forbidden and domain must belong to the selected DNS provider.",
+      "dnsProvider": "DNS Provider",
+      "dnsProviderPlaceholder": "Select a DNS provider...",
+      "dnsTTL": "DNS TTL (seconds)",
+      "dnsProxied": "Proxied",
+      "ipv6IPSource": "IPv6 Source (optional, defaults to host interface)",
+      "ipv6IPSourceAuto": "Auto host public IPv6 interface",
+      "ipv6StaticWarn": "Warning: Static IPv6 source selected; AAAA record will not automatically follow prefix changes.",
+      "strategy": "Exposure Strategy",
+      "frpServer": "frp Server",
+      "frpServerPlaceholder": "Select an frp server...",
+      "frpAgentDerivedHint": "This frp server is linked to a VPS Agent; public IP and vhost ports are automatically derived from applied agent config.",
+      "frpPublicIPv4": "VPS Public IPv4",
+      "frpVhostHTTPSPort": "frps HTTPS Vhost Port",
+      "mihomoLink": "Link mihomo routing (DIRECT + fake-ip-filter)",
+      "mihomoLinkHint": "Syncs DIRECT and fake-ip-filter entries to managed mihomo instances after Apply succeeds (pending confirmation by default).",
+      "tlsMode": "TLS Mode",
+      "simpleModeWarning": "Simple mode (passthrough / none) connects frpc directly to the upstream, bypassing ingress; Basic Auth and LAN-only controls are unavailable.",
+      "acmeAccount": "ACME Account",
+      "acmeAccountPlaceholder": "Select an ACME account...",
+      "access": "Access Control",
+      "basicAuthSecret": "Basic Auth Secret (Vault)",
+      "basicAuthSecretPlaceholder": "Select a basic_auth secret...",
+      "allowAdminUI": "Allow exposing ohmynet Admin UI (High Risk)",
+      "allowAdminUIHint": "Exposing the admin console publicly is blocked by default; enable only if you accept the risk."
+    },
+    "wizard": {
+      "createTitle": "New Service Exposure",
+      "editTitle": "Edit Service Exposure — {{hostname}}",
+      "desc": "Configure the service, hostname, strategy, and access controls; preview the aggregated plan before applying.",
+      "steps": {
+        "service": "1. Service",
+        "dns": "2. Hostname & DNS",
+        "strategy": "3. Strategy",
+        "tlsAccess": "4. TLS & Access",
+        "preview": "5. Preview & Apply"
+      },
+      "selectService": "Target Internal Service",
+      "selectServicePlaceholder": "Select an internal service...",
+      "createInlineService": "Create New Service Here",
+      "prev": "Back",
+      "next": "Next",
+      "saveAndPreview": "Save & Preview Plan"
+    },
+    "plan": {
+      "action": "Action",
+      "resolvedStrategy": "Resolved Strategy",
+      "resolveReason": "Resolution Reason",
+      "noop": "No-op (already up to date)",
+      "certModes": {
+        "reuse": "Reuse existing valid certificate",
+        "issue": "Issue new ACME certificate",
+        "keep": "Keep existing certificate",
+        "delete": "Delete owned certificate",
+        "none": "No certificate required"
+      },
+      "notAfter": "Valid until",
+      "previous": "was",
+      "overwriteTag": "Overwrites existing remote record",
+      "stepsTitle": "Aggregated Execution Steps (ordered; reversed rollback on failure)",
+      "irreversible": "Irreversible",
+      "overwriteWarningTitle": "Unmanaged remote DNS record(s) already exist",
+      "overwriteWarningDesc": "Applying will overwrite the remote DNS record(s) listed below. Cancel if unexpected.",
+      "confirmOverwriteLabel": "I confirm overwriting the existing remote DNS record(s) above (confirm_overwrite)",
+      "applyBtn": "Confirm & Apply"
+    },
+    "job": {
+      "statusLabel": "Job Status",
+      "statuses": {
+        "running": "Running",
+        "succeeded": "Succeeded",
+        "failed": "Failed"
+      }
+    },
+    "detail": {
+      "open": "View Details",
+      "loading": "Loading exposure details...",
+      "refreshHealth": "Refresh Health",
+      "degradedTitle": "Degraded Components Detected (read-only check; no auto-remediation)",
+      "needsReplanNotice": "Underlying service changed; click \"Preview & Apply\" to propagate upstream updates.",
+      "mihomoPendingNotice": "mihomo routing entries for this exposure are synced but awaiting confirmation.",
+      "goToMihomoSettings": "Open mihomo Settings",
+      "retryMihomoSync": "Retry mihomo Sync",
+      "reusedCertBadge": "Reused External Cert",
+      "jobsTitle": "Apply Job History",
+      "viewAuditLog": "View Audit Log",
+      "noJobs": "No jobs recorded yet."
+    },
+    "orphans": {
+      "bannerTitle": "{{count}} orphaned managed object(s) detected",
+      "bannerDesc": "These managed resources belong to exposures that no longer exist. Generate a cleanup plan to safely remove them (DNS records are never deleted automatically).",
+      "generatePlan": "Generate Cleanup Plan",
+      "modalTitle": "Orphan Cleanup Plan",
+      "modalDesc": "Confirm to remove the orphaned objects below. Remote DNS records are kept untouched.",
+      "applyBtn": "Confirm Cleanup",
+      "applied": "Orphaned managed objects cleaned up"
+    },
+    "toasts": {
+      "applySucceeded": "Exposure changes applied successfully",
+      "applyFailed": "Exposure apply failed and rolled back",
+      "deleted": "Exposure deleted",
+      "healthRefreshed": "Exposure health refreshed",
+      "mihomoResynced": "mihomo managed entries resynced"
+    }
   }
 }

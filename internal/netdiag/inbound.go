@@ -184,6 +184,93 @@ type LocalTargetOption struct {
 	IsDefault bool   `json:"is_default"`
 }
 
+// ExposurePaths 从最新环境画像中读取各暴露路径的可用性结论与画像生成时间（M3d §3 / §5.2）。
+func (s *Service) ExposurePaths() (paths []ExposurePath, generatedAt time.Time, ok bool) {
+	rec, err := s.LatestReport()
+	if err != nil || rec == nil || rec.Profile == nil {
+		return nil, time.Time{}, false
+	}
+	out := make([]ExposurePath, len(rec.Profile.ExposurePaths))
+	copy(out, rec.Profile.ExposurePaths)
+	genAt := rec.Profile.GeneratedAt
+	if genAt.IsZero() && rec.Created != "" {
+		if parsed, pErr := time.Parse(time.RFC3339, rec.Created); pErr == nil {
+			genAt = parsed
+		}
+	}
+	return out, genAt, true
+}
+
+// InboundIPv6Port 从最新环境画像的入站探测结果（候选端口检查或 ingress 端口检查）中查询指定端口的可达状态（M3d §3 / §5.2）。
+// 当候选端口检查与 ingress 端口检查同时存在时，优先采纳较新的一次检查；若候选端口检查结果为 skipped_in_use（已被 ingress 占用），则回退采用 ingress 端口检查结果。
+func (s *Service) InboundIPv6Port(port int) (open bool, checkedAt time.Time, ok bool) {
+	if port < 1 || port > 65535 {
+		return false, time.Time{}, false
+	}
+	rec, err := s.LatestReport()
+	if err != nil || rec == nil || rec.Profile == nil || rec.Profile.Inbound == nil {
+		return false, time.Time{}, false
+	}
+	inb := rec.Profile.Inbound
+	profTime := rec.Profile.GeneratedAt
+
+	var (
+		hasCand  bool
+		candOpen bool
+		candTime time.Time
+	)
+	if inb.CandidatePorts != nil {
+		ct := inb.CandidatePorts.CheckedAt
+		if ct.IsZero() {
+			ct = profTime
+		}
+		for _, r := range inb.CandidatePorts.Results {
+			if r.Port != port {
+				continue
+			}
+			// skipped_in_use 说明该端口正被 ingress 监听占用，交由 IngressChecks 判定
+			if r.Status == CandidateStatusSkippedInUse || r.Status == CandidateStatusSkipped {
+				continue
+			}
+			hasCand = true
+			candOpen = r.Status == CandidateStatusOpen
+			candTime = ct
+			break
+		}
+	}
+
+	var (
+		hasIng  bool
+		ingOpen bool
+		ingTime time.Time
+	)
+	for _, c := range inb.IngressChecks {
+		if c.Port != port {
+			continue
+		}
+		hasIng = true
+		ingOpen = c.Status == agentproto.ProbeStatusOpen
+		ingTime = profTime
+		if ingOpen {
+			break
+		}
+	}
+
+	switch {
+	case hasCand && hasIng:
+		if candTime.After(ingTime) {
+			return candOpen, candTime, true
+		}
+		return ingOpen, ingTime, true
+	case hasIng:
+		return ingOpen, ingTime, true
+	case hasCand:
+		return candOpen, candTime, true
+	default:
+		return false, time.Time{}, false
+	}
+}
+
 // SetInboundDeps 注入入站可达性探测所需的跨模块只读依赖（由 server.go 装配时注入）。
 func (s *Service) SetInboundDeps(prober InboundAgentProber, ing InboundIngressInspector, frp InboundFRPSProxyInspector) {
 	s.inboundMu.Lock()

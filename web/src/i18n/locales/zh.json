@@ -22,6 +22,8 @@
     },
     "reachability": "可达性",
     "reachabilitySub": {
+      "exposures": "服务暴露",
+      "services": "服务",
       "ddns": "DDNS",
       "certificates": "证书",
       "ingress": "入口",
@@ -969,6 +971,8 @@
       "ipList": "IP 地址",
       "associatedDomains": "关联域名",
       "exportDomains": "导出域名",
+      "ownServiceBadge": "自有服务",
+      "ownServiceFilter": "仅自有服务",
       "associatedIPs": "关联 IP 地址",
       "search": "搜索域名...",
       "noResults": "未找到域名",
@@ -1606,5 +1610,228 @@
     "snapshotTime": "应用时间",
     "actions": "操作",
     "previewRevert": "预览回滚"
+  },
+  "services": {
+    "title": "内网服务",
+    "subtitle": "登记需要对外暴露的内网应用（上游协议、地址与端口），可供服务暴露复用。",
+    "addService": "新建服务",
+    "listTitle": "服务列表",
+    "listDesc": "修改服务上游地址或端口后，关联的生效暴露会标记为待重新应用，不会静默改写线网配置。",
+    "empty": "尚未登记任何内网服务。",
+    "createTitle": "新建内网服务",
+    "editTitle": "编辑内网服务",
+    "formDesc": "填写上游协议、内网 IP/主机名和端口；可选关联设备管理中的主机。",
+    "tlsSkipVerifyBadge": "跳过上游 TLS 校验",
+    "columns": {
+      "name": "名称",
+      "upstream": "上游地址",
+      "device": "关联设备",
+      "exposures": "关联暴露",
+      "note": "备注",
+      "actions": "操作"
+    },
+    "fields": {
+      "name": "服务名称",
+      "scheme": "协议",
+      "host": "主机 / IP",
+      "port": "端口",
+      "device": "关联设备（可选）",
+      "deviceNone": "不关联设备",
+      "tlsSkipVerify": "跳过上游自签名证书校验",
+      "tlsSkipVerifyHint": "仅在上游使用自签名 HTTPS 证书且处于受信内网时开启。",
+      "note": "备注",
+      "notePlaceholder": "例如：NAS Web 面板或家庭影院"
+    },
+    "errors": {
+      "nameRequired": "请填写服务名称",
+      "hostRequired": "请填写有效的服务名称、上游主机和端口",
+      "portRange": "端口必须为 1–65535 之间的整数"
+    },
+    "toasts": {
+      "created": "内网服务已创建",
+      "updated": "内网服务已更新",
+      "deleted": "内网服务已删除"
+    },
+    "deleteTitle": "删除内网服务",
+    "deleteConfirm": "确定要删除服务「{{name}}」吗？如果仍有服务暴露引用它，删除将被拒绝。"
+  },
+  "exposure": {
+    "title": "服务暴露",
+    "subtitle": "一站式编排 ACME 证书、统一入口路由、frp 穿透、DDNS 记录与 mihomo 直连分流。",
+    "addExposure": "新建暴露",
+    "listTitle": "暴露列表",
+    "listDesc": "点击域名查看各联动组件健康状态、执行预览/应用、重试 mihomo 同步或查看历史任务。",
+    "empty": "尚未配置任何服务暴露。点击右上角「新建暴露」按向导创建。",
+    "columns": {
+      "hostname": "域名",
+      "service": "所属服务",
+      "strategy": "策略",
+      "status": "状态",
+      "visitorUrls": "访客 URL",
+      "actions": "操作"
+    },
+    "statuses": {
+      "draft": "草稿",
+      "pending": "待应用",
+      "applying": "应用中",
+      "active": "正常",
+      "degraded": "降级",
+      "disabled": "已禁用",
+      "error": "失败"
+    },
+    "healthStatuses": {
+      "ok": "正常",
+      "degraded": "异常",
+      "pending": "待确认",
+      "skipped": "已跳过",
+      "not_applicable": "不适用"
+    },
+    "strategies": {
+      "auto": "自动选择",
+      "frp": "frp 穿透",
+      "ipv6": "IPv6 直连",
+      "hybrid": "双栈混合 (hybrid)"
+    },
+    "strategyHints": {
+      "auto": "生成 Plan 时根据网络诊断画像和可用端口自动选择 hybrid / frp / ipv6 并说明理由，之后不会自动切换。",
+      "frp": "经由 VPS frps 转发至本地入口或直连上游（支持 IPv4 访客）。",
+      "ipv6": "通过本机公网 IPv6 直连入口，无需中转流量（纯 IPv4 访客不可达）。",
+      "hybrid": "IPv4 走 frp、IPv6 走直连，要求 frps vhostHTTPSPort 与入口直连端口一致。"
+    },
+    "tlsModes": {
+      "acme": "ACME 自动证书（推荐）",
+      "passthrough": "TLS 透传（简单模式）",
+      "none": "纯 HTTP（简单模式）"
+    },
+    "accessModes": {
+      "public": "公开访问",
+      "basic_auth": "Basic Auth 认证",
+      "lan_only": "仅局域网 (LAN)"
+    },
+    "actions": {
+      "apply": "预览并应用",
+      "enable": "重新启用",
+      "disable": "禁用",
+      "delete": "删除"
+    },
+    "modules": {
+      "acme": "ACME 证书",
+      "ingress": "统一入口路由",
+      "tunnel": "frp 代理",
+      "ddns": "DNS 记录",
+      "mihomo": "mihomo 分流联动"
+    },
+    "ownedBadge": {
+      "exposure": "由暴露 {{target}} 管理",
+      "exposureTooltip": "此对象由服务暴露 {{id}} 自动管理（只读），点击跳转查看暴露详情",
+      "generic": "托管对象 ({{owner}})",
+      "genericTooltip": "由 {{owner}} 管理的只读对象"
+    },
+    "fields": {
+      "hostname": "对外域名",
+      "hostnameHint": "填写精确域名（例如 app.example.com），不允许通配符，须归属所选 DNS 服务商。",
+      "dnsProvider": "DNS 服务商",
+      "dnsProviderPlaceholder": "请选择 DNS 服务商...",
+      "dnsTTL": "DNS TTL（秒）",
+      "dnsProxied": "开启代理（Proxied）",
+      "ipv6IPSource": "IPv6 来源（可选，默认本机网卡）",
+      "ipv6IPSourceAuto": "自动使用本机公网 IPv6 网卡",
+      "ipv6StaticWarn": "注意：所选为静态 IPv6 来源，公网前缀变化时不会自动跟随刷新。",
+      "strategy": "暴露策略",
+      "frpServer": "frp 服务器",
+      "frpServerPlaceholder": "请选择 frp 服务器...",
+      "frpAgentDerivedHint": "此 frp 服务器已关联 VPS Agent，公网 IP 与 vhost 端口将自动从 Agent 已生效配置读取。",
+      "frpPublicIPv4": "VPS 公网 IPv4",
+      "frpVhostHTTPSPort": "frps HTTPS 虚拟主机端口",
+      "mihomoLink": "联动 mihomo 分流（DIRECT + fake-ip-filter）",
+      "mihomoLinkHint": "Apply 成功后向托管 mihomo 实例写入该域名的直连规则与 fake-ip 过滤（默认生成待确认变更）。",
+      "tlsMode": "TLS 模式",
+      "simpleModeWarning": "简单模式（passthrough / none）由 frpc 直连上游，不经过统一入口，不支持 Basic Auth 和仅局域网访问控制。",
+      "acmeAccount": "ACME 账户",
+      "acmeAccountPlaceholder": "请选择 ACME 账户...",
+      "access": "访问控制",
+      "basicAuthSecret": "Basic Auth 凭据（密钥库）",
+      "basicAuthSecretPlaceholder": "请选择 basic_auth 类型密钥...",
+      "allowAdminUI": "允许暴露 ohmynet 管理界面（高风险）",
+      "allowAdminUIHint": "默认禁止将管理后台地址暴露到公网；仅在明确知晓风险时开启。"
+    },
+    "wizard": {
+      "createTitle": "新建服务暴露",
+      "editTitle": "编辑服务暴露 — {{hostname}}",
+      "desc": "按步骤配置服务、域名、策略与访问控制；最后一步先预览聚合变更计划，确认后才会下发。",
+      "steps": {
+        "service": "1. 选择服务",
+        "dns": "2. 域名与 DNS",
+        "strategy": "3. 策略",
+        "tlsAccess": "4. TLS 与访问控制",
+        "preview": "5. 预览与应用"
+      },
+      "selectService": "目标内网服务",
+      "selectServicePlaceholder": "请选择已有内网服务...",
+      "createInlineService": "当场新建内网服务",
+      "prev": "上一步",
+      "next": "下一步",
+      "saveAndPreview": "保存并预览计划"
+    },
+    "plan": {
+      "action": "操作",
+      "resolvedStrategy": "选定策略",
+      "resolveReason": "策略选择理由",
+      "noop": "无变更（已是期望状态）",
+      "certModes": {
+        "reuse": "复用已有有效证书",
+        "issue": "新签发 ACME 证书",
+        "keep": "保留现有证书",
+        "delete": "删除托管证书",
+        "none": "无需证书"
+      },
+      "notAfter": "有效期至",
+      "previous": "原值",
+      "overwriteTag": "将覆盖远端已有记录",
+      "stepsTitle": "聚合执行步骤（按顺序执行，失败逆序回滚）",
+      "irreversible": "不可逆",
+      "overwriteWarningTitle": "远端 DNS 已存在非 ohmynet 管理的同名记录",
+      "overwriteWarningDesc": "继续应用将覆盖下列远端记录；如非预期请取消并检查域名配置。",
+      "confirmOverwriteLabel": "我已确认覆盖上述远端已有 DNS 记录（confirm_overwrite）",
+      "applyBtn": "确认并执行 Apply"
+    },
+    "job": {
+      "statusLabel": "任务状态",
+      "statuses": {
+        "running": "执行中",
+        "succeeded": "成功",
+        "failed": "失败"
+      }
+    },
+    "detail": {
+      "open": "查看详情",
+      "loading": "正在加载暴露详情...",
+      "refreshHealth": "刷新状态",
+      "degradedTitle": "检测到降级项（只读检查，不会自动修复）",
+      "needsReplanNotice": "所属服务配置已修改，请点击「预览并应用」使上游变更生效。",
+      "mihomoPendingNotice": "此暴露的 mihomo 分流条目已写入但尚未应用到配置文件。",
+      "goToMihomoSettings": "前往 mihomo 设置页",
+      "retryMihomoSync": "重新同步 mihomo",
+      "reusedCertBadge": "复用外部证书",
+      "jobsTitle": "历史执行任务",
+      "viewAuditLog": "查看审计日志",
+      "noJobs": "尚无执行记录。"
+    },
+    "orphans": {
+      "bannerTitle": "发现 {{count}} 个孤儿托管对象",
+      "bannerDesc": "这些受管对象对应的服务暴露已不存在。点击生成清理计划以安全移除（不会自动删除 DNS 记录）。",
+      "generatePlan": "一键生成清理 Plan",
+      "modalTitle": "孤儿托管对象清理计划",
+      "modalDesc": "确认后将按逆序清理下列孤儿对象；DNS 记录默认保留，如需删除请手动确认。",
+      "applyBtn": "确认执行清理",
+      "applied": "孤儿托管对象已清理"
+    },
+    "toasts": {
+      "applySucceeded": "服务暴露变更已成功应用",
+      "applyFailed": "服务暴露变更应用失败，已执行回滚",
+      "deleted": "服务暴露已删除",
+      "healthRefreshed": "健康状态已刷新",
+      "mihomoResynced": "mihomo 托管条目已重新同步"
+    }
   }
 }

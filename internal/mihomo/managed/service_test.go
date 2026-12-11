@@ -986,3 +986,75 @@ func TestOwnerSyncManagedUnmanagedAutoApplyAndConflict(t *testing.T) {
 		t.Fatalf("M6: config.yaml must remain unchanged when unconfirmed manual entry exists")
 	}
 }
+
+func TestOwnerManagedStatusPerOwnerTracking(t *testing.T) {
+	env := setupManagedTestEnv(t, true)
+	ctx := context.Background()
+
+	ownerA := "exposure:expA"
+	entriesA := []managed.OwnerEntrySpec{
+		{Kind: managed.KindRuleDirect, Value: "a.example.com", Note: "expA"},
+		{Kind: managed.KindFakeIPFilter, Value: "a.example.com", Note: "expA"},
+	}
+	ownerB := "exposure:expB"
+	entriesB := []managed.OwnerEntrySpec{
+		{Kind: managed.KindRuleDirect, Value: "b.example.com", Note: "expB"},
+		{Kind: managed.KindFakeIPFilter, Value: "b.example.com", Note: "expB"},
+	}
+
+	// 1. 尚未同步时，OwnerManagedStatus 必须报告 missing
+	st0, err := env.managedSvc.OwnerManagedStatus(ctx, ownerA, entriesA)
+	if err != nil {
+		t.Fatalf("OwnerManagedStatus before sync: %v", err)
+	}
+	if st0.ManagedInstances != 1 || len(st0.MissingInstances) != 1 || st0.PendingInstances != 0 || st0.SyncedInstances != 0 {
+		t.Fatalf("expected missing=1 before sync, got %+v", st0)
+	}
+
+	// 2. OwnerSync 写库但未 ApplyPlan：报告 pending=1、missing=0
+	if _, err := env.managedSvc.OwnerSync(ctx, "system:exposure", ownerA, entriesA); err != nil {
+		t.Fatalf("OwnerSync A: %v", err)
+	}
+	st1, err := env.managedSvc.OwnerManagedStatus(ctx, ownerA, entriesA)
+	if err != nil {
+		t.Fatalf("OwnerManagedStatus after sync: %v", err)
+	}
+	if len(st1.MissingInstances) != 0 || st1.PendingInstances != 1 || st1.SyncedInstances != 0 {
+		t.Fatalf("expected pending=1 after OwnerSync, got %+v", st1)
+	}
+
+	// 3. ApplyPlan 落盘：报告 synced=1、pending=0
+	prev, err := env.managedSvc.PreviewApply(ctx, env.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.managedSvc.ApplyPlan(ctx, "admin1", "192.0.2.1", env.instanceID, prev.PlanID); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := env.managedSvc.OwnerManagedStatus(ctx, ownerA, entriesA)
+	if err != nil {
+		t.Fatalf("OwnerManagedStatus after apply: %v", err)
+	}
+	if len(st2.MissingInstances) != 0 || st2.PendingInstances != 0 || st2.SyncedInstances != 1 {
+		t.Fatalf("expected synced=1 after ApplyPlan, got %+v", st2)
+	}
+
+	// 4. 另一个 ownerB 有待确认变更，不应把已应用的 ownerA 误判为 pending
+	if _, err := env.managedSvc.OwnerSync(ctx, "system:exposure", ownerB, entriesB); err != nil {
+		t.Fatalf("OwnerSync B: %v", err)
+	}
+	stAWithB, err := env.managedSvc.OwnerManagedStatus(ctx, ownerA, entriesA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAWithB.SyncedInstances != 1 || stAWithB.PendingInstances != 0 {
+		t.Fatalf("unrelated ownerB pending must not affect applied ownerA, got %+v", stAWithB)
+	}
+	stB, err := env.managedSvc.OwnerManagedStatus(ctx, ownerB, entriesB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stB.PendingInstances != 1 || stB.SyncedInstances != 0 {
+		t.Fatalf("expected ownerB pending=1, got %+v", stB)
+	}
+}

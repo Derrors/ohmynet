@@ -142,12 +142,14 @@ func (s *Service) handleDomains(e *core.RequestEvent) error {
 		return doneErr
 	}
 	q := e.Request.URL.Query()
+	ownOnly := strings.EqualFold(strings.TrimSpace(q.Get("own_service")), "true") || strings.TrimSpace(q.Get("own_service")) == "1"
 	res, err := s.GetDomainsPaginated(e.Request.Context(), inst.ID, tr, realtime.PageOptions{
-		Offset:    parseQueryOffset(q.Get("offset")),
-		Limit:     parseQueryLimit(q.Get("limit"), 50, 200),
-		SortBy:    q.Get("sortBy"),
-		SortOrder: q.Get("sortOrder"),
-		Search:    q.Get("search"),
+		Offset:         parseQueryOffset(q.Get("offset")),
+		Limit:          parseQueryLimit(q.Get("limit"), 50, 200),
+		SortBy:         q.Get("sortBy"),
+		SortOrder:      q.Get("sortOrder"),
+		Search:         q.Get("search"),
+		OwnServiceOnly: ownOnly,
 	})
 	if err != nil {
 		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})

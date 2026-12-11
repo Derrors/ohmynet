@@ -9,7 +9,6 @@ import {
   Eye,
   FolderOutput,
   Loader2,
-  Lock,
   Pencil,
   Plus,
   RefreshCw,
@@ -31,6 +30,7 @@ import {
   type CertificateStatus,
 } from "@/lib/m3a-api";
 import { formatTimestamp } from "@/lib/utils";
+import { OwnedByBadge } from "@/components/reachability/owned-by-badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -467,13 +467,10 @@ export function CertificatesPage() {
                                 </Badge>
                               ))}
                               {isReadOnly && (
-                                <Badge
-                                  variant="outline"
-                                  className="gap-1 text-[10px]"
-                                >
-                                  <Lock className="w-2.5 h-2.5" />
-                                  {cert.owned_by}
-                                </Badge>
+                                <OwnedByBadge
+                                  ownedBy={cert.owned_by}
+                                  targetLabel={(cert.domains ?? [])[0]}
+                                />
                               )}
                             </div>
                             {cert.last_error && (

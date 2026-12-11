@@ -95,6 +95,7 @@ function RemoteDomainsTable({
 
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [ownServiceOnly, setOwnServiceOnly] = useState(false);
   const [sortKey, setSortKey] = useState<DomainSortKey>("totalDownload");
   const [sortOrder, setSortOrder] = useState<SortOrder>("desc");
   const [currentPage, setCurrentPage] = useState(1);
@@ -116,7 +117,7 @@ function RemoteDomainsTable({
   const searchParam = debouncedSearch.trim() || undefined;
   const currentQueryKey = `${activeInstanceId ?? ""}|${offset}|${pageSize}|${sortKey}|${sortOrder}|${searchParam ?? ""}`;
 
-  const wsEnabled = autoRefresh && !!activeInstanceId;
+  const wsEnabled = autoRefresh && !!activeInstanceId && !ownServiceOnly;
   const { status: wsStatus } = useTrafficWebSocket({
     instance: activeInstanceId,
     range: stableTimeRange,
@@ -150,7 +151,14 @@ function RemoteDomainsTable({
   const query = useQuery({
     queryKey: getDomainsQueryKey(
       activeInstanceId,
-      { offset, limit: pageSize, sortBy: sortKey, sortOrder, search: searchParam },
+      {
+        offset,
+        limit: pageSize,
+        sortBy: sortKey,
+        sortOrder,
+        search: searchParam,
+        ownServiceOnly,
+      },
       stableTimeRange,
     ),
     queryFn: () =>
@@ -160,6 +168,7 @@ function RemoteDomainsTable({
         sortBy: sortKey,
         sortOrder,
         search: searchParam,
+        own_service: ownServiceOnly ? true : undefined,
         start: stableTimeRange?.start,
         end: stableTimeRange?.end,
       }),
@@ -186,6 +195,11 @@ function RemoteDomainsTable({
       mode="remote"
       searchValue={search}
       onSearchChange={setSearch}
+      ownServiceOnly={ownServiceOnly}
+      onOwnServiceOnlyChange={(next) => {
+        setOwnServiceOnly(next);
+        setCurrentPage(1);
+      }}
       sortKeyValue={sortKey}
       sortOrderValue={sortOrder}
       onSortChange={(key) => {

@@ -73,6 +73,10 @@ type Service struct {
 	remoteIDMu       sync.Mutex
 	appliedRemoteIDs map[string]string
 
+	// ownedStepsMu 记录单次 owned ApplyChange 实际写入远端的变更详情，供 RevertChange 精确回滚（M3d B1）。
+	ownedStepsMu      sync.Mutex
+	ownedAppliedSteps map[string]ownedStepMutation
+
 	// localPersistHook 仅供单元测试注入「远端成功但本地落库失败」场景。
 	localPersistHook func(action string) error
 	// beforeSyncLockHook 与 onSyncLockedHook 仅供单元测试验证加锁重检与持锁键一致性。
@@ -85,6 +89,15 @@ type Service struct {
 
 	refCheckersMu       sync.RWMutex
 	providerRefCheckers []ProviderRefChecker
+	ipSourceRefCheckers []ProviderRefChecker
+
+	zoneCacheMu sync.RWMutex
+	zoneCache   map[string]cachedProviderZones
+}
+
+type cachedProviderZones struct {
+	zones     []string
+	expiresAt time.Time
 }
 
 // NewService 创建 DDNS 服务并将自身作为 "ddns" 模块注册到 Reconciler。
@@ -127,6 +140,8 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		authoritativeDNSOverride: cfg.AuthoritativeDNSOverride,
 		recordLocks:              make(map[string]*sync.Mutex),
 		appliedRemoteIDs:         make(map[string]string),
+		ownedAppliedSteps:        make(map[string]ownedStepMutation),
+		zoneCache:                make(map[string]cachedProviderZones),
 	}
 
 	if err := cfg.Reconciler.Register(svc); err != nil {
@@ -216,6 +231,14 @@ func (s *Service) CreateProvider(ctx context.Context, actor, ip string, in Provi
 	if err := s.validateProviderCredentialRef(ctx, pType, credID); err != nil {
 		return nil, err
 	}
+	var zones []string
+	if in.Zones != nil {
+		var zErr error
+		zones, zErr = provider.NormalizeZones(*in.Zones)
+		if zErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidInput, zErr)
+		}
+	}
 
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
 	if err != nil {
@@ -235,6 +258,7 @@ func (s *Service) CreateProvider(ctx context.Context, actor, ip string, in Provi
 	rec.Set("name", name)
 	rec.Set("type", pType)
 	rec.Set("credential", credID)
+	rec.Set("zones", encodeZonesJSON(zones))
 	rec.Set("enabled", enabled)
 	if err := s.app.Save(rec); err != nil {
 		return nil, fmt.Errorf("create dns provider: %w", err)
@@ -291,12 +315,20 @@ func (s *Service) UpdateProvider(ctx context.Context, actor, ip, id string, in P
 	rec.Set("name", name)
 	rec.Set("type", pType)
 	rec.Set("credential", credID)
+	if in.Zones != nil {
+		zones, zErr := provider.NormalizeZones(*in.Zones)
+		if zErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidInput, zErr)
+		}
+		rec.Set("zones", encodeZonesJSON(zones))
+	}
 	if in.Enabled != nil {
 		rec.Set("enabled", *in.Enabled)
 	}
 	if err := s.app.Save(rec); err != nil {
 		return nil, fmt.Errorf("update dns provider: %w", err)
 	}
+	s.invalidateProviderZoneCache(rec.Id)
 
 	dto := s.providerRecordToDTO(ctx, rec)
 	s.recordAudit(ctx, audit.Event{
@@ -310,13 +342,23 @@ func (s *Service) UpdateProvider(ctx context.Context, actor, ip, id string, in P
 	return &dto, nil
 }
 
-// RegisterProviderRefChecker 注册删除 DNS 服务商前的跨模块引用检查器（供 acme 检查证书与待清理 TXT，M12）。
+// RegisterProviderRefChecker 注册删除 DNS 服务商前的跨模块引用检查器（供 acme / exposure 检查引用，M12 / M3d）。
 func (s *Service) RegisterProviderRefChecker(fn ProviderRefChecker) {
 	if fn == nil {
 		return
 	}
 	s.refCheckersMu.Lock()
 	s.providerRefCheckers = append(s.providerRefCheckers, fn)
+	s.refCheckersMu.Unlock()
+}
+
+// RegisterIPSourceRefChecker 注册删除 IP 来源前的跨模块引用检查器（供 exposure 检查 ipv6_ip_source 引用，M3d A2）。
+func (s *Service) RegisterIPSourceRefChecker(fn ProviderRefChecker) {
+	if fn == nil {
+		return
+	}
+	s.refCheckersMu.Lock()
+	s.ipSourceRefCheckers = append(s.ipSourceRefCheckers, fn)
 	s.refCheckersMu.Unlock()
 }
 
@@ -368,6 +410,7 @@ func (s *Service) DeleteProvider(ctx context.Context, actor, ip, id string) erro
 	if err := s.app.Delete(rec); err != nil {
 		return fmt.Errorf("delete dns provider: %w", err)
 	}
+	s.invalidateProviderZoneCache(id)
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: "ddns.provider.delete",
@@ -467,11 +510,14 @@ func (s *Service) CreateIPSource(ctx context.Context, actor, ip string, in IPSou
 	return &dto, nil
 }
 
-// UpdateIPSource 更新 IP 来源配置。
+// UpdateIPSource 更新 IP 来源配置（拒绝修改 owned_by 非空的托管来源，M3d A2）。
 func (s *Service) UpdateIPSource(ctx context.Context, actor, ip, id string, in IPSourceInput) (*IPSourceDTO, error) {
 	rec, err := s.app.FindRecordById(migrations.CollectionIPSources, id)
 	if err != nil {
 		return nil, ErrNotFound
+	}
+	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
+		return nil, fmt.Errorf("%w: ip source is managed by %q and is read-only", ErrOwnedByReadOnly, owner)
 	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
@@ -498,6 +544,26 @@ func (s *Service) UpdateIPSource(ctx context.Context, actor, ip, id string, in I
 			}
 			if wantFam != family {
 				return nil, fmt.Errorf("%w: cannot change family to IPv%d while referenced by %s record %s", ErrConflict, family, rr.Type, rr.Name)
+			}
+		}
+	}
+
+	// M3d M7 #3：若被外部模块（如 exposure.ipv6_ip_source）引用，禁止改为违反 A2 约束的 family 或 kind。
+	if family != rec.GetInt("family") || kind != rec.GetString("kind") {
+		s.refCheckersMu.RLock()
+		checkers := append([]ProviderRefChecker(nil), s.ipSourceRefCheckers...)
+		s.refCheckersMu.RUnlock()
+		for _, check := range checkers {
+			extRefs, extErr := check(ctx, id)
+			if extErr != nil {
+				return nil, fmt.Errorf("check external references for ip source %s: %w", id, extErr)
+			}
+			for _, er := range extRefs {
+				if er.Type == "exposure_ipv6_source" {
+					if family != 6 || (kind != ipsource.KindInterface && kind != ipsource.KindStatic) {
+						return nil, fmt.Errorf("%w: ip source is referenced by exposure %q (%s) and must stay IPv6 interface or static", ErrConflict, er.Name, er.ID)
+					}
+				}
 			}
 		}
 	}
@@ -538,15 +604,28 @@ func (s *Service) UpdateIPSource(ctx context.Context, actor, ip, id string, in I
 	return &dto, nil
 }
 
-// DeleteIPSource 删除 IP 来源；若被任何 dns_records 引用，返回 409 ReferenceError。
+// DeleteIPSource 删除 IP 来源；拒绝删除 owned_by 非空的托管来源，若被任何 dns_records 或外部模块引用返回 409 ReferenceError。
 func (s *Service) DeleteIPSource(ctx context.Context, actor, ip, id string) error {
 	rec, err := s.app.FindRecordById(migrations.CollectionIPSources, id)
 	if err != nil {
 		return ErrNotFound
 	}
+	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
+		return fmt.Errorf("%w: ip source is managed by %q and is read-only", ErrOwnedByReadOnly, owner)
+	}
 	refs, err := s.findReferencingRecords("source", id)
 	if err != nil {
 		return err
+	}
+	s.refCheckersMu.RLock()
+	checkers := append([]ProviderRefChecker(nil), s.ipSourceRefCheckers...)
+	s.refCheckersMu.RUnlock()
+	for _, check := range checkers {
+		extRefs, extErr := check(ctx, id)
+		if extErr != nil {
+			return fmt.Errorf("check external references for ip source %s: %w", id, extErr)
+		}
+		refs = append(refs, extRefs...)
 	}
 	if len(refs) > 0 {
 		return &ReferenceError{Resource: "ip_source", Records: refs}
@@ -597,11 +676,14 @@ func (s *Service) GetRecord(id string) (*RecordDTO, error) {
 	return &dto, nil
 }
 
-// SetRecordEnabled 仅修改记录的 enabled 开关（不触碰远端 DNS 记录）。
+// SetRecordEnabled 仅修改记录的 enabled 开关（不触碰远端 DNS 记录）；拒绝操作 owned_by 非空的记录（M3d D4）。
 func (s *Service) SetRecordEnabled(ctx context.Context, actor, ip, id string, enabled bool) (*RecordDTO, error) {
 	rec, err := s.app.FindRecordById(migrations.CollectionDNSRecords, id)
 	if err != nil {
 		return nil, ErrNotFound
+	}
+	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
+		return nil, fmt.Errorf("%w: dns record is managed by %q and cannot be toggled manually", ErrOwnedByReadOnly, owner)
 	}
 	rec.Set("enabled", enabled)
 	if enabled {
@@ -677,10 +759,14 @@ func (s *Service) PreviewCreatePlan(ctx context.Context, actor string, in Record
 }
 
 // PreviewRecordPlan 为已有 DDNS 记录生成 sync / update / delete 预览 Plan（不写本地库、不写远端）。
+// 拒绝操作 owned_by 非空的托管记录（M3d D4）。
 func (s *Service) PreviewRecordPlan(ctx context.Context, actor, recordID string, req RecordPlanRequest) (*PlanPreview, error) {
 	rec, err := s.app.FindRecordById(migrations.CollectionDNSRecords, recordID)
 	if err != nil {
 		return nil, ErrNotFound
+	}
+	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
+		return nil, fmt.Errorf("%w: dns record is managed by %q and cannot be modified or deleted manually", ErrOwnedByReadOnly, owner)
 	}
 
 	action := strings.ToLower(strings.TrimSpace(req.Action))
@@ -853,6 +939,9 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, planID string) (*App
 			recordLocalFingerprint(rec) != inspected.ExpectedLocalFingerprint {
 			return nil, ErrPlanLocalDrifted
 		}
+		if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
+			return nil, fmt.Errorf("%w: dns record is managed by %q and cannot be modified via manual DDNS apply", ErrOwnedByReadOnly, owner)
+		}
 		currentLocalRec = rec
 	}
 
@@ -975,10 +1064,14 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, planID string) (*App
 }
 
 // SyncRecord 手动立即同步单条已有记录（与 Apply 和定时同步共用记录锁）。
+// 拒绝手动同步 owned_by 非空的记录（定时调度器 RunScheduledSync 仍可按 IP 来源刷新，M3d D4 / §5.3）。
 func (s *Service) SyncRecord(ctx context.Context, actor, ip, recordID string) (*SyncResponse, error) {
 	rec, err := s.app.FindRecordById(migrations.CollectionDNSRecords, recordID)
 	if err != nil {
 		return nil, ErrNotFound
+	}
+	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
+		return nil, fmt.Errorf("%w: dns record is managed by %q and cannot be manually synced", ErrOwnedByReadOnly, owner)
 	}
 	return s.syncSingleRecord(ctx, rec, actor, ip, true)
 }
@@ -1405,6 +1498,10 @@ func (s *Service) validateRecordDraft(in RecordDraft, excludeRecordID string) (R
 	if err != nil {
 		return RecordDraft{}, nil, ipsource.Config{}, fmt.Errorf("%w: ip source %q not found", ErrInvalidInput, srcID)
 	}
+	// M3d A2：手动 DDNS 记录不得引用其他模块托管的 owned ip_source。
+	if owner := strings.TrimSpace(srcRec.GetString("owned_by")); owner != "" {
+		return RecordDraft{}, nil, ipsource.Config{}, fmt.Errorf("%w: ip source %q is managed by %q and cannot be referenced by manual DDNS records", ErrOwnedByReadOnly, srcRec.GetString("name"), owner)
+	}
 
 	recType := strings.ToUpper(strings.TrimSpace(in.Type))
 	if recType != "A" && recType != "AAAA" {
@@ -1579,6 +1676,7 @@ func (s *Service) providerRecordToDTO(ctx context.Context, r *core.Record) Provi
 		Type:           r.GetString("type"),
 		Credential:     credID,
 		CredentialName: credName,
+		Zones:          decodeZonesJSON(r.GetString("zones")),
 		Enabled:        r.GetBool("enabled"),
 		Created:        r.GetString("created"),
 		Updated:        r.GetString("updated"),
@@ -1596,6 +1694,7 @@ func ipSourceRecordToDTO(r *core.Record) IPSourceDTO {
 		Kind:    r.GetString("kind"),
 		Family:  r.GetInt("family"),
 		Params:  json.RawMessage(raw),
+		OwnedBy: strings.TrimSpace(r.GetString("owned_by")),
 		Created: r.GetString("created"),
 		Updated: r.GetString("updated"),
 	}

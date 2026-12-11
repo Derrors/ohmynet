@@ -130,12 +130,16 @@ type FRPSPlanPreview struct {
 	Warnings          []string                     `json:"warnings,omitempty"`
 }
 
-// LinkedFRPSServerConfig 供 tunnel 模块派生关联 frp_server 的只读连接字段（design §9，tunnel 不直接读 agents 表）。
+// LinkedFRPSServerConfig 供 tunnel 与 exposure 模块派生关联 frp_server 的只读连接字段（design §9，不直接读 agents 表，M3d §3）。
 type LinkedFRPSServerConfig struct {
 	AgentID         string
 	AgentName       string
 	ServerAddr      string
 	ServerPort      int
+	VhostHTTPSPort  int
+	VhostHTTPPort   int
+	PublicIPv4      []string
+	PublicIPv6      []string
 	AuthSecretID    string
 	FRPSCACertPEM   string
 	FRPSServerName  string

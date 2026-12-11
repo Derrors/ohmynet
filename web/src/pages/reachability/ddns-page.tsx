@@ -27,6 +27,7 @@ import {
   type RecordDraft,
 } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { OwnedByBadge } from "@/components/reachability/owned-by-badge";
 import { cn, formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -618,7 +619,9 @@ export function DDNSPage() {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {records.map((r) => (
+                      {records.map((r) => {
+                        const isOwned = Boolean(r.owned_by);
+                        return (
                         <TableRow key={r.id}>
                           <TableCell>
                             <div className="flex items-center gap-2">
@@ -626,8 +629,16 @@ export function DDNSPage() {
                                 {r.type}
                               </Badge>
                               <div>
-                                <div className="font-mono text-sm font-medium">
-                                  {r.name}
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono text-sm font-medium">
+                                    {r.name}
+                                  </span>
+                                  {isOwned && (
+                                    <OwnedByBadge
+                                      ownedBy={r.owned_by}
+                                      targetLabel={r.name}
+                                    />
+                                  )}
                                 </div>
                                 <div className="text-xs text-muted-foreground">
                                   TTL {r.ttl}s
@@ -690,6 +701,7 @@ export function DDNSPage() {
                                 <Button
                                   variant="ghost"
                                   size="sm"
+                                  disabled={isOwned}
                                   onClick={() =>
                                     toggleMutation.mutate({
                                       id: r.id,
@@ -705,7 +717,7 @@ export function DDNSPage() {
                                   variant="ghost"
                                   size="icon"
                                   title={t("ddns.records.syncNow")}
-                                  disabled={syncingRecID === r.id}
+                                  disabled={isOwned || syncingRecID === r.id}
                                   onClick={() => void handleSyncRecord(r.id)}
                                 >
                                   {syncingRecID === r.id ? (
@@ -717,6 +729,7 @@ export function DDNSPage() {
                                 <Button
                                   variant="ghost"
                                   size="icon"
+                                  disabled={isOwned}
                                   onClick={() => openEditRecord(r)}
                                 >
                                   <Pencil className="w-4 h-4" />
@@ -725,6 +738,7 @@ export function DDNSPage() {
                                   variant="ghost"
                                   size="icon"
                                   className="text-rose-500 hover:text-rose-600"
+                                  disabled={isOwned}
                                   onClick={() => {
                                     setDeleteRemote(false);
                                     setDeletingRec(r);
@@ -736,27 +750,36 @@ export function DDNSPage() {
                             </TableCell>
                           )}
                         </TableRow>
-                      ))}
+                        );
+                      })}
                     </TableBody>
                   </Table>
                 </div>
 
                 {/* Mobile card list (390px) */}
                 <div className="md:hidden space-y-3">
-                  {records.map((r) => (
+                  {records.map((r) => {
+                    const isOwned = Boolean(r.owned_by);
+                    return (
                     <div
                       key={r.id}
                       className="rounded-xl border border-border/70 bg-secondary/20 p-3.5 space-y-2.5"
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <Badge variant="outline" className="font-mono">
                               {r.type}
                             </Badge>
                             <span className="font-mono text-sm font-semibold truncate">
                               {r.name}
                             </span>
+                            {isOwned && (
+                              <OwnedByBadge
+                                ownedBy={r.owned_by}
+                                targetLabel={r.name}
+                              />
+                            )}
                           </div>
                           <div className="text-xs text-muted-foreground mt-1">
                             {r.provider_name || r.provider} ·{" "}
@@ -792,7 +815,7 @@ export function DDNSPage() {
                           <Button
                             variant="outline"
                             size="sm"
-                            disabled={syncingRecID === r.id}
+                            disabled={isOwned || syncingRecID === r.id}
                             onClick={() => void handleSyncRecord(r.id)}
                           >
                             <RefreshCw className="w-3.5 h-3.5" />
@@ -801,6 +824,7 @@ export function DDNSPage() {
                           <Button
                             variant="outline"
                             size="sm"
+                            disabled={isOwned}
                             onClick={() =>
                               toggleMutation.mutate({
                                 id: r.id,
@@ -815,6 +839,7 @@ export function DDNSPage() {
                           <Button
                             variant="outline"
                             size="sm"
+                            disabled={isOwned}
                             onClick={() => openEditRecord(r)}
                           >
                             <Pencil className="w-3.5 h-3.5" />
@@ -823,6 +848,7 @@ export function DDNSPage() {
                             variant="outline"
                             size="sm"
                             className="text-rose-500"
+                            disabled={isOwned}
                             onClick={() => {
                               setDeleteRemote(false);
                               setDeletingRec(r);
@@ -833,7 +859,8 @@ export function DDNSPage() {
                         </div>
                       )}
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </>
             )}
@@ -885,9 +912,16 @@ export function DDNSPage() {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {sources.map((s) => (
+                      {sources.map((s) => {
+                        const isOwned = Boolean(s.owned_by);
+                        return (
                         <TableRow key={s.id}>
-                          <TableCell className="font-medium">{s.name}</TableCell>
+                          <TableCell className="font-medium">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span>{s.name}</span>
+                              {isOwned && <OwnedByBadge ownedBy={s.owned_by} />}
+                            </div>
+                          </TableCell>
                           <TableCell>
                             <Badge variant="secondary">{s.kind}</Badge>
                           </TableCell>
@@ -903,6 +937,7 @@ export function DDNSPage() {
                                 <Button
                                   variant="ghost"
                                   size="icon"
+                                  disabled={isOwned}
                                   onClick={() => openEditSrc(s)}
                                 >
                                   <Pencil className="w-4 h-4" />
@@ -911,6 +946,7 @@ export function DDNSPage() {
                                   variant="ghost"
                                   size="icon"
                                   className="text-rose-500 hover:text-rose-600"
+                                  disabled={isOwned}
                                   onClick={() => setDeletingSrc(s)}
                                 >
                                   <Trash2 className="w-4 h-4" />
@@ -919,20 +955,26 @@ export function DDNSPage() {
                             </TableCell>
                           )}
                         </TableRow>
-                      ))}
+                        );
+                      })}
                     </TableBody>
                   </Table>
                 </div>
 
                 {/* Mobile card list */}
                 <div className="md:hidden space-y-3">
-                  {sources.map((s) => (
+                  {sources.map((s) => {
+                    const isOwned = Boolean(s.owned_by);
+                    return (
                     <div
                       key={s.id}
                       className="rounded-xl border border-border/70 bg-secondary/20 p-3.5 space-y-2"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-sm">{s.name}</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-sm">{s.name}</span>
+                          {isOwned && <OwnedByBadge ownedBy={s.owned_by} />}
+                        </div>
                         <div className="flex items-center gap-1.5">
                           <Badge variant="secondary">{s.kind}</Badge>
                           <Badge variant="outline">IPv{s.family}</Badge>
@@ -946,6 +988,7 @@ export function DDNSPage() {
                           <Button
                             variant="outline"
                             size="sm"
+                            disabled={isOwned}
                             onClick={() => openEditSrc(s)}
                           >
                             <Pencil className="w-3.5 h-3.5" />
@@ -954,6 +997,7 @@ export function DDNSPage() {
                             variant="outline"
                             size="sm"
                             className="text-rose-500"
+                            disabled={isOwned}
                             onClick={() => setDeletingSrc(s)}
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -961,7 +1005,8 @@ export function DDNSPage() {
                         </div>
                       )}
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </>
             )}

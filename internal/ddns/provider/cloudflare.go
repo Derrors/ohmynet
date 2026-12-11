@@ -270,25 +270,17 @@ func (p *CloudflareProvider) Upsert(ctx context.Context, rec Record) (Record, er
 
 // Delete 删除指定的 Cloudflare DNS 记录（幂等：若 rec.ID 为空则尝试先 List 定位）。
 func (p *CloudflareProvider) Delete(ctx context.Context, rec Record) error {
-	normZone, fqdn, _, err := NormalizeZoneAndName(rec.Zone, rec.Name)
+	recordID := strings.TrimSpace(rec.ID)
+	if recordID == "" {
+		return ErrRecordIDRequired
+	}
+	normZone, _, _, err := NormalizeZoneAndName(rec.Zone, rec.Name)
 	if err != nil {
 		return err
 	}
 	zoneID, err := p.resolveZoneID(ctx, normZone)
 	if err != nil {
 		return err
-	}
-
-	recordID := strings.TrimSpace(rec.ID)
-	if recordID == "" {
-		existing, err := p.List(ctx, normZone, fqdn, rec.Type)
-		if err != nil {
-			return err
-		}
-		if len(existing) == 0 {
-			return nil
-		}
-		recordID = existing[0].ID
 	}
 
 	var env cfEnvelope[struct {
@@ -373,6 +365,37 @@ func (p *CloudflareProvider) RemoveTXT(ctx context.Context, zone, fqdn, value st
 		}
 	}
 	return nil
+}
+
+// ListZones 列出当前 Cloudflare Token 可访问的全部域名 Zone（分页查询，M3d A1）。
+func (p *CloudflareProvider) ListZones(ctx context.Context) ([]string, error) {
+	seen := make(map[string]struct{})
+	out := make([]string, 0, 8)
+	for page := 1; page <= 20; page++ {
+		q := url.Values{}
+		q.Set("page", strconv.Itoa(page))
+		q.Set("per_page", "50")
+
+		var env cfEnvelope[[]cfZone]
+		if err := p.doJSON(ctx, http.MethodGet, "/zones?"+q.Encode(), nil, &env); err != nil {
+			return nil, err
+		}
+		for _, z := range env.Result {
+			name := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(z.Name), "."))
+			if name == "" {
+				continue
+			}
+			p.zoneCache.set(p.baseURL+"|"+name, z.ID)
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				out = append(out, name)
+			}
+		}
+		if env.ResultInfo == nil || env.ResultInfo.TotalPages <= page || len(env.Result) == 0 {
+			break
+		}
+	}
+	return out, nil
 }
 
 func (p *CloudflareProvider) resolveZoneID(ctx context.Context, normZone string) (string, error) {

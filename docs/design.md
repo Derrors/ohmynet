@@ -236,6 +236,8 @@ access: public              # public | basic_auth | lan_only
 3. **mihomo TUN**：frps 的 IP 写入 `tun.route-exclude-address`。
 4. **流量分析**：这个域名在流量页面上标注为「自有服务」。
 
+**组合约束**：`passthrough`/`none` 只用于 `frp` 策略，此时 frpc 直连后端、不经过 ingress，只能 `public`；`lan_only` 不能用于 `frp`。**执行顺序**：创建时 ACME → ingress → frp → DNS，删除时反向；任一步失败按逆序回滚。mihomo 联动在 Apply 成功后通过托管块的所有者同步生成待确认的变更，不进入 Exposure 的回滚链。**`auto`** 在生成 Plan 时根据环境画像选定具体策略并记录理由，之后不自动切换：IPv6 直连可用、且确认可达的直连端口中有一个与 frps vhost 端口一致时选 `hybrid`；端口不一致时选 `frp`；只有一条路径可用时选那一条。已有覆盖该域名的有效证书时直接复用。
+
 ### 5.7 tunnel：frp
 
 - frp 引擎先在 ohmynet 内实现：把 podux 的 frpc 引擎移植到 `internal/tunnel/frpengine`（同一作者，Apache-2.0），去掉对 PocketBase 的依赖，以接口对外。接口稳定后再抽成 podux 与 ohmynet 共用的公开包；在此之前两边各自维护，podux 的修复需要手动同步。
@@ -275,8 +277,10 @@ mihomo /connections (WS) ──► collector ──► delta/baseline ──► 
         （每个 MihomoInstance 一条订阅，与代理控制台共用）          │
                                                                   └──► realtime hub ──► 浏览器 WS
 浏览器 ──► /api/traffic/*（查询，接口形状兼容 neko-master /api/stats/*）
-ingress / frpc（进程内）──► 入站流量计数 ──► aggregator（ohmynet 独有维度，M3 起）
+ingress / frpc（进程内）──► 入站流量计数 ──► aggregator（ohmynet 独有维度，推迟到 M6 与自研采集一并评估）
 ```
+
+> M3d 只做「自有服务」域名标注。
 
 **保留并移植的部分**
 
@@ -423,7 +427,7 @@ ohmynet/
 | **M3a 积木** | mihomo 托管块、ACME、ingress | 三者在隔离环境中端到端跑通；不写本机 mihomo，不使用真实 CA 或真实域名 |
 | **M3b frp** | frp 引擎（移植自 podux）、tunnel 模块、podux 导入、frps 地址自动写入 TUN 排除 | 在隔离环境中用 ohmynet 完成 podux 的日常功能；新增 frps 时 TUN 排除自动更新 |
 | **M3c agent** | ohmynet-agent（内嵌 frps）、配对与认证、frps 配置管理（经 Reconciler）、入站可达性探测 | 在隔离环境中，配对 agent 并推送 frps 配置后，frpc 自动连通；netdiag 能报告指定端口从公网是否可达 |
-| **M3d 可达性** | Service、Exposure（`frp`/`ipv6`/`hybrid`/`auto`）及联动 | 用 ohmynet 替代 podux 暴露现有服务。在参考环境上实测需要用户另行批准 |
+| **M3d 可达性** | Service、Exposure（`frp`/`ipv6`/`hybrid`/`auto`）及联动 | 在隔离环境中用 ohmynet 完成 podux 暴露服务的全部操作，`frp`/`ipv6`/`hybrid`/`auto` 均端到端跑通。在参考环境上实测（M3d-R：替换 podux、使用真实域名和 DNS、修改本机 mihomo）需要用户另行批准。 |
 | **M4 代理** | 订阅、编译、发布、控制台、按设备订阅、导入现有配置 | 用 ohmynet 管理现有的 mihomo 配置 |
 | **M5 设备** | 设备发现、光猫只读适配、拓扑 | 设备清单完整，光猫状态可见 |
 | **M6 进阶** | 链路诊断、MCP server、`port_forward` 策略、评估自研流量采集 | — |

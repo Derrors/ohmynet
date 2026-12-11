@@ -9,6 +9,9 @@ import (
 )
 
 const (
+	// ModuleName 为 tunnel 模块在 Reconciler 中注册的唯一名称（M3d D2）。
+	ModuleName = "tunnel"
+
 	// SecretCallerModule 是 tunnel 模块调用密钥库时的作用域标识（仅允许 kind="frp"）。
 	SecretCallerModule = "tunnel"
 
@@ -65,8 +68,10 @@ var (
 	ErrInvalidInput = errors.New("invalid tunnel input")
 	// ErrPayloadTooLarge 表示导入载荷超出 1 MiB 上限（HTTP 413，review-1 M3）。
 	ErrPayloadTooLarge = errors.New("import payload exceeds 1 MiB limit")
-	// ErrOwnedByReadOnly 表示被其他模块（如未来 Exposure）通过 owned_by 持有的资源禁止手动删除。
-	ErrOwnedByReadOnly = errors.New("resource is managed by another module and cannot be deleted manually")
+	// ErrOwnedByReadOnly 表示被其他模块（如 Exposure）通过 owned_by 持有的资源禁止手动修改、启停或删除（M3d D4）。
+	ErrOwnedByReadOnly = errors.New("resource is managed by another module and is read-only")
+	// ErrOwnerConflict 表示目标代理名称或域名已被手动代理或其他所有者占用（M3d §3 / §4.2）。
+	ErrOwnerConflict = errors.New("frp proxy conflicts with manual proxy or another owner")
 	// ErrUnsupportedAtRuntime 表示该协议、认证方式、代理类型或插件在本阶段运行期已禁用（M3b Q1）。
 	ErrUnsupportedAtRuntime = errors.New("feature is disabled at runtime because it cannot bind to physical egress")
 	// ErrFakeIPRejected 表示目标地址解析结果命中 mihomo fake-ip 网段（198.18.0.0/15），拒绝启动与写入排除。
@@ -208,12 +213,16 @@ type ServerInput struct {
 	AutoStart             *bool                   `json:"auto_start"`
 }
 
-// AgentLinkedServerSpec 描述从 VPS agent 派生的只读 frp_server 连接字段（M3c §5.1、Q1 #3）。
+// AgentLinkedServerSpec 描述从 VPS agent 派生的只读 frp_server 连接字段（M3c §5.1、Q1 #3、M3d §3）。
 type AgentLinkedServerSpec struct {
 	AgentID         string
 	AgentName       string
 	ServerAddr      string
 	ServerPort      int
+	VhostHTTPSPort  int
+	VhostHTTPPort   int
+	PublicIPv4      []string
+	PublicIPv6      []string
 	AuthSecretID    string
 	FRPSCACertPEM   string
 	FRPSServerName  string

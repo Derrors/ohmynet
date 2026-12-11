@@ -70,6 +70,16 @@ type ManagedStatusSummary struct {
 	Instances            []ManagedStatusInstance `json:"instances"`
 }
 
+// OwnerEntryStatus 描述指定外部所有者（如 exposure:<id>）的期望托管条目在所有受管 mihomo 实例上的落库与生效状态（M3d M3）。
+type OwnerEntryStatus struct {
+	Owner            string   `json:"owner"`
+	ManagedInstances int      `json:"managed_instances"`
+	SyncedInstances  int      `json:"synced_instances"`
+	PendingInstances int      `json:"pending_instances"`
+	MissingInstances []string `json:"missing_instances,omitempty"`
+	ErrorInstances   []string `json:"error_instances,omitempty"`
+}
+
 type normalizedOwnerEntry struct {
 	kind  string
 	value string
@@ -404,4 +414,103 @@ func (s *Service) ManagedStatusSummary(ctx context.Context) (*ManagedStatusSumma
 		summary.Instances = append(summary.Instances, item)
 	}
 	return summary, nil
+}
+
+// OwnerManagedStatus 只读核对指定外部所有者（如 exposure:<id>）的期望条目在各开启 manage_config=true 的
+// mihomo 实例上是否均已写入数据库并应用到配置文件（M3d M3，绝不修改数据库或配置文件）。
+func (s *Service) OwnerManagedStatus(ctx context.Context, owner string, expected []OwnerEntrySpec) (*OwnerEntryStatus, error) {
+	cleanOwner := strings.TrimSpace(owner)
+	if cleanOwner == "" {
+		return nil, fmt.Errorf("%w: owner is required", ErrInvalidInput)
+	}
+	normExpected, err := normalizeOwnerEntries(expected)
+	if err != nil {
+		return nil, err
+	}
+	wantKeys := make(map[entryKey]struct{}, len(normExpected))
+	for _, e := range normExpected {
+		wantKeys[entryKey{kind: e.kind, value: e.value}] = struct{}{}
+	}
+
+	instCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	if err != nil {
+		return nil, err
+	}
+	entryCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	if err != nil {
+		return nil, err
+	}
+
+	var instances []*core.Record
+	if err := s.app.RecordQuery(instCol).OrderBy("created ASC", "id ASC").All(&instances); err != nil {
+		return nil, err
+	}
+
+	out := &OwnerEntryStatus{Owner: cleanOwner}
+	for _, inst := range instances {
+		if !inst.GetBool("manage_config") {
+			continue
+		}
+		out.ManagedInstances++
+		instName := inst.GetString("name")
+		if instName == "" {
+			instName = inst.Id
+		}
+
+		// 1. 核对数据库 mihomo_managed_entries 中该 owner 的期望条目是否完整存在（允许被同名手动/其他条目跳过冲突的不误判？若完全缺失必须报 missing）
+		var recs []*core.Record
+		if err := s.app.RecordQuery(entryCol).
+			Where(dbx.HashExp{"instance": inst.Id, "enabled": true}).
+			All(&recs); err != nil {
+			out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, err))
+			continue
+		}
+		haveKeys := make(map[entryKey]struct{}, len(recs))
+		for _, r := range recs {
+			k := entryKey{kind: r.GetString("kind"), value: r.GetString("value")}
+			if strings.TrimSpace(r.GetString("owned_by")) == cleanOwner {
+				haveKeys[k] = struct{}{}
+			} else if _, wanted := wantKeys[k]; wanted {
+				// 若用户此前手动写了完全同 kind+value 的条目（OwnerSync 跳过冲突），条目本身已存在，不误报缺失
+				haveKeys[k] = struct{}{}
+			}
+		}
+		missing := false
+		for wk := range wantKeys {
+			if _, ok := haveKeys[wk]; !ok {
+				missing = true
+				break
+			}
+		}
+		if missing {
+			out.MissingInstances = append(out.MissingInstances, instName)
+			continue
+		}
+
+		// 2. 核对这些条目是否已应用到配置文件
+		pending, pErr := s.buildApplyPlan(ctx, inst.Id)
+		if pErr != nil {
+			out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, pErr))
+			continue
+		}
+		ownerPending := false
+		if pending != nil && pending.preview != nil && !pending.preview.Noop {
+			for _, chg := range pending.preview.Changes {
+				if strings.TrimSpace(chg.OwnedBy) == cleanOwner {
+					ownerPending = true
+					break
+				}
+				if _, ok := wantKeys[entryKey{kind: chg.Kind, value: chg.Value}]; ok {
+					ownerPending = true
+					break
+				}
+			}
+		}
+		if ownerPending {
+			out.PendingInstances++
+		} else {
+			out.SyncedInstances++
+		}
+	}
+	return out, nil
 }

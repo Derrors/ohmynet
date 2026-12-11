@@ -37,6 +37,11 @@ type InstanceProvider interface {
 	RegisterHooks(hooks mihomo.InstanceHooks)
 }
 
+// OwnDomainSource 定义 traffic 查询已启用自有服务域名集合的最小接口（M3d §3，遵循 design §9 模块边界）。
+type OwnDomainSource interface {
+	EnabledHostnames(ctx context.Context) (map[string]struct{}, error)
+}
+
 // ServiceConfig 配置流量控制面服务。
 type ServiceConfig struct {
 	App         core.App
@@ -134,6 +139,97 @@ type Service struct {
 	// 写路径在 tx.Commit() 与清空 RealtimeStore 期间持写锁；查询在「读 DB + 读 RealtimeStore」全程持读锁。
 	instLocksMu sync.Mutex
 	instLocks   map[string]*sync.RWMutex
+
+	// ownDomainsMu 缓存当前已启用 Exposure 的自有服务域名集合（M3d §3 / M6），
+	// 通过代计数器防并发失效回填旧值，并附 5 分钟兜底 TTL。
+	ownDomainsMu        sync.RWMutex
+	ownDomainSrc        OwnDomainSource
+	ownDomainsCache     map[string]struct{}
+	ownDomainsLoaded    bool
+	ownDomainsGen       uint64
+	ownDomainsExpiresAt time.Time
+}
+
+const ownDomainsCacheTTL = 5 * time.Minute
+
+func (s *Service) nowTime() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
+}
+
+// SetOwnDomainSource 注入自有服务域名数据源（由 exposure.Service 提供）并清空旧缓存（M3d §3 / M6）。
+func (s *Service) SetOwnDomainSource(src OwnDomainSource) {
+	s.ownDomainsMu.Lock()
+	s.ownDomainSrc = src
+	s.ownDomainsCache = nil
+	s.ownDomainsLoaded = false
+	s.ownDomainsExpiresAt = time.Time{}
+	s.ownDomainsGen++
+	s.ownDomainsMu.Unlock()
+}
+
+// InvalidateOwnDomains 在 Exposure 启用/禁用/删除/改域名后失效自有域名内存缓存（M3d §3 / M6）。
+func (s *Service) InvalidateOwnDomains() {
+	s.ownDomainsMu.Lock()
+	s.ownDomainsCache = nil
+	s.ownDomainsLoaded = false
+	s.ownDomainsExpiresAt = time.Time{}
+	s.ownDomainsGen++
+	s.ownDomainsMu.Unlock()
+}
+
+func (s *Service) getOwnDomains(ctx context.Context) map[string]struct{} {
+	now := s.nowTime()
+	s.ownDomainsMu.RLock()
+	src := s.ownDomainSrc
+	gen := s.ownDomainsGen
+	if s.ownDomainsLoaded && now.Before(s.ownDomainsExpiresAt) {
+		cached := s.ownDomainsCache
+		s.ownDomainsMu.RUnlock()
+		return cached
+	}
+	s.ownDomainsMu.RUnlock()
+
+	if src == nil {
+		return nil
+	}
+	fresh, err := src.EnabledHostnames(ctx)
+	if err != nil {
+		s.logger.Warn("load own service hostnames failed", "error", err)
+		return nil
+	}
+	norm := make(map[string]struct{}, len(fresh))
+	for h := range fresh {
+		clean := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+		if clean != "" {
+			norm[clean] = struct{}{}
+		}
+	}
+	s.ownDomainsMu.Lock()
+	// M6：仅当数据源未切换且代计数未变化（期间无并发失效）时才回填缓存，防止回填旧值。
+	if s.ownDomainSrc == src && s.ownDomainsGen == gen {
+		s.ownDomainsCache = norm
+		s.ownDomainsLoaded = true
+		s.ownDomainsExpiresAt = s.nowTime().Add(ownDomainsCacheTTL)
+	}
+	s.ownDomainsMu.Unlock()
+	return norm
+}
+
+func (s *Service) annotateOwnServiceDomains(ctx context.Context, list []realtime.DomainStats) {
+	if len(list) == 0 {
+		return
+	}
+	own := s.getOwnDomains(ctx)
+	if len(own) == 0 {
+		return
+	}
+	for i := range list {
+		norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(list[i].Domain), "."))
+		_, list[i].OwnService = own[norm]
+	}
 }
 
 func (s *Service) instanceLock(instanceID string) *sync.RWMutex {
@@ -688,6 +784,7 @@ func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr q
 	if includeRT {
 		topDomains = s.realtime.MergeDomains(inst.ID, topDomains, 10)
 	}
+	s.annotateOwnServiceDomains(ctx, topDomains)
 
 	topIPs, err := s.repo.GetTopIPsLight(ctx, inst.ID, 10, tr.Start, tr.End)
 	if err != nil {
@@ -765,8 +862,16 @@ func (s *Service) GetGlobalSummary(ctx context.Context) (realtime.GlobalSummary,
 	return s.repo.GetGlobalSummary(ctx, instCount)
 }
 
-// GetDomainsPaginated 分页查询域名统计并按需合并实时增量（对齐 neko-master stats.service.ts:470-490，B1）。
+// GetDomainsPaginated 分页查询域名统计并按需合并实时增量（对齐 neko-master stats.service.ts:470-490，B1；M3d 新增 own_service 标注与过滤）。
 func (s *Service) GetDomainsPaginated(ctx context.Context, instanceID string, tr query.TimeRange, opts realtime.PageOptions) (realtime.PaginatedDomainStats, error) {
+	ownSet := s.getOwnDomains(ctx)
+	if opts.OwnServiceOnly {
+		if len(ownSet) == 0 {
+			return realtime.PaginatedDomainStats{Data: []realtime.DomainStats{}, Total: 0}, nil
+		}
+		opts.OwnDomains = ownSet
+	}
+
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	if includeRT {
 		unlock := s.LockInstanceRead(instanceID)
@@ -776,10 +881,17 @@ func (s *Service) GetDomainsPaginated(ctx context.Context, instanceID string, tr
 	if err != nil {
 		return realtime.PaginatedDomainStats{Data: []realtime.DomainStats{}}, err
 	}
+	res := dbRes
 	if includeRT {
-		return s.realtime.MergeDomainsPage(instanceID, dbRes, opts), nil
+		res = s.realtime.MergeDomainsPage(instanceID, dbRes, opts)
 	}
-	return dbRes, nil
+	if len(ownSet) > 0 {
+		for i := range res.Data {
+			norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(res.Data[i].Domain), "."))
+			_, res.Data[i].OwnService = ownSet[norm]
+		}
+	}
+	return res, nil
 }
 
 // GetIPsPaginated 分页查询目标 IP 统计并按需合并实时增量与 GeoIP 缓存（对齐 neko-master stats.service.ts:537-557，B1）。
@@ -830,8 +942,9 @@ func (s *Service) GetProxyDomains(ctx context.Context, instanceID, chain string,
 		return nil, err
 	}
 	if includeRT {
-		return s.realtime.MergeProxyDomains(instanceID, chain, base, limit), nil
+		base = s.realtime.MergeProxyDomains(instanceID, chain, base, limit)
 	}
+	s.annotateOwnServiceDomains(ctx, base)
 	return base, nil
 }
 
@@ -881,8 +994,9 @@ func (s *Service) GetRuleDomains(ctx context.Context, instanceID, rule string, t
 		return nil, err
 	}
 	if includeRT {
-		return s.realtime.MergeRuleDomains(instanceID, rule, base, limit), nil
+		base = s.realtime.MergeRuleDomains(instanceID, rule, base, limit)
 	}
+	s.annotateOwnServiceDomains(ctx, base)
 	return base, nil
 }
 
@@ -971,8 +1085,9 @@ func (s *Service) GetDeviceDomains(ctx context.Context, instanceID, sourceIP str
 		return nil, err
 	}
 	if includeRT {
-		return s.realtime.MergeDeviceDomains(instanceID, sourceIP, base, limit), nil
+		base = s.realtime.MergeDeviceDomains(instanceID, sourceIP, base, limit)
 	}
+	s.annotateOwnServiceDomains(ctx, base)
 	return base, nil
 }
 

@@ -343,10 +343,111 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("frp_servers collection missing expected M3c field %q", "agent")
 	}
 
-	// 验证回滚后再迁移可正常执行（含 M3c、M3b、M3a、M2b 设备、M2a 密钥补写、M2a 实例、M1 与 M0 全部迁移）。
+	// M3d：验证 dns_providers.zones、ip_sources.owned_by、services、exposures、exposure_jobs 及唯一索引。
+	dnsProvCol, err := app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	if err != nil {
+		t.Fatalf("dns_providers collection missing: %v", err)
+	}
+	if dnsProvCol.Fields.GetByName("zones") == nil {
+		t.Fatalf("dns_providers collection missing expected M3d field %q", "zones")
+	}
+	ipSrcCol, err := app.FindCollectionByNameOrId(migrations.CollectionIPSources)
+	if err != nil {
+		t.Fatalf("ip_sources collection missing: %v", err)
+	}
+	if ipSrcCol.Fields.GetByName("owned_by") == nil {
+		t.Fatalf("ip_sources collection missing expected M3d field %q", "owned_by")
+	}
+
+	svcCol, err := app.FindCollectionByNameOrId(migrations.CollectionServices)
+	if err != nil {
+		t.Fatalf("services collection missing: %v", err)
+	}
+	for _, fieldName := range []string{"name", "device", "scheme", "host", "port", "upstream_tls_skip_verify", "note"} {
+		if svcCol.Fields.GetByName(fieldName) == nil {
+			t.Fatalf("services collection missing expected field %q", fieldName)
+		}
+	}
+	sv1 := core.NewRecord(svcCol)
+	sv1.Set("name", "nas-web")
+	sv1.Set("scheme", "http")
+	sv1.Set("host", "192.0.2.10")
+	sv1.Set("port", 5000)
+	if err := app.Save(sv1); err != nil {
+		t.Fatalf("save first service: %v", err)
+	}
+	sv2 := core.NewRecord(svcCol)
+	sv2.Set("name", "nas-web")
+	sv2.Set("scheme", "http")
+	sv2.Set("host", "192.0.2.11")
+	sv2.Set("port", 5001)
+	if err := app.Save(sv2); err == nil {
+		t.Fatalf("expected unique constraint failure on duplicate services name")
+	}
+
+	expCol, err := app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	if err != nil {
+		t.Fatalf("exposures collection missing: %v", err)
+	}
+	for _, fieldName := range []string{
+		"service", "hostname", "strategy", "resolved_strategy", "resolve_reason",
+		"tls_mode", "access", "basic_auth", "allow_admin_ui",
+		"frp_server", "frp_public_ipv4", "frp_public_ipv6", "frp_enable_ipv6",
+		"frp_vhost_https_port", "frp_vhost_http_port", "ipv6_port", "ipv6_ip_source",
+		"dns_provider", "dns_zone", "dns_ttl", "dns_proxied", "acme_account",
+		"mihomo_link", "enabled", "status", "status_detail",
+		"last_applied_at", "last_error", "plan_fingerprint",
+	} {
+		if expCol.Fields.GetByName(fieldName) == nil {
+			t.Fatalf("exposures collection missing expected field %q", fieldName)
+		}
+	}
+	ex1 := core.NewRecord(expCol)
+	ex1.Set("service", sv1.Id)
+	ex1.Set("hostname", "nas.example.com")
+	ex1.Set("strategy", "frp")
+	ex1.Set("tls_mode", "acme")
+	ex1.Set("access", "public")
+	ex1.Set("dns_provider", "prov1")
+	ex1.Set("status", "draft")
+	if err := app.Save(ex1); err != nil {
+		t.Fatalf("save first exposure: %v", err)
+	}
+	ex2 := core.NewRecord(expCol)
+	ex2.Set("service", sv1.Id)
+	ex2.Set("hostname", "nas.example.com")
+	ex2.Set("strategy", "frp")
+	ex2.Set("tls_mode", "acme")
+	ex2.Set("access", "public")
+	ex2.Set("dns_provider", "prov1")
+	ex2.Set("status", "draft")
+	if err := app.Save(ex2); err == nil {
+		t.Fatalf("expected unique constraint failure on duplicate exposures hostname")
+	}
+
+	jobCol, err := app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
+	if err != nil {
+		t.Fatalf("exposure_jobs collection missing: %v", err)
+	}
+	for _, fieldName := range []string{"exposure", "plan_id", "action", "status", "result_json", "error", "actor", "started_at", "finished_at"} {
+		if jobCol.Fields.GetByName(fieldName) == nil {
+			t.Fatalf("exposure_jobs collection missing expected field %q", fieldName)
+		}
+	}
+
+	// 验证回滚后再迁移可正常执行（含 M3d、M3c、M3b、M3a、M2b 设备、M2a 密钥补写、M2a 实例、M1 与 M0 全部迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(8); err != nil {
+	if _, err := runner.Down(9); err != nil {
 		t.Fatalf("migration down: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionExposureJobs); err == nil {
+		t.Fatalf("expected exposure_jobs collection to be deleted on down migration")
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionExposures); err == nil {
+		t.Fatalf("expected exposures collection to be deleted on down migration")
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionServices); err == nil {
+		t.Fatalf("expected services collection to be deleted on down migration")
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionAgents); err == nil {
 		t.Fatalf("expected agents collection to be deleted on down migration")
@@ -417,6 +518,21 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPVisitors); err != nil {
 		t.Fatalf("expected frp_visitors collection after re-up: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionServices); err != nil {
+		t.Fatalf("expected services collection after re-up: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionExposures); err != nil {
+		t.Fatalf("expected exposures collection after re-up: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(migrations.CollectionExposureJobs); err != nil {
+		t.Fatalf("expected exposure_jobs collection after re-up: %v", err)
+	}
+	if col, err := app.FindCollectionByNameOrId(migrations.CollectionDNSProviders); err != nil || col.Fields.GetByName("zones") == nil {
+		t.Fatalf("expected dns_providers.zones after re-up: %v", err)
+	}
+	if col, err := app.FindCollectionByNameOrId(migrations.CollectionIPSources); err != nil || col.Fields.GetByName("owned_by") == nil {
+		t.Fatalf("expected ip_sources.owned_by after re-up: %v", err)
 	}
 }
 
@@ -697,5 +813,43 @@ func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 	pDup.Set("value", "token-a")
 	if err := app.Save(pDup); err == nil {
 		t.Fatalf("expected unique violation on duplicate pending txt")
+	}
+}
+
+func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
+	app := newTestApp(t)
+
+	ipCol, err := app.FindCollectionByNameOrId(migrations.CollectionIPSources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manual := core.NewRecord(ipCol)
+	manual.Set("name", "manual-v6")
+	manual.Set("kind", "static")
+	manual.Set("family", 6)
+	manual.Set("config", `{"address":"2001:db8::1"}`)
+	if err := app.Save(manual); err != nil {
+		t.Fatal(err)
+	}
+	ownedUnref := core.NewRecord(ipCol)
+	ownedUnref.Set("name", "owned-unref")
+	ownedUnref.Set("kind", "static")
+	ownedUnref.Set("family", 4)
+	ownedUnref.Set("config", `{"address":"198.51.100.10"}`)
+	ownedUnref.Set("owned_by", "exposure:exp1")
+	if err := app.Save(ownedUnref); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := core.NewMigrationsRunner(app, core.AppMigrations)
+	if _, err := runner.Down(1); err != nil {
+		t.Fatalf("down M3d migration: %v", err)
+	}
+
+	if _, err := app.FindRecordById(migrations.CollectionIPSources, manual.Id); err != nil {
+		t.Fatalf("manual ip_source must survive M3d down migration, got: %v", err)
+	}
+	if _, err := app.FindRecordById(migrations.CollectionIPSources, ownedUnref.Id); err == nil {
+		t.Fatalf("S3: unreferenced owned ip_source should be deleted on M3d down migration")
 	}
 }

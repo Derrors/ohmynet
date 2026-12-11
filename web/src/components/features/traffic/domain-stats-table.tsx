@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Card, CardContent } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -75,6 +76,8 @@ interface DomainStatsTableProps {
   mode?: "local" | "remote";
   searchValue?: string;
   onSearchChange?: (value: string) => void;
+  ownServiceOnly?: boolean;
+  onOwnServiceOnlyChange?: (next: boolean) => void;
   sortKeyValue?: DomainSortKey;
   sortOrderValue?: SortOrder;
   onSortChange?: (key: DomainSortKey) => void;
@@ -105,6 +108,8 @@ export function DomainStatsTable({
   mode = "local",
   searchValue,
   onSearchChange,
+  ownServiceOnly = false,
+  onOwnServiceOnlyChange,
   sortKeyValue,
   sortOrderValue,
   onSortChange,
@@ -326,7 +331,19 @@ export function DomainStatsTable({
                 {formatNumber(totalCount)} {t("traffic.domains.domainsCount")}
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              {onOwnServiceOnlyChange && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={ownServiceOnly ? "default" : "outline"}
+                  className="h-9 text-xs shrink-0"
+                  onClick={() => onOwnServiceOnlyChange(!ownServiceOnly)}
+                  data-testid="own-service-filter-btn"
+                >
+                  {t("traffic.domains.ownServiceFilter")}
+                </Button>
+              )}
               <div className="relative flex-1 sm:flex-none">
                 <Input
                   value={search}
@@ -469,6 +486,14 @@ export function DomainStatsTable({
                           copyLabel={t("traffic.domains.copyDomain")}
                           copiedLabel={t("traffic.domains.copied")}
                         />
+                        {row.own_service && (
+                          <Badge
+                            variant="secondary"
+                            className="text-[10px] shrink-0 bg-primary/10 text-primary border-primary/20"
+                          >
+                            {t("traffic.domains.ownServiceBadge")}
+                          </Badge>
+                        )}
                       </div>
 
                       {showProxyColumn && (
@@ -563,6 +588,14 @@ export function DomainStatsTable({
                           copiedLabel={t("traffic.domains.copied")}
                           className="flex-1"
                         />
+                        {row.own_service && (
+                          <Badge
+                            variant="secondary"
+                            className="text-[10px] shrink-0 bg-primary/10 text-primary border-primary/20"
+                          >
+                            {t("traffic.domains.ownServiceBadge")}
+                          </Badge>
+                        )}
                         <Button
                           type="button"
                           variant="ghost"
