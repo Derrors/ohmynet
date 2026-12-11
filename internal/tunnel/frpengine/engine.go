@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +22,7 @@ import (
 
 const (
 	defaultStopTimeout                 = 10 * time.Second
+	defaultObserverDrainTimeout        = 5 * time.Second
 	defaultReloadDelay                 = 300 * time.Millisecond
 	defaultStartupStableWindow         = 2 * time.Second
 	defaultProxyCheckInterval          = 3 * time.Second
@@ -86,14 +88,16 @@ type Observer interface {
 
 // Options 配置 frpengine.Engine。
 type Options struct {
-	DataDir             string
-	Loader              ConfigLoader
-	Observer            Observer
-	Logger              *slog.Logger
-	ReloadDelay         time.Duration
-	StopTimeout         time.Duration
-	StartupStableWindow time.Duration
-	ProxyCheckInterval  time.Duration
+	DataDir     string
+	Loader      ConfigLoader
+	Observer    Observer
+	Logger      *slog.Logger
+	ReloadDelay time.Duration
+	StopTimeout time.Duration
+	// ObserverDrainTimeout 为 StopAll() 等待在途 observer 回调结束的上限（默认 5s，M4c R1）。
+	ObserverDrainTimeout time.Duration
+	StartupStableWindow  time.Duration
+	ProxyCheckInterval   time.Duration
 	// ConnectorCreator 可选覆盖底层 frp Connector 构造器（默认会防御性清零 ProxyURL 与 DNSServer）。
 	ConnectorCreator func(context.Context, *v1.ClientCommonConfig) client.Connector
 	// OnBeforeReconnect 在 frpc 断线重连（第 2 次及以后建立控制会话）时并行触发，供上层重解析 DNS（地址变化后重启，按 server 去重并限流，§3 #4 / S1）。
@@ -127,11 +131,17 @@ type Engine struct {
 	logger                      *slog.Logger
 	reloadDelay                 time.Duration
 	stopTimeout                 time.Duration
+	observerDrainTimeout        time.Duration
 	startupStableWindow         time.Duration
 	proxyCheckInterval          time.Duration
 	connectorCreator            func(context.Context, *v1.ClientCommonConfig) client.Connector
 	onBeforeReconnect           func(context.Context, string)
 	reconnectRefreshMinInterval time.Duration
+
+	obsMu            sync.Mutex // 独立于 e.mu，保护 observerClosed、observerInFlight 与 observerWG.Add，避免重入回调死锁（M4c R1）
+	observerClosed   bool
+	observerWG       sync.WaitGroup
+	observerInFlight map[string]int
 
 	reconnectMu       sync.Mutex
 	reconnectInFlight map[string]bool
@@ -167,6 +177,10 @@ func New(opts Options) (*Engine, error) {
 	if stopTimeout <= 0 {
 		stopTimeout = defaultStopTimeout
 	}
+	observerDrainTimeout := opts.ObserverDrainTimeout
+	if observerDrainTimeout <= 0 {
+		observerDrainTimeout = defaultObserverDrainTimeout
+	}
 	stableWin := opts.StartupStableWindow
 	if stableWin <= 0 {
 		stableWin = defaultStartupStableWindow
@@ -192,11 +206,13 @@ func New(opts Options) (*Engine, error) {
 		logger:                      logger,
 		reloadDelay:                 reloadDelay,
 		stopTimeout:                 stopTimeout,
+		observerDrainTimeout:        observerDrainTimeout,
 		startupStableWindow:         stableWin,
 		proxyCheckInterval:          checkInterval,
 		connectorCreator:            connCreator,
 		onBeforeReconnect:           opts.OnBeforeReconnect,
 		reconnectRefreshMinInterval: reconnectMinInterval,
+		observerInFlight:            make(map[string]int),
 		reconnectInFlight:           make(map[string]bool),
 		reconnectLastAt:             make(map[string]time.Time),
 		instances:                   make(map[string]*instance),
@@ -257,10 +273,39 @@ func (e *Engine) Start(serverID string) error {
 	return e.startReserved(serverID, inst)
 }
 
-func (e *Engine) startReserved(serverID string, inst *instance) error {
-	if e.observer != nil {
-		e.observer.OnServerState(serverID, ServerStateStarting, "", "")
+// invokeObserver 在不持有任何内部锁的前提下安全调用 observer 回调，并在 Engine 关闭后拒绝新的回调启动（M4c R1）。
+// 每次已开始的回调都通过 observerWG 跟踪，供 StopAll() 在返回前等待结束（上限 observerDrainTimeout）。
+func (e *Engine) invokeObserver(serverID string, fn func(Observer)) {
+	if e.observer == nil || fn == nil {
+		return
 	}
+	e.obsMu.Lock()
+	if e.observerClosed {
+		e.obsMu.Unlock()
+		return
+	}
+	e.observerWG.Add(1)
+	e.observerInFlight[serverID]++
+	e.obsMu.Unlock()
+
+	defer func() {
+		e.obsMu.Lock()
+		if e.observerInFlight[serverID] <= 1 {
+			delete(e.observerInFlight, serverID)
+		} else {
+			e.observerInFlight[serverID]--
+		}
+		e.obsMu.Unlock()
+		e.observerWG.Done()
+	}()
+
+	fn(e.observer)
+}
+
+func (e *Engine) startReserved(serverID string, inst *instance) error {
+	e.invokeObserver(serverID, func(obs Observer) {
+		obs.OnServerState(serverID, ServerStateStarting, "", "")
+	})
 
 	svr, bundle, certFiles, err := e.buildService(serverID)
 	if err != nil {
@@ -287,9 +332,9 @@ func (e *Engine) startReserved(serverID string, inst *instance) error {
 	inst.graceful = bundle.Common.Transport.Protocol == "kcp" || bundle.Common.Transport.Protocol == "quic"
 	e.mu.Unlock()
 
-	if e.observer != nil {
-		e.observer.OnServerState(serverID, ServerStateRunning, bundle.BoundLocalIP, "")
-	}
+	e.invokeObserver(serverID, func(obs Observer) {
+		obs.OnServerState(serverID, ServerStateRunning, bundle.BoundLocalIP, "")
+	})
 
 	// 发布 svr 后立刻执行一次 Reconcile，确保启动快照期间产生的变更不会丢失（对齐 podux TestReloadDuringStartupSnapshotIsNotLost）。
 	if err := e.Reconcile(serverID); err != nil {
@@ -367,15 +412,19 @@ type observedConnector struct {
 
 func (c *observedConnector) Open() error {
 	if err := c.inner.Open(); err != nil {
-		if c.everOpened.Load() && c.engine.isSessionLive(c.serverID) && c.engine.observer != nil {
-			c.engine.observer.OnServerState(c.serverID, ServerStateError, c.boundLocalIP, sanitizeErrorText(err.Error()))
+		if c.everOpened.Load() && c.engine.isSessionLive(c.serverID) {
+			c.engine.invokeObserver(c.serverID, func(obs Observer) {
+				obs.OnServerState(c.serverID, ServerStateError, c.boundLocalIP, sanitizeErrorText(err.Error()))
+			})
 		}
 		return err
 	}
 	c.opened.Store(true)
 	wasOpened := c.everOpened.Swap(true)
-	if wasOpened && c.engine.isSessionLive(c.serverID) && c.engine.observer != nil {
-		c.engine.observer.OnServerState(c.serverID, ServerStateRunning, c.boundLocalIP, "")
+	if wasOpened && c.engine.isSessionLive(c.serverID) {
+		c.engine.invokeObserver(c.serverID, func(obs Observer) {
+			obs.OnServerState(c.serverID, ServerStateRunning, c.boundLocalIP, "")
+		})
 	}
 	return nil
 }
@@ -386,8 +435,10 @@ func (c *observedConnector) Connect() (net.Conn, error) {
 
 func (c *observedConnector) Close() error {
 	err := c.inner.Close()
-	if c.opened.Swap(false) && c.engine.isSessionLive(c.serverID) && c.engine.observer != nil {
-		c.engine.observer.OnServerState(c.serverID, ServerStateError, c.boundLocalIP, "disconnected from server; reconnecting")
+	if c.opened.Swap(false) && c.engine.isSessionLive(c.serverID) {
+		c.engine.invokeObserver(c.serverID, func(obs Observer) {
+			obs.OnServerState(c.serverID, ServerStateError, c.boundLocalIP, "disconnected from server; reconnecting")
+		})
 		c.engine.mu.Lock()
 		var monitored []ProxyIdentity
 		if inst := c.engine.instances[c.serverID]; inst != nil {
@@ -399,7 +450,9 @@ func (c *observedConnector) Close() error {
 			for _, p := range monitored {
 				offline = append(offline, ProxyRuntimeState{ID: p.ID, Name: p.Name, Online: false, Phase: "closed"})
 			}
-			c.engine.observer.OnProxiesObserved(c.serverID, offline)
+			c.engine.invokeObserver(c.serverID, func(obs Observer) {
+				obs.OnProxiesObserved(c.serverID, offline)
+			})
 		}
 	}
 	return err
@@ -445,8 +498,28 @@ func (e *Engine) triggerReconnectRefresh(ctx context.Context, serverID string) {
 	e.reconnectLastAt[serverID] = now
 	e.reconnectMu.Unlock()
 
+	e.obsMu.Lock()
+	if e.observerClosed {
+		e.obsMu.Unlock()
+		e.reconnectMu.Lock()
+		delete(e.reconnectInFlight, serverID)
+		e.reconnectMu.Unlock()
+		return
+	}
+	e.observerWG.Add(1)
+	e.observerInFlight[serverID]++
+	e.obsMu.Unlock()
+
 	go func() {
 		defer func() {
+			e.obsMu.Lock()
+			if e.observerInFlight[serverID] <= 1 {
+				delete(e.observerInFlight, serverID)
+			} else {
+				e.observerInFlight[serverID]--
+			}
+			e.obsMu.Unlock()
+			e.observerWG.Done()
 			e.reconnectMu.Lock()
 			delete(e.reconnectInFlight, serverID)
 			e.reconnectMu.Unlock()
@@ -589,15 +662,17 @@ func (e *Engine) monitorServiceStatus(serverID string, inst *instance, ctx conte
 	case err := <-done:
 		exitErr = err
 		e.logger.Error("frpc exited during startup", "server_id", serverID)
-		if e.observer != nil && ctx.Err() == nil {
-			e.observer.OnUnexpectedExit(serverID, err)
+		if ctx.Err() == nil {
+			e.invokeObserver(serverID, func(obs Observer) {
+				obs.OnUnexpectedExit(serverID, err)
+			})
 		}
 		return
 	case <-ctx.Done():
 		<-done
-		if e.observer != nil {
-			e.observer.OnStopped(serverID)
-		}
+		e.invokeObserver(serverID, func(obs Observer) {
+			obs.OnStopped(serverID)
+		})
 		return
 	case <-time.After(e.startupStableWindow):
 		e.logger.Info("frpc is running", "server_id", serverID)
@@ -621,14 +696,16 @@ func (e *Engine) monitorServiceStatus(serverID string, inst *instance, ctx conte
 		} else {
 			e.logger.Info("frpc exited normally", "server_id", serverID)
 		}
-		if e.observer != nil && ctx.Err() == nil {
-			e.observer.OnUnexpectedExit(serverID, err)
+		if ctx.Err() == nil {
+			e.invokeObserver(serverID, func(obs Observer) {
+				obs.OnUnexpectedExit(serverID, err)
+			})
 		}
 	case <-ctx.Done():
 		<-done
-		if e.observer != nil {
-			e.observer.OnStopped(serverID)
-		}
+		e.invokeObserver(serverID, func(obs Observer) {
+			obs.OnStopped(serverID)
+		})
 	}
 }
 
@@ -653,8 +730,10 @@ func (e *Engine) monitorProxyStatus(serverID string, inst *instance, ctx context
 			}
 			states = append(states, st)
 		}
-		if e.observer != nil && ctx.Err() == nil {
-			e.observer.OnProxiesObserved(serverID, states)
+		if ctx.Err() == nil {
+			e.invokeObserver(serverID, func(obs Observer) {
+				obs.OnProxiesObserved(serverID, states)
+			})
 		}
 	}
 
@@ -683,14 +762,16 @@ func (e *Engine) destroying(serverID string, inst *instance, exitErr error) {
 	inst.reloadMu.Unlock()
 
 	// 在持有 slot 期间、释放所有锁的情况下通知上层写回 stopped/offline 状态，避免回调死锁或竞态覆盖新实例（podux 回归不变量）。
-	if current && e.observer != nil {
+	if current {
 		state := ServerStateStopped
 		errMsg := ""
 		if exitErr != nil && !stopReq && !closing && !restartReq {
 			state = ServerStateError
 			errMsg = sanitizeErrorText(exitErr.Error())
 		}
-		e.observer.OnServerState(serverID, state, "", errMsg)
+		e.invokeObserver(serverID, func(obs Observer) {
+			obs.OnServerState(serverID, state, "", errMsg)
+		})
 		e.mu.Lock()
 		monitored := append([]ProxyIdentity(nil), inst.monitored...)
 		e.mu.Unlock()
@@ -699,7 +780,9 @@ func (e *Engine) destroying(serverID string, inst *instance, exitErr error) {
 			for _, p := range monitored {
 				offline = append(offline, ProxyRuntimeState{ID: p.ID, Name: p.Name, Online: false, Phase: "offline"})
 			}
-			e.observer.OnProxiesObserved(serverID, offline)
+			e.invokeObserver(serverID, func(obs Observer) {
+				obs.OnProxiesObserved(serverID, offline)
+			})
 		}
 	}
 
@@ -770,8 +853,14 @@ func (e *Engine) Stop(serverID string) error {
 	}
 }
 
-// StopAll 优雅停止所有运行中的 frpc 实例并释放日志句柄（最多 10s，对齐 podux StopAll）。
+// StopAll 优雅停止所有运行中的 frpc 实例、等待在途 observer 回调结束（上限 5s）并释放日志句柄（最多 10s，对齐 podux StopAll 与 M4c R1）。
+// 一旦设置关闭标志，不再启动新的 observer 回调；返回后不会再有未超时的 observer 回调访问上层状态。
 func (e *Engine) StopAll() {
+	// 先禁止启动任何新的 observer/reconnect 回调，再关闭实例，确保与 observerWG.Wait() 零竞态。
+	e.obsMu.Lock()
+	e.observerClosed = true
+	e.obsMu.Unlock()
+
 	e.mu.Lock()
 	e.closing = true
 	for id, t := range e.reloadTimers {
@@ -805,11 +894,43 @@ func (e *Engine) StopAll() {
 		select {
 		case <-inst.stopped:
 		case <-timer.C:
-			goto cleanupSink
+			goto drainObservers
 		}
 	}
 
-cleanupSink:
+drainObservers:
+	// 等待已经开始的 observer 回调结束，上限 observerDrainTimeout（默认 5s），超时记录仅含 server_id 的 warn 日志后返回。
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		e.observerWG.Wait()
+	}()
+	drainTimer := time.NewTimer(e.observerDrainTimeout)
+	defer drainTimer.Stop()
+	select {
+	case <-drainDone:
+	case <-drainTimer.C:
+		e.obsMu.Lock()
+		stuckIDs := make([]string, 0, len(e.observerInFlight))
+		for sid := range e.observerInFlight {
+			stuckIDs = append(stuckIDs, sid)
+		}
+		e.obsMu.Unlock()
+		sort.Strings(stuckIDs)
+		if len(stuckIDs) == 0 {
+			e.logger.Warn("frpengine StopAll timed out waiting for observer callbacks",
+				"timeout", e.observerDrainTimeout.String(),
+			)
+		} else {
+			for _, sid := range stuckIDs {
+				e.logger.Warn("frpengine StopAll timed out waiting for observer callback",
+					"server_id", sid,
+					"timeout", e.observerDrainTimeout.String(),
+				)
+			}
+		}
+	}
+
 	e.sinkMu.Lock()
 	sink := e.logSink
 	e.logSink = nil

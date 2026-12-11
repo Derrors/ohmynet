@@ -6,12 +6,14 @@
 package frpengine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
+	"log/slog"
 	"net"
 	"net/http/httptest"
 	"net/netip"
@@ -803,4 +805,266 @@ func TestLogFilteringAndSSEStreamIsolation(t *testing.T) {
 		strings.Contains(body, "from B") {
 		t.Fatalf("unexpected SSE output:\n%s", body)
 	}
+}
+
+type nopInnerConnector struct{}
+
+func (nopInnerConnector) Open() error                { return nil }
+func (nopInnerConnector) Connect() (net.Conn, error) { return nil, errors.New("unused") }
+func (nopInnerConnector) Close() error               { return nil }
+
+type blockingHookObserver struct {
+	calls     atomic.Int32
+	onState   func(serverID string, state ServerState, boundLocalIP, lastErr string)
+	onProxies func(serverID string, states []ProxyRuntimeState)
+}
+
+func (o *blockingHookObserver) OnServerState(serverID string, state ServerState, boundLocalIP, lastErr string) {
+	o.calls.Add(1)
+	if o.onState != nil {
+		o.onState(serverID, state, boundLocalIP, lastErr)
+	}
+}
+
+func (o *blockingHookObserver) OnProxiesObserved(serverID string, states []ProxyRuntimeState) {
+	o.calls.Add(1)
+	if o.onProxies != nil {
+		o.onProxies(serverID, states)
+	}
+}
+
+func (o *blockingHookObserver) OnUnexpectedExit(string, error) { o.calls.Add(1) }
+func (o *blockingHookObserver) OnStopped(string)               { o.calls.Add(1) }
+
+type syncBytesBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBytesBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBytesBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestStopAllWaitsForInFlightObserverCallback 验证 M4c R1：
+// observedConnector.Close() 进入 OnServerState 后阻塞，StopAll() 必须等到该回调完成后才返回。
+func TestStopAllWaitsForInFlightObserverCallback(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var cbFinished atomic.Bool
+
+	obs := &blockingHookObserver{
+		onState: func(_ string, _ ServerState, _, _ string) {
+			close(entered)
+			<-release
+			cbFinished.Store(true)
+		},
+	}
+
+	eng, err := New(Options{
+		DataDir:              t.TempDir(),
+		Loader:               func(_ context.Context, _ string) (*RuntimeBundle, error) { return nil, errors.New("unused") },
+		Observer:             obs,
+		ObserverDrainTimeout: 3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const srvID = "srv-r1-wait"
+	inst := &instance{stopped: make(chan struct{})}
+	close(inst.stopped)
+	eng.mu.Lock()
+	eng.instances[srvID] = inst
+	eng.mu.Unlock()
+
+	var everOpened atomic.Bool
+	everOpened.Store(true)
+	conn := &observedConnector{
+		inner:        nopInnerConnector{},
+		engine:       eng,
+		serverID:     srvID,
+		boundLocalIP: "192.0.2.10",
+		everOpened:   &everOpened,
+	}
+	conn.opened.Store(true)
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		_ = conn.Close()
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for observer callback to start")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		eng.StopAll()
+	}()
+
+	// 回调未解除阻塞前，StopAll() 绝不能提前返回。
+	select {
+	case <-stopDone:
+		t.Fatal("StopAll returned before in-flight observer callback finished")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if cbFinished.Load() {
+		t.Fatal("callback should still be blocked")
+	}
+
+	close(release)
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("StopAll did not return after observer callback completed")
+	}
+	if !cbFinished.Load() {
+		t.Fatal("StopAll returned before callback set finished flag")
+	}
+	<-closeDone
+}
+
+// TestStopAllSuppressesObserverAfterReturn 验证 M4c R1：
+// StopAll() 返回之后再次触发 observedConnector.Close()，不得再调用 observer。
+func TestStopAllSuppressesObserverAfterReturn(t *testing.T) {
+	obs := &blockingHookObserver{}
+	eng, err := New(Options{
+		DataDir:  t.TempDir(),
+		Loader:   func(_ context.Context, _ string) (*RuntimeBundle, error) { return nil, errors.New("unused") },
+		Observer: obs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const srvID = "srv-r1-after"
+	inst := &instance{stopped: make(chan struct{})}
+	close(inst.stopped)
+	eng.mu.Lock()
+	eng.instances[srvID] = inst
+	eng.mu.Unlock()
+
+	eng.StopAll()
+
+	var everOpened atomic.Bool
+	everOpened.Store(true)
+	conn := &observedConnector{
+		inner:        nopInnerConnector{},
+		engine:       eng,
+		serverID:     srvID,
+		boundLocalIP: "192.0.2.11",
+		everOpened:   &everOpened,
+	}
+	conn.opened.Store(true)
+	_ = conn.Close()
+
+	// 同时直接验证 invokeObserver 路径在关闭后也会静默跳过。
+	eng.invokeObserver(srvID, func(o Observer) {
+		o.OnServerState(srvID, ServerStateError, "192.0.2.11", "late event")
+	})
+
+	if got := obs.calls.Load(); got != 0 {
+		t.Fatalf("expected 0 observer calls after StopAll, got %d", got)
+	}
+}
+
+// TestStopAllObserverDrainTimeoutLogsServerIDOnly 验证 M4c R1：
+// 在途回调超过 ObserverDrainTimeout 时，StopAll() 必须有界返回并记 warn 日志（仅含 server_id，不含地址或凭据）。
+func TestStopAllObserverDrainTimeoutLogsServerIDOnly(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+	}()
+
+	const (
+		srvID          = "srv-r1-timeout"
+		sentinelIP     = "198.51.100.88"
+		sentinelSecret = "SENTINEL_R1_SECRET_TOKEN"
+	)
+
+	obs := &blockingHookObserver{
+		onState: func(_ string, _ ServerState, _, _ string) {
+			close(entered)
+			<-release
+		},
+	}
+
+	logBuf := &syncBytesBuffer{}
+	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	eng, err := New(Options{
+		DataDir:              t.TempDir(),
+		Loader:               func(_ context.Context, _ string) (*RuntimeBundle, error) { return nil, errors.New("unused") },
+		Observer:             obs,
+		Logger:               logger,
+		ObserverDrainTimeout: 120 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inst := &instance{stopped: make(chan struct{})}
+	close(inst.stopped)
+	eng.mu.Lock()
+	eng.instances[srvID] = inst
+	eng.mu.Unlock()
+
+	var everOpened atomic.Bool
+	everOpened.Store(true)
+	conn := &observedConnector{
+		inner:        nopInnerConnector{},
+		engine:       eng,
+		serverID:     srvID,
+		boundLocalIP: sentinelIP,
+		everOpened:   &everOpened,
+	}
+	conn.opened.Store(true)
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		_ = conn.Close()
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for observer callback to enter")
+	}
+
+	start := time.Now()
+	eng.StopAll()
+	elapsed := time.Since(start)
+	if elapsed < 90*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("expected StopAll timeout return near 120ms, got %v", elapsed)
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, "level=WARN") || !strings.Contains(logs, "server_id="+srvID) {
+		t.Fatalf("expected WARN log with server_id=%s, got:\n%s", srvID, logs)
+	}
+	if strings.Contains(logs, sentinelIP) || strings.Contains(logs, sentinelSecret) {
+		t.Fatalf("timeout WARN log leaked address or secret:\n%s", logs)
+	}
+
+	// 解除阻塞并等待后台协程结束（避免测试残留协程）。
+	released = true
+	close(release)
+	<-closeDone
 }
