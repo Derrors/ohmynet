@@ -217,8 +217,10 @@ describe("AgentsSettingsPage", () => {
     ).toBeTruthy();
     expect(screen.getByText("测试模式：允许私网探测")).toBeTruthy();
 
-    // Q2 #4 metrics scope note & online proxy row
-    expect(screen.getByText(/今日累计（自 agent 进程启动以来/)).toBeTruthy();
+    // Q2 #4 metrics scope note & online proxy row (selectedAgent updates in effect)
+    expect(
+      await screen.findByText(/今日累计（自 agent 进程启动以来/),
+    ).toBeTruthy();
     expect(screen.getByText("web-tcp")).toBeTruthy();
 
     // Snapshot list rendered
