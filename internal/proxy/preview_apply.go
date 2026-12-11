@@ -62,12 +62,12 @@ type PreviewResponse struct {
 
 // ApplyResponse 是执行 Apply 或历史回滚后的响应体。
 type ApplyResponse struct {
-	PlanID             string            `json:"plan_id"`
-	InstanceID         string            `json:"instance_id"`
-	Mode               string            `json:"mode"`
-	Success            bool              `json:"success"`
-	AfterConfigSHA256  string            `json:"after_config_sha256"`
-	ReconcileResult    *reconcile.Result `json:"reconcile_result,omitempty"`
+	PlanID            string            `json:"plan_id"`
+	InstanceID        string            `json:"instance_id"`
+	Mode              string            `json:"mode"`
+	Success           bool              `json:"success"`
+	AfterConfigSHA256 string            `json:"after_config_sha256"`
+	ReconcileResult   *reconcile.Result `json:"reconcile_result,omitempty"`
 }
 
 type pendingProxyPlan struct {

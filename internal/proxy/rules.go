@@ -9,12 +9,12 @@ import (
 
 // ParsedRule 表示经 mihomo 语法校验并拆解后的单条规则。
 type ParsedRule struct {
-	Raw          string
-	Type         string // 规范化大写规则类型（如 DOMAIN-SUFFIX、IP-CIDR、RULE-SET、MATCH）
-	Payload      string // 规则匹配载荷（MATCH 为空）
-	Policy       string // 引用的目标策略（组名、节点名或内置策略）
-	Modifiers    []string
-	RuleSetName  string // 仅当 Type == "RULE-SET" 时非空
+	Raw         string
+	Type        string // 规范化大写规则类型（如 DOMAIN-SUFFIX、IP-CIDR、RULE-SET、MATCH）
+	Payload     string // 规则匹配载荷（MATCH 为空）
+	Policy      string // 引用的目标策略（组名、节点名或内置策略）
+	Modifiers   []string
+	RuleSetName string // 仅当 Type == "RULE-SET" 时非空
 }
 
 // 合法的 mihomo 规则类型集合（§2、§4.2）。

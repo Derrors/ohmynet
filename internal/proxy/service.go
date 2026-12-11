@@ -229,21 +229,21 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 
 // InstanceProxyStatus 汇总单个 mihomo 实例的代理接管状态（供实例接管页与 Exposure 页展示）。
 type InstanceProxyStatus struct {
-	InstanceID             string        `json:"instance_id"`
-	InstanceName           string        `json:"instance_name"`
-	ManageConfig           bool          `json:"manage_config"`
-	ProxyMode              string        `json:"proxy_mode"`
-	AutoApplySubscriptions bool          `json:"auto_apply_subscriptions"`
-	LastProxyApplySHA256   string        `json:"last_proxy_apply_sha256,omitempty"`
-	CurrentConfigSHA256    string        `json:"current_config_sha256,omitempty"`
-	ExternallyModified     bool          `json:"externally_modified"`
-	CanEnableFull          bool          `json:"can_enable_full"`
-	LatestImportID         string        `json:"latest_import_id,omitempty"`
-	LatestImportAt         string        `json:"latest_import_at,omitempty"`
-	LatestRoundTripOK      bool          `json:"latest_round_trip_ok"`
-	Counts                 ImportCounts  `json:"counts"`
-	HasPendingChanges      bool          `json:"has_pending_changes"`
-	PendingError           string        `json:"pending_error,omitempty"`
+	InstanceID             string       `json:"instance_id"`
+	InstanceName           string       `json:"instance_name"`
+	ManageConfig           bool         `json:"manage_config"`
+	ProxyMode              string       `json:"proxy_mode"`
+	AutoApplySubscriptions bool         `json:"auto_apply_subscriptions"`
+	LastProxyApplySHA256   string       `json:"last_proxy_apply_sha256,omitempty"`
+	CurrentConfigSHA256    string       `json:"current_config_sha256,omitempty"`
+	ExternallyModified     bool         `json:"externally_modified"`
+	CanEnableFull          bool         `json:"can_enable_full"`
+	LatestImportID         string       `json:"latest_import_id,omitempty"`
+	LatestImportAt         string       `json:"latest_import_at,omitempty"`
+	LatestRoundTripOK      bool         `json:"latest_round_trip_ok"`
+	Counts                 ImportCounts `json:"counts"`
+	HasPendingChanges      bool         `json:"has_pending_changes"`
+	PendingError           string       `json:"pending_error,omitempty"`
 }
 
 // GetInstanceStatus 查询实例当前的代理配置接管状态（只读）。

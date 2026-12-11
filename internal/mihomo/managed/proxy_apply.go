@@ -347,13 +347,13 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 		auditResult = audit.ResultError
 	}
 	detail := map[string]any{
-		"plan_id":              planID,
-		"instance_id":          inst.Id,
-		"mode":                 mode,
-		"before_sha256":        spec.ExpectedConfigSHA256,
-		"after_sha256":         afterConfigSHA,
-		"provider_file_count":  len(spec.DesiredProviderFiles),
-		"expected_rule_count":  spec.ExpectedRuleCount,
+		"plan_id":             planID,
+		"instance_id":         inst.Id,
+		"mode":                mode,
+		"before_sha256":       spec.ExpectedConfigSHA256,
+		"after_sha256":        afterConfigSHA,
+		"provider_file_count": len(spec.DesiredProviderFiles),
+		"expected_rule_count": spec.ExpectedRuleCount,
 	}
 	for k, v := range spec.AuditDetail {
 		detail[k] = v

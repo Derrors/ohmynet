@@ -38,8 +38,8 @@ func (f *recordingFS) record(op string) {
 	f.mu.Unlock()
 }
 
-func (f *recordingFS) ReadFile(path string) ([]byte, error)     { return os.ReadFile(path) }
-func (f *recordingFS) Lstat(path string) (os.FileInfo, error)   { return os.Lstat(path) }
+func (f *recordingFS) ReadFile(path string) ([]byte, error)       { return os.ReadFile(path) }
+func (f *recordingFS) Lstat(path string) (os.FileInfo, error)     { return os.Lstat(path) }
 func (f *recordingFS) ReadDir(path string) ([]os.DirEntry, error) { return os.ReadDir(path) }
 
 func (f *recordingFS) MkdirAll(path string, perm os.FileMode) error {

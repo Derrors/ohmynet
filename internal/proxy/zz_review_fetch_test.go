@@ -85,7 +85,10 @@ func TestZZReviewNumericHostForms(t *testing.T) {
 	}))
 	defer srv.Close()
 	u, _ := url.Parse(srv.URL)
-	f := proxy.NewSubscriptionFetcher(netx.NewManager(netx.Config{DNSUpstreams: []string{"127.0.0.1:1"}, LocalHostLookup: func(_ context.Context, h string) ([]netip.Addr, error) { t.Logf("local lookup %q", h); return nil, errors.New("blocked in probe") }}), nil)
+	f := proxy.NewSubscriptionFetcher(netx.NewManager(netx.Config{DNSUpstreams: []string{"127.0.0.1:1"}, LocalHostLookup: func(_ context.Context, h string) ([]netip.Addr, error) {
+		t.Logf("local lookup %q", h)
+		return nil, errors.New("blocked in probe")
+	}}), nil)
 	for _, h := range []string{"2130706433", "0177.0.0.1", "0x7f.1", "[::ffff:127.0.0.1]", "[::1]", "127.1"} {
 		_, err := f.Fetch(context.Background(), proxy.FetchRequest{URL: "http://" + h + ":" + u.Port() + "/"})
 		t.Logf("%s -> %v", h, err)
