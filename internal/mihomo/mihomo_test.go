@@ -769,14 +769,6 @@ func TestReadOnlyClientRejectsControllerURLQueryAndFragment(t *testing.T) {
 // 若数据库中已有历史保存的带 query controller_url，GetInstance/ListInstances 标记 controller_url_needs_resave=true，
 // TestInstance 拒绝请求且返回固定文案（不回显 URL）；重新保存合法地址后标志清零。
 func TestLegacyStoredControllerURLWithQueryFlagsNeedsResaveAndBlocksRequests(t *testing.T) {
-	var hits atomic.Int32
-	mockCtrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"version":"1.19.1","meta":true}`))
-	}))
-	defer mockCtrl.Close()
-
 	dataDir := t.TempDir()
 	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(dataDir, "pb_data")})
 	if err := app.Bootstrap(); err != nil {
@@ -806,6 +798,17 @@ func TestLegacyStoredControllerURLWithQueryFlagsNeedsResaveAndBlocksRequests(t *
 		t.Fatal(err)
 	}
 	t.Cleanup(svc.Stop)
+
+	var hits atomic.Int32
+	mockCtrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 忽略宿主机端口探测等对根路径的无关 HTML 探测，只统计来自 controller 客户端的请求。
+		if r.URL.Path != "/" || r.URL.RawQuery != "" || strings.Contains(r.Header.Get("Accept"), "application/json") || r.Header.Get("Authorization") != "" {
+			hits.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":"1.19.1","meta":true}`))
+	}))
+	defer mockCtrl.Close()
 
 	col, err := app.FindCollectionByNameOrId("mihomo_instances")
 	if err != nil {
