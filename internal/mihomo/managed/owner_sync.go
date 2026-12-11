@@ -366,6 +366,41 @@ func (s *Service) syncOwnerForInstance(
 			out.HasChanges = false
 		}
 	}
+
+	// M4a A5 #2：proxy_mode=full 时，rule_direct 由 proxy 编译器负责；
+	// 通知 proxy 桥接生成待确认 Plan，并在开启 auto_apply_owned 且仅涉及该 owner 的 rule_direct 变更、文件未漂移时自动经 proxy_full 应用。
+	if strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full") {
+		if bridge := s.getFullModeProxyBridge(); bridge != nil {
+			pRes, bErr := bridge.OnManagedDirectRulesChanged(ctx, actor, inst.Id, owner, inst.GetBool("auto_apply_owned"))
+			if bErr != nil {
+				if out.ApplyError == "" {
+					out.ApplyError = bErr.Error()
+				}
+			} else if pRes != nil {
+				if pRes.PlanError != "" && out.PlanError == "" {
+					out.PlanError = pRes.PlanError
+				}
+				if pRes.ApplyError != "" && out.ApplyError == "" {
+					out.ApplyError = pRes.ApplyError
+				}
+				if pRes.HasChanges {
+					out.HasChanges = true
+					if pRes.PlanID != "" {
+						out.PlanID = pRes.PlanID
+					}
+				}
+				if pRes.AutoApplied {
+					out.AutoApplied = true
+				}
+				if pRes.AutoApplySkipped {
+					out.AutoApplySkipped = true
+					if pRes.AutoApplySkipReason != "" {
+						out.AutoApplySkipReason = pRes.AutoApplySkipReason
+					}
+				}
+			}
+		}
+	}
 	return out, nil
 }
 
@@ -503,6 +538,28 @@ func (s *Service) OwnerManagedStatus(ctx context.Context, owner string, expected
 				if _, ok := wantKeys[entryKey{kind: chg.Kind, value: chg.Value}]; ok {
 					ownerPending = true
 					break
+				}
+			}
+		}
+		// M4a A5 #3：proxy_mode=full 时，buildApplyPlan 跳过了 rules 段，
+		// 因此需直接核对配置文件 rules 中是否已包含该 owner 期望的全部 rule_direct 条目。
+		if !ownerPending && strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full") {
+			if _, cfgPath, cfgErr := s.requireManagedInstance(inst.Id); cfgErr == nil {
+				if rawCfg, _, rErr := ReadRegularConfigWithFS(s.getFS(), cfgPath); rErr == nil {
+					if inspected, iErr := InspectConfig(rawCfg); iErr == nil {
+						presentDirect := make(map[string]bool)
+						for _, item := range inspected.ManagedItems {
+							if item.Kind == KindRuleDirect {
+								presentDirect[item.Value] = true
+							}
+						}
+						for wk := range wantKeys {
+							if wk.kind == KindRuleDirect && !presentDirect[wk.value] {
+								ownerPending = true
+								break
+							}
+						}
+					}
 				}
 			}
 		}

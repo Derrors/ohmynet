@@ -1,0 +1,637 @@
+package managed
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/snapshot"
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+const (
+	// ChangeKindProxyFull 表示 M4a 代理全量接管的多文件原子写入变更类型（§5 #1）。
+	ChangeKindProxyFull = "proxy_full"
+	// ChangeKindProxyRollback 表示从历史快照回滚代理配置的变更类型（A4 #2）。
+	ChangeKindProxyRollback = "proxy_rollback"
+)
+
+// FullModeOwnerSyncResult 表示 full 模式下 OwnerSync 委托 proxy 模块处理 rule_direct 变更后的回执（A5 #2）。
+type FullModeOwnerSyncResult struct {
+	PlanID              string
+	HasChanges          bool
+	AutoApplied         bool
+	AutoApplySkipped    bool
+	AutoApplySkipReason string
+	PlanError           string
+	ApplyError          string
+}
+
+// FullModeProxyBridge 由 core/server 注入，在 proxy_mode=full 时连接 managed.Service 与 proxy.Service，
+// 避免两个模块互相 import 破坏隔离守卫（D2、A5）。
+type FullModeProxyBridge interface {
+	OnManagedDirectRulesChanged(ctx context.Context, actor, instanceID, owner string, autoApplyOwned bool) (*FullModeOwnerSyncResult, error)
+}
+
+// ProxyFullApplySpec 描述一次经由 mihomo_config Reconciler 执行的多文件写入规范（§5 #1-#4）。
+// 所有文件正文仅驻留内存并在写入前加密归档快照，绝不进入 Change / Audit 明文。
+type ProxyFullApplySpec struct {
+	PlanID                 string
+	InstanceID             string
+	Mode                   string            // ChangeKindProxyFull | ChangeKindProxyRollback
+	ExpectedConfigSHA256   string            // Plan 时的 config.yaml 哈希
+	ExpectedProviderSHA256 map[string]string // Plan 时已存在的 ohmynet-providers/*.yaml 哈希
+	NewConfigBytes         []byte            // 期望写入的 config.yaml 完整字节
+	DesiredProviderFiles   map[string][]byte // 期望存在于 ohmynet-providers/ 下的全部 .yaml 文件
+	ExpectedProviderCounts map[string]int    // 写后校验：每个 ohmynet file provider 期望节点数（§5 #3）
+	ExpectedRuleCount      int               // 写后校验：期望 rules 总条数（<0 表示跳过条数校验）
+	SnapshotNote           string
+	AuditAction            string
+	AuditDetail            map[string]any
+}
+
+type proxyFullExecPayload struct {
+	spec           ProxyFullApplySpec
+	snapshotTarget string
+	afterConfigSHA string
+	afterProvSHAs  map[string]string
+}
+
+type proxyFullExecCtxKey struct{}
+
+type touchedProviderFile struct {
+	filename      string
+	fullPath      string
+	existedBefore bool
+	writtenHash   string
+}
+
+type proxyWrittenState struct {
+	instanceID       string
+	configPath       string
+	providerDir      string
+	reloadPath       string
+	controllerURL    string
+	secretID         string
+	origMode         os.FileMode
+	origUID          int
+	origGID          int
+	hasOrigOwner     bool
+	backupSnapshotID string
+	wroteConfig      bool
+	writtenConfigSHA string
+	touchedProviders []touchedProviderFile
+	beforeSelectors  map[string]string
+}
+
+// SetFileSystem 替换底层文件系统实现（供单元测试验证多文件写入与目录 fsync 顺序及注入写盘故障，§9 #8）。
+func (s *Service) SetFileSystem(fs FileSystem) {
+	if fs == nil {
+		s.fs = osFileSystem{}
+		return
+	}
+	s.fs = fs
+}
+
+// SetFullModeProxyBridge 注入 full 模式下的 proxy 协同桥接（由 core/server 装配，A5）。
+func (s *Service) SetFullModeProxyBridge(bridge FullModeProxyBridge) {
+	s.bridgeMu.Lock()
+	s.proxyBridge = bridge
+	s.bridgeMu.Unlock()
+}
+
+func (s *Service) getFullModeProxyBridge() FullModeProxyBridge {
+	s.bridgeMu.RLock()
+	defer s.bridgeMu.RUnlock()
+	return s.proxyBridge
+}
+
+// ReadConfigAndProviders 只读读取指定实例的 config.yaml 与 ohmynet-providers/*.yaml 及各自 SHA-256（拒绝符号链接）。
+func (s *Service) ReadConfigAndProviders(_ context.Context, instanceID string) (
+	configBytes []byte,
+	configSHA string,
+	providerFiles map[string][]byte,
+	providerSHAs map[string]string,
+	err error,
+) {
+	_, configPath, err := s.requireManagedInstance(instanceID)
+	if err != nil {
+		return nil, "", nil, nil, err
+	}
+	raw, _, err := ReadRegularConfigWithFS(s.getFS(), configPath)
+	if err != nil {
+		return nil, "", nil, nil, err
+	}
+	provFiles, provSHAs, err := ReadAllManagedProviderFiles(s.getFS(), configPath)
+	if err != nil {
+		return nil, "", nil, nil, err
+	}
+	return raw, SHA256Hex(raw), provFiles, provSHAs, nil
+}
+
+// ReadSnapshotBundle 读取并解密属于指定实例的历史快照，自动兼容 M3a 纯文本与 M4a Bundle（A4 #2）。
+func (s *Service) ReadSnapshotBundle(ctx context.Context, instanceID, snapshotID string) (*SnapshotBundle, *SnapshotSummary, error) {
+	inst, err := s.findInstanceRecord(instanceID)
+	if err != nil {
+		return nil, nil, err
+	}
+	snapTarget := snapshotTargetForInstance(inst.Id)
+	snap, plain, err := s.snapshots.GetDecrypted(ctx, snapshotID)
+	if err != nil {
+		if errors.Is(err, snapshot.ErrNotFound) {
+			return nil, nil, ErrNotFound
+		}
+		return nil, nil, err
+	}
+	if snap.Module != ModuleName || snap.Target != snapTarget {
+		return nil, nil, fmt.Errorf("%w: snapshot %q does not belong to instance %q", ErrInvalidInput, snapshotID, inst.GetString("name"))
+	}
+	bundle, _ := DecodeSnapshotBundle(plain)
+	summary := &SnapshotSummary{
+		ID:          snap.ID,
+		Target:      snap.Target,
+		ContentHash: snap.ContentHash,
+		Encrypted:   snap.Encrypted,
+		Parent:      snap.Parent,
+		CreatedBy:   snap.CreatedBy,
+		Note:        snap.Note,
+		Created:     snap.Created.UTC().Format("2006-01-02T15:04:05Z07:00"),
+	}
+	if snap.AppliedAt != nil {
+		summary.AppliedAt = snap.AppliedAt.UTC().Format("2006-01-02T15:04:05Z07:00")
+	}
+	return bundle, summary, nil
+}
+
+// ListEnabledDirectRules 只读返回指定实例已启用的 rule_direct 托管条目（供 proxy 编译器使用，proxy 不直接查表，A4 #3）。
+func (s *Service) ListEnabledDirectRules(_ context.Context, instanceID string) ([]Entry, error) {
+	entries, err := s.listEntriesByInstance(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Entry, 0, len(entries))
+	for _, e := range entries {
+		if e.Enabled && e.Kind == KindRuleDirect {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+// ExecuteProxyFull 经由 mihomo_config Reconciler 执行 M4a 多文件写入、重载、写后校验与精确回滚（D2、§5）。
+func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec ProxyFullApplySpec) (*reconcile.Result, error) {
+	inst, _, err := s.requireManagedInstance(spec.InstanceID)
+	if err != nil {
+		return nil, err
+	}
+	mode := strings.TrimSpace(spec.Mode)
+	if mode == "" {
+		mode = ChangeKindProxyFull
+	}
+	planID := strings.TrimSpace(spec.PlanID)
+	if planID == "" {
+		planID = core.GenerateDefaultRandomId()
+	}
+
+	target := targetForInstance(inst.GetString("name"))
+	snapTarget := snapshotTargetForInstance(inst.Id)
+	afterConfigSHA := SHA256Hex(spec.NewConfigBytes)
+	afterProvSHAs := make(map[string]string, len(spec.DesiredProviderFiles))
+	for name, content := range spec.DesiredProviderFiles {
+		if err := ValidateProviderFilename(name); err != nil {
+			return nil, err
+		}
+		afterProvSHAs[name] = SHA256Hex(content)
+	}
+
+	op := reconcile.OpUpdate
+	if spec.ExpectedConfigSHA256 == afterConfigSHA && mapsEqualString(spec.ExpectedProviderSHA256, afterProvSHAs) {
+		op = reconcile.OpNoop
+	}
+
+	change := reconcile.Change{
+		Module: ModuleName,
+		Target: target,
+		Op:     op,
+		Before: map[string]any{
+			"kind":            mode,
+			"sha256":          spec.ExpectedConfigSHA256,
+			"provider_hashes": spec.ExpectedProviderSHA256,
+		},
+		After: map[string]any{
+			"kind":            mode,
+			"sha256":          afterConfigSHA,
+			"provider_hashes": afterProvSHAs,
+		},
+		Reversible: true,
+	}
+
+	plan := &reconcile.Plan{
+		ID:      planID,
+		Source:  fmt.Sprintf("proxy:%s:%s", mode, inst.Id),
+		Changes: []reconcile.Change{change},
+	}
+
+	payload := &proxyFullExecPayload{
+		spec:           spec,
+		snapshotTarget: snapTarget,
+		afterConfigSHA: afterConfigSHA,
+		afterProvSHAs:  afterProvSHAs,
+	}
+
+	lock := s.instanceLock(inst.Id)
+	lock.Lock()
+	defer lock.Unlock()
+
+	execCtx := context.WithValue(withActor(ctx, actor), proxyFullExecCtxKey{}, payload)
+	res, execErr := s.reconciler.Execute(execCtx, actor, plan)
+
+	// 记录脱敏审计日志（仅含哈希与计数，绝不含配置正文、订阅 URL 或节点密码）。
+	action := strings.TrimSpace(spec.AuditAction)
+	if action == "" {
+		action = "mihomo.proxy." + mode
+	}
+	auditResult := audit.ResultOK
+	if execErr != nil {
+		auditResult = audit.ResultError
+	}
+	detail := map[string]any{
+		"plan_id":              planID,
+		"instance_id":          inst.Id,
+		"mode":                 mode,
+		"before_sha256":        spec.ExpectedConfigSHA256,
+		"after_sha256":         afterConfigSHA,
+		"provider_file_count":  len(spec.DesiredProviderFiles),
+		"expected_rule_count":  spec.ExpectedRuleCount,
+	}
+	for k, v := range spec.AuditDetail {
+		detail[k] = v
+	}
+	if execErr != nil {
+		detail["error"] = execErr.Error()
+	}
+	s.recordAudit(ctx, audit.Event{
+		Actor:  actor,
+		Action: action,
+		Target: target,
+		Result: auditResult,
+		Detail: detail,
+		IP:     ip,
+	})
+	return res, execErr
+}
+
+// applyProxyFullChange 在 ApplyChange 中执行 M4a 多文件写入与校验流程（§5 #3）：
+//  1. 校验 config.yaml 与全部已有 provider 文件哈希（防外部修改 -> 409）；
+//  2. 加密保存多文件 Bundle 快照（含 config.yaml 与当前全部 ohmynet-providers/*.yaml）；
+//  3. 读取重载前 Selector 选择；
+//  4. 按固定顺序原子写入每个 provider 文件（temp+fsync+rename+dir fsync）；
+//  5. 原子写入 config.yaml（temp+fsync+rename+dir fsync）；
+//  6. 调用 PUT /configs?force=true 重载；
+//  7. 调用 GET /providers/proxies 校验各 ohmynet provider 节点数，调用 GET /rules 校验规则条数；
+//  8. 全部通过后清理不再被引用的旧 provider 文件（已在第 2 步入快照），更新 last_proxy_apply_sha256 并恢复 Selector。
+func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, payload *proxyFullExecPayload) error {
+	spec := payload.spec
+	inst, configPath, err := s.requireManagedInstance(spec.InstanceID)
+	if err != nil {
+		return err
+	}
+	fs := s.getFS()
+
+	// 第 1 步：前置哈希检查（config.yaml 与全部已存在的托管 provider 文件，拒绝符号链接）。
+	origConfig, origStat, err := ReadRegularConfigWithFS(fs, configPath)
+	if err != nil {
+		return err
+	}
+	if SHA256Hex(origConfig) != spec.ExpectedConfigSHA256 {
+		return fmt.Errorf("%w: config.yaml was modified externally since plan preview", ErrConfigModifiedExternally)
+	}
+	origProviders, origProvSHAs, err := ReadAllManagedProviderFiles(fs, configPath)
+	if err != nil {
+		return err
+	}
+	if !mapsEqualString(origProvSHAs, spec.ExpectedProviderSHA256) {
+		return fmt.Errorf("%w: provider files were modified externally since plan preview", ErrConfigModifiedExternally)
+	}
+
+	origMode := origStat.Mode().Perm()
+	origUID, origGID, hasOrigOwner := extractFileOwner(origStat)
+
+	// 预先校验全部目标 provider 路径安全性（拒绝逃逸与符号链接），在写盘之前失败。
+	desiredNames := make([]string, 0, len(spec.DesiredProviderFiles))
+	for name := range spec.DesiredProviderFiles {
+		desiredNames = append(desiredNames, name)
+	}
+	sort.Strings(desiredNames)
+
+	provDir, err := ProviderDirForConfig(fs, configPath)
+	if err != nil {
+		return err
+	}
+	for _, name := range desiredNames {
+		if _, _, err := ValidateProviderTargetPath(fs, configPath, name); err != nil {
+			return err
+		}
+	}
+
+	// 第 2 步：加密保存多文件 Bundle 快照（覆盖 config.yaml + 当前全部托管 provider 文件，包括将被删除的旧文件）。
+	bundleJSON, err := EncodeSnapshotBundle(origConfig, origProviders)
+	if err != nil {
+		return fmt.Errorf("encode backup snapshot bundle: %w", err)
+	}
+	now := s.now().UTC()
+	snapNote := strings.TrimSpace(spec.SnapshotNote)
+	if snapNote == "" {
+		snapNote = fmt.Sprintf("backup before %s (%d providers)", spec.Mode, len(spec.DesiredProviderFiles))
+	}
+	snapRec, _, err := s.snapshots.Save(ctx, snapshot.SaveInput{
+		Module:    ModuleName,
+		Target:    payload.snapshotTarget,
+		Content:   bundleJSON,
+		Encrypted: true,
+		CreatedBy: actorFromCtx(ctx),
+		AppliedAt: &now,
+		Note:      snapNote,
+	})
+	if err != nil {
+		return fmt.Errorf("save encrypted backup snapshot bundle: %w", err)
+	}
+	reconcile.SetStepDetail(ctx, "backup_snapshot_id", snapRec.ID)
+
+	// 第 3 步：解析 controller 凭据并读取重载前 Selector 选择。
+	controllerURL := inst.GetString("controller_url")
+	reloadPath := strings.TrimSpace(inst.GetString("reload_path"))
+	secretID := strings.TrimSpace(inst.GetString("secret"))
+	secretPlain, err := s.resolveInstanceSecret(ctx, secretID)
+	if err != nil {
+		return err
+	}
+	beforeProxies, err := s.client.GetProxies(ctx, controllerURL, secretPlain)
+	if err != nil {
+		return fmt.Errorf("query selector groups before reload: %w", err)
+	}
+	beforeSelectors := extractSelectorChoices(beforeProxies)
+
+	// 提前登记本步写盘状态，确保写入任意第 k 个文件失败时 RevertChange 只恢复前 k-1 个本步写过的文件！
+	stateKey := writeStateKey(c.Target, spec.ExpectedConfigSHA256, payload.afterConfigSHA)
+	wState := &proxyWrittenState{
+		instanceID:       inst.Id,
+		configPath:       configPath,
+		providerDir:      provDir,
+		reloadPath:       reloadPath,
+		controllerURL:    controllerURL,
+		secretID:         secretID,
+		origMode:         origMode,
+		origUID:          origUID,
+		origGID:          origGID,
+		hasOrigOwner:     hasOrigOwner,
+		backupSnapshotID: snapRec.ID,
+		beforeSelectors:  beforeSelectors,
+	}
+	s.setProxyWrittenState(stateKey, wState)
+
+	// 第 4 步：先写 provider 文件（若存在需要写入/更新的文件，先确保目录存在）。
+	if len(desiredNames) > 0 {
+		if _, statErr := fs.Lstat(provDir); errors.Is(statErr, os.ErrNotExist) {
+			if mkErr := fs.MkdirAll(provDir, 0o750); mkErr != nil {
+				return fmt.Errorf("create provider directory: %w", mkErr)
+			}
+			if syncErr := fs.SyncDir(filepath.Dir(provDir)); syncErr != nil {
+				return fmt.Errorf("fsync parent directory of provider dir: %w", syncErr)
+			}
+		}
+	}
+	for _, name := range desiredNames {
+		desiredContent := spec.DesiredProviderFiles[name]
+		origContent, existed := origProviders[name]
+		if existed && bytes.Equal(origContent, desiredContent) {
+			continue // 内容完全一致，不产生无谓写盘
+		}
+		_, fullPath, pathErr := ValidateProviderTargetPath(fs, configPath, name)
+		if pathErr != nil {
+			return pathErr
+		}
+		if wErr := fs.AtomicWritePreserveMode(fullPath, desiredContent, origMode, origUID, origGID, hasOrigOwner); wErr != nil {
+			return fmt.Errorf("atomic write provider file %s: %w", name, wErr)
+		}
+		wState.touchedProviders = append(wState.touchedProviders, touchedProviderFile{
+			filename:      name,
+			fullPath:      fullPath,
+			existedBefore: existed,
+			writtenHash:   SHA256Hex(desiredContent),
+		})
+	}
+
+	// 第 5 步：再原子写入 config.yaml（仅在字节变化时写盘）。
+	if !bytes.Equal(origConfig, spec.NewConfigBytes) {
+		if wErr := fs.AtomicWritePreserveMode(configPath, spec.NewConfigBytes, origMode, origUID, origGID, hasOrigOwner); wErr != nil {
+			return fmt.Errorf("atomic write mihomo config: %w", wErr)
+		}
+		wState.wroteConfig = true
+		wState.writtenConfigSHA = payload.afterConfigSHA
+	}
+
+	// 第 6 步：PUT /configs?force=true 重载 mihomo。
+	if rErr := s.client.ReloadConfig(ctx, controllerURL, secretPlain, reloadPath); rErr != nil {
+		return fmt.Errorf("reload mihomo config: %w", rErr)
+	}
+
+	// 第 7 步：写后校验（§5 #3）：校验 ohmynet provider 节点数与 rules 总条数。
+	if len(spec.ExpectedProviderCounts) > 0 {
+		liveProviders, pErr := s.client.GetProxyProviders(ctx, controllerURL, secretPlain)
+		if pErr != nil {
+			return fmt.Errorf("%w: query GET /providers/proxies after reload: %v", ErrVerifyFailed, pErr)
+		}
+		provNames := make([]string, 0, len(spec.ExpectedProviderCounts))
+		for k := range spec.ExpectedProviderCounts {
+			provNames = append(provNames, k)
+		}
+		sort.Strings(provNames)
+		for _, pName := range provNames {
+			wantCount := spec.ExpectedProviderCounts[pName]
+			live, ok := liveProviders[pName]
+			if !ok {
+				return fmt.Errorf("%w: provider %q missing from GET /providers/proxies after reload", ErrVerifyFailed, pName)
+			}
+			if len(live.Proxies) != wantCount {
+				return fmt.Errorf("%w: provider %q node count mismatch after reload (got %d, want %d)", ErrVerifyFailed, pName, len(live.Proxies), wantCount)
+			}
+		}
+	}
+
+	if spec.ExpectedRuleCount >= 0 {
+		liveRules, rErr := s.client.GetRules(ctx, controllerURL, secretPlain)
+		if rErr != nil {
+			return fmt.Errorf("%w: query GET /rules after reload: %v", ErrVerifyFailed, rErr)
+		}
+		if len(liveRules) != spec.ExpectedRuleCount {
+			return fmt.Errorf("%w: rule count mismatch after reload (got %d, want %d)", ErrVerifyFailed, len(liveRules), spec.ExpectedRuleCount)
+		}
+	}
+
+	// 第 8 步：全部校验通过 -> 清理回滚态、删除不再被引用的旧 provider 文件（已入快照）、更新 last_proxy_apply_sha256、恢复 Selector。
+	s.popProxyWrittenState(stateKey)
+
+	removedAnyObsolete := false
+	for oldName := range origProviders {
+		if _, stillNeeded := spec.DesiredProviderFiles[oldName]; stillNeeded {
+			continue
+		}
+		_, oldPath, pathErr := ValidateProviderTargetPath(fs, configPath, oldName)
+		if pathErr != nil {
+			s.logger.Warn("skip removing unsafe obsolete provider path", "file", oldName, "error", pathErr)
+			continue
+		}
+		if rmErr := fs.Remove(oldPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			s.logger.Warn("failed to remove obsolete provider file", "file", oldName, "error", rmErr)
+			continue
+		}
+		removedAnyObsolete = true
+	}
+	if removedAnyObsolete {
+		_ = fs.SyncDir(provDir)
+	}
+
+	// 记录本次成功应用的 config.yaml SHA-256（供 D6 自动应用校验外部未修改）。
+	if freshInst, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id); findErr == nil {
+		freshInst.Set("last_proxy_apply_sha256", payload.afterConfigSHA)
+		if saveErr := s.app.Save(freshInst); saveErr != nil {
+			s.logger.Warn("failed to update last_proxy_apply_sha256", "instance_id", inst.Id, "error", saveErr)
+		}
+	}
+
+	// 恢复 Selector 选择（组改名/删除或旧选项不存在时跳过并告警，不报错，§5 #6）。
+	s.restoreSelectors(ctx, controllerURL, secretPlain, beforeSelectors)
+	return nil
+}
+
+// revertProxyFullChange 仅撤销本步实际写过的文件（§5 #3）：
+//   - 若本步未写任何文件（例如前置哈希检查或首个文件写入前失败），直接返回 nil；
+//   - 对本步新建的 provider 文件：直接删除并 fsync 目录；
+//   - 对本步覆盖的 provider 文件和 config.yaml：从加密 Bundle 快照还原旧内容；
+//   - 若确实恢复了磁盘文件，重载 mihomo 一次并恢复 Selector 选择。
+func (s *Service) revertProxyFullChange(ctx context.Context, st *proxyWrittenState) error {
+	if st == nil || (!st.wroteConfig && len(st.touchedProviders) == 0) {
+		return nil
+	}
+	fs := s.getFS()
+	if s.beforeRevertHook != nil {
+		s.beforeRevertHook(st.configPath)
+	}
+
+	// 若写过 config.yaml，先核对未被外部二次篡改，避免覆盖用户手工救急修改。
+	if st.wroteConfig {
+		curBytes, _, err := ReadRegularConfigWithFS(fs, st.configPath)
+		if err != nil {
+			return reconcile.WrapCodedError(
+				fmt.Errorf("%w: failed to read config file during rollback; restore manually from snapshot %s (%v)",
+					ErrManualRollbackRequired, st.backupSnapshotID, err),
+				ErrCodeManualRollbackReadFailed,
+				map[string]any{"snapshot_id": st.backupSnapshotID, "error": err.Error()},
+			)
+		}
+		if SHA256Hex(curBytes) != st.writtenConfigSHA {
+			return reconcile.WrapCodedError(
+				fmt.Errorf("%w: config file was modified externally after write; refusing automatic overwrite — restore manually from snapshot %s",
+					ErrManualRollbackRequired, st.backupSnapshotID),
+				ErrCodeManualRollbackExternalEdit,
+				map[string]any{"snapshot_id": st.backupSnapshotID},
+			)
+		}
+	}
+
+	_, plainSnapshot, err := s.snapshots.GetDecrypted(ctx, st.backupSnapshotID)
+	if err != nil {
+		return fmt.Errorf("decrypt backup snapshot %s: %w", st.backupSnapshotID, err)
+	}
+	bundle, _ := DecodeSnapshotBundle(plainSnapshot)
+
+	// 逆序恢复本步触碰过的 provider 文件：新建的删除，覆盖的恢复原内容。
+	needProvDirSync := false
+	for i := len(st.touchedProviders) - 1; i >= 0; i-- {
+		tp := st.touchedProviders[i]
+		if !tp.existedBefore {
+			if rmErr := fs.Remove(tp.fullPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return fmt.Errorf("remove newly created provider file %s during rollback: %w", tp.filename, rmErr)
+			}
+			needProvDirSync = true
+			continue
+		}
+		origContent, ok := bundle.ProviderFiles[tp.filename]
+		if !ok {
+			return fmt.Errorf("backup snapshot %s missing original provider file %s", st.backupSnapshotID, tp.filename)
+		}
+		if wErr := fs.AtomicWritePreserveMode(tp.fullPath, []byte(origContent), st.origMode, st.origUID, st.origGID, st.hasOrigOwner); wErr != nil {
+			return fmt.Errorf("restore provider file %s from snapshot %s: %w", tp.filename, st.backupSnapshotID, wErr)
+		}
+	}
+	if needProvDirSync {
+		_ = fs.SyncDir(st.providerDir)
+	}
+
+	// 恢复 config.yaml（仅当本步确实改写过 config.yaml）。
+	if st.wroteConfig {
+		if wErr := fs.AtomicWritePreserveMode(st.configPath, []byte(bundle.ConfigYAML), st.origMode, st.origUID, st.origGID, st.hasOrigOwner); wErr != nil {
+			return fmt.Errorf("restore config.yaml from snapshot %s: %w", st.backupSnapshotID, wErr)
+		}
+	}
+
+	// 恢复文件后重载一次 mihomo，使运行态回到原配置。
+	secretPlain, err := s.resolveInstanceSecret(ctx, st.secretID)
+	if err != nil {
+		return fmt.Errorf("resolve secret for proxy rollback reload: %w", err)
+	}
+	if err := s.client.ReloadConfig(ctx, st.controllerURL, secretPlain, st.reloadPath); err != nil {
+		return fmt.Errorf("reload mihomo after proxy rollback (snapshot %s): %w", st.backupSnapshotID, err)
+	}
+	s.restoreSelectors(ctx, st.controllerURL, secretPlain, st.beforeSelectors)
+	return nil
+}
+
+func (s *Service) getFS() FileSystem {
+	if s.fs == nil {
+		return osFileSystem{}
+	}
+	return s.fs
+}
+
+func (s *Service) setProxyWrittenState(key string, st *proxyWrittenState) {
+	s.writesMu.Lock()
+	if s.activeProxyWrites == nil {
+		s.activeProxyWrites = make(map[string]*proxyWrittenState)
+	}
+	s.activeProxyWrites[key] = st
+	s.writesMu.Unlock()
+}
+
+func (s *Service) popProxyWrittenState(key string) *proxyWrittenState {
+	s.writesMu.Lock()
+	defer s.writesMu.Unlock()
+	if s.activeProxyWrites == nil {
+		return nil
+	}
+	st := s.activeProxyWrites[key]
+	delete(s.activeProxyWrites, key)
+	return st
+}
+
+func mapsEqualString(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || vb != va {
+			return false
+		}
+	}
+	return true
+}

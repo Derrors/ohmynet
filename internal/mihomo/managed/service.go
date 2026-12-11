@@ -118,8 +118,14 @@ type Service struct {
 	plansMu sync.Mutex
 	plans   map[string]*pendingPlan
 
-	writesMu     sync.Mutex
-	activeWrites map[string]*writtenState
+	writesMu          sync.Mutex
+	activeWrites      map[string]*writtenState
+	activeProxyWrites map[string]*proxyWrittenState
+
+	fs FileSystem
+
+	bridgeMu    sync.RWMutex
+	proxyBridge FullModeProxyBridge
 
 	// 测试钩子：允许在写入后/回滚前确定性注入外部文件改动等故障场景。
 	beforeRevertHook func(configPath string)
@@ -150,18 +156,20 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 
 	svc := &Service{
-		app:           cfg.App,
-		secrets:       cfg.Secrets,
-		snapshots:     cfg.Snapshots,
-		audit:         cfg.Audit,
-		reconciler:    cfg.Reconciler,
-		client:        newConfigClient(cfg.NetMgr),
-		logger:        logger,
-		planTTL:       planTTL,
-		now:           nowFn,
-		instanceLocks: make(map[string]*sync.Mutex),
-		plans:         make(map[string]*pendingPlan),
-		activeWrites:  make(map[string]*writtenState),
+		app:               cfg.App,
+		secrets:           cfg.Secrets,
+		snapshots:         cfg.Snapshots,
+		audit:             cfg.Audit,
+		reconciler:        cfg.Reconciler,
+		client:            newConfigClient(cfg.NetMgr),
+		logger:            logger,
+		planTTL:           planTTL,
+		now:               nowFn,
+		fs:                osFileSystem{},
+		instanceLocks:     make(map[string]*sync.Mutex),
+		plans:             make(map[string]*pendingPlan),
+		activeWrites:      make(map[string]*writtenState),
+		activeProxyWrites: make(map[string]*proxyWrittenState),
 	}
 	if err := cfg.Reconciler.Register(svc); err != nil {
 		return nil, fmt.Errorf("register %s module in reconciler: %w", ModuleName, err)
@@ -573,7 +581,8 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		return nil, fmt.Errorf("%w: snapshot %q does not belong to instance %q", ErrInvalidInput, snapshotID, inst.GetString("name"))
 	}
 
-	snapBytes := []byte(plainContent)
+	bundle, _ := DecodeSnapshotBundle(plainContent)
+	snapBytes := []byte(bundle.ConfigYAML)
 	targetInspected, err := InspectConfig(snapBytes)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot content is not valid YAML: %w", err)
@@ -698,7 +707,10 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 		return nil, err
 	}
 
-	editRes, err := EditConfig(origBytes, entries)
+	editOpts := EditOptions{
+		SkipRules: strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full"),
+	}
+	editRes, err := EditConfigWithOptions(origBytes, entries, editOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -810,6 +822,9 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 
 // ApplyChange 实现 reconcile.Module：执行单步配置文件修改、加密快照、原子写回、重载、写后校验与策略组恢复。
 func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
+	if proxyPayload, ok := ctx.Value(proxyFullExecCtxKey{}).(*proxyFullExecPayload); ok && proxyPayload != nil {
+		return s.applyProxyFullChange(ctx, c, proxyPayload)
+	}
 	pending, _ := ctx.Value(planExecCtxKey{}).(*pendingPlan)
 	if pending == nil {
 		return fmt.Errorf("%w: missing pending plan payload for %s", ErrPlanExpired, c.Target)
@@ -921,6 +936,12 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 	beforeHash := mapString(c.Before, "sha256")
 	afterHash := mapString(c.After, "sha256")
 	stateKey := writeStateKey(c.Target, beforeHash, afterHash)
+
+	kind := mapString(c.After, "kind")
+	if kind == ChangeKindProxyFull || kind == ChangeKindProxyRollback {
+		pst := s.popProxyWrittenState(stateKey)
+		return s.revertProxyFullChange(ctx, pst)
+	}
 
 	st := s.popWrittenState(stateKey)
 	if st == nil || !st.wroteFile {

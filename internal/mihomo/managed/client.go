@@ -55,6 +55,14 @@ type RuleInfo struct {
 	Proxy   string `json:"proxy"`
 }
 
+// ProxyProviderInfo 表示 GET /providers/proxies 返回的单个 provider 摘要（仅用于写后节点数校验，M4a §5 #3）。
+type ProxyProviderInfo struct {
+	Name        string      `json:"name"`
+	Type        string      `json:"type"`
+	VehicleType string      `json:"vehicleType"`
+	Proxies     []ProxyInfo `json:"proxies"`
+}
+
 // checkAllowedEndpoint 严格校验请求方法与路径是否在白名单内。
 func checkAllowedEndpoint(method, rawPath string) error {
 	m := strings.ToUpper(strings.TrimSpace(method))
@@ -69,7 +77,7 @@ func checkAllowedEndpoint(method, rawPath string) error {
 		if rawQuery != "" {
 			return fmt.Errorf("%w: %s %s query string is not allowed", ErrWriteMethodForbidden, m, rawPath)
 		}
-		if pathOnly == "/proxies" || pathOnly == "/rules" {
+		if pathOnly == "/proxies" || pathOnly == "/rules" || pathOnly == "/providers/proxies" {
 			return nil
 		}
 	case http.MethodPut:
@@ -185,6 +193,20 @@ func (c *ConfigClient) GetRules(ctx context.Context, controllerURL, secret strin
 		return nil, err
 	}
 	return resp.Rules, nil
+}
+
+// GetProxyProviders 调用 GET /providers/proxies 获取当前加载的 proxy-providers 及其节点数（供 M4a §5 #3 写后校验使用）。
+func (c *ConfigClient) GetProxyProviders(ctx context.Context, controllerURL, secret string) (map[string]ProxyProviderInfo, error) {
+	var resp struct {
+		Providers map[string]ProxyProviderInfo `json:"providers"`
+	}
+	if err := c.DoJSON(ctx, http.MethodGet, controllerURL, "/providers/proxies", secret, nil, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Providers == nil {
+		return map[string]ProxyProviderInfo{}, nil
+	}
+	return resp.Providers, nil
 }
 
 // ReloadConfig 调用 PUT /configs?force=true 通知 mihomo 重载配置文件。

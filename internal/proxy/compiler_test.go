@@ -156,8 +156,8 @@ func TestCompileDeterminismManagedRulesProvidersAndWarnings(t *testing.T) {
 	}
 	wantTop := []string{
 		"rules:",
-		"  - DOMAIN,manual.example.com,DIRECT # ohmynet:managed",
 		"  - DOMAIN,app.example.com,DIRECT # ohmynet:managed owner=exposure:exp1",
+		"  - DOMAIN,manual.example.com,DIRECT # ohmynet:managed",
 		"  - DOMAIN,nas.example.com,DIRECT # ohmynet:managed owner=exposure:exp2",
 	}
 	for i, w := range wantTop {

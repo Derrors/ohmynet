@@ -109,10 +109,20 @@ func InspectConfig(raw []byte) (*InspectResult, error) {
 	}, nil
 }
 
+// EditOptions 控制托管块编辑器的可选行为（M4a A5：proxy_mode=full 时跳过 rules，由 proxy 编译器负责）。
+type EditOptions struct {
+	SkipRules bool
+}
+
 // EditConfig 使用 yaml.v3 AST 定位目标列表并在原始字节行上精确增删带标记的托管行（M3a §2.2 / B1）。
 // 非托管行字节（含注释、缩进、引号、流式写法、锚点、CRLF 与 UTF-8 BOM）全部原样保留，
 // 写回前强制执行双重不变量校验（去掉托管行后字节完全一致 + 三大目标列表非托管项值与顺序完全一致）。
 func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
+	return EditConfigWithOptions(raw, desiredEntries, EditOptions{})
+}
+
+// EditConfigWithOptions 按可选配置执行托管块行级编辑。
+func EditConfigWithOptions(raw []byte, desiredEntries []Entry, opts EditOptions) (*EditResult, error) {
 	hasBOM := bytes.HasPrefix(raw, utf8BOM)
 	doc, lines, defaultEOL, err := parseSingleYAMLDoc(raw)
 	if err != nil {
@@ -142,7 +152,10 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 	}
 	for k := range desiredByKind {
 		sort.Slice(desiredByKind[k], func(i, j int) bool {
-			return desiredByKind[k][i].Value < desiredByKind[k][j].Value
+			if desiredByKind[k][i].Value != desiredByKind[k][j].Value {
+				return desiredByKind[k][i].Value < desiredByKind[k][j].Value
+			}
+			return strings.TrimSpace(desiredByKind[k][i].OwnedBy) < strings.TrimSpace(desiredByKind[k][j].OwnedBy)
 		})
 	}
 
@@ -163,19 +176,21 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 	eofBlockScalar := endsWithUnterminatedBlockScalar(root, lines)
 
 	// -------------------------------------------------------------------------
-	// 1. rule_direct -> rules:（插到最前面，按 value 排序）
+	// 1. rule_direct -> rules:（插到最前面，按 owner, value 排序；proxy_mode=full 时跳过，交由 proxy 编译器）
 	// -------------------------------------------------------------------------
 	rulesDesired := desiredByKind[KindRuleDirect]
-	for _, e := range rulesDesired {
-		effectiveDirectVals = append(effectiveDirectVals, e.Value)
+	if !opts.SkipRules {
+		for _, e := range rulesDesired {
+			effectiveDirectVals = append(effectiveDirectVals, e.Value)
+		}
 	}
 	rulesKey, rulesVal := findMapKey(root, "rules")
-	if rulesKey != nil && (len(rulesDesired) > 0 || hasManagedInSeqNode(rulesVal, KindRuleDirect, lines, root)) {
+	if !opts.SkipRules && rulesKey != nil && (len(rulesDesired) > 0 || hasManagedInSeqNode(rulesVal, KindRuleDirect, lines, root)) {
 		if err := validateTargetNode("rules", rulesKey, rulesVal, lines, root); err != nil {
 			return nil, err
 		}
 	}
-	if rulesKey != nil && (len(rulesDesired) > 0 || hasManagedInSeqNode(rulesVal, KindRuleDirect, lines, root)) {
+	if !opts.SkipRules && rulesKey != nil && (len(rulesDesired) > 0 || hasManagedInSeqNode(rulesVal, KindRuleDirect, lines, root)) {
 		managedInFile, unmanagedEquiv := inspectSectionSequence(KindRuleDirect, rulesVal, lines, root)
 		beforeManaged = append(beforeManaged, managedInFile...)
 
@@ -204,7 +219,7 @@ func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
 				deleteSet[rulesKey.Line-1] = true
 			}
 		}
-	} else if len(rulesDesired) > 0 {
+	} else if !opts.SkipRules && len(rulesDesired) > 0 {
 		// rules: 不存在 -> 在文件末尾新建
 		newLines := make([]rawLine, 0, len(rulesDesired)+1)
 		newLines = append(newLines, rawLine{

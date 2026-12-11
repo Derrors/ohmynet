@@ -622,11 +622,12 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 			OwnedBy: strings.TrimSpace(m.OwnedBy),
 		})
 	}
+	// 按 (Value, OwnedBy) 排序，与 M3a editor.go 逐字节一致，确保 full <-> off 切换零 diff（A5 #1）。
 	sort.Slice(managedDirect, func(i, j int) bool {
-		if managedDirect[i].OwnedBy != managedDirect[j].OwnedBy {
-			return managedDirect[i].OwnedBy < managedDirect[j].OwnedBy
+		if managedDirect[i].Value != managedDirect[j].Value {
+			return managedDirect[i].Value < managedDirect[j].Value
 		}
-		return managedDirect[i].Value < managedDirect[j].Value
+		return managedDirect[i].OwnedBy < managedDirect[j].OwnedBy
 	})
 
 	managedLines := make([]string, 0, len(managedDirect))
