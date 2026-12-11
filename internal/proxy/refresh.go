@@ -419,6 +419,11 @@ func (s *Service) evaluateAndMaybeAutoApplySubscriptionLocked(
 		out.Reason = fmt.Sprintf("auto apply execution failed: %v", applyErr)
 		return out
 	}
+	if s.secrets != nil {
+		if _, saveErr := s.saveDeployedArtifactLocked(ctx, audit.SystemActor(ModuleName), "127.0.0.1", inst.Id, pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil && s.logger != nil {
+			s.logger.Warn("failed to persist deployed artifact after subscription auto-apply", "instance_id", inst.Id, "error", saveErr)
+		}
+	}
 	out.Applied = true
 	out.Reason = "auto-applied subscription update"
 	return out

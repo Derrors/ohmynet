@@ -90,6 +90,8 @@ var (
 	ErrUpstream = errors.New("mihomo controller upstream error")
 	// ErrConsoleUnavailable 表示运行时控制台桥接未就绪。
 	ErrConsoleUnavailable = errors.New("mihomo runtime console is unavailable")
+	// ErrDeployedArtifactMissing 表示实例尚未有已部署记录（需先 Apply 一次，M4b A3）。
+	ErrDeployedArtifactMissing = errors.New("no deployed proxy artifact available; please apply proxy configuration first")
 )
 
 // RateLimitError 携带退避秒数的限速错误（429 Too Many Requests）。

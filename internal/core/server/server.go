@@ -360,7 +360,15 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 					"net_trace_enabled", netx.TraceEnabledFromEnv(),
 					"version", version.Version,
 				)
-				return se.Next()
+				if err := se.Next(); err != nil {
+					return err
+				}
+				// M4b §3.4 / A4：在 PocketBase Server.Handler 外层拦截 /sub/*，
+				// 使订阅 token 绝不进入 PocketBase 路由、_logs 表或默认 panic 日志。
+				if se.Server != nil && se.Server.Handler != nil && svcs.Proxy != nil {
+					se.Server.Handler = WrapSubHTTPHandler(se.Server.Handler, svcs.Proxy, rt.Logger)
+				}
+				return nil
 			})
 
 			// 管理面禁止自动绑定 0.0.0.0:80/443 或启用 autocert；
@@ -693,6 +701,13 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 			}
 			return rec.TokenKey(), true
 		},
+		DeviceLookup: func(_ context.Context, deviceID string) (string, bool, error) {
+			rec, err := app.FindRecordById(migrations.CollectionDevices, deviceID)
+			if err != nil || rec == nil {
+				return "", false, nil
+			}
+			return rec.GetString("name"), true, nil
+		},
 		Logger: logger,
 	})
 	if err != nil {
@@ -871,6 +886,7 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 		}))
 	}
 
+	se.Router.Bind(subLogsScrubMiddleware())
 	se.Router.Bind(healthEnrichMiddleware(svcs.Secret.KeyMismatch))
 
 	svcs.Auth.RegisterRoutes(se)

@@ -169,6 +169,13 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 			ReconcileResult:   res,
 		}, err
 	}
+	// M4b A3：Apply（含 noop Apply 与 proxy_rollback）成功后，将实际部署内容加密保存为已部署记录，
+	// 作为按设备订阅生成的唯一输入源。
+	if s.secrets != nil {
+		if _, saveErr := s.saveDeployedArtifact(ctx, actor, ip, inst.Id, pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil && s.logger != nil {
+			s.logger.Warn("failed to persist encrypted deployed proxy artifact", "instance_id", inst.Id, "mode", pending.mode, "error", saveErr)
+		}
+	}
 	return &ApplyResponse{
 		PlanID:            pending.id,
 		InstanceID:        inst.Id,
@@ -381,6 +388,11 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 	if _, aErr := s.mihomoConfig.ExecuteProxyFull(ctx, actor, "127.0.0.1", spec); aErr != nil {
 		s.storePendingPlan(pending)
 		return pending.id, true, false, false, "", "", aErr.Error()
+	}
+	if s.secrets != nil {
+		if _, saveErr := s.saveDeployedArtifactLocked(ctx, actor, "127.0.0.1", inst.Id, pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil && s.logger != nil {
+			s.logger.Warn("failed to persist deployed artifact after owned auto-apply", "instance_id", inst.Id, "error", saveErr)
+		}
 	}
 	return pending.id, false, true, false, "", "", ""
 }

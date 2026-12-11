@@ -87,10 +87,12 @@ type MihomoConfigBridge interface {
 	ListUnknownProviderFiles(ctx context.Context, instanceID string, desiredFiles map[string]bool) ([]string, error)
 }
 
-// ProxyApplyState 映射 mihomo_instances.last_proxy_apply_state 字段（B4 节点数基线 / M9 托管文件清单）。
+// ProxyApplyState 映射 mihomo_instances.last_proxy_apply_state 字段（B4 节点数基线 / M9 托管文件清单 / M4b A3 已部署记录引用）。
 type ProxyApplyState struct {
 	ManagedProviderFiles []string       `json:"managed_provider_files,omitempty"`
 	ProviderNodeCounts   map[string]int `json:"provider_node_counts,omitempty"`
+	DeployedRef          string         `json:"deployed_ref,omitempty"`
+	DeployedAt           string         `json:"deployed_at,omitempty"`
 }
 
 // ServiceConfig 配置 proxy 模块服务。
@@ -103,6 +105,7 @@ type ServiceConfig struct {
 	MihomoConfig        MihomoConfigBridge
 	RuntimeConsole      RuntimeConsoleBridge
 	UserLookup          func(userID string) (tokenKey string, ok bool)
+	DeviceLookup        func(ctx context.Context, deviceID string) (name string, exists bool, err error)
 	Notifier            Notifier
 	Fetcher             *SubscriptionFetcher
 	PlaceholderKeywords []string
@@ -121,6 +124,7 @@ type Service struct {
 	mihomoConfig        MihomoConfigBridge
 	runtimeConsole      RuntimeConsoleBridge
 	userLookup          func(userID string) (tokenKey string, ok bool)
+	deviceLookup        func(ctx context.Context, deviceID string) (name string, exists bool, err error)
 	notifier            Notifier
 	fetcher             *SubscriptionFetcher
 	placeholderKeywords []string
@@ -128,7 +132,9 @@ type Service struct {
 	planTTL             time.Duration
 	now                 func() time.Time
 
-	console *consoleState
+	console  *consoleState
+	subLimit *subFailRateLimiter
+	subPanic func() // 仅供 A4 内部单测注入 /sub/ handler panic 验证脱敏恢复
 
 	instLocksMu sync.Mutex
 	instLocks   map[string]*sync.Mutex
@@ -225,6 +231,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		mihomoConfig:        cfg.MihomoConfig,
 		runtimeConsole:      cfg.RuntimeConsole,
 		userLookup:          cfg.UserLookup,
+		deviceLookup:        cfg.DeviceLookup,
 		notifier:            notifier,
 		fetcher:             fetcher,
 		placeholderKeywords: append([]string(nil), cfg.PlaceholderKeywords...),
@@ -232,6 +239,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		planTTL:             planTTL,
 		now:                 nowFn,
 		console:             newConsoleState(),
+		subLimit:            newSubFailRateLimiter(subRateLimiterMaxKeys),
 		instLocks:           make(map[string]*sync.Mutex),
 		plans:               make(map[string]*pendingProxyPlan),
 	}, nil
@@ -502,6 +510,17 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 			All(&recs); err == nil {
 			for _, r := range recs {
 				refs = append(refs, fmt.Sprintf("proxy_rule_provider:%s", r.GetString("name")))
+			}
+		}
+	}
+	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err == nil {
+		var insts []*core.Record
+		if err := s.app.RecordQuery(col).All(&insts); err == nil {
+			for _, inst := range insts {
+				st := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+				if strings.TrimSpace(st.DeployedRef) == sid {
+					refs = append(refs, fmt.Sprintf("proxy_deployed_artifact:%s", inst.GetString("name")))
+				}
 			}
 		}
 	}

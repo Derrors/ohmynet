@@ -75,8 +75,9 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.GET(instBase+"/config-snapshots", s.handleListConfigSnapshots).Bind(userAuth)
 	se.Router.POST(instBase+"/config-snapshots/{snapId}/preview-rollback", s.handlePreviewRollback).Bind(adminOnly)
 
-	// M4b：运行时控制台路由（D1/D2/D3）
+	// M4b：运行时控制台与按设备订阅路由（D1/D2/D3/D4/D5/D7）
 	s.registerConsoleRoutes(se, userAuth, adminOnly)
+	s.registerDeviceSubRoutes(se, userAuth, adminOnly)
 }
 
 func (s *Service) handleValidateRule(e *core.RequestEvent) error {
@@ -563,7 +564,8 @@ func (s *Service) statusForError(err error) int {
 		errors.Is(err, ErrManageConfigRequired),
 		errors.Is(err, ErrImportRequired),
 		errors.Is(err, ErrExternalModification),
-		errors.Is(err, ErrPlanExpired):
+		errors.Is(err, ErrPlanExpired),
+		errors.Is(err, ErrDeployedArtifactMissing):
 		return http.StatusConflict
 	case errors.Is(err, ErrRateLimited):
 		return http.StatusTooManyRequests
