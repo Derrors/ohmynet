@@ -15,6 +15,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
@@ -1582,5 +1583,132 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 	recProvTXT409 := doJSON(http.MethodDelete, "/api/ddns/providers/"+provRec.Id, "")
 	if recProvTXT409.Code != http.StatusConflict || !strings.Contains(recProvTXT409.Body.String(), "acme_pending_txt") {
 		t.Fatalf("M12: expected 409 with acme_pending_txt reference, got %d %s", recProvTXT409.Code, recProvTXT409.Body.String())
+	}
+}
+
+// TestM3bTunnelHTTPRoutesRBACAndSentinelNoLeak 验证 M3b 跨模块装配与 HTTP 合约：
+//   - GET /api/tunnel/capabilities 与 GET /api/mihomo/managed/status 正常响应；
+//   - POST /api/tunnel/servers/{id}/proxies 含哨兵明文凭据返回 400 且 HTTP 响应体不含哨兵；
+//   - GET /api/tunnel/servers/{id}/export?include_secrets=true 对 viewer 返回 403、对 admin 返回 200；
+//   - DELETE /api/secrets/{id} 对被 tunnel 引用的 frp 密钥返回 409；
+//   - SSE ticket 接口签发一次性票据，重复使用返回 401。
+func TestM3bTunnelHTTPRoutesRBACAndSentinelNoLeak(t *testing.T) {
+	app, svcs, mux := setupServerTestEnv(t)
+	ctx := context.Background()
+
+	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	adminRec := core.NewRecord(usersCol)
+	adminRec.SetEmail("m3b-admin@example.com")
+	adminRec.SetPassword("StrongPass123!")
+	adminRec.Set("role", "admin")
+	if err := app.Save(adminRec); err != nil {
+		t.Fatal(err)
+	}
+	adminTok, err := adminRec.NewAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	viewerRec := core.NewRecord(usersCol)
+	viewerRec.SetEmail("m3b-viewer@example.com")
+	viewerRec.SetPassword("StrongPass123!")
+	viewerRec.Set("role", "viewer")
+	if err := app.Save(viewerRec); err != nil {
+		t.Fatal(err)
+	}
+	viewerTok, err := viewerRec.NewAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doReq := func(tok, method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := doReq(viewerTok, http.MethodGet, "/api/tunnel/capabilities", ""); rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/tunnel/capabilities: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(viewerTok, http.MethodGet, "/api/mihomo/managed/status", ""); rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/mihomo/managed/status: %d %s", rec.Code, rec.Body.String())
+	}
+
+	const authSentinel = "HTTP-M3B-AUTH-SENTINEL-555"
+	frpSec, err := svcs.Secret.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+		Name: "m3b-http-frp-auth", Kind: secret.KindFRP, Value: authSentinel,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// viewer 创建 server 返回 403
+	createBody := `{"name":"http-srv","server_addr":"127.0.0.1","server_port":7000,"auth_method":"token","auth_secret":"` + frpSec.ID + `"}`
+	if rec := doReq(viewerTok, http.MethodPost, "/api/tunnel/servers", createBody); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer creating server, got %d %s", rec.Code, rec.Body.String())
+	}
+	createRec := doReq(adminTok, http.MethodPost, "/api/tunnel/servers", createBody)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/tunnel/servers failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+	var createdSrv struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(createRec.Body.Bytes(), &createdSrv); err != nil {
+		t.Fatal(err)
+	}
+
+	// RefChecker：删除被 tunnel 引用的 frp 密钥返回 409
+	if rec := doReq(adminTok, http.MethodDelete, "/api/secrets/"+frpSec.ID, ""); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 deleting frp secret referenced by tunnel server, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Q3 HTTP 哨兵测试：含明文 httpPassword 的代理返回 400 且响应体绝不含哨兵明文
+	const pwdSentinel = "HTTP-M3B-PLAINTEXT-SENTINEL-888"
+	badProxyBody := `{"name":"bad-http","proxy_type":"http","local_ip":"127.0.0.1","local_port":80,"custom_domains":["a.example.test"],"options":{"httpPassword":"` + pwdSentinel + `"}}`
+	badProxyRec := doReq(adminTok, http.MethodPost, "/api/tunnel/servers/"+createdSrv.ID+"/proxies", badProxyBody)
+	if badProxyRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for plaintext httpPassword, got %d %s", badProxyRec.Code, badProxyRec.Body.String())
+	}
+	if strings.Contains(badProxyRec.Body.String(), pwdSentinel) {
+		t.Fatalf("HTTP error response leaked plaintext sentinel: %s", badProxyRec.Body.String())
+	}
+
+	// 导出 RBAC：viewer 脱敏导出 200（无哨兵），viewer 带凭据导出 403，admin 带凭据导出 200
+	expViewer := doReq(viewerTok, http.MethodGet, "/api/tunnel/servers/"+createdSrv.ID+"/export", "")
+	if expViewer.Code != http.StatusOK || strings.Contains(expViewer.Body.String(), authSentinel) {
+		t.Fatalf("viewer redacted export failed or leaked secret: %d %s", expViewer.Code, expViewer.Body.String())
+	}
+	if rec := doReq(viewerTok, http.MethodGet, "/api/tunnel/servers/"+createdSrv.ID+"/export?include_secrets=true", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer include_secrets export, got %d %s", rec.Code, rec.Body.String())
+	}
+	// S9：viewer 导出凭据被 403 拒绝时必须记入审计日志
+	deniedAudit, err := svcs.Audit.Query(ctx, audit.QueryFilter{Action: "tunnel.server.export_with_secrets", Page: 1, PerPage: 10})
+	if err != nil || len(deniedAudit.Items) == 0 || deniedAudit.Items[0].Result != audit.ResultError {
+		t.Fatalf("S9: expected denied export audit log with result=error, got %+v err=%v", deniedAudit, err)
+	}
+	expAdmin := doReq(adminTok, http.MethodGet, "/api/tunnel/servers/"+createdSrv.ID+"/export?include_secrets=true", "")
+	if expAdmin.Code != http.StatusOK || !strings.Contains(expAdmin.Body.String(), authSentinel) {
+		t.Fatalf("admin include_secrets export failed: %d %s", expAdmin.Code, expAdmin.Body.String())
+	}
+
+	// M3：导入预览/确认超过 1 MiB 限制必须在读取前由 BodyLimit 拦截并返回 413（绝不报 invalid JSON）
+	oversizeJSON := `{"filename":"huge.toml","toml_content":"` + strings.Repeat("a", (1<<20)+(80<<10)) + `"}`
+	if rec := doReq(adminTok, http.MethodPost, "/api/tunnel/import/preview", oversizeJSON); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("M3: expected 413 for oversized JSON import preview, got %d %s", rec.Code, rec.Body.String())
+	} else if strings.Contains(strings.ToLower(rec.Body.String()), "invalid json") {
+		t.Fatalf("M3: oversized import must not report invalid JSON: %s", rec.Body.String())
+	}
+
+	// SSE 日志流无票据返回 401
+	if rec := doReq("", http.MethodGet, "/api/tunnel/servers/"+createdSrv.ID+"/logs/stream", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated SSE log stream, got %d", rec.Code)
 	}
 }

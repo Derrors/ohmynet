@@ -36,6 +36,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/traffic"
 	"github.com/Derrors/ohmynet/internal/traffic/importer"
 	"github.com/Derrors/ohmynet/internal/traffic/storage"
+	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -75,6 +76,7 @@ type Services struct {
 	MihomoManaged *managed.Service
 	ACME          *acme.Service
 	Ingress       *ingress.Service
+	Tunnel        *tunnel.Service
 	Traffic       *traffic.Service
 }
 
@@ -82,6 +84,9 @@ type Services struct {
 func (s *Services) Stop() {
 	if s == nil {
 		return
+	}
+	if s.Tunnel != nil {
+		s.Tunnel.Stop()
 	}
 	if s.Ingress != nil {
 		s.Ingress.Stop()
@@ -312,6 +317,9 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				if startErr := svcs.Ingress.Start(schedCtx); startErr != nil {
 					rt.Logger.Warn("ingress startup encountered error", "error", startErr)
 				}
+				if svcs.Tunnel != nil {
+					svcs.Tunnel.Start(schedCtx)
+				}
 				rt.Logger.Info("ohmynet server listening",
 					"http", httpAddr,
 					"data_dir", rt.DataRootDir,
@@ -534,6 +542,20 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return nil, fmt.Errorf("init acme service: %w", err)
 	}
 
+	tunnelSvc, err := tunnel.NewService(tunnel.ServiceConfig{
+		App:           app,
+		DataRootDir:   dataRootDir,
+		NetMgr:        netMgr,
+		Secrets:       secretSvc,
+		MihomoManaged: mihomoManagedSvc,
+		Audit:         auditSvc,
+		Logger:        logger,
+	})
+	if err != nil {
+		mihomoSvc.Stop()
+		return nil, fmt.Errorf("init tunnel service: %w", err)
+	}
+
 	trafficSvc, err := traffic.NewService(traffic.ServiceConfig{
 		App:         app,
 		DataRootDir: dataRootDir,
@@ -544,13 +566,16 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		Logger:      logger,
 	})
 	if err != nil {
+		tunnelSvc.Stop()
 		mihomoSvc.Stop()
 		return nil, fmt.Errorf("init traffic service: %w", err)
 	}
 
 	// M3a M3 / 建议 3：删除 mihomo 实例成功后再经由 InstanceHooks 级联清理该实例的托管条目与加密快照（不破坏单向依赖，且删实例失败不丢快照）。
+	// M3b Q4：当 mihomo 实例 manage_config 切换为 true 时，自动补齐所有已启用 frp 服务器的 TUN 排除条目（仅生成 Plan）。
 	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
-		OnAfterDelete: mihomoManagedSvc.OnAfterDeleteInstance,
+		OnInstanceChanged: tunnelSvc.OnMihomoInstanceChanged,
+		OnAfterDelete:     mihomoManagedSvc.OnAfterDeleteInstance,
 	})
 
 	// M3a M12：删除 DNS 服务商前通过注入接口询问 ACME 模块是否仍有证书或待清理 TXT 引用（遵守 design §9 模块边界）。
@@ -571,11 +596,12 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return out, nil
 	})
 
-	// M3a S13：删除密钥前检查所有业务模块的引用关系（mihomo、ddns、acme、ingress），有引用时返回 409。
+	// M3a S13 / M3b Q3：删除密钥前检查所有业务模块的引用关系（mihomo、ddns、acme、ingress、tunnel），有引用时返回 409。
 	secretSvc.RegisterRefChecker(mihomoSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(ddnsSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(acmeSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(ingressSvc.FindSecretReferences)
+	secretSvc.RegisterRefChecker(tunnelSvc.FindSecretReferences)
 
 	return &Services{
 		Audit:         auditSvc,
@@ -591,6 +617,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		MihomoManaged: mihomoManagedSvc,
 		ACME:          acmeSvc,
 		Ingress:       ingressSvc,
+		Tunnel:        tunnelSvc,
 		Traffic:       trafficSvc,
 	}, nil
 }
@@ -624,6 +651,9 @@ func RegisterHooks(svcs *Services) {
 					if e.Record.GetString("kind") == secret.KindTLSKey {
 						_ = svcs.Ingress.ReloadCertificates(context.Background())
 					}
+				}
+				if svcs.Tunnel != nil && e.Record.GetString("kind") == secret.KindFRP {
+					svcs.Tunnel.NotifySecretChanged(e.Record.Id)
 				}
 			}
 			return e.Next()
@@ -690,6 +720,9 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 	}
 	if svcs.Ingress != nil {
 		svcs.Ingress.RegisterRoutes(se)
+	}
+	if svcs.Tunnel != nil {
+		svcs.Tunnel.RegisterRoutes(se)
 	}
 	if svcs.Traffic != nil {
 		svcs.Traffic.RegisterRoutes(se)

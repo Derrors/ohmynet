@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -739,6 +740,171 @@ func TestReviewerNoTrailingNewlineRoundTrip(t *testing.T) {
 			}
 			if string(delRes.NewBytes) != tc.orig {
 				t.Fatalf("not restored byte-for-byte:\ngot:  %q\nwant: %q", string(delRes.NewBytes), tc.orig)
+			}
+		})
+	}
+}
+
+// TestEditConfigPreservesEOFBlockScalarValueWithoutTrailingNewline 回归 M3a review-3 建议 1：
+// 当原文件以不带尾换行的 literal (|) 或 folded (>) 块标量结尾时，新增顶级托管段或父段子键
+// 不得在块标量后补换行而改变其 YAML 解码值（如 "a\nb" 变为 "a\nb\n"），且应幂等并可逐字节删除还原。
+func TestEditConfigPreservesEOFBlockScalarValueWithoutTrailingNewline(t *testing.T) {
+	cases := []struct {
+		name      string
+		orig      string
+		entries   []managed.Entry
+		checkPath []string
+		wantVal   string
+	}{
+		{
+			name: "top-level literal block scalar at EOF when creating rules and dns",
+			orig: "# leading comment\nmode: rule\nscript: |\n  a\n  b",
+			entries: []managed.Entry{
+				{Kind: managed.KindRuleDirect, Value: "eof.example.com", Enabled: true},
+				{Kind: managed.KindFakeIPFilter, Value: "+.eof.example.com", Enabled: true},
+			},
+			checkPath: []string{"script"},
+			wantVal:   "a\nb",
+		},
+		{
+			name: "top-level folded block scalar at EOF with BOM and document header",
+			orig: "\xef\xbb\xbf---\nmode: rule\nnote: >\n  hello\n  world",
+			entries: []managed.Entry{
+				{Kind: managed.KindRuleDirect, Value: "folded.example.com", Enabled: true},
+			},
+			checkPath: []string{"note"},
+			wantVal:   "hello world",
+		},
+		{
+			name: "dns mapping ends with unterminated literal block scalar",
+			orig: "mode: rule\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  note: |\n    line1\n    line2",
+			entries: []managed.Entry{
+				{Kind: managed.KindFakeIPFilter, Value: "blk.example.com", Enabled: true},
+			},
+			checkPath: []string{"dns", "note"},
+			wantVal:   "line1\nline2",
+		},
+		{
+			name: "tun mapping ends with unterminated literal block scalar",
+			orig: "mode: rule\ntun:\n  enable: true\n  note: |\n    t1\n    t2",
+			entries: []managed.Entry{
+				{Kind: managed.KindRouteExclude, Value: "198.51.100.7/32", Enabled: true},
+			},
+			checkPath: []string{"tun", "note"},
+			wantVal:   "t1\nt2",
+		},
+	}
+
+	readPath := func(t *testing.T, data []byte, path []string) string {
+		t.Helper()
+		var doc map[string]any
+		if err := yaml.Unmarshal(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}), &doc); err != nil {
+			t.Fatalf("yaml.Unmarshal failed: %v\n%s", err, string(data))
+		}
+		var cur any = doc
+		for _, k := range path {
+			m, ok := cur.(map[string]any)
+			if !ok {
+				t.Fatalf("expected mapping at %q, got %T", k, cur)
+			}
+			cur = m[k]
+		}
+		s, ok := cur.(string)
+		if !ok {
+			t.Fatalf("expected string at %v, got %T (%v)", path, cur, cur)
+		}
+		return s
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if gotOrig := readPath(t, []byte(tc.orig), tc.checkPath); gotOrig != tc.wantVal {
+				t.Fatalf("fixture sanity check failed: got %q want %q", gotOrig, tc.wantVal)
+			}
+
+			addRes, err := managed.EditConfig([]byte(tc.orig), tc.entries)
+			if err != nil {
+				t.Fatalf("add failed: %v", err)
+			}
+			if gotAfter := readPath(t, addRes.NewBytes, tc.checkPath); gotAfter != tc.wantVal {
+				t.Fatalf("EOF block scalar value mutated after add: got %q want %q\noutput:\n%q", gotAfter, tc.wantVal, string(addRes.NewBytes))
+			}
+
+			idemRes, err := managed.EditConfig(addRes.NewBytes, tc.entries)
+			if err != nil {
+				t.Fatalf("idempotent edit failed: %v", err)
+			}
+			if !bytes.Equal(idemRes.NewBytes, addRes.NewBytes) {
+				t.Fatalf("second apply not idempotent:\n%q\nvs\n%q", string(idemRes.NewBytes), string(addRes.NewBytes))
+			}
+
+			delRes, err := managed.EditConfig(addRes.NewBytes, nil)
+			if err != nil {
+				t.Fatalf("delete failed: %v", err)
+			}
+			if string(delRes.NewBytes) != tc.orig {
+				t.Fatalf("delete did not restore byte-for-byte:\ngot:  %q\nwant: %q", string(delRes.NewBytes), tc.orig)
+			}
+		})
+	}
+}
+
+func TestEditConfigEOFBlockScalarAdditionalVariants(t *testing.T) {
+	all := []managed.Entry{
+		{Kind: managed.KindRuleDirect, Value: "a.example.com", Enabled: true},
+		{Kind: managed.KindFakeIPFilter, Value: "+.a.example.com", Enabled: true},
+		{Kind: managed.KindRouteExclude, Value: "198.51.100.7/32", Enabled: true},
+	}
+	cases := map[string]string{
+		"seq-item-block-at-eof":      "mode: rule\nrules:\n  - MATCH,DIRECT\nproxies:\n  - name: a\n    script: |\n      x\n      y",
+		"keep-chomp-at-eof":          "mode: rule\nnote: |+\n  x\n  y",
+		"strip-chomp-at-eof":         "mode: rule\nnote: |-\n  x",
+		"dns-nested-map-block-eof":   "mode: rule\ndns:\n  enable: true\n  nameserver-policy:\n    x: |\n      y",
+		"tun-4space-block-eof":       "mode: rule\ntun:\n    enable: true\n    note: |\n        t1",
+		"tun-existing-list-then-blk": "mode: rule\ntun:\n  enable: true\n  route-exclude-address:\n    - 192.0.2.0/24\n  note: |\n    t1",
+		"comment-before-first-key":   "# head\n# more\nmode: rule\nnote: >\n  a\n  b",
+		"crlf-block-eof":             "mode: rule\r\nnote: |\r\n  a\r\n  b",
+		"indicator-block-eof":        "mode: rule\nnote: |2\n    a\n   b",
+	}
+	for name, orig := range cases {
+		t.Run(name, func(t *testing.T) {
+			res, err := managed.EditConfig([]byte(orig), all)
+			if err != nil {
+				t.Fatalf("EditConfig failed: %v", err)
+			}
+			var before, after map[string]any
+			if err := yaml.Unmarshal([]byte(orig), &before); err != nil {
+				t.Fatalf("orig parse: %v", err)
+			}
+			if err := yaml.Unmarshal(res.NewBytes, &after); err != nil {
+				t.Fatalf("after parse: %v\n%s", err, res.NewBytes)
+			}
+			for k, v := range before {
+				if k == "rules" || k == "dns" || k == "tun" {
+					continue
+				}
+				if !reflect.DeepEqual(v, after[k]) {
+					t.Errorf("top-level %q changed: %#v -> %#v", k, v, after[k])
+				}
+			}
+			for _, sec := range []string{"dns", "tun"} {
+				bm, _ := before[sec].(map[string]any)
+				am, _ := after[sec].(map[string]any)
+				for k, v := range bm {
+					if k == "fake-ip-filter" || k == "route-exclude-address" {
+						continue
+					}
+					if !reflect.DeepEqual(v, am[k]) {
+						t.Errorf("%s.%s changed: %#v -> %#v", sec, k, v, am[k])
+					}
+				}
+			}
+			back, err := managed.EditConfig(res.NewBytes, nil)
+			if err != nil {
+				t.Fatalf("remove: %v", err)
+			}
+			if !bytes.Equal(back.NewBytes, []byte(orig)) {
+				t.Errorf("not byte-restored:\n%q\n%q", orig, back.NewBytes)
 			}
 		})
 	}

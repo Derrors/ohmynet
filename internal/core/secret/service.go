@@ -32,10 +32,11 @@ const (
 	KindACMEAccount = "acme_account"
 	KindTLSKey      = "tls_key"
 	KindBasicAuth   = "basic_auth"
+	KindFRP         = "frp"
 	KindGeneric     = "generic"
 )
 
-// AllowedKinds 定义新建和修改密钥时允许的 kind 枚举值（R2 / M3a）。
+// AllowedKinds 定义新建和修改密钥时允许的 kind 枚举值（R2 / M3a / M3b）。
 var AllowedKinds = []string{
 	KindMihomo,
 	KindGeoIP,
@@ -46,6 +47,7 @@ var AllowedKinds = []string{
 	KindACMEAccount,
 	KindTLSKey,
 	KindBasicAuth,
+	KindFRP,
 	KindGeneric,
 }
 
@@ -59,6 +61,7 @@ var allowedKindsSet = map[string]bool{
 	KindACMEAccount: true,
 	KindTLSKey:      true,
 	KindBasicAuth:   true,
+	KindFRP:         true,
 	KindGeneric:     true,
 }
 
@@ -135,6 +138,8 @@ func ExpectedKindHint(module string) string {
 		return KindACMEAccount + "/" + KindTLSKey + "/" + KindCloudflare + "/" + KindAliyun + "/" + KindDNSPod + "/" + KindGeneric
 	case "ingress":
 		return KindTLSKey + " 或 " + KindBasicAuth
+	case "tunnel":
+		return KindFRP
 	default:
 		return KindGeneric
 	}
@@ -151,12 +156,13 @@ func ScopeMismatchError(module, secretID, actualKind string) error {
 		ErrScopeMismatch, expected, secretID, actual, module)
 }
 
-// IsKindAllowedForModule 校验密钥类型（kind）是否允许被指定业务模块引用与解密（S7 / M3a §3.1）：
+// IsKindAllowedForModule 校验密钥类型（kind）是否允许被指定业务模块引用与解密（S7 / M3a §3.1 / M3b D5）：
 //   - mihomo / mihomo_config：仅允许 kind == "mihomo"
 //   - geoip：仅允许 kind == "geoip" 或 "maxmind"
-//   - ddns：禁止使用 mihomo / geoip / maxmind / acme_account / tls_key / basic_auth 专用密钥，其余 DNS 服务商、generic 或迁移保留的旧 DNS kind 允许
+//   - ddns：禁止使用 mihomo / geoip / maxmind / acme_account / tls_key / basic_auth / frp 专用密钥，其余 DNS 服务商、generic 或迁移保留的旧 DNS kind 允许
 //   - acme：仅允许 acme_account、tls_key 与 DNS 服务商 kind（cloudflare / aliyun / dnspod / generic）
 //   - ingress：仅允许 tls_key、basic_auth
+//   - tunnel：仅允许 kind == "frp"（M3b D5）
 func IsKindAllowedForModule(module, kind string) bool {
 	m := strings.ToLower(strings.TrimSpace(module))
 	k := strings.ToLower(strings.TrimSpace(kind))
@@ -171,7 +177,8 @@ func IsKindAllowedForModule(module, kind string) bool {
 			k != KindMaxMind &&
 			k != KindACMEAccount &&
 			k != KindTLSKey &&
-			k != KindBasicAuth
+			k != KindBasicAuth &&
+			k != KindFRP
 	case "acme":
 		switch k {
 		case KindACMEAccount, KindTLSKey, KindCloudflare, KindAliyun, KindDNSPod, KindGeneric:
@@ -181,9 +188,11 @@ func IsKindAllowedForModule(module, kind string) bool {
 		}
 	case "ingress":
 		return k == KindTLSKey || k == KindBasicAuth
+	case "tunnel":
+		return k == KindFRP
 	default:
-		// M3a S1：未知模块（含未携带 caller 的 "unknown"）绝不允许解密高敏私钥或入口认证凭据。
-		return k != KindTLSKey && k != KindACMEAccount && k != KindBasicAuth
+		// M3a S1 / M3b D5：未知模块（含未携带 caller 的 "unknown"）绝不允许解密高敏私钥、入口认证或 frp 隧道凭据。
+		return k != KindTLSKey && k != KindACMEAccount && k != KindBasicAuth && k != KindFRP
 	}
 }
 

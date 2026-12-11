@@ -40,6 +40,7 @@ type InstanceDTO struct {
 	ConfigPath     string `json:"config_path"`
 	ReloadPath     string `json:"reload_path"`
 	ManageConfig   bool   `json:"manage_config"`
+	AutoApplyOwned bool   `json:"auto_apply_owned"`
 	Enabled        bool   `json:"enabled"`
 	CollectTraffic bool   `json:"collect_traffic"`
 	Created        string `json:"created"`
@@ -87,6 +88,7 @@ type InstanceInput struct {
 	ConfigPath     OptionalString `json:"config_path"`
 	ReloadPath     OptionalString `json:"reload_path"`
 	ManageConfig   *bool          `json:"manage_config,omitempty"`
+	AutoApplyOwned *bool          `json:"auto_apply_owned,omitempty"`
 	Enabled        *bool          `json:"enabled,omitempty"`
 	CollectTraffic *bool          `json:"collect_traffic,omitempty"`
 }

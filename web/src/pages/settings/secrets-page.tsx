@@ -67,6 +67,7 @@ const SECRET_KINDS = [
   "maxmind",
   "geoip",
   "basic_auth",
+  "frp",
   "acme_account",
   "tls_key",
 ] as const;

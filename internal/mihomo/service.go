@@ -312,6 +312,10 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	if in.ManageConfig != nil {
 		manageConfig = *in.ManageConfig
 	}
+	autoApplyOwned := false
+	if in.AutoApplyOwned != nil {
+		autoApplyOwned = *in.AutoApplyOwned
+	}
 
 	rec := core.NewRecord(col)
 	rec.Set("name", name)
@@ -320,6 +324,7 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	rec.Set("config_path", strings.TrimSpace(in.ConfigPath.Value))
 	rec.Set("reload_path", strings.TrimSpace(in.ReloadPath.Value))
 	rec.Set("manage_config", manageConfig)
+	rec.Set("auto_apply_owned", autoApplyOwned)
 	rec.Set("enabled", enabled)
 	rec.Set("collect_traffic", collectTraffic)
 
@@ -334,12 +339,13 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 		Target: rec.Id,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
-			"name":            dto.Name,
-			"controller_url":  dto.ControllerURL,
-			"enabled":         dto.Enabled,
-			"collect_traffic": dto.CollectTraffic,
-			"manage_config":   dto.ManageConfig,
-			"has_secret":      dto.Secret != "",
+			"name":             dto.Name,
+			"controller_url":   dto.ControllerURL,
+			"enabled":          dto.Enabled,
+			"collect_traffic":  dto.CollectTraffic,
+			"manage_config":    dto.ManageConfig,
+			"auto_apply_owned": dto.AutoApplyOwned,
+			"has_secret":       dto.Secret != "",
 		},
 		IP: ip,
 	})
@@ -390,6 +396,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	}
 
 	prevManageConfig := rec.GetBool("manage_config")
+	prevAutoApplyOwned := rec.GetBool("auto_apply_owned")
 	rec.Set("name", name)
 	rec.Set("controller_url", ctrlURL)
 	rec.Set("secret", secretID)
@@ -397,6 +404,9 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	rec.Set("reload_path", reloadPath)
 	if in.ManageConfig != nil {
 		rec.Set("manage_config", *in.ManageConfig)
+	}
+	if in.AutoApplyOwned != nil {
+		rec.Set("auto_apply_owned", *in.AutoApplyOwned)
 	}
 	if in.Enabled != nil {
 		rec.Set("enabled", *in.Enabled)
@@ -423,6 +433,10 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 		"manage_config": map[string]any{
 			"from": prevManageConfig,
 			"to":   dto.ManageConfig,
+		},
+		"auto_apply_owned": map[string]any{
+			"from": prevAutoApplyOwned,
+			"to":   dto.AutoApplyOwned,
 		},
 		"has_secret": dto.Secret != "",
 	}
@@ -591,6 +605,7 @@ func (s *Service) recordToDTO(ctx context.Context, r *core.Record) InstanceDTO {
 		ConfigPath:     r.GetString("config_path"),
 		ReloadPath:     r.GetString("reload_path"),
 		ManageConfig:   r.GetBool("manage_config"),
+		AutoApplyOwned: r.GetBool("auto_apply_owned"),
 		Enabled:        r.GetBool("enabled"),
 		CollectTraffic: r.GetBool("collect_traffic"),
 		Created:        r.GetString("created"),

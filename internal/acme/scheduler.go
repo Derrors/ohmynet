@@ -43,11 +43,12 @@ func (s *Service) Start(ctx context.Context) {
 	s.schedCancel = cancel
 	s.schedDone = done
 
+	startedAt := s.now().UTC()
 	go func() {
 		defer close(done)
-		// 启动后立即补做上次中断未清理的 TXT 记录
+		// 启动后仅补清早于启动时刻且未被签发锁占用的残留 TXT，避免与进程启动后立即发起的签发竞态（M3a review-3 建议 2）。
 		cleanupCtx, cancelCleanup := context.WithTimeout(runCtx, 60*time.Second)
-		if cleaned := s.CleanupAllPendingTXT(cleanupCtx); cleaned > 0 {
+		if cleaned := s.CleanupStartupPendingTXT(cleanupCtx, startedAt); cleaned > 0 {
 			s.logger.Info("cleaned up stale pending ACME TXT records on startup", "count", cleaned)
 		}
 		cancelCleanup()

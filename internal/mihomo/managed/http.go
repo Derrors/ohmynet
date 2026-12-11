@@ -16,6 +16,7 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	adminOnly := auth.RequireRole(auth.RoleAdmin)
 
 	base := "/api/mihomo/instances/{id}/managed"
+	se.Router.GET("/api/mihomo/managed/status", s.handleStatusSummary).Bind(userAuth)
 	se.Router.GET(base+"/entries", s.handleListEntries).Bind(userAuth)
 	se.Router.POST(base+"/entries", s.handleCreateEntry).Bind(adminOnly)
 	se.Router.PUT(base+"/entries/{entryId}", s.handleUpdateEntry).Bind(adminOnly)
@@ -27,6 +28,14 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 
 	se.Router.GET(base+"/snapshots", s.handleListSnapshots).Bind(userAuth)
 	se.Router.POST(base+"/snapshots/{snapId}/plan-rollback", s.handlePreviewRollback).Bind(adminOnly)
+}
+
+func (s *Service) handleStatusSummary(e *core.RequestEvent) error {
+	summary, err := s.ManagedStatusSummary(e.Request.Context())
+	if err != nil {
+		return s.writeError(e, err)
+	}
+	return e.JSON(http.StatusOK, summary)
 }
 
 func (s *Service) handleListEntries(e *core.RequestEvent) error {

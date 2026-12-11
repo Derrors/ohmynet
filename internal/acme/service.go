@@ -1187,48 +1187,51 @@ func (s *Service) issueWithLego(ctx context.Context, req IssueRequest) (*IssueRe
 // 待清理 TXT 记录补清（失败路径 + 启动补清）
 // -----------------------------------------------------------------------------
 
-// CleanupAllPendingTXT 扫描 acme_pending_txt 中残留的挑战 TXT 记录并逐条按值清理（仅进程启动时调用，此时无进行中的签发）。
+// CleanupAllPendingTXT 扫描 acme_pending_txt 中残留的挑战 TXT 记录并逐条按值清理；
+// 对每张关联证书先 TryLock 签发锁，避免并发签发窗口内误删进行中的挑战记录。
 func (s *Service) CleanupAllPendingTXT(ctx context.Context) int {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
-	if err != nil {
-		return 0
-	}
-	var recs []*core.Record
-	if err := s.app.RecordQuery(col).OrderBy("created ASC").All(&recs); err != nil {
-		s.logger.Warn("failed to query acme_pending_txt for startup cleanup", "error", err)
-		return 0
-	}
-	return s.cleanupPendingRecords(ctx, recs)
+	return s.cleanupPendingTXTBefore(ctx, time.Time{})
+}
+
+// CleanupStartupPendingTXT 供进程启动时补清上次异常中断残留的 TXT 记录（M3a review-3 建议 2）：
+// 1. 仅清理创建时间早于进程启动时刻 cutoff 的记录，防止启动 goroutine 与首个并发签发请求竞态；
+// 2. 对每张关联证书先 TryLock 签发锁，锁被占用说明正在签发中，直接跳过。
+func (s *Service) CleanupStartupPendingTXT(ctx context.Context, cutoff time.Time) int {
+	return s.cleanupPendingTXTBefore(ctx, cutoff)
 }
 
 // CleanupStalePendingTXT 供 12 小时定时巡检调用（R1）：
 // 1. 仅清理创建时间早于 propagationTimeout + 5 分钟的陈旧记录；
 // 2. 对每张关联证书先 TryLock 签发锁，锁被占用说明正在签发中，直接跳过，绝不误删进行中的 DNS-01 挑战 TXT。
 func (s *Service) CleanupStalePendingTXT(ctx context.Context) int {
+	cutoff := s.now().UTC().Add(-(s.propagationTimeout + 5*time.Minute))
+	return s.cleanupPendingTXTBefore(ctx, cutoff)
+}
+
+func (s *Service) cleanupPendingTXTBefore(ctx context.Context, cutoff time.Time) int {
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
 	if err != nil {
 		return 0
 	}
 	var recs []*core.Record
 	if err := s.app.RecordQuery(col).OrderBy("created ASC").All(&recs); err != nil {
-		s.logger.Warn("failed to query acme_pending_txt for periodic cleanup", "error", err)
+		s.logger.Warn("failed to query acme_pending_txt for cleanup", "error", err)
 		return 0
 	}
 	if len(recs) == 0 {
 		return 0
 	}
 
-	now := s.now().UTC()
-	minAge := s.propagationTimeout + 5*time.Minute
-
 	var orphanGroup []*core.Record
 	byCert := make(map[string][]*core.Record)
 	certOrder := make([]string, 0)
 
 	for _, r := range recs {
-		created := r.GetDateTime("created").Time().UTC()
-		if !created.IsZero() && now.Sub(created) < minAge {
-			continue
+		if !cutoff.IsZero() {
+			created := r.GetDateTime("created").Time().UTC()
+			if !created.IsZero() && !created.Before(cutoff) {
+				continue
+			}
 		}
 		certID := strings.TrimSpace(r.GetString("cert_id"))
 		if certID == "" {

@@ -127,6 +127,7 @@ const ROUTE_CHUNK_PREFIXES = [
   "ddns-page-",
   "certificates-page-",
   "ingress-page-",
+  "frp-page-",
 ];
 
 console.log("=== Bundle Size Report (gzip) ===");

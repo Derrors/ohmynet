@@ -104,6 +104,7 @@ func TestOutboundNetworkASTGuard(t *testing.T) {
 		filepath.Join(repoRoot, "internal", "geoip"),
 		filepath.Join(repoRoot, "internal", "acme"),
 		filepath.Join(repoRoot, "internal", "ingress"),
+		filepath.Join(repoRoot, "internal", "tunnel"),
 	}
 
 	fset := token.NewFileSet()

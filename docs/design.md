@@ -240,6 +240,7 @@ access: public              # public | basic_auth | lan_only
 
 - frp 引擎先在 ohmynet 内实现：把 podux 的 frpc 引擎移植到 `internal/tunnel/frpengine`（同一作者，Apache-2.0），去掉对 PocketBase 的依赖，以接口对外。接口稳定后再抽成 podux 与 ohmynet 共用的公开包；在此之前两边各自维护，podux 的修复需要手动同步。
 - podux 继续作为「只管 frp」的轻量版独立发布；ohmynet 提供从 podux 导入配置的功能。
+- frpc 到 frps 的连接由 ohmynet 用绑定物理网卡的解析器解析成 IP，并设置 `connectServerLocalIP` 绑定源地址；不支持 `proxyURL`。
 - **ohmynet-agent**（VPS 端）：单二进制，内嵌 frps，提供：frps 的配置与重启、frps 的统计数据、入站可达性探测。ohmynet 通过 HTTPS + 双向 TLS（或预共享 token）主动连接 agent。
 
 ### 5.8 mihomo：配置托管
@@ -420,7 +421,8 @@ ohmynet/
 | **M2a 流量后端** | collector、delta/baseline、aggregator、writer、geoip（本地 + 在线）、query API、realtime、retention、neko-master 数据导入；移植 neko-master 测试 | M2a-1：移植的测试全部通过，与 neko-master 并行对照至少 24 小时达标，arm 压测达标 → 合并，开始 M2b。M2a-2：并行对照累计 7 个有效日窗口，按日总量偏差 ≤1%，这是停用 neko-master 的前提。 |
 | **M2b 流量页面** | 移植 neko-master 全部流量页面（概览、域名、IP、代理、规则、设备、地区地图、实时）；设备名增强；mihomo/流量/GeoIP/Favicon 设置页；前端拆包（S4） | 日常看流量不再需要打开 neko-master，可以停用其容器（**M2b 实现与自测已完成，待验收**） |
 | **M3a 积木** | mihomo 托管块、ACME、ingress | 三者在隔离环境中端到端跑通；不写本机 mihomo，不使用真实 CA 或真实域名 |
-| **M3b 可达性** | frp 引擎、ohmynet-agent、Exposure（`frp`/`ipv6`/`hybrid`/`auto`）及联动、podux 导入 | 沿用原 M3 验收：用 ohmynet 替代 podux 暴露现有服务；新增 frps 时 TUN 排除自动更新。在参考环境上实测需要用户另行批准，因为要用真实域名、真实 DNS 并修改本机 mihomo |
+| **M3b frp** | frp 引擎（移植自 podux）、tunnel 模块、podux 导入、frps 地址自动写入 TUN 排除 | 在隔离环境中用 ohmynet 完成 podux 的日常功能；新增 frps 时 TUN 排除自动更新 |
+| **M3c 可达性** | ohmynet-agent、入站可达性探测、Exposure（`frp`/`ipv6`/`hybrid`/`auto`）及联动 | 用 ohmynet 替代 podux 暴露现有服务。在参考环境上实测需要用户另行批准 |
 | **M4 代理** | 订阅、编译、发布、控制台、按设备订阅、导入现有配置 | 用 ohmynet 管理现有的 mihomo 配置 |
 | **M5 设备** | 设备发现、光猫只读适配、拓扑 | 设备清单完整，光猫状态可见 |
 | **M6 进阶** | 链路诊断、MCP server、`port_forward` 策略、评估自研流量采集 | — |

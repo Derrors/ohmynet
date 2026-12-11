@@ -1378,3 +1378,144 @@ func TestM9DeleteDuringIssueAndSchedulerSkipAlreadyRenewed(t *testing.T) {
 		t.Fatalf("S2-1: expected scheduler skip counted in Skipped (Succeeded=0, Failed=0), got %+v", summary)
 	}
 }
+
+// TestStartupCleanupSkipsConcurrentIssuanceAndPostStartTXT 回归 M3a review-3 建议 2：
+// 1. CleanupStartupPendingTXT 只清理早于进程启动时刻的残留 TXT，不触碰启动后新写入的挑战记录；
+// 2. 若某证书正在签发（持有签发锁），即使其记录早于启动时刻，启动清理与全量清理也必须 TryLock 跳过。
+func TestStartupCleanupSkipsConcurrentIssuanceAndPostStartTXT(t *testing.T) {
+	env := newACMETestEnv(t, nil)
+	dnsProvID := env.createFakeDNSProvider(t, "fake-startup-race")
+
+	inIssue := make(chan struct{})
+	releaseIssue := make(chan struct{})
+
+	svc, err := acme.NewService(acme.ServiceConfig{
+		App:        env.app,
+		NetMgr:     env.netMgr,
+		Secrets:    env.secrets,
+		Audit:      env.auditSvc,
+		Reconciler: env.reconciler,
+		Registry:   env.registry,
+		Now:        env.nowFn,
+		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
+			return "https://acme.example.test/acct/startup-race", nil
+		},
+		IssueFunc: func(_ context.Context, req acme.IssueRequest) (*acme.IssueResult, error) {
+			close(inIssue)
+			<-releaseIssue
+			certPEM, keyPEM := generateTestCertPair(t, req.Domains, env.nowFn().Add(-time.Hour), env.nowFn().Add(90*24*time.Hour))
+			return &acme.IssueResult{
+				CertPEM: certPEM,
+				KeyPEM:  keyPEM,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	acc, err := svc.CreateAccount(ctx, "admin", "127.0.0.1", acme.AccountInput{
+		CA:           acme.CACustom,
+		DirectoryURL: "https://127.0.0.1:14000/dir",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	certA, err := svc.CreateCertificate(ctx, "admin", "127.0.0.1", acme.CertificateInput{
+		Domains:       []string{"stale.example.com"},
+		AccountID:     acc.ID,
+		DNSProviderID: dnsProvID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	certB, err := svc.CreateCertificate(ctx, "admin", "127.0.0.1", acme.CertificateInput{
+		Domains:       []string{"active.example.com"},
+		AccountID:     acc.ID,
+		DNSProviderID: dnsProvID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	col, err := env.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	addPending := func(certID, fqdn, val string) {
+		t.Helper()
+		env.fakeStore.Seed(dnsProvID, provider.Record{
+			Zone:  "example.com",
+			Name:  fqdn,
+			Type:  "TXT",
+			Value: val,
+			TTL:   60,
+		})
+		rec := core.NewRecord(col)
+		rec.Set("cert_id", certID)
+		rec.Set("provider", dnsProvID)
+		rec.Set("zone", "example.com")
+		rec.Set("fqdn", fqdn)
+		rec.Set("value", val)
+		if err := env.app.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hasVal := func(fqdn, val string) bool {
+		for _, r := range env.fakeStore.Snapshot(dnsProvID) {
+			if r.Name == fqdn && r.Value == val {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1) 早于启动时刻的两条残留记录（certA 无锁，certB 即将进入签发持锁）
+	addPending(certA.ID, "_acme-challenge.stale.example.com", "val-before-start")
+	addPending(certB.ID, "_acme-challenge.active.example.com", "val-locked-cert")
+
+	// 2) 记录进程启动分界点，并在其后写入一条模拟启动后首次签发产生的记录
+	time.Sleep(20 * time.Millisecond)
+	startedAt := time.Now().UTC()
+	time.Sleep(20 * time.Millisecond)
+	addPending(certA.ID, "_acme-challenge.stale.example.com", "val-after-start")
+
+	// 3) certB 持有签发锁，并发执行启动清理
+	issueDone := make(chan error, 1)
+	go func() {
+		_, rErr := svc.RenewNow(ctx, "admin", "127.0.0.1", certB.ID)
+		issueDone <- rErr
+	}()
+	<-inIssue
+
+	cleaned := svc.CleanupStartupPendingTXT(ctx, startedAt)
+	if cleaned != 1 {
+		t.Fatalf("expected exactly 1 pre-start unlocked TXT cleaned, got %d", cleaned)
+	}
+	if hasVal("_acme-challenge.stale.example.com", "val-before-start") {
+		t.Fatalf("pre-start unlocked TXT should have been cleaned")
+	}
+	if !hasVal("_acme-challenge.stale.example.com", "val-after-start") {
+		t.Fatalf("post-start TXT must NOT be deleted by startup cleanup")
+	}
+	if !hasVal("_acme-challenge.active.example.com", "val-locked-cert") {
+		t.Fatalf("locked certB TXT must be skipped during startup cleanup")
+	}
+
+	// 4) 即使直接调用 CleanupAllPendingTXT，持锁中的 certB 也不能被误删
+	cleanedAll := svc.CleanupAllPendingTXT(ctx)
+	if cleanedAll != 1 {
+		t.Fatalf("expected CleanupAllPendingTXT to clean remaining unlocked certA record only, got %d", cleanedAll)
+	}
+	if !hasVal("_acme-challenge.active.example.com", "val-locked-cert") {
+		t.Fatalf("locked certB TXT must still be skipped by CleanupAllPendingTXT")
+	}
+
+	close(releaseIssue)
+	if rErr := <-issueDone; rErr != nil {
+		t.Fatalf("certB RenewNow failed: %v", rErr)
+	}
+}

@@ -1,6 +1,12 @@
 import { NavLink, Outlet } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { Globe, ShieldCheck, Waypoints, type LucideIcon } from "lucide-react";
+import {
+  Globe,
+  Network,
+  ShieldCheck,
+  Waypoints,
+  type LucideIcon,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 
 interface ReachabilityTab {
@@ -14,6 +20,7 @@ const REACHABILITY_TABS: ReachabilityTab[] = [
   { id: "ddns", to: "/reachability/ddns", icon: Globe },
   { id: "certificates", to: "/reachability/certificates", icon: ShieldCheck },
   { id: "ingress", to: "/reachability/ingress", icon: Waypoints },
+  { id: "frp", to: "/reachability/frp", icon: Network },
 ];
 
 export function ReachabilityLayout() {
