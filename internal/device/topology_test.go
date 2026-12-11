@@ -114,13 +114,13 @@ func TestBuildTopologyMissingDataCombinations(t *testing.T) {
 			RouterFound:    true,
 			RouterModel:    "AX5400-Pro",
 			RouterFriendly: "Home Router",
-			RouterWANIPv4:  "192.168.0.2",
+			RouterWANIPv4:  "192.168.1.250",
 		})
 
 		_, err := svc.Create(ctx, "admin1", "192.0.2.1", device.CreateInput{
 			Name: "ZTE ONT",
 			Kind: device.KindONT,
-			IPs:  []string{"192.168.0.1"},
+			IPs:  []string{"192.168.1.254"},
 		})
 		if err != nil {
 			t.Fatal(err)

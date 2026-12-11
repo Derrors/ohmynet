@@ -218,7 +218,7 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 	for _, bad := range []string{
 		"", "192.168.1.1", "203.0.113.5", "2001:db8::1",
 		"192.168.1", "127.1", "10.0.1",
-		"1.2.3.4.in-addr.arpa", "foo.ip6.arpa", "nas.home.arpa",
+		"192.0.2.4.in-addr.arpa", "foo.ip6.arpa", "nas.home.arpa",
 		"https://example.com", "a/b.com", "nas.local", "router.lan", "localhost",
 	} {
 		rBad := doReq(http.MethodGet, "/api/traffic/favicon?domain="+bad, viewerTok, "")

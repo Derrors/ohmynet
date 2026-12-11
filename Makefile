@@ -58,7 +58,7 @@ lint: web/node_modules
 	fi
 	CGO_ENABLED=0 go mod tidy -diff
 	CGO_ENABLED=0 go vet ./...
-	CGO_ENABLED=0 go run ./tools/check-fixtures internal/device/adapter
+	CGO_ENABLED=0 go run ./tools/check-fixtures .
 	cd web && pnpm typecheck && pnpm lint
 
 dev:
