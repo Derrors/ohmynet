@@ -662,24 +662,27 @@ func (s *Service) recordToDTO(ctx context.Context, r *core.Record) InstanceDTO {
 	if proxyMode == "" {
 		proxyMode = "off"
 	}
+	rawCtrlURL := r.GetString("controller_url")
+	_, ctrlURLErr := ValidateControllerURL(rawCtrlURL)
 	return InstanceDTO{
-		ID:                     r.Id,
-		Name:                   r.GetString("name"),
-		ControllerURL:          r.GetString("controller_url"),
-		Secret:                 secID,
-		SecretName:             secName,
-		ConfigPath:             r.GetString("config_path"),
-		ReloadPath:             r.GetString("reload_path"),
-		ManageConfig:           r.GetBool("manage_config"),
-		AutoApplyOwned:         r.GetBool("auto_apply_owned"),
-		ProxyMode:              proxyMode,
-		AutoApplySubscriptions: r.GetBool("auto_apply_subscriptions"),
-		LastProxyApplySHA256:   r.GetString("last_proxy_apply_sha256"),
-		SpeedtestURL:           r.GetString("speedtest_url"),
-		Enabled:                r.GetBool("enabled"),
-		CollectTraffic:         r.GetBool("collect_traffic"),
-		Created:                r.GetString("created"),
-		Updated:                r.GetString("updated"),
+		ID:                       r.Id,
+		Name:                     r.GetString("name"),
+		ControllerURL:            rawCtrlURL,
+		ControllerURLNeedsResave: ctrlURLErr != nil,
+		Secret:                   secID,
+		SecretName:               secName,
+		ConfigPath:               r.GetString("config_path"),
+		ReloadPath:               r.GetString("reload_path"),
+		ManageConfig:             r.GetBool("manage_config"),
+		AutoApplyOwned:           r.GetBool("auto_apply_owned"),
+		ProxyMode:                proxyMode,
+		AutoApplySubscriptions:   r.GetBool("auto_apply_subscriptions"),
+		LastProxyApplySHA256:     r.GetString("last_proxy_apply_sha256"),
+		SpeedtestURL:             r.GetString("speedtest_url"),
+		Enabled:                  r.GetBool("enabled"),
+		CollectTraffic:           r.GetBool("collect_traffic"),
+		Created:                  r.GetString("created"),
+		Updated:                  r.GetString("updated"),
 	}
 }
 

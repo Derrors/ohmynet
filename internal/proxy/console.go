@@ -761,6 +761,7 @@ func (s *Service) ConsoleDelayProxy(ctx context.Context, actor, instanceID, name
 	}
 	defer release()
 
+	displayURL := RedactPublicOrURLWithKey(s.redactKey, testURL)
 	delay, err := s.runtimeConsole.DelayProxy(ctx, inst.Id, name, testURL, cleanTimeout)
 	if err != nil {
 		if s.logger != nil {
@@ -768,7 +769,7 @@ func (s *Service) ConsoleDelayProxy(ctx context.Context, actor, instanceID, name
 				"instance_id", inst.Id,
 				"actor", actor,
 				"proxy", name,
-				"url", testURL,
+				"url", displayURL,
 				"timeout_ms", cleanTimeout,
 				"error", err,
 			)
@@ -781,7 +782,7 @@ func (s *Service) ConsoleDelayProxy(ctx context.Context, actor, instanceID, name
 			"instance_id", inst.Id,
 			"actor", actor,
 			"proxy", name,
-			"url", testURL,
+			"url", displayURL,
 			"timeout_ms", cleanTimeout,
 			"delay_ms", delay,
 		)
@@ -789,7 +790,7 @@ func (s *Service) ConsoleDelayProxy(ctx context.Context, actor, instanceID, name
 	return &ConsoleDelayProxyResult{
 		Name:      name,
 		Delay:     delay,
-		URL:       testURL,
+		URL:       displayURL,
 		TimeoutMS: cleanTimeout,
 	}, nil
 }
@@ -818,6 +819,7 @@ func (s *Service) ConsoleDelayGroup(ctx context.Context, actor, instanceID, grou
 	}
 	defer release()
 
+	displayURL := RedactPublicOrURLWithKey(s.redactKey, testURL)
 	delays, err := s.runtimeConsole.DelayGroup(ctx, inst.Id, group, testURL, cleanTimeout)
 	if err != nil {
 		if s.logger != nil {
@@ -825,7 +827,7 @@ func (s *Service) ConsoleDelayGroup(ctx context.Context, actor, instanceID, grou
 				"instance_id", inst.Id,
 				"actor", actor,
 				"group", group,
-				"url", testURL,
+				"url", displayURL,
 				"timeout_ms", cleanTimeout,
 				"error", err,
 			)
@@ -841,7 +843,7 @@ func (s *Service) ConsoleDelayGroup(ctx context.Context, actor, instanceID, grou
 			"instance_id", inst.Id,
 			"actor", actor,
 			"group", group,
-			"url", testURL,
+			"url", displayURL,
 			"timeout_ms", cleanTimeout,
 			"tested_count", len(delays),
 		)
@@ -849,7 +851,7 @@ func (s *Service) ConsoleDelayGroup(ctx context.Context, actor, instanceID, grou
 	return &ConsoleDelayGroupResult{
 		Group:     group,
 		Delays:    delays,
-		URL:       testURL,
+		URL:       displayURL,
 		TimeoutMS: cleanTimeout,
 	}, nil
 }

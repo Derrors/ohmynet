@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -292,6 +293,27 @@ func (rp rawProxyPayload) toWhitelistedItem(fallbackName, provider string) Proxy
 	}
 }
 
+// sanitizeRuntimeTransportError 将底层 *url.Error / *net.OpError 归一为不含 controller 地址、端口、query 与凭据的固定原因（B1/S4/D3）。
+func sanitizeRuntimeTransportError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "request timed out"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "request canceled"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "request timed out"
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "redirect") {
+		return "redirect forbidden"
+	}
+	return "controller unreachable or connection failed"
+}
+
 func (c *Client) doWhitelistedJSON(
 	ctx context.Context,
 	method, controllerURL, pathWithQuery, secret string,
@@ -302,9 +324,9 @@ func (c *Client) doWhitelistedJSON(
 	if err := ValidateRequest(method, pathWithQuery); err != nil {
 		return err
 	}
-	baseURL, err := mihomo.ValidateControllerURL(controllerURL)
+	targetURL, baseEscPrefix, err := mihomo.BuildControllerRequestURL(controllerURL, pathWithQuery)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrInvalidParam, err)
 	}
 	var bodyReader io.Reader
 	if reqBody != nil {
@@ -320,10 +342,23 @@ func (c *Client) doWhitelistedJSON(
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, method, baseURL+pathWithQuery, bodyReader)
+	req, err := http.NewRequestWithContext(reqCtx, method, targetURL.String(), bodyReader)
 	if err != nil {
-		return fmt.Errorf("build runtime request: %w", err)
+		return fmt.Errorf("%w: failed to build controller request", ErrInvalidParam)
 	}
+	// B1：发请求前对最终 req.URL 再执行一次白名单校验（方法、去掉 base 前缀后的路径、query 键集合）。
+	finalRel, finalQuery, ok := mihomo.ExtractRelativeEndpoint(req.URL, baseEscPrefix)
+	if !ok {
+		return fmt.Errorf("%w: invalid final runtime request URL", ErrEndpointForbidden)
+	}
+	finalPathWithQuery := finalRel
+	if finalQuery != "" {
+		finalPathWithQuery += "?" + finalQuery
+	}
+	if err := ValidateRequest(req.Method, finalPathWithQuery); err != nil {
+		return err
+	}
+
 	req.Header.Set("Accept", "application/json")
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -338,16 +373,16 @@ func (c *Client) doWhitelistedJSON(
 	})
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("request mihomo runtime %s: %w", method, err)
+		return fmt.Errorf("%w: %s", ErrUpstreamStatus, sanitizeRuntimeTransportError(err))
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxRuntimeBodyBytes+1))
 	if err != nil {
-		return fmt.Errorf("read mihomo runtime response: %w", err)
+		return fmt.Errorf("%w: failed to read controller response", ErrUpstreamStatus)
 	}
 	if int64(len(raw)) > maxRuntimeBodyBytes {
-		return fmt.Errorf("mihomo runtime response exceeds %d bytes", maxRuntimeBodyBytes)
+		return fmt.Errorf("%w: controller response exceeds %d bytes", ErrUpstreamStatus, maxRuntimeBodyBytes)
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return fmt.Errorf("%w: authentication failed (HTTP %d)", ErrUpstreamStatus, resp.StatusCode)
@@ -361,7 +396,7 @@ func (c *Client) doWhitelistedJSON(
 	}
 	if out != nil && len(bytes.TrimSpace(raw)) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {
-			return fmt.Errorf("decode mihomo runtime response: %w", err)
+			return fmt.Errorf("%w: invalid JSON response from controller", ErrUpstreamStatus)
 		}
 	}
 	return nil
@@ -550,28 +585,29 @@ func (c *Client) DialLogsWS(ctx context.Context, controllerURL, secret, level st
 	if err := ValidateRequest(http.MethodGet, pathWithQuery); err != nil {
 		return nil, err
 	}
-	baseURL, err := mihomo.ValidateControllerURL(controllerURL)
+	targetURL, baseEscPrefix, err := mihomo.BuildControllerRequestURL(controllerURL, pathWithQuery)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrInvalidParam, err)
 	}
-	u, err := url.Parse(baseURL)
-	if err != nil {
+	finalRel, finalQuery, ok := mihomo.ExtractRelativeEndpoint(targetURL, baseEscPrefix)
+	if !ok {
+		return nil, fmt.Errorf("%w: invalid final logs websocket URL", ErrEndpointForbidden)
+	}
+	if err := ValidateRequest(http.MethodGet, finalRel+"?"+finalQuery); err != nil {
 		return nil, err
 	}
 
-	originScheme := strings.ToLower(u.Scheme)
+	originScheme := strings.ToLower(targetURL.Scheme)
 	wsScheme := "ws"
 	if originScheme == "https" {
 		wsScheme = "wss"
 	}
 
-	wsURL := *u
+	wsURL := *targetURL
 	wsURL.Scheme = wsScheme
-	wsURL.Path = strings.TrimRight(u.Path, "/") + "/logs"
-	wsURL.RawQuery = "level=" + url.QueryEscape(cleanLevel)
 
 	headers := http.Header{}
-	headers.Set("Origin", originScheme+"://"+u.Host)
+	headers.Set("Origin", originScheme+"://"+targetURL.Host)
 	if secret != "" {
 		headers.Set("Authorization", "Bearer "+secret)
 	}
@@ -592,7 +628,7 @@ func (c *Client) DialLogsWS(ctx context.Context, controllerURL, secret, level st
 		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
 			return nil, fmt.Errorf("%w: logs websocket auth failed (HTTP %d)", ErrUpstreamStatus, resp.StatusCode)
 		}
-		return nil, fmt.Errorf("dial mihomo /logs websocket: %w", err)
+		return nil, fmt.Errorf("%w: logs websocket %s", ErrUpstreamStatus, sanitizeRuntimeTransportError(err))
 	}
 	conn.SetReadLimit(maxLogsWSMessageBytes)
 	return conn, nil

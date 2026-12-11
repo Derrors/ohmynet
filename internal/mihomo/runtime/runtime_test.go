@@ -386,3 +386,45 @@ func TestLogHubSharedWSIdleDisconnectRingBufferAndURLRedaction(t *testing.T) {
 		t.Fatalf("expected 0 active runners after 60s idle disconnect, got %d", hub.ActiveRunnerCount())
 	}
 }
+
+// TestRuntimeClientRejectsControllerURLQueryAndFragment 覆盖 B1 #4：
+// 运行时客户端（HTTP + Logs WS）对含 ?x=、?、#x、# 的 controller_url 一律拒绝、零网络请求、错误信息不回显地址。
+func TestRuntimeClientRejectsControllerURLQueryAndFragment(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	c := mruntime.NewClient(netx.NewManager(netx.Config{}))
+	ctx := context.Background()
+
+	badBaseURLs := []string{
+		srv.URL + "/configs?x=",
+		srv.URL + "/configs?",
+		srv.URL + "?x=1",
+		srv.URL + "?",
+		srv.URL + "#frag",
+		srv.URL + "#",
+	}
+	for _, base := range badBaseURLs {
+		if err := c.SelectProxy(ctx, base, "tok", "Proxy", "NodeA"); err == nil {
+			t.Errorf("SelectProxy(%q) expected error, got nil", base)
+		} else if strings.Contains(err.Error(), base) {
+			t.Errorf("SelectProxy error echoed base URL %q: %v", base, err)
+		}
+		if _, err := c.GetProxies(ctx, base, "tok"); err == nil {
+			t.Errorf("GetProxies(%q) expected error, got nil", base)
+		}
+		if err := c.UpdateProxyProvider(ctx, base, "tok", "sub1"); err == nil {
+			t.Errorf("UpdateProxyProvider(%q) expected error, got nil", base)
+		}
+		if _, err := c.DialLogsWS(ctx, base, "tok", "info"); err == nil {
+			t.Errorf("DialLogsWS(%q) expected error, got nil", base)
+		}
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("expected 0 requests sent to server for invalid controller URLs, got %d", got)
+	}
+}

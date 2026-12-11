@@ -99,24 +99,122 @@ func RedactURLQueryAndUserInfo(raw string) string {
 	return RedactURLQueryAndUserInfoWithKey(defaultRedactHMACKey, raw)
 }
 
-var inlineURLPattern = regexp.MustCompile(`(?i)\b(?:https?|tls|quic|h3|wss?|tcp|udp)://[^\s'"<>]+`)
+var (
+	// inlineURLWithSpacedUserinfoPattern 匹配 userinfo 中含空格的 URL（如 https://user:pa ss@host/path?token=x，M4b M1）。
+	inlineURLWithSpacedUserinfoPattern = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^'"<>@\r\n]{1,128}@[^\s'"<>]+`)
+	// inlineURLPattern 匹配任意合法 scheme 的 URL（去掉 \b 以覆盖 url_https:// 等前缀粘连，覆盖 socks5/ss 等任意协议，M4b M1）。
+	inlineURLPattern = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s'"<>]+`)
+	// inlineSensitiveParamPattern 兜底匹配不带 scheme 的 query/键值中的敏感参数（M4b M1）。
+	inlineSensitiveParamPattern = regexp.MustCompile(`(?i)\b(token|key|secret|password|passwd|pass|auth|sig|signature|uuid)=([^\s&"'<>]+)`)
+	// inlineBareUserinfoPattern 兜底匹配不带 scheme 或残余的 user:pass@ 凭据片段（M4b M1）。
+	inlineBareUserinfoPattern = regexp.MustCompile(`([^\s'"<>/:@]+):([^\s'"<>@]+)@`)
+)
 
-// RedactStringURLsWithKey 扫描任意字符串中嵌入的 URL，脱敏其 userinfo 与 host 之后全部路径/查询/片段（B2 #2）。
+// RedactPublicOrURLWithKey 若 raw 为公开的、不含 userinfo/query/fragment 的 http(s) 地址则原样返回，
+// 否则按 RedactURLQueryAndUserInfoWithKey 脱敏（M4b S1：用于控制台测速响应与 debug 日志）。
+func RedactPublicOrURLWithKey(key []byte, raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if isPublicHealthCheckURL(trimmed) {
+		return trimmed
+	}
+	return RedactURLQueryAndUserInfoWithKey(key, trimmed)
+}
+
+// RedactStringURLsWithKey 扫描任意字符串中嵌入的 URL 与敏感凭据，脱敏其 userinfo、path/query/fragment 及敏感参数（M4a B2 #2 / M4b M1）：
+//  1. 先还原 JSON 转义斜杠 `\/` -> `/`；
+//  2. 匹配任意 scheme（含带空格 userinfo、前缀粘连如 url_https://、socks5/ss 等全部协议）的 URL 并脱敏；
+//  3. 兜底打码无 scheme 的敏感 query 参数（token/key/secret/password/pass/auth/sig/uuid=...）与裸 user:pass@。
 func RedactStringURLsWithKey(key []byte, s string) string {
-	if !strings.Contains(s, "://") {
+	if s == "" {
 		return s
 	}
-	return inlineURLPattern.ReplaceAllStringFunc(s, func(match string) string {
-		u, err := url.Parse(match)
-		if err != nil {
-			return RedactTokenWithKey(key, match)
+	out := s
+	if strings.Contains(out, `\/`) {
+		out = strings.ReplaceAll(out, `\/`, `/`)
+	}
+
+	if strings.Contains(out, "://") {
+		if strings.Contains(out, "@") {
+			out = inlineURLWithSpacedUserinfoPattern.ReplaceAllStringFunc(out, func(match string) string {
+				if strings.Contains(match, "«redacted:") {
+					return match
+				}
+				return redactRawURLFragment(key, match)
+			})
 		}
-		ep := u.EscapedPath()
-		if u.User == nil && (ep == "" || ep == "/") && u.RawQuery == "" && u.Fragment == "" {
+		out = inlineURLPattern.ReplaceAllStringFunc(out, func(match string) string {
+			if strings.Contains(match, "«redacted:") {
+				return match
+			}
+			return redactRawURLFragment(key, match)
+		})
+	}
+
+	out = inlineSensitiveParamPattern.ReplaceAllStringFunc(out, func(match string) string {
+		eq := strings.IndexByte(match, '=')
+		if eq <= 0 {
 			return match
 		}
-		return RedactURLQueryAndUserInfoWithKey(key, match)
+		val := match[eq+1:]
+		if strings.HasPrefix(val, "«redacted:") {
+			return match
+		}
+		return match[:eq+1] + RedactTokenWithKey(key, val)
 	})
+
+	if strings.Contains(out, "@") {
+		out = inlineBareUserinfoPattern.ReplaceAllStringFunc(out, func(match string) string {
+			if strings.Contains(match, "«redacted:") {
+				return match
+			}
+			return RedactTokenWithKey(key, strings.TrimSuffix(match, "@")) + "@"
+		})
+	}
+	return out
+}
+
+func redactRawURLFragment(key []byte, match string) string {
+	// 去除 URL 末尾常见标点/括号（避免把 JSON 或日志括弧吞进 URL 导致 url.Parse 失败）
+	trimmed := strings.TrimRight(match, ",;)]}")
+	trail := match[len(trimmed):]
+	// 若 userinfo 含空格导致 url.Parse 失败，手工按 scheme:// + @ + host/path 脱敏
+	if schemeIdx := strings.Index(trimmed, "://"); schemeIdx > 0 {
+		rest := trimmed[schemeIdx+3:]
+		if atIdx := strings.IndexByte(rest, '@'); atIdx >= 0 && strings.ContainsAny(rest[:atIdx], " \t") {
+			hostAndRest := rest[atIdx+1:]
+			host := hostAndRest
+			suffix := ""
+			if slash := strings.IndexAny(hostAndRest, "/?#"); slash >= 0 {
+				host = hostAndRest[:slash]
+				suffix = hostAndRest[slash:]
+			}
+			var b strings.Builder
+			b.WriteString(trimmed[:schemeIdx+3])
+			b.WriteString(RedactTokenWithKey(key, rest[:atIdx]))
+			b.WriteByte('@')
+			b.WriteString(host)
+			if suffix != "" && suffix != "/" {
+				b.WriteByte('/')
+				b.WriteString(RedactTokenWithKey(key, suffix))
+			} else if suffix == "/" {
+				b.WriteByte('/')
+			}
+			b.WriteString(trail)
+			return b.String()
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return RedactTokenWithKey(key, trimmed) + trail
+	}
+	ep := u.EscapedPath()
+	if u.User == nil && (ep == "" || ep == "/") && u.RawQuery == "" && u.Fragment == "" {
+		return match
+	}
+	return RedactURLQueryAndUserInfoWithKey(key, trimmed) + trail
 }
 
 // RedactStringURLs 使用默认 HMAC 密钥脱敏字符串中嵌入的 URL（B2 #2）。

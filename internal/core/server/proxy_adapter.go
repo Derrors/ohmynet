@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -192,6 +193,7 @@ type proxyRuntimeConsoleAdapter struct {
 	mihomoSvc *mihomo.Service
 	client    *mihomoruntime.Client
 	logHub    *mihomoruntime.LogHub
+	logger    *slog.Logger
 }
 
 func (a *proxyRuntimeConsoleAdapter) resolveConfig(ctx context.Context, instanceID string) (*mihomo.ConnectionConfig, error) {
@@ -203,7 +205,10 @@ func (a *proxyRuntimeConsoleAdapter) resolveConfig(ctx context.Context, instance
 		if errors.Is(err, mihomo.ErrNotFound) {
 			return nil, proxy.ErrNotFound
 		}
-		return nil, err
+		if a.logger != nil {
+			a.logger.Warn("resolve mihomo controller config failed", "instance_id", instanceID, "error", err)
+		}
+		return nil, fmt.Errorf("%w: failed to resolve mihomo controller configuration", proxy.ErrUpstream)
 	}
 	if cfg == nil || !cfg.Enabled {
 		return nil, fmt.Errorf("%w: mihomo instance is disabled", proxy.ErrConflict)
@@ -211,7 +216,9 @@ func (a *proxyRuntimeConsoleAdapter) resolveConfig(ctx context.Context, instance
 	return cfg, nil
 }
 
-func translateRuntimeError(err error) error {
+// translateRuntimeError 将运行时客户端或 Hub 回退错误映射为不含 controller 地址的固定对外错误文案（B1/S4/D3），
+// 原始诊断详情仅记录至服务端 slog。
+func (a *proxyRuntimeConsoleAdapter) translateRuntimeError(op, instanceID string, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -221,11 +228,17 @@ func translateRuntimeError(err error) error {
 		errors.Is(err, mihomo.ErrInvalidInput):
 		return fmt.Errorf("%w: %v", proxy.ErrInvalidInput, err)
 	case errors.Is(err, mihomo.ErrNotFound):
-		return fmt.Errorf("%w: %v", proxy.ErrNotFound, err)
+		return fmt.Errorf("%w: mihomo instance not found", proxy.ErrNotFound)
 	case errors.Is(err, mihomoruntime.ErrUpstreamStatus):
+		if a.logger != nil {
+			a.logger.Warn("mihomo runtime upstream error", "op", op, "instance_id", instanceID, "error", err)
+		}
 		return fmt.Errorf("%w: %v", proxy.ErrUpstream, err)
 	default:
-		return fmt.Errorf("%w: %v", proxy.ErrUpstream, err)
+		if a.logger != nil {
+			a.logger.Warn("mihomo runtime console request failed", "op", op, "instance_id", instanceID, "error", err)
+		}
+		return fmt.Errorf("%w: mihomo controller request failed", proxy.ErrUpstream)
 	}
 }
 
@@ -300,7 +313,7 @@ func (a *proxyRuntimeConsoleAdapter) GetProxies(ctx context.Context, instanceID 
 	}
 	raw, err := a.client.GetProxies(ctx, cfg.ControllerURL, cfg.Secret)
 	if err != nil {
-		return nil, translateRuntimeError(err)
+		return nil, a.translateRuntimeError("get_proxies", instanceID, err)
 	}
 	out := make(map[string]proxy.ConsoleProxyItem, len(raw))
 	for k, v := range raw {
@@ -316,7 +329,7 @@ func (a *proxyRuntimeConsoleAdapter) GetProxy(ctx context.Context, instanceID, n
 	}
 	item, err := a.client.GetProxy(ctx, cfg.ControllerURL, cfg.Secret, name)
 	if err != nil {
-		return nil, translateRuntimeError(err)
+		return nil, a.translateRuntimeError("get_proxy", instanceID, err)
 	}
 	out := convertRuntimeProxyItem(*item)
 	return &out, nil
@@ -327,7 +340,7 @@ func (a *proxyRuntimeConsoleAdapter) SelectProxy(ctx context.Context, instanceID
 	if err != nil {
 		return err
 	}
-	return translateRuntimeError(a.client.SelectProxy(ctx, cfg.ControllerURL, cfg.Secret, group, member))
+	return a.translateRuntimeError("select_proxy", instanceID, a.client.SelectProxy(ctx, cfg.ControllerURL, cfg.Secret, group, member))
 }
 
 func (a *proxyRuntimeConsoleAdapter) DelayProxy(ctx context.Context, instanceID, name, testURL string, timeoutMS int) (int, error) {
@@ -337,7 +350,7 @@ func (a *proxyRuntimeConsoleAdapter) DelayProxy(ctx context.Context, instanceID,
 	}
 	res, err := a.client.DelayProxy(ctx, cfg.ControllerURL, cfg.Secret, name, testURL, timeoutMS)
 	if err != nil {
-		return 0, translateRuntimeError(err)
+		return 0, a.translateRuntimeError("delay_proxy", instanceID, err)
 	}
 	return res.Delay, nil
 }
@@ -349,7 +362,7 @@ func (a *proxyRuntimeConsoleAdapter) DelayGroup(ctx context.Context, instanceID,
 	}
 	res, err := a.client.DelayGroup(ctx, cfg.ControllerURL, cfg.Secret, group, testURL, timeoutMS)
 	if err != nil {
-		return nil, translateRuntimeError(err)
+		return nil, a.translateRuntimeError("delay_group", instanceID, err)
 	}
 	return res, nil
 }
@@ -361,7 +374,7 @@ func (a *proxyRuntimeConsoleAdapter) GetProxyProviders(ctx context.Context, inst
 	}
 	raw, err := a.client.GetProxyProviders(ctx, cfg.ControllerURL, cfg.Secret)
 	if err != nil {
-		return nil, translateRuntimeError(err)
+		return nil, a.translateRuntimeError("get_providers", instanceID, err)
 	}
 	out := make(map[string]proxy.ConsoleProviderItem, len(raw))
 	for k, v := range raw {
@@ -385,7 +398,7 @@ func (a *proxyRuntimeConsoleAdapter) UpdateProxyProvider(ctx context.Context, in
 	if err != nil {
 		return err
 	}
-	return translateRuntimeError(a.client.UpdateProxyProvider(ctx, cfg.ControllerURL, cfg.Secret, name))
+	return a.translateRuntimeError("update_provider", instanceID, a.client.UpdateProxyProvider(ctx, cfg.ControllerURL, cfg.Secret, name))
 }
 
 func (a *proxyRuntimeConsoleAdapter) HealthCheckProxyProvider(ctx context.Context, instanceID, name string) error {
@@ -393,7 +406,7 @@ func (a *proxyRuntimeConsoleAdapter) HealthCheckProxyProvider(ctx context.Contex
 	if err != nil {
 		return err
 	}
-	return translateRuntimeError(a.client.HealthCheckProxyProvider(ctx, cfg.ControllerURL, cfg.Secret, name))
+	return a.translateRuntimeError("healthcheck_provider", instanceID, a.client.HealthCheckProxyProvider(ctx, cfg.ControllerURL, cfg.Secret, name))
 }
 
 func (a *proxyRuntimeConsoleAdapter) GetConnectionsSnapshot(ctx context.Context, instanceID string) (*proxy.ConsoleConnectionsSnapshot, error) {
@@ -402,7 +415,7 @@ func (a *proxyRuntimeConsoleAdapter) GetConnectionsSnapshot(ctx context.Context,
 	}
 	snap, err := a.mihomoSvc.Hub().GetConnectionsSnapshot(ctx, instanceID)
 	if err != nil {
-		return nil, translateRuntimeError(err)
+		return nil, a.translateRuntimeError("get_connections", instanceID, err)
 	}
 	return convertMihomoConnectionsSnapshot(snap), nil
 }
@@ -413,7 +426,7 @@ func (a *proxyRuntimeConsoleAdapter) GetConnectionsForDeleteCheck(ctx context.Co
 	}
 	snap, err := a.mihomoSvc.Hub().GetConnectionsForDeleteCheck(ctx, instanceID)
 	if err != nil {
-		return nil, translateRuntimeError(err)
+		return nil, a.translateRuntimeError("get_connections_delete_check", instanceID, err)
 	}
 	return convertMihomoConnectionsSnapshot(snap), nil
 }
@@ -423,7 +436,7 @@ func (a *proxyRuntimeConsoleAdapter) DeleteConnection(ctx context.Context, insta
 	if err != nil {
 		return err
 	}
-	return translateRuntimeError(a.client.DeleteConnection(ctx, cfg.ControllerURL, cfg.Secret, connID))
+	return a.translateRuntimeError("delete_connection", instanceID, a.client.DeleteConnection(ctx, cfg.ControllerURL, cfg.Secret, connID))
 }
 
 func (a *proxyRuntimeConsoleAdapter) DeleteAllConnections(ctx context.Context, instanceID string) error {
@@ -431,7 +444,7 @@ func (a *proxyRuntimeConsoleAdapter) DeleteAllConnections(ctx context.Context, i
 	if err != nil {
 		return err
 	}
-	return translateRuntimeError(a.client.DeleteAllConnections(ctx, cfg.ControllerURL, cfg.Secret))
+	return a.translateRuntimeError("delete_all_connections", instanceID, a.client.DeleteAllConnections(ctx, cfg.ControllerURL, cfg.Secret))
 }
 
 func (a *proxyRuntimeConsoleAdapter) InvalidateConnectionsCache(instanceID string) {
@@ -446,7 +459,7 @@ func (a *proxyRuntimeConsoleAdapter) SubscribeLogs(instanceID, level string) ([]
 	}
 	sub, hist, err := a.logHub.Subscribe(instanceID, level)
 	if err != nil {
-		return nil, nil, translateRuntimeError(err)
+		return nil, nil, a.translateRuntimeError("subscribe_logs", instanceID, err)
 	}
 	backlog := make([]proxy.ConsoleLogEntry, 0, len(hist))
 	for _, h := range hist {

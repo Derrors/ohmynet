@@ -32,23 +32,24 @@ var (
 
 // InstanceDTO 表示对外返回的 mihomo 实例元数据（绝不含凭据明文）。
 type InstanceDTO struct {
-	ID                     string `json:"id"`
-	Name                   string `json:"name"`
-	ControllerURL          string `json:"controller_url"`
-	Secret                 string `json:"secret"`
-	SecretName             string `json:"secret_name,omitempty"`
-	ConfigPath             string `json:"config_path"`
-	ReloadPath             string `json:"reload_path"`
-	ManageConfig           bool   `json:"manage_config"`
-	AutoApplyOwned         bool   `json:"auto_apply_owned"`
-	ProxyMode              string `json:"proxy_mode"`
-	AutoApplySubscriptions bool   `json:"auto_apply_subscriptions"`
-	LastProxyApplySHA256   string `json:"last_proxy_apply_sha256,omitempty"`
-	SpeedtestURL           string `json:"speedtest_url,omitempty"`
-	Enabled                bool   `json:"enabled"`
-	CollectTraffic         bool   `json:"collect_traffic"`
-	Created                string `json:"created"`
-	Updated                string `json:"updated"`
+	ID                       string `json:"id"`
+	Name                     string `json:"name"`
+	ControllerURL            string `json:"controller_url"`
+	ControllerURLNeedsResave bool   `json:"controller_url_needs_resave,omitempty"`
+	Secret                   string `json:"secret"`
+	SecretName               string `json:"secret_name,omitempty"`
+	ConfigPath               string `json:"config_path"`
+	ReloadPath               string `json:"reload_path"`
+	ManageConfig             bool   `json:"manage_config"`
+	AutoApplyOwned           bool   `json:"auto_apply_owned"`
+	ProxyMode                string `json:"proxy_mode"`
+	AutoApplySubscriptions   bool   `json:"auto_apply_subscriptions"`
+	LastProxyApplySHA256     string `json:"last_proxy_apply_sha256,omitempty"`
+	SpeedtestURL             string `json:"speedtest_url,omitempty"`
+	Enabled                  bool   `json:"enabled"`
+	CollectTraffic           bool   `json:"collect_traffic"`
+	Created                  string `json:"created"`
+	Updated                  string `json:"updated"`
 }
 
 // OptionalString 区分 JSON 字段「未传（保留原值）」「显式传 null 或空串（清空）」与「显式传非空串（更新）」（M6）。

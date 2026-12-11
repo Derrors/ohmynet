@@ -710,3 +710,146 @@ func newLoopbackNetMgr() *netx.Manager {
 		OverrideSourceV4: netip.MustParseAddr("192.168.1.10"),
 	})
 }
+
+// TestReadOnlyClientRejectsControllerURLQueryAndFragment 覆盖 B1 #4：
+// ValidateControllerURL 与 ReadOnlyClient 对含 ?x=、?、#x、# 的 controller_url 一律拒绝且不发出任何网络请求，
+// 同时允许带反向代理子路径前缀并规范化去掉尾斜杠。
+func TestReadOnlyClientRejectsControllerURLQueryAndFragment(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":"1.19.0","meta":true}`))
+	}))
+	defer srv.Close()
+
+	// 允许带路径前缀并去掉尾斜杠
+	gotNorm, err := mihomo.ValidateControllerURL(srv.URL + "/mihomo/api/")
+	if err != nil {
+		t.Fatalf("expected path prefix allowed, got err=%v", err)
+	}
+	if strings.HasSuffix(gotNorm, "/") || !strings.HasSuffix(gotNorm, "/mihomo/api") {
+		t.Fatalf("expected normalized prefix without trailing slash, got %q", gotNorm)
+	}
+
+	client := mihomo.NewReadOnlyClient(newLoopbackNetMgr())
+	ctx := context.Background()
+
+	badURLs := []string{
+		srv.URL + "/configs?x=",
+		srv.URL + "/configs?",
+		srv.URL + "?x=1",
+		srv.URL + "?",
+		srv.URL + "#frag",
+		srv.URL + "#",
+		srv.URL + "/api?force=true#x",
+	}
+	for _, raw := range badURLs {
+		if _, err := mihomo.ValidateControllerURL(raw); err == nil {
+			t.Errorf("ValidateControllerURL(%q) expected error, got nil", raw)
+		}
+		if _, err := client.TestVersion(ctx, raw, "tok"); err == nil {
+			t.Errorf("ReadOnlyClient.TestVersion(%q) expected error, got nil", raw)
+		} else if strings.Contains(err.Error(), raw) {
+			t.Errorf("ReadOnlyClient error echoed controller URL %q: %v", raw, err)
+		}
+		if _, err := client.GetConnections(ctx, raw, "tok"); err == nil {
+			t.Errorf("ReadOnlyClient.GetConnections(%q) expected error, got nil", raw)
+		}
+		if _, err := client.DialConnections(ctx, raw, "tok"); err == nil {
+			t.Errorf("ReadOnlyClient.DialConnections(%q) expected error, got nil", raw)
+		}
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP requests sent for rejected controller URLs, got %d", got)
+	}
+}
+
+// TestLegacyStoredControllerURLWithQueryFlagsNeedsResaveAndBlocksRequests 覆盖 B1 #3：
+// 若数据库中已有历史保存的带 query controller_url，GetInstance/ListInstances 标记 controller_url_needs_resave=true，
+// TestInstance 拒绝请求且返回固定文案（不回显 URL）；重新保存合法地址后标志清零。
+func TestLegacyStoredControllerURLWithQueryFlagsNeedsResaveAndBlocksRequests(t *testing.T) {
+	var hits atomic.Int32
+	mockCtrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":"1.19.1","meta":true}`))
+	}))
+	defer mockCtrl.Close()
+
+	dataDir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(dataDir, "pb_data")})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	auditSvc := audit.NewService(app, nil)
+	km, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{DataRootDir: dataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secSvc, err := secret.NewService(app, km, auditSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := mihomo.NewService(mihomo.ServiceConfig{
+		App:     app,
+		NetMgr:  newLoopbackNetMgr(),
+		Secrets: secSvc,
+		Audit:   auditSvc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Stop)
+
+	col, err := app.FindCollectionByNameOrId("mihomo_instances")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyURL := mockCtrl.URL + "/configs?x=legacy"
+	rec := core.NewRecord(col)
+	rec.Set("name", "legacy-inst")
+	rec.Set("controller_url", legacyURL)
+	rec.Set("enabled", true)
+	if err := app.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	dto, err := svc.GetInstance(ctx, rec.Id)
+	if err != nil {
+		t.Fatalf("GetInstance: %v", err)
+	}
+	if !dto.ControllerURLNeedsResave {
+		t.Fatalf("expected controller_url_needs_resave=true for legacy query URL, got false")
+	}
+
+	testRes, err := svc.TestInstance(ctx, "admin", "127.0.0.1", rec.Id)
+	if err != nil {
+		t.Fatalf("TestInstance returned unexpected error: %v", err)
+	}
+	if testRes.OK {
+		t.Fatalf("expected TestInstance to reject legacy query URL")
+	}
+	if strings.Contains(testRes.Error, legacyURL) || strings.Contains(testRes.Error, "legacy") {
+		t.Fatalf("expected fixed error without echoing controller URL, got %q", testRes.Error)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 requests hit mock controller for legacy query URL, got %d", hits.Load())
+	}
+
+	updated, err := svc.UpdateInstance(ctx, "admin", "127.0.0.1", rec.Id, mihomo.InstanceInput{
+		ControllerURL: mockCtrl.URL,
+	})
+	if err != nil {
+		t.Fatalf("UpdateInstance with clean URL: %v", err)
+	}
+	if updated.ControllerURLNeedsResave {
+		t.Fatalf("expected controller_url_needs_resave=false after saving clean controller URL")
+	}
+}

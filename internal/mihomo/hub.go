@@ -167,6 +167,7 @@ type Hub struct {
 	fbMu       sync.Mutex
 	fbCache    map[string]fallbackConnCacheEntry
 	fbInflight map[string]*fallbackConnCall
+	fbGen      map[string]uint64 // S3：每实例缓存代数，防止失效后旧飞行请求回写过时快照
 }
 
 type instanceRunner struct {
@@ -235,6 +236,7 @@ func NewHub(opts HubOptions) *Hub {
 		statRec:           make(map[string]*atomic.Int64),
 		fbCache:           make(map[string]fallbackConnCacheEntry),
 		fbInflight:        make(map[string]*fallbackConnCall),
+		fbGen:             make(map[string]uint64),
 	}
 }
 
@@ -322,10 +324,13 @@ func (h *Hub) NotifyInstanceChanged(instanceID string) {
 	runner.triggerReload()
 }
 
-// InvalidateConnectionsCache 清除指定实例的 HTTP 连接快照回退缓存（供实例变更或关闭连接后调用）。
+// InvalidateConnectionsCache 清除指定实例的 HTTP 连接快照回退缓存并递增代数（S3），
+// 防止失效前已在飞行中的旧 controller 请求完成后覆盖新缓存。
 func (h *Hub) InvalidateConnectionsCache(instanceID string) {
 	h.fbMu.Lock()
+	h.fbGen[instanceID]++
 	delete(h.fbCache, instanceID)
+	delete(h.fbInflight, instanceID)
 	h.fbMu.Unlock()
 }
 
@@ -383,6 +388,7 @@ func (h *Hub) getConnectionsSnapshot(ctx context.Context, instanceID string, run
 		}
 	}
 
+	startGen := h.fbGen[instanceID]
 	call := &fallbackConnCall{done: make(chan struct{})}
 	h.fbInflight[instanceID] = call
 	h.fbMu.Unlock()
@@ -415,13 +421,15 @@ func (h *Hub) getConnectionsSnapshot(ctx context.Context, instanceID string, run
 		call.err = fetchErr
 
 		h.fbMu.Lock()
-		if fetchErr == nil {
+		if fetchErr == nil && h.fbGen[instanceID] == startGen {
 			h.fbCache[instanceID] = fallbackConnCacheEntry{
 				snap:      fetched,
 				fetchedAt: fetched.ReceivedAt,
 			}
 		}
-		delete(h.fbInflight, instanceID)
+		if h.fbInflight[instanceID] == call {
+			delete(h.fbInflight, instanceID)
+		}
 		h.fbMu.Unlock()
 	}()
 

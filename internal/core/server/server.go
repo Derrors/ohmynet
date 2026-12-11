@@ -693,6 +693,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 			mihomoSvc: mihomoSvc,
 			client:    mihomoRuntimeClient,
 			logHub:    mihomoLogHub,
+			logger:    logger,
 		},
 		UserLookup: func(userID string) (string, bool) {
 			rec, err := app.FindRecordById(migrations.CollectionUsers, userID)

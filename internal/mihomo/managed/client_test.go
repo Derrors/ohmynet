@@ -86,3 +86,47 @@ func TestConfigClientWhitelistEnforcement(t *testing.T) {
 		t.Fatalf("forbidden endpoints unexpectedly hit HTTP server (%d extra calls: %v)", afterHits-beforeHits, hits[beforeHits:])
 	}
 }
+
+// TestConfigClientRejectsControllerURLQueryAndFragment 覆盖 B1 #4：
+// 配置写客户端（mihomo/managed）对含 ?x=、?、#x、# 的 controller_url 一律拒绝且零网络请求。
+func TestConfigClientRejectsControllerURLQueryAndFragment(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		hits []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits = append(hits, r.Method+" "+r.URL.RequestURI())
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	c := newConfigClient(netx.NewManager(netx.Config{}))
+	ctx := context.Background()
+
+	badBaseURLs := []string{
+		srv.URL + "/configs?x=",
+		srv.URL + "/configs?",
+		srv.URL + "?x=1",
+		srv.URL + "?",
+		srv.URL + "#frag",
+		srv.URL + "#",
+	}
+	for _, base := range badBaseURLs {
+		if err := c.DoJSON(ctx, http.MethodPut, base, "/proxies/Proxy", "tok", map[string]string{"name": "A"}, nil); err == nil {
+			t.Errorf("ConfigClient PUT /proxies/Proxy with base %q expected error, got nil", base)
+		}
+		if err := c.DoJSON(ctx, http.MethodPut, base, "/configs?force=true", "tok", map[string]string{"path": "/etc/mihomo/config.yaml"}, nil); err == nil {
+			t.Errorf("ConfigClient PUT /configs?force=true with base %q expected error, got nil", base)
+		}
+		if err := c.DoJSON(ctx, http.MethodGet, base, "/proxies", "tok", nil, nil); err == nil {
+			t.Errorf("ConfigClient GET /proxies with base %q expected error, got nil", base)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hits) != 0 {
+		t.Fatalf("ConfigClient unexpectedly sent %d requests for invalid base URLs: %v", len(hits), hits)
+	}
+}

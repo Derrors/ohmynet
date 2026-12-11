@@ -43,11 +43,12 @@ func ValidateSpeedtestURL(raw string, allowEmpty bool) (string, error) {
 	if scheme != "http" && scheme != "https" {
 		return "", fmt.Errorf("%w: speedtest url scheme must be http or https", ErrInvalidInput)
 	}
-	if u.Host == "" {
+	if u.Host == "" || strings.TrimSpace(u.Hostname()) == "" {
 		return "", fmt.Errorf("%w: speedtest url must include host", ErrInvalidInput)
 	}
 	if u.User != nil {
 		return "", fmt.Errorf("%w: speedtest url must not contain userinfo", ErrInvalidInput)
 	}
+	u.Scheme = scheme
 	return u.String(), nil
 }
