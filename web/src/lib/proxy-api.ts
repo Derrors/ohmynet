@@ -943,6 +943,18 @@ export interface ConsoleLogEntry {
   payload: string;
 }
 
+export type ConsoleLogWSMessage =
+  | {
+      type: "snapshot";
+      instance_id: string;
+      level: ConsoleLogLevel;
+      entries: ConsoleLogEntry[];
+    }
+  | {
+      type: "log";
+      entry: ConsoleLogEntry;
+    };
+
 export interface ConsoleLogTicketResponse {
   ticket: string;
   expires_in: number;

@@ -398,22 +398,42 @@ describe("M4b Console, Device Subscriptions, and Apply Warnings UI", () => {
     act(() => {
       ws.emitOpen();
       ws.emitMessage({
-        seq: 1,
-        time: "2026-12-11T10:02:00Z",
-        type: "info",
-        payload: "connected via HK-01 to example.com",
+        type: "snapshot",
+        instance_id: "inst-1",
+        level: "info",
+        entries: [
+          {
+            seq: 1,
+            time: "2026-12-11T10:01:59Z",
+            type: "info",
+            payload: "backlog line from ring buffer",
+          },
+        ],
+      });
+      ws.emitMessage({
+        type: "log",
+        entry: {
+          seq: 2,
+          time: "2026-12-11T10:02:00Z",
+          type: "info",
+          payload: "connected via HK-01 to example.com",
+        },
       });
     });
+    await screen.findByText("backlog line from ring buffer");
     await screen.findByText("connected via HK-01 to example.com");
 
     // Pause blocks incoming lines
     fireEvent.click(screen.getByRole("button", { name: "暂停" }));
     act(() => {
       ws.emitMessage({
-        seq: 2,
-        time: "2026-12-11T10:02:01Z",
-        type: "warning",
-        payload: "paused-should-not-appear",
+        type: "log",
+        entry: {
+          seq: 3,
+          time: "2026-12-11T10:02:01Z",
+          type: "warning",
+          payload: "paused-should-not-appear",
+        },
       });
     });
     expect(

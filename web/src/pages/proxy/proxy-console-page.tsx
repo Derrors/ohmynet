@@ -216,10 +216,28 @@ export function ProxyConsolePage() {
         ws.onmessage = (ev) => {
           if (cancelled || logPausedRef.current) return;
           try {
-            const parsed = JSON.parse(String(ev.data)) as ConsoleLogEntry;
-            if (parsed && typeof parsed.payload === "string") {
+            const parsed = JSON.parse(String(ev.data)) as
+              | { type?: string; entries?: ConsoleLogEntry[]; entry?: ConsoleLogEntry; payload?: string }
+              | null;
+            if (!parsed || typeof parsed !== "object") return;
+            if (parsed.type === "snapshot" && Array.isArray(parsed.entries)) {
+              const valid = parsed.entries.filter(
+                (item): item is ConsoleLogEntry =>
+                  Boolean(item) && typeof item.payload === "string",
+              );
+              setLogEntries(
+                valid.length > MAX_LOG_LINES
+                  ? valid.slice(valid.length - MAX_LOG_LINES)
+                  : valid,
+              );
+            } else if (
+              parsed.type === "log" &&
+              parsed.entry &&
+              typeof parsed.entry.payload === "string"
+            ) {
+              const entry = parsed.entry;
               setLogEntries((prev) => {
-                const next = [...prev, parsed];
+                const next = [...prev, entry];
                 return next.length > MAX_LOG_LINES
                   ? next.slice(next.length - MAX_LOG_LINES)
                   : next;
