@@ -41,6 +41,7 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.POST("/api/exposures/{id}/plans/{planId}/apply", s.handleApplyExposurePlan).Bind(auth.RequireRole(auth.RoleAdmin))
 	se.Router.GET("/api/exposures/{id}/jobs", s.handleListExposureJobs).Bind(auth.RequireUser())
 	se.Router.POST("/api/exposures/{id}/health", s.handleRefreshExposureHealth).Bind(auth.RequireRole(auth.RoleAdmin))
+	se.Router.POST("/api/exposures/{id}/mihomo-sync", s.handleRetryMihomoSync).Bind(auth.RequireRole(auth.RoleAdmin))
 }
 
 func (s *Service) handleListServices(e *core.RequestEvent) error {
@@ -194,6 +195,21 @@ func (s *Service) handleGetJob(e *core.RequestEvent) error {
 func (s *Service) handleRefreshExposureHealth(e *core.RequestEvent) error {
 	item, err := s.RefreshExposureStatus(e.Request.Context(), e.Request.PathValue("id"))
 	if err != nil {
+		return writeExposureError(e, err)
+	}
+	return e.JSON(http.StatusOK, item)
+}
+
+func (s *Service) handleRetryMihomoSync(e *core.RequestEvent) error {
+	item, err := s.RetryMihomoSync(e.Request.Context(), actorFromReq(e), e.RealIP(), e.Request.PathValue("id"))
+	if err != nil {
+		if item != nil {
+			return e.JSON(http.StatusBadGateway, map[string]any{
+				"code":     http.StatusBadGateway,
+				"message":  err.Error(),
+				"exposure": item,
+			})
+		}
 		return writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)

@@ -11,6 +11,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/ddns"
+	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -64,13 +65,13 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, exposureID, planID s
 	dnsChecks := append([]plannedDNSCheck(nil), pending.dnsChecks...)
 	s.plansMu.Unlock()
 
-	// 重算 plan_fingerprint，校验 Exposure / Service / owned 对象未在预览后发生变化（§4.4）
+	// 重算 plan_fingerprint，校验 Exposure / Service / 派生 agent 配置 / 复用证书 / owned 对象未在预览后发生变化（§4.4 / S1）
 	owner := OwnerKey(expRec.Id)
 	ownedCerts, ownedRoutes, ownedProxies, ownedDNS, err := s.snapshotOwnerResources(ctx, owner)
 	if err != nil {
 		return nil, err
 	}
-	currentFP := computeExposureFingerprint(expRec, svcRec, ownedCerts, ownedRoutes, ownedProxies, ownedDNS)
+	currentFP := s.computeExposureFingerprint(ctx, expRec, svcRec, ownedCerts, ownedRoutes, ownedProxies, ownedDNS)
 	if currentFP != pending.fingerprint {
 		return nil, ErrPlanFingerprintMismatch
 	}
@@ -96,12 +97,14 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, exposureID, planID s
 					})
 					continue
 				}
-				// 已显式 confirm_overwrite=true：按 Apply 时刻最新远端状态更新 Change，保证回滚恢复到真实原值
+				// 已显式 confirm_overwrite=true：按 Apply 时刻最新远端状态更新 Change 与 ExistingRemote，保证 B1 校验 ID 一致且回滚恢复原值
 				if chk.ChangeIndex >= 0 && chk.ChangeIndex < len(planCopy.Changes) {
 					chg := &planCopy.Changes[chk.ChangeIndex]
 					if afterSt, ok := chg.After.(*ddns.ChangeState); ok && afterSt != nil {
 						afterCopy := *afterSt
 						afterCopy.RemoteID = remote.ID
+						remoteCopy := *remote
+						afterCopy.ExistingRemote = &remoteCopy
 						chg.Op = reconcile.OpUpdate
 						chg.Before = &ddns.ChangeState{
 							ProviderID:   afterCopy.ProviderID,
@@ -120,12 +123,13 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, exposureID, planID s
 					}
 				}
 			} else if chk.PreviewHadRemote {
-				// 预览时远端存在、Apply 时已被外部删除：转为 OpCreate
+				// 预览时远端存在、Apply 时已被外部删除：转为 OpCreate 并清除 ExistingRemote
 				if chk.ChangeIndex >= 0 && chk.ChangeIndex < len(planCopy.Changes) {
 					chg := &planCopy.Changes[chk.ChangeIndex]
 					if afterSt, ok := chg.After.(*ddns.ChangeState); ok && afterSt != nil {
 						afterCopy := *afterSt
 						afterCopy.RemoteID = ""
+						afterCopy.ExistingRemote = nil
 						chg.Op = reconcile.OpCreate
 						chg.Before = nil
 						chg.After = &afterCopy
@@ -264,12 +268,38 @@ func (s *Service) runApplyJob(
 		return
 	}
 
+	// D3 / M3：先在 Apply 成功后执行 mihomo OwnerSync（不进入 Exposure 回滚链，但失败必须反映在状态与 health 中）
+	var mihomoSyncNote string
+	if s.mihomoManaged != nil {
+		if pending.action == PlanActionDelete || pending.action == PlanActionDisable || !mihomoLink {
+			syncRes, mErr := s.mihomoManaged.OwnerSync(ctx, SystemActorExposure, owner, nil)
+			if errMsg := extractMihomoSyncError(syncRes, mErr); errMsg != "" {
+				mihomoSyncNote = truncateErr(errMsg)
+				s.logger.Warn("exposure mihomo clear owner sync failed", "owner", owner, "error", errMsg)
+			}
+		} else {
+			syncRes, mErr := s.mihomoManaged.OwnerSync(ctx, SystemActorExposure, owner, mihomoEntriesForExposure(hostname))
+			if errMsg := extractMihomoSyncError(syncRes, mErr); errMsg != "" {
+				mihomoSyncNote = truncateErr(errMsg)
+				s.logger.Warn("exposure mihomo owner sync failed", "owner", owner, "error", errMsg)
+			}
+		}
+	}
+
 	// 执行成功：更新或删除 Exposure 记录
+	var deleteRecordErr error
 	switch pending.action {
 	case PlanActionDelete:
 		if freshExp, fErr := s.findExposureRecord(exposureID); fErr == nil {
 			if delErr := s.app.Delete(freshExp); delErr != nil {
-				s.logger.Warn("failed to delete exposure record after plan succeeded", "exposure_id", exposureID, "error", delErr)
+				// M7 #2：不能只写日志而让 Exposure 一直卡在 applying；明确标为 error 并让 job 体现该故障。
+				deleteRecordErr = delErr
+				errText := truncateErr("managed resources removed, but failed to delete exposure record: " + delErr.Error())
+				s.logger.Error("failed to delete exposure record after plan succeeded", "exposure_id", exposureID, "error", delErr)
+				freshExp.Set("enabled", false)
+				freshExp.Set("status", StatusError)
+				freshExp.Set("last_error", errText)
+				_ = s.app.Save(freshExp)
 			}
 		}
 
@@ -280,12 +310,14 @@ func (s *Service) runApplyJob(
 			freshExp.Set("last_error", "")
 			freshExp.Set("last_applied_at", finishedAt)
 			detail := &ExposureStatusDetail{
-				CheckedAt: finishedAt,
+				CheckedAt:       finishedAt,
+				AppliedHostname: "",
+				MihomoSyncError: mihomoSyncNote,
 			}
 			freshExp.Set("status_detail", encodeJSON(detail))
 			if svcRec, sErr := s.findServiceRecord(freshExp.GetString("service")); sErr == nil {
 				if c, rt, px, dn, snapErr := s.snapshotOwnerResources(ctx, owner); snapErr == nil {
-					freshExp.Set("plan_fingerprint", computeExposureFingerprint(freshExp, svcRec, c, rt, px, dn))
+					freshExp.Set("plan_fingerprint", s.computeExposureFingerprint(ctx, freshExp, svcRec, c, rt, px, dn))
 				}
 			}
 			_ = s.app.Save(freshExp)
@@ -303,44 +335,54 @@ func (s *Service) runApplyJob(
 			if detail == nil {
 				detail = &ExposureStatusDetail{}
 			}
+			// M5：记录已生效的 hostname（而非未 Apply 的编辑值）；M3：记录本次 OwnerSync 成败。
+			detail.AppliedHostname = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
 			detail.ReusedCertID = pending.reusedCertID
+			detail.MihomoSyncError = mihomoSyncNote
 			if svcChanged {
 				detail.NeedsReplan = "service_changed"
 				freshExp.Set("status", StatusPending)
 			} else {
 				detail.NeedsReplan = ""
-				freshExp.Set("status", StatusActive)
+				if mihomoSyncNote != "" {
+					freshExp.Set("status", StatusDegraded)
+				} else {
+					freshExp.Set("status", StatusActive)
+				}
 			}
 			freshExp.Set("status_detail", encodeJSON(detail))
 			if svcRec, sErr := s.findServiceRecord(freshExp.GetString("service")); sErr == nil {
 				if c, rt, px, dn, snapErr := s.snapshotOwnerResources(ctx, owner); snapErr == nil {
-					freshExp.Set("plan_fingerprint", computeExposureFingerprint(freshExp, svcRec, c, rt, px, dn))
+					freshExp.Set("plan_fingerprint", s.computeExposureFingerprint(ctx, freshExp, svcRec, c, rt, px, dn))
 				}
 			}
 			_ = s.app.Save(freshExp)
 		}
 	}
 
-	// D3：Apply 成功后执行 mihomo OwnerSync（不进入 Exposure 回滚链，失败仅记日志告警）
-	var mihomoSyncNote string
-	if s.mihomoManaged != nil {
-		if pending.action == PlanActionDelete || pending.action == PlanActionDisable || !mihomoLink {
-			if _, mErr := s.mihomoManaged.OwnerSync(ctx, SystemActorExposure, owner, nil); mErr != nil {
-				mihomoSyncNote = truncateErr(mErr.Error())
-				s.logger.Warn("exposure mihomo clear owner sync failed", "owner", owner, "error", mErr)
-			}
-		} else {
-			if _, mErr := s.mihomoManaged.OwnerSync(ctx, SystemActorExposure, owner, mihomoEntriesForExposure(hostname)); mErr != nil {
-				mihomoSyncNote = truncateErr(mErr.Error())
-				s.logger.Warn("exposure mihomo owner sync failed", "owner", owner, "error", mErr)
-			}
-		}
-	}
-
-	// §4.3：刷新 traffic 模块自有域名缓存
+	// §4.3 / M5：Apply、禁用、删除落库后刷新 traffic 模块自有域名缓存
 	s.notifyOwnDomainsChanged()
 
-	// §6：Apply 成功后按联动项刷新一次只读状态
+	if deleteRecordErr != nil {
+		errText := truncateErr("managed resources removed, but failed to delete exposure record: " + deleteRecordErr.Error())
+		s.finalizeJobRecord(jobID, JobStatusFailed, res, errText, finishedAt)
+		s.recordAudit(ctx, audit.Event{
+			Actor:  actor,
+			Action: "exposure." + pending.action,
+			Target: exposureID,
+			Result: audit.ResultError,
+			Detail: map[string]any{
+				"job_id":   jobID,
+				"plan_id":  pending.id,
+				"hostname": hostname,
+				"error":    errText,
+			},
+			IP: ip,
+		})
+		return
+	}
+
+	// §6：Apply 成功后按联动项刷新一次只读状态（含 M3 按 owner 核对 mihomo 状态）
 	if pending.action == PlanActionApply || pending.action == PlanActionEnable {
 		if pending.resolvedStrategy == StrategyFRP || pending.resolvedStrategy == StrategyHybrid {
 			s.waitBrieflyForFRPProxyOnline(ctx, owner)
@@ -529,6 +571,91 @@ func truncateErr(msg string) string {
 		return trimmed[:3800] + "..."
 	}
 	return trimmed
+}
+
+func extractMihomoSyncError(res *managed.OwnerSyncResult, err error) string {
+	var parts []string
+	if err != nil {
+		parts = append(parts, err.Error())
+	}
+	if res != nil {
+		for _, inst := range res.Instances {
+			if inst.SyncError != "" {
+				parts = append(parts, fmt.Sprintf("%s: %s", inst.InstanceName, inst.SyncError))
+			}
+			if inst.PlanError != "" {
+				parts = append(parts, fmt.Sprintf("%s plan: %s", inst.InstanceName, inst.PlanError))
+			}
+			if inst.ApplyError != "" {
+				parts = append(parts, fmt.Sprintf("%s apply: %s", inst.InstanceName, inst.ApplyError))
+			}
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+// RetryMihomoSync 单独重试该 Exposure 的 mihomo OwnerSync（不重建或重跑 Exposure 聚合 Plan，M3d M3）。
+func (s *Service) RetryMihomoSync(ctx context.Context, actor, ip, exposureID string) (*ExposureDTO, error) {
+	unlock := s.lockExposure(exposureID)
+	defer unlock()
+
+	expRec, err := s.findExposureRecord(exposureID)
+	if err != nil {
+		return nil, err
+	}
+	st := expRec.GetString("status")
+	if st == StatusApplying {
+		return nil, ErrApplyInProgress
+	}
+	if !expRec.GetBool("enabled") || st == StatusDraft || st == StatusDisabled {
+		return nil, fmt.Errorf("%w: exposure is not enabled; apply exposure first", ErrInvalidInput)
+	}
+	if s.mihomoManaged == nil {
+		return nil, fmt.Errorf("%w: mihomo managed config service is unavailable", ErrPrecheckFailed)
+	}
+
+	owner := OwnerKey(expRec.Id)
+	detail := decodeStatusDetail(expRec.GetString("status_detail"))
+	if detail == nil {
+		detail = &ExposureStatusDetail{}
+	}
+	host := detail.AppliedHostname
+	if host == "" {
+		host = expRec.GetString("hostname")
+	}
+
+	var entries []managed.OwnerEntrySpec
+	if expRec.GetBool("mihomo_link") {
+		entries = mihomoEntriesForExposure(host)
+	}
+	syncRes, mErr := s.mihomoManaged.OwnerSync(ctx, SystemActorExposure, owner, entries)
+	syncErrMsg := truncateErr(extractMihomoSyncError(syncRes, mErr))
+	detail.MihomoSyncError = syncErrMsg
+	expRec.Set("status_detail", encodeJSON(detail))
+	_ = s.app.Save(expRec)
+
+	s.refreshExposureStatusLocked(ctx, expRec, st == StatusPending)
+
+	auditRes := audit.ResultOK
+	auditDetail := map[string]any{"hostname": host, "mihomo_link": expRec.GetBool("mihomo_link")}
+	if syncErrMsg != "" {
+		auditRes = audit.ResultError
+		auditDetail["error"] = syncErrMsg
+	}
+	s.recordAudit(ctx, audit.Event{
+		Actor:  actor,
+		Action: "exposure.mihomo_sync",
+		Target: expRec.Id,
+		Result: auditRes,
+		Detail: auditDetail,
+		IP:     ip,
+	})
+
+	dto := s.exposureRecordToDTO(ctx, expRec)
+	if syncErrMsg != "" {
+		return &dto, fmt.Errorf("mihomo owner sync failed: %s", syncErrMsg)
+	}
+	return &dto, nil
 }
 
 var _ = errors.New

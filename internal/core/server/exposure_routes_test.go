@@ -78,6 +78,7 @@ func TestM3dExposureRoutesRBACAndFakeDebugRouteDisabled(t *testing.T) {
 		{http.MethodPost, "/api/exposures/nonexistent/plan", `{"action":"apply"}`},
 		{http.MethodPost, "/api/exposures/nonexistent/plans/p1/apply", `{}`},
 		{http.MethodPost, "/api/exposures/nonexistent/health", ``},
+		{http.MethodPost, "/api/exposures/nonexistent/mihomo-sync", ``},
 		{http.MethodPost, "/api/exposures/orphans/plan", `{}`},
 		{http.MethodPost, "/api/exposures/orphans/plans/p1/apply", ``},
 	}

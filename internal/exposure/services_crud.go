@@ -178,17 +178,21 @@ func (s *Service) UpdateService(ctx context.Context, actor, ip, id string, in Se
 	return &dto, nil
 }
 
-// DeleteService 删除内网服务；若被任何 Exposure 引用，返回 409 ReferenceError 并列出引用方（§2.1）。
+// DeleteService 删除内网服务；若被任何 Exposure 引用，返回 409 ReferenceError 并列出引用方（§2.1 / S2）。
 func (s *Service) DeleteService(ctx context.Context, actor, ip, id string) error {
+	s.svcRefMu.Lock()
 	rec, err := s.findServiceRecord(id)
 	if err != nil {
+		s.svcRefMu.Unlock()
 		return err
 	}
 	refExps, err := s.findExposuresByService(rec.Id)
 	if err != nil {
+		s.svcRefMu.Unlock()
 		return err
 	}
 	if len(refExps) > 0 {
+		s.svcRefMu.Unlock()
 		items := make([]ReferenceItem, 0, len(refExps))
 		for _, exp := range refExps {
 			items = append(items, ReferenceItem{
@@ -202,8 +206,10 @@ func (s *Service) DeleteService(ctx context.Context, actor, ip, id string) error
 
 	name := rec.GetString("name")
 	if err := s.app.Delete(rec); err != nil {
+		s.svcRefMu.Unlock()
 		return fmt.Errorf("delete service: %w", err)
 	}
+	s.svcRefMu.Unlock()
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: "exposure.service.delete",

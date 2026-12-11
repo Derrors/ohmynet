@@ -65,7 +65,7 @@ func (s *Service) PreviewPlan(ctx context.Context, actor, exposureID, rawAction 
 		return nil, err
 	}
 
-	fingerprint := computeExposureFingerprint(expRec, svcRec, ownedCerts, ownedRoutes, ownedProxies, ownedDNS)
+	fingerprint := s.computeExposureFingerprint(ctx, expRec, svcRec, ownedCerts, ownedRoutes, ownedProxies, ownedDNS)
 
 	switch action {
 	case PlanActionDisable, PlanActionDelete:
@@ -703,9 +703,12 @@ func (s *Service) buildApplyPlan(
 			}
 
 		case existingLocal == nil && remote != nil:
-			// 远端存在非 ohmynet 管理的同名同类型记录（A3）：标记覆盖，Before.Owner 置空以使回滚时恢复远端并移除本地记录。
+			// 远端存在非 ohmynet 管理的同名同类型记录（A3 / B1）：标记覆盖，携带 ExistingRemote 与 Before(Owner="")，
+			// 使 Apply 校验 ID 一致性且回滚时恢复原值并移除本地记录。
 			overwrites = true
 			prevVal = remote.Value
+			remoteCopy := *remote
+			after.ExistingRemote = &remoteCopy
 			before := &ddns.ChangeState{
 				ProviderID:   d.spec.ProviderID,
 				ProviderType: d.providerType,
@@ -1244,9 +1247,10 @@ func (s *Service) snapshotOwnerResources(ctx context.Context, owner string) (
 	return certs, routes, proxies, records, nil
 }
 
-// computeExposureFingerprint 计算 Exposure、Service 与相关模块所有者对象的稳定 SHA-256 摘要（§4.4）。
+// computeExposureFingerprint 计算 Exposure、Service、派生 agent 配置、被复用证书与相关模块所有者对象的稳定 SHA-256 摘要（§4.4 / S1）。
 // 绝不包含任何密钥明文，仅包含配置字段、secret ID 和受管对象元数据。
-func computeExposureFingerprint(
+func (s *Service) computeExposureFingerprint(
+	ctx context.Context,
 	expRec, svcRec *core.Record,
 	certs []acme.CertificateDTO,
 	routes []ingress.RouteDTO,
@@ -1336,6 +1340,29 @@ func computeExposureFingerprint(
 			dnsTupleKey(dList[j].Prov, dList[j].Zone, dList[j].Name, dList[j].Type)
 	})
 
+	// S1：将从 agent 派生的公网 IP / vhost 端口以及可能被复用的外部有效证书一并纳入指纹，避免预览后漂移。
+	var derivedFRP map[string]any
+	if frpInfo := s.resolveFRPInfoFromRecord(ctx, expRec); frpInfo != nil && frpInfo.agentLinked {
+		derivedFRP = map[string]any{
+			"agent_id":         frpInfo.agentID,
+			"public_ipv4":      frpInfo.publicIPv4,
+			"public_ipv6":      frpInfo.publicIPv6,
+			"vhost_https_port": frpInfo.vhostHTTPSPort,
+			"vhost_http_port":  frpInfo.vhostHTTPPort,
+		}
+	}
+	var coveringCert map[string]any
+	if expRec.GetString("tls_mode") == TLSModeACME && s.acme != nil {
+		if cov, cErr := s.acme.FindCoveringCertificate(ctx, expRec.GetString("hostname")); cErr == nil && cov != nil {
+			coveringCert = map[string]any{
+				"id":        cov.ID,
+				"owned_by":  cov.OwnedBy,
+				"status":    cov.Status,
+				"not_after": cov.NotAfter,
+			}
+		}
+	}
+
 	payload := map[string]any{
 		"exposure": map[string]any{
 			"id":                   expRec.Id,
@@ -1370,10 +1397,12 @@ func computeExposureFingerprint(
 			"port":                     svcRec.GetInt("port"),
 			"upstream_tls_skip_verify": svcRec.GetBool("upstream_tls_skip_verify"),
 		},
-		"certs":   cList,
-		"routes":  rList,
-		"proxies": pList,
-		"dns":     dList,
+		"derived_frp":   derivedFRP,
+		"covering_cert": coveringCert,
+		"certs":         cList,
+		"routes":        rList,
+		"proxies":       pList,
+		"dns":           dList,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)

@@ -224,12 +224,13 @@ type NetdiagInspector interface {
 	InboundIPv6Port(port int) (open bool, checkedAt time.Time, ok bool)
 }
 
-// MihomoManagedSyncer 定义 exposure 同步 mihomo DIRECT/fake-ip-filter 托管条目与只读状态的接口（D3 / §6）。
+// MihomoManagedSyncer 定义 exposure 同步 mihomo DIRECT/fake-ip-filter 托管条目与只读状态的接口（D3 / §6 / M3）。
 type MihomoManagedSyncer interface {
 	OwnerSync(ctx context.Context, actor, owner string, entries []managed.OwnerEntrySpec) (*managed.OwnerSyncResult, error)
 	OwnerSyncInstance(ctx context.Context, actor, instanceID, owner string, entries []managed.OwnerEntrySpec) (*managed.OwnerSyncInstanceResult, error)
 	ListOwnersByPrefix(ctx context.Context, prefix string) ([]string, error)
 	ManagedStatusSummary(ctx context.Context) (*managed.ManagedStatusSummary, error)
+	OwnerManagedStatus(ctx context.Context, owner string, expected []managed.OwnerEntrySpec) (*managed.OwnerEntryStatus, error)
 }
 
 // -----------------------------------------------------------------------------
@@ -278,9 +279,11 @@ type ComponentHealth struct {
 // ExposureStatusDetail 按联动项分别记录 Exposure 的最新状态与提示（§6）。
 type ExposureStatusDetail struct {
 	CheckedAt         string           `json:"checked_at,omitempty"`
+	AppliedHostname   string           `json:"applied_hostname,omitempty"`
 	NeedsReplan       string           `json:"needs_replan,omitempty"`
 	SuggestReplan     string           `json:"suggest_replan,omitempty"`
 	ReusedCertID      string           `json:"reused_cert_id,omitempty"`
+	MihomoSyncError   string           `json:"mihomo_sync_error,omitempty"`
 	Certificate       *ComponentHealth `json:"certificate,omitempty"`
 	Ingress           *ComponentHealth `json:"ingress,omitempty"`
 	Tunnel            *ComponentHealth `json:"tunnel,omitempty"`

@@ -140,34 +140,52 @@ type Service struct {
 	instLocksMu sync.Mutex
 	instLocks   map[string]*sync.RWMutex
 
-	// ownDomainsMu 缓存当前已启用 Exposure 的自有服务域名集合（M3d §3），Exposure 变更时失效。
-	ownDomainsMu     sync.RWMutex
-	ownDomainSrc     OwnDomainSource
-	ownDomainsCache  map[string]struct{}
-	ownDomainsLoaded bool
+	// ownDomainsMu 缓存当前已启用 Exposure 的自有服务域名集合（M3d §3 / M6），
+	// 通过代计数器防并发失效回填旧值，并附 5 分钟兜底 TTL。
+	ownDomainsMu        sync.RWMutex
+	ownDomainSrc        OwnDomainSource
+	ownDomainsCache     map[string]struct{}
+	ownDomainsLoaded    bool
+	ownDomainsGen       uint64
+	ownDomainsExpiresAt time.Time
 }
 
-// SetOwnDomainSource 注入自有服务域名数据源（由 exposure.Service 提供）并清空旧缓存（M3d §3）。
+const ownDomainsCacheTTL = 5 * time.Minute
+
+func (s *Service) nowTime() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
+}
+
+// SetOwnDomainSource 注入自有服务域名数据源（由 exposure.Service 提供）并清空旧缓存（M3d §3 / M6）。
 func (s *Service) SetOwnDomainSource(src OwnDomainSource) {
 	s.ownDomainsMu.Lock()
 	s.ownDomainSrc = src
 	s.ownDomainsCache = nil
 	s.ownDomainsLoaded = false
+	s.ownDomainsExpiresAt = time.Time{}
+	s.ownDomainsGen++
 	s.ownDomainsMu.Unlock()
 }
 
-// InvalidateOwnDomains 在 Exposure 启用/禁用/删除/改域名后失效自有域名内存缓存（M3d §3）。
+// InvalidateOwnDomains 在 Exposure 启用/禁用/删除/改域名后失效自有域名内存缓存（M3d §3 / M6）。
 func (s *Service) InvalidateOwnDomains() {
 	s.ownDomainsMu.Lock()
 	s.ownDomainsCache = nil
 	s.ownDomainsLoaded = false
+	s.ownDomainsExpiresAt = time.Time{}
+	s.ownDomainsGen++
 	s.ownDomainsMu.Unlock()
 }
 
 func (s *Service) getOwnDomains(ctx context.Context) map[string]struct{} {
+	now := s.nowTime()
 	s.ownDomainsMu.RLock()
 	src := s.ownDomainSrc
-	if s.ownDomainsLoaded {
+	gen := s.ownDomainsGen
+	if s.ownDomainsLoaded && now.Before(s.ownDomainsExpiresAt) {
 		cached := s.ownDomainsCache
 		s.ownDomainsMu.RUnlock()
 		return cached
@@ -190,10 +208,11 @@ func (s *Service) getOwnDomains(ctx context.Context) map[string]struct{} {
 		}
 	}
 	s.ownDomainsMu.Lock()
-	// 仅在仍绑定同一个数据源时回填缓存
-	if s.ownDomainSrc == src && !s.ownDomainsLoaded {
+	// M6：仅当数据源未切换且代计数未变化（期间无并发失效）时才回填缓存，防止回填旧值。
+	if s.ownDomainSrc == src && s.ownDomainsGen == gen {
 		s.ownDomainsCache = norm
 		s.ownDomainsLoaded = true
+		s.ownDomainsExpiresAt = s.nowTime().Add(ownDomainsCacheTTL)
 	}
 	s.ownDomainsMu.Unlock()
 	return norm

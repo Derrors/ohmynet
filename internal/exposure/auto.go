@@ -222,12 +222,21 @@ func (s *Service) resolveAutoStrategy(ctx context.Context, expRec *core.Record, 
 
 	switch {
 	case v6.available && frp.available:
-		if frp.vhostPort == v6.selectedPort {
+		// M3d §5.2 修订（M4）：在已确认 open 的 direct 端口中，若存在等于 frps vhostHTTPSPort 的端口，
+		// 优先取它作为 ipv6_port（得到 hybrid）；否则按配置顺序取第一个 open 端口作为提示。
+		matchedPort := 0
+		for _, p := range v6.openPorts {
+			if p == frp.vhostPort {
+				matchedPort = p
+				break
+			}
+		}
+		if matchedPort > 0 {
 			out.resolvedStrategy = StrategyHybrid
-			out.ipv6Port = v6.selectedPort
+			out.ipv6Port = matchedPort
 			out.resolveReason = fmt.Sprintf(
 				"IPv6 直连（端口 %d）与 frp（%s，vhostHTTPSPort=%d）均可用且端口一致，已选择 hybrid 双栈策略",
-				v6.selectedPort, frpInfo.serverName, frp.vhostPort,
+				matchedPort, frpInfo.serverName, frp.vhostPort,
 			)
 			return out, nil
 		}

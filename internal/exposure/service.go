@@ -113,6 +113,10 @@ type Service struct {
 	expLocksMu sync.Mutex
 	expLocks   map[string]*sync.Mutex
 
+	// svcRefMu 防止 DeleteService 与 CreateExposure/UpdateExposure 并发产生悬空 service 引用（M3d S2）。
+	// 锁序：始终在 expLocks 之后获取，DeleteService 不获取 expLocks，无死锁环。
+	svcRefMu sync.RWMutex
+
 	plansMu     sync.Mutex
 	plans       map[string]*pendingExposurePlan
 	orphanPlans map[string]*pendingOrphanPlan
@@ -294,7 +298,8 @@ func (s *Service) Stop() {
 	}
 }
 
-// EnabledHostnames 实现 traffic.OwnDomainSource：返回所有已启用 Exposure 的小写域名集合（M3d §3）。
+// EnabledHostnames 实现 traffic.OwnDomainSource：仅返回已生效（最近一次成功 Apply 写入）的小写域名集合（M3d §3 / M5）。
+// 未 Apply 的草稿或已修改但尚未重新 Apply 的期望域名不会提前混入集合，确保自有服务标注与真实运行路径一致。
 func (s *Service) EnabledHostnames(_ context.Context) (map[string]struct{}, error) {
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
 	if err != nil {
@@ -306,7 +311,15 @@ func (s *Service) EnabledHostnames(_ context.Context) (map[string]struct{}, erro
 	}
 	out := make(map[string]struct{}, len(recs))
 	for _, r := range recs {
-		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(r.GetString("hostname")), "."))
+		st := r.GetString("status")
+		if st != StatusActive && st != StatusDegraded && st != StatusPending {
+			continue
+		}
+		detail := decodeStatusDetail(r.GetString("status_detail"))
+		if detail == nil {
+			continue
+		}
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(detail.AppliedHostname), "."))
 		if h != "" {
 			out[h] = struct{}{}
 		}
@@ -315,7 +328,7 @@ func (s *Service) EnabledHostnames(_ context.Context) (map[string]struct{}, erro
 }
 
 // OnMihomoInstanceChanged 监听 mihomo 实例变更钩子：
-// 当实例 manage_config=true 时，将所有已启用且开启 mihomo_link 的 Exposure 条目同步到该实例（M3d §3）。
+// 当实例 manage_config=true 时，将所有已启用且开启 mihomo_link 的 Exposure 已生效域名条目同步到该实例（M3d §3 / M5）。
 func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 	if s.mihomoManaged == nil || !dto.ManageConfig {
 		return
@@ -339,7 +352,11 @@ func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 		if st != StatusActive && st != StatusDegraded && st != StatusPending {
 			continue
 		}
-		entries := mihomoEntriesForExposure(r.GetString("hostname"))
+		host := r.GetString("hostname")
+		if detail := decodeStatusDetail(r.GetString("status_detail")); detail != nil && detail.AppliedHostname != "" {
+			host = detail.AppliedHostname
+		}
+		entries := mihomoEntriesForExposure(host)
 		if _, err := s.mihomoManaged.OwnerSyncInstance(ctx, SystemActorExposure, dto.ID, OwnerKey(r.Id), entries); err != nil {
 			s.logger.Warn("backfill exposure mihomo entries on instance failed",
 				"instance_id", dto.ID,

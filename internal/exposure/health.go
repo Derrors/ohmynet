@@ -72,8 +72,14 @@ func (s *Service) refreshExposureStatusLocked(ctx context.Context, expRec *core.
 		SimpleModeWarning: tlsMode == TLSModePassthrough || tlsMode == TLSModeNone,
 	}
 	if prevDetail != nil {
+		detail.AppliedHostname = prevDetail.AppliedHostname
 		detail.NeedsReplan = prevDetail.NeedsReplan
 		detail.ReusedCertID = prevDetail.ReusedCertID
+		detail.MihomoSyncError = prevDetail.MihomoSyncError
+	}
+	effectiveHost := detail.AppliedHostname
+	if effectiveHost == "" {
+		effectiveHost = hostname
 	}
 
 	var degradedReasons []string
@@ -84,33 +90,32 @@ func (s *Service) refreshExposureStatusLocked(ctx context.Context, expRec *core.
 	}
 
 	// 1. 证书健康检查（含复用证书被删除/失效检测，M3d D6 / §6）
-	detail.Certificate = s.checkCertificateHealth(ctx, owner, hostname, tlsMode, detail.ReusedCertID)
+	detail.Certificate = s.checkCertificateHealth(ctx, owner, effectiveHost, tlsMode, detail.ReusedCertID)
 	if detail.Certificate != nil && detail.Certificate.Status == StatusDegraded {
 		addDegraded("certificate: " + detail.Certificate.Message)
 	}
 
 	// 2. Ingress 路由健康检查（§6）
-	detail.Ingress = s.checkIngressHealth(ctx, owner, hostname, tlsMode)
+	detail.Ingress = s.checkIngressHealth(ctx, owner, effectiveHost, tlsMode)
 	if detail.Ingress != nil && detail.Ingress.Status == StatusDegraded {
 		addDegraded("ingress: " + detail.Ingress.Message)
 	}
 
 	// 3. FRP 代理健康检查（§6）
 	frpInfo := s.resolveFRPInfoFromRecord(ctx, expRec)
-	detail.Tunnel = s.checkTunnelHealth(ctx, owner, hostname, resolvedStrategy, expRec.GetString("frp_server"))
+	detail.Tunnel = s.checkTunnelHealth(ctx, owner, effectiveHost, resolvedStrategy, expRec.GetString("frp_server"))
 	if detail.Tunnel != nil && detail.Tunnel.Status == StatusDegraded {
 		addDegraded("frp: " + detail.Tunnel.Message)
 	}
 
 	// 4. DNS 记录健康检查（§6）
-	detail.DNS = s.checkDNSHealth(ctx, expRec, owner, hostname, resolvedStrategy, frpInfo)
+	detail.DNS = s.checkDNSHealth(ctx, expRec, owner, effectiveHost, resolvedStrategy, frpInfo)
 	if detail.DNS != nil && detail.DNS.Status == StatusDegraded {
 		addDegraded("dns: " + detail.DNS.Message)
 	}
 
-	// 5. Mihomo 托管块只读状态检查（§6：只读托管块状态，不写）
-	detail.Mihomo = s.checkMihomoHealth(ctx, expRec.GetBool("mihomo_link"))
-	// 注意：mihomo 有待确认变更提示给用户处理，不强行标记整个暴露为 error，但若 mihomo_link=true 且有未应用托管块可标注 pending（§6："只要有一项不符合期望，状态就是 degraded" 针对核心路径，mihomo 待确认按 §6 也明确告知）
+	// 5. Mihomo 托管块按 owner 只读状态检查（§6 / M3：核对本 Exposure 条目是否存在且已应用）
+	detail.Mihomo = s.checkMihomoHealth(ctx, owner, effectiveHost, expRec.GetBool("mihomo_link"), detail.MihomoSyncError)
 	if detail.Mihomo != nil && detail.Mihomo.Status == StatusDegraded {
 		addDegraded("mihomo: " + detail.Mihomo.Message)
 	}
@@ -390,28 +395,46 @@ func (s *Service) expectedNASIPv6ForHealth(ctx context.Context, expRec *core.Rec
 	return ip
 }
 
-func (s *Service) checkMihomoHealth(ctx context.Context, mihomoLink bool) *ComponentHealth {
+func (s *Service) checkMihomoHealth(ctx context.Context, owner, hostname string, mihomoLink bool, lastSyncErr string) *ComponentHealth {
 	if !mihomoLink {
 		return &ComponentHealth{Status: "not_applicable", Message: "mihomo_link is disabled"}
+	}
+	if strings.TrimSpace(lastSyncErr) != "" {
+		return &ComponentHealth{
+			Status:  StatusDegraded,
+			Message: fmt.Sprintf("mihomo OwnerSync failed (%s); retry sync via POST /api/exposures/{id}/mihomo-sync", lastSyncErr),
+		}
 	}
 	if s.mihomoManaged == nil {
 		return &ComponentHealth{Status: "skipped", Message: "mihomo managed config module unavailable"}
 	}
-	summary, err := s.mihomoManaged.ManagedStatusSummary(ctx)
+	st, err := s.mihomoManaged.OwnerManagedStatus(ctx, owner, mihomoEntriesForExposure(hostname))
 	if err != nil {
-		return &ComponentHealth{Status: StatusDegraded, Message: fmt.Sprintf("read mihomo managed status failed: %v", err)}
+		return &ComponentHealth{Status: StatusDegraded, Message: fmt.Sprintf("check mihomo owner entries failed: %v", err)}
 	}
-	if summary == nil || summary.ManagedInstances == 0 {
+	if st == nil || st.ManagedInstances == 0 {
 		return &ComponentHealth{Status: "skipped", Message: "no mihomo instances have manage_config enabled"}
 	}
-	if summary.HasAnyPendingChanges {
+	if len(st.MissingInstances) > 0 {
 		return &ComponentHealth{
-			Status:       StatusPending,
-			PendingCount: summary.PendingInstances,
-			Message:      fmt.Sprintf("%d mihomo instance(s) have pending managed config changes awaiting confirmation", summary.PendingInstances),
+			Status:  StatusDegraded,
+			Message: fmt.Sprintf("mihomo managed entries missing on instance(s): %s", strings.Join(st.MissingInstances, ", ")),
 		}
 	}
-	return &ComponentHealth{Status: "ok", Message: fmt.Sprintf("applied across %d managed mihomo instance(s)", summary.ManagedInstances)}
+	if len(st.ErrorInstances) > 0 {
+		return &ComponentHealth{
+			Status:  StatusDegraded,
+			Message: fmt.Sprintf("mihomo managed check failed on instance(s): %s", strings.Join(st.ErrorInstances, "; ")),
+		}
+	}
+	if st.PendingInstances > 0 {
+		return &ComponentHealth{
+			Status:       StatusPending,
+			PendingCount: st.PendingInstances,
+			Message:      fmt.Sprintf("%d mihomo instance(s) have pending changes for this exposure awaiting confirmation", st.PendingInstances),
+		}
+	}
+	return &ComponentHealth{Status: "ok", Message: fmt.Sprintf("applied across %d managed mihomo instance(s)", st.SyncedInstances)}
 }
 
 var _ = acme.StatusValid

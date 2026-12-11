@@ -285,6 +285,51 @@ func (m *stubMihomoManaged) ManagedStatusSummary(_ context.Context) (*managed.Ma
 	return &cp, nil
 }
 
+func (m *stubMihomoManaged) OwnerManagedStatus(_ context.Context, owner string, expected []managed.OwnerEntrySpec) (*managed.OwnerEntryStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := &managed.OwnerEntryStatus{Owner: owner}
+	if m.summary == nil || m.summary.ManagedInstances == 0 {
+		return out, nil
+	}
+	have := m.entriesByOwn[owner]
+	hasEntry := func(want managed.OwnerEntrySpec) bool {
+		for _, h := range have {
+			if h.Kind == want.Kind && h.Value == want.Value {
+				return true
+			}
+		}
+		return false
+	}
+	allPresent := true
+	for _, want := range expected {
+		if !hasEntry(want) {
+			allPresent = false
+			break
+		}
+	}
+	for _, inst := range m.summary.Instances {
+		if !inst.ManageConfig {
+			continue
+		}
+		out.ManagedInstances++
+		if !allPresent {
+			name := inst.InstanceName
+			if name == "" {
+				name = inst.InstanceID
+			}
+			out.MissingInstances = append(out.MissingInstances, name)
+			continue
+		}
+		if inst.HasPendingChanges {
+			out.PendingInstances++
+		} else {
+			out.SyncedInstances++
+		}
+	}
+	return out, nil
+}
+
 // testTunnelAdapter 包装真实 tunnel.Service，允许单元测试控制 IsServerRunning 与代理在线状态。
 type testTunnelAdapter struct {
 	*tunnel.Service

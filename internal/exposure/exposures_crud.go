@@ -59,12 +59,15 @@ func (s *Service) GetExposure(ctx context.Context, id string) (*ExposureDTO, err
 
 // CreateExposure 创建一条 Exposure 草案（保存时严格校验 §2.2 / §2.3 组合约束、zone 归属与管理界面保护；尚未执行外部变更）。
 func (s *Service) CreateExposure(ctx context.Context, actor, ip string, in ExposureInput) (*ExposureDTO, error) {
+	s.svcRefMu.RLock()
 	norm, err := s.validateExposureInput(ctx, in, "")
 	if err != nil {
+		s.svcRefMu.RUnlock()
 		return nil, err
 	}
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
 	if err != nil {
+		s.svcRefMu.RUnlock()
 		return nil, err
 	}
 	rec := core.NewRecord(col)
@@ -76,11 +79,13 @@ func (s *Service) CreateExposure(ctx context.Context, actor, ip string, in Expos
 	rec.Set("last_error", "")
 	rec.Set("plan_fingerprint", "")
 	if err := s.app.Save(rec); err != nil {
+		s.svcRefMu.RUnlock()
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return nil, fmt.Errorf("%w: exposure for hostname %q already exists", ErrConflict, norm.hostname)
 		}
 		return nil, fmt.Errorf("create exposure: %w", err)
 	}
+	s.svcRefMu.RUnlock()
 
 	dto := s.exposureRecordToDTO(ctx, rec)
 	s.recordAudit(ctx, audit.Event{
@@ -117,8 +122,10 @@ func (s *Service) UpdateExposure(ctx context.Context, actor, ip, id string, in E
 		return nil, ErrApplyInProgress
 	}
 
+	s.svcRefMu.RLock()
 	norm, err := s.validateExposureInput(ctx, in, rec.Id)
 	if err != nil {
+		s.svcRefMu.RUnlock()
 		return nil, err
 	}
 	applyNormalizedExposure(rec, norm)
@@ -127,11 +134,13 @@ func (s *Service) UpdateExposure(ctx context.Context, actor, ip, id string, in E
 		rec.Set("status", StatusPending)
 	}
 	if err := s.app.Save(rec); err != nil {
+		s.svcRefMu.RUnlock()
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return nil, fmt.Errorf("%w: exposure for hostname %q already exists", ErrConflict, norm.hostname)
 		}
 		return nil, fmt.Errorf("update exposure: %w", err)
 	}
+	s.svcRefMu.RUnlock()
 
 	dto := s.exposureRecordToDTO(ctx, rec)
 	s.recordAudit(ctx, audit.Event{
@@ -655,22 +664,38 @@ func computeVisitorURLs(resolvedStrategy, tlsMode, hostname string, frpHTTPSPort
 
 func (s *Service) ownerHasAnyManagedResources(ctx context.Context, owner string) (bool, error) {
 	if s.ddns != nil {
-		if list, err := s.ddns.ListOwned(owner); err == nil && len(list) > 0 {
+		list, err := s.ddns.ListOwned(owner)
+		if err != nil {
+			return false, fmt.Errorf("check owned dns records: %w", err)
+		}
+		if len(list) > 0 {
 			return true, nil
 		}
 	}
 	if s.acme != nil {
-		if list, err := s.acme.ListOwned(ctx, owner); err == nil && len(list) > 0 {
+		list, err := s.acme.ListOwned(ctx, owner)
+		if err != nil {
+			return false, fmt.Errorf("check owned certificates: %w", err)
+		}
+		if len(list) > 0 {
 			return true, nil
 		}
 	}
 	if s.ingress != nil {
-		if list, err := s.ingress.ListOwned(ctx, owner); err == nil && len(list) > 0 {
+		list, err := s.ingress.ListOwned(ctx, owner)
+		if err != nil {
+			return false, fmt.Errorf("check owned ingress routes: %w", err)
+		}
+		if len(list) > 0 {
 			return true, nil
 		}
 	}
 	if s.tunnel != nil {
-		if list, err := s.tunnel.ListOwned(ctx, owner); err == nil && len(list) > 0 {
+		list, err := s.tunnel.ListOwned(ctx, owner)
+		if err != nil {
+			return false, fmt.Errorf("check owned frp proxies: %w", err)
+		}
+		if len(list) > 0 {
 			return true, nil
 		}
 	}
