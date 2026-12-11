@@ -122,7 +122,7 @@ Snapshot · AuditLog · Job · Notification
 | `IPSource` | kind(`interface`/`upnp_wan`/`http_echo`/`neighbor`/`static`), params | 获取 IP 的方式；`neighbor` 用于按 MAC 取其他设备的 IPv6 |
 | `DNSRecord` | provider, zone, name, type(A/AAAA/CNAME), source, ttl, owned_by | `owned_by` 指向 Exposure 或为空（手动 DDNS），避免两处互相覆盖 |
 | `Certificate` | domains, provider, not_after, storage, deploy_targets | 到期前 30 天自动续签 |
-| `Device` | name, kind(`ont`/`router`/`switch`/`host`/`client`), mac, ips, vendor, adapter, capabilities, last_seen | 设备清单，也为流量分析提供「IP→设备名」 |
+| `Device` | name, kind(`ont`/`router`/`switch`/`host`/`client`), mac, ips, discovered_ips, hostname, vendor, source(`manual`/`discovered`), confirmed, adapter, capabilities, last_seen | 设备清单，也为流量分析提供「IP→设备名」。发现流程只写发现字段，不改写用户维护的名称、类型、备注和手动 IP。 |
 | `Service` | device, name, scheme, host, port | 内网中的一个服务 |
 | `Exposure` | service, hostname, strategy, tls_mode, access, status | **核心实体**，见 §5.6 |
 | `FrpServer` / `FrpProxy` | 与 podux 一致 | 由共享的 frp 引擎包管理 |
@@ -327,6 +327,8 @@ ingress / frpc（进程内）──► 入站流量计数 ──► aggregator�
 | `zte-ont-web`（插件） | 光猫只读：PON 状态、光功率、WAN 地址、在线时长 | M5 |
 | `zte-router-web`（插件） | 客户端列表、DHCP 静态分配 | M5 之后，可选 |
 
+设备发现只做被动和低频查询：读取邻居表；mDNS 使用一次性查询（不占用 5353 端口）；SSDP 只读取响应方自身地址上的设备描述。不做主动 ARP、ping 或端口扫描。所有查询绑定物理网卡。自动发现的设备进入「待确认」列表，由用户确认、合并或忽略。光猫等设备的网页适配器只读状态页，每次读取后登出，登录失败即停止轮询。
+
 适配器接口：
 
 ```go
@@ -433,7 +435,7 @@ ohmynet/
 | **M3d 可达性** | Service、Exposure（`frp`/`ipv6`/`hybrid`/`auto`）及联动 | 在隔离环境中用 ohmynet 完成 podux 暴露服务的全部操作，`frp`/`ipv6`/`hybrid`/`auto` 均端到端跑通。在参考环境上实测（M3d-R：替换 podux、使用真实域名和 DNS、修改本机 mihomo）需要用户另行批准。 |
 | **M4a 代理配置接管** | 订阅、节点处理、策略组与规则、编译、预览、写入与回滚、导入现有配置 | 在隔离环境中导入与参考环境结构相同的配置，往返等价，修改后预览、Apply、回滚跑通。在参考环境上接管真实 mihomo 需要用户另行批准。 |
 | **M4b 控制台与设备订阅** | 切换节点、测速、provider 刷新、连接与日志，按设备订阅（可轮换 token） | 在隔离环境中跑通控制台和按设备订阅，真实 mihomo 客户端能加载下发的配置。在参考环境上使用（M4-R）需要用户另行批准。 |
-| **M5 设备** | 设备发现、光猫只读适配、拓扑 | 设备清单完整，光猫状态可见 |
+| **M5 设备** | 设备发现、光猫只读适配、拓扑 | 本机只读实测中，邻居表、mDNS、SSDP 发现的设备能按 MAC 归并（含 IPv6 隐私地址）；光猫 PON 状态、光功率、WAN 地址可见；逻辑拓扑可见 |
 | **M6 进阶** | 链路诊断、MCP server、`port_forward` 策略、评估自研流量采集 | — |
 
 ## 11. 待定问题
