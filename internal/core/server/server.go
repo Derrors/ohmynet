@@ -683,6 +683,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 			agentSvc.OnMihomoInstanceChanged(context.Background())
 			exposureSvc.OnMihomoInstanceChanged(dto)
 		},
+		OnConfigPathChanged: proxySvc.OnInstanceConfigPathChanged,
 		OnAfterDelete: func(ctx context.Context, instanceID string, managed bool) error {
 			err1 := mihomoManagedSvc.OnAfterDeleteInstance(ctx, instanceID, managed)
 			err2 := proxySvc.OnAfterDeleteInstance(ctx, instanceID, managed)

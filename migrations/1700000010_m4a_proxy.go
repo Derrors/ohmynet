@@ -3,6 +3,7 @@ package migrations
 import (
 	"fmt"
 
+	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	m "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
@@ -80,8 +81,21 @@ func downM4aProxyCollections(app core.App) error {
 		col.Fields.RemoveByName("proxy_mode")
 		col.Fields.RemoveByName("auto_apply_subscriptions")
 		col.Fields.RemoveByName("last_proxy_apply_sha256")
+		col.Fields.RemoveByName("last_proxy_apply_state")
 		if err := app.Save(col); err != nil {
 			return fmt.Errorf("downgrade %s: %w", CollectionMihomoInstances, err)
+		}
+	}
+
+	// S4：回滚 M4a 迁移时同步清理不再被任何模块使用的 kind="proxy" 孤儿密钥。
+	if secCol, err := app.FindCollectionByNameOrId(CollectionSecrets); err == nil {
+		var proxySecs []*core.Record
+		if err := app.RecordQuery(secCol).
+			Where(dbx.HashExp{"kind": "proxy"}).
+			All(&proxySecs); err == nil {
+			for _, rec := range proxySecs {
+				_ = app.Delete(rec)
+			}
 		}
 	}
 	return nil
@@ -94,9 +108,11 @@ func upgradeMihomoInstancesForProxy(app core.App) error {
 	}
 	changed := false
 	if col.Fields.GetByName("proxy_mode") == nil {
-		col.Fields.Add(&core.TextField{
-			Name: "proxy_mode",
-			Max:  16,
+		// M11 #3：与 report §2.1 保持一致，使用单选 SelectField 严格约束 off / full 枚举值。
+		col.Fields.Add(&core.SelectField{
+			Name:      "proxy_mode",
+			Values:    []string{"off", "full"},
+			MaxSelect: 1,
 		})
 		changed = true
 	}
@@ -110,6 +126,14 @@ func upgradeMihomoInstancesForProxy(app core.App) error {
 		col.Fields.Add(&core.TextField{
 			Name: "last_proxy_apply_sha256",
 			Max:  128,
+		})
+		changed = true
+	}
+	if col.Fields.GetByName("last_proxy_apply_state") == nil {
+		// B4 / M9：记录上次成功 Apply 写入的托管 provider 文件清单与各文件节点数基线。
+		col.Fields.Add(&core.JSONField{
+			Name:    "last_proxy_apply_state",
+			MaxSize: 262144,
 		})
 		changed = true
 	}

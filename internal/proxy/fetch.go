@@ -20,10 +20,12 @@ import (
 // 严格独立于 IsPlaceholderServerHost（A2），涵盖所有内网、回环、链路本地、云元数据、CGNAT、
 // 组播、fake-ip 及内嵌 IPv4 过渡网段；仅在源显式设置 allow_private=true 时放行回环与私网地址。
 var (
+	ssrfThisNetV4    = netip.MustParsePrefix("0.0.0.0/8")
 	ssrfCGNAT        = netip.MustParsePrefix("100.64.0.0/10")
 	ssrfFakeIP       = netip.MustParsePrefix("198.18.0.0/15")
 	ssrfIETFProtoV4  = netip.MustParsePrefix("192.0.0.0/24")
 	ssrfReservedV4   = netip.MustParsePrefix("240.0.0.0/4")
+	ssrfBroadcastV4  = netip.MustParseAddr("255.255.255.255")
 	ssrfNAT64WellKn  = netip.MustParsePrefix("64:ff9b::/96")
 	ssrfNAT64Local   = netip.MustParsePrefix("64:ff9b:1::/48")
 	ssrf6to4         = netip.MustParsePrefix("2002::/16")
@@ -37,13 +39,19 @@ var (
 	ssrfAlibabaMeta4 = netip.MustParseAddr("100.100.100.200")
 )
 
-// ValidateSubscriptionTargetIP 校验订阅抓取解析出的目标 IP 是否允许访问（§3 #1）。
-// 当 allowPrivate 为 false 时拒绝回环、私网、链路本地、CGNAT、组播、未指定、云元数据、fake-ip 与过渡网段；
-// 当 allowPrivate 为 true 时仅放行回环/私网/CGNAT（供隔离测试环境使用），仍拒绝未指定、组播、云元数据与 fake-ip。
+// ValidateSubscriptionTargetIP 校验订阅抓取解析出的目标 IP 是否允许访问（§3 #1、M7）。
+// 校验前统一剥离 IPv6 zone（防止 %eth0 绕过 netip.Prefix.Contains）：
+//   - 无论 allowPrivate 取何值，始终禁止：0.0.0.0/8、链路本地（169.254.0.0/16 含 169.254.170.2/169.254.169.254、fe80::/10）、
+//     云元数据（100.100.100.200、fd00:ec2::254）、fake-ip（198.18.0.0/15）、CGNAT（100.64.0.0/10）、IETF 协议段（192.0.0.0/24）、
+//     组播、未指定、保留/广播与 IPv6 过渡/废弃网段（NAT64、6to4、Teredo、::/96、fec0::/10、100::/64）；
+//   - 当 allowPrivate 为 true 时，仅额外放行 RFC 1918 私网、fc00::/7（排除 fd00:ec2::254）与回环地址（127.0.0.0/8、::1）。
 func ValidateSubscriptionTargetIP(rawIP netip.Addr, allowPrivate bool) error {
 	if !rawIP.IsValid() {
 		return fmt.Errorf("%w: invalid IP address", ErrForbiddenSSRF)
 	}
+	// M7：去除 IPv6 zone（例如 %eth0），避免 netip.Prefix.Contains 恒返回 false。
+	rawIP = rawIP.WithZone("")
+
 	// IPv4-mapped IPv6（::ffff:x.x.x.x）在严格模式下直接拦截，避免绕过 IPv4 校验。
 	if rawIP.Is4In6() && !allowPrivate {
 		return fmt.Errorf("%w: IPv4-mapped IPv6 %s is not allowed", ErrForbiddenSSRF, rawIP)
@@ -54,26 +62,14 @@ func ValidateSubscriptionTargetIP(rawIP netip.Addr, allowPrivate bool) error {
 	if netx.IsFakeIP(ip) {
 		return fmt.Errorf("%w: fake-ip %s is forbidden", ErrForbiddenSSRF, ip)
 	}
-	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
-		return fmt.Errorf("%w: unspecified or multicast IP %s is forbidden", ErrForbiddenSSRF, ip)
+	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() || ip.IsLinkLocalUnicast() {
+		return fmt.Errorf("%w: unspecified, multicast, or link-local IP %s is forbidden", ErrForbiddenSSRF, ip)
 	}
 	if ip == ssrfCloudMetaV4 || ip == ssrfAlibabaMeta4 || ssrfAWSMetaV6.Contains(ip) {
 		return fmt.Errorf("%w: metadata IP %s is forbidden", ErrForbiddenSSRF, ip)
 	}
-	if ip.Is4() && (ip == netip.MustParseAddr("255.255.255.255") || ssrfReservedV4.Contains(ip)) {
-		return fmt.Errorf("%w: reserved/broadcast IP %s is forbidden", ErrForbiddenSSRF, ip)
-	}
-
-	if allowPrivate {
-		// 隔离测试环境放行回环与私网（仍阻止 169.254.169.254 等云元数据与组播/未指定）。
-		return nil
-	}
-
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
-		return fmt.Errorf("%w: non-public IP %s is forbidden", ErrForbiddenSSRF, ip)
-	}
 	if ip.Is4() {
-		if ssrfCGNAT.Contains(ip) || ssrfFakeIP.Contains(ip) || ssrfIETFProtoV4.Contains(ip) {
+		if ssrfThisNetV4.Contains(ip) || ip == ssrfBroadcastV4 || ssrfReservedV4.Contains(ip) || ssrfFakeIP.Contains(ip) || ssrfCGNAT.Contains(ip) || ssrfIETFProtoV4.Contains(ip) {
 			return fmt.Errorf("%w: restricted IPv4 %s is forbidden", ErrForbiddenSSRF, ip)
 		}
 	}
@@ -82,12 +78,21 @@ func ValidateSubscriptionTargetIP(rawIP netip.Addr, allowPrivate bool) error {
 			ssrfNAT64Local.Contains(ip) ||
 			ssrf6to4.Contains(ip) ||
 			ssrfTeredo.Contains(ip) ||
-			ssrfV4CompatV6.Contains(ip) ||
+			(!ip.IsLoopback() && ssrfV4CompatV6.Contains(ip)) ||
 			ssrfV4TransV6.Contains(ip) ||
 			ssrfSiteLocalV6.Contains(ip) ||
 			ssrfDiscardV6.Contains(ip) {
 			return fmt.Errorf("%w: restricted IPv6 range %s is forbidden", ErrForbiddenSSRF, ip)
 		}
+	}
+
+	if allowPrivate {
+		// M7：allow_private 仅放行 RFC 1918、fc00::/7（已排除 fd00:ec2::254）、回环与公网单播地址。
+		return nil
+	}
+
+	if ip.IsLoopback() || ip.IsPrivate() {
+		return fmt.Errorf("%w: non-public IP %s is forbidden", ErrForbiddenSSRF, ip)
 	}
 	return nil
 }
@@ -177,7 +182,14 @@ func (f *SubscriptionFetcher) Fetch(ctx context.Context, req FetchRequest) (*Fet
 		return nil, err
 	}
 
+	origScheme := strings.ToLower(parsedURL.Scheme)
 	origHost := strings.ToLower(parsedURL.Host)
+	customHeaderKeys := make([]string, 0, len(req.Headers))
+	for k := range req.Headers {
+		if trimmedKey := strings.TrimSpace(k); trimmedKey != "" {
+			customHeaderKeys = append(customHeaderKeys, trimmedKey)
+		}
+	}
 	client := f.netMgr.NewHTTPClient(netx.HTTPClientOptions{
 		Timeout:     timeout,
 		RootCAs:     f.rootCAs,
@@ -186,7 +198,7 @@ func (f *SubscriptionFetcher) Fetch(ctx context.Context, req FetchRequest) (*Fet
 			return ValidateSubscriptionTargetIP(ip, req.AllowPrivate)
 		},
 		CheckRedirect: func(nextReq *http.Request, via []*http.Request) error {
-			return f.validateRedirect(nextReq, via, origHost, ua, req.AllowPrivate)
+			return f.validateRedirect(nextReq, via, origScheme, origHost, ua, customHeaderKeys, req.AllowPrivate)
 		},
 	})
 
@@ -235,7 +247,7 @@ func (f *SubscriptionFetcher) Fetch(ctx context.Context, req FetchRequest) (*Fet
 	}, nil
 }
 
-func (f *SubscriptionFetcher) validateRedirect(nextReq *http.Request, via []*http.Request, origHost, ua string, allowPrivate bool) error {
+func (f *SubscriptionFetcher) validateRedirect(nextReq *http.Request, via []*http.Request, origScheme, origHost, ua string, customHeaderKeys []string, allowPrivate bool) error {
 	if len(via) > MaxRedirects {
 		return fmt.Errorf("%w: max %d redirects", ErrTooManyRedirects, MaxRedirects)
 	}
@@ -249,10 +261,14 @@ func (f *SubscriptionFetcher) validateRedirect(nextReq *http.Request, via []*htt
 	if preErr := f.precheckURLHost(nextReq.Context(), nextReq.URL, allowPrivate); preErr != nil {
 		return preErr
 	}
-	// 跨源重定向时剥离敏感认证头，避免将订阅凭据泄露给第三方域。
-	if !strings.EqualFold(nextReq.URL.Host, origHost) {
+	// M6：跨源重定向时，剥离全部用户配置的自定义请求头（headers_secret）以及全部认证头，防止凭据泄露给第三方主机。
+	if !strings.EqualFold(nextReq.URL.Scheme, origScheme) || !strings.EqualFold(nextReq.URL.Host, origHost) {
 		nextReq.Header.Del("Authorization")
 		nextReq.Header.Del("Cookie")
+		nextReq.Header.Del("Proxy-Authorization")
+		for _, ck := range customHeaderKeys {
+			nextReq.Header.Del(ck)
+		}
 	}
 	nextReq.Header.Set("User-Agent", ua)
 	return nil
@@ -284,6 +300,10 @@ func (f *SubscriptionFetcher) precheckURLHost(ctx context.Context, u *url.URL, a
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return ValidateSubscriptionTargetIP(ip, allowPrivate)
+	}
+	// M7：拒绝单标签主机名（如 localhost、metadata、2130706433），避免 netx 走系统 DNS 绕过自定义解析器。
+	if !strings.Contains(host, ".") {
+		return fmt.Errorf("%w: single-label hostname %q is forbidden", ErrForbiddenSSRF, host)
 	}
 	if !allowPrivate {
 		lower := strings.ToLower(host)

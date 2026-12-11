@@ -1,11 +1,14 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -80,6 +83,13 @@ type MihomoConfigBridge interface {
 	ListSnapshots(ctx context.Context, instanceID string) ([]ConfigSnapshotSummary, error)
 	ReadSnapshotBundle(ctx context.Context, instanceID, snapshotID string) (*ConfigSnapshotBundle, *ConfigSnapshotSummary, error)
 	ListEnabledDirectRules(ctx context.Context, instanceID string) ([]ManagedDirectRule, error)
+	ListUnknownProviderFiles(ctx context.Context, instanceID string, desiredFiles map[string]bool) ([]string, error)
+}
+
+// ProxyApplyState 映射 mihomo_instances.last_proxy_apply_state 字段（B4 节点数基线 / M9 托管文件清单）。
+type ProxyApplyState struct {
+	ManagedProviderFiles []string       `json:"managed_provider_files,omitempty"`
+	ProviderNodeCounts   map[string]int `json:"provider_node_counts,omitempty"`
 }
 
 // ServiceConfig 配置 proxy 模块服务。
@@ -102,6 +112,7 @@ type ServiceConfig struct {
 type Service struct {
 	app                 core.App
 	masterKey           *secret.MasterKey
+	redactKey           []byte
 	secrets             SecretStore
 	audit               audit.Recorder
 	mihomoConfig        MihomoConfigBridge
@@ -154,9 +165,13 @@ func (n *auditLogNotifier) Notify(ctx context.Context, ev NotifyEvent) error {
 		for k, v := range ev.Detail {
 			detail[k] = v
 		}
+		action := "proxy.source.fetch_alert"
+		if ev.Event != "" && ev.Event != "subscription_fetch_failed" {
+			action = "proxy.notification." + ev.Event
+		}
 		_ = n.audit.Record(ctx, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
-			Action: "proxy.notification." + ev.Event,
+			Action: action,
 			Target: ev.SourceID,
 			Result: audit.ResultOK,
 			Detail: detail,
@@ -197,6 +212,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return &Service{
 		app:                 cfg.App,
 		masterKey:           cfg.MasterKey,
+		redactKey:           DeriveRedactHMACKey(cfg.MasterKey),
 		secrets:             cfg.Secrets,
 		audit:               cfg.Audit,
 		mihomoConfig:        cfg.MihomoConfig,
@@ -275,12 +291,17 @@ func (s *Service) GetInstanceStatus(ctx context.Context, instanceID string) (*In
 		}
 	}
 
+	importMatchesDisk := false
 	if latestImp, err := s.latestImportRecord(inst.Id); err == nil && latestImp != nil {
 		st.LatestImportID = latestImp.Id
 		st.LatestImportAt = latestImp.GetString("imported_at")
 		st.LatestRoundTripOK = latestImp.GetBool("round_trip_ok")
+		if st.LatestRoundTripOK {
+			impSHA := strings.TrimSpace(latestImp.GetString("source_sha256"))
+			importMatchesDisk = impSHA != "" && (st.CurrentConfigSHA256 == "" || impSHA == st.CurrentConfigSHA256)
+		}
 	}
-	st.CanEnableFull = st.ManageConfig && st.LatestRoundTripOK
+	st.CanEnableFull = st.ManageConfig && st.LatestRoundTripOK && importMatchesDisk
 
 	if mode == ProxyModeFull && st.ManageConfig && s.mihomoConfig != nil {
 		prev, pErr := s.buildPreviewOnly(ctx, inst.Id)
@@ -314,9 +335,18 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 		if err != nil || latestImp == nil || !latestImp.GetBool("round_trip_ok") {
 			return nil, fmt.Errorf("%w: latest import must pass round-trip equivalence check before enabling full mode", ErrImportRequired)
 		}
-		// 若尚未记录 last_proxy_apply_sha256，以当前配置文件哈希初始化基线。
-		if strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")) == "" && s.mihomoConfig != nil {
-			if _, curSHA, _, _, rErr := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id); rErr == nil {
+		// M4 #3：切换 full 模式前核对当前磁盘 config.yaml 哈希是否仍等于最近一次通过往返校验的导入哈希；
+		// 若导入后文件被改动过，必须重新导入并再次验证往返等价（返回 409）。
+		if s.mihomoConfig != nil {
+			_, curSHA, _, _, rErr := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
+			if rErr != nil {
+				return nil, fmt.Errorf("read current config before enabling full mode: %w", rErr)
+			}
+			impSHA := strings.TrimSpace(latestImp.GetString("source_sha256"))
+			if impSHA == "" || curSHA != impSHA {
+				return nil, fmt.Errorf("%w: config file changed since last import (imported=%s, current=%s); please re-import before enabling full mode", ErrImportRequired, impSHA, curSHA)
+			}
+			if strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")) == "" {
 				inst.Set("last_proxy_apply_sha256", curSHA)
 			}
 		}
@@ -371,6 +401,29 @@ func (s *Service) UpdateInstanceSettings(ctx context.Context, actor, ip, instanc
 		IP: ip,
 	})
 	return s.GetInstanceStatus(ctx, inst.Id)
+}
+
+// OnInstanceConfigPathChanged 在实例 config_path 或 reload_path 变化后使既有导入记录失效（M4 #2），
+// 确保重新开启 full 模式前必须对新配置文件重新执行导入与往返等价校验。
+func (s *Service) OnInstanceConfigPathChanged(instanceID string) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyImports)
+	if err != nil {
+		return
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).
+		Where(dbx.HashExp{"instance": id, "round_trip_ok": true}).
+		All(&recs); err != nil {
+		return
+	}
+	for _, r := range recs {
+		r.Set("round_trip_ok", false)
+		_ = s.app.Save(r)
+	}
 }
 
 // FindSecretReferences 实现 secret.RefChecker：阻止删除仍被 proxy_sources 或 proxy_rule_providers 引用的密钥。
@@ -582,10 +635,92 @@ func decodeJSONField[T any](rec *core.Record, field string) T {
 	if len(strings.TrimSpace(string(b))) == 0 || strings.TrimSpace(string(b)) == "null" {
 		return zero
 	}
+	// M10：对于动态 map[string]any 字段，使用 json.Decoder.UseNumber() 保留 64 位整数（如 > 2^53）的完整精度，
+	// 防止 JSON 反序列化为 float64 造成落库重编译与原文件失真。
 	var out T
+	if _, isAnyMap := any(out).(map[string]any); isAnyMap {
+		if m, err := decodeJSONMapWithExactNumbers(b); err == nil {
+			return any(m).(T)
+		}
+	}
 	if err := json.Unmarshal(b, &out); err != nil {
 		return zero
 	}
+	return out
+}
+
+func decodeJSONMapWithExactNumbers(b []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var raw any
+	if err := dec.Decode(&raw); err != nil {
+		return nil, err
+	}
+	norm := normalizeJSONNumbers(raw)
+	if norm == nil {
+		return nil, nil
+	}
+	m, ok := norm.(map[string]any)
+	if !ok {
+		return nil, errors.New("expected JSON object")
+	}
+	return m, nil
+}
+
+func normalizeJSONNumbers(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = normalizeJSONNumbers(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = normalizeJSONNumbers(item)
+		}
+		return out
+	case json.Number:
+		s := x.String()
+		if !strings.ContainsAny(s, ".eE") {
+			if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
+				if iv >= math.MinInt && iv <= math.MaxInt {
+					return int(iv)
+				}
+				return iv
+			}
+			if uv, err := strconv.ParseUint(s, 10, 64); err == nil {
+				return uv
+			}
+		}
+		if fv, err := x.Float64(); err == nil {
+			return fv
+		}
+		return s
+	default:
+		return x
+	}
+}
+
+func decodeProxyApplyState(raw any) ProxyApplyState {
+	var out ProxyApplyState
+	if raw == nil {
+		return out
+	}
+	var b []byte
+	switch x := raw.(type) {
+	case string:
+		b = []byte(x)
+	case []byte:
+		b = x
+	default:
+		b, _ = json.Marshal(x)
+	}
+	if len(bytes.TrimSpace(b)) == 0 || string(bytes.TrimSpace(b)) == "null" {
+		return out
+	}
+	_ = json.Unmarshal(b, &out)
 	return out
 }
 

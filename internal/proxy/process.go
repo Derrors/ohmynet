@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -184,14 +185,9 @@ func ProcessNodes(rawNodes []ProxyNode, opts ProcessOptions) (*ProcessResult, er
 		}
 
 		if opts.IsSubscription {
-			var stripped []string
-			for _, fk := range ForbiddenSubscriptionNodeKeys {
-				if _, exists := node[fk]; exists {
-					delete(node, fk)
-					stripped = append(stripped, fk)
-				}
-			}
+			stripped := stripForbiddenSubscriptionKeysRecursive(map[string]any(node), "")
 			if len(stripped) > 0 {
+				sort.Strings(stripped)
 				res.Warnings = append(res.Warnings, fmt.Sprintf("stripped forbidden fields %s from subscription proxy %q", strings.Join(stripped, ","), name))
 			}
 			if isPlaceholderByName(name, lowerKeywords) || IsPlaceholderServerHost(node.Server()) {
@@ -360,4 +356,38 @@ func MatchRegion(nodeName, regionCode string) bool {
 		return false
 	}
 	return re.MatchString(nodeName)
+}
+
+// stripForbiddenSubscriptionKeysRecursive 按 mihomo 键名规范化（大小写不敏感、_ 等同于 -）
+// 递归剥离节点顶层及嵌套 map/slice 中的 interface-name、routing-mark、dialer-proxy 字段（B3）。
+func stripForbiddenSubscriptionKeysRecursive(m map[string]any, prefix string) []string {
+	var stripped []string
+	for k, v := range m {
+		path := k
+		if prefix != "" {
+			path = prefix + "." + k
+		}
+		if IsForbiddenSubscriptionNodeKey(k) {
+			delete(m, k)
+			stripped = append(stripped, path)
+			continue
+		}
+		stripped = append(stripped, stripForbiddenInValue(v, path)...)
+	}
+	return stripped
+}
+
+func stripForbiddenInValue(v any, prefix string) []string {
+	switch x := v.(type) {
+	case map[string]any:
+		return stripForbiddenSubscriptionKeysRecursive(x, prefix)
+	case []any:
+		var out []string
+		for i, item := range x {
+			out = append(out, stripForbiddenInValue(item, fmt.Sprintf("%s[%d]", prefix, i))...)
+		}
+		return out
+	default:
+		return nil
+	}
 }

@@ -426,7 +426,7 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 		t.Fatalf("A5 #3: expected exp2 synced=1 pending=0 after proxy apply, got: %+v err=%v", stAfter, err)
 	}
 
-	// Step 3: A5 #2 验证 full 模式下开启 auto_apply_owned 自动应用该 owner 的 rule_direct
+	// Step 3: A5 #2 / B1 验证 full 模式下开启 auto_apply_owned 自动应用 Exposure 真实组合条目（同时下发 rule_direct + fake_ip_filter）
 	instRec, _ := app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id)
 	instRec.Set("auto_apply_owned", true)
 	if err := app.Save(instRec); err != nil {
@@ -434,17 +434,18 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 	}
 	exp3Specs := []managed.OwnerEntrySpec{
 		{Kind: managed.KindRuleDirect, Value: "app3.example.com"},
+		{Kind: managed.KindFakeIPFilter, Value: "app3.example.com"},
 	}
 	syncRes3, err := svcs.MihomoManaged.OwnerSync(ctx, "system:exposure", "exposure:exp3", exp3Specs)
 	if err != nil {
 		t.Fatalf("OwnerSync exp3 failed: %v", err)
 	}
-	if len(syncRes3.Instances) != 1 || !syncRes3.Instances[0].AutoApplied {
-		t.Fatalf("A5 #2: expected exp3 auto-applied in full mode, got: %+v", syncRes3.Instances)
+	if len(syncRes3.Instances) != 1 || !syncRes3.Instances[0].AutoApplied || syncRes3.Instances[0].AutoApplySkipped {
+		t.Fatalf("A5 #2 / B1: expected exp3 (rule_direct+fake_ip_filter) cleanly auto-applied in full mode without skip flag, got: %+v", syncRes3.Instances)
 	}
 	stExp3, _ := svcs.MihomoManaged.OwnerManagedStatus(ctx, "exposure:exp3", exp3Specs)
-	if stExp3.SyncedInstances != 1 {
-		t.Fatalf("A5 #2: expected exp3 synced immediately after auto-apply, got: %+v", stExp3)
+	if stExp3.SyncedInstances != 1 || stExp3.PendingInstances != 0 {
+		t.Fatalf("A5 #2 / B1: expected exp3 synced immediately after auto-apply, got: %+v", stExp3)
 	}
 	// 验证有未确认用户规则改动时 auto_apply_owned 跳过
 	tmpRule, err := svcs.Proxy.CreateRule(ctx, "admin1", "192.0.2.1", inst.Id, proxy.RuleInput{

@@ -61,8 +61,9 @@ func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sect
 		return nil, fmt.Errorf("%w: YAML anchors and aliases are not supported in managed proxy mode", ErrUnsupportedYAML)
 	}
 
-	// 计算原有 5 个受管键的精确行范围，并校验每个受管键为单行键名。
+	// 计算原有 5 个受管键的精确行范围，并校验每个受管键为单行键名且不存在重复顶层键（S1）。
 	existingSpans := make(map[string]keySpan)
+	seenTopKeys := make(map[string]bool, len(root.Content)/2)
 	firstTopKeyLineIdx := -1
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		kNode := root.Content[i]
@@ -71,6 +72,10 @@ func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sect
 			firstTopKeyLineIdx = kNode.Line - 1
 		}
 		keyName := kNode.Value
+		if seenTopKeys[keyName] {
+			return nil, fmt.Errorf("%w: duplicate top-level key %q is not supported", ErrUnsupportedYAML, keyName)
+		}
+		seenTopKeys[keyName] = true
 		if !proxyManagedKeySet[keyName] {
 			continue
 		}
@@ -125,6 +130,23 @@ func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sect
 	eofBlockScalar := endsWithUnterminatedBlockScalarAny(root, lines)
 	prependMissing := len(missingLines) > 0 && eofBlockScalar && firstTopKeyLineIdx >= 0
 
+	// S2：若文件末尾存在 YAML 文档结束标记 `...`，将缺失的受管键插在 `...` 之前，避免在 `...` 后追加产生多文档错误。
+	docEndLineIdx := -1
+	if !prependMissing && len(missingLines) > 0 {
+		for i := len(lines) - 1; i >= 0; i-- {
+			if inReplacedSpan[i] {
+				continue
+			}
+			if isYAMLDocumentEndLine(lines[i].text) {
+				docEndLineIdx = i
+				break
+			}
+			if strings.TrimSpace(lines[i].text) != "" && !strings.HasPrefix(strings.TrimSpace(lines[i].text), "#") {
+				break
+			}
+		}
+	}
+
 	origHasTrailingEOL := len(lines) > 0 && lines[len(lines)-1].eol != ""
 	type taggedLine struct {
 		ln       rawLine
@@ -137,9 +159,15 @@ func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sect
 		}
 	}
 
+	insertedMissing := false
 	for i := 0; i < len(lines); i++ {
 		if prependMissing && i == firstTopKeyLineIdx {
 			appendTagged(missingLines, true)
+			insertedMissing = true
+		}
+		if !prependMissing && !insertedMissing && docEndLineIdx >= 0 && i == docEndLineIdx {
+			appendTagged(missingLines, true)
+			insertedMissing = true
 		}
 		if sp, isStart := spanByStart[i]; isStart {
 			if sl := sectionLines[sp.key]; len(sl) > 0 {
@@ -153,7 +181,7 @@ func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sect
 		}
 	}
 
-	if len(missingLines) > 0 && !prependMissing {
+	if len(missingLines) > 0 && !insertedMissing {
 		appendTagged(missingLines, true)
 	}
 
@@ -213,9 +241,14 @@ func ExtractTopLevelSections(raw []byte, keys []string) (map[string]string, map[
 
 	sections := make(map[string]string, len(keys))
 	present := make(map[string]bool, len(keys))
+	seenTop := make(map[string]bool, len(root.Content)/2)
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		kNode := root.Content[i]
 		vNode := root.Content[i+1]
+		if seenTop[kNode.Value] {
+			return nil, nil, fmt.Errorf("%w: duplicate top-level key %q is not supported", ErrUnsupportedYAML, kNode.Value)
+		}
+		seenTop[kNode.Value] = true
 		if !want[kNode.Value] {
 			continue
 		}
@@ -243,6 +276,23 @@ func splitSectionToRawLines(text, defaultEOL string) []rawLine {
 		out = append(out, rawLine{text: p, eol: defaultEOL})
 	}
 	return out
+}
+
+func isYAMLDocumentEndLine(line string) bool {
+	if !strings.HasPrefix(line, "...") {
+		return false
+	}
+	rest := line[3:]
+	if rest == "" {
+		return true
+	}
+	switch rest[0] {
+	case ' ', '\t':
+		trimmed := strings.TrimSpace(rest)
+		return trimmed == "" || strings.HasPrefix(trimmed, "#")
+	default:
+		return false
+	}
 }
 
 func hasAnyYAMLAnchorOrAlias(n *yaml.Node) bool {

@@ -195,10 +195,10 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 		IP: ip,
 	})
 	if prevConsecFail > 0 {
-		// A1：恢复时写审计，不发通知。
+		// A1 / M11 #2：恢复时写 proxy.source.fetch_recovered 审计，不发通知。
 		s.recordAudit(ctx, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
-			Action: "proxy.source.recovered",
+			Action: "proxy.source.fetch_recovered",
 			Target: srcRec.Id,
 			Result: audit.ResultOK,
 			Detail: map[string]any{
@@ -239,10 +239,9 @@ func (s *Service) recordRefreshFailure(
 	nowStr string,
 	cause error,
 ) (*RefreshResult, error) {
-	errMsg := RedactStringURLs(cause.Error())
-	if len(errMsg) > 512 {
-		errMsg = errMsg[:512]
-	}
+	errMsg := RedactStringURLsWithKey(s.redactKey, cause.Error())
+	// S5：按 UTF-8 rune 截断错误信息，避免在多字节字符中间截断。
+	errMsg = truncateRunes(errMsg, 512)
 	newStreak := prevConsecFail + 1
 
 	// 保存失败快照记录（不覆盖 last_success_snapshot，确保编译不受影响，§3 #7）。
@@ -359,13 +358,16 @@ func (s *Service) evaluateAndMaybeAutoApplySubscriptionLocked(
 		return out
 	}
 
-	// 检查 D6 条件（即使未开启 auto_apply_subscriptions，也返回判定结果供 UI 展示，§7）。
-	eligible, reason := checkD6AutoApplyConditions(
+	// B4：基于「上次 Apply 时各 provider 文件的节点数」对 Plan 中每一个发生变化的 provider 文件执行 D6 判定：
+	//   - 任何变化 provider 节点数为 0、变化超 50%、新建无基线或被删除，整个 Plan 都不得自动应用；
+	//   - 防止连续刷新绕过 50% 阈值，也防止把另一来源被拦下的 0 节点快照捎带自动写入。
+	lastApplyState := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+	eligible, reason := checkD6PlanAllProviders(
 		inst.GetString("last_proxy_apply_sha256"),
 		pending.beforeConfigSHA,
 		pending.afterConfigSHA,
-		prevNodeCount,
-		newNodeCount,
+		pending.preview.Summary.Sources,
+		lastApplyState.ProviderNodeCounts,
 	)
 	out.Eligible = eligible
 	out.Reason = reason
@@ -399,15 +401,16 @@ func (s *Service) evaluateAndMaybeAutoApplySubscriptionLocked(
 	}
 
 	// 三个条件全部满足 -> 经由 mihomo_config Reconciler 自动 Apply，写审计与快照（D6）。
+	baseForSource := lastApplyState.ProviderNodeCounts[sourceID+".yaml"]
 	applySpec := pending.toConfigApplySpec(
-		fmt.Sprintf("auto apply subscription update (%s: %d -> %d nodes)", sourceName, prevNodeCount, newNodeCount),
+		fmt.Sprintf("auto apply subscription update (%s: %d -> %d nodes)", sourceName, baseForSource, newNodeCount),
 		"proxy.subscription.auto_apply",
 		map[string]any{
-			"source_id":       sourceID,
-			"source_name":     sourceName,
-			"prev_node_count": prevNodeCount,
-			"new_node_count":  newNodeCount,
-			"auto_applied":    true,
+			"source_id":          sourceID,
+			"source_name":        sourceName,
+			"applied_base_count": baseForSource,
+			"new_node_count":     newNodeCount,
+			"auto_applied":       true,
 		},
 	)
 	if _, applyErr := s.mihomoConfig.ExecuteProxyFull(ctx, audit.SystemActor(ModuleName), "127.0.0.1", applySpec); applyErr != nil {
@@ -419,6 +422,46 @@ func (s *Service) evaluateAndMaybeAutoApplySubscriptionLocked(
 	out.Applied = true
 	out.Reason = "auto-applied subscription update"
 	return out
+}
+
+// checkD6PlanAllProviders 对整个 Plan 的所有变化 provider 文件执行严格的 D6 条件检查（B4）：
+//  1. config.yaml 哈希等于上次 Apply 基线（未被外部修改）；
+//  2. Plan 仅涉及 provider 文件变化，config.yaml 字节无变化；
+//  3. Plan 中每一个变化的 provider 文件都必须：已存在上次 Apply 基线（新建/删除均不自动应用）、新节点数 > 0、
+//     且相对上次 Apply 时的节点数变化幅度不超过 50%。
+func checkD6PlanAllProviders(
+	lastAppliedSHA, currentConfigSHA, afterConfigSHA string,
+	sources []SourceDiffSummary,
+	lastAppliedCounts map[string]int,
+) (bool, string) {
+	if strings.TrimSpace(lastAppliedSHA) == "" || strings.TrimSpace(lastAppliedSHA) != strings.TrimSpace(currentConfigSHA) {
+		return false, "config.yaml hash differs from last applied baseline (modified externally)"
+	}
+	if strings.TrimSpace(currentConfigSHA) != strings.TrimSpace(afterConfigSHA) {
+		return false, "plan includes config.yaml changes beyond subscription provider files"
+	}
+	changedProviders := 0
+	for _, s := range sources {
+		if s.Action == "unchanged" {
+			continue
+		}
+		changedProviders++
+		if s.Action != "update" {
+			return false, fmt.Sprintf("%s: provider action %q has no applied baseline and requires manual confirmation", s.SourceName, s.Action)
+		}
+		baseCount, hasBaseline := lastAppliedCounts[s.Filename]
+		if !hasBaseline || baseCount <= 0 {
+			return false, fmt.Sprintf("%s: no previous non-zero applied baseline node count", s.SourceName)
+		}
+		ok, reason := checkD6AutoApplyConditions(lastAppliedSHA, currentConfigSHA, afterConfigSHA, baseCount, s.AfterCount)
+		if !ok {
+			return false, fmt.Sprintf("%s: %s", s.SourceName, reason)
+		}
+	}
+	if changedProviders == 0 {
+		return false, "no subscription provider file changes detected"
+	}
+	return true, ""
 }
 
 // checkD6AutoApplyConditions 独立纯函数，检查 D6 三个条件：

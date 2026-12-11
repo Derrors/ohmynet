@@ -340,7 +340,8 @@ func parseURIList(text, format string) (*ParseResult, error) {
 		recognized   int
 		unknownCount int
 	)
-	for _, rawLine := range strings.Split(text, "\n") {
+	for lineIdx, rawLine := range strings.Split(text, "\n") {
+		lineNo := lineIdx + 1
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -355,13 +356,14 @@ func parseURIList(text, format string) (*ParseResult, error) {
 			recognized++
 			node, err := parseSingleURI(schemeLower, line)
 			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("skipped invalid %s URI: %v", schemeLower, err))
+				// B2 #1：绝不把原始 url.Parse 错误或 URI 内容拼入 parse_warnings，仅记录行号、scheme 与安全错误类别。
+				warnings = append(warnings, fmt.Sprintf("line %d: skipped invalid %s URI (%s)", lineNo, schemeLower, classifyURIParseError(err)))
 				continue
 			}
 			nodes = append(nodes, node)
 		default:
 			unknownCount++
-			warnings = append(warnings, fmt.Sprintf("skipped unsupported URI scheme %q", schemeLower))
+			warnings = append(warnings, fmt.Sprintf("line %d: skipped unsupported URI scheme %q", lineNo, schemeLower))
 		}
 	}
 	if recognized == 0 && unknownCount == 0 {
@@ -423,9 +425,33 @@ func decodeFragmentName(rawFrag, fallback string) string {
 func parsePortStrict(raw string) (int, error) {
 	p, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil || p < 1 || p > 65535 {
-		return 0, fmt.Errorf("invalid port %q", raw)
+		return 0, fmt.Errorf("invalid port")
 	}
 	return p, nil
+}
+
+// classifyURIParseError 将 URI 解析错误归一为不含任何原始 URI/凭据的固定类别标签（B2 #1）。
+func classifyURIParseError(err error) string {
+	if err == nil {
+		return "unknown_error"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "base64"):
+		return "invalid_base64"
+	case strings.Contains(msg, "json"):
+		return "invalid_json"
+	case strings.Contains(msg, "port"):
+		return "invalid_port"
+	case strings.Contains(msg, "host") || strings.Contains(msg, "server"):
+		return "invalid_host"
+	case strings.Contains(msg, "password") || strings.Contains(msg, "uuid") || strings.Contains(msg, "userinfo") || strings.Contains(msg, "cipher") || strings.Contains(msg, "credentials"):
+		return "invalid_credentials"
+	case strings.Contains(msg, "unsupported"):
+		return "unsupported_scheme"
+	default:
+		return "invalid_uri_syntax"
+	}
 }
 
 func parseBoolQuery(v string) bool {

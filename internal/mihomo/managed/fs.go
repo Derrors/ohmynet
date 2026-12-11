@@ -206,3 +206,29 @@ func ReadAllManagedProviderFiles(fs FileSystem, configPath string) (map[string][
 	}
 	return files, hashes, nil
 }
+
+// ListUnknownProviderDirFiles 列出 <config_dir>/ohmynet-providers/ 中不在 knownManaged 集合内的文件（含非标准命名），
+// 供预览告警提示用户「目录中存在未知文件，ohmynet 不会删除它们」（M9）。
+func ListUnknownProviderDirFiles(fs FileSystem, configPath string, knownManaged map[string]bool) ([]string, error) {
+	provDir, err := ProviderDirForConfig(fs, configPath)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := fs.ReadDir(provDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read provider directory: %w", err)
+	}
+	var unknown []string
+	for _, ent := range entries {
+		name := ent.Name()
+		if knownManaged[name] {
+			continue
+		}
+		unknown = append(unknown, name)
+	}
+	sort.Strings(unknown)
+	return unknown, nil
+}

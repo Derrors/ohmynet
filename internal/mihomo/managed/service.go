@@ -558,6 +558,11 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 	if err != nil {
 		return nil, err
 	}
+	// M3：full 模式下禁用 M3a 整文件回滚（避免漏还原 provider 文件、跳过覆盖告警或破坏 last_proxy_apply_sha256），
+	// 请改用 proxy 配置快照回滚接口（支持 scope=proxy_keys 或 scope=full_file，A4 #2）。
+	if strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full") {
+		return nil, fmt.Errorf("%w: instance is in proxy_mode=full; use proxy snapshot rollback (scope=proxy_keys or full_file) instead", ErrConflict)
+	}
 	target := targetForInstance(inst.GetString("name"))
 	snapTarget := snapshotTargetForInstance(inst.Id)
 
@@ -848,12 +853,23 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 		return fmt.Errorf("%w: config file was modified externally, please re-preview plan", ErrConfigModifiedExternally)
 	}
 
-	// 第 2 步：加密保存当前全文快照（D4，M3：按实例 ID 归档 mihomo_config:<instance_id>）
+	// 第 2 步：加密保存当前全文快照（D4，M3：按实例 ID 归档 mihomo_config:<instance_id>）；
+	// full 模式下连同当前 provider 文件一起打包为 Bundle 快照，保持与 proxy 回滚路径一致。
 	now := s.now().UTC()
+	snapContent := string(origBytes)
+	isFullMode := strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full")
+	if isFullMode {
+		if origProvs, _, pErr := ReadAllManagedProviderFiles(s.getFS(), configPath); pErr == nil {
+			prevSt := DecodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+			if bJSON, bErr := EncodeSnapshotBundleWithManaged(origBytes, origProvs, prevSt.ManagedProviderFiles); bErr == nil {
+				snapContent = bJSON
+			}
+		}
+	}
 	snapRec, _, err := s.snapshots.Save(ctx, snapshot.SaveInput{
 		Module:    ModuleName,
 		Target:    pending.snapshotTarget,
-		Content:   string(origBytes),
+		Content:   snapContent,
 		Encrypted: true,
 		CreatedBy: actorFromCtx(ctx),
 		AppliedAt: &now,
@@ -923,6 +939,19 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 
 	// 写入与校验全部通过，清理回滚暂存态
 	s.popWrittenState(stateKey)
+
+	// B1：full 模式下若托管块写入前的哈希等于 last_proxy_apply_sha256，同步推进 last_proxy_apply_sha256 到写入后哈希，
+	// 防止后续 A5 rule_direct 与 D6 订阅自动应用将其误判为「外部修改」而永久卡死。
+	if isFullMode {
+		if freshInst, fErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id); fErr == nil {
+			if strings.TrimSpace(freshInst.GetString("last_proxy_apply_sha256")) == pending.beforeSHA256 {
+				freshInst.Set("last_proxy_apply_sha256", pending.afterSHA256)
+				if saveErr := s.app.Save(freshInst); saveErr != nil {
+					s.logger.Warn("failed to advance last_proxy_apply_sha256 after managed apply", "instance_id", inst.Id, "error", saveErr)
+				}
+			}
+		}
+	}
 
 	// 第 6 步：恢复 Selector 策略组选择（失败仅告警，不回滚）
 	s.restoreSelectors(ctx, controllerURL, secretPlain, beforeSelectors)

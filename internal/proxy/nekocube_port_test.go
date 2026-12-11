@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/proxy"
 )
 
@@ -252,10 +253,12 @@ func TestNekoCubeCompilePortedCases(t *testing.T) {
 		}
 	})
 
-	t.Run("compile.test.ts:398 and 443 D1 compiler scope boundary (full per-device fragment override deferred to M4b)", func(t *testing.T) {
-		// 原用例测的是按设备覆盖/禁用全局静态片段（dns / profile），完整按设备订阅移植放到 M4b（A3）。
-		// 在 M4a（D1）下，编译器仅输出 5 个接管顶层键，绝不生成或覆盖 dns / profile 等非接管键
-		// （字节级保留与缺失键追加的完整验证见 internal/mihomo/managed/editor_sections_test.go）。
+	t.Run("compile.test.ts:398 D1 preserves non-managed dns and profile bytes untouched (per-device override deferred to M4b)", func(t *testing.T) {
+		// 原用例测的是按设备覆盖全局静态片段（dns / profile），完整按设备订阅移植放到 M4b（A3 / M11 #1）。
+		// 在 M4a（D1）下，编译器仅输出 5 个接管顶层键，替换后非接管键（dns / profile 及注释）的字节完全不变。
+		const dnsProfileHeader = "# user maintained dns & profile\nmixed-port: 7890\nprofile:\n  store-selected: true # keep-me\ndns:\n  enable: true\n  nameserver:\n    - 192.0.2.53\n"
+		origYAML := dnsProfileHeader + "proxy-groups:\n  - name: OLD\n    type: select\n    proxies:\n      - DIRECT\nrules:\n  - MATCH,OLD\n"
+
 		out, err := proxy.Compile(proxy.CompileInput{
 			Groups: []proxy.CompileGroupInput{
 				{ID: "g1", Name: "PROXY", Type: proxy.GroupTypeSelect, Members: []string{"DIRECT"}, Order: 1},
@@ -267,15 +270,55 @@ func TestNekoCubeCompilePortedCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Compile: %v", err)
 		}
-		for k := range out.Sections {
-			switch k {
-			case "proxies", "proxy-providers", "proxy-groups", "rule-providers", "rules":
-			default:
-				t.Fatalf("compiler must only emit the 5 D1 managed keys, got unexpected key %q", k)
-			}
-		}
 		if out.SectionPresent["dns"] || out.SectionPresent["profile"] {
-			t.Fatalf("non-managed keys dns/profile must never be touched by M4a compiler")
+			t.Fatalf("non-managed keys dns/profile must never be emitted by M4a compiler")
+		}
+		replaced, err := managed.ReplaceTopLevelSections([]byte(origYAML), out.Sections, out.SectionPresent)
+		if err != nil {
+			t.Fatalf("ReplaceTopLevelSections: %v", err)
+		}
+		got := string(replaced.NewBytes)
+		if !strings.HasPrefix(got, dnsProfileHeader) {
+			t.Fatalf("non-managed dns/profile bytes were altered:\ngot:\n%s", got)
+		}
+		if !strings.Contains(got, "MATCH,PROXY") || strings.Contains(got, "MATCH,OLD") {
+			t.Fatalf("expected managed rules replaced cleanly, got:\n%s", got)
+		}
+	})
+
+	t.Run("compile.test.ts:443 D1 appends missing managed keys while preserving non-managed bytes (per-device override deferred to M4b)", func(t *testing.T) {
+		// 原用例测的是按设备禁用静态片段，完整按设备覆盖放到 M4b（A3 / M11 #1）。
+		// 在 M4a（D1）下，当原配置缺少受管顶层键（proxies / proxy-groups / rules）时，缺失键应被正确追加，且非接管键字节逐字节不变。
+		const origNoManaged = "# unmanaged-only baseline\nlog-level: info\nprofile:\n  store-selected: true\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n"
+		out, err := proxy.Compile(proxy.CompileInput{
+			ManualNodes: []proxy.CompileManualNodeInput{
+				{
+					ID: "m1", Name: "Relay-1", Order: 1, Enabled: true,
+					Node: proxy.ProxyNode{"name": "Relay-1", "type": "ss", "server": "198.51.100.20", "port": 8388, "cipher": "aes-128-gcm", "password": "pw"},
+				},
+			},
+			Groups: []proxy.CompileGroupInput{
+				{ID: "g1", Name: "PROXY", Type: proxy.GroupTypeSelect, Members: []string{"Relay-1", "DIRECT"}, Order: 1},
+			},
+			Rules: []proxy.CompileRuleInput{
+				{ID: "r1", Order: 1, Raw: "MATCH,PROXY", Enabled: true},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		replaced, err := managed.ReplaceTopLevelSections([]byte(origNoManaged), out.Sections, out.SectionPresent)
+		if err != nil {
+			t.Fatalf("ReplaceTopLevelSections: %v", err)
+		}
+		got := string(replaced.NewBytes)
+		if !strings.HasPrefix(got, origNoManaged) {
+			t.Fatalf("non-managed prefix bytes were altered:\ngot:\n%s", got)
+		}
+		for _, want := range []string{"proxies:\n", "proxy-groups:\n", "rules:\n", "MATCH,PROXY"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("expected missing managed key/content %q appended, got:\n%s", want, got)
+			}
 		}
 	})
 }

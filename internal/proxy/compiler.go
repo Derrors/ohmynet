@@ -156,13 +156,13 @@ func scanMapForSensitiveKeys(v any, path string, depth int) error {
 	switch x := v.(type) {
 	case map[string]any:
 		for k, val := range x {
-			kl := strings.ToLower(strings.TrimSpace(k))
+			kl := NormalizeMihomoKey(k)
 			if kl == "header" || kl == "headers" || SensitiveRedactKeys[kl] {
 				return fmt.Errorf("%w: %s contains forbidden sensitive key %q (store in secret store instead)", ErrForbiddenField, path, k)
 			}
 			if kl == "url" {
 				// 顶层 url 必须存进 url_secret；仅放行 health-check.url 且不含 userinfo/query 的纯探测地址。
-				if depth == 1 && strings.HasSuffix(strings.ToLower(path), ".health-check") {
+				if depth == 1 && strings.HasSuffix(NormalizeMihomoKey(path), ".health-check") {
 					s, ok := val.(string)
 					if ok && isSafeHealthCheckURL(s) {
 						continue
@@ -200,10 +200,10 @@ func isSafeHealthCheckURL(raw string) bool {
 	return u.User == nil && u.RawQuery == ""
 }
 
-// ValidateProviderOverride 校验 subscription / local_file 的 override 字段是否在白名单内（§4.3）。
+// ValidateProviderOverride 校验 subscription / local_file 的 override 字段是否在白名单内（§4.3、B3）。
 func ValidateProviderOverride(override map[string]any) error {
 	for k := range override {
-		kl := strings.ToLower(strings.TrimSpace(k))
+		kl := NormalizeMihomoKey(k)
 		if ForbiddenProviderOverrideKeys[kl] {
 			return fmt.Errorf("%w: override key %q is forbidden on managed proxy sources", ErrForbiddenField, k)
 		}
@@ -214,12 +214,28 @@ func ValidateProviderOverride(override map[string]any) error {
 	return nil
 }
 
-// ValidateGroupOptions 校验策略组 options 中不含被禁字段 interface-name / routing-mark（§4.4）。
+// ValidateGroupOptions 校验策略组 options 中不含被禁字段 interface-name / routing-mark（§4.4、B3）。
 func ValidateGroupOptions(opts map[string]any) error {
-	for k := range opts {
-		kl := strings.ToLower(strings.TrimSpace(k))
-		if ForbiddenGroupOptionKeys[kl] {
-			return fmt.Errorf("%w: group option %q is forbidden and must be removed", ErrForbiddenField, k)
+	return scanGroupOptionsForForbidden(opts, "")
+}
+
+func scanGroupOptionsForForbidden(v any, prefix string) error {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			kl := NormalizeMihomoKey(k)
+			if ForbiddenGroupOptionKeys[kl] {
+				return fmt.Errorf("%w: group option %q is forbidden and must be removed", ErrForbiddenField, k)
+			}
+			if err := scanGroupOptionsForForbidden(val, prefix+"."+k); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if err := scanGroupOptionsForForbidden(item, prefix); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -604,12 +620,46 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		compiledRuleProviders = append(compiledRuleProviders, namedMapEntry{Name: rpName, Value: rpm})
 	}
 
-	// 6. 托管块 rule_direct 排序（按 owner, value 排序，与 M3a 逐字节一致，§4.5 / A5 #1）+ 业务规则校验。
+	// 6. 先校验业务规则并收集非托管 DOMAIN,...,DIRECT 等价键（与 M3a filterUnmanagedDuplicates 保持 100% 一致，M2 / A5 #1），
+	// 再对托管块 rule_direct 按 (Value, OwnedBy) 排序并去重过滤，确保 full <-> off 切换零 diff。
+	validUserRules := make([]string, 0, len(rules))
+	unmanagedDirectEquiv := make(map[string]string)
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		parsed, err := ParseAndValidateRule(r.Raw)
+		if err != nil {
+			return nil, err
+		}
+		if !BuiltinPolicies[parsed.Policy] && !groupNames[parsed.Policy] && !manualNodeNames[parsed.Policy] {
+			return nil, fmt.Errorf("%w: rule %q references unknown policy %q", ErrCompileFailed, parsed.Raw, parsed.Policy)
+		}
+		if parsed.RuleSetName != "" && !ruleProviderNames[parsed.RuleSetName] {
+			return nil, fmt.Errorf("%w: RULE-SET rule %q references unknown rule-provider %q", ErrCompileFailed, parsed.Raw, parsed.RuleSetName)
+		}
+		validUserRules = append(validUserRules, parsed.Raw)
+		if eq := canonicalDirectRuleEquivKey(parsed.Raw); eq != "" {
+			if _, exists := unmanagedDirectEquiv[eq]; !exists {
+				unmanagedDirectEquiv[eq] = parsed.Raw
+			}
+		}
+	}
+
 	managedDirect := make([]ManagedDirectRule, 0, len(in.ManagedDirectRules))
 	seenManagedVal := make(map[string]bool, len(in.ManagedDirectRules))
 	for _, m := range in.ManagedDirectRules {
 		val := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(m.Value), "."))
 		if val == "" {
+			continue
+		}
+		eqKey := "DOMAIN," + val + ",DIRECT"
+		if orig, dupUnmanaged := unmanagedDirectEquiv[eqKey]; dupUnmanaged {
+			out.Warnings = append(out.Warnings, CompileWarning{
+				Code:    "unmanaged_duplicate_skipped",
+				Message: fmt.Sprintf("managed direct rule %q skipped because user rules already contain %q", val, orig),
+				Detail:  map[string]any{"section": "rules", "entry": orig, "owned_by": strings.TrimSpace(m.OwnedBy)},
+			})
 			continue
 		}
 		key := strings.TrimSpace(m.OwnedBy) + "\x00" + val
@@ -635,24 +685,6 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		managedLines = append(managedLines, FormatManagedDirectRuleLine(m.Value, m.OwnedBy))
 	}
 	out.ManagedRuleLines = managedLines
-
-	validUserRules := make([]string, 0, len(rules))
-	for _, r := range rules {
-		if !r.Enabled {
-			continue
-		}
-		parsed, err := ParseAndValidateRule(r.Raw)
-		if err != nil {
-			return nil, err
-		}
-		if !BuiltinPolicies[parsed.Policy] && !groupNames[parsed.Policy] && !manualNodeNames[parsed.Policy] {
-			return nil, fmt.Errorf("%w: rule %q references unknown policy %q", ErrCompileFailed, parsed.Raw, parsed.Policy)
-		}
-		if parsed.RuleSetName != "" && !ruleProviderNames[parsed.RuleSetName] {
-			return nil, fmt.Errorf("%w: RULE-SET rule %q references unknown rule-provider %q", ErrCompileFailed, parsed.Raw, parsed.RuleSetName)
-		}
-		validUserRules = append(validUserRules, parsed.Raw)
-	}
 	out.ExpectedRuleCount = len(managedLines) + len(validUserRules)
 
 	// 7. 渲染 5 个顶层键的确定性 YAML 块。
@@ -1028,4 +1060,24 @@ func encodeYAMLNode(root *yaml.Node) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// canonicalDirectRuleEquivKey 返回与 M3a editor.go canonicalEquivKey(KindRuleDirect, raw) 完全一致的等价键，
+// 用于在编译阶段跳过已被用户非托管规则覆盖的 DOMAIN,<domain>,DIRECT 条目（M2 / A5 #1）。
+func canonicalDirectRuleEquivKey(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	parts := strings.Split(v, ",")
+	if len(parts) < 3 {
+		return ""
+	}
+	ruleType := strings.ToUpper(strings.TrimSpace(parts[0]))
+	payload := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(parts[1]), "."))
+	target := strings.ToUpper(strings.TrimSpace(parts[2]))
+	if ruleType == "DOMAIN" && target == "DIRECT" && payload != "" {
+		return "DOMAIN," + payload + ",DIRECT"
+	}
+	return ""
 }

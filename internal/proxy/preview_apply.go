@@ -259,7 +259,7 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID, s
 		}
 	}
 
-	redactedDiff, err := RedactedUnifiedDiff("current/config.yaml", curCfg, "rollback/config.yaml", targetCfgBytes)
+	redactedDiff, err := RedactedUnifiedDiffWithKey(s.redactKey, "current/config.yaml", curCfg, "rollback/config.yaml", targetCfgBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -422,18 +422,47 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 
 	desiredProvs := make(map[string][]byte, len(compiled.ProviderFiles))
 	desiredProvSHAs := make(map[string]string, len(compiled.ProviderFiles))
+	desiredFileSet := make(map[string]bool, len(compiled.ProviderFiles))
 	sourceIDByFile := make(map[string]struct{ id, name string }, len(compiled.ProviderFiles))
 	for fname, pf := range compiled.ProviderFiles {
 		desiredProvs[fname] = pf.Content
 		desiredProvSHAs[fname] = pf.SHA256
+		desiredFileSet[fname] = true
 		sourceIDByFile[fname] = struct{ id, name string }{id: pf.SourceID, name: pf.SourceName}
 	}
 
-	redactedDiff, err := RedactedUnifiedDiff("current/config.yaml", curCfg, "compiled/config.yaml", newCfgBytes)
+	// M9：仅将受 ohmynet 管理的 provider 文件纳入变更摘要与 noop 比较；目录中用户自行放置的未知文件不删除，并在预览中告警。
+	lastApplyState := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+	managedFileSet := make(map[string]bool, len(lastApplyState.ManagedProviderFiles)+len(desiredFileSet))
+	for _, fn := range lastApplyState.ManagedProviderFiles {
+		managedFileSet[fn] = true
+	}
+	for fn := range desiredFileSet {
+		managedFileSet[fn] = true
+	}
+	curManagedProvs := make(map[string][]byte, len(curProvs))
+	curManagedProvSHAs := make(map[string]string, len(curProvSHAs))
+	for fn, data := range curProvs {
+		if managedFileSet[fn] {
+			curManagedProvs[fn] = data
+			curManagedProvSHAs[fn] = curProvSHAs[fn]
+		}
+	}
+
+	warnings := append([]CompileWarning(nil), compiled.Warnings...)
+	if unknownFiles, uErr := s.mihomoConfig.ListUnknownProviderFiles(ctx, inst.Id, desiredFileSet); uErr == nil && len(unknownFiles) > 0 {
+		warnings = append(warnings, CompileWarning{
+			Code:    "unknown_provider_dir_files",
+			Message: fmt.Sprintf("ohmynet-providers/ 目录中存在未知文件，ohmynet 不会删除它们：%s", strings.Join(unknownFiles, ", ")),
+			Detail:  map[string]any{"files": unknownFiles},
+		})
+	}
+
+	redactedDiff, err := RedactedUnifiedDiffWithKey(s.redactKey, "current/config.yaml", curCfg, "compiled/config.yaml", newCfgBytes)
 	if err != nil {
 		return nil, err
 	}
-	summary := computeSectionChangeSummary(curCfg, newCfgBytes, curProvs, desiredProvs, sourceIDByFile)
+	summary := computeSectionChangeSummary(curCfg, newCfgBytes, curManagedProvs, desiredProvs, sourceIDByFile)
 
 	lastApplied := strings.TrimSpace(inst.GetString("last_proxy_apply_sha256"))
 	extMod := lastApplied != "" && lastApplied != curCfgSHA
@@ -442,14 +471,14 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 		// 若存在外部修改，尝试对照最近一次 Apply 快照给出脱敏的外部修改 diff（§5 #5）。
 		if snaps, sErr := s.mihomoConfig.ListSnapshots(ctx, inst.Id); sErr == nil && len(snaps) > 0 {
 			if b, _, bErr := s.mihomoConfig.ReadSnapshotBundle(ctx, inst.Id, snaps[0].ID); bErr == nil && b != nil {
-				if d, dErr := RedactedUnifiedDiff("last-snapshot/config.yaml", []byte(b.ConfigYAML), "current-external/config.yaml", curCfg); dErr == nil {
+				if d, dErr := RedactedUnifiedDiffWithKey(s.redactKey, "last-snapshot/config.yaml", []byte(b.ConfigYAML), "current-external/config.yaml", curCfg); dErr == nil {
 					extDiff = d
 				}
 			}
 		}
 	}
 
-	noop := curCfgSHA == afterCfgSHA && equalStringMaps(curProvSHAs, desiredProvSHAs)
+	noop := curCfgSHA == afterCfgSHA && equalStringMaps(curManagedProvSHAs, desiredProvSHAs)
 	autoApplyCheck := evaluatePreviewD6Status(
 		inst.GetBool("auto_apply_subscriptions"),
 		lastApplied,
@@ -457,6 +486,7 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 		afterCfgSHA,
 		noop,
 		summary.Sources,
+		lastApplyState.ProviderNodeCounts,
 	)
 	planID := "prx_" + core.GenerateDefaultRandomId()
 	expiresAt := s.now().UTC().Add(s.planTTL)
@@ -473,7 +503,7 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 		ExternalEditDiff:   extDiff,
 		Summary:            summary,
 		RedactedConfigDiff: redactedDiff,
-		Warnings:           compiled.Warnings,
+		Warnings:           warnings,
 		AutoApply:          autoApplyCheck,
 		ExpiresAt:          expiresAt.Format(time.RFC3339),
 	}
@@ -905,43 +935,25 @@ func equalStringMaps(a, b map[string]string) bool {
 	return true
 }
 
-// evaluatePreviewD6Status 为预览页面计算当前 Plan 的 D6 订阅自动应用判定结果（§7）。
+// evaluatePreviewD6Status 为预览页面计算当前 Plan 的 D6 订阅自动应用判定结果（§7、B4）。
 func evaluatePreviewD6Status(
 	enabled bool,
 	lastAppliedSHA, currentConfigSHA, afterConfigSHA string,
 	noop bool,
 	sources []SourceDiffSummary,
+	lastAppliedCounts map[string]int,
 ) *AutoApplyCheckResult {
 	out := &AutoApplyCheckResult{Enabled: enabled}
 	if noop {
 		out.Reason = "no effective changes to apply"
 		return out
 	}
-	if strings.TrimSpace(lastAppliedSHA) == "" || strings.TrimSpace(lastAppliedSHA) != strings.TrimSpace(currentConfigSHA) {
-		out.Reason = "config.yaml hash differs from last applied baseline (modified externally)"
+	eligible, reason := checkD6PlanAllProviders(lastAppliedSHA, currentConfigSHA, afterConfigSHA, sources, lastAppliedCounts)
+	out.Eligible = eligible
+	if !eligible {
+		out.Reason = reason
 		return out
 	}
-	if strings.TrimSpace(currentConfigSHA) != strings.TrimSpace(afterConfigSHA) {
-		out.Reason = "plan includes config.yaml changes beyond subscription provider files"
-		return out
-	}
-	changedProviders := 0
-	for _, s := range sources {
-		if s.Action == "unchanged" {
-			continue
-		}
-		changedProviders++
-		ok, reason := checkD6AutoApplyConditions(lastAppliedSHA, currentConfigSHA, afterConfigSHA, s.BeforeCount, s.AfterCount)
-		if !ok {
-			out.Reason = fmt.Sprintf("%s: %s", s.SourceName, reason)
-			return out
-		}
-	}
-	if changedProviders == 0 {
-		out.Reason = "no subscription provider file changes detected"
-		return out
-	}
-	out.Eligible = true
 	if !enabled {
 		out.Reason = "auto_apply_subscriptions is disabled; awaiting manual confirmation"
 	} else {

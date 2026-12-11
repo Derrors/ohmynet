@@ -50,7 +50,7 @@ func TestValidateRedirectStrictPrivateAndDowngrade(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			nextReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, tc.nextURL, nil)
 			nextReq.Header.Set("Authorization", "Bearer top-secret")
-			err := f.validateRedirect(nextReq, []*http.Request{originReq}, "public.example.com", DefaultUserAgent, tc.allowPrivate)
+			err := f.validateRedirect(nextReq, []*http.Request{originReq}, "https", "public.example.com", DefaultUserAgent, []string{"X-Custom-Secret"}, tc.allowPrivate)
 			if tc.wantErr == nil {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -63,14 +63,16 @@ func TestValidateRedirectStrictPrivateAndDowngrade(t *testing.T) {
 		})
 	}
 
-	// 跨源重定向时剥离敏感认证头。
+	// 跨源重定向时剥离全部认证头与用户自定义头（M6）。
 	crossReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://public.example.com:8443/v2", nil)
 	crossReq.Header.Set("Authorization", "Bearer top-secret")
 	crossReq.Header.Set("Cookie", "sid=secret")
-	if err := f.validateRedirect(crossReq, []*http.Request{originReq}, "public.example.com", DefaultUserAgent, false); err != nil {
+	crossReq.Header.Set("Proxy-Authorization", "Basic top-secret")
+	crossReq.Header.Set("X-Token", "custom-secret")
+	if err := f.validateRedirect(crossReq, []*http.Request{originReq}, "https", "public.example.com", DefaultUserAgent, []string{"X-Token"}, false); err != nil {
 		t.Fatalf("cross-origin valid redirect failed: %v", err)
 	}
-	if crossReq.Header.Get("Authorization") != "" || crossReq.Header.Get("Cookie") != "" {
-		t.Fatalf("expected Authorization and Cookie stripped on cross-origin redirect")
+	if crossReq.Header.Get("Authorization") != "" || crossReq.Header.Get("Cookie") != "" || crossReq.Header.Get("Proxy-Authorization") != "" || crossReq.Header.Get("X-Token") != "" {
+		t.Fatalf("expected Authorization, Cookie, Proxy-Authorization, and X-Token stripped on cross-origin redirect")
 	}
 }

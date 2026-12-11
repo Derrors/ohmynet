@@ -132,6 +132,14 @@ func (a *proxyMihomoConfigAdapter) ListEnabledDirectRules(ctx context.Context, i
 	return out, nil
 }
 
+func (a *proxyMihomoConfigAdapter) ListUnknownProviderFiles(ctx context.Context, instanceID string, desiredFiles map[string]bool) ([]string, error) {
+	items, err := a.svc.ListUnknownProviderFiles(ctx, instanceID, desiredFiles)
+	if err != nil {
+		return nil, translateManagedError(err)
+	}
+	return items, nil
+}
+
 func translateManagedError(err error) error {
 	if err == nil {
 		return nil

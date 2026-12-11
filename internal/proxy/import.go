@@ -285,7 +285,7 @@ func ParseConfigForImport(configYAML []byte, configDir string, opts ImportOption
 				case "name", "type", "proxies", "use", "filter", "exclude-filter":
 					continue
 				}
-				kl := strings.ToLower(strings.TrimSpace(k))
+				kl := NormalizeMihomoKey(k)
 				if ForbiddenGroupOptionKeys[kl] {
 					if !opts.StripForbiddenGroupFields {
 						forbiddenHits = append(forbiddenHits, fmt.Sprintf("proxy-groups.%s.%s", gName, k))
@@ -490,26 +490,63 @@ func (b *ParsedImportBundle) ToCompileInput() CompileInput {
 	return in
 }
 
-func readLocalProviderFileReadOnly(configDir, rawPath string) ([]byte, error) {
-	resolved := rawPath
-	if !filepath.IsAbs(resolved) {
-		resolved = filepath.Join(configDir, resolved)
+// validateLocalProviderPath 严格校验 local_file 来源路径（M5）：
+//   - 禁止空路径、绝对路径与含 .. 越界路径；
+//   - 拒绝文件本身及任意中间目录符号链接逃逸出 configDir（经 EvalSymlinks 验证真实路径位于 realConfigDir 内）；
+//   - 仅允许普通文件，大小不超过 10 MiB。
+func validateLocalProviderPath(configDir, rawPath string) (string, os.FileInfo, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return "", nil, fmt.Errorf("%w: local_file provider path is required", ErrInvalidInput)
 	}
-	resolved = filepath.Clean(resolved)
-	info, err := os.Lstat(resolved)
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+		return "", nil, fmt.Errorf("%w: local_file provider path %q must be relative to config directory", ErrForbiddenField, rawPath)
+	}
+	cleanRel := filepath.Clean(trimmed)
+	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) || filepath.IsAbs(cleanRel) {
+		return "", nil, fmt.Errorf("%w: local_file provider path %q escapes config directory", ErrForbiddenField, rawPath)
+	}
+	if strings.TrimSpace(configDir) == "" {
+		return "", nil, fmt.Errorf("%w: config directory is required to resolve local_file provider path", ErrInvalidInput)
+	}
+	realConfigDir, err := filepath.EvalSymlinks(configDir)
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve config directory: %w", err)
+	}
+	realConfigDir = filepath.Clean(realConfigDir)
+
+	joined := filepath.Join(realConfigDir, cleanRel)
+	info, err := os.Lstat(joined)
+	if err != nil {
+		return "", nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", nil, fmt.Errorf("%w: local_file provider path %q must not be a symlink", ErrForbiddenField, rawPath)
+	}
+	if !info.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("%w: local_file provider path %q is not a regular file", ErrInvalidInput, rawPath)
+	}
+	realTarget, err := filepath.EvalSymlinks(joined)
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve local_file provider real path: %w", err)
+	}
+	realTarget = filepath.Clean(realTarget)
+	relToRoot, err := filepath.Rel(realConfigDir, realTarget)
+	if err != nil || relToRoot == "." || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) || filepath.IsAbs(relToRoot) {
+		return "", nil, fmt.Errorf("%w: local_file provider path %q resolves outside config directory", ErrForbiddenField, rawPath)
+	}
+	if info.Size() > MaxSubscriptionBytes {
+		return "", nil, fmt.Errorf("%w: local provider file %q exceeds 10 MiB", ErrResponseTooLarge, rawPath)
+	}
+	return realTarget, info, nil
+}
+
+func readLocalProviderFileReadOnly(configDir, rawPath string) ([]byte, error) {
+	realTarget, _, err := validateLocalProviderPath(configDir, rawPath)
 	if err != nil {
 		return nil, err
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("local_file provider path %q must not be a symlink", rawPath)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("local_file provider path %q is not a regular file", rawPath)
-	}
-	if info.Size() > MaxSubscriptionBytes {
-		return nil, fmt.Errorf("%w: local provider file %q exceeds 10 MiB", ErrResponseTooLarge, rawPath)
-	}
-	return os.ReadFile(resolved)
+	return os.ReadFile(realTarget)
 }
 
 func isInsideGitRepo(dir string) bool {

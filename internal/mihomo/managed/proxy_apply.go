@@ -3,6 +3,7 @@ package managed
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,7 +17,50 @@ import (
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"gopkg.in/yaml.v3"
 )
+
+// ProxyApplyState 持久化在 mihomo_instances.last_proxy_apply_state 中，
+// 记录上次成功 Apply 写入的 ohmynet 托管 provider 文件清单（M9）与各文件节点数基线（B4）。
+type ProxyApplyState struct {
+	ManagedProviderFiles []string       `json:"managed_provider_files,omitempty"`
+	ProviderNodeCounts   map[string]int `json:"provider_node_counts,omitempty"`
+}
+
+// DecodeProxyApplyState 解析 mihomo_instances.last_proxy_apply_state JSON 字段。
+func DecodeProxyApplyState(raw any) ProxyApplyState {
+	var out ProxyApplyState
+	if raw == nil {
+		return out
+	}
+	var b []byte
+	switch x := raw.(type) {
+	case string:
+		b = []byte(x)
+	case []byte:
+		b = x
+	default:
+		b, _ = json.Marshal(x)
+	}
+	if len(bytes.TrimSpace(b)) == 0 || string(bytes.TrimSpace(b)) == "null" {
+		return out
+	}
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
+func countYAMLProviderNodes(raw []byte) int {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return 0
+	}
+	var doc struct {
+		Proxies []any `yaml:"proxies"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return 0
+	}
+	return len(doc.Proxies)
+}
 
 const (
 	// ChangeKindProxyFull 表示 M4a 代理全量接管的多文件原子写入变更类型（§5 #1）。
@@ -76,21 +120,22 @@ type touchedProviderFile struct {
 }
 
 type proxyWrittenState struct {
-	instanceID       string
-	configPath       string
-	providerDir      string
-	reloadPath       string
-	controllerURL    string
-	secretID         string
-	origMode         os.FileMode
-	origUID          int
-	origGID          int
-	hasOrigOwner     bool
-	backupSnapshotID string
-	wroteConfig      bool
-	writtenConfigSHA string
-	touchedProviders []touchedProviderFile
-	beforeSelectors  map[string]string
+	instanceID         string
+	configPath         string
+	providerDir        string
+	createdProviderDir bool
+	reloadPath         string
+	controllerURL      string
+	secretID           string
+	origMode           os.FileMode
+	origUID            int
+	origGID            int
+	hasOrigOwner       bool
+	backupSnapshotID   string
+	wroteConfig        bool
+	writtenConfigSHA   string
+	touchedProviders   []touchedProviderFile
+	beforeSelectors    map[string]string
 }
 
 // SetFileSystem 替换底层文件系统实现（供单元测试验证多文件写入与目录 fsync 顺序及注入写盘故障，§9 #8）。
@@ -170,6 +215,23 @@ func (s *Service) ReadSnapshotBundle(ctx context.Context, instanceID, snapshotID
 		summary.AppliedAt = snap.AppliedAt.UTC().Format("2006-01-02T15:04:05Z07:00")
 	}
 	return bundle, summary, nil
+}
+
+// ListUnknownProviderFiles 列出 ohmynet-providers/ 中非 ohmynet 管理的未知文件（供预览告警，M9）。
+func (s *Service) ListUnknownProviderFiles(_ context.Context, instanceID string, desiredFiles map[string]bool) ([]string, error) {
+	inst, configPath, err := s.requireManagedInstance(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	prevState := DecodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+	known := make(map[string]bool, len(prevState.ManagedProviderFiles)+len(desiredFiles))
+	for _, fn := range prevState.ManagedProviderFiles {
+		known[fn] = true
+	}
+	for fn := range desiredFiles {
+		known[fn] = true
+	}
+	return ListUnknownProviderDirFiles(s.getFS(), configPath, known)
 }
 
 // ListEnabledDirectRules 只读返回指定实例已启用的 rule_direct 托管条目（供 proxy 编译器使用，proxy 不直接查表，A4 #3）。
@@ -363,8 +425,14 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 		}
 	}
 
-	// 第 2 步：加密保存多文件 Bundle 快照（覆盖 config.yaml + 当前全部托管 provider 文件，包括将被删除的旧文件）。
-	bundleJSON, err := EncodeSnapshotBundle(origConfig, origProviders)
+	prevApplyState := DecodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+	prevManagedSet := make(map[string]bool, len(prevApplyState.ManagedProviderFiles))
+	for _, fn := range prevApplyState.ManagedProviderFiles {
+		prevManagedSet[fn] = true
+	}
+
+	// 第 2 步：加密保存多文件 Bundle 快照（覆盖 config.yaml + 当前全部托管 provider 文件及管理清单，M9）。
+	bundleJSON, err := EncodeSnapshotBundleWithManaged(origConfig, origProviders, prevApplyState.ManagedProviderFiles)
 	if err != nil {
 		return fmt.Errorf("encode backup snapshot bundle: %w", err)
 	}
@@ -425,6 +493,7 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 			if mkErr := fs.MkdirAll(provDir, 0o750); mkErr != nil {
 				return fmt.Errorf("create provider directory: %w", mkErr)
 			}
+			wState.createdProviderDir = true
 			if syncErr := fs.SyncDir(filepath.Dir(provDir)); syncErr != nil {
 				return fmt.Errorf("fsync parent directory of provider dir: %w", syncErr)
 			}
@@ -498,12 +567,17 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 		}
 	}
 
-	// 第 8 步：全部校验通过 -> 清理回滚态、删除不再被引用的旧 provider 文件（已入快照）、更新 last_proxy_apply_sha256、恢复 Selector。
+	// 第 8 步：全部校验通过 -> 清理回滚态、仅删除先前由 ohmynet 写过且不再被引用的旧 provider 文件（M9）、
+	// 更新 last_proxy_apply_sha256 与 last_proxy_apply_state（B4 / M9）、恢复 Selector。
 	s.popProxyWrittenState(stateKey)
 
 	removedAnyObsolete := false
 	for oldName := range origProviders {
 		if _, stillNeeded := spec.DesiredProviderFiles[oldName]; stillNeeded {
+			continue
+		}
+		// M9：仅删除 ohmynet 先前写过的托管 provider 文件；用户自行放入 ohmynet-providers/ 的文件一律保留不动。
+		if !prevManagedSet[oldName] {
 			continue
 		}
 		_, oldPath, pathErr := ValidateProviderTargetPath(fs, configPath, oldName)
@@ -521,11 +595,19 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 		_ = fs.SyncDir(provDir)
 	}
 
-	// 记录本次成功应用的 config.yaml SHA-256（供 D6 自动应用校验外部未修改）。
+	// B4 / M9：构造本次成功 Apply 后的托管文件清单与各 provider 文件节点数基线，持久化到 mihomo_instances。
+	nextApplyState := ProxyApplyState{
+		ManagedProviderFiles: desiredNames,
+		ProviderNodeCounts:   make(map[string]int, len(desiredNames)),
+	}
+	for _, fn := range desiredNames {
+		nextApplyState.ProviderNodeCounts[fn] = countYAMLProviderNodes(spec.DesiredProviderFiles[fn])
+	}
 	if freshInst, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id); findErr == nil {
 		freshInst.Set("last_proxy_apply_sha256", payload.afterConfigSHA)
+		freshInst.Set("last_proxy_apply_state", nextApplyState)
 		if saveErr := s.app.Save(freshInst); saveErr != nil {
-			s.logger.Warn("failed to update last_proxy_apply_sha256", "instance_id", inst.Id, "error", saveErr)
+			s.logger.Warn("failed to update last_proxy_apply_sha256/state", "instance_id", inst.Id, "error", saveErr)
 		}
 	}
 
@@ -534,16 +616,26 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 	return nil
 }
 
-// revertProxyFullChange 仅撤销本步实际写过的文件（§5 #3）：
-//   - 若本步未写任何文件（例如前置哈希检查或首个文件写入前失败），直接返回 nil；
+// revertProxyFullChange 仅撤销本步实际写过的文件（§5 #3、S3）：
+//   - 若本步未写任何文件（例如前置哈希检查或首个文件写入前失败），仅在新建了空 provider 目录时清理该空目录，不重载 mihomo；
+//   - 回滚前校验本步写过的 config.yaml 与每个 provider 文件未被外部二次修改（S3）；
 //   - 对本步新建的 provider 文件：直接删除并 fsync 目录；
 //   - 对本步覆盖的 provider 文件和 config.yaml：从加密 Bundle 快照还原旧内容；
 //   - 若确实恢复了磁盘文件，重载 mihomo 一次并恢复 Selector 选择。
 func (s *Service) revertProxyFullChange(ctx context.Context, st *proxyWrittenState) error {
-	if st == nil || (!st.wroteConfig && len(st.touchedProviders) == 0) {
+	if st == nil {
 		return nil
 	}
 	fs := s.getFS()
+	if !st.wroteConfig && len(st.touchedProviders) == 0 {
+		// S3：本步未写任何文件但新建了空的 ohmynet-providers/ 目录时，清理该空目录且不触发重载。
+		if st.createdProviderDir {
+			if rmErr := fs.Remove(st.providerDir); rmErr == nil {
+				_ = fs.SyncDir(filepath.Dir(st.providerDir))
+			}
+		}
+		return nil
+	}
 	if s.beforeRevertHook != nil {
 		s.beforeRevertHook(st.configPath)
 	}
@@ -565,6 +657,27 @@ func (s *Service) revertProxyFullChange(ctx context.Context, st *proxyWrittenSta
 					ErrManualRollbackRequired, st.backupSnapshotID),
 				ErrCodeManualRollbackExternalEdit,
 				map[string]any{"snapshot_id": st.backupSnapshotID},
+			)
+		}
+	}
+
+	// S3：核对本步写过的每个 provider 文件同样未被外部二次修改。
+	for _, tp := range st.touchedProviders {
+		curProv, err := fs.ReadFile(tp.fullPath)
+		if err != nil {
+			return reconcile.WrapCodedError(
+				fmt.Errorf("%w: failed to read provider file %s during rollback; restore manually from snapshot %s (%v)",
+					ErrManualRollbackRequired, tp.filename, st.backupSnapshotID, err),
+				ErrCodeManualRollbackReadFailed,
+				map[string]any{"snapshot_id": st.backupSnapshotID, "file": tp.filename, "error": err.Error()},
+			)
+		}
+		if SHA256Hex(curProv) != tp.writtenHash {
+			return reconcile.WrapCodedError(
+				fmt.Errorf("%w: provider file %s was modified externally after write; refusing automatic overwrite — restore manually from snapshot %s",
+					ErrManualRollbackRequired, tp.filename, st.backupSnapshotID),
+				ErrCodeManualRollbackExternalEdit,
+				map[string]any{"snapshot_id": st.backupSnapshotID, "file": tp.filename},
 			)
 		}
 	}
@@ -596,6 +709,11 @@ func (s *Service) revertProxyFullChange(ctx context.Context, st *proxyWrittenSta
 	}
 	if needProvDirSync {
 		_ = fs.SyncDir(st.providerDir)
+	}
+	if st.createdProviderDir {
+		if rmErr := fs.Remove(st.providerDir); rmErr == nil {
+			_ = fs.SyncDir(filepath.Dir(st.providerDir))
+		}
 	}
 
 	// 恢复 config.yaml（仅当本步确实改写过 config.yaml）。

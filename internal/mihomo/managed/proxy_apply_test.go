@@ -228,14 +228,28 @@ func TestProxyFullMultiFileOrderFsyncObsoleteCleanupAndRollbackFaults(t *testing
 	if err := os.MkdirAll(provDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	// 预先放一个旧的、将被清理的 provider 文件（验证清理前必须入快照）和一个保留并更新的文件。
+	// 预先放一个旧的（曾由 ohmynet 写入的）obsolete.yaml、一个用户自行放置的 user-custom.yaml（M9：不得删除）和一个保留并更新的文件。
 	obsoletePath := filepath.Join(provDir, "obsolete.yaml")
 	if err := os.WriteFile(obsoletePath, []byte("proxies:\n  - {name: Obs}\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	userCustomPath := filepath.Join(provDir, "user-custom.yaml")
+	if err := os.WriteFile(userCustomPath, []byte("payload:\n  - example.com\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
 	keepPath := filepath.Join(provDir, "src1.yaml")
 	if err := os.WriteFile(keepPath, []byte("proxies:\n  - {name: Old1}\n"), 0o640); err != nil {
 		t.Fatal(err)
+	}
+	// 登记上次由 ohmynet 写入的托管清单（仅包含 obsolete.yaml 和 src1.yaml，不含 user-custom.yaml）。
+	if instSeed, err := app.FindRecordById(migrations.CollectionMihomoInstances, instID); err == nil {
+		instSeed.Set("last_proxy_apply_state", managed.ProxyApplyState{
+			ManagedProviderFiles: []string{"obsolete.yaml", "src1.yaml"},
+			ProviderNodeCounts:   map[string]int{"obsolete.yaml": 1, "src1.yaml": 1},
+		})
+		if err := app.Save(instSeed); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	rfs := &recordingFS{failOnWrite: map[string]error{}}
@@ -284,9 +298,12 @@ func TestProxyFullMultiFileOrderFsyncObsoleteCleanupAndRollbackFaults(t *testing
 	if rfs.ops[writeSrc1+1] != "syncdir:ohmynet-providers" || rfs.ops[writeCfg+1] != "syncdir:mihomo" {
 		t.Fatalf("expected dir fsync immediately after atomic rename: %v", rfs.ops)
 	}
-	// obsolete.yaml 已被清理，但必须在快照 Bundle 中被完整备份！
+	// obsolete.yaml（曾由 ohmynet 写入）已被清理，而用户自行放入的 user-custom.yaml 必须保留不动（M9）！
 	if _, err := os.Stat(obsoletePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected obsolete.yaml deleted after success")
+	}
+	if _, err := os.Stat(userCustomPath); err != nil {
+		t.Fatalf("M9 violation: user-custom.yaml must NOT be deleted, stat err=%v", err)
 	}
 	snaps, _ := svc.ListSnapshots(ctx, instID)
 	if len(snaps) == 0 {

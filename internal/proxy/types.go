@@ -121,11 +121,28 @@ var BuiltinPolicies = map[string]bool{
 	"COMPATIBLE":  true,
 }
 
-// ForbiddenSubscriptionNodeKeys 定义订阅节点中必须剥离的危险键（§3 #3）。
+// NormalizeMihomoKey 按上游 mihomo structure 解码规则规范化键名（MetaCubeX/mihomo@0455d0d common/structure/structure.go:505-522）：
+// 去空白、转小写并将下划线 `_` 统一替换为连字符 `-`，防止通过大小写或下划线变体（如 Interface_Name、dialer_proxy）绕过安全检查（B3）。
+func NormalizeMihomoKey(key string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(key)), "_", "-")
+}
+
+// ForbiddenSubscriptionNodeKeys 定义订阅节点中必须剥离的危险键（§3 #3，均按 NormalizeMihomoKey 匹配）。
 var ForbiddenSubscriptionNodeKeys = []string{
 	"interface-name",
 	"routing-mark",
 	"dialer-proxy",
+}
+
+var forbiddenSubscriptionNodeKeySet = map[string]bool{
+	"interface-name": true,
+	"routing-mark":   true,
+	"dialer-proxy":   true,
+}
+
+// IsForbiddenSubscriptionNodeKey 判断节点键名（经 mihomo 规范化后）是否属于订阅必须剥离的危险字段（B3）。
+func IsForbiddenSubscriptionNodeKey(key string) bool {
+	return forbiddenSubscriptionNodeKeySet[NormalizeMihomoKey(key)]
 }
 
 // AllowedProviderOverrideKeys 定义 subscription / local_file 来源的 override 字段白名单（§4.3）。
@@ -175,7 +192,7 @@ var ForbiddenGroupOptionKeys = map[string]bool{
 	"routing-mark":   true,
 }
 
-// SensitiveRedactKeys 定义全文 diff 脱敏、API 脱敏与 raw_options 禁写检查所覆盖的敏感键名集合（§7、A4 #1）。
+// SensitiveRedactKeys 定义全文 diff 脱敏、API 脱敏与 raw_options 禁写检查所覆盖的敏感键名集合（§7、A4 #1、B2、B3）。
 var SensitiveRedactKeys = map[string]bool{
 	"password":       true,
 	"uuid":           true,
@@ -183,6 +200,7 @@ var SensitiveRedactKeys = map[string]bool{
 	"pre-shared-key": true,
 	"auth":           true,
 	"auth-str":       true,
+	"authentication": true,
 	"token":          true,
 	"secret":         true,
 	"psk":            true,
@@ -191,9 +209,9 @@ var SensitiveRedactKeys = map[string]bool{
 	"public-key":     true,
 }
 
-// IsSensitiveKey 判断给定键名是否属于必须脱敏或在 raw_options 中禁止明文存储的敏感键（大小写不敏感）。
+// IsSensitiveKey 判断给定键名（经 mihomo 规范化后）是否属于必须脱敏或在 raw_options 中禁止明文存储的敏感键。
 func IsSensitiveKey(key string) bool {
-	k := strings.ToLower(strings.TrimSpace(key))
+	k := NormalizeMihomoKey(key)
 	if k == "url" || k == "header" || k == "headers" {
 		return true
 	}

@@ -192,10 +192,26 @@ func (b *stubConfigBridge) ExecuteProxyFull(_ context.Context, _ string, _ strin
 	}
 	if inst, err := b.app.FindRecordById(migrations.CollectionMihomoInstances, spec.InstanceID); err == nil {
 		inst.Set("last_proxy_apply_sha256", b.shaHex(spec.NewConfigBytes))
+		managedFiles := make([]string, 0, len(spec.DesiredProviderFiles))
+		nodeCounts := make(map[string]int, len(spec.DesiredProviderFiles))
+		for fn, data := range spec.DesiredProviderFiles {
+			managedFiles = append(managedFiles, fn)
+			if parsed, pErr := proxy.ParseSubscription(data); pErr == nil {
+				nodeCounts[fn] = len(parsed.Nodes)
+			}
+		}
+		inst.Set("last_proxy_apply_state", proxy.ProxyApplyState{
+			ManagedProviderFiles: managedFiles,
+			ProviderNodeCounts:   nodeCounts,
+		})
 		_ = b.app.Save(inst)
 	}
 	b.applyCount++
 	return &reconcile.Result{PlanID: spec.PlanID, Success: true}, nil
+}
+
+func (b *stubConfigBridge) ListUnknownProviderFiles(_ context.Context, _ string, _ map[string]bool) ([]string, error) {
+	return nil, nil
 }
 
 func (b *stubConfigBridge) ListSnapshots(_ context.Context, _ string) ([]proxy.ConfigSnapshotSummary, error) {
@@ -489,10 +505,10 @@ rules:
 	if h.notifier.Count() != 1 {
 		t.Fatalf("A1 violation: recovery must NOT send notification, count=%d", h.notifier.Count())
 	}
-	// 验证写入了 proxy.source.recovered 审计日志
-	auditPage, err := h.auditSvc.Query(ctx, audit.QueryFilter{Action: "proxy.source.recovered"})
+	// 验证写入了 proxy.source.fetch_recovered 审计日志（A1 / M11 #2）
+	auditPage, err := h.auditSvc.Query(ctx, audit.QueryFilter{Action: "proxy.source.fetch_recovered"})
 	if err != nil || auditPage.TotalItems != 1 {
-		t.Fatalf("expected 1 proxy.source.recovered audit log, got total=%d err=%v", auditPage.TotalItems, err)
+		t.Fatalf("expected 1 proxy.source.fetch_recovered audit log, got total=%d err=%v", auditPage.TotalItems, err)
 	}
 
 	// 验证超过 7 天的 failed 快照已被清理，且连续成功 12 次后仅保留最近 10 份 ok 快照

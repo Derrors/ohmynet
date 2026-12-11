@@ -213,7 +213,7 @@ func (s *Service) CreateSource(ctx context.Context, actor, ip, instanceID string
 	if err != nil {
 		return nil, err
 	}
-	if err := s.validateSourceInput(ctx, in, true); err != nil {
+	if err := s.validateSourceInput(ctx, inst, in, true); err != nil {
 		return nil, err
 	}
 
@@ -306,13 +306,17 @@ func (s *Service) UpdateSource(ctx context.Context, actor, ip, sourceID string, 
 	if err != nil {
 		return nil, ErrNotFound
 	}
+	inst, err := s.findInstance(rec.GetString("instance"))
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(in.Name) == "" {
 		in.Name = rec.GetString("name")
 	}
 	if strings.TrimSpace(in.Kind) == "" {
 		in.Kind = rec.GetString("kind")
 	}
-	if err := s.validateSourceInput(ctx, in, false); err != nil {
+	if err := s.validateSourceInput(ctx, inst, in, false); err != nil {
 		return nil, err
 	}
 
@@ -486,12 +490,12 @@ func (s *Service) ListSourceNodes(_ context.Context, sourceID string) ([]ProxyNo
 	}
 	out := make([]ProxyNode, 0, len(procRes.Nodes))
 	for _, n := range procRes.Nodes {
-		out = append(out, RedactProxyNodeForAPI(n))
+		out = append(out, RedactProxyNodeForAPIWithKey(s.redactKey, n))
 	}
 	return out, nil
 }
 
-func (s *Service) validateSourceInput(ctx context.Context, in SourceInput, isCreate bool) error {
+func (s *Service) validateSourceInput(ctx context.Context, inst *core.Record, in SourceInput, isCreate bool) error {
 	name := strings.TrimSpace(in.Name)
 	if name == "" || len(name) > 128 {
 		return fmt.Errorf("%w: source name must be 1..128 characters", ErrInvalidInput)
@@ -515,6 +519,20 @@ func (s *Service) validateSourceInput(ctx context.Context, in SourceInput, isCre
 	case SourceKindLocalFile:
 		if isCreate && strings.TrimSpace(in.LocalPath) == "" {
 			return fmt.Errorf("%w: local_file source requires local_path", ErrInvalidInput)
+		}
+		if lp := strings.TrimSpace(in.LocalPath); lp != "" {
+			// M5：新建与更新 local_file 来源时立即校验路径，禁止绝对路径、.. 与目录符号链接逃逸出 configDir。
+			cfgPath := ""
+			if inst != nil {
+				cfgPath = strings.TrimSpace(inst.GetString("config_path"))
+			}
+			cfgDir := ""
+			if cfgPath != "" {
+				cfgDir = filepath.Dir(cfgPath)
+			}
+			if _, _, err := validateLocalProviderPath(cfgDir, lp); err != nil {
+				return err
+			}
 		}
 		if len(in.Override) > 0 {
 			if err := ValidateProviderOverride(in.Override); err != nil {
@@ -646,8 +664,8 @@ func (s *Service) UpdateManualNode(ctx context.Context, actor, ip, nodeID string
 	if in.Definition == nil {
 		in.Definition = existingNode
 	} else {
-		// 若前端回传了 «redacted:...» 占位符，则保留原有密文字段，避免编辑非敏感字段时覆盖掉密码。
-		in.Definition = mergeRedactedNodeFields(existingNode, in.Definition)
+		// M8：递归还原顶层与嵌套字段中的 «redacted:...» 占位符，避免编辑非敏感字段时覆盖掉密码或嵌套头。
+		in.Definition = mergeRedactedNodeFieldsWithKey(s.redactKey, existingNode, in.Definition)
 	}
 	if strings.TrimSpace(in.Name) == "" {
 		in.Name = rec.GetString("name")
@@ -1249,6 +1267,29 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		return nil, err
 	}
 
+	// S4：记录本次重导前被旧来源/旧规则提供者引用的密钥 ID，待事务提交后清理已无任何引用的孤儿密钥。
+	var supersededSecretIDs []string
+	if oldSrcs, err := s.listSourceRecords(inst.Id); err == nil {
+		for _, r := range oldSrcs {
+			if sid := strings.TrimSpace(r.GetString("url_secret")); sid != "" {
+				supersededSecretIDs = append(supersededSecretIDs, sid)
+			}
+			if sid := strings.TrimSpace(r.GetString("headers_secret")); sid != "" {
+				supersededSecretIDs = append(supersededSecretIDs, sid)
+			}
+		}
+	}
+	if oldRPs, err := s.listRuleProviderRecords(inst.Id); err == nil {
+		for _, r := range oldRPs {
+			if sid := strings.TrimSpace(r.GetString("url_secret")); sid != "" {
+				supersededSecretIDs = append(supersededSecretIDs, sid)
+			}
+			if sid := strings.TrimSpace(r.GetString("headers_secret")); sid != "" {
+				supersededSecretIDs = append(supersededSecretIDs, sid)
+			}
+		}
+	}
+
 	// 将导入凭据存入密钥库（kind=proxy），再在单事务内替换该实例在 proxy_* 业务表中的基线数据。
 	sourceURLSecrets := make([]string, len(bundle.Sources))
 	sourceHdrSecrets := make([]string, len(bundle.Sources))
@@ -1494,6 +1535,67 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		return nil, fmt.Errorf("persist imported proxy baseline: %w", err)
 	}
 
+	// M10：事务提交后，必须从数据库重新装配并编译（真实模拟 Apply 写出内容），再与原 config.yaml 做语义往返比较，
+	// 防止 JSON/加密落库过程造成类型或精度失真却误判 round_trip_ok=true（C2）。
+	origFileProviders := make(map[string][]byte)
+	for _, src := range bundle.Sources {
+		if src.Kind == SourceKindLocalFile && len(src.FileRawBytes) > 0 {
+			origFileProviders[src.Name] = src.FileRawBytes
+		}
+	}
+	persistedRT := &RoundTripResult{Equivalent: false}
+	persistedIn, aErr := s.assembleCompileInput(ctx, inst.Id)
+	if aErr != nil {
+		persistedRT.DisallowedDiffs = append(persistedRT.DisallowedDiffs, RoundTripDiffItem{
+			Kind:    "persist_assemble_error",
+			Path:    "$",
+			Message: fmt.Sprintf("assemble compile input from persisted DB failed: %v", aErr),
+		})
+	} else {
+		// 往返比较沿用原文件中的托管块 rule_direct 集合（可能尚未写入 mihomo_managed_entries）。
+		if len(persistedIn.ManagedDirectRules) == 0 && len(bundle.ManagedDirect) > 0 {
+			persistedIn.ManagedDirectRules = bundle.ManagedDirect
+		}
+		persistedCompiled, cErr := Compile(persistedIn)
+		if cErr != nil {
+			persistedRT.DisallowedDiffs = append(persistedRT.DisallowedDiffs, RoundTripDiffItem{
+				Kind:    "persist_compile_error",
+				Path:    "$",
+				Message: fmt.Sprintf("compile from persisted DB failed: %v", cErr),
+			})
+		} else {
+			bundle.Report.CompileWarnings = persistedCompiled.Warnings
+			rt, rtErr := CompareImportRoundTrip(rawCfg, origFileProviders, persistedCompiled, bundle.Report.LostCommentCount)
+			if rtErr != nil {
+				persistedRT.DisallowedDiffs = append(persistedRT.DisallowedDiffs, RoundTripDiffItem{
+					Kind:    "persist_roundtrip_error",
+					Path:    "$",
+					Message: fmt.Sprintf("round-trip comparison from persisted DB failed: %v", rtErr),
+				})
+			} else {
+				persistedRT = rt
+			}
+		}
+	}
+	bundle.Report.RoundTrip = persistedRT
+	impRec.Set("round_trip_ok", persistedRT.Equivalent)
+	impRec.Set("report", bundle.Report)
+	if saveErr := s.app.Save(impRec); saveErr != nil {
+		return nil, fmt.Errorf("update import round-trip result: %w", saveErr)
+	}
+
+	// S4：事务成功提交后，尽力清理不再被任何来源/规则提供者引用的旧孤儿密钥（secretSvc.Delete 内置引用检查保证安全）。
+	if s.secrets != nil && len(supersededSecretIDs) > 0 {
+		seen := make(map[string]bool, len(supersededSecretIDs))
+		for _, sid := range supersededSecretIDs {
+			if seen[sid] {
+				continue
+			}
+			seen[sid] = true
+			_ = s.secrets.Delete(ctx, actor, ip, sid)
+		}
+	}
+
 	dto := recordToImportDTO(impRec)
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
@@ -1627,14 +1729,27 @@ func (s *Service) decryptManualNode(rec *core.Record) (ProxyNode, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decrypt manual node %s: %w", rec.Id, err)
 	}
-	var m map[string]any
-	if err := json.Unmarshal([]byte(plain), &m); err != nil {
+	// M10：使用 UseNumber 精确还原 64 位整数，避免手动节点扩展字段中的大整数经 JSON 失真。
+	m, err := decodeJSONMapWithExactNumbers([]byte(plain))
+	if err != nil {
 		return nil, fmt.Errorf("decode manual node %s JSON: %w", rec.Id, err)
 	}
 	return normalizeDecodedNode(m), nil
 }
 
 func (s *Service) loadLatestSnapshotNodes(srcRec *core.Record) ([]ProxyNode, bool, error) {
+	if srcRec.GetString("kind") == SourceKindLocalFile {
+		// M5：每次读取 local_file 来源时都重新校验路径未逃逸 configDir 且非符号链接。
+		if lp := strings.TrimSpace(srcRec.GetString("local_path")); lp != "" {
+			if inst, iErr := s.findInstance(srcRec.GetString("instance")); iErr == nil {
+				if cfgPath := strings.TrimSpace(inst.GetString("config_path")); cfgPath != "" {
+					if _, _, pErr := validateLocalProviderPath(filepath.Dir(cfgPath), lp); pErr != nil {
+						return nil, false, pErr
+					}
+				}
+			}
+		}
+	}
 	snapID := strings.TrimSpace(srcRec.GetString("last_success_snapshot"))
 	if snapID == "" {
 		return nil, false, nil
@@ -1707,7 +1822,7 @@ func (s *Service) recordToManualNodeDTO(r *core.Record) (ManualNodeDTO, error) {
 	if err != nil {
 		return ManualNodeDTO{}, err
 	}
-	redacted := RedactProxyNodeForAPI(node)
+	redacted := RedactProxyNodeForAPIWithKey(s.redactKey, node)
 	return ManualNodeDTO{
 		ID:         r.Id,
 		Instance:   r.GetString("instance"),
@@ -1864,15 +1979,108 @@ func normalizeManualNodeInput(in ManualNodeInput) (ProxyNode, string, error) {
 }
 
 func mergeRedactedNodeFields(orig, incoming ProxyNode) ProxyNode {
-	out := incoming.Clone()
-	for k, v := range out {
-		if s, ok := v.(string); ok && strings.HasPrefix(s, "«redacted:") && strings.HasSuffix(s, "»") {
-			if origVal, exists := orig[k]; exists {
-				out[k] = deepCopyValue(origVal)
+	return mergeRedactedNodeFieldsWithKey(defaultRedactHMACKey, orig, incoming)
+}
+
+// mergeRedactedNodeFieldsWithKey 递归比对 incoming 与经同一 HMAC 密钥脱敏后的 orig（M8）：
+// 只要任意层级（含 plugin-opts.password、ws-opts.headers.Host 等嵌套 map/slice）的值等于对应的脱敏占位符，
+// 即还原为 orig 中的原始明文值，确保前端原样回传编辑表单不会把 «redacted:...» 字面量写入密文。
+func mergeRedactedNodeFieldsWithKey(key []byte, orig, incoming ProxyNode) ProxyNode {
+	if incoming == nil {
+		return nil
+	}
+	if orig == nil {
+		return incoming.Clone()
+	}
+	redactedOrig := RedactProxyNodeForAPIWithKey(key, orig)
+	merged, _ := mergeRedactedAny(map[string]any(orig), map[string]any(redactedOrig), map[string]any(incoming.Clone())).(map[string]any)
+	return ProxyNode(merged)
+}
+
+func isRedactedPlaceholderString(s string) bool {
+	return strings.HasPrefix(s, "«redacted:") && strings.HasSuffix(s, "»")
+}
+
+func mergeRedactedAny(orig, redactedOrig, incoming any) any {
+	if s, ok := incoming.(string); ok {
+		if rs, rok := redactedOrig.(string); rok && s == rs && strings.Contains(s, "«redacted:") {
+			return deepCopyValue(orig)
+		}
+		if isRedactedPlaceholderString(s) && orig != nil {
+			return deepCopyValue(orig)
+		}
+		return incoming
+	}
+
+	switch inVal := incoming.(type) {
+	case map[string]any:
+		origMap, _ := orig.(map[string]any)
+		redMap, _ := redactedOrig.(map[string]any)
+		out := make(map[string]any, len(inVal))
+		for k, v := range inVal {
+			var ov, rv any
+			if origMap != nil {
+				ov = origMap[k]
+			}
+			if redMap != nil {
+				rv = redMap[k]
+			}
+			out[k] = mergeRedactedAny(ov, rv, v)
+		}
+		return out
+	case []any:
+		origSlice := toAnySlice(orig)
+		redSlice := toAnySlice(redactedOrig)
+		out := make([]any, len(inVal))
+		for i, item := range inVal {
+			var ov, rv any
+			if i < len(origSlice) {
+				ov = origSlice[i]
+			}
+			if i < len(redSlice) {
+				rv = redSlice[i]
+			}
+			out[i] = mergeRedactedAny(ov, rv, item)
+		}
+		return out
+	case []string:
+		origSlice := toAnySlice(orig)
+		redSlice := toAnySlice(redactedOrig)
+		out := make([]string, len(inVal))
+		for i, item := range inVal {
+			var ov, rv any
+			if i < len(origSlice) {
+				ov = origSlice[i]
+			}
+			if i < len(redSlice) {
+				rv = redSlice[i]
+			}
+			merged := mergeRedactedAny(ov, rv, item)
+			if ms, ok := merged.(string); ok {
+				out[i] = ms
+			} else {
+				out[i] = item
 			}
 		}
+		return out
+	default:
+		return incoming
 	}
-	return out
+}
+
+func toAnySlice(v any) []any {
+	switch x := v.(type) {
+	case []any:
+		return x
+	case []string:
+		out := make([]any, len(x))
+		for i, s := range x {
+			out[i] = s
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func nonNilRenameRules(in []RenameRule) []RenameRule {
