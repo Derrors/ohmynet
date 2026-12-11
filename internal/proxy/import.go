@@ -19,7 +19,7 @@ import (
 type ImportOptions struct {
 	// StripForbiddenGroupFields 为 true 时允许剥离策略组中的 interface-name / routing-mark 字段；
 	// 默认 false 时遇到这两个字段立即报错要求用户确认后再删除（§4.4）。
-	StripForbiddenGroupFields bool
+	StripForbiddenGroupFields bool `json:"strip_forbidden_group_fields"`
 }
 
 // ImportCounts 记录导入拆解出的各部分条目数（§6 #4）。

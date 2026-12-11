@@ -1,0 +1,909 @@
+package proxy_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/proxy"
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
+)
+
+type syncLogBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type recordingNotifier struct {
+	mu     sync.Mutex
+	events []proxy.NotifyEvent
+}
+
+func (n *recordingNotifier) Notify(_ context.Context, ev proxy.NotifyEvent) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.events = append(n.events, ev)
+	return nil
+}
+
+func (n *recordingNotifier) Count() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.events)
+}
+
+// stubConfigBridge 轻量模拟 MihomoConfigBridge（用于隔离单元测试，不导入 internal/mihomo/managed）。
+type stubConfigBridge struct {
+	mu             sync.Mutex
+	app            core.App
+	configPath     string
+	providerDir    string
+	snapshots      []proxy.ConfigSnapshotSummary
+	snapshotBodies map[string]proxy.ConfigSnapshotBundle
+	directRules    []proxy.ManagedDirectRule
+	applyCount     int
+	failApplyErr   error
+}
+
+func (b *stubConfigBridge) shaHex(raw []byte) string {
+	s := sha256.Sum256(raw)
+	return hex.EncodeToString(s[:])
+}
+
+func (b *stubConfigBridge) ReadConfigAndProviders(_ context.Context, _ string) ([]byte, string, map[string][]byte, map[string]string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cfg, err := os.ReadFile(b.configPath)
+	if err != nil {
+		return nil, "", nil, nil, err
+	}
+	provs := map[string][]byte{}
+	shas := map[string]string{}
+	if ents, err := os.ReadDir(b.providerDir); err == nil {
+		for _, e := range ents {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {
+				continue
+			}
+			raw, rErr := os.ReadFile(filepath.Join(b.providerDir, e.Name()))
+			if rErr == nil {
+				provs[e.Name()] = raw
+				shas[e.Name()] = b.shaHex(raw)
+			}
+		}
+	}
+	return cfg, b.shaHex(cfg), provs, shas, nil
+}
+
+func (b *stubConfigBridge) ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sectionPresent map[string]bool) ([]byte, string, error) {
+	// 轻量测试实现：保留非接管行（以 mixed-port / dns 开头等），用 desiredSections 重写 5 个接管键。
+	lines := strings.Split(string(raw), "\n")
+	managedSet := map[string]bool{
+		"proxies": true, "proxy-providers": true, "proxy-groups": true, "rule-providers": true, "rules": true,
+	}
+	var kept []string
+	skipping := false
+	for _, ln := range lines {
+		if len(ln) > 0 && ln[0] != ' ' && ln[0] != '\t' && ln[0] != '#' {
+			if idx := strings.IndexByte(ln, ':'); idx > 0 {
+				k := strings.TrimSpace(ln[:idx])
+				skipping = managedSet[k]
+			}
+		}
+		if !skipping {
+			kept = append(kept, ln)
+		}
+	}
+	out := strings.TrimRight(strings.Join(kept, "\n"), "\n") + "\n"
+	for _, k := range proxy.ManagedTopLevelKeys {
+		if sectionPresent[k] && strings.TrimSpace(desiredSections[k]) != "" {
+			out += strings.TrimRight(desiredSections[k], "\n") + "\n"
+		}
+	}
+	res := []byte(out)
+	return res, b.shaHex(res), nil
+}
+
+func (b *stubConfigBridge) ExtractTopLevelSections(_ []byte, _ []string) (map[string]string, map[string]bool, error) {
+	return map[string]string{}, map[string]bool{}, nil
+}
+
+func (b *stubConfigBridge) ExecuteProxyFull(_ context.Context, _ string, _ string, spec proxy.ConfigApplySpec) (*reconcile.Result, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.failApplyErr != nil {
+		return &reconcile.Result{PlanID: spec.PlanID, Success: false}, b.failApplyErr
+	}
+	cur, err := os.ReadFile(b.configPath)
+	if err != nil {
+		return nil, err
+	}
+	if b.shaHex(cur) != spec.ExpectedConfigSHA256 {
+		return nil, proxy.ErrExternalModification
+	}
+	snapID := fmt.Sprintf("snap_%d", len(b.snapshots)+1)
+	provCopies := map[string]string{}
+	if ents, err := os.ReadDir(b.providerDir); err == nil {
+		for _, e := range ents {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".yaml") {
+				raw, _ := os.ReadFile(filepath.Join(b.providerDir, e.Name()))
+				provCopies[e.Name()] = string(raw)
+			}
+		}
+	}
+	if b.snapshotBodies == nil {
+		b.snapshotBodies = map[string]proxy.ConfigSnapshotBundle{}
+	}
+	b.snapshotBodies[snapID] = proxy.ConfigSnapshotBundle{
+		Version:       1,
+		ConfigYAML:    string(cur),
+		ProviderFiles: provCopies,
+	}
+	b.snapshots = append([]proxy.ConfigSnapshotSummary{{
+		ID:          snapID,
+		Target:      "mihomo_config:" + spec.InstanceID,
+		ContentHash: b.shaHex(cur),
+		Encrypted:   true,
+		Note:        spec.SnapshotNote,
+	}}, b.snapshots...)
+
+	if err := os.MkdirAll(b.providerDir, 0o750); err != nil {
+		return nil, err
+	}
+	for fn, data := range spec.DesiredProviderFiles {
+		if err := os.WriteFile(filepath.Join(b.providerDir, fn), data, 0o640); err != nil {
+			return nil, err
+		}
+	}
+	if err := os.WriteFile(b.configPath, spec.NewConfigBytes, 0o640); err != nil {
+		return nil, err
+	}
+	if inst, err := b.app.FindRecordById(migrations.CollectionMihomoInstances, spec.InstanceID); err == nil {
+		inst.Set("last_proxy_apply_sha256", b.shaHex(spec.NewConfigBytes))
+		_ = b.app.Save(inst)
+	}
+	b.applyCount++
+	return &reconcile.Result{PlanID: spec.PlanID, Success: true}, nil
+}
+
+func (b *stubConfigBridge) ListSnapshots(_ context.Context, _ string) ([]proxy.ConfigSnapshotSummary, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]proxy.ConfigSnapshotSummary(nil), b.snapshots...), nil
+}
+
+func (b *stubConfigBridge) ReadSnapshotBundle(_ context.Context, _ string, snapshotID string) (*proxy.ConfigSnapshotBundle, *proxy.ConfigSnapshotSummary, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	body, ok := b.snapshotBodies[snapshotID]
+	if !ok {
+		return nil, nil, proxy.ErrNotFound
+	}
+	return &body, &proxy.ConfigSnapshotSummary{ID: snapshotID}, nil
+}
+
+func (b *stubConfigBridge) ListEnabledDirectRules(_ context.Context, _ string) ([]proxy.ManagedDirectRule, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]proxy.ManagedDirectRule(nil), b.directRules...), nil
+}
+
+type testProxyHarness struct {
+	app        *core.BaseApp
+	auditSvc   *audit.Service
+	secretSvc  *secret.Service
+	bridge     *stubConfigBridge
+	notifier   *recordingNotifier
+	svc        *proxy.Service
+	logBuf     *syncLogBuf
+	instanceID string
+	configPath string
+	nowMu      sync.Mutex
+	curTime    time.Time
+}
+
+func newTestProxyHarness(t *testing.T, initialConfigYAML string) *testProxyHarness {
+	t.Helper()
+	tmpDir := t.TempDir()
+	pbDir := filepath.Join(tmpDir, "pb_data")
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: pbDir})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	runner := core.NewMigrationsRunner(app, core.AppMigrations)
+	if _, err := runner.Up(); err != nil {
+		t.Fatal(err)
+	}
+
+	logBuf := &syncLogBuf{}
+	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+		DataRootDir:    tmpDir,
+		UseExplicitEnv: true,
+		Logger:         logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditSvc := audit.NewService(app, logger)
+	secretSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netMgr := netx.NewManager(netx.Config{})
+
+	cfgDir := filepath.Join(tmpDir, "mihomo")
+	if err := os.MkdirAll(cfgDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(initialConfigYAML), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	col, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := core.NewRecord(col)
+	inst.Set("name", "test-mihomo")
+	inst.Set("controller_url", "http://127.0.0.1:9090")
+	inst.Set("config_path", cfgPath)
+	inst.Set("manage_config", true)
+	inst.Set("proxy_mode", "off")
+	inst.Set("auto_apply_subscriptions", false)
+	inst.Set("enabled", true)
+	if err := app.Save(inst); err != nil {
+		t.Fatal(err)
+	}
+
+	bridge := &stubConfigBridge{
+		app:         app,
+		configPath:  cfgPath,
+		providerDir: filepath.Join(cfgDir, proxy.ManagedProvidersDirName),
+	}
+	notifier := &recordingNotifier{}
+	h := &testProxyHarness{
+		app:        app,
+		auditSvc:   auditSvc,
+		secretSvc:  secretSvc,
+		bridge:     bridge,
+		notifier:   notifier,
+		logBuf:     logBuf,
+		instanceID: inst.Id,
+		configPath: cfgPath,
+		curTime:    time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC),
+	}
+	svc, err := proxy.NewService(proxy.ServiceConfig{
+		App:          app,
+		MasterKey:    mk,
+		NetMgr:       netMgr,
+		Secrets:      secretSvc,
+		Audit:        auditSvc,
+		MihomoConfig: bridge,
+		Notifier:     notifier,
+		Logger:       logger,
+		Now: func() time.Time {
+			h.nowMu.Lock()
+			defer h.nowMu.Unlock()
+			return h.curTime
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secretSvc.RegisterRefChecker(svc.FindSecretReferences)
+	h.svc = svc
+	return h
+}
+
+func (h *testProxyHarness) advanceTime(d time.Duration) {
+	h.nowMu.Lock()
+	h.curTime = h.curTime.Add(d)
+	h.nowMu.Unlock()
+}
+
+func strPtr(s string) *string { return &s }
+func boolPtr(b bool) *bool    { return &b }
+
+// TestProxyImportGatingAndModeSwitch 验证 D3：未通过往返等价导入禁止切换 full 模式，通过后允许切换，关闭时重置自动应用。
+func TestProxyImportGatingAndModeSwitch(t *testing.T) {
+	ctx := context.Background()
+	cfg := `mixed-port: 7890
+proxies:
+  - name: Manual-1
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: demo-password-1
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - Manual-1
+      - DIRECT
+rules:
+  - MATCH,Proxy
+`
+	h := newTestProxyHarness(t, cfg)
+
+	// 1. 尚未导入 -> 禁止开启 full 模式（ErrImportRequired）
+	if _, err := h.svc.SwitchProxyMode(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ProxyModeFull); !errors.Is(err, proxy.ErrImportRequired) {
+		t.Fatalf("expected ErrImportRequired before import, got: %v", err)
+	}
+	// off 模式下禁止开启 auto_apply_subscriptions
+	if _, err := h.svc.UpdateInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, true); !errors.Is(err, proxy.ErrReadOnlyMode) {
+		t.Fatalf("expected ErrReadOnlyMode for auto_apply_subscriptions in off mode, got: %v", err)
+	}
+
+	// 2. 执行导入 -> 往返等价通过
+	imp, err := h.svc.ImportInstanceConfig(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ImportOptions{})
+	if err != nil {
+		t.Fatalf("ImportInstanceConfig failed: %v", err)
+	}
+	if !imp.RoundTripOK {
+		t.Fatalf("expected RoundTripOK=true, diffs=%+v", imp.Report.RoundTrip.DisallowedDiffs)
+	}
+
+	// 3. 切换到 full 模式成功，可以开启 auto_apply_subscriptions
+	st, err := h.svc.SwitchProxyMode(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ProxyModeFull)
+	if err != nil {
+		t.Fatalf("SwitchProxyMode(full) failed: %v", err)
+	}
+	if st.ProxyMode != proxy.ProxyModeFull || !st.CanEnableFull {
+		t.Fatalf("unexpected status after switch to full: %+v", st)
+	}
+	if st.AutoApplySubscriptions {
+		t.Fatalf("auto_apply_subscriptions must default to false (D6)")
+	}
+	st, err = h.svc.UpdateInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, true)
+	if err != nil || !st.AutoApplySubscriptions {
+		t.Fatalf("expected auto_apply_subscriptions=true, got err=%v st=%+v", err, st)
+	}
+
+	// 4. 切回 off 时自动关闭 auto_apply_subscriptions（D3）
+	st, err = h.svc.SwitchProxyMode(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ProxyModeOff)
+	if err != nil {
+		t.Fatalf("SwitchProxyMode(off) failed: %v", err)
+	}
+	if st.ProxyMode != proxy.ProxyModeOff || st.AutoApplySubscriptions {
+		t.Fatalf("expected off mode with auto_apply_subscriptions=false, got: %+v", st)
+	}
+}
+
+// TestProxyRefreshFailureRetentionNotifyAndRecovery 验证 §3 #7 与 A1：
+//   - 失败保留上一份快照不变；
+//   - 仅在第 3 次连续失败时触发一次 Notifier，第 4 次不重复通知；
+//   - 恢复成功清零连续失败数、写 proxy.source.recovered 审计、不发恢复通知；
+//   - 快照清理保留最近 10 份 ok 快照并删除超过 7 天的 failed 快照。
+func TestProxyRefreshFailureRetentionNotifyAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	cfg := `mixed-port: 7890
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,Proxy
+`
+	h := newTestProxyHarness(t, cfg)
+
+	var mode atomic.Int32 // 0=ok, 1=500
+	var seq atomic.Int32
+	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if mode.Load() == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("upstream error"))
+			return
+		}
+		n := seq.Add(1)
+		w.Header().Set("subscription-userinfo", "upload=100; download=200; total=10000; expire=1893456000")
+		_, _ = fmt.Fprintf(w, "proxies:\n  - {name: 'HK-Node-%d', type: ss, server: 198.51.100.11, port: 443, cipher: aes-128-gcm, password: pass-a}\n  - {name: 'JP-Node-%d', type: ss, server: 198.51.100.12, port: 443, cipher: aes-128-gcm, password: pass-b}\n", n, n)
+	}))
+	defer subSrv.Close()
+
+	src, err := h.svc.CreateSource(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.SourceInput{
+		Name:         "airport-a",
+		Kind:         proxy.SourceKindSubscription,
+		URL:          strPtr(subSrv.URL + "/sub"),
+		AllowPrivate: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("CreateSource failed: %v", err)
+	}
+
+	// 1. 首次成功抓取
+	r0, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+	if err != nil || r0.Status != proxy.SnapshotStatusOK || r0.NodeCount != 2 {
+		t.Fatalf("initial refresh failed: err=%v res=%+v", err, r0)
+	}
+	firstSnapID := r0.SnapshotID
+
+	// 2. 连续失败 4 次：仅第 3 次触发 Notifier，且全程保留 firstSnapID
+	mode.Store(1)
+	for i := 1; i <= 4; i++ {
+		h.advanceTime(time.Hour)
+		rf, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+		if err != nil {
+			t.Fatalf("failure #%d returned unexpected error: %v", i, err)
+		}
+		if rf.Status != proxy.SnapshotStatusFailed || rf.ConsecutiveFailures != i {
+			t.Fatalf("failure #%d unexpected result: %+v", i, rf)
+		}
+		wantNotified := (i == 3)
+		if rf.Notified != wantNotified {
+			t.Fatalf("failure #%d: Notified=%v, want %v", i, rf.Notified, wantNotified)
+		}
+		srcs, _ := h.svc.ListSources(ctx, h.instanceID)
+		if srcs[0].LastSuccessSnapshot != firstSnapID {
+			t.Fatalf("failure #%d overwrote last_success_snapshot: got %s want %s", i, srcs[0].LastSuccessSnapshot, firstSnapID)
+		}
+	}
+	if h.notifier.Count() != 1 {
+		t.Fatalf("expected Notifier called exactly once across 4 consecutive failures, got %d", h.notifier.Count())
+	}
+
+	// 3. 恢复成功（且时间推进 8 天，顺带验证 7 天前的 failed 快照被清理）
+	mode.Store(0)
+	h.advanceTime(8 * 24 * time.Hour)
+	recRes, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+	if err != nil || recRes.Status != proxy.SnapshotStatusOK || recRes.ConsecutiveFailures != 0 {
+		t.Fatalf("recovery refresh failed: err=%v res=%+v", err, recRes)
+	}
+	if h.notifier.Count() != 1 {
+		t.Fatalf("A1 violation: recovery must NOT send notification, count=%d", h.notifier.Count())
+	}
+	// 验证写入了 proxy.source.recovered 审计日志
+	auditPage, err := h.auditSvc.Query(ctx, audit.QueryFilter{Action: "proxy.source.recovered"})
+	if err != nil || auditPage.TotalItems != 1 {
+		t.Fatalf("expected 1 proxy.source.recovered audit log, got total=%d err=%v", auditPage.TotalItems, err)
+	}
+
+	// 验证超过 7 天的 failed 快照已被清理，且连续成功 12 次后仅保留最近 10 份 ok 快照
+	for i := 0; i < 12; i++ {
+		h.advanceTime(time.Minute)
+		if _, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID); err != nil {
+			t.Fatalf("ok refresh %d failed: %v", i, err)
+		}
+	}
+	snaps, err := h.svc.ListSourceSnapshots(ctx, src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	okCnt, failedCnt := 0, 0
+	for _, sn := range snaps {
+		if sn.Status == proxy.SnapshotStatusOK {
+			okCnt++
+		} else {
+			failedCnt++
+		}
+	}
+	if okCnt != proxy.MaxSuccessSnapshotsPerSrc {
+		t.Fatalf("expected %d retained ok snapshots, got %d", proxy.MaxSuccessSnapshotsPerSrc, okCnt)
+	}
+	if failedCnt != 0 {
+		t.Fatalf("expected 0 failed snapshots older than 7 days, got %d", failedCnt)
+	}
+}
+
+// TestProxyD6AutoApplySubscriptionsAllConditions 验证 D6 订阅自动应用的默认关闭与全部 3 个条件 + 空节点边界。
+func TestProxyD6AutoApplySubscriptionsAllConditions(t *testing.T) {
+	ctx := context.Background()
+	var subBody atomic.Value
+	buildNodesYAML := func(n int) string {
+		var sb strings.Builder
+		sb.WriteString("proxies:\n")
+		if n == 0 {
+			return "proxies: []\n"
+		}
+		for i := 1; i <= n; i++ {
+			fmt.Fprintf(&sb, "  - {name: 'US-Node-%d', type: ss, server: 198.51.100.%d, port: 443, cipher: aes-128-gcm, password: p-%d}\n", i, 10+i, i)
+		}
+		return sb.String()
+	}
+	subBody.Store(buildNodesYAML(10))
+
+	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(subBody.Load().(string)))
+	}))
+	defer subSrv.Close()
+
+	cfg := `mixed-port: 7890
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,Proxy
+`
+	h := newTestProxyHarness(t, cfg)
+	// 导入并开启 full 模式
+	if _, err := h.svc.ImportInstanceConfig(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ImportOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.SwitchProxyMode(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ProxyModeFull); err != nil {
+		t.Fatal(err)
+	}
+
+	// 新建 subscription 来源并挂到 Proxy 组，首次抓取 10 个节点并手动 Apply 建立基线
+	src, err := h.svc.CreateSource(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.SourceInput{
+		Name:         "sub-main",
+		Kind:         proxy.SourceKindSubscription,
+		URL:          strPtr(subSrv.URL + "/sub"),
+		AllowPrivate: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups, _ := h.svc.ListGroups(ctx, h.instanceID)
+	if _, err := h.svc.UpdateGroup(ctx, "admin1", "192.0.2.1", groups[0].ID, proxy.GroupInput{
+		Name:    "Proxy",
+		Type:    proxy.GroupTypeSelect,
+		Members: []string{"DIRECT"},
+		Use:     []string{"sub-main"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID); err != nil {
+		t.Fatal(err)
+	}
+	prev, err := h.svc.PreviewApply(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, prev.PlanID); err != nil {
+		t.Fatal(err)
+	}
+	baseApplies := h.bridge.applyCount
+
+	// 条件 0：auto_apply_subscriptions 默认关闭 -> 变化 10 -> 11 不自动应用
+	subBody.Store(buildNodesYAML(11))
+	resDisabled, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resDisabled.AutoApply == nil || resDisabled.AutoApply.Applied || !resDisabled.AutoApply.Eligible || resDisabled.AutoApply.Enabled {
+		t.Fatalf("expected eligible=true applied=false when disabled, got: %+v", resDisabled.AutoApply)
+	}
+	if h.bridge.applyCount != baseApplies {
+		t.Fatalf("must not apply while auto_apply_subscriptions=false")
+	}
+
+	// 应用 11 节点建立基线并开启 auto_apply_subscriptions
+	p11, _ := h.svc.PreviewApply(ctx, h.instanceID)
+	if _, err := h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, p11.PlanID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.UpdateInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, true); err != nil {
+		t.Fatal(err)
+	}
+	baseApplies = h.bridge.applyCount
+
+	// 正向：3 个条件全满足（11 -> 12，仅 provider 文件变化，config 未被外部修改）-> 自动 Apply！
+	subBody.Store(buildNodesYAML(12))
+	resOK, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resOK.AutoApply == nil || !resOK.AutoApply.Applied || !resOK.AutoApply.Eligible {
+		t.Fatalf("expected D6 auto-apply to succeed, got: %+v", resOK.AutoApply)
+	}
+	if h.bridge.applyCount != baseApplies+1 {
+		t.Fatalf("expected applyCount=%d, got %d", baseApplies+1, h.bridge.applyCount)
+	}
+	baseApplies = h.bridge.applyCount
+
+	// 反向 1：节点变化 > 50%（12 -> 4，delta=8 > 6）-> 不自动应用
+	subBody.Store(buildNodesYAML(4))
+	resBigDelta, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resBigDelta.AutoApply == nil || resBigDelta.AutoApply.Applied || resBigDelta.AutoApply.Eligible || !strings.Contains(resBigDelta.AutoApply.Reason, "50%") {
+		t.Fatalf("expected >50%% rejection, got: %+v", resBigDelta.AutoApply)
+	}
+	if h.bridge.applyCount != baseApplies {
+		t.Fatalf("must not auto-apply on >50%% delta")
+	}
+
+	// 反向 2：订阅返回 0 节点（proxies: []）-> 不自动应用并给出原因
+	subBody.Store(buildNodesYAML(0))
+	resZero, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resZero.AutoApply == nil || resZero.AutoApply.Applied || resZero.AutoApply.Eligible || !strings.Contains(resZero.AutoApply.Reason, "0") {
+		t.Fatalf("expected 0-node rejection, got: %+v", resZero.AutoApply)
+	}
+
+	// 恢复 10 节点并手动 Apply 同步基线
+	subBody.Store(buildNodesYAML(10))
+	_, _ = h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+	p10, _ := h.svc.PreviewApply(ctx, h.instanceID)
+	if _, err := h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, p10.PlanID); err != nil {
+		t.Fatal(err)
+	}
+	baseApplies = h.bridge.applyCount
+
+	// 反向 3：存在未确认的 config.yaml 规则变更 -> 不自动应用（条件 1 失败）
+	ruleAdded, err := h.svc.CreateRule(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.RuleInput{
+		Raw:     "DOMAIN,added.example.com,DIRECT",
+		Order:   func() *int { v := 1; return &v }(),
+		Enabled: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subBody.Store(buildNodesYAML(11))
+	resCfgDiff, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resCfgDiff.AutoApply == nil || resCfgDiff.AutoApply.Applied || resCfgDiff.AutoApply.Eligible || !strings.Contains(resCfgDiff.AutoApply.Reason, "config.yaml") {
+		t.Fatalf("expected config.yaml diff rejection, got: %+v", resCfgDiff.AutoApply)
+	}
+	if h.bridge.applyCount != baseApplies {
+		t.Fatalf("must not auto-apply when config.yaml has pending changes")
+	}
+	_ = h.svc.DeleteRule(ctx, "admin1", "192.0.2.1", ruleAdded.ID)
+
+	// 同步 11 节点后，测试反向 4：config.yaml 被外部修改（条件 2 失败）
+	pSync, _ := h.svc.PreviewApply(ctx, h.instanceID)
+	_, _ = h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, pSync.PlanID)
+	baseApplies = h.bridge.applyCount
+
+	origCfg, _ := os.ReadFile(h.configPath)
+	if err := os.WriteFile(h.configPath, append(origCfg, []byte("# manual external edit\n")...), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	subBody.Store(buildNodesYAML(12))
+	resExt, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resExt.AutoApply == nil || resExt.AutoApply.Applied || resExt.AutoApply.Eligible || !strings.Contains(resExt.AutoApply.Reason, "externally") {
+		t.Fatalf("expected external modification rejection, got: %+v", resExt.AutoApply)
+	}
+	if h.bridge.applyCount != baseApplies {
+		t.Fatalf("must not auto-apply when config.yaml modified externally")
+	}
+
+	// 反向 5：订阅返回空内容 "" -> 刷新失败并保留上一份快照，不自动应用
+	subBody.Store("")
+	resEmpty, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resEmpty.Status != proxy.SnapshotStatusFailed || resEmpty.AutoApply == nil || resEmpty.AutoApply.Applied {
+		t.Fatalf("expected failed refresh with auto_apply.applied=false on empty body, got: %+v", resEmpty)
+	}
+}
+
+// TestProxySecretsSentinelZeroLeakage 哨兵测试（§7 / C5）：
+// 验证订阅 URL、Header、透传 URL/Header、手动节点密码、订阅节点 UUID 与 private-key
+// 绝不出现在任何 API DTO、脱敏预览全文 diff、导入报告、审计日志或 slog 输出中。
+func TestProxySecretsSentinelZeroLeakage(t *testing.T) {
+	ctx := context.Background()
+
+	sentinels := []string{
+		"SENTINEL_SUB_URL_TOKEN_9f3a7b",
+		"SENTINEL_SUB_HDR_AUTH_8c2e1d",
+		"SENTINEL_PASSTHRU_URL_7d4f2a",
+		"SENTINEL_PASSTHRU_HDR_6b5e3c",
+		"SENTINEL_MANUAL_PASS_5a6d4b",
+		"SENTINEL_SUB_UUID_4f7c5a",
+		"SENTINEL_SUB_PRIVKEY_3e8b6f",
+	}
+
+	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/fail" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `proxies:
+  - name: HK-VLESS
+    type: vless
+    server: 198.51.100.30
+    port: 443
+    uuid: %s
+    reality-opts:
+      public-key: %s
+  - name: WG-Node
+    type: wireguard
+    server: 198.51.100.31
+    port: 51820
+    private-key: %s
+`, sentinels[5], "SENTINEL_SUB_PUBKEY_notchecked", sentinels[6])
+	}))
+	defer subSrv.Close()
+
+	initialCfg := fmt.Sprintf(`mixed-port: 7890
+proxies:
+  - name: Manual-SS
+    type: ss
+    server: 198.51.100.40
+    port: 8388
+    cipher: aes-128-gcm
+    password: %s
+proxy-providers:
+  pt-airport:
+    type: http
+    url: %s/provider?token=%s
+    header:
+      Authorization:
+        - Bearer %s
+    health-check:
+      enable: true
+      url: https://example.com/generate_204
+      interval: 300
+proxy-groups:
+  - name: Proxy
+    type: select
+    use:
+      - pt-airport
+    proxies:
+      - Manual-SS
+      - DIRECT
+rules:
+  - MATCH,Proxy
+`, sentinels[4], subSrv.URL, sentinels[2], sentinels[3])
+
+	h := newTestProxyHarness(t, initialCfg)
+
+	// 1. 导入含敏感凭据的既有配置
+	imp, err := h.svc.ImportInstanceConfig(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ImportOptions{})
+	if err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	if _, err := h.svc.SwitchProxyMode(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ProxyModeFull); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 新建带敏感 URL 与 Header 的订阅源，抓取成功后再触发一次带 URL 凭据的失败日志
+	subSrc, err := h.svc.CreateSource(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.SourceInput{
+		Name:         "managed-sub",
+		Kind:         proxy.SourceKindSubscription,
+		URL:          strPtr(subSrv.URL + "/sub?secret=" + sentinels[0]),
+		Headers:      map[string]any{"Authorization": []string{"Bearer " + sentinels[1]}},
+		AllowPrivate: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("CreateSource failed: %v", err)
+	}
+	refRes, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", subSrc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. 验证密钥引用检查阻止删除 proxy 密钥（409 / ErrInUse）
+	if err := h.secretSvc.Delete(ctx, "admin1", "192.0.2.1", subSrc.URLSecret); err == nil {
+		t.Fatalf("expected secret deletion to be blocked while referenced by proxy_source")
+	}
+
+	// 4. 验证更新手动节点保留未修改的脱敏密码（不把 «redacted:...» 写回密文）
+	manualNodes, err := h.svc.ListManualNodes(ctx, h.instanceID)
+	if err != nil || len(manualNodes) != 1 {
+		t.Fatalf("expected 1 manual node, got %d err=%v", len(manualNodes), err)
+	}
+	editedDef := manualNodes[0].Definition.Clone()
+	editedDef["port"] = 8443
+	updatedManual, err := h.svc.UpdateManualNode(ctx, "admin1", "192.0.2.1", manualNodes[0].ID, proxy.ManualNodeInput{
+		Name:       manualNodes[0].Name,
+		Definition: editedDef,
+	})
+	if err != nil {
+		t.Fatalf("UpdateManualNode failed: %v", err)
+	}
+
+	// 5. 生成预览与执行 Apply
+	prev, err := h.svc.PreviewApply(ctx, h.instanceID)
+	if err != nil {
+		t.Fatalf("PreviewApply failed: %v", err)
+	}
+	applyRes, err := h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, prev.PlanID)
+	if err != nil {
+		t.Fatalf("ApplyPlan failed: %v", err)
+	}
+	// 验证实际写入的 config.yaml 保留了手动节点的真实密码（说明脱敏占位符回填生效）
+	diskCfg, _ := os.ReadFile(h.configPath)
+	if !strings.Contains(string(diskCfg), sentinels[4]) {
+		t.Fatalf("expected real manual node password preserved on disk after editing port with redacted DTO")
+	}
+
+	// 6. 收集全部 API 响应 DTO、审计记录与 slog 输出，检查零泄漏！
+	statusDTO, _ := h.svc.GetInstanceStatus(ctx, h.instanceID)
+	sourcesDTO, _ := h.svc.ListSources(ctx, h.instanceID)
+	snapsDTO, _ := h.svc.ListSourceSnapshots(ctx, subSrc.ID)
+	nodesDTO, _ := h.svc.ListSourceNodes(ctx, subSrc.ID)
+	groupsDTO, _ := h.svc.ListGroups(ctx, h.instanceID)
+	rulesDTO, _ := h.svc.ListRules(ctx, h.instanceID)
+	importsDTO, _ := h.svc.ListImports(ctx, h.instanceID)
+	cfgSnapsDTO, _ := h.svc.ListConfigSnapshots(ctx, h.instanceID)
+	auditPage, _ := h.auditSvc.Query(ctx, audit.QueryFilter{PerPage: 200})
+
+	bundles := map[string]any{
+		"import":        imp,
+		"refresh":       refRes,
+		"manual_update": updatedManual,
+		"preview":       prev,
+		"apply":         applyRes,
+		"status":        statusDTO,
+		"sources":       sourcesDTO,
+		"snapshots":     snapsDTO,
+		"source_nodes":  nodesDTO,
+		"manual_nodes":  manualNodes,
+		"groups":        groupsDTO,
+		"rules":         rulesDTO,
+		"imports":       importsDTO,
+		"cfg_snapshots": cfgSnapsDTO,
+		"audit_logs":    auditPage,
+	}
+
+	for label, payload := range bundles {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", label, err)
+		}
+		text := string(raw)
+		for _, s := range sentinels {
+			if strings.Contains(text, s) {
+				t.Errorf("SENTINEL LEAK in %s: found %q", label, s)
+			}
+		}
+	}
+
+	logOutput := h.logBuf.String()
+	for _, s := range sentinels {
+		if strings.Contains(logOutput, s) {
+			t.Errorf("SENTINEL LEAK in slog output: found %q", s)
+		}
+	}
+
+	// 额外确认 raw_options 拒绝敏感键（A4 #1）
+	_, err = h.svc.CreateSource(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.SourceInput{
+		Name:       "bad-raw",
+		Kind:       proxy.SourceKindPassthroughHTTP,
+		URL:        strPtr("https://example.com/sub"),
+		RawOptions: map[string]any{"url": "https://leak.example.com", "interval": 300},
+	})
+	if !errors.Is(err, proxy.ErrForbiddenField) {
+		t.Fatalf("expected ErrForbiddenField for url in raw_options, got: %v", err)
+	}
+}

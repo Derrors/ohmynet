@@ -82,6 +82,8 @@ var (
 	ErrForbiddenField = errors.New("forbidden field in proxy configuration")
 	// ErrPlanExpired 表示预览 Plan 已过期或不存在。
 	ErrPlanExpired = errors.New("proxy plan expired or not found")
+	// ErrVerifyFailed 表示写入并触发 mihomo 重载或写后校验失败（已触发回滚）。
+	ErrVerifyFailed = errors.New("mihomo reload or post-apply verification failed")
 )
 
 // AllowedProxyTypes 定义订阅与节点处理允许的协议类型白名单（§3 #3）。

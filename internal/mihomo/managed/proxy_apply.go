@@ -252,6 +252,26 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 	lock.Lock()
 	defer lock.Unlock()
 
+	if op == reconcile.OpNoop {
+		// 即使 Plan 为无变更，也必须在 Apply 时复核磁盘文件哈希，确保外部修改仍返回 409。
+		fs := s.getFS()
+		configPath := strings.TrimSpace(inst.GetString("config_path"))
+		origConfig, _, rErr := ReadRegularConfigWithFS(fs, configPath)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if SHA256Hex(origConfig) != spec.ExpectedConfigSHA256 {
+			return nil, fmt.Errorf("%w: config.yaml was modified externally since plan preview", ErrConfigModifiedExternally)
+		}
+		_, origProvSHAs, pErr := ReadAllManagedProviderFiles(fs, configPath)
+		if pErr != nil {
+			return nil, pErr
+		}
+		if !mapsEqualString(origProvSHAs, spec.ExpectedProviderSHA256) {
+			return nil, fmt.Errorf("%w: provider files were modified externally since plan preview", ErrConfigModifiedExternally)
+		}
+	}
+
 	execCtx := context.WithValue(withActor(ctx, actor), proxyFullExecCtxKey{}, payload)
 	res, execErr := s.reconciler.Execute(execCtx, actor, plan)
 
@@ -442,7 +462,7 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 
 	// 第 6 步：PUT /configs?force=true 重载 mihomo。
 	if rErr := s.client.ReloadConfig(ctx, controllerURL, secretPlain, reloadPath); rErr != nil {
-		return fmt.Errorf("reload mihomo config: %w", rErr)
+		return fmt.Errorf("%w: reload mihomo config: %v", ErrVerifyFailed, rErr)
 	}
 
 	// 第 7 步：写后校验（§5 #3）：校验 ohmynet provider 节点数与 rules 总条数。

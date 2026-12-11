@@ -150,7 +150,7 @@ func TestReplaceTopLevelSectionsRandomizedPermutations(t *testing.T) {
 	nonManagedBlocks := []string{
 		"# comment A\nmixed-port: 7890",
 		"allow-lan: true # inline",
-		"dns:\n  enable: true\n  nameserver:\n    - 223.5.5.5",
+		"dns:\n  enable: true\n  nameserver:\n    - 192.0.2.53",
 		"tun:\n  enable: false\n  stack: gvisor",
 		"script: |\n  alpha\n  beta",
 	}

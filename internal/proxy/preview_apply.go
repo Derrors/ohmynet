@@ -1,0 +1,951 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/snapshot"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"gopkg.in/yaml.v3"
+)
+
+// SourceDiffSummary 描述预览中单个 provider 文件的节点增删摘要（§7）。
+type SourceDiffSummary struct {
+	SourceID     string   `json:"source_id,omitempty"`
+	SourceName   string   `json:"source_name"`
+	Filename     string   `json:"filename"`
+	Action       string   `json:"action"` // create | update | delete | unchanged
+	BeforeCount  int      `json:"before_count"`
+	AfterCount   int      `json:"after_count"`
+	AddedNodes   []string `json:"added_nodes,omitempty"`
+	RemovedNodes []string `json:"removed_nodes,omitempty"`
+}
+
+// SectionChangeSummary 描述预览中组、规则等按部分分组的变更摘要（§7）。
+type SectionChangeSummary struct {
+	Sources       []SourceDiffSummary `json:"sources"`
+	GroupsAdded   []string            `json:"groups_added,omitempty"`
+	GroupsRemoved []string            `json:"groups_removed,omitempty"`
+	GroupsChanged []string            `json:"groups_changed,omitempty"`
+	RulesDiff     string              `json:"rules_diff,omitempty"`
+	RuleCountFrom int                 `json:"rule_count_from"`
+	RuleCountTo   int                 `json:"rule_count_to"`
+}
+
+// PreviewResponse 是预览（Apply 或历史快照回滚）接口的返回体（全文 diff 已彻底脱敏，§7）。
+type PreviewResponse struct {
+	PlanID             string                `json:"plan_id"`
+	InstanceID         string                `json:"instance_id"`
+	InstanceName       string                `json:"instance_name"`
+	Mode               string                `json:"mode"`  // apply | rollback
+	Scope              string                `json:"scope"` // proxy_keys | full_file
+	RollbackSnapshotID string                `json:"rollback_snapshot_id,omitempty"`
+	Noop               bool                  `json:"noop"`
+	BeforeConfigSHA256 string                `json:"before_config_sha256"`
+	AfterConfigSHA256  string                `json:"after_config_sha256"`
+	ExternallyModified bool                  `json:"externally_modified"`
+	ExternalEditDiff   string                `json:"external_edit_diff,omitempty"`
+	Summary            SectionChangeSummary  `json:"summary"`
+	RedactedConfigDiff string                `json:"redacted_config_diff"`
+	Warnings           []CompileWarning      `json:"warnings,omitempty"`
+	AutoApply          *AutoApplyCheckResult `json:"auto_apply,omitempty"`
+	ExpiresAt          string                `json:"expires_at"`
+}
+
+// ApplyResponse 是执行 Apply 或历史回滚后的响应体。
+type ApplyResponse struct {
+	PlanID             string            `json:"plan_id"`
+	InstanceID         string            `json:"instance_id"`
+	Mode               string            `json:"mode"`
+	Success            bool              `json:"success"`
+	AfterConfigSHA256  string            `json:"after_config_sha256"`
+	ReconcileResult    *reconcile.Result `json:"reconcile_result,omitempty"`
+}
+
+type pendingProxyPlan struct {
+	id                     string
+	instanceID             string
+	mode                   string // proxy_full | proxy_rollback
+	scope                  string // proxy_keys | full_file
+	rollbackSnapshotID     string
+	beforeConfigSHA        string
+	afterConfigSHA         string
+	beforeProviderSHAs     map[string]string
+	newConfigBytes         []byte
+	desiredProviderFiles   map[string][]byte
+	expectedProviderCounts map[string]int
+	expectedRuleCount      int
+	preview                *PreviewResponse
+	expiresAt              time.Time
+}
+
+func (p *pendingProxyPlan) toConfigApplySpec(note, auditAction string, auditDetail map[string]any) ConfigApplySpec {
+	return ConfigApplySpec{
+		PlanID:                 p.id,
+		InstanceID:             p.instanceID,
+		Mode:                   p.mode,
+		ExpectedConfigSHA256:   p.beforeConfigSHA,
+		ExpectedProviderSHA256: p.beforeProviderSHAs,
+		NewConfigBytes:         p.newConfigBytes,
+		DesiredProviderFiles:   p.desiredProviderFiles,
+		ExpectedProviderCounts: p.expectedProviderCounts,
+		ExpectedRuleCount:      p.expectedRuleCount,
+		SnapshotNote:           note,
+		AuditAction:            auditAction,
+		AuditDetail:            auditDetail,
+	}
+}
+
+// PreviewApply 为指定实例编译当前代理配置并生成脱敏预览 Plan（§7）。
+func (s *Service) PreviewApply(ctx context.Context, instanceID string) (*PreviewResponse, error) {
+	inst, err := s.findInstance(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	if !inst.GetBool("manage_config") {
+		return nil, ErrManageConfigRequired
+	}
+	if s.mihomoConfig == nil {
+		return nil, errors.New("mihomo config bridge unavailable")
+	}
+
+	lock := s.instanceLock(inst.Id)
+	lock.Lock()
+	defer lock.Unlock()
+
+	pending, err := s.buildPendingApplyPlanLocked(ctx, inst.Id)
+	if err != nil {
+		return nil, err
+	}
+	s.storePendingPlan(pending)
+	return pending.preview, nil
+}
+
+// ApplyPlan 经由 mihomo_config Reconciler 执行先前预览生成的 Plan（D2、D3、§5）。
+func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID string) (*ApplyResponse, error) {
+	inst, err := s.findInstance(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	if !inst.GetBool("manage_config") {
+		return nil, ErrManageConfigRequired
+	}
+	if normalizeProxyMode(inst.GetString("proxy_mode")) != ProxyModeFull {
+		return nil, ErrReadOnlyMode
+	}
+	if s.mihomoConfig == nil {
+		return nil, errors.New("mihomo config bridge unavailable")
+	}
+
+	pending, err := s.consumePendingPlan(inst.Id, planID)
+	if err != nil {
+		return nil, err
+	}
+
+	note := fmt.Sprintf("backup before proxy %s (%d providers)", pending.mode, len(pending.desiredProviderFiles))
+	if pending.rollbackSnapshotID != "" {
+		note = fmt.Sprintf("backup before proxy rollback (%s) to snapshot %s", pending.scope, pending.rollbackSnapshotID)
+	}
+	spec := pending.toConfigApplySpec(note, "proxy."+pending.mode, map[string]any{
+		"scope":                pending.scope,
+		"rollback_snapshot_id": pending.rollbackSnapshotID,
+	})
+	res, err := s.mihomoConfig.ExecuteProxyFull(ctx, actor, ip, spec)
+	if err != nil {
+		return &ApplyResponse{
+			PlanID:            pending.id,
+			InstanceID:        inst.Id,
+			Mode:              pending.mode,
+			Success:           false,
+			AfterConfigSHA256: pending.afterConfigSHA,
+			ReconcileResult:   res,
+		}, err
+	}
+	return &ApplyResponse{
+		PlanID:            pending.id,
+		InstanceID:        inst.Id,
+		Mode:              pending.mode,
+		Success:           res == nil || res.Success,
+		AfterConfigSHA256: pending.afterConfigSHA,
+		ReconcileResult:   res,
+	}, nil
+}
+
+// ListConfigSnapshots 列出该实例由 mihomo_config 归档的加密快照历史（不含正文）。
+func (s *Service) ListConfigSnapshots(ctx context.Context, instanceID string) ([]ConfigSnapshotSummary, error) {
+	if _, err := s.findInstance(instanceID); err != nil {
+		return nil, err
+	}
+	if s.mihomoConfig == nil {
+		return nil, errors.New("mihomo config bridge unavailable")
+	}
+	return s.mihomoConfig.ListSnapshots(ctx, instanceID)
+}
+
+// PreviewRollback 为从历史快照回滚生成预览 Plan（A4 #2）：
+//   - scope="" 或 "proxy_keys"（默认）：仅恢复快照中的 5 个接管键和 provider 文件，保留当前文件的 dns/tun 等非接管部分；
+//   - scope="full_file"（需用户明确选择）：恢复整个 config.yaml 与 provider 文件，并附加覆盖非接管键告警。
+func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID, scope string) (*PreviewResponse, error) {
+	inst, err := s.findInstance(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	if !inst.GetBool("manage_config") {
+		return nil, ErrManageConfigRequired
+	}
+	if s.mihomoConfig == nil {
+		return nil, errors.New("mihomo config bridge unavailable")
+	}
+	cleanScope := strings.ToLower(strings.TrimSpace(scope))
+	if cleanScope == "" {
+		cleanScope = "proxy_keys"
+	}
+	if cleanScope != "proxy_keys" && cleanScope != "full_file" {
+		return nil, fmt.Errorf("%w: rollback scope must be 'proxy_keys' or 'full_file'", ErrInvalidInput)
+	}
+
+	lock := s.instanceLock(inst.Id)
+	lock.Lock()
+	defer lock.Unlock()
+
+	curCfg, curCfgSHA, curProvs, curProvSHAs, err := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
+	if err != nil {
+		return nil, err
+	}
+	bundle, _, err := s.mihomoConfig.ReadSnapshotBundle(ctx, inst.Id, strings.TrimSpace(snapshotID))
+	if err != nil {
+		return nil, err
+	}
+
+	var targetCfgBytes []byte
+	var afterCfgSHA string
+	var warnings []CompileWarning
+
+	if cleanScope == "proxy_keys" {
+		sections, present, err := s.mihomoConfig.ExtractTopLevelSections([]byte(bundle.ConfigYAML), ManagedTopLevelKeys)
+		if err != nil {
+			return nil, fmt.Errorf("extract 5 managed sections from snapshot: %w", err)
+		}
+		targetCfgBytes, afterCfgSHA, err = s.mihomoConfig.ReplaceTopLevelSections(curCfg, sections, present)
+		if err != nil {
+			return nil, fmt.Errorf("merge snapshot 5 sections into current config: %w", err)
+		}
+	} else {
+		targetCfgBytes = []byte(bundle.ConfigYAML)
+		afterCfgSHA = sha256HexBytes(targetCfgBytes)
+		warnings = append(warnings, CompileWarning{
+			Code:    "rollback_full_file_overwrites_unmanaged",
+			Message: "将恢复整个 config.yaml，覆盖 dns、tun 等非接管部分的当前修改",
+		})
+	}
+
+	desiredProvs := make(map[string][]byte, len(bundle.ProviderFiles))
+	if bundle.ProviderFiles != nil {
+		for k, v := range bundle.ProviderFiles {
+			desiredProvs[k] = []byte(v)
+		}
+	} else {
+		// M3a 纯文本快照不含 provider_files 时，保持当前 provider 文件不变。
+		for k, v := range curProvs {
+			desiredProvs[k] = append([]byte(nil), v...)
+		}
+	}
+
+	redactedDiff, err := RedactedUnifiedDiff("current/config.yaml", curCfg, "rollback/config.yaml", targetCfgBytes)
+	if err != nil {
+		return nil, err
+	}
+	summary := computeSectionChangeSummary(curCfg, targetCfgBytes, curProvs, desiredProvs, nil)
+
+	desiredProvSHAs := make(map[string]string, len(desiredProvs))
+	for k, v := range desiredProvs {
+		desiredProvSHAs[k] = sha256HexBytes(v)
+	}
+	noop := curCfgSHA == afterCfgSHA && equalStringMaps(curProvSHAs, desiredProvSHAs)
+	expRuleCount := countYAMLTopRules(targetCfgBytes)
+
+	planID := "prx_" + core.GenerateDefaultRandomId()
+	expiresAt := s.now().UTC().Add(s.planTTL)
+	preview := &PreviewResponse{
+		PlanID:             planID,
+		InstanceID:         inst.Id,
+		InstanceName:       inst.GetString("name"),
+		Mode:               "rollback",
+		Scope:              cleanScope,
+		RollbackSnapshotID: strings.TrimSpace(snapshotID),
+		Noop:               noop,
+		BeforeConfigSHA256: curCfgSHA,
+		AfterConfigSHA256:  afterCfgSHA,
+		Summary:            summary,
+		RedactedConfigDiff: redactedDiff,
+		Warnings:           warnings,
+		ExpiresAt:          expiresAt.Format(time.RFC3339),
+	}
+
+	pending := &pendingProxyPlan{
+		id:                     planID,
+		instanceID:             inst.Id,
+		mode:                   "proxy_rollback",
+		scope:                  cleanScope,
+		rollbackSnapshotID:     strings.TrimSpace(snapshotID),
+		beforeConfigSHA:        curCfgSHA,
+		afterConfigSHA:         afterCfgSHA,
+		beforeProviderSHAs:     curProvSHAs,
+		newConfigBytes:         targetCfgBytes,
+		desiredProviderFiles:   desiredProvs,
+		expectedProviderCounts: nil, // 历史快照回滚校验 rules 条数，不强依赖当前 sources 表映射
+		expectedRuleCount:      expRuleCount,
+		preview:                preview,
+		expiresAt:              expiresAt,
+	}
+	s.storePendingPlan(pending)
+	return preview, nil
+}
+
+// OnManagedDirectRulesChanged 实现 A5 #2 协同入口（由 core/server 注入 managed.Service）：
+// 当 proxy_mode=full 的实例收到 OwnerSync 更新 rule_direct 时：
+//   - 编译当前模型生成 Plan；
+//   - 若 autoApplyOwned=true 且配置文件哈希等于 last_proxy_apply_sha256、provider 文件与其余 4 个顶层键均无变化、
+//     且 rules 中变动仅属于该 owner 的 # ohmynet:managed 行，则经由 proxy_full 自动应用；
+//   - 否则保留待确认 Plan 并返回 AutoApplySkipped 提示。
+func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instanceID, owner string, autoApplyOwned bool) (
+	planID string,
+	hasChanges bool,
+	autoApplied bool,
+	autoApplySkipped bool,
+	skipReason string,
+	planErrStr string,
+	applyErrStr string,
+) {
+	inst, err := s.findInstance(instanceID)
+	if err != nil {
+		return "", false, false, false, "", err.Error(), ""
+	}
+	if normalizeProxyMode(inst.GetString("proxy_mode")) != ProxyModeFull || s.mihomoConfig == nil {
+		return "", false, false, false, "", "", ""
+	}
+
+	lock := s.instanceLock(inst.Id)
+	lock.Lock()
+	defer lock.Unlock()
+
+	pending, err := s.buildPendingApplyPlanLocked(ctx, inst.Id)
+	if err != nil {
+		return "", false, false, false, "", err.Error(), ""
+	}
+	if pending.preview.Noop {
+		return pending.id, false, false, false, "", "", ""
+	}
+
+	if !autoApplyOwned {
+		s.storePendingPlan(pending)
+		return pending.id, true, false, false, "", "", ""
+	}
+
+	// 检查是否满足 A5 #2 自动应用条件：
+	// 1. config.yaml 未被外部修改（当前哈希 == last_proxy_apply_sha256）；
+	// 2. provider 文件无任何变化；
+	// 3. 仅 rules 变化，且全部变化行均为该 owner 的 # ohmynet:managed owner=<owner> 行。
+	lastApplied := strings.TrimSpace(inst.GetString("last_proxy_apply_sha256"))
+	if lastApplied == "" || lastApplied != pending.beforeConfigSHA {
+		s.storePendingPlan(pending)
+		return pending.id, true, false, true, "config_modified_externally", "", ""
+	}
+	desiredProvSHAs := make(map[string]string, len(pending.desiredProviderFiles))
+	for k, v := range pending.desiredProviderFiles {
+		desiredProvSHAs[k] = sha256HexBytes(v)
+	}
+	if !equalStringMaps(pending.beforeProviderSHAs, desiredProvSHAs) {
+		s.storePendingPlan(pending)
+		return pending.id, true, false, true, "pending_unconfirmed_proxy_changes", "", ""
+	}
+	curCfg, _, _, _, rErr := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
+	if rErr != nil || !onlyOwnerDirectRulesChanged(curCfg, pending.newConfigBytes, owner) {
+		s.storePendingPlan(pending)
+		return pending.id, true, false, true, "pending_unconfirmed_proxy_changes", "", ""
+	}
+
+	spec := pending.toConfigApplySpec(
+		fmt.Sprintf("auto apply owned rule_direct for %s", owner),
+		"proxy.owned.auto_apply",
+		map[string]any{"owner": owner, "auto_applied": true},
+	)
+	if _, aErr := s.mihomoConfig.ExecuteProxyFull(ctx, actor, "127.0.0.1", spec); aErr != nil {
+		s.storePendingPlan(pending)
+		return pending.id, true, false, false, "", "", aErr.Error()
+	}
+	return pending.id, false, true, false, "", "", ""
+}
+
+// -----------------------------------------------------------------------------
+// 内部 Plan 构造与 Diff 统计
+// -----------------------------------------------------------------------------
+
+func (s *Service) buildPreviewOnly(ctx context.Context, instanceID string) (*PreviewResponse, error) {
+	p, err := s.buildPendingApplyPlanLocked(ctx, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	return p.preview, nil
+}
+
+func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID string) (*pendingProxyPlan, error) {
+	inst, err := s.findInstance(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	compileIn, err := s.assembleCompileInput(ctx, inst.Id)
+	if err != nil {
+		return nil, err
+	}
+	compiled, err := Compile(compileIn)
+	if err != nil {
+		return nil, err
+	}
+
+	curCfg, curCfgSHA, curProvs, curProvSHAs, err := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
+	if err != nil {
+		return nil, err
+	}
+	newCfgBytes, afterCfgSHA, err := s.mihomoConfig.ReplaceTopLevelSections(curCfg, compiled.Sections, compiled.SectionPresent)
+	if err != nil {
+		return nil, err
+	}
+
+	desiredProvs := make(map[string][]byte, len(compiled.ProviderFiles))
+	desiredProvSHAs := make(map[string]string, len(compiled.ProviderFiles))
+	sourceIDByFile := make(map[string]struct{ id, name string }, len(compiled.ProviderFiles))
+	for fname, pf := range compiled.ProviderFiles {
+		desiredProvs[fname] = pf.Content
+		desiredProvSHAs[fname] = pf.SHA256
+		sourceIDByFile[fname] = struct{ id, name string }{id: pf.SourceID, name: pf.SourceName}
+	}
+
+	redactedDiff, err := RedactedUnifiedDiff("current/config.yaml", curCfg, "compiled/config.yaml", newCfgBytes)
+	if err != nil {
+		return nil, err
+	}
+	summary := computeSectionChangeSummary(curCfg, newCfgBytes, curProvs, desiredProvs, sourceIDByFile)
+
+	lastApplied := strings.TrimSpace(inst.GetString("last_proxy_apply_sha256"))
+	extMod := lastApplied != "" && lastApplied != curCfgSHA
+	extDiff := ""
+	if extMod {
+		// 若存在外部修改，尝试对照最近一次 Apply 快照给出脱敏的外部修改 diff（§5 #5）。
+		if snaps, sErr := s.mihomoConfig.ListSnapshots(ctx, inst.Id); sErr == nil && len(snaps) > 0 {
+			if b, _, bErr := s.mihomoConfig.ReadSnapshotBundle(ctx, inst.Id, snaps[0].ID); bErr == nil && b != nil {
+				if d, dErr := RedactedUnifiedDiff("last-snapshot/config.yaml", []byte(b.ConfigYAML), "current-external/config.yaml", curCfg); dErr == nil {
+					extDiff = d
+				}
+			}
+		}
+	}
+
+	noop := curCfgSHA == afterCfgSHA && equalStringMaps(curProvSHAs, desiredProvSHAs)
+	autoApplyCheck := evaluatePreviewD6Status(
+		inst.GetBool("auto_apply_subscriptions"),
+		lastApplied,
+		curCfgSHA,
+		afterCfgSHA,
+		noop,
+		summary.Sources,
+	)
+	planID := "prx_" + core.GenerateDefaultRandomId()
+	expiresAt := s.now().UTC().Add(s.planTTL)
+	preview := &PreviewResponse{
+		PlanID:             planID,
+		InstanceID:         inst.Id,
+		InstanceName:       inst.GetString("name"),
+		Mode:               "apply",
+		Scope:              "proxy_keys",
+		Noop:               noop,
+		BeforeConfigSHA256: curCfgSHA,
+		AfterConfigSHA256:  afterCfgSHA,
+		ExternallyModified: extMod,
+		ExternalEditDiff:   extDiff,
+		Summary:            summary,
+		RedactedConfigDiff: redactedDiff,
+		Warnings:           compiled.Warnings,
+		AutoApply:          autoApplyCheck,
+		ExpiresAt:          expiresAt.Format(time.RFC3339),
+	}
+
+	return &pendingProxyPlan{
+		id:                     planID,
+		instanceID:             inst.Id,
+		mode:                   "proxy_full",
+		scope:                  "proxy_keys",
+		beforeConfigSHA:        curCfgSHA,
+		afterConfigSHA:         afterCfgSHA,
+		beforeProviderSHAs:     curProvSHAs,
+		newConfigBytes:         newCfgBytes,
+		desiredProviderFiles:   desiredProvs,
+		expectedProviderCounts: compiled.ProviderNodeCounts,
+		expectedRuleCount:      compiled.ExpectedRuleCount,
+		preview:                preview,
+		expiresAt:              expiresAt,
+	}, nil
+}
+
+func (s *Service) assembleCompileInput(ctx context.Context, instanceID string) (CompileInput, error) {
+	in := CompileInput{
+		PlaceholderKeywords: s.placeholderKeywords,
+		Now:                 s.now().UTC(),
+	}
+
+	srcRecs, err := s.listSourceRecords(instanceID)
+	if err != nil {
+		return in, err
+	}
+	for _, r := range srcRecs {
+		cs := CompileSourceInput{
+			ID:            r.Id,
+			Name:          r.GetString("name"),
+			Kind:          r.GetString("kind"),
+			Enabled:       r.GetBool("enabled"),
+			Order:         r.GetInt("order"),
+			Filter:        r.GetString("filter"),
+			ExcludeFilter: r.GetString("exclude_filter"),
+			RenameRules:   decodeJSONField[[]RenameRule](r, "rename_rules"),
+			NamePrefix:    r.GetString("name_prefix"),
+			HealthCheck:   decodeJSONField[map[string]any](r, "health_check"),
+			Override:      decodeJSONField[map[string]any](r, "override"),
+			RawOptions:    decodeJSONField[map[string]any](r, "raw_options"),
+			LocalPath:     r.GetString("local_path"),
+			UserInfo:      decodeJSONField[*UserInfo](r, "userinfo"),
+		}
+		if cs.Kind == SourceKindPassthroughHTTP {
+			if urlSec := strings.TrimSpace(r.GetString("url_secret")); urlSec != "" {
+				u, err := s.resolveProxySecret(ctx, urlSec)
+				if err != nil {
+					return in, fmt.Errorf("resolve passthrough_http source %q url secret: %w", cs.Name, err)
+				}
+				cs.ResolvedURL = u
+			}
+			if hdrSec := strings.TrimSpace(r.GetString("headers_secret")); hdrSec != "" {
+				hJSON, err := s.resolveProxySecret(ctx, hdrSec)
+				if err != nil {
+					return in, fmt.Errorf("resolve passthrough_http source %q headers secret: %w", cs.Name, err)
+				}
+				var hm map[string]any
+				if err := json.Unmarshal([]byte(hJSON), &hm); err == nil {
+					cs.ResolvedHdrs = hm
+				}
+			}
+		} else {
+			nodes, hasSnap, err := s.loadLatestSnapshotNodes(r)
+			if err != nil {
+				return in, err
+			}
+			cs.HasSnapshot = hasSnap
+			cs.SnapshotNodes = nodes
+		}
+		in.Sources = append(in.Sources, cs)
+	}
+
+	mnRecs, err := s.listManualNodeRecords(instanceID)
+	if err != nil {
+		return in, err
+	}
+	for _, r := range mnRecs {
+		node, err := s.decryptManualNode(r)
+		if err != nil {
+			return in, err
+		}
+		in.ManualNodes = append(in.ManualNodes, CompileManualNodeInput{
+			ID:      r.Id,
+			Name:    r.GetString("name"),
+			Order:   r.GetInt("order"),
+			Enabled: r.GetBool("enabled"),
+			Node:    node,
+		})
+	}
+
+	grpRecs, err := s.listGroupRecords(instanceID)
+	if err != nil {
+		return in, err
+	}
+	for _, r := range grpRecs {
+		in.Groups = append(in.Groups, CompileGroupInput{
+			ID:            r.Id,
+			Name:          r.GetString("name"),
+			Type:          r.GetString("type"),
+			Members:       decodeJSONField[[]string](r, "members"),
+			Use:           decodeJSONField[[]string](r, "use"),
+			Filter:        r.GetString("filter"),
+			ExcludeFilter: r.GetString("exclude_filter"),
+			Options:       decodeJSONField[map[string]any](r, "options"),
+			Order:         r.GetInt("order"),
+		})
+	}
+
+	rpRecs, err := s.listRuleProviderRecords(instanceID)
+	if err != nil {
+		return in, err
+	}
+	for _, r := range rpRecs {
+		crp := CompileRuleProviderInput{
+			ID:         r.Id,
+			Name:       r.GetString("name"),
+			Order:      r.GetInt("order"),
+			Definition: decodeJSONField[map[string]any](r, "definition"),
+		}
+		if urlSec := strings.TrimSpace(r.GetString("url_secret")); urlSec != "" {
+			u, err := s.resolveProxySecret(ctx, urlSec)
+			if err != nil {
+				return in, fmt.Errorf("resolve rule-provider %q url secret: %w", crp.Name, err)
+			}
+			crp.ResolvedURL = u
+		}
+		if hdrSec := strings.TrimSpace(r.GetString("headers_secret")); hdrSec != "" {
+			hJSON, err := s.resolveProxySecret(ctx, hdrSec)
+			if err != nil {
+				return in, fmt.Errorf("resolve rule-provider %q headers secret: %w", crp.Name, err)
+			}
+			var hm map[string]any
+			if err := json.Unmarshal([]byte(hJSON), &hm); err == nil {
+				crp.ResolvedHdrs = hm
+			}
+		}
+		in.RuleProviders = append(in.RuleProviders, crp)
+	}
+
+	ruleRecs, err := s.listRuleRecords(instanceID)
+	if err != nil {
+		return in, err
+	}
+	for _, r := range ruleRecs {
+		in.Rules = append(in.Rules, CompileRuleInput{
+			ID:      r.Id,
+			Order:   r.GetInt("order"),
+			Raw:     r.GetString("raw"),
+			Enabled: r.GetBool("enabled"),
+			Note:    r.GetString("note"),
+		})
+	}
+
+	if s.mihomoConfig != nil {
+		mds, err := s.mihomoConfig.ListEnabledDirectRules(ctx, instanceID)
+		if err != nil {
+			return in, fmt.Errorf("load managed direct rules: %w", err)
+		}
+		in.ManagedDirectRules = mds
+	}
+	return in, nil
+}
+
+func computeSectionChangeSummary(
+	beforeCfg, afterCfg []byte,
+	beforeProvs, afterProvs map[string][]byte,
+	metaByFile map[string]struct{ id, name string },
+) SectionChangeSummary {
+	var out SectionChangeSummary
+
+	// 1. provider 文件节点增删统计（§7）
+	fileNames := make(map[string]struct{}, len(beforeProvs)+len(afterProvs))
+	for k := range beforeProvs {
+		fileNames[k] = struct{}{}
+	}
+	for k := range afterProvs {
+		fileNames[k] = struct{}{}
+	}
+	sortedFiles := make([]string, 0, len(fileNames))
+	for k := range fileNames {
+		sortedFiles = append(sortedFiles, k)
+	}
+	sort.Strings(sortedFiles)
+
+	for _, fn := range sortedFiles {
+		bRaw, hadB := beforeProvs[fn]
+		aRaw, hadA := afterProvs[fn]
+		bNodes := extractNodeNamesFromProviderYAML(bRaw)
+		aNodes := extractNodeNamesFromProviderYAML(aRaw)
+		action := "unchanged"
+		if !hadB && hadA {
+			action = "create"
+		} else if hadB && !hadA {
+			action = "delete"
+		} else if !bytes.Equal(bRaw, aRaw) {
+			action = "update"
+		}
+		added, removed := diffStringSets(bNodes, aNodes)
+		meta := metaByFile[fn]
+		name := meta.name
+		if name == "" {
+			name = strings.TrimSuffix(fn, ".yaml")
+		}
+		out.Sources = append(out.Sources, SourceDiffSummary{
+			SourceID:     meta.id,
+			SourceName:   name,
+			Filename:     fn,
+			Action:       action,
+			BeforeCount:  len(bNodes),
+			AfterCount:   len(aNodes),
+			AddedNodes:   added,
+			RemovedNodes: removed,
+		})
+	}
+	if out.Sources == nil {
+		out.Sources = []SourceDiffSummary{}
+	}
+
+	// 2. 策略组增删改统计
+	beforeGroups := extractGroupYAMLByName(beforeCfg)
+	afterGroups := extractGroupYAMLByName(afterCfg)
+	for name, aVal := range afterGroups {
+		if bVal, ok := beforeGroups[name]; !ok {
+			out.GroupsAdded = append(out.GroupsAdded, name)
+		} else if bVal != aVal {
+			out.GroupsChanged = append(out.GroupsChanged, name)
+		}
+	}
+	for name := range beforeGroups {
+		if _, ok := afterGroups[name]; !ok {
+			out.GroupsRemoved = append(out.GroupsRemoved, name)
+		}
+	}
+	sort.Strings(out.GroupsAdded)
+	sort.Strings(out.GroupsRemoved)
+	sort.Strings(out.GroupsChanged)
+
+	// 3. 规则逐行 diff
+	bRules := extractRulesList(beforeCfg)
+	aRules := extractRulesList(afterCfg)
+	out.RuleCountFrom = len(bRules)
+	out.RuleCountTo = len(aRules)
+	if !equalStringSlices(bRules, aRules) {
+		out.RulesDiff = snapshot.UnifiedDiff("before/rules", strings.Join(bRules, "\n")+"\n", "after/rules", strings.Join(aRules, "\n")+"\n")
+	}
+	return out
+}
+
+func onlyOwnerDirectRulesChanged(beforeCfg, afterCfg []byte, owner string) bool {
+	bRoot, bLines, err1 := parseRootMappingWithLines(beforeCfg)
+	aRoot, aLines, err2 := parseRootMappingWithLines(afterCfg)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	// 检查除 rules 以外的其余 4 个顶层键语义是否完全一致。
+	for _, k := range []string{"proxies", "proxy-providers", "proxy-groups", "rule-providers"} {
+		bv := findYAMLMapValue(bRoot, k)
+		av := findYAMLMapValue(aRoot, k)
+		if isYAMLNodeEmptySection(bv) && isYAMLNodeEmptySection(av) {
+			continue
+		}
+		tmp := &RoundTripResult{}
+		compareYAMLNodesSemantic(k, bv, av, tmp)
+		if len(tmp.DisallowedDiffs) > 0 {
+			return false
+		}
+	}
+	// 检查 rules 中，除去 `# ohmynet:managed owner=<owner>` 的行之外，其余所有行（含其他 owner 与用户规则）逐行完全一致！
+	stripOwner := func(root *yaml.Node, lines []string) []string {
+		seq := findYAMLMapValue(root, "rules")
+		if seq == nil {
+			return nil
+		}
+		var kept []string
+		for _, item := range seq.Content {
+			comment := ""
+			if item.Line >= 1 && item.Line <= len(lines) {
+				comment = extractInlineComment(lines[item.Line-1])
+			}
+			if ok, ob := parseManagedRuleComment(comment); ok && ob == strings.TrimSpace(owner) {
+				continue
+			}
+			kept = append(kept, strings.TrimSpace(item.Value)+"|"+comment)
+		}
+		return kept
+	}
+	return equalStringSlices(stripOwner(bRoot, bLines), stripOwner(aRoot, aLines))
+}
+
+func extractNodeNamesFromProviderYAML(raw []byte) []string {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	parsed, err := ParseSubscription(raw)
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(parsed.Nodes))
+	for _, n := range parsed.Nodes {
+		out = append(out, n.Name())
+	}
+	return out
+}
+
+func extractGroupYAMLByName(cfgYAML []byte) map[string]string {
+	out := make(map[string]string)
+	root, _, err := parseRootMappingWithLines(cfgYAML)
+	if err != nil {
+		return out
+	}
+	seq := findYAMLMapValue(root, "proxy-groups")
+	if seq == nil {
+		return out
+	}
+	for _, item := range seq.Content {
+		nameNode := findYAMLMapValue(item, "name")
+		if nameNode == nil || strings.TrimSpace(nameNode.Value) == "" {
+			continue
+		}
+		if b, err := encodeYAMLNode(item); err == nil {
+			out[strings.TrimSpace(nameNode.Value)] = string(b)
+		}
+	}
+	return out
+}
+
+func extractRulesList(cfgYAML []byte) []string {
+	root, _, err := parseRootMappingWithLines(cfgYAML)
+	if err != nil {
+		return nil
+	}
+	seq := findYAMLMapValue(root, "rules")
+	if seq == nil {
+		return nil
+	}
+	out := make([]string, 0, len(seq.Content))
+	for _, item := range seq.Content {
+		out = append(out, strings.TrimSpace(item.Value))
+	}
+	return out
+}
+
+func countYAMLTopRules(cfgYAML []byte) int {
+	return len(extractRulesList(cfgYAML))
+}
+
+func diffStringSets(before, after []string) (added, removed []string) {
+	bSet := make(map[string]int, len(before))
+	for _, s := range before {
+		bSet[s]++
+	}
+	aSet := make(map[string]int, len(after))
+	for _, s := range after {
+		aSet[s]++
+	}
+	for _, s := range after {
+		if bSet[s] > 0 {
+			bSet[s]--
+		} else {
+			added = append(added, s)
+		}
+	}
+	for _, s := range before {
+		if aSet[s] > 0 {
+			aSet[s]--
+		} else {
+			removed = append(removed, s)
+		}
+	}
+	return added, removed
+}
+
+func (s *Service) storePendingPlan(p *pendingProxyPlan) {
+	s.plansMu.Lock()
+	defer s.plansMu.Unlock()
+	now := s.now().UTC()
+	for id, old := range s.plans {
+		if now.After(old.expiresAt) {
+			delete(s.plans, id)
+		}
+	}
+	if len(s.plans) >= maxPlanEntries {
+		for id := range s.plans {
+			delete(s.plans, id)
+			if len(s.plans) < maxPlanEntries {
+				break
+			}
+		}
+	}
+	s.plans[p.id] = p
+}
+
+func (s *Service) consumePendingPlan(instanceID, planID string) (*pendingProxyPlan, error) {
+	pid := strings.TrimSpace(planID)
+	if pid == "" {
+		return nil, fmt.Errorf("%w: plan_id is required", ErrInvalidInput)
+	}
+	s.plansMu.Lock()
+	defer s.plansMu.Unlock()
+	p, ok := s.plans[pid]
+	if !ok {
+		return nil, ErrPlanExpired
+	}
+	if p.instanceID != instanceID {
+		return nil, fmt.Errorf("%w: plan does not match instance", ErrPlanExpired)
+	}
+	if s.now().UTC().After(p.expiresAt) {
+		delete(s.plans, pid)
+		return nil, ErrPlanExpired
+	}
+	delete(s.plans, pid)
+	return p, nil
+}
+
+func equalStringMaps(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || vb != va {
+			return false
+		}
+	}
+	return true
+}
+
+// evaluatePreviewD6Status 为预览页面计算当前 Plan 的 D6 订阅自动应用判定结果（§7）。
+func evaluatePreviewD6Status(
+	enabled bool,
+	lastAppliedSHA, currentConfigSHA, afterConfigSHA string,
+	noop bool,
+	sources []SourceDiffSummary,
+) *AutoApplyCheckResult {
+	out := &AutoApplyCheckResult{Enabled: enabled}
+	if noop {
+		out.Reason = "no effective changes to apply"
+		return out
+	}
+	if strings.TrimSpace(lastAppliedSHA) == "" || strings.TrimSpace(lastAppliedSHA) != strings.TrimSpace(currentConfigSHA) {
+		out.Reason = "config.yaml hash differs from last applied baseline (modified externally)"
+		return out
+	}
+	if strings.TrimSpace(currentConfigSHA) != strings.TrimSpace(afterConfigSHA) {
+		out.Reason = "plan includes config.yaml changes beyond subscription provider files"
+		return out
+	}
+	changedProviders := 0
+	for _, s := range sources {
+		if s.Action == "unchanged" {
+			continue
+		}
+		changedProviders++
+		ok, reason := checkD6AutoApplyConditions(lastAppliedSHA, currentConfigSHA, afterConfigSHA, s.BeforeCount, s.AfterCount)
+		if !ok {
+			out.Reason = fmt.Sprintf("%s: %s", s.SourceName, reason)
+			return out
+		}
+	}
+	if changedProviders == 0 {
+		out.Reason = "no subscription provider file changes detected"
+		return out
+	}
+	out.Eligible = true
+	if !enabled {
+		out.Reason = "auto_apply_subscriptions is disabled; awaiting manual confirmation"
+	} else {
+		out.Reason = "all D6 conditions satisfied"
+	}
+	return out
+}

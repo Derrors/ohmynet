@@ -45,7 +45,7 @@ dns:
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
   nameserver:
-    - 223.5.5.5
+    - 192.0.2.53
 proxies:
   - name: Direct-Relay-01
     type: ss
