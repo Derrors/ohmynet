@@ -426,13 +426,13 @@ ohmynet/
 | **M0 骨架** | 仓库、PocketBase、鉴权、密钥库、审计、快照框架；前端外壳（neko-master 设计系统、布局、主题、国际化） | 能登录，界面风格与 neko-master 一致 |
 | **M1 诊断 + DDNS** | netdiag；Cloudflare + 阿里云 DDNS（IPv4/IPv6、IP 来源） | 正确识别双重 NAT、无公网 IPv4、有公网 IPv6；AAAA 记录跟随前缀变化 |
 | **M2a 流量后端** | collector、delta/baseline、aggregator、writer、geoip（本地 + 在线）、query API、realtime、retention、neko-master 数据导入；移植 neko-master 测试 | M2a-1：移植的测试全部通过，与 neko-master 并行对照至少 24 小时达标，arm 压测达标 → 合并，开始 M2b。M2a-2：并行对照累计 7 个有效日窗口，按日总量偏差 ≤1%，这是停用 neko-master 的前提。 |
-| **M2b 流量页面** | 移植 neko-master 全部流量页面（概览、域名、IP、代理、规则、设备、地区地图、实时）；设备名增强；mihomo/流量/GeoIP/Favicon 设置页；前端拆包（S4） | 日常看流量不再需要打开 neko-master，可以停用其容器（**M2b 实现与自测已完成，待验收**） |
+| **M2b 流量页面** | 移植 neko-master 全部流量页面（概览、域名、IP、代理、规则、设备、地区地图、实时）；设备名增强；mihomo/流量/GeoIP/Favicon 设置页；前端拆包（S4） | 日常看流量不再需要打开 neko-master，可以停用其容器 |
 | **M3a 积木** | mihomo 托管块、ACME、ingress | 三者在隔离环境中端到端跑通；不写本机 mihomo，不使用真实 CA 或真实域名 |
 | **M3b frp** | frp 引擎（移植自 podux）、tunnel 模块、podux 导入、frps 地址自动写入 TUN 排除 | 在隔离环境中用 ohmynet 完成 podux 的日常功能；新增 frps 时 TUN 排除自动更新 |
 | **M3c agent** | ohmynet-agent（内嵌 frps）、配对与认证、frps 配置管理（经 Reconciler）、入站可达性探测 | 在隔离环境中，配对 agent 并推送 frps 配置后，frpc 自动连通；netdiag 能报告指定端口从公网是否可达 |
 | **M3d 可达性** | Service、Exposure（`frp`/`ipv6`/`hybrid`/`auto`）及联动 | 在隔离环境中用 ohmynet 完成 podux 暴露服务的全部操作，`frp`/`ipv6`/`hybrid`/`auto` 均端到端跑通。在参考环境上实测（M3d-R：替换 podux、使用真实域名和 DNS、修改本机 mihomo）需要用户另行批准。 |
 | **M4a 代理配置接管** | 订阅、节点处理、策略组与规则、编译、预览、写入与回滚、导入现有配置 | 在隔离环境中导入与参考环境结构相同的配置，往返等价，修改后预览、Apply、回滚跑通。在参考环境上接管真实 mihomo 需要用户另行批准。 |
-| **M4b 控制台与设备订阅** | 切换节点、测速、provider 刷新、连接与日志，按设备订阅（可轮换 token） | 用 ohmynet 管理现有的 mihomo 配置 |
+| **M4b 控制台与设备订阅** | 切换节点、测速、provider 刷新、连接与日志，按设备订阅（可轮换 token） | 在隔离环境中跑通控制台和按设备订阅，真实 mihomo 客户端能加载下发的配置。在参考环境上使用（M4-R）需要用户另行批准。 |
 | **M5 设备** | 设备发现、光猫只读适配、拓扑 | 设备清单完整，光猫状态可见 |
 | **M6 进阶** | 链路诊断、MCP server、`port_forward` 策略、评估自研流量采集 | — |
 
