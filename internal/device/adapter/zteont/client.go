@@ -2,6 +2,7 @@
 package zteont
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"net/http/cookiejar"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -265,11 +268,13 @@ type whitelistedClient struct {
 	targetIP      netip.Addr
 	httpClient    *http.Client
 	allowLoopback bool
+	captureDir    string
 
-	mu        sync.Mutex
-	reqBudget int
-	reqCount  int
-	stats     map[string]*adapter.EndpointCallStat
+	mu         sync.Mutex
+	reqBudget  int
+	reqCount   int
+	captureSeq int
+	stats      map[string]*adapter.EndpointCallStat
 }
 
 func newWhitelistedClient(
@@ -522,6 +527,10 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		redirected = finalURL.String() != fullURL.String()
 	}
 
+	if c.captureDir != "" {
+		c.writeScrubbedCapture(method, finalTarget, resp.StatusCode, resp.Header.Get("Content-Type"), redirected, data)
+	}
+
 	return &clientResponse{
 		StatusCode:  resp.StatusCode,
 		Body:        data,
@@ -530,6 +539,52 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		SetCookies:  resp.Cookies(),
 		ContentType: resp.Header.Get("Content-Type"),
 	}, nil
+}
+
+// writeScrubbedCapture 按 qa.md A1 #3 与 A2/A3 将光猫响应体先在内存中脱敏再以 0600 写入本地临时目录（0700）。
+// 绝不记录请求体、凭据、Cookie 或 Set-Cookie 头。
+func (c *whitelistedClient) writeScrubbedCapture(method, target string, statusCode int, contentType string, redirected bool, rawBody []byte) {
+	dir := strings.TrimSpace(c.captureDir)
+	if dir == "" {
+		return
+	}
+	c.mu.Lock()
+	c.captureSeq++
+	seq := c.captureSeq
+	c.mu.Unlock()
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	_ = os.Chmod(dir, 0o700)
+
+	var safeName strings.Builder
+	for _, r := range target {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			safeName.WriteRune(r)
+		} else {
+			safeName.WriteByte('_')
+		}
+	}
+	namePart := strings.Trim(safeName.String(), "_")
+	if namePart == "" {
+		namePart = "root"
+	}
+	if len(namePart) > 64 {
+		namePart = namePart[:64]
+	}
+
+	ts := time.Now().UTC().Format("20060102T150405Z")
+	filePath := filepath.Join(dir, fmt.Sprintf("%s_%02d_%s_%s.txt", ts, seq, strings.ToUpper(method), namePart))
+
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "status: %d\nmethod: %s\ntarget: %s\ncontent-type: %s\nredirected: %v\n---\n",
+		statusCode, strings.ToUpper(method), target, strings.TrimSpace(contentType), redirected)
+	buf.Write(ScrubCaptureBytes(rawBody))
+
+	if err := os.WriteFile(filePath, buf.Bytes(), 0o600); err == nil {
+		_ = os.Chmod(filePath, 0o600)
+	}
 }
 
 func sameOrigin(base, target *url.URL) bool {

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -28,7 +29,8 @@ type Config struct {
 	InsecureSkipVerify   bool
 	FirmwareFamily       string            // 已持久化的固件代际（"lua_xml" | "gch"），非空时跳过代际识别 GET（qa.md A1 #1）
 	ResolvedEndpoints    map[string]string // 已确认的状态页端点（optical/dev_info/wan），非空时仅请求已确认端点（qa.md A1 #2）
-	Logger               *slog.Logger      // 用于 S8 登出失败 debug 日志
+	CaptureDir           string            // 可选本地脱敏抓取目录（仅本地开发通过环境变量开启，默认关闭，qa.md A1 #3）
+	Logger               *slog.Logger      // 用于 S8 登出失败 debug 日志与脱敏端点统计日志
 	Clock                func() time.Time
 	allowLoopbackForTest bool
 }
@@ -111,7 +113,7 @@ func (a *Adapter) ReadUptime(ctx context.Context) (*adapter.UptimeStatus, error)
 //   - 固件代际仅使用 GET 识别，且登录只尝试识别出的那一代一次，绝不猜测或跨代重试；
 //   - 登录判定 fail-closed（B1）：非预期响应、重定向回登录页、登录页特征、会话超时标记或 readOK==0 均归为 auth_failed；
 //   - 返回错误与告警中绝不出现密码、Cookie、会话令牌或原始页面正文。
-func (a *Adapter) ReadSnapshot(ctx context.Context) (*adapter.ONTSnapshot, error) {
+func (a *Adapter) ReadSnapshot(ctx context.Context) (snap *adapter.ONTSnapshot, retErr error) {
 	maxReqs := probeMaxSessionRequests
 	if strings.TrimSpace(a.cfg.FirmwareFamily) != "" && len(a.cfg.ResolvedEndpoints) > 0 {
 		maxReqs = defaultMaxSessionRequests
@@ -129,6 +131,34 @@ func (a *Adapter) ReadSnapshot(ctx context.Context) (*adapter.ONTSnapshot, error
 	if err != nil {
 		return nil, err
 	}
+	cli.captureDir = strings.TrimSpace(a.cfg.CaptureDir)
+
+	defer func() {
+		if a.cfg.Logger == nil {
+			return
+		}
+		stats := cli.endpointStats()
+		total := 0
+		parts := make([]string, 0, len(stats))
+		for _, st := range stats {
+			total += st.Count
+			parts = append(parts, fmt.Sprintf("%s %s -> %d (x%d)", st.Method, st.Target, st.StatusCode, st.Count))
+		}
+		resTag := "ok"
+		if retErr != nil {
+			resTag = adapter.ErrorCategory(retErr)
+		}
+		fam := strings.TrimSpace(a.cfg.FirmwareFamily)
+		if snap != nil && snap.FirmwareFamily != "" {
+			fam = snap.FirmwareFamily
+		}
+		a.cfg.Logger.Info("zte-ont session finished",
+			"result", resTag,
+			"firmware_family", fam,
+			"total_requests", total,
+			"endpoints", strings.Join(parts, "; "),
+		)
+	}()
 
 	family := strings.ToLower(strings.TrimSpace(a.cfg.FirmwareFamily))
 

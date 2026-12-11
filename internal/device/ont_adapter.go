@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"time"
 
@@ -67,6 +68,7 @@ func (s *Service) buildDefaultONTAdapter(cfg *storedAdapterConfig, password, ifa
 			InsecureSkipVerify: true,
 			FirmwareFamily:     cfg.FirmwareFamily,
 			ResolvedEndpoints:  cfg.ResolvedEndpoints,
+			CaptureDir:         strings.TrimSpace(os.Getenv("OHMYNET_ZTEONT_CAPTURE_DIR")),
 			Logger:             s.logger,
 			Clock:              s.now,
 		})

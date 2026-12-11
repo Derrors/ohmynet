@@ -616,3 +616,96 @@ func TestZTEONTParsingUnitsMultiWANScrubAndLogoutOnTransportError(t *testing.T) 
 		t.Fatal("S8: expected logout POST even when login POST encountered transport error")
 	}
 }
+
+func TestZTEONTCaptureDirScrubbingAndEndpointStatsLog(t *testing.T) {
+	const (
+		sentPass   = "CAP_SENTINEL_PASS_9981"
+		sentCookie = "CAP_SENTINEL_SID_7762"
+		sentPPPoE  = "CAP_SENTINEL_PPPOE_5543"
+		sentSerial = "CAP_SENTINEL_SERIAL_3324"
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch {
+		case r.Method == http.MethodGet && q.Get("_tag") == "login_entry":
+			_, _ = w.Write(loadFixture(t, "lua_login_entry.xml"))
+		case r.Method == http.MethodGet && q.Get("_tag") == "login_token":
+			_, _ = w.Write(loadFixture(t, "lua_login_token.xml"))
+		case r.Method == http.MethodPost && q.Get("_tag") == "login_entry":
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: sentCookie, Path: "/"})
+			_, _ = w.Write([]byte(`<ajax_response_xml_root><login_need_refresh>1</login_need_refresh></ajax_response_xml_root>`))
+		case r.Method == http.MethodGet && q.Get("_tag") == "optical_info":
+			_, _ = w.Write(loadFixture(t, "lua_optical_info.xml"))
+		case r.Method == http.MethodGet && q.Get("_tag") == "status_dev_info":
+			_, _ = w.Write([]byte(`<ajax_response_xml_root><ID_DEV_INFO><Instance><ParaName>ModelName</ParaName><ParaValue>ZXHN F7607P</ParaValue><ParaName>SerialNumber</ParaName><ParaValue>` + sentSerial + `</ParaValue><ParaName>PowerOnTime</ParaName><ParaValue>3600</ParaValue></Instance></ID_DEV_INFO></ajax_response_xml_root>`))
+		case r.Method == http.MethodGet && q.Get("_tag") == "wan_status":
+			_, _ = w.Write([]byte(`<ajax_response_xml_root><ID_WAN_STATUS><Instance><ParaName>ServList</ParaName><ParaValue>INTERNET</ParaValue><ParaName>ConnStatus</ParaName><ParaValue>Connected</ParaValue><ParaName>Username</ParaName><ParaValue>` + sentPPPoE + `</ParaValue><ParaName>Password</ParaName><ParaValue>` + sentPass + `</ParaValue><ParaName>IPAddress</ParaName><ParaValue>198.51.100.12</ParaValue></Instance></ID_WAN_STATUS></ajax_response_xml_root>`))
+		case r.Method == http.MethodPost && q.Get("_tag") == "logout_entry":
+			_, _ = w.Write([]byte(`<ajax_response_xml_root/>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	capDir := filepath.Join(t.TempDir(), "captures")
+	var logBuf bytes.Buffer
+	adp, err := NewAdapter(Config{
+		NetMgr:               netx.NewManager(netx.Config{}),
+		Address:              srv.URL,
+		Username:             "user",
+		Password:             sentPass,
+		CaptureDir:           capDir,
+		Logger:               slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		allowLoopbackForTest: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adp.ReadSnapshot(context.Background()); err != nil {
+		t.Fatalf("ReadSnapshot failed: %v", err)
+	}
+
+	// 验证目录权限 0700、文件权限 0600，且敏感哨兵均已在落盘前脱敏（qa.md A1 #3 / A2-A3）
+	dirInfo, err := os.Stat(capDir)
+	if err != nil {
+		t.Fatalf("stat capture dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("expected capture dir perm 0700, got %04o", perm)
+	}
+	entries, err := os.ReadDir(capDir)
+	if err != nil || len(entries) < 5 {
+		t.Fatalf("expected scrubbed capture files, got len=%d err=%v", len(entries), err)
+	}
+	for _, ent := range entries {
+		info, err := ent.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected capture file %s perm 0600, got %04o", ent.Name(), perm)
+		}
+		raw, err := os.ReadFile(filepath.Join(capDir, ent.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(raw)
+		for _, sec := range []string{sentPass, sentCookie, sentPPPoE, sentSerial} {
+			if strings.Contains(text, sec) {
+				t.Fatalf("capture file %s leaked sensitive sentinel %q", ent.Name(), sec)
+			}
+		}
+	}
+
+	// 验证端点统计日志存在且不包含敏感哨兵
+	logs := logBuf.String()
+	if !strings.Contains(logs, "zte-ont session finished") || !strings.Contains(logs, "optical_info") {
+		t.Fatalf("expected sanitized endpoint summary log, got: %s", logs)
+	}
+	for _, sec := range []string{sentPass, sentCookie, sentPPPoE, sentSerial} {
+		if strings.Contains(logs, sec) {
+			t.Fatalf("session summary log leaked sensitive sentinel %q", sec)
+		}
+	}
+}
