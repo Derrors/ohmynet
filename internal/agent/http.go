@@ -189,10 +189,16 @@ func mapAgentHTTPError(e *core.RequestEvent, err error) error {
 			"message": err.Error(),
 		})
 	case errors.Is(err, agentproto.ErrSPKIMismatch):
-		return e.JSON(http.StatusBadGateway, map[string]any{
+		payload := map[string]any{
 			"code":    "fingerprint_mismatch",
-			"message": err.Error(),
-		})
+			"message": agentproto.ErrSPKIMismatch.Error(),
+		}
+		var spkiErr *agentproto.SPKIMismatchError
+		if errors.As(err, &spkiErr) {
+			payload["expected_spki"] = spkiErr.Expected
+			payload["actual_spki"] = spkiErr.Actual
+		}
+		return e.JSON(http.StatusBadGateway, payload)
 	case errors.Is(err, ErrAuthFailed):
 		return e.JSON(http.StatusBadGateway, map[string]any{
 			"code":    "auth_failed",

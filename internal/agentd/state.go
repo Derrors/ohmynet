@@ -97,10 +97,26 @@ type StateStore struct {
 	dataDir string
 	now     func() time.Time
 
-	mu      sync.Mutex
-	state   PersistedState
-	apiCert tls.Certificate
-	spkiFP  string
+	mu             sync.Mutex
+	state          PersistedState
+	apiCert        tls.Certificate
+	spkiFP         string
+	inMemPairFails map[string]int // S6: 写盘失败时仍在内存中保留当前配对码的失败计数
+}
+
+func clonePersistedState(st PersistedState) PersistedState {
+	out := st
+	if len(st.Clients) > 0 {
+		out.Clients = append([]PairedClient(nil), st.Clients...)
+	}
+	if len(st.FRPSConfig.AllowPorts) > 0 {
+		out.FRPSConfig.AllowPorts = append([]agentproto.PortRange(nil), st.FRPSConfig.AllowPorts...)
+	}
+	if st.FRPSConfig.TLSForce != nil {
+		v := *st.FRPSConfig.TLSForce
+		out.FRPSConfig.TLSForce = &v
+	}
+	return out
 }
 
 // OpenStateStore 打开或初始化数据目录（0700）与状态文件（0600）。
@@ -119,8 +135,9 @@ func OpenStateStore(dataDir string, nowFn func() time.Time) (*StateStore, string
 	_ = os.Chmod(dataDir, 0o700)
 
 	store := &StateStore{
-		dataDir: dataDir,
-		now:     nowFn,
+		dataDir:        dataDir,
+		now:            nowFn,
+		inMemPairFails: make(map[string]int),
 	}
 
 	var initialCode string
@@ -213,6 +230,7 @@ func (s *StateStore) IssuePairCode() (spkiFP string, pairCode string, expiresAt 
 		if genErr != nil {
 			return genErr
 		}
+		prev := clonePersistedState(s.state)
 		exp := s.now().UTC().Add(PairCodeTTL)
 		s.state.PairCode = PairCodeState{
 			HashSHA256:     codeHash,
@@ -221,8 +239,10 @@ func (s *StateStore) IssuePairCode() (spkiFP string, pairCode string, expiresAt 
 			Used:           false,
 		}
 		if err := atomicWriteFile(s.statePath(), s.state); err != nil {
+			s.state = prev
 			return err
 		}
+		s.inMemPairFails = make(map[string]int)
 		spkiFP = s.spkiFP
 		pairCode = code
 		expiresAt = exp
@@ -280,9 +300,13 @@ func (s *StateStore) Pair(rawCode, clientName string) (clientID string, rawToken
 		if pc.HashSHA256 == "" || pc.Used || pc.FailedAttempts >= PairCodeMaxFailures || now.After(pc.ExpiresAt) {
 			return ErrInvalidPairCode
 		}
-		norm := normalizePairCode(rawCode)
-		if norm == "" {
+		origHash := pc.HashSHA256
+		recordFailure := func() error {
 			pc.FailedAttempts++
+			if s.inMemPairFails == nil {
+				s.inMemPairFails = make(map[string]int)
+			}
+			s.inMemPairFails[origHash] = pc.FailedAttempts
 			if pc.FailedAttempts >= PairCodeMaxFailures {
 				pc.Used = true
 				pc.HashSHA256 = ""
@@ -290,15 +314,13 @@ func (s *StateStore) Pair(rawCode, clientName string) (clientID string, rawToken
 			_ = atomicWriteFile(s.statePath(), s.state)
 			return ErrInvalidPairCode
 		}
+		norm := normalizePairCode(rawCode)
+		if norm == "" {
+			return recordFailure()
+		}
 		gotHash := hashSecretHex(norm)
 		if subtle.ConstantTimeCompare([]byte(pc.HashSHA256), []byte(gotHash)) != 1 {
-			pc.FailedAttempts++
-			if pc.FailedAttempts >= PairCodeMaxFailures {
-				pc.Used = true
-				pc.HashSHA256 = ""
-			}
-			_ = atomicWriteFile(s.statePath(), s.state)
-			return ErrInvalidPairCode
+			return recordFailure()
 		}
 
 		// 配对码校验成功：立即一次性作废，生成 32 字节随机 token 并只保存 SHA-256 哈希。
@@ -310,6 +332,7 @@ func (s *StateStore) Pair(rawCode, clientName string) (clientID string, rawToken
 		if cidErr != nil {
 			return cidErr
 		}
+		prev := clonePersistedState(s.state)
 		pc.Used = true
 		pc.HashSHA256 = ""
 		pc.FailedAttempts = 0
@@ -321,8 +344,10 @@ func (s *StateStore) Pair(rawCode, clientName string) (clientID string, rawToken
 			CreatedAt: now,
 		})
 		if err := atomicWriteFile(s.statePath(), s.state); err != nil {
+			s.state = prev
 			return err
 		}
+		delete(s.inMemPairFails, origHash)
 		clientID = cid
 		rawToken = tok
 		return nil
@@ -375,10 +400,12 @@ func (s *StateStore) RotateToken(clientID string) (newToken string, expiresAt ti
 		if genErr != nil {
 			return genErr
 		}
+		prev := clonePersistedState(s.state)
 		exp := s.now().UTC().Add(PendingTokenTTL)
 		s.state.Clients[idx].PendingTokenHash = tokHash
 		s.state.Clients[idx].PendingExpiresAt = exp
 		if err := atomicWriteFile(s.statePath(), s.state); err != nil {
+			s.state = prev
 			return err
 		}
 		newToken = tok
@@ -426,16 +453,22 @@ func (s *StateStore) ConfirmToken(rawPendingToken string) (string, error) {
 			return ErrInvalidPendingToken
 		}
 		if s.state.Clients[idx].PendingExpiresAt.IsZero() || now.After(s.state.Clients[idx].PendingExpiresAt) {
+			prev := clonePersistedState(s.state)
 			s.state.Clients[idx].PendingTokenHash = ""
 			s.state.Clients[idx].PendingExpiresAt = time.Time{}
-			_ = atomicWriteFile(s.statePath(), s.state)
+			if err := atomicWriteFile(s.statePath(), s.state); err != nil {
+				s.state = prev
+			}
 			return ErrInvalidPendingToken
 		}
+		prev := clonePersistedState(s.state)
 		s.state.Clients[idx].TokenHash = s.state.Clients[idx].PendingTokenHash
 		s.state.Clients[idx].PendingTokenHash = ""
 		s.state.Clients[idx].PendingExpiresAt = time.Time{}
 		s.state.Clients[idx].RotatedAt = now
 		if err := atomicWriteFile(s.statePath(), s.state); err != nil {
+			// M7: 写盘失败时必须恢复内存状态，避免内存已切换但磁盘未提交。
+			s.state = prev
 			return err
 		}
 		confirmedClientID = s.state.Clients[idx].ID
@@ -468,8 +501,13 @@ func (s *StateStore) RevokeClient(clientID string) error {
 		if !found {
 			return ErrUnauthorized
 		}
+		prev := clonePersistedState(s.state)
 		s.state.Clients = filtered
-		return atomicWriteFile(s.statePath(), s.state)
+		if err := atomicWriteFile(s.statePath(), s.state); err != nil {
+			s.state = prev
+			return err
+		}
+		return nil
 	})
 }
 
@@ -487,11 +525,13 @@ func (s *StateStore) SaveFRPSConfig(expectedVersion string, cfg agentproto.FRPSC
 		if expectedVersion != "" && expectedVersion != curVer {
 			return ErrVersionConflict
 		}
+		prev := clonePersistedState(s.state)
 		s.state.FRPSConfigured = true
 		s.state.FRPSVersion++
 		s.state.FRPSConfig = cfg
 		s.state.FRPSAuthToken = token
 		if err := atomicWriteFile(s.statePath(), s.state); err != nil {
+			s.state = prev
 			return err
 		}
 		newVer = strconv.FormatUint(s.state.FRPSVersion, 10)
@@ -539,6 +579,21 @@ func (s *StateStore) reloadFromDiskLocked() error {
 	st, err := parseAndValidateState(raw)
 	if err != nil {
 		return err
+	}
+	// S6: 合并内存中的配对失败高水位，避免磁盘暂时只读导致失败计数回退。
+	if h := st.PairCode.HashSHA256; h != "" && s.inMemPairFails != nil {
+		if memFails := s.inMemPairFails[h]; memFails > st.PairCode.FailedAttempts {
+			st.PairCode.FailedAttempts = memFails
+			if st.PairCode.FailedAttempts >= PairCodeMaxFailures {
+				st.PairCode.Used = true
+				st.PairCode.HashSHA256 = ""
+			}
+		}
+		// 清理与当前配对码无关的历史键，防止无界增长。
+		if len(s.inMemPairFails) > 4 {
+			keep := s.inMemPairFails[h]
+			s.inMemPairFails = map[string]int{h: keep}
+		}
 	}
 	s.state = st
 	return nil
@@ -645,6 +700,11 @@ func atomicWriteBytes(target string, data []byte) error {
 	}
 	cleanup = false
 	_ = os.Chmod(target, 0o600)
+	// S6: rename 后 fsync 父目录，保证崩溃时目录项持久化。
+	if dirF, dErr := os.Open(dir); dErr == nil {
+		_ = dirF.Sync()
+		_ = dirF.Close()
+	}
 	return nil
 }
 

@@ -447,7 +447,7 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 			t.Errorf("strict prober expected %q to be rejected", raw)
 		}
 	}
-	for _, okIP := range []string{"93.184.216.34", "2606:4700:4700::1111"} {
+	for _, okIP := range []string{"203.0.113.10", "2001:db8::10"} {
 		if _, err := strictProber.ValidateTargetIP(okIP, ownIPs); err != nil {
 			t.Errorf("strict prober expected public IP %q to be allowed, got: %v", okIP, err)
 		}
@@ -556,7 +556,7 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 			{IP: "127.0.0.1", Port: noncePort, Mode: agentproto.ProbeModeNonce, TimeoutSec: 3},
 			{IP: "127.0.0.1", Port: tlsPort, Mode: agentproto.ProbeModeTLS, SNI: "ingress.example.test", TimeoutSec: 3},
 			{IP: "127.0.0.1", Port: closedPort, Mode: agentproto.ProbeModeTCP, TimeoutSec: 2},
-			{IP: "2606:4700:4700::1111", Port: 443, Mode: agentproto.ProbeModeTCP, TimeoutSec: 2},
+			{IP: "2001:db8::11", Port: 443, Mode: agentproto.ProbeModeTCP, TimeoutSec: 2},
 		},
 	}
 	rawProbe, _ := json.Marshal(probeReq)

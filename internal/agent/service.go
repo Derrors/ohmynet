@@ -86,6 +86,9 @@ type Service struct {
 	locksMu    sync.Mutex
 	agentLocks map[string]*agentRefMutex
 
+	linkLocksMu    sync.Mutex
+	agentLinkLocks map[string]*agentRefMutex // S4: 仅用于序列化 DeleteAgent 与 tunnel 关联操作（锁序：agentLock -> serverLock -> linkLock）
+
 	plansMu sync.Mutex
 	plans   map[string]*cachedFRPSPlan
 
@@ -143,6 +146,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		resolveInterval: resolveInt,
 		resolveHostFn:   cfg.ResolveHostFunc,
 		agentLocks:      make(map[string]*agentRefMutex),
+		agentLinkLocks:  make(map[string]*agentRefMutex),
 		plans:           make(map[string]*cachedFRPSPlan),
 		activeApplyPlan: make(map[string]*cachedFRPSPlan),
 	}, nil
@@ -172,26 +176,41 @@ func (s *Service) notifyFRPSConfigApplied(ctx context.Context, agentID string) {
 }
 
 func (s *Service) lockAgent(agentID string) func() {
-	s.locksMu.Lock()
-	rm, ok := s.agentLocks[agentID]
+	return lockRefMutex(&s.locksMu, s.agentLocks, agentID)
+}
+
+// LockAgentLink 获取指定 agent 的关联引用互斥锁（S4）：
+// 用于串行化 DeleteAgent 的引用校验+删除与 tunnel CreateServer/UpdateServer 关联操作，
+// 严格遵守锁序 agentLock -> serverLock -> linkLock，防止并发绕过 409 关联保护且绝不死锁。
+func (s *Service) LockAgentLink(agentID string) func() {
+	cleanID := strings.TrimSpace(agentID)
+	if cleanID == "" {
+		return func() {}
+	}
+	return lockRefMutex(&s.linkLocksMu, s.agentLinkLocks, cleanID)
+}
+
+func lockRefMutex(mapMu *sync.Mutex, table map[string]*agentRefMutex, key string) func() {
+	mapMu.Lock()
+	rm, ok := table[key]
 	if !ok {
 		rm = &agentRefMutex{}
-		s.agentLocks[agentID] = rm
+		table[key] = rm
 	}
 	rm.refs++
-	s.locksMu.Unlock()
+	mapMu.Unlock()
 
 	rm.mu.Lock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			rm.mu.Unlock()
-			s.locksMu.Lock()
+			mapMu.Lock()
 			rm.refs--
-			if rm.refs <= 0 && s.agentLocks[agentID] == rm {
-				delete(s.agentLocks, agentID)
+			if rm.refs <= 0 && table[key] == rm {
+				delete(table, key)
 			}
-			s.locksMu.Unlock()
+			mapMu.Unlock()
 		})
 	}
 }
@@ -344,6 +363,8 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 	frpsCA := strings.TrimSpace(pairResp.AgentInfo.FRPSCACertPEM)
 	if frpsCA != "" {
 		if err := frpengine.ValidatePublicCertificatePEM(frpsCA); err != nil {
+			// S2: CA 校验失败时主动吊销刚签发的 token，避免 agent 侧残留孤儿客户端。
+			_ = s.client.RevokeToken(ctx, normURL, normSPKI, pairResp.Token)
 			return nil, fmt.Errorf("agent returned invalid frps CA certificate: %w", err)
 		}
 	}
@@ -369,10 +390,12 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 	// 拉取当前 frps 配置与状态（若失败不阻塞配对，稍后由巡检补齐）。
 	initialFRPSCfg := agentproto.DefaultFRPSConfig()
 	initialAppliedVer := "0"
+	initialConfigured := false
 	if curCfg, cfgErr := s.client.GetFRPSConfig(ctx, normURL, normSPKI, pairResp.Token); cfgErr == nil && curCfg != nil {
 		initialAppliedVer = curCfg.Version
 		if curCfg.Configured {
 			initialFRPSCfg = curCfg.Config
+			initialConfigured = true
 		}
 	}
 	var initialFRPSStatus *agentproto.FRPSStatusResponse
@@ -403,6 +426,8 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 		rec.Set("resolved_ips", "[]")
 		rec.Set("resolved_at", "")
 		rec.Set("allow_private_probe_targets", pairResp.AgentInfo.AllowPrivateProbeTargets)
+		rec.Set("self_addr_configured", pairResp.AgentInfo.SelfAddrConfigured)
+		rec.Set("in_container", pairResp.AgentInfo.InContainer)
 		rec.Set("frps_ca_cert_pem", frpsCA)
 		rec.Set("frps_ca_changed_at", "")
 		if initialFRPSStatus != nil {
@@ -420,6 +445,9 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 		cfgRec.Set("agent", rec.Id)
 		cfgRec.Set("config", mustJSON(initialFRPSCfg))
 		cfgRec.Set("auth_token", "")
+		if initialConfigured {
+			cfgRec.Set("applied_config", mustJSON(initialFRPSCfg))
+		}
 		cfgRec.Set("applied_version", initialAppliedVer)
 		cfgRec.Set("last_applied_at", "")
 		if err := txApp.Save(cfgRec); err != nil {
@@ -716,6 +744,10 @@ func (s *Service) DeleteAgent(ctx context.Context, actor, ip, agentID string, fo
 	unlock := s.lockAgent(agentID)
 	defer unlock()
 
+	// S4: 持有 linkLock 串行化删除检查与 tunnel 关联写入（锁序 agentLock -> serverLock -> linkLock）。
+	unlockLink := s.LockAgentLink(agentID)
+	defer unlockLink()
+
 	rec, err := s.findAgentRecord(agentID)
 	if err != nil {
 		return err
@@ -849,6 +881,8 @@ func (s *Service) PollAgent(ctx context.Context, agentID string) (*AgentDTO, err
 		"capabilities":                mustJSON(info.Capabilities),
 		"public_ips":                  mustJSON(info.PublicIPs),
 		"allow_private_probe_targets": info.AllowPrivateProbeTargets,
+		"self_addr_configured":        info.SelfAddrConfigured,
+		"in_container":                info.InContainer,
 	}
 	if stErr == nil && frpsStatus != nil {
 		cols["last_frps_status"] = mustJSON(frpsStatus)
@@ -1374,6 +1408,8 @@ func (s *Service) recordToAgentDTO(rec *core.Record) AgentDTO {
 		ResolvedIPs:              resolved,
 		ResolvedAt:               rec.GetString("resolved_at"),
 		AllowPrivateProbeTargets: rec.GetBool("allow_private_probe_targets"),
+		SelfAddrConfigured:       rec.GetBool("self_addr_configured"),
+		InContainer:              rec.GetBool("in_container"),
 		FRPSCACertConfigured:     strings.TrimSpace(rec.GetString("frps_ca_cert_pem")) != "",
 		FRPSCAChangedAt:          rec.GetString("frps_ca_changed_at"),
 		LastFRPSStatus:           lastStatus,

@@ -95,6 +95,8 @@ type AgentDTO struct {
 	ResolvedIPs              []string                       `json:"resolved_ips,omitempty"`
 	ResolvedAt               string                         `json:"resolved_at,omitempty"`
 	AllowPrivateProbeTargets bool                           `json:"allow_private_probe_targets"`
+	SelfAddrConfigured       bool                           `json:"self_addr_configured"`
+	InContainer              bool                           `json:"in_container"`
 	FRPSCACertConfigured     bool                           `json:"frps_ca_cert_configured"`
 	FRPSCAChangedAt          string                         `json:"frps_ca_changed_at,omitempty"`
 	LastFRPSStatus           *agentproto.FRPSStatusResponse `json:"last_frps_status,omitempty"`

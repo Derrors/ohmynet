@@ -89,6 +89,7 @@ type Service struct {
 	frpsInspector    InboundFRPSProxyInspector
 	listenTCPFn      func(network, addr string) (net.Listener, error)
 	candidateTimeout time.Duration
+	candidateCheckMu sync.Mutex // S3: 全局互斥，防止两次候选端口检查同时监听互相误报 skipped_in_use
 }
 
 // ServiceConfig 配置 netdiag Service。

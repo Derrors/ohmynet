@@ -27,6 +27,7 @@ import (
 
 const (
 	frpsMetricsScopeNote = "今日累计（自 agent 进程启动以来，frps 重启不清零）"
+	maxLogScrubWords     = 64 // B1: 日志擦除表设上限，避免内存无界增长
 )
 
 var (
@@ -221,7 +222,8 @@ func ensureFRPSRuntimeHooks(logger *slog.Logger) {
 	})
 }
 
-// RegisterLogScrubSecret 注册需从 agent/frps 日志中擦除的敏感凭据（配对码、agent token、frps token）。
+// RegisterLogScrubSecret 注册需从 agent/frps 日志中擦除的敏感凭据（仅允许登记 agent 自己签发或确认过的秘密，B1）。
+// 使用写时复制切片并限制最多保留 maxLogScrubWords 条，超出时淘汰最早条目。
 func RegisterLogScrubSecret(secret string) {
 	s := strings.TrimSpace(secret)
 	if len(s) < 6 {
@@ -234,7 +236,38 @@ func RegisterLogScrubSecret(secret string) {
 			return
 		}
 	}
-	logScrubWords = append(logScrubWords, s)
+	base := logScrubWords
+	if len(base) >= maxLogScrubWords {
+		base = base[len(base)-maxLogScrubWords+1:]
+	}
+	next := make([]string, len(base)+1)
+	copy(next, base)
+	next[len(base)] = s
+	logScrubWords = next
+}
+
+// UnregisterLogScrubSecret 从日志擦除列表中移除已吊销/换发/作废的旧凭据（B1）。
+func UnregisterLogScrubSecret(secret string) {
+	s := strings.TrimSpace(secret)
+	if s == "" {
+		return
+	}
+	logScrubMu.Lock()
+	defer logScrubMu.Unlock()
+	idx := -1
+	for i, existing := range logScrubWords {
+		if existing == s {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	next := make([]string, 0, len(logScrubWords)-1)
+	next = append(next, logScrubWords[:idx]...)
+	next = append(next, logScrubWords[idx+1:]...)
+	logScrubWords = next
 }
 
 // ScrubLogText 擦除日志行中的所有已注册凭据明文。
@@ -358,9 +391,15 @@ func (m *FRPSManager) ApplyConfig(expectedVersion string, rawCfg agentproto.FRPS
 	if effectiveToken == "" {
 		return "", agentproto.FRPSStatusResponse{}, fmt.Errorf("%w: auth_token is required on initial frps configuration", agentproto.ErrInvalidFRPSConfig)
 	}
-	RegisterLogScrubSecret(effectiveToken)
+	registeredCandidate := effectiveToken != prevToken
+	if registeredCandidate {
+		RegisterLogScrubSecret(effectiveToken)
+	}
 
 	if _, err := m.buildServerConfig(normCfg, effectiveToken); err != nil {
+		if registeredCandidate {
+			UnregisterLogScrubSecret(effectiveToken)
+		}
 		return "", agentproto.FRPSStatusResponse{}, fmt.Errorf("%w: %v", agentproto.ErrInvalidFRPSConfig, err)
 	}
 
@@ -372,6 +411,9 @@ func (m *FRPSManager) ApplyConfig(expectedVersion string, rawCfg agentproto.FRPS
 
 	if startErr := m.startLocked(normCfg, effectiveToken, candidateVer); startErr != nil {
 		cleanErr := ScrubLogText(startErr.Error())
+		if registeredCandidate {
+			UnregisterLogScrubSecret(effectiveToken)
+		}
 		m.logger.Warn("embedded frps failed to start with new config; rolling back to previous config", "error", cleanErr)
 		if wasRunning && configured {
 			if rbErr := m.startLocked(prevCfg, prevToken, curVer); rbErr != nil {
@@ -387,10 +429,16 @@ func (m *FRPSManager) ApplyConfig(expectedVersion string, rawCfg agentproto.FRPS
 	savedVer, saveErr := m.store.SaveFRPSConfig(curVer, normCfg, effectiveToken)
 	if saveErr != nil {
 		m.stopLocked()
+		if registeredCandidate {
+			UnregisterLogScrubSecret(effectiveToken)
+		}
 		if wasRunning && configured {
 			_ = m.startLocked(prevCfg, prevToken, curVer)
 		}
 		return "", m.statusLocked(), saveErr
+	}
+	if registeredCandidate && prevToken != "" {
+		UnregisterLogScrubSecret(prevToken)
 	}
 	m.activeVersion = savedVer
 	return savedVer, m.statusLocked(), nil

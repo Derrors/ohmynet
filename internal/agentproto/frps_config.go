@@ -159,7 +159,7 @@ func NormalizeAndValidateFRPSConfig(in FRPSConfig) (FRPSConfig, error) {
 	case "trace", "debug", "info", "warn", "error":
 		out.LogLevel = level
 	default:
-		return FRPSConfig{}, fmt.Errorf("%w: invalid log_level %q (allowed: trace, debug, info, warn, error)", ErrInvalidFRPSConfig, out.LogLevel)
+		return FRPSConfig{}, fmt.Errorf("%w: invalid log_level (allowed: trace, debug, info, warn, error)", ErrInvalidFRPSConfig)
 	}
 
 	return out, nil

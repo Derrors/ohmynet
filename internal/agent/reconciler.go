@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/agentproto"
@@ -26,6 +27,13 @@ type cachedFRPSPlan struct {
 	DesiredSec  string
 	RevertToken string // 仅 revert 模式使用（已解密快照中的明文 token，仅存内存不落 API/日志）
 	ExpiresAt   time.Time
+
+	// B3: 精确追踪本步骤是否真正向 agent 发起过修改请求以及修改前版本，避免失败回滚误回推到更旧快照。
+	execMu               sync.Mutex
+	putAttempted         bool
+	putRejectedUnchanged bool
+	beforeVer            string
+	beforeConfigured     bool
 }
 
 type frpsReconcileState struct {
@@ -109,13 +117,14 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 			ErrVersionConflict, activePlan.ExpectedVer, liveBefore.Version)
 	}
 
-	prevTokenPlain := s.loadPreviousAppliedToken(ctx, agentID, cfgRec)
+	// M1: 「推送前」的配置与 token 一律以 applied_*（当前版本基线）为准，绝不使用期望值 auth_token。
+	prevTokenPlain, prevSecID := s.loadPreviousAppliedToken(ctx, agentID, cfgRec, liveBefore.Version)
 	snapPayload, err := json.Marshal(encryptedFRPSSnapshotPayload{
 		Configured:   liveBefore.Configured,
 		Version:      liveBefore.Version,
 		Config:       liveBefore.Config,
 		AuthToken:    prevTokenPlain,
-		AuthSecretID: strings.TrimSpace(cfgRec.GetString("auth_token")),
+		AuthSecretID: prevSecID,
 		CapturedAt:   s.now().UTC().Format(time.RFC3339),
 	})
 	if err != nil {
@@ -159,11 +168,24 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 		return fmt.Errorf("%w: frps auth_token is required", ErrInvalidInput)
 	}
 
+	activePlan.execMu.Lock()
+	activePlan.putAttempted = true
+	activePlan.putRejectedUnchanged = false
+	activePlan.beforeVer = liveBefore.Version
+	activePlan.beforeConfigured = liveBefore.Configured
+	activePlan.execMu.Unlock()
+
 	putResp, err := s.putFRPSConfigWithRecovery(ctx, rec, activePlan.ExpectedVer, agentproto.PutFRPSConfigRequest{
 		Config:    activePlan.DesiredCfg,
 		AuthToken: &tokenToPush,
 	})
 	if err != nil {
+		// B3: 412 If-Match 冲突 / 400 参数校验失败 / 401 认证失败 / SPKI 不符均代表 agent 未发生任何配置变更。
+		if errors.Is(err, ErrVersionConflict) || errors.Is(err, ErrInvalidInput) || errors.Is(err, ErrAuthFailed) || errors.Is(err, agentproto.ErrSPKIMismatch) {
+			activePlan.execMu.Lock()
+			activePlan.putRejectedUnchanged = true
+			activePlan.execMu.Unlock()
+		}
 		return err
 	}
 
@@ -251,12 +273,37 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	return nil
 }
 
-// RevertChange 实现 reconcile.Module：依据加密快照推送回上一版配置（用于多步编排回滚）。
+// RevertChange 实现 reconcile.Module（B3、M1）：
+// 只有确认 agent 确实被本步骤改过（发起过 PUT 且未明确拒改，且 agent 当前版本 != c.Before.Version）时才回滚，
+// 并且只恢复版本号精确等于 c.Before.Version 的那份加密快照；否则不改动 agent 与 frpc，直接返回 nil（无需回滚）。
 func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 	agentID := strings.TrimPrefix(strings.TrimSpace(c.Target), "agent_frps:")
 	if agentID == "" || s.snapshots == nil {
 		return nil
 	}
+
+	beforeVer := extractBeforeVersion(c.Before)
+	s.applyPlanMu.Lock()
+	activePlan := s.activeApplyPlan[agentID]
+	s.applyPlanMu.Unlock()
+	if activePlan != nil {
+		activePlan.execMu.Lock()
+		attempted := activePlan.putAttempted
+		rejectedUnchanged := activePlan.putRejectedUnchanged
+		planBeforeVer := activePlan.beforeVer
+		activePlan.execMu.Unlock()
+
+		// B3: 未调用 PUT（如前置 If-Match 检查失败）或 agent 明确返回 412/400/401/SPKI 拒绝时，agent 未被本步改动，禁止回滚。
+		if !attempted || rejectedUnchanged {
+			s.logger.Info("agent frps revert skipped: agent was not modified by failed step",
+				"agent_id", agentID, "put_attempted", attempted, "rejected_unchanged", rejectedUnchanged)
+			return nil
+		}
+		if planBeforeVer != "" {
+			beforeVer = planBeforeVer
+		}
+	}
+
 	rec, err := s.findAgentRecord(agentID)
 	if err != nil {
 		return err
@@ -265,11 +312,21 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 	if err != nil {
 		return err
 	}
+	// B3: 核验 agent 当前实际版本；若与修改前版本一致（如 agent 新配置启动失败自行回退，或超时前未落盘），无需回滚。
+	if beforeVer == "" || live.Version == beforeVer {
+		s.logger.Info("agent frps revert skipped: live version matches pre-change version",
+			"agent_id", agentID, "version", live.Version)
+		return nil
+	}
+
+	// B3: 只允许恢复版本号精确等于 beforeVer（c.Before.Version）的那份加密快照，绝不回推更旧版本。
+	if beforeVer == "0" {
+		return fmt.Errorf("agent transitioned from unconfigured (v0) to v%s during failed apply; manual review required", live.Version)
+	}
 	snaps, err := s.snapshots.List(ctx, frpsSnapshotTarget(agentID))
-	if err != nil || len(snaps) == 0 {
+	if err != nil {
 		return err
 	}
-	// 找到最近一条与当前版本不同的可恢复快照。
 	var payload encryptedFRPSSnapshotPayload
 	found := false
 	for _, sn := range snaps {
@@ -281,17 +338,17 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 		if json.Unmarshal([]byte(raw), &cand) != nil || !cand.Configured || cand.AuthToken == "" {
 			continue
 		}
-		if cand.Version != "" && cand.Version == live.Version {
-			continue
+		if cand.Version == beforeVer {
+			payload = cand
+			found = true
+			break
 		}
-		payload = cand
-		found = true
-		break
 	}
 	if !found {
-		return nil
+		return fmt.Errorf("no encrypted snapshot found matching pre-change version v%s for rollback", beforeVer)
 	}
-	tok := payload.AuthToken
+
+	tok := strings.TrimSpace(payload.AuthToken)
 	putResp, err := s.putFRPSConfigWithRecovery(ctx, rec, live.Version, agentproto.PutFRPSConfigRequest{
 		Config:    payload.Config,
 		AuthToken: &tok,
@@ -299,19 +356,93 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 	if err != nil {
 		return err
 	}
-	if cfgRec, err := s.findOrInitFRPSConfigRecord(agentID); err == nil {
+
+	// M1: 执行器回滚成功后，同步更新 applied_*、恢复匹配的 frp 密钥引用并写入新版本的加密快照，保持基线完全一致。
+	cfgRec, cfgErr := s.findOrInitFRPSConfigRecord(agentID)
+	resolvedSecID := ""
+	if cfgErr == nil && cfgRec != nil {
+		resolvedSecID = s.resolveOrCreateFRPSecretForToken(ctx, rec, cfgRec, payload.AuthSecretID, tok)
 		cfgRec.Set("config", mustJSON(putResp.Config))
 		cfgRec.Set("applied_config", mustJSON(putResp.Config))
-		if payload.AuthSecretID != "" {
-			cfgRec.Set("auth_token", payload.AuthSecretID)
-			cfgRec.Set("applied_auth_token", payload.AuthSecretID)
+		if resolvedSecID != "" {
+			cfgRec.Set("auth_token", resolvedSecID)
+			cfgRec.Set("applied_auth_token", resolvedSecID)
 		}
 		cfgRec.Set("applied_version", putResp.Version)
 		cfgRec.Set("last_applied_at", s.now().UTC().Format(time.RFC3339))
 		_ = s.app.Save(cfgRec)
 	}
+	if s.snapshots != nil {
+		if appliedPayload, mErr := json.Marshal(encryptedFRPSSnapshotPayload{
+			Configured:   true,
+			Version:      putResp.Version,
+			Config:       putResp.Config,
+			AuthToken:    tok,
+			AuthSecretID: resolvedSecID,
+			CapturedAt:   s.now().UTC().Format(time.RFC3339),
+		}); mErr == nil {
+			appliedNow := s.now().UTC()
+			_, _, _ = s.snapshots.Save(ctx, snapshot.SaveInput{
+				Module:    ReconcilerModuleName,
+				Target:    frpsSnapshotTarget(agentID),
+				Content:   string(appliedPayload),
+				Encrypted: true,
+				CreatedBy: SystemActorAgent,
+				AppliedAt: &appliedNow,
+				Note:      fmt.Sprintf("applied v%s (rollback)", putResp.Version),
+			})
+		}
+	}
+	_ = s.updateAgentRuntimeCols(agentID, map[string]any{
+		"status":           StatusOnline,
+		"last_error":       "",
+		"last_seen":        s.now().UTC().Format(time.RFC3339),
+		"last_frps_status": mustJSON(putResp.Status),
+	})
 	s.notifyFRPSConfigApplied(ctx, agentID)
 	return nil
+}
+
+func extractBeforeVersion(before any) string {
+	switch v := before.(type) {
+	case frpsReconcileState:
+		return strings.TrimSpace(v.Version)
+	case *frpsReconcileState:
+		if v != nil {
+			return strings.TrimSpace(v.Version)
+		}
+	case map[string]any:
+		if s, ok := v["version"].(string); ok {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func (s *Service) resolveOrCreateFRPSecretForToken(ctx context.Context, rec *coreRecordAlias, cfgRec *coreRecordAlias, preferredSecID, tokenPlain string) string {
+	candidates := []string{
+		strings.TrimSpace(preferredSecID),
+		strings.TrimSpace(cfgRec.GetString("applied_auth_token")),
+		strings.TrimSpace(cfgRec.GetString("auth_token")),
+	}
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if plain, rErr := s.secrets.Resolve(secret.WithCaller(ctx, ReconcilerModuleName), cand); rErr == nil && strings.TrimSpace(plain) == tokenPlain {
+			return cand
+		}
+	}
+	created, cErr := s.secrets.Create(ctx, SystemActorAgent, "", secret.CreateInput{
+		Name:        fmt.Sprintf("agent-%s-frps-token-%s", sanitizeSecretNamePart(rec.GetString("name")), shortRandHex(4)),
+		Kind:        secret.KindFRP,
+		Description: "Restored by agent frps rollback",
+		Value:       tokenPlain,
+	})
+	if cErr != nil {
+		return ""
+	}
+	return created.ID
 }
 
 // PreviewFRPSConfig 生成 frps 配置推送预览计划（不修改 agent，token 仅显示状态标签）。
@@ -324,6 +455,10 @@ func (s *Service) PreviewFRPSConfig(ctx context.Context, agentID string) (*FRPSP
 }
 
 func (s *Service) buildApplyPlan(ctx context.Context, agentID string) (*FRPSPlanPreview, *reconcile.Plan, error) {
+	// S1: 预览路径可能触发 pending_token 自动恢复，必须持有 per-agent 锁避免与 Poll/Rotate 竞态。
+	unlock := s.lockAgent(agentID)
+	defer unlock()
+
 	rec, err := s.findAgentRecord(agentID)
 	if err != nil {
 		return nil, nil, err
@@ -356,7 +491,7 @@ func (s *Service) buildApplyPlan(ctx context.Context, agentID string) (*FRPSPlan
 	if !live.AuthTokenSet {
 		tokenStatus = "set"
 	} else {
-		prevToken := s.loadPreviousAppliedToken(ctx, agentID, cfgRec)
+		prevToken, _ := s.loadPreviousAppliedToken(ctx, agentID, cfgRec, live.Version)
 		if prevToken == "" || prevToken != strings.TrimSpace(desiredTokenPlain) {
 			tokenStatus = "changed"
 		}
@@ -435,6 +570,10 @@ func (s *Service) PreviewRevertFRPSConfig(ctx context.Context, agentID, snapshot
 	if s.snapshots == nil {
 		return nil, errors.New("snapshot service is unavailable")
 	}
+	// S1: 预览回滚路径可能触发 pending_token 自动恢复，必须持有 per-agent 锁。
+	unlock := s.lockAgent(agentID)
+	defer unlock()
+
 	rec, err := s.findAgentRecord(agentID)
 	if err != nil {
 		return nil, err
@@ -463,7 +602,7 @@ func (s *Service) PreviewRevertFRPSConfig(ctx context.Context, agentID, snapshot
 		return nil, err
 	}
 	cfgRec, _ := s.findOrInitFRPSConfigRecord(agentID)
-	prevToken := s.loadPreviousAppliedToken(ctx, agentID, cfgRec)
+	prevToken, _ := s.loadPreviousAppliedToken(ctx, agentID, cfgRec, live.Version)
 	tokenStatus := "unchanged"
 	if !live.AuthTokenSet {
 		tokenStatus = "set"
@@ -593,30 +732,31 @@ func (s *Service) ListFRPSSnapshots(ctx context.Context, agentID string) ([]snap
 	return s.snapshots.List(ctx, frpsSnapshotTarget(agentID))
 }
 
-func (s *Service) loadPreviousAppliedToken(ctx context.Context, agentID string, cfgRec *coreRecordAlias) string {
-	if s.snapshots != nil {
+// loadPreviousAppliedToken 优先按 applied_auth_token 读取当前已生效版本的 token 与密钥 ID（M1），
+// 仅当 applied_auth_token 为空或版本不一致时才按精确版本号匹配历史加密快照。
+func (s *Service) loadPreviousAppliedToken(ctx context.Context, agentID string, cfgRec *coreRecordAlias, liveVersion string) (string, string) {
+	if cfgRec != nil {
+		appliedVer := strings.TrimSpace(cfgRec.GetString("applied_version"))
+		secID := strings.TrimSpace(cfgRec.GetString("applied_auth_token"))
+		if secID != "" && (liveVersion == "" || appliedVer == liveVersion) {
+			if plain, err := s.secrets.Resolve(secret.WithCaller(ctx, ReconcilerModuleName), secID); err == nil && strings.TrimSpace(plain) != "" {
+				return strings.TrimSpace(plain), secID
+			}
+		}
+	}
+	if s.snapshots != nil && strings.TrimSpace(liveVersion) != "" {
 		if snaps, err := s.snapshots.List(ctx, frpsSnapshotTarget(agentID)); err == nil && len(snaps) > 0 {
 			for _, sn := range snaps {
-				if strings.HasPrefix(sn.Note, "applied ") {
-					if _, raw, dErr := s.snapshots.GetDecrypted(ctx, sn.ID); dErr == nil {
-						var p encryptedFRPSSnapshotPayload
-						if json.Unmarshal([]byte(raw), &p) == nil && p.AuthToken != "" {
-							return p.AuthToken
-						}
+				if _, raw, dErr := s.snapshots.GetDecrypted(ctx, sn.ID); dErr == nil {
+					var p encryptedFRPSSnapshotPayload
+					if json.Unmarshal([]byte(raw), &p) == nil && p.Configured && p.Version == liveVersion && strings.TrimSpace(p.AuthToken) != "" {
+						return strings.TrimSpace(p.AuthToken), strings.TrimSpace(p.AuthSecretID)
 					}
-					break
 				}
 			}
 		}
 	}
-	if cfgRec != nil {
-		if secID := strings.TrimSpace(cfgRec.GetString("applied_auth_token")); secID != "" {
-			if plain, err := s.secrets.Resolve(secret.WithCaller(ctx, ReconcilerModuleName), secID); err == nil {
-				return strings.TrimSpace(plain)
-			}
-		}
-	}
-	return ""
+	return "", ""
 }
 
 func (s *Service) hasSnapshotForVersion(ctx context.Context, agentID, version string) bool {

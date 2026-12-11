@@ -34,6 +34,7 @@ const (
 	CandidateStatusOpen          = "open"
 	CandidateStatusBlocked       = "blocked"
 	CandidateStatusSkippedInUse  = "skipped_in_use"
+	CandidateStatusSkipped       = "skipped" // M3: agent 总超时截断导致未测，绝不误判为 blocked
 	CandidateStatusNonceMismatch = "nonce_mismatch"
 	CandidateStatusUnreachable   = "unreachable"
 	CandidateStatusNoRouteFamily = "no_route_family"
@@ -41,6 +42,7 @@ const (
 	CandidateStatusBindError     = "bind_error"
 
 	DefaultCandidateListenTimeout = 30 * time.Second
+	maxCandidateConnsPerPort      = 16 // S3: 临时监听单端口最大受理连接数上限，防止 30s 窗口内被扫描打满 goroutine
 )
 
 // DefaultCandidatePorts 为 §4.2 默认候选入站端口列表。
@@ -51,6 +53,8 @@ var (
 	ErrInboundInvalid = errors.New("invalid inbound probe request")
 	// ErrNoAgentAvailable 表示尚未配置可用的在线 VPS agent。
 	ErrNoAgentAvailable = errors.New("no VPS agent configured")
+	// ErrCandidateCheckInProgress 表示当前已有候选端口检查正在执行（S3）。
+	ErrCandidateCheckInProgress = errors.New("candidate port check is already in progress")
 )
 
 // InboundAgentInfo 描述可用于入站探测的 VPS agent 摘要。
@@ -437,6 +441,12 @@ func (s *Service) buildInboundReport(ctx context.Context, profile *Profile, prev
 //   - 临时监听绑定到具体的 <target_ip>:<port>（最长 30s，探测完立即关闭，绝不抢占已占用端口）；
 //   - 常量时间比对随机 nonce，结果写入最新诊断环境画像。
 func (s *Service) RunCandidatePortCheck(ctx context.Context, actor, ip string, in CandidatePortCheckInput) (*CandidatePortsReport, error) {
+	// S3: 全局互斥，避免并发两次检查互相把临时监听端口误判为 skipped_in_use。
+	if !s.candidateCheckMu.TryLock() {
+		return nil, ErrCandidateCheckInProgress
+	}
+	defer s.candidateCheckMu.Unlock()
+
 	prober, _, _, listenTCP, listenTimeout := s.getInboundDeps()
 	if prober == nil {
 		return nil, ErrNoAgentAvailable
@@ -528,12 +538,29 @@ func (s *Service) RunCandidatePortCheck(ctx context.Context, actor, ip string, i
 		wg.Add(1)
 		go func(l net.Listener, expectedNonce string) {
 			defer wg.Done()
+			connSem := make(chan struct{}, maxCandidateConnsPerPort)
+			accepted := 0
 			for {
 				conn, aErr := l.Accept()
 				if aErr != nil {
 					return
 				}
+				accepted++
+				if accepted > maxCandidateConnsPerPort {
+					_ = conn.Close()
+					_ = l.Close()
+					return
+				}
+				select {
+				case connSem <- struct{}{}:
+				default:
+					_ = conn.Close()
+					continue
+				}
+				wg.Add(1)
 				go func(c net.Conn) {
+					defer wg.Done()
+					defer func() { <-connSem }()
 					defer func() { _ = c.Close() }()
 					_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
 					_, _ = io.WriteString(c, agentproto.NonceLinePrefix+expectedNonce+"\n")
@@ -684,7 +711,8 @@ func ClassifyCandidateProbeResult(res agentproto.ProbeResult, expectedNonce stri
 	}
 	switch res.Status {
 	case agentproto.ProbeStatusOpen:
-		if expectedNonce != "" && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(res.Nonce)), []byte(expectedNonce)) == 1 {
+		prefixOK := res.NonceMatched == nil || *res.NonceMatched
+		if prefixOK && expectedNonce != "" && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(res.Nonce)), []byte(expectedNonce)) == 1 {
 			out.Status = CandidateStatusOpen
 			out.NonceMatched = true
 		} else {
@@ -692,6 +720,10 @@ func ClassifyCandidateProbeResult(res agentproto.ProbeResult, expectedNonce stri
 			out.NonceMatched = false
 			out.Reason = "port answered TCP connection but nonce did not match (possible middlebox or different service)"
 		}
+	case agentproto.ProbeStatusSkipped:
+		// M3: 外层探测截止时间触发跳过属于「未测」，绝不判为 blocked 污染环境画像。
+		out.Status = CandidateStatusSkipped
+		out.Reason = "probe skipped because overall request deadline expired (untested)"
 	case agentproto.ProbeStatusRefused, agentproto.ProbeStatusTimeout:
 		out.Status = CandidateStatusBlocked
 		out.Reason = fmt.Sprintf("port blocked or unreachable (%s)", res.Status)

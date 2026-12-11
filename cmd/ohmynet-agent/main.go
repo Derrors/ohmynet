@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
@@ -57,6 +58,31 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  version    Print agent version, embedded frp version, and probe flag status")
 }
 
+type selfAddrList []netip.Addr
+
+func (s *selfAddrList) String() string {
+	parts := make([]string, 0, len(*s))
+	for _, a := range *s {
+		parts = append(parts, a.String())
+	}
+	return strings.Join(parts, ",")
+}
+
+func (s *selfAddrList) Set(value string) error {
+	for _, part := range strings.Split(value, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		addr, err := agentd.ParseSelfAddr(part)
+		if err != nil {
+			return err
+		}
+		*s = append(*s, addr)
+	}
+	return nil
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	var (
@@ -64,11 +90,13 @@ func runServe(args []string) error {
 		listenAddr          string
 		frpsBindAddr        string
 		allowPrivateTargets bool
+		selfAddrs           selfAddrList
 	)
 	fs.StringVar(&dataDir, "data", "./agent-data", "directory for agent state file (0700)")
 	fs.StringVar(&listenAddr, "listen", "0.0.0.0:9443", "HTTPS TLS 1.3 listen address")
 	fs.StringVar(&frpsBindAddr, "frps-bind-addr", "0.0.0.0", "bind address for embedded frps (not modifiable via API)")
 	fs.BoolVar(&allowPrivateTargets, "allow-private-probe-targets", false, "TEST ONLY: allow probing private/loopback targets")
+	fs.Var(&selfAddrs, "self-addr", "VPS own public IP address(es) to exclude from probes and expose in /v1/info (repeatable; required in Docker bridge deployments)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -80,6 +108,7 @@ func runServe(args []string) error {
 		FRPSBindAddr:        frpsBindAddr,
 		Version:             version.Version,
 		AllowPrivateTargets: allowPrivateTargets,
+		SelfAddrs:           selfAddrs,
 		Logger:              logger,
 	})
 	if err != nil {
@@ -93,6 +122,9 @@ func runServe(args []string) error {
 	fmt.Printf("SPKI_SHA256=%s\n", srv.SPKIFingerprint())
 	if allowPrivateTargets {
 		fmt.Printf("WARNING: allow_private_probe_targets=true (FOR ISOLATED TEST ENVIRONMENTS ONLY)\n")
+	}
+	if srv.InContainer() && !srv.SelfAddrConfigured() {
+		fmt.Printf("WARNING: running in container without --self-addr; pass --self-addr <VPS_PUBLIC_IP> to prevent hairpin self-probing\n")
 	}
 	if code := srv.InitialPairCode(); code != "" {
 		fmt.Printf("PAIR_CODE=%s\n", code)

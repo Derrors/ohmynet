@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -22,7 +23,8 @@ import (
 
 const (
 	defaultAuthFailLimitPerMin = 20
-	defaultProbeLimitPerMin    = 6 // §4.1：每个 token 每分钟最多 6 次探测请求
+	defaultAuthFailMaxKeys     = 4096 // M4: 认证失败限速表上限
+	defaultProbeLimitPerMin    = 6    // §4.1：每个 token 每分钟最多 6 次探测请求
 	defaultHandlerTimeout      = 15 * time.Second
 )
 
@@ -33,9 +35,13 @@ type ServerConfig struct {
 	FRPSBindAddr        string
 	Version             string
 	AllowPrivateTargets bool
+	SelfAddrs           []netip.Addr // M2: 通过 --self-addr 声明的宿主机自身地址
+	InContainerFn       func() bool  // M2: 检测是否运行在容器内（可测试注入）
+	MaxProbeConcurrency int          // M3: 并发探测上限（默认 8）
 	Logger              *slog.Logger
 	Now                 func() time.Time
 	AuthFailLimitPerMin int
+	AuthFailMaxKeys     int
 	ProbeLimitPerMin    int
 	OwnIPsFn            func() []netip.Addr
 	HasFamilyFn         func(ipv6 bool) bool
@@ -43,13 +49,14 @@ type ServerConfig struct {
 
 // Server 为 ohmynet-agent 的完整运行实例（HTTPS TLS 1.3 API + 内嵌 frps + 入站探测）。
 type Server struct {
-	cfg       ServerConfig
-	store     *StateStore
-	frps      *FRPSManager
-	prober    *Prober
-	logger    *slog.Logger
-	now       func() time.Time
-	startedAt time.Time
+	cfg           ServerConfig
+	store         *StateStore
+	frps          *FRPSManager
+	prober        *Prober
+	logger        *slog.Logger
+	now           func() time.Time
+	inContainerFn func() bool
+	startedAt     time.Time
 
 	authFailLimiter *slidingWindowLimiter
 	probeLimiter    *slidingWindowLimiter
@@ -60,6 +67,11 @@ type Server struct {
 	closed     bool
 
 	initialPairCode string
+
+	// B1: 仅追踪本进程签发/确认过的客户端凭据，换发或吊销后及时移出擦除列表。
+	scrubTrackMu         sync.Mutex
+	activeTokenByClient  map[string]string
+	pendingTokenByClient map[string]string
 }
 
 // NewServer 初始化状态存储、内嵌 frps 管理器、探测器与 HTTPS TLS 1.3 路由器。
@@ -79,8 +91,15 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.AuthFailLimitPerMin <= 0 {
 		cfg.AuthFailLimitPerMin = defaultAuthFailLimitPerMin
 	}
+	if cfg.AuthFailMaxKeys <= 0 {
+		cfg.AuthFailMaxKeys = defaultAuthFailMaxKeys
+	}
 	if cfg.ProbeLimitPerMin <= 0 {
 		cfg.ProbeLimitPerMin = defaultProbeLimitPerMin
+	}
+	inContainerFn := cfg.InContainerFn
+	if inContainerFn == nil {
+		inContainerFn = defaultInContainer
 	}
 
 	store, initialCode, err := OpenStateStore(cfg.DataDir, cfg.Now)
@@ -96,21 +115,26 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		AllowPrivateTargets: cfg.AllowPrivateTargets,
 		FRPS:                frpsMgr,
 		Logger:              cfg.Logger,
+		SelfAddrs:           cfg.SelfAddrs,
+		MaxConcurrency:      cfg.MaxProbeConcurrency,
 		OwnIPsFn:            cfg.OwnIPsFn,
 		HasFamilyFn:         cfg.HasFamilyFn,
 	})
 
 	s := &Server{
-		cfg:             cfg,
-		store:           store,
-		frps:            frpsMgr,
-		prober:          prober,
-		logger:          cfg.Logger,
-		now:             cfg.Now,
-		startedAt:       cfg.Now().UTC(),
-		authFailLimiter: newSlidingWindowLimiter(cfg.AuthFailLimitPerMin, time.Minute, cfg.Now),
-		probeLimiter:    newSlidingWindowLimiter(cfg.ProbeLimitPerMin, time.Minute, cfg.Now),
-		initialPairCode: initialCode,
+		cfg:                  cfg,
+		store:                store,
+		frps:                 frpsMgr,
+		prober:               prober,
+		logger:               cfg.Logger,
+		now:                  cfg.Now,
+		inContainerFn:        inContainerFn,
+		startedAt:            cfg.Now().UTC(),
+		authFailLimiter:      newSlidingWindowLimiter(cfg.AuthFailLimitPerMin, time.Minute, cfg.AuthFailMaxKeys, cfg.Now),
+		probeLimiter:         newSlidingWindowLimiter(cfg.ProbeLimitPerMin, time.Minute, defaultAuthFailMaxKeys, cfg.Now),
+		initialPairCode:      initialCode,
+		activeTokenByClient:  make(map[string]string),
+		pendingTokenByClient: make(map[string]string),
 	}
 
 	mux := http.NewServeMux()
@@ -168,10 +192,23 @@ func (s *Server) Addr() string {
 	return s.listener.Addr().String()
 }
 
+// InContainer 返回 agent 当前是否运行在容器环境中（M2）。
+func (s *Server) InContainer() bool {
+	return s.inContainerFn()
+}
+
+// SelfAddrConfigured 返回是否通过 --self-addr 配置了自身地址（M2）。
+func (s *Server) SelfAddrConfigured() bool {
+	return len(s.cfg.SelfAddrs) > 0
+}
+
 // Start 启动内嵌 frps（若已有配置）与仅 HTTPS TLS 1.3 的监听服务（非阻塞，后台运行）。
 func (s *Server) Start() error {
 	if s.cfg.AllowPrivateTargets {
 		s.logger.Warn("SECURITY WARNING: --allow-private-probe-targets is ENABLED; for isolated test environments ONLY!")
+	}
+	if s.inContainerFn() && len(s.cfg.SelfAddrs) == 0 {
+		s.logger.Warn("SECURITY WARNING: running inside a container without --self-addr; host public IPs cannot be excluded from probe targets. Pass --self-addr <VPS_PUBLIC_IP>.")
 	}
 	if err := s.frps.StartIfConfigured(); err != nil {
 		s.logger.Error("failed to start embedded frps from saved config", "error", ScrubLogText(err.Error()))
@@ -229,21 +266,20 @@ func (s *Server) wrapCommon(next http.Handler) http.Handler {
 
 func (s *Server) requireAuth(next func(w http.ResponseWriter, r *http.Request, clientID string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		srcIP := clientIPFromRemoteAddr(r.RemoteAddr)
-		if !s.authFailLimiter.PeekAllowed(srcIP) {
-			writeJSON(w, http.StatusTooManyRequests, agentproto.ErrorResponse{
-				Code:    "rate_limited",
-				Message: "too many authentication failures",
-			})
-			return
-		}
+		// M4: 先校验 token；持有有效 token 的请求不受认证失败限速影响（避免共享 NAT/docker-proxy 下被攻击者连带锁死）。
+		// B1: 绝不在校验前把未认证请求头加入 logScrubWords。
 		tok := extractBearerToken(r.Header.Get("Authorization"))
-		if tok != "" {
-			RegisterLogScrubSecret(tok)
-		}
 		clientID, err := s.store.AuthenticateActive(tok)
 		if err != nil {
-			s.authFailLimiter.Record(srcIP)
+			srcIP := clientIPFromRemoteAddr(r.RemoteAddr)
+			rateKey := rateLimitIPKey(srcIP)
+			if !s.authFailLimiter.Allow(rateKey) {
+				writeJSON(w, http.StatusTooManyRequests, agentproto.ErrorResponse{
+					Code:    "rate_limited",
+					Message: "too many authentication failures",
+				})
+				return
+			}
 			s.logger.Warn("agent auth failed", "remote_ip", srcIP, "path", r.URL.Path)
 			writeJSON(w, http.StatusUnauthorized, agentproto.ErrorResponse{
 				Code:    "unauthorized",
@@ -257,13 +293,7 @@ func (s *Server) requireAuth(next func(w http.ResponseWriter, r *http.Request, c
 
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	srcIP := clientIPFromRemoteAddr(r.RemoteAddr)
-	if !s.authFailLimiter.PeekAllowed(srcIP) {
-		writeJSON(w, http.StatusTooManyRequests, agentproto.ErrorResponse{
-			Code:    "rate_limited",
-			Message: "too many pairing attempts",
-		})
-		return
-	}
+	rateKey := rateLimitIPKey(srcIP)
 	body, err := readStrictBody(r)
 	if err != nil {
 		writeBodyReadError(w, err)
@@ -277,13 +307,16 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if req.PairCode != "" {
-		RegisterLogScrubSecret(req.PairCode)
-	}
-
+	// B1: 绝不在校验前登记请求提交的 pair_code；只有 agent 自己签发的 token 才进入擦除列表。
 	clientID, tok, err := s.store.Pair(req.PairCode, req.ClientName)
 	if err != nil {
-		s.authFailLimiter.Record(srcIP)
+		if !s.authFailLimiter.Allow(rateKey) {
+			writeJSON(w, http.StatusTooManyRequests, agentproto.ErrorResponse{
+				Code:    "rate_limited",
+				Message: "too many pairing attempts",
+			})
+			return
+		}
 		s.logger.Warn("agent pairing rejected", "remote_ip", srcIP)
 		writeJSON(w, http.StatusUnauthorized, agentproto.ErrorResponse{
 			Code:    "invalid_pair_code",
@@ -291,7 +324,16 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// 配对成功：作废初始配对码擦除条目并登记新签发的长期 token（B1）。
+	s.scrubTrackMu.Lock()
+	if s.initialPairCode != "" {
+		UnregisterLogScrubSecret(s.initialPairCode)
+		s.initialPairCode = ""
+	}
+	s.activeTokenByClient[clientID] = tok
 	RegisterLogScrubSecret(tok)
+	s.scrubTrackMu.Unlock()
+
 	s.logger.Info("agent paired new control plane client", "client_id", clientID, "remote_ip", srcIP)
 	writeJSON(w, http.StatusOK, agentproto.PairResponse{
 		Token:     tok,
@@ -320,6 +362,8 @@ func (s *Server) buildInfo() agentproto.InfoResponse {
 		PublicIPs:                s.prober.PublicIPs(),
 		Capabilities:             []string{"frps_config", "frps_status", "probe_tcp", "probe_tls", "probe_nonce", "probe_frps_port", "token_rotate_v1"},
 		AllowPrivateProbeTargets: s.cfg.AllowPrivateTargets,
+		SelfAddrConfigured:       len(s.cfg.SelfAddrs) > 0,
+		InContainer:              s.inContainerFn(),
 	}
 }
 
@@ -356,9 +400,6 @@ func (s *Server) handlePutFRPSConfig(w http.ResponseWriter, r *http.Request, cli
 			Message: "frps config contains unknown or invalid fields",
 		})
 		return
-	}
-	if req.AuthToken != nil && *req.AuthToken != "" {
-		RegisterLogScrubSecret(*req.AuthToken)
 	}
 
 	newVer, status, err := s.frps.ApplyConfig(ifMatch, req.Config, req.AuthToken)
@@ -433,13 +474,28 @@ func (s *Server) handleProbe(w http.ResponseWriter, r *http.Request, clientID st
 func (s *Server) handleTokenRotate(w http.ResponseWriter, _ *http.Request, clientID string) {
 	newTok, exp, err := s.store.RotateToken(clientID)
 	if err != nil {
-		writeJSON(w, http.StatusUnauthorized, agentproto.ErrorResponse{
-			Code:    "unauthorized",
-			Message: "failed to rotate token",
+		if errors.Is(err, ErrUnauthorized) {
+			writeJSON(w, http.StatusUnauthorized, agentproto.ErrorResponse{
+				Code:    "unauthorized",
+				Message: "failed to rotate token",
+			})
+			return
+		}
+		s.logger.Error("failed to persist rotated token", "client_id", clientID, "error", ScrubLogText(err.Error()))
+		writeJSON(w, http.StatusInternalServerError, agentproto.ErrorResponse{
+			Code:    "internal_error",
+			Message: "failed to persist rotated token",
 		})
 		return
 	}
+	s.scrubTrackMu.Lock()
+	if oldPend := s.pendingTokenByClient[clientID]; oldPend != "" && oldPend != newTok {
+		UnregisterLogScrubSecret(oldPend)
+	}
+	s.pendingTokenByClient[clientID] = newTok
 	RegisterLogScrubSecret(newTok)
+	s.scrubTrackMu.Unlock()
+
 	s.logger.Info("issued pending rotated token", "client_id", clientID, "expires_at", exp.Format(time.RFC3339))
 	writeJSON(w, http.StatusOK, agentproto.TokenRotateResponse{
 		Token:     newTok,
@@ -447,42 +503,80 @@ func (s *Server) handleTokenRotate(w http.ResponseWriter, _ *http.Request, clien
 	})
 }
 
-// handleTokenConfirm 必须使用待确认的新 token 进行 Bearer 认证（Q4 #3）。
+// handleTokenConfirm 必须使用待确认的新 token 进行 Bearer 认证（Q4 #3、B1、M4、M7）。
 func (s *Server) handleTokenConfirm(w http.ResponseWriter, r *http.Request) {
-	srcIP := clientIPFromRemoteAddr(r.RemoteAddr)
-	if !s.authFailLimiter.PeekAllowed(srcIP) {
-		writeJSON(w, http.StatusTooManyRequests, agentproto.ErrorResponse{
-			Code:    "rate_limited",
-			Message: "too many authentication failures",
-		})
-		return
-	}
+	// M4 / B1: 先校验 pending token，不在校验前登记擦除列表，也不让失败限速误伤有效待确认 token。
 	tok := extractBearerToken(r.Header.Get("Authorization"))
-	if tok != "" {
-		RegisterLogScrubSecret(tok)
-	}
 	clientID, err := s.store.ConfirmToken(tok)
 	if err != nil {
-		s.authFailLimiter.Record(srcIP)
-		s.logger.Warn("agent token confirm failed", "remote_ip", srcIP)
-		writeJSON(w, http.StatusUnauthorized, agentproto.ErrorResponse{
-			Code:    "invalid_pending_token",
-			Message: ErrInvalidPendingToken.Error(),
+		if errors.Is(err, ErrInvalidPendingToken) {
+			srcIP := clientIPFromRemoteAddr(r.RemoteAddr)
+			rateKey := rateLimitIPKey(srcIP)
+			if !s.authFailLimiter.Allow(rateKey) {
+				writeJSON(w, http.StatusTooManyRequests, agentproto.ErrorResponse{
+					Code:    "rate_limited",
+					Message: "too many authentication failures",
+				})
+				return
+			}
+			s.logger.Warn("agent token confirm failed", "remote_ip", srcIP)
+			writeJSON(w, http.StatusUnauthorized, agentproto.ErrorResponse{
+				Code:    "invalid_pending_token",
+				Message: ErrInvalidPendingToken.Error(),
+			})
+			return
+		}
+		// M7: 写盘失败等内部错误返回 500，绝不映射为 invalid_pending_token，防止控制面误删待确认密钥。
+		s.logger.Error("agent token confirm internal error", "error", ScrubLogText(err.Error()))
+		writeJSON(w, http.StatusInternalServerError, agentproto.ErrorResponse{
+			Code:    "internal_error",
+			Message: "failed to persist token confirmation",
 		})
 		return
 	}
+
+	// B1: 确认成功后移除旧活跃 token 并保留新活跃 token。
+	s.scrubTrackMu.Lock()
+	if oldActive := s.activeTokenByClient[clientID]; oldActive != "" && oldActive != tok {
+		UnregisterLogScrubSecret(oldActive)
+	}
+	delete(s.pendingTokenByClient, clientID)
+	s.activeTokenByClient[clientID] = tok
+	RegisterLogScrubSecret(tok)
+	s.scrubTrackMu.Unlock()
+
 	s.logger.Info("confirmed rotated token; previous token revoked", "client_id", clientID)
 	writeJSON(w, http.StatusOK, agentproto.TokenConfirmResponse{Confirmed: true})
 }
 
 func (s *Server) handleTokenRevoke(w http.ResponseWriter, _ *http.Request, clientID string) {
 	if err := s.store.RevokeClient(clientID); err != nil {
-		writeJSON(w, http.StatusUnauthorized, agentproto.ErrorResponse{
-			Code:    "unauthorized",
-			Message: "failed to revoke token",
+		if errors.Is(err, ErrUnauthorized) {
+			writeJSON(w, http.StatusUnauthorized, agentproto.ErrorResponse{
+				Code:    "unauthorized",
+				Message: "failed to revoke token",
+			})
+			return
+		}
+		s.logger.Error("failed to persist token revocation", "client_id", clientID, "error", ScrubLogText(err.Error()))
+		writeJSON(w, http.StatusInternalServerError, agentproto.ErrorResponse{
+			Code:    "internal_error",
+			Message: "failed to persist token revocation",
 		})
 		return
 	}
+	// B1: 吊销后从擦除列表中移除该客户端的活跃与待确认 token。
+	s.scrubTrackMu.Lock()
+	if oldActive := s.activeTokenByClient[clientID]; oldActive != "" {
+		UnregisterLogScrubSecret(oldActive)
+		delete(s.activeTokenByClient, clientID)
+	}
+	if oldPend := s.pendingTokenByClient[clientID]; oldPend != "" {
+		UnregisterLogScrubSecret(oldPend)
+		delete(s.pendingTokenByClient, clientID)
+	}
+	s.scrubTrackMu.Unlock()
+
 	s.logger.Info("revoked paired client token", "client_id", clientID)
 	writeJSON(w, http.StatusOK, agentproto.TokenRevokeResponse{Revoked: true})
 }
@@ -531,23 +625,63 @@ func clientIPFromRemoteAddr(remote string) string {
 	return host
 }
 
-type slidingWindowLimiter struct {
-	mu     sync.Mutex
-	limit  int
-	window time.Duration
-	now    func() time.Time
-	events map[string][]time.Time
+// rateLimitIPKey 对来源 IP 归一化：IPv6 按 /64 前缀聚合，防止通过切换子网内地址绕过限速或撑爆内存（M4）。
+func rateLimitIPKey(rawIP string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+	if err != nil {
+		return strings.TrimSpace(rawIP)
+	}
+	clean := addr.Unmap().WithZone("")
+	if clean.Is6() {
+		return netip.PrefixFrom(clean, 64).Masked().String()
+	}
+	return clean.String()
 }
 
-func newSlidingWindowLimiter(limit int, window time.Duration, now func() time.Time) *slidingWindowLimiter {
+// defaultInContainer 检测进程是否运行在容器环境中（M2）。
+func defaultInContainer() bool {
+	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
+		if _, err := os.Stat(marker); err == nil {
+			return true
+		}
+	}
+	raw, err := os.ReadFile("/proc/1/cgroup")
+	if err != nil {
+		return false
+	}
+	lower := strings.ToLower(string(raw))
+	for _, kw := range []string{"docker", "containerd", "kubepods", "podman", "lxc"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+type slidingWindowLimiter struct {
+	mu        sync.Mutex
+	limit     int
+	window    time.Duration
+	maxKeys   int
+	now       func() time.Time
+	lastSweep time.Time
+	events    map[string][]time.Time
+}
+
+func newSlidingWindowLimiter(limit int, window time.Duration, maxKeys int, now func() time.Time) *slidingWindowLimiter {
 	if now == nil {
 		now = time.Now
 	}
+	if maxKeys <= 0 {
+		maxKeys = defaultAuthFailMaxKeys
+	}
 	return &slidingWindowLimiter{
-		limit:  limit,
-		window: window,
-		now:    now,
-		events: make(map[string][]time.Time),
+		limit:     limit,
+		window:    window,
+		maxKeys:   maxKeys,
+		now:       now,
+		lastSweep: now(),
+		events:    make(map[string][]time.Time),
 	}
 }
 
@@ -567,30 +701,56 @@ func (l *slidingWindowLimiter) pruneLocked(key string, cutoff time.Time) []time.
 	return keep
 }
 
-func (l *slidingWindowLimiter) PeekAllowed(key string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	cutoff := l.now().Add(-l.window)
-	keep := l.pruneLocked(key, cutoff)
-	return len(keep) < l.limit
-}
-
-func (l *slidingWindowLimiter) Record(key string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := l.now()
-	keep := l.pruneLocked(key, now.Add(-l.window))
-	l.events[key] = append(keep, now)
+// sweepLocked 定期清理全部已过期键；若仍超过 maxKeys 上限，则淘汰最久未活跃的键（M4）。
+func (l *slidingWindowLimiter) sweepLocked(now time.Time, cutoff time.Time, needRoomFor string) {
+	if now.Sub(l.lastSweep) >= l.window || len(l.events) >= l.maxKeys {
+		for k := range l.events {
+			l.pruneLocked(k, cutoff)
+		}
+		l.lastSweep = now
+	}
+	if _, exists := l.events[needRoomFor]; exists {
+		return
+	}
+	for len(l.events) >= l.maxKeys {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, ts := range l.events {
+			if len(ts) == 0 {
+				oldestKey = k
+				break
+			}
+			last := ts[len(ts)-1]
+			if first || last.Before(oldestTime) {
+				first = false
+				oldestKey = k
+				oldestTime = last
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(l.events, oldestKey)
+	}
 }
 
 func (l *slidingWindowLimiter) Allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	keep := l.pruneLocked(key, now.Add(-l.window))
+	cutoff := now.Add(-l.window)
+	l.sweepLocked(now, cutoff, key)
+	keep := l.pruneLocked(key, cutoff)
 	if len(keep) >= l.limit {
 		return false
 	}
 	l.events[key] = append(keep, now)
 	return true
+}
+
+func (l *slidingWindowLimiter) Len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.events)
 }

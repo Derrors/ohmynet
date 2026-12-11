@@ -72,7 +72,12 @@ services:
       - --data=/data
       - --listen=0.0.0.0:9443
       - --frps-bind-addr=0.0.0.0
+      - --self-addr=203.0.113.10
+      # 若 VPS 同时具有公网 IPv6，请重复传入 --self-addr：
+      # - --self-addr=2001:db8::10
 ```
+
+> **重要（Docker bridge 模式必配 `--self-addr`）**：在容器 bridge 网络中，进程只能看到容器自身的私网网卡地址，无法自动识别宿主机公网 IP。请务必通过 `--self-addr` 传入 VPS 的全部公网 IPv4/IPv6 地址（可重复指定），既用于 `/v1/info` 上报公网能力，也用于防止探测接口经 hairpin 访问宿主机上的其他端口。若容器内未配置 `--self-addr`，启动日志与 `ohmynet` UI 均会给出安全警告。
 
 > 说明：若需要让内嵌 `frps` 监听 1024 以下的特权端口（如 `443`），可仅追加 `cap_add: [NET_BIND_SERVICE]`，不要授予 `NET_ADMIN` 或以 `root` 运行。
 

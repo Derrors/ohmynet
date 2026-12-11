@@ -448,3 +448,83 @@ func (l *closeTrackingListener) Close() error {
 	l.closed.Store(true)
 	return l.Listener.Close()
 }
+
+// TestCandidatePortSkippedNonceMismatchAndConcurrentMutex 回归验证 M3、M6 与 S3：
+// 1. M3: ProbeStatusSkipped 归类为 CandidateStatusSkipped（未测），绝不误判为 CandidateStatusBlocked；
+// 2. M6: open + nonce_matched=false 归类为 CandidateStatusNonceMismatch；
+// 3. S3: 并发第二次 RunCandidatePortCheck 返回 ErrCandidateCheckInProgress（而非把第一次监听端口误判为 skipped_in_use）。
+func TestCandidatePortSkippedNonceMismatchAndConcurrentMutex(t *testing.T) {
+	// M3: skipped -> CandidateStatusSkipped (untested, NOT blocked)
+	skippedRes := netdiag.ClassifyCandidateProbeResult(agentproto.ProbeResult{
+		Port:   8443,
+		Mode:   agentproto.ProbeModeNonce,
+		Status: agentproto.ProbeStatusSkipped,
+	}, "expected-nonce")
+	if skippedRes.Status != netdiag.CandidateStatusSkipped {
+		t.Fatalf("M3 violated: expected CandidateStatusSkipped, got %+v", skippedRes)
+	}
+
+	// M6: open + nonce_matched=false -> CandidateStatusNonceMismatch
+	f := false
+	bannerRes := netdiag.ClassifyCandidateProbeResult(agentproto.ProbeResult{
+		Port:         8443,
+		Mode:         agentproto.ProbeModeNonce,
+		Status:       agentproto.ProbeStatusOpen,
+		Nonce:        "",
+		NonceMatched: &f,
+	}, "expected-nonce")
+	if bannerRes.Status != netdiag.CandidateStatusNonceMismatch || bannerRes.NonceMatched {
+		t.Fatalf("M6 violated: expected CandidateStatusNonceMismatch, got %+v", bannerRes)
+	}
+
+	// S3: 并发第二次候选端口检查直接返回 ErrCandidateCheckInProgress
+	ctx := context.Background()
+	svc := newTestInboundNetdiagService(t, newLoopbackSysNet())
+	probeEntered := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	proberMock := &mockInboundAgentProber{
+		agents: []netdiag.InboundAgentInfo{
+			{ID: "ag1", Name: "test-agent", Status: "online", AllowPrivateProbeTargets: true},
+		},
+		probeFn: func(_ context.Context, _ string, targets []agentproto.ProbeTarget) (*agentproto.ProbeResponse, error) {
+			close(probeEntered)
+			<-releaseProbe
+			res := make([]agentproto.ProbeResult, len(targets))
+			for i, tg := range targets {
+				res[i] = agentproto.ProbeResult{IP: tg.IP, Port: tg.Port, Mode: tg.Mode, Status: agentproto.ProbeStatusSkipped}
+			}
+			return &agentproto.ProbeResponse{Results: res}, nil
+		},
+	}
+	svc.SetInboundDeps(proberMock, nil, nil)
+	svc.SetCandidateListenHooks(net.Listen, 5*time.Second)
+
+	port := reserveFreeLoopbackPortND(t)
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := svc.RunCandidatePortCheck(ctx, "admin", "127.0.0.1", netdiag.CandidatePortCheckInput{
+			AgentID:  "ag1",
+			TargetIP: "127.0.0.1",
+			Ports:    []int{port},
+		})
+		firstDone <- err
+	}()
+	select {
+	case <-probeEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first candidate port check never entered probe")
+	}
+
+	_, secondErr := svc.RunCandidatePortCheck(ctx, "admin", "127.0.0.1", netdiag.CandidatePortCheckInput{
+		AgentID:  "ag1",
+		TargetIP: "127.0.0.1",
+		Ports:    []int{port},
+	})
+	close(releaseProbe)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first candidate check failed: %v", err)
+	}
+	if !errors.Is(secondErr, netdiag.ErrCandidateCheckInProgress) {
+		t.Fatalf("S3 violated: expected ErrCandidateCheckInProgress for concurrent check, got %v", secondErr)
+	}
+}

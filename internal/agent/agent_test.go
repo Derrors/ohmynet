@@ -149,6 +149,10 @@ func (a *tunnelAgentAdapter) ResolveLinkedServerConfig(ctx context.Context, agen
 	}, nil
 }
 
+func (a *tunnelAgentAdapter) LockAgentLink(agentID string) func() {
+	return a.svc.LockAgentLink(agentID)
+}
+
 type agentTestEnv struct {
 	app         core.App
 	rootDir     string

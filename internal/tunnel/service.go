@@ -50,9 +50,10 @@ type ManagedSyncer interface {
 	ListOwnersByPrefix(ctx context.Context, prefix string) ([]string, error)
 }
 
-// AgentProvider 定义 tunnel 模块按 agent ID 读取派生 frps 连接配置的最小只读接口（design §9，禁止直接查询 agents 表）。
+// AgentProvider 定义 tunnel 模块按 agent ID 读取派生 frps 连接配置与关联锁的最小接口（design §9，禁止直接查询 agents 表）。
 type AgentProvider interface {
 	ResolveLinkedServerConfig(ctx context.Context, agentID string) (*AgentLinkedServerSpec, error)
+	LockAgentLink(agentID string) func()
 }
 
 // ServiceConfig 配置 tunnel 业务服务。
@@ -1368,22 +1369,35 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 		autoStart = *in.AutoStart
 	}
 
+	// S4: 关联 agent 时持有 linkLock（锁序：agentLock -> serverLock -> linkLock），
+	// 与 agent.DeleteAgent 的引用检查和删除串行化，防止并发绕过 409 保护。
+	unlockLink := func() {}
+	if agentID := strings.TrimSpace(in.AgentID); agentID != "" {
+		if prov := s.getAgentProvider(); prov != nil {
+			unlockLink = prov.LockAgentLink(agentID)
+		}
+	}
+
 	in, err := s.applyAgentDerivedInput(ctx, in)
 	if err != nil {
+		unlockLink()
 		return nil, err
 	}
 
 	norm, err := s.validateServerInput(ctx, in, enabled)
 	if err != nil {
+		unlockLink()
 		return nil, err
 	}
 	norm.AgentID = in.AgentID
 
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
 	if err != nil {
+		unlockLink()
 		return nil, err
 	}
 	if err := s.ensureUniqueServerName(norm.Name, ""); err != nil {
+		unlockLink()
 		return nil, err
 	}
 
@@ -1397,8 +1411,10 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 	rec.Set("bound_local_ip", "")
 
 	if err := s.app.Save(rec); err != nil {
+		unlockLink()
 		return nil, mapSaveError(err, "server name already exists")
 	}
+	unlockLink()
 
 	// Q4 #2：启用状态下立即执行一次解析（5s 超时）；解析失败或 fake-ip 不阻塞保存，不写 TUN 排除条目。
 	if enabled {
@@ -1469,19 +1485,30 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 		autoStart = *in.AutoStart
 	}
 
+	// S4: 持有 serverLock 后再取 linkLock（严格满足锁序 agentLock -> serverLock -> linkLock）。
+	unlockLink := func() {}
+	if agentID := strings.TrimSpace(in.AgentID); agentID != "" {
+		if prov := s.getAgentProvider(); prov != nil {
+			unlockLink = prov.LockAgentLink(agentID)
+		}
+	}
+
 	in, err = s.applyAgentDerivedInput(ctx, in)
 	if err != nil {
+		unlockLink()
 		unlock()
 		return nil, err
 	}
 
 	norm, err := s.validateServerInput(ctx, in, enabled)
 	if err != nil {
+		unlockLink()
 		unlock()
 		return nil, err
 	}
 	norm.AgentID = in.AgentID
 	if err := s.ensureUniqueServerName(norm.Name, rec.Id); err != nil {
+		unlockLink()
 		unlock()
 		return nil, err
 	}
@@ -1490,9 +1517,11 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 	addrChanged := !strings.EqualFold(prevAddr, norm.ServerAddr)
 	configCols := serverConfigCols(norm, enabled, autoStart, addrChanged)
 	if err := updateServerColsTx(s.app, rec.Id, configCols); err != nil {
+		unlockLink()
 		unlock()
 		return nil, mapSaveError(err, "server name already exists")
 	}
+	unlockLink()
 
 	var droppedForHandoff []string
 	if !enabled {

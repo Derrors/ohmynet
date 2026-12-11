@@ -135,6 +135,12 @@ func createAgentsCollection(app core.App) error {
 		&core.BoolField{
 			Name: "allow_private_probe_targets",
 		},
+		&core.BoolField{
+			Name: "self_addr_configured",
+		},
+		&core.BoolField{
+			Name: "in_container",
+		},
 		&core.TextField{
 			Name: "frps_ca_cert_pem",
 			Max:  64 * 1024,

@@ -31,13 +31,14 @@ const (
 	ProbeModeNonce    = "nonce"
 	ProbeModeFRPSPort = "frps_port"
 
-	// 探测结果状态常量（§4.1）。
+	// 探测结果状态常量（§4.1、M3c review-1 M3）。
 	ProbeStatusOpen          = "open"
 	ProbeStatusRefused       = "refused"
 	ProbeStatusTimeout       = "timeout"
 	ProbeStatusUnreachable   = "unreachable"
 	ProbeStatusNoRouteFamily = "no_route_family"
 	ProbeStatusRejected      = "rejected"
+	ProbeStatusSkipped       = "skipped"
 )
 
 // ErrorResponse 为 agent 所有错误响应的统一结构（不回显请求体与凭据）。
@@ -79,6 +80,8 @@ type InfoResponse struct {
 	PublicIPs                PublicIPInfo `json:"public_ips"`
 	Capabilities             []string     `json:"capabilities"`
 	AllowPrivateProbeTargets bool         `json:"allow_private_probe_targets"`
+	SelfAddrConfigured       bool         `json:"self_addr_configured"`
+	InContainer              bool         `json:"in_container"`
 }
 
 // GetFRPSConfigResponse 为 GET /v1/frps/config 响应体（绝不返回 auth.token 明文）。
@@ -158,13 +161,14 @@ type ProbeResult struct {
 	IP            string `json:"ip,omitempty"`
 	Port          int    `json:"port"`
 	Mode          string `json:"mode"`
-	Status        string `json:"status"` // open | refused | timeout | unreachable | no_route_family | rejected
+	Status        string `json:"status"` // open | refused | timeout | unreachable | no_route_family | rejected | skipped
 	DurationMS    int64  `json:"duration_ms"`
 	Error         string `json:"error,omitempty"`
 	CertSHA256    string `json:"cert_sha256,omitempty"`    // tls 模式：对端叶子证书 SHA-256 指纹
 	TLSVersion    string `json:"tls_version,omitempty"`    // tls 模式：协商的 TLS 版本
 	TLSNegotiated string `json:"tls_negotiated,omitempty"` // tls 模式：ALPN / cipher suite
-	Nonce         string `json:"nonce,omitempty"`          // nonce 模式：读取到的随机 nonce
+	Nonce         string `json:"nonce,omitempty"`          // nonce 模式：仅前缀匹配时返回读取到的随机 nonce（M6）
+	NonceMatched  *bool  `json:"nonce_matched,omitempty"`  // nonce 模式：前缀是否匹配（M6）
 }
 
 // ProbeResponse 为 POST /v1/probe 响应体。

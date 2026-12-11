@@ -136,6 +136,11 @@ func (s *Service) handleCandidatePortCheck(e *core.RequestEvent) error {
 	rep, err := s.RunCandidatePortCheck(e.Request.Context(), actor, e.RealIP(), in)
 	if err != nil {
 		switch {
+		case errors.Is(err, ErrCandidateCheckInProgress):
+			return e.JSON(http.StatusConflict, map[string]any{
+				"code":    http.StatusConflict,
+				"message": "candidate port check is already in progress",
+			})
 		case errors.Is(err, ErrNoAgentAvailable):
 			return e.JSON(http.StatusConflict, map[string]any{
 				"code":    http.StatusConflict,
