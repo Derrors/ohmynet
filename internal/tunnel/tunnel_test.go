@@ -1178,3 +1178,99 @@ func TestReenableAfterResolveFailureAndSharedIPHandoff(t *testing.T) {
 		}
 	})
 }
+
+// TestUpdateServerProxyPreservesRuntimeCols verifies M3b review-2 §2 #1:
+// UpdateServer and UpdateProxy only update config columns so concurrent OnServerState / OnProxiesObserved
+// runtime updates are never clobbered back to stale values.
+func TestUpdateServerProxyPreservesRuntimeCols(t *testing.T) {
+	env := setupTunnelTestEnv(t)
+	ctx := context.Background()
+
+	srv, err := env.tunnelSvc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+		Name:       "rt-srv",
+		ServerAddr: "198.51.100.10",
+		ServerPort: 7000,
+		AuthMethod: "none",
+		Transport:  frpengine.TransportSpec{TLS: frpengine.TLSTransport{Enable: boolPtr(false)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pxy, err := env.tunnelSvc.CreateProxy(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ProxyInput{
+		Name:       "rt-tcp",
+		ProxyType:  "tcp",
+		LocalIP:    "127.0.0.1",
+		LocalPort:  8080,
+		RemotePort: 18080,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env.tunnelSvc.OnServerState(srv.ID, frpengine.ServerStateRunning, "198.51.100.2", "")
+	env.tunnelSvc.OnProxiesObserved(srv.ID, []frpengine.ProxyRuntimeState{
+		{ID: pxy.ID, Name: pxy.Name, Online: true, Phase: "running"},
+	})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			env.tunnelSvc.OnServerState(srv.ID, frpengine.ServerStateRunning, "198.51.100.2", "")
+			env.tunnelSvc.OnProxiesObserved(srv.ID, []frpengine.ProxyRuntimeState{
+				{ID: pxy.ID, Name: pxy.Name, Online: true, Phase: "running"},
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 5; i++ {
+			if _, uerr := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
+				Name:        "rt-srv",
+				ServerAddr:  "198.51.100.10",
+				ServerPort:  7000 + i,
+				AuthMethod:  "none",
+				Description: "updated",
+				Transport:   frpengine.TransportSpec{TLS: frpengine.TLSTransport{Enable: boolPtr(false)}},
+			}); uerr != nil {
+				t.Errorf("UpdateServer %d: %v", i, uerr)
+				return
+			}
+			if _, uerr := env.tunnelSvc.UpdateProxy(ctx, "admin", "127.0.0.1", pxy.ID, tunnel.ProxyInput{
+				Name:        "rt-tcp",
+				ProxyType:   "tcp",
+				LocalIP:     "127.0.0.1",
+				LocalPort:   8080 + i,
+				RemotePort:  18080,
+				Description: "updated",
+			}); uerr != nil {
+				t.Errorf("UpdateProxy %d: %v", i, uerr)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+
+	gotSrv, err := env.tunnelSvc.GetServer(ctx, srv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotSrv.Status != string(frpengine.ServerStateRunning) || gotSrv.BoundLocalIP != "198.51.100.2" {
+		t.Fatalf("expected runtime status=running & bound_local_ip=198.51.100.2 preserved after UpdateServer, got status=%q bound=%q", gotSrv.Status, gotSrv.BoundLocalIP)
+	}
+	if gotSrv.Description != "updated" || gotSrv.ServerPort != 7004 {
+		t.Fatalf("expected updated server config persisted, got port=%d desc=%q", gotSrv.ServerPort, gotSrv.Description)
+	}
+
+	gotProxies, err := env.tunnelSvc.ListProxies(ctx, srv.ID)
+	if err != nil || len(gotProxies) != 1 {
+		t.Fatalf("list proxies: %v (len=%d)", err, len(gotProxies))
+	}
+	if gotProxies[0].BootStatus != "online" {
+		t.Fatalf("expected proxy boot_status=online preserved after UpdateProxy, got %q", gotProxies[0].BootStatus)
+	}
+	if gotProxies[0].LocalPort != 8084 || gotProxies[0].Description != "updated" {
+		t.Fatalf("expected updated proxy config persisted, got local_port=%d desc=%q", gotProxies[0].LocalPort, gotProxies[0].Description)
+	}
+}

@@ -93,8 +93,9 @@ type Service struct {
 	selectLocalIPFn func(target netip.Addr) (netip.Addr, error)
 
 	// serverLocks 按 server ID 串行化 UpdateServer、DeleteServer 与解析结果写回/TUN 同步（review-1 B2/B3）。
-	// 网络 DNS 解析始终在锁外执行，避免慢解析阻塞其他操作。
-	serverLocks sync.Map // map[string]*sync.Mutex
+	// 网络 DNS 解析始终在锁外执行，避免慢解析阻塞其他操作；采用引用计数在无人持有/等待时自动释放（M3b review-2 §2 #2）。
+	serverLocksMu sync.Mutex
+	serverLocks   map[string]*refMutex
 
 	schedMu     sync.Mutex
 	schedCancel context.CancelFunc
@@ -104,11 +105,43 @@ type Service struct {
 	tickets   map[string]logTicketEntry
 }
 
+type refMutex struct {
+	mu   sync.Mutex
+	refs int
+}
+
 func (s *Service) lockServer(serverID string) func() {
-	v, _ := s.serverLocks.LoadOrStore(serverID, &sync.Mutex{})
-	mu := v.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
+	s.serverLocksMu.Lock()
+	if s.serverLocks == nil {
+		s.serverLocks = make(map[string]*refMutex)
+	}
+	rm, ok := s.serverLocks[serverID]
+	if !ok {
+		rm = &refMutex{}
+		s.serverLocks[serverID] = rm
+	}
+	rm.refs++
+	s.serverLocksMu.Unlock()
+
+	rm.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			rm.mu.Unlock()
+			s.serverLocksMu.Lock()
+			rm.refs--
+			if rm.refs <= 0 && s.serverLocks[serverID] == rm {
+				delete(s.serverLocks, serverID)
+			}
+			s.serverLocksMu.Unlock()
+		})
+	}
+}
+
+func (s *Service) serverLockCount() int {
+	s.serverLocksMu.Lock()
+	defer s.serverLocksMu.Unlock()
+	return len(s.serverLocks)
 }
 
 // NewService 初始化 tunnel 服务与底层 PocketBase 无关的 frpengine.Engine。
@@ -185,8 +218,8 @@ func (s *Service) Engine() *frpengine.Engine {
 // 生命周期管理（M3b §4 #7、§3 #4）
 // -----------------------------------------------------------------------------
 
-// updateServerRuntimeCols 仅更新 frp_servers 的运行时列，绝不覆盖用户并发修改的配置列（review-1 B2）。
-func (s *Service) updateServerRuntimeCols(serverID string, cols map[string]any) error {
+// updateServerColsTx 仅更新 frp_servers 指定的列（用于运行时列或配置列分别更新，互不覆写，M3b review-2 §2 #1）。
+func updateServerColsTx(dbApp core.App, serverID string, cols map[string]any) error {
 	if strings.TrimSpace(serverID) == "" || len(cols) == 0 {
 		return nil
 	}
@@ -201,12 +234,16 @@ func (s *Service) updateServerRuntimeCols(serverID string, cols map[string]any) 
 	}
 	sets = append(sets, "[[updated]] = {:upd}")
 	q := fmt.Sprintf("UPDATE {{%s}} SET %s WHERE [[id]] = {:id}", migrations.CollectionFRPServers, strings.Join(sets, ", "))
-	_, err := s.app.DB().NewQuery(q).Bind(params).Execute()
+	_, err := dbApp.DB().NewQuery(q).Bind(params).Execute()
 	return err
 }
 
-// updateProxyRuntimeCols 仅更新 frp_proxies 的运行时列（boot_status / last_error），绝不覆盖配置列（review-1 B2）。
-func (s *Service) updateProxyRuntimeCols(proxyID string, cols map[string]any) error {
+func (s *Service) updateServerRuntimeCols(serverID string, cols map[string]any) error {
+	return updateServerColsTx(s.app, serverID, cols)
+}
+
+// updateProxyColsTx 仅更新 frp_proxies 指定的列（用于运行时列或配置列分别更新，互不覆写）。
+func updateProxyColsTx(dbApp core.App, proxyID string, cols map[string]any) error {
 	if strings.TrimSpace(proxyID) == "" || len(cols) == 0 {
 		return nil
 	}
@@ -221,8 +258,13 @@ func (s *Service) updateProxyRuntimeCols(proxyID string, cols map[string]any) er
 	}
 	sets = append(sets, "[[updated]] = {:upd}")
 	q := fmt.Sprintf("UPDATE {{%s}} SET %s WHERE [[id]] = {:id}", migrations.CollectionFRPProxies, strings.Join(sets, ", "))
-	_, err := s.app.DB().NewQuery(q).Bind(params).Execute()
+	_, err := dbApp.DB().NewQuery(q).Bind(params).Execute()
 	return err
+}
+
+// updateProxyRuntimeCols 仅更新 frp_proxies 的运行时列（boot_status / last_error），绝不覆盖配置列（review-1 B2）。
+func (s *Service) updateProxyRuntimeCols(proxyID string, cols map[string]any) error {
+	return updateProxyColsTx(s.app, proxyID, cols)
 }
 
 // ResetRuntimeStatus 在进程启动时将所有 server 状态重置为 stopped、所有代理状态重置为 offline。
@@ -1259,11 +1301,8 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 
 	applyServerFields(rec, norm, enabled, autoStart)
 	addrChanged := !strings.EqualFold(prevAddr, norm.ServerAddr)
-	if addrChanged {
-		rec.Set("resolved_ips", "[]")
-		rec.Set("resolved_at", "")
-	}
-	if err := s.app.Save(rec); err != nil {
+	configCols := serverConfigCols(norm, enabled, autoStart, addrChanged)
+	if err := updateServerColsTx(s.app, rec.Id, configCols); err != nil {
 		unlock()
 		return nil, mapSaveError(err, "server name already exists")
 	}
@@ -1661,10 +1700,7 @@ func (s *Service) UpdateProxy(ctx context.Context, actor, ip, id string, in Prox
 
 	oldSecrets := proxySecretIDs(rec)
 	applyProxyFields(rec, norm, enabled)
-	if !enabled {
-		rec.Set("boot_status", "offline")
-		rec.Set("last_error", "")
-	}
+	proxyCols := proxyConfigCols(norm, enabled)
 
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		if err := ensureUniqueProxyNameTx(txApp, serverID, norm.Name, rec.Id); err != nil {
@@ -1673,9 +1709,12 @@ func (s *Service) UpdateProxy(ctx context.Context, actor, ip, id string, in Prox
 		if err := checkProxyConflicts(txApp, rec); err != nil {
 			return err
 		}
-		return txApp.Save(rec)
+		return updateProxyColsTx(txApp, rec.Id, proxyCols)
 	}); err != nil {
 		return nil, mapSaveError(err, "proxy name already exists on this server")
+	}
+	if reloaded, rerr := s.findProxyRecord(rec.Id); rerr == nil {
+		rec = reloaded
 	}
 
 	// 若某些密钥引用被解绑，清理孤儿密钥
@@ -2896,6 +2935,34 @@ func applyServerFields(rec *core.Record, in ServerInput, enabled, autoStart bool
 	rec.Set("auto_start", autoStart)
 }
 
+// serverConfigCols 构造仅含配置列的 SQL 更新集（不碰 status / last_error / bound_local_ip，仅在地址变化时清空 resolved_*）。
+func serverConfigCols(in ServerInput, enabled, autoStart, addrChanged bool) map[string]any {
+	cols := map[string]any{
+		"name":                     in.Name,
+		"server_addr":              in.ServerAddr,
+		"server_port":              in.ServerPort,
+		"user":                     in.User,
+		"auth_method":              in.AuthMethod,
+		"auth_secret":              in.AuthSecret,
+		"auth_config":              mustJSON(in.AuthConfig),
+		"transport":                mustJSON(in.Transport),
+		"log_config":               mustJSON(in.LogConfig),
+		"metadatas":                mustJSON(in.Metadatas),
+		"tls_client_key":           in.TLSClientKey,
+		"tls_client_cert":          in.TLSClientCert,
+		"tls_trusted_ca":           in.TLSTrustedCA,
+		"tls_insecure_skip_verify": in.TLSInsecureSkipVerify,
+		"description":              in.Description,
+		"enabled":                  enabled,
+		"auto_start":               autoStart,
+	}
+	if addrChanged {
+		cols["resolved_ips"] = "[]"
+		cols["resolved_at"] = ""
+	}
+	return cols
+}
+
 func applyProxyFields(rec *core.Record, in ProxyInput, enabled bool) {
 	rec.Set("name", in.Name)
 	rec.Set("proxy_type", in.ProxyType)
@@ -2915,6 +2982,35 @@ func applyProxyFields(rec *core.Record, in ProxyInput, enabled bool) {
 	rec.Set("options", mustJSON(in.Options))
 	rec.Set("description", in.Description)
 	rec.Set("enabled", enabled)
+}
+
+// proxyConfigCols 构造仅含配置列的 SQL 更新集（enabled=true 时不碰 boot_status / last_error，避免覆写 OnProxiesObserved 回调）。
+func proxyConfigCols(in ProxyInput, enabled bool) map[string]any {
+	cols := map[string]any{
+		"name":            in.Name,
+		"proxy_type":      in.ProxyType,
+		"local_ip":        in.LocalIP,
+		"local_port":      in.LocalPort,
+		"remote_port":     in.RemotePort,
+		"subdomain":       in.Subdomain,
+		"custom_domains":  mustJSON(in.CustomDomains),
+		"transport":       mustJSON(in.Transport),
+		"plugin":          mustJSON(in.Plugin),
+		"secret_key":      in.SecretKey,
+		"http_password":   in.HTTPPassword,
+		"plugin_password": in.PluginPassword,
+		"plugin_tls_key":  in.PluginTLSKey,
+		"allow_users":     mustJSON(in.AllowUsers),
+		"health_check":    mustJSON(in.HealthCheck),
+		"options":         mustJSON(in.Options),
+		"description":     in.Description,
+		"enabled":         enabled,
+	}
+	if !enabled {
+		cols["boot_status"] = "offline"
+		cols["last_error"] = ""
+	}
+	return cols
 }
 
 func applyVisitorFields(rec *core.Record, in VisitorInput, enabled bool) {
