@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/url"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -835,44 +834,37 @@ func checkGroupFilterEmptiness(
 	sourceNodes map[string][]ProxyNode,
 	warnings *[]CompileWarning,
 ) error {
-	var filterRe, excludeRe *regexp.Regexp
-	var err error
-	if strings.TrimSpace(g.Filter) != "" {
-		filterRe, err = regexp.Compile(g.Filter)
-		if err != nil {
-			return fmt.Errorf("%w: group %q invalid filter regex %q: %v", ErrCompileFailed, g.Name, g.Filter, err)
-		}
+	if strings.TrimSpace(g.Filter) == "" && strings.TrimSpace(g.ExcludeFilter) == "" {
+		return nil
 	}
-	if strings.TrimSpace(g.ExcludeFilter) != "" {
-		excludeRe, err = regexp.Compile(g.ExcludeFilter)
-		if err != nil {
-			return fmt.Errorf("%w: group %q invalid exclude-filter regex %q: %v", ErrCompileFailed, g.Name, g.ExcludeFilter, err)
-		}
+	gf, err := compileMihomoGroupFilter(g.Filter, g.ExcludeFilter, "")
+	if err != nil {
+		return fmt.Errorf("%w: group %q invalid filter/exclude-filter regex: %v", ErrCompileFailed, g.Name, err)
 	}
-	if (filterRe == nil && excludeRe == nil) || len(validUse) == 0 || len(validMembers) > 0 {
+	if len(validUse) == 0 || len(validMembers) > 0 {
 		return nil
 	}
 	// 仅当该组引用的所有 provider 均为 ohmynet 已知节点集合（非 passthrough_http）时才统计过滤结果。
-	totalCandidates := 0
-	matched := 0
+	var candidateNames []string
+	nodeTypes := make(map[string]string)
 	for _, u := range validUse {
 		if sourceKinds[u] == SourceKindPassthroughHTTP {
 			return nil
 		}
-		nodes := sourceNodes[u]
-		totalCandidates += len(nodes)
-		for _, n := range nodes {
+		for _, n := range sourceNodes[u] {
 			name := n.Name()
-			if filterRe != nil && !filterRe.MatchString(name) {
-				continue
-			}
-			if excludeRe != nil && excludeRe.MatchString(name) {
-				continue
-			}
-			matched++
+			candidateNames = append(candidateNames, name)
+			nodeTypes[name] = n.Type()
 		}
 	}
-	if totalCandidates > 0 && matched == 0 {
+	if len(candidateNames) == 0 {
+		return nil
+	}
+	matched, err := gf.apply(candidateNames, nodeTypes)
+	if err != nil {
+		return fmt.Errorf("%w: group %q filter/exclude-filter evaluation failed: %v", ErrCompileFailed, g.Name, err)
+	}
+	if len(matched) == 0 {
 		*warnings = append(*warnings, CompileWarning{
 			Code:    "group_filter_empty",
 			Message: fmt.Sprintf("proxy group %q matched 0 nodes after filter/exclude-filter", g.Name),

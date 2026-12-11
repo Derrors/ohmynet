@@ -206,6 +206,45 @@ rules:
 	}
 }
 
+func TestM4bGroupCRUDAndCompileSupportRegexp2Lookahead(t *testing.T) {
+	ctx := t.Context()
+	raw := `mixed-port: 7890
+proxies:
+  - {name: HK-01, type: ss, server: 198.51.100.10, port: 8388, cipher: aes-128-gcm, password: pw}
+  - {name: US-01, type: ss, server: 198.51.100.11, port: 8388, cipher: aes-128-gcm, password: pw}
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [HK-01, US-01, DIRECT]
+rules:
+  - MATCH,Proxy
+`
+	h := newTestProxyHarness(t, raw)
+	imp, err := h.svc.ImportInstanceConfig(ctx, "admin", "192.0.2.1", h.instanceID, proxy.ImportOptions{})
+	if err != nil || !imp.RoundTripOK {
+		t.Fatalf("import: %v", err)
+	}
+	if _, err := h.svc.SwitchProxyMode(ctx, "admin", "192.0.2.1", h.instanceID, proxy.ProxyModeFull); err != nil {
+		t.Fatalf("switch full: %v", err)
+	}
+	// M11：通过 CRUD 创建含负向前瞻 exclude-filter 的策略组，验证 CRUD 校验与 Compile 均支持 mihomo regexp2 语法。
+	if _, err := h.svc.CreateGroup(ctx, "admin", "192.0.2.1", h.instanceID, proxy.GroupInput{
+		Name:          "LookaheadOnlyHK",
+		Type:          "select",
+		Members:       []string{"HK-01", "US-01"},
+		ExcludeFilter: `^(?!.*HK).*$`,
+	}); err != nil {
+		t.Fatalf("CreateGroup with regexp2 negative lookahead failed: %v", err)
+	}
+	prev, err := h.svc.PreviewApply(ctx, h.instanceID)
+	if err != nil {
+		t.Fatalf("PreviewApply with regexp2 exclude-filter failed: %v", err)
+	}
+	if prev.PlanID == "" {
+		t.Fatalf("expected non-empty plan_id")
+	}
+}
+
 func toStringList(v any) []string {
 	raw, ok := v.([]any)
 	if !ok {

@@ -1953,12 +1953,12 @@ func validateGroupInput(in GroupInput) error {
 		return fmt.Errorf("%w: unsupported group type %q", ErrInvalidInput, in.Type)
 	}
 	if strings.TrimSpace(in.Filter) != "" {
-		if _, err := regexp.Compile(in.Filter); err != nil {
+		if _, err := compileMihomoGroupFilter(in.Filter, "", ""); err != nil {
 			return fmt.Errorf("%w: invalid group filter regex: %v", ErrInvalidInput, err)
 		}
 	}
 	if strings.TrimSpace(in.ExcludeFilter) != "" {
-		if _, err := regexp.Compile(in.ExcludeFilter); err != nil {
+		if _, err := compileMihomoGroupFilter("", in.ExcludeFilter, ""); err != nil {
 			return fmt.Errorf("%w: invalid group exclude_filter regex: %v", ErrInvalidInput, err)
 		}
 	}
