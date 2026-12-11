@@ -126,6 +126,7 @@ export function ServerFormDialog({
   const [tlsClientKey, setTlsClientKey] = React.useState(SECRET_NONE);
   const [tlsClientCert, setTlsClientCert] = React.useState("");
   const [tlsTrustedCA, setTlsTrustedCA] = React.useState("");
+  const [tlsInsecureSkipVerify, setTlsInsecureSkipVerify] = React.useState(false);
   const [description, setDescription] = React.useState("");
   const [enabled, setEnabled] = React.useState(true);
   const [autoStart, setAutoStart] = React.useState(false);
@@ -146,6 +147,7 @@ export function ServerFormDialog({
       setTlsClientKey(editing.tls_client_key || SECRET_NONE);
       setTlsClientCert(editing.tls_client_cert || "");
       setTlsTrustedCA(editing.tls_trusted_ca || "");
+      setTlsInsecureSkipVerify(Boolean(editing.tls_insecure_skip_verify));
       setDescription(editing.description || "");
       setEnabled(editing.enabled);
       setAutoStart(editing.auto_start);
@@ -162,6 +164,7 @@ export function ServerFormDialog({
       setTlsClientKey(SECRET_NONE);
       setTlsClientCert("");
       setTlsTrustedCA("");
+      setTlsInsecureSkipVerify(false);
       setDescription("");
       setEnabled(true);
       setAutoStart(false);
@@ -174,10 +177,15 @@ export function ServerFormDialog({
       editing
         ? tunnelApi.updateServer(editing.id, body)
         : tunnelApi.createServer(body),
-    onSuccess: () => {
+    onSuccess: (saved) => {
       toast.success(
         editing ? t("tunnel.serverUpdated") : t("tunnel.serverCreated"),
       );
+      if (saved.warnings?.length) {
+        for (const w of saved.warnings) {
+          toast.warning(w);
+        }
+      }
       onSaved();
       onOpenChange(false);
     },
@@ -211,6 +219,7 @@ export function ServerFormDialog({
       tls_client_key: tlsClientKey === SECRET_NONE ? "" : tlsClientKey,
       tls_client_cert: tlsClientCert.trim(),
       tls_trusted_ca: tlsTrustedCA.trim(),
+      tls_insecure_skip_verify: tlsInsecureSkipVerify,
       description: description.trim(),
       enabled,
       auto_start: autoStart,
@@ -356,7 +365,7 @@ export function ServerFormDialog({
               />
             </div>
 
-            {tlsEnable && (
+            {(tlsEnable || protocol === "wss") && (
               <div className="space-y-3">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-1.5">
@@ -396,6 +405,32 @@ export function ServerFormDialog({
                     placeholder="-----BEGIN CERTIFICATE-----"
                   />
                 </div>
+                <div className="flex items-center justify-between rounded-lg border border-border/60 bg-background/60 px-3 py-2">
+                  <div className="space-y-0.5 pr-3">
+                    <Label htmlFor="frp-tls-insecure" className="cursor-pointer text-xs font-medium">
+                      {t("tunnel.tlsInsecureSkipVerify")}
+                    </Label>
+                    <p className="text-[11px] text-muted-foreground">
+                      {t("tunnel.tlsInsecureSkipVerifyHint")}
+                    </p>
+                  </div>
+                  <Switch
+                    id="frp-tls-insecure"
+                    checked={tlsInsecureSkipVerify}
+                    onCheckedChange={setTlsInsecureSkipVerify}
+                  />
+                </div>
+                {tlsInsecureSkipVerify && !tlsTrustedCA.trim() && (
+                  <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-destructive flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{t("tunnel.tlsUnverifiedWarning")}</span>
+                  </div>
+                )}
+                {tlsInsecureSkipVerify && tlsTrustedCA.trim() && (
+                  <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-800 dark:text-amber-300">
+                    {t("tunnel.tlsCAPrecedenceHint")}
+                  </div>
+                )}
                 <div className="space-y-1.5">
                   <Label htmlFor="frp-tls-cert">{t("tunnel.tlsClientCert")}</Label>
                   <textarea
@@ -1479,6 +1514,11 @@ export function ImportPoduxDialog({
                               {t("tunnel.importDuplicate")}
                             </Badge>
                           )}
+                          {p.will_reject && (
+                            <Badge variant="destructive" className="text-[10px]">
+                              {t("tunnel.importWillReject")}
+                            </Badge>
+                          )}
                           {p.will_disable && (
                             <Badge variant="destructive" className="text-[10px]">
                               {t("tunnel.importWillDisable")}
@@ -1587,7 +1627,7 @@ export function ImportPoduxDialog({
           </Button>
           <Button
             type="button"
-            disabled={!preview || confirmMutation.isPending}
+            disabled={!preview || Boolean(preview.server.will_reject) || confirmMutation.isPending}
             onClick={() => confirmMutation.mutate()}
           >
             {confirmMutation.isPending && (

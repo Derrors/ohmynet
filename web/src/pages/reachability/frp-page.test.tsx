@@ -95,6 +95,8 @@ describe("FRPPage", () => {
           tls_client_key: "",
           tls_client_cert: "",
           tls_trusted_ca: "",
+          tls_insecure_skip_verify: true,
+          tls_unverified: true,
           description: "",
           enabled: true,
           auto_start: true,
@@ -153,9 +155,10 @@ describe("FRPPage", () => {
     );
     expect(screen.getByRole("status")).toHaveTextContent(/有待应用的变更/);
 
-    // Server resolved IP & bound source IP + proxy row
+    // Server resolved IP & bound source IP + proxy row + Q5 unverified cert warning in list & detail
     expect(await screen.findByText("198.51.100.10")).toBeInTheDocument();
     expect(screen.getByText("192.0.2.10")).toBeInTheDocument();
+    expect(screen.getAllByText(/未校验 frps 证书/).length).toBeGreaterThanOrEqual(2);
     expect(await screen.findByText("web-app")).toBeInTheDocument();
 
     // Open Add Proxy dialog and check Q3 header-credential warning + Q1 notes

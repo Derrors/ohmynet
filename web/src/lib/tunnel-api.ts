@@ -119,6 +119,9 @@ export interface FRPServerDTO {
   tls_client_key: string;
   tls_client_cert: string;
   tls_trusted_ca: string;
+  tls_insecure_skip_verify: boolean;
+  tls_unverified: boolean;
+  warnings?: string[];
   description: string;
   enabled: boolean;
   auto_start: boolean;
@@ -150,6 +153,7 @@ export interface FRPServerInput {
   tls_client_key?: string;
   tls_client_cert?: string;
   tls_trusted_ca?: string;
+  tls_insecure_skip_verify?: boolean;
   description?: string;
   enabled?: boolean;
   auto_start?: boolean;
@@ -281,10 +285,13 @@ export interface FRPImportPreviewServer {
   protocol: string;
   tls_enabled: boolean;
   is_duplicate: boolean;
+  name_conflict?: boolean;
   existing_id?: string;
   secret_fields: string[];
   will_disable: boolean;
   disable_reasons?: string[];
+  will_reject?: boolean;
+  reject_reasons?: string[];
 }
 
 export interface FRPImportPreviewProxy {
@@ -302,6 +309,8 @@ export interface FRPImportPreviewProxy {
   secret_fields: string[];
   will_disable: boolean;
   disable_reasons?: string[];
+  will_reject?: boolean;
+  reject_reasons?: string[];
 }
 
 export interface FRPImportPreviewVisitor {
@@ -317,6 +326,8 @@ export interface FRPImportPreviewVisitor {
   secret_fields: string[];
   will_disable: boolean;
   disable_reasons?: string[];
+  will_reject?: boolean;
+  reject_reasons?: string[];
 }
 
 export interface FRPImportPreviewResponse {

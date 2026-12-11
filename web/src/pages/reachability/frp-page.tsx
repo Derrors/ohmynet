@@ -489,6 +489,12 @@ export function FRPPage() {
                         <Badge variant="outline" className="text-[11px] font-mono">
                           {srv.transport?.protocol || "tcp"}
                         </Badge>
+                        {srv.tls_unverified && (
+                          <Badge variant="destructive" className="gap-1 text-[10px]">
+                            <AlertTriangle className="w-2.5 h-2.5" />
+                            {t("tunnel.tlsUnverifiedBadge")}
+                          </Badge>
+                        )}
                         {srv.owned_by && (
                           <Badge variant="secondary" className="gap-1 text-[10px]">
                             <Lock className="w-2.5 h-2.5" />
@@ -664,12 +670,26 @@ export function FRPPage() {
       {selectedServer && (
         <Card>
           <CardHeader className="pb-3">
-            <CardTitle className="text-base">
-              {selectedServer.name} — {t("tunnel.resourcesTitle")}
-            </CardTitle>
+            <div className="flex flex-wrap items-center gap-2">
+              <CardTitle className="text-base">
+                {selectedServer.name} — {t("tunnel.resourcesTitle")}
+              </CardTitle>
+              {selectedServer.tls_unverified && (
+                <Badge variant="destructive" className="gap-1 text-[11px]">
+                  <AlertTriangle className="w-3 h-3" />
+                  {t("tunnel.tlsUnverifiedBadge")}
+                </Badge>
+              )}
+            </div>
             <CardDescription className="font-mono text-xs">
               {selectedServer.server_addr}:{selectedServer.server_port}
             </CardDescription>
+            {selectedServer.tls_unverified && (
+              <div className="mt-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{t("tunnel.tlsUnverifiedWarning")}</span>
+              </div>
+            )}
           </CardHeader>
           <CardContent>
             <Tabs defaultValue="proxies" className="space-y-4">
