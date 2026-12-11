@@ -16,6 +16,7 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	adminOnly := auth.RequireRole(auth.RoleAdmin)
 
 	se.Router.GET("/api/devices", s.handleList).Bind(userAuth)
+	se.Router.GET("/api/devices/topology", s.handleTopology).Bind(userAuth)
 	se.Router.GET("/api/devices/discovery/ignored-macs", s.handleListIgnoredMACs).Bind(userAuth)
 	se.Router.POST("/api/devices/discovery/ignored-macs", s.handleIgnoreMAC).Bind(adminOnly)
 	se.Router.DELETE("/api/devices/discovery/ignored-macs/{id}", s.handleUnignoreMAC).Bind(adminOnly)
@@ -246,6 +247,14 @@ func (s *Service) handleRefreshAdapter(e *core.RequestEvent) error {
 		"status": status,
 		"cached": cached,
 	})
+}
+
+func (s *Service) handleTopology(e *core.RequestEvent) error {
+	topo, err := s.BuildTopology(e.Request.Context())
+	if err != nil {
+		return writeDeviceError(e, err)
+	}
+	return e.JSON(http.StatusOK, topo)
 }
 
 func actorID(e *core.RequestEvent) string {

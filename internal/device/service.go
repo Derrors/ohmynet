@@ -32,10 +32,11 @@ type ServiceConfig struct {
 	OUILookup     OUILookupFunc
 	DiscoveryDeps DiscoveryRunnerDeps
 	ONTFactory    ONTAdapterFactory
+	Netdiag       NetdiagTopologyProvider
 	Clock         func() time.Time
 }
 
-// Service 管理受管设备清单（CRUD、唯一性校验、发现观测合并、待确认与忽略流程、光猫适配器、调度与审计）。
+// Service 管理受管设备清单（CRUD、唯一性校验、发现观测合并、待确认与忽略流程、光猫适配器、拓扑、调度与审计）。
 type Service struct {
 	app        core.App
 	audit      *audit.Service
@@ -46,6 +47,9 @@ type Service struct {
 	ouiLookup  OUILookupFunc
 	ontFactory ONTAdapterFactory
 	now        func() time.Time
+
+	netdiagMu sync.RWMutex
+	netdiag   NetdiagTopologyProvider
 
 	writeMu sync.Mutex
 
@@ -94,6 +98,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		netMgr:         cfg.NetMgr,
 		ouiLookup:      cfg.OUILookup,
 		ontFactory:     cfg.ONTFactory,
+		netdiag:        cfg.Netdiag,
 		now:            nowFn,
 		discDeps:       cfg.DiscoveryDeps,
 		ontAlertActive: make(map[string]bool),
