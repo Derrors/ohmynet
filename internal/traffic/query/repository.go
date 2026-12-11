@@ -11,6 +11,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -195,6 +196,30 @@ func (r *Repository) GetDomainStatsPaginated(ctx context.Context, instanceID str
 		sortOrder = "ASC"
 	}
 	search := strings.TrimSpace(opts.Search)
+	if opts.OwnServiceOnly && len(opts.OwnDomains) == 0 {
+		return realtime.PaginatedDomainStats{Data: []realtime.DomainStats{}, Total: 0}, nil
+	}
+	var ownClause string
+	var ownArgs []any
+	if opts.OwnServiceOnly {
+		placeholders := make([]string, 0, len(opts.OwnDomains))
+		ownList := make([]string, 0, len(opts.OwnDomains))
+		for d := range opts.OwnDomains {
+			norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))
+			if norm != "" {
+				ownList = append(ownList, norm)
+			}
+		}
+		if len(ownList) == 0 {
+			return realtime.PaginatedDomainStats{Data: []realtime.DomainStats{}, Total: 0}, nil
+		}
+		sort.Strings(ownList)
+		for _, d := range ownList {
+			placeholders = append(placeholders, "?")
+			ownArgs = append(ownArgs, d)
+		}
+		ownClause = "AND LOWER(RTRIM(domain, '.')) IN (" + strings.Join(placeholders, ",") + ")"
+	}
 
 	if _, _, st, et, ok := ParseMinuteRange(start, end); ok {
 		spec := r.router.ResolveFactTable(st, et)
@@ -217,6 +242,10 @@ func (r *Repository) GetDomainStatsPaginated(ctx context.Context, instanceID str
 		if search != "" {
 			whereSearch = "AND domain LIKE ?"
 			args = append(args, "%"+search+"%")
+		}
+		if ownClause != "" {
+			whereSearch += " " + ownClause
+			args = append(args, ownArgs...)
 		}
 
 		countQ := fmt.Sprintf(`
@@ -272,6 +301,10 @@ func (r *Repository) GetDomainStatsPaginated(ctx context.Context, instanceID str
 	if search != "" {
 		whereClause += " AND domain LIKE ?"
 		args = append(args, "%"+search+"%")
+	}
+	if ownClause != "" {
+		whereClause += " " + ownClause
+		args = append(args, ownArgs...)
 	}
 
 	var total int

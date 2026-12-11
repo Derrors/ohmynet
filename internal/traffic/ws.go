@@ -62,39 +62,40 @@ type wsTicket struct {
 
 // WSMessage 兼容 neko-master WebSocket 双向消息格式（backendId 替换为 instance）。
 type WSMessage struct {
-	Type                 string   `json:"type"`
-	Instance             string   `json:"instance,omitempty"`
-	Start                *string  `json:"start,omitempty"`
-	End                  *string  `json:"end,omitempty"`
-	MinPushIntervalMS    *int     `json:"minPushIntervalMs,omitempty"`
-	IncludeSummary       *bool    `json:"includeSummary,omitempty"`
-	SummaryFields        []string `json:"summaryFields,omitempty"`
-	IncludeTrend         *bool    `json:"includeTrend,omitempty"`
-	TrendMinutes         *int     `json:"trendMinutes,omitempty"`
-	TrendBucketMinutes   *int     `json:"trendBucketMinutes,omitempty"`
-	TZOffsetMinutes      *int     `json:"tzOffsetMinutes,omitempty"`
-	IncludeDeviceDetails *bool    `json:"includeDeviceDetails,omitempty"`
-	DeviceSourceIP       *string  `json:"deviceSourceIP,omitempty"`
-	DeviceDetailLimit    *int     `json:"deviceDetailLimit,omitempty"`
-	IncludeProxyDetails  *bool    `json:"includeProxyDetails,omitempty"`
-	ProxyChain           *string  `json:"proxyChain,omitempty"`
-	ProxyDetailLimit     *int     `json:"proxyDetailLimit,omitempty"`
-	IncludeRuleDetails   *bool    `json:"includeRuleDetails,omitempty"`
-	RuleName             *string  `json:"ruleName,omitempty"`
-	RuleDetailLimit      *int     `json:"ruleDetailLimit,omitempty"`
-	IncludeRuleChainFlow *bool    `json:"includeRuleChainFlow,omitempty"`
-	IncludeDomainsPage   *bool    `json:"includeDomainsPage,omitempty"`
-	DomainsPageOffset    *int     `json:"domainsPageOffset,omitempty"`
-	DomainsPageLimit     *int     `json:"domainsPageLimit,omitempty"`
-	DomainsPageSortBy    *string  `json:"domainsPageSortBy,omitempty"`
-	DomainsPageSortOrder *string  `json:"domainsPageSortOrder,omitempty"`
-	DomainsPageSearch    *string  `json:"domainsPageSearch,omitempty"`
-	IncludeIPsPage       *bool    `json:"includeIPsPage,omitempty"`
-	IPsPageOffset        *int     `json:"ipsPageOffset,omitempty"`
-	IPsPageLimit         *int     `json:"ipsPageLimit,omitempty"`
-	IPsPageSortBy        *string  `json:"ipsPageSortBy,omitempty"`
-	IPsPageSortOrder     *string  `json:"ipsPageSortOrder,omitempty"`
-	IPsPageSearch        *string  `json:"ipsPageSearch,omitempty"`
+	Type                  string   `json:"type"`
+	Instance              string   `json:"instance,omitempty"`
+	Start                 *string  `json:"start,omitempty"`
+	End                   *string  `json:"end,omitempty"`
+	MinPushIntervalMS     *int     `json:"minPushIntervalMs,omitempty"`
+	IncludeSummary        *bool    `json:"includeSummary,omitempty"`
+	SummaryFields         []string `json:"summaryFields,omitempty"`
+	IncludeTrend          *bool    `json:"includeTrend,omitempty"`
+	TrendMinutes          *int     `json:"trendMinutes,omitempty"`
+	TrendBucketMinutes    *int     `json:"trendBucketMinutes,omitempty"`
+	TZOffsetMinutes       *int     `json:"tzOffsetMinutes,omitempty"`
+	IncludeDeviceDetails  *bool    `json:"includeDeviceDetails,omitempty"`
+	DeviceSourceIP        *string  `json:"deviceSourceIP,omitempty"`
+	DeviceDetailLimit     *int     `json:"deviceDetailLimit,omitempty"`
+	IncludeProxyDetails   *bool    `json:"includeProxyDetails,omitempty"`
+	ProxyChain            *string  `json:"proxyChain,omitempty"`
+	ProxyDetailLimit      *int     `json:"proxyDetailLimit,omitempty"`
+	IncludeRuleDetails    *bool    `json:"includeRuleDetails,omitempty"`
+	RuleName              *string  `json:"ruleName,omitempty"`
+	RuleDetailLimit       *int     `json:"ruleDetailLimit,omitempty"`
+	IncludeRuleChainFlow  *bool    `json:"includeRuleChainFlow,omitempty"`
+	IncludeDomainsPage    *bool    `json:"includeDomainsPage,omitempty"`
+	DomainsPageOffset     *int     `json:"domainsPageOffset,omitempty"`
+	DomainsPageLimit      *int     `json:"domainsPageLimit,omitempty"`
+	DomainsPageSortBy     *string  `json:"domainsPageSortBy,omitempty"`
+	DomainsPageSortOrder  *string  `json:"domainsPageSortOrder,omitempty"`
+	DomainsPageSearch     *string  `json:"domainsPageSearch,omitempty"`
+	DomainsPageOwnService *bool    `json:"domainsPageOwnService,omitempty"`
+	IncludeIPsPage        *bool    `json:"includeIPsPage,omitempty"`
+	IPsPageOffset         *int     `json:"ipsPageOffset,omitempty"`
+	IPsPageLimit          *int     `json:"ipsPageLimit,omitempty"`
+	IPsPageSortBy         *string  `json:"ipsPageSortBy,omitempty"`
+	IPsPageSortOrder      *string  `json:"ipsPageSortOrder,omitempty"`
+	IPsPageSearch         *string  `json:"ipsPageSearch,omitempty"`
 
 	Data      *realtime.StatsSummary `json:"data,omitempty"`
 	Timestamp string                 `json:"timestamp,omitempty"`
@@ -771,11 +772,12 @@ func (s *WSServer) applySubscribe(c *wsClient, msg WSMessage) bool {
 			}
 		} else {
 			c.state.domainsPage = &realtime.PageOptions{
-				Offset:    nonNegIntPtr(msg.DomainsPageOffset, 0),
-				Limit:     clampIntPtr(msg.DomainsPageLimit, 50, 200),
-				SortBy:    strPtrVal(msg.DomainsPageSortBy, "totalDownload"),
-				SortOrder: normalizeSortOrder(strPtrVal(msg.DomainsPageSortOrder, "desc")),
-				Search:    strings.TrimSpace(strPtrVal(msg.DomainsPageSearch, "")),
+				Offset:         nonNegIntPtr(msg.DomainsPageOffset, 0),
+				Limit:          clampIntPtr(msg.DomainsPageLimit, 50, 200),
+				SortBy:         strPtrVal(msg.DomainsPageSortBy, "totalDownload"),
+				SortOrder:      normalizeSortOrder(strPtrVal(msg.DomainsPageSortOrder, "desc")),
+				Search:         strings.TrimSpace(strPtrVal(msg.DomainsPageSearch, "")),
+				OwnServiceOnly: msg.DomainsPageOwnService != nil && *msg.DomainsPageOwnService,
 			}
 			changed = true
 		}

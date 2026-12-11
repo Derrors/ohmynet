@@ -8,7 +8,7 @@ package realtime
 
 import "github.com/Derrors/ohmynet/internal/geoip"
 
-// DomainStats 对应 neko-master DomainStats DTO。
+// DomainStats 对应 neko-master DomainStats DTO（M3d 新增 own_service 字段，兼容既有全部字段）。
 type DomainStats struct {
 	Domain           string   `json:"domain"`
 	IPs              []string `json:"ips"`
@@ -18,6 +18,7 @@ type DomainStats struct {
 	LastSeen         string   `json:"lastSeen"`
 	Rules            []string `json:"rules"`
 	Chains           []string `json:"chains"`
+	OwnService       bool     `json:"own_service"`
 }
 
 // IPStats 对应 neko-master IPStats DTO。
@@ -178,13 +179,15 @@ type PaginatedIPStats struct {
 	Total int       `json:"total"`
 }
 
-// PageOptions 封装分页、排序、搜索选项。
+// PageOptions 封装分页、排序、搜索与自有服务过滤选项。
 type PageOptions struct {
-	Offset    int    `json:"offset"`
-	Limit     int    `json:"limit"`
-	SortBy    string `json:"sortBy,omitempty"`
-	SortOrder string `json:"sortOrder,omitempty"`
-	Search    string `json:"search,omitempty"`
+	Offset         int                 `json:"offset"`
+	Limit          int                 `json:"limit"`
+	SortBy         string              `json:"sortBy,omitempty"`
+	SortOrder      string              `json:"sortOrder,omitempty"`
+	Search         string              `json:"search,omitempty"`
+	OwnServiceOnly bool                `json:"own_service,omitempty"`
+	OwnDomains     map[string]struct{} `json:"-"`
 }
 
 // InstanceSummaryInfo 描述 /api/traffic/summary 中返回的实例基本信息（对应 neko-master 的 backend 字段）。
