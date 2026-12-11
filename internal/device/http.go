@@ -20,6 +20,11 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.POST("/api/devices/ignored-macs", s.handleIgnoreMAC).Bind(adminOnly)
 	se.Router.DELETE("/api/devices/ignored-macs/{id}", s.handleUnignoreMAC).Bind(adminOnly)
 
+	se.Router.GET("/api/devices/discovery/settings", s.handleGetDiscoverySettings).Bind(adminOnly)
+	se.Router.PUT("/api/devices/discovery/settings", s.handleUpdateDiscoverySettings).Bind(adminOnly)
+	se.Router.GET("/api/devices/discovery/status", s.handleGetDiscoveryStatus).Bind(userAuth)
+	se.Router.POST("/api/devices/discovery/run", s.handleRunDiscovery).Bind(adminOnly)
+
 	se.Router.GET("/api/devices/{id}", s.handleGet).Bind(userAuth)
 	se.Router.GET("/api/devices/{id}/observations", s.handleListObservations).Bind(userAuth)
 	se.Router.POST("/api/devices", s.handleCreate).Bind(adminOnly)
@@ -177,6 +182,34 @@ func (s *Service) handleUnignoreMAC(e *core.RequestEvent) error {
 	return e.NoContent(http.StatusNoContent)
 }
 
+func (s *Service) handleGetDiscoverySettings(e *core.RequestEvent) error {
+	return e.JSON(http.StatusOK, s.GetDiscoverySettings())
+}
+
+func (s *Service) handleUpdateDiscoverySettings(e *core.RequestEvent) error {
+	var in DiscoverySettings
+	if err := e.BindBody(&in); err != nil {
+		return e.BadRequestError("invalid request body", nil)
+	}
+	saved, err := s.UpdateDiscoverySettings(e.Request.Context(), actorID(e), e.RealIP(), in)
+	if err != nil {
+		return writeDeviceError(e, err)
+	}
+	return e.JSON(http.StatusOK, saved)
+}
+
+func (s *Service) handleGetDiscoveryStatus(e *core.RequestEvent) error {
+	return e.JSON(http.StatusOK, s.GetDiscoveryStatus())
+}
+
+func (s *Service) handleRunDiscovery(e *core.RequestEvent) error {
+	sum, err := s.RunDiscoveryNow(e.Request.Context(), actorID(e), e.RealIP())
+	if err != nil {
+		return writeDeviceError(e, err)
+	}
+	return e.JSON(http.StatusOK, sum)
+}
+
 func actorID(e *core.RequestEvent) string {
 	if e.Auth != nil {
 		return e.Auth.Id
@@ -188,7 +221,7 @@ func writeDeviceError(e *core.RequestEvent, err error) error {
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return e.NotFoundError(err.Error(), nil)
-	case errors.Is(err, ErrConflict):
+	case errors.Is(err, ErrConflict), errors.Is(err, ErrDiscoveryDisabled):
 		return e.JSON(http.StatusConflict, map[string]any{
 			"code":    http.StatusConflict,
 			"message": err.Error(),

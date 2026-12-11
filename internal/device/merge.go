@@ -93,13 +93,26 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 	unmatchedTrafficSet := make(map[string]struct{})
 	createdIDs := make(map[string]bool)
 
-	// 按非 traffic 观测优先处理，这样同轮先由邻居表建立 MAC->IP 映射，再由 traffic 刷新 last_seen。
+	// 按 neighbor → mdns → ssdp → traffic 的确定性优先级排序：
+	// 同轮内先由邻居表建立 MAC↔IP 映射，再由 mDNS/SSDP 补充主机名与详情，最后由 traffic 刷新 last_seen。
 	ordered := make([]ObservationInput, len(obs))
 	copy(ordered, obs)
+	sourceOrder := func(raw string) int {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case ObsSourceNeighbor:
+			return 0
+		case ObsSourceMDNS:
+			return 1
+		case ObsSourceSSDP:
+			return 2
+		case ObsSourceTraffic:
+			return 3
+		default:
+			return 4
+		}
+	}
 	sort.SliceStable(ordered, func(i, j int) bool {
-		ti := strings.ToLower(strings.TrimSpace(ordered[i].Source)) == ObsSourceTraffic
-		tj := strings.ToLower(strings.TrimSpace(ordered[j].Source)) == ObsSourceTraffic
-		return !ti && tj
+		return sourceOrder(ordered[i].Source) < sourceOrder(ordered[j].Source)
 	})
 
 	for _, item := range ordered {

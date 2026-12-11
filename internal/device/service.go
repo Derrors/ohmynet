@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -21,18 +22,21 @@ import (
 
 // ServiceConfig 配置设备服务依赖。
 type ServiceConfig struct {
-	App       core.App
-	Audit     *audit.Service
-	Logger    *slog.Logger
-	OUILookup OUILookupFunc
-	Clock     func() time.Time
+	App           core.App
+	Audit         *audit.Service
+	Logger        *slog.Logger
+	NetMgr        *netx.Manager
+	OUILookup     OUILookupFunc
+	DiscoveryDeps DiscoveryRunnerDeps
+	Clock         func() time.Time
 }
 
-// Service 管理受管设备清单（CRUD、唯一性校验、发现观测合并、待确认与忽略流程及审计）。
+// Service 管理受管设备清单（CRUD、唯一性校验、发现观测合并、待确认与忽略流程、调度与审计）。
 type Service struct {
 	app       core.App
 	audit     *audit.Service
 	logger    *slog.Logger
+	netMgr    *netx.Manager
 	ouiLookup OUILookupFunc
 	now       func() time.Time
 
@@ -40,6 +44,15 @@ type Service struct {
 
 	trafficHintMu       sync.RWMutex
 	unmatchedTrafficIPs []string
+
+	discDepsMu sync.RWMutex
+	discDeps   DiscoveryRunnerDeps
+	discState  discoveryState
+
+	schedMu     sync.Mutex
+	schedCancel context.CancelFunc
+	schedDone   chan struct{}
+	schedReset  chan struct{}
 }
 
 // NewService 创建设备管理服务。
@@ -56,11 +69,14 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		nowFn = time.Now
 	}
 	return &Service{
-		app:       cfg.App,
-		audit:     cfg.Audit,
-		logger:    logger,
-		ouiLookup: cfg.OUILookup,
-		now:       nowFn,
+		app:        cfg.App,
+		audit:      cfg.Audit,
+		logger:     logger,
+		netMgr:     cfg.NetMgr,
+		ouiLookup:  cfg.OUILookup,
+		now:        nowFn,
+		discDeps:   cfg.DiscoveryDeps,
+		schedReset: make(chan struct{}, 1),
 	}, nil
 }
 

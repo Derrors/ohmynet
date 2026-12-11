@@ -1,0 +1,205 @@
+package discovery_test
+
+import (
+	"context"
+	"encoding/binary"
+	"net"
+	"net/netip"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/device/discovery"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+
+type fakePacket struct {
+	data []byte
+	from *net.UDPAddr
+}
+
+type fakePacketConn struct {
+	mu       sync.Mutex
+	local    *net.UDPAddr
+	sent     [][]byte
+	sentTo   []net.Addr
+	incoming []fakePacket
+	idx      int
+}
+
+func (f *fakePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.idx >= len(f.incoming) {
+		return 0, nil, timeoutNetErr{}
+	}
+	pkt := f.incoming[f.idx]
+	f.idx++
+	n := copy(p, pkt.data)
+	return n, pkt.from, nil
+}
+
+func (f *fakePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := append([]byte(nil), p...)
+	f.sent = append(f.sent, cp)
+	f.sentTo = append(f.sentTo, addr)
+	return len(p), nil
+}
+
+func (f *fakePacketConn) Close() error                     { return nil }
+func (f *fakePacketConn) LocalAddr() net.Addr              { return f.local }
+func (f *fakePacketConn) SetDeadline(time.Time) error      { return nil }
+func (f *fakePacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (f *fakePacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+type timeoutNetErr struct{}
+
+func (timeoutNetErr) Error() string   { return "i/o timeout" }
+func (timeoutNetErr) Timeout() bool   { return true }
+func (timeoutNetErr) Temporary() bool { return true }
+
+func encodeTestDNSName(name string) []byte {
+	trimmed := strings.TrimSuffix(name, ".")
+	parts := strings.Split(trimmed, ".")
+	var out []byte
+	for _, p := range parts {
+		out = append(out, byte(len(p)))
+		out = append(out, p...)
+	}
+	return append(out, 0)
+}
+
+func buildTestMDNSResponse(hostName, serviceType, instanceName string, ipv4 [4]byte) []byte {
+	pkt := make([]byte, 12)
+	// Response flags QR=1, AA=1 (0x8400), ANCOUNT=3 (PTR + SRV + A)
+	binary.BigEndian.PutUint16(pkt[2:4], 0x8400)
+	binary.BigEndian.PutUint16(pkt[6:8], 3)
+
+	// 1. PTR: serviceType -> instanceName
+	ptrRData := encodeTestDNSName(instanceName)
+	pkt = append(pkt, encodeTestDNSName(serviceType)...)
+	pkt = binary.BigEndian.AppendUint16(pkt, 12) // PTR
+	pkt = binary.BigEndian.AppendUint16(pkt, 1)  // IN
+	pkt = binary.BigEndian.AppendUint32(pkt, 120)
+	pkt = binary.BigEndian.AppendUint16(pkt, uint16(len(ptrRData)))
+	pkt = append(pkt, ptrRData...)
+
+	// 2. SRV: instanceName -> hostName
+	srvRData := make([]byte, 6)
+	binary.BigEndian.PutUint16(srvRData[4:6], 80)
+	srvRData = append(srvRData, encodeTestDNSName(hostName)...)
+	pkt = append(pkt, encodeTestDNSName(instanceName)...)
+	pkt = binary.BigEndian.AppendUint16(pkt, 33) // SRV
+	pkt = binary.BigEndian.AppendUint16(pkt, 1)
+	pkt = binary.BigEndian.AppendUint32(pkt, 120)
+	pkt = binary.BigEndian.AppendUint16(pkt, uint16(len(srvRData)))
+	pkt = append(pkt, srvRData...)
+
+	// 3. A: hostName -> ipv4
+	pkt = append(pkt, encodeTestDNSName(hostName)...)
+	pkt = binary.BigEndian.AppendUint16(pkt, 1) // A
+	pkt = binary.BigEndian.AppendUint16(pkt, 1)
+	pkt = binary.BigEndian.AppendUint32(pkt, 120)
+	pkt = binary.BigEndian.AppendUint16(pkt, 4)
+	pkt = append(pkt, ipv4[:]...)
+
+	return pkt
+}
+
+// TestMDNSOneShotQuerySemanticsBoundsAndMalformed 覆盖 M5 §7 #2：
+// 绝不绑定 5353、查询带 RFC 6762 QU 一次性查询位、响应条数与报文大小上限、畸形报文不崩溃。
+func TestMDNSOneShotQuerySemanticsBoundsAndMalformed(t *testing.T) {
+	sys := &fakeSysNet{
+		links: []netx.LinkInfo{
+			{Index: 2, Name: "eth0", Type: "device", IsUp: true, HardwareAddr: "00:00:5e:00:53:01"},
+		},
+		routes: []netx.RouteInfo{
+			{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1")},
+		},
+		addrs: []netx.IPAddrInfo{
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.2"), PrefixLen: 24},
+		},
+	}
+	netMgr := netx.NewManager(netx.Config{Sys: sys})
+
+	// 1. 验证强守卫：若底层返回端口 5353 的 socket，必须拒绝执行（绝不占用 5353）
+	badConn := &fakePacketConn{local: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 5353}}
+	cliBad := discovery.NewMDNSClient(netMgr, discovery.MDNSOptions{
+		ServiceTypes:  []string{"_http._tcp.local."},
+		CollectWindow: 50 * time.Millisecond,
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return badConn, nil },
+	})
+	if _, _, err := cliBad.Discover(context.Background(), "", time.Now()); err == nil {
+		t.Fatalf("expected error when socket binds port 5353")
+	}
+
+	// 2. 正常临时端口回放：包含 1 条合法响应、1 条超长包（> maxPacketSize）、1 条压缩指针死循环畸形包、2 条超 maxResponses 响应
+	validPkt := buildTestMDNSResponse("LivingTV.local.", "_airplay._tcp.local.", "LivingTV._airplay._tcp.local.", [4]byte{192, 168, 1, 55})
+	loopPkt := []byte{
+		0x00, 0x00, 0x84, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+		0xC0, 0x0C, // 指向自身 offset 12 的压缩指针死循环
+	}
+	oversizedPkt := make([]byte, 600)
+
+	conn := &fakePacketConn{
+		local: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 49152},
+		incoming: []fakePacket{
+			{data: oversizedPkt, from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 60), Port: 5353}},
+			{data: loopPkt, from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 61), Port: 5353}},
+			{data: validPkt, from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 55), Port: 5353}},
+			// 额外两条超过 maxResponses=2 上限，应不再读取
+			{data: buildTestMDNSResponse("Extra1.local.", "_ssh._tcp.local.", "Extra1._ssh._tcp.local.", [4]byte{192, 168, 1, 62}), from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 62), Port: 5353}},
+		},
+	}
+
+	cli := discovery.NewMDNSClient(netMgr, discovery.MDNSOptions{
+		ServiceTypes:  []string{"_services._dns-sd._udp.local.", "_airplay._tcp.local."},
+		CollectWindow: 100 * time.Millisecond,
+		MaxPacketSize: 512,
+		MaxResponses:  2, // 仅处理 loopPkt + validPkt 两条，不处理 Extra1
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+	})
+
+	obs, stats, err := cli.Discover(context.Background(), "", time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(conn.sent) != 1 {
+		t.Fatalf("expected 1 batched mDNS query sent, got %d", len(conn.sent))
+	}
+	// 验证发出查询的包头与 QU 位（0x8001）
+	qPkt := conn.sent[0]
+	if flags := binary.BigEndian.Uint16(qPkt[2:4]); flags != 0 {
+		t.Fatalf("expected standard query flags=0, got 0x%04x", flags)
+	}
+	if qd := binary.BigEndian.Uint16(qPkt[4:6]); qd != 2 {
+		t.Fatalf("expected QDCOUNT=2, got %d", qd)
+	}
+	// 末尾 4 字节为 QTYPE(PTR=12) + QCLASS(IN|QU=0x8001)
+	if qtype := binary.BigEndian.Uint16(qPkt[len(qPkt)-4 : len(qPkt)-2]); qtype != 12 {
+		t.Fatalf("expected QTYPE=PTR(12), got %d", qtype)
+	}
+	if qclass := binary.BigEndian.Uint16(qPkt[len(qPkt)-2:]); qclass != 0x8001 {
+		t.Fatalf("expected RFC 6762 QU bit QCLASS=0x8001, got 0x%04x", qclass)
+	}
+	if stats.PacketsReceived != 2 || stats.TruncatedOrSkipped != 2 {
+		t.Fatalf("expected PacketsReceived=2 (capped) TruncatedOrSkipped=2 (oversized+loop), got %+v", stats)
+	}
+	if len(obs) != 1 || obs[0].IP != "192.168.1.55" || obs[0].Hostname != "LivingTV" {
+		t.Fatalf("unexpected mDNS observations: %+v", obs)
+	}
+}
+
+// FuzzParseMDNSMessage 覆盖 M5 §7 #2 fuzz 测试：任意畸形字节输入均不得 panic 或死循环。
+func FuzzParseMDNSMessage(f *testing.F) {
+	f.Add(buildTestMDNSResponse("NAS.local.", "_http._tcp.local.", "NAS._http._tcp.local.", [4]byte{192, 168, 1, 2}))
+	f.Add([]byte{0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0xC0, 0x0C})
+	f.Add([]byte{0, 0, 0x84, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x3f})
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		_, _ = discovery.ParseMDNSMessage(data)
+	})
+}

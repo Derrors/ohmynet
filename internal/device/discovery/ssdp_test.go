@@ -1,0 +1,197 @@
+package discovery_test
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/device/discovery"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+
+// TestValidateSSDPLocationStrict 覆盖 M5 §7 #3 安全校验矩阵。
+func TestValidateSSDPLocationStrict(t *testing.T) {
+	sender := netip.MustParseAddr("192.168.1.40")
+	validCases := []string{
+		"http://192.168.1.40:8080/desc.xml",
+		"https://192.168.1.40/rootDesc.xml",
+	}
+	for _, raw := range validCases {
+		if _, err := discovery.ValidateSSDPLocationStrict(raw, sender); err != nil {
+			t.Errorf("expected valid LOCATION %q, got %v", raw, err)
+		}
+	}
+
+	invalidCases := []struct {
+		name   string
+		raw    string
+		sender netip.Addr
+	}{
+		{"host mismatch", "http://192.168.1.41:8080/desc.xml", sender},
+		{"hostname instead of IP", "http://router.example.com/desc.xml", sender},
+		{"public IP", "http://198.51.100.10:8080/desc.xml", netip.MustParseAddr("198.51.100.10")},
+		{"loopback IP", "http://127.0.0.1:8080/desc.xml", netip.MustParseAddr("127.0.0.1")},
+		{"link-local IP", "http://169.254.1.1:8080/desc.xml", netip.MustParseAddr("169.254.1.1")},
+		{"fake-ip", "http://198.18.0.10:8080/desc.xml", netip.MustParseAddr("198.18.0.10")},
+		{"cgnat IP", "http://100.64.0.1:8080/desc.xml", netip.MustParseAddr("100.64.0.1")},
+		{"embedded credentials", "http://user:pass@192.168.1.40:8080/desc.xml", sender},
+		{"ftp scheme", "ftp://192.168.1.40/desc.xml", sender},
+	}
+	for _, tc := range invalidCases {
+		if _, err := discovery.ValidateSSDPLocationStrict(tc.raw, tc.sender); err == nil {
+			t.Errorf("case %q: expected LOCATION %q rejected, got nil", tc.name, tc.raw)
+		}
+	}
+}
+
+// TestSSDPFetchRedirectOversizeMalformedAndCache 覆盖 M5 §7 #3：
+// 重定向拒绝、>64 KiB 响应体拒绝、畸形 XML 安全处理、1 小时缓存生效。
+func TestSSDPFetchRedirectOversizeMalformedAndCache(t *testing.T) {
+	var okHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok.xml":
+			okHits.Add(1)
+			w.Header().Set("Content-Type", "text/xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+    <friendlyName>Living Speaker</friendlyName>
+    <manufacturer>Example Audio</manufacturer>
+    <modelName>SPK-1</modelName>
+  </device>
+</root>`))
+		case "/redirect":
+			http.Redirect(w, r, "/ok.xml", http.StatusFound)
+		case "/oversize":
+			w.Header().Set("Content-Type", "text/xml")
+			_, _ = w.Write([]byte("<root><device><friendlyName>" + strings.Repeat("A", 70*1024) + "</friendlyName></device></root>"))
+		case "/malformed":
+			w.Header().Set("Content-Type", "text/xml")
+			_, _ = w.Write([]byte(`<root><device><broken`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	netMgr := netx.NewManager(netx.Config{})
+	cli := discovery.NewSSDPClient(netMgr, discovery.SSDPOptions{
+		Clock: func() time.Time { return now },
+		HTTPClientFactory: func(netip.Addr) *http.Client {
+			return srv.Client()
+		},
+	})
+
+	ctx := context.Background()
+	src := netip.MustParseAddr("192.168.1.2")
+
+	// 1. 重定向拒绝
+	redirURL, _ := url.Parse(srv.URL + "/redirect")
+	if _, _, err := cli.FetchDescription(ctx, redirURL, src, now); !errors.Is(err, discovery.ErrSSDPRedirectForbidden) {
+		t.Fatalf("expected ErrSSDPRedirectForbidden, got %v", err)
+	}
+
+	// 2. 超过 64 KiB 拒绝
+	overURL, _ := url.Parse(srv.URL + "/oversize")
+	if _, _, err := cli.FetchDescription(ctx, overURL, src, now); !errors.Is(err, discovery.ErrSSDPDescTooLarge) {
+		t.Fatalf("expected ErrSSDPDescTooLarge, got %v", err)
+	}
+
+	// 3. 畸形 XML 返回错误且不崩溃
+	malURL, _ := url.Parse(srv.URL + "/malformed")
+	if _, _, err := cli.FetchDescription(ctx, malURL, src, now); err == nil {
+		t.Fatalf("expected parse error for malformed XML")
+	}
+
+	// 4. 正常 XML 提取成功 + 1 小时缓存生效
+	okURL, _ := url.Parse(srv.URL + "/ok.xml")
+	desc1, hit1, err := cli.FetchDescription(ctx, okURL, src, now)
+	if err != nil || hit1 || desc1.FriendlyName != "Living Speaker" || desc1.ModelName != "SPK-1" {
+		t.Fatalf("first FetchDescription failed: desc=%+v hit=%v err=%v", desc1, hit1, err)
+	}
+	if okHits.Load() != 1 {
+		t.Fatalf("expected 1 HTTP fetch, got %d", okHits.Load())
+	}
+
+	// 30 分钟后命中缓存，不发起网络请求
+	desc2, hit2, err := cli.FetchDescription(ctx, okURL, src, now.Add(30*time.Minute))
+	if err != nil || !hit2 || desc2.FriendlyName != "Living Speaker" {
+		t.Fatalf("cached FetchDescription failed: desc=%+v hit=%v err=%v", desc2, hit2, err)
+	}
+	if okHits.Load() != 1 {
+		t.Fatalf("expected cache hit with 0 extra HTTP fetches, got %d", okHits.Load())
+	}
+
+	// 61 分钟后缓存过期，重新请求
+	_, hit3, err := cli.FetchDescription(ctx, okURL, src, now.Add(61*time.Minute))
+	if err != nil || hit3 || okHits.Load() != 2 {
+		t.Fatalf("expected cache expiry after 1h, hit=%v hits=%d err=%v", hit3, okHits.Load(), err)
+	}
+}
+
+// TestSSDPDiscoverRejectsUntrustedLocations 验证 Discover 统计被拒绝的 LOCATION 数量并安全聚合合法响应。
+func TestSSDPDiscoverRejectsUntrustedLocations(t *testing.T) {
+	sys := &fakeSysNet{
+		links: []netx.LinkInfo{
+			{Index: 2, Name: "eth0", Type: "device", IsUp: true, HardwareAddr: "00:00:5e:00:53:01"},
+		},
+		routes: []netx.RouteInfo{
+			{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1")},
+		},
+		addrs: []netx.IPAddrInfo{
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.2"), PrefixLen: 24},
+		},
+	}
+	netMgr := netx.NewManager(netx.Config{Sys: sys})
+
+	conn := &fakePacketConn{
+		local: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50123},
+		incoming: []fakePacket{
+			// 伪造指向其他主机 IP 的 LOCATION -> 被拒绝，但保留该发送方的 SERVER 头观测
+			{
+				data: []byte("HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.99:80/evil.xml\r\nSERVER: FakeBox/1.0\r\nST: ssdp:all\r\n\r\n"),
+				from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 50), Port: 1900},
+			},
+			// 公网地址发送方 -> 拒绝
+			{
+				data: []byte("HTTP/1.1 200 OK\r\nLOCATION: http://198.51.100.5/desc.xml\r\nSERVER: Public/1.0\r\n\r\n"),
+				from: &net.UDPAddr{IP: net.IPv4(198, 51, 100, 5), Port: 1900},
+			},
+		},
+	}
+
+	var fetched atomic.Int32
+	cli := discovery.NewSSDPClient(netMgr, discovery.SSDPOptions{
+		CollectWindow: 50 * time.Millisecond,
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+		HTTPClientFactory: func(netip.Addr) *http.Client {
+			fetched.Add(1)
+			return netMgr.NewHTTPClient(netx.HTTPClientOptions{})
+		},
+	})
+
+	obs, stats, err := cli.Discover(context.Background(), "", time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if stats.RejectedLocations != 2 {
+		t.Fatalf("expected RejectedLocations=2, got %+v", stats)
+	}
+	if fetched.Load() != 0 {
+		t.Fatalf("expected 0 HTTP GETs for untrusted LOCATIONs, got %d", fetched.Load())
+	}
+	if len(obs) != 1 || obs[0].IP != "192.168.1.50" || obs[0].Detail["server"] != "FakeBox/1.0" {
+		t.Fatalf("expected private sender SERVER header kept without XML fetch, got %+v", obs)
+	}
+}
