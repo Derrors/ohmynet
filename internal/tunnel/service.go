@@ -18,6 +18,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
@@ -117,6 +118,21 @@ type Service struct {
 
 	serverRefCheckersMu sync.RWMutex
 	serverRefCheckers   []func(ctx context.Context, serverID string) ([]string, error)
+
+	// serverStateChangedAt 记录每个 FrpServer 最近一次 frpc 状态迁移时间（供 M6a D10 只读关联）。
+	serverStateMu        sync.RWMutex
+	serverLastState      map[string]frpengine.ServerState
+	serverStateChangedAt map[string]time.Time
+}
+
+// ServerStatusSummary 描述单个 FrpServer 的只读运行状态摘要（供 netdiag M6a D10/§6 读取，绝不触发新连接）。
+type ServerStatusSummary struct {
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	Enabled           bool   `json:"enabled"`
+	State             string `json:"state"`
+	LastError         string `json:"last_error,omitempty"`
+	LastStateChangeAt string `json:"last_state_change_at,omitempty"`
 }
 
 type refMutex struct {
@@ -199,9 +215,11 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		logger:          logger,
 		resolveTimeout:  resolveTimeout,
 		resolveInterval: resolveInterval,
-		resolveHostFn:   cfg.ResolveHostFunc,
-		selectLocalIPFn: cfg.SelectLocalIPFunc,
-		tickets:         make(map[string]logTicketEntry),
+		resolveHostFn:        cfg.ResolveHostFunc,
+		selectLocalIPFn:      cfg.SelectLocalIPFunc,
+		tickets:              make(map[string]logTicketEntry),
+		serverLastState:      make(map[string]frpengine.ServerState),
+		serverStateChangedAt: make(map[string]time.Time),
 	}
 
 	eng, err := frpengine.New(frpengine.Options{
@@ -285,6 +303,53 @@ func (s *Service) CheckAgentReferences(_ context.Context, agentID string) ([]str
 		refs = append(refs, fmt.Sprintf("frp_server:%s (%s)", r.GetString("name"), r.Id))
 	}
 	return refs, nil
+}
+
+// ListServerStatuses 只读返回所有 FrpServer 的当前状态、脱敏后的 last_error 与最近一次状态变化时间（M6a D10 / §6）。
+// 该方法不建立任何网络连接，也不触发 frpc 启动或重载。
+func (s *Service) ListServerStatuses(_ context.Context) ([]ServerStatusSummary, error) {
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	if err != nil {
+		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionFRPServers, err)
+	}
+	var srvs []*core.Record
+	if err := s.app.RecordQuery(col).OrderBy("name ASC", "id ASC").All(&srvs); err != nil {
+		return nil, fmt.Errorf("list frp servers: %w", err)
+	}
+
+	s.serverStateMu.RLock()
+	changedAtSnapshot := make(map[string]time.Time, len(s.serverStateChangedAt))
+	for id, ts := range s.serverStateChangedAt {
+		changedAtSnapshot[id] = ts
+	}
+	s.serverStateMu.RUnlock()
+
+	out := make([]ServerStatusSummary, 0, len(srvs))
+	for _, srv := range srvs {
+		state := strings.TrimSpace(srv.GetString("status"))
+		if state == "" {
+			state = string(frpengine.ServerStateStopped)
+		}
+		lastErr := strings.TrimSpace(srv.GetString("last_error"))
+		if lastErr != "" {
+			lastErr = redact.SanitizeDisplayString(redact.StringURLs(lastErr), 256)
+		}
+		changedAt := ""
+		if ts, ok := changedAtSnapshot[srv.Id]; ok && !ts.IsZero() {
+			changedAt = ts.UTC().Format(time.RFC3339)
+		} else if upd := srv.GetDateTime("updated").Time(); !upd.IsZero() {
+			changedAt = upd.UTC().Format(time.RFC3339)
+		}
+		out = append(out, ServerStatusSummary{
+			ID:                srv.Id,
+			Name:              srv.GetString("name"),
+			Enabled:           srv.GetBool("enabled"),
+			State:             state,
+			LastError:         lastErr,
+			LastStateChangeAt: changedAt,
+		})
+	}
+	return out, nil
 }
 
 // ListAgentTCPProxyTargets 列出所有关联 VPS agent 的启用 frp_server 上已启用的 TCP 代理端口，供 netdiag 执行 frps_port 探测（§4.2）。
@@ -556,6 +621,19 @@ func (s *Service) autoStartServers(ctx context.Context) {
 
 // OnServerState 在 frpc 状态迁移时仅写回运行时列（不覆写用户并发编辑的配置列，review-1 B2）。
 func (s *Service) OnServerState(serverID string, state frpengine.ServerState, boundLocalIP string, lastErr string) {
+	s.serverStateMu.Lock()
+	if s.serverLastState == nil {
+		s.serverLastState = make(map[string]frpengine.ServerState)
+	}
+	if s.serverStateChangedAt == nil {
+		s.serverStateChangedAt = make(map[string]time.Time)
+	}
+	if prev, ok := s.serverLastState[serverID]; !ok || prev != state {
+		s.serverLastState[serverID] = state
+		s.serverStateChangedAt[serverID] = time.Now().UTC()
+	}
+	s.serverStateMu.Unlock()
+
 	cols := map[string]any{
 		"status":         string(state),
 		"bound_local_ip": strings.TrimSpace(boundLocalIP),
