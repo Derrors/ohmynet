@@ -10,9 +10,11 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 const (
@@ -30,8 +32,8 @@ var (
 	uptimeDHMRe   = regexp.MustCompile(`(?i)(?:(\d+)\s*(?:days?|d|天))?\s*(?:(\d+)\s*(?:hours?|hrs?|h|小时|时))?\s*(?:(\d+)\s*(?:minutes?|mins?|m|分|分钟))?\s*(?:(\d+)\s*(?:seconds?|secs?|s|秒))?`)
 	floatExtract  = regexp.MustCompile(`[-+]?\d+(?:\.\d+)?`)
 
-	// qa.md A1 #3、review-ont-1 #5 & qa.md A4 #5：落盘前强制脱敏的敏感字段名与值形态规则。
-	captureSensitiveKeyRe  = regexp.MustCompile(`(?i)pass|pwd|psk|key|secret|token|checktoken|randomnum|username|user_name|loid|serial|gpon_?sn|pon_?sn|dev_?sn|sn$|macaddr|mac_addr|_mac$|^mac$|wan_?ip|ip_?addr|ipv4|ipv6|gateway|dns|序列号|设备标识`)
+	// qa.md A1 #3、review-ont-1 #5、qa.md A4 #5 & A5：落盘前强制脱敏的敏感字段名与值形态规则。
+	captureSensitiveKeyRe  = regexp.MustCompile(`(?i)pass|pwd|psk|key|secret|token|checktoken|randomnum|username|user_name|loid|serial|gpon_?sn|pon_?sn|dev_?sn|product_?sn|dev_?id|device_?id|equip_?id|sn$|macaddr|mac_addr|_mac$|^mac$|wan_?ip|ip_?addr|ipv4|ipv6|gateway|dns|序列号|设备标识|逻辑标识|宽带账号|拨号账号|mac地址|ip地址`)
 	captureParaPairRe      = regexp.MustCompile(`(?is)(<ParaName>\s*([^<]{1,128}?)\s*</ParaName>\s*<ParaValue>)([^<]*)(</ParaValue>)`)
 	captureXMLTagRe        = regexp.MustCompile(`(?is)<([A-Za-z_][A-Za-z0-9_.:-]{0,127})>([^<]*)</([A-Za-z_][A-Za-z0-9_.:-]{0,127})>`)
 	captureTransferRe      = regexp.MustCompile(`(?is)(Transfer_meaning\(\s*['"]([^'"]{1,128})['"]\s*,\s*['"])([^'"]*)(['"]\s*\))`)
@@ -42,11 +44,15 @@ var (
 	captureJSGetElemHTMLRe = regexp.MustCompile(`(?i)((?:getElementById|getObj)\(\s*['"]([^'"]{1,128})['"]\s*\)\s*\.(?:innerHTML|innerText)\s*=\s*['"])([^'"]*)(['"])`)
 	captureJSVarStrRe      = regexp.MustCompile(`(?i)(\b(?:var|let|const)\s+([A-Za-z_$][A-Za-z0-9_$]{0,127})\s*=\s*['"])([^'"]*)(['"])`)
 	captureJSVarNumRe      = regexp.MustCompile(`(?i)(\b(?:var|let|const)\s+([A-Za-z_$][A-Za-z0-9_$]{0,127})\s*=\s*)(\d{4,})\b`)
-	captureHTMLTableCellRe = regexp.MustCompile(`(?is)(<td[^>]*>\s*([^<]{1,64}?)\s*</td>\s*<td[^>]*>\s*)([^<]+?)(\s*</td>)`)
+	captureHTMLTableCellRe = regexp.MustCompile(`(?is)(<(?:td|th)[^>]*>\s*([^<]{1,64}?)\s*</(?:td|th)>\s*<td[^>]*>\s*)([^<]+?)(\s*</td>)`)
+	captureHTMLElemIDRe    = regexp.MustCompile(`(?is)(<(?:td|span|div|font)\b[^>]*\bid\s*=\s*["']([^"']{1,128})["'][^>]*>\s*)([^<]+?)(\s*</(?:td|span|div|font)>)`)
 	captureMACLiteralRe    = regexp.MustCompile(`(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b`)
 	captureZTESNLiteralRe  = regexp.MustCompile(`\bZTEG[0-9A-Za-z]{6,16}\b`)
 	captureIPv4LiteralRe   = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
 	captureIPv6LiteralRe   = regexp.MustCompile(`(?i)(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:/\d{1,3})?`)
+
+	// qa.md A5：匹配 /unicom.html 中指向 template.gch 的主内容 iframe（不带 query）。
+	gchTemplateFrameRe = regexp.MustCompile(`(?is)<iframe\b[^>]*\bsrc\s*=\s*["']/?template\.gch["']`)
 
 	// 经典 .gch（含运营商定制 JS 动态表单）解析正则（review-ont-1 #3）。
 	gchJSElemAssignRe = regexp.MustCompile(`(?i)(?:getElementById|getObj)\(\s*['"]([A-Za-z_][A-Za-z0-9_]{0,63})['"]\s*\)\s*\.value\s*=\s*['"]([^'"]{0,256})['"]`)
@@ -81,13 +87,28 @@ func inspectCaptureBody(rawBody []byte) captureBodySignals {
 	}
 }
 
+// hasGCHTemplateFrame 检查 /unicom.html 是否包含指向 template.gch（无 query）的 iframe（qa.md A5）。
+func hasGCHTemplateFrame(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	return gchTemplateFrameRe.Match(body)
+}
+
 // ScrubCaptureBytes 在将光猫抓取的原始响应写入 .local/ 之前，
-// 按 qa.md A1 #3 与 review-ont-1 #5 将名称匹配敏感规则的 XML、HTML、JSON 与 JS 赋值替换为 `[scrubbed]`。
+// 按 qa.md A1 #3、review-ont-1 #5、qa.md A4 #5 与 A5 将名称匹配敏感规则的 XML、HTML、JSON 与 JS 赋值替换为 `[scrubbed]`。
+// 对非 UTF-8 的 GB2312/GB18030 页面先解码为 UTF-8，确保中文敏感表头（序列号/设备标识/逻辑标识等）可靠脱敏。
 func ScrubCaptureBytes(raw []byte) []byte {
 	if len(raw) == 0 {
 		return nil
 	}
-	s := string(raw)
+	decoded := raw
+	if !utf8.Valid(raw) {
+		if out, err := simplifiedchinese.GB18030.NewDecoder().Bytes(raw); err == nil && len(out) > 0 {
+			decoded = out
+		}
+	}
+	s := string(decoded)
 
 	s = captureParaPairRe.ReplaceAllStringFunc(s, func(match string) string {
 		sub := captureParaPairRe.FindStringSubmatch(match)
@@ -183,6 +204,17 @@ func ScrubCaptureBytes(raw []byte) []byte {
 		label := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sub[2]), ":"))
 		label = strings.TrimSuffix(label, "：")
 		if !captureSensitiveKeyRe.MatchString(label) {
+			return match
+		}
+		return sub[1] + "[scrubbed]" + sub[4]
+	})
+
+	s = captureHTMLElemIDRe.ReplaceAllStringFunc(s, func(match string) string {
+		sub := captureHTMLElemIDRe.FindStringSubmatch(match)
+		if len(sub) != 5 {
+			return match
+		}
+		if !captureSensitiveKeyRe.MatchString(strings.TrimSpace(sub[2])) {
 			return match
 		}
 		return sub[1] + "[scrubbed]" + sub[4]

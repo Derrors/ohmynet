@@ -20,6 +20,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/device/adapter"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 func loadFixture(t *testing.T, name string) []byte {
@@ -1975,6 +1976,424 @@ var link = "getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch";
 		for _, keep := range []string{"255.255.255.0", "127.0.0.1", "0.0.0.0", "::1", "pon_status_link_info_t.gch"} {
 			if !strings.Contains(got, keep) {
 				t.Fatalf("ScrubCaptureBytes over-scrubbed %q in:\n%s", keep, got)
+			}
+		}
+	})
+}
+
+// TestZTEONTReviewA5TemplateFrameAndRedirectDiagnostics 完整覆盖 qa.md A5 #1–#5：
+//  1. 拒绝直接请求 GET /template.gch（无论静态白名单或新会话，即使带 Referer /unicom.html）；
+//  2. 拒绝在完成 POST /menu.gch -> 302 -> GET /unicom.html (200) 之前、menu 未 302、unicom 非 200 或登出后请求 GET /template.gch；
+//  3. 即使会话已满足前提，仍拒绝带 query/fragment/非 GET/缺失或错误 Referer，以及重定向到 /template.gch；
+//  4. MaxSessionRequests=6 精确执行 6 步：GET / -> POST / -> POST /menu.gch (302) -> GET /unicom.html (200) -> GET /template.gch (200) -> POST / [logout] (302 不跟进)；
+//  5. 登出 3xx 不跟进且落盘无值 0600 诊断头；预算用尽中止的重定向同样统一落盘无值 0600 诊断头；跨主机登出 302 不泄露外域；GB2312 中文敏感表项可可靠脱敏。
+func TestZTEONTReviewA5TemplateFrameAndRedirectDiagnostics(t *testing.T) {
+	// 1. 直接请求 /template.gch 必须被拒绝（0 网络请求）
+	t.Run("reject_direct_get_template_gch", func(t *testing.T) {
+		for _, tc := range []struct {
+			method string
+			target string
+		}{
+			{http.MethodGet, "/template.gch"},
+			{http.MethodGet, "/template.gch?menu=status"},
+			{http.MethodGet, "/template.gch#frag"},
+			{http.MethodPost, "/template.gch"},
+		} {
+			if err := ValidateRequestTarget(tc.method, tc.target); !errors.Is(err, ErrEndpointNotAllowed) {
+				t.Fatalf("ValidateRequestTarget(%s, %q): expected ErrEndpointNotAllowed, got %v", tc.method, tc.target, err)
+			}
+		}
+
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		cli, err := newWhitelistedClient(netx.NewManager(netx.Config{}), srv.URL, 0, "", true, true, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 即使显式伪造 Referer: .../unicom.html，未完成内部会话流转仍必须拒绝
+		for _, hdrs := range []map[string]string{nil, {"Referer": srv.URL + "/unicom.html"}} {
+			if _, err := cli.do(context.Background(), http.MethodGet, "/template.gch", nil, hdrs); !errors.Is(err, ErrEndpointNotAllowed) {
+				t.Fatalf("direct GET /template.gch (hdrs=%v): expected ErrEndpointNotAllowed, got %v", hdrs, err)
+			}
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 wire hits for direct GET /template.gch, got %d", hits.Load())
+		}
+	})
+
+	// 2. 顺序不对（登录后未走 menu.gch->302->unicom.html / menu 直接 200 / unicom 返回 500 / 登出后）均必须拒绝
+	t.Run("reject_template_gch_before_unicom_transition_or_after_logout", func(t *testing.T) {
+		var (
+			templateHits atomic.Int32
+			menuMode     atomic.Int32 // 0: direct 200; 1: 302->unicom(500); 2: 302->unicom(200)
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
+				_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/" && r.URL.RawQuery == "":
+				if string(raw) == gchRootLogoutFormEncoded {
+					http.Redirect(w, r, "/", http.StatusFound)
+					return
+				}
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_SEQ_SID", Path: "/"})
+				_, _ = w.Write(loadFixture(t, "gch_root_portal_menu.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/menu.gch":
+				if menuMode.Load() == 0 {
+					_, _ = w.Write([]byte("<html>direct 200 without unicom redirect</html>"))
+					return
+				}
+				http.Redirect(w, r, "/unicom.html", http.StatusFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/unicom.html":
+				if menuMode.Load() == 1 {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				_, _ = w.Write(loadFixture(t, "gch_unicom_frame.html"))
+			case r.URL.Path == "/template.gch":
+				templateHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		ctx := context.Background()
+
+		// 场景 A：仅完成登录（且已调用 setAuthenticated("/unicom.html")），尚未走 menu.gch -> 302 -> unicom.html
+		cliA, err := newWhitelistedClient(netx.NewManager(netx.Config{}), srv.URL, 0, "", true, true, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cliA.do(ctx, http.MethodGet, "/", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		cliA.setAuthenticated("/unicom.html")
+		if _, err := cliA.do(ctx, http.MethodGet, "/template.gch", nil, map[string]string{"Referer": srv.URL + "/unicom.html"}); !errors.Is(err, ErrEndpointNotAllowed) {
+			t.Fatalf("scenario A (before menu.gch): expected ErrEndpointNotAllowed, got %v", err)
+		}
+
+		// 场景 B：POST /menu.gch 直接返回 200（未 302 跳转 /unicom.html）
+		menuMode.Store(0)
+		if _, err := cliA.do(ctx, http.MethodPost, "/menu.gch", gchStatusMenuForm(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cliA.do(ctx, http.MethodGet, "/template.gch", nil, map[string]string{"Referer": srv.URL + "/unicom.html"}); !errors.Is(err, ErrEndpointNotAllowed) {
+			t.Fatalf("scenario B (menu 200 no redirect): expected ErrEndpointNotAllowed, got %v", err)
+		}
+
+		// 场景 C：POST /menu.gch -> 302 -> GET /unicom.html 返回 500（非 200）
+		menuMode.Store(1)
+		cliC, err := newWhitelistedClient(netx.NewManager(netx.Config{}), srv.URL, 0, "", true, true, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cliC.do(ctx, http.MethodPost, "/menu.gch", gchStatusMenuForm(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cliC.do(ctx, http.MethodGet, "/template.gch", nil, map[string]string{"Referer": srv.URL + "/unicom.html"}); !errors.Is(err, ErrEndpointNotAllowed) {
+			t.Fatalf("scenario C (unicom 500): expected ErrEndpointNotAllowed, got %v", err)
+		}
+
+		// 场景 D：完成 menu.gch -> 302 -> unicom.html (200) 后校验非法 query/方法/Referer，以及登出后不可再访问
+		menuMode.Store(2)
+		cliD, err := newWhitelistedClient(netx.NewManager(netx.Config{}), srv.URL, 0, "", true, true, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cliD.do(ctx, http.MethodPost, "/menu.gch", gchStatusMenuForm(), nil); err != nil {
+			t.Fatal(err)
+		}
+		for _, badTarget := range []string{"/template.gch?tab=status", "/template.gch#top", "/../template.gch"} {
+			if _, err := cliD.do(ctx, http.MethodGet, badTarget, nil, map[string]string{"Referer": srv.URL + "/unicom.html"}); !errors.Is(err, ErrEndpointNotAllowed) {
+				t.Fatalf("scenario D bad target %q: expected ErrEndpointNotAllowed, got %v", badTarget, err)
+			}
+		}
+		if _, err := cliD.do(ctx, http.MethodPost, "/template.gch", nil, map[string]string{"Referer": srv.URL + "/unicom.html"}); !errors.Is(err, ErrEndpointNotAllowed) {
+			t.Fatalf("scenario D POST /template.gch: expected ErrEndpointNotAllowed, got %v", err)
+		}
+		for _, badRef := range []string{"", srv.URL + "/", srv.URL + "/menu.gch", "http://198.51.100.9/unicom.html"} {
+			if _, err := cliD.do(ctx, http.MethodGet, "/template.gch", nil, map[string]string{"Referer": badRef}); !errors.Is(err, ErrEndpointNotAllowed) {
+				t.Fatalf("scenario D bad Referer %q: expected ErrEndpointNotAllowed, got %v", badRef, err)
+			}
+		}
+		// 执行登出后，会话状态清除，再次请求 /template.gch 必须被拒绝
+		if _, err := cliD.do(ctx, http.MethodPost, "/", gchRootLogoutForm(), nil); err != nil {
+			t.Fatalf("scenario D logout failed: %v", err)
+		}
+		if _, err := cliD.do(ctx, http.MethodGet, "/template.gch", nil, map[string]string{"Referer": srv.URL + "/unicom.html"}); !errors.Is(err, ErrEndpointNotAllowed) {
+			t.Fatalf("scenario D after logout: expected ErrEndpointNotAllowed, got %v", err)
+		}
+
+		if templateHits.Load() != 0 {
+			t.Fatalf("expected 0 wire hits to /template.gch across all negative cases, got %d", templateHits.Load())
+		}
+	})
+
+	// 3. 精确 6 步序列（MaxSessionRequests=6）+ 登出 302 不跟进并落盘无值 0600 诊断头 + GB2312 中文脱敏
+	t.Run("exact_six_step_template_gch_and_logout_302_no_follow", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			wireSeq     []string
+			templateRef string
+			logoutCount int
+		)
+		// 构造 GB2312 编码的合成 template.gch（包含中文敏感表头、MAC、序列号、WAN IP 与非敏感只读子页链接）
+		templateUTF8 := `<html><head><meta http-equiv="Content-Type" content="text/html; charset=gb2312" /></head><body>
+<table>
+<tr><th>设备标识号</th><td>SANDBOX_DEVID_889900</td></tr>
+<tr><td>设备序列号</td><td>ZTEG0011AABB</td></tr>
+<tr><td>逻辑标识</td><td>SANDBOX_LOID_776655</td></tr>
+<tr><td>MAC地址</td><td>02:00:00:AB:CD:EF</td></tr>
+<tr><td>WAN IP地址</td><td>198.51.100.88</td></tr>
+</table>
+<a href="getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch">光模块信息</a>
+</body></html>`
+		templateGB, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte(templateUTF8))
+		if err != nil {
+			t.Fatalf("encode GB18030 fixture: %v", err)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			wireSeq = append(wireSeq, r.Method+" "+r.URL.RequestURI())
+			mu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
+				_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/" && r.URL.RawQuery == "":
+				if string(raw) == gchRootLogoutFormEncoded {
+					mu.Lock()
+					logoutCount++
+					mu.Unlock()
+					http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_LOGOUT_CLEARED", Path: "/"})
+					http.Redirect(w, r, "/", http.StatusFound)
+					return
+				}
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_6STEP_SID", Path: "/"})
+				_, _ = w.Write(loadFixture(t, "gch_root_portal_menu.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/menu.gch":
+				if string(raw) != gchStatusMenuFormEncoded {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				http.Redirect(w, r, "/unicom.html", http.StatusFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/unicom.html" && r.URL.RawQuery == "":
+				w.Header().Set("Content-Type", "text/html; charset=gb2312")
+				_, _ = w.Write(loadFixture(t, "gch_unicom_frame.html"))
+			case r.Method == http.MethodGet && r.URL.Path == "/template.gch" && r.URL.RawQuery == "":
+				mu.Lock()
+				templateRef = r.Header.Get("Referer")
+				mu.Unlock()
+				w.Header().Set("Content-Type", "text/html; charset=gb2312")
+				_, _ = w.Write(templateGB)
+			default:
+				t.Errorf("unexpected extra wire request: %s %s", r.Method, r.URL.RequestURI())
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		capDir := filepath.Join(t.TempDir(), "captures")
+		var logBuf bytes.Buffer
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "sandbox-ont-pass",
+			FirmwareFamily:       FirmwareFamilyGCH,
+			LoginPath:            "/",
+			MaxSessionRequests:   6,
+			CaptureDir:           capDir,
+			Logger:               slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})),
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = adp.ReadSnapshot(context.Background())
+		if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryAuthFailed {
+			t.Fatalf("expected fail-closed auth_failed when budget=6 stops after template.gch, got %q (err=%v)", got, err)
+		}
+
+		mu.Lock()
+		gotSeq := append([]string(nil), wireSeq...)
+		gotRef := templateRef
+		gotLogout := logoutCount
+		mu.Unlock()
+
+		wantSeq := []string{"GET /", "POST /", "POST /menu.gch", "GET /unicom.html", "GET /template.gch", "POST /"}
+		if strings.Join(gotSeq, "|") != strings.Join(wantSeq, "|") {
+			t.Fatalf("6-step wire sequence mismatch:\ngot:  %v\nwant: %v", gotSeq, wantSeq)
+		}
+		if gotRef != srv.URL+"/unicom.html" {
+			t.Fatalf("GET /template.gch Referer mismatch: got %q want %q", gotRef, srv.URL+"/unicom.html")
+		}
+		if gotLogout != 1 {
+			t.Fatalf("expected exactly 1 logout POST, got %d", gotLogout)
+		}
+
+		logs := logBuf.String()
+		for _, wantPart := range []string{"total_requests=6", "GET /unicom.html -> 200", "GET /template.gch -> 200", "POST / [logout] -> 302"} {
+			if !strings.Contains(logs, wantPart) {
+				t.Fatalf("expected %q in session summary log, got:\n%s", wantPart, logs)
+			}
+		}
+
+		entries, err := os.ReadDir(capDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var foundTemplate, foundLogout302 bool
+		for _, ent := range entries {
+			info, _ := ent.Info()
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("expected 0600 perm on %s, got %04o", ent.Name(), info.Mode().Perm())
+			}
+			content, _ := os.ReadFile(filepath.Join(capDir, ent.Name()))
+			s := string(content)
+			switch {
+			case strings.Contains(ent.Name(), "GET_template_gch"):
+				foundTemplate = true
+				for _, leaked := range []string{"SANDBOX_DEVID_889900", "ZTEG0011AABB", "SANDBOX_LOID_776655", "02:00:00:AB:CD:EF", "198.51.100.88"} {
+					if strings.Contains(s, leaked) {
+						t.Fatalf("template.gch capture leaked %q:\n%s", leaked, s)
+					}
+				}
+				if !strings.Contains(s, "pon_status_link_info_t.gch") {
+					t.Fatalf("template.gch capture over-scrubbed status link:\n%s", s)
+				}
+			case strings.Contains(ent.Name(), "POST_root_redirect_blocked"):
+				foundLogout302 = true
+				for _, wantLine := range []string{
+					"status: 302",
+					"stop_reason: logout_no_follow",
+					"response_set_cookie_count: 1",
+					"blocked_redirect_same_origin: true",
+					"blocked_redirect_path: /",
+					"blocked_redirect_query_keys: ",
+				} {
+					if !strings.Contains(s, wantLine) {
+						t.Fatalf("logout 302 diagnostic header missing %q:\n%s", wantLine, s)
+					}
+				}
+				if strings.Contains(s, "SANDBOX_LOGOUT_CLEARED") {
+					t.Fatalf("logout 302 diagnostic header leaked Set-Cookie value:\n%s", s)
+				}
+			}
+		}
+		if !foundTemplate || !foundLogout302 {
+			t.Fatalf("expected both GET_template_gch (%v) and POST_root_redirect_blocked (%v) captures", foundTemplate, foundLogout302)
+		}
+	})
+
+	// 4. 预算用尽中止的重定向同样统一落盘无值 0600 诊断头
+	t.Run("budget_exceeded_redirect_writes_diagnostic_capture", func(t *testing.T) {
+		var rootHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" {
+				rootHits.Add(1)
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_BUDGET_COOKIE", Path: "/"})
+				http.Redirect(w, r, "/login.gch", http.StatusFound)
+				return
+			}
+			t.Errorf("budget-exceeded redirect must not reach %s", r.URL.RequestURI())
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		capDir := filepath.Join(t.TempDir(), "captures")
+		// maxRequests=2：非登出请求上限为 2-1=1，首跳 GET / 消耗第 1 次后，302 -> /login.gch 被预算停住
+		cli, err := newWhitelistedClient(netx.NewManager(netx.Config{}), srv.URL, 0, "", true, true, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cli.captureDir = capDir
+
+		_, err = cli.do(context.Background(), http.MethodGet, "/", nil, nil)
+		if !errors.Is(err, ErrRequestBudgetExceeded) {
+			t.Fatalf("expected ErrRequestBudgetExceeded, got %v", err)
+		}
+		if rootHits.Load() != 1 {
+			t.Fatalf("expected exactly 1 hit to /, got %d", rootHits.Load())
+		}
+		entries, err := os.ReadDir(capDir)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("expected 1 stopped-redirect capture file, got len=%d err=%v", len(entries), err)
+		}
+		info, _ := entries[0].Info()
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 perm, got %04o", info.Mode().Perm())
+		}
+		raw, _ := os.ReadFile(filepath.Join(capDir, entries[0].Name()))
+		s := string(raw)
+		for _, wantLine := range []string{
+			"status: 302",
+			"stop_reason: budget_exceeded",
+			"response_set_cookie_count: 1",
+			"blocked_redirect_same_origin: true",
+			"blocked_redirect_path: /login.gch",
+		} {
+			if !strings.Contains(s, wantLine) {
+				t.Fatalf("budget-exceeded redirect capture missing %q:\n%s", wantLine, s)
+			}
+		}
+		if strings.Contains(s, "SANDBOX_BUDGET_COOKIE") {
+			t.Fatalf("budget-exceeded redirect capture leaked cookie:\n%s", s)
+		}
+	})
+
+	// 5. 登出返回跨主机 302 时同样不跟进且诊断头绝不记录外域主机或 query 值
+	t.Run("logout_cross_host_302_no_follow_and_redacts_location", func(t *testing.T) {
+		var evilHits atomic.Int32
+		evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			evilHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer evilSrv.Close()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, evilSrv.URL+"/steal?secret=DO_NOT_LEAK", http.StatusFound)
+		}))
+		defer srv.Close()
+
+		capDir := filepath.Join(t.TempDir(), "captures")
+		cli, err := newWhitelistedClient(netx.NewManager(netx.Config{}), srv.URL, 0, "", true, true, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cli.captureDir = capDir
+
+		resp, err := cli.do(context.Background(), http.MethodPost, "/", gchRootLogoutForm(), nil)
+		if err != nil {
+			t.Fatalf("logout 302 should succeed without following: %v", err)
+		}
+		if resp.StatusCode != http.StatusFound {
+			t.Fatalf("expected 302 response, got %d", resp.StatusCode)
+		}
+		if evilHits.Load() != 0 {
+			t.Fatalf("logout 302 must never follow cross-host target, got %d hits", evilHits.Load())
+		}
+		entries, err := os.ReadDir(capDir)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("expected 1 logout redirect capture, got len=%d err=%v", len(entries), err)
+		}
+		raw, _ := os.ReadFile(filepath.Join(capDir, entries[0].Name()))
+		s := string(raw)
+		if !strings.Contains(s, "blocked_redirect_same_origin: false") || !strings.Contains(s, "stop_reason: logout_no_follow") {
+			t.Fatalf("unexpected cross-host logout capture:\n%s", s)
+		}
+		for _, forbidden := range []string{"steal", "DO_NOT_LEAK", evilSrv.URL} {
+			if strings.Contains(s, forbidden) {
+				t.Fatalf("cross-host logout capture leaked %q:\n%s", forbidden, s)
 			}
 		}
 	})

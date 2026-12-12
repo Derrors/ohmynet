@@ -501,6 +501,24 @@ func (f orderedForm) Encode() string {
 	return b.String()
 }
 
+type logoutReqContextKey struct{}
+
+func isLogoutRequest(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	v, _ := req.Context().Value(logoutReqContextKey{}).(bool)
+	return v
+}
+
+// isExactTemplateFrameTarget 按 qa.md A5 #1 严格校验是否为无 query、无 fragment、无路径穿越的 GET /template.gch。
+func isExactTemplateFrameTarget(method, rawTarget string) bool {
+	if !strings.EqualFold(strings.TrimSpace(method), http.MethodGet) {
+		return false
+	}
+	return strings.TrimSpace(rawTarget) == "/template.gch"
+}
+
 // whitelistedClient 是包内私有的光猫白名单 HTTP 客户端（M8 AST 守卫确保所有 HTTP 调用仅通过本客户端发出）。
 type whitelistedClient struct {
 	baseURL       *url.URL
@@ -509,13 +527,14 @@ type whitelistedClient struct {
 	allowLoopback bool
 	captureDir    string
 
-	mu              sync.Mutex
-	reqBudget       int
-	reqCount        int
-	captureSeq      int
-	authenticated   bool
-	lastRefererPath string
-	stats           map[string]*adapter.EndpointCallStat
+	mu                 sync.Mutex
+	reqBudget          int
+	reqCount           int
+	captureSeq         int
+	authenticated      bool
+	enteredUnicomFrame bool // qa.md A5 #1：仅由 do() 在本次会话成功完成 POST /menu.gch -> 302 -> GET /unicom.html (200) 后内部置位，绝不暴露给调用方传参
+	lastRefererPath    string
+	stats              map[string]*adapter.EndpointCallStat
 }
 
 func newWhitelistedClient(
@@ -577,6 +596,10 @@ func newWhitelistedClient(
 			return nil
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			// qa.md A5 #3：登出 POST 收到 3xx 时不再跟进，视为登出已提交并交由调用侧记录无值诊断头。
+			if len(via) > 0 && isLogoutRequest(via[0]) {
+				return http.ErrUseLastResponse
+			}
 			if !sameOrigin(baseURL, req.URL) {
 				return ErrCrossHostRedirect
 			}
@@ -691,6 +714,33 @@ func (c *whitelistedClient) authReferer() (bool, string) {
 	return true, "/"
 }
 
+func (c *whitelistedClient) hasEnteredUnicomFrame() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.enteredUnicomFrame
+}
+
+func (c *whitelistedClient) clearSessionState() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.authenticated = false
+	c.enteredUnicomFrame = false
+	c.lastRefererPath = ""
+}
+
+func stopReasonForRedirectErr(err error) string {
+	switch {
+	case errors.Is(err, ErrCrossHostRedirect):
+		return "cross_host"
+	case errors.Is(err, ErrDisallowedSameOriginRedirect):
+		return "disallowed_same_origin"
+	case errors.Is(err, ErrRequestBudgetExceeded):
+		return "budget_exceeded"
+	default:
+		return "redirect_error"
+	}
+}
+
 func (c *whitelistedClient) reserveBudget(isLogout bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -794,8 +844,16 @@ func (c *whitelistedClient) refererHeader(pathWithQuery string) string {
 }
 
 func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string, form formEncoder, extraHeaders map[string]string) (*clientResponse, error) {
-	if err := ValidateRequestTarget(method, pathWithQuery); err != nil {
-		return nil, err
+	isTemplateFrameReq := isExactTemplateFrameTarget(method, pathWithQuery)
+	if isTemplateFrameReq {
+		// qa.md A5 #1-#2：/template.gch 仅在本次会话已由客户端内部完成 POST /menu.gch -> 302 -> GET /unicom.html 后允许请求。
+		if !c.hasEnteredUnicomFrame() {
+			return nil, fmt.Errorf("%w: /template.gch requires prior menu.gch -> 302 -> /unicom.html in this session", ErrEndpointNotAllowed)
+		}
+	} else {
+		if err := ValidateRequestTarget(method, pathWithQuery); err != nil {
+			return nil, err
+		}
 	}
 
 	var (
@@ -844,8 +902,14 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 	if fullURL.RawQuery != "" {
 		finalTarget += "?" + fullURL.RawQuery
 	}
-	if err := ValidateRequestTarget(method, finalTarget); err != nil {
-		return nil, err
+	if isTemplateFrameReq {
+		if finalTarget != "/template.gch" || fullURL.RawQuery != "" || fullURL.Fragment != "" || !c.hasEnteredUnicomFrame() {
+			return nil, fmt.Errorf("%w: /template.gch target validation failed", ErrEndpointNotAllowed)
+		}
+	} else {
+		if err := ValidateRequestTarget(method, finalTarget); err != nil {
+			return nil, err
+		}
 	}
 	if strings.EqualFold(method, http.MethodPost) {
 		if err := ValidatePostForm(finalTarget, encoded); err != nil {
@@ -854,10 +918,6 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 	}
 
 	isLogout := isLogoutTarget(method, finalTarget, encoded)
-	if err := c.reserveBudget(isLogout); err != nil {
-		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: "ONT per-session request budget exceeded"}
-	}
-
 	statTarget := finalTarget
 	if strings.EqualFold(method, http.MethodPost) && finalTarget == "/" && encoded == gchRootLogoutFormEncoded {
 		statTarget = "/ [logout]"
@@ -867,7 +927,11 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 	if hasForm {
 		body = strings.NewReader(encoded)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, fullURL.String(), body)
+	reqCtx := ctx
+	if isLogout {
+		reqCtx = context.WithValue(ctx, logoutReqContextKey{}, true)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, method, fullURL.String(), body)
 	if err != nil {
 		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnreachable, Message: "failed to construct ONT request"}
 	}
@@ -885,8 +949,13 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 			req.Header.Set("Referer", referer)
 		}
 	} else if strings.EqualFold(method, http.MethodGet) {
-		// review-ont-5 #3：已登录状态下的 GET 默认附带同源 Referer。
-		if authed, refPath := c.authReferer(); authed {
+		if isTemplateFrameReq {
+			// qa.md A5 #1：GET /template.gch 必须带同源 Referer: .../unicom.html。
+			if referer := c.refererHeader("/unicom.html"); referer != "" {
+				req.Header.Set("Referer", referer)
+			}
+		} else if authed, refPath := c.authReferer(); authed {
+			// review-ont-5 #3：已登录状态下的 GET 默认附带同源 Referer。
 			if referer := c.refererHeader(refPath); referer != "" {
 				req.Header.Set("Referer", referer)
 			}
@@ -896,15 +965,56 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		req.Header.Set(k, v)
 	}
 
+	// qa.md A5 #1：最终发送前强制校验 GET /template.gch 的 Referer 必须精确等于同源 .../unicom.html（防止调用方覆盖或清空）。
+	if isTemplateFrameReq {
+		wantRef := c.refererHeader("/unicom.html")
+		if wantRef == "" || req.Header.Get("Referer") != wantRef {
+			return nil, fmt.Errorf("%w: /template.gch requires same-origin Referer /unicom.html", ErrEndpointNotAllowed)
+		}
+	}
+
+	if err := c.reserveBudget(isLogout); err != nil {
+		return nil, &categorizedError{
+			sentinel: ErrRequestBudgetExceeded,
+			adapter:  &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: "ONT per-session request budget exceeded"},
+		}
+	}
+	if isLogout {
+		// 登出发出即清除本地会话状态（防止登出后再调用 /template.gch）。
+		c.clearSessionState()
+	}
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			defer func() { _ = resp.Body.Close() }()
+		}
 		statusCode := 0
+		stoppedMethod := method
+		stoppedTarget := finalTarget
+		stoppedStatTarget := statTarget
 		if resp != nil {
 			statusCode = resp.StatusCode
+			if resp.Request != nil && resp.Request.URL != nil {
+				rm := resp.Request.Method
+				rt := resp.Request.URL.EscapedPath()
+				if rt == "" {
+					rt = "/"
+				}
+				if resp.Request.URL.RawQuery != "" {
+					rt += "?" + resp.Request.URL.RawQuery
+				}
+				if rm != "" && (rm != method || rt != finalTarget) {
+					stoppedMethod = rm
+					stoppedTarget = rt
+					stoppedStatTarget = rt
+				}
+			}
 		}
-		c.recordStat(method, statTarget, statusCode)
-		if (errors.Is(err, ErrCrossHostRedirect) || errors.Is(err, ErrDisallowedSameOriginRedirect)) && resp != nil && c.captureDir != "" {
-			c.writeBlockedRedirectCapture(method, finalTarget, resp)
+		c.recordStat(stoppedMethod, stoppedStatTarget, statusCode)
+		// qa.md A5 #3：所有被中止的重定向（包括跨主机、非白名单同源及预算用尽）统一落盘无值 0600 诊断头。
+		if resp != nil && resp.StatusCode >= 300 && resp.StatusCode < 400 && c.captureDir != "" {
+			c.writeBlockedRedirectCapture(stoppedMethod, stoppedTarget, resp, stopReasonForRedirectErr(err))
 		}
 		if errors.Is(err, ErrDisallowedSameOriginRedirect) {
 			return nil, &categorizedError{
@@ -916,7 +1026,10 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 			}
 		}
 		if errors.Is(err, ErrRequestBudgetExceeded) {
-			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: "ONT per-session request budget exceeded"}
+			return nil, &categorizedError{
+				sentinel: ErrRequestBudgetExceeded,
+				adapter:  &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: "ONT per-session request budget exceeded"},
+			}
 		}
 		if errors.Is(err, ErrCrossHostRedirect) || errors.Is(err, ErrEndpointNotAllowed) {
 			return nil, err
@@ -925,6 +1038,23 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnreachable, Message: "ONT HTTP request failed"}
 	}
 	defer func() { _ = resp.Body.Close() }()
+
+	// qa.md A5 #3：登出 POST 收到 3xx 时 CheckRedirect 返回 http.ErrUseLastResponse 不再跟进，
+	// 视为登出已提交并写入无值 0600 诊断头（状态码、Set-Cookie 计数、是否同源、重定向路径、query 键名）。
+	if isLogout && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		c.recordStat(method, statTarget, resp.StatusCode)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBytes))
+		if c.captureDir != "" {
+			c.writeBlockedRedirectCapture(method, finalTarget, resp, "logout_no_follow")
+		}
+		return &clientResponse{
+			StatusCode:  resp.StatusCode,
+			FinalURL:    fullURL,
+			Redirected:  false,
+			SetCookies:  resp.Cookies(),
+			ContentType: resp.Header.Get("Content-Type"),
+		}, nil
+	}
 
 	finalURL := fullURL
 	redirected := false
@@ -966,6 +1096,21 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: "ONT response exceeded 256 KiB limit"}
 	}
 
+	// qa.md A5 #1：仅当本次会话由客户端内部完成了 POST /menu.gch (logout=&menuSucc=status) -> 302 -> GET /unicom.html (200) 时置位。
+	if strings.EqualFold(method, http.MethodPost) &&
+		finalTarget == "/menu.gch" &&
+		encoded == gchStatusMenuFormEncoded &&
+		redirected &&
+		strings.EqualFold(actualMethod, http.MethodGet) &&
+		actualTarget == "/unicom.html" &&
+		finalURL.Fragment == "" &&
+		resp.StatusCode == http.StatusOK {
+		c.mu.Lock()
+		c.enteredUnicomFrame = true
+		c.lastRefererPath = "/unicom.html"
+		c.mu.Unlock()
+	}
+
 	respCookies := resp.Cookies()
 	if c.captureDir != "" {
 		hasSessionCookie := c.hasSessionCookie(respCookies)
@@ -983,9 +1128,9 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 	}, nil
 }
 
-// writeBlockedRedirectCapture 在白名单拒绝非白名单或跨主机重定向时（qa.md A1 #6），
-// 仅在本地 captureDir 开启时记录 0600 诊断头（绝不记录外域主机、Cookie 或 query 值，仅记同源路径与参数名）。
-func (c *whitelistedClient) writeBlockedRedirectCapture(method, target string, resp *http.Response) {
+// writeBlockedRedirectCapture 在重定向被中止时（跨主机、非白名单同源、预算用尽或登出 3xx 不跟进，qa.md A1 #6 / A5 #3），
+// 仅在本地 captureDir 开启时记录 0600 无值诊断头（状态码、Set-Cookie 计数、是否同源、重定向路径与参数名，绝不记录外域主机、Cookie 或 query 值）。
+func (c *whitelistedClient) writeBlockedRedirectCapture(method, target string, resp *http.Response, stopReason string) {
 	dir := strings.TrimSpace(c.captureDir)
 	if dir == "" || resp == nil {
 		return
@@ -1043,10 +1188,12 @@ func (c *whitelistedClient) writeBlockedRedirectCapture(method, target string, r
 	}
 
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "status: %d\nmethod: %s\ntarget: %s\nredirect_blocked: true\nhas_location_header: %v\nblocked_redirect_same_origin: %v\nblocked_redirect_path: %s\nblocked_redirect_query_keys: %s\n---\n",
+	fmt.Fprintf(&buf, "status: %d\nmethod: %s\ntarget: %s\nredirect_blocked: true\nstop_reason: %s\nresponse_set_cookie_count: %d\nhas_location_header: %v\nblocked_redirect_same_origin: %v\nblocked_redirect_path: %s\nblocked_redirect_query_keys: %s\n---\n",
 		resp.StatusCode,
 		strings.ToUpper(method),
 		target,
+		stopReason,
+		len(resp.Cookies()),
 		rawLoc != "",
 		sameOrig,
 		redirPath,

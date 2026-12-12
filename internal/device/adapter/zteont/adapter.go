@@ -671,6 +671,30 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 		}
 		if menuResp.FinalURL != nil && menuResp.FinalURL.EscapedPath() == "/unicom.html" {
 			cli.setAuthenticated("/unicom.html")
+			// qa.md A5：仅当 /unicom.html 含有 template.gch 主内容 iframe 时，顺着本次已建立的 menu.gch -> unicom.html 会话读取 GET /template.gch（无 query，同源 Referer /unicom.html）。
+			// 不访问 template.gch 内的任何链接（留待后续 qa.md 确认）。
+			if hasGCHTemplateFrame(menuResp.Body) {
+				tplHeaders := map[string]string{
+					"Referer": cli.refererHeader("/unicom.html"),
+				}
+				tplResp, tErr := cli.do(ctx, http.MethodGet, "/template.gch", nil, tplHeaders)
+				if tErr != nil {
+					if !errors.Is(tErr, ErrRequestBudgetExceeded) {
+						return nil, tErr
+					}
+				} else {
+					if tplResp.StatusCode == http.StatusNotFound || tplResp.StatusCode == http.StatusMethodNotAllowed {
+						return nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnsupportedFirmware, Message: fmt.Sprintf("ONT status template frame returned HTTP %d", tplResp.StatusCode)}
+					}
+					if tplResp.StatusCode != http.StatusOK {
+						return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT status template frame request rejected"}
+					}
+					if isRedirectedToLogin(tplResp) || isGCHLoginPage(tplResp.Body) || looksLikeLoginPage(tplResp.Body) || looksLikeSessionTimeout(tplResp.Body, nil) {
+						return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT status template frame redirected to login page"}
+					}
+					cli.setAuthenticated("/template.gch")
+				}
+			}
 		} else {
 			cli.setAuthenticated("/menu.gch")
 		}
