@@ -473,12 +473,88 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		}
 	}
 
-	// 验证回滚后再迁移可正常执行（含 M5 至 M0 共 12 份迁移）。
+	// 验证 M6a 链路诊断集合（1700000013）：字段、nil API 规则、零值写入与 hourly 唯一约束。
+	linkCollections := map[string][]string{
+		migrations.CollectionLinkProbeTargets: {"name", "kind", "address", "query_name", "paths", "region", "frp_server", "allow_ssh_port", "enabled", "interval_sec", "sort", "created", "updated"},
+		migrations.CollectionLinkProbeSamples: {"target", "path", "at", "ok", "error_category", "dns_ms", "connect_ms", "tls_ms", "ttfb_ms", "total_ms", "http_status", "remote_ip_family", "created"},
+		migrations.CollectionLinkProbeHourly:  {"target", "path", "hour", "count", "ok_count", "p50_ms", "p95_ms", "jitter_ms", "created", "updated"},
+	}
+	for colName, fields := range linkCollections {
+		col, err := app.FindCollectionByNameOrId(colName)
+		if err != nil {
+			t.Fatalf("expected M6a collection %s: %v", colName, err)
+		}
+		if col.ListRule != nil || col.ViewRule != nil || col.CreateRule != nil || col.UpdateRule != nil || col.DeleteRule != nil {
+			t.Fatalf("expected %s API rules to be nil", colName)
+		}
+		for _, f := range fields {
+			if col.Fields.GetByName(f) == nil {
+				t.Fatalf("%s missing expected field %q", colName, f)
+			}
+		}
+	}
+	ltCol, _ := app.FindCollectionByNameOrId(migrations.CollectionLinkProbeTargets)
+	lt1 := core.NewRecord(ltCol)
+	lt1.Set("name", "AliDNS")
+	lt1.Set("kind", "dns")
+	lt1.Set("address", "223.5.5.5")
+	lt1.Set("paths", `["direct"]`)
+	lt1.Set("region", "cn")
+	lt1.Set("enabled", true)
+	lt1.Set("interval_sec", 300)
+	lt1.Set("sort", 0)
+	if err := app.Save(lt1); err != nil {
+		t.Fatalf("save link_probe_target: %v", err)
+	}
+	lsCol, _ := app.FindCollectionByNameOrId(migrations.CollectionLinkProbeSamples)
+	ls1 := core.NewRecord(lsCol)
+	ls1.Set("target", lt1.Id)
+	ls1.Set("path", "direct")
+	ls1.Set("at", "2026-12-12 07:00:00.000Z")
+	ls1.Set("ok", false)
+	ls1.Set("error_category", "timeout")
+	ls1.Set("dns_ms", 0)
+	ls1.Set("connect_ms", 0)
+	ls1.Set("tls_ms", 0)
+	ls1.Set("ttfb_ms", 0)
+	ls1.Set("total_ms", 3000)
+	ls1.Set("http_status", 0)
+	ls1.Set("remote_ip_family", 4)
+	if err := app.Save(ls1); err != nil {
+		t.Fatalf("save link_probe_sample with zero timings: %v", err)
+	}
+	lhCol, _ := app.FindCollectionByNameOrId(migrations.CollectionLinkProbeHourly)
+	lh1 := core.NewRecord(lhCol)
+	lh1.Set("target", lt1.Id)
+	lh1.Set("path", "direct")
+	lh1.Set("hour", "2026-12-12 07:00:00.000Z")
+	lh1.Set("count", 12)
+	lh1.Set("ok_count", 11)
+	lh1.Set("p50_ms", 18.5)
+	lh1.Set("p95_ms", 42.0)
+	lh1.Set("jitter_ms", 3.2)
+	if err := app.Save(lh1); err != nil {
+		t.Fatalf("save first link_probe_hourly: %v", err)
+	}
+	lh2 := core.NewRecord(lhCol)
+	lh2.Set("target", lt1.Id)
+	lh2.Set("path", "direct")
+	lh2.Set("hour", "2026-12-12 07:00:00.000Z")
+	lh2.Set("count", 1)
+	lh2.Set("ok_count", 1)
+	if err := app.Save(lh2); err == nil {
+		t.Fatalf("expected unique constraint failure on duplicate link_probe_hourly (target, path, hour)")
+	}
+
+	// 验证回滚后再迁移可正常执行（含 M6a 至 M0 共 13 份迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(12); err != nil {
+	if _, err := runner.Down(13); err != nil {
 		t.Fatalf("migration down: %v", err)
 	}
 	for _, colName := range []string{
+		migrations.CollectionLinkProbeHourly,
+		migrations.CollectionLinkProbeSamples,
+		migrations.CollectionLinkProbeTargets,
 		migrations.CollectionDeviceIgnoredMACs,
 		migrations.CollectionDeviceObservations,
 		migrations.CollectionProxyDeviceSubscriptions,
@@ -596,6 +672,9 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		migrations.CollectionProxyRuleProviders,
 		migrations.CollectionProxyRules,
 		migrations.CollectionProxyImports,
+		migrations.CollectionLinkProbeTargets,
+		migrations.CollectionLinkProbeSamples,
+		migrations.CollectionLinkProbeHourly,
 	} {
 		if _, err := app.FindCollectionByNameOrId(colName); err != nil {
 			t.Fatalf("expected %s collection after re-up: %v", colName, err)
@@ -915,9 +994,9 @@ func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	}
 
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	// 先回滚 M5（1700000012）、M4b（1700000011）、M4a（1700000010）及 M3d 迁移（1700000009_m3d_exposure）。
-	if _, err := runner.Down(4); err != nil {
-		t.Fatalf("down M5+M4b+M4a+M3d migrations: %v", err)
+	// 先回滚 M6a（1700000013）、M5（1700000012）、M4b（1700000011）、M4a（1700000010）及 M3d 迁移（1700000009_m3d_exposure）。
+	if _, err := runner.Down(5); err != nil {
+		t.Fatalf("down M6a+M5+M4b+M4a+M3d migrations: %v", err)
 	}
 
 	if _, err := app.FindRecordById(migrations.CollectionIPSources, manual.Id); err != nil {
@@ -935,9 +1014,9 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
-	// 先回退 M5（1700000012）模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
-	if _, err := runner.Down(1); err != nil {
-		t.Fatalf("down M5 migration: %v", err)
+	// 先回退 M6a（1700000013）与 M5（1700000012）模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
+	if _, err := runner.Down(2); err != nil {
+		t.Fatalf("down M6a+M5 migrations: %v", err)
 	}
 	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
 	if err != nil {

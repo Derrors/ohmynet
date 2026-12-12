@@ -33,6 +33,13 @@ const (
 	MaxEchoSources = 10
 	// MaxDNSUpstreams 为 DNS 上游列表最大长度上限。
 	MaxDNSUpstreams = 10
+
+	// DefaultLinkWindowRounds 为链路诊断状态判定默认窗口轮数（D7）。
+	DefaultLinkWindowRounds = 6
+	// MinLinkWindowRounds 为链路诊断状态判定窗口轮数下限（§2）。
+	MinLinkWindowRounds = 3
+	// MaxLinkWindowRounds 为链路诊断状态判定窗口轮数上限（§2）。
+	MaxLinkWindowRounds = 20
 )
 
 // DefaultEchoSourcesV4 为默认 IPv4 公网回显源（纯文本 HTTPS，含中国大陆直连可用源与海外回退源）。
@@ -56,21 +63,65 @@ var DefaultEchoSourcesV6 = []string{
 // ErrInvalidSettings 表示诊断配置校验失败。
 var ErrInvalidSettings = errors.New("invalid netdiag settings")
 
+// LinkSettings 定义 M6a 链路诊断子配置（§2 / D2 / D7 / D12）。
+type LinkSettings struct {
+	Enabled      bool   `json:"enabled"`
+	ProxyURL     string `json:"proxy_url"`
+	WindowRounds int    `json:"window_rounds"`
+	Notify       bool   `json:"notify"`
+}
+
+// DefaultLinkSettings 返回链路诊断默认配置（默认关闭、代理为空、窗口 6 轮、通知开启）。
+func DefaultLinkSettings() LinkSettings {
+	return LinkSettings{
+		Enabled:      false,
+		ProxyURL:     "",
+		WindowRounds: DefaultLinkWindowRounds,
+		Notify:       true,
+	}
+}
+
+// ValidateAndNormalizeLinkSettings 校验并规范化链路诊断配置：
+//   - proxy_url 允许为空；非空时必须为回环 IP 字面量（127.0.0.0/8 或 [::1]）的 http:// 或 socks5:// 地址（禁止 localhost）；
+//   - window_rounds 必须在 3–20 范围内。
+func ValidateAndNormalizeLinkSettings(in LinkSettings) (LinkSettings, error) {
+	if in.WindowRounds < MinLinkWindowRounds || in.WindowRounds > MaxLinkWindowRounds {
+		return LinkSettings{}, fmt.Errorf("%w: link.window_rounds must be between %d and %d", ErrInvalidSettings, MinLinkWindowRounds, MaxLinkWindowRounds)
+	}
+	proxyURL := strings.TrimSpace(in.ProxyURL)
+	if proxyURL != "" {
+		norm, err := netx.ValidateLoopbackProxyURL(proxyURL)
+		if err != nil {
+			return LinkSettings{}, fmt.Errorf("%w: link.proxy_url: %v", ErrInvalidSettings, err)
+		}
+		proxyURL = norm
+	}
+	return LinkSettings{
+		Enabled:      in.Enabled,
+		ProxyURL:     proxyURL,
+		WindowRounds: in.WindowRounds,
+		Notify:       in.Notify,
+	}, nil
+}
+
 // Settings 定义网络诊断可持久化配置项。
 type Settings struct {
-	EchoSourcesV4   []string `json:"echo_sources_v4"`
-	EchoSourcesV6   []string `json:"echo_sources_v6"`
-	DNSUpstreams    []string `json:"dns_upstreams"`
-	IntervalMinutes int      `json:"interval_minutes"`
+	EchoSourcesV4   []string      `json:"echo_sources_v4"`
+	EchoSourcesV6   []string      `json:"echo_sources_v6"`
+	DNSUpstreams    []string      `json:"dns_upstreams"`
+	IntervalMinutes int           `json:"interval_minutes"`
+	Link            *LinkSettings `json:"link,omitempty"`
 }
 
 // DefaultSettings 返回默认诊断配置副本。
 func DefaultSettings() Settings {
+	linkCfg := DefaultLinkSettings()
 	return Settings{
 		EchoSourcesV4:   append([]string(nil), DefaultEchoSourcesV4...),
 		EchoSourcesV6:   append([]string(nil), DefaultEchoSourcesV6...),
 		DNSUpstreams:    append([]string(nil), netx.DefaultDNSUpstreams...),
 		IntervalMinutes: DefaultIntervalMinutes,
+		Link:            &linkCfg,
 	}
 }
 
@@ -105,6 +156,15 @@ func ValidateAndNormalizeSettings(in Settings) (Settings, []string, error) {
 		}
 	}
 
+	linkCfg := DefaultLinkSettings()
+	if in.Link != nil {
+		validatedLink, err := ValidateAndNormalizeLinkSettings(*in.Link)
+		if err != nil {
+			return Settings{}, nil, err
+		}
+		linkCfg = validatedLink
+	}
+
 	var warns []string
 	warns = append(warns, warnsV4...)
 	warns = append(warns, warnsV6...)
@@ -114,6 +174,7 @@ func ValidateAndNormalizeSettings(in Settings) (Settings, []string, error) {
 		EchoSourcesV6:   v6,
 		DNSUpstreams:    dnsNorm,
 		IntervalMinutes: in.IntervalMinutes,
+		Link:            &linkCfg,
 	}, warns, nil
 }
 

@@ -282,7 +282,14 @@ func (s *Service) GetSettings() (Settings, []string, error) {
 }
 
 // UpdateSettings 校验并保存诊断配置，同时同步更新 netx DNS 上游与定时调度周期。
+// 若调用方未传递 Link 字段（例如仅更新环境诊断项），保留原有持久化 Link 配置，避免意外重置链路诊断开关或代理地址。
 func (s *Service) UpdateSettings(ctx context.Context, actor, ip string, in Settings) (Settings, []string, error) {
+	if in.Link == nil && s.app != nil {
+		if cur, _, err := LoadSettings(s.app); err == nil && cur.Link != nil {
+			cp := *cur.Link
+			in.Link = &cp
+		}
+	}
 	saved, warns, err := SaveSettings(s.app, in)
 	if err != nil {
 		return Settings{}, nil, err
@@ -296,19 +303,30 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, ip string, in Setti
 	}
 
 	if s.audit != nil {
+		linkDetail := map[string]any{}
+		if saved.Link != nil {
+			linkDetail["link_enabled"] = saved.Link.Enabled
+			linkDetail["link_proxy_configured"] = saved.Link.ProxyURL != ""
+			linkDetail["link_window_rounds"] = saved.Link.WindowRounds
+			linkDetail["link_notify"] = saved.Link.Notify
+		}
+		detail := map[string]any{
+			"interval_minutes": saved.IntervalMinutes,
+			"echo_v4_count":    len(saved.EchoSourcesV4),
+			"echo_v6_count":    len(saved.EchoSourcesV6),
+			"dns_upstreams":    saved.DNSUpstreams,
+			"warnings":         warns,
+		}
+		for k, v := range linkDetail {
+			detail[k] = v
+		}
 		_ = s.audit.Record(ctx, audit.Event{
 			Actor:  actor,
 			Action: "netdiag.settings.update",
 			Target: SettingsKey,
 			Result: audit.ResultOK,
-			Detail: map[string]any{
-				"interval_minutes": saved.IntervalMinutes,
-				"echo_v4_count":    len(saved.EchoSourcesV4),
-				"echo_v6_count":    len(saved.EchoSourcesV6),
-				"dns_upstreams":    saved.DNSUpstreams,
-				"warnings":         warns,
-			},
-			IP: ip,
+			Detail: detail,
+			IP:     ip,
 		})
 	}
 	return saved, warns, nil
