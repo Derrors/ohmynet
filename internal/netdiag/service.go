@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/notify"
+	"github.com/Derrors/ohmynet/internal/netdiag/linkprobe"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
 
@@ -81,6 +83,7 @@ type Service struct {
 	schedMu       sync.Mutex
 	schedCancel   context.CancelFunc
 	schedDone     chan struct{}
+	linkSchedDone chan struct{}
 	settingsReset chan struct{}
 
 	inboundMu        sync.RWMutex
@@ -90,6 +93,22 @@ type Service struct {
 	listenTCPFn      func(network, addr string) (net.Listener, error)
 	candidateTimeout time.Duration
 	candidateCheckMu sync.Mutex // S3: 全局互斥，防止两次候选端口检查同时监听互相误报 skipped_in_use
+
+	// M6a 链路诊断探测、调度、去抖状态、frp 只读关联与通知。
+	linkProber      linkprobe.Prober
+	linkDepsMu      sync.RWMutex
+	frpStatusReader FrpStatusReader
+	notifier        notify.Notifier
+	linkMu          sync.Mutex
+	linkEvalMu      sync.Mutex
+	linkSem         chan struct{}
+	linkWake        chan struct{}
+	linkSchedTick   time.Duration
+	linkJitterFn    func() float64
+	linkLastProbeAt map[string]time.Time
+	linkNextRunAt   map[string]time.Time
+	linkInflight    map[string]bool
+	linkLastMaintAt time.Time
 }
 
 // ServiceConfig 配置 netdiag Service。
@@ -100,6 +119,11 @@ type ServiceConfig struct {
 	Echo            EchoClient
 	SystemDNSProber SystemDNSProber
 	Audit           audit.Recorder
+	Notifier        notify.Notifier
+	LinkProber      linkprobe.Prober
+	FrpStatusReader FrpStatusReader
+	LinkSchedTick   time.Duration
+	LinkJitterFn    func() float64
 	Logger          *slog.Logger
 	ManualCooldown  time.Duration
 	MaxReports      int
@@ -141,18 +165,40 @@ func NewService(cfg ServiceConfig) *Service {
 		Now:             nowFn,
 	})
 
+	linkProber := cfg.LinkProber
+	if linkProber == nil {
+		linkProber = linkprobe.NewNetxProber(linkprobe.NetxProberConfig{
+			NetMgr: cfg.NetMgr,
+			Now:    nowFn,
+		})
+	}
+	notifier := cfg.Notifier
+	if notifier == nil && cfg.Audit != nil {
+		notifier = notify.NewAuditLogNotifier(cfg.Audit, logger)
+	}
+
 	svc := &Service{
-		app:            cfg.App,
-		netMgr:         cfg.NetMgr,
-		engine:         eng,
-		upnp:           upnp,
-		echo:           echo,
-		audit:          cfg.Audit,
-		logger:         logger,
-		manualCooldown: cooldown,
-		maxReports:     maxReports,
-		now:            nowFn,
-		settingsReset:  make(chan struct{}, 1),
+		app:             cfg.App,
+		netMgr:          cfg.NetMgr,
+		engine:          eng,
+		upnp:            upnp,
+		echo:            echo,
+		audit:           cfg.Audit,
+		logger:          logger,
+		manualCooldown:  cooldown,
+		maxReports:      maxReports,
+		now:             nowFn,
+		settingsReset:   make(chan struct{}, 1),
+		linkProber:      linkProber,
+		frpStatusReader: cfg.FrpStatusReader,
+		notifier:        notifier,
+		linkSem:         make(chan struct{}, MaxConcurrentLinkTargets),
+		linkWake:        make(chan struct{}, 1),
+		linkSchedTick:   cfg.LinkSchedTick,
+		linkJitterFn:    cfg.LinkJitterFn,
+		linkLastProbeAt: make(map[string]time.Time),
+		linkNextRunAt:   make(map[string]time.Time),
+		linkInflight:    make(map[string]bool),
 	}
 
 	// 启动时将已保存的 DNS 上游同步到共享 netx.Manager，保证 ddns 与 netdiag 共用一致配置。
@@ -301,6 +347,7 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, ip string, in Setti
 	case s.settingsReset <- struct{}{}:
 	default:
 	}
+	s.notifyLinkScheduler()
 
 	if s.audit != nil {
 		linkDetail := map[string]any{}
@@ -505,6 +552,7 @@ func (s *Service) Start(ctx context.Context) {
 	done := make(chan struct{})
 	s.schedCancel = cancel
 	s.schedDone = done
+	s.linkSchedDone = s.startLinkScheduler(runCtx)
 
 	go func() {
 		defer close(done)
@@ -527,13 +575,15 @@ func (s *Service) Start(ctx context.Context) {
 	}()
 }
 
-// Stop 优雅停止定时巡检协程。
+// Stop 优雅停止定时巡检协程与链路诊断调度协程。
 func (s *Service) Stop() {
 	s.schedMu.Lock()
 	cancel := s.schedCancel
 	done := s.schedDone
+	linkDone := s.linkSchedDone
 	s.schedCancel = nil
 	s.schedDone = nil
+	s.linkSchedDone = nil
 	s.schedMu.Unlock()
 
 	if cancel != nil {
@@ -541,6 +591,9 @@ func (s *Service) Stop() {
 	}
 	if done != nil {
 		<-done
+	}
+	if linkDone != nil {
+		<-linkDone
 	}
 }
 
