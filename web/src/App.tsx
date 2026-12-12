@@ -29,10 +29,16 @@ const ProxyConsolePage = lazy(() => import("@/pages/proxy/proxy-console-page"));
 const ProxySubscriptionsPage = lazy(
   () => import("@/pages/proxy/proxy-subscriptions-page"),
 );
+const DiagnosticsLayout = lazy(
+  () => import("@/pages/diagnostics/diagnostics-layout"),
+);
 const DiagnosticsPage = lazy(() =>
   import("@/pages/diagnostics/diagnostics-page").then((m) => ({
     default: m.DiagnosticsPage,
   })),
+);
+const LinkDiagnosticsPage = lazy(
+  () => import("@/pages/diagnostics/link-diagnostics-page"),
 );
 const ReachabilityLayout = lazy(
   () => import("@/pages/reachability/reachability-layout"),
@@ -417,10 +423,27 @@ export function AppRoutes() {
           path="diagnostics"
           element={
             <LazyPage>
-              <DiagnosticsPage />
+              <DiagnosticsLayout />
             </LazyPage>
           }
-        />
+        >
+          <Route
+            index
+            element={
+              <LazyPage>
+                <DiagnosticsPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="link"
+            element={
+              <LazyPage>
+                <LinkDiagnosticsPage />
+              </LazyPage>
+            }
+          />
+        </Route>
         <Route
           path="settings"
           element={

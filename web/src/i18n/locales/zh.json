@@ -45,6 +45,10 @@
     "devicesSub": {
       "list": "设备清单",
       "topology": "逻辑拓扑"
+    },
+    "diagnosticsSub": {
+      "environment": "网络环境",
+      "link": "连通性测试"
     }
   },
   "theme": {
@@ -2497,6 +2501,166 @@
       "rotateConfirmAction": "确认轮换",
       "deleteConfirmTitle": "确认删除设备订阅？",
       "deleteConfirmDesc": "删除「{{name}}」后，该订阅链接会立即返回 404 且无法恢复。"
+    }
+  },
+  "linkDiag": {
+    "title": "连通性测试",
+    "description": "对少量公网目标按直连（绑定物理网卡）与经本机代理双路径执行周期探测，并基于固定规则给出可解释的故障定位。",
+    "loading": "正在加载...",
+    "actions": {
+      "enabled": "探测已开启",
+      "disabled": "探测已关闭",
+      "recommended": "推荐目标",
+      "addTarget": "添加目标",
+      "settings": "链路设置",
+      "runNow": "立即探测",
+      "enableFirst": "请先开启链路探测总开关",
+      "probeTarget": "探测该目标",
+      "editTarget": "编辑目标",
+      "deleteTarget": "删除目标"
+    },
+    "path": {
+      "direct": "直连",
+      "proxy": "经代理"
+    },
+    "region": {
+      "cn": "国内",
+      "intl": "国外",
+      "vps": "VPS",
+      "other": "其他"
+    },
+    "pathState": {
+      "ok": "正常",
+      "degraded": "劣化",
+      "down": "中断",
+      "unknown": "待判定",
+      "unconfigured": "未配置代理",
+      "proxy_error": "代理异常"
+    },
+    "errorCat": {
+      "timeout": "超时",
+      "refused": "拒绝连接",
+      "reset": "连接重置",
+      "dns": "DNS 失败",
+      "tls": "TLS 失败",
+      "http_status": "HTTP 异常状态",
+      "unreachable": "不可达",
+      "proxy": "代理不可达",
+      "blocked_target": "目标被禁止",
+      "other": "其他错误"
+    },
+    "diagnosis": {
+      "since": "开始时间",
+      "noAlert": "不告警",
+      "affectedFrp": "关联 frpc 状态",
+      "no_data": {
+        "title": "暂无探测数据",
+        "desc": "尚未收到已确认的探测样本。请开启总开关并添加探测目标（或点击「推荐目标」）。"
+      },
+      "healthy": {
+        "title": "链路正常",
+        "desc": "所有已启用目标的探测路径均正常，未检测到丢包或显著延迟劣化。"
+      },
+      "local_egress_down": {
+        "title": "本机出口中断",
+        "desc": "所有直连目标均处于中断状态，请检查宽带拨号、光猫、路由器或本机物理网卡连通性。"
+      },
+      "dns_failure": {
+        "title": "DNS 故障",
+        "desc": "所有直连 DNS 目标均失败，但直连 IP 字面量的 TCP/HTTPS 目标正常，请检查物理出口 DNS 上游或运营商 DNS。"
+      },
+      "intl_direct_restricted": {
+        "title": "正常（国外直连受限）",
+        "desc": "国内直连与经代理路径均正常，仅国外直连受限（正常网络现象，不触发告警）。"
+      },
+      "intl_direct_restricted_uncompared": {
+        "title": "正常（国外直连受限 · 未配置代理，无法对比）",
+        "desc": "国内直连与 VPS 目标正常，仅国外直连异常。当前未配置本机代理地址，无法对比代理路径（不触发告警）。"
+      },
+      "vps_failure": {
+        "title": "到 VPS 的链路或 VPS 故障",
+        "desc": "VPS 直连目标中断，而国内基准与非 VPS 代理路径正常。请结合下方关联 frpc 状态排查到 VPS 的链路或远端服务。"
+      },
+      "proxy_error": {
+        "title": "代理（mihomo）异常",
+        "desc": "所有经代理路径均失败，而国内直连基准正常。请检查本机 mihomo 进程、端口及出站节点状态。"
+      },
+      "partial_failure": {
+        "title": "部分目标异常",
+        "desc": "检测到以下部分目标或路径出现中断或劣化，请查看下方依据与时序图表定位具体问题。"
+      }
+    },
+    "icmp": {
+      "unavailableTitle": "非特权 ICMP 在本机不可用",
+      "unavailableReason": "内核禁止非特权 ping socket（{{reason}}）；程序不修改 sysctl 也不申请 CAP_NET_RAW。",
+      "optionDisabled": "本机不可用"
+    },
+    "table": {
+      "title": "探测目标",
+      "subtitle": "共 {{count}} 个目标（上限 20）· 判定窗口最近 {{window}} 轮 · 单目标每分钟最多 1 轮",
+      "proxyNotConfigured": "未配置本机代理",
+      "empty": "尚未配置任何链路诊断目标，可点击「推荐目标」一键填入公开 DNS 与常见站点。",
+      "target": "目标",
+      "direct": "直连路径",
+      "proxy": "代理路径",
+      "frp": "frp 关联",
+      "interval": "周期",
+      "actions": "操作",
+      "targetDisabled": "已禁用",
+      "lossRate": "丢失 {{pct}}%"
+    },
+    "detail": {
+      "title": "{{name}} · 探测时序与分段耗时",
+      "rawHint": "原始样本视图（跨度 ≤ 48 小时，红点表示失败样本）",
+      "hourlyHint": "小时聚合视图（跨度 > 48 小时自动切换，展示 p50 / p95）",
+      "truncated": "已截断至最新 2000 个点",
+      "proxyConnectNote": "提示：经代理路径的建连耗时（connect_ms）仅反映到本机回环代理端口的连接时间；判断代理链路质量请重点关注 TLS、TTFB 与总耗时。",
+      "noSamples": "所选时间范围内暂无探测样本。",
+      "latencyChart": "总延迟时序（红点为失败）",
+      "hourlyLatencyChart": "小时分位延迟（p50 / p95）",
+      "stageChart": "四段耗时分布（最近样本）",
+      "totalMs": "总耗时 (ms)",
+      "stageConnect": "TCP 建连",
+      "stageProxyConnect": "到本机代理建连"
+    },
+    "dialog": {
+      "createTitle": "添加链路诊断目标",
+      "editTitle": "编辑链路诊断目标",
+      "desc": "仅允许公网地址（自动拦截局域网、回环、CGNAT 与保留网段）。",
+      "name": "目标名称",
+      "kind": "探测类型",
+      "address": "目标地址",
+      "queryName": "DNS 查询域名",
+      "region": "区域标签（供综合定位规则使用）",
+      "intervalSec": "探测间隔（秒，60–86400）",
+      "paths": "探测路径",
+      "proxyHttpsOnly": "经代理路径仅支持 HTTPS（mihomo 入站在连上游前即回复建连成功，经代理 TCP 无意义）。",
+      "frpServer": "关联 FrpServer（可选，只读展示 frpc 状态）",
+      "frpNone": "不关联",
+      "enabled": "启用该目标",
+      "port22Warning": "安全警告：22 端口通常部署 SSH 与 fail2ban，周期探测可能触发远端封禁本机 IP。建议优先探测 443 端口。",
+      "port22Confirm": "我已了解 fail2ban 风险，确认探测 22 端口"
+    },
+    "settings": {
+      "title": "链路诊断设置",
+      "desc": "默认关闭；代理地址仅允许回环 IP 字面量（127.0.0.0/8 或 [::1]），不接受 localhost。",
+      "enabled": "启用周期链路探测",
+      "proxyUrl": "本机代理地址（可选）",
+      "proxyUrlHint": "仅接受回环 IP 的 http:// 或 socks5:// 地址，留空则不探测代理路径。",
+      "proxyUrlHidden": "仅管理员可查看和修改本机代理地址。",
+      "windowRounds": "状态判定窗口轮数（3–20）",
+      "windowRoundsHint": "按最近 N 轮计算丢失率与 p95，状态需连续 2 轮满足才迁移（去抖）。",
+      "notify": "启用状态迁移与综合定位通知（30 分钟去重）"
+    },
+    "toast": {
+      "enabled": "链路诊断已开启",
+      "disabled": "链路诊断已关闭",
+      "settingsSaved": "链路诊断设置已保存",
+      "recommendedApplied": "已填入 {{count}} 个推荐目标",
+      "runDone": "探测完成：执行 {{executed}} 个，冷却缓存 {{cached}} 个",
+      "targetCreated": "目标已创建",
+      "targetUpdated": "目标已更新",
+      "targetDeleted": "目标已删除"
     }
   }
 }

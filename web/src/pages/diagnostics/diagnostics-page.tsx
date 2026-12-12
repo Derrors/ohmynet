@@ -48,6 +48,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import {
   Table,
   TableBody,
@@ -101,6 +102,10 @@ export function DiagnosticsPage() {
   const [echoV6Text, setEchoV6Text] = useState("");
   const [dnsText, setDnsText] = useState("");
   const [intervalMin, setIntervalMin] = useState("30");
+  const [linkEnabled, setLinkEnabled] = useState(false);
+  const [linkProxyURL, setLinkProxyURL] = useState("");
+  const [linkWindowRounds, setLinkWindowRounds] = useState("6");
+  const [linkNotify, setLinkNotify] = useState(true);
 
   useEffect(() => {
     if (cooldownSec <= 0) return;
@@ -133,6 +138,10 @@ export function DiagnosticsPage() {
     setEchoV6Text(st.echo_sources_v6.join("\n"));
     setDnsText(st.dns_upstreams.join("\n"));
     setIntervalMin(String(st.interval_minutes));
+    setLinkEnabled(Boolean(st.link?.enabled));
+    setLinkProxyURL(st.link?.proxy_url ?? "");
+    setLinkWindowRounds(String(st.link?.window_rounds ?? 6));
+    setLinkNotify(st.link?.notify ?? true);
   }, [settingsQuery.data]);
 
   const runMutation = useMutation({
@@ -167,11 +176,18 @@ export function DiagnosticsPage() {
         .map((line) => line.trim())
         .filter(Boolean);
     const interval = Number.parseInt(intervalMin, 10);
+    const rounds = Number.parseInt(linkWindowRounds, 10);
     saveSettingsMutation.mutate({
       echo_sources_v4: splitLines(echoV4Text),
       echo_sources_v6: splitLines(echoV6Text),
       dns_upstreams: splitLines(dnsText),
       interval_minutes: Number.isFinite(interval) ? interval : 30,
+      link: {
+        enabled: linkEnabled,
+        proxy_url: linkProxyURL.trim(),
+        window_rounds: Number.isFinite(rounds) ? rounds : 6,
+        notify: linkNotify,
+      },
     });
   };
 
@@ -561,6 +577,80 @@ export function DiagnosticsPage() {
                   disabled={!isAdmin}
                   onChange={(e) => setIntervalMin(e.target.value)}
                 />
+              </div>
+            </div>
+
+            {/* M6a 链路诊断设置 */}
+            <div className="rounded-lg border border-border/70 p-4 space-y-4">
+              <div>
+                <h3 className="text-sm font-semibold">
+                  {t("linkDiag.settings.title")}
+                </h3>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  {t("linkDiag.settings.desc")}
+                </p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label htmlFor="diag-link-proxy-url">
+                    {t("linkDiag.settings.proxyUrl")}
+                  </Label>
+                  <Input
+                    id="diag-link-proxy-url"
+                    type="text"
+                    placeholder="http://127.0.0.1:7890"
+                    value={linkProxyURL}
+                    disabled={!isAdmin}
+                    onChange={(e) => setLinkProxyURL(e.target.value)}
+                    className="font-mono text-xs"
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    {isAdmin
+                      ? t("linkDiag.settings.proxyUrlHint")
+                      : t("linkDiag.settings.proxyUrlHidden")}
+                  </p>
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="diag-link-window-rounds">
+                    {t("linkDiag.settings.windowRounds")}
+                  </Label>
+                  <Input
+                    id="diag-link-window-rounds"
+                    type="number"
+                    min={3}
+                    max={20}
+                    value={linkWindowRounds}
+                    disabled={!isAdmin}
+                    onChange={(e) => setLinkWindowRounds(e.target.value)}
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    {t("linkDiag.settings.windowRoundsHint")}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-6">
+                <div className="flex items-center gap-2.5">
+                  <Switch
+                    id="diag-link-enabled"
+                    checked={linkEnabled}
+                    disabled={!isAdmin}
+                    onCheckedChange={setLinkEnabled}
+                  />
+                  <Label htmlFor="diag-link-enabled" className="text-sm">
+                    {t("linkDiag.settings.enabled")}
+                  </Label>
+                </div>
+                <div className="flex items-center gap-2.5">
+                  <Switch
+                    id="diag-link-notify"
+                    checked={linkNotify}
+                    disabled={!isAdmin}
+                    onCheckedChange={setLinkNotify}
+                  />
+                  <Label htmlFor="diag-link-notify" className="text-sm">
+                    {t("linkDiag.settings.notify")}
+                  </Label>
+                </div>
               </div>
             </div>
 
