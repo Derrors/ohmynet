@@ -18,6 +18,8 @@ const (
 	CapOpticalStatus Capability = "optical_status"
 	// CapUptime 表示只读设备在线时长能力。
 	CapUptime Capability = "uptime"
+	// CapPortMapping 表示 UPnP IGD 端口映射能力（docs/design.md §5.11 / M6b D1）。
+	CapPortMapping Capability = "port_mapping"
 )
 
 // 标准化适配器错误分类（M5 §4.3 #4），禁止暴露凭据、Cookie、会话令牌或原始页面正文。
@@ -144,6 +146,37 @@ type ONTSnapshotReader interface {
 	OpticalStatusReader
 	UptimeReader
 	ReadSnapshot(ctx context.Context) (*ONTSnapshot, error)
+}
+
+// PortMappingEntry 表示路由器上的一条 UPnP IGD 端口映射条目（M6b D1/D2/D8）。
+type PortMappingEntry struct {
+	RemoteHost     string `json:"remote_host"`
+	ExternalPort   int    `json:"external_port"`
+	Protocol       string `json:"protocol"`
+	InternalPort   int    `json:"internal_port"`
+	InternalClient string `json:"internal_client"`
+	Enabled        bool   `json:"enabled"`
+	Description    string `json:"description"`
+	LeaseDuration  int    `json:"lease_duration"`
+}
+
+// PortMappingAddRequest 描述通过 UPnP IGD 添加或续租端口映射的调用入参（M6b D3/D4）。
+// 注意：NewInternalClient 由写客户端固定取与 IGD 通信的物理出口 IPv4 源地址，不由调用方传入。
+type PortMappingAddRequest struct {
+	ExternalPort  int
+	InternalPort  int
+	LeaseDuration int
+	Description   string
+}
+
+// PortMapper 定义 docs/design.md §5.11 的可选端口映射能力接口（M6b D1）。
+type PortMapper interface {
+	Adapter
+	GetExternalIPv4(ctx context.Context) (string, error)
+	GetMapping(ctx context.Context, externalPort int) (*PortMappingEntry, error)
+	ListMappings(ctx context.Context, maxEntries int) ([]PortMappingEntry, error)
+	AddMapping(ctx context.Context, req PortMappingAddRequest) (*PortMappingEntry, error)
+	DeleteMapping(ctx context.Context, externalPort int) error
 }
 
 // ValidateOpticalRanges 按 M5 §4.3 #3 校验光模块读数范围：

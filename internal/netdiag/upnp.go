@@ -83,6 +83,32 @@ type SSDPCandidate struct {
 	SenderIP netip.Addr
 }
 
+// GatewayIGDInfo 描述经 SSDP 发现并通过默认网关/同源校验的可信 IGD 控制端点，
+// 供 internal/device/adapter/upnpigd 复用，避免重复实现发现与安全校验逻辑（M6b D1）。
+type GatewayIGDInfo struct {
+	Location     string
+	LocationHost string
+	ControlURL   string
+	ServiceType  string
+	SenderIP     netip.Addr
+	EgressIPv4   netip.Addr
+	Manufacturer string
+	ModelName    string
+	FriendlyName string
+}
+
+// IsSupportedIGDServiceType 校验 UPnP 服务类型是否为允许的 WANIPConnection:1/2 或 WANPPPConnection:1（M6b D2）。
+func IsSupportedIGDServiceType(serviceType string) bool {
+	switch strings.TrimSpace(serviceType) {
+	case "urn:schemas-upnp-org:service:WANIPConnection:1",
+		"urn:schemas-upnp-org:service:WANIPConnection:2",
+		"urn:schemas-upnp-org:service:WANPPPConnection:1":
+		return true
+	default:
+		return false
+	}
+}
+
 // ReadOnlyUPnPClient 是严格只读并执行来源/子网/网关/同源校验的 SSDP + UPnP IGD 客户端。
 type ReadOnlyUPnPClient struct {
 	netMgr            *netx.Manager
@@ -136,6 +162,145 @@ func (c *ReadOnlyUPnPClient) ExternalIPv4(ctx context.Context) (netip.Addr, erro
 // 优先采用来自默认网关的应答；若仅收到同子网非网关设备应答，仍返回供诊断展示但标记 IsDefaultGateway=false。
 func (c *ReadOnlyUPnPClient) DiscoverAndQuery(ctx context.Context) (*RouterReport, error) {
 	return c.discoverAndQuery(ctx, false)
+}
+
+// DiscoverGatewayIGD 复用 SSDP 发现、ValidateSSDPLocation(requireGateway=true)、
+// 禁重定向描述抓取与 ValidateControlURLSameOrigin，定位并校验默认网关上的 UPnP IGD 控制端点（M6b D1）。
+// 该方法不调用任何端口映射写动作。
+func (c *ReadOnlyUPnPClient) DiscoverGatewayIGD(ctx context.Context) (*GatewayIGDInfo, error) {
+	if c.netMgr == nil {
+		return nil, errors.New("netx manager is nil")
+	}
+	egress, err := c.netMgr.PhysicalEgress()
+	if err != nil {
+		return nil, fmt.Errorf("select physical egress for SSDP: %w", err)
+	}
+	if !egress.IPv4.IsValid() {
+		return nil, errors.New("physical egress has no IPv4 address for SSDP")
+	}
+
+	candidates, err := c.discoverSSDP(ctx, egress.IPv4)
+	if err != nil {
+		return nil, err
+	}
+	if len(candidates) == 0 {
+		return nil, ErrIGDNotFound
+	}
+
+	gw := egress.GatewayV4.Unmap()
+	sort.SliceStable(candidates, func(i, j int) bool {
+		gi := gw.IsValid() && candidates[i].SenderIP.Unmap() == gw
+		gj := gw.IsValid() && candidates[j].SenderIP.Unmap() == gw
+		return gi && !gj
+	})
+
+	var lastErr error
+	for _, cand := range candidates {
+		info, qErr := c.resolveGatewayIGDFromDescription(ctx, cand.Location, cand.SenderIP, egress)
+		if qErr != nil {
+			lastErr = qErr
+			continue
+		}
+		if info != nil {
+			return info, nil
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, ErrIGDNotFound
+}
+
+func (c *ReadOnlyUPnPClient) resolveGatewayIGDFromDescription(
+	ctx context.Context,
+	descURL string,
+	senderIP netip.Addr,
+	egress *netx.EgressInfo,
+) (*GatewayIGDInfo, error) {
+	locURL, _, err := ValidateSSDPLocation(descURL, senderIP, egress, true)
+	if err != nil {
+		c.logger.Warn("rejected untrusted SSDP LOCATION for gateway IGD",
+			"location", descURL,
+			"sender_ip", senderIP.String(),
+			"error", err,
+		)
+		return nil, err
+	}
+
+	httpClient := c.newHTTPClient(egress.IPv4)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, locURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch UPnP description: %w", err)
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxUPnPDescBytes+1))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("read UPnP description: %w", readErr)
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, fmt.Errorf("%w: description returned HTTP %d", ErrRedirectNotAllowed, resp.StatusCode)
+	}
+	if len(body) > maxUPnPDescBytes {
+		return nil, errors.New("UPnP description XML exceeds size limit")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("UPnP description HTTP status %d", resp.StatusCode)
+	}
+
+	desc, err := parseIGDDescription(body)
+	if err != nil {
+		return nil, fmt.Errorf("parse UPnP description XML: %w", err)
+	}
+	if desc.ControlURL == "" || !IsSupportedIGDServiceType(desc.ServiceType) {
+		return nil, ErrIGDNotFound
+	}
+
+	ctrlURL, err := ValidateControlURLSameOrigin(locURL, desc.ControlURL)
+	if err != nil {
+		c.logger.Warn("rejected cross-origin UPnP controlURL",
+			"location", locURL.String(),
+			"control_url", desc.ControlURL,
+			"error", err,
+		)
+		return nil, err
+	}
+
+	return &GatewayIGDInfo{
+		Location:     locURL.String(),
+		LocationHost: locURL.Hostname(),
+		ControlURL:   ctrlURL,
+		ServiceType:  desc.ServiceType,
+		SenderIP:     senderIP.Unmap(),
+		EgressIPv4:   egress.IPv4.Unmap(),
+		Manufacturer: desc.Manufacturer,
+		ModelName:    desc.ModelName,
+		FriendlyName: desc.FriendlyName,
+	}, nil
+}
+
+// QueryGatewayExternalIPv4 复用只读白名单动作 GetExternalIPAddress 向已校验的默认网关 IGD 查询实时 WAN IPv4（M6b D2/D7）。
+func (c *ReadOnlyUPnPClient) QueryGatewayExternalIPv4(ctx context.Context, igd *GatewayIGDInfo) (netip.Addr, error) {
+	if igd == nil || strings.TrimSpace(igd.ControlURL) == "" || !IsSupportedIGDServiceType(igd.ServiceType) {
+		return netip.Addr{}, ErrIGDNotFound
+	}
+	httpClient := c.newHTTPClient(igd.EgressIPv4)
+	extBody, err := c.CallReadOnlySOAP(ctx, httpClient, igd.ControlURL, igd.ServiceType, ActionGetExternalIPAddress)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	ipStr := strings.TrimSpace(extractXMLElement(extBody, "NewExternalIPAddress"))
+	if ipStr == "" {
+		return netip.Addr{}, errors.New("empty NewExternalIPAddress in UPnP response")
+	}
+	ip, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("invalid UPnP external IP %q: %w", ipStr, err)
+	}
+	return ip.Unmap(), nil
 }
 
 func (c *ReadOnlyUPnPClient) discoverAndQuery(ctx context.Context, requireGateway bool) (*RouterReport, error) {
