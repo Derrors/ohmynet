@@ -26,6 +26,7 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.GET("/api/netdiag/inbound/local-targets", s.handleInboundLocalTargets).Bind(auth.RequireUser())
 	se.Router.POST("/api/netdiag/inbound/candidate-ports", s.handleCandidatePortCheck).Bind(auth.RequireRole(auth.RoleAdmin))
 	se.Router.POST("/api/netdiag/inbound/probe", s.handleInboundPortProbe).Bind(auth.RequireRole(auth.RoleAdmin))
+	s.registerLinkRoutes(se)
 }
 
 func (s *Service) handleLatest(e *core.RequestEvent) error {
