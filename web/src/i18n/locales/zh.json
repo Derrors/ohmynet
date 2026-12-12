@@ -1263,7 +1263,7 @@
       "txPower": "发送光功率 (Tx)",
       "wanIpv4": "WAN IPv4",
       "wanIpv6": "WAN IPv6",
-      "uptime": "在线时长",
+      "uptime": "PON 链路在线时长",
       "state": "状态",
       "lastRead": "最近读取",
       "configTitle": "光猫只读适配器配置",

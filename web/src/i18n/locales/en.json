@@ -1263,7 +1263,7 @@
       "txPower": "Tx Optical Power",
       "wanIpv4": "WAN IPv4",
       "wanIpv6": "WAN IPv6",
-      "uptime": "Uptime",
+      "uptime": "PON Link Uptime",
       "state": "State",
       "lastRead": "Last Read",
       "configTitle": "ONT Read-Only Adapter Configuration",
