@@ -55,30 +55,41 @@ func (s *Service) listObservationsStored(deviceID string, limit int) ([]Observat
 		return nil, err
 	}
 
-	dto := recordToDTO(rec)
-	macs := make([]string, 0, 1+len(dto.AliasMACs))
-	if dto.MAC != "" {
-		macs = append(macs, dto.MAC)
+	macs := make([]any, 0, 1+maxAliasMACsPerDev)
+	if mac := strings.TrimSpace(rec.GetString("mac")); mac != "" {
+		macs = append(macs, mac)
 	}
-	macs = append(macs, dto.AliasMACs...)
+	for _, am := range decodeStringArrayField(rec, "alias_macs") {
+		if nm, mErr := NormalizeMAC(am); mErr == nil && nm != "" {
+			macs = append(macs, nm)
+		}
+	}
 
 	var recs []*core.Record
-	q := s.app.RecordQuery(obsCol)
 	if len(macs) > 0 {
-		vals := make([]any, 0, len(macs))
-		for _, m := range macs {
-			vals = append(vals, m)
+		if err := s.app.RecordQuery(obsCol).
+			Where(dbx.In("mac", macs...)).
+			OrderBy("last_seen DESC", "id DESC").
+			Limit(int64(limit)).
+			All(&recs); err != nil {
+			return nil, err
 		}
-		q.AndWhere(dbx.Or(
-			dbx.HashExp{"device": rec.Id},
-			dbx.In("mac", vals...),
-		))
 	} else {
-		q.AndWhere(dbx.HashExp{"device": rec.Id})
-	}
-	q.OrderBy("last_seen DESC", "id DESC").Limit(int64(limit))
-	if err := q.All(&recs); err != nil {
-		return nil, err
+		ips := decodeStringArrayField(rec, "ips")
+		if len(ips) == 0 {
+			return []ObservationDTO{}, nil
+		}
+		vals := make([]any, 0, len(ips))
+		for _, ip := range ips {
+			vals = append(vals, ip)
+		}
+		if err := s.app.RecordQuery(obsCol).
+			Where(dbx.In("ip", vals...)).
+			OrderBy("last_seen DESC", "id DESC").
+			Limit(int64(limit)).
+			All(&recs); err != nil {
+			return nil, err
+		}
 	}
 	out := make([]ObservationDTO, 0, len(recs))
 	for _, r := range recs {

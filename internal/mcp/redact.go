@@ -131,6 +131,8 @@ func sanitizeString(key []byte, s string) string {
 var primaryListKeys = []string{
 	"items",
 	"samples",
+	"raw",
+	"hourly",
 	"points",
 	"observations",
 	"targets",
