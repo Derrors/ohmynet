@@ -72,6 +72,55 @@ var allowedGCHNextPages = map[string]bool{
 	"status_wan_if_t.gch":        true,
 }
 
+// allowedGCHLoginFormKeys 限定经典 .gch（含运营商定制 POST / 与 /login.gch）登录表单允许提交的字段集合（review-ont-5 #1）。
+var allowedGCHLoginFormKeys = map[string]bool{
+	"Frm_Logintoken":      true,
+	"Frm_Loginchecktoken": true,
+	"_cu_url":             true,
+	"Right":               true,
+	"Username":            true,
+	"UserRandomNum":       true,
+	"Password":            true,
+	"action":              true,
+	"accountType":         true,
+}
+
+// allowedLuaLoginFormKeys 限定 Lua/XML 登录表单允许提交的字段集合。
+var allowedLuaLoginFormKeys = map[string]bool{
+	"action":         true,
+	"Username":       true,
+	"Password":       true,
+	"Frm_Logintoken": true,
+	"_sessionTOKEN":  true,
+}
+
+// allowedLuaLogoutFormKeys 限定 Lua/XML 登出表单允许提交的字段集合。
+var allowedLuaLogoutFormKeys = map[string]bool{
+	"action":        true,
+	"_sessionTOKEN": true,
+}
+
+const (
+	// gchRootLogoutFormEncoded 为运营商定制 .gch 根路径登出固定表单载荷（review-ont-5 #1）。
+	gchRootLogoutFormEncoded = "logout=1&menuSucc="
+	// gchStatusMenuFormEncoded 为只读「状态」一级菜单导航固定表单载荷（review-ont-5 #2，仅允许 status）。
+	gchStatusMenuFormEncoded = "logout=&menuSucc=status"
+)
+
+func gchRootLogoutForm() orderedForm {
+	return orderedForm{
+		{Key: "logout", Value: "1"},
+		{Key: "menuSucc", Value: ""},
+	}
+}
+
+func gchStatusMenuForm() orderedForm {
+	return orderedForm{
+		{Key: "logout", Value: ""},
+		{Key: "menuSucc", Value: "status"},
+	}
+}
+
 // ValidateManagementAddress 严格校验光猫管理地址（M5 §4.2 / M5 review M5）：
 //   - 仅接受私网 IP 字面量（RFC 1918 IPv4 或 ULA IPv6）或 http(s)://<私网 IP>[:端口]；
 //   - 拒绝域名、带 zone 的 IPv6、回环、链路本地、多播、公网、CGNAT、fake-ip、userinfo、非根路径、query 或 fragment。
@@ -237,6 +286,16 @@ func ValidateRequestTarget(method, pathWithQuery string) error {
 		}
 		return nil
 
+	case "/menu.gch":
+		// review-ont-5 #2：仅允许 POST，且 ValidatePostForm 进一步严格锁定为 logout=&menuSucc=status。
+		if m != http.MethodPost {
+			return fmt.Errorf("%w: /menu.gch only allows POST", ErrEndpointNotAllowed)
+		}
+		if u.RawQuery != "" {
+			return fmt.Errorf("%w: /menu.gch forbids query parameters", ErrEndpointNotAllowed)
+		}
+		return nil
+
 	case "/getpage.gch":
 		if m != http.MethodGet {
 			return fmt.Errorf("%w: /getpage.gch only allows GET", ErrEndpointNotAllowed)
@@ -251,6 +310,138 @@ func ValidateRequestTarget(method, pathWithQuery string) error {
 	default:
 		return fmt.Errorf("%w: path %q is not in whitelist", ErrEndpointNotAllowed, u.Path)
 	}
+}
+
+// ValidatePostForm 按表单内容严格校验所有 POST 端点（review-ont-5 #1/#2）：
+//   - POST /（无 query）：仅允许登出固定表单 `logout=1&menuSucc=`，或 `action=login` 的白名单登录表单（禁止 restartplug 等写操作）；
+//   - POST /menu.gch：仅允许固定表单 `logout=&menuSucc=status`（拒绝 network/security/manager/Register 等其他任何值）；
+//   - POST /login.gch：仅允许 `action=login` 的白名单登录表单；
+//   - POST /logout.gch：仅允许 `logout=1`；
+//   - POST /?_type=loginData&_tag=login_entry|logout_entry：仅允许对应登录/登出白名单字段。
+func ValidatePostForm(pathWithQuery, encodedForm string) error {
+	if err := ValidateRequestTarget(http.MethodPost, pathWithQuery); err != nil {
+		return err
+	}
+	u, err := url.Parse(strings.TrimSpace(pathWithQuery))
+	if err != nil {
+		return ErrEndpointNotAllowed
+	}
+	switch u.Path {
+	case "/":
+		if u.RawQuery == "" {
+			if encodedForm == gchRootLogoutFormEncoded {
+				return nil
+			}
+			return validateGCHLoginForm(encodedForm)
+		}
+		q := u.Query()
+		if q.Get("_type") == "loginData" {
+			switch q.Get("_tag") {
+			case "login_entry":
+				return validateStrictFormKeys(encodedForm, allowedLuaLoginFormKeys, "action", "login", true)
+			case "logout_entry":
+				return validateStrictFormKeys(encodedForm, allowedLuaLogoutFormKeys, "action", "logout", false)
+			}
+		}
+		return fmt.Errorf("%w: POST form not allowed for %q", ErrEndpointNotAllowed, u.Path)
+
+	case "/menu.gch":
+		if encodedForm != gchStatusMenuFormEncoded {
+			return fmt.Errorf("%w: POST /menu.gch only allows fixed status menu payload", ErrEndpointNotAllowed)
+		}
+		return nil
+
+	case "/login.gch":
+		return validateGCHLoginForm(encodedForm)
+
+	case "/logout.gch":
+		if encodedForm != "logout=1" {
+			return fmt.Errorf("%w: POST /logout.gch only allows logout=1", ErrEndpointNotAllowed)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("%w: POST form not allowed for %q", ErrEndpointNotAllowed, u.Path)
+	}
+}
+
+func validateGCHLoginForm(encodedForm string) error {
+	vals, err := parseStrictFormPairs(encodedForm)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrEndpointNotAllowed, err)
+	}
+	for k := range vals {
+		if !allowedGCHLoginFormKeys[k] {
+			return fmt.Errorf("%w: forbidden login form field %q", ErrEndpointNotAllowed, k)
+		}
+	}
+	if vals["action"] != "login" {
+		return fmt.Errorf("%w: login form requires action=login", ErrEndpointNotAllowed)
+	}
+	if _, hasPwd := vals["Password"]; !hasPwd {
+		return fmt.Errorf("%w: login form missing Password field", ErrEndpointNotAllowed)
+	}
+	if v, ok := vals["_cu_url"]; ok && v != "" && v != "0" && v != "1" {
+		return fmt.Errorf("%w: invalid _cu_url value", ErrEndpointNotAllowed)
+	}
+	if v, ok := vals["Right"]; ok && v != "" && v != "1" && v != "2" {
+		return fmt.Errorf("%w: invalid Right value", ErrEndpointNotAllowed)
+	}
+	if v, ok := vals["accountType"]; ok && v != "" && v != "adm" && v != "oth" {
+		return fmt.Errorf("%w: invalid accountType value", ErrEndpointNotAllowed)
+	}
+	return nil
+}
+
+func validateStrictFormKeys(encodedForm string, allowed map[string]bool, reqKey, reqVal string, requirePassword bool) error {
+	vals, err := parseStrictFormPairs(encodedForm)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrEndpointNotAllowed, err)
+	}
+	for k := range vals {
+		if !allowed[k] {
+			return fmt.Errorf("%w: forbidden form field %q", ErrEndpointNotAllowed, k)
+		}
+	}
+	if reqKey != "" && vals[reqKey] != reqVal {
+		return fmt.Errorf("%w: form field %q must equal %q", ErrEndpointNotAllowed, reqKey, reqVal)
+	}
+	if requirePassword {
+		if _, ok := vals["Password"]; !ok {
+			return fmt.Errorf("%w: login form missing Password field", ErrEndpointNotAllowed)
+		}
+	}
+	return nil
+}
+
+func parseStrictFormPairs(encodedForm string) (map[string]string, error) {
+	if encodedForm == "" {
+		return nil, errors.New("empty POST form body")
+	}
+	parts := strings.Split(encodedForm, "&")
+	out := make(map[string]string, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			return nil, errors.New("empty form pair")
+		}
+		kRaw, vRaw, hasEq := strings.Cut(part, "=")
+		if !hasEq || kRaw == "" {
+			return nil, errors.New("malformed form pair")
+		}
+		k, err := url.QueryUnescape(kRaw)
+		if err != nil || k == "" {
+			return nil, errors.New("invalid form key encoding")
+		}
+		v, err := url.QueryUnescape(vRaw)
+		if err != nil {
+			return nil, errors.New("invalid form value encoding")
+		}
+		if _, dup := out[k]; dup {
+			return nil, fmt.Errorf("duplicate form key %q", k)
+		}
+		out[k] = v
+	}
+	return out, nil
 }
 
 type clientResponse struct {
@@ -296,11 +487,13 @@ type whitelistedClient struct {
 	allowLoopback bool
 	captureDir    string
 
-	mu         sync.Mutex
-	reqBudget  int
-	reqCount   int
-	captureSeq int
-	stats      map[string]*adapter.EndpointCallStat
+	mu              sync.Mutex
+	reqBudget       int
+	reqCount        int
+	captureSeq      int
+	authenticated   bool
+	lastRefererPath string
+	stats           map[string]*adapter.EndpointCallStat
 }
 
 func newWhitelistedClient(
@@ -385,11 +578,37 @@ func newWhitelistedClient(
 	}, nil
 }
 
-func isLogoutTarget(method, pathWithQuery string) bool {
+func isLogoutTarget(method, pathWithQuery, encodedForm string) bool {
 	if !strings.EqualFold(method, http.MethodPost) {
 		return false
 	}
-	return pathWithQuery == "/?_type=loginData&_tag=logout_entry" || pathWithQuery == "/logout.gch"
+	if pathWithQuery == "/?_type=loginData&_tag=logout_entry" || pathWithQuery == "/logout.gch" {
+		return true
+	}
+	return pathWithQuery == "/" && encodedForm == gchRootLogoutFormEncoded
+}
+
+func (c *whitelistedClient) setAuthenticated(refererPath string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.authenticated = true
+	if strings.TrimSpace(refererPath) != "" {
+		c.lastRefererPath = strings.TrimSpace(refererPath)
+	} else if c.lastRefererPath == "" {
+		c.lastRefererPath = "/"
+	}
+}
+
+func (c *whitelistedClient) authReferer() (bool, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.authenticated {
+		return false, ""
+	}
+	if c.lastRefererPath != "" {
+		return true, c.lastRefererPath
+	}
+	return true, "/"
 }
 
 func (c *whitelistedClient) reserveBudget(isLogout bool) error {
@@ -498,30 +717,6 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 	if err := ValidateRequestTarget(method, pathWithQuery); err != nil {
 		return nil, err
 	}
-	if err := c.reserveBudget(isLogoutTarget(method, pathWithQuery)); err != nil {
-		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: "ONT per-session request budget exceeded"}
-	}
-
-	ref, err := url.Parse(pathWithQuery)
-	if err != nil {
-		return nil, ErrEndpointNotAllowed
-	}
-	fullURL := c.baseURL.ResolveReference(ref)
-
-	// D7：最终 req.URL 发出前再次校验同源与白名单端点，防止任何拼接绕过。
-	if !sameOrigin(c.baseURL, fullURL) {
-		return nil, ErrCrossHostRedirect
-	}
-	finalTarget := fullURL.EscapedPath()
-	if finalTarget == "" {
-		finalTarget = "/"
-	}
-	if fullURL.RawQuery != "" {
-		finalTarget += "?" + fullURL.RawQuery
-	}
-	if err := ValidateRequestTarget(method, finalTarget); err != nil {
-		return nil, err
-	}
 
 	var (
 		hasForm bool
@@ -545,6 +740,49 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		}
 	}
 
+	// review-ont-5 #1/#2：对所有 POST 端点按表单内容严格校验（区分 POST / 登录与登出，锁定 POST /menu.gch 仅允许 status）。
+	if strings.EqualFold(method, http.MethodPost) {
+		if err := ValidatePostForm(pathWithQuery, encoded); err != nil {
+			return nil, err
+		}
+	}
+
+	ref, err := url.Parse(pathWithQuery)
+	if err != nil {
+		return nil, ErrEndpointNotAllowed
+	}
+	fullURL := c.baseURL.ResolveReference(ref)
+
+	// D7：最终 req.URL 发出前再次校验同源与白名单端点，防止任何拼接绕过。
+	if !sameOrigin(c.baseURL, fullURL) {
+		return nil, ErrCrossHostRedirect
+	}
+	finalTarget := fullURL.EscapedPath()
+	if finalTarget == "" {
+		finalTarget = "/"
+	}
+	if fullURL.RawQuery != "" {
+		finalTarget += "?" + fullURL.RawQuery
+	}
+	if err := ValidateRequestTarget(method, finalTarget); err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(method, http.MethodPost) {
+		if err := ValidatePostForm(finalTarget, encoded); err != nil {
+			return nil, err
+		}
+	}
+
+	isLogout := isLogoutTarget(method, finalTarget, encoded)
+	if err := c.reserveBudget(isLogout); err != nil {
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: "ONT per-session request budget exceeded"}
+	}
+
+	statTarget := finalTarget
+	if strings.EqualFold(method, http.MethodPost) && finalTarget == "/" && encoded == gchRootLogoutFormEncoded {
+		statTarget = "/ [logout]"
+	}
+
 	var body io.Reader
 	if hasForm {
 		body = strings.NewReader(encoded)
@@ -566,6 +804,13 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		if referer := c.refererHeader("/"); referer != "" {
 			req.Header.Set("Referer", referer)
 		}
+	} else if strings.EqualFold(method, http.MethodGet) {
+		// review-ont-5 #3：已登录状态下的 GET 默认附带同源 Referer。
+		if authed, refPath := c.authReferer(); authed {
+			if referer := c.refererHeader(refPath); referer != "" {
+				req.Header.Set("Referer", referer)
+			}
+		}
 	}
 	for k, v := range extraHeaders {
 		req.Header.Set(k, v)
@@ -573,7 +818,14 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		c.recordStat(method, finalTarget, 0)
+		statusCode := 0
+		if resp != nil {
+			statusCode = resp.StatusCode
+		}
+		c.recordStat(method, statTarget, statusCode)
+		if errors.Is(err, ErrCrossHostRedirect) && resp != nil && c.captureDir != "" {
+			c.writeBlockedRedirectCapture(method, finalTarget, resp)
+		}
 		if errors.Is(err, ErrCrossHostRedirect) || errors.Is(err, ErrEndpointNotAllowed) {
 			return nil, err
 		}
@@ -582,7 +834,7 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	c.recordStat(method, finalTarget, resp.StatusCode)
+	c.recordStat(method, statTarget, resp.StatusCode)
 
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryRateLimited, Message: "ONT rate limited request"}
@@ -621,6 +873,80 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		SetCookies:  respCookies,
 		ContentType: resp.Header.Get("Content-Type"),
 	}, nil
+}
+
+// writeBlockedRedirectCapture 在白名单拒绝非白名单或跨主机重定向时（qa.md A1 #6），
+// 仅在本地 captureDir 开启时记录 0600 诊断头（绝不记录外域主机、Cookie 或 query 值，仅记同源路径与参数名）。
+func (c *whitelistedClient) writeBlockedRedirectCapture(method, target string, resp *http.Response) {
+	dir := strings.TrimSpace(c.captureDir)
+	if dir == "" || resp == nil {
+		return
+	}
+	c.mu.Lock()
+	c.captureSeq++
+	seq := c.captureSeq
+	c.mu.Unlock()
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	_ = os.Chmod(dir, 0o700)
+
+	var safeName strings.Builder
+	for _, r := range target {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			safeName.WriteRune(r)
+		} else {
+			safeName.WriteByte('_')
+		}
+	}
+	namePart := strings.Trim(safeName.String(), "_")
+	if namePart == "" {
+		namePart = "root"
+	}
+	if len(namePart) > 64 {
+		namePart = namePart[:64]
+	}
+
+	ts := time.Now().UTC().Format("20060102T150405Z")
+	filePath := filepath.Join(dir, fmt.Sprintf("%s_%02d_%s_%s_redirect_blocked.txt", ts, seq, strings.ToUpper(method), namePart))
+
+	rawLoc := strings.TrimSpace(resp.Header.Get("Location"))
+	sameOrig := false
+	redirPath := ""
+	var queryKeys []string
+	if rawLoc != "" && c.baseURL != nil {
+		if locURL, err := url.Parse(rawLoc); err == nil {
+			resolved := c.baseURL.ResolveReference(locURL)
+			if sameOrigin(c.baseURL, resolved) {
+				sameOrig = true
+				redirPath = resolved.EscapedPath()
+				if redirPath == "" {
+					redirPath = "/"
+				}
+				if q, qErr := url.ParseQuery(resolved.RawQuery); qErr == nil && len(q) > 0 {
+					for k := range q {
+						queryKeys = append(queryKeys, k)
+					}
+					sort.Strings(queryKeys)
+				}
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "status: %d\nmethod: %s\ntarget: %s\nredirect_blocked: true\nhas_location_header: %v\nblocked_redirect_same_origin: %v\nblocked_redirect_path: %s\nblocked_redirect_query_keys: %s\n---\n",
+		resp.StatusCode,
+		strings.ToUpper(method),
+		target,
+		rawLoc != "",
+		sameOrig,
+		redirPath,
+		strings.Join(queryKeys, ","),
+	)
+	if err := os.WriteFile(filePath, buf.Bytes(), 0o600); err == nil {
+		_ = os.Chmod(filePath, 0o600)
+	}
 }
 
 // writeScrubbedCapture 按 qa.md A1 #3 与 A2/A3 将光猫响应体先在内存中脱敏再以 0600 写入本地临时目录（0700）。

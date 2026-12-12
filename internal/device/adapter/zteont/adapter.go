@@ -377,6 +377,8 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 		shouldLogout = false
 		return nil, loginErr
 	}
+	// review-ont-5 #3：登录成功后标记已认证状态，后续只读 GET 自动附带同源 Referer。
+	cli.setAuthenticated("/")
 
 	snap := &adapter.ONTSnapshot{
 		ReadAt:            a.cfg.Clock().UTC(),
@@ -607,17 +609,26 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 		}
 	}
 
-	// S8：登录 POST 发出前即注册登出，确保即便出现传输错误也尝试释放会话。
+	// S8 & review-ont-5 #1：登录 POST 发出前即注册登出，确保即便出现传输错误也尝试释放会话。
+	// 当登录入口为根路径 "/" 时，真实登出端点为 POST /（固定表单 logout=1&menuSucc=）；经典 /login.gch 沿用 POST /logout.gch。
 	shouldLogout := true
+	logoutPath := "/logout.gch"
+	var logoutForm formEncoder = orderedForm{{Key: "logout", Value: "1"}}
+	if loginPath == "/" {
+		logoutPath = "/"
+		logoutForm = gchRootLogoutForm()
+	}
 	defer func() {
 		if !shouldLogout {
 			return
 		}
 		logoutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		outForm := url.Values{}
-		outForm.Set("logout", "1")
-		if _, lErr := cli.do(logoutCtx, http.MethodPost, "/logout.gch", outForm, nil); lErr != nil && a.cfg.Logger != nil {
+		logoutHeaders := map[string]string{
+			"Origin":  cli.originHeader(),
+			"Referer": cli.refererHeader(loginPath),
+		}
+		if _, lErr := cli.do(logoutCtx, http.MethodPost, logoutPath, logoutForm, logoutHeaders); lErr != nil && a.cfg.Logger != nil {
 			a.cfg.Logger.Debug("ONT GCH logout returned error", "category", adapter.ErrorCategory(lErr))
 		}
 	}()
@@ -634,6 +645,31 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 	if loginErr != nil {
 		shouldLogout = false
 		return nil, loginErr
+	}
+	// review-ont-5 #3：登录成功后标记已认证状态，所有后续只读 GET 自动附带同源 Referer。
+	cli.setAuthenticated(loginPath)
+
+	// review-ont-5 #2：若登录返回一级门户菜单页（含 flogout/menu.gch/menuSucc），仅提交固定只读状态菜单表单 logout=&menuSucc=status。
+	if loginPath == "/" && isGCHStatusMenuPortal(loginResp.Body) {
+		menuHeaders := map[string]string{
+			"Origin":  cli.originHeader(),
+			"Referer": cli.refererHeader("/"),
+		}
+		menuResp, mErr := cli.do(ctx, http.MethodPost, "/menu.gch", gchStatusMenuForm(), menuHeaders)
+		if mErr != nil {
+			return nil, mErr
+		}
+		if menuResp.StatusCode == http.StatusNotFound || menuResp.StatusCode == http.StatusMethodNotAllowed {
+			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnsupportedFirmware, Message: fmt.Sprintf("ONT status menu endpoint returned HTTP %d", menuResp.StatusCode)}
+		}
+		if menuResp.StatusCode != http.StatusOK {
+			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT status menu request rejected"}
+		}
+		if isRedirectedToLogin(menuResp) || isGCHLoginPage(menuResp.Body) || looksLikeLoginPage(menuResp.Body) || looksLikeSessionTimeout(menuResp.Body, nil) {
+			shouldLogout = false
+			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT status menu redirected to login page"}
+		}
+		cli.setAuthenticated("/menu.gch")
 	}
 
 	snap := &adapter.ONTSnapshot{
@@ -998,6 +1034,14 @@ func isGCHLoginPage(body []byte) bool {
 		strings.Contains(s, "login.gch") ||
 		strings.Contains(s, "Frm_Username") ||
 		strings.Contains(s, "Frm_Password")
+}
+
+// isGCHStatusMenuPortal 判断 POST / 登录成功后的响应是否为带 menu.gch / flogout 的一级门户菜单页（review-ont-5 #2）。
+func isGCHStatusMenuPortal(body []byte) bool {
+	s := string(body)
+	return strings.Contains(s, "menu.gch") &&
+		strings.Contains(s, "menuSucc") &&
+		strings.Contains(s, "flogout")
 }
 
 func looksLikeGCHLoginFailure(body []byte) bool {

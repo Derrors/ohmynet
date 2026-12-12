@@ -1,0 +1,35 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+<title></title>
+<script type="text/javascript">
+var Right = "2";
+function enterFrame(mm) {
+  document.getElementById("menuSucc").value = mm;
+  document.getElementById("flogout").action = "menu.gch";
+  document.flogout.submit();
+}
+function onClickLogout() {
+  document.getElementById("logout").value = 1;
+  document.flogout.submit();
+}
+function initMenu() {
+  document.getElementById('menu0').innerHTML = '<a onclick="enterFrame(\'status\')" class="menu0">&nbsp;</a>';
+  document.getElementById('menu6').innerHTML = '<a id="a5" onclick="onClickLogout()" class="menu6">&nbsp;</a>';
+  document.getElementById('flogout').action = '/';
+}
+</script>
+</head>
+<body onload="initMenu();">
+<div id="topmenu">
+  <table>
+    <tr><td id="menu0"></td><td id="menu6"></td></tr>
+  </table>
+</div>
+<form name="flogout" id="flogout" method="post" onsubmit="return false;" action="/" target="_top">
+  <input type="hidden" name="logout" id="logout" value="" />
+  <input type="hidden" name="menuSucc" id="menuSucc" value="" />
+</form>
+</body>
+</html>

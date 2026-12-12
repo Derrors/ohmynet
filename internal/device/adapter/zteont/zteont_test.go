@@ -84,6 +84,7 @@ func TestZTEONTEndpointWhitelistAndAddressValidation(t *testing.T) {
 		{http.MethodGet, "/login.gch"},
 		{http.MethodPost, "/login.gch"},
 		{http.MethodPost, "/logout.gch"},
+		{http.MethodPost, "/menu.gch"},
 		{http.MethodGet, "/getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch"},
 		{http.MethodGet, "/getpage.gch?pid=1002&nextpage=status_dev_info_t.gch"},
 		{http.MethodGet, "/getpage.gch?pid=1002&nextpage=eth_wan_if_t.gch"},
@@ -110,6 +111,8 @@ func TestZTEONTEndpointWhitelistAndAddressValidation(t *testing.T) {
 		{http.MethodGet, "/getpage.gch?pid=1002&nextpage=web_shell_cmd.gch"},
 		{http.MethodPost, "/getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch"},
 		{http.MethodGet, "/logout.gch"},
+		{http.MethodGet, "/menu.gch"},
+		{http.MethodPost, "/menu.gch?menuSucc=status"},
 		{http.MethodGet, "/web_shell_cmd.gch"},
 		{http.MethodGet, "/backup.cfg"},
 		{http.MethodGet, "/getpage.gch?pid=1002&nextpage=../etc/passwd"},
@@ -174,6 +177,12 @@ func TestZTEONTLuaXMLFullFlowLoginReadLogoutAndZeroLeakSentinel(t *testing.T) {
 		case r.Method == http.MethodGet && typ == "menuData":
 			if !strings.Contains(r.Header.Get("Cookie"), "SENTINEL_SESSION_COOKIE_445566") {
 				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			// review-ont-5 #3：已登录状态下的 GET 必须携带同源 Referer。
+			if gotRef := r.Header.Get("Referer"); gotRef == "" || !strings.HasPrefix(gotRef, "http://"+r.Host+"/") {
+				t.Errorf("authenticated Lua GET %s missing same-origin Referer: got %q (host=%q)", r.URL.RequestURI(), gotRef, r.Host)
+				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			switch tag {
@@ -733,7 +742,7 @@ func TestZTEONTCaptureDirScrubbingAndEndpointStatsLog(t *testing.T) {
 		t.Fatalf("unexpected inspectCaptureBody on error+frameset page: %+v", sigErr)
 	}
 
-	// 验证 MaxSessionRequests 仅允许收紧单会话请求预算，并在收紧到 4 时仍预留 1 额度执行登出
+	// 验证 MaxSessionRequests 仅允许收紧单会话请求预算，并在收紧到 4 时仍预留 1 额度执行 POST / 登出
 	var totalWireReqs atomic.Int32
 	var logoutCalled atomic.Int32
 	srvCap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -742,13 +751,16 @@ func TestZTEONTCaptureDirScrubbingAndEndpointStatsLog(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
 			_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
 		case r.Method == http.MethodPost && r.URL.Path == "/" && r.URL.RawQuery == "":
+			rawBody, _ := io.ReadAll(r.Body)
+			if string(rawBody) == gchRootLogoutFormEncoded {
+				logoutCalled.Add(1)
+				_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+				return
+			}
 			http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_CAP_SID", Path: "/"})
 			_, _ = w.Write([]byte(`<html><body><frameset><frame src="/main.gch"/></frameset></body></html>`))
 		case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
 			_, _ = w.Write(loadFixture(t, "gch_pon_status.html"))
-		case r.Method == http.MethodPost && r.URL.Path == "/logout.gch":
-			logoutCalled.Add(1)
-			_, _ = w.Write([]byte("ok"))
 		default:
 			http.NotFound(w, r)
 		}
@@ -856,6 +868,16 @@ func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
 					origin := r.Header.Get("Origin")
 					referer := r.Header.Get("Referer")
 					cookieHdr := r.Header.Get("Cookie")
+					if string(rawBytes) == gchRootLogoutFormEncoded {
+						mu.Lock()
+						if logoutOrigin == "" {
+							logoutOrigin = origin
+							logoutReferer = referer
+						}
+						mu.Unlock()
+						_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+						return
+					}
 					mu.Lock()
 					if capturedRawBody == "" {
 						capturedRawBody = string(rawBytes)
@@ -878,6 +900,12 @@ func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
 						w.WriteHeader(http.StatusUnauthorized)
 						return
 					}
+					// review-ont-5 #3：已登录状态下的 GET 必须附带同源 Referer。
+					if r.Header.Get("Referer") != wantReferer {
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte(`<HTML><HEAD><TITLE>400 Bad Reuqest</TITLE></HEAD></HTML>`))
+						return
+					}
 					switch r.URL.Query().Get("nextpage") {
 					case "pon_status_link_info_t.gch":
 						_, _ = w.Write(loadFixture(t, "gch_pon_status.html"))
@@ -888,14 +916,6 @@ func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
 					default:
 						http.NotFound(w, r)
 					}
-				case r.Method == http.MethodPost && r.URL.Path == "/logout.gch":
-					mu.Lock()
-					if logoutOrigin == "" {
-						logoutOrigin = r.Header.Get("Origin")
-						logoutReferer = r.Header.Get("Referer")
-					}
-					mu.Unlock()
-					_, _ = w.Write([]byte("ok"))
 				default:
 					http.NotFound(w, r)
 				}
@@ -956,7 +976,7 @@ func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
 				t.Fatalf("POST / expected explicit Content-Length=%d, got %d", len(rawBody), gotLen)
 			}
 			if gotLogoutOrigin != srv.URL || gotLogoutReferer != srv.URL+"/" {
-				t.Fatalf("POST /logout.gch Origin/Referer mismatch: got (%q, %q) want (%q, %q)", gotLogoutOrigin, gotLogoutReferer, srv.URL, srv.URL+"/")
+				t.Fatalf("POST / [logout] Origin/Referer mismatch: got (%q, %q) want (%q, %q)", gotLogoutOrigin, gotLogoutReferer, srv.URL, srv.URL+"/")
 			}
 			// review-ont-3 #2：断言 GET / 下发的 Cookie 完整带到 POST /
 			if !strings.Contains(gotCookie, "_TESTCOOKIESUPPORT=1") || !strings.Contains(gotCookie, "PRELOGIN_SID=SANDBOX_PRE_COOKIE") {
@@ -1253,6 +1273,424 @@ var Code = "305";
 		}
 		if !strings.Contains(gotCookie, "GCH_PRE=SANDBOX_GCH_PRE") {
 			t.Fatalf("POST /login.gch missing pre-login cookie: got %q", gotCookie)
+		}
+	})
+}
+
+// TestZTEONTReviewONT5RootLogoutStatusMenuAndAuthGetReferer 完整覆盖 review-ont-5 #1–#4：
+//  1. 白名单 ValidatePostForm 按表单内容区分 POST / 登录与登出（logout=1&menuSucc=），拒绝一切其他 POST / 表单；
+//     S8 登出注册同步改用 POST /，登录传输中断时依然触发 POST / 登出；
+//  2. POST /menu.gch 表单严格锁定为 logout=&menuSucc=status，任何其他菜单/字段/方法一律拒绝且零网络发出；
+//  3. 已登录状态下的 GET 请求必须携带同源 Referer（/menu.gch 导航后携带 http://<host>/menu.gch）；
+//  4. MaxSessionRequests=4 时完整执行「GET / → POST / → POST /menu.gch(status) → POST /(logout=1)」精确 4 个请求并验证登出。
+func TestZTEONTReviewONT5RootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
+	// 1. ValidatePostForm 正反表格测试（含 POST / 与 POST /menu.gch）
+	t.Run("validate_post_form_whitelist_matrix", func(t *testing.T) {
+		allowed := []struct {
+			target string
+			body   string
+		}{
+			{"/", "logout=1&menuSucc="},
+			{"/", "Frm_Logintoken=1&Frm_Loginchecktoken=SANDBOX&" +
+				"_cu_url=0&Right=2&Username=&UserRandomNum=12345678&Password=abc&action=login&accountType="},
+			{"/", "action=login&Username=user&Password=abc&Frm_Logintoken=1"},
+			{"/menu.gch", "logout=&menuSucc=status"},
+			{"/login.gch", "action=login&Username=user&Password=abc&Frm_Logintoken=1"},
+			{"/logout.gch", "logout=1"},
+			{"/?_type=loginData&_tag=login_entry", "action=login&Username=user&Password=abc&Frm_Logintoken=1"},
+			{"/?_type=loginData&_tag=logout_entry", "action=logout&_sessionTOKEN=tok"},
+		}
+		for _, tc := range allowed {
+			if err := ValidatePostForm(tc.target, tc.body); err != nil {
+				t.Errorf("expected ALLOWED POST %s body=%q, got %v", tc.target, tc.body, err)
+			}
+		}
+
+		forbidden := []struct {
+			name   string
+			target string
+			body   string
+		}{
+			{"root_empty", "/", ""},
+			{"root_restartplug", "/", "action=restartplug&Frm_Logintoken=1&Password=abc"},
+			{"root_logout_missing_menusuc", "/", "logout=1"},
+			{"root_logout_wrong_val", "/", "logout=0&menuSucc="},
+			{"root_logout_with_status", "/", "logout=1&menuSucc=status"},
+			{"root_logout_extra_param", "/", "logout=1&menuSucc=&extra=1"},
+			{"root_logout_wrong_order", "/", "menuSucc=&logout=1"},
+			{"root_login_missing_password", "/", "action=login&Username=user"},
+			{"root_login_with_logout_field", "/", "action=login&Password=abc&logout=1"},
+			{"root_login_unknown_field", "/", "action=login&Password=abc&cmd=reboot"},
+			{"root_login_invalid_right", "/", "action=login&Password=abc&Right=9"},
+			{"root_login_duplicate_key", "/", "action=login&Password=abc&action=login"},
+			{"menu_network", "/menu.gch", "logout=&menuSucc=network"},
+			{"menu_security", "/menu.gch", "logout=&menuSucc=security"},
+			{"menu_manager", "/menu.gch", "logout=&menuSucc=manager"},
+			{"menu_register", "/menu.gch", "logout=&menuSucc=Register"},
+			{"menu_help", "/menu.gch", "logout=&menuSucc=help"},
+			{"menu_empty", "/menu.gch", ""},
+			{"menu_missing_logout", "/menu.gch", "menuSucc=status"},
+			{"menu_logout_one", "/menu.gch", "logout=1&menuSucc=status"},
+			{"menu_wrong_order", "/menu.gch", "menuSucc=status&logout="},
+			{"menu_extra_field", "/menu.gch", "logout=&menuSucc=status&extra=1"},
+			{"menu_with_query", "/menu.gch?menuSucc=status", "logout=&menuSucc=status"},
+			{"logout_gch_extra", "/logout.gch", "logout=1&reboot=1"},
+			{"lua_login_wrong_action", "/?_type=loginData&_tag=login_entry", "action=reboot&Password=abc"},
+			{"lua_logout_extra_field", "/?_type=loginData&_tag=logout_entry", "action=logout&cmd=1"},
+		}
+		for _, tc := range forbidden {
+			if err := ValidatePostForm(tc.target, tc.body); err == nil {
+				t.Errorf("%s: expected FORBIDDEN POST %s body=%q, got nil", tc.name, tc.target, tc.body)
+			}
+		}
+
+		// 反向测试：经 whitelistedClient.do 发送被禁止表单时必须在发包前拒绝（服务端收到 0 请求）
+		var wireHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			wireHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		cli, err := newWhitelistedClient(netx.NewManager(netx.Config{}), srv.URL, 0, "", true, true, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badCalls := []struct {
+			target string
+			form   orderedForm
+		}{
+			{"/menu.gch", orderedForm{{Key: "logout", Value: ""}, {Key: "menuSucc", Value: "network"}}},
+			{"/menu.gch", orderedForm{{Key: "logout", Value: ""}, {Key: "menuSucc", Value: "manager"}}},
+			{"/menu.gch", orderedForm{{Key: "logout", Value: "1"}, {Key: "menuSucc", Value: "status"}}},
+			{"/", orderedForm{{Key: "action", Value: "restartplug"}}},
+			{"/", orderedForm{{Key: "logout", Value: "1"}}},
+		}
+		for _, bc := range badCalls {
+			if _, err := cli.do(context.Background(), http.MethodPost, bc.target, bc.form, nil); !errors.Is(err, ErrEndpointNotAllowed) {
+				t.Fatalf("expected ErrEndpointNotAllowed for POST %s %s, got %v", bc.target, bc.form.Encode(), err)
+			}
+		}
+		if wireHits.Load() != 0 {
+			t.Fatalf("expected 0 wire requests for forbidden POST forms, got %d", wireHits.Load())
+		}
+	})
+
+	// 2. review-ont-5 #4：MaxSessionRequests=4 时严格执行 4 步序列：
+	//    GET / -> POST / (login) -> POST /menu.gch (logout=&menuSucc=status) -> POST / (logout=1&menuSucc=)
+	t.Run("exact_four_request_portal_menu_and_root_logout", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			wireSeq     []string
+			menuBody    string
+			menuOrigin  string
+			menuReferer string
+			logoutBody  string
+			logoutRef   string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			wireSeq = append(wireSeq, r.Method+" "+r.URL.RequestURI())
+			mu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
+				http.SetCookie(w, &http.Cookie{Name: "PRE", Value: "SANDBOX_PRE", Path: "/"})
+				_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/" && r.URL.RawQuery == "":
+				if string(raw) == gchRootLogoutFormEncoded {
+					mu.Lock()
+					logoutBody = string(raw)
+					logoutRef = r.Header.Get("Referer")
+					mu.Unlock()
+					_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+					return
+				}
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_PORTAL_SID", Path: "/"})
+				_, _ = w.Write(loadFixture(t, "gch_root_portal_menu.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/menu.gch":
+				mu.Lock()
+				menuBody = string(raw)
+				menuOrigin = r.Header.Get("Origin")
+				menuReferer = r.Header.Get("Referer")
+				mu.Unlock()
+				_, _ = w.Write([]byte(`<html><body><a href="/getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch">Optical</a></body></html>`))
+			default:
+				t.Errorf("unexpected extra request on wire: %s %s", r.Method, r.URL.RequestURI())
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		capDir := filepath.Join(t.TempDir(), "captures")
+		var logBuf bytes.Buffer
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "sandbox-ont-pass",
+			AccountType:          AccountTypeUser,
+			FirmwareFamily:       FirmwareFamilyGCH,
+			LoginPath:            "/",
+			MaxSessionRequests:   4,
+			CaptureDir:           capDir,
+			Logger:               slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})),
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = adp.ReadSnapshot(context.Background())
+		if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryAuthFailed {
+			t.Fatalf("expected fail-closed auth_failed when budget=4 stops before status pages, got %q (err=%v)", got, err)
+		}
+
+		mu.Lock()
+		gotSeq := append([]string(nil), wireSeq...)
+		gotMenuBody, gotMenuOrig, gotMenuRef := menuBody, menuOrigin, menuReferer
+		gotOutBody, gotOutRef := logoutBody, logoutRef
+		mu.Unlock()
+
+		wantSeq := []string{"GET /", "POST /", "POST /menu.gch", "POST /"}
+		if strings.Join(gotSeq, "|") != strings.Join(wantSeq, "|") {
+			t.Fatalf("wire sequence mismatch:\ngot:  %v\nwant: %v", gotSeq, wantSeq)
+		}
+		if gotMenuBody != "logout=&menuSucc=status" {
+			t.Fatalf("POST /menu.gch body mismatch: got %q want %q", gotMenuBody, "logout=&menuSucc=status")
+		}
+		if gotMenuOrig != srv.URL || gotMenuRef != srv.URL+"/" {
+			t.Fatalf("POST /menu.gch Origin/Referer mismatch: got (%q,%q)", gotMenuOrig, gotMenuRef)
+		}
+		if gotOutBody != "logout=1&menuSucc=" || gotOutRef != srv.URL+"/" {
+			t.Fatalf("POST / logout body/referer mismatch: body=%q ref=%q", gotOutBody, gotOutRef)
+		}
+		// 日志应分别记录登录 POST / 与登出 POST / [logout]
+		logs := logBuf.String()
+		if !strings.Contains(logs, "POST / -> 200") || !strings.Contains(logs, "POST /menu.gch -> 200") || !strings.Contains(logs, "POST / [logout] -> 200") {
+			t.Fatalf("expected separate login/menu/logout stats in log, got: %s", logs)
+		}
+		entries, err := os.ReadDir(capDir)
+		if err != nil || len(entries) != 4 {
+			t.Fatalf("expected 4 scrubbed capture files, got len=%d err=%v", len(entries), err)
+		}
+	})
+
+	// 3. review-ont-5 #3：完整门户导航后，已登录 GET /getpage.gch 必须带同源 Referer (http://<host>/menu.gch)
+	t.Run("portal_menu_then_authenticated_get_carries_same_origin_referer", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			getReferers []string
+			loggedOut   bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
+				_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/" && r.URL.RawQuery == "":
+				if string(raw) == gchRootLogoutFormEncoded {
+					mu.Lock()
+					loggedOut = true
+					mu.Unlock()
+					_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+					return
+				}
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_AUTH_SID", Path: "/"})
+				_, _ = w.Write(loadFixture(t, "gch_root_portal_menu.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/menu.gch":
+				if string(raw) != gchStatusMenuFormEncoded {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = w.Write([]byte(`<html><body>status menu ok</body></html>`))
+			case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
+				ref := r.Header.Get("Referer")
+				mu.Lock()
+				getReferers = append(getReferers, ref)
+				mu.Unlock()
+				if ref == "" || !strings.HasSuffix(ref, "/menu.gch") {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				switch r.URL.Query().Get("nextpage") {
+				case "pon_status_link_info_t.gch":
+					_, _ = w.Write(loadFixture(t, "gch_pon_status.html"))
+				case "status_dev_info_t.gch":
+					_, _ = w.Write(loadFixture(t, "gch_dev_info.html"))
+				case "eth_wan_if_t.gch":
+					_, _ = w.Write(loadFixture(t, "gch_wan_status.html"))
+				default:
+					http.NotFound(w, r)
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "sandbox-ont-pass",
+			FirmwareFamily:       FirmwareFamilyGCH,
+			LoginPath:            "/",
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := adp.ReadSnapshot(context.Background())
+		if err != nil {
+			t.Fatalf("ReadSnapshot: %v", err)
+		}
+		if snap.Optical == nil || snap.Device == nil || snap.WAN == nil {
+			t.Fatalf("expected full snapshot after portal menu + Referer GETs, got %+v", snap)
+		}
+		mu.Lock()
+		refs := append([]string(nil), getReferers...)
+		gotOut := loggedOut
+		mu.Unlock()
+		if !gotOut {
+			t.Fatalf("expected root POST / logout to run")
+		}
+		if len(refs) < 3 {
+			t.Fatalf("expected >= 3 authenticated GETs, got %d", len(refs))
+		}
+		for _, ref := range refs {
+			if ref != srv.URL+"/menu.gch" {
+				t.Fatalf("authenticated GET Referer mismatch: got %q want %q", ref, srv.URL+"/menu.gch")
+			}
+		}
+	})
+
+	// 4. S8：根路径 POST / 登录传输中断时，依然触发 POST / (logout=1&menuSucc=) 登出
+	t.Run("s8_root_login_transport_error_still_calls_root_logout", func(t *testing.T) {
+		var (
+			loginAttempted atomic.Bool
+			logoutBody     atomic.Value
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
+				_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/" && r.URL.RawQuery == "":
+				raw, _ := io.ReadAll(r.Body)
+				if string(raw) == gchRootLogoutFormEncoded {
+					logoutBody.Store(string(raw))
+					_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+					return
+				}
+				loginAttempted.Store(true)
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, hErr := hj.Hijack(); hErr == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "sandbox-ont-pass",
+			FirmwareFamily:       FirmwareFamilyGCH,
+			LoginPath:            "/",
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := adp.ReadSnapshot(context.Background()); err == nil {
+			t.Fatal("expected transport error when login connection drops")
+		}
+		if !loginAttempted.Load() {
+			t.Fatal("expected login POST / to be attempted")
+		}
+		if got, _ := logoutBody.Load().(string); got != gchRootLogoutFormEncoded {
+			t.Fatalf("S8: expected POST / logout body %q after transport error, got %q", gchRootLogoutFormEncoded, got)
+		}
+	})
+
+	// 5. qa.md A1 #6：若 POST /menu.gch 返回 302 重定向到白名单外同源路径，拒绝跟随、记录无值路径/参数名，且仍执行登出
+	t.Run("blocked_menu_redirect_records_path_only_and_still_logs_out", func(t *testing.T) {
+		var (
+			targetHit atomic.Bool
+			loggedOut atomic.Bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
+				_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/" && r.URL.RawQuery == "":
+				if string(raw) == gchRootLogoutFormEncoded {
+					loggedOut.Store(true)
+					_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+					return
+				}
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_REDIR_SID", Path: "/"})
+				_, _ = w.Write(loadFixture(t, "gch_root_portal_menu.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/menu.gch":
+				http.Redirect(w, r, "/template.gch?secret_tok=DO_NOT_RECORD&nextpage=cu_status_t.gch", http.StatusFound)
+			case r.URL.Path == "/template.gch":
+				targetHit.Store(true)
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		capDir := filepath.Join(t.TempDir(), "captures")
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "sandbox-ont-pass",
+			FirmwareFamily:       FirmwareFamilyGCH,
+			LoginPath:            "/",
+			CaptureDir:           capDir,
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = adp.ReadSnapshot(context.Background())
+		if !errors.Is(err, ErrCrossHostRedirect) {
+			t.Fatalf("expected ErrCrossHostRedirect for non-whitelisted menu redirect, got %v", err)
+		}
+		if targetHit.Load() {
+			t.Fatal("must never follow non-whitelisted redirect")
+		}
+		if !loggedOut.Load() {
+			t.Fatal("expected deferred POST / logout to run even after blocked redirect")
+		}
+		entries, err := os.ReadDir(capDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundBlocked := false
+		for _, ent := range entries {
+			if strings.Contains(ent.Name(), "redirect_blocked") {
+				foundBlocked = true
+				content, _ := os.ReadFile(filepath.Join(capDir, ent.Name()))
+				s := string(content)
+				if !strings.Contains(s, "blocked_redirect_path: /template.gch") || !strings.Contains(s, "blocked_redirect_query_keys: nextpage,secret_tok") {
+					t.Fatalf("unexpected blocked redirect capture:\n%s", s)
+				}
+				if strings.Contains(s, "DO_NOT_RECORD") || strings.Contains(s, "cu_status_t.gch") {
+					t.Fatalf("blocked redirect capture must never record query values:\n%s", s)
+				}
+			}
+		}
+		if !foundBlocked {
+			t.Fatalf("expected blocked redirect capture file in %s", capDir)
 		}
 	})
 }
