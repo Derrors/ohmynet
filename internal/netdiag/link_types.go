@@ -193,10 +193,10 @@ type PathDebounceState struct {
 
 // LinkPersistedState 持久化于 core/settings[ohmynet.netdiag.link_state]，用于跨重启保留去抖与通知去重。
 type LinkPersistedState struct {
-	Paths              map[string]PathDebounceState `json:"paths"`
-	DiagnosisCode      string                       `json:"diagnosis_code,omitempty"`
-	DiagnosisSince     string                       `json:"diagnosis_since,omitempty"`
-	LastNotifyByKey    map[string]string            `json:"last_notify_by_key,omitempty"`
+	Paths           map[string]PathDebounceState `json:"paths"`
+	DiagnosisCode   string                       `json:"diagnosis_code,omitempty"`
+	DiagnosisSince  string                       `json:"diagnosis_since,omitempty"`
+	LastNotifyByKey map[string]string            `json:"last_notify_by_key,omitempty"`
 }
 
 // RecommendedLinkTargets 返回规格 §3.3 定义的 7 个公开推荐目标（不含任何 VPS）。

@@ -482,10 +482,10 @@ func TestLinkNotificationsDedupAndRule3Suppression(t *testing.T) {
 			ok  bool
 			cat string
 		}{
-			"cn:direct":     {ok: true},
-			"intl:direct":   {ok: true},
-			"intl:proxy":    {ok: true},
-			"vps:direct":    {ok: true},
+			"cn:direct":   {ok: true},
+			"intl:direct": {ok: true},
+			"intl:proxy":  {ok: true},
+			"vps:direct":  {ok: true},
 		}
 	)
 	prober := &fakeLinkProber{
