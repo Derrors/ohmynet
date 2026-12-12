@@ -44,10 +44,11 @@ var (
 	captureJSGetElemHTMLRe = regexp.MustCompile(`(?i)((?:getElementById|getObj)\(\s*['"]([^'"]{1,128})['"]\s*\)\s*\.(?:innerHTML|innerText)\s*=\s*['"])([^'"]*)(['"])`)
 	captureJSVarStrRe      = regexp.MustCompile(`(?i)(\b(?:var|let|const)\s+([A-Za-z_$][A-Za-z0-9_$]{0,127})\s*=\s*['"])([^'"]*)(['"])`)
 	captureJSVarNumRe      = regexp.MustCompile(`(?i)(\b(?:var|let|const)\s+([A-Za-z_$][A-Za-z0-9_$]{0,127})\s*=\s*)(\d{4,})\b`)
-	captureHTMLTableCellRe = regexp.MustCompile(`(?is)(<(?:td|th)[^>]*>\s*([^<]{1,64}?)\s*</(?:td|th)>\s*<td[^>]*>\s*)([^<]+?)(\s*</td>)`)
-	captureHTMLElemIDRe    = regexp.MustCompile(`(?is)(<(?:td|span|div|font)\b[^>]*\bid\s*=\s*["']([^"']{1,128})["'][^>]*>\s*)([^<]+?)(\s*</(?:td|span|div|font)>)`)
+	captureHTMLTableCellRe = regexp.MustCompile(`(?is)(<(?:td|th)[^>]*>\s*([^<]{1,64}?)\s*</(?:td|th)>\s*<td[^>]*>\s*)((?:[^<]|<(?:br|font|/font|span|/span|b|/b)\b[^>]*>)+?)(\s*</td>)`)
+	captureHTMLElemIDRe    = regexp.MustCompile(`(?is)(<(?:td|span|div|font)\b[^>]*\bid\s*=\s*["']([^"']{1,128})["'][^>]*>\s*)((?:[^<]|<(?:br|font|/font|span|/span|b|/b)\b[^>]*>)+?)(\s*</(?:td|span|div|font)>)`)
 	captureMACLiteralRe    = regexp.MustCompile(`(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b`)
 	captureZTESNLiteralRe  = regexp.MustCompile(`\bZTEG[0-9A-Za-z]{6,16}\b`)
+	captureOUISNLiteralRe  = regexp.MustCompile(`(?i)\b[0-9a-f]{6}-[0-9a-f]{12,40}\b`)
 	captureIPv4LiteralRe   = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
 	captureIPv6LiteralRe   = regexp.MustCompile(`(?i)(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:/\d{1,3})?`)
 
@@ -220,9 +221,10 @@ func ScrubCaptureBytes(raw []byte) []byte {
 		return sub[1] + "[scrubbed]" + sub[4]
 	})
 
-	// qa.md A4 #5：正文任意位置出现的 MAC、ZTE 序列号、非回环 IPv4 与 IPv6 字面量一律落盘前脱敏。
+	// qa.md A4 #5 & A5：正文任意位置出现的 MAC、ZTE/OUI 序列号、非回环 IPv4 与 IPv6 字面量一律落盘前脱敏。
 	s = captureMACLiteralRe.ReplaceAllString(s, "[scrubbed-mac]")
 	s = captureZTESNLiteralRe.ReplaceAllString(s, "[scrubbed-sn]")
+	s = captureOUISNLiteralRe.ReplaceAllString(s, "[scrubbed-sn]")
 	s = captureIPv4LiteralRe.ReplaceAllStringFunc(s, func(match string) string {
 		addr, err := netip.ParseAddr(match)
 		if err != nil || !addr.Is4() {

@@ -2145,10 +2145,10 @@ func TestZTEONTReviewA5TemplateFrameAndRedirectDiagnostics(t *testing.T) {
 			templateRef string
 			logoutCount int
 		)
-		// 构造 GB2312 编码的合成 template.gch（包含中文敏感表头、MAC、序列号、WAN IP 与非敏感只读子页链接）
+		// 构造 GB2312 编码的合成 template.gch（包含中文敏感表头、带 <br> 换行的 Frm_SerialNumber、MAC、序列号、WAN IP 与非敏感只读子页链接）
 		templateUTF8 := `<html><head><meta http-equiv="Content-Type" content="text/html; charset=gb2312" /></head><body>
 <table>
-<tr><th>设备标识号</th><td>SANDBOX_DEVID_889900</td></tr>
+<tr><th>设备标识号</th><td id="Frm_SerialNumber" name="Frm_SerialNumber">020000-00112233445566778899AABBCC<br>1234567</td></tr>
 <tr><td>设备序列号</td><td>ZTEG0011AABB</td></tr>
 <tr><td>逻辑标识</td><td>SANDBOX_LOID_776655</td></tr>
 <tr><td>MAC地址</td><td>02:00:00:AB:CD:EF</td></tr>
@@ -2263,7 +2263,7 @@ func TestZTEONTReviewA5TemplateFrameAndRedirectDiagnostics(t *testing.T) {
 			switch {
 			case strings.Contains(ent.Name(), "GET_template_gch"):
 				foundTemplate = true
-				for _, leaked := range []string{"SANDBOX_DEVID_889900", "ZTEG0011AABB", "SANDBOX_LOID_776655", "02:00:00:AB:CD:EF", "198.51.100.88"} {
+				for _, leaked := range []string{"020000-00112233445566778899AABBCC", "1234567", "ZTEG0011AABB", "SANDBOX_LOID_776655", "02:00:00:AB:CD:EF", "198.51.100.88"} {
 					if strings.Contains(s, leaked) {
 						t.Fatalf("template.gch capture leaked %q:\n%s", leaked, s)
 					}
