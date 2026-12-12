@@ -221,15 +221,29 @@ func TestValidateDNSUpstreamRejectsHostnamesAndFakeIP(t *testing.T) {
 
 func startLocalDNSServer(t *testing.T, handler dns.HandlerFunc) string {
 	t.Helper()
-	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen udp: %v", err)
-	}
-	addr := pc.LocalAddr().String()
-	tcpLn, err := net.Listen("tcp4", addr)
-	if err != nil {
+	// M6a §3 #7 / S-N1：UDP 分配临时端口后，同一端口偶尔被 TCP 临时占用，遇到绑定冲突时最多重试 5 次。
+	var (
+		pc    net.PacketConn
+		tcpLn net.Listener
+		addr  string
+		err   error
+	)
+	const maxBindAttempts = 5
+	for attempt := 1; attempt <= maxBindAttempts; attempt++ {
+		pc, err = net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen udp: %v", err)
+		}
+		addr = pc.LocalAddr().String()
+		tcpLn, err = net.Listen("tcp4", addr)
+		if err == nil {
+			break
+		}
 		_ = pc.Close()
-		t.Fatalf("listen tcp: %v", err)
+		pc = nil
+		if attempt == maxBindAttempts {
+			t.Fatalf("listen tcp on %s failed after %d attempts: %v", addr, maxBindAttempts, err)
+		}
 	}
 
 	udpSrv := &dns.Server{PacketConn: pc, Handler: handler}

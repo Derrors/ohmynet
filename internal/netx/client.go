@@ -220,21 +220,51 @@ func (m *Manager) ResolveHost(ctx context.Context, host string, family int, time
 	return out, nil
 }
 
+// ErrDNSResolve 标记直连拨号前的 DNS 解析阶段失败，便于调用方与 TCP 连接错误区分。
+var ErrDNSResolve = errors.New("dns resolution failed")
+
+type dialTraceContextKey struct{}
+
+// DialTrace 记录单次 netx 拨号（直连或经代理）过程中的分段耗时与目标地址族（M6a D1/§3）。
+type DialTrace struct {
+	DNSDuration     time.Duration
+	ConnectDuration time.Duration
+	RemoteIPFamily  int // 4 或 6；代理路径或未知时为 0
+}
+
+// WithDialTrace 将 DialTrace 注入上下文，供 dialResolved 与 DialViaProxy 回填耗时与地址族。
+func WithDialTrace(ctx context.Context, trace *DialTrace) context.Context {
+	if trace == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, dialTraceContextKey{}, trace)
+}
+
+func dialTraceFromContext(ctx context.Context) *DialTrace {
+	if ctx == nil {
+		return nil
+	}
+	dt, _ := ctx.Value(dialTraceContextKey{}).(*DialTrace)
+	return dt
+}
+
 // HTTPClientOptions 配置绑定源地址的 HTTP 客户端行为。
 type HTTPClientOptions struct {
-	Timeout               time.Duration
-	Family                int // FamilyAny | FamilyV4 | FamilyV6
-	DNSUpstreams          []string
-	SourceV4              netip.Addr
-	SourceV6              netip.Addr
-	DisableRedirect       bool
-	CheckRedirect         func(req *http.Request, via []*http.Request) error // 可选自定义重定向策略（DisableRedirect 为 true 时忽略）
-	DisableClientTimeout  bool                                               // 为 WebSocket 长连接与大文件流式下载保留握手超时但关闭整体请求超时
-	RootCAs               *x509.CertPool                                     // 可选自定义信任根（如 ACME custom CA / Pebble）
-	InsecureSkipVerify    bool                                               // 仅在显式配置 upstream_tls_skip_verify 或搭配 VerifyPeerCertificate 做 SPKI 公钥固定时使用
-	TLSMinVersion         uint16                                             // 可选最低 TLS 版本（默认 TLS 1.2；agent 通道强制 TLS 1.3）
-	TLSServerName         string                                             // 可选 TLS SNI 覆盖
-	VerifyPeerCertificate func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error
+	Timeout                time.Duration
+	Family                 int // FamilyAny | FamilyV4 | FamilyV6
+	DNSUpstreams           []string
+	SourceV4               netip.Addr
+	SourceV6               netip.Addr
+	DisableRedirect        bool
+	CheckRedirect          func(req *http.Request, via []*http.Request) error // 可选自定义重定向策略（DisableRedirect 为 true 时忽略）
+	DisableClientTimeout   bool                                               // 为 WebSocket 长连接与大文件流式下载保留握手超时但关闭整体请求超时
+	DisableKeepAlives      bool                                               // 探测类请求禁用连接复用，确保每次测量完整建连/TLS 耗时
+	MaxResponseHeaderBytes int64                                              // 可选响应头字节上限（如 M6a HTTPS 探测 64 KiB）
+	RootCAs                *x509.CertPool                                     // 可选自定义信任根（如 ACME custom CA / Pebble）
+	InsecureSkipVerify     bool                                               // 仅在显式配置 upstream_tls_skip_verify 或搭配 VerifyPeerCertificate 做 SPKI 公钥固定时使用
+	TLSMinVersion          uint16                                             // 可选最低 TLS 版本（默认 TLS 1.2；agent 通道强制 TLS 1.3）
+	TLSServerName          string                                             // 可选 TLS SNI 覆盖
+	VerifyPeerCertificate  func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error
 	// ResolveHost 可选主机解析覆盖（主要用于单元测试注入解析结果，不访问真实网络）。
 	ResolveHost func(ctx context.Context, host string, family int) ([]netip.Addr, error)
 	// CheckTargetIP 可选目标 IP 校验回调：在拨号前对解析得到的每个目标 IP 执行校验（防 SSRF 与 DNS 重绑定）。
@@ -255,12 +285,14 @@ func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
 	}
 
 	transport := &http.Transport{
-		Proxy:                 nil,
-		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          16,
-		IdleConnTimeout:       30 * time.Second,
-		TLSHandshakeTimeout:   minDuration(timeout, 5*time.Second),
-		ResponseHeaderTimeout: timeout,
+		Proxy:                  nil,
+		ForceAttemptHTTP2:      false,
+		DisableKeepAlives:      opts.DisableKeepAlives,
+		MaxResponseHeaderBytes: opts.MaxResponseHeaderBytes,
+		MaxIdleConns:           16,
+		IdleConnTimeout:        30 * time.Second,
+		TLSHandshakeTimeout:    minDuration(timeout, 5*time.Second),
+		ResponseHeaderTimeout:  timeout,
 		TLSClientConfig: &tls.Config{
 			MinVersion:            minTLS,
 			RootCAs:               opts.RootCAs,
@@ -289,6 +321,14 @@ func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
 		client.CheckRedirect = opts.CheckRedirect
 	}
 	return client
+}
+
+// DialTCP 使用自建解析器 + 物理出口源地址绑定建立一次 TCP 连接（供链路诊断直连 TCP 探测复用，M6a D2/§3）。
+func (m *Manager) DialTCP(ctx context.Context, addr string, opts HTTPClientOptions) (net.Conn, error) {
+	if opts.Timeout <= 0 {
+		opts.Timeout = 5 * time.Second
+	}
+	return m.dialResolved(ctx, addr, opts)
 }
 
 // NewReverseProxyTransport 构建供 ingress httputil.ReverseProxy 使用的 Transport：
@@ -408,14 +448,20 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 		srcV6 = opts.SourceV6.Unmap()
 	}
 
+	dt := dialTraceFromContext(ctx)
 	var ips []netip.Addr
 	trimmedHost := strings.TrimSpace(strings.TrimSuffix(host, "."))
+	_, isIPLiteral := netip.ParseAddr(trimmedHost)
+	dnsStart := time.Now()
 	if opts.ResolveHost != nil {
 		ips, err = opts.ResolveHost(ctx, trimmedHost, opts.Family)
 		if err != nil {
-			return nil, fmt.Errorf("resolve %q: %w", host, err)
+			if errors.Is(err, ErrDNSFakeIPHijack) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: resolve %q: %w", ErrDNSResolve, host, err)
 		}
-	} else if _, parseErr := netip.ParseAddr(trimmedHost); parseErr != nil && !strings.Contains(trimmedHost, ".") {
+	} else if isIPLiteral != nil && !strings.Contains(trimmedHost, ".") {
 		// M7：单标签本地主机名（如 localhost 或 Docker Compose 桥接网络内的容器名，无公网 TLD）：
 		// 仅此类无点号主机名允许走系统/容器内嵌 DNS，记录 OHMYNET_NET_TRACE 追踪事件，且下方仍强制拦截 fake-ip 段。
 		lookupFn := m.localHostLookup
@@ -436,7 +482,7 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 					Err:        err.Error(),
 				})
 			}
-			return nil, fmt.Errorf("resolve local host %q: %w", host, err)
+			return nil, fmt.Errorf("%w: resolve local host %q: %w", ErrDNSResolve, host, err)
 		}
 		if m.tracer.Enabled() {
 			ipStrs := make([]string, 0, len(ips))
@@ -459,8 +505,14 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 		resolver := NewResolver(upstreams, srcV4, srcV6, minDuration(opts.Timeout, 4*time.Second), m.tracer)
 		ips, err = resolver.LookupIP(ctx, host, opts.Family)
 		if err != nil {
-			return nil, fmt.Errorf("resolve %q: %w", host, err)
+			if errors.Is(err, ErrDNSFakeIPHijack) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: resolve %q: %w", ErrDNSResolve, host, err)
 		}
+	}
+	if dt != nil && isIPLiteral != nil {
+		dt.DNSDuration = time.Since(dnsStart)
 	}
 
 	// 拨号前先对解析得到的全部 IP 执行 fake-ip 与调用方自定义校验（如 SSRF 拦截），
@@ -496,8 +548,10 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 		}
 
 		targetNet := "tcp4"
+		ipFamily := FamilyV4
 		if ip.Is6() {
 			targetNet = "tcp6"
+			ipFamily = FamilyV6
 		}
 		chosenSrc := chooseSourceForTarget(ip, srcV4, srcV6)
 		if !ip.IsLoopback() && !chosenSrc.IsValid() {
@@ -514,10 +568,15 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 			KeepAlive: 15 * time.Second,
 			LocalAddr: localAddr,
 		}
+		connStart := time.Now()
 		conn, dialErr := dialer.DialContext(ctx, targetNet, net.JoinHostPort(ip.String(), port))
 		if dialErr != nil {
 			lastErr = dialErr
 			continue
+		}
+		if dt != nil {
+			dt.ConnectDuration = time.Since(connStart)
+			dt.RemoteIPFamily = ipFamily
 		}
 
 		if m.tracer.Enabled() {
