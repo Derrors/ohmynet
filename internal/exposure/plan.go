@@ -120,8 +120,14 @@ func (s *Service) buildTeardownPlan(
 		})
 	}
 
+	var warnings []string
 	var pmPreview *PortMappingPreviewInfo
 	if ownedPM != nil && s.portMappings != nil {
+		if avail := s.portMappings.EvaluatePortForwardAvailability(ctx); !avail.SwitchEnabled {
+			if w := portMappingSwitchDisabledWarning(ownedPM); w != "" {
+				warnings = append(warnings, w)
+			}
+		}
 		pmDelChanges, pmErr := s.portMappings.PlanDeleteOwnedPortMappings(ctx, owner)
 		if pmErr != nil {
 			return nil, pmErr
@@ -242,6 +248,7 @@ func (s *Service) buildTeardownPlan(
 		PortMapping:      pmPreview,
 		DNSRecords:       dnsPreviews,
 		Mihomo:           mihomoInfo,
+		Warnings:         warnings,
 		Groups:           groupPlanChanges(plan.Changes),
 		Plan:             plan,
 	}
@@ -959,9 +966,16 @@ func (s *Service) buildApplyPlan(
 	}
 
 	if ownedPM != nil && pfPlanResult == nil && s.portMappings != nil {
-		if delChanges, delErr := s.portMappings.PlanDeleteOwnedPortMappings(ctx, owner); delErr == nil {
-			plan.Changes = append(plan.Changes, delChanges...)
+		if avail := s.portMappings.EvaluatePortForwardAvailability(ctx); !avail.SwitchEnabled {
+			if w := portMappingSwitchDisabledWarning(ownedPM); w != "" {
+				warnings = append(warnings, w)
+			}
 		}
+		delChanges, delErr := s.portMappings.PlanDeleteOwnedPortMappings(ctx, owner)
+		if delErr != nil {
+			return nil, delErr
+		}
+		plan.Changes = append(plan.Changes, delChanges...)
 	}
 
 	for _, p := range ownedProxies {
@@ -1518,6 +1532,30 @@ func (s *Service) computeExposureFingerprint(
 		}
 	}
 
+	type fpPortMapping struct {
+		Owner           string `json:"owner"`
+		IGDLocationHost string `json:"igd_location_host"`
+		ExternalPort    int    `json:"external_port"`
+		Protocol        string `json:"protocol"`
+		InternalClient  string `json:"internal_client"`
+		InternalPort    int    `json:"internal_port"`
+		Description     string `json:"description"`
+		LeaseSeconds    int    `json:"lease_seconds"`
+	}
+	var fpPM *fpPortMapping
+	if pm != nil {
+		fpPM = &fpPortMapping{
+			Owner:           pm.Owner,
+			IGDLocationHost: pm.IGDLocationHost,
+			ExternalPort:    pm.ExternalPort,
+			Protocol:        pm.Protocol,
+			InternalClient:  pm.InternalClient,
+			InternalPort:    pm.InternalPort,
+			Description:     pm.Description,
+			LeaseSeconds:    pm.LeaseSeconds,
+		}
+	}
+
 	payload := map[string]any{
 		"exposure": map[string]any{
 			"id":                   expRec.Id,
@@ -1560,11 +1598,27 @@ func (s *Service) computeExposureFingerprint(
 		"routes":        rList,
 		"proxies":       pList,
 		"dns":           dList,
-		"port_mapping":  pm,
+		"port_mapping":  fpPM,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// portMappingSwitchDisabledWarning 在全局 UPnP 开关关闭且存在受管映射时生成拆除预览提示（M6b review-1 S2）。
+func portMappingSwitchDisabledWarning(pm *device.PortMappingDTO) string {
+	if pm == nil {
+		return ""
+	}
+	if pm.PermanentLease || pm.LeaseSeconds == 0 {
+		return "需要先打开 UPnP 端口映射开关才能删除路由器上的映射；当前映射为永久租期，不会自动失效"
+	}
+	remSec := pm.RemainingSec
+	if remSec <= 0 {
+		return "需要先打开 UPnP 端口映射开关才能删除路由器上的映射；有限租期的映射已到达租期上限"
+	}
+	remMin := (remSec + 59) / 60
+	return fmt.Sprintf("需要先打开 UPnP 端口映射开关才能删除路由器上的映射；有限租期的映射会在 %d 分钟内自动失效", remMin)
 }
 
 func (s *Service) storePendingPlan(p *pendingExposurePlan) {

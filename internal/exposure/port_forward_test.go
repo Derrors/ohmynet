@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -613,7 +614,12 @@ func TestPortForwardHTTPAPIEndToEndWithIGDMock(t *testing.T) {
 		delPreview.Plan.Changes[2].Module != ingress.ModuleName {
 		t.Fatalf("expected teardown order ddns -> port_mapping -> ingress, got %+v", delPreview.Plan)
 	}
+	// review-1 B1 探针：预览与 Apply 跨秒后不得因 remaining_seconds 变化返回 409
+	env.Advance(2 * time.Second)
 	delApplyRec := env.doJSON(http.MethodPost, "/api/exposures/"+expDTO.ID+"/plans/"+delPreview.PlanID+"/apply", env.adminTok, map[string]any{})
+	if delApplyRec.Code != http.StatusAccepted {
+		t.Fatalf("delete apply after +2s clock advance = %d %s", delApplyRec.Code, delApplyRec.Body.String())
+	}
 	var delAcc exposure.ApplyAcceptedResponse
 	_ = json.Unmarshal(delApplyRec.Body.Bytes(), &delAcc)
 	if delJob := env.waitJob(t, delAcc.JobID); delJob.Status != exposure.JobStatusSucceeded {
@@ -783,5 +789,186 @@ func TestPortForwardConstraintsD10AutoExclusionD9AndIPv6OnlyDirectPortD5(t *test
 	}
 	if env.mock.WriteRequestCount() != 0 {
 		t.Fatalf("expected 0 write requests when direct port is ipv6-only, got %d", env.mock.WriteRequestCount())
+	}
+}
+
+// TestPortForwardPlanFingerprintStableAcrossTimeRenewalAndObserve 覆盖 M6b review-1 B1 与 S2：
+// - 预览与重新 apply 之间推进时钟（+5s）-> 不返回 409，Apply 成功；
+// - 预览 disable 后推进时钟跨过半租期并执行续租（更新 last_renewed_at / expires_at / remaining_seconds）-> Apply 仍成功；
+// - 预览 delete 后运行 ObservePortMapping 将状态改为 degraded 并写入 last_error -> Apply 仍成功；
+// - S2：全局开关关闭时拆除预览返回包含「打开开关」与「有限租期失效分钟数」的告警；
+// - 真实配置变更（修改 pf_external_port）仍正确命中 409 ErrPlanFingerprintMismatch。
+func TestPortForwardPlanFingerprintStableAcrossTimeRenewalAndObserve(t *testing.T) {
+	env := setupPortForwardE2EEnv(t)
+
+	if rec := env.doJSON(http.MethodPut, "/api/device/port-mapping/settings", env.adminTok, map[string]any{
+		"enabled": true, "confirm": true, "lease_seconds": 3600,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("enable port mapping = %d %s", rec.Code, rec.Body.String())
+	}
+
+	svcRec := env.doJSON(http.MethodPost, "/api/services", env.adminTok, map[string]any{
+		"name":   "NAS Media",
+		"scheme": "http",
+		"host":   "192.168.1.25",
+		"port":   8096,
+	})
+	if svcRec.Code != http.StatusCreated {
+		t.Fatalf("create service = %d %s", svcRec.Code, svcRec.Body.String())
+	}
+	var svcDTO exposure.ServiceDTO
+	_ = json.Unmarshal(svcRec.Body.Bytes(), &svcDTO)
+
+	expRec := env.doJSON(http.MethodPost, "/api/exposures", env.adminTok, map[string]any{
+		"service":          svcDTO.ID,
+		"hostname":         "media.example.com",
+		"strategy":         "port_forward",
+		"tls_mode":         "acme",
+		"access":           "public",
+		"pf_external_port": 18445,
+		"dns_provider":     env.dnsProvID,
+	})
+	if expRec.Code != http.StatusCreated {
+		t.Fatalf("create exposure = %d %s", expRec.Code, expRec.Body.String())
+	}
+	var expDTO exposure.ExposureDTO
+	_ = json.Unmarshal(expRec.Body.Bytes(), &expDTO)
+	owner := exposure.OwnerKey(expDTO.ID)
+
+	runPreviewAndApply := func(action string, between func(preview exposure.PlanPreviewDTO)) exposure.PlanPreviewDTO {
+		t.Helper()
+		planRec := env.doJSON(http.MethodPost, "/api/exposures/"+expDTO.ID+"/plan", env.adminTok, map[string]any{"action": action})
+		if planRec.Code != http.StatusOK {
+			t.Fatalf("preview %s = %d %s", action, planRec.Code, planRec.Body.String())
+		}
+		var prev exposure.PlanPreviewDTO
+		_ = json.Unmarshal(planRec.Body.Bytes(), &prev)
+		if between != nil {
+			between(prev)
+		}
+		applyRec := env.doJSON(http.MethodPost, "/api/exposures/"+expDTO.ID+"/plans/"+prev.PlanID+"/apply", env.adminTok, map[string]any{})
+		if applyRec.Code != http.StatusAccepted {
+			t.Fatalf("apply %s = %d %s", action, applyRec.Code, applyRec.Body.String())
+		}
+		var acc exposure.ApplyAcceptedResponse
+		_ = json.Unmarshal(applyRec.Body.Bytes(), &acc)
+		job := env.waitJob(t, acc.JobID)
+		if job.Status != exposure.JobStatusSucceeded {
+			t.Fatalf("apply %s job failed: %+v", action, job)
+		}
+		return prev
+	}
+
+	// 1. 首次 Apply 建立 18445 映射
+	runPreviewAndApply("apply", nil)
+	if len(env.mock.Mappings()) != 1 {
+		t.Fatalf("expected 1 mapping after initial apply, got %+v", env.mock.Mappings())
+	}
+
+	// 2. B1 场景 A：预览与重新 apply 之间推进时钟 +5s -> 必须成功，不得返回 409
+	runPreviewAndApply("apply", func(_ exposure.PlanPreviewDTO) {
+		env.Advance(5 * time.Second)
+	})
+
+	// 3. B1 场景 B：推进到半租期前 5 秒，预览 disable，再推进 +10 秒跨过半租期并触发续租，然后 Apply 该 disable 预览 -> 必须成功
+	env.Advance(29*time.Minute + 50*time.Second)
+	beforeRenew, err := env.deviceSvc.GetOwnedPortMapping(context.Background(), owner)
+	if err != nil || beforeRenew == nil {
+		t.Fatalf("GetOwnedPortMapping before renew: pm=%+v err=%v", beforeRenew, err)
+	}
+	runPreviewAndApply("disable", func(_ exposure.PlanPreviewDTO) {
+		env.Advance(10 * time.Second)
+		writesBefore := env.mock.WriteRequestCount()
+		processed := env.deviceSvc.RunPortMappingRenewalTick(context.Background())
+		if processed != 1 || env.mock.WriteRequestCount() != writesBefore+1 {
+			t.Fatalf("expected 1 renewal write across half-lease, processed=%d delta=%d", processed, env.mock.WriteRequestCount()-writesBefore)
+		}
+		afterRenew, rErr := env.deviceSvc.GetOwnedPortMapping(context.Background(), owner)
+		if rErr != nil || afterRenew == nil {
+			t.Fatalf("GetOwnedPortMapping after renew: pm=%+v err=%v", afterRenew, rErr)
+		}
+		if afterRenew.LastRenewedAt == beforeRenew.LastRenewedAt || afterRenew.ExpiresAt == beforeRenew.ExpiresAt {
+			t.Fatalf("expected renewal to update timestamps: before=%+v after=%+v", beforeRenew, afterRenew)
+		}
+	})
+	if len(env.mock.Mappings()) != 0 {
+		t.Fatalf("expected 0 mappings after disable apply, got %+v", env.mock.Mappings())
+	}
+
+	// 4. 重新启用 Exposure，验证 B1 场景 C：预览 delete 后运行 ObservePortMapping 将状态改为 degraded -> Apply 仍成功
+	runPreviewAndApply("apply", nil)
+	if len(env.mock.Mappings()) != 1 {
+		t.Fatalf("expected 1 mapping after re-enable, got %+v", env.mock.Mappings())
+	}
+
+	// 4a. S2：全局开关关闭时，拆除预览应返回清晰提示（需先打开开关 + 有限租期剩余分钟数）
+	if rec := env.doJSON(http.MethodPut, "/api/device/port-mapping/settings", env.adminTok, map[string]any{
+		"enabled": false,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("disable port mapping switch = %d %s", rec.Code, rec.Body.String())
+	}
+	offDelPlanRec := env.doJSON(http.MethodPost, "/api/exposures/"+expDTO.ID+"/plan", env.adminTok, map[string]any{"action": "delete"})
+	if offDelPlanRec.Code != http.StatusOK {
+		t.Fatalf("preview delete while switch off = %d %s", offDelPlanRec.Code, offDelPlanRec.Body.String())
+	}
+	var offDelPreview exposure.PlanPreviewDTO
+	_ = json.Unmarshal(offDelPlanRec.Body.Bytes(), &offDelPreview)
+	foundS2Warn := false
+	for _, w := range offDelPreview.Warnings {
+		if strings.Contains(w, "需要先打开 UPnP 端口映射开关") && strings.Contains(w, "分钟内自动失效") {
+			foundS2Warn = true
+			break
+		}
+	}
+	if !foundS2Warn {
+		t.Fatalf("S2: expected teardown preview warning when UPnP switch is disabled, got warnings=%v", offDelPreview.Warnings)
+	}
+	// 重新开启开关以继续 B1 Observe 回归与最终拆除
+	if rec := env.doJSON(http.MethodPut, "/api/device/port-mapping/settings", env.adminTok, map[string]any{
+		"enabled": true, "confirm": true,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("re-enable port mapping switch = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 4b. B1 场景 D：真实配置修改（修改外部端口或受管 port_mappings 租期）仍必须命中 409 ErrPlanFingerprintMismatch
+	stalePlanRec := env.doJSON(http.MethodPost, "/api/exposures/"+expDTO.ID+"/plan", env.adminTok, map[string]any{"action": "delete"})
+	if stalePlanRec.Code != http.StatusOK {
+		t.Fatalf("preview stale delete = %d %s", stalePlanRec.Code, stalePlanRec.Body.String())
+	}
+	var stalePreview exposure.PlanPreviewDTO
+	_ = json.Unmarshal(stalePlanRec.Body.Bytes(), &stalePreview)
+
+	pmRecs, pmFindErr := env.app.FindRecordsByFilter(migrations.CollectionPortMappings, "owner = {:owner}", "", 1, 0, map[string]any{"owner": owner})
+	if pmFindErr != nil || len(pmRecs) != 1 {
+		t.Fatalf("find port_mappings record: recs=%d err=%v", len(pmRecs), pmFindErr)
+	}
+	pmRecs[0].Set("lease_seconds", 7200)
+	if err := env.app.Save(pmRecs[0]); err != nil {
+		t.Fatalf("mutate lease_seconds on port_mappings: %v", err)
+	}
+	staleApplyRec := env.doJSON(http.MethodPost, "/api/exposures/"+expDTO.ID+"/plans/"+stalePreview.PlanID+"/apply", env.adminTok, map[string]any{})
+	if staleApplyRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 after real port_mappings lease_seconds change, got %d %s", staleApplyRec.Code, staleApplyRec.Body.String())
+	}
+	pmRecs[0].Set("lease_seconds", 3600)
+	if err := env.app.Save(pmRecs[0]); err != nil {
+		t.Fatalf("restore lease_seconds on port_mappings: %v", err)
+	}
+
+	// 4c. 执行 B1 场景 C：预览 delete -> 推进时钟 + ObservePortMapping 改为 degraded -> Apply 仍成功
+	runPreviewAndApply("delete", func(_ exposure.PlanPreviewDTO) {
+		env.Advance(6 * time.Minute)
+		env.mock.SetActionFault(upnpigd.ActionGetSpecificPortMappingEntry, 501)
+		obs, oErr := env.deviceSvc.ObservePortMapping(context.Background(), owner)
+		env.mock.SetActionFault(upnpigd.ActionGetSpecificPortMappingEntry, 0)
+		if oErr != nil || obs == nil {
+			t.Fatalf("ObservePortMapping: obs=%+v err=%v", obs, oErr)
+		}
+		if obs.Status != device.PortMappingStatusDegraded || obs.LastError == "" {
+			t.Fatalf("expected ObservePortMapping to set status=degraded with last_error, got %+v", obs)
+		}
+	})
+	if len(env.mock.Mappings()) != 0 {
+		t.Fatalf("expected 0 mappings after delete following ObservePortMapping degraded, got %+v", env.mock.Mappings())
 	}
 }
