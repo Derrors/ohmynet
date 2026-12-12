@@ -96,7 +96,7 @@ func (s *Service) getDiscoveryDeps() DiscoveryRunnerDeps {
 	return s.discDeps
 }
 
-// Start 启动设备发现与光猫适配器后台调度器（发现总开关关闭时零发包；光猫轮询遵循最小间隔与 auth_failed 暂停）。
+// Start 启动设备发现、光猫适配器与 UPnP 端口映射续租后台调度器（相应开关关闭时零发包）。
 func (s *Service) Start(ctx context.Context) {
 	s.schedMu.Lock()
 	if s.schedCancel != nil {
@@ -106,24 +106,29 @@ func (s *Service) Start(ctx context.Context) {
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	ontDone := make(chan struct{})
+	pmDone := make(chan struct{})
 	s.schedCancel = cancel
 	s.schedDone = done
 	s.ontSchedDone = ontDone
+	s.pmSchedDone = pmDone
 	s.schedMu.Unlock()
 
 	go s.discoveryLoop(runCtx, done)
 	go s.ontPollLoop(runCtx, ontDone)
+	go s.portMappingLoop(runCtx, pmDone)
 }
 
-// Stop 停止设备发现与光猫适配器后台轮询并等待所有协程安全退出。
+// Stop 停止设备发现、光猫适配器与端口映射后台轮询并等待所有协程安全退出。
 func (s *Service) Stop() {
 	s.schedMu.Lock()
 	cancel := s.schedCancel
 	done := s.schedDone
 	ontDone := s.ontSchedDone
+	pmDone := s.pmSchedDone
 	s.schedCancel = nil
 	s.schedDone = nil
 	s.ontSchedDone = nil
+	s.pmSchedDone = nil
 	s.schedMu.Unlock()
 
 	if cancel != nil {
@@ -134,6 +139,16 @@ func (s *Service) Stop() {
 	}
 	if ontDone != nil {
 		<-ontDone
+	}
+	if pmDone != nil {
+		<-pmDone
+	}
+}
+
+func (s *Service) signalPortMappingReset() {
+	select {
+	case s.pmSchedReset <- struct{}{}:
+	default:
 	}
 }
 
