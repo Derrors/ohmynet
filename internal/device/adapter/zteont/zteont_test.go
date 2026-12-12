@@ -680,6 +680,7 @@ func TestZTEONTCaptureDirScrubbingAndEndpointStatsLog(t *testing.T) {
 	if err != nil || len(entries) < 5 {
 		t.Fatalf("expected scrubbed capture files, got len=%d err=%v", len(entries), err)
 	}
+	sawLoginPostCookieTrue := false
 	for _, ent := range entries {
 		info, err := ent.Info()
 		if err != nil {
@@ -693,11 +694,86 @@ func TestZTEONTCaptureDirScrubbingAndEndpointStatsLog(t *testing.T) {
 			t.Fatal(err)
 		}
 		text := string(raw)
-		for _, sec := range []string{sentPass, sentCookie, sentPPPoE, sentSerial} {
+		headerPart := strings.SplitN(text, "\n---\n", 2)[0]
+		for _, key := range []string{
+			"has_session_cookie:",
+			"has_location_header:",
+			"has_frameset_or_iframe:",
+			"has_frm_password:",
+			"has_frm_logintoken:",
+			"has_err_info_text:",
+		} {
+			if !strings.Contains(headerPart, key) {
+				t.Fatalf("capture file %s missing boolean diagnostic header %q:\n%s", ent.Name(), key, headerPart)
+			}
+		}
+		if strings.Contains(ent.Name(), "_POST_") && strings.Contains(ent.Name(), "login_entry") {
+			if !strings.Contains(headerPart, "has_session_cookie: true") {
+				t.Fatalf("expected has_session_cookie: true on login POST capture, got:\n%s", headerPart)
+			}
+			sawLoginPostCookieTrue = true
+		}
+		for _, sec := range []string{sentPass, sentCookie, sentPPPoE, sentSerial, "SID="} {
 			if strings.Contains(text, sec) {
 				t.Fatalf("capture file %s leaked sensitive sentinel %q", ent.Name(), sec)
 			}
 		}
+	}
+	if !sawLoginPostCookieTrue {
+		t.Fatalf("expected to find login POST capture with has_session_cookie: true")
+	}
+
+	// 验证 inspectCaptureBody 的纯布尔诊断逻辑
+	sigLogin := inspectCaptureBody(loadFixture(t, "gch_root_sha256_login.html"))
+	if sigLogin.HasFramesetOrIframe || !sigLogin.HasFrmPassword || !sigLogin.HasFrmLogintoken || sigLogin.HasErrInfoText {
+		t.Fatalf("unexpected inspectCaptureBody on clean login page: %+v", sigLogin)
+	}
+	sigErr := inspectCaptureBody([]byte(`<html><body><font id="account-errinfomsg">Password Error</font><frameset><frame/></frameset></body></html>`))
+	if !sigErr.HasErrInfoText || !sigErr.HasFramesetOrIframe || sigErr.HasFrmPassword || sigErr.HasFrmLogintoken {
+		t.Fatalf("unexpected inspectCaptureBody on error+frameset page: %+v", sigErr)
+	}
+
+	// 验证 MaxSessionRequests 仅允许收紧单会话请求预算，并在收紧到 4 时仍预留 1 额度执行登出
+	var totalWireReqs atomic.Int32
+	var logoutCalled atomic.Int32
+	srvCap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalWireReqs.Add(1)
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
+			_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+		case r.Method == http.MethodPost && r.URL.Path == "/" && r.URL.RawQuery == "":
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_CAP_SID", Path: "/"})
+			_, _ = w.Write([]byte(`<html><body><frameset><frame src="/main.gch"/></frameset></body></html>`))
+		case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
+			_, _ = w.Write(loadFixture(t, "gch_pon_status.html"))
+		case r.Method == http.MethodPost && r.URL.Path == "/logout.gch":
+			logoutCalled.Add(1)
+			_, _ = w.Write([]byte("ok"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srvCap.Close()
+
+	adpCap, err := NewAdapter(Config{
+		NetMgr:               netx.NewManager(netx.Config{}),
+		Address:              srvCap.URL,
+		Username:             "user",
+		Password:             "sandbox-pass",
+		FirmwareFamily:       FirmwareFamilyGCH,
+		LoginPath:            "/",
+		MaxSessionRequests:   4,
+		allowLoopbackForTest: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = adpCap.ReadSnapshot(context.Background())
+	if got := totalWireReqs.Load(); got > 4 {
+		t.Fatalf("MaxSessionRequests=4 exceeded on wire: got %d", got)
+	}
+	if logoutCalled.Load() != 1 {
+		t.Fatalf("expected logout to still execute within MaxSessionRequests=4 budget, got %d", logoutCalled.Load())
 	}
 
 	// 验证端点统计日志存在且不包含敏感哨兵

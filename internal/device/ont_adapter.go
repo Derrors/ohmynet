@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -60,6 +61,12 @@ type ONTAdapterConfigInput struct {
 func (s *Service) buildDefaultONTAdapter(cfg *storedAdapterConfig, password, iface string, onDetected func(family, loginPath string)) (adapter.ONTSnapshotReader, error) {
 	switch strings.ToLower(strings.TrimSpace(cfg.Adapter)) {
 	case zteont.AdapterID:
+		maxReqs := 0
+		if raw := strings.TrimSpace(os.Getenv("OHMYNET_ZTEONT_MAX_REQUESTS")); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				maxReqs = n
+			}
+		}
 		return zteont.NewAdapter(zteont.Config{
 			NetMgr:             s.netMgr,
 			Address:            cfg.Address,
@@ -73,6 +80,7 @@ func (s *Service) buildDefaultONTAdapter(cfg *storedAdapterConfig, password, ifa
 			ResolvedEndpoints:  cfg.ResolvedEndpoints,
 			OnDetected:         onDetected,
 			CaptureDir:         strings.TrimSpace(os.Getenv("OHMYNET_ZTEONT_CAPTURE_DIR")),
+			MaxSessionRequests: maxReqs,
 			Logger:             s.logger,
 			Clock:              s.now,
 		})

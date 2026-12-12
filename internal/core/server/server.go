@@ -369,6 +369,11 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 					"net_trace_enabled", netx.TraceEnabledFromEnv(),
 					"version", version.Version,
 				)
+				ontCaptureDir := strings.TrimSpace(os.Getenv("OHMYNET_ZTEONT_CAPTURE_DIR"))
+				rt.Logger.Info("zte-ont scrubbed capture config",
+					"enabled", ontCaptureDir != "",
+					"dir", ontCaptureDir,
+				)
 				if err := se.Next(); err != nil {
 					return err
 				}

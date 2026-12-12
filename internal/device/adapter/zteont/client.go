@@ -606,8 +606,11 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		redirected = finalURL.String() != fullURL.String()
 	}
 
+	respCookies := resp.Cookies()
 	if c.captureDir != "" {
-		c.writeScrubbedCapture(method, finalTarget, resp.StatusCode, resp.Header.Get("Content-Type"), redirected, data)
+		hasSessionCookie := c.hasSessionCookie(respCookies)
+		hasLocationHeader := strings.TrimSpace(resp.Header.Get("Location")) != "" || redirected
+		c.writeScrubbedCapture(method, finalTarget, resp.StatusCode, resp.Header.Get("Content-Type"), redirected, hasSessionCookie, len(respCookies), hasLocationHeader, data)
 	}
 
 	return &clientResponse{
@@ -615,14 +618,14 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		Body:        data,
 		FinalURL:    finalURL,
 		Redirected:  redirected,
-		SetCookies:  resp.Cookies(),
+		SetCookies:  respCookies,
 		ContentType: resp.Header.Get("Content-Type"),
 	}, nil
 }
 
 // writeScrubbedCapture 按 qa.md A1 #3 与 A2/A3 将光猫响应体先在内存中脱敏再以 0600 写入本地临时目录（0700）。
-// 绝不记录请求体、凭据、Cookie 或 Set-Cookie 头。
-func (c *whitelistedClient) writeScrubbedCapture(method, target string, statusCode int, contentType string, redirected bool, rawBody []byte) {
+// 仅记录布尔与计数诊断元信息，绝不记录请求体、凭据、Cookie 名/值、Location URL 或 Set-Cookie 头。
+func (c *whitelistedClient) writeScrubbedCapture(method, target string, statusCode int, contentType string, redirected, hasSessionCookie bool, setCookieCount int, hasLocationHeader bool, rawBody []byte) {
 	dir := strings.TrimSpace(c.captureDir)
 	if dir == "" {
 		return
@@ -656,9 +659,22 @@ func (c *whitelistedClient) writeScrubbedCapture(method, target string, statusCo
 	ts := time.Now().UTC().Format("20060102T150405Z")
 	filePath := filepath.Join(dir, fmt.Sprintf("%s_%02d_%s_%s.txt", ts, seq, strings.ToUpper(method), namePart))
 
+	signals := inspectCaptureBody(rawBody)
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "status: %d\nmethod: %s\ntarget: %s\ncontent-type: %s\nredirected: %v\n---\n",
-		statusCode, strings.ToUpper(method), target, strings.TrimSpace(contentType), redirected)
+	fmt.Fprintf(&buf, "status: %d\nmethod: %s\ntarget: %s\ncontent-type: %s\nredirected: %v\nhas_session_cookie: %v\nresponse_set_cookie_count: %d\nhas_location_header: %v\nhas_frameset_or_iframe: %v\nhas_frm_password: %v\nhas_frm_logintoken: %v\nhas_err_info_text: %v\n---\n",
+		statusCode,
+		strings.ToUpper(method),
+		target,
+		strings.TrimSpace(contentType),
+		redirected,
+		hasSessionCookie,
+		setCookieCount,
+		hasLocationHeader,
+		signals.HasFramesetOrIframe,
+		signals.HasFrmPassword,
+		signals.HasFrmLogintoken,
+		signals.HasErrInfoText,
+	)
 	buf.Write(ScrubCaptureBytes(rawBody))
 
 	if err := os.WriteFile(filePath, buf.Bytes(), 0o600); err == nil {

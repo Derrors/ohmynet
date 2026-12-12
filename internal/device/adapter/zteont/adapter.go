@@ -55,6 +55,7 @@ type Config struct {
 	ResolvedEndpoints    map[string]string              // 已确认的状态页端点（optical/dev_info/wan），非空时仅请求已确认端点（qa.md A1 #2）
 	OnDetected           func(family, loginPath string) // 纯 GET 识别出固件代际与登录路径后立即回调，便于持久化（review-ont-1 #1）
 	CaptureDir           string                         // 可选本地脱敏抓取目录（仅本地开发通过环境变量开启，默认关闭，qa.md A1 #3）
+	MaxSessionRequests   int                            // 可选单次会话请求上限（仅允许收紧，不可超过安全默认上限）
 	Logger               *slog.Logger                   // 用于 S8 登出失败 debug 日志与脱敏端点统计日志
 	Clock                func() time.Time
 	randomNumFn          func() (string, error) // 仅用于包内确定性单测；生产默认使用 crypto/rand
@@ -148,6 +149,9 @@ func (a *Adapter) ReadSnapshot(ctx context.Context) (snap *adapter.ONTSnapshot, 
 	maxReqs := probeMaxSessionRequests
 	if strings.TrimSpace(a.cfg.FirmwareFamily) != "" && len(a.cfg.ResolvedEndpoints) > 0 {
 		maxReqs = defaultMaxSessionRequests
+	}
+	if a.cfg.MaxSessionRequests > 0 && a.cfg.MaxSessionRequests < maxReqs {
+		maxReqs = a.cfg.MaxSessionRequests
 	}
 
 	cli, err := newWhitelistedClient(

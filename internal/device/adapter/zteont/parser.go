@@ -47,7 +47,33 @@ var (
 	gchJSAttrNameRe   = regexp.MustCompile(`(?i)\bname\s*:\s*['"]([A-Za-z_][A-Za-z0-9_]{0,63})['"]`)
 	gchHTMLInputNmRe  = regexp.MustCompile(`(?i)<input\b[^>]*\bname\s*=\s*['"]([A-Za-z_][A-Za-z0-9_]{0,63})['"]`)
 	gchLockCondRe     = regexp.MustCompile(`(?is)if\s*\(\s*(\d+)\s*(==|>=)\s*(\d+)(?:\s*\|\|\s*(\d+)\s*(==|>=)\s*(\d+))?\s*\)\s*\{\s*SetDisable\s*\(`)
+
+	// 抓包头只读诊断正则（仅输出布尔值，绝不记录任何值）。
+	captureErrElemTextRe = regexp.MustCompile(`(?is)\bid\s*=\s*["'](?:account-errinfomsg|login_err|err_msg|errmsg|frm_err)["'][^>]*>\s*([^<\s][^<]*)<`)
+	captureErrJSVarRe    = regexp.MustCompile(`(?i)\b(?:var|let|const)\s+(?:errMsg|loginErrMsg|ErrInfo)\s*=\s*["']([^"'\s][^"']*)["']`)
 )
+
+// captureBodySignals 保存脱敏抓包文件头的纯布尔诊断摘要（不含任何 Cookie 名/值或页面原文）。
+type captureBodySignals struct {
+	HasFramesetOrIframe bool
+	HasFrmPassword      bool
+	HasFrmLogintoken    bool
+	HasErrInfoText      bool
+}
+
+func inspectCaptureBody(rawBody []byte) captureBodySignals {
+	if len(rawBody) == 0 {
+		return captureBodySignals{}
+	}
+	s := string(rawBody)
+	lower := strings.ToLower(s)
+	return captureBodySignals{
+		HasFramesetOrIframe: strings.Contains(lower, "<frameset") || strings.Contains(lower, "<iframe"),
+		HasFrmPassword:      strings.Contains(lower, "frm_password"),
+		HasFrmLogintoken:    strings.Contains(lower, "frm_logintoken"),
+		HasErrInfoText:      captureErrElemTextRe.MatchString(s) || captureErrJSVarRe.MatchString(s),
+	}
+}
 
 // ScrubCaptureBytes 在将光猫抓取的原始响应写入 .local/ 之前，
 // 按 qa.md A1 #3 与 review-ont-1 #5 将名称匹配敏感规则的 XML、HTML、JSON 与 JS 赋值替换为 `[scrubbed]`。
