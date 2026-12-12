@@ -26,6 +26,7 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.GET("/api/netdiag/inbound/local-targets", s.handleInboundLocalTargets).Bind(auth.RequireUser())
 	se.Router.POST("/api/netdiag/inbound/candidate-ports", s.handleCandidatePortCheck).Bind(auth.RequireRole(auth.RoleAdmin))
 	se.Router.POST("/api/netdiag/inbound/probe", s.handleInboundPortProbe).Bind(auth.RequireRole(auth.RoleAdmin))
+	s.registerLinkRoutes(se)
 }
 
 func (s *Service) handleLatest(e *core.RequestEvent) error {
@@ -82,10 +83,19 @@ func (s *Service) handleRun(e *core.RequestEvent) error {
 	})
 }
 
+func isAdminRequest(e *core.RequestEvent) bool {
+	return e != nil && e.Auth != nil && e.Auth.GetString("role") == auth.RoleAdmin
+}
+
 func (s *Service) handleGetSettings(e *core.RequestEvent) error {
 	cfg, warns, err := s.GetSettings()
 	if err != nil {
 		return e.InternalServerError("failed to load netdiag settings", err)
+	}
+	if !isAdminRequest(e) && cfg.Link != nil {
+		cp := *cfg.Link
+		cp.ProxyURL = ""
+		cfg.Link = &cp
 	}
 	return e.JSON(http.StatusOK, map[string]any{
 		"settings": cfg,

@@ -127,6 +127,7 @@ const ROUTE_CHUNK_PREFIXES = [
   "acme-settings-page-",
   "traffic-settings-page-",
   "diagnostics-page-",
+  "link-diagnostics-page-",
   "exposures-page-",
   "services-page-",
   "ddns-page-",
@@ -206,6 +207,22 @@ for (const prefix of ROUTE_CHUNK_PREFIXES) {
   if (incGzip > ROUTE_INCREMENTAL_BUDGET_BYTES) {
     console.error(
       `FAIL: Route ${prefix.replace(/-$/, "")} lazy incremental JS (${formatKB(incGzip)}) exceeds 300 KB gzip budget.`,
+    );
+    failed = true;
+  }
+}
+
+// Ensure M6a link-diagnostics-page own chunk stays <= 30 KB gzip (M6a §5)
+const linkDiagChunk = jsFiles.find((f) => f.startsWith("link-diagnostics-page-"));
+if (linkDiagChunk) {
+  const bytes = chunkMap.get(linkDiagChunk)?.gzipBytes ?? 0;
+  const LINK_PAGE_BUDGET = 30 * 1024;
+  console.log(
+    `\n=== M6a Page Chunk Budget ===\n  ${linkDiagChunk}: ${formatKB(bytes)} / 30.00 KB gzip`,
+  );
+  if (bytes > LINK_PAGE_BUDGET) {
+    console.error(
+      `FAIL: M6a link-diagnostics-page chunk (${formatKB(bytes)}) exceeds 30 KB gzip budget.`,
     );
     failed = true;
   }

@@ -245,11 +245,151 @@ export interface NetdiagReportPage {
   items: NetdiagReportRecord[];
 }
 
+export interface LinkSettings {
+  enabled: boolean;
+  proxy_url: string;
+  window_rounds: number;
+  notify: boolean;
+}
+
 export interface NetdiagSettings {
   echo_sources_v4: string[];
   echo_sources_v6: string[];
   dns_upstreams: string[];
   interval_minutes: number;
+  link?: LinkSettings;
+}
+
+export interface ICMPCapability {
+  available: boolean;
+  reason?: string;
+}
+
+export interface FrpServerStatus {
+  id: string;
+  name: string;
+  enabled: boolean;
+  state: string;
+  last_error?: string;
+  last_state_change_at?: string;
+}
+
+export type LinkTargetKind = "dns" | "tcp" | "https" | "icmp";
+export type LinkProbePath = "direct" | "proxy";
+export type LinkTargetRegion = "cn" | "intl" | "vps" | "other";
+
+export interface LinkTargetSpec {
+  id?: string;
+  name: string;
+  kind: LinkTargetKind;
+  address: string;
+  query_name?: string;
+  paths: LinkProbePath[];
+  region: LinkTargetRegion;
+  frp_server?: string;
+  allow_ssh_port?: boolean;
+  enabled: boolean;
+  interval_sec: number;
+  sort?: number;
+}
+
+export interface LinkTarget extends LinkTargetSpec {
+  id: string;
+  created?: string;
+  updated?: string;
+}
+
+export interface LinkSamplePoint {
+  at: string;
+  ok: boolean;
+  error_category?: string;
+  dns_ms: number;
+  connect_ms: number;
+  tls_ms: number;
+  ttfb_ms: number;
+  total_ms: number;
+  http_status: number;
+  remote_ip_family: number;
+}
+
+export interface LinkHourlyPoint {
+  hour: string;
+  count: number;
+  ok_count: number;
+  loss_rate: number;
+  p50_ms: number;
+  p95_ms: number;
+  jitter_ms: number;
+}
+
+export interface LinkPathStatus {
+  path: LinkProbePath;
+  state: "ok" | "degraded" | "down" | "unknown" | "unconfigured" | "proxy_error";
+  raw_state?: string;
+  state_since?: string;
+  latest?: LinkSamplePoint;
+  window_count: number;
+  window_ok: number;
+  loss_rate: number;
+  baseline_p50_ms?: number;
+  window_p50_ms?: number;
+  window_p95_ms?: number;
+  window_jitter_ms?: number;
+}
+
+export interface LinkTargetStatus {
+  target: LinkTarget;
+  direct?: LinkPathStatus;
+  proxy?: LinkPathStatus;
+  frp_status?: FrpServerStatus;
+}
+
+export interface LinkDiagnosis {
+  code:
+    | "no_data"
+    | "healthy"
+    | "local_egress_down"
+    | "dns_failure"
+    | "intl_direct_restricted"
+    | "vps_failure"
+    | "proxy_error"
+    | "partial_failure";
+  rule: number;
+  alert: boolean;
+  proxy_uncompared?: boolean;
+  summary: string;
+  evidence: string[];
+  since?: string;
+  affected_frp?: FrpServerStatus[];
+}
+
+export interface LinkStatusResponse {
+  enabled: boolean;
+  proxy_configured: boolean;
+  window_rounds: number;
+  icmp_capability: ICMPCapability;
+  diagnosis: LinkDiagnosis;
+  targets: LinkTargetStatus[];
+  frp_servers: FrpServerStatus[];
+  updated_at: string;
+}
+
+export interface LinkSamplesResponse {
+  target: string;
+  path: LinkProbePath;
+  from: string;
+  to: string;
+  resolution: "raw" | "hourly";
+  truncated: boolean;
+  raw?: LinkSamplePoint[];
+  hourly?: LinkHourlyPoint[];
+}
+
+export interface LinkRunResult {
+  executed: string[];
+  cached: string[];
+  results: unknown[];
+  status?: LinkStatusResponse;
 }
 
 // ---------- M1 ddns types ----------
@@ -597,6 +737,91 @@ export const api = {
     return request<{ settings: NetdiagSettings; warnings?: string[] }>(
       "/api/netdiag/settings",
       { method: "PUT", body: JSON.stringify(body) },
+      true,
+    );
+  },
+
+  netdiagLinkStatus(): Promise<LinkStatusResponse> {
+    return request<LinkStatusResponse>("/api/netdiag/link/status", {}, true);
+  },
+
+  netdiagLinkSamples(params: {
+    target: string;
+    path: LinkProbePath;
+    from?: string;
+    to?: string;
+  }): Promise<LinkSamplesResponse> {
+    const qs = new URLSearchParams({
+      target: params.target,
+      path: params.path,
+    });
+    if (params.from) qs.set("from", params.from);
+    if (params.to) qs.set("to", params.to);
+    return request<LinkSamplesResponse>(
+      `/api/netdiag/link/samples?${qs.toString()}`,
+      {},
+      true,
+    );
+  },
+
+  netdiagLinkTargets(): Promise<{
+    items: LinkTarget[];
+    icmp_capability: ICMPCapability;
+  }> {
+    return request<{ items: LinkTarget[]; icmp_capability: ICMPCapability }>(
+      "/api/netdiag/link/targets",
+      {},
+      true,
+    );
+  },
+
+  netdiagLinkCreateTarget(body: LinkTargetSpec): Promise<LinkTarget> {
+    return request<LinkTarget>(
+      "/api/netdiag/link/targets",
+      { method: "POST", body: JSON.stringify(body) },
+      true,
+    );
+  },
+
+  netdiagLinkApplyRecommended(): Promise<{
+    items: LinkTarget[];
+    added: number;
+  }> {
+    return request<{ items: LinkTarget[]; added: number }>(
+      "/api/netdiag/link/targets/recommended",
+      { method: "POST" },
+      true,
+    );
+  },
+
+  netdiagLinkUpdateTarget(
+    id: string,
+    body: LinkTargetSpec,
+  ): Promise<LinkTarget> {
+    return request<LinkTarget>(
+      `/api/netdiag/link/targets/${encodeURIComponent(id)}`,
+      { method: "PUT", body: JSON.stringify(body) },
+      true,
+    );
+  },
+
+  netdiagLinkDeleteTarget(id: string): Promise<{ deleted: boolean }> {
+    return request<{ deleted: boolean }>(
+      `/api/netdiag/link/targets/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+      true,
+    );
+  },
+
+  netdiagLinkRun(targetIds?: string[]): Promise<LinkRunResult> {
+    return request<LinkRunResult>(
+      "/api/netdiag/link/run",
+      {
+        method: "POST",
+        body: JSON.stringify(
+          targetIds && targetIds.length > 0 ? { target_ids: targetIds } : {},
+        ),
+      },
       true,
     );
   },

@@ -22,6 +22,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/agentproto"
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
@@ -506,10 +507,11 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		Tracer: tracer,
 	})
 	netdiagSvc := netdiag.NewService(netdiag.ServiceConfig{
-		App:    app,
-		NetMgr: netMgr,
-		Audit:  auditSvc,
-		Logger: logger,
+		App:      app,
+		NetMgr:   netMgr,
+		Audit:    auditSvc,
+		Notifier: notify.NewAuditLogNotifier(auditSvc, logger),
+		Logger:   logger,
 	})
 
 	ddnsReg := provider.NewRegistry(provider.RegistryConfig{
@@ -647,11 +649,13 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	tunnelSvc.SetAgentProvider(&tunnelAgentAdapter{svc: agentSvc})
 	agentSvc.SetFRPServerRefChecker(tunnelSvc.CheckAgentReferences)
 	agentSvc.SetOnFRPSConfigApplied(tunnelSvc.OnAgentFRPSConfigApplied)
+	tunnelAdapter := &netdiagTunnelAdapter{svc: tunnelSvc}
 	netdiagSvc.SetInboundDeps(
 		&netdiagAgentAdapter{svc: agentSvc},
 		&netdiagIngressAdapter{svc: ingressSvc},
-		&netdiagTunnelAdapter{svc: tunnelSvc},
+		tunnelAdapter,
 	)
+	netdiagSvc.SetFrpStatusReader(tunnelAdapter)
 
 	trafficSvc, err := traffic.NewService(traffic.ServiceConfig{
 		App:         app,
@@ -1058,6 +1062,25 @@ func (a *netdiagTunnelAdapter) ListAgentTCPProxyTargets(ctx context.Context) ([]
 			ProxyID:    t.ProxyID,
 			ProxyName:  t.ProxyName,
 			RemotePort: t.RemotePort,
+		})
+	}
+	return out, nil
+}
+
+func (a *netdiagTunnelAdapter) ListServerStatuses(ctx context.Context) ([]netdiag.FrpServerStatus, error) {
+	list, err := a.svc.ListServerStatuses(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netdiag.FrpServerStatus, 0, len(list))
+	for _, s := range list {
+		out = append(out, netdiag.FrpServerStatus{
+			ID:                s.ID,
+			Name:              s.Name,
+			Enabled:           s.Enabled,
+			State:             s.State,
+			LastError:         s.LastError,
+			LastStateChangeAt: s.LastStateChangeAt,
 		})
 	}
 	return out, nil

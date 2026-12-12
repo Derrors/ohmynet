@@ -154,6 +154,57 @@ func (r *Resolver) LookupNS(ctx context.Context, zone string) ([]string, error) 
 	return out, nil
 }
 
+// QueryUDPOnly 按 M6a D1 向指定 DNS 服务器（IP 或 IP:port）发送单次 UDP 查询：
+//   - 显式绑定物理出口源地址（非回环目标无对应协议族物理源地址时直接拒绝，避免落入 TUN）；
+//   - 拨号前可选调用 checkTargetIP 校验服务器 IP；
+//   - 超时或截断（TC=1）时绝不回退 TCP；
+//   - 校验响应中不包含 198.18.0.0/15 fake-ip。
+func (r *Resolver) QueryUDPOnly(ctx context.Context, serverAddr, name string, qtype uint16, checkTargetIP func(netip.Addr) error) (*dns.Msg, int, time.Duration, error) {
+	normServer, srvIP, err := NormalizeDNSUpstream(serverAddr)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	srvIP = srvIP.Unmap()
+	if checkTargetIP != nil {
+		if checkErr := checkTargetIP(srvIP); checkErr != nil {
+			return nil, 0, 0, checkErr
+		}
+	}
+	if !srvIP.IsLoopback() && !chooseSourceForTarget(srvIP, r.sourceV4, r.sourceV6).IsValid() {
+		return nil, 0, 0, fmt.Errorf("no physical source IP available for dns target family")
+	}
+
+	qname := strings.TrimSpace(strings.TrimSuffix(name, "."))
+	if qname == "" {
+		qname = "example.com"
+	}
+	if qtype == 0 {
+		qtype = dns.TypeA
+	}
+
+	family := FamilyV4
+	if srvIP.Is6() {
+		family = FamilyV6
+	}
+
+	msg := new(dns.Msg)
+	msg.SetQuestion(dns.Fqdn(qname), qtype)
+	msg.RecursionDesired = true
+
+	start := time.Now()
+	resp, err := r.exchangeProto(ctx, "udp", normServer, msg, qname)
+	elapsed := time.Since(start)
+	if err != nil {
+		return resp, family, elapsed, err
+	}
+	if qtype == dns.TypeA || qtype == dns.TypeAAAA {
+		if _, hijackErr := extractIPAnswers(resp, qtype); hijackErr != nil {
+			return resp, family, elapsed, hijackErr
+		}
+	}
+	return resp, family, elapsed, nil
+}
+
 // LookupAtServer 直接向指定 DNS 服务器（IP:port）查询 A 或 AAAA 记录（供 DDNS 权威校验使用）。
 func (r *Resolver) LookupAtServer(ctx context.Context, serverAddr, name string, family int) ([]netip.Addr, error) {
 	normServer, _, err := NormalizeDNSUpstream(serverAddr)

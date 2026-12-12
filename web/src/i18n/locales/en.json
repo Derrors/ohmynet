@@ -45,6 +45,10 @@
     "devicesSub": {
       "list": "Devices",
       "topology": "Topology"
+    },
+    "diagnosticsSub": {
+      "environment": "Network Environment",
+      "link": "Connectivity Tests"
     }
   },
   "theme": {
@@ -2497,6 +2501,166 @@
       "rotateConfirmAction": "Rotate Token",
       "deleteConfirmTitle": "Delete device subscription?",
       "deleteConfirmDesc": "Deleting \"{{name}}\" immediately revokes its link (404) and cannot be undone."
+    }
+  },
+  "linkDiag": {
+    "title": "Connectivity Tests",
+    "description": "Periodically probes selected public targets over direct (physical NIC-bound) and local proxy paths with rule-based root-cause diagnosis.",
+    "loading": "Loading...",
+    "actions": {
+      "enabled": "Probing Enabled",
+      "disabled": "Probing Disabled",
+      "recommended": "Recommended Targets",
+      "addTarget": "Add Target",
+      "settings": "Link Settings",
+      "runNow": "Probe Now",
+      "enableFirst": "Enable link diagnostics first",
+      "probeTarget": "Probe target",
+      "editTarget": "Edit target",
+      "deleteTarget": "Delete target"
+    },
+    "path": {
+      "direct": "Direct",
+      "proxy": "Proxy"
+    },
+    "region": {
+      "cn": "Domestic (CN)",
+      "intl": "International",
+      "vps": "VPS",
+      "other": "Other"
+    },
+    "pathState": {
+      "ok": "OK",
+      "degraded": "Degraded",
+      "down": "Down",
+      "unknown": "Pending",
+      "unconfigured": "Proxy Unconfigured",
+      "proxy_error": "Proxy Error"
+    },
+    "errorCat": {
+      "timeout": "Timeout",
+      "refused": "Refused",
+      "reset": "Reset",
+      "dns": "DNS Error",
+      "tls": "TLS Error",
+      "http_status": "HTTP Status",
+      "unreachable": "Unreachable",
+      "proxy": "Proxy Unreachable",
+      "blocked_target": "Blocked Target",
+      "other": "Other Error"
+    },
+    "diagnosis": {
+      "since": "Since",
+      "noAlert": "Non-alerting",
+      "affectedFrp": "Linked frpc status",
+      "no_data": {
+        "title": "No Probe Data Yet",
+        "desc": "No confirmed probe samples yet. Enable probing and add targets (or click Recommended Targets)."
+      },
+      "healthy": {
+        "title": "All Links Healthy",
+        "desc": "All enabled probe paths are healthy with no significant packet loss or latency degradation."
+      },
+      "local_egress_down": {
+        "title": "Local Egress Down",
+        "desc": "All direct targets are down. Check your broadband link, ONT, router, or host physical NIC."
+      },
+      "dns_failure": {
+        "title": "DNS Resolution Failure",
+        "desc": "All direct DNS probes failed while direct IP-literal TCP/HTTPS probes succeeded. Check physical DNS upstreams."
+      },
+      "intl_direct_restricted": {
+        "title": "Normal (International Direct Restricted)",
+        "desc": "Domestic direct and proxy paths are healthy while international direct paths are restricted (non-alerting)."
+      },
+      "intl_direct_restricted_uncompared": {
+        "title": "Normal (International Direct Restricted · Proxy Unconfigured)",
+        "desc": "Domestic direct and VPS paths are healthy while international direct paths are abnormal. Local proxy is unconfigured so proxy comparison is unavailable (non-alerting)."
+      },
+      "vps_failure": {
+        "title": "VPS Link or Host Failure",
+        "desc": "A VPS direct target is down while domestic baseline and non-VPS proxy paths remain healthy. Check the linked frpc status below."
+      },
+      "proxy_error": {
+        "title": "Local Proxy (mihomo) Abnormal",
+        "desc": "All proxy paths failed while domestic direct baseline is healthy. Check the local mihomo service and outbound nodes."
+      },
+      "partial_failure": {
+        "title": "Partial Link Degradation or Outage",
+        "desc": "Some targets or paths are degraded or down. Review the evidence badges and charts below."
+      }
+    },
+    "icmp": {
+      "unavailableTitle": "Unprivileged ICMP Unavailable on This Host",
+      "unavailableReason": "Kernel disallows unprivileged ping sockets ({{reason}}); ohmynet does not modify sysctl or request CAP_NET_RAW.",
+      "optionDisabled": "Unavailable"
+    },
+    "table": {
+      "title": "Probe Targets",
+      "subtitle": "{{count}} targets (max 20) · Window of last {{window}} rounds · Max 1 round/min per target",
+      "proxyNotConfigured": "Local proxy unconfigured",
+      "empty": "No connectivity probe targets configured yet. Click Recommended Targets to populate public DNS and websites.",
+      "target": "Target",
+      "direct": "Direct Path",
+      "proxy": "Proxy Path",
+      "frp": "frp Link",
+      "interval": "Interval",
+      "actions": "Actions",
+      "targetDisabled": "Disabled",
+      "lossRate": "Loss {{pct}}%"
+    },
+    "detail": {
+      "title": "{{name}} · Latency & Stage Breakdown",
+      "rawHint": "Raw sample view (span ≤ 48h, red dots mark failed samples)",
+      "hourlyHint": "Hourly rollup view (auto-switched for spans > 48h, showing p50 / p95)",
+      "truncated": "capped at latest 2,000 points",
+      "proxyConnectNote": "Note: On the proxy path, connect_ms only reflects TCP handshake latency to the local loopback proxy port. Use TLS, TTFB, and total latency to evaluate proxy quality.",
+      "noSamples": "No probe samples in the selected time range.",
+      "latencyChart": "Total Latency Series (red dots = failures)",
+      "hourlyLatencyChart": "Hourly Latency Percentiles (p50 / p95)",
+      "stageChart": "4-Stage Latency Breakdown (recent samples)",
+      "totalMs": "Total (ms)",
+      "stageConnect": "TCP Connect",
+      "stageProxyConnect": "Local Proxy Connect"
+    },
+    "dialog": {
+      "createTitle": "Add Connectivity Target",
+      "editTitle": "Edit Connectivity Target",
+      "desc": "Only public targets are allowed (LAN, loopback, CGNAT, and reserved ranges are blocked).",
+      "name": "Target Name",
+      "kind": "Probe Type",
+      "address": "Target Address",
+      "queryName": "DNS Query Name",
+      "region": "Region Tag (used by diagnosis rules)",
+      "intervalSec": "Interval (seconds, 60–86400)",
+      "paths": "Probe Paths",
+      "proxyHttpsOnly": "Proxy path only supports HTTPS (mihomo replies to CONNECT before upstream dial, making proxied TCP checks meaningless).",
+      "frpServer": "Linked FrpServer (optional, read-only frpc status)",
+      "frpNone": "None",
+      "enabled": "Enable target",
+      "port22Warning": "Security warning: Port 22 usually runs SSH with fail2ban; periodic probes may trigger an IP ban. Prefer port 443.",
+      "port22Confirm": "I understand the fail2ban risk and explicitly allow probing port 22"
+    },
+    "settings": {
+      "title": "Link Diagnostics Settings",
+      "desc": "Disabled by default; proxy URL accepts loopback IP literals only (127.0.0.0/8 or [::1]), never localhost.",
+      "enabled": "Enable periodic link probing",
+      "proxyUrl": "Local Proxy URL (optional)",
+      "proxyUrlHint": "Loopback IP http:// or socks5:// only. Leave blank to disable proxy path probing.",
+      "proxyUrlHidden": "Only administrators can view or modify the local proxy URL.",
+      "windowRounds": "Evaluation Window Rounds (3–20)",
+      "windowRoundsHint": "Computes loss rate and p95 over the last N rounds with 2-round debounce.",
+      "notify": "Enable transition & diagnosis notifications (30-min dedup)"
+    },
+    "toast": {
+      "enabled": "Link diagnostics enabled",
+      "disabled": "Link diagnostics disabled",
+      "settingsSaved": "Link diagnostics settings saved",
+      "recommendedApplied": "Added {{count}} recommended targets",
+      "runDone": "Probe finished: {{executed}} executed, {{cached}} cached (cooldown)",
+      "targetCreated": "Target created",
+      "targetUpdated": "Target updated",
+      "targetDeleted": "Target deleted"
     }
   }
 }

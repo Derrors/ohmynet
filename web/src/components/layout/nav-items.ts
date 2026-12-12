@@ -197,6 +197,25 @@ export const NAV_ITEMS: NavItem[] = [
       },
     ],
   },
-  { id: "diagnostics", to: "/diagnostics", icon: HeartPulse },
+  {
+    id: "diagnostics",
+    to: "/diagnostics",
+    icon: HeartPulse,
+    children: [
+      {
+        id: "environment",
+        labelKey: "nav.diagnosticsSub.environment",
+        to: "/diagnostics",
+        icon: HeartPulse,
+        end: true,
+      },
+      {
+        id: "link",
+        labelKey: "nav.diagnosticsSub.link",
+        to: "/diagnostics/link",
+        icon: Activity,
+      },
+    ],
+  },
   { id: "settings", to: "/settings", icon: Settings },
 ];

@@ -56,6 +56,22 @@ var prodExtraForbiddenSelectors = map[string]map[string]bool{
 		"Dial":           true,
 		"DialWithDialer": true,
 	},
+	"syscall": {
+		"Socket": true,
+	},
+	"golang.org/x/sys/unix": {
+		"Socket": true,
+	},
+	"golang.org/x/net/icmp": {
+		"ListenPacket": true,
+	},
+	"golang.org/x/net/proxy": {
+		"SOCKS5":               true,
+		"FromURL":              true,
+		"FromEnvironment":      true,
+		"FromEnvironmentUsing": true,
+		"Direct":               true,
+	},
 }
 
 // prodForbiddenTypes 在生产代码（!*_test.go，internal/netx 之外）中禁止直接构造的网络客户端/拨号器/解析器类型（M3）。
@@ -104,6 +120,7 @@ func TestOutboundNetworkASTGuard(t *testing.T) {
 	}
 	strictPkgs := []string{
 		filepath.Join(repoRoot, "internal", "netdiag"),
+		filepath.Join(repoRoot, "internal", "netdiag", "linkprobe"),
 		filepath.Join(repoRoot, "internal", "ddns"),
 		filepath.Join(repoRoot, "internal", "mihomo"),
 		filepath.Join(repoRoot, "internal", "traffic"),
@@ -960,6 +977,41 @@ func f(ctx context.Context) {
 `,
 		},
 		{
+			name: "syscall.Socket outside netx (M6a A4)",
+			src: `package sample
+import "syscall"
+func f() { _, _ = syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, syscall.IPPROTO_ICMP) }
+`,
+		},
+		{
+			name: "unix.Socket outside netx (M6a A4)",
+			src: `package sample
+import "golang.org/x/sys/unix"
+func f() { _, _ = unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, unix.IPPROTO_ICMP) }
+`,
+		},
+		{
+			name: "icmp.ListenPacket outside netx (M6a A4)",
+			src: `package sample
+import "golang.org/x/net/icmp"
+func f() { _, _ = icmp.ListenPacket("udp4", "192.168.1.2") }
+`,
+		},
+		{
+			name: "x/net/proxy.SOCKS5 outside netx (M6a D5)",
+			src: `package sample
+import "golang.org/x/net/proxy"
+func f() { _, _ = proxy.SOCKS5("tcp", "127.0.0.1:7890", nil, proxy.Direct) }
+`,
+		},
+		{
+			name: "x/net/proxy.FromEnvironment outside netx (M6a D5)",
+			src: `package sample
+import "golang.org/x/net/proxy"
+func f() { _ = proxy.FromEnvironment() }
+`,
+		},
+		{
 			name: "closure clears opts.HTTPClient to nil",
 			src: `package sample
 import ("context"; "net/http"; "github.com/coder/websocket")
@@ -1320,5 +1372,45 @@ func TestMihomoWriteClientIsolationGuard(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("walk proxy dir: %v", err)
+	}
+}
+
+// TestNetxICMPNeverUsesRawSocket 验证 M6a D6/A4：internal/netx 全目录生产代码严禁使用 SOCK_RAW 或原始 ICMP 套接字。
+func TestNetxICMPNeverUsesRawSocket(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("unable to locate guard_test.go")
+	}
+	netxDir := filepath.Dir(thisFile)
+	entries, err := os.ReadDir(netxDir)
+	if err != nil {
+		t.Fatalf("read netx dir: %v", err)
+	}
+	forbidden := []string{"SOCK_RAW", "ip4:icmp", "ip6:ipv6-icmp"}
+	fset := token.NewFileSet()
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		fullPath := filepath.Join(netxDir, entry.Name())
+		fileAST, parseErr := parser.ParseFile(fset, fullPath, nil, 0)
+		if parseErr != nil {
+			t.Fatalf("parse %s: %v", fullPath, parseErr)
+		}
+		ast.Inspect(fileAST, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.Ident:
+				if node.Name == "SOCK_RAW" {
+					t.Errorf("%s:%d: forbidden SOCK_RAW reference in netx", entry.Name(), fset.Position(node.Pos()).Line)
+				}
+			case *ast.BasicLit:
+				for _, f := range forbidden {
+					if strings.Contains(node.Value, f) {
+						t.Errorf("%s:%d: forbidden raw ICMP literal %q in netx", entry.Name(), fset.Position(node.Pos()).Line, f)
+					}
+				}
+			}
+			return true
+		})
 	}
 }
