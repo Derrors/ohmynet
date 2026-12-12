@@ -56,8 +56,8 @@ func TestSingleProductionIGDLocatorASTGuard(t *testing.T) {
 		}
 	}
 
-	if len(locatorConstructs) > 1 {
-		t.Errorf("production code must construct IGDLocator in at most 1 place (server.go), found %d: %v", len(locatorConstructs), locatorConstructs)
+	if len(locatorConstructs) != 1 {
+		t.Errorf("production code must construct IGDLocator in strictly 1 place (server.go), found %d: %v", len(locatorConstructs), locatorConstructs)
 	}
 }
 

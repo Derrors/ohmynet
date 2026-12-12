@@ -218,6 +218,7 @@ type normalizedExposure struct {
 	frpVhostHTTPSPort int
 	frpVhostHTTPPort  int
 	ipv6IPSource      string
+	pfExternalPort    int
 	dnsProvider       string
 	dnsZone           string
 	dnsTTL            int
@@ -241,6 +242,7 @@ func applyNormalizedExposure(rec *core.Record, n normalizedExposure) {
 	rec.Set("frp_vhost_https_port", n.frpVhostHTTPSPort)
 	rec.Set("frp_vhost_http_port", n.frpVhostHTTPPort)
 	rec.Set("ipv6_ip_source", n.ipv6IPSource)
+	rec.Set("pf_external_port", n.pfExternalPort)
 	rec.Set("dns_provider", n.dnsProvider)
 	rec.Set("dns_zone", n.dnsZone)
 	rec.Set("dns_ttl", n.dnsTTL)
@@ -319,12 +321,12 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 		out.dnsProxied = true
 	}
 
-	// 4. 校验 strategy / tls_mode / access 枚举与 §2.3 组合约束
+	// 4. 校验 strategy / tls_mode / access 枚举与 §2.3 / M6b D10 组合约束
 	strategy := strings.ToLower(strings.TrimSpace(in.Strategy))
 	switch strategy {
-	case StrategyAuto, StrategyFRP, StrategyIPv6, StrategyHybrid:
+	case StrategyAuto, StrategyFRP, StrategyIPv6, StrategyHybrid, StrategyPortForward:
 	default:
-		return out, fmt.Errorf("%w: strategy must be auto, frp, ipv6, or hybrid", ErrInvalidInput)
+		return out, fmt.Errorf("%w: strategy must be auto, frp, ipv6, hybrid, or port_forward", ErrInvalidInput)
 	}
 	out.strategy = strategy
 
@@ -371,9 +373,31 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 		}
 	}
 
-	// §2.3：lan_only 不能用于 frp；对 lan_only + hybrid 我们选择直接拒绝（在 report 中说明），避免静默退化或误导
+	// §2.3 / M6b D10：lan_only 不能用于 frp / hybrid / port_forward；port_forward 只允许 tls_mode=acme 与 access=public|basic_auth。
+	if strategy == StrategyPortForward {
+		if tlsMode != TLSModeACME {
+			return out, fmt.Errorf("%w: strategy=port_forward only supports tls_mode=acme", ErrInvalidInput)
+		}
+		if access != AccessPublic && access != AccessBasicAuth {
+			return out, fmt.Errorf("%w: strategy=port_forward only supports access=public or basic_auth (lan_only is not allowed)", ErrInvalidInput)
+		}
+	}
 	if access == AccessLANOnly && (strategy == StrategyFRP || strategy == StrategyHybrid) {
 		return out, fmt.Errorf("%w: access=lan_only cannot be combined with strategy=%s because ingress frp listener rejects lan_only traffic; use strategy=ipv6 instead", ErrInvalidInput, strategy)
+	}
+
+	// M6b D3：校验可选 pf_external_port（0 表示默认等于内部端口；非 0 须在 1024–65535 且不得与管理界面端口冲突）。
+	if in.PFExternalPort != nil && *in.PFExternalPort != 0 {
+		p := *in.PFExternalPort
+		if p < 1024 || p > 65535 {
+			return out, fmt.Errorf("%w: pf_external_port must be between 1024 and 65535", ErrInvalidInput)
+		}
+		if s.ingress != nil {
+			if adminPort := s.ingress.AdminHTTPPort(); adminPort > 0 && p == adminPort {
+				return out, fmt.Errorf("%w: pf_external_port %d conflicts with ohmynet admin UI port", ErrInvalidInput, p)
+			}
+		}
+		out.pfExternalPort = p
 	}
 
 	// 5. 校验管理界面保护（§2.1 / design §1 原则 6）
@@ -589,6 +613,8 @@ func (s *Service) exposureRecordToDTO(ctx context.Context, r *core.Record) Expos
 		FRPVhostHTTPPort:    r.GetInt("frp_vhost_http_port"),
 		IPv6Port:            r.GetInt("ipv6_port"),
 		IPv6IPSource:        r.GetString("ipv6_ip_source"),
+		PFExternalPort:      r.GetInt("pf_external_port"),
+		PFInternalPort:      r.GetInt("pf_internal_port"),
 		DNSProvider:         r.GetString("dns_provider"),
 		DNSZone:             r.GetString("dns_zone"),
 		DNSTTL:              r.GetInt("dns_ttl"),
@@ -635,11 +661,15 @@ func (s *Service) exposureRecordToDTO(ctx context.Context, r *core.Record) Expos
 	if effStrat == "" && dto.Strategy != StrategyAuto {
 		effStrat = dto.Strategy
 	}
-	dto.VisitorURLs = computeVisitorURLs(effStrat, dto.TLSMode, dto.Hostname, dto.FRPVhostHTTPSPort, dto.FRPVhostHTTPPort, dto.IPv6Port)
+	pfPort := dto.PFExternalPort
+	if pfPort == 0 {
+		pfPort = dto.PFInternalPort
+	}
+	dto.VisitorURLs = computeVisitorURLs(effStrat, dto.TLSMode, dto.Hostname, dto.FRPVhostHTTPSPort, dto.FRPVhostHTTPPort, dto.IPv6Port, pfPort)
 	return dto
 }
 
-func computeVisitorURLs(resolvedStrategy, tlsMode, hostname string, frpHTTPSPort, frpHTTPPort, ipv6Port int) []string {
+func computeVisitorURLs(resolvedStrategy, tlsMode, hostname string, frpHTTPSPort, frpHTTPPort, ipv6Port, pfExternalPort int) []string {
 	if hostname == "" || resolvedStrategy == "" {
 		return nil
 	}
@@ -657,6 +687,11 @@ func computeVisitorURLs(resolvedStrategy, tlsMode, hostname string, frpHTTPSPort
 			port = ipv6Port
 		}
 		return []string{formatVisitorURL("https", hostname, port)}
+	case StrategyPortForward:
+		if pfExternalPort > 0 {
+			return []string{formatVisitorURL("https", hostname, pfExternalPort)}
+		}
+		return nil
 	default:
 		return nil
 	}
@@ -696,6 +731,15 @@ func (s *Service) ownerHasAnyManagedResources(ctx context.Context, owner string)
 			return false, fmt.Errorf("check owned frp proxies: %w", err)
 		}
 		if len(list) > 0 {
+			return true, nil
+		}
+	}
+	if s.portMappings != nil {
+		pm, err := s.portMappings.GetOwnedPortMapping(ctx, owner)
+		if err != nil {
+			return false, fmt.Errorf("check owned port mapping: %w", err)
+		}
+		if pm != nil {
 			return true, nil
 		}
 	}

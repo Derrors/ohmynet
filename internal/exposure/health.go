@@ -9,6 +9,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/acme"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
+	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -106,6 +107,12 @@ func (s *Service) refreshExposureStatusLocked(ctx context.Context, expRec *core.
 	detail.Tunnel = s.checkTunnelHealth(ctx, owner, effectiveHost, resolvedStrategy, expRec.GetString("frp_server"))
 	if detail.Tunnel != nil && detail.Tunnel.Status == StatusDegraded {
 		addDegraded("frp: " + detail.Tunnel.Message)
+	}
+
+	// 3b. UPnP 端口映射健康检查（M6b §3 #5 / D13 限频观察）
+	detail.PortMapping = s.checkPortMappingHealth(ctx, owner, resolvedStrategy)
+	if detail.PortMapping != nil && detail.PortMapping.Status == StatusDegraded {
+		addDegraded("port_mapping: " + detail.PortMapping.Message)
 	}
 
 	// 4. DNS 记录健康检查（§6）
@@ -277,6 +284,52 @@ func (s *Service) checkTunnelHealth(ctx context.Context, owner, hostname, resolv
 	return &ComponentHealth{Status: StatusDegraded, Message: fmt.Sprintf("owned frp proxy for %s is missing", hostname)}
 }
 
+func (s *Service) checkPortMappingHealth(ctx context.Context, owner, resolvedStrategy string) *PortMappingHealth {
+	if resolvedStrategy != StrategyPortForward {
+		return nil
+	}
+	if s.portMappings == nil {
+		return &PortMappingHealth{Status: StatusDegraded, Message: "port_mapping module unavailable"}
+	}
+	dto, err := s.portMappings.ObservePortMapping(ctx, owner)
+	if err != nil {
+		return &PortMappingHealth{Status: StatusDegraded, Message: fmt.Sprintf("observe port mapping failed: %v", err)}
+	}
+	if dto == nil {
+		return &PortMappingHealth{Status: StatusDegraded, Message: "owned UPnP port mapping is missing"}
+	}
+	return portMappingDTOToHealth(dto)
+}
+
+func portMappingDTOToHealth(dto *device.PortMappingDTO) *PortMappingHealth {
+	if dto == nil {
+		return nil
+	}
+	status := "ok"
+	msg := dto.LastError
+	if dto.Status != device.PortMappingStatusActive {
+		status = StatusDegraded
+		if msg == "" {
+			msg = fmt.Sprintf("port mapping status is %s", dto.Status)
+		}
+	}
+	return &PortMappingHealth{
+		Status:           status,
+		Message:          msg,
+		ObjectID:         dto.ID,
+		IGDLocationHost:  dto.IGDLocationHost,
+		ExternalPort:     dto.ExternalPort,
+		InternalClient:   dto.InternalClient,
+		InternalPort:     dto.InternalPort,
+		Protocol:         dto.Protocol,
+		LeaseSeconds:     dto.LeaseSeconds,
+		RemainingSeconds: dto.RemainingSec,
+		PermanentLease:   dto.PermanentLease,
+		LastRenewedAt:    dto.LastRenewedAt,
+		ExpiresAt:        dto.ExpiresAt,
+	}
+}
+
 func (s *Service) checkDNSHealth(ctx context.Context, expRec *core.Record, owner, hostname, resolvedStrategy string, frpInfo *resolvedFRPInfo) *ComponentHealth {
 	if s.ddns == nil {
 		return &ComponentHealth{Status: StatusDegraded, Message: "ddns module unavailable"}
@@ -309,6 +362,9 @@ func (s *Service) checkDNSHealth(ctx context.Context, expRec *core.Record, owner
 	case StrategyHybrid:
 		expectedTypes["A"] = pubV4
 		expectedTypes["AAAA"] = s.expectedNASIPv6ForHealth(ctx, expRec)
+	case StrategyPortForward:
+		// M6b D11：port_forward 仅建单条 A 记录（由 upnp_wan 动态跟随；若解析非公网地址则 rec.LastError 非空，下方即判为 degraded）。
+		expectedTypes["A"] = ""
 	}
 
 	byType := make(map[string]ddns.RecordDTO)

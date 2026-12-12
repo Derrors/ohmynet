@@ -211,6 +211,23 @@ func (s *Service) SetPortMapper(pm *upnpigd.Client) {
 	s.portMapperMu.Unlock()
 }
 
+// SetAdminPortFunc 动态注入管理界面端口查询函数（用于 D3 禁止外部端口与管理界面冲突）。
+func (s *Service) SetAdminPortFunc(fn func() int) {
+	s.portMapperMu.Lock()
+	s.adminPort = fn
+	s.portMapperMu.Unlock()
+}
+
+func (s *Service) adminHTTPPort() int {
+	s.portMapperMu.RLock()
+	fn := s.adminPort
+	s.portMapperMu.RUnlock()
+	if fn == nil {
+		return 0
+	}
+	return fn()
+}
+
 func (s *Service) portMapperClient() *upnpigd.Client {
 	s.portMapperMu.RLock()
 	defer s.portMapperMu.RUnlock()
@@ -1545,10 +1562,8 @@ func (s *Service) validatePortMappingPorts(externalPort, internalPort int) error
 	if internalPort < 1 || internalPort > upnpigd.MaxExternalPort {
 		return fmt.Errorf("%w: internal port %d must be between 1 and %d", ErrInvalidInput, internalPort, upnpigd.MaxExternalPort)
 	}
-	if s.adminPort != nil {
-		if ap := s.adminPort(); ap > 0 && externalPort == ap {
-			return fmt.Errorf("%w: external port %d conflicts with ohmynet admin UI port", ErrInvalidInput, externalPort)
-		}
+	if ap := s.adminHTTPPort(); ap > 0 && externalPort == ap {
+		return fmt.Errorf("%w: external port %d conflicts with ohmynet admin UI port", ErrInvalidInput, externalPort)
 	}
 	return nil
 }

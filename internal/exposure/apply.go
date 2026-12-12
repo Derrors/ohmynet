@@ -67,11 +67,11 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, exposureID, planID s
 
 	// 重算 plan_fingerprint，校验 Exposure / Service / 派生 agent 配置 / 复用证书 / owned 对象未在预览后发生变化（§4.4 / S1）
 	owner := OwnerKey(expRec.Id)
-	ownedCerts, ownedRoutes, ownedProxies, ownedDNS, err := s.snapshotOwnerResources(ctx, owner)
+	ownedCerts, ownedRoutes, ownedProxies, ownedDNS, ownedPM, err := s.snapshotOwnerResources(ctx, owner)
 	if err != nil {
 		return nil, err
 	}
-	currentFP := s.computeExposureFingerprint(ctx, expRec, svcRec, ownedCerts, ownedRoutes, ownedProxies, ownedDNS)
+	currentFP := s.computeExposureFingerprint(ctx, expRec, svcRec, ownedCerts, ownedRoutes, ownedProxies, ownedDNS, ownedPM)
 	if currentFP != pending.fingerprint {
 		return nil, ErrPlanFingerprintMismatch
 	}
@@ -316,8 +316,8 @@ func (s *Service) runApplyJob(
 			}
 			freshExp.Set("status_detail", encodeJSON(detail))
 			if svcRec, sErr := s.findServiceRecord(freshExp.GetString("service")); sErr == nil {
-				if c, rt, px, dn, snapErr := s.snapshotOwnerResources(ctx, owner); snapErr == nil {
-					freshExp.Set("plan_fingerprint", s.computeExposureFingerprint(ctx, freshExp, svcRec, c, rt, px, dn))
+				if c, rt, px, dn, pm, snapErr := s.snapshotOwnerResources(ctx, owner); snapErr == nil {
+					freshExp.Set("plan_fingerprint", s.computeExposureFingerprint(ctx, freshExp, svcRec, c, rt, px, dn, pm))
 				}
 			}
 			_ = s.app.Save(freshExp)
@@ -329,6 +329,7 @@ func (s *Service) runApplyJob(
 			freshExp.Set("resolved_strategy", pending.resolvedStrategy)
 			freshExp.Set("resolve_reason", pending.resolveReason)
 			freshExp.Set("ipv6_port", pending.ipv6Port)
+			freshExp.Set("pf_internal_port", pending.pfInternalPort)
 			freshExp.Set("last_applied_at", finishedAt)
 			freshExp.Set("last_error", "")
 			detail := decodeStatusDetail(freshExp.GetString("status_detail"))
@@ -339,6 +340,13 @@ func (s *Service) runApplyJob(
 			detail.AppliedHostname = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
 			detail.ReusedCertID = pending.reusedCertID
 			detail.MihomoSyncError = mihomoSyncNote
+			if pending.resolvedStrategy == StrategyPortForward && s.portMappings != nil {
+				if pmDTO, pmErr := s.portMappings.GetOwnedPortMapping(ctx, owner); pmErr == nil && pmDTO != nil {
+					detail.PortMapping = portMappingDTOToHealth(pmDTO)
+				}
+			} else {
+				detail.PortMapping = nil
+			}
 			if svcChanged {
 				detail.NeedsReplan = "service_changed"
 				freshExp.Set("status", StatusPending)
@@ -352,8 +360,8 @@ func (s *Service) runApplyJob(
 			}
 			freshExp.Set("status_detail", encodeJSON(detail))
 			if svcRec, sErr := s.findServiceRecord(freshExp.GetString("service")); sErr == nil {
-				if c, rt, px, dn, snapErr := s.snapshotOwnerResources(ctx, owner); snapErr == nil {
-					freshExp.Set("plan_fingerprint", s.computeExposureFingerprint(ctx, freshExp, svcRec, c, rt, px, dn))
+				if c, rt, px, dn, pm, snapErr := s.snapshotOwnerResources(ctx, owner); snapErr == nil {
+					freshExp.Set("plan_fingerprint", s.computeExposureFingerprint(ctx, freshExp, svcRec, c, rt, px, dn, pm))
 				}
 			}
 			_ = s.app.Save(freshExp)
