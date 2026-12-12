@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -2395,6 +2396,444 @@ func TestZTEONTReviewA5TemplateFrameAndRedirectDiagnostics(t *testing.T) {
 			if strings.Contains(s, forbidden) {
 				t.Fatalf("cross-host logout capture leaked %q:\n%s", forbidden, s)
 			}
+		}
+	})
+}
+
+// TestZTEONTReviewA6TemplateStatusPagesAndWANWhitelist 完整覆盖 qa.md A6 #1–#4：
+//  1. 静态白名单与未登录直接请求拒绝 3 个 A6 状态页及非白名单 nextpage/额外参数/重复 pid/非 GET；
+//  2. 顺序不对（门户登录后未走 menu.gch、已到 unicom.html 但未进入 template.gch、登出后）一律拒绝任何 /getpage.gch；
+//  3. 已进入 template.gch 后仅放行 A6 确认的 3 个 nextpage（拒绝 status_dev_info_t.gch 及配置页），且强制 Referer == <origin>/template.gch；
+//  4. 精确 9 步端到端读取（MaxSessionRequests=9）：复用了 template.gch 的 TABLE_DEV（仅型号/软硬件版本/PON 模式，不解析 Frm_SerialNumber，uptime 为空），
+//     合并 IPv4/IPv6 WAN 白名单字段（过滤 TR069，不读取/存储 PPPoE 用户名、MAC、DNS，且抓包落盘全部脱敏），登出 302 不跟进；
+//  5. 任意子页出错立即停止（不再发后续子页），且 S8 defer 登出照常执行。
+func TestZTEONTReviewA6TemplateStatusPagesAndWANWhitelist(t *testing.T) {
+	const (
+		epOpt   = "/getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch"
+		epWAN4  = "/getpage.gch?pid=1002&nextpage=status_ethwan_if_t.gch"
+		epWAN6  = "/getpage.gch?pid=1002&nextpage=status_wanstatu_ipv6wansta_t.gch"
+		epDev   = "/getpage.gch?pid=1002&nextpage=status_dev_info_t.gch"
+		epWLAN  = "/getpage.gch?pid=1002&nextpage=net_wlan_basic_merge_t.gch"
+		epExtra = "/getpage.gch?pid=1002&nextpage=status_ethwan_if_t.gch&extra=1"
+		epBadID = "/getpage.gch?pid=1001&nextpage=status_ethwan_if_t.gch"
+		epDupID = "/getpage.gch?pid=1002&pid=1002&nextpage=status_ethwan_if_t.gch"
+	)
+
+	// 1. 静态白名单 + 直接请求 + 顺序不对 + 错误 Referer + 禁用 nextpage 反向测试
+	t.Run("negative_direct_wrong_order_bad_nextpage_and_bad_referer", func(t *testing.T) {
+		// A6 专属 WAN 页禁止出现在静态 ValidateRequestTarget 中
+		for _, target := range []string{epWAN4, epWAN6, epWLAN, epExtra, epBadID, epDupID} {
+			if err := ValidateRequestTarget(http.MethodGet, target); !errors.Is(err, ErrEndpointNotAllowed) {
+				t.Fatalf("ValidateRequestTarget(GET, %q): expected ErrEndpointNotAllowed, got %v", target, err)
+			}
+		}
+		if err := ValidateRequestTarget(http.MethodPost, epOpt); !errors.Is(err, ErrEndpointNotAllowed) {
+			t.Fatalf("ValidateRequestTarget(POST, %q): expected ErrEndpointNotAllowed, got %v", epOpt, err)
+		}
+
+		var getpageHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
+				_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/" && r.URL.RawQuery == "":
+				if string(raw) == gchRootLogoutFormEncoded {
+					http.Redirect(w, r, "/", http.StatusFound)
+					return
+				}
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_A6_NEG", Path: "/"})
+				_, _ = w.Write(loadFixture(t, "gch_root_portal_menu.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/menu.gch":
+				http.Redirect(w, r, "/unicom.html", http.StatusFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/unicom.html":
+				_, _ = w.Write(loadFixture(t, "gch_unicom_frame.html"))
+			case r.Method == http.MethodGet && r.URL.Path == "/template.gch":
+				_, _ = w.Write([]byte("<html><body>template ok</body></html>"))
+			case r.URL.Path == "/getpage.gch":
+				getpageHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		ctx := context.Background()
+		cli, err := newWhitelistedClient(netx.NewManager(netx.Config{}), srv.URL, 0, "", true, true, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tplRef := map[string]string{"Referer": srv.URL + "/template.gch"}
+
+		// 阶段 0：未登录直接请求 3 个 A6 页面全部拒绝
+		for _, ep := range []string{epOpt, epWAN4, epWAN6} {
+			if _, err := cli.do(ctx, http.MethodGet, ep, nil, tplRef); !errors.Is(err, ErrEndpointNotAllowed) {
+				t.Fatalf("unauthenticated direct %q: expected ErrEndpointNotAllowed, got %v", ep, err)
+			}
+		}
+
+		// 阶段 1：仅登录拿到门户菜单（尚未 POST /menu.gch）-> 全部拒绝
+		if _, err := cli.do(ctx, http.MethodGet, "/", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		loginForm := orderedForm{{Key: "action", Value: "login"}, {Key: "Password", Value: "sandbox"}}
+		if _, err := cli.do(ctx, http.MethodPost, "/", loginForm, nil); err != nil {
+			t.Fatal(err)
+		}
+		cli.setAuthenticated("/")
+		for _, ep := range []string{epOpt, epWAN4, epWAN6} {
+			if _, err := cli.do(ctx, http.MethodGet, ep, nil, tplRef); !errors.Is(err, ErrEndpointNotAllowed) {
+				t.Fatalf("after portal login before menu.gch %q: expected ErrEndpointNotAllowed, got %v", ep, err)
+			}
+		}
+
+		// 阶段 2：已走 POST /menu.gch -> 302 -> GET /unicom.html，但尚未 GET /template.gch -> 全部拒绝
+		if _, err := cli.do(ctx, http.MethodPost, "/menu.gch", gchStatusMenuForm(), nil); err != nil {
+			t.Fatal(err)
+		}
+		for _, ep := range []string{epOpt, epWAN4, epWAN6} {
+			if _, err := cli.do(ctx, http.MethodGet, ep, nil, tplRef); !errors.Is(err, ErrEndpointNotAllowed) {
+				t.Fatalf("after unicom.html before template.gch %q: expected ErrEndpointNotAllowed, got %v", ep, err)
+			}
+		}
+
+		// 阶段 3：已成功进入 GET /template.gch -> 拒绝 status_dev_info_t.gch、配置页、额外参数、错误 pid、非 GET、错误/空 Referer
+		if _, err := cli.do(ctx, http.MethodGet, "/template.gch", nil, map[string]string{"Referer": srv.URL + "/unicom.html"}); err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{epDev, epWLAN, epExtra, epBadID, epDupID, "/getpage.gch?pid=1002&nextpage=eth_wan_if_t.gch"} {
+			if _, err := cli.do(ctx, http.MethodGet, bad, nil, tplRef); !errors.Is(err, ErrEndpointNotAllowed) {
+				t.Fatalf("after template.gch bad target %q: expected ErrEndpointNotAllowed, got %v", bad, err)
+			}
+		}
+		if _, err := cli.do(ctx, http.MethodPost, epWAN4, nil, tplRef); !errors.Is(err, ErrEndpointNotAllowed) {
+			t.Fatalf("after template.gch POST %q: expected ErrEndpointNotAllowed, got %v", epWAN4, err)
+		}
+		for _, badRef := range []string{"", srv.URL + "/", srv.URL + "/unicom.html", "http://198.51.100.7/template.gch"} {
+			for _, ep := range []string{epOpt, epWAN4, epWAN6} {
+				if _, err := cli.do(ctx, http.MethodGet, ep, nil, map[string]string{"Referer": badRef}); !errors.Is(err, ErrEndpointNotAllowed) {
+					t.Fatalf("after template.gch bad Referer %q for %q: expected ErrEndpointNotAllowed, got %v", badRef, ep, err)
+				}
+			}
+		}
+
+		// 阶段 4：登出后会话状态全部清空 -> 3 个 A6 页面再次被拒绝
+		if _, err := cli.do(ctx, http.MethodPost, "/", gchRootLogoutForm(), nil); err != nil {
+			t.Fatalf("logout failed: %v", err)
+		}
+		for _, ep := range []string{epOpt, epWAN4, epWAN6} {
+			if _, err := cli.do(ctx, http.MethodGet, ep, nil, tplRef); !errors.Is(err, ErrEndpointNotAllowed) {
+				t.Fatalf("after logout %q: expected ErrEndpointNotAllowed, got %v", ep, err)
+			}
+		}
+
+		if getpageHits.Load() != 0 {
+			t.Fatalf("expected 0 wire hits to /getpage.gch across all negative cases, got %d", getpageHits.Load())
+		}
+	})
+
+	// 2. 精确 9 步完整端到端读取（MaxSessionRequests=9）：GB2312 + HTML 实体 + TABLE_DEV 复用 + WAN 白名单/多实例过滤 + PPPoE 抓包脱敏 + 登出 302 不跟进
+	t.Run("exact_nine_step_full_read_whitelist_and_scrubbing", func(t *testing.T) {
+		encodeGB := func(utf8HTML string) []byte {
+			b, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte(utf8HTML))
+			if err != nil {
+				t.Fatalf("encode GB18030: %v", err)
+			}
+			return b
+		}
+
+		const (
+			secretSerial = "020000-00112233445566778899AABBCC"
+			secretSer2   = "9876543"
+			secretPPPoE  = "01099887766@sandbox.isp"
+			secretPPPoE2 = "SANDBOX_BROADBAND_USER_42"
+			secretMAC    = "02:00:00:DE:AD:BE"
+			secretDNS    = "198.51.100.53"
+		)
+
+		templateGB := encodeGB(`<html><head><meta http-equiv="Content-Type" content="text/html; charset=gb2312" /></head><body>
+<table id="TABLE_DEV">
+<tr><td>运营商</td><td id="Frm_CarrierName">中国联通</td></tr>
+<tr><td>设备型号</td><td id="Frm_ModelName"></td></tr>
+<tr><td>设备标识号</td><td id="Frm_SerialNumber">` + secretSerial + `<br>` + secretSer2 + `</td></tr>
+<tr><td>硬件版本号</td><td id="Frm_HardwareVer">&#86;&#51;&#46;&#48;</td></tr>
+<tr><td>软件版本号</td><td id="Frm_SoftwareVer">&#86;&#51;&#46;&#48;&#46;&#48;&#80;&#49;&#84;&#50;</td></tr>
+<tr><td>上行方式</td><td id="Frm_PonMode">10GEPON</td></tr>
+</table>
+<script>var modelName = "ZXHN F0000-SANDBOX";</script>
+</body></html>`)
+
+		ponGB := encodeGB(`<html><body><table>
+<tr><td>PON注册状态</td><td id="Frm_RegStatus">运行状态(o5)</td></tr>
+<tr><td>接收光功率</td><td id="Frm_RxPower">-18.42 dBm</td></tr>
+<tr><td>发送光功率</td><td id="Frm_TxPower">2.35 dBm</td></tr>
+<tr><td>工作温度</td><td id="Frm_Temp">44.5 ℃</td></tr>
+<tr><td>工作电压</td><td id="Frm_Volt">3.31 V</td></tr>
+<tr><td>偏置电流</td><td id="Frm_Current">13.4 mA</td></tr>
+</table></body></html>`)
+
+		// 多 WAN 实例（TR069 + INTERNET），含敏感 PPPoE 用户名、MAC、DNS（必须不读取、不存储且在抓包中全部脱敏）
+		wanV4GB := encodeGB(`<html><body>
+<table>
+<tr><td>连接名称</td><td>1_TR069_R_VID_46</td></tr>
+<tr><td>连接状态</td><td>已连接</td></tr>
+<tr><td>连接类型</td><td>DHCP</td></tr>
+<tr><td>IPv4地址</td><td>192.0.2.10</td></tr>
+<tr><td>默认网关</td><td>192.0.2.1</td></tr>
+</table>
+<table>
+<tr><td>连接名称</td><td>2_INTERNET_R_VID_3961</td></tr>
+<tr><td>连接状态</td><td>已连接</td></tr>
+<tr><td>连接类型</td><td>PPPoE</td></tr>
+<tr><td>PPPoE用户名</td><td>` + secretPPPoE2 + `</td></tr>
+<tr><td>宽带账号</td><td>` + secretPPPoE + `</td></tr>
+<tr><td>MAC地址</td><td>` + secretMAC + `</td></tr>
+<tr><td>IPv4地址</td><td>203.0.113.45</td></tr>
+<tr><td>默认网关</td><td>203.0.113.1</td></tr>
+<tr><td>主DNS</td><td>` + secretDNS + `</td></tr>
+</table>
+<script>var pppoeList = ["` + secretPPPoE + `"];</script>
+</body></html>`)
+
+		wanV6GB := encodeGB(`<html><body>
+<table>
+<tr><td>连接名称</td><td>1_TR069_R_VID_46</td></tr>
+<tr><td>IPv6连接状态</td><td>未连接</td></tr>
+</table>
+<table>
+<tr><td>连接名称</td><td>2_INTERNET_R_VID_3961</td></tr>
+<tr><td>IPv6连接状态</td><td>已连接</td></tr>
+<tr><td>连接类型</td><td>PPPoE</td></tr>
+<tr><td>IPv6地址</td><td>2001:db8:2026::10/64</td></tr>
+<tr><td>IPv6前缀</td><td>2001:db8:2026:100::/56</td></tr>
+<tr><td>IPv6默认网关</td><td>2001:db8:2026::1</td></tr>
+<tr><td>主DNS</td><td>2001:db8:53::53</td></tr>
+</table></body></html>`)
+
+		var (
+			mu          sync.Mutex
+			wireSeq     []string
+			getpageRefs map[string]string = make(map[string]string)
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			wireSeq = append(wireSeq, r.Method+" "+r.URL.RequestURI())
+			mu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
+				_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/" && r.URL.RawQuery == "":
+				if string(raw) == gchRootLogoutFormEncoded {
+					http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_OUT", Path: "/"})
+					http.SetCookie(w, &http.Cookie{Name: "SID2", Value: "SANDBOX_OUT2", Path: "/"})
+					http.Redirect(w, r, "/", http.StatusFound)
+					return
+				}
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_9STEP_SID", Path: "/"})
+				_, _ = w.Write(loadFixture(t, "gch_root_portal_menu.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/menu.gch":
+				http.Redirect(w, r, "/unicom.html", http.StatusFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/unicom.html":
+				_, _ = w.Write(loadFixture(t, "gch_unicom_frame.html"))
+			case r.Method == http.MethodGet && r.URL.Path == "/template.gch":
+				w.Header().Set("Content-Type", "text/html; charset=gb2312")
+				_, _ = w.Write(templateGB)
+			case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
+				np := r.URL.Query().Get("nextpage")
+				mu.Lock()
+				getpageRefs[np] = r.Header.Get("Referer")
+				mu.Unlock()
+				w.Header().Set("Content-Type", "text/html; charset=gb2312")
+				switch np {
+				case "pon_status_link_info_t.gch":
+					_, _ = w.Write(ponGB)
+				case "status_ethwan_if_t.gch":
+					_, _ = w.Write(wanV4GB)
+				case "status_wanstatu_ipv6wansta_t.gch":
+					_, _ = w.Write(wanV6GB)
+				default:
+					t.Errorf("unexpected getpage nextpage %q", np)
+					http.NotFound(w, r)
+				}
+			default:
+				t.Errorf("unexpected wire request: %s %s", r.Method, r.URL.RequestURI())
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		capDir := filepath.Join(t.TempDir(), "captures")
+		var logBuf bytes.Buffer
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "sandbox-ont-pass",
+			FirmwareFamily:       FirmwareFamilyGCH,
+			LoginPath:            "/",
+			MaxSessionRequests:   9,
+			CaptureDir:           capDir,
+			Logger:               slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})),
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := adp.ReadSnapshot(context.Background())
+		if err != nil {
+			t.Fatalf("9-step ReadSnapshot failed: %v", err)
+		}
+
+		// 验证精确 9 步序列（且从未请求 status_dev_info_t.gch）
+		mu.Lock()
+		gotSeq := append([]string(nil), wireSeq...)
+		refsCopy := make(map[string]string, len(getpageRefs))
+		for k, v := range getpageRefs {
+			refsCopy[k] = v
+		}
+		mu.Unlock()
+
+		wantSeq := []string{
+			"GET /",
+			"POST /",
+			"POST /menu.gch",
+			"GET /unicom.html",
+			"GET /template.gch",
+			"GET " + epOpt,
+			"GET " + epWAN4,
+			"GET " + epWAN6,
+			"POST /",
+		}
+		if strings.Join(gotSeq, "|") != strings.Join(wantSeq, "|") {
+			t.Fatalf("9-step wire sequence mismatch:\ngot:  %v\nwant: %v", gotSeq, wantSeq)
+		}
+		for _, np := range []string{"pon_status_link_info_t.gch", "status_ethwan_if_t.gch", "status_wanstatu_ipv6wansta_t.gch"} {
+			if refsCopy[np] != srv.URL+"/template.gch" {
+				t.Fatalf("getpage %s Referer mismatch: got %q want %q", np, refsCopy[np], srv.URL+"/template.gch")
+			}
+		}
+
+		// 验证设备信息（直接复用 template.gch，HTML 实体已解码，uptime 为空，不含序列号）
+		if snap.Device == nil || snap.Device.Model != "ZXHN F0000-SANDBOX" || snap.Device.HardwareVersion != "V3.0" || snap.Device.FirmwareVersion != "V3.0.0P1T2" || snap.Device.PONMode != "10GEPON" {
+			t.Fatalf("unexpected DeviceInfo from template.gch: %+v", snap.Device)
+		}
+		if snap.Uptime != nil {
+			t.Fatalf("expected Uptime nil for template.gch firmware, got %+v", snap.Uptime)
+		}
+
+		// 验证光功率读数
+		if snap.Optical == nil || snap.Optical.PONRegistered == nil || !*snap.Optical.PONRegistered ||
+			snap.Optical.RxPowerDBm == nil || *snap.Optical.RxPowerDBm != -18.42 ||
+			snap.Optical.TxPowerDBm == nil || *snap.Optical.TxPowerDBm != 2.35 ||
+			snap.Optical.TemperatureC == nil || *snap.Optical.TemperatureC != 44.5 ||
+			snap.Optical.VoltageV == nil || *snap.Optical.VoltageV != 3.31 ||
+			snap.Optical.BiasCurrentMA == nil || *snap.Optical.BiasCurrentMA != 13.4 {
+			t.Fatalf("unexpected OpticalStatus: %+v", snap.Optical)
+		}
+
+		// 验证合并后的白名单 WAN 状态（挑选了 INTERNET 实例，未选 TR069）
+		if snap.WAN == nil ||
+			snap.WAN.ConnectionState != "已连接" ||
+			snap.WAN.ConnectionType != "PPPoE" ||
+			snap.WAN.IPv4 != "203.0.113.45" ||
+			snap.WAN.Gateway != "203.0.113.1" ||
+			snap.WAN.IPv6 != "2001:db8:2026::10" ||
+			snap.WAN.IPv6Prefix != "2001:db8:2026:100::/56" ||
+			snap.WAN.IPv6Gateway != "2001:db8:2026::1" {
+			t.Fatalf("unexpected merged WANStatus: %+v", snap.WAN)
+		}
+
+		// 序列化整个快照核验零敏感残留（序列号、PPPoE 用户名、MAC、DNS、TR069 IP 均不得出现在快照中）
+		snapJSON, _ := json.Marshal(snap)
+		for _, forbidden := range []string{secretSerial, secretSer2, secretPPPoE, secretPPPoE2, secretMAC, secretDNS, "2001:db8:53::53", "192.0.2.10"} {
+			if strings.Contains(string(snapJSON), forbidden) {
+				t.Fatalf("snapshot leaked forbidden field %q: %s", forbidden, string(snapJSON))
+			}
+		}
+
+		// 核验全部 0600 抓包均已脱敏（无序列号、PPPoE 用户名、MAC、DNS、真实 WAN IP/前缀/网关）
+		entries, err := os.ReadDir(capDir)
+		if err != nil || len(entries) < 8 {
+			t.Fatalf("expected >=8 capture files, got len=%d err=%v", len(entries), err)
+		}
+		for _, ent := range entries {
+			info, _ := ent.Info()
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("expected 0600 perm on %s, got %04o", ent.Name(), info.Mode().Perm())
+			}
+			raw, _ := os.ReadFile(filepath.Join(capDir, ent.Name()))
+			s := string(raw)
+			for _, secret := range []string{secretSerial, secretSer2, secretPPPoE, secretPPPoE2, secretMAC, secretDNS, "203.0.113.45", "203.0.113.1", "2001:db8:2026::10", "2001:db8:2026:100::/56", "2001:db8:53::53"} {
+				if strings.Contains(s, secret) {
+					t.Fatalf("capture %s leaked sensitive value %q", ent.Name(), secret)
+				}
+			}
+		}
+	})
+
+	// 3. 任一状态子页出错立即停止，不再访问后续子页，但登出照常执行（qa.md A6 #4）
+	t.Run("stop_immediately_on_subpage_error_and_still_logout", func(t *testing.T) {
+		var (
+			wanHits   atomic.Int32
+			loggedOut atomic.Bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
+				_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/" && r.URL.RawQuery == "":
+				if string(raw) == gchRootLogoutFormEncoded {
+					loggedOut.Store(true)
+					http.Redirect(w, r, "/", http.StatusFound)
+					return
+				}
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_ERR_SID", Path: "/"})
+				_, _ = w.Write(loadFixture(t, "gch_root_portal_menu.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/menu.gch":
+				http.Redirect(w, r, "/unicom.html", http.StatusFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/unicom.html":
+				_, _ = w.Write(loadFixture(t, "gch_unicom_frame.html"))
+			case r.Method == http.MethodGet && r.URL.Path == "/template.gch":
+				_, _ = w.Write([]byte(`<html><body><table id="TABLE_DEV"><tr><td>上行方式</td><td id="Frm_PonMode">10GEPON</td></tr></table></body></html>`))
+			case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
+				switch r.URL.Query().Get("nextpage") {
+				case "pon_status_link_info_t.gch":
+					w.WriteHeader(http.StatusNotFound)
+				default:
+					wanHits.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "sandbox-ont-pass",
+			FirmwareFamily:       FirmwareFamilyGCH,
+			LoginPath:            "/",
+			MaxSessionRequests:   9,
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = adp.ReadSnapshot(context.Background())
+		if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryUnsupportedFirmware {
+			t.Fatalf("expected unsupported_firmware on 404 status subpage, got %q (err=%v)", got, err)
+		}
+		if wanHits.Load() != 0 {
+			t.Fatalf("must stop immediately after first subpage error, got %d subsequent WAN hits", wanHits.Load())
+		}
+		if !loggedOut.Load() {
+			t.Fatal("expected S8 deferred logout to still execute after subpage error")
 		}
 	})
 }

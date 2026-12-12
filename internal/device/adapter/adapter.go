@@ -57,18 +57,24 @@ func ErrorCategory(err error) string {
 	return ErrCategoryUnreachable
 }
 
-// DeviceInfo 表示适配器 Probe 返回的基础设备只读信息。
+// DeviceInfo 表示适配器 Probe 返回的基础设备只读信息（绝不含序列号/LOID）。
 type DeviceInfo struct {
 	Vendor          string `json:"vendor,omitempty"`
 	Model           string `json:"model,omitempty"`
 	FirmwareVersion string `json:"firmware_version,omitempty"`
+	HardwareVersion string `json:"hardware_version,omitempty"`
+	PONMode         string `json:"pon_mode,omitempty"`
 }
 
-// WANStatus 表示只读 WAN 口地址与连接状态（仅用于显示与 netdiag 交叉验证，不作为 DDNS 来源）。
+// WANStatus 表示只读 WAN 口白名单状态与地址（仅用于显示与 netdiag 交叉验证，不作为 DDNS 来源；绝不含 PPPoE 用户名、MAC 或 DNS）。
 type WANStatus struct {
 	IPv4            string `json:"ipv4,omitempty"`
 	IPv6            string `json:"ipv6,omitempty"`
+	IPv6Prefix      string `json:"ipv6_prefix,omitempty"`
+	Gateway         string `json:"gateway,omitempty"`
+	IPv6Gateway     string `json:"ipv6_gateway,omitempty"`
 	ConnectionState string `json:"connection_state,omitempty"`
+	ConnectionType  string `json:"connection_type,omitempty"`
 }
 
 // OpticalStatus 表示只读 PON 与光模块读数（取得到哪些返回哪些，超范围字段置 nil 并记告警）。

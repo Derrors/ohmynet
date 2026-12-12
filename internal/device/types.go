@@ -129,27 +129,34 @@ type AdapterConfigView struct {
 
 // AdapterStatus 存储设备适配器最近一次只读探测结果与错误分类（M5 §2 / §4.3 / M1）。
 type AdapterStatus struct {
-	State           string   `json:"state"` // ok | auth_failed | unreachable | parse_failed | rate_limited | unsupported_firmware | idle
-	LastReadAt      string   `json:"last_read_at,omitempty"`
-	LastSuccessAt   string   `json:"last_success_at,omitempty"`
-	ErrorCategory   string   `json:"error_category,omitempty"`
-	ErrorMessage    string   `json:"error_message,omitempty"`
-	AutoPollPaused  bool     `json:"auto_poll_paused"`
-	AlertActive     bool     `json:"alert_active"`
-	AlertReason     string   `json:"alert_reason,omitempty"`
-	PONStatus       string   `json:"pon_status,omitempty"`
-	PONRegistered   *bool    `json:"pon_registered,omitempty"`
-	RxPowerDBm      *float64 `json:"rx_power_dbm,omitempty"`
-	TxPowerDBm      *float64 `json:"tx_power_dbm,omitempty"`
-	TemperatureC    *float64 `json:"temperature_c,omitempty"`
-	VoltageV        *float64 `json:"voltage_v,omitempty"`
-	BiasCurrentMA   *float64 `json:"bias_current_ma,omitempty"`
-	WANIPv4         string   `json:"wan_ipv4,omitempty"`
-	WANIPv6         string   `json:"wan_ipv6,omitempty"`
-	UptimeSeconds   *uint64  `json:"uptime_seconds,omitempty"`
-	Model           string   `json:"model,omitempty"`
-	FirmwareVersion string   `json:"firmware_version,omitempty"`
-	Warnings        []string `json:"warnings,omitempty"`
+	State              string   `json:"state"` // ok | auth_failed | unreachable | parse_failed | rate_limited | unsupported_firmware | idle
+	LastReadAt         string   `json:"last_read_at,omitempty"`
+	LastSuccessAt      string   `json:"last_success_at,omitempty"`
+	ErrorCategory      string   `json:"error_category,omitempty"`
+	ErrorMessage       string   `json:"error_message,omitempty"`
+	AutoPollPaused     bool     `json:"auto_poll_paused"`
+	AlertActive        bool     `json:"alert_active"`
+	AlertReason        string   `json:"alert_reason,omitempty"`
+	PONStatus          string   `json:"pon_status,omitempty"`
+	PONRegistered      *bool    `json:"pon_registered,omitempty"`
+	RxPowerDBm         *float64 `json:"rx_power_dbm,omitempty"`
+	TxPowerDBm         *float64 `json:"tx_power_dbm,omitempty"`
+	TemperatureC       *float64 `json:"temperature_c,omitempty"`
+	VoltageV           *float64 `json:"voltage_v,omitempty"`
+	BiasCurrentMA      *float64 `json:"bias_current_ma,omitempty"`
+	WANIPv4            string   `json:"wan_ipv4,omitempty"`
+	WANIPv6            string   `json:"wan_ipv6,omitempty"`
+	WANIPv6Prefix      string   `json:"wan_ipv6_prefix,omitempty"`
+	WANGateway         string   `json:"wan_gateway,omitempty"`
+	WANIPv6Gateway     string   `json:"wan_ipv6_gateway,omitempty"`
+	WANConnectionState string   `json:"wan_connection_state,omitempty"`
+	WANConnectionType  string   `json:"wan_connection_type,omitempty"`
+	UptimeSeconds      *uint64  `json:"uptime_seconds,omitempty"`
+	Model              string   `json:"model,omitempty"`
+	FirmwareVersion    string   `json:"firmware_version,omitempty"`
+	HardwareVersion    string   `json:"hardware_version,omitempty"`
+	PONMode            string   `json:"pon_mode,omitempty"`
+	Warnings           []string `json:"warnings,omitempty"`
 }
 
 // DeviceDTO 表示对外返回的设备记录。

@@ -84,7 +84,7 @@ var allowedLuaStatusTags = map[string]bool{
 	"internet_wan_status": true,
 }
 
-// allowedGCHNextPages 仅允许读取经典 ZTE .gch 状态页（绝不含 WLAN、备份、升级、重启或命令执行页）。
+// allowedGCHNextPages 仅允许读取经典 ZTE .gch（/login.gch）状态页（绝不含 WLAN、备份、升级、重启或命令执行页）。
 var allowedGCHNextPages = map[string]bool{
 	"status_dev_info_t.gch":      true,
 	"pon_status_link_info_t.gch": true,
@@ -92,6 +92,14 @@ var allowedGCHNextPages = map[string]bool{
 	"eth_wan_if_t.gch":           true,
 	"pon_wan_if_t.gch":           true,
 	"status_wan_if_t.gch":        true,
+}
+
+// allowedTemplateGCHNextPages 限定进入 /template.gch 后允许访问的 3 个只读状态子页（qa.md A6 #1）：
+// 仅允许 PON 光功率、IPv4 WAN 与 IPv6 WAN；禁止 status_dev_info_t.gch 及一切配置类页面。
+var allowedTemplateGCHNextPages = map[string]bool{
+	"pon_status_link_info_t.gch":       true,
+	"status_ethwan_if_t.gch":           true,
+	"status_wanstatu_ipv6wansta_t.gch": true,
 }
 
 // allowedGCHLoginFormKeys 限定经典 .gch（含运营商定制 POST / 与 /login.gch）登录表单允许提交的字段集合（review-ont-5 #1）。
@@ -324,7 +332,7 @@ func ValidateRequestTarget(method, pathWithQuery string) error {
 		}
 		pid := q.Get("pid")
 		nextPage := q.Get("nextpage")
-		if len(q) != 2 || pid != "1002" || !allowedGCHNextPages[nextPage] {
+		if len(q) != 2 || len(q["pid"]) != 1 || len(q["nextpage"]) != 1 || pid != "1002" || !allowedGCHNextPages[nextPage] {
 			return fmt.Errorf("%w: /getpage.gch target is not in read-only status whitelist", ErrEndpointNotAllowed)
 		}
 		return nil
@@ -519,6 +527,34 @@ func isExactTemplateFrameTarget(method, rawTarget string) bool {
 	return strings.TrimSpace(rawTarget) == "/template.gch"
 }
 
+// parseExactGCHGetpageTarget 按 qa.md A6 #1 严格校验是否为 GET /getpage.gch?pid=1002&nextpage=<file>（仅允许这两个单值参数，禁止路径穿越/fragment）。
+func parseExactGCHGetpageTarget(method, rawTarget string) (string, bool) {
+	if !strings.EqualFold(strings.TrimSpace(method), http.MethodGet) {
+		return "", false
+	}
+	raw := strings.TrimSpace(rawTarget)
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
+		return "", false
+	}
+	lowerRaw := strings.ToLower(raw)
+	if strings.Contains(lowerRaw, "..") || strings.Contains(lowerRaw, "%2e") || strings.Contains(lowerRaw, "%2f") || strings.Contains(lowerRaw, `\`) || strings.Contains(raw, "#") {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil || u.Fragment != "" || u.Path != "/getpage.gch" {
+		return "", false
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(q) != 2 || len(q["pid"]) != 1 || len(q["nextpage"]) != 1 || q.Get("pid") != "1002" {
+		return "", false
+	}
+	np := q.Get("nextpage")
+	if np == "" {
+		return "", false
+	}
+	return np, true
+}
+
 // whitelistedClient 是包内私有的光猫白名单 HTTP 客户端（M8 AST 守卫确保所有 HTTP 调用仅通过本客户端发出）。
 type whitelistedClient struct {
 	baseURL       *url.URL
@@ -527,14 +563,17 @@ type whitelistedClient struct {
 	allowLoopback bool
 	captureDir    string
 
-	mu                 sync.Mutex
-	reqBudget          int
-	reqCount           int
-	captureSeq         int
-	authenticated      bool
-	enteredUnicomFrame bool // qa.md A5 #1：仅由 do() 在本次会话成功完成 POST /menu.gch -> 302 -> GET /unicom.html (200) 后内部置位，绝不暴露给调用方传参
-	lastRefererPath    string
-	stats              map[string]*adapter.EndpointCallStat
+	mu                   sync.Mutex
+	reqBudget            int
+	reqCount             int
+	captureSeq           int
+	authenticated        bool
+	portalMenuSession    bool // 登录后返回一级门户菜单页时由 do() 内部置位
+	enteredMenuDirect200 bool // POST /menu.gch 直接返回 200（未跳 /unicom.html）时由 do() 内部置位
+	enteredUnicomFrame   bool // qa.md A5 #1：仅由 do() 在本次会话成功完成 POST /menu.gch -> 302 -> GET /unicom.html (200) 后内部置位，绝不暴露给调用方传参
+	enteredTemplateFrame bool // qa.md A6 #1：仅由 do() 在本次会话成功完成 GET /template.gch (200) 后内部置位，登出时清除
+	lastRefererPath      string
+	stats                map[string]*adapter.EndpointCallStat
 }
 
 func newWhitelistedClient(
@@ -714,17 +753,44 @@ func (c *whitelistedClient) authReferer() (bool, string) {
 	return true, "/"
 }
 
+func (c *whitelistedClient) isAuthenticated() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.authenticated
+}
+
+func (c *whitelistedClient) isPortalMenuSession() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.portalMenuSession
+}
+
+func (c *whitelistedClient) hasEnteredMenuDirect200() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.enteredMenuDirect200
+}
+
 func (c *whitelistedClient) hasEnteredUnicomFrame() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.enteredUnicomFrame
 }
 
+func (c *whitelistedClient) hasEnteredTemplateFrame() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.enteredTemplateFrame
+}
+
 func (c *whitelistedClient) clearSessionState() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.authenticated = false
+	c.portalMenuSession = false
+	c.enteredMenuDirect200 = false
 	c.enteredUnicomFrame = false
+	c.enteredTemplateFrame = false
 	c.lastRefererPath = ""
 }
 
@@ -845,12 +911,34 @@ func (c *whitelistedClient) refererHeader(pathWithQuery string) string {
 
 func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string, form formEncoder, extraHeaders map[string]string) (*clientResponse, error) {
 	isTemplateFrameReq := isExactTemplateFrameTarget(method, pathWithQuery)
-	if isTemplateFrameReq {
+	getpageNextPage, isGetpageReq := parseExactGCHGetpageTarget(method, pathWithQuery)
+	requireTemplateReferer := false
+
+	switch {
+	case isTemplateFrameReq:
 		// qa.md A5 #1-#2：/template.gch 仅在本次会话已由客户端内部完成 POST /menu.gch -> 302 -> GET /unicom.html 后允许请求。
 		if !c.hasEnteredUnicomFrame() {
 			return nil, fmt.Errorf("%w: /template.gch requires prior menu.gch -> 302 -> /unicom.html in this session", ErrEndpointNotAllowed)
 		}
-	} else {
+	case isGetpageReq:
+		// qa.md A6 #1：精确门控 /getpage.gch?pid=1002&nextpage=<file> 的会话顺序与允许清单。
+		if c.hasEnteredTemplateFrame() {
+			if !allowedTemplateGCHNextPages[getpageNextPage] {
+				return nil, fmt.Errorf("%w: /getpage.gch nextpage %q is not in A6 template status whitelist", ErrEndpointNotAllowed, getpageNextPage)
+			}
+			requireTemplateReferer = true
+		} else {
+			if !c.isAuthenticated() {
+				return nil, fmt.Errorf("%w: /getpage.gch requires authenticated session", ErrEndpointNotAllowed)
+			}
+			if c.hasEnteredUnicomFrame() || (c.isPortalMenuSession() && !c.hasEnteredMenuDirect200()) {
+				return nil, fmt.Errorf("%w: /getpage.gch requires entering /template.gch first in this session", ErrEndpointNotAllowed)
+			}
+			if !allowedGCHNextPages[getpageNextPage] {
+				return nil, fmt.Errorf("%w: /getpage.gch nextpage %q requires entering /template.gch first", ErrEndpointNotAllowed, getpageNextPage)
+			}
+		}
+	default:
 		if err := ValidateRequestTarget(method, pathWithQuery); err != nil {
 			return nil, err
 		}
@@ -902,11 +990,24 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 	if fullURL.RawQuery != "" {
 		finalTarget += "?" + fullURL.RawQuery
 	}
-	if isTemplateFrameReq {
+	switch {
+	case isTemplateFrameReq:
 		if finalTarget != "/template.gch" || fullURL.RawQuery != "" || fullURL.Fragment != "" || !c.hasEnteredUnicomFrame() {
 			return nil, fmt.Errorf("%w: /template.gch target validation failed", ErrEndpointNotAllowed)
 		}
-	} else {
+	case isGetpageReq:
+		finalNext, ok := parseExactGCHGetpageTarget(method, finalTarget)
+		if !ok || fullURL.Fragment != "" || finalNext != getpageNextPage {
+			return nil, fmt.Errorf("%w: /getpage.gch target validation failed", ErrEndpointNotAllowed)
+		}
+		if requireTemplateReferer {
+			if !c.hasEnteredTemplateFrame() || !allowedTemplateGCHNextPages[finalNext] {
+				return nil, fmt.Errorf("%w: /getpage.gch template-gated target validation failed", ErrEndpointNotAllowed)
+			}
+		} else if !allowedGCHNextPages[finalNext] {
+			return nil, fmt.Errorf("%w: /getpage.gch classic target validation failed", ErrEndpointNotAllowed)
+		}
+	default:
 		if err := ValidateRequestTarget(method, finalTarget); err != nil {
 			return nil, err
 		}
@@ -954,6 +1055,11 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 			if referer := c.refererHeader("/unicom.html"); referer != "" {
 				req.Header.Set("Referer", referer)
 			}
+		} else if requireTemplateReferer {
+			// qa.md A6 #1：template.gch 子页默认附带同源 Referer: <origin>/template.gch。
+			if referer := c.refererHeader("/template.gch"); referer != "" {
+				req.Header.Set("Referer", referer)
+			}
 		} else if authed, refPath := c.authReferer(); authed {
 			// review-ont-5 #3：已登录状态下的 GET 默认附带同源 Referer。
 			if referer := c.refererHeader(refPath); referer != "" {
@@ -965,11 +1071,17 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		req.Header.Set(k, v)
 	}
 
-	// qa.md A5 #1：最终发送前强制校验 GET /template.gch 的 Referer 必须精确等于同源 .../unicom.html（防止调用方覆盖或清空）。
+	// qa.md A5 #1 & A6 #1：最终发送前强制校验 Referer（防止调用方覆盖或清空）。
 	if isTemplateFrameReq {
 		wantRef := c.refererHeader("/unicom.html")
 		if wantRef == "" || req.Header.Get("Referer") != wantRef {
 			return nil, fmt.Errorf("%w: /template.gch requires same-origin Referer /unicom.html", ErrEndpointNotAllowed)
+		}
+	}
+	if requireTemplateReferer {
+		wantRef := c.refererHeader("/template.gch")
+		if wantRef == "" || req.Header.Get("Referer") != wantRef {
+			return nil, fmt.Errorf("%w: /getpage.gch requires same-origin Referer /template.gch", ErrEndpointNotAllowed)
 		}
 	}
 
@@ -1096,18 +1208,45 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: "ONT response exceeded 256 KiB limit"}
 	}
 
-	// qa.md A5 #1：仅当本次会话由客户端内部完成了 POST /menu.gch (logout=&menuSucc=status) -> 302 -> GET /unicom.html (200) 时置位。
+	// 内部会话状态推进（严格只在 do() 内部依据实际响应置位，绝不接受调用方传参）：
+	//  - POST / 返回一级门户菜单页时标记 portalMenuSession；
+	//  - POST /menu.gch (logout=&menuSucc=status) -> 302 -> GET /unicom.html (200) 时置位 enteredUnicomFrame（qa.md A5 #1）；
+	//  - POST /menu.gch 直接返回 200（非 unicom 框架）时置位 enteredMenuDirect200；
+	//  - GET /template.gch 返回 200（无重定向）时置位 enteredTemplateFrame（qa.md A6 #1）。
+	if strings.EqualFold(method, http.MethodPost) && !isLogout && finalTarget == "/" && !redirected && resp.StatusCode == http.StatusOK && isGCHStatusMenuPortal(data) {
+		c.mu.Lock()
+		c.portalMenuSession = true
+		c.mu.Unlock()
+	}
 	if strings.EqualFold(method, http.MethodPost) &&
 		finalTarget == "/menu.gch" &&
 		encoded == gchStatusMenuFormEncoded &&
-		redirected &&
+		resp.StatusCode == http.StatusOK {
+		if redirected &&
+			strings.EqualFold(actualMethod, http.MethodGet) &&
+			actualTarget == "/unicom.html" &&
+			finalURL.Fragment == "" {
+			c.mu.Lock()
+			c.portalMenuSession = true
+			c.enteredUnicomFrame = true
+			c.enteredMenuDirect200 = false
+			c.lastRefererPath = "/unicom.html"
+			c.mu.Unlock()
+		} else if !redirected {
+			c.mu.Lock()
+			c.enteredMenuDirect200 = true
+			c.mu.Unlock()
+		}
+	}
+	if isTemplateFrameReq &&
+		!redirected &&
 		strings.EqualFold(actualMethod, http.MethodGet) &&
-		actualTarget == "/unicom.html" &&
+		actualTarget == "/template.gch" &&
 		finalURL.Fragment == "" &&
 		resp.StatusCode == http.StatusOK {
 		c.mu.Lock()
-		c.enteredUnicomFrame = true
-		c.lastRefererPath = "/unicom.html"
+		c.enteredTemplateFrame = true
+		c.lastRefererPath = "/template.gch"
 		c.mu.Unlock()
 	}
 

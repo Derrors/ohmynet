@@ -452,6 +452,11 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 		if snap.WAN != nil {
 			nextStatus.WANIPv4 = snap.WAN.IPv4
 			nextStatus.WANIPv6 = snap.WAN.IPv6
+			nextStatus.WANIPv6Prefix = snap.WAN.IPv6Prefix
+			nextStatus.WANGateway = snap.WAN.Gateway
+			nextStatus.WANIPv6Gateway = snap.WAN.IPv6Gateway
+			nextStatus.WANConnectionState = snap.WAN.ConnectionState
+			nextStatus.WANConnectionType = snap.WAN.ConnectionType
 		}
 		if snap.Uptime != nil {
 			nextStatus.UptimeSeconds = snap.Uptime.UptimeSeconds
@@ -459,6 +464,8 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 		if snap.Device != nil {
 			nextStatus.Model = snap.Device.Model
 			nextStatus.FirmwareVersion = snap.Device.FirmwareVersion
+			nextStatus.HardwareVersion = snap.Device.HardwareVersion
+			nextStatus.PONMode = snap.Device.PONMode
 		}
 
 		// M1：在落盘前依据本次读数计算并持久化 alert_active 与 alert_reason，重启后仍严格保持一致。

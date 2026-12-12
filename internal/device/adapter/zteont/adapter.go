@@ -650,6 +650,7 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 	cli.setAuthenticated(loginPath)
 
 	// review-ont-5 #2：若登录返回一级门户菜单页（含 flogout/menu.gch/menuSucc），仅提交固定只读状态菜单表单 logout=&menuSucc=status。
+	var templateBody []byte
 	if loginPath == "/" && isGCHStatusMenuPortal(loginResp.Body) {
 		menuHeaders := map[string]string{
 			"Origin":  cli.originHeader(),
@@ -672,7 +673,6 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 		if menuResp.FinalURL != nil && menuResp.FinalURL.EscapedPath() == "/unicom.html" {
 			cli.setAuthenticated("/unicom.html")
 			// qa.md A5：仅当 /unicom.html 含有 template.gch 主内容 iframe 时，顺着本次已建立的 menu.gch -> unicom.html 会话读取 GET /template.gch（无 query，同源 Referer /unicom.html）。
-			// 不访问 template.gch 内的任何链接（留待后续 qa.md 确认）。
 			if hasGCHTemplateFrame(menuResp.Body) {
 				tplHeaders := map[string]string{
 					"Referer": cli.refererHeader("/unicom.html"),
@@ -692,6 +692,7 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 					if isRedirectedToLogin(tplResp) || isGCHLoginPage(tplResp.Body) || looksLikeLoginPage(tplResp.Body) || looksLikeSessionTimeout(tplResp.Body, nil) {
 						return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT status template frame redirected to login page"}
 					}
+					templateBody = tplResp.Body
 					cli.setAuthenticated("/template.gch")
 				}
 			}
@@ -704,7 +705,25 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 		ReadAt:            a.cfg.Clock().UTC(),
 		FirmwareFamily:    FirmwareFamilyGCH,
 		LoginPath:         loginPath,
-		ResolvedEndpoints: make(map[string]string, 3),
+		ResolvedEndpoints: make(map[string]string, 4),
+	}
+
+	// qa.md A6 #1-#4：进入 /unicom.html 后严禁绕过 /template.gch 直接请求 /getpage.gch；
+	// 已进入 /template.gch 时直接复用 TABLE_DEV 解析设备信息（不访问 status_dev_info_t.gch），
+	// 并严格按顺序读取 3 个 A6 状态页（出错即停，S8 defer 照常登出）。
+	if cli.hasEnteredUnicomFrame() && !cli.hasEnteredTemplateFrame() {
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT .gch status pages returned no authenticated data"}
+	}
+	if cli.hasEnteredTemplateFrame() {
+		if devInfo := ParseDeviceInfoFromTemplateGCH(templateBody); devInfo != nil {
+			snap.Device = devInfo
+			snap.ResolvedEndpoints["dev_info"] = "/template.gch"
+		}
+		if err := readGCHTemplateStatusPages(ctx, cli, snap, loginConfirmed); err != nil {
+			return nil, err
+		}
+		snap.EndpointStats = cli.endpointStats()
+		return snap, nil
 	}
 
 	opticalEndpoints := resolveRoleEndpoints(a.cfg.ResolvedEndpoints, "optical", []string{
@@ -789,6 +808,103 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 
 	snap.EndpointStats = cli.endpointStats()
 	return snap, nil
+}
+
+// readGCHTemplateStatusPages 按 qa.md A6 #1-#4 严格顺序读取 3 个已确认只读状态子页（均带 Referer: <origin>/template.gch）：
+//  1. /getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch（PON 光功率）
+//  2. /getpage.gch?pid=1002&nextpage=status_ethwan_if_t.gch（IPv4 WAN）
+//  3. /getpage.gch?pid=1002&nextpage=status_wanstatu_ipv6wansta_t.gch（IPv6 WAN）
+//
+// 任何一步出现 HTTP/网络/认证错误均立即停止返回错误（由调用方 S8 defer 照常登出）。
+func readGCHTemplateStatusPages(ctx context.Context, cli *whitelistedClient, snap *adapter.ONTSnapshot, loginConfirmed bool) error {
+	const (
+		epOptical = "/getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch"
+		epWANv4   = "/getpage.gch?pid=1002&nextpage=status_ethwan_if_t.gch"
+		epWANv6   = "/getpage.gch?pid=1002&nextpage=status_wanstatu_ipv6wansta_t.gch"
+	)
+
+	tplRef := map[string]string{"Referer": cli.refererHeader("/template.gch")}
+	subpageReadOK := 0
+
+	fetchStrict := func(ep string) (*clientResponse, bool, error) {
+		resp, err := cli.do(ctx, http.MethodGet, ep, nil, tplRef)
+		if err != nil {
+			if errors.Is(err, ErrRequestBudgetExceeded) {
+				return nil, true, nil
+			}
+			return nil, false, err
+		}
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+			return nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryUnsupportedFirmware, Message: fmt.Sprintf("ONT status subpage returned HTTP %d", resp.StatusCode)}
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryUnreachable, Message: fmt.Sprintf("ONT status subpage returned HTTP %d", resp.StatusCode)}
+		}
+		if isRedirectedToLogin(resp) || isGCHLoginPage(resp.Body) || looksLikeLoginPage(resp.Body) {
+			return nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT redirected to login page"}
+		}
+		if looksLikeSessionTimeout(resp.Body, nil) {
+			return nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT session expired during read"}
+		}
+		return resp, false, nil
+	}
+
+	// 1. PON 与光功率状态页
+	optResp, budgetStopped, err := fetchStrict(epOptical)
+	if err != nil {
+		return err
+	}
+	if !budgetStopped {
+		subpageReadOK++
+		kv := ParseGCHParams(optResp.Body)
+		opt, optWarnings := ParseOpticalFromParams(kv)
+		snap.Warnings = append(snap.Warnings, optWarnings...)
+		if opt != nil {
+			snap.Optical = opt
+			snap.ResolvedEndpoints["optical"] = epOptical
+		}
+
+		// 2. IPv4 WAN 连接信息页（严格白名单字段）
+		wanV4Resp, budgetStoppedV4, err := fetchStrict(epWANv4)
+		if err != nil {
+			return err
+		}
+		if !budgetStoppedV4 {
+			subpageReadOK++
+			wanV4, wanV4Warnings := ParseWANStatusFromGCH(wanV4Resp.Body)
+			snap.Warnings = append(snap.Warnings, wanV4Warnings...)
+			if wanV4 != nil {
+				snap.WAN = MergeWANStatus(snap.WAN, wanV4)
+				snap.ResolvedEndpoints["wan"] = epWANv4
+			}
+
+			// 3. IPv6 WAN 连接信息页（严格白名单字段）
+			wanV6Resp, budgetStoppedV6, err := fetchStrict(epWANv6)
+			if err != nil {
+				return err
+			}
+			if !budgetStoppedV6 {
+				subpageReadOK++
+				wanV6, wanV6Warnings := ParseWANStatusFromGCH(wanV6Resp.Body)
+				snap.Warnings = append(snap.Warnings, wanV6Warnings...)
+				if wanV6 != nil {
+					snap.WAN = MergeWANStatus(snap.WAN, wanV6)
+					snap.ResolvedEndpoints["wan_v6"] = epWANv6
+				}
+			}
+		}
+	}
+
+	if subpageReadOK == 0 {
+		return &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT .gch status pages returned no authenticated data"}
+	}
+	if snap.Optical == nil && snap.WAN == nil && snap.Uptime == nil && snap.Device == nil {
+		if loginConfirmed {
+			return safeParseErr("no recognizable ONT status fields found")
+		}
+		return &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication unconfirmed and no status fields parsed"}
+	}
+	return nil
 }
 
 func fetchGCHStatusPage(ctx context.Context, cli *whitelistedClient, ep string) (*clientResponse, map[string]string, bool, error) {
