@@ -122,7 +122,7 @@ Snapshot · AuditLog · Job · Notification
 | `IPSource` | kind(`interface`/`upnp_wan`/`http_echo`/`neighbor`/`static`), params | 获取 IP 的方式；`neighbor` 用于按 MAC 取其他设备的 IPv6 |
 | `DNSRecord` | provider, zone, name, type(A/AAAA/CNAME), source, ttl, owned_by | `owned_by` 指向 Exposure 或为空（手动 DDNS），避免两处互相覆盖 |
 | `Certificate` | domains, provider, not_after, storage, deploy_targets | 到期前 30 天自动续签 |
-| `Device` | name, kind(`ont`/`router`/`switch`/`host`/`client`), mac, ips, discovered_ips, hostname, vendor, source(`manual`/`discovered`), confirmed, adapter, capabilities, last_seen | 设备清单，也为流量分析提供「IP→设备名」。发现流程只写发现字段，不改写用户维护的名称、类型、备注和手动 IP。 |
+| `Device` | name, kind(`ont`/`router`/`switch`/`host`/`client`), mac, alias_macs, ips, discovered_ips, hostname, vendor, source(`manual`/`discovered`), confirmed, adapter, capabilities, last_seen | 设备清单，也为流量分析提供「IP→设备名」。发现流程只写发现字段，不改写用户维护的名称、类型、备注和手动 IP。 |
 | `Service` | device, name, scheme, host, port | 内网中的一个服务 |
 | `Exposure` | service, hostname, strategy, tls_mode, access, status | **核心实体**，见 §5.6 |
 | `FrpServer` / `FrpProxy` | 与 podux 一致 | 由共享的 frp 引擎包管理 |
