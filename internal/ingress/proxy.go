@@ -13,7 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	proxyproto "github.com/pires/go-proxyproto"
@@ -33,6 +33,17 @@ type compiledRoute struct {
 	access                string
 	basicAuthSecretID     string
 	proxy                 *httputil.ReverseProxy
+	// directCounter / frpCounter 指向 InboundStatsRegistry 中按 (route_id, listener_type) 持久保存的计数器，
+	// 路由重建后复用同一指针，热路径无需查 map 或加锁（M7 D2）。
+	directCounter *RouteCounter
+	frpCounter    *RouteCounter
+}
+
+func (r *compiledRoute) counterFor(isFRP bool) *RouteCounter {
+	if isFRP {
+		return r.frpCounter
+	}
+	return r.directCounter
 }
 
 type routeTable struct {
@@ -142,13 +153,24 @@ func stripClientForwardedHeaders(h http.Header) {
 }
 
 func (s *Service) newIngressHandler(listenerType string) http.Handler {
+	isFRP := listenerType == ListenerFRP
+	var unmatchedCtr *RouteCounter
+	if s.inboundStats != nil {
+		unmatchedCtr = s.inboundStats.UnmatchedCounter(listenerType)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := s.now()
-		rw := &accessLogResponseWriter{ResponseWriter: w, status: http.StatusOK}
+		ctr := unmatchedCtr
+		rw := newAccessLogResponseWriter(w, unmatchedCtr)
 		clientAddr, clientIPStr := parseClientIP(r.RemoteAddr)
 		reqHost := stripHostPortLower(r.Host)
 
 		defer func() {
+			status := int(rw.status.Load())
+			written := rw.bytes.Load()
+			if ctr != nil && !rw.hijacked.Load() {
+				ctr.recordResponse(status, false)
+			}
 			durMs := s.now().Sub(start).Milliseconds()
 			// M3a §4.4：访问日志只记录时间、监听类型、客户端 IP、Host、方法、路径（不含查询串）、状态码、字节数、耗时
 			s.accessLogger.Info("ingress access",
@@ -157,8 +179,8 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 				slog.String("host", reqHost),
 				slog.String("method", r.Method),
 				slog.String("path", r.URL.Path),
-				slog.Int("status", rw.status),
-				slog.Int64("bytes", rw.bytes),
+				slog.Int("status", status),
+				slog.Int64("bytes", written),
 				slog.Int64("duration_ms", durMs),
 			)
 		}()
@@ -181,6 +203,10 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 			http.Error(rw, "route not found", http.StatusNotFound)
 			return
 		}
+		if routeCtr := route.counterFor(isFRP); routeCtr != nil {
+			ctr = routeCtr
+			rw.counter = routeCtr
+		}
 
 		// 3. 访问控制策略校验
 		switch route.access {
@@ -200,7 +226,10 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 			return
 		}
 
-		// 4. 反向代理转发
+		// 4. 包装请求体并反向代理转发（M7 D2：仅在非空请求体时套入无锁计数包装器）
+		if ctr != nil && r.Body != nil && r.Body != http.NoBody {
+			r.Body = &countingReadCloser{ReadCloser: r.Body, bytesIn: &ctr.bytesIn}
+		}
 		route.proxy.ServeHTTP(rw, r)
 	})
 }
@@ -340,36 +369,43 @@ func extractClientIPString(remoteAddr string) string {
 	return s
 }
 
-// accessLogResponseWriter 记录状态码与写入字节数，同时完整透传 Flusher、Hijacker 与 Unwrap，
-// 保证 SSE 流式响应与 WebSocket 升级不受影响。
+// accessLogResponseWriter 以无锁原子方式记录状态码与响应体字节数，
+// 同时完整透传 Flusher、Hijacker 与 Unwrap，保证 SSE 流式响应与 WebSocket 升级不受影响，
+// 并在 Hijack() 成功后即时记入 ws_upgrades 并用 wsCountingConn 边传边计双向载荷（M7 D2）。
 type accessLogResponseWriter struct {
 	http.ResponseWriter
-	status      int
-	bytes       int64
-	wroteHeader bool
-	mu          sync.Mutex
+	counter     *RouteCounter
+	status      atomic.Int32
+	bytes       atomic.Int64
+	wroteHeader atomic.Bool
+	hijacked    atomic.Bool
+}
+
+func newAccessLogResponseWriter(w http.ResponseWriter, ctr *RouteCounter) *accessLogResponseWriter {
+	rw := &accessLogResponseWriter{
+		ResponseWriter: w,
+		counter:        ctr,
+	}
+	rw.status.Store(http.StatusOK)
+	return rw
 }
 
 func (w *accessLogResponseWriter) WriteHeader(code int) {
-	w.mu.Lock()
-	if !w.wroteHeader {
-		w.status = code
-		w.wroteHeader = true
+	if w.wroteHeader.CompareAndSwap(false, true) {
+		w.status.Store(int32(code))
 	}
-	w.mu.Unlock()
 	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *accessLogResponseWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	if !w.wroteHeader {
-		w.wroteHeader = true
-	}
-	w.mu.Unlock()
+	w.wroteHeader.Store(true)
 	n, err := w.ResponseWriter.Write(p)
-	w.mu.Lock()
-	w.bytes += int64(n)
-	w.mu.Unlock()
+	if n > 0 {
+		w.bytes.Add(int64(n))
+		if w.counter != nil {
+			w.counter.bytesOut.Add(int64(n))
+		}
+	}
 	return n, err
 }
 
@@ -384,7 +420,21 @@ func (w *accessLogResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) 
 	if !ok {
 		return nil, nil, fmt.Errorf("underlying ResponseWriter does not support Hijack")
 	}
-	return h.Hijack()
+	conn, brw, err := h.Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	if w.hijacked.CompareAndSwap(false, true) {
+		w.wroteHeader.Store(true)
+		w.status.Store(http.StatusSwitchingProtocols)
+		if w.counter != nil {
+			// 在升级发生的当分钟即刻记入 requests + ws_upgrades（不计入 status_*），无需等待长连接关闭。
+			w.counter.recordResponse(http.StatusSwitchingProtocols, true)
+			w.counter.activeWS.Add(1)
+			conn = &wsCountingConn{Conn: conn, ctr: w.counter}
+		}
+	}
+	return conn, brw, nil
 }
 
 func (w *accessLogResponseWriter) Unwrap() http.ResponseWriter {

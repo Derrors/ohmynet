@@ -77,7 +77,8 @@ type Service struct {
 	transportSecureNoAdmin     *http.Transport
 	transportSkipVerifyNoAdmin *http.Transport
 
-	routes atomic.Pointer[routeTable]
+	routes       atomic.Pointer[routeTable]
+	inboundStats *InboundStatsRegistry
 
 	authCacheMu       sync.RWMutex
 	authCache         map[string]string      // secretID -> stored JSON (user + bcrypt hash, never plaintext password)
@@ -143,6 +144,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		localAllIPsFn:     allIPsFn,
 		verifyBasicAuthFn: verifyFn,
 		basicAuthHMACKey:  hmacKey,
+		inboundStats:      NewInboundStatsRegistry(),
 		certStore:         NewCertStore(nowFn),
 		lanChecker:        NewLANChecker(prefixFn, cfg.LANPrefixCacheTTL, nowFn),
 		rateLimiter:       NewBasicAuthRateLimiter(nowFn),
@@ -231,6 +233,14 @@ func (s *Service) InvalidateSecretCache() {
 	s.authCacheMu.Unlock()
 }
 
+// DrainInboundStats 原子交换并取出自上次刷盘以来的全部非零入站路由增量（M7 D2/D4）。
+func (s *Service) DrainInboundStats() []InboundRouteDelta {
+	if s == nil || s.inboundStats == nil {
+		return nil
+	}
+	return s.inboundStats.SwapDeltas()
+}
+
 // ReloadRoutes 从数据库热重载全部已启用的入口路由表（不重启监听器，立即生效）。
 func (s *Service) ReloadRoutes(_ context.Context) error {
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
@@ -246,6 +256,7 @@ func (s *Service) ReloadRoutes(_ context.Context) error {
 		exact:     make(map[string]*compiledRoute),
 		wildcards: make(map[string]*compiledRoute),
 	}
+	activeKeys := make(map[RouteCounterKey]bool, len(recs)*2)
 
 	for _, rec := range recs {
 		if !rec.GetBool("enabled") {
@@ -265,6 +276,14 @@ func (s *Service) ReloadRoutes(_ context.Context) error {
 		}
 		skipVerify := rec.GetBool("upstream_tls_skip_verify")
 		allowAdmin := rec.GetBool("allow_admin_ui")
+		exposureID := extractExposureID(rec.GetString("owned_by"))
+		var directCtr, frpCtr *RouteCounter
+		if s.inboundStats != nil {
+			directCtr = s.inboundStats.GetOrCreate(rec.Id, ListenerDirect, exposureID)
+			frpCtr = s.inboundStats.GetOrCreate(rec.Id, ListenerFRP, exposureID)
+			activeKeys[RouteCounterKey{RouteID: rec.Id, ListenerType: ListenerDirect}] = true
+			activeKeys[RouteCounterKey{RouteID: rec.Id, ListenerType: ListenerFRP}] = true
+		}
 		cr := &compiledRoute{
 			id:                    rec.Id,
 			hostname:              host,
@@ -273,6 +292,8 @@ func (s *Service) ReloadRoutes(_ context.Context) error {
 			access:                access,
 			basicAuthSecretID:     strings.TrimSpace(rec.GetString("basic_auth")),
 			proxy:                 s.buildReverseProxy(targetURL, skipVerify, access == AccessBasicAuth, allowAdmin),
+			directCounter:         directCtr,
+			frpCounter:            frpCtr,
 		}
 		if strings.HasPrefix(host, "*.") {
 			next.wildcards[strings.TrimPrefix(host, "*.")] = cr
@@ -282,6 +303,9 @@ func (s *Service) ReloadRoutes(_ context.Context) error {
 		next.total++
 	}
 
+	if s.inboundStats != nil {
+		s.inboundStats.SetActiveKeys(activeKeys)
+	}
 	s.routes.Store(next)
 	s.InvalidateSecretCache()
 	return nil
