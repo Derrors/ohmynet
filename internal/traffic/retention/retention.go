@@ -48,13 +48,17 @@ func DefaultConfig() Config {
 
 // CleanupResult 记录单次清理删除的明细行数。
 type CleanupResult struct {
-	MinuteStatsDeleted   int64
-	MinuteDimDeleted     int64
-	MinuteCountryDeleted int64
-	HourlyStatsDeleted   int64
-	HourlyDimDeleted     int64
-	HourlyCountryDeleted int64
-	Checkpointed         bool
+	MinuteStatsDeleted         int64
+	MinuteDimDeleted           int64
+	MinuteCountryDeleted       int64
+	InboundRouteMinuteDeleted  int64
+	InboundTunnelMinuteDeleted int64
+	HourlyStatsDeleted         int64
+	HourlyDimDeleted           int64
+	HourlyCountryDeleted       int64
+	InboundRouteHourlyDeleted  int64
+	InboundTunnelHourlyDeleted int64
+	Checkpointed               bool
 }
 
 // Service 负责定时与按需清理过期的分钟级和小时级统计行。
@@ -211,7 +215,9 @@ func (s *Service) RunCleanupForce(ctx context.Context, minuteDays, hourlyDays in
 	}
 
 	totalDeleted := res.MinuteStatsDeleted + res.MinuteDimDeleted + res.MinuteCountryDeleted +
-		res.HourlyStatsDeleted + res.HourlyDimDeleted + res.HourlyCountryDeleted
+		res.InboundRouteMinuteDeleted + res.InboundTunnelMinuteDeleted +
+		res.HourlyStatsDeleted + res.HourlyDimDeleted + res.HourlyCountryDeleted +
+		res.InboundRouteHourlyDeleted + res.InboundTunnelHourlyDeleted
 	if totalDeleted > checkpointThresholdRows {
 		// 不在写锁下执行全库 VACUUM（会导致长时间阻塞流量刷盘），改为非阻塞被动 WAL checkpoint + PRAGMA optimize。
 		if err := s.db.CheckpointPassive(ctx); err != nil {
@@ -255,7 +261,7 @@ func (s *Service) deleteTableInBatches(ctx context.Context, table, timeCol, cuto
 	return total, nil
 }
 
-// DeleteOldMinuteStats 仅清理分钟级事实表（minute_stats / minute_dim_stats / minute_country_stats），
+// DeleteOldMinuteStats 仅清理分钟级事实表（出站与 M7 入站分钟表），
 // 绝不触碰小时级事实表（与 neko-master retention.test.ts 一致）。
 func (s *Service) DeleteOldMinuteStats(ctx context.Context, cutoffISO string, out *CleanupResult) error {
 	minuteCutoff := cutoffISO
@@ -274,15 +280,25 @@ func (s *Service) DeleteOldMinuteStats(ctx context.Context, cutoffISO string, ou
 	if err != nil {
 		return err
 	}
+	d4, err := s.deleteTableInBatches(ctx, "inbound_route_minute_stats", "minute", minuteCutoff)
+	if err != nil {
+		return err
+	}
+	d5, err := s.deleteTableInBatches(ctx, "inbound_tunnel_minute_stats", "minute", minuteCutoff)
+	if err != nil {
+		return err
+	}
 	if out != nil {
 		out.MinuteDimDeleted = d1
 		out.MinuteCountryDeleted = d2
 		out.MinuteStatsDeleted = d3
+		out.InboundRouteMinuteDeleted = d4
+		out.InboundTunnelMinuteDeleted = d5
 	}
 	return nil
 }
 
-// DeleteOldHourlyStats 清理小时级事实表（hourly_stats / hourly_dim_stats / hourly_country_stats）。
+// DeleteOldHourlyStats 清理小时级事实表（出站与 M7 入站小时表）。
 func (s *Service) DeleteOldHourlyStats(ctx context.Context, cutoffHour string, out *CleanupResult) error {
 	hourCutoff := cutoffHour
 	if len(cutoffHour) >= 13 {
@@ -300,10 +316,20 @@ func (s *Service) DeleteOldHourlyStats(ctx context.Context, cutoffHour string, o
 	if err != nil {
 		return err
 	}
+	d4, err := s.deleteTableInBatches(ctx, "inbound_route_hourly_stats", "hour", hourCutoff)
+	if err != nil {
+		return err
+	}
+	d5, err := s.deleteTableInBatches(ctx, "inbound_tunnel_hourly_stats", "hour", hourCutoff)
+	if err != nil {
+		return err
+	}
 	if out != nil {
 		out.HourlyDimDeleted = d1
 		out.HourlyCountryDeleted = d2
 		out.HourlyStatsDeleted = d3
+		out.InboundRouteHourlyDeleted = d4
+		out.InboundTunnelHourlyDeleted = d5
 	}
 	return nil
 }
