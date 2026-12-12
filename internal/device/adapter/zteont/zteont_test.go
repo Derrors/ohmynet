@@ -1662,8 +1662,14 @@ func TestZTEONTReviewONT5RootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = adp.ReadSnapshot(context.Background())
-		if !errors.Is(err, ErrCrossHostRedirect) {
-			t.Fatalf("expected ErrCrossHostRedirect for non-whitelisted menu redirect, got %v", err)
+		if !errors.Is(err, ErrDisallowedSameOriginRedirect) {
+			t.Fatalf("qa.md A4 #2: expected ErrDisallowedSameOriginRedirect for non-whitelisted same-origin redirect, got %v", err)
+		}
+		if errors.Is(err, ErrCrossHostRedirect) {
+			t.Fatalf("qa.md A4 #2: same-origin redirect must not be ErrCrossHostRedirect, got %v", err)
+		}
+		if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryUnsupportedFirmware {
+			t.Fatalf("qa.md A4 #2: expected unsupported_firmware for disallowed same-origin redirect, got %q (err=%v)", got, err)
 		}
 		if targetHit.Load() {
 			t.Fatal("must never follow non-whitelisted redirect")
@@ -1691,6 +1697,285 @@ func TestZTEONTReviewONT5RootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
 		}
 		if !foundBlocked {
 			t.Fatalf("expected blocked redirect capture file in %s", capDir)
+		}
+	})
+}
+
+// TestZTEONTReviewA4UnicomRedirectAndCaptureScrubbing 完整覆盖 qa.md A4 #1–#5：
+//  1. GET /unicom.html 禁止直接调用，仅允许 POST /menu.gch 返回同源 302 且 Location 恰好为 /unicom.html（无 query）时跟进；
+//  2. 拒绝同源重定向返回独立错误 ErrDisallowedSameOriginRedirect 并归类为 unsupported_firmware（非 ErrCrossHostRedirect / unreachable）；
+//  3. MaxSessionRequests=5 精确执行 5 步：GET / -> POST / -> POST /menu.gch -> 302 GET /unicom.html -> POST / [logout]；
+//  4. ScrubCaptureBytes 额外覆盖正文中的序列号、LOID、MAC、WAN IPv4/IPv6 与 HTML 表格单元格脱敏。
+func TestZTEONTReviewA4UnicomRedirectAndCaptureScrubbing(t *testing.T) {
+	// 1. 禁止直接 GET /unicom.html（无论是否带 query）
+	t.Run("direct_get_unicom_html_forbidden", func(t *testing.T) {
+		for _, target := range []string{"/unicom.html", "/unicom.html?a=1"} {
+			if err := ValidateRequestTarget(http.MethodGet, target); !errors.Is(err, ErrEndpointNotAllowed) {
+				t.Fatalf("expected direct GET %s rejected with ErrEndpointNotAllowed, got %v", target, err)
+			}
+		}
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		cli, err := newWhitelistedClient(netx.NewManager(netx.Config{}), srv.URL, 0, "", true, true, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cli.do(context.Background(), http.MethodGet, "/unicom.html", nil, nil); !errors.Is(err, ErrEndpointNotAllowed) {
+			t.Fatalf("expected cli.do direct GET /unicom.html rejected, got %v", err)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 wire hits for direct GET /unicom.html, got %d", hits.Load())
+		}
+	})
+
+	// 2. 各种非法跳转至 /unicom.html 的反向测试（带 query、非 302、非 POST /menu.gch 来源、跨主机）
+	t.Run("unicom_redirect_negative_cases", func(t *testing.T) {
+		evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer evilSrv.Close()
+
+		cases := []struct {
+			name           string
+			fromRootGet    bool
+			statusCode     int
+			location       string
+			wantSameOrigin bool
+			wantCrossHost  bool
+			wantCategory   string
+		}{
+			{"menu_302_with_query", false, http.StatusFound, "/unicom.html?tab=status", true, false, adapter.ErrCategoryUnsupportedFirmware},
+			{"menu_301_not_302", false, http.StatusMovedPermanently, "/unicom.html", true, false, adapter.ErrCategoryUnsupportedFirmware},
+			{"menu_303_not_302", false, http.StatusSeeOther, "/unicom.html", true, false, adapter.ErrCategoryUnsupportedFirmware},
+			{"root_get_302_to_unicom", true, http.StatusFound, "/unicom.html", true, false, adapter.ErrCategoryUnsupportedFirmware},
+			{"menu_302_cross_host", false, http.StatusFound, evilSrv.URL + "/unicom.html", false, true, adapter.ErrCategoryUnreachable},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var unicomHits atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					raw, _ := io.ReadAll(r.Body)
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
+						if tc.fromRootGet {
+							http.Redirect(w, r, tc.location, tc.statusCode)
+							return
+						}
+						_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+					case r.Method == http.MethodPost && r.URL.Path == "/" && r.URL.RawQuery == "":
+						if string(raw) == gchRootLogoutFormEncoded {
+							_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+							return
+						}
+						http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_NEG_SID", Path: "/"})
+						_, _ = w.Write(loadFixture(t, "gch_root_portal_menu.html"))
+					case r.Method == http.MethodPost && r.URL.Path == "/menu.gch":
+						http.Redirect(w, r, tc.location, tc.statusCode)
+					case r.URL.Path == "/unicom.html":
+						unicomHits.Add(1)
+						_, _ = w.Write([]byte("<html>should not be reached</html>"))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				adp, err := NewAdapter(Config{
+					NetMgr:               netx.NewManager(netx.Config{}),
+					Address:              srv.URL,
+					Username:             "user",
+					Password:             "sandbox-ont-pass",
+					FirmwareFamily:       FirmwareFamilyGCH,
+					LoginPath:            "/",
+					allowLoopbackForTest: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = adp.ReadSnapshot(context.Background())
+				if tc.wantSameOrigin {
+					if !errors.Is(err, ErrDisallowedSameOriginRedirect) || errors.Is(err, ErrCrossHostRedirect) {
+						t.Fatalf("expected ErrDisallowedSameOriginRedirect (not CrossHost), got %v", err)
+					}
+				}
+				if tc.wantCrossHost {
+					if !errors.Is(err, ErrCrossHostRedirect) || errors.Is(err, ErrDisallowedSameOriginRedirect) {
+						t.Fatalf("expected ErrCrossHostRedirect (not SameOrigin), got %v", err)
+					}
+				}
+				if gotCat := adapter.ErrorCategory(err); gotCat != tc.wantCategory {
+					t.Fatalf("error category mismatch: got %q want %q (err=%v)", gotCat, tc.wantCategory, err)
+				}
+				if unicomHits.Load() != 0 {
+					t.Fatalf("forbidden redirect reached /unicom.html (%d hits)", unicomHits.Load())
+				}
+			})
+		}
+	})
+
+	// 3. 精确 5 步序列（MaxSessionRequests=5）：
+	//    GET / -> POST / -> POST /menu.gch (302) -> GET /unicom.html (200) -> POST / [logout] (200)
+	t.Run("exact_five_step_menu_redirect_to_unicom_and_scrubbed_capture", func(t *testing.T) {
+		var (
+			mu            sync.Mutex
+			wireSeq       []string
+			unicomReferer string
+			logoutBody    string
+		)
+		// 使用保留网段、02:00:00:... 本地管理 MAC 与占位序列号构造含敏感形态的合成 unicom.html
+		unicomHTML := `<html><body>
+<table>
+<tr><td>设备序列号</td><td>ZTEG0000ABCD</td></tr>
+<tr><td>LOID</td><td>SANDBOX_LOID_990011</td></tr>
+<tr><td>MAC地址</td><td>02:00:00:12:34:56</td></tr>
+<tr><td>WAN IP</td><td>198.51.100.77</td></tr>
+<tr><td>WAN IPv6</td><td>2001:db8:abcd::42/64</td></tr>
+</table>
+<a href="getpage.gch?pid=1002&nextpage=status_dev_info_t.gch">设备信息</a>
+</body></html>`
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			wireSeq = append(wireSeq, r.Method+" "+r.URL.RequestURI())
+			mu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
+				_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/" && r.URL.RawQuery == "":
+				if string(raw) == gchRootLogoutFormEncoded {
+					mu.Lock()
+					logoutBody = string(raw)
+					mu.Unlock()
+					_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+					return
+				}
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_5STEP_SID", Path: "/"})
+				_, _ = w.Write(loadFixture(t, "gch_root_portal_menu.html"))
+			case r.Method == http.MethodPost && r.URL.Path == "/menu.gch":
+				if string(raw) != gchStatusMenuFormEncoded {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				http.Redirect(w, r, "/unicom.html", http.StatusFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/unicom.html" && r.URL.RawQuery == "":
+				mu.Lock()
+				unicomReferer = r.Header.Get("Referer")
+				mu.Unlock()
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = w.Write([]byte(unicomHTML))
+			default:
+				t.Errorf("unexpected extra wire request: %s %s", r.Method, r.URL.RequestURI())
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		capDir := filepath.Join(t.TempDir(), "captures")
+		var logBuf bytes.Buffer
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "sandbox-ont-pass",
+			FirmwareFamily:       FirmwareFamilyGCH,
+			LoginPath:            "/",
+			MaxSessionRequests:   5,
+			CaptureDir:           capDir,
+			Logger:               slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})),
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = adp.ReadSnapshot(context.Background())
+		if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryAuthFailed {
+			t.Fatalf("expected fail-closed auth_failed when budget=5 stops before status subpages, got %q (err=%v)", got, err)
+		}
+
+		mu.Lock()
+		gotSeq := append([]string(nil), wireSeq...)
+		gotRef := unicomReferer
+		gotOut := logoutBody
+		mu.Unlock()
+
+		wantSeq := []string{"GET /", "POST /", "POST /menu.gch", "GET /unicom.html", "POST /"}
+		if strings.Join(gotSeq, "|") != strings.Join(wantSeq, "|") {
+			t.Fatalf("5-step wire sequence mismatch:\ngot:  %v\nwant: %v", gotSeq, wantSeq)
+		}
+		if gotRef != srv.URL+"/menu.gch" {
+			t.Fatalf("GET /unicom.html Referer mismatch: got %q want %q", gotRef, srv.URL+"/menu.gch")
+		}
+		if gotOut != gchRootLogoutFormEncoded {
+			t.Fatalf("POST / logout body mismatch: got %q", gotOut)
+		}
+
+		logs := logBuf.String()
+		for _, wantPart := range []string{"total_requests=5", "POST /menu.gch -> 302", "GET /unicom.html -> 200", "POST / [logout] -> 200"} {
+			if !strings.Contains(logs, wantPart) {
+				t.Fatalf("expected %q in session summary log, got:\n%s", wantPart, logs)
+			}
+		}
+
+		// 验证 unicom.html 抓包存在（0600），敏感字段全部脱敏，且菜单链接保留
+		entries, err := os.ReadDir(capDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundUnicom := false
+		for _, ent := range entries {
+			if strings.Contains(ent.Name(), "GET_unicom_html") {
+				foundUnicom = true
+				info, _ := ent.Info()
+				if info.Mode().Perm() != 0o600 {
+					t.Fatalf("expected 0600 perm on %s, got %04o", ent.Name(), info.Mode().Perm())
+				}
+				content, _ := os.ReadFile(filepath.Join(capDir, ent.Name()))
+				s := string(content)
+				for _, leaked := range []string{"ZTEG0000ABCD", "SANDBOX_LOID_990011", "02:00:00:12:34:56", "198.51.100.77", "2001:db8:abcd::42"} {
+					if strings.Contains(s, leaked) {
+						t.Fatalf("unicom.html capture leaked %q:\n%s", leaked, s)
+					}
+				}
+				if !strings.Contains(s, "getpage.gch?pid=1002&nextpage=status_dev_info_t.gch") {
+					t.Fatalf("unicom.html capture over-scrubbed menu link:\n%s", s)
+				}
+			}
+		}
+		if !foundUnicom {
+			t.Fatalf("expected GET_unicom_html capture file in %s", capDir)
+		}
+	})
+
+	// 4. ScrubCaptureBytes 针对序列号、LOID、MAC、IPv4/IPv6 与保留非敏感文本的回归单测
+	t.Run("scrub_serial_loid_mac_wan_ips_without_overscrub", func(t *testing.T) {
+		raw := []byte(`<script>
+var devMac = "02-00-00-AA-BB-CC";
+var gponSn = "ZTEG99887766";
+document.getElementById("WanIPv4").innerHTML = "203.0.113.88";
+document.getElementById("WanIPv6").innerHTML = "2001:db8:1234::5/64";
+var mask = "255.255.255.0";
+var loopback = "127.0.0.1";
+var unspec = "0.0.0.0";
+var v6loop = "::1";
+var link = "getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch";
+</script>`)
+		got := string(ScrubCaptureBytes(raw))
+		for _, sec := range []string{"02-00-00-AA-BB-CC", "ZTEG99887766", "203.0.113.88", "2001:db8:1234::5"} {
+			if strings.Contains(got, sec) {
+				t.Fatalf("ScrubCaptureBytes leaked %q in:\n%s", sec, got)
+			}
+		}
+		for _, keep := range []string{"255.255.255.0", "127.0.0.1", "0.0.0.0", "::1", "pon_status_link_info_t.gch"} {
+			if !strings.Contains(got, keep) {
+				t.Fatalf("ScrubCaptureBytes over-scrubbed %q in:\n%s", keep, got)
+			}
 		}
 	})
 }

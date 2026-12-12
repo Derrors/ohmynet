@@ -30,17 +30,23 @@ var (
 	uptimeDHMRe   = regexp.MustCompile(`(?i)(?:(\d+)\s*(?:days?|d|天))?\s*(?:(\d+)\s*(?:hours?|hrs?|h|小时|时))?\s*(?:(\d+)\s*(?:minutes?|mins?|m|分|分钟))?\s*(?:(\d+)\s*(?:seconds?|secs?|s|秒))?`)
 	floatExtract  = regexp.MustCompile(`[-+]?\d+(?:\.\d+)?`)
 
-	// qa.md A1 #3 & review-ont-1 #5：落盘前强制脱敏的敏感字段名匹配规则。
-	captureSensitiveKeyRe = regexp.MustCompile(`(?i)pass|pwd|psk|key|secret|token|checktoken|randomnum|username|user_name|loid|serial|sn$`)
-	captureParaPairRe     = regexp.MustCompile(`(?is)(<ParaName>\s*([^<]{1,128}?)\s*</ParaName>\s*<ParaValue>)([^<]*)(</ParaValue>)`)
-	captureXMLTagRe       = regexp.MustCompile(`(?is)<([A-Za-z_][A-Za-z0-9_.:-]{0,127})>([^<]*)</([A-Za-z_][A-Za-z0-9_.:-]{0,127})>`)
-	captureTransferRe     = regexp.MustCompile(`(?is)(Transfer_meaning\(\s*['"]([^'"]{1,128})['"]\s*,\s*['"])([^'"]*)(['"]\s*\))`)
-	captureInputRe        = regexp.MustCompile(`(?is)(<input\b[^>]*\b(?:id|name)\s*=\s*["']([^"']{1,128})["'][^>]*\bvalue\s*=\s*["'])([^"']*)(["'])`)
-	captureInputRevRe     = regexp.MustCompile(`(?is)(<input\b[^>]*\bvalue\s*=\s*["'])([^"']*)(["'][^>]*\b(?:id|name)\s*=\s*["']([^"']{1,128})["'])`)
-	captureJSONKVRe       = regexp.MustCompile(`(?i)("([^"]{1,128})"\s*:\s*")((?:\\.|[^"\\])*)(")`)
-	captureJSGetElemValRe = regexp.MustCompile(`(?i)((?:getElementById|getObj)\(\s*['"]([^'"]{1,128})['"]\s*\)\s*\.value\s*=\s*['"])([^'"]*)(['"])`)
-	captureJSVarStrRe     = regexp.MustCompile(`(?i)(\b(?:var|let|const)\s+([A-Za-z_$][A-Za-z0-9_$]{0,127})\s*=\s*['"])([^'"]*)(['"])`)
-	captureJSVarNumRe     = regexp.MustCompile(`(?i)(\b(?:var|let|const)\s+([A-Za-z_$][A-Za-z0-9_$]{0,127})\s*=\s*)(\d{4,})\b`)
+	// qa.md A1 #3、review-ont-1 #5 & qa.md A4 #5：落盘前强制脱敏的敏感字段名与值形态规则。
+	captureSensitiveKeyRe  = regexp.MustCompile(`(?i)pass|pwd|psk|key|secret|token|checktoken|randomnum|username|user_name|loid|serial|gpon_?sn|pon_?sn|dev_?sn|sn$|macaddr|mac_addr|_mac$|^mac$|wan_?ip|ip_?addr|ipv4|ipv6|gateway|dns|序列号|设备标识`)
+	captureParaPairRe      = regexp.MustCompile(`(?is)(<ParaName>\s*([^<]{1,128}?)\s*</ParaName>\s*<ParaValue>)([^<]*)(</ParaValue>)`)
+	captureXMLTagRe        = regexp.MustCompile(`(?is)<([A-Za-z_][A-Za-z0-9_.:-]{0,127})>([^<]*)</([A-Za-z_][A-Za-z0-9_.:-]{0,127})>`)
+	captureTransferRe      = regexp.MustCompile(`(?is)(Transfer_meaning\(\s*['"]([^'"]{1,128})['"]\s*,\s*['"])([^'"]*)(['"]\s*\))`)
+	captureInputRe         = regexp.MustCompile(`(?is)(<input\b[^>]*\b(?:id|name)\s*=\s*["']([^"']{1,128})["'][^>]*\bvalue\s*=\s*["'])([^"']*)(["'])`)
+	captureInputRevRe      = regexp.MustCompile(`(?is)(<input\b[^>]*\bvalue\s*=\s*["'])([^"']*)(["'][^>]*\b(?:id|name)\s*=\s*["']([^"']{1,128})["'])`)
+	captureJSONKVRe        = regexp.MustCompile(`(?i)("([^"]{1,128})"\s*:\s*")((?:\\.|[^"\\])*)(")`)
+	captureJSGetElemValRe  = regexp.MustCompile(`(?i)((?:getElementById|getObj)\(\s*['"]([^'"]{1,128})['"]\s*\)\s*\.value\s*=\s*['"])([^'"]*)(['"])`)
+	captureJSGetElemHTMLRe = regexp.MustCompile(`(?i)((?:getElementById|getObj)\(\s*['"]([^'"]{1,128})['"]\s*\)\s*\.(?:innerHTML|innerText)\s*=\s*['"])([^'"]*)(['"])`)
+	captureJSVarStrRe      = regexp.MustCompile(`(?i)(\b(?:var|let|const)\s+([A-Za-z_$][A-Za-z0-9_$]{0,127})\s*=\s*['"])([^'"]*)(['"])`)
+	captureJSVarNumRe      = regexp.MustCompile(`(?i)(\b(?:var|let|const)\s+([A-Za-z_$][A-Za-z0-9_$]{0,127})\s*=\s*)(\d{4,})\b`)
+	captureHTMLTableCellRe = regexp.MustCompile(`(?is)(<td[^>]*>\s*([^<]{1,64}?)\s*</td>\s*<td[^>]*>\s*)([^<]+?)(\s*</td>)`)
+	captureMACLiteralRe    = regexp.MustCompile(`(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b`)
+	captureZTESNLiteralRe  = regexp.MustCompile(`\bZTEG[0-9A-Za-z]{6,16}\b`)
+	captureIPv4LiteralRe   = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
+	captureIPv6LiteralRe   = regexp.MustCompile(`(?i)(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:/\d{1,3})?`)
 
 	// 经典 .gch（含运营商定制 JS 动态表单）解析正则（review-ont-1 #3）。
 	gchJSElemAssignRe = regexp.MustCompile(`(?i)(?:getElementById|getObj)\(\s*['"]([A-Za-z_][A-Za-z0-9_]{0,63})['"]\s*\)\s*\.value\s*=\s*['"]([^'"]{0,256})['"]`)
@@ -145,6 +151,14 @@ func ScrubCaptureBytes(raw []byte) []byte {
 		return sub[1] + "[scrubbed]" + sub[4]
 	})
 
+	s = captureJSGetElemHTMLRe.ReplaceAllStringFunc(s, func(match string) string {
+		sub := captureJSGetElemHTMLRe.FindStringSubmatch(match)
+		if len(sub) != 5 || !captureSensitiveKeyRe.MatchString(strings.TrimSpace(sub[2])) {
+			return match
+		}
+		return sub[1] + "[scrubbed]" + sub[4]
+	})
+
 	s = captureJSVarStrRe.ReplaceAllStringFunc(s, func(match string) string {
 		sub := captureJSVarStrRe.FindStringSubmatch(match)
 		if len(sub) != 5 || !captureSensitiveKeyRe.MatchString(strings.TrimSpace(sub[2])) {
@@ -159,6 +173,47 @@ func ScrubCaptureBytes(raw []byte) []byte {
 			return match
 		}
 		return sub[1] + `"[scrubbed]"`
+	})
+
+	s = captureHTMLTableCellRe.ReplaceAllStringFunc(s, func(match string) string {
+		sub := captureHTMLTableCellRe.FindStringSubmatch(match)
+		if len(sub) != 5 {
+			return match
+		}
+		label := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sub[2]), ":"))
+		label = strings.TrimSuffix(label, "：")
+		if !captureSensitiveKeyRe.MatchString(label) {
+			return match
+		}
+		return sub[1] + "[scrubbed]" + sub[4]
+	})
+
+	// qa.md A4 #5：正文任意位置出现的 MAC、ZTE 序列号、非回环 IPv4 与 IPv6 字面量一律落盘前脱敏。
+	s = captureMACLiteralRe.ReplaceAllString(s, "[scrubbed-mac]")
+	s = captureZTESNLiteralRe.ReplaceAllString(s, "[scrubbed-sn]")
+	s = captureIPv4LiteralRe.ReplaceAllStringFunc(s, func(match string) string {
+		addr, err := netip.ParseAddr(match)
+		if err != nil || !addr.Is4() {
+			return match
+		}
+		if addr.IsUnspecified() || addr.IsLoopback() || addr.As4()[0] == 255 {
+			return match
+		}
+		return "[scrubbed-ipv4]"
+	})
+	s = captureIPv6LiteralRe.ReplaceAllStringFunc(s, func(match string) string {
+		addrPart := match
+		if slash := strings.IndexByte(match, '/'); slash >= 0 {
+			addrPart = match[:slash]
+		}
+		addr, err := netip.ParseAddr(addrPart)
+		if err != nil || !addr.Is6() {
+			return match
+		}
+		if addr.IsUnspecified() || addr.IsLoopback() {
+			return match
+		}
+		return "[scrubbed-ipv6]"
 	})
 
 	return []byte(s)

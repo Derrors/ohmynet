@@ -487,7 +487,7 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 func fetchLuaStatusPage(ctx context.Context, cli *whitelistedClient, ep string) (*clientResponse, map[string]string, bool, error) {
 	resp, err := cli.do(ctx, http.MethodGet, ep, nil, nil)
 	if err != nil {
-		if errors.Is(err, ErrCrossHostRedirect) || errors.Is(err, ErrEndpointNotAllowed) {
+		if errors.Is(err, ErrCrossHostRedirect) || errors.Is(err, ErrDisallowedSameOriginRedirect) || errors.Is(err, ErrEndpointNotAllowed) {
 			return nil, nil, false, err
 		}
 		cat := adapter.ErrorCategory(err)
@@ -666,10 +666,14 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT status menu request rejected"}
 		}
 		if isRedirectedToLogin(menuResp) || isGCHLoginPage(menuResp.Body) || looksLikeLoginPage(menuResp.Body) || looksLikeSessionTimeout(menuResp.Body, nil) {
-			shouldLogout = false
+			// 登录已建会话，保留 S8 defer 登出照常执行以防会话残留（qa.md A4）。
 			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT status menu redirected to login page"}
 		}
-		cli.setAuthenticated("/menu.gch")
+		if menuResp.FinalURL != nil && menuResp.FinalURL.EscapedPath() == "/unicom.html" {
+			cli.setAuthenticated("/unicom.html")
+		} else {
+			cli.setAuthenticated("/menu.gch")
+		}
 	}
 
 	snap := &adapter.ONTSnapshot{
@@ -766,7 +770,7 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 func fetchGCHStatusPage(ctx context.Context, cli *whitelistedClient, ep string) (*clientResponse, map[string]string, bool, error) {
 	resp, err := cli.do(ctx, http.MethodGet, ep, nil, nil)
 	if err != nil {
-		if errors.Is(err, ErrCrossHostRedirect) || errors.Is(err, ErrEndpointNotAllowed) {
+		if errors.Is(err, ErrCrossHostRedirect) || errors.Is(err, ErrDisallowedSameOriginRedirect) || errors.Is(err, ErrEndpointNotAllowed) {
 			return nil, nil, false, err
 		}
 		cat := adapter.ErrorCategory(err)

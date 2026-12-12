@@ -43,11 +43,33 @@ var (
 	ErrEndpointNotAllowed = errors.New("zte-ont endpoint is not in the read-only whitelist")
 	// ErrInvalidAddress 表示光猫管理地址不是合法的私网 IP 或 http(s)://<私网 IP>[:端口]（M5 §4.2）。
 	ErrInvalidAddress = errors.New("invalid ONT management address")
-	// ErrCrossHostRedirect 表示光猫返回了指向其他主机/端口或非白名单端点的重定向（M5 D7）。
-	ErrCrossHostRedirect = errors.New("ONT cross-host or non-whitelisted redirect is forbidden")
+	// ErrCrossHostRedirect 表示光猫返回了指向其他主机/端口或非法源的重定向（M5 D7）。
+	ErrCrossHostRedirect = errors.New("ONT cross-host redirect is forbidden")
+	// ErrDisallowedSameOriginRedirect 表示光猫返回了指向同源但不在只读白名单内路径的重定向（qa.md A4 #2，归类为 unsupported_firmware）。
+	ErrDisallowedSameOriginRedirect = errors.New("ONT same-origin redirect to non-whitelisted path is forbidden")
 	// ErrRequestBudgetExceeded 表示单次光猫会话请求数达到安全上限（qa.md A1 #5）。
 	ErrRequestBudgetExceeded = errors.New("ONT per-session request budget exceeded")
 )
+
+// categorizedError 同时携带包内 sentinel 错误与标准 AdapterError，便于 errors.Is 与 adapter.ErrorCategory 同时生效。
+type categorizedError struct {
+	sentinel error
+	adapter  *adapter.AdapterError
+}
+
+func (e *categorizedError) Error() string {
+	if e == nil || e.adapter == nil {
+		return ""
+	}
+	return e.adapter.Error()
+}
+
+func (e *categorizedError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	return []error{e.sentinel, e.adapter}
+}
 
 // allowedLuaStatusTags 仅允许读取只读状态 XML 标签（绝不含 WLAN、配置备份/恢复、升级、重启或任何写标签）。
 var allowedLuaStatusTags = map[string]bool{
@@ -534,6 +556,14 @@ func newWhitelistedClient(
 		return nil, err
 	}
 
+	wc := &whitelistedClient{
+		baseURL:       baseURL,
+		targetIP:      targetIP,
+		allowLoopback: allowLoopbackForTest,
+		reqBudget:     maxRequests,
+		stats:         make(map[string]*adapter.EndpointCallStat),
+	}
+
 	httpCli := netMgr.NewHTTPClient(netx.HTTPClientOptions{
 		Timeout:            timeout,
 		SourceV4:           srcV4,
@@ -547,11 +577,11 @@ func newWhitelistedClient(
 			return nil
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 2 {
-				return ErrCrossHostRedirect
-			}
 			if !sameOrigin(baseURL, req.URL) {
 				return ErrCrossHostRedirect
+			}
+			if len(via) >= 2 {
+				return ErrDisallowedSameOriginRedirect
 			}
 			target := req.URL.EscapedPath()
 			if target == "" {
@@ -560,22 +590,72 @@ func newWhitelistedClient(
 			if req.URL.RawQuery != "" {
 				target += "?" + req.URL.RawQuery
 			}
-			if err := ValidateRequestTarget(req.Method, target); err != nil {
-				return ErrCrossHostRedirect
+			menuUnicomHop := isAllowedMenuUnicomRedirect(req, via)
+			if !menuUnicomHop {
+				if err := ValidateRequestTarget(req.Method, target); err != nil {
+					return ErrDisallowedSameOriginRedirect
+				}
+			}
+			if err := wc.reserveBudget(false); err != nil {
+				return err
+			}
+			if len(via) > 0 && via[len(via)-1] != nil && via[len(via)-1].URL != nil {
+				prev := via[len(via)-1]
+				prevTarget := prev.URL.EscapedPath()
+				if prevTarget == "" {
+					prevTarget = "/"
+				}
+				if prev.URL.RawQuery != "" {
+					prevTarget += "?" + prev.URL.RawQuery
+				}
+				statusCode := 0
+				if req.Response != nil {
+					statusCode = req.Response.StatusCode
+				}
+				wc.recordStat(prev.Method, prevTarget, statusCode)
+			}
+			if menuUnicomHop {
+				if ref := wc.refererHeader("/menu.gch"); ref != "" {
+					req.Header.Set("Referer", ref)
+				}
 			}
 			return nil
 		},
 	})
 	httpCli.Jar = jar
+	wc.httpClient = httpCli
 
-	return &whitelistedClient{
-		baseURL:       baseURL,
-		targetIP:      targetIP,
-		httpClient:    httpCli,
-		allowLoopback: allowLoopbackForTest,
-		reqBudget:     maxRequests,
-		stats:         make(map[string]*adapter.EndpointCallStat),
-	}, nil
+	return wc, nil
+}
+
+// isAllowedMenuUnicomRedirect 按 qa.md A4 #1 严格校验：仅当 POST /menu.gch 返回同源 HTTP 302 且
+// Location 恰好为 /unicom.html（不带任何 query 或 fragment）时才允许跟进 GET /unicom.html；
+// 不允许单独直接 GET /unicom.html，也不允许从其他来源或非 302 跳转到 /unicom.html。
+func isAllowedMenuUnicomRedirect(req *http.Request, via []*http.Request) bool {
+	if len(via) != 1 || req == nil || req.Response == nil {
+		return false
+	}
+	if req.Response.StatusCode != http.StatusFound {
+		return false
+	}
+	prev := via[0]
+	if prev == nil || !strings.EqualFold(prev.Method, http.MethodPost) || prev.URL == nil {
+		return false
+	}
+	if prev.URL.EscapedPath() != "/menu.gch" || prev.URL.RawQuery != "" {
+		return false
+	}
+	if !strings.EqualFold(req.Method, http.MethodGet) || req.URL == nil {
+		return false
+	}
+	if req.URL.EscapedPath() != "/unicom.html" || req.URL.RawQuery != "" || req.URL.Fragment != "" {
+		return false
+	}
+	rawLoc := strings.TrimSpace(req.Response.Header.Get("Location"))
+	if rawLoc == "" || strings.ContainsAny(rawLoc, "?#") {
+		return false
+	}
+	return true
 }
 
 func isLogoutTarget(method, pathWithQuery, encodedForm string) bool {
@@ -823,8 +903,20 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 			statusCode = resp.StatusCode
 		}
 		c.recordStat(method, statTarget, statusCode)
-		if errors.Is(err, ErrCrossHostRedirect) && resp != nil && c.captureDir != "" {
+		if (errors.Is(err, ErrCrossHostRedirect) || errors.Is(err, ErrDisallowedSameOriginRedirect)) && resp != nil && c.captureDir != "" {
 			c.writeBlockedRedirectCapture(method, finalTarget, resp)
+		}
+		if errors.Is(err, ErrDisallowedSameOriginRedirect) {
+			return nil, &categorizedError{
+				sentinel: ErrDisallowedSameOriginRedirect,
+				adapter: &adapter.AdapterError{
+					Category: adapter.ErrCategoryUnsupportedFirmware,
+					Message:  "ONT redirected to an unsupported same-origin path",
+				},
+			}
+		}
+		if errors.Is(err, ErrRequestBudgetExceeded) {
+			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: "ONT per-session request budget exceeded"}
 		}
 		if errors.Is(err, ErrCrossHostRedirect) || errors.Is(err, ErrEndpointNotAllowed) {
 			return nil, err
@@ -834,7 +926,30 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	c.recordStat(method, statTarget, resp.StatusCode)
+	finalURL := fullURL
+	redirected := false
+	actualMethod := method
+	actualTarget := finalTarget
+	actualStatTarget := statTarget
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL
+		redirected = finalURL.String() != fullURL.String()
+		if redirected {
+			if resp.Request.Method != "" {
+				actualMethod = resp.Request.Method
+			}
+			actualTarget = finalURL.EscapedPath()
+			if actualTarget == "" {
+				actualTarget = "/"
+			}
+			if finalURL.RawQuery != "" {
+				actualTarget += "?" + finalURL.RawQuery
+			}
+			actualStatTarget = actualTarget
+		}
+	}
+
+	c.recordStat(actualMethod, actualStatTarget, resp.StatusCode)
 
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryRateLimited, Message: "ONT rate limited request"}
@@ -851,18 +966,11 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: "ONT response exceeded 256 KiB limit"}
 	}
 
-	finalURL := fullURL
-	redirected := false
-	if resp.Request != nil && resp.Request.URL != nil {
-		finalURL = resp.Request.URL
-		redirected = finalURL.String() != fullURL.String()
-	}
-
 	respCookies := resp.Cookies()
 	if c.captureDir != "" {
 		hasSessionCookie := c.hasSessionCookie(respCookies)
 		hasLocationHeader := strings.TrimSpace(resp.Header.Get("Location")) != "" || redirected
-		c.writeScrubbedCapture(method, finalTarget, resp.StatusCode, resp.Header.Get("Content-Type"), redirected, hasSessionCookie, len(respCookies), hasLocationHeader, data)
+		c.writeScrubbedCapture(actualMethod, actualTarget, resp.StatusCode, resp.Header.Get("Content-Type"), redirected, hasSessionCookie, len(respCookies), hasLocationHeader, data)
 	}
 
 	return &clientResponse{
