@@ -45,6 +45,24 @@ func flushPBLogs(t *testing.T, app core.App) {
 	time.Sleep(150 * time.Millisecond)
 }
 
+// waitForPBLogContaining 轮询刷盘并等待指定标记写入 PocketBase _logs 表，
+// 避免全量并行测试高负载下 HTTP 客户端先于 activityLogger 后置写日志 goroutine 返回导致的偶发竞态。
+func waitForPBLogContaining(t *testing.T, app core.App, needle string, timeout time.Duration) (int, string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		flushPBLogs(t, app)
+		count, dump := queryAllPBLogsText(t, app)
+		if count > 0 && strings.Contains(dump, needle) {
+			return count, dump
+		}
+		if time.Now().After(deadline) {
+			return count, dump
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 func sendRawHTTPRequest(t *testing.T, addr, rawReq string) (int, string) {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
@@ -581,8 +599,7 @@ rules:
 	// 11. A4：PocketBase _logs 表 + slog + audit + panic 脱敏全变体测试
 	// 11a. 先发一条会触发 PocketBase activityLogger 的金丝雀请求，断言 _logs 确实处于活跃落库状态，防止空表误通过！
 	_, _ = doJSONReq(t, apiSrv.URL, http.MethodGet, "/api/proxy/instances/canary-logs-probe-12345/status", adminTok, nil)
-	flushPBLogs(t, app)
-	logCount, logsDump := queryAllPBLogsText(t, app)
+	logCount, logsDump := waitForPBLogContaining(t, app, "canary-logs-probe-12345", 5*time.Second)
 	if logCount == 0 || !strings.Contains(logsDump, "canary-logs-probe-12345") {
 		t.Fatalf("canary request did not appear in PocketBase _logs (count=%d); _logs assertion would be vacuous", logCount)
 	}
@@ -650,8 +667,7 @@ rules:
 	}
 
 	// 11c. 刷盘并全表扫描 PocketBase _logs、slog 缓冲、audit_logs 表，断言全部 token 零出现！（A4）
-	flushPBLogs(t, app)
-	_, finalLogsDump := queryAllPBLogsText(t, app)
+	_, finalLogsDump := waitForPBLogContaining(t, app, "ref-scrub-check-67890", 5*time.Second)
 	if !strings.Contains(finalLogsDump, "ref-scrub-check-67890") || !strings.Contains(finalLogsDump, "[redacted-sub-referer]") {
 		t.Fatalf("expected _logs to record ref-scrub-check-67890 with scrubbed [redacted-sub-referer]")
 	}
