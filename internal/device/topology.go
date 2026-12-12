@@ -160,20 +160,23 @@ func (s *Service) BuildTopology(ctx context.Context) (*TopologyDTO, error) {
 			if nasIface == "" {
 				nasIface = eg.Interface
 			}
-			if nasIPv4 == "" && eg.IPv4.IsValid() {
-				nasIPv4 = eg.IPv4.String()
-				nasV4Pref = eg.IPv4Prefix
+			// 仅当实时物理出口与已存储画像指向同一网卡时才补充缺省字段与 MAC，避免混入不同接口的本机信息。
+			if eg.Interface == nasIface {
+				if nasIPv4 == "" && eg.IPv4.IsValid() {
+					nasIPv4 = eg.IPv4.String()
+					nasV4Pref = eg.IPv4Prefix
+				}
+				if nasIPv6 == "" && eg.IPv6.IsValid() {
+					nasIPv6 = eg.IPv6.String()
+				}
+				if gatewayV4 == "" && eg.GatewayV4.IsValid() {
+					gatewayV4 = eg.GatewayV4.String()
+				}
+				if gatewayV6 == "" && eg.GatewayV6.IsValid() {
+					gatewayV6 = eg.GatewayV6.String()
+				}
+				nasMAC = eg.HardwareMAC
 			}
-			if nasIPv6 == "" && eg.IPv6.IsValid() {
-				nasIPv6 = eg.IPv6.String()
-			}
-			if gatewayV4 == "" && eg.GatewayV4.IsValid() {
-				gatewayV4 = eg.GatewayV4.String()
-			}
-			if gatewayV6 == "" && eg.GatewayV6.IsValid() {
-				gatewayV6 = eg.GatewayV6.String()
-			}
-			nasMAC = eg.HardwareMAC
 		}
 	}
 
