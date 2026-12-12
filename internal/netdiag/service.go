@@ -322,6 +322,40 @@ func (s *Service) ListReports(page, perPage int) (*ReportPage, error) {
 	}, nil
 }
 
+// ListReportsStored 供 M6c MCP 只读工具查询历史诊断报告列表（D4：仅读 netdiag_reports 已存储记录，零出站、支持上限 500 条）。
+func (s *Service) ListReportsStored(limit int) ([]ReportRecord, int, error) {
+	if limit < 1 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionNetdiagReports)
+	if err != nil {
+		return nil, 0, err
+	}
+	var total int
+	if err := s.app.DB().Select("COUNT(*)").From(migrations.CollectionNetdiagReports).Row(&total); err != nil {
+		return nil, 0, fmt.Errorf("count netdiag reports: %w", err)
+	}
+	var records []*core.Record
+	if err := s.app.RecordQuery(col).
+		OrderBy("created DESC", "rowid DESC").
+		Limit(int64(limit)).
+		All(&records); err != nil {
+		return nil, 0, fmt.Errorf("list stored netdiag reports: %w", err)
+	}
+	items := make([]ReportRecord, 0, len(records))
+	for _, r := range records {
+		item, err := recordToReport(r, true)
+		if err != nil {
+			continue
+		}
+		items = append(items, *item)
+	}
+	return items, total, nil
+}
+
 // GetSettings 读取当前诊断配置及非阻断警告。
 func (s *Service) GetSettings() (Settings, []string, error) {
 	return LoadSettings(s.app)
