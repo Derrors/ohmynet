@@ -37,6 +37,8 @@ import (
 	"github.com/Derrors/ohmynet/internal/device/oui"
 	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
+	"github.com/Derrors/ohmynet/internal/mcp"
+	"github.com/Derrors/ohmynet/internal/mcp/stdio"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	mihomoruntime "github.com/Derrors/ohmynet/internal/mihomo/runtime"
@@ -93,6 +95,7 @@ type Services struct {
 	Agent         *agent.Service
 	Exposure      *exposure.Service
 	Traffic       *traffic.Service
+	MCP           *mcp.Service
 }
 
 // Stop 按依赖逆序优雅停止全部业务子服务。
@@ -234,6 +237,7 @@ func NewRuntime(args []string, webFS fs.FS) *Runtime {
 	rootCmd.AddCommand(pbcmd.NewSuperuserCommand(app))
 	rootCmd.AddCommand(rt.newServeCommand())
 	rootCmd.AddCommand(rt.newTrafficCommand())
+	rootCmd.AddCommand(stdio.NewCommand(logger))
 
 	return rt
 }
@@ -251,17 +255,23 @@ func (rt *Runtime) Execute(args []string) error {
 		}
 	}
 
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+
 	execCh := make(chan error, 1)
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 
 	go func() {
-		execCh <- routine.SafeWrap(rt.RootCmd.Execute)()
+		execCh <- routine.SafeWrap(func() error {
+			return rt.RootCmd.ExecuteContext(runCtx)
+		})()
 	}()
 
 	var execErr error
 	select {
 	case <-sigCh:
+		cancelRun()
 	case execErr = <-execCh:
 	}
 
@@ -826,6 +836,24 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	secretSvc.RegisterRefChecker(proxySvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(deviceSvc.CheckSecretReferences)
 
+	mcpSvc, err := mcp.NewService(mcp.ServiceConfig{
+		App:       app,
+		Audit:     auditSvc,
+		Logger:    logger,
+		RedactKey: redactKey,
+		Readers:   buildMCPReaders(netdiagSvc, trafficSvc, deviceSvc, exposureSvc, tunnelSvc, auditSvc),
+	})
+	if err != nil {
+		proxySvc.Stop()
+		mihomoLogHub.Close()
+		exposureSvc.Stop()
+		trafficSvc.Stop()
+		agentSvc.Stop()
+		tunnelSvc.Stop()
+		mihomoSvc.Stop()
+		return nil, fmt.Errorf("init mcp service: %w", err)
+	}
+
 	return &Services{
 		Audit:         auditSvc,
 		Auth:          authSvc,
@@ -847,6 +875,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		Agent:         agentSvc,
 		Exposure:      exposureSvc,
 		Traffic:       trafficSvc,
+		MCP:           mcpSvc,
 	}, nil
 }
 
@@ -982,6 +1011,9 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 	}
 	if svcs.Traffic != nil {
 		svcs.Traffic.RegisterRoutes(se)
+	}
+	if svcs.MCP != nil {
+		svcs.MCP.RegisterRoutes(se)
 	}
 
 	if webFS != nil {
@@ -1202,7 +1234,7 @@ func (rt *Runtime) skipBootstrap(args []string) bool {
 	if err != nil {
 		return true
 	}
-	if cmd != nil && (cmd.Name() == "traffic" || (cmd.Parent() != nil && cmd.Parent().Name() == "traffic")) {
+	if cmd != nil && (cmd.Name() == "traffic" || (cmd.Parent() != nil && cmd.Parent().Name() == "traffic") || cmd.Name() == "mcp") {
 		return true
 	}
 	for _, arg := range args {

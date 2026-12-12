@@ -77,6 +77,15 @@ type QueryFilter struct {
 	PerPage int
 }
 
+// StoredQueryFilter 定义供 M6c MCP 只读工具使用的审计日志查询条件（支持 module、action 前缀与上限 500 条）。
+type StoredQueryFilter struct {
+	Module       string
+	ActionPrefix string
+	From         *time.Time
+	To           *time.Time
+	Limit        int
+}
+
 // PageResult 表示审计日志的分页查询结果。
 type PageResult struct {
 	Page       int     `json:"page"`
@@ -249,6 +258,77 @@ func (s *Service) Query(_ context.Context, filter QueryFilter) (*PageResult, err
 		TotalPages: totalPages,
 		Items:      items,
 	}, nil
+}
+
+// QueryStored 供 M6c MCP 只读工具查询已存储审计日志（D4：支持 module、action 前缀、时间范围、limit 1..500）。
+func (s *Service) QueryStored(_ context.Context, filter StoredQueryFilter) ([]Entry, int, error) {
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionAuditLogs)
+	if err != nil {
+		return nil, 0, fmt.Errorf("find audit_logs collection: %w", err)
+	}
+
+	limit := filter.Limit
+	if limit < 1 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+
+	var conds []string
+	params := dbx.Params{}
+
+	if mod := strings.TrimSpace(filter.Module); mod != "" {
+		modPrefix := strings.TrimSuffix(mod, ".") + "."
+		conds = append(conds, `[[action]] LIKE {:modPrefix} ESCAPE '\'`)
+		params["modPrefix"] = escapeSQLLike(modPrefix) + "%"
+	}
+	if prefix := strings.TrimSpace(filter.ActionPrefix); prefix != "" {
+		conds = append(conds, `[[action]] LIKE {:actionPrefix} ESCAPE '\'`)
+		params["actionPrefix"] = escapeSQLLike(prefix) + "%"
+	}
+	if filter.From != nil {
+		conds = append(conds, "[[time]] >= {:from}")
+		params["from"] = formatPBTime(filter.From.UTC())
+	}
+	if filter.To != nil {
+		conds = append(conds, "[[time]] <= {:to}")
+		params["to"] = formatPBTime(filter.To.UTC())
+	}
+
+	whereClause := strings.Join(conds, " AND ")
+
+	var total int
+	countQ := s.app.DB().Select("COUNT(*)").From(col.Name)
+	if whereClause != "" {
+		countQ.Where(dbx.NewExp(whereClause, params))
+	}
+	if err := countQ.Row(&total); err != nil {
+		return nil, 0, fmt.Errorf("count audit logs: %w", err)
+	}
+
+	q := s.app.RecordQuery(col)
+	if whereClause != "" {
+		q.AndWhere(dbx.NewExp(whereClause, params))
+	}
+	q.OrderBy("time DESC", "id DESC").Limit(int64(limit))
+
+	var records []*core.Record
+	if err := q.All(&records); err != nil {
+		return nil, 0, fmt.Errorf("query stored audit logs: %w", err)
+	}
+	items := make([]Entry, 0, len(records))
+	for _, r := range records {
+		items = append(items, recordToEntry(r))
+	}
+	return items, total, nil
+}
+
+func escapeSQLLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
 }
 
 func formatPBTime(t time.Time) string {

@@ -9,6 +9,7 @@ import {
   ScrollText,
   Server,
   ShieldCheck,
+  Terminal,
   type LucideIcon,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
@@ -28,6 +29,7 @@ const SETTINGS_TABS: SettingsTab[] = [
   { id: "acme", to: "/settings/acme", icon: ShieldCheck, adminOnly: true },
   { id: "traffic", to: "/settings/traffic", icon: Activity, adminOnly: true },
   { id: "discovery", to: "/settings/discovery", icon: Radar, adminOnly: true },
+  { id: "mcp", to: "/settings/mcp", icon: Terminal, adminOnly: true },
   { id: "audit", to: "/settings/audit", icon: ScrollText },
   { id: "appearance", to: "/settings/appearance", icon: Palette },
 ];

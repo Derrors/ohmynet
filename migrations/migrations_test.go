@@ -594,12 +594,54 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected exposures M6b fields pf_external_port/pf_internal_port: %v", err)
 	}
 
-	// 验证回滚后再迁移可正常执行（含 M6b 至 M0 共 14 份迁移）。
+	// 验证 M6c MCP token 集合（1700000015）：字段、nil API 规则、name 与 token_hash 唯一约束。
+	mcpCol, err := app.FindCollectionByNameOrId(migrations.CollectionMCPTokens)
+	if err != nil {
+		t.Fatalf("expected M6c collection %s: %v", migrations.CollectionMCPTokens, err)
+	}
+	if mcpCol.ListRule != nil || mcpCol.ViewRule != nil || mcpCol.CreateRule != nil || mcpCol.UpdateRule != nil || mcpCol.DeleteRule != nil {
+		t.Fatalf("expected mcp_tokens API rules to be nil")
+	}
+	for _, f := range []string{
+		"name", "token_hash", "token_prefix", "categories",
+		"enabled", "expires_at", "last_used_at", "created_by", "created", "updated",
+	} {
+		if mcpCol.Fields.GetByName(f) == nil {
+			t.Fatalf("mcp_tokens missing expected field %q", f)
+		}
+	}
+	mt1 := core.NewRecord(mcpCol)
+	mt1.Set("name", "claude-local")
+	mt1.Set("token_hash", strings.Repeat("a", 64))
+	mt1.Set("token_prefix", "omn_mcp_aaaa")
+	mt1.Set("categories", []string{"diagnostics", "link", "audit"})
+	mt1.Set("enabled", true)
+	mt1.Set("created_by", "admin1")
+	if err := app.Save(mt1); err != nil {
+		t.Fatalf("save first mcp_token: %v", err)
+	}
+	mtDupName := core.NewRecord(mcpCol)
+	mtDupName.Set("name", "claude-local")
+	mtDupName.Set("token_hash", strings.Repeat("b", 64))
+	mtDupName.Set("categories", []string{"audit"})
+	if err := app.Save(mtDupName); err == nil {
+		t.Fatalf("expected unique constraint failure on duplicate mcp_tokens name")
+	}
+	mtDupHash := core.NewRecord(mcpCol)
+	mtDupHash.Set("name", "other-client")
+	mtDupHash.Set("token_hash", strings.Repeat("a", 64))
+	mtDupHash.Set("categories", []string{"audit"})
+	if err := app.Save(mtDupHash); err == nil {
+		t.Fatalf("expected unique constraint failure on duplicate mcp_tokens token_hash")
+	}
+
+	// 验证回滚后再迁移可正常执行（含 M6c 至 M0 共 15 份迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(14); err != nil {
+	if _, err := runner.Down(15); err != nil {
 		t.Fatalf("migration down: %v", err)
 	}
 	for _, colName := range []string{
+		migrations.CollectionMCPTokens,
 		migrations.CollectionPortMappings,
 		migrations.CollectionLinkProbeHourly,
 		migrations.CollectionLinkProbeSamples,
@@ -725,6 +767,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		migrations.CollectionLinkProbeSamples,
 		migrations.CollectionLinkProbeHourly,
 		migrations.CollectionPortMappings,
+		migrations.CollectionMCPTokens,
 	} {
 		if _, err := app.FindCollectionByNameOrId(colName); err != nil {
 			t.Fatalf("expected %s collection after re-up: %v", colName, err)
@@ -1044,9 +1087,9 @@ func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	}
 
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	// 先回滚 M6b（1700000014）、M6a（1700000013）、M5（1700000012）、M4b（1700000011）、M4a（1700000010）及 M3d 迁移（1700000009_m3d_exposure）。
-	if _, err := runner.Down(6); err != nil {
-		t.Fatalf("down M6b+M6a+M5+M4b+M4a+M3d migrations: %v", err)
+	// 先回滚 M6c（1700000015）、M6b（1700000014）、M6a（1700000013）、M5（1700000012）、M4b（1700000011）、M4a（1700000010）及 M3d 迁移（1700000009_m3d_exposure）。
+	if _, err := runner.Down(7); err != nil {
+		t.Fatalf("down M6c+M6b+M6a+M5+M4b+M4a+M3d migrations: %v", err)
 	}
 
 	if _, err := app.FindRecordById(migrations.CollectionIPSources, manual.Id); err != nil {
@@ -1064,9 +1107,9 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
-	// 先回退 M6b（1700000014）、M6a（1700000013）与 M5（1700000012）模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
-	if _, err := runner.Down(3); err != nil {
-		t.Fatalf("down M6b+M6a+M5 migrations: %v", err)
+	// 先回退 M6c（1700000015）、M6b（1700000014）、M6a（1700000013）与 M5（1700000012）模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
+	if _, err := runner.Down(4); err != nil {
+		t.Fatalf("down M6c+M6b+M6a+M5 migrations: %v", err)
 	}
 	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
 	if err != nil {

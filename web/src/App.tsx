@@ -89,6 +89,9 @@ const TrafficSettingsPage = lazy(
 const DiscoverySettingsPage = lazy(
   () => import("@/pages/settings/discovery-settings-page"),
 );
+const MCPSettingsPage = lazy(
+  () => import("@/pages/settings/mcp-settings-page"),
+);
 const AuditPage = lazy(() =>
   import("@/pages/settings/audit-page").then((m) => ({ default: m.AuditPage })),
 );
@@ -498,6 +501,14 @@ export function AppRoutes() {
             element={
               <LazyPage>
                 <DiscoverySettingsPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="mcp"
+            element={
+              <LazyPage>
+                <MCPSettingsPage />
               </LazyPage>
             }
           />
