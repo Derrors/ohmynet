@@ -184,6 +184,7 @@
       "acme": "ACME Accounts",
       "traffic": "Traffic & GeoIP",
       "discovery": "Device Discovery",
+      "mcp": "MCP",
       "audit": "Audit Logs",
       "appearance": "Appearance",
       "users": "Users (WIP)",
@@ -2717,6 +2718,85 @@
       "targetCreated": "Target created",
       "targetUpdated": "Target updated",
       "targetDeleted": "Target deleted"
+    }
+  },
+  "mcpSettings": {
+    "title": "MCP Read-Only Tokens",
+    "description": "Issue dedicated read-only tokens for local AI clients (Claude Code, Claude Desktop, etc.). Valid only on /api/mcp/v1/* with no write tools.",
+    "createToken": "Create Token",
+    "emptyTokens": "No MCP tokens yet. Click Create Token to issue a read-only credential.",
+    "loading": "Loading...",
+    "copy": "Copy",
+    "copied": "Copied to clipboard",
+    "copyFailed": "Copy failed, please copy manually",
+    "done": "Done",
+    "statusActive": "Active",
+    "statusDisabled": "Disabled",
+    "statusExpired": "Expired",
+    "neverExpires": "Never",
+    "neverUsed": "Never",
+    "toggleEnabled": "Toggle {{name}} enabled",
+    "editToken": "Edit token",
+    "revokeToken": "Revoke token",
+    "createSuccess": "MCP token created",
+    "updateSuccess": "MCP token updated",
+    "revokeSuccess": "MCP token revoked",
+    "createDialogTitle": "Create Read-Only MCP Token",
+    "createDialogDesc": "Tokens only access stored-state read-only tools within the selected categories, rate-limited to 60 calls/minute.",
+    "createConfirm": "Create Token",
+    "createdTitle": "MCP Token Created (Shown Once)",
+    "createdOnceNotice": "Copy and store this token securely now.",
+    "createdOnceWarning": "You will not be able to view the plaintext token again after closing this dialog. Only its SHA-256 hash is stored.",
+    "editDialogTitle": "Edit MCP Token",
+    "editDialogDesc": "Update name, allowed tool categories, or expiration. Changes take effect immediately.",
+    "revokeDialogTitle": "Revoke MCP Token",
+    "revokeDialogDesc": "Revoking \"{{name}}\" immediately invalidates access for any local AI client using it (HTTP 401).",
+    "revokeConfirm": "Revoke",
+    "dataSharingNotice": "Information read by AI clients (including device names, internal and public addresses, domains, and access records) may be sent to AI providers.",
+    "dataSharingConfirm": "I understand the data sharing risk and confirm creating this read-only MCP token",
+    "columns": {
+      "name": "Name",
+      "prefix": "Prefix",
+      "categories": "Allowed Categories",
+      "status": "Status",
+      "expiresAt": "Expires",
+      "lastUsedAt": "Last Used",
+      "actions": "Actions"
+    },
+    "fields": {
+      "name": "Token Name",
+      "namePlaceholder": "e.g. claude-code-laptop",
+      "categories": "Allowed Tool Categories (at least 1)",
+      "expiresAt": "Expires At (optional)",
+      "expiresAtHint": "Leave blank for no expiration.",
+      "expiresAtClearHint": "Clear and save to remove expiration (never expires)."
+    },
+    "categories": {
+      "diagnostics": "Diagnostics",
+      "link": "Link",
+      "traffic": "Traffic",
+      "devices": "Devices",
+      "exposure": "Exposure",
+      "audit": "Audit"
+    },
+    "examples": {
+      "title": "Client Configuration Examples",
+      "description": "Connect local AI clients via the ohmynet mcp stdio bridge without opening extra ports. Pass the token via environment variable, never as a CLI argument.",
+      "claudeCode": "Claude Code (CLI)",
+      "genericJson": "Generic MCP Client JSON (Claude Desktop, etc.)",
+      "envHint": "You can also save the token in a 0600 file and pass --token-file <path>."
+    },
+    "recentCalls": {
+      "title": "Recent MCP Calls",
+      "description": "Latest 50 mcp.tool_call entries from the audit log (records parameter keys, numeric/enum arguments, and item counts only — never response payloads).",
+      "empty": "No MCP tool calls recorded yet.",
+      "time": "Time",
+      "actor": "Actor",
+      "tool": "Tool",
+      "result": "Result",
+      "summary": "Summary",
+      "itemsCount": "{{count}} items",
+      "truncated": "Truncated"
     }
   }
 }
