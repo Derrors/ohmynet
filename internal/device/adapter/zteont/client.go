@@ -262,6 +262,32 @@ type clientResponse struct {
 	ContentType string
 }
 
+// formEncoder 抽象 application/x-www-form-urlencoded 表单编码（同时兼容 url.Values 与按 DOM 顺序排列的 orderedForm）。
+type formEncoder interface {
+	Encode() string
+}
+
+type formField struct {
+	Key   string
+	Value string
+}
+
+// orderedForm 严格按字段声明顺序编码表单，避免 url.Values.Encode() 字母序重排影响老式光猫解析（review-ont-3 #1）。
+type orderedForm []formField
+
+func (f orderedForm) Encode() string {
+	var b strings.Builder
+	for i, field := range f {
+		if i > 0 {
+			b.WriteByte('&')
+		}
+		b.WriteString(url.QueryEscape(field.Key))
+		b.WriteByte('=')
+		b.WriteString(url.QueryEscape(field.Value))
+	}
+	return b.String()
+}
+
 // whitelistedClient 是包内私有的光猫白名单 HTTP 客户端（M8 AST 守卫确保所有 HTTP 调用仅通过本客户端发出）。
 type whitelistedClient struct {
 	baseURL       *url.URL
@@ -446,7 +472,29 @@ func (c *whitelistedClient) hasSessionCookie(respCookies []*http.Cookie) bool {
 	return false
 }
 
-func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string, form url.Values, extraHeaders map[string]string) (*clientResponse, error) {
+func (c *whitelistedClient) originHeader() string {
+	if c == nil || c.baseURL == nil {
+		return ""
+	}
+	return c.baseURL.Scheme + "://" + c.baseURL.Host
+}
+
+func (c *whitelistedClient) refererHeader(pathWithQuery string) string {
+	if c == nil || c.baseURL == nil {
+		return ""
+	}
+	p := strings.TrimSpace(pathWithQuery)
+	if p == "" {
+		p = "/"
+	}
+	ref, err := url.Parse(p)
+	if err != nil {
+		return c.originHeader() + "/"
+	}
+	return c.baseURL.ResolveReference(ref).String()
+}
+
+func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string, form formEncoder, extraHeaders map[string]string) (*clientResponse, error) {
 	if err := ValidateRequestTarget(method, pathWithQuery); err != nil {
 		return nil, err
 	}
@@ -475,9 +523,31 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		return nil, err
 	}
 
-	var body io.Reader
+	var (
+		hasForm bool
+		encoded string
+	)
 	if form != nil {
-		body = strings.NewReader(form.Encode())
+		switch v := form.(type) {
+		case url.Values:
+			if v != nil {
+				hasForm = true
+				encoded = v.Encode()
+			}
+		case orderedForm:
+			if v != nil {
+				hasForm = true
+				encoded = v.Encode()
+			}
+		default:
+			hasForm = true
+			encoded = form.Encode()
+		}
+	}
+
+	var body io.Reader
+	if hasForm {
+		body = strings.NewReader(encoded)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, fullURL.String(), body)
 	if err != nil {
@@ -485,8 +555,17 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 	}
 	req.Header.Set("User-Agent", "ohmynet/1.0")
 	req.Header.Set("Accept", "text/xml, application/xml, text/html, */*")
-	if form != nil {
+	if hasForm {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	// review-ont-3 #1：POST 请求默认附带同源 Origin 与 Referer（ZTE cspd/mini_httpd 对 POST 执行同源 Referer CSRF 校验）。
+	if strings.EqualFold(method, http.MethodPost) {
+		if origin := c.originHeader(); origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if referer := c.refererHeader("/"); referer != "" {
+			req.Header.Set("Referer", referer)
+		}
 	}
 	for k, v := range extraHeaders {
 		req.Header.Set(k, v)

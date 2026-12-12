@@ -537,10 +537,12 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 	}
 
 	formSpec := parseGCHLoginForm(loginPage)
-	form := url.Values{}
+	var form orderedForm
 
 	if formSpec.UsesSHA256Random {
-		// review-ont-1 #3：动态 SHA-256 随机盐表单（如运营商定制 GET /）
+		// review-ont-1 #3 & review-ont-3 #1/#2：动态 SHA-256 随机盐表单（如运营商定制 GET /）
+		// 严格按页面 allInputsAttrs 的 DOM 顺序编码，仅提交页面实际出现的字段：
+		// Frm_Logintoken, Frm_Loginchecktoken, _cu_url, Right, Username, UserRandomNum, Password, action, accountType
 		if formSpec.hasField("Frm_Logintoken") && formSpec.LoginToken == "" {
 			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnsupportedFirmware, Message: "ONT .gch login token missing from page"}
 		}
@@ -556,48 +558,31 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 		pwdHash := hex.EncodeToString(sum[:])
 
 		acctType, _ := NormalizeAccountType(a.cfg.AccountType)
-		if formSpec.hasField("Frm_Logintoken") {
-			form.Set("Frm_Logintoken", formSpec.LoginToken)
-		}
-		if formSpec.hasField("Frm_Loginchecktoken") {
-			form.Set("Frm_Loginchecktoken", formSpec.LoginCheckToken)
-		}
-		if formSpec.hasField("UserRandomNum") {
-			form.Set("UserRandomNum", randNum)
-		}
-		if formSpec.hasField("Password") {
-			form.Set("Password", pwdHash)
-		}
-		if formSpec.hasField("action") {
-			form.Set("action", "login")
-		}
-		if formSpec.hasField("Username") {
-			if formSpec.HasUsernameInput {
-				form.Set("Username", a.cfg.Username)
-			} else {
-				// 页面仅有密码输入框（靠 Right/_cu_url 区分账户）时与浏览器一致提交空 Username。
-				form.Set("Username", "")
-			}
-		}
+		cuURLVal, rightVal, accountTypeVal := "0", "2", ""
 		if acctType == AccountTypeAdmin {
-			if formSpec.hasField("Right") {
-				form.Set("Right", "1")
-			}
-			if formSpec.hasField("_cu_url") {
-				form.Set("_cu_url", "1")
-			}
-			if formSpec.hasField("accountType") {
-				form.Set("accountType", "adm")
-			}
-		} else {
-			if formSpec.hasField("Right") {
-				form.Set("Right", "2")
-			}
-			if formSpec.hasField("_cu_url") {
-				form.Set("_cu_url", "0")
-			}
-			if formSpec.hasField("accountType") {
-				form.Set("accountType", "")
+			cuURLVal, rightVal, accountTypeVal = "1", "1", "adm"
+		}
+		usernameVal := ""
+		if formSpec.HasUsernameInput {
+			usernameVal = a.cfg.Username
+		}
+
+		// 固定 DOM 顺序，逐项按页面是否声明该字段决定是否提交
+		domFields := []formField{
+			{Key: "Frm_Logintoken", Value: formSpec.LoginToken},
+			{Key: "Frm_Loginchecktoken", Value: formSpec.LoginCheckToken},
+			{Key: "_cu_url", Value: cuURLVal},
+			{Key: "Right", Value: rightVal},
+			{Key: "Username", Value: usernameVal},
+			{Key: "UserRandomNum", Value: randNum},
+			{Key: "Password", Value: pwdHash},
+			{Key: "action", Value: "login"},
+			{Key: "accountType", Value: accountTypeVal},
+		}
+		form = make(orderedForm, 0, len(domFields))
+		for _, f := range domFields {
+			if formSpec.hasField(f.Key) {
+				form = append(form, f)
 			}
 		}
 	} else {
@@ -606,13 +591,15 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 		if loginToken == "" {
 			loginToken = firstParam(initParams, "Frm_Logintoken")
 		}
-		form.Set("action", "login")
-		if formSpec.hasField("Username") || formSpec.HasUsernameInput || len(formSpec.Fields) == 0 {
-			form.Set("Username", a.cfg.Username)
+		form = orderedForm{
+			{Key: "action", Value: "login"},
 		}
-		form.Set("Password", a.cfg.Password)
+		if formSpec.hasField("Username") || formSpec.HasUsernameInput || len(formSpec.Fields) == 0 {
+			form = append(form, formField{Key: "Username", Value: a.cfg.Username})
+		}
+		form = append(form, formField{Key: "Password", Value: a.cfg.Password})
 		if loginToken != "" {
-			form.Set("Frm_Logintoken", loginToken)
+			form = append(form, formField{Key: "Frm_Logintoken", Value: loginToken})
 		}
 	}
 
@@ -631,7 +618,11 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 		}
 	}()
 
-	loginResp, err := cli.do(ctx, http.MethodPost, loginPath, form, nil)
+	loginHeaders := map[string]string{
+		"Origin":  cli.originHeader(),
+		"Referer": cli.refererHeader(loginPath),
+	}
+	loginResp, err := cli.do(ctx, http.MethodPost, loginPath, form, loginHeaders)
 	if err != nil {
 		return nil, err
 	}

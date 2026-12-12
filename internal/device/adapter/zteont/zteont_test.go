@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -741,12 +742,20 @@ func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var (
-				mu             sync.Mutex
-				postPaths      []string
-				getPaths       []string
-				capturedForm   map[string]string
-				detectedFamily string
-				detectedPath   string
+				mu              sync.Mutex
+				postPaths       []string
+				getPaths        []string
+				capturedRawBody string
+				capturedOrigin  string
+				capturedReferer string
+				capturedCookie  string
+				capturedLen     int64
+				logoutOrigin    string
+				logoutReferer   string
+				detectedFamily  string
+				detectedPath    string
+				expectedOrigin  string
+				expectedReferer string
 			)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
@@ -755,20 +764,37 @@ func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
 				} else if r.Method == http.MethodPost {
 					postPaths = append(postPaths, r.URL.RequestURI())
 				}
+				wantOrigin := expectedOrigin
+				wantReferer := expectedReferer
 				mu.Unlock()
 
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
+					// review-ont-3 #2：模拟光猫 GET / 下发登录前 Cookie，必须被 POST / 携带。
+					http.SetCookie(w, &http.Cookie{Name: "_TESTCOOKIESUPPORT", Value: "1", Path: "/"})
+					http.SetCookie(w, &http.Cookie{Name: "PRELOGIN_SID", Value: "SANDBOX_PRE_COOKIE", Path: "/"})
 					w.Header().Set("Content-Type", "text/html; charset=utf-8")
 					_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
 				case r.Method == http.MethodPost && r.URL.Path == "/" && r.URL.RawQuery == "":
-					_ = r.ParseForm()
+					rawBytes, _ := io.ReadAll(r.Body)
+					origin := r.Header.Get("Origin")
+					referer := r.Header.Get("Referer")
+					cookieHdr := r.Header.Get("Cookie")
 					mu.Lock()
-					capturedForm = make(map[string]string, len(r.PostForm))
-					for k := range r.PostForm {
-						capturedForm[k] = r.PostForm.Get(k)
+					if capturedRawBody == "" {
+						capturedRawBody = string(rawBytes)
+						capturedOrigin = origin
+						capturedReferer = referer
+						capturedCookie = cookieHdr
+						capturedLen = r.ContentLength
 					}
 					mu.Unlock()
+					// 模拟 ZTE cspd/mini_httpd 校验：缺失同源 Origin/Referer 或未携带 GET / Cookie 时直接返回 400 Bad Reuqest。
+					if origin != wantOrigin || referer != wantReferer || !strings.Contains(cookieHdr, "PRELOGIN_SID=SANDBOX_PRE_COOKIE") {
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte(`<HTML><HEAD><TITLE>400 Bad Reuqest</TITLE></HEAD><BODY><H2>400 Bad Reuqest</H2></BODY></HTML>`))
+						return
+					}
 					http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_GCH_ROOT_SID", Path: "/"})
 					_, _ = w.Write([]byte(`<html><body><frameset><frame src="/main.gch"/></frameset></body></html>`))
 				case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
@@ -787,17 +813,27 @@ func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
 						http.NotFound(w, r)
 					}
 				case r.Method == http.MethodPost && r.URL.Path == "/logout.gch":
+					mu.Lock()
+					if logoutOrigin == "" {
+						logoutOrigin = r.Header.Get("Origin")
+						logoutReferer = r.Header.Get("Referer")
+					}
+					mu.Unlock()
 					_, _ = w.Write([]byte("ok"))
 				default:
 					http.NotFound(w, r)
 				}
 			}))
 			defer srv.Close()
+			mu.Lock()
+			expectedOrigin = srv.URL
+			expectedReferer = srv.URL + "/"
+			mu.Unlock()
 
 			adp, err := NewAdapter(Config{
 				NetMgr:               netx.NewManager(netx.Config{}),
 				Address:              srv.URL,
-				Username:             "user", // 即便用户名为 "user"，admin 角色也不受用户名影响
+				Username:             "user", // 即便用户名为 "user"，无用户名输入框页面仍提交空串，admin 角色也不受用户名影响
 				Password:             knownPass,
 				AccountType:          tc.accountType,
 				OnDetected:           func(fam, lp string) { detectedFamily, detectedPath = fam, lp },
@@ -817,7 +853,13 @@ func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
 			// 断言 POST 目标严格为 /（加登出 /logout.gch），绝不发往 /login.gch
 			mu.Lock()
 			gotPosts := append([]string(nil), postPaths...)
-			gotForm := capturedForm
+			rawBody := capturedRawBody
+			gotOrigin := capturedOrigin
+			gotReferer := capturedReferer
+			gotCookie := capturedCookie
+			gotLen := capturedLen
+			gotLogoutOrigin := logoutOrigin
+			gotLogoutReferer := logoutReferer
 			mu.Unlock()
 			if len(gotPosts) < 1 || gotPosts[0] != "/" {
 				t.Fatalf("expected login POST target '/', got %v", gotPosts)
@@ -827,28 +869,41 @@ func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
 					t.Fatalf("must never POST /login.gch when login form was served on '/': %v", gotPosts)
 				}
 			}
-			// 断言仅提交页面表单中的 9 个字段，无额外字段
-			wantKeys := map[string]bool{
-				"Frm_Logintoken": true, "Frm_Loginchecktoken": true, "UserRandomNum": true,
-				"Password": true, "action": true, "Username": true,
-				"Right": true, "_cu_url": true, "accountType": true,
+			// review-ont-3 #1/#3：断言同源 Origin、Referer、非 chunked Content-Length 以及登出请求头
+			if gotOrigin != srv.URL {
+				t.Fatalf("POST / Origin mismatch: got %q want %q", gotOrigin, srv.URL)
 			}
-			if len(gotForm) != len(wantKeys) {
-				t.Fatalf("expected exact %d form fields, got %d: %v", len(wantKeys), len(gotForm), gotForm)
+			if gotReferer != srv.URL+"/" {
+				t.Fatalf("POST / Referer mismatch: got %q want %q", gotReferer, srv.URL+"/")
 			}
-			for k := range gotForm {
-				if !wantKeys[k] {
-					t.Fatalf("unexpected extra form field %q submitted", k)
-				}
+			if gotLen <= 0 || gotLen != int64(len(rawBody)) {
+				t.Fatalf("POST / expected explicit Content-Length=%d, got %d", len(rawBody), gotLen)
 			}
-			if gotForm["Password"] != knownSHA256Hex {
-				t.Fatalf("SHA-256 vector mismatch: got %q want %q", gotForm["Password"], knownSHA256Hex)
+			if gotLogoutOrigin != srv.URL || gotLogoutReferer != srv.URL+"/" {
+				t.Fatalf("POST /logout.gch Origin/Referer mismatch: got (%q, %q) want (%q, %q)", gotLogoutOrigin, gotLogoutReferer, srv.URL, srv.URL+"/")
 			}
-			if gotForm["UserRandomNum"] != knownRand || gotForm["Frm_Logintoken"] != "1" || gotForm["Frm_Loginchecktoken"] != "SANDBOX_GCH_CHECKTOKEN_01" || gotForm["action"] != "login" {
-				t.Fatalf("unexpected login form token/nonce fields: %v", gotForm)
+			// review-ont-3 #2：断言 GET / 下发的 Cookie 完整带到 POST /
+			if !strings.Contains(gotCookie, "_TESTCOOKIESUPPORT=1") || !strings.Contains(gotCookie, "PRELOGIN_SID=SANDBOX_PRE_COOKIE") {
+				t.Fatalf("POST / missing cookies from GET /: got Cookie=%q", gotCookie)
 			}
-			if gotForm["Right"] != tc.wantRight || gotForm["_cu_url"] != tc.wantCUURL || gotForm["accountType"] != tc.wantAccountType || gotForm["Username"] != "" {
-				t.Fatalf("unexpected account role fields: got Right=%q _cu_url=%q accountType=%q Username=%q", gotForm["Right"], gotForm["_cu_url"], gotForm["accountType"], gotForm["Username"])
+			// review-ont-3 #1：逐字节断言 POST 表单字段顺序与每个字段的值（与页面 allInputsAttrs DOM 顺序一致），且不含明文密码
+			wantPairs := []string{
+				"Frm_Logintoken=1",
+				"Frm_Loginchecktoken=SANDBOX_GCH_CHECKTOKEN_01",
+				"_cu_url=" + tc.wantCUURL,
+				"Right=" + tc.wantRight,
+				"Username=",
+				"UserRandomNum=" + knownRand,
+				"Password=" + knownSHA256Hex,
+				"action=login",
+				"accountType=" + tc.wantAccountType,
+			}
+			wantRawBody := strings.Join(wantPairs, "&")
+			if rawBody != wantRawBody {
+				t.Fatalf("POST / DOM-ordered body mismatch:\ngot:  %s\nwant: %s", rawBody, wantRawBody)
+			}
+			if strings.Contains(rawBody, knownPass) {
+				t.Fatalf("plaintext password must NEVER appear in POST / body")
 			}
 
 			// 持久化 firmware_family="gch" + login_path="/" 后二次读取：不再发 /?_type=loginData 或 /login.gch
@@ -1047,6 +1102,81 @@ var Code = "305";
 		}
 		if !strings.Contains(got, `var Code = "305";`) {
 			t.Fatalf("ScrubCaptureBytes over-scrubbed non-sensitive var Code: %s", got)
+		}
+	})
+
+	// 7. 经典 /login.gch 登录 POST 同样携带同源 Origin、精确 Referer (/login.gch) 与 GET 下发的 Cookie
+	t.Run("gch_login_gch_origin_referer_and_cookie", func(t *testing.T) {
+		var (
+			mu              sync.Mutex
+			gotOrigin       string
+			gotReferer      string
+			gotCookie       string
+			expectedOrigin  string
+			expectedReferer string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
+				http.SetCookie(w, &http.Cookie{Name: "GCH_PRE", Value: "SANDBOX_GCH_PRE", Path: "/"})
+				_, _ = w.Write([]byte(`<html><body><form action="/login.gch"><input id="Frm_Username" name="Username"/><input id="Frm_Password" name="Password"/><input id="Frm_Logintoken" value="42"/></form></body></html>`))
+			case r.Method == http.MethodPost && r.URL.Path == "/login.gch":
+				mu.Lock()
+				gotOrigin = r.Header.Get("Origin")
+				gotReferer = r.Header.Get("Referer")
+				gotCookie = r.Header.Get("Cookie")
+				wantOrigin := expectedOrigin
+				wantReferer := expectedReferer
+				mu.Unlock()
+				if gotOrigin != wantOrigin || gotReferer != wantReferer || !strings.Contains(gotCookie, "GCH_PRE=SANDBOX_GCH_PRE") {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_GCH_SID", Path: "/"})
+				_, _ = w.Write([]byte(`<html><body><frameset><frame src="/main.gch"/></frameset></body></html>`))
+			case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
+				switch r.URL.Query().Get("nextpage") {
+				case "pon_status_link_info_t.gch":
+					_, _ = w.Write(loadFixture(t, "gch_pon_status.html"))
+				case "status_dev_info_t.gch":
+					_, _ = w.Write(loadFixture(t, "gch_dev_info.html"))
+				case "eth_wan_if_t.gch":
+					_, _ = w.Write(loadFixture(t, "gch_wan_status.html"))
+				default:
+					http.NotFound(w, r)
+				}
+			case r.Method == http.MethodPost && r.URL.Path == "/logout.gch":
+				_, _ = w.Write([]byte("ok"))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		mu.Lock()
+		expectedOrigin = srv.URL
+		expectedReferer = srv.URL + "/login.gch"
+		mu.Unlock()
+
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "sandbox-pass",
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := adp.ReadSnapshot(context.Background()); err != nil {
+			t.Fatalf("ReadSnapshot(/login.gch): %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if gotOrigin != srv.URL || gotReferer != srv.URL+"/login.gch" {
+			t.Fatalf("POST /login.gch Origin/Referer mismatch: got (%q, %q) want (%q, %q)", gotOrigin, gotReferer, srv.URL, srv.URL+"/login.gch")
+		}
+		if !strings.Contains(gotCookie, "GCH_PRE=SANDBOX_GCH_PRE") {
+			t.Fatalf("POST /login.gch missing pre-login cookie: got %q", gotCookie)
 		}
 	})
 }
