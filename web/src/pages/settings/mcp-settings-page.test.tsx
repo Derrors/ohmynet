@@ -7,7 +7,12 @@ import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
 import { api } from "@/lib/api";
 import * as authModule from "@/lib/auth";
-import { ALL_MCP_CATEGORIES, mcpApi, type MCPTokenDTO } from "@/lib/mcp-api";
+import {
+  ALL_MCP_CATEGORIES,
+  isPlaintextHttpDisallowedByCLI,
+  mcpApi,
+  type MCPTokenDTO,
+} from "@/lib/mcp-api";
 import { MCPSettingsPage } from "./mcp-settings-page";
 
 function mockRole(role: "admin" | "viewer") {
@@ -88,12 +93,20 @@ describe("M6c Settings -> MCP UI (§5 / §7 #9)", () => {
     const user = userEvent.setup();
     renderWithProviders(<MCPSettingsPage />);
 
-    // Verify client snippets use OHMYNET_MCP_TOKEN env var and NEVER pass --token flag
+    // Verify primary snippets recommend --token-file (0600) and NEVER pass --token flag (S1)
     const claudeSnippet = await screen.findByTestId("mcp-claude-snippet");
-    expect(claudeSnippet.textContent).toContain("OHMYNET_MCP_TOKEN");
+    expect(claudeSnippet.textContent).toContain("--token-file ~/.config/ohmynet/mcp-token");
     expect(claudeSnippet.textContent).not.toContain("--token ");
+    expect(claudeSnippet.textContent).not.toContain("OHMYNET_MCP_TOKEN");
     const jsonSnippet = screen.getByTestId("mcp-json-snippet");
-    expect(jsonSnippet.textContent).toContain("OHMYNET_MCP_TOKEN");
+    expect(jsonSnippet.textContent).toContain("--token-file");
+    expect(jsonSnippet.textContent).not.toContain("OHMYNET_MCP_TOKEN");
+    // Secondary env-var alternative retains OHMYNET_MCP_TOKEN alongside risk warning
+    const envSnippet = screen.getByTestId("mcp-env-snippet");
+    expect(envSnippet.textContent).toContain("OHMYNET_MCP_TOKEN");
+    expect(screen.getByTestId("mcp-env-risk-warning")).toHaveTextContent(
+      "Shell 历史记录",
+    );
 
     await user.click(screen.getByTestId("mcp-create-token-btn"));
 
@@ -173,5 +186,52 @@ describe("M6c Settings -> MCP UI (§5 / §7 #9)", () => {
     await waitFor(() => {
       expect(deleteSpy).toHaveBeenCalledWith("tok-1");
     });
+  });
+
+  it("warns when admin UI origin uses plaintext http:// with dotted hostname or non-private IP (S2)", async () => {
+    // Pure helper matrix aligned with CLI D11 ValidateServerURL
+    expect(isPlaintextHttpDisallowedByCLI("http://nas.lan:8787")).toBe(true);
+    expect(isPlaintextHttpDisallowedByCLI("http://ohmynet.example.com")).toBe(true);
+    expect(isPlaintextHttpDisallowedByCLI("http://203.0.113.10:8787")).toBe(true);
+    expect(isPlaintextHttpDisallowedByCLI("http://100.64.1.2:8787")).toBe(true);
+
+    expect(isPlaintextHttpDisallowedByCLI("http://127.0.0.1:8787")).toBe(false);
+    expect(isPlaintextHttpDisallowedByCLI("http://[::1]:8787")).toBe(false);
+    expect(isPlaintextHttpDisallowedByCLI("http://localhost:8787")).toBe(false);
+    expect(isPlaintextHttpDisallowedByCLI("http://nas:8787")).toBe(false);
+    expect(isPlaintextHttpDisallowedByCLI("http://192.168.1.10:8787")).toBe(false);
+    expect(isPlaintextHttpDisallowedByCLI("http://[fd00::1]:8787")).toBe(false);
+    expect(isPlaintextHttpDisallowedByCLI("https://nas.example.com")).toBe(false);
+
+    await i18n.changeLanguage("zh");
+    mockRole("admin");
+    vi.spyOn(mcpApi, "listTokens").mockResolvedValue({
+      items: [],
+      categories: [...ALL_MCP_CATEGORIES],
+    });
+    vi.spyOn(api, "queryAudit").mockResolvedValue({
+      page: 1,
+      perPage: 50,
+      totalItems: 0,
+      totalPages: 0,
+      items: [],
+    });
+
+    const origLocation = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...origLocation, origin: "http://nas.lan:8787" },
+    });
+    try {
+      renderWithProviders(<MCPSettingsPage />);
+      const warning = await screen.findByTestId("mcp-http-origin-warning");
+      expect(warning).toHaveTextContent("http://nas.lan:8787");
+      expect(warning).toHaveTextContent("HTTPS");
+    } finally {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: origLocation,
+      });
+    }
   });
 });

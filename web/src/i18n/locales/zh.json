@@ -2781,10 +2781,13 @@
     },
     "examples": {
       "title": "客户端配置示例",
-      "description": "使用 ohmynet mcp 本地 stdio 协议桥连接当前控制面，不新开监听端口；令牌通过环境变量传递，切勿写入命令行参数。",
-      "claudeCode": "Claude Code（命令行）",
-      "genericJson": "通用 MCP 客户端 JSON（Claude Desktop 等）",
-      "envHint": "也可将令牌保存在权限为 0600 的文件中，通过 --token-file <路径> 传入。"
+      "description": "使用 ohmynet mcp 本地 stdio 协议桥连接当前控制面，不新开监听端口。推荐使用权限为 0600 的令牌文件（--token-file），避免令牌进入 Shell 历史或明文写入客户端配置。",
+      "tokenFilePrep": "先将令牌写入 ~/.config/ohmynet/mcp-token 并限制权限为仅本人可读（建议用编辑器写入，不要在命令行回显明文）：chmod 600 ~/.config/ohmynet/mcp-token",
+      "claudeCode": "Claude Code（推荐：--token-file）",
+      "genericJson": "通用 MCP 客户端 JSON（Claude Desktop 等，需使用绝对路径）",
+      "envAlternative": "备选：通过环境变量传入（OHMYNET_MCP_TOKEN）",
+      "envRiskWarning": "安全提示：使用 -e OHMYNET_MCP_TOKEN=\"...\" 会把令牌留在 Shell 历史记录中，并明文写入 AI 客户端配置文件；如无必要，请优先使用上方的 --token-file（0600）。",
+      "httpOriginWarning": "注意：当前管理界面地址 {{origin}} 为明文 HTTP 且包含带点域名或非私网地址，ohmynet mcp CLI 会按安全策略拒绝连接。请将示例中的 --server 替换为 NAS 局域网 IP（如 http://192.168.1.x:8787）或 HTTPS 地址。"
     },
     "recentCalls": {
       "title": "最近 MCP 调用记录",

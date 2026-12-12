@@ -19,6 +19,7 @@ import { api, APIError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import {
   ALL_MCP_CATEGORIES,
+  isPlaintextHttpDisallowedByCLI,
   mcpApi,
   type CreateMCPTokenResult,
   type MCPCategory,
@@ -201,22 +202,28 @@ export function MCPSettingsPage() {
       ? window.location.origin
       : "http://127.0.0.1:8787";
 
-  const claudeCodeSnippet = `claude mcp add --transport stdio -e OHMYNET_MCP_TOKEN="<your-mcp-token>" ohmynet -- ohmynet mcp --server ${serverOrigin}`;
+  const httpOriginDisallowed = isPlaintextHttpDisallowedByCLI(serverOrigin);
+
+  const claudeCodeSnippet = `claude mcp add --transport stdio ohmynet -- ohmynet mcp --server ${serverOrigin} --token-file ~/.config/ohmynet/mcp-token`;
   const genericJsonSnippet = JSON.stringify(
     {
       mcpServers: {
         ohmynet: {
           command: "ohmynet",
-          args: ["mcp", "--server", serverOrigin],
-          env: {
-            OHMYNET_MCP_TOKEN: "<your-mcp-token>",
-          },
+          args: [
+            "mcp",
+            "--server",
+            serverOrigin,
+            "--token-file",
+            "/path/to/mcp-token",
+          ],
         },
       },
     },
     null,
     2,
   );
+  const claudeCodeEnvSnippet = `claude mcp add --transport stdio -e OHMYNET_MCP_TOKEN="<your-mcp-token>" ohmynet -- ohmynet mcp --server ${serverOrigin}`;
 
   const openCreateDialog = () => {
     setCreateName("");
@@ -436,6 +443,24 @@ export function MCPSettingsPage() {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
+          {httpOriginDisallowed && (
+            <div
+              data-testid="mcp-http-origin-warning"
+              className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                {t("mcpSettings.examples.httpOriginWarning", {
+                  origin: serverOrigin,
+                })}
+              </span>
+            </div>
+          )}
+
+          <p className="text-xs text-muted-foreground">
+            {t("mcpSettings.examples.tokenFilePrep")}
+          </p>
+
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
               <Label className="text-xs font-medium">
@@ -492,9 +517,39 @@ export function MCPSettingsPage() {
             </pre>
           </div>
 
-          <p className="text-xs text-muted-foreground">
-            {t("mcpSettings.examples.envHint")}
-          </p>
+          <div className="space-y-2 pt-2 border-t border-border/60">
+            <div className="flex items-center justify-between gap-2">
+              <Label className="text-xs font-medium text-muted-foreground">
+                {t("mcpSettings.examples.envAlternative")}
+              </Label>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void copyText("claude-env", claudeCodeEnvSnippet)}
+                className="h-7 gap-1 text-xs"
+              >
+                {copiedKey === "claude-env" ? (
+                  <Check className="w-3.5 h-3.5" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                {t("mcpSettings.copy")}
+              </Button>
+            </div>
+            <pre
+              data-testid="mcp-env-snippet"
+              className="rounded-lg bg-muted/40 border border-border/50 p-3 text-xs font-mono overflow-x-auto whitespace-pre-wrap break-all"
+            >
+              {claudeCodeEnvSnippet}
+            </pre>
+            <p
+              data-testid="mcp-env-risk-warning"
+              className="text-xs text-muted-foreground"
+            >
+              {t("mcpSettings.examples.envRiskWarning")}
+            </p>
+          </div>
         </CardContent>
       </Card>
 

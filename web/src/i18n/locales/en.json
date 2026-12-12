@@ -2781,10 +2781,13 @@
     },
     "examples": {
       "title": "Client Configuration Examples",
-      "description": "Connect local AI clients via the ohmynet mcp stdio bridge without opening extra ports. Pass the token via environment variable, never as a CLI argument.",
-      "claudeCode": "Claude Code (CLI)",
-      "genericJson": "Generic MCP Client JSON (Claude Desktop, etc.)",
-      "envHint": "You can also save the token in a 0600 file and pass --token-file <path>."
+      "description": "Connect local AI clients via the ohmynet mcp stdio bridge without opening extra ports. Using a 0600 token file (--token-file) is recommended so the token stays out of shell history and client config files.",
+      "tokenFilePrep": "First save the token to ~/.config/ohmynet/mcp-token (e.g. via an editor, without passing plaintext on the command line) and restrict permissions: chmod 600 ~/.config/ohmynet/mcp-token",
+      "claudeCode": "Claude Code (Recommended: --token-file)",
+      "genericJson": "Generic MCP Client JSON (Claude Desktop, etc. — use an absolute path)",
+      "envAlternative": "Alternative: Environment Variable (OHMYNET_MCP_TOKEN)",
+      "envRiskWarning": "Security note: passing -e OHMYNET_MCP_TOKEN=\"...\" records the token in shell history and stores it in plaintext inside the AI client's config file. Prefer --token-file (0600) above whenever possible.",
+      "httpOriginWarning": "Note: the current admin UI origin {{origin}} uses plaintext HTTP with a dotted hostname or non-private IP, which ohmynet mcp rejects by default. Replace --server in the examples with your NAS LAN IP (e.g. http://192.168.1.x:8787) or an HTTPS URL."
     },
     "recentCalls": {
       "title": "Recent MCP Calls",

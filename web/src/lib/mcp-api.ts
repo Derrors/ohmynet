@@ -113,3 +113,43 @@ export const mcpApi = {
     });
   },
 };
+
+/**
+ * 与 CLI D11（ValidateServerURL）保持一致：判断给定 origin 作为 --server 时是否会被
+ * `ohmynet mcp` 因明文 HTTP 策略拒绝（带点域名或非回环/非 RFC1918/非 ULA IP）。
+ */
+export function isPlaintextHttpDisallowedByCLI(origin: string): boolean {
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== "http:") {
+      return false;
+    }
+    const rawHost = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    if (!rawHost) return false;
+
+    const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(rawHost);
+    if (ipv4) {
+      const octets = ipv4.slice(1).map((part) => Number.parseInt(part, 10));
+      if (octets.every((n) => n >= 0 && n <= 255)) {
+        const [a, b] = octets;
+        const allowed =
+          a === 127 ||
+          a === 10 ||
+          (a === 172 && b >= 16 && b <= 31) ||
+          (a === 192 && b === 168);
+        return !allowed;
+      }
+    }
+
+    if (rawHost.includes(":")) {
+      const isLoopback6 = rawHost === "::1" || rawHost === "0:0:0:0:0:0:0:1";
+      const isULA = /^f[cd][0-9a-f]{2}:/.test(rawHost);
+      return !(isLoopback6 || isULA);
+    }
+
+    const normalized = rawHost.replace(/\.$/, "");
+    return normalized !== "localhost" && normalized.includes(".");
+  } catch {
+    return false;
+  }
+}
