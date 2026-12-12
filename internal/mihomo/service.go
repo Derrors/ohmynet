@@ -192,9 +192,10 @@ func (s *Service) ResolveConnectionConfig(ctx context.Context, instanceID string
 		return nil, ErrNotFound
 	}
 	cfg := &ConnectionConfig{
-		InstanceID:    rec.Id,
-		ControllerURL: rec.GetString("controller_url"),
-		Enabled:       rec.GetBool("enabled"),
+		InstanceID:       rec.Id,
+		ControllerURL:    rec.GetString("controller_url"),
+		Enabled:          rec.GetBool("enabled"),
+		SampleIntervalMS: NormalizeSampleIntervalMS(rec.GetInt("sample_interval_ms")),
 	}
 	if !cfg.Enabled {
 		return cfg, nil
@@ -331,6 +332,13 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	if err != nil {
 		return nil, err
 	}
+	sampleIntervalMS := DefaultSampleIntervalMS
+	if in.SampleIntervalMS != nil {
+		sampleIntervalMS, err = ValidateSampleIntervalMS(*in.SampleIntervalMS)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	rec := core.NewRecord(col)
 	rec.Set("name", name)
@@ -345,6 +353,7 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	rec.Set("speedtest_url", speedtestURL)
 	rec.Set("enabled", enabled)
 	rec.Set("collect_traffic", collectTraffic)
+	rec.Set("sample_interval_ms", sampleIntervalMS)
 
 	if err := s.app.Save(rec); err != nil {
 		return nil, fmt.Errorf("create mihomo instance: %w", err)
@@ -357,13 +366,14 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 		Target: rec.Id,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
-			"name":             dto.Name,
-			"controller_url":   dto.ControllerURL,
-			"enabled":          dto.Enabled,
-			"collect_traffic":  dto.CollectTraffic,
-			"manage_config":    dto.ManageConfig,
-			"auto_apply_owned": dto.AutoApplyOwned,
-			"has_secret":       dto.Secret != "",
+			"name":               dto.Name,
+			"controller_url":     dto.ControllerURL,
+			"enabled":            dto.Enabled,
+			"collect_traffic":    dto.CollectTraffic,
+			"sample_interval_ms": dto.SampleIntervalMS,
+			"manage_config":      dto.ManageConfig,
+			"auto_apply_owned":   dto.AutoApplyOwned,
+			"has_secret":         dto.Secret != "",
 		},
 		IP: ip,
 	})
@@ -423,9 +433,19 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 
 	prevManageConfig := rec.GetBool("manage_config")
 	prevAutoApplyOwned := rec.GetBool("auto_apply_owned")
+	prevSampleIntervalMS := NormalizeSampleIntervalMS(rec.GetInt("sample_interval_ms"))
 	prevConfigPath := strings.TrimSpace(rec.GetString("config_path"))
 	prevReloadPath := strings.TrimSpace(rec.GetString("reload_path"))
 	configPathChanged := configPath != prevConfigPath || reloadPath != prevReloadPath
+
+	finalSampleIntervalMS := prevSampleIntervalMS
+	if in.SampleIntervalMS != nil {
+		validatedInterval, iErr := ValidateSampleIntervalMS(*in.SampleIntervalMS)
+		if iErr != nil {
+			return nil, iErr
+		}
+		finalSampleIntervalMS = validatedInterval
+	}
 
 	finalManageConfig := prevManageConfig
 	if in.ManageConfig != nil {
@@ -470,6 +490,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	if in.CollectTraffic != nil {
 		rec.Set("collect_traffic", *in.CollectTraffic)
 	}
+	rec.Set("sample_interval_ms", finalSampleIntervalMS)
 
 	if err := s.app.Save(rec); err != nil {
 		return nil, fmt.Errorf("update mihomo instance: %w", err)
@@ -497,6 +518,10 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 		"controller_url":  dto.ControllerURL,
 		"enabled":         dto.Enabled,
 		"collect_traffic": dto.CollectTraffic,
+		"sample_interval_ms": map[string]any{
+			"from": prevSampleIntervalMS,
+			"to":   dto.SampleIntervalMS,
+		},
 		"manage_config": map[string]any{
 			"from": prevManageConfig,
 			"to":   dto.ManageConfig,
@@ -686,6 +711,7 @@ func (s *Service) recordToDTO(ctx context.Context, r *core.Record) InstanceDTO {
 		SpeedtestURL:             r.GetString("speedtest_url"),
 		Enabled:                  r.GetBool("enabled"),
 		CollectTraffic:           r.GetBool("collect_traffic"),
+		SampleIntervalMS:         NormalizeSampleIntervalMS(r.GetInt("sample_interval_ms")),
 		Created:                  r.GetString("created"),
 		Updated:                  r.GetString("updated"),
 	}

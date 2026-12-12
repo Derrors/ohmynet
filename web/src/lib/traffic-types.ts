@@ -329,6 +329,7 @@ export interface MihomoInstanceDTO {
   speedtest_url?: string;
   enabled: boolean;
   collect_traffic: boolean;
+  sample_interval_ms?: 1000 | 500;
   created: string;
   updated: string;
 }
@@ -344,6 +345,7 @@ export interface MihomoInstanceInput {
   speedtest_url?: string | null;
   enabled?: boolean;
   collect_traffic?: boolean;
+  sample_interval_ms?: 1000 | 500;
 }
 
 export interface MihomoTestResult {

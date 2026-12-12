@@ -111,4 +111,68 @@ describe("MihomoSettingsPage controller_url_needs_resave notice (M4b B1)", () =>
     await screen.findByText("controller 地址不得包含查询参数（?）或片段（#）");
     expect(updateSpy).not.toHaveBeenCalled();
   });
+
+  it("renders D1 sampling interval selector (1000/500) with all three notes and submits selected value", async () => {
+    vi.spyOn(trafficApi, "listMihomoInstances").mockResolvedValue({
+      items: [
+        {
+          id: "inst-clean",
+          name: "main-mihomo",
+          controller_url: "http://127.0.0.1:9090",
+          secret: "",
+          config_path: "",
+          enabled: true,
+          collect_traffic: true,
+          sample_interval_ms: 500,
+          created: "2026-12-13T08:00:00Z",
+          updated: "2026-12-13T08:00:00Z",
+        },
+      ],
+    });
+    const updateSpy = vi
+      .spyOn(trafficApi, "updateMihomoInstance")
+      .mockResolvedValue({
+        id: "inst-clean",
+        name: "main-mihomo",
+        controller_url: "http://127.0.0.1:9090",
+        secret: "",
+        config_path: "",
+        enabled: true,
+        collect_traffic: true,
+        sample_interval_ms: 500,
+        created: "2026-12-13T08:00:00Z",
+        updated: "2026-12-13T08:00:00Z",
+      });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <MihomoSettingsPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText("main-mihomo");
+    expect(screen.getByText("500 ms 采样")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑实例" }));
+    await screen.findByText("连接采样间隔");
+    expect(
+      screen.getByText(/500 ms 可减少两次快照间关闭的短连接漏计/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/pushToManager=false/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/只有选择 1000 ms 时，与 neko-master 的流量对照才有意义/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await vi.waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
+    expect(updateSpy).toHaveBeenCalledWith(
+      "inst-clean",
+      expect.objectContaining({ sample_interval_ms: 500 }),
+    );
+  });
 });
