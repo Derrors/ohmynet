@@ -430,13 +430,13 @@ func EvaluateDiagnosis(targets []LinkTargetStatus) LinkDiagnosis {
 		}
 	}
 
-	// 规则 ③（A1 置于 ④/⑤ 之后，且显式要求 !anyVPSDown）：
-	// 国内目标正常、无 vps/other/proxy 异常、国外 direct 失败且 proxy 正常 -> 正常（国外直连受限），不告警。
+	// 规则 ③（A1 置于 ④/⑤ 之后，且显式要求 !anyVPSDown；M3：无任何 proxy 路径参与评估时若其余条件满足同样命中 ③）：
+	// 国内目标正常、无 vps/other/proxy 异常、国外 direct 失败，且（全部 proxy 正常 或 未配置代理/无 proxy 路径参与评估）-> 正常（国外直连受限），不告警。
 	if !anyVPSDown &&
 		len(cnDirect) > 0 && allMatchState(cnDirect, LinkPathStateOK) &&
 		allMatchState(vpsDirect, LinkPathStateOK) &&
 		allMatchState(otherDirect, LinkPathStateOK) &&
-		len(proxyAll) > 0 && allMatchState(proxyAll, LinkPathStateOK) &&
+		(len(proxyAll) == 0 || allMatchState(proxyAll, LinkPathStateOK)) &&
 		anyAbnormal(intlDirect) {
 		ev := make([]string, 0, len(intlDirect)+2)
 		for _, e := range intlDirect {
@@ -445,13 +445,21 @@ func EvaluateDiagnosis(targets []LinkTargetStatus) LinkDiagnosis {
 			}
 		}
 		ev = append(ev, fmt.Sprintf("cn direct: %d/%d ok", len(cnDirect), len(cnDirect)))
-		ev = append(ev, fmt.Sprintf("proxy paths: %d/%d ok", len(proxyAll), len(proxyAll)))
+		proxyUncompared := len(proxyAll) == 0
+		summary := "Normal (international direct restricted; domestic direct and proxy paths are healthy)"
+		if proxyUncompared {
+			summary = "Normal (international direct restricted; proxy not configured, unable to compare / 未配置代理，无法对比)"
+			ev = append(ev, "proxy: not configured, unable to compare (未配置代理，无法对比)")
+		} else {
+			ev = append(ev, fmt.Sprintf("proxy paths: %d/%d ok", len(proxyAll), len(proxyAll)))
+		}
 		return LinkDiagnosis{
-			Code:     DiagIntlDirectRestricted,
-			Rule:     3,
-			Alert:    false,
-			Summary:  "Normal (international direct restricted; domestic direct and proxy paths are healthy)",
-			Evidence: ev,
+			Code:            DiagIntlDirectRestricted,
+			Rule:            3,
+			Alert:           false,
+			ProxyUncompared: proxyUncompared,
+			Summary:         summary,
+			Evidence:        ev,
 		}
 	}
 

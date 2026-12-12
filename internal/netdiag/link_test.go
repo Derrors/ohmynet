@@ -2,7 +2,10 @@ package netdiag_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -376,9 +379,51 @@ func TestLinkDiagnosisRulesA1AllPositiveNegativeAndVPSNotMasked(t *testing.T) {
 	if d3Neg.Code != netdiag.DiagPartialFailure || d3Neg.Rule != 6 || !d3Neg.Alert {
 		t.Fatalf("rule 3 negative (degraded VPS) must fall through to rule 6 partial_failure, got %+v", d3Neg)
 	}
+
+	// 6. M3 正例：未配置代理（proxy 为 unconfigured，无任何 proxy 路径参与评估），
+	//    cn 与 vps direct 正常、仅 intl direct 异常 -> 仍命中 ③，标注「未配置代理，无法对比」，Alert=false。
+	d3NoProxy := netdiag.EvaluateDiagnosis([]netdiag.LinkTargetStatus{
+		mkTarget("t1", "AliDNS", linkprobe.KindDNS, "223.5.5.5", linkprobe.RegionCN, netdiag.LinkPathStateOK, "", nil),
+		mkTarget("t2", "Baidu", linkprobe.KindHTTPS, "https://www.baidu.com/", linkprobe.RegionCN, netdiag.LinkPathStateOK, "", nil),
+		mkTarget("t3", "Google 204", linkprobe.KindHTTPS, "https://www.google.com/generate_204", linkprobe.RegionIntl, netdiag.LinkPathStateDown, netdiag.LinkPathStateUnconfigured, nil),
+		mkTarget("t4", "MyVPS", linkprobe.KindTCP, "1.1.1.1:443", linkprobe.RegionVPS, netdiag.LinkPathStateOK, "", nil),
+	})
+	if d3NoProxy.Code != netdiag.DiagIntlDirectRestricted || d3NoProxy.Rule != 3 || d3NoProxy.Alert || !d3NoProxy.ProxyUncompared {
+		t.Fatalf("M3 positive (no proxy configured) want rule 3 with Alert=false & ProxyUncompared=true, got %+v", d3NoProxy)
+	}
+	if !strings.Contains(d3NoProxy.Summary, "未配置代理") {
+		t.Fatalf("M3 positive summary should note proxy not configured, got %q", d3NoProxy.Summary)
+	}
+
+	// M3 反例 1：未配置代理且 VPS direct down -> 命中规则 ④（绝不被 ③ 掩盖）
+	d3NoProxyVPSDown := netdiag.EvaluateDiagnosis([]netdiag.LinkTargetStatus{
+		mkTarget("t1", "AliDNS", linkprobe.KindDNS, "223.5.5.5", linkprobe.RegionCN, netdiag.LinkPathStateOK, "", nil),
+		mkTarget("t2", "Google 204", linkprobe.KindHTTPS, "https://www.google.com/generate_204", linkprobe.RegionIntl, netdiag.LinkPathStateDown, netdiag.LinkPathStateUnconfigured, nil),
+		mkTarget("t3", "MyVPS", linkprobe.KindTCP, "1.1.1.1:443", linkprobe.RegionVPS, netdiag.LinkPathStateDown, "", frpErr),
+	})
+	if d3NoProxyVPSDown.Code != netdiag.DiagVPSFailure || d3NoProxyVPSDown.Rule != 4 || !d3NoProxyVPSDown.Alert {
+		t.Fatalf("M3 negative (no proxy + VPS down) want rule 4 vps_failure, got %+v", d3NoProxyVPSDown)
+	}
+
+	// M3 反例 2：未配置代理且无 cn 目标、仅 intl direct down -> 命中规则 ①，不命中 ③
+	d3NoProxyNoCN := netdiag.EvaluateDiagnosis([]netdiag.LinkTargetStatus{
+		mkTarget("t1", "Google 204", linkprobe.KindHTTPS, "https://www.google.com/generate_204", linkprobe.RegionIntl, netdiag.LinkPathStateDown, netdiag.LinkPathStateUnconfigured, nil),
+	})
+	if d3NoProxyNoCN.Code != netdiag.DiagLocalEgressDown || d3NoProxyNoCN.Rule != 1 || !d3NoProxyNoCN.Alert {
+		t.Fatalf("M3 negative (no proxy + no cn targets) want rule 1 local_egress_down, got %+v", d3NoProxyNoCN)
+	}
+
+	// M3 反例 3：已配置代理且某 proxy 路径劣化 -> 不能命中 ③，落入规则 ⑥ 告警
+	d3ProxyDeg := netdiag.EvaluateDiagnosis([]netdiag.LinkTargetStatus{
+		mkTarget("t1", "AliDNS", linkprobe.KindDNS, "223.5.5.5", linkprobe.RegionCN, netdiag.LinkPathStateOK, "", nil),
+		mkTarget("t2", "Google 204", linkprobe.KindHTTPS, "https://www.google.com/generate_204", linkprobe.RegionIntl, netdiag.LinkPathStateDown, netdiag.LinkPathStateDegraded, nil),
+	})
+	if d3ProxyDeg.Code != netdiag.DiagPartialFailure || d3ProxyDeg.Rule != 6 || !d3ProxyDeg.Alert {
+		t.Fatalf("M3 negative (configured proxy degraded) want rule 6 partial_failure, got %+v", d3ProxyDeg)
+	}
 }
 
-// TestLinkSchedulerFrequencyCooldownConcurrencyAndDisabled 覆盖 §7 #4 / D3 / D12。
+// TestLinkSchedulerFrequencyCooldownConcurrencyAndDisabled 覆盖 §7 #4 / D3 / D12 / M2。
 func TestLinkSchedulerFrequencyCooldownConcurrencyAndDisabled(t *testing.T) {
 	app := newTestApp(t)
 	clk := newFakeClock(time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC))
@@ -393,13 +438,13 @@ func TestLinkSchedulerFrequencyCooldownConcurrencyAndDisabled(t *testing.T) {
 		LinkJitterFn: func() float64 { return -1.0 }, // 最大负向偏移 -10%，用于验证 60s 硬下限钳位
 	})
 
-	// 创建 8 个目标（间隔 60s）以测试并发上限 4。
+	// 创建 8 个不同地址的目标（间隔 60s）以测试并发上限 4，并遵守 S1 去重约束。
 	targets := make([]*netdiag.LinkTarget, 0, 8)
 	for i := 0; i < 8; i++ {
 		tr, err := svc.CreateLinkTarget(context.Background(), "admin1", "127.0.0.1", linkprobe.TargetSpec{
-			Name:        "DNS-" + string(rune('A'+i)),
-			Kind:        linkprobe.KindDNS,
-			Address:     "1.1.1.1",
+			Name:        fmt.Sprintf("Target-%d", i),
+			Kind:        linkprobe.KindHTTPS,
+			Address:     fmt.Sprintf("https://target-%d.example.com/", i),
 			Paths:       []string{linkprobe.PathDirect},
 			Region:      linkprobe.RegionIntl,
 			Enabled:     true,
@@ -410,17 +455,42 @@ func TestLinkSchedulerFrequencyCooldownConcurrencyAndDisabled(t *testing.T) {
 		}
 		targets = append(targets, tr)
 	}
+	disabledTarget, err := svc.CreateLinkTarget(context.Background(), "admin1", "127.0.0.1", linkprobe.TargetSpec{
+		Name:        "Disabled-Target",
+		Kind:        linkprobe.KindHTTPS,
+		Address:     "https://disabled.example.com/",
+		Paths:       []string{linkprobe.PathDirect},
+		Region:      linkprobe.RegionIntl,
+		Enabled:     false,
+		IntervalSec: 60,
+	})
+	if err != nil {
+		t.Fatalf("create disabled target: %v", err)
+	}
 
-	// 1. 默认关闭（enabled=false）时调度器发送 0 报文（D12）。
+	// 1. 默认关闭（enabled=false）时调度器与手动触发均发送 0 报文（D12 / M2）。
 	if ran := svc.RunLinkSchedulerTick(context.Background()); ran != 0 {
 		t.Fatalf("disabled scheduler must execute 0 targets, got %d", ran)
 	}
+	if _, err := svc.RunLinkProbes(context.Background(), "admin1", "127.0.0.1", netdiag.LinkRunRequest{}); !errors.Is(err, netdiag.ErrLinkProbeDisabled) {
+		t.Fatalf("M2: manual RunLinkProbes when globally disabled want ErrLinkProbeDisabled, got %v", err)
+	}
 	if calls := atomic.LoadInt64(&prober.calls); calls != 0 {
-		t.Fatalf("disabled scheduler must send 0 probes, got %d", calls)
+		t.Fatalf("disabled scheduler and manual run must send 0 probes, got %d", calls)
 	}
 
-	// 2. 开启总开关：8 个目标并发执行但峰值并发不超过 4（D3）。
+	// 2. 开启总开关后，显式指定禁用目标仍被拒绝且 0 报文（M2）。
 	enableLinkSettings(t, svc, true, "", 6, false)
+	if _, err := svc.RunLinkProbes(context.Background(), "admin1", "127.0.0.1", netdiag.LinkRunRequest{
+		TargetIDs: []string{disabledTarget.ID},
+	}); !errors.Is(err, netdiag.ErrLinkTargetDisabled) {
+		t.Fatalf("M2: manual RunLinkProbes on disabled target want ErrLinkTargetDisabled, got %v", err)
+	}
+	if calls := atomic.LoadInt64(&prober.calls); calls != 0 {
+		t.Fatalf("M2: rejected disabled target run must send 0 probes, got %d", calls)
+	}
+
+	// 3. 调度器：8 个启用目标并发执行但峰值并发不超过 4（D3），禁用目标不执行。
 	if ran := svc.RunLinkSchedulerTick(context.Background()); ran != 8 {
 		t.Fatalf("enabled first tick should run 8 targets, got %d", ran)
 	}

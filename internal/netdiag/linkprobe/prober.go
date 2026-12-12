@@ -192,9 +192,11 @@ func (p *NetxProber) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 
 	kind := strings.ToLower(strings.TrimSpace(req.Target.Kind))
 	if res.Path == PathProxy {
-		if kind == KindDNS || kind == KindICMP {
+		// M1（预审修订）：proxy 路径仅支持 https；mihomo 的 HTTP/SOCKS5 入站会在连上游前先回复成功，
+		// 经代理的 tcp 探测无意义。
+		if kind != KindHTTPS {
 			res.ErrorCategory = ErrCatOther
-			res.ErrorMessage = fmt.Sprintf("%s probe does not support proxy path", kind)
+			res.ErrorMessage = fmt.Sprintf("%s probe does not support proxy path (proxy only supports https)", kind)
 			return res
 		}
 		if strings.TrimSpace(req.ProxyURL) == "" {
@@ -303,16 +305,11 @@ func (p *NetxProber) probeTCP(ctx context.Context, req ProbeRequest, res ProbeRe
 	tctx := netx.WithDialTrace(pctx, dt)
 
 	start := time.Now()
-	var conn net.Conn
-	if res.Path == PathDirect {
-		conn, err = p.netMgr.DialTCP(tctx, normAddr, netx.HTTPClientOptions{
-			Timeout:       timeout,
-			Family:        netx.FamilyAny,
-			CheckTargetIP: checkIP,
-		})
-	} else {
-		conn, err = p.netMgr.DialViaProxy(tctx, req.ProxyURL, normAddr, timeout)
-	}
+	conn, err := p.netMgr.DialTCP(tctx, normAddr, netx.HTTPClientOptions{
+		Timeout:       timeout,
+		Family:        netx.FamilyAny,
+		CheckTargetIP: checkIP,
+	})
 	elapsed := time.Since(start)
 
 	if conn != nil {
@@ -322,12 +319,10 @@ func (p *NetxProber) probeTCP(ctx context.Context, req ProbeRequest, res ProbeRe
 	res.DNSMs = durationMS(dt.DNSDuration)
 	res.ConnectMs = durationMS(dt.ConnectDuration)
 	res.TotalMs = durationMS(elapsed)
-	if res.Path == PathDirect {
-		res.RemoteIPFamily = dt.RemoteIPFamily
-	}
+	res.RemoteIPFamily = dt.RemoteIPFamily
 
 	if err != nil {
-		res.ErrorCategory = classifyProbeError(err, res.Path == PathProxy, false)
+		res.ErrorCategory = classifyProbeError(err, false, false)
 		res.ErrorMessage = sanitizeErrorMessage(err)
 		return res
 	}

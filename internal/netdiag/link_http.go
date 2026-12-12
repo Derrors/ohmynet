@@ -163,6 +163,13 @@ func writeLinkTargetError(e *core.RequestEvent, err error) error {
 	switch {
 	case errors.Is(err, ErrLinkTargetNotFound):
 		return e.NotFoundError(err.Error(), nil)
+	case errors.Is(err, ErrLinkProbeDisabled),
+		errors.Is(err, ErrLinkTargetDisabled),
+		errors.Is(err, ErrLinkTargetDuplicate):
+		return e.JSON(http.StatusConflict, map[string]any{
+			"code":    http.StatusConflict,
+			"message": err.Error(),
+		})
 	case errors.Is(err, linkprobe.ErrInvalidTarget),
 		errors.Is(err, linkprobe.ErrBlockedTarget),
 		errors.Is(err, linkprobe.ErrSSHPortDisallowed),

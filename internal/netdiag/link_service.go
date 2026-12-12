@@ -115,12 +115,17 @@ func (s *Service) GetLinkStatus(ctx context.Context) (*LinkStatusResponse, error
 	}, nil
 }
 
-// RunLinkProbes 执行管理员手动「立即探测」（D3）：
-//   - 若指定 target_ids 则仅探测指定目标，否则探测全部已启用目标；
+// RunLinkProbes 执行管理员手动「立即探测」（D3 / M2）：
+//   - 若链路诊断总开关关闭，返回 ErrLinkProbeDisabled（HTTP 409），0 报文；
+//   - 若指定 target_ids 中包含已禁用目标，返回 ErrLinkTargetDisabled（HTTP 409），0 报文；
+//   - 若未指定 target_ids 则探测全部已启用目标；
 //   - 受单目标 60 秒冷却限制：冷却期内的目标不发包，直接返回最近一轮缓存结果；
 //   - 并发上限为 4 个目标（与自动调度共享信号量）。
 func (s *Service) RunLinkProbes(ctx context.Context, actor, ip string, req LinkRunRequest) (*LinkRunResult, error) {
 	linkCfg := s.currentLinkSettings()
+	if !linkCfg.Enabled {
+		return nil, ErrLinkProbeDisabled
+	}
 	allTargets, err := s.ListLinkTargets(ctx)
 	if err != nil {
 		return nil, err
@@ -143,6 +148,9 @@ func (s *Service) RunLinkProbes(ctx context.Context, actor, ip string, req LinkR
 			t, ok := byID[id]
 			if !ok {
 				return nil, fmt.Errorf("%w: %s", ErrLinkTargetNotFound, id)
+			}
+			if !t.Enabled {
+				return nil, fmt.Errorf("%w: %s", ErrLinkTargetDisabled, id)
 			}
 			selected = append(selected, t)
 		}
@@ -513,6 +521,11 @@ func (s *Service) evaluateAndNotifyAfterProbe(ctx context.Context, probedPairs m
 			} else if existing, ok := st.Paths[key]; ok && existing.ConfirmedState != "" {
 				ps.State = existing.ConfirmedState
 				ps.StateSince = existing.ConfirmedSince
+			} else if p == linkprobe.PathProxy && !proxyConfigured {
+				ps.State = LinkPathStateUnconfigured
+			} else {
+				// S3：未经 AdvanceDebounceState 确认的路径统一显示为 unknown，绝不越过状态机直接使用 raw state。
+				ps.State = LinkPathStateUnknown
 			}
 
 			cp := ps
@@ -608,6 +621,9 @@ func (s *Service) buildTargetStatus(
 		} else if existing, ok := persisted.Paths[key]; ok && existing.ConfirmedState != "" && existing.ConfirmedState != LinkPathStateUnconfigured {
 			ps.State = existing.ConfirmedState
 			ps.StateSince = existing.ConfirmedSince
+		} else {
+			// S3：尚无已持久化去抖状态时统一返回 unknown，避免绕过 AdvanceDebounceState 暴露未去抖 raw state。
+			ps.State = LinkPathStateUnknown
 		}
 		cp := ps
 		if p == linkprobe.PathDirect {

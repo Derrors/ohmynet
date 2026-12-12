@@ -62,6 +62,12 @@ var (
 	ErrLinkICMPUnavailable = errors.New("unprivileged ICMP is unavailable on this host")
 	// ErrLinkInvalidQuery 表示链路样本或目标查询参数不合法。
 	ErrLinkInvalidQuery = errors.New("invalid link probe query")
+	// ErrLinkProbeDisabled 表示链路诊断总开关关闭，禁止发起探测（M2 / D12）。
+	ErrLinkProbeDisabled = errors.New("link diagnostics is disabled; enable it in settings before probing")
+	// ErrLinkTargetDisabled 表示显式指定的探测目标处于禁用状态（M2）。
+	ErrLinkTargetDisabled = errors.New("link probe target is disabled")
+	// ErrLinkTargetDuplicate 表示已存在相同类型与规范化地址的目标（S1）。
+	ErrLinkTargetDuplicate = errors.New("a link probe target with the same kind and address already exists")
 )
 
 // FrpServerStatus 描述从 tunnel 模块只读获取的单个 FrpServer 状态（M6a D10 / §6）。
@@ -135,15 +141,16 @@ type LinkTargetStatus struct {
 	FRPStatus *FrpServerStatus `json:"frp_status,omitempty"`
 }
 
-// LinkDiagnosis 描述规则化综合定位结论（D8 / A1）。
+// LinkDiagnosis 描述规则化综合定位结论（D8 / A1 / M3）。
 type LinkDiagnosis struct {
-	Code        string            `json:"code"`
-	Rule        int               `json:"rule"`
-	Alert       bool              `json:"alert"`
-	Summary     string            `json:"summary"`
-	Evidence    []string          `json:"evidence"`
-	Since       string            `json:"since,omitempty"`
-	AffectedFRP []FrpServerStatus `json:"affected_frp,omitempty"`
+	Code            string            `json:"code"`
+	Rule            int               `json:"rule"`
+	Alert           bool              `json:"alert"`
+	ProxyUncompared bool              `json:"proxy_uncompared,omitempty"`
+	Summary         string            `json:"summary"`
+	Evidence        []string          `json:"evidence"`
+	Since           string            `json:"since,omitempty"`
+	AffectedFRP     []FrpServerStatus `json:"affected_frp,omitempty"`
 }
 
 // LinkStatusResponse 为 GET /api/netdiag/link/status 及 M6c MCP 复用的服务层返回结构。

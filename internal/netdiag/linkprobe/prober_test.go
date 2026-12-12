@@ -172,16 +172,23 @@ func TestValidateTargetSpecAndPort22AndDNSPortRejection(t *testing.T) {
 		t.Fatalf("unexpected normalized dns target: %+v", gotDNS)
 	}
 
-	// dns / icmp 禁止走 proxy 路径。
-	for _, kind := range []string{KindDNS, KindICMP} {
+	// M1（预审修订）：proxy 路径仅允许 https；dns / tcp / icmp 均禁止走 proxy 路径。
+	for _, tc := range []struct {
+		kind string
+		addr string
+	}{
+		{KindDNS, "1.1.1.1"},
+		{KindICMP, "1.1.1.1"},
+		{KindTCP, "1.1.1.1:443"},
+	} {
 		if _, err := ValidateTargetSpec(TargetSpec{
 			Name:    "NoProxy",
-			Kind:    kind,
-			Address: "1.1.1.1",
+			Kind:    tc.kind,
+			Address: tc.addr,
 			Paths:   []string{PathProxy},
 			Region:  RegionIntl,
-		}); err == nil {
-			t.Fatalf("expected %s with proxy path to be rejected", kind)
+		}); !errors.Is(err, ErrInvalidTarget) {
+			t.Fatalf("expected %s with proxy path to return ErrInvalidTarget, got %v", tc.kind, err)
 		}
 	}
 
@@ -674,23 +681,31 @@ func TestProberTCPHTTPSAndDualProxy(t *testing.T) {
 		t.Fatalf("https untrusted cert want tls, got %+v", tlsFail)
 	}
 
-	// 4. 双协议代理（HTTP CONNECT + SOCKS5）：验证 TCP & HTTPS 经代理成功且主机名原样转发。
+	// 4. 双协议代理（HTTP CONNECT + SOCKS5）：
+	//    M1 反向用例：Prober 遇到 tcp+proxy 必须直接按 other 拒绝且不连接代理；
+	//    HTTPS 经代理验证完整 TLS + HEAD 与主机名原样转发（ATYP=0x03 / HTTP CONNECT）。
 	var proxyMode atomic.Int32
 	tlsHostPort := strings.TrimPrefix(tlsSrv.URL, "https://")
 	proxyAddr, seenTargets := startFakeDualProxy(t, tlsHostPort, &proxyMode)
 
 	for _, scheme := range []string{"http", "socks5"} {
 		proxyURL := scheme + "://" + proxyAddr
-		// TCP over proxy（使用域名验证原样转发，不经本地解析）
+		// M1 反向用例：tcp + proxy 必须拒绝（error_category == "other"），且不向代理发任何请求。
 		pTCP := p.Probe(context.Background(), ProbeRequest{
-			Target:   TargetSpec{ID: "t-ptcp", Kind: KindTCP, Address: "remote.example.com:443"},
+			Target:   TargetSpec{ID: "t-ptcp-denied", Kind: KindTCP, Address: "remote.example.com:443"},
 			Path:     PathProxy,
 			ProxyURL: proxyURL,
 		})
-		if !pTCP.OK || pTCP.ErrorCategory != "" {
-			t.Fatalf("tcp via %s proxy failed: %+v", scheme, pTCP)
+		if pTCP.OK || pTCP.ErrorCategory != ErrCatOther {
+			t.Fatalf("M1: tcp via %s proxy must be rejected with other, got %+v", scheme, pTCP)
 		}
+		if len(seenTargets()) != 0 {
+			t.Fatalf("M1: rejected tcp+proxy must not contact proxy, got seen=%v", seenTargets())
+		}
+	}
 
+	for _, scheme := range []string{"http", "socks5"} {
+		proxyURL := scheme + "://" + proxyAddr
 		// HTTPS over proxy（通过 httptest TLS 服务器证书的 IP SAN 127.0.0.1 验证完整 TLS + HEAD）
 		pHTTPS := p.Probe(context.Background(), ProbeRequest{
 			Target:   TargetSpec{ID: "t-phttps", Kind: KindHTTPS, Address: tlsSrv.URL + "/generate_204"},
@@ -699,6 +714,16 @@ func TestProberTCPHTTPSAndDualProxy(t *testing.T) {
 		})
 		if !pHTTPS.OK || pHTTPS.HTTPStatus != http.StatusNoContent {
 			t.Fatalf("https via %s proxy failed: %+v", scheme, pHTTPS)
+		}
+
+		// HTTPS over proxy（使用 *.example.com 域名触发原样转发至代理，并与 httptest TLS 证书完成完整端到端 TLS + HEAD 握手）
+		pDomain := p.Probe(context.Background(), ProbeRequest{
+			Target:   TargetSpec{ID: "t-phttps-domain", Kind: KindHTTPS, Address: "https://remote.example.com:443/generate_204"},
+			Path:     PathProxy,
+			ProxyURL: proxyURL,
+		})
+		if !pDomain.OK || pDomain.HTTPStatus != http.StatusNoContent {
+			t.Fatalf("https domain via %s proxy failed: %+v", scheme, pDomain)
 		}
 	}
 
@@ -711,7 +736,7 @@ func TestProberTCPHTTPSAndDualProxy(t *testing.T) {
 	// 代理连通但远端拒绝/502 -> 不归类为 proxy
 	proxyMode.Store(1)
 	socksRef := p.Probe(context.Background(), ProbeRequest{
-		Target:   TargetSpec{ID: "t-sref", Kind: KindTCP, Address: "remote.example.com:443"},
+		Target:   TargetSpec{ID: "t-sref", Kind: KindHTTPS, Address: "https://remote.example.com:443/"},
 		Path:     PathProxy,
 		ProxyURL: "socks5://" + proxyAddr,
 	})
@@ -719,7 +744,7 @@ func TestProberTCPHTTPSAndDualProxy(t *testing.T) {
 		t.Fatalf("socks5 target refused want refused, got %+v", socksRef)
 	}
 	http502 := p.Probe(context.Background(), ProbeRequest{
-		Target:   TargetSpec{ID: "t-h502", Kind: KindTCP, Address: "remote.example.com:443"},
+		Target:   TargetSpec{ID: "t-h502", Kind: KindHTTPS, Address: "https://remote.example.com:443/"},
 		Path:     PathProxy,
 		ProxyURL: "http://" + proxyAddr,
 	})
@@ -730,7 +755,7 @@ func TestProberTCPHTTPSAndDualProxy(t *testing.T) {
 	// 代理本身不可达（已关闭回环端口）-> error_category == "proxy"
 	for _, scheme := range []string{"http", "socks5"} {
 		deadProxy := p.Probe(context.Background(), ProbeRequest{
-			Target:   TargetSpec{ID: "t-deadproxy", Kind: KindTCP, Address: "remote.example.com:443"},
+			Target:   TargetSpec{ID: "t-deadproxy", Kind: KindHTTPS, Address: "https://remote.example.com:443/"},
 			Path:     PathProxy,
 			ProxyURL: scheme + "://" + closedAddr,
 		})
@@ -741,7 +766,7 @@ func TestProberTCPHTTPSAndDualProxy(t *testing.T) {
 
 	// 代理路径上若目标为私网 IP 字面量，依然在拨号前被拦截（D4）
 	privOverProxy := p.Probe(context.Background(), ProbeRequest{
-		Target:   TargetSpec{ID: "t-priv-proxy", Kind: KindTCP, Address: "192.168.1.1:443"},
+		Target:   TargetSpec{ID: "t-priv-proxy", Kind: KindHTTPS, Address: "https://192.168.1.1/"},
 		Path:     PathProxy,
 		ProxyURL: "http://" + proxyAddr,
 	})

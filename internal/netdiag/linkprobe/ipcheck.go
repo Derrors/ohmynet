@@ -335,8 +335,8 @@ func normalizePaths(kind string, raw []string) ([]string, error) {
 			return nil, fmt.Errorf("%w: unsupported path %q", ErrInvalidTarget, p)
 		}
 	}
-	if (kind == KindDNS || kind == KindICMP) && hasProxy {
-		return nil, fmt.Errorf("%w: %s target only supports direct path", ErrInvalidTarget, kind)
+	if kind != KindHTTPS && hasProxy {
+		return nil, fmt.Errorf("%w: proxy path only supports https targets (%s only supports direct)", ErrInvalidTarget, kind)
 	}
 	out := make([]string, 0, 2)
 	if hasDirect {

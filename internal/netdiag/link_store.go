@@ -68,12 +68,18 @@ func (s *Service) CreateLinkTarget(ctx context.Context, actor, ip string, spec l
 		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionLinkProbeTargets, err)
 	}
 
-	var count int
-	if err := s.app.DB().Select("COUNT(*)").From(migrations.CollectionLinkProbeTargets).Row(&count); err != nil {
-		return nil, fmt.Errorf("count link probe targets: %w", err)
+	existing, err := s.ListLinkTargets(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if count >= MaxLinkProbeTargets {
+	if len(existing) >= MaxLinkProbeTargets {
 		return nil, ErrLinkTargetLimit
+	}
+	// S1：拒绝重复的（类型 + 规范化地址）组合，避免同一远端被多条记录叠加探测频率。
+	for _, t := range existing {
+		if t.Kind == norm.Kind && strings.EqualFold(t.Address, norm.Address) {
+			return nil, ErrLinkTargetDuplicate
+		}
 	}
 
 	pathsJSON, err := json.Marshal(norm.Paths)
@@ -130,6 +136,16 @@ func (s *Service) UpdateLinkTarget(ctx context.Context, actor, ip, id string, sp
 	}
 	if norm.Kind == linkprobe.KindICMP && !s.linkICMPCapability().Available {
 		return nil, fmt.Errorf("%w: %s", ErrLinkICMPUnavailable, s.linkICMPCapability().Reason)
+	}
+	// S1：更新时同样拒绝与其他记录重复的（类型 + 规范化地址）组合。
+	existing, err := s.ListLinkTargets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range existing {
+		if t.ID != id && t.Kind == norm.Kind && strings.EqualFold(t.Address, norm.Address) {
+			return nil, ErrLinkTargetDuplicate
+		}
 	}
 
 	pathsJSON, err := json.Marshal(norm.Paths)

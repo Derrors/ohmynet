@@ -8,12 +8,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/netdiag"
+	"github.com/Derrors/ohmynet/internal/netdiag/linkprobe"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
 
@@ -107,7 +109,7 @@ func TestLinkHTTPRBACValidationAndSamplesCap(t *testing.T) {
 		}
 	}
 
-	// 2. API 层拒绝非法目标（内网、22 端口未确认、DNS 带端口 A3 #3、ICMP 不可用 D6）
+	// 2. API 层拒绝非法目标（内网、22 端口未确认、DNS 带端口 A3 #3、ICMP 不可用 D6、TCP+proxy M1）
 	badPayloads := []struct {
 		name string
 		body string
@@ -116,6 +118,7 @@ func TestLinkHTTPRBACValidationAndSamplesCap(t *testing.T) {
 		{"ssh_port_22", `{"name":"SSH","kind":"tcp","address":"1.1.1.1:22","paths":["direct"],"region":"vps","enabled":true}`},
 		{"dns_with_port_A3", `{"name":"DNSPort","kind":"dns","address":"223.5.5.5:53","paths":["direct"],"region":"cn","enabled":true}`},
 		{"icmp_unavailable", `{"name":"Ping","kind":"icmp","address":"1.1.1.1","paths":["direct"],"region":"intl","enabled":true}`},
+		{"tcp_over_proxy_M1", `{"name":"TCPProxy","kind":"tcp","address":"1.1.1.1:443","paths":["direct","proxy"],"region":"vps","enabled":true}`},
 	}
 	for _, tc := range badPayloads {
 		if w := doReq(http.MethodPost, "/api/netdiag/link/targets", adminRes.Token, tc.body); w.Code != http.StatusBadRequest {
@@ -197,8 +200,67 @@ func TestLinkHTTPRBACValidationAndSamplesCap(t *testing.T) {
 		t.Fatalf("admin GET status should include address, got %+v", asResp.Targets)
 	}
 
-	// 5. admin 手动 run -> 第 1 次执行，立即第 2 次全部走冷却缓存
+	// 5. M2：总开关默认关闭时，POST /api/netdiag/link/run 必须返回 409 且 0 报文；
+	//    开启总开关后，显式指定禁用目标同样返回 409 且 0 报文；正常启用目标第 1 次执行、第 2 次走 60s 冷却缓存。
 	targetID := recResp.Items[0].ID
+	if wOff := doReq(http.MethodPost, "/api/netdiag/link/run", adminRes.Token, fmt.Sprintf(`{"target_ids":[%q]}`, targetID)); wOff.Code != http.StatusConflict {
+		t.Fatalf("M2: POST run when disabled = %d body=%s, want 409", wOff.Code, wOff.Body.String())
+	}
+	if calls := atomic.LoadInt64(&prober.calls); calls != 0 {
+		t.Fatalf("M2: POST run when disabled must send 0 probes, got %d", calls)
+	}
+
+	enableLinkSettings(t, svc, true, "", 6, false)
+
+	// 创建 1 个禁用目标并显式 run -> 必须返回 409 且 0 报文（M2），且测试后删除避免影响下方上限计数
+	wDis := doReq(http.MethodPost, "/api/netdiag/link/targets", adminRes.Token,
+		`{"name":"DisabledTarget","kind":"https","address":"https://disabled-http.example.com/","paths":["direct"],"region":"intl","enabled":false}`)
+	if wDis.Code != http.StatusCreated {
+		t.Fatalf("create disabled target = %d body=%s", wDis.Code, wDis.Body.String())
+	}
+	var disTarget netdiag.LinkTarget
+	_ = json.Unmarshal(wDis.Body.Bytes(), &disTarget)
+	if wRunDis := doReq(http.MethodPost, "/api/netdiag/link/run", adminRes.Token, fmt.Sprintf(`{"target_ids":[%q]}`, disTarget.ID)); wRunDis.Code != http.StatusConflict {
+		t.Fatalf("M2: POST run disabled target = %d body=%s, want 409", wRunDis.Code, wRunDis.Body.String())
+	}
+	if calls := atomic.LoadInt64(&prober.calls); calls != 0 {
+		t.Fatalf("M2: POST run disabled target must send 0 probes, got %d", calls)
+	}
+	if wDelDis := doReq(http.MethodDelete, "/api/netdiag/link/targets/"+disTarget.ID, adminRes.Token, ""); wDelDis.Code != http.StatusOK {
+		t.Fatalf("cleanup disabled target = %d", wDelDis.Code)
+	}
+
+	// S1：重复的（kind + address）在创建与更新时均返回 409
+	if wDup := doReq(http.MethodPost, "/api/netdiag/link/targets", adminRes.Token,
+		`{"name":"AliDNS-Dup","kind":"dns","address":"223.5.5.5","paths":["direct"],"region":"cn","enabled":true}`); wDup.Code != http.StatusConflict {
+		t.Fatalf("S1: duplicate kind+address create = %d body=%s, want 409", wDup.Code, wDup.Body.String())
+	}
+	if wDupUpd := doReq(http.MethodPut, "/api/netdiag/link/targets/"+recResp.Items[1].ID, adminRes.Token,
+		`{"name":"DNSPod-Conflict","kind":"dns","address":"223.5.5.5","paths":["direct"],"region":"cn","enabled":true}`); wDupUpd.Code != http.StatusConflict {
+		t.Fatalf("S1: duplicate kind+address update = %d body=%s, want 409", wDupUpd.Code, wDupUpd.Body.String())
+	}
+
+	// S3：直接写入原始样本但未经 AdvanceDebounceState 确认的目标，GetLinkStatus 仍显示为 unknown
+	unconfirmedID := recResp.Items[1].ID
+	if err := svc.InsertLinkSample(linkprobe.ProbeResult{
+		TargetID:      unconfirmedID,
+		Path:          linkprobe.PathDirect,
+		At:            clk.Now().Add(-2 * time.Minute),
+		OK:            false,
+		ErrorCategory: linkprobe.ErrCatTimeout,
+		TotalMs:       3000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wS3 := doReq(http.MethodGet, "/api/netdiag/link/status", adminRes.Token, "")
+	var s3Status netdiag.LinkStatusResponse
+	_ = json.Unmarshal(wS3.Body.Bytes(), &s3Status)
+	for _, ts := range s3Status.Targets {
+		if ts.Target.ID == unconfirmedID && ts.Direct != nil && ts.Direct.State != netdiag.LinkPathStateUnknown {
+			t.Fatalf("S3: unconfirmed path without persisted debounce state must show unknown, got %q", ts.Direct.State)
+		}
+	}
+
 	wRun1 := doReq(http.MethodPost, "/api/netdiag/link/run", adminRes.Token, fmt.Sprintf(`{"target_ids":[%q]}`, targetID))
 	if wRun1.Code != http.StatusOK {
 		t.Fatalf("POST run 1 = %d body=%s", wRun1.Code, wRun1.Body.String())
@@ -270,15 +332,15 @@ func TestLinkHTTPRBACValidationAndSamplesCap(t *testing.T) {
 		t.Fatalf("span > 48h want resolution=hourly with points, got res=%q len=%d", hourlyResp.Resolution, len(hourlyResp.Hourly))
 	}
 
-	// 7. 上限 20 个目标校验（已有 7 个，再加 13 个达 20，第 21 个必须 400）
+	// 7. 上限 20 个目标校验（已有 7 个，再加 13 个不同地址目标达 20，第 21 个必须 400）
 	for i := 0; i < 13; i++ {
-		body := fmt.Sprintf(`{"name":"Extra-%d","kind":"dns","address":"1.1.1.1","paths":["direct"],"region":"intl","enabled":false}`, i)
+		body := fmt.Sprintf(`{"name":"Extra-%d","kind":"https","address":"https://extra-%d.example.com/","paths":["direct"],"region":"intl","enabled":false}`, i, i)
 		if w := doReq(http.MethodPost, "/api/netdiag/link/targets", adminRes.Token, body); w.Code != http.StatusCreated {
 			t.Fatalf("create extra target %d = %d body=%s", i, w.Code, w.Body.String())
 		}
 	}
 	if w := doReq(http.MethodPost, "/api/netdiag/link/targets", adminRes.Token,
-		`{"name":"OverLimit","kind":"dns","address":"1.1.1.1","paths":["direct"],"region":"intl","enabled":false}`); w.Code != http.StatusBadRequest {
+		`{"name":"OverLimit","kind":"https","address":"https://over-limit.example.com/","paths":["direct"],"region":"intl","enabled":false}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("21st target want 400, got %d body=%s", w.Code, w.Body.String())
 	}
 
