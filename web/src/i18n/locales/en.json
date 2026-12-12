@@ -1250,7 +1250,8 @@
       "ipConflictTitle": "Manual IP Conflict (manual takes precedence)",
       "ipConflictRow": "IP {{ip}} is manually assigned to \"{{device}}\"; discovery did not overwrite it.",
       "observations": "Recent Observations",
-      "noObservations": "No observations recorded yet"
+      "noObservations": "No observations recorded yet",
+      "noLinkedSubscriptions": "No linked subscriptions"
     },
     "ont": {
       "cardTitle": "ONT Read-Only Status",

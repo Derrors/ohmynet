@@ -1,10 +1,12 @@
 import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router-dom";
 import {
   AlertTriangle,
   Check,
   Info,
+  Link2,
   Loader2,
   Radio,
   RefreshCw,
@@ -20,6 +22,7 @@ import {
   deviceApi,
   type ONTAdapterConfigInput,
 } from "@/lib/device-api";
+import { listDeviceLinkedSubscriptions } from "@/lib/proxy-api";
 import { trafficApi } from "@/lib/traffic-api";
 import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/use-devices";
 import type { DeviceDTO } from "@/lib/traffic-types";
@@ -63,6 +66,13 @@ export function DeviceDetailDialog({
   const obsQuery = useQuery({
     queryKey: ["devices", "observations", device?.id],
     queryFn: () => deviceApi.listObservations(device!.id, 30),
+    enabled: Boolean(open && device?.id),
+    retry: false,
+  });
+
+  const linkedSubsQuery = useQuery({
+    queryKey: ["proxy", "device-linked-subs", device?.id],
+    queryFn: () => listDeviceLinkedSubscriptions(device!.id),
     enabled: Boolean(open && device?.id),
     retry: false,
   });
@@ -707,6 +717,64 @@ export function DeviceDetailDialog({
               )}
             </div>
           )}
+
+          {/* 关联订阅（M5 §6 / M4b §5） */}
+          <div className="space-y-2">
+            <div className="text-xs font-medium text-muted-foreground">
+              {t("devicesPage.linkedSubscriptions")} (
+              {(linkedSubsQuery.data ?? []).length})
+            </div>
+            {linkedSubsQuery.isLoading ? (
+              <div className="py-2 flex items-center text-muted-foreground">
+                <Loader2 className="w-4 h-4 animate-spin" />
+              </div>
+            ) : (linkedSubsQuery.data ?? []).length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                {t("devicesPage.detail.noLinkedSubscriptions")}
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {(linkedSubsQuery.data ?? []).map((sub) => {
+                  const badge = (
+                    <Badge
+                      variant={sub.enabled ? "outline" : "secondary"}
+                      className="text-xs gap-1 font-normal"
+                    >
+                      <Link2 className="w-3 h-3 shrink-0" />
+                      <span className="font-medium">{sub.name}</span>
+                      <span className="font-mono text-[10px] text-muted-foreground">
+                        {sub.token_prefix}…
+                      </span>
+                      {!sub.enabled && (
+                        <span className="text-[10px] text-muted-foreground">
+                          ({t("common.disabled")})
+                        </span>
+                      )}
+                    </Badge>
+                  );
+                  const tooltip = t("devicesPage.linkedSubsTooltip", {
+                    instance: sub.instance_name || sub.instance,
+                    count: sub.fetch_count,
+                  });
+                  return isAdmin ? (
+                    <Link
+                      key={sub.id}
+                      to={`/proxy/subscriptions?instance=${encodeURIComponent(sub.instance)}`}
+                      title={tooltip}
+                      onClick={() => onOpenChange(false)}
+                      className="hover:opacity-80 transition-opacity"
+                    >
+                      {badge}
+                    </Link>
+                  ) : (
+                    <span key={sub.id} title={tooltip}>
+                      {badge}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
           {/* 最近观测记录（M5 §6） */}
           <div className="space-y-2">

@@ -190,6 +190,18 @@ describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
         },
       ],
     });
+    vi.spyOn(proxyApi, "listDeviceLinkedSubscriptions").mockResolvedValue([
+      {
+        id: "sub-ont-1",
+        name: "Home Proxy Sub",
+        instance: "inst-1",
+        instance_name: "Home Mihomo",
+        token_prefix: "ohm_1234",
+        format: "mihomo_profile",
+        enabled: true,
+        fetch_count: 5,
+      },
+    ]);
     const updateSpy = vi
       .spyOn(trafficApi, "updateManagedDevice")
       .mockResolvedValue(ontDevice);
@@ -227,6 +239,12 @@ describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
         reset_vendor_auto: true,
       });
     });
+
+    // 验证关联订阅展示（M5 §6 / M4b §5）
+    await waitFor(() => {
+      expect(screen.getByText("Home Proxy Sub")).toBeTruthy();
+    });
+    expect(screen.getByText(/ohm_1234/)).toBeTruthy();
 
     // 验证光猫状态卡片（auth_failed 暂停提示、低光功率数值、WAN IPv4、立即刷新按钮）
     expect(screen.getByText(/已自动暂停轮询/)).toBeTruthy();

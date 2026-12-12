@@ -1250,7 +1250,8 @@
       "ipConflictTitle": "手动 IP 冲突提示（以手动为准）",
       "ipConflictRow": "IP {{ip}} 已手动分配给「{{device}}」，发现结果未写入此设备。",
       "observations": "最近观测记录",
-      "noObservations": "暂无观测记录"
+      "noObservations": "暂无观测记录",
+      "noLinkedSubscriptions": "暂无关联订阅"
     },
     "ont": {
       "cardTitle": "光猫只读状态",
