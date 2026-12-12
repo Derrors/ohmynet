@@ -421,6 +421,16 @@ func (s *Service) buildIPSourceConfigForOwnedSpec(spec OwnedRecordSpec, family i
 			Params: json.RawMessage(`{}`),
 		}, nil
 
+	case ipsource.KindUPnPWAN:
+		if family != netx.FamilyV4 {
+			return ipsource.Config{}, fmt.Errorf("%w: upnp_wan ip source only supports IPv4 A records", ErrInvalidInput)
+		}
+		return ipsource.Config{
+			Kind:   ipsource.KindUPnPWAN,
+			Family: family,
+			Params: json.RawMessage(`{}`),
+		}, nil
+
 	case "existing":
 		srcID := strings.TrimSpace(spec.ExistingSourceID)
 		if srcID == "" {
@@ -533,6 +543,8 @@ func (s *Service) ensureOwnedIPSourceForRecord(owner, sourceKind string, family 
 	case ipsource.KindStatic:
 		rawParams, _ = json.Marshal(ipsource.StaticParams{IP: strings.TrimSpace(staticIP)})
 	case ipsource.KindInterface:
+		rawParams = json.RawMessage(`{}`)
+	case ipsource.KindUPnPWAN:
 		rawParams = json.RawMessage(`{}`)
 	default:
 		return "", fmt.Errorf("%w: unsupported owned source kind %q", ErrInvalidInput, sourceKind)

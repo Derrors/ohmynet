@@ -138,6 +138,27 @@ export function ExposurePlanPanel({
           </div>
         )}
 
+        {preview.port_mapping && (
+          <div className="rounded-lg border p-3 space-y-1">
+            <div className="font-medium">
+              {t("exposure.modules.port_mapping")}
+            </div>
+            <div className="font-mono text-muted-foreground break-all">
+              [{preview.port_mapping.op}] {preview.port_mapping.external_port}/
+              {preview.port_mapping.protocol} →{" "}
+              {preview.port_mapping.internal_client}:
+              {preview.port_mapping.internal_port}
+            </div>
+            <div className="text-[11px] text-muted-foreground">
+              {preview.port_mapping.lease_seconds > 0
+                ? t("exposure.detail.leaseSecondsValue", {
+                    seconds: preview.port_mapping.lease_seconds,
+                  })
+                : t("exposure.detail.permanentLeaseBadge")}
+            </div>
+          </div>
+        )}
+
         {preview.dns_records && preview.dns_records.length > 0 && (
           <div className="rounded-lg border p-3 space-y-1 md:col-span-2">
             <div className="font-medium">{t("exposure.modules.ddns")}</div>

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
@@ -473,6 +474,99 @@ func (s *Service) ListAllOwnedByPrefix(_ context.Context, prefix string) ([]Rout
 		out = append(out, s.recordToRouteDTO(r))
 	}
 	return out, nil
+}
+
+// AdminHTTPPort 返回 ohmynet 管理界面当前监听端口（用于 D3 禁止将管理界面端口映射至公网）；未知时返回 0。
+func (s *Service) AdminHTTPPort() int {
+	if s == nil || strings.TrimSpace(s.adminHTTPAddr) == "" {
+		return 0
+	}
+	_, port, err := parseAddrPort(s.adminHTTPAddr)
+	if err != nil || port <= 0 {
+		return 0
+	}
+	return port
+}
+
+// DirectPortAcceptsIPv4 只读判断 ingress 的指定 direct 监听端口是否接受来自 NAS 局域网 IPv4 的连接（M6b D5 / §6）。
+// localIPv4 非空时，若某条 direct_listen 绑定到具体 IPv4 地址则要求与 localIPv4 一致；通配地址（"" / 0.0.0.0 / ::）均视为接受。
+// 仅监听在具体 IPv6 地址（如 [2001:db8::1]:8443）或回环地址上的端口返回 false。
+func (s *Service) DirectPortAcceptsIPv4(ctx context.Context, port int, localIPv4 string) (bool, error) {
+	if port <= 0 || port > 65535 {
+		return false, nil
+	}
+	cfg, err := s.GetSettings(ctx)
+	if err != nil {
+		return false, err
+	}
+	var wantIP netip.Addr
+	if trimmed := strings.TrimSpace(localIPv4); trimmed != "" {
+		if parsed, pErr := netip.ParseAddr(trimmed); pErr == nil && parsed.Unmap().Is4() {
+			wantIP = parsed.Unmap()
+		}
+	}
+	for _, raw := range cfg.DirectListen {
+		host, p, pErr := parseAddrPort(raw)
+		if pErr != nil || p != port {
+			continue
+		}
+		if directBindHostAcceptsLANIPv4(host, wantIP) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// DirectIPv4ListenPorts 只读返回所有已配置的 direct_listen 端口中接受 NAS 局域网 IPv4 的端口列表与全部 direct 端口列表（M6b D5）。
+func (s *Service) DirectIPv4ListenPorts(ctx context.Context, localIPv4 string) (ipv4Ports []int, allDirectPorts []int, err error) {
+	cfg, err := s.GetSettings(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var wantIP netip.Addr
+	if trimmed := strings.TrimSpace(localIPv4); trimmed != "" {
+		if parsed, pErr := netip.ParseAddr(trimmed); pErr == nil && parsed.Unmap().Is4() {
+			wantIP = parsed.Unmap()
+		}
+	}
+	seenAll := make(map[int]struct{}, len(cfg.DirectListen))
+	seenV4 := make(map[int]struct{}, len(cfg.DirectListen))
+	for _, raw := range cfg.DirectListen {
+		host, p, pErr := parseAddrPort(raw)
+		if pErr != nil || p <= 0 || p > 65535 {
+			continue
+		}
+		if _, ok := seenAll[p]; !ok {
+			seenAll[p] = struct{}{}
+			allDirectPorts = append(allDirectPorts, p)
+		}
+		if directBindHostAcceptsLANIPv4(host, wantIP) {
+			if _, ok := seenV4[p]; !ok {
+				seenV4[p] = struct{}{}
+				ipv4Ports = append(ipv4Ports, p)
+			}
+		}
+	}
+	return ipv4Ports, allDirectPorts, nil
+}
+
+func directBindHostAcceptsLANIPv4(host string, wantLocalIPv4 netip.Addr) bool {
+	// net.Listen("tcp", ":port" / "0.0.0.0:port" / "[::]:port") 在双栈主机上均接受 IPv4 入站。
+	if isWildcardBindHost(host) {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	if !ip.Is4() || ip.IsLoopback() {
+		return false
+	}
+	if wantLocalIPv4.IsValid() {
+		return ip == wantLocalIPv4
+	}
+	return true
 }
 
 func (s *Service) findRouteByHostname(normHost string) (*core.Record, error) {

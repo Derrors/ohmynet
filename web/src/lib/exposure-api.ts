@@ -48,7 +48,12 @@ async function exposureRequest<T>(
   return parsed as T;
 }
 
-export type ExposureStrategy = "auto" | "frp" | "ipv6" | "hybrid";
+export type ExposureStrategy =
+  | "auto"
+  | "frp"
+  | "ipv6"
+  | "hybrid"
+  | "port_forward";
 export type ExposureTLSMode = "acme" | "passthrough" | "none";
 export type ExposureAccessMode = "public" | "basic_auth" | "lan_only";
 export type ExposureStatus =
@@ -97,6 +102,39 @@ export interface ComponentHealth {
   pending_count?: number;
 }
 
+export interface PortMappingHealth {
+  status: "ok" | "degraded" | "not_applicable" | string;
+  message?: string;
+  object_id?: string;
+  igd_location_host?: string;
+  external_port?: number;
+  internal_client?: string;
+  internal_port?: number;
+  protocol?: string;
+  lease_seconds: number;
+  remaining_seconds?: number;
+  permanent_lease?: boolean;
+  last_renewed_at?: string;
+  expires_at?: string;
+}
+
+export interface PortForwardCheckItem {
+  key: string;
+  ok: boolean;
+  reason_code?: string;
+  detail?: string;
+}
+
+export interface PortForwardAvailabilityDTO {
+  available: boolean;
+  switch_enabled: boolean;
+  profile_age_seconds?: number;
+  nat_type?: string;
+  reason_code?: string;
+  reason?: string;
+  checks: PortForwardCheckItem[];
+}
+
 export interface ExposureStatusDetail {
   checked_at?: string;
   applied_hostname?: string;
@@ -107,6 +145,7 @@ export interface ExposureStatusDetail {
   certificate?: ComponentHealth;
   ingress?: ComponentHealth;
   tunnel?: ComponentHealth;
+  port_mapping?: PortMappingHealth;
   dns?: ComponentHealth;
   mihomo?: ComponentHealth;
   degraded_reasons?: string[];
@@ -136,6 +175,8 @@ export interface ExposureDTO {
   frp_vhost_http_port?: number;
   ipv6_port?: number;
   ipv6_ip_source?: string;
+  pf_external_port?: number;
+  pf_internal_port?: number;
   dns_provider: string;
   dns_provider_name?: string;
   dns_zone?: string;
@@ -170,6 +211,7 @@ export interface ExposureInput {
   frp_vhost_https_port?: number;
   frp_vhost_http_port?: number;
   ipv6_ip_source?: string;
+  pf_external_port?: number;
   dns_provider: string;
   dns_ttl?: number;
   dns_proxied?: boolean;
@@ -239,6 +281,18 @@ export interface MihomoPreviewInfo {
   note: string;
 }
 
+export interface PortMappingPreviewInfo {
+  op: string;
+  igd_location_host?: string;
+  external_port: number;
+  internal_client?: string;
+  internal_port: number;
+  protocol: string;
+  lease_seconds: number;
+  wan_ipv4?: string;
+  description?: string;
+}
+
 export interface PlanPreviewDTO {
   plan_id: string;
   exposure_id: string;
@@ -246,6 +300,8 @@ export interface PlanPreviewDTO {
   resolved_strategy?: string;
   resolve_reason?: string;
   ipv6_port?: number;
+  pf_external_port?: number;
+  pf_internal_port?: number;
   plan_fingerprint: string;
   expires_at: string;
   has_changes: boolean;
@@ -253,6 +309,7 @@ export interface PlanPreviewDTO {
   overwrite_records?: OverwriteRecordSummary[];
   certificate?: CertPreviewInfo;
   frp_proxy?: FRPProxyPreviewInfo;
+  port_mapping?: PortMappingPreviewInfo;
   dns_records?: DNSPreviewItem[];
   mihomo?: MihomoPreviewInfo;
   groups: ModulePlanGroup[];
@@ -424,6 +481,13 @@ export const exposureApi = {
     return exposureRequest<ExposureDTO>(
       `/api/exposures/${encodeURIComponent(id)}/mihomo-sync`,
       { method: "POST" },
+    );
+  },
+
+  // Port forwarding strategy availability (read-only profile check, zero SOAP)
+  getPortForwardAvailability(): Promise<PortForwardAvailabilityDTO> {
+    return exposureRequest<PortForwardAvailabilityDTO>(
+      "/api/exposure/strategies/port_forward/availability",
     );
   },
 

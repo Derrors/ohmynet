@@ -98,7 +98,9 @@ var prodForbiddenTypes = map[string]map[string]bool{
 //     严禁使用 http.DefaultTransport/net.ListenUDP/net.ListenPacket/tls.Dial*；
 //   - 所有非测试生产代码中 github.com/coder/websocket.Dial 不得作为方法值逃逸，且每次调用必须在流敏感分析下
 //     传入显式非 nil 且非自建字面量的 HTTPClient；
-//   - 全仓库源码（除本测试的禁用清单常量本身外）严禁出现任何 UPnP 写动作名称。
+//   - 全仓库 UPnP 写动作字符串守卫（M6b §3 #6 / D2）：
+//     AddPortMapping 与 DeletePortMapping 仅允许出现在 internal/device/adapter/upnpigd/（含 igdmock）下；
+//     其余 5 个禁止动作与 WANIPv6FirewallControl 全仓库（包括 upnpigd 本身）严禁出现。
 func TestOutboundNetworkASTGuard(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -178,17 +180,7 @@ func TestOutboundNetworkASTGuard(t *testing.T) {
 		}
 	}
 
-	// 全仓库禁用 UPnP 写动作字符串扫描（排除本测试文件本身与 .git/.local/node_modules/bin）。
-	forbiddenUPnPWrites := []string{
-		"AddPortMapping",
-		"DeletePortMapping",
-		"AddAnyPortMapping",
-		"DeletePortMappingRange",
-		"SetConnectionType",
-		"ForceTermination",
-		"RequestConnection",
-	}
-
+	// 全仓库 UPnP 写动作字符串扫描（M6b §3 #6 / D2，排除本测试文件本身与 .git/.local/node_modules/bin/dist）。
 	skipDirs := map[string]bool{
 		".git":         true,
 		".local":       true,
@@ -219,18 +211,52 @@ func TestOutboundNetworkASTGuard(t *testing.T) {
 		if readErr != nil {
 			return nil
 		}
-		content := string(raw)
-		for _, forbidden := range forbiddenUPnPWrites {
-			if strings.Contains(content, forbidden) {
-				rel, _ := filepath.Rel(repoRoot, path)
-				t.Errorf("forbidden UPnP write action string %q found in %s", forbidden, rel)
-			}
+		rel, _ := filepath.Rel(repoRoot, path)
+		for _, v := range checkUPnPStringPolicy(rel, string(raw)) {
+			t.Error(v)
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("walk repo root for UPnP write check: %v", err)
 	}
+}
+
+// checkUPnPStringPolicy 校验 M6b §3 #6 / D2 的 UPnP 字符串守卫策略：
+//   - AddPortMapping / DeletePortMapping 仅允许出现在 internal/device/adapter/upnpigd/（含 igdmock）下；
+//   - AddAnyPortMapping / DeletePortMappingRange / SetConnectionType / ForceTermination / RequestConnection / WANIPv6FirewallControl
+//     全仓库严禁出现，包括 internal/device/adapter/upnpigd/ 本身。
+func checkUPnPStringPolicy(relPath, content string) []string {
+	scopedUPnPWrites := []string{
+		"AddPortMapping",
+		"DeletePortMapping",
+	}
+	alwaysForbiddenUPnPStrings := []string{
+		"AddAnyPortMapping",
+		"DeletePortMappingRange",
+		"SetConnectionType",
+		"ForceTermination",
+		"RequestConnection",
+		"WANIPv6FirewallControl",
+	}
+
+	relSlash := filepath.ToSlash(relPath)
+	inUPnPIGD := strings.HasPrefix(relSlash, "internal/device/adapter/upnpigd/")
+
+	var violations []string
+	if !inUPnPIGD {
+		for _, s := range scopedUPnPWrites {
+			if strings.Contains(content, s) {
+				violations = append(violations, fmt.Sprintf("UPnP write action string %q is only allowed under internal/device/adapter/upnpigd/, found in %s", s, relSlash))
+			}
+		}
+	}
+	for _, s := range alwaysForbiddenUPnPStrings {
+		if strings.Contains(content, s) {
+			violations = append(violations, fmt.Sprintf("forbidden UPnP action/service string %q found in %s (forbidden repo-wide including upnpigd)", s, relSlash))
+		}
+	}
+	return violations
 }
 
 func inspectFileForOutboundViolations(fset *token.FileSet, fileAST *ast.File, strictProd bool) []string {
@@ -1074,6 +1100,46 @@ func goodVar(ctx context.Context, c *http.Client) {
 	}
 	if violations := inspectFileForOutboundViolations(fset, goodFile, true); len(violations) != 0 {
 		t.Fatalf("expected 0 violations on valid code, got: %v", violations)
+	}
+}
+
+// TestUPnPStringPolicyGuard 验证 M6b §3 #6 收窄后的 UPnP 写字符串守卫对合法与非法位置均准确判定。
+func TestUPnPStringPolicyGuard(t *testing.T) {
+	if v := checkUPnPStringPolicy("internal/device/adapter/upnpigd/client.go", "AddPortMapping DeletePortMapping"); len(v) != 0 {
+		t.Fatalf("expected AddPortMapping/DeletePortMapping allowed inside upnpigd, got: %v", v)
+	}
+	if v := checkUPnPStringPolicy("internal/device/adapter/upnpigd/igdmock/igdmock.go", "AddPortMapping DeletePortMapping"); len(v) != 0 {
+		t.Fatalf("expected AddPortMapping/DeletePortMapping allowed inside igdmock, got: %v", v)
+	}
+	for _, rel := range []string{
+		"internal/device/port_mapping.go",
+		"internal/exposure/plan.go",
+		"internal/netdiag/upnp.go",
+		"web/src/pages/reachability/exposures-page.tsx",
+	} {
+		for _, act := range []string{"AddPortMapping", "DeletePortMapping"} {
+			if v := checkUPnPStringPolicy(rel, act); len(v) == 0 {
+				t.Fatalf("expected %s in %s to be rejected", act, rel)
+			}
+		}
+	}
+	for _, rel := range []string{
+		"internal/device/adapter/upnpigd/client.go",
+		"internal/device/adapter/upnpigd/igdmock/igdmock.go",
+		"internal/device/port_mapping.go",
+	} {
+		for _, forbidden := range []string{
+			"AddAnyPortMapping",
+			"DeletePortMappingRange",
+			"SetConnectionType",
+			"ForceTermination",
+			"RequestConnection",
+			"WANIPv6FirewallControl",
+		} {
+			if v := checkUPnPStringPolicy(rel, forbidden); len(v) == 0 {
+				t.Fatalf("expected %s in %s to be rejected repo-wide", forbidden, rel)
+			}
+		}
 	}
 }
 

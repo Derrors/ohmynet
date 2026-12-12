@@ -1,11 +1,16 @@
 import * as React from "react";
+import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
+  AlertTriangle,
+  ExternalLink,
   Info,
   Loader2,
+  Network,
   Play,
   Radar,
+  RefreshCw,
   Save,
   ShieldAlert,
 } from "lucide-react";
@@ -15,8 +20,19 @@ import { useAuth } from "@/lib/auth";
 import {
   deviceApi,
   type DiscoverySettingsDTO,
+  type OrphanPortMappingScanResultDTO,
 } from "@/lib/device-api";
 import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/use-devices";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -62,6 +78,79 @@ export function DiscoverySettingsPage() {
     queryKey: ["devices", "discovery", "status"],
     queryFn: () => deviceApi.getDiscoveryStatus(),
     enabled: isAdmin,
+  });
+
+  // M6b §5：UPnP 端口映射全局设置、受管映射与孤儿扫描
+  const pmSettingsQuery = useQuery({
+    queryKey: ["devices", "port-mapping", "settings"],
+    queryFn: () => deviceApi.getPortMappingSettings(),
+    enabled: isAdmin,
+  });
+
+  const pmListQuery = useQuery({
+    queryKey: ["devices", "port-mapping", "list"],
+    queryFn: () => deviceApi.listPortMappings(),
+    enabled: isAdmin,
+  });
+
+  const [pmLeaseText, setPmLeaseText] = React.useState("3600");
+  const [pmError, setPmError] = React.useState("");
+  const [pmConfirmOpen, setPmConfirmOpen] = React.useState(false);
+  const [pmScanResult, setPmScanResult] =
+    React.useState<OrphanPortMappingScanResultDTO | null>(null);
+
+  React.useEffect(() => {
+    if (pmSettingsQuery.data?.lease_seconds) {
+      setPmLeaseText(String(pmSettingsQuery.data.lease_seconds));
+    }
+  }, [pmSettingsQuery.data?.lease_seconds]);
+
+  const pmUpdateMutation = useMutation({
+    mutationFn: (body: {
+      enabled?: boolean;
+      lease_seconds?: number;
+      confirm?: boolean;
+    }) => deviceApi.updatePortMappingSettings(body),
+    onSuccess: (saved) => {
+      setPmError("");
+      setPmLeaseText(String(saved.lease_seconds));
+      setPmConfirmOpen(false);
+      void queryClient.invalidateQueries({
+        queryKey: ["devices", "port-mapping", "settings"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["exposure", "port-forward-availability"],
+      });
+      toast.success(t("portMappingSettings.savedToast"));
+    },
+    onError: (err) => {
+      setPmError(err instanceof APIError ? err.message : String(err));
+    },
+  });
+
+  const pmScanOrphansMutation = useMutation({
+    mutationFn: () => deviceApi.scanOrphanPortMappings(),
+    onSuccess: (res) => {
+      setPmError("");
+      setPmScanResult(res);
+      void queryClient.invalidateQueries({
+        queryKey: ["devices", "port-mapping", "list"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["exposure", "orphans"],
+      });
+      toast.success(
+        t("portMappingSettings.scanDoneToast", {
+          scanned: res.scanned_count,
+          orphans: res.orphans.length,
+        }),
+      );
+    },
+    onError: (err) => {
+      const msg = err instanceof APIError ? err.message : String(err);
+      setPmError(msg);
+      toast.error(msg);
+    },
   });
 
   const [form, setForm] = React.useState<DiscoverySettingsDTO>(DEFAULT_SETTINGS);
@@ -424,6 +513,256 @@ export function DiscoverySettingsPage() {
           )}
         </form>
       )}
+
+      {/* M6b §5 / D6：UPnP 端口映射全局设置、二次确认开关、租期与孤儿扫描 */}
+      <Card data-testid="port-mapping-settings-card">
+        <CardHeader>
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div>
+              <CardTitle className="text-base flex items-center gap-2">
+                <Network className="w-4 h-4 text-primary" />
+                {t("portMappingSettings.title")}
+              </CardTitle>
+              <CardDescription className="mt-0.5">
+                {t("portMappingSettings.description")}
+              </CardDescription>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="port-mapping-scan-orphans-btn"
+              disabled={
+                !pmSettingsQuery.data?.enabled ||
+                pmScanOrphansMutation.isPending
+              }
+              onClick={() => pmScanOrphansMutation.mutate()}
+              className="gap-1.5"
+            >
+              {pmScanOrphansMutation.isPending ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              {t("portMappingSettings.scanOrphans")}
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="flex items-center justify-between gap-4 rounded-lg border border-border/60 p-3">
+            <div>
+              <Label htmlFor="pm-enabled-switch" className="font-medium">
+                {t("portMappingSettings.enableSwitch")}
+              </Label>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                {t("portMappingSettings.enableSwitchDesc")}
+              </p>
+            </div>
+            <Switch
+              id="pm-enabled-switch"
+              data-testid="port-mapping-switch"
+              checked={Boolean(pmSettingsQuery.data?.enabled)}
+              disabled={pmUpdateMutation.isPending}
+              onCheckedChange={(checked) => {
+                setPmError("");
+                if (checked) {
+                  setPmConfirmOpen(true);
+                } else {
+                  pmUpdateMutation.mutate({ enabled: false });
+                }
+              }}
+            />
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-end gap-3">
+            <div className="space-y-1.5 max-w-xs flex-1">
+              <Label htmlFor="pm-lease-seconds">
+                {t("portMappingSettings.leaseSeconds")}
+              </Label>
+              <Input
+                id="pm-lease-seconds"
+                data-testid="port-mapping-lease-input"
+                type="number"
+                min={1800}
+                max={86400}
+                value={pmLeaseText}
+                onChange={(e) => setPmLeaseText(e.target.value)}
+              />
+              <p className="text-xs text-muted-foreground">
+                {t("portMappingSettings.leaseSecondsHint")}
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={pmUpdateMutation.isPending}
+              onClick={() => {
+                const parsed = Number.parseInt(pmLeaseText, 10);
+                if (!Number.isFinite(parsed) || parsed < 1800 || parsed > 86400) {
+                  setPmError(t("portMappingSettings.leaseRangeError"));
+                  return;
+                }
+                setPmError("");
+                pmUpdateMutation.mutate({ lease_seconds: parsed });
+              }}
+              className="gap-1.5"
+            >
+              {pmUpdateMutation.isPending ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Save className="w-3.5 h-3.5" />
+              )}
+              {t("portMappingSettings.saveLease")}
+            </Button>
+          </div>
+
+          {pmError && (
+            <p className="text-xs text-destructive" role="alert">
+              {pmError}
+            </p>
+          )}
+
+          {/* 受管映射列表（只读） */}
+          <div className="space-y-2">
+            <div className="text-xs font-medium text-muted-foreground">
+              {t("portMappingSettings.managedTitle")} (
+              {pmListQuery.data?.items?.length ?? 0})
+            </div>
+            {(pmListQuery.data?.items?.length ?? 0) === 0 ? (
+              <div className="rounded-lg border border-dashed p-3 text-xs text-muted-foreground">
+                {t("portMappingSettings.managedEmpty")}
+              </div>
+            ) : (
+              <div className="rounded-lg border divide-y text-xs">
+                {pmListQuery.data?.items.map((m) => (
+                  <div
+                    key={m.id}
+                    className="p-2.5 flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="font-mono">
+                        {m.external_port}/{m.protocol} → {m.internal_client}:
+                        {m.internal_port}
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {m.description} ({m.igd_location_host})
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Badge variant="outline" className="text-[10px]">
+                        {m.permanent_lease || m.lease_seconds === 0
+                          ? t("exposure.detail.permanentLeaseBadge")
+                          : t("exposure.detail.leaseSecondsValue", {
+                              seconds: m.lease_seconds,
+                            })}
+                      </Badge>
+                      <Badge
+                        variant={
+                          m.status === "active" ? "secondary" : "destructive"
+                        }
+                        className="text-[10px]"
+                      >
+                        {m.status}
+                      </Badge>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 孤儿扫描结果（手动触发或最近缓存） */}
+          {(() => {
+            const orphans =
+              pmScanResult?.orphans ?? pmListQuery.data?.router_orphans ?? [];
+            const scannedAt =
+              pmScanResult?.scanned_at ?? pmListQuery.data?.last_orphan_scan_at;
+            if (!scannedAt && orphans.length === 0) return null;
+            return (
+              <div
+                className="rounded-lg border p-3 space-y-2 text-xs"
+                data-testid="port-mapping-orphan-results"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium">
+                    {t("portMappingSettings.orphanResultTitle", {
+                      count: orphans.length,
+                    })}
+                  </span>
+                  {scannedAt && (
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {scannedAt}
+                    </span>
+                  )}
+                </div>
+                {orphans.length === 0 ? (
+                  <p className="text-muted-foreground">
+                    {t("portMappingSettings.noOrphansFound")}
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {orphans.map((o, idx) => (
+                      <div
+                        key={`${o.igd_location_host}-${o.external_port}-${idx}`}
+                        className="font-mono text-[11px] flex flex-wrap items-center justify-between gap-2 rounded bg-muted/40 px-2 py-1"
+                      >
+                        <span>
+                          {o.external_port}/{o.protocol} → {o.internal_client}:
+                          {o.internal_port} ({o.description})
+                        </span>
+                      </div>
+                    ))}
+                    <Link
+                      to="/reachability/exposures"
+                      className="text-primary underline inline-flex items-center gap-1 pt-1"
+                    >
+                      {t("portMappingSettings.cleanupInExposures")}
+                      <ExternalLink className="w-3 h-3" />
+                    </Link>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+        </CardContent>
+      </Card>
+
+      {/* M6b D6：开启 UPnP 端口映射开关二次确认弹窗 */}
+      <AlertDialog open={pmConfirmOpen} onOpenChange={setPmConfirmOpen}>
+        <AlertDialogContent data-testid="port-mapping-confirm-dialog">
+          <AlertDialogHeader>
+            <AlertDialogTitle className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-500" />
+              {t("portMappingSettings.confirmEnableTitle")}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("portMappingSettings.confirmEnableDesc")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid="port-mapping-confirm-cancel">
+              {t("common.cancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              data-testid="port-mapping-confirm-ok"
+              onClick={() => {
+                const parsed = Number.parseInt(pmLeaseText, 10);
+                pmUpdateMutation.mutate({
+                  enabled: true,
+                  lease_seconds:
+                    Number.isFinite(parsed) && parsed >= 1800 && parsed <= 86400
+                      ? parsed
+                      : 3600,
+                  confirm: true,
+                });
+              }}
+            >
+              {t("portMappingSettings.confirmEnableAction")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

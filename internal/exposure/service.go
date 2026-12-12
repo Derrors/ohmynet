@@ -19,6 +19,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/ddns"
+	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/migrations"
@@ -35,6 +36,7 @@ type ServiceConfig struct {
 	Logger         *slog.Logger
 	Secrets        SecretMetaReader
 	Devices        DeviceReader
+	PortMappings   PortMappingManager
 	DDNS           DDNSManager
 	ACME           ACMEManager
 	Ingress        IngressManager
@@ -60,6 +62,8 @@ type pendingExposurePlan struct {
 	resolvedStrategy string
 	resolveReason    string
 	ipv6Port         int
+	pfExternalPort   int
+	pfInternalPort   int
 	reusedCertID     string
 	dnsChecks        []plannedDNSCheck
 	plan             *reconcile.Plan
@@ -97,6 +101,7 @@ type Service struct {
 	logger         *slog.Logger
 	secrets        SecretMetaReader
 	devices        DeviceReader
+	portMappings   PortMappingManager
 	ddns           DDNSManager
 	acme           ACMEManager
 	ingress        IngressManager
@@ -177,6 +182,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		logger:                      logger,
 		secrets:                     cfg.Secrets,
 		devices:                     cfg.Devices,
+		portMappings:                cfg.PortMappings,
 		ddns:                        cfg.DDNS,
 		acme:                        cfg.ACME,
 		ingress:                     cfg.Ingress,
@@ -202,6 +208,19 @@ func (s *Service) SetOnOwnDomainsChanged(fn func()) {
 	s.hookMu.Lock()
 	s.onOwnDomainsChange = fn
 	s.hookMu.Unlock()
+}
+
+// PortForwardAvailability 返回 port_forward 策略基于只读画像与全局开关的可用性评估（零 SOAP 请求，M6b §4）。
+func (s *Service) PortForwardAvailability(ctx context.Context) device.PortForwardAvailability {
+	if s.portMappings == nil {
+		return device.PortForwardAvailability{
+			Available:  false,
+			ReasonCode: device.ReasonPortMappingDisabled,
+			Reason:     "port_mapping module is not configured",
+			Checks:     []device.PortForwardCheckItem{},
+		}
+	}
+	return s.portMappings.EvaluatePortForwardAvailability(ctx)
 }
 
 func (s *Service) notifyOwnDomainsChanged() {

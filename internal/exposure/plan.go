@@ -16,6 +16,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
+	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 
@@ -60,18 +61,18 @@ func (s *Service) PreviewPlan(ctx context.Context, actor, exposureID, rawAction 
 	}
 
 	owner := OwnerKey(expRec.Id)
-	ownedCerts, ownedRoutes, ownedProxies, ownedDNS, err := s.snapshotOwnerResources(ctx, owner)
+	ownedCerts, ownedRoutes, ownedProxies, ownedDNS, ownedPM, err := s.snapshotOwnerResources(ctx, owner)
 	if err != nil {
 		return nil, err
 	}
 
-	fingerprint := s.computeExposureFingerprint(ctx, expRec, svcRec, ownedCerts, ownedRoutes, ownedProxies, ownedDNS)
+	fingerprint := s.computeExposureFingerprint(ctx, expRec, svcRec, ownedCerts, ownedRoutes, ownedProxies, ownedDNS, ownedPM)
 
 	switch action {
 	case PlanActionDisable, PlanActionDelete:
-		return s.buildTeardownPlan(ctx, actor, action, expRec, ownedCerts, ownedRoutes, ownedProxies, ownedDNS, fingerprint)
+		return s.buildTeardownPlan(ctx, actor, action, expRec, ownedCerts, ownedRoutes, ownedProxies, ownedDNS, ownedPM, fingerprint)
 	default:
-		return s.buildApplyPlan(ctx, actor, action, expRec, svcRec, ownedCerts, ownedRoutes, ownedProxies, ownedDNS, fingerprint)
+		return s.buildApplyPlan(ctx, actor, action, expRec, svcRec, ownedCerts, ownedRoutes, ownedProxies, ownedDNS, ownedPM, fingerprint)
 	}
 }
 
@@ -83,6 +84,7 @@ func (s *Service) buildTeardownPlan(
 	ownedRoutes []ingress.RouteDTO,
 	ownedProxies []tunnel.ProxyDTO,
 	ownedDNS []ddns.RecordDTO,
+	ownedPM *device.PortMappingDTO,
 	fingerprint string,
 ) (*PlanPreviewDTO, error) {
 	owner := OwnerKey(expRec.Id)
@@ -95,7 +97,7 @@ func (s *Service) buildTeardownPlan(
 	}
 
 	var dnsPreviews []DNSPreviewItem
-	// 逆序拆除（§4.3）：ddns → tunnel → ingress → (delete 时) acme
+	// 逆序拆除（§4.3 / M6b D12）：ddns → port_mapping → tunnel → ingress → (delete 时) acme
 	for _, r := range ownedDNS {
 		st := s.dnsDTOToChangeState(r, owner)
 		plan.Changes = append(plan.Changes, reconcile.Change{
@@ -116,6 +118,31 @@ func (s *Service) buildTeardownPlan(
 			TTL:           r.TTL,
 			Proxied:       r.Proxied,
 		})
+	}
+
+	var warnings []string
+	var pmPreview *PortMappingPreviewInfo
+	if ownedPM != nil && s.portMappings != nil {
+		if avail := s.portMappings.EvaluatePortForwardAvailability(ctx); !avail.SwitchEnabled {
+			if w := portMappingSwitchDisabledWarning(ownedPM); w != "" {
+				warnings = append(warnings, w)
+			}
+		}
+		pmDelChanges, pmErr := s.portMappings.PlanDeleteOwnedPortMappings(ctx, owner)
+		if pmErr != nil {
+			return nil, pmErr
+		}
+		plan.Changes = append(plan.Changes, pmDelChanges...)
+		pmPreview = &PortMappingPreviewInfo{
+			Op:              reconcile.OpDelete,
+			IGDLocationHost: ownedPM.IGDLocationHost,
+			ExternalPort:    ownedPM.ExternalPort,
+			InternalClient:  ownedPM.InternalClient,
+			InternalPort:    ownedPM.InternalPort,
+			Protocol:        ownedPM.Protocol,
+			LeaseSeconds:    ownedPM.LeaseSeconds,
+			Description:     ownedPM.Description,
+		}
 	}
 
 	var frpPreview *FRPProxyPreviewInfo
@@ -218,8 +245,10 @@ func (s *Service) buildTeardownPlan(
 		HasChanges:       hasChanges,
 		Certificate:      certPreview,
 		FRPProxy:         frpPreview,
+		PortMapping:      pmPreview,
 		DNSRecords:       dnsPreviews,
 		Mihomo:           mihomoInfo,
+		Warnings:         warnings,
 		Groups:           groupPlanChanges(plan.Changes),
 		Plan:             plan,
 	}
@@ -248,6 +277,7 @@ func (s *Service) buildApplyPlan(
 	ownedRoutes []ingress.RouteDTO,
 	ownedProxies []tunnel.ProxyDTO,
 	ownedDNS []ddns.RecordDTO,
+	ownedPM *device.PortMappingDTO,
 	fingerprint string,
 ) (*PlanPreviewDTO, error) {
 	owner := OwnerKey(expRec.Id)
@@ -294,11 +324,14 @@ func (s *Service) buildApplyPlan(
 	frpInfo := s.resolveFRPInfoFromRecord(ctx, expRec)
 	var warnings []string
 
-	// 1. 解析实际策略并校验策略前提（§4.2 / §5.2）
+	// 1. 解析实际策略并校验策略前提（§4.2 / §5.2 / M6b D3–D10）
 	var (
 		resolvedStrategy string
 		resolveReason    string
 		ipv6Port         int
+		pfExternalPort   int
+		pfInternalPort   int
+		pfPlanResult     *device.PortMappingPlanResult
 		frpVhostPort     int
 		frpPublicIPv4    string
 		frpPublicIPv6    string
@@ -361,6 +394,72 @@ func (s *Service) buildApplyPlan(
 		frpVhostPort = frpChk.vhostPort
 		frpPublicIPv4 = frpChk.publicIPv4
 		warnings = append(warnings, w...)
+
+	case StrategyPortForward:
+		if tlsMode != TLSModeACME {
+			return nil, fmt.Errorf("%w: strategy=port_forward only supports tls_mode=acme", ErrPrecheckFailed)
+		}
+		if access != AccessPublic && access != AccessBasicAuth {
+			return nil, fmt.Errorf("%w: strategy=port_forward only supports access=public or basic_auth", ErrPrecheckFailed)
+		}
+		if s.portMappings == nil || s.ingress == nil {
+			return nil, fmt.Errorf("%w: port_mapping or ingress module unavailable", ErrPrecheckFailed)
+		}
+		// D5：由 ingress 只读查询接受局域网 IPv4 的 direct 监听端口，绝不在 exposure 里解析 ingress 设置。
+		v4Ports, allDirectPorts, dErr := s.ingress.DirectIPv4ListenPorts(ctx, "")
+		if dErr != nil {
+			return nil, fmt.Errorf("%w: inspect ingress direct listen ports: %v", ErrPrecheckFailed, dErr)
+		}
+		if len(allDirectPorts) == 0 {
+			return nil, fmt.Errorf("%w: ingress direct_listen is not configured", ErrPrecheckFailed)
+		}
+		if len(v4Ports) == 0 {
+			return nil, &device.PortMappingError{
+				ReasonCode: device.ReasonInternalPortIPv6Only,
+				Message:    "ingress direct_listen only binds IPv6 or loopback addresses; port_forward requires an IPv4-accessible direct port",
+			}
+		}
+		pfInternalPort = v4Ports[0]
+		pfExternalPort = expRec.GetInt("pf_external_port")
+		if pfExternalPort == 0 {
+			pfExternalPort = pfInternalPort
+		}
+		// D6 / D7 / D8：Plan 阶段执行全局开关 + 门槛 G (a–d) + 冲突检查。
+		pmRes, pmErr := s.portMappings.PlanPortMapping(ctx, owner, pfExternalPort, pfInternalPort)
+		if pmErr != nil {
+			return nil, pmErr
+		}
+		// D5 精检：结合物理网卡局域网 IPv4 复核所选内部端口是否真正接受该 IPv4 入站连接。
+		acceptsActual, aErr := s.ingress.DirectPortAcceptsIPv4(ctx, pfInternalPort, pmRes.InternalClient)
+		if aErr != nil {
+			return nil, fmt.Errorf("%w: check ingress direct IPv4 port: %v", ErrPrecheckFailed, aErr)
+		}
+		if !acceptsActual {
+			matched := 0
+			for _, candidate := range v4Ports[1:] {
+				if okCand, cErr := s.ingress.DirectPortAcceptsIPv4(ctx, candidate, pmRes.InternalClient); cErr == nil && okCand {
+					matched = candidate
+					break
+				}
+			}
+			if matched == 0 {
+				return nil, &device.PortMappingError{
+					ReasonCode: device.ReasonInternalPortIPv6Only,
+					Message:    fmt.Sprintf("ingress direct port %d cannot accept connections on NAS LAN IPv4 %s", pfInternalPort, pmRes.InternalClient),
+				}
+			}
+			pfInternalPort = matched
+			if expRec.GetInt("pf_external_port") == 0 {
+				pfExternalPort = pfInternalPort
+			}
+			pmRes, pmErr = s.portMappings.PlanPortMapping(ctx, owner, pfExternalPort, pfInternalPort)
+			if pmErr != nil {
+				return nil, pmErr
+			}
+		}
+		resolvedStrategy = StrategyPortForward
+		resolveReason = fmt.Sprintf("UPnP 端口映射 %d/TCP -> %s:%d（公网 WAN %s）", pfExternalPort, pmRes.InternalClient, pfInternalPort, pmRes.WANIPv4)
+		pfPlanResult = pmRes
 
 	default:
 		return nil, fmt.Errorf("%w: unsupported strategy %q", ErrInvalidInput, strategy)
@@ -454,13 +553,14 @@ func (s *Service) buildApplyPlan(
 	}
 
 	var (
-		certPreview      *CertPreviewInfo
-		frpPreview       *FRPProxyPreviewInfo
-		dnsPreviews      []DNSPreviewItem
-		overwriteRecs    []OverwriteRecordSummary
-		dnsChecks        []plannedDNSCheck
-		retainedCertIDs  = make(map[string]struct{})
-		reusedExternalID string
+		certPreview        *CertPreviewInfo
+		frpPreview         *FRPProxyPreviewInfo
+		portMappingPreview *PortMappingPreviewInfo
+		dnsPreviews        []DNSPreviewItem
+		overwriteRecs      []OverwriteRecordSummary
+		dnsChecks          []plannedDNSCheck
+		retainedCertIDs    = make(map[string]struct{})
+		reusedExternalID   string
 	)
 
 	// --- Phase 1.1: ACME ---
@@ -634,6 +734,28 @@ func (s *Service) buildApplyPlan(
 			ProxyType:            desiredProxy.ProxyType,
 			Target:               joinHostPort(desiredProxy.LocalIP, desiredProxy.LocalPort),
 			ProxyProtocolVersion: desiredProxy.ProxyProtocolVersion,
+		}
+	}
+
+	// --- Phase 1.3b: UPnP Port Mapping（D12 顺序：ACME → ingress → port_mapping → DNS） ---
+	if pfPlanResult != nil {
+		plan.Changes = append(plan.Changes, pfPlanResult.Changes...)
+		pmOp := reconcile.OpCreate
+		for _, ch := range pfPlanResult.Changes {
+			if ch.Op == reconcile.OpCreate || ch.Op == reconcile.OpUpdate {
+				pmOp = ch.Op
+			}
+		}
+		portMappingPreview = &PortMappingPreviewInfo{
+			Op:              pmOp,
+			IGDLocationHost: pfPlanResult.IGDLocationHost,
+			ExternalPort:    pfPlanResult.ExternalPort,
+			InternalClient:  pfPlanResult.InternalClient,
+			InternalPort:    pfPlanResult.InternalPort,
+			Protocol:        "TCP",
+			LeaseSeconds:    pfPlanResult.LeaseSeconds,
+			WANIPv4:         pfPlanResult.WANIPv4,
+			Description:     pfPlanResult.Description,
 		}
 	}
 
@@ -816,7 +938,7 @@ func (s *Service) buildApplyPlan(
 		}
 	}
 
-	// --- Phase 2: 清理不再需要的旧 owned 对象（逆序：ddns → tunnel → ingress → acme） ---
+	// --- Phase 2: 清理不再需要的旧 owned 对象（逆序：ddns → port_mapping → tunnel → ingress → acme） ---
 	for _, r := range ownedDNS {
 		key := dnsTupleKey(r.Provider, r.Zone, r.Name, r.Type)
 		if _, keep := desiredDNSKeys[key]; keep {
@@ -841,6 +963,19 @@ func (s *Service) buildApplyPlan(
 			TTL:           r.TTL,
 			Proxied:       r.Proxied,
 		})
+	}
+
+	if ownedPM != nil && pfPlanResult == nil && s.portMappings != nil {
+		if avail := s.portMappings.EvaluatePortForwardAvailability(ctx); !avail.SwitchEnabled {
+			if w := portMappingSwitchDisabledWarning(ownedPM); w != "" {
+				warnings = append(warnings, w)
+			}
+		}
+		delChanges, delErr := s.portMappings.PlanDeleteOwnedPortMappings(ctx, owner)
+		if delErr != nil {
+			return nil, delErr
+		}
+		plan.Changes = append(plan.Changes, delChanges...)
 	}
 
 	for _, p := range ownedProxies {
@@ -907,7 +1042,7 @@ func (s *Service) buildApplyPlan(
 		frpHTTPPort = frpVhostPort
 		frpHTTPSPort = 0
 	}
-	visitorURLs := computeVisitorURLs(resolvedStrategy, tlsMode, hostname, frpHTTPSPort, frpHTTPPort, ipv6Port)
+	visitorURLs := computeVisitorURLs(resolvedStrategy, tlsMode, hostname, frpHTTPSPort, frpHTTPPort, ipv6Port, pfExternalPort)
 
 	expiresAt := s.now().Add(s.planTTL)
 	preview := &PlanPreviewDTO{
@@ -917,6 +1052,8 @@ func (s *Service) buildApplyPlan(
 		ResolvedStrategy:  resolvedStrategy,
 		ResolveReason:     resolveReason,
 		IPv6Port:          ipv6Port,
+		PFExternalPort:    pfExternalPort,
+		PFInternalPort:    pfInternalPort,
 		PlanFingerprint:   fingerprint,
 		ExpiresAt:         expiresAt,
 		HasChanges:        planHasEffectiveChanges(plan) || !expRec.GetBool("enabled") || expRec.GetString("resolved_strategy") != resolvedStrategy,
@@ -924,6 +1061,7 @@ func (s *Service) buildApplyPlan(
 		OverwriteRecords:  overwriteRecs,
 		Certificate:       certPreview,
 		FRPProxy:          frpPreview,
+		PortMapping:       portMappingPreview,
 		DNSRecords:        dnsPreviews,
 		Mihomo:            mihomoInfo,
 		Groups:            groupPlanChanges(plan.Changes),
@@ -942,6 +1080,8 @@ func (s *Service) buildApplyPlan(
 		resolvedStrategy: resolvedStrategy,
 		resolveReason:    resolveReason,
 		ipv6Port:         ipv6Port,
+		pfExternalPort:   pfExternalPort,
+		pfInternalPort:   pfInternalPort,
 		reusedCertID:     reusedExternalID,
 		dnsChecks:        dnsChecks,
 		plan:             plan,
@@ -1086,6 +1226,27 @@ func (s *Service) resolveDesiredDNS(
 		if err := addNASIPv6(); err != nil {
 			return nil, err
 		}
+	case StrategyPortForward:
+		// M6b D11：port_forward 只建单条 A 记录，来源为 ipsource.KindUPnPWAN（由 DDNS 跟随路由器公网 WAN 地址）。
+		spec := ddns.OwnedRecordSpec{
+			ProviderID: providerID,
+			Zone:       zone,
+			Name:       hostname,
+			Type:       "A",
+			SourceKind: ipsource.KindUPnPWAN,
+			TTL:        ttl,
+			Proxied:    effProxied,
+			VerifyNS:   true,
+		}
+		resolved, err := s.ddns.ResolveOwnedSpecIP(ctx, spec)
+		if err != nil {
+			return nil, fmt.Errorf("%w: resolve UPnP WAN IPv4 for A record: %v", ErrPrecheckFailed, err)
+		}
+		items = append(items, desiredDNSItem{
+			spec:         spec,
+			providerType: provType,
+			resolvedIP:   resolved,
+		})
 	}
 	return items, nil
 }
@@ -1215,6 +1376,7 @@ func (s *Service) snapshotOwnerResources(ctx context.Context, owner string) (
 	[]ingress.RouteDTO,
 	[]tunnel.ProxyDTO,
 	[]ddns.RecordDTO,
+	*device.PortMappingDTO,
 	error,
 ) {
 	var (
@@ -1222,29 +1384,35 @@ func (s *Service) snapshotOwnerResources(ctx context.Context, owner string) (
 		routes  []ingress.RouteDTO
 		proxies []tunnel.ProxyDTO
 		records []ddns.RecordDTO
+		pm      *device.PortMappingDTO
 		err     error
 	)
 	if s.acme != nil {
 		if certs, err = s.acme.ListOwned(ctx, owner); err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("list owned certs: %w", err)
+			return nil, nil, nil, nil, nil, fmt.Errorf("list owned certs: %w", err)
 		}
 	}
 	if s.ingress != nil {
 		if routes, err = s.ingress.ListOwned(ctx, owner); err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("list owned routes: %w", err)
+			return nil, nil, nil, nil, nil, fmt.Errorf("list owned routes: %w", err)
 		}
 	}
 	if s.tunnel != nil {
 		if proxies, err = s.tunnel.ListOwned(ctx, owner); err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("list owned proxies: %w", err)
+			return nil, nil, nil, nil, nil, fmt.Errorf("list owned proxies: %w", err)
 		}
 	}
 	if s.ddns != nil {
 		if records, err = s.ddns.ListOwned(owner); err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("list owned dns records: %w", err)
+			return nil, nil, nil, nil, nil, fmt.Errorf("list owned dns records: %w", err)
 		}
 	}
-	return certs, routes, proxies, records, nil
+	if s.portMappings != nil {
+		if pm, err = s.portMappings.GetOwnedPortMapping(ctx, owner); err != nil {
+			return nil, nil, nil, nil, nil, fmt.Errorf("get owned port mapping: %w", err)
+		}
+	}
+	return certs, routes, proxies, records, pm, nil
 }
 
 // computeExposureFingerprint 计算 Exposure、Service、派生 agent 配置、被复用证书与相关模块所有者对象的稳定 SHA-256 摘要（§4.4 / S1）。
@@ -1256,6 +1424,7 @@ func (s *Service) computeExposureFingerprint(
 	routes []ingress.RouteDTO,
 	proxies []tunnel.ProxyDTO,
 	records []ddns.RecordDTO,
+	pm *device.PortMappingDTO,
 ) string {
 	type fpCert struct {
 		ID      string   `json:"id"`
@@ -1363,6 +1532,30 @@ func (s *Service) computeExposureFingerprint(
 		}
 	}
 
+	type fpPortMapping struct {
+		Owner           string `json:"owner"`
+		IGDLocationHost string `json:"igd_location_host"`
+		ExternalPort    int    `json:"external_port"`
+		Protocol        string `json:"protocol"`
+		InternalClient  string `json:"internal_client"`
+		InternalPort    int    `json:"internal_port"`
+		Description     string `json:"description"`
+		LeaseSeconds    int    `json:"lease_seconds"`
+	}
+	var fpPM *fpPortMapping
+	if pm != nil {
+		fpPM = &fpPortMapping{
+			Owner:           pm.Owner,
+			IGDLocationHost: pm.IGDLocationHost,
+			ExternalPort:    pm.ExternalPort,
+			Protocol:        pm.Protocol,
+			InternalClient:  pm.InternalClient,
+			InternalPort:    pm.InternalPort,
+			Description:     pm.Description,
+			LeaseSeconds:    pm.LeaseSeconds,
+		}
+	}
+
 	payload := map[string]any{
 		"exposure": map[string]any{
 			"id":                   expRec.Id,
@@ -1382,6 +1575,8 @@ func (s *Service) computeExposureFingerprint(
 			"frp_vhost_http_port":  expRec.GetInt("frp_vhost_http_port"),
 			"ipv6_port":            expRec.GetInt("ipv6_port"),
 			"ipv6_ip_source":       expRec.GetString("ipv6_ip_source"),
+			"pf_external_port":     expRec.GetInt("pf_external_port"),
+			"pf_internal_port":     expRec.GetInt("pf_internal_port"),
 			"dns_provider":         expRec.GetString("dns_provider"),
 			"dns_zone":             expRec.GetString("dns_zone"),
 			"dns_ttl":              expRec.GetInt("dns_ttl"),
@@ -1403,10 +1598,27 @@ func (s *Service) computeExposureFingerprint(
 		"routes":        rList,
 		"proxies":       pList,
 		"dns":           dList,
+		"port_mapping":  fpPM,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// portMappingSwitchDisabledWarning 在全局 UPnP 开关关闭且存在受管映射时生成拆除预览提示（M6b review-1 S2）。
+func portMappingSwitchDisabledWarning(pm *device.PortMappingDTO) string {
+	if pm == nil {
+		return ""
+	}
+	if pm.PermanentLease || pm.LeaseSeconds == 0 {
+		return "需要先打开 UPnP 端口映射开关才能删除路由器上的映射；当前映射为永久租期，不会自动失效"
+	}
+	remSec := pm.RemainingSec
+	if remSec <= 0 {
+		return "需要先打开 UPnP 端口映射开关才能删除路由器上的映射；有限租期的映射已到达租期上限"
+	}
+	remMin := (remSec + 59) / 60
+	return fmt.Sprintf("需要先打开 UPnP 端口映射开关才能删除路由器上的映射；有限租期的映射会在 %d 分钟内自动失效", remMin)
 }
 
 func (s *Service) storePendingPlan(p *pendingExposurePlan) {

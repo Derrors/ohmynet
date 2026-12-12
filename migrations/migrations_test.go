@@ -546,12 +546,61 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate link_probe_hourly (target, path, hour)")
 	}
 
-	// 验证回滚后再迁移可正常执行（含 M6a 至 M0 共 13 份迁移）。
+	// 验证 M6b 端口映射集合（1700000014）：字段、nil API 规则、唯一约束、lease=0 及 exposures 扩展字段。
+	pmCol, err := app.FindCollectionByNameOrId(migrations.CollectionPortMappings)
+	if err != nil {
+		t.Fatalf("expected M6b collection %s: %v", migrations.CollectionPortMappings, err)
+	}
+	if pmCol.ListRule != nil || pmCol.ViewRule != nil || pmCol.CreateRule != nil || pmCol.UpdateRule != nil || pmCol.DeleteRule != nil {
+		t.Fatalf("expected port_mappings API rules to be nil")
+	}
+	for _, f := range []string{
+		"owner", "igd_location_host", "service_type", "external_port", "protocol",
+		"internal_client", "internal_port", "lease_seconds", "description", "status",
+		"last_renewed_at", "expires_at", "last_error", "created", "updated",
+	} {
+		if pmCol.Fields.GetByName(f) == nil {
+			t.Fatalf("port_mappings missing expected field %q", f)
+		}
+	}
+	pm1 := core.NewRecord(pmCol)
+	pm1.Set("owner", "exposure:exp1")
+	pm1.Set("igd_location_host", "192.168.1.1")
+	pm1.Set("service_type", "urn:schemas-upnp-org:service:WANIPConnection:1")
+	pm1.Set("external_port", 18443)
+	pm1.Set("protocol", "TCP")
+	pm1.Set("internal_client", "192.168.1.10")
+	pm1.Set("internal_port", 8443)
+	pm1.Set("lease_seconds", 0) // D4 永久租期零值必须允许
+	pm1.Set("description", "ohmynet:exp1")
+	pm1.Set("status", "active")
+	if err := app.Save(pm1); err != nil {
+		t.Fatalf("save port_mapping with lease_seconds=0: %v", err)
+	}
+	pmDup := core.NewRecord(pmCol)
+	pmDup.Set("owner", "exposure:exp2")
+	pmDup.Set("igd_location_host", "192.168.1.1")
+	pmDup.Set("external_port", 18443)
+	pmDup.Set("protocol", "TCP")
+	pmDup.Set("internal_client", "192.168.1.10")
+	pmDup.Set("internal_port", 8443)
+	pmDup.Set("status", "active")
+	if err := app.Save(pmDup); err == nil {
+		t.Fatalf("expected unique constraint failure on duplicate port_mappings (igd_location_host, external_port, protocol)")
+	}
+	if expCol, err := app.FindCollectionByNameOrId(migrations.CollectionExposures); err != nil ||
+		expCol.Fields.GetByName("pf_external_port") == nil ||
+		expCol.Fields.GetByName("pf_internal_port") == nil {
+		t.Fatalf("expected exposures M6b fields pf_external_port/pf_internal_port: %v", err)
+	}
+
+	// 验证回滚后再迁移可正常执行（含 M6b 至 M0 共 14 份迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(13); err != nil {
+	if _, err := runner.Down(14); err != nil {
 		t.Fatalf("migration down: %v", err)
 	}
 	for _, colName := range []string{
+		migrations.CollectionPortMappings,
 		migrations.CollectionLinkProbeHourly,
 		migrations.CollectionLinkProbeSamples,
 		migrations.CollectionLinkProbeTargets,
@@ -675,6 +724,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		migrations.CollectionLinkProbeTargets,
 		migrations.CollectionLinkProbeSamples,
 		migrations.CollectionLinkProbeHourly,
+		migrations.CollectionPortMappings,
 	} {
 		if _, err := app.FindCollectionByNameOrId(colName); err != nil {
 			t.Fatalf("expected %s collection after re-up: %v", colName, err)
@@ -994,9 +1044,9 @@ func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	}
 
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	// 先回滚 M6a（1700000013）、M5（1700000012）、M4b（1700000011）、M4a（1700000010）及 M3d 迁移（1700000009_m3d_exposure）。
-	if _, err := runner.Down(5); err != nil {
-		t.Fatalf("down M6a+M5+M4b+M4a+M3d migrations: %v", err)
+	// 先回滚 M6b（1700000014）、M6a（1700000013）、M5（1700000012）、M4b（1700000011）、M4a（1700000010）及 M3d 迁移（1700000009_m3d_exposure）。
+	if _, err := runner.Down(6); err != nil {
+		t.Fatalf("down M6b+M6a+M5+M4b+M4a+M3d migrations: %v", err)
 	}
 
 	if _, err := app.FindRecordById(migrations.CollectionIPSources, manual.Id); err != nil {
@@ -1014,9 +1064,9 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
-	// 先回退 M6a（1700000013）与 M5（1700000012）模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
-	if _, err := runner.Down(2); err != nil {
-		t.Fatalf("down M6a+M5 migrations: %v", err)
+	// 先回退 M6b（1700000014）、M6a（1700000013）与 M5（1700000012）模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
+	if _, err := runner.Down(3); err != nil {
+		t.Fatalf("down M6b+M6a+M5 migrations: %v", err)
 	}
 	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
 	if err != nil {

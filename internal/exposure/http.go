@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/device"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -22,6 +23,9 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.POST("/api/services", s.handleCreateService).Bind(auth.RequireRole(auth.RoleAdmin))
 	se.Router.PUT("/api/services/{id}", s.handleUpdateService).Bind(auth.RequireRole(auth.RoleAdmin))
 	se.Router.DELETE("/api/services/{id}", s.handleDeleteService).Bind(auth.RequireRole(auth.RoleAdmin))
+
+	// M6b 策略只读可用性评估（仅管理员，只读环境画像与全局开关，绝不发 SOAP，§4）
+	se.Router.GET("/api/exposure/strategies/port_forward/availability", s.handlePortForwardAvailability).Bind(auth.RequireRole(auth.RoleAdmin))
 
 	// 孤儿受管对象（静态路由置于 {id} 之前）
 	se.Router.GET("/api/exposures/orphans", s.handleGetOrphans).Bind(auth.RequireUser())
@@ -42,6 +46,10 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.GET("/api/exposures/{id}/jobs", s.handleListExposureJobs).Bind(auth.RequireUser())
 	se.Router.POST("/api/exposures/{id}/health", s.handleRefreshExposureHealth).Bind(auth.RequireRole(auth.RoleAdmin))
 	se.Router.POST("/api/exposures/{id}/mihomo-sync", s.handleRetryMihomoSync).Bind(auth.RequireRole(auth.RoleAdmin))
+}
+
+func (s *Service) handlePortForwardAvailability(e *core.RequestEvent) error {
+	return e.JSON(http.StatusOK, s.PortForwardAvailability(e.Request.Context()))
 }
 
 func (s *Service) handleListServices(e *core.RequestEvent) error {
@@ -290,6 +298,18 @@ func writeExposureError(e *core.RequestEvent, err error) error {
 			"message":                    owErr.Error(),
 			"confirm_overwrite_required": true,
 			"overwrite_records":          owErr.Records,
+		})
+	}
+	var pmErr *device.PortMappingError
+	if errors.As(err, &pmErr) {
+		status := http.StatusBadRequest
+		if pmErr.ReasonCode == device.ReasonPortMappingConflict || pmErr.ReasonCode == device.ReasonPortMappingDisabled {
+			status = http.StatusConflict
+		}
+		return e.JSON(status, map[string]any{
+			"code":        status,
+			"reason_code": pmErr.ReasonCode,
+			"message":     pmErr.Error(),
 		})
 	}
 	switch {

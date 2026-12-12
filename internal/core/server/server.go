@@ -32,6 +32,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/device"
+	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd"
 	"github.com/Derrors/ohmynet/internal/device/discovery"
 	"github.com/Derrors/ohmynet/internal/device/oui"
 	"github.com/Derrors/ohmynet/internal/exposure"
@@ -535,13 +536,15 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	}
 
 	deviceSvc, err := device.NewService(device.ServiceConfig{
-		App:       app,
-		Audit:     auditSvc,
-		Secrets:   secretSvc,
-		NetMgr:    netMgr,
-		OUILookup: oui.Lookup,
-		Netdiag:   &deviceNetdiagAdapter{svc: netdiagSvc},
-		Logger:    logger,
+		App:        app,
+		Audit:      auditSvc,
+		Secrets:    secretSvc,
+		Notifier:   notify.NewAuditLogNotifier(auditSvc, logger),
+		NetMgr:     netMgr,
+		Reconciler: reconciler,
+		OUILookup:  oui.Lookup,
+		Netdiag:    &deviceNetdiagAdapter{svc: netdiagSvc},
+		Logger:     logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init device service: %w", err)
@@ -594,6 +597,21 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		mihomoSvc.Stop()
 		return nil, fmt.Errorf("init ingress service: %w", err)
 	}
+
+	// M6b §3 #2 / D1 / D6：全生产代码唯一一处构造 IGDLocator（完全复用 netdiag 只读客户端的 SSDP 发现与默认网关校验）。
+	var upnpLocator upnpigd.IGDLocator
+	if roUPnP, ok := netdiagSvc.UPnPClient().(*netdiag.ReadOnlyUPnPClient); ok && roUPnP != nil {
+		upnpLocator = upnpigd.NewNetdiagIGDLocator(roUPnP)
+	}
+	upnpPortMapper := upnpigd.NewClient(upnpigd.ClientConfig{
+		NetMgr:       netMgr,
+		Locator:      upnpLocator,
+		EnabledCheck: deviceSvc.IsPortMappingEnabled,
+		AdminPort:    ingressSvc.AdminHTTPPort,
+		Logger:       logger,
+	})
+	deviceSvc.SetPortMapper(upnpPortMapper)
+	deviceSvc.SetAdminPortFunc(ingressSvc.AdminHTTPPort)
 
 	acmeSvc, err := acme.NewService(acme.ServiceConfig{
 		App:                      app,
@@ -680,6 +698,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		Logger:        logger,
 		Secrets:       secretSvc,
 		Devices:       deviceSvc,
+		PortMappings:  deviceSvc,
 		DDNS:          ddnsSvc,
 		ACME:          acmeSvc,
 		Ingress:       ingressSvc,
@@ -1223,22 +1242,40 @@ func (a *deviceNetdiagAdapter) LatestTopologySnapshot(ctx context.Context) (*dev
 	if err != nil || prof == nil {
 		return nil, err
 	}
+	var (
+		pfAvail  bool
+		pfCode   string
+		pfReason string
+	)
+	for _, p := range prof.ExposurePaths {
+		if p.Path == netdiag.PathPortForward {
+			pfAvail = p.Available
+			pfCode = p.ReasonCode
+			pfReason = p.Reason
+			break
+		}
+	}
 	return &device.NetdiagTopologySnapshot{
-		Available:      true,
-		Interface:      prof.Egress.Interface,
-		NASIPv4:        prof.Egress.IPv4,
-		NASIPv4Prefix:  prof.Egress.IPv4Prefix,
-		GatewayV4:      prof.Egress.GatewayV4,
-		NASIPv6:        prof.Egress.IPv6,
-		GatewayV6:      prof.Egress.GatewayV6,
-		NATType:        prof.NAT.Type,
-		HasPublicIPv4:  prof.NAT.HasPublicIPv4,
-		PublicIPv4:     prof.PublicIPv4.IP,
-		RouterFound:    prof.Router.Discovered,
-		RouterModel:    prof.Router.ModelName,
-		RouterVendor:   prof.Router.Manufacturer,
-		RouterFriendly: prof.Router.FriendlyName,
-		RouterWANIPv4:  prof.Router.WANIPv4,
-		RouterIsGW:     prof.Router.IsDefaultGateway,
+		Available:             true,
+		GeneratedAt:           prof.GeneratedAt,
+		Interface:             prof.Egress.Interface,
+		NASIPv4:               prof.Egress.IPv4,
+		NASIPv4Prefix:         prof.Egress.IPv4Prefix,
+		GatewayV4:             prof.Egress.GatewayV4,
+		NASIPv6:               prof.Egress.IPv6,
+		GatewayV6:             prof.Egress.GatewayV6,
+		NATType:               prof.NAT.Type,
+		HasPublicIPv4:         prof.NAT.HasPublicIPv4,
+		PublicIPv4:            prof.PublicIPv4.IP,
+		PublicIPv4Consistent:  prof.PublicIPv4.Consistent,
+		PortForwardAvailable:  pfAvail,
+		PortForwardReasonCode: pfCode,
+		PortForwardReason:     pfReason,
+		RouterFound:           prof.Router.Discovered,
+		RouterModel:           prof.Router.ModelName,
+		RouterVendor:          prof.Router.Manufacturer,
+		RouterFriendly:        prof.Router.FriendlyName,
+		RouterWANIPv4:         prof.Router.WANIPv4,
+		RouterIsGW:            prof.Router.IsDefaultGateway,
 	}, nil
 }

@@ -202,6 +202,7 @@ func (s *Service) evaluateFRPForStrategy(ctx context.Context, expRec *core.Recor
 }
 
 // resolveAutoStrategy 按 M3d §5.2 规则在生成 Plan 时选定具体策略并生成可解释理由与告警（D5）。
+// 按 M6b D9，auto 策略绝不选择 port_forward（用户须显式指定 port_forward）。
 func (s *Service) resolveAutoStrategy(ctx context.Context, expRec *core.Record, frpInfo *resolvedFRPInfo) (*autoResolution, error) {
 	v6 := s.evaluateIPv6ForAuto(ctx)
 	frp := s.evaluateFRPForStrategy(ctx, expRec, frpInfo)

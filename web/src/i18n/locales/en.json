@@ -1379,6 +1379,27 @@
       "rejectedSsdp": "Rejected SSDP LOCATIONs: {{count}}"
     }
   },
+  "portMappingSettings": {
+    "title": "UPnP Port Mapping (port_forward)",
+    "description": "Disabled by default; only works when the router WAN holds a direct public IPv4 without double NAT. Maps TCP only to this host's ingress direct port with finite auto-renewing leases.",
+    "enableSwitch": "Allow UPnP Port Mapping",
+    "enableSwitchDesc": "When disabled, all port_forward planning and router write actions are blocked (zero write packets).",
+    "leaseSeconds": "Default Lease Duration (seconds, 1800–86400)",
+    "leaseSecondsHint": "Defaults to 3600s and auto-renews at half lease so exposed ports close automatically if ohmynet stops.",
+    "leaseRangeError": "Lease duration must be between 1800 and 86400 seconds",
+    "saveLease": "Save Lease",
+    "savedToast": "UPnP port mapping settings saved",
+    "scanOrphans": "Scan Orphan Mappings",
+    "scanDoneToast": "Orphan scan complete: checked {{scanned}} router entries, found {{orphans}} orphan(s)",
+    "managedTitle": "Managed Port Mappings",
+    "managedEmpty": "No managed UPnP port mappings yet.",
+    "orphanResultTitle": "Router Orphan Mapping Scan Results ({{count}})",
+    "noOrphansFound": "No orphaned ohmynet mappings found on router.",
+    "cleanupInExposures": "Open Exposures to generate a cleanup Plan",
+    "confirmEnableTitle": "Enable UPnP Port Mapping?",
+    "confirmEnableDesc": "When enabled, ohmynet will open a port on your router and expose it to the public internet. Only enable this if you understand the exposure and access controls.",
+    "confirmEnableAction": "Confirm Enable"
+  },
   "certificates": {
     "title": "TLS Certificates",
     "description": "Issue and renew ACME DNS-01 certificates with wildcard support, hot-reload into Ingress, and restricted file export.",
@@ -1920,13 +1941,37 @@
       "auto": "Auto",
       "frp": "frp Tunnel",
       "ipv6": "IPv6 Direct",
-      "hybrid": "Hybrid (Dual-Stack)"
+      "hybrid": "Hybrid (Dual-Stack)",
+      "port_forward": "UPnP Port Forward (port_forward)"
     },
     "strategyHints": {
-      "auto": "Selects hybrid / frp / ipv6 at Plan time based on network diagnostics and open ports, recording the reason without auto-switching later.",
+      "auto": "Selects hybrid / frp / ipv6 at Plan time based on network diagnostics and open ports, recording the reason without auto-switching later (never selects port_forward).",
       "frp": "Forwards traffic through VPS frps to local ingress or directly to upstream (supports IPv4 visitors).",
       "ipv6": "Serves traffic directly over host public IPv6 with zero relay overhead (IPv4-only visitors cannot connect).",
-      "hybrid": "Routes IPv4 via frp and IPv6 directly; requires frps vhostHTTPSPort to equal the open direct ingress port."
+      "hybrid": "Routes IPv4 via frp and IPv6 directly; requires frps vhostHTTPSPort to equal the open direct ingress port.",
+      "port_forward": "Maps a router WAN TCP port via UPnP IGD to this host's ingress direct port with finite auto-renewing leases."
+    },
+    "portForwardUnavailableTag": "Unavailable",
+    "portForwardReasons": {
+      "port_mapping_disabled": "UPnP port mapping switch is disabled in Settings -> Devices",
+      "profile_missing": "No network diagnostics profile available; run network diagnostics first",
+      "profile_stale": "Network diagnostics profile is older than 24 hours; run diagnostics again",
+      "port_forward_double_nat": "Double NAT: router WAN has a private address behind the upstream ONT",
+      "port_forward_cgnat": "Carrier-grade NAT (100.64.0.0/10) blocks inbound IPv4 port forwarding",
+      "port_forward_nat_unknown": "Cannot confirm direct public IPv4 on router WAN",
+      "wan_not_public": "Router live WAN address is not a public IPv4 (private, CGNAT, reserved, or 0.0.0.0)",
+      "wan_mismatch": "Router live WAN IPv4 does not match public egress IPv4 echo (upstream NAT detected)",
+      "igd_not_found": "No UPnP IGD device found on the default gateway",
+      "igd_not_gateway": "Discovered UPnP IGD responder is not the default gateway",
+      "internal_port_ipv6_only": "Ingress direct listen ports bind only IPv6 or loopback addresses and cannot accept LAN IPv4",
+      "port_mapping_conflict": "Selected external port is already mapped by another entry on the router",
+      "same_port_required": "Router requires external port to equal internal port (SOAP 724)",
+      "router_denied": "Router denied or disabled UPnP port mapping control"
+    },
+    "portForwardLinks": {
+      "bridgeGuide": "View ONT bridge mode guidance",
+      "openDiagnostics": "Open Network Diagnostics",
+      "enableSwitch": "Enable in Settings -> Devices"
     },
     "tlsModes": {
       "acme": "ACME Auto TLS (Recommended)",
@@ -1948,6 +1993,7 @@
       "acme": "ACME Certificate",
       "ingress": "Ingress Route",
       "tunnel": "frp Proxy",
+      "port_mapping": "UPnP Port Mapping",
       "ddns": "DNS Records",
       "mihomo": "mihomo Linkage"
     },
@@ -1968,6 +2014,9 @@
       "ipv6IPSourceAuto": "Auto host public IPv6 interface",
       "ipv6StaticWarn": "Warning: Static IPv6 source selected; AAAA record will not automatically follow prefix changes.",
       "strategy": "Exposure Strategy",
+      "pfExternalPort": "External WAN Port (optional, 1024–65535)",
+      "pfExternalPortPlaceholder": "Leave blank to match ingress direct port",
+      "pfExternalPortHint": "Must be 1024–65535 and cannot equal the admin UI port. Note: some ISPs block inbound ports 80/443; use a high port.",
       "frpServer": "frp Server",
       "frpServerPlaceholder": "Select an frp server...",
       "frpAgentDerivedHint": "This frp server is linked to a VPS Agent; public IP and vhost ports are automatically derived from applied agent config.",
@@ -2043,6 +2092,13 @@
       "goToMihomoSettings": "Open mihomo Settings",
       "retryMihomoSync": "Retry mihomo Sync",
       "reusedCertBadge": "Reused External Cert",
+      "portMappingLease": "Lease",
+      "portMappingRemaining": "Remaining",
+      "portMappingLastRenewed": "Last Renewed",
+      "leaseSecondsValue": "{{seconds}}s",
+      "permanentLeaseBadge": "Permanent (0)",
+      "permanentLeaseWarning": "Router only supports permanent leases; mapping will not disappear automatically after ohmynet stops",
+      "portMappingNotApplied": "No UPnP port mapping created on the router yet.",
       "jobsTitle": "Apply Job History",
       "viewAuditLog": "View Audit Log",
       "noJobs": "No jobs recorded yet."

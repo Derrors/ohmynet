@@ -9,24 +9,29 @@ import (
 	"time"
 )
 
-// NetdiagTopologySnapshot 为拓扑推理所需的最小只读网络诊断快照（避免 device 直接依赖 netdiag 包内部表）。
+// NetdiagTopologySnapshot 为拓扑推理与端口映射门槛校验所需的最小只读网络诊断快照（避免 device 直接依赖 netdiag 表）。
 type NetdiagTopologySnapshot struct {
-	Available      bool
-	Interface      string
-	NASIPv4        string
-	NASIPv4Prefix  int
-	GatewayV4      string
-	NASIPv6        string
-	GatewayV6      string
-	NATType        string // double_nat | cgnat | public | unknown
-	HasPublicIPv4  bool
-	PublicIPv4     string
-	RouterFound    bool
-	RouterModel    string
-	RouterVendor   string
-	RouterFriendly string
-	RouterWANIPv4  string
-	RouterIsGW     bool
+	Available             bool
+	GeneratedAt           time.Time
+	Interface             string
+	NASIPv4               string
+	NASIPv4Prefix         int
+	GatewayV4             string
+	NASIPv6               string
+	GatewayV6             string
+	NATType               string // double_nat | cgnat | public | unknown
+	HasPublicIPv4         bool
+	PublicIPv4            string
+	PublicIPv4Consistent  bool
+	PortForwardAvailable  bool
+	PortForwardReasonCode string
+	PortForwardReason     string
+	RouterFound           bool
+	RouterModel           string
+	RouterVendor          string
+	RouterFriendly        string
+	RouterWANIPv4         string
+	RouterIsGW            bool
 }
 
 // NetdiagTopologyProvider 定义 device 模块获取最近网络诊断快照的最小只读接口（M5 D9 / §5）。

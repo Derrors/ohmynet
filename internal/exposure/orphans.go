@@ -11,6 +11,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/ddns"
+	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/migrations"
@@ -42,6 +43,29 @@ func (s *Service) ScanOrphans(ctx context.Context) (*OrphanSummaryDTO, error) {
 					Summary: fmt.Sprintf("%s %s (%s -> %s)", r.Type, r.Name, r.Zone, r.LastIP),
 				})
 			}
+		}
+	}
+
+	if s.portMappings != nil {
+		validIDs := make(map[string]bool, len(validOwners))
+		for owner := range validOwners {
+			validIDs[strings.TrimPrefix(owner, OwnerPrefix)] = true
+		}
+		pmOrphans, err := s.portMappings.ListOrphanPortMappings(ctx, validIDs)
+		if err != nil {
+			return nil, fmt.Errorf("scan orphan port mappings: %w", err)
+		}
+		for _, o := range pmOrphans {
+			id := o.RecordID
+			if id == "" {
+				id = fmt.Sprintf("%s:%d/%s", o.IGDLocationHost, o.ExternalPort, o.Protocol)
+			}
+			items = append(items, OrphanItem{
+				Module:  device.ModuleNamePortMapping,
+				Owner:   o.Owner,
+				ID:      id,
+				Summary: fmt.Sprintf("%d/%s -> %s:%d (%s, %s)", o.ExternalPort, o.Protocol, o.InternalClient, o.InternalPort, o.Description, o.Source),
+			})
 		}
 	}
 
@@ -167,7 +191,7 @@ func (s *Service) PreviewOrphanCleanupPlan(ctx context.Context, actor, ownerFilt
 		return true
 	}
 
-	// 逆序清理：ddns → tunnel → ingress → acme
+	// 逆序清理：ddns → port_mapping → tunnel → ingress → acme
 	if s.ddns != nil {
 		records, err := s.ddns.ListAllOwnedByPrefix(OwnerPrefix)
 		if err != nil {
@@ -191,6 +215,33 @@ func (s *Service) PreviewOrphanCleanupPlan(ctx context.Context, actor, ownerFilt
 				Owner:   r.OwnedBy,
 				ID:      r.ID,
 				Summary: fmt.Sprintf("%s %s (%s -> %s)", r.Type, r.Name, r.Zone, r.LastIP),
+			})
+		}
+	}
+
+	if s.portMappings != nil {
+		validIDs := make(map[string]bool, len(validOwners))
+		for owner := range validOwners {
+			validIDs[strings.TrimPrefix(owner, OwnerPrefix)] = true
+		}
+		pmOrphans, err := s.portMappings.ListOrphanPortMappings(ctx, validIDs)
+		if err != nil {
+			return nil, fmt.Errorf("list orphan port mappings: %w", err)
+		}
+		for _, o := range pmOrphans {
+			if !matches(o.Owner) {
+				continue
+			}
+			plan.Changes = append(plan.Changes, s.portMappings.PlanDeleteOrphanPortMapping(o))
+			id := o.RecordID
+			if id == "" {
+				id = fmt.Sprintf("%s:%d/%s", o.IGDLocationHost, o.ExternalPort, o.Protocol)
+			}
+			items = append(items, OrphanItem{
+				Module:  device.ModuleNamePortMapping,
+				Owner:   o.Owner,
+				ID:      id,
+				Summary: fmt.Sprintf("%d/%s -> %s:%d (%s, %s)", o.ExternalPort, o.Protocol, o.InternalClient, o.InternalPort, o.Description, o.Source),
 			})
 		}
 	}

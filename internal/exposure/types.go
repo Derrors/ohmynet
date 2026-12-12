@@ -33,10 +33,11 @@ const (
 	SystemActorExposure = "system:exposure"
 
 	// 策略枚举。
-	StrategyAuto   = "auto"
-	StrategyFRP    = "frp"
-	StrategyIPv6   = "ipv6"
-	StrategyHybrid = "hybrid"
+	StrategyAuto        = "auto"
+	StrategyFRP         = "frp"
+	StrategyIPv6        = "ipv6"
+	StrategyHybrid      = "hybrid"
+	StrategyPortForward = "port_forward"
 
 	// TLS 模式枚举。
 	TLSModeACME        = "acme"
@@ -194,14 +195,28 @@ type ACMEManager interface {
 	ListAllOwnedByPrefix(ctx context.Context, prefix string) ([]acme.CertificateDTO, error)
 }
 
-// IngressManager 定义 exposure 依赖的 ingress 模块所有者接口、管理界面检查与监听查询（§3）。
+// IngressManager 定义 exposure 依赖的 ingress 模块所有者接口、管理界面检查与监听查询（§3 / M6b D5）。
 type IngressManager interface {
 	CheckAdminUIProtection(ctx context.Context, upstreamHost string, upstreamPort int) error
 	DirectListenPorts(ctx context.Context) []int
+	DirectPortAcceptsIPv4(ctx context.Context, port int, localIPv4 string) (bool, error)
+	DirectIPv4ListenPorts(ctx context.Context, localIPv4 string) (ipv4Ports []int, allDirectPorts []int, err error)
+	AdminHTTPPort() int
 	FRPListenHostPort(ctx context.Context) (host string, port int, ok bool)
 	CheckManualRouteConflict(hostname, owner string) (*ingress.OwnerConflictError, error)
 	ListOwned(ctx context.Context, owner string) ([]ingress.RouteDTO, error)
 	ListAllOwnedByPrefix(ctx context.Context, prefix string) ([]ingress.RouteDTO, error)
+}
+
+// PortMappingManager 定义 exposure 使用 device 模块 UPnP 端口映射能力的最小接口（M6b §6，禁止直读 port_mappings 表）。
+type PortMappingManager interface {
+	EvaluatePortForwardAvailability(ctx context.Context) device.PortForwardAvailability
+	PlanPortMapping(ctx context.Context, owner string, externalPort, internalPort int) (*device.PortMappingPlanResult, error)
+	PlanDeleteOwnedPortMappings(ctx context.Context, owner string) ([]reconcile.Change, error)
+	PlanDeleteOrphanPortMapping(orphan device.PortMappingOrphanEntry) reconcile.Change
+	ObservePortMapping(ctx context.Context, owner string) (*device.PortMappingDTO, error)
+	GetOwnedPortMapping(ctx context.Context, owner string) (*device.PortMappingDTO, error)
+	ListOrphanPortMappings(ctx context.Context, existingExposureIDs map[string]bool) ([]device.PortMappingOrphanEntry, error)
 }
 
 // TunnelManager 定义 exposure 依赖的 tunnel 模块所有者接口与服务器只读查询（§3）。
@@ -276,21 +291,52 @@ type ComponentHealth struct {
 	PendingCount int    `json:"pending_count,omitempty"`
 }
 
+// PortMappingHealth 描述 Exposure 详情中 port_mapping 组件的健康与租期视图（M6b §3 #5 / §5）。
+type PortMappingHealth struct {
+	Status           string `json:"status"` // ok | degraded | not_applicable
+	Message          string `json:"message,omitempty"`
+	ObjectID         string `json:"object_id,omitempty"`
+	IGDLocationHost  string `json:"igd_location_host,omitempty"`
+	ExternalPort     int    `json:"external_port,omitempty"`
+	InternalClient   string `json:"internal_client,omitempty"`
+	InternalPort     int    `json:"internal_port,omitempty"`
+	Protocol         string `json:"protocol,omitempty"`
+	LeaseSeconds     int    `json:"lease_seconds"`
+	RemainingSeconds int64  `json:"remaining_seconds,omitempty"`
+	PermanentLease   bool   `json:"permanent_lease,omitempty"`
+	LastRenewedAt    string `json:"last_renewed_at,omitempty"`
+	ExpiresAt        string `json:"expires_at,omitempty"`
+}
+
+// PortMappingPreviewInfo 展示预览计划中的 UPnP 端口映射目标（M6b §4 / §5）。
+type PortMappingPreviewInfo struct {
+	Op              string `json:"op"`
+	IGDLocationHost string `json:"igd_location_host,omitempty"`
+	ExternalPort    int    `json:"external_port"`
+	InternalClient  string `json:"internal_client,omitempty"`
+	InternalPort    int    `json:"internal_port"`
+	Protocol        string `json:"protocol"`
+	LeaseSeconds    int    `json:"lease_seconds"`
+	WANIPv4         string `json:"wan_ipv4,omitempty"`
+	Description     string `json:"description,omitempty"`
+}
+
 // ExposureStatusDetail 按联动项分别记录 Exposure 的最新状态与提示（§6）。
 type ExposureStatusDetail struct {
-	CheckedAt         string           `json:"checked_at,omitempty"`
-	AppliedHostname   string           `json:"applied_hostname,omitempty"`
-	NeedsReplan       string           `json:"needs_replan,omitempty"`
-	SuggestReplan     string           `json:"suggest_replan,omitempty"`
-	ReusedCertID      string           `json:"reused_cert_id,omitempty"`
-	MihomoSyncError   string           `json:"mihomo_sync_error,omitempty"`
-	Certificate       *ComponentHealth `json:"certificate,omitempty"`
-	Ingress           *ComponentHealth `json:"ingress,omitempty"`
-	Tunnel            *ComponentHealth `json:"tunnel,omitempty"`
-	DNS               *ComponentHealth `json:"dns,omitempty"`
-	Mihomo            *ComponentHealth `json:"mihomo,omitempty"`
-	DegradedReasons   []string         `json:"degraded_reasons,omitempty"`
-	SimpleModeWarning bool             `json:"simple_mode_warning,omitempty"`
+	CheckedAt         string             `json:"checked_at,omitempty"`
+	AppliedHostname   string             `json:"applied_hostname,omitempty"`
+	NeedsReplan       string             `json:"needs_replan,omitempty"`
+	SuggestReplan     string             `json:"suggest_replan,omitempty"`
+	ReusedCertID      string             `json:"reused_cert_id,omitempty"`
+	MihomoSyncError   string             `json:"mihomo_sync_error,omitempty"`
+	Certificate       *ComponentHealth   `json:"certificate,omitempty"`
+	Ingress           *ComponentHealth   `json:"ingress,omitempty"`
+	Tunnel            *ComponentHealth   `json:"tunnel,omitempty"`
+	PortMapping       *PortMappingHealth `json:"port_mapping,omitempty"`
+	DNS               *ComponentHealth   `json:"dns,omitempty"`
+	Mihomo            *ComponentHealth   `json:"mihomo,omitempty"`
+	DegradedReasons   []string           `json:"degraded_reasons,omitempty"`
+	SimpleModeWarning bool               `json:"simple_mode_warning,omitempty"`
 }
 
 // ExposureDTO 为 Exposure 的对外视图（绝不含任何密钥明文）。
@@ -317,6 +363,8 @@ type ExposureDTO struct {
 	FRPVhostHTTPPort    int                   `json:"frp_vhost_http_port,omitempty"`
 	IPv6Port            int                   `json:"ipv6_port,omitempty"`
 	IPv6IPSource        string                `json:"ipv6_ip_source,omitempty"`
+	PFExternalPort      int                   `json:"pf_external_port,omitempty"`
+	PFInternalPort      int                   `json:"pf_internal_port,omitempty"`
 	DNSProvider         string                `json:"dns_provider"`
 	DNSProviderName     string                `json:"dns_provider_name,omitempty"`
 	DNSZone             string                `json:"dns_zone,omitempty"`
@@ -352,6 +400,7 @@ type ExposureInput struct {
 	FRPVhostHTTPSPort *int   `json:"frp_vhost_https_port,omitempty"`
 	FRPVhostHTTPPort  *int   `json:"frp_vhost_http_port,omitempty"`
 	IPv6IPSource      string `json:"ipv6_ip_source,omitempty"`
+	PFExternalPort    *int   `json:"pf_external_port,omitempty"`
 	DNSProvider       string `json:"dns_provider"`
 	DNSTTL            *int   `json:"dns_ttl,omitempty"`
 	DNSProxied        *bool  `json:"dns_proxied,omitempty"`
@@ -423,6 +472,8 @@ type PlanPreviewDTO struct {
 	ResolvedStrategy  string                   `json:"resolved_strategy,omitempty"`
 	ResolveReason     string                   `json:"resolve_reason,omitempty"`
 	IPv6Port          int                      `json:"ipv6_port,omitempty"`
+	PFExternalPort    int                      `json:"pf_external_port,omitempty"`
+	PFInternalPort    int                      `json:"pf_internal_port,omitempty"`
 	PlanFingerprint   string                   `json:"plan_fingerprint"`
 	ExpiresAt         time.Time                `json:"expires_at"`
 	HasChanges        bool                     `json:"has_changes"`
@@ -430,6 +481,7 @@ type PlanPreviewDTO struct {
 	OverwriteRecords  []OverwriteRecordSummary `json:"overwrite_records,omitempty"`
 	Certificate       *CertPreviewInfo         `json:"certificate,omitempty"`
 	FRPProxy          *FRPProxyPreviewInfo     `json:"frp_proxy,omitempty"`
+	PortMapping       *PortMappingPreviewInfo  `json:"port_mapping,omitempty"`
 	DNSRecords        []DNSPreviewItem         `json:"dns_records,omitempty"`
 	Mihomo            *MihomoPreviewInfo       `json:"mihomo,omitempty"`
 	Groups            []ModulePlanGroup        `json:"groups"`

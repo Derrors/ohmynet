@@ -401,6 +401,14 @@ describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
         interface: "",
       });
 
+    vi.spyOn(deviceApi, "getPortMappingSettings").mockResolvedValue({
+      enabled: false,
+      lease_seconds: 3600,
+    });
+    vi.spyOn(deviceApi, "listPortMappings").mockResolvedValue({
+      items: [],
+      router_orphans: [],
+    });
     renderWithProviders(<DiscoverySettingsPage />);
 
     expect(await screen.findByText("设备发现设置")).toBeTruthy();
@@ -408,7 +416,7 @@ describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
 
     // 开启总开关并保存
     fireEvent.click(screen.getByRole("switch", { name: /启用设备发现/ }));
-    fireEvent.click(screen.getByRole("button", { name: /保存/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
     await waitFor(() => {
       expect(saveSpy).toHaveBeenCalledWith(
         expect.objectContaining({ enabled: true }),
