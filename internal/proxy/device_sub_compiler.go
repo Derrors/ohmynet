@@ -801,7 +801,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		warnings = append(warnings, CompileWarning{
 			Code: "rule_unreachable_after_match",
 			Message: fmt.Sprintf(
-				"以下 %d 条规则位于 MATCH 兜底规则之后，永远不会生效：%s",
+				"%d rule(s) appear after MATCH and will never be matched: %s",
 				len(unreachable),
 				strings.Join(unreachable, "; "),
 			),

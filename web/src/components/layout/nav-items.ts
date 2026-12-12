@@ -177,7 +177,26 @@ export const NAV_ITEMS: NavItem[] = [
       },
     ],
   },
-  { id: "devices", to: "/devices", icon: Smartphone },
+  {
+    id: "devices",
+    to: "/devices",
+    icon: Smartphone,
+    children: [
+      {
+        id: "list",
+        labelKey: "nav.devicesSub.list",
+        to: "/devices",
+        icon: Smartphone,
+        end: true,
+      },
+      {
+        id: "topology",
+        labelKey: "nav.devicesSub.topology",
+        to: "/devices/topology",
+        icon: Network,
+      },
+    ],
+  },
   { id: "diagnostics", to: "/diagnostics", icon: HeartPulse },
   { id: "settings", to: "/settings", icon: Settings },
 ];

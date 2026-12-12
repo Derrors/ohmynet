@@ -31,6 +31,8 @@ import (
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/device"
+	"github.com/Derrors/ohmynet/internal/device/discovery"
+	"github.com/Derrors/ohmynet/internal/device/oui"
 	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/mihomo"
@@ -119,6 +121,9 @@ func (s *Services) Stop() {
 	}
 	if s.Traffic != nil {
 		s.Traffic.Stop()
+	}
+	if s.Device != nil {
+		s.Device.Stop()
 	}
 	if s.Mihomo != nil {
 		s.Mihomo.Stop()
@@ -352,6 +357,9 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				if svcs.Proxy != nil {
 					svcs.Proxy.StartScheduler(schedCtx)
 				}
+				if svcs.Device != nil {
+					svcs.Device.Start(schedCtx)
+				}
 				rt.Logger.Info("ohmynet server listening",
 					"http", httpAddr,
 					"data_dir", rt.DataRootDir,
@@ -360,6 +368,11 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 					"fake_dns_enabled", enableFakeDNS,
 					"net_trace_enabled", netx.TraceEnabledFromEnv(),
 					"version", version.Version,
+				)
+				ontCaptureDir := strings.TrimSpace(os.Getenv("OHMYNET_ZTEONT_CAPTURE_DIR"))
+				rt.Logger.Info("zte-ont scrubbed capture config",
+					"enabled", ontCaptureDir != "",
+					"dir", ontCaptureDir,
 				)
 				if err := se.Next(); err != nil {
 					return err
@@ -520,9 +533,13 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	}
 
 	deviceSvc, err := device.NewService(device.ServiceConfig{
-		App:    app,
-		Audit:  auditSvc,
-		Logger: logger,
+		App:       app,
+		Audit:     auditSvc,
+		Secrets:   secretSvc,
+		NetMgr:    netMgr,
+		OUILookup: oui.Lookup,
+		Netdiag:   &deviceNetdiagAdapter{svc: netdiagSvc},
+		Logger:    logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init device service: %w", err)
@@ -679,6 +696,9 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	trafficSvc.SetOwnDomainSource(exposureSvc)
 	exposureSvc.SetOnOwnDomainsChanged(trafficSvc.InvalidateOwnDomains)
 
+	// M5 §3.1 / D10：接入设备发现全部来源（邻居表、mDNS、SSDP、traffic 只读源 IP 接口）。
+	deviceSvc.SetDiscoveryDeps(discovery.NewRunnerDeps(netMgr, trafficSvc))
+
 	// M4b D2 / review-1 B1：初始化受端点白名单保护的 mihomo 运行时客户端与实时日志共享 Hub（共用安装级 core/redact HMAC 密钥）。
 	mihomoRuntimeClient := mihomoruntime.NewClient(netMgr)
 	mihomoRuntimeClient.SetRedactKey(redactKey)
@@ -781,6 +801,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	secretSvc.RegisterRefChecker(agentSvc.CheckSecretReferences)
 	secretSvc.RegisterRefChecker(exposureSvc.FindSecretReferences)
 	secretSvc.RegisterRefChecker(proxySvc.FindSecretReferences)
+	secretSvc.RegisterRefChecker(deviceSvc.CheckSecretReferences)
 
 	return &Services{
 		Audit:         auditSvc,
@@ -1164,4 +1185,37 @@ func newLogger(dev bool, w io.Writer) *slog.Logger {
 		return slog.New(slog.NewTextHandler(w, opts))
 	}
 	return slog.New(slog.NewJSONHandler(w, opts))
+}
+
+// deviceNetdiagAdapter 为 device 逻辑拓扑提供只读 netdiag 环境画像（遵循 design §9 模块边界）。
+type deviceNetdiagAdapter struct {
+	svc *netdiag.Service
+}
+
+func (a *deviceNetdiagAdapter) LatestTopologySnapshot(ctx context.Context) (*device.NetdiagTopologySnapshot, error) {
+	if a == nil || a.svc == nil {
+		return nil, nil
+	}
+	prof, err := a.svc.Latest(ctx)
+	if err != nil || prof == nil {
+		return nil, err
+	}
+	return &device.NetdiagTopologySnapshot{
+		Available:      true,
+		Interface:      prof.Egress.Interface,
+		NASIPv4:        prof.Egress.IPv4,
+		NASIPv4Prefix:  prof.Egress.IPv4Prefix,
+		GatewayV4:      prof.Egress.GatewayV4,
+		NASIPv6:        prof.Egress.IPv6,
+		GatewayV6:      prof.Egress.GatewayV6,
+		NATType:        prof.NAT.Type,
+		HasPublicIPv4:  prof.NAT.HasPublicIPv4,
+		PublicIPv4:     prof.PublicIPv4.IP,
+		RouterFound:    prof.Router.Discovered,
+		RouterModel:    prof.Router.ModelName,
+		RouterVendor:   prof.Router.Manufacturer,
+		RouterFriendly: prof.Router.FriendlyName,
+		RouterWANIPv4:  prof.Router.WANIPv4,
+		RouterIsGW:     prof.Router.IsDefaultGateway,
+	}, nil
 }

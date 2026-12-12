@@ -5,6 +5,7 @@ import {
   Cloud,
   KeyRound,
   Palette,
+  Radar,
   ScrollText,
   Server,
   ShieldCheck,
@@ -26,6 +27,7 @@ const SETTINGS_TABS: SettingsTab[] = [
   { id: "agents", to: "/settings/agents", icon: Cloud },
   { id: "acme", to: "/settings/acme", icon: ShieldCheck, adminOnly: true },
   { id: "traffic", to: "/settings/traffic", icon: Activity, adminOnly: true },
+  { id: "discovery", to: "/settings/discovery", icon: Radar, adminOnly: true },
   { id: "audit", to: "/settings/audit", icon: ScrollText },
   { id: "appearance", to: "/settings/appearance", icon: Palette },
 ];

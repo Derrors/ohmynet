@@ -331,7 +331,7 @@ func TestIngressSNIHost421XFFOverwriteAndCertHotReload(t *testing.T) {
 
 	// 3. 正常请求（带端口与大小写混合 Host）+ 客户端伪造 XFF / X-Real-IP / Forwarded -> XFF 必须被覆盖而非追加
 	respOK, body, leaf1, err := env.doTLSRequest(t, env.directAddr, "app.example.com", "APP.Example.COM:8443", "/hello?secret=SHOULD_NOT_LOG", map[string]string{
-		"X-Forwarded-For": "1.2.3.4, 5.6.7.8",
+		"X-Forwarded-For": "192.0.2.10, 198.51.100.20",
 		"X-Real-IP":       "9.9.9.9",
 		"Forwarded":       "for=203.0.113.99",
 	}, pool1, nil)

@@ -107,7 +107,7 @@ func TestDeviceCRUDNormalizationUniquenessAndAudit(t *testing.T) {
 	// 1. 新建设备：MAC 大小写/横杠规范化，IPv6 压缩与 IPv4-mapped 规范化、去重，默认 kind=client
 	rec := env.doReq(http.MethodPost, "/api/devices", env.adminToken, `{
 		"name": "Living Room TV",
-		"mac": "AA-BB-CC-DD-EE-FF",
+		"mac": "02-00-00-DD-EE-FF",
 		"ips": ["192.168.1.50", "::ffff:192.168.1.50", "2001:0db8:0000:0000::000a", "2001:db8::a"],
 		"notes": "Apple TV"
 	}`)
@@ -118,7 +118,7 @@ func TestDeviceCRUDNormalizationUniquenessAndAudit(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &tv); err != nil {
 		t.Fatal(err)
 	}
-	if tv.Kind != device.KindClient || tv.MAC != "aa:bb:cc:dd:ee:ff" {
+	if tv.Kind != device.KindClient || tv.MAC != "02:00:00:dd:ee:ff" {
 		t.Fatalf("unexpected normalized device: %+v", tv)
 	}
 	if len(tv.IPs) != 2 || tv.IPs[0] != "192.168.1.50" || tv.IPs[1] != "2001:db8::a" {
@@ -133,7 +133,7 @@ func TestDeviceCRUDNormalizationUniquenessAndAudit(t *testing.T) {
 	}
 
 	// 3. 重复 MAC（不同格式写法）返回 409 Conflict
-	rDupMAC := env.doReq(http.MethodPost, "/api/devices", env.adminToken, `{"name":"Clone","mac":"aabb.ccdd.eeff","ips":["192.168.1.99"]}`)
+	rDupMAC := env.doReq(http.MethodPost, "/api/devices", env.adminToken, `{"name":"Clone","mac":"0200.00dd.eeff","ips":["192.168.1.99"]}`)
 	if rDupMAC.Code != http.StatusConflict {
 		t.Fatalf("expected 409 for duplicate MAC, got %d %s", rDupMAC.Code, rDupMAC.Body.String())
 	}
@@ -154,7 +154,7 @@ func TestDeviceCRUDNormalizationUniquenessAndAudit(t *testing.T) {
 		`{"name":"BadKind","kind":"toaster"}`,
 		`{"name":"BadMAC","mac":"not-a-mac"}`,
 		`{"name":"BadIP","ips":["999.1.2.3"]}`,
-		`{"name":"ZoneIP","ips":["fe80::1%eth0"]}`,
+		`{"name":"ZoneIP","ips":["2001:db8::1%eth0"]}`,
 	} {
 		rBad := env.doReq(http.MethodPost, "/api/devices", env.adminToken, body)
 		if rBad.Code != http.StatusBadRequest {
@@ -172,7 +172,7 @@ func TestDeviceCRUDNormalizationUniquenessAndAudit(t *testing.T) {
 	}
 	var updated device.DeviceDTO
 	_ = json.Unmarshal(rPatch.Body.Bytes(), &updated)
-	if updated.Kind != device.KindHost || updated.MAC != "aa:bb:cc:dd:ee:ff" || len(updated.IPs) != 3 {
+	if updated.Kind != device.KindHost || updated.MAC != "02:00:00:dd:ee:ff" || len(updated.IPs) != 3 {
 		t.Fatalf("unexpected patched device: %+v", updated)
 	}
 
@@ -190,7 +190,7 @@ func TestDeviceCRUDNormalizationUniquenessAndAudit(t *testing.T) {
 	if _, err := env.svc.Get(ctx, tv.ID); !errors.Is(err, device.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
-	rReuse := env.doReq(http.MethodPost, "/api/devices", env.adminToken, `{"name":"New TV","mac":"aa:bb:cc:dd:ee:ff","ips":["192.168.1.50"]}`)
+	rReuse := env.doReq(http.MethodPost, "/api/devices", env.adminToken, `{"name":"New TV","mac":"02:00:00:dd:ee:ff","ips":["192.168.1.50"]}`)
 	if rReuse.Code != http.StatusCreated {
 		t.Fatalf("expected MAC/IP reusable after delete, got %d %s", rReuse.Code, rReuse.Body.String())
 	}

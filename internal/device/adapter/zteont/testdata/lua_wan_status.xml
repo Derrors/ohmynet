@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ajax_response_xml_root>
+  <ID_WAN_STATUS>
+    <Instance>
+      <ParaName>ConnStatus</ParaName>
+      <ParaValue>Connected</ParaValue>
+      <ParaName>Username</ParaName>
+      <ParaValue>example_pppoe</ParaValue>
+      <ParaName>IPAddress</ParaName>
+      <ParaValue>198.51.100.42</ParaValue>
+      <ParaName>IPv6Address</ParaName>
+      <ParaValue>2001:db8::42/64</ParaValue>
+      <ParaName>LANIP</ParaName>
+      <ParaValue>192.168.1.1</ParaValue>
+    </Instance>
+  </ID_WAN_STATUS>
+</ajax_response_xml_root>

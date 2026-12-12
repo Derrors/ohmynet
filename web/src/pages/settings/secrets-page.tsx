@@ -69,6 +69,7 @@ const SECRET_KINDS = [
   "basic_auth",
   "frp",
   "proxy",
+  "device",
   "agent",
   "acme_account",
   "tls_key",

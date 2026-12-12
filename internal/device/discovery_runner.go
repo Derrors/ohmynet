@@ -1,0 +1,409 @@
+package device
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+
+const (
+	// activeQueryMinInterval 强制执行 M5 D5：mDNS 与 SSDP 主动查询合计每分钟最多 1 次。
+	activeQueryMinInterval = 60 * time.Second
+	defaultTrafficWindow   = 10 * time.Minute
+)
+
+// ErrDiscoveryDisabled 表示设备发现总开关处于关闭状态（M5 C3）。
+var ErrDiscoveryDisabled = errors.New("device discovery is disabled")
+
+// SourceRunStats 表示单个发现来源单轮运行的脱敏统计计数。
+type SourceRunStats struct {
+	TotalRows         int `json:"total_rows,omitempty"`
+	AcceptedRows      int `json:"accepted_rows,omitempty"`
+	RejectedLocations int `json:"rejected_locations,omitempty"`
+	LinkLocalRows     int `json:"link_local_rows,omitempty"`
+	CacheHits         int `json:"cache_hits,omitempty"`
+	QueriesSent       int `json:"queries_sent,omitempty"`
+	PacketsReceived   int `json:"packets_received,omitempty"`
+}
+
+// DiscoveryRunnerDeps 注入各发现来源实现，保持 device 包不反向依赖 discovery/traffic 子包。
+type DiscoveryRunnerDeps struct {
+	Neighbors func(ctx context.Context, ifaceName string, now time.Time) ([]ObservationInput, SourceRunStats, error)
+	MDNS      func(ctx context.Context, ifaceName string, now time.Time) ([]ObservationInput, SourceRunStats, error)
+	SSDP      func(ctx context.Context, ifaceName string, now time.Time) ([]ObservationInput, SourceRunStats, error)
+	Traffic   func(ctx context.Context, window time.Duration, now time.Time) ([]ObservationInput, error)
+}
+
+// DiscoveryRunSummary 记录单轮发现的脱敏汇总统计（不含任何 MAC 或 IP 明细，M5 §3.2 / §8 #1）。
+type DiscoveryRunSummary struct {
+	RunAt                   string         `json:"run_at"`
+	DurationMS              int64          `json:"duration_ms"`
+	ActiveQueried           bool           `json:"active_queried"`
+	ActiveRateLimited       bool           `json:"active_rate_limited"`
+	NeighborStats           SourceRunStats `json:"neighbor_stats"`
+	MDNSStats               SourceRunStats `json:"mdns_stats"`
+	SSDPStats               SourceRunStats `json:"ssdp_stats"`
+	TrafficRows             int            `json:"traffic_rows"`
+	CreatedDevices          int            `json:"created_devices"`
+	UpdatedDevices          int            `json:"updated_devices"`
+	IgnoredMACs             int            `json:"ignored_macs"`
+	IPMoves                 int            `json:"ip_moves"`
+	ExpiredIPs              int            `json:"expired_ips"`
+	ConflictCount           int            `json:"conflict_count"`
+	UnmatchedTrafficIPCount int            `json:"unmatched_traffic_ip_count"`
+	SourceErrors            []string       `json:"source_errors,omitempty"`
+}
+
+// DiscoveryStatusDTO 返回给前端与状态接口的脱敏发现运行态。
+type DiscoveryStatusDTO struct {
+	Settings               DiscoverySettings    `json:"settings"`
+	Running                bool                 `json:"running"`
+	LastRun                *DiscoveryRunSummary `json:"last_run,omitempty"`
+	LastActiveQueryAt      string               `json:"last_active_query_at,omitempty"`
+	TotalRejectedSSDP      int64                `json:"total_rejected_ssdp_locations"`
+	TotalRuns              int64                `json:"total_runs"`
+	TotalActiveRounds      int64                `json:"total_active_rounds"`
+	AvailableInterfaces    []string             `json:"available_interfaces"`
+	DefaultEgressInterface string               `json:"default_egress_interface,omitempty"`
+}
+
+type discoveryState struct {
+	mu                sync.Mutex
+	running           bool
+	lastActiveQueryAt time.Time
+	lastPruneAt       time.Time
+	lastRun           *DiscoveryRunSummary
+	totalRejectedSSDP int64
+	totalRuns         int64
+	totalActiveRounds int64
+}
+
+// SetDiscoveryDeps 注入发现来源实现（通常在 server 启动时调用）。
+func (s *Service) SetDiscoveryDeps(deps DiscoveryRunnerDeps) {
+	s.discDepsMu.Lock()
+	s.discDeps = deps
+	s.discDepsMu.Unlock()
+}
+
+func (s *Service) getDiscoveryDeps() DiscoveryRunnerDeps {
+	s.discDepsMu.RLock()
+	defer s.discDepsMu.RUnlock()
+	return s.discDeps
+}
+
+// Start 启动设备发现与光猫适配器后台调度器（发现总开关关闭时零发包；光猫轮询遵循最小间隔与 auth_failed 暂停）。
+func (s *Service) Start(ctx context.Context) {
+	s.schedMu.Lock()
+	if s.schedCancel != nil {
+		s.schedMu.Unlock()
+		return
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	ontDone := make(chan struct{})
+	s.schedCancel = cancel
+	s.schedDone = done
+	s.ontSchedDone = ontDone
+	s.schedMu.Unlock()
+
+	go s.discoveryLoop(runCtx, done)
+	go s.ontPollLoop(runCtx, ontDone)
+}
+
+// Stop 停止设备发现与光猫适配器后台轮询并等待所有协程安全退出。
+func (s *Service) Stop() {
+	s.schedMu.Lock()
+	cancel := s.schedCancel
+	done := s.schedDone
+	ontDone := s.ontSchedDone
+	s.schedCancel = nil
+	s.schedDone = nil
+	s.ontSchedDone = nil
+	s.schedMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+	if ontDone != nil {
+		<-ontDone
+	}
+}
+
+func (s *Service) signalSchedulerReset() {
+	select {
+	case s.schedReset <- struct{}{}:
+	default:
+	}
+	select {
+	case s.ontSchedReset <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) discoveryLoop(ctx context.Context, done chan struct{}) {
+	defer close(done)
+
+	for {
+		st := s.GetDiscoverySettings()
+		if !st.Enabled {
+			// 总开关关闭时绝不执行任何查询，仅等待停止或设置变更信号（M5 C3）。
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.schedReset:
+				continue
+			}
+		}
+
+		interval := time.Duration(st.NeighborIntervalSec) * time.Second
+		if interval < time.Duration(minNeighborIntervalSec)*time.Second {
+			interval = time.Duration(minNeighborIntervalSec) * time.Second
+		}
+
+		// 立即跑一轮（主动查询仍受 ActiveIntervalSec 与 D5 每分钟上限约束）
+		_, _ = s.RunDiscoveryTick(ctx, false)
+
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-s.schedReset:
+			timer.Stop()
+			continue
+		case <-timer.C:
+		}
+	}
+}
+
+// RunDiscoveryNow 由管理员手动触发一轮发现（要求总开关已开启；主动查询依然严格受 D5 每分钟 1 次上限约束）。
+func (s *Service) RunDiscoveryNow(ctx context.Context, actor, ip string) (*DiscoveryRunSummary, error) {
+	st := s.GetDiscoverySettings()
+	if !st.Enabled {
+		return nil, ErrDiscoveryDisabled
+	}
+	sum, err := s.RunDiscoveryTick(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	s.recordAudit(ctx, audit.Event{
+		Actor:  actor,
+		Action: ActionDiscoveryRun,
+		Target: DiscoverySettingsKey,
+		Result: audit.ResultOK,
+		IP:     ip,
+		Detail: map[string]any{
+			"active_queried":      sum.ActiveQueried,
+			"active_rate_limited": sum.ActiveRateLimited,
+			"created_devices":     sum.CreatedDevices,
+			"updated_devices":     sum.UpdatedDevices,
+		},
+	})
+	return sum, nil
+}
+
+// RunDiscoveryTick 执行单实例保护的一轮设备发现：
+//   - 总开关关闭时立即返回（不发任何报文，M5 §7 #5 / C3）；
+//   - 单实例互斥，避免重叠执行（M5 §3.2）；
+//   - 主动查询（mDNS + SSDP）合并计频，任何情况下每分钟最多 1 次（M5 D5）；
+//   - 单个来源失败不影响其余来源；每轮仅输出 1 条不含 MAC/IP 的汇总 debug 日志。
+func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*DiscoveryRunSummary, error) {
+	st := s.GetDiscoverySettings()
+	if !st.Enabled {
+		return nil, ErrDiscoveryDisabled
+	}
+
+	now := s.now().UTC()
+	s.discState.mu.Lock()
+	if s.discState.running {
+		s.discState.mu.Unlock()
+		return nil, fmt.Errorf("%w: discovery run already in progress", ErrConflict)
+	}
+	s.discState.running = true
+
+	// 判断本轮是否允许发起主动查询（mDNS / SSDP）
+	wantActive := st.MDNSEnabled || st.SSDPEnabled
+	runActive := false
+	activeRateLimited := false
+	if wantActive {
+		minGap := activeQueryMinInterval
+		if !manual {
+			cfgGap := time.Duration(st.ActiveIntervalSec) * time.Second
+			if cfgGap > minGap {
+				minGap = cfgGap
+			}
+		}
+		if s.discState.lastActiveQueryAt.IsZero() || now.Sub(s.discState.lastActiveQueryAt) >= minGap {
+			runActive = true
+			s.discState.lastActiveQueryAt = now
+		} else if manual {
+			activeRateLimited = true
+		}
+	}
+	needPrune := s.discState.lastPruneAt.IsZero() || now.Sub(s.discState.lastPruneAt) >= 6*time.Hour
+	if needPrune {
+		s.discState.lastPruneAt = now
+	}
+	s.discState.mu.Unlock()
+
+	defer func() {
+		s.discState.mu.Lock()
+		s.discState.running = false
+		s.discState.mu.Unlock()
+	}()
+
+	start := time.Now()
+	deps := s.getDiscoveryDeps()
+	allObs := make([]ObservationInput, 0, 32)
+	sum := &DiscoveryRunSummary{
+		RunAt:             now.Format(time.RFC3339),
+		ActiveQueried:     runActive,
+		ActiveRateLimited: activeRateLimited,
+	}
+
+	if st.NeighborEnabled && deps.Neighbors != nil {
+		obs, nst, err := deps.Neighbors(ctx, st.Interface, now)
+		sum.NeighborStats = nst
+		if err != nil {
+			sum.SourceErrors = append(sum.SourceErrors, "neighbor: "+err.Error())
+		} else {
+			allObs = append(allObs, obs...)
+		}
+	}
+
+	if runActive && st.MDNSEnabled && deps.MDNS != nil {
+		obs, mst, err := deps.MDNS(ctx, st.Interface, now)
+		sum.MDNSStats = mst
+		if err != nil {
+			sum.SourceErrors = append(sum.SourceErrors, "mdns: "+err.Error())
+		} else {
+			allObs = append(allObs, obs...)
+		}
+	}
+
+	if runActive && st.SSDPEnabled && deps.SSDP != nil {
+		obs, sst, err := deps.SSDP(ctx, st.Interface, now)
+		sum.SSDPStats = sst
+		if err != nil {
+			sum.SourceErrors = append(sum.SourceErrors, "ssdp: "+err.Error())
+		} else {
+			allObs = append(allObs, obs...)
+		}
+	}
+
+	if st.TrafficEnabled && deps.Traffic != nil {
+		obs, err := deps.Traffic(ctx, defaultTrafficWindow, now)
+		if err != nil {
+			sum.SourceErrors = append(sum.SourceErrors, "traffic: "+err.Error())
+		} else {
+			sum.TrafficRows = len(obs)
+			allObs = append(allObs, obs...)
+		}
+	}
+
+	mergeRes, err := s.ApplyObservations(ctx, allObs, MergeOptions{
+		Now:     now,
+		IPv4TTL: st.ipv4TTL(),
+		IPv6TTL: st.ipv6TTL(),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if needPrune {
+		if _, pErr := s.PruneOldObservations(ctx, DefaultObservationRetentionDays); pErr != nil {
+			sum.SourceErrors = append(sum.SourceErrors, "prune: "+pErr.Error())
+		}
+	}
+
+	sum.DurationMS = time.Since(start).Milliseconds()
+	sum.CreatedDevices = mergeRes.CreatedDevices
+	sum.UpdatedDevices = mergeRes.UpdatedDevices
+	sum.IgnoredMACs = mergeRes.IgnoredMACs
+	sum.IPMoves = mergeRes.IPMoves
+	sum.ExpiredIPs = mergeRes.ExpiredIPs
+	sum.ConflictCount = len(mergeRes.Conflicts)
+	sum.UnmatchedTrafficIPCount = len(mergeRes.UnmatchedTrafficIPs)
+
+	s.discState.mu.Lock()
+	copySum := *sum
+	s.discState.lastRun = &copySum
+	s.discState.totalRuns++
+	if runActive {
+		s.discState.totalActiveRounds++
+	}
+	s.discState.totalRejectedSSDP += int64(sum.SSDPStats.RejectedLocations)
+	s.discState.mu.Unlock()
+
+	// §3.2：每轮仅输出一条汇总 debug 日志，严禁含任何 MAC 或 IP 明细。
+	s.logger.Debug("device discovery round completed",
+		"duration_ms", sum.DurationMS,
+		"active_queried", sum.ActiveQueried,
+		"neighbor_accepted", sum.NeighborStats.AcceptedRows,
+		"mdns_accepted", sum.MDNSStats.AcceptedRows,
+		"ssdp_accepted", sum.SSDPStats.AcceptedRows,
+		"ssdp_rejected_locations", sum.SSDPStats.RejectedLocations,
+		"traffic_rows", sum.TrafficRows,
+		"created_devices", sum.CreatedDevices,
+		"updated_devices", sum.UpdatedDevices,
+		"expired_ips", sum.ExpiredIPs,
+		"conflicts", sum.ConflictCount,
+		"errors", len(sum.SourceErrors),
+	)
+
+	return sum, nil
+}
+
+// GetDiscoveryStatus 返回脱敏的发现运行状态、累计统计与可选物理网卡列表。
+func (s *Service) GetDiscoveryStatus() DiscoveryStatusDTO {
+	st := s.GetDiscoverySettings()
+
+	s.discState.mu.Lock()
+	running := s.discState.running
+	var lastRun *DiscoveryRunSummary
+	if s.discState.lastRun != nil {
+		cp := *s.discState.lastRun
+		lastRun = &cp
+	}
+	lastActive := ""
+	if !s.discState.lastActiveQueryAt.IsZero() {
+		lastActive = s.discState.lastActiveQueryAt.UTC().Format(time.RFC3339)
+	}
+	totalRejected := s.discState.totalRejectedSSDP
+	totalRuns := s.discState.totalRuns
+	totalActive := s.discState.totalActiveRounds
+	s.discState.mu.Unlock()
+
+	ifaces := []string{}
+	defaultIface := ""
+	if s.netMgr != nil {
+		if links, err := netx.ListPhysicalLinks(s.netMgr.Sys()); err == nil {
+			for _, lk := range links {
+				ifaces = append(ifaces, lk.Name)
+			}
+		}
+		if eg, err := s.netMgr.PhysicalEgress(); err == nil && eg != nil {
+			defaultIface = eg.Interface
+		}
+	}
+
+	return DiscoveryStatusDTO{
+		Settings:               st,
+		Running:                running,
+		LastRun:                lastRun,
+		LastActiveQueryAt:      lastActive,
+		TotalRejectedSSDP:      totalRejected,
+		TotalRuns:              totalRuns,
+		TotalActiveRounds:      totalActive,
+		AvailableInterfaces:    ifaces,
+		DefaultEgressInterface: defaultIface,
+	}
+}

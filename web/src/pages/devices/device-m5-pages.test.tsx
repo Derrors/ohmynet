@@ -1,0 +1,418 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
+import i18n from "@/i18n";
+import * as authModule from "@/lib/auth";
+import { trafficApi } from "@/lib/traffic-api";
+import * as proxyApi from "@/lib/proxy-api";
+import { deviceApi } from "@/lib/device-api";
+import type { DeviceDTO } from "@/lib/traffic-types";
+import { DevicesPage } from "./devices-page";
+import { DeviceDetailDialog } from "./device-detail-dialog";
+import { DeviceTopologyPage } from "./device-topology-page";
+import { DiscoverySettingsPage } from "../settings/discovery-settings-page";
+
+function renderWithProviders(ui: React.ReactElement) {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>{ui}</MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage("zh");
+    vi.spyOn(authModule, "useAuth").mockReturnValue({
+      initialized: true,
+      user: {
+        id: "u-admin",
+        email: "admin@example.com",
+        name: "Admin",
+        role: "admin",
+      },
+      loading: false,
+      login: vi.fn(),
+      setup: vi.fn(),
+      logout: vi.fn(),
+      refresh: vi.fn(),
+    });
+    vi.spyOn(proxyApi, "listDeviceLinkedSubscriptions").mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("renders confirmed, pending, and ignored MAC tabs with confirm/merge/ignore workflows", async () => {
+    const confirmedDev: DeviceDTO = {
+      id: "dev-nas",
+      name: "Home NAS",
+      kind: "host",
+      mac: "00:00:5e:00:53:01",
+      alias_macs: [],
+      ips: ["192.168.1.10"],
+      discovered_ips: [],
+      source: "manual",
+      confirmed: true,
+      notes: "",
+      created: "2026-12-12T01:00:00Z",
+      updated: "2026-12-12T01:00:00Z",
+    };
+    const pendingDev: DeviceDTO = {
+      id: "dev-pend-1",
+      name: "LivingTV",
+      kind: "client",
+      mac: "02:00:00:00:00:11",
+      alias_macs: [],
+      ips: [],
+      discovered_ips: [
+        {
+          ip: "192.168.1.55",
+          family: 4,
+          last_seen: "2026-12-12T02:00:00Z",
+          sources: ["neighbor", "mdns"],
+        },
+      ],
+      source: "discovered",
+      confirmed: false,
+      hostname: "LivingTV",
+      mac_randomized: true,
+      notes: "",
+      created: "2026-12-12T02:00:00Z",
+      updated: "2026-12-12T02:00:00Z",
+    };
+
+    vi.spyOn(trafficApi, "listManagedDevices").mockResolvedValue({
+      items: [confirmedDev, pendingDev],
+      allowed_kinds: ["ont", "router", "switch", "host", "client"],
+      unmatched_traffic_ips: ["192.168.1.222"],
+    });
+    vi.spyOn(deviceApi, "listIgnoredMACs").mockResolvedValue({
+      items: [
+        {
+          id: "ign-1",
+          mac: "02:00:00:00:00:99",
+          note: "guest phone",
+          created: "2026-12-12T02:00:00Z",
+        },
+      ],
+    });
+    const confirmSpy = vi
+      .spyOn(deviceApi, "confirmDevice")
+      .mockResolvedValue({ ...pendingDev, confirmed: true });
+    const unignoreSpy = vi
+      .spyOn(deviceApi, "removeIgnoredMAC")
+      .mockResolvedValue(undefined);
+
+    renderWithProviders(<DevicesPage />);
+
+    // 确认页显示已确认设备与未匹配流量 IP 提示
+    expect(await screen.findByText("Home NAS")).toBeTruthy();
+    expect(screen.getByText(/192\.168\.1\.222/)).toBeTruthy();
+
+    // 切换到「待确认」标签，确认待确认设备
+    fireEvent.click(screen.getByRole("button", { name: /待确认/ }));
+    expect((await screen.findAllByText("LivingTV")).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: "确认" }));
+    await waitFor(() => {
+      expect(confirmSpy).toHaveBeenCalledWith("dev-pend-1");
+    });
+
+    // 切换到「已忽略 MAC」标签并取消忽略
+    fireEvent.click(screen.getByRole("button", { name: /已忽略 MAC/ }));
+    expect(await screen.findByText("02:00:00:00:00:99")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "取消忽略" }));
+    await waitFor(() => {
+      expect(unignoreSpy).toHaveBeenCalledWith("ign-1");
+    });
+  });
+
+  it("renders DeviceDetailDialog with alias MAC removal (B2), restore auto OUI (M12), and ONT card/config", async () => {
+    const ontDevice: DeviceDTO = {
+      id: "dev-ont-1",
+      name: "ZTE ONT",
+      kind: "ont",
+      mac: "00:00:5e:00:53:02",
+      alias_macs: ["02:00:00:00:00:aa", "02:00:00:00:00:bb"],
+      ips: ["192.168.1.1"],
+      discovered_ips: [
+        {
+          ip: "2001:db8::1",
+          family: 6,
+          last_seen: "2026-12-12T03:00:00Z",
+          sources: ["neighbor"],
+        },
+      ],
+      hostname: "zte-ont",
+      vendor: "",
+      vendor_source: "manual",
+      adapter: "zte-ont-web",
+      adapter_config: {
+        adapter: "zte-ont-web",
+        address: "http://192.168.1.1",
+        username: "admin",
+        password_set: true,
+        poll_interval_sec: 300,
+        low_rx_power_threshold_dbm: -27,
+        enabled: true,
+      },
+      adapter_status: {
+        state: "auth_failed",
+        auto_poll_paused: true,
+        error_category: "auth_failed",
+        pon_status: "O5",
+        pon_registered: true,
+        rx_power_dbm: -28.5,
+        tx_power_dbm: 2.1,
+        wan_ipv4: "198.51.100.42",
+        wan_ipv6: "2001:db8::42",
+        uptime_seconds: 90061,
+      },
+      notes: "",
+      created: "2026-12-12T01:00:00Z",
+      updated: "2026-12-12T03:00:00Z",
+    };
+
+    vi.spyOn(deviceApi, "listObservations").mockResolvedValue({
+      items: [
+        {
+          id: "obs-1",
+          mac: "00:00:5e:00:53:02",
+          ip: "192.168.1.1",
+          source: "neighbor",
+          last_seen: "2026-12-12T03:00:00Z",
+        },
+      ],
+    });
+    vi.spyOn(proxyApi, "listDeviceLinkedSubscriptions").mockResolvedValue([
+      {
+        id: "sub-ont-1",
+        name: "Home Proxy Sub",
+        instance: "inst-1",
+        instance_name: "Home Mihomo",
+        token_prefix: "ohm_1234",
+        format: "mihomo_profile",
+        enabled: true,
+        fetch_count: 5,
+      },
+    ]);
+    const updateSpy = vi
+      .spyOn(trafficApi, "updateManagedDevice")
+      .mockResolvedValue(ontDevice);
+    const refreshSpy = vi
+      .spyOn(deviceApi, "refreshONTAdapter")
+      .mockResolvedValue({ status: ontDevice.adapter_status!, cached: false });
+    const configSpy = vi
+      .spyOn(deviceApi, "configureONTAdapter")
+      .mockResolvedValue(ontDevice);
+
+    renderWithProviders(
+      <DeviceDetailDialog
+        device={ontDevice}
+        open={true}
+        onOpenChange={vi.fn()}
+        isAdmin={true}
+      />,
+    );
+
+    // 验证 B2 附属 MAC 显示与移除调用
+    expect(screen.getByText("02:00:00:00:00:aa")).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: /移除附属 MAC 02:00:00:00:00:aa/ }),
+    );
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith("dev-ont-1", {
+        alias_macs: ["02:00:00:00:00:bb"],
+      });
+    });
+
+    // 验证 M12「恢复自动识别」调用 reset_vendor_auto: true
+    fireEvent.click(screen.getByRole("button", { name: /恢复自动识别/ }));
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith("dev-ont-1", {
+        reset_vendor_auto: true,
+      });
+    });
+
+    // 验证关联订阅展示（M5 §6 / M4b §5）
+    await waitFor(() => {
+      expect(screen.getByText("Home Proxy Sub")).toBeTruthy();
+    });
+    expect(screen.getByText(/ohm_1234/)).toBeTruthy();
+
+    // 验证光猫状态卡片（auth_failed 暂停提示、低光功率数值、WAN IPv4、立即刷新按钮）
+    expect(screen.getByText(/已自动暂停轮询/)).toBeTruthy();
+    expect(screen.getByText(/-28\.5/)).toBeTruthy();
+    expect(screen.getByText("198.51.100.42")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /立即刷新/ }));
+    await waitFor(() => {
+      expect(refreshSpy).toHaveBeenCalledWith("dev-ont-1");
+    });
+
+    // 验证密码输入框永不预填密码，且账号角色默认 user 并支持切换提交（review-ont-1 #4）
+    const pwdInput = screen.getByLabelText(/密码/) as HTMLInputElement;
+    expect(pwdInput.value).toBe("");
+    const roleSelect = screen.getByLabelText(/账号角色/) as HTMLSelectElement;
+    expect(roleSelect.value).toBe("user");
+    fireEvent.change(roleSelect, { target: { value: "admin" } });
+    fireEvent.click(screen.getByRole("button", { name: /保存配置/ }));
+    await waitFor(() => {
+      expect(configSpy).toHaveBeenCalledWith(
+        "dev-ont-1",
+        expect.objectContaining({ account_type: "admin" }),
+      );
+    });
+  });
+
+  it("renders DeviceTopologyPage SVG graph, double NAT warning, and node detail drawer", async () => {
+    vi.spyOn(deviceApi, "getTopology").mockResolvedValue({
+      generated_at: "2026-12-12T03:00:00Z",
+      nat_type: "double_nat",
+      subnets: [
+        {
+          cidr: "192.168.1.0/24",
+          label: "192.168.1.0/24",
+          device_count: 2,
+          online_count: 2,
+          pending_count: 1,
+        },
+      ],
+      summary: {
+        total_devices: 3,
+        confirmed_devices: 2,
+        pending_devices: 1,
+        online_devices: 3,
+        offline_devices: 0,
+        has_ont: true,
+        has_router: true,
+        nat_type: "double_nat",
+      },
+      nodes: [
+        {
+          id: "ont-1",
+          role: "ont",
+          label: "ZTE ONT",
+          subtitle: "O5 · -19.5 dBm",
+          status: "ok",
+          confirmed: true,
+          online: true,
+          device_id: "dev-ont-1",
+          ips: ["192.168.1.254"],
+          meta: { rx_power_dbm: -19.5 },
+        },
+        {
+          id: "router",
+          role: "router",
+          label: "Home Router",
+          subtitle: "192.168.1.1",
+          status: "ok",
+          confirmed: true,
+          online: true,
+          ips: ["192.168.1.1"],
+        },
+        {
+          id: "subnet",
+          role: "subnet",
+          label: "192.168.1.0/24",
+          status: "ok",
+          confirmed: true,
+          online: true,
+        },
+        {
+          id: "nas",
+          role: "nas",
+          label: "ohmynet NAS",
+          subtitle: "192.168.1.2",
+          status: "ok",
+          confirmed: true,
+          online: true,
+          ips: ["192.168.1.2"],
+        },
+        {
+          id: "dev-pend",
+          role: "device",
+          label: "NewPhone",
+          subtitle: "192.168.1.66",
+          status: "warn",
+          confirmed: false,
+          online: true,
+          device_id: "dev-pend-1",
+          ips: ["192.168.1.66"],
+        },
+      ],
+      edges: [
+        { id: "e1", source: "ont-1", target: "router", label: "WAN" },
+        { id: "e2", source: "router", target: "subnet", label: "LAN" },
+        { id: "e3", source: "subnet", target: "nas" },
+        { id: "e4", source: "subnet", target: "dev-pend", dashed: true },
+      ],
+    });
+
+    renderWithProviders(<DeviceTopologyPage />);
+
+    expect(await screen.findByText(/双重 NAT/)).toBeTruthy();
+    expect(screen.getByText("ZTE ONT")).toBeTruthy();
+    expect(screen.getByText("NewPhone")).toBeTruthy();
+
+    // 点击节点查看右侧详情面板
+    fireEvent.click(screen.getByText("NewPhone"));
+    expect((await screen.findAllByText("192.168.1.66")).length).toBeGreaterThan(0);
+  });
+
+  it("renders DiscoverySettingsPage with default-off switch, save settings, and run now", async () => {
+    vi.spyOn(deviceApi, "getDiscoveryStatus").mockResolvedValue({
+      settings: {
+        enabled: false,
+        neighbor_enabled: true,
+        mdns_enabled: true,
+        ssdp_enabled: true,
+        traffic_enabled: true,
+        neighbor_interval_sec: 60,
+        active_interval_sec: 300,
+        ipv4_ttl_hours: 24,
+        ipv6_ttl_hours: 2,
+        interface: "",
+      },
+      running: false,
+      total_rejected_ssdp_locations: 3,
+      total_runs: 10,
+      total_active_rounds: 2,
+      available_interfaces: ["eth0"],
+      default_egress_interface: "eth0",
+    });
+    const saveSpy = vi
+      .spyOn(deviceApi, "updateDiscoverySettings")
+      .mockResolvedValue({
+        enabled: true,
+        neighbor_enabled: true,
+        mdns_enabled: true,
+        ssdp_enabled: true,
+        traffic_enabled: true,
+        neighbor_interval_sec: 60,
+        active_interval_sec: 300,
+        ipv4_ttl_hours: 24,
+        ipv6_ttl_hours: 2,
+        interface: "",
+      });
+
+    renderWithProviders(<DiscoverySettingsPage />);
+
+    expect(await screen.findByText("设备发现设置")).toBeTruthy();
+    expect(await screen.findByText(/总开关默认关闭/)).toBeTruthy();
+
+    // 开启总开关并保存
+    fireEvent.click(screen.getByRole("switch", { name: /启用设备发现/ }));
+    fireEvent.click(screen.getByRole("button", { name: /保存/ }));
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ enabled: true }),
+      );
+    });
+  });
+});

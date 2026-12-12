@@ -538,9 +538,25 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 	return nil, errors.New("no reachable address after custom DNS resolution")
 }
 
+// PhysicalEgressFor 返回指定物理网卡（为空时为默认物理出口）的源地址与网关信息。
+// S6：仅当 ifaceName 为空（走默认出口）时才应用配置覆盖地址，显式指定网卡时始终使用该网卡真实地址。
+func (m *Manager) PhysicalEgressFor(ifaceName string) (*EgressInfo, error) {
+	ifaceName = strings.TrimSpace(ifaceName)
+	if ifaceName == "" {
+		return m.PhysicalEgress()
+	}
+	return SelectPhysicalEgressForInterface(m.sys, ifaceName)
+}
+
 // ListenMulticastUDP4 创建绑定物理 IPv4 源地址并设置 IP_MULTICAST_IF 的 UDP4 socket（供 SSDP 发现使用）。
-// 绝不使用 SO_BINDTODEVICE。
+// 绝不使用 SO_BINDTODEVICE，且仅绑定临时端口（:0）。
 func (m *Manager) ListenMulticastUDP4(srcIP netip.Addr) (*net.UDPConn, error) {
+	return m.ListenMulticastUDP4WithTTL(srcIP, 2)
+}
+
+// ListenMulticastUDP4WithTTL 创建绑定物理 IPv4 源地址并设置 IP_MULTICAST_IF 与指定 TTL 的临时端口 UDP4 socket（供 SSDP/mDNS 使用）。
+// 绝不使用 SO_BINDTODEVICE，且严格使用临时端口（:0，绝不占用 5353）。
+func (m *Manager) ListenMulticastUDP4WithTTL(srcIP netip.Addr, ttl int) (*net.UDPConn, error) {
 	if !srcIP.IsValid() {
 		v4, _ := m.currentSourceIPs()
 		srcIP = v4
@@ -548,6 +564,9 @@ func (m *Manager) ListenMulticastUDP4(srcIP netip.Addr) (*net.UDPConn, error) {
 	srcIP = srcIP.Unmap()
 	if !srcIP.IsValid() || !srcIP.Is4() {
 		return nil, errors.New("valid physical IPv4 source address is required for multicast UDP")
+	}
+	if ttl <= 0 || ttl > 255 {
+		ttl = 2
 	}
 
 	lc := net.ListenConfig{
@@ -560,7 +579,7 @@ func (m *Manager) ListenMulticastUDP4(srcIP netip.Addr) (*net.UDPConn, error) {
 					sockErr = fmt.Errorf("setsockopt IP_MULTICAST_IF: %w", err)
 					return
 				}
-				if err := syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_TTL, 2); err != nil {
+				if err := syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_TTL, ttl); err != nil {
 					sockErr = fmt.Errorf("setsockopt IP_MULTICAST_TTL: %w", err)
 					return
 				}
@@ -583,14 +602,71 @@ func (m *Manager) ListenMulticastUDP4(srcIP netip.Addr) (*net.UDPConn, error) {
 	return udpConn, nil
 }
 
-// TraceUDP 记录一次 UDP/SSDP 发包的内核实际本地地址与目标地址。
+// ListenMulticastUDP6 创建绑定物理 IPv6 源地址并设置 IPV6_MULTICAST_IF 的临时端口 UDP6 socket（供 IPv6 mDNS 一次性查询使用）。
+// 绝不使用 SO_BINDTODEVICE，且严格使用临时端口（:0，绝不占用 5353）。
+func (m *Manager) ListenMulticastUDP6(srcIP netip.Addr, ifaceName string, linkIndex int, hops int) (*net.UDPConn, error) {
+	srcIP = srcIP.Unmap()
+	if !srcIP.IsValid() || !srcIP.Is6() {
+		return nil, errors.New("valid physical IPv6 source address is required for multicast UDP6")
+	}
+	if linkIndex <= 0 && strings.TrimSpace(ifaceName) != "" {
+		if iface, err := net.InterfaceByName(strings.TrimSpace(ifaceName)); err == nil {
+			linkIndex = iface.Index
+		}
+	}
+	if hops <= 0 || hops > 255 {
+		hops = 255
+	}
+
+	lc := net.ListenConfig{
+		Control: func(_, _ string, c syscall.RawConn) error {
+			var sockErr error
+			if err := c.Control(func(fd uintptr) {
+				if linkIndex > 0 {
+					if err := syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_IF, linkIndex); err != nil {
+						sockErr = fmt.Errorf("setsockopt IPV6_MULTICAST_IF: %w", err)
+						return
+					}
+				}
+				if err := syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_HOPS, hops); err != nil {
+					sockErr = fmt.Errorf("setsockopt IPV6_MULTICAST_HOPS: %w", err)
+					return
+				}
+			}); err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+
+	bindHost := srcIP.String()
+	if srcIP.IsLinkLocalUnicast() && strings.TrimSpace(ifaceName) != "" {
+		bindHost = srcIP.String() + "%" + strings.TrimSpace(ifaceName)
+	}
+	pc, err := lc.ListenPacket(context.Background(), "udp6", net.JoinHostPort(bindHost, "0"))
+	if err != nil {
+		return nil, fmt.Errorf("listen multicast udp6 on %s: %w", bindHost, err)
+	}
+	udpConn, ok := pc.(*net.UDPConn)
+	if !ok {
+		_ = pc.Close()
+		return nil, errors.New("unexpected packet conn type")
+	}
+	return udpConn, nil
+}
+
+// TraceUDP 记录一次 UDP/SSDP/mDNS 发包的内核实际本地地址与目标地址。
 func (m *Manager) TraceUDP(kind string, conn net.PacketConn, remote net.Addr) {
 	if m == nil || !m.tracer.Enabled() || conn == nil {
 		return
 	}
+	proto := "udp4"
+	if u, ok := remote.(*net.UDPAddr); ok && u != nil && u.IP != nil && u.IP.To4() == nil {
+		proto = "udp6"
+	}
 	m.tracer.Log(TraceEvent{
 		Kind:       kind,
-		Proto:      "udp4",
+		Proto:      proto,
 		LocalAddr:  addrString(conn.LocalAddr()),
 		RemoteAddr: addrString(remote),
 	})

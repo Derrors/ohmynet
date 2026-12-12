@@ -248,7 +248,7 @@ func TestReferenceEnvironmentDiagnosisAndPrefixChange(t *testing.T) {
 			IsDefaultGateway: true,
 			Manufacturer:     "ExampleNet",
 			ModelName:        "RouterX",
-			WANIPv4:          "192.168.100.2",
+			WANIPv4:          "192.168.1.2",
 			ConnectionStatus: "Connected",
 			ConnectionType:   "IP_Routed",
 		},
@@ -488,7 +488,7 @@ func TestReadOnlyUPnPWhitelistAndSOAPAudit(t *testing.T) {
 
 	t.Run("B1_rejects_out_of_subnet_sender", func(t *testing.T) {
 		before := serverHits.Load()
-		_, err := client.QueryDescriptionURL(context.Background(), "http://192.168.99.1:52869/desc.xml", netip.MustParseAddr("192.168.99.1"), egress, false)
+		_, err := client.QueryDescriptionURL(context.Background(), "http://10.0.0.1:52869/desc.xml", netip.MustParseAddr("10.0.0.1"), egress, false)
 		if !errors.Is(err, netdiag.ErrUntrustedSSDPOrigin) {
 			t.Fatalf("expected ErrUntrustedSSDPOrigin for out-of-subnet sender, got %v", err)
 		}

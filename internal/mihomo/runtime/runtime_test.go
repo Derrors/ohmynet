@@ -392,6 +392,11 @@ func TestLogHubSharedWSIdleDisconnectRingBufferAndURLRedaction(t *testing.T) {
 func TestRuntimeClientRejectsControllerURLQueryAndFragment(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			t.Logf("ignoring external probe without test secret: %s %s", r.Method, r.URL.RequestURI())
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		hits.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))

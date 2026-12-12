@@ -1,0 +1,39 @@
+<html>
+<head><meta http-equiv="Content-Type" content="text/html; charset=utf-8" /></head>
+<body>
+<FORM NAME="fSubmit" ID="fSubmit" METHOD="POST" action="">
+<INPUT type="hidden" name="PonLoid" ID="PonLoid" value="">
+<script language="javascript">Transfer_meaning('PonLoid','SANDBOX_LOID_1234');</script>
+<INPUT type="hidden" name="LoidPasswd" ID="LoidPasswd" value="">
+<script language="javascript">Transfer_meaning('LoidPasswd','SANDBOX_LOID_PASS');</script>
+<INPUT type="hidden" name="LoidState" ID="LoidState" value="">
+<script language="javascript">Transfer_meaning('LoidState','2');</script>
+</FORM>
+<table class="infor" id="TABLE_DEV">
+<tr class="white_1"><td class="tdleft">EPON状态</td><td class="tdright"><font id="Fnt_LoidState"></font></td></tr>
+<tr class="white_1"><td class="tdleft">连接时长</td><td class="tdright"><font id="Fnt_PonUpTime"></font>秒</td></tr>
+</table>
+<table class="infor" id="TABLE_DEV_ADVANCE">
+<tr class="white_1"><td class="tdleft">光模块输入功率(dBm)</td><td id="Frm_RxPower"><font id="Fnt_RxPower"></font></td></tr>
+<tr class="blue_1"><td class="tdleft">光模块输出功率(dBm)</td><td id="Frm_TxPower"><font id="Fnt_TxPower"></font></td></tr>
+<tr class="white_1"><td class="tdleft">光模块供电电压(微伏)</td><td id="Frm_Volt">3304000</td></tr>
+<tr class="blue_1"><td class="tdleft">光发送机偏置电流(微安)</td><td id="Frm_Current">12262</td></tr>
+<tr class="white_1"><td class="tdleft">光模块工作温度(度)</td><td id="Frm_Temp">46</td></tr>
+</table>
+<SCRIPT>
+function doPONPonUpTimeShow(value) {
+switch (value) {
+case "2": { setFont("Fnt_PonUpTime", "86400"); break; }
+default: { setFont("Fnt_PonUpTime", "0"); break; }
+}
+}
+function doRxTxPowerShow() {
+var LosInfo = "0";
+var RxPower = "-215000";
+var TxPower = "32500";
+RxPower = parseFloat(RxPower/10000).toFixed(1);
+TxPower = parseFloat(TxPower/10000).toFixed(1);
+}
+</SCRIPT>
+</body>
+</html>

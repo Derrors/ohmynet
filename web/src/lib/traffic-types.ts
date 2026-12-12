@@ -442,20 +442,83 @@ export interface TrafficStatusResponse {
   ws_clients: number;
 }
 
-// ---------- Device inventory types (M2b §4) ----------
+// ---------- Device inventory types (M2b §4 / M5 §2) ----------
 
 export type DeviceKind = "ont" | "router" | "switch" | "host" | "client";
+
+export interface DiscoveredIPDTO {
+  ip: string;
+  family: number; // 4 | 6
+  last_seen: string;
+  sources: string[];
+}
+
+export interface DeviceIPConflictDTO {
+  ip: string;
+  manual_device_id: string;
+  manual_device_name: string;
+  discovered_device_id?: string;
+  discovered_mac?: string;
+}
+
+export type ONTAccountType = "user" | "admin";
+
+export interface DeviceAdapterConfigView {
+  adapter: string;
+  address: string;
+  username: string;
+  account_type?: ONTAccountType;
+  password_set: boolean;
+  poll_interval_sec: number;
+  low_rx_power_threshold_dbm: number;
+  enabled: boolean;
+}
+
+export interface DeviceAdapterStatusDTO {
+  state: string;
+  last_read_at?: string;
+  last_success_at?: string;
+  error_category?: string;
+  error_message?: string;
+  auto_poll_paused: boolean;
+  alert_active?: boolean;
+  alert_reason?: string;
+  pon_status?: string;
+  pon_registered?: boolean;
+  rx_power_dbm?: number;
+  tx_power_dbm?: number;
+  temperature_c?: number;
+  voltage_v?: number;
+  bias_current_ma?: number;
+  wan_ipv4?: string;
+  wan_ipv6?: string;
+  uptime_seconds?: number;
+  model?: string;
+  firmware_version?: string;
+  warnings?: string[];
+}
 
 export interface DeviceDTO {
   id: string;
   name: string;
   kind: DeviceKind;
   mac: string;
+  alias_macs?: string[];
   ips: string[];
+  discovered_ips?: DiscoveredIPDTO[];
+  source?: "manual" | "discovered";
+  confirmed?: boolean;
+  hostname?: string;
+  mac_randomized?: boolean;
   vendor?: string;
+  vendor_source?: string;
   adapter?: string;
+  adapter_config?: DeviceAdapterConfigView;
+  adapter_status?: DeviceAdapterStatusDTO;
   capabilities?: string[];
+  first_seen?: string;
   last_seen?: string;
+  ip_conflicts?: DeviceIPConflictDTO[];
   notes: string;
   site?: string;
   created: string;
@@ -467,6 +530,7 @@ export interface DeviceCreateInput {
   kind?: DeviceKind;
   mac?: string;
   ips?: string[];
+  vendor?: string;
   notes?: string;
   site?: string;
 }
@@ -475,7 +539,10 @@ export interface DeviceUpdateInput {
   name?: string;
   kind?: DeviceKind;
   mac?: string;
+  alias_macs?: string[];
   ips?: string[];
+  vendor?: string;
+  reset_vendor_auto?: boolean;
   notes?: string;
   site?: string;
 }
@@ -483,6 +550,7 @@ export interface DeviceUpdateInput {
 export interface DevicesListResponse {
   items: DeviceDTO[];
   allowed_kinds: DeviceKind[];
+  unmatched_traffic_ips?: string[];
 }
 
 export interface WSTicketResponse {

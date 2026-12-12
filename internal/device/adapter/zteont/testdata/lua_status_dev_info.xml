@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ajax_response_xml_root>
+  <ID_DEV_INFO>
+    <Instance>
+      <ParaName>ModelName</ParaName>
+      <ParaValue>ZXHN F7607P-EXAMPLE</ParaValue>
+      <ParaName>SoftwareVer</ParaName>
+      <ParaValue>V1.0.0P1N1</ParaValue>
+      <ParaName>SerialNumber</ParaName>
+      <ParaValue>ZTEGXXXXXXXX</ParaValue>
+      <ParaName>MACAddress</ParaName>
+      <ParaValue>02:00:00:00:01:01</ParaValue>
+      <ParaName>PowerOnTime</ParaName>
+      <ParaValue>345678</ParaValue>
+    </Instance>
+  </ID_DEV_INFO>
+</ajax_response_xml_root>

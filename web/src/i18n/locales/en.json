@@ -41,6 +41,10 @@
       "rules": "Rules",
       "console": "Console",
       "subscriptions": "Device Subscriptions"
+    },
+    "devicesSub": {
+      "list": "Devices",
+      "topology": "Topology"
     }
   },
   "theme": {
@@ -175,6 +179,7 @@
       "agents": "VPS Agents",
       "acme": "ACME Accounts",
       "traffic": "Traffic & GeoIP",
+      "discovery": "Device Discovery",
       "audit": "Audit Logs",
       "appearance": "Appearance",
       "users": "Users (WIP)",
@@ -458,7 +463,8 @@
         "agent": "VPS Agent Bearer Token",
         "acme_account": "ACME Account Key",
         "tls_key": "TLS Certificate Private Key",
-        "proxy": "Proxy subscription / rule-provider credential"
+        "proxy": "Proxy subscription / rule-provider credential",
+        "device": "Device adapter credential (device module only)"
       },
       "basicAuthUsername": "Username",
       "basicAuthUsernamePlaceholder": "e.g. alice",
@@ -1147,12 +1153,15 @@
   "devicesPage": {
     "title": "Devices",
     "description": "Manage LAN device names, types, MACs, and IP mappings. Traffic views automatically display device names for matching source IPs.",
-    "ipv6Note": "Note: IPv6 privacy addresses rotate periodically and require manual updates in M2b; M5 will auto-associate devices by MAC (ARP/NDP).",
+    "ipv6Note": "Note: IPv4 and rotating IPv6 privacy addresses are automatically grouped by MAC (ARP/NDP). User-maintained names, kinds, notes, and manual IPs are never overwritten by discovery.",
     "create": "Add Device",
+    "createTitle": "Add Device",
     "edit": "Edit Device",
+    "editTitle": "Edit Device",
+    "delete": "Delete Device",
     "empty": "No managed devices yet",
-    "emptyHint": "Add devices with their LAN IPs to display human-readable names across traffic pages.",
-    "searchPlaceholder": "Search by device name, IP, MAC, or notes...",
+    "emptyHint": "Add devices or enable device discovery to display readable device names across traffic views.",
+    "searchPlaceholder": "Search by name, hostname, vendor, IP, MAC, or notes...",
     "viewTraffic": "View Traffic",
     "name": "Device Name",
     "namePlaceholder": "e.g. Living Room Apple TV",
@@ -1166,6 +1175,8 @@
     },
     "mac": "MAC Address (Optional)",
     "macPlaceholder": "aa:bb:cc:dd:ee:ff",
+    "vendor": "Vendor (Optional)",
+    "vendorPlaceholder": "Manually set vendor will not be overwritten by OUI",
     "ips": "Assigned IPs (IPv4 / IPv6)",
     "ipsPlaceholder": "Type an IP and press Enter, e.g. 192.168.1.50",
     "addIp": "Add IP",
@@ -1186,7 +1197,183 @@
     "requiredName": "Device name is required",
     "readOnlyHint": "Read-only viewer mode. Only administrators can add, edit, or delete devices.",
     "linkedSubscriptions": "Subscriptions",
-    "linkedSubsTooltip": "Instance: {{instance}} · {{count}} fetches"
+    "linkedSubsTooltip": "Instance: {{instance}} · {{count}} fetches",
+    "pendingBadge": "Pending",
+    "randomizedBadge": "Random MAC",
+    "unmatchedTrafficHint": "{{count}} source IP(s) seen in recent traffic are missing from the neighbor table (not auto-created):",
+    "tabs": {
+      "confirmed": "Confirmed",
+      "pending": "Pending",
+      "ignored": "Ignored MACs"
+    },
+    "pending": {
+      "description": "Newly discovered MAC addresses appear here first. Confirm, merge into an existing device, or ignore them.",
+      "empty": "No pending devices",
+      "confirm": "Confirm",
+      "merge": "Merge",
+      "ignore": "Ignore",
+      "confirmedToast": "Device confirmed",
+      "mergedToast": "Device merged",
+      "ignoredToast": "MAC added to ignore list",
+      "mergeTitle": "Merge Into Existing Device",
+      "mergeDesc": "Merge MAC and discovered IPs from \"{{name}}\" into the target device without overwriting its name, notes, or manual IPs.",
+      "mergeTarget": "Target Device",
+      "mergeTargetPlaceholder": "Select an existing confirmed device",
+      "mergeConfirm": "Merge",
+      "ignoreTitle": "Ignore MAC Address",
+      "ignoreDesc": "Add MAC \"{{mac}}\" to the ignore list and remove this pending entry so future discovery skips it.",
+      "ignoreNotePlaceholder": "e.g. Guest phone (optional)",
+      "ignoreConfirm": "Ignore"
+    },
+    "ignored": {
+      "title": "Ignored MAC Addresses",
+      "description": "MAC addresses listed here will not auto-create pending devices during discovery.",
+      "empty": "No ignored MAC addresses",
+      "remove": "Unignore",
+      "removedToast": "Removed from ignore list"
+    },
+    "detail": {
+      "open": "Details",
+      "noMac": "No MAC assigned",
+      "aliasMacs": "Alias MACs (Merged)",
+      "removeAliasMac": "Remove alias MAC {{mac}}",
+      "aliasMacRemovedToast": "Alias MAC removed",
+      "vendorManualBadge": "Manual vendor",
+      "restoreVendorAuto": "Restore auto OUI",
+      "vendorAutoRestoredToast": "Restored automatic OUI vendor lookup",
+      "randomizedMacHint": "Locally administered randomized MAC detected: phones use different MACs across Wi-Fi networks; OUI lookup skipped.",
+      "hostnameSuggestion": "Discovered hostname suggestion",
+      "adoptHostname": "Use as name",
+      "hostnameAdoptedToast": "Device name updated to discovered hostname",
+      "manualIps": "Manual IPs (never expire)",
+      "discoveredIps": "Discovered IPs (TTL-managed)",
+      "ipConflictTitle": "Manual IP Conflict (manual takes precedence)",
+      "ipConflictRow": "IP {{ip}} is manually assigned to \"{{device}}\"; discovery did not overwrite it.",
+      "observations": "Recent Observations",
+      "noObservations": "No observations recorded yet",
+      "noLinkedSubscriptions": "No linked subscriptions"
+    },
+    "ont": {
+      "cardTitle": "ONT Read-Only Status",
+      "refreshNow": "Refresh Now",
+      "authFailedPaused": "ONT login failed; automatic polling is paused to prevent lockout. Verify and re-save credentials to resume.",
+      "unsupportedFirmwarePaused": "ONT login endpoint or firmware protocol is unsupported; automatic polling is paused. Check address, account role, or firmware and re-save to resume.",
+      "ponStatus": "PON Status",
+      "rxPower": "Rx Optical Power",
+      "txPower": "Tx Optical Power",
+      "wanIpv4": "WAN IPv4",
+      "wanIpv6": "WAN IPv6",
+      "uptime": "PON Link Uptime",
+      "state": "State",
+      "lastRead": "Last Read",
+      "configTitle": "ONT Read-Only Adapter Configuration",
+      "address": "Management Address (Private IP only)",
+      "username": "Username",
+      "accountType": "Account Role",
+      "accountTypeUser": "Regular User (user)",
+      "accountTypeAdmin": "Administrator (admin)",
+      "password": "Password",
+      "passwordSet": "Set",
+      "passwordPlaceholder": "Enter ONT web password (stored in vault)",
+      "passwordKeepPlaceholder": "Leave blank to keep existing password",
+      "pollInterval": "Poll Interval (sec, >=300)",
+      "rxThreshold": "Low Rx Alert Threshold (dBm)",
+      "enableAutoPoll": "Enable scheduled read-only polling",
+      "detach": "Detach",
+      "saveConfig": "Save Config",
+      "requiredFields": "Private management address and username are required",
+      "minIntervalError": "Poll interval must be at least 300 seconds (5 minutes)",
+      "passwordRequired": "Password is required for initial ONT adapter setup",
+      "savedToast": "ONT adapter configuration saved",
+      "detachedToast": "ONT adapter detached",
+      "refreshedToast": "ONT status refreshed",
+      "cachedToast": "Last read was under 5 minutes ago; returned cached status",
+      "failedToast": "ONT read failed: {{category}}"
+    }
+  },
+  "topologyPage": {
+    "title": "Logical Network Topology",
+    "description": "Inferred logical topology (ONT -> Router -> LAN -> Devices) from ONT status, netdiag profile, and device inventory.",
+    "backToDevices": "Back to Devices",
+    "graphTitle": "Logical Topology View",
+    "graphHint": "Click any node to inspect details. Dashed lines indicate pending devices or inferred upstream; gray indicates offline past TTL.",
+    "pendingBadge": "Pending",
+    "offlineBadge": "Offline",
+    "summary": {
+      "natType": "NAT Type",
+      "onlineOffline": "Online / Offline",
+      "confirmedPending": "Confirmed / Pending",
+      "subnets": "Subnets"
+    },
+    "nat": {
+      "double_nat": "Double NAT",
+      "cgnat": "Carrier CGNAT",
+      "public": "Public IPv4",
+      "unknown": "Unknown"
+    },
+    "role": {
+      "unknown_upstream": "Unknown Upstream",
+      "ont": "ONT / Modem",
+      "router": "Router",
+      "subnet": "LAN Subnet",
+      "nas": "NAS Control Plane",
+      "device": "LAN Device"
+    },
+    "legend": {
+      "online": "Online",
+      "offline": "Offline",
+      "pending": "Pending / Dashed"
+    }
+  },
+  "discoverySettings": {
+    "title": "Device Discovery Settings",
+    "description": "Configure passive neighbor table reads, low-frequency one-shot mDNS/SSDP queries, and IP TTLs. Disabled by default; bound to physical NIC.",
+    "adminOnly": "Only administrators can view or change device discovery settings.",
+    "runNow": "Run Discovery Now",
+    "passiveSafetyNote": "Safety: Discovery only reads kernel neighbor tables and sends low-frequency one-shot mDNS (ephemeral port, never 5353) and SSDP (private same-origin description XML only). No active ARP/ping/port scanning; combined active queries are capped at 1 per minute.",
+    "switchesCardTitle": "Master Switch & Sources",
+    "switchesCardDesc": "Master switch defaults to off; scheduled queries run only when enabled.",
+    "masterSwitch": "Enable Device Discovery",
+    "masterSwitchDesc": "When off, no scheduled polling or active multicast queries are sent.",
+    "sources": {
+      "neighbor": {
+        "label": "ARP / NDP Neighbor Table",
+        "desc": "Passively read physical NIC neighbor entries and group IPv4/IPv6 privacy addresses by MAC"
+      },
+      "mdns": {
+        "label": "One-Shot mDNS Query",
+        "desc": "Query 224.0.0.251 and ff02::fb from ephemeral ports without binding 5353"
+      },
+      "ssdp": {
+        "label": "SSDP Discovery",
+        "desc": "Send ssdp:all and fetch XML only from private same-origin responder IPs"
+      },
+      "traffic": {
+        "label": "mihomo Traffic Source IPs",
+        "desc": "Refresh last_seen for known IPs and highlight unmatched source IPs without auto-creating devices"
+      }
+    },
+    "paramsCardTitle": "Intervals, TTL & Physical Interface",
+    "neighborInterval": "Neighbor Read Interval (sec, >=15)",
+    "activeInterval": "Active Query Interval (sec, >=60)",
+    "activeIntervalHint": "Combined mDNS + SSDP rate limit floor is 60 seconds (default 300s).",
+    "ipv4Ttl": "Discovered IPv4 TTL (hours)",
+    "ipv6Ttl": "Discovered IPv6 TTL (hours)",
+    "interface": "Physical Interface",
+    "interfaceAuto": "Auto default physical egress (current: {{iface}})",
+    "activeIntervalMinError": "Active query interval must be at least 60 seconds (max 1/min)",
+    "neighborIntervalMinError": "Neighbor interval must be at least 15 seconds",
+    "savedToast": "Device discovery settings saved",
+    "runDoneToast": "Discovery complete: {{created}} pending created, {{updated}} updated",
+    "runRateLimitedToast": "Passive discovery complete; active mDNS/SSDP skipped due to 1/min rate limit",
+    "lastRunTitle": "Latest Discovery Summary (Sanitized)",
+    "stats": {
+      "runs": "Total runs: {{count}}",
+      "neighbor": "Neighbor hits: {{count}}",
+      "mdns": "mDNS hits: {{count}}",
+      "ssdp": "SSDP hits: {{count}}",
+      "rejectedSsdp": "Rejected SSDP LOCATIONs: {{count}}"
+    }
   },
   "certificates": {
     "title": "TLS Certificates",

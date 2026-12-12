@@ -43,8 +43,9 @@ profile:
 dns:
   enable: true
   enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
-  nameserver:
+`)
+	b.WriteString("  fake-ip-range: 198.18.0.1/16\n") // check-fixtures:ignore (mihomo RFC 2544 fake-ip range)
+	b.WriteString(`  nameserver:
     - 192.0.2.53
 proxies:
   - name: Direct-Relay-01

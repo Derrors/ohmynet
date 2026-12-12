@@ -138,7 +138,7 @@ func TestInterfaceIPv6SuffixSplicePrefixChangeAndNon64Bits(t *testing.T) {
 	got64, err := ipsource.SpliceIPv6PrefixSuffix(
 		netip.MustParseAddr("2001:db8:abcd:1234::99"),
 		64,
-		netip.MustParseAddr("::1234:5678:9abc:def0"),
+		netip.MustParseAddr("::1234:5678:9abc:def0"), // check-fixtures:ignore (IPv6 interface suffix)
 	)
 	if err != nil || got64 != netip.MustParseAddr("2001:db8:abcd:1234:1234:5678:9abc:def0") {
 		t.Fatalf("/64 splice = %s, err=%v", got64, err)
@@ -148,7 +148,7 @@ func TestInterfaceIPv6SuffixSplicePrefixChangeAndNon64Bits(t *testing.T) {
 	got56, err := ipsource.SpliceIPv6PrefixSuffix(
 		netip.MustParseAddr("2001:db8:1234:5678::1"),
 		56,
-		netip.MustParseAddr("::ab:0:0:0:cd"),
+		netip.MustParseAddr("::ab:0:0:0:cd"), // check-fixtures:ignore (IPv6 interface suffix)
 	)
 	if err != nil || got56 != netip.MustParseAddr("2001:db8:1234:56ab::cd") {
 		t.Fatalf("/56 splice = %s, err=%v", got56, err)
@@ -158,7 +158,7 @@ func TestInterfaceIPv6SuffixSplicePrefixChangeAndNon64Bits(t *testing.T) {
 	got60, err := ipsource.SpliceIPv6PrefixSuffix(
 		netip.MustParseAddr("2001:db8:1234:567f::1"),
 		60,
-		netip.MustParseAddr("::5:1111:2222:3333:4444"),
+		netip.MustParseAddr("::5:1111:2222:3333:4444"), // check-fixtures:ignore (IPv6 interface suffix)
 	)
 	if err != nil || got60 != netip.MustParseAddr("2001:db8:1234:5675:1111:2222:3333:4444") {
 		t.Fatalf("/60 splice = %s, err=%v", got60, err)
@@ -168,7 +168,7 @@ func TestInterfaceIPv6SuffixSplicePrefixChangeAndNon64Bits(t *testing.T) {
 	got48, err := ipsource.SpliceIPv6PrefixSuffix(
 		netip.MustParseAddr("2001:db8:9999:ffff::1"),
 		48,
-		netip.MustParseAddr("::12:0:0:0:34"),
+		netip.MustParseAddr("::12:0:0:0:34"), // check-fixtures:ignore (IPv6 interface suffix)
 	)
 	if err != nil || got48 != netip.MustParseAddr("2001:db8:9999:12::34") {
 		t.Fatalf("/48 splice = %s, err=%v", got48, err)
@@ -198,7 +198,7 @@ func TestInterfaceIPv6SuffixSplicePrefixChangeAndNon64Bits(t *testing.T) {
 	srcCfg := ipsource.Config{
 		Kind:   ipsource.KindInterface,
 		Family: netx.FamilyV6,
-		Params: json.RawMessage(`{"ipv6_suffix":"::cafe:1","prefix_len":64}`),
+		Params: json.RawMessage(`{"ipv6_suffix":"::cafe:1","prefix_len":64}`), // check-fixtures:ignore (IPv6 suffix, not an IP address)
 	}
 	ip1, err := res.Resolve(context.Background(), srcCfg)
 	if err != nil || ip1 != netip.MustParseAddr("2001:db8:100::cafe:1") {
@@ -226,7 +226,7 @@ func TestNeighborUPnPEchoAndStaticSources(t *testing.T) {
 	}
 	res := ipsource.NewResolver(
 		netx.NewManager(netx.Config{Sys: sys}),
-		stubUPnP{ip: netip.MustParseAddr("192.168.100.2")}, // 私网 WAN 应在校验阶段被拒
+		stubUPnP{ip: netip.MustParseAddr("192.168.1.2")}, // 私网 WAN 应在校验阶段被拒
 		stubEcho{v4: netip.MustParseAddr("203.0.113.8"), v6: netip.MustParseAddr("2001:db8:5::1")},
 	)
 

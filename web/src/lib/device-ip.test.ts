@@ -122,4 +122,38 @@ describe("device-ip normalization and frontend merging (M2b §4)", () => {
     expect(warnSpy).toHaveBeenCalledTimes(2);
     warnSpy.mockRestore();
   });
+
+  it("includes discovered_ips in IP-to-device lookup while keeping manual ips authoritative (M5 §2)", () => {
+    const map = buildDeviceIPMap([
+      ...SAMPLE_DEVICES,
+      {
+        id: "dev-phone",
+        name: "Phone",
+        kind: "client",
+        mac: "02:00:00:00:00:09",
+        ips: [],
+        discovered_ips: [
+          {
+            ip: "2001:db8::99",
+            family: 6,
+            last_seen: "2026-12-12T10:00:00Z",
+            sources: ["neighbor"],
+          },
+          // Conflicts with Home NAS manual IP 192.0.2.20 -> manual must win
+          {
+            ip: "192.0.2.20",
+            family: 4,
+            last_seen: "2026-12-12T10:00:00Z",
+            sources: ["neighbor"],
+          },
+        ],
+        notes: "",
+        created: "2026-12-12T00:00:00Z",
+        updated: "2026-12-12T00:00:00Z",
+      },
+    ]);
+
+    expect(resolveDeviceByIP("2001:0db8::0099", map)?.id).toBe("dev-phone");
+    expect(resolveDeviceByIP("192.0.2.20", map)?.id).toBe("dev-nas");
+  });
 });
