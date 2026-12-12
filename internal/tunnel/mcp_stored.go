@@ -24,6 +24,8 @@ type TunnelServerStatusStored struct {
 	Enabled           bool   `json:"enabled"`
 	State             string `json:"state"`
 	BoundLocalIP      string `json:"bound_local_ip,omitempty"`
+	ProxyCount        int    `json:"proxy_count"`
+	OnlineProxyCount  int    `json:"online_proxy_count"`
 	LastError         string `json:"last_error,omitempty"`
 	LastStateChangeAt string `json:"last_state_change_at,omitempty"`
 }
@@ -42,7 +44,6 @@ type TunnelProxyStatusStored struct {
 	CustomDomains []string `json:"custom_domains,omitempty"`
 	Enabled       bool     `json:"enabled"`
 	Status        string   `json:"status"`
-	RemoteAddr    string   `json:"remote_addr,omitempty"`
 	LastError     string   `json:"last_error,omitempty"`
 	OwnedBy       string   `json:"owned_by,omitempty"`
 }
@@ -65,6 +66,25 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 		return nil, fmt.Errorf("list frp servers: %w", err)
 	}
 
+	proxyCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+	if err != nil {
+		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionFRPProxies, err)
+	}
+	var proxyRecs []*core.Record
+	if err := s.app.RecordQuery(proxyCol).OrderBy("server ASC", "name ASC", "id ASC").All(&proxyRecs); err != nil {
+		return nil, fmt.Errorf("list frp proxies: %w", err)
+	}
+
+	proxyCountBySrv := make(map[string]int, len(srvRecs))
+	onlineCountBySrv := make(map[string]int, len(srvRecs))
+	for _, r := range proxyRecs {
+		sid := r.GetString("server")
+		proxyCountBySrv[sid]++
+		if strings.TrimSpace(r.GetString("boot_status")) == "online" {
+			onlineCountBySrv[sid]++
+		}
+	}
+
 	s.serverStateMu.RLock()
 	changedAtSnapshot := make(map[string]string, len(s.serverStateChangedAt))
 	for id, ts := range s.serverStateChangedAt {
@@ -82,6 +102,12 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 		state := strings.TrimSpace(r.GetString("status"))
 		if state == "" {
 			state = string(frpengine.ServerStateStopped)
+		}
+		boundIP := r.GetString("bound_local_ip")
+		if s.engine != nil {
+			if liveIP := s.engine.BoundLocalIP(r.Id); liveIP != "" {
+				boundIP = liveIP
+			}
 		}
 		lastErr := sanitizeTunnelError(r.GetString("last_error"))
 		changedAt := changedAtSnapshot[r.Id]
@@ -103,31 +129,20 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 			AgentLinked:       strings.TrimSpace(r.GetString("agent")) != "",
 			Enabled:           r.GetBool("enabled"),
 			State:             state,
-			BoundLocalIP:      r.GetString("bound_local_ip"),
+			BoundLocalIP:      boundIP,
+			ProxyCount:        proxyCountBySrv[r.Id],
+			OnlineProxyCount:  onlineCountBySrv[r.Id],
 			LastError:         lastErr,
 			LastStateChangeAt: changedAt,
 		})
 	}
 
-	proxyCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
-	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionFRPProxies, err)
-	}
-	var proxyRecs []*core.Record
-	if err := s.app.RecordQuery(proxyCol).OrderBy("server ASC", "name ASC", "id ASC").All(&proxyRecs); err != nil {
-		return nil, fmt.Errorf("list frp proxies: %w", err)
-	}
-
 	proxies := make([]TunnelProxyStatusStored, 0, len(proxyRecs))
 	for _, r := range proxyRecs {
 		srvID := r.GetString("server")
-		status := strings.TrimSpace(r.GetString("status"))
+		status := strings.TrimSpace(r.GetString("boot_status"))
 		if status == "" {
-			status = "stopped"
-		}
-		var customDomains []string
-		if rawDomains := strings.TrimSpace(r.GetString("custom_domains")); rawDomains != "" {
-			_ = json.Unmarshal([]byte(rawDomains), &customDomains)
+			status = "offline"
 		}
 		proxies = append(proxies, TunnelProxyStatusStored{
 			ID:            r.Id,
@@ -139,10 +154,9 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 			LocalPort:     r.GetInt("local_port"),
 			RemotePort:    r.GetInt("remote_port"),
 			Subdomain:     r.GetString("subdomain"),
-			CustomDomains: customDomains,
+			CustomDomains: decodeStringSlice(r, "custom_domains"),
 			Enabled:       r.GetBool("enabled"),
 			Status:        status,
-			RemoteAddr:    r.GetString("remote_addr"),
 			LastError:     sanitizeTunnelError(r.GetString("last_error")),
 			OwnedBy:       r.GetString("owned_by"),
 		})

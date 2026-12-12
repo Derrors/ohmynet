@@ -574,7 +574,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	fpRec.Set("local_port", 18443)
 	fpRec.Set("custom_domains", `["nas.example.com"]`)
 	fpRec.Set("enabled", true)
-	fpRec.Set("status", "running")
+	fpRec.Set("boot_status", "online")
 	if err := app.Save(fpRec); err != nil {
 		t.Fatalf("seed frp_proxy: %v", err)
 	}
@@ -800,6 +800,14 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 				pxs, _ := m["proxies"].([]any)
 				if len(srvs) != 1 || len(pxs) != 1 {
 					t.Fatalf("get_tunnel_status servers=%d proxies=%d", len(srvs), len(pxs))
+				}
+				px0, _ := pxs[0].(map[string]any)
+				if px0["status"] != "online" {
+					t.Fatalf("get_tunnel_status proxy status=%v, want online", px0["status"])
+				}
+				srv0, _ := srvs[0].(map[string]any)
+				if srv0["online_proxy_count"] != float64(1) {
+					t.Fatalf("get_tunnel_status server online_proxy_count=%v, want 1", srv0["online_proxy_count"])
 				}
 				if strings.Contains(body, frpSecID) {
 					t.Fatalf("get_tunnel_status must not expose auth_secret ID: %s", body)
