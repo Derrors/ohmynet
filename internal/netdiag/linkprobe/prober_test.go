@@ -774,6 +774,32 @@ func TestProberTCPHTTPSAndDualProxy(t *testing.T) {
 		t.Fatalf("private IP literal over proxy must be blocked_target, got %+v", privOverProxy)
 	}
 
+	// HTTPS 连接在握手阶段被立即重置（TCP RST / EOF）-> reset
+	rstLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rstLn.Close() })
+	go func() {
+		for {
+			c, aErr := rstLn.Accept()
+			if aErr != nil {
+				return
+			}
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+			_ = c.Close()
+		}
+	}()
+	rstRes := p.Probe(context.Background(), ProbeRequest{
+		Target: TargetSpec{ID: "t-https-rst", Kind: KindHTTPS, Address: "https://" + rstLn.Addr().String() + "/"},
+		Path:   PathDirect,
+	})
+	if rstRes.OK || rstRes.ErrorCategory != ErrCatReset {
+		t.Fatalf("https connection reset want reset, got %+v", rstRes)
+	}
+
 	// ICMP 能力检测返回注入值且不修改系统状态
 	if cap := p.ICMPCapability(); cap.Available || !strings.Contains(cap.Reason, "ping_group_range") {
 		t.Fatalf("unexpected ICMP capability: %+v", cap)

@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -26,6 +27,8 @@ const (
 	ErrCatTimeout = "timeout"
 	// ErrCatRefused 表示对端明确拒绝连接（ECONNREFUSED / SOCKS5 connection refused）。
 	ErrCatRefused = "refused"
+	// ErrCatReset 表示连接或握手过程中被对端/中间设备重置（ECONNRESET / EOF）。
+	ErrCatReset = "reset"
 	// ErrCatDNS 表示 DNS 解析失败、Rcode 非 NOERROR 或命中 fake-ip 劫持。
 	ErrCatDNS = "dns"
 	// ErrCatTLS 表示 TLS 握手或证书校验失败。
@@ -547,6 +550,13 @@ func classifyProbeError(err error, isProxy bool, isDNSProbe bool) string {
 
 	if errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(lower, "connection refused") {
 		return ErrCatRefused
+	}
+
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		strings.Contains(lower, "connection reset by peer") ||
+		strings.Contains(lower, "broken pipe") {
+		return ErrCatReset
 	}
 
 	if errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) ||

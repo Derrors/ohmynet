@@ -171,7 +171,7 @@ func createLinkProbeSamplesCollection(app core.App) error {
 		},
 		&core.SelectField{
 			Name:      "error_category",
-			Values:    []string{"timeout", "refused", "dns", "tls", "http_status", "unreachable", "proxy", "blocked_target", "other"},
+			Values:    []string{"timeout", "refused", "reset", "dns", "tls", "http_status", "unreachable", "proxy", "blocked_target", "other"},
 			MaxSelect: 1,
 		},
 		&core.NumberField{
