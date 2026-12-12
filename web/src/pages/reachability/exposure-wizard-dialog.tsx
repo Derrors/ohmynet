@@ -1,4 +1,5 @@
 import * as React from "react";
+import { Link } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
@@ -6,6 +7,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  ExternalLink,
   Loader2,
   Plus,
 } from "lucide-react";
@@ -62,6 +64,7 @@ interface WizardForm {
   dns_ttl: string;
   dns_proxied: boolean;
   ipv6_ip_source: string;
+  pf_external_port: string;
   strategy: ExposureStrategy;
   frp_server: string;
   frp_public_ipv4: string;
@@ -91,6 +94,9 @@ function buildInitialForm(
       dns_ttl: String(editing.dns_ttl || 300),
       dns_proxied: editing.dns_proxied,
       ipv6_ip_source: editing.ipv6_ip_source ?? "",
+      pf_external_port: editing.pf_external_port
+        ? String(editing.pf_external_port)
+        : "",
       strategy: editing.strategy,
       frp_server: editing.frp_server ?? "",
       frp_public_ipv4: editing.frp_public_ipv4 ?? "",
@@ -117,6 +123,7 @@ function buildInitialForm(
     dns_ttl: "300",
     dns_proxied: false,
     ipv6_ip_source: "",
+    pf_external_port: "",
     strategy: "auto",
     frp_server: "",
     frp_public_ipv4: "",
@@ -246,6 +253,13 @@ export function ExposureWizardDialog({
     (s) => s.kind === "basic_auth",
   );
 
+  // M6b §4 / §5：只读环境画像 + 开关可用性查询（零 SOAP 请求）
+  const { data: pfAvailability } = useQuery({
+    queryKey: ["exposure", "port-forward-availability"],
+    queryFn: () => exposureApi.getPortForwardAvailability(),
+    enabled: open,
+  });
+
   const selectedFRPServer = frpServers.find((s) => s.id === form.frp_server);
   const selectedService = services.find((s) => s.id === form.service);
   const selectedIPv6Source = eligibleIPv6Sources.find(
@@ -319,6 +333,12 @@ export function ExposureWizardDialog({
     if (httpsPort > 0) payload.frp_vhost_https_port = httpsPort;
     const httpPort = Number.parseInt(form.frp_vhost_http_port, 10);
     if (httpPort > 0) payload.frp_vhost_http_port = httpPort;
+    if (form.strategy === "port_forward") {
+      const pfExt = Number.parseInt(form.pf_external_port, 10);
+      if (Number.isFinite(pfExt) && pfExt > 0) {
+        payload.pf_external_port = pfExt;
+      }
+    }
     return payload;
   };
 
@@ -343,10 +363,21 @@ export function ExposureWizardDialog({
       setPreview(planRes);
       setStep(4);
     } catch (err) {
-      if (err instanceof APIError && err.status === 409 && err.data) {
-        const data = err.data as { conflicts?: ConflictItem[] };
-        if (Array.isArray(data.conflicts) && data.conflicts.length > 0) {
+      if (err instanceof APIError && err.data) {
+        const data = err.data as {
+          conflicts?: ConflictItem[];
+          reason_code?: string;
+        };
+        if (err.status === 409 && Array.isArray(data.conflicts) && data.conflicts.length > 0) {
           setConflicts(data.conflicts);
+        }
+        if (typeof data.reason_code === "string" && data.reason_code) {
+          setWizardError(
+            t(`exposure.portForwardReasons.${data.reason_code}`, {
+              defaultValue: err.message,
+            }),
+          );
+          return;
         }
       }
       setWizardError(err instanceof Error ? err.message : String(err));
@@ -720,16 +751,25 @@ export function ExposureWizardDialog({
           </div>
         )}
 
-        {/* Step 2: Strategy & FRP / Mihomo */}
+        {/* Step 2: Strategy & FRP / Port Forward / Mihomo */}
         {step === 2 && (
           <div className="space-y-4">
             <div className="space-y-1.5">
               <Label>{t("exposure.fields.strategy")}</Label>
               <Select
                 value={form.strategy}
-                onValueChange={(v) =>
-                  setForm({ ...form, strategy: v as ExposureStrategy })
-                }
+                onValueChange={(v) => {
+                  const next = v as ExposureStrategy;
+                  setForm((prev) => ({
+                    ...prev,
+                    strategy: next,
+                    tls_mode: next === "port_forward" ? "acme" : prev.tls_mode,
+                    access:
+                      next === "port_forward" && prev.access === "lan_only"
+                        ? "public"
+                        : prev.access,
+                  }));
+                }}
               >
                 <SelectTrigger data-testid="wizard-strategy-select">
                   <SelectValue />
@@ -747,14 +787,96 @@ export function ExposureWizardDialog({
                   <SelectItem value="hybrid">
                     {t("exposure.strategies.hybrid")}
                   </SelectItem>
+                  <SelectItem
+                    value="port_forward"
+                    disabled={
+                      !pfAvailability?.available &&
+                      form.strategy !== "port_forward"
+                    }
+                    data-testid="wizard-strategy-port-forward-option"
+                  >
+                    {t("exposure.strategies.port_forward")}
+                    {pfAvailability && !pfAvailability.available
+                      ? ` (${t("exposure.portForwardUnavailableTag")})`
+                      : ""}
+                  </SelectItem>
                 </SelectContent>
               </Select>
               <p className="text-xs text-muted-foreground">
                 {t(`exposure.strategyHints.${form.strategy}`)}
               </p>
+
+              {/* M6b §5：port_forward 不可用时就近展示原因与引导链接 */}
+              {pfAvailability && !pfAvailability.available && (
+                <div
+                  className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-900 dark:text-amber-200 space-y-1"
+                  data-testid="port-forward-unavailable-notice"
+                >
+                  <div className="font-medium flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {t("exposure.strategies.port_forward")}:{" "}
+                      {t(
+                        `exposure.portForwardReasons.${pfAvailability.reason_code ?? "port_forward_nat_unknown"}`,
+                        {
+                          defaultValue:
+                            pfAvailability.reason ||
+                            t("exposure.portForwardReasons.port_forward_nat_unknown"),
+                        },
+                      )}
+                    </span>
+                  </div>
+                  <div className="pl-5">
+                    {pfAvailability.reason_code === "port_mapping_disabled" ? (
+                      <Link
+                        to="/settings/devices"
+                        className="underline font-medium inline-flex items-center gap-1"
+                        onClick={() => onOpenChange(false)}
+                      >
+                        {t("exposure.portForwardLinks.enableSwitch")}
+                        <ExternalLink className="w-3 h-3" />
+                      </Link>
+                    ) : (
+                      <Link
+                        to="/diagnostics"
+                        className="underline font-medium inline-flex items-center gap-1"
+                        onClick={() => onOpenChange(false)}
+                      >
+                        {pfAvailability.reason_code === "port_forward_double_nat"
+                          ? t("exposure.portForwardLinks.bridgeGuide")
+                          : t("exposure.portForwardLinks.openDiagnostics")}
+                        <ExternalLink className="w-3 h-3" />
+                      </Link>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
-            {form.strategy !== "ipv6" && (
+            {form.strategy === "port_forward" && (
+              <div className="space-y-2 rounded-lg border p-3">
+                <Label htmlFor="exp-pf-external-port">
+                  {t("exposure.fields.pfExternalPort")}
+                </Label>
+                <Input
+                  id="exp-pf-external-port"
+                  data-testid="wizard-pf-external-port"
+                  type="number"
+                  min={1024}
+                  max={65535}
+                  value={form.pf_external_port}
+                  onChange={(e) =>
+                    setForm({ ...form, pf_external_port: e.target.value })
+                  }
+                  placeholder={t("exposure.fields.pfExternalPortPlaceholder")}
+                />
+                <p className="text-xs text-muted-foreground">
+                  {t("exposure.fields.pfExternalPortHint")}
+                </p>
+              </div>
+            )}
+
+            {form.strategy !== "ipv6" && form.strategy !== "port_forward" && (
               <div className="space-y-3 rounded-lg border p-3">
                 <div className="space-y-1.5">
                   <Label>{t("exposure.fields.frpServer")}</Label>
@@ -943,7 +1065,8 @@ export function ExposureWizardDialog({
                     disabled={
                       form.tls_mode !== "acme" ||
                       form.strategy === "frp" ||
-                      form.strategy === "hybrid"
+                      form.strategy === "hybrid" ||
+                      form.strategy === "port_forward"
                     }
                   >
                     {t("exposure.accessModes.lan_only")}

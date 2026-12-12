@@ -541,6 +541,81 @@ export function ExposureDetailDialog({
                   )}
                 </div>
               ))}
+
+              {/* M6b §5：port_mapping 详情组件（含租期、剩余时间、最近续租、D4 永久租期告警） */}
+              {(detail?.port_mapping ||
+                exp.strategy === "port_forward" ||
+                exp.resolved_strategy === "port_forward") && (
+                <div
+                  className="rounded-lg border p-3 space-y-1.5 text-xs sm:col-span-2 lg:col-span-3"
+                  data-testid="exposure-port-mapping-card"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium">
+                      {t("exposure.modules.port_mapping")}
+                    </span>
+                    <HealthBadge status={detail?.port_mapping?.status} />
+                  </div>
+                  {detail?.port_mapping ? (
+                    <div className="space-y-1.5">
+                      <div className="font-mono text-foreground">
+                        {detail.port_mapping.external_port}/
+                        {detail.port_mapping.protocol || "TCP"} →{" "}
+                        {detail.port_mapping.internal_client}:
+                        {detail.port_mapping.internal_port}
+                      </div>
+                      <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+                        <span>
+                          {t("exposure.detail.portMappingLease")}:{" "}
+                          {detail.port_mapping.permanent_lease ||
+                          detail.port_mapping.lease_seconds === 0
+                            ? t("exposure.detail.permanentLeaseBadge")
+                            : t("exposure.detail.leaseSecondsValue", {
+                                seconds: detail.port_mapping.lease_seconds,
+                              })}
+                        </span>
+                        {!detail.port_mapping.permanent_lease &&
+                          detail.port_mapping.lease_seconds > 0 && (
+                            <span>
+                              {t("exposure.detail.portMappingRemaining")}:{" "}
+                              {t("exposure.detail.leaseSecondsValue", {
+                                seconds:
+                                  detail.port_mapping.remaining_seconds ?? 0,
+                              })}
+                            </span>
+                          )}
+                        {detail.port_mapping.last_renewed_at && (
+                          <span className="font-mono">
+                            {t("exposure.detail.portMappingLastRenewed")}:{" "}
+                            {detail.port_mapping.last_renewed_at}
+                          </span>
+                        )}
+                      </div>
+                      {(detail.port_mapping.permanent_lease ||
+                        detail.port_mapping.lease_seconds === 0) && (
+                        <div
+                          className="rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-900 dark:text-amber-200 flex items-start gap-1.5"
+                          data-testid="permanent-lease-warning"
+                        >
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>
+                            {t("exposure.detail.permanentLeaseWarning")}
+                          </span>
+                        </div>
+                      )}
+                      {detail.port_mapping.message && (
+                        <p className="text-muted-foreground break-words">
+                          {detail.port_mapping.message}
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-muted-foreground">
+                      {t("exposure.detail.portMappingNotApplied")}
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Plan preview panel (if triggered) */}

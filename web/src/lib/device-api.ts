@@ -172,6 +172,63 @@ export interface TopologySummaryDTO {
   nat_type: string;
 }
 
+export interface PortMappingSettingsDTO {
+  enabled: boolean;
+  lease_seconds: number;
+}
+
+export interface PortMappingSettingsUpdateInput {
+  enabled?: boolean;
+  lease_seconds?: number;
+  confirm?: boolean;
+}
+
+export interface PortMappingDTO {
+  id: string;
+  owner: string;
+  igd_location_host: string;
+  service_type: string;
+  external_port: number;
+  protocol: string;
+  internal_client: string;
+  internal_port: number;
+  lease_seconds: number;
+  permanent_lease: boolean;
+  description: string;
+  status: "active" | "degraded" | "error" | "removed" | string;
+  last_renewed_at?: string;
+  expires_at?: string;
+  remaining_seconds?: number;
+  last_error?: string;
+  created: string;
+  updated: string;
+}
+
+export interface PortMappingOrphanEntryDTO {
+  owner: string;
+  igd_location_host: string;
+  external_port: number;
+  protocol: string;
+  internal_client: string;
+  internal_port: number;
+  lease_seconds: number;
+  description: string;
+  source: "router" | "db" | string;
+  record_id?: string;
+}
+
+export interface PortMappingListResponseDTO {
+  items: PortMappingDTO[];
+  router_orphans: PortMappingOrphanEntryDTO[];
+  last_orphan_scan_at?: string;
+}
+
+export interface OrphanPortMappingScanResultDTO {
+  scanned_count: number;
+  orphans: PortMappingOrphanEntryDTO[];
+  scanned_at: string;
+}
+
 export interface TopologyDTO {
   generated_at: string;
   nat_type: string;
@@ -273,4 +330,22 @@ export const deviceApi = {
     ),
 
   getTopology: () => apiRequest<TopologyDTO>("/api/devices/topology"),
+
+  getPortMappingSettings: () =>
+    apiRequest<PortMappingSettingsDTO>("/api/device/port-mapping/settings"),
+
+  updatePortMappingSettings: (body: PortMappingSettingsUpdateInput) =>
+    apiRequest<PortMappingSettingsDTO>("/api/device/port-mapping/settings", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+
+  listPortMappings: () =>
+    apiRequest<PortMappingListResponseDTO>("/api/device/port-mappings"),
+
+  scanOrphanPortMappings: () =>
+    apiRequest<OrphanPortMappingScanResultDTO>(
+      "/api/device/port-mappings/scan-orphans",
+      { method: "POST" },
+    ),
 };
