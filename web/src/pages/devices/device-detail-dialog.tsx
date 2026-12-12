@@ -70,6 +70,7 @@ export function DeviceDetailDialog({
   // 光猫适配器表单状态（密码永不预填回显）
   const [ontAddress, setOntAddress] = React.useState("");
   const [ontUsername, setOntUsername] = React.useState("");
+  const [ontAccountType, setOntAccountType] = React.useState<"user" | "admin">("user");
   const [ontPassword, setOntPassword] = React.useState("");
   const [ontPollSec, setOntPollSec] = React.useState(300);
   const [ontThreshold, setOntThreshold] = React.useState(-27);
@@ -81,6 +82,7 @@ export function DeviceDetailDialog({
     const cfg = device.adapter_config;
     setOntAddress(cfg?.address || device.ips[0] || "");
     setOntUsername(cfg?.username || "");
+    setOntAccountType(cfg?.account_type === "admin" ? "admin" : "user");
     setOntPassword("");
     setOntPollSec(cfg?.poll_interval_sec || 300);
     setOntThreshold(cfg?.low_rx_power_threshold_dbm ?? -27);
@@ -202,6 +204,7 @@ export function DeviceDetailDialog({
       adapter: "zte-ont-web",
       address: ontAddress.trim(),
       username: ontUsername.trim(),
+      account_type: ontAccountType,
       poll_interval_sec: ontPollSec,
       low_rx_power_threshold_dbm: ontThreshold,
       enabled: ontEnabled,
@@ -449,7 +452,11 @@ export function DeviceDetailDialog({
                   {ontStatus.auto_poll_paused && (
                     <div className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
                       <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
-                      <span>{t("devicesPage.ont.authFailedPaused")}</span>
+                      <span>
+                        {ontStatus.error_category === "unsupported_firmware"
+                          ? t("devicesPage.ont.unsupportedFirmwarePaused")
+                          : t("devicesPage.ont.authFailedPaused")}
+                      </span>
                     </div>
                   )}
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
@@ -564,6 +571,28 @@ export function DeviceDetailDialog({
                         placeholder="user"
                         className="h-8 text-xs"
                       />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="ont-account-type" className="text-xs">
+                        {t("devicesPage.ont.accountType")}
+                      </Label>
+                      <select
+                        id="ont-account-type"
+                        value={ontAccountType}
+                        onChange={(e) =>
+                          setOntAccountType(
+                            e.target.value === "admin" ? "admin" : "user",
+                          )
+                        }
+                        className="h-8 w-full rounded-md border border-input bg-background px-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-ring"
+                      >
+                        <option value="user">
+                          {t("devicesPage.ont.accountTypeUser")}
+                        </option>
+                        <option value="admin">
+                          {t("devicesPage.ont.accountTypeAdmin")}
+                        </option>
+                      </select>
                     </div>
                     <div className="space-y-1">
                       <Label

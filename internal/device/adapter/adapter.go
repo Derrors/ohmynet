@@ -104,6 +104,7 @@ type ONTSnapshot struct {
 	Uptime            *UptimeStatus      `json:"uptime,omitempty"`
 	Warnings          []string           `json:"warnings,omitempty"`
 	FirmwareFamily    string             `json:"firmware_family,omitempty"`
+	LoginPath         string             `json:"login_path,omitempty"`
 	ResolvedEndpoints map[string]string  `json:"resolved_endpoints,omitempty"`
 	EndpointStats     []EndpointCallStat `json:"endpoint_stats,omitempty"`
 }

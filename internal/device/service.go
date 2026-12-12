@@ -554,11 +554,13 @@ type storedAdapterConfig struct {
 	Adapter                string            `json:"adapter"`
 	Address                string            `json:"address"`
 	Username               string            `json:"username"`
+	AccountType            string            `json:"account_type,omitempty"`
 	PasswordSecretID       string            `json:"password_secret_id,omitempty"`
 	PollIntervalSec        int               `json:"poll_interval_sec"`
 	LowRxPowerThresholdDBm float64           `json:"low_rx_power_threshold_dbm"`
 	Enabled                bool              `json:"enabled"`
 	FirmwareFamily         string            `json:"firmware_family,omitempty"`
+	LoginPath              string            `json:"login_path,omitempty"`
 	ResolvedEndpoints      map[string]string `json:"resolved_endpoints,omitempty"`
 }
 
@@ -624,10 +626,15 @@ func recordToDTO(r *core.Record) DeviceDTO {
 
 	var adapterCfgView *AdapterConfigView
 	if sc := decodeStoredAdapterConfig(r); sc != nil {
+		acctType := strings.TrimSpace(sc.AccountType)
+		if acctType == "" {
+			acctType = "user"
+		}
 		adapterCfgView = &AdapterConfigView{
 			Adapter:                sc.Adapter,
 			Address:                sc.Address,
 			Username:               sc.Username,
+			AccountType:            acctType,
 			PasswordSet:            strings.TrimSpace(sc.PasswordSecretID) != "",
 			PollIntervalSec:        sc.PollIntervalSec,
 			LowRxPowerThresholdDBm: sc.LowRxPowerThresholdDBm,

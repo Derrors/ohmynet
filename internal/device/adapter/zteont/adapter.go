@@ -3,11 +3,13 @@ package zteont
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -18,20 +20,44 @@ import (
 	"github.com/Derrors/ohmynet/internal/netx"
 )
 
+const (
+	// AccountTypeUser 表示光猫普通用户账号角色（默认，对应 Right=2、_cu_url=0）。
+	AccountTypeUser = "user"
+	// AccountTypeAdmin 表示光猫管理员账号角色（对应 Right=1、_cu_url=1、accountType=adm）。
+	AccountTypeAdmin = "admin"
+)
+
+// NormalizeAccountType 校验并规范化光猫账号角色（review-ont-1 #4：仅允许 user | admin，空串默认 user）。
+func NormalizeAccountType(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", AccountTypeUser:
+		return AccountTypeUser, nil
+	case AccountTypeAdmin:
+		return AccountTypeAdmin, nil
+	default:
+		return "", fmt.Errorf("invalid ONT account_type %q (allowed: user, admin)", raw)
+	}
+}
+
 // Config 配置单个中兴光猫只读适配器实例（凭据仅在内存中短暂使用，绝不落日志或返回给调用方）。
 type Config struct {
 	NetMgr               *netx.Manager
 	Address              string
 	Username             string
 	Password             string
+	AccountType          string // 账号角色（"user" | "admin"，默认 "user"，review-ont-1 #4）
 	Interface            string
 	Timeout              time.Duration
 	InsecureSkipVerify   bool
-	FirmwareFamily       string            // 已持久化的固件代际（"lua_xml" | "gch"），非空时跳过代际识别 GET（qa.md A1 #1）
-	ResolvedEndpoints    map[string]string // 已确认的状态页端点（optical/dev_info/wan），非空时仅请求已确认端点（qa.md A1 #2）
-	CaptureDir           string            // 可选本地脱敏抓取目录（仅本地开发通过环境变量开启，默认关闭，qa.md A1 #3）
-	Logger               *slog.Logger      // 用于 S8 登出失败 debug 日志与脱敏端点统计日志
+	FirmwareFamily       string                         // 已持久化的固件代际（"lua_xml" | "gch"），非空时跳过代际识别 GET（qa.md A1 #1）
+	LoginPath            string                         // 已持久化的登录入口路径（"/?_type=loginData&_tag=login_entry" | "/login.gch" | "/"）
+	ResolvedEndpoints    map[string]string              // 已确认的状态页端点（optical/dev_info/wan），非空时仅请求已确认端点（qa.md A1 #2）
+	OnDetected           func(family, loginPath string) // 纯 GET 识别出固件代际与登录路径后立即回调，便于持久化（review-ont-1 #1）
+	CaptureDir           string                         // 可选本地脱敏抓取目录（仅本地开发通过环境变量开启，默认关闭，qa.md A1 #3）
+	Logger               *slog.Logger                   // 用于 S8 登出失败 debug 日志与脱敏端点统计日志
 	Clock                func() time.Time
+	randomNumFn          func() (string, error) // 仅用于包内确定性单测；生产默认使用 crypto/rand
 	allowLoopbackForTest bool
 }
 
@@ -48,6 +74,11 @@ func NewAdapter(cfg Config) (*Adapter, error) {
 	if strings.TrimSpace(cfg.Username) == "" {
 		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT username is required"}
 	}
+	acctType, err := NormalizeAccountType(cfg.AccountType)
+	if err != nil {
+		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: err.Error()}
+	}
+	cfg.AccountType = acctType
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
@@ -133,6 +164,16 @@ func (a *Adapter) ReadSnapshot(ctx context.Context) (snap *adapter.ONTSnapshot, 
 	}
 	cli.captureDir = strings.TrimSpace(a.cfg.CaptureDir)
 
+	detectedFamily := strings.ToLower(strings.TrimSpace(a.cfg.FirmwareFamily))
+	detectedLoginPath := strings.TrimSpace(a.cfg.LoginPath)
+	notifyDetected := func(fam, loginPath string) {
+		detectedFamily = fam
+		detectedLoginPath = loginPath
+		if a.cfg.OnDetected != nil {
+			a.cfg.OnDetected(fam, loginPath)
+		}
+	}
+
 	defer func() {
 		if a.cfg.Logger == nil {
 			return
@@ -148,27 +189,34 @@ func (a *Adapter) ReadSnapshot(ctx context.Context) (snap *adapter.ONTSnapshot, 
 		if retErr != nil {
 			resTag = adapter.ErrorCategory(retErr)
 		}
-		fam := strings.TrimSpace(a.cfg.FirmwareFamily)
+		fam := detectedFamily
 		if snap != nil && snap.FirmwareFamily != "" {
 			fam = snap.FirmwareFamily
+		}
+		lp := detectedLoginPath
+		if snap != nil && snap.LoginPath != "" {
+			lp = snap.LoginPath
 		}
 		a.cfg.Logger.Info("zte-ont session finished",
 			"result", resTag,
 			"firmware_family", fam,
+			"login_path", lp,
 			"total_requests", total,
 			"endpoints", strings.Join(parts, "; "),
 		)
 	}()
 
-	family := strings.ToLower(strings.TrimSpace(a.cfg.FirmwareFamily))
+	family := detectedFamily
 
-	// qa.md A1 #1：若已持久化固件代际，直接按已识别代际执行，不再重复跨代探测。
+	// qa.md A1 #1 & review-ont-1 #1：若已持久化固件代际与登录路径，直接走已确认路径，绝不跨代或回退猜测。
 	if family == FirmwareFamilyLuaXML {
-		entryResp, err := cli.do(ctx, http.MethodGet, "/?_type=loginData&_tag=login_entry", nil, nil)
+		const luaLoginPath = "/?_type=loginData&_tag=login_entry"
+		entryResp, err := cli.do(ctx, http.MethodGet, luaLoginPath, nil, nil)
 		if err != nil {
 			return nil, err
 		}
 		if entryResp.StatusCode == http.StatusOK && isLuaXMLLoginEntry(entryResp.Body) {
+			notifyDetected(FirmwareFamilyLuaXML, luaLoginPath)
 			return a.readLuaXMLSession(ctx, cli, entryResp.Body)
 		}
 		return nil, &adapter.AdapterError{
@@ -177,16 +225,34 @@ func (a *Adapter) ReadSnapshot(ctx context.Context) (snap *adapter.ONTSnapshot, 
 		}
 	}
 	if family == FirmwareFamilyGCH {
+		savedPath := strings.TrimSpace(a.cfg.LoginPath)
+		if savedPath == "/login.gch" || savedPath == "/" {
+			resp, gErr := cli.do(ctx, http.MethodGet, savedPath, nil, nil)
+			if gErr != nil {
+				return nil, gErr
+			}
+			if resp.StatusCode == http.StatusOK && isGCHLoginPage(resp.Body) {
+				notifyDetected(FirmwareFamilyGCH, savedPath)
+				return a.readGCHSession(ctx, cli, savedPath, resp.Body)
+			}
+			return nil, &adapter.AdapterError{
+				Category: adapter.ErrCategoryUnsupportedFirmware,
+				Message:  "configured .gch ONT login page unavailable",
+			}
+		}
+		// 兼容仅有 firmware_family="gch" 尚无 login_path 的历史配置：仅 GET 探测一次并锁定命中路径。
 		gchResp, gchErr := cli.do(ctx, http.MethodGet, "/login.gch", nil, nil)
 		if gchErr == nil && gchResp.StatusCode == http.StatusOK && isGCHLoginPage(gchResp.Body) {
-			return a.readGCHSession(ctx, cli, gchResp.Body)
+			notifyDetected(FirmwareFamilyGCH, "/login.gch")
+			return a.readGCHSession(ctx, cli, "/login.gch", gchResp.Body)
 		}
 		if gchErr != nil && (errors.Is(gchErr, ErrCrossHostRedirect) || adapter.ErrorCategory(gchErr) == adapter.ErrCategoryAuthFailed || adapter.ErrorCategory(gchErr) == adapter.ErrCategoryRateLimited) {
 			return nil, gchErr
 		}
 		rootResp, rootErr := cli.do(ctx, http.MethodGet, "/", nil, nil)
 		if rootErr == nil && rootResp.StatusCode == http.StatusOK && isGCHLoginPage(rootResp.Body) {
-			return a.readGCHSession(ctx, cli, rootResp.Body)
+			notifyDetected(FirmwareFamilyGCH, "/")
+			return a.readGCHSession(ctx, cli, "/", rootResp.Body)
 		}
 		return nil, &adapter.AdapterError{
 			Category: adapter.ErrCategoryUnsupportedFirmware,
@@ -194,18 +260,21 @@ func (a *Adapter) ReadSnapshot(ctx context.Context) (snap *adapter.ONTSnapshot, 
 		}
 	}
 
-	// 首次识别（纯 GET）：Lua/XML 入口 → /login.gch → /
-	entryResp, err := cli.do(ctx, http.MethodGet, "/?_type=loginData&_tag=login_entry", nil, nil)
+	// 首次识别（纯 GET，不发任何 POST）：Lua/XML 入口 → /login.gch → /
+	const luaLoginPath = "/?_type=loginData&_tag=login_entry"
+	entryResp, err := cli.do(ctx, http.MethodGet, luaLoginPath, nil, nil)
 	if err != nil {
 		return nil, err
 	}
 	if entryResp.StatusCode == http.StatusOK && isLuaXMLLoginEntry(entryResp.Body) {
+		notifyDetected(FirmwareFamilyLuaXML, luaLoginPath)
 		return a.readLuaXMLSession(ctx, cli, entryResp.Body)
 	}
 
 	gchResp, gchErr := cli.do(ctx, http.MethodGet, "/login.gch", nil, nil)
 	if gchErr == nil && gchResp.StatusCode == http.StatusOK && isGCHLoginPage(gchResp.Body) {
-		return a.readGCHSession(ctx, cli, gchResp.Body)
+		notifyDetected(FirmwareFamilyGCH, "/login.gch")
+		return a.readGCHSession(ctx, cli, "/login.gch", gchResp.Body)
 	}
 	if gchErr != nil && (errors.Is(gchErr, ErrCrossHostRedirect) || adapter.ErrorCategory(gchErr) == adapter.ErrCategoryAuthFailed || adapter.ErrorCategory(gchErr) == adapter.ErrCategoryRateLimited) {
 		return nil, gchErr
@@ -213,9 +282,11 @@ func (a *Adapter) ReadSnapshot(ctx context.Context) (snap *adapter.ONTSnapshot, 
 
 	rootResp, rootErr := cli.do(ctx, http.MethodGet, "/", nil, nil)
 	if rootErr == nil && rootResp.StatusCode == http.StatusOK && isGCHLoginPage(rootResp.Body) {
-		return a.readGCHSession(ctx, cli, rootResp.Body)
+		notifyDetected(FirmwareFamilyGCH, "/")
+		return a.readGCHSession(ctx, cli, "/", rootResp.Body)
 	}
 
+	// review-ont-1 #1：识别不出任何已知登录表单时直接返回 unsupported_firmware，绝不发送任何 POST。
 	return nil, &adapter.AdapterError{
 		Category: adapter.ErrCategoryUnsupportedFirmware,
 		Message:  "unrecognized ZTE ONT web interface family",
@@ -306,6 +377,7 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 	snap := &adapter.ONTSnapshot{
 		ReadAt:            a.cfg.Clock().UTC(),
 		FirmwareFamily:    FirmwareFamilyLuaXML,
+		LoginPath:         "/?_type=loginData&_tag=login_entry",
 		ResolvedEndpoints: make(map[string]string, 3),
 	}
 
@@ -441,19 +513,107 @@ func fetchLuaStatusPage(ctx context.Context, cli *whitelistedClient, ep string) 
 	return resp, kv, true, nil
 }
 
-func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, loginPage []byte) (*adapter.ONTSnapshot, error) {
+// generateUserRandomNum 使用 crypto/rand 生成 8 位随机十进制数 [10000000, 99999999]（与页面 JS 范围一致，review-ont-1 #3）。
+func (a *Adapter) generateUserRandomNum() (string, error) {
+	if a.cfg.randomNumFn != nil {
+		return a.cfg.randomNumFn()
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(90000000))
+	if err != nil {
+		return "", fmt.Errorf("generate crypto/rand UserRandomNum: %w", err)
+	}
+	return strconv.FormatInt(n.Int64()+10000000, 10), nil
+}
+
+func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, loginPath string, loginPage []byte) (*adapter.ONTSnapshot, error) {
+	// review-ont-1 #1：登录提交目标严格等于本次识别返回登录表单的路径（仅允许 /login.gch 或 /）。
+	if loginPath != "/login.gch" && loginPath != "/" {
+		return nil, ErrEndpointNotAllowed
+	}
+
 	initParams := ParseGCHParams(loginPage)
-	if isONTResponseLocked(initParams, loginPage) {
+	if isGCHLoginPageLocked(initParams, loginPage) {
 		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryRateLimited, Message: "ONT web login is temporarily locked"}
 	}
-	loginToken := firstParam(initParams, "Frm_Logintoken")
 
+	formSpec := parseGCHLoginForm(loginPage)
 	form := url.Values{}
-	form.Set("action", "login")
-	form.Set("Username", a.cfg.Username)
-	form.Set("Password", a.cfg.Password)
-	if loginToken != "" {
-		form.Set("Frm_Logintoken", loginToken)
+
+	if formSpec.UsesSHA256Random {
+		// review-ont-1 #3：动态 SHA-256 随机盐表单（如运营商定制 GET /）
+		if formSpec.hasField("Frm_Logintoken") && formSpec.LoginToken == "" {
+			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnsupportedFirmware, Message: "ONT .gch login token missing from page"}
+		}
+		if formSpec.hasField("Frm_Loginchecktoken") && formSpec.LoginCheckToken == "" {
+			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnsupportedFirmware, Message: "ONT .gch login check token missing from page"}
+		}
+		randNum, rErr := a.generateUserRandomNum()
+		if rErr != nil {
+			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryParseFailed, Message: "failed to generate random login nonce"}
+		}
+		// 与页面引入的 /js/sha256.min.js 一致：标准小写 64 位十六进制 SHA-256(password + UserRandomNum)。
+		sum := sha256.Sum256([]byte(a.cfg.Password + randNum))
+		pwdHash := hex.EncodeToString(sum[:])
+
+		acctType, _ := NormalizeAccountType(a.cfg.AccountType)
+		if formSpec.hasField("Frm_Logintoken") {
+			form.Set("Frm_Logintoken", formSpec.LoginToken)
+		}
+		if formSpec.hasField("Frm_Loginchecktoken") {
+			form.Set("Frm_Loginchecktoken", formSpec.LoginCheckToken)
+		}
+		if formSpec.hasField("UserRandomNum") {
+			form.Set("UserRandomNum", randNum)
+		}
+		if formSpec.hasField("Password") {
+			form.Set("Password", pwdHash)
+		}
+		if formSpec.hasField("action") {
+			form.Set("action", "login")
+		}
+		if formSpec.hasField("Username") {
+			if formSpec.HasUsernameInput {
+				form.Set("Username", a.cfg.Username)
+			} else {
+				// 页面仅有密码输入框（靠 Right/_cu_url 区分账户）时与浏览器一致提交空 Username。
+				form.Set("Username", "")
+			}
+		}
+		if acctType == AccountTypeAdmin {
+			if formSpec.hasField("Right") {
+				form.Set("Right", "1")
+			}
+			if formSpec.hasField("_cu_url") {
+				form.Set("_cu_url", "1")
+			}
+			if formSpec.hasField("accountType") {
+				form.Set("accountType", "adm")
+			}
+		} else {
+			if formSpec.hasField("Right") {
+				form.Set("Right", "2")
+			}
+			if formSpec.hasField("_cu_url") {
+				form.Set("_cu_url", "0")
+			}
+			if formSpec.hasField("accountType") {
+				form.Set("accountType", "")
+			}
+		}
+	} else {
+		// 传统经典 .gch 静态表单（如 /login.gch）：仅提交页面中出现的字段。
+		loginToken := formSpec.LoginToken
+		if loginToken == "" {
+			loginToken = firstParam(initParams, "Frm_Logintoken")
+		}
+		form.Set("action", "login")
+		if formSpec.hasField("Username") || formSpec.HasUsernameInput || len(formSpec.Fields) == 0 {
+			form.Set("Username", a.cfg.Username)
+		}
+		form.Set("Password", a.cfg.Password)
+		if loginToken != "" {
+			form.Set("Frm_Logintoken", loginToken)
+		}
 	}
 
 	// S8：登录 POST 发出前即注册登出，确保即便出现传输错误也尝试释放会话。
@@ -471,7 +631,7 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 		}
 	}()
 
-	loginResp, err := cli.do(ctx, http.MethodPost, "/login.gch", form, nil)
+	loginResp, err := cli.do(ctx, http.MethodPost, loginPath, form, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -484,6 +644,7 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 	snap := &adapter.ONTSnapshot{
 		ReadAt:            a.cfg.Clock().UTC(),
 		FirmwareFamily:    FirmwareFamilyGCH,
+		LoginPath:         loginPath,
 		ResolvedEndpoints: make(map[string]string, 3),
 	}
 
@@ -611,7 +772,14 @@ func resolveRoleEndpoints(resolved map[string]string, role string, candidates []
 //   - 仅当出现明确成功信号（会话 Cookie、sess_token、IF_ERRORSTR=SUCC 等）时返回 confirmed=true；
 //   - 干净空 XML 根在无显式错误时返回 confirmed=false，后续状态页若无有效结构仍一律归为 auth_failed。
 func evaluateLuaLoginResponse(cli *whitelistedClient, resp *clientResponse) (bool, error) {
-	if resp == nil || resp.StatusCode != http.StatusOK {
+	if resp == nil {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT login rejected"}
+	}
+	// review-ont-1 #2：登录端点返回 404/405 归类为 unsupported_firmware，不误导用户以为密码错误。
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryUnsupportedFirmware, Message: fmt.Sprintf("ONT login endpoint returned HTTP %d", resp.StatusCode)}
+	}
+	if resp.StatusCode != http.StatusOK {
 		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT login rejected"}
 	}
 	trimmed := bytes.TrimSpace(resp.Body)
@@ -673,7 +841,14 @@ func evaluateLuaLoginResponse(cli *whitelistedClient, resp *clientResponse) (boo
 }
 
 func evaluateGCHLoginResponse(cli *whitelistedClient, resp *clientResponse) (bool, error) {
-	if resp == nil || resp.StatusCode != http.StatusOK {
+	if resp == nil {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
+	}
+	// review-ont-1 #2：登录端点返回 404/405 归类为 unsupported_firmware，不误导用户以为密码错误。
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryUnsupportedFirmware, Message: fmt.Sprintf("ONT login endpoint returned HTTP %d", resp.StatusCode)}
+	}
+	if resp.StatusCode != http.StatusOK {
 		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
 	}
 	trimmed := bytes.TrimSpace(resp.Body)
@@ -681,14 +856,17 @@ func evaluateGCHLoginResponse(cli *whitelistedClient, resp *clientResponse) (boo
 		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT login returned empty response"}
 	}
 	if trimmed[0] == '{' || trimmed[0] == '[' || strings.Contains(strings.ToLower(resp.ContentType), "json") {
-		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
-	}
-	if isRedirectedToLogin(resp) || looksLikeGCHLoginFailure(trimmed) || isGCHLoginPage(trimmed) || looksLikeLoginPage(trimmed) {
+		if isBodyLockedJSONOrText(trimmed) {
+			return false, &adapter.AdapterError{Category: adapter.ErrCategoryRateLimited, Message: "ONT web login is temporarily locked"}
+		}
 		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
 	}
 	kv := ParseGCHParams(trimmed)
-	if isONTResponseLocked(kv, trimmed) {
+	if isGCHLoginPageLocked(kv, trimmed) {
 		return false, &adapter.AdapterError{Category: adapter.ErrCategoryRateLimited, Message: "ONT web login is temporarily locked"}
+	}
+	if isRedirectedToLogin(resp) || looksLikeGCHLoginFailure(trimmed) || isGCHLoginPage(trimmed) || looksLikeLoginPage(trimmed) {
+		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
 	}
 	confirmed := cli.hasSessionCookie(resp.SetCookies)
 	return confirmed, nil
@@ -821,7 +999,10 @@ func isLuaXMLLoginEntry(body []byte) bool {
 
 func isGCHLoginPage(body []byte) bool {
 	s := string(body)
-	return strings.Contains(s, "Frm_Logintoken") || strings.Contains(s, "login.gch") || strings.Contains(s, "Frm_Username")
+	return strings.Contains(s, "Frm_Logintoken") ||
+		strings.Contains(s, "login.gch") ||
+		strings.Contains(s, "Frm_Username") ||
+		strings.Contains(s, "Frm_Password")
 }
 
 func looksLikeGCHLoginFailure(body []byte) bool {

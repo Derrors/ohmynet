@@ -372,3 +372,121 @@ func TestM5ReviewFixesPersistedFirmwareAndAuthPause(t *testing.T) {
 		t.Fatalf("B1: auto-poll must stay paused after auth_failed across restart")
 	}
 }
+
+// TestM5ReviewONT1AccountTypeLoginPathAndUnsupportedFirmwarePause 覆盖 review-ont-1 #1/#2/#4：
+//   - account_type 默认 user，拒绝非法值，支持 admin，非管理员隐藏 account_type；
+//   - unsupported_firmware 同样置 auto_poll_paused=true 并停止自动轮询；
+//   - 重新保存变更 account_type 可解除暂停；login_path 持久化并在地址变更时重置。
+func TestM5ReviewONT1AccountTypeLoginPathAndUnsupportedFirmwarePause(t *testing.T) {
+	env := newReviewEnv(t)
+	ctx := context.Background()
+	svc := env.newSvc(t)
+
+	ont, err := svc.Create(ctx, "admin1", "192.0.2.1", device.CreateInput{
+		Name: "ONT-Role",
+		Kind: device.KindONT,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 非法 account_type 拒绝
+	pw := "pw1"
+	if _, err := svc.ConfigureONTAdapter(ctx, "admin1", "192.0.2.1", ont.ID, device.ONTAdapterConfigInput{
+		Address:     "192.168.1.1",
+		Username:    "user",
+		AccountType: "superroot",
+		Password:    &pw,
+		Enabled:     true,
+	}); !errors.Is(err, device.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for invalid account_type, got %v", err)
+	}
+
+	// 空 account_type 默认归一化为 user
+	dto, err := svc.ConfigureONTAdapter(ctx, "admin1", "192.0.2.1", ont.ID, device.ONTAdapterConfigInput{
+		Address:  "192.168.1.1",
+		Username: "user",
+		Password: &pw,
+		Enabled:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dto.AdapterConfig == nil || dto.AdapterConfig.AccountType != "user" {
+		t.Fatalf("expected default account_type=user, got %+v", dto.AdapterConfig)
+	}
+
+	// 持久化 firmware_family + login_path
+	env.stub.mu.Lock()
+	env.stub.err = nil
+	env.stub.snap = &adapter.ONTSnapshot{
+		Optical:        &adapter.OpticalStatus{PONStatus: "O5", PONRegistered: ptrBool(true), RxPowerDBm: ptrFloat(-20.0)},
+		FirmwareFamily: "gch",
+		LoginPath:      "/",
+	}
+	env.stub.mu.Unlock()
+	if _, _, err := svc.RefreshONTAdapter(ctx, "admin1", "192.0.2.1", ont.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := env.app.FindRecordById(migrations.CollectionDevices, ont.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rec.GetString("adapter_config"), `"login_path":"/"`) {
+		t.Fatalf("expected login_path persisted in adapter_config, got %s", rec.GetString("adapter_config"))
+	}
+
+	// unsupported_firmware 同样必须暂停自动轮询（review-ont-1 #2）
+	env.advance(6 * time.Minute)
+	env.setErr(adapter.ErrCategoryUnsupportedFirmware)
+	st, cached, err := svc.RefreshONTAdapter(ctx, "admin1", "192.0.2.1", ont.ID, false)
+	if err != nil || cached || st == nil || st.State != adapter.ErrCategoryUnsupportedFirmware || !st.AutoPollPaused {
+		t.Fatalf("review-ont-1 #2: expected unsupported_firmware + auto_poll_paused=true, got st=%+v cached=%v err=%v", st, cached, err)
+	}
+	callsBefore := env.stub.calls.Load()
+	env.advance(10 * time.Minute)
+	svc.PollONTAdaptersOnce(ctx)
+	if env.stub.calls.Load() != callsBefore {
+		t.Fatalf("expected auto-poll paused after unsupported_firmware")
+	}
+
+	// 切换 account_type=admin（不改密码）解除暂停，并检查 viewer 看不到 account_type
+	dtoAdmin, err := svc.ConfigureONTAdapter(ctx, "admin1", "192.0.2.1", ont.ID, device.ONTAdapterConfigInput{
+		Address:     "192.168.1.1",
+		Username:    "user",
+		AccountType: "admin",
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dtoAdmin.AdapterConfig == nil || dtoAdmin.AdapterConfig.AccountType != "admin" {
+		t.Fatalf("expected account_type=admin, got %+v", dtoAdmin.AdapterConfig)
+	}
+	if dtoAdmin.AdapterStatus == nil || dtoAdmin.AdapterStatus.AutoPollPaused {
+		t.Fatalf("expected auto_poll_paused cleared after updating account_type, got %+v", dtoAdmin.AdapterStatus)
+	}
+
+	// S9 + review-ont-1 #4：viewer 隐藏 account_type
+	usersCol, _ := env.app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	vu := core.NewRecord(usersCol)
+	vu.SetEmail("viewer-ont1@example.com")
+	vu.SetPassword("TestPass123456!")
+	vu.Set("role", auth.RoleViewer)
+	if err := env.app.Save(vu); err != nil {
+		t.Fatal(err)
+	}
+	vTok, _ := vu.NewAuthToken()
+	router, _ := apis.NewRouter(env.app)
+	svc.RegisterRoutes(&core.ServeEvent{App: env.app, Router: router})
+	mux, _ := router.BuildMux()
+	req := httptest.NewRequest(http.MethodGet, "/api/devices/"+ont.ID, nil)
+	req.Header.Set("Authorization", "Bearer "+vTok)
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	var viewDTO device.DeviceDTO
+	_ = json.Unmarshal(rr.Body.Bytes(), &viewDTO)
+	if viewDTO.AdapterConfig == nil || viewDTO.AdapterConfig.AccountType != "" {
+		t.Fatalf("expected viewer account_type redacted, got %+v", viewDTO.AdapterConfig)
+	}
+}

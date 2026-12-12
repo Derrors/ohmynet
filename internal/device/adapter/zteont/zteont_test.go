@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -708,4 +709,344 @@ func TestZTEONTCaptureDirScrubbingAndEndpointStatsLog(t *testing.T) {
 			t.Fatalf("session summary log leaked sensitive sentinel %q", sec)
 		}
 	}
+}
+
+// TestZTEONTReviewONT1GCHRootSHA256AndPersistence 完整覆盖 review-ont-1 #1–#5 全部要求：
+//  1. /login.gch 返回 404、/ 返回登录表单时，POST 目标必须是 /（绝不发给 /login.gch），并持久化 firmware_family+login_path；
+//     所有入口都识别不出登录表单时返回 unsupported_firmware 且 POST 请求数严格为 0；
+//  2. 登录端点返回 404/405 时归类为 unsupported_firmware 而非 auth_failed；
+//  3. UserRandomNum 使用 crypto/rand 在 [10000000,99999999] 内生成，SHA-256 使用已知向量检验，仅提交页面表单中存在的字段，
+//     account_type 显式区分 user(Right=2,_cu_url=0) / admin(Right=1,_cu_url=1,accountType=adm)，
+//     页面处于 3 次失败锁定期时返回 rate_limited 且 0 POST，登录后仍返回登录表单 fail-closed 归 auth_failed；
+//  4. ScrubCaptureBytes 覆盖 JS getElementById/getObj .value = "..." 与 var/let/const 敏感赋值（含 checktoken、randomnum）。
+func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
+	// 独立预计算的已知 SHA-256 向量：sha256("sandbox-ont-pass" + "12345678")
+	const (
+		knownPass      = "sandbox-ont-pass"
+		knownRand      = "12345678"
+		knownSHA256Hex = "ce1851c5cd95b799573fd3e04d32675c29b5a0af2205386e5a2f660e4e275f16"
+	)
+
+	// 1. 测试 GET /login.gch -> 404、GET / -> 200（动态 SHA-256 表单）-> 必须 POST /，分别验证 user 与 admin 角色与持久化复用
+	for _, tc := range []struct {
+		name            string
+		accountType     string
+		wantRight       string
+		wantCUURL       string
+		wantAccountType string
+	}{
+		{"default_user_role", "", "2", "0", ""},
+		{"explicit_user_role", AccountTypeUser, "2", "0", ""},
+		{"explicit_admin_role", AccountTypeAdmin, "1", "1", "adm"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu             sync.Mutex
+				postPaths      []string
+				getPaths       []string
+				capturedForm   map[string]string
+				detectedFamily string
+				detectedPath   string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				if r.Method == http.MethodGet {
+					getPaths = append(getPaths, r.URL.RequestURI())
+				} else if r.Method == http.MethodPost {
+					postPaths = append(postPaths, r.URL.RequestURI())
+				}
+				mu.Unlock()
+
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+				case r.Method == http.MethodPost && r.URL.Path == "/" && r.URL.RawQuery == "":
+					_ = r.ParseForm()
+					mu.Lock()
+					capturedForm = make(map[string]string, len(r.PostForm))
+					for k := range r.PostForm {
+						capturedForm[k] = r.PostForm.Get(k)
+					}
+					mu.Unlock()
+					http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_GCH_ROOT_SID", Path: "/"})
+					_, _ = w.Write([]byte(`<html><body><frameset><frame src="/main.gch"/></frameset></body></html>`))
+				case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
+					if !strings.Contains(r.Header.Get("Cookie"), "SANDBOX_GCH_ROOT_SID") {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					switch r.URL.Query().Get("nextpage") {
+					case "pon_status_link_info_t.gch":
+						_, _ = w.Write(loadFixture(t, "gch_pon_status.html"))
+					case "status_dev_info_t.gch":
+						_, _ = w.Write(loadFixture(t, "gch_dev_info.html"))
+					case "eth_wan_if_t.gch":
+						_, _ = w.Write(loadFixture(t, "gch_wan_status.html"))
+					default:
+						http.NotFound(w, r)
+					}
+				case r.Method == http.MethodPost && r.URL.Path == "/logout.gch":
+					_, _ = w.Write([]byte("ok"))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			adp, err := NewAdapter(Config{
+				NetMgr:               netx.NewManager(netx.Config{}),
+				Address:              srv.URL,
+				Username:             "user", // 即便用户名为 "user"，admin 角色也不受用户名影响
+				Password:             knownPass,
+				AccountType:          tc.accountType,
+				OnDetected:           func(fam, lp string) { detectedFamily, detectedPath = fam, lp },
+				randomNumFn:          func() (string, error) { return knownRand, nil },
+				allowLoopbackForTest: true,
+			})
+			if err != nil {
+				t.Fatalf("NewAdapter: %v", err)
+			}
+			snap, err := adp.ReadSnapshot(context.Background())
+			if err != nil {
+				t.Fatalf("ReadSnapshot: %v", err)
+			}
+			if detectedFamily != FirmwareFamilyGCH || detectedPath != "/" || snap.FirmwareFamily != FirmwareFamilyGCH || snap.LoginPath != "/" {
+				t.Fatalf("expected detected gch + '/', got detected=(%q,%q) snap=(%q,%q)", detectedFamily, detectedPath, snap.FirmwareFamily, snap.LoginPath)
+			}
+			// 断言 POST 目标严格为 /（加登出 /logout.gch），绝不发往 /login.gch
+			mu.Lock()
+			gotPosts := append([]string(nil), postPaths...)
+			gotForm := capturedForm
+			mu.Unlock()
+			if len(gotPosts) < 1 || gotPosts[0] != "/" {
+				t.Fatalf("expected login POST target '/', got %v", gotPosts)
+			}
+			for _, p := range gotPosts {
+				if p == "/login.gch" {
+					t.Fatalf("must never POST /login.gch when login form was served on '/': %v", gotPosts)
+				}
+			}
+			// 断言仅提交页面表单中的 9 个字段，无额外字段
+			wantKeys := map[string]bool{
+				"Frm_Logintoken": true, "Frm_Loginchecktoken": true, "UserRandomNum": true,
+				"Password": true, "action": true, "Username": true,
+				"Right": true, "_cu_url": true, "accountType": true,
+			}
+			if len(gotForm) != len(wantKeys) {
+				t.Fatalf("expected exact %d form fields, got %d: %v", len(wantKeys), len(gotForm), gotForm)
+			}
+			for k := range gotForm {
+				if !wantKeys[k] {
+					t.Fatalf("unexpected extra form field %q submitted", k)
+				}
+			}
+			if gotForm["Password"] != knownSHA256Hex {
+				t.Fatalf("SHA-256 vector mismatch: got %q want %q", gotForm["Password"], knownSHA256Hex)
+			}
+			if gotForm["UserRandomNum"] != knownRand || gotForm["Frm_Logintoken"] != "1" || gotForm["Frm_Loginchecktoken"] != "SANDBOX_GCH_CHECKTOKEN_01" || gotForm["action"] != "login" {
+				t.Fatalf("unexpected login form token/nonce fields: %v", gotForm)
+			}
+			if gotForm["Right"] != tc.wantRight || gotForm["_cu_url"] != tc.wantCUURL || gotForm["accountType"] != tc.wantAccountType || gotForm["Username"] != "" {
+				t.Fatalf("unexpected account role fields: got Right=%q _cu_url=%q accountType=%q Username=%q", gotForm["Right"], gotForm["_cu_url"], gotForm["accountType"], gotForm["Username"])
+			}
+
+			// 持久化 firmware_family="gch" + login_path="/" 后二次读取：不再发 /?_type=loginData 或 /login.gch
+			mu.Lock()
+			getPaths = nil
+			mu.Unlock()
+			adpPersisted, err := NewAdapter(Config{
+				NetMgr:               netx.NewManager(netx.Config{}),
+				Address:              srv.URL,
+				Username:             "user",
+				Password:             knownPass,
+				AccountType:          tc.accountType,
+				FirmwareFamily:       snap.FirmwareFamily,
+				LoginPath:            snap.LoginPath,
+				ResolvedEndpoints:    snap.ResolvedEndpoints,
+				randomNumFn:          func() (string, error) { return knownRand, nil },
+				allowLoopbackForTest: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := adpPersisted.ReadSnapshot(context.Background()); err != nil {
+				t.Fatalf("persisted ReadSnapshot: %v", err)
+			}
+			mu.Lock()
+			persistedGets := append([]string(nil), getPaths...)
+			mu.Unlock()
+			for _, p := range persistedGets {
+				if strings.Contains(p, "loginData") || p == "/login.gch" {
+					t.Fatalf("persisted firmware_family+login_path must skip probing %q, got GETs=%v", p, persistedGets)
+				}
+			}
+		})
+	}
+
+	// 2. 验证默认 crypto/rand UserRandomNum 范围 [10000000, 99999999]
+	adpRand, err := NewAdapter(Config{
+		NetMgr:               netx.NewManager(netx.Config{}),
+		Address:              "192.168.1.1",
+		Username:             "user",
+		Password:             "p",
+		allowLoopbackForTest: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenRand := map[string]bool{}
+	for i := 0; i < 20; i++ {
+		rn, rErr := adpRand.generateUserRandomNum()
+		if rErr != nil {
+			t.Fatalf("generateUserRandomNum: %v", rErr)
+		}
+		if len(rn) != 8 || rn[0] < '1' || rn[0] > '9' {
+			t.Fatalf("UserRandomNum out of [10000000,99999999]: %q", rn)
+		}
+		seenRand[rn] = true
+	}
+	if len(seenRand) < 10 {
+		t.Fatalf("crypto/rand UserRandomNum unexpectedly low entropy: %d unique out of 20", len(seenRand))
+	}
+
+	// 3. 所有入口均非登录表单时返回 unsupported_firmware 且 POST 次数严格为 0
+	t.Run("unrecognized_entries_zero_post", func(t *testing.T) {
+		var posts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				posts.Add(1)
+			}
+			if r.URL.Path == "/" && r.URL.RawQuery == "" {
+				_, _ = w.Write([]byte(`<html><body><h1>Generic Status Portal</h1></body></html>`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "pass",
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = adp.ReadSnapshot(context.Background())
+		if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryUnsupportedFirmware {
+			t.Fatalf("expected unsupported_firmware, got %q (err=%v)", got, err)
+		}
+		if posts.Load() != 0 {
+			t.Fatalf("expected 0 POST requests when no login form recognized, got %d", posts.Load())
+		}
+	})
+
+	// 4. 登录 POST 返回 404 或 405 时归类为 unsupported_firmware（覆盖 Lua/XML 与 .gch）
+	for _, code := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
+		t.Run(fmt.Sprintf("gch_login_post_%d_is_unsupported_firmware", code), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
+					_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+				case r.Method == http.MethodPost && r.URL.Path == "/":
+					w.WriteHeader(code)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			adp, err := NewAdapter(Config{
+				NetMgr:               netx.NewManager(netx.Config{}),
+				Address:              srv.URL,
+				Username:             "user",
+				Password:             "pass",
+				allowLoopbackForTest: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = adp.ReadSnapshot(context.Background())
+			if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryUnsupportedFirmware {
+				t.Fatalf("expected unsupported_firmware for POST %d, got %q (err=%v)", code, got, err)
+			}
+		})
+	}
+
+	// 5. 锁定态（3 次失败锁定 60 秒）直接返回 rate_limited 且 0 POST；登录后仍返回登录表单归 auth_failed
+	t.Run("gch_root_locked_zero_post_and_fail_closed_login_form", func(t *testing.T) {
+		lockedBody := strings.Replace(string(loadFixture(t, "gch_root_sha256_login.html")), "if(0 == 3||0==3)", "if(3 == 3||0==3)", 1)
+		var posts atomic.Int32
+		srvLocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				posts.Add(1)
+			}
+			if r.URL.Path == "/" && r.URL.RawQuery == "" {
+				_, _ = w.Write([]byte(lockedBody))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srvLocked.Close()
+
+		adpLocked, _ := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srvLocked.URL,
+			Username:             "user",
+			Password:             "pass",
+			allowLoopbackForTest: true,
+		})
+		_, err := adpLocked.ReadSnapshot(context.Background())
+		if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryRateLimited {
+			t.Fatalf("expected rate_limited on locked GCH root page, got %q (err=%v)", got, err)
+		}
+		if posts.Load() != 0 {
+			t.Fatalf("expected 0 POST requests on locked GCH page, got %d", posts.Load())
+		}
+
+		// 登录 POST 后仍返回原登录表单 -> fail-closed 判 auth_failed
+		srvReject := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" && r.URL.RawQuery == "" {
+				_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srvReject.Close()
+		adpReject, _ := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srvReject.URL,
+			Username:             "user",
+			Password:             "wrong",
+			allowLoopbackForTest: true,
+		})
+		_, err = adpReject.ReadSnapshot(context.Background())
+		if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryAuthFailed {
+			t.Fatalf("expected auth_failed when POST / returns login form again, got %q (err=%v)", got, err)
+		}
+	})
+
+	// 6. ScrubCaptureBytes 覆盖 JS getElementById/getObj .value 与 var/let/const 脱敏规则
+	t.Run("scrub_js_token_and_randomnum_assignments", func(t *testing.T) {
+		raw := []byte(`<script>
+document.getElementById("Frm_Loginchecktoken").value = "JS_CHECKTOKEN_SENTINEL_1";
+document.getElementById("Frm_Logintoken").value = "JS_LOGINTOKEN_SENTINEL_2";
+getObj('UserRandomNum').value = '87654321';
+var sessionSecret = "JS_VAR_SECRET_3";
+let UserRandomNum = 12345678;
+var Code = "305";
+</script>`)
+		got := string(ScrubCaptureBytes(raw))
+		for _, sec := range []string{"JS_CHECKTOKEN_SENTINEL_1", "JS_LOGINTOKEN_SENTINEL_2", "87654321", "JS_VAR_SECRET_3", "12345678"} {
+			if strings.Contains(got, sec) {
+				t.Fatalf("ScrubCaptureBytes leaked %q in:\n%s", sec, got)
+			}
+		}
+		if !strings.Contains(got, `var Code = "305";`) {
+			t.Fatalf("ScrubCaptureBytes over-scrubbed non-sensitive var Code: %s", got)
+		}
+	})
 }

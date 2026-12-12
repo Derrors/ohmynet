@@ -30,18 +30,27 @@ var (
 	uptimeDHMRe   = regexp.MustCompile(`(?i)(?:(\d+)\s*(?:days?|d|天))?\s*(?:(\d+)\s*(?:hours?|hrs?|h|小时|时))?\s*(?:(\d+)\s*(?:minutes?|mins?|m|分|分钟))?\s*(?:(\d+)\s*(?:seconds?|secs?|s|秒))?`)
 	floatExtract  = regexp.MustCompile(`[-+]?\d+(?:\.\d+)?`)
 
-	// qa.md A1 #3：落盘前强制脱敏的敏感字段名匹配规则。
-	captureSensitiveKeyRe = regexp.MustCompile(`(?i)pass|pwd|psk|key|secret|token|username|user_name|loid|serial|sn$`)
+	// qa.md A1 #3 & review-ont-1 #5：落盘前强制脱敏的敏感字段名匹配规则。
+	captureSensitiveKeyRe = regexp.MustCompile(`(?i)pass|pwd|psk|key|secret|token|checktoken|randomnum|username|user_name|loid|serial|sn$`)
 	captureParaPairRe     = regexp.MustCompile(`(?is)(<ParaName>\s*([^<]{1,128}?)\s*</ParaName>\s*<ParaValue>)([^<]*)(</ParaValue>)`)
 	captureXMLTagRe       = regexp.MustCompile(`(?is)<([A-Za-z_][A-Za-z0-9_.:-]{0,127})>([^<]*)</([A-Za-z_][A-Za-z0-9_.:-]{0,127})>`)
 	captureTransferRe     = regexp.MustCompile(`(?is)(Transfer_meaning\(\s*['"]([^'"]{1,128})['"]\s*,\s*['"])([^'"]*)(['"]\s*\))`)
 	captureInputRe        = regexp.MustCompile(`(?is)(<input\b[^>]*\b(?:id|name)\s*=\s*["']([^"']{1,128})["'][^>]*\bvalue\s*=\s*["'])([^"']*)(["'])`)
 	captureInputRevRe     = regexp.MustCompile(`(?is)(<input\b[^>]*\bvalue\s*=\s*["'])([^"']*)(["'][^>]*\b(?:id|name)\s*=\s*["']([^"']{1,128})["'])`)
 	captureJSONKVRe       = regexp.MustCompile(`(?i)("([^"]{1,128})"\s*:\s*")((?:\\.|[^"\\])*)(")`)
+	captureJSGetElemValRe = regexp.MustCompile(`(?i)((?:getElementById|getObj)\(\s*['"]([^'"]{1,128})['"]\s*\)\s*\.value\s*=\s*['"])([^'"]*)(['"])`)
+	captureJSVarStrRe     = regexp.MustCompile(`(?i)(\b(?:var|let|const)\s+([A-Za-z_$][A-Za-z0-9_$]{0,127})\s*=\s*['"])([^'"]*)(['"])`)
+	captureJSVarNumRe     = regexp.MustCompile(`(?i)(\b(?:var|let|const)\s+([A-Za-z_$][A-Za-z0-9_$]{0,127})\s*=\s*)(\d{4,})\b`)
+
+	// 经典 .gch（含运营商定制 JS 动态表单）解析正则（review-ont-1 #3）。
+	gchJSElemAssignRe = regexp.MustCompile(`(?i)(?:getElementById|getObj)\(\s*['"]([A-Za-z_][A-Za-z0-9_]{0,63})['"]\s*\)\s*\.value\s*=\s*['"]([^'"]{0,256})['"]`)
+	gchJSAttrNameRe   = regexp.MustCompile(`(?i)\bname\s*:\s*['"]([A-Za-z_][A-Za-z0-9_]{0,63})['"]`)
+	gchHTMLInputNmRe  = regexp.MustCompile(`(?i)<input\b[^>]*\bname\s*=\s*['"]([A-Za-z_][A-Za-z0-9_]{0,63})['"]`)
+	gchLockCondRe     = regexp.MustCompile(`(?is)if\s*\(\s*(\d+)\s*(==|>=)\s*(\d+)(?:\s*\|\|\s*(\d+)\s*(==|>=)\s*(\d+))?\s*\)\s*\{\s*SetDisable\s*\(`)
 )
 
 // ScrubCaptureBytes 在将光猫抓取的原始响应写入 .local/ 之前，
-// 按 qa.md A1 #3 将名称匹配敏感规则（pass/pwd/psk/key/secret/token/username/user_name/loid/serial/sn$）的字段值替换为 `[scrubbed]`。
+// 按 qa.md A1 #3 与 review-ont-1 #5 将名称匹配敏感规则的 XML、HTML、JSON 与 JS 赋值替换为 `[scrubbed]`。
 func ScrubCaptureBytes(raw []byte) []byte {
 	if len(raw) == 0 {
 		return nil
@@ -100,6 +109,30 @@ func ScrubCaptureBytes(raw []byte) []byte {
 			return match
 		}
 		return sub[1] + "[scrubbed]" + sub[4]
+	})
+
+	s = captureJSGetElemValRe.ReplaceAllStringFunc(s, func(match string) string {
+		sub := captureJSGetElemValRe.FindStringSubmatch(match)
+		if len(sub) != 5 || !captureSensitiveKeyRe.MatchString(strings.TrimSpace(sub[2])) {
+			return match
+		}
+		return sub[1] + "[scrubbed]" + sub[4]
+	})
+
+	s = captureJSVarStrRe.ReplaceAllStringFunc(s, func(match string) string {
+		sub := captureJSVarStrRe.FindStringSubmatch(match)
+		if len(sub) != 5 || !captureSensitiveKeyRe.MatchString(strings.TrimSpace(sub[2])) {
+			return match
+		}
+		return sub[1] + "[scrubbed]" + sub[4]
+	})
+
+	s = captureJSVarNumRe.ReplaceAllStringFunc(s, func(match string) string {
+		sub := captureJSVarNumRe.FindStringSubmatch(match)
+		if len(sub) != 4 || !captureSensitiveKeyRe.MatchString(strings.TrimSpace(sub[2])) {
+			return match
+		}
+		return sub[1] + `"[scrubbed]"`
 	})
 
 	return []byte(s)
@@ -282,6 +315,111 @@ func ParseGCHParams(data []byte) map[string]string {
 		}
 	}
 	return out
+}
+
+// gchLoginFormSpec 描述从经典 .gch（含运营商定制 JS 动态表单）登录页解析出的字段与签名模式（review-ont-1 #3）。
+type gchLoginFormSpec struct {
+	UsesSHA256Random bool
+	HasUsernameInput bool
+	LoginToken       string
+	LoginCheckToken  string
+	Fields           map[string]bool
+}
+
+func (f gchLoginFormSpec) hasField(name string) bool {
+	return f.Fields[name]
+}
+
+// parseGCHLoginForm 解析 .gch 登录页中的隐藏/可见表单字段、令牌值与 SHA-256 随机盐逻辑，
+// 仅记录页面表单实际出现的登录字段，绝不额外编造字段。
+func parseGCHLoginForm(data []byte) gchLoginFormSpec {
+	text := string(data)
+	lower := strings.ToLower(text)
+	spec := gchLoginFormSpec{
+		Fields: make(map[string]bool),
+	}
+
+	knownLoginFields := map[string]string{
+		"frm_logintoken":      "Frm_Logintoken",
+		"frm_loginchecktoken": "Frm_Loginchecktoken",
+		"userrandomnum":       "UserRandomNum",
+		"action":              "action",
+		"username":            "Username",
+		"password":            "Password",
+		"right":               "Right",
+		"_cu_url":             "_cu_url",
+		"accounttype":         "accountType",
+	}
+	recordField := func(rawName string) {
+		if canon, ok := knownLoginFields[strings.ToLower(strings.TrimSpace(rawName))]; ok {
+			spec.Fields[canon] = true
+		}
+	}
+
+	for _, m := range gchHTMLInputNmRe.FindAllStringSubmatch(text, 64) {
+		recordField(m[1])
+	}
+	for _, m := range gchJSAttrNameRe.FindAllStringSubmatch(text, 64) {
+		recordField(m[1])
+	}
+	for _, m := range gchInputValRe.FindAllStringSubmatch(text, 64) {
+		id := strings.TrimSpace(m[1])
+		val := strings.TrimSpace(m[2])
+		recordField(id)
+		switch {
+		case strings.EqualFold(id, "Frm_Logintoken") && spec.LoginToken == "":
+			spec.LoginToken = val
+		case strings.EqualFold(id, "Frm_Loginchecktoken") && spec.LoginCheckToken == "":
+			spec.LoginCheckToken = val
+		}
+	}
+	for _, m := range gchJSElemAssignRe.FindAllStringSubmatch(text, 64) {
+		id := strings.TrimSpace(m[1])
+		val := strings.TrimSpace(m[2])
+		recordField(id)
+		switch {
+		case strings.EqualFold(id, "Frm_Logintoken") && val != "":
+			spec.LoginToken = val
+		case strings.EqualFold(id, "Frm_Loginchecktoken") && val != "":
+			spec.LoginCheckToken = val
+		}
+	}
+
+	spec.HasUsernameInput = strings.Contains(lower, "frm_username")
+	spec.UsesSHA256Random = strings.Contains(lower, "userrandomnum") && strings.Contains(lower, "sha256")
+	return spec
+}
+
+// isGCHLoginPageLocked 检测 .gch 登录页是否已处于登录失败锁定期（含运营商定制版 3 次失败锁 60 秒条件）。
+func isGCHLoginPageLocked(params map[string]string, body []byte) bool {
+	if isONTResponseLocked(params, body) {
+		return true
+	}
+	text := string(body)
+	for _, m := range gchLockCondRe.FindAllStringSubmatch(text, 8) {
+		// m[1] op m[3] || m[4] op m[6]
+		if evalLockPair(m[1], m[2], m[3]) || evalLockPair(m[4], m[5], m[6]) {
+			return true
+		}
+	}
+	return false
+}
+
+func evalLockPair(leftStr, op, rightStr string) bool {
+	if leftStr == "" || rightStr == "" {
+		return false
+	}
+	left, err1 := strconv.Atoi(leftStr)
+	right, err2 := strconv.Atoi(rightStr)
+	if err1 != nil || err2 != nil || right <= 0 {
+		return false
+	}
+	switch op {
+	case "==", ">=":
+		return left >= right
+	default:
+		return false
+	}
 }
 
 // ParseOpticalFromParams 从通用 ZTE 键值表提取光模块与 PON 状态，执行 M4 单位换算、M7 字符串清洗截断与 §4.3 #3 物理范围校验。

@@ -50,13 +50,14 @@ type ONTAdapterConfigInput struct {
 	Adapter                string   `json:"adapter"`
 	Address                string   `json:"address"`
 	Username               string   `json:"username"`
-	Password               *string  `json:"password,omitempty"` // 更新其他参数时可留空复用已有密钥；新建时必填
+	AccountType            string   `json:"account_type,omitempty"` // 账号角色："user"（默认）| "admin"（review-ont-1 #4）
+	Password               *string  `json:"password,omitempty"`     // 更新其他参数时可留空复用已有密钥；新建时必填
 	PollIntervalSec        int      `json:"poll_interval_sec,omitempty"`
 	LowRxPowerThresholdDBm *float64 `json:"low_rx_power_threshold_dbm,omitempty"`
 	Enabled                bool     `json:"enabled"`
 }
 
-func (s *Service) buildDefaultONTAdapter(cfg *storedAdapterConfig, password, iface string) (adapter.ONTSnapshotReader, error) {
+func (s *Service) buildDefaultONTAdapter(cfg *storedAdapterConfig, password, iface string, onDetected func(family, loginPath string)) (adapter.ONTSnapshotReader, error) {
 	switch strings.ToLower(strings.TrimSpace(cfg.Adapter)) {
 	case zteont.AdapterID:
 		return zteont.NewAdapter(zteont.Config{
@@ -64,10 +65,13 @@ func (s *Service) buildDefaultONTAdapter(cfg *storedAdapterConfig, password, ifa
 			Address:            cfg.Address,
 			Username:           cfg.Username,
 			Password:           password,
+			AccountType:        cfg.AccountType,
 			Interface:          iface,
 			InsecureSkipVerify: true,
 			FirmwareFamily:     cfg.FirmwareFamily,
+			LoginPath:          cfg.LoginPath,
 			ResolvedEndpoints:  cfg.ResolvedEndpoints,
+			OnDetected:         onDetected,
 			CaptureDir:         strings.TrimSpace(os.Getenv("OHMYNET_ZTEONT_CAPTURE_DIR")),
 			Logger:             s.logger,
 			Clock:              s.now,
@@ -105,6 +109,10 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 	username := strings.TrimSpace(in.Username)
 	if username == "" || len(username) > 128 {
 		return nil, fmt.Errorf("%w: username is required (max 128 chars)", ErrInvalidInput)
+	}
+	accountType, acctErr := zteont.NormalizeAccountType(in.AccountType)
+	if acctErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, acctErr)
 	}
 
 	pollSec := in.PollIntervalSec
@@ -171,9 +179,11 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 	}
 
 	var persistedFamily string
+	var persistedLoginPath string
 	var persistedEndpoints map[string]string
 	if prevCfg != nil && prevCfg.Address == normURL.String() {
 		persistedFamily = prevCfg.FirmwareFamily
+		persistedLoginPath = prevCfg.LoginPath
 		if len(prevCfg.ResolvedEndpoints) > 0 {
 			persistedEndpoints = make(map[string]string, len(prevCfg.ResolvedEndpoints))
 			for k, v := range prevCfg.ResolvedEndpoints {
@@ -186,11 +196,13 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 		Adapter:                adapterID,
 		Address:                normURL.String(),
 		Username:               username,
+		AccountType:            accountType,
 		PasswordSecretID:       secretID,
 		PollIntervalSec:        pollSec,
 		LowRxPowerThresholdDBm: threshold,
 		Enabled:                in.Enabled,
 		FirmwareFamily:         persistedFamily,
+		LoginPath:              persistedLoginPath,
 		ResolvedEndpoints:      persistedEndpoints,
 	}
 
@@ -204,12 +216,12 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 	rec.Set("capabilities", caps)
 	rec.Set("adapter_config", newCfg)
 
-	// D8：用户重新保存凭据（或变更用户名/地址）后解除 auth_failed 自动轮询暂停状态。
+	// D8 & review-ont-1 #2/#4：用户重新保存凭据（或变更用户名/地址/账号角色）后解除自动轮询暂停状态。
 	curStatus := decodeAdapterStatus(rec)
 	if curStatus == nil {
 		curStatus = &AdapterStatus{State: ontAdapterStateIdle}
-	} else if passwordUpdated || (prevCfg != nil && (prevCfg.Username != username || prevCfg.Address != newCfg.Address)) {
-		if curStatus.AutoPollPaused || curStatus.State == adapter.ErrCategoryAuthFailed {
+	} else if passwordUpdated || (prevCfg != nil && (prevCfg.Username != username || prevCfg.Address != newCfg.Address || prevCfg.AccountType != accountType)) {
+		if curStatus.AutoPollPaused || curStatus.State == adapter.ErrCategoryAuthFailed || curStatus.State == adapter.ErrCategoryUnsupportedFirmware {
 			curStatus.AutoPollPaused = false
 			curStatus.State = ontAdapterStateIdle
 			curStatus.ErrorCategory = ""
@@ -365,11 +377,19 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 	}
 
 	discSettings := s.GetDiscoverySettings()
-	var adp adapter.ONTSnapshotReader
+	var (
+		adp               adapter.ONTSnapshotReader
+		detectedFamily    string
+		detectedLoginPath string
+	)
+	onDetected := func(fam, lp string) {
+		detectedFamily = fam
+		detectedLoginPath = lp
+	}
 	if s.ontFactory != nil {
 		adp, err = s.ontFactory(cfg.Adapter, cfg.Address, cfg.Username, password, discSettings.Interface)
 	} else {
-		adp, err = s.buildDefaultONTAdapter(cfg, password, discSettings.Interface)
+		adp, err = s.buildDefaultONTAdapter(cfg, password, discSettings.Interface, onDetected)
 	}
 	if err != nil {
 		return nil, false, err
@@ -399,8 +419,8 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 		nextStatus.State = cat
 		nextStatus.ErrorCategory = cat
 		nextStatus.ErrorMessage = sanitizeONTErrorMessage(cat, readErr)
-		if cat == adapter.ErrCategoryAuthFailed {
-			// D8：登录失败一次立即停止自动轮询！
+		if cat == adapter.ErrCategoryAuthFailed || cat == adapter.ErrCategoryUnsupportedFirmware {
+			// D8 & review-ont-1 #2：登录失败或登录端点不支持（404/405）立即停止自动轮询！
 			nextStatus.AutoPollPaused = true
 		}
 	} else {
@@ -459,34 +479,53 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 		}
 	}
 
-	// 持久化适配器状态（含 alert_active / alert_reason），成功时更新 last_seen 与已识别固件/端点（§4.3 #5 / qa.md A1 #1-#2）。
+	// 持久化适配器状态（含 alert_active / alert_reason），同时持久化已识别的 firmware_family、login_path 与端点（§4.3 #5 / qa.md A1 #1-#2 / review-ont-1 #1）。
+	// 当返回 unsupported_firmware 时不固化错误的 login_path，以免锁死错误路径。
+	persistFamily := detectedFamily
+	persistLoginPath := detectedLoginPath
+	var persistEndpoints map[string]string
+	if snap != nil {
+		if snap.FirmwareFamily != "" {
+			persistFamily = snap.FirmwareFamily
+		}
+		if snap.LoginPath != "" {
+			persistLoginPath = snap.LoginPath
+		}
+		persistEndpoints = snap.ResolvedEndpoints
+	}
+	allowPersistDetected := readErr == nil || adapter.ErrorCategory(readErr) != adapter.ErrCategoryUnsupportedFirmware
+
 	s.writeMu.Lock()
 	freshRec, fErr := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
 	if fErr == nil {
 		freshRec.Set("adapter_status", nextStatus)
 		if readErr == nil {
 			advanceLastSeen(freshRec, now)
-			if snap != nil && (snap.FirmwareFamily != "" || len(snap.ResolvedEndpoints) > 0) {
-				if freshCfg := decodeStoredAdapterConfig(freshRec); freshCfg != nil {
-					cfgChanged := false
-					if snap.FirmwareFamily != "" && freshCfg.FirmwareFamily != snap.FirmwareFamily {
-						freshCfg.FirmwareFamily = snap.FirmwareFamily
-						cfgChanged = true
+		}
+		if allowPersistDetected && (persistFamily != "" || persistLoginPath != "" || len(persistEndpoints) > 0) {
+			if freshCfg := decodeStoredAdapterConfig(freshRec); freshCfg != nil {
+				cfgChanged := false
+				if persistFamily != "" && freshCfg.FirmwareFamily != persistFamily {
+					freshCfg.FirmwareFamily = persistFamily
+					cfgChanged = true
+				}
+				if persistLoginPath != "" && freshCfg.LoginPath != persistLoginPath {
+					freshCfg.LoginPath = persistLoginPath
+					cfgChanged = true
+				}
+				if len(persistEndpoints) > 0 {
+					if freshCfg.ResolvedEndpoints == nil {
+						freshCfg.ResolvedEndpoints = make(map[string]string, len(persistEndpoints))
 					}
-					if len(snap.ResolvedEndpoints) > 0 {
-						if freshCfg.ResolvedEndpoints == nil {
-							freshCfg.ResolvedEndpoints = make(map[string]string, len(snap.ResolvedEndpoints))
+					for k, v := range persistEndpoints {
+						if v != "" && freshCfg.ResolvedEndpoints[k] != v {
+							freshCfg.ResolvedEndpoints[k] = v
+							cfgChanged = true
 						}
-						for k, v := range snap.ResolvedEndpoints {
-							if v != "" && freshCfg.ResolvedEndpoints[k] != v {
-								freshCfg.ResolvedEndpoints[k] = v
-								cfgChanged = true
-							}
-						}
 					}
-					if cfgChanged {
-						freshRec.Set("adapter_config", freshCfg)
-					}
+				}
+				if cfgChanged {
+					freshRec.Set("adapter_config", freshCfg)
 				}
 			}
 		}

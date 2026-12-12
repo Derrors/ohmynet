@@ -121,6 +121,7 @@ export interface ONTAdapterConfigInput {
   adapter: string;
   address: string;
   username: string;
+  account_type?: "user" | "admin";
   password?: string;
   poll_interval_sec?: number;
   low_rx_power_threshold_dbm?: number;

@@ -277,7 +277,7 @@ func isAdminRequest(e *core.RequestEvent) bool {
 	return e != nil && e.Auth != nil && e.Auth.GetString("role") == auth.RoleAdmin
 }
 
-// redactAdapterConfigForViewer 按 S9 对非管理员隐藏光猫管理地址与账号，仅保留只读状态与开关信息。
+// redactAdapterConfigForViewer 按 S9 与 review-ont-1 #4 对非管理员隐藏光猫管理地址、账号与角色，仅保留只读状态与开关信息。
 func redactAdapterConfigForViewer(d *DeviceDTO) {
 	if d == nil || d.AdapterConfig == nil {
 		return
@@ -285,6 +285,7 @@ func redactAdapterConfigForViewer(d *DeviceDTO) {
 	cp := *d.AdapterConfig
 	cp.Address = ""
 	cp.Username = ""
+	cp.AccountType = ""
 	d.AdapterConfig = &cp
 }
 

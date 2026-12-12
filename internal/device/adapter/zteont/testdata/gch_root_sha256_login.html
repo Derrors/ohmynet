@@ -1,0 +1,55 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+<title></title>
+<script src="/js/sha256.min.js" type="text/javascript"></script>
+<script type="text/javascript">
+var loginFormAttrs = {name:"fLogin",id:"fLogin",method:"post"};
+var tokenInputAttrs = {type:"hidden",name:"Frm_Logintoken",id:"Frm_Logintoken"};
+var checkTokenInputAttrs = {type:"hidden",name:"Frm_Loginchecktoken",id:"Frm_Loginchecktoken"};
+var cuurlInputAttrs = {type:"hidden",name:"_cu_url",id:"_cu_url"};
+var rightInputAttrs = {type:"hidden",name:"Right",id:"Right"};
+var nameInputAttrs = {type:"hidden",name:"Username",id:"Username"};
+var randomInputAttrs = {type:"hidden",name:"UserRandomNum",id:"UserRandomNum"};
+var pwInputAttrs = {type:"hidden",name:"Password",id:"UserPW"};
+var actionInputAttrs = {type:"hidden",name:"action",id:"action"};
+var accountType = {type:"hidden",name:"accountType",id:"accountType"};
+
+function passwordSHA256() {
+  var after_Password = document.getElementById("Frm_Password").value;
+  var UserRandomNum = Math.round(Math.random()*89999999)+10000000;
+  document.getElementById("UserPW").value = sha256(after_Password + UserRandomNum);
+  document.getElementById("UserRandomNum").value = UserRandomNum;
+}
+function dosubmit() {
+  passwordSHA256();
+  document.getElementById("Frm_Logintoken").value = "1";
+  document.getElementById("Frm_Loginchecktoken").value = "SANDBOX_GCH_CHECKTOKEN_01";
+  document.getElementById("action").value = "login";
+  document.fLogin.submit();
+}
+function admShow() {
+  document.getElementById("_cu_url").value = 1;
+  document.getElementById("Right").value = 1;
+}
+function othShow() {
+  document.getElementById("_cu_url").value = 0;
+  document.getElementById("Right").value = 2;
+}
+</script>
+</head>
+<body onload="onPageLoad();">
+<div id="account-pwd">
+  <input name="Password" type="password" id="Frm_Password" autocomplete="off" />
+  <input type="button" id="LoginId" onclick="dosubmit()" value="GO" />
+</div>
+<script type="text/javascript">
+if(0 == 3||0==3)
+{
+SetDisable();
+}
+var modelName = "ZXHN F0000-SANDBOX";
+</script>
+</body>
+</html>

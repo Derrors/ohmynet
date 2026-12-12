@@ -115,11 +115,12 @@ type IPConflict struct {
 	DiscoveredMAC      string `json:"discovered_mac,omitempty"`
 }
 
-// AdapterConfigView 是对外返回的设备适配器配置视图，永不包含明文密码（M5 §4.2）。
+// AdapterConfigView 是对外返回的设备适配器配置视图，永不包含明文密码（M5 §4.2 / review-ont-1 #4）。
 type AdapterConfigView struct {
 	Adapter                string  `json:"adapter"`
 	Address                string  `json:"address"`
 	Username               string  `json:"username"`
+	AccountType            string  `json:"account_type,omitempty"`
 	PasswordSet            bool    `json:"password_set"`
 	PollIntervalSec        int     `json:"poll_interval_sec"`
 	LowRxPowerThresholdDBm float64 `json:"low_rx_power_threshold_dbm"`

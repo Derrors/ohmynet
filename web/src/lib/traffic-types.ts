@@ -461,10 +461,13 @@ export interface DeviceIPConflictDTO {
   discovered_mac?: string;
 }
 
+export type ONTAccountType = "user" | "admin";
+
 export interface DeviceAdapterConfigView {
   adapter: string;
   address: string;
   username: string;
+  account_type?: ONTAccountType;
   password_set: boolean;
   poll_interval_sec: number;
   low_rx_power_threshold_dbm: number;

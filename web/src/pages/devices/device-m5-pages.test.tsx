@@ -196,6 +196,9 @@ describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
     const refreshSpy = vi
       .spyOn(deviceApi, "refreshONTAdapter")
       .mockResolvedValue({ status: ontDevice.adapter_status!, cached: false });
+    const configSpy = vi
+      .spyOn(deviceApi, "configureONTAdapter")
+      .mockResolvedValue(ontDevice);
 
     renderWithProviders(
       <DeviceDetailDialog
@@ -234,9 +237,19 @@ describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
       expect(refreshSpy).toHaveBeenCalledWith("dev-ont-1");
     });
 
-    // 验证密码输入框永不预填密码
+    // 验证密码输入框永不预填密码，且账号角色默认 user 并支持切换提交（review-ont-1 #4）
     const pwdInput = screen.getByLabelText(/密码/) as HTMLInputElement;
     expect(pwdInput.value).toBe("");
+    const roleSelect = screen.getByLabelText(/账号角色/) as HTMLSelectElement;
+    expect(roleSelect.value).toBe("user");
+    fireEvent.change(roleSelect, { target: { value: "admin" } });
+    fireEvent.click(screen.getByRole("button", { name: /保存配置/ }));
+    await waitFor(() => {
+      expect(configSpy).toHaveBeenCalledWith(
+        "dev-ont-1",
+        expect.objectContaining({ account_type: "admin" }),
+      );
+    });
   });
 
   it("renders DeviceTopologyPage SVG graph, double NAT warning, and node detail drawer", async () => {
