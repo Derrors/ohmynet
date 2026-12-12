@@ -2163,6 +2163,10 @@ func TestZTEONTReviewA5TemplateFrameAndRedirectDiagnostics(t *testing.T) {
 		}
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.UserAgent() != "ohmynet/1.0" {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			raw, _ := io.ReadAll(r.Body)
 			mu.Lock()
 			wireSeq = append(wireSeq, r.Method+" "+r.URL.RequestURI())
@@ -2617,6 +2621,11 @@ func TestZTEONTReviewA6TemplateStatusPagesAndWANWhitelist(t *testing.T) {
 			getpageRefs map[string]string = make(map[string]string)
 		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.UserAgent() != "ohmynet/1.0" {
+				// 忽略宿主环境本机端口探测器（非 ohmynet 客户端请求），保持单测确定性。
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			raw, _ := io.ReadAll(r.Body)
 			mu.Lock()
 			wireSeq = append(wireSeq, r.Method+" "+r.URL.RequestURI())
@@ -2836,4 +2845,99 @@ func TestZTEONTReviewA6TemplateStatusPagesAndWANWhitelist(t *testing.T) {
 			t.Fatal("expected S8 deferred logout to still execute after subpage error")
 		}
 	})
+}
+
+// TestZTEONTUnicomRealSchemaParsingAndEntityScrubbing 基于脱敏样本回归真实联通 .gch 状态页解析与 HTML 实体脱敏：
+//  1. PON 页：显式 /10000 缩放 RxPower/TxPower、微伏 -> V、微安 -> mA、LoidState 枚举（不读 PonLoid/LoidPasswd）、Fnt_PonUpTime 与 LosInfo=1；
+//  2. IPv4 WAN 页：DNS1/2/3 不触发假多实例分组，正确挑选 INTERNET 表格并解码实体 IP/模式/网关/连接状态，忽略 TR069/DNS/MAC；
+//  3. IPv6 WAN 页：从 <Input id="Sta_PPP_GUA1_1">、<Input id="Sta_PPP_GateW_1"> 与 获取前缀 提取并合并白名单字段；
+//  4. ScrubCaptureBytes：脱敏 <td>IP</td><td>&#...;</td> 与未知标签下的 HTML 数值实体 IPv4/IPv6/MAC。
+func TestZTEONTUnicomRealSchemaParsingAndEntityScrubbing(t *testing.T) {
+	// 1. PON 状态与光功率解析（含微伏/微安、/10000 与 PON 连接时长）
+	ponRaw := loadFixture(t, "gch_unicom_pon_status.html")
+	opt, uptime, warns := ParseOpticalAndUptimeFromGCH(ponRaw)
+	if len(warns) != 0 {
+		t.Fatalf("unexpected optical warnings: %v", warns)
+	}
+	if opt == nil || opt.PONStatus != "已注册已认证" || opt.PONRegistered == nil || !*opt.PONRegistered ||
+		opt.RxPowerDBm == nil || *opt.RxPowerDBm != -21.5 ||
+		opt.TxPowerDBm == nil || *opt.TxPowerDBm != 3.25 ||
+		opt.VoltageV == nil || *opt.VoltageV != 3.304 ||
+		opt.BiasCurrentMA == nil || *opt.BiasCurrentMA != 12.26 ||
+		opt.TemperatureC == nil || *opt.TemperatureC != 46 {
+		t.Fatalf("unexpected Unicom PON optical parse result: %+v", opt)
+	}
+	if uptime == nil || uptime.UptimeSeconds == nil || *uptime.UptimeSeconds != 86400 {
+		t.Fatalf("expected PON uptime 86400s, got %+v", uptime)
+	}
+	// 确认绝不泄露 PonLoid / LoidPasswd
+	optJSON, _ := json.Marshal(opt)
+	for _, sec := range []string{"SANDBOX_LOID_1234", "SANDBOX_LOID_PASS"} {
+		if strings.Contains(string(optJSON), sec) {
+			t.Fatalf("optical snapshot leaked %q", sec)
+		}
+	}
+
+	// 1b. LOS=1 时必须标记未注册/光路中断并清空光功率
+	losHTML := strings.Replace(string(ponRaw), `var LosInfo = "0";`, `var LosInfo = "1";`, 1)
+	losOpt, _, _ := ParseOpticalAndUptimeFromGCH([]byte(losHTML))
+	if losOpt == nil || losOpt.PONRegistered == nil || *losOpt.PONRegistered || losOpt.RxPowerDBm != nil || losOpt.TxPowerDBm != nil {
+		t.Fatalf("expected LOS optical status unregistered with nil powers, got %+v", losOpt)
+	}
+
+	// 2. IPv4 WAN + IPv6 WAN 解析与合并（含 DNS1/2/3 与 TR069 干扰）
+	wanV4Raw := loadFixture(t, "gch_unicom_wan_v4.html")
+	wanV6Raw := loadFixture(t, "gch_unicom_wan_v6.html")
+	wanV4, w4 := ParseWANStatusFromGCH(wanV4Raw)
+	if len(w4) != 0 {
+		t.Fatalf("unexpected WAN4 warnings: %v", w4)
+	}
+	wanV6, w6 := ParseWANStatusFromGCH(wanV6Raw)
+	if len(w6) != 0 {
+		t.Fatalf("unexpected WAN6 warnings: %v", w6)
+	}
+	merged := MergeWANStatus(wanV4, wanV6)
+	if merged == nil ||
+		merged.ConnectionState != "连接" ||
+		merged.ConnectionType != "PPPoE" ||
+		merged.IPv4 != "203.0.113.45" ||
+		merged.Gateway != "203.0.113.1" ||
+		merged.IPv6 != "2001:db8:2026::10" ||
+		merged.IPv6Prefix != "2001:db8:2026:100::/56" ||
+		merged.IPv6Gateway != "2001:db8:2026::1" {
+		t.Fatalf("unexpected merged Unicom WAN status: %+v (v4=%+v, v6=%+v)", merged, wanV4, wanV6)
+	}
+	wanJSON, _ := json.Marshal(merged)
+	for _, forbidden := range []string{"192.0.2.20", "192.0.2.1", "198.51.100.53", "2001:db8:53::1", "02:00:00:AA:BB:11"} {
+		if strings.Contains(string(wanJSON), forbidden) {
+			t.Fatalf("WAN status leaked forbidden value %q: %s", forbidden, string(wanJSON))
+		}
+	}
+
+	// 3. ScrubCaptureBytes 必须脱敏 HTML 数值实体编码的 <td>IP</td><td>&#...;</td> 以及未知表头下的实体编码 IP
+	scrubV4 := string(ScrubCaptureBytes(wanV4Raw))
+	for _, leaked := range []string{
+		"&#50;&#48;&#51;&#46;&#48;&#46;&#49;&#49;&#51;&#46;&#52;&#53;",
+		"203.0.113.45",
+		"203.0.113.1",
+		"198.51.100.53",
+		"192.0.2.20",
+		"02:00:00:AA:BB:11",
+		"02:00:00:AA:BB:22",
+	} {
+		if strings.Contains(scrubV4, leaked) {
+			t.Fatalf("ScrubCaptureBytes(wanV4) leaked %q", leaked)
+		}
+	}
+	// 非敏感连接名称（HTML 实体）仍保留结构信息，不被误删
+	if !strings.Contains(scrubV4, "&#50;&#95;&#73;&#78;&#84;&#69;&#82;&#78;&#69;&#84;") {
+		t.Fatalf("ScrubCaptureBytes(wanV4) over-scrubbed non-sensitive connection name")
+	}
+
+	// 未知标签下含 HTML 实体编码 IPv4 亦被兜底脱敏
+	unknownCell := []byte(`<table><tr><td>CustomAddr</td><td>&#50;&#48;&#51;&#46;&#48;&#46;&#49;&#49;&#51;&#46;&#57;&#57;</td></tr></table>`)
+	scrubUnknown := string(ScrubCaptureBytes(unknownCell))
+	if strings.Contains(scrubUnknown, "&#50;&#48;&#51;") || !strings.Contains(scrubUnknown, "[scrubbed]") {
+		t.Fatalf("expected unknown-label entity-encoded IPv4 to be scrubbed, got: %s", scrubUnknown)
+	}
 }

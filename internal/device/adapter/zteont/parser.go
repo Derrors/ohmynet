@@ -28,10 +28,16 @@ var (
 	gchTransferRe    = regexp.MustCompile(`Transfer_meaning\(\s*['"]([^'"]{1,64})['"]\s*,\s*['"]([^'"]{0,256})['"]\s*\)`)
 	gchInputValRe    = regexp.MustCompile(`(?i)id\s*=\s*["'](Frm_[A-Za-z0-9_]{1,64})["'][^>]*value\s*=\s*["']([^"']{0,256})["']`)
 	gchTableKVRe     = regexp.MustCompile(`(?is)<(?:td|th)[^>]*>\s*([^<]{1,64})\s*</(?:td|th)>\s*<td[^>]*>\s*([^<]{0,256})\s*</td>`)
+	gchTableInputRe  = regexp.MustCompile(`(?is)<(?:td|th)[^>]*>\s*([^<]{1,64})\s*</(?:td|th)>\s*<td[^>]*>\s*<input\b[^>]*\bvalue\s*=\s*["']([^"']{0,256})["'][^>]*>\s*</td>`)
 	gchElemIDTextRe  = regexp.MustCompile(`(?is)<(?:td|span|div|font)\b[^>]*\bid\s*=\s*["'](Frm_[A-Za-z0-9_]{1,64})["'][^>]*>\s*([^<]{0,256})\s*</(?:td|span|div|font)>`)
-	gchSetFontRe     = regexp.MustCompile(`(?i)setFont\(\s*['"](Frm_[A-Za-z0-9_]{1,64})['"]\s*,\s*['"]([^'"]{1,128})['"]\s*\)`)
-	gchJSInnerHTMLRe = regexp.MustCompile(`(?i)(?:getElementById|getObj)\(\s*['"](Frm_[A-Za-z0-9_]{1,64})['"]\s*\)\s*\.innerHTML\s*=\s*['"]([^'"]{1,128})['"]`)
+	gchSetFontRe     = regexp.MustCompile(`(?i)setFont\(\s*['"]((?:Frm|Fnt)_[A-Za-z0-9_]{1,64})['"]\s*,\s*['"]([^'"]{1,128})['"]\s*\)`)
+	gchJSInnerHTMLRe = regexp.MustCompile(`(?i)(?:getElementById|getObj)\(\s*['"]((?:Frm|Fnt)_[A-Za-z0-9_]{1,64})['"]\s*\)\s*\.innerHTML\s*=\s*['"]([^'"]{1,128})['"]`)
 	gchModelVarRe    = regexp.MustCompile(`(?i)\bvar\s+modelName\s*=\s*["']([^"']{1,128})["']`)
+	gchLosInfoVarRe  = regexp.MustCompile(`(?i)\bvar\s+LosInfo\s*=\s*["'](\d+)["']`)
+	gchRxPowerVarRe  = regexp.MustCompile(`(?i)\bvar\s+RxPower\s*=\s*["']([-+]?\d+(?:\.\d+)?)["']`)
+	gchTxPowerVarRe  = regexp.MustCompile(`(?i)\bvar\s+TxPower\s*=\s*["']([-+]?\d+(?:\.\d+)?)["']`)
+	gchPowerDiv10kRe = regexp.MustCompile(`(?i)(?:RxPower|TxPower)\s*/\s*10000\b`)
+	gchPonUpCase2Re  = regexp.MustCompile(`(?is)case\s*["']2["']\s*:\s*\{?\s*setFont\(\s*["']Fnt_PonUpTime["']\s*,\s*["'](\d+)["']\s*\)`)
 	gchIndexedKey    = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*?)(\d+)$`)
 	gchTableBlockRe  = regexp.MustCompile(`(?is)<table\b[^>]*>.*?</table>`)
 	uptimeHMSRe      = regexp.MustCompile(`(\d+)\s*:\s*(\d+)\s*:\s*(\d+)`)
@@ -39,7 +45,7 @@ var (
 	floatExtract     = regexp.MustCompile(`[-+]?\d+(?:\.\d+)?`)
 
 	// qa.md A1 #3、review-ont-1 #5、qa.md A4 #5、A5 & A6 #3：落盘前强制脱敏的敏感字段名与值形态规则（含 PPPoE 用户名、序列号、LOID、MAC、IP/前缀/网关/DNS）。
-	captureSensitiveKeyRe    = regexp.MustCompile(`(?i)pass|pwd|psk|key|secret|token|checktoken|randomnum|username|user_name|pppoe_?user|ppp_?user|pppoe_?name|ppp_?name|dial_?user|broadband_?user|account_?name|login_?user|auth_?user|user_?id|userid|acct|loid|serial|gpon_?sn|pon_?sn|dev_?sn|product_?sn|dev_?id|device_?id|equip_?id|sn$|macaddr|mac_addr|_mac$|^mac$|wan_?ip|ip_?addr|ipv4|ipv6|gateway|dns|prefix|序列号|设备标识|逻辑标识|宽带账号|宽带用户名|上网账号|接入账号|认证账号|拨号账号|拨号用户名|pppoe账号|pppoe用户名|用户名|mac地址|ip地址|网关|默认网关|前缀`)
+	captureSensitiveKeyRe    = regexp.MustCompile(`(?i)pass|pwd|psk|key|secret|token|checktoken|randomnum|username|user_name|pppoe_?user|ppp_?user|pppoe_?name|ppp_?name|dial_?user|broadband_?user|account_?name|login_?user|auth_?user|user_?id|userid|acct|loid|serial|gpon_?sn|pon_?sn|dev_?sn|product_?sn|dev_?id|device_?id|equip_?id|sn$|macaddr|mac_addr|_mac$|^mac$|^ip$|^gua$|wan_?ip|ip_?addr|ipv4|ipv6|gateway|dns|prefix|序列号|设备标识|逻辑标识|宽带账号|宽带用户名|上网账号|接入账号|认证账号|拨号账号|拨号用户名|pppoe账号|pppoe用户名|用户名|mac地址|ip地址|网关|默认网关|前缀`)
 	captureParaPairRe        = regexp.MustCompile(`(?is)(<ParaName>\s*([^<]{1,128}?)\s*</ParaName>\s*<ParaValue>)([^<]*)(</ParaValue>)`)
 	captureXMLTagRe          = regexp.MustCompile(`(?is)<([A-Za-z_][A-Za-z0-9_.:-]{0,127})>([^<]*)</([A-Za-z_][A-Za-z0-9_.:-]{0,127})>`)
 	captureTransferRe        = regexp.MustCompile(`(?is)(Transfer_meaning\(\s*['"]([^'"]{1,128})['"]\s*,\s*['"])([^'"]*)(['"]\s*\))`)
@@ -125,6 +131,34 @@ func cleanHTMLCellText(raw string) string {
 	return strings.TrimSpace(s)
 }
 
+// containsSensitiveLiteral 检测经 HTML 实体解码后的字符串是否包含 MAC、序列号、PPPoE realm 或非回环 IPv4/IPv6，
+// 用于兜底脱敏以 HTML 数值实体编码（&#...;）存储的敏感单元格或表单值。
+func containsSensitiveLiteral(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	dec := cleanHTMLCellText(raw)
+	if captureMACLiteralRe.MatchString(dec) || captureZTESNLiteralRe.MatchString(dec) ||
+		captureOUISNLiteralRe.MatchString(dec) || capturePPPRealmLiteralRe.MatchString(dec) {
+		return true
+	}
+	for _, m := range captureIPv4LiteralRe.FindAllString(dec, 4) {
+		if addr, err := netip.ParseAddr(m); err == nil && addr.Is4() && !addr.IsUnspecified() && !addr.IsLoopback() && addr.As4()[0] != 255 {
+			return true
+		}
+	}
+	for _, m := range captureIPv6LiteralRe.FindAllString(dec, 4) {
+		addrPart := m
+		if slash := strings.IndexByte(m, '/'); slash >= 0 {
+			addrPart = m[:slash]
+		}
+		if addr, err := netip.ParseAddr(addrPart); err == nil && addr.Is6() && !addr.IsUnspecified() && !addr.IsLoopback() {
+			return true
+		}
+	}
+	return false
+}
+
 // ScrubCaptureBytes 在将光猫抓取的原始响应写入 .local/ 之前，
 // 按 qa.md A1 #3、review-ont-1 #5、qa.md A4 #5、A5 与 A6 #3 将名称匹配敏感规则的 XML、HTML、JSON 与 JS 赋值替换为 `[scrubbed]`。
 // 对非 UTF-8 的 GB2312/GB18030 页面先解码为 UTF-8，确保中文敏感表头（序列号/设备标识/逻辑标识/PPPoE 用户名等）可靠脱敏。
@@ -166,7 +200,10 @@ func ScrubCaptureBytes(raw []byte) []byte {
 
 	s = captureInputRe.ReplaceAllStringFunc(s, func(match string) string {
 		sub := captureInputRe.FindStringSubmatch(match)
-		if len(sub) != 5 || !captureSensitiveKeyRe.MatchString(strings.TrimSpace(sub[2])) {
+		if len(sub) != 5 {
+			return match
+		}
+		if !captureSensitiveKeyRe.MatchString(strings.TrimSpace(sub[2])) && !(strings.Contains(sub[3], "&#") && containsSensitiveLiteral(sub[3])) {
 			return match
 		}
 		return sub[1] + "[scrubbed]" + sub[4]
@@ -174,7 +211,10 @@ func ScrubCaptureBytes(raw []byte) []byte {
 
 	s = captureInputRevRe.ReplaceAllStringFunc(s, func(match string) string {
 		sub := captureInputRevRe.FindStringSubmatch(match)
-		if len(sub) != 5 || !captureSensitiveKeyRe.MatchString(strings.TrimSpace(sub[4])) {
+		if len(sub) != 5 {
+			return match
+		}
+		if !captureSensitiveKeyRe.MatchString(strings.TrimSpace(sub[4])) && !(strings.Contains(sub[2], "&#") && containsSensitiveLiteral(sub[2])) {
 			return match
 		}
 		return sub[1] + "[scrubbed]" + sub[3]
@@ -227,7 +267,7 @@ func ScrubCaptureBytes(raw []byte) []byte {
 		}
 		label := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sub[2]), ":"))
 		label = strings.TrimSuffix(label, "：")
-		if !captureSensitiveKeyRe.MatchString(label) {
+		if !captureSensitiveKeyRe.MatchString(label) && !(strings.Contains(sub[3], "&#") && containsSensitiveLiteral(sub[3])) {
 			return match
 		}
 		return sub[1] + "[scrubbed]" + sub[4]
@@ -238,7 +278,7 @@ func ScrubCaptureBytes(raw []byte) []byte {
 		if len(sub) != 5 {
 			return match
 		}
-		if !captureSensitiveKeyRe.MatchString(strings.TrimSpace(sub[2])) {
+		if !captureSensitiveKeyRe.MatchString(strings.TrimSpace(sub[2])) && !(strings.Contains(sub[3], "&#") && containsSensitiveLiteral(sub[3])) {
 			return match
 		}
 		return sub[1] + "[scrubbed]" + sub[4]
@@ -467,6 +507,12 @@ func parseGCHParamsFromText(text string) map[string]string {
 		v := cleanHTMLCellText(m[2])
 		put(k, v)
 	}
+	for _, m := range gchTableInputRe.FindAllStringSubmatch(text, 128) {
+		k := cleanHTMLCellText(m[1])
+		k = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(k, ":"), "："))
+		v := cleanHTMLCellText(m[2])
+		put(k, v)
+	}
 	return out
 }
 
@@ -627,6 +673,107 @@ func evalLockPair(leftStr, op, rightStr string) bool {
 	}
 }
 
+// ParseOpticalAndUptimeFromGCH 解析经典/运营商定制 ZTE .gch 上行光模块页（pon_status_link_info_t.gch）：
+//   - 显式依据页面脚本中的 /10000 换算公式解析 RxPower/TxPower（绝不对无公式整数做猜测，遵循 M4）；
+//   - 显式依据表头单位（微伏/微安/度）将供电电压换算为 V、偏置电流换算为 mA；
+//   - 仅读取 LoidState 状态枚举（0/1/2），绝不读取 PonLoid 或 LoidPasswd；
+//   - 若页面处于已注册已认证（LoidState=="2"）且包含 PON 连接时长 Fnt_PonUpTime，一并返回 UptimeStatus。
+func ParseOpticalAndUptimeFromGCH(data []byte) (*adapter.OpticalStatus, *adapter.UptimeStatus, []string) {
+	if len(data) == 0 {
+		return nil, nil, nil
+	}
+	text := decodeONTHTMLToUTF8(data)
+	kv := parseGCHParamsFromText(text)
+
+	// 针对明确标注「微伏」「微安」的表头补齐显式单位，避免按无单位原始值误判。
+	for k, v := range kv {
+		if strings.Contains(k, "电压") && (strings.Contains(k, "微伏") || strings.Contains(strings.ToLower(k), "uv")) {
+			kv["Frm_Volt"] = v + " uV"
+		}
+		if strings.Contains(k, "电流") && (strings.Contains(k, "微安") || strings.Contains(strings.ToLower(k), "ua")) {
+			kv["Frm_Current"] = v + " uA"
+		}
+	}
+
+	opt, warnings := ParseOpticalFromParams(kv)
+	if opt == nil {
+		opt = &adapter.OpticalStatus{}
+	}
+	foundAny := opt.PONStatus != "" || opt.PONRegistered != nil || opt.RxPowerDBm != nil ||
+		opt.TxPowerDBm != nil || opt.TemperatureC != nil || opt.VoltageV != nil || opt.BiasCurrentMA != nil
+
+	// 检测 LosInfo（光路中断标志）与显式 /10000 缩放的 RxPower/TxPower JS 变量。
+	losActive := false
+	if m := gchLosInfoVarRe.FindStringSubmatch(text); len(m) == 2 && m[1] == "1" {
+		losActive = true
+		reg := false
+		opt.PONStatus = "光路中断(LOS)"
+		opt.PONRegistered = &reg
+		opt.RxPowerDBm = nil
+		opt.TxPowerDBm = nil
+		foundAny = true
+	}
+	if !losActive && gchPowerDiv10kRe.MatchString(text) {
+		if opt.RxPowerDBm == nil {
+			if m := gchRxPowerVarRe.FindStringSubmatch(text); len(m) == 2 {
+				if raw, err := strconv.ParseFloat(m[1], 64); err == nil && !math.IsNaN(raw) && !math.IsInf(raw, 0) {
+					v := math.Round((raw/10000.0)*100) / 100
+					opt.RxPowerDBm = &v
+					foundAny = true
+				}
+			}
+		}
+		if opt.TxPowerDBm == nil {
+			if m := gchTxPowerVarRe.FindStringSubmatch(text); len(m) == 2 {
+				if raw, err := strconv.ParseFloat(m[1], 64); err == nil && !math.IsNaN(raw) && !math.IsInf(raw, 0) {
+					v := math.Round((raw/10000.0)*100) / 100
+					opt.TxPowerDBm = &v
+					foundAny = true
+				}
+			}
+		}
+	}
+
+	// 仅读取 LoidState 状态枚举（0/1/2），严禁读取 PonLoid/LoidPasswd。
+	loidState := strings.TrimSpace(kv["LoidState"])
+	if !losActive && loidState != "" && opt.PONStatus == "" {
+		switch loidState {
+		case "2":
+			reg := true
+			opt.PONStatus = "已注册已认证"
+			opt.PONRegistered = &reg
+			foundAny = true
+		case "1":
+			reg := false
+			opt.PONStatus = "已注册未认证"
+			opt.PONRegistered = &reg
+			foundAny = true
+		case "0":
+			reg := false
+			opt.PONStatus = "未注册未认证"
+			opt.PONRegistered = &reg
+			foundAny = true
+		}
+	}
+
+	// 若页面在已注册已认证状态（case "2"）提供 PON 连接时长（Fnt_PonUpTime，单位秒），提取为 UptimeStatus。
+	var uptime *adapter.UptimeStatus
+	if loidState == "2" {
+		if m := gchPonUpCase2Re.FindStringSubmatch(text); len(m) == 2 {
+			if secs, err := strconv.ParseUint(m[1], 10, 64); err == nil && secs > 0 {
+				uptime = &adapter.UptimeStatus{UptimeSeconds: &secs}
+			}
+		}
+	}
+
+	if !foundAny {
+		return nil, uptime, warnings
+	}
+	// 对本次补充解析出的 RxPower/TxPower 再次执行物理范围校验（§4.3 #3）。
+	warnings = append(warnings, adapter.ValidateOpticalRanges(opt)...)
+	return opt, uptime, warnings
+}
+
 // ParseOpticalFromParams 从通用 ZTE 键值表提取光模块与 PON 状态，执行 M4 单位换算、M7 字符串清洗截断与 §4.3 #3 物理范围校验。
 func ParseOpticalFromParams(params map[string]string) (*adapter.OpticalStatus, []string) {
 	if len(params) == 0 {
@@ -737,19 +884,19 @@ func ParseWANStatusFromParams(params map[string]string) *adapter.WANStatus {
 	st := &adapter.WANStatus{}
 	found := false
 
-	if raw := firstParam(params, "ExternalIPAddress", "WanIPAddress", "WANIPv4", "IPv4Address", "IPAddress", "Frm_IPAddress", "IP地址", "IPv4地址"); raw != "" {
+	if raw := firstParam(params, "ExternalIPAddress", "WanIPAddress", "WANIPv4", "IPv4Address", "IPAddress", "Frm_IPAddress", "IP地址", "IPv4地址", "IP"); raw != "" {
 		if ip, ok := parseValidWANIP(raw, 4); ok {
 			st.IPv4 = ip
 			found = true
 		}
 	}
-	if raw := firstParam(params, "IPv6Address", "Gua1", "WanIPv6Address", "WANIPv6", "IPv6IPAddress", "Frm_IPv6Address", "IPv6地址", "IPv6全局地址", "IPv6单播地址"); raw != "" {
+	if raw := firstParam(params, "IPv6Address", "Gua1", "GUA", "WanIPv6Address", "WANIPv6", "IPv6IPAddress", "Frm_IPv6Address", "IPv6地址", "IPv6全局地址", "IPv6单播地址"); raw != "" {
 		if ip, ok := parseValidWANIP(raw, 6); ok {
 			st.IPv6 = ip
 			found = true
 		}
 	}
-	if raw := firstParam(params, "IPv6Prefix", "Prefix", "PDPrefix", "IPv6PD", "PrefixDelegation", "GuaPrefix", "Frm_IPv6Prefix", "IPv6前缀", "前缀", "PD前缀", "IPv6地址前缀"); raw != "" {
+	if raw := firstParam(params, "IPv6Prefix", "Prefix", "PDPrefix", "IPv6PD", "PrefixDelegation", "GuaPrefix", "Frm_IPv6Prefix", "IPv6前缀", "获取前缀", "前缀", "PD前缀", "IPv6地址前缀"); raw != "" {
 		if pfx, ok := parseValidWANIPv6Prefix(raw); ok {
 			st.IPv6Prefix = pfx
 			found = true
@@ -759,12 +906,18 @@ func ParseWANStatusFromParams(params map[string]string) *adapter.WANStatus {
 		if gw, ok := parseValidWANIP(raw, 4); ok {
 			st.Gateway = gw
 			found = true
-		}
-	}
-	if raw := firstParam(params, "IPv6Gateway", "Gateway6", "IPv6DefaultGateway", "GateWay6", "Frm_IPv6Gateway", "IPv6默认网关", "IPv6网关"); raw != "" {
-		if gw6, ok := parseValidWANIPv6Gateway(raw); ok {
+		} else if gw6, ok := parseValidWANIPv6Gateway(raw); ok {
+			// IPv6 WAN 页的表头同样使用「网关」一词，按地址族分发到 IPv6Gateway。
 			st.IPv6Gateway = gw6
 			found = true
+		}
+	}
+	if st.IPv6Gateway == "" {
+		if raw := firstParam(params, "IPv6Gateway", "Gateway6", "IPv6DefaultGateway", "GateWay6", "Frm_IPv6Gateway", "IPv6默认网关", "IPv6网关"); raw != "" {
+			if gw6, ok := parseValidWANIPv6Gateway(raw); ok {
+				st.IPv6Gateway = gw6
+				found = true
+			}
 		}
 	}
 	if raw := firstParam(params, "ConnStatus", "ConnectionStatus", "WanConnStatus", "ConnectionState", "IPv6ConnStatus", "Frm_ConnStatus", "连接状态", "IPv4连接状态", "IPv6连接状态"); raw != "" {
@@ -773,7 +926,7 @@ func ParseWANStatusFromParams(params map[string]string) *adapter.WANStatus {
 			found = true
 		}
 	}
-	if raw := firstParam(params, "ConnType", "ConnectionType", "AddressingType", "TransType", "LinkMode", "AccessMode", "Frm_ConnType", "连接类型", "连接模式", "封装类型", "IP获取方式", "地址获取方式"); raw != "" {
+	if raw := firstParam(params, "ConnType", "ConnectionType", "AddressingType", "TransType", "LinkMode", "AccessMode", "Frm_ConnType", "模式", "连接类型", "连接模式", "封装类型", "IP获取方式", "地址获取方式", "GUA获取方式"); raw != "" {
 		if clean := redact.SanitizeDisplayString(raw, maxPageStringLen); clean != "" {
 			st.ConnectionType = clean
 			found = true
@@ -871,19 +1024,28 @@ func ParseWANStatusFromGCH(data []byte) (*adapter.WANStatus, []string) {
 		grouped[idx][base] = v
 	}
 
+	// 仅统计包含有效 WAN 描述符或白名单 WAN 字段的索引分组，防止 DNS1/DNS2/DNS3 等辅助键被误判为多个 WAN 实例。
+	var validIdxOrder []string
+	for _, idx := range idxOrder {
+		grp := grouped[idx]
+		if wanInstanceDescriptor(grp) != "" || ParseWANStatusFromParams(grp) != nil {
+			validIdxOrder = append(validIdxOrder, idx)
+		}
+	}
+
 	var instances []map[string]string
-	if len(grouped) >= 2 {
+	if len(validIdxOrder) >= 2 {
 		// 按数字升序排列实例，保证确定性
-		for i := 0; i < len(idxOrder); i++ {
-			for j := i + 1; j < len(idxOrder); j++ {
-				ai, _ := strconv.Atoi(idxOrder[i])
-				aj, _ := strconv.Atoi(idxOrder[j])
+		for i := 0; i < len(validIdxOrder); i++ {
+			for j := i + 1; j < len(validIdxOrder); j++ {
+				ai, _ := strconv.Atoi(validIdxOrder[i])
+				aj, _ := strconv.Atoi(validIdxOrder[j])
 				if aj < ai {
-					idxOrder[i], idxOrder[j] = idxOrder[j], idxOrder[i]
+					validIdxOrder[i], validIdxOrder[j] = validIdxOrder[j], validIdxOrder[i]
 				}
 			}
 		}
-		for _, idx := range idxOrder {
+		for _, idx := range validIdxOrder {
 			instances = append(instances, grouped[idx])
 		}
 	} else {
@@ -957,7 +1119,7 @@ func selectInternetWANInstance(instances []map[string]string) (map[string]string
 
 func wanInstanceDescriptor(inst map[string]string) string {
 	parts := make([]string, 0, 4)
-	for _, k := range []string{"ServList", "ServiceList", "WANCName", "WanName", "ConnName", "Name", "ServiceType", "Mode", "ConnType", "连接名称", "业务类型", "WAN名称", "服务类型"} {
+	for _, k := range []string{"ServList", "ServiceList", "WANCName", "WanName", "ConnName", "Name", "ServiceType", "Mode", "ConnType", "PPP", "连接名称", "业务类型", "WAN名称", "服务类型"} {
 		if v := firstParam(inst, k); v != "" {
 			parts = append(parts, strings.ToUpper(v))
 		}
@@ -985,7 +1147,7 @@ func isExplicitNonInternetWANInstance(inst map[string]string) bool {
 
 func isWANConnected(state string) bool {
 	s := strings.ToLower(strings.TrimSpace(state))
-	return s == "connected" || s == "up" || strings.Contains(s, "已连接")
+	return s == "connected" || s == "up" || s == "连接" || strings.Contains(s, "已连接")
 }
 
 func firstParam(params map[string]string, keys ...string) string {
@@ -1115,8 +1277,10 @@ func parseVoltageV(raw string) (float64, bool) {
 		return 0, false
 	}
 	lower := strings.ToLower(raw)
-	// 若明确为 mV（如 3300 mV）或原始 mV 整数（如 3300）则换算为 V
-	if strings.Contains(lower, "mv") {
+	// 显式区分 µV/微伏（如 3304000 uV -> 3.304 V）与 mV/毫伏（如 3300 mV -> 3.3 V）
+	if strings.Contains(lower, "uv") || strings.Contains(lower, "µv") || strings.Contains(lower, "μv") || strings.Contains(raw, "微伏") {
+		v = v / 1000000.0
+	} else if strings.Contains(lower, "mv") || strings.Contains(raw, "毫伏") {
 		v = v / 1000.0
 	} else if !strings.Contains(lower, "v") && v >= 1000 && v <= 6000 {
 		v = v / 1000.0
@@ -1134,7 +1298,7 @@ func parseBiasCurrentMA(raw string) (float64, bool) {
 		return 0, false
 	}
 	lower := strings.ToLower(raw)
-	if strings.Contains(lower, "ua") || strings.Contains(lower, "µa") || strings.Contains(lower, "μa") {
+	if strings.Contains(lower, "ua") || strings.Contains(lower, "µa") || strings.Contains(lower, "μa") || strings.Contains(raw, "微安") {
 		v = v / 1000.0
 	}
 	return math.Round(v*100) / 100, true

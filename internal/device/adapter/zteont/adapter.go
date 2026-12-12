@@ -849,19 +849,21 @@ func readGCHTemplateStatusPages(ctx context.Context, cli *whitelistedClient, sna
 		return resp, false, nil
 	}
 
-	// 1. PON 与光功率状态页
+	// 1. PON 与光功率状态页（显式按页面 /10000 与 微伏/微安 单位解析，支持 PON 连接时长）
 	optResp, budgetStopped, err := fetchStrict(epOptical)
 	if err != nil {
 		return err
 	}
 	if !budgetStopped {
 		subpageReadOK++
-		kv := ParseGCHParams(optResp.Body)
-		opt, optWarnings := ParseOpticalFromParams(kv)
+		opt, ponUptime, optWarnings := ParseOpticalAndUptimeFromGCH(optResp.Body)
 		snap.Warnings = append(snap.Warnings, optWarnings...)
 		if opt != nil {
 			snap.Optical = opt
 			snap.ResolvedEndpoints["optical"] = epOptical
+		}
+		if ponUptime != nil && snap.Uptime == nil {
+			snap.Uptime = ponUptime
 		}
 
 		// 2. IPv4 WAN 连接信息页（严格白名单字段）
