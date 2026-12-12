@@ -229,7 +229,7 @@ access: public              # public | basic_auth | lan_only
 | `ipv6` | AAAA → NAS 的 IPv6（跟随前缀变化） | 直连 ingress 的非标端口 | 有公网 IPv6，且路由器放行 IPv6 入站 |
 | `frp` | A（以及 VPS 支持时的 AAAA）→ VPS | frps → frpc → ingress | 总是可用 |
 | `hybrid` | A → VPS，AAAA → NAS | IPv6 访客直连，IPv4 访客走 frp | 端口必须一致；适合省 VPS 带宽 |
-| `port_forward` | A → 公网 IPv4 | 通过 UPnP 映射端口 | 诊断结果为有公网 IPv4 且无双重 NAT（参考环境不可用，UI 会显示原因） |
+| `port_forward` | A → 公网 IPv4 | 通过 UPnP 把 WAN 端口映射到 NAS 上 ingress 的 direct 端口（只 TCP，有限租期自动续租） | 诊断结果为有公网 IPv4 且无双重 NAT（参考环境不可用，UI 会显示原因） |
 
 每个策略都会附带的**联动**：
 
@@ -238,7 +238,7 @@ access: public              # public | basic_auth | lan_only
 3. **mihomo TUN**：frps 的 IP 写入 `tun.route-exclude-address`。
 4. **流量分析**：这个域名在流量页面上标注为「自有服务」。
 
-**组合约束**：`passthrough`/`none` 只用于 `frp` 策略，此时 frpc 直连后端、不经过 ingress，只能 `public`；`lan_only` 不能用于 `frp`。**执行顺序**：创建时 ACME → ingress → frp → DNS，删除时反向；任一步失败按逆序回滚。mihomo 联动在 Apply 成功后通过托管块的所有者同步生成待确认的变更，不进入 Exposure 的回滚链。**`auto`** 在生成 Plan 时根据环境画像选定具体策略并记录理由，之后不自动切换：IPv6 直连可用、且确认可达的直连端口中有一个与 frps vhost 端口一致时选 `hybrid`；端口不一致时选 `frp`；只有一条路径可用时选那一条。已有覆盖该域名的有效证书时直接复用。
+**组合约束**：`passthrough`/`none` 只用于 `frp` 策略，此时 frpc 直连后端、不经过 ingress，只能 `public`；`lan_only` 不能用于 `frp`。**执行顺序**：创建时 ACME → ingress → frp → DNS，删除时反向；任一步失败按逆序回滚。mihomo 联动在 Apply 成功后通过托管块的所有者同步生成待确认的变更，不进入 Exposure 的回滚链。**`auto`** 在生成 Plan 时根据环境画像选定具体策略并记录理由，之后不自动切换：IPv6 直连可用、且确认可达的直连端口中有一个与 frps vhost 端口一致时选 `hybrid`；端口不一致时选 `frp`；只有一条路径可用时选那一条。已有覆盖该域名的有效证书时直接复用。port_forward 只用 acme，access 只能是 public 或 basic_auth；创建时 ACME → ingress → 端口映射 → DNS。auto 不会选择 port_forward，必须显式指定。端口映射写入路由器前，实时确认路由器 WAN 为公网 IPv4 且与公网出口一致，否则拒绝；ohmynet 只删除描述为自己的映射。
 
 ### 5.7 tunnel：frp
 
@@ -324,7 +324,7 @@ ingress / frpc（进程内）──► 入站流量计数 ──► aggregator�
 
 | 适配器 | 能力 | 阶段 |
 |---|---|---|
-| `upnp-igd`（通用） | `wan_status`、`port_mapping` | M1 起（netdiag 先用，端口映射以后用） |
+| `upnp-igd`（通用） | `wan_status`、`port_mapping` | M1（netdiag 只读）；M6b 端口映射 |
 | `discovery`（通用） | ARP/NDP 邻居表（netlink）、mDNS、SSDP、OUI 厂商识别；结合 mihomo 连接的来源 IP | M5 |
 | `zte-ont-web`（插件） | 光猫只读：PON 状态、光功率、WAN 地址、在线时长 | M5 |
 | `zte-router-web`（插件） | 客户端列表、DHCP 静态分配 | M5 之后，可选 |
