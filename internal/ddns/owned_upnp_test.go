@@ -14,8 +14,8 @@ import (
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
-	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/upnp"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -24,8 +24,8 @@ type mutableUPnPClient struct {
 	ip string
 }
 
-func (m *mutableUPnPClient) DiscoverAndQuery(_ context.Context) (*netdiag.RouterReport, error) {
-	return &netdiag.RouterReport{Discovered: true, IsDefaultGateway: true, WANIPv4: m.ip}, nil
+func (m *mutableUPnPClient) DiscoverAndQuery(_ context.Context) (*upnp.RouterReport, error) {
+	return &upnp.RouterReport{Discovered: true, IsDefaultGateway: true, WANIPv4: m.ip}, nil
 }
 
 func (m *mutableUPnPClient) ExternalIPv4(_ context.Context) (netip.Addr, error) {

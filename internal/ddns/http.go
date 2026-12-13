@@ -79,7 +79,7 @@ func (s *Service) handleCreateProvider(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.CreateProvider(e.Request.Context(), actorID(e), e.RealIP(), in)
+	item, err := s.CreateProvider(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return writeDDNSError(e, err)
 	}
@@ -92,7 +92,7 @@ func (s *Service) handleUpdateProvider(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.UpdateProvider(e.Request.Context(), actorID(e), e.RealIP(), id, in)
+	item, err := s.UpdateProvider(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
 		return writeDDNSError(e, err)
 	}
@@ -101,7 +101,7 @@ func (s *Service) handleUpdateProvider(e *core.RequestEvent) error {
 
 func (s *Service) handleDeleteProvider(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
-	if err := s.DeleteProvider(e.Request.Context(), actorID(e), e.RealIP(), id); err != nil {
+	if err := s.DeleteProvider(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id); err != nil {
 		return writeDDNSError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
@@ -109,7 +109,7 @@ func (s *Service) handleDeleteProvider(e *core.RequestEvent) error {
 
 func (s *Service) handleValidateProvider(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
-	if err := s.ValidateProvider(e.Request.Context(), actorID(e), e.RealIP(), id); err != nil {
+	if err := s.ValidateProvider(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return e.NotFoundError("dns provider not found", nil)
 		}
@@ -231,7 +231,7 @@ func (s *Service) handleCreateIPSource(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.CreateIPSource(e.Request.Context(), actorID(e), e.RealIP(), in)
+	item, err := s.CreateIPSource(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return writeDDNSError(e, err)
 	}
@@ -244,7 +244,7 @@ func (s *Service) handleUpdateIPSource(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.UpdateIPSource(e.Request.Context(), actorID(e), e.RealIP(), id, in)
+	item, err := s.UpdateIPSource(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
 		return writeDDNSError(e, err)
 	}
@@ -253,7 +253,7 @@ func (s *Service) handleUpdateIPSource(e *core.RequestEvent) error {
 
 func (s *Service) handleDeleteIPSource(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
-	if err := s.DeleteIPSource(e.Request.Context(), actorID(e), e.RealIP(), id); err != nil {
+	if err := s.DeleteIPSource(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id); err != nil {
 		return writeDDNSError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
@@ -299,7 +299,7 @@ func (s *Service) handlePatchRecordEnabled(e *core.RequestEvent) error {
 		return e.BadRequestError("\"enabled\" must be a boolean", nil)
 	}
 
-	item, err := s.SetRecordEnabled(e.Request.Context(), actorID(e), e.RealIP(), id, enabled)
+	item, err := s.SetRecordEnabled(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, enabled)
 	if err != nil {
 		return writeDDNSError(e, err)
 	}
@@ -311,7 +311,7 @@ func (s *Service) handleCreateRecordPlan(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	preview, err := s.PreviewCreatePlan(e.Request.Context(), actorID(e), in)
+	preview, err := s.PreviewCreatePlan(e.Request.Context(), auth.ActorFromEvent(e), in)
 	if err != nil {
 		return writeDDNSError(e, err)
 	}
@@ -326,7 +326,7 @@ func (s *Service) handleRecordPlan(e *core.RequestEvent) error {
 			return e.BadRequestError("invalid request body", nil)
 		}
 	}
-	preview, err := s.PreviewRecordPlan(e.Request.Context(), actorID(e), id, req)
+	preview, err := s.PreviewRecordPlan(e.Request.Context(), auth.ActorFromEvent(e), id, req)
 	if err != nil {
 		return writeDDNSError(e, err)
 	}
@@ -335,7 +335,7 @@ func (s *Service) handleRecordPlan(e *core.RequestEvent) error {
 
 func (s *Service) handleApplyPlan(e *core.RequestEvent) error {
 	planID := e.Request.PathValue("id")
-	resp, err := s.ApplyPlan(e.Request.Context(), actorID(e), e.RealIP(), planID)
+	resp, err := s.ApplyPlan(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), planID)
 	if err != nil {
 		if resp != nil && resp.LocalPersistFailed {
 			return e.JSON(http.StatusInternalServerError, map[string]any{
@@ -353,18 +353,11 @@ func (s *Service) handleApplyPlan(e *core.RequestEvent) error {
 
 func (s *Service) handleSyncRecord(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
-	resp, err := s.SyncRecord(e.Request.Context(), actorID(e), e.RealIP(), id)
+	resp, err := s.SyncRecord(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id)
 	if err != nil {
 		return writeDDNSError(e, err)
 	}
 	return e.JSON(http.StatusOK, resp)
-}
-
-func actorID(e *core.RequestEvent) string {
-	if e.Auth != nil {
-		return e.Auth.Id
-	}
-	return "unknown"
 }
 
 func writeDDNSError(e *core.RequestEvent, err error) error {

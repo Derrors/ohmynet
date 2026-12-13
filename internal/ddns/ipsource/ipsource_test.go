@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
-	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/upnp"
 )
 
 type stubSysNet struct {
@@ -64,8 +64,8 @@ type stubUPnP struct {
 	ip netip.Addr
 }
 
-func (u stubUPnP) DiscoverAndQuery(context.Context) (*netdiag.RouterReport, error) {
-	return &netdiag.RouterReport{Discovered: true, WANIPv4: u.ip.String()}, nil
+func (u stubUPnP) DiscoverAndQuery(context.Context) (*upnp.RouterReport, error) {
+	return &upnp.RouterReport{Discovered: true, WANIPv4: u.ip.String()}, nil
 }
 func (u stubUPnP) ExternalIPv4(context.Context) (netip.Addr, error) { return u.ip, nil }
 

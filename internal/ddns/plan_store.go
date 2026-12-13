@@ -3,12 +3,15 @@ package ddns
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"sync"
+	"errors"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 )
+
+const ddnsPlanStoreMaxEntries = 128
 
 // PendingPlan 保存在内存中的待确认预览计划（默认有效期 10 分钟、单次执行、绑定创建用户）。
 type PendingPlan struct {
@@ -31,10 +34,8 @@ type PendingPlan struct {
 }
 
 type planStore struct {
-	mu    sync.Mutex
-	ttl   time.Duration
-	now   func() time.Time
-	plans map[string]*PendingPlan
+	active *planstore.Store[*PendingPlan]
+	used   *planstore.Store[string] // planID -> CreatedBy，用于在短窗口内将重复执行区分返回 409 ErrPlanAlreadyUsed
 }
 
 func newPlanStore(ttl time.Duration, nowFn func() time.Time) *planStore {
@@ -45,88 +46,76 @@ func newPlanStore(ttl time.Duration, nowFn func() time.Time) *planStore {
 		nowFn = time.Now
 	}
 	return &planStore{
-		ttl:   ttl,
-		now:   nowFn,
-		plans: make(map[string]*PendingPlan),
+		active: planstore.New[*PendingPlan](planstore.Config[*PendingPlan]{
+			TTL:        ttl,
+			MaxEntries: ddnsPlanStoreMaxEntries,
+			Now:        nowFn,
+		}),
+		used: planstore.New[string](planstore.Config[string]{
+			TTL:        ttl + time.Minute,
+			MaxEntries: ddnsPlanStoreMaxEntries,
+			Now:        nowFn,
+		}),
 	}
 }
 
 func (s *planStore) Put(p *PendingPlan) *PendingPlan {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now().UTC()
-	s.pruneLocked(now)
-
 	if p.ID == "" {
 		p.ID = newPlanID()
 	}
-	p.CreatedAt = now
-	p.ExpiresAt = now.Add(s.ttl)
 	if p.Plan != nil && p.Plan.ID == "" {
 		p.Plan.ID = p.ID
 	}
-	s.plans[p.ID] = p
+	entry := s.active.Put(p.ID, p.RecordID, p.CreatedBy, p)
+	p.CreatedAt = entry.CreatedAt
+	p.ExpiresAt = entry.ExpiresAt
 	return p
 }
 
-// CheckForApply 校验 Plan 存在性、归属用户、过期状态与是否已消费，并返回 Plan 快照（不立即标记消费，
-// 以便在远端漂移检查之前锁定与校验，或在 MarkUsed 中原子消费）。
+// InspectForApply 校验 Plan 存在性、归属用户、过期状态与是否已消费，并返回 Plan 快照（不立即标记消费，
+// 以便在远端漂移检查之前锁定与校验，或在 Consume 中原子消费）。
 func (s *planStore) InspectForApply(id, actor string) (*PendingPlan, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now().UTC()
-	s.pruneLocked(now)
-
-	p, ok := s.plans[id]
-	if !ok {
-		return nil, ErrNotFound
-	}
-	if p.CreatedBy != "" && actor != p.CreatedBy {
-		return nil, ErrPlanForbidden
-	}
-	if now.After(p.ExpiresAt) {
-		delete(s.plans, id)
-		return nil, ErrPlanExpired
-	}
-	if p.Used {
-		return nil, ErrPlanAlreadyUsed
-	}
-	cp := *p
-	return &cp, nil
-}
-
-// Consume 原子地将 Plan 标记为已消费，确保同一 Plan 即使在并发请求下也只能执行一次。
-func (s *planStore) Consume(id, actor string) (*PendingPlan, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now().UTC()
-	s.pruneLocked(now)
-
-	p, ok := s.plans[id]
-	if !ok {
-		return nil, ErrNotFound
-	}
-	if p.CreatedBy != "" && actor != p.CreatedBy {
-		return nil, ErrPlanForbidden
-	}
-	if now.After(p.ExpiresAt) {
-		delete(s.plans, id)
-		return nil, ErrPlanExpired
-	}
-	if p.Used {
-		return nil, ErrPlanAlreadyUsed
-	}
-	p.Used = true
-	cp := *p
-	return &cp, nil
-}
-
-func (s *planStore) pruneLocked(now time.Time) {
-	for id, p := range s.plans {
-		if now.After(p.ExpiresAt.Add(time.Minute)) {
-			delete(s.plans, id)
+	if entry, ok := s.active.PeekEntry(id); ok {
+		p := entry.Value
+		if p.CreatedBy != "" && actor != p.CreatedBy {
+			return nil, ErrPlanForbidden
 		}
+		cp := *p
+		return &cp, nil
 	}
+	if usedActor, ok := s.used.Peek(id); ok {
+		if usedActor != "" && actor != usedActor {
+			return nil, ErrPlanForbidden
+		}
+		return nil, ErrPlanAlreadyUsed
+	}
+	return nil, ErrNotFound
+}
+
+// Consume 原子地消费一条 Plan，确保同一 Plan 即使在并发请求下也只能执行一次。
+func (s *planStore) Consume(id, actor string) (*PendingPlan, error) {
+	p, err := s.active.ConsumeIf(id, actor, func(item *PendingPlan) error {
+		if item.CreatedBy != "" && actor != item.CreatedBy {
+			return ErrPlanForbidden
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, planstore.ErrActorMismatch) || errors.Is(err, ErrPlanForbidden) {
+			return nil, ErrPlanForbidden
+		}
+		if usedActor, ok := s.used.Peek(id); ok {
+			if usedActor != "" && actor != usedActor {
+				return nil, ErrPlanForbidden
+			}
+			return nil, ErrPlanAlreadyUsed
+		}
+		return nil, ErrNotFound
+	}
+	s.used.Put(id, p.RecordID, p.CreatedBy, p.CreatedBy)
+	cp := *p
+	cp.Used = true
+	return &cp, nil
 }
 
 func newPlanID() string {
