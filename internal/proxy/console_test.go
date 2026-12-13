@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +21,7 @@ import (
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"github.com/coder/websocket"
 )
 
 type stubRuntimeConsole struct {
@@ -36,6 +39,7 @@ type stubRuntimeConsole struct {
 	invalidateCacheCnt int
 	lastDelayURL       string
 	lastDelayTimeout   int
+	subscribeLogsFn    func(instanceID, level string) ([]proxy.ConsoleLogEntry, proxy.ConsoleLogSubscription, error)
 }
 
 func (s *stubRuntimeConsole) GetProxies(_ context.Context, _ string) (map[string]proxy.ConsoleProxyItem, error) {
@@ -154,7 +158,10 @@ func (s *stubRuntimeConsole) InvalidateConnectionsCache(_ string) {
 	s.invalidateCacheCnt++
 }
 
-func (s *stubRuntimeConsole) SubscribeLogs(_, _ string) ([]proxy.ConsoleLogEntry, proxy.ConsoleLogSubscription, error) {
+func (s *stubRuntimeConsole) SubscribeLogs(instanceID, level string) ([]proxy.ConsoleLogEntry, proxy.ConsoleLogSubscription, error) {
+	if s.subscribeLogsFn != nil {
+		return s.subscribeLogsFn(instanceID, level)
+	}
 	return nil, nil, errors.New("not implemented in stub")
 }
 
@@ -625,4 +632,117 @@ func TestConsoleLogTicketLifecycle(t *testing.T) {
 	_ = h.svc.RevokeConsoleUserIfTokenKeyChanged("u1", "tok2")
 	_ = h.svc.RevokeConsoleUser("u1")
 	_ = time.Millisecond
+}
+
+type noopConsoleLogSub struct {
+	ch   chan proxy.ConsoleLogEntry
+	once sync.Once
+}
+
+func (s *noopConsoleLogSub) C() <-chan proxy.ConsoleLogEntry { return s.ch }
+func (s *noopConsoleLogSub) Unsubscribe()                    { s.once.Do(func() { close(s.ch) }) }
+
+// TestConsoleLogsWSConcurrentSlotReservationPreventsAcceptRace 确定性验证控制台日志 WS 并发上限槽位预占：
+// 第 8 条连接暂停在 websocket.Accept 之后、登记 wsClients 之前时，第 9 条握手必须直接返回 HTTP 429，且关闭后槽位完整释放。
+func TestConsoleLogsWSConcurrentSlotReservationPreventsAcceptRace(t *testing.T) {
+	h := newConsoleTestHarness(t)
+	h.console.subscribeLogsFn = func(_, _ string) ([]proxy.ConsoleLogEntry, proxy.ConsoleLogSubscription, error) {
+		return []proxy.ConsoleLogEntry{}, &noopConsoleLogSub{ch: make(chan proxy.ConsoleLogEntry)}, nil
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.svc.ServeConsoleLogsWS(w, r, h.instanceID)
+	}))
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/proxy/instances/" + h.instanceID + "/console/logs/ws"
+
+	ctx := context.Background()
+	dialOne := func() (*websocket.Conn, *http.Response, error) {
+		tk, err := h.svc.IssueConsoleLogTicket("u-slot", "tok-slot", h.instanceID)
+		if err != nil {
+			t.Fatalf("IssueConsoleLogTicket: %v", err)
+		}
+		return websocket.Dial(ctx, wsURL+"?ticket="+tk.Ticket, &websocket.DialOptions{
+			HTTPClient: srv.Client(),
+			HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+		})
+	}
+
+	conns := make([]*websocket.Conn, 0, 8)
+	defer func() {
+		for _, c := range conns {
+			_ = c.CloseNow()
+		}
+	}()
+
+	for i := 0; i < 7; i++ {
+		c, _, err := dialOne()
+		if err != nil {
+			t.Fatalf("console log ws %d dial failed: %v", i+1, err)
+		}
+		conns = append(conns, c)
+	}
+
+	hookEntered := make(chan struct{})
+	releaseHook := make(chan struct{})
+	var hookOnce sync.Once
+	h.svc.SetConsoleWSAfterAcceptHook(func(_ string) {
+		hookOnce.Do(func() {
+			close(hookEntered)
+			<-releaseHook
+		})
+	})
+	defer h.svc.SetConsoleWSAfterAcceptHook(nil)
+
+	c8, _, err := dialOne()
+	if err != nil {
+		close(releaseHook)
+		t.Fatalf("console log ws 8 dial failed: %v", err)
+	}
+	conns = append(conns, c8)
+
+	select {
+	case <-hookEntered:
+	case <-time.After(3 * time.Second):
+		close(releaseHook)
+		t.Fatal("timed out waiting for conn 8 to enter wsAfterAcceptHook")
+	}
+
+	c9, resp9, err9 := dialOne()
+	if c9 != nil {
+		_ = c9.CloseNow()
+	}
+	if err9 == nil || resp9 == nil || resp9.StatusCode != http.StatusTooManyRequests {
+		close(releaseHook)
+		t.Fatalf("expected HTTP 429 for 9th console log WS while 8th is in Accept->register window, got resp=%v err=%v", resp9, err9)
+	}
+
+	close(releaseHook)
+	h.svc.SetConsoleWSAfterAcceptHook(nil)
+
+	// 读取第 8 条的首帧快照以确认其已完整登记，再关闭以验证槽位释放无泄漏。
+	rCtx, rCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer rCancel()
+	if _, _, err := c8.Read(rCtx); err != nil {
+		t.Fatalf("read snapshot frame from conn 8: %v", err)
+	}
+	_ = c8.Close(websocket.StatusNormalClosure, "bye")
+	conns = conns[:7]
+
+	// 等待服务端读协程清理完第 8 条后，新连接应能成功建立。
+	deadline := time.Now().Add(3 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		cRep, _, err := dialOne()
+		if err == nil {
+			conns = append(conns, cRep)
+			lastErr = nil
+			break
+		}
+		lastErr = err
+		time.Sleep(15 * time.Millisecond)
+	}
+	if lastErr != nil {
+		t.Fatalf("expected replacement console log WS after closing conn 8, got err=%v", lastErr)
+	}
 }
