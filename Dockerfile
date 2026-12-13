@@ -51,7 +51,7 @@ LABEL org.opencontainers.image.title="ohmynet" \
       org.opencontainers.image.revision="${COMMIT}" \
       org.opencontainers.image.created="${BUILD_TIME}" \
       org.opencontainers.image.source="https://github.com/Derrors/ohmynet" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="MIT"
 
 COPY --from=go-builder /out/ohmynet /usr/local/bin/ohmynet
 COPY LICENSE NOTICE /usr/local/share/ohmynet/

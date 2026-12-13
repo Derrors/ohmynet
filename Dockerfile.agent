@@ -38,7 +38,7 @@ LABEL org.opencontainers.image.title="ohmynet-agent" \
       org.opencontainers.image.revision="${COMMIT}" \
       org.opencontainers.image.created="${BUILD_TIME}" \
       org.opencontainers.image.source="https://github.com/Derrors/ohmynet" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="MIT"
 
 COPY --from=builder /out/ohmynet-agent /usr/local/bin/ohmynet-agent
 COPY LICENSE NOTICE /usr/local/share/ohmynet-agent/

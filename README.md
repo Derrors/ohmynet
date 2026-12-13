@@ -15,7 +15,7 @@
     <img src="https://img.shields.io/badge/platform-Linux%20amd64%20%C2%B7%20arm64-0063ff?style=flat&logo=linux&logoColor=white" alt="Platform: Linux amd64 and arm64">
     <img src="https://img.shields.io/badge/MCP-15%20read--only%20tools-7b61ff?style=flat" alt="MCP: 15 read-only tools">
     <img src="https://img.shields.io/badge/deploy-systemd%20%C2%B7%20Docker-0ea5e9?style=flat" alt="Deploy: systemd and Docker">
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-22c55e?style=flat" alt="License: Apache-2.0"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat" alt="License: MIT"></a>
   </p>
 
   <p>
@@ -194,10 +194,8 @@ For developers:
 
 ## Acknowledgements
 
-- Frontend design tokens, base UI components, layout structure, and traffic analytics ported from [neko-master](https://github.com/foru17/neko-master) (MIT, base commit `a45e01de4f78`).
-- Proxy subscription parsing, node deduplication workflow, and compiler test cases adapted from [neko-cube](https://github.com/serenader2014/neko-cube) (MIT, base commit `1f1b2ba73446`).
-- Built with [PocketBase](https://github.com/pocketbase/pocketbase), [frp](https://github.com/fatedier/frp), [lego](https://github.com/go-acme/lego), and [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk). Full third-party notices are listed in [NOTICE](NOTICE).
+Built with [PocketBase](https://github.com/pocketbase/pocketbase), [frp](https://github.com/fatedier/frp), [lego](https://github.com/go-acme/lego), and [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk).
 
 ## License
 
-[Apache-2.0](LICENSE).
+[MIT](LICENSE). Third-party components and their notices are listed in [NOTICE](NOTICE).
