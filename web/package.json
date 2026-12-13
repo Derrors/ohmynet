@@ -35,7 +35,7 @@
     "d3-scale": "^4.0.3",
     "date-fns": "^4.4.0",
     "i18next": "^26.3.4",
-    "lucide-react": "^0.562.0",
+    "lucide-react": "^1.89.0",
     "radix-ui": "^1.4.3",
     "react": "^19.2.0",
     "react-day-picker": "^10.0.2",
