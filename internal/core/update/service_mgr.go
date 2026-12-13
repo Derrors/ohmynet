@@ -1,0 +1,154 @@
+package update
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+// DefaultHealthCheckTimeout 为升级后健康检查等待超时（M8 §5.4）。
+const DefaultHealthCheckTimeout = 60 * time.Second
+
+// ServiceManager 抽象服务的启停与健康检查，生产实现为 systemd，单元测试可替换为假实现（M8 §5.7）。
+type ServiceManager interface {
+	Stop(ctx context.Context) error
+	Start(ctx context.Context) error
+	HealthCheck(ctx context.Context, expectedVersion string, timeout time.Duration) error
+}
+
+// SystemdServiceManager 通过 systemctl 管理 ohmynet.service，并轮询 /api/health 验证目标版本。
+type SystemdServiceManager struct {
+	UnitName     string
+	HealthURL    string
+	HTTPClient   *http.Client
+	PollInterval time.Duration
+}
+
+// HealthURLFromListenAddr 根据 OHMYNET_LISTEN 推导本机健康检查 URL（将通配地址 0.0.0.0 / :: 归一化为回环地址）。
+func HealthURLFromListenAddr(listenAddr string) string {
+	addr := strings.TrimSpace(listenAddr)
+	if addr == "" {
+		addr = "127.0.0.1:8787"
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "http://127.0.0.1:8787/api/health"
+	}
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/api/health"
+}
+
+func (m *SystemdServiceManager) unit() string {
+	if strings.TrimSpace(m.UnitName) != "" {
+		return m.UnitName
+	}
+	return "ohmynet.service"
+}
+
+// Stop 调用 systemctl stop 停止服务。
+func (m *SystemdServiceManager) Stop(ctx context.Context) error {
+	cmd := exec.CommandContext(ctx, "systemctl", "stop", m.unit())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("systemctl stop %s: %w (%s)", m.unit(), err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// Start 调用 systemctl start 启动服务。
+func (m *SystemdServiceManager) Start(ctx context.Context) error {
+	cmd := exec.CommandContext(ctx, "systemctl", "start", m.unit())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("systemctl start %s: %w (%s)", m.unit(), err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// HealthCheck 在 timeout 内轮询 GET /api/health，要求返回 HTTP 200 且 data.version 等于 expectedVersion。
+func (m *SystemdServiceManager) HealthCheck(ctx context.Context, expectedVersion string, timeout time.Duration) error {
+	if m.HTTPClient == nil {
+		return fmt.Errorf("health check HTTP client is nil")
+	}
+	healthURL := strings.TrimSpace(m.HealthURL)
+	if healthURL == "" {
+		healthURL = "http://127.0.0.1:8787/api/health"
+	}
+	if timeout <= 0 {
+		timeout = DefaultHealthCheckTimeout
+	}
+	interval := m.PollInterval
+	if interval <= 0 {
+		interval = 500 * time.Millisecond
+	}
+
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+
+	for {
+		if err := probeHealthOnce(ctx, m.HTTPClient, healthURL, expectedVersion); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+
+		if time.Now().After(deadline) {
+			return fmt.Errorf("health check %s timed out after %s (want version %q): last error: %w", healthURL, timeout, expectedVersion, lastErr)
+		}
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("health check cancelled: %w (last error: %v)", ctx.Err(), lastErr)
+		case <-time.After(interval):
+		}
+	}
+}
+
+func probeHealthOnce(ctx context.Context, client *http.Client, healthURL, expectedVersion string) error {
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, healthURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", UpdaterUserAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	var parsed struct {
+		Data struct {
+			Version string `json:"version"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return fmt.Errorf("invalid health JSON: %w", err)
+	}
+	if parsed.Data.Version != expectedVersion {
+		return fmt.Errorf("version mismatch: got %q, want %q", parsed.Data.Version, expectedVersion)
+	}
+	return nil
+}

@@ -29,6 +29,7 @@ const (
 	ActionSecretDelete     = "secret.delete"
 	ActionSecretResolve    = "secret.resolve"
 	ActionReconcileExecute = "reconcile.execute"
+	ActionSystemUpdate     = "system.update.apply"
 
 	defaultPage    = 1
 	defaultPerPage = 20
