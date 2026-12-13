@@ -50,7 +50,7 @@ func startInProcessFRPS(t *testing.T, token string) (bindPort int) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		c, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", formatPort(bindPort)), 100*time.Millisecond)
+		c, err := (&net.Dialer{Timeout: 100 * time.Millisecond}).DialContext(context.Background(), "tcp4", net.JoinHostPort("127.0.0.1", formatPort(bindPort)))
 		if err == nil {
 			_ = c.Close()
 			return bindPort
@@ -113,7 +113,7 @@ func sendShortTCP(t *testing.T, port, sendSize, wantReplySize int) {
 	var err error
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		conn, err = net.DialTimeout("tcp4", addr, 200*time.Millisecond)
+		conn, err = (&net.Dialer{Timeout: 200 * time.Millisecond}).DialContext(context.Background(), "tcp4", addr)
 		if err == nil {
 			break
 		}
