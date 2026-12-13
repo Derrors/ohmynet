@@ -272,3 +272,135 @@ func FuzzParseMDNSMessage(f *testing.F) {
 		_, _ = discovery.ParseMDNSMessage(data)
 	})
 }
+
+func buildTestMDNSTXTRData(entries []string) []byte {
+	var out []byte
+	for _, s := range entries {
+		out = append(out, byte(len(s)))
+		out = append(out, s...)
+	}
+	return out
+}
+
+func buildTestMDNSTXTResponse(instanceName string, txtEntries []string, hostName string, ipv4 *[4]byte) []byte {
+	pkt := make([]byte, 12)
+	anCount := uint16(1)
+	if ipv4 != nil && hostName != "" {
+		anCount = 2
+	}
+	binary.BigEndian.PutUint16(pkt[2:4], 0x8400)
+	binary.BigEndian.PutUint16(pkt[6:8], anCount)
+
+	txtData := buildTestMDNSTXTRData(txtEntries)
+	pkt = append(pkt, encodeTestDNSName(instanceName)...)
+	pkt = binary.BigEndian.AppendUint16(pkt, 16) // TXT
+	pkt = binary.BigEndian.AppendUint16(pkt, 1)  // IN
+	pkt = binary.BigEndian.AppendUint32(pkt, 120)
+	pkt = binary.BigEndian.AppendUint16(pkt, uint16(len(txtData)))
+	pkt = append(pkt, txtData...)
+
+	if ipv4 != nil && hostName != "" {
+		pkt = append(pkt, encodeTestDNSName(hostName)...)
+		pkt = binary.BigEndian.AppendUint16(pkt, 1) // A
+		pkt = binary.BigEndian.AppendUint16(pkt, 1)
+		pkt = binary.BigEndian.AppendUint32(pkt, 120)
+		pkt = binary.BigEndian.AppendUint16(pkt, 4)
+		pkt = append(pkt, ipv4[:]...)
+	}
+	return pkt
+}
+
+// TestMDNSAllowlistedTXTModelExtractionAndSecretDrop 验证：
+//  1. 仅提取严格白名单键（model / rpMd / md / fn / manufacturer），token / pk / auth 等敏感键必须被彻底丢弃；
+//  2. Apple 硬件型号标识（如 Mac15,6 / iPhone16,2）映射为易读型号并补充 manufacturer=Apple；
+//  3. 仅携带 TXT 的应答包（无 A/AAAA 记录）仍可安全归并到 senderIP。
+func TestMDNSAllowlistedTXTModelExtractionAndSecretDrop(t *testing.T) {
+	ipMac := [4]byte{192, 168, 1, 61}
+	pktMac := buildTestMDNSTXTResponse(
+		"MacBook-Pro._device-info._tcp.local.",
+		[]string{"model=Mac15,6", "token=secret-should-drop", "pk=deadbeef", "rpBA=aa:bb:cc"},
+		"MacBook-Pro.local.",
+		&ipMac,
+	)
+
+	parsed, err := discovery.ParseMDNSMessage(pktMac)
+	if err != nil {
+		t.Fatalf("ParseMDNSMessage: %v", err)
+	}
+	foundTXT := false
+	for _, rr := range parsed.Records {
+		if rr.Type == 16 {
+			foundTXT = true
+			if rr.TXT["model"] != "Mac15,6" {
+				t.Fatalf("expected allowlisted model=Mac15,6, got %+v", rr.TXT)
+			}
+			for _, forbidden := range []string{"token", "pk", "rpba"} {
+				if _, leaked := rr.TXT[forbidden]; leaked {
+					t.Fatalf("forbidden TXT key %q leaked into parsed record: %+v", forbidden, rr.TXT)
+				}
+			}
+		}
+	}
+	if !foundTXT {
+		t.Fatalf("expected parsed TXT record in %+v", parsed.Records)
+	}
+
+	// TXT-only _companion-link 应答（无 A 记录）+ GoogleCast md/fn 应答
+	pktPhone := buildTestMDNSTXTResponse(
+		"Phone._companion-link._tcp.local.",
+		[]string{"rpMd=iPhone16,2", "rpAD=should-drop"},
+		"",
+		nil,
+	)
+	pktCast := buildTestMDNSTXTResponse(
+		"Cast._googlecast._tcp.local.",
+		[]string{"md=Chromecast Ultra", "fn=Living Room TV", "id=should-drop"},
+		"",
+		nil,
+	)
+
+	sys := &fakeSysNet{
+		links:  []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}},
+		routes: []netx.RouteInfo{{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1")}},
+		addrs:  []netx.IPAddrInfo{{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.2"), PrefixLen: 24}},
+	}
+	netMgr := netx.NewManager(netx.Config{Sys: sys})
+	conn := &fakePacketConn{
+		local: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50030},
+		incoming: []fakePacket{
+			{data: pktMac, from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 61), Port: 5353}},
+			{data: pktPhone, from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 62), Port: 5353}},
+			{data: pktCast, from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 63), Port: 5353}},
+		},
+	}
+	cli := discovery.NewMDNSClient(netMgr, discovery.MDNSOptions{
+		ServiceTypes:  []string{"_device-info._tcp.local."},
+		CollectWindow: 50 * time.Millisecond,
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+	})
+	obs, _, err := cli.Discover(context.Background(), "", time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(obs) != 3 {
+		t.Fatalf("expected 3 mDNS observations, got %+v", obs)
+	}
+	// 192.168.1.61: MacBook Pro
+	if obs[0].IP != "192.168.1.61" || obs[0].Hostname != "MacBook-Pro" ||
+		obs[0].Detail["model"] != `MacBook Pro 14" (M3 Pro)` ||
+		obs[0].Detail["raw_model"] != "Mac15,6" ||
+		obs[0].Detail["manufacturer"] != "Apple" {
+		t.Fatalf("unexpected MacBook obs: %+v", obs[0])
+	}
+	// 192.168.1.62: TXT-only iPhone
+	if obs[1].IP != "192.168.1.62" ||
+		obs[1].Detail["model"] != "iPhone 15 Pro Max" ||
+		obs[1].Detail["manufacturer"] != "Apple" {
+		t.Fatalf("unexpected iPhone TXT-only obs: %+v", obs[1])
+	}
+	// 192.168.1.63: Google Cast fn + md
+	if obs[2].IP != "192.168.1.63" || obs[2].Hostname != "Living Room TV" ||
+		obs[2].Detail["model"] != "Chromecast Ultra" {
+		t.Fatalf("unexpected Cast obs: %+v", obs[2])
+	}
+}

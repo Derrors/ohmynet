@@ -12,6 +12,7 @@ import (
 func NewRunnerDeps(netMgr *netx.Manager, traffic TrafficSourceIPProvider) device.DiscoveryRunnerDeps {
 	mdnsCli := NewMDNSClient(netMgr, MDNSOptions{})
 	ssdpCli := NewSSDPClient(netMgr, SSDPOptions{})
+	ptrCli := NewPTRClient(netMgr, PTROptions{})
 
 	return device.DiscoveryRunnerDeps{
 		Neighbors: func(_ context.Context, ifaceName string, now time.Time) ([]device.ObservationInput, device.SourceRunStats, error) {
@@ -40,6 +41,13 @@ func NewRunnerDeps(netMgr *netx.Manager, traffic TrafficSourceIPProvider) device
 				AcceptedRows:      st.Observations,
 				RejectedLocations: st.RejectedLocations,
 				CacheHits:         st.CacheHits,
+			}, err
+		},
+		PTR: func(ctx context.Context, ifaceName string, ips []string, now time.Time) ([]device.ObservationInput, device.SourceRunStats, error) {
+			obs, st, err := ptrCli.Discover(ctx, ifaceName, ips, now)
+			return obs, device.SourceRunStats{
+				QueriesSent:  st.QueriesSent,
+				AcceptedRows: st.Observations,
 			}, err
 		},
 		Traffic: func(ctx context.Context, window time.Duration, now time.Time) ([]device.ObservationInput, error) {

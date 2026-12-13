@@ -9,7 +9,7 @@ export interface DeviceObservationDTO {
   id: string;
   mac: string;
   ip: string;
-  source: "neighbor" | "mdns" | "ssdp" | "traffic";
+  source: "neighbor" | "mdns" | "ssdp" | "ptr" | "traffic";
   hostname?: string;
   detail?: Record<string, unknown>;
   interface?: string;
@@ -55,6 +55,7 @@ export interface DiscoveryRunSummaryDTO {
   neighbor_stats: SourceRunStatsDTO;
   mdns_stats: SourceRunStatsDTO;
   ssdp_stats: SourceRunStatsDTO;
+  ptr_stats?: SourceRunStatsDTO;
   traffic_rows: number;
   created_devices: number;
   updated_devices: number;
@@ -207,7 +208,7 @@ export const deviceApi = {
 
   confirmDevice: (
     deviceId: string,
-    body?: { name?: string; kind?: DeviceKind },
+    body?: { name?: string; kind?: DeviceKind; model?: string },
   ) =>
     apiRequest<DeviceDTO>(
       `/api/devices/${encodeURIComponent(deviceId)}/confirm`,

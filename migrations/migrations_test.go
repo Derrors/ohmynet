@@ -635,9 +635,32 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate mcp_tokens token_hash")
 	}
 
-	// 验证回滚后再迁移可正常执行（含 M7 至 M0 共 16 份迁移）。
+	// 验证 1700000017：devices.model / model_source 与 device_observations.source=ptr。
+	if devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices); err != nil {
+		t.Fatalf("devices collection missing: %v", err)
+	} else {
+		for _, f := range []string{"model", "model_source"} {
+			if devCol.Fields.GetByName(f) == nil {
+				t.Fatalf("devices missing 1700000017 field %q", f)
+			}
+		}
+	}
+	if obsCol, err := app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations); err != nil {
+		t.Fatalf("device_observations collection missing: %v", err)
+	} else {
+		ptrObs := core.NewRecord(obsCol)
+		ptrObs.Set("mac", "00:00:5e:00:53:77")
+		ptrObs.Set("ip", "192.168.1.77")
+		ptrObs.Set("source", "ptr")
+		ptrObs.Set("hostname", "printer-lan")
+		if err := app.Save(ptrObs); err != nil {
+			t.Fatalf("save device_observation with source=ptr: %v", err)
+		}
+	}
+
+	// 验证回滚后再迁移可正常执行（共 17 份迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(16); err != nil {
+	if _, err := runner.Down(17); err != nil {
 		t.Fatalf("migration down: %v", err)
 	}
 	for _, colName := range []string{
@@ -712,8 +735,14 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err != nil {
 		t.Fatalf("expected mihomo_instances collection after re-up: %v", err)
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionDevices); err != nil {
+	if col, err := app.FindCollectionByNameOrId(migrations.CollectionDevices); err != nil {
 		t.Fatalf("expected devices collection after re-up: %v", err)
+	} else {
+		for _, f := range []string{"model", "model_source"} {
+			if col.Fields.GetByName(f) == nil {
+				t.Fatalf("expected devices.%s field after re-up", f)
+			}
+		}
 	}
 	if _, err := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes); err != nil {
 		t.Fatalf("expected ingress_routes collection after re-up: %v", err)
@@ -1087,9 +1116,9 @@ func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	}
 
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	// 先回滚 M7（1700000016）、M6c（1700000015）、M6b（1700000014）、M6a（1700000013）、M5（1700000012）、M4b（1700000011）、M4a（1700000010）及 M3d 迁移（1700000009_m3d_exposure）。
-	if _, err := runner.Down(8); err != nil {
-		t.Fatalf("down M7+M6c+M6b+M6a+M5+M4b+M4a+M3d migrations: %v", err)
+	// 先回滚 1700000017 至 M3d（1700000009_m3d_exposure）共 9 份迁移。
+	if _, err := runner.Down(9); err != nil {
+		t.Fatalf("down migrations through M3d: %v", err)
 	}
 
 	if _, err := app.FindRecordById(migrations.CollectionIPSources, manual.Id); err != nil {
@@ -1107,9 +1136,9 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
-	// 先回退 M7（1700000016）、M6c（1700000015）、M6b（1700000014）、M6a（1700000013）与 M5（1700000012）模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
-	if _, err := runner.Down(5); err != nil {
-		t.Fatalf("down M7+M6c+M6b+M6a+M5 migrations: %v", err)
+	// 先回退 1700000017 至 M5（1700000012）共 6 份迁移模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
+	if _, err := runner.Down(6); err != nil {
+		t.Fatalf("down migrations through M5: %v", err)
 	}
 	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
 	if err != nil {
@@ -1208,9 +1237,9 @@ func TestMigrationM7MihomoSampleInterval(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
-	// 回退 M7 迁移模拟存量实例
-	if _, err := runner.Down(1); err != nil {
-		t.Fatalf("down M7 migration: %v", err)
+	// 回退 1700000017 与 M7（1700000016）共 2 份迁移模拟存量实例
+	if _, err := runner.Down(2); err != nil {
+		t.Fatalf("down migrations through M7: %v", err)
 	}
 	col, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
 	if err != nil {
@@ -1249,5 +1278,55 @@ func TestMigrationM7MihomoSampleInterval(t *testing.T) {
 	rec.Set("sample_interval_ms", 500)
 	if err := app.Save(rec); err != nil {
 		t.Fatalf("save sample_interval_ms=500: %v", err)
+	}
+}
+
+// TestMigration17DeviceModelAndPTR 验证 1700000017 为 devices 新增 model/model_source、
+// 为 device_observations.source 扩展 ptr 枚举值，且双向回滚/重升幂等安全。
+func TestMigration17DeviceModelAndPTR(t *testing.T) {
+	app := newTestApp(t)
+	runner := core.NewMigrationsRunner(app, core.AppMigrations)
+
+	if _, err := runner.Down(1); err != nil {
+		t.Fatalf("down 1700000017: %v", err)
+	}
+	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	if err != nil {
+		t.Fatalf("find devices after down: %v", err)
+	}
+	if devCol.Fields.GetByName("model") != nil || devCol.Fields.GetByName("model_source") != nil {
+		t.Fatalf("expected model/model_source removed on down migration")
+	}
+
+	if _, err := runner.Up(); err != nil {
+		t.Fatalf("re-up 1700000017: %v", err)
+	}
+	devColAfter, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	if err != nil {
+		t.Fatalf("find devices after up: %v", err)
+	}
+	if devColAfter.Fields.GetByName("model") == nil || devColAfter.Fields.GetByName("model_source") == nil {
+		t.Fatalf("expected model/model_source present after re-up")
+	}
+	dev := core.NewRecord(devColAfter)
+	dev.Set("name", "Router")
+	dev.Set("kind", "router")
+	dev.Set("source", "discovered")
+	dev.Set("model", "SR7310")
+	dev.Set("model_source", "ssdp")
+	if err := app.Save(dev); err != nil {
+		t.Fatalf("save device with model fields: %v", err)
+	}
+	obsCol, err := app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+	if err != nil {
+		t.Fatalf("find device_observations: %v", err)
+	}
+	obs := core.NewRecord(obsCol)
+	obs.Set("mac", "00:00:5e:00:53:88")
+	obs.Set("ip", "192.168.1.88")
+	obs.Set("source", "ptr")
+	obs.Set("hostname", "printer-lan")
+	if err := app.Save(obs); err != nil {
+		t.Fatalf("save ptr observation after re-up: %v", err)
 	}
 }

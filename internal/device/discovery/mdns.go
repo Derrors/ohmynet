@@ -46,6 +46,8 @@ const (
 // DefaultMDNSServiceTypes 列出 M5 §3.1 #2 一次性 mDNS 查询使用的服务类型清单（同步记录在 report 中）。
 var DefaultMDNSServiceTypes = []string{
 	"_services._dns-sd._udp.local.",
+	"_device-info._tcp.local.",
+	"_apple-mobdev2._tcp.local.",
 	"_http._tcp.local.",
 	"_https._tcp.local.",
 	"_ssh._tcp.local.",
@@ -195,6 +197,15 @@ func (c *MDNSClient) Discover(ctx context.Context, ifaceName string, now time.Ti
 			}
 			detail["mdns_instances"] = insts
 		}
+		if agg.model != "" {
+			detail["model"] = agg.model
+		}
+		if agg.rawModel != "" && agg.rawModel != agg.model {
+			detail["raw_model"] = agg.rawModel
+		}
+		if agg.manufacturer != "" {
+			detail["manufacturer"] = agg.manufacturer
+		}
 		out = append(out, device.ObservationInput{
 			IP:         ip,
 			Source:     device.ObsSourceMDNS,
@@ -213,9 +224,12 @@ func (c *MDNSClient) Discover(ctx context.Context, ifaceName string, now time.Ti
 }
 
 type mdnsHostAggregate struct {
-	hostname  string
-	services  map[string]struct{}
-	instances map[string]struct{}
+	hostname     string
+	model        string
+	rawModel     string
+	manufacturer string
+	services     map[string]struct{}
+	instances    map[string]struct{}
 }
 
 func (c *MDNSClient) queryFamily(
@@ -393,7 +407,8 @@ func encodeDNSName(name string) ([]byte, error) {
 type MDNSRecord struct {
 	Name   string
 	Type   uint16
-	Target string // PTR 目标、SRV target 或 A/AAAA 规范化 IP
+	Target string            // PTR 目标、SRV target 或 A/AAAA 规范化 IP
+	TXT    map[string]string // 仅包含严格白名单的设备型号/名称/厂商键，严禁保留凭据或令牌
 }
 
 // ParsedMDNSMessage 表示解析后的 mDNS 响应摘要。
@@ -475,7 +490,11 @@ func ParseMDNSMessage(pkt []byte) (*ParsedMDNSMessage, error) {
 				}
 			}
 		case dnsTypeTXT:
-			// TXT 字段本身不提取凭据，跳过以保持最小面。
+			// 严格按白名单仅提取设备型号/名称/厂商等非敏感键（model/rpmd/am/md/fn/ty/product/manufacturer/mfg），
+			// 其余所有 TXT 键值一律丢弃，绝不落盘任何令牌、公钥或凭据。
+			if txt := parseAllowlistedMDNSTXT(pkt[rdataStart:rdataEnd]); len(txt) > 0 {
+				records = append(records, MDNSRecord{Name: name, Type: rrType, TXT: txt})
+			}
 		}
 		off = rdataEnd
 	}
@@ -484,6 +503,67 @@ func ParseMDNSMessage(pkt []byte) (*ParsedMDNSMessage, error) {
 		IsResponse: isResp,
 		Records:    records,
 	}, nil
+}
+
+const (
+	maxMDNSTXTEntries = 64
+	maxMDNSTXTKeyLen  = 32
+	maxMDNSTXTValLen  = 128
+)
+
+var allowedMDNSTXTKeys = map[string]bool{
+	"model":        true,
+	"rpmd":         true,
+	"am":           true,
+	"md":           true,
+	"fn":           true,
+	"ty":           true,
+	"product":      true,
+	"manufacturer": true,
+	"mfg":          true,
+}
+
+func parseAllowlistedMDNSTXT(rdata []byte) map[string]string {
+	if len(rdata) == 0 {
+		return nil
+	}
+	var out map[string]string
+	pos := 0
+	for entries := 0; pos < len(rdata) && entries < maxMDNSTXTEntries; entries++ {
+		n := int(rdata[pos])
+		pos++
+		if n == 0 {
+			continue
+		}
+		if pos+n > len(rdata) {
+			break
+		}
+		kv := string(rdata[pos : pos+n])
+		pos += n
+
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(k))
+		if len(key) == 0 || len(key) > maxMDNSTXTKeyLen || !allowedMDNSTXTKeys[key] {
+			continue
+		}
+		val := redact.SanitizeDisplayString(v, maxMDNSTXTValLen)
+		if key == "product" && strings.HasPrefix(val, "(") && strings.HasSuffix(val, ")") && len(val) > 2 {
+			val = redact.SanitizeDisplayString(val[1:len(val)-1], maxMDNSTXTValLen)
+		}
+		if val == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, 4)
+		}
+		if _, exists := out[key]; !exists {
+			out[key] = val
+		}
+	}
+	return out
 }
 
 func decodeDNSName(pkt []byte, offset int) (string, int, error) {
@@ -602,6 +682,18 @@ func mergeMDNSPacket(perIP map[string]*mdnsHostAggregate, msg *ParsedMDNSMessage
 	services := make([]string, 0, 4)
 	instances := make([]string, 0, 4)
 	srvHosts := make([]string, 0, 4)
+	txtModel := ""
+	txtModelPrio := 0
+	txtManufacturer := ""
+	txtFriendlyName := ""
+
+	pickModel := func(val string, prio int) {
+		if val == "" || prio <= txtModelPrio {
+			return
+		}
+		txtModel = val
+		txtModelPrio = prio
+	}
 
 	for _, rr := range msg.Records {
 		switch rr.Type {
@@ -637,6 +729,54 @@ func mergeMDNSPacket(perIP map[string]*mdnsHostAggregate, msg *ParsedMDNSMessage
 			if host := cleanMDNSHostname(rr.Target); host != "" {
 				srvHosts = append(srvHosts, host)
 			}
+		case dnsTypeTXT:
+			if len(rr.TXT) == 0 {
+				continue
+			}
+			// 按可信度优先级选择型号键：model > rpmd > am > md > ty > product
+			pickModel(rr.TXT["model"], 6)
+			pickModel(rr.TXT["rpmd"], 5)
+			pickModel(rr.TXT["am"], 4)
+			pickModel(rr.TXT["md"], 3)
+			pickModel(rr.TXT["ty"], 2)
+			pickModel(rr.TXT["product"], 1)
+			if txtManufacturer == "" {
+				if v := rr.TXT["manufacturer"]; v != "" {
+					txtManufacturer = v
+				} else if v := rr.TXT["mfg"]; v != "" {
+					txtManufacturer = v
+				}
+			}
+			if txtFriendlyName == "" {
+				if fn := cleanMDNSHostname(rr.TXT["fn"]); fn != "" {
+					txtFriendlyName = fn
+				}
+			}
+		}
+	}
+
+	applyMeta := func(agg *mdnsHostAggregate) {
+		for _, s := range services {
+			agg.services[s] = struct{}{}
+		}
+		for _, inst := range instances {
+			agg.instances[inst] = struct{}{}
+		}
+		if agg.hostname == "" && txtFriendlyName != "" {
+			agg.hostname = txtFriendlyName
+		}
+		if txtModel != "" && agg.model == "" {
+			agg.rawModel = txtModel
+			agg.model = FormatFriendlyModel(txtModel)
+		}
+		if agg.manufacturer == "" {
+			if txtManufacturer != "" {
+				agg.manufacturer = txtManufacturer
+			} else if txtModel != "" {
+				if inferred := InferManufacturerFromModel(txtModel); inferred != "" {
+					agg.manufacturer = inferred
+				}
+			}
 		}
 	}
 
@@ -660,12 +800,7 @@ func mergeMDNSPacket(perIP map[string]*mdnsHostAggregate, msg *ParsedMDNSMessage
 			if agg.hostname == "" {
 				agg.hostname = host
 			}
-			for _, s := range services {
-				agg.services[s] = struct{}{}
-			}
-			for _, inst := range instances {
-				agg.instances[inst] = struct{}{}
-			}
+			applyMeta(agg)
 		}
 	}
 
@@ -673,17 +808,12 @@ func mergeMDNSPacket(perIP map[string]*mdnsHostAggregate, msg *ParsedMDNSMessage
 	if ipNorm, _, isLL, valid := device.NormalizeDiscoveryIP(senderAddr.String()); valid && !isLL {
 		senderIP = ipNorm
 	}
-	if !matchedAny && senderIP != "" && (len(srvHosts) > 0 || len(services) > 0) {
+	if !matchedAny && senderIP != "" && (len(srvHosts) > 0 || len(services) > 0 || txtModel != "" || txtManufacturer != "" || txtFriendlyName != "") {
 		agg := ensureAgg(senderIP)
 		if agg.hostname == "" && len(srvHosts) > 0 {
 			agg.hostname = srvHosts[0]
 		}
-		for _, s := range services {
-			agg.services[s] = struct{}{}
-		}
-		for _, inst := range instances {
-			agg.instances[inst] = struct{}{}
-		}
+		applyMeta(agg)
 	}
 }
 

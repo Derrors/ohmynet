@@ -46,6 +46,14 @@ func (s *Service) Confirm(ctx context.Context, actor, ip, id string, in ConfirmI
 		}
 		rec.Set("kind", kind)
 	}
+	if in.Model != nil {
+		model := strings.TrimSpace(*in.Model)
+		if utf8.RuneCountInString(model) > maxModelLength {
+			return nil, fmt.Errorf("%w: model exceeds %d characters", ErrInvalidInput, maxModelLength)
+		}
+		rec.Set("model", model)
+		rec.Set("model_source", ModelSourceManual)
+	}
 	rec.Set("confirmed", true)
 	if rec.GetString("source") == "" {
 		rec.Set("source", SourceManual)
@@ -207,6 +215,12 @@ func (s *Service) MergeInto(ctx context.Context, actor, ip, sourceID, targetID s
 			strings.TrimSpace(srcRec.GetString("vendor")) != "" {
 			dstRec.Set("vendor", srcRec.GetString("vendor"))
 			dstRec.Set("vendor_source", srcRec.GetString("vendor_source"))
+		}
+		if strings.TrimSpace(dstRec.GetString("model")) == "" &&
+			strings.TrimSpace(dstRec.GetString("model_source")) != ModelSourceManual &&
+			strings.TrimSpace(srcRec.GetString("model")) != "" {
+			dstRec.Set("model", srcRec.GetString("model"))
+			dstRec.Set("model_source", srcRec.GetString("model_source"))
 		}
 		if srcFirst := srcRec.GetDateTime("first_seen").Time(); !srcFirst.IsZero() {
 			dstFirst := dstRec.GetDateTime("first_seen").Time()

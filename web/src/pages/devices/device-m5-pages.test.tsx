@@ -423,4 +423,108 @@ describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
       );
     });
   });
+
+  it("supports click-to-edit popover for name & model, pending edit button, and restore auto model", async () => {
+    const pendingDevice: DeviceDTO = {
+      id: "dev-pend-mbp",
+      name: "MacBook-Pro",
+      kind: "client",
+      mac: "02:00:00:00:00:22",
+      alias_macs: [],
+      ips: [],
+      discovered_ips: [
+        {
+          ip: "192.168.1.70",
+          family: 4,
+          last_seen: "2026-12-13T02:00:00Z",
+          sources: ["neighbor", "mdns"],
+        },
+      ],
+      source: "discovered",
+      confirmed: false,
+      hostname: "MacBook-Pro",
+      vendor: "Apple",
+      vendor_source: "mdns",
+      model: 'MacBook Pro 14" (M3 Pro)',
+      model_source: "mdns",
+      mac_randomized: true,
+      notes: "",
+      created: "2026-12-13T02:00:00Z",
+      updated: "2026-12-13T02:00:00Z",
+    };
+
+    vi.spyOn(trafficApi, "listManagedDevices").mockResolvedValue({
+      items: [pendingDevice],
+      allowed_kinds: ["ont", "router", "switch", "host", "client"],
+      unmatched_traffic_ips: [],
+    });
+    const updateSpy = vi
+      .spyOn(trafficApi, "updateManagedDevice")
+      .mockResolvedValue({
+        ...pendingDevice,
+        name: "My Work MacBook",
+        model: "MacBook Pro 14 M3 Pro",
+        model_source: "manual",
+      });
+
+    renderWithProviders(<DevicesPage />);
+
+    // 切到待确认标签，验证去重副标题包含厂商与型号且不重复主机名
+    fireEvent.click(await screen.findByRole("button", { name: /待确认/ }));
+    const triggerBtn = await screen.findByTitle("点击编辑名称和型号");
+    expect(triggerBtn.textContent).toContain("MacBook-Pro");
+    expect(triggerBtn.textContent).toContain('Apple · MacBook Pro 14" (M3 Pro)');
+
+    // 点击名称单元格打开快速编辑 Popover，同时修改名称和型号并保存
+    fireEvent.click(triggerBtn);
+    const quickNameInput = (await screen.findByLabelText("设备名称")) as HTMLInputElement;
+    const quickModelInput = screen.getByLabelText("设备型号（可选）") as HTMLInputElement;
+    expect(quickNameInput.value).toBe("MacBook-Pro");
+    expect(quickModelInput.value).toBe('MacBook Pro 14" (M3 Pro)');
+
+    fireEvent.change(quickNameInput, { target: { value: "My Work MacBook" } });
+    fireEvent.change(quickModelInput, { target: { value: "MacBook Pro 14 M3 Pro" } });
+    fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith("dev-pend-mbp", {
+        name: "My Work MacBook",
+        model: "MacBook Pro 14 M3 Pro",
+      });
+    });
+
+    // 验证待确认列表也有完整编辑按钮（编辑设备）
+    fireEvent.click(screen.getByRole("button", { name: "编辑设备" }));
+    expect(await screen.findByText("编辑设备")).toBeTruthy();
+
+    // 验证 DeviceDetailDialog 在手动型号时可点击「恢复自动识别型号」
+    cleanup();
+    vi.spyOn(deviceApi, "listObservations").mockResolvedValue({ items: [] });
+    const manualModelDev: DeviceDTO = {
+      ...pendingDevice,
+      confirmed: true,
+      model: "Custom Model",
+      model_source: "manual",
+    };
+    const resetModelSpy = vi
+      .spyOn(trafficApi, "updateManagedDevice")
+      .mockResolvedValue(pendingDevice);
+
+    renderWithProviders(
+      <DeviceDetailDialog
+        device={manualModelDev}
+        open={true}
+        onOpenChange={vi.fn()}
+        isAdmin={true}
+      />,
+    );
+
+    expect(screen.getAllByText(/Custom Model/).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: /恢复自动识别型号/ }));
+    await waitFor(() => {
+      expect(resetModelSpy).toHaveBeenCalledWith("dev-pend-mbp", {
+        reset_model_auto: true,
+      });
+    });
+  });
 });

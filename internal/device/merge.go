@@ -102,8 +102,15 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 	unmatchedTrafficSet := make(map[string]struct{})
 	createdIDs := make(map[string]bool)
 
-	// 按 neighbor → mdns → ssdp → traffic 的确定性优先级排序：
-	// 同轮内先由邻居表建立 MAC↔IP 映射，再由 mDNS/SSDP 补充主机名与详情，最后由 traffic 刷新 last_seen。
+	gatewayIPSet := make(map[string]bool, len(opts.GatewayIPs))
+	for _, gw := range opts.GatewayIPs {
+		if norm, gwErr := NormalizeIP(gw); gwErr == nil && norm != "" {
+			gatewayIPSet[norm] = true
+		}
+	}
+
+	// 按 neighbor → mdns → ssdp → ptr → traffic 的确定性优先级排序：
+	// 同轮内先由邻居表建立 MAC↔IP 映射，再由 mDNS/SSDP/PTR 补充主机名、型号与详情，最后由 traffic 刷新 last_seen。
 	ordered := make([]ObservationInput, len(obs))
 	copy(ordered, obs)
 	sourceOrder := func(raw string) int {
@@ -114,10 +121,12 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 			return 1
 		case ObsSourceSSDP:
 			return 2
-		case ObsSourceTraffic:
+		case ObsSourcePTR:
 			return 3
-		default:
+		case ObsSourceTraffic:
 			return 4
+		default:
+			return 5
 		}
 	}
 	sort.SliceStable(ordered, func(i, j int) bool {
@@ -221,6 +230,9 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 		}
 		_ = s.upsertObservationLocked(obsCol, mac, obsIP, src, hostname, detail, strings.TrimSpace(item.Interface), obsAt)
 
+		obsModel := extractModelFromDetail(detail)
+		obsManufacturer := extractManufacturerFromDetail(detail)
+
 		rec, exists := devByMAC[mac]
 		if !exists {
 			randomized := IsRandomizedMAC(mac)
@@ -232,9 +244,28 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 					vendorSource = VendorSourceOUI
 				}
 			}
+			if vendor == "" && obsManufacturer != "" {
+				if vs := vendorSourceForObs(src); vs != "" {
+					vendor = obsManufacturer
+					vendorSource = vs
+				}
+			}
+			model := ""
+			modelSource := ""
+			if obsModel != "" {
+				if ms := modelSourceForObs(src); ms != "" {
+					model = obsModel
+					modelSource = ms
+				}
+			}
+			kind := KindClient
+			if inferred := inferDiscoveredKind(ipNorm, hostname, model, detail, gatewayIPSet); inferred != "" {
+				kind = inferred
+			}
+
 			rec = core.NewRecord(devCol)
-			rec.Set("name", defaultDiscoveredName(hostname, mac))
-			rec.Set("kind", KindClient)
+			rec.Set("name", preferredPendingName(hostname, model, mac))
+			rec.Set("kind", kind)
 			rec.Set("mac", mac)
 			rec.Set("alias_macs", []string{})
 			rec.Set("ips", []string{})
@@ -243,6 +274,8 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 			rec.Set("mac_randomized", randomized)
 			rec.Set("vendor", vendor)
 			rec.Set("vendor_source", vendorSource)
+			rec.Set("model", model)
+			rec.Set("model_source", modelSource)
 			if hostname != "" {
 				rec.Set("hostname", hostname)
 				rec.Set("hostname_source", hostnameSourceForObs(src))
@@ -260,12 +293,15 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 			createdIDs[rec.Id] = true
 			res.CreatedDevices++
 		} else {
-			// D1：严格只更新发现字段，绝不触碰 name、kind、notes、手动 ips、site。
+			// D1：对已确认或手动维护的设备，严格只更新发现字段，绝不触碰 name、kind、notes、手动 ips、site 以及手动设置过的 vendor/model。
 			// B2：当通过 alias_macs 匹配到原设备时，mac_randomized 与 OUI 归属以主 MAC 为准，避免随机附属 MAC 覆盖主 MAC 标记。
 			primaryMAC, _ := NormalizeMAC(rec.GetString("mac"))
 			if primaryMAC == "" {
 				primaryMAC = mac
 			}
+			prevHostname := strings.TrimSpace(rec.GetString("hostname"))
+			prevModel := strings.TrimSpace(rec.GetString("model"))
+
 			randomized := IsRandomizedMAC(primaryMAC)
 			if rec.GetBool("mac_randomized") != randomized {
 				rec.Set("mac_randomized", randomized)
@@ -286,10 +322,43 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 					}
 				}
 			}
+			if strings.TrimSpace(rec.GetString("vendor")) == "" &&
+				strings.TrimSpace(rec.GetString("vendor_source")) != VendorSourceManual &&
+				obsManufacturer != "" {
+				if vs := vendorSourceForObs(src); vs != "" {
+					rec.Set("vendor", obsManufacturer)
+					rec.Set("vendor_source", vs)
+					dirtyIDs[rec.Id] = true
+				}
+			}
+			if obsModel != "" && shouldReplaceModel(rec.GetString("model"), rec.GetString("model_source"), obsModel, src) {
+				rec.Set("model", obsModel)
+				rec.Set("model_source", modelSourceForObs(src))
+				dirtyIDs[rec.Id] = true
+			}
 			if hostname != "" && shouldReplaceHostname(rec.GetString("hostname"), rec.GetString("hostname_source"), hostname, src) {
 				rec.Set("hostname", hostname)
 				rec.Set("hostname_source", hostnameSourceForObs(src))
 				dirtyIDs[rec.Id] = true
+			}
+			// 对尚未确认的自动发现设备：仅当名称仍处于自动占位符/旧自动建议时升级为可读名，且仅在类型仍为默认 client 时做高置信度类型推断；
+			// 若用户已手动编辑名称、类型或已确认，绝不覆盖（D1）。
+			if !rec.GetBool("confirmed") && rec.GetString("source") == SourceDiscovered {
+				curName := strings.TrimSpace(rec.GetString("name"))
+				curHostname := strings.TrimSpace(rec.GetString("hostname"))
+				curModel := strings.TrimSpace(rec.GetString("model"))
+				desiredName := preferredPendingName(curHostname, curModel, primaryMAC)
+				if desiredName != "" && desiredName != curName && isAutoPendingName(curName, primaryMAC, prevHostname, prevModel) {
+					rec.Set("name", desiredName)
+					dirtyIDs[rec.Id] = true
+				}
+				curKind := strings.TrimSpace(rec.GetString("kind"))
+				if curKind == "" || curKind == KindClient {
+					if inferred := inferDiscoveredKind(ipNorm, curHostname, curModel, detail, gatewayIPSet); inferred != "" && inferred != curKind {
+						rec.Set("kind", inferred)
+						dirtyIDs[rec.Id] = true
+					}
+				}
 			}
 			if rec.GetDateTime("first_seen").IsZero() {
 				rec.Set("first_seen", obsAt)
@@ -737,6 +806,8 @@ func normalizeObsSource(raw string) string {
 		return ObsSourceMDNS
 	case ObsSourceSSDP:
 		return ObsSourceSSDP
+	case ObsSourcePTR:
+		return ObsSourcePTR
 	case ObsSourceTraffic:
 		return ObsSourceTraffic
 	default:
@@ -750,30 +821,239 @@ func hostnameSourceForObs(src string) string {
 		return HostnameSourceMDNS
 	case ObsSourceSSDP:
 		return HostnameSourceSSDP
+	case ObsSourcePTR:
+		return HostnameSourcePTR
 	default:
 		return ""
 	}
 }
 
-// shouldReplaceHostname 落实 §3.2：mDNS 主机名优先于 SSDP；仅作为建议，绝不写 name。
+func hostnameSourceRank(src string) int {
+	switch strings.ToLower(strings.TrimSpace(src)) {
+	case HostnameSourceMDNS:
+		return 3
+	case HostnameSourceSSDP:
+		return 2
+	case HostnameSourcePTR:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// shouldReplaceHostname 落实优先级：mDNS > SSDP > PTR。
 func shouldReplaceHostname(curHost, curSrc, newHost, obsSource string) bool {
 	if newHost == "" {
 		return false
 	}
 	newSrc := hostnameSourceForObs(obsSource)
+	if newSrc == "" {
+		return false
+	}
 	if curHost == "" {
 		return true
 	}
-	if newSrc == HostnameSourceMDNS {
-		return curHost != newHost || curSrc != HostnameSourceMDNS
+	curRank := hostnameSourceRank(curSrc)
+	newRank := hostnameSourceRank(newSrc)
+	if newRank > curRank {
+		return true
 	}
-	if newSrc == HostnameSourceSSDP {
-		if curSrc == HostnameSourceMDNS {
-			return false
-		}
-		return curHost != newHost || curSrc != HostnameSourceSSDP
+	if newRank == curRank {
+		return curHost != newHost || curSrc != newSrc
 	}
 	return false
+}
+
+func vendorSourceForObs(src string) string {
+	switch src {
+	case ObsSourceMDNS:
+		return VendorSourceMDNS
+	case ObsSourceSSDP:
+		return VendorSourceSSDP
+	default:
+		return ""
+	}
+}
+
+func modelSourceForObs(src string) string {
+	switch src {
+	case ObsSourceMDNS:
+		return ModelSourceMDNS
+	case ObsSourceSSDP:
+		return ModelSourceSSDP
+	default:
+		return ""
+	}
+}
+
+func modelSourceRank(src string) int {
+	switch strings.ToLower(strings.TrimSpace(src)) {
+	case ModelSourceMDNS:
+		return 2
+	case ModelSourceSSDP:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// shouldReplaceModel 落实设备型号合并优先级：mDNS > SSDP；永不覆盖手动维护（含手动清空）的型号（D1）。
+func shouldReplaceModel(curModel, curSrc, newModel, obsSource string) bool {
+	if newModel == "" {
+		return false
+	}
+	if strings.TrimSpace(curSrc) == ModelSourceManual {
+		return false
+	}
+	newSrc := modelSourceForObs(obsSource)
+	if newSrc == "" {
+		return false
+	}
+	if strings.TrimSpace(curModel) == "" {
+		return true
+	}
+	curRank := modelSourceRank(curSrc)
+	newRank := modelSourceRank(newSrc)
+	if newRank > curRank {
+		return true
+	}
+	if newRank == curRank {
+		return curModel != newModel || curSrc != newSrc
+	}
+	return false
+}
+
+func extractModelFromDetail(detail map[string]any) string {
+	if len(detail) == 0 {
+		return ""
+	}
+	for _, key := range []string{"model", "modelName", "model_name"} {
+		if raw, ok := detail[key]; ok {
+			if s, isStr := raw.(string); isStr {
+				if clean := redact.SanitizeDisplayString(s, maxModelLength); clean != "" {
+					return clean
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func extractManufacturerFromDetail(detail map[string]any) string {
+	if len(detail) == 0 {
+		return ""
+	}
+	if raw, ok := detail["manufacturer"]; ok {
+		if s, isStr := raw.(string); isStr {
+			return redact.SanitizeDisplayString(s, maxVendorLength)
+		}
+	}
+	return ""
+}
+
+func extractStringSliceFromDetail(detail map[string]any, key string) []string {
+	if len(detail) == 0 {
+		return nil
+	}
+	raw, ok := detail[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func (s *Service) lookupObservedModelLocked(rec *core.Record, mac string, aliasMACs, ips []string) (string, string) {
+	obsCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+	if err != nil {
+		return "", ""
+	}
+	macs := make([]any, 0, 1+len(aliasMACs))
+	if m, mErr := NormalizeMAC(mac); mErr == nil && m != "" {
+		macs = append(macs, m)
+	}
+	for _, am := range aliasMACs {
+		if nm, mErr := NormalizeMAC(am); mErr == nil && nm != "" {
+			macs = append(macs, nm)
+		}
+	}
+
+	var recs []*core.Record
+	if len(macs) > 0 {
+		if err := s.app.RecordQuery(obsCol).
+			Where(dbx.In("mac", macs...)).
+			OrderBy("last_seen DESC", "id DESC").
+			Limit(50).
+			All(&recs); err != nil {
+			return "", ""
+		}
+	} else {
+		allIPs := make([]any, 0, len(ips)+4)
+		seenIP := make(map[string]struct{})
+		for _, ip := range ips {
+			if norm, nErr := NormalizeIP(ip); nErr == nil && norm != "" {
+				if _, dup := seenIP[norm]; !dup {
+					seenIP[norm] = struct{}{}
+					allIPs = append(allIPs, norm)
+				}
+			}
+		}
+		if rec != nil {
+			for _, dip := range decodeDiscoveredIPsField(rec) {
+				if dip.IP != "" {
+					if _, dup := seenIP[dip.IP]; !dup {
+						seenIP[dip.IP] = struct{}{}
+						allIPs = append(allIPs, dip.IP)
+					}
+				}
+			}
+		}
+		if len(allIPs) == 0 {
+			return "", ""
+		}
+		if err := s.app.RecordQuery(obsCol).
+			Where(dbx.In("ip", allIPs...)).
+			OrderBy("last_seen DESC", "id DESC").
+			Limit(50).
+			All(&recs); err != nil {
+			return "", ""
+		}
+	}
+
+	bestModel := ""
+	bestSource := ""
+	bestRank := 0
+	for _, r := range recs {
+		src := normalizeObsSource(r.GetString("source"))
+		ms := modelSourceForObs(src)
+		rank := modelSourceRank(ms)
+		if rank == 0 || rank <= bestRank {
+			continue
+		}
+		m := extractModelFromDetail(decodeMapField(r, "detail"))
+		if m == "" {
+			continue
+		}
+		bestModel = m
+		bestSource = ms
+		bestRank = rank
+		if bestRank >= 2 {
+			break
+		}
+	}
+	return bestModel, bestSource
 }
 
 func defaultDiscoveredName(hostname, mac string) string {
@@ -785,6 +1065,104 @@ func defaultDiscoveredName(hostname, mac string) string {
 		return "Device-" + strings.ToUpper(clean[len(clean)-6:])
 	}
 	return "Device"
+}
+
+func preferredPendingName(hostname, model, mac string) string {
+	if hostname != "" {
+		return truncateRunes(hostname, maxNameLength)
+	}
+	if model != "" {
+		return truncateRunes(model, maxNameLength)
+	}
+	return defaultDiscoveredName("", mac)
+}
+
+// isAutoPendingName 判断待确认设备当前名称是否仍为系统自动生成的占位符或上一轮发现建议；
+// 若用户已手动修改过名称则返回 false，确保发现流程不覆盖用户输入。
+func isAutoPendingName(curName, mac, prevHostname, prevModel string) bool {
+	if curName == "" {
+		return true
+	}
+	if curName == defaultDiscoveredName("", mac) {
+		return true
+	}
+	if prevHostname != "" && curName == truncateRunes(prevHostname, maxNameLength) {
+		return true
+	}
+	if prevModel != "" && curName == truncateRunes(prevModel, maxNameLength) {
+		return true
+	}
+	return false
+}
+
+// inferDiscoveredKind 根据高置信度信号为尚未确认的自动发现设备推断类型（router / host），否则返回空串保持默认 client。
+func inferDiscoveredKind(ipNorm, hostname, model string, detail map[string]any, gatewayIPSet map[string]bool) string {
+	// 1. 路由器高置信度信号：命中物理出口默认网关 IP，或 SSDP 上报 InternetGatewayDevice / WANDevice
+	if ipNorm != "" && gatewayIPSet[ipNorm] {
+		return KindRouter
+	}
+	for _, key := range []string{"deviceType", "st"} {
+		if raw, ok := detail[key]; ok {
+			if s, isStr := raw.(string); isStr {
+				lower := strings.ToLower(s)
+				if strings.Contains(lower, "internetgatewaydevice") ||
+					strings.Contains(lower, ":wandevice:") ||
+					strings.Contains(lower, ":wanconnectiondevice:") {
+					return KindRouter
+				}
+			}
+		}
+	}
+
+	// 2. 服务器 / NAS 高置信度信号（排除常见个人终端设备以免 MacBook/iPhone 等误判）
+	if looksLikeClientDevice(hostname, model) {
+		return ""
+	}
+	if hasHostnameToken(hostname,
+		"nas", "fnos", "synology", "diskstation", "qnap", "truenas",
+		"unraid", "openmediavault", "omv", "proxmox", "pve", "esxi", "server",
+	) {
+		return KindHost
+	}
+	for _, svc := range extractStringSliceFromDetail(detail, "mdns_services") {
+		lower := strings.ToLower(svc)
+		if lower == "_smb._tcp" || lower == "_afpovertcp._tcp" || lower == "_nfs._tcp" {
+			return KindHost
+		}
+	}
+	return ""
+}
+
+func looksLikeClientDevice(hostname, model string) bool {
+	combined := strings.ToLower(hostname + " " + model)
+	for _, marker := range []string{
+		"iphone", "ipad", "macbook", "imac", "apple tv", "appletv",
+		"homepod", "apple watch", "watch", "pixel", "galaxy",
+		"android", "xiaomi", "redmi", "huawei", "oppo", "vivo",
+		"laptop", "phone", "tablet",
+	} {
+		if strings.Contains(combined, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasHostnameToken(hostname string, targets ...string) bool {
+	if hostname == "" {
+		return false
+	}
+	tokens := strings.FieldsFunc(strings.ToLower(hostname), func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	})
+	for _, tok := range tokens {
+		for _, target := range targets {
+			if tok == target {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func sanitizeHostname(raw string) string {

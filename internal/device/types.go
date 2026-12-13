@@ -27,13 +27,21 @@ const (
 	ObsSourceNeighbor = "neighbor"
 	ObsSourceMDNS     = "mdns"
 	ObsSourceSSDP     = "ssdp"
+	ObsSourcePTR      = "ptr"
 	ObsSourceTraffic  = "traffic"
 
 	VendorSourceManual = "manual"
 	VendorSourceOUI    = "oui"
+	VendorSourceMDNS   = "mdns"
+	VendorSourceSSDP   = "ssdp"
+
+	ModelSourceManual = "manual"
+	ModelSourceMDNS   = "mdns"
+	ModelSourceSSDP   = "ssdp"
 
 	HostnameSourceMDNS = "mdns"
 	HostnameSourceSSDP = "ssdp"
+	HostnameSourcePTR  = "ptr"
 
 	ActionDeviceCreate      = "device.create"
 	ActionDeviceUpdate      = "device.update"
@@ -49,6 +57,7 @@ const (
 
 	maxNameLength          = 128
 	maxVendorLength        = 128
+	maxModelLength         = 128
 	maxHostnameLength      = 255
 	maxNotesLength         = 2000
 	maxIgnoreNoteLength    = 512
@@ -174,6 +183,8 @@ type DeviceDTO struct {
 	MACRandomized bool               `json:"mac_randomized"`
 	Vendor        string             `json:"vendor,omitempty"`
 	VendorSource  string             `json:"vendor_source,omitempty"`
+	Model         string             `json:"model,omitempty"`
+	ModelSource   string             `json:"model_source,omitempty"`
 	Adapter       string             `json:"adapter,omitempty"`
 	AdapterConfig *AdapterConfigView `json:"adapter_config,omitempty"`
 	AdapterStatus *AdapterStatus     `json:"adapter_status,omitempty"`
@@ -194,6 +205,7 @@ type CreateInput struct {
 	MAC    string   `json:"mac,omitempty"`
 	IPs    []string `json:"ips,omitempty"`
 	Vendor string   `json:"vendor,omitempty"`
+	Model  string   `json:"model,omitempty"`
 	Notes  string   `json:"notes,omitempty"`
 	Site   string   `json:"site,omitempty"`
 }
@@ -207,14 +219,17 @@ type UpdateInput struct {
 	IPs             *[]string `json:"ips,omitempty"`
 	Vendor          *string   `json:"vendor,omitempty"`
 	ResetVendorAuto *bool     `json:"reset_vendor_auto,omitempty"`
+	Model           *string   `json:"model,omitempty"`
+	ResetModelAuto  *bool     `json:"reset_model_auto,omitempty"`
 	Notes           *string   `json:"notes,omitempty"`
 	Site            *string   `json:"site,omitempty"`
 }
 
 // ConfirmInput 定义确认待确认设备时的可选参数。
 type ConfirmInput struct {
-	Name *string `json:"name,omitempty"`
-	Kind *string `json:"kind,omitempty"`
+	Name  *string `json:"name,omitempty"`
+	Kind  *string `json:"kind,omitempty"`
+	Model *string `json:"model,omitempty"`
 }
 
 // MergeDeviceInput 定义将待确认设备合并到已有设备的请求参数。
@@ -266,11 +281,12 @@ type ObservationInput struct {
 	ObservedAt  time.Time
 }
 
-// MergeOptions 配置单轮观测合并的时间与地址 TTL。
+// MergeOptions 配置单轮观测合并的时间、地址 TTL 与本地默认网关提示。
 type MergeOptions struct {
-	Now     time.Time
-	IPv4TTL time.Duration
-	IPv6TTL time.Duration
+	Now        time.Time
+	IPv4TTL    time.Duration
+	IPv6TTL    time.Duration
+	GatewayIPs []string
 }
 
 // MergeResult 记录单轮观测合并的脱敏统计结果。

@@ -438,3 +438,170 @@ func TestPendingConfirmMergeIgnoreAndRBAC(t *testing.T) {
 		t.Fatalf("expected unignored MAC to be rediscovered, got %+v", resAfterUnign)
 	}
 }
+
+// TestSmartPendingNamingModelExtractionKindInferenceAndD1Protection 验证：
+//  1. 先 neighbor 建出 Device-XXXXXX 后，mDNS/SSDP/PTR 自动升级待确认设备的名称、型号与类型（router/host）；
+//  2. 随机 MAC 的 Apple 终端通过 mDNS TXT 获取型号与 Apple 厂商，且不因 _smb._tcp 误判为 host；
+//  3. 用户手动编辑待确认/已确认设备的名称、类型或型号后，后续发现绝不覆盖（D1）；
+//  4. reset_model_auto 恢复从观测记录中识别的型号；
+//  5. 主机名优先级严格满足 mDNS > SSDP > PTR。
+func TestSmartPendingNamingModelExtractionKindInferenceAndD1Protection(t *testing.T) {
+	env := setupDeviceTestEnv(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	env.setNow(t0)
+
+	// 第 1 轮：先由 neighbor 发现 4 台设备（此时全部是 Device-XXXXXX + kind=client）
+	_, err := env.svc.ApplyObservations(ctx, []device.ObservationInput{
+		{MAC: "00:00:5e:00:53:41", IP: "192.168.1.41", Source: device.ObsSourceNeighbor, ObservedAt: t0},
+		{MAC: "00:00:5e:00:53:42", IP: "192.168.1.1", Source: device.ObsSourceNeighbor, ObservedAt: t0},
+		{MAC: "02:00:00:00:00:43", IP: "192.168.1.43", Source: device.ObsSourceNeighbor, ObservedAt: t0},
+		{MAC: "00:00:5e:00:53:44", IP: "192.168.1.44", Source: device.ObsSourceNeighbor, ObservedAt: t0},
+	}, device.MergeOptions{Now: t0})
+	if err != nil {
+		t.Fatalf("round 1 neighbor: %v", err)
+	}
+
+	// 第 2 轮：补充 mDNS / SSDP / PTR + GatewayIPs
+	t1 := t0.Add(time.Minute)
+	env.setNow(t1)
+	_, err = env.svc.ApplyObservations(ctx, []device.ObservationInput{
+		{
+			IP:         "192.168.1.41",
+			Source:     device.ObsSourceMDNS,
+			Hostname:   "Home-NAS.local",
+			Detail:     map[string]any{"mdns_services": []string{"_smb._tcp"}, "model": "DS920+", "manufacturer": "Synology"},
+			ObservedAt: t1,
+		},
+		{
+			IP:       "192.168.1.1",
+			Source:   device.ObsSourceSSDP,
+			Hostname: "ZXSLC SR7310",
+			Detail: map[string]any{
+				"deviceType":   "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+				"manufacturer": "Example Router Corp",
+				"model":        "ZXSLC SR7310",
+			},
+			ObservedAt: t1,
+		},
+		{
+			IP:       "192.168.1.43",
+			Source:   device.ObsSourceMDNS,
+			Hostname: "Alexs-MacBook-Pro.local",
+			Detail: map[string]any{
+				"mdns_services": []string{"_smb._tcp", "_device-info._tcp"},
+				"model":         `MacBook Pro 14" (M3 Pro)`,
+				"manufacturer":  "Apple",
+			},
+			ObservedAt: t1,
+		},
+		{
+			IP:         "192.168.1.44",
+			Source:     device.ObsSourcePTR,
+			Hostname:   "Printer-Office",
+			Detail:     map[string]any{"ptr_fqdn": "Printer-Office.lan"},
+			ObservedAt: t1,
+		},
+	}, device.MergeOptions{
+		Now:        t1,
+		GatewayIPs: []string{"192.168.1.1"},
+	})
+	if err != nil {
+		t.Fatalf("round 2 enrich: %v", err)
+	}
+
+	all, err := env.svc.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byMAC := map[string]device.DeviceDTO{}
+	for _, d := range all {
+		byMAC[d.MAC] = d
+	}
+
+	nas := byMAC["00:00:5e:00:53:41"]
+	if nas.Name != "Home-NAS" || nas.Kind != device.KindHost || nas.Model != "DS920+" || nas.ModelSource != device.ModelSourceMDNS || nas.Vendor != "Synology" {
+		t.Fatalf("unexpected NAS pending device: %+v", nas)
+	}
+
+	router := byMAC["00:00:5e:00:53:42"]
+	if router.Name != "ZXSLC SR7310" || router.Kind != device.KindRouter || router.Model != "ZXSLC SR7310" || router.ModelSource != device.ModelSourceSSDP || router.Vendor != "Example Router Corp" {
+		t.Fatalf("unexpected Router pending device: %+v", router)
+	}
+
+	macbook := byMAC["02:00:00:00:00:43"]
+	if macbook.Name != "Alexs-MacBook-Pro" || macbook.Kind != device.KindClient || !macbook.MACRandomized ||
+		macbook.Model != `MacBook Pro 14" (M3 Pro)` || macbook.Vendor != "Apple" {
+		t.Fatalf("unexpected MacBook pending device (must stay client despite _smb._tcp): %+v", macbook)
+	}
+
+	printer := byMAC["00:00:5e:00:53:44"]
+	if printer.Name != "Printer-Office" || printer.Hostname != "Printer-Office" {
+		t.Fatalf("unexpected PTR pending device: %+v", printer)
+	}
+
+	// 验证 mDNS 覆盖 PTR，且后续 PTR 不可覆盖 mDNS
+	t2 := t1.Add(time.Minute)
+	env.setNow(t2)
+	_, err = env.svc.ApplyObservations(ctx, []device.ObservationInput{
+		{IP: "192.168.1.44", Source: device.ObsSourceMDNS, Hostname: "Office-LaserJet.local", ObservedAt: t2},
+	}, device.MergeOptions{Now: t2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = env.svc.ApplyObservations(ctx, []device.ObservationInput{
+		{IP: "192.168.1.44", Source: device.ObsSourcePTR, Hostname: "Stale-PTR", ObservedAt: t2.Add(time.Second)},
+	}, device.MergeOptions{Now: t2.Add(time.Second)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	printerAfter, _ := env.svc.Get(ctx, printer.ID)
+	if printerAfter.Hostname != "Office-LaserJet" || printerAfter.Name != "Office-LaserJet" {
+		t.Fatalf("expected mDNS to override PTR and stay protected from later PTR, got %+v", printerAfter)
+	}
+
+	// 验证用户手动编辑待确认设备的名称和型号后，发现流程绝不覆盖（D1）
+	customName := "My Living Room NAS"
+	customModel := "Custom NAS Box"
+	edited, err := env.svc.Update(ctx, "admin1", "192.0.2.1", nas.ID, device.UpdateInput{
+		Name:  &customName,
+		Model: &customModel,
+	})
+	if err != nil {
+		t.Fatalf("Update pending NAS: %v", err)
+	}
+	if edited.Model != customModel || edited.ModelSource != device.ModelSourceManual {
+		t.Fatalf("expected manual model lock, got %+v", edited)
+	}
+
+	t3 := t2.Add(time.Minute)
+	env.setNow(t3)
+	_, err = env.svc.ApplyObservations(ctx, []device.ObservationInput{
+		{
+			IP:         "192.168.1.41",
+			Source:     device.ObsSourceMDNS,
+			Hostname:   "Changed-NAS.local",
+			Detail:     map[string]any{"model": "DS923+"},
+			ObservedAt: t3,
+		},
+	}, device.MergeOptions{Now: t3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nasAfterEdit, _ := env.svc.Get(ctx, nas.ID)
+	if nasAfterEdit.Name != customName || nasAfterEdit.Model != customModel || nasAfterEdit.ModelSource != device.ModelSourceManual {
+		t.Fatalf("D1 violated on user-edited pending device: %+v", nasAfterEdit)
+	}
+
+	// 验证 reset_model_auto 恢复为最近观测到的型号（DS923+）
+	resetTrue := true
+	restored, err := env.svc.Update(ctx, "admin1", "192.0.2.1", nas.ID, device.UpdateInput{
+		ResetModelAuto: &resetTrue,
+	})
+	if err != nil {
+		t.Fatalf("ResetModelAuto: %v", err)
+	}
+	if restored.Model != "DS923+" || restored.ModelSource != device.ModelSourceMDNS {
+		t.Fatalf("expected reset_model_auto to restore DS923+ (mdns), got %+v", restored)
+	}
+}

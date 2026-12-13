@@ -37,7 +37,7 @@ const (
 	// CurrentTrafficDBSchema 为当前构建支持的 traffic.db PRAGMA user_version。
 	CurrentTrafficDBSchema = 2
 	// CurrentPBMigration 为当前构建包含的最新 PocketBase 迁移文件数字前缀。
-	CurrentPBMigration = "1700000016"
+	CurrentPBMigration = "1700000017"
 	// DefaultUserAgent 为更新出站请求使用的通用 User-Agent（不携带本机隐私信息，M8 §5.3）。
 	DefaultUserAgent = "ohmynet-updater/1"
 )

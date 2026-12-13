@@ -37,6 +37,7 @@ type DiscoveryRunnerDeps struct {
 	Neighbors func(ctx context.Context, ifaceName string, now time.Time) ([]ObservationInput, SourceRunStats, error)
 	MDNS      func(ctx context.Context, ifaceName string, now time.Time) ([]ObservationInput, SourceRunStats, error)
 	SSDP      func(ctx context.Context, ifaceName string, now time.Time) ([]ObservationInput, SourceRunStats, error)
+	PTR       func(ctx context.Context, ifaceName string, ips []string, now time.Time) ([]ObservationInput, SourceRunStats, error)
 	Traffic   func(ctx context.Context, window time.Duration, now time.Time) ([]ObservationInput, error)
 }
 
@@ -49,6 +50,7 @@ type DiscoveryRunSummary struct {
 	NeighborStats           SourceRunStats `json:"neighbor_stats"`
 	MDNSStats               SourceRunStats `json:"mdns_stats"`
 	SSDPStats               SourceRunStats `json:"ssdp_stats"`
+	PTRStats                SourceRunStats `json:"ptr_stats"`
 	TrafficRows             int            `json:"traffic_rows"`
 	CreatedDevices          int            `json:"created_devices"`
 	UpdatedDevices          int            `json:"updated_devices"`
@@ -287,6 +289,19 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 		}
 	}
 
+	if runActive && deps.PTR != nil {
+		ptrIPs := collectPTRCandidateIPs(allObs)
+		if len(ptrIPs) > 0 {
+			obs, pst, err := deps.PTR(ctx, st.Interface, ptrIPs, now)
+			sum.PTRStats = pst
+			if err != nil {
+				sum.SourceErrors = append(sum.SourceErrors, "ptr: "+err.Error())
+			} else {
+				allObs = append(allObs, obs...)
+			}
+		}
+	}
+
 	if st.TrafficEnabled && deps.Traffic != nil {
 		obs, err := deps.Traffic(ctx, defaultTrafficWindow, now)
 		if err != nil {
@@ -297,10 +312,23 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 		}
 	}
 
+	var gatewayIPs []string
+	if s.netMgr != nil {
+		if eg, egErr := s.netMgr.PhysicalEgressFor(st.Interface); egErr == nil && eg != nil {
+			if eg.GatewayV4.IsValid() {
+				gatewayIPs = append(gatewayIPs, eg.GatewayV4.Unmap().String())
+			}
+			if eg.GatewayV6.IsValid() && !eg.GatewayV6.IsLinkLocalUnicast() {
+				gatewayIPs = append(gatewayIPs, eg.GatewayV6.Unmap().String())
+			}
+		}
+	}
+
 	mergeRes, err := s.ApplyObservations(ctx, allObs, MergeOptions{
-		Now:     now,
-		IPv4TTL: st.ipv4TTL(),
-		IPv6TTL: st.ipv6TTL(),
+		Now:        now,
+		IPv4TTL:    st.ipv4TTL(),
+		IPv6TTL:    st.ipv6TTL(),
+		GatewayIPs: gatewayIPs,
 	})
 	if err != nil {
 		return nil, err
@@ -339,6 +367,7 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 		"mdns_accepted", sum.MDNSStats.AcceptedRows,
 		"ssdp_accepted", sum.SSDPStats.AcceptedRows,
 		"ssdp_rejected_locations", sum.SSDPStats.RejectedLocations,
+		"ptr_accepted", sum.PTRStats.AcceptedRows,
 		"traffic_rows", sum.TrafficRows,
 		"created_devices", sum.CreatedDevices,
 		"updated_devices", sum.UpdatedDevices,
@@ -348,6 +377,36 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 	)
 
 	return sum, nil
+}
+
+// collectPTRCandidateIPs 从当前轮已采集观测中筛出尚未通过 mDNS/SSDP 获得主机名的非链路本地 IP。
+func collectPTRCandidateIPs(obs []ObservationInput) []string {
+	namedIPs := make(map[string]struct{}, len(obs))
+	for _, item := range obs {
+		if sanitizeHostname(item.Hostname) == "" {
+			continue
+		}
+		if ipNorm, _, isLL, ok := NormalizeDiscoveryIP(item.IP); ok && !isLL {
+			namedIPs[ipNorm] = struct{}{}
+		}
+	}
+	seen := make(map[string]struct{}, len(obs))
+	out := make([]string, 0, len(obs))
+	for _, item := range obs {
+		ipNorm, _, isLL, ok := NormalizeDiscoveryIP(item.IP)
+		if !ok || isLL {
+			continue
+		}
+		if _, named := namedIPs[ipNorm]; named {
+			continue
+		}
+		if _, dup := seen[ipNorm]; dup {
+			continue
+		}
+		seen[ipNorm] = struct{}{}
+		out = append(out, ipNorm)
+	}
+	return out
 }
 
 // GetDiscoveryStatus 返回脱敏的发现运行状态、累计统计与可选物理网卡列表。
