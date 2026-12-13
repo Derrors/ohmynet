@@ -13,7 +13,8 @@ import (
 )
 
 const (
-	defaultDNSTimeout = 4 * time.Second
+	defaultDNSTimeout    = 4 * time.Second
+	defaultDNSHedgeDelay = 150 * time.Millisecond
 )
 
 // ErrDNSNXDOMAIN 表示权威或上游 DNS 明确返回 NXDOMAIN（域名或记录不存在）。
@@ -296,8 +297,8 @@ func extractIPAnswers(resp *dns.Msg, qtype uint16) ([]netip.Addr, error) {
 	return out, nil
 }
 
-func (r *Resolver) exchangeAnyUpstream(ctx context.Context, name string, qtype uint16) (*dns.Msg, error) {
-	var lastErr error
+func (r *Resolver) usableUpstreams() []string {
+	candidates := make([]string, 0, len(r.upstreams))
 	for _, srv := range r.upstreams {
 		host, _, err := net.SplitHostPort(srv)
 		if err != nil {
@@ -311,17 +312,119 @@ func (r *Resolver) exchangeAnyUpstream(ctx context.Context, name string, qtype u
 		if srvIP.Is6() && !srvIP.IsLoopback() && !r.sourceV6.IsValid() {
 			continue
 		}
+		candidates = append(candidates, srv)
+	}
+	return candidates
+}
 
-		resp, err := r.exchangeServer(ctx, srv, name, qtype)
+// exchangeAnyUpstream 使用短延迟对冲（hedged request）并发查询多个 DNS 上游：
+//   - 首个上游健康时直接返回且不触发冗余上游查询（保持测试与追踪顺序确定性）；
+//   - 若首个上游黑洞无响应或立即失败，在极短延迟（defaultDNSHedgeDelay）内并行发起下一个上游查询，
+//     取首个有效且不含 fake-ip 的响应并立即取消其余在途查询，避免串行等待多个超时周期。
+func (r *Resolver) exchangeAnyUpstream(ctx context.Context, name string, qtype uint16) (*dns.Msg, error) {
+	candidates := r.usableUpstreams()
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no usable DNS upstream available for %q", name)
+	}
+	if len(candidates) == 1 {
+		resp, err := r.exchangeServer(ctx, candidates[0], name, qtype)
 		if err != nil {
-			lastErr = err
-			continue
+			return nil, err
 		}
 		if _, checkErr := extractIPAnswers(resp, qtype); errors.Is(checkErr, ErrDNSFakeIPHijack) {
 			return nil, checkErr
 		}
 		return resp, nil
 	}
+
+	queryCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type queryResult struct {
+		resp *dns.Msg
+		err  error
+	}
+	resCh := make(chan queryResult, len(candidates))
+
+	launch := func(srv string) {
+		go func() {
+			resp, err := r.exchangeServer(queryCtx, srv, name, qtype)
+			if err == nil {
+				if _, checkErr := extractIPAnswers(resp, qtype); errors.Is(checkErr, ErrDNSFakeIPHijack) {
+					resp = nil
+					err = checkErr
+				}
+			}
+			resCh <- queryResult{resp: resp, err: err}
+		}()
+	}
+
+	hedgeDelay := defaultDNSHedgeDelay
+	if r.timeout > 0 && r.timeout/4 < hedgeDelay {
+		hedgeDelay = r.timeout / 4
+		if hedgeDelay < 10*time.Millisecond {
+			hedgeDelay = 10 * time.Millisecond
+		}
+	}
+
+	nextIdx := 0
+	inFlight := 0
+	launch(candidates[nextIdx])
+	nextIdx++
+	inFlight++
+
+	timer := time.NewTimer(hedgeDelay)
+	defer timer.Stop()
+
+	var lastErr error
+	for inFlight > 0 {
+		var timerCh <-chan time.Time
+		if nextIdx < len(candidates) {
+			timerCh = timer.C
+		}
+
+		select {
+		case res := <-resCh:
+			inFlight--
+			if res.err == nil {
+				cancel()
+				return res.resp, nil
+			}
+			if errors.Is(res.err, ErrDNSFakeIPHijack) {
+				cancel()
+				return nil, res.err
+			}
+			lastErr = res.err
+			// 上游立即报错时直接启动下一个候选上游，无需等待对冲计时器。
+			if nextIdx < len(candidates) && queryCtx.Err() == nil {
+				launch(candidates[nextIdx])
+				nextIdx++
+				inFlight++
+				if nextIdx < len(candidates) {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(hedgeDelay)
+				}
+			}
+		case <-timerCh:
+			if nextIdx < len(candidates) && queryCtx.Err() == nil {
+				launch(candidates[nextIdx])
+				nextIdx++
+				inFlight++
+				if nextIdx < len(candidates) {
+					timer.Reset(hedgeDelay)
+				}
+			}
+		case <-ctx.Done():
+			cancel()
+			return nil, ctx.Err()
+		}
+	}
+
 	if lastErr != nil {
 		return nil, lastErr
 	}
@@ -335,6 +438,10 @@ func (r *Resolver) exchangeServer(ctx context.Context, serverAddr, name string, 
 
 	resp, err := r.exchangeProto(ctx, "udp", serverAddr, msg, name)
 	if err != nil {
+		// 上下文已取消（例如其他对冲上游已率先返回）时不再回退 TCP。
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		// 若 UDP 已收到权威/上游明确的 DNS Rcode 响应（如 NXDOMAIN / SERVFAIL / REFUSED），无需重复回退 TCP。
 		if resp != nil && !resp.Truncated {
 			return resp, err
@@ -346,6 +453,9 @@ func (r *Resolver) exchangeServer(ctx context.Context, serverAddr, name string, 
 		return nil, err
 	}
 	if resp.Truncated {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		tcpResp, tcpErr := r.exchangeProto(ctx, "tcp", serverAddr, msg, name)
 		if tcpErr == nil {
 			return tcpResp, nil
@@ -407,6 +517,11 @@ func (r *Resolver) exchangeProto(ctx context.Context, proto, serverAddr string, 
 		deadline = time.Now().Add(r.timeout)
 	}
 	_ = rawConn.SetDeadline(deadline)
+	// 当上下文被提前取消（例如对冲查询中其他上游已返回结果）时，立即打断阻塞中的 ReadMsg/WriteMsg。
+	stopCancel := context.AfterFunc(dialCtx, func() {
+		_ = rawConn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
 
 	dnsConn := &dns.Conn{Conn: rawConn}
 	if err := dnsConn.WriteMsg(msg); err != nil {

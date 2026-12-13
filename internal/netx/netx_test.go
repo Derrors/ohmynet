@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -673,5 +674,312 @@ func TestIsVirtualLinkUnifiedWithSelectPhysicalEgressAndOverrideScope(t *testing
 	eth1Eg, err := mgr.PhysicalEgressFor("eth1")
 	if err != nil || eth1Eg.IPv4 != netip.MustParseAddr("192.168.1.20") {
 		t.Fatalf("S6: explicit interface must keep its own IPv4 192.168.1.20, got %+v err=%v", eth1Eg, err)
+	}
+}
+
+type countingSysNet struct {
+	mu         sync.Mutex
+	inner      *fakeSysNet
+	linksCalls int
+}
+
+func (c *countingSysNet) Links() ([]netx.LinkInfo, error) {
+	c.mu.Lock()
+	c.linksCalls++
+	c.mu.Unlock()
+	return c.inner.Links()
+}
+
+func (c *countingSysNet) Addrs(linkName string) ([]netx.IPAddrInfo, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.inner.Addrs(linkName)
+}
+
+func (c *countingSysNet) Routes(table int, family int) ([]netx.RouteInfo, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.inner.Routes(table, family)
+}
+
+func (c *countingSysNet) Rules(family int) ([]netx.RuleInfo, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.inner.Rules(family)
+}
+
+func (c *countingSysNet) RouteGet(dst, src netip.Addr) (netx.RouteLookupResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.inner.RouteGet(dst, src)
+}
+
+func (c *countingSysNet) Neighbors(linkName string, family int) ([]netx.NeighInfo, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.inner.Neighbors(linkName, family)
+}
+
+func (c *countingSysNet) LinksCalls() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.linksCalls
+}
+
+func TestPhysicalEgressCacheTTLAndInvalidation(t *testing.T) {
+	sys := &countingSysNet{inner: referenceFixtureSysNet()}
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	mgr := netx.NewManager(netx.Config{
+		Sys:            sys,
+		EgressCacheTTL: 4 * time.Second,
+		Now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		},
+	})
+
+	eg1, err := mgr.PhysicalEgress()
+	if err != nil {
+		t.Fatalf("first PhysicalEgress: %v", err)
+	}
+	if sys.LinksCalls() != 1 {
+		t.Fatalf("expected 1 SysNet.Links call, got %d", sys.LinksCalls())
+	}
+	// 修改返回对象不应污染内部缓存副本。
+	eg1.Interface = "mutated"
+	if len(eg1.AllIPv4) > 0 {
+		eg1.AllIPv4[0].IP = netip.MustParseAddr("192.0.2.254")
+	}
+
+	// TTL 内再次调用应直接命中缓存，且返回隔离副本。
+	clockMu.Lock()
+	now = now.Add(2 * time.Second)
+	clockMu.Unlock()
+	eg2, err := mgr.PhysicalEgress()
+	if err != nil {
+		t.Fatalf("cached PhysicalEgress: %v", err)
+	}
+	if sys.LinksCalls() != 1 {
+		t.Fatalf("expected cache hit with 1 Links call, got %d", sys.LinksCalls())
+	}
+	if eg2.Interface != "eth0" || eg2.IPv4 != netip.MustParseAddr("192.168.1.10") {
+		t.Fatalf("cached egress was corrupted: %+v", eg2)
+	}
+
+	// 超过 TTL 后应重新枚举并感知底层地址变化。
+	sys.mu.Lock()
+	sys.inner.addrs = []netx.IPAddrInfo{
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.22"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+	}
+	sys.mu.Unlock()
+	clockMu.Lock()
+	now = now.Add(3 * time.Second)
+	clockMu.Unlock()
+
+	eg3, err := mgr.PhysicalEgress()
+	if err != nil {
+		t.Fatalf("expired PhysicalEgress: %v", err)
+	}
+	if sys.LinksCalls() != 2 {
+		t.Fatalf("expected refresh after TTL expiry (2 Links calls), got %d", sys.LinksCalls())
+	}
+	if eg3.IPv4 != netip.MustParseAddr("192.168.1.22") {
+		t.Fatalf("expected refreshed IPv4 192.168.1.22, got %s", eg3.IPv4)
+	}
+
+	// 手动 InvalidateEgressCache 应立即失效缓存。
+	sys.mu.Lock()
+	sys.inner.addrs = []netx.IPAddrInfo{
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.33"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+	}
+	sys.mu.Unlock()
+	mgr.InvalidateEgressCache()
+
+	eg4, err := mgr.PhysicalEgress()
+	if err != nil {
+		t.Fatalf("invalidated PhysicalEgress: %v", err)
+	}
+	if sys.LinksCalls() != 3 || eg4.IPv4 != netip.MustParseAddr("192.168.1.33") {
+		t.Fatalf("expected immediate refresh after InvalidateEgressCache, calls=%d ip=%s", sys.LinksCalls(), eg4.IPv4)
+	}
+
+	// 拨号失败（例如连接被拒）应自动失效缓存，确保下一次查询立即刷新。
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen temp port: %v", err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	_, dialErr := mgr.DialTCP(context.Background(), closedAddr, netx.HTTPClientOptions{
+		Timeout: 500 * time.Millisecond,
+		Family:  netx.FamilyV4,
+	})
+	if dialErr == nil {
+		t.Fatalf("expected DialTCP to closed port %s to fail", closedAddr)
+	}
+
+	sys.mu.Lock()
+	sys.inner.addrs = []netx.IPAddrInfo{
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.44"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+	}
+	sys.mu.Unlock()
+	eg5, err := mgr.PhysicalEgress()
+	if err != nil {
+		t.Fatalf("post-dial-error PhysicalEgress: %v", err)
+	}
+	if sys.LinksCalls() != 4 || eg5.IPv4 != netip.MustParseAddr("192.168.1.44") {
+		t.Fatalf("expected dial error to auto-invalidate egress cache, calls=%d ip=%s", sys.LinksCalls(), eg5.IPv4)
+	}
+}
+
+func TestHTTPClientTransportPoolingAndCloseIdleConnections(t *testing.T) {
+	var acceptedConns atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			acceptedConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	mgr := netx.NewManager(netx.Config{Sys: referenceFixtureSysNet()})
+
+	opts := netx.HTTPClientOptions{
+		Timeout: 3 * time.Second,
+		Family:  netx.FamilyV4,
+	}
+	c1 := mgr.NewHTTPClient(opts)
+	c2 := mgr.NewHTTPClient(opts)
+
+	tr1, ok1 := c1.Transport.(*http.Transport)
+	tr2, ok2 := c2.Transport.(*http.Transport)
+	if !ok1 || !ok2 || tr1 != tr2 {
+		t.Fatalf("expected identical pooled *http.Transport for equal options, got %p vs %p", tr1, tr2)
+	}
+
+	// DisableKeepAlives 或带单次回调/自定义 CA 时不得进入共享池。
+	cNoKA := mgr.NewHTTPClient(netx.HTTPClientOptions{
+		Timeout:           3 * time.Second,
+		Family:            netx.FamilyV4,
+		DisableKeepAlives: true,
+	})
+	if cNoKA.Transport == c1.Transport {
+		t.Fatalf("expected unpooled transport when DisableKeepAlives=true")
+	}
+	cCustom := mgr.NewHTTPClient(netx.HTTPClientOptions{
+		Timeout: 3 * time.Second,
+		Family:  netx.FamilyV4,
+		CheckTargetIP: func(netip.Addr) error {
+			return nil
+		},
+	})
+	if cCustom.Transport == c1.Transport {
+		t.Fatalf("expected unpooled transport when CheckTargetIP callback is provided")
+	}
+
+	// 两个独立的 NewHTTPClient 实例复用底层 Transport 后，连续两次请求应仅建立 1 条 TCP 连接。
+	for _, cli := range []*http.Client{c1, c2} {
+		resp, err := cli.Get(srv.URL)
+		if err != nil {
+			t.Fatalf("http GET via pooled client: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	if got := acceptedConns.Load(); got != 1 {
+		t.Fatalf("expected 1 reused TCP connection across pooled clients, got %d", got)
+	}
+
+	// CloseIdleConnections 应清理池中空闲连接，下一次请求会重新建立新连接且正常工作。
+	mgr.CloseIdleConnections()
+	resp, err := c1.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("http GET after CloseIdleConnections: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if got := acceptedConns.Load(); got < 2 {
+		t.Fatalf("expected new TCP connection after CloseIdleConnections, got %d", got)
+	}
+}
+
+func TestResolverHedgedParallelUpstreamsSkipsBlackhole(t *testing.T) {
+	// 1. 构造一个静默丢包的黑洞 UDP 端口（绝不回包）作为第一个上游。
+	blackholePC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen blackhole udp: %v", err)
+	}
+	defer func() { _ = blackholePC.Close() }()
+	// 也占用同一端口的 TCP 监听但不读取/回包，防止快速触发 ECONNREFUSED 掩盖超时路径。
+	blackholeTCP, err := net.Listen("tcp4", blackholePC.LocalAddr().String())
+	if err == nil {
+		defer func() { _ = blackholeTCP.Close() }()
+	}
+	blackholeAddr := blackholePC.LocalAddr().String()
+
+	// 2. 构造第二个健康上游，立即返回合法公网测试 IP（RFC 5737 TEST-NET-3）。
+	var secondHits atomic.Int64
+	healthyAddr := startLocalDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		secondHits.Add(1)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, q := range r.Question {
+			if q.Name == "hedged.example.com." && q.Qtype == dns.TypeA {
+				m.Answer = append(m.Answer, &dns.A{
+					Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("203.0.113.77"),
+				})
+			}
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	// 超时设为 3 秒：若串行尝试黑洞上游会卡顿 3~6 秒；对冲并发应在 <1 秒内由第二个上游返回。
+	res := netx.NewResolver([]string{blackholeAddr, healthyAddr}, netip.MustParseAddr("127.0.0.1"), netip.Addr{}, 3*time.Second, nil)
+	start := time.Now()
+	ips, err := res.LookupIP(context.Background(), "hedged.example.com", netx.FamilyV4)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("hedged LookupIP failed: %v", err)
+	}
+	if len(ips) != 1 || ips[0] != netip.MustParseAddr("203.0.113.77") {
+		t.Fatalf("unexpected hedged IPs: %v", ips)
+	}
+	if elapsed > 1200*time.Millisecond {
+		t.Fatalf("expected hedged DNS to bypass blackholed first upstream quickly (<1.2s), took %v", elapsed)
+	}
+	if secondHits.Load() == 0 {
+		t.Fatalf("expected healthy second upstream to answer")
+	}
+
+	// 3. 当首个上游健康响应迅速时，不应触发对第二个上游的冗余请求（保持确定性追踪语义）。
+	secondHits.Store(0)
+	primaryAddr := startLocalDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, q := range r.Question {
+			if q.Name == "fast.example.com." && q.Qtype == dns.TypeA {
+				m.Answer = append(m.Answer, &dns.A{
+					Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("203.0.113.88"),
+				})
+			}
+		}
+		_ = w.WriteMsg(m)
+	})
+	resFast := netx.NewResolver([]string{primaryAddr, healthyAddr}, netip.MustParseAddr("127.0.0.1"), netip.Addr{}, 3*time.Second, nil)
+	ipsFast, err := resFast.LookupIP(context.Background(), "fast.example.com", netx.FamilyV4)
+	if err != nil || len(ipsFast) != 1 || ipsFast[0] != netip.MustParseAddr("203.0.113.88") {
+		t.Fatalf("fast primary LookupIP = %v, %v", ipsFast, err)
+	}
+	if secondHits.Load() != 0 {
+		t.Fatalf("expected healthy primary upstream not to hedge to second upstream, got %d hits", secondHits.Load())
 	}
 }

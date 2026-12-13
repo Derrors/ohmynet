@@ -16,6 +16,13 @@ import (
 	"time"
 )
 
+const (
+	// defaultEgressCacheTTL 为物理出口探测结果的默认短 TTL，避免每次拨号/探测重复触发 netlink 路由枚举。
+	defaultEgressCacheTTL = 4 * time.Second
+	// maxPooledTransports 限制 Manager 内复用 HTTP Transport 连接池的槽位上限，防止异常参数导致内存无界增长。
+	maxPooledTransports = 64
+)
+
 // Config 配置 netx 管理器。
 type Config struct {
 	Sys              SysNet
@@ -23,8 +30,27 @@ type Config struct {
 	Tracer           *Tracer
 	OverrideSourceV4 netip.Addr
 	OverrideSourceV6 netip.Addr
+	// EgressCacheTTL 可选配置物理出口缓存 TTL：
+	//   - > 0：启用指定时长的短 TTL 缓存；
+	//   - < 0：显式禁用缓存；
+	//   - == 0：使用真实 LinuxSysNet 时默认启用 4 秒缓存，注入自定义测试 SysNet 时默认禁用以保持测试确定性。
+	EgressCacheTTL time.Duration
+	// Now 可选时钟函数（供单元测试注入确定时间）。
+	Now func() time.Time
 	// LocalHostLookup 可选覆盖单标签本地主机名（无点号，如 localhost 或 Docker 容器名）的解析器（主要用于单元测试，M7）。
 	LocalHostLookup func(ctx context.Context, host string) ([]netip.Addr, error)
+}
+
+type transportPoolKey struct {
+	timeout                time.Duration
+	family                 int
+	dnsUpstreamsKey        string
+	sourceV4               netip.Addr
+	sourceV6               netip.Addr
+	maxResponseHeaderBytes int64
+	insecureSkipVerify     bool
+	tlsMinVersion          uint16
+	tlsServerName          string
 }
 
 // Manager 统一管理物理出口选择、自建解析器、绑定源地址的 Dialer/HTTP 客户端与组播 socket。
@@ -36,6 +62,16 @@ type Manager struct {
 	overrideV4      netip.Addr
 	overrideV6      netip.Addr
 	localHostLookup func(ctx context.Context, host string) ([]netip.Addr, error)
+	now             func() time.Time
+
+	egressMu       sync.RWMutex
+	egressCacheTTL time.Duration
+	egressCache    *EgressInfo
+	egressCacheAt  time.Time
+	egressGen      uint64
+
+	transportMu   sync.RWMutex
+	transportPool map[transportPoolKey]*http.Transport
 }
 
 // NewManager 创建 netx 管理器实例。
@@ -52,6 +88,18 @@ func NewManager(cfg Config) *Manager {
 	if len(cfg.DNSUpstreams) > 0 {
 		upstreams = append([]string(nil), cfg.DNSUpstreams...)
 	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	cacheTTL := cfg.EgressCacheTTL
+	if cacheTTL == 0 {
+		if _, isReal := sys.(*LinuxSysNet); isReal {
+			cacheTTL = defaultEgressCacheTTL
+		}
+	} else if cacheTTL < 0 {
+		cacheTTL = 0
+	}
 	return &Manager{
 		sys:             sys,
 		dnsUpstreams:    upstreams,
@@ -59,6 +107,9 @@ func NewManager(cfg Config) *Manager {
 		overrideV4:      cfg.OverrideSourceV4.Unmap(),
 		overrideV6:      cfg.OverrideSourceV6.Unmap(),
 		localHostLookup: cfg.LocalHostLookup,
+		now:             nowFn,
+		egressCacheTTL:  cacheTTL,
+		transportPool:   make(map[transportPoolKey]*http.Transport),
 	}
 }
 
@@ -97,9 +148,80 @@ func (m *Manager) DNSUpstreams() []string {
 	return out
 }
 
-// PhysicalEgress 实时从 main 路由表探测物理出口网卡及其源地址。
-func (m *Manager) PhysicalEgress() (*EgressInfo, error) {
+// InvalidateEgressCache 主动失效物理出口短 TTL 缓存，确保网络拓扑变更或拨号异常时下一次探测立即刷新。
+func (m *Manager) InvalidateEgressCache() {
+	if m == nil {
+		return
+	}
+	m.egressMu.Lock()
+	m.egressGen++
+	m.egressCache = nil
+	m.egressCacheAt = time.Time{}
+	m.egressMu.Unlock()
+}
+
+// CloseIdleConnections 关闭管理器连接池内所有复用的 HTTP Transport 空闲连接（供服务优雅停机调用）。
+func (m *Manager) CloseIdleConnections() {
+	if m == nil {
+		return
+	}
+	m.transportMu.RLock()
+	transports := make([]*http.Transport, 0, len(m.transportPool))
+	for _, tr := range m.transportPool {
+		transports = append(transports, tr)
+	}
+	m.transportMu.RUnlock()
+	for _, tr := range transports {
+		tr.CloseIdleConnections()
+	}
+}
+
+func cloneEgressInfo(src *EgressInfo) *EgressInfo {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if len(src.IPv6Addrs) > 0 {
+		cp.IPv6Addrs = append([]IPAddrInfo(nil), src.IPv6Addrs...)
+	}
+	if len(src.AllIPv4) > 0 {
+		cp.AllIPv4 = append([]IPAddrInfo(nil), src.AllIPv4...)
+	}
+	return &cp
+}
+
+func (m *Manager) selectPhysicalEgressCached() (*EgressInfo, error) {
+	if m.egressCacheTTL <= 0 {
+		return SelectPhysicalEgress(m.sys)
+	}
+
+	now := m.now()
+	m.egressMu.RLock()
+	gen := m.egressGen
+	if m.egressCache != nil && now.Sub(m.egressCacheAt) < m.egressCacheTTL {
+		cloned := cloneEgressInfo(m.egressCache)
+		m.egressMu.RUnlock()
+		return cloned, nil
+	}
+	m.egressMu.RUnlock()
+
 	egress, err := SelectPhysicalEgress(m.sys)
+	if err != nil {
+		return nil, err
+	}
+
+	m.egressMu.Lock()
+	if m.egressGen == gen {
+		m.egressCache = cloneEgressInfo(egress)
+		m.egressCacheAt = m.now()
+	}
+	m.egressMu.Unlock()
+	return egress, nil
+}
+
+// PhysicalEgress 从 main 路由表探测物理出口网卡及其源地址（启用短 TTL 缓存以减少重复 netlink 枚举）。
+func (m *Manager) PhysicalEgress() (*EgressInfo, error) {
+	egress, err := m.selectPhysicalEgressCached()
 	if err != nil {
 		if m.overrideV4.IsValid() || m.overrideV6.IsValid() {
 			return &EgressInfo{
@@ -274,6 +396,7 @@ type HTTPClientOptions struct {
 
 // NewHTTPClient 构建使用自建解析器 + 绑定物理出口源地址 Dialer 的 HTTP 客户端。
 // 禁用环境变量代理（Proxy: nil），绝不使用 SO_BINDTODEVICE，并在开启追踪时打印实际内核地址。
+// 当未禁用 KeepAlive 且未传入单次自定义 TLS/回调时，按可比较配置复用底层 *http.Transport，避免高频调用泄漏空闲连接。
 func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -284,26 +407,7 @@ func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
 		minTLS = tls.VersionTLS12
 	}
 
-	transport := &http.Transport{
-		Proxy:                  nil,
-		ForceAttemptHTTP2:      false,
-		DisableKeepAlives:      opts.DisableKeepAlives,
-		MaxResponseHeaderBytes: opts.MaxResponseHeaderBytes,
-		MaxIdleConns:           16,
-		IdleConnTimeout:        30 * time.Second,
-		TLSHandshakeTimeout:    minDuration(timeout, 5*time.Second),
-		ResponseHeaderTimeout:  timeout,
-		TLSClientConfig: &tls.Config{
-			MinVersion:            minTLS,
-			RootCAs:               opts.RootCAs,
-			ServerName:            opts.TLSServerName,
-			InsecureSkipVerify:    opts.InsecureSkipVerify, //nolint:gosec // controlled by explicit user setting or SPKI pinning callback
-			VerifyPeerCertificate: opts.VerifyPeerCertificate,
-		},
-		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-			return m.dialResolved(ctx, addr, opts)
-		},
-	}
+	transport := m.getOrCreateHTTPTransport(opts, timeout, minTLS)
 
 	clientTimeout := timeout
 	if opts.DisableClientTimeout {
@@ -321,6 +425,92 @@ func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
 		client.CheckRedirect = opts.CheckRedirect
 	}
 	return client
+}
+
+func (m *Manager) buildHTTPTransport(opts HTTPClientOptions, timeout time.Duration, minTLS uint16, pooled bool) *http.Transport {
+	dialOpts := opts
+	dialOpts.Timeout = timeout
+	if len(opts.DNSUpstreams) > 0 {
+		dialOpts.DNSUpstreams = append([]string(nil), opts.DNSUpstreams...)
+	}
+	maxIdle := 16
+	maxIdlePerHost := 0
+	if pooled {
+		maxIdle = 32
+		maxIdlePerHost = 8
+	}
+	return &http.Transport{
+		Proxy:                  nil,
+		ForceAttemptHTTP2:      false,
+		DisableKeepAlives:      opts.DisableKeepAlives,
+		MaxResponseHeaderBytes: opts.MaxResponseHeaderBytes,
+		MaxIdleConns:           maxIdle,
+		MaxIdleConnsPerHost:    maxIdlePerHost,
+		IdleConnTimeout:        30 * time.Second,
+		TLSHandshakeTimeout:    minDuration(timeout, 5*time.Second),
+		ResponseHeaderTimeout:  timeout,
+		TLSClientConfig: &tls.Config{
+			MinVersion:            minTLS,
+			RootCAs:               opts.RootCAs,
+			ServerName:            opts.TLSServerName,
+			InsecureSkipVerify:    opts.InsecureSkipVerify, //nolint:gosec // controlled by explicit user setting or SPKI pinning callback
+			VerifyPeerCertificate: opts.VerifyPeerCertificate,
+		},
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return m.dialResolved(ctx, addr, dialOpts)
+		},
+	}
+}
+
+func isPoolableTransportOptions(opts HTTPClientOptions) bool {
+	if opts.DisableKeepAlives {
+		return false
+	}
+	if opts.RootCAs != nil || opts.VerifyPeerCertificate != nil {
+		return false
+	}
+	if opts.ResolveHost != nil || opts.CheckTargetIP != nil {
+		return false
+	}
+	return true
+}
+
+func (m *Manager) getOrCreateHTTPTransport(opts HTTPClientOptions, timeout time.Duration, minTLS uint16) *http.Transport {
+	if !isPoolableTransportOptions(opts) {
+		return m.buildHTTPTransport(opts, timeout, minTLS, false)
+	}
+
+	key := transportPoolKey{
+		timeout:                timeout,
+		family:                 opts.Family,
+		dnsUpstreamsKey:        strings.Join(opts.DNSUpstreams, "\x00"),
+		sourceV4:               opts.SourceV4.Unmap(),
+		sourceV6:               opts.SourceV6.Unmap(),
+		maxResponseHeaderBytes: opts.MaxResponseHeaderBytes,
+		insecureSkipVerify:     opts.InsecureSkipVerify,
+		tlsMinVersion:          minTLS,
+		tlsServerName:          opts.TLSServerName,
+	}
+
+	m.transportMu.RLock()
+	if tr, ok := m.transportPool[key]; ok {
+		m.transportMu.RUnlock()
+		return tr
+	}
+	m.transportMu.RUnlock()
+
+	m.transportMu.Lock()
+	defer m.transportMu.Unlock()
+	if tr, ok := m.transportPool[key]; ok {
+		return tr
+	}
+	if len(m.transportPool) >= maxPooledTransports {
+		// 连接池已满时退化为独立 Transport，确保内存严格有界且不影响已有连接。
+		return m.buildHTTPTransport(opts, timeout, minTLS, false)
+	}
+	tr := m.buildHTTPTransport(opts, timeout, minTLS, true)
+	m.transportPool[key] = tr
+	return tr
 }
 
 // NewSystemHTTPClient 构建遵循系统路由与系统 DNS 的常规出站 HTTP 客户端（不绑定物理网卡）。
@@ -432,7 +622,7 @@ func (m *Manager) LocalGlobalIPv6Prefixes() ([]netip.Prefix, error) {
 	if m == nil || m.sys == nil {
 		return nil, nil
 	}
-	egress, err := SelectPhysicalEgress(m.sys)
+	egress, err := m.selectPhysicalEgressCached()
 	if err != nil || egress == nil || egress.Interface == "" {
 		return nil, err
 	}
@@ -614,6 +804,7 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 		}
 		chosenSrc := chooseSourceForTarget(ip, srcV4, srcV6)
 		if !ip.IsLoopback() && !chosenSrc.IsValid() {
+			m.InvalidateEgressCache()
 			lastErr = fmt.Errorf("no physical source IP available for family %s", targetNet)
 			continue
 		}
@@ -630,6 +821,8 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 		connStart := time.Now()
 		conn, dialErr := dialer.DialContext(ctx, targetNet, net.JoinHostPort(ip.String(), port))
 		if dialErr != nil {
+			// 拨号失败时立即失效物理出口缓存，避免源地址变更（如 DHCP 续租 / IPv6 PD 轮换）被旧缓存拖延恢复。
+			m.InvalidateEgressCache()
 			lastErr = dialErr
 			continue
 		}
@@ -794,7 +987,7 @@ func (m *Manager) currentSourceIPs() (netip.Addr, netip.Addr) {
 	if m.overrideV4.IsValid() || m.overrideV6.IsValid() {
 		v4, v6 := m.overrideV4, m.overrideV6
 		if !v4.IsValid() || !v6.IsValid() {
-			if egress, err := SelectPhysicalEgress(m.sys); err == nil {
+			if egress, err := m.selectPhysicalEgressCached(); err == nil {
 				if !v4.IsValid() {
 					v4 = egress.IPv4
 				}
@@ -805,7 +998,7 @@ func (m *Manager) currentSourceIPs() (netip.Addr, netip.Addr) {
 		}
 		return v4, v6
 	}
-	egress, err := SelectPhysicalEgress(m.sys)
+	egress, err := m.selectPhysicalEgressCached()
 	if err != nil {
 		return netip.Addr{}, netip.Addr{}
 	}
