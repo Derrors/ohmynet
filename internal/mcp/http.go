@@ -11,6 +11,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
 
+	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/hook"
 )
@@ -32,8 +33,14 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.DELETE("/api/mcp/tokens/{id}", s.handleDeleteToken).Bind(adminOnly)
 
 	// MCP 专用只读工具接口（仅接受 omn_mcp_* token，拒绝管理员/查看者会话 token，D2）。
-	se.Router.GET("/api/mcp/v1/tools", s.handleListTools).Bind(mcpAuth)
-	se.Router.POST("/api/mcp/v1/tools/{name}/call", s.handleCallTool).Bind(mcpAuth)
+	// PocketBase v0.43+ 全局默认挂载 pbRejectUnknownToken（e.Auth==nil 且带 Authorization 头即返回 401），
+	// 自定义 MCP token 路由需显式解绑该全局中间件，由 requireMCPToken 统一校验并审计。
+	se.Router.GET("/api/mcp/v1/tools", s.handleListTools).
+		Bind(mcpAuth).
+		Unbind(apis.DefaultRejectUnknownTokenMiddlewareId)
+	se.Router.POST("/api/mcp/v1/tools/{name}/call", s.handleCallTool).
+		Bind(mcpAuth).
+		Unbind(apis.DefaultRejectUnknownTokenMiddlewareId)
 }
 
 func (s *Service) requireMCPToken() *hook.Handler[*core.RequestEvent] {

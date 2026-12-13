@@ -649,7 +649,10 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 
 	srvErrCh := make(chan error, 1)
 	go func() {
-		srvErrCh <- bridge.Run(runCtx, &sdkmcp.IOTransport{Reader: c2sR, Writer: s2cW})
+		err := bridge.Run(runCtx, &sdkmcp.IOTransport{Reader: c2sR, Writer: s2cW})
+		_ = c2sR.Close()
+		_ = s2cW.Close()
+		srvErrCh <- err
 	}()
 
 	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "e2e-test-client", Version: "1.0.0"}, nil)
