@@ -352,6 +352,18 @@ CGO_ENABLED=0 go run ./tools/release \
 
 支持的可选参数还包括 `--targets`、`--pubkeys`（额外轮换公钥 CSV）、`--min-supported-from`、`--commit`、`--build-time` 与 `--skip-web-build`。
 
+### 9.5 GitHub Actions 自动签名发版与 GHCR 镜像发布（`.github/workflows/release.yml`）
+
+推送符合 `vX.Y.Z`（或预发布 `vX.Y.Z-rc.1`）格式的 Git 标签后，`.github/workflows/release.yml` 会按顺序执行三阶段流程：
+
+1. **`verify`**：校验 SemVer 标签格式、核对 `CHANGELOG.md` 与 `CHANGELOG.zh-CN.md` 均包含对应的 `## [X.Y.Z]` 章节，并运行完整的 `make lint` 与 `make test`；
+2. **`release`**：读取仓库 Secret `OHMYNET_RELEASE_SIGNING_KEY`（推荐使用 `openssl genpkey -algorithm ED25519` 生成的离线 Ed25519 私钥，绝不提交进仓库），调用 `tools/release` 构建双平台 `ohmynet` + `ohmynet-agent` 签名发布物、`install.sh` 与 `SHA256SUMS`，在 Runner 内独立完成 `sha256sum -c`、OpenSSL 3 `-rawin` 验签与 `shellcheck` 检查后，创建 GitHub Release 并清理临时私钥文件；
+3. **`docker`**：在 `release` 成功后构建并推送 `linux/amd64` + `linux/arm64` 多架构镜像至 `ghcr.io/<owner>/ohmynet` 与 `ghcr.io/<owner>/ohmynet-agent`（仅稳定版更新 `:latest` 与 `:vX.Y` 标签）。
+
+可选仓库变量（Repository Variables）：
+- `OHMYNET_EXTRA_PUBLIC_KEYS`：密钥轮换过渡期附加的 64 位十六进制 Ed25519 公钥 CSV（透传给 `--pubkeys`）；
+- `OHMYNET_MIN_SUPPORTED_FROM`：可选最低升级起点版本号（透传给 `--min-supported-from`）。
+
 ## 10. 安全边界说明
 
 - **SSDP / UPnP IGD 发现与端口映射边界**：`netdiag` 与 `upnp_wan` 仅执行只读 UPnP SOAP 动作，`port_forward` 端口映射写动作严格限定在 `internal/device/adapter/upnpigd/`（受全局开关与 AST 守卫双重约束），并严格校验 `LOCATION` 必须为等于 SSDP 应答发送方地址的 IP 字面量（且位于出口子网内；`upnp_wan` 与端口映射额外要求等于默认网关）、`controlURL` 必须与 `LOCATION` 同源并禁用 HTTP 重定向。需明确：**SSDP 发送方地址可被伪造，但劫持需要 ARP 欺骗，超出防护边界**。

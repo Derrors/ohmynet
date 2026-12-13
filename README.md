@@ -173,10 +173,13 @@ All 15 tools are **strictly read-only**: they query stored snapshots without tri
 [Traffic API](docs/traffic-api.md) ·
 [MCP Integration](docs/mcp.md)
 
-For developers:
+For developers & security:
 [System Design](docs/design.md) ·
 [Development Guide](docs/development.md) ·
-[Traffic Collection Evaluation](docs/evaluations/m6d-traffic-collection.md)
+[Traffic Collection Evaluation](docs/evaluations/m6d-traffic-collection.md) ·
+[Changelog](CHANGELOG.md) ·
+[Contributing](CONTRIBUTING.md) ·
+[Security Policy](SECURITY.md)
 
 <sub>Note: Detailed guides under <code>docs/</code> are currently written in Simplified Chinese.</sub>
 

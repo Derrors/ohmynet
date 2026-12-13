@@ -173,9 +173,12 @@ cat ./data/setup.token
 [流量查询 API](docs/traffic-api.md) ·
 [只读 MCP 接入](docs/mcp.md)
 
-开发者：[系统架构设计](docs/design.md) ·
+开发者与安全：[系统架构设计](docs/design.md) ·
 [开发指南](docs/development.md) ·
-[流量采集方案评估](docs/evaluations/m6d-traffic-collection.md)
+[流量采集方案评估](docs/evaluations/m6d-traffic-collection.md) ·
+[更新日志](CHANGELOG.zh-CN.md) ·
+[参与贡献](CONTRIBUTING.md) ·
+[安全政策](SECURITY.md)
 
 ## 隐私与免责声明
 

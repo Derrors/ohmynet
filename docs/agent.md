@@ -36,7 +36,7 @@
 - **最小文件能力与零 setuid/setgid 校验**：构建阶段对 `/usr/local/bin/ohmynet-agent` 授予 `setcap cap_net_bind_service=+ep`，随后立即卸载临时工具 `libcap-setcap`，并强制校验镜像内零 setuid/setgid 文件（`find / -xdev -perm /6000 -type f` 为空）；
 - **exec 形式 `ENTRYPOINT`**：镜像使用 `ENTRYPOINT ["/usr/local/bin/ohmynet-agent"]` 直接启动 PID 1，确保在 `no-new-privileges:true` 下仍可按需继承 `CAP_NET_BIND_SERVICE`。
 
-本地多平台构建命令：
+正式发版后可直接拉取 GHCR 多架构镜像 `ghcr.io/derrors/ohmynet-agent:<version>`（`linux/amd64`、`linux/arm64`），也可按如下命令本地构建：
 
 ```bash
 docker buildx build \
