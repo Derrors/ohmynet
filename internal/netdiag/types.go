@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/upnp"
 )
 
 const (
@@ -100,23 +101,8 @@ type TUNReport struct {
 	BoundRestoresPhysical bool            `json:"bound_restores_physical"`
 }
 
-// RouterReport 描述通过只读 SSDP + UPnP IGD 获取的路由器信息与 WAN 状态。
-type RouterReport struct {
-	Discovered       bool   `json:"discovered"`
-	SenderIP         string `json:"sender_ip,omitempty"`
-	IsDefaultGateway bool   `json:"is_default_gateway"`
-	Manufacturer     string `json:"manufacturer,omitempty"`
-	ModelName        string `json:"model_name,omitempty"`
-	FriendlyName     string `json:"friendly_name,omitempty"`
-	Location         string `json:"location,omitempty"`
-	ControlURL       string `json:"control_url,omitempty"`
-	ServiceType      string `json:"service_type,omitempty"`
-	WANIPv4          string `json:"wan_ipv4,omitempty"`
-	ConnectionStatus string `json:"connection_status,omitempty"`
-	ConnectionType   string `json:"connection_type,omitempty"`
-	UptimeSeconds    uint64 `json:"uptime_seconds,omitempty"`
-	Error            string `json:"error,omitempty"`
-}
+// RouterReport 描述通过只读 SSDP + UPnP IGD 获取的路由器信息与 WAN 状态（复用 internal/upnp 唯一定义）。
+type RouterReport = upnp.RouterReport
 
 // EchoResult 记录单个回显源的探测结果。
 type EchoResult struct {
