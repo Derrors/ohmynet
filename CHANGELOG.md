@@ -6,7 +6,9 @@ All notable changes to `ohmynet` are documented in this file. This project follo
 
 ## [Unreleased]
 
-Initial unified release of `ohmynet` (control plane) and `ohmynet-agent` (optional VPS companion daemon), covering all core milestones (M0–M9):
+## [0.1.0] - 2026-12-13
+
+Initial public release of `ohmynet` (control plane) and `ohmynet-agent` (optional VPS companion daemon):
 
 ### Reachability
 - **Unified Exposure orchestration (`internal/exposure`):** Publish local services via `frp`, `ipv6`, `hybrid`, UPnP `port_forward`, or `auto` strategies with coordinated DDNS, ACME TLS, embedded `frpc`, `ingress` reverse proxy, and `mihomo` direct-bypass rules.

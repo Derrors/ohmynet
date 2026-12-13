@@ -6,7 +6,9 @@
 
 ## [Unreleased]
 
-`ohmynet`（控制面）与 `ohmynet-agent`（可选 VPS 伴生节点）首个完整版本，涵盖全部核心功能里程碑（M0–M9）：
+## [0.1.0] - 2026-12-13
+
+`ohmynet`（控制面）与 `ohmynet-agent`（可选 VPS 伴生节点）首个公开发布版本：
 
 ### 可达性编排
 - **统一 Exposure 编排（`internal/exposure`）**：支持 `frp`、`ipv6`、`hybrid`、UPnP `port_forward` 与 `auto` 五种策略，一键联动 DDNS、ACME 证书、内嵌 `frpc`、`ingress` 反代与 `mihomo` 直连旁路规则。

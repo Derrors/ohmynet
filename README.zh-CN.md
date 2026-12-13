@@ -11,6 +11,7 @@
   </p>
 
   <p>
+    <a href="https://github.com/Derrors/ohmynet/releases/latest"><img src="https://img.shields.io/github/v/release/Derrors/ohmynet?style=flat" alt="Release"></a>
     <img src="https://img.shields.io/badge/Go-1.27-00ADD8?style=flat&logo=go&logoColor=white" alt="Go 1.27">
     <img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Linux%20amd64%20%C2%B7%20arm64-0063ff?style=flat&logo=linux&logoColor=white" alt="平台：Linux amd64 与 arm64">
     <img src="https://img.shields.io/badge/MCP-15%20%E4%B8%AA%E5%8F%AA%E8%AF%BB%E5%B7%A5%E5%85%B7-7b61ff?style=flat" alt="MCP：15 个只读工具">
@@ -23,6 +24,7 @@
     <a href="#工作原理"><strong>工作原理</strong></a> ·
     <a href="#mcp-工具"><strong>MCP 工具</strong></a> ·
     <a href="#文档"><strong>文档</strong></a> ·
+    <a href="https://github.com/Derrors/ohmynet/releases">版本发布</a> ·
     <a href="README.md">English</a>
   </p>
 </div>

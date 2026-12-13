@@ -11,6 +11,7 @@
   </p>
 
   <p>
+    <a href="https://github.com/Derrors/ohmynet/releases/latest"><img src="https://img.shields.io/github/v/release/Derrors/ohmynet?style=flat" alt="Release"></a>
     <img src="https://img.shields.io/badge/Go-1.27-00ADD8?style=flat&logo=go&logoColor=white" alt="Go 1.27">
     <img src="https://img.shields.io/badge/platform-Linux%20amd64%20%C2%B7%20arm64-0063ff?style=flat&logo=linux&logoColor=white" alt="Platform: Linux amd64 and arm64">
     <img src="https://img.shields.io/badge/MCP-15%20read--only%20tools-7b61ff?style=flat" alt="MCP: 15 read-only tools">
@@ -23,6 +24,7 @@
     <a href="#how-it-works"><strong>Architecture</strong></a> ·
     <a href="#mcp-tools"><strong>MCP Tools</strong></a> ·
     <a href="#documentation"><strong>Documentation</strong></a> ·
+    <a href="https://github.com/Derrors/ohmynet/releases">Releases</a> ·
     <a href="README.zh-CN.md">简体中文</a>
   </p>
 </div>
