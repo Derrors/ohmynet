@@ -218,3 +218,117 @@ func TestRealtimeRecordAndMergeDimensions(t *testing.T) {
 		t.Fatalf("expected countries cleared, got %+v", countries)
 	}
 }
+
+func TestRealtimeStoreAllSubMapsStrictlyBounded(t *testing.T) {
+	store := NewStore(60, newQuietLogger())
+	store.limits = storeLimits{
+		maxMinuteBuckets:       6,
+		maxDomains:             8,
+		maxIPs:                 8,
+		maxProxies:             6,
+		maxRules:               6,
+		maxRuleChains:          8,
+		maxCountries:           5,
+		maxDeviceSources:       6,
+		maxDeviceDetailEntries: 5,
+		maxTotalDeviceDetails:  10,
+		maxNestedSetEntries:    4,
+	}
+
+	baseTS := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 40; i++ {
+		ts := baseTS.Add(time.Duration(i%12) * time.Minute).UnixMilli()
+		store.RecordTraffic("inst-cap", TrafficMeta{
+			Domain:      fmt.Sprintf("dom-%02d.example.com", i),
+			IP:          fmt.Sprintf("203.0.113.%d", (i%200)+1),
+			SourceIP:    fmt.Sprintf("198.51.100.%d", (i%12)+1),
+			Chains:      []string{fmt.Sprintf("Node-%02d", i%12), "Proxy"},
+			Rule:        "RuleSet",
+			RulePayload: fmt.Sprintf("R-%02d", i%12),
+			Upload:      int64(i+1) * 10,
+			Download:    int64(i+1) * 20,
+		}, 1, ts)
+		store.RecordCountryTraffic("inst-cap", &geoip.Location{
+			Country:     fmt.Sprintf("C%02d", i%12),
+			CountryName: fmt.Sprintf("Country-%02d", i%12),
+			Continent:   "EU",
+		}, int64(i+1)*10, int64(i+1)*20, 1, ts)
+	}
+
+	// 同一个热门域名写入 20 个不同 IP，验证嵌套集合受 maxNestedSetEntries=4 限制。
+	for i := 0; i < 20; i++ {
+		store.RecordTraffic("inst-cap", TrafficMeta{
+			Domain:   "hot.example.com",
+			IP:       fmt.Sprintf("192.0.2.%d", i+1),
+			SourceIP: "198.51.100.1",
+			Chains:   []string{"HotNode"},
+			Rule:     "Match",
+			Upload:   1000,
+			Download: 2000,
+		}, 1, baseTS.UnixMilli())
+	}
+
+	store.mu.RLock()
+	inst := store.byInstance["inst-cap"]
+	if inst == nil {
+		store.mu.RUnlock()
+		t.Fatal("missing inst-cap")
+	}
+	if len(inst.minutes) > store.limits.maxMinuteBuckets {
+		t.Errorf("minutes exceeded cap: %d > %d", len(inst.minutes), store.limits.maxMinuteBuckets)
+	}
+	if len(inst.domains) > store.limits.maxDomains {
+		t.Errorf("domains exceeded cap: %d > %d", len(inst.domains), store.limits.maxDomains)
+	}
+	if len(inst.ips) > store.limits.maxIPs {
+		t.Errorf("ips exceeded cap: %d > %d", len(inst.ips), store.limits.maxIPs)
+	}
+	if len(inst.proxies) > store.limits.maxProxies {
+		t.Errorf("proxies exceeded cap: %d > %d", len(inst.proxies), store.limits.maxProxies)
+	}
+	if len(inst.devices) > store.limits.maxDeviceSources {
+		t.Errorf("devices exceeded cap: %d > %d", len(inst.devices), store.limits.maxDeviceSources)
+	}
+	if len(inst.rules) > store.limits.maxRules {
+		t.Errorf("rules exceeded cap: %d > %d", len(inst.rules), store.limits.maxRules)
+	}
+	if len(inst.ruleChains) > store.limits.maxRuleChains {
+		t.Errorf("ruleChains exceeded cap: %d > %d", len(inst.ruleChains), store.limits.maxRuleChains)
+	}
+	if len(inst.countries) > store.limits.maxCountries {
+		t.Errorf("countries exceeded cap: %d > %d", len(inst.countries), store.limits.maxCountries)
+	}
+	if len(inst.deviceDomains) > store.limits.maxDeviceSources {
+		t.Errorf("deviceDomains outer exceeded cap: %d > %d", len(inst.deviceDomains), store.limits.maxDeviceSources)
+	}
+	totalDD := 0
+	for src, sub := range inst.deviceDomains {
+		if len(sub) > store.limits.maxDeviceDetailEntries {
+			t.Errorf("deviceDomains[%s] exceeded per-device cap: %d > %d", src, len(sub), store.limits.maxDeviceDetailEntries)
+		}
+		totalDD += len(sub)
+	}
+	if totalDD > store.limits.maxTotalDeviceDetails {
+		t.Errorf("deviceDomains total exceeded global cap: %d > %d", totalDD, store.limits.maxTotalDeviceDetails)
+	}
+	if len(inst.deviceIPs) > store.limits.maxDeviceSources {
+		t.Errorf("deviceIPs outer exceeded cap: %d > %d", len(inst.deviceIPs), store.limits.maxDeviceSources)
+	}
+	totalDI := 0
+	for src, sub := range inst.deviceIPs {
+		if len(sub) > store.limits.maxDeviceDetailEntries {
+			t.Errorf("deviceIPs[%s] exceeded per-device cap: %d > %d", src, len(sub), store.limits.maxDeviceDetailEntries)
+		}
+		totalDI += len(sub)
+	}
+	if totalDI > store.limits.maxTotalDeviceDetails {
+		t.Errorf("deviceIPs total exceeded global cap: %d > %d", totalDI, store.limits.maxTotalDeviceDetails)
+	}
+	hotDom := inst.domains["hot.example.com"]
+	if hotDom == nil {
+		t.Errorf("expected high-traffic hot.example.com to survive eviction")
+	} else if len(hotDom.ips) > store.limits.maxNestedSetEntries {
+		t.Errorf("nested ips set exceeded cap: %d > %d", len(hotDom.ips), store.limits.maxNestedSetEntries)
+	}
+	store.mu.RUnlock()
+}

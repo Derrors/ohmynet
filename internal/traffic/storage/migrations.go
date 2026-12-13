@@ -294,36 +294,25 @@ func migrateV1(ctx context.Context, tx *sql.Tx) error {
 			PRIMARY KEY (instance_id, rule, ip)
 		);`,
 
-		// Indexes (aligned with neko-master schema.ts)
-		`CREATE INDEX IF NOT EXISTS idx_device_domain_source_ip ON device_domain_stats(instance_id, source_ip);`,
-		`CREATE INDEX IF NOT EXISTS idx_device_ip_source_ip ON device_ip_stats(instance_id, source_ip);`,
+		// 非主键前缀的查询索引（移除 19 个已被 PRIMARY KEY 前缀完全覆盖的冗余二级索引，显著降低写入放大与磁盘占用）。
 		`CREATE INDEX IF NOT EXISTS idx_domain_proxy_chain ON domain_proxy_stats(instance_id, chain);`,
 		`CREATE INDEX IF NOT EXISTS idx_ip_proxy_chain ON ip_proxy_stats(instance_id, chain);`,
-		`CREATE INDEX IF NOT EXISTS idx_rule_chain_traffic ON rule_chain_traffic(instance_id, rule);`,
-		`CREATE INDEX IF NOT EXISTS idx_rule_domain_traffic ON rule_domain_traffic(instance_id, rule);`,
-		`CREATE INDEX IF NOT EXISTS idx_rule_ip_traffic ON rule_ip_traffic(instance_id, rule);`,
-		`CREATE INDEX IF NOT EXISTS idx_domain_stats_instance ON domain_stats(instance_id);`,
-		`CREATE INDEX IF NOT EXISTS idx_ip_stats_instance ON ip_stats(instance_id);`,
-		`CREATE INDEX IF NOT EXISTS idx_proxy_stats_instance ON proxy_stats(instance_id);`,
-		`CREATE INDEX IF NOT EXISTS idx_rule_stats_instance ON rule_stats(instance_id);`,
-		`CREATE INDEX IF NOT EXISTS idx_rule_proxy_map ON rule_proxy_map(instance_id, rule, proxy);`,
-		`CREATE INDEX IF NOT EXISTS idx_country_stats_instance ON country_stats(instance_id);`,
-		`CREATE INDEX IF NOT EXISTS idx_hourly_stats_instance ON hourly_stats(instance_id);`,
-		`CREATE INDEX IF NOT EXISTS idx_minute_stats_instance_minute ON minute_stats(instance_id, minute);`,
-		`CREATE INDEX IF NOT EXISTS idx_minute_dim_instance_minute ON minute_dim_stats(instance_id, minute);`,
-		`CREATE INDEX IF NOT EXISTS idx_minute_dim_instance_minute_domain ON minute_dim_stats(instance_id, minute, domain);`,
 		`CREATE INDEX IF NOT EXISTS idx_minute_dim_instance_minute_ip ON minute_dim_stats(instance_id, minute, ip);`,
 		`CREATE INDEX IF NOT EXISTS idx_minute_dim_instance_minute_chain ON minute_dim_stats(instance_id, minute, chain);`,
 		`CREATE INDEX IF NOT EXISTS idx_minute_dim_instance_minute_rule ON minute_dim_stats(instance_id, minute, rule);`,
 		`CREATE INDEX IF NOT EXISTS idx_minute_dim_instance_minute_source ON minute_dim_stats(instance_id, minute, source_ip);`,
-		`CREATE INDEX IF NOT EXISTS idx_minute_country_instance_minute ON minute_country_stats(instance_id, minute);`,
-		`CREATE INDEX IF NOT EXISTS idx_hourly_dim_instance_hour ON hourly_dim_stats(instance_id, hour);`,
-		`CREATE INDEX IF NOT EXISTS idx_hourly_dim_instance_hour_domain ON hourly_dim_stats(instance_id, hour, domain);`,
 		`CREATE INDEX IF NOT EXISTS idx_hourly_dim_instance_hour_ip ON hourly_dim_stats(instance_id, hour, ip);`,
 		`CREATE INDEX IF NOT EXISTS idx_hourly_dim_instance_hour_chain ON hourly_dim_stats(instance_id, hour, chain);`,
 		`CREATE INDEX IF NOT EXISTS idx_hourly_dim_instance_hour_rule ON hourly_dim_stats(instance_id, hour, rule);`,
 		`CREATE INDEX IF NOT EXISTS idx_hourly_dim_instance_hour_source ON hourly_dim_stats(instance_id, hour, source_ip);`,
-		`CREATE INDEX IF NOT EXISTS idx_hourly_country_instance_hour ON hourly_country_stats(instance_id, hour);`,
+
+		// 前导时间索引：使 retention 跨实例按 minute < ? / hour < ? 批量删除走索引范围扫描而非全表扫描。
+		`CREATE INDEX IF NOT EXISTS idx_minute_stats_minute ON minute_stats(minute);`,
+		`CREATE INDEX IF NOT EXISTS idx_minute_dim_minute ON minute_dim_stats(minute);`,
+		`CREATE INDEX IF NOT EXISTS idx_minute_country_minute ON minute_country_stats(minute);`,
+		`CREATE INDEX IF NOT EXISTS idx_hourly_stats_hour ON hourly_stats(hour);`,
+		`CREATE INDEX IF NOT EXISTS idx_hourly_dim_hour ON hourly_dim_stats(hour);`,
+		`CREATE INDEX IF NOT EXISTS idx_hourly_country_hour ON hourly_country_stats(hour);`,
 	}
 
 	for _, stmt := range stmts {

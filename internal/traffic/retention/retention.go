@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/traffic/normalize"
 	"github.com/Derrors/ohmynet/internal/traffic/storage"
 )
@@ -26,8 +27,10 @@ const (
 	DefaultCleanupInterval = 6 * time.Hour
 	// defaultDeleteBatchSize 每批按 rowid 删除的最大行数，批间释放写锁以免阻塞并发流量刷盘（S6）。
 	defaultDeleteBatchSize = 5000
-	// checkpointThresholdRows 单轮清理删除超过该行数时执行非阻塞被动 WAL checkpoint 与 PRAGMA optimize。
+	// checkpointThresholdRows 单轮清理删除超过该行数时执行 incremental_vacuum(200) 与非阻塞被动 WAL checkpoint。
 	checkpointThresholdRows = 10000
+	// defaultIncrementalVacuumPages 单次大批量删除后渐进回收的最大页数。
+	defaultIncrementalVacuumPages = 200
 )
 
 // Config 定义分层数据保留策略。
@@ -58,26 +61,25 @@ type CleanupResult struct {
 	HourlyCountryDeleted       int64
 	InboundRouteHourlyDeleted  int64
 	InboundTunnelHourlyDeleted int64
+	IncrementalVacuumed        bool
 	Checkpointed               bool
 }
 
 // Service 负责定时与按需清理过期的分钟级和小时级统计行。
 type Service struct {
-	db        *storage.DB
-	logger    *slog.Logger
-	now       func() time.Time
-	interval  time.Duration
-	batchSize int
+	db                  *storage.DB
+	logger              *slog.Logger
+	now                 func() time.Time
+	interval            time.Duration
+	batchSize           int
+	checkpointThreshold int64
 
 	cfgMu        sync.RWMutex
 	cfg          Config
 	onMinuteDays func(days int)
 
 	runMu sync.Mutex
-
-	schedMu     sync.Mutex
-	schedCancel context.CancelFunc
-	schedDone   chan struct{}
+	sched schedule.Runner
 }
 
 // New 创建保留期清理服务。
@@ -93,13 +95,14 @@ func New(db *storage.DB, cfg Config, logger *slog.Logger, nowFn func() time.Time
 		onMinuteDays(cfg.MinuteDays)
 	}
 	return &Service{
-		db:           db,
-		logger:       logger,
-		now:          nowFn,
-		interval:     DefaultCleanupInterval,
-		batchSize:    defaultDeleteBatchSize,
-		cfg:          cfg,
-		onMinuteDays: onMinuteDays,
+		db:                  db,
+		logger:              logger,
+		now:                 nowFn,
+		interval:            DefaultCleanupInterval,
+		batchSize:           defaultDeleteBatchSize,
+		checkpointThreshold: checkpointThresholdRows,
+		cfg:                 cfg,
+		onMinuteDays:        onMinuteDays,
 	}
 }
 
@@ -107,6 +110,13 @@ func New(db *storage.DB, cfg Config, logger *slog.Logger, nowFn func() time.Time
 func (s *Service) SetBatchSize(n int) {
 	if n > 0 {
 		s.batchSize = n
+	}
+}
+
+// SetCheckpointThreshold 设置触发 incremental_vacuum 与被动 checkpoint 的删除行数阈值（主要用于单元测试）。
+func (s *Service) SetCheckpointThreshold(n int64) {
+	if n >= 0 {
+		s.checkpointThreshold = n
 	}
 }
 
@@ -141,51 +151,21 @@ func (s *Service) UpdateConfig(next Config) Config {
 
 // Start 启动定时清理协程（启动后立即执行一次，随后按周期执行）。
 func (s *Service) Start(ctx context.Context) {
-	s.schedMu.Lock()
-	defer s.schedMu.Unlock()
-	if s.schedCancel != nil {
-		return
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	s.schedCancel = cancel
-	s.schedDone = done
-
-	go func() {
-		defer close(done)
+	s.sched.StartLoop(ctx, schedule.LoopOptions{
+		Name:           "traffic.retention",
+		Interval:       s.interval,
+		RunImmediately: true,
+		Logger:         s.logger,
+	}, func(runCtx context.Context) {
 		if _, err := s.RunCleanup(runCtx); err != nil && runCtx.Err() == nil {
-			s.logger.Warn("initial traffic retention cleanup failed", "error", err)
+			s.logger.Warn("scheduled traffic retention cleanup failed", "error", err)
 		}
-		ticker := time.NewTicker(s.interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-runCtx.Done():
-				return
-			case <-ticker.C:
-				if _, err := s.RunCleanup(runCtx); err != nil && runCtx.Err() == nil {
-					s.logger.Warn("scheduled traffic retention cleanup failed", "error", err)
-				}
-			}
-		}
-	}()
+	})
 }
 
 // Stop 优雅停止定时清理协程。
 func (s *Service) Stop() {
-	s.schedMu.Lock()
-	cancel := s.schedCancel
-	done := s.schedDone
-	s.schedCancel = nil
-	s.schedDone = nil
-	s.schedMu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
-	}
+	s.sched.Stop()
 }
 
 // RunCleanup 按当前配置执行一次分层清理（autoCleanup=false 时跳过）。
@@ -218,8 +198,14 @@ func (s *Service) RunCleanupForce(ctx context.Context, minuteDays, hourlyDays in
 		res.InboundRouteMinuteDeleted + res.InboundTunnelMinuteDeleted +
 		res.HourlyStatsDeleted + res.HourlyDimDeleted + res.HourlyCountryDeleted +
 		res.InboundRouteHourlyDeleted + res.InboundTunnelHourlyDeleted
-	if totalDeleted > checkpointThresholdRows {
-		// 不在写锁下执行全库 VACUUM（会导致长时间阻塞流量刷盘），改为非阻塞被动 WAL checkpoint + PRAGMA optimize。
+	if totalDeleted > s.checkpointThreshold {
+		// 先渐进回收空闲页再执行非阻塞被动 WAL checkpoint + PRAGMA optimize，
+		// 既实际回收磁盘空间又避免全库 VACUUM 长时间阻塞流量刷盘。
+		if err := s.db.IncrementalVacuum(ctx, defaultIncrementalVacuumPages); err != nil {
+			s.logger.Warn("traffic.db incremental vacuum after cleanup failed", "error", err)
+		} else {
+			res.IncrementalVacuumed = true
+		}
 		if err := s.db.CheckpointPassive(ctx); err != nil {
 			s.logger.Warn("traffic.db passive checkpoint after cleanup failed", "error", err)
 		} else {

@@ -225,4 +225,36 @@ func TestTieredRetentionPortedFromNekoMaster(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("runs incremental_vacuum and passive checkpoint after large deletion batch", func(t *testing.T) {
+		db, err := storage.Open(t.TempDir() + "/traffic-vac.db")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		for i := 0; i < 30; i++ {
+			m := fmt.Sprintf("2026-06-01T00:%02d:00", i)
+			if _, err := db.WriteDB().Exec(`
+				INSERT INTO minute_dim_stats (instance_id, minute, domain, ip, source_ip, chain, rule, upload, download, connections)
+				VALUES (?, ?, ?, '203.0.113.1', '', 'ProxyA', 'RuleA', 1, 1, 1)
+			`, instID, m, fmt.Sprintf("vac-%d.example.com", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		now := time.Date(2026, 6, 20, 0, 0, 0, 0, time.UTC)
+		svc := retention.New(db, retention.Config{MinuteDays: 7, HourlyDays: 30, AutoCleanup: true}, nil, func() time.Time { return now }, nil)
+		svc.SetCheckpointThreshold(10)
+		res, err := svc.RunCleanup(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.MinuteDimDeleted != 30 {
+			t.Fatalf("expected 30 deleted rows, got %d", res.MinuteDimDeleted)
+		}
+		if !res.IncrementalVacuumed || !res.Checkpointed {
+			t.Fatalf("expected IncrementalVacuumed=true and Checkpointed=true, got %+v", res)
+		}
+	})
 }

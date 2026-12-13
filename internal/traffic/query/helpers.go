@@ -338,10 +338,58 @@ func remapRangeRowsToFullChains(rangeRows, baselineRows []realtime.RuleChainRow)
 	return mapped
 }
 
-func expandShortChainsForRules(ctx context.Context, db *sql.DB, instanceID string, chains, rules []string) []string {
+type ruleChainExpander struct {
+	byRule    map[string][]string
+	allChains []string
+}
+
+func hasAnyShortChain(chains []string) bool {
+	for _, c := range chains {
+		if c != "" && !strings.Contains(c, ">") {
+			return true
+		}
+	}
+	return false
+}
+
+// loadRuleChainExpander 一次性加载指定实例的 rule_chain_traffic 映射，避免列表页逐行 N+1 查询。
+func loadRuleChainExpander(ctx context.Context, db *sql.DB, instanceID string) *ruleChainExpander {
+	rows, err := db.QueryContext(ctx, `
+		SELECT rule, chain
+		FROM rule_chain_traffic
+		WHERE instance_id = ?
+	`, instanceID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	exp := &ruleChainExpander{
+		byRule: make(map[string][]string),
+	}
+	seenAll := make(map[string]struct{})
+	for rows.Next() {
+		var rule, chain string
+		if err := rows.Scan(&rule, &chain); err != nil {
+			continue
+		}
+		chain = strings.TrimSpace(chain)
+		if chain == "" {
+			continue
+		}
+		exp.byRule[rule] = append(exp.byRule[rule], chain)
+		if _, ok := seenAll[chain]; !ok {
+			seenAll[chain] = struct{}{}
+			exp.allChains = append(exp.allChains, chain)
+		}
+	}
+	return exp
+}
+
+func (e *ruleChainExpander) expand(chains, rules []string) []string {
 	normChains := uniqueNonEmpty(chains)
-	if len(normChains) == 0 {
-		return []string{}
+	if len(normChains) == 0 || e == nil {
+		return normChains
 	}
 	var shortChains []string
 	var fullChains []string
@@ -357,36 +405,33 @@ func expandShortChainsForRules(ctx context.Context, db *sql.DB, instanceID strin
 	}
 
 	normRules := uniqueNonEmpty(rules)
-	whereParts := []string{}
-	args := []any{instanceID}
+	var candidates []string
 	if len(normRules) > 0 {
-		ph := make([]string, len(normRules))
-		for i, r := range normRules {
-			ph[i] = "?"
-			args = append(args, r)
+		for _, r := range normRules {
+			candidates = append(candidates, e.byRule[r]...)
 		}
-		whereParts = append(whereParts, "rule IN ("+strings.Join(ph, ", ")+")")
+	} else {
+		candidates = e.allChains
 	}
-
-	matchers := make([]string, 0, len(shortChains))
-	for _, c := range shortChains {
-		matchers = append(matchers, "(chain = ? OR chain LIKE ?)")
-		args = append(args, c, c+normalize.ChainSeparator+"%")
-	}
-	whereParts = append(whereParts, "("+strings.Join(matchers, " OR ")+")")
-
-	q := "SELECT DISTINCT chain FROM rule_chain_traffic WHERE instance_id = ? AND " + strings.Join(whereParts, " AND ") + " LIMIT 500"
-	rows, err := db.QueryContext(ctx, q, args...)
-	if err != nil {
+	if len(candidates) == 0 {
 		return normChains
 	}
-	defer rows.Close()
 
 	var expanded []string
-	for rows.Next() {
-		var ch string
-		if err := rows.Scan(&ch); err == nil && strings.TrimSpace(ch) != "" {
-			expanded = append(expanded, ch)
+	seen := make(map[string]struct{})
+	for _, cand := range candidates {
+		if _, dup := seen[cand]; dup {
+			continue
+		}
+		for _, sc := range shortChains {
+			if cand == sc || strings.HasPrefix(cand, sc+normalize.ChainSeparator) {
+				seen[cand] = struct{}{}
+				expanded = append(expanded, cand)
+				break
+			}
+		}
+		if len(expanded) >= 500 {
+			break
 		}
 	}
 	if len(expanded) == 0 {
