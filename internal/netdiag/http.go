@@ -57,11 +57,7 @@ func (s *Service) handleListReports(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleRun(e *core.RequestEvent) error {
-	actor := ""
-	if e.Auth != nil {
-		actor = e.Auth.Id
-	}
-	rec, err := s.Run(e.Request.Context(), TriggerManual, actor, e.RealIP())
+	rec, err := s.Run(e.Request.Context(), TriggerManual, auth.ActorFromEvent(e), e.RealIP())
 	if err != nil {
 		var cdErr *CooldownError
 		if errors.As(err, &cdErr) {
@@ -83,16 +79,12 @@ func (s *Service) handleRun(e *core.RequestEvent) error {
 	})
 }
 
-func isAdminRequest(e *core.RequestEvent) bool {
-	return e != nil && e.Auth != nil && e.Auth.GetString("role") == auth.RoleAdmin
-}
-
 func (s *Service) handleGetSettings(e *core.RequestEvent) error {
 	cfg, warns, err := s.GetSettings()
 	if err != nil {
 		return e.InternalServerError("failed to load netdiag settings", err)
 	}
-	if !isAdminRequest(e) && cfg.Link != nil {
+	if !auth.IsAdmin(e) && cfg.Link != nil {
 		cp := *cfg.Link
 		cp.ProxyURL = ""
 		cfg.Link = &cp
@@ -108,11 +100,7 @@ func (s *Service) handlePutSettings(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	actor := ""
-	if e.Auth != nil {
-		actor = e.Auth.Id
-	}
-	saved, warns, err := s.UpdateSettings(e.Request.Context(), actor, e.RealIP(), in)
+	saved, warns, err := s.UpdateSettings(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		if errors.Is(err, ErrInvalidSettings) {
 			return e.BadRequestError(err.Error(), nil)
@@ -139,11 +127,7 @@ func (s *Service) handleCandidatePortCheck(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	actor := ""
-	if e.Auth != nil {
-		actor = e.Auth.Id
-	}
-	rep, err := s.RunCandidatePortCheck(e.Request.Context(), actor, e.RealIP(), in)
+	rep, err := s.RunCandidatePortCheck(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrCandidateCheckInProgress):
@@ -170,11 +154,7 @@ func (s *Service) handleInboundPortProbe(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	actor := ""
-	if e.Auth != nil {
-		actor = e.Auth.Id
-	}
-	res, err := s.RunInboundPortProbe(e.Request.Context(), actor, e.RealIP(), in)
+	res, err := s.RunInboundPortProbe(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrNoAgentAvailable):

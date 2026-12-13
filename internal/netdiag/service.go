@@ -14,6 +14,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/notify"
+	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/netdiag/linkprobe"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
@@ -80,10 +81,8 @@ type Service struct {
 	inflight         *inflightRun
 	lastManualFinish time.Time
 
-	schedMu       sync.Mutex
-	schedCancel   context.CancelFunc
-	schedDone     chan struct{}
-	linkSchedDone chan struct{}
+	diagRunner    schedule.Runner
+	linkRunner    schedule.Runner
 	settingsReset chan struct{}
 
 	inboundMu        sync.RWMutex
@@ -109,6 +108,7 @@ type Service struct {
 	linkNextRunAt   map[string]time.Time
 	linkInflight    map[string]bool
 	linkLastMaintAt time.Time
+	linkLastAggHour time.Time
 }
 
 // ServiceConfig 配置 netdiag Service。
@@ -575,21 +575,9 @@ func (s *Service) pruneOldReports() error {
 	return nil
 }
 
-// Start 启动定时诊断巡检协程；重复调用是幂等的。
+// Start 启动定时诊断巡检协程与链路诊断动态调度协程；重复调用是幂等的。
 func (s *Service) Start(ctx context.Context) {
-	s.schedMu.Lock()
-	defer s.schedMu.Unlock()
-	if s.schedCancel != nil {
-		return
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	s.schedCancel = cancel
-	s.schedDone = done
-	s.linkSchedDone = s.startLinkScheduler(runCtx)
-
-	go func() {
-		defer close(done)
+	s.diagRunner.Start(ctx, "netdiag.probe", s.logger, func(runCtx context.Context) {
 		for {
 			interval := s.currentInterval()
 			timer := time.NewTimer(interval)
@@ -606,29 +594,14 @@ func (s *Service) Start(ctx context.Context) {
 				}
 			}
 		}
-	}()
+	})
+	s.linkRunner.Start(ctx, "netdiag.link", s.logger, s.runLinkSchedulerLoop)
 }
 
 // Stop 优雅停止定时巡检协程与链路诊断调度协程。
 func (s *Service) Stop() {
-	s.schedMu.Lock()
-	cancel := s.schedCancel
-	done := s.schedDone
-	linkDone := s.linkSchedDone
-	s.schedCancel = nil
-	s.schedDone = nil
-	s.linkSchedDone = nil
-	s.schedMu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
-	}
-	if linkDone != nil {
-		<-linkDone
-	}
+	s.diagRunner.Stop()
+	s.linkRunner.Stop()
 }
 
 func (s *Service) currentInterval() time.Duration {
