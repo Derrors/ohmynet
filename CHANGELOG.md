@@ -6,6 +6,23 @@ All notable changes to `ohmynet` are documented in this file. This project follo
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-13
+
+Maintenance, security, and dependency update release:
+
+### Security & Dependencies
+- **Go dependencies:** Upgraded `github.com/go-jose/go-jose/v4` (`4.1.4 → 4.1.6`, resolving 3 security advisories), `pocketbase` (`0.41.1 → 0.43.1`), `dbx` (`1.13.0 → 1.14.0`), `frp` (`0.71.1 → 0.72.0`, after re-auditing `aggregate.EnableMem` and `proxy.RegisterProxyFactory` contracts), `go-toml/v2` (`2.2.0 → 2.4.3`), `golang.org/x/{crypto,mod,sys,text}`, and `modernc.org/sqlite` (`1.60.1 → 1.64.0`).
+- **Web dependencies:** Upgraded `vitest` (`3.2.7 → 4.1.12`, resolving 6 security advisories across `tinypool`, `vitest`, and `@vitest/mocker`), `i18next` (`25.10.10 → 27.2.12`, resolving 2 security advisories), `react-i18next` (`15.7.4 → 17.1.13`), `lucide-react` (`0.562.0 → 1.91.0`), `jsdom` (`27.4.0 → 31.3.0`), `@testing-library/user-event` (`14.6.14 → 14.6.15`), and `eslint-plugin-react-refresh` (`0.4.26 → 0.5.8`).
+
+### Fixes & Compatibility
+- **MCP authentication on PocketBase v0.43+ (`internal/mcp`):** Explicitly unbound PocketBase's global `pbRejectUnknownToken` middleware on `/api/mcp/v1/*` routes so custom `omn_mcp_*` Bearer tokens continue to be authenticated solely by `requireMCPToken` with `e.Auth == nil`.
+- **Frontend i18n typings (`web/src`):** Aligned shared translation helper signatures with `i18next` v27 `TFunction`.
+- **Test determinism (`internal/device`, `internal/core/server`):** Injected an overridable test clock into `device` merge tests to prevent 24h TTL wall-clock drift, and ensured `io.Pipe` handles close cleanly when `stdio.Bridge.Run` exits in the MCP SDK E2E test.
+
+### CI & Repository
+- Upgraded all GitHub Actions in `ci.yml` and `release.yml` to latest Node 24-compatible major versions and switched `actions/setup-go` to `go-version-file: go.mod`.
+- Added `.github/PULL_REQUEST_TEMPLATE.md`, weekly grouped `.github/dependabot.yml`, and a Discussions contact link in `.github/ISSUE_TEMPLATE/config.yml`.
+
 ## [0.1.0] - 2026-12-13
 
 Initial public release of `ohmynet` (control plane) and `ohmynet-agent` (optional VPS companion daemon):

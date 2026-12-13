@@ -6,6 +6,23 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-13
+
+依赖安全修复、兼容性适配与 CI 维护版本：
+
+### 安全与依赖升级
+- **Go 依赖升级**：升级 `github.com/go-jose/go-jose/v4`（`4.1.4 → 4.1.6`，修复 3 项安全漏洞）、`pocketbase`（`0.41.1 → 0.43.1`）、`dbx`（`1.13.0 → 1.14.0`）、`frp`（`0.71.1 → 0.72.0`，完成 `aggregate.EnableMem` 与 `proxy.RegisterProxyFactory` 契约复核）、`go-toml/v2`（`2.2.0 → 2.4.3`）、`golang.org/x/{crypto,mod,sys,text}` 与 `modernc.org/sqlite`（`1.60.1 → 1.64.0`）。
+- **前端依赖升级**：升级 `vitest`（`3.2.7 → 4.1.12`，修复 `tinypool` / `vitest` / `@vitest/mocker` 共 6 项安全漏洞）、`i18next`（`25.10.10 → 27.2.12`，修复 2 项安全漏洞）、`react-i18next`（`15.7.4 → 17.1.13`）、`lucide-react`（`0.562.0 → 1.91.0`）、`jsdom`（`27.4.0 → 31.3.0`）、`@testing-library/user-event`（`14.6.14 → 14.6.15`）与 `eslint-plugin-react-refresh`（`0.4.26 → 0.5.8`）。
+
+### 修复与兼容适配
+- **PocketBase v0.43+ MCP 鉴权兼容（`internal/mcp`）**：在 `/api/mcp/v1/*` 路由显式解绑 PocketBase 新增的全局 `pbRejectUnknownToken` 中间件，确保自定义 `omn_mcp_*` Bearer Token 继续由 `requireMCPToken` 独立校验且不混用会话态。
+- **前端 `i18next v27` 类型适配（`web/src`）**：将共享翻译辅助函数的签名统一对齐 `i18next` 的 `TFunction`。
+- **测试确定性加固（`internal/device`、`internal/core/server`）**：为设备发现合并测试注入可控测试时钟以消除 24 小时 TTL 墙钟漂移，并在 MCP SDK 端到端测试中确保 `stdio.Bridge.Run` 退出时及时关闭管道。
+
+### CI 与仓库工程
+- 将 `ci.yml` 与 `release.yml` 的全部 GitHub Actions 升级至最新主版本（消除 Node.js 20 弃用警告），并将 `actions/setup-go` 切换为 `go-version-file: go.mod`。
+- 新增 `.github/PULL_REQUEST_TEMPLATE.md`、按生态分组的 `.github/dependabot.yml`，并在 `.github/ISSUE_TEMPLATE/config.yml` 中补充 Discussions 提问入口。
+
 ## [0.1.0] - 2026-12-13
 
 `ohmynet`（控制面）与 `ohmynet-agent`（可选 VPS 伴生节点）首个公开发布版本：
