@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 610" width="1200" height="610" role="img" aria-label="ohmynet 核心亮点：三大支柱（一站式可达性、代理托管与订阅、流量与链路观测）、架构与运维（物理出口隔离、声明式变更与回滚、VPS 伴生节点）、AI 与安全交付（15 个只读 MCP 工具、签名自更新与回滚、加固单二进制）">
+  <title>ohmynet 核心亮点</title>
+  <defs>
+    <linearGradient id="cd-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#111c33"/>
+      <stop offset="100%" stop-color="#091021"/>
+    </linearGradient>
+    <linearGradient id="cd-brand" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0063ff"/>
+      <stop offset="55%" stop-color="#7b61ff"/>
+      <stop offset="100%" stop-color="#00c7ff"/>
+    </linearGradient>
+    <linearGradient id="cd-cyan" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="cd-violet" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7b61ff"/>
+      <stop offset="100%" stop-color="#4f46e5"/>
+    </linearGradient>
+  </defs>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', Helvetica, Arial, sans-serif">
+    <!-- 第一分组标签 -->
+    <rect x="0" y="0" width="160" height="30" rx="15" fill="url(#cd-brand)"/>
+    <text x="16" y="20" font-size="14.5" font-weight="700" fill="#ffffff">核心 · 三大支柱</text>
+
+    <!-- Row 1, Card 1: 可达性 -->
+    <g transform="translate(0 44)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#38bdf8" stroke-opacity="0.85"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="url(#cd-brand)"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round">
+        <circle cx="24" cy="24" r="12"/>
+        <ellipse cx="24" cy="24" rx="5.5" ry="12"/>
+        <line x1="12" y1="24" x2="36" y2="24"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">一站式可达性编排</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">DDNS、ACME 证书、内嵌 frpc、IPv6、</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">UPnP 与统一入口在 Exposure 内联动</text>
+    </g>
+
+    <!-- Row 1, Card 2: 代理与 mihomo -->
+    <g transform="translate(412 44)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#7b61ff" stroke-opacity="0.65"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="url(#cd-brand)"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M13 17 H33"/>
+        <polyline points="28,12 34,17 28,22"/>
+        <path d="M35 31 H15"/>
+        <polyline points="20,26 14,31 20,36"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">代理托管与按设备订阅</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">订阅与规则编排、mihomo 原子发布回滚、</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">实时控制台与可轮换 /sub 设备订阅</text>
+    </g>
+
+    <!-- Row 1, Card 3: 流量与观测 -->
+    <g transform="translate(824 44)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#0ea5e9" stroke-opacity="0.65"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="url(#cd-brand)"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="11,28 17,28 21,16 26,32 30,22 37,22"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">流量分析与链路诊断</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">出站与入站流量独立聚合、直连/代理</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">链路故障定位、设备发现与逻辑拓扑</text>
+    </g>
+
+    <!-- Row 2, Card 4: 物理出口隔离 -->
+    <g transform="translate(0 214)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#1e3a5f"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="url(#cd-cyan)"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="24" cy="24" r="11" stroke-opacity="0.55"/>
+        <circle cx="24" cy="24" r="5"/>
+        <line x1="24" y1="9" x2="24" y2="14"/>
+        <line x1="24" y1="34" x2="24" y2="39"/>
+        <line x1="9" y1="24" x2="14" y2="24"/>
+        <line x1="34" y1="24" x2="39" y2="24"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">物理出口隔离（netx）</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">直连探测与 DDNS 强制绑定物理网卡，</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">不受代理 TUN 与 fake-ip 劫持干扰</text>
+    </g>
+
+    <!-- Row 2, Card 5: 预览与回滚 -->
+    <g transform="translate(412 214)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#1e3a5f"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="url(#cd-cyan)"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M24 11 L35 15.5 V23.5 C35 30.5 30.5 35 24 37.5 C17.5 35 13 30.5 13 23.5 V15.5 Z"/>
+        <polyline points="18.5,24 22.5,28 30,20"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">预览、应用与自动回滚</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">统一 Reconciler 先展示差异再执行，</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">失败按逆序回滚并写入不可变审计日志</text>
+    </g>
+
+    <!-- Row 2, Card 6: VPS Agent -->
+    <g transform="translate(824 214)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#1e3a5f"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="url(#cd-cyan)"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="12" y="12" width="24" height="9" rx="2.5"/>
+        <rect x="12" y="27" width="24" height="9" rx="2.5"/>
+        <circle cx="17" cy="16.5" r="1.2" fill="#ffffff" stroke="none"/>
+        <circle cx="17" cy="31.5" r="1.2" fill="#ffffff" stroke="none"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">VPS 伴生节点（可选）</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">内嵌 frps、SPKI 公钥固定 TLS 认证、</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">一次性配对下发配置与公网入站探测</text>
+    </g>
+
+    <!-- 第二分组标签 -->
+    <rect x="0" y="400" width="136" height="30" rx="15" fill="url(#cd-violet)"/>
+    <text x="16" y="420" font-size="14.5" font-weight="700" fill="#ffffff">AI · 只读接入</text>
+
+    <rect x="412" y="400" width="146" height="30" rx="15" fill="#334155"/>
+    <text x="428" y="420" font-size="14.5" font-weight="700" fill="#ffffff">交付与安全加固</text>
+
+    <!-- Row 3, Card 7: MCP -->
+    <g transform="translate(0 444)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#7b61ff" stroke-opacity="0.7"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="url(#cd-violet)"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="14,17 22,24 14,31"/>
+        <line x1="25" y1="31" x2="35" y2="31"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">15 个只读 MCP 工具</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">经 stdio 薄桥接入 Claude 等 AI 客户端，</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">按类授权令牌、自动脱敏、零写操作</text>
+    </g>
+
+    <!-- Row 3, Card 8: 签名自更新 -->
+    <g transform="translate(412 444)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#1e3a5f"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="#334155"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M35 24 A11 11 0 1 1 31.8 16.2"/>
+        <polyline points="33,10 33,17.5 25.5,17.5"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">签名自更新与回滚</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">Ed25519 验签清单与 WAL 数据快照，</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">60 秒健康检查失败自动原子回滚</text>
+    </g>
+
+    <!-- Row 3, Card 9: 单二进制加固 -->
+    <g transform="translate(824 444)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#1e3a5f"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="#334155"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="13" y="21" width="22" height="15" rx="3"/>
+        <path d="M18 21 V17 A6 6 0 0 1 30 17 V21"/>
+        <circle cx="24" cy="28.5" r="1.8" fill="#ffffff" stroke="none"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">加固单二进制交付</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">内嵌前端与 SQLite，非 root 仅保留</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">CAP_NET_BIND_SERVICE，主密钥加密凭据</text>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-label="ohmynet 架构图：浏览器经 HTTP/S 与 WebSocket 访问控制面，AI 客户端经 ohmynet mcp stdio 薄桥只读访问；NAS 或 Linux 宿主机内的单 Go 二进制集成可达性、代理托管与观测诊断三大支柱，共享 netx 物理出口、AES-256-GCM 密钥库与 Reconciler，对内联动本机 mihomo、家用路由器、只读光猫与局域网设备，可选连接 VPS 端 ohmynet-agent（内嵌 frps），对外直连物理网卡访问 DNS 与 ACME 服务。">
+  <title>ohmynet 架构图（深色）</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#9198a1"/>
+    </marker>
+    <marker id="arrow-brand" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#f59e0b"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; fill: #9198a1; }
+      .sub { fill: #9198a1; }
+    </style>
+  </defs>
+
+  <!-- NAS / Linux 宿主机外框 -->
+  <rect x="330" y="16" width="526" height="628" rx="22" fill="none" stroke="#3d444d" stroke-width="2" stroke-dasharray="8 6"/>
+  <text x="352" y="50" font-size="14.5" font-weight="700" fill="#e6edf3">NAS / Linux 宿主机</text>
+  <text x="498" y="50" font-size="14" class="sub">· systemd 或 Docker host 网络</text>
+
+  <!-- 左侧：浏览器 -->
+  <rect x="24" y="76" width="248" height="122" rx="16" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
+  <text x="44" y="112" font-size="18" font-weight="700">Web 浏览器</text>
+  <text x="44" y="140" font-size="13.5" class="sub">内嵌 React 控制台 · RBAC</text>
+  <text x="44" y="162" font-size="13.5" class="sub">REST API + 实时 WebSocket</text>
+  <text x="44" y="184" font-size="12.5" class="mono">setup.token · admin/viewer</text>
+
+  <line x1="274" y1="137" x2="344" y2="137" stroke="#9198a1" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="309" y="124" font-size="12" class="mono" text-anchor="middle">HTTP/S</text>
+  <text x="309" y="158" font-size="12" class="mono" text-anchor="middle">WS</text>
+
+  <!-- 左侧：AI 客户端 -->
+  <rect x="24" y="248" width="248" height="106" rx="16" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
+  <text x="44" y="284" font-size="18" font-weight="700">AI 客户端</text>
+  <text x="44" y="312" font-size="13.5" class="sub">Claude Code · Claude Desktop</text>
+  <text x="44" y="334" font-size="13.5" class="sub">任意支持 stdio 的 MCP 客户端</text>
+
+  <line x1="148" y1="356" x2="148" y2="408" stroke="#9198a1" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="160" y="387" font-size="12.5" class="mono">MCP · stdio</text>
+
+  <!-- 左侧：ohmynet mcp 薄桥 -->
+  <rect x="24" y="412" width="248" height="132" rx="16" fill="#1b1530" stroke="#7b61ff" stroke-width="1.5"/>
+  <text x="44" y="448" font-size="17.5" font-weight="700" fill="#a78bfa">ohmynet mcp</text>
+  <text x="44" y="476" font-size="13.5" class="sub">无状态 stdio 薄桥</text>
+  <text x="44" y="498" font-size="13.5" class="sub">15 个只读工具 · 6 类权限</text>
+  <text x="44" y="522" font-size="12.5" class="mono">omn_mcp_* 令牌 · 0600</text>
+
+  <line x1="274" y1="478" x2="344" y2="478" stroke="#9198a1" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="309" y="465" font-size="12" class="mono" text-anchor="middle">HTTP/S</text>
+  <text x="309" y="498" font-size="11.5" class="mono" text-anchor="middle">/api/mcp</text>
+
+  <!-- 中央：ohmynet 核心 -->
+  <rect x="348" y="76" width="490" height="546" rx="20" fill="#0d1b33" stroke="#38bdf8" stroke-width="2"/>
+  <text x="374" y="114" font-size="24" font-weight="700" fill="#38bdf8">ohmynet</text>
+  <rect x="688" y="92" width="124" height="26" rx="13" fill="#0063ff"/>
+  <text x="750" y="109.5" font-size="12.5" font-weight="600" fill="#ffffff" text-anchor="middle">单 Go 二进制</text>
+  <text x="374" y="140" font-size="13.5" class="sub">内嵌前端界面 · PocketBase SQLite + 独立 traffic.db</text>
+
+  <!-- 支柱 1：可达性 -->
+  <rect x="374" y="162" width="438" height="98" rx="14" fill="#0d1117" stroke="#1d4ed8" stroke-width="1.5"/>
+  <text x="396" y="196" font-size="17" font-weight="700">可达性编排</text>
+  <rect x="706" y="177" width="88" height="24" rx="12" fill="#172554"/>
+  <text x="750" y="193" font-size="12" font-weight="600" fill="#93c5fd" text-anchor="middle">5 种策略</text>
+  <text x="396" y="222" font-size="13.5" class="sub">Exposure · Ingress TLS 反代 · DDNS · ACME DNS-01</text>
+  <text x="396" y="244" font-size="13.5" class="sub">内嵌 frpc · IPv6 直连 · UPnP IGD 端口映射</text>
+
+  <!-- 支柱 2：代理 -->
+  <rect x="374" y="276" width="438" height="98" rx="14" fill="#0d1117" stroke="#5b21b6" stroke-width="1.5"/>
+  <text x="396" y="310" font-size="17" font-weight="700">代理与 mihomo 托管</text>
+  <rect x="706" y="291" width="88" height="24" rx="12" fill="#2e1065"/>
+  <text x="750" y="307" font-size="12" font-weight="600" fill="#c4b5fd" text-anchor="middle">配置接管</text>
+  <text x="396" y="336" font-size="13.5" class="sub">订阅拉取 · 节点去重 · 策略组与规则编译</text>
+  <text x="396" y="358" font-size="13.5" class="sub">mihomo 原子发布回滚 · 实时控制台 · /sub 设备订阅</text>
+
+  <!-- 支柱 3：观测 -->
+  <rect x="374" y="390" width="438" height="98" rx="14" fill="#0d1117" stroke="#0369a1" stroke-width="1.5"/>
+  <text x="396" y="424" font-size="17" font-weight="700">网络观测与诊断</text>
+  <rect x="702" y="405" width="92" height="24" rx="12" fill="#082f49"/>
+  <text x="748" y="421" font-size="12" font-weight="600" fill="#7dd3fc" text-anchor="middle">只读 MCP</text>
+  <text x="396" y="450" font-size="13.5" class="sub">netdiag 环境画像 · 直连/代理链路探测与故障定位</text>
+  <text x="396" y="472" font-size="13.5" class="sub">出站与入站流量分析 · 局域网设备发现与拓扑</text>
+
+  <!-- 核心地基 -->
+  <rect x="374" y="504" width="438" height="94" rx="14" fill="#151b23" stroke="#30363d" stroke-width="1.5"/>
+  <text x="396" y="536" font-size="16" font-weight="700">核心地基</text>
+  <text x="396" y="562" font-size="13.5" class="sub">netx 物理出口绑定 · AES-256-GCM 密钥库 · Reconciler</text>
+  <text x="396" y="584" font-size="13.5" class="sub">不可变审计日志 · Ed25519 签名自更新与原子回滚</text>
+
+  <!-- 右侧 1：家庭局域网 -->
+  <line x1="840" y1="158" x2="920" y2="158" stroke="#38bdf8" stroke-width="2" marker-start="url(#arrow-brand)" marker-end="url(#arrow-brand)"/>
+  <text x="880" y="144" font-size="12" class="mono" text-anchor="middle">局域网</text>
+  <text x="880" y="178" font-size="11.5" class="mono" text-anchor="middle">NIC/API</text>
+
+  <rect x="924" y="76" width="252" height="164" rx="16" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
+  <text x="944" y="110" font-size="17.5" font-weight="700">家庭局域网与网关</text>
+  <text x="944" y="138" font-size="13.5" class="sub">本机 / 旁路 mihomo 实例</text>
+  <text x="944" y="162" font-size="13.5" class="sub">家用路由器（UPnP IGD）</text>
+  <text x="944" y="186" font-size="13.5" class="sub">运营商光猫（只读状态适配）</text>
+  <text x="944" y="210" font-size="13.5" class="sub">局域网设备（ARP/NDP/mDNS）</text>
+
+  <!-- 右侧 2：可选 VPS Agent -->
+  <line x1="840" y1="354" x2="920" y2="354" stroke="#9198a1" stroke-width="2" stroke-dasharray="6 4" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <text x="880" y="340" font-size="11.5" class="mono" text-anchor="middle">SPKI TLS</text>
+  <text x="880" y="374" font-size="11.5" class="mono" text-anchor="middle">frp/探测</text>
+
+  <rect x="924" y="270" width="252" height="168" rx="16" fill="#151b23" stroke="#484f58" stroke-width="1.5" stroke-dasharray="6 5"/>
+  <text x="944" y="304" font-size="17" font-weight="700">VPS 伴生节点</text>
+  <rect x="1104" y="285" width="54" height="24" rx="12" fill="#30363d"/>
+  <text x="1131" y="301" font-size="12" font-weight="600" fill="#e6edf3" text-anchor="middle">可选</text>
+  <text x="944" y="330" font-size="13" class="mono">ohmynet-agent</text>
+  <text x="944" y="356" font-size="13.5" class="sub">内嵌 frps 服务端</text>
+  <text x="944" y="380" font-size="13.5" class="sub">一次性配对与远程下发配置</text>
+  <text x="944" y="404" font-size="13.5" class="sub">公网入站可达性探测</text>
+
+  <!-- 右侧 3：物理网卡直连出站 -->
+  <line x1="840" y1="538" x2="920" y2="538" stroke="#f59e0b" stroke-width="2" marker-end="url(#arrow-amber)"/>
+  <text x="880" y="524" font-size="12" class="mono" text-anchor="middle">netx</text>
+  <text x="880" y="558" font-size="11.5" class="mono" text-anchor="middle">物理直连</text>
+
+  <rect x="924" y="468" width="252" height="134" rx="16" fill="#2b2111" stroke="#d97706" stroke-width="1.5"/>
+  <text x="944" y="502" font-size="16.5" font-weight="700" fill="#fbbf24">物理网卡直连出站</text>
+  <text x="944" y="530" font-size="13.5" class="sub">DNS 接口（Cloudflare / 阿里云）</text>
+  <text x="944" y="554" font-size="13.5" class="sub">ACME CA（Let's Encrypt 等）</text>
+  <text x="944" y="578" font-size="13.5" class="sub">可选 IP 回显与在线 GeoIP</text>
+</svg>

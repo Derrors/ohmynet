@@ -1,82 +1,203 @@
-# ohmynet
+<div align="center">
+  <a href="https://github.com/Derrors/ohmynet">
+    <img src="docs/images/banner.svg" alt="ohmynet: One control plane for your home network — Reachability, Proxy, Traffic Analytics, and Read-only MCP" width="100%">
+  </a>
 
-面向「运营商光猫 + 家用路由器 + NAS」家庭网络的统一控制面。
+  <h3>One control plane for your home network.</h3>
 
-> **当前状态（v1.0）**：已完成全部功能里程碑（M0–M8）与架构治理优化（M9），涵盖核心安全框架、网络环境与多链路诊断（`netdiag`）、DDNS、ACME 证书、内嵌 frpc 隧道与 VPS Agent 联动、统一入口反代（`ingress`）、五种策略服务暴露编排（`exposure`，含 UPnP `port_forward`）、代理订阅/规则与 mihomo 托管发布、出站与入站流量分析、设备清单与逻辑拓扑、只读 MCP Server（`ohmynet mcp`），以及原生 systemd / Docker 打包部署与 Ed25519 签名自更新。
+  <p>
+    One Go binary for your NAS or Linux box. Unifies service reachability, proxy management, traffic analytics, and diagnostics.<br>
+    No ONT cracking, no soft-router flashing, no fighting TUN loops across half a dozen containers.
+  </p>
 
-## 核心定位
+  <p>
+    <img src="https://img.shields.io/badge/Go-1.27-00ADD8?style=flat&logo=go&logoColor=white" alt="Go 1.27">
+    <img src="https://img.shields.io/badge/platform-Linux%20amd64%20%C2%B7%20arm64-0063ff?style=flat&logo=linux&logoColor=white" alt="Platform: Linux amd64 and arm64">
+    <img src="https://img.shields.io/badge/MCP-15%20read--only%20tools-7b61ff?style=flat" alt="MCP: 15 read-only tools">
+    <img src="https://img.shields.io/badge/deploy-systemd%20%C2%B7%20Docker-0ea5e9?style=flat" alt="Deploy: systemd and Docker">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-22c55e?style=flat" alt="License: Apache-2.0"></a>
+  </p>
 
-- **可达性**：DDNS、ACME 证书、frp 穿透、IPv6 直连、UPnP 端口映射与统一入口的联动编排。
-- **代理**：订阅管理、节点处理、策略组与规则编排、mihomo 配置托管发布、实时控制台与按设备订阅。
-- **观测**：家庭网络诊断、多链路探测定位、出站/入站流量分析、设备发现与逻辑拓扑，以及只读 MCP 集成。
+  <p>
+    <a href="#quick-start"><strong>Quick Start</strong></a> ·
+    <a href="#how-it-works"><strong>Architecture</strong></a> ·
+    <a href="#mcp-tools"><strong>MCP Tools</strong></a> ·
+    <a href="#documentation"><strong>Documentation</strong></a> ·
+    <a href="README.zh-CN.md">简体中文</a>
+  </p>
+</div>
 
-## 文档索引
+## Highlights
 
-| 文档 | 内容说明 |
-|---|---|
-| [docs/design.md](docs/design.md) | 系统架构、领域模型、模块设计、部署规范与 M0–M9 里程碑 |
-| [docs/deploy.md](docs/deploy.md) | 原生 `install.sh`（systemd）与 Docker Compose 部署、签名自更新、回滚与卸载 |
-| [docs/development.md](docs/development.md) | 本地开发、Makefile 目标、密钥库约定、AST 静态守卫与签名发版构建 |
-| [docs/exposure.md](docs/exposure.md) | Service / Exposure 策略选型（含 `port_forward`）、端口规划与 podux 迁移 |
-| [docs/agent.md](docs/agent.md) | VPS 端 `ohmynet-agent`（内嵌 `frps`）加固容器/systemd 部署与签名发布物 |
-| [docs/traffic-api.md](docs/traffic-api.md) | 出站/入站流量查询 API、WebSocket 实时协议与上游 `neko-master` 差异参考 |
-| [docs/mcp.md](docs/mcp.md) | 只读 MCP Server、`ohmynet mcp` stdio 薄桥与 Claude Desktop / Claude Code 接入 |
-| [docs/evaluations/m6d-traffic-collection.md](docs/evaluations/m6d-traffic-collection.md) | 流量采集方案与入站维度技术评估报告 |
+<p align="center">
+  <img src="docs/images/features.svg" alt="Core three pillars: Reachability, Proxy &amp; mihomo, Traffic &amp; diagnostics. Architecture: Physical egress isolation (netx), Preview &amp; rollback, VPS companion agent. AI &amp; delivery: 15 read-only MCP tools, Signed self-updates, Hardened single binary." width="900">
+</p>
 
-## 安装与部署
+- **One Exposure instead of six tools.** Publish a local service through `frp`, `ipv6`, `hybrid`, UPnP `port_forward`, or `auto`. `ohmynet` coordinates DDNS (Cloudflare / Aliyun), ACME DNS-01 TLS certificates, embedded `frpc`, `ingress` reverse proxy, and `mihomo` bypass rules in one atomic plan.
+- **Full `mihomo` takeover & per-device subscriptions.** Manage subscriptions, node deduplication, policy groups, and rules; preview redacted YAML diffs before atomic apply/rollback; switch nodes and stream logs live; serve per-device `/sub/{token}` links with rotatable tokens.
+- **Traffic & link diagnostics that tell you *where* it broke.** Collect outbound traffic (from `mihomo`) and inbound traffic (from `ingress` + embedded `frpc`) in a standalone `traffic.db` without ever persisting visitor IPs. Run periodic direct-vs-proxy link probes to separate ISP faults from proxy or `frp` issues, alongside LAN device discovery and read-only ONT topology.
+- **Immune to proxy TUN & fake-ip loops.** Every outbound probe, DDNS update, ACME call, `frp` tunnel, and agent connection routes through `netx` bound directly to the physical NIC and custom DNS — enforced by compile-time Go AST guards.
+- **Preview before apply, rollback on failure.** Every state-mutating workflow runs through the declarative `Reconciler` (`Preview → Apply → Auto-Rollback`) with AES-256-GCM encrypted secrets, encrypted config snapshots, and an immutable audit log.
+- **Optional VPS companion (`ohmynet-agent`).** Deploy one tiny binary on your VPS with embedded `frps`, SPKI-pinned TLS, one-time pairing, remote config push, and public inbound reachability probes.
+- **Built for AI — strictly read-only.** Connect Claude Code or Claude Desktop via `ohmynet mcp` (stdio) with 15 scoped read-only tools across 6 categories, automatic secret redaction, rate limits, and zero write surface.
+- **Single binary, signed updates.** Ships as one static `CGO_ENABLED=0` Go binary with an embedded React UI. Runs non-root with `CAP_NET_BIND_SERVICE` only, and upgrades safely with Ed25519-signed manifests, WAL snapshots, and 60-second health-checked rollback.
 
-完整安装、托管 mihomo 权限配置、首次初始化令牌读取、签名自更新、回滚与卸载说明请见 **[docs/deploy.md](docs/deploy.md)**。
+## How it compares
 
-### 方式一：原生二进制 + systemd（推荐用于常规 Linux / NAS）
+| | **ohmynet** | DIY stack (DDNS + NPM + frpc + neko-master) | OpenWrt / soft-router firmware | Reverse proxy only (NPM / Traefik) |
+| --- | :---: | :---: | :---: | :---: |
+| Single static binary for NAS / Linux | ✅ | ❌ 4–6 separate services | ❌ dedicated router OS | ⚠️ proxy layer only |
+| No router flashing or ONT cracking | ✅ | ✅ | ❌ | ✅ |
+| Coordinated DDNS + TLS + frp + IPv6 + UPnP | ✅ one Exposure | ❌ manual wiring | ⚠️ separate plugins | ⚠️ TLS + proxy only |
+| Physical-NIC egress (immune to TUN / fake-ip) | ✅ AST-enforced | ❌ breaks under TUN | ⚠️ manual policy routing | ❌ |
+| `mihomo` config takeover + per-device `/sub` | ✅ | ❌ | ⚠️ partial | ❌ |
+| Outbound + inbound traffic & link fault isolation | ✅ | ⚠️ outbound only | ⚠️ coarse stats | ❌ |
+| Preview diff, auto-rollback & audit log | ✅ | ❌ | ❌ | ❌ |
+| Scoped read-only MCP server for AI clients | ✅ 15 tools | ❌ | ❌ | ❌ |
+
+## How it works
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
+    <img src="docs/images/architecture-light.svg" alt="ohmynet architecture: browsers connect over HTTP/S and WebSocket, AI clients connect via ohmynet mcp stdio bridge, and the single Go binary on the NAS/Linux host unifies Reachability, Proxy, and Observability with netx physical egress, AES-256-GCM vault, and Reconciler." width="900">
+  </picture>
+</p>
+
+`ohmynet` runs on your NAS or Linux host alongside your existing ISP ONT, home router, and `mihomo` instance. All outbound control-plane traffic (DDNS, ACME, direct probes, `frpc`, VPS agent) is bound to the physical NIC via `netx` so proxy TUN devices and fake-ip ranges never poison diagnostics or lock you out. State lives in `<dir>/pb_data` (PocketBase SQLite) and `<dir>/traffic.db` (standalone time-series SQLite), with all credentials encrypted under `<dir>/master.key`.
+
+> [!TIP]
+> **Works with stock ISP hardware.** `ohmynet` treats your ONT as strictly read-only and never requires super-admin passwords, router reflashing, or `CAP_NET_ADMIN`.
+
+## Quick Start
+
+You need a Linux machine or NAS (`amd64` or `arm64`). Management listens on `127.0.0.1:8787` by default.
+
+### 1. Install and start
+
+**Option A — Native binary + systemd (recommended for Linux / NAS)**
 
 ```bash
-# 从 GitHub Release 下载带签名信任根的独立 install.sh（不要直接运行仓库根目录占位脚本）
+# Download the signed installer from Releases (verifies Ed25519 manifest & SHA-256)
 curl -fsSLO https://github.com/Derrors/ohmynet/releases/latest/download/install.sh
 sudo sh install.sh
-
-# 首次启动后读取一次性初始化令牌（绝不打印到日志）
-sudo cat /var/lib/ohmynet/setup.token
 ```
 
-### 方式二：Docker Compose（`network_mode: host`）
-
-使用仓库提供的加固模板 [deploy/docker-compose.yml](deploy/docker-compose.yml)（非 root `1000:1000`、只读根文件系统、`cap_drop: [ALL]`、`cap_add: [NET_BIND_SERVICE]`）：
+**Option B — Docker Compose (`network_mode: host`)**
 
 ```bash
 mkdir -p data && sudo chown 1000:1000 data
 docker compose -f deploy/docker-compose.yml up -d
-cat ./data/setup.token
 ```
 
-### 从源码本地构建运行
-
-本地开发与调试请参见 [docs/development.md](docs/development.md)：
+**Option C — Build from source**
 
 ```bash
-# 构建前后端单二进制并启动（默认监听 127.0.0.1:8787）
+# Requires Go 1.27+, Node 24+, pnpm 10+
 make build
 ./bin/ohmynet serve --dir ./data
+```
+
+<details>
+<summary>Deployment &amp; security details</summary>
+
+- **First-run setup token:** On first boot, `ohmynet` writes a one-time token to `<dir>/setup.token` (`0600`) and **never logs it**. Every request — including loopback — must supply this token to create the first admin account.
+- **Least privilege:** Runs as non-root (`ohmynet` / `1000:1000`) with only `CAP_NET_BIND_SERVICE` (for ingress ports 80/443). The production `Dockerfile` ships zero setuid/setgid binaries and runs with `no-new-privileges:true` and an exec-form `ENTRYPOINT`.
+- **Bridge networking (`-p`):** If you map ports with Docker bridge mode instead of `network_mode: host`, pass `serve --http 0.0.0.0:8787 --dir /app/data`.
+- **Signed self-updates:** On systemd installs, run `sudo ohmynet update check` / `sudo ohmynet update apply` (or enable `ohmynet-update.timer`). Failed upgrades roll back both binary and SQLite data atomically.
+- **VPS companion (`ohmynet-agent`):** See [docs/agent.md](docs/agent.md) for deploying the optional VPS node (`alpine:3.24` container or systemd) with embedded `frps`.
+- Full deployment, `mihomo` drop-in permissions, backup, and uninstall guide: [docs/deploy.md](docs/deploy.md).
+
+</details>
+
+### 2. Read the setup token and sign in
+
+```bash
+# systemd install
+sudo cat /var/lib/ohmynet/setup.token
+
+# Docker Compose or local source run
 cat ./data/setup.token
 ```
 
-> 首次启动时仅在 `<dir>/setup.token`（权限 `0600`）生成一次性初始化令牌，**不会打印到日志中**；所有请求（含回环地址）在创建首个管理员时均须提供该令牌。使用容器桥接网络 `-p` 映射端口时请显式传入 `serve --http 0.0.0.0:8787 --dir /app/data`。
+Open `http://127.0.0.1:8787`, paste the one-time token to create your admin account, and run your first network environment diagnostic from the dashboard.
 
-## 免责声明与隐私说明
+### 3. Optional: connect an AI client (read-only MCP)
 
-- **第三方公网 IP 回显说明**：网络诊断（`netdiag`）与 `http_echo` IP 来源默认使用第三方公网 IP 回显服务，探测期间这些回显服务会看到你的公网 IP。你可以在「诊断 → 网络环境 → 设置」中随时修改回显源列表或替换为自建回显服务。
-- **GeoIP 查询隐私说明**：流量分析模块支持三种 GeoIP 查询模式，可在 `/api/traffic/settings` 中随时切换：
-  - `local_first`（默认）：优先查本地 MaxMind MMDB，仅当本地库未就绪或未命中时，才会将**公网目标 IP**发往配置的第三方在线 GeoIP API（默认 `https://api.ipinfo.es/ipinfo`）；
-  - `online`：仅使用配置的在线 GeoIP API 查询公网目标 IP；
-  - `local`：严格仅查本地 MMDB，**未命中时绝不回退到在线服务**（此为与 `neko-master` 唯一有意保持差异的隐私保护设计，详见 [docs/traffic-api.md](docs/traffic-api.md)）。
-  - 所有私有地址、回环、链路本地、CGNAT（`100.64.0.0/10`）、fake-ip（`198.18.0.0/15`）、文档保留段（RFC 5737 / RFC 3849）与组播地址均在本地直接归类为 `LOCAL` 或 `RESERVED`，**绝不会发往任何外部在线 GeoIP 服务**；MMDB 自动下载默认关闭（`geoip_auto_download: false`）。
-- 本项目仅面向家庭自托管网络运维与学习研究。
-- **代理模块仅提供配置文件与规则管理能力，不提供、不内置、不推荐任何代理节点、订阅链接或代理服务。**
-- 本项目不提供任何光猫或路由器的破解、提权、解锁或绕过限制手段。
-- 使用者需自行遵守所在国家与地区的法律法规以及运营商服务协议。
+Create a scoped read-only MCP token in the Web UI under **Settings → MCP**, save it to `~/.config/ohmynet/mcp-token` (`chmod 600`), and register `ohmynet mcp` in Claude Code or Claude Desktop (full setup in [docs/mcp.md](docs/mcp.md)):
 
-## 开源许可与致谢
+```json
+{
+  "mcpServers": {
+    "ohmynet": {
+      "command": "/usr/local/bin/ohmynet",
+      "args": ["mcp", "--server", "http://127.0.0.1:8787", "--token-file", "/path/to/.config/ohmynet/mcp-token"]
+    }
+  }
+}
+```
 
-- 本项目采用 [Apache-2.0](LICENSE) 许可证开源。
-- 前端设计变量、基础 UI 组件、布局结构与流量分析实现移植自 [neko-master](https://github.com/foru17/neko-master)（MIT 许可证，基准 commit `a45e01de4f78`）。
-- 代理订阅解析、节点去重流程与编译测试用例参考自 [neko-cube](https://github.com/serenader2014/neko-cube)（MIT 许可证，基准 commit `1f1b2ba73446`）。
-- 其他第三方组件与数据声明（`world-atlas` / Natural Earth、`dlclark/regexp2`、`uqr`、`modelcontextprotocol/go-sdk` 等）详见 [NOTICE](NOTICE)。
+Then ask your AI assistant:
+
+> *"Check my current link diagnostics and last 24h top traffic domains, and tell me if any exposed service is degraded."*
+
+## MCP tools
+
+| Scope | Read-only tools |
+| --- | --- |
+| `diagnostics` | `get_network_profile` · `list_network_reports` |
+| `link` | `get_link_status` · `get_link_samples` |
+| `traffic` | `get_traffic_summary` · `get_traffic_top` · `get_traffic_trend` · `get_inbound_traffic` |
+| `devices` | `list_devices` · `get_device` · `get_topology` |
+| `exposure` | `list_exposures` · `get_exposure` · `get_tunnel_status` |
+| `audit` | `list_audit_logs` |
+
+All 15 tools are **strictly read-only**: they query stored snapshots without triggering scans or external writes, hide unauthorized scopes from `tools/list`, redact secrets, enforce 60 calls/min rate limits, cap payloads at 256 KiB, and record every invocation in `audit_logs`. See [docs/mcp.md](docs/mcp.md).
+
+## Common commands
+
+| Command | Purpose |
+| --- | --- |
+| `ohmynet serve [--http ADDR] [--dir DIR]` | Start the control plane server and embedded Web UI |
+| `ohmynet update check \| apply \| status` | Verify Ed25519 manifests and apply/rollback signed updates (root, systemd) |
+| `ohmynet mcp [--server URL] [--token-file PATH]` | Run the stateless read-only MCP stdio bridge for AI clients |
+| `ohmynet traffic import-neko --from <stats.db>` | Import historical traffic from a copied `neko-master` database |
+| `ohmynet superuser upsert <email> <password>` | PocketBase superuser maintenance |
+| `ohmynet-agent serve --data /data --listen 0.0.0.0:9443` | Run the optional VPS companion daemon with embedded `frps` |
+
+## Documentation
+
+[Deployment & Updates](docs/deploy.md) ·
+[Service Exposure](docs/exposure.md) ·
+[VPS Agent](docs/agent.md) ·
+[Traffic API](docs/traffic-api.md) ·
+[MCP Integration](docs/mcp.md)
+
+For developers:
+[System Design](docs/design.md) ·
+[Development Guide](docs/development.md) ·
+[Traffic Collection Evaluation](docs/evaluations/m6d-traffic-collection.md)
+
+<sub>Note: Detailed guides under <code>docs/</code> are currently written in Simplified Chinese.</sub>
+
+## Privacy & Disclaimer
+
+> [!NOTE]
+> - **Public IP echo:** Network diagnostics (`netdiag`) and the `http_echo` IP source query third-party IP echo endpoints by default, which see your public IP during probes. You can customize or self-host the echo list in **Diagnostics → Network → Settings**.
+> - **GeoIP privacy (3 modes):** Configurable at any time via `/api/traffic/settings`:
+>   - `local_first` (default): queries local MaxMind MMDB first and only falls back to the configured online GeoIP API (`https://api.ipinfo.es/ipinfo` by default) for public destination IPs when local lookup misses.
+>   - `online`: queries the configured online GeoIP API for public destination IPs.
+>   - `local`: strictly local MMDB only — **never falls back to any external service**.
+>   - Private, loopback, link-local, CGNAT (`100.64.0.0/10`), fake-ip (`198.18.0.0/15`), documentation (RFC 5737 / RFC 3849), and multicast addresses are classified locally and **never sent externally**. Automatic MMDB download is off by default (`geoip_auto_download: false`).
+> - **No bundled proxy services:** The proxy module manages your own configs and rules only — it does not provide, bundle, or recommend any proxy nodes, subscriptions, or services.
+> - **No device cracking:** `ohmynet` provides no ONT or router cracking, privilege escalation, unlocking, or ISP restriction bypass capabilities. Users are responsible for complying with local laws and ISP terms of service.
+
+## Acknowledgements
+
+- Frontend design tokens, base UI components, layout structure, and traffic analytics ported from [neko-master](https://github.com/foru17/neko-master) (MIT, base commit `a45e01de4f78`).
+- Proxy subscription parsing, node deduplication workflow, and compiler test cases adapted from [neko-cube](https://github.com/serenader2014/neko-cube) (MIT, base commit `1f1b2ba73446`).
+- Built with [PocketBase](https://github.com/pocketbase/pocketbase), [frp](https://github.com/fatedier/frp), [lego](https://github.com/go-acme/lego), and [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk). Full third-party notices are listed in [NOTICE](NOTICE).
+
+## License
+
+[Apache-2.0](LICENSE).
