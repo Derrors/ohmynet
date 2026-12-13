@@ -164,11 +164,12 @@ type LinkReader interface {
 	QueryLinkSamples(ctx context.Context, targetID, path string, from, to time.Time) (map[string]any, error)
 }
 
-// TrafficReader 只读访问流量统计汇总、排行与趋势（不触发 favicon/GeoIP 外网请求）。
+// TrafficReader 只读访问流量统计汇总、排行、趋势与 M7 入站流量（不触发 favicon/GeoIP 外网请求）。
 type TrafficReader interface {
 	GetTrafficSummary(ctx context.Context, instance string, from, to *time.Time) (map[string]any, error)
 	GetTrafficTop(ctx context.Context, instance, dimension string, from, to *time.Time, limit int) (map[string]any, error)
 	GetTrafficTrend(ctx context.Context, instance string, from, to *time.Time) (map[string]any, error)
+	GetInboundTraffic(ctx context.Context, scope, id string, from, to *time.Time, limit int) (map[string]any, error)
 }
 
 // DevicesReader 只读访问已存储的设备清单、单设备观测记录与逻辑拓扑（不登录光猫或扫描局域网）。

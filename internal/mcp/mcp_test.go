@@ -63,6 +63,7 @@ type stubTrafficReader struct {
 	summary map[string]any
 	top     map[string]any
 	trend   map[string]any
+	inbound map[string]any
 }
 
 func (r *stubTrafficReader) GetTrafficSummary(_ context.Context, _ string, _, _ *time.Time) (map[string]any, error) {
@@ -76,6 +77,12 @@ func (r *stubTrafficReader) GetTrafficTop(_ context.Context, _, dim string, _, _
 }
 func (r *stubTrafficReader) GetTrafficTrend(_ context.Context, _ string, _, _ *time.Time) (map[string]any, error) {
 	return r.trend, nil
+}
+func (r *stubTrafficReader) GetInboundTraffic(_ context.Context, scope, id string, _, _ *time.Time, limit int) (map[string]any, error) {
+	if r.inbound != nil {
+		return r.inbound, nil
+	}
+	return map[string]any{"scope": scope, "id": id, "limit": limit, "items": []map[string]any{}}, nil
 }
 
 type stubDevicesReader struct {
@@ -248,10 +255,10 @@ func TestMCPTokenLifecycleAuthAndCategoryFiltering(t *testing.T) {
 		Audit:       &stubAuditReader{logs: []map[string]any{}},
 	}, 0)
 
-	// 1. 注册表检查：共 14 个工具，全部带 readOnlyHint=true, destructiveHint=false（D3a）
+	// 1. 注册表检查：共 15 个工具（含 M7 get_inbound_traffic），全部带 readOnlyHint=true, destructiveHint=false（D3a）
 	reg := env.mcpSvc.RegisteredTools()
-	if len(reg) != 14 {
-		t.Fatalf("expected 14 registered MCP tools, got %d", len(reg))
+	if len(reg) != 15 {
+		t.Fatalf("expected 15 registered MCP tools, got %d", len(reg))
 	}
 	for _, tool := range reg {
 		if !tool.Annotations.ReadOnlyHint {
@@ -510,6 +517,61 @@ func TestMCPRateLimitSizeTruncationParamBoundsRedactionAndAudit(t *testing.T) {
 		rawDetail, _ := json.Marshal(entry.Detail)
 		if strings.Contains(string(rawDetail), "Device-AAAA") || strings.Contains(string(rawDetail), tok) {
 			t.Fatalf("D8 violation: audit detail must not contain response content or plaintext token: %s", string(rawDetail))
+		}
+	}
+}
+
+// TestMCPGetInboundTrafficValidationAndCategoryGating 验证 M7 D7：
+// get_inbound_traffic 归入 traffic 类别，严格校验 scope、limit <= 500 与时间窗口 <= 31 天。
+func TestMCPGetInboundTrafficValidationAndCategoryGating(t *testing.T) {
+	env := setupMCPTestEnv(t, mcp.Readers{
+		Traffic: &stubTrafficReader{},
+	}, 0)
+
+	// 1. diagnostics-only token 不得调用 get_inbound_traffic（403）
+	diagRec := env.doJSON(http.MethodPost, "/api/mcp/tokens", env.adminTok, map[string]any{
+		"name":                     "diag-only",
+		"categories":               []string{"diagnostics"},
+		"acknowledge_data_sharing": true,
+	})
+	var diagTok mcp.CreateTokenResult
+	_ = json.Unmarshal(diagRec.Body.Bytes(), &diagTok)
+	if r := env.doJSON(http.MethodPost, "/api/mcp/v1/tools/get_inbound_traffic/call", diagTok.PlaintextToken, map[string]any{
+		"scope": "exposure",
+	}); r.Code != http.StatusForbidden {
+		t.Fatalf("diagnostics-only token calling get_inbound_traffic = %d, want 403", r.Code)
+	}
+
+	// 2. traffic token 允许调用并校验 scope / limit / 31天上限
+	trafRec := env.doJSON(http.MethodPost, "/api/mcp/tokens", env.adminTok, map[string]any{
+		"name":                     "traffic-only",
+		"categories":               []string{"traffic"},
+		"acknowledge_data_sharing": true,
+	})
+	var trafTok mcp.CreateTokenResult
+	_ = json.Unmarshal(trafRec.Body.Bytes(), &trafTok)
+
+	for _, sc := range []string{"route", "exposure", "tunnel"} {
+		r := env.doJSON(http.MethodPost, "/api/mcp/v1/tools/get_inbound_traffic/call", trafTok.PlaintextToken, map[string]any{
+			"scope": sc,
+			"limit": 500,
+		})
+		if r.Code != http.StatusOK {
+			t.Fatalf("scope=%s expected 200, got %d body=%s", sc, r.Code, r.Body.String())
+		}
+	}
+
+	// 非法 scope / limit > 500 / 超过 31 天 / 未知字段 -> 400
+	badBodies := []map[string]any{
+		{"scope": "outbound"},
+		{"scope": "route", "limit": 501},
+		{"scope": "route", "from": env.Now().Add(-35 * 24 * time.Hour).Format(time.RFC3339), "to": env.Now().Format(time.RFC3339)},
+		{"scope": "route", "unknown_field": 1},
+	}
+	for _, b := range badBodies {
+		r := env.doJSON(http.MethodPost, "/api/mcp/v1/tools/get_inbound_traffic/call", trafTok.PlaintextToken, b)
+		if r.Code != http.StatusBadRequest {
+			t.Fatalf("bad body %+v expected 400, got %d body=%s", b, r.Code, r.Body.String())
 		}
 	}
 }

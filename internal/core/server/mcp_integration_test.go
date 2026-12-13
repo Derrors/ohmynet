@@ -659,13 +659,13 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	}
 	defer session.Close()
 
-	// 5a. ListTools 必须返回 14 个只读工具
+	// 5a. ListTools 必须返回 15 个只读工具（含 M7 get_inbound_traffic）
 	toolsList, err := session.ListTools(runCtx, nil)
 	if err != nil {
 		t.Fatalf("client ListTools: %v", err)
 	}
-	if len(toolsList.Tools) != 14 {
-		t.Fatalf("expected 14 tools from official SDK client, got %d", len(toolsList.Tools))
+	if len(toolsList.Tools) != 15 {
+		t.Fatalf("expected 15 tools from official SDK client, got %d", len(toolsList.Tools))
 	}
 	for _, tl := range toolsList.Tools {
 		if tl.Annotations == nil || !tl.Annotations.ReadOnlyHint || tl.Annotations.DestructiveHint == nil || *tl.Annotations.DestructiveHint {
@@ -741,6 +741,36 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 			check: func(t *testing.T, _ string, m map[string]any) {
 				if _, ok := m["bucket_minutes"]; !ok {
 					t.Fatalf("get_traffic_trend missing bucket_minutes: %+v", m)
+				}
+			},
+		},
+		{
+			name: "get_inbound_traffic",
+			args: map[string]any{"scope": "exposure", "limit": 20},
+			check: func(t *testing.T, _ string, m map[string]any) {
+				if m["scope"] != "exposure" {
+					t.Fatalf("get_inbound_traffic scope=%v, want exposure", m["scope"])
+				}
+				if _, ok := m["items"]; !ok {
+					t.Fatalf("get_inbound_traffic missing items: %+v", m)
+				}
+			},
+		},
+		{
+			name: "get_inbound_traffic",
+			args: map[string]any{"scope": "route", "limit": 20},
+			check: func(t *testing.T, _ string, m map[string]any) {
+				if m["scope"] != "route" {
+					t.Fatalf("get_inbound_traffic scope=%v, want route", m["scope"])
+				}
+			},
+		},
+		{
+			name: "get_inbound_traffic",
+			args: map[string]any{"scope": "tunnel", "limit": 20},
+			check: func(t *testing.T, _ string, m map[string]any) {
+				if m["scope"] != "tunnel" {
+					t.Fatalf("get_inbound_traffic scope=%v, want tunnel", m["scope"])
 				}
 			},
 		},

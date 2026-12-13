@@ -105,6 +105,16 @@ func (s *Service) registerAllTools() {
 			},
 			exec: s.execGetTrafficTrend,
 		},
+		{
+			descriptor: ToolDescriptor{
+				Name:        "get_inbound_traffic",
+				Category:    CategoryTraffic,
+				Description: "Get stored inbound traffic statistics by scope (route, exposure, or tunnel) within an optional time range (defaults to last 24h, max 31 days). Never persists visitor IPs; XTCP tunnels are marked p2p_not_counted=true. Read-only.",
+				InputSchema: json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string","enum":["route","exposure","tunnel"],"description":"Inbound aggregation scope (route, exposure, or tunnel)."},"id":{"type":"string","description":"Optional filter ID (route_id for route, exposure_id for exposure, server_id for tunnel)."},"from":{"type":"string","format":"date-time","description":"Start time in RFC3339 format (optional)."},"to":{"type":"string","format":"date-time","description":"End time in RFC3339 format (optional)."},"limit":{"type":"integer","minimum":1,"maximum":500,"default":50,"description":"Maximum items to return (1-500, default 50)."}},"required":["scope"],"additionalProperties":false}`),
+				Annotations: readOnlyAnnotations(),
+			},
+			exec: s.execGetInboundTraffic,
+		},
 		// 4. devices
 		{
 			descriptor: ToolDescriptor{
@@ -570,6 +580,38 @@ func (s *Service) execGetTrafficTrend(ctx context.Context, raw json.RawMessage) 
 	}
 	res, err := s.readers.Traffic.GetTrafficTrend(ctx, strings.TrimSpace(args.Instance), fromPtr, toPtr)
 	return res, nil, err
+}
+
+func (s *Service) execGetInboundTraffic(ctx context.Context, raw json.RawMessage) (map[string]any, map[string]any, error) {
+	var args struct {
+		Scope string `json:"scope"`
+		ID    string `json:"id"`
+		From  string `json:"from"`
+		To    string `json:"to"`
+		Limit *int   `json:"limit"`
+	}
+	if err := decodeStrictArgs(raw, &args); err != nil {
+		return nil, nil, err
+	}
+	scope := strings.ToLower(strings.TrimSpace(args.Scope))
+	switch scope {
+	case "route", "exposure", "tunnel":
+	default:
+		return nil, nil, fmt.Errorf("%w: scope must be one of route, exposure, tunnel", ErrInvalidInput)
+	}
+	limit, err := parseLimitArg(args.Limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	fromPtr, toPtr, err := parseOptionalTimeRange(args.From, args.To, s.now())
+	if err != nil {
+		return nil, nil, err
+	}
+	if s.readers.Traffic == nil {
+		return nil, nil, ErrReaderUnavailable
+	}
+	res, err := s.readers.Traffic.GetInboundTraffic(ctx, scope, strings.TrimSpace(args.ID), fromPtr, toPtr, limit)
+	return res, map[string]any{"scope": scope, "limit": limit}, err
 }
 
 func (s *Service) execListDevices(ctx context.Context, raw json.RawMessage) (map[string]any, map[string]any, error) {
