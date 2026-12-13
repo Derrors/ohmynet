@@ -6,6 +6,20 @@ All notable changes to `ohmynet` are documented in this file. This project follo
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-13
+
+Device identification, hardware model detection, and quick-edit UX improvements:
+
+### Device Identification & Discovery
+- **Smart pending naming & kind inference (`internal/device`):** Automatically upgrades pending discovered devices from `Device-XXXXXX` placeholders to readable hostnames/models (including self-healing existing pending records on the next discovery round) and infers high-confidence device kinds (`router` from default gateway IP or SSDP `InternetGatewayDevice`/`WANDevice`, `host` from NAS/server hostnames or SMB/AFP/NFS services while excluding personal client devices). Strictly preserves D1 protection so confirmed, manual, or user-edited names, kinds, vendors, and models are never overwritten.
+- **Model & manufacturer detection (`internal/device/discovery`):** Queries `_device-info._tcp.local.` and `_apple-mobdev2._tcp.local.` and parses strictly allowlisted mDNS TXT keys (`model`, `rpmd`, `am`, `md`, `fn`, `ty`, `product`, `manufacturer`, `mfg`), dropping all non-allowlisted keys at parse time; maps common Apple hardware identifiers to readable model names and infers `Apple` manufacturer without invoking OUI on randomized MACs. Parses SSDP `<modelNumber>`, records `detail["model"]`, and replaces generic UPnP placeholders (such as `UPNP IGD`) with the actual device model.
+- **Local gateway PTR reverse lookup (`internal/device/discovery/ptr.go`):** Queries only the physical egress default gateway `:53` via `netx.Resolver.QueryUDPOnly` for private LAN IPs lacking mDNS/SSDP hostnames (bounded to 64 IPs, concurrency 4, 400 ms per query, 2 s budget, sharing the 1/min active discovery rate limit), with hostname precedence `mDNS > SSDP > PTR`.
+- **Schema & model CRUD (`migrations/1700000017`, `internal/device`):** Adds `devices.model` / `model_source` and extends `device_observations.source` with `ptr`; exposes `model` / `model_source` on REST and read-only MCP device views, and adds `reset_model_auto` to restore observed model detection.
+
+### Web UI
+- **Click-to-edit popover (`web/src/pages/devices`):** Admins can click any confirmed or pending device name to edit its name and model inline (Enter to save, Esc to cancel, plus a shortcut to the full edit dialog), submitting only changed fields so untouched auto-detected models remain auto-managed.
+- **Improved device list & dialogs:** Deduplicates the `vendor · model · hostname` subtitle, adds `model` to search and Create/Edit/Detail dialogs (with "Restore auto model" for manually locked models), and adds a direct Edit action button to the Pending tab while preserving one-click Confirm.
+
 ## [0.1.1] - 2026-12-13
 
 Maintenance, security, and dependency update release:

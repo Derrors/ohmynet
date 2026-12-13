@@ -6,6 +6,20 @@
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-13
+
+局域网设备名称与型号识别增强，以及设备清单点击快速编辑体验优化：
+
+### 设备识别与自动发现
+- **待确认设备智能命名与类型推断（`internal/device`）**：收到 mDNS / SSDP / PTR 主机名或型号时，自动将待确认设备的 `Device-XXXXXX` 占位名升级为可读名称（已有待确认设备也会在下一轮发现自动修正）；结合默认网关 IP、SSDP `InternetGatewayDevice`/`WANDevice` 自动推断 `router`，结合 NAS/服务器主机名关键词或 `_smb._tcp` 等服务（排除 MacBook / iPhone / iPad 等个人终端）自动推断 `host`。严格遵守 D1 约束，已确认、手动维护或用户修改过的名称、类型、厂商与型号绝不被发现流程覆盖。
+- **设备型号与厂商提取（`internal/device/discovery`）**：新增 `_device-info._tcp.local.` 与 `_apple-mobdev2._tcp.local.` 查询并按严格白名单解析 mDNS TXT 键（`model` / `rpmd` / `am` / `md` / `fn` / `ty` / `product` / `manufacturer` / `mfg`），解析期即丢弃一切非白名单键与凭据字段；内置常见 Apple 硬件型号映射并可在跳过 OUI 的随机 MAC 上补充 `Apple` 厂商。SSDP 补充解析 `<modelNumber>`，自动过滤 `UPNP IGD` 等通用占位名并回退为具体设备型号。
+- **本地网关反向 DNS（PTR）反查（`internal/device/discovery/ptr.go`）**：通过 `netx.Resolver.QueryUDPOnly` 仅向物理出口默认网关 `:53` 反查尚无主机名的私网 LAN IP（单轮上限 64 IP、并发 4、单次 400 ms、总预算 2 s，共享每分钟 1 次主动查询限频），主机名优先级为 `mDNS > SSDP > PTR`。
+- **数据迁移与型号接口（`migrations/1700000017`、`internal/device`）**：新增 `devices.model` / `model_source` 字段与 `device_observations.source=ptr` 枚举，REST API 与只读 MCP 设备视图同步返回型号信息，并支持 `reset_model_auto` 恢复自动识别。
+
+### 前端界面与交互
+- **点击快速编辑名称与型号（`web/src/pages/devices`）**：管理员在「已确认」与「待确认」列表直接点击设备名称，即可在内联弹层中快速修改设备名称和设备型号（回车保存、Esc 取消，仅提交变更字段以免误锁自动识别型号，并支持一键跳转完整编辑）。
+- **设备副标题与详情优化**：副标题自动去重展示 `厂商 · 型号 · 主机名`；搜索、新建/编辑弹窗与详情弹窗全面支持设备型号（手动型号支持「恢复自动识别型号」）；待确认列表新增编辑按钮并保留一键确认体验。
+
 ## [0.1.1] - 2026-12-13
 
 依赖安全修复、兼容性适配与 CI 维护版本：
