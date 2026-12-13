@@ -197,6 +197,8 @@ export function AgentsSettingsPage() {
   const [logLevel, setLogLevel] = React.useState("info");
   const [authTokenSecretId, setAuthTokenSecretId] = React.useState(SECRET_NONE);
   const [cfgError, setCfgError] = React.useState("");
+  const [cfgDirty, setCfgDirty] = React.useState(false);
+  const hydratedAgentIdRef = React.useRef<string | null>(null);
 
   const agentsQuery = useQuery({
     queryKey: ["agents"],
@@ -240,7 +242,17 @@ export function AgentsSettingsPage() {
   });
 
   React.useEffect(() => {
-    if (!selectedAgent) return;
+    if (!selectedAgent) {
+      hydratedAgentIdRef.current = null;
+      setCfgDirty(false);
+      return;
+    }
+    const agentChanged = hydratedAgentIdRef.current !== selectedAgent.id;
+    // 仅在切换 Agent 或用户尚未编辑时从服务端回填，避免 30s 轮询覆盖未保存修改
+    if (!agentChanged && cfgDirty) {
+      return;
+    }
+    hydratedAgentIdRef.current = selectedAgent.id;
     const cfg = selectedAgent.desired_frps_config?.config;
     setBindPort(String(cfg?.bind_port ?? 7000));
     setVhostHTTPPort(String(cfg?.vhost_http_port ?? 0));
@@ -255,7 +267,10 @@ export function AgentsSettingsPage() {
       selectedAgent.desired_frps_config?.auth_token_secret_id || SECRET_NONE,
     );
     setCfgError("");
-  }, [selectedAgent]);
+    if (agentChanged) {
+      setCfgDirty(false);
+    }
+  }, [selectedAgent, cfgDirty]);
 
   const invalidateAgents = () => {
     void queryClient.invalidateQueries({ queryKey: ["agents"] });
@@ -382,6 +397,7 @@ export function AgentsSettingsPage() {
         auth_token_secret_id: secretId,
       }),
     onSuccess: () => {
+      setCfgDirty(false);
       toast.success(t("agents.frpsSaved"));
       invalidateAgents();
     },
@@ -415,6 +431,7 @@ export function AgentsSettingsPage() {
     mutationFn: ({ id, planId }: { id: string; planId: string }) =>
       agentApi.applyFRPS(id, planId),
     onSuccess: () => {
+      setCfgDirty(false);
       toast.success(
         activePreview?.mode === "revert"
           ? t("agents.revertApplied")
@@ -822,7 +839,10 @@ export function AgentsSettingsPage() {
                       min={1}
                       max={65535}
                       value={bindPort}
-                      onChange={(e) => setBindPort(e.target.value)}
+                      onChange={(e) => {
+                        setCfgDirty(true);
+                        setBindPort(e.target.value);
+                      }}
                       disabled={!isAdmin}
                       className="font-mono"
                     />
@@ -837,7 +857,10 @@ export function AgentsSettingsPage() {
                       min={0}
                       max={65535}
                       value={vhostHTTPPort}
-                      onChange={(e) => setVhostHTTPPort(e.target.value)}
+                      onChange={(e) => {
+                        setCfgDirty(true);
+                        setVhostHTTPPort(e.target.value);
+                      }}
                       disabled={!isAdmin}
                       className="font-mono"
                     />
@@ -852,7 +875,10 @@ export function AgentsSettingsPage() {
                       min={0}
                       max={65535}
                       value={vhostHTTPSPort}
-                      onChange={(e) => setVhostHTTPSPort(e.target.value)}
+                      onChange={(e) => {
+                        setCfgDirty(true);
+                        setVhostHTTPSPort(e.target.value);
+                      }}
                       disabled={!isAdmin}
                       className="font-mono"
                     />
@@ -864,7 +890,10 @@ export function AgentsSettingsPage() {
                     <Input
                       id="agent-frps-subdomain"
                       value={subdomainHost}
-                      onChange={(e) => setSubdomainHost(e.target.value)}
+                      onChange={(e) => {
+                        setCfgDirty(true);
+                        setSubdomainHost(e.target.value);
+                      }}
                       placeholder="frp.example.com"
                       disabled={!isAdmin}
                       className="font-mono text-sm"
@@ -874,7 +903,10 @@ export function AgentsSettingsPage() {
                     <Label>{t("agents.fields.authToken")}</Label>
                     <Select
                       value={authTokenSecretId}
-                      onValueChange={setAuthTokenSecretId}
+                      onValueChange={(v) => {
+                        setCfgDirty(true);
+                        setAuthTokenSecretId(v);
+                      }}
                       disabled={!isAdmin}
                     >
                       <SelectTrigger aria-label={t("agents.fields.authToken")}>
@@ -896,7 +928,10 @@ export function AgentsSettingsPage() {
                     <Label>{t("agents.fields.logLevel")}</Label>
                     <Select
                       value={logLevel}
-                      onValueChange={setLogLevel}
+                      onValueChange={(v) => {
+                        setCfgDirty(true);
+                        setLogLevel(v);
+                      }}
                       disabled={!isAdmin}
                     >
                       <SelectTrigger aria-label={t("agents.fields.logLevel")}>
@@ -918,7 +953,10 @@ export function AgentsSettingsPage() {
                     <Input
                       id="agent-frps-allow-ports"
                       value={allowPortsText}
-                      onChange={(e) => setAllowPortsText(e.target.value)}
+                      onChange={(e) => {
+                        setCfgDirty(true);
+                        setAllowPortsText(e.target.value);
+                      }}
                       placeholder="10000-20000, 8080"
                       disabled={!isAdmin}
                       className="font-mono text-xs"
@@ -934,7 +972,10 @@ export function AgentsSettingsPage() {
                       min={1}
                       max={200}
                       value={maxPoolCount}
-                      onChange={(e) => setMaxPoolCount(e.target.value)}
+                      onChange={(e) => {
+                        setCfgDirty(true);
+                        setMaxPoolCount(e.target.value);
+                      }}
                       disabled={!isAdmin}
                       className="font-mono"
                     />
@@ -949,7 +990,10 @@ export function AgentsSettingsPage() {
                       min={0}
                       max={1000}
                       value={maxPortsPerClient}
-                      onChange={(e) => setMaxPortsPerClient(e.target.value)}
+                      onChange={(e) => {
+                        setCfgDirty(true);
+                        setMaxPortsPerClient(e.target.value);
+                      }}
                       disabled={!isAdmin}
                       className="font-mono"
                     />
@@ -971,7 +1015,10 @@ export function AgentsSettingsPage() {
                   <Switch
                     id="agent-frps-tls-force"
                     checked={tlsForce}
-                    onCheckedChange={setTlsForce}
+                    onCheckedChange={(checked) => {
+                      setCfgDirty(true);
+                      setTlsForce(checked);
+                    }}
                     disabled={!isAdmin}
                   />
                 </div>

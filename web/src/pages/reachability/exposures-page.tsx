@@ -557,6 +557,7 @@ export function ExposuresPage() {
           if (!open) setSelectedId(null);
         }}
         onEdit={(exp) => {
+          setSelectedId(null);
           setEditingExposure(exp);
           setWizardOpen(true);
         }}

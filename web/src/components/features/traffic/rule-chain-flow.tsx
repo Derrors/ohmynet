@@ -49,7 +49,7 @@ import { Button } from "@/components/ui/button";
 import { useTheme } from "@/components/providers/theme-provider";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import { trafficApi } from "@/lib/traffic-api";
-import { useTrafficWebSocket } from "@/lib/use-traffic-ws";
+import { useSharedTrafficWsSubscription } from "@/pages/traffic/traffic-context";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
 import {
   encodeActiveLinkKey,
@@ -91,7 +91,6 @@ interface UnifiedRuleChainFlowProps {
 const COLUMN_WIDTH = 280;
 const NODE_HEIGHT = 95;
 const OTHER_NODES_OFFSET = 130;
-const RULE_CHAIN_FLOW_WS_MIN_PUSH_MS = 5000;
 const COMMIT_THROTTLE_MS = 5000;
 
 // ---------- Custom Edge ----------
@@ -1055,21 +1054,21 @@ function UnifiedRuleChainFlowInner({
   }, []);
 
   const wsEnabled = autoRefresh && !!activeInstanceId;
-  const { status: wsStatus } = useTrafficWebSocket({
-    instance: activeInstanceId,
-    range: stableRange,
-    minPushIntervalMs: RULE_CHAIN_FLOW_WS_MIN_PUSH_MS,
-    includeSummary: false,
-    includeRuleChainFlow: wsEnabled,
-    enabled: wsEnabled,
-    onMessage: useCallback(
-      (stats: StatsSummary) => {
-        if (!stats.ruleChainFlowAll) return;
-        commitChainFlowData(stats.ruleChainFlowAll);
-      },
-      [commitChainFlowData],
-    ),
-  });
+  const handleChainFlowMessage = useCallback(
+    (stats: StatsSummary) => {
+      if (!stats.ruleChainFlowAll) return;
+      commitChainFlowData(stats.ruleChainFlowAll);
+    },
+    [commitChainFlowData],
+  );
+  const wsStatus = useSharedTrafficWsSubscription(
+    "rule-chain-flow",
+    wsEnabled,
+    {
+      includeRuleChainFlow: wsEnabled,
+    },
+    handleChainFlowMessage,
+  );
 
   const useHttpFallback = !wsEnabled || wsStatus !== "connected";
 

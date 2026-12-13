@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { APIError, type SecretMetadata } from "@/lib/api";
+import { copyToClipboard } from "@/lib/clipboard";
 import type { AgentDTO } from "@/lib/agent-api";
 import {
   tunnelApi,
@@ -1778,8 +1779,10 @@ export function ExportTomlDialog({
 
   const handleCopy = async () => {
     if (!exportQuery.data?.toml) return;
-    await navigator.clipboard.writeText(exportQuery.data.toml);
-    toast.success(t("tunnel.copiedToast"));
+    const ok = await copyToClipboard(exportQuery.data.toml);
+    if (ok) {
+      toast.success(t("tunnel.copiedToast"));
+    }
   };
 
   const handleDownload = () => {
@@ -1870,6 +1873,10 @@ export interface ServerLogsDialogProps {
   onClose: () => void;
 }
 
+const LOG_SSE_INITIAL_BACKOFF_MS = 1000;
+const LOG_SSE_MAX_BACKOFF_MS = 30_000;
+const LOG_SSE_MAX_RETRIES = 10;
+
 export function ServerLogsDialog({ server, onClose }: ServerLogsDialogProps) {
   const { t } = useTranslation();
   const [lines, setLines] = React.useState<string[]>([]);
@@ -1887,39 +1894,89 @@ export function ServerLogsDialog({ server, onClose }: ServerLogsDialogProps) {
     }
     let closed = false;
     let es: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryAttempt = 0;
+    let tailLoaded = false;
+
+    const closeEventSource = () => {
+      if (!es) return;
+      es.onopen = null;
+      es.onmessage = null;
+      es.onerror = null;
+      es.close();
+      es = null;
+    };
+
+    const scheduleReconnect = () => {
+      if (closed || retryAttempt >= LOG_SSE_MAX_RETRIES) return;
+      const delay = Math.min(
+        LOG_SSE_INITIAL_BACKOFF_MS * Math.pow(2, retryAttempt),
+        LOG_SSE_MAX_BACKOFF_MS,
+      );
+      retryAttempt += 1;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+      }
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        void connect();
+      }, delay);
+    };
 
     const connect = async () => {
+      if (closed) return;
       try {
-        const tail = await tunnelApi.tailLogs(server.id, level, 200);
-        if (!closed) {
+        if (!tailLoaded) {
+          const tail = await tunnelApi.tailLogs(server.id, level, 200);
+          if (closed) return;
           setLines(tail.lines ?? []);
+          tailLoaded = true;
         }
+        // 每次建连都申请全新一次性 ticket，避免浏览器原生重连复用过期票据
         const ticket = await tunnelApi.issueLogTicket();
         if (closed) return;
         const url = `/api/tunnel/servers/${encodeURIComponent(server.id)}/logs/stream?ticket=${encodeURIComponent(ticket.ticket)}&level=${encodeURIComponent(level)}`;
-        es = new EventSource(url);
-        es.onopen = () => {
-          if (!closed) setConnected(true);
+        const source = new EventSource(url);
+        es = source;
+        source.onopen = () => {
+          if (closed || es !== source) return;
+          retryAttempt = 0;
+          setConnected(true);
         };
-        es.onmessage = (ev) => {
-          if (closed || pausedRef.current) return;
+        source.onmessage = (ev) => {
+          if (closed || es !== source || pausedRef.current) return;
           setLines((prev) => {
             const next = [...prev, String(ev.data)];
             return next.length > 500 ? next.slice(next.length - 500) : next;
           });
         };
-        es.onerror = () => {
-          if (!closed) setConnected(false);
+        source.onerror = () => {
+          if (es === source) {
+            closeEventSource();
+          } else {
+            source.close();
+          }
+          if (!closed) {
+            setConnected(false);
+            scheduleReconnect();
+          }
         };
       } catch {
-        if (!closed) setConnected(false);
+        if (!closed) {
+          setConnected(false);
+          scheduleReconnect();
+        }
       }
     };
 
     void connect();
     return () => {
       closed = true;
-      es?.close();
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      closeEventSource();
     };
   }, [server, level]);
 

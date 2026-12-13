@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api, APIError } from "@/lib/api";
+import { copyToClipboard } from "@/lib/clipboard";
 import { useAuth } from "@/lib/auth";
 import {
   ALL_MCP_CATEGORIES,
@@ -262,14 +263,14 @@ export function MCPSettingsPage() {
   };
 
   const copyText = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyToClipboard(text);
+    if (ok) {
       setCopiedKey(key);
       toast.success(t("mcpSettings.copied"));
       window.setTimeout(() => {
         setCopiedKey((prev) => (prev === key ? "" : prev));
       }, 2000);
-    } catch {
+    } else {
       toast.error(t("mcpSettings.copyFailed"));
     }
   };

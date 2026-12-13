@@ -165,7 +165,10 @@ export function ExposureDetailDialog({
   const [activeJob, setActiveJob] = React.useState<ExposureJobDTO | null>(null);
 
   const pollRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 请求代际计数器：切换暴露或关闭弹窗时自增，确保在途轮询或异步预览/应用响应不会污染新状态或重复触发回调
+  const pollGenRef = React.useRef(0);
   const clearPoll = React.useCallback(() => {
+    pollGenRef.current += 1;
     if (pollRef.current) {
       clearTimeout(pollRef.current);
       pollRef.current = null;
@@ -180,6 +183,7 @@ export function ExposureDetailDialog({
     setConfirmOverwrite(false);
     setOverwriteRequired([]);
     setPlanError(null);
+    setPreviewingAction(null);
     setApplying(false);
     setActiveJob(null);
   }, [exposureId, open, clearPoll]);
@@ -218,6 +222,8 @@ export function ExposureDetailDialog({
 
   const handlePreviewAction = async (action: ExposurePlanAction) => {
     if (!exposureId) return;
+    clearPoll();
+    const gen = pollGenRef.current;
     setPlanError(null);
     setPreview(null);
     setActiveJob(null);
@@ -226,22 +232,33 @@ export function ExposureDetailDialog({
     setPreviewingAction(action);
     try {
       const res = await exposureApi.previewPlan(exposureId, action);
+      if (pollGenRef.current !== gen) return;
       setPreview(res);
     } catch (err) {
+      if (pollGenRef.current !== gen) return;
       setPlanError(err instanceof Error ? err.message : String(err));
     } finally {
-      setPreviewingAction(null);
+      if (pollGenRef.current === gen) {
+        setPreviewingAction(null);
+      }
     }
   };
 
   const pollJob = React.useCallback(
-    (jobId: string, action: string) => {
+    (jobId: string, action: string, expectedGen?: number) => {
+      if (expectedGen === undefined) {
+        clearPoll();
+      }
+      const gen = expectedGen ?? pollGenRef.current;
       const tick = async () => {
+        if (pollGenRef.current !== gen) return;
         try {
           const job = await exposureApi.getJob(jobId);
+          if (pollGenRef.current !== gen) return;
           setActiveJob(job);
           if (job.status === "running") {
             pollRef.current = setTimeout(() => {
+              pollRef.current = null;
               void tick();
             }, 800);
           } else {
@@ -264,17 +281,21 @@ export function ExposureDetailDialog({
             }
           }
         } catch (err) {
+          if (pollGenRef.current !== gen) return;
           setApplying(false);
           setPlanError(err instanceof Error ? err.message : String(err));
         }
       };
       void tick();
     },
-    [onDeleted, onOpenChange, queryClient, refetch, refetchJobs, t],
+    [clearPoll, onDeleted, onOpenChange, queryClient, refetch, refetchJobs, t],
   );
 
   const handleApplyPreview = async () => {
     if (!exposureId || !preview) return;
+    clearPoll();
+    const gen = pollGenRef.current;
+    const action = preview.action;
     setPlanError(null);
     setApplying(true);
     try {
@@ -283,6 +304,7 @@ export function ExposureDetailDialog({
         preview.plan_id,
         confirmOverwrite,
       );
+      if (pollGenRef.current !== gen) return;
       setActiveJob({
         id: accepted.job_id,
         exposure_id: accepted.exposure_id,
@@ -293,8 +315,9 @@ export function ExposureDetailDialog({
         created: new Date().toISOString(),
         updated: new Date().toISOString(),
       });
-      pollJob(accepted.job_id, preview.action);
+      pollJob(accepted.job_id, action, gen);
     } catch (err) {
+      if (pollGenRef.current !== gen) return;
       setApplying(false);
       if (err instanceof APIError && err.status === 409 && err.data) {
         const data = err.data as {

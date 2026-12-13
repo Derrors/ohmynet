@@ -3,7 +3,7 @@
  * Source reference: apps/web/app/[locale]/dashboard/hooks/use-dashboard.ts & components/header
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -47,7 +47,12 @@ import type {
   TimePreset,
   TimeRange,
 } from "@/lib/traffic-types";
-import { TrafficContext, type TrafficContextValue } from "./traffic-context";
+import {
+  TrafficContext,
+  type TrafficContextValue,
+  type TrafficWsSubscriptionEntry,
+  type TrafficWsSubscriptionPatch,
+} from "./traffic-context";
 
 const INSTANCE_STORAGE_KEY = "ohmynet-traffic-instance";
 
@@ -135,12 +140,46 @@ export function TrafficLayout() {
 
   const stableRange = useStableTimeRange(timeRange, { roundToMinute: true });
 
+  // 维护子组件复用注册表：所有流量子页共享 TrafficLayout 的单条 WebSocket 连接
+  const wsSubsRef = useRef<Map<string, TrafficWsSubscriptionEntry>>(new Map());
+  const wsMergedJsonRef = useRef<string>("{}");
+  const [wsMergedPatch, setWsMergedPatch] = useState<TrafficWsSubscriptionPatch>(
+    {},
+  );
+
+  const syncMergedPatch = useCallback(() => {
+    const merged: TrafficWsSubscriptionPatch = {};
+    for (const entry of wsSubsRef.current.values()) {
+      Object.assign(merged, entry.patch);
+    }
+    const serialized = JSON.stringify(merged);
+    if (serialized !== wsMergedJsonRef.current) {
+      wsMergedJsonRef.current = serialized;
+      setWsMergedPatch(merged);
+    }
+  }, []);
+
+  const registerWsSubscription = useCallback(
+    (key: string, entry: TrafficWsSubscriptionEntry) => {
+      wsSubsRef.current.set(key, entry);
+      syncMergedPatch();
+      return () => {
+        if (wsSubsRef.current.get(key) === entry) {
+          wsSubsRef.current.delete(key);
+          syncMergedPatch();
+        }
+      };
+    },
+    [syncMergedPatch],
+  );
+
   const wsEnabled = !!user && !isInboundPage && autoRefresh && !!activeInstanceId;
   const { status: wsStatus } = useTrafficWebSocket({
     instance: activeInstanceId,
     range: stableRange,
     minPushIntervalMs: 2500,
     includeSummary: true,
+    ...wsMergedPatch,
     enabled: wsEnabled,
     onMessage: useCallback(
       (payload: StatsSummary) => {
@@ -154,6 +193,9 @@ export function TrafficLayout() {
             getCountriesQueryKey(activeInstanceId, 50, stableRange),
             payload.countryStats,
           );
+        }
+        for (const entry of wsSubsRef.current.values()) {
+          entry.onMessage?.(payload);
         }
       },
       [activeInstanceId, stableRange, queryClient],
@@ -240,6 +282,7 @@ export function TrafficLayout() {
       managedDevices,
       allowedDeviceKinds,
       deviceIPMap,
+      registerWsSubscription,
     }),
     [
       instances,
@@ -264,6 +307,7 @@ export function TrafficLayout() {
       managedDevices,
       allowedDeviceKinds,
       deviceIPMap,
+      registerWsSubscription,
       t,
     ],
   );

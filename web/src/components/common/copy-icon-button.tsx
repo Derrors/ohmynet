@@ -7,6 +7,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { copyToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 
 interface CopyIconButtonProps {
@@ -15,32 +16,6 @@ interface CopyIconButtonProps {
   copiedLabel: string;
   className?: string;
   disabled?: boolean;
-}
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (!text) return false;
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // fall through to textarea fallback
-  }
-  try {
-    const textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.style.position = "fixed";
-    textarea.style.opacity = "0";
-    document.body.appendChild(textarea);
-    textarea.focus();
-    textarea.select();
-    const ok = document.execCommand("copy");
-    textarea.remove();
-    return ok;
-  } catch {
-    return false;
-  }
 }
 
 export function CopyIconButton({
@@ -93,7 +68,7 @@ export function CopyIconButton({
       onClick={(event) => {
         event.preventDefault();
         event.stopPropagation();
-        void copyTextToClipboard(value).then((ok) => {
+        void copyToClipboard(value).then((ok) => {
           if (ok) {
             setCopied(true);
             if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);

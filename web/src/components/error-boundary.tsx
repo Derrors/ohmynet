@@ -1,6 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { AlertTriangle, Check, Copy, Home, RefreshCw } from "lucide-react";
 import i18n from "@/i18n";
+import { copyToClipboard } from "@/lib/clipboard";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -43,37 +44,6 @@ function buildErrorDetails(error: Error | null, componentStack: string | null) {
     parts.push(`URL: ${window.location.pathname}${window.location.search}`);
   }
   return parts.join("\n\n");
-}
-
-async function copyErrorText(text: string): Promise<boolean> {
-  if (
-    typeof navigator !== "undefined" &&
-    navigator.clipboard &&
-    typeof navigator.clipboard.writeText === "function"
-  ) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // 降级到隐藏 textarea 复制
-    }
-  }
-  if (typeof document === "undefined") return false;
-  try {
-    const textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.setAttribute("readonly", "");
-    textarea.style.position = "fixed";
-    textarea.style.opacity = "0";
-    textarea.style.pointerEvents = "none";
-    document.body.appendChild(textarea);
-    textarea.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(textarea);
-    return ok;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -157,7 +127,7 @@ export class ErrorBoundary extends Component<
       this.state.error,
       this.state.componentStack,
     );
-    const ok = await copyErrorText(details);
+    const ok = await copyToClipboard(details);
     if (ok) {
       this.setState({ copied: true });
       if (this.copiedTimer) clearTimeout(this.copiedTimer);
