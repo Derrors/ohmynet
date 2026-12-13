@@ -161,6 +161,7 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := s.now()
 		ctr := unmatchedCtr
+		var matchedCtr *RouteCounter
 		rw := newAccessLogResponseWriter(w, unmatchedCtr)
 		clientAddr, clientIPStr := parseClientIP(r.RemoteAddr)
 		reqHost := stripHostPortLower(r.Host)
@@ -170,6 +171,11 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 			written := rw.bytes.Load()
 			if ctr != nil && !rw.hijacked.Load() {
 				ctr.recordResponse(status, false)
+			}
+			// M7 R1 S1：在 recordResponse（或 Hijack 内 activeWS.Add(1)）之后才递减 inflight，
+			// 确保已删除路由上的慢响应或延迟 Hijack 在途请求不会被 SwapDeltas 提前回收。
+			if matchedCtr != nil {
+				matchedCtr.inflight.Add(-1)
 			}
 			durMs := s.now().Sub(start).Milliseconds()
 			// M3a §4.4：访问日志只记录时间、监听类型、客户端 IP、Host、方法、路径（不含查询串）、状态码、字节数、耗时
@@ -204,6 +210,8 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 			return
 		}
 		if routeCtr := route.counterFor(isFRP); routeCtr != nil {
+			routeCtr.inflight.Add(1)
+			matchedCtr = routeCtr
 			ctr = routeCtr
 			rw.counter = routeCtr
 		}

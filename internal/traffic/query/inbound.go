@@ -109,6 +109,19 @@ type InboundTunnelTrendPoint struct {
 	InboundTunnelMetrics
 }
 
+// GetInboundRetentionDays 返回当前配置的分钟级与小时级保留天数（供前端按保留期置灰超限窗口，M7 R1 M2）。
+func (r *Repository) GetInboundRetentionDays() (minuteDays, hourlyDays int) {
+	minuteDays = r.router.GetMinuteRetentionDays()
+	hourlyDays = r.router.GetHourlyRetentionDays()
+	if minuteDays <= 0 {
+		minuteDays = DefaultMinuteRetentionDays
+	}
+	if hourlyDays <= 0 {
+		hourlyDays = DefaultHourlyRetentionDays
+	}
+	return minuteDays, hourlyDays
+}
+
 // ResolveInboundWindow 校验入站查询的时间范围与粒度（强制不超过对应粒度的保留期，M7 D5）。
 //   - 当 start/end 均为空时，按 window（默认 24h，支持 1h/6h/24h/7d/30d）从当前时间回推；
 //   - 粒度为空时自动选择：跨度 ≤ 24h 且在分钟保留期内选 minute，否则选 hourly；

@@ -437,7 +437,8 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 		wsCancel()
 		t.Fatalf("ws echo mismatch: len=%d err=%v", len(got), err)
 	}
-	_ = wsConn.Close(websocket.StatusNormalClosure, "ok")
+	// CloseNow 直接断开连接而不追加额外 close 帧，使双向 RFC 6455 原始帧字节数完全确定。
+	_ = wsConn.CloseNow()
 	wsCancel()
 
 	// 3) frp 监听上用 D8 测试访客 IPv4 (192.0.2.10) 与 IPv6 (2001:db8::10) 各发一条 2048B POST
@@ -485,10 +486,17 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 	if err := json.Unmarshal(fetchJSON("/api/traffic/inbound/summary?window=24h"), &sum); err != nil {
 		t.Fatal(err)
 	}
+	// M7 R1 M1：逐字节校验 Hijack 后原始 RFC 6455 WS 帧字节（不含 HTTP Upgrade 请求头与 101 响应头）：
+	//   - 客户端→服务端：1536B 掩码二进制帧 = 2B 基础头 + 2B 扩展长度 + 4B 掩码 + 1536B = 1544B；
+	//   - 服务端→客户端：1536B 无掩码二进制帧 = 2B 基础头 + 2B 扩展长度 + 1536B = 1540B。
+	const (
+		wantE2EWSIn  int64 = 1536 + 8 // 1544
+		wantE2EWSOut int64 = 1536 + 4 // 1540
+	)
 	if sum.Routes.ByListener["direct"].Requests != 2 || sum.Routes.ByListener["direct"].Status2xx != 1 || sum.Routes.ByListener["direct"].WSUpgrades != 1 ||
 		sum.Routes.ByListener["direct"].BytesIn != 4096 || sum.Routes.ByListener["direct"].BytesOut != 4096 ||
-		sum.Routes.ByListener["direct"].WSBytesIn < 1536 || sum.Routes.ByListener["direct"].WSBytesOut < 1536 {
-		t.Fatalf("direct route summary mismatch: %+v", sum.Routes.ByListener["direct"])
+		sum.Routes.ByListener["direct"].WSBytesIn != wantE2EWSIn || sum.Routes.ByListener["direct"].WSBytesOut != wantE2EWSOut {
+		t.Fatalf("direct route summary mismatch: got %+v (want exact WSIn=%d WSOut=%d)", sum.Routes.ByListener["direct"], wantE2EWSIn, wantE2EWSOut)
 	}
 	if sum.Routes.ByListener["frp"].Requests != 2 || sum.Routes.ByListener["frp"].Status2xx != 2 ||
 		sum.Routes.ByListener["frp"].BytesIn != 4096 || sum.Routes.ByListener["frp"].BytesOut != 4096 {

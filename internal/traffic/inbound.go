@@ -164,17 +164,21 @@ func (s *Service) resolveInboundLabels(ctx context.Context) InboundLabelSnapshot
 // InboundSummaryResponse 为 GET /api/traffic/inbound/summary 的响应结构。
 type InboundSummaryResponse struct {
 	query.InboundSummaryResult
-	OverlapNote string `json:"overlap_note"`
+	OverlapNote         string `json:"overlap_note"`
+	RetentionMinuteDays int    `json:"retention_minute_days"`
+	RetentionHourlyDays int    `json:"retention_hourly_days"`
 }
 
 // InboundTrendResponse 为 GET /api/traffic/inbound/trend 的响应结构。
 type InboundTrendResponse struct {
-	Granularity  string                          `json:"granularity"`
-	Start        string                          `json:"start"`
-	End          string                          `json:"end"`
-	Scope        string                          `json:"scope"`
-	RoutePoints  []query.InboundRouteTrendPoint  `json:"route_points"`
-	TunnelPoints []query.InboundTunnelTrendPoint `json:"tunnel_points"`
+	Granularity         string                          `json:"granularity"`
+	Start               string                          `json:"start"`
+	End                 string                          `json:"end"`
+	Scope               string                          `json:"scope"`
+	RetentionMinuteDays int                             `json:"retention_minute_days"`
+	RetentionHourlyDays int                             `json:"retention_hourly_days"`
+	RoutePoints         []query.InboundRouteTrendPoint  `json:"route_points"`
+	TunnelPoints        []query.InboundTunnelTrendPoint `json:"tunnel_points"`
 }
 
 // InboundRouteItem 为 GET /api/traffic/inbound/routes 的单条路由统计视图（展示名实时从 PocketBase 解析）。
@@ -192,11 +196,13 @@ type InboundRouteItem struct {
 
 // InboundRoutesResponse 为 GET /api/traffic/inbound/routes 的响应结构。
 type InboundRoutesResponse struct {
-	Granularity string             `json:"granularity"`
-	Start       string             `json:"start"`
-	End         string             `json:"end"`
-	Total       int                `json:"total"`
-	Items       []InboundRouteItem `json:"items"`
+	Granularity         string             `json:"granularity"`
+	Start               string             `json:"start"`
+	End                 string             `json:"end"`
+	RetentionMinuteDays int                `json:"retention_minute_days"`
+	RetentionHourlyDays int                `json:"retention_hourly_days"`
+	Total               int                `json:"total"`
+	Items               []InboundRouteItem `json:"items"`
 }
 
 // InboundExposureItem 为按 Exposure 聚合且拆分 direct/frp 监听类型的统计视图（供服务暴露页与入站页使用）。
@@ -213,11 +219,13 @@ type InboundExposureItem struct {
 
 // InboundExposuresResponse 为 GET /api/traffic/inbound/exposures 的响应结构。
 type InboundExposuresResponse struct {
-	Granularity string                `json:"granularity"`
-	Start       string                `json:"start"`
-	End         string                `json:"end"`
-	Total       int                   `json:"total"`
-	Items       []InboundExposureItem `json:"items"`
+	Granularity         string                `json:"granularity"`
+	Start               string                `json:"start"`
+	End                 string                `json:"end"`
+	RetentionMinuteDays int                   `json:"retention_minute_days"`
+	RetentionHourlyDays int                   `json:"retention_hourly_days"`
+	Total               int                   `json:"total"`
+	Items               []InboundExposureItem `json:"items"`
 }
 
 // InboundTunnelItem 为 GET /api/traffic/inbound/tunnels 的单条隧道代理统计视图（含 XTCP p2p_not_counted 标记）。
@@ -236,11 +244,13 @@ type InboundTunnelItem struct {
 
 // InboundTunnelsResponse 为 GET /api/traffic/inbound/tunnels 的响应结构。
 type InboundTunnelsResponse struct {
-	Granularity string              `json:"granularity"`
-	Start       string              `json:"start"`
-	End         string              `json:"end"`
-	Total       int                 `json:"total"`
-	Items       []InboundTunnelItem `json:"items"`
+	Granularity         string              `json:"granularity"`
+	Start               string              `json:"start"`
+	End                 string              `json:"end"`
+	RetentionMinuteDays int                 `json:"retention_minute_days"`
+	RetentionHourlyDays int                 `json:"retention_hourly_days"`
+	Total               int                 `json:"total"`
+	Items               []InboundTunnelItem `json:"items"`
 }
 
 // GetInboundSummary 查询窗口内的入站总览（路由层与隧道层严格分开）。
@@ -253,9 +263,12 @@ func (s *Service) GetInboundSummary(ctx context.Context, start, end, window, gra
 	if err != nil {
 		return InboundSummaryResponse{}, err
 	}
+	minDays, hourDays := s.repo.GetInboundRetentionDays()
 	return InboundSummaryResponse{
 		InboundSummaryResult: res,
 		OverlapNote:          "strategy=frp exposures appear in both route (listener=frp) and tunnel views; do not sum them.",
+		RetentionMinuteDays:  minDays,
+		RetentionHourlyDays:  hourDays,
 	}, nil
 }
 
@@ -271,14 +284,17 @@ func (s *Service) GetInboundTrend(ctx context.Context, scope, id, listener, star
 	}
 	listener = strings.ToLower(strings.TrimSpace(listener))
 	id = strings.TrimSpace(id)
+	minDays, hourDays := s.repo.GetInboundRetentionDays()
 
 	resp := InboundTrendResponse{
-		Granularity:  win.Granularity,
-		Start:        win.Start.UTC().Format(time.RFC3339),
-		End:          win.End.UTC().Format(time.RFC3339),
-		Scope:        scope,
-		RoutePoints:  []query.InboundRouteTrendPoint{},
-		TunnelPoints: []query.InboundTunnelTrendPoint{},
+		Granularity:         win.Granularity,
+		Start:               win.Start.UTC().Format(time.RFC3339),
+		End:                 win.End.UTC().Format(time.RFC3339),
+		Scope:               scope,
+		RetentionMinuteDays: minDays,
+		RetentionHourlyDays: hourDays,
+		RoutePoints:         []query.InboundRouteTrendPoint{},
+		TunnelPoints:        []query.InboundTunnelTrendPoint{},
 	}
 
 	switch scope {
@@ -366,12 +382,15 @@ func (s *Service) GetInboundRoutes(ctx context.Context, routeID, exposureID, lis
 		items = append(items, item)
 	}
 
+	minDays, hourDays := s.repo.GetInboundRetentionDays()
 	return InboundRoutesResponse{
-		Granularity: win.Granularity,
-		Start:       win.Start.UTC().Format(time.RFC3339),
-		End:         win.End.UTC().Format(time.RFC3339),
-		Total:       len(items),
-		Items:       items,
+		Granularity:         win.Granularity,
+		Start:               win.Start.UTC().Format(time.RFC3339),
+		End:                 win.End.UTC().Format(time.RFC3339),
+		RetentionMinuteDays: minDays,
+		RetentionHourlyDays: hourDays,
+		Total:               len(items),
+		Items:               items,
 	}, nil
 }
 
@@ -438,12 +457,15 @@ func (s *Service) GetInboundExposures(ctx context.Context, exposureID, start, en
 		items = items[:lim]
 	}
 
+	minDays, hourDays := s.repo.GetInboundRetentionDays()
 	return InboundExposuresResponse{
-		Granularity: win.Granularity,
-		Start:       win.Start.UTC().Format(time.RFC3339),
-		End:         win.End.UTC().Format(time.RFC3339),
-		Total:       len(items),
-		Items:       items,
+		Granularity:         win.Granularity,
+		Start:               win.Start.UTC().Format(time.RFC3339),
+		End:                 win.End.UTC().Format(time.RFC3339),
+		RetentionMinuteDays: minDays,
+		RetentionHourlyDays: hourDays,
+		Total:               len(items),
+		Items:               items,
 	}, nil
 }
 
@@ -523,11 +545,14 @@ func (s *Service) GetInboundTunnels(ctx context.Context, serverID, proxyName, st
 		items = items[:lim]
 	}
 
+	minDays, hourDays := s.repo.GetInboundRetentionDays()
 	return InboundTunnelsResponse{
-		Granularity: win.Granularity,
-		Start:       win.Start.UTC().Format(time.RFC3339),
-		End:         win.End.UTC().Format(time.RFC3339),
-		Total:       len(items),
-		Items:       items,
+		Granularity:         win.Granularity,
+		Start:               win.Start.UTC().Format(time.RFC3339),
+		End:                 win.End.UTC().Format(time.RFC3339),
+		RetentionMinuteDays: minDays,
+		RetentionHourlyDays: hourDays,
+		Total:               len(items),
+		Items:               items,
 	}, nil
 }

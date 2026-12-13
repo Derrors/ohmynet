@@ -49,6 +49,7 @@ type RouteCounter struct {
 	wsUpgrades atomic.Int64
 	wsBytesIn  atomic.Int64
 	wsBytesOut atomic.Int64
+	inflight   atomic.Int64
 	activeWS   atomic.Int64
 }
 
@@ -189,7 +190,7 @@ func (r *InboundStatsRegistry) SwapDeltas() []InboundRouteDelta {
 			out = append(out, d)
 			continue
 		}
-		if !r.active[key] && ctr.activeWS.Load() <= 0 {
+		if !r.active[key] && ctr.inflight.Load() <= 0 && ctr.activeWS.Load() <= 0 {
 			delete(r.counters, key)
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -324,9 +325,15 @@ func TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild(t *testing.T) {
 	if appDirect.BytesIn != 4096 || appDirect.BytesOut != 4101 {
 		t.Fatalf("appDirect HTTP bytes = (%d, %d), want (4096, 4101)", appDirect.BytesIn, appDirect.BytesOut)
 	}
-	// WS 帧在连接关闭前即已实时入账（二进制帧 1024B 含帧头/掩码，应 >= 1024）
-	if appDirect.WSBytesIn < 1024 || appDirect.WSBytesOut < 1024 {
-		t.Fatalf("appDirect live WS bytes not counted before close: in=%d out=%d", appDirect.WSBytesIn, appDirect.WSBytesOut)
+	// M7 R1 M1：逐字节校验 Hijack 后的原始 RFC 6455 WS 帧字节（不含 HTTP 升级请求头与 101 响应头）：
+	//   - 客户端→服务端二进制帧（1024B 载荷，126..65535）：2B 基础头 + 2B 扩展长度 + 4B 掩码 + 1024B = 1032B；
+	//   - 服务端→客户端二进制帧（1024B 载荷，无掩码）：2B 基础头 + 2B 扩展长度 + 1024B = 1028B。
+	const (
+		wantWS1In  int64 = 1024 + 8 // 1032
+		wantWS1Out int64 = 1024 + 4 // 1028
+	)
+	if appDirect.WSBytesIn != wantWS1In || appDirect.WSBytesOut != wantWS1Out {
+		t.Fatalf("appDirect live WS bytes = (in=%d, out=%d), want exact (%d, %d)", appDirect.WSBytesIn, appDirect.WSBytesOut, wantWS1In, wantWS1Out)
 	}
 
 	appFRP := d1[ingress.RouteCounterKey{RouteID: appRouteID, ListenerType: ingress.ListenerFRP}]
@@ -370,7 +377,8 @@ func TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild(t *testing.T) {
 	if _, got, err := wsConn.Read(wsCtx); err != nil || !bytes.Equal(got, wsMsg2) {
 		t.Fatalf("ws read 2 mismatch: len=%d err=%v", len(got), err)
 	}
-	_ = wsConn.Close(websocket.StatusNormalClosure, "done")
+	// CloseNow 不发送额外的 WS close 帧，使双方在 Hijack 后的传输字节数 100% 确定且无 close 帧竞态。
+	_ = wsConn.CloseNow()
 
 	// 重建后的新 HTTP 请求
 	postRebuildPayload := []byte(strings.Repeat("R", 512))
@@ -381,9 +389,6 @@ func TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild(t *testing.T) {
 	_, _ = io.ReadAll(respAfter.Body)
 	respAfter.Body.Close()
 
-	// 等待 WS 服务端协程收尾（避免 close 帧竞争）
-	time.Sleep(50 * time.Millisecond)
-
 	d2 := indexInboundDeltas(env.svc.DrainInboundStats())
 	appDirect2 := d2[ingress.RouteCounterKey{RouteID: appRouteID, ListenerType: ingress.ListenerDirect}]
 	if appDirect2.ExposureID != "exp-m7-001" || appDirect2.Requests != 1 || appDirect2.Status2xx != 1 || appDirect2.WSUpgrades != 0 {
@@ -392,7 +397,105 @@ func TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild(t *testing.T) {
 	if appDirect2.BytesIn != 512 || appDirect2.BytesOut != 512 {
 		t.Fatalf("post-rebuild HTTP bytes = (%d, %d), want (512, 512)", appDirect2.BytesIn, appDirect2.BytesOut)
 	}
-	if appDirect2.WSBytesIn < 2048 || appDirect2.WSBytesOut < 2048 {
-		t.Fatalf("post-rebuild active WS bytes not preserved across ReloadRoutes: in=%d out=%d", appDirect2.WSBytesIn, appDirect2.WSBytesOut)
+	// M7 R1 M1：逐字节校验路由重建后的在途 WS 原始帧字节（不含 HTTP 升级头与 101 响应头）：
+	//   - 客户端→服务端：2048B 掩码二进制帧 = 2B 基础头 + 2B 扩展长度 + 4B 掩码 + 2048B = 2056B；
+	//   - 服务端→客户端：2048B 无掩码二进制帧 = 2B 基础头 + 2B 扩展长度 + 2048B = 2052B。
+	const (
+		wantWS2In  int64 = 2048 + 8 // 2056
+		wantWS2Out int64 = 2048 + 4 // 2052
+	)
+	if appDirect2.WSBytesIn != wantWS2In || appDirect2.WSBytesOut != wantWS2Out {
+		t.Fatalf("post-rebuild active WS bytes = (in=%d, out=%d), want exact (%d, %d)", appDirect2.WSBytesIn, appDirect2.WSBytesOut, wantWS2In, wantWS2Out)
+	}
+}
+
+// TestIngressInboundStatsInflightPreservedAcrossRouteDeletion 回归验证 M7 R1 S1：
+// 已删除或停用的路由上仍有慢响应 HTTP 在途请求时，即使期间发生多次 SwapDeltas 刷盘，
+// 计数桶也不会在请求结束前被回收，最终响应字节与状态码仍能完整入账。
+func TestIngressInboundStatsInflightPreservedAcrossRouteDeletion(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseUpstream := func() { releaseOnce.Do(func() { close(release) }) }
+	const slowBodySize = 777
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(bytes.Repeat([]byte("S"), slowBodySize))
+	}))
+	defer upstream.Close()
+	defer releaseUpstream()
+
+	env, _ := setupIngressTestEnv(t, "")
+	_, pool := env.insertValidCert(t, []string{"slow.example.com"}, 702, true)
+
+	en := true
+	routeRec, err := env.svc.CreateRoute(ctx, "admin", "127.0.0.1", ingress.RouteInput{
+		Hostname: "slow.example.com",
+		Upstream: upstream.URL,
+		Access:   ingress.AccessPublic,
+		Enabled:  &en,
+	})
+	if err != nil {
+		t.Fatalf("create slow route: %v", err)
+	}
+	if err := env.svc.ReloadRoutes(ctx); err != nil {
+		t.Fatalf("reload slow route: %v", err)
+	}
+	// 清空启动探活可能产生的未匹配计数
+	_ = env.svc.DrainInboundStats()
+
+	tlsCfg := &tls.Config{ServerName: "slow.example.com", RootCAs: pool, MinVersion: tls.VersionTLS12}
+	cli := makeHTTPSClient(env.directAddr, "slow.example.com", tlsCfg, nil)
+
+	respErrCh := make(chan error, 1)
+	go func() {
+		resp, err := cli.Get("https://slow.example.com/slow")
+		if err != nil {
+			respErrCh <- err
+			return
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		respErrCh <- nil
+	}()
+
+	// 等待请求进入上游（此时已匹配路由，inflight == 1，尚未写出响应字节）
+	<-started
+
+	// 删除路由并重载路由表：该路由键立即失活（active[key] = false）
+	if err := env.svc.DeleteRoute(ctx, "admin", "127.0.0.1", routeRec.ID); err != nil {
+		t.Fatalf("delete slow route: %v", err)
+	}
+	if err := env.svc.ReloadRoutes(ctx); err != nil {
+		t.Fatalf("reload after delete: %v", err)
+	}
+
+	// 模拟 30s 定时刷盘触发两次 SwapDeltas：虽然增量为 0，但 inflight > 0 绝不能提前回收该桶！
+	if got := env.svc.DrainInboundStats(); len(got) != 0 {
+		t.Fatalf("expected 0 deltas while slow request is blocked before headers, got %+v", got)
+	}
+	if got := env.svc.DrainInboundStats(); len(got) != 0 {
+		t.Fatalf("expected 0 deltas on second drain while still inflight, got %+v", got)
+	}
+
+	// 放行慢响应并等待客户端收完
+	releaseUpstream()
+	if err := <-respErrCh; err != nil {
+		t.Fatalf("slow GET failed: %v", err)
+	}
+
+	// 下一次 Drain 必须完整收到在途请求的 1 次 200 与精确 777B 响应体
+	d := indexInboundDeltas(env.svc.DrainInboundStats())
+	got := d[ingress.RouteCounterKey{RouteID: routeRec.ID, ListenerType: ingress.ListenerDirect}]
+	if got.Requests != 1 || got.Status2xx != 1 || got.BytesOut != slowBodySize {
+		t.Fatalf("inflight request lost across route deletion: got %+v, want req=1 2xx=1 bytesOut=%d", got, slowBodySize)
+	}
+	// 再 Drain 一次（此时 inflight==0, activeWS==0, delta==0）：应完成回收，返回空
+	if after := env.svc.DrainInboundStats(); len(after) != 0 {
+		t.Fatalf("expected 0 deltas after recycle, got %+v", after)
 	}
 }

@@ -201,4 +201,7 @@ func TestInboundTrafficAPIAuthValidationAndLabels(t *testing.T) {
 	if !foundXTCP || !foundGone || !foundWeb {
 		t.Fatalf("missing tunnel items: xtcp=%v gone=%v web=%v (items=%+v)", foundXTCP, foundGone, foundWeb, tuns.Items)
 	}
+	if tuns.RetentionMinuteDays <= 0 || tuns.RetentionHourlyDays <= 0 {
+		t.Fatalf("expected positive retention days in inbound response, got minute=%d hourly=%d", tuns.RetentionMinuteDays, tuns.RetentionHourlyDays)
+	}
 }

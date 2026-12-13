@@ -109,7 +109,7 @@ func (s *Service) registerAllTools() {
 			descriptor: ToolDescriptor{
 				Name:        "get_inbound_traffic",
 				Category:    CategoryTraffic,
-				Description: "Get stored inbound traffic statistics by scope (route, exposure, or tunnel) within an optional time range (defaults to last 24h, max 31 days). Never persists visitor IPs; XTCP tunnels are marked p2p_not_counted=true. Read-only.",
+				Description: "Get stored inbound traffic statistics by scope (route, exposure, or tunnel) within an optional time range (defaults to last 24h; must stay within configured traffic retention days, max 31 days). Never persists visitor IPs; XTCP tunnels are marked p2p_not_counted=true. Read-only.",
 				InputSchema: json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string","enum":["route","exposure","tunnel"],"description":"Inbound aggregation scope (route, exposure, or tunnel)."},"id":{"type":"string","description":"Optional filter ID (route_id for route, exposure_id for exposure, server_id for tunnel)."},"from":{"type":"string","format":"date-time","description":"Start time in RFC3339 format (optional)."},"to":{"type":"string","format":"date-time","description":"End time in RFC3339 format (optional)."},"limit":{"type":"integer","minimum":1,"maximum":500,"default":50,"description":"Maximum items to return (1-500, default 50)."}},"required":["scope"],"additionalProperties":false}`),
 				Annotations: readOnlyAnnotations(),
 			},
