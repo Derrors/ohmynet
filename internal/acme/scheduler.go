@@ -32,20 +32,8 @@ func isSchedulerOrigin(ctx context.Context) bool {
 // 2. 启动约 1 分钟后先执行一次自动续签巡检（M5，防止频繁重启导致 12h ticker 永远不触发）；
 // 3. 随后按 renewCheckInterval（默认 12h）周期巡检续签并重试远端 TXT 残留清理（S6）。
 func (s *Service) Start(ctx context.Context) {
-	s.schedMu.Lock()
-	defer s.schedMu.Unlock()
-	if s.schedCancel != nil {
-		return
-	}
-
-	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	s.schedCancel = cancel
-	s.schedDone = done
-
 	startedAt := s.now().UTC()
-	go func() {
-		defer close(done)
+	s.schedRunner.Start(ctx, "acme.renew", s.logger, func(runCtx context.Context) {
 		// 启动后仅补清早于启动时刻且未被签发锁占用的残留 TXT，避免与进程启动后立即发起的签发竞态（M3a review-3 建议 2）。
 		cleanupCtx, cancelCleanup := context.WithTimeout(runCtx, 60*time.Second)
 		if cleaned := s.CleanupStartupPendingTXT(cleanupCtx, startedAt); cleaned > 0 {
@@ -81,24 +69,12 @@ func (s *Service) Start(ctx context.Context) {
 				s.RenewDueCertificates(runCtx)
 			}
 		}
-	}()
+	})
 }
 
 // Stop 优雅停止后台续签调度器并等待其退出。
 func (s *Service) Stop() {
-	s.schedMu.Lock()
-	cancel := s.schedCancel
-	done := s.schedDone
-	s.schedCancel = nil
-	s.schedDone = nil
-	s.schedMu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
-	}
+	s.schedRunner.Stop()
 }
 
 // RenewSummary 记录单轮自动续签巡检结果（供日志与单元测试断言）。
