@@ -231,3 +231,81 @@ func TestSSDPControlCharSanitizationFetchBudgetAndCtxCancel(t *testing.T) {
 		t.Fatalf("S2: SSDP Discover did not unblock promptly on ctx cancel (took %v)", elapsed)
 	}
 }
+
+// TestSSDPGenericFriendlyNameFallsBackToModel 验证通用 UPnP 占位名（如 UPNP IGD）自动回退到 modelName/modelNumber，
+// 同时将规范化型号写入 detail["model"]。
+func TestSSDPGenericFriendlyNameFallsBackToModel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>
+    <friendlyName>UPNP IGD</friendlyName>
+    <manufacturer>Example Router Corp</manufacturer>
+    <modelName>ZXSLC SR7310</modelName>
+    <modelNumber>SR7310</modelNumber>
+  </device>
+</root>`))
+	}))
+	defer srv.Close()
+
+	// 解析单元测试
+	desc, err := discovery.ParseSSDPDeviceXML([]byte(`<root><device><friendlyName>UPNP IGD</friendlyName><manufacturer>Example</manufacturer><modelName>ZXSLC SR7310</modelName><modelNumber>SR7310</modelNumber></device></root>`))
+	if err != nil {
+		t.Fatalf("ParseSSDPDeviceXML: %v", err)
+	}
+	if desc.ModelNumber != "SR7310" {
+		t.Fatalf("expected ModelNumber=SR7310, got %+v", desc)
+	}
+
+	// Discover 端到端测试：将 LOCATION 的 host 指向合法发送方私网 IP，由测试 HTTPClient 重写到 httptest.Server
+	srvURL, _ := url.Parse(srv.URL)
+	sys := &fakeSysNet{
+		links:  []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}},
+		routes: []netx.RouteInfo{{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1")}},
+		addrs:  []netx.IPAddrInfo{{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.2"), PrefixLen: 24}},
+	}
+	netMgr := netx.NewManager(netx.Config{Sys: sys})
+	conn := &fakePacketConn{
+		local: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50220},
+		incoming: []fakePacket{
+			{
+				data: []byte("HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:1900/igd.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"),
+				from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 1900},
+			},
+		},
+	}
+	cli := discovery.NewSSDPClient(netMgr, discovery.SSDPOptions{
+		CollectWindow: 50 * time.Millisecond,
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+		HTTPClientFactory: func(netip.Addr) *http.Client {
+			return &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					cloned := req.Clone(req.Context())
+					cloned.URL.Scheme = srvURL.Scheme
+					cloned.URL.Host = srvURL.Host
+					return srv.Client().Transport.RoundTrip(cloned)
+				}),
+			}
+		},
+	})
+
+	obs, _, err := cli.Discover(context.Background(), "", time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(obs) != 1 {
+		t.Fatalf("expected 1 SSDP observation, got %+v", obs)
+	}
+	if obs[0].Hostname != "ZXSLC SR7310" {
+		t.Fatalf("expected generic 'UPNP IGD' replaced with model 'ZXSLC SR7310', got %q", obs[0].Hostname)
+	}
+	if obs[0].Detail["model"] != "ZXSLC SR7310" || obs[0].Detail["manufacturer"] != "Example Router Corp" {
+		t.Fatalf("unexpected SSDP detail: %+v", obs[0].Detail)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

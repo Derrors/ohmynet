@@ -59,6 +59,7 @@ type SSDPDeviceDesc struct {
 	FriendlyName string `json:"friendlyName,omitempty"`
 	Manufacturer string `json:"manufacturer,omitempty"`
 	ModelName    string `json:"modelName,omitempty"`
+	ModelNumber  string `json:"modelNumber,omitempty"`
 	DeviceType   string `json:"deviceType,omitempty"`
 }
 
@@ -328,27 +329,31 @@ func (c *SSDPClient) Discover(ctx context.Context, ifaceName string, now time.Ti
 				if desc != nil {
 					if desc.FriendlyName != "" {
 						detail["friendlyName"] = desc.FriendlyName
-						hostname = desc.FriendlyName
 					}
 					if desc.Manufacturer != "" {
 						detail["manufacturer"] = desc.Manufacturer
 					}
 					if desc.ModelName != "" {
 						detail["modelName"] = desc.ModelName
-						if hostname == "" {
-							hostname = desc.ModelName
-						}
+					}
+					if desc.ModelNumber != "" {
+						detail["modelNumber"] = desc.ModelNumber
 					}
 					if desc.DeviceType != "" {
 						detail["deviceType"] = desc.DeviceType
 					}
+					model := buildSSDPModel(desc.ModelName, desc.ModelNumber)
+					if model != "" {
+						detail["model"] = model
+					}
+					hostname = chooseSSDPHostname(desc, model)
 				}
 			}
 		}
 
 		ipStr := resp.senderIP.String()
 		if existing, ok := byIP[ipStr]; ok {
-			if existing.Hostname == "" && hostname != "" {
+			if hostname != "" && (existing.Hostname == "" || (isGenericSSDPName(existing.Hostname) && !isGenericSSDPName(hostname))) {
 				existing.Hostname = hostname
 			}
 			for dk, dv := range detail {
@@ -504,6 +509,7 @@ func ParseSSDPDeviceXML(data []byte) (*SSDPDeviceDesc, error) {
 			FriendlyName string `xml:"friendlyName"`
 			Manufacturer string `xml:"manufacturer"`
 			ModelName    string `xml:"modelName"`
+			ModelNumber  string `xml:"modelNumber"`
 		} `xml:"device"`
 	}
 	dec := xml.NewDecoder(bytes.NewReader(data))
@@ -515,12 +521,69 @@ func ParseSSDPDeviceXML(data []byte) (*SSDPDeviceDesc, error) {
 		FriendlyName: redact.SanitizeDisplayString(root.Device.FriendlyName, 255),
 		Manufacturer: redact.SanitizeDisplayString(root.Device.Manufacturer, 128),
 		ModelName:    redact.SanitizeDisplayString(root.Device.ModelName, 128),
+		ModelNumber:  redact.SanitizeDisplayString(root.Device.ModelNumber, 128),
 		DeviceType:   redact.SanitizeDisplayString(root.Device.DeviceType, 128),
 	}
-	if desc.FriendlyName == "" && desc.Manufacturer == "" && desc.ModelName == "" && desc.DeviceType == "" {
+	if desc.FriendlyName == "" && desc.Manufacturer == "" && desc.ModelName == "" && desc.ModelNumber == "" && desc.DeviceType == "" {
 		return nil, errors.New("ssdp XML contains no device metadata fields")
 	}
 	return desc, nil
+}
+
+func isGenericSSDPName(raw string) bool {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" {
+		return true
+	}
+	norm = strings.NewReplacer("-", " ", "_", " ").Replace(norm)
+	norm = strings.Join(strings.Fields(norm), " ")
+	switch norm {
+	case "upnp igd", "igd", "internet gateway device", "internetgatewaydevice",
+		"linux igd", "linux upnp igd", "linux internet gateway device",
+		"miniupnpd", "miniupnpd router", "wandevice", "wan device",
+		"wanconnectiondevice", "rootdevice", "root device",
+		"upnp", "upnp device", "router", "gateway", "wireless router",
+		"home gateway", "broadband router", "residential gateway",
+		"generic", "unknown":
+		return true
+	}
+	return false
+}
+
+func buildSSDPModel(modelName, modelNumber string) string {
+	mn := strings.TrimSpace(modelName)
+	num := strings.TrimSpace(modelNumber)
+	if mn == "" {
+		return num
+	}
+	if num == "" {
+		return mn
+	}
+	lowerMN := strings.ToLower(mn)
+	lowerNum := strings.ToLower(num)
+	if strings.Contains(lowerMN, lowerNum) {
+		return mn
+	}
+	if strings.Contains(lowerNum, lowerMN) {
+		return num
+	}
+	return redact.SanitizeDisplayString(mn+" "+num, 128)
+}
+
+func chooseSSDPHostname(desc *SSDPDeviceDesc, model string) string {
+	if desc == nil {
+		return ""
+	}
+	if desc.FriendlyName != "" && !isGenericSSDPName(desc.FriendlyName) {
+		return desc.FriendlyName
+	}
+	if model != "" {
+		if isGenericSSDPName(model) && desc.Manufacturer != "" {
+			return redact.SanitizeDisplayString(desc.Manufacturer+" "+model, 128)
+		}
+		return model
+	}
+	return desc.FriendlyName
 }
 
 func parseSSDPResponseHeaders(raw []byte) (location, server, st string) {

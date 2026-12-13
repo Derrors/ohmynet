@@ -15,7 +15,6 @@ import {
   Network,
   Pencil,
   Plus,
-  Radio,
   Search,
   Smartphone,
   Trash2,
@@ -29,8 +28,13 @@ import { listDeviceLinkedSubscriptions } from "@/lib/proxy-api";
 import { trafficApi } from "@/lib/traffic-api";
 import { MANAGED_DEVICES_QUERY_KEY, useManagedDevices } from "@/lib/use-devices";
 import { isValidIP, normalizeIP } from "@/lib/device-ip";
-import type { DeviceDTO, DeviceKind } from "@/lib/traffic-types";
+import type {
+  DeviceDTO,
+  DeviceKind,
+  DeviceUpdateInput,
+} from "@/lib/traffic-types";
 import { DeviceDetailDialog } from "./device-detail-dialog";
+import { DeviceNameQuickEditCell } from "./device-quick-edit-popover";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -175,6 +179,7 @@ export function DevicesPage() {
   const [kind, setKind] = React.useState<DeviceKind>("client");
   const [mac, setMac] = React.useState("");
   const [vendor, setVendor] = React.useState("");
+  const [model, setModel] = React.useState("");
   const [ips, setIps] = React.useState<string[]>([]);
   const [ipDraft, setIpDraft] = React.useState("");
   const [notes, setNotes] = React.useState("");
@@ -208,6 +213,7 @@ export function DevicesPage() {
       if (dev.name.toLowerCase().includes(lower)) return true;
       if (dev.mac && dev.mac.toLowerCase().includes(lower)) return true;
       if (dev.vendor && dev.vendor.toLowerCase().includes(lower)) return true;
+      if (dev.model && dev.model.toLowerCase().includes(lower)) return true;
       if (dev.hostname && dev.hostname.toLowerCase().includes(lower))
         return true;
       if (dev.notes && dev.notes.toLowerCase().includes(lower)) return true;
@@ -234,6 +240,7 @@ export function DevicesPage() {
     setKind("client");
     setMac("");
     setVendor("");
+    setModel("");
     setIps([]);
     setIpDraft("");
     setNotes("");
@@ -247,6 +254,7 @@ export function DevicesPage() {
     setKind(dev.kind || "client");
     setMac(dev.mac || "");
     setVendor(dev.vendor || "");
+    setModel(dev.model || "");
     setIps(Array.isArray(dev.ips) ? [...dev.ips] : []);
     setIpDraft("");
     setNotes(dev.notes || "");
@@ -411,19 +419,31 @@ export function DevicesPage() {
     }
 
     setFormError("");
-    const payload = {
+    const trimmedVendor = vendor.trim();
+    const trimmedModel = model.trim();
+    const basePayload = {
       name: trimmedName,
       kind,
       mac: mac.trim(),
-      vendor: vendor.trim(),
       ips: finalIps,
       notes: notes.trim(),
     };
 
     if (editing) {
-      updateMutation.mutate({ id: editing.id, body: payload });
+      const updateBody: DeviceUpdateInput = { ...basePayload };
+      if (trimmedVendor !== (editing.vendor || "").trim()) {
+        updateBody.vendor = trimmedVendor;
+      }
+      if (trimmedModel !== (editing.model || "").trim()) {
+        updateBody.model = trimmedModel;
+      }
+      updateMutation.mutate({ id: editing.id, body: updateBody });
     } else {
-      createMutation.mutate(payload);
+      createMutation.mutate({
+        ...basePayload,
+        vendor: trimmedVendor,
+        model: trimmedModel,
+      });
     }
   };
 
@@ -686,37 +706,12 @@ export function DevicesPage() {
                       return (
                         <TableRow key={dev.id}>
                           <TableCell className="font-medium whitespace-nowrap">
-                            <div className="flex flex-col gap-0.5">
-                              <button
-                                type="button"
-                                onClick={() => setDetailId(dev.id)}
-                                className="text-left hover:underline cursor-pointer inline-flex items-center gap-1.5"
-                              >
-                                <span>{dev.name}</span>
-                                {dev.kind === "ont" && dev.adapter_status && (
-                                  <Badge
-                                    variant={
-                                      dev.adapter_status.state === "ok"
-                                        ? "outline"
-                                        : "destructive"
-                                    }
-                                    className="text-[10px] gap-0.5 font-normal"
-                                  >
-                                    <Radio className="w-2.5 h-2.5" />
-                                    {dev.adapter_status.rx_power_dbm != null
-                                      ? `${dev.adapter_status.rx_power_dbm} dBm`
-                                      : dev.adapter_status.state}
-                                  </Badge>
-                                )}
-                              </button>
-                              {(dev.vendor || dev.hostname) && (
-                                <span className="text-[11px] font-normal text-muted-foreground">
-                                  {[dev.vendor, dev.hostname]
-                                    .filter(Boolean)
-                                    .join(" · ")}
-                                </span>
-                              )}
-                            </div>
+                            <DeviceNameQuickEditCell
+                              device={dev}
+                              isAdmin={isAdmin}
+                              onOpenDetail={(id) => setDetailId(id)}
+                              onOpenFullEdit={openEdit}
+                            />
                           </TableCell>
                           <TableCell>
                             <Badge variant="secondary" className="text-xs">
@@ -794,6 +789,15 @@ export function DevicesPage() {
 
                               {activeTab === "pending" && isAdmin ? (
                                 <>
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    className="h-8 w-8"
+                                    onClick={() => openEdit(dev)}
+                                    aria-label={t("devicesPage.edit")}
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </Button>
                                   <Button
                                     variant="outline"
                                     size="sm"
@@ -891,6 +895,7 @@ export function DevicesPage() {
           if (!open) setDetailId(null);
         }}
         isAdmin={isAdmin}
+        onEdit={openEdit}
       />
 
       {/* 新建 / 编辑设备弹窗 */}
@@ -952,14 +957,30 @@ export function DevicesPage() {
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <Label htmlFor="device-vendor">{t("devicesPage.vendor")}</Label>
-                <Input
-                  id="device-vendor"
-                  value={vendor}
-                  onChange={(e) => setVendor(e.target.value)}
-                  placeholder={t("devicesPage.vendorPlaceholder")}
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <Label htmlFor="device-vendor">
+                    {t("devicesPage.vendor")}
+                  </Label>
+                  <Input
+                    id="device-vendor"
+                    value={vendor}
+                    onChange={(e) => setVendor(e.target.value)}
+                    placeholder={t("devicesPage.vendorPlaceholder")}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="device-model">
+                    {t("devicesPage.model")}
+                  </Label>
+                  <Input
+                    id="device-model"
+                    value={model}
+                    onChange={(e) => setModel(e.target.value)}
+                    placeholder={t("devicesPage.modelPlaceholder")}
+                  />
+                </div>
               </div>
 
               <div className="space-y-1.5">

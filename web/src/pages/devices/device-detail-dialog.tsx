@@ -8,6 +8,7 @@ import {
   Info,
   Link2,
   Loader2,
+  Pencil,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -54,11 +55,13 @@ export function DeviceDetailDialog({
   open,
   onOpenChange,
   isAdmin,
+  onEdit,
 }: {
   device: DeviceDTO | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   isAdmin: boolean;
+  onEdit?: (device: DeviceDTO) => void;
 }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -130,6 +133,18 @@ export function DeviceDetailDialog({
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: MANAGED_DEVICES_QUERY_KEY });
       toast.success(t("devicesPage.detail.vendorAutoRestoredToast"));
+    },
+    onError: (err) => {
+      toast.error(err instanceof APIError ? err.message : String(err));
+    },
+  });
+
+  const restoreModelAutoMutation = useMutation({
+    mutationFn: (id: string) =>
+      trafficApi.updateManagedDevice(id, { reset_model_auto: true }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: MANAGED_DEVICES_QUERY_KEY });
+      toast.success(t("devicesPage.detail.modelAutoRestoredToast"));
     },
     onError: (err) => {
       toast.error(err instanceof APIError ? err.message : String(err));
@@ -229,7 +244,7 @@ export function DeviceDetailDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle className="flex flex-wrap items-center gap-2">
+          <DialogTitle className="flex flex-wrap items-center gap-2 pr-8">
             <span>{device.name}</span>
             <Badge variant="secondary" className="text-xs">
               {t(`devicesPage.kinds.${device.kind}`, {
@@ -244,10 +259,26 @@ export function DeviceDetailDialog({
                 {t("devicesPage.pendingBadge")}
               </Badge>
             )}
+            {isAdmin && onEdit && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs gap-1 ml-auto"
+                onClick={() => {
+                  onOpenChange(false);
+                  onEdit(device);
+                }}
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                {t("devicesPage.edit")}
+              </Button>
+            )}
           </DialogTitle>
           <DialogDescription>
             {device.mac ? `MAC: ${device.mac}` : t("devicesPage.detail.noMac")}
             {device.vendor ? ` · ${device.vendor}` : ""}
+            {device.model ? ` · ${device.model}` : ""}
           </DialogDescription>
         </DialogHeader>
 
@@ -325,6 +356,31 @@ export function DeviceDetailDialog({
                 </Button>
               </div>
             )}
+
+          {/* 手动维护设备型号（含手动清空）时提供「恢复自动识别型号」操作 */}
+          {isAdmin && device.model_source === "manual" && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2">
+              <div className="flex items-center gap-2 text-xs">
+                <Badge variant="outline" className="text-[10px]">
+                  {t("devicesPage.detail.modelManualBadge")}
+                </Badge>
+                <span className="text-muted-foreground">
+                  {device.model || "—"}
+                </span>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs gap-1"
+                disabled={restoreModelAutoMutation.isPending}
+                onClick={() => restoreModelAutoMutation.mutate(device.id)}
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                {t("devicesPage.detail.restoreModelAuto")}
+              </Button>
+            </div>
+          )}
 
           {/* 主机名建议与一键采用（M5 §6） */}
           {device.hostname && (

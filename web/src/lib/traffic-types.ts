@@ -514,6 +514,8 @@ export interface DeviceDTO {
   mac_randomized?: boolean;
   vendor?: string;
   vendor_source?: string;
+  model?: string;
+  model_source?: string;
   adapter?: string;
   adapter_config?: DeviceAdapterConfigView;
   adapter_status?: DeviceAdapterStatusDTO;
@@ -533,6 +535,7 @@ export interface DeviceCreateInput {
   mac?: string;
   ips?: string[];
   vendor?: string;
+  model?: string;
   notes?: string;
   site?: string;
 }
@@ -545,6 +548,8 @@ export interface DeviceUpdateInput {
   ips?: string[];
   vendor?: string;
   reset_vendor_auto?: boolean;
+  model?: string;
+  reset_model_auto?: boolean;
   notes?: string;
   site?: string;
 }

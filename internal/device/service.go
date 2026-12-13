@@ -236,6 +236,10 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	if utf8.RuneCountInString(vendor) > maxVendorLength {
 		return nil, fmt.Errorf("%w: vendor exceeds %d characters", ErrInvalidInput, maxVendorLength)
 	}
+	model := strings.TrimSpace(in.Model)
+	if utf8.RuneCountInString(model) > maxModelLength {
+		return nil, fmt.Errorf("%w: model exceeds %d characters", ErrInvalidInput, maxModelLength)
+	}
 	notes := strings.TrimSpace(in.Notes)
 	if utf8.RuneCountInString(notes) > maxNotesLength {
 		return nil, fmt.Errorf("%w: notes exceeds %d characters", ErrInvalidInput, maxNotesLength)
@@ -266,6 +270,10 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 			vendorSource = VendorSourceOUI
 		}
 	}
+	modelSource := ""
+	if model != "" {
+		modelSource = ModelSourceManual
+	}
 
 	rec := core.NewRecord(col)
 	rec.Set("name", name)
@@ -279,6 +287,8 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	rec.Set("mac_randomized", randomized)
 	rec.Set("vendor", vendor)
 	rec.Set("vendor_source", vendorSource)
+	rec.Set("model", model)
+	rec.Set("model_source", modelSource)
 	rec.Set("notes", notes)
 	rec.Set("site", site)
 
@@ -337,6 +347,8 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 	ips := cur.IPs
 	vendor := cur.Vendor
 	vendorSource := cur.VendorSource
+	model := cur.Model
+	modelSource := cur.ModelSource
 	notes := cur.Notes
 	site := cur.Site
 
@@ -401,6 +413,16 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		vendor = v
 		vendorSource = VendorSourceManual
 	}
+	if in.ResetModelAuto != nil && *in.ResetModelAuto {
+		model, modelSource = s.lookupObservedModelLocked(rec, mac, aliasMACs, ips)
+	} else if in.Model != nil {
+		m := strings.TrimSpace(*in.Model)
+		if utf8.RuneCountInString(m) > maxModelLength {
+			return nil, fmt.Errorf("%w: model exceeds %d characters", ErrInvalidInput, maxModelLength)
+		}
+		model = m
+		modelSource = ModelSourceManual
+	}
 	if in.Notes != nil {
 		notes = strings.TrimSpace(*in.Notes)
 		if utf8.RuneCountInString(notes) > maxNotesLength {
@@ -426,6 +448,8 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 	rec.Set("ips", ips)
 	rec.Set("vendor", vendor)
 	rec.Set("vendor_source", vendorSource)
+	rec.Set("model", model)
+	rec.Set("model_source", modelSource)
 	rec.Set("notes", notes)
 	rec.Set("site", site)
 
@@ -685,6 +709,8 @@ func recordToDTO(r *core.Record) DeviceDTO {
 		MACRandomized: r.GetBool("mac_randomized"),
 		Vendor:        r.GetString("vendor"),
 		VendorSource:  r.GetString("vendor_source"),
+		Model:         r.GetString("model"),
+		ModelSource:   r.GetString("model_source"),
 		Adapter:       r.GetString("adapter"),
 		AdapterConfig: adapterCfgView,
 		AdapterStatus: decodeAdapterStatus(r),

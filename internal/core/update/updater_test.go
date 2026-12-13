@@ -416,7 +416,7 @@ func TestUpdaterApplySuccessAndHealthFailureFullByteForByteRollback(t *testing.T
 
 	// Build v0.2.0 (good) and v0.3.0-bad (will fail health check)
 	v2Bin := []byte("ohmynet-binary-v0.2.0-payload")
-	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", 2, "1700000016", "", v2Bin)
+	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", 2, CurrentPBMigration, "", v2Bin)
 
 	mgr := &fakeServiceManager{}
 	u := newTestUpdater(t, pub, dataDir, binPath, mgr)
@@ -454,7 +454,7 @@ func TestUpdaterApplySuccessAndHealthFailureFullByteForByteRollback(t *testing.T
 
 	// Step B: Attempt v0.3.0-bad which mutates DB on start and fails health check -> MUST roll back byte-for-byte!
 	v3BadBin := []byte("ohmynet-binary-v0.3.0-bad")
-	v3BadDir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.3.0-bad", "linux_amd64", 2, "1700000016", "", v3BadBin)
+	v3BadDir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.3.0-bad", "linux_amd64", 2, CurrentPBMigration, "", v3BadBin)
 
 	firstStart := true
 	badMgr := &fakeServiceManager{
@@ -534,7 +534,7 @@ func TestUpdaterInsufficientDiskSpaceAbortsAndRestartsService(t *testing.T) {
 	origBin := []byte("ohmynet-v0.1.0")
 	_ = os.WriteFile(binPath, origBin, 0o755)
 
-	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", 2, "1700000016", "", []byte("ohmynet-v0.2.0"))
+	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", 2, CurrentPBMigration, "", []byte("ohmynet-v0.2.0"))
 	mgr := &fakeServiceManager{}
 	u := newTestUpdater(t, pub, dataDir, binPath, mgr)
 	u.FreeSpaceFn = func(string) (uint64, error) { return 1024, nil }
@@ -728,7 +728,7 @@ func TestUpdaterFailurePreservesStoppedServiceState(t *testing.T) {
 	seedTestDataDir(t, dataDir, 2, "1700000016_m7_mihomo_sample_interval.go")
 	binPath := filepath.Join(t.TempDir(), "ohmynet")
 	_ = os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755)
-	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", 2, "1700000016", "", []byte("ohmynet-v0.2.0"))
+	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", 2, CurrentPBMigration, "", []byte("ohmynet-v0.2.0"))
 
 	// Case A: Service initially stopped -> snapshot space failure must NOT start service (R1 S4)
 	mgr1 := &fakeServiceManager{inactive: true}
