@@ -122,10 +122,10 @@ ohmynet/
 ### 首次初始化令牌（防抢先初始化）
 
 首次以空数据库启动 `ohmynet serve` 时，服务端会生成一次性随机 `setup token`：
-- 打印在启动日志中（附带 `/setup?token=...` 链接）；
-- 同时写入 `<dir>/setup.token`（权限 `0600`），容器部署时可通过 `docker exec <container> cat /app/data/setup.token` 读取。
+- 写入 `<dir>/setup.token`（权限 `0600`），**启动日志仅输出令牌文件路径与读取提示，绝不输出令牌明文或带令牌 URL**；
+- systemd 部署可通过 `sudo cat /var/lib/ohmynet/setup.token` 读取，容器部署可通过挂载的 data 目录或 `docker exec <container> cat /app/data/setup.token` 读取。
 
-调用 `POST /api/auth/setup`（或前端 `/setup` 页面）必须提交该令牌；创建首个管理员成功后，内存令牌与磁盘文件都会立即删除，后续任何初始化调用均被永久拒绝。
+无论来源是否为回环地址，调用 `POST /api/auth/setup`（或前端 `/setup` 页面）都必须提交该令牌（使用常量时间比较并受按 IP 限流保护）；创建首个管理员成功后，内存令牌与磁盘文件都会立即删除，后续任何初始化调用均被永久拒绝。
 
 ### 两套身份与角色控制
 
