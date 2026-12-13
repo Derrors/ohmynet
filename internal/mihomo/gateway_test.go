@@ -84,7 +84,7 @@ func TestGatewayReadOnlyEndpointsCacheSanitizationAndRBAC(t *testing.T) {
 						"name": "sub1",
 						"type": "Proxy",
 						"vehicleType": "HTTP",
-						"path": "/vol1/1000/secret-provider-path.yaml",
+						"path": "/etc/mihomo/secret-provider-path.yaml",
 						"url": "https://sub.example.com/download?token=LEAKED_SUB_TOKEN",
 						"subscriptionInfo": {"Upload": 1, "Download": 2},
 						"proxies": [

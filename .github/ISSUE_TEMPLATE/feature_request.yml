@@ -1,0 +1,31 @@
+name: Feature request / 功能建议
+description: Propose a new capability or enhancement (提出新功能或改进建议)
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        English or Chinese proposals are both welcome (中英文均可).
+        See [docs/design.md](https://github.com/Derrors/ohmynet/blob/main/docs/design.md) for current scope and architectural boundaries.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case / 场景与痛点
+      description: Describe the home-network workflow or pain point this solves.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution / 期望方案
+      description: Share your suggested behavior, API, or UI flow.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered / 备选方案或补充说明
+      description: Any trade-offs, security considerations, or workarounds.
