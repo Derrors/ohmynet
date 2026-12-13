@@ -19,6 +19,7 @@ ARG TARGETARCH=amd64
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG BUILD_TIME=unknown
+ARG UPDATE_PUBLISHER=Derrors/ohmynet
 
 COPY go.mod go.sum ./
 RUN go mod download
@@ -30,25 +31,46 @@ COPY --from=web-builder /src/web/dist/ ./internal/webui/dist/
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -trimpath \
+    -buildvcs=false \
     -ldflags "-s -w \
       -X github.com/Derrors/ohmynet/internal/core/version.Version=${VERSION} \
       -X github.com/Derrors/ohmynet/internal/core/version.Commit=${COMMIT} \
-      -X github.com/Derrors/ohmynet/internal/core/version.BuildTime=${BUILD_TIME}" \
+      -X github.com/Derrors/ohmynet/internal/core/version.BuildTime=${BUILD_TIME} \
+      -X github.com/Derrors/ohmynet/internal/core/version.UpdatePublisher=${UPDATE_PUBLISHER}" \
     -o /out/ohmynet ./cmd/ohmynet
 
-FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata \
+FROM alpine:3.24
+
+ARG VERSION=dev
+ARG COMMIT=unknown
+ARG BUILD_TIME=unknown
+
+LABEL org.opencontainers.image.title="ohmynet" \
+      org.opencontainers.image.description="Home network unified control plane for NAS / Linux" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${COMMIT}" \
+      org.opencontainers.image.created="${BUILD_TIME}" \
+      org.opencontainers.image.source="https://github.com/Derrors/ohmynet" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+COPY --from=go-builder /out/ohmynet /usr/local/bin/ohmynet
+COPY LICENSE NOTICE /usr/local/share/ohmynet/
+
+RUN apk add --no-cache ca-certificates tzdata libcap-setcap \
     && addgroup -g 1000 -S ohmynet \
     && adduser -u 1000 -S -G ohmynet ohmynet \
     && mkdir -p /app/data \
-    && chown -R 1000:1000 /app
+    && chown -R 1000:1000 /app \
+    && chmod 0755 /usr/local/bin/ohmynet \
+    && setcap cap_net_bind_service=+ep /usr/local/bin/ohmynet \
+    && apk del --no-network libcap-setcap
+
+ENV OHMYNET_IN_CONTAINER=1
 
 WORKDIR /app
-COPY --from=go-builder /out/ohmynet /usr/local/bin/ohmynet
-
 USER 1000:1000
 EXPOSE 8787
 VOLUME ["/app/data"]
 
 ENTRYPOINT ["/usr/local/bin/ohmynet"]
-CMD ["serve", "--dir", "/app/data"]
+CMD ["serve", "--http", "127.0.0.1:8787", "--dir", "/app/data"]
