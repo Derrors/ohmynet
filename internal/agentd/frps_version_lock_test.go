@@ -12,7 +12,7 @@ import (
 )
 
 // TestFRPVersionAndInternalHookContractLock 为 Q2 #5 版本锁定测试：
-// agentd 依赖 frp v0.71.1 的两个内部行为：
+// agentd 依赖 frp v0.72.0 的两个内部行为：
 //  1. github.com/fatedier/frp/pkg/metrics/aggregate/server.go:25 中 EnableMem() 无去重，
 //     因此不能打开 WebServer，而是由 agentd 以 sync.Once 仅调用一次 modelmetrics.EnableMem()；
 //  2. github.com/fatedier/frp/server/proxy/proxy.go:45 的 RegisterProxyFactory 签名与
@@ -20,7 +20,7 @@ import (
 //
 // 当升级 frp 依赖版本时，本测试会主动失败以提醒人工重新核对上述假设。
 func TestFRPVersionAndInternalHookContractLock(t *testing.T) {
-	const lockedFRPVersion = "0.71.1"
+	const lockedFRPVersion = "0.72.0"
 	if got := frpversion.Full(); got != lockedFRPVersion {
 		t.Fatalf("frp version changed from %s to %s: re-audit aggregate.EnableMem deduplication and proxy.RegisterProxyFactory contract in internal/agentd/frps.go", lockedFRPVersion, got)
 	}
