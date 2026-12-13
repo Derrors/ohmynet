@@ -74,8 +74,8 @@ func TestInboundTrafficAPIAuthValidationAndLabels(t *testing.T) {
 				"srv-1": "VPS-Main",
 			},
 			Proxies: map[string]traffic.InboundTunnelLabel{
-				"srv-1\x00web":      {ServerID: "srv-1", ServerName: "VPS-Main", ProxyID: "p-1", ProxyName: "web", ProxyType: "https", Encrypted: true},
-				"srv-1\x00p2p-nas":  {ServerID: "srv-1", ServerName: "VPS-Main", ProxyID: "p-2", ProxyName: "p2p-nas", ProxyType: "xtcp"},
+				"srv-1\x00web":     {ServerID: "srv-1", ServerName: "VPS-Main", ProxyID: "p-1", ProxyName: "web", ProxyType: "https", Encrypted: true},
+				"srv-1\x00p2p-nas": {ServerID: "srv-1", ServerName: "VPS-Main", ProxyID: "p-2", ProxyName: "p2p-nas", ProxyType: "xtcp"},
 			},
 			AllProxies: []traffic.InboundTunnelLabel{
 				{ServerID: "srv-1", ServerName: "VPS-Main", ProxyID: "p-1", ProxyName: "web", ProxyType: "https", Encrypted: true},

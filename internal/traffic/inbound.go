@@ -222,15 +222,15 @@ type InboundExposuresResponse struct {
 
 // InboundTunnelItem 为 GET /api/traffic/inbound/tunnels 的单条隧道代理统计视图（含 XTCP p2p_not_counted 标记）。
 type InboundTunnelItem struct {
-	ServerID       string `json:"server_id"`
-	ServerName     string `json:"server_name,omitempty"`
-	ServerDeleted  bool   `json:"server_deleted,omitempty"`
-	ProxyID        string `json:"proxy_id,omitempty"`
-	ProxyName      string `json:"proxy_name"`
-	ProxyType      string `json:"proxy_type"`
-	Deleted        bool   `json:"deleted,omitempty"`
-	P2PNotCounted  bool   `json:"p2p_not_counted,omitempty"`
-	WireBytesNote  bool   `json:"wire_bytes_note,omitempty"`
+	ServerID      string `json:"server_id"`
+	ServerName    string `json:"server_name,omitempty"`
+	ServerDeleted bool   `json:"server_deleted,omitempty"`
+	ProxyID       string `json:"proxy_id,omitempty"`
+	ProxyName     string `json:"proxy_name"`
+	ProxyType     string `json:"proxy_type"`
+	Deleted       bool   `json:"deleted,omitempty"`
+	P2PNotCounted bool   `json:"p2p_not_counted,omitempty"`
+	WireBytesNote bool   `json:"wire_bytes_note,omitempty"`
 	query.InboundTunnelMetrics
 }
 
