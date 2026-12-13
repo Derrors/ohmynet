@@ -1,4 +1,4 @@
-import { APIError, getStoredToken } from "./api";
+import { request as mcpRequest } from "./http-client";
 
 export type MCPCategory =
   | "diagnostics"
@@ -48,39 +48,6 @@ export interface UpdateMCPTokenInput {
   enabled?: boolean;
   expires_at?: string;
   clear_expires_at?: boolean;
-}
-
-async function mcpRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers);
-  if (
-    init.body !== undefined &&
-    !(init.body instanceof FormData) &&
-    !headers.has("Content-Type")
-  ) {
-    headers.set("Content-Type", "application/json");
-  }
-  const token = getStoredToken();
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-  const res = await fetch(path, { ...init, headers });
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  let payload: Record<string, unknown> | undefined;
-  try {
-    payload = (await res.json()) as Record<string, unknown>;
-  } catch {
-    payload = undefined;
-  }
-  if (!res.ok) {
-    const message =
-      (typeof payload?.message === "string" && payload.message) ||
-      res.statusText ||
-      `HTTP ${res.status}`;
-    throw new APIError(message, res.status, undefined, payload);
-  }
-  return payload as T;
 }
 
 export const mcpApi = {

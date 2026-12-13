@@ -5,7 +5,7 @@
  * /api/mihomo/*, and /api/devices endpoints with Bearer JWT auth.
  */
 
-import { APIError, getStoredToken } from "./api";
+import { buildUrl, request as httpRequest } from "./http-client";
 import { parseApiTimestamp } from "./utils";
 import type {
   CountryStats,
@@ -63,36 +63,6 @@ export type {
 const DETAIL_FETCH_LIMIT = 5000;
 const inflightGetRequests = new Map<string, Promise<unknown>>();
 
-function buildUrl(
-  base: string,
-  params: Record<string, string | number | boolean | undefined>,
-): string {
-  const searchParams = new URLSearchParams();
-  Object.entries(params).forEach(([key, value]) => {
-    if (value !== undefined && value !== "") {
-      searchParams.set(key, String(value));
-    }
-  });
-  const query = searchParams.toString();
-  return query ? `${base}?${query}` : base;
-}
-
-function parseRetryAfterHeader(res: Response): number | undefined {
-  const raw = res.headers.get("Retry-After");
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (/^\d+$/.test(trimmed)) {
-    const sec = Number.parseInt(trimmed, 10);
-    return Number.isFinite(sec) && sec > 0 ? sec : undefined;
-  }
-  const parsedDate = Date.parse(trimmed);
-  if (!Number.isNaN(parsedDate)) {
-    const delta = Math.ceil((parsedDate - Date.now()) / 1000);
-    return delta > 0 ? delta : undefined;
-  }
-  return undefined;
-}
-
 async function fetchJson<T>(
   url: string,
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" = "GET",
@@ -105,49 +75,10 @@ async function fetchJson<T>(
     }
   }
 
-  const headers = new Headers();
-  const token = getStoredToken();
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-
-  const init: RequestInit = { method, headers };
-  if (body !== undefined && method !== "GET") {
-    headers.set("Content-Type", "application/json");
-    init.body = JSON.stringify(body);
-  }
-
-  const requestPromise = (async () => {
-    const res = await fetch(url, init);
-    if (res.status === 204) {
-      return undefined as T;
-    }
-
-    const text = await res.text();
-    let parsed: Record<string, unknown> | null = null;
-    if (text) {
-      try {
-        parsed = JSON.parse(text) as Record<string, unknown>;
-      } catch {
-        parsed = null;
-      }
-    }
-
-    if (!res.ok) {
-      if (res.status === 401 && typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("ohmynet:unauthorized"));
-      }
-      const msg =
-        (parsed && typeof parsed.message === "string" && parsed.message) ||
-        (parsed && typeof parsed.error === "string" && parsed.error) ||
-        res.statusText ||
-        `HTTP ${res.status}`;
-      const retryAfter = parseRetryAfterHeader(res);
-      throw new APIError(msg, res.status, retryAfter, parsed ?? undefined);
-    }
-
-    return (parsed ?? {}) as T;
-  })();
+  const requestPromise = httpRequest<T>(url, {
+    method,
+    ...(body !== undefined && method !== "GET" ? { json: body } : {}),
+  });
 
   if (method === "GET") {
     inflightGetRequests.set(url, requestPromise as Promise<unknown>);

@@ -1,52 +1,6 @@
-import { APIError, getStoredToken, type ReconcileChange, type ReconcilePlan } from "./api";
+import type { ReconcileChange, ReconcilePlan } from "./api";
+import { request as exposureRequest } from "./http-client";
 import type { ReconcileExecutionResult } from "./m3a-api";
-
-async function exposureRequest<T>(
-  path: string,
-  options: RequestInit = {},
-): Promise<T> {
-  const headers = new Headers(options.headers);
-  if (
-    options.body !== undefined &&
-    !(options.body instanceof FormData) &&
-    !headers.has("Content-Type")
-  ) {
-    headers.set("Content-Type", "application/json");
-  }
-  const token = getStoredToken();
-  if (token && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-
-  const res = await fetch(path, { ...options, headers });
-  if (res.status === 204) {
-    return undefined as T;
-  }
-
-  const text = await res.text();
-  let parsed: unknown = null;
-  if (text) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = { message: text };
-    }
-  }
-
-  if (!res.ok) {
-    if (res.status === 401 && typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("ohmynet:unauthorized"));
-    }
-    const obj = (parsed ?? {}) as Record<string, unknown>;
-    const msg =
-      (typeof obj.message === "string" && obj.message) ||
-      (typeof obj.error === "string" && obj.error) ||
-      `HTTP ${res.status}`;
-    throw new APIError(msg, res.status, undefined, obj);
-  }
-
-  return parsed as T;
-}
 
 export type ExposureStrategy =
   | "auto"
