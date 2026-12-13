@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 610" width="1200" height="610" role="img" aria-label="ohmynet capabilities: Core three pillars (Reachability orchestration, Proxy &amp; mihomo takeover, Network &amp; traffic observability), Architecture (Physical egress isolation, Preview/Apply/Rollback, VPS companion agent), Access &amp; security (15 read-only MCP tools, Ed25519 signed updates, Hardened single binary)">
+  <title>ohmynet Highlights</title>
+  <defs>
+    <linearGradient id="cd-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#111c33"/>
+      <stop offset="100%" stop-color="#091021"/>
+    </linearGradient>
+    <linearGradient id="cd-brand" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0063ff"/>
+      <stop offset="55%" stop-color="#7b61ff"/>
+      <stop offset="100%" stop-color="#00c7ff"/>
+    </linearGradient>
+    <linearGradient id="cd-cyan" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="cd-violet" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7b61ff"/>
+      <stop offset="100%" stop-color="#4f46e5"/>
+    </linearGradient>
+  </defs>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+    <!-- Section 1 pill -->
+    <rect x="0" y="0" width="212" height="30" rx="15" fill="url(#cd-brand)"/>
+    <text x="16" y="20" font-size="14.5" font-weight="700" fill="#ffffff">Core · Three pillars</text>
+
+    <!-- Row 1, Card 1: Reachability -->
+    <g transform="translate(0 44)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#38bdf8" stroke-opacity="0.85"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="url(#cd-brand)"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round">
+        <circle cx="24" cy="24" r="12"/>
+        <ellipse cx="24" cy="24" rx="5.5" ry="12"/>
+        <line x1="12" y1="24" x2="36" y2="24"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">Reachability</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">DDNS, ACME TLS, embedded frpc, IPv6,</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">UPnP &amp; ingress orchestrated together.</text>
+    </g>
+
+    <!-- Row 1, Card 2: Proxy & mihomo -->
+    <g transform="translate(412 44)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#7b61ff" stroke-opacity="0.65"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="url(#cd-brand)"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M13 17 H33"/>
+        <polyline points="28,12 34,17 28,22"/>
+        <path d="M35 31 H15"/>
+        <polyline points="20,26 14,31 20,36"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">Proxy &amp; mihomo</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">Subscriptions, rules, atomic config apply,</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">live console &amp; per-device /sub links.</text>
+    </g>
+
+    <!-- Row 1, Card 3: Traffic & Observe -->
+    <g transform="translate(824 44)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#0ea5e9" stroke-opacity="0.65"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="url(#cd-brand)"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="11,28 17,28 21,16 26,32 30,22 37,22"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">Traffic &amp; diagnostics</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">Outbound + inbound traffic analytics,</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">link fault isolation, devices &amp; topology.</text>
+    </g>
+
+    <!-- Row 2, Card 4: Physical egress -->
+    <g transform="translate(0 214)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#1e3a5f"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="url(#cd-cyan)"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="24" cy="24" r="11" stroke-opacity="0.55"/>
+        <circle cx="24" cy="24" r="5"/>
+        <line x1="24" y1="9" x2="24" y2="14"/>
+        <line x1="24" y1="34" x2="24" y2="39"/>
+        <line x1="9" y1="24" x2="14" y2="24"/>
+        <line x1="34" y1="24" x2="39" y2="24"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">Physical egress (netx)</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">Binds direct probes &amp; DDNS to the NIC;</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">immune to proxy TUN and fake-ip loops.</text>
+    </g>
+
+    <!-- Row 2, Card 5: Reconciler -->
+    <g transform="translate(412 214)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#1e3a5f"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="url(#cd-cyan)"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M24 11 L35 15.5 V23.5 C35 30.5 30.5 35 24 37.5 C17.5 35 13 30.5 13 23.5 V15.5 Z"/>
+        <polyline points="18.5,24 22.5,28 30,20"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">Preview &amp; rollback</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">Declarative Reconciler previews diffs,</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">reverts failures &amp; logs every change.</text>
+    </g>
+
+    <!-- Row 2, Card 6: VPS Agent -->
+    <g transform="translate(824 214)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#1e3a5f"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="url(#cd-cyan)"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="12" y="12" width="24" height="9" rx="2.5"/>
+        <rect x="12" y="27" width="24" height="9" rx="2.5"/>
+        <circle cx="17" cy="16.5" r="1.2" fill="#ffffff" stroke="none"/>
+        <circle cx="17" cy="31.5" r="1.2" fill="#ffffff" stroke="none"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">VPS agent (optional)</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">Embedded frps with SPKI-pinned TLS,</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">one-time pairing &amp; inbound probes.</text>
+    </g>
+
+    <!-- Section 2 pills -->
+    <rect x="0" y="400" width="166" height="30" rx="15" fill="url(#cd-violet)"/>
+    <text x="16" y="420" font-size="14.5" font-weight="700" fill="#ffffff">AI · Read-only</text>
+
+    <rect x="412" y="400" width="214" height="30" rx="15" fill="#334155"/>
+    <text x="428" y="420" font-size="14.5" font-weight="700" fill="#ffffff">Delivery &amp; hardening</text>
+
+    <!-- Row 3, Card 7: MCP -->
+    <g transform="translate(0 444)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#7b61ff" stroke-opacity="0.7"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="url(#cd-violet)"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="14,17 22,24 14,31"/>
+        <line x1="25" y1="31" x2="35" y2="31"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">15 read-only MCP tools</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">Stdio bridge for Claude &amp; MCP clients;</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">scoped tokens, zero write tools.</text>
+    </g>
+
+    <!-- Row 3, Card 8: Signed updates -->
+    <g transform="translate(412 444)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#1e3a5f"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="#334155"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M35 24 A11 11 0 1 1 31.8 16.2"/>
+        <polyline points="33,10 33,17.5 25.5,17.5"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">Signed self-updates</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">Ed25519 manifests, WAL snapshots &amp;</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">auto binary + data rollback on failure.</text>
+    </g>
+
+    <!-- Row 3, Card 9: Single binary -->
+    <g transform="translate(824 444)">
+      <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#1e3a5f"/>
+      <rect x="22" y="22" width="46" height="46" rx="12" fill="#334155"/>
+      <g transform="translate(21 21)" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="13" y="21" width="22" height="15" rx="3"/>
+        <path d="M18 21 V17 A6 6 0 0 1 30 17 V21"/>
+        <circle cx="24" cy="28.5" r="1.8" fill="#ffffff" stroke="none"/>
+      </g>
+      <text x="82" y="52" font-size="20" font-weight="700" fill="#f0f9ff">Hardened single binary</text>
+      <text x="22" y="102" font-size="14.5" fill="#94a3b8">Embedded Web UI + SQLite; non-root</text>
+      <text x="22" y="126" font-size="14.5" fill="#94a3b8">CAP_NET_BIND_SERVICE &amp; encrypted vault.</text>
+    </g>
+  </g>
+</svg>
