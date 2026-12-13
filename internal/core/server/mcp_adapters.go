@@ -15,6 +15,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/mcp"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/traffic"
+	"github.com/Derrors/ohmynet/internal/traffic/query"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 )
 
@@ -228,6 +229,55 @@ func (a *mcpTrafficAdapter) GetTrafficTrend(ctx context.Context, instance string
 		return nil, err
 	}
 	return structToMap(res)
+}
+
+func (a *mcpTrafficAdapter) GetInboundTraffic(ctx context.Context, scope, id string, from, to *time.Time, limit int) (map[string]any, error) {
+	if a == nil || a.trafficSvc == nil {
+		return nil, mcp.ErrReaderUnavailable
+	}
+	var startStr, endStr, win string
+	if from == nil && to == nil {
+		win = "24h"
+	} else {
+		now := time.Now().UTC()
+		endT := now
+		if to != nil {
+			endT = to.UTC()
+		}
+		startT := endT.Add(-24 * time.Hour)
+		if from != nil {
+			startT = from.UTC()
+		}
+		startStr = startT.Format(time.RFC3339)
+		endStr = endT.Format(time.RFC3339)
+	}
+
+	var (
+		out any
+		err error
+	)
+	switch scope {
+	case "route":
+		out, err = a.trafficSvc.GetInboundRoutes(ctx, id, "", "", startStr, endStr, win, "", true, limit)
+	case "exposure":
+		out, err = a.trafficSvc.GetInboundExposures(ctx, id, startStr, endStr, win, "", limit)
+	case "tunnel":
+		out, err = a.trafficSvc.GetInboundTunnels(ctx, id, "", startStr, endStr, win, "", limit)
+	default:
+		return nil, fmt.Errorf("%w: unsupported inbound scope %q", mcp.ErrInvalidInput, scope)
+	}
+	if err != nil {
+		if errors.Is(err, query.ErrInboundInvalidQuery) || errors.Is(err, query.ErrInvalidTimeRange) {
+			return nil, fmt.Errorf("%w: %v", mcp.ErrInvalidInput, err)
+		}
+		return nil, err
+	}
+	m, err := structToMap(out)
+	if err != nil {
+		return nil, err
+	}
+	m["scope"] = scope
+	return m, nil
 }
 
 func buildDeviceLookupByIP(devs []device.DeviceDTO) map[string]device.DeviceDTO {

@@ -282,7 +282,7 @@ mihomo /connections (WS) ──► collector ──► delta/baseline ──► 
         （每个 MihomoInstance 一条订阅，与代理控制台共用）          │
                                                                   └──► realtime hub ──► 浏览器 WS
 浏览器 ──► /api/traffic/*（查询，接口形状兼容 neko-master /api/stats/*）
-ingress / frpc（进程内）──► 入站流量计数 ──► aggregator（ohmynet 独有维度，推迟到 M6 与自研采集一并评估）
+ingress / frpc（进程内）──► 入站流量原子计数 ──► 每 30 秒刷盘 ──► traffic.db 入站表（ohmynet 独有维度，M7，见下文「入站流量」）
 ```
 
 > M3d 只做「自有服务」域名标注。
@@ -291,7 +291,7 @@ ingress / frpc（进程内）──► 入站流量计数 ──► aggregator�
 
 | 子模块 | 内容 |
 |---|---|
-| collector | 订阅 mihomo `/connections`；心跳看门狗；断线重连；WS 不可用时回退 HTTP 轮询 |
+| collector | 订阅 mihomo `/connections`；心跳看门狗；断线重连；WS 不可用时回退 HTTP 轮询。采样间隔按 `MihomoInstance` 配置，只允许 `1000`（默认，与 neko-master 一致）和 `500` 毫秒两档（M7；依据见 [M6d 评估](evaluations/m6d-traffic-collection.md) §1） |
 | delta / baseline | 累计计数转增量；采集器启动前已存在的连接只建立基线（避免重启尖峰）；计数器回退处理；连接关闭前最后一次采样之后的增量无法获得（`/connections` 不提供已关闭连接的最终计数），与 neko-master 相同；实测两边约捕获 mihomo 下载总量的 93–95%、上传总量的 99.5% 以上，差额主要来自两次采样之间就已开始并结束的短连接；网关掉线时驱逐过期连接 |
 | normalize | 规则名清洗、代理链、域名（host / sniffHost）与目标 IP、来源 IP |
 | aggregator | 维度：域名、IP、代理、规则、设备（来源 IP）、国家、ASN；交叉维度：设备×域名、设备×IP、域名×代理、IP×代理、规则→代理映射、规则链流向；时间粒度：分钟、小时 |
@@ -309,7 +309,20 @@ ingress / frpc（进程内）──► 入站流量计数 ──► aggregator�
 
 - 来源 IP 通过 `Device` 清单显示为设备名；
 - `Exposure` 的域名标注为「自有服务」；
-- M3 起，ingress 和内嵌 frpc 在进程内统计**入站流量**，按 Exposure / frp 隧道新增维度（neko-master 只能看到经过 mihomo 的出站流量）。
+- **入站流量**（M7）：ingress 和内嵌 frpc 在进程内统计入站流量，按 Exposure / frp 隧道新增维度（neko-master 只能看到经过 mihomo 的出站流量）。见下文。
+
+**入站流量（M7）**
+
+依据见 [M6d 评估](evaluations/m6d-traffic-collection.md) §4。
+
+- **采集点**：
+  - ingress 按路由统计（路由属于某个 Exposure 时记 `exposure_id`），并按监听类型（`direct` / `frp`）拆分；统计请求数、请求与响应字节、状态码分类；WebSocket 升级后的双向字节也要计入。
+  - 内嵌 frpc 通过 `client/proxy.RegisterProxyFactory` 包装 `workConn`，按 `frp_server` × 代理名统计连接数和线缆字节。`XTCP` 的 P2P 数据面不经过 `workConn`，统计不到，UI 必须标注。
+  - 热路径只做原子计数，不加锁、不做 I/O。
+- **存储**：`traffic.db` 新增独立的入站表（分钟级和小时级，exposure 与 tunnel 各一组），**不混入**出站的 `minute_stats` / `hourly_stats`。`strategy=frp` 的 Exposure 会同时经过 frpc 和 ingress（`listener=frp`）：两组表分开展示，不相加。保留期沿用流量设置里的分钟级 / 小时级保留天数。
+- **隐私**：只存聚合量，**不持久化访客 IP**。访客来源地区统计不在 M7 范围内。
+- **展示**：服务暴露页、frp 隧道页各自显示近期入站量；流量分析页新增独立的「入站」视图，不与出站字节相加。MCP 新增只读工具 `get_inbound_traffic`。
+- **不采用的采集方式**（M6d 已评估）：conntrack、eBPF、pcap / TUN 镜像都需要高权限或 host 网络，不采用。不 fork mihomo；短连接漏计等待上游 PR #3127，未归属差额是否单列（M6d E2）推迟决定。
 
 **迁移与验证**
 
@@ -442,7 +455,8 @@ ohmynet/
 | **M6a 链路诊断** | 周期探测、直连与经代理对比、故障定位、frp 关联、通知 | 本机实测至少 1 小时，各目标指标可见，定位结论可解释；直连探测均绑定物理网卡 |
 | **M6b `port_forward`** | 基于 UPnP IGD 的端口映射策略及联动 | 用模拟 IGD 端到端跑通；参考环境（双重 NAT）在 UI 中正确显示不可用原因 |
 | **M6c MCP server** | `ohmynet mcp` 子命令（stdio），只读工具：诊断、链路、流量、设备、暴露、审计 | 本地 AI 客户端能通过专用只读 token 查询；无任何写工具 |
-| **M6d 流量采集评估** | 评估自研采集与入站流量维度（ingress / frpc） | 输出评估报告与决定；如决定实施，另立阶段 |
+| **M6d 流量采集评估** | 评估自研采集与入站流量维度（ingress / frpc） | 输出评估报告与决定；如决定实施，另立阶段。结果：[评估报告](evaluations/m6d-traffic-collection.md)；用户决定（2026-12-13）入站维度与 500 ms 采样选项并入 M7，其余方式不采用 |
+| **M7 入站流量与采样间隔** | ingress / frpc 入站流量统计、存储、页面与 MCP 工具；mihomo 采样间隔可选 500 ms | 在隔离环境中用真实内嵌 frps + frpc 和 ingress 端到端跑通，统计字节与实际传输一致；不持久化访客 IP；本机白天只读复测 500 ms，下行捕获率相对同期 1 秒对照不低于 1 秒档 |
 
 ## 11. 待定问题
 

@@ -125,6 +125,9 @@ const TrafficRulesPage = lazy(
 const TrafficDevicesPage = lazy(
   () => import("@/pages/traffic/traffic-devices-page"),
 );
+const TrafficInboundPage = lazy(
+  () => import("@/pages/traffic/traffic-inbound-page"),
+);
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -266,6 +269,14 @@ export function AppRoutes() {
             element={
               <LazyPage>
                 <TrafficDevicesPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="inbound"
+            element={
+              <LazyPage>
+                <TrafficInboundPage />
               </LazyPage>
             }
           />

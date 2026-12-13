@@ -635,9 +635,13 @@ describe("M4b Console, Device Subscriptions, and Apply Warnings UI", () => {
     });
 
     renderM4bProxyRoute("/proxy/takeover");
-    await screen.findByRole("button", { name: "生成预览" });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "生成预览" })).toBeEnabled(),
+    );
     fireEvent.click(screen.getByRole("button", { name: "生成预览" }));
-    await screen.findByRole("button", { name: "确认应用" });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "确认应用" })).toBeEnabled(),
+    );
     fireEvent.click(screen.getByRole("button", { name: "确认应用" }));
 
     await screen.findByText("本次 Apply 附带告警");
@@ -756,7 +760,9 @@ describe("M4b Console, Device Subscriptions, and Apply Warnings UI", () => {
     });
 
     const takeoverView = renderM4bProxyRoute("/proxy/takeover");
-    await screen.findByRole("button", { name: "生成预览" });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "生成预览" })).toBeEnabled(),
+    );
     fireEvent.click(screen.getByRole("button", { name: "生成预览" }));
     await screen.findByText("检测到位于 MATCH 之后的不可达规则（不会自动删除）");
     expect(screen.getByText("rule_unreachable_after_match")).toBeInTheDocument();

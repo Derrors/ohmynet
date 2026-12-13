@@ -6,6 +6,7 @@
  */
 
 import { APIError, getStoredToken } from "./api";
+import { parseApiTimestamp } from "./utils";
 import type {
   CountryStats,
   DeviceCreateInput,
@@ -23,6 +24,14 @@ import type {
   GatewayRulesResponse,
   GlobalStatsSummary,
   HourlyStats,
+  InboundExposuresResponse,
+  InboundGranularity,
+  InboundRoutesResponse,
+  InboundSummaryResponse,
+  InboundTrendResponse,
+  InboundTrendScope,
+  InboundTunnelsResponse,
+  InboundWindowPreset,
   IPStats,
   MihomoInstanceDTO,
   MihomoInstanceInput,
@@ -612,7 +621,214 @@ export const trafficApi = {
 
   deleteManagedDevice: (id: string) =>
     fetchJson<void>(`/api/devices/${encodeURIComponent(id)}`, "DELETE"),
+
+  // ---------- Inbound Traffic (/api/traffic/inbound/*, M7 D5) ----------
+
+  getInboundSummary: (params?: {
+    window?: InboundWindowPreset;
+    start?: string;
+    end?: string;
+    granularity?: InboundGranularity;
+  }) =>
+    fetchJson<InboundSummaryResponse>(
+      buildUrl("/api/traffic/inbound/summary", {
+        window: params?.window,
+        start: params?.start,
+        end: params?.end,
+        granularity: params?.granularity,
+      }),
+    ),
+
+  getInboundTrend: (params?: {
+    scope?: InboundTrendScope;
+    id?: string;
+    listener?: string;
+    window?: InboundWindowPreset;
+    start?: string;
+    end?: string;
+    granularity?: InboundGranularity;
+  }) =>
+    fetchJson<InboundTrendResponse>(
+      buildUrl("/api/traffic/inbound/trend", {
+        scope: params?.scope,
+        id: params?.id,
+        listener: params?.listener,
+        window: params?.window,
+        start: params?.start,
+        end: params?.end,
+        granularity: params?.granularity,
+      }),
+    ),
+
+  getInboundRoutes: (params?: {
+    route_id?: string;
+    exposure_id?: string;
+    listener?: string;
+    window?: InboundWindowPreset;
+    start?: string;
+    end?: string;
+    granularity?: InboundGranularity;
+    include_unmatched?: boolean;
+    limit?: number;
+  }) =>
+    fetchJson<InboundRoutesResponse>(
+      buildUrl("/api/traffic/inbound/routes", {
+        route_id: params?.route_id,
+        exposure_id: params?.exposure_id,
+        listener: params?.listener,
+        window: params?.window,
+        start: params?.start,
+        end: params?.end,
+        granularity: params?.granularity,
+        include_unmatched:
+          params?.include_unmatched === undefined
+            ? undefined
+            : params.include_unmatched
+              ? "true"
+              : "false",
+        limit: params?.limit,
+      }),
+    ),
+
+  getInboundExposures: (params?: {
+    exposure_id?: string;
+    window?: InboundWindowPreset;
+    start?: string;
+    end?: string;
+    granularity?: InboundGranularity;
+    limit?: number;
+  }) =>
+    fetchJson<InboundExposuresResponse>(
+      buildUrl("/api/traffic/inbound/exposures", {
+        exposure_id: params?.exposure_id,
+        window: params?.window,
+        start: params?.start,
+        end: params?.end,
+        granularity: params?.granularity,
+        limit: params?.limit,
+      }),
+    ),
+
+  getInboundTunnels: (params?: {
+    server_id?: string;
+    proxy_name?: string;
+    window?: InboundWindowPreset;
+    start?: string;
+    end?: string;
+    granularity?: InboundGranularity;
+    limit?: number;
+  }) =>
+    fetchJson<InboundTunnelsResponse>(
+      buildUrl("/api/traffic/inbound/tunnels", {
+        server_id: params?.server_id,
+        proxy_name: params?.proxy_name,
+        window: params?.window,
+        start: params?.start,
+        end: params?.end,
+        granularity: params?.granularity,
+        limit: params?.limit,
+      }),
+    ),
 };
+
+export interface InboundChartPoint {
+  time: string;
+  bytesIn: number;
+  bytesOut: number;
+  count: number;
+}
+
+const MAX_FILLED_INBOUND_BUCKETS = 2000;
+
+/**
+ * 按 granularity 与 [start, end] 补齐缺失的零值时间桶（M7 R1 M4）。
+ * 原始点为空时返回空数组；只要存在非空桶，就补齐中间零桶，避免稀疏访问在图表上连成虚假连续曲线。
+ */
+export function fillInboundTrendBuckets(
+  points: InboundChartPoint[],
+  startRaw: string | undefined,
+  endRaw: string | undefined,
+  granularity: InboundGranularity,
+): InboundChartPoint[] {
+  if (points.length === 0) return [];
+
+  const stepMs = granularity === "hourly" ? 3_600_000 : 60_000;
+  const align = (ms: number) => Math.floor(ms / stepMs) * stepMs;
+
+  const byBucket = new Map<number, InboundChartPoint>();
+  let minPointMs = Number.POSITIVE_INFINITY;
+  let maxPointMs = Number.NEGATIVE_INFINITY;
+
+  for (const p of points) {
+    const t = parseApiTimestamp(p.time).getTime();
+    if (Number.isNaN(t)) continue;
+    const bucket = align(t);
+    if (bucket < minPointMs) minPointMs = bucket;
+    if (bucket > maxPointMs) maxPointMs = bucket;
+    const prev = byBucket.get(bucket);
+    if (prev) {
+      prev.bytesIn += p.bytesIn;
+      prev.bytesOut += p.bytesOut;
+      prev.count += p.count;
+    } else {
+      byBucket.set(bucket, {
+        time: new Date(bucket).toISOString(),
+        bytesIn: p.bytesIn,
+        bytesOut: p.bytesOut,
+        count: p.count,
+      });
+    }
+  }
+
+  if (byBucket.size === 0) return [];
+
+  const parsedStart = startRaw
+    ? parseApiTimestamp(startRaw).getTime()
+    : Number.NaN;
+  const parsedEnd = endRaw ? parseApiTimestamp(endRaw).getTime() : Number.NaN;
+  const startBucket = Number.isNaN(parsedStart)
+    ? minPointMs
+    : Math.min(align(parsedStart), minPointMs);
+  const endBucket = Number.isNaN(parsedEnd)
+    ? maxPointMs
+    : Math.max(align(parsedEnd), maxPointMs);
+
+  const totalBuckets = Math.floor((endBucket - startBucket) / stepMs) + 1;
+  if (totalBuckets <= 0 || totalBuckets > MAX_FILLED_INBOUND_BUCKETS) {
+    return [...byBucket.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, v]) => v);
+  }
+
+  const out: InboundChartPoint[] = [];
+  for (let ts = startBucket; ts <= endBucket; ts += stepMs) {
+    const existing = byBucket.get(ts);
+    if (existing) {
+      out.push(existing);
+    } else {
+      out.push({
+        time: new Date(ts).toISOString(),
+        bytesIn: 0,
+        bytesOut: 0,
+        count: 0,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * 判断入站预设时间窗口是否在当前配置的保留天数内（M7 R1 M2）。
+ * 未拿到保留天数时放行；拿到后按 retention_hourly_days 置灰超限选项。
+ */
+export function isInboundWindowAllowed(
+  window: InboundWindowPreset,
+  retentionHourlyDays?: number,
+): boolean {
+  if (!retentionHourlyDays || retentionHourlyDays <= 0) return true;
+  const requiredDays = window === "30d" ? 30 : window === "7d" ? 7 : 1;
+  return requiredDays <= retentionHourlyDays;
+}
 
 // Helper functions ported from neko-master lib/api.ts
 export function getPresetTimeRange(

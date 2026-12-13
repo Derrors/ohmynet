@@ -182,7 +182,10 @@ func checkReadOnlyEndpoint(method, relEscPath, rawQuery string) error {
 		return fmt.Errorf("%w: method %q is not in read-only whitelist", ErrWriteMethodForbidden, upperMethod)
 	}
 	if rawQuery != "" {
-		return fmt.Errorf("%w: read-only endpoint %q forbids query string", ErrWriteMethodForbidden, relEscPath)
+		// M7 D1：仅放行 GET /connections?interval=500 这一种组合，其余 query 一律拒绝。
+		if !(upperMethod == http.MethodGet && relEscPath == "/connections" && rawQuery == "interval=500") {
+			return fmt.Errorf("%w: read-only endpoint %q forbids query string", ErrWriteMethodForbidden, relEscPath)
+		}
 	}
 	if !allowedReadOnlyPaths[relEscPath] {
 		return fmt.Errorf("%w: path %q is not in read-only whitelist", ErrWriteMethodForbidden, relEscPath)
@@ -301,10 +304,29 @@ func (c *ReadOnlyClient) GetConnections(ctx context.Context, controllerURL, secr
 	return &data, nil
 }
 
-// DialConnections 订阅 mihomo /connections WebSocket（严格通过 netx HTTPClient 建连，
+// DialConnections 使用默认 1000ms 间隔订阅 mihomo /connections WebSocket（严格不带 query，
 // 凭据通过 Authorization: Bearer 头传递，绝不将 token 放入 URL）。
 func (c *ReadOnlyClient) DialConnections(ctx context.Context, controllerURL, secret string) (*websocket.Conn, error) {
-	targetURL, baseEscPrefix, err := BuildControllerRequestURL(controllerURL, "/connections")
+	return c.DialConnectionsWithInterval(ctx, controllerURL, secret, DefaultSampleIntervalMS)
+}
+
+// DialConnectionsWithInterval 按指定采样间隔（仅允许 1000 或 500；0 按 1000 处理）订阅 mihomo /connections WebSocket：
+//   - 1000ms：不携带任何 query，与默认口径逐字节一致；
+//   - 500ms：仅附加 interval=500；
+//   - 凭据始终只通过 Authorization: Bearer 请求头传递，绝不出现在 URL query 中。
+func (c *ReadOnlyClient) DialConnectionsWithInterval(ctx context.Context, controllerURL, secret string, intervalMS int) (*websocket.Conn, error) {
+	if intervalMS == 0 {
+		intervalMS = DefaultSampleIntervalMS
+	}
+	if _, err := ValidateSampleIntervalMS(intervalMS); err != nil {
+		return nil, err
+	}
+	endpoint := "/connections"
+	if intervalMS == FastSampleIntervalMS {
+		endpoint = "/connections?interval=500"
+	}
+
+	targetURL, baseEscPrefix, err := BuildControllerRequestURL(controllerURL, endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -324,7 +346,9 @@ func (c *ReadOnlyClient) DialConnections(ctx context.Context, controllerURL, sec
 
 	wsURL := *targetURL
 	wsURL.Scheme = wsScheme
-	wsURL.RawQuery = "" // 绝不在 URL query 中携带 token/secret
+	// 严格仅保留经过白名单校验的 query（1000ms 为空，500ms 为 interval=500），绝不携带 token/secret。
+	wsURL.RawQuery = finalQuery
+	wsURL.ForceQuery = false
 
 	headers := http.Header{}
 	headers.Set("Origin", originScheme+"://"+targetURL.Host)

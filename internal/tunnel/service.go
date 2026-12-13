@@ -247,6 +247,18 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return svc, nil
 }
 
+// DrainInboundStats 原子交换并取出自上次刷盘以来的全部非零 frpc 入站隧道增量（含兜底 unknown 桶，M7 D3/D4）。
+func (s *Service) DrainInboundStats() []frpengine.InboundTunnelDelta {
+	if s == nil || s.engine == nil {
+		return nil
+	}
+	out := s.engine.DrainInboundStats()
+	if fb := frpengine.DefaultFallbackInboundRegistry().SwapDeltas(); len(fb) > 0 {
+		out = append(out, fb...)
+	}
+	return out
+}
+
 // SetAgentProvider 在服务装配完成后注入 agent 模块的只读配置提供方（design §9）。
 func (s *Service) SetAgentProvider(p AgentProvider) {
 	s.agentProviderMu.Lock()
@@ -1777,8 +1789,9 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 		return fmt.Errorf("delete frp server: %w", err)
 	}
 
-	// 清理落盘的插件证书/TLS 临时目录
+	// 清理落盘的插件证书/TLS 临时目录，并标记入站计数桶在下次刷盘后回收（M7 D3 §4.4）
 	_ = os.RemoveAll(filepath.Join(s.dataDir, "certs", rec.Id))
+	s.engine.MarkServerDeleted(rec.Id)
 
 	// B3：在持有 per-server 锁内同步清空 TUN 排除条目，彻底杜绝并发解析复活条目。
 	if s.mihomoManaged != nil {

@@ -24,8 +24,8 @@ import (
 	_ "modernc.org/sqlite" // 复用 PocketBase 已依赖的唯一纯 Go SQLite 驱动（CGO_ENABLED=0）
 )
 
-// CurrentSchemaVersion 为当前 traffic.db 的最新 PRAGMA user_version。
-const CurrentSchemaVersion = 1
+// CurrentSchemaVersion 为当前 traffic.db 的最新 PRAGMA user_version（v2 仅在 M7 新增 4 张入站统计表，不改动 v1 任何表与索引）。
+const CurrentSchemaVersion = 2
 
 // DB 封装独立的 traffic.db 读写连接与写序列化保护。
 type DB struct {

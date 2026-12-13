@@ -8,6 +8,7 @@ package mihomo
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -17,7 +18,27 @@ import (
 const (
 	// ModuleName 为 mihomo 模块名称（用于审计与密钥库调用方标记）。
 	ModuleName = "mihomo"
+	// DefaultSampleIntervalMS 为默认 /connections WebSocket 采样间隔（1000ms，与 neko-master 逐字节一致）。
+	DefaultSampleIntervalMS = 1000
+	// FastSampleIntervalMS 为可选高频 /connections WebSocket 采样间隔（500ms，M7 D1）。
+	FastSampleIntervalMS = 500
 )
+
+// NormalizeSampleIntervalMS 将数据库中的采样间隔归一化（空值或 0 按默认 1000ms 处理）。
+func NormalizeSampleIntervalMS(v int) int {
+	if v == FastSampleIntervalMS {
+		return FastSampleIntervalMS
+	}
+	return DefaultSampleIntervalMS
+}
+
+// ValidateSampleIntervalMS 严格校验用户传入的采样间隔：仅允许 1000 或 500，其余一律拒绝。
+func ValidateSampleIntervalMS(v int) (int, error) {
+	if v == DefaultSampleIntervalMS || v == FastSampleIntervalMS {
+		return v, nil
+	}
+	return 0, fmt.Errorf("%w: sample_interval_ms must be 1000 or 500", ErrInvalidInput)
+}
 
 var (
 	// ErrNotFound 表示目标 mihomo 实例不存在。
@@ -48,6 +69,7 @@ type InstanceDTO struct {
 	SpeedtestURL             string `json:"speedtest_url,omitempty"`
 	Enabled                  bool   `json:"enabled"`
 	CollectTraffic           bool   `json:"collect_traffic"`
+	SampleIntervalMS         int    `json:"sample_interval_ms"`
 	Created                  string `json:"created"`
 	Updated                  string `json:"updated"`
 }
@@ -98,6 +120,7 @@ type InstanceInput struct {
 	SpeedtestURL           OptionalString `json:"speedtest_url"`
 	Enabled                *bool          `json:"enabled,omitempty"`
 	CollectTraffic         *bool          `json:"collect_traffic,omitempty"`
+	SampleIntervalMS       *int           `json:"sample_interval_ms,omitempty"`
 }
 
 // VersionInfo 表示 mihomo controller GET /version 返回信息。

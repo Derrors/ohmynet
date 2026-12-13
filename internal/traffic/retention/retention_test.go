@@ -187,4 +187,42 @@ func TestTieredRetentionPortedFromNekoMaster(t *testing.T) {
 			t.Fatalf("expected 3 fresh rows preserved, got %d", c)
 		}
 	})
+
+	t.Run("cleans expired M7 inbound minute and hourly tables while preserving fresh rows", func(t *testing.T) {
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		for _, stmt := range []string{
+			`INSERT INTO inbound_route_minute_stats (route_id, exposure_id, listener_type, minute, requests, bytes_in, bytes_out) VALUES ('r1', 'e1', 'direct', '2026-06-01T00:00:00', 10, 100, 200)`,
+			`INSERT INTO inbound_route_minute_stats (route_id, exposure_id, listener_type, minute, requests, bytes_in, bytes_out) VALUES ('r1', 'e1', 'direct', '2026-06-19T12:00:00', 5, 50, 80)`,
+			`INSERT INTO inbound_tunnel_minute_stats (server_id, proxy_name, proxy_type, minute, conns, bytes_in, bytes_out) VALUES ('s1', 'p1', 'tcp', '2026-06-01T00:00:00', 2, 10, 20)`,
+			`INSERT INTO inbound_tunnel_minute_stats (server_id, proxy_name, proxy_type, minute, conns, bytes_in, bytes_out) VALUES ('s1', 'p1', 'tcp', '2026-06-19T12:00:00', 1, 5, 10)`,
+			`INSERT INTO inbound_route_hourly_stats (route_id, exposure_id, listener_type, hour, requests, bytes_in, bytes_out) VALUES ('r1', 'e1', 'direct', '2026-05-01T00:00:00', 100, 1000, 2000)`,
+			`INSERT INTO inbound_route_hourly_stats (route_id, exposure_id, listener_type, hour, requests, bytes_in, bytes_out) VALUES ('r1', 'e1', 'direct', '2026-06-01T00:00:00', 10, 100, 200)`,
+			`INSERT INTO inbound_tunnel_hourly_stats (server_id, proxy_name, proxy_type, hour, conns, bytes_in, bytes_out) VALUES ('s1', 'p1', 'tcp', '2026-05-01T00:00:00', 20, 100, 200)`,
+			`INSERT INTO inbound_tunnel_hourly_stats (server_id, proxy_name, proxy_type, hour, conns, bytes_in, bytes_out) VALUES ('s1', 'p1', 'tcp', '2026-06-01T00:00:00', 2, 10, 20)`,
+		} {
+			if _, err := db.WriteDB().Exec(stmt); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		now := time.Date(2026, 6, 20, 0, 0, 0, 0, time.UTC)
+		svc := retention.New(db, retention.Config{MinuteDays: 7, HourlyDays: 30, AutoCleanup: true}, nil, func() time.Time { return now }, nil)
+		res, err := svc.RunCleanup(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.InboundRouteMinuteDeleted != 1 || res.InboundTunnelMinuteDeleted != 1 || res.InboundRouteHourlyDeleted != 1 || res.InboundTunnelHourlyDeleted != 1 {
+			t.Fatalf("unexpected inbound cleanup result: %+v", res)
+		}
+		for _, tbl := range []string{"inbound_route_minute_stats", "inbound_tunnel_minute_stats", "inbound_route_hourly_stats", "inbound_tunnel_hourly_stats"} {
+			if c := countTable(t, db, tbl); c != 1 {
+				t.Fatalf("table %s expected 1 fresh row remaining, got %d", tbl, c)
+			}
+		}
+	})
 }

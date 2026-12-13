@@ -635,9 +635,9 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate mcp_tokens token_hash")
 	}
 
-	// 验证回滚后再迁移可正常执行（含 M6c 至 M0 共 15 份迁移）。
+	// 验证回滚后再迁移可正常执行（含 M7 至 M0 共 16 份迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(15); err != nil {
+	if _, err := runner.Down(16); err != nil {
 		t.Fatalf("migration down: %v", err)
 	}
 	for _, colName := range []string{
@@ -1087,9 +1087,9 @@ func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	}
 
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	// 先回滚 M6c（1700000015）、M6b（1700000014）、M6a（1700000013）、M5（1700000012）、M4b（1700000011）、M4a（1700000010）及 M3d 迁移（1700000009_m3d_exposure）。
-	if _, err := runner.Down(7); err != nil {
-		t.Fatalf("down M6c+M6b+M6a+M5+M4b+M4a+M3d migrations: %v", err)
+	// 先回滚 M7（1700000016）、M6c（1700000015）、M6b（1700000014）、M6a（1700000013）、M5（1700000012）、M4b（1700000011）、M4a（1700000010）及 M3d 迁移（1700000009_m3d_exposure）。
+	if _, err := runner.Down(8); err != nil {
+		t.Fatalf("down M7+M6c+M6b+M6a+M5+M4b+M4a+M3d migrations: %v", err)
 	}
 
 	if _, err := app.FindRecordById(migrations.CollectionIPSources, manual.Id); err != nil {
@@ -1107,9 +1107,9 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
-	// 先回退 M6c（1700000015）、M6b（1700000014）、M6a（1700000013）与 M5（1700000012）模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
-	if _, err := runner.Down(4); err != nil {
-		t.Fatalf("down M6c+M6b+M6a+M5 migrations: %v", err)
+	// 先回退 M7（1700000016）、M6c（1700000015）、M6b（1700000014）、M6a（1700000013）与 M5（1700000012）模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
+	if _, err := runner.Down(5); err != nil {
+		t.Fatalf("down M7+M6c+M6b+M6a+M5 migrations: %v", err)
 	}
 	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
 	if err != nil {
@@ -1199,5 +1199,55 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 	igDup.Set("mac", "02:00:00:00:00:99")
 	if err := app.Save(igDup); err == nil {
 		t.Fatalf("expected unique constraint error on duplicate ignored mac")
+	}
+}
+
+// TestMigrationM7MihomoSampleInterval 验证 M7 迁移为 mihomo_instances 新增 sample_interval_ms 字段，
+// 存量记录升级后可读且默认 0（由上层按 1000 处理），支持双向迁移。
+func TestMigrationM7MihomoSampleInterval(t *testing.T) {
+	app := newTestApp(t)
+	runner := core.NewMigrationsRunner(app, core.AppMigrations)
+
+	// 回退 M7 迁移模拟存量实例
+	if _, err := runner.Down(1); err != nil {
+		t.Fatalf("down M7 migration: %v", err)
+	}
+	col, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	if err != nil {
+		t.Fatalf("find mihomo_instances before M7: %v", err)
+	}
+	if col.Fields.GetByName("sample_interval_ms") != nil {
+		t.Fatalf("sample_interval_ms should not exist after down M7")
+	}
+	legacy := core.NewRecord(col)
+	legacy.Set("name", "legacy-mihomo")
+	legacy.Set("controller_url", "http://127.0.0.1:9090")
+	legacy.Set("enabled", true)
+	legacy.Set("collect_traffic", true)
+	if err := app.Save(legacy); err != nil {
+		t.Fatalf("save legacy mihomo instance: %v", err)
+	}
+
+	// 升级 M7 迁移
+	if _, err := runner.Up(); err != nil {
+		t.Fatalf("up M7 migration: %v", err)
+	}
+	colAfter, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	if err != nil {
+		t.Fatalf("find mihomo_instances after M7: %v", err)
+	}
+	if colAfter.Fields.GetByName("sample_interval_ms") == nil {
+		t.Fatalf("sample_interval_ms missing after up M7")
+	}
+	rec, err := app.FindRecordById(migrations.CollectionMihomoInstances, legacy.Id)
+	if err != nil {
+		t.Fatalf("reload legacy mihomo instance: %v", err)
+	}
+	if got := rec.GetInt("sample_interval_ms"); got != 0 {
+		t.Fatalf("legacy record sample_interval_ms = %d, want 0 (normalized to 1000 by service)", got)
+	}
+	rec.Set("sample_interval_ms", 500)
+	if err := app.Save(rec); err != nil {
+		t.Fatalf("save sample_interval_ms=500: %v", err)
 	}
 }

@@ -20,6 +20,11 @@ var migrations = []schemaMigration{
 		name:    "initial_traffic_schema",
 		up:      migrateV1,
 	},
+	{
+		version: 2,
+		name:    "m7_inbound_traffic_tables",
+		up:      migrateV2,
+	},
 }
 
 func (d *DB) migrate() error {
@@ -324,6 +329,82 @@ func migrateV1(ctx context.Context, tx *sql.Tx) error {
 	for _, stmt := range stmts {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("exec schema statement: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateV2 在 M7 新增 4 张独立的入站流量统计表（分钟级与小时级，ingress 路由与 frpc 隧道各一组）。
+// 严禁修改 v1 的任何表与索引；新表不含任何访客 IP、hostname、域名、远端端口或 User-Agent 列（M7 D4 / D8）。
+func migrateV2(ctx context.Context, tx *sql.Tx) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS inbound_route_minute_stats (
+			route_id TEXT NOT NULL,
+			exposure_id TEXT NOT NULL,
+			listener_type TEXT NOT NULL,
+			minute TEXT NOT NULL,
+			requests INTEGER NOT NULL DEFAULT 0,
+			bytes_in INTEGER NOT NULL DEFAULT 0,
+			bytes_out INTEGER NOT NULL DEFAULT 0,
+			status_2xx INTEGER NOT NULL DEFAULT 0,
+			status_3xx INTEGER NOT NULL DEFAULT 0,
+			status_4xx INTEGER NOT NULL DEFAULT 0,
+			status_5xx INTEGER NOT NULL DEFAULT 0,
+			ws_upgrades INTEGER NOT NULL DEFAULT 0,
+			ws_bytes_in INTEGER NOT NULL DEFAULT 0,
+			ws_bytes_out INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (route_id, exposure_id, listener_type, minute)
+		);`,
+		`CREATE TABLE IF NOT EXISTS inbound_route_hourly_stats (
+			route_id TEXT NOT NULL,
+			exposure_id TEXT NOT NULL,
+			listener_type TEXT NOT NULL,
+			hour TEXT NOT NULL,
+			requests INTEGER NOT NULL DEFAULT 0,
+			bytes_in INTEGER NOT NULL DEFAULT 0,
+			bytes_out INTEGER NOT NULL DEFAULT 0,
+			status_2xx INTEGER NOT NULL DEFAULT 0,
+			status_3xx INTEGER NOT NULL DEFAULT 0,
+			status_4xx INTEGER NOT NULL DEFAULT 0,
+			status_5xx INTEGER NOT NULL DEFAULT 0,
+			ws_upgrades INTEGER NOT NULL DEFAULT 0,
+			ws_bytes_in INTEGER NOT NULL DEFAULT 0,
+			ws_bytes_out INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (route_id, exposure_id, listener_type, hour)
+		);`,
+		`CREATE TABLE IF NOT EXISTS inbound_tunnel_minute_stats (
+			server_id TEXT NOT NULL,
+			proxy_name TEXT NOT NULL,
+			proxy_type TEXT NOT NULL,
+			minute TEXT NOT NULL,
+			conns INTEGER NOT NULL DEFAULT 0,
+			bytes_in INTEGER NOT NULL DEFAULT 0,
+			bytes_out INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (server_id, proxy_name, proxy_type, minute)
+		);`,
+		`CREATE TABLE IF NOT EXISTS inbound_tunnel_hourly_stats (
+			server_id TEXT NOT NULL,
+			proxy_name TEXT NOT NULL,
+			proxy_type TEXT NOT NULL,
+			hour TEXT NOT NULL,
+			conns INTEGER NOT NULL DEFAULT 0,
+			bytes_in INTEGER NOT NULL DEFAULT 0,
+			bytes_out INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (server_id, proxy_name, proxy_type, hour)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_inbound_route_minute_time ON inbound_route_minute_stats(minute);`,
+		`CREATE INDEX IF NOT EXISTS idx_inbound_route_minute_exposure ON inbound_route_minute_stats(exposure_id, minute);`,
+		`CREATE INDEX IF NOT EXISTS idx_inbound_route_hourly_time ON inbound_route_hourly_stats(hour);`,
+		`CREATE INDEX IF NOT EXISTS idx_inbound_route_hourly_exposure ON inbound_route_hourly_stats(exposure_id, hour);`,
+		`CREATE INDEX IF NOT EXISTS idx_inbound_tunnel_minute_time ON inbound_tunnel_minute_stats(minute);`,
+		`CREATE INDEX IF NOT EXISTS idx_inbound_tunnel_minute_server ON inbound_tunnel_minute_stats(server_id, minute);`,
+		`CREATE INDEX IF NOT EXISTS idx_inbound_tunnel_hourly_time ON inbound_tunnel_hourly_stats(hour);`,
+		`CREATE INDEX IF NOT EXISTS idx_inbound_tunnel_hourly_server ON inbound_tunnel_hourly_stats(server_id, hour);`,
+	}
+
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("exec schema v2 statement: %w", err)
 		}
 	}
 	return nil

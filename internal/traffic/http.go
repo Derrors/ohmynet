@@ -58,6 +58,13 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.GET("/api/traffic/trend/aggregated", s.handleTrendAggregated).Bind(userAuth)
 	se.Router.GET("/api/traffic/connections", s.handleConnections).Bind(userAuth)
 
+	// M7 D5：入站流量只读查询接口（仅 GET，RequireUser 与现有 /api/traffic/* 只读查询一致；无任何写方法）
+	se.Router.GET("/api/traffic/inbound/summary", s.handleInboundSummary).Bind(userAuth)
+	se.Router.GET("/api/traffic/inbound/trend", s.handleInboundTrend).Bind(userAuth)
+	se.Router.GET("/api/traffic/inbound/routes", s.handleInboundRoutes).Bind(userAuth)
+	se.Router.GET("/api/traffic/inbound/exposures", s.handleInboundExposures).Bind(userAuth)
+	se.Router.GET("/api/traffic/inbound/tunnels", s.handleInboundTunnels).Bind(userAuth)
+
 	// 网站图标代理与只读状态（RequireUser；默认关闭，开启后仅由后端经 netx 代理所选服务商）
 	se.Router.GET("/api/traffic/favicon/config", s.handleGetFaviconConfig).Bind(userAuth)
 	se.Router.GET("/api/traffic/favicon", s.handleGetFavicon).Bind(userAuth)

@@ -33,6 +33,9 @@ import {
   type FRPServerDTO,
   type FRPVisitorDTO,
 } from "@/lib/tunnel-api";
+import { isInboundWindowAllowed, trafficApi } from "@/lib/traffic-api";
+import type { InboundTunnelItem } from "@/lib/traffic-types";
+import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import {
   ExportTomlDialog,
   ImportPoduxDialog,
@@ -134,12 +137,53 @@ export function FRPPage() {
     [servers, selectedServerId],
   );
 
+  const [inboundWindow, setInboundWindow] = React.useState<"24h" | "7d">("24h");
+  const [retentionHourlyDays, setRetentionHourlyDays] = React.useState<
+    number | undefined
+  >(undefined);
+
   const proxiesQuery = useQuery({
     queryKey: ["tunnel", "proxies", selectedServerId],
     queryFn: () => tunnelApi.listProxies(selectedServerId),
     enabled: Boolean(selectedServerId),
     refetchInterval: 10_000,
   });
+
+  const inboundTunnelsQuery = useQuery({
+    queryKey: [
+      "traffic",
+      "inbound",
+      "tunnels",
+      selectedServerId,
+      inboundWindow,
+      500,
+    ],
+    queryFn: () =>
+      trafficApi.getInboundTunnels({
+        server_id: selectedServerId,
+        window: inboundWindow,
+        limit: 500,
+      }),
+    enabled: Boolean(selectedServerId),
+    retry: false,
+    staleTime: 15_000,
+  });
+
+  React.useEffect(() => {
+    const days = inboundTunnelsQuery.data?.retention_hourly_days;
+    if (days && days > 0) {
+      setRetentionHourlyDays(days);
+    }
+  }, [inboundTunnelsQuery.data?.retention_hourly_days]);
+
+  // M7 R1 S4：严格按 (proxy_name, proxy_type) 精确匹配，不按代理名兜底，避免改类型后匹配错行。
+  const inboundTunnelByProxy = React.useMemo(() => {
+    const map = new Map<string, InboundTunnelItem>();
+    for (const item of inboundTunnelsQuery.data?.items ?? []) {
+      map.set(`${item.proxy_name}\0${item.proxy_type.toLowerCase()}`, item);
+    }
+    return map;
+  }, [inboundTunnelsQuery.data?.items]);
 
   const visitorsQuery = useQuery({
     queryKey: ["tunnel", "visitors", selectedServerId],
@@ -189,6 +233,9 @@ export function FRPPage() {
     void queryClient.invalidateQueries({ queryKey: ["tunnel"] });
     void queryClient.invalidateQueries({
       queryKey: ["mihomo", "managed", "status"],
+    });
+    void queryClient.invalidateQueries({
+      queryKey: ["traffic", "inbound", "tunnels"],
     });
   };
 
@@ -730,9 +777,68 @@ export function FRPPage() {
                     {t("tunnel.visitors")} ({visitors.length})
                   </TabsTrigger>
                 </TabsList>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] text-muted-foreground">
+                    {t("tunnel.inbound.wireBytesHint")}
+                  </span>
+                  <div
+                    className="inline-flex items-center rounded-lg bg-muted/70 p-0.5 border border-border/50"
+                    role="group"
+                    aria-label={t("tunnel.inbound.windowLabel")}
+                  >
+                    {(["24h", "7d"] as const).map((w) => {
+                      const allowed = isInboundWindowAllowed(
+                        w,
+                        retentionHourlyDays,
+                      );
+                      return (
+                        <button
+                          key={w}
+                          type="button"
+                          disabled={!allowed}
+                          title={
+                            !allowed && retentionHourlyDays
+                              ? t("traffic.inbound.windowExceedsRetention", {
+                                  days: retentionHourlyDays,
+                                })
+                              : undefined
+                          }
+                          onClick={() => setInboundWindow(w)}
+                          data-testid={`frp-inbound-window-${w}`}
+                          className={cn(
+                            "px-2.5 py-1 text-xs font-medium rounded-md transition-all",
+                            inboundWindow === w
+                              ? "bg-card text-foreground shadow-xs"
+                              : "text-muted-foreground hover:text-foreground",
+                            !allowed &&
+                              "opacity-45 cursor-not-allowed hover:text-muted-foreground",
+                          )}
+                        >
+                          {t(`tunnel.inbound.windows.${w}`)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
 
               <TabsContent value="proxies" className="space-y-3">
+                {inboundTunnelsQuery.isError && (
+                  <div
+                    role="alert"
+                    data-testid="frp-inbound-error"
+                    className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive flex items-center gap-2"
+                  >
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span className="break-words">
+                      {inboundTunnelsQuery.error instanceof Error &&
+                      inboundTunnelsQuery.error.message
+                        ? inboundTunnelsQuery.error.message
+                        : t("tunnel.inbound.loadError")}
+                    </span>
+                  </div>
+                )}
                 {isAdmin && (
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
@@ -796,6 +902,10 @@ export function FRPPage() {
                           <TableHead>{t("tunnel.proxyType")}</TableHead>
                           <TableHead>{t("tunnel.localTarget")}</TableHead>
                           <TableHead>{t("tunnel.remoteTarget")}</TableHead>
+                          <TableHead>
+                            {t("tunnel.inbound.column")} (
+                            {t(`tunnel.inbound.windows.${inboundWindow}`)})
+                          </TableHead>
                           <TableHead>{t("tunnel.status")}</TableHead>
                           {isAdmin && (
                             <TableHead className="text-right">
@@ -856,6 +966,65 @@ export function FRPPage() {
                               </TableCell>
                               <TableCell className="font-mono text-xs max-w-[200px] truncate">
                                 {remoteTarget}
+                              </TableCell>
+                              <TableCell data-testid={`frp-proxy-inbound-${p.name}`}>
+                                {(() => {
+                                  const pType = (p.proxy_type || "").toLowerCase();
+                                  const stat = inboundTunnelByProxy.get(
+                                    `${p.name}\0${pType}`,
+                                  );
+                                  if (pType === "xtcp" || stat?.p2p_not_counted) {
+                                    return (
+                                      <Badge
+                                        variant="outline"
+                                        className="text-[10px] bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40"
+                                        data-testid="frp-xtcp-badge"
+                                      >
+                                        {t("tunnel.inbound.xtcpNotCounted")}
+                                      </Badge>
+                                    );
+                                  }
+                                  if (inboundTunnelsQuery.isError) {
+                                    return (
+                                      <span className="text-xs text-destructive">
+                                        {t("tunnel.inbound.loadFailedShort")}
+                                      </span>
+                                    );
+                                  }
+                                  if (
+                                    stat &&
+                                    (stat.conns > 0 ||
+                                      stat.bytes_in > 0 ||
+                                      stat.bytes_out > 0)
+                                  ) {
+                                    return (
+                                      <div className="space-y-0.5 text-xs font-mono tabular-nums">
+                                        <div>
+                                          {formatNumber(stat.conns)}{" "}
+                                          {t("tunnel.inbound.connsUnit")}
+                                        </div>
+                                        <div className="text-[11px] text-muted-foreground">
+                                          ↓ {formatBytes(stat.bytes_in)} / ↑{" "}
+                                          {formatBytes(stat.bytes_out)}
+                                        </div>
+                                        {stat.wire_bytes_note && (
+                                          <Badge
+                                            variant="secondary"
+                                            className="text-[10px] font-sans"
+                                            data-testid={`frp-wire-note-${p.name}`}
+                                          >
+                                            {t("tunnel.inbound.wireBytesBadge")}
+                                          </Badge>
+                                        )}
+                                      </div>
+                                    );
+                                  }
+                                  return (
+                                    <span className="text-xs text-muted-foreground">
+                                      —
+                                    </span>
+                                  );
+                                })()}
                               </TableCell>
                               <TableCell>
                                 <div className="flex flex-wrap items-center gap-1.5">

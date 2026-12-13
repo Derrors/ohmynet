@@ -18,7 +18,8 @@
       "countries": "地区",
       "proxies": "代理",
       "rules": "规则",
-      "devices": "设备"
+      "devices": "设备",
+      "inbound": "入站"
     },
     "reachability": "可达性",
     "reachabilitySub": {
@@ -298,6 +299,13 @@
       },
       "enabled": "启用实例",
       "collectTraffic": "采集流量",
+      "sampleInterval": "连接采样间隔",
+      "sampleInterval1000": "1000 ms（默认，与 neko-master 一致）",
+      "sampleInterval500": "500 ms（高频采样，减少短连接漏计）",
+      "sampleIntervalBadge": "{{ms}} ms 采样",
+      "sampleIntervalHintReduceMiss": "500 ms 可减少两次快照间关闭的短连接漏计；",
+      "sampleIntervalHintInternalConn": "mihomo 内部连接（pushToManager=false）在 500 ms 下可能使上行读数略高于全局计数；",
+      "sampleIntervalHintCompare": "只有选择 1000 ms 时，与 neko-master 的流量对照才有意义。",
       "status": "状态",
       "hubStatus": "Hub 状态",
       "connected": "已连接",
@@ -1153,6 +1161,78 @@
       "assignModeExisting": "添加到已有设备",
       "selectExistingDevice": "选择已有设备",
       "assignSuccess": "设备名称已更新"
+    },
+    "inbound": {
+      "title": "入站流量",
+      "subtitle": "统计通过 ohmynet 统一入口（ingress）与内嵌 frpc 隧道进入家庭网络的汇总流量。",
+      "windowLabel": "时间窗口",
+      "windows": {
+        "24h": "近 24 小时",
+        "7d": "近 7 天",
+        "30d": "近 30 天"
+      },
+      "independentNotice": "入站流量独立于 mihomo 出站流量采集，不与出站统计相加。",
+      "overlapNotice": "注意：使用 frp 穿透策略（strategy=frp / hybrid）的 Exposure 会同时出现在「Exposure / 路由」视角（listener=frp）和「frp 隧道」视角中，请勿将两个视角的数据相加。",
+      "privacyNotice": "仅持久化纯聚合计数，不保存任何访客 IP、域名或 User-Agent。",
+      "summaryRoutesTitle": "入口路由层（HTTP / WebSocket）",
+      "summaryRoutesDesc": "按监听类型拆分 direct 与 frp，未匹配路由的扫描请求单独归桶。",
+      "requests": "请求数",
+      "reqUnit": "次请求",
+      "bytesIn": "请求字节",
+      "bytesOut": "响应字节",
+      "listenerDirect": "直连监听（direct）",
+      "listenerFrp": "隧道监听（frp）",
+      "unmatchedBucket": "未匹配 / 扫描",
+      "unmatchedSubsetHint": "已包含在上方直连 / 隧道统计中",
+      "loadError": "加载入站流量失败",
+      "windowExceedsRetention": "超出当前小时级保留期（{{days}} 天）",
+      "summaryTunnelsTitle": "内嵌 frpc 隧道层（线缆字节）",
+      "summaryTunnelsDesc": "按 frp 服务器与代理维度统计已建立的隧道连接数与线缆传输字节。",
+      "conns": "连接数",
+      "wireBytesIn": "线缆入站",
+      "wireBytesOut": "线缆响应",
+      "tunnelCaveat": "启用加密或压缩时，隧道字节为线缆层字节；XTCP 点对点直连流量不经过 workConn，不纳入计数。",
+      "tabs": {
+        "exposures": "Exposure / 路由视角",
+        "tunnels": "frp 隧道视角"
+      },
+      "routeTrendTitle": "入口路由流量趋势",
+      "tunnelTrendTitle": "frp 隧道线缆流量趋势",
+      "granularityNote": "当前聚合粒度：{{granularity}}",
+      "granularity": {
+        "minute": "分钟级",
+        "hourly": "小时级"
+      },
+      "noTrendData": "当前时间窗口暂无入站趋势数据",
+      "exposuresTableTitle": "按服务暴露（Exposure）统计",
+      "exposuresTableDesc": "展示每个 Exposure 的总请求数、上下行字节、状态码分布及 direct / frp 拆分。",
+      "emptyExposures": "当前时间窗口暂无 Exposure 入站流量",
+      "routesTableTitle": "路由明细与未匹配桶",
+      "routesTableDesc": "包含手工路由、已删除路由以及未匹配任何路由的探测/扫描请求。",
+      "emptyRoutes": "当前时间窗口暂无路由入站流量",
+      "tunnelsTableTitle": "按 frp 代理统计",
+      "tunnelsTableDesc": "不同 frp 服务器下的同名代理分别计数；XTCP 明确标注不含 P2P 直连流量。",
+      "emptyTunnels": "当前时间窗口暂无 frp 隧道入站流量",
+      "deleted": "已删除",
+      "unmatchedLabel": "未匹配 / 扫描",
+      "xtcpNotCounted": "不含 P2P 直连流量",
+      "wireBytesBadge": "线缆字节（含加密/压缩）",
+      "columns": {
+        "exposure": "服务暴露",
+        "requests": "请求数",
+        "bytes": "上下行字节",
+        "statusDist": "状态码分布",
+        "directSplit": "direct 监听",
+        "frpSplit": "frp 监听",
+        "route": "路由",
+        "listener": "监听",
+        "server": "frp 服务器",
+        "proxy": "代理名称",
+        "proxyType": "类型",
+        "conns": "连接数",
+        "wireBytes": "线缆字节",
+        "notes": "说明"
+      }
     }
   },
   "devicesPage": {
@@ -1743,7 +1823,21 @@
     "agentNotAppliedShort": "需先应用 frps 配置",
     "agentDerivedFieldsHint": "已关联 VPS Agent「{{name}}」：地址、端口、Token 与严格 TLS CA（ohmynet-frps.internal）将自动派生并随 Agent 配置热同步。",
     "agentCADerivedPlaceholder": "将由关联 VPS Agent 的 frps CA 证书自动派生",
-    "agentCAChangedBadge": "Agent frps 证书已更换"
+    "agentCAChangedBadge": "Agent frps 证书已更换",
+    "inbound": {
+      "column": "入站线缆流量",
+      "windowLabel": "隧道统计窗口",
+      "windows": {
+        "24h": "24h",
+        "7d": "7d"
+      },
+      "wireBytesHint": "按连接数与线缆字节统计",
+      "connsUnit": "连接",
+      "xtcpNotCounted": "不含 P2P 直连流量",
+      "wireBytesBadge": "含加密/压缩线缆字节",
+      "loadError": "加载隧道入站流量失败",
+      "loadFailedShort": "加载失败"
+    }
   },
   "agents": {
     "title": "VPS Agent 管理",
@@ -1920,7 +2014,26 @@
       "strategy": "策略",
       "status": "状态",
       "visitorUrls": "访客 URL",
+      "inbound": "入站流量",
       "actions": "操作"
+    },
+    "inbound": {
+      "windowLabel": "入站统计窗口",
+      "windows": {
+        "24h": "24h",
+        "7d": "7d"
+      },
+      "detailTitle": "入站流量统计",
+      "viewAnalytics": "查看入站分析",
+      "requests": "请求数",
+      "reqUnit": "次请求",
+      "bytesIn": "请求字节",
+      "bytesOut": "响应字节",
+      "wsUpgrades": "WS 升级",
+      "statusDist": "状态码分布",
+      "empty": "该时间窗口内暂无入站流量统计。",
+      "loadError": "加载入站流量统计失败",
+      "loadFailedShort": "加载失败"
     },
     "statuses": {
       "draft": "草稿",

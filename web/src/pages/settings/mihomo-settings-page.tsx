@@ -141,6 +141,9 @@ export function MihomoSettingsPage() {
   const [autoApplyOwned, setAutoApplyOwned] = React.useState(false);
   const [enabled, setEnabled] = React.useState(true);
   const [collectTraffic, setCollectTraffic] = React.useState(true);
+  const [sampleIntervalMs, setSampleIntervalMs] = React.useState<1000 | 500>(
+    1000,
+  );
   const [formError, setFormError] = React.useState("");
   const [expandedManagedId, setExpandedManagedId] = React.useState<
     string | null
@@ -168,6 +171,7 @@ export function MihomoSettingsPage() {
     setAutoApplyOwned(false);
     setEnabled(true);
     setCollectTraffic(true);
+    setSampleIntervalMs(1000);
     setFormError("");
     setDialogOpen(true);
   };
@@ -184,6 +188,7 @@ export function MihomoSettingsPage() {
     setAutoApplyOwned(Boolean(inst.auto_apply_owned));
     setEnabled(inst.enabled);
     setCollectTraffic(inst.collect_traffic);
+    setSampleIntervalMs(inst.sample_interval_ms === 500 ? 500 : 1000);
     setFormError("");
     setDialogOpen(true);
   };
@@ -290,6 +295,7 @@ export function MihomoSettingsPage() {
       auto_apply_owned: manageConfig ? autoApplyOwned : false,
       enabled,
       collect_traffic: collectTraffic,
+      sample_interval_ms: sampleIntervalMs,
     };
 
     if (editing) {
@@ -397,6 +403,13 @@ export function MihomoSettingsPage() {
                           <Badge variant="outline" className="gap-1 text-xs">
                             <Activity className="w-3 h-3 text-primary" />
                             {t("settings.mihomo.collecting")}
+                          </Badge>
+                        )}
+                        {inst.enabled && inst.collect_traffic && (
+                          <Badge variant="outline" className="text-xs font-mono">
+                            {t("settings.mihomo.sampleIntervalBadge", {
+                              ms: inst.sample_interval_ms === 500 ? 500 : 1000,
+                            })}
                           </Badge>
                         )}
                         {inst.manage_config && (
@@ -784,6 +797,35 @@ export function MihomoSettingsPage() {
                   checked={collectTraffic}
                   onCheckedChange={setCollectTraffic}
                 />
+              </div>
+
+              <div className="space-y-1.5 rounded-lg border border-border/60 px-3 py-2.5">
+                <Label htmlFor="mihomo-sample-interval">
+                  {t("settings.mihomo.sampleInterval")}
+                </Label>
+                <Select
+                  value={String(sampleIntervalMs)}
+                  onValueChange={(v) =>
+                    setSampleIntervalMs(v === "500" ? 500 : 1000)
+                  }
+                >
+                  <SelectTrigger id="mihomo-sample-interval">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="1000">
+                      {t("settings.mihomo.sampleInterval1000")}
+                    </SelectItem>
+                    <SelectItem value="500">
+                      {t("settings.mihomo.sampleInterval500")}
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+                <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-muted-foreground leading-relaxed">
+                  <li>{t("settings.mihomo.sampleIntervalHintReduceMiss")}</li>
+                  <li>{t("settings.mihomo.sampleIntervalHintInternalConn")}</li>
+                  <li>{t("settings.mihomo.sampleIntervalHintCompare")}</li>
+                </ul>
               </div>
 
               {formError && (

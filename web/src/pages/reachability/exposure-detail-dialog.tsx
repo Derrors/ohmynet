@@ -27,6 +27,9 @@ import {
   type OverwriteRecordSummary,
   type PlanPreviewDTO,
 } from "@/lib/exposure-api";
+import { isInboundWindowAllowed, trafficApi } from "@/lib/traffic-api";
+import type { InboundRouteMetrics } from "@/lib/traffic-types";
+import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -82,6 +85,16 @@ function HealthBadge({ status }: { status?: string }) {
   );
 }
 
+function detailBytesIn(m?: InboundRouteMetrics): number {
+  if (!m) return 0;
+  return (m.bytes_in || 0) + (m.ws_bytes_in || 0);
+}
+
+function detailBytesOut(m?: InboundRouteMetrics): number {
+  if (!m) return 0;
+  return (m.bytes_out || 0) + (m.ws_bytes_out || 0);
+}
+
 export function ExposureDetailDialog({
   exposureId,
   open,
@@ -92,6 +105,10 @@ export function ExposureDetailDialog({
 }: ExposureDetailDialogProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
+  const [inboundWindow, setInboundWindow] = React.useState<"24h" | "7d">("24h");
+  const [retentionHourlyDays, setRetentionHourlyDays] = React.useState<
+    number | undefined
+  >(undefined);
 
   const {
     data: exp,
@@ -102,6 +119,32 @@ export function ExposureDetailDialog({
     queryFn: () => exposureApi.getExposure(exposureId!),
     enabled: open && Boolean(exposureId),
   });
+
+  const {
+    data: inboundRes,
+    isError: inboundIsError,
+    error: inboundError,
+  } = useQuery({
+    queryKey: ["traffic", "inbound", "exposure", exposureId, inboundWindow, 10],
+    queryFn: () =>
+      trafficApi.getInboundExposures({
+        exposure_id: exposureId!,
+        window: inboundWindow,
+        limit: 10,
+      }),
+    enabled: open && Boolean(exposureId),
+    retry: false,
+    staleTime: 15_000,
+  });
+
+  React.useEffect(() => {
+    const days = inboundRes?.retention_hourly_days;
+    if (days && days > 0) {
+      setRetentionHourlyDays(days);
+    }
+  }, [inboundRes?.retention_hourly_days]);
+
+  const inboundStats = inboundRes?.items?.[0] ?? null;
 
   const { data: jobsRes, refetch: refetchJobs } = useQuery({
     queryKey: ["exposure", "jobs", exposureId],
@@ -615,6 +658,181 @@ export function ExposureDetailDialog({
                     </p>
                   )}
                 </div>
+              )}
+            </div>
+
+            {/* M7 D6: Inbound Traffic card (24h / 7d, status distribution, direct / frp split) */}
+            <div
+              className="rounded-lg border p-3.5 space-y-3 text-xs"
+              data-testid="exposure-detail-inbound"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-medium flex items-center gap-2">
+                  <span>{t("exposure.inbound.detailTitle")}</span>
+                  <Link
+                    to="/traffic/inbound"
+                    className="text-[11px] font-normal text-primary hover:underline inline-flex items-center gap-0.5"
+                  >
+                    {t("exposure.inbound.viewAnalytics")}
+                    <ExternalLink className="w-3 h-3" />
+                  </Link>
+                </div>
+                <div
+                  className="inline-flex items-center rounded-lg bg-muted/70 p-0.5 border border-border/50"
+                  role="group"
+                  aria-label={t("exposure.inbound.windowLabel")}
+                >
+                  {(["24h", "7d"] as const).map((w) => {
+                    const allowed = isInboundWindowAllowed(
+                      w,
+                      retentionHourlyDays,
+                    );
+                    return (
+                      <button
+                        key={w}
+                        type="button"
+                        disabled={!allowed}
+                        title={
+                          !allowed && retentionHourlyDays
+                            ? t("traffic.inbound.windowExceedsRetention", {
+                                days: retentionHourlyDays,
+                              })
+                            : undefined
+                        }
+                        onClick={() => setInboundWindow(w)}
+                        data-testid={`exposure-detail-window-${w}`}
+                        className={cn(
+                          "px-2 py-0.5 text-[11px] font-medium rounded-md transition-all",
+                          inboundWindow === w
+                            ? "bg-card text-foreground shadow-xs"
+                            : "text-muted-foreground hover:text-foreground",
+                          !allowed &&
+                            "opacity-45 cursor-not-allowed hover:text-muted-foreground",
+                        )}
+                      >
+                        {t(`exposure.inbound.windows.${w}`)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {inboundIsError ? (
+                <div
+                  role="alert"
+                  data-testid="exposure-detail-inbound-error"
+                  className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive flex items-center gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span className="break-words">
+                    {inboundError instanceof Error && inboundError.message
+                      ? inboundError.message
+                      : t("exposure.inbound.loadError")}
+                  </span>
+                </div>
+              ) : inboundStats &&
+              (inboundStats.total.requests > 0 ||
+                detailBytesIn(inboundStats.total) > 0 ||
+                detailBytesOut(inboundStats.total) > 0) ? (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div className="rounded-md bg-muted/40 border border-border/40 p-2">
+                      <div className="text-[11px] text-muted-foreground">
+                        {t("exposure.inbound.requests")}
+                      </div>
+                      <div className="font-mono font-semibold mt-0.5">
+                        {formatNumber(inboundStats.total.requests)}
+                      </div>
+                    </div>
+                    <div className="rounded-md bg-muted/40 border border-border/40 p-2">
+                      <div className="text-[11px] text-muted-foreground">
+                        {t("exposure.inbound.bytesIn")}
+                      </div>
+                      <div className="font-mono font-semibold mt-0.5">
+                        {formatBytes(detailBytesIn(inboundStats.total))}
+                      </div>
+                    </div>
+                    <div className="rounded-md bg-muted/40 border border-border/40 p-2">
+                      <div className="text-[11px] text-muted-foreground">
+                        {t("exposure.inbound.bytesOut")}
+                      </div>
+                      <div className="font-mono font-semibold mt-0.5">
+                        {formatBytes(detailBytesOut(inboundStats.total))}
+                      </div>
+                    </div>
+                    <div className="rounded-md bg-muted/40 border border-border/40 p-2">
+                      <div className="text-[11px] text-muted-foreground">
+                        {t("exposure.inbound.wsUpgrades")}
+                      </div>
+                      <div className="font-mono font-semibold mt-0.5">
+                        {formatNumber(inboundStats.total.ws_upgrades)}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Status Code Distribution */}
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                    <span className="text-muted-foreground font-sans">
+                      {t("exposure.inbound.statusDist")}:
+                    </span>
+                    <span className="rounded px-1.5 py-0.5 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                      2xx: {formatNumber(inboundStats.total.status_2xx)}
+                    </span>
+                    <span className="rounded px-1.5 py-0.5 bg-sky-500/15 text-sky-700 dark:text-sky-300">
+                      3xx: {formatNumber(inboundStats.total.status_3xx)}
+                    </span>
+                    <span className="rounded px-1.5 py-0.5 bg-amber-500/15 text-amber-800 dark:text-amber-300">
+                      4xx: {formatNumber(inboundStats.total.status_4xx)}
+                    </span>
+                    <span className="rounded px-1.5 py-0.5 bg-rose-500/15 text-rose-700 dark:text-rose-300">
+                      5xx: {formatNumber(inboundStats.total.status_5xx)}
+                    </span>
+                  </div>
+
+                  {/* direct vs frp Listener Split */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div
+                      className="rounded-md border border-border/60 bg-background p-2.5 space-y-1"
+                      data-testid="exposure-detail-direct-split"
+                    >
+                      <div className="flex items-center justify-between">
+                        <Badge variant="outline" className="font-mono text-[10px]">
+                          direct
+                        </Badge>
+                        <span className="font-mono font-medium">
+                          {formatNumber(inboundStats.direct.requests)}{" "}
+                          {t("exposure.inbound.reqUnit")}
+                        </span>
+                      </div>
+                      <div className="font-mono text-[11px] text-muted-foreground">
+                        ↓ {formatBytes(detailBytesIn(inboundStats.direct))} / ↑{" "}
+                        {formatBytes(detailBytesOut(inboundStats.direct))}
+                      </div>
+                    </div>
+                    <div
+                      className="rounded-md border border-border/60 bg-background p-2.5 space-y-1"
+                      data-testid="exposure-detail-frp-split"
+                    >
+                      <div className="flex items-center justify-between">
+                        <Badge variant="outline" className="font-mono text-[10px]">
+                          frp
+                        </Badge>
+                        <span className="font-mono font-medium">
+                          {formatNumber(inboundStats.frp.requests)}{" "}
+                          {t("exposure.inbound.reqUnit")}
+                        </span>
+                      </div>
+                      <div className="font-mono text-[11px] text-muted-foreground">
+                        ↓ {formatBytes(detailBytesIn(inboundStats.frp))} / ↑{" "}
+                        {formatBytes(detailBytesOut(inboundStats.frp))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-muted-foreground">
+                  {t("exposure.inbound.empty")}
+                </p>
               )}
             </div>
 

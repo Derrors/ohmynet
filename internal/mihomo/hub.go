@@ -45,10 +45,11 @@ const (
 
 // ConnectionConfig 描述连接单个 mihomo 实例所需的运行时配置（明文 secret 仅在建连时按需解析）。
 type ConnectionConfig struct {
-	InstanceID    string
-	ControllerURL string
-	Secret        string
-	Enabled       bool
+	InstanceID       string
+	ControllerURL    string
+	Secret           string
+	Enabled          bool
+	SampleIntervalMS int
 }
 
 // ConfigResolver 向 Hub 按需提供 mihomo 实例连接配置与凭据。
@@ -712,7 +713,7 @@ func (r *instanceRunner) waitBackoffOrReload(ctx context.Context, attempt *int) 
 }
 
 func (r *instanceRunner) runSession(ctx context.Context, cfg *ConnectionConfig) (bool, error) {
-	conn, err := r.hub.client.DialConnections(ctx, cfg.ControllerURL, cfg.Secret)
+	conn, err := r.hub.client.DialConnectionsWithInterval(ctx, cfg.ControllerURL, cfg.Secret, NormalizeSampleIntervalMS(cfg.SampleIntervalMS))
 	if err != nil {
 		return false, err
 	}
