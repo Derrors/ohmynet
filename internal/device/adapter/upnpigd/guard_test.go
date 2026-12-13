@@ -78,12 +78,12 @@ func inspectIGDLocatorFile(fset *token.FileSet, fileAST *ast.File, relSlash stri
 			}
 		case *ast.CallExpr:
 			if !isLocatorDef {
-				if isIdentOrSel(node.Fun, "NewNetdiagIGDLocator") {
+				if isIdentOrSel(node.Fun, "NewNetdiagIGDLocator") || isIdentOrSel(node.Fun, "NewUPnPIGDLocator") {
 					pos := fset.Position(node.Pos())
 					loc := fmt.Sprintf("%s:%d", relSlash, pos.Line)
 					*constructs = append(*constructs, loc)
 					if !isServerPkg {
-						violations = append(violations, fmt.Sprintf("%s: NewNetdiagIGDLocator must only be constructed in internal/core/server/ (M6b §3 #2)", loc))
+						violations = append(violations, fmt.Sprintf("%s: IGDLocator constructor must only be called in internal/core/server/ (M6b §3 #2)", loc))
 					}
 				}
 			}
@@ -148,8 +148,8 @@ func isIdentOrSel(expr ast.Expr, name string) bool {
 }
 
 // TestNoDirectSOAPConstructionOutsideUPnPIGDGuard 验证 M6b §3 #6 守卫：
-// upnpigd 之外的生产代码（排除 M1 只读 netdiag/upnp.go）不得直接构造 SOAP 写请求或端口映射 SOAP 头/信封；
-// 且 netdiag/upnp.go 本身不得包含任何 D2 端口映射动作名称。
+// upnpigd 之外的生产代码（排除只读 internal/upnp/upnp.go 与 internal/netdiag/upnp.go）不得直接构造 SOAP 写请求或端口映射 SOAP 头/信封；
+// 且只读 UPnP 文件本身也不得包含任何 D2 端口映射动作名称。
 func TestNoDirectSOAPConstructionOutsideUPnPIGDGuard(t *testing.T) {
 	repoRoot := findRepoRoot(t)
 
@@ -190,7 +190,7 @@ func TestNoDirectSOAPConstructionOutsideUPnPIGDGuard(t *testing.T) {
 }
 
 func inspectForDirectSOAPConstruction(fset *token.FileSet, fileAST *ast.File, relSlash string) []string {
-	isNetdiagReadOnly := relSlash == "internal/netdiag/upnp.go"
+	isReadOnlyUPnP := relSlash == "internal/netdiag/upnp.go" || relSlash == "internal/upnp/upnp.go"
 	portMapLiterals := []string{
 		"AddPortMapping",
 		"DeletePortMapping",
@@ -220,7 +220,7 @@ func inspectForDirectSOAPConstruction(fset *token.FileSet, fileAST *ast.File, re
 				violations = append(violations, fmt.Sprintf("%s:%d: port-mapping SOAP literal %q is forbidden outside internal/device/adapter/upnpigd (M6b §3 #6)", relSlash, pos.Line, tok))
 			}
 		}
-		if !isNetdiagReadOnly {
+		if !isReadOnlyUPnP {
 			for _, tok := range soapConstructionLiterals {
 				if strings.Contains(val, tok) {
 					violations = append(violations, fmt.Sprintf("%s:%d: direct UPnP SOAP construction literal %q is forbidden outside internal/device/adapter/upnpigd (M6b §3 #6)", relSlash, pos.Line, tok))

@@ -18,20 +18,20 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
-	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/upnp"
 )
 
 const (
 	// AdapterName 为 UPnP IGD 端口映射适配器标识。
 	AdapterName = "upnp-igd"
 
-	// D2 动作白名单：仅允许以下 4 个端口映射动作，并复用 netdiag 的 GetExternalIPAddress。
+	// D2 动作白名单：仅允许以下 4 个端口映射动作，并复用 internal/upnp 的 GetExternalIPAddress。
 	ActionAddPortMapping              = "AddPortMapping"
 	ActionDeletePortMapping           = "DeletePortMapping"
 	ActionGetSpecificPortMappingEntry = "GetSpecificPortMappingEntry"
 	ActionGetGenericPortMappingEntry  = "GetGenericPortMappingEntry"
-	ActionGetExternalIPAddress        = netdiag.ActionGetExternalIPAddress
+	ActionGetExternalIPAddress        = upnp.ActionGetExternalIPAddress
 
 	// ProtocolTCP 端口映射固定仅支持 TCP（D3）。
 	ProtocolTCP = "TCP"
@@ -86,7 +86,7 @@ var (
 	// ErrInvalidPort 表示端口超出允许范围或与管理界面端口冲突（D3）。
 	ErrInvalidPort = errors.New("invalid port mapping port")
 	// ErrRedirectNotAllowed 表示 UPnP SOAP 响应返回了被禁止的重定向。
-	ErrRedirectNotAllowed = netdiag.ErrRedirectNotAllowed
+	ErrRedirectNotAllowed = upnp.ErrRedirectNotAllowed
 	// ErrResponseTooLarge 表示 UPnP SOAP 响应体超过上限。
 	ErrResponseTooLarge = errors.New("upnp soap response exceeds size limit")
 )
@@ -235,7 +235,7 @@ func (c *Client) LocateGateway(ctx context.Context) (*GatewayEndpoint, error) {
 	if ep == nil || strings.TrimSpace(ep.ControlURL) == "" {
 		return nil, ErrIGDNotFound
 	}
-	if !netdiag.IsSupportedIGDServiceType(ep.ServiceType) {
+	if !upnp.IsSupportedIGDServiceType(ep.ServiceType) {
 		return nil, fmt.Errorf("%w: %q", ErrServiceTypeNotAllowed, ep.ServiceType)
 	}
 	if !ep.EgressIPv4.IsValid() || !ep.EgressIPv4.Unmap().Is4() {
@@ -487,7 +487,7 @@ func (c *Client) CallSOAP(ctx context.Context, ep *GatewayEndpoint, action, args
 	if ep == nil || strings.TrimSpace(ep.ControlURL) == "" {
 		return nil, ErrIGDNotFound
 	}
-	if !netdiag.IsSupportedIGDServiceType(ep.ServiceType) {
+	if !upnp.IsSupportedIGDServiceType(ep.ServiceType) {
 		return nil, fmt.Errorf("%w: %q", ErrServiceTypeNotAllowed, ep.ServiceType)
 	}
 	if c.netMgr == nil {

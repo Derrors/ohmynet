@@ -1,5 +1,5 @@
 // Package upnpigd 实现基于 UPnP IGD 的端口映射写客户端（docs/design.md §5.11 / M6b D1–D4）。
-// 发现与来源/默认网关/同源校验全部复用 internal/netdiag，动作受 D2 严格白名单与 D6 全局开关双重保护。
+// 发现与来源/默认网关/同源校验全部复用 internal/upnp，动作受 D2 严格白名单与 D6 全局开关双重保护。
 package upnpigd
 
 import (
@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 
-	"github.com/Derrors/ohmynet/internal/netdiag"
+	"github.com/Derrors/ohmynet/internal/upnp"
 )
 
 // GatewayEndpoint 表示经默认网关校验与 controlURL 同源校验的可信 IGD 控制端点。
@@ -30,15 +30,20 @@ type IGDLocator interface {
 	Locate(ctx context.Context) (*GatewayEndpoint, error)
 }
 
-// NetdiagIGDLocator 是唯一的生产 IGDLocator 实现，完全复用 netdiag 的 SSDP 发现、
+// NetdiagIGDLocator 是唯一的生产 IGDLocator 实现，完全复用 internal/upnp 的 SSDP 发现、
 // ValidateSSDPLocation(requireGateway=true)、禁重定向描述抓取与 ValidateControlURLSameOrigin。
 type NetdiagIGDLocator struct {
-	roClient *netdiag.ReadOnlyUPnPClient
+	roClient *upnp.ReadOnlyUPnPClient
 }
 
-// NewNetdiagIGDLocator 创建基于 netdiag.ReadOnlyUPnPClient 的生产 IGDLocator（M6b §3 #2）。
-func NewNetdiagIGDLocator(roClient *netdiag.ReadOnlyUPnPClient) *NetdiagIGDLocator {
+// NewNetdiagIGDLocator 创建基于 upnp.ReadOnlyUPnPClient 的生产 IGDLocator（M6b §3 #2）。
+func NewNetdiagIGDLocator(roClient *upnp.ReadOnlyUPnPClient) *NetdiagIGDLocator {
 	return &NetdiagIGDLocator{roClient: roClient}
+}
+
+// NewUPnPIGDLocator 为 NewNetdiagIGDLocator 的语义化构造方法（供上层装配逐步去 netdiag 命名）。
+func NewUPnPIGDLocator(roClient *upnp.ReadOnlyUPnPClient) *NetdiagIGDLocator {
+	return NewNetdiagIGDLocator(roClient)
 }
 
 // Locate 发现并校验局域网默认网关上的 UPnP IGD 控制端点。
@@ -49,17 +54,17 @@ func (l *NetdiagIGDLocator) Locate(ctx context.Context) (*GatewayEndpoint, error
 	info, err := l.roClient.DiscoverGatewayIGD(ctx)
 	if err != nil {
 		switch {
-		case errors.Is(err, netdiag.ErrIGDNotDefaultGateway):
+		case errors.Is(err, upnp.ErrIGDNotDefaultGateway):
 			return nil, fmt.Errorf("%w: %v", ErrIGDNotGateway, err)
-		case errors.Is(err, netdiag.ErrIGDNotFound):
+		case errors.Is(err, upnp.ErrIGDNotFound):
 			return nil, fmt.Errorf("%w: %v", ErrIGDNotFound, err)
-		case errors.Is(err, netdiag.ErrRedirectNotAllowed):
+		case errors.Is(err, upnp.ErrRedirectNotAllowed):
 			return nil, fmt.Errorf("%w: %v", ErrRedirectNotAllowed, err)
 		default:
 			return nil, fmt.Errorf("%w: %v", ErrIGDNotFound, err)
 		}
 	}
-	if info == nil || info.ControlURL == "" || !netdiag.IsSupportedIGDServiceType(info.ServiceType) {
+	if info == nil || info.ControlURL == "" || !upnp.IsSupportedIGDServiceType(info.ServiceType) {
 		return nil, ErrIGDNotFound
 	}
 	return &GatewayEndpoint{
