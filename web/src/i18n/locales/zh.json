@@ -2962,5 +2962,17 @@
       "itemsCount": "{{count}} 条",
       "truncated": "已截断"
     }
+  },
+  "errorBoundary": {
+    "globalTitle": "应用发生意外错误",
+    "globalDesc": "可以尝试刷新页面或返回概览。如果问题持续出现，请复制下方错误详情用于排查。",
+    "routeTitle": "当前页面渲染异常",
+    "routeDesc": "异常已被隔离在当前页面，导航栏与其他功能不受影响。您可以重试当前页面、切换其他路由或刷新浏览器。",
+    "detailsSummary": "错误详情",
+    "retry": "重试",
+    "reload": "刷新页面",
+    "goHome": "返回概览",
+    "copyDetails": "复制错误详情",
+    "copied": "已复制"
   }
 }

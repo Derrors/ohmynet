@@ -22,6 +22,10 @@ import { toast } from "sonner";
 import { api, APIError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { trafficApi } from "@/lib/traffic-api";
+import {
+  MIHOMO_INSTANCES_QUERY_KEY,
+  mihomoInstancesQueryOptions,
+} from "@/lib/mihomo-queries";
 import { tunnelApi, type ManagedStatusInstance } from "@/lib/tunnel-api";
 import { formatTimestamp } from "@/lib/utils";
 import type {
@@ -80,11 +84,9 @@ export function MihomoSettingsPage() {
   const locale = i18n.language?.startsWith("en") ? "en-US" : "zh-CN";
   const isAdmin = user?.role === "admin";
 
-  const instancesQuery = useQuery({
-    queryKey: ["mihomo", "instances"],
-    queryFn: () => trafficApi.listMihomoInstances(),
-    enabled: isAdmin,
-  });
+  const instancesQuery = useQuery(
+    mihomoInstancesQueryOptions({ enabled: isAdmin }),
+  );
 
   const statusQuery = useQuery({
     queryKey: ["traffic", "status"],
@@ -203,7 +205,9 @@ export function MihomoSettingsPage() {
     mutationFn: (body: MihomoInstanceInput) =>
       trafficApi.createMihomoInstance(body),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["mihomo", "instances"] });
+      void queryClient.invalidateQueries({
+        queryKey: MIHOMO_INSTANCES_QUERY_KEY,
+      });
       void queryClient.invalidateQueries({ queryKey: ["traffic", "status"] });
       toast.success(t("settings.mihomo.createdToast"));
       setDialogOpen(false);
@@ -217,7 +221,9 @@ export function MihomoSettingsPage() {
     mutationFn: ({ id, body }: { id: string; body: MihomoInstanceInput }) =>
       trafficApi.updateMihomoInstance(id, body),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["mihomo", "instances"] });
+      void queryClient.invalidateQueries({
+        queryKey: MIHOMO_INSTANCES_QUERY_KEY,
+      });
       void queryClient.invalidateQueries({ queryKey: ["traffic", "status"] });
       toast.success(t("settings.mihomo.updatedToast"));
       setDialogOpen(false);
@@ -231,7 +237,9 @@ export function MihomoSettingsPage() {
     mutationFn: ({ id, withTraffic }: { id: string; withTraffic: boolean }) =>
       trafficApi.deleteMihomoInstance(id, withTraffic),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["mihomo", "instances"] });
+      void queryClient.invalidateQueries({
+        queryKey: MIHOMO_INSTANCES_QUERY_KEY,
+      });
       void queryClient.invalidateQueries({ queryKey: ["traffic", "status"] });
       toast.success(t("settings.mihomo.deletedToast"));
       setDeleting(null);

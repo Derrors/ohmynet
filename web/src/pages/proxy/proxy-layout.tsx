@@ -20,7 +20,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
-import { trafficApi } from "@/lib/traffic-api";
+import { mihomoInstancesQueryOptions } from "@/lib/mihomo-queries";
 import { getProxyInstanceStatus } from "@/lib/proxy-api";
 import type { ProxyOutletContext } from "./proxy-context";
 import { Badge } from "@/components/ui/badge";
@@ -57,14 +57,11 @@ export function ProxyLayout() {
   const isAdmin = user?.role === "admin";
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const instancesQuery = useQuery({
-    queryKey: ["mihomo", "instances"],
-    queryFn: async () => (await trafficApi.listMihomoInstances()).items ?? [],
-  });
+  const instancesQuery = useQuery(mihomoInstancesQueryOptions());
 
   const instances = useMemo(
-    () => instancesQuery.data ?? [],
-    [instancesQuery.data],
+    () => instancesQuery.data?.items ?? [],
+    [instancesQuery.data?.items],
   );
 
   const requestedId = searchParams.get("instance") ?? "";

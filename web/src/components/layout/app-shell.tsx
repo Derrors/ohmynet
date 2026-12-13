@@ -4,10 +4,11 @@
  * Original file: apps/web/app/[locale]/dashboard/page.tsx
  */
 
-import { Outlet, useNavigate } from "react-router-dom";
+import { Outlet, useLocation, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
+import { ErrorBoundary } from "@/components/error-boundary";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { Navigation } from "./navigation";
@@ -18,6 +19,7 @@ export function AppShell() {
   const { t } = useTranslation();
   const { user, logout } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
 
   const healthQuery = useQuery({
     queryKey: ["health"],
@@ -53,7 +55,9 @@ export function AppShell() {
           onLogout={() => void handleLogout()}
         />
         <div className="p-4 lg:p-6 pb-24 lg:pb-6 max-w-7xl mx-auto">
-          <Outlet />
+          <ErrorBoundary variant="route" resetKey={location.pathname}>
+            <Outlet />
+          </ErrorBoundary>
         </div>
       </main>
     </div>

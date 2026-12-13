@@ -33,6 +33,7 @@ import { TimeRangePicker } from "@/components/common/time-range-picker";
 import { useAuth } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 import { getPresetTimeRange, trafficApi } from "@/lib/traffic-api";
+import { mihomoInstancesQueryOptions } from "@/lib/mihomo-queries";
 import { useManagedDevices } from "@/lib/use-devices";
 import { useTrafficWebSocket } from "@/lib/use-traffic-ws";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
@@ -82,12 +83,12 @@ export function TrafficLayout() {
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [isManualRefreshing, setIsManualRefreshing] = useState(false);
 
-  const instancesQuery = useQuery({
-    queryKey: ["mihomo", "instances"],
-    queryFn: () => trafficApi.listMihomoInstances(),
-    enabled: !!user,
-    staleTime: 30_000,
-  });
+  const instancesQuery = useQuery(
+    mihomoInstancesQueryOptions({
+      enabled: !!user,
+      staleTime: 30_000,
+    }),
+  );
 
   const instances = useMemo(
     () => instancesQuery.data?.items ?? [],

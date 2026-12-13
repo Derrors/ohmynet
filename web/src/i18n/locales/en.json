@@ -2962,5 +2962,17 @@
       "itemsCount": "{{count}} items",
       "truncated": "Truncated"
     }
+  },
+  "errorBoundary": {
+    "globalTitle": "Application encountered an unexpected error",
+    "globalDesc": "Try reloading the page or returning to the overview. If the problem persists, copy the error details below for troubleshooting.",
+    "routeTitle": "This page encountered an error",
+    "routeDesc": "The error is isolated to this page while navigation and other views remain available. You can retry this page, switch routes, or reload.",
+    "detailsSummary": "Error details",
+    "retry": "Retry",
+    "reload": "Reload page",
+    "goHome": "Back to overview",
+    "copyDetails": "Copy details",
+    "copied": "Copied"
   }
 }
