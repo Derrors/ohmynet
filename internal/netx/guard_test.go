@@ -1480,3 +1480,77 @@ func TestNetxICMPNeverUsesRawSocket(t *testing.T) {
 		})
 	}
 }
+
+// TestSystemHTTPClientCallerIsolationGuard 验证 M8 R1 M3 守卫要求：
+// netx.NewSystemHTTPClient 不绑定物理网卡且启用 ProxyFromEnvironment，全仓库生产代码中仅允许
+// internal/core/update 调用，其余任何包（含 cmd/ 与其他 internal/ 模块）引用均视为越权绕过。
+func TestSystemHTTPClientCallerIsolationGuard(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("unable to locate guard_test.go")
+	}
+	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
+	fset := token.NewFileSet()
+
+	allowedPrefix := filepath.ToSlash(filepath.Join(repoRoot, "internal", "core", "update")) + "/"
+	netxPrefix := filepath.ToSlash(filepath.Join(repoRoot, "internal", "netx")) + "/"
+
+	for _, dir := range []string{filepath.Join(repoRoot, "cmd"), filepath.Join(repoRoot, "internal")} {
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			slashPath := filepath.ToSlash(path)
+			if strings.HasPrefix(slashPath, allowedPrefix) || strings.HasPrefix(slashPath, netxPrefix) {
+				return nil
+			}
+			fileAST, parseErr := parser.ParseFile(fset, path, nil, 0)
+			if parseErr != nil {
+				t.Errorf("parse %s: %v", path, parseErr)
+				return nil
+			}
+			for _, v := range inspectForbiddenSystemHTTPClient(fset, fileAST) {
+				t.Errorf("%s: %s", path, v)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", dir, err)
+		}
+	}
+
+	// 负向自测：验证守卫能拦截非法直接调用与方法值逃逸。
+	badSources := []string{
+		`package ddns
+import "github.com/Derrors/ohmynet/internal/netx"
+func f(m *netx.Manager) { _ = m.NewSystemHTTPClient(netx.HTTPClientOptions{}) }`,
+		`package ddns
+import "github.com/Derrors/ohmynet/internal/netx"
+func f(m *netx.Manager) { fn := m.NewSystemHTTPClient; _ = fn }`,
+	}
+	for i, src := range badSources {
+		fs2 := token.NewFileSet()
+		af, err := parser.ParseFile(fs2, "bad.go", src, 0)
+		if err != nil {
+			t.Fatalf("parse bad case %d: %v", i, err)
+		}
+		if vs := inspectForbiddenSystemHTTPClient(fs2, af); len(vs) == 0 {
+			t.Fatalf("expected NewSystemHTTPClient guard violation for bad case %d, got none", i)
+		}
+	}
+}
+
+func inspectForbiddenSystemHTTPClient(fset *token.FileSet, fileAST *ast.File) []string {
+	var violations []string
+	ast.Inspect(fileAST, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && id.Name == "NewSystemHTTPClient" {
+			pos := fset.Position(id.Pos())
+			violations = append(violations, fmt.Sprintf("line %d: forbidden reference to netx.NewSystemHTTPClient outside internal/core/update", pos.Line))
+		}
+		return true
+	})
+	return violations
+}

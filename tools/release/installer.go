@@ -106,6 +106,7 @@ MAX_INFLATED_BYTES=536870912
 
 REQ_VERSION=''
 LISTEN_ADDR='127.0.0.1:8787'
+LISTEN_SPECIFIED=0
 FROM_DIR=''
 DO_UNINSTALL=0
 DO_PURGE=0
@@ -114,6 +115,7 @@ NO_START=0
 UPDATE_POLICY='check'
 ALLOW_DOWNGRADE=0
 RESTORE_SNAPSHOT=''
+FORCE_REINSTALL=0
 
 TMP_WORK=''
 
@@ -145,6 +147,7 @@ Options:
   --update-policy POLICY   Auto-update timer policy: off | check | auto (default: check)
   --allow-downgrade        Allow downgrading to an older version on re-run
   --restore-snapshot ID    Snapshot ID to restore when downgrading across DB schemas
+  --force-reinstall        Overwrite an existing binary whose version cannot be read (skips snapshot)
   --uninstall              Remove installed binary and units (keeps data, config, and user)
   --purge                  Also remove /var/lib/ohmynet, /etc/ohmynet, and ohmynet user
   --yes                    Confirm --purge non-interactively
@@ -163,6 +166,7 @@ parse_args() {
       --listen)
         [ $# -ge 2 ] || die "--listen requires an argument"
         LISTEN_ADDR="$2"
+        LISTEN_SPECIFIED=1
         shift 2
         ;;
       --from-dir)
@@ -198,6 +202,10 @@ parse_args() {
         ;;
       --allow-downgrade)
         ALLOW_DOWNGRADE=1
+        shift
+        ;;
+      --force-reinstall)
+        FORCE_REINSTALL=1
         shift
         ;;
       -h|--help)
@@ -577,6 +585,9 @@ EOF
     mv -f "${ENV_FILE}.tmp" "$ENV_FILE"
   else
     info "preserving existing config: $ENV_FILE"
+    if [ "$LISTEN_SPECIFIED" -eq 1 ]; then
+      info "note: --listen '$LISTEN_ADDR' ignored because $ENV_FILE already exists; edit $ENV_FILE and run 'systemctl restart ohmynet' to change listen address"
+    fi
   fi
 
   # Generate master.key only on first install; NEVER overwrite an existing master.key (M8 §3.4).
@@ -789,10 +800,15 @@ do_install() {
   ensure_user
   ensure_dirs_and_config
 
-  # 6. Fresh install vs re-run upgrade/downgrade (M8 §3.5).
+  # 6. Fresh install vs re-run upgrade/downgrade (M8 §3.5 / R1 S2).
   if [ -x "$BIN_PATH" ]; then
     cur_ver="$("$BIN_PATH" --version 2>/dev/null | awk '{print $NF}' || true)"
-    if [ -n "$cur_ver" ] && [ "$cur_ver" != "$M_VERSION" ]; then
+    if [ -z "$cur_ver" ]; then
+      if [ "$FORCE_REINSTALL" -ne 1 ]; then
+        die "existing $BIN_PATH found but failed to report its version; run '$0 --uninstall' first or pass '--force-reinstall' to overwrite without snapshot"
+      fi
+      info "warning: existing $BIN_PATH failed to report version; overwriting due to --force-reinstall"
+    elif [ "$cur_ver" != "$M_VERSION" ]; then
       info "existing ohmynet $cur_ver detected; delegating transition to $M_VERSION via 'update apply --from-dir'"
       "$BIN_PATH" update --help >/dev/null 2>&1 || die "existing $BIN_PATH does not support 'update apply'"
       set -- update apply \

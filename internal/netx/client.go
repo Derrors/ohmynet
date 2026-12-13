@@ -323,7 +323,15 @@ func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
 	return client
 }
 
-// NewSystemHTTPClient 构建遵循系统路由与系统 DNS 的常规出站 HTTP 客户端（不绑定物理网卡，供签名自更新等下载场景使用，M8 D4 §5.3）。
+// NewSystemHTTPClient 构建遵循系统路由与系统 DNS 的常规出站 HTTP 客户端（不绑定物理网卡）。
+//
+// 安全边界（M8 D4 §5.3 / R1 M3）：
+//   - 本构造函数受 internal/netx/guard_test.go AST 守卫严格限制，全仓库生产代码中仅允许
+//     internal/core/update 调用（用于签名自更新下载与本机健康检查），禁止任何业务探测或
+//     常规网络模块调用以绕开物理网卡绑定约束；
+//   - 本客户端显式启用 http.ProxyFromEnvironment：一方面签名自更新下载的所有清单与归档均
+//     受内置 Ed25519 公钥签名与 SHA-256 严格校验，代理无法篡改交付内容；另一方面在中国大陆
+//     家庭网络环境下访问 GitHub Releases 往往依赖环境代理。
 func (m *Manager) NewSystemHTTPClient(opts HTTPClientOptions) *http.Client {
 	timeout := opts.Timeout
 	if timeout <= 0 {
