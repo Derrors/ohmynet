@@ -4,7 +4,7 @@
  * Adapted: uses local /topojson/countries-110m.json, ThemeProvider, react-i18next.
  */
 
-import { useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import {
   ComposableMap,
   Geographies,
@@ -25,6 +25,25 @@ interface WorldTrafficMapProps {
 }
 
 const GEO_URL = "/topojson/countries-110m.json";
+const MAP_PROJECTION_CONFIG = {
+  scale: 150,
+  center: [0, 40] as [number, number],
+};
+const MAP_STYLE = { width: "100%", height: "100%" } as const;
+const TOOLTIP_POSITION_STYLE = {
+  left: "50%",
+  top: "16px",
+  transform: "translateX(-50%)",
+} as const;
+const GEO_BASE_STYLE = {
+  outline: "none",
+  transition: "fill 200ms ease",
+} as const;
+const GEO_INTERACTIVE_STYLE = {
+  outline: "none",
+  transition: "fill 200ms ease",
+  cursor: "pointer",
+} as const;
 
 const COUNTRY_NAME_MAPPING: Record<string, string> = {
   US: "United States of America",
@@ -70,19 +89,105 @@ interface GeoFeatureLike {
   };
 }
 
+interface TooltipData {
+  country: string;
+  traffic: number;
+  download: number;
+  upload: number;
+  connections: number;
+}
+
+interface WorldMapCanvasProps {
+  countryMap: ReadonlyMap<string, CountryStats>;
+  colorScale: (value: number) => string;
+  noDataColor: string;
+  strokeColor: string;
+  onHoverCountry: (stats: CountryStats) => void;
+  onLeaveCountry: () => void;
+}
+
+function lookupCountryStats(
+  countryMap: ReadonlyMap<string, CountryStats>,
+  geo: GeoFeatureLike,
+): CountryStats | undefined {
+  const geoName = geo.properties?.name ?? "";
+  const isoCode = geo.properties?.ISO_A2 || geo.properties?.iso_a2 || "";
+  return (
+    (isoCode ? countryMap.get(isoCode) : undefined) ?? countryMap.get(geoName)
+  );
+}
+
+/**
+ * 隔离地图投影与全部国家路径到独立 memo 子组件：
+ * 悬停高亮改由 CSS hover 处理，鼠标移动更新外层 Tooltip 时不再重新投影 Geographies。
+ */
+const WorldMapCanvas = memo(function WorldMapCanvas({
+  countryMap,
+  colorScale,
+  noDataColor,
+  strokeColor,
+  onHoverCountry,
+  onLeaveCountry,
+}: WorldMapCanvasProps) {
+  return (
+    <ComposableMap
+      projection="geoMercator"
+      projectionConfig={MAP_PROJECTION_CONFIG}
+      style={MAP_STYLE}
+    >
+      <ZoomableGroup>
+        <Geographies geography={GEO_URL}>
+          {({ geographies }) =>
+            geographies.map((geo) => {
+              const featureLike: GeoFeatureLike = {
+                rsmKey: geo.rsmKey,
+                properties:
+                  (geo.properties as GeoFeatureLike["properties"]) ?? {},
+              };
+              const stats = lookupCountryStats(countryMap, featureLike);
+              const hasTraffic = Boolean(
+                stats &&
+                  stats.country !== "LOCAL" &&
+                  stats.country !== "Unknown" &&
+                  stats.country !== "UNKNOWN",
+              );
+              const fillColor =
+                hasTraffic && stats
+                  ? colorScale(stats.totalDownload + stats.totalUpload)
+                  : noDataColor;
+              return (
+                <Geography
+                  key={geo.rsmKey}
+                  geography={geo}
+                  fill={fillColor}
+                  stroke={strokeColor}
+                  strokeWidth={0.5}
+                  className={
+                    hasTraffic ? "hover:!fill-[#f59e0b]" : undefined
+                  }
+                  style={hasTraffic ? GEO_INTERACTIVE_STYLE : GEO_BASE_STYLE}
+                  onMouseEnter={
+                    hasTraffic && stats
+                      ? () => onHoverCountry(stats)
+                      : undefined
+                  }
+                  onMouseLeave={hasTraffic ? onLeaveCountry : undefined}
+                />
+              );
+            })
+          }
+        </Geographies>
+      </ZoomableGroup>
+    </ComposableMap>
+  );
+});
+
 export function WorldTrafficMap({ data }: WorldTrafficMapProps) {
   const { t } = useTranslation();
   const { resolvedTheme } = useTheme();
   const mapTheme = resolvedTheme === "dark" ? MAP_THEME.dark : MAP_THEME.light;
   const countryName = useCountryName();
-  const [hoveredCountry, setHoveredCountry] = useState<string | null>(null);
-  const [tooltipData, setTooltipData] = useState<{
-    country: string;
-    traffic: number;
-    download: number;
-    upload: number;
-    connections: number;
-  } | null>(null);
+  const [tooltipData, setTooltipData] = useState<TooltipData | null>(null);
 
   const maxTraffic = useMemo(() => {
     if (!data || data.length === 0) return 1;
@@ -90,9 +195,10 @@ export function WorldTrafficMap({ data }: WorldTrafficMapProps) {
   }, [data]);
 
   const colorScale = useMemo(() => {
-    return scaleLinear<string>()
+    const scale = scaleLinear<string>()
       .domain([0, maxTraffic * 0.1, maxTraffic * 0.5, maxTraffic])
       .range([...mapTheme.scale]);
+    return (value: number) => scale(value);
   }, [maxTraffic, mapTheme]);
 
   const countryMap = useMemo(() => {
@@ -108,28 +214,8 @@ export function WorldTrafficMap({ data }: WorldTrafficMapProps) {
     return map;
   }, [data]);
 
-  const lookupCountry = (geo: GeoFeatureLike): CountryStats | undefined => {
-    const geoName = geo.properties?.name ?? "";
-    const isoCode = geo.properties?.ISO_A2 || geo.properties?.iso_a2 || "";
-    return (isoCode ? countryMap.get(isoCode) : undefined) ?? countryMap.get(geoName);
-  };
-
-  const getFillColor = (geo: GeoFeatureLike) => {
-    const countryData = lookupCountry(geo);
-    if (
-      countryData &&
-      countryData.country !== "LOCAL" &&
-      countryData.country !== "Unknown" &&
-      countryData.country !== "UNKNOWN"
-    ) {
-      return colorScale(countryData.totalDownload + countryData.totalUpload);
-    }
-    return mapTheme.noData;
-  };
-
-  const handleMouseEnter = (geo: GeoFeatureLike) => {
-    const countryData = lookupCountry(geo);
-    if (countryData && countryData.country !== "LOCAL") {
+  const handleHoverCountry = useCallback(
+    (countryData: CountryStats) => {
       setTooltipData({
         country: countryName(countryData.country),
         traffic: countryData.totalDownload + countryData.totalUpload,
@@ -137,14 +223,32 @@ export function WorldTrafficMap({ data }: WorldTrafficMapProps) {
         upload: countryData.totalUpload,
         connections: countryData.totalConnections,
       });
-      setHoveredCountry(geo.properties?.name ?? null);
-    }
-  };
+    },
+    [countryName],
+  );
 
-  const handleMouseLeave = () => {
-    setHoveredCountry(null);
+  const handleLeaveCountry = useCallback(() => {
     setTooltipData(null);
-  };
+  }, []);
+
+  const topCountries = useMemo(() => {
+    if (!data || data.length === 0) return [];
+    return [...data]
+      .filter((c) => {
+        const code = (c.country || "").toUpperCase();
+        return (
+          code !== "" &&
+          code !== "LOCAL" &&
+          code !== "UNKNOWN" &&
+          code !== "XX" &&
+          code !== "PRIVATE"
+        );
+      })
+      .sort(
+        (a, b) => b.totalDownload + b.totalUpload - (a.totalDownload + a.totalUpload),
+      )
+      .slice(0, 5);
+  }, [data]);
 
   return (
     <Card className="border-border/50">
@@ -160,51 +264,19 @@ export function WorldTrafficMap({ data }: WorldTrafficMapProps) {
             <Info className="h-3 w-3" />
             {t("traffic.map.hoverHint")}
           </span>
-          <ComposableMap
-            projection="geoMercator"
-            projectionConfig={{ scale: 150, center: [0, 40] }}
-            style={{ width: "100%", height: "100%" }}
-          >
-            <ZoomableGroup>
-              <Geographies geography={GEO_URL}>
-                {({ geographies }) =>
-                  geographies.map((geo) => {
-                    const featureLike: GeoFeatureLike = {
-                      rsmKey: geo.rsmKey,
-                      properties:
-                        (geo.properties as GeoFeatureLike["properties"]) ?? {},
-                    };
-                    const isHovered =
-                      Boolean(hoveredCountry) &&
-                      hoveredCountry === featureLike.properties?.name;
-                    return (
-                      <Geography
-                        key={geo.rsmKey}
-                        geography={geo}
-                        fill={
-                          isHovered ? "#f59e0b" : getFillColor(featureLike)
-                        }
-                        stroke={mapTheme.stroke}
-                        strokeWidth={0.5}
-                        style={{
-                          outline: "none",
-                          transition: "fill 200ms ease",
-                          cursor: "pointer",
-                        }}
-                        onMouseEnter={() => handleMouseEnter(featureLike)}
-                        onMouseLeave={handleMouseLeave}
-                      />
-                    );
-                  })
-                }
-              </Geographies>
-            </ZoomableGroup>
-          </ComposableMap>
+          <WorldMapCanvas
+            countryMap={countryMap}
+            colorScale={colorScale}
+            noDataColor={mapTheme.noData}
+            strokeColor={mapTheme.stroke}
+            onHoverCountry={handleHoverCountry}
+            onLeaveCountry={handleLeaveCountry}
+          />
 
           {tooltipData && (
             <div
               className="absolute z-50 pointer-events-none"
-              style={{ left: "50%", top: "16px", transform: "translateX(-50%)" }}
+              style={TOOLTIP_POSITION_STYLE}
             >
               <div className="bg-popover/95 border border-border px-4 py-3 rounded-lg shadow-lg min-w-[200px]">
                 <p className="font-semibold text-sm mb-2">
@@ -260,49 +332,21 @@ export function WorldTrafficMap({ data }: WorldTrafficMapProps) {
             <span>{t("traffic.map.high")}</span>
           </div>
 
-          {data.length > 0 && (
+          {topCountries.length > 0 && (
             <div className="flex flex-wrap items-center gap-3">
-              {[...data]
-                .filter((c) => {
-                  const code = (c.country || "").toUpperCase();
-                  return (
-                    code !== "" &&
-                    code !== "UN" &&
-                    code !== "UNKNOWN" &&
-                    code !== "LOCAL" &&
-                    code !== "PRIVATE" &&
-                    code !== "RESERVED"
-                  );
-                })
-                .sort(
-                  (a, b) =>
-                    b.totalDownload +
-                    b.totalUpload -
-                    (a.totalDownload + a.totalUpload),
-                )
-                .slice(0, 5)
-                .map((c, idx) => (
-                  <span
-                    key={c.country}
-                    className="inline-flex items-center gap-1 tabular-nums"
-                  >
-                    <span
-                      className="w-1.5 h-1.5 rounded-full shrink-0"
-                      style={{
-                        backgroundColor:
-                          mapTheme.scale[
-                            Math.max(0, mapTheme.scale.length - 1 - Math.min(idx, mapTheme.scale.length - 1))
-                          ],
-                      }}
-                    />
-                    <span className="text-foreground/90">
-                      {countryName(c.country) || c.countryName}
-                    </span>
-                    <span className="font-medium text-foreground">
-                      {formatBytes(c.totalDownload + c.totalUpload)}
-                    </span>
+              {topCountries.map((country) => (
+                <span
+                  key={country.country}
+                  className="inline-flex items-center gap-1 tabular-nums"
+                >
+                  <span className="font-medium text-foreground">
+                    {countryName(country.country)}
                   </span>
-                ))}
+                  <span>
+                    {formatBytes(country.totalDownload + country.totalUpload)}
+                  </span>
+                </span>
+              ))}
             </div>
           )}
         </div>

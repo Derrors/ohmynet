@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { lazy, Suspense, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -17,18 +17,9 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Legend,
-  Line,
-  LineChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
+import type { RawChartDatum } from "./link-diagnostics-charts";
+
+const LinkDiagnosticsCharts = lazy(() => import("./link-diagnostics-charts"));
 import {
   api,
   type FrpServerStatus,
@@ -245,41 +236,6 @@ function PathStatusCell({
       )}
     </div>
   );
-}
-
-interface RawChartDatum {
-  label: string;
-  at: string;
-  ok: boolean;
-  total_ms: number;
-  dns_ms: number;
-  connect_ms: number;
-  tls_ms: number;
-  ttfb_ms: number;
-  http_status: number;
-  error_category: string;
-}
-
-function CustomLatencyDot(props: {
-  cx?: number;
-  cy?: number;
-  payload?: RawChartDatum;
-}) {
-  const { cx, cy, payload } = props;
-  if (cx === undefined || cy === undefined || !payload) return null;
-  if (!payload.ok) {
-    return (
-      <circle
-        cx={cx}
-        cy={cy}
-        r={4.5}
-        fill="#e11d48"
-        stroke="#ffffff"
-        strokeWidth={1.5}
-      />
-    );
-  }
-  return <circle cx={cx} cy={cy} r={2.5} fill="#10b981" />;
 }
 
 export function LinkDiagnosticsPage() {
@@ -1025,120 +981,23 @@ export function LinkDiagnosticsPage() {
                 <Loader2 className="w-4 h-4 animate-spin" />
                 <span>{t("linkDiag.loading")}</span>
               </div>
-            ) : samplesQuery.data?.resolution === "hourly" ? (
-              hourlyPoints.length === 0 ? (
-                <p className="text-sm text-muted-foreground py-8 text-center">
-                  {t("linkDiag.detail.noSamples")}
-                </p>
-              ) : (
-                <div className="space-y-2">
-                  <h3 className="text-sm font-medium">
-                    {t("linkDiag.detail.hourlyLatencyChart")}
-                  </h3>
-                  <div className="h-64 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <LineChart data={hourlyPoints}>
-                        <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
-                        <XAxis dataKey="label" tick={{ fontSize: 11 }} />
-                        <YAxis tick={{ fontSize: 11 }} unit="ms" />
-                        <Tooltip />
-                        <Legend />
-                        <Line
-                          type="monotone"
-                          dataKey="p50_ms"
-                          name="p50 (ms)"
-                          stroke="#10b981"
-                          strokeWidth={2}
-                          dot={false}
-                        />
-                        <Line
-                          type="monotone"
-                          dataKey="p95_ms"
-                          name="p95 (ms)"
-                          stroke="#f59e0b"
-                          strokeWidth={2}
-                          dot={false}
-                        />
-                      </LineChart>
-                    </ResponsiveContainer>
-                  </div>
-                </div>
-              )
-            ) : rawPoints.length === 0 ? (
-              <p className="text-sm text-muted-foreground py-8 text-center">
-                {t("linkDiag.detail.noSamples")}
-              </p>
             ) : (
-              <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-                <div className="space-y-2">
-                  <h3 className="text-sm font-medium">
-                    {t("linkDiag.detail.latencyChart")}
-                  </h3>
-                  <div className="h-64 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <LineChart data={rawPoints}>
-                        <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
-                        <XAxis dataKey="label" tick={{ fontSize: 11 }} />
-                        <YAxis tick={{ fontSize: 11 }} unit="ms" />
-                        <Tooltip />
-                        <Line
-                          type="monotone"
-                          dataKey="total_ms"
-                          name={t("linkDiag.detail.totalMs")}
-                          stroke="#3b82f6"
-                          strokeWidth={2}
-                          dot={<CustomLatencyDot />}
-                        />
-                      </LineChart>
-                    </ResponsiveContainer>
+              <Suspense
+                fallback={
+                  <div className="h-56 flex items-center justify-center text-sm text-muted-foreground gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>{t("linkDiag.loading")}</span>
                   </div>
-                </div>
-
-                <div className="space-y-2">
-                  <h3 className="text-sm font-medium">
-                    {t("linkDiag.detail.stageChart")}
-                  </h3>
-                  <div className="h-64 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={stageBarData}>
-                        <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
-                        <XAxis dataKey="label" tick={{ fontSize: 11 }} />
-                        <YAxis tick={{ fontSize: 11 }} unit="ms" />
-                        <Tooltip />
-                        <Legend />
-                        <Bar
-                          dataKey="dns_ms"
-                          stackId="stages"
-                          name="DNS"
-                          fill="#6366f1"
-                        />
-                        <Bar
-                          dataKey="connect_ms"
-                          stackId="stages"
-                          name={
-                            activeDetailPath === "proxy"
-                              ? t("linkDiag.detail.stageProxyConnect")
-                              : t("linkDiag.detail.stageConnect")
-                          }
-                          fill="#10b981"
-                        />
-                        <Bar
-                          dataKey="tls_ms"
-                          stackId="stages"
-                          name="TLS"
-                          fill="#f59e0b"
-                        />
-                        <Bar
-                          dataKey="ttfb_ms"
-                          stackId="stages"
-                          name="TTFB"
-                          fill="#ec4899"
-                        />
-                      </BarChart>
-                    </ResponsiveContainer>
-                  </div>
-                </div>
-              </div>
+                }
+              >
+                <LinkDiagnosticsCharts
+                  resolution={samplesQuery.data?.resolution}
+                  activeDetailPath={activeDetailPath}
+                  hourlyPoints={hourlyPoints}
+                  rawPoints={rawPoints}
+                  stageBarData={stageBarData}
+                />
+              </Suspense>
             )}
           </CardContent>
         </Card>

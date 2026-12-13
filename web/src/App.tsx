@@ -12,7 +12,13 @@ import { ErrorBoundary } from "@/components/error-boundary";
 import { ThemeProvider } from "@/components/providers/theme-provider";
 import { Toaster } from "@/components/ui/sonner";
 import { AuthProvider, useAuth } from "@/lib/auth";
-import { AppShell } from "@/components/layout/app-shell";
+
+// 鉴权外壳按需懒加载，使未登录时的 /login 与 /setup 首屏无需下载导航栏和侧边栏代码
+const AppShell = lazy(() =>
+  import("@/components/layout/app-shell").then((m) => ({
+    default: m.AppShell,
+  })),
+);
 
 // 全部路由页面均按需懒加载，保持首屏（登录/概览）体积满足 M2b §7 预算
 const SetupPage = lazy(() =>
@@ -217,7 +223,9 @@ export function AppRoutes() {
         path="/"
         element={
           <ProtectedRoute>
-            <AppShell />
+            <Suspense fallback={<FullScreenLoading />}>
+              <AppShell />
+            </Suspense>
           </ProtectedRoute>
         }
       >

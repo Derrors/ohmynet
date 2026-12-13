@@ -60,6 +60,12 @@ interface InteractiveRuleStatsProps {
 }
 
 
+const RULE_BAR_MARGIN = { top: 5, right: 60, left: 0, bottom: 5 };
+const RULE_X_TICK = { fill: "#888888", fontSize: 10 };
+const RULE_Y_TICK = { fontSize: 10, fill: "currentColor" };
+const RULE_TOOLTIP_CURSOR = { fill: "rgba(128, 128, 128, 0.1)" };
+const RULE_BAR_RADIUS: [number, number, number, number] = [0, 4, 4, 0];
+
 interface RuleChartItem {
   name: string;
   rawName: string;
@@ -607,7 +613,7 @@ export function InteractiveRuleStats({
                   <BarChart
                     data={domainChartData}
                     layout="vertical"
-                    margin={{ top: 5, right: 60, left: 0, bottom: 5 }}
+                    margin={RULE_BAR_MARGIN}
                   >
                     <CartesianGrid
                       strokeDasharray="3 3"
@@ -618,7 +624,7 @@ export function InteractiveRuleStats({
                     <XAxis
                       type="number"
                       tickFormatter={(value) => formatBytes(Number(value), 0)}
-                      tick={{ fill: "#888888", fontSize: 10 }}
+                      tick={RULE_X_TICK}
                       tickLine={false}
                       axisLine={false}
                     />
@@ -626,12 +632,12 @@ export function InteractiveRuleStats({
                       type="category"
                       dataKey="name"
                       width={120}
-                      tick={{ fontSize: 10, fill: "currentColor" }}
+                      tick={RULE_Y_TICK}
                       tickLine={false}
                       axisLine={false}
                     />
                     <RechartsTooltip
-                      cursor={{ fill: "rgba(128, 128, 128, 0.1)" }}
+                      cursor={RULE_TOOLTIP_CURSOR}
                       content={({ active, payload }) => {
                         if (!active || !payload?.length) return null;
                         const item = payload[0].payload as (typeof domainChartData)[number];
@@ -677,7 +683,7 @@ export function InteractiveRuleStats({
                     />
                     <Bar
                       dataKey="total"
-                      radius={[0, 4, 4, 0]}
+                      radius={RULE_BAR_RADIUS}
                       maxBarSize={24}
                       isAnimationActive={false}
                     >

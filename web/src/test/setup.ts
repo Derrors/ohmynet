@@ -1,6 +1,13 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach } from "vitest";
 import { cleanup } from "@testing-library/react";
+import i18n from "@/i18n";
+import zh from "@/i18n/locales/zh.json";
+import en from "@/i18n/locales/en.json";
+
+// 测试环境同步预加载中英文词典，确保所有单测渲染无异步等待或闪现翻译键。
+i18n.addResourceBundle("zh", "translation", zh, true, true);
+i18n.addResourceBundle("en", "translation", en, true, true);
 
 afterEach(() => {
   cleanup();

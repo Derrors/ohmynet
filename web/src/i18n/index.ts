@@ -1,6 +1,5 @@
 import i18n, { type BackendModule } from "i18next";
 import { initReactI18next } from "react-i18next";
-import zh from "./locales/zh.json";
 
 export const LANGUAGE_STORAGE_KEY = "ohmynet-lang";
 export type SupportedLanguage = "zh" | "en";
@@ -23,39 +22,37 @@ function detectInitialLanguage(): SupportedLanguage {
   return "zh";
 }
 
-// 英文词典按需动态导入，避免在默认中文首屏包中同时打包两份完整语言包。
+// 中文与英文词典均按需动态导入，避免将 ~46 KB gzip 的词典静态打入首屏 entry chunk。
 const lazyLocaleBackend: BackendModule = {
   type: "backend",
   init() {
     // no-op
   },
   read(language, _namespace, callback) {
-    if (language === "en") {
-      import("./locales/en.json")
-        .then((mod) => callback(null, mod.default))
-        .catch((err: unknown) =>
-          callback(err instanceof Error ? err : new Error(String(err)), null),
-        );
-      return;
-    }
-    callback(null, zh);
+    const loader =
+      language === "en"
+        ? () => import("./locales/en.json")
+        : () => import("./locales/zh.json");
+    loader()
+      .then((mod) => callback(null, mod.default))
+      .catch((err: unknown) =>
+        callback(err instanceof Error ? err : new Error(String(err)), null),
+      );
   },
 };
 
-void i18n
+export const i18nReady: Promise<void> = i18n
   .use(lazyLocaleBackend)
   .use(initReactI18next)
   .init({
     partialBundledLanguages: true,
-    resources: {
-      zh: { translation: zh },
-    },
     lng: detectInitialLanguage(),
     fallbackLng: "zh",
     interpolation: {
       escapeValue: false,
     },
-  });
+  })
+  .then(() => undefined);
 
 export function setAppLanguage(lang: SupportedLanguage) {
   void i18n.changeLanguage(lang);

@@ -79,6 +79,10 @@ interface InteractiveDeviceStatsProps {
 }
 
 const DEVICE_DETAIL_WS_MIN_PUSH_MS = 3_000;
+const DEVICE_BAR_MARGIN = { left: 0, right: 60, top: 5, bottom: 5 };
+const DEVICE_Y_TICK = { fontSize: 11 };
+const DEVICE_TOOLTIP_CURSOR = { fill: "rgba(128, 128, 128, 0.1)" };
+const DEVICE_BAR_RADIUS: [number, number, number, number] = [0, 4, 4, 0];
 
 function renderBarLabel(props: {
   x?: number | string;
@@ -648,19 +652,19 @@ export function InteractiveDeviceStats({
                   <BarChart
                     data={domainChartData}
                     layout="vertical"
-                    margin={{ left: 0, right: 60, top: 5, bottom: 5 }}
+                    margin={DEVICE_BAR_MARGIN}
                   >
                     <XAxis type="number" hide />
                     <YAxis
                       type="category"
                       dataKey="name"
                       width={100}
-                      tick={{ fontSize: 11 }}
+                      tick={DEVICE_Y_TICK}
                       tickLine={false}
                       axisLine={false}
                     />
                     <RechartsTooltip
-                      cursor={{ fill: "rgba(128, 128, 128, 0.1)" }}
+                      cursor={DEVICE_TOOLTIP_CURSOR}
                       content={({ active, payload }) => {
                         if (!active || !payload?.length) return null;
                         const item = payload[0].payload as (typeof domainChartData)[number];
@@ -709,7 +713,7 @@ export function InteractiveDeviceStats({
                     />
                     <Bar
                       dataKey="total"
-                      radius={[0, 4, 4, 0]}
+                      radius={DEVICE_BAR_RADIUS}
                       maxBarSize={24}
                       isAnimationActive={false}
                     >
