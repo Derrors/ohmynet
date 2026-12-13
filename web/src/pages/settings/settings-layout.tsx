@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import {
   Activity,
   Cloud,
+  Info,
   KeyRound,
   Palette,
   Radar,
@@ -32,6 +33,7 @@ const SETTINGS_TABS: SettingsTab[] = [
   { id: "mcp", to: "/settings/mcp", icon: Terminal, adminOnly: true },
   { id: "audit", to: "/settings/audit", icon: ScrollText },
   { id: "appearance", to: "/settings/appearance", icon: Palette },
+  { id: "about", to: "/settings/about", icon: Info },
 ];
 
 export function SettingsLayout() {

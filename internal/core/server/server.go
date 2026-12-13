@@ -76,6 +76,7 @@ const (
 
 // Services 聚合核心子服务与业务模块，供路由注册与生命周期调度使用。
 type Services struct {
+	DataRootDir   string
 	Audit         *audit.Service
 	Auth          *auth.Service
 	Secret        *secret.Service
@@ -895,6 +896,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	}
 
 	return &Services{
+		DataRootDir:   dataRootDir,
 		Audit:         auditSvc,
 		Auth:          authSvc,
 		Secret:        secretSvc,
@@ -1055,6 +1057,7 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 	if svcs.MCP != nil {
 		svcs.MCP.RegisterRoutes(se)
 	}
+	registerUpdateStatusRoutes(se, svcs)
 
 	if webFS != nil {
 		se.Router.GET("/{path...}", spaHandler(webFS))
