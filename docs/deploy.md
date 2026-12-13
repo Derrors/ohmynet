@@ -109,7 +109,7 @@ sudo systemctl restart ohmynet.service
 
 ### 2.1 准备与启动
 
-`deploy/docker-compose.yml` 提供了推荐的加固配置（镜像以非 root 用户 `1000:1000` 运行，启用 `read_only: true`、`cap_drop: [ALL]`、`cap_add: [NET_BIND_SERVICE]`、`no-new-privileges:true` 及 `tmpfs: [/tmp]`）：
+`deploy/docker-compose.yml` 提供了推荐的加固配置（镜像以非 root 用户 `1000:1000` 运行，启用 `read_only: true`、`cap_drop: [ALL]`、`cap_add: [NET_BIND_SERVICE]`、`security_opt: [no-new-privileges:true]` 及 `tmpfs: [/tmp]`）：
 
 ```bash
 mkdir -p ohmynet/data
@@ -150,16 +150,21 @@ services:
 docker compose up -d
 ```
 
-### 2.2 关于容器内低端口（`< 1024`）监听能力说明
+### 2.2 关于容器内低端口（`< 1024`）监听与 `ENTRYPOINT` 要求
 
-镜像内的 `/usr/local/bin/ohmynet` 已设置文件能力 `cap_net_bind_service=+ep`，但同时 `docker-compose.yml` 默认开启了 `security_opt: [no-new-privileges:true]` 与非 root 用户 `1000:1000`。
+镜像内 `/usr/local/bin/ohmynet` 已设置文件能力 `cap_net_bind_service=+ep`，构建阶段同时强制检查镜像不含任何 setuid/setgid 文件（`find / -xdev -perm /6000 -type f` 为空），并通过 **exec 形式**的 `ENTRYPOINT ["/usr/local/bin/ohmynet"]` 直接启动 PID 1。
 
-在 Linux 内核语义下，`no-new-privileges:true` 会阻止 `execve` 时提升文件能力：
+**重要约束**：请保持镜像默认的 exec 形式 `ENTRYPOINT`，**切勿在 Compose 或命令行中使用 shell 包装（如 `sh -c 'exec ...'`）或覆盖 `entrypoint`**。在 Linux 内核 `no_new_privs` 机制下，进程执行 `execve` 时的新 permitted 能力集合会被截断为「文件能力 ∩ 旧 permitted」：
 
-- **默认推荐**：控制面监听 `127.0.0.1:8787`（高端口），ingress 也监听高位端口（如 `:8443` / `:9443`）并由路由器端口转发 `443 -> 8443` 或通过 frpc 转发，无需任何特权端口能力，保持最严格的安全加固；
-- **如果必须在 `network_mode: host` 容器内直接监听 `< 1024`（如 `:443`）**：可二选一：
-  1. 在宿主机设置 `sysctl -w net.ipv4.ip_unprivileged_port_start=443`（可继续保留 `no-new-privileges:true`）；或
-  2. 移除 `security_opt: [no-new-privileges:true]`，使镜像内置的 `setcap cap_net_bind_service=+ep` 在 `cap_add: [NET_BIND_SERVICE]` 范围内生效。
+| 运行方式（UID `1000`，`cap_drop: [ALL]` + `cap_add: [NET_BIND_SERVICE]`，`ip_unprivileged_port_start=1024`） | `CapPrm` / `CapEff` | `NoNewPrivs` | ingress 绑定 `443` |
+|---|---|---|---|
+| **默认配置**：exec 形式 `ENTRYPOINT`，二进制带 `setcap`，开启 `no-new-privileges:true` | `0x400` | `1` | **成功** |
+| 经 `sh -c 'exec ...'` 中转，开启 `no-new-privileges:true` | `0` | `1` | **失败（EACCES）** |
+| 经 `sh` 中转，关闭 `no-new-privileges` | `0x400` | `0` | 成功 |
+
+标准 Docker（`runc`）在直接 `execve` PID 1 之前会保留 `cap_add` 授予的 `permitted=0x400`，因此默认配置在保持 `NoNewPrivs=1` 的同时可直接监听 `80` / `443`；若中间经过不含 `setcap` 的 `sh`，旧 `permitted` 会被清零，随后的 `ohmynet` 在 `NoNewPrivs=1` 下便无法恢复 `CAP_NET_BIND_SERVICE`。
+
+> **排障说明**：如果日志提示绑定 `< 1024` 端口收到 `EACCES`，请先检查 Compose 配置是否包含 `cap_add: [NET_BIND_SERVICE]` 且未覆盖/用 shell 包装 `entrypoint`。如受限于个别非 `runc` 容器运行时仍无法在 `no-new-privileges:true` 下获得文件能力，可作为排障手段二选一：（1）在宿主机放宽 `sysctl -w net.ipv4.ip_unprivileged_port_start=443`（继续保留 `no-new-privileges:true`）；或（2）在 Compose 中去掉 `security_opt: [no-new-privileges:true]`（此时仍受 `cap_drop: [ALL]`、只读根文件系统及构建期零 setuid/setgid 约束保护）。
 
 ### 2.3 容器升级方式
 

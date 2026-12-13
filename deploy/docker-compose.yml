@@ -1,5 +1,7 @@
 # ohmynet Docker Compose 部署模板（参考 docs/design.md §8.2 与 docs/deploy.md）
 # 升级方式：更改 OHMYNET_VERSION 或 image 标签后拉取并重建容器；容器内执行 ohmynet update 会被拒绝。
+# 注意：镜像使用 exec 形式 ENTRYPOINT ["/usr/local/bin/ohmynet"] 配合二进制上的 cap_net_bind_service
+# 文件能力，在开启 no-new-privileges:true 时仍可绑定 80/443；请勿用 shell 包装或覆盖 entrypoint。
 # 本地开发与测试请勿直接运行 host 网络容器。
 services:
   ohmynet:

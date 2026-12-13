@@ -63,7 +63,8 @@ RUN apk add --no-cache ca-certificates tzdata libcap-setcap \
     && chown -R 1000:1000 /app \
     && chmod 0755 /usr/local/bin/ohmynet \
     && setcap cap_net_bind_service=+ep /usr/local/bin/ohmynet \
-    && apk del --no-network libcap-setcap
+    && apk del --no-network libcap-setcap \
+    && test -z "$(find / -xdev -perm /6000 -type f)"
 
 ENV OHMYNET_IN_CONTAINER=1
 

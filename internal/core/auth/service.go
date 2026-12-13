@@ -210,7 +210,9 @@ func (s *Service) EnsureSetupToken(_ context.Context, dataRootDir, httpAddr stri
 		setupURL = fmt.Sprintf("http://%s/setup", httpAddr)
 	}
 	readCmd := fmt.Sprintf("cat %s", tokenPath)
-	if strings.TrimSpace(os.Getenv("OHMYNET_IN_CONTAINER")) != "1" && strings.HasPrefix(filepath.Clean(tokenPath), "/var/lib/ohmynet") {
+	if isContainerEnv() {
+		readCmd = fmt.Sprintf("docker exec ohmynet cat %s (or on host: cat ./data/%s)", tokenPath, DefaultSetupTokenFilename)
+	} else if strings.HasPrefix(filepath.Clean(tokenPath), "/var/lib/ohmynet") {
 		readCmd = fmt.Sprintf("sudo cat %s", tokenPath)
 	}
 	logger.Info("ohmynet is not initialized; read the one-time setup token from file to create the first administrator",
@@ -220,6 +222,19 @@ func (s *Service) EnsureSetupToken(_ context.Context, dataRootDir, httpAddr stri
 	)
 
 	return token, tokenPath, nil
+}
+
+func isContainerEnv() bool {
+	if strings.TrimSpace(os.Getenv("OHMYNET_IN_CONTAINER")) == "1" {
+		return true
+	}
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		return true
+	}
+	if _, err := os.Stat("/run/.containerenv"); err == nil {
+		return true
+	}
+	return false
 }
 
 func writeTokenFile0600(path, content string) error {

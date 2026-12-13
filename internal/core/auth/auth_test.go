@@ -97,6 +97,25 @@ func TestFirstTimeSetupRequiresOneTimeToken(t *testing.T) {
 		t.Fatalf("expected startup log to mention token file path %q, got: %s", tokenPath, logBuf.String())
 	}
 
+	// 容器部署场景（S5）：日志读取提示应包含 docker exec 与宿主机 ./data 路径，且仍不含明文令牌。
+	t.Run("container read_command hint (M8 R1 S5)", func(t *testing.T) {
+		t.Setenv("OHMYNET_IN_CONTAINER", "1")
+		var cBuf bytes.Buffer
+		cLogger := slog.New(slog.NewTextHandler(&cBuf, nil))
+		tok2, _, err := authSvc.EnsureSetupToken(context.Background(), rootDir, "127.0.0.1:8787", cLogger)
+		if err != nil {
+			t.Fatalf("ensure setup token in container mode: %v", err)
+		}
+		if strings.Contains(cBuf.String(), tok2) {
+			t.Fatalf("container startup log leaked plaintext setup token")
+		}
+		if !strings.Contains(cBuf.String(), "docker exec ohmynet cat") || !strings.Contains(cBuf.String(), "./data/setup.token") {
+			t.Fatalf("expected container read_command hint in log, got: %s", cBuf.String())
+		}
+		// 恢复外层测试所需的 setupToken
+		setupToken = tok2
+	})
+
 	// 初始化前 status 返回 false，且响应不含令牌明文。
 	req := httptest.NewRequest(http.MethodGet, "/api/auth/status", nil)
 	rec := httptest.NewRecorder()
