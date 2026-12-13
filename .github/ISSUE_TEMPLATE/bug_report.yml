@@ -1,0 +1,56 @@
+name: Bug report / 问题反馈
+description: Report a defect in ohmynet or ohmynet-agent (反馈控制面或 VPS 伴生节点缺陷)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        English or Chinese reports are both welcome (中英文均可).
+        **Privacy reminder:** scrub real public IPs, personal domains, tokens, subscription URLs, and MAC addresses before submitting.
+        For security vulnerabilities, use [GitHub Security Advisories](https://github.com/Derrors/ohmynet/security/advisories/new) instead.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened? / 问题描述
+      description: Describe the unexpected behavior and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment mode / 部署方式
+      options:
+        - Native binary + systemd (install.sh)
+        - Docker Compose (network_mode: host)
+        - Built from source
+        - ohmynet-agent (VPS)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version & OS / 版本与系统环境
+      description: Output of `ohmynet --version` and `uname -a`
+      placeholder: e.g. v0.1.0 / Linux x86_64 (Debian 12)
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs or diagnostics / 脱敏日志或诊断输出
+      description: Paste relevant log lines after removing real IPs, domains, and credentials.
+      render: text

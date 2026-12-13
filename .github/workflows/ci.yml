@@ -39,7 +39,9 @@ jobs:
       - name: Test
         run: make test
 
-      - name: Build linux/amd64 and linux/arm64
+      - name: Build linux/amd64 and linux/arm64 (ohmynet + ohmynet-agent)
         run: |
           make build
           make build-arm64
+          make build-agent-amd64
+          make build-agent-arm64
