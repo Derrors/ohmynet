@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -409,19 +410,31 @@ func TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild(t *testing.T) {
 	}
 }
 
-// TestIngressInboundStatsInflightPreservedAcrossRouteDeletion 回归验证 M7 R1 S1：
+// TestIngressInboundStatsInflightPreservedAcrossRouteDeletion 回归验证 M7 R1 S1 / R2-M1：
 // 已删除或停用的路由上仍有慢响应 HTTP 在途请求时，即使期间发生多次 SwapDeltas 刷盘，
 // 计数桶也不会在请求结束前被回收，最终响应字节与状态码仍能完整入账。
 func TestIngressInboundStatsInflightPreservedAcrossRouteDeletion(t *testing.T) {
 	ctx := context.Background()
 	started := make(chan struct{})
+	var startOnce sync.Once
+	var upstreamHits atomic.Int64
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseUpstream := func() { releaseOnce.Do(func() { close(release) }) }
-	const slowBodySize = 777
+	const (
+		slowBodySize   = 777
+		testHeaderName = "X-M7-Test"
+		testHeaderVal  = "inflight-slow"
+	)
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(started)
+		// 严格过滤路径与测试标头，隔离宿主机本机端口探测（如本地端口监视器向新建 127.0.0.1 端口发 GET /）。
+		if r.URL.Path != "/slow" || r.Header.Get(testHeaderName) != testHeaderVal {
+			http.NotFound(w, r)
+			return
+		}
+		upstreamHits.Add(1)
+		startOnce.Do(func() { close(started) })
 		<-release
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(bytes.Repeat([]byte("S"), slowBodySize))
@@ -445,25 +458,38 @@ func TestIngressInboundStatsInflightPreservedAcrossRouteDeletion(t *testing.T) {
 	if err := env.svc.ReloadRoutes(ctx); err != nil {
 		t.Fatalf("reload slow route: %v", err)
 	}
-	// 清空启动探活可能产生的未匹配计数
+	// 清空前期无关增量
 	_ = env.svc.DrainInboundStats()
 
 	tlsCfg := &tls.Config{ServerName: "slow.example.com", RootCAs: pool, MinVersion: tls.VersionTLS12}
 	cli := makeHTTPSClient(env.directAddr, "slow.example.com", tlsCfg, nil)
 
-	respErrCh := make(chan error, 1)
+	targetKey := ingress.RouteCounterKey{RouteID: routeRec.ID, ListenerType: ingress.ListenerDirect}
+
+	type slowResult struct {
+		status int
+		bodyN  int
+		err    error
+	}
+	respCh := make(chan slowResult, 1)
 	go func() {
-		resp, err := cli.Get("https://slow.example.com/slow")
+		req, err := http.NewRequest(http.MethodGet, "https://slow.example.com/slow", nil)
 		if err != nil {
-			respErrCh <- err
+			respCh <- slowResult{err: err}
 			return
 		}
-		_, _ = io.ReadAll(resp.Body)
+		req.Header.Set(testHeaderName, testHeaderVal)
+		resp, err := cli.Do(req)
+		if err != nil {
+			respCh <- slowResult{err: err}
+			return
+		}
+		body, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		respErrCh <- nil
+		respCh <- slowResult{status: resp.StatusCode, bodyN: len(body), err: readErr}
 	}()
 
-	// 等待请求进入上游（此时已匹配路由，inflight == 1，尚未写出响应字节）
+	// 等待测试请求进入上游（此时已匹配路由，inflight == 1，尚未写出响应字节）
 	<-started
 
 	// 删除路由并重载路由表：该路由键立即失活（active[key] = false）
@@ -474,28 +500,49 @@ func TestIngressInboundStatsInflightPreservedAcrossRouteDeletion(t *testing.T) {
 		t.Fatalf("reload after delete: %v", err)
 	}
 
-	// 模拟 30s 定时刷盘触发两次 SwapDeltas：虽然增量为 0，但 inflight > 0 绝不能提前回收该桶！
-	if got := env.svc.DrainInboundStats(); len(got) != 0 {
-		t.Fatalf("expected 0 deltas while slow request is blocked before headers, got %+v", got)
+	// 模拟 30s 定时刷盘触发两次 SwapDeltas：只断言目标路由键当前无增量，且因 inflight > 0 绝不被提前回收。
+	if d := indexInboundDeltas(env.svc.DrainInboundStats()); d[targetKey] != (ingress.InboundRouteDelta{}) {
+		t.Fatalf("expected zero delta for target route while blocked before headers, got %+v", d[targetKey])
 	}
-	if got := env.svc.DrainInboundStats(); len(got) != 0 {
-		t.Fatalf("expected 0 deltas on second drain while still inflight, got %+v", got)
+	if d := indexInboundDeltas(env.svc.DrainInboundStats()); d[targetKey] != (ingress.InboundRouteDelta{}) {
+		t.Fatalf("expected zero delta for target route on second drain while still inflight, got %+v", d[targetKey])
 	}
 
 	// 放行慢响应并等待客户端收完
 	releaseUpstream()
-	if err := <-respErrCh; err != nil {
-		t.Fatalf("slow GET failed: %v", err)
+	res := <-respCh
+	if res.err != nil {
+		t.Fatalf("slow GET failed: %v", res.err)
+	}
+	if res.status != http.StatusOK || res.bodyN != slowBodySize {
+		t.Fatalf("slow GET response = (status=%d, body=%d), want (200, %d)", res.status, res.bodyN, slowBodySize)
+	}
+	if hits := upstreamHits.Load(); hits != 1 {
+		t.Fatalf("expected upstream to receive exactly 1 test request, got %d", hits)
 	}
 
-	// 下一次 Drain 必须完整收到在途请求的 1 次 200 与精确 777B 响应体
-	d := indexInboundDeltas(env.svc.DrainInboundStats())
-	got := d[ingress.RouteCounterKey{RouteID: routeRec.ID, ListenerType: ingress.ListenerDirect}]
-	if got.Requests != 1 || got.Status2xx != 1 || got.BytesOut != slowBodySize {
-		t.Fatalf("inflight request lost across route deletion: got %+v, want req=1 2xx=1 bytesOut=%d", got, slowBodySize)
+	// 客户端读完 777B 响应体后，服务端 defer(recordResponse) 可能与当前 goroutine 并发收尾；
+	// 在短窗口内累加目标路由键的 Drain 增量，断言最终精确为 req=1, 2xx=1, bytesOut=777。
+	var total ingress.InboundRouteDelta
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		d := indexInboundDeltas(env.svc.DrainInboundStats())
+		if cur, ok := d[targetKey]; ok {
+			total.Requests += cur.Requests
+			total.Status2xx += cur.Status2xx
+			total.BytesIn += cur.BytesIn
+			total.BytesOut += cur.BytesOut
+		}
+		if total.Requests >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	// 再 Drain 一次（此时 inflight==0, activeWS==0, delta==0）：应完成回收，返回空
-	if after := env.svc.DrainInboundStats(); len(after) != 0 {
-		t.Fatalf("expected 0 deltas after recycle, got %+v", after)
+	if total.Requests != 1 || total.Status2xx != 1 || total.BytesOut != slowBodySize {
+		t.Fatalf("inflight request lost across route deletion: got %+v, want req=1 2xx=1 bytesOut=%d", total, slowBodySize)
+	}
+	// 再 Drain 一次（此时 inflight==0, activeWS==0, delta==0）：目标键应已完成回收且无多余增量。
+	if after := indexInboundDeltas(env.svc.DrainInboundStats()); after[targetKey] != (ingress.InboundRouteDelta{}) {
+		t.Fatalf("expected zero delta for target route after recycle, got %+v", after[targetKey])
 	}
 }
