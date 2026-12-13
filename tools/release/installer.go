@@ -89,7 +89,7 @@ const installerPOSIXTemplate = `#!/bin/sh
 set -eu
 
 PUBLISHER='__OHMYNET_PUBLISHER__'
-PUBLIC_KEYS_HEX='__OHMYNET_PUBLIC_KEYS_HEX__'
+# Pinned Ed25519 public keys (hex): __OHMYNET_PUBLIC_KEYS_HEX__
 
 BIN_PATH='/usr/local/bin/ohmynet'
 SHARE_DIR='/usr/local/share/ohmynet'
