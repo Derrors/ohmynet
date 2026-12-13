@@ -395,19 +395,88 @@ type Adapter interface {
 
 ## 8. 部署
 
+两种部署方式，功能相同（M8）。
+
+### 8.1 install.sh（原生二进制 + systemd 系统服务）
+
+- **发布物**：每个版本的 GitHub Release 包含以下文件。
+  - `ohmynet_<version>_linux_{amd64,arm64}.tar.gz`：二进制，以及 LICENSE、NOTICE、第三方许可证清单；
+  - 每个目标平台一份签名清单 `manifest-<target>.json` 和对应的 `.sig`（Ed25519）；
+  - 独立的 `install.sh`：发版时写入发布者和公钥；
+  - `SHA256SUMS`。
+
+  源码树里的 `install.sh` 只输出提示，不能直接用来安装。
+- **安装**：`sudo sh install.sh [--version vX.Y.Z] [--listen ADDR] [--from-dir DIR]`。
+  - 依赖：curl 或 wget、OpenSSL 3、tar、systemd。
+  - 先校验清单签名和归档的 sha256，校验通过后才安装。
+  - `--from-dir` 用于离线安装：从本地目录读取发布物，签名照样要校验。
+- **布局**：
+  - 二进制：`/usr/local/bin/ohmynet`；
+  - 数据目录：`/var/lib/ohmynet`，权限 0700，`master.key` 也放在这里；
+  - 配置：`/etc/ohmynet/ohmynet.env`；
+  - 运行用户：系统用户 `ohmynet`；
+  - 安装回执：记录安装了哪些文件，卸载时据此删除。
+- **服务** `ohmynet.service`：
+  - 以 `User=ohmynet` 运行，只授予 `CAP_NET_BIND_SERVICE`。如果实测发现绑定物理网卡需要额外能力，在实施时提出，经审阅方确认后再加。
+  - 启用 `NoNewPrivileges`、`ProtectSystem=strict`、`PrivateTmp`。
+  - `ReadWritePaths` 只包含数据目录，以及用 drop-in 声明的托管 mihomo 配置目录。
+- **卸载**：`sudo sh install.sh --uninstall` 保留数据；加 `--purge` 才删除数据和配置。
+- **默认监听**仍是 `127.0.0.1:8787`。用 `--listen` 改为局域网地址时，必须满足下面的「首次设置保护」。
+
+### 8.2 Docker Compose（host 网络）
+
 ```yaml
 services:
   ohmynet:
-    image: ghcr.io/<owner>/ohmynet:<version>
+    image: ghcr.io/derrors/ohmynet:<version>
     network_mode: host          # ingress 监听、组播发现、读取邻居表都需要
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
     volumes:
       - ./data:/app/data
       - /path/to/mihomo/config:/mihomo   # 托管 mihomo 配置
     environment:
       - OHMYNET_MASTER_KEY_FILE=/app/data/master.key
+    command: ["serve", "--http", "127.0.0.1:8787", "--dir", "/app/data"]
 ```
 
-运行时需要的能力：读取 netlink 邻居表；绑定源地址发送组播。不需要 `NET_ADMIN`（TUN 仍由 mihomo 容器负责）。
+升级方式是更换镜像 tag。在容器内运行 `ohmynet update` 会拒绝执行，并提示改用新镜像。
+
+### 8.3 升级：签名自更新
+
+- **命令**：`ohmynet update check|apply|status`。
+  - 必须以 root 身份运行，可以手动 sudo，也可以由 `ohmynet-update.timer` 定时执行。
+  - Web 服务本身不联网检查更新，也不提权，只展示 timer 写下的状态。
+- **策略**：`off` / `check` / `auto`，默认 `check`，即每天检查一次，只提示，不安装。
+- **校验**：
+  - 清单的 Ed25519 签名：公钥在构建时内置，可以有多把，便于轮换；
+  - 发布者、版本、目标平台、大小、sha256 必须全部匹配；
+  - 只允许从 GitHub 的发布域名下载；
+  - 只升级不降级，降级必须显式指定参数。
+- **应用步骤**：
+  1. 停止服务；
+  2. 快照数据（`pb_data` 和 `traffic.db`）；
+  3. 原子替换二进制，并保留上一版；
+  4. 启动服务；
+  5. 健康检查：`/api/health` 返回的版本必须等于目标版本；
+  6. 健康检查失败时，自动回滚二进制和数据快照。
+- **跨数据结构版本降级**：必须同时恢复对应的数据快照。
+
+### 8.4 首次设置保护
+
+系统里还没有管理员时，`POST /api/auth/setup` **一律**要求一次性初始化令牌，来自回环地址的请求也不例外。原因：经 ingress 或内嵌 frpc 转发到本机的请求，来源地址都是回环地址。
+
+- 令牌在启动时生成，存放在数据目录下的 `setup.token` 文件中，权限 0600。
+- 日志只输出令牌文件的路径，**不输出令牌明文**。
+- setup 成功后删除令牌文件。
+- install.sh 安装完成后，提示用户用 `sudo cat` 读取令牌。
+
+### 8.5 运行时能力
+
+运行时需要的能力：读取 netlink 邻居表；绑定源地址发送组播。不需要 `NET_ADMIN`，TUN 仍由 mihomo 容器负责。
 
 ## 9. 仓库结构
 
@@ -457,6 +526,7 @@ ohmynet/
 | **M6c MCP server** | `ohmynet mcp` 子命令（stdio），只读工具：诊断、链路、流量、设备、暴露、审计 | 本地 AI 客户端能通过专用只读 token 查询；无任何写工具 |
 | **M6d 流量采集评估** | 评估自研采集与入站流量维度（ingress / frpc） | 输出评估报告与决定；如决定实施，另立阶段。结果：[评估报告](evaluations/m6d-traffic-collection.md)；用户决定（2026-12-13）入站维度与 500 ms 采样选项并入 M7，其余方式不采用 |
 | **M7 入站流量与采样间隔** | ingress / frpc 入站流量统计、存储、页面与 MCP 工具；mihomo 采样间隔可选 500 ms | 在隔离环境中用真实内嵌 frps + frpc 和 ingress 端到端跑通，统计字节与实际传输一致；不持久化访客 IP；本机白天只读复测 500 ms，下行捕获率相对同期 1 秒对照不低于 1 秒档 |
+| **M8 打包与部署** | install.sh（systemd 系统服务）、Docker Compose（host 网络）、签名发布物、`ohmynet update` 签名自更新、首次设置保护 | 在隔离环境（arm 上的普通容器）中，用测试密钥签名的本地发布物完成安装、升级、失败自动回滚、卸载；清单或二进制被篡改时拒绝安装；compose 配置校验通过。不对外发布。真实发布和在本机正式部署（M8-R）需要用户另行批准 |
 
 ## 11. 待定问题
 
@@ -464,5 +534,5 @@ ohmynet/
 2. ingress 的 IPv6 对外端口选哪个，需要先实测运营商封锁了哪些端口（由 netdiag 完成）。
 3. ~~VPS agent 与 ohmynet 之间的认证~~：已决定（2026-12-11）采用 TLS + SPKI 公钥固定 + 一次性配对码换 token，见 §5.7。
 4. 上游 neko-master 后续的改进如何跟进：记录移植基准版本（commit），定期比对上游变更，择需移植。
-5. 项目名称与 Docker 镜像名称。
+5. ~~项目名称与 Docker 镜像名称~~：已决定（2026-12-13）项目名为 `ohmynet`，镜像为 `ghcr.io/derrors/ohmynet`，部署方式见 §8。
 6. 设备在外网时如何拉取订阅：需要独立的监听、限流与访问控制设计，不能直接通过 Exposure 暴露管理监听。
