@@ -223,13 +223,15 @@ type consoleState struct {
 	ticketsByUser map[string][]string
 	ticketRate    map[string][]time.Time
 
-	wsMu           sync.Mutex
-	wsClosed       bool
-	wsNextID       uint64
-	wsClients      map[uint64]*consoleLogWSClient
-	wsRevokeGen    map[string]uint64
-	wsLatestTokKey map[string]string
-	wsWG           sync.WaitGroup
+	wsMu              sync.Mutex
+	wsClosed          bool
+	wsNextID          uint64
+	wsClients         map[uint64]*consoleLogWSClient
+	wsPendingConns    map[string]int // 握手进行中按用户预占的并发连接槽位，消除并发超限 TOCTOU
+	wsRevokeGen       map[string]uint64
+	wsLatestTokKey    map[string]string
+	wsAfterAcceptHook func(userID string)
+	wsWG              sync.WaitGroup
 }
 
 func newConsoleState() *consoleState {
@@ -242,6 +244,7 @@ func newConsoleState() *consoleState {
 		ticketsByUser:    make(map[string][]string),
 		ticketRate:       make(map[string][]time.Time),
 		wsClients:        make(map[uint64]*consoleLogWSClient),
+		wsPendingConns:   make(map[string]int),
 		wsRevokeGen:      make(map[string]uint64),
 		wsLatestTokKey:   make(map[string]string),
 	}
@@ -1332,6 +1335,17 @@ func (s *Service) closeConsoleLogsWS() {
 	s.console.wsWG.Wait()
 }
 
+// SetConsoleWSAfterAcceptHook 仅供测试在 websocket.Accept 完成、连接尚未登记进 wsClients 前注入同步点，
+// 用于确定性验证并发连接上限槽位预占与握手竞态。
+func (s *Service) SetConsoleWSAfterAcceptHook(fn func(userID string)) {
+	if s.console == nil {
+		return
+	}
+	s.console.wsMu.Lock()
+	s.console.wsAfterAcceptHook = fn
+	s.console.wsMu.Unlock()
+}
+
 // ServeConsoleLogsWS 处理 GET /api/proxy/instances/{id}/console/logs/ws 实时日志 WebSocket 握手与推送。
 func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, instanceID string) {
 	// 0. 立即从 URL 中剥离 ?ticket= 与禁止的 ?token=，避免落入 PocketBase 请求日志。
@@ -1400,7 +1414,8 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 		return
 	}
 	startGen := s.console.wsRevokeGen[tk.userID]
-	userConns := 0
+	afterAccept := s.console.wsAfterAcceptHook
+	userConns := s.console.wsPendingConns[tk.userID]
 	for _, cl := range s.console.wsClients {
 		if cl.userID == tk.userID {
 			userConns++
@@ -1411,7 +1426,29 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 		http.Error(w, "too many concurrent console log WebSocket connections for user", http.StatusTooManyRequests)
 		return
 	}
+	// 在 websocket.Accept 握手前原子预占并发槽位，消除并发超限握手短暂返回 101 的竞态。
+	s.console.wsPendingConns[tk.userID]++
 	s.console.wsMu.Unlock()
+
+	slotPending := true
+	releasePendingLocked := func() {
+		if !slotPending {
+			return
+		}
+		slotPending = false
+		if n := s.console.wsPendingConns[tk.userID] - 1; n <= 0 {
+			delete(s.console.wsPendingConns, tk.userID)
+		} else {
+			s.console.wsPendingConns[tk.userID] = n
+		}
+	}
+	defer func() {
+		if slotPending {
+			s.console.wsMu.Lock()
+			releasePendingLocked()
+			s.console.wsMu.Unlock()
+		}
+	}()
 
 	acceptOpts := &websocket.AcceptOptions{}
 	if matchedProto != "" {
@@ -1423,6 +1460,10 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 	}
 	conn.SetReadLimit(consoleLogWSReadLimitBytes)
 
+	if afterAccept != nil {
+		afterAccept(tk.userID)
+	}
+
 	connCtx, cancel := context.WithCancel(context.Background())
 	client := &consoleLogWSClient{
 		userID:   tk.userID,
@@ -1433,21 +1474,37 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 
 	s.console.wsMu.Lock()
 	if s.console.wsClosed {
+		releasePendingLocked()
 		s.console.wsMu.Unlock()
 		cancel()
 		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
 		return
 	}
 	if s.console.wsRevokeGen[tk.userID] != startGen {
+		releasePendingLocked()
 		s.console.wsMu.Unlock()
 		cancel()
 		_ = conn.Close(websocket.StatusCode(4003), "Session revoked")
 		return
 	}
 	if latest, ok := s.console.wsLatestTokKey[tk.userID]; ok && currentTokenKey != "" && latest != currentTokenKey {
+		releasePendingLocked()
 		s.console.wsMu.Unlock()
 		cancel()
 		_ = conn.Close(websocket.StatusCode(4003), "Session revoked")
+		return
+	}
+	releasePendingLocked()
+	userConns = 0
+	for _, cl := range s.console.wsClients {
+		if cl.userID == tk.userID {
+			userConns++
+		}
+	}
+	if userConns >= consoleLogMaxWSConnsPerUser {
+		s.console.wsMu.Unlock()
+		cancel()
+		_ = conn.Close(websocket.StatusPolicyViolation, "too many concurrent connections")
 		return
 	}
 	s.console.wsNextID++

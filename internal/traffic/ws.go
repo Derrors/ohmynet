@@ -187,6 +187,7 @@ type WSServer struct {
 	closed          bool
 	nextID          uint64
 	clients         map[uint64]*wsClient
+	pendingConns    map[string]int    // 握手进行中（websocket.Accept 至登记 clients 之间）按用户预占的并发连接槽位，消除并发超限 TOCTOU
 	revokeGen       map[string]uint64 // R1：每用户无条件吊销代数（如删号），防止握手与吊销竞态
 	latestTokenKey  map[string]string // R1：每用户最新已观测到的 tokenKey（登出/改密钩子写入）
 	afterAcceptHook func(userID string)
@@ -210,6 +211,7 @@ func newWSServer(svc *Service) *WSServer {
 		ticketsByUser:  make(map[string][]string),
 		ticketRate:     make(map[string][]time.Time),
 		clients:        make(map[uint64]*wsClient),
+		pendingConns:   make(map[string]int),
 		revokeGen:      make(map[string]uint64),
 		latestTokenKey: make(map[string]string),
 		lastPushAt:     make(map[string]time.Time),
@@ -482,7 +484,7 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	startGen := s.revokeGen[tk.userID]
 	afterAccept := s.afterAcceptHook
-	userConns := 0
+	userConns := s.pendingConns[tk.userID]
 	for _, cl := range s.clients {
 		if cl.userID == tk.userID {
 			userConns++
@@ -493,7 +495,29 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many concurrent WebSocket connections for user", http.StatusTooManyRequests)
 		return
 	}
+	// 在 websocket.Accept 握手前原子预占并发槽位，消除「刚发回 101 尚未登记进 clients 时超限握手也拿到 101」的竞态。
+	s.pendingConns[tk.userID]++
 	s.mu.Unlock()
+
+	slotPending := true
+	releasePendingLocked := func() {
+		if !slotPending {
+			return
+		}
+		slotPending = false
+		if n := s.pendingConns[tk.userID] - 1; n <= 0 {
+			delete(s.pendingConns, tk.userID)
+		} else {
+			s.pendingConns[tk.userID] = n
+		}
+	}
+	defer func() {
+		if slotPending {
+			s.mu.Lock()
+			releasePendingLocked()
+			s.mu.Unlock()
+		}
+	}()
 
 	acceptOpts := &websocket.AcceptOptions{}
 	if matchedProto != "" {
@@ -524,6 +548,7 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	if s.closed {
+		releasePendingLocked()
 		s.mu.Unlock()
 		cancel()
 		_ = conn.CloseNow()
@@ -531,18 +556,21 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// R1：若握手 I/O 期间发生用户删号（revokeGen 递增）或登出/改密（latestTokenKey 变化），立即以 4003 拒绝。
 	if s.revokeGen[tk.userID] != startGen {
+		releasePendingLocked()
 		s.mu.Unlock()
 		cancel()
 		_ = conn.Close(websocket.StatusCode(4003), "Session revoked")
 		return
 	}
 	if latest, ok := s.latestTokenKey[tk.userID]; ok && currentTokenKey != "" && latest != currentTokenKey {
+		releasePendingLocked()
 		s.mu.Unlock()
 		cancel()
 		_ = conn.Close(websocket.StatusCode(4003), "Session revoked")
 		return
 	}
-	// 再次在锁下核对并发连接数上限，防止并发握手同时放行超限。
+	// 在同一把锁内将预占槽位原子转移到活跃 clients 集合，并兜底复核并发上限。
+	releasePendingLocked()
 	userConns = 0
 	for _, cl := range s.clients {
 		if cl.userID == tk.userID {

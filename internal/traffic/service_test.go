@@ -1125,3 +1125,107 @@ func TestWSBroadcastDeduplicationAndCleanDrainOnStop(t *testing.T) {
 		t.Fatalf("expected 0 WS clients after Stop(), got %d", got)
 	}
 }
+
+// TestWSConcurrentSlotReservationPreventsAcceptRace 确定性回归验证 WS 并发连接上限竞态：
+// 第 8 条连接在 websocket.Accept 已返回 101 但尚未登记进 clients 时（通过 afterAcceptHook 暂停），
+// 第 9 条并发握手必须立即被预占槽位拦截并返回 HTTP 429，且第 8 条关闭后槽位能正常释放。
+func TestWSConcurrentSlotReservationPreventsAcceptRace(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	env := newTrafficTestEnv(t, now)
+
+	srv := httptest.NewServer(env.mux)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/traffic/ws"
+
+	dialOne := func() (*websocket.Conn, *http.Response, error) {
+		r := env.doReq(http.MethodPost, "/api/traffic/ws-ticket", env.adminTok, "")
+		if r.Code != http.StatusOK {
+			t.Fatalf("issue ticket failed: %d %s", r.Code, r.Body.String())
+		}
+		var tResp traffic.WSTicketResponse
+		if err := json.Unmarshal(r.Body.Bytes(), &tResp); err != nil {
+			t.Fatalf("decode ticket: %v", err)
+		}
+		return websocket.Dial(ctx, wsURL+"?ticket="+tResp.Ticket, &websocket.DialOptions{
+			HTTPClient: srv.Client(),
+			HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+		})
+	}
+
+	conns := make([]*websocket.Conn, 0, 8)
+	defer func() {
+		for _, c := range conns {
+			_ = c.CloseNow()
+		}
+	}()
+
+	// 先建立前 7 条正常连接。
+	for i := 0; i < 7; i++ {
+		c, _, err := dialOne()
+		if err != nil {
+			t.Fatalf("conn %d dial failed: %v", i+1, err)
+		}
+		conns = append(conns, c)
+	}
+
+	// 阻塞第 8 条连接在 websocket.Accept 之后、登记 clients 之前。
+	hookEntered := make(chan struct{})
+	releaseHook := make(chan struct{})
+	var hookOnce sync.Once
+	env.trafficSvc.WS().SetAfterAcceptHook(func(_ string) {
+		hookOnce.Do(func() {
+			close(hookEntered)
+			<-releaseHook
+		})
+	})
+	defer env.trafficSvc.WS().SetAfterAcceptHook(nil)
+
+	c8, _, err := dialOne()
+	if err != nil {
+		close(releaseHook)
+		t.Fatalf("conn 8 dial failed: %v", err)
+	}
+	conns = append(conns, c8)
+
+	select {
+	case <-hookEntered:
+	case <-time.After(3 * time.Second):
+		close(releaseHook)
+		t.Fatal("timed out waiting for conn 8 to enter afterAcceptHook")
+	}
+
+	// 第 8 条尚未进入 clients，此时发起第 9 条连接必须立即收到 HTTP 429，而非短暂 101。
+	c9, resp9, err9 := dialOne()
+	if c9 != nil {
+		_ = c9.CloseNow()
+	}
+	if err9 == nil || resp9 == nil || resp9.StatusCode != http.StatusTooManyRequests {
+		close(releaseHook)
+		t.Fatalf("expected HTTP 429 for 9th WS while 8th is in Accept->register window, got resp=%v err=%v", resp9, err9)
+	}
+
+	// 放行第 8 条并确认其顺利登记；随后关闭第 8 条，验证释放后可再建立新连接（无槽位泄漏）。
+	close(releaseHook)
+	env.trafficSvc.WS().SetAfterAcceptHook(nil)
+	deadline := time.Now().Add(3 * time.Second)
+	for env.trafficSvc.WS().ClientCount() < 8 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := env.trafficSvc.WS().ClientCount(); got != 8 {
+		t.Fatalf("expected 8 registered WS clients, got %d", got)
+	}
+
+	_ = c8.Close(websocket.StatusNormalClosure, "bye")
+	conns = conns[:7]
+	deadline = time.Now().Add(3 * time.Second)
+	for env.trafficSvc.WS().ClientCount() >= 8 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cReplacement, _, err := dialOne()
+	if err != nil {
+		t.Fatalf("expected replacement WS conn after releasing slot, got err=%v", err)
+	}
+	conns = append(conns, cReplacement)
+}
