@@ -226,7 +226,7 @@ func BuildRelease(opts releaseOptions) error {
 			if err := buildGoBinary(repoRoot, "./cmd/ohmynet-agent", agentBin, goos, goarch, ldflags); err != nil {
 				return fmt.Errorf("build ohmynet-agent for %s: %w", target, err)
 			}
-			agentAsset := fmt.Sprintf("ohmynet-agent_%s_%s.tar.gz", opts.version, target)
+			agentAsset := update.AgentAssetFilename(opts.version, target)
 			agentArchive := filepath.Join(outDir, agentAsset)
 			agentSize, err := WriteDeterministicTarGz(agentArchive, []ArchiveEntry{
 				{Name: "ohmynet-agent", SourcePath: agentBin, Mode: 0o755},
@@ -256,11 +256,11 @@ func BuildRelease(opts releaseOptions) error {
 			}
 			rawAgentManifest = append(rawAgentManifest, '\n')
 			agentSig := update.SignManifestRaw(privKey, rawAgentManifest)
-			if _, err := update.VerifyManifestRaw(rawAgentManifest, agentSig, pubKeys, opts.publisher, target, opts.version); err != nil {
+			if _, err := update.VerifyAgentManifestRaw(rawAgentManifest, agentSig, pubKeys, opts.publisher, target, opts.version); err != nil {
 				return fmt.Errorf("self-verify agent manifest for %s: %w", target, err)
 			}
-			agentManName := fmt.Sprintf("manifest-agent-%s.json", target)
-			agentSigName := agentManName + ".sig"
+			agentManName := update.AgentManifestFilename(target)
+			agentSigName := update.AgentManifestSigFilename(target)
 			if err := os.WriteFile(filepath.Join(outDir, agentManName), rawAgentManifest, 0o644); err != nil {
 				return fmt.Errorf("write %s: %w", agentManName, err)
 			}

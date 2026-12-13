@@ -109,6 +109,11 @@ func AssetFilename(ver, target string) string {
 	return fmt.Sprintf("ohmynet_%s_%s.tar.gz", ver, target)
 }
 
+// AgentAssetFilename 返回指定版本与目标平台的 ohmynet-agent 标准 tar.gz 文件名。
+func AgentAssetFilename(ver, target string) string {
+	return fmt.Sprintf("ohmynet-agent_%s_%s.tar.gz", ver, target)
+}
+
 // ManifestFilename 返回指定目标平台的清单文件名。
 func ManifestFilename(target string) string {
 	return fmt.Sprintf("manifest-%s.json", target)
@@ -117,6 +122,16 @@ func ManifestFilename(target string) string {
 // ManifestSigFilename 返回指定目标平台的清单签名文件名。
 func ManifestSigFilename(target string) string {
 	return fmt.Sprintf("manifest-%s.json.sig", target)
+}
+
+// AgentManifestFilename 返回指定目标平台的 ohmynet-agent 清单文件名。
+func AgentManifestFilename(target string) string {
+	return fmt.Sprintf("manifest-agent-%s.json", target)
+}
+
+// AgentManifestSigFilename 返回指定目标平台的 ohmynet-agent 清单签名文件名。
+func AgentManifestSigFilename(target string) string {
+	return fmt.Sprintf("manifest-agent-%s.json.sig", target)
 }
 
 // IsValidReleaseVersion 判断版本字符串是否为带 v 前缀的合法语义化版本（qa Q2）。
@@ -203,11 +218,21 @@ func SignManifestRaw(priv ed25519.PrivateKey, rawManifest []byte) []byte {
 	return ed25519.Sign(priv, rawManifest)
 }
 
-// VerifyManifestRaw 按严格顺序验签并校验清单字段：
+// VerifyManifestRaw 按严格顺序验签并校验控制面 ohmynet 清单字段：
 //  1. 至少存在一把受信 Ed25519 公钥；
 //  2. 使用原始字节验证 64 字节 Ed25519 签名；
 //  3. 严格解析 JSON 并逐项校验 schema、publisher、version、target、asset、size、sha256、schema 字段。
 func VerifyManifestRaw(rawManifest, sig []byte, keys []ed25519.PublicKey, expectedPublisher, expectedTarget, expectedVersion string) (*Manifest, error) {
+	return verifyManifestRaw(rawManifest, sig, keys, expectedPublisher, expectedTarget, expectedVersion, false)
+}
+
+// VerifyAgentManifestRaw 验签并校验 ohmynet-agent 独立发布清单：
+// 严格要求 asset 匹配 ohmynet-agent_<ver>_<target>.tar.gz 且不携带控制面数据库 schema 字段，防止与控制面清单混淆。
+func VerifyAgentManifestRaw(rawManifest, sig []byte, keys []ed25519.PublicKey, expectedPublisher, expectedTarget, expectedVersion string) (*Manifest, error) {
+	return verifyManifestRaw(rawManifest, sig, keys, expectedPublisher, expectedTarget, expectedVersion, true)
+}
+
+func verifyManifestRaw(rawManifest, sig []byte, keys []ed25519.PublicKey, expectedPublisher, expectedTarget, expectedVersion string, isAgent bool) (*Manifest, error) {
 	if len(keys) == 0 {
 		return nil, ErrNoTrustedKeys
 	}
@@ -262,6 +287,9 @@ func VerifyManifestRaw(rawManifest, sig []byte, keys []ed25519.PublicKey, expect
 		return nil, fmt.Errorf("%w: version %q != expected %q", ErrManifestMismatch, m.Version, expectedVersion)
 	}
 	wantAsset := AssetFilename(m.Version, m.Target)
+	if isAgent {
+		wantAsset = AgentAssetFilename(m.Version, m.Target)
+	}
 	if m.Asset != wantAsset || strings.ContainsAny(m.Asset, `/\`) || strings.Contains(m.Asset, "..") {
 		return nil, fmt.Errorf("%w: unexpected asset %q (want %q)", ErrManifestMismatch, m.Asset, wantAsset)
 	}
@@ -274,11 +302,17 @@ func VerifyManifestRaw(rawManifest, sig []byte, keys []ed25519.PublicKey, expect
 	if _, err := time.Parse(time.RFC3339, m.CreatedAt); err != nil {
 		return nil, fmt.Errorf("%w: invalid created_at %q: %v", ErrManifestMismatch, m.CreatedAt, err)
 	}
-	if m.TrafficDBSchema <= 0 {
-		return nil, fmt.Errorf("%w: invalid traffic_db_schema %d", ErrManifestMismatch, m.TrafficDBSchema)
-	}
-	if !pbMigPattern.MatchString(m.PBMigration) {
-		return nil, fmt.Errorf("%w: invalid pb_migration %q", ErrManifestMismatch, m.PBMigration)
+	if isAgent {
+		if m.TrafficDBSchema != 0 || m.PBMigration != "" {
+			return nil, fmt.Errorf("%w: agent manifest must not set database schema fields", ErrManifestMismatch)
+		}
+	} else {
+		if m.TrafficDBSchema <= 0 {
+			return nil, fmt.Errorf("%w: invalid traffic_db_schema %d", ErrManifestMismatch, m.TrafficDBSchema)
+		}
+		if !pbMigPattern.MatchString(m.PBMigration) {
+			return nil, fmt.Errorf("%w: invalid pb_migration %q", ErrManifestMismatch, m.PBMigration)
+		}
 	}
 	if m.MinSupportedFrom != "" && !IsValidReleaseVersion(m.MinSupportedFrom) {
 		return nil, fmt.Errorf("%w: invalid min_supported_from %q", ErrManifestMismatch, m.MinSupportedFrom)

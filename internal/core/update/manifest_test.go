@@ -334,3 +334,47 @@ func TestSafeExtractTarGzRejectsTraversalSymlinkAndSizeBomb(t *testing.T) {
 		t.Fatalf("expected ErrSizeLimitExceeded on inflated limit, got %v", err)
 	}
 }
+
+func TestVerifyAgentManifestRawIsolation(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentMan := update.Manifest{
+		Schema:    update.ManifestSchemaVersion,
+		Publisher: "Derrors/ohmynet",
+		Version:   "v1.0.0",
+		Target:    "linux_amd64",
+		Asset:     update.AgentAssetFilename("v1.0.0", "linux_amd64"),
+		Size:      12345,
+		SHA256:    strings.Repeat("b", 64),
+		CreatedAt: "2026-12-13T00:00:00Z",
+	}
+	rawAgent, err := json.MarshalIndent(agentMan, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentSig := update.SignManifestRaw(priv, rawAgent)
+
+	// 1. 合法 agent 清单必须通过 VerifyAgentManifestRaw
+	got, err := update.VerifyAgentManifestRaw(rawAgent, agentSig, []ed25519.PublicKey{pub}, "Derrors/ohmynet", "linux_amd64", "v1.0.0")
+	if err != nil {
+		t.Fatalf("VerifyAgentManifestRaw failed: %v", err)
+	}
+	if got.Asset != "ohmynet-agent_v1.0.0_linux_amd64.tar.gz" {
+		t.Fatalf("unexpected agent asset: %q", got.Asset)
+	}
+
+	// 2. 控制面 VerifyManifestRaw 必须拒绝 agent 清单，防止误将 agent 装成控制面
+	if _, err := update.VerifyManifestRaw(rawAgent, agentSig, []ed25519.PublicKey{pub}, "Derrors/ohmynet", "linux_amd64", "v1.0.0"); !errors.Is(err, update.ErrManifestMismatch) {
+		t.Fatalf("expected control-plane verifier to reject agent manifest, got %v", err)
+	}
+
+	// 3. VerifyAgentManifestRaw 必须拒绝携带数据库 schema 的清单
+	agentMan.TrafficDBSchema = 1
+	rawBad, _ := json.Marshal(agentMan)
+	badSig := update.SignManifestRaw(priv, rawBad)
+	if _, err := update.VerifyAgentManifestRaw(rawBad, badSig, []ed25519.PublicKey{pub}, "Derrors/ohmynet", "linux_amd64", "v1.0.0"); !errors.Is(err, update.ErrManifestMismatch) {
+		t.Fatalf("expected agent verifier to reject manifest with traffic_db_schema, got %v", err)
+	}
+}

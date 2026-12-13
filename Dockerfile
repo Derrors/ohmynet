@@ -61,6 +61,7 @@ RUN apk add --no-cache ca-certificates tzdata libcap-setcap \
     && adduser -u 1000 -S -G ohmynet ohmynet \
     && mkdir -p /app/data \
     && chown -R 1000:1000 /app \
+    && chmod 0644 /usr/local/share/ohmynet/LICENSE /usr/local/share/ohmynet/NOTICE \
     && chmod 0755 /usr/local/bin/ohmynet \
     && setcap cap_net_bind_service=+ep /usr/local/bin/ohmynet \
     && apk del --no-network libcap-setcap \
