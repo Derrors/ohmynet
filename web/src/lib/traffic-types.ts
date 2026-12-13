@@ -559,3 +559,118 @@ export interface WSTicketResponse {
   ticket: string;
   expires_in: number;
 }
+
+// ---------- M7 Inbound Traffic types (/api/traffic/inbound/*) ----------
+
+export type InboundWindowPreset = "1h" | "6h" | "24h" | "7d" | "30d";
+export type InboundGranularity = "minute" | "hourly";
+export type InboundTrendScope = "all" | "route" | "exposure" | "tunnel";
+
+export interface InboundRouteMetrics {
+  requests: number;
+  bytes_in: number;
+  bytes_out: number;
+  status_2xx: number;
+  status_3xx: number;
+  status_4xx: number;
+  status_5xx: number;
+  ws_upgrades: number;
+  ws_bytes_in: number;
+  ws_bytes_out: number;
+}
+
+export interface InboundTunnelMetrics {
+  conns: number;
+  bytes_in: number;
+  bytes_out: number;
+}
+
+export interface InboundRouteSummary extends InboundRouteMetrics {
+  by_listener: Record<string, InboundRouteMetrics>;
+  unmatched: InboundRouteMetrics;
+}
+
+export interface InboundSummaryResponse {
+  granularity: InboundGranularity;
+  start: string;
+  end: string;
+  routes: InboundRouteSummary;
+  tunnels: InboundTunnelMetrics;
+  overlap_note: string;
+}
+
+export interface InboundRouteTrendPoint extends InboundRouteMetrics {
+  time: string;
+}
+
+export interface InboundTunnelTrendPoint extends InboundTunnelMetrics {
+  time: string;
+}
+
+export interface InboundTrendResponse {
+  granularity: InboundGranularity;
+  start: string;
+  end: string;
+  scope: InboundTrendScope;
+  route_points: InboundRouteTrendPoint[];
+  tunnel_points: InboundTunnelTrendPoint[];
+}
+
+export interface InboundRouteItem extends InboundRouteMetrics {
+  route_id: string;
+  exposure_id?: string;
+  listener_type: string;
+  unmatched?: boolean;
+  route_label?: string;
+  exposure_name?: string;
+  strategy?: string;
+  deleted?: boolean;
+}
+
+export interface InboundRoutesResponse {
+  granularity: InboundGranularity;
+  start: string;
+  end: string;
+  total: number;
+  items: InboundRouteItem[];
+}
+
+export interface InboundExposureItem {
+  exposure_id: string;
+  exposure_name?: string;
+  hostname?: string;
+  strategy?: string;
+  deleted?: boolean;
+  total: InboundRouteMetrics;
+  direct: InboundRouteMetrics;
+  frp: InboundRouteMetrics;
+}
+
+export interface InboundExposuresResponse {
+  granularity: InboundGranularity;
+  start: string;
+  end: string;
+  total: number;
+  items: InboundExposureItem[];
+}
+
+export interface InboundTunnelItem extends InboundTunnelMetrics {
+  server_id: string;
+  server_name?: string;
+  server_deleted?: boolean;
+  proxy_id?: string;
+  proxy_name: string;
+  proxy_type: string;
+  deleted?: boolean;
+  p2p_not_counted?: boolean;
+  wire_bytes_note?: boolean;
+}
+
+export interface InboundTunnelsResponse {
+  granularity: InboundGranularity;
+  start: string;
+  end: string;
+  total: number;
+  items: InboundTunnelItem[];
+}
+

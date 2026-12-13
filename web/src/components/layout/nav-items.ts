@@ -1,5 +1,6 @@
 import {
   Activity,
+  ArrowDownToLine,
   BarChart3,
   Globe,
   HeartPulse,
@@ -82,6 +83,12 @@ export const NAV_ITEMS: NavItem[] = [
         labelKey: "nav.trafficSub.devices",
         to: "/traffic/devices",
         icon: Smartphone,
+      },
+      {
+        id: "inbound",
+        labelKey: "nav.trafficSub.inbound",
+        to: "/traffic/inbound",
+        icon: ArrowDownToLine,
       },
     ],
   },

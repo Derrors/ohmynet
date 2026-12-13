@@ -22,6 +22,12 @@ import {
   type ExposureDTO,
   type OrphanPlanPreviewDTO,
 } from "@/lib/exposure-api";
+import { trafficApi } from "@/lib/traffic-api";
+import type {
+  InboundExposureItem,
+  InboundRouteMetrics,
+} from "@/lib/traffic-types";
+import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -84,12 +90,23 @@ function ExposureStatusBadge({ status }: { status: string }) {
   return <Badge variant="secondary">{label}</Badge>;
 }
 
+function inboundBytesIn(m?: InboundRouteMetrics): number {
+  if (!m) return 0;
+  return (m.bytes_in || 0) + (m.ws_bytes_in || 0);
+}
+
+function inboundBytesOut(m?: InboundRouteMetrics): number {
+  if (!m) return 0;
+  return (m.bytes_out || 0) + (m.ws_bytes_out || 0);
+}
+
 export function ExposuresPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
+  const [inboundWindow, setInboundWindow] = React.useState<"24h" | "7d">("24h");
 
   const {
     data: exposuresRes,
@@ -100,6 +117,22 @@ export function ExposuresPage() {
     queryFn: () => exposureApi.listExposures(),
   });
   const exposures = exposuresRes?.items ?? [];
+
+  const { data: inboundRes, refetch: refetchInbound } = useQuery({
+    queryKey: ["traffic", "inbound", "exposures", inboundWindow],
+    queryFn: () =>
+      trafficApi.getInboundExposures({ window: inboundWindow, limit: 500 }),
+    retry: false,
+    staleTime: 15_000,
+  });
+
+  const inboundByExposure = React.useMemo(() => {
+    const map = new Map<string, InboundExposureItem>();
+    for (const item of inboundRes?.items ?? []) {
+      map.set(item.exposure_id, item);
+    }
+    return map;
+  }, [inboundRes?.items]);
 
   const { data: servicesRes } = useQuery({
     queryKey: ["exposure", "services"],
@@ -183,6 +216,7 @@ export function ExposuresPage() {
             onClick={() => {
               void refetch();
               void refetchOrphans();
+              void refetchInbound();
             }}
             disabled={isLoading}
           >
@@ -242,9 +276,33 @@ export function ExposuresPage() {
       )}
 
       <Card>
-        <CardHeader>
-          <CardTitle className="text-base">{t("exposure.listTitle")}</CardTitle>
-          <CardDescription>{t("exposure.listDesc")}</CardDescription>
+        <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div>
+            <CardTitle className="text-base">{t("exposure.listTitle")}</CardTitle>
+            <CardDescription>{t("exposure.listDesc")}</CardDescription>
+          </div>
+          <div
+            className="inline-flex items-center rounded-lg bg-muted/70 p-0.5 border border-border/50 self-start sm:self-auto"
+            role="group"
+            aria-label={t("exposure.inbound.windowLabel")}
+          >
+            {(["24h", "7d"] as const).map((w) => (
+              <button
+                key={w}
+                type="button"
+                onClick={() => setInboundWindow(w)}
+                data-testid={`exposure-inbound-window-${w}`}
+                className={cn(
+                  "px-2.5 py-1 text-xs font-medium rounded-md transition-all",
+                  inboundWindow === w
+                    ? "bg-card text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {t(`exposure.inbound.windows.${w}`)}
+              </button>
+            ))}
+          </div>
         </CardHeader>
         <CardContent>
           {isLoading ? (
@@ -265,13 +323,27 @@ export function ExposuresPage() {
                     <TableHead>{t("exposure.columns.strategy")}</TableHead>
                     <TableHead>{t("exposure.columns.status")}</TableHead>
                     <TableHead>{t("exposure.columns.visitorUrls")}</TableHead>
+                    <TableHead>
+                      {t("exposure.columns.inbound")} (
+                      {t(`exposure.inbound.windows.${inboundWindow}`)})
+                    </TableHead>
                     <TableHead className="text-right">
                       {t("exposure.columns.actions")}
                     </TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {exposures.map((exp) => (
+                  {exposures.map((exp) => {
+                    const inbound = inboundByExposure.get(exp.id);
+                    const totalIn = inboundBytesIn(inbound?.total);
+                    const totalOut = inboundBytesOut(inbound?.total);
+                    const hasInbound = Boolean(
+                      inbound &&
+                        (inbound.total.requests > 0 ||
+                          totalIn > 0 ||
+                          totalOut > 0),
+                    );
+                    return (
                     <TableRow key={exp.id}>
                       <TableCell>
                         <button
@@ -333,6 +405,40 @@ export function ExposuresPage() {
                           <span className="text-xs text-muted-foreground">—</span>
                         )}
                       </TableCell>
+                      <TableCell data-testid={`exposure-inbound-${exp.id}`}>
+                        {hasInbound && inbound ? (
+                          <div className="space-y-1 text-xs">
+                            <div className="font-mono tabular-nums font-medium">
+                              {formatNumber(inbound.total.requests)} req · ↓{" "}
+                              {formatBytes(totalIn)} / ↑{" "}
+                              {formatBytes(totalOut)}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1 font-mono text-[10px]">
+                              <span className="rounded px-1 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                                2xx:{formatNumber(inbound.total.status_2xx)}
+                              </span>
+                              {inbound.total.status_4xx > 0 && (
+                                <span className="rounded px-1 bg-amber-500/15 text-amber-800 dark:text-amber-300">
+                                  4xx:{formatNumber(inbound.total.status_4xx)}
+                                </span>
+                              )}
+                              {inbound.total.status_5xx > 0 && (
+                                <span className="rounded px-1 bg-rose-500/15 text-rose-700 dark:text-rose-300">
+                                  5xx:{formatNumber(inbound.total.status_5xx)}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] font-mono text-muted-foreground">
+                              direct: {formatNumber(inbound.direct.requests)}{" "}
+                              ({formatBytes(inboundBytesIn(inbound.direct) + inboundBytesOut(inbound.direct))}) · frp:{" "}
+                              {formatNumber(inbound.frp.requests)} (
+                              {formatBytes(inboundBytesIn(inbound.frp) + inboundBytesOut(inbound.frp))})
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">—</span>
+                        )}
+                      </TableCell>
                       <TableCell className="text-right">
                         <div className="inline-flex items-center gap-1">
                           <Button
@@ -371,7 +477,8 @@ export function ExposuresPage() {
                         </div>
                       </TableCell>
                     </TableRow>
-                  ))}
+                    );
+                  })}
                 </TableBody>
               </Table>
             </div>

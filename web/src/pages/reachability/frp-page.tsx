@@ -33,6 +33,9 @@ import {
   type FRPServerDTO,
   type FRPVisitorDTO,
 } from "@/lib/tunnel-api";
+import { trafficApi } from "@/lib/traffic-api";
+import type { InboundTunnelItem } from "@/lib/traffic-types";
+import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import {
   ExportTomlDialog,
   ImportPoduxDialog,
@@ -134,12 +137,44 @@ export function FRPPage() {
     [servers, selectedServerId],
   );
 
+  const [inboundWindow, setInboundWindow] = React.useState<"24h" | "7d">("24h");
+
   const proxiesQuery = useQuery({
     queryKey: ["tunnel", "proxies", selectedServerId],
     queryFn: () => tunnelApi.listProxies(selectedServerId),
     enabled: Boolean(selectedServerId),
     refetchInterval: 10_000,
   });
+
+  const inboundTunnelsQuery = useQuery({
+    queryKey: [
+      "traffic",
+      "inbound",
+      "tunnels",
+      selectedServerId,
+      inboundWindow,
+    ],
+    queryFn: () =>
+      trafficApi.getInboundTunnels({
+        server_id: selectedServerId,
+        window: inboundWindow,
+        limit: 500,
+      }),
+    enabled: Boolean(selectedServerId),
+    retry: false,
+    staleTime: 15_000,
+  });
+
+  const inboundTunnelByProxy = React.useMemo(() => {
+    const map = new Map<string, InboundTunnelItem>();
+    for (const item of inboundTunnelsQuery.data?.items ?? []) {
+      map.set(`${item.proxy_name}\0${item.proxy_type.toLowerCase()}`, item);
+      if (!map.has(item.proxy_name)) {
+        map.set(item.proxy_name, item);
+      }
+    }
+    return map;
+  }, [inboundTunnelsQuery.data?.items]);
 
   const visitorsQuery = useQuery({
     queryKey: ["tunnel", "visitors", selectedServerId],
@@ -189,6 +224,9 @@ export function FRPPage() {
     void queryClient.invalidateQueries({ queryKey: ["tunnel"] });
     void queryClient.invalidateQueries({
       queryKey: ["mihomo", "managed", "status"],
+    });
+    void queryClient.invalidateQueries({
+      queryKey: ["traffic", "inbound", "tunnels"],
     });
   };
 
@@ -730,6 +768,34 @@ export function FRPPage() {
                     {t("tunnel.visitors")} ({visitors.length})
                   </TabsTrigger>
                 </TabsList>
+
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] text-muted-foreground hidden sm:inline">
+                    {t("tunnel.inbound.wireBytesHint")}
+                  </span>
+                  <div
+                    className="inline-flex items-center rounded-lg bg-muted/70 p-0.5 border border-border/50"
+                    role="group"
+                    aria-label={t("tunnel.inbound.windowLabel")}
+                  >
+                    {(["24h", "7d"] as const).map((w) => (
+                      <button
+                        key={w}
+                        type="button"
+                        onClick={() => setInboundWindow(w)}
+                        data-testid={`frp-inbound-window-${w}`}
+                        className={cn(
+                          "px-2.5 py-1 text-xs font-medium rounded-md transition-all",
+                          inboundWindow === w
+                            ? "bg-card text-foreground shadow-xs"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {t(`tunnel.inbound.windows.${w}`)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
 
               <TabsContent value="proxies" className="space-y-3">
@@ -796,6 +862,10 @@ export function FRPPage() {
                           <TableHead>{t("tunnel.proxyType")}</TableHead>
                           <TableHead>{t("tunnel.localTarget")}</TableHead>
                           <TableHead>{t("tunnel.remoteTarget")}</TableHead>
+                          <TableHead>
+                            {t("tunnel.inbound.column")} (
+                            {t(`tunnel.inbound.windows.${inboundWindow}`)})
+                          </TableHead>
                           <TableHead>{t("tunnel.status")}</TableHead>
                           {isAdmin && (
                             <TableHead className="text-right">
@@ -856,6 +926,50 @@ export function FRPPage() {
                               </TableCell>
                               <TableCell className="font-mono text-xs max-w-[200px] truncate">
                                 {remoteTarget}
+                              </TableCell>
+                              <TableCell data-testid={`frp-proxy-inbound-${p.name}`}>
+                                {(() => {
+                                  const pType = (p.proxy_type || "").toLowerCase();
+                                  const stat =
+                                    inboundTunnelByProxy.get(
+                                      `${p.name}\0${pType}`,
+                                    ) ?? inboundTunnelByProxy.get(p.name);
+                                  if (pType === "xtcp" || stat?.p2p_not_counted) {
+                                    return (
+                                      <Badge
+                                        variant="outline"
+                                        className="text-[10px] bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40"
+                                        data-testid="frp-xtcp-badge"
+                                      >
+                                        {t("tunnel.inbound.xtcpNotCounted")}
+                                      </Badge>
+                                    );
+                                  }
+                                  if (
+                                    stat &&
+                                    (stat.conns > 0 ||
+                                      stat.bytes_in > 0 ||
+                                      stat.bytes_out > 0)
+                                  ) {
+                                    return (
+                                      <div className="space-y-0.5 text-xs font-mono tabular-nums">
+                                        <div>
+                                          {formatNumber(stat.conns)}{" "}
+                                          {t("tunnel.inbound.connsUnit")}
+                                        </div>
+                                        <div className="text-[11px] text-muted-foreground">
+                                          ↓ {formatBytes(stat.bytes_in)} / ↑{" "}
+                                          {formatBytes(stat.bytes_out)}
+                                        </div>
+                                      </div>
+                                    );
+                                  }
+                                  return (
+                                    <span className="text-xs text-muted-foreground">
+                                      —
+                                    </span>
+                                  );
+                                })()}
                               </TableCell>
                               <TableCell>
                                 <div className="flex flex-wrap items-center gap-1.5">

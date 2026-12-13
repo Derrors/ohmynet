@@ -4,11 +4,12 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Link, NavLink, Outlet } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
   Activity,
+  ArrowDownToLine,
   Globe,
   Pause,
   Play,
@@ -56,6 +57,7 @@ const MOBILE_TRAFFIC_TABS = [
   { id: "proxies", to: "/traffic/proxies", icon: Waypoints },
   { id: "rules", to: "/traffic/rules", icon: Route },
   { id: "devices", to: "/traffic/devices", icon: Smartphone },
+  { id: "inbound", to: "/traffic/inbound", icon: ArrowDownToLine },
 ];
 
 export function TrafficLayout() {
@@ -63,6 +65,8 @@ export function TrafficLayout() {
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
   const queryClient = useQueryClient();
+  const location = useLocation();
+  const isInboundPage = location.pathname.startsWith("/traffic/inbound");
 
   const [selectedInstanceId, setSelectedInstanceId] = useState<string>(() => {
     try {
@@ -130,7 +134,7 @@ export function TrafficLayout() {
 
   const stableRange = useStableTimeRange(timeRange, { roundToMinute: true });
 
-  const wsEnabled = !!user && autoRefresh && !!activeInstanceId;
+  const wsEnabled = !!user && !isInboundPage && autoRefresh && !!activeInstanceId;
   const { status: wsStatus } = useTrafficWebSocket({
     instance: activeInstanceId,
     range: stableRange,
@@ -158,7 +162,7 @@ export function TrafficLayout() {
   const summaryQuery = useQuery({
     queryKey: getSummaryQueryKey(activeInstanceId, stableRange),
     queryFn: () => trafficApi.getSummary(activeInstanceId, stableRange),
-    enabled: !!user && !!activeInstanceId,
+    enabled: !!user && !isInboundPage && !!activeInstanceId,
     staleTime: QUERY_CONFIG.STALE_TIME.REALTIME,
     refetchInterval:
       autoRefresh && wsStatus !== "connected" ? 15_000 : false,
@@ -167,7 +171,7 @@ export function TrafficLayout() {
   const countriesQuery = useQuery({
     queryKey: getCountriesQueryKey(activeInstanceId, 50, stableRange),
     queryFn: () => trafficApi.getCountries(activeInstanceId, 50, stableRange),
-    enabled: !!user && !!activeInstanceId,
+    enabled: !!user && !isInboundPage && !!activeInstanceId,
     staleTime: QUERY_CONFIG.STALE_TIME.REALTIME,
     refetchInterval:
       autoRefresh && wsStatus !== "connected" ? 30_000 : false,
@@ -275,7 +279,8 @@ export function TrafficLayout() {
   return (
     <TrafficContext.Provider value={contextValue}>
       <div className="space-y-5">
-        {/* Traffic toolbar: instance selector, time range picker, live toggle, manual refresh */}
+        {/* Traffic toolbar: hidden on /traffic/inbound (inbound is independent of mihomo outbound) */}
+        {!isInboundPage && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0 flex-wrap">
             {instances.length > 0 && (
@@ -369,6 +374,7 @@ export function TrafficLayout() {
             </Button>
           </div>
         </div>
+        )}
 
         {/* Mobile sub-page switcher (desktop uses sidebar sub-items under Traffic) */}
         <div className="lg:hidden overflow-x-auto pb-1 -mx-1 px-1">
@@ -397,8 +403,8 @@ export function TrafficLayout() {
           </div>
         </div>
 
-        {/* Empty state when no mihomo instance is configured */}
-        {!instancesQuery.isLoading && instances.length === 0 ? (
+        {/* Empty state when no mihomo instance is configured (outbound views only) */}
+        {!isInboundPage && !instancesQuery.isLoading && instances.length === 0 ? (
           <Card className="border-dashed border-border/60">
             <CardContent className="py-16 text-center space-y-4">
               <Server className="w-10 h-10 text-muted-foreground/40 mx-auto" />

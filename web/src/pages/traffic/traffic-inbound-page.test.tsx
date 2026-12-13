@@ -1,0 +1,630 @@
+import type { ReactNode } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import i18n from "@/i18n";
+import { api } from "@/lib/api";
+import * as authModule from "@/lib/auth";
+import { exposureApi, type ExposureDTO } from "@/lib/exposure-api";
+import { trafficApi } from "@/lib/traffic-api";
+import { tunnelApi } from "@/lib/tunnel-api";
+import { TrafficLayout } from "./traffic-layout";
+import { TrafficInboundPage } from "./traffic-inbound-page";
+import { ExposuresPage } from "@/pages/reachability/exposures-page";
+import { ExposureDetailDialog } from "@/pages/reachability/exposure-detail-dialog";
+import { FRPPage } from "@/pages/reachability/frp-page";
+
+function mockAuth(role: "admin" | "viewer" = "admin") {
+  vi.spyOn(authModule, "useAuth").mockReturnValue({
+    initialized: true,
+    user: {
+      id: "u1",
+      email: "admin@example.com",
+      name: "Admin",
+      role,
+    },
+    loading: false,
+    login: vi.fn(),
+    setup: vi.fn(),
+    logout: vi.fn(),
+    refresh: vi.fn(),
+  });
+}
+
+function renderWithProviders(ui: ReactNode, initialEntry = "/traffic/inbound") {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={[initialEntry]}>{ui}</MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+function mockInboundData() {
+  const getSummary = vi
+    .spyOn(trafficApi, "getInboundSummary")
+    .mockResolvedValue({
+      granularity: "minute",
+      start: "2026-12-12T00:00:00Z",
+      end: "2026-12-13T00:00:00Z",
+      routes: {
+        requests: 125,
+        bytes_in: 102400,
+        bytes_out: 2048000,
+        status_2xx: 110,
+        status_3xx: 5,
+        status_4xx: 8,
+        status_5xx: 2,
+        ws_upgrades: 4,
+        ws_bytes_in: 4096,
+        ws_bytes_out: 8192,
+        by_listener: {
+          direct: {
+            requests: 80,
+            bytes_in: 61440,
+            bytes_out: 1024000,
+            status_2xx: 75,
+            status_3xx: 2,
+            status_4xx: 3,
+            status_5xx: 0,
+            ws_upgrades: 2,
+            ws_bytes_in: 2048,
+            ws_bytes_out: 4096,
+          },
+          frp: {
+            requests: 45,
+            bytes_in: 40960,
+            bytes_out: 1024000,
+            status_2xx: 35,
+            status_3xx: 3,
+            status_4xx: 5,
+            status_5xx: 2,
+            ws_upgrades: 2,
+            ws_bytes_in: 2048,
+            ws_bytes_out: 4096,
+          },
+        },
+        unmatched: {
+          requests: 7,
+          bytes_in: 512,
+          bytes_out: 1024,
+          status_2xx: 0,
+          status_3xx: 0,
+          status_4xx: 7,
+          status_5xx: 0,
+          ws_upgrades: 0,
+          ws_bytes_in: 0,
+          ws_bytes_out: 0,
+        },
+      },
+      tunnels: {
+        conns: 42,
+        bytes_in: 512000,
+        bytes_out: 4096000,
+      },
+      overlap_note:
+        "strategy=frp exposures appear in both route (listener=frp) and tunnel views; do not sum them.",
+    });
+
+  const getTrend = vi.spyOn(trafficApi, "getInboundTrend").mockResolvedValue({
+    granularity: "minute",
+    start: "2026-12-12T00:00:00Z",
+    end: "2026-12-13T00:00:00Z",
+    scope: "all",
+    route_points: [
+      {
+        time: "2026-12-13T00:00:00Z",
+        requests: 50,
+        bytes_in: 20480,
+        bytes_out: 512000,
+        status_2xx: 48,
+        status_3xx: 0,
+        status_4xx: 2,
+        status_5xx: 0,
+        ws_upgrades: 1,
+        ws_bytes_in: 1024,
+        ws_bytes_out: 2048,
+      },
+    ],
+    tunnel_points: [
+      {
+        time: "2026-12-13T00:00:00Z",
+        conns: 10,
+        bytes_in: 102400,
+        bytes_out: 1024000,
+      },
+    ],
+  });
+
+  const getExposures = vi
+    .spyOn(trafficApi, "getInboundExposures")
+    .mockResolvedValue({
+      granularity: "minute",
+      start: "2026-12-12T00:00:00Z",
+      end: "2026-12-13T00:00:00Z",
+      total: 2,
+      items: [
+        {
+          exposure_id: "exp1",
+          exposure_name: "app.example.com",
+          hostname: "app.example.com",
+          strategy: "hybrid",
+          deleted: false,
+          total: {
+            requests: 118,
+            bytes_in: 101888,
+            bytes_out: 2046976,
+            status_2xx: 110,
+            status_3xx: 5,
+            status_4xx: 1,
+            status_5xx: 2,
+            ws_upgrades: 4,
+            ws_bytes_in: 4096,
+            ws_bytes_out: 8192,
+          },
+          direct: {
+            requests: 73,
+            bytes_in: 60928,
+            bytes_out: 1022976,
+            status_2xx: 75,
+            status_3xx: 2,
+            status_4xx: 0,
+            status_5xx: 0,
+            ws_upgrades: 2,
+            ws_bytes_in: 2048,
+            ws_bytes_out: 4096,
+          },
+          frp: {
+            requests: 45,
+            bytes_in: 40960,
+            bytes_out: 1024000,
+            status_2xx: 35,
+            status_3xx: 3,
+            status_4xx: 1,
+            status_5xx: 2,
+            ws_upgrades: 2,
+            ws_bytes_in: 2048,
+            ws_bytes_out: 4096,
+          },
+        },
+        {
+          exposure_id: "exp-old",
+          deleted: true,
+          total: {
+            requests: 5,
+            bytes_in: 512,
+            bytes_out: 1024,
+            status_2xx: 5,
+            status_3xx: 0,
+            status_4xx: 0,
+            status_5xx: 0,
+            ws_upgrades: 0,
+            ws_bytes_in: 0,
+            ws_bytes_out: 0,
+          },
+          direct: {
+            requests: 5,
+            bytes_in: 512,
+            bytes_out: 1024,
+            status_2xx: 5,
+            status_3xx: 0,
+            status_4xx: 0,
+            status_5xx: 0,
+            ws_upgrades: 0,
+            ws_bytes_in: 0,
+            ws_bytes_out: 0,
+          },
+          frp: {
+            requests: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            status_2xx: 0,
+            status_3xx: 0,
+            status_4xx: 0,
+            status_5xx: 0,
+            ws_upgrades: 0,
+            ws_bytes_in: 0,
+            ws_bytes_out: 0,
+          },
+        },
+      ],
+    });
+
+  const getRoutes = vi.spyOn(trafficApi, "getInboundRoutes").mockResolvedValue({
+    granularity: "minute",
+    start: "2026-12-12T00:00:00Z",
+    end: "2026-12-13T00:00:00Z",
+    total: 2,
+    items: [
+      {
+        route_id: "",
+        listener_type: "direct",
+        unmatched: true,
+        requests: 7,
+        bytes_in: 512,
+        bytes_out: 1024,
+        status_2xx: 0,
+        status_3xx: 0,
+        status_4xx: 7,
+        status_5xx: 0,
+        ws_upgrades: 0,
+        ws_bytes_in: 0,
+        ws_bytes_out: 0,
+      },
+      {
+        route_id: "route-deleted",
+        listener_type: "frp",
+        deleted: true,
+        requests: 3,
+        bytes_in: 256,
+        bytes_out: 512,
+        status_2xx: 3,
+        status_3xx: 0,
+        status_4xx: 0,
+        status_5xx: 0,
+        ws_upgrades: 0,
+        ws_bytes_in: 0,
+        ws_bytes_out: 0,
+      },
+    ],
+  });
+
+  const getTunnels = vi
+    .spyOn(trafficApi, "getInboundTunnels")
+    .mockResolvedValue({
+      granularity: "minute",
+      start: "2026-12-12T00:00:00Z",
+      end: "2026-12-13T00:00:00Z",
+      total: 2,
+      items: [
+        {
+          server_id: "srv1",
+          server_name: "edge-frps",
+          proxy_id: "p1",
+          proxy_name: "web-tcp",
+          proxy_type: "tcp",
+          wire_bytes_note: true,
+          conns: 42,
+          bytes_in: 512000,
+          bytes_out: 4096000,
+        },
+        {
+          server_id: "srv1",
+          server_name: "edge-frps",
+          proxy_id: "p2",
+          proxy_name: "p2p-xtcp",
+          proxy_type: "xtcp",
+          p2p_not_counted: true,
+          conns: 0,
+          bytes_in: 0,
+          bytes_out: 0,
+        },
+      ],
+    });
+
+  return { getSummary, getTrend, getExposures, getRoutes, getTunnels };
+}
+
+const SAMPLE_EXPOSURE: ExposureDTO = {
+  id: "exp1",
+  service: "svc1",
+  service_name: "nas-web",
+  service_upstream: "http://192.0.2.50:8080",
+  hostname: "app.example.com",
+  strategy: "hybrid",
+  resolved_strategy: "hybrid",
+  resolve_reason: "",
+  tls_mode: "acme",
+  access: "public",
+  allow_admin_ui: false,
+  frp_server: "srv1",
+  frp_server_name: "edge-frps",
+  frp_agent_linked: true,
+  frp_enable_ipv6: false,
+  ipv6_port: 8443,
+  dns_provider: "prov1",
+  dns_provider_name: "fake-dns",
+  dns_zone: "example.com",
+  dns_ttl: 300,
+  dns_proxied: false,
+  acme_account: "acc1",
+  mihomo_link: false,
+  enabled: true,
+  status: "active",
+  visitor_urls: ["https://app.example.com:8443"],
+  created: "2026-12-12T00:00:00Z",
+  updated: "2026-12-12T00:00:00Z",
+};
+
+describe("M7 D6 Inbound Traffic UI", () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage("zh");
+  });
+
+  afterEach(async () => {
+    cleanup();
+    vi.restoreAllMocks();
+    await i18n.changeLanguage("zh");
+  });
+
+  it("renders TrafficInboundPage with non-summing notices, Exposure/Routes view, Tunnel XTCP badge, and 7d window switch", async () => {
+    mockAuth("viewer");
+    const mocks = mockInboundData();
+    const user = userEvent.setup();
+
+    renderWithProviders(<TrafficInboundPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("traffic-inbound-page")).toBeInTheDocument();
+    });
+
+    // Non-summing & privacy notices
+    const notice = screen.getByTestId("inbound-semantics-notice");
+    expect(notice).toHaveTextContent("不与出站统计相加");
+    expect(notice).toHaveTextContent("请勿将两个视角的数据相加");
+    expect(notice).toHaveTextContent("不保存任何访客 IP");
+
+    // Summary cards & Exposure rows
+    await waitFor(() => {
+      expect(screen.getByText("app.example.com")).toBeInTheDocument();
+    });
+    expect(screen.getAllByText("已删除").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("未匹配 / 扫描").length).toBeGreaterThanOrEqual(
+      2,
+    );
+
+    // Switch to frp Tunnels tab -> verify wire bytes and XTCP P2P badge
+    await user.click(screen.getByTestId("inbound-tab-tunnels"));
+    await waitFor(() => {
+      expect(screen.getByText("web-tcp")).toBeInTheDocument();
+    });
+    expect(screen.getByText("p2p-xtcp")).toBeInTheDocument();
+    expect(screen.getByTestId("xtcp-p2p-badge")).toHaveTextContent(
+      "不含 P2P 直连流量",
+    );
+
+    // Switch window to 7d
+    await user.click(screen.getByTestId("inbound-window-7d"));
+    await waitFor(() => {
+      expect(mocks.getSummary).toHaveBeenCalledWith({ window: "7d" });
+      expect(mocks.getExposures).toHaveBeenCalledWith({
+        window: "7d",
+        limit: 200,
+      });
+      expect(mocks.getTunnels).toHaveBeenCalledWith({
+        window: "7d",
+        limit: 200,
+      });
+    });
+  });
+
+  it("renders /traffic/inbound inside TrafficLayout even when 0 mihomo instances are configured", async () => {
+    mockAuth("viewer");
+    vi.spyOn(trafficApi, "listMihomoInstances").mockResolvedValue({
+      items: [],
+    });
+    vi.spyOn(trafficApi, "listManagedDevices").mockResolvedValue({
+      items: [],
+      allowed_kinds: ["host", "client"],
+    });
+    mockInboundData();
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/traffic" element={<TrafficLayout />}>
+          <Route path="inbound" element={<TrafficInboundPage />} />
+        </Route>
+      </Routes>,
+      "/traffic/inbound",
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("traffic-inbound-page")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("尚未配置 mihomo 实例")).not.toBeInTheDocument();
+  });
+
+  it("renders inbound traffic column with direct/frp split on ExposuresPage and ExposureDetailDialog", async () => {
+    mockAuth("admin");
+    const mocks = mockInboundData();
+    vi.spyOn(exposureApi, "listExposures").mockResolvedValue({
+      items: [SAMPLE_EXPOSURE],
+    });
+    vi.spyOn(exposureApi, "listServices").mockResolvedValue({ items: [] });
+    vi.spyOn(exposureApi, "getOrphans").mockResolvedValue({
+      count: 0,
+      items: [],
+      checked_at: "2026-12-13T00:00:00Z",
+    });
+    vi.spyOn(exposureApi, "getExposure").mockResolvedValue(SAMPLE_EXPOSURE);
+    vi.spyOn(exposureApi, "listJobs").mockResolvedValue({ items: [] });
+
+    const user = userEvent.setup();
+    renderWithProviders(<ExposuresPage />, "/reachability/exposures");
+
+    await waitFor(() => {
+      expect(screen.getByTestId("exposure-inbound-exp1")).toBeInTheDocument();
+    });
+    const cell = screen.getByTestId("exposure-inbound-exp1");
+    expect(cell).toHaveTextContent("118 req");
+    expect(cell).toHaveTextContent("2xx:110");
+    expect(cell).toHaveTextContent("direct: 73");
+    expect(cell).toHaveTextContent("frp: 45");
+
+    // Toggle 24h -> 7d on list
+    await user.click(screen.getByTestId("exposure-inbound-window-7d"));
+    await waitFor(() => {
+      expect(mocks.getExposures).toHaveBeenCalledWith({
+        window: "7d",
+        limit: 500,
+      });
+    });
+
+    // Render detail dialog directly and verify direct/frp split & status codes
+    cleanup();
+    renderWithProviders(
+      <ExposureDetailDialog
+        exposureId="exp1"
+        open={true}
+        isAdmin={true}
+        onOpenChange={() => {}}
+        onEdit={() => {}}
+      />,
+      "/reachability/exposures",
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("exposure-detail-inbound")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("exposure-detail-direct-split")).toHaveTextContent(
+      "73 req",
+    );
+    expect(screen.getByTestId("exposure-detail-frp-split")).toHaveTextContent(
+      "45 req",
+    );
+    expect(screen.getByTestId("exposure-detail-inbound")).toHaveTextContent(
+      "2xx: 110",
+    );
+  });
+
+  it("renders per-proxy connections, wire bytes, and XTCP P2P badge on FRPPage", async () => {
+    mockAuth("admin");
+    const mocks = mockInboundData();
+    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
+      total_instances: 0,
+      managed_instances: 0,
+      unmanaged_instances: 0,
+      pending_instances: 0,
+      has_any_pending_changes: false,
+      instances: [],
+    });
+    vi.spyOn(tunnelApi, "listServers").mockResolvedValue({
+      items: [
+        {
+          id: "srv1",
+          name: "edge-frps",
+          server_addr: "frps.example.com",
+          server_port: 7000,
+          user: "",
+          auth_method: "token",
+          auth_secret: "",
+          auth_config: {},
+          transport: { protocol: "tcp", tls: { enable: true } },
+          log_config: { level: "info", max_days: 3 },
+          metadatas: {},
+          tls_client_key: "",
+          tls_client_cert: "",
+          tls_trusted_ca: "",
+          tls_insecure_skip_verify: false,
+          tls_unverified: false,
+          description: "",
+          enabled: true,
+          auto_start: true,
+          owned_by: "",
+          status: "running",
+          resolved_ips: [],
+          resolved_at: "",
+          bound_local_ip: "",
+          last_error: "",
+          unsupported_reason: "",
+          proxy_count: 2,
+          online_proxy_count: 2,
+          visitor_count: 0,
+          created: "2026-12-12T00:00:00Z",
+          updated: "2026-12-12T00:00:00Z",
+        },
+      ],
+    });
+    vi.spyOn(tunnelApi, "listProxies").mockResolvedValue({
+      items: [
+        {
+          id: "p1",
+          server: "srv1",
+          name: "web-tcp",
+          proxy_type: "tcp",
+          local_ip: "127.0.0.1",
+          local_port: 8443,
+          remote_port: 9443,
+          custom_domains: [],
+          subdomain: "",
+          secret_key: "",
+          http_password: "",
+          plugin_password: "",
+          plugin_tls_key: "",
+          allow_users: [],
+          health_check: {},
+          options: {},
+          description: "",
+          owned_by: "",
+          transport: {},
+          plugin: {},
+          enabled: true,
+          boot_status: "online",
+          last_error: "",
+          unsupported_reason: "",
+          created: "2026-12-12T00:00:00Z",
+          updated: "2026-12-12T00:00:00Z",
+        },
+        {
+          id: "p2",
+          server: "srv1",
+          name: "p2p-xtcp",
+          proxy_type: "xtcp",
+          local_ip: "127.0.0.1",
+          local_port: 2222,
+          remote_port: 0,
+          custom_domains: [],
+          subdomain: "",
+          secret_key: "",
+          http_password: "",
+          plugin_password: "",
+          plugin_tls_key: "",
+          allow_users: [],
+          health_check: {},
+          options: {},
+          description: "",
+          owned_by: "",
+          transport: {},
+          plugin: {},
+          enabled: true,
+          boot_status: "online",
+          last_error: "",
+          unsupported_reason: "",
+          created: "2026-12-12T00:00:00Z",
+          updated: "2026-12-12T00:00:00Z",
+        },
+      ],
+    });
+    vi.spyOn(tunnelApi, "listVisitors").mockResolvedValue({ items: [] });
+
+    const user = userEvent.setup();
+    renderWithProviders(<FRPPage />, "/reachability/frp");
+
+    await waitFor(() => {
+      expect(screen.getByTestId("frp-proxy-inbound-web-tcp")).toHaveTextContent(
+        "42 连接",
+      );
+    });
+    expect(screen.getByTestId("frp-proxy-inbound-web-tcp")).toHaveTextContent(
+      "500 KB",
+    );
+    expect(screen.getByTestId("frp-xtcp-badge")).toHaveTextContent(
+      "不含 P2P 直连流量",
+    );
+
+    // Switch window 24h -> 7d
+    await user.click(screen.getByTestId("frp-inbound-window-7d"));
+    await waitFor(() => {
+      expect(mocks.getTunnels).toHaveBeenCalledWith({
+        server_id: "srv1",
+        window: "7d",
+        limit: 500,
+      });
+    });
+  });
+});

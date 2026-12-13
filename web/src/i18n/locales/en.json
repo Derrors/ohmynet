@@ -18,7 +18,8 @@
       "countries": "Regions",
       "proxies": "Proxies",
       "rules": "Rules",
-      "devices": "Devices"
+      "devices": "Devices",
+      "inbound": "Inbound"
     },
     "reachability": "Reachability",
     "reachabilitySub": {
@@ -1160,6 +1161,74 @@
       "assignModeExisting": "Add to Existing Device",
       "selectExistingDevice": "Select Existing Device",
       "assignSuccess": "Device mapping updated"
+    },
+    "inbound": {
+      "title": "Inbound Traffic",
+      "subtitle": "Aggregated traffic entering your home network via ohmynet ingress listeners and embedded frpc tunnels.",
+      "windowLabel": "Time window",
+      "windows": {
+        "24h": "Last 24h",
+        "7d": "Last 7d",
+        "30d": "Last 30d"
+      },
+      "independentNotice": "Inbound traffic is collected independently from mihomo outbound traffic and is never summed with outbound totals.",
+      "overlapNotice": "Note: Exposures using frp (strategy=frp / hybrid) appear in both the Exposure / Route view (listener=frp) and the frp Tunnel view. Do not sum the two views together.",
+      "privacyNotice": "Only aggregate counters are stored; no visitor IPs, hostnames, or User-Agents are persisted in traffic.db.",
+      "summaryRoutesTitle": "Ingress Routes (HTTP / WebSocket)",
+      "summaryRoutesDesc": "Split by direct and frp listeners; unmatched requests and scans are isolated in a separate bucket.",
+      "requests": "Requests",
+      "bytesIn": "Bytes In",
+      "bytesOut": "Bytes Out",
+      "listenerDirect": "Direct Listener",
+      "listenerFrp": "frp Listener",
+      "unmatchedBucket": "Unmatched / Scans",
+      "summaryTunnelsTitle": "Embedded frpc Tunnels (Wire Bytes)",
+      "summaryTunnelsDesc": "Connection counts and wire-level bytes per frp server and proxy.",
+      "conns": "Connections",
+      "wireBytesIn": "Wire Bytes In",
+      "wireBytesOut": "Wire Bytes Out",
+      "tunnelCaveat": "When transport encryption or compression is enabled, tunnel totals reflect wire bytes. XTCP P2P direct traffic bypasses workConn and is not counted.",
+      "tabs": {
+        "exposures": "Exposure / Routes",
+        "tunnels": "frp Tunnels"
+      },
+      "routeTrendTitle": "Ingress Route Traffic Trend",
+      "tunnelTrendTitle": "frp Tunnel Wire Traffic Trend",
+      "granularityNote": "Aggregation granularity: {{granularity}}",
+      "granularity": {
+        "minute": "Minute",
+        "hourly": "Hourly"
+      },
+      "noTrendData": "No inbound trend data in this time window",
+      "exposuresTableTitle": "By Service Exposure",
+      "exposuresTableDesc": "Total requests, bytes in/out, status code distribution, and direct / frp split per exposure.",
+      "emptyExposures": "No exposure inbound traffic recorded in this time window",
+      "routesTableTitle": "Routes & Unmatched Bucket",
+      "routesTableDesc": "Includes manual routes, deleted routes, and unmatched scanner/404 traffic.",
+      "emptyRoutes": "No route inbound traffic recorded in this time window",
+      "tunnelsTableTitle": "By frp Proxy",
+      "tunnelsTableDesc": "Same-named proxies on different frp servers are counted separately; XTCP proxies are marked as P2P not counted.",
+      "emptyTunnels": "No frp tunnel inbound traffic recorded in this time window",
+      "deleted": "Deleted",
+      "unmatchedLabel": "Unmatched / Scan",
+      "xtcpNotCounted": "P2P direct traffic not counted",
+      "wireBytesBadge": "Wire bytes (incl. encryption/compression)",
+      "columns": {
+        "exposure": "Exposure",
+        "requests": "Requests",
+        "bytes": "Bytes In / Out",
+        "statusDist": "Status Codes",
+        "directSplit": "direct Listener",
+        "frpSplit": "frp Listener",
+        "route": "Route",
+        "listener": "Listener",
+        "server": "frp Server",
+        "proxy": "Proxy",
+        "proxyType": "Type",
+        "conns": "Connections",
+        "wireBytes": "Wire Bytes",
+        "notes": "Notes"
+      }
     }
   },
   "devicesPage": {
@@ -1750,7 +1819,18 @@
     "agentNotAppliedShort": "Apply frps config first",
     "agentDerivedFieldsHint": "Linked to VPS Agent \"{{name}}\": address, port, token, and verified TLS CA (ohmynet-frps.internal) are derived automatically and hot-synced on Apply or CA change.",
     "agentCADerivedPlaceholder": "Automatically derived from linked VPS Agent frps CA certificate",
-    "agentCAChangedBadge": "Agent frps CA rotated"
+    "agentCAChangedBadge": "Agent frps CA rotated",
+    "inbound": {
+      "column": "Inbound Wire Traffic",
+      "windowLabel": "Tunnel traffic window",
+      "windows": {
+        "24h": "24h",
+        "7d": "7d"
+      },
+      "wireBytesHint": "Connections & wire-level bytes",
+      "connsUnit": "conns",
+      "xtcpNotCounted": "P2P direct traffic not counted"
+    }
   },
   "agents": {
     "title": "VPS Agents",
@@ -1927,7 +2007,23 @@
       "strategy": "Strategy",
       "status": "Status",
       "visitorUrls": "Visitor URLs",
+      "inbound": "Inbound Traffic",
       "actions": "Actions"
+    },
+    "inbound": {
+      "windowLabel": "Inbound window",
+      "windows": {
+        "24h": "24h",
+        "7d": "7d"
+      },
+      "detailTitle": "Inbound Traffic",
+      "viewAnalytics": "View inbound analytics",
+      "requests": "Requests",
+      "bytesIn": "Bytes In",
+      "bytesOut": "Bytes Out",
+      "wsUpgrades": "WS Upgrades",
+      "statusDist": "Status Codes",
+      "empty": "No inbound traffic recorded in this time window."
     },
     "statuses": {
       "draft": "Draft",

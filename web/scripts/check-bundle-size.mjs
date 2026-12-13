@@ -119,6 +119,7 @@ const ROUTE_CHUNK_PREFIXES = [
   "traffic-proxies-page-",
   "traffic-rules-page-",
   "traffic-devices-page-",
+  "traffic-inbound-page-",
   "devices-page-",
   "device-topology-page-",
   "discovery-settings-page-",

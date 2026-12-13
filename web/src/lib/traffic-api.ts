@@ -23,6 +23,14 @@ import type {
   GatewayRulesResponse,
   GlobalStatsSummary,
   HourlyStats,
+  InboundExposuresResponse,
+  InboundGranularity,
+  InboundRoutesResponse,
+  InboundSummaryResponse,
+  InboundTrendResponse,
+  InboundTrendScope,
+  InboundTunnelsResponse,
+  InboundWindowPreset,
   IPStats,
   MihomoInstanceDTO,
   MihomoInstanceInput,
@@ -612,6 +620,114 @@ export const trafficApi = {
 
   deleteManagedDevice: (id: string) =>
     fetchJson<void>(`/api/devices/${encodeURIComponent(id)}`, "DELETE"),
+
+  // ---------- Inbound Traffic (/api/traffic/inbound/*, M7 D5) ----------
+
+  getInboundSummary: (params?: {
+    window?: InboundWindowPreset;
+    start?: string;
+    end?: string;
+    granularity?: InboundGranularity;
+  }) =>
+    fetchJson<InboundSummaryResponse>(
+      buildUrl("/api/traffic/inbound/summary", {
+        window: params?.window,
+        start: params?.start,
+        end: params?.end,
+        granularity: params?.granularity,
+      }),
+    ),
+
+  getInboundTrend: (params?: {
+    scope?: InboundTrendScope;
+    id?: string;
+    listener?: string;
+    window?: InboundWindowPreset;
+    start?: string;
+    end?: string;
+    granularity?: InboundGranularity;
+  }) =>
+    fetchJson<InboundTrendResponse>(
+      buildUrl("/api/traffic/inbound/trend", {
+        scope: params?.scope,
+        id: params?.id,
+        listener: params?.listener,
+        window: params?.window,
+        start: params?.start,
+        end: params?.end,
+        granularity: params?.granularity,
+      }),
+    ),
+
+  getInboundRoutes: (params?: {
+    route_id?: string;
+    exposure_id?: string;
+    listener?: string;
+    window?: InboundWindowPreset;
+    start?: string;
+    end?: string;
+    granularity?: InboundGranularity;
+    include_unmatched?: boolean;
+    limit?: number;
+  }) =>
+    fetchJson<InboundRoutesResponse>(
+      buildUrl("/api/traffic/inbound/routes", {
+        route_id: params?.route_id,
+        exposure_id: params?.exposure_id,
+        listener: params?.listener,
+        window: params?.window,
+        start: params?.start,
+        end: params?.end,
+        granularity: params?.granularity,
+        include_unmatched:
+          params?.include_unmatched === undefined
+            ? undefined
+            : params.include_unmatched
+              ? "true"
+              : "false",
+        limit: params?.limit,
+      }),
+    ),
+
+  getInboundExposures: (params?: {
+    exposure_id?: string;
+    window?: InboundWindowPreset;
+    start?: string;
+    end?: string;
+    granularity?: InboundGranularity;
+    limit?: number;
+  }) =>
+    fetchJson<InboundExposuresResponse>(
+      buildUrl("/api/traffic/inbound/exposures", {
+        exposure_id: params?.exposure_id,
+        window: params?.window,
+        start: params?.start,
+        end: params?.end,
+        granularity: params?.granularity,
+        limit: params?.limit,
+      }),
+    ),
+
+  getInboundTunnels: (params?: {
+    server_id?: string;
+    proxy_name?: string;
+    window?: InboundWindowPreset;
+    start?: string;
+    end?: string;
+    granularity?: InboundGranularity;
+    limit?: number;
+  }) =>
+    fetchJson<InboundTunnelsResponse>(
+      buildUrl("/api/traffic/inbound/tunnels", {
+        server_id: params?.server_id,
+        proxy_name: params?.proxy_name,
+        window: params?.window,
+        start: params?.start,
+        end: params?.end,
+        granularity: params?.granularity,
+        limit: params?.limit,
+      }),
+    ),
 };
 
 // Helper functions ported from neko-master lib/api.ts
