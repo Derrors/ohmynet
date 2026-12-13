@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/netx"
@@ -49,10 +50,10 @@ func (b *syncLogBuf) String() string {
 
 type recordingNotifier struct {
 	mu     sync.Mutex
-	events []proxy.NotifyEvent
+	events []notify.Event
 }
 
-func (n *recordingNotifier) Notify(_ context.Context, ev proxy.NotifyEvent) error {
+func (n *recordingNotifier) Notify(_ context.Context, ev notify.Event) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.events = append(n.events, ev)
@@ -922,4 +923,203 @@ rules:
 	if !errors.Is(err, proxy.ErrForbiddenField) {
 		t.Fatalf("expected ErrForbiddenField for url in raw_options, got: %v", err)
 	}
+}
+
+func TestDeviceSubCacheIntegrationLightweightStatusAndPlanstoreCaps(t *testing.T) {
+	baseCfg := `mixed-port: 7890
+allow-lan: true
+proxies:
+  - name: Manual-01
+    type: ss
+    server: 192.0.2.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: dummy-password-1
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - Manual-01
+      - DIRECT
+rules:
+  - DOMAIN-SUFFIX,example.com,PROXY
+  - MATCH,DIRECT
+`
+	h := newTestProxyHarness(t, baseCfg)
+	ctx := context.Background()
+
+	// 1. 导入并切入 full 模式 + 首次 Apply（写入加密已部署记录）
+	imp, err := h.svc.ImportInstanceConfig(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ImportOptions{})
+	if err != nil || !imp.RoundTripOK {
+		t.Fatalf("ImportInstanceConfig failed: imp=%+v err=%v", imp, err)
+	}
+	if _, err := h.svc.SwitchProxyMode(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ProxyModeFull); err != nil {
+		t.Fatalf("SwitchProxyMode(full): %v", err)
+	}
+	prev0, err := h.svc.PreviewApply(ctx, h.instanceID)
+	if err != nil {
+		t.Fatalf("initial PreviewApply: %v", err)
+	}
+	if _, err := h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, prev0.PlanID); err != nil {
+		t.Fatalf("initial ApplyPlan: %v", err)
+	}
+
+	// 2. 轻量 GetInstanceStatus：刚 Apply 完应无待应用变更；编辑规则后变脏；Apply 后恢复干净；外部改盘文件后标脏。
+	stClean, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+	if err != nil {
+		t.Fatalf("GetInstanceStatus clean: %v", err)
+	}
+	if stClean.HasPendingChanges || stClean.ExternallyModified {
+		t.Fatalf("expected clean status right after apply, got %+v", stClean)
+	}
+
+	// 3. 创建按设备订阅，并发拉取 /sub/{token} 验证缓存命中与 singleflight 合并。
+	sub, err := h.svc.CreateDeviceSubscription(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.DeviceSubscriptionInput{
+		Name:   "Laptop",
+		Format: proxy.DeviceSubFormatProfile,
+	})
+	if err != nil {
+		t.Fatalf("CreateDeviceSubscription: %v", err)
+	}
+
+	fetchSub := func(tok string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/sub/"+tok, nil)
+		req.RemoteAddr = "192.0.2.50:43210"
+		rec := httptest.NewRecorder()
+		h.svc.ServeDeviceSubscription(rec, req, tok)
+		return rec
+	}
+
+	const parallelReqs = 6
+	var wg sync.WaitGroup
+	wg.Add(parallelReqs)
+	codes := make([]int, parallelReqs)
+	for i := 0; i < parallelReqs; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			codes[i] = fetchSub(sub.Token).Code
+		}()
+	}
+	wg.Wait()
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Fatalf("concurrent /sub request %d returned %d", i, code)
+		}
+	}
+	entries, _, _, compiles1 := h.svc.DeviceSubCacheStats()
+	if entries != 1 || compiles1 != 1 {
+		t.Fatalf("expected 1 cached entry and 1 compile across %d concurrent requests, got entries=%d compiles=%d", parallelReqs, entries, compiles1)
+	}
+
+	// 再次拉取应直接命中缓存（compiles 不增，hits 增加）。
+	rec2 := fetchSub(sub.Token)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("cached /sub request failed: %d", rec2.Code)
+	}
+	_, _, hits2, compiles2 := h.svc.DeviceSubCacheStats()
+	if hits2 < 1 || compiles2 != 1 {
+		t.Fatalf("expected cache hit without recompile, got hits=%d compiles=%d", hits2, compiles2)
+	}
+
+	// 4. 规则编辑应同时标记轻量状态待应用，并立即失效 /sub 缓存。
+	rule, err := h.svc.CreateRule(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.RuleInput{
+		Raw: "DOMAIN,added.example.com,PROXY",
+	})
+	if err != nil {
+		t.Fatalf("CreateRule: %v", err)
+	}
+	if ent, _, _, _ := h.svc.DeviceSubCacheStats(); ent != 0 {
+		t.Fatalf("expected /sub cache invalidated after rule edit, got %d entries", ent)
+	}
+	stDirty, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+	if err != nil || !stDirty.HasPendingChanges {
+		t.Fatalf("expected lightweight GetInstanceStatus HasPendingChanges=true after rule edit, got %+v err=%v", stDirty, err)
+	}
+
+	// 5. planstore 单实例上限（MaxPerScope=2）：同一实例在不同时间点连续预览 3 次后，最早的 p1 被驱逐，p2、p3 有效。
+	advanceClock := func(d time.Duration) {
+		h.nowMu.Lock()
+		h.curTime = h.curTime.Add(d)
+		h.nowMu.Unlock()
+	}
+	p1, err := h.svc.PreviewApply(ctx, h.instanceID)
+	if err != nil {
+		t.Fatalf("PreviewApply #1: %v", err)
+	}
+	advanceClock(time.Second)
+	p2, err := h.svc.PreviewApply(ctx, h.instanceID)
+	if err != nil {
+		t.Fatalf("PreviewApply #2: %v", err)
+	}
+	advanceClock(time.Second)
+	p3, err := h.svc.PreviewApply(ctx, h.instanceID)
+	if err != nil {
+		t.Fatalf("PreviewApply #3: %v", err)
+	}
+	if _, err := h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, p1.PlanID); !errors.Is(err, proxy.ErrPlanExpired) {
+		t.Fatalf("expected oldest plan %s evicted by MaxPerScope=2, got %v", p1.PlanID, err)
+	}
+	_ = p2
+	if _, err := h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, p3.PlanID); err != nil {
+		t.Fatalf("ApplyPlan p3 failed: %v", err)
+	}
+	stAfterApply, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+	if err != nil || stAfterApply.HasPendingChanges {
+		t.Fatalf("expected HasPendingChanges=false after ApplyPlan, got %+v err=%v", stAfterApply, err)
+	}
+
+	// Apply 后拉取应包含新规则。
+	recAfterApply := fetchSub(sub.Token)
+	if recAfterApply.Code != http.StatusOK || !strings.Contains(recAfterApply.Body.String(), "added.example.com") {
+		t.Fatalf("expected updated rule in /sub after apply, code=%d body=%s", recAfterApply.Code, recAfterApply.Body.String())
+	}
+
+	// 6. 更新 / 轮换 / 删除设备订阅均应失效缓存。
+	if _, err := h.svc.UpdateDeviceSubscription(ctx, "admin1", "192.0.2.1", sub.ID, proxy.DeviceSubscriptionInput{
+		Name:   "Laptop-Renamed",
+		Format: proxy.DeviceSubFormatProfile,
+	}); err != nil {
+		t.Fatalf("UpdateDeviceSubscription: %v", err)
+	}
+	if ent, _, _, _ := h.svc.DeviceSubCacheStats(); ent != 0 {
+		t.Fatalf("expected /sub cache invalidated after UpdateDeviceSubscription, got %d", ent)
+	}
+	if rec := fetchSub(sub.Token); rec.Code != http.StatusOK {
+		t.Fatalf("fetch after update failed: %d", rec.Code)
+	}
+
+	rotated, err := h.svc.RotateDeviceSubscription(ctx, "admin1", "192.0.2.1", sub.ID)
+	if err != nil {
+		t.Fatalf("RotateDeviceSubscription: %v", err)
+	}
+	if ent, _, _, _ := h.svc.DeviceSubCacheStats(); ent != 0 {
+		t.Fatalf("expected /sub cache invalidated after RotateDeviceSubscription, got %d", ent)
+	}
+	if rec := fetchSub(sub.Token); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected old token 404 after rotate, got %d", rec.Code)
+	}
+	if rec := fetchSub(rotated.Token); rec.Code != http.StatusOK {
+		t.Fatalf("expected rotated token 200, got %d", rec.Code)
+	}
+
+	if err := h.svc.DeleteDeviceSubscription(ctx, "admin1", "192.0.2.1", sub.ID); err != nil {
+		t.Fatalf("DeleteDeviceSubscription: %v", err)
+	}
+	if ent, _, _, _ := h.svc.DeviceSubCacheStats(); ent != 0 {
+		t.Fatalf("expected /sub cache invalidated after DeleteDeviceSubscription, got %d", ent)
+	}
+	if rec := fetchSub(rotated.Token); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected deleted token 404, got %d", rec.Code)
+	}
+
+	// 7. 外部改盘文件 -> 轻量状态立即反映 ExternallyModified & HasPendingChanges。
+	if err := os.WriteFile(h.configPath, []byte(baseCfg+"\n# external manual edit\n"), 0o600); err != nil {
+		t.Fatalf("simulate external edit: %v", err)
+	}
+	stExt, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+	if err != nil || !stExt.ExternallyModified || !stExt.HasPendingChanges {
+		t.Fatalf("expected ExternallyModified=true & HasPendingChanges=true after external edit, got %+v err=%v", stExt, err)
+	}
+	_ = rule
 }

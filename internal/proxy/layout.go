@@ -406,20 +406,13 @@ func normalizeDecodedYAMLValue(v any) any {
 	}
 }
 
-// extractGroupNodesByName 解析 config.yaml 的 proxy-groups，返回 组名 -> 原始 *yaml.Node（供语义比较，M4b §4 #1）。
-func extractGroupNodesByName(cfg []byte) map[string]*yaml.Node {
+// extractGroupNodesByNameFromRoot 从已解析的根映射节点提取 proxy-groups 的 组名 -> *yaml.Node 映射（零重复解析）。
+func extractGroupNodesByNameFromRoot(root *yaml.Node) map[string]*yaml.Node {
 	out := make(map[string]*yaml.Node)
-	if len(bytes.TrimSpace(cfg)) == 0 {
+	if root == nil || root.Kind != yaml.MappingNode {
 		return out
 	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal(bytes.TrimPrefix(cfg, []byte{0xEF, 0xBB, 0xBF}), &doc); err != nil {
-		return out
-	}
-	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
-		return out
-	}
-	seq := findYAMLMapValue(doc.Content[0], "proxy-groups")
+	seq := findYAMLMapValue(root, "proxy-groups")
 	if seq == nil || seq.Kind != yaml.SequenceNode {
 		return out
 	}
@@ -432,6 +425,21 @@ func extractGroupNodesByName(cfg []byte) map[string]*yaml.Node {
 		}
 	}
 	return out
+}
+
+// extractGroupNodesByName 解析 config.yaml 的 proxy-groups，返回 组名 -> 原始 *yaml.Node（供语义比较，M4b §4 #1）。
+func extractGroupNodesByName(cfg []byte) map[string]*yaml.Node {
+	if len(bytes.TrimSpace(cfg)) == 0 {
+		return make(map[string]*yaml.Node)
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(bytes.TrimPrefix(cfg, []byte{0xEF, 0xBB, 0xBF}), &doc); err != nil {
+		return make(map[string]*yaml.Node)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return make(map[string]*yaml.Node)
+	}
+	return extractGroupNodesByNameFromRoot(doc.Content[0])
 }
 
 // semanticEqualManagedConfigs 判断两份 config.yaml 在除去受管 5 键内普通注释后的内容是否完全等价：
@@ -448,6 +456,16 @@ func semanticEqualManagedConfigs(curCfg, newCfg []byte) bool {
 	newRoot, newLines, err2 := parseRootMappingWithLines(newCfg)
 	if err1 != nil || err2 != nil {
 		return false
+	}
+	return semanticEqualManagedConfigsParsed(curRoot, curLines, newRoot, newLines)
+}
+
+func semanticEqualManagedConfigsParsed(curRoot *yaml.Node, curLines []string, newRoot *yaml.Node, newLines []string) bool {
+	if curRoot == nil || newRoot == nil {
+		return false
+	}
+	if curRoot == newRoot {
+		return true
 	}
 
 	// 1. 比较全部顶层键（包括 5 个接管键空键存在性）

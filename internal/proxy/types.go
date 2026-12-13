@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"time"
@@ -325,25 +324,6 @@ type ProcessResult struct {
 	DroppedCount int         `json:"dropped_count"`
 	DedupedCount int         `json:"deduped_count"`
 	Warnings     []string    `json:"warnings,omitempty"`
-}
-
-// NotifyEvent 表示代理模块向上游通知器发送的告警事件（A1，便于后续直接替换为 internal/core/notify）。
-type NotifyEvent struct {
-	Module     string         `json:"module"`
-	Event      string         `json:"event"`
-	Severity   string         `json:"severity"` // warning | error | info
-	InstanceID string         `json:"instance_id,omitempty"`
-	SourceID   string         `json:"source_id,omitempty"`
-	SourceName string         `json:"source_name,omitempty"`
-	Title      string         `json:"title"`
-	Message    string         `json:"message"`
-	Detail     map[string]any `json:"detail,omitempty"`
-	OccurredAt time.Time      `json:"occurred_at"`
-}
-
-// Notifier 定义最小通知接口（A1）：当前默认实现写审计与告警日志，后续可直接对接 internal/core/notify。
-type Notifier interface {
-	Notify(ctx context.Context, ev NotifyEvent) error
 }
 
 // deepCopyValue 递归深拷贝基础 Go 值（map / slice）。

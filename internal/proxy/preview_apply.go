@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 
@@ -126,6 +127,9 @@ func (s *Service) PreviewApply(ctx context.Context, instanceID string) (*Preview
 	if err != nil {
 		return nil, err
 	}
+	if pending.preview != nil && pending.preview.Noop {
+		s.clearInstanceDirty(inst.Id)
+	}
 	s.storePendingPlan(pending)
 	return pending.preview, nil
 }
@@ -192,6 +196,7 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 			warnings = append(warnings, fmt.Sprintf("已应用配置，但已部署记录保存失败（旧引用已清空，后续按设备订阅拉取将自动按哈希补建）：%v", saveErr))
 		}
 	}
+	s.markInstanceApplied(inst.Id)
 	return &ApplyResponse{
 		PlanID:            pending.id,
 		InstanceID:        inst.Id,
@@ -283,18 +288,43 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID, s
 		}
 	}
 
-	redactedDiff, err := RedactedUnifiedDiffWithKey(s.redactKey, "current/config.yaml", curCfg, "rollback/config.yaml", targetCfgBytes)
-	if err != nil {
-		return nil, err
+	// 每份 YAML 仅解析一次，复用 AST 计算段摘要、规则条数与脱敏 diff，避免重复解析。
+	curDoc, curRoot, _, curParseErr := parseYAMLDocWithLines(curCfg)
+	if curParseErr != nil {
+		return nil, fmt.Errorf("redact before config: %w", curParseErr)
 	}
-	summary := computeSectionChangeSummary(curCfg, targetCfgBytes, curProvs, desiredProvs, nil)
+	var targetDoc, targetRoot *yaml.Node
+	if bytes.Equal(curCfg, targetCfgBytes) {
+		targetDoc, targetRoot = curDoc, curRoot
+	} else {
+		var targetParseErr error
+		targetDoc, targetRoot, _, targetParseErr = parseYAMLDocWithLines(targetCfgBytes)
+		if targetParseErr != nil {
+			return nil, fmt.Errorf("redact after config: %w", targetParseErr)
+		}
+	}
+
+	summary := computeSectionChangeSummaryParsed(curRoot, targetRoot, curProvs, desiredProvs, nil)
+	expRuleCount := len(extractRulesListFromRoot(targetRoot))
+
+	redactedDiff := ""
+	if curDoc != targetDoc {
+		beforeRedacted, rErr := redactParsedYAMLDocInPlace(s.redactKey, curDoc)
+		if rErr != nil {
+			return nil, fmt.Errorf("redact before config: %w", rErr)
+		}
+		afterRedacted, rErr := redactParsedYAMLDocInPlace(s.redactKey, targetDoc)
+		if rErr != nil {
+			return nil, fmt.Errorf("redact after config: %w", rErr)
+		}
+		redactedDiff = snapshot.UnifiedDiff("current/config.yaml", beforeRedacted, "rollback/config.yaml", afterRedacted)
+	}
 
 	desiredProvSHAs := make(map[string]string, len(desiredProvs))
 	for k, v := range desiredProvs {
 		desiredProvSHAs[k] = sha256HexBytes(v)
 	}
 	noop := curCfgSHA == afterCfgSHA && equalStringMaps(curProvSHAs, desiredProvSHAs)
-	expRuleCount := countYAMLTopRules(targetCfgBytes)
 
 	planID := "prx_" + core.GenerateDefaultRandomId()
 	expiresAt := s.now().UTC().Add(s.planTTL)
@@ -370,6 +400,7 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 	}
 
 	if !autoApplyOwned {
+		s.markInstanceModelChanged(inst.Id)
 		s.storePendingPlan(pending)
 		return pending.id, true, false, false, "", "", ""
 	}
@@ -380,6 +411,7 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 	// 3. 仅 rules 变化，且全部变化行均为该 owner 的 # ohmynet:managed owner=<owner> 行。
 	lastApplied := strings.TrimSpace(inst.GetString("last_proxy_apply_sha256"))
 	if lastApplied == "" || lastApplied != pending.beforeConfigSHA {
+		s.markInstanceModelChanged(inst.Id)
 		s.storePendingPlan(pending)
 		return pending.id, true, false, true, "config_modified_externally", "", ""
 	}
@@ -388,11 +420,13 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 		desiredProvSHAs[k] = sha256HexBytes(v)
 	}
 	if !equalStringMaps(pending.beforeProviderSHAs, desiredProvSHAs) {
+		s.markInstanceModelChanged(inst.Id)
 		s.storePendingPlan(pending)
 		return pending.id, true, false, true, "pending_unconfirmed_proxy_changes", "", ""
 	}
 	curCfg, _, _, _, rErr := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
 	if rErr != nil || !onlyOwnerDirectRulesChanged(curCfg, pending.newConfigBytes, owner) {
+		s.markInstanceModelChanged(inst.Id)
 		s.storePendingPlan(pending)
 		return pending.id, true, false, true, "pending_unconfirmed_proxy_changes", "", ""
 	}
@@ -411,6 +445,7 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 			s.logger.Warn("failed to persist deployed artifact after owned auto-apply", "instance_id", inst.Id, "error", saveErr)
 		}
 	}
+	s.markInstanceApplied(inst.Id)
 	return pending.id, false, true, false, "", "", ""
 }
 
@@ -487,28 +522,75 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 		})
 	}
 
-	// M4b §4 #1：若受管 provider 文件无变更，且新旧 config.yaml 在 5 个接管键语义、键序、空键与托管 rule_direct 标记上完全一致
-	// （仅存在受管区内的普通注释差异），保持原 config.yaml 字节不变，使导入后首次预览 Plan 为 noop 且 redacted_config_diff 为空。
-	if equalStringMaps(curManagedProvSHAs, desiredProvSHAs) && semanticEqualManagedConfigs(curCfg, newCfgBytes) {
-		newCfgBytes = curCfg
-		afterCfgSHA = curCfgSHA
+	// 单次解析 curCfg 与 newCfgBytes 为 *yaml.Node，全程复用于语义等价判定、段摘要统计与脱敏 diff，
+	// 将原先 7-9 次重复 YAML 解析降为至多各 1 次。
+	curDoc, curRoot, curLines, curParseErr := parseYAMLDocWithLines(curCfg)
+	if curParseErr != nil {
+		return nil, fmt.Errorf("redact before config: %w", curParseErr)
+	}
+	var (
+		newDoc   *yaml.Node
+		newRoot  *yaml.Node
+		newLines []string
+	)
+	if bytes.Equal(curCfg, newCfgBytes) {
+		newDoc, newRoot, newLines = curDoc, curRoot, curLines
+	} else {
+		var newParseErr error
+		newDoc, newRoot, newLines, newParseErr = parseYAMLDocWithLines(newCfgBytes)
+		if newParseErr != nil {
+			return nil, fmt.Errorf("redact after config: %w", newParseErr)
+		}
 	}
 
-	redactedDiff, err := RedactedUnifiedDiffWithKey(s.redactKey, "current/config.yaml", curCfg, "compiled/config.yaml", newCfgBytes)
-	if err != nil {
-		return nil, err
+	// M4b §4 #1：若受管 provider 文件无变更，且新旧 config.yaml 在 5 个接管键语义、键序、空键与托管 rule_direct 标记上完全一致
+	// （仅存在受管区内的普通注释差异），保持原 config.yaml 字节不变，使导入后首次预览 Plan 为 noop 且 redacted_config_diff 为空。
+	if equalStringMaps(curManagedProvSHAs, desiredProvSHAs) && semanticEqualManagedConfigsParsed(curRoot, curLines, newRoot, newLines) {
+		newCfgBytes = curCfg
+		afterCfgSHA = curCfgSHA
+		newDoc, newRoot, newLines = curDoc, curRoot, curLines
 	}
-	summary := computeSectionChangeSummary(curCfg, newCfgBytes, curManagedProvs, desiredProvs, sourceIDByFile)
+
+	// 先在只读 AST 上计算段级变更摘要（后续脱敏会原地改写 curDoc/newDoc 标量值与注释）。
+	summary := computeSectionChangeSummaryParsed(curRoot, newRoot, curManagedProvs, desiredProvs, sourceIDByFile)
 
 	lastApplied := strings.TrimSpace(inst.GetString("last_proxy_apply_sha256"))
 	extMod := lastApplied != "" && lastApplied != curCfgSHA
+
+	var (
+		beforeRedacted string
+		hasBeforeRed   bool
+		redactedDiff   string
+	)
+	if curDoc != newDoc {
+		var rErr error
+		beforeRedacted, rErr = redactParsedYAMLDocInPlace(s.redactKey, curDoc)
+		if rErr != nil {
+			return nil, fmt.Errorf("redact before config: %w", rErr)
+		}
+		hasBeforeRed = true
+		afterRedacted, rErr := redactParsedYAMLDocInPlace(s.redactKey, newDoc)
+		if rErr != nil {
+			return nil, fmt.Errorf("redact after config: %w", rErr)
+		}
+		redactedDiff = snapshot.UnifiedDiff("current/config.yaml", beforeRedacted, "compiled/config.yaml", afterRedacted)
+	}
+
 	extDiff := ""
 	if extMod {
-		// 若存在外部修改，尝试对照最近一次 Apply 快照给出脱敏的外部修改 diff（§5 #5）。
+		// 若存在外部修改，尝试对照最近一次 Apply 快照给出脱敏的外部修改 diff（§5 #5），复用已脱敏的 beforeRedacted。
 		if snaps, sErr := s.mihomoConfig.ListSnapshots(ctx, inst.Id); sErr == nil && len(snaps) > 0 {
 			if b, _, bErr := s.mihomoConfig.ReadSnapshotBundle(ctx, inst.Id, snaps[0].ID); bErr == nil && b != nil {
-				if d, dErr := RedactedUnifiedDiffWithKey(s.redactKey, "last-snapshot/config.yaml", []byte(b.ConfigYAML), "current-external/config.yaml", curCfg); dErr == nil {
-					extDiff = d
+				if !hasBeforeRed {
+					if br, rErr := redactParsedYAMLDocInPlace(s.redactKey, curDoc); rErr == nil {
+						beforeRedacted = br
+						hasBeforeRed = true
+					}
+				}
+				if hasBeforeRed {
+					if snapRedacted, rErr := RedactYAMLForPreviewWithKey(s.redactKey, []byte(b.ConfigYAML)); rErr == nil {
+						extDiff = snapshot.UnifiedDiff("last-snapshot/config.yaml", snapRedacted, "current-external/config.yaml", beforeRedacted)
+					}
 				}
 			}
 		}
@@ -711,8 +793,8 @@ func (s *Service) assembleCompileInput(ctx context.Context, instanceID string) (
 	return in, nil
 }
 
-func computeSectionChangeSummary(
-	beforeCfg, afterCfg []byte,
+func computeSectionChangeSummaryParsed(
+	beforeRoot, afterRoot *yaml.Node,
 	beforeProvs, afterProvs map[string][]byte,
 	metaByFile map[string]struct{ id, name string },
 ) SectionChangeSummary {
@@ -766,31 +848,36 @@ func computeSectionChangeSummary(
 		out.Sources = []SourceDiffSummary{}
 	}
 
-	// 2. 策略组增删改统计（按 YAML 语义比较，键序/格式变化不误报为 groups_changed，M4b §4 #1）
-	beforeGroups := extractGroupNodesByName(beforeCfg)
-	afterGroups := extractGroupNodesByName(afterCfg)
-	for name, aNode := range afterGroups {
-		if bNode, ok := beforeGroups[name]; !ok {
-			out.GroupsAdded = append(out.GroupsAdded, name)
-		} else if !semanticEqualYAMLNode(bNode, aNode) {
-			out.GroupsChanged = append(out.GroupsChanged, name)
+	// 2. 策略组增删改统计（按已解析 AST 语义比较，键序/格式变化不误报为 groups_changed，M4b §4 #1）
+	beforeGroups := extractGroupNodesByNameFromRoot(beforeRoot)
+	afterGroups := extractGroupNodesByNameFromRoot(afterRoot)
+	if beforeRoot != afterRoot {
+		for name, aNode := range afterGroups {
+			if bNode, ok := beforeGroups[name]; !ok {
+				out.GroupsAdded = append(out.GroupsAdded, name)
+			} else if !semanticEqualYAMLNode(bNode, aNode) {
+				out.GroupsChanged = append(out.GroupsChanged, name)
+			}
 		}
-	}
-	for name := range beforeGroups {
-		if _, ok := afterGroups[name]; !ok {
-			out.GroupsRemoved = append(out.GroupsRemoved, name)
+		for name := range beforeGroups {
+			if _, ok := afterGroups[name]; !ok {
+				out.GroupsRemoved = append(out.GroupsRemoved, name)
+			}
 		}
+		sort.Strings(out.GroupsAdded)
+		sort.Strings(out.GroupsRemoved)
+		sort.Strings(out.GroupsChanged)
 	}
-	sort.Strings(out.GroupsAdded)
-	sort.Strings(out.GroupsRemoved)
-	sort.Strings(out.GroupsChanged)
 
-	// 3. 规则逐行 diff
-	bRules := extractRulesList(beforeCfg)
-	aRules := extractRulesList(afterCfg)
+	// 3. 规则逐行 diff（直接读取已解析 AST）
+	bRules := extractRulesListFromRoot(beforeRoot)
+	aRules := bRules
+	if beforeRoot != afterRoot {
+		aRules = extractRulesListFromRoot(afterRoot)
+	}
 	out.RuleCountFrom = len(bRules)
 	out.RuleCountTo = len(aRules)
-	if !equalStringSlices(bRules, aRules) {
+	if beforeRoot != afterRoot && !equalStringSlices(bRules, aRules) {
 		out.RulesDiff = snapshot.UnifiedDiff("before/rules", strings.Join(bRules, "\n")+"\n", "after/rules", strings.Join(aRules, "\n")+"\n")
 	}
 	return out
@@ -852,9 +939,8 @@ func extractNodeNamesFromProviderYAML(raw []byte) []string {
 	return out
 }
 
-func extractRulesList(cfgYAML []byte) []string {
-	root, _, err := parseRootMappingWithLines(cfgYAML)
-	if err != nil {
+func extractRulesListFromRoot(root *yaml.Node) []string {
+	if root == nil {
 		return nil
 	}
 	seq := findYAMLMapValue(root, "rules")
@@ -866,6 +952,14 @@ func extractRulesList(cfgYAML []byte) []string {
 		out = append(out, strings.TrimSpace(item.Value))
 	}
 	return out
+}
+
+func extractRulesList(cfgYAML []byte) []string {
+	root, _, err := parseRootMappingWithLines(cfgYAML)
+	if err != nil {
+		return nil
+	}
+	return extractRulesListFromRoot(root)
 }
 
 func countYAMLTopRules(cfgYAML []byte) int {
@@ -898,24 +992,24 @@ func diffStringSets(before, after []string) (added, removed []string) {
 	return added, removed
 }
 
+func pendingProxyPlanSize(p *pendingProxyPlan) int64 {
+	if p == nil {
+		return 0
+	}
+	var total int64
+	total += int64(len(p.newConfigBytes))
+	for name, data := range p.desiredProviderFiles {
+		total += int64(len(name)) + int64(len(data))
+	}
+	if p.preview != nil {
+		total += int64(len(p.preview.RedactedConfigDiff))
+		total += int64(len(p.preview.ExternalEditDiff))
+	}
+	return total
+}
+
 func (s *Service) storePendingPlan(p *pendingProxyPlan) {
-	s.plansMu.Lock()
-	defer s.plansMu.Unlock()
-	now := s.now().UTC()
-	for id, old := range s.plans {
-		if now.After(old.expiresAt) {
-			delete(s.plans, id)
-		}
-	}
-	if len(s.plans) >= maxPlanEntries {
-		for id := range s.plans {
-			delete(s.plans, id)
-			if len(s.plans) < maxPlanEntries {
-				break
-			}
-		}
-	}
-	s.plans[p.id] = p
+	s.plans.Put(p.id, p.instanceID, "", p)
 }
 
 func (s *Service) consumePendingPlan(instanceID, planID string) (*pendingProxyPlan, error) {
@@ -923,20 +1017,18 @@ func (s *Service) consumePendingPlan(instanceID, planID string) (*pendingProxyPl
 	if pid == "" {
 		return nil, fmt.Errorf("%w: plan_id is required", ErrInvalidInput)
 	}
-	s.plansMu.Lock()
-	defer s.plansMu.Unlock()
-	p, ok := s.plans[pid]
-	if !ok {
-		return nil, ErrPlanExpired
+	p, err := s.plans.ConsumeIf(pid, "", func(p *pendingProxyPlan) error {
+		if p == nil || p.instanceID != instanceID {
+			return fmt.Errorf("%w: plan does not match instance", ErrPlanExpired)
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, planstore.ErrNotFound) {
+			return nil, ErrPlanExpired
+		}
+		return nil, err
 	}
-	if p.instanceID != instanceID {
-		return nil, fmt.Errorf("%w: plan does not match instance", ErrPlanExpired)
-	}
-	if s.now().UTC().After(p.expiresAt) {
-		delete(s.plans, pid)
-		return nil, ErrPlanExpired
-	}
-	delete(s.plans, pid)
 	return p, nil
 }
 

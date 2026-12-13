@@ -121,7 +121,7 @@ func (s *Service) handleSwitchProxyMode(e *core.RequestEvent) error {
 	if err := e.BindBody(&body); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	st, err := s.SwitchProxyMode(e.Request.Context(), requestActor(e), e.RealIP(), id, body.ProxyMode)
+	st, err := s.SwitchProxyMode(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, body.ProxyMode)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -134,7 +134,7 @@ func (s *Service) handleUpdateInstanceSettings(e *core.RequestEvent) error {
 	if err := e.BindBody(&body); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	st, err := s.ApplyInstanceSettings(e.Request.Context(), requestActor(e), e.RealIP(), id, body)
+	st, err := s.ApplyInstanceSettings(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, body)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -150,7 +150,7 @@ func (s *Service) handleImportInstanceConfig(e *core.RequestEvent) error {
 			return e.BadRequestError("invalid request body", nil)
 		}
 	}
-	rec, err := s.ImportInstanceConfig(e.Request.Context(), requestActor(e), e.RealIP(), id, opts)
+	rec, err := s.ImportInstanceConfig(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, opts)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -181,7 +181,7 @@ func (s *Service) handleCreateSource(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.CreateSource(e.Request.Context(), requestActor(e), e.RealIP(), id, in)
+	item, err := s.CreateSource(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -194,7 +194,7 @@ func (s *Service) handleUpdateSource(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.UpdateSource(e.Request.Context(), requestActor(e), e.RealIP(), sourceID, in)
+	item, err := s.UpdateSource(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), sourceID, in)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -203,7 +203,7 @@ func (s *Service) handleUpdateSource(e *core.RequestEvent) error {
 
 func (s *Service) handleDeleteSource(e *core.RequestEvent) error {
 	sourceID := e.Request.PathValue("sourceId")
-	if err := s.DeleteSource(e.Request.Context(), requestActor(e), e.RealIP(), sourceID); err != nil {
+	if err := s.DeleteSource(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), sourceID); err != nil {
 		return s.writeError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
@@ -211,7 +211,7 @@ func (s *Service) handleDeleteSource(e *core.RequestEvent) error {
 
 func (s *Service) handleRefreshSource(e *core.RequestEvent) error {
 	sourceID := e.Request.PathValue("sourceId")
-	res, err := s.RefreshSource(e.Request.Context(), requestActor(e), e.RealIP(), sourceID)
+	res, err := s.RefreshSource(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), sourceID)
 	if err != nil {
 		if res != nil {
 			status := s.statusForError(err)
@@ -259,7 +259,7 @@ func (s *Service) handleCreateManualNode(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.CreateManualNode(e.Request.Context(), requestActor(e), e.RealIP(), id, in)
+	item, err := s.CreateManualNode(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -272,7 +272,7 @@ func (s *Service) handleUpdateManualNode(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.UpdateManualNode(e.Request.Context(), requestActor(e), e.RealIP(), nodeID, in)
+	item, err := s.UpdateManualNode(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), nodeID, in)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -281,7 +281,7 @@ func (s *Service) handleUpdateManualNode(e *core.RequestEvent) error {
 
 func (s *Service) handleDeleteManualNode(e *core.RequestEvent) error {
 	nodeID := e.Request.PathValue("nodeId")
-	if err := s.DeleteManualNode(e.Request.Context(), requestActor(e), e.RealIP(), nodeID); err != nil {
+	if err := s.DeleteManualNode(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), nodeID); err != nil {
 		return s.writeError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
@@ -302,7 +302,7 @@ func (s *Service) handleCreateGroup(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.CreateGroup(e.Request.Context(), requestActor(e), e.RealIP(), id, in)
+	item, err := s.CreateGroup(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -315,7 +315,7 @@ func (s *Service) handleUpdateGroup(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.UpdateGroup(e.Request.Context(), requestActor(e), e.RealIP(), groupID, in)
+	item, err := s.UpdateGroup(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), groupID, in)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -324,7 +324,7 @@ func (s *Service) handleUpdateGroup(e *core.RequestEvent) error {
 
 func (s *Service) handleDeleteGroup(e *core.RequestEvent) error {
 	groupID := e.Request.PathValue("groupId")
-	if err := s.DeleteGroup(e.Request.Context(), requestActor(e), e.RealIP(), groupID); err != nil {
+	if err := s.DeleteGroup(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), groupID); err != nil {
 		return s.writeError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
@@ -338,7 +338,7 @@ func (s *Service) handleReorderGroups(e *core.RequestEvent) error {
 	if err := e.BindBody(&body); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	if err := s.ReorderGroups(e.Request.Context(), requestActor(e), e.RealIP(), id, body.IDs); err != nil {
+	if err := s.ReorderGroups(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, body.IDs); err != nil {
 		return s.writeError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
@@ -379,7 +379,7 @@ func (s *Service) handleCreateRuleProvider(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.CreateRuleProvider(e.Request.Context(), requestActor(e), e.RealIP(), id, in)
+	item, err := s.CreateRuleProvider(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -392,7 +392,7 @@ func (s *Service) handleUpdateRuleProvider(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.UpdateRuleProvider(e.Request.Context(), requestActor(e), e.RealIP(), providerID, in)
+	item, err := s.UpdateRuleProvider(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), providerID, in)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -401,7 +401,7 @@ func (s *Service) handleUpdateRuleProvider(e *core.RequestEvent) error {
 
 func (s *Service) handleDeleteRuleProvider(e *core.RequestEvent) error {
 	providerID := e.Request.PathValue("providerId")
-	if err := s.DeleteRuleProvider(e.Request.Context(), requestActor(e), e.RealIP(), providerID); err != nil {
+	if err := s.DeleteRuleProvider(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), providerID); err != nil {
 		return s.writeError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
@@ -422,7 +422,7 @@ func (s *Service) handleCreateRule(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.CreateRule(e.Request.Context(), requestActor(e), e.RealIP(), id, in)
+	item, err := s.CreateRule(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -435,7 +435,7 @@ func (s *Service) handleUpdateRule(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.UpdateRule(e.Request.Context(), requestActor(e), e.RealIP(), ruleID, in)
+	item, err := s.UpdateRule(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), ruleID, in)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -444,7 +444,7 @@ func (s *Service) handleUpdateRule(e *core.RequestEvent) error {
 
 func (s *Service) handleDeleteRule(e *core.RequestEvent) error {
 	ruleID := e.Request.PathValue("ruleId")
-	if err := s.DeleteRule(e.Request.Context(), requestActor(e), e.RealIP(), ruleID); err != nil {
+	if err := s.DeleteRule(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), ruleID); err != nil {
 		return s.writeError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
@@ -458,7 +458,7 @@ func (s *Service) handleReorderRules(e *core.RequestEvent) error {
 	if err := e.BindBody(&body); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	if err := s.ReorderRules(e.Request.Context(), requestActor(e), e.RealIP(), id, body.IDs); err != nil {
+	if err := s.ReorderRules(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, body.IDs); err != nil {
 		return s.writeError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
@@ -490,7 +490,7 @@ func (s *Service) handleApplyPlan(e *core.RequestEvent) error {
 	if err := e.BindBody(&body); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	res, err := s.ApplyPlan(e.Request.Context(), requestActor(e), e.RealIP(), id, strings.TrimSpace(body.PlanID))
+	res, err := s.ApplyPlan(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, strings.TrimSpace(body.PlanID))
 	if err != nil {
 		if res != nil {
 			status := s.statusForError(err)
@@ -537,13 +537,6 @@ func (s *Service) handlePreviewRollback(e *core.RequestEvent) error {
 		return s.writeError(e, err)
 	}
 	return e.JSON(http.StatusOK, preview)
-}
-
-func requestActor(e *core.RequestEvent) string {
-	if e.Auth != nil {
-		return e.Auth.Id
-	}
-	return "unknown"
 }
 
 func (s *Service) statusForError(err error) int {

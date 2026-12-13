@@ -3,6 +3,8 @@ package proxy
 import (
 	"net/http"
 
+	"github.com/Derrors/ohmynet/internal/core/auth"
+
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/hook"
 )
@@ -37,7 +39,7 @@ func (s *Service) handleCreateDeviceSubscription(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	res, err := s.CreateDeviceSubscription(e.Request.Context(), requestActor(e), e.RealIP(), id, in)
+	res, err := s.CreateDeviceSubscription(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -50,7 +52,7 @@ func (s *Service) handleUpdateDeviceSubscription(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	res, err := s.UpdateDeviceSubscription(e.Request.Context(), requestActor(e), e.RealIP(), subID, in)
+	res, err := s.UpdateDeviceSubscription(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), subID, in)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -59,7 +61,7 @@ func (s *Service) handleUpdateDeviceSubscription(e *core.RequestEvent) error {
 
 func (s *Service) handleDeleteDeviceSubscription(e *core.RequestEvent) error {
 	subID := e.Request.PathValue("subId")
-	if err := s.DeleteDeviceSubscription(e.Request.Context(), requestActor(e), e.RealIP(), subID); err != nil {
+	if err := s.DeleteDeviceSubscription(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), subID); err != nil {
 		return s.writeError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
@@ -67,7 +69,7 @@ func (s *Service) handleDeleteDeviceSubscription(e *core.RequestEvent) error {
 
 func (s *Service) handleRotateDeviceSubscription(e *core.RequestEvent) error {
 	subID := e.Request.PathValue("subId")
-	res, err := s.RotateDeviceSubscription(e.Request.Context(), requestActor(e), e.RealIP(), subID)
+	res, err := s.RotateDeviceSubscription(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), subID)
 	if err != nil {
 		return s.writeError(e, err)
 	}

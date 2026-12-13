@@ -295,6 +295,7 @@ func (s *Service) saveDeployedArtifactLocked(ctx context.Context, actor, ip, ins
 		_ = s.secrets.Delete(ctx, actor, ip, prevRef)
 	}
 	s.cleanupDeployedArtifactSecrets(ctx, actor, ip, inst.Id, secID)
+	s.invalidateDeviceSubCacheForInstance(inst.Id)
 	return art, nil
 }
 
@@ -321,6 +322,7 @@ func (s *Service) clearDeployedArtifactRefLocked(ctx context.Context, actor, ip,
 		_ = s.secrets.Delete(ctx, actor, ip, oldRef)
 	}
 	s.cleanupDeployedArtifactSecrets(ctx, actor, ip, id, "")
+	s.invalidateDeviceSubCacheForInstance(id)
 }
 
 // invalidateDeployedArtifactLocked 在重新导入或切出 full 模式后使旧已部署记录失效并清理密钥（M10）。

@@ -4,9 +4,13 @@ package proxy
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
+	"io"
+	"math"
 	"net/netip"
 	"regexp"
 	"sort"
@@ -253,32 +257,173 @@ func ProcessNodes(rawNodes []ProxyNode, opts ProcessOptions) (*ProcessResult, er
 	return res, nil
 }
 
+// nodeFingerprintKeys 定义节点语义指纹覆盖的固定字段顺序（包级只读切片，避免每次调用重复分配）。
+var nodeFingerprintKeys = []string{
+	"type", "server", "port",
+	"cipher", "password", "uuid", "alterId", "username",
+	"flow", "tls", "sni", "servername", "alpn", "client-fingerprint", "fingerprint",
+	"skip-cert-verify", "udp", "network",
+	"ws-opts", "grpc-opts", "h2-opts", "http-opts", "reality-opts",
+	"plugin", "plugin-opts",
+	"obfs", "obfs-password", "ports",
+	"congestion-controller", "udp-relay-mode", "disable-sni",
+	"public-key", "private-key", "pre-shared-key", "ip", "ipv6", "mtu",
+	"protocol", "protocol-param", "obfs-param",
+	"version", "psk",
+	"dialer-proxy", // 手动节点不同 dialer-proxy 必须保留（neko-cube compile.test.ts:71）
+}
+
 // NodeFingerprint 计算节点语义指纹（借鉴 neko-cube：覆盖 type、server、port、认证与传输字段，忽略 name）。
+// 直接按固定字段顺序与类型/长度分隔符流式写入 SHA-256，避免每节点构造临时 map 与 json.Marshal 分配。
 func NodeFingerprint(node ProxyNode) string {
-	// 仅纳入定义连接端点、认证和传输的核心字段（不包含 name，确保跨订阅同名/异名完全相同的节点可去重）。
-	keys := []string{
-		"type", "server", "port",
-		"cipher", "password", "uuid", "alterId", "username",
-		"flow", "tls", "sni", "servername", "alpn", "client-fingerprint", "fingerprint",
-		"skip-cert-verify", "udp", "network",
-		"ws-opts", "grpc-opts", "h2-opts", "http-opts", "reality-opts",
-		"plugin", "plugin-opts",
-		"obfs", "obfs-password", "ports",
-		"congestion-controller", "udp-relay-mode", "disable-sni",
-		"public-key", "private-key", "pre-shared-key", "ip", "ipv6", "mtu",
-		"protocol", "protocol-param", "obfs-param",
-		"version", "psk",
-		"dialer-proxy", // 手动节点不同 dialer-proxy 必须保留（neko-cube compile.test.ts:71）
-	}
-	canonical := make(map[string]any, len(keys))
-	for _, k := range keys {
-		if v, ok := node[k]; ok && v != nil {
-			canonical[k] = v
+	h := sha256.New()
+	var buf [9]byte
+	for _, k := range nodeFingerprintKeys {
+		v, ok := node[k]
+		if !ok || v == nil {
+			continue
 		}
+		buf[0] = 'K'
+		binary.BigEndian.PutUint64(buf[1:9], uint64(len(k)))
+		_, _ = h.Write(buf[:9])
+		_, _ = io.WriteString(h, k)
+		writeCanonicalHashValue(h, v, &buf)
+		buf[0] = 0
+		_, _ = h.Write(buf[:1])
 	}
-	raw, _ := json.Marshal(canonical)
-	sum := sha256.Sum256(raw)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
 	return hex.EncodeToString(sum[:])
+}
+
+func writeCanonicalHashValue(h hash.Hash, v any, buf *[9]byte) {
+	switch x := v.(type) {
+	case nil:
+		buf[0] = 'N'
+		_, _ = h.Write(buf[:1])
+	case bool:
+		buf[0] = 'B'
+		if x {
+			buf[1] = '1'
+		} else {
+			buf[1] = '0'
+		}
+		_, _ = h.Write(buf[:2])
+	case string:
+		buf[0] = 'S'
+		binary.BigEndian.PutUint64(buf[1:9], uint64(len(x)))
+		_, _ = h.Write(buf[:9])
+		_, _ = io.WriteString(h, x)
+	case int:
+		writeCanonicalInt64(h, int64(x), buf)
+	case int8:
+		writeCanonicalInt64(h, int64(x), buf)
+	case int16:
+		writeCanonicalInt64(h, int64(x), buf)
+	case int32:
+		writeCanonicalInt64(h, int64(x), buf)
+	case int64:
+		writeCanonicalInt64(h, x, buf)
+	case uint:
+		writeCanonicalUint64(h, uint64(x), buf)
+	case uint8:
+		writeCanonicalUint64(h, uint64(x), buf)
+	case uint16:
+		writeCanonicalUint64(h, uint64(x), buf)
+	case uint32:
+		writeCanonicalUint64(h, uint64(x), buf)
+	case uint64:
+		writeCanonicalUint64(h, x, buf)
+	case float32:
+		writeCanonicalFloat64(h, float64(x), buf)
+	case float64:
+		writeCanonicalFloat64(h, x, buf)
+	case json.Number:
+		if iv, err := x.Int64(); err == nil {
+			writeCanonicalInt64(h, iv, buf)
+			return
+		}
+		if fv, err := x.Float64(); err == nil {
+			writeCanonicalFloat64(h, fv, buf)
+			return
+		}
+		s := x.String()
+		buf[0] = 'S'
+		binary.BigEndian.PutUint64(buf[1:9], uint64(len(s)))
+		_, _ = h.Write(buf[:9])
+		_, _ = io.WriteString(h, s)
+	case []string:
+		buf[0] = '['
+		binary.BigEndian.PutUint64(buf[1:9], uint64(len(x)))
+		_, _ = h.Write(buf[:9])
+		for _, item := range x {
+			buf[0] = 'S'
+			binary.BigEndian.PutUint64(buf[1:9], uint64(len(item)))
+			_, _ = h.Write(buf[:9])
+			_, _ = io.WriteString(h, item)
+		}
+		buf[0] = ']'
+		_, _ = h.Write(buf[:1])
+	case []any:
+		buf[0] = '['
+		binary.BigEndian.PutUint64(buf[1:9], uint64(len(x)))
+		_, _ = h.Write(buf[:9])
+		for _, item := range x {
+			writeCanonicalHashValue(h, item, buf)
+		}
+		buf[0] = ']'
+		_, _ = h.Write(buf[:1])
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		buf[0] = '{'
+		binary.BigEndian.PutUint64(buf[1:9], uint64(len(keys)))
+		_, _ = h.Write(buf[:9])
+		for _, k := range keys {
+			buf[0] = 'S'
+			binary.BigEndian.PutUint64(buf[1:9], uint64(len(k)))
+			_, _ = h.Write(buf[:9])
+			_, _ = io.WriteString(h, k)
+			writeCanonicalHashValue(h, x[k], buf)
+		}
+		buf[0] = '}'
+		_, _ = h.Write(buf[:1])
+	default:
+		s := fmt.Sprint(v)
+		buf[0] = '?'
+		binary.BigEndian.PutUint64(buf[1:9], uint64(len(s)))
+		_, _ = h.Write(buf[:9])
+		_, _ = io.WriteString(h, s)
+	}
+}
+
+func writeCanonicalInt64(h hash.Hash, n int64, buf *[9]byte) {
+	buf[0] = 'I'
+	binary.BigEndian.PutUint64(buf[1:9], uint64(n))
+	_, _ = h.Write(buf[:9])
+}
+
+func writeCanonicalUint64(h hash.Hash, n uint64, buf *[9]byte) {
+	if n <= math.MaxInt64 {
+		writeCanonicalInt64(h, int64(n), buf)
+		return
+	}
+	buf[0] = 'U'
+	binary.BigEndian.PutUint64(buf[1:9], n)
+	_, _ = h.Write(buf[:9])
+}
+
+func writeCanonicalFloat64(h hash.Hash, f float64, buf *[9]byte) {
+	if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && f >= math.MinInt64 && f <= float64(1<<53) {
+		writeCanonicalInt64(h, int64(f), buf)
+		return
+	}
+	buf[0] = 'F'
+	binary.BigEndian.PutUint64(buf[1:9], math.Float64bits(f))
+	_, _ = h.Write(buf[:9])
 }
 
 func allocateCollisionName(base string, used map[string]bool) string {
