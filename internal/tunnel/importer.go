@@ -260,7 +260,7 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 		if val == "" || val == frpengine.RedactedValue {
 			return "", nil
 		}
-		secName, err := s.allocateUniqueSecretName(nameHint)
+		secName, err := s.allocateUniqueSecretName(ctx, nameHint)
 		if err != nil {
 			return "", err
 		}
@@ -1525,17 +1525,16 @@ func (s *Service) allocateUniqueServerName(base string) string {
 	return allocateUniqueFromSet(base, used)
 }
 
-func (s *Service) allocateUniqueSecretName(base string) (string, error) {
+func (s *Service) allocateUniqueSecretName(ctx context.Context, base string) (string, error) {
 	clean := sanitizeSecretName(base)
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSecrets)
-	if err != nil {
-		return "", err
-	}
 	used := map[string]bool{}
-	var recs []*core.Record
-	if err := s.app.RecordQuery(col).All(&recs); err == nil {
-		for _, r := range recs {
-			used[r.GetString("name")] = true
+	if s.secrets != nil {
+		items, err := s.secrets.List(ctx)
+		if err != nil {
+			return "", err
+		}
+		for _, item := range items {
+			used[item.Name] = true
 		}
 	}
 	return allocateUniqueFromSet(clean, used), nil

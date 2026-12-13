@@ -26,8 +26,10 @@ import (
 const AllServers = "all"
 
 const (
-	serverLogPrefixName = "ohmynet"
-	replayEndFrame      = "event: replay-end\ndata:\n\n"
+	serverLogPrefixName       = "ohmynet"
+	replayEndFrame            = "event: replay-end\ndata:\n\n"
+	maxLineReaderPartialBytes = 64 * 1024
+	maxTailLogLines           = 2000
 )
 
 // ErrLogNotFound 表示尚无可用的 frpc 日志文件。
@@ -111,6 +113,13 @@ func (s *engineLogSink) registerServer(serverID string, secrets []string) {
 	s.secrets[serverID] = set
 }
 
+func (s *engineLogSink) unregisterServer(serverID string) {
+	s.mu.Lock()
+	delete(s.serverIDs, serverID)
+	delete(s.secrets, serverID)
+	s.mu.Unlock()
+}
+
 func (s *engineLogSink) scrubLine(p []byte) []byte {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -185,6 +194,17 @@ func (r *globalLogRouter) bindServer(serverID string, sink *engineLogSink, secre
 	sink.registerServer(serverID, secrets)
 	r.mu.Lock()
 	r.byServer[serverID] = sink
+	r.mu.Unlock()
+}
+
+func (r *globalLogRouter) unbindServer(serverID string, sink *engineLogSink) {
+	if sink != nil {
+		sink.unregisterServer(serverID)
+	}
+	r.mu.Lock()
+	if cur, ok := r.byServer[serverID]; ok && (sink == nil || cur == sink) {
+		delete(r.byServer, serverID)
+	}
 	r.mu.Unlock()
 }
 
@@ -357,10 +377,20 @@ func (r *lineReader) feed(data []byte) []string {
 	r.partial = append(r.partial, data...)
 	last := bytes.LastIndexByte(r.partial, '\n')
 	if last < 0 {
+		// 限制无换行超长日志行的内存缓存上限，避免异常输入导致 SSE 读缓冲无界增长。
+		if len(r.partial) > maxLineReaderPartialBytes {
+			line := string(r.partial[:maxLineReaderPartialBytes])
+			r.partial = nil
+			return []string{line}
+		}
 		return nil
 	}
 	complete := string(r.partial[:last])
-	r.partial = append([]byte(nil), r.partial[last+1:]...)
+	tail := r.partial[last+1:]
+	if len(tail) > maxLineReaderPartialBytes {
+		tail = tail[:maxLineReaderPartialBytes]
+	}
+	r.partial = append([]byte(nil), tail...)
 	return strings.Split(complete, "\n")
 }
 
@@ -372,6 +402,9 @@ func (r *lineReader) reset() {
 func (e *Engine) TailLogs(serverID, minLevel string, serverNames map[string]string, maxLines int) ([]string, error) {
 	if maxLines <= 0 {
 		maxLines = 50
+	}
+	if maxLines > maxTailLogLines {
+		maxLines = maxTailLogLines
 	}
 	filter, err := buildLogFilter(serverID, minLevel, serverNames)
 	if err != nil {
