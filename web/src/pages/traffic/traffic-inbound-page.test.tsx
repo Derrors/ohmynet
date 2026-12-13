@@ -8,7 +8,7 @@ import i18n from "@/i18n";
 import { api } from "@/lib/api";
 import * as authModule from "@/lib/auth";
 import { exposureApi, type ExposureDTO } from "@/lib/exposure-api";
-import { trafficApi } from "@/lib/traffic-api";
+import { fillInboundTrendBuckets, trafficApi } from "@/lib/traffic-api";
 import { tunnelApi } from "@/lib/tunnel-api";
 import { TrafficLayout } from "./traffic-layout";
 import { TrafficInboundPage } from "./traffic-inbound-page";
@@ -44,13 +44,15 @@ function renderWithProviders(ui: ReactNode, initialEntry = "/traffic/inbound") {
   );
 }
 
-function mockInboundData() {
+function mockInboundData(retentionHourlyDays = 30) {
   const getSummary = vi
     .spyOn(trafficApi, "getInboundSummary")
     .mockResolvedValue({
       granularity: "minute",
       start: "2026-12-12T00:00:00Z",
       end: "2026-12-13T00:00:00Z",
+      retention_minute_days: 7,
+      retention_hourly_days: retentionHourlyDays,
       routes: {
         requests: 125,
         bytes_in: 102400,
@@ -146,6 +148,8 @@ function mockInboundData() {
       granularity: "minute",
       start: "2026-12-12T00:00:00Z",
       end: "2026-12-13T00:00:00Z",
+      retention_minute_days: 7,
+      retention_hourly_days: retentionHourlyDays,
       total: 2,
       items: [
         {
@@ -279,6 +283,8 @@ function mockInboundData() {
       granularity: "minute",
       start: "2026-12-12T00:00:00Z",
       end: "2026-12-13T00:00:00Z",
+      retention_minute_days: 7,
+      retention_hourly_days: retentionHourlyDays,
       total: 2,
       items: [
         {
@@ -376,6 +382,10 @@ describe("M7 D6 Inbound Traffic UI", () => {
     expect(screen.getAllByText("未匹配 / 扫描").length).toBeGreaterThanOrEqual(
       2,
     );
+    // S3: Unmatched is explicitly annotated as a subset of direct + frp
+    expect(screen.getByTestId("inbound-unmatched-subset")).toHaveTextContent(
+      "已包含在上方直连 / 隧道统计中",
+    );
 
     // Switch to frp Tunnels tab -> verify wire bytes and XTCP P2P badge
     await user.click(screen.getByTestId("inbound-tab-tunnels"));
@@ -450,8 +460,9 @@ describe("M7 D6 Inbound Traffic UI", () => {
       expect(screen.getByTestId("exposure-inbound-exp1")).toBeInTheDocument();
     });
     const cell = screen.getByTestId("exposure-inbound-exp1");
-    expect(cell).toHaveTextContent("118 req");
+    expect(cell).toHaveTextContent("118 次请求");
     expect(cell).toHaveTextContent("2xx:110");
+    expect(cell).toHaveTextContent("3xx:5");
     expect(cell).toHaveTextContent("direct: 73");
     expect(cell).toHaveTextContent("frp: 45");
 
@@ -481,13 +492,16 @@ describe("M7 D6 Inbound Traffic UI", () => {
       expect(screen.getByTestId("exposure-detail-inbound")).toBeInTheDocument();
     });
     expect(screen.getByTestId("exposure-detail-direct-split")).toHaveTextContent(
-      "73 req",
+      "73 次请求",
     );
     expect(screen.getByTestId("exposure-detail-frp-split")).toHaveTextContent(
-      "45 req",
+      "45 次请求",
     );
     expect(screen.getByTestId("exposure-detail-inbound")).toHaveTextContent(
       "2xx: 110",
+    );
+    expect(screen.getByTestId("exposure-detail-inbound")).toHaveTextContent(
+      "3xx: 5",
     );
   });
 
@@ -613,6 +627,9 @@ describe("M7 D6 Inbound Traffic UI", () => {
     expect(screen.getByTestId("frp-proxy-inbound-web-tcp")).toHaveTextContent(
       "500 KB",
     );
+    expect(screen.getByTestId("frp-wire-note-web-tcp")).toHaveTextContent(
+      "含加密/压缩线缆字节",
+    );
     expect(screen.getByTestId("frp-xtcp-badge")).toHaveTextContent(
       "不含 P2P 直连流量",
     );
@@ -626,5 +643,303 @@ describe("M7 D6 Inbound Traffic UI", () => {
         limit: 500,
       });
     });
+  });
+
+  it("fills zero intermediate buckets for sparse trend points (M7 R1 M4)", () => {
+    const filled = fillInboundTrendBuckets(
+      [
+        {
+          time: "2026-12-13T01:00:00Z",
+          bytesIn: 1024,
+          bytesOut: 2048,
+          count: 5,
+        },
+        {
+          time: "2026-12-13T13:00:00Z",
+          bytesIn: 512,
+          bytesOut: 1024,
+          count: 2,
+        },
+      ],
+      "2026-12-13T01:00:00Z",
+      "2026-12-13T13:00:00Z",
+      "hourly",
+    );
+    // 01:00 through 13:00 inclusive = 13 buckets (11 intermediate zero buckets)
+    expect(filled).toHaveLength(13);
+    expect(filled[0].bytesIn).toBe(1024);
+    expect(filled[1].bytesIn).toBe(0);
+    expect(filled[1].count).toBe(0);
+    expect(filled[6].bytesOut).toBe(0);
+    expect(filled[12].bytesIn).toBe(512);
+    expect(
+      fillInboundTrendBuckets([], "2026-12-13T01:00:00Z", "2026-12-13T13:00:00Z", "hourly"),
+    ).toEqual([]);
+  });
+
+  it("shows backend error states and disables windows exceeding retention across all 4 inbound views (M7 R1 M2)", async () => {
+    mockAuth("viewer");
+    // 1) Retention=7d disables 30d button on TrafficInboundPage
+    mockInboundData(7);
+    renderWithProviders(<TrafficInboundPage />);
+    await waitFor(() => {
+      expect(screen.getByTestId("inbound-window-30d")).toBeDisabled();
+    });
+    expect(screen.getByTestId("inbound-window-7d")).not.toBeDisabled();
+
+    // 2) Error state on TrafficInboundPage displays backend error message instead of 0 req
+    cleanup();
+    vi.restoreAllMocks();
+    mockAuth("viewer");
+    const errMsg = "requested time range exceeds hourly retention (7 days)";
+    vi.spyOn(trafficApi, "getInboundSummary").mockRejectedValue(new Error(errMsg));
+    vi.spyOn(trafficApi, "getInboundTrend").mockRejectedValue(new Error(errMsg));
+    vi.spyOn(trafficApi, "getInboundExposures").mockRejectedValue(new Error(errMsg));
+    vi.spyOn(trafficApi, "getInboundRoutes").mockRejectedValue(new Error(errMsg));
+    vi.spyOn(trafficApi, "getInboundTunnels").mockRejectedValue(new Error(errMsg));
+
+    renderWithProviders(<TrafficInboundPage />);
+    await waitFor(() => {
+      expect(screen.getByTestId("inbound-error-banner")).toHaveTextContent(errMsg);
+    });
+
+    // 3) Error state + retention=3d disabling 7d on ExposuresPage & ExposureDetailDialog
+    cleanup();
+    vi.restoreAllMocks();
+    mockAuth("viewer");
+    vi.spyOn(exposureApi, "listExposures").mockResolvedValue({
+      items: [SAMPLE_EXPOSURE],
+    });
+    vi.spyOn(exposureApi, "listServices").mockResolvedValue({ items: [] });
+    vi.spyOn(exposureApi, "getOrphans").mockResolvedValue({
+      count: 0,
+      items: [],
+      checked_at: "2026-12-13T00:00:00Z",
+    });
+    vi.spyOn(exposureApi, "getExposure").mockResolvedValue(SAMPLE_EXPOSURE);
+    vi.spyOn(exposureApi, "listJobs").mockResolvedValue({ items: [] });
+    vi.spyOn(trafficApi, "getInboundExposures").mockRejectedValue(new Error(errMsg));
+
+    renderWithProviders(<ExposuresPage />, "/reachability/exposures");
+    await waitFor(() => {
+      expect(screen.getByTestId("exposure-inbound-error")).toHaveTextContent(errMsg);
+    });
+    expect(screen.getByTestId("exposure-inbound-exp1")).toHaveTextContent("加载失败");
+
+    cleanup();
+    renderWithProviders(
+      <ExposureDetailDialog
+        exposureId="exp1"
+        open={true}
+        isAdmin={false}
+        onOpenChange={() => {}}
+        onEdit={() => {}}
+      />,
+      "/reachability/exposures",
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("exposure-detail-inbound-error")).toHaveTextContent(errMsg);
+    });
+    expect(screen.queryByText("该时间窗口内暂无入站流量统计。")).not.toBeInTheDocument();
+
+    // 4) Error state on FRPPage (viewer role) + strict (name, type) non-fallback check
+    cleanup();
+    vi.restoreAllMocks();
+    mockAuth("viewer");
+    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
+      total_instances: 0,
+      managed_instances: 0,
+      unmanaged_instances: 0,
+      pending_instances: 0,
+      has_any_pending_changes: false,
+      instances: [],
+    });
+    vi.spyOn(tunnelApi, "listServers").mockResolvedValue({
+      items: [
+        {
+          id: "srv1",
+          name: "edge-frps",
+          server_addr: "frps.example.com",
+          server_port: 7000,
+          user: "",
+          auth_method: "token",
+          auth_secret: "",
+          auth_config: {},
+          transport: { protocol: "tcp", tls: { enable: true } },
+          log_config: { level: "info", max_days: 3 },
+          metadatas: {},
+          tls_client_key: "",
+          tls_client_cert: "",
+          tls_trusted_ca: "",
+          tls_insecure_skip_verify: false,
+          tls_unverified: false,
+          description: "",
+          enabled: true,
+          auto_start: true,
+          owned_by: "",
+          status: "running",
+          resolved_ips: [],
+          resolved_at: "",
+          bound_local_ip: "",
+          last_error: "",
+          unsupported_reason: "",
+          proxy_count: 1,
+          online_proxy_count: 1,
+          visitor_count: 0,
+          created: "2026-12-12T00:00:00Z",
+          updated: "2026-12-12T00:00:00Z",
+        },
+      ],
+    });
+    vi.spyOn(tunnelApi, "listProxies").mockResolvedValue({
+      items: [
+        {
+          id: "p1",
+          server: "srv1",
+          name: "web-tcp",
+          proxy_type: "udp",
+          local_ip: "127.0.0.1",
+          local_port: 8443,
+          remote_port: 9443,
+          custom_domains: [],
+          subdomain: "",
+          secret_key: "",
+          http_password: "",
+          plugin_password: "",
+          plugin_tls_key: "",
+          allow_users: [],
+          health_check: {},
+          options: {},
+          description: "",
+          owned_by: "",
+          transport: {},
+          plugin: {},
+          enabled: true,
+          boot_status: "online",
+          last_error: "",
+          unsupported_reason: "",
+          created: "2026-12-12T00:00:00Z",
+          updated: "2026-12-12T00:00:00Z",
+        },
+      ],
+    });
+    vi.spyOn(tunnelApi, "listVisitors").mockResolvedValue({ items: [] });
+    vi.spyOn(trafficApi, "getInboundTunnels").mockRejectedValue(new Error(errMsg));
+
+    renderWithProviders(<FRPPage />, "/reachability/frp");
+    await waitFor(() => {
+      expect(screen.getByTestId("frp-inbound-error")).toHaveTextContent(errMsg);
+    });
+    expect(screen.getByTestId("frp-proxy-inbound-web-tcp")).toHaveTextContent("加载失败");
+
+    // Verify retention=3d disables 7d on FRPPage & mismatched proxy_type ("tcp" stat vs "udp" proxy) shows "—"
+    cleanup();
+    vi.spyOn(trafficApi, "getInboundTunnels").mockResolvedValue({
+      granularity: "minute",
+      start: "2026-12-12T00:00:00Z",
+      end: "2026-12-13T00:00:00Z",
+      retention_minute_days: 3,
+      retention_hourly_days: 3,
+      total: 1,
+      items: [
+        {
+          server_id: "srv1",
+          server_name: "edge-frps",
+          proxy_id: "p1",
+          proxy_name: "web-tcp",
+          proxy_type: "tcp",
+          conns: 99,
+          bytes_in: 9999,
+          bytes_out: 9999,
+        },
+      ],
+    });
+    renderWithProviders(<FRPPage />, "/reachability/frp");
+    await waitFor(() => {
+      expect(screen.getByTestId("frp-inbound-window-7d")).toBeDisabled();
+    });
+    // Proxy is "udp" while stale stat is "tcp" -> must NOT falsely match!
+    expect(screen.getByTestId("frp-proxy-inbound-web-tcp")).toHaveTextContent("—");
+  });
+
+  it("renders clean empty states on TrafficInboundPage when there is no inbound traffic (M7 R1 S4)", async () => {
+    mockAuth("viewer");
+    vi.spyOn(trafficApi, "getInboundSummary").mockResolvedValue({
+      granularity: "minute",
+      start: "2026-12-12T00:00:00Z",
+      end: "2026-12-13T00:00:00Z",
+      retention_minute_days: 7,
+      retention_hourly_days: 30,
+      routes: {
+        requests: 0,
+        bytes_in: 0,
+        bytes_out: 0,
+        status_2xx: 0,
+        status_3xx: 0,
+        status_4xx: 0,
+        status_5xx: 0,
+        ws_upgrades: 0,
+        ws_bytes_in: 0,
+        ws_bytes_out: 0,
+        by_listener: {},
+        unmatched: {
+          requests: 0,
+          bytes_in: 0,
+          bytes_out: 0,
+          status_2xx: 0,
+          status_3xx: 0,
+          status_4xx: 0,
+          status_5xx: 0,
+          ws_upgrades: 0,
+          ws_bytes_in: 0,
+          ws_bytes_out: 0,
+        },
+      },
+      tunnels: { conns: 0, bytes_in: 0, bytes_out: 0 },
+      overlap_note: "",
+    });
+    vi.spyOn(trafficApi, "getInboundTrend").mockResolvedValue({
+      granularity: "minute",
+      start: "2026-12-12T00:00:00Z",
+      end: "2026-12-13T00:00:00Z",
+      scope: "all",
+      route_points: [],
+      tunnel_points: [],
+    });
+    vi.spyOn(trafficApi, "getInboundExposures").mockResolvedValue({
+      granularity: "minute",
+      start: "2026-12-12T00:00:00Z",
+      end: "2026-12-13T00:00:00Z",
+      total: 0,
+      items: [],
+    });
+    vi.spyOn(trafficApi, "getInboundRoutes").mockResolvedValue({
+      granularity: "minute",
+      start: "2026-12-12T00:00:00Z",
+      end: "2026-12-13T00:00:00Z",
+      total: 0,
+      items: [],
+    });
+    vi.spyOn(trafficApi, "getInboundTunnels").mockResolvedValue({
+      granularity: "minute",
+      start: "2026-12-12T00:00:00Z",
+      end: "2026-12-13T00:00:00Z",
+      total: 0,
+      items: [],
+    });
+
+    renderWithProviders(<TrafficInboundPage />);
+    await waitFor(() => {
+      expect(
+        screen.getByText("当前时间窗口暂无 Exposure 入站流量"),
+      ).toBeInTheDocument();
+    });
+    expect(
+      screen.getByText("当前时间窗口暂无入站趋势数据"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("当前时间窗口暂无路由入站流量"),
+    ).toBeInTheDocument();
   });
 });

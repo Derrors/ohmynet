@@ -1177,16 +1177,20 @@
       "summaryRoutesTitle": "入口路由层（HTTP / WebSocket）",
       "summaryRoutesDesc": "按监听类型拆分 direct 与 frp，未匹配路由的扫描请求单独归桶。",
       "requests": "请求数",
-      "bytesIn": "入站字节",
-      "bytesOut": "出站字节",
+      "reqUnit": "次请求",
+      "bytesIn": "请求字节",
+      "bytesOut": "响应字节",
       "listenerDirect": "直连监听（direct）",
       "listenerFrp": "隧道监听（frp）",
       "unmatchedBucket": "未匹配 / 扫描",
+      "unmatchedSubsetHint": "已包含在上方直连 / 隧道统计中",
+      "loadError": "加载入站流量失败",
+      "windowExceedsRetention": "超出当前小时级保留期（{{days}} 天）",
       "summaryTunnelsTitle": "内嵌 frpc 隧道层（线缆字节）",
       "summaryTunnelsDesc": "按 frp 服务器与代理维度统计已建立的隧道连接数与线缆传输字节。",
       "conns": "连接数",
       "wireBytesIn": "线缆入站",
-      "wireBytesOut": "线缆出站",
+      "wireBytesOut": "线缆响应",
       "tunnelCaveat": "启用加密或压缩时，隧道字节为线缆层字节；XTCP 点对点直连流量不经过 workConn，不纳入计数。",
       "tabs": {
         "exposures": "Exposure / 路由视角",
@@ -1829,7 +1833,10 @@
       },
       "wireBytesHint": "按连接数与线缆字节统计",
       "connsUnit": "连接",
-      "xtcpNotCounted": "不含 P2P 直连流量"
+      "xtcpNotCounted": "不含 P2P 直连流量",
+      "wireBytesBadge": "含加密/压缩线缆字节",
+      "loadError": "加载隧道入站流量失败",
+      "loadFailedShort": "加载失败"
     }
   },
   "agents": {
@@ -2019,11 +2026,14 @@
       "detailTitle": "入站流量统计",
       "viewAnalytics": "查看入站分析",
       "requests": "请求数",
-      "bytesIn": "入站字节",
-      "bytesOut": "出站字节",
+      "reqUnit": "次请求",
+      "bytesIn": "请求字节",
+      "bytesOut": "响应字节",
       "wsUpgrades": "WS 升级",
       "statusDist": "状态码分布",
-      "empty": "该时间窗口内暂无入站流量统计。"
+      "empty": "该时间窗口内暂无入站流量统计。",
+      "loadError": "加载入站流量统计失败",
+      "loadFailedShort": "加载失败"
     },
     "statuses": {
       "draft": "草稿",

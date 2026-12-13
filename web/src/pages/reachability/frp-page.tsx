@@ -33,7 +33,7 @@ import {
   type FRPServerDTO,
   type FRPVisitorDTO,
 } from "@/lib/tunnel-api";
-import { trafficApi } from "@/lib/traffic-api";
+import { isInboundWindowAllowed, trafficApi } from "@/lib/traffic-api";
 import type { InboundTunnelItem } from "@/lib/traffic-types";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import {
@@ -138,6 +138,9 @@ export function FRPPage() {
   );
 
   const [inboundWindow, setInboundWindow] = React.useState<"24h" | "7d">("24h");
+  const [retentionHourlyDays, setRetentionHourlyDays] = React.useState<
+    number | undefined
+  >(undefined);
 
   const proxiesQuery = useQuery({
     queryKey: ["tunnel", "proxies", selectedServerId],
@@ -153,6 +156,7 @@ export function FRPPage() {
       "tunnels",
       selectedServerId,
       inboundWindow,
+      500,
     ],
     queryFn: () =>
       trafficApi.getInboundTunnels({
@@ -165,13 +169,18 @@ export function FRPPage() {
     staleTime: 15_000,
   });
 
+  React.useEffect(() => {
+    const days = inboundTunnelsQuery.data?.retention_hourly_days;
+    if (days && days > 0) {
+      setRetentionHourlyDays(days);
+    }
+  }, [inboundTunnelsQuery.data?.retention_hourly_days]);
+
+  // M7 R1 S4：严格按 (proxy_name, proxy_type) 精确匹配，不按代理名兜底，避免改类型后匹配错行。
   const inboundTunnelByProxy = React.useMemo(() => {
     const map = new Map<string, InboundTunnelItem>();
     for (const item of inboundTunnelsQuery.data?.items ?? []) {
       map.set(`${item.proxy_name}\0${item.proxy_type.toLowerCase()}`, item);
-      if (!map.has(item.proxy_name)) {
-        map.set(item.proxy_name, item);
-      }
     }
     return map;
   }, [inboundTunnelsQuery.data?.items]);
@@ -769,8 +778,8 @@ export function FRPPage() {
                   </TabsTrigger>
                 </TabsList>
 
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] text-muted-foreground hidden sm:inline">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] text-muted-foreground">
                     {t("tunnel.inbound.wireBytesHint")}
                   </span>
                   <div
@@ -778,27 +787,58 @@ export function FRPPage() {
                     role="group"
                     aria-label={t("tunnel.inbound.windowLabel")}
                   >
-                    {(["24h", "7d"] as const).map((w) => (
-                      <button
-                        key={w}
-                        type="button"
-                        onClick={() => setInboundWindow(w)}
-                        data-testid={`frp-inbound-window-${w}`}
-                        className={cn(
-                          "px-2.5 py-1 text-xs font-medium rounded-md transition-all",
-                          inboundWindow === w
-                            ? "bg-card text-foreground shadow-xs"
-                            : "text-muted-foreground hover:text-foreground",
-                        )}
-                      >
-                        {t(`tunnel.inbound.windows.${w}`)}
-                      </button>
-                    ))}
+                    {(["24h", "7d"] as const).map((w) => {
+                      const allowed = isInboundWindowAllowed(
+                        w,
+                        retentionHourlyDays,
+                      );
+                      return (
+                        <button
+                          key={w}
+                          type="button"
+                          disabled={!allowed}
+                          title={
+                            !allowed && retentionHourlyDays
+                              ? t("traffic.inbound.windowExceedsRetention", {
+                                  days: retentionHourlyDays,
+                                })
+                              : undefined
+                          }
+                          onClick={() => setInboundWindow(w)}
+                          data-testid={`frp-inbound-window-${w}`}
+                          className={cn(
+                            "px-2.5 py-1 text-xs font-medium rounded-md transition-all",
+                            inboundWindow === w
+                              ? "bg-card text-foreground shadow-xs"
+                              : "text-muted-foreground hover:text-foreground",
+                            !allowed &&
+                              "opacity-45 cursor-not-allowed hover:text-muted-foreground",
+                          )}
+                        >
+                          {t(`tunnel.inbound.windows.${w}`)}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               </div>
 
               <TabsContent value="proxies" className="space-y-3">
+                {inboundTunnelsQuery.isError && (
+                  <div
+                    role="alert"
+                    data-testid="frp-inbound-error"
+                    className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive flex items-center gap-2"
+                  >
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span className="break-words">
+                      {inboundTunnelsQuery.error instanceof Error &&
+                      inboundTunnelsQuery.error.message
+                        ? inboundTunnelsQuery.error.message
+                        : t("tunnel.inbound.loadError")}
+                    </span>
+                  </div>
+                )}
                 {isAdmin && (
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
@@ -930,10 +970,9 @@ export function FRPPage() {
                               <TableCell data-testid={`frp-proxy-inbound-${p.name}`}>
                                 {(() => {
                                   const pType = (p.proxy_type || "").toLowerCase();
-                                  const stat =
-                                    inboundTunnelByProxy.get(
-                                      `${p.name}\0${pType}`,
-                                    ) ?? inboundTunnelByProxy.get(p.name);
+                                  const stat = inboundTunnelByProxy.get(
+                                    `${p.name}\0${pType}`,
+                                  );
                                   if (pType === "xtcp" || stat?.p2p_not_counted) {
                                     return (
                                       <Badge
@@ -943,6 +982,13 @@ export function FRPPage() {
                                       >
                                         {t("tunnel.inbound.xtcpNotCounted")}
                                       </Badge>
+                                    );
+                                  }
+                                  if (inboundTunnelsQuery.isError) {
+                                    return (
+                                      <span className="text-xs text-destructive">
+                                        {t("tunnel.inbound.loadFailedShort")}
+                                      </span>
                                     );
                                   }
                                   if (
@@ -961,6 +1007,15 @@ export function FRPPage() {
                                           ↓ {formatBytes(stat.bytes_in)} / ↑{" "}
                                           {formatBytes(stat.bytes_out)}
                                         </div>
+                                        {stat.wire_bytes_note && (
+                                          <Badge
+                                            variant="secondary"
+                                            className="text-[10px] font-sans"
+                                            data-testid={`frp-wire-note-${p.name}`}
+                                          >
+                                            {t("tunnel.inbound.wireBytesBadge")}
+                                          </Badge>
+                                        )}
                                       </div>
                                     );
                                   }

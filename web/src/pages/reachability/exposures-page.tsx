@@ -22,7 +22,7 @@ import {
   type ExposureDTO,
   type OrphanPlanPreviewDTO,
 } from "@/lib/exposure-api";
-import { trafficApi } from "@/lib/traffic-api";
+import { isInboundWindowAllowed, trafficApi } from "@/lib/traffic-api";
 import type {
   InboundExposureItem,
   InboundRouteMetrics,
@@ -107,6 +107,9 @@ export function ExposuresPage() {
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const [inboundWindow, setInboundWindow] = React.useState<"24h" | "7d">("24h");
+  const [retentionHourlyDays, setRetentionHourlyDays] = React.useState<
+    number | undefined
+  >(undefined);
 
   const {
     data: exposuresRes,
@@ -118,13 +121,25 @@ export function ExposuresPage() {
   });
   const exposures = exposuresRes?.items ?? [];
 
-  const { data: inboundRes, refetch: refetchInbound } = useQuery({
-    queryKey: ["traffic", "inbound", "exposures", inboundWindow],
+  const {
+    data: inboundRes,
+    isError: inboundIsError,
+    error: inboundError,
+    refetch: refetchInbound,
+  } = useQuery({
+    queryKey: ["traffic", "inbound", "exposures", inboundWindow, 500],
     queryFn: () =>
       trafficApi.getInboundExposures({ window: inboundWindow, limit: 500 }),
     retry: false,
     staleTime: 15_000,
   });
+
+  React.useEffect(() => {
+    const days = inboundRes?.retention_hourly_days;
+    if (days && days > 0) {
+      setRetentionHourlyDays(days);
+    }
+  }, [inboundRes?.retention_hourly_days]);
 
   const inboundByExposure = React.useMemo(() => {
     const map = new Map<string, InboundExposureItem>();
@@ -286,25 +301,52 @@ export function ExposuresPage() {
             role="group"
             aria-label={t("exposure.inbound.windowLabel")}
           >
-            {(["24h", "7d"] as const).map((w) => (
-              <button
-                key={w}
-                type="button"
-                onClick={() => setInboundWindow(w)}
-                data-testid={`exposure-inbound-window-${w}`}
-                className={cn(
-                  "px-2.5 py-1 text-xs font-medium rounded-md transition-all",
-                  inboundWindow === w
-                    ? "bg-card text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                {t(`exposure.inbound.windows.${w}`)}
-              </button>
-            ))}
+            {(["24h", "7d"] as const).map((w) => {
+              const allowed = isInboundWindowAllowed(w, retentionHourlyDays);
+              return (
+                <button
+                  key={w}
+                  type="button"
+                  disabled={!allowed}
+                  title={
+                    !allowed && retentionHourlyDays
+                      ? t("traffic.inbound.windowExceedsRetention", {
+                          days: retentionHourlyDays,
+                        })
+                      : undefined
+                  }
+                  onClick={() => setInboundWindow(w)}
+                  data-testid={`exposure-inbound-window-${w}`}
+                  className={cn(
+                    "px-2.5 py-1 text-xs font-medium rounded-md transition-all",
+                    inboundWindow === w
+                      ? "bg-card text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                    !allowed &&
+                      "opacity-45 cursor-not-allowed hover:text-muted-foreground",
+                  )}
+                >
+                  {t(`exposure.inbound.windows.${w}`)}
+                </button>
+              );
+            })}
           </div>
         </CardHeader>
         <CardContent>
+          {inboundIsError && (
+            <div
+              role="alert"
+              data-testid="exposure-inbound-error"
+              className="mb-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive flex items-center gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span className="break-words">
+                {inboundError instanceof Error && inboundError.message
+                  ? inboundError.message
+                  : t("exposure.inbound.loadError")}
+              </span>
+            </div>
+          )}
           {isLoading ? (
             <div className="flex items-center justify-center py-12">
               <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
@@ -406,10 +448,15 @@ export function ExposuresPage() {
                         )}
                       </TableCell>
                       <TableCell data-testid={`exposure-inbound-${exp.id}`}>
-                        {hasInbound && inbound ? (
+                        {inboundIsError ? (
+                          <span className="text-xs text-destructive">
+                            {t("exposure.inbound.loadFailedShort")}
+                          </span>
+                        ) : hasInbound && inbound ? (
                           <div className="space-y-1 text-xs">
                             <div className="font-mono tabular-nums font-medium">
-                              {formatNumber(inbound.total.requests)} req · ↓{" "}
+                              {formatNumber(inbound.total.requests)}{" "}
+                              {t("exposure.inbound.reqUnit")} · ↓{" "}
                               {formatBytes(totalIn)} / ↑{" "}
                               {formatBytes(totalOut)}
                             </div>
@@ -417,6 +464,11 @@ export function ExposuresPage() {
                               <span className="rounded px-1 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
                                 2xx:{formatNumber(inbound.total.status_2xx)}
                               </span>
+                              {inbound.total.status_3xx > 0 && (
+                                <span className="rounded px-1 bg-sky-500/15 text-sky-700 dark:text-sky-300">
+                                  3xx:{formatNumber(inbound.total.status_3xx)}
+                                </span>
+                              )}
                               {inbound.total.status_4xx > 0 && (
                                 <span className="rounded px-1 bg-amber-500/15 text-amber-800 dark:text-amber-300">
                                   4xx:{formatNumber(inbound.total.status_4xx)}

@@ -27,7 +27,7 @@ import {
   type OverwriteRecordSummary,
   type PlanPreviewDTO,
 } from "@/lib/exposure-api";
-import { trafficApi } from "@/lib/traffic-api";
+import { isInboundWindowAllowed, trafficApi } from "@/lib/traffic-api";
 import type { InboundRouteMetrics } from "@/lib/traffic-types";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -106,6 +106,9 @@ export function ExposureDetailDialog({
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [inboundWindow, setInboundWindow] = React.useState<"24h" | "7d">("24h");
+  const [retentionHourlyDays, setRetentionHourlyDays] = React.useState<
+    number | undefined
+  >(undefined);
 
   const {
     data: exp,
@@ -117,8 +120,12 @@ export function ExposureDetailDialog({
     enabled: open && Boolean(exposureId),
   });
 
-  const { data: inboundRes } = useQuery({
-    queryKey: ["traffic", "inbound", "exposure", exposureId, inboundWindow],
+  const {
+    data: inboundRes,
+    isError: inboundIsError,
+    error: inboundError,
+  } = useQuery({
+    queryKey: ["traffic", "inbound", "exposure", exposureId, inboundWindow, 10],
     queryFn: () =>
       trafficApi.getInboundExposures({
         exposure_id: exposureId!,
@@ -129,6 +136,14 @@ export function ExposureDetailDialog({
     retry: false,
     staleTime: 15_000,
   });
+
+  React.useEffect(() => {
+    const days = inboundRes?.retention_hourly_days;
+    if (days && days > 0) {
+      setRetentionHourlyDays(days);
+    }
+  }, [inboundRes?.retention_hourly_days]);
+
   const inboundStats = inboundRes?.items?.[0] ?? null;
 
   const { data: jobsRes, refetch: refetchJobs } = useQuery({
@@ -667,26 +682,55 @@ export function ExposureDetailDialog({
                   role="group"
                   aria-label={t("exposure.inbound.windowLabel")}
                 >
-                  {(["24h", "7d"] as const).map((w) => (
-                    <button
-                      key={w}
-                      type="button"
-                      onClick={() => setInboundWindow(w)}
-                      data-testid={`exposure-detail-window-${w}`}
-                      className={cn(
-                        "px-2 py-0.5 text-[11px] font-medium rounded-md transition-all",
-                        inboundWindow === w
-                          ? "bg-card text-foreground shadow-xs"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      {t(`exposure.inbound.windows.${w}`)}
-                    </button>
-                  ))}
+                  {(["24h", "7d"] as const).map((w) => {
+                    const allowed = isInboundWindowAllowed(
+                      w,
+                      retentionHourlyDays,
+                    );
+                    return (
+                      <button
+                        key={w}
+                        type="button"
+                        disabled={!allowed}
+                        title={
+                          !allowed && retentionHourlyDays
+                            ? t("traffic.inbound.windowExceedsRetention", {
+                                days: retentionHourlyDays,
+                              })
+                            : undefined
+                        }
+                        onClick={() => setInboundWindow(w)}
+                        data-testid={`exposure-detail-window-${w}`}
+                        className={cn(
+                          "px-2 py-0.5 text-[11px] font-medium rounded-md transition-all",
+                          inboundWindow === w
+                            ? "bg-card text-foreground shadow-xs"
+                            : "text-muted-foreground hover:text-foreground",
+                          !allowed &&
+                            "opacity-45 cursor-not-allowed hover:text-muted-foreground",
+                        )}
+                      >
+                        {t(`exposure.inbound.windows.${w}`)}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
-              {inboundStats &&
+              {inboundIsError ? (
+                <div
+                  role="alert"
+                  data-testid="exposure-detail-inbound-error"
+                  className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive flex items-center gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span className="break-words">
+                    {inboundError instanceof Error && inboundError.message
+                      ? inboundError.message
+                      : t("exposure.inbound.loadError")}
+                  </span>
+                </div>
+              ) : inboundStats &&
               (inboundStats.total.requests > 0 ||
                 detailBytesIn(inboundStats.total) > 0 ||
                 detailBytesOut(inboundStats.total) > 0) ? (
@@ -756,7 +800,8 @@ export function ExposureDetailDialog({
                           direct
                         </Badge>
                         <span className="font-mono font-medium">
-                          {formatNumber(inboundStats.direct.requests)} req
+                          {formatNumber(inboundStats.direct.requests)}{" "}
+                          {t("exposure.inbound.reqUnit")}
                         </span>
                       </div>
                       <div className="font-mono text-[11px] text-muted-foreground">
@@ -773,7 +818,8 @@ export function ExposureDetailDialog({
                           frp
                         </Badge>
                         <span className="font-mono font-medium">
-                          {formatNumber(inboundStats.frp.requests)} req
+                          {formatNumber(inboundStats.frp.requests)}{" "}
+                          {t("exposure.inbound.reqUnit")}
                         </span>
                       </div>
                       <div className="font-mono text-[11px] text-muted-foreground">

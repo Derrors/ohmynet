@@ -594,6 +594,8 @@ export interface InboundSummaryResponse {
   granularity: InboundGranularity;
   start: string;
   end: string;
+  retention_minute_days?: number;
+  retention_hourly_days?: number;
   routes: InboundRouteSummary;
   tunnels: InboundTunnelMetrics;
   overlap_note: string;
@@ -612,6 +614,8 @@ export interface InboundTrendResponse {
   start: string;
   end: string;
   scope: InboundTrendScope;
+  retention_minute_days?: number;
+  retention_hourly_days?: number;
   route_points: InboundRouteTrendPoint[];
   tunnel_points: InboundTunnelTrendPoint[];
 }
@@ -631,6 +635,8 @@ export interface InboundRoutesResponse {
   granularity: InboundGranularity;
   start: string;
   end: string;
+  retention_minute_days?: number;
+  retention_hourly_days?: number;
   total: number;
   items: InboundRouteItem[];
 }
@@ -650,6 +656,8 @@ export interface InboundExposuresResponse {
   granularity: InboundGranularity;
   start: string;
   end: string;
+  retention_minute_days?: number;
+  retention_hourly_days?: number;
   total: number;
   items: InboundExposureItem[];
 }
@@ -670,6 +678,8 @@ export interface InboundTunnelsResponse {
   granularity: InboundGranularity;
   start: string;
   end: string;
+  retention_minute_days?: number;
+  retention_hourly_days?: number;
   total: number;
   items: InboundTunnelItem[];
 }

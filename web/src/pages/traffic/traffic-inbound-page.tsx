@@ -1,15 +1,6 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import {
-  Area,
-  AreaChart,
-  CartesianGrid,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -38,15 +29,20 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { trafficApi } from "@/lib/traffic-api";
+import { isInboundWindowAllowed, trafficApi } from "@/lib/traffic-api";
 import type {
   InboundGranularity,
   InboundRouteMetrics,
   InboundWindowPreset,
 } from "@/lib/traffic-types";
-import { cn, formatBytes, formatNumber, parseApiTimestamp } from "@/lib/utils";
+import { cn, formatBytes, formatNumber } from "@/lib/utils";
+import {
+  InboundMetricBox,
+  InboundTrendChartCard,
+} from "./inbound-trend-chart";
 
 const WINDOW_OPTIONS: InboundWindowPreset[] = ["24h", "7d", "30d"];
+const LIST_LIMIT = 200;
 
 function totalBytesIn(m?: InboundRouteMetrics): number {
   if (!m) return 0;
@@ -58,22 +54,10 @@ function totalBytesOut(m?: InboundRouteMetrics): number {
   return (m.bytes_out || 0) + (m.ws_bytes_out || 0);
 }
 
-function formatAxisTime(raw: string, granularity: InboundGranularity): string {
-  const date = parseApiTimestamp(raw);
-  if (Number.isNaN(date.getTime())) return raw;
-  if (granularity === "hourly") {
-    return date.toLocaleString(undefined, {
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      hour12: false,
-    });
-  }
-  return date.toLocaleTimeString(undefined, {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
+function formatQueryError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === "string" && err) return err;
+  return fallback;
 }
 
 function StatusBadges({ metrics }: { metrics?: InboundRouteMetrics }) {
@@ -102,7 +86,13 @@ function StatusBadges({ metrics }: { metrics?: InboundRouteMetrics }) {
   );
 }
 
-function ListenerCell({ metrics }: { metrics?: InboundRouteMetrics }) {
+function ListenerCell({
+  metrics,
+  reqUnit,
+}: {
+  metrics?: InboundRouteMetrics;
+  reqUnit: string;
+}) {
   if (
     !metrics ||
     (metrics.requests === 0 &&
@@ -113,7 +103,9 @@ function ListenerCell({ metrics }: { metrics?: InboundRouteMetrics }) {
   }
   return (
     <div className="space-y-0.5 text-xs font-mono tabular-nums">
-      <div>{formatNumber(metrics.requests)} req</div>
+      <div>
+        {formatNumber(metrics.requests)} {reqUnit}
+      </div>
       <div className="text-[11px] text-muted-foreground">
         ↓ {formatBytes(totalBytesIn(metrics))} / ↑{" "}
         {formatBytes(totalBytesOut(metrics))}
@@ -122,74 +114,21 @@ function ListenerCell({ metrics }: { metrics?: InboundRouteMetrics }) {
   );
 }
 
-interface InboundChartTooltipProps {
-  active?: boolean;
-  payload?: Array<{
-    payload: {
-      time: string;
-      bytesIn: number;
-      bytesOut: number;
-      count: number;
-    };
-  }>;
-  granularity: InboundGranularity;
-  labels: {
-    bytesIn: string;
-    bytesOut: string;
-    count: string;
-  };
-}
-
-function InboundChartTooltip({
-  active,
-  payload,
-  granularity,
-  labels,
-}: InboundChartTooltipProps) {
-  if (!active || !payload || payload.length === 0) return null;
-  const point = payload[0].payload;
-  const date = parseApiTimestamp(point.time);
-  const title = Number.isNaN(date.getTime())
-    ? point.time
-    : granularity === "hourly"
-      ? date.toLocaleString(undefined, {
-          month: "short",
-          day: "numeric",
-          hour: "2-digit",
-          minute: "2-digit",
-          hour12: false,
-        })
-      : date.toLocaleString(undefined, {
-          month: "short",
-          day: "numeric",
-          hour: "2-digit",
-          minute: "2-digit",
-          hour12: false,
-        });
-
+function ErrorNotice({
+  message,
+  testId,
+}: {
+  message: string;
+  testId?: string;
+}) {
   return (
-    <div className="bg-popover border border-border rounded-lg p-3 shadow-lg text-xs space-y-1">
-      <p className="text-muted-foreground mb-1">{title}</p>
-      <p className="flex items-center gap-2">
-        <span className="w-2 h-2 rounded-full bg-blue-500" />
-        <span className="text-muted-foreground">{labels.bytesIn}:</span>
-        <span className="font-mono font-medium tabular-nums">
-          {formatBytes(point.bytesIn)}
-        </span>
-      </p>
-      <p className="flex items-center gap-2">
-        <span className="w-2 h-2 rounded-full bg-emerald-500" />
-        <span className="text-muted-foreground">{labels.bytesOut}:</span>
-        <span className="font-mono font-medium tabular-nums">
-          {formatBytes(point.bytesOut)}
-        </span>
-      </p>
-      <p className="flex items-center gap-2 pt-1 border-t border-border/50">
-        <span className="text-muted-foreground">{labels.count}:</span>
-        <span className="font-mono font-medium tabular-nums">
-          {formatNumber(point.count)}
-        </span>
-      </p>
+    <div
+      role="alert"
+      data-testid={testId}
+      className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive flex items-center gap-2"
+    >
+      <AlertTriangle className="w-4 h-4 shrink-0" />
+      <span className="break-words">{message}</span>
     </div>
   );
 }
@@ -201,11 +140,15 @@ export function TrafficInboundPage() {
   const [activeTab, setActiveTab] = useState<"exposures" | "tunnels">(
     "exposures",
   );
+  const [retentionHourlyDays, setRetentionHourlyDays] = useState<
+    number | undefined
+  >(undefined);
 
   const summaryQuery = useQuery({
     queryKey: ["traffic", "inbound", "summary", windowPreset],
     queryFn: () => trafficApi.getInboundSummary({ window: windowPreset }),
     staleTime: 15_000,
+    retry: false,
   });
 
   const trendQuery = useQuery({
@@ -213,32 +156,53 @@ export function TrafficInboundPage() {
     queryFn: () =>
       trafficApi.getInboundTrend({ scope: "all", window: windowPreset }),
     staleTime: 15_000,
+    retry: false,
   });
 
   const exposuresQuery = useQuery({
-    queryKey: ["traffic", "inbound", "exposures", windowPreset],
+    queryKey: ["traffic", "inbound", "exposures", windowPreset, LIST_LIMIT],
     queryFn: () =>
-      trafficApi.getInboundExposures({ window: windowPreset, limit: 200 }),
+      trafficApi.getInboundExposures({
+        window: windowPreset,
+        limit: LIST_LIMIT,
+      }),
     staleTime: 15_000,
+    retry: false,
   });
 
   const routesQuery = useQuery({
-    queryKey: ["traffic", "inbound", "routes", windowPreset],
+    queryKey: ["traffic", "inbound", "routes", windowPreset, LIST_LIMIT],
     queryFn: () =>
       trafficApi.getInboundRoutes({
         window: windowPreset,
         include_unmatched: true,
-        limit: 200,
+        limit: LIST_LIMIT,
       }),
     staleTime: 15_000,
+    retry: false,
   });
 
   const tunnelsQuery = useQuery({
-    queryKey: ["traffic", "inbound", "tunnels", windowPreset],
+    queryKey: ["traffic", "inbound", "tunnels", windowPreset, LIST_LIMIT],
     queryFn: () =>
-      trafficApi.getInboundTunnels({ window: windowPreset, limit: 200 }),
+      trafficApi.getInboundTunnels({ window: windowPreset, limit: LIST_LIMIT }),
     staleTime: 15_000,
+    retry: false,
   });
+
+  // 缓存最近一次接口返回的小时保留天数，即使切换窗口失败也能正确置灰超限选项（M7 R1 M2）。
+  const latestRetentionHourly =
+    summaryQuery.data?.retention_hourly_days ??
+    exposuresQuery.data?.retention_hourly_days ??
+    tunnelsQuery.data?.retention_hourly_days ??
+    trendQuery.data?.retention_hourly_days ??
+    routesQuery.data?.retention_hourly_days;
+
+  useEffect(() => {
+    if (latestRetentionHourly && latestRetentionHourly > 0) {
+      setRetentionHourlyDays(latestRetentionHourly);
+    }
+  }, [latestRetentionHourly]);
 
   const isRefreshing =
     summaryQuery.isFetching ||
@@ -255,7 +219,15 @@ export function TrafficInboundPage() {
   const granularity: InboundGranularity =
     trendQuery.data?.granularity ?? summary?.granularity ?? "minute";
 
-  const routeChartData = useMemo(
+  const firstError =
+    (summaryQuery.isError && summaryQuery.error) ||
+    (trendQuery.isError && trendQuery.error) ||
+    (exposuresQuery.isError && exposuresQuery.error) ||
+    (routesQuery.isError && routesQuery.error) ||
+    (tunnelsQuery.isError && tunnelsQuery.error) ||
+    null;
+
+  const routeChartPoints = useMemo(
     () =>
       (trendQuery.data?.route_points ?? []).map((p) => ({
         time: p.time,
@@ -266,7 +238,7 @@ export function TrafficInboundPage() {
     [trendQuery.data?.route_points],
   );
 
-  const tunnelChartData = useMemo(
+  const tunnelChartPoints = useMemo(
     () =>
       (trendQuery.data?.tunnel_points ?? []).map((p) => ({
         time: p.time,
@@ -284,6 +256,8 @@ export function TrafficInboundPage() {
   const exposures = exposuresQuery.data?.items ?? [];
   const routes = routesQuery.data?.items ?? [];
   const tunnels = tunnelsQuery.data?.items ?? [];
+  const reqUnit = t("traffic.inbound.reqUnit");
+  const loadFailedFallback = t("traffic.inbound.loadError");
 
   return (
     <div className="space-y-5" data-testid="traffic-inbound-page">
@@ -305,22 +279,35 @@ export function TrafficInboundPage() {
             role="group"
             aria-label={t("traffic.inbound.windowLabel")}
           >
-            {WINDOW_OPTIONS.map((w) => (
-              <button
-                key={w}
-                type="button"
-                onClick={() => setWindowPreset(w)}
-                data-testid={`inbound-window-${w}`}
-                className={cn(
-                  "px-3 py-1 text-xs font-medium rounded-lg transition-all",
-                  windowPreset === w
-                    ? "bg-card text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                {t(`traffic.inbound.windows.${w}`)}
-              </button>
-            ))}
+            {WINDOW_OPTIONS.map((w) => {
+              const allowed = isInboundWindowAllowed(w, retentionHourlyDays);
+              return (
+                <button
+                  key={w}
+                  type="button"
+                  disabled={!allowed}
+                  title={
+                    !allowed && retentionHourlyDays
+                      ? t("traffic.inbound.windowExceedsRetention", {
+                          days: retentionHourlyDays,
+                        })
+                      : undefined
+                  }
+                  onClick={() => setWindowPreset(w)}
+                  data-testid={`inbound-window-${w}`}
+                  className={cn(
+                    "px-3 py-1 text-xs font-medium rounded-lg transition-all",
+                    windowPreset === w
+                      ? "bg-card text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                    !allowed &&
+                      "opacity-45 cursor-not-allowed hover:text-muted-foreground",
+                  )}
+                >
+                  {t(`traffic.inbound.windows.${w}`)}
+                </button>
+              );
+            })}
           </div>
 
           <Button
@@ -338,6 +325,14 @@ export function TrafficInboundPage() {
           </Button>
         </div>
       </div>
+
+      {/* Top-level error banner when any inbound query fails (M7 R1 M2) */}
+      {firstError && (
+        <ErrorNotice
+          testId="inbound-error-banner"
+          message={formatQueryError(firstError, loadFailedFallback)}
+        />
+      )}
 
       {/* Independent Semantics & Non-Summing Notices (M7 D6 §7 #4) */}
       <div
@@ -373,37 +368,32 @@ export function TrafficInboundPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
-            {summaryQuery.isLoading ? (
+            {summaryQuery.isError ? (
+              <ErrorNotice
+                message={formatQueryError(
+                  summaryQuery.error,
+                  loadFailedFallback,
+                )}
+              />
+            ) : summaryQuery.isLoading ? (
               <div className="flex items-center justify-center py-6">
                 <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
               </div>
             ) : (
               <>
                 <div className="grid grid-cols-3 gap-2">
-                  <div className="rounded-lg bg-muted/40 border border-border/50 p-2.5">
-                    <div className="text-[11px] text-muted-foreground">
-                      {t("traffic.inbound.requests")}
-                    </div>
-                    <div className="text-base font-bold font-mono tabular-nums mt-0.5">
-                      {formatNumber(summary?.routes.requests ?? 0)}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-muted/40 border border-border/50 p-2.5">
-                    <div className="text-[11px] text-muted-foreground">
-                      {t("traffic.inbound.bytesIn")}
-                    </div>
-                    <div className="text-base font-bold font-mono tabular-nums mt-0.5">
-                      {formatBytes(totalBytesIn(summary?.routes))}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-muted/40 border border-border/50 p-2.5">
-                    <div className="text-[11px] text-muted-foreground">
-                      {t("traffic.inbound.bytesOut")}
-                    </div>
-                    <div className="text-base font-bold font-mono tabular-nums mt-0.5">
-                      {formatBytes(totalBytesOut(summary?.routes))}
-                    </div>
-                  </div>
+                  <InboundMetricBox
+                    label={t("traffic.inbound.requests")}
+                    value={formatNumber(summary?.routes.requests ?? 0)}
+                  />
+                  <InboundMetricBox
+                    label={t("traffic.inbound.bytesIn")}
+                    value={formatBytes(totalBytesIn(summary?.routes))}
+                  />
+                  <InboundMetricBox
+                    label={t("traffic.inbound.bytesOut")}
+                    value={formatBytes(totalBytesOut(summary?.routes))}
+                  />
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -417,13 +407,14 @@ export function TrafficInboundPage() {
                   )}
                 </div>
 
-                <div className="grid grid-cols-3 gap-2 pt-2 border-t border-border/50 text-xs">
+                {/* Listener split: direct + frp = total */}
+                <div className="grid grid-cols-2 gap-2 pt-2 border-t border-border/50 text-xs">
                   <div>
                     <div className="text-[11px] text-muted-foreground">
                       {t("traffic.inbound.listenerDirect")}
                     </div>
                     <div className="font-mono font-medium mt-0.5">
-                      {formatNumber(directSummary?.requests ?? 0)} req
+                      {formatNumber(directSummary?.requests ?? 0)} {reqUnit}
                     </div>
                     <div className="font-mono text-[11px] text-muted-foreground">
                       {formatBytes(
@@ -437,7 +428,7 @@ export function TrafficInboundPage() {
                       {t("traffic.inbound.listenerFrp")}
                     </div>
                     <div className="font-mono font-medium mt-0.5">
-                      {formatNumber(frpSummary?.requests ?? 0)} req
+                      {formatNumber(frpSummary?.requests ?? 0)} {reqUnit}
                     </div>
                     <div className="font-mono text-[11px] text-muted-foreground">
                       {formatBytes(
@@ -445,20 +436,28 @@ export function TrafficInboundPage() {
                       )}
                     </div>
                   </div>
+                </div>
+
+                {/* S3: Unmatched is a subset of direct + frp above, shown separately */}
+                <div
+                  className="rounded-md bg-muted/35 border border-border/50 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  data-testid="inbound-unmatched-subset"
+                >
                   <div>
-                    <div className="text-[11px] text-muted-foreground">
+                    <span className="font-medium text-foreground">
                       {t("traffic.inbound.unmatchedBucket")}
-                    </div>
-                    <div className="font-mono font-medium mt-0.5">
-                      {formatNumber(unmatchedSummary?.requests ?? 0)} req
-                    </div>
-                    <div className="font-mono text-[11px] text-muted-foreground">
-                      {formatBytes(
-                        totalBytesIn(unmatchedSummary) +
-                          totalBytesOut(unmatchedSummary),
-                      )}
-                    </div>
+                    </span>
+                    <span className="text-[11px] text-muted-foreground ml-1.5">
+                      ({t("traffic.inbound.unmatchedSubsetHint")})
+                    </span>
                   </div>
+                  <span className="font-mono tabular-nums text-muted-foreground">
+                    {formatNumber(unmatchedSummary?.requests ?? 0)} {reqUnit} ·{" "}
+                    {formatBytes(
+                      totalBytesIn(unmatchedSummary) +
+                        totalBytesOut(unmatchedSummary),
+                    )}
+                  </span>
                 </div>
               </>
             )}
@@ -477,37 +476,32 @@ export function TrafficInboundPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
-            {summaryQuery.isLoading ? (
+            {summaryQuery.isError ? (
+              <ErrorNotice
+                message={formatQueryError(
+                  summaryQuery.error,
+                  loadFailedFallback,
+                )}
+              />
+            ) : summaryQuery.isLoading ? (
               <div className="flex items-center justify-center py-6">
                 <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
               </div>
             ) : (
               <>
                 <div className="grid grid-cols-3 gap-2">
-                  <div className="rounded-lg bg-muted/40 border border-border/50 p-2.5">
-                    <div className="text-[11px] text-muted-foreground">
-                      {t("traffic.inbound.conns")}
-                    </div>
-                    <div className="text-base font-bold font-mono tabular-nums mt-0.5">
-                      {formatNumber(summary?.tunnels.conns ?? 0)}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-muted/40 border border-border/50 p-2.5">
-                    <div className="text-[11px] text-muted-foreground">
-                      {t("traffic.inbound.wireBytesIn")}
-                    </div>
-                    <div className="text-base font-bold font-mono tabular-nums mt-0.5">
-                      {formatBytes(summary?.tunnels.bytes_in ?? 0)}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-muted/40 border border-border/50 p-2.5">
-                    <div className="text-[11px] text-muted-foreground">
-                      {t("traffic.inbound.wireBytesOut")}
-                    </div>
-                    <div className="text-base font-bold font-mono tabular-nums mt-0.5">
-                      {formatBytes(summary?.tunnels.bytes_out ?? 0)}
-                    </div>
-                  </div>
+                  <InboundMetricBox
+                    label={t("traffic.inbound.conns")}
+                    value={formatNumber(summary?.tunnels.conns ?? 0)}
+                  />
+                  <InboundMetricBox
+                    label={t("traffic.inbound.wireBytesIn")}
+                    value={formatBytes(summary?.tunnels.bytes_in ?? 0)}
+                  />
+                  <InboundMetricBox
+                    label={t("traffic.inbound.wireBytesOut")}
+                    value={formatBytes(summary?.tunnels.bytes_out ?? 0)}
+                  />
                 </div>
                 <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200 flex items-start gap-2">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
@@ -538,83 +532,28 @@ export function TrafficInboundPage() {
 
         {/* Exposure & Route Perspective */}
         <TabsContent value="exposures" className="space-y-4">
-          {/* Route Trend Chart */}
-          <Card>
-            <CardHeader className="pb-2">
-              <CardTitle className="text-sm font-semibold">
-                {t("traffic.inbound.routeTrendTitle")}
-              </CardTitle>
-              <CardDescription className="text-xs">
-                {t("traffic.inbound.granularityNote", {
-                  granularity: t(`traffic.inbound.granularity.${granularity}`),
-                })}
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              {routeChartData.length === 0 ? (
-                <div className="text-center py-10 text-xs text-muted-foreground">
-                  {t("traffic.inbound.noTrendData")}
-                </div>
-              ) : (
-                <div className="h-[220px] w-full">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <AreaChart
-                      data={routeChartData}
-                      margin={{ top: 8, right: 12, left: 0, bottom: 0 }}
-                    >
-                      <CartesianGrid
-                        strokeDasharray="3 3"
-                        className="stroke-border/40"
-                      />
-                      <XAxis
-                        dataKey="time"
-                        tick={{ fontSize: 11 }}
-                        tickFormatter={(v: string) =>
-                          formatAxisTime(v, granularity)
-                        }
-                        minTickGap={24}
-                      />
-                      <YAxis
-                        tick={{ fontSize: 11 }}
-                        tickFormatter={(v: number) => formatBytes(v, 0)}
-                        width={64}
-                      />
-                      <Tooltip
-                        content={
-                          <InboundChartTooltip
-                            granularity={granularity}
-                            labels={{
-                              bytesIn: t("traffic.inbound.bytesIn"),
-                              bytesOut: t("traffic.inbound.bytesOut"),
-                              count: t("traffic.inbound.requests"),
-                            }}
-                          />
-                        }
-                      />
-                      <Area
-                        type="monotone"
-                        dataKey="bytesIn"
-                        stroke="#3b82f6"
-                        fill="#3b82f6"
-                        fillOpacity={0.18}
-                        strokeWidth={2}
-                        isAnimationActive={false}
-                      />
-                      <Area
-                        type="monotone"
-                        dataKey="bytesOut"
-                        stroke="#10b981"
-                        fill="#10b981"
-                        fillOpacity={0.18}
-                        strokeWidth={2}
-                        isAnimationActive={false}
-                      />
-                    </AreaChart>
-                  </ResponsiveContainer>
-                </div>
-              )}
-            </CardContent>
-          </Card>
+          <InboundTrendChartCard
+            title={t("traffic.inbound.routeTrendTitle")}
+            description={t("traffic.inbound.granularityNote", {
+              granularity: t(`traffic.inbound.granularity.${granularity}`),
+            })}
+            points={routeChartPoints}
+            start={trendQuery.data?.start}
+            end={trendQuery.data?.end}
+            granularity={granularity}
+            isLoading={trendQuery.isLoading}
+            errorMessage={
+              trendQuery.isError
+                ? formatQueryError(trendQuery.error, loadFailedFallback)
+                : null
+            }
+            emptyText={t("traffic.inbound.noTrendData")}
+            labels={{
+              bytesIn: t("traffic.inbound.bytesIn"),
+              bytesOut: t("traffic.inbound.bytesOut"),
+              count: t("traffic.inbound.requests"),
+            }}
+          />
 
           {/* Exposures Table */}
           <Card>
@@ -627,7 +566,14 @@ export function TrafficInboundPage() {
               </CardDescription>
             </CardHeader>
             <CardContent>
-              {exposuresQuery.isLoading ? (
+              {exposuresQuery.isError ? (
+                <ErrorNotice
+                  message={formatQueryError(
+                    exposuresQuery.error,
+                    loadFailedFallback,
+                  )}
+                />
+              ) : exposuresQuery.isLoading ? (
                 <div className="flex items-center justify-center py-8">
                   <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
                 </div>
@@ -708,10 +654,16 @@ export function TrafficInboundPage() {
                             <StatusBadges metrics={item.total} />
                           </TableCell>
                           <TableCell>
-                            <ListenerCell metrics={item.direct} />
+                            <ListenerCell
+                              metrics={item.direct}
+                              reqUnit={reqUnit}
+                            />
                           </TableCell>
                           <TableCell>
-                            <ListenerCell metrics={item.frp} />
+                            <ListenerCell
+                              metrics={item.frp}
+                              reqUnit={reqUnit}
+                            />
                           </TableCell>
                         </TableRow>
                       ))}
@@ -733,7 +685,14 @@ export function TrafficInboundPage() {
               </CardDescription>
             </CardHeader>
             <CardContent>
-              {routesQuery.isLoading ? (
+              {routesQuery.isError ? (
+                <ErrorNotice
+                  message={formatQueryError(
+                    routesQuery.error,
+                    loadFailedFallback,
+                  )}
+                />
+              ) : routesQuery.isLoading ? (
                 <div className="flex items-center justify-center py-8">
                   <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
                 </div>
@@ -828,83 +787,28 @@ export function TrafficInboundPage() {
 
         {/* Embedded frpc Tunnel Perspective */}
         <TabsContent value="tunnels" className="space-y-4">
-          {/* Tunnel Trend Chart */}
-          <Card>
-            <CardHeader className="pb-2">
-              <CardTitle className="text-sm font-semibold">
-                {t("traffic.inbound.tunnelTrendTitle")}
-              </CardTitle>
-              <CardDescription className="text-xs">
-                {t("traffic.inbound.granularityNote", {
-                  granularity: t(`traffic.inbound.granularity.${granularity}`),
-                })}
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              {tunnelChartData.length === 0 ? (
-                <div className="text-center py-10 text-xs text-muted-foreground">
-                  {t("traffic.inbound.noTrendData")}
-                </div>
-              ) : (
-                <div className="h-[220px] w-full">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <AreaChart
-                      data={tunnelChartData}
-                      margin={{ top: 8, right: 12, left: 0, bottom: 0 }}
-                    >
-                      <CartesianGrid
-                        strokeDasharray="3 3"
-                        className="stroke-border/40"
-                      />
-                      <XAxis
-                        dataKey="time"
-                        tick={{ fontSize: 11 }}
-                        tickFormatter={(v: string) =>
-                          formatAxisTime(v, granularity)
-                        }
-                        minTickGap={24}
-                      />
-                      <YAxis
-                        tick={{ fontSize: 11 }}
-                        tickFormatter={(v: number) => formatBytes(v, 0)}
-                        width={64}
-                      />
-                      <Tooltip
-                        content={
-                          <InboundChartTooltip
-                            granularity={granularity}
-                            labels={{
-                              bytesIn: t("traffic.inbound.wireBytesIn"),
-                              bytesOut: t("traffic.inbound.wireBytesOut"),
-                              count: t("traffic.inbound.conns"),
-                            }}
-                          />
-                        }
-                      />
-                      <Area
-                        type="monotone"
-                        dataKey="bytesIn"
-                        stroke="#3b82f6"
-                        fill="#3b82f6"
-                        fillOpacity={0.18}
-                        strokeWidth={2}
-                        isAnimationActive={false}
-                      />
-                      <Area
-                        type="monotone"
-                        dataKey="bytesOut"
-                        stroke="#10b981"
-                        fill="#10b981"
-                        fillOpacity={0.18}
-                        strokeWidth={2}
-                        isAnimationActive={false}
-                      />
-                    </AreaChart>
-                  </ResponsiveContainer>
-                </div>
-              )}
-            </CardContent>
-          </Card>
+          <InboundTrendChartCard
+            title={t("traffic.inbound.tunnelTrendTitle")}
+            description={t("traffic.inbound.granularityNote", {
+              granularity: t(`traffic.inbound.granularity.${granularity}`),
+            })}
+            points={tunnelChartPoints}
+            start={trendQuery.data?.start}
+            end={trendQuery.data?.end}
+            granularity={granularity}
+            isLoading={trendQuery.isLoading}
+            errorMessage={
+              trendQuery.isError
+                ? formatQueryError(trendQuery.error, loadFailedFallback)
+                : null
+            }
+            emptyText={t("traffic.inbound.noTrendData")}
+            labels={{
+              bytesIn: t("traffic.inbound.wireBytesIn"),
+              bytesOut: t("traffic.inbound.wireBytesOut"),
+              count: t("traffic.inbound.conns"),
+            }}
+          />
 
           {/* Tunnels Table */}
           <Card>
@@ -917,7 +821,14 @@ export function TrafficInboundPage() {
               </CardDescription>
             </CardHeader>
             <CardContent>
-              {tunnelsQuery.isLoading ? (
+              {tunnelsQuery.isError ? (
+                <ErrorNotice
+                  message={formatQueryError(
+                    tunnelsQuery.error,
+                    loadFailedFallback,
+                  )}
+                />
+              ) : tunnelsQuery.isLoading ? (
                 <div className="flex items-center justify-center py-8">
                   <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
                 </div>

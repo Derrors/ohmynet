@@ -1177,11 +1177,15 @@
       "summaryRoutesTitle": "Ingress Routes (HTTP / WebSocket)",
       "summaryRoutesDesc": "Split by direct and frp listeners; unmatched requests and scans are isolated in a separate bucket.",
       "requests": "Requests",
-      "bytesIn": "Bytes In",
-      "bytesOut": "Bytes Out",
+      "reqUnit": "req",
+      "bytesIn": "Request Bytes",
+      "bytesOut": "Response Bytes",
       "listenerDirect": "Direct Listener",
       "listenerFrp": "frp Listener",
       "unmatchedBucket": "Unmatched / Scans",
+      "unmatchedSubsetHint": "Included in direct / frp totals above",
+      "loadError": "Failed to load inbound traffic",
+      "windowExceedsRetention": "Exceeds configured hourly retention ({{days}} days)",
       "summaryTunnelsTitle": "Embedded frpc Tunnels (Wire Bytes)",
       "summaryTunnelsDesc": "Connection counts and wire-level bytes per frp server and proxy.",
       "conns": "Connections",
@@ -1829,7 +1833,10 @@
       },
       "wireBytesHint": "Connections & wire-level bytes",
       "connsUnit": "conns",
-      "xtcpNotCounted": "P2P direct traffic not counted"
+      "xtcpNotCounted": "P2P direct traffic not counted",
+      "wireBytesBadge": "Wire bytes (enc/comp)",
+      "loadError": "Failed to load tunnel inbound traffic",
+      "loadFailedShort": "Load failed"
     }
   },
   "agents": {
@@ -2019,11 +2026,14 @@
       "detailTitle": "Inbound Traffic",
       "viewAnalytics": "View inbound analytics",
       "requests": "Requests",
-      "bytesIn": "Bytes In",
-      "bytesOut": "Bytes Out",
+      "reqUnit": "req",
+      "bytesIn": "Request Bytes",
+      "bytesOut": "Response Bytes",
       "wsUpgrades": "WS Upgrades",
       "statusDist": "Status Codes",
-      "empty": "No inbound traffic recorded in this time window."
+      "empty": "No inbound traffic recorded in this time window.",
+      "loadError": "Failed to load inbound traffic",
+      "loadFailedShort": "Load failed"
     },
     "statuses": {
       "draft": "Draft",
