@@ -14,8 +14,8 @@ RUN pnpm build
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-builder
 WORKDIR /src
 
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+ARG TARGETOS
+ARG TARGETARCH
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG BUILD_TIME=unknown
@@ -29,7 +29,7 @@ COPY internal/ ./internal/
 COPY migrations/ ./migrations/
 COPY --from=web-builder /src/web/dist/ ./internal/webui/dist/
 
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
+RUN CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-$(go env GOARCH)}" go build \
     -trimpath \
     -buildvcs=false \
     -ldflags "-s -w \
