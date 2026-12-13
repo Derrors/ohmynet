@@ -1,0 +1,37 @@
+[Unit]
+Description=ohmynet Home Network Control Plane
+Documentation=https://github.com/Derrors/ohmynet
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ohmynet
+Group=ohmynet
+Environment=OHMYNET_LISTEN=127.0.0.1:8787
+Environment=OHMYNET_DEPLOYMENT=systemd
+EnvironmentFile=/etc/ohmynet/ohmynet.env
+ExecStart=/usr/local/bin/ohmynet serve --http ${OHMYNET_LISTEN} --dir /var/lib/ohmynet
+Restart=on-failure
+RestartSec=5s
+
+# Minimal capabilities (M8 §4.2)
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Hardening (M8 §4.3)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+ReadWritePaths=/var/lib/ohmynet
+
+[Install]
+WantedBy=multi-user.target

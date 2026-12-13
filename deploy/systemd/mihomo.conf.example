@@ -1,0 +1,10 @@
+# Example systemd drop-in for granting ohmynet write access to a managed mihomo config directory.
+# Install to: /etc/systemd/system/ohmynet.service.d/mihomo.conf
+# Then reload and restart:
+#   sudo systemctl daemon-reload
+#   sudo systemctl restart ohmynet.service
+#
+# Also ensure the ohmynet system user has read/write permission on the target directory
+# (via group membership or POSIX ACL). See docs/deploy.md for step-by-step instructions.
+[Service]
+ReadWritePaths=/path/to/mihomo/config
