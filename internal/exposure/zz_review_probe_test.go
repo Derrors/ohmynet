@@ -16,7 +16,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
-	"github.com/Derrors/ohmynet/internal/mihomo/managed"
+	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -24,16 +24,12 @@ import (
 
 // hookModule 在 ApplyChange 前执行钩子（用于在 job 执行过程中模拟外部状态变化）。
 type hookModule struct {
-	inner  reconcile.Module
+	inner  reconcile.StepApplier
 	mu     sync.Mutex
 	before func(c reconcile.Change)
 }
 
-func (h *hookModule) Name() string                             { return h.inner.Name() }
-func (h *hookModule) Observe(ctx context.Context) (any, error) { return h.inner.Observe(ctx) }
-func (h *hookModule) Plan(ctx context.Context, d any) (*reconcile.Plan, error) {
-	return h.inner.Plan(ctx, d)
-}
+func (h *hookModule) Name() string { return h.inner.Name() }
 func (h *hookModule) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	h.mu.Lock()
 	fn := h.before
@@ -52,7 +48,7 @@ type failingMihomo struct {
 	fail atomic.Bool
 }
 
-func (f *failingMihomo) OwnerSync(ctx context.Context, actor, owner string, entries []managed.OwnerEntrySpec) (*managed.OwnerSyncResult, error) {
+func (f *failingMihomo) OwnerSync(ctx context.Context, actor, owner string, entries []managedspec.OwnerEntrySpec) (*managedspec.OwnerSyncResult, error) {
 	if f.fail.Load() {
 		return nil, errors.New("injected mihomo owner sync failure")
 	}
@@ -81,7 +77,7 @@ func newProbeServiceWithDDNS(t *testing.T, env *exposureTestEnv, ddnsHook *hookM
 	t.Helper()
 	rec := reconcile.NewExecutor(env.auditSvc)
 	ddnsHook.inner = env.ddnsSvc
-	for _, m := range []reconcile.Module{env.acmeSvc, env.ingressSvc, env.tunnelSvc, ddnsHook} {
+	for _, m := range []reconcile.StepApplier{env.acmeSvc, env.ingressSvc, env.tunnelSvc, ddnsHook} {
 		if err := rec.Register(m); err != nil {
 			t.Fatalf("register %s: %v", m.Name(), err)
 		}

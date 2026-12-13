@@ -73,7 +73,7 @@ func (s *Service) handleCreateService(e *core.RequestEvent) error {
 	if err := json.NewDecoder(io.LimitReader(e.Request.Body, 1<<20)).Decode(&in); err != nil {
 		return e.BadRequestError("invalid service request body", err)
 	}
-	item, err := s.CreateService(e.Request.Context(), actorFromReq(e), e.RealIP(), in)
+	item, err := s.CreateService(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return writeExposureError(e, err)
 	}
@@ -85,7 +85,7 @@ func (s *Service) handleUpdateService(e *core.RequestEvent) error {
 	if err := json.NewDecoder(io.LimitReader(e.Request.Body, 1<<20)).Decode(&in); err != nil {
 		return e.BadRequestError("invalid service request body", err)
 	}
-	item, err := s.UpdateService(e.Request.Context(), actorFromReq(e), e.RealIP(), e.Request.PathValue("id"), in)
+	item, err := s.UpdateService(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), in)
 	if err != nil {
 		return writeExposureError(e, err)
 	}
@@ -93,7 +93,7 @@ func (s *Service) handleUpdateService(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleDeleteService(e *core.RequestEvent) error {
-	if err := s.DeleteService(e.Request.Context(), actorFromReq(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
+	if err := s.DeleteService(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
 		return writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"deleted": true})
@@ -120,7 +120,7 @@ func (s *Service) handleCreateExposure(e *core.RequestEvent) error {
 	if err := json.NewDecoder(io.LimitReader(e.Request.Body, 1<<20)).Decode(&in); err != nil {
 		return e.BadRequestError("invalid exposure request body", err)
 	}
-	item, err := s.CreateExposure(e.Request.Context(), actorFromReq(e), e.RealIP(), in)
+	item, err := s.CreateExposure(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return writeExposureError(e, err)
 	}
@@ -132,7 +132,7 @@ func (s *Service) handleUpdateExposure(e *core.RequestEvent) error {
 	if err := json.NewDecoder(io.LimitReader(e.Request.Body, 1<<20)).Decode(&in); err != nil {
 		return e.BadRequestError("invalid exposure request body", err)
 	}
-	item, err := s.UpdateExposure(e.Request.Context(), actorFromReq(e), e.RealIP(), e.Request.PathValue("id"), in)
+	item, err := s.UpdateExposure(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), in)
 	if err != nil {
 		return writeExposureError(e, err)
 	}
@@ -140,7 +140,7 @@ func (s *Service) handleUpdateExposure(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleDeleteDraftExposure(e *core.RequestEvent) error {
-	if err := s.DeleteDraftExposure(e.Request.Context(), actorFromReq(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
+	if err := s.DeleteDraftExposure(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
 		return writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"deleted": true})
@@ -154,7 +154,7 @@ func (s *Service) handlePreviewExposurePlan(e *core.RequestEvent) error {
 			return e.BadRequestError("invalid plan request body", err)
 		}
 	}
-	preview, err := s.PreviewPlan(e.Request.Context(), actorFromReq(e), e.Request.PathValue("id"), req.Action)
+	preview, err := s.PreviewPlan(e.Request.Context(), auth.ActorFromEvent(e), e.Request.PathValue("id"), req.Action)
 	if err != nil {
 		return writeExposureError(e, err)
 	}
@@ -171,7 +171,7 @@ func (s *Service) handleApplyExposurePlan(e *core.RequestEvent) error {
 	}
 	accepted, err := s.ApplyPlan(
 		e.Request.Context(),
-		actorFromReq(e),
+		auth.ActorFromEvent(e),
 		e.RealIP(),
 		e.Request.PathValue("id"),
 		e.Request.PathValue("planId"),
@@ -209,7 +209,7 @@ func (s *Service) handleRefreshExposureHealth(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleRetryMihomoSync(e *core.RequestEvent) error {
-	item, err := s.RetryMihomoSync(e.Request.Context(), actorFromReq(e), e.RealIP(), e.Request.PathValue("id"))
+	item, err := s.RetryMihomoSync(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"))
 	if err != nil {
 		if item != nil {
 			return e.JSON(http.StatusBadGateway, map[string]any{
@@ -241,7 +241,7 @@ func (s *Service) handlePreviewOrphanPlan(e *core.RequestEvent) error {
 			return e.BadRequestError("invalid orphan plan request body", err)
 		}
 	}
-	preview, err := s.PreviewOrphanCleanupPlan(e.Request.Context(), actorFromReq(e), body.Owner)
+	preview, err := s.PreviewOrphanCleanupPlan(e.Request.Context(), auth.ActorFromEvent(e), body.Owner)
 	if err != nil {
 		return writeExposureError(e, err)
 	}
@@ -249,7 +249,7 @@ func (s *Service) handlePreviewOrphanPlan(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleApplyOrphanPlan(e *core.RequestEvent) error {
-	res, err := s.ApplyOrphanCleanupPlan(e.Request.Context(), actorFromReq(e), e.RealIP(), e.Request.PathValue("planId"))
+	res, err := s.ApplyOrphanCleanupPlan(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("planId"))
 	if err != nil {
 		if res != nil {
 			return e.JSON(http.StatusInternalServerError, map[string]any{
@@ -264,13 +264,6 @@ func (s *Service) handleApplyOrphanPlan(e *core.RequestEvent) error {
 		"success": true,
 		"result":  res,
 	})
-}
-
-func actorFromReq(e *core.RequestEvent) string {
-	if e.Auth != nil {
-		return e.Auth.Id
-	}
-	return ""
 }
 
 func writeExposureError(e *core.RequestEvent, err error) error {

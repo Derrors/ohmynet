@@ -9,9 +9,10 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/ddns"
-	"github.com/Derrors/ohmynet/internal/mihomo/managed"
+	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -45,25 +46,24 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, exposureID, planID s
 	}
 
 	// 读取并校验 Plan（TTL 10 分钟、一次性使用）
-	s.plansMu.Lock()
-	pending, ok := s.plans[strings.TrimSpace(planID)]
-	if !ok || pending.exposureID != expRec.Id {
-		s.plansMu.Unlock()
+	cleanPlanID := strings.TrimSpace(planID)
+	pending, ok := s.plans.Peek(cleanPlanID)
+	if !ok {
+		if usedExpID, wasUsed := s.usedPlans.Peek(cleanPlanID); wasUsed && usedExpID == expRec.Id {
+			return nil, ErrPlanAlreadyUsed
+		}
 		return nil, ErrPlanNotFound
 	}
-	if pending.used {
-		s.plansMu.Unlock()
-		return nil, ErrPlanAlreadyUsed
+	if pending.exposureID != expRec.Id {
+		return nil, ErrPlanNotFound
 	}
 	if s.now().After(pending.expiresAt) {
-		delete(s.plans, pending.id)
-		s.plansMu.Unlock()
+		s.plans.Delete(cleanPlanID)
 		return nil, ErrPlanExpired
 	}
 	// 复制一份计划切片，避免后续执行期间与并发读取产生数据竞争
 	planCopy := clonePlan(pending.plan)
 	dnsChecks := append([]plannedDNSCheck(nil), pending.dnsChecks...)
-	s.plansMu.Unlock()
 
 	// 重算 plan_fingerprint，校验 Exposure / Service / 派生 agent 配置 / 复用证书 / owned 对象未在预览后发生变化（§4.4 / S1）
 	owner := OwnerKey(expRec.Id)
@@ -143,14 +143,31 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, exposureID, planID s
 		}
 	}
 
-	// 标记 Plan 已使用
-	s.plansMu.Lock()
-	if pending.used {
-		s.plansMu.Unlock()
-		return nil, ErrPlanAlreadyUsed
+	// 原子消费 Plan，确保同一 Plan 仅执行一次
+	consumed, err := s.plans.ConsumeIf(cleanPlanID, "", func(p *pendingExposurePlan) error {
+		if p.exposureID != expRec.Id {
+			return ErrPlanNotFound
+		}
+		if s.now().After(p.expiresAt) {
+			return ErrPlanExpired
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrPlanExpired) {
+			s.plans.Delete(cleanPlanID)
+			return nil, ErrPlanExpired
+		}
+		if errors.Is(err, planstore.ErrNotFound) {
+			if usedExpID, wasUsed := s.usedPlans.Peek(cleanPlanID); wasUsed && usedExpID == expRec.Id {
+				return nil, ErrPlanAlreadyUsed
+			}
+			return nil, ErrPlanNotFound
+		}
+		return nil, err
 	}
-	pending.used = true
-	s.plansMu.Unlock()
+	pending = consumed
+	s.usedPlans.Put(cleanPlanID, expRec.Id, pending.createdBy, expRec.Id)
 
 	// 创建持久化 job 记录并将 Exposure 置为 applying
 	jobCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
@@ -581,7 +598,7 @@ func truncateErr(msg string) string {
 	return trimmed
 }
 
-func extractMihomoSyncError(res *managed.OwnerSyncResult, err error) string {
+func extractMihomoSyncError(res *managedspec.OwnerSyncResult, err error) string {
 	var parts []string
 	if err != nil {
 		parts = append(parts, err.Error())
@@ -632,7 +649,7 @@ func (s *Service) RetryMihomoSync(ctx context.Context, actor, ip, exposureID str
 		host = expRec.GetString("hostname")
 	}
 
-	var entries []managed.OwnerEntrySpec
+	var entries []managedspec.OwnerEntrySpec
 	if expRec.GetBool("mihomo_link") {
 		entries = mihomoEntriesForExposure(host)
 	}

@@ -19,7 +19,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/ingress"
-	"github.com/Derrors/ohmynet/internal/mihomo/managed"
+	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 )
@@ -241,11 +241,11 @@ type NetdiagInspector interface {
 
 // MihomoManagedSyncer 定义 exposure 同步 mihomo DIRECT/fake-ip-filter 托管条目与只读状态的接口（D3 / §6 / M3）。
 type MihomoManagedSyncer interface {
-	OwnerSync(ctx context.Context, actor, owner string, entries []managed.OwnerEntrySpec) (*managed.OwnerSyncResult, error)
-	OwnerSyncInstance(ctx context.Context, actor, instanceID, owner string, entries []managed.OwnerEntrySpec) (*managed.OwnerSyncInstanceResult, error)
+	OwnerSync(ctx context.Context, actor, owner string, entries []managedspec.OwnerEntrySpec) (*managedspec.OwnerSyncResult, error)
+	OwnerSyncInstance(ctx context.Context, actor, instanceID, owner string, entries []managedspec.OwnerEntrySpec) (*managedspec.OwnerSyncInstanceResult, error)
 	ListOwnersByPrefix(ctx context.Context, prefix string) ([]string, error)
-	ManagedStatusSummary(ctx context.Context) (*managed.ManagedStatusSummary, error)
-	OwnerManagedStatus(ctx context.Context, owner string, expected []managed.OwnerEntrySpec) (*managed.OwnerEntryStatus, error)
+	ManagedStatusSummary(ctx context.Context) (*managedspec.ManagedStatusSummary, error)
+	OwnerManagedStatus(ctx context.Context, owner string, expected []managedspec.OwnerEntrySpec) (*managedspec.OwnerEntryStatus, error)
 }
 
 // -----------------------------------------------------------------------------
