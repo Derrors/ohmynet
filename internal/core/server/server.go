@@ -729,6 +729,17 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	trafficSvc.SetOwnDomainSource(exposureSvc)
 	exposureSvc.SetOnOwnDomainsChanged(trafficSvc.InvalidateOwnDomains)
 
+	// M7 D2/D3/D4/D5：接入 ingress 与 frpc 原子入站计数交换源及纯本地展示标签解析器（遵守 design §9 模块边界）。
+	trafficSvc.SetInboundSources(
+		&trafficIngressInboundAdapter{svc: ingressSvc},
+		&trafficTunnelInboundAdapter{svc: tunnelSvc},
+	)
+	trafficSvc.SetInboundLabelResolver(&trafficInboundLabelResolver{
+		ingressSvc:  ingressSvc,
+		exposureSvc: exposureSvc,
+		tunnelSvc:   tunnelSvc,
+	})
+
 	// M5 §3.1 / D10：接入设备发现全部来源（邻居表、mDNS、SSDP、traffic 只读源 IP 接口）。
 	deviceSvc.SetDiscoveryDeps(discovery.NewRunnerDeps(netMgr, trafficSvc))
 

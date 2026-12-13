@@ -55,9 +55,10 @@ type ServiceConfig struct {
 	Clock       func() time.Time
 
 	// 测试调优钩子（零值使用默认值）
-	FlushInterval      time.Duration
-	FlushMaxBufferSize int
-	FaviconOptions     *FaviconProxyOptions
+	FlushInterval        time.Duration
+	FlushMaxBufferSize   int
+	InboundFlushInterval time.Duration
+	FaviconOptions       *FaviconProxyOptions
 }
 
 // InstanceStatusView 描述 /api/traffic/status 中单个实例的完整采集与连接指标。
@@ -115,8 +116,18 @@ type Service struct {
 	logger         *slog.Logger
 	clock          func() time.Time
 
-	flushInterval      time.Duration
-	flushMaxBufferSize int
+	flushInterval        time.Duration
+	flushMaxBufferSize   int
+	inboundFlushInterval time.Duration
+
+	inboundMu        sync.RWMutex
+	inboundRouteSrc  InboundRouteDrainSource
+	inboundTunnelSrc InboundTunnelDrainSource
+	inboundLabels    InboundLabelResolver
+
+	inboundLoopMu sync.Mutex
+	inboundCancel context.CancelFunc
+	inboundDone   chan struct{}
 
 	db        *storage.DB
 	writer    *writer.Writer
@@ -310,6 +321,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		clock,
 		repo.Router().SetMinuteRetentionDays,
 	)
+	repo.Router().SetHourlyRetentionDays(initialSettings.RetentionHourlyDays)
 
 	favOpts := FaviconProxyOptions{
 		NetMgr: cfg.NetMgr,
@@ -358,8 +370,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		audit:              cfg.Audit,
 		logger:             logger,
 		clock:              clock,
-		flushInterval:      cfg.FlushInterval,
-		flushMaxBufferSize: cfg.FlushMaxBufferSize,
+		flushInterval:        cfg.FlushInterval,
+		flushMaxBufferSize:   cfg.FlushMaxBufferSize,
+		inboundFlushInterval: cfg.InboundFlushInterval,
 		db:                 db,
 		writer:             w,
 		realtime:           rtStore,
@@ -419,6 +432,7 @@ func (s *Service) Start(ctx context.Context) {
 	s.colMu.Unlock()
 
 	s.retention.Start(ctx)
+	s.startInboundFlusher(ctx)
 
 	if s.mihomo != nil {
 		instances, err := s.mihomo.ListInstances(ctx)
@@ -447,6 +461,7 @@ func (s *Service) Stop() {
 	s.collectors = make(map[string]*collector.Collector)
 	s.colMu.Unlock()
 
+	s.stopInboundFlusher()
 	s.retention.Stop()
 	s.ws.Close()
 
@@ -621,6 +636,7 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in
 	s.geo.UpdateConfig(norm.toGeoIPConfig(s.defaultMMDBDir))
 	s.retention.UpdateConfig(norm.toRetentionConfig())
 	s.repo.Router().SetMinuteRetentionDays(norm.RetentionMinuteDays)
+	s.repo.Router().SetHourlyRetentionDays(norm.RetentionHourlyDays)
 
 	if s.audit != nil {
 		_ = s.audit.Record(ctx, audit.Event{

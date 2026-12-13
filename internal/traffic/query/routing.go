@@ -24,11 +24,15 @@ const (
 	DayMS int64 = 24 * 60 * 60 * 1000
 	// DefaultMinuteRetentionDays 默认分钟明细保留天数。
 	DefaultMinuteRetentionDays = 7
+	// DefaultHourlyRetentionDays 默认小时明细保留天数。
+	DefaultHourlyRetentionDays = 30
 )
 
 var (
 	// ErrInvalidTimeRange 表示时间范围参数不完整或格式非法。
 	ErrInvalidTimeRange = errors.New("invalid time range")
+	// ErrInboundInvalidQuery 表示入站流量查询参数非法（粒度、limit 超限或超出保留期）。
+	ErrInboundInvalidQuery = errors.New("invalid inbound traffic query")
 )
 
 // TimeRange 表示经过校验的查询时间窗口。
@@ -46,19 +50,21 @@ type FactTableSpec struct {
 	EndKey   string
 }
 
-// Router 封装可并发安全更新的分钟保留天数配置与事实表路由算法。
+// Router 封装可并发安全更新的分钟与小时保留天数配置与事实表路由算法。
 type Router struct {
 	minuteRetentionDays atomic.Int64
+	hourlyRetentionDays atomic.Int64
 	clock               func() time.Time
 }
 
-// NewRouter 创建事实表路由器（默认分钟保留 7 天）。
+// NewRouter 创建事实表路由器（默认分钟保留 7 天、小时保留 30 天）。
 func NewRouter(clock func() time.Time) *Router {
 	if clock == nil {
 		clock = time.Now
 	}
 	r := &Router{clock: clock}
 	r.minuteRetentionDays.Store(DefaultMinuteRetentionDays)
+	r.hourlyRetentionDays.Store(DefaultHourlyRetentionDays)
 	return r
 }
 
@@ -72,6 +78,18 @@ func (r *Router) SetMinuteRetentionDays(days int) {
 // GetMinuteRetentionDays 返回当前分钟表保留天数。
 func (r *Router) GetMinuteRetentionDays() int {
 	return int(r.minuteRetentionDays.Load())
+}
+
+// SetHourlyRetentionDays 更新当前生效的小时表保留天数（非法值 <=0 忽略）。
+func (r *Router) SetHourlyRetentionDays(days int) {
+	if days > 0 {
+		r.hourlyRetentionDays.Store(int64(days))
+	}
+}
+
+// GetHourlyRetentionDays 返回当前小时表保留天数。
+func (r *Router) GetHourlyRetentionDays() int {
+	return int(r.hourlyRetentionDays.Load())
 }
 
 // IsBeforeMinuteRetention 判断 startMS 是否早于分钟明细保留窗口（意味着分钟表行已被保留清理任务删除）。
