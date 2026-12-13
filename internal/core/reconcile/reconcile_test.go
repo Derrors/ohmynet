@@ -431,3 +431,54 @@ func TestExecutorContextCancelMidApplyAndBetweenStepsUsesUncanceledRollbackConte
 		}
 	})
 }
+
+type stepOnlyApplier struct {
+	name       string
+	seenApply  any
+	seenRevert any
+	failApply  bool
+}
+
+func (s *stepOnlyApplier) Name() string { return s.name }
+func (s *stepOnlyApplier) ApplyChange(_ context.Context, c reconcile.Change) error {
+	s.seenApply = c.Payload["secret_payload"]
+	if s.failApply {
+		return errors.New("boom")
+	}
+	return nil
+}
+func (s *stepOnlyApplier) RevertChange(_ context.Context, c reconcile.Change) error {
+	s.seenRevert = c.Payload["secret_payload"]
+	return nil
+}
+
+func TestStepApplierAndChangePayloadIsolation(t *testing.T) {
+	applier := &stepOnlyApplier{name: "step_only", failApply: true}
+	exec := reconcile.NewExecutor(nil)
+	if err := exec.Register(applier); err != nil {
+		t.Fatalf("Register StepApplier: %v", err)
+	}
+	plan := &reconcile.Plan{
+		ID:     "plan-payload",
+		Source: "test",
+		Changes: []reconcile.Change{
+			{
+				Module:     "step_only",
+				Target:     "item",
+				Op:         reconcile.OpUpdate,
+				Reversible: true,
+				Payload:    map[string]any{"secret_payload": "internal-bytes"},
+			},
+		},
+	}
+	res, err := exec.Execute(context.Background(), "admin1", plan)
+	if err == nil {
+		t.Fatal("expected error from failing applier")
+	}
+	if applier.seenApply != "internal-bytes" || applier.seenRevert != "internal-bytes" {
+		t.Fatalf("expected Payload delivered to Apply & Revert, got apply=%v revert=%v", applier.seenApply, applier.seenRevert)
+	}
+	if res.Steps[0].Change.Payload != nil {
+		t.Fatalf("expected Payload stripped from StepResult.Change, got %+v", res.Steps[0].Change.Payload)
+	}
+}

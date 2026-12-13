@@ -98,6 +98,9 @@ type Change struct {
 	After any `json:"after,omitempty"`
 	// Reversible 表示该步骤是否支持自动回滚。
 	Reversible bool `json:"reversible"`
+	// Payload 保存仅在内存中传递给 ApplyChange/RevertChange 的运行时执行载荷（如待写入配置字节或计划上下文），
+	// 严禁 JSON 序列化，且 Executor 会在写入 StepResult / ManualAction 前清空该字段，避免泄露到 API 或审计日志。
+	Payload map[string]any `json:"-"`
 }
 
 // Plan 表示由单个模块或聚合编排（如 Exposure）生成的有序变更计划。
@@ -188,20 +191,25 @@ type Result struct {
 	Err           error          `json:"-"`
 }
 
-// Module 定义接入 Reconciler 的业务模块接口。
-// 模块不直接提供整份 Plan 的 Apply：执行、逆序回滚和审计统一由 Executor 负责。
+// StepApplier 定义接入 Reconciler 执行器的最小步骤执行契约。
+// 仅在聚合 Plan（如 Exposure）中执行单步变更与回滚的模块（如 ingress、tunnel、port_mapping）直接实现本接口即可，
+// 无需伪造返回运行时错误的空壳 Plan 方法。
 //
 // 安全约定：所有方法返回的 error 文本可能被持久化到审计日志 detail 中，
 // 实现者必须确保错误信息中绝不包含任何密钥、token、密码或敏感凭据明文。
-type Module interface {
+type StepApplier interface {
 	// Name 返回模块唯一名称，用于 Executor 路由。
 	Name() string
-	// Plan 根据期望状态生成变更计划（只读，不修改外部系统）。
-	Plan(ctx context.Context, desired any) (*Plan, error)
-	// Observe 观测外部系统实际状态，用于漂移检测。
-	Observe(ctx context.Context) (any, error)
 	// ApplyChange 执行单条变更。实现必须满足幂等性（重复执行同一变更不产生副作用）。
 	ApplyChange(ctx context.Context, c Change) error
 	// RevertChange 依据 c.Before 回滚已执行或部分生效的单条变更。实现必须满足幂等性。
 	RevertChange(ctx context.Context, c Change) error
+}
+
+// Module 定义支持独立声明式 Plan 生成与步骤执行的完整 Reconciler 业务模块接口。
+// 模块不直接提供整份 Plan 的 Apply：执行、逆序回滚和审计统一由 Executor 负责。
+type Module interface {
+	StepApplier
+	// Plan 根据期望状态生成变更计划（只读，不修改外部系统）。
+	Plan(ctx context.Context, desired any) (*Plan, error)
 }
