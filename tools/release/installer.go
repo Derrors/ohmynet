@@ -533,7 +533,9 @@ verify_and_extract_archive() {
 
   mkdir -p "$extract_dir"
   tar -xzf "$archive_path" -C "$extract_dir" || die "failed to extract archive"
-  [ -f "$extract_dir/ohmynet" ] && [ ! -L "$extract_dir/ohmynet" ] || die "archive missing regular ohmynet binary"
+  if [ ! -f "$extract_dir/ohmynet" ] || [ -L "$extract_dir/ohmynet" ]; then
+    die "archive missing regular ohmynet binary"
+  fi
   chmod 0755 "$extract_dir/ohmynet"
 }
 
