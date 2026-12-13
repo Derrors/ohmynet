@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/device"
@@ -25,6 +27,25 @@ type deviceTestEnv struct {
 	mux        http.Handler
 	adminToken string
 	viewerTok  string
+
+	clockMu sync.RWMutex
+	fixedAt time.Time
+}
+
+func (e *deviceTestEnv) setNow(t time.Time) {
+	e.clockMu.Lock()
+	e.fixedAt = t
+	e.clockMu.Unlock()
+}
+
+func (e *deviceTestEnv) now() time.Time {
+	e.clockMu.RLock()
+	ft := e.fixedAt
+	e.clockMu.RUnlock()
+	if !ft.IsZero() {
+		return ft
+	}
+	return time.Now()
 }
 
 func setupDeviceTestEnv(t *testing.T) *deviceTestEnv {
@@ -38,14 +59,18 @@ func setupDeviceTestEnv(t *testing.T) *deviceTestEnv {
 	}
 	t.Cleanup(func() { _ = app.ClearBootstrap() })
 
+	env := &deviceTestEnv{app: app}
 	auditSvc := audit.NewService(app, nil)
 	svc, err := device.NewService(device.ServiceConfig{
 		App:   app,
 		Audit: auditSvc,
+		Clock: env.now,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	env.svc = svc
+	env.auditSvc = auditSvc
 
 	router, err := apis.NewRouter(app)
 	if err != nil {
@@ -77,14 +102,10 @@ func setupDeviceTestEnv(t *testing.T) *deviceTestEnv {
 		return tok
 	}
 
-	return &deviceTestEnv{
-		app:        app,
-		svc:        svc,
-		auditSvc:   auditSvc,
-		mux:        mux,
-		adminToken: createUser("admin@example.com", "admin"),
-		viewerTok:  createUser("viewer@example.com", "viewer"),
-	}
+	env.mux = mux
+	env.adminToken = createUser("admin@example.com", "admin")
+	env.viewerTok = createUser("viewer@example.com", "viewer")
+	return env
 }
 
 func (e *deviceTestEnv) doReq(method, path, token, body string) *httptest.ResponseRecorder {

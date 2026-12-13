@@ -132,6 +132,7 @@ func TestDiscoveryMergeRulesTTLConflictIPMoveAndRandomizedMAC(t *testing.T) {
 	}
 
 	t0 := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	env.setNow(t0.Add(30 * time.Minute))
 
 	// 第 1 轮观测：
 	// - 全局单播 MAC 00:00:5e:00:53:aa：带 IPv4 + 两个 IPv6 隐私地址 + 链路本地 fe80::1 + SSDP 主机名
