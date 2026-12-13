@@ -289,13 +289,16 @@ func (b *BatchBuffer) Flush(ctx context.Context, w TrafficWriter, instanceID str
 // FlushWithHooks 执行刷盘，并在每个提交成功路径上原子回调 FlushHooks 以同步清理并重放实时增量。
 func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, instanceID string, hooks FlushHooks) FlushOutcome {
 	// 原子摘取当前待刷盘快照，避免阻塞采集循环写入新数据。
+	// 空映射时不保留底层引用，避免解锁后新写入与 taken* 共享同一 map 引发数据竞争与重复刷盘。
 	b.mu.Lock()
-	takenEntries := b.entries
-	if len(takenEntries) > 0 {
+	var takenEntries map[string]writer.TrafficUpdate
+	if len(b.entries) > 0 {
+		takenEntries = b.entries
 		b.entries = make(map[string]writer.TrafficUpdate)
 	}
-	takenGeo := b.geoQueue
-	if len(takenGeo) > 0 {
+	var takenGeo map[string]GeoResult
+	if len(b.geoQueue) > 0 {
+		takenGeo = b.geoQueue
 		b.geoQueue = make(map[string]GeoResult)
 	}
 	b.mu.Unlock()

@@ -201,3 +201,81 @@ func TestBatchBufferGeoQueueCoalescingAndHardCap(t *testing.T) {
 		t.Fatalf("unexpected coalesced US totals: (%d,%d,%d), want (150,260,12)", usUp, usDown, usConns)
 	}
 }
+
+type hookTrafficWriter struct {
+	onTraffic func(instanceID string, updates []writer.TrafficUpdate) error
+	countryUp int64
+	countryDn int64
+	countryCn int64
+	countryN  int
+}
+
+func (w *hookTrafficWriter) WriteTrafficBatch(_ context.Context, instanceID string, updates []writer.TrafficUpdate) error {
+	if w.onTraffic != nil {
+		return w.onTraffic(instanceID, updates)
+	}
+	return nil
+}
+
+func (w *hookTrafficWriter) WriteCountryBatch(_ context.Context, _ string, updates []writer.CountryUpdate) error {
+	w.countryN++
+	for _, u := range updates {
+		w.countryUp += u.Upload
+		w.countryDn += u.Download
+		w.countryCn += writer.NormalizeConnections(u.Connections)
+	}
+	return nil
+}
+
+func TestBatchBufferFlushDoesNotAliasEmptyGeoQueue(t *testing.T) {
+	buf := buffer.New()
+	nowMS := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC).UnixMilli()
+
+	// 仅放入流量增量，此时 geoQueue 为空。
+	buf.Add("inst-alias", writer.TrafficUpdate{
+		Domain:      "svc.example.com",
+		IP:          "203.0.113.55",
+		Chain:       "Proxy",
+		Chains:      []string{"Proxy"},
+		Rule:        "RuleSet",
+		Upload:      1000,
+		Download:    2500,
+		Connections: writer.Int64Ptr(1),
+		TimestampMS: nowMS,
+	})
+
+	// 在第一次刷盘写流量期间（geoQueue 摘取解锁之后）并发写入一条 GeoResult：
+	// 旧实现因 takenGeo 别名了空 b.geoQueue，会导致本次顺带刷出且 b.geoQueue 未清空，下一次再次重复刷盘。
+	hw := &hookTrafficWriter{
+		onTraffic: func(_ string, _ []writer.TrafficUpdate) error {
+			buf.AddGeoResult(buffer.GeoResult{
+				IP:          "203.0.113.55",
+				Geo:         &geoip.Location{Country: "SG", CountryName: "Singapore", Continent: "AS"},
+				Upload:      1000,
+				Download:    2500,
+				Connections: 1,
+				TimestampMS: nowMS,
+			})
+			return nil
+		},
+	}
+
+	out1 := buf.Flush(context.Background(), hw, "inst-alias")
+	if !out1.TrafficOK || !out1.HasTrafficUpdates {
+		t.Fatalf("expected traffic flush on first pass, got %+v", out1)
+	}
+	if out1.HasCountryUpdates || hw.countryN != 0 {
+		t.Fatalf("first flush must not observe geo results added after snapshot: out=%+v countryWrites=%d", out1, hw.countryN)
+	}
+	if buf.GeoSize() != 1 {
+		t.Fatalf("expected newly arrived geo entry to remain pending, got GeoSize=%d", buf.GeoSize())
+	}
+
+	out2 := buf.Flush(context.Background(), hw, "inst-alias")
+	if !out2.CountryOK || !out2.HasCountryUpdates || hw.countryN != 1 {
+		t.Fatalf("expected exactly one country flush on second pass, got out=%+v countryWrites=%d", out2, hw.countryN)
+	}
+	if hw.countryUp != 1000 || hw.countryDn != 2500 || hw.countryCn != 1 {
+		t.Fatalf("country totals must not be double-counted: got (%d,%d,%d), want (1000,2500,1)", hw.countryUp, hw.countryDn, hw.countryCn)
+	}
+}

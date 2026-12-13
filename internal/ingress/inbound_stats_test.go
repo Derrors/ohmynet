@@ -343,9 +343,19 @@ func TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild(t *testing.T) {
 		t.Fatalf("ws read 1 mismatch: len=%d err=%v", len(got), err)
 	}
 
-	// 第 1 次 Drain（WebSocket 仍保持打开！验证「边传边计」）
+	// M7 R1 M1：逐字节校验 Hijack 后的原始 RFC 6455 WS 帧字节（不含 HTTP 升级请求头与 101 响应头）：
+	//   - 客户端→服务端二进制帧（1024B 载荷，126..65535）：2B 基础头 + 2B 扩展长度 + 4B 掩码 + 1024B = 1032B；
+	//   - 服务端→客户端二进制帧（1024B 载荷，无掩码）：2B 基础头 + 2B 扩展长度 + 1024B = 1028B。
+	const (
+		wantWS1In  int64 = 1024 + 8 // 1032
+		wantWS1Out int64 = 1024 + 4 // 1028
+	)
+
+	// 第 1 次 Drain（WebSocket 仍保持打开！验证「边传边计」；
+	// wsCountingConn.Write 在底层 Write 返回后才原子累加 wsBytesOut，需同时等待 WS 读写字节可见）
 	d1 := drainInboundUntil(env.svc, 500*time.Millisecond, func(m map[ingress.RouteCounterKey]ingress.InboundRouteDelta) bool {
-		return m[ingress.RouteCounterKey{RouteID: appRouteID, ListenerType: ingress.ListenerDirect}].Requests >= 3 &&
+		app := m[ingress.RouteCounterKey{RouteID: appRouteID, ListenerType: ingress.ListenerDirect}]
+		return app.Requests >= 3 && app.WSBytesIn >= wantWS1In && app.WSBytesOut >= wantWS1Out &&
 			m[ingress.RouteCounterKey{RouteID: appRouteID, ListenerType: ingress.ListenerFRP}].Requests >= 1 &&
 			m[ingress.RouteCounterKey{RouteID: authRoute.ID, ListenerType: ingress.ListenerDirect}].Requests >= 1 &&
 			m[ingress.RouteCounterKey{RouteID: lanRoute.ID, ListenerType: ingress.ListenerFRP}].Requests >= 1 &&
@@ -366,13 +376,6 @@ func TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild(t *testing.T) {
 	if appDirect.BytesIn != 4096 || appDirect.BytesOut != 4101 {
 		t.Fatalf("appDirect HTTP bytes = (%d, %d), want (4096, 4101)", appDirect.BytesIn, appDirect.BytesOut)
 	}
-	// M7 R1 M1：逐字节校验 Hijack 后的原始 RFC 6455 WS 帧字节（不含 HTTP 升级请求头与 101 响应头）：
-	//   - 客户端→服务端二进制帧（1024B 载荷，126..65535）：2B 基础头 + 2B 扩展长度 + 4B 掩码 + 1024B = 1032B；
-	//   - 服务端→客户端二进制帧（1024B 载荷，无掩码）：2B 基础头 + 2B 扩展长度 + 1024B = 1028B。
-	const (
-		wantWS1In  int64 = 1024 + 8 // 1032
-		wantWS1Out int64 = 1024 + 4 // 1028
-	)
 	if appDirect.WSBytesIn != wantWS1In || appDirect.WSBytesOut != wantWS1Out {
 		t.Fatalf("appDirect live WS bytes = (in=%d, out=%d), want exact (%d, %d)", appDirect.WSBytesIn, appDirect.WSBytesOut, wantWS1In, wantWS1Out)
 	}
