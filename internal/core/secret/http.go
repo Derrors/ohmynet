@@ -61,7 +61,7 @@ func (s *Service) handleCreate(e *core.RequestEvent) error {
 		})
 	}
 
-	meta, err := s.Create(e.Request.Context(), requestActor(e), e.RealIP(), in)
+	meta, err := s.Create(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return mapServiceError(e, err)
 	}
@@ -75,7 +75,7 @@ func (s *Service) handleUpdate(e *core.RequestEvent) error {
 		return e.BadRequestError("invalid request body", nil)
 	}
 
-	meta, err := s.Update(e.Request.Context(), requestActor(e), e.RealIP(), id, in)
+	meta, err := s.Update(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
 		return mapServiceError(e, err)
 	}
@@ -84,17 +84,10 @@ func (s *Service) handleUpdate(e *core.RequestEvent) error {
 
 func (s *Service) handleDelete(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
-	if err := s.Delete(e.Request.Context(), requestActor(e), e.RealIP(), id); err != nil {
+	if err := s.Delete(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id); err != nil {
 		return mapServiceError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
-}
-
-func requestActor(e *core.RequestEvent) string {
-	if e.Auth != nil {
-		return e.Auth.Id
-	}
-	return ""
 }
 
 func mapServiceError(e *core.RequestEvent, err error) error {

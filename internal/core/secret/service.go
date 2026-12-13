@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -20,7 +20,8 @@ import (
 )
 
 const (
-	masterKeyFingerprintParamID = "ohmynet_master_key_fingerprint"
+	// masterKeyFingerprintSettingKey 为通过 internal/core/settings 持久化主密钥指纹的配置键。
+	masterKeyFingerprintSettingKey = "ohmynet.master_key_fingerprint"
 
 	// 密钥类型枚举值（R2 / M3a）。
 	KindMihomo      = "mihomo"
@@ -340,18 +341,11 @@ func (s *Service) KeyMismatch() bool {
 func (s *Service) verifyOrInitFingerprint() (bool, error) {
 	currentFP := MasterKeyFingerprint(s.key.Bytes)
 
-	var rawValue string
-	err := s.app.DB().
-		Select("value").
-		From("_params").
-		Where(dbx.HashExp{"id": masterKeyFingerprintParamID}).
-		Row(&rawValue)
-
-	if err == nil {
-		var stored storedKeyFingerprint
-		if unmarshalErr := json.Unmarshal([]byte(rawValue), &stored); unmarshalErr != nil {
-			return false, fmt.Errorf("decode stored master key fingerprint: %w", unmarshalErr)
-		}
+	stored, found, err := settings.Get[storedKeyFingerprint](s.app, masterKeyFingerprintSettingKey)
+	if err != nil {
+		return false, fmt.Errorf("read stored master key fingerprint: %w", err)
+	}
+	if found {
 		if stored.Fingerprint == "" {
 			return false, errors.New("stored master key fingerprint is empty")
 		}
@@ -361,11 +355,7 @@ func (s *Service) verifyOrInitFingerprint() (bool, error) {
 		return false, nil
 	}
 
-	if !errors.Is(err, sql.ErrNoRows) {
-		return false, fmt.Errorf("query stored master key fingerprint: %w", err)
-	}
-
-	// 尚未持久化指纹：若已有存量密钥（例如升级前的旧库），先尝试解密一条验证主密钥一致性，
+	// 尚未持久化指纹：若已有存量密钥，先尝试解密一条验证主密钥一致性，
 	// 防止用错误主密钥覆盖写入指纹；若为空库则直接首次写入指纹。
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSecrets)
 	if err != nil {
@@ -382,25 +372,10 @@ func (s *Service) verifyOrInitFingerprint() (bool, error) {
 		}
 	}
 
-	payload, err := json.Marshal(storedKeyFingerprint{
+	if err := settings.Set(s.app, masterKeyFingerprintSettingKey, storedKeyFingerprint{
 		Fingerprint: currentFP,
 		KeyVersion:  s.key.Version,
-	})
-	if err != nil {
-		return false, fmt.Errorf("encode master key fingerprint: %w", err)
-	}
-
-	nowStr := time.Now().UTC().Format("2006-01-02 15:04:05.000Z")
-	_, err = s.app.DB().NewQuery(`
-		INSERT INTO {{_params}} ([[id]], [[value]], [[created]], [[updated]])
-		VALUES ({:id}, {:value}, {:created}, {:updated})
-	`).Bind(dbx.Params{
-		"id":      masterKeyFingerprintParamID,
-		"value":   string(payload),
-		"created": nowStr,
-		"updated": nowStr,
-	}).Execute()
-	if err != nil {
+	}); err != nil {
 		return false, fmt.Errorf("persist master key fingerprint: %w", err)
 	}
 

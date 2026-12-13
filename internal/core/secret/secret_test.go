@@ -503,9 +503,9 @@ func TestMissingMasterKeyFailsWhenSecretsExistAndFingerprintPersisted(t *testing
 		t.Fatalf("expected KeyMismatch=false on first init")
 	}
 
-	// 验证 _params 中已首次持久化主密钥指纹。
+	// 验证 _params 中已通过 core/settings 首次持久化主密钥指纹。
 	var rawFP string
-	if err := app.DB().Select("value").From("_params").Where(dbx.HashExp{"id": "ohmynet_master_key_fingerprint"}).Row(&rawFP); err != nil {
+	if err := app.DB().Select("value").From("_params").Where(dbx.HashExp{"id": "ohmynet.master_key_fingerprint"}).Row(&rawFP); err != nil {
 		t.Fatalf("expected fingerprint persisted in _params: %v", err)
 	}
 	wantFP := secret.MasterKeyFingerprint(mk.Bytes)
