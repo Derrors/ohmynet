@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -231,4 +232,80 @@ func ListUnknownProviderDirFiles(fs FileSystem, configPath string, knownManaged 
 	}
 	sort.Strings(unknown)
 	return unknown, nil
+}
+
+func atomicWriteFilePreserveMode(path string, data []byte, mode os.FileMode, uid, gid int, hasOwner bool) error {
+	if mode == 0 {
+		mode = 0o600
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".ohmynet-mihomo-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(mode.Perm()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if hasOwner {
+		// S11: 尽力保留原文件属主（非 root 环境下忽略 EPERM）
+		_ = tmp.Chown(uid, gid)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func extractFileOwner(info os.FileInfo) (uid, gid int, ok bool) {
+	if info == nil {
+		return 0, 0, false
+	}
+	if st, matched := info.Sys().(*syscall.Stat_t); matched && st != nil {
+		return int(st.Uid), int(st.Gid), true
+	}
+	return 0, 0, false
+}
+
+func readRegularConfigFile(path string) ([]byte, os.FileInfo, error) {
+	cleaned := strings.TrimSpace(path)
+	if cleaned == "" {
+		return nil, nil, fmt.Errorf("%w: config_path is empty", ErrInvalidInput)
+	}
+	// S11: 使用 Lstat 明确拒绝符号链接，防止原子 rename 破坏符号链接或跨目录篡改
+	info, err := os.Lstat(cleaned)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: stat config_path %q: %v", ErrInvalidInput, cleaned, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, fmt.Errorf("%w: config_path %q must not be a symlink; configure the real file path directly", ErrInvalidInput, cleaned)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%w: config_path %q is not a regular file", ErrInvalidInput, cleaned)
+	}
+	raw, err := os.ReadFile(cleaned)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read config_path %q: %w", cleaned, err)
+	}
+	return raw, info, nil
 }

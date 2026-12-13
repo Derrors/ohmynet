@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"gopkg.in/yaml.v3"
@@ -305,4 +306,83 @@ func TestFullAndOffModeRuleDirectByteIdenticalZeroDiff(t *testing.T) {
 		t.Fatalf("expected dns.fake-ip-filter still edited in full mode:\n%s", string(skipRes.NewBytes))
 	}
 	_ = fmt.Sprintf("verified %d bytes", len(skipRes.NewBytes))
+}
+
+func TestLargeConfigASTTraversalPerformance(t *testing.T) {
+	// 构造 5,000+ 行真实规模配置（1,000+ 个代理节点 + 4,000+ 条规则），回归验证 O(N log N) 索引避免 O(N^2) 退化。
+	var b strings.Builder
+	b.WriteString("# 顶部用户注释必须逐字节保留\n")
+	b.WriteString("mixed-port: 7890\n")
+	b.WriteString("dns:\n")
+	b.WriteString("  enable: true\n")
+	b.WriteString("  enhanced-mode: fake-ip\n")
+	b.WriteString("  fake-ip-filter:\n")
+	b.WriteString("    - 'localhost.example.com'\n")
+	b.WriteString("proxies:\n")
+	for i := 0; i < 1050; i++ {
+		fmt.Fprintf(&b, "  - { name: \"node-%04d\", type: ss, server: 192.0.2.%d, port: %d, cipher: aes-128-gcm, password: dummy-%04d }\n",
+			i, (i%200)+1, 10000+i, i)
+	}
+	b.WriteString("proxy-groups:\n")
+	b.WriteString("  - name: PROXY\n")
+	b.WriteString("    type: select\n")
+	b.WriteString("    proxies:\n")
+	b.WriteString("      - node-0000\n")
+	b.WriteString("      - DIRECT\n")
+	b.WriteString("rules:\n")
+	for i := 0; i < 4050; i++ {
+		fmt.Fprintf(&b, "  - DOMAIN-SUFFIX,svc-%04d.example.com,PROXY\n", i)
+	}
+	b.WriteString("  - MATCH,DIRECT\n")
+	b.WriteString("# 底部用户注释与非接管段\n")
+	b.WriteString("profile:\n")
+	b.WriteString("  store-selected: true\n")
+
+	raw := []byte(b.String())
+	lineCount := bytes.Count(raw, []byte("\n"))
+	if lineCount < 5000 {
+		t.Fatalf("expected >= 5000 lines, got %d", lineCount)
+	}
+
+	startReplace := time.Now()
+	desired := map[string]string{
+		"proxies":      "proxies:\n  - { name: \"node-0000\", type: ss, server: 192.0.2.1, port: 10000, cipher: aes-128-gcm, password: dummy-0000 }",
+		"proxy-groups": "proxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - node-0000\n      - DIRECT",
+		"rules":        "rules:\n  - DOMAIN,direct.example.com,DIRECT\n  - MATCH,PROXY",
+	}
+	present := map[string]bool{
+		"proxies":      true,
+		"proxy-groups": true,
+		"rules":        true,
+	}
+	repRes, err := managed.ReplaceTopLevelSections(raw, desired, present)
+	replaceElapsed := time.Since(startReplace)
+	if err != nil {
+		t.Fatalf("ReplaceTopLevelSections on %d-line config failed: %v", lineCount, err)
+	}
+	if !strings.Contains(string(repRes.NewBytes), "# 顶部用户注释必须逐字节保留") ||
+		!strings.Contains(string(repRes.NewBytes), "# 底部用户注释与非接管段") {
+		t.Fatalf("non-managed comments lost after large ReplaceTopLevelSections")
+	}
+
+	startEdit := time.Now()
+	editRes, err := managed.EditConfig(raw, []managed.Entry{
+		{Kind: managed.KindRuleDirect, Value: "direct.example.com", OwnedBy: "ddns", Enabled: true},
+		{Kind: managed.KindFakeIPFilter, Value: "direct.example.com", OwnedBy: "ddns", Enabled: true},
+	})
+	editElapsed := time.Since(startEdit)
+	if err != nil {
+		t.Fatalf("EditConfig on %d-line config failed: %v", lineCount, err)
+	}
+	if len(editRes.AfterManaged) != 2 {
+		t.Fatalf("expected 2 managed entries after EditConfig, got %d", len(editRes.AfterManaged))
+	}
+
+	t.Logf("large YAML (%d lines): ReplaceTopLevelSections=%v, EditConfig=%v", lineCount, replaceElapsed, editElapsed)
+	if replaceElapsed > time.Second {
+		t.Fatalf("ReplaceTopLevelSections on %d lines took %v (expected < 1s)", lineCount, replaceElapsed)
+	}
+	if editElapsed > time.Second {
+		t.Fatalf("EditConfig on %d lines took %v (expected < 1s)", lineCount, editElapsed)
+	}
 }

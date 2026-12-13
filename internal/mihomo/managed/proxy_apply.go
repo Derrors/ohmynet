@@ -113,8 +113,6 @@ type proxyFullExecPayload struct {
 	afterProvSHAs  map[string]string
 }
 
-type proxyFullExecCtxKey struct{}
-
 type touchedProviderFile struct {
 	filename      string
 	fullPath      string
@@ -283,6 +281,13 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 		op = reconcile.OpNoop
 	}
 
+	payload := &proxyFullExecPayload{
+		spec:           spec,
+		snapshotTarget: snapTarget,
+		afterConfigSHA: afterConfigSHA,
+		afterProvSHAs:  afterProvSHAs,
+	}
+
 	change := reconcile.Change{
 		Module: ModuleName,
 		Target: target,
@@ -298,19 +303,16 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 			"provider_hashes": afterProvSHAs,
 		},
 		Reversible: true,
+		Payload: map[string]any{
+			payloadKeyProxyFull: payload,
+			payloadKeyActor:     actor,
+		},
 	}
 
 	plan := &reconcile.Plan{
 		ID:      planID,
 		Source:  fmt.Sprintf("proxy:%s:%s", mode, inst.Id),
 		Changes: []reconcile.Change{change},
-	}
-
-	payload := &proxyFullExecPayload{
-		spec:           spec,
-		snapshotTarget: snapTarget,
-		afterConfigSHA: afterConfigSHA,
-		afterProvSHAs:  afterProvSHAs,
 	}
 
 	lock := s.instanceLock(inst.Id)
@@ -347,8 +349,7 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 		}
 	}
 
-	execCtx := context.WithValue(withActor(ctx, actor), proxyFullExecCtxKey{}, payload)
-	res, execErr := s.reconciler.Execute(execCtx, actor, plan)
+	res, execErr := s.reconciler.Execute(ctx, actor, plan)
 
 	// 记录脱敏审计日志（仅含哈希与计数，绝不含配置正文、订阅 URL 或节点密码）。
 	action := strings.TrimSpace(spec.AuditAction)
@@ -459,7 +460,7 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 		Target:    payload.snapshotTarget,
 		Content:   bundleJSON,
 		Encrypted: true,
-		CreatedBy: actorFromCtx(ctx),
+		CreatedBy: payloadActor(c.Payload),
 		AppliedAt: &now,
 		Note:      snapNote,
 	})

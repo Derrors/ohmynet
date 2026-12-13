@@ -60,6 +60,7 @@ func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sect
 	if hasAnyYAMLAnchorOrAlias(doc) {
 		return nil, fmt.Errorf("%w: YAML anchors and aliases are not supported in managed proxy mode", ErrUnsupportedYAML)
 	}
+	lineIdx := buildASTLineIndex(root)
 
 	// 计算原有 5 个受管键的精确行范围，并校验每个受管键为单行键名且不存在重复顶层键（S1）。
 	existingSpans := make(map[string]keySpan)
@@ -79,10 +80,10 @@ func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sect
 		if !proxyManagedKeySet[keyName] {
 			continue
 		}
-		if err := validateSingleLineKey(keyName, kNode, lines, root); err != nil {
+		if err := validateSingleLineKey(keyName, kNode, lines, lineIdx); err != nil {
 			return nil, err
 		}
-		endIdx, err := nodeEndLineIndex(kNode, vNode, lines, root)
+		endIdx, err := nodeEndLineIndex(kNode, vNode, lines, lineIdx)
 		if err != nil {
 			return nil, fmt.Errorf("%w: locate span for %s: %v", ErrUnsupportedYAML, keyName, err)
 		}
@@ -127,7 +128,7 @@ func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sect
 		}
 	}
 
-	eofBlockScalar := endsWithUnterminatedBlockScalarAny(root, lines)
+	eofBlockScalar := endsWithUnterminatedBlockScalarAny(root, lines, lineIdx)
 	prependMissing := len(missingLines) > 0 && eofBlockScalar && firstTopKeyLineIdx >= 0
 
 	// S2：若文件末尾存在 YAML 文档结束标记 `...`，将缺失的受管键插在 `...` 之前，避免在 `...` 后追加产生多文档错误。
@@ -213,7 +214,7 @@ func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sect
 	}
 	newBytes := buf.Bytes()
 
-	if err := verifyNonManagedSectionsInvariant(raw, newBytes); err != nil {
+	if err := verifyNonManagedSectionsInvariant(raw, newBytes, root, lines, lineIdx); err != nil {
 		return nil, err
 	}
 
@@ -234,6 +235,7 @@ func ExtractTopLevelSections(raw []byte, keys []string) (map[string]string, map[
 	if hasAnyYAMLAnchorOrAlias(doc) {
 		return nil, nil, fmt.Errorf("%w: YAML anchors and aliases are not supported", ErrUnsupportedYAML)
 	}
+	lineIdx := buildASTLineIndex(root)
 	want := make(map[string]bool, len(keys))
 	for _, k := range keys {
 		want[k] = true
@@ -252,7 +254,7 @@ func ExtractTopLevelSections(raw []byte, keys []string) (map[string]string, map[
 		if !want[kNode.Value] {
 			continue
 		}
-		endIdx, err := nodeEndLineIndex(kNode, vNode, lines, root)
+		endIdx, err := nodeEndLineIndex(kNode, vNode, lines, lineIdx)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -311,7 +313,7 @@ func hasAnyYAMLAnchorOrAlias(n *yaml.Node) bool {
 }
 
 // endsWithUnterminatedBlockScalarAny 检查文件最后一行是否无换行且属于任意 literal/folded 块标量（含嵌套在顶层键下）。
-func endsWithUnterminatedBlockScalarAny(root *yaml.Node, lines []rawLine) bool {
+func endsWithUnterminatedBlockScalarAny(root *yaml.Node, lines []rawLine, idx *astLineIndex) bool {
 	if len(lines) == 0 || lines[len(lines)-1].eol != "" {
 		return false
 	}
@@ -326,7 +328,7 @@ func endsWithUnterminatedBlockScalarAny(root *yaml.Node, lines []rawLine) bool {
 			return
 		}
 		if n.Kind == yaml.ScalarNode && (n.Style == yaml.LiteralStyle || n.Style == yaml.FoldedStyle) {
-			if endLine, err := scalarEndLine(parentKey, n, lines, root); err == nil && endLine == lastLineNum {
+			if endLine, err := scalarEndLine(parentKey, n, lines, idx); err == nil && endLine == lastLineNum {
 				found = true
 				return
 			}
@@ -348,24 +350,22 @@ func endsWithUnterminatedBlockScalarAny(root *yaml.Node, lines []rawLine) bool {
 // verifyNonManagedSectionsInvariant 验证替换 5 个受管顶层键前后：
 //  1. 所有非接管行的文本逐行、逐字节、逐顺序完全相同（BOM 也相同）；
 //  2. 重解析 YAML 后，所有非接管顶层键的语义值与键序完全相同。
-func verifyNonManagedSectionsInvariant(beforeRaw, afterRaw []byte) error {
+func verifyNonManagedSectionsInvariant(beforeRaw, afterRaw []byte, beforeRoot *yaml.Node, beforeLines []rawLine, beforeIdx *astLineIndex) error {
 	if bytes.HasPrefix(beforeRaw, utf8BOM) != bytes.HasPrefix(afterRaw, utf8BOM) {
 		return fmt.Errorf("%w: UTF-8 BOM changed during section replacement", ErrEditInvariantViolation)
-	}
-	beforeDoc, beforeLines, _, err := parseSingleYAMLDoc(beforeRaw)
-	if err != nil {
-		return fmt.Errorf("%w: re-parse before YAML: %v", ErrEditInvariantViolation, err)
 	}
 	afterDoc, afterLines, _, err := parseSingleYAMLDoc(afterRaw)
 	if err != nil {
 		return fmt.Errorf("%w: output YAML failed to re-parse: %v", ErrEditInvariantViolation, err)
 	}
+	afterRoot := afterDoc.Content[0]
+	afterIdx := buildASTLineIndex(afterRoot)
 
-	beforeKept, err := extractNonManagedLineTexts(beforeDoc.Content[0], beforeLines)
+	beforeKept, err := extractNonManagedLineTexts(beforeRoot, beforeLines, beforeIdx)
 	if err != nil {
 		return fmt.Errorf("%w: extract before non-managed lines: %v", ErrEditInvariantViolation, err)
 	}
-	afterKept, err := extractNonManagedLineTexts(afterDoc.Content[0], afterLines)
+	afterKept, err := extractNonManagedLineTexts(afterRoot, afterLines, afterIdx)
 	if err != nil {
 		return fmt.Errorf("%w: extract after non-managed lines: %v", ErrEditInvariantViolation, err)
 	}
@@ -378,8 +378,6 @@ func verifyNonManagedSectionsInvariant(beforeRaw, afterRaw []byte) error {
 		}
 	}
 
-	beforeRoot := beforeDoc.Content[0]
-	afterRoot := afterDoc.Content[0]
 	beforeNonManaged := collectNonManagedNodes(beforeRoot)
 	afterNonManaged := collectNonManagedNodes(afterRoot)
 	if len(beforeNonManaged) != len(afterNonManaged) {
@@ -396,7 +394,7 @@ func verifyNonManagedSectionsInvariant(beforeRaw, afterRaw []byte) error {
 	return nil
 }
 
-func extractNonManagedLineTexts(root *yaml.Node, lines []rawLine) ([]string, error) {
+func extractNonManagedLineTexts(root *yaml.Node, lines []rawLine, idx *astLineIndex) ([]string, error) {
 	skip := make([]bool, len(lines))
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		kNode := root.Content[i]
@@ -404,7 +402,7 @@ func extractNonManagedLineTexts(root *yaml.Node, lines []rawLine) ([]string, err
 		if !proxyManagedKeySet[kNode.Value] {
 			continue
 		}
-		endIdx, err := nodeEndLineIndex(kNode, vNode, lines, root)
+		endIdx, err := nodeEndLineIndex(kNode, vNode, lines, idx)
 		if err != nil {
 			return nil, err
 		}

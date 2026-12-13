@@ -53,7 +53,7 @@ func (s *Service) handleCreateEntry(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.CreateEntry(e.Request.Context(), requestActor(e), e.RealIP(), id, in)
+	item, err := s.CreateEntry(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -67,7 +67,7 @@ func (s *Service) handleUpdateEntry(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.UpdateEntry(e.Request.Context(), requestActor(e), e.RealIP(), id, entryID, in)
+	item, err := s.UpdateEntry(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, entryID, in)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -77,7 +77,7 @@ func (s *Service) handleUpdateEntry(e *core.RequestEvent) error {
 func (s *Service) handleDeleteEntry(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	entryID := e.Request.PathValue("entryId")
-	if err := s.DeleteEntry(e.Request.Context(), requestActor(e), e.RealIP(), id, entryID); err != nil {
+	if err := s.DeleteEntry(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, entryID); err != nil {
 		return s.writeError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
@@ -107,7 +107,7 @@ func (s *Service) handleApplyPlan(e *core.RequestEvent) error {
 	if err := e.BindBody(&req); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	res, err := s.ApplyPlan(e.Request.Context(), requestActor(e), e.RealIP(), id, req.PlanID)
+	res, err := s.ApplyPlan(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, req.PlanID)
 	if err != nil {
 		if res != nil {
 			status := http.StatusInternalServerError
@@ -151,13 +151,6 @@ func (s *Service) handlePreviewRollback(e *core.RequestEvent) error {
 		return s.writeError(e, err)
 	}
 	return e.JSON(http.StatusOK, preview)
-}
-
-func requestActor(e *core.RequestEvent) string {
-	if e.Auth != nil {
-		return e.Auth.Id
-	}
-	return "unknown"
 }
 
 func (s *Service) writeError(e *core.RequestEvent, err error) error {
