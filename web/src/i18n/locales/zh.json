@@ -67,8 +67,8 @@
     "setupTitle": "初始化 ohmynet",
     "setupDescription": "创建首个管理员账号以启用家庭网络控制面。初始化仅可执行一次。",
     "setupToken": "初始化令牌（Setup Token）",
-    "setupTokenPlaceholder": "粘贴启动日志或 setup.token 文件中的令牌",
-    "setupTokenHint": "令牌在首次启动日志中打印，同时保存于数据目录的 <dir>/setup.token（容器内为 /app/data/setup.token）。",
+    "setupTokenPlaceholder": "粘贴 setup.token 文件中的一次性令牌",
+    "setupTokenHint": "令牌保存在数据目录的 <dir>/setup.token（权限 0600，不输出到日志）。systemd 部署执行 sudo cat /var/lib/ohmynet/setup.token，容器部署读取挂载的 data 目录或执行 docker exec <容器> cat /app/data/setup.token。",
     "setupTokenRequired": "请输入初始化令牌",
     "loginTitle": "登录 ohmynet",
     "loginDescription": "使用管理员凭据访问家庭网络控制面",
@@ -188,6 +188,7 @@
       "mcp": "MCP",
       "audit": "审计日志",
       "appearance": "外观",
+      "about": "关于与更新",
       "users": "用户（开发中）",
       "integrations": "集成（开发中）"
     },
@@ -517,6 +518,53 @@
       "themeDesc": "支持浅色、深色以及跟随操作系统偏好自动切换",
       "languageTitle": "界面语言",
       "languageDesc": "切换控制面使用的显示语言"
+    },
+    "about": {
+      "versionTitle": "版本与部署信息",
+      "versionDesc": "当前控制面构建元数据与运行方式（只读展示）",
+      "currentVersion": "当前版本",
+      "commit": "提交哈希",
+      "buildTime": "构建时间",
+      "deployment": "部署方式",
+      "updatePolicy": "定时更新策略",
+      "deploymentMode": {
+        "systemd": "原生 systemd 服务",
+        "container": "Docker 容器",
+        "unknown": "未知 / 手动运行"
+      },
+      "policyValue": {
+        "off": "关闭（off）",
+        "check": "仅检查（check）",
+        "auto": "自动安装（auto）"
+      },
+      "updateTitle": "更新状态",
+      "updateDesc": "展示最近一次后台检查与升级记录；Web 端不联网检查也不触发更新",
+      "latestVersion": "最新版本",
+      "checkedAt": "上次检查时间",
+      "neverChecked": "尚未检查",
+      "statusBadge": {
+        "available": "发现新版本 {{version}}",
+        "upToDate": "已是最新",
+        "unchecked": "未检查"
+      },
+      "upgradeCommandTitle": "升级方式",
+      "upgradeSystemdHint": "当前为 systemd 原生部署，请以 root 身份在宿主机终端执行以下签名自更新命令：",
+      "upgradeContainerHint": "当前为容器部署，请将 docker-compose.yml 中的镜像标签更新至 {{image}} 后重新拉取并启动：",
+      "upgradeUnknownHint": "未检测到标准部署环境，请参考部署文档按您的安装方式手动升级：",
+      "copyCommand": "复制命令",
+      "copied": "已复制",
+      "lastApplyTitle": "最近一次应用记录",
+      "lastApplyTime": "执行时间",
+      "lastApplyTransition": "版本变更",
+      "lastApplyResult": "执行结果",
+      "lastSnapshot": "数据快照",
+      "applyResult": {
+        "ok": "成功",
+        "rolled_back": "已自动回滚",
+        "error": "失败"
+      },
+      "readOnlyNotice": "出于安全边界设计，Web 控制台仅只读展示 update-status.json，不主动联网检查更新，也不提供任何提权或触发更新操作。",
+      "loadError": "无法加载版本与更新状态"
     }
   },
   "diagnostics": {

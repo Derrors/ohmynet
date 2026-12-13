@@ -72,7 +72,7 @@ func TestFirstTimeSetupRequiresOneTimeToken(t *testing.T) {
 		t.Fatalf("expected non-empty setup token and path")
 	}
 
-	// 验证 setup.token 文件权限为 0600，且内容与启动日志一致。
+	// 验证 setup.token 文件权限为 0600，且启动日志仅含路径、绝不含令牌明文或带令牌 URL（M8 D6 / C7）。
 	info, err := os.Stat(tokenPath)
 	if err != nil {
 		t.Fatalf("stat setup.token: %v", err)
@@ -87,44 +87,86 @@ func TestFirstTimeSetupRequiresOneTimeToken(t *testing.T) {
 	if strings.TrimSpace(string(diskTokenBytes)) != setupToken {
 		t.Fatalf("disk token mismatch")
 	}
-	if !strings.Contains(logBuf.String(), setupToken) {
-		t.Fatalf("expected startup log to print setup token")
+	if strings.Contains(logBuf.String(), setupToken) {
+		t.Fatalf("startup log must NOT contain plaintext setup token: %s", logBuf.String())
+	}
+	if strings.Contains(logBuf.String(), "?token=") {
+		t.Fatalf("startup log must NOT contain token query URL: %s", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), tokenPath) {
+		t.Fatalf("expected startup log to mention token file path %q, got: %s", tokenPath, logBuf.String())
 	}
 
-	// 初始化前 status 返回 false。
+	// 容器部署场景（S5）：日志读取提示应包含 docker exec 与宿主机 ./data 路径，且仍不含明文令牌。
+	t.Run("container read_command hint (M8 R1 S5)", func(t *testing.T) {
+		t.Setenv("OHMYNET_IN_CONTAINER", "1")
+		var cBuf bytes.Buffer
+		cLogger := slog.New(slog.NewTextHandler(&cBuf, nil))
+		tok2, _, err := authSvc.EnsureSetupToken(context.Background(), rootDir, "127.0.0.1:8787", cLogger)
+		if err != nil {
+			t.Fatalf("ensure setup token in container mode: %v", err)
+		}
+		if strings.Contains(cBuf.String(), tok2) {
+			t.Fatalf("container startup log leaked plaintext setup token")
+		}
+		if !strings.Contains(cBuf.String(), "docker exec ohmynet cat") || !strings.Contains(cBuf.String(), "./data/setup.token") {
+			t.Fatalf("expected container read_command hint in log, got: %s", cBuf.String())
+		}
+		// 恢复外层测试所需的 setupToken
+		setupToken = tok2
+	})
+
+	// 初始化前 status 返回 false，且响应不含令牌明文。
 	req := httptest.NewRequest(http.MethodGet, "/api/auth/status", nil)
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"initialized":false`) {
 		t.Fatalf("expected initialized=false, got %d: %s", rec.Code, rec.Body.String())
 	}
+	if strings.Contains(rec.Body.String(), setupToken) {
+		t.Fatalf("/api/auth/status must not leak setup token")
+	}
 
-	// 场景 1：缺少 token 被拒绝（403）。
-	req = httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"email":"admin@example.com","password":"StrongPassword123!"}`))
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("missing token: expected 403, got %d: %s", rec.Code, rec.Body.String())
+	// 场景 1：回环地址（IPv4 127.0.0.1 与 IPv6 ::1）不带 token 一律被拒绝（403，M8 D6）。
+	for _, remoteAddr := range []string{"127.0.0.1:41234", "[::1]:41235"} {
+		req = httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"email":"admin@example.com","password":"StrongPassword123!"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = remoteAddr
+		rec = httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("missing token from %s: expected 403, got %d: %s", remoteAddr, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), setupToken) {
+			t.Fatalf("error response must not leak setup token")
+		}
 	}
 
 	// 场景 2：错误 token 被拒绝（403）。
 	req = httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"token":"wrong-token-value","email":"admin@example.com","password":"StrongPassword123!"}`))
 	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:41236"
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("wrong token: expected 403, got %d: %s", rec.Code, rec.Body.String())
 	}
+	if strings.Contains(rec.Body.String(), setupToken) {
+		t.Fatalf("wrong token response must not leak setup token")
+	}
 
-	// 场景 3：正确 token 初始化成功（201），且删除 setup.token 文件。
+	// 场景 3：正确 token 初始化成功（201），响应不含 setupToken，且删除 setup.token 文件。
 	setupPayload := `{"token":"` + setupToken + `","email":"admin@example.com","password":"StrongPassword123!","name":"Admin"}`
 	req = httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(setupPayload))
 	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:41237"
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("valid token: expected 201 Created, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), setupToken) {
+		t.Fatalf("setup success response must not echo setup token")
 	}
 
 	var first auth.AuthResult
@@ -137,6 +179,19 @@ func TestFirstTimeSetupRequiresOneTimeToken(t *testing.T) {
 
 	if _, err := os.Stat(tokenPath); !os.IsNotExist(err) {
 		t.Fatalf("expected setup.token to be deleted after successful setup, stat err=%v", err)
+	}
+
+	// 验证已初始化后再启动 EnsureSetupToken 会清理残留的 setup.token 文件且不生成新令牌。
+	if err := os.WriteFile(tokenPath, []byte("stale-leftover-token\n"), 0o600); err != nil {
+		t.Fatalf("write stale setup.token: %v", err)
+	}
+	var logBuf2 bytes.Buffer
+	tok2, path2, err := authSvc.EnsureSetupToken(context.Background(), rootDir, "127.0.0.1:8787", slog.New(slog.NewTextHandler(&logBuf2, nil)))
+	if err != nil || tok2 != "" || path2 != "" {
+		t.Fatalf("EnsureSetupToken when initialized = (%q, %q, %v), want empty/nil", tok2, path2, err)
+	}
+	if _, err := os.Stat(tokenPath); !os.IsNotExist(err) {
+		t.Fatalf("expected stale setup.token to be removed when already initialized, stat err=%v", err)
 	}
 
 	// 场景 4：初始化成功后再次使用同一 token 必须被拒绝（403）。

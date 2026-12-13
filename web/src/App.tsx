@@ -100,6 +100,11 @@ const AppearancePage = lazy(() =>
     default: m.AppearancePage,
   })),
 );
+const AboutPage = lazy(() =>
+  import("@/pages/settings/about-page").then((m) => ({
+    default: m.AboutPage,
+  })),
+);
 
 // 流量分析子页（地图、规则流向图、Recharts 图表按子页拆包懒加载）
 const TrafficLayout = lazy(() =>
@@ -536,6 +541,14 @@ export function AppRoutes() {
             element={
               <LazyPage>
                 <AppearancePage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="about"
+            element={
+              <LazyPage>
+                <AboutPage />
               </LazyPage>
             }
           />

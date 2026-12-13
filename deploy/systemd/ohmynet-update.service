@@ -1,0 +1,12 @@
+[Unit]
+Description=ohmynet Signed Self-Update Runner
+Documentation=https://github.com/Derrors/ohmynet
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Environment=OHMYNET_UPDATE_POLICY=check
+EnvironmentFile=-/etc/ohmynet/ohmynet.env
+ExecStart=/usr/local/bin/ohmynet update run

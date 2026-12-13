@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
@@ -412,7 +413,11 @@ func (s *Service) applyListeners(st Settings) {
 	for _, addr := range st.DirectListen {
 		ln, err := s.startListener(ListenerDirect, addr)
 		if err != nil {
-			s.logger.Warn("failed to start ingress direct listener", "addr", addr, "error", err)
+			if hint := lowPortBindHint(addr, err); hint != "" {
+				s.logger.Warn("failed to start ingress direct listener", "addr", addr, "error", err, "hint", hint)
+			} else {
+				s.logger.Warn("failed to start ingress direct listener", "addr", addr, "error", err)
+			}
 			startedList = append(startedList, &activeListener{
 				listenerType: ListenerDirect,
 				configAddr:   addr,
@@ -425,7 +430,11 @@ func (s *Service) applyListeners(st Settings) {
 	if st.FRPListen != "" {
 		ln, err := s.startListener(ListenerFRP, st.FRPListen)
 		if err != nil {
-			s.logger.Warn("failed to start ingress frp listener", "addr", st.FRPListen, "error", err)
+			if hint := lowPortBindHint(st.FRPListen, err); hint != "" {
+				s.logger.Warn("failed to start ingress frp listener", "addr", st.FRPListen, "error", err, "hint", hint)
+			} else {
+				s.logger.Warn("failed to start ingress frp listener", "addr", st.FRPListen, "error", err)
+			}
 			startedList = append(startedList, &activeListener{
 				listenerType: ListenerFRP,
 				configAddr:   st.FRPListen,
@@ -439,6 +448,22 @@ func (s *Service) applyListeners(st Settings) {
 	s.listenerMu.Lock()
 	s.listeners = startedList
 	s.listenerMu.Unlock()
+}
+
+// lowPortBindHint 在绑定 1024 以下特权端口遇到 EACCES 时返回排障提示（M8 R1 M1 #3）。
+func lowPortBindHint(addr string, err error) string {
+	if err == nil || !errors.Is(err, syscall.EACCES) {
+		return ""
+	}
+	_, portStr, splitErr := net.SplitHostPort(addr)
+	if splitErr != nil {
+		return ""
+	}
+	port, convErr := strconv.Atoi(portStr)
+	if convErr != nil || port <= 0 || port >= 1024 {
+		return ""
+	}
+	return "binding port <1024 failed with EACCES: missing CAP_NET_BIND_SERVICE; in container deployments check cap_add NET_BIND_SERVICE and ensure exec-form ENTRYPOINT is not wrapped by a shell (see docs/deploy.md)"
 }
 
 // -----------------------------------------------------------------------------

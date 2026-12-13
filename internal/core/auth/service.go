@@ -169,7 +169,7 @@ func (s *Service) SetSetupToken(token, tokenPath string) {
 
 // EnsureSetupToken 在服务启动时检查初始化状态：
 //   - 若尚未初始化，则使用 crypto/rand 生成一次性 setup token，写入 <dataRootDir>/setup.token（0600），
-//     并在启动日志中打印 token、文件路径和带参初始化链接；
+//     并在启动日志中仅输出令牌文件路径与读取提示（严禁输出令牌明文与带令牌的 URL，M8 D6）；
 //   - 若已初始化，则清理残留的 setup.token 文件，不生成任何 token。
 func (s *Service) EnsureSetupToken(_ context.Context, dataRootDir, httpAddr string, logger *slog.Logger) (string, string, error) {
 	if logger == nil {
@@ -207,15 +207,34 @@ func (s *Service) EnsureSetupToken(_ context.Context, dataRootDir, httpAddr stri
 
 	setupURL := ""
 	if httpAddr != "" {
-		setupURL = fmt.Sprintf("http://%s/setup?token=%s", httpAddr, token)
+		setupURL = fmt.Sprintf("http://%s/setup", httpAddr)
 	}
-	logger.Info("ohmynet is not initialized; use this one-time setup token to create the first administrator",
-		"setup_token", token,
+	readCmd := fmt.Sprintf("cat %s", tokenPath)
+	if isContainerEnv() {
+		readCmd = fmt.Sprintf("docker exec ohmynet cat %s (or on host: cat ./data/%s)", tokenPath, DefaultSetupTokenFilename)
+	} else if strings.HasPrefix(filepath.Clean(tokenPath), "/var/lib/ohmynet") {
+		readCmd = fmt.Sprintf("sudo cat %s", tokenPath)
+	}
+	logger.Info("ohmynet is not initialized; read the one-time setup token from file to create the first administrator",
 		"token_file", tokenPath,
+		"read_command", readCmd,
 		"setup_url", setupURL,
 	)
 
 	return token, tokenPath, nil
+}
+
+func isContainerEnv() bool {
+	if strings.TrimSpace(os.Getenv("OHMYNET_IN_CONTAINER")) == "1" {
+		return true
+	}
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		return true
+	}
+	if _, err := os.Stat("/run/.containerenv"); err == nil {
+		return true
+	}
+	return false
 }
 
 func writeTokenFile0600(path, content string) error {

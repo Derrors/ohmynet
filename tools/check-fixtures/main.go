@@ -4,6 +4,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/base64"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -32,6 +34,13 @@ var (
 
 	// 匹配纯时间 HH:MM:SS（如 12:34:56），避免被误判为 IPv6。
 	clockTimePattern = regexp.MustCompile(`^\d{1,2}:\d{2}:\d{2}$`)
+
+	// M8 D1：拦截任何 PEM / OpenSSH / PGP 私钥头（使用 -{5} 避免源码自身触发）。
+	privateKeyHeaderPattern = regexp.MustCompile(`(?i)-{5}BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-{5}`)
+	// 强类型私钥头在测试文件中同样无条件拦截。
+	typedPrivateKeyHeaderPattern = regexp.MustCompile(`(?i)-{5}BEGIN (?:RSA|EC|DSA|OPENSSH|ENCRYPTED|PGP) PRIVATE KEY(?: BLOCK)?-{5}`)
+	// 用于识别 Go 测试字面量中跟随在通用 BEGIN PRIVATE KEY 后的真实 base64 私钥载荷。
+	base64KeyPayloadPattern = regexp.MustCompile(`[A-Za-z0-9+/]{20,}={0,2}`)
 
 	// 允许名单严格仅含 CLAUDE.md 列出的保留段、公共 DNS 以及 127.0.0.0/8 / 192.168.1.0/24 / 未指定占位。
 	allowedIPv4Prefixes = []netip.Prefix{
@@ -367,7 +376,104 @@ func isInlineFixtureLiteral(rawToken, unquoted string) bool {
 	return false
 }
 
-// ScanRoots 递归扫描给定根目录下的所有 testdata / fixtures 文件以及 *_test.go 内联字面量（M9）。
+// ScanPrivateKeys 检查文件内容是否包含 PEM / OpenSSH / PGP 私钥头（M8 D1 / C1）。
+// 非测试文件（含源码、脚本、配置、文档、testdata/fixtures）对任意私钥头零容忍；
+// Go 测试文件对强类型私钥头（RSA/EC/DSA/OPENSSH/ENCRYPTED/PGP）零容忍，
+// 对通用 BEGIN PRIVATE KEY 则拦截携带真实 base64 密钥体（≥20 base64 字符或解码 ≥16B）的字面量，
+// 同时放行既有脱敏单测里的极短占位串（如 TEST、SYNTHETIC-KEY、TUlJQg==）。
+func ScanPrivateKeys(path string, raw []byte, isGoTestFile bool) []Violation {
+	if len(raw) == 0 || isLikelyBinary(raw) {
+		return nil
+	}
+	content := string(raw)
+	if !privateKeyHeaderPattern.MatchString(content) {
+		return nil
+	}
+
+	var out []Violation
+	lines := strings.Split(content, "\n")
+	for i, line := range lines {
+		match := privateKeyHeaderPattern.FindString(line)
+		if match == "" {
+			continue
+		}
+		if !isGoTestFile {
+			out = append(out, Violation{
+				Path:   path,
+				Line:   i + 1,
+				Kind:   "private-key",
+				Value:  match,
+				Reason: "PEM/OpenSSH private key header is forbidden in repository",
+			})
+			continue
+		}
+		if typedPrivateKeyHeaderPattern.MatchString(match) {
+			out = append(out, Violation{
+				Path:   path,
+				Line:   i + 1,
+				Kind:   "private-key",
+				Value:  match,
+				Reason: "typed PEM/OpenSSH private key header is forbidden in repository",
+			})
+			continue
+		}
+		// 通用 BEGIN PRIVATE KEY 出现在 *_test.go 中时，向后检查是否携带真实 base64 密钥体。
+		snippetEnd := i + 6
+		if snippetEnd > len(lines) {
+			snippetEnd = len(lines)
+		}
+		snippet := strings.Join(lines[i:snippetEnd], "\n")
+		// 展开 Go 字符串字面量中的 \n 以便按行检查载荷。
+		expanded := strings.ReplaceAll(snippet, `\n`, "\n")
+		if hasRealKeyPayload(expanded) {
+			out = append(out, Violation{
+				Path:   path,
+				Line:   i + 1,
+				Kind:   "private-key",
+				Value:  match,
+				Reason: "PEM private key payload is forbidden in repository",
+			})
+		}
+	}
+	return out
+}
+
+func hasRealKeyPayload(expanded string) bool {
+	loc := privateKeyHeaderPattern.FindStringIndex(expanded)
+	if loc == nil {
+		return false
+	}
+	rest := expanded[loc[1]:]
+	if endIdx := strings.Index(strings.ToUpper(rest), "-----END"); endIdx >= 0 {
+		rest = rest[:endIdx]
+	}
+	for _, seg := range strings.Fields(rest) {
+		seg = strings.Trim(seg, "\"'`\\,;)}]")
+		if !base64KeyPayloadPattern.MatchString(seg) {
+			continue
+		}
+		if decoded, err := base64.StdEncoding.DecodeString(seg); err == nil && len(decoded) >= 16 {
+			return true
+		}
+		if decoded, err := base64.RawStdEncoding.DecodeString(seg); err == nil && len(decoded) >= 16 {
+			return true
+		}
+		if len(seg) >= 32 {
+			return true
+		}
+	}
+	return false
+}
+
+func isLikelyBinary(raw []byte) bool {
+	checkLen := len(raw)
+	if checkLen > 8192 {
+		checkLen = 8192
+	}
+	return bytes.IndexByte(raw[:checkLen], 0) >= 0
+}
+
+// ScanRoots 递归扫描给定根目录下的所有 testdata / fixtures 文件、*_test.go 内联字面量（M9）以及全仓私钥头（M8 D1）。
 func ScanRoots(roots []string) ([]Violation, int, error) {
 	var violations []Violation
 	filesChecked := 0
@@ -393,26 +499,44 @@ func ScanRoots(roots []string) ([]Violation, int, error) {
 			}
 
 			sl := filepath.ToSlash(path)
-			if isUnderFixtureDir(sl) {
-				raw, rErr := os.ReadFile(path)
-				if rErr != nil {
-					return rErr
-				}
-				filesChecked++
-				violations = append(violations, ScanContent(path, string(raw))...)
+			if isCheckFixturesSelfTest(sl) {
 				return nil
 			}
-			if strings.HasSuffix(sl, "_test.go") && !isCheckFixturesSelfTest(sl) {
-				raw, rErr := os.ReadFile(path)
-				if rErr != nil {
-					return rErr
-				}
+			info, sErr := d.Info()
+			if sErr != nil {
+				return sErr
+			}
+			// 跳过超大非文本二进制文件（如预构建产物），避免内存抖动。
+			if info.Size() > 10*1024*1024 {
+				return nil
+			}
+
+			raw, rErr := os.ReadFile(path)
+			if rErr != nil {
+				return rErr
+			}
+			isTestGo := strings.HasSuffix(sl, "_test.go")
+
+			if isUnderFixtureDir(sl) {
+				filesChecked++
+				violations = append(violations, ScanContent(path, string(raw))...)
+				violations = append(violations, ScanPrivateKeys(path, raw, false)...)
+				return nil
+			}
+			if isTestGo {
 				filesChecked++
 				v, pErr := ScanGoTestFile(path, raw)
 				if pErr != nil {
 					return fmt.Errorf("parse %s: %w", path, pErr)
 				}
 				violations = append(violations, v...)
+				violations = append(violations, ScanPrivateKeys(path, raw, true)...)
+				return nil
+			}
+			// 全仓其余非测试文本文件均纳入私钥头检查。
+			if !isLikelyBinary(raw) {
+				filesChecked++
+				violations = append(violations, ScanPrivateKeys(path, raw, false)...)
 			}
 			return nil
 		})

@@ -1,0 +1,286 @@
+# ohmynet 部署指南
+
+ohmynet 提供两种功能完全一致的部署方式：
+
+| 方式 | 适用场景 | 升级方式 |
+|---|---|---|
+| **`install.sh`（原生二进制 + systemd 系统服务）** | Debian / Ubuntu / 常规 Linux 主机与 NAS | `sudo ohmynet update apply`（Ed25519 签名自更新，支持自动回滚） |
+| **Docker Compose（`network_mode: host`）** | 习惯容器化运维的 NAS / Linux 主机 | 更换 `ghcr.io/derrors/ohmynet:<version>` 镜像标签并重建容器 |
+
+> 安全默认：两种部署方式默认均仅监听 `127.0.0.1:8787`。如需监听局域网地址（例如 `192.168.1.10:8787`），首次初始化时必须凭 `setup.token` 完成管理员创建，详见「[首次设置保护](#3-首次设置保护setuptoken)」。
+
+---
+
+## 1. 方式一：`install.sh`（原生二进制 + systemd）
+
+### 1.1 前置依赖
+
+- 操作系统与架构：Linux `amd64`（`x86_64`）或 `arm64`（`aarch64`）
+- 基础工具：`curl` 或 `wget`（离线安装不需要）、**OpenSSL ≥ 3**（用于 Ed25519 签名校验）、`tar`、`gzip`、`sha256sum`
+- 服务管理：`systemd`（未运行 systemd 时脚本会自动退回 `--no-start` 模式仅完成安装）
+
+### 1.2 在线安装
+
+从目标版本的 GitHub Release 下载对应的独立 `install.sh`（不要直接运行源码仓库根目录下的占位 `install.sh`）：
+
+```bash
+# 下载发布页中的独立 install.sh（内置发布者标识与 Ed25519 公钥）
+curl -fsSLO https://github.com/Derrors/ohmynet/releases/latest/download/install.sh
+
+# 默认安装（监听 127.0.0.1:8787，更新策略 check）
+sudo sh install.sh
+
+# 指定版本与监听地址
+sudo sh install.sh --version v0.1.0 --listen 192.168.1.10:8787 --update-policy check
+```
+
+脚本会在安装任何文件前先下载 `manifest-<target>.json` 与 `.sig`，通过 OpenSSL 3 校验 Ed25519 签名、发布者、版本号、平台、文件体积上限及归档 SHA-256；任意一项失败立即退出，不留半成品。
+
+### 1.3 离线安装（`--from-dir`）
+
+可将发布目录（包含 `install.sh`、`manifest-<target>.json`、`manifest-<target>.json.sig` 与对应 `.tar.gz`）复制到目标机器后离线安装。离线模式下**同样执行完整的 Ed25519 签名与 SHA-256 校验**：
+
+```bash
+sudo sh /path/to/release/install.sh \
+  --from-dir /path/to/release \
+  --listen 127.0.0.1:8787
+```
+
+常用参数一览：
+
+- `--version vX.Y.Z`：指定安装的版本（默认拉取最新稳定版）
+- `--listen ADDR`：控制面监听地址（默认 `127.0.0.1:8787`，仅首次安装写入配置文件）
+- `--from-dir DIR`：从本地目录读取已签名发布物
+- `--update-policy off|check|auto`：定时更新策略（默认 `check`）
+- `--no-start`：仅安装文件与单元，不启动服务
+- `--allow-downgrade` / `--restore-snapshot <id>`：重跑安装脚本执行降级时透传给安全迁移路径
+
+### 1.4 目录布局与权限
+
+| 路径 | 属主 | 权限 | 说明 |
+|---|---|---|---|
+| `/usr/local/bin/ohmynet` | `root:root` | `0755` | 主二进制 |
+| `/var/lib/ohmynet` | `ohmynet:ohmynet` | `0700` | 数据根目录（含 `pb_data/`、`traffic.db`、`snapshots/`、`update-status.json`） |
+| `/var/lib/ohmynet/master.key` | `ohmynet:ohmynet` | `0600` | 密钥库主加密密钥（仅首次安装生成，重跑/升级绝不覆盖；**请妥善离线备份**） |
+| `/etc/ohmynet/ohmynet.env` | `root:ohmynet` | `0640` | 运行环境配置（`OHMYNET_LISTEN`、`OHMYNET_UPDATE_POLICY`，重跑/升级不覆盖） |
+| `/etc/ohmynet/install-receipt.txt` | `root:root` | `0644` | 安装回执，记录所安装文件与单元供卸载使用 |
+| `/usr/local/share/ohmynet/` | `root:root` | `0644` | `LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES` |
+| `/etc/systemd/system/ohmynet.service` | `root:root` | `0644` | 主服务单元（以 `ohmynet` 系统用户运行） |
+| `/etc/systemd/system/ohmynet-update.{service,timer}` | `root:root` | `0644` | 每日定时更新检查/应用单元（以 `root` 运行） |
+
+### 1.5 服务加固与托管 mihomo 配置目录授权
+
+`ohmynet.service` 以非 root 系统用户 `ohmynet` 运行，启用了 `NoNewPrivileges=yes`、`ProtectSystem=strict`、`ProtectHome=read-only`、`PrivateTmp=yes`、`PrivateDevices=yes` 等加固选项，并仅授予 `CAP_NET_BIND_SERVICE`（不需要 `CAP_NET_RAW` 或 `NET_ADMIN`）。默认情况下，服务仅对 `/var/lib/ohmynet` 拥有写权限。
+
+`install.sh` 不会修改 mihomo 的任何文件或权限。如果您在 ohmynet 中启用了「托管 mihomo 配置」功能，需要手工完成以下两步授权：
+
+1. **添加 systemd drop-in 放行写路径**（可参考仓库中的 `deploy/systemd/mihomo.conf.example`）：
+
+```bash
+sudo mkdir -p /etc/systemd/system/ohmynet.service.d
+sudo tee /etc/systemd/system/ohmynet.service.d/mihomo.conf >/dev/null <<'EOF'
+[Service]
+ReadWritePaths=/path/to/mihomo/config
+EOF
+sudo systemctl daemon-reload
+```
+
+2. **授予 `ohmynet` 用户对该目录的最小文件系统读写权限**（二选一）：
+
+- **方式 A（POSIX ACL，推荐，不改变原有属主/属组）**：
+  ```bash
+  sudo setfacl -R -m u:ohmynet:rwX /path/to/mihomo/config
+  sudo setfacl -d -m u:ohmynet:rwX /path/to/mihomo/config
+  ```
+- **方式 B（共享属组）**：将 `ohmynet` 加入 mihomo 配置目录所属用户组（假设为 `mihomo`），并确保目录及文件具有组读写权限（`0770` / `0660`）：
+  ```bash
+  sudo usermod -aG mihomo ohmynet
+  ```
+
+完成后重启服务生效：
+
+```bash
+sudo systemctl restart ohmynet.service
+```
+
+---
+
+## 2. 方式二：Docker Compose（`network_mode: host`）
+
+### 2.1 准备与启动
+
+`deploy/docker-compose.yml` 提供了推荐的加固配置（镜像以非 root 用户 `1000:1000` 运行，启用 `read_only: true`、`cap_drop: [ALL]`、`cap_add: [NET_BIND_SERVICE]`、`security_opt: [no-new-privileges:true]` 及 `tmpfs: [/tmp]`）：
+
+```bash
+mkdir -p ohmynet/data
+cd ohmynet
+# 确保宿主机数据目录可被容器内 UID/GID 1000 读写
+sudo chown 1000:1000 ./data
+```
+
+复制仓库中的 `deploy/docker-compose.yml` 并按需修改 mihomo 配置目录挂载路径（如果不需要托管 mihomo 配置，可删去 `/mihomo` 挂载行）：
+
+```yaml
+services:
+  ohmynet:
+    image: ghcr.io/derrors/ohmynet:${OHMYNET_VERSION:-v0.1.0}
+    container_name: ohmynet
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    volumes:
+      - ./data:/app/data
+      - /path/to/mihomo/config:/mihomo
+    environment:
+      - OHMYNET_MASTER_KEY_FILE=/app/data/master.key
+    command: ["serve", "--http", "127.0.0.1:8787", "--dir", "/app/data"]
+```
+
+启动服务：
+
+```bash
+docker compose up -d
+```
+
+### 2.2 关于容器内低端口（`< 1024`）监听与 `ENTRYPOINT` 要求
+
+镜像内 `/usr/local/bin/ohmynet` 已设置文件能力 `cap_net_bind_service=+ep`，构建阶段同时强制检查镜像不含任何 setuid/setgid 文件（`find / -xdev -perm /6000 -type f` 为空），并通过 **exec 形式**的 `ENTRYPOINT ["/usr/local/bin/ohmynet"]` 直接启动 PID 1。
+
+**重要约束**：请保持镜像默认的 exec 形式 `ENTRYPOINT`，**切勿在 Compose 或命令行中使用 shell 包装（如 `sh -c 'exec ...'`）或覆盖 `entrypoint`**。在 Linux 内核 `no_new_privs` 机制下，进程执行 `execve` 时的新 permitted 能力集合会被截断为「文件能力 ∩ 旧 permitted」：
+
+| 运行方式（UID `1000`，`cap_drop: [ALL]` + `cap_add: [NET_BIND_SERVICE]`，`ip_unprivileged_port_start=1024`） | `CapPrm` / `CapEff` | `NoNewPrivs` | ingress 绑定 `443` |
+|---|---|---|---|
+| **默认配置**：exec 形式 `ENTRYPOINT`，二进制带 `setcap`，开启 `no-new-privileges:true` | `0x400` | `1` | **成功** |
+| 经 `sh -c 'exec ...'` 中转，开启 `no-new-privileges:true` | `0` | `1` | **失败（EACCES）** |
+| 经 `sh` 中转，关闭 `no-new-privileges` | `0x400` | `0` | 成功 |
+
+标准 Docker（`runc`）在直接 `execve` PID 1 之前会保留 `cap_add` 授予的 `permitted=0x400`，因此默认配置在保持 `NoNewPrivs=1` 的同时可直接监听 `80` / `443`；若中间经过不含 `setcap` 的 `sh`，旧 `permitted` 会被清零，随后的 `ohmynet` 在 `NoNewPrivs=1` 下便无法恢复 `CAP_NET_BIND_SERVICE`。
+
+> **排障说明**：如果日志提示绑定 `< 1024` 端口收到 `EACCES`，请先检查 Compose 配置是否包含 `cap_add: [NET_BIND_SERVICE]` 且未覆盖/用 shell 包装 `entrypoint`。如受限于个别非 `runc` 容器运行时仍无法在 `no-new-privileges:true` 下获得文件能力，可作为排障手段二选一：（1）在宿主机放宽 `sysctl -w net.ipv4.ip_unprivileged_port_start=443`（继续保留 `no-new-privileges:true`）；或（2）在 Compose 中去掉 `security_opt: [no-new-privileges:true]`（此时仍受 `cap_drop: [ALL]`、只读根文件系统及构建期零 setuid/setgid 约束保护）。
+
+### 2.3 容器升级方式
+
+容器内设置了 `OHMYNET_IN_CONTAINER=1`，在容器内运行 `ohmynet update` 会被明确拒绝。升级容器请直接更新版本号并重建：
+
+```bash
+# 升级前建议先备份 ./data 目录（停止容器后复制 pb_data 与 traffic.db）
+OHMYNET_VERSION=v0.2.0 docker compose pull
+OHMYNET_VERSION=v0.2.0 docker compose up -d
+```
+
+---
+
+## 3. 首次设置保护（`setup.token`）
+
+当系统中尚无管理员账号时，控制面会在首次启动时自动在数据根目录生成一次性初始化令牌文件 `setup.token`（24 字节十六进制、权限 `0600`）。
+
+- **所有来源（包括本机回环地址 `127.0.0.1` / `::1`）在调用 `POST /api/auth/setup` 时均必须提供该令牌**，防止经 ingress、frpc 或本机探测进程绕过；
+- 令牌明文**绝不会输出到日志、API 响应或审计日志中**；
+- 首次创建管理员成功后，令牌文件会被自动删除；已初始化系统启动时也会自动清理任何残留的 `setup.token`；
+- 错误令牌校验采用常量时间比较并受登录限流保护。
+
+读取初始化令牌的命令：
+
+- **systemd 部署**：
+  ```bash
+  sudo cat /var/lib/ohmynet/setup.token
+  ```
+- **Docker Compose 部署**：
+  ```bash
+  cat ./data/setup.token
+  # 或在容器内读取
+  docker exec ohmynet cat /app/data/setup.token
+  ```
+
+随后在浏览器打开控制面 `/setup` 页面填入令牌并创建管理员即可。
+
+---
+
+## 4. 签名自更新、自动回滚与降级（systemd 部署）
+
+`ohmynet update` 只能以 `root` 身份在原生部署主机上执行（容器内会拒绝），所有出站请求走系统默认路由、仅允许 HTTPS 与 GitHub 官方发布域名白名单，且仅使用通用 `User-Agent`，不发送任何本机信息。
+
+### 4.1 常用命令
+
+```bash
+# 查看当前版本、更新策略及最近一次检查/升级记录
+sudo ohmynet update status
+
+# 手动检查最新签名版本并写入 /var/lib/ohmynet/update-status.json
+sudo ohmynet update check
+
+# 应用最新签名版本（或指定 --version / 离线 --from-dir）
+sudo ohmynet update apply
+sudo ohmynet update apply --version v0.2.0
+sudo ohmynet update apply --from-dir /path/to/release --version v0.2.0
+```
+
+Web 控制台的「设置 → 关于与更新」页面（管理员与只读用户均可见）会只读展示当前版本、提交哈希、部署方式与 `update-status.json` 状态，并在发现新版本时提示对应的终端升级命令。Web 端不联网检查更新，也不提供任何触发更新的按钮。
+
+### 4.2 定时更新策略
+
+在 `/etc/ohmynet/ohmynet.env` 中配置 `OHMYNET_UPDATE_POLICY`：
+
+- `check`（默认）：`ohmynet-update.timer` 每日定时拉取并验签最新清单，仅写入状态文件提示，不自动安装；
+- `auto`：发现更高语义化版本时自动执行 `apply`（含快照与失败自动回滚）；
+- `off`：关闭定时检查（可同时执行 `sudo systemctl disable --now ohmynet-update.timer`）。
+
+### 4.3 安全升级流程与失败自动回滚
+
+每次执行 `ohmynet update apply` 按以下顺序运行，全程由排他锁防止并发执行：
+
+1. 拉取并校验清单 Ed25519 签名、发布者、目标平台、体积上限与归档 SHA-256；校验版本与数据结构迁移规则；
+2. 停止 `ohmynet.service`；
+3. 检查磁盘剩余空间，对 `traffic.db` 执行 WAL checkpoint 后，将 `traffic.db` 与 `pb_data/` 完整复制到 `/var/lib/ohmynet/snapshots/<from-version>-<time>/`（最多保留 2 份；空间不足时立即中止并恢复启动原服务，不替换二进制）；
+4. 原子替换 `/usr/local/bin/ohmynet`，同时将旧二进制保留为 `/usr/local/bin/ohmynet.prev`；
+5. 启动 `ohmynet.service` 并在 **60 秒**内轮询 `/api/health`，确认返回 HTTP 200 且版本等于目标版本；
+6. **若启动或健康检查失败**：自动停止服务、恢复 `ohmynet.prev` 与升级前数据快照并重新启动旧版本，将失败原因写入 `update-status.json`；
+7. 服务重启完成后，自动将本次升级或回滚记录补写入审计日志（`system.update.apply`）。
+
+### 4.4 降级与跨数据结构恢复
+
+- 默认禁止降级；同数据结构版本降级必须显式指定 `--allow-downgrade`：
+  ```bash
+  sudo ohmynet update apply --version v0.1.0 --allow-downgrade
+  ```
+- 如果目标版本的 `traffic_db_schema` 或 PocketBase 迁移编号旧于当前数据，必须同时指定升级前自动创建的对应快照 ID（位于 `/var/lib/ohmynet/snapshots/`）：
+  ```bash
+  ls -la /var/lib/ohmynet/snapshots/
+  sudo ohmynet update apply \
+    --version v0.1.0 \
+    --allow-downgrade \
+    --restore-snapshot v0.1.0-20261213T040000Z
+  ```
+
+> 注意：开发构建（如 `dev`、`m7` 等非 semver 版本）不参与自动版本比较，执行 `apply` 时必须显式传入 `--version vX.Y.Z`。
+
+---
+
+## 5. 卸载与清理（systemd 部署）
+
+使用发布包附带的 `install.sh` 执行卸载：
+
+```bash
+# 仅卸载二进制、systemd 单元与文档；保留 /var/lib/ohmynet 数据、/etc/ohmynet 配置与 ohmynet 用户
+sudo sh install.sh --uninstall
+
+# 彻底清理：同时删除数据目录（含 master.key 与数据库）、配置目录及 ohmynet 系统用户
+# 交互模式下需手动输入 DELETE 确认；非交互脚本必须加 --yes
+sudo sh install.sh --uninstall --purge
+sudo sh install.sh --uninstall --purge --yes
+```
+
+---
+
+## 6. 开源许可与 GeoIP MMDB 说明
+
+- 每个官方发行压缩包内均包含 `LICENSE`、`NOTICE` 与 `THIRD_PARTY_LICENSES`（完整列出 Go 标准库、已编译 Go 依赖模块、前端生产依赖及随包分发的非 npm 静态资源如 `countries-110m.json`）；
+- **GeoIP MMDB 数据库不随 ohmynet 发行包或容器镜像分发**。如您启用了本地 GeoIP 模式并通过配置 URL 自动下载或手动放置 MMDB 数据库（例如 MaxMind GeoLite2），请自行查阅并遵守相应数据库提供方的许可协议与使用条款。

@@ -323,6 +323,65 @@ func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
 	return client
 }
 
+// NewSystemHTTPClient 构建遵循系统路由与系统 DNS 的常规出站 HTTP 客户端（不绑定物理网卡）。
+//
+// 安全边界（M8 D4 §5.3 / R1 M3）：
+//   - 本构造函数受 internal/netx/guard_test.go AST 守卫严格限制，全仓库生产代码中仅允许
+//     internal/core/update 调用（用于签名自更新下载与本机健康检查），禁止任何业务探测或
+//     常规网络模块调用以绕开物理网卡绑定约束；
+//   - 本客户端显式启用 http.ProxyFromEnvironment：一方面签名自更新下载的所有清单与归档均
+//     受内置 Ed25519 公钥签名与 SHA-256 严格校验，代理无法篡改交付内容；另一方面在中国大陆
+//     家庭网络环境下访问 GitHub Releases 往往依赖环境代理。
+func (m *Manager) NewSystemHTTPClient(opts HTTPClientOptions) *http.Client {
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	minTLS := opts.TLSMinVersion
+	if minTLS == 0 {
+		minTLS = tls.VersionTLS12
+	}
+
+	dialer := &net.Dialer{
+		Timeout:   minDuration(timeout, 15*time.Second),
+		KeepAlive: 30 * time.Second,
+	}
+	transport := &http.Transport{
+		Proxy:                  http.ProxyFromEnvironment,
+		DisableKeepAlives:      opts.DisableKeepAlives,
+		MaxResponseHeaderBytes: opts.MaxResponseHeaderBytes,
+		MaxIdleConns:           8,
+		IdleConnTimeout:        30 * time.Second,
+		TLSHandshakeTimeout:    minDuration(timeout, 15*time.Second),
+		ResponseHeaderTimeout:  timeout,
+		TLSClientConfig: &tls.Config{
+			MinVersion:            minTLS,
+			RootCAs:               opts.RootCAs,
+			ServerName:            opts.TLSServerName,
+			InsecureSkipVerify:    opts.InsecureSkipVerify, //nolint:gosec // controlled by explicit test/client option
+			VerifyPeerCertificate: opts.VerifyPeerCertificate,
+		},
+		DialContext: dialer.DialContext,
+	}
+
+	clientTimeout := timeout
+	if opts.DisableClientTimeout {
+		clientTimeout = 0
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   clientTimeout,
+	}
+	if opts.DisableRedirect {
+		client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	} else if opts.CheckRedirect != nil {
+		client.CheckRedirect = opts.CheckRedirect
+	}
+	return client
+}
+
 // DialTCP 使用自建解析器 + 物理出口源地址绑定建立一次 TCP 连接（供链路诊断直连 TCP 探测复用，M6a D2/§3）。
 func (m *Manager) DialTCP(ctx context.Context, addr string, opts HTTPClientOptions) (net.Conn, error) {
 	if opts.Timeout <= 0 {

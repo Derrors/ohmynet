@@ -35,6 +35,27 @@ export interface HealthResponse {
   };
 }
 
+export type DeploymentMode = "systemd" | "container" | "unknown";
+
+export interface UpdateStatus {
+  current_version: string;
+  commit: string;
+  build_time: string;
+  deployment: DeploymentMode;
+  update_policy: string;
+  checked_at?: string;
+  latest_version?: string;
+  update_available: boolean;
+  check_error?: string;
+  note?: string;
+  last_apply_at?: string;
+  last_apply_from?: string;
+  last_apply_to?: string;
+  last_apply_result?: "ok" | "rolled_back" | "error" | string;
+  last_apply_error?: string;
+  last_snapshot_id?: string;
+}
+
 export interface UserInfo {
   id: string;
   email: string;
@@ -595,6 +616,10 @@ async function request<T>(
 export const api = {
   health(): Promise<HealthResponse> {
     return request<HealthResponse>("/api/health", {}, false);
+  },
+
+  getUpdateStatus(): Promise<UpdateStatus> {
+    return request<UpdateStatus>("/api/system/update-status", {}, true);
   },
 
   authStatus(): Promise<{ initialized: boolean }> {

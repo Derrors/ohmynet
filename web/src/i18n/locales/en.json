@@ -67,8 +67,8 @@
     "setupTitle": "Initialize ohmynet",
     "setupDescription": "Create the first administrator account to unlock the control plane. Initialization can only run once.",
     "setupToken": "Setup Token",
-    "setupTokenPlaceholder": "Paste the one-time token from startup logs or setup.token",
-    "setupTokenHint": "Find the token in the startup logs or read <dir>/setup.token (in Docker: /app/data/setup.token).",
+    "setupTokenPlaceholder": "Paste the one-time token from setup.token",
+    "setupTokenHint": "The token is written to <dir>/setup.token (mode 0600, never logged). On systemd run sudo cat /var/lib/ohmynet/setup.token; in Docker read your mounted data directory or run docker exec <container> cat /app/data/setup.token.",
     "setupTokenRequired": "Setup token is required",
     "loginTitle": "Sign in to ohmynet",
     "loginDescription": "Use your administrator credentials to access the control plane",
@@ -188,6 +188,7 @@
       "mcp": "MCP",
       "audit": "Audit Logs",
       "appearance": "Appearance",
+      "about": "About & Updates",
       "users": "Users (WIP)",
       "integrations": "Integrations (WIP)"
     },
@@ -517,6 +518,53 @@
       "themeDesc": "Choose light, dark, or match your operating system preference",
       "languageTitle": "Language",
       "languageDesc": "Switch the interface display language"
+    },
+    "about": {
+      "versionTitle": "Version & Deployment",
+      "versionDesc": "Control plane build metadata and runtime mode (read-only)",
+      "currentVersion": "Current Version",
+      "commit": "Commit",
+      "buildTime": "Build Time",
+      "deployment": "Deployment",
+      "updatePolicy": "Scheduled Update Policy",
+      "deploymentMode": {
+        "systemd": "Native systemd Service",
+        "container": "Docker Container",
+        "unknown": "Unknown / Manual"
+      },
+      "policyValue": {
+        "off": "Off (off)",
+        "check": "Check Only (check)",
+        "auto": "Auto Apply (auto)"
+      },
+      "updateTitle": "Update Status",
+      "updateDesc": "Displays the latest background check and apply record; the Web UI never fetches updates or triggers upgrades",
+      "latestVersion": "Latest Version",
+      "checkedAt": "Last Checked",
+      "neverChecked": "Not checked yet",
+      "statusBadge": {
+        "available": "Update available: {{version}}",
+        "upToDate": "Up to date",
+        "unchecked": "Not checked"
+      },
+      "upgradeCommandTitle": "How to Upgrade",
+      "upgradeSystemdHint": "Running as a native systemd service. Run the signed self-update command as root on the host:",
+      "upgradeContainerHint": "Running in a container. Update the image tag in docker-compose.yml to {{image}}, then pull and recreate:",
+      "upgradeUnknownHint": "Deployment environment not detected automatically. Follow the deployment guide for your installation method:",
+      "copyCommand": "Copy command",
+      "copied": "Copied",
+      "lastApplyTitle": "Last Apply Record",
+      "lastApplyTime": "Timestamp",
+      "lastApplyTransition": "Transition",
+      "lastApplyResult": "Result",
+      "lastSnapshot": "Data Snapshot",
+      "applyResult": {
+        "ok": "Succeeded",
+        "rolled_back": "Rolled Back",
+        "error": "Failed"
+      },
+      "readOnlyNotice": "By design, the Web UI only reads update-status.json and never performs outbound update checks, privilege escalation, or update triggers.",
+      "loadError": "Failed to load version and update status"
     }
   },
   "diagnostics": {

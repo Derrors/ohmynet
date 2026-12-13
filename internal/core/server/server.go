@@ -27,6 +27,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
+	"github.com/Derrors/ohmynet/internal/core/update"
 	"github.com/Derrors/ohmynet/internal/core/version"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
@@ -75,6 +76,7 @@ const (
 
 // Services 聚合核心子服务与业务模块，供路由注册与生命周期调度使用。
 type Services struct {
+	DataRootDir   string
 	Audit         *audit.Service
 	Auth          *auth.Service
 	Secret        *secret.Service
@@ -238,6 +240,12 @@ func NewRuntime(args []string, webFS fs.FS) *Runtime {
 	rootCmd.AddCommand(rt.newServeCommand())
 	rootCmd.AddCommand(rt.newTrafficCommand())
 	rootCmd.AddCommand(stdio.NewCommand(logger))
+	rootCmd.AddCommand(update.NewCommand(func(_ *cobra.Command) string {
+		if rootCmd.PersistentFlags().Changed("dir") {
+			return dataRootDir
+		}
+		return update.DefaultDataDir
+	}))
 
 	return rt
 }
@@ -372,6 +380,28 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				if svcs.Device != nil {
 					svcs.Device.Start(schedCtx)
 				}
+				// M8 D4: 服务重启后将自更新产生的待写入审计记录补写进 audit_logs（含启动后短窗口重试，覆盖健康检查通过后瞬间落盘的记录）。
+				update.DrainPendingAudits(schedCtx, rt.DataRootDir, svcs.Audit, rt.Logger)
+				go func(ctx context.Context, dataDir string) {
+					for _, d := range []time.Duration{1 * time.Second, 2 * time.Second, 5 * time.Second} {
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(d):
+							update.DrainPendingAudits(ctx, dataDir, svcs.Audit, rt.Logger)
+						}
+					}
+					ticker := time.NewTicker(60 * time.Second)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-ctx.Done():
+							return
+						case <-ticker.C:
+							update.DrainPendingAudits(ctx, dataDir, svcs.Audit, rt.Logger)
+						}
+					}
+				}(schedCtx, rt.DataRootDir)
 				rt.Logger.Info("ohmynet server listening",
 					"http", httpAddr,
 					"data_dir", rt.DataRootDir,
@@ -866,6 +896,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	}
 
 	return &Services{
+		DataRootDir:   dataRootDir,
 		Audit:         auditSvc,
 		Auth:          authSvc,
 		Secret:        secretSvc,
@@ -1026,6 +1057,7 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 	if svcs.MCP != nil {
 		svcs.MCP.RegisterRoutes(se)
 	}
+	registerUpdateStatusRoutes(se, svcs)
 
 	if webFS != nil {
 		se.Router.GET("/{path...}", spaHandler(webFS))
@@ -1245,7 +1277,7 @@ func (rt *Runtime) skipBootstrap(args []string) bool {
 	if err != nil {
 		return true
 	}
-	if cmd != nil && (cmd.Name() == "traffic" || (cmd.Parent() != nil && cmd.Parent().Name() == "traffic") || cmd.Name() == "mcp") {
+	if cmd != nil && (cmd.Name() == "traffic" || (cmd.Parent() != nil && cmd.Parent().Name() == "traffic") || cmd.Name() == "mcp" || cmd.Name() == "update" || (cmd.Parent() != nil && cmd.Parent().Name() == "update")) {
 		return true
 	}
 	for _, arg := range args {
