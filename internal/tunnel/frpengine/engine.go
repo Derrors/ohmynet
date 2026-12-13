@@ -103,6 +103,8 @@ type Options struct {
 	// OnBeforeReconnect 在 frpc 断线重连（第 2 次及以后建立控制会话）时并行触发，供上层重解析 DNS（地址变化后重启，按 server 去重并限流，§3 #4 / S1）。
 	OnBeforeReconnect           func(ctx context.Context, serverID string)
 	ReconnectRefreshMinInterval time.Duration
+	// InboundRegistry 可选注入 frpc 线缆入站计数注册表（默认按 Engine 独立创建，便于测试隔离，M7 D3）。
+	InboundRegistry *InboundTunnelRegistry
 }
 
 type instance struct {
@@ -155,6 +157,8 @@ type Engine struct {
 
 	sinkMu  sync.Mutex
 	logSink *engineLogSink
+
+	inboundRegistry *InboundTunnelRegistry
 }
 
 // New 创建独立的 frpengine.Engine 实例。
@@ -164,6 +168,13 @@ func New(opts Options) (*Engine, error) {
 	}
 	if opts.Loader == nil {
 		return nil, errors.New("frpengine requires ConfigLoader")
+	}
+	// M7 D3：进程级一次性安装 frp client ProxyFactory 计数钩子（sync.Once），绝不在 Start(serverID) 中重复注册。
+	EnsureInboundProxyFactoriesInstalled()
+
+	inboundReg := opts.InboundRegistry
+	if inboundReg == nil {
+		inboundReg = NewInboundTunnelRegistry()
 	}
 	logger := opts.Logger
 	if logger == nil {
@@ -219,7 +230,33 @@ func New(opts Options) (*Engine, error) {
 		reloadTimers:                make(map[string]*time.Timer),
 		ctx:                         ctx,
 		cancel:                      cancel,
+		inboundRegistry:             inboundReg,
 	}, nil
+}
+
+// InboundRegistry 返回当前 Engine 绑定的 frpc 入站计数注册表。
+func (e *Engine) InboundRegistry() *InboundTunnelRegistry {
+	if e == nil {
+		return nil
+	}
+	return e.inboundRegistry
+}
+
+// DrainInboundStats 原子交换并取出自上次刷盘以来的全部非零 frpc 入站隧道增量（含兜底 unknown 桶，M7 D3/D4）。
+func (e *Engine) DrainInboundStats() []InboundTunnelDelta {
+	if e == nil || e.inboundRegistry == nil {
+		return nil
+	}
+	return e.inboundRegistry.SwapDeltas()
+}
+
+// MarkServerDeleted 在 frp_server 被删除后标记其计数桶，使其残留增量在下一次刷盘后丢弃回收（M7 D3 §4.4）。
+func (e *Engine) MarkServerDeleted(serverID string) {
+	if e == nil || e.inboundRegistry == nil {
+		return
+	}
+	unbindServerInboundRegistry(serverID, e.inboundRegistry)
+	e.inboundRegistry.MarkServerDeleted(serverID)
 }
 
 // defaultSafeConnectorCreator 在拨号前再次确保 Transport.ProxyURL 和 DNSServer 为空，
@@ -381,10 +418,8 @@ func (e *Engine) buildService(serverID string) (*client.Service, *RuntimeBundle,
 	bundle.Common.Transport.ProxyURL = ""
 	bundle.Common.DNSServer = ""
 
-	proxyCfgs := make([]v1.ProxyConfigurer, 0, len(bundle.Proxies))
-	for _, p := range bundle.Proxies {
-		proxyCfgs = append(proxyCfgs, p.Config)
-	}
+	bindServerInboundRegistry(serverID, e.inboundRegistry)
+	proxyCfgs := annotateProxyConfigsForInbound(serverID, bundle.Proxies)
 
 	configSrc := frpcsource.NewConfigSource()
 	if err := configSrc.ReplaceAll(proxyCfgs, bundle.Visitors); err != nil {
@@ -602,10 +637,8 @@ func (e *Engine) Reconcile(serverID string) error {
 	}
 	files := pluginCertFileNames(bundle.Proxies)
 
-	proxyCfgs := make([]v1.ProxyConfigurer, 0, len(bundle.Proxies))
-	for _, p := range bundle.Proxies {
-		proxyCfgs = append(proxyCfgs, p.Config)
-	}
+	bindServerInboundRegistry(serverID, e.inboundRegistry)
+	proxyCfgs := annotateProxyConfigsForInbound(serverID, bundle.Proxies)
 
 	updateErr := svr.UpdateConfigSource(common, proxyCfgs, bundle.Visitors)
 	if pruneErr := prunePluginCerts(e.dataDir, serverID, files, inst.certFiles); pruneErr != nil {
@@ -938,6 +971,7 @@ drainObservers:
 	if sink != nil {
 		logRouter.unregisterSink(sink)
 	}
+	unbindAllForInboundRegistry(e.inboundRegistry)
 }
 
 // IsRunning 返回指定服务器当前是否处于运行或启动中。
