@@ -28,10 +28,10 @@ import (
 )
 
 const (
-	defaultPlanTTL         = 10 * time.Minute
-	maxPlanEntries         = 64
-	maxPlansPerInstance    = 2
-	maxPlanTotalBytes      = 32 << 20 // 32 MiB
+	defaultPlanTTL      = 10 * time.Minute
+	maxPlanEntries      = 64
+	maxPlansPerInstance = 2
+	maxPlanTotalBytes   = 32 << 20 // 32 MiB
 )
 
 // SecretStore 定义 proxy 模块依赖的最小密钥库接口（所有密钥限定 kind="proxy"，D7）。
@@ -103,15 +103,15 @@ type ProxyApplyState struct {
 
 // ServiceConfig 配置 proxy 模块服务。
 type ServiceConfig struct {
-	App                 core.App
-	MasterKey           *secret.MasterKey
-	NetMgr              *netx.Manager
-	Secrets             SecretStore
-	Audit               audit.Recorder
-	MihomoConfig        MihomoConfigBridge
-	RuntimeConsole      RuntimeConsoleBridge
-	UserLookup          func(userID string) (tokenKey string, ok bool)
-	DeviceLookup        func(ctx context.Context, deviceID string) (name string, exists bool, err error)
+	App            core.App
+	MasterKey      *secret.MasterKey
+	NetMgr         *netx.Manager
+	Secrets        SecretStore
+	Audit          audit.Recorder
+	MihomoConfig   MihomoConfigBridge
+	RuntimeConsole RuntimeConsoleBridge
+	UserLookup     func(userID string) (tokenKey string, ok bool)
+	DeviceLookup   func(ctx context.Context, deviceID string) (name string, exists bool, err error)
 	// ClearImportLayout 可选回调：在实例 config_path/reload_path 变更时清空实例的 proxy_import_layout（Wave 3 经 mihomo.Service 注入；为空时回退直接更新表）。
 	ClearImportLayout   func(instanceID string) error
 	Notifier            notify.Notifier

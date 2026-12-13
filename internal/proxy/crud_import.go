@@ -27,7 +27,6 @@ type ImportRecordDTO struct {
 	Created      string        `json:"created"`
 }
 
-
 // -----------------------------------------------------------------------------
 // Persistent Import（§6：只读 config.yaml，落库 ohmynet 自有表并生成往返比较报告）
 // -----------------------------------------------------------------------------
@@ -446,7 +445,6 @@ func (s *Service) ListImports(_ context.Context, instanceID string) ([]ImportRec
 	return out, nil
 }
 
-
 func (s *Service) latestImportRecord(instanceID string) (*core.Record, error) {
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyImports)
 	if err != nil {
@@ -466,7 +464,6 @@ func (s *Service) latestImportRecord(instanceID string) (*core.Record, error) {
 	return recs[0], nil
 }
 
-
 func recordToImportDTO(r *core.Record) ImportRecordDTO {
 	return ImportRecordDTO{
 		ID:           r.Id,
@@ -478,4 +475,3 @@ func recordToImportDTO(r *core.Record) ImportRecordDTO {
 		Created:      r.GetString("created"),
 	}
 }
-

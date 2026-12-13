@@ -109,7 +109,6 @@ type ManualNodeInput struct {
 	Enabled    *bool     `json:"enabled,omitempty"`
 }
 
-
 // -----------------------------------------------------------------------------
 // Sources CRUD
 // -----------------------------------------------------------------------------
@@ -658,7 +657,6 @@ func (s *Service) DeleteManualNode(ctx context.Context, actor, ip, nodeID string
 	return nil
 }
 
-
 // -----------------------------------------------------------------------------
 // 数据库查询与转换辅助
 // -----------------------------------------------------------------------------
@@ -688,7 +686,6 @@ func (s *Service) listManualNodeRecords(instanceID string) ([]*core.Record, erro
 		All(&recs)
 	return recs, err
 }
-
 
 func (s *Service) decryptManualNode(rec *core.Record) (ProxyNode, error) {
 	plain, err := secret.OpenRecord(s.masterKey, manualNodeAAD(rec.Id), rec.GetString("definition"), rec.GetString("nonce"))
@@ -803,7 +800,6 @@ func (s *Service) recordToManualNodeDTO(r *core.Record) (ManualNodeDTO, error) {
 		Updated:    r.GetString("updated"),
 	}, nil
 }
-
 
 func normalizeManualNodeInput(in ManualNodeInput) (ProxyNode, string, error) {
 	if in.Definition == nil {

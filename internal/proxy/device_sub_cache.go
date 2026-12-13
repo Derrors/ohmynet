@@ -9,9 +9,9 @@ import (
 )
 
 const (
-	deviceSubCacheMaxEntries  = 128
-	deviceSubCacheMaxBytes    = 16 << 20 // 16 MiB
-	deviceSubFlightTimeout    = 15 * time.Second
+	deviceSubCacheMaxEntries = 128
+	deviceSubCacheMaxBytes   = 16 << 20 // 16 MiB
+	deviceSubFlightTimeout   = 15 * time.Second
 )
 
 type deviceSubCacheEntry struct {

@@ -154,16 +154,16 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		cfgClient.setRedactKey(cfg.RedactKey)
 	}
 	svc := &Service{
-		app:        cfg.App,
-		secrets:    cfg.Secrets,
-		snapshots:  cfg.Snapshots,
-		audit:      cfg.Audit,
-		reconciler: cfg.Reconciler,
-		client:     cfgClient,
-		logger:     logger,
-		planTTL:    planTTL,
-		now:        nowFn,
-		fs:         osFileSystem{},
+		app:           cfg.App,
+		secrets:       cfg.Secrets,
+		snapshots:     cfg.Snapshots,
+		audit:         cfg.Audit,
+		reconciler:    cfg.Reconciler,
+		client:        cfgClient,
+		logger:        logger,
+		planTTL:       planTTL,
+		now:           nowFn,
+		fs:            osFileSystem{},
 		instanceLocks: make(map[string]*sync.Mutex),
 		plans: planstore.New(planstore.Config[*pendingPlan]{
 			TTL:           planTTL,

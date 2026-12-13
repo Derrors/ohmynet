@@ -39,7 +39,6 @@ type GroupInput struct {
 	Order         *int           `json:"order,omitempty"`
 }
 
-
 // -----------------------------------------------------------------------------
 // Groups CRUD & Member Preview
 // -----------------------------------------------------------------------------
@@ -233,7 +232,6 @@ func (s *Service) PreviewGroupMembers(_ context.Context, instanceID string, useS
 	return matched, nil
 }
 
-
 func (s *Service) listGroupRecords(instanceID string) ([]*core.Record, error) {
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyGroups)
 	if err != nil {
@@ -246,7 +244,6 @@ func (s *Service) listGroupRecords(instanceID string) ([]*core.Record, error) {
 		All(&recs)
 	return recs, err
 }
-
 
 func recordToGroupDTO(r *core.Record) GroupDTO {
 	return GroupDTO{
@@ -264,7 +261,6 @@ func recordToGroupDTO(r *core.Record) GroupDTO {
 		Updated:       r.GetString("updated"),
 	}
 }
-
 
 func (s *Service) reorderRecords(ctx context.Context, actor, ip, instanceID, colName, auditAction string, orderedIDs []string) error {
 	inst, err := s.findInstance(instanceID)
@@ -320,4 +316,3 @@ func validateGroupInput(in GroupInput) error {
 	}
 	return ValidateGroupOptions(in.Options)
 }
-

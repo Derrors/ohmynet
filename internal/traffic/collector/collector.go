@@ -33,10 +33,10 @@ const (
 	// DefaultMaxActiveConnections 为单实例活动连接跟踪表上限保护，防止异常网关撑爆内存。
 	DefaultMaxActiveConnections = 50_000
 
-	defaultGeoWorkers     = 4
-	defaultMaxGeoPending  = 2048
-	defaultGeoTimeout     = 5 * time.Second
-	defaultGeoDrainWait   = 2 * time.Second
+	defaultGeoWorkers    = 4
+	defaultMaxGeoPending = 2048
+	defaultGeoTimeout    = 5 * time.Second
+	defaultGeoDrainWait  = 2 * time.Second
 )
 
 // Subscription 抽象来自 mihomo Hub 的单实例 /connections 快照订阅接口。

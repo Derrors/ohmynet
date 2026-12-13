@@ -55,7 +55,6 @@ type RuleInput struct {
 	Order   *int   `json:"order,omitempty"`
 }
 
-
 // -----------------------------------------------------------------------------
 // Rule Providers & Rules CRUD
 // -----------------------------------------------------------------------------
@@ -442,7 +441,6 @@ func (s *Service) ReorderRules(ctx context.Context, actor, ip, instanceID string
 	return s.reorderRecords(ctx, actor, ip, instanceID, migrations.CollectionProxyRules, "proxy.rule.reorder", orderedIDs)
 }
 
-
 func (s *Service) listRuleProviderRecords(instanceID string) ([]*core.Record, error) {
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyRuleProviders)
 	if err != nil {
@@ -468,7 +466,6 @@ func (s *Service) listRuleRecords(instanceID string) ([]*core.Record, error) {
 		All(&recs)
 	return recs, err
 }
-
 
 func recordToRuleProviderDTO(r *core.Record) RuleProviderDTO {
 	def := decodeJSONField[map[string]any](r, "definition")
@@ -502,4 +499,3 @@ func recordToRuleDTO(r *core.Record) RuleDTO {
 		Updated:  r.GetString("updated"),
 	}
 }
-
