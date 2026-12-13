@@ -261,8 +261,16 @@ func (s *Service) checkBasicAuth(ctx context.Context, w http.ResponseWriter, r *
 		return true
 	}
 
+	// 原子检查并预占失败配额，防止并发暴力破解在 bcrypt 校验完成前绕过限流阈值（TOCTOU）。
+	if !s.rateLimiter.Acquire(clientIP) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "too many authentication failures", http.StatusTooManyRequests)
+		return false
+	}
+
 	stored, err := s.resolveBasicAuthSecret(ctx, route.basicAuthSecretID)
 	if err != nil {
+		s.rateLimiter.Release(clientIP)
 		s.logger.Warn("failed to resolve basic_auth secret for ingress route", "route_id", route.id, "error", err)
 		w.Header().Set("WWW-Authenticate", `Basic realm="ohmynet"`)
 		http.Error(w, "authentication unavailable", http.StatusUnauthorized)
@@ -270,16 +278,11 @@ func (s *Service) checkBasicAuth(ctx context.Context, w http.ResponseWriter, r *
 	}
 
 	if !s.verifyBasicAuthFn(stored, user, pass) {
-		exceeded := s.rateLimiter.RecordFailure(clientIP)
-		if exceeded {
-			w.Header().Set("Retry-After", "60")
-			http.Error(w, "too many authentication failures", http.StatusTooManyRequests)
-			return false
-		}
 		w.Header().Set("WWW-Authenticate", `Basic realm="ohmynet"`)
 		http.Error(w, "invalid credentials", http.StatusUnauthorized)
 		return false
 	}
+	s.rateLimiter.Release(clientIP)
 	s.cacheBasicAuthVerified(cacheKey)
 	return true
 }
@@ -399,7 +402,10 @@ func newAccessLogResponseWriter(w http.ResponseWriter, ctr *RouteCounter) *acces
 }
 
 func (w *accessLogResponseWriter) WriteHeader(code int) {
-	if w.wroteHeader.CompareAndSwap(false, true) {
+	// 1xx 临时信息响应（100 Continue / 102 Processing / 103 Early Hints 等，不含 101 Switching Protocols）
+	// 并非最终 HTTP 响应头，不得锁存 wroteHeader 或覆盖最终状态码。
+	isInterim1xx := code >= 100 && code <= 199 && code != http.StatusSwitchingProtocols
+	if !isInterim1xx && w.wroteHeader.CompareAndSwap(false, true) {
 		w.status.Store(int32(code))
 	}
 	w.ResponseWriter.WriteHeader(code)

@@ -50,22 +50,14 @@ type OwnedRouteChangeState struct {
 	Enabled               bool   `json:"enabled"`
 }
 
-// Name 实现 reconcile.Module（M3d D2）。
+var _ reconcile.StepApplier = (*Service)(nil)
+
+// Name 实现 reconcile.StepApplier（M3d D2）。
 func (s *Service) Name() string {
 	return ModuleName
 }
 
-// Observe 实现 reconcile.Module，返回全部入口路由只读视图。
-func (s *Service) Observe(ctx context.Context) (any, error) {
-	return s.ListRoutes(ctx)
-}
-
-// Plan 实现 reconcile.Module：ingress 仅作为聚合 Plan（如 Exposure）的受管步骤执行，不单独构建手动 Plan。
-func (s *Service) Plan(_ context.Context, _ any) (*reconcile.Plan, error) {
-	return nil, fmt.Errorf("%w: ingress module only executes owned changes as part of an aggregated plan", ErrInvalidInput)
-}
-
-// ApplyChange 实现 reconcile.Module：仅处理 owned_by 非空的受管路由变更（幂等，M3d D2 / §3）。
+// ApplyChange 实现 reconcile.StepApplier：仅处理 owned_by 非空的受管路由变更（幂等，M3d D2 / §3）。
 func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	switch c.Op {
 	case reconcile.OpNoop:
