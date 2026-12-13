@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import { APIError } from "@/lib/api";
 
 export type DDNSTab = "records" | "sources" | "providers";
@@ -15,7 +16,7 @@ interface RefRecordItem {
 export function formatDDNSAPIError(
   err: unknown,
   inUseKey: string,
-  t: (k: string, opts?: Record<string, unknown>) => string,
+  t: TFunction,
 ): string {
   if (err instanceof APIError && err.status === 409 && err.data) {
     const refs = err.data.referencing_records as RefRecordItem[] | undefined;

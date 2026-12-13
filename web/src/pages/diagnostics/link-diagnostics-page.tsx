@@ -1,4 +1,5 @@
 import { lazy, Suspense, useMemo, useState } from "react";
+import type { TFunction } from "i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -198,7 +199,7 @@ function PathStatusCell({
   t,
 }: {
   status?: LinkPathStatus;
-  t: (k: string, opts?: Record<string, unknown>) => string;
+  t: TFunction;
 }) {
   if (!status) {
     return <span className="text-xs text-muted-foreground">—</span>;

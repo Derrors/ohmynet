@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import { APIError, request as m3aRequest } from "./http-client";
 
 // ---------- Shared Structured Warnings (M3a M13) ----------
@@ -7,10 +8,7 @@ export interface WarningItem {
   params?: Record<string, string | number>;
 }
 
-type TranslateFn = (
-  key: string,
-  options?: Record<string, unknown>,
-) => string;
+type TranslateFn = TFunction;
 
 export function formatM3aWarning(
   t: TranslateFn,
