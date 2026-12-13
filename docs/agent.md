@@ -27,7 +27,16 @@
 
 ## 3. 使用 Docker 部署（推荐）
 
-### 3.1 构建镜像（支持 `linux/amd64` 与 `linux/arm64`）
+### 3.1 加固镜像特性与构建（支持 `linux/amd64` 与 `linux/arm64`）
+
+仓库提供的 `Dockerfile.agent` 采用最小攻击面加固构建：
+
+- **基础镜像与合规文件**：运行时基于 `alpine:3.24`（仅含 `ca-certificates` 与 `tzdata`），内置 `/usr/local/share/ohmynet-agent/{LICENSE,NOTICE}` 与标准 OCI 镜像标签；
+- **固定非 root 运行**：创建系统用户/组 `ohmynet-agent`（固定 UID/GID `65532:65532`），数据目录 `/data` 权限 `0700`；
+- **最小文件能力与零 setuid/setgid 校验**：构建阶段对 `/usr/local/bin/ohmynet-agent` 授予 `setcap cap_net_bind_service=+ep`，随后立即卸载临时工具 `libcap-setcap`，并强制校验镜像内零 setuid/setgid 文件（`find / -xdev -perm /6000 -type f` 为空）；
+- **exec 形式 `ENTRYPOINT`**：镜像使用 `ENTRYPOINT ["/usr/local/bin/ohmynet-agent"]` 直接启动 PID 1，确保在 `no-new-privileges:true` 下仍可按需继承 `CAP_NET_BIND_SERVICE`。
+
+本地多平台构建命令：
 
 ```bash
 docker buildx build \
@@ -38,7 +47,7 @@ docker buildx build \
 
 ### 3.2 准备数据目录并启动容器
 
-容器以非 root 用户（UID/GID `65532`）运行，先确保宿主机挂载目录归属正确且权限为 `0700`：
+容器以非 root 用户（UID/GID `65532:65532`）运行，先确保宿主机挂载目录归属正确且权限为 `0700`：
 
 ```bash
 mkdir -p /srv/ohmynet-agent/data
@@ -60,6 +69,9 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    # 若内嵌 frps 需要直接绑定 80 / 443 等 < 1024 特权端口，取消下面两行注释：
+    # cap_add:
+    #   - NET_BIND_SERVICE
     ports:
       - "9443:9443/tcp"
       - "7000:7000/tcp"
@@ -79,7 +91,7 @@ services:
 
 > **重要（Docker bridge 模式必配 `--self-addr`）**：在容器 bridge 网络中，进程只能看到容器自身的私网网卡地址，无法自动识别宿主机公网 IP。请务必通过 `--self-addr` 传入 VPS 的全部公网 IPv4/IPv6 地址（可重复指定），既用于 `/v1/info` 上报公网能力，也用于防止探测接口经 hairpin 访问宿主机上的其他端口。若容器内未配置 `--self-addr`，启动日志与 `ohmynet` UI 均会给出安全警告。
 
-> 说明：若需要让内嵌 `frps` 监听 1024 以下的特权端口（如 `443`），可仅追加 `cap_add: [NET_BIND_SERVICE]`，不要授予 `NET_ADMIN` 或以 `root` 运行。
+> **关于低端口（`< 1024`）与 `no-new-privileges:true` 的约束**：如需让内嵌 `frps` 直接监听 `80` / `443`，请仅追加 `cap_add: [NET_BIND_SERVICE]`（绝不要授予 `NET_ADMIN` 或以 `root` 运行），且**务必保持镜像默认的 exec 形式 `ENTRYPOINT`，切勿用 shell 包装（如 `sh -c`）或覆盖 `entrypoint`**。在 Linux `no_new_privs` 机制下，经过不含 `setcap` 的 shell 中转会清空 `CapPrm` 并导致绑定低端口时报 `EACCES`（详见 [docs/deploy.md](deploy.md) §2.2）。
 
 启动后查看首次输出的 SPKI 指纹与一次性配对码：
 
@@ -97,13 +109,35 @@ PAIR_CODE=ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23-4567
 PAIR_CODE_EXPIRES_IN=15m
 ```
 
-## 4. 使用二进制 + systemd 部署
+## 4. 使用签名发布物与二进制 + systemd 部署
+
+每个官方 GitHub Release（由 `tools/release` 默认 `--with-agent=true` 构建）都会同步发布双平台预编译归档与 Ed25519 签名清单，全部纳入 `SHA256SUMS`：
+
+- `ohmynet-agent_<version>_linux_{amd64,arm64}.tar.gz`（内含 `ohmynet-agent` 二进制、`LICENSE` 与 `NOTICE`）
+- `manifest-agent-linux_{amd64,arm64}.json` 与对应的 Ed25519 签名 `manifest-agent-linux_{amd64,arm64}.json.sig`
+
+下载并校验后安装（以 `v0.1.0`、`linux_amd64` 为例）：
 
 ```bash
-# 1. 创建专用非 root 用户与数据目录
+# 1. 下载归档、签名清单与校验和文件
+VERSION="v0.1.0"
+TARGET="linux_amd64"
+BASE="https://github.com/Derrors/ohmynet/releases/download/${VERSION}"
+curl -fsSLO "${BASE}/ohmynet-agent_${VERSION}_${TARGET}.tar.gz"
+curl -fsSLO "${BASE}/manifest-agent-${TARGET}.json"
+curl -fsSLO "${BASE}/manifest-agent-${TARGET}.json.sig"
+curl -fsSLO "${BASE}/SHA256SUMS"
+
+# 2. 校验 SHA-256（并可用发布公钥经 OpenSSL 3 校验 manifest-agent-${TARGET}.json.sig）
+grep "ohmynet-agent_${VERSION}_${TARGET}.tar.gz" SHA256SUMS | sha256sum -c -
+tar -xzf "ohmynet-agent_${VERSION}_${TARGET}.tar.gz"
+
+# 3. 创建专用非 root 用户、数据目录并安装二进制与许可证文件
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin ohmynet-agent
 sudo install -d -o ohmynet-agent -g ohmynet-agent -m 0700 /var/lib/ohmynet-agent
-sudo install -m 0755 ./ohmynet-agent-linux-amd64 /usr/local/bin/ohmynet-agent
+sudo install -m 0755 ./ohmynet-agent /usr/local/bin/ohmynet-agent
+sudo install -d -m 0755 /usr/local/share/ohmynet-agent
+sudo install -m 0644 ./LICENSE ./NOTICE /usr/local/share/ohmynet-agent/
 ```
 
 创建 `/etc/systemd/system/ohmynet-agent.service`：
