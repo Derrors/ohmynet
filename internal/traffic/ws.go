@@ -18,8 +18,10 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/traffic/query"
 	"github.com/Derrors/ohmynet/internal/traffic/realtime"
 	"github.com/coder/websocket"
@@ -171,7 +173,9 @@ func (c *wsClient) enqueue(payload []byte) {
 
 // WSServer 管理一次性 WS 票据、同源握手与实时统计广播。
 type WSServer struct {
-	svc *Service
+	svc    *Service
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	ticketMu      sync.Mutex
 	tickets       map[string]wsTicket
@@ -189,11 +193,19 @@ type WSServer struct {
 	lastPushAt      map[string]time.Time
 	unsubClear      func()
 	clientWG        sync.WaitGroup
+	broadcastWG     sync.WaitGroup
+
+	broadcastRuns   atomic.Int64
+	broadcastGroups atomic.Int64
+	broadcastPushed atomic.Int64
 }
 
 func newWSServer(svc *Service) *WSServer {
+	ctx, cancel := context.WithCancel(context.Background())
 	s := &WSServer{
 		svc:            svc,
+		ctx:            ctx,
+		cancel:         cancel,
 		tickets:        make(map[string]wsTicket),
 		ticketsByUser:  make(map[string][]string),
 		ticketRate:     make(map[string][]time.Time),
@@ -208,6 +220,11 @@ func newWSServer(svc *Service) *WSServer {
 		})
 	}
 	return s
+}
+
+// BroadcastMetrics 返回广播执行次数、去重后的唯一订阅组构建总数以及向客户端推送的总次数。
+func (s *WSServer) BroadcastMetrics() (runs, groups, pushed int64) {
+	return s.broadcastRuns.Load(), s.broadcastGroups.Load(), s.broadcastPushed.Load()
 }
 
 // SetAfterAcceptHook 仅供测试在 websocket.Accept 完成、连接尚未登记进 clients 前注入同步点，
@@ -232,14 +249,18 @@ func (s *WSServer) IssueTicket(userID, tokenKey string) (WSTicketResponse, error
 	now := s.svc.clock().UTC()
 
 	s.ticketMu.Lock()
-	// 1. 按用户滑动窗口限速（防止单 viewer 挤爆全局配额）。
+	// 1. 按用户滑动窗口限速（防止单 viewer 挤爆全局配额）；就地前移并清零尾部，避免底层数组无限增长。
 	cutoff := now.Add(-wsTicketRateWindow)
 	hist := s.ticketRate[userID]
 	keepFrom := 0
 	for keepFrom < len(hist) && !hist[keepFrom].After(cutoff) {
 		keepFrom++
 	}
-	hist = hist[keepFrom:]
+	if keepFrom > 0 {
+		n := copy(hist, hist[keepFrom:])
+		clear(hist[n:])
+		hist = hist[:n]
+	}
 	if len(hist) >= maxWSTicketsPerUserPerMin {
 		s.ticketRate[userID] = hist
 		retrySec := 60
@@ -256,19 +277,20 @@ func (s *WSServer) IssueTicket(userID, tokenKey string) (WSTicketResponse, error
 	}
 	s.ticketRate[userID] = append(hist, now)
 
-	// 2. 均摊 O(1) 清理全局 FIFO 头部已消费或已过期的条目，不再全表遍历 map。
+	// 2. 均摊 O(1) 清理全局 FIFO 头部已消费或已过期的条目，弹出时置零并按需压缩底层数组。
 	for len(s.ticketOrder) > 0 {
 		head := s.ticketOrder[0]
 		t, exists := s.tickets[head]
 		if !exists || !now.Before(t.expiresAt) {
 			delete(s.tickets, head)
+			s.ticketOrder[0] = ""
 			s.ticketOrder = s.ticketOrder[1:]
 			continue
 		}
 		break
 	}
 
-	// 3. 限制单用户待用票据上限（10 张），超出时先清掉过期项，再淘汰该用户最早一张。
+	// 3. 限制单用户待用票据上限（10 张），超出时先清掉过期项，再淘汰该用户最早条目并清零释放引用。
 	userList := s.ticketsByUser[userID]
 	validUserList := userList[:0]
 	for _, tk := range userList {
@@ -278,17 +300,31 @@ func (s *WSServer) IssueTicket(userID, tokenKey string) (WSTicketResponse, error
 			delete(s.tickets, tk)
 		}
 	}
-	for len(validUserList) >= maxPendingWSTicketsPerUser {
-		evict := validUserList[0]
-		validUserList = validUserList[1:]
-		delete(s.tickets, evict)
+	if len(validUserList) >= maxPendingWSTicketsPerUser {
+		drop := len(validUserList) - (maxPendingWSTicketsPerUser - 1)
+		for i := 0; i < drop; i++ {
+			delete(s.tickets, validUserList[i])
+		}
+		n := copy(validUserList, validUserList[drop:])
+		validUserList = validUserList[:n]
+	}
+	if len(validUserList) < len(userList) {
+		clear(userList[len(validUserList):])
 	}
 
 	// 4. 限制全局待用票据总数上限（1000 张），从 FIFO 头部 O(1) 淘汰最早条目。
 	for len(s.tickets) >= maxPendingWSTickets && len(s.ticketOrder) > 0 {
 		evict := s.ticketOrder[0]
+		s.ticketOrder[0] = ""
 		s.ticketOrder = s.ticketOrder[1:]
 		delete(s.tickets, evict)
+	}
+	if len(s.ticketOrder) == 0 {
+		s.ticketOrder = nil
+	} else if cap(s.ticketOrder) > 64 && len(s.ticketOrder)*2 < cap(s.ticketOrder) {
+		compacted := make([]string, len(s.ticketOrder))
+		copy(compacted, s.ticketOrder)
+		s.ticketOrder = compacted
 	}
 
 	s.tickets[token] = wsTicket{
@@ -804,7 +840,87 @@ func (s *WSServer) applySubscribe(c *wsClient, msg WSMessage) bool {
 	return changed
 }
 
+type wsPageKey struct {
+	enabled        bool
+	offset         int
+	limit          int
+	sortBy         string
+	sortOrder      string
+	search         string
+	ownServiceOnly bool
+}
+
+func makeWSPageKey(p *realtime.PageOptions) wsPageKey {
+	if p == nil {
+		return wsPageKey{}
+	}
+	return wsPageKey{
+		enabled:        true,
+		offset:         p.Offset,
+		limit:          p.Limit,
+		sortBy:         p.SortBy,
+		sortOrder:      p.SortOrder,
+		search:         p.Search,
+		ownServiceOnly: p.OwnServiceOnly,
+	}
+}
+
+type wsSubKey struct {
+	instanceID           string
+	timeRange            query.TimeRange
+	includeSummary       bool
+	summaryFields        summaryFieldMask
+	includeTrend         bool
+	trendMinutes         int
+	trendBucketMinutes   int
+	tzOffsetMinutes      int
+	deviceSourceIP       string
+	deviceDetailLimit    int
+	proxyChain           string
+	proxyDetailLimit     int
+	ruleName             string
+	ruleDetailLimit      int
+	includeRuleChainFlow bool
+	domainsPage          wsPageKey
+	ipsPage              wsPageKey
+}
+
+func makeWSSubKey(instID string, st wsClientState) wsSubKey {
+	k := wsSubKey{
+		instanceID:           instID,
+		timeRange:            st.timeRange,
+		includeSummary:       st.includeSummary,
+		includeTrend:         st.includeTrend,
+		includeRuleChainFlow: st.includeRuleChainFlow,
+		domainsPage:          makeWSPageKey(st.domainsPage),
+		ipsPage:              makeWSPageKey(st.ipsPage),
+	}
+	if st.includeSummary {
+		k.summaryFields = st.summaryFields
+	}
+	if st.includeTrend {
+		k.trendMinutes = st.trendMinutes
+		k.trendBucketMinutes = st.trendBucketMinutes
+		k.tzOffsetMinutes = st.tzOffsetMinutes
+	}
+	if st.deviceSourceIP != "" {
+		k.deviceSourceIP = st.deviceSourceIP
+		k.deviceDetailLimit = st.deviceDetailLimit
+	}
+	if st.proxyChain != "" {
+		k.proxyChain = st.proxyChain
+		k.proxyDetailLimit = st.proxyDetailLimit
+	}
+	if st.ruleName != "" {
+		k.ruleName = st.ruleName
+		k.ruleDetailLimit = st.ruleDetailLimit
+	}
+	return k
+}
+
 // NotifyTrafficUpdate 在某实例收到新流量或刷盘清空时按节流间隔向订阅客户端推送最新快照。
+// 相同订阅视图参数的多客户端合并为单次查询与单次 JSON 序列化后扇出；所有后台广播协程受 broadcastWG 跟踪，
+// Close() 会取消上下文并等待其全部退出，避免与 traffic.db 关闭竞态。
 func (s *WSServer) NotifyTrafficUpdate(instanceID string) {
 	now := s.svc.clock().UTC()
 
@@ -823,15 +939,97 @@ func (s *WSServer) NotifyTrafficUpdate(instanceID string) {
 	for _, c := range s.clients {
 		targets = append(targets, c)
 	}
+	s.broadcastWG.Add(1)
 	s.mu.Unlock()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer s.broadcastWG.Done()
+		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 		defer cancel()
-		for _, c := range targets {
-			s.pushClientStats(ctx, c, false)
-		}
+		s.broadcastStats(ctx, instanceID, targets)
 	}()
+}
+
+func (s *WSServer) broadcastStats(ctx context.Context, updatedInstanceID string, targets []*wsClient) {
+	if ctx.Err() != nil {
+		return
+	}
+	now := s.svc.clock().UTC()
+
+	type subGroup struct {
+		inst    *mihomo.InstanceDTO
+		state   wsClientState
+		clients []*wsClient
+	}
+
+	resolvedInst := make(map[string]*mihomo.InstanceDTO, 2)
+	groups := make(map[wsSubKey]*subGroup)
+	groupOrder := make([]wsSubKey, 0, 4)
+
+	for _, c := range targets {
+		if ctx.Err() != nil {
+			return
+		}
+		c.mu.Lock()
+		if c.state.minPushIntervalMS > 0 && now.Sub(c.lastSentAt) < time.Duration(c.state.minPushIntervalMS)*time.Millisecond {
+			c.mu.Unlock()
+			continue
+		}
+		st := c.state
+		c.mu.Unlock()
+
+		inst, cached := resolvedInst[st.instance]
+		if !cached {
+			var err error
+			inst, err = s.svc.ResolveInstance(ctx, st.instance)
+			if err != nil {
+				inst = nil
+			}
+			resolvedInst[st.instance] = inst
+		}
+		if inst == nil {
+			continue
+		}
+		if updatedInstanceID != "" && inst.ID != updatedInstanceID {
+			continue
+		}
+
+		key := makeWSSubKey(inst.ID, st)
+		g, ok := groups[key]
+		if !ok {
+			g = &subGroup{
+				inst:  inst,
+				state: st,
+			}
+			groups[key] = g
+			groupOrder = append(groupOrder, key)
+		}
+		g.clients = append(g.clients, c)
+	}
+
+	if len(groupOrder) == 0 {
+		return
+	}
+	s.broadcastRuns.Add(1)
+
+	for _, key := range groupOrder {
+		if ctx.Err() != nil {
+			return
+		}
+		g := groups[key]
+		payload, ok := s.buildStatsPayload(ctx, g.inst, g.state, now)
+		if !ok {
+			continue
+		}
+		s.broadcastGroups.Add(1)
+		for _, c := range g.clients {
+			c.mu.Lock()
+			c.lastSentAt = now
+			c.mu.Unlock()
+			c.enqueue(payload)
+			s.broadcastPushed.Add(1)
+		}
+	}
 }
 
 func (s *WSServer) pushClientStats(ctx context.Context, c *wsClient, force bool) {
@@ -849,6 +1047,18 @@ func (s *WSServer) pushClientStats(ctx context.Context, c *wsClient, force bool)
 	inst, err := s.svc.ResolveInstance(ctx, st.instance)
 	if err != nil || inst == nil {
 		return
+	}
+
+	payload, ok := s.buildStatsPayload(ctx, inst, st, now)
+	if !ok {
+		return
+	}
+	c.enqueue(payload)
+}
+
+func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceDTO, st wsClientState, now time.Time) ([]byte, bool) {
+	if ctx.Err() != nil || inst == nil {
+		return nil, false
 	}
 
 	summary := realtime.StatsSummary{
@@ -958,6 +1168,10 @@ func (s *WSServer) pushClientStats(ctx context.Context, c *wsClient, force bool)
 		}
 	}
 
+	if ctx.Err() != nil {
+		return nil, false
+	}
+
 	payload, err := json.Marshal(WSMessage{
 		Type:      "stats",
 		Instance:  inst.ID,
@@ -965,9 +1179,9 @@ func (s *WSServer) pushClientStats(ctx context.Context, c *wsClient, force bool)
 		Timestamp: now.Format(time.RFC3339Nano),
 	})
 	if err != nil {
-		return
+		return nil, false
 	}
-	c.enqueue(payload)
+	return payload, true
 }
 
 // RevokeUser 断开指定用户的全部活跃 WebSocket 连接并作废其尚未使用的票据（如删号时调用，对应 neko-master websocket.server.auth.test.ts）。
@@ -990,14 +1204,19 @@ func (s *WSServer) RevokeUser(userID string) int {
 			victim = append(victim, c)
 		}
 	}
-	s.mu.Unlock()
-
-	for _, c := range victim {
-		go func(cl *wsClient) {
-			_ = cl.conn.Close(websocket.StatusCode(4003), "Session revoked")
-			cl.cancel()
-		}(c)
+	if !s.closed && len(victim) > 0 {
+		s.broadcastWG.Add(len(victim))
+		s.mu.Unlock()
+		for _, c := range victim {
+			go func(cl *wsClient) {
+				defer s.broadcastWG.Done()
+				_ = cl.conn.Close(websocket.StatusCode(4003), "Session revoked")
+				cl.cancel()
+			}(c)
+		}
+		return len(victim)
 	}
+	s.mu.Unlock()
 	return len(victim)
 }
 
@@ -1015,6 +1234,9 @@ func (s *WSServer) RevokeUserIfTokenKeyChanged(userID, currentTokenKey string) i
 			if _, exists := s.tickets[k]; exists {
 				kept = append(kept, k)
 			}
+		}
+		if len(kept) < len(list) {
+			clear(list[len(kept):])
 		}
 		if len(kept) == 0 {
 			delete(s.ticketsByUser, userID)
@@ -1037,14 +1259,19 @@ func (s *WSServer) RevokeUserIfTokenKeyChanged(userID, currentTokenKey string) i
 			victim = append(victim, c)
 		}
 	}
-	s.mu.Unlock()
-
-	for _, c := range victim {
-		go func(cl *wsClient) {
-			_ = cl.conn.Close(websocket.StatusCode(4003), "Session revoked")
-			cl.cancel()
-		}(c)
+	if !s.closed && len(victim) > 0 {
+		s.broadcastWG.Add(len(victim))
+		s.mu.Unlock()
+		for _, c := range victim {
+			go func(cl *wsClient) {
+				defer s.broadcastWG.Done()
+				_ = cl.conn.Close(websocket.StatusCode(4003), "Session revoked")
+				cl.cancel()
+			}(c)
+		}
+		return len(victim)
 	}
+	s.mu.Unlock()
 	return len(victim)
 }
 
@@ -1055,7 +1282,7 @@ func (s *WSServer) ClientCount() int {
 	return len(s.clients)
 }
 
-// Close 优雅关闭所有活跃 WebSocket 客户端并清理监听器。
+// Close 优雅关闭所有活跃 WebSocket 客户端、取消全部后台广播协程并等待其彻底退出。
 func (s *WSServer) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -1074,11 +1301,31 @@ func (s *WSServer) Close() {
 	if unsub != nil {
 		unsub()
 	}
+	s.cancel()
+	var closeWG sync.WaitGroup
 	for _, c := range clients {
-		_ = c.conn.Close(websocket.StatusGoingAway, "server shutting down")
-		c.cancel()
+		closeWG.Add(1)
+		go func(cl *wsClient) {
+			defer closeWG.Done()
+			done := make(chan struct{})
+			go func() {
+				_ = cl.conn.Close(websocket.StatusGoingAway, "server shutting down")
+				close(done)
+			}()
+			timer := time.NewTimer(500 * time.Millisecond)
+			select {
+			case <-done:
+				timer.Stop()
+			case <-timer.C:
+				_ = cl.conn.CloseNow()
+				<-done
+			}
+			cl.cancel()
+		}(c)
 	}
+	closeWG.Wait()
 	s.clientWG.Wait()
+	s.broadcastWG.Wait()
 }
 
 func clampIntPtr(p *int, fallback, maxVal int) int {

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/traffic/query"
 	"github.com/Derrors/ohmynet/internal/traffic/writer"
 )
@@ -75,59 +76,31 @@ func (s *Service) SetInboundLabelResolver(resolver InboundLabelResolver) {
 }
 
 func (s *Service) startInboundFlusher(ctx context.Context) {
-	s.inboundLoopMu.Lock()
-	defer s.inboundLoopMu.Unlock()
-	if s.inboundCancel != nil {
-		return
-	}
 	interval := s.inboundFlushInterval
 	if interval <= 0 {
 		interval = DefaultInboundFlushInterval
 	}
-	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	s.inboundCancel = cancel
-	s.inboundDone = done
-
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-runCtx.Done():
-				return
-			case <-ticker.C:
-				flushCtx, fCancel := context.WithTimeout(context.Background(), 10*time.Second)
-				if err := s.FlushInboundNow(flushCtx); err != nil {
-					s.logger.Warn("periodic inbound traffic flush failed", "error", err)
-				}
-				fCancel()
-			}
+	s.inboundRunner.StartLoop(ctx, schedule.LoopOptions{
+		Name:     "traffic.inbound_flush",
+		Interval: interval,
+		Logger:   s.logger,
+	}, func(runCtx context.Context) {
+		flushCtx, fCancel := context.WithTimeout(runCtx, 10*time.Second)
+		defer fCancel()
+		if err := s.FlushInboundNow(flushCtx); err != nil && runCtx.Err() == nil {
+			s.logger.Warn("periodic inbound traffic flush failed", "error", err)
 		}
-	}()
+	})
 }
 
 func (s *Service) stopInboundFlusher() {
-	s.inboundLoopMu.Lock()
-	cancel := s.inboundCancel
-	done := s.inboundDone
-	s.inboundCancel = nil
-	s.inboundDone = nil
-	s.inboundLoopMu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
-	}
+	s.inboundRunner.Stop()
 	// M7 D4：退出前强制刷盘一次，确保已停止的 ingress/tunnel 残留计数落盘。
 	flushCtx, fCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer fCancel()
 	if err := s.FlushInboundNow(flushCtx); err != nil {
 		s.logger.Warn("final inbound traffic flush on shutdown failed", "error", err)
 	}
-	fCancel()
 }
 
 // FlushInboundNow 立即以原子交换方式取出 ingress 与 tunnel 增量，并在单事务内同步写入分钟表与小时表（M7 D4）。
