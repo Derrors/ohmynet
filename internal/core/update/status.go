@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -105,7 +106,7 @@ func DetectDeployment() string {
 	return DeploymentUnknown
 }
 
-// ReadEnvFile 宽容解析 systemd EnvironmentFile 格式（KEY=VALUE，支持注释和引号）。
+// ReadEnvFile 宽容解析 systemd EnvironmentFile 格式（支持 # 和 ; 注释、尾部反斜杠续行、单/双引号及双引号内转义）。
 // 文件不存在时返回空 map，不报错。
 func ReadEnvFile(path string) map[string]string {
 	out := make(map[string]string)
@@ -118,10 +119,27 @@ func ReadEnvFile(path string) map[string]string {
 	}
 	defer func() { _ = f.Close() }()
 
+	var pending strings.Builder
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		raw := sc.Text()
+		if pending.Len() == 0 {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+				continue
+			}
+			raw = trimmed
+		}
+		// systemd EnvironmentFile 行尾反斜杠表示与下一行拼接。
+		if strings.HasSuffix(raw, "\\") && !strings.HasSuffix(raw, "\\\\") {
+			pending.WriteString(strings.TrimSuffix(raw, "\\"))
+			continue
+		}
+		pending.WriteString(raw)
+		line := strings.TrimSpace(pending.String())
+		pending.Reset()
+
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue
 		}
 		k, v, ok := strings.Cut(line, "=")
@@ -129,15 +147,54 @@ func ReadEnvFile(path string) map[string]string {
 			continue
 		}
 		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
-			v = v[1 : len(v)-1]
-		}
+		v = unquoteEnvValue(strings.TrimSpace(v))
 		if k != "" {
 			out[k] = v
 		}
 	}
+	if pending.Len() > 0 {
+		if k, v, ok := strings.Cut(strings.TrimSpace(pending.String()), "="); ok {
+			k = strings.TrimSpace(k)
+			if k != "" {
+				out[k] = unquoteEnvValue(strings.TrimSpace(v))
+			}
+		}
+	}
 	return out
+}
+
+func unquoteEnvValue(v string) string {
+	if len(v) < 2 {
+		return v
+	}
+	if v[0] == '\'' && v[len(v)-1] == '\'' {
+		return v[1 : len(v)-1]
+	}
+	if v[0] == '"' && v[len(v)-1] == '"' {
+		inner := v[1 : len(v)-1]
+		var sb strings.Builder
+		sb.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				i++
+				switch inner[i] {
+				case 'n':
+					sb.WriteByte('\n')
+				case 't':
+					sb.WriteByte('\t')
+				case '"', '\\', '$', '`':
+					sb.WriteByte(inner[i])
+				default:
+					sb.WriteByte('\\')
+					sb.WriteByte(inner[i])
+				}
+				continue
+			}
+			sb.WriteByte(inner[i])
+		}
+		return sb.String()
+	}
+	return v
 }
 
 // ReadUpdatePolicy 读取当前生效的更新策略（优先环境变量，其次 envFile，默认 check）。
@@ -250,6 +307,105 @@ func newDrainClaimPath(dataDir string) string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return filepath.Join(dataDir, fmt.Sprintf("%s.draining-%d-%s", PendingAuditFileName, os.Getpid(), hex.EncodeToString(b[:])))
+}
+
+// RecoverOrphanDrainingAudits 扫描 <dataDir> 下因进程意外崩溃残留的 update-audit-pending.json.draining-<pid>-* 文件，
+// 若归属进程已不存在（ESRCH）或文件陈旧超过 maxAge（默认 5 分钟），则安全并回待处理审计队列并删除残留文件（M8 review-2 N1）。
+func RecoverOrphanDrainingAudits(dataDir string, maxAge time.Duration, logger *slog.Logger) int {
+	if strings.TrimSpace(dataDir) == "" {
+		return 0
+	}
+	if maxAge <= 0 {
+		maxAge = 5 * time.Minute
+	}
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		return 0
+	}
+	prefix := PendingAuditFileName + ".draining-"
+	var candidates []string
+	now := time.Now()
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(e.Name(), prefix)
+		pidPart, _, _ := strings.Cut(rest, "-")
+		dead := false
+		if pid, convErr := strconv.Atoi(pidPart); convErr == nil && pid > 0 {
+			if pid != os.Getpid() {
+				if killErr := syscall.Kill(pid, 0); errors.Is(killErr, syscall.ESRCH) {
+					dead = true
+				}
+			}
+		}
+		stale := false
+		if info, iErr := e.Info(); iErr == nil && now.Sub(info.ModTime()) >= maxAge {
+			stale = true
+		}
+		if dead || stale {
+			candidates = append(candidates, filepath.Join(dataDir, e.Name()))
+		}
+	}
+	if len(candidates) == 0 {
+		return 0
+	}
+
+	unlock, err := acquireAuditFileLock(dataDir)
+	if err != nil {
+		if logger != nil {
+			logger.Warn("failed to acquire audit lock for orphan drain recovery", "error", err)
+		}
+		return 0
+	}
+	defer unlock()
+
+	var recovered []PendingAudit
+	var removePaths []string
+	for _, p := range candidates {
+		raw, rErr := os.ReadFile(p)
+		if rErr != nil {
+			continue
+		}
+		var list []PendingAudit
+		if uErr := json.Unmarshal(raw, &list); uErr != nil {
+			if logger != nil {
+				logger.Warn("discarding corrupt orphan draining audit file", "path", p, "error", uErr)
+			}
+			_ = os.Remove(p)
+			continue
+		}
+		recovered = append(recovered, list...)
+		removePaths = append(removePaths, p)
+	}
+	if len(recovered) == 0 {
+		for _, p := range removePaths {
+			_ = os.Remove(p)
+		}
+		return 0
+	}
+
+	srcPath := filepath.Join(dataDir, PendingAuditFileName)
+	var existingList []PendingAudit
+	if existing, err := os.ReadFile(srcPath); err == nil && len(existing) > 0 {
+		_ = json.Unmarshal(existing, &existingList)
+	}
+	merged := append(recovered, existingList...)
+	rawMerged, err := json.MarshalIndent(merged, "", "  ")
+	if err != nil {
+		return 0
+	}
+	rawMerged = append(rawMerged, '\n')
+	if err := writeFileAtomicMatchDirOwner(dataDir, PendingAuditFileName, rawMerged, 0o600); err != nil {
+		if logger != nil {
+			logger.Warn("failed to merge orphan draining audits back into pending queue", "error", err)
+		}
+		return 0
+	}
+	for _, p := range removePaths {
+		_ = os.Remove(p)
+	}
+	return len(recovered)
 }
 
 // DrainPendingAudits 以原子 rename 独占认领 <dataDir>/update-audit-pending.json 后补写入 audit_logs（M8 §5.6 / R1 M2）：
