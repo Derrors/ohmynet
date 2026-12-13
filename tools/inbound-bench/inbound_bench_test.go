@@ -91,6 +91,9 @@ func TestIngressCounterHTTPAndWebSocketAccuracy(t *testing.T) {
 	_ = r502.Body.Close()
 
 	snap := stats.Snapshot()
+	for deadline := time.Now().Add(500 * time.Millisecond); snap.Requests < 3 && time.Now().Before(deadline); snap = stats.Snapshot() {
+		time.Sleep(2 * time.Millisecond)
+	}
 	if snap.Requests != 3 || snap.Status2xx != 1 || snap.Status4xx != 1 || snap.Status5xx != 1 {
 		t.Fatalf("unexpected HTTP counts: %+v", snap)
 	}
