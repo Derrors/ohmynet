@@ -24,7 +24,12 @@ import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
 import { useTransferRate } from "@/lib/transfer-rate";
 import { getTrafficTrendQueryKey } from "@/lib/stats-query-keys";
 import { QUERY_CONFIG } from "@/lib/query-config";
-import type { StatsSummary, TrafficTrendPoint } from "@/lib/traffic-types";
+import type {
+  DomainStats,
+  ProxyStats,
+  StatsSummary,
+  TrafficTrendPoint,
+} from "@/lib/traffic-types";
 import { useTrafficContext } from "./traffic-context";
 
 const THIRTY_MINUTES_MS = 30 * 60 * 1000;
@@ -32,6 +37,8 @@ const ONE_HOUR_MS = 60 * 60 * 1000;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const REALTIME_END_TOLERANCE_MS = 2 * 60 * 1000;
 const TREND_WS_MIN_PUSH_MS = 3_000;
+const EMPTY_DOMAINS: DomainStats[] = [];
+const EMPTY_PROXIES: ProxyStats[] = [];
 
 function getMinuteBucket(durationMs: number): number {
   if (durationMs <= 2 * ONE_HOUR_MS) return 1;
@@ -253,6 +260,29 @@ export default function TrafficOverviewPage() {
     setForceMinuteGranularity(false);
   }, [activeInstanceId, timeRange.start, timeRange.end, trendTimeRange]);
 
+  const handleTrendTimeRangeChange = useCallback(
+    (next: TrendTimeRange) => {
+      startTransition(() => {
+        setTrendTimeRange(next);
+        setForceMinuteGranularity(false);
+      });
+    },
+    [],
+  );
+
+  const handleViewAllDomains = useCallback(
+    () => navigate("/traffic/domains"),
+    [navigate],
+  );
+  const handleViewAllProxies = useCallback(
+    () => navigate("/traffic/proxies"),
+    [navigate],
+  );
+  const handleViewAllCountries = useCallback(
+    () => navigate("/traffic/countries"),
+    [navigate],
+  );
+
   return (
     <div className="space-y-6">
       <StatsCards
@@ -271,13 +301,7 @@ export default function TrafficOverviewPage() {
         timeRange={canUseTrendSelector ? trendTimeRange : undefined}
         timeRangeOptions={trendTimeOptions}
         onTimeRangeChange={
-          canUseTrendSelector
-            ? (r) =>
-                startTransition(() => {
-                  setTrendTimeRange(r);
-                  setForceMinuteGranularity(false);
-                })
-            : undefined
+          canUseTrendSelector ? handleTrendTimeRangeChange : undefined
         }
         isLoading={
           isLoading || (trendQuery.isLoading && trendData.length === 0)
@@ -291,24 +315,24 @@ export default function TrafficOverviewPage() {
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <TopDomainsSimple
-          domains={summary?.topDomains || []}
+          domains={summary?.topDomains ?? EMPTY_DOMAINS}
           sortBy={domainSort}
           onSortChange={setDomainSort}
-          onViewAll={() => navigate("/traffic/domains")}
+          onViewAll={handleViewAllDomains}
           isLoading={isLoading}
         />
         <TopProxiesSimple
-          proxies={summary?.proxyStats || []}
+          proxies={summary?.proxyStats ?? EMPTY_PROXIES}
           sortBy={proxySort}
           onSortChange={setProxySort}
-          onViewAll={() => navigate("/traffic/proxies")}
+          onViewAll={handleViewAllProxies}
           isLoading={isLoading}
         />
         <TopCountriesSimple
           countries={countryData}
           sortBy={countrySort}
           onSortChange={setCountrySort}
-          onViewAll={() => navigate("/traffic/countries")}
+          onViewAll={handleViewAllCountries}
           isLoading={isLoading}
         />
       </div>

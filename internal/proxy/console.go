@@ -1144,13 +1144,16 @@ func (s *Service) IssueConsoleLogTicket(userID, tokenKey, instanceID string) (Co
 		}
 	}
 
-	// 均摊 O(1) 清理 FIFO 头部过期/已消费票据
+	// 均摊 O(1) 清理 FIFO 头部过期/已消费票据（清零弹出槽位并在空余过大时压缩，防止旧票据字符串长期驻留底层数组）
+	poppedOrder := false
 	for len(s.console.ticketOrder) > 0 {
 		head := s.console.ticketOrder[0]
 		t, exists := s.console.tickets[head]
 		if !exists || !now.Before(t.expiresAt) {
 			delete(s.console.tickets, head)
+			s.console.ticketOrder[0] = ""
 			s.console.ticketOrder = s.console.ticketOrder[1:]
+			poppedOrder = true
 			continue
 		}
 		break
@@ -1166,16 +1169,32 @@ func (s *Service) IssueConsoleLogTicket(userID, tokenKey, instanceID string) (Co
 			delete(s.console.tickets, tk)
 		}
 	}
+	for i := len(kept); i < len(userList); i++ {
+		userList[i] = ""
+	}
 	for len(kept) >= consoleLogMaxPendingPerUser {
 		delete(s.console.tickets, kept[0])
+		kept[0] = ""
 		kept = kept[1:]
+	}
+	if cap(kept) > consoleLogMaxPendingPerUser*2 {
+		compacted := make([]string, len(kept), len(kept)+1)
+		copy(compacted, kept)
+		kept = compacted
 	}
 
 	// 全局待用票据总数上限 1000
 	for len(s.console.tickets) >= consoleLogMaxPendingGlobal && len(s.console.ticketOrder) > 0 {
 		evict := s.console.ticketOrder[0]
+		s.console.ticketOrder[0] = ""
 		s.console.ticketOrder = s.console.ticketOrder[1:]
+		poppedOrder = true
 		delete(s.console.tickets, evict)
+	}
+	if poppedOrder && cap(s.console.ticketOrder) > 64 && len(s.console.ticketOrder)*2 < cap(s.console.ticketOrder) {
+		compacted := make([]string, len(s.console.ticketOrder), len(s.console.ticketOrder)+1)
+		copy(compacted, s.console.ticketOrder)
+		s.console.ticketOrder = compacted
 	}
 
 	s.console.tickets[token] = consoleLogTicket{

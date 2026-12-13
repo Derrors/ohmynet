@@ -17,7 +17,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
-	"github.com/Derrors/ohmynet/internal/mihomo/managed"
+	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/migrations"
 
@@ -1093,7 +1093,7 @@ func TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery(t *testing.T)
 	origMod := env.acmeMod.inner
 	blockOnce := true
 	env.acmeMod.inner = &blockingModule{
-		Module: origMod,
+		StepApplier: origMod,
 		onApply: func() {
 			if blockOnce {
 				blockOnce = false
@@ -1156,7 +1156,7 @@ func TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery(t *testing.T)
 }
 
 type blockingModule struct {
-	reconcile.Module
+	reconcile.StepApplier
 	onApply func()
 }
 
@@ -1164,7 +1164,7 @@ func (b *blockingModule) ApplyChange(ctx context.Context, c reconcile.Change) er
 	if b.onApply != nil {
 		b.onApply()
 	}
-	return b.Module.ApplyChange(ctx, c)
+	return b.StepApplier.ApplyChange(ctx, c)
 }
 
 // TestMihomoLinkageOrphanCleanupAndCredentialSentinels 验证 §9 #10, #12, #13 (C6)：
@@ -1211,7 +1211,7 @@ func TestMihomoLinkageOrphanCleanupAndCredentialSentinels(t *testing.T) {
 	env.mihomo.mu.Lock()
 	entriesOn := env.mihomo.entriesByOwn[ownerOn]
 	env.mihomo.mu.Unlock()
-	if len(entriesOn) != 2 || entriesOn[0].Kind != managed.KindRuleDirect || entriesOn[1].Kind != managed.KindFakeIPFilter {
+	if len(entriesOn) != 2 || entriesOn[0].Kind != managedspec.KindRuleDirect || entriesOn[1].Kind != managedspec.KindFakeIPFilter {
 		t.Fatalf("expected DIRECT + fake-ip-filter synced to mihomo, got %+v", entriesOn)
 	}
 
@@ -1288,7 +1288,7 @@ func TestMihomoLinkageOrphanCleanupAndCredentialSentinels(t *testing.T) {
 		env.mihomo.mu.Unlock()
 		t.Fatalf("expected mihomo entries cleared after exposure delete")
 	}
-	env.mihomo.summary = &managed.ManagedStatusSummary{TotalInstances: 1, ManagedInstances: 0, UnmanagedInstances: 1}
+	env.mihomo.summary = &managedspec.ManagedStatusSummary{TotalInstances: 1, ManagedInstances: 0, UnmanagedInstances: 1}
 	env.mihomo.mu.Unlock()
 
 	pNoManaged, err := env.expSvc.PreviewPlan(ctx, "admin", expOff.ID, exposure.PlanActionApply)
@@ -1327,8 +1327,8 @@ func TestMihomoLinkageOrphanCleanupAndCredentialSentinels(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed orphan proxy: %v", err)
 	}
-	_, _ = env.mihomo.OwnerSync(ctx, "test", orphanOwner, []managed.OwnerEntrySpec{
-		{Kind: managed.KindRuleDirect, Value: "ghost.example.com"},
+	_, _ = env.mihomo.OwnerSync(ctx, "test", orphanOwner, []managedspec.OwnerEntrySpec{
+		{Kind: managedspec.KindRuleDirect, Value: "ghost.example.com"},
 	})
 
 	scan, err := env.expSvc.ScanOrphans(ctx)

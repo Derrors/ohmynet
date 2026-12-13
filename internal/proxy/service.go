@@ -14,7 +14,10 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/notify"
+	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
@@ -25,8 +28,10 @@ import (
 )
 
 const (
-	defaultPlanTTL = 10 * time.Minute
-	maxPlanEntries = 64
+	defaultPlanTTL      = 10 * time.Minute
+	maxPlanEntries      = 64
+	maxPlansPerInstance = 2
+	maxPlanTotalBytes   = 32 << 20 // 32 MiB
 )
 
 // SecretStore 定义 proxy 模块依赖的最小密钥库接口（所有密钥限定 kind="proxy"，D7）。
@@ -98,16 +103,18 @@ type ProxyApplyState struct {
 
 // ServiceConfig 配置 proxy 模块服务。
 type ServiceConfig struct {
-	App                 core.App
-	MasterKey           *secret.MasterKey
-	NetMgr              *netx.Manager
-	Secrets             SecretStore
-	Audit               audit.Recorder
-	MihomoConfig        MihomoConfigBridge
-	RuntimeConsole      RuntimeConsoleBridge
-	UserLookup          func(userID string) (tokenKey string, ok bool)
-	DeviceLookup        func(ctx context.Context, deviceID string) (name string, exists bool, err error)
-	Notifier            Notifier
+	App            core.App
+	MasterKey      *secret.MasterKey
+	NetMgr         *netx.Manager
+	Secrets        SecretStore
+	Audit          audit.Recorder
+	MihomoConfig   MihomoConfigBridge
+	RuntimeConsole RuntimeConsoleBridge
+	UserLookup     func(userID string) (tokenKey string, ok bool)
+	DeviceLookup   func(ctx context.Context, deviceID string) (name string, exists bool, err error)
+	// ClearImportLayout 可选回调：在实例 config_path/reload_path 变更时清空实例的 proxy_import_layout（Wave 3 经 mihomo.Service 注入；为空时回退直接更新表）。
+	ClearImportLayout   func(instanceID string) error
+	Notifier            notify.Notifier
 	Fetcher             *SubscriptionFetcher
 	PlaceholderKeywords []string
 	Logger              *slog.Logger
@@ -126,7 +133,8 @@ type Service struct {
 	runtimeConsole      RuntimeConsoleBridge
 	userLookup          func(userID string) (tokenKey string, ok bool)
 	deviceLookup        func(ctx context.Context, deviceID string) (name string, exists bool, err error)
-	notifier            Notifier
+	clearImportLayout   func(instanceID string) error
+	notifier            notify.Notifier
 	fetcher             *SubscriptionFetcher
 	placeholderKeywords []string
 	logger              *slog.Logger
@@ -135,6 +143,7 @@ type Service struct {
 
 	console                *consoleState
 	subLimit               *subFailRateLimiter
+	subCache               *deviceSubCache
 	subPanic               func()              // 仅供 A4 内部单测注入 /sub/ handler panic 验证脱敏恢复
 	beforeSaveDeployedHook func(instID string) // 仅供 M3 内部单测注入 Apply 与自动应用交错同步点
 	beforeSubFetchUpdate   func(subID string)  // 仅供 B2 内部单测在拉取统计定向 UPDATE 前注入并发轮换/停用
@@ -142,59 +151,12 @@ type Service struct {
 	instLocksMu sync.Mutex
 	instLocks   map[string]*sync.Mutex
 
-	plansMu sync.Mutex
-	plans   map[string]*pendingProxyPlan
+	dirtyMu    sync.RWMutex
+	dirtyInst  map[string]bool
+	cleanKnown map[string]bool
 
-	schedMu     sync.Mutex
-	schedCancel context.CancelFunc
-	schedDone   chan struct{}
-}
-
-// auditLogNotifier 是默认的最小 Notifier 实现（A1）：写审计事件并打告警日志，便于后续直接替换为 internal/core/notify。
-type auditLogNotifier struct {
-	audit  audit.Recorder
-	logger *slog.Logger
-}
-
-func (n *auditLogNotifier) Notify(ctx context.Context, ev NotifyEvent) error {
-	if n.logger != nil {
-		n.logger.Warn("proxy alert notification",
-			"event", ev.Event,
-			"severity", ev.Severity,
-			"instance_id", ev.InstanceID,
-			"source_id", ev.SourceID,
-			"source_name", ev.SourceName,
-			"title", ev.Title,
-			"message", ev.Message,
-		)
-	}
-	if n.audit != nil {
-		detail := map[string]any{
-			"event":       ev.Event,
-			"severity":    ev.Severity,
-			"instance_id": ev.InstanceID,
-			"source_id":   ev.SourceID,
-			"source_name": ev.SourceName,
-			"title":       ev.Title,
-			"message":     ev.Message,
-		}
-		for k, v := range ev.Detail {
-			detail[k] = v
-		}
-		action := "proxy.source.fetch_alert"
-		if ev.Event != "" && ev.Event != "subscription_fetch_failed" {
-			action = "proxy.notification." + ev.Event
-		}
-		_ = n.audit.Record(ctx, audit.Event{
-			Actor:  audit.SystemActor(ModuleName),
-			Action: action,
-			Target: ev.SourceID,
-			Result: audit.ResultOK,
-			Detail: detail,
-			IP:     "127.0.0.1",
-		})
-	}
-	return nil
+	plans *planstore.Store[*pendingProxyPlan]
+	sched schedule.Runner
 }
 
 // NewService 创建 proxy 模块服务实例。
@@ -223,7 +185,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 	notifier := cfg.Notifier
 	if notifier == nil {
-		notifier = &auditLogNotifier{audit: cfg.Audit, logger: logger}
+		notifier = notify.NewAuditLogNotifier(cfg.Audit, logger)
 	}
 	return &Service{
 		app:                 cfg.App,
@@ -235,6 +197,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		runtimeConsole:      cfg.RuntimeConsole,
 		userLookup:          cfg.UserLookup,
 		deviceLookup:        cfg.DeviceLookup,
+		clearImportLayout:   cfg.ClearImportLayout,
 		notifier:            notifier,
 		fetcher:             fetcher,
 		placeholderKeywords: append([]string(nil), cfg.PlaceholderKeywords...),
@@ -243,8 +206,18 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		now:                 nowFn,
 		console:             newConsoleState(),
 		subLimit:            newSubFailRateLimiter(subRateLimiterMaxKeys),
+		subCache:            newDeviceSubCache(deviceSubCacheMaxEntries, deviceSubCacheMaxBytes),
 		instLocks:           make(map[string]*sync.Mutex),
-		plans:               make(map[string]*pendingProxyPlan),
+		dirtyInst:           make(map[string]bool),
+		cleanKnown:          make(map[string]bool),
+		plans: planstore.New(planstore.Config[*pendingProxyPlan]{
+			TTL:           planTTL,
+			MaxEntries:    maxPlanEntries,
+			MaxPerScope:   maxPlansPerInstance,
+			MaxTotalBytes: maxPlanTotalBytes,
+			SizeFunc:      pendingProxyPlanSize,
+			Now:           nowFn,
+		}),
 	}, nil
 }
 
@@ -292,31 +265,51 @@ func (s *Service) GetInstanceStatus(ctx context.Context, instanceID string) (*In
 		LastProxyApplySHA256:   strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")),
 	}
 
-	if srcs, err := s.listSourceRecords(inst.Id); err == nil {
-		st.Counts.Sources = len(srcs)
+	var (
+		srcs  []*core.Record
+		mns   []*core.Record
+		grps  []*core.Record
+		rps   []*core.Record
+		rules []*core.Record
+	)
+	if list, err := s.listSourceRecords(inst.Id); err == nil {
+		srcs = list
+		st.Counts.Sources = len(list)
 	}
-	if mns, err := s.listManualNodeRecords(inst.Id); err == nil {
-		st.Counts.ManualNodes = len(mns)
+	if list, err := s.listManualNodeRecords(inst.Id); err == nil {
+		mns = list
+		st.Counts.ManualNodes = len(list)
 	}
-	if grps, err := s.listGroupRecords(inst.Id); err == nil {
-		st.Counts.Groups = len(grps)
+	if list, err := s.listGroupRecords(inst.Id); err == nil {
+		grps = list
+		st.Counts.Groups = len(list)
 	}
-	if rps, err := s.listRuleProviderRecords(inst.Id); err == nil {
-		st.Counts.RuleProviders = len(rps)
+	if list, err := s.listRuleProviderRecords(inst.Id); err == nil {
+		rps = list
+		st.Counts.RuleProviders = len(list)
 	}
-	if rules, err := s.listRuleRecords(inst.Id); err == nil {
-		st.Counts.Rules = len(rules)
+	if list, err := s.listRuleRecords(inst.Id); err == nil {
+		rules = list
+		st.Counts.Rules = len(list)
 	}
+
+	var (
+		curProvSHAs map[string]string
+		readErr     error
+	)
 	if s.mihomoConfig != nil {
 		if mds, err := s.mihomoConfig.ListEnabledDirectRules(ctx, inst.Id); err == nil {
 			st.Counts.ManagedRules = len(mds)
 		}
 		if st.ManageConfig {
-			if _, curSHA, _, _, err := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id); err == nil {
+			if _, curSHA, _, provSHAs, err := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id); err == nil {
 				st.CurrentConfigSHA256 = curSHA
+				curProvSHAs = provSHAs
 				if st.LastProxyApplySHA256 != "" && curSHA != st.LastProxyApplySHA256 {
 					st.ExternallyModified = true
 				}
+			} else {
+				readErr = err
 			}
 		}
 	}
@@ -333,12 +326,12 @@ func (s *Service) GetInstanceStatus(ctx context.Context, instanceID string) (*In
 	}
 	st.CanEnableFull = st.ManageConfig && st.LatestRoundTripOK && importMatchesDisk
 
+	// 轻量判定待应用变更：不再在每次状态轮询时触发完整编译、YAML 重解析与 unified diff（完整 diff 保留在 Preview 接口）。
 	if mode == ProxyModeFull && st.ManageConfig && s.mihomoConfig != nil {
-		prev, pErr := s.buildPreviewOnly(ctx, inst.Id)
-		if pErr != nil {
-			st.PendingError = pErr.Error()
-		} else if prev != nil {
-			st.HasPendingChanges = !prev.Noop
+		if readErr != nil {
+			st.PendingError = readErr.Error()
+		} else {
+			st.HasPendingChanges = s.hasLightweightPendingChanges(inst, st, curProvSHAs, srcs, mns, grps, rps, rules)
 		}
 	}
 	return st, nil
@@ -415,6 +408,10 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 			_ = s.secrets.Delete(ctx, actor, ip, oldDeployedRef)
 		}
 		s.cleanupDeployedArtifactSecrets(ctx, actor, ip, inst.Id, "")
+		s.invalidateDeviceSubCacheForInstance(inst.Id)
+	} else {
+		s.clearInstanceDirty(inst.Id)
+		s.invalidateDeviceSubCacheForInstance(inst.Id)
 	}
 	lock.Unlock()
 
@@ -511,10 +508,13 @@ func (s *Service) OnInstanceConfigPathChanged(instanceID string) {
 		r.Set("round_trip_ok", false)
 		_ = s.app.Save(r)
 	}
-	if inst, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, id); findErr == nil {
+	if s.clearImportLayout != nil {
+		_ = s.clearImportLayout(id)
+	} else if inst, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, id); findErr == nil {
 		inst.Set("proxy_import_layout", nil)
 		_ = s.app.Save(inst)
 	}
+	s.markInstanceModelChanged(id)
 }
 
 // FindSecretReferences 实现 secret.RefChecker：阻止删除仍被 proxy_sources 或 proxy_rule_providers 引用的密钥。
@@ -602,13 +602,9 @@ func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, 
 		}
 	}
 
-	s.plansMu.Lock()
-	for pid, p := range s.plans {
-		if p.instanceID == id {
-			delete(s.plans, pid)
-		}
-	}
-	s.plansMu.Unlock()
+	s.plans.DeleteScope(id)
+	s.invalidateDeviceSubCacheForInstance(id)
+	s.clearInstanceDirty(id)
 
 	// M9：删除 mihomo 实例后清理密钥库中属于该实例的加密已部署记录（proxy-deployed-<id>*），不留孤儿密钥。
 	s.cleanupDeployedArtifactSecrets(ctx, audit.SystemActor(ModuleName), "127.0.0.1", id, "")
@@ -622,6 +618,133 @@ func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, 
 		IP:     "127.0.0.1",
 	})
 	return nil
+}
+
+// -----------------------------------------------------------------------------
+// 轻量状态脏标记与设备订阅缓存失效辅助
+// -----------------------------------------------------------------------------
+
+// DeviceSubCacheStats 返回 /sub/{token} 编译缓存的统计指标（条目数、字节数、命中次数、编译次数）。
+func (s *Service) DeviceSubCacheStats() (entries int, totalBytes int64, hits int64, compiles int64) {
+	if s == nil || s.subCache == nil {
+		return 0, 0, 0, 0
+	}
+	return s.subCache.Stats()
+}
+
+func (s *Service) invalidateDeviceSubCacheForInstance(instanceID string) {
+	if s != nil && s.subCache != nil {
+		s.subCache.InvalidateInstance(strings.TrimSpace(instanceID))
+	}
+}
+
+func (s *Service) invalidateDeviceSubCacheForSub(subID string) {
+	if s != nil && s.subCache != nil {
+		s.subCache.InvalidateSub(strings.TrimSpace(subID))
+	}
+}
+
+func (s *Service) markInstanceModelChanged(instanceID string) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return
+	}
+	s.dirtyMu.Lock()
+	s.dirtyInst[id] = true
+	s.cleanKnown[id] = true
+	s.dirtyMu.Unlock()
+	s.invalidateDeviceSubCacheForInstance(id)
+}
+
+func (s *Service) markInstanceApplied(instanceID string) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return
+	}
+	s.dirtyMu.Lock()
+	delete(s.dirtyInst, id)
+	s.cleanKnown[id] = true
+	s.dirtyMu.Unlock()
+	s.invalidateDeviceSubCacheForInstance(id)
+}
+
+func (s *Service) clearInstanceDirty(instanceID string) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return
+	}
+	s.dirtyMu.Lock()
+	delete(s.dirtyInst, id)
+	s.cleanKnown[id] = true
+	s.dirtyMu.Unlock()
+}
+
+func (s *Service) hasLightweightPendingChanges(
+	inst *core.Record,
+	st *InstanceProxyStatus,
+	curProvSHAs map[string]string,
+	srcs, mns, grps, rps, rules []*core.Record,
+) bool {
+	if st.ExternallyModified {
+		return true
+	}
+
+	s.dirtyMu.RLock()
+	dirty := s.dirtyInst[inst.Id]
+	known := s.cleanKnown[inst.Id]
+	s.dirtyMu.RUnlock()
+	if dirty {
+		return true
+	}
+
+	// 检查受管 provider 文件集合是否与磁盘不一致（无需解析 YAML 内容）。
+	lastState := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+	for _, fn := range lastState.ManagedProviderFiles {
+		if _, ok := curProvSHAs[fn]; !ok {
+			return true
+		}
+	}
+	for _, src := range srcs {
+		if src.GetBool("enabled") && src.GetString("kind") == SourceKindSubscription && strings.TrimSpace(src.GetString("last_success_snapshot")) != "" {
+			if _, ok := curProvSHAs[src.Id+".yaml"]; !ok {
+				return true
+			}
+		}
+	}
+
+	// 服务重启后尚未建立内存态时，按同一时钟域（PocketBase updated 时间戳）比对各业务表记录与实例最近一次保存时间。
+	if !known {
+		if instUpdated, ok := parsePBTimestamp(inst.GetString("updated")); ok {
+			for _, recs := range [][]*core.Record{srcs, mns, grps, rps, rules} {
+				for _, r := range recs {
+					if t, tOK := parsePBTimestamp(r.GetString("updated")); tOK && t.After(instUpdated) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func parsePBTimestamp(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.000Z",
+		"2006-01-02 15:04:05Z",
+		"2006-01-02 15:04:05.000-07:00",
+		"2006-01-02 15:04:05",
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
 }
 
 // -----------------------------------------------------------------------------

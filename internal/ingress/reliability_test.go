@@ -1,0 +1,431 @@
+package ingress
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
+	"net/http/httputil"
+	"net/textproto"
+	"net/url"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	_ "github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+func TestBasicAuthRateLimiterBoundedCapacityAndEviction(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+
+	rl := NewBasicAuthRateLimiter(clock)
+
+	// 先将攻击源 IP 触发到限流状态（10 次失败）。
+	attackerIP := "198.51.100.10"
+	for i := 0; i < basicAuthMaxFails; i++ {
+		if !rl.Acquire(attackerIP) {
+			t.Fatalf("attempt %d should be allowed", i+1)
+		}
+	}
+	if !rl.IsLimited(attackerIP) {
+		t.Fatalf("expected attacker IP to be limited")
+	}
+
+	// 使用 5000 个不同的 IPv6 /64 前缀（RFC 3849）模拟分布式 IP 洪泛，验证桶数绝不超过 4096，且已限流攻击源不被挤出。
+	for i := 0; i < 5000; i++ {
+		mu.Lock()
+		now = now.Add(time.Millisecond)
+		mu.Unlock()
+		ip := fmt.Sprintf("2001:db8:%04x:%04x::1", (i>>16)&0xffff, i&0xffff)
+		rl.RecordFailure(ip)
+	}
+
+	if got := rl.TrackedCount(); got > basicAuthMaxTrackedIPs {
+		t.Fatalf("tracked IP count exceeded cap: got %d > max %d", got, basicAuthMaxTrackedIPs)
+	}
+	if !rl.IsLimited(attackerIP) {
+		t.Fatalf("expected actively limited attacker IP to be preserved during random IP spray")
+	}
+
+	// 推进超过 1 分钟窗口后，过期条目应被摊销清理并释放内存。
+	mu.Lock()
+	now = now.Add(basicAuthWindow + time.Second)
+	mu.Unlock()
+	if rl.IsLimited(attackerIP) {
+		t.Fatalf("expected attacker IP to expire after window")
+	}
+	rl.RecordFailure("203.0.113.1")
+	if got := rl.TrackedCount(); got != 1 {
+		t.Fatalf("expected expired buckets pruned down to 1 active entry, got %d", got)
+	}
+}
+
+func TestBasicAuthRateLimiterAcquireConcurrencyNoTOCTOU(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	rl := NewBasicAuthRateLimiter(func() time.Time { return now })
+
+	const workers = 64
+	clientIP := "192.0.2.42"
+
+	var allowed atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			if rl.Acquire(clientIP) {
+				allowed.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := int(allowed.Load()); got != basicAuthMaxFails {
+		t.Fatalf("TOCTOU violation: expected exactly %d concurrent acquires allowed, got %d", basicAuthMaxFails, got)
+	}
+	if !rl.IsLimited(clientIP) {
+		t.Fatalf("expected clientIP to be limited after %d acquires", basicAuthMaxFails)
+	}
+
+	// 模拟合法认证成功后退回 1 个槽位，应恢复允许 1 次并发尝试。
+	rl.Release(clientIP)
+	if !rl.Acquire(clientIP) {
+		t.Fatalf("expected acquire to succeed after release")
+	}
+	if rl.Acquire(clientIP) {
+		t.Fatalf("expected subsequent acquire to be rejected again")
+	}
+}
+
+type recordingRW struct {
+	header http.Header
+	codes  []int
+	body   []byte
+}
+
+func (r *recordingRW) Header() http.Header {
+	if r.header == nil {
+		r.header = make(http.Header)
+	}
+	return r.header
+}
+
+func (r *recordingRW) WriteHeader(code int) {
+	r.codes = append(r.codes, code)
+}
+
+func (r *recordingRW) Write(p []byte) (int, error) {
+	r.body = append(r.body, p...)
+	return len(p), nil
+}
+
+func TestAccessLogResponseWriterInterim1xx(t *testing.T) {
+	t.Run("unit 103 Early Hints then 201 Created", func(t *testing.T) {
+		rec := &recordingRW{}
+		rw := newAccessLogResponseWriter(rec, nil)
+
+		rw.Header().Add("Link", "</app.css>; rel=preload; as=style")
+		rw.WriteHeader(http.StatusEarlyHints)
+		if rw.wroteHeader.Load() {
+			t.Fatalf("103 Early Hints must not latch wroteHeader")
+		}
+
+		rw.Header().Set("Content-Type", "text/plain")
+		rw.WriteHeader(http.StatusCreated)
+		_, _ = rw.Write([]byte("hello"))
+
+		if len(rec.codes) != 2 || rec.codes[0] != http.StatusEarlyHints || rec.codes[1] != http.StatusCreated {
+			t.Fatalf("expected underlying ResponseWriter to receive [103, 201], got %v", rec.codes)
+		}
+		if got := int(rw.status.Load()); got != http.StatusCreated {
+			t.Fatalf("expected final status 201, got %d", got)
+		}
+		if got := rw.bytes.Load(); got != 5 {
+			t.Fatalf("expected 5 bytes written, got %d", got)
+		}
+	})
+
+	t.Run("unit 101 Switching Protocols latches status", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		rw := newAccessLogResponseWriter(rec, nil)
+		rw.WriteHeader(http.StatusSwitchingProtocols)
+		if !rw.wroteHeader.Load() {
+			t.Fatalf("101 Switching Protocols must latch wroteHeader")
+		}
+		if got := int(rw.status.Load()); got != http.StatusSwitchingProtocols {
+			t.Fatalf("expected status 101, got %d", got)
+		}
+	})
+
+	t.Run("reverse proxy forwards 103 Early Hints and records final 200", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Add("Link", "</assets/main.js>; rel=preload; as=script")
+			w.WriteHeader(http.StatusEarlyHints)
+			w.Header().Set("X-Final", "ok")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("final-body"))
+		}))
+		defer upstream.Close()
+
+		target, err := url.Parse(upstream.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rp := &httputil.ReverseProxy{
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetURL(target)
+			},
+		}
+
+		var recordedStatus atomic.Int32
+		var recordedBytes atomic.Int64
+		frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rw := newAccessLogResponseWriter(w, nil)
+			rp.ServeHTTP(rw, r)
+			recordedStatus.Store(rw.status.Load())
+			recordedBytes.Store(rw.bytes.Load())
+		}))
+		defer frontend.Close()
+
+		var got1xxCode int
+		var gotLink string
+		trace := &httptrace.ClientTrace{
+			Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+				got1xxCode = code
+				gotLink = header.Get("Link")
+				return nil
+			},
+		}
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), http.MethodGet, frontend.URL+"/early", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := frontend.Client().Do(req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		if got1xxCode != http.StatusEarlyHints {
+			t.Fatalf("expected client to receive 103 Early Hints, got %d", got1xxCode)
+		}
+		if gotLink == "" {
+			t.Fatalf("expected Link header forwarded on 103 Early Hints")
+		}
+		if resp.StatusCode != http.StatusOK || string(body) != "final-body" {
+			t.Fatalf("unexpected final response: status=%d body=%q", resp.StatusCode, string(body))
+		}
+		if got := int(recordedStatus.Load()); got != http.StatusOK {
+			t.Fatalf("expected accessLogResponseWriter to record final status 200, got %d", got)
+		}
+		if got := recordedBytes.Load(); got != int64(len("final-body")) {
+			t.Fatalf("expected %d recorded bytes, got %d", len("final-body"), got)
+		}
+	})
+}
+
+func newInternalTestApp(t *testing.T) (core.App, *secret.Service) {
+	t.Helper()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatalf("bootstrap app: %v", err)
+	}
+	t.Cleanup(func() { _ = app.ResetBootstrapState() })
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatalf("run migrations: %v", err)
+	}
+	keyBytes := make([]byte, secret.MasterKeySize)
+	if _, err := rand.Read(keyBytes); err != nil {
+		t.Fatalf("master key bytes: %v", err)
+	}
+	mk := &secret.MasterKey{Bytes: keyBytes, Version: 1, Source: "test"}
+	secSvc, err := secret.NewService(app, mk, nil)
+	if err != nil {
+		t.Fatalf("secret service: %v", err)
+	}
+	return app, secSvc
+}
+
+func pickFreeTCPAddrs(t *testing.T, n int) []string {
+	t.Helper()
+	lns := make([]net.Listener, 0, n)
+	addrs := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen free port: %v", err)
+		}
+		lns = append(lns, ln)
+		addrs = append(addrs, ln.Addr().String())
+	}
+	for _, ln := range lns {
+		_ = ln.Close()
+	}
+	return addrs
+}
+
+func TestServiceConcurrentListenerReloadNoLeak(t *testing.T) {
+	app, secSvc := newInternalTestApp(t)
+	svc, err := NewService(ServiceConfig{
+		App:           app,
+		Secrets:       secSvc,
+		AdminHTTPAddr: "127.0.0.1:8787",
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+
+	ctx := context.Background()
+	addrs := pickFreeTCPAddrs(t, 4)
+
+	if err := svc.Start(ctx); err != nil {
+		t.Fatalf("start service: %v", err)
+	}
+
+	// 并发调用 UpdateSettings / Start / Status，验证 reloadMu 串行化无竞争且不泄漏 TCP 监听端口。
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		addr := addrs[i%len(addrs)]
+		wg.Add(1)
+		go func(listenAddr string) {
+			defer wg.Done()
+			for j := 0; j < 3; j++ {
+				if _, uErr := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+					DirectListen: []string{listenAddr},
+				}); uErr != nil {
+					t.Errorf("UpdateSettings(%s): %v", listenAddr, uErr)
+				}
+				if _, sErr := svc.Status(ctx); sErr != nil {
+					t.Errorf("Status: %v", sErr)
+				}
+			}
+		}(addr)
+	}
+	wg.Wait()
+
+	st, err := svc.Status(ctx)
+	if err != nil {
+		t.Fatalf("final status: %v", err)
+	}
+	if len(st.Listeners) != 1 || !st.Listeners[0].Listening {
+		t.Fatalf("expected exactly 1 active listener after concurrent reloads, got %+v", st.Listeners)
+	}
+
+	// Stop 后所有曾经使用过的端口都必须完全释放（可重新绑定），证明无泄漏监听器。
+	svc.Stop()
+	for _, addr := range addrs {
+		ln, lErr := net.Listen("tcp", addr)
+		if lErr != nil {
+			t.Fatalf("port %s still bound after Stop (leaked listener): %v", addr, lErr)
+		}
+		_ = ln.Close()
+	}
+}
+
+type stubCertProvider struct {
+	materials []CertificateMaterial
+}
+
+func (p *stubCertProvider) ListIngressCertificates(_ context.Context) ([]CertificateMaterial, error) {
+	return p.materials, nil
+}
+
+func generateSelfSignedCertPEM(t *testing.T, dnsNames []string) (string, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1001),
+		Subject:      pkix.Name{CommonName: dnsNames[0]},
+		DNSNames:     dnsNames,
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(48 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	return string(certPEM), string(keyPEM)
+}
+
+func TestServiceCertificateProviderInjection(t *testing.T) {
+	app, secSvc := newInternalTestApp(t)
+	certPEM1, keyPEM1 := generateSelfSignedCertPEM(t, []string{"provider1.example.com"})
+	certPEM2, keyPEM2 := generateSelfSignedCertPEM(t, []string{"provider2.example.com"})
+
+	keyMeta, err := secSvc.Create(context.Background(), "admin", "127.0.0.1", secret.CreateInput{
+		Name:  "tls-key-provider2",
+		Kind:  secret.KindTLSKey,
+		Value: keyPEM2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc, err := NewService(ServiceConfig{
+		App:           app,
+		Secrets:       secSvc,
+		AdminHTTPAddr: "127.0.0.1:8787",
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc.SetCertificateProvider(&stubCertProvider{
+		materials: []CertificateMaterial{
+			{ID: "cert-direct-pem", CertPEM: certPEM1, KeyPEM: keyPEM1},
+			{ID: "cert-via-secret", CertPEM: certPEM2, KeySecretID: keyMeta.ID},
+		},
+	})
+
+	if err := svc.ReloadCertificates(context.Background()); err != nil {
+		t.Fatalf("ReloadCertificates via provider: %v", err)
+	}
+	if got := svc.certStore.LoadedCount(); got != 2 {
+		t.Fatalf("expected 2 certs loaded from provider, got %d", got)
+	}
+	if _, err := svc.certStore.GetCertificate(&tls.ClientHelloInfo{ServerName: "provider1.example.com"}); err != nil {
+		t.Fatalf("expected provider1.example.com cert matched: %v", err)
+	}
+	if _, err := svc.certStore.GetCertificate(&tls.ClientHelloInfo{ServerName: "provider2.example.com"}); err != nil {
+		t.Fatalf("expected provider2.example.com cert matched: %v", err)
+	}
+}

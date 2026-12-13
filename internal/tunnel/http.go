@@ -94,7 +94,7 @@ func (s *Service) handleCreateServer(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.CreateServer(e.Request.Context(), actorID(e), e.RealIP(), in)
+	item, err := s.CreateServer(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
@@ -106,7 +106,7 @@ func (s *Service) handleUpdateServer(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.UpdateServer(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"), in)
+	item, err := s.UpdateServer(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), in)
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
@@ -114,14 +114,14 @@ func (s *Service) handleUpdateServer(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleDeleteServer(e *core.RequestEvent) error {
-	if err := s.DeleteServer(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
+	if err := s.DeleteServer(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
 		return s.writeTunnelError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
 }
 
 func (s *Service) handleStartServer(e *core.RequestEvent) error {
-	item, err := s.StartServer(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"))
+	item, err := s.StartServer(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"))
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
@@ -129,7 +129,7 @@ func (s *Service) handleStartServer(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleStopServer(e *core.RequestEvent) error {
-	item, err := s.StopServer(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"))
+	item, err := s.StopServer(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"))
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
@@ -137,7 +137,7 @@ func (s *Service) handleStopServer(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleRestartServer(e *core.RequestEvent) error {
-	item, err := s.RestartServer(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"))
+	item, err := s.RestartServer(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"))
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
@@ -145,7 +145,7 @@ func (s *Service) handleRestartServer(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleResolveServer(e *core.RequestEvent) error {
-	item, err := s.ResolveServer(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"))
+	item, err := s.ResolveServer(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"))
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
@@ -157,9 +157,9 @@ func (s *Service) handleExportServer(e *core.RequestEvent) error {
 		strings.TrimSpace(e.Request.URL.Query().Get("include_secrets")) == "1"
 
 	if includeSecrets {
-		if e.Auth == nil || e.Auth.Collection().Name != migrations.CollectionUsers || e.Auth.GetString("role") != auth.RoleAdmin {
+		if !auth.IsAdmin(e) {
 			s.recordAudit(e.Request.Context(), audit.Event{
-				Actor:  actorID(e),
+				Actor:  auth.ActorFromEvent(e),
 				Action: "tunnel.server.export_with_secrets",
 				Target: e.Request.PathValue("id"),
 				Result: audit.ResultError,
@@ -170,7 +170,7 @@ func (s *Service) handleExportServer(e *core.RequestEvent) error {
 		}
 	}
 
-	out, err := s.ExportServerToml(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"), includeSecrets)
+	out, err := s.ExportServerToml(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), includeSecrets)
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
@@ -194,7 +194,7 @@ func (s *Service) handleTailLogs(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleIssueLogTicket(e *core.RequestEvent) error {
-	resp, err := s.IssueLogTicket(actorID(e))
+	resp, err := s.IssueLogTicket(auth.ActorFromEvent(e))
 	if err != nil {
 		return e.InternalServerError("failed to issue log stream ticket", err)
 	}
@@ -203,7 +203,7 @@ func (s *Service) handleIssueLogTicket(e *core.RequestEvent) error {
 
 func (s *Service) handleStreamLogs(e *core.RequestEvent) error {
 	// 支持一次性 ticket（供浏览器 EventSource）或已认证 ohmynet users 会话（与 RequireUser 约定一致，S8）
-	authorized := e.Auth != nil && e.Auth.Collection().Name == migrations.CollectionUsers
+	authorized := e.Auth != nil && e.Auth.Collection() != nil && e.Auth.Collection().Name == migrations.CollectionUsers
 	if !authorized {
 		ticket := e.Request.URL.Query().Get("ticket")
 		if _, ok := s.ConsumeLogTicket(ticket); ok {
@@ -270,7 +270,7 @@ func (s *Service) handleCreateProxy(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.CreateProxy(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"), in)
+	item, err := s.CreateProxy(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), in)
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
@@ -282,7 +282,7 @@ func (s *Service) handleUpdateProxy(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.UpdateProxy(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"), in)
+	item, err := s.UpdateProxy(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), in)
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
@@ -290,7 +290,7 @@ func (s *Service) handleUpdateProxy(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleDeleteProxy(e *core.RequestEvent) error {
-	if err := s.DeleteProxy(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
+	if err := s.DeleteProxy(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
 		return s.writeTunnelError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
@@ -301,7 +301,7 @@ func (s *Service) handleBatchProxies(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	res, err := s.BatchSetProxiesEnabled(e.Request.Context(), actorID(e), e.RealIP(), in)
+	res, err := s.BatchSetProxiesEnabled(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
@@ -321,7 +321,7 @@ func (s *Service) handleCreateVisitor(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.CreateVisitor(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"), in)
+	item, err := s.CreateVisitor(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), in)
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
@@ -333,7 +333,7 @@ func (s *Service) handleUpdateVisitor(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.UpdateVisitor(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"), in)
+	item, err := s.UpdateVisitor(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), in)
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
@@ -341,7 +341,7 @@ func (s *Service) handleUpdateVisitor(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleDeleteVisitor(e *core.RequestEvent) error {
-	if err := s.DeleteVisitor(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
+	if err := s.DeleteVisitor(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
 		return s.writeTunnelError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
@@ -352,7 +352,7 @@ func (s *Service) handleBatchVisitors(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	res, err := s.BatchSetVisitorsEnabled(e.Request.Context(), actorID(e), e.RealIP(), in)
+	res, err := s.BatchSetVisitorsEnabled(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
@@ -376,7 +376,7 @@ func (s *Service) handleImportConfirm(e *core.RequestEvent) error {
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
-	res, err := s.ConfirmPoduxImport(e.Request.Context(), actorID(e), e.RealIP(), raw, filename, opts)
+	res, err := s.ConfirmPoduxImport(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), raw, filename, opts)
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
@@ -451,13 +451,6 @@ func readImportRequest(e *core.RequestEvent) ([]byte, string, ImportConfirmOptio
 		AutoStart:          payload.AutoStart,
 	}
 	return raw, payload.Filename, opts, nil
-}
-
-func actorID(e *core.RequestEvent) string {
-	if e.Auth != nil {
-		return e.Auth.Id
-	}
-	return "unknown"
 }
 
 func (s *Service) writeTunnelError(e *core.RequestEvent, err error) error {

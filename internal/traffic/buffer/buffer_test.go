@@ -118,3 +118,86 @@ func TestBatchBufferMergeAndCrashSafeRetry(t *testing.T) {
 		t.Fatalf("expected country totals 150/280, got %d/%d", cUp, cDown)
 	}
 }
+
+func TestBatchBufferGeoQueueCoalescingAndHardCap(t *testing.T) {
+	buf := buffer.New()
+	buf.SetMaxGeoQueueSize(2)
+	baseMS := time.Date(2026, 12, 10, 2, 0, 0, 0, time.UTC).UnixMilli()
+
+	// 同分钟同国家多次上报应合并为 1 条，不占用额外槽位。
+	hookCalls := 0
+	for i := 0; i < 10; i++ {
+		buf.AddGeoResultWithHook(buffer.GeoResult{
+			IP:          "198.51.100.1",
+			Geo:         &geoip.Location{Country: "US", CountryName: "United States", Continent: "NA"},
+			Upload:      10,
+			Download:    20,
+			Connections: 1,
+			TimestampMS: baseMS + int64(i)*1000,
+		}, func(buffer.GeoResult) { hookCalls++ })
+	}
+	if buf.GeoSize() != 1 || hookCalls != 10 {
+		t.Fatalf("expected 1 coalesced geo entry and 10 hook calls, got size=%d hooks=%d", buf.GeoSize(), hookCalls)
+	}
+
+	// 第二个国家占用第 2 个槽位；第 3 个新国家超出硬上限 2 应被丢弃且不触发 hook。
+	buf.AddGeoResultWithHook(buffer.GeoResult{
+		IP:          "198.51.100.2",
+		Geo:         &geoip.Location{Country: "JP", CountryName: "Japan", Continent: "AS"},
+		Upload:      5,
+		Download:    6,
+		Connections: 1,
+		TimestampMS: baseMS,
+	}, func(buffer.GeoResult) { hookCalls++ })
+	buf.AddGeoResultWithHook(buffer.GeoResult{
+		IP:          "198.51.100.3",
+		Geo:         &geoip.Location{Country: "DE", CountryName: "Germany", Continent: "EU"},
+		Upload:      7,
+		Download:    8,
+		Connections: 1,
+		TimestampMS: baseMS,
+	}, func(buffer.GeoResult) { hookCalls++ })
+
+	if buf.GeoSize() != 2 {
+		t.Fatalf("expected geo queue strictly capped at 2, got %d", buf.GeoSize())
+	}
+	if buf.GeoDropped() != 1 {
+		t.Fatalf("expected 1 dropped geo entry, got %d", buf.GeoDropped())
+	}
+	if hookCalls != 11 {
+		t.Fatalf("expected dropped geo entry not to fire onAdded hook, got %d calls", hookCalls)
+	}
+
+	// 已存在的键在达到上限后仍可继续合并累加。
+	buf.AddGeoResult(buffer.GeoResult{
+		IP:          "198.51.100.9",
+		Geo:         &geoip.Location{Country: "US", CountryName: "United States", Continent: "NA"},
+		Upload:      50,
+		Download:    60,
+		Connections: 2,
+		TimestampMS: baseMS + 5000,
+	})
+	if buf.GeoSize() != 2 || buf.GeoDropped() != 1 {
+		t.Fatalf("expected existing key to coalesce without dropping, got size=%d dropped=%d", buf.GeoSize(), buf.GeoDropped())
+	}
+
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	w := writer.New(db, nil)
+	defer w.Close()
+
+	out := buf.Flush(context.Background(), w, "inst-geo-cap")
+	if !out.CountryOK || out.CountryCount != 2 {
+		t.Fatalf("expected 2 coalesced country rows flushed, got %+v", out)
+	}
+	var usUp, usDown, usConns int64
+	if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM country_stats WHERE instance_id='inst-geo-cap' AND country='US'`).Scan(&usUp, &usDown, &usConns); err != nil {
+		t.Fatal(err)
+	}
+	if usUp != 150 || usDown != 260 || usConns != 12 {
+		t.Fatalf("unexpected coalesced US totals: (%d,%d,%d), want (150,260,12)", usUp, usDown, usConns)
+	}
+}

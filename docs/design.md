@@ -1,6 +1,6 @@
 # ohmynet 设计文档
 
-> 状态：草案 v0.2 · 2026-12-09（v0.2：流量分析由「集成 neko-master」改为「移植进 ohmynet」）
+> 状态：v1.0 · 2026-12-13（M0–M8 功能里程碑全部完成，M9 完成架构治理、性能优化、安全加固与文档完善）
 
 ## 1. 定位
 
@@ -129,16 +129,17 @@ Snapshot · AuditLog · Job · Notification
 | `MihomoInstance` | config_path, controller_url, secret→Secret, managed_blocks | 被 proxy、exposure、traffic 三个模块共同引用 |
 | `Snapshot` | module, target, content, parent, applied_at | 配置版本，支持 diff 与回滚 |
 
-### Reconciler 接口（草案）
+### Reconciler 接口
 
 ```go
 type Change struct {
-    Module     string // 负责执行该步骤的模块名，Executor 据此路由（不解析 Target 字符串）
-    Target     string // 例如 "dns:cloudflare:nas.example.com/AAAA"，用于展示与审计
-    Op         string // create | update | delete | noop
-    Before     any    // 回滚所需的原状态
+    Module     string         // 负责执行该步骤的模块名，Executor 据此路由（不解析 Target 字符串）
+    Target     string         // 例如 "dns:cloudflare:nas.example.com/AAAA"，用于展示与审计
+    Op         string         // create | update | delete | noop
+    Before     any            // 回滚所需的原状态
     After      any
     Reversible bool
+    Payload    map[string]any `json:"-"` // 仅内存传递的运行时载荷，绝不序列化进 API 或审计日志
 }
 
 type Plan struct {
@@ -148,15 +149,20 @@ type Plan struct {
     Warns   []string
 }
 
-type Module interface {
+// StepApplier 为接入 Executor 的最小契约（仅作为聚合 Plan 执行步骤的模块直接实现即可）
+type StepApplier interface {
     Name() string
-    Plan(ctx context.Context, desired any) (*Plan, error)
-    Observe(ctx context.Context) (any, error) // 观测实际状态，用于漂移检测
     ApplyChange(ctx context.Context, c Change) error  // 必须幂等
     RevertChange(ctx context.Context, c Change) error // 依据 c.Before 恢复；必须幂等
 }
 
-// Executor 持有按 Name() 注册的模块，逐条执行 Plan.Changes；
+// Module 为同时提供独立声明式 Plan 生成与步骤执行的完整业务模块接口
+type Module interface {
+    StepApplier
+    Plan(ctx context.Context, desired any) (*Plan, error)
+}
+
+// Executor 持有按 Name() 注册的 StepApplier，逐条执行 Plan.Changes；
 // 失败或 ctx 取消时，按逆序对已成功且 Reversible 的步骤调用 RevertChange。
 ```
 
@@ -169,9 +175,9 @@ type Module interface {
 - **鉴权**：PocketBase 内置用户体系；首次访问引导创建管理员（沿用 podux 的做法）；支持 OTP/MFA；登录限流。
 - **密钥库**：见 `Secret`；导出备份时密钥保持加密。
 - **审计**：所有 Apply、登录、密钥读取都会记录。
-- **通知**：沿用 podux 的通知渠道（Webhook、企业微信、钉钉、飞书、Telegram、Bark、邮件）。
-- **调度**：DDNS 轮询、证书续签、订阅刷新、诊断巡检。
-- **MCP（M6c）**：`ohmynet mcp` 是 stdio 上的 MCP server，供本地 AI 客户端查询诊断、链路、流量、设备、暴露、审计。它只是协议桥：工具清单与实现都在服务端 `/api/mcp/v1/*`，只读取已存储的状态，调用期间不产生任何对外请求，没有写工具。访问使用管理员创建的专用只读 token（可按类别限制、可撤销，只对 `/api/mcp/v1/*` 有效），每次调用都写审计。创建 token 时提示：AI 客户端读取的内容可能会发送给 AI 服务商。
+- **通知**：`internal/core/notify` 定义统一 `Notifier` 接口与事件模型（`info` / `warn` / `critical`），当前内置默认实现 `AuditLogNotifier`（同时输出结构化日志并写入不可变审计表），预留接口供后续按需扩展 Webhook / IM 等外部通知渠道。
+- **调度与共享基础包**：`internal/core/schedule`、`internal/core/planstore`、`internal/core/tlsutil` 与 `internal/core/redact` 提供可复用的定时调度、计划持久化、TLS 证书辅助与统一脱敏能力，支撑 DDNS 轮询、证书续签、订阅刷新与诊断巡检。
+- **MCP（M6c / M7）**：`ohmynet mcp` 是基于官方 Go SDK 的无状态 stdio 薄桥，供本地 AI 客户端查询诊断、链路、出站与入站流量、设备、暴露与审计（共 15 个只读工具，覆盖 6 个类别）。工具清单与实现全部位于服务端 `/api/mcp/v1/*`，只读已存储状态、调用期间零外网请求、无任何写工具；使用管理员在 `/settings/mcp` 创建的专用 `omn_mcp_*` 只读 token（可按类别授权、设过期时间、随时撤销），每次调用均经脱敏、256 KiB 裁剪与限流并写入审计，详见 [docs/mcp.md](mcp.md)。
 
 ### 5.2 netdiag：网络环境诊断（第一个功能）
 
@@ -334,14 +340,14 @@ ingress / frpc（进程内）──► 入站流量原子计数 ──► 每 30
 
 ### 5.11 device：设备管理
 
-> **M2b 进展**：M2b 已建立 `devices` 集合（迁移 `1700000005_m2b_devices.go`，一步对齐 §4 `Device` 结构，保留 `vendor`/`adapter`/`capabilities`/`last_seen` 供 M5 填充）与 `/api/devices`、`/devices` 手动维护清单，供流量页面按规范化 IPv4/IPv6 在前端合并展示设备名。IPv6 隐私地址会定期轮换，M2b 阶段需手动维护 IP 映射，M5 将按 MAC（ARP/NDP）自动发现与关联。
+`devices` 集合支持手动维护与自动发现融合，供流量页面按规范化 IPv4/IPv6 合并展示设备名，并通过 ARP/NDP 邻居表按 MAC 自动关联含 IPv6 隐私地址在内的多 IP 设备。
 
-| 适配器 | 能力 | 阶段 |
+| 适配器 | 能力 | 说明 |
 |---|---|---|
-| `upnp-igd`（通用） | `wan_status`、`port_mapping` | M1（netdiag 只读）；M6b 端口映射 |
-| `discovery`（通用） | ARP/NDP 邻居表（netlink）、mDNS、SSDP、OUI 厂商识别；结合 mihomo 连接的来源 IP | M5 |
-| `zte-ont-web`（插件） | 光猫只读：PON 状态、光功率、WAN 地址、在线时长 | M5 |
-| `zte-router-web`（插件） | 客户端列表、DHCP 静态分配 | M5 之后，可选 |
+| `upnp-igd`（通用） | `wan_status`、`port_mapping` | 底层协议层独立于 `internal/upnp`；支持 `netdiag` 只读 WAN 检查与 `port_forward` 策略端口映射（仅限 `internal/device/adapter/upnpigd` 发起写动作） |
+| `discovery`（通用） | ARP/NDP 邻居表（netlink）、mDNS、SSDP、OUI 厂商识别；结合 mihomo 连接来源 IP | 已在 M5 实现，支持按 MAC 归并 IPv6 隐私地址与待确认列表 |
+| `zte-ont-web`（插件） | 光猫只读：PON 状态、光功率、WAN 地址、在线时长 | 已在 M5 实现，只读状态页并受 AST 边界守卫保护 |
+| `zte-router-web`（插件） | 客户端列表、DHCP 静态分配 | 预留扩展（可选） |
 
 设备发现只做被动和低频查询：读取邻居表；mDNS 使用一次性查询（不占用 5353 端口）；SSDP 只读取响应方自身地址上的设备描述。不做主动 ARP、ping 或端口扫描。所有查询绑定物理网卡。自动发现的设备进入「待确认」列表，由用户确认、合并或忽略。光猫等设备的网页适配器只读状态页，每次读取后登出，登录失败即停止轮询。
 
@@ -361,26 +367,26 @@ type Adapter interface {
 
 | 选择 | 方案 | 理由 |
 |---|---|---|
-| 构建 | **Vite + React 19 + TypeScript** | 产物为静态文件，通过 `embed.FS` 打进 Go 二进制（与 podux 一致）；neko-master 的页面大多是客户端组件，移植成本低 |
-| 设计系统 | Tailwind 4 + shadcn/ui（Radix）+ lucide | 与 neko-master 相同，直接复用其设计变量（`@theme`）和 `components/ui` |
-| 数据 | TanStack Query + 原生 WebSocket hook | 与 neko-master 相同 |
-| 图表/可视化 | Recharts、@xyflow/react（拓扑）、react-simple-maps（地图）、framer-motion | 与 neko-master 相同 |
+| 构建 | **Vite + React 19 + TypeScript** | 产物为静态文件，通过 `embed.FS` 打进 Go 二进制（与 podux 一致）；全路由及重型图表、`AppShell`、中文语言包按需懒加载，配合 `check-bundle-size.mjs` 体积预算守卫 |
+| 设计系统 | Tailwind 4 + shadcn/ui（Radix）+ lucide + CSS 过渡动效 | 沿用 neko-master 的设计变量（`@theme`）和 `components/ui`；M9 移除 `framer-motion` 以缩减首屏体积 |
+| 数据与容错 | TanStack Query + 统一 `http-client.ts` + 原生 WebSocket hook + `ErrorBoundary` | 统一会话鉴权、错误处理与页面级故障隔离 |
+| 图表/可视化 | Recharts、@xyflow/react（拓扑与规则流向图）、react-simple-maps（世界地图） | 均按子页独立拆包懒加载，链路诊断图表同样延迟加载 |
 | 路由 | React Router 7 | 与 podux 相同 |
-| 国际化 | i18next（中文 / 英文） | 与 podux 相同；移植 neko-master 文案时转换消息格式 |
+| 国际化 | i18next（中文 / 英文，键集合与插值占位符由 `check-i18n.mjs` 强校验） | 英文基础包内置、中文语言包按需懒加载 |
 | 主题 | 浅色 / 深色 / 跟随系统 | 与 neko-master 一致 |
 
-移植时需要替换的 Next.js 依赖：`next/link`、`next/image`、`next-intl`、`next-themes`、`[locale]` 路由以及 PWA 插件。
+移植时替换的 Next.js 依赖：`next/link`、`next/image`、`next-intl`、`next-themes`、`[locale]` 路由以及 PWA 插件。
 
-信息架构（侧边栏）：
+信息架构（侧边栏与设置子页）：
 
-```
-概览        环境画像 · 实时速率 · 告警
-流量        概览 / 域名 / IP / 代理 / 规则 / 设备 / 地区   ← neko-master 移植
-可达性      服务暴露 / frp / DDNS / 证书 / 入口
-代理        订阅 / 节点 / 分组 / 规则 / 设备订阅 / 控制台
-设备        清单 / 拓扑 / 光猫 / 路由器
-诊断        网络环境 / 连通性测试
-设置        用户 · 密钥 · 通知 · 集成（mihomo 实例、DNS 服务商、VPS agent）· GeoIP · 备份
+```text
+概览（/）             运维仪表盘（网络画像 · 流量摘要 · 服务暴露 · 设备 · 告警）
+流量（/traffic/*）    概览 / 域名（含 IP 视图）/ 地区 / 代理 / 规则 / 设备 / 入站
+可达性（/reachability/*） 服务暴露 / 内网服务 / DDNS / 证书 / 入口 / frp 穿透
+代理（/proxy/*）      配置接管 / 控制台 / 设备订阅 / 订阅源 / 节点 / 策略组 / 规则
+设备（/devices/*）    设备清单 / 逻辑拓扑（含光猫只读状态）
+诊断（/diagnostics/*） 网络环境 / 链路诊断
+设置（/settings/*）   密钥库 · mihomo 实例 · VPS Agent · ACME · 流量与 GeoIP · 设备发现 · MCP · 审计日志 · 外观与语言 · 关于与更新
 ```
 
 ## 7. 安全
@@ -399,11 +405,13 @@ type Adapter interface {
 
 ### 8.1 install.sh（原生二进制 + systemd 系统服务）
 
-- **发布物**：每个版本的 GitHub Release 包含以下文件。
-  - `ohmynet_<version>_linux_{amd64,arm64}.tar.gz`：二进制，以及 LICENSE、NOTICE、第三方许可证清单；
-  - 每个目标平台一份签名清单 `manifest-<target>.json` 和对应的 `.sig`（Ed25519）；
-  - 独立的 `install.sh`：发版时写入发布者和公钥；
-  - `SHA256SUMS`。
+- **发布物**：每个版本的 GitHub Release（由 `tools/release` 构建，默认开启 `--with-agent=true`）包含以下文件：
+  - `ohmynet_<version>_linux_{amd64,arm64}.tar.gz`：控制面二进制，以及 `LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES`；
+  - 控制面每个目标平台一份签名清单 `manifest-<target>.json` 和对应的 `.sig`（Ed25519）；
+  - `ohmynet-agent_<version>_linux_{amd64,arm64}.tar.gz`：VPS Agent 二进制，以及 `LICENSE`、`NOTICE`；
+  - VPS Agent 每个目标平台一份签名清单 `manifest-agent-<target>.json` 和对应的 `.sig`（Ed25519）；
+  - 独立的 `install.sh`：发版时写入发布者标识与 Ed25519 公钥；
+  - `SHA256SUMS`（汇总全部控制面与 Agent 归档、清单、签名文件及 `install.sh`）。
 
   源码树里的 `install.sh` 只输出提示，不能直接用来安装。
 - **安装**：`sudo sh install.sh [--version vX.Y.Z] [--listen ADDR] [--from-dir DIR]`。
@@ -445,11 +453,14 @@ services:
 
 升级方式是更换镜像 tag。在容器内运行 `ohmynet update` 会拒绝执行，并提示改用新镜像。
 
+**VPS Agent 容器加固（`Dockerfile.agent`）**：运行时基于 `alpine:3.24`，以固定非 root 用户 `65532:65532`（`ohmynet-agent`）运行；对 `/usr/local/bin/ohmynet-agent` 授予最小文件能力 `setcap cap_net_bind_service=+ep` 后卸载临时工具 `libcap-setcap`，并在构建期强制校验镜像内零 setuid/setgid 文件；采用 exec 形式 `ENTRYPOINT ["/usr/local/bin/ohmynet-agent"]`（配合 `no-new-privileges:true` 与 `cap_add: [NET_BIND_SERVICE]` 可直接绑定 `80/443`），内附 `LICENSE`、`NOTICE` 与标准 OCI 标签。详见 [docs/agent.md](agent.md)。
+
 ### 8.3 升级：签名自更新
 
-- **命令**：`ohmynet update check|apply|status`。
+- **命令**：`ohmynet update check|apply|status|run`。
   - 必须以 root 身份运行，可以手动 sudo，也可以由 `ohmynet-update.timer` 定时执行。
   - Web 服务本身不联网检查更新，也不提权，只展示 timer 写下的状态。
+  - 环境文件 `/etc/ohmynet/ohmynet.env` 解析兼容标准 systemd `EnvironmentFile` 语法（`#`/`;` 注释、行尾 `\` 续行、单/双引号及转义）。
 - **策略**：`off` / `check` / `auto`，默认 `check`，即每天检查一次，只提示，不安装。
 - **校验**：
   - 清单的 Ed25519 签名：公钥在构建时内置，可以有多把，便于轮换；
@@ -458,12 +469,13 @@ services:
   - 只升级不降级，降级必须显式指定参数。
 - **应用步骤**：
   1. 停止服务；
-  2. 快照数据（`pb_data` 和 `traffic.db`）；
+  2. 快照数据（`pb_data` 和 `traffic.db`，先执行 WAL checkpoint，最多保留 2 份；跨 schema 降级时显式保护 `--restore-snapshot` 指定的快照不被裁剪）；
   3. 原子替换二进制，并保留上一版；
   4. 启动服务；
   5. 健康检查：`/api/health` 返回的版本必须等于目标版本；
-  6. 健康检查失败时，自动回滚二进制和数据快照。
-- **跨数据结构版本降级**：必须同时恢复对应的数据快照。
+  6. 健康检查失败时，自动回滚二进制并采用**两阶段原子切换（`RestoreSnapshot`）**恢复数据快照（任一环节失败时回滚已切换部分，且二进制或快照恢复失败时拒绝盲目拉起服务）；
+  7. 服务启动时自动恢复因崩溃残留的 `.draining-*` 更新审计文件，并将 `update-audit-pending.json` 补写入不可变审计表。
+- **跨数据结构版本降级**：必须同时恢复对应的数据快照（`--allow-downgrade --restore-snapshot <id>`）。
 
 ### 8.4 首次设置保护
 
@@ -480,29 +492,48 @@ services:
 
 ## 9. 仓库结构
 
-```
+```text
 ohmynet/
 ├── cmd/
-│   ├── ohmynet/            # 控制面
-│   └── ohmynet-agent/      # VPS agent（内嵌 frps）
+│   ├── ohmynet/            # 控制面主程序入口（serve / traffic / mcp / update / superuser）
+│   └── ohmynet-agent/      # VPS agent 独立守护进程（内嵌 frps，无 PocketBase 依赖）
 ├── internal/
-│   ├── core/               # auth, secret, audit, snapshot, reconcile, notify, schedule
-│   ├── netdiag/
-│   ├── ddns/               # provider/{cloudflare,aliyun}, ipsource/
-│   ├── acme/
-│   ├── ingress/
-│   ├── tunnel/             # frpengine（移植自 podux）+ 编排
-│   ├── exposure/
-│   ├── mihomo/             # 配置 AST 编辑、controller 客户端
-│   ├── proxy/
-│   ├── traffic/            # collector, delta, aggregator, writer, query, realtime, importer（移植自 neko-master）
-│   ├── geoip/              # 本地 MMDB + 在线查询 + 缓存
-│   ├── device/             # adapter/{upnp,zte_ont,...}, discovery/
-│   └── agentproto/         # ohmynet ↔ agent 协议
-├── migrations/             # PocketBase 迁移
-├── web/                    # Vite + React
-├── docs/
-├── NOTICE                  # 第三方署名（neko-master、neko-cube 等）
+│   ├── core/               # audit, auth, notify, planstore, reconcile, redact, schedule,
+│   │                       # secret, server (server/wiring/hooks/routes/lifecycle),
+│   │                       # settings, snapshot (线性空间 Myers diff), tlsutil, update, version
+│   ├── netx/               # 物理出口绑定、池化 HTTP Transport、并行 DNS 解析与出网 AST 守卫
+│   ├── netdiag/            # 网络环境诊断与链路探测（linkprobe）
+│   ├── ddns/               # provider/{cloudflare,aliyun,dnspod,fake}, ipsource/
+│   ├── acme/               # lego DNS-01 证书签发、续签与导出
+│   ├── ingress/            # 统一 TLS 终止与反向代理（direct / frp 监听 + 入站原子计数）
+│   ├── tunnel/             # frpengine（移植自 podux）+ frpc 编排与隧道入站计数
+│   ├── exposure/           # Service 与 Exposure（auto/frp/ipv6/hybrid/port_forward）编排层
+│   ├── mihomo/             # managedspec（中性规格包）、managed（YAML AST 索引）、runtime、controller Hub
+│   ├── proxy/              # 订阅抓取与解析（参考 neko-cube）、编译、发布与按设备订阅 /sub/{token}
+│   ├── traffic/            # collector, buffer, writer, query, realtime, retention, storage, importer, inbound
+│   ├── geoip/              # 本地 MMDB + 在线查询（有界工作池）+ 持久化缓存
+│   ├── upnp/               # 中性 UPnP IGD 协议层（SSDP + SOAP）
+│   ├── device/             # adapter/{upnpigd,zteont}, discovery/, oui/, port_mapping, topology
+│   ├── mcp/                # 只读 MCP 服务端（15 工具、Token、限流、脱敏）与 stdio/ 薄桥子包
+│   ├── agent/              # ohmynet 控制面侧 VPS Agent 客户端与 Reconciler
+│   ├── agentd/             # VPS 端 ohmynet-agent 服务与内嵌 frps 管理
+│   ├── agentproto/         # ohmynet ↔ agent 通信协议与 SPKI 指纹校验
+│   └── webui/              # embed.FS 嵌入的前端静态构建产物
+├── migrations/             # PocketBase 集合迁移（表结构唯一来源）
+├── tools/
+│   ├── release/            # 可复现双平台签名发布构建（ohmynet + ohmynet-agent + install.sh + SHA256SUMS）
+│   ├── check-fixtures/     # 隐私 IP/MAC 与私钥头扫描工具
+│   ├── traffic-compare/    # neko-master 与 ohmynet 并行对照工具
+│   ├── mock-mihomo/        # 合成流量模拟 mihomo 压测服务
+│   ├── collect-bench/      # 采集性能基准工具
+│   ├── inbound-bench/      # 入站计数基准测试
+│   └── gen-oui/            # IEEE OUI 厂商数据表生成工具
+├── deploy/                 # docker-compose.yml、systemd 单元模板与 arm-test 隔离验证脚本
+├── web/                    # Vite + React 19 + TypeScript + Tailwind 4 前端
+├── docs/                   # 设计、部署、开发、暴露、Agent、流量 API、MCP 与评估文档
+├── Dockerfile              # 控制面镜像
+├── Dockerfile.agent        # VPS Agent 加固镜像（alpine:3.24 + setcap + 零 setuid/setgid）
+├── NOTICE                  # 第三方署名（neko-master、neko-cube、world-atlas、go-sdk 等）
 └── LICENSE                 # Apache-2.0
 ```
 
@@ -527,12 +558,14 @@ ohmynet/
 | **M6d 流量采集评估** | 评估自研采集与入站流量维度（ingress / frpc） | 输出评估报告与决定；如决定实施，另立阶段。结果：[评估报告](evaluations/m6d-traffic-collection.md)；用户决定（2026-12-13）入站维度与 500 ms 采样选项并入 M7，其余方式不采用 |
 | **M7 入站流量与采样间隔** | ingress / frpc 入站流量统计、存储、页面与 MCP 工具；mihomo 采样间隔可选 500 ms | 在隔离环境中用真实内嵌 frps + frpc 和 ingress 端到端跑通，统计字节与实际传输一致；不持久化访客 IP；本机白天只读复测 500 ms，下行捕获率相对同期 1 秒对照不低于 1 秒档 |
 | **M8 打包与部署** | install.sh（systemd 系统服务）、Docker Compose（host 网络）、签名发布物、`ohmynet update` 签名自更新、首次设置保护 | 在隔离环境（arm 上的普通容器）中，用测试密钥签名的本地发布物完成安装、升级、失败自动回滚、卸载；清单或二进制被篡改时拒绝安装；compose 配置校验通过。不对外发布。真实发布和在本机正式部署（M8-R）需要用户另行批准 |
+| **M9 架构治理与工程深化** | 抽取中性核心包（`planstore`/`schedule`/`tlsutil`/`managedspec`/`upnp`）与 `server/` 职责拆分、Reconciler 拆出 `StepApplier`、线性空间 Myers diff；`netx` 出口缓存与池化 Transport、`mihomo/managed` O(N log N) AST 索引、`proxy` `/sub/{token}` 缓存、`traffic` 有界 GeoIP 工作池与 `PRAGMA auto_vacuum = INCREMENTAL` / 保留索引 / WS 广播去重；`RestoreSnapshot` 两阶段原子化、`--restore-snapshot` 防裁剪、孤儿 `.draining-*` 审计恢复、`Dockerfile.agent` 与签名 Agent 发布加固；前端移除 `framer-motion`、懒加载 `zh.json`/`AppShell`/链路图表、统一 `http-client.ts` 与 `ErrorBoundary`、运维概览仪表盘及全套文档更新（含 `docs/mcp.md`） | 全部 Go / 前端测试、AST 边界守卫、bundle 体积预算、i18n 键对齐与 `tools/check-fixtures` 隐私扫描全部通过 |
 
 ## 11. 待定问题
 
 1. ~~frp 引擎的共享方式~~：已决定（2026-12-10）先放在 ohmynet 内，见 §5.7。
-2. ingress 的 IPv6 对外端口选哪个，需要先实测运营商封锁了哪些端口（由 netdiag 完成）。
+2. ingress 的 IPv6 对外端口选哪个，需要先实测运营商封锁了哪些端口（由 netdiag 入站候选端口探测完成）。
 3. ~~VPS agent 与 ohmynet 之间的认证~~：已决定（2026-12-11）采用 TLS + SPKI 公钥固定 + 一次性配对码换 token，见 §5.7。
-4. 上游 neko-master 后续的改进如何跟进：记录移植基准版本（commit），定期比对上游变更，择需移植。
+4. 上游 neko-master 后续的改进如何跟进：已在 `NOTICE` 记录移植基准版本（`a45e01de4f78`），定期比对上游变更，择需移植。
 5. ~~项目名称与 Docker 镜像名称~~：已决定（2026-12-13）项目名为 `ohmynet`，镜像为 `ghcr.io/derrors/ohmynet`，部署方式见 §8。
 6. 设备在外网时如何拉取订阅：需要独立的监听、限流与访问控制设计，不能直接通过 Exposure 暴露管理监听。
+7. 外部通知渠道扩展：当前 `internal/core/notify` 已通过 `AuditLogNotifier` 记录日志与不可变审计，后续可按需在 `Notifier` 接口上实现 Webhook / IM 等外部推送适配器。

@@ -68,22 +68,14 @@ func (s *Service) IsServerRunning(serverID string) bool {
 	return s.engine != nil && s.engine.IsRunning(strings.TrimSpace(serverID))
 }
 
-// Name 实现 reconcile.Module（M3d D2）。
+var _ reconcile.StepApplier = (*Service)(nil)
+
+// Name 实现 reconcile.StepApplier（M3d D2）。
 func (s *Service) Name() string {
 	return ModuleName
 }
 
-// Observe 实现 reconcile.Module，返回所有 frp_servers 摘要。
-func (s *Service) Observe(ctx context.Context) (any, error) {
-	return s.ListServers(ctx)
-}
-
-// Plan 实现 reconcile.Module：tunnel 仅作为聚合 Plan（如 Exposure）的受管步骤执行，手动代理沿用现有 CRUD 接口。
-func (s *Service) Plan(_ context.Context, _ any) (*reconcile.Plan, error) {
-	return nil, fmt.Errorf("%w: tunnel module only executes owned proxy changes as part of an aggregated plan", ErrInvalidInput)
-}
-
-// ApplyChange 实现 reconcile.Module：仅处理 owned_by 非空的受管代理变更（幂等，M3d D2 / §3）。
+// ApplyChange 实现 reconcile.StepApplier：仅处理 owned_by 非空的受管代理变更（幂等，M3d D2 / §3）。
 func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	switch c.Op {
 	case reconcile.OpNoop:

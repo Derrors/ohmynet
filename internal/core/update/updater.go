@@ -483,13 +483,14 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 		return nil, fmt.Errorf("stop service before update: %w", err)
 	}
 	restoreServiceState := func() {
-		if wasActive && !opts.NoStart {
+		// 切换二进制前的任意失败均恢复原服务运行状态（即使传入了 --no-start，旧二进制仍完好且之前处于运行中）。
+		if wasActive {
 			_ = u.ServiceMgr.Start(context.Background())
 		}
 	}
 
-	// 6. 创建升级前快照（含 WAL checkpoint 与磁盘空间检查；失败时中止并恢复原服务状态！M8 §5.4 Step 3）。
-	snap, err := CreateSnapshot(ctx, u.DataDir, u.CurrentVersion, u.Now(), u.FreeSpaceFn)
+	// 6. 创建升级前快照（含 WAL checkpoint 与磁盘空间检查；保护 opts.RestoreSnapshot 避免被清理；失败时中止并恢复原服务状态！M8 §5.4 Step 3 / M9 P0）。
+	snap, err := CreateSnapshot(ctx, u.DataDir, u.CurrentVersion, u.Now(), u.FreeSpaceFn, opts.RestoreSnapshot)
 	if err != nil {
 		restoreServiceState()
 		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)
@@ -578,19 +579,25 @@ func (u *Updater) rollback(hadOldBin bool, prevBinPath, snapshotID string, resta
 	defer cancel()
 
 	var errs []error
+	restoreFailed := false
 	if err := u.ServiceMgr.Stop(rbCtx); err != nil {
 		errs = append(errs, fmt.Errorf("stop failed service: %w", err))
 	}
 	if hadOldBin {
 		if err := atomicReplaceBinary(prevBinPath, u.BinPath); err != nil {
+			restoreFailed = true
 			errs = append(errs, fmt.Errorf("restore previous binary %s: %w", prevBinPath, err))
 		}
 	}
 	if err := RestoreSnapshot(u.DataDir, snapshotID); err != nil {
+		restoreFailed = true
 		errs = append(errs, fmt.Errorf("restore snapshot %s: %w", snapshotID, err))
 	}
 	if restartOld {
-		if err := u.ServiceMgr.Start(rbCtx); err != nil {
+		if restoreFailed {
+			// M9 P0：二进制或数据快照任一恢复失败时严禁盲目拉起服务，防止版本错配导致数据库损坏。
+			errs = append(errs, errors.New("refusing to restart service because binary or snapshot restore failed; manual recovery required"))
+		} else if err := u.ServiceMgr.Start(rbCtx); err != nil {
 			errs = append(errs, fmt.Errorf("restart rolled-back service: %w", err))
 		}
 	}

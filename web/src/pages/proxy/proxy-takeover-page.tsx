@@ -30,6 +30,7 @@ import {
   type ConfigSnapshotSummary,
   type PreviewResponse,
 } from "@/lib/proxy-api";
+import { MIHOMO_INSTANCES_QUERY_KEY } from "@/lib/mihomo-queries";
 import { useProxyContext } from "./proxy-context";
 import {
   AlertDialog,
@@ -100,7 +101,7 @@ export function ProxyTakeoverPage() {
     void qc.invalidateQueries({
       queryKey: ["proxy", "config-snapshots", instanceId],
     });
-    void qc.invalidateQueries({ queryKey: ["mihomo", "instances"] });
+    void qc.invalidateQueries({ queryKey: MIHOMO_INSTANCES_QUERY_KEY });
   };
 
   const importMut = useMutation({

@@ -31,6 +31,8 @@ type PlanDesired struct {
 	ExistingRemote *provider.Record // 若已由调用方预查询，可复用减少重复 API 调用
 }
 
+var _ reconcile.Module = (*Service)(nil)
+
 // Name 返回模块唯一名称 "ddns"（实现 reconcile.Module）。
 func (s *Service) Name() string {
 	return ModuleName
@@ -167,11 +169,6 @@ func (s *Service) Plan(ctx context.Context, desired any) (*reconcile.Plan, error
 		Reversible: true,
 	}}
 	return plan, nil
-}
-
-// Observe 返回当前受管 DDNS 记录的摘要状态（实现 reconcile.Module）。
-func (s *Service) Observe(_ context.Context) (any, error) {
-	return s.ListRecords()
 }
 
 // ApplyChange 执行单条 DDNS 变更（幂等，实现 reconcile.Module）。

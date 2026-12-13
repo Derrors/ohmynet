@@ -1,25 +1,15 @@
 import type { InboundReport } from "./agent-api";
+import {
+  ApiError,
+  APIError,
+  AUTH_TOKEN_KEY,
+  getStoredToken,
+  request as httpRequest,
+  setStoredToken,
+  type RequestOptions,
+} from "./http-client";
 
-export const AUTH_TOKEN_KEY = "ohmynet-auth-token";
-
-export class APIError extends Error {
-  status: number;
-  retryAfter?: number;
-  data?: Record<string, unknown>;
-
-  constructor(
-    message: string,
-    status: number,
-    retryAfter?: number,
-    data?: Record<string, unknown>,
-  ) {
-    super(message);
-    this.name = "APIError";
-    this.status = status;
-    this.retryAfter = retryAfter;
-    this.data = data;
-  }
-}
+export { ApiError, APIError, AUTH_TOKEN_KEY, getStoredToken, setStoredToken };
 
 export interface HealthResponse {
   code: number;
@@ -542,75 +532,12 @@ export interface SyncRecordResponse {
   ns_verified?: boolean;
 }
 
-export function getStoredToken(): string | null {
-  try {
-    return window.localStorage.getItem(AUTH_TOKEN_KEY);
-  } catch {
-    return null;
-  }
-}
-
-export function setStoredToken(token: string | null) {
-  try {
-    if (token) {
-      window.localStorage.setItem(AUTH_TOKEN_KEY, token);
-    } else {
-      window.localStorage.removeItem(AUTH_TOKEN_KEY);
-    }
-  } catch {
-    // ignore
-  }
-}
-
-async function request<T>(
+function request<T>(
   path: string,
-  init: RequestInit = {},
+  init: RequestOptions = {},
   auth = true,
 ): Promise<T> {
-  const headers = new Headers(init.headers);
-  if (init.body && !headers.has("Content-Type")) {
-    headers.set("Content-Type", "application/json");
-  }
-  if (auth) {
-    const token = getStoredToken();
-    if (token) {
-      headers.set("Authorization", `Bearer ${token}`);
-    }
-  }
-
-  const res = await fetch(path, {
-    ...init,
-    headers,
-  });
-
-  if (res.status === 204) {
-    return undefined as T;
-  }
-
-  const text = await res.text();
-  let parsed: Record<string, unknown> | null = null;
-  if (text) {
-    try {
-      parsed = JSON.parse(text) as Record<string, unknown>;
-    } catch {
-      parsed = null;
-    }
-  }
-
-  if (!res.ok) {
-    const msg =
-      (parsed && typeof parsed.message === "string" && parsed.message) ||
-      (parsed && typeof parsed.error === "string" && parsed.error) ||
-      res.statusText ||
-      `HTTP ${res.status}`;
-    const retryAfter =
-      parsed && typeof parsed.retry_after === "number"
-        ? parsed.retry_after
-        : undefined;
-    throw new APIError(msg, res.status, retryAfter, parsed ?? undefined);
-  }
-
-  return (parsed ?? {}) as T;
+  return httpRequest<T>(path, { ...init, auth });
 }
 
 export const api = {
@@ -648,11 +575,19 @@ export const api = {
   },
 
   logout(): Promise<void> {
-    return request<void>("/api/auth/logout", { method: "POST" }, true);
+    return request<void>(
+      "/api/auth/logout",
+      { method: "POST", dispatchUnauthorized: false },
+      true,
+    );
   },
 
   me(): Promise<UserInfo> {
-    return request<UserInfo>("/api/auth/me", {}, true);
+    return request<UserInfo>(
+      "/api/auth/me",
+      { dispatchUnauthorized: false },
+      true,
+    );
   },
 
   listSecrets(): Promise<{ items: SecretMetadata[] }> {

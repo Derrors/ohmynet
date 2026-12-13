@@ -88,13 +88,6 @@ export default defineConfig({
             return "recharts";
           }
           if (
-            id.includes("/framer-motion/") ||
-            id.includes("/motion-dom/") ||
-            id.includes("/motion-utils/")
-          ) {
-            return "framer-motion";
-          }
-          if (
             id.includes("/react-day-picker/") ||
             id.includes("/date-fns/")
           ) {
@@ -111,9 +104,6 @@ export default defineConfig({
           if (id.includes("/@tanstack/")) return "tanstack-query";
           if (id.includes("/i18next/") || id.includes("/react-i18next/")) {
             return "i18n-vendor";
-          }
-          if (id.includes("/@radix-ui/") || id.includes("/radix-ui/")) {
-            return "radix-ui";
           }
           return undefined;
         },

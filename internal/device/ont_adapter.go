@@ -18,6 +18,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/device/adapter/zteont"
 	"github.com/Derrors/ohmynet/migrations"
 
+	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
@@ -676,20 +677,60 @@ func sanitizeONTErrorMessage(category string, err error) string {
 	}
 }
 
-func (s *Service) ontPollLoop(ctx context.Context, done chan struct{}) {
-	defer close(done)
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
+// NotifySecretChanged 供密钥库更新回调（Wave 3 server/hooks.go 接入）通知指定密钥已轮换：
+// 若存在引用该密钥的 ONT 设备，解除其因 auth_failed 触发的自动轮询暂停状态（仍保留 LastReadAt 遵守 D8 5 分钟保护），
+// 并唤醒光猫轮询调度器以尽快使用新凭据刷新。
+func (s *Service) NotifySecretChanged(secretID string) {
+	secretID = strings.TrimSpace(secretID)
+	if s == nil || s.app == nil || secretID == "" {
+		return
+	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-s.ontSchedReset:
-			s.PollONTAdaptersOnce(ctx)
-		case <-ticker.C:
-			s.PollONTAdaptersOnce(ctx)
+	s.writeMu.Lock()
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	if err != nil {
+		s.writeMu.Unlock()
+		return
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).Where(dbx.HashExp{"kind": KindONT}).All(&recs); err != nil {
+		s.writeMu.Unlock()
+		s.logger.Warn("failed to query ONT devices on secret change", "secret_id", secretID, "error", err)
+		return
+	}
+
+	matched := 0
+	unpaused := 0
+	for _, rec := range recs {
+		cfg := decodeStoredAdapterConfig(rec)
+		if cfg == nil || strings.TrimSpace(cfg.PasswordSecretID) != secretID {
+			continue
 		}
+		matched++
+		curStatus := decodeAdapterStatus(rec)
+		if curStatus != nil && (curStatus.AutoPollPaused || curStatus.State == adapter.ErrCategoryAuthFailed) {
+			curStatus.AutoPollPaused = false
+			curStatus.State = ontAdapterStateIdle
+			curStatus.ErrorCategory = ""
+			curStatus.ErrorMessage = ""
+			rec.Set("adapter_status", curStatus)
+			if saveErr := s.app.Save(rec); saveErr != nil {
+				s.logger.Warn("failed to unpause ONT adapter after secret update",
+					"device_id", rec.Id, "secret_id", secretID, "error", saveErr)
+			} else {
+				unpaused++
+			}
+		}
+	}
+	s.writeMu.Unlock()
+
+	if matched > 0 {
+		s.logger.Info("device ONT secret updated; notified affected adapters",
+			"secret_id", secretID,
+			"affected_devices", matched,
+			"unpaused_devices", unpaused,
+		)
+		s.signalONTSchedReset()
 	}
 }
 

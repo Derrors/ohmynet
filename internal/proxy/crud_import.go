@@ -1,0 +1,477 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+type ImportRecordDTO struct {
+	ID           string        `json:"id"`
+	Instance     string        `json:"instance"`
+	ImportedAt   string        `json:"imported_at"`
+	SourceSHA256 string        `json:"source_sha256"`
+	RoundTripOK  bool          `json:"round_trip_ok"`
+	Report       *ImportReport `json:"report"`
+	Created      string        `json:"created"`
+}
+
+// -----------------------------------------------------------------------------
+// Persistent Import（§6：只读 config.yaml，落库 ohmynet 自有表并生成往返比较报告）
+// -----------------------------------------------------------------------------
+
+// ImportInstanceConfig 只读读取目标 mihomo 实例的 config.yaml，将其 5 个接管键拆解存入 ohmynet 表，
+// 并立即执行语义往返比较、记录 proxy_imports 报告（绝不修改 config.yaml 或磁盘文件，§6）。
+func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceID string, opts ImportOptions) (*ImportRecordDTO, error) {
+	inst, err := s.findInstance(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	if !inst.GetBool("manage_config") {
+		return nil, ErrManageConfigRequired
+	}
+	if s.mihomoConfig == nil {
+		return nil, errors.New("mihomo config bridge unavailable")
+	}
+
+	lock := s.instanceLock(inst.Id)
+	lock.Lock()
+	defer lock.Unlock()
+
+	rawCfg, _, _, _, err := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
+	if err != nil {
+		return nil, fmt.Errorf("read config.yaml for import: %w", err)
+	}
+	cfgDir := filepath.Dir(strings.TrimSpace(inst.GetString("config_path")))
+	bundle, err := ParseConfigForImport(rawCfg, cfgDir, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	// S4：记录本次重导前被旧来源/旧规则提供者引用的密钥 ID，待事务提交后清理已无任何引用的孤儿密钥。
+	var supersededSecretIDs []string
+	if oldSrcs, err := s.listSourceRecords(inst.Id); err == nil {
+		for _, r := range oldSrcs {
+			if sid := strings.TrimSpace(r.GetString("url_secret")); sid != "" {
+				supersededSecretIDs = append(supersededSecretIDs, sid)
+			}
+			if sid := strings.TrimSpace(r.GetString("headers_secret")); sid != "" {
+				supersededSecretIDs = append(supersededSecretIDs, sid)
+			}
+		}
+	}
+	if oldRPs, err := s.listRuleProviderRecords(inst.Id); err == nil {
+		for _, r := range oldRPs {
+			if sid := strings.TrimSpace(r.GetString("url_secret")); sid != "" {
+				supersededSecretIDs = append(supersededSecretIDs, sid)
+			}
+			if sid := strings.TrimSpace(r.GetString("headers_secret")); sid != "" {
+				supersededSecretIDs = append(supersededSecretIDs, sid)
+			}
+		}
+	}
+
+	// 将导入凭据存入密钥库（kind=proxy），再在单事务内替换该实例在 proxy_* 业务表中的基线数据。
+	sourceURLSecrets := make([]string, len(bundle.Sources))
+	sourceHdrSecrets := make([]string, len(bundle.Sources))
+	for i, src := range bundle.Sources {
+		if src.RawURL != "" {
+			sid, sErr := s.createOrUpdateManagedSecret(ctx, actor, ip, "", "proxy-imp-url-"+src.Name, src.RawURL)
+			if sErr != nil {
+				return nil, fmt.Errorf("store imported source %q url secret: %w", src.Name, sErr)
+			}
+			sourceURLSecrets[i] = sid
+		}
+		if len(src.RawHeaders) > 0 {
+			rawHdr, _ := json.Marshal(src.RawHeaders)
+			sid, sErr := s.createOrUpdateManagedSecret(ctx, actor, ip, "", "proxy-imp-hdr-"+src.Name, string(rawHdr))
+			if sErr != nil {
+				return nil, fmt.Errorf("store imported source %q headers secret: %w", src.Name, sErr)
+			}
+			sourceHdrSecrets[i] = sid
+		}
+	}
+	rpURLSecrets := make([]string, len(bundle.RuleProviders))
+	rpHdrSecrets := make([]string, len(bundle.RuleProviders))
+	for i, rp := range bundle.RuleProviders {
+		if rp.RawURL != "" {
+			sid, sErr := s.createOrUpdateManagedSecret(ctx, actor, ip, "", "proxy-imp-rp-url-"+rp.Name, rp.RawURL)
+			if sErr != nil {
+				return nil, fmt.Errorf("store imported rule-provider %q url secret: %w", rp.Name, sErr)
+			}
+			rpURLSecrets[i] = sid
+		}
+		if len(rp.RawHeaders) > 0 {
+			rawHdr, _ := json.Marshal(rp.RawHeaders)
+			sid, sErr := s.createOrUpdateManagedSecret(ctx, actor, ip, "", "proxy-imp-rp-hdr-"+rp.Name, string(rawHdr))
+			if sErr != nil {
+				return nil, fmt.Errorf("store imported rule-provider %q headers secret: %w", rp.Name, sErr)
+			}
+			rpHdrSecrets[i] = sid
+		}
+	}
+
+	var impRec *core.Record
+	nowStr := s.now().UTC().Format(time.RFC3339)
+
+	if err := s.app.RunInTransaction(func(txApp core.App) error {
+		// 清理该实例原有基线配置（保留历史 proxy_imports 记录以供追溯）
+		if srcCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxySources); err == nil {
+			var oldSrcs []*core.Record
+			if err := txApp.RecordQuery(srcCol).Where(dbx.HashExp{"instance": inst.Id}).All(&oldSrcs); err == nil {
+				if snapCol, sErr := txApp.FindCollectionByNameOrId(migrations.CollectionProxySnapshots); sErr == nil {
+					for _, osr := range oldSrcs {
+						var oldSnaps []*core.Record
+						if err := txApp.RecordQuery(snapCol).Where(dbx.HashExp{"source": osr.Id}).All(&oldSnaps); err == nil {
+							for _, sn := range oldSnaps {
+								if err := txApp.Delete(sn); err != nil {
+									return err
+								}
+							}
+						}
+					}
+				}
+				for _, osr := range oldSrcs {
+					if err := txApp.Delete(osr); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		for _, colName := range []string{
+			migrations.CollectionProxyRules,
+			migrations.CollectionProxyRuleProviders,
+			migrations.CollectionProxyGroups,
+			migrations.CollectionProxyNodesManual,
+		} {
+			col, err := txApp.FindCollectionByNameOrId(colName)
+			if err != nil {
+				return err
+			}
+			var oldRecs []*core.Record
+			if err := txApp.RecordQuery(col).Where(dbx.HashExp{"instance": inst.Id}).All(&oldRecs); err != nil {
+				return err
+			}
+			for _, r := range oldRecs {
+				if err := txApp.Delete(r); err != nil {
+					return err
+				}
+			}
+		}
+
+		// 写入手动节点（加密）
+		mnCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxyNodesManual)
+		if err != nil {
+			return err
+		}
+		for _, mn := range bundle.ManualNodes {
+			rawJSON, err := json.Marshal(mn.Node)
+			if err != nil {
+				return err
+			}
+			rec := core.NewRecord(mnCol)
+			rec.Id = core.GenerateDefaultRandomId()
+			cipher, nonce, keyVer, err := secret.SealRecord(s.masterKey, manualNodeAAD(rec.Id), string(rawJSON))
+			if err != nil {
+				return err
+			}
+			rec.Set("instance", inst.Id)
+			rec.Set("name", mn.Name)
+			rec.Set("definition", cipher)
+			rec.Set("nonce", nonce)
+			rec.Set("key_version", keyVer)
+			rec.Set("order", mn.Order)
+			rec.Set("enabled", true)
+			if err := txApp.Save(rec); err != nil {
+				return err
+			}
+		}
+
+		// 写入来源与 local_file 初始加密快照
+		srcCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxySources)
+		if err != nil {
+			return err
+		}
+		snapCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxySnapshots)
+		if err != nil {
+			return err
+		}
+		for i, src := range bundle.Sources {
+			rec := core.NewRecord(srcCol)
+			rec.Id = core.GenerateDefaultRandomId()
+			rec.Set("instance", inst.Id)
+			rec.Set("name", src.Name)
+			rec.Set("kind", src.Kind)
+			rec.Set("url_secret", sourceURLSecrets[i])
+			rec.Set("headers_secret", sourceHdrSecrets[i])
+			rec.Set("user_agent", DefaultUserAgent)
+			rec.Set("allow_private", false)
+			rec.Set("refresh_interval_sec", DefaultRefreshIntervalSec)
+			rec.Set("rename_rules", []RenameRule{})
+			if src.Kind == SourceKindPassthroughHTTP {
+				rec.Set("raw_options", src.RawOptions)
+			} else {
+				rec.Set("health_check", src.HealthCheck)
+				rec.Set("override", src.Override)
+				rec.Set("local_path", src.LocalPath)
+			}
+			rec.Set("enabled", true)
+			rec.Set("order", src.Order)
+
+			if src.Kind == SourceKindLocalFile && len(src.FileRawBytes) > 0 {
+				snRec := core.NewRecord(snapCol)
+				snRec.Id = core.GenerateDefaultRandomId()
+				cipher, nonce, keyVer, encErr := secret.SealRecord(s.masterKey, proxySnapshotAAD(snRec.Id), string(src.FileRawBytes))
+				if encErr != nil {
+					return encErr
+				}
+				snRec.Set("source", rec.Id)
+				snRec.Set("fetched_at", nowStr)
+				snRec.Set("status", SnapshotStatusOK)
+				snRec.Set("content", cipher)
+				snRec.Set("nonce", nonce)
+				snRec.Set("key_version", keyVer)
+				snRec.Set("sha256", sha256HexBytes(src.FileRawBytes))
+				snRec.Set("node_count", len(src.FileNodes))
+				snRec.Set("parse_warnings", []string{})
+				if err := txApp.Save(snRec); err != nil {
+					return err
+				}
+				rec.Set("last_fetch_at", nowStr)
+				rec.Set("last_success_snapshot", snRec.Id)
+			}
+			if err := txApp.Save(rec); err != nil {
+				return err
+			}
+		}
+
+		// 写入策略组
+		grpCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxyGroups)
+		if err != nil {
+			return err
+		}
+		for _, g := range bundle.Groups {
+			rec := core.NewRecord(grpCol)
+			rec.Set("instance", inst.Id)
+			rec.Set("name", g.Name)
+			rec.Set("type", g.Type)
+			rec.Set("members", nonNilStrings(g.Members))
+			rec.Set("use", nonNilStrings(g.Use))
+			rec.Set("filter", g.Filter)
+			rec.Set("exclude_filter", g.ExcludeFilter)
+			rec.Set("options", g.Options)
+			rec.Set("order", g.Order)
+			if err := txApp.Save(rec); err != nil {
+				return err
+			}
+		}
+
+		// 写入 rule-providers
+		rpCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxyRuleProviders)
+		if err != nil {
+			return err
+		}
+		for i, rp := range bundle.RuleProviders {
+			rec := core.NewRecord(rpCol)
+			rec.Set("instance", inst.Id)
+			rec.Set("name", rp.Name)
+			rec.Set("url_secret", rpURLSecrets[i])
+			rec.Set("headers_secret", rpHdrSecrets[i])
+			rec.Set("definition", rp.Definition)
+			rec.Set("order", rp.Order)
+			if err := txApp.Save(rec); err != nil {
+				return err
+			}
+		}
+
+		// 写入规则
+		ruleCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxyRules)
+		if err != nil {
+			return err
+		}
+		for _, r := range bundle.Rules {
+			rec := core.NewRecord(ruleCol)
+			rec.Set("instance", inst.Id)
+			rec.Set("order", r.Order)
+			rec.Set("raw", r.Raw)
+			rec.Set("enabled", true)
+			if err := txApp.Save(rec); err != nil {
+				return err
+			}
+		}
+
+		// 保存导入时的键序与空键元数据到 mihomo_instances.proxy_import_layout（M4b §4 #1，纯结构不含凭据）。
+		if freshInst, findErr := txApp.FindRecordById(migrations.CollectionMihomoInstances, inst.Id); findErr == nil {
+			freshInst.Set("proxy_import_layout", bundle.Layout)
+			if saveErr := txApp.Save(freshInst); saveErr != nil {
+				return saveErr
+			}
+		}
+
+		// 保存 proxy_imports 报告
+		impCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxyImports)
+		if err != nil {
+			return err
+		}
+		impRec = core.NewRecord(impCol)
+		impRec.Set("instance", inst.Id)
+		impRec.Set("imported_at", nowStr)
+		impRec.Set("source_sha256", bundle.Report.SourceSHA256)
+		impRec.Set("round_trip_ok", bundle.Report.RoundTrip != nil && bundle.Report.RoundTrip.Equivalent)
+		impRec.Set("report", bundle.Report)
+		return txApp.Save(impRec)
+	}); err != nil {
+		return nil, fmt.Errorf("persist imported proxy baseline: %w", err)
+	}
+
+	// M10：事务提交后，必须从数据库重新装配并编译（真实模拟 Apply 写出内容），再与原 config.yaml 做语义往返比较，
+	// 防止 JSON/加密落库过程造成类型或精度失真却误判 round_trip_ok=true（C2）。
+	origFileProviders := make(map[string][]byte)
+	for _, src := range bundle.Sources {
+		if src.Kind == SourceKindLocalFile && len(src.FileRawBytes) > 0 {
+			origFileProviders[src.Name] = src.FileRawBytes
+		}
+	}
+	persistedRT := &RoundTripResult{Equivalent: false}
+	persistedIn, aErr := s.assembleCompileInput(ctx, inst.Id)
+	if aErr != nil {
+		persistedRT.DisallowedDiffs = append(persistedRT.DisallowedDiffs, RoundTripDiffItem{
+			Kind:    "persist_assemble_error",
+			Path:    "$",
+			Message: fmt.Sprintf("assemble compile input from persisted DB failed: %v", aErr),
+		})
+	} else {
+		// 往返比较沿用原文件中的托管块 rule_direct 集合（可能尚未写入 mihomo_managed_entries）。
+		if len(persistedIn.ManagedDirectRules) == 0 && len(bundle.ManagedDirect) > 0 {
+			persistedIn.ManagedDirectRules = bundle.ManagedDirect
+		}
+		persistedCompiled, cErr := Compile(persistedIn)
+		if cErr != nil {
+			persistedRT.DisallowedDiffs = append(persistedRT.DisallowedDiffs, RoundTripDiffItem{
+				Kind:    "persist_compile_error",
+				Path:    "$",
+				Message: fmt.Sprintf("compile from persisted DB failed: %v", cErr),
+			})
+		} else {
+			bundle.Report.CompileWarnings = persistedCompiled.Warnings
+			rt, rtErr := CompareImportRoundTrip(rawCfg, origFileProviders, persistedCompiled, bundle.Report.LostCommentCount)
+			if rtErr != nil {
+				persistedRT.DisallowedDiffs = append(persistedRT.DisallowedDiffs, RoundTripDiffItem{
+					Kind:    "persist_roundtrip_error",
+					Path:    "$",
+					Message: fmt.Sprintf("round-trip comparison from persisted DB failed: %v", rtErr),
+				})
+			} else {
+				persistedRT = rt
+			}
+		}
+	}
+	bundle.Report.RoundTrip = persistedRT
+	impRec.Set("round_trip_ok", persistedRT.Equivalent)
+	impRec.Set("report", bundle.Report)
+	if saveErr := s.app.Save(impRec); saveErr != nil {
+		return nil, fmt.Errorf("update import round-trip result: %w", saveErr)
+	}
+
+	// S4：事务成功提交后，尽力清理不再被任何来源/规则提供者引用的旧孤儿密钥（secretSvc.Delete 内置引用检查保证安全）。
+	if s.secrets != nil && len(supersededSecretIDs) > 0 {
+		seen := make(map[string]bool, len(supersededSecretIDs))
+		for _, sid := range supersededSecretIDs {
+			if seen[sid] {
+				continue
+			}
+			seen[sid] = true
+			_ = s.secrets.Delete(ctx, actor, ip, sid)
+		}
+	}
+
+	// M10：重新导入成功后清空旧的已部署记录引用并删除对应密钥，避免切回 full 模式后下发导入前的旧记录。
+	s.invalidateDeployedArtifactLocked(ctx, actor, ip, inst.Id)
+
+	dto := recordToImportDTO(impRec)
+	if dto.RoundTripOK {
+		s.clearInstanceDirty(inst.Id)
+		s.invalidateDeviceSubCacheForInstance(inst.Id)
+	} else {
+		s.markInstanceModelChanged(inst.Id)
+	}
+	s.recordAudit(ctx, audit.Event{
+		Actor:  actor,
+		Action: "proxy.import",
+		Target: inst.Id,
+		Result: audit.ResultOK,
+		Detail: map[string]any{
+			"import_id":     dto.ID,
+			"source_sha256": dto.SourceSHA256,
+			"round_trip_ok": dto.RoundTripOK,
+			"counts":        bundle.Report.Counts,
+		},
+		IP: ip,
+	})
+	return &dto, nil
+}
+
+func (s *Service) ListImports(_ context.Context, instanceID string) ([]ImportRecordDTO, error) {
+	if _, err := s.findInstance(instanceID); err != nil {
+		return nil, err
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyImports)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).
+		Where(dbx.HashExp{"instance": strings.TrimSpace(instanceID)}).
+		OrderBy("imported_at DESC", "created DESC").
+		Limit(20).
+		All(&recs); err != nil {
+		return nil, err
+	}
+	out := make([]ImportRecordDTO, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, recordToImportDTO(r))
+	}
+	return out, nil
+}
+
+func (s *Service) latestImportRecord(instanceID string) (*core.Record, error) {
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyImports)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).
+		Where(dbx.HashExp{"instance": strings.TrimSpace(instanceID)}).
+		OrderBy("imported_at DESC", "created DESC").
+		Limit(1).
+		All(&recs); err != nil {
+		return nil, err
+	}
+	if len(recs) == 0 {
+		return nil, nil
+	}
+	return recs[0], nil
+}
+
+func recordToImportDTO(r *core.Record) ImportRecordDTO {
+	return ImportRecordDTO{
+		ID:           r.Id,
+		Instance:     r.GetString("instance"),
+		ImportedAt:   r.GetString("imported_at"),
+		SourceSHA256: r.GetString("source_sha256"),
+		RoundTripOK:  r.GetBool("round_trip_ok"),
+		Report:       decodeJSONField[*ImportReport](r, "report"),
+		Created:      r.GetString("created"),
+	}
+}

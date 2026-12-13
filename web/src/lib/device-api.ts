@@ -1,48 +1,9 @@
-import { APIError, getStoredToken } from "./api";
+import { request as apiRequest } from "./http-client";
 import type {
   DeviceAdapterStatusDTO,
   DeviceDTO,
   DeviceKind,
 } from "./traffic-types";
-
-async function apiRequest<T>(
-  path: string,
-  options: RequestInit = {},
-): Promise<T> {
-  const headers = new Headers(options.headers);
-  if (
-    options.body !== undefined &&
-    !(options.body instanceof FormData) &&
-    !headers.has("Content-Type")
-  ) {
-    headers.set("Content-Type", "application/json");
-  }
-  const token = getStoredToken();
-  if (token && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-  const res = await fetch(path, { ...options, headers });
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  const text = await res.text();
-  let data: Record<string, unknown> | undefined;
-  if (text) {
-    try {
-      data = JSON.parse(text) as Record<string, unknown>;
-    } catch {
-      // ignore non-JSON body
-    }
-  }
-  if (!res.ok) {
-    const msg =
-      (typeof data?.message === "string" && data.message) ||
-      text ||
-      `HTTP ${res.status}`;
-    throw new APIError(msg, res.status, undefined, data);
-  }
-  return (data ?? undefined) as T;
-}
 
 export interface DeviceObservationDTO {
   id: string;

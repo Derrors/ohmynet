@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/geoip"
@@ -125,9 +126,7 @@ type Service struct {
 	inboundTunnelSrc InboundTunnelDrainSource
 	inboundLabels    InboundLabelResolver
 
-	inboundLoopMu sync.Mutex
-	inboundCancel context.CancelFunc
-	inboundDone   chan struct{}
+	inboundRunner schedule.Runner
 
 	db        *storage.DB
 	writer    *writer.Writer
@@ -597,6 +596,31 @@ func (s *Service) GetSettings() SettingsResponse {
 		Settings:    cfg.maskedForResponse(),
 		GeoIPStatus: s.geo.Status(),
 	}
+}
+
+// FindSecretReferences 返回引用指定 secretID 的流量/GeoIP 设置项（匹配 secret.RefChecker），
+// 防止正在使用的 MaxMind License Key 在密钥库中被误删。
+func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]string, error) {
+	sid := strings.TrimSpace(secretID)
+	if sid == "" {
+		return nil, nil
+	}
+	s.settingsMu.RLock()
+	currentRef := strings.TrimSpace(s.settings.GeoIPMaxMindLicenseSecret)
+	s.settingsMu.RUnlock()
+	if currentRef == sid {
+		return []string{"traffic_settings:geoip_maxmind_license_secret"}, nil
+	}
+	if s.app != nil {
+		stored, found, err := settings.Get[Settings](s.app, SettingsKey)
+		if err != nil {
+			return nil, err
+		}
+		if found && strings.TrimSpace(stored.GeoIPMaxMindLicenseSecret) == sid {
+			return []string{"traffic_settings:geoip_maxmind_license_secret"}, nil
+		}
+	}
+	return nil, nil
 }
 
 // UpdateSettings 校验、持久化并热应用流量与 GeoIP 设置，同时写入审计日志。

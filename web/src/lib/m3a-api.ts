@@ -1,48 +1,4 @@
-import { APIError, getStoredToken } from "./api";
-
-async function m3aRequest<T>(
-  path: string,
-  options: RequestInit = {},
-): Promise<T> {
-  const headers = new Headers(options.headers);
-  if (
-    options.body !== undefined &&
-    !(options.body instanceof FormData) &&
-    !headers.has("Content-Type")
-  ) {
-    headers.set("Content-Type", "application/json");
-  }
-  const token = getStoredToken();
-  if (token && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-
-  const res = await fetch(path, { ...options, headers });
-  if (res.status === 204) {
-    return undefined as T;
-  }
-
-  const text = await res.text();
-  let parsed: unknown = null;
-  if (text) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = { message: text };
-    }
-  }
-
-  if (!res.ok) {
-    const obj = (parsed ?? {}) as Record<string, unknown>;
-    const msg =
-      (typeof obj.message === "string" && obj.message) ||
-      (typeof obj.error === "string" && obj.error) ||
-      `HTTP ${res.status}`;
-    throw new APIError(msg, res.status, undefined, obj);
-  }
-
-  return parsed as T;
-}
+import { APIError, request as m3aRequest } from "./http-client";
 
 // ---------- Shared Structured Warnings (M3a M13) ----------
 

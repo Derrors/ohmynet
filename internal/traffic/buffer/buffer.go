@@ -51,19 +51,44 @@ type CommitAwareWriter interface {
 	WriteCountryBatchWithCommit(ctx context.Context, instanceID string, updates []writer.CountryUpdate, commitFn func(commit func() error) error) error
 }
 
+// DefaultMaxGeoQueueSize 为待刷盘国家增量缓冲的硬容量上限（按分钟 × 国家合并后的最大条目数），
+// 防止慢速 GeoIP 源或扫描风暴导致内存无界增长。
+const DefaultMaxGeoQueueSize = 4096
+
 // BatchBuffer 在内存中按分钟桶与全维度键聚合待刷盘的流量增量与国家增量。
 // 刷盘时使用 swap-and-restore：若落库事务失败，未提交的批次会无损合并回内存缓冲，等待下次重试。
 type BatchBuffer struct {
-	mu       sync.Mutex
-	entries  map[string]writer.TrafficUpdate
-	geoQueue []GeoResult
+	mu            sync.Mutex
+	entries       map[string]writer.TrafficUpdate
+	geoQueue      map[string]GeoResult
+	maxGeoEntries int
+	geoDropped    int64
 }
 
 // New 创建空批量缓冲器。
 func New() *BatchBuffer {
 	return &BatchBuffer{
-		entries: make(map[string]writer.TrafficUpdate),
+		entries:       make(map[string]writer.TrafficUpdate),
+		geoQueue:      make(map[string]GeoResult),
+		maxGeoEntries: DefaultMaxGeoQueueSize,
 	}
+}
+
+// SetMaxGeoQueueSize 配置国家增量缓冲的硬容量上限（主要用于单元测试）。
+func (b *BatchBuffer) SetMaxGeoQueueSize(n int) {
+	if n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.maxGeoEntries = n
+	b.mu.Unlock()
+}
+
+// GeoDropped 返回因触发国家队列硬上限而被丢弃的新增条目数。
+func (b *BatchBuffer) GeoDropped() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.geoDropped
 }
 
 // Add 将一条流量增量合并进缓冲。
@@ -115,22 +140,79 @@ func (b *BatchBuffer) mergeLocked(key string, upd writer.TrafficUpdate) {
 	b.entries[key] = cp
 }
 
-// AddGeoResult 将一条 GeoIP 异步查询结果加入待刷盘国家队列。
+// AddGeoResult 将一条 GeoIP 异步查询结果按「分钟 × 国家」合并加入待刷盘国家队列（有界）。
 func (b *BatchBuffer) AddGeoResult(res GeoResult) {
 	b.AddGeoResultWithHook(res, nil)
 }
 
-// AddGeoResultWithHook 在持有缓冲锁期间写入国家维度增量并执行可选同步回调。
+// AddGeoResultWithHook 在持有缓冲锁期间合并写入国家维度增量并执行可选同步回调；
+// 当队列达到硬容量上限且为新键时丢弃并返回，不触发 onAdded 以保持实时视图一致。
 func (b *BatchBuffer) AddGeoResultWithHook(res GeoResult, onAdded func(GeoResult)) {
 	if res.Geo == nil {
 		return
 	}
 	b.mu.Lock()
-	b.geoQueue = append(b.geoQueue, res)
-	if onAdded != nil {
+	accepted := b.mergeGeoLocked(res)
+	if accepted && onAdded != nil {
 		onAdded(res)
 	}
 	b.mu.Unlock()
+}
+
+func (b *BatchBuffer) mergeGeoLocked(res GeoResult) bool {
+	if res.Geo == nil {
+		return false
+	}
+	tsMS := res.TimestampMS
+	if tsMS <= 0 {
+		tsMS = time.Now().UTC().UnixMilli()
+		res.TimestampMS = tsMS
+	}
+	if res.Connections < 0 {
+		res.Connections = 0
+	}
+	country := res.Geo.Country
+	if country == "" {
+		country = "Unknown"
+	}
+	countryName := res.Geo.CountryName
+	if countryName == "" {
+		countryName = country
+	}
+	continent := res.Geo.Continent
+	if continent == "" {
+		continent = "Unknown"
+	}
+	minuteKey := normalize.ToMinuteKey(time.UnixMilli(tsMS).UTC())
+	key := makeEntryKey(minuteKey, country)
+
+	if existing, ok := b.geoQueue[key]; ok {
+		existing.Upload += res.Upload
+		existing.Download += res.Download
+		existing.Connections += res.Connections
+		if tsMS > existing.TimestampMS {
+			existing.TimestampMS = tsMS
+		}
+		b.geoQueue[key] = existing
+		return true
+	}
+
+	limit := b.maxGeoEntries
+	if limit <= 0 {
+		limit = DefaultMaxGeoQueueSize
+	}
+	if len(b.geoQueue) >= limit {
+		b.geoDropped++
+		return false
+	}
+
+	locCopy := *res.Geo
+	locCopy.Country = country
+	locCopy.CountryName = countryName
+	locCopy.Continent = continent
+	res.Geo = &locCopy
+	b.geoQueue[key] = res
+	return true
 }
 
 // Size 返回当前待刷盘流量聚合条目数。
@@ -158,7 +240,7 @@ func (b *BatchBuffer) HasPending() bool {
 func (b *BatchBuffer) Clear() {
 	b.mu.Lock()
 	b.entries = make(map[string]writer.TrafficUpdate)
-	b.geoQueue = nil
+	b.geoQueue = make(map[string]GeoResult)
 	b.mu.Unlock()
 }
 
@@ -190,7 +272,10 @@ func (b *BatchBuffer) fireCountryCommitted(cb func(remaining []GeoResult)) {
 	b.mu.Lock()
 	var remaining []GeoResult
 	if len(b.geoQueue) > 0 {
-		remaining = append([]GeoResult(nil), b.geoQueue...)
+		remaining = make([]GeoResult, 0, len(b.geoQueue))
+		for _, g := range b.geoQueue {
+			remaining = append(remaining, g)
+		}
 	}
 	cb(remaining)
 	b.mu.Unlock()
@@ -211,7 +296,7 @@ func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, insta
 	}
 	takenGeo := b.geoQueue
 	if len(takenGeo) > 0 {
-		b.geoQueue = nil
+		b.geoQueue = make(map[string]GeoResult)
 	}
 	b.mu.Unlock()
 
@@ -345,9 +430,11 @@ func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, insta
 			if err != nil {
 				out.CountryOK = false
 				out.CountryErr = err
-				// 国家落库失败：把原批次放回队列头部保留等待下次重试。
+				// 国家落库失败：按同一硬上限合并回缓冲等待下次重试。
 				b.mu.Lock()
-				b.geoQueue = append(takenGeo, b.geoQueue...)
+				for _, g := range takenGeo {
+					b.mergeGeoLocked(g)
+				}
 				b.mu.Unlock()
 			} else if !hookRan && hooks.OnCountryCommitted != nil {
 				if hooks.CommitLock != nil {

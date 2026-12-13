@@ -250,9 +250,18 @@ func (e *Engine) DrainInboundStats() []InboundTunnelDelta {
 	return e.inboundRegistry.SwapDeltas()
 }
 
-// MarkServerDeleted 在 frp_server 被删除后标记其计数桶，使其残留增量在下一次刷盘后丢弃回收（M7 D3 §4.4）。
+// MarkServerDeleted 在 frp_server 被删除后标记其计数桶，并解除日志路由器与凭据脱敏映射，避免删建循环导致内存堆积（M7 D3 §4.4）。
 func (e *Engine) MarkServerDeleted(serverID string) {
-	if e == nil || e.inboundRegistry == nil {
+	if e == nil {
+		return
+	}
+	e.sinkMu.Lock()
+	sink := e.logSink
+	e.sinkMu.Unlock()
+	if sink != nil {
+		logRouter.unbindServer(serverID, sink)
+	}
+	if e.inboundRegistry == nil {
 		return
 	}
 	unbindServerInboundRegistry(serverID, e.inboundRegistry)
@@ -576,8 +585,27 @@ func (e *Engine) RequestReload(serverID string) {
 	}
 	var timer *time.Timer
 	timer = time.AfterFunc(e.reloadDelay, func() {
+		e.obsMu.Lock()
+		if e.observerClosed {
+			e.obsMu.Unlock()
+			return
+		}
+		e.observerWG.Add(1)
+		e.observerInFlight[serverID]++
+		e.obsMu.Unlock()
+		defer func() {
+			e.obsMu.Lock()
+			if e.observerInFlight[serverID] <= 1 {
+				delete(e.observerInFlight, serverID)
+			} else {
+				e.observerInFlight[serverID]--
+			}
+			e.obsMu.Unlock()
+			e.observerWG.Done()
+		}()
+
 		e.mu.Lock()
-		if e.reloadTimers[serverID] != timer || e.instances[serverID] != inst {
+		if e.reloadTimers[serverID] != timer || e.instances[serverID] != inst || e.closing {
 			e.mu.Unlock()
 			return
 		}

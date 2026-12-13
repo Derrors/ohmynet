@@ -144,24 +144,50 @@ func (s *Service) Stop() {
 
 // NotifySecretChanged 在密钥元数据（如 kind）或密文变更时通知引用该密钥的 mihomo 实例立即重连（R2）。
 func (s *Service) NotifySecretChanged(secretID string) {
+	ids := s.InstanceIDsBySecret(secretID)
+	for _, id := range ids {
+		if s.gwCache != nil {
+			s.gwCache.invalidateInstance(id)
+		}
+		if s.hub != nil {
+			s.hub.NotifyInstanceChanged(id)
+		}
+	}
+}
+
+// InstanceIDsBySecret 返回所有引用了指定密钥 ID 的 mihomo 实例 ID（供组合根钩子联动日志 Hub，避免跨模块查表）。
+func (s *Service) InstanceIDsBySecret(secretID string) []string {
 	secretID = strings.TrimSpace(secretID)
-	if secretID == "" || s.app == nil || s.hub == nil {
-		return
+	if secretID == "" || s.app == nil {
+		return nil
 	}
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
 	if err != nil {
-		return
+		return nil
 	}
 	var recs []*core.Record
 	if err := s.app.RecordQuery(col).Where(dbx.HashExp{"secret": secretID}).All(&recs); err != nil {
-		return
+		return nil
 	}
+	ids := make([]string, 0, len(recs))
 	for _, r := range recs {
-		if s.gwCache != nil {
-			s.gwCache.invalidateInstance(r.Id)
-		}
-		s.hub.NotifyInstanceChanged(r.Id)
+		ids = append(ids, r.Id)
 	}
+	return ids
+}
+
+// ClearImportLayout 清空指定 mihomo 实例的 proxy_import_layout 字段（供 proxy 模块经由组合根回调调用，遵循表归属边界）。
+func (s *Service) ClearImportLayout(instanceID string) error {
+	id := strings.TrimSpace(instanceID)
+	if id == "" || s.app == nil {
+		return nil
+	}
+	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	if err != nil || rec == nil {
+		return nil
+	}
+	rec.Set("proxy_import_layout", "")
+	return s.app.Save(rec)
 }
 
 // FindSecretReferences 返回所有引用了指定密钥 ID 的 mihomo 实例名称（供 secret.Service 删除前检查，S13）。

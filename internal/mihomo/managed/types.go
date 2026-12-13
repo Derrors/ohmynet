@@ -8,16 +8,18 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+
+	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 )
 
 const (
 	// ModuleName 为 Reconciler 路由、密钥库作用域与快照归属使用的模块标识。
 	ModuleName = "mihomo_config"
 
-	// 托管条目类型枚举。
-	KindRuleDirect   = "rule_direct"
-	KindFakeIPFilter = "fake_ip_filter"
-	KindRouteExclude = "route_exclude"
+	// 托管条目类型枚举（复用 managedspec 唯一来源）。
+	KindRuleDirect   = managedspec.KindRuleDirect
+	KindFakeIPFilter = managedspec.KindFakeIPFilter
+	KindRouteExclude = managedspec.KindRouteExclude
 
 	// 托管行尾标记前缀。
 	ManagedMarkerPrefix = "# ohmynet:managed"
@@ -76,11 +78,8 @@ const (
 	ErrCodeManualRollbackExternalEdit = "mihomo.manual_rollback_external_edit"
 )
 
-// WarningItem 表示带告警码与参数的结构化告警（供前端按 locale 翻译，M13）。
-type WarningItem struct {
-	Code   string         `json:"code"`
-	Params map[string]any `json:"params,omitempty"`
-}
+// WarningItem 表示带告警码与参数的结构化告警（复用 managedspec 唯一定义）。
+type WarningItem = managedspec.WarningItem
 
 // FormatPlanWarns 将结构化告警转成仅含告警码与参数的纯文本列表（用于 reconciler.Plan.Warns）。
 func FormatPlanWarns(items []WarningItem) []string {

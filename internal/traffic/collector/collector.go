@@ -33,9 +33,10 @@ const (
 	// DefaultMaxActiveConnections 为单实例活动连接跟踪表上限保护，防止异常网关撑爆内存。
 	DefaultMaxActiveConnections = 50_000
 
-	defaultGeoConcurrency = 32
-	defaultGeoTimeout     = 5 * time.Second
-	defaultGeoDrainWait   = 2 * time.Second
+	defaultGeoWorkers    = 4
+	defaultMaxGeoPending = 2048
+	defaultGeoTimeout    = 5 * time.Second
+	defaultGeoDrainWait  = 2 * time.Second
 )
 
 // Subscription 抽象来自 mihomo Hub 的单实例 /connections 快照订阅接口。
@@ -67,6 +68,8 @@ type Options struct {
 	PruneInterval          time.Duration
 	BroadcastThrottle      time.Duration
 	MaxActiveConnections   int
+	GeoWorkers             int
+	MaxGeoPending          int
 }
 
 // Status 描述单个实例采集器的运行时状态与关键指标。
@@ -111,6 +114,14 @@ type geoTrafficAgg struct {
 	upload      int64
 	download    int64
 	connections int64
+}
+
+type geoPendingJob struct {
+	ip          string
+	upload      int64
+	download    int64
+	connections int64
+	tsMS        int64
 }
 
 // Collector 消费单个 mihomo 实例的 /connections 快照流，计算每条连接增量、写入实时视图与批量缓冲并定时落库。
@@ -160,10 +171,22 @@ type Collector struct {
 	stopCh       chan struct{}
 	flushTrigger chan struct{}
 	loopWG       sync.WaitGroup
-	geoCtx       context.Context
-	geoCancel    context.CancelFunc
-	geoSem       chan struct{}
-	geoWG        sync.WaitGroup
+
+	// 有界固定 GeoIP 工作池与去重合并队列，替代每 IP 无界启动 goroutine。
+	geoWorkers        int
+	maxGeoPending     int
+	geoCtx            context.Context
+	geoCancel         context.CancelFunc
+	geoQueueMu        sync.Mutex
+	geoPending        map[string]*geoPendingJob
+	geoOrder          []string
+	geoWake           chan struct{}
+	geoDrainCh        chan struct{}
+	geoInFlight       int
+	geoWorkersStarted bool
+	geoClosed         bool
+	geoDropped        atomic.Int64
+	geoWorkerWG       sync.WaitGroup
 }
 
 // New 创建实例级流量采集器。
@@ -204,6 +227,14 @@ func New(opts Options) *Collector {
 	if maxConns <= 0 {
 		maxConns = DefaultMaxActiveConnections
 	}
+	geoWorkers := opts.GeoWorkers
+	if geoWorkers <= 0 {
+		geoWorkers = defaultGeoWorkers
+	}
+	maxGeoPending := opts.MaxGeoPending
+	if maxGeoPending <= 0 {
+		maxGeoPending = defaultMaxGeoPending
+	}
 
 	nowMS := clock().UTC().UnixMilli()
 	geoCtx, geoCancel := context.WithCancel(context.Background())
@@ -230,9 +261,12 @@ func New(opts Options) *Collector {
 		startedAtMS:            nowMS,
 		lastSnapshotAtMS:       nowMS,
 		flushTrigger:           make(chan struct{}, 1),
+		geoWorkers:             geoWorkers,
+		maxGeoPending:          maxGeoPending,
 		geoCtx:                 geoCtx,
 		geoCancel:              geoCancel,
-		geoSem:                 make(chan struct{}, defaultGeoConcurrency),
+		geoPending:             make(map[string]*geoPendingJob),
+		geoWake:                make(chan struct{}, geoWorkers),
 	}
 	c.lastFlushErr.Store("")
 	return c
@@ -318,12 +352,27 @@ func (c *Collector) Stop(ctx context.Context) buffer.FlushOutcome {
 		c.loopWG.Wait()
 	}
 
-	// 短暂等待在途 GeoIP 查询完成后取消剩余慢请求。
-	drainCtx, cancelDrain := context.WithTimeout(ctx, defaultGeoDrainWait)
+	// 短暂等待在途与排队的 GeoIP 查询完成后，关闭工作池并取消剩余慢请求。
+	drainBase := ctx
+	if drainBase == nil {
+		drainBase = context.Background()
+	}
+	drainCtx, cancelDrain := context.WithTimeout(drainBase, defaultGeoDrainWait)
 	_ = c.WaitGeo(drainCtx)
 	cancelDrain()
+
+	c.geoQueueMu.Lock()
+	c.geoClosed = true
+	c.geoPending = nil
+	c.geoOrder = nil
+	if c.geoDrainCh != nil && c.geoInFlight == 0 {
+		close(c.geoDrainCh)
+		c.geoDrainCh = nil
+	}
+	c.geoQueueMu.Unlock()
+
 	c.geoCancel()
-	c.geoWG.Wait()
+	c.geoWorkerWG.Wait()
 
 	// 确保最终刷盘有独立超时，即使外层 ctx 即将到期。
 	flushCtx := ctx
@@ -340,15 +389,27 @@ func (c *Collector) ClearRuntimeState() {
 	c.batchBuffer.Clear()
 }
 
-// WaitGeo 等待所有已派发的异步 GeoIP 查询完成（或 ctx 超时）。
+// GeoDropped 返回因 GeoIP 待查队列达到硬上限而被丢弃的新增 IP 查询次数。
+func (c *Collector) GeoDropped() int64 {
+	return c.geoDropped.Load()
+}
+
+// WaitGeo 等待所有已派发的异步 GeoIP 查询（队列 + 在途）完成或 ctx 超时。
 func (c *Collector) WaitGeo(ctx context.Context) error {
-	done := make(chan struct{})
-	go func() {
-		c.geoWG.Wait()
-		close(done)
-	}()
+	c.geoQueueMu.Lock()
+	if len(c.geoPending) == 0 && c.geoInFlight == 0 {
+		c.geoQueueMu.Unlock()
+		return nil
+	}
+	ch := c.geoDrainCh
+	if ch == nil {
+		ch = make(chan struct{})
+		c.geoDrainCh = ch
+	}
+	c.geoQueueMu.Unlock()
+
 	select {
-	case <-done:
+	case <-ch:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -570,13 +631,21 @@ func (c *Collector) recordCapacityEvictedLocked(connID string) {
 	seq := c.evictedSeq
 	c.evictedIDs[connID] = seq
 	c.evictedOrder = append(c.evictedOrder, evictedEntry{id: connID, seq: seq})
+	popped := false
 	for len(c.evictedOrder) > c.maxActiveConnections {
 		drop := c.evictedOrder[0]
+		c.evictedOrder[0] = evictedEntry{}
 		c.evictedOrder = c.evictedOrder[1:]
+		popped = true
 		// 仅当 FIFO 头部条目仍是该 ID 的最新驱逐代数时才移除，防止重复驱逐时旧条目误删新记录（R2 S4）。
 		if cur, ok := c.evictedIDs[drop.id]; ok && cur == drop.seq {
 			delete(c.evictedIDs, drop.id)
 		}
+	}
+	if popped && cap(c.evictedOrder) > 64 && len(c.evictedOrder)*2 < cap(c.evictedOrder) {
+		compacted := make([]evictedEntry, len(c.evictedOrder), len(c.evictedOrder)+1)
+		copy(compacted, c.evictedOrder)
+		c.evictedOrder = compacted
 	}
 }
 
@@ -643,46 +712,152 @@ func addGeoAgg(m map[string]*geoTrafficAgg, ip string, up, down, conns int64) {
 }
 
 func (c *Collector) dispatchGeoLookups(batch map[string]*geoTrafficAgg, nowMS int64) {
+	if len(batch) == 0 || c.geoLookup == nil {
+		return
+	}
+
+	c.geoQueueMu.Lock()
+	if c.geoClosed || c.geoCtx.Err() != nil {
+		c.geoQueueMu.Unlock()
+		return
+	}
+	if !c.geoWorkersStarted {
+		c.geoWorkersStarted = true
+		for i := 0; i < c.geoWorkers; i++ {
+			c.geoWorkerWG.Add(1)
+			go c.runGeoWorker()
+		}
+	}
+	if c.geoPending == nil {
+		c.geoPending = make(map[string]*geoPendingJob)
+	}
+
+	enqueued := 0
 	for ip, agg := range batch {
-		if c.geoCtx.Err() != nil {
+		if existing, ok := c.geoPending[ip]; ok {
+			// 同 IP 仍在等待队列中：直接原地合并流量增量，不额外占槽位。
+			existing.upload += agg.upload
+			existing.download += agg.download
+			existing.connections += agg.connections
+			if nowMS > existing.tsMS {
+				existing.tsMS = nowMS
+			}
+			continue
+		}
+		if len(c.geoPending) >= c.maxGeoPending {
+			c.geoDropped.Add(1)
+			continue
+		}
+		c.geoPending[ip] = &geoPendingJob{
+			ip:          ip,
+			upload:      agg.upload,
+			download:    agg.download,
+			connections: agg.connections,
+			tsMS:        nowMS,
+		}
+		c.geoOrder = append(c.geoOrder, ip)
+		enqueued++
+	}
+	if len(c.geoPending) > 0 && c.geoDrainCh == nil {
+		c.geoDrainCh = make(chan struct{})
+	}
+	c.geoQueueMu.Unlock()
+
+	wakeN := enqueued
+	if wakeN > c.geoWorkers {
+		wakeN = c.geoWorkers
+	}
+	for i := 0; i < wakeN; i++ {
+		select {
+		case c.geoWake <- struct{}{}:
+		default:
 			return
 		}
-		targetIP := ip
-		traffic := *agg
-		c.geoWG.Add(1)
-		go func() {
-			defer c.geoWG.Done()
+	}
+}
+
+func (c *Collector) runGeoWorker() {
+	defer c.geoWorkerWG.Done()
+	for {
+		job, ok := c.popGeoJob()
+		if !ok {
 			select {
-			case c.geoSem <- struct{}{}:
-				defer func() { <-c.geoSem }()
 			case <-c.geoCtx.Done():
 				return
+			case <-c.geoWake:
+				continue
 			}
-
-			lookupCtx, cancel := context.WithTimeout(c.geoCtx, defaultGeoTimeout)
-			loc, err := c.geoLookup.Lookup(lookupCtx, targetIP)
-			cancel()
-			if err != nil || loc == nil {
-				return
-			}
-
-			res := buffer.GeoResult{
-				IP:          targetIP,
-				Geo:         loc,
-				Upload:      traffic.upload,
-				Download:    traffic.download,
-				Connections: traffic.connections,
-				TimestampMS: nowMS,
-			}
-			var onAdded func(buffer.GeoResult)
-			if c.realtime != nil {
-				onAdded = func(g buffer.GeoResult) {
-					c.realtime.RecordCountryTraffic(c.instanceID, g.Geo, g.Upload, g.Download, g.Connections, g.TimestampMS)
-				}
-			}
-			c.batchBuffer.AddGeoResultWithHook(res, onAdded)
-		}()
+		}
+		c.executeGeoJob(job)
+		c.finishGeoJob()
 	}
+}
+
+func (c *Collector) popGeoJob() (geoPendingJob, bool) {
+	c.geoQueueMu.Lock()
+	defer c.geoQueueMu.Unlock()
+
+	for len(c.geoOrder) > 0 {
+		if c.geoClosed {
+			return geoPendingJob{}, false
+		}
+		ip := c.geoOrder[0]
+		c.geoOrder[0] = ""
+		c.geoOrder = c.geoOrder[1:]
+		if len(c.geoOrder) == 0 {
+			c.geoOrder = nil
+		} else if cap(c.geoOrder) > 64 && len(c.geoOrder)*2 < cap(c.geoOrder) {
+			compacted := make([]string, len(c.geoOrder))
+			copy(compacted, c.geoOrder)
+			c.geoOrder = compacted
+		}
+		job := c.geoPending[ip]
+		if job == nil {
+			continue
+		}
+		delete(c.geoPending, ip)
+		c.geoInFlight++
+		return *job, true
+	}
+	return geoPendingJob{}, false
+}
+
+func (c *Collector) executeGeoJob(job geoPendingJob) {
+	if c.geoCtx.Err() != nil {
+		return
+	}
+	lookupCtx, cancel := context.WithTimeout(c.geoCtx, defaultGeoTimeout)
+	loc, err := c.geoLookup.Lookup(lookupCtx, job.ip)
+	cancel()
+	if err != nil || loc == nil {
+		return
+	}
+
+	res := buffer.GeoResult{
+		IP:          job.ip,
+		Geo:         loc,
+		Upload:      job.upload,
+		Download:    job.download,
+		Connections: job.connections,
+		TimestampMS: job.tsMS,
+	}
+	var onAdded func(buffer.GeoResult)
+	if c.realtime != nil {
+		onAdded = func(g buffer.GeoResult) {
+			c.realtime.RecordCountryTraffic(c.instanceID, g.Geo, g.Upload, g.Download, g.Connections, g.TimestampMS)
+		}
+	}
+	c.batchBuffer.AddGeoResultWithHook(res, onAdded)
+}
+
+func (c *Collector) finishGeoJob() {
+	c.geoQueueMu.Lock()
+	c.geoInFlight--
+	if len(c.geoPending) == 0 && c.geoInFlight == 0 && c.geoDrainCh != nil {
+		close(c.geoDrainCh)
+		c.geoDrainCh = nil
+	}
+	c.geoQueueMu.Unlock()
 }
 
 func (c *Collector) triggerAsyncFlush() {

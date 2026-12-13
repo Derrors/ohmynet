@@ -11,8 +11,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/upnp"
 )
 
 const (
@@ -72,15 +72,15 @@ type EchoQuerier interface {
 // Resolver 负责解析所有支持的 IP 来源并执行公网地址校验。
 type Resolver struct {
 	netMgr *netx.Manager
-	upnp   netdiag.UPnPClient
+	upnp   upnp.Client
 	echo   EchoQuerier
 }
 
 // NewResolver 创建 IP 来源解析器。
-func NewResolver(netMgr *netx.Manager, upnp netdiag.UPnPClient, echo EchoQuerier) *Resolver {
+func NewResolver(netMgr *netx.Manager, upnpClient upnp.Client, echo EchoQuerier) *Resolver {
 	return &Resolver{
 		netMgr: netMgr,
-		upnp:   upnp,
+		upnp:   upnpClient,
 		echo:   echo,
 	}
 }

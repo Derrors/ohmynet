@@ -23,6 +23,9 @@ import {
 import type { InboundGranularity } from "@/lib/traffic-types";
 import { formatBytes, formatNumber, parseApiTimestamp } from "@/lib/utils";
 
+const INBOUND_CHART_MARGIN = { top: 8, right: 12, left: 0, bottom: 0 };
+const INBOUND_AXIS_TICK = { fontSize: 11 };
+
 function formatAxisTime(raw: string, granularity: InboundGranularity): string {
   const date = parseApiTimestamp(raw);
   if (Number.isNaN(date.getTime())) return raw;
@@ -171,7 +174,7 @@ export function InboundTrendChartCard({
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart
                 data={filledData}
-                margin={{ top: 8, right: 12, left: 0, bottom: 0 }}
+                margin={INBOUND_CHART_MARGIN}
               >
                 <CartesianGrid
                   strokeDasharray="3 3"
@@ -179,12 +182,12 @@ export function InboundTrendChartCard({
                 />
                 <XAxis
                   dataKey="time"
-                  tick={{ fontSize: 11 }}
+                  tick={INBOUND_AXIS_TICK}
                   tickFormatter={(v: string) => formatAxisTime(v, granularity)}
                   minTickGap={24}
                 />
                 <YAxis
-                  tick={{ fontSize: 11 }}
+                  tick={INBOUND_AXIS_TICK}
                   tickFormatter={(v: number) => formatBytes(v, 0)}
                   width={64}
                 />

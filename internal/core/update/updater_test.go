@@ -912,3 +912,126 @@ func TestDrainPendingAuditsConcurrentNoDuplicatesAndNoLostAppends(t *testing.T) 
 		}
 	})
 }
+
+func TestRestoreSnapshotProtectedFromPruneAndAtomicOnFailure(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	dataDir := t.TempDir()
+	seedTestDataDir(t, dataDir, 1, "1700000015_m6c_mcp.go")
+	binPath := filepath.Join(t.TempDir(), "ohmynet")
+	_ = os.WriteFile(binPath, []byte("ohmynet-v0.3.0"), 0o755)
+
+	// Create 2 prior snapshots (MaxRetainedSnapshots = 2): snap1 (oldest, v1 schema) and snap2 (newer, v2 schema)
+	t1 := time.Date(2026, 12, 13, 1, 0, 0, 0, time.UTC)
+	snap1, err := CreateSnapshot(context.Background(), dataDir, "v0.1.0", t1, func(string) (uint64, error) { return 1 << 30, nil })
+	if err != nil {
+		t.Fatalf("create snap1: %v", err)
+	}
+
+	// Mutate DB to newer schema v2 and take snap2
+	_ = os.Remove(filepath.Join(dataDir, "traffic.db"))
+	_ = os.RemoveAll(filepath.Join(dataDir, "pb_data"))
+	seedTestDataDir(t, dataDir, 2, "1700000016_m7_mihomo_sample_interval.go")
+	t2 := time.Date(2026, 12, 13, 2, 0, 0, 0, time.UTC)
+	_, err = CreateSnapshot(context.Background(), dataDir, "v0.2.0", t2, func(string) (uint64, error) { return 1 << 30, nil })
+	if err != nil {
+		t.Fatalf("create snap2: %v", err)
+	}
+
+	// Downgrade from v0.3.0 -> v0.1.0 explicitly requesting the OLDEST snapshot (snap1).
+	// Before M9 P0 fix, CreateSnapshot inside Apply pruned snap1 before RestoreSnapshot ran!
+	v1Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.1.0", "linux_amd64", 1, "1700000015", "", []byte("ohmynet-v0.1.0"))
+	mgr := &fakeServiceManager{}
+	u := newTestUpdater(t, pub, dataDir, binPath, mgr)
+	u.CurrentVersion = "v0.3.0"
+	u.Now = func() time.Time { return time.Date(2026, 12, 13, 3, 0, 0, 0, time.UTC) }
+
+	res, err := u.Apply(context.Background(), ApplyOptions{
+		FromDir:         v1Dir,
+		Version:         "v0.1.0",
+		AllowDowngrade:  true,
+		RestoreSnapshot: snap1.ID,
+	})
+	if err != nil {
+		t.Fatalf("expected downgrade with oldest --restore-snapshot %s to succeed, got: %v", snap1.ID, err)
+	}
+	if res.ToVersion != "v0.1.0" {
+		t.Fatalf("unexpected ToVersion: %+v", res)
+	}
+	schemaAfter, _, err := ReadDataDirSchema(dataDir)
+	if err != nil || schemaAfter != 1 {
+		t.Fatalf("expected traffic_db_schema restored to 1, got %d (err=%v)", schemaAfter, err)
+	}
+
+	// Now verify atomic RestoreSnapshot: corrupt a snapshot by deleting its pb_data dir while meta claims HasPBData=true.
+	badSnapDir := filepath.Join(dataDir, SnapshotsDirName, res.SnapshotID)
+	_ = os.RemoveAll(filepath.Join(badSnapDir, "pb_data"))
+	beforeTraffic, err := os.ReadFile(filepath.Join(dataDir, "traffic.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := RestoreSnapshot(dataDir, res.SnapshotID); err == nil {
+		t.Fatal("expected RestoreSnapshot to fail when pb_data is missing in snapshot")
+	}
+	afterTraffic, err := os.ReadFile(filepath.Join(dataDir, "traffic.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(beforeTraffic) != string(afterTraffic) {
+		t.Fatal("failed RestoreSnapshot mutated live traffic.db instead of staging atomically")
+	}
+
+	// Verify Updater.rollback() refuses to Start() service when RestoreSnapshot fails!
+	mgr2 := &fakeServiceManager{}
+	u2 := newTestUpdater(t, pub, dataDir, binPath, mgr2)
+	rbErr := u2.rollback(false, "", res.SnapshotID, true)
+	if rbErr == nil || !strings.Contains(rbErr.Error(), "refusing to restart") {
+		t.Fatalf("expected rollback to refuse restarting mismatched service, got: %v", rbErr)
+	}
+	for _, ev := range mgr2.snapshotEvents() {
+		if ev == "start" {
+			t.Fatalf("rollback must NOT call Start() when RestoreSnapshot fails; events=%v", mgr2.snapshotEvents())
+		}
+	}
+}
+
+func TestRecoverOrphanDrainingAuditsAndReadEnvFile(t *testing.T) {
+	dataDir := t.TempDir()
+	// Simulate an orphaned .draining file from a dead PID (999999999)
+	orphanPath := filepath.Join(dataDir, PendingAuditFileName+".draining-999999999-deadbeef")
+	raw := `[{"time":"2026-12-13T05:00:00Z","from_version":"v0.1.0","to_version":"v0.2.0","result":"ok"}]`
+	if err := os.WriteFile(orphanPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n := RecoverOrphanDrainingAudits(dataDir, time.Hour, nil); n != 1 {
+		t.Fatalf("expected 1 recovered orphan audit, got %d", n)
+	}
+	if fileExists(orphanPath) {
+		t.Fatal("expected orphan draining file to be removed after recovery")
+	}
+	rec := &hookAuditRecorder{}
+	if drained := DrainPendingAudits(context.Background(), dataDir, rec, nil); drained != 1 || len(rec.events) != 1 {
+		t.Fatalf("expected recovered orphan event to drain cleanly, got drained=%d len=%d", drained, len(rec.events))
+	}
+
+	// Verify hardened systemd EnvironmentFile parsing (; comments, line continuations, escaped quotes)
+	envFile := filepath.Join(dataDir, "test.env")
+	envContent := strings.Join([]string{
+		"# hash comment",
+		"; semicolon comment",
+		`OHMYNET_LISTEN="127.0.0.1:8787"`,
+		"OHMYNET_UPDATE_POLICY=au\\",
+		"to",
+		`QUOTED="hello \"world\" \\ path"`,
+		`SINGLE='keep \"literal\"'`,
+	}, "\n")
+	if err := os.WriteFile(envFile, []byte(envContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := ReadEnvFile(envFile)
+	if got["OHMYNET_LISTEN"] != "127.0.0.1:8787" ||
+		got["OHMYNET_UPDATE_POLICY"] != "auto" ||
+		got["QUOTED"] != `hello "world" \ path` ||
+		got["SINGLE"] != `keep \"literal\"` {
+		t.Fatalf("unexpected ReadEnvFile result: %#v", got)
+	}
+}

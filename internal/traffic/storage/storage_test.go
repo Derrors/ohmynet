@@ -248,3 +248,114 @@ func TestSchemaV1ToV2UpgradePreservesExistingDataAndRejectsNewerSchema(t *testin
 		t.Fatalf("expected storage.Open to reject newer schema version 3")
 	}
 }
+
+func TestTrafficDBIncrementalAutoVacuumAndOptimizedIndexes(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "traffic-opt.db")
+	db, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open traffic.db: %v", err)
+	}
+	defer db.Close()
+
+	// 1. 新建数据库应开启 PRAGMA auto_vacuum = INCREMENTAL (2)。
+	avMode, err := db.AutoVacuumMode()
+	if err != nil {
+		t.Fatalf("AutoVacuumMode: %v", err)
+	}
+	if avMode != 2 {
+		t.Fatalf("expected auto_vacuum=2 (INCREMENTAL), got %d", avMode)
+	}
+
+	// 2. 检查所有显式二级索引集合：无冗余主键前缀索引，且包含 6 个前导时间保留索引。
+	rows, err := db.ReadDB().Query(`SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL`)
+	if err != nil {
+		t.Fatalf("query sqlite_master indexes: %v", err)
+	}
+	gotIdx := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		gotIdx[name] = true
+	}
+	rows.Close()
+
+	for _, dropped := range []string{
+		"idx_device_domain_source_ip",
+		"idx_device_ip_source_ip",
+		"idx_rule_chain_traffic",
+		"idx_rule_domain_traffic",
+		"idx_rule_ip_traffic",
+		"idx_domain_stats_instance",
+		"idx_ip_stats_instance",
+		"idx_proxy_stats_instance",
+		"idx_rule_stats_instance",
+		"idx_rule_proxy_map",
+		"idx_country_stats_instance",
+		"idx_hourly_stats_instance",
+		"idx_minute_stats_instance_minute",
+		"idx_minute_dim_instance_minute",
+		"idx_minute_dim_instance_minute_domain",
+		"idx_minute_country_instance_minute",
+		"idx_hourly_dim_instance_hour",
+		"idx_hourly_dim_instance_hour_domain",
+		"idx_hourly_country_instance_hour",
+	} {
+		if gotIdx[dropped] {
+			t.Errorf("redundant PK-prefix index %q should have been dropped", dropped)
+		}
+	}
+
+	for _, required := range []string{
+		"idx_minute_stats_minute",
+		"idx_minute_dim_minute",
+		"idx_minute_country_minute",
+		"idx_hourly_stats_hour",
+		"idx_hourly_dim_hour",
+		"idx_hourly_country_hour",
+		"idx_domain_proxy_chain",
+		"idx_ip_proxy_chain",
+	} {
+		if !gotIdx[required] {
+			t.Errorf("required index %q missing from traffic.db", required)
+		}
+	}
+
+	// 3. EXPLAIN QUERY PLAN 确认 retention 清理子查询走前导时间索引而非全表 SCAN。
+	planCases := []struct {
+		table   string
+		timeCol string
+		wantIdx string
+	}{
+		{"minute_stats", "minute", "idx_minute_stats_minute"},
+		{"minute_dim_stats", "minute", "idx_minute_dim_minute"},
+		{"minute_country_stats", "minute", "idx_minute_country_minute"},
+		{"hourly_stats", "hour", "idx_hourly_stats_hour"},
+		{"hourly_dim_stats", "hour", "idx_hourly_dim_hour"},
+		{"hourly_country_stats", "hour", "idx_hourly_country_hour"},
+	}
+	for _, tc := range planCases {
+		q := `EXPLAIN QUERY PLAN SELECT rowid FROM ` + tc.table + ` WHERE ` + tc.timeCol + ` < '2026-01-01T00:00:00' LIMIT 100`
+		pr, err := db.ReadDB().Query(q)
+		if err != nil {
+			t.Fatalf("EXPLAIN %s: %v", tc.table, err)
+		}
+		var details []string
+		for pr.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := pr.Scan(&id, &parent, &notused, &detail); err != nil {
+				pr.Close()
+				t.Fatal(err)
+			}
+			details = append(details, detail)
+		}
+		pr.Close()
+		joined := strings.Join(details, " | ")
+		if !strings.Contains(joined, tc.wantIdx) {
+			t.Errorf("retention query on %s did not use %s: plan=%s", tc.table, tc.wantIdx, joined)
+		}
+	}
+}

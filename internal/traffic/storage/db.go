@@ -49,9 +49,6 @@ func Open(path string) (*DB, error) {
 	}
 
 	writeParams := "_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)"
-	if !isMemory {
-		writeParams += "&_pragma=journal_mode(WAL)"
-	}
 	writeDSN := appendDSNParams(path, writeParams)
 
 	writeDB, err := sql.Open("sqlite", writeDSN)
@@ -65,6 +62,16 @@ func Open(path string) (*DB, error) {
 	if err := writeDB.Ping(); err != nil {
 		_ = writeDB.Close()
 		return nil, fmt.Errorf("ping traffic.db: %w", err)
+	}
+
+	// 新建数据库在写入首个页面（含 WAL 切换与建表）前配置 PRAGMA auto_vacuum = INCREMENTAL，
+	// 使后续 retention 批量删除后可通过 PRAGMA incremental_vacuum(N) 渐进回收磁盘空间而无需全库 VACUUM。
+	var pageCount int
+	if err := writeDB.QueryRow(`PRAGMA page_count`).Scan(&pageCount); err == nil && pageCount == 0 {
+		if _, err := writeDB.Exec(`PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
+			_ = writeDB.Close()
+			return nil, fmt.Errorf("enable incremental auto_vacuum on traffic.db: %w", err)
+		}
 	}
 
 	if !isMemory {
@@ -139,6 +146,15 @@ func (d *DB) JournalMode() (string, error) {
 	return mode, nil
 }
 
+// AutoVacuumMode 返回当前 PRAGMA auto_vacuum（0=NONE, 1=FULL, 2=INCREMENTAL）。
+func (d *DB) AutoVacuumMode() (int, error) {
+	var mode int
+	if err := d.readDB.QueryRow(`PRAGMA auto_vacuum`).Scan(&mode); err != nil {
+		return 0, err
+	}
+	return mode, nil
+}
+
 // WithWriteLock 在写互斥锁保护下执行针对 writeDB 的写操作。
 func (d *DB) WithWriteLock(fn func(db *sql.DB) error) error {
 	d.writeMu.Lock()
@@ -183,6 +199,18 @@ func (d *DB) Vacuum(ctx context.Context) error {
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
 	_, err := d.writeDB.ExecContext(ctx, `VACUUM`)
+	return err
+}
+
+// IncrementalVacuum 在写锁下执行 PRAGMA incremental_vacuum(pages)，在开启 INCREMENTAL auto_vacuum 时
+// 渐进回收空闲页到操作系统，避免全库 VACUUM 带来的长时间停顿。
+func (d *DB) IncrementalVacuum(ctx context.Context, pages int) error {
+	if pages <= 0 {
+		pages = 200
+	}
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	_, err := d.writeDB.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, pages))
 	return err
 }
 

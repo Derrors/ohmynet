@@ -1,0 +1,226 @@
+package realtime
+
+import (
+	"math"
+	"sort"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/traffic/normalize"
+)
+
+const (
+	defaultMaxMinutes           = 180
+	maxDomainEntries            = 50_000
+	maxIPEntries                = 50_000
+	maxProxyEntries             = 10_000
+	maxRuleEntries              = 10_000
+	maxRuleChainEntries         = 50_000
+	maxCountryEntries           = 512
+	maxDeviceSources            = 10_000
+	maxDeviceDetailEntries      = 10_000
+	maxTotalDeviceDetailEntries = 50_000
+	maxNestedSetEntries         = 256
+)
+
+type storeLimits struct {
+	maxMinuteBuckets       int
+	maxDomains             int
+	maxIPs                 int
+	maxProxies             int
+	maxRules               int
+	maxRuleChains          int
+	maxCountries           int
+	maxDeviceSources       int
+	maxDeviceDetailEntries int
+	maxTotalDeviceDetails  int
+	maxNestedSetEntries    int
+}
+
+func defaultStoreLimits(maxMinutes int) storeLimits {
+	maxMinuteBuckets := maxMinutes + 60
+	if maxMinuteBuckets < 240 {
+		maxMinuteBuckets = 240
+	}
+	return storeLimits{
+		maxMinuteBuckets:       maxMinuteBuckets,
+		maxDomains:             maxDomainEntries,
+		maxIPs:                 maxIPEntries,
+		maxProxies:             maxProxyEntries,
+		maxRules:               maxRuleEntries,
+		maxRuleChains:          maxRuleChainEntries,
+		maxCountries:           maxCountryEntries,
+		maxDeviceSources:       maxDeviceSources,
+		maxDeviceDetailEntries: maxDeviceDetailEntries,
+		maxTotalDeviceDetails:  maxTotalDeviceDetailEntries,
+		maxNestedSetEntries:    maxNestedSetEntries,
+	}
+}
+
+func addCappedSet(m map[string]struct{}, key string, maxEntries int) {
+	if key == "" {
+		return
+	}
+	if _, exists := m[key]; exists {
+		return
+	}
+	if maxEntries > 0 && len(m) >= maxEntries {
+		return
+	}
+	m[key] = struct{}{}
+}
+
+// PruneIfNeeded 检查所有维度内存表容量上限，超限时淘汰按总流量排序最低的 25%（分钟桶淘汰最旧键）。
+func (s *Store) PruneIfNeeded(instanceID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inst := s.byInstance[instanceID]
+	if inst == nil {
+		return
+	}
+	s.pruneAllLocked(inst)
+}
+
+func (s *Store) pruneAllLocked(inst *instanceDeltas) {
+	lim := s.limits
+	evictOldestMinuteBuckets(inst.minutes, lim.maxMinuteBuckets)
+	evictMap(inst.domains, lim.maxDomains, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
+	evictMap(inst.ips, lim.maxIPs, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
+	evictMap(inst.proxies, lim.maxProxies, func(v *proxyDelta) int64 { return v.totalUpload + v.totalDownload })
+	evictMap(inst.devices, lim.maxDeviceSources, func(v *deviceDelta) int64 { return v.totalUpload + v.totalDownload })
+	evictMap(inst.rules, lim.maxRules, func(v *ruleDelta) int64 { return v.totalUpload + v.totalDownload })
+	evictMap(inst.ruleChains, lim.maxRuleChains, func(v *ruleChainDelta) int64 { return v.totalUpload + v.totalDownload })
+	evictMap(inst.countries, lim.maxCountries, func(v *countryDelta) int64 { return v.totalUpload + v.totalDownload })
+
+	evictOuterMap(inst.deviceDomains, lim.maxDeviceSources, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
+	for _, sub := range inst.deviceDomains {
+		evictMap(sub, lim.maxDeviceDetailEntries, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
+	}
+	inst.totalDeviceDomains = evictGlobalNestedMap(inst.deviceDomains, lim.maxTotalDeviceDetails, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
+
+	evictOuterMap(inst.deviceIPs, lim.maxDeviceSources, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
+	for _, sub := range inst.deviceIPs {
+		evictMap(sub, lim.maxDeviceDetailEntries, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
+	}
+	inst.totalDeviceIPs = evictGlobalNestedMap(inst.deviceIPs, lim.maxTotalDeviceDetails, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
+}
+
+func (s *Store) pruneOldBucketsLocked(minutes map[string]*minuteBucket, nowMS int64) {
+	cutoff := normalize.ToMinuteKey(time.UnixMilli(nowMS - int64(s.maxMinutes)*60*1000).UTC())
+	for k := range minutes {
+		if k < cutoff {
+			delete(minutes, k)
+		}
+	}
+	evictOldestMinuteBuckets(minutes, s.limits.maxMinuteBuckets)
+}
+
+func evictOldestMinuteBuckets(minutes map[string]*minuteBucket, maxEntries int) {
+	if maxEntries <= 0 || len(minutes) <= maxEntries {
+		return
+	}
+	keys := make([]string, 0, len(minutes))
+	for k := range minutes {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	removeCount := len(keys) - maxEntries
+	minTrim := int(math.Ceil(float64(len(keys)) * 0.25))
+	if minTrim > removeCount {
+		removeCount = minTrim
+	}
+	for i := 0; i < removeCount && i < len(keys); i++ {
+		delete(minutes, keys[i])
+	}
+}
+
+func evictMap[V any](m map[string]V, maxEntries int, weight func(V) int64) int {
+	if maxEntries <= 0 || len(m) <= maxEntries {
+		return 0
+	}
+	type kv struct {
+		key string
+		w   int64
+	}
+	items := make([]kv, 0, len(m))
+	for k, v := range m {
+		items = append(items, kv{key: k, w: weight(v)})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].w < items[j].w })
+	removeCount := int(math.Ceil(float64(len(items)) * 0.25))
+	if excess := len(items) - maxEntries; excess > removeCount {
+		removeCount = excess
+	}
+	removed := 0
+	for i := 0; i < removeCount && i < len(items); i++ {
+		delete(m, items[i].key)
+		removed++
+	}
+	return removed
+}
+
+func evictOuterMap[V any](outer map[string]map[string]V, maxSources int, weight func(V) int64) int {
+	if maxSources <= 0 || len(outer) <= maxSources {
+		return 0
+	}
+	type kv struct {
+		key string
+		w   int64
+	}
+	items := make([]kv, 0, len(outer))
+	for k, sub := range outer {
+		var sum int64
+		for _, v := range sub {
+			sum += weight(v)
+		}
+		items = append(items, kv{key: k, w: sum})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].w < items[j].w })
+	removeCount := int(math.Ceil(float64(len(items)) * 0.25))
+	if excess := len(items) - maxSources; excess > removeCount {
+		removeCount = excess
+	}
+	removedItems := 0
+	for i := 0; i < removeCount && i < len(items); i++ {
+		removedItems += len(outer[items[i].key])
+		delete(outer, items[i].key)
+	}
+	return removedItems
+}
+
+// evictGlobalNestedMap 对跨源设备的嵌套明细表施加全局条目数硬上限，避免 maxSources × maxPerSource 乘积撑爆内存。
+func evictGlobalNestedMap[V any](outer map[string]map[string]V, maxTotal int, weight func(V) int64) int {
+	total := 0
+	for _, sub := range outer {
+		total += len(sub)
+	}
+	if maxTotal <= 0 || total <= maxTotal {
+		return total
+	}
+	type itemRef struct {
+		outerKey string
+		innerKey string
+		w        int64
+	}
+	all := make([]itemRef, 0, total)
+	for ok, sub := range outer {
+		for ik, v := range sub {
+			all = append(all, itemRef{outerKey: ok, innerKey: ik, w: weight(v)})
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].w < all[j].w })
+	removeCount := int(math.Ceil(float64(len(all)) * 0.25))
+	if excess := len(all) - maxTotal; excess > removeCount {
+		removeCount = excess
+	}
+	for i := 0; i < removeCount && i < len(all); i++ {
+		ref := all[i]
+		if sub := outer[ref.outerKey]; sub != nil {
+			delete(sub, ref.innerKey)
+			total--
+			if len(sub) == 0 {
+				delete(outer, ref.outerKey)
+			}
+		}
+	}
+	return total
+}

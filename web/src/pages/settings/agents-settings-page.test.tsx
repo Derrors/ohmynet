@@ -325,4 +325,52 @@ describe("AgentsSettingsPage", () => {
     expect(screen.getByText(/sha256:0000expected/)).toBeTruthy();
     expect(screen.getByText(/sha256:9999observed/)).toBeTruthy();
   });
+
+  it("preserves user-edited dirty frps config fields across background agent list refreshes", async () => {
+    mockRole("admin");
+    const listSpy = vi.spyOn(agentApi, "list").mockResolvedValue({
+      items: [SAMPLE_AGENTS[0]],
+    });
+    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(agentApi, "listSnapshots").mockResolvedValue({ items: [] });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <AgentsSettingsPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const bindInput = (await screen.findByLabelText(
+      "服务端口（bindPort）",
+    )) as HTMLInputElement;
+    await waitFor(() => {
+      expect(bindInput.value).toBe("7000");
+    });
+
+    // 用户编辑端口
+    fireEvent.change(bindInput, { target: { value: "7443" } });
+    expect(bindInput.value).toBe("7443");
+
+    // 模拟 30 秒后台轮询返回新的对象引用
+    listSpy.mockResolvedValueOnce({
+      items: [
+        {
+          ...SAMPLE_AGENTS[0],
+          last_seen: "2026-12-12T10:05:00Z",
+        },
+      ],
+    });
+    await qc.invalidateQueries({ queryKey: ["agents"] });
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledTimes(2);
+    });
+
+    // 用户正在编辑的字段不得被后台刷新覆盖
+    expect(bindInput.value).toBe("7443");
+  });
 });

@@ -49,14 +49,25 @@ func NewCertStore(nowFn func() time.Time) *CertStore {
 	return cs
 }
 
+// CertificateMaterial 描述一张可供 ingress 加载的 TLS 证书材料（由 CertificateProvider 提供，避免跨模块直接读 certificates 表）。
+type CertificateMaterial struct {
+	ID          string
+	CertPEM     string
+	KeySecretID string
+	KeyPEM      string // 若 Provider 已解析明文私钥 PEM 则直接使用，否则由 ingress 通过 SecretStore 解析 KeySecretID
+}
+
+// CertificateProvider 抽象可部署到 ingress 的 TLS 证书列表查询能力（通常由 acme 模块实现）。
+// 为 nil 时，ingress 回退到内置数据库查询以保持兼容。
+type CertificateProvider interface {
+	ListIngressCertificates(ctx context.Context) ([]CertificateMaterial, error)
+}
+
 // Reload 从数据库重新加载所有 deploy_ingress=true、叶子证书未过期且 status ∈ {valid, pending, renewing} 的证书并原子切换内存快照（R2 裁定）。
 // 叶子证书 SAN 映射已保证绝不会把旧证书下发给它未覆盖的新域名。
 func (cs *CertStore) Reload(ctx context.Context, app core.App, secrets SecretStore, logger *slog.Logger) error {
 	if app == nil || secrets == nil {
 		return nil
-	}
-	if logger == nil {
-		logger = slog.Default()
 	}
 	col, err := app.FindCollectionByNameOrId(migrations.CollectionCertificates)
 	if err != nil {
@@ -73,6 +84,34 @@ func (cs *CertStore) Reload(ctx context.Context, app core.App, secrets SecretSto
 		return err
 	}
 
+	materials := make([]CertificateMaterial, 0, len(recs))
+	for _, rec := range recs {
+		materials = append(materials, CertificateMaterial{
+			ID:          rec.Id,
+			CertPEM:     strings.TrimSpace(rec.GetString("cert_pem")),
+			KeySecretID: strings.TrimSpace(rec.GetString("key")),
+		})
+	}
+	return cs.loadMaterials(ctx, materials, secrets, logger)
+}
+
+// ReloadFromProvider 通过注入的 CertificateProvider 重新加载可部署证书并原子切换内存快照。
+func (cs *CertStore) ReloadFromProvider(ctx context.Context, provider CertificateProvider, secrets SecretStore, logger *slog.Logger) error {
+	if provider == nil {
+		return nil
+	}
+	materials, err := provider.ListIngressCertificates(ctx)
+	if err != nil {
+		return err
+	}
+	return cs.loadMaterials(ctx, materials, secrets, logger)
+}
+
+func (cs *CertStore) loadMaterials(ctx context.Context, materials []CertificateMaterial, secrets SecretStore, logger *slog.Logger) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	next := &certSnapshot{
 		exact:     make(map[string]*loadedCertEntry),
 		wildcards: make(map[string]*loadedCertEntry),
@@ -80,29 +119,37 @@ func (cs *CertStore) Reload(ctx context.Context, app core.App, secrets SecretSto
 	ingCtx := secret.WithCaller(ctx, ModuleName)
 	now := cs.now().UTC()
 
-	for _, rec := range recs {
-		certPEM := strings.TrimSpace(rec.GetString("cert_pem"))
-		keyID := strings.TrimSpace(rec.GetString("key"))
-		if certPEM == "" || keyID == "" {
+	for _, mat := range materials {
+		certPEM := strings.TrimSpace(mat.CertPEM)
+		keyPEM := strings.TrimSpace(mat.KeyPEM)
+		keyID := strings.TrimSpace(mat.KeySecretID)
+		if certPEM == "" || (keyPEM == "" && keyID == "") {
 			continue
 		}
-		keyPEM, err := secrets.Resolve(ingCtx, keyID)
-		if err != nil {
-			logger.Warn("failed to resolve TLS private key for ingress certificate", "cert_id", rec.Id, "error", err)
-			continue
+		if keyPEM == "" {
+			if secrets == nil {
+				logger.Warn("missing secret store to resolve TLS private key for ingress certificate", "cert_id", mat.ID)
+				continue
+			}
+			resolved, err := secrets.Resolve(ingCtx, keyID)
+			if err != nil {
+				logger.Warn("failed to resolve TLS private key for ingress certificate", "cert_id", mat.ID, "error", err)
+				continue
+			}
+			keyPEM = resolved
 		}
 		pair, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
 		if err != nil {
-			logger.Warn("failed to parse X509 key pair for ingress certificate", "cert_id", rec.Id, "error", err)
+			logger.Warn("failed to parse X509 key pair for ingress certificate", "cert_id", mat.ID, "error", err)
 			continue
 		}
 		if len(pair.Certificate) == 0 {
-			logger.Warn("ingress certificate missing leaf x509 block", "cert_id", rec.Id)
+			logger.Warn("ingress certificate missing leaf x509 block", "cert_id", mat.ID)
 			continue
 		}
 		leaf, err := x509.ParseCertificate(pair.Certificate[0])
 		if err != nil {
-			logger.Warn("failed to parse leaf x509 certificate for ingress", "cert_id", rec.Id, "error", err)
+			logger.Warn("failed to parse leaf x509 certificate for ingress", "cert_id", mat.ID, "error", err)
 			continue
 		}
 		pair.Leaf = leaf
@@ -116,12 +163,12 @@ func (cs *CertStore) Reload(ctx context.Context, app core.App, secrets SecretSto
 		// M6：严格仅使用叶子证书 SAN（Leaf.DNSNames）中实际覆盖的域名建立 SNI 映射，
 		// 绝不信任数据库中的 domains 字段，避免改域名后对新域名下发旧证书。
 		if len(pair.Leaf.DNSNames) == 0 {
-			logger.Warn("ingress leaf certificate has no DNS SAN entries", "cert_id", rec.Id)
+			logger.Warn("ingress leaf certificate has no DNS SAN entries", "cert_id", mat.ID)
 			continue
 		}
 
 		entry := &loadedCertEntry{
-			certID:   rec.Id,
+			certID:   mat.ID,
 			notAfter: notAfter,
 			tlsCert:  &pair,
 		}

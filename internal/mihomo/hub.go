@@ -174,6 +174,8 @@ type Hub struct {
 type instanceRunner struct {
 	hub        *Hub
 	instanceID string
+	dropped    *atomic.Int64
+	reconnects *atomic.Int64
 
 	cancel   context.CancelFunc
 	done     chan struct{}
@@ -262,7 +264,7 @@ func (h *Hub) Subscribe(instanceID string) (*Subscription, error) {
 		ch:         make(chan Snapshot, 1),
 	}
 
-	h.ensureCountersLocked(instanceID)
+	dropCtr, recCtr := h.ensureCountersLocked(instanceID)
 
 	runner, ok := h.runners[instanceID]
 	if !ok {
@@ -270,6 +272,8 @@ func (h *Hub) Subscribe(instanceID string) (*Subscription, error) {
 		runner = &instanceRunner{
 			hub:        h,
 			instanceID: instanceID,
+			dropped:    dropCtr,
+			reconnects: recCtr,
 			cancel:     cancel,
 			done:       make(chan struct{}),
 			reloadCh:   make(chan struct{}, 1),
@@ -555,30 +559,29 @@ func (h *Hub) Close() {
 	}
 }
 
-func (h *Hub) ensureCountersLocked(instanceID string) {
-	if _, ok := h.statDrop[instanceID]; !ok {
-		h.statDrop[instanceID] = &atomic.Int64{}
+func (h *Hub) ensureCountersLocked(instanceID string) (*atomic.Int64, *atomic.Int64) {
+	dropCtr, ok := h.statDrop[instanceID]
+	if !ok {
+		dropCtr = &atomic.Int64{}
+		h.statDrop[instanceID] = dropCtr
 	}
-	if _, ok := h.statRec[instanceID]; !ok {
-		h.statRec[instanceID] = &atomic.Int64{}
+	recCtr, ok := h.statRec[instanceID]
+	if !ok {
+		recCtr = &atomic.Int64{}
+		h.statRec[instanceID] = recCtr
+	}
+	return dropCtr, recCtr
+}
+
+func (r *instanceRunner) incDropped() {
+	if r.dropped != nil {
+		r.dropped.Add(1)
 	}
 }
 
-func (h *Hub) incDropped(instanceID string) {
-	h.mu.Lock()
-	ctr := h.statDrop[instanceID]
-	h.mu.Unlock()
-	if ctr != nil {
-		ctr.Add(1)
-	}
-}
-
-func (h *Hub) incReconnect(instanceID string) {
-	h.mu.Lock()
-	ctr := h.statRec[instanceID]
-	h.mu.Unlock()
-	if ctr != nil {
-		ctr.Add(1)
+func (r *instanceRunner) incReconnect() {
+	if r.reconnects != nil {
+		r.reconnects.Add(1)
 	}
 }
 
@@ -675,7 +678,7 @@ func (r *instanceRunner) run(ctx context.Context) {
 		select {
 		case <-r.reloadCh:
 			attempt = 0
-			r.hub.incReconnect(r.instanceID)
+			r.incReconnect()
 			continue
 		default:
 		}
@@ -688,7 +691,7 @@ func (r *instanceRunner) run(ctx context.Context) {
 		} else {
 			r.setState(false, ErrorCodeConnectFailed, "websocket closed")
 		}
-		r.hub.incReconnect(r.instanceID)
+		r.incReconnect()
 		if !r.waitBackoffOrReload(ctx, &attempt) {
 			return
 		}
@@ -811,7 +814,7 @@ func (r *instanceRunner) fanOut(snap Snapshot) {
 
 	for _, s := range subs {
 		if s.deliver(snap) {
-			r.hub.incDropped(r.instanceID)
+			r.incDropped()
 		}
 	}
 }

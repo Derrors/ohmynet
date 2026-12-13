@@ -16,7 +16,12 @@ import (
 	"github.com/Derrors/ohmynet/internal/netx"
 )
 
-const defaultLinkSchedTick = time.Second
+const (
+	// maxLinkIdleWake 为无待测目标或下次探测较远时的最大空闲唤醒上限（避免 1s 空轮询）。
+	maxLinkIdleWake = 60 * time.Second
+	// minLinkWakeDelay 为立即到期或调度重试的最小等待保护，防止异常条件下紧循环空转。
+	minLinkWakeDelay = 50 * time.Millisecond
+)
 
 // SetFrpStatusReader 注入只读的 tunnel FrpServer 状态读取器（server 装配期调用，M6a §6）。
 func (s *Service) SetFrpStatusReader(r FrpStatusReader) {
@@ -184,6 +189,9 @@ func (s *Service) RunLinkProbes(ctx context.Context, actor, ip string, req LinkR
 	if len(probedPairs) > 0 {
 		s.evaluateAndNotifyAfterProbe(ctx, probedPairs)
 	}
+	if len(executedIDs) > 0 {
+		s.notifyLinkScheduler()
+	}
 
 	if s.audit != nil {
 		_ = s.audit.Record(ctx, audit.Event{
@@ -271,28 +279,96 @@ func (s *Service) RunLinkSchedulerTick(ctx context.Context) int {
 	return len(executedIDs)
 }
 
-func (s *Service) startLinkScheduler(ctx context.Context) chan struct{} {
-	done := make(chan struct{})
-	tick := s.linkSchedTick
-	if tick <= 0 {
-		tick = defaultLinkSchedTick
-	}
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(tick)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-s.linkWake:
-				s.RunLinkSchedulerTick(ctx)
-			case <-ticker.C:
-				s.RunLinkSchedulerTick(ctx)
-			}
+// runLinkSchedulerLoop 使用基于最近到期目标的动态 time.Timer 替代 1s 固定空轮询，
+// 在无启用目标或下次到期较远时最多休眠 60s，并通过 s.linkWake 即时响应目标增删改、配置变更与手动触发。
+// 测试中若显式配置了 LinkSchedTick > 0，则沿用该自定义短周期以便确定性加速验证。
+func (s *Service) runLinkSchedulerLoop(ctx context.Context) {
+	for {
+		wait := s.linkSchedTick
+		if wait <= 0 {
+			wait = s.nextLinkWakeDelay(ctx)
 		}
-	}()
-	return done
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return
+		case <-s.linkWake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			s.RunLinkSchedulerTick(ctx)
+		case <-timer.C:
+			s.RunLinkSchedulerTick(ctx)
+		}
+	}
+}
+
+// nextLinkWakeDelay 计算下一次链路调度唤醒的等待时长：
+// 取「每小时聚合维护截止时间」与「全部已启用目标中最早到期探测时间」的最小值，并钳位在 [minLinkWakeDelay, maxLinkIdleWake]。
+func (s *Service) nextLinkWakeDelay(ctx context.Context) time.Duration {
+	now := s.now().UTC()
+	earliest := now.Add(maxLinkIdleWake)
+
+	s.linkMu.Lock()
+	if s.linkLastMaintAt.IsZero() {
+		earliest = now
+	} else if maintDue := s.linkLastMaintAt.Add(time.Hour); maintDue.Before(earliest) {
+		earliest = maintDue
+	}
+	s.linkMu.Unlock()
+
+	if earliest.After(now) {
+		linkCfg := s.currentLinkSettings()
+		if linkCfg.Enabled {
+			targets, err := s.ListLinkTargets(ctx)
+			if err != nil {
+				return maxLinkIdleWake
+			}
+			s.linkMu.Lock()
+			for _, t := range targets {
+				if !t.Enabled || s.linkInflight[t.ID] {
+					continue
+				}
+				lastAt := s.linkLastProbeAt[t.ID]
+				nextAt := s.linkNextRunAt[t.ID]
+				var dueAt time.Time
+				switch {
+				case lastAt.IsZero() && nextAt.IsZero():
+					dueAt = now
+				default:
+					dueAt = nextAt
+					if !lastAt.IsZero() {
+						cooldownDue := lastAt.Add(LinkTargetMinCooldown)
+						if dueAt.IsZero() || cooldownDue.After(dueAt) {
+							dueAt = cooldownDue
+						}
+					}
+				}
+				if dueAt.Before(earliest) {
+					earliest = dueAt
+				}
+			}
+			s.linkMu.Unlock()
+		}
+	}
+
+	delay := earliest.Sub(now)
+	if delay < minLinkWakeDelay {
+		return minLinkWakeDelay
+	}
+	if delay > maxLinkIdleWake {
+		return maxLinkIdleWake
+	}
+	return delay
 }
 
 // tryAcquireTargetRun 检查目标冷却与下次调度时间，并在满足条件时占用执行槽位。

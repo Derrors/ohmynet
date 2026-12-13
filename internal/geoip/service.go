@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/netx"
 )
 
@@ -100,9 +101,10 @@ type Service struct {
 	onlineCtx    context.Context
 	onlineCancel context.CancelFunc
 
-	workerCtx    context.Context
-	workerCancel context.CancelFunc
-	workerWG     sync.WaitGroup
+	workerCtx          context.Context
+	workerCancel       context.CancelFunc
+	workerWG           sync.WaitGroup
+	autoDownloadRunner schedule.Runner
 }
 
 // NewService 创建并启动 GeoIP 服务（含在线请求串行限速 worker 与可选周级下载检查协程）。
@@ -174,8 +176,19 @@ func NewService(opts ServiceOptions) *Service {
 	s.workerWG.Add(1)
 	go s.runOnlineWorker()
 
-	s.workerWG.Add(1)
-	go s.runAutoDownloadLoop()
+	s.autoDownloadRunner.StartLoop(ctx, schedule.LoopOptions{
+		Name:     "geoip.auto_download",
+		Interval: dlInterval,
+		Logger:   logger,
+	}, func(runCtx context.Context) {
+		cfg := s.Config()
+		if !cfg.AutoDownload {
+			return
+		}
+		if _, err := s.DownloadMMDB(runCtx); err != nil {
+			s.logger.Warn("scheduled GeoIP MMDB auto-download failed", "error", err)
+		}
+	})
 
 	return s
 }
@@ -381,6 +394,7 @@ func (s *Service) LookupAsync(ip string, cb func(*Location)) {
 // Close 停止在线 worker、自动下载循环并释放本地 MMDB 句柄。
 func (s *Service) Close() {
 	s.workerCancel()
+	s.autoDownloadRunner.Stop()
 
 	s.queueMu.Lock()
 	s.closed = true
@@ -522,7 +536,15 @@ func (s *Service) popNextJob() (onlineJob, bool) {
 		return onlineJob{}, false
 	}
 	job := s.queue[0]
+	s.queue[0] = onlineJob{}
 	s.queue = s.queue[1:]
+	if len(s.queue) == 0 {
+		s.queue = nil
+	} else if cap(s.queue) > 32 && len(s.queue)*2 < cap(s.queue) {
+		compacted := make([]onlineJob, len(s.queue))
+		copy(compacted, s.queue)
+		s.queue = compacted
+	}
 	return job, true
 }
 
@@ -602,27 +624,6 @@ func (s *Service) fetchOnline(ctx context.Context, ip string) *Location {
 	return loc
 }
 
-func (s *Service) runAutoDownloadLoop() {
-	defer s.workerWG.Done()
-	ticker := time.NewTicker(s.downloadInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-s.workerCtx.Done():
-			return
-		case <-ticker.C:
-			cfg := s.Config()
-			if !cfg.AutoDownload {
-				continue
-			}
-			if _, err := s.DownloadMMDB(s.workerCtx); err != nil {
-				s.logger.Warn("scheduled GeoIP MMDB auto-download failed", "error", err)
-			}
-		}
-	}
-}
-
 func (s *Service) saveCaches(ctx context.Context, ip string, loc *Location) {
 	if loc == nil {
 		return
@@ -659,16 +660,29 @@ func (s *Service) putMemCache(ip string, loc *Location) {
 	}
 	s.memCache[ip] = &cp
 
+	popped := false
 	for len(s.memCache) > s.memCacheMax && len(s.memOrder) > 0 {
 		oldest := s.memOrder[0]
+		s.memOrder[0] = ""
 		s.memOrder = s.memOrder[1:]
+		popped = true
 		delete(s.memCache, oldest)
+	}
+	if popped {
+		if len(s.memOrder) == 0 {
+			s.memOrder = nil
+		} else if cap(s.memOrder) > 64 && len(s.memOrder)*2 < cap(s.memOrder) {
+			compacted := make([]string, len(s.memOrder))
+			copy(compacted, s.memOrder)
+			s.memOrder = compacted
+		}
 	}
 }
 
 func (s *Service) purgeUnknownFromMemCache() {
 	s.memMu.Lock()
 	defer s.memMu.Unlock()
+	prevLen := len(s.memOrder)
 	kept := s.memOrder[:0]
 	for _, ip := range s.memOrder {
 		loc := s.memCache[ip]
@@ -678,7 +692,18 @@ func (s *Service) purgeUnknownFromMemCache() {
 		}
 		kept = append(kept, ip)
 	}
-	s.memOrder = kept
+	for i := len(kept); i < prevLen; i++ {
+		s.memOrder[i] = ""
+	}
+	if len(kept) == 0 {
+		s.memOrder = nil
+	} else if cap(kept) > 64 && len(kept)*2 < cap(kept) {
+		compacted := make([]string, len(kept))
+		copy(compacted, kept)
+		s.memOrder = compacted
+	} else {
+		s.memOrder = kept
+	}
 }
 
 func (s *Service) isInFailCooldown(ip string) bool {

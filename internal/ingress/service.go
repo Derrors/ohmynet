@@ -43,8 +43,9 @@ type ServiceConfig struct {
 	App               core.App
 	NetMgr            *netx.Manager
 	Secrets           SecretStore
+	CertProvider      CertificateProvider // 可选：提供时替代直接查询 certificates 表加载可部署证书
 	Audit             audit.Recorder
-	Reconciler        *reconcile.Executor // 可选：提供时将 ingress 注册为 reconcile.Module（M3d D2，仅处理 owned 对象）
+	Reconciler        *reconcile.Executor // 可选：提供时将 ingress 注册为 reconcile.StepApplier（M3d D2，仅处理 owned 对象）
 	AdminHTTPAddr     string              // ohmynet 管理界面实际监听地址，用于端口冲突校验与管理界面反代保护
 	Logger            *slog.Logger
 	AccessLogger      *slog.Logger
@@ -70,6 +71,9 @@ type Service struct {
 	verifyBasicAuthFn func(stored, user, pass string) bool
 	basicAuthHMACKey  [32]byte
 
+	certProviderMu sync.RWMutex
+	certProvider   CertificateProvider
+
 	certStore                  *CertStore
 	lanChecker                 *LANChecker
 	rateLimiter                *BasicAuthRateLimiter
@@ -85,6 +89,9 @@ type Service struct {
 	authCache         map[string]string      // secretID -> stored JSON (user + bcrypt hash, never plaintext password)
 	authVerifiedCache map[[32]byte]time.Time // HMAC-SHA256(key, secretID|user|pass) -> expiresAt（仅存验证成功，M4）
 
+	// reloadMu 串行化 Start / Stop / UpdateSettings 对监听器的启停与状态切换，避免并发重载泄漏 TCP 端口；
+	// 锁序约定：reloadMu 始终先于 listenerMu 获取，listenerMu 仅用于保护 listeners/started/curSettings 瞬时读写。
+	reloadMu    sync.Mutex
 	listenerMu  sync.Mutex
 	started     bool
 	curSettings Settings
@@ -137,6 +144,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		app:               cfg.App,
 		netMgr:            netMgr,
 		secrets:           cfg.Secrets,
+		certProvider:      cfg.CertProvider,
 		audit:             cfg.Audit,
 		adminHTTPAddr:     strings.TrimSpace(cfg.AdminHTTPAddr),
 		logger:            logger,
@@ -187,6 +195,9 @@ func (s *Service) Start(ctx context.Context) error {
 		s.logger.Warn("initial ingress route load failed", "error", err)
 	}
 
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
 	st, err := s.GetSettings(ctx)
 	if err != nil {
 		s.logger.Warn("load ingress settings failed; falling back to empty listeners", "error", err)
@@ -198,12 +209,15 @@ func (s *Service) Start(ctx context.Context) error {
 	s.curSettings = st
 	s.listenerMu.Unlock()
 
-	s.applyListeners(st)
+	s.applyListenersLocked(st)
 	return nil
 }
 
 // Stop 优雅关闭所有运行中的 ingress 监听器并释放连接池。
 func (s *Service) Stop() {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
 	s.listenerMu.Lock()
 	s.started = false
 	old := s.listeners
@@ -221,8 +235,21 @@ func (s *Service) Stop() {
 	s.transportSkipVerifyNoAdmin.CloseIdleConnections()
 }
 
-// ReloadCertificates 从数据库热重载所有 deploy_ingress=true 且 status=valid 的证书（不重启监听器）。
+// SetCertificateProvider 运行时注入可选的证书提供者（通常在 acme 初始化后由 server 装配调用）。
+func (s *Service) SetCertificateProvider(p CertificateProvider) {
+	s.certProviderMu.Lock()
+	s.certProvider = p
+	s.certProviderMu.Unlock()
+}
+
+// ReloadCertificates 从证书提供者（若已注入）或数据库热重载所有可部署证书（不重启监听器）。
 func (s *Service) ReloadCertificates(ctx context.Context) error {
+	s.certProviderMu.RLock()
+	provider := s.certProvider
+	s.certProviderMu.RUnlock()
+	if provider != nil {
+		return s.certStore.ReloadFromProvider(ctx, provider, s.secrets, s.logger)
+	}
 	return s.certStore.Reload(ctx, s.app, s.secrets, s.logger)
 }
 
@@ -335,7 +362,10 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, ip string, in Setti
 	if err != nil {
 		return nil, err
 	}
+
+	s.reloadMu.Lock()
 	if err := settings.Set(s.app, SettingsKey, validated); err != nil {
+		s.reloadMu.Unlock()
 		return nil, fmt.Errorf("persist ingress settings: %w", err)
 	}
 
@@ -345,8 +375,9 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, ip string, in Setti
 	s.listenerMu.Unlock()
 
 	if running {
-		s.applyListeners(validated)
+		s.applyListenersLocked(validated)
 	}
+	s.reloadMu.Unlock()
 
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
@@ -397,10 +428,12 @@ func (s *Service) Status(ctx context.Context) (*StatusResponse, error) {
 	}, nil
 }
 
-func (s *Service) applyListeners(st Settings) {
+// applyListenersLocked 必须在持有 s.reloadMu 时调用，确保并发重载不会交错泄漏 TCP 监听器。
+func (s *Service) applyListenersLocked(st Settings) {
 	s.listenerMu.Lock()
 	old := s.listeners
 	s.listeners = nil
+	running := s.started
 	s.listenerMu.Unlock()
 
 	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -408,6 +441,10 @@ func (s *Service) applyListeners(st Settings) {
 		ln.stop(stopCtx)
 	}
 	cancel()
+
+	if !running {
+		return
+	}
 
 	var startedList []*activeListener
 	for _, addr := range st.DirectListen {

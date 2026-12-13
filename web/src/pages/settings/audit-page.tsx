@@ -24,7 +24,9 @@ import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
@@ -36,24 +38,16 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-
-const KNOWN_ACTIONS = [
-  "auth.setup",
-  "auth.login.success",
-  "auth.login.failure",
-  "auth.logout",
-  "secret.create",
-  "secret.update",
-  "secret.delete",
-  "secret.resolve",
-  "reconcile.execute",
-];
+import { auditActionToI18nKey, KNOWN_ACTION_GROUPS } from "./audit-actions";
 
 const ALL_ACTION_VALUE = "__all__";
 const PER_PAGE = 15;
 
 // 将 YYYY-MM-DD 转为浏览器本地时区当天起止时间的 RFC3339 字符串，避免跨时区偏差。
-function localDateToRFC3339(dateStr: string, endOfDay: boolean): string | undefined {
+function localDateToRFC3339(
+  dateStr: string,
+  endOfDay: boolean,
+): string | undefined {
   if (!dateStr) return undefined;
   const parts = dateStr.split("-").map(Number);
   if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) {
@@ -116,6 +110,14 @@ export function AuditPage() {
     setFilters({ page: 1, action: "", actor: "", from: "", to: "" });
   };
 
+  const formatActionLabel = React.useCallback(
+    (action: string) =>
+      t(`settings.audit.actions.${auditActionToI18nKey(action)}`, {
+        defaultValue: action,
+      }),
+    [t],
+  );
+
   const pageData = auditQuery.data;
   const items = pageData?.items ?? [];
   const totalPages = Math.max(1, pageData?.totalPages ?? 1);
@@ -139,14 +141,24 @@ export function AuditPage() {
             <SelectTrigger aria-label={t("settings.audit.filterAction")}>
               <SelectValue placeholder={t("settings.audit.allActions")} />
             </SelectTrigger>
-            <SelectContent>
+            <SelectContent className="max-h-80">
               <SelectItem value={ALL_ACTION_VALUE}>
                 {t("settings.audit.allActions")}
               </SelectItem>
-              {KNOWN_ACTIONS.map((act) => (
-                <SelectItem key={act} value={act}>
-                  {act}
-                </SelectItem>
+              {KNOWN_ACTION_GROUPS.map((group) => (
+                <SelectGroup key={group.group}>
+                  <SelectLabel>
+                    {t(`settings.audit.actionGroups.${group.group}`)}
+                  </SelectLabel>
+                  {group.actions.map((act) => (
+                    <SelectItem key={act} value={act}>
+                      <span>{formatActionLabel(act)}</span>
+                      <span className="ml-2 font-mono text-[10px] text-muted-foreground">
+                        {act}
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
               ))}
             </SelectContent>
           </Select>
@@ -212,44 +224,52 @@ export function AuditPage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {items.map((entry) => (
-                <TableRow key={entry.id}>
-                  <TableCell className="font-mono text-xs tabular-nums text-muted-foreground">
-                    {formatTimestamp(entry.time, locale)}
-                  </TableCell>
-                  <TableCell className="font-mono text-xs font-medium">
-                    {entry.action}
-                  </TableCell>
-                  <TableCell className="font-mono text-xs">
-                    {entry.actor}
-                  </TableCell>
-                  <TableCell className="font-mono text-xs text-muted-foreground max-w-[160px] truncate">
-                    {entry.target || "-"}
-                  </TableCell>
-                  <TableCell>
-                    <Badge
-                      variant={
-                        entry.result === "ok" ? "secondary" : "destructive"
-                      }
-                      className={
-                        entry.result === "ok"
-                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                          : ""
-                      }
-                    >
-                      {entry.result}
-                    </Badge>
-                  </TableCell>
-                  <TableCell className="font-mono text-xs text-muted-foreground">
-                    {entry.ip || "-"}
-                  </TableCell>
-                  <TableCell className="font-mono text-xs text-muted-foreground max-w-[260px] truncate">
-                    {entry.detail && Object.keys(entry.detail).length > 0
-                      ? JSON.stringify(entry.detail)
-                      : "-"}
-                  </TableCell>
-                </TableRow>
-              ))}
+              {items.map((entry) => {
+                const label = formatActionLabel(entry.action);
+                return (
+                  <TableRow key={entry.id}>
+                    <TableCell className="font-mono text-xs tabular-nums text-muted-foreground">
+                      {formatTimestamp(entry.time, locale)}
+                    </TableCell>
+                    <TableCell>
+                      <div className="text-xs font-medium">{label}</div>
+                      {label !== entry.action && (
+                        <div className="font-mono text-[11px] text-muted-foreground">
+                          {entry.action}
+                        </div>
+                      )}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">
+                      {entry.actor}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground max-w-[160px] truncate">
+                      {entry.target || "-"}
+                    </TableCell>
+                    <TableCell>
+                      <Badge
+                        variant={
+                          entry.result === "ok" ? "secondary" : "destructive"
+                        }
+                        className={
+                          entry.result === "ok"
+                            ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                            : ""
+                        }
+                      >
+                        {entry.result}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground">
+                      {entry.ip || "-"}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground max-w-[260px] truncate">
+                      {entry.detail && Object.keys(entry.detail).length > 0
+                        ? JSON.stringify(entry.detail)
+                        : "-"}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
         )}

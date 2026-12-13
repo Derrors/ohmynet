@@ -33,6 +33,7 @@ import {
   type DeviceSubscriptionInput,
   type DeviceSubscriptionPreviewResponse,
 } from "@/lib/proxy-api";
+import { copyToClipboard } from "@/lib/clipboard";
 import { useManagedDevices } from "@/lib/use-devices";
 import { formatTimestamp } from "@/lib/utils";
 import { QrCodeSvg } from "@/components/common/qr-code-svg";
@@ -96,31 +97,7 @@ interface RevealedTokenModalState {
   isRotated: boolean;
 }
 
-async function copyText(text: string): Promise<boolean> {
-  if (!text) return false;
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // fallback below
-  }
-  try {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.focus();
-    ta.select();
-    const ok = document.execCommand("copy");
-    ta.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
+const copyText = copyToClipboard;
 
 export function ProxySubscriptionsPage() {
   const { t, i18n } = useTranslation();

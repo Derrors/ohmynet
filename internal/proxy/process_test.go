@@ -192,3 +192,50 @@ func TestRegionKeywordWordBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestNodeFingerprintDeterministicAndCollisionResistant(t *testing.T) {
+	n1 := proxy.ProxyNode{
+		"name":    "HK-Node-A",
+		"type":    "vmess",
+		"server":  "192.0.2.10",
+		"port":    443,
+		"uuid":    "11111111-1111-1111-1111-111111111111",
+		"alterId": int64(0),
+		"tls":     true,
+		"network": "ws",
+		"ws-opts": map[string]any{"path": "/ws", "headers": map[string]any{"Host": "ws.example.com", "X-A": "1"}},
+		"alpn":    []string{"h2", "http/1.1"},
+	}
+	// 不同名称、不同整数/浮点数值类型、不同 map 构造顺序应产出完全一致的指纹。
+	n2 := proxy.ProxyNode{
+		"name":    "HK-Node-B-Renamed",
+		"type":    "vmess",
+		"server":  "192.0.2.10",
+		"port":    float64(443),
+		"uuid":    "11111111-1111-1111-1111-111111111111",
+		"alterId": 0,
+		"tls":     true,
+		"network": "ws",
+		"ws-opts": map[string]any{"headers": map[string]any{"X-A": "1", "Host": "ws.example.com"}, "path": "/ws"},
+		"alpn":    []any{"h2", "http/1.1"},
+	}
+	fp1 := proxy.NodeFingerprint(n1)
+	fp2 := proxy.NodeFingerprint(n2)
+	if fp1 == "" || fp1 != fp2 {
+		t.Fatalf("expected identical fingerprint for semantically equivalent nodes: %q vs %q", fp1, fp2)
+	}
+
+	// 字段边界拼接碰撞测试：server="ab"+password="c" 绝不能等于 server="a"+password="bc"。
+	a := proxy.ProxyNode{"type": "ss", "server": "ab", "password": "c", "port": 443}
+	b := proxy.ProxyNode{"type": "ss", "server": "a", "password": "bc", "port": 443}
+	if proxy.NodeFingerprint(a) == proxy.NodeFingerprint(b) {
+		t.Fatalf("fingerprint collision across field boundaries")
+	}
+
+	// dialer-proxy 必须区分。
+	n3 := n1.Clone()
+	n3["dialer-proxy"] = "RELAY"
+	if proxy.NodeFingerprint(n3) == fp1 {
+		t.Fatalf("expected distinct fingerprint when dialer-proxy differs")
+	}
+}

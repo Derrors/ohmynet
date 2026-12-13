@@ -105,7 +105,7 @@ func (s *Service) FindCoveringCertificate(_ context.Context, hostname string) (*
 	if chosen == nil {
 		return nil, nil
 	}
-	dto := s.recordToCertificateDTO(chosen, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(), s.loadIngressHostnames())
+	dto := s.recordToCertificateDTO(chosen, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(context.Background()), s.loadIngressHostnames(context.Background()))
 	return &dto, nil
 }
 
@@ -149,7 +149,7 @@ func (s *Service) EnsureOwnedCertificate(ctx context.Context, owner string, doma
 	return dto, err
 }
 
-func (s *Service) ensureOwnedCertificate(_ context.Context, owner string, domains []string, accountID, dnsProviderID string) (*CertificateDTO, bool, error) {
+func (s *Service) ensureOwnedCertificate(ctx context.Context, owner string, domains []string, accountID, dnsProviderID string) (*CertificateDTO, bool, error) {
 	cleanOwner := strings.TrimSpace(owner)
 	if cleanOwner == "" {
 		return nil, false, fmt.Errorf("%w: owner is required", ErrInvalidInput)
@@ -163,7 +163,7 @@ func (s *Service) ensureOwnedCertificate(_ context.Context, owner string, domain
 		return nil, false, fmt.Errorf("%w: invalid acme account: %v", ErrInvalidInput, err)
 	}
 	provID := strings.TrimSpace(dnsProviderID)
-	if _, err := s.findAndCheckDNSProvider(provID); err != nil {
+	if _, err := s.findAndCheckDNSProvider(ctx, provID); err != nil {
 		return nil, false, err
 	}
 
@@ -206,7 +206,7 @@ func (s *Service) ensureOwnedCertificate(_ context.Context, owner string, domain
 					return nil, false, fmt.Errorf("update owned certificate: %w", saveErr)
 				}
 			}
-			dto := s.recordToCertificateDTO(fresh, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(), s.loadIngressHostnames())
+			dto := s.recordToCertificateDTO(fresh, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(ctx), s.loadIngressHostnames(ctx))
 			recMu.Unlock()
 			return &dto, false, nil
 		}
@@ -225,7 +225,7 @@ func (s *Service) ensureOwnedCertificate(_ context.Context, owner string, domain
 	if err := s.app.Save(rec); err != nil {
 		return nil, false, fmt.Errorf("create owned certificate: %w", err)
 	}
-	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(), s.loadIngressHostnames())
+	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(ctx), s.loadIngressHostnames(ctx))
 	return &dto, true, nil
 }
 
@@ -289,7 +289,7 @@ func (s *Service) ReleaseOwnedCertificate(ctx context.Context, owner string, cer
 }
 
 // ListOwned 列出指定所有者的全部证书元数据（不含私钥，M3d §3）。
-func (s *Service) ListOwned(_ context.Context, owner string) ([]CertificateDTO, error) {
+func (s *Service) ListOwned(ctx context.Context, owner string) ([]CertificateDTO, error) {
 	cleanOwner := strings.TrimSpace(owner)
 	if cleanOwner == "" {
 		return nil, fmt.Errorf("%w: owner is required", ErrInvalidInput)
@@ -306,8 +306,8 @@ func (s *Service) ListOwned(_ context.Context, owner string) ([]CertificateDTO, 
 		return nil, err
 	}
 	accMap := s.loadAccountCAMap()
-	provMap := s.loadDNSProviderInfoMap()
-	ingHosts := s.loadIngressHostnames()
+	provMap := s.loadDNSProviderInfoMap(ctx)
+	ingHosts := s.loadIngressHostnames(ctx)
 	out := make([]CertificateDTO, 0, len(recs))
 	for _, r := range recs {
 		out = append(out, s.recordToCertificateDTO(r, accMap, provMap, ingHosts))
@@ -316,7 +316,7 @@ func (s *Service) ListOwned(_ context.Context, owner string) ([]CertificateDTO, 
 }
 
 // ListAllOwnedByPrefix 列出所有 owned_by 以指定前缀（如 "exposure:"）开头的证书，供孤儿扫描使用（M3d §3）。
-func (s *Service) ListAllOwnedByPrefix(_ context.Context, prefix string) ([]CertificateDTO, error) {
+func (s *Service) ListAllOwnedByPrefix(ctx context.Context, prefix string) ([]CertificateDTO, error) {
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
 	if err != nil {
 		return nil, err
@@ -329,8 +329,8 @@ func (s *Service) ListAllOwnedByPrefix(_ context.Context, prefix string) ([]Cert
 		return nil, err
 	}
 	accMap := s.loadAccountCAMap()
-	provMap := s.loadDNSProviderInfoMap()
-	ingHosts := s.loadIngressHostnames()
+	provMap := s.loadDNSProviderInfoMap(ctx)
+	ingHosts := s.loadIngressHostnames(ctx)
 	out := make([]CertificateDTO, 0, len(recs))
 	for _, r := range recs {
 		out = append(out, s.recordToCertificateDTO(r, accMap, provMap, ingHosts))

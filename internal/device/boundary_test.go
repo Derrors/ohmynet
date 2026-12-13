@@ -48,9 +48,9 @@ func TestDeviceModuleDoesNotImportTrafficPackage(t *testing.T) {
 	}
 }
 
-// TestDeviceModuleDoesNotReadNetdiagTablesDirectly 覆盖 M6b §6 模块边界守卫：
-// internal/device 及其子包严禁直接读取 netdiag_reports 等 netdiag 数据库集合；
-// 除 internal/device/adapter/upnpigd（按 D1 复用 netdiag SSDP/校验逻辑）外，device 核心包严禁 import internal/netdiag。
+// TestDeviceModuleDoesNotReadNetdiagTablesDirectly 覆盖 M6b §6 / M9 模块边界守卫：
+// internal/device 及其全部子包（含 adapter/upnpigd）严禁直接读取 netdiag_reports 等 netdiag 数据库集合，
+// 也严禁直接 import internal/netdiag（只读 SSDP/UPnP 能力统一通过 internal/upnp 复用）。
 func TestDeviceModuleDoesNotReadNetdiagTablesDirectly(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -71,25 +71,30 @@ func TestDeviceModuleDoesNotReadNetdiagTablesDirectly(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		if d.IsDir() || !strings.HasSuffix(path, ".go") {
 			return nil
 		}
 		rel, _ := filepath.Rel(deviceDir, path)
 		relSlash := filepath.ToSlash(rel)
-		inUPnPIGD := strings.HasPrefix(relSlash, "adapter/upnpigd/")
+		isTestFile := strings.HasSuffix(path, "_test.go")
 
-		f, pErr := parser.ParseFile(fset, path, nil, 0)
+		parseMode := parser.Mode(0)
+		if isTestFile {
+			parseMode = parser.ImportsOnly
+		}
+		f, pErr := parser.ParseFile(fset, path, nil, parseMode)
 		if pErr != nil {
 			return pErr
 		}
-		if !inUPnPIGD {
-			for _, imp := range f.Imports {
-				impPath := strings.Trim(imp.Path.Value, `"`)
-				if impPath == "github.com/Derrors/ohmynet/internal/netdiag" ||
-					strings.HasPrefix(impPath, "github.com/Derrors/ohmynet/internal/netdiag/") {
-					t.Errorf("M6b §6 violation: %s must read netdiag via NetdiagTopologyProvider, not import %q directly", relSlash, impPath)
-				}
+		for _, imp := range f.Imports {
+			impPath := strings.Trim(imp.Path.Value, `"`)
+			if impPath == "github.com/Derrors/ohmynet/internal/netdiag" ||
+				strings.HasPrefix(impPath, "github.com/Derrors/ohmynet/internal/netdiag/") {
+				t.Errorf("M9 boundary violation: %s must not import %q directly (use internal/upnp or NetdiagTopologyProvider)", relSlash, impPath)
 			}
+		}
+		if isTestFile {
+			return nil
 		}
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch node := n.(type) {

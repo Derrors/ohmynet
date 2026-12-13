@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/notify"
+	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/migrations"
 
@@ -227,6 +229,7 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 
 	// D6：若节点有变化且实例为 full 模式，评估订阅自动应用的三个条件。
 	if changed {
+		s.markInstanceModelChanged(instID)
 		res.AutoApply = s.evaluateAndMaybeAutoApplySubscriptionLocked(ctx, instID, srcRec.Id, srcName, prevNodeCount, len(procRes.Nodes))
 	}
 	return res, nil
@@ -282,16 +285,18 @@ func (s *Service) recordRefreshFailure(
 	// A1：仅在同一轮连续失败刚好达到第 3 次时发一次通知，之后不重复告警，直到成功后重置。
 	notified := false
 	if newStreak == ConsecutiveFailureNotify && s.notifier != nil {
-		_ = s.notifier.Notify(ctx, NotifyEvent{
+		_ = s.notifier.Notify(ctx, notify.Event{
 			Module:     ModuleName,
 			Event:      "subscription_fetch_failed",
-			Severity:   "warning",
-			InstanceID: srcRec.GetString("instance"),
-			SourceID:   srcRec.Id,
-			SourceName: srcRec.GetString("name"),
+			Severity:   notify.SeverityWarn,
+			TargetID:   srcRec.Id,
+			TargetName: srcRec.GetString("name"),
 			Title:      fmt.Sprintf("订阅 %s 连续抓取失败 %d 次", srcRec.GetString("name"), newStreak),
 			Message:    fmt.Sprintf("已保留上一份成功快照（%d 个节点），最新错误：%s", prevNodeCount, errMsg),
 			Detail: map[string]any{
+				"instance_id":          srcRec.GetString("instance"),
+				"source_id":            srcRec.Id,
+				"source_name":          srcRec.GetString("name"),
 				"consecutive_failures": newStreak,
 				"prev_node_count":      prevNodeCount,
 			},
@@ -428,6 +433,7 @@ func (s *Service) evaluateAndMaybeAutoApplySubscriptionLocked(
 			out.Warnings = append(out.Warnings, fmt.Sprintf("订阅已自动应用，但已部署记录保存失败（旧引用已清空，后续拉取将按哈希补建）：%v", saveErr))
 		}
 	}
+	s.markInstanceApplied(inst.Id)
 	out.Applied = true
 	out.Reason = "auto-applied subscription update"
 	if len(out.Warnings) > 0 {
@@ -535,46 +541,16 @@ func (s *Service) pruneSnapshotsForSource(sourceID string, now time.Time) {
 
 // StartScheduler 启动订阅定时刷新调度器（§3 #8：按 refresh_interval_sec + 随机抖动，同一实例串行执行）。
 func (s *Service) StartScheduler(ctx context.Context) {
-	s.schedMu.Lock()
-	if s.schedCancel != nil {
-		s.schedMu.Unlock()
-		return
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	s.schedCancel = cancel
-	s.schedDone = done
-	s.schedMu.Unlock()
-
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(1 * time.Minute)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-runCtx.Done():
-				return
-			case <-ticker.C:
-				s.runDueRefreshes(runCtx)
-			}
-		}
-	}()
+	s.sched.StartLoop(ctx, schedule.LoopOptions{
+		Name:     "proxy.subscription_refresh",
+		Interval: 1 * time.Minute,
+		Logger:   s.logger,
+	}, s.runDueRefreshes)
 }
 
 // Stop 停止定时刷新调度器及活跃控制台日志 WebSocket 客户端并等待退出。
 func (s *Service) Stop() {
-	s.schedMu.Lock()
-	cancel := s.schedCancel
-	done := s.schedDone
-	s.schedCancel = nil
-	s.schedDone = nil
-	s.schedMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
-	}
+	s.sched.Stop()
 	s.closeConsoleLogsWS()
 }
 

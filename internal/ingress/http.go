@@ -48,7 +48,7 @@ func (s *Service) handleUpdateSettings(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	st, err := s.UpdateSettings(e.Request.Context(), actorID(e), e.RealIP(), in)
+	st, err := s.UpdateSettings(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return s.writeIngressError(e, err)
 	}
@@ -76,7 +76,7 @@ func (s *Service) handleCreateRoute(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.CreateRoute(e.Request.Context(), actorID(e), e.RealIP(), in)
+	item, err := s.CreateRoute(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return s.writeIngressError(e, err)
 	}
@@ -88,7 +88,7 @@ func (s *Service) handleUpdateRoute(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.UpdateRoute(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"), in)
+	item, err := s.UpdateRoute(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), in)
 	if err != nil {
 		return s.writeIngressError(e, err)
 	}
@@ -96,17 +96,10 @@ func (s *Service) handleUpdateRoute(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleDeleteRoute(e *core.RequestEvent) error {
-	if err := s.DeleteRoute(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
+	if err := s.DeleteRoute(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
 		return s.writeIngressError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
-}
-
-func actorID(e *core.RequestEvent) string {
-	if e.Auth != nil {
-		return e.Auth.Id
-	}
-	return "unknown"
 }
 
 func (s *Service) writeIngressError(e *core.RequestEvent, err error) error {

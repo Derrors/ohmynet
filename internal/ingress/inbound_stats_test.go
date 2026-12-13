@@ -32,6 +32,38 @@ func indexInboundDeltas(list []ingress.InboundRouteDelta) map[ingress.RouteCount
 	return m
 }
 
+// drainInboundUntil 累积排空入站增量直至满足预期条件或超时，消除客户端收完响应体与服务端 handler defer 记账之间的微秒级竞态。
+func drainInboundUntil(svc *ingress.Service, timeout time.Duration, ready func(map[ingress.RouteCounterKey]ingress.InboundRouteDelta) bool) map[ingress.RouteCounterKey]ingress.InboundRouteDelta {
+	acc := make(map[ingress.RouteCounterKey]ingress.InboundRouteDelta)
+	deadline := time.Now().Add(timeout)
+	for {
+		for _, d := range svc.DrainInboundStats() {
+			k := ingress.RouteCounterKey{RouteID: d.RouteID, ListenerType: d.ListenerType}
+			cur := acc[k]
+			cur.RouteID = d.RouteID
+			if d.ExposureID != "" {
+				cur.ExposureID = d.ExposureID
+			}
+			cur.ListenerType = d.ListenerType
+			cur.Requests += d.Requests
+			cur.BytesIn += d.BytesIn
+			cur.BytesOut += d.BytesOut
+			cur.Status2xx += d.Status2xx
+			cur.Status3xx += d.Status3xx
+			cur.Status4xx += d.Status4xx
+			cur.Status5xx += d.Status5xx
+			cur.WSUpgrades += d.WSUpgrades
+			cur.WSBytesIn += d.WSBytesIn
+			cur.WSBytesOut += d.WSBytesOut
+			acc[k] = cur
+		}
+		if ready == nil || ready(acc) || !time.Now().Before(deadline) {
+			return acc
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 func makeHTTPSClient(targetAddr, sni string, pool *tls.Config, proxyHdr []byte) *http.Client {
 	return &http.Client{
 		Timeout: 5 * time.Second,
@@ -312,7 +344,15 @@ func TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild(t *testing.T) {
 	}
 
 	// 第 1 次 Drain（WebSocket 仍保持打开！验证「边传边计」）
-	d1 := indexInboundDeltas(env.svc.DrainInboundStats())
+	d1 := drainInboundUntil(env.svc, 500*time.Millisecond, func(m map[ingress.RouteCounterKey]ingress.InboundRouteDelta) bool {
+		return m[ingress.RouteCounterKey{RouteID: appRouteID, ListenerType: ingress.ListenerDirect}].Requests >= 3 &&
+			m[ingress.RouteCounterKey{RouteID: appRouteID, ListenerType: ingress.ListenerFRP}].Requests >= 1 &&
+			m[ingress.RouteCounterKey{RouteID: authRoute.ID, ListenerType: ingress.ListenerDirect}].Requests >= 1 &&
+			m[ingress.RouteCounterKey{RouteID: lanRoute.ID, ListenerType: ingress.ListenerFRP}].Requests >= 1 &&
+			m[ingress.RouteCounterKey{RouteID: badRoute.ID, ListenerType: ingress.ListenerDirect}].Requests >= 1 &&
+			m[ingress.RouteCounterKey{RouteID: "", ListenerType: ingress.ListenerDirect}].Requests >= 1 &&
+			m[ingress.RouteCounterKey{RouteID: "", ListenerType: ingress.ListenerFRP}].Requests >= 1
+	})
 
 	appDirect := d1[ingress.RouteCounterKey{RouteID: appRouteID, ListenerType: ingress.ListenerDirect}]
 	if appDirect.ExposureID != "exp-m7-001" {
@@ -390,7 +430,10 @@ func TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild(t *testing.T) {
 	_, _ = io.ReadAll(respAfter.Body)
 	respAfter.Body.Close()
 
-	d2 := indexInboundDeltas(env.svc.DrainInboundStats())
+	d2 := drainInboundUntil(env.svc, 500*time.Millisecond, func(m map[ingress.RouteCounterKey]ingress.InboundRouteDelta) bool {
+		cur := m[ingress.RouteCounterKey{RouteID: appRouteID, ListenerType: ingress.ListenerDirect}]
+		return cur.Requests >= 1 && cur.WSBytesIn >= 2056 && cur.WSBytesOut >= 2052
+	})
 	appDirect2 := d2[ingress.RouteCounterKey{RouteID: appRouteID, ListenerType: ingress.ListenerDirect}]
 	if appDirect2.ExposureID != "exp-m7-001" || appDirect2.Requests != 1 || appDirect2.Status2xx != 1 || appDirect2.WSUpgrades != 0 {
 		t.Fatalf("post-rebuild appDirect2 mismatch: %+v", appDirect2)

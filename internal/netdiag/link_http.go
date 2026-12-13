@@ -33,7 +33,7 @@ func (s *Service) handleLinkStatus(e *core.RequestEvent) error {
 	if err != nil {
 		return e.InternalServerError("failed to query link diagnostics status", err)
 	}
-	if !isAdminRequest(e) {
+	if !auth.IsAdmin(e) {
 		for i := range status.Targets {
 			status.Targets[i].Target.Address = ""
 		}
@@ -70,7 +70,7 @@ func (s *Service) handleLinkListTargets(e *core.RequestEvent) error {
 	if err != nil {
 		return e.InternalServerError("failed to list link probe targets", err)
 	}
-	if !isAdminRequest(e) {
+	if !auth.IsAdmin(e) {
 		for i := range items {
 			items[i].Address = ""
 		}
@@ -86,11 +86,7 @@ func (s *Service) handleLinkCreateTarget(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	actor := ""
-	if e.Auth != nil {
-		actor = e.Auth.Id
-	}
-	created, err := s.CreateLinkTarget(e.Request.Context(), actor, e.RealIP(), in)
+	created, err := s.CreateLinkTarget(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return writeLinkTargetError(e, err)
 	}
@@ -98,11 +94,7 @@ func (s *Service) handleLinkCreateTarget(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleLinkApplyRecommendedTargets(e *core.RequestEvent) error {
-	actor := ""
-	if e.Auth != nil {
-		actor = e.Auth.Id
-	}
-	items, added, err := s.ApplyRecommendedLinkTargets(e.Request.Context(), actor, e.RealIP())
+	items, added, err := s.ApplyRecommendedLinkTargets(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP())
 	if err != nil {
 		return writeLinkTargetError(e, err)
 	}
@@ -118,11 +110,7 @@ func (s *Service) handleLinkUpdateTarget(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	actor := ""
-	if e.Auth != nil {
-		actor = e.Auth.Id
-	}
-	updated, err := s.UpdateLinkTarget(e.Request.Context(), actor, e.RealIP(), id, in)
+	updated, err := s.UpdateLinkTarget(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
 		return writeLinkTargetError(e, err)
 	}
@@ -131,11 +119,7 @@ func (s *Service) handleLinkUpdateTarget(e *core.RequestEvent) error {
 
 func (s *Service) handleLinkDeleteTarget(e *core.RequestEvent) error {
 	id := strings.TrimSpace(e.Request.PathValue("id"))
-	actor := ""
-	if e.Auth != nil {
-		actor = e.Auth.Id
-	}
-	if err := s.DeleteLinkTarget(e.Request.Context(), actor, e.RealIP(), id); err != nil {
+	if err := s.DeleteLinkTarget(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id); err != nil {
 		return writeLinkTargetError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"deleted": true})
@@ -148,11 +132,7 @@ func (s *Service) handleLinkRun(e *core.RequestEvent) error {
 			return e.BadRequestError("invalid request body", nil)
 		}
 	}
-	actor := ""
-	if e.Auth != nil {
-		actor = e.Auth.Id
-	}
-	res, err := s.RunLinkProbes(e.Request.Context(), actor, e.RealIP(), in)
+	res, err := s.RunLinkProbes(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return writeLinkTargetError(e, err)
 	}

@@ -20,7 +20,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/device/adapter"
 	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd"
-	"github.com/Derrors/ohmynet/internal/netdiag"
+	"github.com/Derrors/ohmynet/internal/upnp"
 )
 
 const (
@@ -378,11 +378,11 @@ func (l *MockLocator) Locate(_ context.Context) (*upnpigd.GatewayEndpoint, error
 	}, nil
 }
 
-// DiscoverAndQuery 使 igdmock.Server 实现 netdiag.UPnPClient（供 exposure 端到端测试注入 ipsource）。
-func (s *Server) DiscoverAndQuery(_ context.Context) (*netdiag.RouterReport, error) {
+// DiscoverAndQuery 使 igdmock.Server 实现 upnp.Client（供 exposure 端到端测试注入 ipsource）。
+func (s *Server) DiscoverAndQuery(_ context.Context) (*upnp.RouterReport, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return &netdiag.RouterReport{
+	return &upnp.RouterReport{
 		Discovered:       true,
 		SenderIP:         "192.168.1.1",
 		IsDefaultGateway: true,
@@ -398,7 +398,7 @@ func (s *Server) DiscoverAndQuery(_ context.Context) (*netdiag.RouterReport, err
 	}, nil
 }
 
-// ExternalIPv4 实现 netdiag.UPnPClient，返回模拟器当前配置的 WAN IPv4 地址。
+// ExternalIPv4 实现 upnp.Client，返回模拟器当前配置的 WAN IPv4 地址。
 func (s *Server) ExternalIPv4(_ context.Context) (netip.Addr, error) {
 	s.mu.Lock()
 	wan := s.wanIPv4

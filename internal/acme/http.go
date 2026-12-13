@@ -56,7 +56,7 @@ func (s *Service) handleCreateAccount(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.CreateAccount(e.Request.Context(), actorID(e), e.RealIP(), in)
+	item, err := s.CreateAccount(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return s.writeACMEError(e, err)
 	}
@@ -64,7 +64,7 @@ func (s *Service) handleCreateAccount(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleDeleteAccount(e *core.RequestEvent) error {
-	if err := s.DeleteAccount(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
+	if err := s.DeleteAccount(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
 		return s.writeACMEError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
@@ -94,7 +94,7 @@ func (s *Service) handleCreateCertificate(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.CreateCertificate(e.Request.Context(), actorID(e), e.RealIP(), in)
+	item, err := s.CreateCertificate(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return s.writeACMEError(e, err)
 	}
@@ -106,7 +106,7 @@ func (s *Service) handleUpdateCertificate(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.UpdateCertificate(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"), in)
+	item, err := s.UpdateCertificate(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), in)
 	if err != nil {
 		return s.writeACMEError(e, err)
 	}
@@ -114,7 +114,7 @@ func (s *Service) handleUpdateCertificate(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleDeleteCertificate(e *core.RequestEvent) error {
-	usedBy, err := s.DeleteCertificate(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"))
+	usedBy, err := s.DeleteCertificate(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"))
 	if err != nil {
 		return s.writeACMEError(e, err)
 	}
@@ -144,7 +144,7 @@ func (s *Service) handleApplyIssue(e *core.RequestEvent) error {
 	if strings.TrimSpace(req.PlanID) == "" {
 		return e.BadRequestError("plan_id is required; preview issuance first", nil)
 	}
-	rep, err := s.ApplyIssue(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"), req.PlanID)
+	rep, err := s.ApplyIssue(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), req.PlanID)
 	if err != nil {
 		if rep != nil {
 			return e.JSON(http.StatusConflict, rep)
@@ -155,7 +155,7 @@ func (s *Service) handleApplyIssue(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleRenewNow(e *core.RequestEvent) error {
-	rep, err := s.RenewNow(e.Request.Context(), actorID(e), e.RealIP(), e.Request.PathValue("id"))
+	rep, err := s.RenewNow(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"))
 	if err != nil {
 		if rep != nil {
 			return e.JSON(http.StatusConflict, rep)
@@ -163,13 +163,6 @@ func (s *Service) handleRenewNow(e *core.RequestEvent) error {
 		return s.writeACMEError(e, err)
 	}
 	return e.JSON(http.StatusOK, rep)
-}
-
-func actorID(e *core.RequestEvent) string {
-	if e.Auth != nil {
-		return e.Auth.Id
-	}
-	return "unknown"
 }
 
 func (s *Service) writeACMEError(e *core.RequestEvent, err error) error {

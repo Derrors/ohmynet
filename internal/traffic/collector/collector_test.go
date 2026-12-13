@@ -778,3 +778,129 @@ func TestCollectorActiveConnectionsCapAndEvictionRebaseline(t *testing.T) {
 		t.Fatalf("expected double-evicted conn still re-baselined without double count (125/240/1), got (%d/%d/%d)", up, down, conns)
 	}
 }
+
+type concurrencyTrackingGeoLookup struct {
+	active    atomic.Int64
+	maxActive atomic.Int64
+	calls     atomic.Int64
+	delay     time.Duration
+	gate      chan struct{}
+}
+
+func (g *concurrencyTrackingGeoLookup) Lookup(ctx context.Context, ip string) (*geoip.Location, error) {
+	cur := g.active.Add(1)
+	defer g.active.Add(-1)
+	for {
+		prev := g.maxActive.Load()
+		if cur <= prev || g.maxActive.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	g.calls.Add(1)
+	if g.gate != nil {
+		select {
+		case <-g.gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if g.delay > 0 {
+		select {
+		case <-time.After(g.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return &geoip.Location{Country: "US", CountryName: "United States", Continent: "NA"}, nil
+}
+
+func TestCollectorBoundedGeoWorkerPoolCoalescingAndCleanStop(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	w := writer.New(db, nil)
+	defer w.Close()
+
+	rtStore := realtime.NewStore(180, quietLogger())
+	geo := &concurrencyTrackingGeoLookup{delay: 5 * time.Millisecond}
+
+	col := collector.New(collector.Options{
+		InstanceID:    "inst-geo-pool",
+		Writer:        w,
+		Realtime:      rtStore,
+		GeoLookup:     geo,
+		Logger:        quietLogger(),
+		GeoWorkers:    4,
+		MaxGeoPending: 128,
+	})
+
+	startStr := time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)
+	conns := make([]mihomo.Connection, 0, 40)
+	for i := 0; i < 40; i++ {
+		conns = append(conns, mihomo.Connection{
+			ID:       fmt.Sprintf("g-%d", i),
+			Start:    startStr,
+			Upload:   10,
+			Download: 20,
+			Metadata: mihomo.ConnectionMetadata{
+				Host:          fmt.Sprintf("h-%d.example.com", i),
+				DestinationIP: fmt.Sprintf("203.0.113.%d", (i%40)+1),
+			},
+		})
+	}
+	col.ProcessSnapshot(&mihomo.ConnectionsData{Connections: conns})
+
+	if err := col.WaitGeo(ctx); err != nil {
+		t.Fatalf("WaitGeo failed: %v", err)
+	}
+	if maxConc := geo.maxActive.Load(); maxConc > 4 {
+		t.Fatalf("GeoIP worker concurrency exceeded pool size 4: maxActive=%d", maxConc)
+	}
+	col.Stop(ctx)
+
+	var cUp, cDown, cConns int64
+	if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM country_stats WHERE instance_id='inst-geo-pool' AND country='US'`).Scan(&cUp, &cDown, &cConns); err != nil {
+		t.Fatal(err)
+	}
+	if cUp != 400 || cDown != 800 || cConns != 40 {
+		t.Fatalf("expected country totals 400/800/40, got %d/%d/%d", cUp, cDown, cConns)
+	}
+
+	// 验证队列硬上限与慢查询阻塞时 Stop() 能迅速取消退出不泄漏 goroutine。
+	slowGeo := &concurrencyTrackingGeoLookup{gate: make(chan struct{})}
+	colSlow := collector.New(collector.Options{
+		InstanceID:    "inst-geo-slow",
+		Writer:        w,
+		GeoLookup:     slowGeo,
+		Logger:        quietLogger(),
+		GeoWorkers:    2,
+		MaxGeoPending: 5,
+	})
+	burst := make([]mihomo.Connection, 0, 20)
+	for i := 0; i < 20; i++ {
+		burst = append(burst, mihomo.Connection{
+			ID:       fmt.Sprintf("s-%d", i),
+			Start:    startStr,
+			Upload:   1,
+			Download: 2,
+			Metadata: mihomo.ConnectionMetadata{
+				Host:          fmt.Sprintf("s-%d.example.com", i),
+				DestinationIP: fmt.Sprintf("198.51.100.%d", i+1),
+			},
+		})
+	}
+	colSlow.ProcessSnapshot(&mihomo.ConnectionsData{Connections: burst})
+	if colSlow.GeoDropped() == 0 {
+		t.Fatalf("expected MaxGeoPending=5 to drop excess burst IPs, got GeoDropped=0")
+	}
+	stopCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	stopStart := time.Now()
+	colSlow.Stop(stopCtx)
+	if elapsed := time.Since(stopStart); elapsed > 2*time.Second {
+		t.Fatalf("Collector.Stop blocked too long on slow GeoIP workers: %v", elapsed)
+	}
+}

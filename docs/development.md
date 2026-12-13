@@ -30,15 +30,19 @@ go version
 
 ## 2. 常用命令
 
-```bash
-make web-install   # 安装前端依赖（pnpm --frozen-lockfile）
-make web-build     # 构建前端并同步产物到 internal/webui/dist/
-make build         # 构建单二进制（含嵌入前端）-> bin/ohmynet
-make build-arm64   # 交叉编译 linux/arm64 单二进制 -> bin/ohmynet-linux-arm64
-make test          # 运行 Go 单元测试 + 前端 Vitest
-make lint          # 检查 gofmt、go vet、TypeScript 类型检查与 ESLint
-make dev           # 查看前后端联合开发启动说明
-```
+| 命令 | 说明 |
+|---|---|
+| `make web-install` | 安装前端依赖（`cd web && pnpm install --frozen-lockfile`） |
+| `make web-build` | 构建前端（含 `tsc --noEmit`、`vite build` 与 `check-bundle-size.mjs`）并同步产物到 `internal/webui/dist/` |
+| `make build` | 构建控制面单二进制（含嵌入前端）→ `bin/ohmynet` |
+| `make build-arm64` | 交叉编译 `linux/arm64` 控制面单二进制 → `bin/ohmynet-linux-arm64` |
+| `make build-agent` | 构建本机架构 VPS Agent 单二进制 → `bin/ohmynet-agent` |
+| `make build-agent-amd64` | 交叉编译 `linux/amd64` VPS Agent → `bin/ohmynet-agent-linux-amd64` |
+| `make build-agent-arm64` | 交叉编译 `linux/arm64` VPS Agent → `bin/ohmynet-agent-linux-arm64` |
+| `make test` | 运行全量 Go 测试（`CGO_ENABLED=0 go test -count=1 ./...`）与前端 Vitest（`cd web && pnpm test`） |
+| `make lint` | 依次执行 `gofmt` 检查、`go mod tidy -diff`、`go vet`、`tools/check-fixtures` 隐私/私钥扫描、`pnpm typecheck` 与 `pnpm lint`（含 `check-i18n.mjs`） |
+| `make dev` | 打印前后端联合开发启动说明 |
+| `make clean` | 清理 `bin/`、`web/dist/` 与 `internal/webui/dist/` |
 
 ### 本地联合开发
 
@@ -52,32 +56,49 @@ CGO_ENABLED=0 go run ./cmd/ohmynet serve --dev --dir ./data
 cd web && pnpm dev
 ```
 
-`ohmynet serve` 仅提供 HTTP 控制面监听（不支持域名参数、不提供 `--https` 与自动签发证书；TLS 与公网入口由后续 M3 `ingress` 模块负责）。默认关闭 CORS，仅在确有跨源调试需求时通过 `--origins http://127.0.0.1:5173` 显式开启。
+`ohmynet serve` 仅提供 HTTP 控制面监听（不支持域名参数、不提供 `--https` 与自动签发证书；TLS 终止与公网入口由 `ingress` 模块负责）。默认关闭 CORS，仅在确有跨源调试需求时通过 `--origins http://127.0.0.1:5173` 显式开启。
 
-### M1 调试环境变量（默认均关闭）
+### 调试环境变量（默认均关闭）
 
 - `OHMYNET_ENABLE_FAKE_DNS=1`（或启动时传入 `--dev`）：注册内存模拟 DDNS 服务商 `fake`，用于离线端到端演示与测试；生产默认配置下不可见。
 - `OHMYNET_NET_TRACE=1`：输出 `internal/netx` 底层建立连接后的内核实际 `LocalAddr` / `RemoteAddr` 与 DNS 查询追踪日志（不含 URL query 与凭据），用于核验出站绑定与无 fake-ip 泄露。
 
 ### `internal/netx` 出网与 DNS 解析约定
 
-所有业务模块（`netdiag`、`ddns`、`mihomo`、`traffic`、`geoip`）的出站 HTTP/WebSocket 与 DNS 解析均统一通过 `internal/netx` 发起（由 `internal/netx/guard_test.go` 的 AST 静态守卫强约束）：
+所有控制面业务模块（`netdiag`、`ddns`、`acme`、`mihomo`、`proxy`、`traffic`、`geoip`、`device`、`tunnel`、`agent`、`mcp/stdio` 等）的出站 HTTP/WebSocket 与 DNS 解析均统一通过 `internal/netx` 发起（由 `internal/netx/guard_test.go` 的 AST 静态守卫强约束）：
 
-- **常规域名（包含点号 `.`，无论公网域名或 `.local` 等多标签域名）**：强制通过绑定物理出口源地址的自建 DNS 解析器向公共 DNS 上游直连查询，不走系统 `resolv.conf` 或 mihomo TUN，且自动拒绝 `198.18.0.0/15` fake-ip 劫持结果。
+- **常规域名（包含点号 `.`，无论公网域名或 `.local` 等多标签域名）**：强制通过绑定物理出口源地址的自建并行 DNS 解析器向公共 DNS 上游直连查询，不走系统 `resolv.conf` 或 mihomo TUN，且自动拒绝 `198.18.0.0/15` fake-ip 劫持结果；HTTP 客户端复用出口绑定的池化 `http.Transport` 并带出口信息缓存。
 - **单标签本地主机名例外（不含点号，如 `localhost` 或 Docker Compose 桥接网络内的容器服务名）**：为了支持容器内通过服务名访问同网络中的 mihomo / 模拟节点，仅此类无点号主机名允许回退至系统/容器内嵌 DNS（`net.DefaultResolver`）；该路径同样写入 `OHMYNET_NET_TRACE`（`kind=dns proto=system-local`），并在拨号前强制拦截任何解析到 fake-ip（`198.18.0.0/15`）的结果。
+- **系统路由例外**：仅 `internal/core/update` 在执行签名自更新时允许调用 `netx.NewSystemHTTPClient`（由 AST 守卫限制调用方隔离）。
 
 ### 密钥库 `kind` 枚举与凭据格式
 
-通过 `/api/secrets` 创建或修改密钥时，`kind` 仅接受以下枚举值（由 `GET /api/secrets` 的 `allowed_kinds` 返回；新建留空默认归入 `generic`）：
+通过 `/api/secrets` 管理密钥时，`kind` 仅接受 `internal/core/secret` 定义的以下 **14 种**枚举值（由 `GET /api/secrets` 的 `allowed_kinds` 返回；新建留空默认归入 `generic`）：
 
-- `mihomo`：受管 mihomo controller secret（仅 `mihomo` 模块可解密）
-- `geoip` / `maxmind`：MaxMind License Key（仅 `geoip` 模块可解密）
-- `cloudflare` / `aliyun` / `dnspod` / `generic`：DDNS 服务商或通用凭据
+| `kind` | 用途 | 作用域与限制 |
+|---|---|---|
+| `mihomo` | 受管 mihomo controller secret | 仅 `mihomo` 模块可解密 |
+| `geoip` | 在线/自定义 GeoIP 服务或下载凭据 | 仅 `geoip` 模块可解密 |
+| `maxmind` | MaxMind License Key | 仅 `geoip` 模块可解密 |
+| `cloudflare` | Cloudflare DNS API Token | DDNS 与 ACME DNS-01 共用 |
+| `aliyun` | 阿里云 DNS OpenAPI 凭据 | DDNS 与 ACME DNS-01 共用 |
+| `dnspod` | DNSPod DNS 凭据 | DDNS 与 ACME DNS-01 共用 |
+| `acme_account` | ACME 账户私钥 | **系统托管**（自动生成，禁止经外部 API 手动新建或修改） |
+| `tls_key` | TLS 证书私钥 | **系统托管**（自动生成，禁止经外部 API 手动新建或修改） |
+| `basic_auth` | `ingress` Basic Auth 凭据 | 仅 `ingress` 模块可解密 |
+| `frp` | `frp` 服务器认证 Token | 仅 `tunnel` / `agent` 模块可解密 |
+| `agent` | `ohmynet-agent` 配对换取的长期认证 Token | **系统托管**（自动生成，禁止经外部 API 手动新建或修改） |
+| `proxy` | 代理订阅源或上游凭据 | 仅 `proxy` 模块可解密 |
+| `device` | 设备适配器凭据（如光猫只读登录凭据） | 仅 `device` 模块可解密 |
+| `generic` | 通用凭据 | 默认缺省类型 |
+
+> **引用保护**：删除密钥前会通过各业务模块注入的 `RefChecker`（含 `mihomo`、`ddns`、`acme`、`ingress`、`tunnel`、`agent`、`proxy`、`device`、`traffic` 等）检查活跃引用；仍被引用的密钥禁止删除并返回 `409 Conflict` 及引用清单。
 
 DDNS 凭据值格式：
 
 - **Cloudflare**：直接填写 Bearer API Token 字符串，或 JSON `{"api_token":"..."}`。
 - **阿里云 DNS（OpenAPI V3 `ACS3-HMAC-SHA256`）**：填写 JSON `{"access_key_id":"...","access_key_secret":"..."}`（或简写 `access_key_id:access_key_secret`）。
+- **DNSPod**：按 DNSPod 凭据格式填写对应的密钥对或 JSON 结构。
 
 ## 3. 目录结构
 
@@ -85,36 +106,61 @@ DDNS 凭据值格式：
 
 ```text
 ohmynet/
-├── cmd/ohmynet/           # 控制面入口
+├── cmd/
+│   ├── ohmynet/           # 控制面入口（serve / traffic / mcp / update / superuser）
+│   └── ohmynet-agent/     # VPS 端独立守护进程（内嵌 frps，无 PocketBase 依赖）
 ├── internal/
-│   ├── core/              # 核心地基（audit, auth, reconcile, secret, server, settings, snapshot, version）
-│   ├── netx/              # 物理出口选择、绑定源地址 Dialer/HTTP 客户端、自建 DNS 解析器与追踪
-│   ├── netdiag/           # 网络环境诊断（TUN 检测、只读 UPnP IGD、多源回显共识、IPv6 与规则引擎）
-│   ├── ddns/              # DDNS 服务商适配（Cloudflare / 阿里云 / dev fake）、IP 来源与 Reconciler
-│   ├── mihomo/            # 受管 mihomo 实例管理、只读 GET controller 客户端与共享 /connections Hub
-│   ├── geoip/             # 三模式 GeoIP 查询（local_first / local / online）、纯 Go MMDB 热加载与校验下载
-│   ├── traffic/           # 独立 traffic.db 采集器、防丢刷盘、聚合查询、保留清理、WS 实时推送与导入
-│   └── webui/             # embed.FS 嵌入的前端产物目录
+│   ├── core/              # 核心地基：audit, auth, notify, planstore, reconcile, redact,
+│   │                      # schedule, secret, server (server/wiring/hooks/routes/lifecycle),
+│   │                      # settings, snapshot (Myers diff), tlsutil, update, version
+│   ├── netx/              # 物理出口绑定、池化 Transport、并行 DNS 解析、追踪与出网 AST 守卫
+│   ├── netdiag/           # 网络环境诊断（TUN 检测、只读 UPnP、多源回显、IPv6）与 linkprobe 链路探测
+│   ├── ddns/              # DDNS 服务商适配（Cloudflare / 阿里云 / DNSPod / dev fake）、IP 来源与 Reconciler
+│   ├── acme/              # lego DNS-01 证书签发、自动续签与文件导出
+│   ├── ingress/           # 统一 TLS 终止与反向代理（direct / frp 监听 + 入站原子计数）
+│   ├── tunnel/            # 内嵌 frpc 引擎（frpengine）、隧道编排与入站计数
+│   ├── exposure/          # Service 与 Exposure（auto/frp/ipv6/hybrid/port_forward）编排层
+│   ├── mihomo/            # managedspec（中性规格）、managed（YAML AST 索引）、runtime 控制台与共享 Hub
+│   ├── proxy/             # 代理订阅抓取与解析、编译发布、按设备订阅 /sub/{token} 缓存
+│   ├── traffic/           # 独立 traffic.db 采集器、入站流量统计、聚合查询、保留清理、WS 推送与导入
+│   ├── geoip/             # 三模式 GeoIP 查询（local_first / local / online）、有界工作池与 MMDB 热加载
+│   ├── upnp/              # 中性 UPnP IGD 协议层（SSDP + SOAP）
+│   ├── device/            # 设备发现（ARP/NDP、mDNS、SSDP、OUI）、光猫只读适配、UPnP 端口映射与拓扑
+│   ├── mcp/               # 只读 MCP 服务端（15 工具、Token、限流、脱敏）与 stdio/ 薄桥
+│   ├── agent/             # 控制面侧 VPS Agent 客户端、配对与 frps Reconciler
+│   ├── agentd/            # VPS 端 agent HTTPS 服务、内嵌 frps 与入站探测实现
+│   ├── agentproto/        # 控制面 ↔ Agent 通信协议与 SPKI 公钥指纹校验
+│   └── webui/             # embed.FS 嵌入的前端静态产物目录
 ├── migrations/            # PocketBase 集合迁移（表结构唯一来源）
 ├── tools/
-│   ├── traffic-compare/   # neko-master 与 ohmynet 并行对照工具（不打进镜像）
-│   └── mock-mihomo/       # 合成流量模拟 mihomo controller（仅用于压测与精确对账）
-├── web/                   # Vite + React 19 + TypeScript + Tailwind 4 前端
-├── deploy/                # 示例 docker-compose 与 arm64 隔离测试部署脚本
-└── docs/                  # 设计文档、开发指南与流量 API 契约（traffic-api.md）
+│   ├── release/           # 可复现双平台签名发布构建（ohmynet + ohmynet-agent + install.sh + SHA256SUMS）
+│   ├── check-fixtures/    # 隐私 IP/MAC 与 PEM/OpenSSH/PGP 私钥头扫描工具
+│   ├── traffic-compare/   # neko-master 与 ohmynet 并行对照工具
+│   ├── mock-mihomo/       # 合成流量模拟 mihomo controller（压测与精确对账）
+│   ├── collect-bench/     # 流量采集基准测试工具
+│   ├── inbound-bench/     # 入站计数基准测试
+│   └── gen-oui/           # IEEE OUI 厂商前缀生成工具
+├── web/                   # Vite + React 19 + TypeScript + Tailwind 4 前端与质量校验脚本
+├── deploy/                # docker-compose.yml、systemd 单元模板与 arm64 隔离测试脚本
+├── Dockerfile             # 控制面容器镜像
+├── Dockerfile.agent       # VPS Agent 加固镜像（alpine:3.24 + setcap + 零 setuid/setgid）
+└── docs/                  # 设计、部署、开发、暴露、Agent、流量 API、MCP 与评估文档
 ```
 
 ### 运行时数据目录布局
 
-通过 `--dir <dir>` 指定数据根目录（默认 `./data`）：
+通过 `--dir <dir>` 指定数据根目录（默认 `./data`，systemd 部署默认 `/var/lib/ohmynet`）：
 
 ```text
 <dir>/
-├── pb_data/               # PocketBase 主库与内部文件（data.db / auxiliary.db）
-├── master.key             # 默认主密钥文件（base64 编码的 32 字节，权限 0600）
-├── setup.token            # 仅在未初始化期间存在的一次性初始化令牌（权限 0600，初始化后自动删除）
-├── geoip/                 # 本地 MaxMind MMDB 文件目录（GeoLite2-City.mmdb / GeoLite2-ASN.mmdb）
-└── traffic.db             # M2 流量分析模块的独立 WAL 模式 SQLite 文件（不放进 pb_data）
+├── pb_data/                   # PocketBase 主库与内部文件（data.db / auxiliary.db）
+├── master.key                 # 默认主密钥文件（base64 编码的 32 字节，权限 0600）
+├── setup.token                # 仅在未初始化期间存在的一次性初始化令牌（权限 0600，初始化后自动删除）
+├── geoip/                     # 本地 MaxMind MMDB 文件目录（GeoLite2-City.mmdb / GeoLite2-ASN.mmdb）
+├── traffic.db                 # 流量分析（出站 + 入站）独立 WAL 模式 SQLite 文件（不放进 pb_data）
+├── snapshots/                 # 签名自更新前自动创建的数据库快照目录（最多保留 2 份）
+├── update-status.json         # 自更新最近检查/应用状态（供 Web 只读展示）
+└── update-audit-pending.json  # 自更新待补写进 audit_logs 的记录（服务重启后认领落库）
 ```
 
 ## 4. 鉴权、初始化令牌与 PocketBase 管理后台 `/_/`
@@ -252,12 +298,67 @@ go run ./tools/traffic-compare \
 sudo docker compose -p ohmynet-test -f docker-compose.yml -f docker-compose.mock.yml up -d --build
 ```
 
-## 9. 安全边界说明
+## 9. 质量守卫与本地签名发版构建
 
-- **SSDP / UPnP IGD 发现边界**：`netdiag` 与 `upnp_wan` 仅执行只读 UPnP SOAP 动作，并严格校验 `LOCATION` 必须为等于 SSDP 应答发送方地址的 IP 字面量（且位于出口子网内；`upnp_wan` 额外要求等于默认网关）、`controlURL` 必须与 `LOCATION` 同源并禁用 HTTP 重定向。需明确：**SSDP 发送方地址可被伪造，但劫持需要 ARP 欺骗，超出防护边界**。
-- **mihomo 控制器只读限制**：`internal/mihomo` 的控制器客户端内置 HTTP 方法白名单，仅允许 `GET`（含 WebSocket `GET /connections`），并强制通过 `Authorization: Bearer <secret>` 请求头传递密钥；M2a 阶段不向 mihomo 发起任何写操作。
+### 9.1 架构 AST 静态守卫
+
+ohmynet 使用 `go/ast` 单元测试在每次 `go test` 时强约束关键安全与模块边界：
+
+- **统一出网与协议隔离（`internal/netx/guard_test.go`）**：
+  - 禁止控制面生产代码与严格业务包绕过 `internal/netx` 直接构造 `http.Client`/`http.Transport`/`net.Dialer`/`net.Resolver`/`tls.Dialer` 或调用 `net/http` 默认出网入口；
+  - 禁止 `internal/netx` 生产代码使用 `SOCK_RAW` 或原始 ICMP 套接字；
+  - 限制 `netx.NewSystemHTTPClient` 仅允许 `internal/core/update` 调用；
+  - 限制全仓库 UPnP 写动作（`AddPortMapping` / `DeletePortMapping`）仅允许出现在 `internal/device/adapter/upnpigd/`，其余禁止动作全仓禁用。
+- **模块边界守卫**：
+  - `internal/mcp/guard_test.go`：禁止 `internal/mcp` 导入任何业务写路径包、强校验 `*Reader` 方法仅以 `Get`/`List`/`Query` 开头，且 `internal/mcp/stdio` 禁止导入 PocketBase / `dbx` 或业务包；
+  - `internal/exposure/ast_guard_test.go`、`internal/agent/ast_guard_test.go`、`internal/tunnel/ast_guard_test.go`、`internal/proxy/ast_guard_test.go`、`internal/mihomo/runtime/ast_guard_test.go`、`internal/device/adapter/{upnpigd,zteont}/guard_test.go`、`internal/netdiag/linkprobe/guard_test.go`：各自守卫对应模块的只读/写路径隔离与跨模块依赖边界。
+
+### 9.2 Fixture 隐私与私钥头扫描（`tools/check-fixtures`）
+
+```bash
+CGO_ENABLED=0 go run ./tools/check-fixtures .
+```
+
+该工具已集成到 `make lint` 中，扫描全仓库测试固件与 `*_test.go` 内联字面量，强拦截：
+- 非保留 IPv4/IPv6 地址（仅放行 RFC 5737 `192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`、RFC 3849 `2001:db8::/32`、`192.168.1.0/24`、回环与知名公共 DNS）；
+- 非占位 MAC 地址；
+- 任何 PEM / OpenSSH / PGP 私钥头（防误提交真实私钥）。
+
+### 9.3 前端质量守卫（`web/scripts/`）
+
+- **i18n 严格对齐（`web/scripts/check-i18n.mjs`）**：已集成至 `cd web && pnpm lint`（可单独运行 `pnpm check:i18n`），校验 `zh.json` 与 `en.json` 的键集合完全一致且 `{{var}}` 插值占位符一一匹配。
+- **Bundle 体积预算（`web/scripts/check-bundle-size.mjs`）**：已集成至 `cd web && pnpm build`（可单独运行 `pnpm check:bundle`），强校验首屏 JS gzip ≤ 250 KB、单 chunk gzip ≤ 300 KB、单路由懒加载增量 ≤ 300 KB，且 `recharts` / `xyflow` / `world-map` / `country-flags` 绝不静态进入首屏。
+
+### 9.4 本地构建签名发布物（`tools/release`）
+
+`tools/release` 用于构建可复现的双平台（`linux_amd64`、`linux_arm64`）Ed25519 签名发布物（默认 `--with-agent=true`，同时打包并签名 `ohmynet` 与 `ohmynet-agent`）：
+
+```bash
+# 生成测试用 Ed25519 私钥（切勿放入仓库目录或提交到 git！）
+openssl genpkey -algorithm ED25519 -out /tmp/ohmynet-test-release.pem
+chmod 600 /tmp/ohmynet-test-release.pem
+
+# 构建本地签名发布物到临时目录
+CGO_ENABLED=0 go run ./tools/release \
+  --version v0.1.0 \
+  --key /tmp/ohmynet-test-release.pem \
+  --out /tmp/ohmynet-release-out
+```
+
+输出目录将包含：
+- `ohmynet_<version>_linux_{amd64,arm64}.tar.gz`、`manifest-linux_{amd64,arm64}.json` 及 `.sig`；
+- `ohmynet-agent_<version>_linux_{amd64,arm64}.tar.gz`、`manifest-agent-linux_{amd64,arm64}.json` 及 `.sig`（传入 `--with-agent=false` 可跳过）；
+- 绑定发布者与公钥的独立 `install.sh` 与汇总校验文件 `SHA256SUMS`。
+
+支持的可选参数还包括 `--targets`、`--pubkeys`（额外轮换公钥 CSV）、`--min-supported-from`、`--commit`、`--build-time` 与 `--skip-web-build`。
+
+## 10. 安全边界说明
+
+- **SSDP / UPnP IGD 发现与端口映射边界**：`netdiag` 与 `upnp_wan` 仅执行只读 UPnP SOAP 动作，`port_forward` 端口映射写动作严格限定在 `internal/device/adapter/upnpigd/`（受全局开关与 AST 守卫双重约束），并严格校验 `LOCATION` 必须为等于 SSDP 应答发送方地址的 IP 字面量（且位于出口子网内；`upnp_wan` 与端口映射额外要求等于默认网关）、`controlURL` 必须与 `LOCATION` 同源并禁用 HTTP 重定向。需明确：**SSDP 发送方地址可被伪造，但劫持需要 ARP 欺骗，超出防护边界**。
+- **mihomo 控制器访问边界**：`internal/mihomo` 的默认控制器客户端内置只读白名单（仅允许 `GET` 与 WebSocket `GET /connections`），强制通过 `Authorization: Bearer <secret>` 请求头传递密钥；配置写入（`internal/mihomo/managed`）与控制台运行时操作（`internal/mihomo/runtime`）各自走独立受控白名单接口，要求管理员权限、显式配置开关（写配置需开启 `manage_config`）、限速与完整审计。
 - **WebSocket 鉴权边界**：`/api/traffic/ws` 使用短期（30 秒）一次性票据完成握手，并强制严格同源校验（仅允许与请求 `Host` 同源的 `Origin`）；长期 JWT 绝不出现在 URL query 中；用户登出时会立即以关闭码 `4003` 踢掉其所有活跃 WebSocket 连接。
 - **控制面默认绑定**：`ohmynet serve` 默认仅监听 `127.0.0.1:8787` 且默认关闭 CORS，不支持自动申请公网证书或自动绑定 `80/443`。
 - **ACME 边界与 CNAME 委托限制**：`internal/acme` 在进程内设置 `LEGO_DISABLE_CNAME_SUPPORT=true`，确保 lego 在 DNS-01 流程中不发起任何未绑定 `netx` 的系统 DNS 查询；因此**不支持通过 CNAME 委托 `_acme-challenge` 记录**。另外，自定义 ACME CA 的 `directory_url` 仅允许 `https://`，管理员可指向内网地址（例如隔离测试中的 Pebble）；请仅配置受信任的 CA 目录地址。
-- **统一入口（Ingress）`lan_only` 与网络模式**：`lan_only` 依赖客户端真实源 IP 判定是否来自局域网或本机当前物理出口 IPv6 前缀。生产部署必须使用 `network_mode: host`（参见 `docs/design.md §8`）；若运行在 Docker 桥接网络下并通过端口映射暴露，外部访客源 IP 可能被改写为网桥网关地址（如 `172.x`），导致 `lan_only` 隔离失效。
+- **统一入口（Ingress）`lan_only` 与网络模式**：`lan_only` 依赖客户端真实源 IP 判定是否来自局域网或本机当前物理出口 IPv6 前缀。生产部署必须使用 `network_mode: host`（参见 `docs/design.md §8`）；若运行在 Docker 桥接网络下并通过端口映射暴露，外部访客源 IP 可能被改写为网桥网关地址，导致 `lan_only` 隔离失效。
+- **只读 MCP 边界**：`ohmynet mcp` 与 `/api/mcp/v1/*` 严格只读且仅接受专用 `omn_mcp_*` Token，不接受会话 JWT，绝不暴露 `setup.token` 或密钥明文，详见 [docs/mcp.md](mcp.md)。
 

@@ -175,8 +175,9 @@ func statfsAvailableBytes(dir string) (uint64, error) {
 }
 
 // CreateSnapshot 在服务已停止状态下对 traffic.db（先执行 WAL checkpoint）和 pb_data/ 创建数据快照，
-// 检查磁盘余量并自动清理超出 MaxRetainedSnapshots（2 份）的最旧快照（M8 §5.4）。
-func CreateSnapshot(ctx context.Context, dataDir, fromVersion string, now time.Time, freeSpaceFn func(string) (uint64, error)) (*SnapshotMeta, error) {
+// 检查磁盘余量并自动清理超出 MaxRetainedSnapshots（2 份）的最旧快照（M8 §5.4 / M9 P0）。
+// protectedIDs 可传入额外需要免于清理的快照 ID（例如降级场景中用户指定的 --restore-snapshot）。
+func CreateSnapshot(ctx context.Context, dataDir, fromVersion string, now time.Time, freeSpaceFn func(string) (uint64, error), protectedIDs ...string) (*SnapshotMeta, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, errors.New("data directory is empty")
 	}
@@ -292,8 +293,9 @@ func CreateSnapshot(ctx context.Context, dataDir, fromVersion string, now time.T
 	}
 	cleanupTmp = false
 
-	// 清理超出保留上限（最多 2 份）的最旧快照（绝不删除刚创建的这份）。
-	_ = pruneOldSnapshots(snapshotsRoot, MaxRetainedSnapshots, snapID)
+	// 清理超出保留上限（最多 2 份）的最旧快照（绝不删除刚创建的这份及调用方显式保护的快照）。
+	allProtected := append([]string{snapID}, protectedIDs...)
+	_ = pruneOldSnapshots(snapshotsRoot, MaxRetainedSnapshots, allProtected...)
 	return &meta, nil
 }
 
@@ -317,7 +319,8 @@ func ReadSnapshotMeta(dataDir, snapshotID string) (*SnapshotMeta, error) {
 	return &meta, nil
 }
 
-// RestoreSnapshot 将指定快照中的 traffic.db 与 pb_data/ 完整恢复到数据目录，
+// RestoreSnapshot 以两阶段（先完整暂存校验、再原子切换，任一环节失败时回滚已切换部分）
+// 将指定快照中的 traffic.db 与 pb_data/ 完整恢复到数据目录，
 // 绝不修改 master.key、setup.token、update-status.json 或 snapshots/。
 func RestoreSnapshot(dataDir, snapshotID string) error {
 	meta, err := ReadSnapshotMeta(dataDir, snapshotID)
@@ -326,68 +329,114 @@ func RestoreSnapshot(dataDir, snapshotID string) error {
 	}
 	snapDir := filepath.Join(dataDir, SnapshotsDirName, snapshotID)
 
-	// 1. 恢复 traffic.db（先清理残留 WAL/SHM，避免与旧主库不一致）
-	trafficDest := filepath.Join(dataDir, "traffic.db")
-	for _, ext := range []string{"-wal", "-shm"} {
-		_ = os.Remove(trafficDest + ext)
+	// Phase 1: 完整暂存两份数据库（绝不触碰线上 traffic.db 或 pb_data）。
+	trafficStageDir := filepath.Join(dataDir, ".traffic.restore-stage")
+	trafficBackupDir := filepath.Join(dataDir, ".traffic.pre-restore")
+	pbStage := filepath.Join(dataDir, ".pb_data.restore-stage")
+	pbBackup := filepath.Join(dataDir, ".pb_data.pre-restore")
+	for _, p := range []string{trafficStageDir, trafficBackupDir, pbStage, pbBackup} {
+		_ = os.RemoveAll(p)
 	}
+	cleanupStage := true
+	defer func() {
+		if cleanupStage {
+			_ = os.RemoveAll(trafficStageDir)
+			_ = os.RemoveAll(pbStage)
+		}
+	}()
+
 	if meta.HasTrafficDB {
+		if err := os.MkdirAll(trafficStageDir, 0o700); err != nil {
+			return fmt.Errorf("create traffic.db restore stage dir: %w", err)
+		}
 		src := filepath.Join(snapDir, "traffic.db")
-		tmp := trafficDest + ".restore-tmp"
-		_ = os.Remove(tmp)
-		if err := copyFileExact(src, tmp, 0o600); err != nil {
-			return fmt.Errorf("restore traffic.db: %w", err)
+		dst := filepath.Join(trafficStageDir, "traffic.db")
+		if err := copyFileExact(src, dst, 0o600); err != nil {
+			return fmt.Errorf("stage traffic.db restore: %w", err)
 		}
-		matchDirOwner(tmp, dataDir)
-		if err := os.Rename(tmp, trafficDest); err != nil {
-			_ = os.Remove(tmp)
-			return fmt.Errorf("replace traffic.db: %w", err)
-		}
+		matchDirOwner(dst, dataDir)
 		for _, ext := range []string{"-wal", "-shm"} {
 			if fileExists(src + ext) {
-				if err := copyFileExact(src+ext, trafficDest+ext, 0o600); err != nil {
-					return fmt.Errorf("restore traffic.db%s: %w", ext, err)
+				if err := copyFileExact(src+ext, dst+ext, 0o600); err != nil {
+					return fmt.Errorf("stage traffic.db%s restore: %w", ext, err)
 				}
-				matchDirOwner(trafficDest+ext, dataDir)
+				matchDirOwner(dst+ext, dataDir)
 			}
 		}
-	} else {
-		_ = os.Remove(trafficDest)
 	}
-
-	// 2. 恢复 pb_data/（先复制到临时目录，再原子切换并清理旧目录）
-	pbDest := filepath.Join(dataDir, "pb_data")
-	pbBackup := filepath.Join(dataDir, ".pb_data.pre-restore")
-	pbStage := filepath.Join(dataDir, ".pb_data.restore-stage")
-	_ = os.RemoveAll(pbBackup)
-	_ = os.RemoveAll(pbStage)
 
 	if meta.HasPBData {
 		if err := copyDirRecursive(filepath.Join(snapDir, "pb_data"), pbStage); err != nil {
-			_ = os.RemoveAll(pbStage)
 			return fmt.Errorf("stage pb_data restore: %w", err)
 		}
 		chownTreeMatchDir(pbStage, dataDir)
-
-		hadExisting := fileExists(pbDest)
-		if hadExisting {
-			if err := os.Rename(pbDest, pbBackup); err != nil {
-				_ = os.RemoveAll(pbStage)
-				return fmt.Errorf("move current pb_data aside: %w", err)
-			}
-		}
-		if err := os.Rename(pbStage, pbDest); err != nil {
-			if hadExisting {
-				_ = os.Rename(pbBackup, pbDest)
-			}
-			_ = os.RemoveAll(pbStage)
-			return fmt.Errorf("promote restored pb_data: %w", err)
-		}
-		_ = os.RemoveAll(pbBackup)
-	} else {
-		_ = os.RemoveAll(pbDest)
 	}
 
+	// Phase 2: 先备份并切换 traffic.db，再备份并切换 pb_data；若后者失败则自动恢复前者。
+	trafficDest := filepath.Join(dataDir, "traffic.db")
+	trafficFiles := []string{"", "-wal", "-shm"}
+	movedTraffic := make([]string, 0, 3)
+
+	if err := os.MkdirAll(trafficBackupDir, 0o700); err != nil {
+		return fmt.Errorf("create traffic.db pre-restore backup dir: %w", err)
+	}
+	restoreTrafficBackup := func() {
+		for _, ext := range trafficFiles {
+			_ = os.Remove(trafficDest + ext)
+		}
+		for _, ext := range movedTraffic {
+			_ = os.Rename(filepath.Join(trafficBackupDir, "traffic.db"+ext), trafficDest+ext)
+		}
+		_ = os.RemoveAll(trafficBackupDir)
+	}
+
+	for _, ext := range trafficFiles {
+		live := trafficDest + ext
+		if fileExists(live) {
+			if err := os.Rename(live, filepath.Join(trafficBackupDir, "traffic.db"+ext)); err != nil {
+				restoreTrafficBackup()
+				return fmt.Errorf("move current traffic.db%s aside: %w", ext, err)
+			}
+			movedTraffic = append(movedTraffic, ext)
+		}
+	}
+
+	if meta.HasTrafficDB {
+		for _, ext := range trafficFiles {
+			staged := filepath.Join(trafficStageDir, "traffic.db"+ext)
+			if fileExists(staged) {
+				if err := os.Rename(staged, trafficDest+ext); err != nil {
+					restoreTrafficBackup()
+					return fmt.Errorf("promote restored traffic.db%s: %w", ext, err)
+				}
+			}
+		}
+	}
+
+	pbDest := filepath.Join(dataDir, "pb_data")
+	hadExistingPB := fileExists(pbDest)
+	if hadExistingPB {
+		if err := os.Rename(pbDest, pbBackup); err != nil {
+			restoreTrafficBackup()
+			return fmt.Errorf("move current pb_data aside: %w", err)
+		}
+	}
+	if meta.HasPBData {
+		if err := os.Rename(pbStage, pbDest); err != nil {
+			if hadExistingPB {
+				_ = os.Rename(pbBackup, pbDest)
+			}
+			restoreTrafficBackup()
+			return fmt.Errorf("promote restored pb_data: %w", err)
+		}
+	}
+
+	// 两份数据库均已切换成功，清理备份与临时目录。
+	cleanupStage = false
+	_ = os.RemoveAll(trafficStageDir)
+	_ = os.RemoveAll(trafficBackupDir)
+	_ = os.RemoveAll(pbStage)
+	_ = os.RemoveAll(pbBackup)
 	return nil
 }
 
@@ -525,10 +574,19 @@ func chownTreeMatchDir(root, refDir string) {
 	})
 }
 
-func pruneOldSnapshots(snapshotsRoot string, keep int, protectID string) error {
+func pruneOldSnapshots(snapshotsRoot string, keep int, protectIDs ...string) error {
+	if keep <= 0 {
+		keep = MaxRetainedSnapshots
+	}
 	entries, err := os.ReadDir(snapshotsRoot)
 	if err != nil {
 		return err
+	}
+	protected := make(map[string]bool, len(protectIDs))
+	for _, pid := range protectIDs {
+		if trimmed := strings.TrimSpace(pid); trimmed != "" {
+			protected[trimmed] = true
+		}
 	}
 	type snapItem struct {
 		id      string
@@ -570,14 +628,22 @@ func pruneOldSnapshots(snapshotsRoot string, keep int, protectID string) error {
 		}
 		return items[i].id > items[j].id
 	})
-	kept := 0
+	protectedCount := 0
 	for _, it := range items {
-		if it.id == protectID {
-			kept++
+		if protected[it.id] {
+			protectedCount++
+		}
+	}
+	remainingQuota := keep - protectedCount
+	if remainingQuota < 0 {
+		remainingQuota = 0
+	}
+	for _, it := range items {
+		if protected[it.id] {
 			continue
 		}
-		if kept < keep {
-			kept++
+		if remainingQuota > 0 {
+			remainingQuota--
 			continue
 		}
 		_ = os.RemoveAll(filepath.Join(snapshotsRoot, it.id))

@@ -72,11 +72,21 @@ func RedactYAMLForPreviewWithKey(key []byte, raw []byte) (string, error) {
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return "", fmt.Errorf("parse YAML for redaction: %w", err)
 	}
-	stripCommentsRecursive(&doc)
+	return redactParsedYAMLDocInPlace(key, &doc)
+}
+
+// redactParsedYAMLDocInPlace 直接对已解析的 *yaml.Node 文档原地去注释、脱敏并编码，避免预览路径重复解析同一份 YAML。
+func redactParsedYAMLDocInPlace(key []byte, doc *yaml.Node) (string, error) {
+	if doc == nil {
+		return "", nil
+	}
+	stripCommentsRecursive(doc)
 	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
 		redactYAMLNode(key, doc.Content[0], false, nil)
+	} else if doc.Kind != yaml.DocumentNode {
+		redactYAMLNode(key, doc, false, nil)
 	}
-	out, err := encodeYAMLNode(&doc)
+	out, err := encodeYAMLNode(doc)
 	if err != nil {
 		return "", fmt.Errorf("encode redacted YAML: %w", err)
 	}

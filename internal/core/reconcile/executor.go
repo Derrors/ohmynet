@@ -27,10 +27,10 @@ var (
 	ErrModuleAlreadyRegistered = errors.New("reconcile module already registered")
 )
 
-// Executor 持有注册的模块，负责校验、按序执行 Plan 并在失败或取消时逆序回滚，同时写入审计日志。
+// Executor 持有注册的模块（StepApplier / Module），负责校验、按序执行 Plan 并在失败或取消时逆序回滚，同时写入审计日志。
 type Executor struct {
 	mu              sync.RWMutex
-	modules         map[string]Module
+	modules         map[string]StepApplier
 	audit           audit.Recorder
 	rollbackTimeout time.Duration
 }
@@ -50,7 +50,7 @@ func WithRollbackTimeout(d time.Duration) Option {
 // NewExecutor 创建 Reconciler 执行器。
 func NewExecutor(recorder audit.Recorder, opts ...Option) *Executor {
 	e := &Executor{
-		modules:         make(map[string]Module),
+		modules:         make(map[string]StepApplier),
 		audit:           recorder,
 		rollbackTimeout: DefaultRollbackTimeout,
 	}
@@ -62,8 +62,8 @@ func NewExecutor(recorder audit.Recorder, opts ...Option) *Executor {
 	return e
 }
 
-// Register 注册模块供 Executor 按 Change.Module 路由调用。
-func (e *Executor) Register(m Module) error {
+// Register 注册模块（StepApplier 或完整 Module）供 Executor 按 Change.Module 路由调用。
+func (e *Executor) Register(m StepApplier) error {
 	if m == nil {
 		return errors.New("module must not be nil")
 	}
@@ -98,7 +98,7 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 	}
 	for i, c := range p.Changes {
 		res.Steps[i] = StepResult{
-			Change: c,
+			Change: stripChangePayload(c),
 			Status: StatusSkipped,
 		}
 	}
@@ -180,7 +180,7 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 		c := p.Changes[failedIdx]
 		if !c.Reversible {
 			res.ManualActions = append(res.ManualActions, ManualAction{
-				Change: c,
+				Change: stripChangePayload(c),
 				Reason: "step failed during apply and is not reversible; partial changes may remain and require manual intervention",
 				Code:   "reconcile.manual_irreversible_failed",
 			})
@@ -188,7 +188,7 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 			res.Steps[failedIdx].Status = StatusRevertFailed
 			res.Steps[failedIdx].RollbackError = err.Error()
 			ma := ManualAction{
-				Change: c,
+				Change: stripChangePayload(c),
 				Reason: fmt.Sprintf("rollback of failed step failed: %v", err),
 			}
 			if code, params, ok := ExtractCodedError(err); ok {
@@ -209,7 +209,7 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 
 		if !c.Reversible {
 			res.ManualActions = append(res.ManualActions, ManualAction{
-				Change: c,
+				Change: stripChangePayload(c),
 				Reason: "step is not reversible; manual intervention required",
 				Code:   "reconcile.manual_irreversible",
 			})
@@ -220,7 +220,7 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 			res.Steps[idx].Status = StatusRevertFailed
 			res.Steps[idx].RollbackError = err.Error()
 			ma := ManualAction{
-				Change: c,
+				Change: stripChangePayload(c),
 				Reason: fmt.Sprintf("rollback failed: %v", err),
 			}
 			if code, params, ok := ExtractCodedError(err); ok {
@@ -245,6 +245,11 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 	return res, res.Err
 }
 
+func stripChangePayload(c Change) Change {
+	c.Payload = nil
+	return c
+}
+
 func validateChanges(changes []Change) error {
 	for i, c := range changes {
 		if !IsValidOp(c.Op) {
@@ -254,11 +259,11 @@ func validateChanges(changes []Change) error {
 	return nil
 }
 
-func (e *Executor) resolveModules(changes []Change) ([]Module, error) {
+func (e *Executor) resolveModules(changes []Change) ([]StepApplier, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	resolved := make([]Module, len(changes))
+	resolved := make([]StepApplier, len(changes))
 	var missing []string
 	seenMissing := make(map[string]struct{})
 

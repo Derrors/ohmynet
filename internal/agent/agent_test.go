@@ -34,10 +34,9 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
-	"github.com/Derrors/ohmynet/internal/mihomo/managed"
+	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/tunnel"
-	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
 	"github.com/Derrors/ohmynet/migrations"
 	"github.com/miekg/dns"
 
@@ -64,22 +63,22 @@ func (b *syncedLogBuf) String() string {
 
 type fakeOwnerSyncer struct {
 	mu      sync.Mutex
-	entries map[string][]managed.OwnerEntrySpec
+	entries map[string][]managedspec.OwnerEntrySpec
 }
 
 func newFakeOwnerSyncer() *fakeOwnerSyncer {
-	return &fakeOwnerSyncer{entries: make(map[string][]managed.OwnerEntrySpec)}
+	return &fakeOwnerSyncer{entries: make(map[string][]managedspec.OwnerEntrySpec)}
 }
 
-func (f *fakeOwnerSyncer) OwnerSync(_ context.Context, _, owner string, entries []managed.OwnerEntrySpec) (*managed.OwnerSyncResult, error) {
+func (f *fakeOwnerSyncer) OwnerSync(_ context.Context, _, owner string, entries []managedspec.OwnerEntrySpec) (*managedspec.OwnerSyncResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(entries) == 0 {
 		delete(f.entries, owner)
 	} else {
-		f.entries[owner] = append([]managed.OwnerEntrySpec(nil), entries...)
+		f.entries[owner] = append([]managedspec.OwnerEntrySpec(nil), entries...)
 	}
-	return &managed.OwnerSyncResult{Owner: owner}, nil
+	return &managedspec.OwnerSyncResult{Owner: owner}, nil
 }
 
 func (f *fakeOwnerSyncer) ListOwnersByPrefix(_ context.Context, prefix string) ([]string, error) {
@@ -94,10 +93,10 @@ func (f *fakeOwnerSyncer) ListOwnersByPrefix(_ context.Context, prefix string) (
 	return out, nil
 }
 
-func (f *fakeOwnerSyncer) EntriesFor(owner string) []managed.OwnerEntrySpec {
+func (f *fakeOwnerSyncer) EntriesFor(owner string) []managedspec.OwnerEntrySpec {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]managed.OwnerEntrySpec(nil), f.entries[owner]...)
+	return append([]managedspec.OwnerEntrySpec(nil), f.entries[owner]...)
 }
 
 type failingSecretStore struct {
@@ -1319,7 +1318,7 @@ func waitServerRunning(t *testing.T, svc *tunnel.Service, serverID string, timeo
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		dto, err := svc.GetServer(context.Background(), serverID)
-		if err == nil && dto.Status == string(frpengine.ServerStateRunning) {
+		if err == nil && dto.Status == "running" {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)

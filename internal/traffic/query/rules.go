@@ -146,8 +146,20 @@ func (r *Repository) scanRuleDomains(ctx context.Context, instanceID, rule strin
 		return nil, err
 	}
 	_ = rows.Close()
+	needExpand := false
 	for i := range out {
-		out[i].Chains = expandShortChainsForRules(ctx, r.readDB(), instanceID, out[i].Chains, []string{rule})
+		if hasAnyShortChain(out[i].Chains) {
+			needExpand = true
+			break
+		}
+	}
+	if needExpand {
+		if exp := loadRuleChainExpander(ctx, r.readDB(), instanceID); exp != nil {
+			rulesArg := []string{rule}
+			for i := range out {
+				out[i].Chains = exp.expand(out[i].Chains, rulesArg)
+			}
+		}
 	}
 	return out, nil
 }
@@ -216,8 +228,20 @@ func (r *Repository) scanRuleIPs(ctx context.Context, instanceID, rule string, r
 		return nil, err
 	}
 	_ = rows.Close()
+	needExpand := false
 	for i := range out {
-		out[i].Chains = expandShortChainsForRules(ctx, r.readDB(), instanceID, out[i].Chains, []string{rule})
+		if hasAnyShortChain(out[i].Chains) {
+			needExpand = true
+			break
+		}
+	}
+	if needExpand {
+		if exp := loadRuleChainExpander(ctx, r.readDB(), instanceID); exp != nil {
+			rulesArg := []string{rule}
+			for i := range out {
+				out[i].Chains = exp.expand(out[i].Chains, rulesArg)
+			}
+		}
 	}
 	return out, nil
 }

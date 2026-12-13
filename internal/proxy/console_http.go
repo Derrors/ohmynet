@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Derrors/ohmynet/internal/core/auth"
+
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/hook"
 )
@@ -53,7 +55,7 @@ func (s *Service) handleConsoleSelectProxy(e *core.RequestEvent) error {
 	if err := e.BindBody(&body); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	res, err := s.ConsoleSelectProxy(e.Request.Context(), requestActor(e), e.RealIP(), id, group, body.Name)
+	res, err := s.ConsoleSelectProxy(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, group, body.Name)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -94,7 +96,7 @@ func (s *Service) handleConsoleDelayProxy(e *core.RequestEvent) error {
 	if err != nil {
 		return e.BadRequestError("invalid delay request parameters", nil)
 	}
-	res, err := s.ConsoleDelayProxy(e.Request.Context(), requestActor(e), id, name, req.URL, req.Timeout)
+	res, err := s.ConsoleDelayProxy(e.Request.Context(), auth.ActorFromEvent(e), id, name, req.URL, req.Timeout)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -108,7 +110,7 @@ func (s *Service) handleConsoleDelayGroup(e *core.RequestEvent) error {
 	if err != nil {
 		return e.BadRequestError("invalid delay request parameters", nil)
 	}
-	res, err := s.ConsoleDelayGroup(e.Request.Context(), requestActor(e), id, group, req.URL, req.Timeout)
+	res, err := s.ConsoleDelayGroup(e.Request.Context(), auth.ActorFromEvent(e), id, group, req.URL, req.Timeout)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -127,7 +129,7 @@ func (s *Service) handleConsoleGetProviders(e *core.RequestEvent) error {
 func (s *Service) handleConsoleRefreshProvider(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	name := e.Request.PathValue("name")
-	res, err := s.ConsoleRefreshProvider(e.Request.Context(), requestActor(e), e.RealIP(), id, name)
+	res, err := s.ConsoleRefreshProvider(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, name)
 	if err != nil {
 		return s.writeError(e, err)
 	}
@@ -137,7 +139,7 @@ func (s *Service) handleConsoleRefreshProvider(e *core.RequestEvent) error {
 func (s *Service) handleConsoleHealthCheckProvider(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	name := e.Request.PathValue("name")
-	if err := s.ConsoleHealthCheckProvider(e.Request.Context(), requestActor(e), e.RealIP(), id, name); err != nil {
+	if err := s.ConsoleHealthCheckProvider(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, name); err != nil {
 		return s.writeError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"name": name, "ok": true})
@@ -155,7 +157,7 @@ func (s *Service) handleConsoleGetConnections(e *core.RequestEvent) error {
 func (s *Service) handleConsoleCloseConnection(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	connID := e.Request.PathValue("connId")
-	if err := s.ConsoleCloseConnection(e.Request.Context(), requestActor(e), e.RealIP(), id, connID); err != nil {
+	if err := s.ConsoleCloseConnection(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, connID); err != nil {
 		return s.writeError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"id": connID, "closed": true})
@@ -171,7 +173,7 @@ func (s *Service) handleConsoleCloseAllConnections(e *core.RequestEvent) error {
 			return e.BadRequestError("invalid request body", nil)
 		}
 	}
-	prevCount, err := s.ConsoleCloseAllConnections(e.Request.Context(), requestActor(e), e.RealIP(), id, body.Confirm)
+	prevCount, err := s.ConsoleCloseAllConnections(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, body.Confirm)
 	if err != nil {
 		return s.writeError(e, err)
 	}

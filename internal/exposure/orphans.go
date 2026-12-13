@@ -2,6 +2,7 @@ package exposure
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/acme"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/device"
@@ -367,22 +369,14 @@ func (s *Service) PreviewOrphanCleanupPlan(ctx context.Context, actor, ownerFilt
 	sort.Strings(orphanOwnerList)
 
 	expiresAt := s.now().Add(s.planTTL)
-	now := s.now()
-	s.plansMu.Lock()
-	for id, old := range s.orphanPlans {
-		if now.After(old.expiresAt) || old.used {
-			delete(s.orphanPlans, id)
-		}
-	}
-	s.orphanPlans[planID] = &pendingOrphanPlan{
+	s.orphanPlans.Put(planID, "orphans", actor, &pendingOrphanPlan{
 		id:           planID,
 		createdBy:    actor,
 		expiresAt:    expiresAt,
 		orphanOwners: orphanOwnerList,
 		items:        items,
 		plan:         plan,
-	}
-	s.plansMu.Unlock()
+	})
 
 	return &OrphanPlanPreviewDTO{
 		PlanID:    planID,
@@ -395,26 +389,30 @@ func (s *Service) PreviewOrphanCleanupPlan(ctx context.Context, actor, ownerFilt
 
 // ApplyOrphanCleanupPlan 在管理员确认后执行孤儿清理 Plan（M3d §3）。
 func (s *Service) ApplyOrphanCleanupPlan(ctx context.Context, actor, ip, planID string) (*reconcile.Result, error) {
-	s.plansMu.Lock()
-	pending, ok := s.orphanPlans[strings.TrimSpace(planID)]
-	if !ok {
-		s.plansMu.Unlock()
-		return nil, ErrPlanNotFound
+	cleanPlanID := strings.TrimSpace(planID)
+	pending, consumeErr := s.orphanPlans.ConsumeIf(cleanPlanID, "", func(p *pendingOrphanPlan) error {
+		if s.now().After(p.expiresAt) {
+			return ErrPlanExpired
+		}
+		return nil
+	})
+	if consumeErr != nil {
+		if errors.Is(consumeErr, ErrPlanExpired) {
+			s.orphanPlans.Delete(cleanPlanID)
+			return nil, ErrPlanExpired
+		}
+		if errors.Is(consumeErr, planstore.ErrNotFound) {
+			if _, wasUsed := s.usedOrphanPlans.Peek(cleanPlanID); wasUsed {
+				return nil, ErrPlanAlreadyUsed
+			}
+			return nil, ErrPlanNotFound
+		}
+		return nil, consumeErr
 	}
-	if pending.used {
-		s.plansMu.Unlock()
-		return nil, ErrPlanAlreadyUsed
-	}
-	if s.now().After(pending.expiresAt) {
-		delete(s.orphanPlans, pending.id)
-		s.plansMu.Unlock()
-		return nil, ErrPlanExpired
-	}
-	pending.used = true
+	s.usedOrphanPlans.Put(cleanPlanID, "orphans", pending.createdBy, cleanPlanID)
 	planCopy := clonePlan(pending.plan)
 	orphanOwners := append([]string(nil), pending.orphanOwners...)
 	itemCount := len(pending.items)
-	s.plansMu.Unlock()
 
 	var (
 		res *reconcile.Result

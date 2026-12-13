@@ -17,11 +17,13 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/mihomo"
-	"github.com/Derrors/ohmynet/internal/mihomo/managed"
+	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -122,9 +124,10 @@ type Service struct {
 	// 锁序：始终在 expLocks 之后获取，DeleteService 不获取 expLocks，无死锁环。
 	svcRefMu sync.RWMutex
 
-	plansMu     sync.Mutex
-	plans       map[string]*pendingExposurePlan
-	orphanPlans map[string]*pendingOrphanPlan
+	plans           *planstore.Store[*pendingExposurePlan]
+	usedPlans       *planstore.Store[string]
+	orphanPlans     *planstore.Store[*pendingOrphanPlan]
+	usedOrphanPlans *planstore.Store[string]
 
 	jobsMu                      sync.Mutex
 	activeJobs                  map[string]string // exposureID -> jobID
@@ -137,9 +140,7 @@ type Service struct {
 	hookMu             sync.RWMutex
 	onOwnDomainsChange func()
 
-	schedMu     sync.Mutex
-	schedCancel context.CancelFunc
-	schedDone   chan struct{}
+	schedRunner schedule.Runner
 }
 
 // NewService 创建 Exposure 编排服务。
@@ -175,29 +176,54 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		nowFn = time.Now
 	}
 
+	// 为 planstore 设置较长物理保留期以便逻辑过期窗口内准确区分 ErrPlanExpired 与 ErrPlanNotFound。
+	storeTTL := planTTL * 2
+	if storeTTL < planTTL+30*time.Minute {
+		storeTTL = planTTL + 30*time.Minute
+	}
+
 	return &Service{
-		app:                         cfg.App,
-		reconciler:                  cfg.Reconciler,
-		audit:                       cfg.Audit,
-		logger:                      logger,
-		secrets:                     cfg.Secrets,
-		devices:                     cfg.Devices,
-		portMappings:                cfg.PortMappings,
-		ddns:                        cfg.DDNS,
-		acme:                        cfg.ACME,
-		ingress:                     cfg.Ingress,
-		tunnel:                      cfg.Tunnel,
-		agent:                       cfg.Agent,
-		netdiag:                     cfg.Netdiag,
-		mihomoManaged:               cfg.MihomoManaged,
-		planTTL:                     planTTL,
-		healthInterval:              healthInterval,
-		orphanInterval:              orphanInterval,
-		applyTimeout:                applyTimeout,
-		now:                         nowFn,
-		expLocks:                    make(map[string]*sync.Mutex),
-		plans:                       make(map[string]*pendingExposurePlan),
-		orphanPlans:                 make(map[string]*pendingOrphanPlan),
+		app:            cfg.App,
+		reconciler:     cfg.Reconciler,
+		audit:          cfg.Audit,
+		logger:         logger,
+		secrets:        cfg.Secrets,
+		devices:        cfg.Devices,
+		portMappings:   cfg.PortMappings,
+		ddns:           cfg.DDNS,
+		acme:           cfg.ACME,
+		ingress:        cfg.Ingress,
+		tunnel:         cfg.Tunnel,
+		agent:          cfg.Agent,
+		netdiag:        cfg.Netdiag,
+		mihomoManaged:  cfg.MihomoManaged,
+		planTTL:        planTTL,
+		healthInterval: healthInterval,
+		orphanInterval: orphanInterval,
+		applyTimeout:   applyTimeout,
+		now:            nowFn,
+		expLocks:       make(map[string]*sync.Mutex),
+		plans: planstore.New[*pendingExposurePlan](planstore.Config[*pendingExposurePlan]{
+			TTL:         storeTTL,
+			MaxEntries:  128,
+			MaxPerScope: 8,
+			Now:         nowFn,
+		}),
+		usedPlans: planstore.New[string](planstore.Config[string]{
+			TTL:        storeTTL,
+			MaxEntries: 128,
+			Now:        nowFn,
+		}),
+		orphanPlans: planstore.New[*pendingOrphanPlan](planstore.Config[*pendingOrphanPlan]{
+			TTL:        storeTTL,
+			MaxEntries: 32,
+			Now:        nowFn,
+		}),
+		usedOrphanPlans: planstore.New[string](planstore.Config[string]{
+			TTL:        storeTTL,
+			MaxEntries: 32,
+			Now:        nowFn,
+		}),
 		activeJobs:                  make(map[string]string),
 		serviceChangedWhileApplying: make(map[string]bool),
 	}, nil
@@ -251,19 +277,7 @@ func (s *Service) lockExposure(exposureID string) func() {
 func (s *Service) Start(ctx context.Context) {
 	s.recoverInterruptedJobsOnStartup()
 
-	s.schedMu.Lock()
-	if s.schedCancel != nil {
-		s.schedMu.Unlock()
-		return
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	s.schedCancel = cancel
-	s.schedDone = done
-	s.schedMu.Unlock()
-
-	go func() {
-		defer close(done)
+	s.schedRunner.Start(ctx, "exposure.scheduler", s.logger, func(runCtx context.Context) {
 		if _, err := s.ScanOrphans(runCtx); err != nil && runCtx.Err() == nil {
 			s.logger.Warn("initial exposure orphan scan failed", "error", err)
 		}
@@ -285,27 +299,12 @@ func (s *Service) Start(ctx context.Context) {
 				}
 			}
 		}
-	}()
+	})
 }
 
 // Stop 停止后台定时任务并等待在途 Apply 协程收敛退出。
 func (s *Service) Stop() {
-	s.schedMu.Lock()
-	cancel := s.schedCancel
-	done := s.schedDone
-	s.schedCancel = nil
-	s.schedDone = nil
-	s.schedMu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-		}
-	}
+	s.schedRunner.Stop()
 	waitDone := make(chan struct{})
 	go func() {
 		s.jobWG.Wait()
@@ -496,14 +495,14 @@ func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
 	_ = s.audit.Record(ctx, ev)
 }
 
-func mihomoEntriesForExposure(hostname string) []managed.OwnerEntrySpec {
+func mihomoEntriesForExposure(hostname string) []managedspec.OwnerEntrySpec {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
 	if h == "" {
 		return nil
 	}
-	return []managed.OwnerEntrySpec{
-		{Kind: managed.KindRuleDirect, Value: h, Note: "exposure direct rule"},
-		{Kind: managed.KindFakeIPFilter, Value: h, Note: "exposure fake-ip bypass"},
+	return []managedspec.OwnerEntrySpec{
+		{Kind: managedspec.KindRuleDirect, Value: h, Note: "exposure direct rule"},
+		{Kind: managedspec.KindFakeIPFilter, Value: h, Note: "exposure fake-ip bypass"},
 	}
 }
 

@@ -51,7 +51,7 @@ func (s *Service) handleCreateInstance(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.CreateInstance(e.Request.Context(), actorID(e), e.RealIP(), in)
+	item, err := s.CreateInstance(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return s.writeMihomoError(e, err)
 	}
@@ -64,7 +64,7 @@ func (s *Service) handleUpdateInstance(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	item, err := s.UpdateInstance(e.Request.Context(), actorID(e), e.RealIP(), id, in)
+	item, err := s.UpdateInstance(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
 		return s.writeMihomoError(e, err)
 	}
@@ -75,7 +75,7 @@ func (s *Service) handleDeleteInstance(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	raw := strings.ToLower(strings.TrimSpace(e.Request.URL.Query().Get("delete_traffic")))
 	deleteTraffic := raw == "1" || raw == "true" || raw == "yes"
-	if err := s.DeleteInstance(e.Request.Context(), actorID(e), e.RealIP(), id, deleteTraffic); err != nil {
+	if err := s.DeleteInstance(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, deleteTraffic); err != nil {
 		return s.writeMihomoError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
@@ -83,7 +83,7 @@ func (s *Service) handleDeleteInstance(e *core.RequestEvent) error {
 
 func (s *Service) handleTestInstance(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
-	res, err := s.TestInstance(e.Request.Context(), actorID(e), e.RealIP(), id)
+	res, err := s.TestInstance(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id)
 	if err != nil {
 		return s.writeMihomoError(e, err)
 	}
@@ -115,13 +115,6 @@ func (s *Service) handleGatewayProviderProxies(e *core.RequestEvent) error {
 		return s.writeMihomoError(e, err)
 	}
 	return e.Blob(http.StatusOK, "application/json", raw)
-}
-
-func actorID(e *core.RequestEvent) string {
-	if e.Auth != nil {
-		return e.Auth.Id
-	}
-	return "unknown"
 }
 
 func (s *Service) writeMihomoError(e *core.RequestEvent, err error) error {

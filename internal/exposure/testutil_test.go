@@ -31,7 +31,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
-	"github.com/Derrors/ohmynet/internal/mihomo/managed"
+	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/tunnel"
@@ -199,24 +199,24 @@ func (d *stubNetdiag) InboundIPv6Port(port int) (bool, time.Time, bool) {
 // stubMihomoManaged 记录所有 OwnerSync 调用并可模拟不同托管实例组合（D3 / §9 #10）。
 type stubMihomoManaged struct {
 	mu           sync.Mutex
-	summary      *managed.ManagedStatusSummary
-	entriesByOwn map[string][]managed.OwnerEntrySpec
+	summary      *managedspec.ManagedStatusSummary
+	entriesByOwn map[string][]managedspec.OwnerEntrySpec
 	syncCalls    []mihomoSyncCall
 }
 
 type mihomoSyncCall struct {
 	Actor   string
 	Owner   string
-	Entries []managed.OwnerEntrySpec
+	Entries []managedspec.OwnerEntrySpec
 }
 
 func newStubMihomoManaged() *stubMihomoManaged {
 	return &stubMihomoManaged{
-		entriesByOwn: make(map[string][]managed.OwnerEntrySpec),
-		summary: &managed.ManagedStatusSummary{
+		entriesByOwn: make(map[string][]managedspec.OwnerEntrySpec),
+		summary: &managedspec.ManagedStatusSummary{
 			TotalInstances:   1,
 			ManagedInstances: 1,
-			Instances: []managed.ManagedStatusInstance{
+			Instances: []managedspec.ManagedStatusInstance{
 				{
 					InstanceID:        "mi1",
 					InstanceName:      "nas-mihomo",
@@ -230,10 +230,10 @@ func newStubMihomoManaged() *stubMihomoManaged {
 	}
 }
 
-func (m *stubMihomoManaged) OwnerSync(_ context.Context, actor, owner string, entries []managed.OwnerEntrySpec) (*managed.OwnerSyncResult, error) {
+func (m *stubMihomoManaged) OwnerSync(_ context.Context, actor, owner string, entries []managedspec.OwnerEntrySpec) (*managedspec.OwnerSyncResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	cp := append([]managed.OwnerEntrySpec(nil), entries...)
+	cp := append([]managedspec.OwnerEntrySpec(nil), entries...)
 	m.syncCalls = append(m.syncCalls, mihomoSyncCall{Actor: actor, Owner: owner, Entries: cp})
 	if len(cp) == 0 {
 		delete(m.entriesByOwn, owner)
@@ -254,12 +254,12 @@ func (m *stubMihomoManaged) OwnerSync(_ context.Context, actor, owner string, en
 			m.summary.PendingInstances = 0
 		}
 	}
-	return &managed.OwnerSyncResult{Owner: owner}, nil
+	return &managedspec.OwnerSyncResult{Owner: owner}, nil
 }
 
-func (m *stubMihomoManaged) OwnerSyncInstance(ctx context.Context, actor, _ string, owner string, entries []managed.OwnerEntrySpec) (*managed.OwnerSyncInstanceResult, error) {
+func (m *stubMihomoManaged) OwnerSyncInstance(ctx context.Context, actor, _ string, owner string, entries []managedspec.OwnerEntrySpec) (*managedspec.OwnerSyncInstanceResult, error) {
 	_, _ = m.OwnerSync(ctx, actor, owner, entries)
-	return &managed.OwnerSyncInstanceResult{InstanceID: "mi1"}, nil
+	return &managedspec.OwnerSyncInstanceResult{InstanceID: "mi1"}, nil
 }
 
 func (m *stubMihomoManaged) ListOwnersByPrefix(_ context.Context, prefix string) ([]string, error) {
@@ -274,26 +274,26 @@ func (m *stubMihomoManaged) ListOwnersByPrefix(_ context.Context, prefix string)
 	return out, nil
 }
 
-func (m *stubMihomoManaged) ManagedStatusSummary(_ context.Context) (*managed.ManagedStatusSummary, error) {
+func (m *stubMihomoManaged) ManagedStatusSummary(_ context.Context) (*managedspec.ManagedStatusSummary, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.summary == nil {
-		return &managed.ManagedStatusSummary{}, nil
+		return &managedspec.ManagedStatusSummary{}, nil
 	}
 	cp := *m.summary
-	cp.Instances = append([]managed.ManagedStatusInstance(nil), m.summary.Instances...)
+	cp.Instances = append([]managedspec.ManagedStatusInstance(nil), m.summary.Instances...)
 	return &cp, nil
 }
 
-func (m *stubMihomoManaged) OwnerManagedStatus(_ context.Context, owner string, expected []managed.OwnerEntrySpec) (*managed.OwnerEntryStatus, error) {
+func (m *stubMihomoManaged) OwnerManagedStatus(_ context.Context, owner string, expected []managedspec.OwnerEntrySpec) (*managedspec.OwnerEntryStatus, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := &managed.OwnerEntryStatus{Owner: owner}
+	out := &managedspec.OwnerEntryStatus{Owner: owner}
 	if m.summary == nil || m.summary.ManagedInstances == 0 {
 		return out, nil
 	}
 	have := m.entriesByOwn[owner]
-	hasEntry := func(want managed.OwnerEntrySpec) bool {
+	hasEntry := func(want managedspec.OwnerEntrySpec) bool {
 		for _, h := range have {
 			if h.Kind == want.Kind && h.Value == want.Value {
 				return true
@@ -375,9 +375,9 @@ func (a *testTunnelAdapter) ListOwned(ctx context.Context, owner string) ([]tunn
 	return list, nil
 }
 
-// recordingModuleWrapper 包装真实 reconcile.Module，记录执行/回滚顺序并支持按模块+动作注入故障（§9 #4）。
+// recordingModuleWrapper 包装真实 reconcile.StepApplier，记录执行/回滚顺序并支持按模块+动作注入故障（§9 #4）。
 type recordingModuleWrapper struct {
-	inner     reconcile.Module
+	inner     reconcile.StepApplier
 	logMu     *sync.Mutex
 	trace     *[]string
 	failMu    sync.Mutex
@@ -385,12 +385,6 @@ type recordingModuleWrapper struct {
 }
 
 func (w *recordingModuleWrapper) Name() string { return w.inner.Name() }
-func (w *recordingModuleWrapper) Observe(ctx context.Context) (any, error) {
-	return w.inner.Observe(ctx)
-}
-func (w *recordingModuleWrapper) Plan(ctx context.Context, d any) (*reconcile.Plan, error) {
-	return w.inner.Plan(ctx, d)
-}
 
 func (w *recordingModuleWrapper) setFailApply(op string, err error) {
 	w.failMu.Lock()
@@ -634,7 +628,7 @@ func newExposureTestEnv(t *testing.T) *exposureTestEnv {
 	env.ingressMod = &recordingModuleWrapper{inner: ingressSvc, logMu: &env.traceMu, trace: &env.trace}
 	env.tunnelMod = &recordingModuleWrapper{inner: tunnelSvc, logMu: &env.traceMu, trace: &env.trace}
 	env.ddnsMod = &recordingModuleWrapper{inner: ddnsSvc, logMu: &env.traceMu, trace: &env.trace}
-	for _, m := range []reconcile.Module{env.acmeMod, env.ingressMod, env.tunnelMod, env.ddnsMod} {
+	for _, m := range []reconcile.StepApplier{env.acmeMod, env.ingressMod, env.tunnelMod, env.ddnsMod} {
 		if err := mainRec.Register(m); err != nil {
 			t.Fatalf("register %s: %v", m.Name(), err)
 		}

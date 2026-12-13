@@ -1554,3 +1554,224 @@ func inspectForbiddenSystemHTTPClient(fset *token.FileSet, fileAST *ast.File) []
 	})
 	return violations
 }
+
+// TestParamsTableOwnershipASTGuard 验证 M9 架构边界：
+// PocketBase 内部 _params 表的直接 SQL 访问仅允许出现在 internal/core/settings/ 中，
+// 其他业务与核心包（cmd/ 与 internal/ 生产代码）必须经由 internal/core/settings 读写配置。
+func TestParamsTableOwnershipASTGuard(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("unable to locate guard_test.go")
+	}
+	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
+	fset := token.NewFileSet()
+	allowedPrefix := filepath.ToSlash(filepath.Join(repoRoot, "internal", "core", "settings")) + "/"
+
+	for _, dir := range []string{filepath.Join(repoRoot, "cmd"), filepath.Join(repoRoot, "internal")} {
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			if strings.HasPrefix(filepath.ToSlash(path), allowedPrefix) {
+				return nil
+			}
+			fileAST, parseErr := parser.ParseFile(fset, path, nil, 0)
+			if parseErr != nil {
+				t.Errorf("parse %s: %v", path, parseErr)
+				return nil
+			}
+			for _, v := range inspectForbiddenParamsTableLiterals(fset, fileAST) {
+				t.Errorf("%s: %s", path, v)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", dir, err)
+		}
+	}
+
+	// 负向与正向自测
+	badCases := []string{
+		`package p
+func f() { _ = "SELECT value FROM _params WHERE id = 'x'" }`,
+		`package p
+func f() { _ = "INSERT INTO {{_params}} (id, value) VALUES ('a', 'b')" }`,
+		`package p
+const tbl = "_params"`,
+	}
+	for i, src := range badCases {
+		fs2 := token.NewFileSet()
+		af, err := parser.ParseFile(fs2, "bad.go", src, 0)
+		if err != nil {
+			t.Fatalf("parse bad case %d: %v", i, err)
+		}
+		if vs := inspectForbiddenParamsTableLiterals(fs2, af); len(vs) == 0 {
+			t.Fatalf("expected _params ownership guard violation for bad case %d, got none", i)
+		}
+	}
+	goodSrc := `package p
+const a = "error_params"
+const b = "oidc_additional_params"`
+	fs3 := token.NewFileSet()
+	af3, err := parser.ParseFile(fs3, "good.go", goodSrc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := inspectForbiddenParamsTableLiterals(fs3, af3); len(vs) != 0 {
+		t.Fatalf("expected 0 violations on JSON field names, got: %v", vs)
+	}
+}
+
+func inspectForbiddenParamsTableLiterals(fset *token.FileSet, fileAST *ast.File) []string {
+	var violations []string
+	ast.Inspect(fileAST, func(n ast.Node) bool {
+		lit, ok := n.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return true
+		}
+		raw := strings.Trim(lit.Value, "`\"")
+		if containsStandaloneParamsTable(raw) {
+			pos := fset.Position(lit.Pos())
+			violations = append(violations, fmt.Sprintf("line %d: forbidden direct _params table reference outside internal/core/settings", pos.Line))
+		}
+		return true
+	})
+	return violations
+}
+
+func containsStandaloneParamsTable(s string) bool {
+	lower := strings.ToLower(s)
+	const needle = "_params"
+	offset := 0
+	for {
+		idx := strings.Index(lower[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		end := pos + len(needle)
+		prevOK := pos == 0 || !isIdentChar(lower[pos-1])
+		nextOK := end == len(lower) || !isIdentChar(lower[end])
+		if prevOK && nextOK {
+			return true
+		}
+		offset = pos + 1
+	}
+}
+
+func isIdentChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+// TestModuleBoundaryImportASTGuard 验证 M9 模块边界守卫：
+//   - internal/agent、internal/agentd、internal/tunnel、internal/exposure 生产代码不得导入 internal/mihomo/managed（应使用中立包 internal/mihomo/managedspec）；
+//   - internal/agent、internal/agentd 生产代码不得导入 internal/tunnel/frpengine（证书校验应使用 internal/core/tlsutil）；
+//   - internal/ddns/... 与 internal/device/... 生产代码不得导入 internal/netdiag（只读 UPnP 应使用中立包 internal/upnp）。
+func TestModuleBoundaryImportASTGuard(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("unable to locate guard_test.go")
+	}
+	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
+	fset := token.NewFileSet()
+
+	type importRule struct {
+		dirs            []string
+		forbiddenImport string
+		reason          string
+	}
+	rules := []importRule{
+		{
+			dirs: []string{
+				filepath.Join(repoRoot, "internal", "agent"),
+				filepath.Join(repoRoot, "internal", "agentd"),
+				filepath.Join(repoRoot, "internal", "tunnel"),
+				filepath.Join(repoRoot, "internal", "exposure"),
+			},
+			forbiddenImport: "github.com/Derrors/ohmynet/internal/mihomo/managed",
+			reason:          "use neutral package internal/mihomo/managedspec instead of internal/mihomo/managed",
+		},
+		{
+			dirs: []string{
+				filepath.Join(repoRoot, "internal", "agent"),
+				filepath.Join(repoRoot, "internal", "agentd"),
+			},
+			forbiddenImport: "github.com/Derrors/ohmynet/internal/tunnel/frpengine",
+			reason:          "use internal/core/tlsutil instead of importing internal/tunnel/frpengine",
+		},
+		{
+			dirs: []string{
+				filepath.Join(repoRoot, "internal", "ddns"),
+				filepath.Join(repoRoot, "internal", "device"),
+			},
+			forbiddenImport: "github.com/Derrors/ohmynet/internal/netdiag",
+			reason:          "use neutral package internal/upnp instead of importing internal/netdiag",
+		},
+	}
+
+	for _, rule := range rules {
+		for _, dir := range rule.dirs {
+			err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+					return nil
+				}
+				fileAST, parseErr := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+				if parseErr != nil {
+					t.Errorf("parse %s: %v", path, parseErr)
+					return nil
+				}
+				for _, v := range inspectForbiddenImport(fset, fileAST, rule.forbiddenImport, rule.reason) {
+					t.Errorf("%s: %s", path, v)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("walk %s: %v", dir, err)
+			}
+		}
+	}
+
+	// 负向自测：验证精确匹配及子包匹配均会拦截，但不会误杀 managedspec。
+	badSrc := `package agent
+import "github.com/Derrors/ohmynet/internal/mihomo/managed"
+var _ = managed.ModuleName`
+	fsBad := token.NewFileSet()
+	afBad, err := parser.ParseFile(fsBad, "bad.go", badSrc, parser.ImportsOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := inspectForbiddenImport(fsBad, afBad, "github.com/Derrors/ohmynet/internal/mihomo/managed", "use managedspec"); len(vs) == 0 {
+		t.Fatal("expected forbidden import violation for internal/mihomo/managed, got none")
+	}
+
+	goodSrc := `package agent
+import "github.com/Derrors/ohmynet/internal/mihomo/managedspec"
+var _ = managedspec.KindRuleDirect`
+	fsGood := token.NewFileSet()
+	afGood, err := parser.ParseFile(fsGood, "good.go", goodSrc, parser.ImportsOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := inspectForbiddenImport(fsGood, afGood, "github.com/Derrors/ohmynet/internal/mihomo/managed", "use managedspec"); len(vs) != 0 {
+		t.Fatalf("expected 0 violations for managedspec, got: %v", vs)
+	}
+}
+
+func inspectForbiddenImport(fset *token.FileSet, fileAST *ast.File, forbiddenPkg, reason string) []string {
+	var violations []string
+	prefix := forbiddenPkg + "/"
+	for _, imp := range fileAST.Imports {
+		impPath := strings.Trim(imp.Path.Value, `"`)
+		if impPath == forbiddenPkg || strings.HasPrefix(impPath, prefix) {
+			pos := fset.Position(imp.Pos())
+			violations = append(violations, fmt.Sprintf("line %d: forbidden import %q (%s)", pos.Line, impPath, reason))
+		}
+	}
+	return violations
+}

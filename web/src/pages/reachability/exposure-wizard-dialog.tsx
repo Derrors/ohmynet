@@ -181,8 +181,11 @@ export function ExposureWizardDialog({
   const [activeJob, setActiveJob] = React.useState<ExposureJobDTO | null>(null);
 
   const pollTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 轮询代际计数器，关闭或重开向导时使旧轮询与在途请求失效
+  const pollGenRef = React.useRef(0);
 
   const clearPoll = React.useCallback(() => {
+    pollGenRef.current += 1;
     if (pollTimerRef.current) {
       clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
@@ -194,8 +197,8 @@ export function ExposureWizardDialog({
   }, [clearPoll]);
 
   React.useEffect(() => {
+    clearPoll();
     if (open) {
-      clearPoll();
       setStep(0);
       setForm(buildInitialForm(editing, services));
       setSavedExposureId(editing?.id ?? null);
@@ -387,13 +390,20 @@ export function ExposureWizardDialog({
   };
 
   const pollJob = React.useCallback(
-    (jobId: string, exposureId: string) => {
+    (jobId: string, exposureId: string, expectedGen?: number) => {
+      if (expectedGen === undefined) {
+        clearPoll();
+      }
+      const gen = expectedGen ?? pollGenRef.current;
       const tick = async () => {
+        if (pollGenRef.current !== gen) return;
         try {
           const job = await exposureApi.getJob(jobId);
+          if (pollGenRef.current !== gen) return;
           setActiveJob(job);
           if (job.status === "running") {
             pollTimerRef.current = setTimeout(() => {
+              pollTimerRef.current = null;
               void tick();
             }, 800);
           } else {
@@ -412,25 +422,30 @@ export function ExposureWizardDialog({
             }
           }
         } catch (err) {
+          if (pollGenRef.current !== gen) return;
           setApplying(false);
           setWizardError(err instanceof Error ? err.message : String(err));
         }
       };
       void tick();
     },
-    [onCompleted, queryClient, t],
+    [clearPoll, onCompleted, queryClient, t],
   );
 
   const handleApply = async () => {
     if (!preview || !savedExposureId) return;
+    clearPoll();
+    const gen = pollGenRef.current;
+    const targetId = savedExposureId;
     setWizardError(null);
     setApplying(true);
     try {
       const accepted = await exposureApi.applyPlan(
-        savedExposureId,
+        targetId,
         preview.plan_id,
         confirmOverwrite,
       );
+      if (pollGenRef.current !== gen) return;
       setActiveJob({
         id: accepted.job_id,
         exposure_id: accepted.exposure_id,
@@ -441,8 +456,9 @@ export function ExposureWizardDialog({
         created: new Date().toISOString(),
         updated: new Date().toISOString(),
       });
-      pollJob(accepted.job_id, savedExposureId);
+      pollJob(accepted.job_id, targetId, gen);
     } catch (err) {
+      if (pollGenRef.current !== gen) return;
       setApplying(false);
       if (err instanceof APIError && err.status === 409 && err.data) {
         const data = err.data as {

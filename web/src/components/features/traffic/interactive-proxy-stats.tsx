@@ -62,6 +62,10 @@ interface InteractiveProxyStatsProps {
 }
 
 const PROXY_DETAIL_WS_MIN_PUSH_MS = 3_000;
+const PROXY_BAR_MARGIN = { left: 0, right: 70, top: 5, bottom: 5 };
+const PROXY_Y_TICK = { fontSize: 11 };
+const PROXY_TOOLTIP_CURSOR = { fill: "rgba(128, 128, 128, 0.1)" };
+const PROXY_BAR_RADIUS: [number, number, number, number] = [0, 4, 4, 0];
 
 function normalizeProxyName(name: string): string {
   const normalized = name
@@ -566,19 +570,19 @@ export function InteractiveProxyStats({
                   <BarChart
                     data={domainChartData}
                     layout="vertical"
-                    margin={{ left: 0, right: 70, top: 5, bottom: 5 }}
+                    margin={PROXY_BAR_MARGIN}
                   >
                     <XAxis type="number" hide />
                     <YAxis
                       type="category"
                       dataKey="name"
                       width={120}
-                      tick={{ fontSize: 11 }}
+                      tick={PROXY_Y_TICK}
                       tickLine={false}
                       axisLine={false}
                     />
                     <RechartsTooltip
-                      cursor={{ fill: "rgba(128, 128, 128, 0.1)" }}
+                      cursor={PROXY_TOOLTIP_CURSOR}
                       content={({ active, payload }) => {
                         if (!active || !payload?.length) return null;
                         const item = payload[0].payload as (typeof domainChartData)[number];
@@ -627,7 +631,7 @@ export function InteractiveProxyStats({
                     />
                     <Bar
                       dataKey="total"
-                      radius={[0, 4, 4, 0]}
+                      radius={PROXY_BAR_RADIUS}
                       maxBarSize={24}
                       isAnimationActive={false}
                     >

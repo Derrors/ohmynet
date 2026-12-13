@@ -13,6 +13,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { api, type UpdateStatus } from "@/lib/api";
+import { copyToClipboard } from "@/lib/clipboard";
 import {
   Card,
   CardContent,
@@ -62,12 +63,10 @@ export function AboutPage() {
   });
 
   const handleCopy = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyToClipboard(text);
+    if (ok) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Clipboard unavailable in restricted browser context; ignore cleanly
     }
   };
 

@@ -5,10 +5,10 @@ package frpengine
 import (
 	"encoding/json"
 	"encoding/pem"
-	"errors"
-	"fmt"
 	"net/url"
 	"strings"
+
+	"github.com/Derrors/ohmynet/internal/core/tlsutil"
 )
 
 // RedactedValue 替换未勾选「包含凭据」导出或脱敏输出中的敏感字段值。
@@ -141,39 +141,9 @@ func ContainsPrivateKeyPEM(s string) bool {
 	return isPrivateKeyPEM(s)
 }
 
-// ValidatePublicCertificatePEM 校验公开证书/CA PEM 字段（M3b review-1 B5）：
-//   - 空值允许；
-//   - 严禁包含私钥 PEM；
-//   - 必须至少包含一个有效 PEM 块，且所有 PEM 块类型均必须为 "CERTIFICATE"；
-//   - 不允许尾部残留未闭合的 "-----BEGIN" 块。
+// ValidatePublicCertificatePEM 校验公开证书/CA PEM 字段（委托 core/tlsutil 唯一实现，M3b review-1 B5）。
 func ValidatePublicCertificatePEM(s string) error {
-	trimmed := strings.TrimSpace(s)
-	if trimmed == "" {
-		return nil
-	}
-	if ContainsPrivateKeyPEM(trimmed) {
-		return errors.New("private key PEM is forbidden in public certificate field")
-	}
-	rest := []byte(trimmed)
-	blocks := 0
-	for {
-		block, next := pem.Decode(rest)
-		if block == nil {
-			if strings.Contains(strings.ToUpper(string(rest)), "-----BEGIN") {
-				return errors.New("malformed or unclosed PEM block in public certificate field")
-			}
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			return fmt.Errorf("public certificate field only accepts CERTIFICATE PEM blocks, got %q", block.Type)
-		}
-		blocks++
-		rest = next
-	}
-	if blocks == 0 {
-		return errors.New("public certificate field must contain valid CERTIFICATE PEM")
-	}
-	return nil
+	return tlsutil.ValidatePublicCertificatePEM(s)
 }
 
 // RedactPublicPEM 纵深防御：若公开 PEM 字段中意外出现私钥 PEM，则替换为 RedactedValue（review-1 B5）。

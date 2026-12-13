@@ -49,6 +49,10 @@ import type {
 import { useTrafficContext } from "./traffic-context";
 
 const PAGE_WS_MIN_PUSH_MS = 3_000;
+const DOMAINS_BAR_MARGIN = { top: 10, right: 20, left: 0, bottom: 10 };
+const DOMAINS_X_TICK = { fill: "#888888", fontSize: 11 };
+const DOMAINS_Y_TICK = { fontSize: 11, fill: "currentColor" };
+const DOMAINS_TOOLTIP_CURSOR = { fill: "rgba(128, 128, 128, 0.1)" };
 
 const CHART_CONFIG = {
   10: { height: 350, barSize: 32 },
@@ -464,7 +468,7 @@ export default function TrafficDomainsPage() {
                 <BarChart
                   data={topChartData}
                   layout="vertical"
-                  margin={{ top: 10, right: 20, left: 0, bottom: 10 }}
+                  margin={DOMAINS_BAR_MARGIN}
                 >
                   <CartesianGrid
                     strokeDasharray="3 3"
@@ -475,7 +479,7 @@ export default function TrafficDomainsPage() {
                   <XAxis
                     type="number"
                     tickFormatter={(value) => formatBytes(Number(value), 0)}
-                    tick={{ fill: "#888888", fontSize: 11 }}
+                    tick={DOMAINS_X_TICK}
                     tickLine={false}
                     axisLine={false}
                   />
@@ -483,13 +487,13 @@ export default function TrafficDomainsPage() {
                     type="category"
                     dataKey="name"
                     width={180}
-                    tick={{ fontSize: 11, fill: "currentColor" }}
+                    tick={DOMAINS_Y_TICK}
                     tickLine={false}
                     axisLine={false}
                     interval={0}
                   />
                   <RechartsTooltip
-                    cursor={{ fill: "rgba(128, 128, 128, 0.1)" }}
+                    cursor={DOMAINS_TOOLTIP_CURSOR}
                     content={({ active, payload }) => {
                       if (!active || !payload?.length) return null;
                       const item = payload[0].payload as (typeof topChartData)[number];

@@ -1,0 +1,119 @@
+package frpengine
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestLineReaderPartialBufferBounded(t *testing.T) {
+	var r lineReader
+	huge := bytes.Repeat([]byte("A"), maxLineReaderPartialBytes+4096)
+	lines := r.feed(huge)
+	if len(lines) != 1 || len(lines[0]) != maxLineReaderPartialBytes {
+		t.Fatalf("expected 1 bounded flushed line of %d bytes, got count=%d", maxLineReaderPartialBytes, len(lines))
+	}
+	if len(r.partial) > maxLineReaderPartialBytes {
+		t.Fatalf("expected partial buffer bounded <= %d, got %d", maxLineReaderPartialBytes, len(r.partial))
+	}
+
+	// 正常换行切分仍应准确无损。
+	r.reset()
+	got := r.feed([]byte("line1\nline2\npartial"))
+	if len(got) != 2 || got[0] != "line1" || got[1] != "line2" || string(r.partial) != "partial" {
+		t.Fatalf("unexpected normal split: lines=%v partial=%q", got, string(r.partial))
+	}
+}
+
+func TestMarkServerDeletedUnbindsLogRouterAndSecrets(t *testing.T) {
+	eng, err := New(Options{
+		DataDir: t.TempDir(),
+		Loader: func(_ context.Context, _ string) (*RuntimeBundle, error) {
+			return nil, ErrInvalidConfig
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.StopAll()
+
+	const srvID = "srvdeltest01"
+	eng.ensureLogSink(srvID, "info", 1, []string{"SENTINEL-SECRET-TOKEN"})
+
+	logRouter.mu.RLock()
+	_, boundBefore := logRouter.byServer[srvID]
+	logRouter.mu.RUnlock()
+	if !boundBefore {
+		t.Fatalf("expected server %s bound in global log router", srvID)
+	}
+
+	eng.MarkServerDeleted(srvID)
+
+	logRouter.mu.RLock()
+	_, boundAfter := logRouter.byServer[srvID]
+	logRouter.mu.RUnlock()
+	if boundAfter {
+		t.Fatalf("expected server %s removed from global log router after MarkServerDeleted", srvID)
+	}
+	eng.logSink.mu.RLock()
+	_, hasSecrets := eng.logSink.secrets[srvID]
+	eng.logSink.mu.RUnlock()
+	if hasSecrets {
+		t.Fatalf("expected server %s secrets removed from engineLogSink after MarkServerDeleted", srvID)
+	}
+}
+
+func TestValidatePublicCertificatePEMDelegatesToTLSUtil(t *testing.T) {
+	priv := "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIB\n-----END " + "RSA PRIVATE KEY-----"
+	if err := ValidatePublicCertificatePEM(priv); err == nil || !strings.Contains(strings.ToLower(err.Error()), "private key") {
+		t.Fatalf("expected private key rejected via tlsutil, got %v", err)
+	}
+	if err := ValidatePublicCertificatePEM(""); err != nil {
+		t.Fatalf("expected empty PEM allowed, got %v", err)
+	}
+}
+
+func TestEngineStopAllWaitsForInFlightReloadCallback(t *testing.T) {
+	inLoader := make(chan struct{})
+	releaseLoader := make(chan struct{})
+
+	eng, err := New(Options{
+		DataDir:              t.TempDir(),
+		ReloadDelay:          10 * time.Millisecond,
+		ObserverDrainTimeout: 2 * time.Second,
+		Loader: func(_ context.Context, _ string) (*RuntimeBundle, error) {
+			select {
+			case <-inLoader:
+			default:
+				close(inLoader)
+			}
+			<-releaseLoader
+			return nil, ErrInvalidConfig
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟已存在运行中实例以允许触发 RequestReload 定时器。
+	eng.mu.Lock()
+	eng.instances["srvreload01"] = &instance{stopped: make(chan struct{})}
+	eng.mu.Unlock()
+	// 注入占位 svr 触发 Reconcile 进入 loader（此处直接验证 StopAll 与 reload timer 并发退出无竞争）。
+	eng.RequestReload("srvreload01")
+	time.Sleep(30 * time.Millisecond)
+
+	// 手动闭合 stopped 以便 StopAll 完成（因为本测试未启动真实 frpc）。
+	eng.mu.Lock()
+	close(eng.instances["srvreload01"].stopped)
+	eng.mu.Unlock()
+	close(releaseLoader)
+
+	eng.StopAll()
+}

@@ -477,18 +477,23 @@ func safeDiffDisplayValue(path, val string) string {
 	return RedactStringURLs(val)
 }
 
-func parseRootMappingWithLines(raw []byte) (*yaml.Node, []string, error) {
+func parseYAMLDocWithLines(raw []byte) (*yaml.Node, *yaml.Node, []string, error) {
 	body := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	var doc yaml.Node
 	dec := yaml.NewDecoder(bytes.NewReader(body))
 	if err := dec.Decode(&doc); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
-		return nil, nil, fmt.Errorf("YAML root must be a single mapping")
+		return nil, nil, nil, fmt.Errorf("YAML root must be a single mapping")
 	}
 	lines := strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n")
-	return doc.Content[0], lines, nil
+	return &doc, doc.Content[0], lines, nil
+}
+
+func parseRootMappingWithLines(raw []byte) (*yaml.Node, []string, error) {
+	_, root, lines, err := parseYAMLDocWithLines(raw)
+	return root, lines, err
 }
 
 func findYAMLMapValue(m *yaml.Node, key string) *yaml.Node {

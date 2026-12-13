@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -936,5 +937,191 @@ func TestStoredUnsafeGeoIPURLWarnsAndMasksOnGET(t *testing.T) {
 	}
 	if strings.Contains(got.GeoIPStatus.OnlineAPIURL, "legacypass") || strings.Contains(got.GeoIPStatus.OnlineAPIURL, "leak999") {
 		t.Fatalf("plaintext credential leaked in geoip_status.online_api_url: %q", got.GeoIPStatus.OnlineAPIURL)
+	}
+}
+
+func TestFindSecretReferencesBlocksMaxMindLicenseDeletion(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	env := newTrafficTestEnv(t, now)
+
+	env.secretSvc.RegisterRefChecker(env.trafficSvc.FindSecretReferences)
+
+	sec, err := env.secretSvc.Create(ctx, env.adminID, "127.0.0.1", secret.CreateInput{
+		Name:  "maxmind-license-test",
+		Kind:  secret.KindMaxMind,
+		Value: "test-maxmind-license-key-value",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 未引用前应返回空列表
+	refs, err := env.trafficSvc.FindSecretReferences(ctx, sec.ID)
+	if err != nil {
+		t.Fatalf("FindSecretReferences before bind failed: %v", err)
+	}
+	if len(refs) != 0 {
+		t.Fatalf("expected 0 refs before bind, got %v", refs)
+	}
+
+	// 绑定到 geoip_maxmind_license_secret
+	cur := env.trafficSvc.GetSettings().Settings
+	cur.GeoIPMaxMindLicenseSecret = sec.ID
+	if _, err := env.trafficSvc.UpdateSettings(ctx, env.adminID, "127.0.0.1", cur); err != nil {
+		t.Fatalf("UpdateSettings bind maxmind secret failed: %v", err)
+	}
+
+	refs, err = env.trafficSvc.FindSecretReferences(ctx, sec.ID)
+	if err != nil {
+		t.Fatalf("FindSecretReferences after bind failed: %v", err)
+	}
+	if len(refs) != 1 || refs[0] != "traffic_settings:geoip_maxmind_license_secret" {
+		t.Fatalf("unexpected refs after bind: %v", refs)
+	}
+
+	// 密钥删除必须被 ErrInUse 拦截
+	delErr := env.secretSvc.Delete(ctx, env.adminID, "127.0.0.1", sec.ID)
+	if !errors.Is(delErr, secret.ErrInUse) {
+		t.Fatalf("expected secret.ErrInUse when deleting referenced maxmind secret, got: %v", delErr)
+	}
+	if !strings.Contains(delErr.Error(), "traffic_settings:geoip_maxmind_license_secret") {
+		t.Fatalf("expected reference name in ErrInUse error, got: %v", delErr)
+	}
+
+	// 解除引用后删除成功
+	cur.GeoIPMaxMindLicenseSecret = ""
+	if _, err := env.trafficSvc.UpdateSettings(ctx, env.adminID, "127.0.0.1", cur); err != nil {
+		t.Fatalf("UpdateSettings clear maxmind secret failed: %v", err)
+	}
+	refs, err = env.trafficSvc.FindSecretReferences(ctx, sec.ID)
+	if err != nil || len(refs) != 0 {
+		t.Fatalf("expected 0 refs after clear, got refs=%v err=%v", refs, err)
+	}
+	if err := env.secretSvc.Delete(ctx, env.adminID, "127.0.0.1", sec.ID); err != nil {
+		t.Fatalf("expected Delete to succeed after clearing reference, got: %v", err)
+	}
+}
+
+func TestWSBroadcastDeduplicationAndCleanDrainOnStop(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	env := newTrafficTestEnv(t, now)
+
+	srv := httptest.NewServer(env.mux)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/traffic/ws"
+
+	readStatsFrame := func(c *websocket.Conn) traffic.WSMessage {
+		t.Helper()
+		rCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_, data, err := c.Read(rCtx)
+		if err != nil {
+			t.Fatalf("read ws frame failed: %v", err)
+		}
+		var msg traffic.WSMessage
+		if err := json.Unmarshal(data, &msg); err != nil {
+			t.Fatalf("unmarshal ws frame failed: %v", err)
+		}
+		if msg.Type != "stats" || msg.Data == nil {
+			t.Fatalf("expected stats frame with data, got %+v", msg)
+		}
+		return msg
+	}
+
+	// 建立 5 条 WS 连接：前 4 条共享默认订阅视图，第 5 条订阅带 trend 的不同视图。
+	const totalClients = 5
+	conns := make([]*websocket.Conn, 0, totalClients)
+	defer func() {
+		for _, c := range conns {
+			_ = c.CloseNow()
+		}
+	}()
+
+	for i := 0; i < totalClients; i++ {
+		r := env.doReq(http.MethodPost, "/api/traffic/ws-ticket", env.adminTok, "")
+		if r.Code != http.StatusOK {
+			t.Fatalf("issue ticket %d failed: %d", i, r.Code)
+		}
+		var tk traffic.WSTicketResponse
+		_ = json.Unmarshal(r.Body.Bytes(), &tk)
+		c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPClient:   srv.Client(),
+			HTTPHeader:   http.Header{"Origin": []string{srv.URL}},
+			Subprotocols: []string{"ohmynet-ticket." + tk.Ticket},
+		})
+		if err != nil {
+			t.Fatalf("dial ws client %d failed: %v", i, err)
+		}
+		conns = append(conns, c)
+		// 读取连接建立后的首帧快照，确保客户端已完成登记
+		_ = readStatsFrame(c)
+	}
+
+	// 第 5 条客户端切换到带趋势图的独立订阅视图
+	subPayload := `{"type":"subscribe","includeTrend":true,"trendMinutes":60,"trendBucketMinutes":5}`
+	if err := conns[4].Write(ctx, websocket.MessageText, []byte(subPayload)); err != nil {
+		t.Fatalf("write subscribe message failed: %v", err)
+	}
+	_ = readStatsFrame(conns[4])
+
+	// 写入一条实时流量增量并推进时钟超过广播节流间隔（1s）
+	env.trafficSvc.Realtime().RecordTraffic(env.instID, realtime.TrafficMeta{
+		Domain: "dedup.example.com", IP: "198.51.100.10", SourceIP: "192.0.2.20",
+		Chains: []string{"NodeUS", "Proxy"}, Rule: "MATCH",
+		Upload: 1234, Download: 5678,
+	}, 1, now.Add(2*time.Second).UnixMilli())
+	env.setNow(now.Add(2 * time.Second))
+
+	// 触发单次广播：5 条客户端应去重为 2 组查询/序列化，并全部收到最新流量快照
+	env.trafficSvc.WS().NotifyTrafficUpdate(env.instID)
+
+	for i, c := range conns {
+		msg := readStatsFrame(c)
+		if msg.Data.TotalUpload != 1234 || msg.Data.TotalDownload != 5678 {
+			t.Fatalf("client %d expected upload=1234 download=5678, got %d/%d", i, msg.Data.TotalUpload, msg.Data.TotalDownload)
+		}
+		if i < 4 && len(msg.Data.TrendStats) != 0 {
+			t.Fatalf("client %d (default view) unexpectedly got trend stats: %d", i, len(msg.Data.TrendStats))
+		}
+		if i == 4 && len(msg.Data.TrendStats) == 0 {
+			t.Fatalf("client 4 (trend view) expected non-empty trend stats")
+		}
+	}
+
+	runs, groups, pushed := env.trafficSvc.WS().BroadcastMetrics()
+	if runs != 1 || groups != 2 || pushed != totalClients {
+		t.Fatalf("expected deduplicated broadcast metrics runs=1 groups=2 pushed=%d, got runs=%d groups=%d pushed=%d",
+			totalClients, runs, groups, pushed)
+	}
+
+	// 验证高频并发 NotifyTrafficUpdate 与 Service.Stop() 并发执行时，broadcastWG 干净排空、不发生 closed-DB 竞态。
+	stopTrigger := make(chan struct{})
+	var stormWG sync.WaitGroup
+	stormWG.Add(1)
+	go func() {
+		defer stormWG.Done()
+		step := 3 * time.Second
+		for i := 0; i < 40; i++ {
+			select {
+			case <-stopTrigger:
+				return
+			default:
+				step += 2 * time.Second
+				env.setNow(now.Add(step))
+				env.trafficSvc.WS().NotifyTrafficUpdate(env.instID)
+				time.Sleep(1 * time.Millisecond)
+			}
+		}
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	env.trafficSvc.Stop()
+	close(stopTrigger)
+	stormWG.Wait()
+
+	if got := env.trafficSvc.WS().ClientCount(); got != 0 {
+		t.Fatalf("expected 0 WS clients after Stop(), got %d", got)
 	}
 }

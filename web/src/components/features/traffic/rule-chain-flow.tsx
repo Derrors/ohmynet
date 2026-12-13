@@ -49,7 +49,7 @@ import { Button } from "@/components/ui/button";
 import { useTheme } from "@/components/providers/theme-provider";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import { trafficApi } from "@/lib/traffic-api";
-import { useTrafficWebSocket } from "@/lib/use-traffic-ws";
+import { useSharedTrafficWsSubscription } from "@/pages/traffic/traffic-context";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
 import {
   encodeActiveLinkKey,
@@ -91,7 +91,6 @@ interface UnifiedRuleChainFlowProps {
 const COLUMN_WIDTH = 280;
 const NODE_HEIGHT = 95;
 const OTHER_NODES_OFFSET = 130;
-const RULE_CHAIN_FLOW_WS_MIN_PUSH_MS = 5000;
 const COMMIT_THROTTLE_MS = 5000;
 
 // ---------- Custom Edge ----------
@@ -872,16 +871,17 @@ function FlowRenderer({
       return;
     }
 
-    let cancelled = false;
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        if (cancelled) return;
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
         doFitView();
       });
     });
 
     return () => {
-      cancelled = true;
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
     };
   }, [
     data,
@@ -894,16 +894,32 @@ function FlowRenderer({
     fitView,
   ]);
 
+  const initRafCancelRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      initRafCancelRef.current?.();
+      initRafCancelRef.current = null;
+    };
+  }, []);
+
   const handleInit = useCallback(() => {
     reactFlowReady.current = true;
     if (pendingFitViewRef.current) {
       const pending = pendingFitViewRef.current;
       pendingFitViewRef.current = null;
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
+      initRafCancelRef.current?.();
+      let raf1 = 0;
+      let raf2 = 0;
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
           pending();
         });
       });
+      initRafCancelRef.current = () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
     }
   }, []);
 
@@ -927,11 +943,17 @@ function FlowRenderer({
         });
       }
     };
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
         doFitView();
       });
     });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
   }, [isFullscreen, showAll, activeIndices, fitView]);
 
   return (
@@ -1055,21 +1077,21 @@ function UnifiedRuleChainFlowInner({
   }, []);
 
   const wsEnabled = autoRefresh && !!activeInstanceId;
-  const { status: wsStatus } = useTrafficWebSocket({
-    instance: activeInstanceId,
-    range: stableRange,
-    minPushIntervalMs: RULE_CHAIN_FLOW_WS_MIN_PUSH_MS,
-    includeSummary: false,
-    includeRuleChainFlow: wsEnabled,
-    enabled: wsEnabled,
-    onMessage: useCallback(
-      (stats: StatsSummary) => {
-        if (!stats.ruleChainFlowAll) return;
-        commitChainFlowData(stats.ruleChainFlowAll);
-      },
-      [commitChainFlowData],
-    ),
-  });
+  const handleChainFlowMessage = useCallback(
+    (stats: StatsSummary) => {
+      if (!stats.ruleChainFlowAll) return;
+      commitChainFlowData(stats.ruleChainFlowAll);
+    },
+    [commitChainFlowData],
+  );
+  const wsStatus = useSharedTrafficWsSubscription(
+    "rule-chain-flow",
+    wsEnabled,
+    {
+      includeRuleChainFlow: wsEnabled,
+    },
+    handleChainFlowMessage,
+  );
 
   const useHttpFallback = !wsEnabled || wsStatus !== "connected";
 

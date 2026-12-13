@@ -3,7 +3,7 @@
  * Source: apps/web/components/features/stats/stats-cards.tsx
  */
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -14,7 +14,6 @@ import {
   Upload,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { animate, motion, useMotionValue, useTransform } from "framer-motion";
 import { cn, formatBytes, formatBytesPerSecond } from "@/lib/utils";
 import type { TransferRate } from "@/lib/transfer-rate";
 import type { StatsSummary } from "@/lib/traffic-types";
@@ -27,7 +26,82 @@ interface StatsCardsProps {
   rate?: TransferRate | null;
 }
 
-const animationConfig = { duration: 0.45, ease: [0.22, 1, 0.36, 1] as const };
+const ANIMATION_DURATION_MS = 450;
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+function formatSafeNumber(v: number, formatter: (n: number) => string): string {
+  const safe = Number.isFinite(v) ? Math.max(0, v) : 0;
+  const bounded = Math.min(safe, Number.MAX_SAFE_INTEGER);
+  const rounded = Math.round(bounded);
+  const formatted = formatter(rounded);
+  if (
+    !formatted ||
+    formatted.includes("undefined") ||
+    formatted.includes("NaN")
+  ) {
+    return formatter(0);
+  }
+  return formatted;
+}
+
+/**
+ * 轻量 requestAnimationFrame 数值缓动 hook（替代 framer-motion，并遵循 prefers-reduced-motion）。
+ */
+function useAnimatedNumber(targetValue: number): number {
+  const safeTarget = Number.isFinite(targetValue)
+    ? Math.max(0, targetValue)
+    : 0;
+  const [displayValue, setDisplayValue] = useState(safeTarget);
+  const currentRef = useRef(safeTarget);
+  const isFirstRender = useRef(true);
+
+  useEffect(() => {
+    if (isFirstRender.current) {
+      isFirstRender.current = false;
+      currentRef.current = safeTarget;
+      setDisplayValue(safeTarget);
+      return;
+    }
+
+    const from = currentRef.current;
+    if (from === safeTarget || prefersReducedMotion()) {
+      currentRef.current = safeTarget;
+      setDisplayValue(safeTarget);
+      return;
+    }
+
+    let rafId = 0;
+    const startTime = performance.now();
+
+    const step = (now: number) => {
+      const elapsed = now - startTime;
+      const progress = Math.min(1, elapsed / ANIMATION_DURATION_MS);
+      // easeOutQuart 缓动曲线，与原 cubic-bezier(0.22, 1, 0.36, 1) 手感一致
+      const eased = 1 - Math.pow(1 - progress, 4);
+      const next = from + (safeTarget - from) * eased;
+      currentRef.current = next;
+      setDisplayValue(next);
+      if (progress < 1) {
+        rafId = requestAnimationFrame(step);
+      } else {
+        currentRef.current = safeTarget;
+      }
+    };
+
+    rafId = requestAnimationFrame(step);
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
+  }, [safeTarget]);
+
+  return displayValue;
+}
 
 function AnimatedValue({
   value,
@@ -40,40 +114,11 @@ function AnimatedValue({
   className?: string;
   title?: string;
 }) {
-  const motionValue = useMotionValue(0);
-  const display = useTransform(motionValue, (v) => {
-    const safe = Number.isFinite(v) ? Math.max(0, v) : 0;
-    const bounded = Math.min(safe, Number.MAX_SAFE_INTEGER);
-    const rounded = Math.round(bounded);
-    const formatted = formatter(rounded);
-    if (
-      !formatted ||
-      formatted.includes("undefined") ||
-      formatted.includes("NaN")
-    ) {
-      return formatter(0);
-    }
-    return formatted;
-  });
-  const isFirstRender = useRef(true);
-
-  useEffect(() => {
-    const target = Number.isFinite(value) ? Math.max(0, value) : 0;
-
-    if (isFirstRender.current) {
-      motionValue.jump(target);
-      isFirstRender.current = false;
-      return;
-    }
-
-    const controls = animate(motionValue, target, animationConfig);
-    return () => controls.stop();
-  }, [value, motionValue]);
-
+  const animated = useAnimatedNumber(value);
   return (
-    <motion.span className={className} title={title}>
-      {display}
-    </motion.span>
+    <span className={className} title={title}>
+      {formatSafeNumber(animated, formatter)}
+    </span>
   );
 }
 

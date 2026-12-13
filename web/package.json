@@ -34,7 +34,6 @@
     "country-flag-icons": "^1.6.20",
     "d3-scale": "^4.0.3",
     "date-fns": "^4.4.0",
-    "framer-motion": "^15.0.2",
     "i18next": "^25.0.0",
     "lucide-react": "^0.562.0",
     "radix-ui": "^1.4.3",

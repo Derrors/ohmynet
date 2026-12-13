@@ -54,7 +54,7 @@ func run(args []string) error {
 	fs.StringVar(&opts.minSupportedFrom, "min-supported-from", "", "optional minimum version required to upgrade to this release")
 	fs.StringVar(&opts.repoRoot, "repo-root", ".", "repository root directory")
 	fs.BoolVar(&opts.skipWebBuild, "skip-web-build", false, "skip rebuilding web/dist and reuse internal/webui/dist")
-	fs.BoolVar(&opts.withAgent, "with-agent", false, "also build optional ohmynet-agent tarballs")
+	fs.BoolVar(&opts.withAgent, "with-agent", true, "also build and sign ohmynet-agent tarballs and manifests (default true)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -226,16 +226,48 @@ func BuildRelease(opts releaseOptions) error {
 			if err := buildGoBinary(repoRoot, "./cmd/ohmynet-agent", agentBin, goos, goarch, ldflags); err != nil {
 				return fmt.Errorf("build ohmynet-agent for %s: %w", target, err)
 			}
-			agentAsset := fmt.Sprintf("ohmynet-agent_%s_%s.tar.gz", opts.version, target)
+			agentAsset := update.AgentAssetFilename(opts.version, target)
 			agentArchive := filepath.Join(outDir, agentAsset)
-			if _, err := WriteDeterministicTarGz(agentArchive, []ArchiveEntry{
+			agentSize, err := WriteDeterministicTarGz(agentArchive, []ArchiveEntry{
 				{Name: "ohmynet-agent", SourcePath: agentBin, Mode: 0o755},
 				{Name: "LICENSE", SourcePath: filepath.Join(repoRoot, "LICENSE"), Mode: 0o644},
 				{Name: "NOTICE", SourcePath: filepath.Join(repoRoot, "NOTICE"), Mode: 0o644},
-			}, buildTime); err != nil {
+			}, buildTime)
+			if err != nil {
 				return fmt.Errorf("package %s: %w", agentAsset, err)
 			}
-			checksumTargets = append(checksumTargets, agentAsset)
+			agentSHA, err := update.SHA256File(agentArchive)
+			if err != nil {
+				return fmt.Errorf("sha256 %s: %w", agentAsset, err)
+			}
+			agentManifest := update.Manifest{
+				Schema:    update.ManifestSchemaVersion,
+				Publisher: opts.publisher,
+				Version:   opts.version,
+				Target:    target,
+				Asset:     agentAsset,
+				Size:      agentSize,
+				SHA256:    agentSHA,
+				CreatedAt: buildTimeStr,
+			}
+			rawAgentManifest, err := json.MarshalIndent(agentManifest, "", "  ")
+			if err != nil {
+				return fmt.Errorf("marshal agent manifest: %w", err)
+			}
+			rawAgentManifest = append(rawAgentManifest, '\n')
+			agentSig := update.SignManifestRaw(privKey, rawAgentManifest)
+			if _, err := update.VerifyAgentManifestRaw(rawAgentManifest, agentSig, pubKeys, opts.publisher, target, opts.version); err != nil {
+				return fmt.Errorf("self-verify agent manifest for %s: %w", target, err)
+			}
+			agentManName := update.AgentManifestFilename(target)
+			agentSigName := update.AgentManifestSigFilename(target)
+			if err := os.WriteFile(filepath.Join(outDir, agentManName), rawAgentManifest, 0o644); err != nil {
+				return fmt.Errorf("write %s: %w", agentManName, err)
+			}
+			if err := os.WriteFile(filepath.Join(outDir, agentSigName), agentSig, 0o644); err != nil {
+				return fmt.Errorf("write %s: %w", agentSigName, err)
+			}
+			checksumTargets = append(checksumTargets, agentAsset, agentManName, agentSigName)
 		}
 	}
 

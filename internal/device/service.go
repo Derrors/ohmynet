@@ -15,6 +15,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
@@ -79,11 +80,9 @@ type Service struct {
 
 	ontPollMu sync.Mutex
 
-	schedMu       sync.Mutex
-	schedCancel   context.CancelFunc
-	schedDone     chan struct{}
-	ontSchedDone  chan struct{}
-	pmSchedDone   chan struct{}
+	discRunner    schedule.Runner
+	ontRunner     schedule.Runner
+	pmRunner      schedule.Runner
 	schedReset    chan struct{}
 	ontSchedReset chan struct{}
 	pmSchedReset  chan struct{}

@@ -91,16 +91,14 @@ func (r *Repository) GetSummary(ctx context.Context, instanceID, start, end stri
 	}
 
 	var out SummaryTotals
+	// (instance_id, ip) 与 (instance_id, domain) 均为主键唯一，合并 ip_stats 聚合与计数减少 1 次全表扫描并避免多余 DISTINCT 排序。
 	if err := r.readDB().QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(total_connections), 0), COALESCE(SUM(total_upload), 0), COALESCE(SUM(total_download), 0)
+		SELECT COALESCE(SUM(total_connections), 0), COALESCE(SUM(total_upload), 0), COALESCE(SUM(total_download), 0), COUNT(*)
 		FROM ip_stats WHERE instance_id = ?
-	`, instanceID).Scan(&out.TotalConnections, &out.TotalUpload, &out.TotalDownload); err != nil {
+	`, instanceID).Scan(&out.TotalConnections, &out.TotalUpload, &out.TotalDownload, &out.UniqueIPs); err != nil {
 		return out, err
 	}
-	if err := r.readDB().QueryRowContext(ctx, `SELECT COUNT(DISTINCT domain) FROM domain_stats WHERE instance_id = ?`, instanceID).Scan(&out.UniqueDomains); err != nil {
-		return out, err
-	}
-	if err := r.readDB().QueryRowContext(ctx, `SELECT COUNT(DISTINCT ip) FROM ip_stats WHERE instance_id = ?`, instanceID).Scan(&out.UniqueIPs); err != nil {
+	if err := r.readDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM domain_stats WHERE instance_id = ?`, instanceID).Scan(&out.UniqueDomains); err != nil {
 		return out, err
 	}
 	return out, nil
@@ -344,10 +342,21 @@ func (r *Repository) scanFullDomains(ctx context.Context, instanceID string, row
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	// 先关闭外层游标释放连接池，再做短链展开，避免嵌套查询造成连接池死锁。
+	// 先关闭外层游标释放连接池；仅当存在短链时一次性批量加载 rule_chain_traffic，消除 N+1 查询。
 	_ = rows.Close()
+	needExpand := false
 	for i := range out {
-		out[i].Chains = expandShortChainsForRules(ctx, r.readDB(), instanceID, out[i].Chains, out[i].Rules)
+		if hasAnyShortChain(out[i].Chains) {
+			needExpand = true
+			break
+		}
+	}
+	if needExpand {
+		if exp := loadRuleChainExpander(ctx, r.readDB(), instanceID); exp != nil {
+			for i := range out {
+				out[i].Chains = exp.expand(out[i].Chains, out[i].Rules)
+			}
+		}
 	}
 	return out, nil
 }
@@ -1321,8 +1330,19 @@ func (r *Repository) scanFullIPsWithRules(ctx context.Context, instanceID string
 		return nil, err
 	}
 	_ = rows.Close()
+	needExpand := false
 	for i := range out {
-		out[i].Chains = expandShortChainsForRules(ctx, r.readDB(), instanceID, out[i].Chains, ruleLists[i])
+		if hasAnyShortChain(out[i].Chains) {
+			needExpand = true
+			break
+		}
+	}
+	if needExpand {
+		if exp := loadRuleChainExpander(ctx, r.readDB(), instanceID); exp != nil {
+			for i := range out {
+				out[i].Chains = exp.expand(out[i].Chains, ruleLists[i])
+			}
+		}
 	}
 	return out, nil
 }

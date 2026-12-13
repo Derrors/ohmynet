@@ -628,11 +628,7 @@ func (s *Service) handleUpdateSettings(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 	}
-	actor := ""
-	if e.Auth != nil {
-		actor = e.Auth.Id
-	}
-	res, err := s.UpdateSettings(e.Request.Context(), actor, e.RealIP(), in)
+	res, err := s.UpdateSettings(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		var mmdbErr *MissingMMDBError
 		if errors.As(err, &mmdbErr) {
@@ -650,11 +646,7 @@ func (s *Service) handleUpdateSettings(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleDownloadGeoIP(e *core.RequestEvent) error {
-	actor := ""
-	if e.Auth != nil {
-		actor = e.Auth.Id
-	}
-	res, err := s.DownloadGeoIP(e.Request.Context(), actor, e.RealIP())
+	res, err := s.DownloadGeoIP(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP())
 	if err != nil {
 		return e.JSON(http.StatusBadGateway, map[string]string{"error": err.Error()})
 	}

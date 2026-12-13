@@ -1,0 +1,403 @@
+package acme
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+// -----------------------------------------------------------------------------
+// 证书 CRUD
+// -----------------------------------------------------------------------------
+
+// ListCertificates 列出所有证书及其关联的账户、DNS 服务商和匹配中的 ingress 路由名称。
+func (s *Service) ListCertificates(ctx context.Context) ([]CertificateDTO, error) {
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).OrderBy("created DESC", "id DESC").All(&recs); err != nil {
+		return nil, err
+	}
+
+	accountCAs := s.loadAccountCAMap()
+	provInfo := s.loadDNSProviderInfoMap(ctx)
+	ingressHostnames := s.loadIngressHostnames(ctx)
+
+	out := make([]CertificateDTO, 0, len(recs))
+	for _, r := range recs {
+		dto := s.recordToCertificateDTO(r, accountCAs, provInfo, ingressHostnames)
+		out = append(out, dto)
+	}
+	return out, nil
+}
+
+// GetCertificate 返回单个证书的视图。
+func (s *Service) GetCertificate(ctx context.Context, id string) (*CertificateDTO, error) {
+	rec, err := s.findCertRecord(id)
+	if err != nil {
+		return nil, err
+	}
+	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(ctx), s.loadIngressHostnames(ctx))
+	return &dto, nil
+}
+
+// CreateCertificate 创建一条待签发的证书配置记录（不立即触发签发；需通过预览 -> 应用流程）。
+func (s *Service) CreateCertificate(ctx context.Context, actor, ip string, in CertificateInput) (*CertificateDTO, error) {
+	domains, err := NormalizeDomains(in.Domains)
+	if err != nil {
+		return nil, err
+	}
+	keyType, _, err := NormalizeKeyType(in.KeyType)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.findAccountRecord(in.AccountID); err != nil {
+		return nil, fmt.Errorf("%w: invalid account: %v", ErrInvalidInput, err)
+	}
+	if _, err := s.findAndCheckDNSProvider(ctx, in.DNSProviderID); err != nil {
+		return nil, err
+	}
+	rawExportDir := ""
+	if in.ExportDir != nil {
+		rawExportDir = *in.ExportDir
+	}
+	exportDir, err := s.validateExportDirInput(rawExportDir)
+	if err != nil {
+		return nil, err
+	}
+
+	deployIngress := true
+	if in.DeployIngress != nil {
+		deployIngress = *in.DeployIngress
+	}
+
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	if err != nil {
+		return nil, err
+	}
+	domainsJSON, err := json.Marshal(domains)
+	if err != nil {
+		return nil, err
+	}
+
+	rec := core.NewRecord(col)
+	rec.Set("domains", string(domainsJSON))
+	rec.Set("account", strings.TrimSpace(in.AccountID))
+	rec.Set("dns_provider", strings.TrimSpace(in.DNSProviderID))
+	rec.Set("key_type", keyType)
+	rec.Set("status", StatusPending)
+	rec.Set("deploy_ingress", deployIngress)
+	rec.Set("export_dir", exportDir)
+	rec.Set("owned_by", "")
+	rec.Set("fail_count", 0)
+	rec.Set("daily_attempts", 0)
+
+	if err := s.app.Save(rec); err != nil {
+		return nil, fmt.Errorf("create certificate: %w", err)
+	}
+
+	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(ctx), s.loadIngressHostnames(ctx))
+	s.recordAudit(ctx, audit.Event{
+		Actor:  actor,
+		Action: "acme.cert.create",
+		Target: dto.ID,
+		Result: audit.ResultOK,
+		Detail: map[string]any{
+			"domains":        dto.Domains,
+			"account":        dto.AccountID,
+			"dns_provider":   dto.DNSProviderID,
+			"key_type":       dto.KeyType,
+			"deploy_ingress": dto.DeployIngress,
+			"export_dir":     dto.ExportDir,
+		},
+		IP: ip,
+	})
+	return &dto, nil
+}
+
+// UpdateCertificate 更新手动证书配置（owned_by 非空时拒绝修改）。
+// R2 裁定：
+// - 修改 domains 时状态改为 pending（旧证书仍保留，ingress 按叶子证书 SAN 继续服务它实际覆盖的旧域名）；
+// - 仅修改 key_type 或 account 时保持原状态（如 valid），不从 ingress 卸载有效证书；
+// - domains / key_type / account 任一变更时返回 EffectiveOnNextIssue=true 供 UI 提示「将在下次签发时生效」；
+// M9：持有证书记录锁，与并发签发/续签互斥，防止覆盖；
+// S8：未提供 export_dir 时保留原值，仅显式传入时更新或清空。
+func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, in CertificateInput) (*CertificateDTO, error) {
+	cleanID := strings.TrimSpace(id)
+	recMu := s.recordLockForCert(cleanID)
+	recMu.Lock()
+
+	rec, err := s.findCertRecord(cleanID)
+	if err != nil {
+		recMu.Unlock()
+		return nil, err
+	}
+	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
+		recMu.Unlock()
+		return nil, fmt.Errorf("%w: certificate is owned by %q and is read-only", ErrConflict, owner)
+	}
+
+	prevDomains := decodeDomains(rec.GetString("domains"))
+	prevAccount := rec.GetString("account")
+	prevKeyType := rec.GetString("key_type")
+	prevDeploy := rec.GetBool("deploy_ingress")
+
+	domainsChanged := false
+	reissueConfigChanged := false
+	if len(in.Domains) > 0 {
+		domains, err := NormalizeDomains(in.Domains)
+		if err != nil {
+			recMu.Unlock()
+			return nil, err
+		}
+		if !slices.Equal(prevDomains, domains) {
+			domainsChanged = true
+		}
+		b, _ := json.Marshal(domains)
+		rec.Set("domains", string(b))
+	}
+	if strings.TrimSpace(in.AccountID) != "" {
+		accID := strings.TrimSpace(in.AccountID)
+		if _, err := s.findAccountRecord(accID); err != nil {
+			recMu.Unlock()
+			return nil, fmt.Errorf("%w: invalid account: %v", ErrInvalidInput, err)
+		}
+		if accID != prevAccount {
+			reissueConfigChanged = true
+		}
+		rec.Set("account", accID)
+	}
+	if strings.TrimSpace(in.DNSProviderID) != "" {
+		if _, err := s.findAndCheckDNSProvider(ctx, in.DNSProviderID); err != nil {
+			recMu.Unlock()
+			return nil, err
+		}
+		rec.Set("dns_provider", strings.TrimSpace(in.DNSProviderID))
+	}
+	if strings.TrimSpace(in.KeyType) != "" {
+		kt, _, err := NormalizeKeyType(in.KeyType)
+		if err != nil {
+			recMu.Unlock()
+			return nil, err
+		}
+		if kt != prevKeyType {
+			reissueConfigChanged = true
+		}
+		rec.Set("key_type", kt)
+	}
+	if in.DeployIngress != nil {
+		rec.Set("deploy_ingress", *in.DeployIngress)
+	}
+	if in.ExportDir != nil {
+		exportDir, err := s.validateExportDirInput(*in.ExportDir)
+		if err != nil {
+			recMu.Unlock()
+			return nil, err
+		}
+		rec.Set("export_dir", exportDir)
+	}
+
+	if domainsChanged {
+		rec.Set("status", StatusPending)
+		rec.Set("last_error", "")
+		rec.Set("fail_count", 0)
+		rec.Set("next_attempt_at", "")
+	}
+
+	if err := s.app.Save(rec); err != nil {
+		recMu.Unlock()
+		return nil, fmt.Errorf("update certificate: %w", err)
+	}
+	newDeploy := rec.GetBool("deploy_ingress")
+	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(ctx), s.loadIngressHostnames(ctx))
+	if domainsChanged || reissueConfigChanged {
+		dto.EffectiveOnNextIssue = true
+	}
+	recMu.Unlock()
+
+	if prevDeploy != newDeploy {
+		_ = s.notifyCertUpdated(ctx)
+	}
+
+	s.recordAudit(ctx, audit.Event{
+		Actor:  actor,
+		Action: "acme.cert.update",
+		Target: dto.ID,
+		Result: audit.ResultOK,
+		Detail: map[string]any{
+			"domains":                 dto.Domains,
+			"deploy_ingress":          dto.DeployIngress,
+			"export_dir":              dto.ExportDir,
+			"domains_changed":         domainsChanged,
+			"reissue_config_changed":  reissueConfigChanged,
+			"effective_on_next_issue": dto.EffectiveOnNextIssue,
+			"status":                  dto.Status,
+		},
+		IP: ip,
+	})
+	return &dto, nil
+}
+
+// DeleteCertificate 删除证书及其私钥，并通知 ingress 卸载该证书；返回原匹配该证书的 ingress 路由列表供提示（M9：持记录锁）。
+func (s *Service) DeleteCertificate(ctx context.Context, actor, ip, id string) ([]string, error) {
+	cleanID := strings.TrimSpace(id)
+	recMu := s.recordLockForCert(cleanID)
+	recMu.Lock()
+
+	rec, err := s.findCertRecord(cleanID)
+	if err != nil {
+		recMu.Unlock()
+		return nil, err
+	}
+	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
+		recMu.Unlock()
+		return nil, fmt.Errorf("%w: certificate is owned by %q and is read-only", ErrConflict, owner)
+	}
+
+	domains := decodeDomains(rec.GetString("domains"))
+	usedBy := matchIngressHostnames(domains, s.loadIngressHostnames(ctx))
+	keyID := rec.GetString("key")
+
+	if err := s.app.Delete(rec); err != nil {
+		recMu.Unlock()
+		return nil, fmt.Errorf("delete certificate: %w", err)
+	}
+	recMu.Unlock()
+
+	if keyID != "" {
+		_ = s.secrets.Delete(ctx, actor, ip, keyID)
+	}
+	_ = s.notifyCertUpdated(ctx)
+
+	s.recordAudit(ctx, audit.Event{
+		Actor:  actor,
+		Action: "acme.cert.delete",
+		Target: id,
+		Result: audit.ResultOK,
+		Detail: map[string]any{
+			"domains":        domains,
+			"ingress_routes": usedBy,
+		},
+		IP: ip,
+	})
+	return usedBy, nil
+}
+
+func hasCurrentlyValidCert(rec *core.Record, now time.Time) bool {
+	if strings.TrimSpace(rec.GetString("cert_pem")) == "" || strings.TrimSpace(rec.GetString("key")) == "" {
+		return false
+	}
+	na, err := time.Parse(time.RFC3339, strings.TrimSpace(rec.GetString("not_after")))
+	if err != nil {
+		return false
+	}
+	return na.After(now)
+}
+
+func isCertExpired(rec *core.Record, now time.Time) bool {
+	na, err := time.Parse(time.RFC3339, strings.TrimSpace(rec.GetString("not_after")))
+	if err != nil {
+		return false
+	}
+	return !na.After(now)
+}
+
+func (s *Service) validateExportDirInput(raw string) (string, error) {
+	rel, err := ValidateExportDirRelative(raw)
+	if err != nil {
+		return "", err
+	}
+	if rel == "" {
+		return "", nil
+	}
+	if s.exportRoot == "" {
+		return "", ErrExportDisabled
+	}
+	if _, err := ResolveSafeExportDir(s.exportRoot, rel); err != nil {
+		return "", err
+	}
+	return rel, nil
+}
+
+func (s *Service) findCertRecord(id string) (*core.Record, error) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return nil, ErrNotFound
+	}
+	rec, err := s.app.FindRecordById(migrations.CollectionCertificates, cleanID)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	return rec, nil
+}
+
+func matchIngressHostnames(certDomains, ingressHostnames []string) []string {
+	var matched []string
+	for _, host := range ingressHostnames {
+		if DomainMatchesCert(host, certDomains) {
+			matched = append(matched, host)
+		}
+	}
+	return matched
+}
+
+func (s *Service) recordToCertificateDTO(r *core.Record, accCAs map[string]string, provMap map[string]dnsProvBrief, ingressHosts []string) CertificateDTO {
+	domains := decodeDomains(r.GetString("domains"))
+	accID := r.GetString("account")
+	provID := r.GetString("dns_provider")
+	pb := provMap[provID]
+
+	status := r.GetString("status")
+	if status == StatusValid && isCertExpired(r, s.now().UTC()) {
+		status = StatusExpired
+	}
+
+	return CertificateDTO{
+		ID:                r.Id,
+		Domains:           domains,
+		AccountID:         accID,
+		AccountCA:         accCAs[accID],
+		DNSProviderID:     provID,
+		DNSProviderName:   pb.name,
+		DNSProviderType:   pb.typ,
+		KeyType:           r.GetString("key_type"),
+		Status:            status,
+		CertPEM:           r.GetString("cert_pem"),
+		KeyID:             r.GetString("key"),
+		NotBefore:         r.GetString("not_before"),
+		NotAfter:          r.GetString("not_after"),
+		LastError:         r.GetString("last_error"),
+		FailCount:         r.GetInt("fail_count"),
+		NextAttemptAt:     r.GetString("next_attempt_at"),
+		DailyAttempts:     r.GetInt("daily_attempts"),
+		DailyAttemptsDate: r.GetString("daily_attempts_date"),
+		DeployIngress:     r.GetBool("deploy_ingress"),
+		ExportDir:         r.GetString("export_dir"),
+		OwnedBy:           r.GetString("owned_by"),
+		IngressRoutes:     matchIngressHostnames(domains, ingressHosts),
+		Created:           r.GetString("created"),
+		Updated:           r.GetString("updated"),
+	}
+}
+
+func decodeDomains(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return []string{}
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return []string{}
+	}
+	return out
+}

@@ -46,6 +46,8 @@ interface TrendTooltipProps {
   labels: { download: string; upload: string; total: string };
 }
 
+const TREND_CHART_MARGIN = { top: 8, right: 8, left: 0, bottom: 0 };
+
 function TrendTooltip({
   active,
   payload,
@@ -323,7 +325,7 @@ export const TrafficTrendChart = React.memo(function TrafficTrendChart({
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart
                 data={chartData}
-                margin={{ top: 8, right: 8, left: 0, bottom: 0 }}
+                margin={TREND_CHART_MARGIN}
               >
                 <defs>
                   <linearGradient id="trendDl" x1="0" y1="0" x2="0" y2="1">

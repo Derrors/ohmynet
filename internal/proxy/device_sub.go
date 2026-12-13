@@ -696,6 +696,7 @@ func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID
 		return nil, err
 	}
 
+	s.invalidateDeviceSubCacheForSub(updatedRec.Id)
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: "proxy.device_sub.update",
@@ -729,6 +730,7 @@ func (s *Service) DeleteDeviceSubscription(ctx context.Context, actor, ip, subID
 	if err := s.app.Delete(rec); err != nil {
 		return fmt.Errorf("delete device subscription: %w", err)
 	}
+	s.invalidateDeviceSubCacheForSub(rec.Id)
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: "proxy.device_sub.delete",
@@ -787,6 +789,7 @@ func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID
 	if err != nil {
 		return nil, ErrNotFound
 	}
+	s.invalidateDeviceSubCacheForSub(fresh.Id)
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: "proxy.device_sub.rotate",
@@ -980,22 +983,45 @@ func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request
 	}
 
 	ctx := r.Context()
-	art, _, err := s.LoadOrBackfillDeployedArtifact(ctx, inst.Id)
-	if err != nil || art == nil {
-		fail()
-		return
+	applyState := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+	lastApplySHA := strings.TrimSpace(inst.GetString("last_proxy_apply_sha256"))
+	deployedRef := strings.TrimSpace(applyState.DeployedRef)
+
+	compileFn := func(loadCtx context.Context) (*DeviceSubCompileOutput, error) {
+		art, _, err := s.LoadOrBackfillDeployedArtifact(loadCtx, inst.Id)
+		if err != nil || art == nil {
+			if err == nil {
+				err = ErrDeployedArtifactMissing
+			}
+			return nil, err
+		}
+		return CompileDeviceSubscription(DeviceSubCompileInput{
+			Artifact:                 art,
+			Format:                   subRec.GetString("format"),
+			Template:                 subRec.GetString("template"),
+			IncludeUpstreamURLs:      subRec.GetBool("include_upstream_urls"),
+			IncludeGroups:            decodeJSONField[[]string](subRec, "include_groups"),
+			ExcludeRulesWithPolicies: decodeJSONField[[]string](subRec, "exclude_rules_with_policies"),
+		})
 	}
 
-	compiled, err := CompileDeviceSubscription(DeviceSubCompileInput{
-		Artifact:                 art,
-		Format:                   subRec.GetString("format"),
-		Template:                 subRec.GetString("template"),
-		IncludeUpstreamURLs:      subRec.GetBool("include_upstream_urls"),
-		IncludeGroups:            decodeJSONField[[]string](subRec, "include_groups"),
-		ExcludeRulesWithPolicies: decodeJSONField[[]string](subRec, "exclude_rules_with_policies"),
-	})
-	if err != nil {
-		if s.logger != nil {
+	var compiled *DeviceSubCompileOutput
+	if deployedRef != "" && s.subCache != nil {
+		cacheKey := strings.Join([]string{
+			subRec.Id,
+			tokHash,
+			subRec.GetString("updated"),
+			inst.Id,
+			lastApplySHA,
+			deployedRef,
+			strings.TrimSpace(applyState.DeployedAt),
+		}, "\x00")
+		compiled, _, err = s.subCache.GetOrLoad(ctx, cacheKey, inst.Id, subRec.Id, compileFn)
+	} else {
+		compiled, err = compileFn(ctx)
+	}
+	if err != nil || compiled == nil {
+		if err != nil && !errors.Is(err, ErrDeployedArtifactMissing) && s.logger != nil {
 			s.logger.Warn("device subscription compile failed", "sub_id", subRec.Id, "token_prefix", subRec.GetString("token_prefix"), "error", err)
 		}
 		fail()

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/netx"
 )
 
@@ -98,51 +99,21 @@ func (s *Service) getDiscoveryDeps() DiscoveryRunnerDeps {
 
 // Start 启动设备发现、光猫适配器与 UPnP 端口映射续租后台调度器（相应开关关闭时零发包）。
 func (s *Service) Start(ctx context.Context) {
-	s.schedMu.Lock()
-	if s.schedCancel != nil {
-		s.schedMu.Unlock()
-		return
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	ontDone := make(chan struct{})
-	pmDone := make(chan struct{})
-	s.schedCancel = cancel
-	s.schedDone = done
-	s.ontSchedDone = ontDone
-	s.pmSchedDone = pmDone
-	s.schedMu.Unlock()
-
-	go s.discoveryLoop(runCtx, done)
-	go s.ontPollLoop(runCtx, ontDone)
-	go s.portMappingLoop(runCtx, pmDone)
+	s.discRunner.Start(ctx, "device.discovery", s.logger, s.discoveryLoop)
+	s.ontRunner.StartLoop(ctx, schedule.LoopOptions{
+		Name:     "device.ont_poll",
+		Interval: time.Minute,
+		Wake:     s.ontSchedReset,
+		Logger:   s.logger,
+	}, s.PollONTAdaptersOnce)
+	s.pmRunner.Start(ctx, "device.port_mapping", s.logger, s.portMappingLoop)
 }
 
 // Stop 停止设备发现、光猫适配器与端口映射后台轮询并等待所有协程安全退出。
 func (s *Service) Stop() {
-	s.schedMu.Lock()
-	cancel := s.schedCancel
-	done := s.schedDone
-	ontDone := s.ontSchedDone
-	pmDone := s.pmSchedDone
-	s.schedCancel = nil
-	s.schedDone = nil
-	s.ontSchedDone = nil
-	s.pmSchedDone = nil
-	s.schedMu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
-	}
-	if ontDone != nil {
-		<-ontDone
-	}
-	if pmDone != nil {
-		<-pmDone
-	}
+	s.discRunner.Stop()
+	s.ontRunner.Stop()
+	s.pmRunner.Stop()
 }
 
 func (s *Service) signalPortMappingReset() {
@@ -152,20 +123,22 @@ func (s *Service) signalPortMappingReset() {
 	}
 }
 
-func (s *Service) signalSchedulerReset() {
-	select {
-	case s.schedReset <- struct{}{}:
-	default:
-	}
+func (s *Service) signalONTSchedReset() {
 	select {
 	case s.ontSchedReset <- struct{}{}:
 	default:
 	}
 }
 
-func (s *Service) discoveryLoop(ctx context.Context, done chan struct{}) {
-	defer close(done)
+func (s *Service) signalSchedulerReset() {
+	select {
+	case s.schedReset <- struct{}{}:
+	default:
+	}
+	s.signalONTSchedReset()
+}
 
+func (s *Service) discoveryLoop(ctx context.Context) {
 	for {
 		st := s.GetDiscoverySettings()
 		if !st.Enabled {

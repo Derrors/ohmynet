@@ -36,6 +36,8 @@ sudo sh install.sh --version v0.1.0 --listen 192.168.1.10:8787 --update-policy c
 
 脚本会在安装任何文件前先下载 `manifest-<target>.json` 与 `.sig`，通过 OpenSSL 3 校验 Ed25519 签名、发布者、版本号、平台、文件体积上限及归档 SHA-256；任意一项失败立即退出，不留半成品。
 
+> 说明：每个官方 Release 还会同步发布已签名的 VPS 端 `ohmynet-agent_<version>_linux_{amd64,arm64}.tar.gz` 及其 `manifest-agent-<target>.json{.sig}`（均汇总于 `SHA256SUMS`）；VPS 侧安装与加固容器部署详见 [docs/agent.md](agent.md)。
+
 ### 1.3 离线安装（`--from-dir`）
 
 可将发布目录（包含 `install.sh`、`manifest-<target>.json`、`manifest-<target>.json.sig` 与对应 `.tar.gz`）复制到目标机器后离线安装。离线模式下**同样执行完整的 Ed25519 签名与 SHA-256 校验**：
@@ -152,7 +154,7 @@ docker compose up -d
 
 ### 2.2 关于容器内低端口（`< 1024`）监听与 `ENTRYPOINT` 要求
 
-镜像内 `/usr/local/bin/ohmynet` 已设置文件能力 `cap_net_bind_service=+ep`，构建阶段同时强制检查镜像不含任何 setuid/setgid 文件（`find / -xdev -perm /6000 -type f` 为空），并通过 **exec 形式**的 `ENTRYPOINT ["/usr/local/bin/ohmynet"]` 直接启动 PID 1。
+镜像内 `/usr/local/bin/ohmynet` 已设置文件能力 `cap_net_bind_service=+ep`，构建阶段同时强制检查镜像不含任何 setuid/setgid 文件（`find / -xdev -perm /6000 -type f` 为空），并通过 **exec 形式**的 `ENTRYPOINT ["/usr/local/bin/ohmynet"]` 直接启动 PID 1（VPS 端的 `Dockerfile.agent` 同样基于 `alpine:3.24` 遵循相同的 `setcap` + exec `ENTRYPOINT` + 零 setuid/setgid 加固规范，详见 [docs/agent.md](agent.md)）。
 
 **重要约束**：请保持镜像默认的 exec 形式 `ENTRYPOINT`，**切勿在 Compose 或命令行中使用 shell 包装（如 `sh -c 'exec ...'`）或覆盖 `entrypoint`**。在 Linux 内核 `no_new_privs` 机制下，进程执行 `execve` 时的新 permitted 能力集合会被截断为「文件能力 ∩ 旧 permitted」：
 
@@ -227,7 +229,7 @@ Web 控制台的「设置 → 关于与更新」页面（管理员与只读用�
 
 ### 4.2 定时更新策略
 
-在 `/etc/ohmynet/ohmynet.env` 中配置 `OHMYNET_UPDATE_POLICY`：
+在 `/etc/ohmynet/ohmynet.env` 中配置 `OHMYNET_UPDATE_POLICY`（环境文件解析兼容标准 systemd `EnvironmentFile` 语法，支持 `#`/`;` 注释、行尾 `\` 续行、单/双引号及双引号转义）：
 
 - `check`（默认）：`ohmynet-update.timer` 每日定时拉取并验签最新清单，仅写入状态文件提示，不自动安装；
 - `auto`：发现更高语义化版本时自动执行 `apply`（含快照与失败自动回滚）；
@@ -239,11 +241,14 @@ Web 控制台的「设置 → 关于与更新」页面（管理员与只读用�
 
 1. 拉取并校验清单 Ed25519 签名、发布者、目标平台、体积上限与归档 SHA-256；校验版本与数据结构迁移规则；
 2. 停止 `ohmynet.service`；
-3. 检查磁盘剩余空间，对 `traffic.db` 执行 WAL checkpoint 后，将 `traffic.db` 与 `pb_data/` 完整复制到 `/var/lib/ohmynet/snapshots/<from-version>-<time>/`（最多保留 2 份；空间不足时立即中止并恢复启动原服务，不替换二进制）；
+3. 检查磁盘剩余空间，对 `traffic.db` 与 `pb_data/` 数据库执行 WAL checkpoint 后，将其完整复制到 `/var/lib/ohmynet/snapshots/<from-version>-<time>/`（最多保留 2 份；跨数据结构降级时**显式保护 `--restore-snapshot` 指定的目标快照不被自动清理**；空间不足时立即中止并恢复启动原服务，不替换二进制）；
 4. 原子替换 `/usr/local/bin/ohmynet`，同时将旧二进制保留为 `/usr/local/bin/ohmynet.prev`；
 5. 启动 `ohmynet.service` 并在 **60 秒**内轮询 `/api/health`，确认返回 HTTP 200 且版本等于目标版本；
-6. **若启动或健康检查失败**：自动停止服务、恢复 `ohmynet.prev` 与升级前数据快照并重新启动旧版本，将失败原因写入 `update-status.json`；
-7. 服务重启完成后，自动将本次升级或回滚记录补写入审计日志（`system.update.apply`）。
+6. **若启动或健康检查失败**：自动停止服务、恢复 `ohmynet.prev` 并通过**两阶段原子切换（`RestoreSnapshot`）**恢复升级前数据快照：
+   - 第一阶段先将快照中的 `traffic.db`（含 `-wal`/`-shm`）与 `pb_data/` 完整暂存校验，绝不触碰线上文件；
+   - 第二阶段依次备份并原子 `rename` 切换；若任一步失败则自动将已切换部分回滚至原状，且绝不修改 `master.key`、`setup.token`、`update-status.json` 或 `snapshots/`；
+   - 仅当二进制与数据快照均恢复成功时才重新拉起旧版本服务；任一恢复失败则**拒绝盲目启动服务**以防版本与 schema 错配损坏数据库，并将详细错误写入 `update-status.json` 提示人工干预；
+7. 服务重启完成后，自动将本次升级或回滚记录从 `update-audit-pending.json` 独占认领并补写入不可变审计日志（`system.update.apply`）。若进程在认领补写期间意外崩溃留下 `update-audit-pending.json.draining-<pid>-*` 残留文件，服务启动时的孤儿审计恢复流程（`RecoverOrphanDrainingAudits`）会在检测到原 PID 已退出或文件陈旧超过 5 分钟后将其安全并回待处理队列，避免更新审计丢失。
 
 ### 4.4 降级与跨数据结构恢复
 
@@ -251,7 +256,7 @@ Web 控制台的「设置 → 关于与更新」页面（管理员与只读用�
   ```bash
   sudo ohmynet update apply --version v0.1.0 --allow-downgrade
   ```
-- 如果目标版本的 `traffic_db_schema` 或 PocketBase 迁移编号旧于当前数据，必须同时指定升级前自动创建的对应快照 ID（位于 `/var/lib/ohmynet/snapshots/`）：
+- 如果目标版本的 `traffic_db_schema` 或 PocketBase 迁移编号旧于当前数据，必须同时指定升级前自动创建的对应快照 ID（位于 `/var/lib/ohmynet/snapshots/`）。执行过程中，即使触发快照上限清理，用户通过 `--restore-snapshot` 指定的这份快照也会受到保护免被裁剪，随后通过两阶段原子切换完整恢复：
   ```bash
   ls -la /var/lib/ohmynet/snapshots/
   sudo ohmynet update apply \
