@@ -473,17 +473,25 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 		return nil, errors.New("extracted archive is missing regular ohmynet binary")
 	}
 
-	// 5. 停止服务（M8 §5.4 Step 2）。
+	// 5. 记录服务原状态后停止服务（M8 §5.4 Step 2 / R1 S4：失败或回滚时恢复为原来的运行/停止状态）。
+	wasActive, activeErr := u.ServiceMgr.IsActive(ctx)
+	if activeErr != nil {
+		// 无法查询状态时保守按原运行中处理，避免遗漏拉起。
+		wasActive = true
+	}
 	if err := u.ServiceMgr.Stop(ctx); err != nil {
 		return nil, fmt.Errorf("stop service before update: %w", err)
 	}
-
-	// 6. 创建升级前快照（含 WAL checkpoint 与磁盘空间检查；失败时中止并恢复启动服务！M8 §5.4 Step 3）。
-	snap, err := CreateSnapshot(ctx, u.DataDir, u.CurrentVersion, u.Now(), u.FreeSpaceFn)
-	if err != nil {
-		if !opts.NoStart {
+	restoreServiceState := func() {
+		if wasActive && !opts.NoStart {
 			_ = u.ServiceMgr.Start(context.Background())
 		}
+	}
+
+	// 6. 创建升级前快照（含 WAL checkpoint 与磁盘空间检查；失败时中止并恢复原服务状态！M8 §5.4 Step 3）。
+	snap, err := CreateSnapshot(ctx, u.DataDir, u.CurrentVersion, u.Now(), u.FreeSpaceFn)
+	if err != nil {
+		restoreServiceState()
 		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)
 		return nil, fmt.Errorf("create pre-update snapshot: %w", err)
 	}
@@ -492,9 +500,7 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 	if strings.TrimSpace(opts.RestoreSnapshot) != "" {
 		if rErr := RestoreSnapshot(u.DataDir, opts.RestoreSnapshot); rErr != nil {
 			_ = RestoreSnapshot(u.DataDir, snap.ID)
-			if !opts.NoStart {
-				_ = u.ServiceMgr.Start(context.Background())
-			}
+			restoreServiceState()
 			u.recordApplyOutcome(u.CurrentVersion, manifest.Version, snap.ID, ApplyResultError, rErr.Error(), sourceLabel)
 			return nil, fmt.Errorf("restore requested snapshot %q: %w", opts.RestoreSnapshot, rErr)
 		}
@@ -508,18 +514,14 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 		if err := copyFileExact(u.BinPath, prevTmp, 0o755); err != nil {
 			_ = os.Remove(prevTmp)
 			_ = RestoreSnapshot(u.DataDir, snap.ID)
-			if !opts.NoStart {
-				_ = u.ServiceMgr.Start(context.Background())
-			}
+			restoreServiceState()
 			u.recordApplyOutcome(u.CurrentVersion, manifest.Version, snap.ID, ApplyResultError, err.Error(), sourceLabel)
 			return nil, fmt.Errorf("backup previous binary to %s: %w", prevBinPath, err)
 		}
 		if err := os.Rename(prevTmp, prevBinPath); err != nil {
 			_ = os.Remove(prevTmp)
 			_ = RestoreSnapshot(u.DataDir, snap.ID)
-			if !opts.NoStart {
-				_ = u.ServiceMgr.Start(context.Background())
-			}
+			restoreServiceState()
 			u.recordApplyOutcome(u.CurrentVersion, manifest.Version, snap.ID, ApplyResultError, err.Error(), sourceLabel)
 			return nil, fmt.Errorf("commit previous binary backup %s: %w", prevBinPath, err)
 		}
@@ -530,9 +532,7 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 			_ = atomicReplaceBinary(prevBinPath, u.BinPath)
 		}
 		_ = RestoreSnapshot(u.DataDir, snap.ID)
-		if !opts.NoStart {
-			_ = u.ServiceMgr.Start(context.Background())
-		}
+		restoreServiceState()
 		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, snap.ID, ApplyResultError, err.Error(), sourceLabel)
 		return nil, fmt.Errorf("replace binary %s: %w", u.BinPath, err)
 	}
@@ -549,7 +549,7 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 			if cause == nil {
 				cause = healthErr
 			}
-			rollbackErr := u.rollback(hadOldBin, prevBinPath, snap.ID)
+			rollbackErr := u.rollback(hadOldBin, prevBinPath, snap.ID, wasActive)
 			reason := cause.Error()
 			if rollbackErr != nil {
 				reason = fmt.Sprintf("%s (rollback warnings: %v)", reason, rollbackErr)
@@ -573,7 +573,7 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 	}, nil
 }
 
-func (u *Updater) rollback(hadOldBin bool, prevBinPath, snapshotID string) error {
+func (u *Updater) rollback(hadOldBin bool, prevBinPath, snapshotID string, restartOld bool) error {
 	rbCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -589,8 +589,10 @@ func (u *Updater) rollback(hadOldBin bool, prevBinPath, snapshotID string) error
 	if err := RestoreSnapshot(u.DataDir, snapshotID); err != nil {
 		errs = append(errs, fmt.Errorf("restore snapshot %s: %w", snapshotID, err))
 	}
-	if err := u.ServiceMgr.Start(rbCtx); err != nil {
-		errs = append(errs, fmt.Errorf("restart rolled-back service: %w", err))
+	if restartOld {
+		if err := u.ServiceMgr.Start(rbCtx); err != nil {
+			errs = append(errs, fmt.Errorf("restart rolled-back service: %w", err))
+		}
 	}
 	return errors.Join(errs...)
 }

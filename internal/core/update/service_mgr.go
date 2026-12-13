@@ -3,6 +3,7 @@ package update
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,8 +16,9 @@ import (
 // DefaultHealthCheckTimeout 为升级后健康检查等待超时（M8 §5.4）。
 const DefaultHealthCheckTimeout = 60 * time.Second
 
-// ServiceManager 抽象服务的启停与健康检查，生产实现为 systemd，单元测试可替换为假实现（M8 §5.7）。
+// ServiceManager 抽象服务的启停、运行状态查询与健康检查，生产实现为 systemd，单元测试可替换为假实现（M8 §5.7 / R1 S4）。
 type ServiceManager interface {
+	IsActive(ctx context.Context) (bool, error)
 	Stop(ctx context.Context) error
 	Start(ctx context.Context) error
 	HealthCheck(ctx context.Context, expectedVersion string, timeout time.Duration) error
@@ -54,6 +56,20 @@ func (m *SystemdServiceManager) unit() string {
 		return m.UnitName
 	}
 	return "ohmynet.service"
+}
+
+// IsActive 调用 systemctl is-active 查询服务当前是否处于运行状态（M8 R1 S4）。
+func (m *SystemdServiceManager) IsActive(ctx context.Context) (bool, error) {
+	cmd := exec.CommandContext(ctx, "systemctl", "is-active", m.unit())
+	err := cmd.Run()
+	if err == nil {
+		return true, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return false, nil
+	}
+	return false, fmt.Errorf("systemctl is-active %s: %w", m.unit(), err)
 }
 
 // Stop 调用 systemctl stop 停止服务。

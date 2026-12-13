@@ -3,6 +3,8 @@ package update
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +30,8 @@ const (
 	StatusFileName = "update-status.json"
 	// PendingAuditFileName 为待服务重启后补写进 audit_logs 的更新记录文件。
 	PendingAuditFileName = "update-audit-pending.json"
+	// auditLockFileName 为保护 update-audit-pending.json 追加与原子认领改名的进程间短锁。
+	auditLockFileName = ".update-audit.lock"
 	// LockFileName 为防止并发执行 update apply 的进程锁文件。
 	LockFileName = ".update.lock"
 	// SnapshotsDirName 为升级前数据快照目录名。
@@ -75,16 +79,11 @@ type PendingAudit struct {
 	Source      string    `json:"source,omitempty"`
 }
 
-// IsRunningInContainer 判断当前进程是否运行在容器环境中（M8 §5.2 / §6）。
-// OHMYNET_IN_CONTAINER=1（Dockerfile 内置）永远返回 true 且不可绕过；
-// 仅在隔离集成测试容器（未设置 OHMYNET_IN_CONTAINER）且显式设置
-// OHMYNET_ALLOW_CONTAINER_TEST_HARNESS=1 时跳过 /.dockerenv 检测。
+// IsRunningInContainer 判断当前进程是否运行在容器环境中（M8 §5.2 / §6 / R1 S1）。
+// 检测到 OHMYNET_IN_CONTAINER=1（Dockerfile 内置）或存在 /.dockerenv / /run/.containerenv 即返回 true。
 func IsRunningInContainer() bool {
 	if envTruthy("OHMYNET_IN_CONTAINER") {
 		return true
-	}
-	if envTruthy("OHMYNET_ALLOW_CONTAINER_TEST_HARNESS") {
-		return false
 	}
 	if fileExists("/.dockerenv") || fileExists("/run/.containerenv") {
 		return true
@@ -198,14 +197,47 @@ func WriteStatusFile(dataDir string, st StatusFile) error {
 	return writeFileAtomicMatchDirOwner(dataDir, StatusFileName, raw, 0o644)
 }
 
-// AppendPendingAudit 追加一条待补写的更新审计记录到 <dataDir>/update-audit-pending.json。
+func acquireAuditFileLock(dataDir string) (func(), error) {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("ensure dir %s: %w", dataDir, err)
+	}
+	lockPath := filepath.Join(dataDir, auditLockFileName)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open audit lock %s: %w", lockPath, err)
+	}
+	matchDirOwner(lockPath, dataDir)
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("flock %s: %w", lockPath, err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
+// AppendPendingAudit 并发安全地向 <dataDir>/update-audit-pending.json 追加待补写的更新审计记录（M8 R1 M2）。
 func AppendPendingAudit(dataDir string, ev PendingAudit) error {
+	return appendPendingAudits(dataDir, []PendingAudit{ev})
+}
+
+func appendPendingAudits(dataDir string, events []PendingAudit) error {
+	if len(events) == 0 {
+		return nil
+	}
+	unlock, err := acquireAuditFileLock(dataDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	p := filepath.Join(dataDir, PendingAuditFileName)
 	var list []PendingAudit
 	if existing, err := os.ReadFile(p); err == nil && len(existing) > 0 {
 		_ = json.Unmarshal(existing, &list)
 	}
-	list = append(list, ev)
+	list = append(list, events...)
 	raw, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal pending audit: %w", err)
@@ -214,33 +246,66 @@ func AppendPendingAudit(dataDir string, ev PendingAudit) error {
 	return writeFileAtomicMatchDirOwner(dataDir, PendingAuditFileName, raw, 0o600)
 }
 
-// DrainPendingAudits 在服务重启后将 <dataDir>/update-audit-pending.json 中的全部记录补写入 audit_logs 并清理文件（M8 §5.6）。
+func newDrainClaimPath(dataDir string) string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return filepath.Join(dataDir, fmt.Sprintf("%s.draining-%d-%s", PendingAuditFileName, os.Getpid(), hex.EncodeToString(b[:])))
+}
+
+// DrainPendingAudits 以原子 rename 独占认领 <dataDir>/update-audit-pending.json 后补写入 audit_logs（M8 §5.6 / R1 M2）：
+//   - 短锁保护下的 os.Rename 确保多个并发调用方中至多一个认领成功（避免重复写审计）；
+//   - 认领后立即释放锁，期间 updater 追加的新记录会落入全新的 update-audit-pending.json，
+//     本轮处理结束仅删除独占临时文件，绝不丢失并发追加的新记录；
+//   - 单条写审计失败时，仅将失败条目安全重追加回待处理队列。
 func DrainPendingAudits(ctx context.Context, dataDir string, rec audit.Recorder, logger *slog.Logger) int {
 	if rec == nil || strings.TrimSpace(dataDir) == "" {
 		return 0
 	}
-	p := filepath.Join(dataDir, PendingAuditFileName)
-	data, err := os.ReadFile(p)
+	srcPath := filepath.Join(dataDir, PendingAuditFileName)
+	// 快速路径：无待处理文件时不触碰锁文件。
+	if !fileExists(srcPath) {
+		return 0
+	}
+
+	unlock, err := acquireAuditFileLock(dataDir)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) && logger != nil {
-			logger.Warn("failed to read pending update audit file", "path", p, "error", err)
+		if logger != nil {
+			logger.Warn("failed to acquire pending audit lock", "error", err)
+		}
+		return 0
+	}
+	claimPath := newDrainClaimPath(dataDir)
+	renameErr := os.Rename(srcPath, claimPath)
+	unlock()
+
+	if renameErr != nil {
+		if !errors.Is(renameErr, os.ErrNotExist) && logger != nil {
+			logger.Warn("failed to claim pending update audit file", "path", srcPath, "error", renameErr)
+		}
+		return 0
+	}
+	defer func() { _ = os.Remove(claimPath) }()
+
+	data, err := os.ReadFile(claimPath)
+	if err != nil {
+		if logger != nil {
+			logger.Warn("failed to read claimed pending update audit file", "path", claimPath, "error", err)
 		}
 		return 0
 	}
 	var list []PendingAudit
 	if err := json.Unmarshal(data, &list); err != nil {
 		if logger != nil {
-			logger.Warn("failed to parse pending update audit file", "path", p, "error", err)
+			logger.Warn("failed to parse claimed pending update audit file", "path", claimPath, "error", err)
 		}
 		return 0
 	}
 	if len(list) == 0 {
-		_ = os.Remove(p)
 		return 0
 	}
 
 	written := 0
-	var remaining []PendingAudit
+	var failed []PendingAudit
 	for _, ev := range list {
 		res := audit.ResultOK
 		if ev.Result != ApplyResultOK {
@@ -272,17 +337,15 @@ func DrainPendingAudits(ctx context.Context, dataDir string, rec audit.Recorder,
 			if logger != nil {
 				logger.Warn("failed to record pending update audit event", "error", err)
 			}
-			remaining = append(remaining, ev)
+			failed = append(failed, ev)
 			continue
 		}
 		written++
 	}
 
-	if len(remaining) == 0 {
-		_ = os.Remove(p)
-	} else {
-		if raw, mErr := json.MarshalIndent(remaining, "", "  "); mErr == nil {
-			_ = writeFileAtomicMatchDirOwner(dataDir, PendingAuditFileName, append(raw, '\n'), 0o600)
+	if len(failed) > 0 {
+		if rErr := appendPendingAudits(dataDir, failed); rErr != nil && logger != nil {
+			logger.Warn("failed to re-enqueue unrecorded update audit events", "error", rErr)
 		}
 	}
 	return written

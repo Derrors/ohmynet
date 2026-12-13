@@ -28,11 +28,18 @@ import (
 
 type fakeServiceManager struct {
 	mu           sync.Mutex
+	inactive     bool
 	events       []string
 	onStart      func() error
 	onStop       func() error
 	onHealth     func(expectedVersion string) error
 	healthCalled int
+}
+
+func (f *fakeServiceManager) IsActive(_ context.Context) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.inactive, nil
 }
 
 func (f *fakeServiceManager) Stop(_ context.Context) error {
@@ -273,11 +280,10 @@ func TestUpdaterPrivilegesContainerAndEmbeddedKeyGuards(t *testing.T) {
 		t.Fatalf("expected ErrRunningInContainer, got %v", err)
 	}
 
-	// 3. OHMYNET_IN_CONTAINER=1 is NEVER bypassable even when test harness env is set
+	// 3. OHMYNET_IN_CONTAINER=1 reports container=true (no production bypass env exists, R1 S1)
 	t.Setenv("OHMYNET_IN_CONTAINER", "1")
-	t.Setenv("OHMYNET_ALLOW_CONTAINER_TEST_HARNESS", "1")
 	if !IsRunningInContainer() {
-		t.Fatal("OHMYNET_IN_CONTAINER=1 must ALWAYS report container=true")
+		t.Fatal("OHMYNET_IN_CONTAINER=1 must report container=true")
 	}
 
 	// 4. Missing embedded keys rejected on check & apply
@@ -714,4 +720,195 @@ func TestSystemdServiceManagerHealthCheckAndURLNormalization(t *testing.T) {
 	if err := mgr.HealthCheck(context.Background(), "v9.9.9", 80*time.Millisecond); err == nil || !strings.Contains(err.Error(), "version mismatch") {
 		t.Fatalf("expected version mismatch timeout error, got: %v", err)
 	}
+}
+
+func TestUpdaterFailurePreservesStoppedServiceState(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	dataDir := t.TempDir()
+	seedTestDataDir(t, dataDir, 2, "1700000016_m7_mihomo_sample_interval.go")
+	binPath := filepath.Join(t.TempDir(), "ohmynet")
+	_ = os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755)
+	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", 2, "1700000016", "", []byte("ohmynet-v0.2.0"))
+
+	// Case A: Service initially stopped -> snapshot space failure must NOT start service (R1 S4)
+	mgr1 := &fakeServiceManager{inactive: true}
+	u1 := newTestUpdater(t, pub, dataDir, binPath, mgr1)
+	u1.FreeSpaceFn = func(string) (uint64, error) { return 512, nil }
+	if _, err := u1.Apply(context.Background(), ApplyOptions{FromDir: v2Dir, Version: "v0.2.0"}); err == nil {
+		t.Fatal("expected disk space error")
+	}
+	if got := strings.Join(mgr1.snapshotEvents(), ","); got != "stop" {
+		t.Fatalf("originally-stopped service must stay stopped on snapshot failure, got events: %q", got)
+	}
+
+	// Case B: Service initially stopped -> health check rollback restores binary+data and leaves service stopped
+	mgr2 := &fakeServiceManager{
+		inactive: true,
+		onHealth: func(string) error { return errors.New("boom") },
+	}
+	u2 := newTestUpdater(t, pub, dataDir, binPath, mgr2)
+	if _, err := u2.Apply(context.Background(), ApplyOptions{FromDir: v2Dir, Version: "v0.2.0"}); err == nil {
+		t.Fatal("expected rollback error")
+	}
+	// Expect stop -> start(new) -> health -> stop(failed new), and NO final start!
+	if got := strings.Join(mgr2.snapshotEvents(), ","); got != "stop,start,health:v0.2.0,stop" {
+		t.Fatalf("originally-stopped service must not be restarted after rollback, got events: %q", got)
+	}
+}
+
+type hookAuditRecorder struct {
+	mu     sync.Mutex
+	events []audit.Event
+	onRec  func(ev audit.Event) error
+}
+
+func (r *hookAuditRecorder) Record(_ context.Context, ev audit.Event) error {
+	if r.onRec != nil {
+		if err := r.onRec(ev); err != nil {
+			return err
+		}
+	}
+	r.mu.Lock()
+	r.events = append(r.events, ev)
+	r.mu.Unlock()
+	return nil
+}
+
+func TestDrainPendingAuditsConcurrentNoDuplicatesAndNoLostAppends(t *testing.T) {
+	t.Run("concurrent drains write each record exactly once", func(t *testing.T) {
+		dataDir := t.TempDir()
+		const totalEvents = 5
+		for i := 1; i <= totalEvents; i++ {
+			if err := AppendPendingAudit(dataDir, PendingAudit{
+				Time:        time.Date(2026, 12, 13, 4, i, 0, 0, time.UTC),
+				FromVersion: fmt.Sprintf("v0.%d.0", i-1),
+				ToVersion:   fmt.Sprintf("v0.%d.0", i),
+				Result:      ApplyResultOK,
+			}); err != nil {
+				t.Fatalf("append %d: %v", i, err)
+			}
+		}
+
+		rec := &hookAuditRecorder{
+			onRec: func(audit.Event) error {
+				time.Sleep(10 * time.Millisecond)
+				return nil
+			},
+		}
+
+		const workers = 16
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var totalWritten int
+		var sumMu sync.Mutex
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				n := DrainPendingAudits(context.Background(), dataDir, rec, nil)
+				sumMu.Lock()
+				totalWritten += n
+				sumMu.Unlock()
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		if totalWritten != totalEvents || len(rec.events) != totalEvents {
+			t.Fatalf("expected exactly %d drained events (no duplicates), got written=%d recorded=%d", totalEvents, totalWritten, len(rec.events))
+		}
+		seen := make(map[string]bool)
+		for _, ev := range rec.events {
+			if seen[ev.Target] {
+				t.Fatalf("duplicate audit target recorded: %s", ev.Target)
+			}
+			seen[ev.Target] = true
+		}
+	})
+
+	t.Run("append during active drain is never lost", func(t *testing.T) {
+		dataDir := t.TempDir()
+		if err := AppendPendingAudit(dataDir, PendingAudit{
+			Time:        time.Date(2026, 12, 13, 5, 0, 0, 0, time.UTC),
+			FromVersion: "v0.1.0",
+			ToVersion:   "v0.2.0",
+			Result:      ApplyResultOK,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		entered := make(chan struct{})
+		proceed := make(chan struct{})
+		var once sync.Once
+		rec := &hookAuditRecorder{
+			onRec: func(ev audit.Event) error {
+				if ev.Target == "v0.2.0" {
+					once.Do(func() {
+						close(entered)
+						<-proceed
+					})
+				}
+				return nil
+			},
+		}
+
+		done := make(chan int, 1)
+		go func() {
+			done <- DrainPendingAudits(context.Background(), dataDir, rec, nil)
+		}()
+
+		<-entered
+		// Append a brand-new record right while the first drain is mid-way through writing to DB!
+		if err := AppendPendingAudit(dataDir, PendingAudit{
+			Time:        time.Date(2026, 12, 13, 5, 1, 0, 0, time.UTC),
+			FromVersion: "v0.2.0",
+			ToVersion:   "v0.3.0",
+			Result:      ApplyResultRolledBack,
+			Reason:      "health check failed",
+		}); err != nil {
+			t.Fatalf("concurrent append during drain: %v", err)
+		}
+		close(proceed)
+
+		if n1 := <-done; n1 != 1 {
+			t.Fatalf("first drain expected 1, got %d", n1)
+		}
+		// Second drain MUST see the concurrently appended v0.3.0 event!
+		if n2 := DrainPendingAudits(context.Background(), dataDir, rec, nil); n2 != 1 {
+			t.Fatalf("second drain expected 1 (concurrently appended event must not be lost), got %d", n2)
+		}
+		if len(rec.events) != 2 || rec.events[0].Target != "v0.2.0" || rec.events[1].Target != "v0.3.0" {
+			t.Fatalf("unexpected recorded sequence: %+v", rec.events)
+		}
+	})
+
+	t.Run("failed record is re-enqueued without clobbering concurrent append", func(t *testing.T) {
+		dataDir := t.TempDir()
+		_ = AppendPendingAudit(dataDir, PendingAudit{FromVersion: "v0.1.0", ToVersion: "v0.2.0", Result: ApplyResultOK})
+		_ = AppendPendingAudit(dataDir, PendingAudit{FromVersion: "v0.2.0", ToVersion: "v0.3.0", Result: ApplyResultOK})
+
+		failOnce := true
+		rec := &hookAuditRecorder{
+			onRec: func(ev audit.Event) error {
+				if ev.Target == "v0.3.0" && failOnce {
+					failOnce = false
+					// Concurrent append arrives right before failure re-enqueue
+					_ = AppendPendingAudit(dataDir, PendingAudit{FromVersion: "v0.3.0", ToVersion: "v0.4.0", Result: ApplyResultOK})
+					return errors.New("transient DB lock")
+				}
+				return nil
+			},
+		}
+
+		if n1 := DrainPendingAudits(context.Background(), dataDir, rec, nil); n1 != 1 {
+			t.Fatalf("first drain expected 1 succeeded, got %d", n1)
+		}
+		if n2 := DrainPendingAudits(context.Background(), dataDir, rec, nil); n2 != 2 {
+			t.Fatalf("second drain expected 2 (v0.4.0 + re-enqueued v0.3.0), got %d", n2)
+		}
+		if len(rec.events) != 3 {
+			t.Fatalf("expected 3 total unique events, got %d", len(rec.events))
+		}
+	})
 }

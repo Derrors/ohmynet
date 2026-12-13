@@ -102,7 +102,21 @@ func TestSystemUpdateStatusReadOnlyEndpointAndAuditDrain(t *testing.T) {
 		t.Fatalf("POST /api/system/update-status must not succeed, got %d", recPost.Code)
 	}
 
-	// 5. Verify pending audit was drained into audit_logs
+	// 5. Verify GET /api/system/update-status is strictly read-only and did NOT drain pending audits (M8 R1 M2)
+	pageBefore, err := svcs.Audit.Query(context.Background(), audit.QueryFilter{
+		Action: audit.ActionSystemUpdate,
+	})
+	if err != nil {
+		t.Fatalf("query audit_logs before drain: %v", err)
+	}
+	if pageBefore.TotalItems != 0 {
+		t.Fatalf("GET /api/system/update-status must not drain pending audits, got %d entries", pageBefore.TotalItems)
+	}
+
+	// 6. Verify explicit DrainPendingAudits writes pending audit into audit_logs
+	if n := update.DrainPendingAudits(context.Background(), svcs.DataRootDir, svcs.Audit, nil); n != 1 {
+		t.Fatalf("expected 1 drained pending audit, got %d", n)
+	}
 	page, err := svcs.Audit.Query(context.Background(), audit.QueryFilter{
 		Action: audit.ActionSystemUpdate,
 	})
