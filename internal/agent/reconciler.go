@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/agentproto"
+	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
@@ -45,6 +46,22 @@ type frpsReconcileState struct {
 	Diffs          []agentproto.ConfigFieldDiff `json:"diffs,omitempty"`
 }
 
+const frpsPlanPayloadKey = "frps_plan"
+
+var _ reconcile.Module = (*Service)(nil)
+
+func extractCachedFRPSPlan(c reconcile.Change) *cachedFRPSPlan {
+	if c.Payload == nil {
+		return nil
+	}
+	v, ok := c.Payload[frpsPlanPayloadKey]
+	if !ok {
+		return nil
+	}
+	p, _ := v.(*cachedFRPSPlan)
+	return p
+}
+
 // Name 实现 reconcile.Module（§5.2）。
 func (s *Service) Name() string {
 	return ReconcilerModuleName
@@ -64,23 +81,6 @@ func (s *Service) Plan(ctx context.Context, desired any) (*reconcile.Plan, error
 	return plan, nil
 }
 
-// Observe 实现 reconcile.Module：从 agent 拉取当前 frps 配置与状态摘要（不含 token 明文）。
-func (s *Service) Observe(ctx context.Context) (any, error) {
-	agents, err := s.ListAgents(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]map[string]any, 0, len(agents))
-	for _, ag := range agents {
-		out = append(out, map[string]any{
-			"agent_id": ag.ID,
-			"name":     ag.Name,
-			"status":   ag.Status,
-		})
-	}
-	return out, nil
-}
-
 // ApplyChange 实现 reconcile.Module：
 // 1. 将推送前的配置（含此前 token）加密存入 snapshots（target=agent_frps:<agent_id>）；
 // 2. 带 If-Match 推送到 agent；
@@ -91,9 +91,7 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 		return fmt.Errorf("%w: invalid reconcile target %q", ErrInvalidInput, c.Target)
 	}
 
-	s.applyPlanMu.Lock()
-	activePlan := s.activeApplyPlan[agentID]
-	s.applyPlanMu.Unlock()
+	activePlan := extractCachedFRPSPlan(c)
 	if activePlan == nil {
 		return fmt.Errorf("%w: missing execution plan context for agent %s", ErrPlanNotFound, agentID)
 	}
@@ -283,9 +281,7 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 	}
 
 	beforeVer := extractBeforeVersion(c.Before)
-	s.applyPlanMu.Lock()
-	activePlan := s.activeApplyPlan[agentID]
-	s.applyPlanMu.Unlock()
+	activePlan := extractCachedFRPSPlan(c)
 	if activePlan != nil {
 		activePlan.execMu.Lock()
 		attempted := activePlan.putAttempted
@@ -548,9 +544,7 @@ func (s *Service) buildApplyPlan(ctx context.Context, agentID string) (*FRPSPlan
 		},
 	}
 
-	s.plansMu.Lock()
-	s.pruneExpiredPlansLocked()
-	s.plans[planID] = &cachedFRPSPlan{
+	cached := &cachedFRPSPlan{
 		Plan:        plan,
 		Preview:     preview,
 		AgentID:     agentID,
@@ -558,9 +552,10 @@ func (s *Service) buildApplyPlan(ctx context.Context, agentID string) (*FRPSPlan
 		ExpectedVer: live.Version,
 		DesiredCfg:  desiredNorm,
 		DesiredSec:  desiredSecID,
-		ExpiresAt:   s.now().Add(DefaultPlanTTL),
 	}
-	s.plansMu.Unlock()
+	plan.Changes[0].Payload = map[string]any{frpsPlanPayloadKey: cached}
+	entry := s.plans.Put(planID, agentID, "", cached)
+	cached.ExpiresAt = entry.ExpiresAt
 
 	return &preview, plan, nil
 }
@@ -656,9 +651,7 @@ func (s *Service) PreviewRevertFRPSConfig(ctx context.Context, agentID, snapshot
 		},
 	}
 
-	s.plansMu.Lock()
-	s.pruneExpiredPlansLocked()
-	s.plans[planID] = &cachedFRPSPlan{
+	cached := &cachedFRPSPlan{
 		Plan:        plan,
 		Preview:     preview,
 		AgentID:     agentID,
@@ -668,9 +661,10 @@ func (s *Service) PreviewRevertFRPSConfig(ctx context.Context, agentID, snapshot
 		DesiredCfg:  targetNorm,
 		DesiredSec:  payload.AuthSecretID,
 		RevertToken: payload.AuthToken,
-		ExpiresAt:   s.now().Add(DefaultPlanTTL),
 	}
-	s.plansMu.Unlock()
+	plan.Changes[0].Payload = map[string]any{frpsPlanPayloadKey: cached}
+	entry := s.plans.Put(planID, agentID, "", cached)
+	cached.ExpiresAt = entry.ExpiresAt
 
 	return &preview, nil
 }
@@ -684,32 +678,26 @@ func (s *Service) ApplyFRPSPlan(ctx context.Context, actor, ip, agentID, planID 
 		return nil, errors.New("reconcile executor is unavailable")
 	}
 
-	s.plansMu.Lock()
-	s.pruneExpiredPlansLocked()
-	cached, ok := s.plans[planID]
-	if ok && cached.AgentID != agentID {
-		ok = false
-	}
-	if ok {
-		delete(s.plans, planID)
-	}
-	s.plansMu.Unlock()
-	if !ok {
-		return nil, ErrPlanNotFound
+	cached, err := s.plans.ConsumeIf(planID, "", func(item *cachedFRPSPlan) error {
+		if item.AgentID != agentID {
+			return ErrPlanNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, planstore.ErrNotFound) || errors.Is(err, ErrPlanNotFound) {
+			return nil, ErrPlanNotFound
+		}
+		return nil, err
 	}
 
 	// 按 agentID 串行化 Apply，避免同一 agent 并发推送冲突。
 	unlock := s.lockAgent(agentID)
 	defer unlock()
 
-	s.applyPlanMu.Lock()
-	s.activeApplyPlan[agentID] = cached
-	s.applyPlanMu.Unlock()
-	defer func() {
-		s.applyPlanMu.Lock()
-		delete(s.activeApplyPlan, agentID)
-		s.applyPlanMu.Unlock()
-	}()
+	if cached.Plan != nil && len(cached.Plan.Changes) > 0 {
+		cached.Plan.Changes[0].Payload = map[string]any{frpsPlanPayloadKey: cached}
+	}
 
 	res, execErr := s.executor.Execute(ctx, actor, cached.Plan)
 	if execErr != nil {
@@ -782,15 +770,6 @@ func (s *Service) hasSnapshotForVersion(ctx context.Context, agentID, version st
 
 func frpsSnapshotTarget(agentID string) string {
 	return "agent_frps:" + strings.TrimSpace(agentID)
-}
-
-func (s *Service) pruneExpiredPlansLocked() {
-	now := s.now()
-	for id, p := range s.plans {
-		if now.After(p.ExpiresAt) {
-			delete(s.plans, id)
-		}
-	}
 }
 
 // ensureCollectionConstUsed 防止未使用 migrations 导入误报（服务文件也依赖它）。

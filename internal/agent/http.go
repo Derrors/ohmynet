@@ -47,13 +47,6 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	g.POST("/{id}/frps/snapshots/{snapId}/preview-revert", s.handlePreviewRevertFRPSConfig).Bind(adminOnly)
 }
 
-func requestActor(e *core.RequestEvent) string {
-	if e != nil && e.Auth != nil {
-		return e.Auth.Id
-	}
-	return ""
-}
-
 func (s *Service) handleListAgents(e *core.RequestEvent) error {
 	items, err := s.ListAgents(e.Request.Context())
 	if err != nil {
@@ -75,7 +68,7 @@ func (s *Service) handlePairAgent(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	dto, err := s.PairAgent(e.Request.Context(), requestActor(e), e.RealIP(), in)
+	dto, err := s.PairAgent(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
 		return mapAgentHTTPError(e, err)
 	}
@@ -87,7 +80,7 @@ func (s *Service) handleUpdateAgent(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	dto, err := s.UpdateAgent(e.Request.Context(), requestActor(e), e.RealIP(), e.Request.PathValue("id"), in)
+	dto, err := s.UpdateAgent(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), in)
 	if err != nil {
 		return mapAgentHTTPError(e, err)
 	}
@@ -97,7 +90,7 @@ func (s *Service) handleUpdateAgent(e *core.RequestEvent) error {
 func (s *Service) handleDeleteAgent(e *core.RequestEvent) error {
 	force := strings.EqualFold(strings.TrimSpace(e.Request.URL.Query().Get("force")), "true") ||
 		strings.TrimSpace(e.Request.URL.Query().Get("force")) == "1"
-	if err := s.DeleteAgent(e.Request.Context(), requestActor(e), e.RealIP(), e.Request.PathValue("id"), force); err != nil {
+	if err := s.DeleteAgent(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), force); err != nil {
 		return mapAgentHTTPError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
@@ -112,7 +105,7 @@ func (s *Service) handlePollAgent(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleRotateToken(e *core.RequestEvent) error {
-	dto, err := s.RotateToken(e.Request.Context(), requestActor(e), e.RealIP(), e.Request.PathValue("id"))
+	dto, err := s.RotateToken(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"))
 	if err != nil {
 		return mapAgentHTTPError(e, err)
 	}
@@ -124,7 +117,7 @@ func (s *Service) handleSaveDesiredFRPSConfig(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	dto, err := s.SaveDesiredFRPSConfig(e.Request.Context(), requestActor(e), e.RealIP(), e.Request.PathValue("id"), in)
+	dto, err := s.SaveDesiredFRPSConfig(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), in)
 	if err != nil {
 		return mapAgentHTTPError(e, err)
 	}
@@ -154,7 +147,7 @@ func (s *Service) handleApplyFRPSPlan(e *core.RequestEvent) error {
 	if err := e.BindBody(&body); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
-	res, err := s.ApplyFRPSPlan(e.Request.Context(), requestActor(e), e.RealIP(), e.Request.PathValue("id"), body.PlanID)
+	res, err := s.ApplyFRPSPlan(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), body.PlanID)
 	if err != nil {
 		return mapAgentHTTPError(e, err)
 	}
