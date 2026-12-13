@@ -323,6 +323,57 @@ func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
 	return client
 }
 
+// NewSystemHTTPClient 构建遵循系统路由与系统 DNS 的常规出站 HTTP 客户端（不绑定物理网卡，供签名自更新等下载场景使用，M8 D4 §5.3）。
+func (m *Manager) NewSystemHTTPClient(opts HTTPClientOptions) *http.Client {
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	minTLS := opts.TLSMinVersion
+	if minTLS == 0 {
+		minTLS = tls.VersionTLS12
+	}
+
+	dialer := &net.Dialer{
+		Timeout:   minDuration(timeout, 15*time.Second),
+		KeepAlive: 30 * time.Second,
+	}
+	transport := &http.Transport{
+		Proxy:                  http.ProxyFromEnvironment,
+		DisableKeepAlives:      opts.DisableKeepAlives,
+		MaxResponseHeaderBytes: opts.MaxResponseHeaderBytes,
+		MaxIdleConns:           8,
+		IdleConnTimeout:        30 * time.Second,
+		TLSHandshakeTimeout:    minDuration(timeout, 15*time.Second),
+		ResponseHeaderTimeout:  timeout,
+		TLSClientConfig: &tls.Config{
+			MinVersion:            minTLS,
+			RootCAs:               opts.RootCAs,
+			ServerName:            opts.TLSServerName,
+			InsecureSkipVerify:    opts.InsecureSkipVerify, //nolint:gosec // controlled by explicit test/client option
+			VerifyPeerCertificate: opts.VerifyPeerCertificate,
+		},
+		DialContext: dialer.DialContext,
+	}
+
+	clientTimeout := timeout
+	if opts.DisableClientTimeout {
+		clientTimeout = 0
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   clientTimeout,
+	}
+	if opts.DisableRedirect {
+		client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	} else if opts.CheckRedirect != nil {
+		client.CheckRedirect = opts.CheckRedirect
+	}
+	return client
+}
+
 // DialTCP 使用自建解析器 + 物理出口源地址绑定建立一次 TCP 连接（供链路诊断直连 TCP 探测复用，M6a D2/§3）。
 func (m *Manager) DialTCP(ctx context.Context, addr string, opts HTTPClientOptions) (net.Conn, error) {
 	if opts.Timeout <= 0 {

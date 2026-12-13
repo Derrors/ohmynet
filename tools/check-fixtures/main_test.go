@@ -1,6 +1,12 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -51,5 +57,69 @@ DocMAC: 00:00:5e:00:53:01
 	}
 	if len(v) != 2 {
 		t.Fatalf("expected 2 violations in inline Go test fixture, got %d: %+v", len(v), v)
+	}
+}
+
+func TestScanPrivateKeysBlocksPEMAndOpenSSHHeaders(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal pkcs8: %v", err)
+	}
+	privPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+
+	spki, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatalf("marshal spki: %v", err)
+	}
+	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: spki})
+
+	// 公钥 PEM 必须放行（例如生成的 install.sh 含 Ed25519 公钥）。
+	if v := ScanPrivateKeys("install.sh", pubPEM, false); len(v) != 0 {
+		t.Fatalf("public key PEM should be allowed, got %+v", v)
+	}
+
+	// 非测试文件中的任意 PEM / OpenSSH / RSA / EC 私钥头必须拦截。
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{"ed25519-pkcs8", privPEM},
+		{"openssh", []byte("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----\n")},
+		{"rsa", []byte("-----BEGIN RSA PRIVATE KEY-----\nTEST\n-----END RSA PRIVATE KEY-----\n")},
+		{"ec", []byte("-----BEGIN EC PRIVATE KEY-----\nTEST\n-----END EC PRIVATE KEY-----\n")},
+		{"encrypted", []byte("-----BEGIN ENCRYPTED PRIVATE KEY-----\nTEST\n-----END ENCRYPTED PRIVATE KEY-----\n")},
+	}
+	for _, tc := range cases {
+		if v := ScanPrivateKeys("secret.pem", tc.body, false); len(v) == 0 {
+			t.Fatalf("expected violation for %s in non-test file", tc.name)
+		}
+	}
+
+	// Go 测试文件中：真实 Ed25519 私钥与强类型私钥头必须拦截；极短脱敏占位串放行。
+	if v := ScanPrivateKeys("leak_test.go", privPEM, true); len(v) == 0 {
+		t.Fatalf("expected violation for real Ed25519 private key in *_test.go")
+	}
+	if v := ScanPrivateKeys("ssh_test.go", []byte(`const k = "-----BEGIN OPENSSH PRIVATE KEY-----"`), true); len(v) == 0 {
+		t.Fatalf("expected violation for OpenSSH header in *_test.go")
+	}
+	if v := ScanPrivateKeys("redact_test.go", []byte(`const s = "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----"`), true); len(v) != 0 {
+		t.Fatalf("short synthetic redaction sentinel in *_test.go should be allowed, got %+v", v)
+	}
+
+	// 端到端 ScanRoots 覆盖临时仓库里的 .pem 文件。
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, "release.key"), privPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v, _, err := ScanRoots([]string{tmp})
+	if err != nil {
+		t.Fatalf("ScanRoots: %v", err)
+	}
+	if len(v) != 1 || v[0].Kind != "private-key" {
+		t.Fatalf("expected 1 private-key violation from ScanRoots, got %+v", v)
 	}
 }
