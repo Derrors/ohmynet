@@ -534,7 +534,7 @@ ohmynet/
 ├── Dockerfile              # 控制面镜像
 ├── Dockerfile.agent        # VPS Agent 加固镜像（alpine:3.24 + setcap + 零 setuid/setgid）
 ├── NOTICE                  # 第三方署名（neko-master、neko-cube、world-atlas、go-sdk 等）
-└── LICENSE                 # Apache-2.0
+└── LICENSE                 # MIT
 ```
 
 ## 10. 路线图

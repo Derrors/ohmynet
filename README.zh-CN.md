@@ -15,7 +15,7 @@
     <img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Linux%20amd64%20%C2%B7%20arm64-0063ff?style=flat&logo=linux&logoColor=white" alt="平台：Linux amd64 与 arm64">
     <img src="https://img.shields.io/badge/MCP-15%20%E4%B8%AA%E5%8F%AA%E8%AF%BB%E5%B7%A5%E5%85%B7-7b61ff?style=flat" alt="MCP：15 个只读工具">
     <img src="https://img.shields.io/badge/%E9%83%A8%E7%BD%B2-systemd%20%C2%B7%20Docker-0ea5e9?style=flat" alt="部署：systemd 与 Docker">
-    <a href="LICENSE"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-Apache--2.0-22c55e?style=flat" alt="许可证：Apache-2.0"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-22c55e?style=flat" alt="许可证：MIT"></a>
   </p>
 
   <p>
@@ -191,10 +191,8 @@ cat ./data/setup.token
 
 ## 致谢
 
-- 前端设计变量、基础 UI 组件、布局结构与流量分析实现移植自 [neko-master](https://github.com/foru17/neko-master)（MIT 许可证，基准 commit `a45e01de4f78`）。
-- 代理订阅解析、节点去重流程与编译测试用例参考自 [neko-cube](https://github.com/serenader2014/neko-cube)（MIT 许可证，基准 commit `1f1b2ba73446`）。
-- 基于 [PocketBase](https://github.com/pocketbase/pocketbase)、[frp](https://github.com/fatedier/frp)、[lego](https://github.com/go-acme/lego) 与 [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) 构建；完整第三方声明见 [NOTICE](NOTICE)。
+基于 [PocketBase](https://github.com/pocketbase/pocketbase)、[frp](https://github.com/fatedier/frp)、[lego](https://github.com/go-acme/lego) 与 [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) 构建。
 
 ## 许可证
 
-[Apache-2.0](LICENSE)。
+[MIT](LICENSE)。第三方组件与声明见 [NOTICE](NOTICE)。
