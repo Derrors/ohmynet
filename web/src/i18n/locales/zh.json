@@ -71,7 +71,7 @@
     "setupTokenHint": "令牌保存在数据目录的 <dir>/setup.token（权限 0600，不输出到日志）。systemd 部署执行 sudo cat /var/lib/ohmynet/setup.token，容器部署读取挂载的 data 目录或执行 docker exec <容器> cat /app/data/setup.token。",
     "setupTokenRequired": "请输入初始化令牌",
     "loginTitle": "登录 ohmynet",
-    "loginDescription": "使用管理员凭据访问家庭网络控制面",
+    "loginDescription": "使用账号凭据访问家庭网络控制面",
     "email": "邮箱地址",
     "emailPlaceholder": "admin@example.com",
     "name": "显示名称",
@@ -92,21 +92,64 @@
   },
   "overview": {
     "title": "概览",
-    "description": "家庭网络控制面运行状态与版本信息",
-    "controlPlaneStatus": "控制面状态",
-    "healthy": "健康",
-    "unavailable": "异常",
-    "version": "版本号",
-    "commit": "提交哈希",
+    "description": "家庭网络运行态势与核心控制面摘要",
+    "viewerBadge": "只读视图",
+    "controlPlaneStatus": "系统健康与版本",
+    "healthy": "运行正常",
+    "unavailable": "连接异常",
+    "version": "当前版本",
+    "commit": "提交",
     "buildTime": "构建时间",
-    "stageNoticeTitle": "M1 网络诊断 + DDNS 阶段",
-    "stageNoticeBody": "当前版本已上线家庭网络环境诊断（物理出口、TUN 干扰、只读 UPnP、多源回显、IPv6 前缀追踪与建议引擎）以及 Cloudflare / 阿里云 DDNS 管理。",
+    "updateAvailable": "有新版本 {{version}}",
+    "upToDate": "已是最新",
+    "viewAbout": "版本与更新",
+    "deployment": {
+      "systemd": "systemd 服务",
+      "container": "容器部署",
+      "unknown": "独立进程"
+    },
+    "reachabilityCard": {
+      "title": "可达性",
+      "exposures": "服务暴露",
+      "exposuresActive": "{{active}} / {{total}} 活跃",
+      "exposuresDegraded": "{{count}} 项异常",
+      "tunnels": "frp 隧道",
+      "tunnelsRunning": "{{running}} / {{total}} 运行中",
+      "certificates": "TLS 证书",
+      "certificatesValid": "{{valid}} / {{total}} 有效",
+      "certificatesIssue": "{{count}} 项需关注",
+      "empty": "尚未配置暴露、隧道或证书",
+      "openExposures": "管理暴露",
+      "openFrp": "管理穿透"
+    },
+    "devicesCard": {
+      "title": "局域网设备",
+      "onlineRatio": "{{online}} / {{total}} 在线",
+      "totalLabel": "受管设备",
+      "pendingCount": "{{count}} 台待确认",
+      "unmatchedCount": "{{count}} 个未归属流量 IP",
+      "allConfirmed": "已发现设备均已确认",
+      "empty": "暂无受管设备记录",
+      "openDevices": "设备清单"
+    },
+    "trafficProxyCard": {
+      "title": "流量与代理",
+      "instancesActive": "{{enabled}} / {{total}} 实例启用",
+      "recent24h": "近 24 小时流量",
+      "connections": "{{count}} 次连接",
+      "noInstances": "尚未配置 mihomo 实例",
+      "configureMihomo": "配置 mihomo",
+      "openTraffic": "流量分析",
+      "openProxy": "代理控制"
+    },
+    "cardError": "数据暂不可用",
     "networkSummary": {
       "title": "网络环境画像",
       "description": "来自最近一次网络环境诊断的出口、NAT、IPv6 与暴露路径摘要",
       "noReport": "尚未执行网络环境诊断",
       "noReportHint": "前往「诊断 → 网络环境」运行一次只读检测，以获取双重 NAT、IPv6 与 TUN 干扰画像。",
-      "goDiagnostics": "查看完整诊断",
+      "goDiagnostics": "网络诊断",
+      "goLinkDiagnostics": "连通性测试",
       "goDDNS": "管理 DDNS",
       "lastChecked": "最近检测：{{time}}",
       "egress": "物理出口",
@@ -117,67 +160,22 @@
       "warningsCount": "{{count}} 条待关注项",
       "allClear": "网络基础检查正常"
     },
+    "quickNav": {
+      "title": "核心功能入口",
+      "description": "快速进入家庭网络三大控制面能力"
+    },
     "pillars": {
-      "reachability": "可达性（M1 / M3）",
-      "reachabilityDesc": "DDNS、ACME 证书、frp 穿透、IPv6 直连与统一入口",
-      "traffic": "流量分析（M2）",
-      "trafficDesc": "实时连接观测、域名/IP/代理/规则/设备/地区多维统计",
-      "proxy": "代理编排（M4）",
-      "proxyDesc": "订阅管理、策略编译、按设备分发与 mihomo 控制台"
-    }
-  },
-  "placeholder": {
-    "badge": "开发中",
-    "plannedItems": "规划功能",
-    "traffic": {
-      "title": "流量分析",
-      "description": "将在 M2 阶段移植 neko-master 流量采集与多维分析页面。",
-      "items": [
-        "实时连接与速率",
-        "域名 / IP / 代理 / 规则统计",
-        "设备维度与全球地区分布图"
-      ]
-    },
-    "reachability": {
-      "title": "可达性",
-      "description": "将在 M1 与 M3 阶段交付 DDNS、证书、穿透与统一入口联动。",
-      "items": [
-        "Cloudflare / 阿里云 DDNS",
-        "ACME DNS-01 自动签发与续签",
-        "frp 穿透、IPv6 直连与 Exposure 一键编排"
-      ]
-    },
-    "proxy": {
-      "title": "代理管理",
-      "description": "将在 M4 阶段支持订阅编译、规则管理与 mihomo 实时控制台。",
-      "items": [
-        "订阅源抓取与去重分组",
-        "策略组、规则与 YAML 片段编译",
-        "按设备订阅分发与实时控制台"
-      ]
-    },
-    "devices": {
-      "title": "设备管理",
-      "description": "将在 M5 阶段提供局域网设备发现、光猫只读信息与拓扑视图。",
-      "items": [
-        "ARP/NDP、mDNS、SSDP 自动发现",
-        "设备清单与 IP 到设备名映射",
-        "光猫状态与家庭网络拓扑图"
-      ]
-    },
-    "diagnostics": {
-      "title": "网络诊断",
-      "description": "将在 M1 阶段提供家庭网络环境画像与连通性检测。",
-      "items": [
-        "双重 NAT / CGNAT / 公网 IPv4 识别",
-        "公网 IPv6 前缀追踪与入站端口探测",
-        "mihomo TUN 组播劫持检测与排除建议"
-      ]
+      "reachability": "可达性",
+      "reachabilityDesc": "DDNS、ACME 证书、frp 穿透、IPv6 直连与统一服务暴露编排",
+      "traffic": "流量分析",
+      "trafficDesc": "实时出站与入站流量观测，按域名、IP、代理、规则、设备与地区多维洞察",
+      "proxy": "代理编排",
+      "proxyDesc": "订阅源抓取、策略组与分流规则管理、设备订阅分发及 mihomo 实时控制台"
     }
   },
   "settings": {
     "title": "设置",
-    "description": "管理凭据密钥库、审计日志与界面外观",
+    "description": "管理密钥库、mihomo 实例、VPS Agent、ACME、设备发现、MCP、审计日志与系统更新",
     "tabs": {
       "secrets": "密钥库",
       "mihomo": "mihomo 实例",
@@ -188,9 +186,7 @@
       "mcp": "MCP",
       "audit": "审计日志",
       "appearance": "外观",
-      "about": "关于与更新",
-      "users": "用户（开发中）",
-      "integrations": "集成（开发中）"
+      "about": "关于与更新"
     },
     "forbidden": {
       "title": "权限不足（403）",
@@ -199,7 +195,7 @@
     },
     "mihomo": {
       "title": "mihomo 实例",
-      "description": "管理用于采集流量的 mihomo controller 连接（当前阶段仅执行只读 GET 与 /connections 订阅）。",
+      "description": "管理 mihomo controller 连接、流量采集、托管直连规则与代理配置接管。",
       "create": "添加实例",
       "edit": "编辑实例",
       "empty": "尚未配置任何 mihomo 实例",
@@ -1912,9 +1908,9 @@
     "serverAddr": "服务端地址",
     "serverPort": "端口",
     "protocol": "传输协议",
-    "protocolQ1Note": "kcp 与 quic 无法绑定物理出口源地址（ConnectServerLocalIP），本阶段运行期已禁用。",
+    "protocolQ1Note": "kcp 与 quic 无法绑定物理出口源地址（ConnectServerLocalIP），运行期已禁用。",
     "authMethod": "认证方式",
-    "authQ1Note": "oidc 使用 frp 内部写死的未绑定 http.DefaultClient，本阶段运行期已禁用。",
+    "authQ1Note": "oidc 使用 frp 内部写死的未绑定 http.DefaultClient，运行期已禁用。",
     "q1DisabledShort": "运行期禁用",
     "authSecret": "认证凭据（密钥库 frp）",
     "noSecret": "不关联密钥",
@@ -1989,7 +1985,7 @@
     "batchUpdated": "已更新 {{count}} 条记录",
     "addVisitor": "新增访问者",
     "editVisitor": "编辑访问者",
-    "visitorDialogDesc": "配置 STCP/SUDP 访问者；xtcp 依赖未绑定 STUN 打洞，本阶段运行期已禁用。",
+    "visitorDialogDesc": "配置 STCP/SUDP 访问者；xtcp 依赖未绑定 STUN 打洞，运行期已禁用。",
     "visitorCreated": "访问者已创建",
     "visitorUpdated": "访问者已更新",
     "visitorDeleted": "访问者已删除",
