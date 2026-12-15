@@ -249,6 +249,7 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 	frpListenPort := reserveFreeLoopbackPort(t)
 	ingressSvc, err := ingress.NewService(ingress.ServiceConfig{
 		App:           app,
+		NetMgr:        netMgr,
 		Secrets:       secSvc,
 		Audit:         auditSvc,
 		Reconciler:    reconciler,
@@ -579,7 +580,7 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 	}
 
 	// =========================================================================
-	// Case C: ipv6 策略（tls=acme, access=lan_only）：回环(LAN)返回 200；公网源 IP 返回 403
+	// Case C: ipv6 策略（tls=acme, access=lan_only）：统一局域网直连判定下，回环地址与 frp 监听均返回 403
 	// =========================================================================
 	expLAN, err := expSvc.CreateExposure(ctx, "admin", "127.0.0.1", exposure.ExposureInput{
 		Service:     svcDTO.ID,
@@ -595,14 +596,20 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 	}
 	applyJob(t, expLAN.ID, exposure.PlanActionApply)
 
+	ownedLANRoutes, err := ingressSvc.ListOwned(ctx, exposure.OwnerKey(expLAN.ID))
+	if err != nil || len(ownedLANRoutes) != 1 || ownedLANRoutes[0].Access != ingress.AccessLANOnly {
+		t.Fatalf("expected 1 owned lan_only ingress route, got %+v err=%v", ownedLANRoutes, err)
+	}
+
+	// 回环地址视为本机转发来源，不再视作局域网对端；TLS 握手正常完成但返回 403
 	lanClient := newHTTPSClient("lan-only.m3d.test", fmt.Sprintf("127.0.0.1:%d", directPort))
-	respLANOK, err := lanClient.Get("https://lan-only.m3d.test/lan-ok")
+	respLANLoopback, err := lanClient.Get("https://lan-only.m3d.test/lan-loopback")
 	if err != nil {
 		t.Fatalf("direct GET lan_only from loopback: %v", err)
 	}
-	_ = respLANOK.Body.Close()
-	if respLANOK.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for lan_only from loopback, got %d", respLANOK.StatusCode)
+	_ = respLANLoopback.Body.Close()
+	if respLANLoopback.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for lan_only from loopback under unified LAN peer policy, got %d", respLANLoopback.StatusCode)
 	}
 
 	pubClient := &http.Client{
