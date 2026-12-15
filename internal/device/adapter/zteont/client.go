@@ -857,6 +857,17 @@ func (c *whitelistedClient) endpointStats() []adapter.EndpointCallStat {
 	return out
 }
 
+// knownSessionCookieNames 限定光猫只读适配器认可的会话 Cookie 名（小写比对），
+// 排除 LoginErrCnt、_TESTCOOKIESUPPORT 等非会话辅助 Cookie，防止失败登录误判为已建会话。
+var knownSessionCookieNames = map[string]bool{
+	"sid":        true,
+	"gchsid":     true,
+	"sessionid":  true,
+	"sessid":     true,
+	"jsessionid": true,
+	"phpsessid":  true,
+}
+
 func isValidSessionCookie(ck *http.Cookie) (string, string, bool) {
 	if ck == nil {
 		return "", "", false
@@ -866,13 +877,14 @@ func isValidSessionCookie(ck *http.Cookie) (string, string, bool) {
 	if name == "" || val == "" || strings.EqualFold(val, "deleted") || val == "0" {
 		return "", "", false
 	}
-	if strings.EqualFold(name, "_TESTCOOKIESUPPORT") {
+	lowerName := strings.ToLower(name)
+	if !knownSessionCookieNames[lowerName] {
 		return "", "", false
 	}
 	if ck.MaxAge < 0 {
 		return "", "", false
 	}
-	return strings.ToLower(name), val, true
+	return lowerName, val, true
 }
 
 func (c *whitelistedClient) snapshotSessionCookies() map[string]string {

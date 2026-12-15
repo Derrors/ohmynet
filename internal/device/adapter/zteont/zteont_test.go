@@ -490,6 +490,121 @@ func TestZTEONTFailClosedLoginMatrix(t *testing.T) {
 			}
 		})
 	}
+
+	// 错误密码但光猫仍轮换 SID、下发无关 Cookie 或返回 login_need_refresh 且首个状态页未成功解析时，一律 fail-closed 归为 auth_failed。
+	gchFailClosedCases := []struct {
+		name string
+		post func(w http.ResponseWriter, r *http.Request)
+	}{
+		{
+			name: "gch_wrong_password_rotated_sid_js_redirect",
+			post: func(w http.ResponseWriter, _ *http.Request) {
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "anon-2-rotated", Path: "/"})
+				_, _ = w.Write([]byte("<html><body><script>top.location='/';</script></body></html>"))
+			},
+		},
+		{
+			name: "gch_wrong_password_rotated_sid_302_login",
+			post: func(w http.ResponseWriter, r *http.Request) {
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "anon-2-rotated", Path: "/"})
+				http.Redirect(w, r, "/login.gch", http.StatusFound)
+			},
+		},
+		{
+			name: "gch_wrong_password_unrelated_cookie_login_err_cnt",
+			post: func(w http.ResponseWriter, _ *http.Request) {
+				http.SetCookie(w, &http.Cookie{Name: "LoginErrCnt", Value: "1", Path: "/"})
+				_, _ = w.Write([]byte("<html><body><script>top.location='/';</script></body></html>"))
+			},
+		},
+	}
+	for _, tc := range gchFailClosedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logins atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
+					http.SetCookie(w, &http.Cookie{Name: "SID", Value: "anon-1", Path: "/"})
+					_, _ = w.Write([]byte(`<html><form action="/login.gch"><input name="Username"><input name="Password"><input name="Frm_Logintoken" value="42"></form></html>`))
+				case r.Method == http.MethodPost && r.URL.Path == "/login.gch":
+					logins.Add(1)
+					tc.post(w, r)
+				case r.Method == http.MethodPost && r.URL.Path == "/logout.gch":
+					_, _ = w.Write([]byte("ok"))
+				case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
+					http.Redirect(w, r, "/login.gch", http.StatusFound)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			adp, err := NewAdapter(Config{
+				NetMgr:               netx.NewManager(netx.Config{}),
+				Address:              srv.URL,
+				Username:             "user",
+				Password:             "WRONG",
+				FirmwareFamily:       FirmwareFamilyGCH,
+				LoginPath:            "/login.gch",
+				allowLoopbackForTest: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = adp.ReadSnapshot(context.Background())
+			if logins.Load() != 1 {
+				t.Fatalf("expected 1 login attempt, got %d", logins.Load())
+			}
+			if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryAuthFailed {
+				t.Fatalf("expected auth_failed, got %q (err=%v)", got, err)
+			}
+		})
+	}
+
+	t.Run("lua_wrong_password_rotated_sid_need_refresh", func(t *testing.T) {
+		var logins atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			switch {
+			case r.Method == http.MethodGet && q.Get("_tag") == "login_entry":
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "anon-1", Path: "/"})
+				_, _ = w.Write(loadFixture(t, "lua_login_entry.xml"))
+			case r.Method == http.MethodGet && q.Get("_tag") == "login_token":
+				_, _ = w.Write(loadFixture(t, "lua_login_token.xml"))
+			case r.Method == http.MethodPost && q.Get("_tag") == "login_entry":
+				logins.Add(1)
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "anon-2-rotated", Path: "/"})
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = w.Write([]byte(`<ajax_response_xml_root><login_need_refresh>1</login_need_refresh></ajax_response_xml_root>`))
+			case r.Method == http.MethodPost && q.Get("_tag") == "logout_entry":
+				_, _ = w.Write([]byte(`<ajax_response_xml_root/>`))
+			case r.Method == http.MethodGet && q.Get("_type") == "menuData":
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = w.Write([]byte(`<ajax_response_xml_root><login_need_refresh>1</login_need_refresh></ajax_response_xml_root>`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "WRONG",
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = adp.ReadSnapshot(context.Background())
+		if logins.Load() != 1 {
+			t.Fatalf("expected 1 login attempt, got %d", logins.Load())
+		}
+		if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryAuthFailed {
+			t.Fatalf("expected auth_failed, got %q (err=%v)", got, err)
+		}
+	})
 }
 
 // TestZTEONTParsingUnitsMultiWANScrubAndLogoutOnTransportError 覆盖 M4/M7/M10/S8 与 qa.md A1 #1-#5。
@@ -2943,11 +3058,11 @@ func TestZTEONTUnicomRealSchemaParsingAndEntityScrubbing(t *testing.T) {
 }
 
 // TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired 验证：
-// 1. Lua/XML 路径在登录明确确认成功（返回会话 Cookie / SUCC）后，状态页返回登录重定向或会话超时归类为 session_expired；
-// 2. GCH 路径在登录明确确认成功后，状态页被挤下线重定向到登录页归类为 session_expired；
-// 3. 未确认登录成功（fail-closed）时仍严格归类为 auth_failed。
+// 1. Lua/XML 路径在登录明确确认成功且首个状态页已成功解析后，后续状态页返回会话超时才归类为 session_expired；
+// 2. GCH 路径在登录明确确认成功且首个状态页已成功解析后，后续状态页被挤下线重定向到登录页才归类为 session_expired；
+// 3. 登录未确认，或即便下发/轮换了会话 Cookie 但首个状态页即被拒绝重定向回登录页，一律 fail-closed 归类为 auth_failed。
 func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testing.T) {
-	t.Run("lua_confirmed_then_displaced", func(t *testing.T) {
+	t.Run("lua_confirmed_parsed_optical_then_displaced", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			q := r.URL.Query()
 			switch {
@@ -2961,7 +3076,12 @@ func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testi
 				_, _ = w.Write([]byte(`<ajax_response_xml_root><IF_ERRORSTR>SUCC</IF_ERRORSTR></ajax_response_xml_root>`))
 			case r.Method == http.MethodPost && q.Get("_tag") == "logout_entry":
 				_, _ = w.Write([]byte(`<ajax_response_xml_root/>`))
+			case r.Method == http.MethodGet && q.Get("_type") == "menuData" && q.Get("_tag") == "optical_info":
+				// 首个状态页成功返回可解析光功率数据，证明本次会话确实已认证。
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = w.Write(loadFixture(t, "lua_optical_info.xml"))
 			case r.Method == http.MethodGet && q.Get("_type") == "menuData":
+				// 后续状态页被其他登录挤下线返回会话超时。
 				w.Header().Set("Content-Type", "application/xml")
 				_, _ = w.Write([]byte(`<ajax_response_xml_root><login_need_refresh>1</login_need_refresh></ajax_response_xml_root>`))
 			default:
@@ -2982,11 +3102,11 @@ func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testi
 		}
 		_, err = adp.ReadSnapshot(context.Background())
 		if got := adapter.ErrorCategory(err); got != adapter.ErrCategorySessionExpired {
-			t.Fatalf("expected session_expired after confirmed Lua login, got %q (err=%v)", got, err)
+			t.Fatalf("expected session_expired after Lua session parsed first status page then displaced, got %q (err=%v)", got, err)
 		}
 	})
 
-	t.Run("gch_confirmed_then_redirect_to_login", func(t *testing.T) {
+	t.Run("gch_confirmed_parsed_optical_then_redirect_to_login", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
@@ -2996,8 +3116,11 @@ func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testi
 				_, _ = w.Write([]byte("<html><body>login ok</body></html>"))
 			case r.Method == http.MethodPost && r.URL.Path == "/logout.gch":
 				_, _ = w.Write([]byte("ok"))
+			case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch" && r.URL.Query().Get("nextpage") == "pon_status_link_info_t.gch":
+				// 首个状态页成功解析 PON 光功率，证明会话有效。
+				_, _ = w.Write(loadFixture(t, "gch_pon_status.html"))
 			case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
-				// 模拟登录被浏览器挤下线，状态页跳回登录页
+				// 后续状态页被浏览器挤下线，跳回登录页。
 				http.Redirect(w, r, "/login.gch", http.StatusFound)
 			default:
 				http.NotFound(w, r)
@@ -3019,7 +3142,7 @@ func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testi
 		}
 		_, err = adp.ReadSnapshot(context.Background())
 		if got := adapter.ErrorCategory(err); got != adapter.ErrCategorySessionExpired {
-			t.Fatalf("expected session_expired after confirmed GCH login, got %q (err=%v)", got, err)
+			t.Fatalf("expected session_expired after GCH session parsed first status page then displaced, got %q (err=%v)", got, err)
 		}
 	})
 
@@ -3172,19 +3295,23 @@ func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testi
 		}
 	})
 
-	t.Run("gch_prelogin_cookie_rotated_on_login_then_displaced", func(t *testing.T) {
+	t.Run("gch_prelogin_cookie_rotated_on_login_parsed_first_page_then_displaced", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
 				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "prelogin-anon-sid", Path: "/"})
 				_, _ = w.Write([]byte(`<html><form action="/login.gch"><input name="Username"><input name="Password"><input name="Frm_Logintoken" value="42"></form></html>`))
 			case r.Method == http.MethodPost && r.URL.Path == "/login.gch":
-				// 密码正确：登录 POST 轮换了会话 Cookie 值
+				// 密码正确：登录 POST 轮换了已知会话 Cookie SID
 				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "authed-sid-v2", Path: "/"})
 				_, _ = w.Write([]byte("<html><body>login ok</body></html>"))
 			case r.Method == http.MethodPost && r.URL.Path == "/logout.gch":
 				_, _ = w.Write([]byte("ok"))
+			case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch" && r.URL.Query().Get("nextpage") == "pon_status_link_info_t.gch":
+				// 首个状态页成功解析
+				_, _ = w.Write(loadFixture(t, "gch_pon_status.html"))
 			case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
+				// 后续状态页会话被挤掉跳回登录页
 				http.Redirect(w, r, "/login.gch", http.StatusFound)
 			default:
 				http.NotFound(w, r)
@@ -3206,7 +3333,44 @@ func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testi
 		}
 		_, err = adp.ReadSnapshot(context.Background())
 		if got := adapter.ErrorCategory(err); got != adapter.ErrCategorySessionExpired {
-			t.Fatalf("expected session_expired after login rotated session cookie, got %q (err=%v)", got, err)
+			t.Fatalf("expected session_expired after login rotated SID and parsed first page, got %q (err=%v)", got, err)
+		}
+	})
+
+	t.Run("gch_unrelated_cookie_never_confirms_session_even_after_first_page", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
+				_, _ = w.Write([]byte(`<html><form action="/login.gch"><input name="Username"><input name="Password"><input name="Frm_Logintoken" value="42"></form></html>`))
+			case r.Method == http.MethodPost && r.URL.Path == "/login.gch":
+				// 仅下发非会话辅助 Cookie，不构成已知会话 Cookie 确认
+				http.SetCookie(w, &http.Cookie{Name: "LoginErrCnt", Value: "1", Path: "/"})
+				_, _ = w.Write([]byte("<html><body>login ok</body></html>"))
+			case r.Method == http.MethodPost && r.URL.Path == "/logout.gch":
+				_, _ = w.Write([]byte("ok"))
+			case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
+				_, _ = w.Write([]byte("<html><body><!-- no status fields --></body></html>"))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "WRONG",
+			FirmwareFamily:       FirmwareFamilyGCH,
+			LoginPath:            "/login.gch",
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = adp.ReadSnapshot(context.Background())
+		if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryAuthFailed {
+			t.Fatalf("expected auth_failed when only unrelated cookie LoginErrCnt was set, got %q (err=%v)", got, err)
 		}
 	})
 }

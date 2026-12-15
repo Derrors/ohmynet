@@ -994,6 +994,164 @@ func TestRefreshONTAdapterConsecutiveSessionExpiredEscalatesToAuthFailed(t *test
 	}
 }
 
+// TestRefreshONTAdapterStreakPreservedAcrossOtherErrorsAndRateLimitedPauses 验证：
+// 1. 中间穿插 unreachable / parse_failed 等错误不会把连续 session_expired 计数清零，累计到阈值仍升级为 auth_failed 并暂停；
+// 2. 光猫返回 rate_limited（锁定）时立即暂停自动轮询且保持连续计数不被归零，避免「SE、SE、RL」无限循环。
+func TestRefreshONTAdapterStreakPreservedAcrossOtherErrorsAndRateLimitedPauses(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	logger := slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelError}))
+	auditSvc := audit.NewService(app, logger)
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: tmpDir, UseExplicitEnv: true, Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notifier := &recordNotifier{}
+	stub := &stubONTAdapter{}
+	curNow := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC)
+	svc, err := device.NewService(device.ServiceConfig{
+		App:      app,
+		Audit:    auditSvc,
+		Secrets:  secSvc,
+		Notifier: notifier,
+		Logger:   logger,
+		Clock:    func() time.Time { return curNow },
+		ONTFactory: func(_, _, _, _, _ string) (adapter.ONTSnapshotReader, error) {
+			return stub, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ont, err := svc.Create(ctx, "admin", "127.0.0.1", device.CreateInput{
+		Name: "Interleaved ONT",
+		Kind: device.KindONT,
+		IPs:  []string{"192.168.1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass := "ont-pass"
+	if _, err := svc.ConfigureONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, device.ONTAdapterConfigInput{
+		Adapter:         zteont.AdapterID,
+		Address:         "http://192.168.1.1",
+		Username:        "user",
+		Password:        &pass,
+		PollIntervalSec: 300,
+		Enabled:         true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	setErr := func(cat string) {
+		stub.mu.Lock()
+		stub.err = &adapter.AdapterError{Category: cat, Message: "simulated " + cat}
+		stub.snap = nil
+		stub.mu.Unlock()
+	}
+
+	// 1. 场景：SE -> SE -> RL（光猫锁定）：第 3 轮 rate_limited 必须保留 streak=2 且立即置 AutoPollPaused=true
+	setErr(adapter.ErrCategorySessionExpired)
+	st1, _, err := svc.RefreshONTAdapter(ctx, "system", "127.0.0.1", ont.ID, false)
+	if err != nil || st1.ConsecutiveSessionExpired != 1 || st1.AutoPollPaused {
+		t.Fatalf("step 1 (SE): got st=%+v err=%v", st1, err)
+	}
+	curNow = curNow.Add(5 * time.Minute)
+	st2, _, err := svc.RefreshONTAdapter(ctx, "system", "127.0.0.1", ont.ID, false)
+	if err != nil || st2.ConsecutiveSessionExpired != 2 || st2.AutoPollPaused {
+		t.Fatalf("step 2 (SE): got st=%+v err=%v", st2, err)
+	}
+	curNow = curNow.Add(5 * time.Minute)
+	setErr(adapter.ErrCategoryRateLimited)
+	st3, _, err := svc.RefreshONTAdapter(ctx, "system", "127.0.0.1", ont.ID, false)
+	if err != nil {
+		t.Fatalf("step 3 (RL): err=%v", err)
+	}
+	if st3.State != adapter.ErrCategoryRateLimited || !st3.AutoPollPaused || st3.ConsecutiveSessionExpired != 2 {
+		t.Fatalf("step 3 (RL): expected paused rate_limited preserving streak=2, got %+v", st3)
+	}
+	callsAfterRL := stub.calls.Load()
+	// 后续自动轮询必须跳过被锁定的光猫，不能继续登录形成循环
+	for i := 0; i < 3; i++ {
+		curNow = curNow.Add(5 * time.Minute)
+		svc.PollONTAdaptersOnce(ctx)
+	}
+	if stub.calls.Load() != callsAfterRL {
+		t.Fatalf("expected auto poll paused after rate_limited, calls grew from %d to %d", callsAfterRL, stub.calls.Load())
+	}
+
+	// 2. 重新保存配置后应解除 rate_limited 暂停并清零计数；随后测试 SE -> unreachable -> parse_failed -> SE -> SE 仍能升级
+	if _, err := svc.ConfigureONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, device.ONTAdapterConfigInput{
+		Adapter:         zteont.AdapterID,
+		Address:         "http://192.168.1.1",
+		Username:        "user",
+		PollIntervalSec: 300,
+		Enabled:         true,
+	}); err != nil {
+		t.Fatalf("reconfigure after rate_limited failed: %v", err)
+	}
+	afterReconfig, err := svc.Get(ctx, ont.ID)
+	if err != nil || afterReconfig.AdapterStatus == nil || afterReconfig.AdapterStatus.AutoPollPaused || afterReconfig.AdapterStatus.ConsecutiveSessionExpired != 0 {
+		t.Fatalf("expected rate_limited pause and streak cleared on reconfigure, got %+v err=%v", afterReconfig.AdapterStatus, err)
+	}
+
+	curNow = curNow.Add(5 * time.Minute)
+	setErr(adapter.ErrCategorySessionExpired)
+	stA, _, err := svc.RefreshONTAdapter(ctx, "system", "127.0.0.1", ont.ID, false)
+	if err != nil || stA.ConsecutiveSessionExpired != 1 {
+		t.Fatalf("SE #1: got %+v err=%v", stA, err)
+	}
+	curNow = curNow.Add(5 * time.Minute)
+	setErr(adapter.ErrCategoryUnreachable)
+	stB, _, err := svc.RefreshONTAdapter(ctx, "system", "127.0.0.1", ont.ID, false)
+	if err != nil || stB.ConsecutiveSessionExpired != 1 || stB.AutoPollPaused {
+		t.Fatalf("unreachable must preserve streak=1 without pausing: got %+v err=%v", stB, err)
+	}
+	curNow = curNow.Add(5 * time.Minute)
+	setErr(adapter.ErrCategoryParseFailed)
+	stC, _, err := svc.RefreshONTAdapter(ctx, "system", "127.0.0.1", ont.ID, false)
+	if err != nil || stC.ConsecutiveSessionExpired != 1 || stC.AutoPollPaused {
+		t.Fatalf("parse_failed must preserve streak=1 without pausing: got %+v err=%v", stC, err)
+	}
+	curNow = curNow.Add(5 * time.Minute)
+	setErr(adapter.ErrCategorySessionExpired)
+	stD, _, err := svc.RefreshONTAdapter(ctx, "system", "127.0.0.1", ont.ID, false)
+	if err != nil || stD.ConsecutiveSessionExpired != 2 || stD.AutoPollPaused {
+		t.Fatalf("SE #2 after interleaved errors: got %+v err=%v", stD, err)
+	}
+	curNow = curNow.Add(5 * time.Minute)
+	stE, _, err := svc.RefreshONTAdapter(ctx, "system", "127.0.0.1", ont.ID, false)
+	if err != nil || stE.State != adapter.ErrCategoryAuthFailed || !stE.AutoPollPaused || stE.ConsecutiveSessionExpired != device.MaxConsecutiveSessionExpired {
+		t.Fatalf("SE #3 after interleaved errors must escalate to paused auth_failed: got %+v err=%v", stE, err)
+	}
+
+	// 3. 读取成功时计数归零
+	rx := -19.5
+	stub.mu.Lock()
+	stub.err = nil
+	stub.snap = &adapter.ONTSnapshot{Optical: &adapter.OpticalStatus{PONStatus: "O5", RxPowerDBm: &rx}}
+	stub.mu.Unlock()
+	curNow = curNow.Add(5 * time.Minute)
+	stOK, _, err := svc.RefreshONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, true)
+	if err != nil || stOK.State != "ok" || stOK.AutoPollPaused || stOK.ConsecutiveSessionExpired != 0 {
+		t.Fatalf("successful read must reset streak and pause: got %+v err=%v", stOK, err)
+	}
+}
+
 type interceptSecretManager struct {
 	inner    device.SecretManager
 	onUpdate func(id string)

@@ -547,9 +547,11 @@ export function DeviceDetailDialog({
                       <span>
                         {ontStatus.error_category === "unsupported_firmware"
                           ? t("devicesPage.ont.unsupportedFirmwarePaused")
-                          : (ontStatus.consecutive_session_expired ?? 0) >= 3
-                            ? t("devicesPage.ont.sessionExpiredEscalatedPaused")
-                            : t("devicesPage.ont.authFailedPaused")}
+                          : ontStatus.error_category === "rate_limited"
+                            ? t("devicesPage.ont.rateLimitedPaused")
+                            : (ontStatus.consecutive_session_expired ?? 0) >= 3
+                              ? t("devicesPage.ont.sessionExpiredEscalatedPaused")
+                              : t("devicesPage.ont.authFailedPaused")}
                       </span>
                     </div>
                   )}

@@ -317,17 +317,21 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 	rec.Set("capabilities", caps)
 	rec.Set("adapter_config", newCfg)
 
-	// 用户重新保存凭据（或变更用户名/地址/账号角色）后解除自动轮询暂停状态并清零连续会话失效计数。
+	// 重新保存配置时清零连续会话失效计数；若更新了凭据/地址/账号角色或当前处于 rate_limited 暂停态，同步解除自动轮询暂停。
 	curStatus := decodeAdapterStatus(rec)
 	if curStatus == nil {
 		curStatus = &AdapterStatus{State: ontAdapterStateIdle}
-	} else if passwordUpdated || (latestPrevCfg != nil && (latestPrevCfg.Username != username || latestPrevCfg.Address != newCfg.Address || latestPrevCfg.AccountType != accountType)) {
-		if curStatus.AutoPollPaused || curStatus.ConsecutiveSessionExpired > 0 || curStatus.State == adapter.ErrCategoryAuthFailed || curStatus.State == adapter.ErrCategoryUnsupportedFirmware || curStatus.State == adapter.ErrCategorySessionExpired {
-			curStatus.AutoPollPaused = false
-			curStatus.ConsecutiveSessionExpired = 0
-			curStatus.State = ontAdapterStateIdle
-			curStatus.ErrorCategory = ""
-			curStatus.ErrorMessage = ""
+	} else {
+		curStatus.ConsecutiveSessionExpired = 0
+		if passwordUpdated ||
+			curStatus.State == adapter.ErrCategoryRateLimited ||
+			(latestPrevCfg != nil && (latestPrevCfg.Username != username || latestPrevCfg.Address != newCfg.Address || latestPrevCfg.AccountType != accountType)) {
+			if curStatus.AutoPollPaused || curStatus.State == adapter.ErrCategoryAuthFailed || curStatus.State == adapter.ErrCategoryUnsupportedFirmware || curStatus.State == adapter.ErrCategorySessionExpired || curStatus.State == adapter.ErrCategoryRateLimited {
+				curStatus.AutoPollPaused = false
+				curStatus.State = ontAdapterStateIdle
+				curStatus.ErrorCategory = ""
+				curStatus.ErrorMessage = ""
+			}
 		}
 	}
 	rec.Set("adapter_status", curStatus)
@@ -583,12 +587,12 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 		nextStatus.State = cat
 		nextStatus.ErrorCategory = cat
 		nextStatus.ErrorMessage = sanitizeONTErrorMessage(cat, readErr)
-		if cat == adapter.ErrCategoryAuthFailed || cat == adapter.ErrCategoryUnsupportedFirmware {
-			// 登录失败或登录端点不支持（404/405）立即停止自动轮询，防止反复登录触发光猫锁定。
-			nextStatus.ConsecutiveSessionExpired = 0
+		if cat == adapter.ErrCategoryAuthFailed || cat == adapter.ErrCategoryUnsupportedFirmware || cat == adapter.ErrCategoryRateLimited {
+			// 登录失败、固件端点不受支持或光猫触发锁定/限流时立即暂停自动轮询，防止反复登录加剧锁定；
+			// 连续会话失效计数不在此处清零（仅在读取成功、重配、解绑或密钥更新时清零）。
 			nextStatus.AutoPollPaused = true
 		} else if cat == adapter.ErrCategorySessionExpired {
-			// 登录已确认但会话在读取中被挤掉/过期：记录连续次数；连续达到阈值后升级为 auth_failed 并暂停自动轮询与告警。
+			// 本次会话已解析过状态页后被挤掉/过期：累计连续次数；达到阈值后升级为 auth_failed 并暂停自动轮询与告警。
 			nextStatus.ConsecutiveSessionExpired = prevExpiredStreak + 1
 			if nextStatus.ConsecutiveSessionExpired >= MaxConsecutiveSessionExpired {
 				nextStatus.State = adapter.ErrCategoryAuthFailed
@@ -602,9 +606,8 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 			} else {
 				nextStatus.AutoPollPaused = false
 			}
-		} else {
-			nextStatus.ConsecutiveSessionExpired = 0
 		}
+		// 其他错误（如 unreachable、parse_failed）保持 ConsecutiveSessionExpired 不变，避免穿插错误打断升级保护。
 	} else {
 		// 读取成功时从空读数结构开始填，绝不把上一次的光功率/PON/WAN/uptime/型号带入本次成功结果。
 		nextStatus = AdapterStatus{
@@ -880,7 +883,7 @@ func sanitizeONTErrorMessage(category string, err error) string {
 	case adapter.ErrCategorySessionExpired:
 		return "ONT session expired or was displaced after login; automatic polling will retry after the minimum interval"
 	case adapter.ErrCategoryRateLimited:
-		return "ONT login or status endpoint is rate limited"
+		return "ONT web login is temporarily locked or rate limited; automatic polling paused until configuration is re-saved"
 	case adapter.ErrCategoryParseFailed:
 		return "ONT status page could not be parsed"
 	case adapter.ErrCategoryUnsupportedFirmware:
@@ -927,7 +930,7 @@ func (s *Service) NotifySecretChanged(secretID string) {
 			continue
 		}
 		curStatus := decodeAdapterStatus(rec)
-		if curStatus != nil && (curStatus.AutoPollPaused || curStatus.ConsecutiveSessionExpired > 0 || curStatus.State == adapter.ErrCategoryAuthFailed || curStatus.State == adapter.ErrCategorySessionExpired) {
+		if curStatus != nil && (curStatus.AutoPollPaused || curStatus.ConsecutiveSessionExpired > 0 || curStatus.State == adapter.ErrCategoryAuthFailed || curStatus.State == adapter.ErrCategorySessionExpired || curStatus.State == adapter.ErrCategoryRateLimited) {
 			curStatus.AutoPollPaused = false
 			curStatus.ConsecutiveSessionExpired = 0
 			curStatus.State = ontAdapterStateIdle

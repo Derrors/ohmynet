@@ -409,7 +409,7 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 
 	// 1. 光模块与 PON 状态页
 	for _, ep := range opticalEndpoints {
-		resp, kv, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep, loginConfirmed)
+		resp, kv, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep, loginConfirmed && hasParsedStatusPage(snap))
 		if authOrFatalErr != nil {
 			return nil, authOrFatalErr
 		}
@@ -429,7 +429,7 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 
 	// 2. 设备信息与在线时长页
 	for _, ep := range devInfoEndpoints {
-		_, kv, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep, loginConfirmed)
+		_, kv, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep, loginConfirmed && hasParsedStatusPage(snap))
 		if authOrFatalErr != nil {
 			return nil, authOrFatalErr
 		}
@@ -448,7 +448,7 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 
 	// 3. WAN 状态页（支持多实例 INTERNET 筛选，绝不被 status_dev_info 覆盖）
 	for _, ep := range wanEndpoints {
-		resp, _, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep, loginConfirmed)
+		resp, _, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep, loginConfirmed && hasParsedStatusPage(snap))
 		if authOrFatalErr != nil {
 			return nil, authOrFatalErr
 		}
@@ -485,10 +485,15 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 	return snap, nil
 }
 
-// classifySessionLoss 区分「登录已确认后会话被挤掉/过期」与「登录未确认」：
-// 仅当本次会话已经收到明确登录成功信号时归为 session_expired（不暂停轮询），否则一律 fail-closed 归为 auth_failed。
-func classifySessionLoss(confirmed bool, msg string) *adapter.AdapterError {
-	if confirmed {
+// hasParsedStatusPage 判断本次会话是否已成功解析出至少一个受保护状态页的有效数据。
+func hasParsedStatusPage(snap *adapter.ONTSnapshot) bool {
+	return snap != nil && (snap.Optical != nil || snap.WAN != nil || snap.Uptime != nil || snap.Device != nil)
+}
+
+// classifySessionLoss 区分「本次会话已确认登录且成功解析过至少一个状态页后被挤掉/过期」与「登录失败或首状态页即被拒」：
+// 仅当 sessionProven=true 时归为 session_expired（不暂停轮询），否则一律 fail-closed 归为 auth_failed。
+func classifySessionLoss(sessionProven bool, msg string) *adapter.AdapterError {
+	if sessionProven {
 		return &adapter.AdapterError{Category: adapter.ErrCategorySessionExpired, Message: msg}
 	}
 	return &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: msg}
@@ -678,8 +683,8 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT status menu request rejected"}
 		}
 		if isRedirectedToLogin(menuResp) || isGCHLoginPage(menuResp.Body) || looksLikeLoginPage(menuResp.Body) || looksLikeSessionTimeout(menuResp.Body, nil) {
-			// 登录已建会话，保留 defer 登出照常执行以防会话残留。
-			return nil, classifySessionLoss(loginConfirmed, "ONT status menu redirected to login page")
+			// 尚未解析到任何状态页，fail-closed 归为 auth_failed，并保留 defer 登出以防会话残留。
+			return nil, classifySessionLoss(false, "ONT status menu redirected to login page")
 		}
 		if menuResp.FinalURL != nil && menuResp.FinalURL.EscapedPath() == "/unicom.html" {
 			cli.setAuthenticated("/unicom.html")
@@ -701,7 +706,7 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 						return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT status template frame request rejected"}
 					}
 					if isRedirectedToLogin(tplResp) || isGCHLoginPage(tplResp.Body) || looksLikeLoginPage(tplResp.Body) || looksLikeSessionTimeout(tplResp.Body, nil) {
-						return nil, classifySessionLoss(loginConfirmed || cli.hasEnteredUnicomFrame(), "ONT status template frame redirected to login page")
+						return nil, classifySessionLoss(false, "ONT status template frame redirected to login page")
 					}
 					templateBody = tplResp.Body
 					cli.setAuthenticated("/template.gch")
@@ -753,7 +758,7 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 	readOK := 0
 
 	for _, ep := range opticalEndpoints {
-		_, kv, ok, authOrFatalErr := fetchGCHStatusPage(ctx, cli, ep, loginConfirmed)
+		_, kv, ok, authOrFatalErr := fetchGCHStatusPage(ctx, cli, ep, loginConfirmed && hasParsedStatusPage(snap))
 		if authOrFatalErr != nil {
 			return nil, authOrFatalErr
 		}
@@ -771,7 +776,7 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 	}
 
 	for _, ep := range devInfoEndpoints {
-		_, kv, ok, authOrFatalErr := fetchGCHStatusPage(ctx, cli, ep, loginConfirmed)
+		_, kv, ok, authOrFatalErr := fetchGCHStatusPage(ctx, cli, ep, loginConfirmed && hasParsedStatusPage(snap))
 		if authOrFatalErr != nil {
 			return nil, authOrFatalErr
 		}
@@ -789,7 +794,7 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 	}
 
 	for _, ep := range wanEndpoints {
-		resp, _, ok, authOrFatalErr := fetchGCHStatusPage(ctx, cli, ep, loginConfirmed)
+		resp, _, ok, authOrFatalErr := fetchGCHStatusPage(ctx, cli, ep, loginConfirmed && hasParsedStatusPage(snap))
 		if authOrFatalErr != nil {
 			return nil, authOrFatalErr
 		}
@@ -836,7 +841,6 @@ func readGCHTemplateStatusPages(ctx context.Context, cli *whitelistedClient, sna
 
 	tplRef := map[string]string{"Referer": cli.refererHeader("/template.gch")}
 	subpageReadOK := 0
-	sessionConfirmed := loginConfirmed || cli.hasEnteredTemplateFrame()
 
 	fetchStrict := func(ep string) (*clientResponse, bool, error) {
 		resp, err := cli.do(ctx, http.MethodGet, ep, nil, tplRef)
@@ -852,11 +856,12 @@ func readGCHTemplateStatusPages(ctx context.Context, cli *whitelistedClient, sna
 		if resp.StatusCode != http.StatusOK {
 			return nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryUnreachable, Message: fmt.Sprintf("ONT status subpage returned HTTP %d", resp.StatusCode)}
 		}
+		sessionProven := loginConfirmed && hasParsedStatusPage(snap)
 		if isRedirectedToLogin(resp) || isGCHLoginPage(resp.Body) || looksLikeLoginPage(resp.Body) {
-			return nil, false, classifySessionLoss(sessionConfirmed, "ONT redirected to login page")
+			return nil, false, classifySessionLoss(sessionProven, "ONT redirected to login page")
 		}
 		if looksLikeSessionTimeout(resp.Body, nil) {
-			return nil, false, classifySessionLoss(sessionConfirmed, "ONT session expired during read")
+			return nil, false, classifySessionLoss(sessionProven, "ONT session expired during read")
 		}
 		return resp, false, nil
 	}
