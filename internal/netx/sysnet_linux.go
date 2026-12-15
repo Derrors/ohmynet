@@ -213,7 +213,56 @@ func (l *LinuxSysNet) Addrs(linkName string) ([]IPAddrInfo, error) {
 	return out, nil
 }
 
-// Routes 读取指定路由表和地址族的路由项。
+// convertNetlinkRoute 将 netlink.Route 展开为一条或多条 RouteInfo。
+// 对于 ECMP/多路径路由（MultiPath 非空），将每个有效下一跳各自展开为独立 RouteInfo，
+// 以便出口选择与容器回退网关集合完整覆盖全部下一跳。
+func convertNetlinkRoute(r netlink.Route, linkNames map[int]string) []RouteInfo {
+	base := RouteInfo{
+		Table:    r.Table,
+		Family:   fromNetlinkFamily(r.Family),
+		Metric:   r.Priority,
+		Protocol: int(r.Protocol),
+	}
+	if r.Dst == nil {
+		base.IsDefault = true
+	} else if p, ok := ipNetToPrefix(r.Dst); ok {
+		base.Dst = p
+		if p.Bits() == 0 {
+			base.IsDefault = true
+		}
+	}
+	if src, ok := ipToAddr(r.Src); ok {
+		base.Src = src
+	}
+
+	if len(r.MultiPath) > 0 {
+		out := make([]RouteInfo, 0, len(r.MultiPath))
+		for _, nh := range r.MultiPath {
+			if nh == nil {
+				continue
+			}
+			ri := base
+			ri.LinkIndex = nh.LinkIndex
+			ri.LinkName = linkNames[nh.LinkIndex]
+			if gw, ok := ipToAddr(nh.Gw); ok {
+				ri.Gw = gw
+			}
+			out = append(out, ri)
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+
+	base.LinkIndex = r.LinkIndex
+	base.LinkName = linkNames[r.LinkIndex]
+	if gw, ok := ipToAddr(r.Gw); ok {
+		base.Gw = gw
+	}
+	return []RouteInfo{base}
+}
+
+// Routes 读取指定路由表和地址族的路由项（含 MultiPath 多下一跳展开）。
 func (l *LinuxSysNet) Routes(table int, family int) ([]RouteInfo, error) {
 	nlFamily := toNetlinkFamily(family)
 	filter := &netlink.Route{Table: table}
@@ -230,31 +279,7 @@ func (l *LinuxSysNet) Routes(table int, family int) ([]RouteInfo, error) {
 	linkNames := l.linkIndexMap()
 	out := make([]RouteInfo, 0, len(routes))
 	for _, r := range routes {
-		ri := RouteInfo{
-			Table:     r.Table,
-			Family:    fromNetlinkFamily(r.Family),
-			LinkIndex: r.LinkIndex,
-			LinkName:  linkNames[r.LinkIndex],
-			Metric:    r.Priority,
-			Protocol:  int(r.Protocol),
-		}
-		if r.Dst == nil {
-			ri.IsDefault = true
-		} else {
-			if p, ok := ipNetToPrefix(r.Dst); ok {
-				ri.Dst = p
-				if p.Bits() == 0 {
-					ri.IsDefault = true
-				}
-			}
-		}
-		if gw, ok := ipToAddr(r.Gw); ok {
-			ri.Gw = gw
-		}
-		if src, ok := ipToAddr(r.Src); ok {
-			ri.Src = src
-		}
-		out = append(out, ri)
+		out = append(out, convertNetlinkRoute(r, linkNames)...)
 	}
 	return out, nil
 }

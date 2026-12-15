@@ -26,6 +26,46 @@ type EgressInfo struct {
 	HardwareMAC      string       `json:"hardware_mac,omitempty"`
 }
 
+// tunnelOrAlwaysVirtualLinkTypes 集中维护在任何场景下均不得视为物理网卡的隧道/纯虚拟 netlink 类型，
+// 由 IsVirtualLink、isTunnelOrLoopbackLink 与 isAlwaysVirtualLinkType 共用，避免多处类型表漂移。
+// 覆盖内核自动创建的回退隧道（erspan/ip6erspan/ip6gretap/vti/vti6 等）及常见虚拟/容器数据面类型。
+var tunnelOrAlwaysVirtualLinkTypes = map[string]bool{
+	"tun":       true,
+	"tuntap":    true,
+	"loopback":  true,
+	"dummy":     true,
+	"wireguard": true,
+	"vxlan":     true,
+	"gre":       true,
+	"gretap":    true,
+	"ip6gre":    true,
+	"ip6gretap": true,
+	"erspan":    true,
+	"ip6erspan": true,
+	"sit":       true,
+	"ip6tnl":    true,
+	"ipip":      true,
+	"vti":       true,
+	"vti6":      true,
+	"xfrm":      true,
+	"ifb":       true,
+	"nlmon":     true,
+	"vrf":       true,
+	"geneve":    true,
+	"bareudp":   true,
+	"gtp":       true,
+	"macvtap":   true,
+	"ipvtap":    true,
+	"netkit":    true,
+}
+
+// containerUplinkLinkTypes 为容器/LXC 独立网络命名空间中允许在无非虚拟网卡时回退的上联口类型。
+var containerUplinkLinkTypes = map[string]bool{
+	"veth":    true,
+	"macvlan": true,
+	"ipvlan":  true,
+}
+
 // IsVirtualLink 判断网络接口是否为 TUN、回环、Docker、veth、bridge、macvlan、ipvlan、ovs-system 或隧道等虚拟网卡（M5 §3.1 #1 / S5）。
 // 注意：Open vSwitch 内部端口（如承载宿主机局域网 IP 的 enp*-ovs）不视为虚拟隔离接口，仅排除内核数据面控制口 ovs-system。
 func IsVirtualLink(lk LinkInfo) bool {
@@ -33,10 +73,7 @@ func IsVirtualLink(lk LinkInfo) bool {
 		return true
 	}
 	typ := strings.ToLower(strings.TrimSpace(lk.Type))
-	switch typ {
-	case "tun", "tuntap", "veth", "bridge", "dummy", "wireguard", "vxlan",
-		"gre", "gretap", "ip6gre", "sit", "ip6tnl", "ipip", "xfrm", "ifb", "nlmon", "vrf",
-		"macvlan", "ipvlan":
+	if tunnelOrAlwaysVirtualLinkTypes[typ] || containerUplinkLinkTypes[typ] || typ == "bridge" {
 		return true
 	}
 	name := strings.ToLower(strings.TrimSpace(lk.Name))
@@ -54,16 +91,13 @@ func IsVirtualLink(lk LinkInfo) bool {
 	return false
 }
 
-// isTunnelOrLoopbackLink 判断接口是否为 TUN/TAP、WireGuard 等隧道或回环接口（在任何场景下均不得视为物理出口）。
+// isTunnelOrLoopbackLink 判断接口是否为 TUN/TAP、WireGuard、内核回退隧道等隧道或回环/纯虚拟接口（在任何场景下均不得视为物理出口）。
 func isTunnelOrLoopbackLink(lk LinkInfo) bool {
 	if lk.IsTUN || lk.IsLoopback {
 		return true
 	}
 	typ := strings.ToLower(strings.TrimSpace(lk.Type))
-	switch typ {
-	case "tun", "tuntap", "wireguard", "dummy", "vxlan",
-		"gre", "gretap", "ip6gre", "sit", "ip6tnl", "ipip", "xfrm",
-		"ifb", "nlmon", "vrf", "loopback":
+	if tunnelOrAlwaysVirtualLinkTypes[typ] {
 		return true
 	}
 	name := strings.ToLower(strings.TrimSpace(lk.Name))
@@ -85,9 +119,7 @@ func isContainerUplinkLink(lk LinkInfo) bool {
 		return false
 	}
 	typ := strings.ToLower(strings.TrimSpace(lk.Type))
-	switch typ {
-	case "veth", "macvlan", "ipvlan":
-	default:
+	if !containerUplinkLinkTypes[typ] {
 		return false
 	}
 	name := strings.ToLower(strings.TrimSpace(lk.Name))

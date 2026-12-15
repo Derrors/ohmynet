@@ -1592,4 +1592,50 @@ func TestSelectPhysicalEgressAndDirectLANFallbackUplinkRules(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("container_with_kernel_fallback_tunnels_still_selects_veth_uplink", func(t *testing.T) {
+		for _, tc := range []struct {
+			ifName string
+			ifType string
+		}{
+			{ifName: "erspan0", ifType: "erspan"},
+			{ifName: "ip6erspan0", ifType: "ip6erspan"},
+			{ifName: "ip6gretap0", ifType: "ip6gretap"},
+			{ifName: "ip_vti0", ifType: "vti"},
+			{ifName: "ip6_vti0", ifType: "vti6"},
+			{ifName: "geneve0", ifType: "geneve"},
+			{ifName: "bareudp0", ifType: "bareudp"},
+			{ifName: "gtp0", ifType: "gtp"},
+			{ifName: "macvtap0", ifType: "macvtap"},
+			{ifName: "ipvtap0", ifType: "ipvtap"},
+			{ifName: "nk0", ifType: "netkit"},
+		} {
+			t.Run(tc.ifType, func(t *testing.T) {
+				sys := &fakeSysNet{
+					links: []netx.LinkInfo{
+						{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true, PhysicalDevice: &physFalse},
+						{Index: 2, Name: "eth0", Type: "veth", IsUp: true, PhysicalDevice: &physFalse},
+						{Index: 3, Name: tc.ifName, Type: tc.ifType, IsUp: false, PhysicalDevice: &physFalse},
+					},
+					routes: []netx.RouteInfo{
+						{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Metric: 100, Gw: netip.MustParseAddr("192.168.1.1")},
+					},
+					addrs: []netx.IPAddrInfo{
+						{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+					},
+				}
+				eg, err := netx.SelectPhysicalEgress(sys)
+				if err != nil || eg == nil || eg.Interface != "eth0" || !eg.FallbackUplink {
+					t.Fatalf("with kernel fallback device %s(%s), expected fallback egress eth0, got egress=%+v err=%v", tc.ifName, tc.ifType, eg, err)
+				}
+				mgr := netx.NewManager(netx.Config{Sys: sys})
+				if ok, reason, checkErr := mgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.50")); checkErr != nil || !ok {
+					t.Fatalf("with %s(%s), LAN peer must be allowed, got (%v, %q, %v)", tc.ifName, tc.ifType, ok, reason, checkErr)
+				}
+				if ok, reason, checkErr := mgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.1")); checkErr != nil || ok || reason != "fallback_uplink_gateway_peer" {
+					t.Fatalf("with %s(%s), fallback gateway must be denied, got (%v, %q, %v)", tc.ifName, tc.ifType, ok, reason, checkErr)
+				}
+			})
+		}
+	})
 }

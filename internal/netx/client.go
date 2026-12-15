@@ -765,14 +765,10 @@ func matchesLocalAddr(norm netip.Addr, a IPAddrInfo) bool {
 }
 
 // isAlwaysVirtualLinkType 判断接口类型是否恒为纯虚拟/隧道/容器接口（即使无名字前缀也不视为物理接口）。
+// 复用 tunnelOrAlwaysVirtualLinkTypes，并包含非回退场景下的 veth（macvlan/ipvlan 允许按 LowerLinks 追溯宿主机物理口）。
 func isAlwaysVirtualLinkType(typ string) bool {
-	switch strings.ToLower(strings.TrimSpace(typ)) {
-	case "tun", "tuntap", "veth", "wireguard", "dummy", "vxlan",
-		"gre", "gretap", "ip6gre", "sit", "ip6tnl", "ipip", "xfrm",
-		"ifb", "nlmon", "vrf", "loopback":
-		return true
-	}
-	return false
+	t := strings.ToLower(strings.TrimSpace(typ))
+	return t == "veth" || tunnelOrAlwaysVirtualLinkTypes[t]
 }
 
 // classifyDirectLANLinks 基于真实网卡、网桥/下层设备拓扑以及 PhysicalEgress 判定结果，
