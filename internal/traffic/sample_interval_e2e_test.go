@@ -38,7 +38,7 @@ func TestD1SampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 	if err := app.Bootstrap(); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
-	t.Cleanup(func() { _ = app.ResetBootstrapState() })
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
 	if _, err := core.NewMigrationsRunner(app, core.AppMigrations).Up(); err != nil {
 		t.Fatalf("migrations: %v", err)
 	}

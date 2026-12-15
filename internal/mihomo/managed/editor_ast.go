@@ -94,10 +94,7 @@ func validateLineBreaks(body []byte) error {
 }
 
 func parseSingleYAMLDoc(raw []byte) (*yaml.Node, []rawLine, string, error) {
-	body := raw
-	if bytes.HasPrefix(body, utf8BOM) {
-		body = body[len(utf8BOM):]
-	}
+	body := bytes.TrimPrefix(raw, utf8BOM)
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil, nil, "\n", fmt.Errorf("%w: YAML config file is empty", ErrUnsupportedYAML)
 	}

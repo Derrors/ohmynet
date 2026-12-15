@@ -161,7 +161,7 @@ func TestLinkDebounceStateMachineAndProxyError(t *testing.T) {
 	if st1 != netdiag.LinkPathStateUnknown || n1 != "" {
 		t.Fatalf("1st down from unknown must stay unknown without notify, got st=%q n=%q", st1, n1)
 	}
-	debCold, _, st2, n2 := netdiag.AdvanceDebounceState(debCold, netdiag.LinkPathStateDown, t0.Add(time.Minute))
+	_, _, st2, n2 := netdiag.AdvanceDebounceState(debCold, netdiag.LinkPathStateDown, t0.Add(time.Minute))
 	if st2 != netdiag.LinkPathStateDown || n2 != "down" {
 		t.Fatalf("2nd consecutive down must confirm down and notify, got st=%q n=%q", st2, n2)
 	}
@@ -173,8 +173,8 @@ func TestLinkDebounceStateMachineAndProxyError(t *testing.T) {
 	}
 	// 中间恢复 1 轮 ok 应清零 pending
 	deb, _, st1, n1 = netdiag.AdvanceDebounceState(deb, netdiag.LinkPathStateOK, t0.Add(3*time.Minute))
-	if st1 != netdiag.LinkPathStateOK || deb.PendingCount != 0 {
-		t.Fatalf("ok should reset pending debounce, got %+v", deb)
+	if st1 != netdiag.LinkPathStateOK || n1 != "" || deb.PendingCount != 0 {
+		t.Fatalf("ok should reset pending debounce without notify, got st=%q n=%q deb=%+v", st1, n1, deb)
 	}
 	deb, _, _, _ = netdiag.AdvanceDebounceState(deb, netdiag.LinkPathStateDegraded, t0.Add(4*time.Minute))
 	deb, _, st2, n2 = netdiag.AdvanceDebounceState(deb, netdiag.LinkPathStateDegraded, t0.Add(5*time.Minute))
@@ -226,7 +226,7 @@ func TestLinkDebounceStateMachineAndProxyError(t *testing.T) {
 	}
 	var pDeb netdiag.PathDebounceState
 	pDeb, _, _, _ = netdiag.AdvanceDebounceState(pDeb, netdiag.LinkPathStateProxyError, t0)
-	pDeb, _, st2, n2 = netdiag.AdvanceDebounceState(pDeb, netdiag.LinkPathStateProxyError, t0.Add(time.Minute))
+	_, _, st2, n2 = netdiag.AdvanceDebounceState(pDeb, netdiag.LinkPathStateProxyError, t0.Add(time.Minute))
 	if st2 != netdiag.LinkPathStateProxyError || n2 != "" {
 		t.Fatalf("proxy_error must not emit per-target notify, got st=%q n=%q", st2, n2)
 	}

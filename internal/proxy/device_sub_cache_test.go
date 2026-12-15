@@ -3,7 +3,6 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -104,5 +103,4 @@ func TestDeviceSubCacheLRUByteCapSingleflightAndInvalidation(t *testing.T) {
 	if ent, _, _, _ := inflightCache.Stats(); ent != 0 {
 		t.Fatalf("expected stale in-flight compile NOT written after InvalidateInstance, got %d entries", ent)
 	}
-	_ = fmt.Sprintf("verified cache")
 }

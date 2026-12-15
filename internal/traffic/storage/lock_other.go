@@ -11,8 +11,3 @@ var ErrServeRunning = errors.New("data directory is locked by another ohmynet pr
 func AcquireServeLock(_ string) (func(), error) {
 	return func() {}, nil
 }
-
-// CheckServeNotRunning 在非 Unix 平台的空实现。
-func CheckServeNotRunning(_ string) error {
-	return nil
-}

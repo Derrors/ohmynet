@@ -29,7 +29,7 @@ func newTestApp(t *testing.T) core.App {
 		t.Fatalf("run migrations: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = app.ResetBootstrapState()
+		_ = app.ClearBootstrap()
 	})
 	return app
 }

@@ -80,7 +80,6 @@ type SSDPClient struct {
 
 	openUDP4          func(srcIP netip.Addr) (net.PacketConn, error)
 	httpClientFactory func(srcIP netip.Addr) *http.Client
-	allowLoopbackTest bool
 
 	cacheMu sync.Mutex
 	cache   map[string]ssdpCacheEntry

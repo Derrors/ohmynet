@@ -15,11 +15,6 @@ type SnapshotBundle struct {
 	ManagedFiles  []string          `json:"managed_files,omitempty"`
 }
 
-// EncodeSnapshotBundle 将 config.yaml 原文与所有托管 provider 文件编码为可加密存储的快照 Bundle。
-func EncodeSnapshotBundle(configYAML []byte, providerFiles map[string][]byte) (string, error) {
-	return EncodeSnapshotBundleWithManaged(configYAML, providerFiles, nil)
-}
-
 // EncodeSnapshotBundleWithManaged 将 config.yaml、provider 文件及受 ohmynet 管理的 provider 文件清单编码为 Bundle（M9）。
 func EncodeSnapshotBundleWithManaged(configYAML []byte, providerFiles map[string][]byte, managedFiles []string) (string, error) {
 	pf := make(map[string]string, len(providerFiles))

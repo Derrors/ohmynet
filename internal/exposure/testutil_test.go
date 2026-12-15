@@ -152,14 +152,6 @@ func (d *stubNetdiag) setProfile(genAt time.Time, ipv6Avail bool, reason string)
 	d.mu.Unlock()
 }
 
-func (d *stubNetdiag) clearProfile() {
-	d.mu.Lock()
-	d.hasProfile = false
-	d.paths = nil
-	d.ports = nil
-	d.mu.Unlock()
-}
-
 func (d *stubNetdiag) setPort(port int, open bool, checkedAt time.Time) {
 	d.mu.Lock()
 	if d.ports == nil {
@@ -468,11 +460,10 @@ type exposureTestEnv struct {
 	clockMu sync.Mutex
 	now     time.Time
 
-	issueMu        sync.Mutex
-	issueCount     atomic.Int64
-	issueFailErr   error
-	issueKeyMarker string
-	lastIssuedKey  string
+	issueMu       sync.Mutex
+	issueCount    atomic.Int64
+	issueFailErr  error
+	lastIssuedKey string
 
 	ownDomainsInvalidated atomic.Int64
 }
@@ -484,7 +475,7 @@ func newExposureTestEnv(t *testing.T) *exposureTestEnv {
 	if err := app.Bootstrap(); err != nil {
 		t.Fatalf("bootstrap app: %v", err)
 	}
-	t.Cleanup(func() { _ = app.ResetBootstrapState() })
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
 	if err := app.RunAllMigrations(); err != nil {
 		t.Fatalf("run migrations: %v", err)
 	}

@@ -40,7 +40,7 @@ func newInternalNetdiagTestService(t *testing.T, prober linkprobe.Prober, clock 
 	if err := app.Bootstrap(); err != nil {
 		t.Fatalf("bootstrap app: %v", err)
 	}
-	t.Cleanup(func() { _ = app.ResetBootstrapState() })
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
 	if err := app.RunAllMigrations(); err != nil {
 		t.Fatalf("migrations: %v", err)
 	}

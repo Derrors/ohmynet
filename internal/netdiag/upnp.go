@@ -2,8 +2,6 @@ package netdiag
 
 import (
 	"log/slog"
-	"net/netip"
-	"net/url"
 
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/upnp"
@@ -33,22 +31,6 @@ type (
 	ReadOnlyUPnPClient = upnp.ReadOnlyUPnPClient
 )
 
-func IsAllowedReadOnlySOAPAction(action string) bool {
-	return upnp.IsAllowedReadOnlySOAPAction(action)
-}
-
-func IsSupportedIGDServiceType(serviceType string) bool {
-	return upnp.IsSupportedIGDServiceType(serviceType)
-}
-
 func NewReadOnlyUPnPClient(netMgr *netx.Manager, logger *slog.Logger) *ReadOnlyUPnPClient {
 	return upnp.NewReadOnlyUPnPClient(netMgr, logger)
-}
-
-func ValidateSSDPLocation(descURL string, senderIP netip.Addr, egress *netx.EgressInfo, requireGateway bool) (*url.URL, bool, error) {
-	return upnp.ValidateSSDPLocation(descURL, senderIP, egress, requireGateway)
-}
-
-func ValidateControlURLSameOrigin(locationURL *url.URL, rawControlURL string) (string, error) {
-	return upnp.ValidateControlURLSameOrigin(locationURL, rawControlURL)
 }

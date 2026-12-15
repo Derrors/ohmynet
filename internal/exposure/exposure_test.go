@@ -1291,8 +1291,7 @@ func TestMihomoLinkageOrphanCleanupAndCredentialSentinels(t *testing.T) {
 	env.mihomo.summary = &managedspec.ManagedStatusSummary{TotalInstances: 1, ManagedInstances: 0, UnmanagedInstances: 1}
 	env.mihomo.mu.Unlock()
 
-	pNoManaged, err := env.expSvc.PreviewPlan(ctx, "admin", expOff.ID, exposure.PlanActionApply)
-	if err != nil {
+	if _, err := env.expSvc.PreviewPlan(ctx, "admin", expOff.ID, exposure.PlanActionApply); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := env.expSvc.UpdateExposure(ctx, "admin", "127.0.0.1", expOff.ID, exposure.ExposureInput{
@@ -1303,7 +1302,7 @@ func TestMihomoLinkageOrphanCleanupAndCredentialSentinels(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	pNoManaged, err = env.expSvc.PreviewPlan(ctx, "admin", expOff.ID, exposure.PlanActionApply)
+	pNoManaged, err := env.expSvc.PreviewPlan(ctx, "admin", expOff.ID, exposure.PlanActionApply)
 	if err != nil || pNoManaged.Mihomo == nil || pNoManaged.Mihomo.Mode != "no_managed_instances" {
 		t.Fatalf("expected mihomo mode=no_managed_instances, got %+v err=%v", pNoManaged, err)
 	}

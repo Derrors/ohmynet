@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
@@ -952,10 +951,4 @@ func nonNilStrings(in []string) []string {
 
 func sha256HexBytes(b []byte) string {
 	return fmt.Sprintf("%x", sha256Sum(b))
-}
-
-func sortStringsCopy(in []string) []string {
-	out := append([]string(nil), in...)
-	sort.Strings(out)
-	return out
 }

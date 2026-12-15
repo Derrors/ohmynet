@@ -16,7 +16,6 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"runtime"
 	"strings"
 	"time"
 
@@ -92,11 +91,6 @@ type Manifest struct {
 	TrafficDBSchema  int    `json:"traffic_db_schema"`
 	PBMigration      string `json:"pb_migration"`
 	MinSupportedFrom string `json:"min_supported_from,omitempty"`
-}
-
-// CurrentTarget 返回当前运行环境的发布目标平台标识（如 linux_amd64、linux_arm64）。
-func CurrentTarget() string {
-	return runtime.GOOS + "_" + runtime.GOARCH
 }
 
 // IsSupportedTarget 判断目标平台是否为受支持的 Linux 平台。

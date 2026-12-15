@@ -3,6 +3,8 @@ SHELL := /bin/bash
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 BUILD_TIME ?= $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
+STATICCHECK_VERSION := v0.8.2
+DEADCODE_VERSION := v0.54.0
 
 LDFLAGS := -s -w \
 	-X github.com/Derrors/ohmynet/internal/core/version.Version=$(VERSION) \
@@ -50,7 +52,7 @@ test: web/node_modules
 	cd web && pnpm test
 
 lint: web/node_modules
-	@unformatted=$$(gofmt -l cmd internal migrations); \
+	@unformatted=$$(gofmt -l cmd internal migrations tools); \
 	if [ -n "$$unformatted" ]; then \
 		echo "The following Go files are not formatted with gofmt:"; \
 		echo "$$unformatted"; \
@@ -58,6 +60,13 @@ lint: web/node_modules
 	fi
 	CGO_ENABLED=0 go mod tidy -diff
 	CGO_ENABLED=0 go vet ./...
+	CGO_ENABLED=0 go run honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION) ./...
+	@dead=$$(CGO_ENABLED=0 go run golang.org/x/tools/cmd/deadcode@$(DEADCODE_VERSION) -test ./...); \
+	if [ -n "$$dead" ]; then \
+		echo "The following Go functions are unreachable (deadcode -test):"; \
+		echo "$$dead"; \
+		exit 1; \
+	fi
 	CGO_ENABLED=0 go run ./tools/check-fixtures .
 	cd web && pnpm typecheck && pnpm lint
 

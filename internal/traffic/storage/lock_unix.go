@@ -41,28 +41,3 @@ func AcquireServeLock(dataRootDir string) (func(), error) {
 		_ = f.Close()
 	}, nil
 }
-
-// CheckServeNotRunning 检查指定数据目录是否正由 ohmynet serve 持有独占锁。
-// 若检测到服务正在运行，返回 ErrServeRunning；若锁文件不存在或未被占用，返回 nil（绝不创建或修改目录）。
-func CheckServeNotRunning(dataRootDir string) error {
-	if dataRootDir == "" {
-		return nil
-	}
-	lockPath := filepath.Join(dataRootDir, serveLockFilename)
-	f, err := os.OpenFile(lockPath, os.O_RDONLY, 0)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("inspect serve lock %q: %w", lockPath, err)
-	}
-	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return ErrServeRunning
-		}
-		return fmt.Errorf("probe serve lock %q: %w", lockPath, err)
-	}
-	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	return nil
-}

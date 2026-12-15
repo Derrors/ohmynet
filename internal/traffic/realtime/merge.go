@@ -1127,20 +1127,3 @@ func cmpInt64(a, b int64) int {
 	}
 	return 0
 }
-
-func slicePage[T any](items []T, offset, limit int) []T {
-	if offset < 0 {
-		offset = 0
-	}
-	if offset >= len(items) {
-		return []T{}
-	}
-	if limit <= 0 {
-		return items[offset:]
-	}
-	end := offset + limit
-	if end > len(items) {
-		end = len(items)
-	}
-	return items[offset:end]
-}

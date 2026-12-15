@@ -2,7 +2,6 @@ package device
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -732,10 +731,4 @@ func (s *Service) NotifySecretChanged(secretID string) {
 		)
 		s.signalONTSchedReset()
 	}
-}
-
-// MarshalAdapterConfigForLog 仅用于测试断言序列化结果中绝不包含凭据（非生产日志路径）。
-func MarshalAdapterConfigForLog(v *AdapterConfigView) string {
-	b, _ := json.Marshal(v)
-	return string(b)
 }
