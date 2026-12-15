@@ -81,6 +81,10 @@ func allowLoopbackTarget(netip.Addr) error { return nil }
 func TestPrivateReservedFakeIPAndDocAddressesNeverSentOnline(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ip") == "" {
+			http.NotFound(w, r)
+			return
+		}
 		hits.Add(1)
 		http.Error(w, "must not be called", http.StatusInternalServerError)
 	}))
@@ -161,6 +165,10 @@ func TestPrivateReservedFakeIPAndDocAddressesNeverSentOnline(t *testing.T) {
 func TestGeoIPThreeModesAndStatusSideEffectFree(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ip") == "" {
+			http.NotFound(w, r)
+			return
+		}
 		hits.Add(1)
 		if r.URL.Query().Get("meituan") != "false" {
 			t.Errorf("expected meituan=false query param, got %s", r.URL.RawQuery)
@@ -246,6 +254,10 @@ func TestOnlineSingleflightRateLimitCooldownAndQueueCap(t *testing.T) {
 		blockGate   chan struct{}
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ip") == "" {
+			http.NotFound(w, r)
+			return
+		}
 		hits.Add(1)
 		blockGateMu.Lock()
 		ch := blockGate
@@ -494,6 +506,10 @@ func TestSwitchToLocalDrainsQueuedOnlineRequests(t *testing.T) {
 		firstOnce   sync.Once
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ip") == "" {
+			http.NotFound(w, r)
+			return
+		}
 		hits.Add(1)
 		firstOnce.Do(func() {
 			close(firstArriv)

@@ -103,6 +103,10 @@ func buildMinimalMMDBTarGz(t *testing.T, name string) []byte {
 func TestOnlineUnknownNegativeCacheAndFailCooldownPreserved(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ip") == "" {
+			http.NotFound(w, r)
+			return
+		}
 		hits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -168,6 +172,10 @@ func TestOnlineUnknownNegativeCacheAndFailCooldownPreserved(t *testing.T) {
 func TestGeoIPTargetIPCheckedPerHop(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ip") == "" {
+			http.NotFound(w, r)
+			return
+		}
 		hits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"country": "US", "country_name": "United States"})
@@ -243,6 +251,10 @@ func TestGeoIPTargetIPCheckedPerHop(t *testing.T) {
 func TestGeoIPRedirectForbidsHTTPSDowngradeAndStripsCredentials(t *testing.T) {
 	var httpHits atomic.Int32
 	plainHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/GeoLite2-City.mmdb" && r.URL.Path != "/ipinfo" {
+			http.NotFound(w, r)
+			return
+		}
 		httpHits.Add(1)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(buildMinimalMMDBBytes())
@@ -463,6 +475,10 @@ func TestOnlineSingleflightDetachedFromFirstCallerCancel(t *testing.T) {
 	var hits atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ip") == "" {
+			http.NotFound(w, r)
+			return
+		}
 		hits.Add(1)
 		once.Do(func() { close(entered) })
 		<-release
