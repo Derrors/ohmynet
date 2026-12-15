@@ -28,7 +28,7 @@ function TestHarness({
 }: {
   fetchSecretData: () => Promise<string>;
 }) {
-  const { user, login, logout } = useAuth();
+  const { user, login, logout, refresh } = useAuth();
   const { data } = useQuery({
     queryKey: ["user-private-data"],
     queryFn: fetchSecretData,
@@ -64,6 +64,14 @@ function TestHarness({
         }}
       >
         logout
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          void refresh();
+        }}
+      >
+        refresh
       </button>
     </div>
   );
@@ -233,5 +241,49 @@ describe("AuthProvider React Query cache isolation", () => {
       expect(screen.getByTestId("cached-data")).toHaveTextContent("data-for-B");
     });
     expect(fetchSecretData).toHaveBeenCalledTimes(2);
+  });
+
+  it("clears React Query cache when refresh fails after a user was logged in", async () => {
+    const authStatusSpy = vi.spyOn(api, "authStatus").mockResolvedValue({
+      initialized: true,
+    });
+    vi.spyOn(api, "login").mockResolvedValue({ token: "tok-a", user: userA });
+
+    const fetchSecretData = vi.fn().mockResolvedValue("sensitive-user-a-data");
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <AuthProvider>
+          <TestHarness fetchSecretData={fetchSecretData} />
+        </AuthProvider>
+      </QueryClientProvider>,
+    );
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "login-a" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("current-user")).toHaveTextContent(
+        "alice@example.com",
+      );
+      expect(screen.getByTestId("cached-data")).toHaveTextContent(
+        "sensitive-user-a-data",
+      );
+    });
+    expect(qc.getQueryData(["user-private-data"])).toBe(
+      "sensitive-user-a-data",
+    );
+
+    // 刷新状态时 authStatus 网络失败：必须将用户置空并清空已登录用户的查询缓存。
+    authStatusSpy.mockRejectedValueOnce(new Error("network down"));
+    await user.click(screen.getByRole("button", { name: "refresh" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("current-user")).toHaveTextContent("anonymous");
+    });
+    expect(qc.getQueryData(["user-private-data"])).toBeUndefined();
+    expect(screen.getByTestId("cached-data")).toHaveTextContent("empty");
   });
 });

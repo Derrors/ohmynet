@@ -78,7 +78,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         clearAuthCache();
       }
     } catch {
-      // 网络不可用时保持未登录态，避免卡死界面
+      // 网络不可用时保持未登录态，避免卡死界面；若此前已登录则清空缓存避免跨会话残留
+      if (lastUserIdRef.current !== null) {
+        clearAuthCache();
+      }
       lastUserIdRef.current = null;
       setUser(null);
     } finally {
