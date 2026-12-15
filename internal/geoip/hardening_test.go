@@ -438,15 +438,13 @@ func TestGeoIPDownloadDeadlineAndSingleflight(t *testing.T) {
 	// 2. 整体截止时间：服务端响应头发出后挂起响应体，不带 deadline 的调用必须在 DownloadTimeout 内中止。
 	stallRelease := make(chan struct{})
 	stallSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1048576")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte{0x00, 0x01})
 		if fl, ok := w.(http.Flusher); ok {
 			fl.Flush()
 		}
-		select {
-		case <-stallRelease:
-		case <-r.Context().Done():
-		}
+		<-stallRelease
 	}))
 	defer func() {
 		close(stallRelease)

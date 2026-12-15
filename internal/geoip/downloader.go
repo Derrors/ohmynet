@@ -353,7 +353,13 @@ func (s *Service) downloadAndInstallSingleMMDB(
 	}
 	closeErr := outFile.Close()
 	if err != nil {
+		if ctx.Err() != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			return ctx.Err()
+		}
 		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if closeErr != nil {
 		return closeErr
@@ -388,7 +394,7 @@ func sanitizeHTTPError(err error) error {
 	}
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		return fmt.Errorf("%s %s: %v", ue.Op, SanitizeURLForError(ue.URL), ue.Err)
+		return fmt.Errorf("%s %s: %w", ue.Op, SanitizeURLForError(ue.URL), sanitizeHTTPError(ue.Err))
 	}
 	return err
 }
