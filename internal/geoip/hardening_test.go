@@ -751,9 +751,8 @@ func TestGeoIPDownloadSingleflightRerunsOnMidflightConfigChange(t *testing.T) {
 func TestGeoIPRedirectChainForbidsHTTPToHTTPSToHTTPDowngrade(t *testing.T) {
 	var finalHTTPHits atomic.Int32
 	var tlsSrv *httptest.Server
-	var httpSrv *httptest.Server
 
-	httpSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/start":
 			// 第一跳：HTTP -> HTTPS（允许升级）
