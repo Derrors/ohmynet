@@ -5,11 +5,13 @@ package netdiag
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/netx/ipclass"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -202,6 +204,15 @@ func validateEchoURLList(field string, list []string, minLen, maxLen int) ([]str
 		}
 		if u.User != nil {
 			return nil, nil, fmt.Errorf("%w: %s URL %q must not embed credentials", ErrInvalidSettings, field, s)
+		}
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+		if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+			return nil, nil, fmt.Errorf("%w: %s URL %q targets disallowed local host", ErrInvalidSettings, field, s)
+		}
+		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+			if checkErr := ipclass.CheckPublic(ip); checkErr != nil {
+				return nil, nil, fmt.Errorf("%w: %s URL %q targets disallowed IP: %v", ErrInvalidSettings, field, s, checkErr)
+			}
 		}
 		if scheme == "http" {
 			hasHTTP = true

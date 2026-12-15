@@ -106,6 +106,12 @@ func TestCheckTargetIPTable(t *testing.T) {
 		{"v6_nat64_local_96_private", netip.MustParseAddr("64:ff9b:1::192.168.1.1")},
 		{"v6_nat64_local_48_private", netip.MustParseAddr("64:ff9b:1:c0a8:0001::")},
 		{"v6_nat64_local_zero", netip.MustParseAddr("64:ff9b:1::")},
+		{"v6_nat64_local_64_embedded_loopback_bypass", netip.MustParseAddr("64:ff9b:1:0:0:7f00:0001:0808")},
+		{"v6_nat64_local_64_public_tail_bypass", netip.MustParseAddr("64:ff9b:1:0:0:7f00:0108:0808")},
+		{"v6_nat64_local_wholesale_even_public", netip.MustParseAddr("64:ff9b:1::8.8.8.8")},
+		{"v6_teredo_2001_0", netip.MustParseAddr("2001:0:4136:e378:8000:63bf:3fff:fdd2")},
+		{"v6_siit_v4_translated_loopback", netip.MustParseAddr("::ffff:0:127.0.0.1")},
+		{"v6_siit_v4_translated_public", netip.MustParseAddr("::ffff:0:8.8.8.8")},
 	}
 	for _, tc := range blocked {
 		t.Run("reject_"+tc.name, func(t *testing.T) {
@@ -129,7 +135,6 @@ func TestCheckTargetIPTable(t *testing.T) {
 		{"v4_dnspod", netip.MustParseAddr("119.29.29.29")},
 		{"v6_v4mapped_public", netip.MustParseAddr("::ffff:1.1.1.1")},
 		{"v6_nat64_wkp_public", netip.MustParseAddr("64:ff9b::1.1.1.1")},
-		{"v6_nat64_local_public", netip.MustParseAddr("64:ff9b:1::8.8.8.8")},
 		{"v6_public_global", netip.AddrFrom16([16]byte{0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11})},
 	}
 	for _, tc := range allowed {

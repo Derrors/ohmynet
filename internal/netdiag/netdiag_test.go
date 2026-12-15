@@ -610,6 +610,12 @@ func TestMultiSourceEchoConsensusLimitsAndInconsistent(t *testing.T) {
 
 	mgr := netx.NewManager(netx.Config{Sys: referenceSysNet()})
 	echo := netdiag.NewMultiSourceEchoClient(mgr)
+	echo.SetCheckTargetIPForTest(func(ip netip.Addr) error {
+		if ip.Unmap().IsLoopback() {
+			return nil
+		}
+		return errors.New("non-loopback blocked in unit test")
+	})
 
 	// 1. 多数决：2 个一致 + 1 个超 4KB + 1 个返回 IPv6（地址族不匹配）+ 1 个备选一致 -> 确定结论。
 	s1 := makeSrv("203.0.113.7\n", http.StatusOK)
@@ -635,6 +641,83 @@ func TestMultiSourceEchoConsensusLimitsAndInconsistent(t *testing.T) {
 	// 3. fake-ip 响应必须被拒绝。
 	if _, err := netdiag.ParseEchoIP("198.18.0.5", netx.FamilyV4); !errors.Is(err, netx.ErrDNSFakeIPHijack) {
 		t.Fatalf("expected fake-ip rejection, got %v", err)
+	}
+}
+
+func TestMultiSourceEchoRejectsRedirectsAndNonPublicTargets(t *testing.T) {
+	var internalHits atomic.Int32
+	internalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		internalHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "203.0.113.99")
+	}))
+	defer internalSrv.Close()
+
+	var redirHits atomic.Int32
+	redirToLocal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirHits.Add(1)
+		http.Redirect(w, r, internalSrv.URL+"/secret", http.StatusFound)
+	}))
+	defer redirToLocal.Close()
+
+	redirToMeta := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirHits.Add(1)
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusMovedPermanently)
+	}))
+	defer redirToMeta.Close()
+
+	mgr := netx.NewManager(netx.Config{Sys: referenceSysNet()})
+	// 1. 生产默认客户端：直接请求 127.0.0.1 非公网地址必须在拨号前拦截，零触达目标服务。
+	prodEcho := netdiag.NewMultiSourceEchoClient(mgr)
+	directSum := prodEcho.QueryPublicIP(context.Background(), netx.FamilyV4, []string{internalSrv.URL, redirToLocal.URL}, netip.MustParseAddr("127.0.0.1"), netip.Addr{}, nil)
+	if directSum.Status != netdiag.EchoStatusUnavailable {
+		t.Fatalf("expected direct loopback echo target to be rejected, got %+v", directSum)
+	}
+	if got := internalHits.Load(); got != 0 {
+		t.Fatalf("expected 0 hits to loopback/internal target, got %d", got)
+	}
+	if got := redirHits.Load(); got != 0 {
+		t.Fatalf("expected 0 hits to loopback redirect server under prod checker, got %d", got)
+	}
+
+	// 2. 即使首跳源地址合法（测试放行 127.0.0.1 模拟公网回显源），3xx 重定向也必须被禁用，绝不跟随跳转。
+	redirEcho := netdiag.NewMultiSourceEchoClient(mgr)
+	redirEcho.SetCheckTargetIPForTest(func(ip netip.Addr) error {
+		if ip.Unmap().IsLoopback() {
+			return nil
+		}
+		return errors.New("non-loopback blocked in unit test")
+	})
+	redirSum := redirEcho.QueryPublicIP(context.Background(), netx.FamilyV4, []string{redirToLocal.URL, redirToMeta.URL}, netip.MustParseAddr("127.0.0.1"), netip.Addr{}, nil)
+	if redirSum.Status != netdiag.EchoStatusUnavailable {
+		t.Fatalf("expected redirected echo responses to fail, got %+v", redirSum)
+	}
+	if got := redirHits.Load(); got != 2 {
+		t.Fatalf("expected 2 initial hits to redirect servers, got %d", got)
+	}
+	if got := internalHits.Load(); got != 0 {
+		t.Fatalf("expected redirect target NEVER to be reached, got %d hits", got)
+	}
+	for _, r := range redirSum.Results {
+		if !strings.Contains(r.Error, "HTTP status 30") {
+			t.Fatalf("expected 3xx rejection error, got %+v", r)
+		}
+	}
+
+	// 3. 设置校验同样拒绝回环、localhost、云元数据与过渡网段字面量。
+	for _, badURL := range []string{
+		"http://127.0.0.1/ip",
+		"https://localhost/ip",
+		"https://sub.localhost/ip",
+		"http://169.254.169.254/latest/meta-data",
+		"https://[64:ff9b:1::8.8.8.8]/ip",
+		"https://[::ffff:0:127.0.0.1]/ip",
+	} {
+		cfg := netdiag.DefaultSettings()
+		cfg.EchoSourcesV4 = []string{badURL, "https://v4.ident.me", "https://ipv4.icanhazip.com"}
+		if _, _, err := netdiag.ValidateAndNormalizeSettings(cfg); err == nil {
+			t.Fatalf("expected ValidateAndNormalizeSettings to reject %q", badURL)
+		}
 	}
 }
 

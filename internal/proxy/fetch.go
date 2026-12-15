@@ -14,85 +14,20 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/netx/ipclass"
 )
 
-// SSRF 拦截地址段（D5、§3 #1）：
-// 严格独立于 IsPlaceholderServerHost（A2），涵盖所有内网、回环、链路本地、云元数据、CGNAT、
-// 组播、fake-ip 及内嵌 IPv4 过渡网段；仅在源显式设置 allow_private=true 时放行回环与私网地址。
-var (
-	ssrfThisNetV4    = netip.MustParsePrefix("0.0.0.0/8")
-	ssrfCGNAT        = netip.MustParsePrefix("100.64.0.0/10")
-	ssrfFakeIP       = netip.MustParsePrefix("198.18.0.0/15")
-	ssrfIETFProtoV4  = netip.MustParsePrefix("192.0.0.0/24")
-	ssrfReservedV4   = netip.MustParsePrefix("240.0.0.0/4")
-	ssrfBroadcastV4  = netip.MustParseAddr("255.255.255.255")
-	ssrfNAT64WellKn  = netip.MustParsePrefix("64:ff9b::/96")
-	ssrfNAT64Local   = netip.MustParsePrefix("64:ff9b:1::/48")
-	ssrf6to4         = netip.MustParsePrefix("2002::/16")
-	ssrfTeredo       = netip.MustParsePrefix("2001:0000::/32")
-	ssrfV4CompatV6   = netip.MustParsePrefix("::/96")
-	ssrfV4TransV6    = netip.MustParsePrefix("::ffff:0:0:0/96")
-	ssrfSiteLocalV6  = netip.MustParsePrefix("fec0::/10")
-	ssrfDiscardV6    = netip.MustParsePrefix("100::/64")
-	ssrfAWSMetaV6    = netip.MustParsePrefix("fd00:ec2::254/128")
-	ssrfCloudMetaV4  = netip.MustParseAddr("169.254.169.254")
-	ssrfAlibabaMeta4 = netip.MustParseAddr("100.100.100.200")
-)
-
-// ValidateSubscriptionTargetIP 校验订阅抓取解析出的目标 IP 是否允许访问（§3 #1、M7）。
-// 校验前统一剥离 IPv6 zone（防止 %eth0 绕过 netip.Prefix.Contains）：
-//   - 无论 allowPrivate 取何值，始终禁止：0.0.0.0/8、链路本地（169.254.0.0/16 含 169.254.170.2/169.254.169.254、fe80::/10）、
-//     云元数据（100.100.100.200、fd00:ec2::254）、fake-ip（198.18.0.0/15 与 fc00::/18）、CGNAT（100.64.0.0/10）、IETF 协议段（192.0.0.0/24）、
-//     组播、未指定、保留/广播与 IPv6 过渡/废弃网段（NAT64、6to4、Teredo、::/96、fec0::/10、100::/64）；
-//   - 当 allowPrivate 为 true 时，仅额外放行 RFC 1918 私网、IPv6 ULA（fc00::/7 中排除 fake-ip 段 fc00::/18 与 fd00:ec2::254）与回环地址（127.0.0.0/8、::1）。
+// ValidateSubscriptionTargetIP 校验订阅抓取解析出的目标 IP 是否允许访问（统一委托 internal/netx/ipclass）。
+// 仅在源显式设置 allow_private=true 时放行 RFC 1918 私网、回环与非 fake-ip/非元数据 IPv6 ULA。
 func ValidateSubscriptionTargetIP(rawIP netip.Addr, allowPrivate bool) error {
-	if !rawIP.IsValid() {
-		return fmt.Errorf("%w: invalid IP address", ErrForbiddenSSRF)
-	}
-	// M7：去除 IPv6 zone（例如 %eth0），避免 netip.Prefix.Contains 恒返回 false。
-	rawIP = rawIP.WithZone("")
-
-	// IPv4-mapped IPv6（::ffff:x.x.x.x）在严格模式下直接拦截，避免绕过 IPv4 校验。
-	if rawIP.Is4In6() && !allowPrivate {
-		return fmt.Errorf("%w: IPv4-mapped IPv6 %s is not allowed", ErrForbiddenSSRF, rawIP)
-	}
-	ip := rawIP.Unmap()
-
-	// 无论是否 allowPrivate，以下地址永远禁止：
-	if netx.IsFakeIP(ip) {
-		return fmt.Errorf("%w: fake-ip %s is forbidden", ErrForbiddenSSRF, ip)
-	}
-	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() || ip.IsLinkLocalUnicast() {
-		return fmt.Errorf("%w: unspecified, multicast, or link-local IP %s is forbidden", ErrForbiddenSSRF, ip)
-	}
-	if ip == ssrfCloudMetaV4 || ip == ssrfAlibabaMeta4 || ssrfAWSMetaV6.Contains(ip) {
-		return fmt.Errorf("%w: metadata IP %s is forbidden", ErrForbiddenSSRF, ip)
-	}
-	if ip.Is4() {
-		if ssrfThisNetV4.Contains(ip) || ip == ssrfBroadcastV4 || ssrfReservedV4.Contains(ip) || ssrfFakeIP.Contains(ip) || ssrfCGNAT.Contains(ip) || ssrfIETFProtoV4.Contains(ip) {
-			return fmt.Errorf("%w: restricted IPv4 %s is forbidden", ErrForbiddenSSRF, ip)
-		}
-	}
-	if ip.Is6() {
-		if ssrfNAT64WellKn.Contains(ip) ||
-			ssrfNAT64Local.Contains(ip) ||
-			ssrf6to4.Contains(ip) ||
-			ssrfTeredo.Contains(ip) ||
-			(!ip.IsLoopback() && ssrfV4CompatV6.Contains(ip)) ||
-			ssrfV4TransV6.Contains(ip) ||
-			ssrfSiteLocalV6.Contains(ip) ||
-			ssrfDiscardV6.Contains(ip) {
-			return fmt.Errorf("%w: restricted IPv6 range %s is forbidden", ErrForbiddenSSRF, ip)
-		}
-	}
-
-	if allowPrivate {
-		// M7：allow_private 仅放行 RFC 1918、fc00::/7（已排除 fd00:ec2::254）、回环与公网单播地址。
-		return nil
-	}
-
-	if ip.IsLoopback() || ip.IsPrivate() {
-		return fmt.Errorf("%w: non-public IP %s is forbidden", ErrForbiddenSSRF, ip)
+	err := ipclass.Check(rawIP, ipclass.Options{
+		AllowPrivate:         allowPrivate,
+		AllowDocumentation:   true,
+		AllowIPv4Mapped:      allowPrivate,
+		RejectWellKnownNAT64: true,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrForbiddenSSRF, err)
 	}
 	return nil
 }

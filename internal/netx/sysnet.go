@@ -12,6 +12,8 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+
+	"github.com/Derrors/ohmynet/internal/netx/ipclass"
 )
 
 const (
@@ -36,13 +38,6 @@ const (
 )
 
 var (
-	// fakeIPPrefix 为 Clash/mihomo fake-ip 默认占用的 IPv4 RFC 2544 网段（198.18.0.0/15）。
-	fakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
-	// fakeIPv6Prefix 为 mihomo 默认占用的 IPv6 fake-ip 网段（fc00::/18）；
-	// 按 RFC 4193，局域网本地分配的 ULA 位于 fd00::/8，fc00::/8 未分配。
-	fakeIPv6Prefix = netip.MustParsePrefix("fc00::/18")
-	// cgnatPrefix 为 RFC 6598 运营商级 NAT 共享地址段（100.64.0.0/10）。
-	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 	// DefaultDNSUpstreams 为默认公共 DNS 上游（IP 字面量，避免解析自身陷入循环）。
 	// IPv6 上游仅在宿主机拥有公网 IPv6 稳定地址时启用。
 	DefaultDNSUpstreams = []string{
@@ -139,23 +134,12 @@ type SysNet interface {
 
 // IsFakeIP 判断地址是否位于 mihomo/Clash 默认 fake-ip 网段（IPv4 198.18.0.0/15 或 IPv6 fc00::/18）。
 func IsFakeIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return false
-	}
-	addr = addr.Unmap()
-	if addr.Is4() {
-		return fakeIPPrefix.Contains(addr)
-	}
-	return fakeIPv6Prefix.Contains(addr)
+	return ipclass.IsFakeIP(addr)
 }
 
 // IsCGNAT 判断地址是否位于 RFC 6598 运营商级 NAT 地址段（100.64.0.0/10）。
 func IsCGNAT(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return false
-	}
-	addr = addr.Unmap()
-	return addr.Is4() && cgnatPrefix.Contains(addr)
+	return ipclass.IsCGNAT(addr)
 }
 
 // IsPrivateIPv4 判断地址是否为 RFC 1918 私网 IPv4 地址。
@@ -176,22 +160,12 @@ func IsULA(addr netip.Addr) bool {
 	return addr.Is6() && addr.IsPrivate()
 }
 
-// IsPublicGlobalIP 判断地址是否适合写入公网 DNS 记录（拒绝私网、链路本地、回环、多播、ULA、CGNAT、fake-ip）。
+// IsPublicGlobalIP 判断地址是否适合写入公网 DNS 记录（统一委托 internal/netx/ipclass）。
 func IsPublicGlobalIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return false
-	}
-	addr = addr.Unmap()
-	if !addr.IsGlobalUnicast() {
-		return false
-	}
-	if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
-		return false
-	}
-	if IsFakeIP(addr) || IsCGNAT(addr) {
-		return false
-	}
-	return true
+	return ipclass.Check(addr, ipclass.Options{
+		AllowDocumentation: true,
+		AllowIPv4Mapped:    true,
+	}) == nil
 }
 
 // ParseProcIfInet6 解析 Linux /proc/net/if_inet6 格式内容。
