@@ -134,6 +134,92 @@ func TestWithConsistentReadReturnsErrorWhenRetryLimitExhausted(t *testing.T) {
 	}
 }
 
+func TestWithConsistentReadCommitDuringSQLDoesNotRetryAndConservesTotals(t *testing.T) {
+	now := time.Date(2026, 12, 16, 1, 30, 0, 0, time.UTC)
+	svc, err := NewService(ServiceConfig{
+		DBPath: filepath.Join(t.TempDir(), "traffic.db"),
+		Clock:  func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Stop()
+
+	ctx := context.Background()
+	instID := "inst-seqlock-after-pin"
+	instDTO := &mihomo.InstanceDTO{ID: instID, Name: "inst-after-pin", Enabled: true, CollectTraffic: true}
+
+	rtStore := svc.Realtime()
+	buf := buffer.New()
+	upd := writer.TrafficUpdate{
+		Domain:      "sql-phase.example.com",
+		IP:          "192.0.2.55",
+		Chain:       "Proxy",
+		Chains:      []string{"NodeA", "Proxy"},
+		Rule:        "DOMAIN-SUFFIX",
+		RulePayload: "example.com",
+		SourceIP:    "192.168.1.55",
+		Upload:      1000,
+		Download:    2000,
+		Connections: writer.Int64Ptr(3),
+		TimestampMS: now.UnixMilli(),
+	}
+	buf.AddWithHook(instID, upd, func(u writer.TrafficUpdate) {
+		rtStore.RecordTraffic(instID, realtime.TrafficMeta{
+			Domain: u.Domain, IP: u.IP, SourceIP: u.SourceIP,
+			Chains: u.Chains, Rule: u.Rule, RulePayload: u.RulePayload,
+			Upload: u.Upload, Download: u.Download,
+		}, 3, u.TimestampMS)
+	})
+
+	// 在 WAL 钉住且 PinInstance 完成代数核对并绑定实时 epoch 之后、SQL 查询执行之前注入一次完整刷盘提交
+	// （含 ClearTraffic 与后续新到达的未刷盘流量）：查询必须 0 重试且精确返回钉住时刻的守恒总值 (1000, 2000, 3)。
+	flushed := false
+	svc.afterRealtimePinHook = func(gotInst string, _ int) {
+		if gotInst != instID || flushed {
+			return
+		}
+		flushed = true
+		out := buf.FlushWithHooks(ctx, svc.Writer(), instID, buffer.FlushHooks{
+			CommitLock: func() func() { return svc.BeginInstanceCommit(instID) },
+			OnTrafficCommitted: func(remaining []writer.TrafficUpdate) {
+				rtStore.ClearTraffic(instID)
+				for _, u := range remaining {
+					rtStore.RecordTraffic(instID, realtime.TrafficMeta{
+						Domain: u.Domain, IP: u.IP, SourceIP: u.SourceIP,
+						Chains: u.Chains, Rule: u.Rule, RulePayload: u.RulePayload,
+						Upload: u.Upload, Download: u.Download,
+					}, writer.NormalizeConnections(u.Connections), u.TimestampMS)
+				}
+			},
+		})
+		if !out.TrafficOK {
+			t.Errorf("injected flush failed: %v", out.TrafficErr)
+		}
+		// 刷盘后新到达的流量写入新 epoch，不应污染正在执行 SQL 的旧一致性视图。
+		rtStore.RecordTraffic(instID, realtime.TrafficMeta{
+			Domain: "after-flush.example.com", IP: "198.51.100.55", SourceIP: "192.168.1.55",
+			Chains: []string{"Proxy"}, Rule: "MATCH", Upload: 500, Download: 600,
+		}, 1, now.UnixMilli())
+	}
+	defer func() { svc.afterRealtimePinHook = nil }()
+
+	sum, err := svc.GetSummary(ctx, instDTO, query.TimeRange{})
+	if err != nil {
+		t.Fatalf("GetSummary failed: %v", err)
+	}
+	if !flushed {
+		t.Fatal("expected afterRealtimePinHook to fire")
+	}
+	if retries := svc.consistentReadRetries.Load(); retries != 0 {
+		t.Fatalf("commit after realtime pin must NOT trigger retry, got retries=%d", retries)
+	}
+	if sum.TotalUpload != 1000 || sum.TotalDownload != 2000 || sum.TotalConnections != 3 {
+		t.Fatalf("pinned epoch read not conserved: got (%d, %d, %d), want exact (1000, 2000, 3)",
+			sum.TotalUpload, sum.TotalDownload, sum.TotalConnections)
+	}
+}
+
 func TestBatchBufferEvictionSyncsRealtimeSummaryWithDB(t *testing.T) {
 	now := time.Date(2026, 12, 15, 15, 0, 0, 0, time.UTC)
 	svc, err := NewService(ServiceConfig{

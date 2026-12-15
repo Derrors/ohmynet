@@ -269,8 +269,10 @@ func (s *Service) UpdateConfig(next Config) Config {
 	s.cfgMu.Lock()
 	oldDir := s.cfg.MMDBDir
 	oldMode := s.cfg.Mode
+	if !downloadConfigEqual(s.cfg, norm) {
+		s.cfgGen++
+	}
 	s.cfg = norm
-	s.cfgGen++
 	s.cfgMu.Unlock()
 
 	if norm.Mode == ModeLocal {
@@ -366,20 +368,39 @@ func (s *Service) targetIPChecker() func(netip.Addr) error {
 	return ipclass.CheckPublic
 }
 
+func downloadConfigEqual(a, b Config) bool {
+	return a.MMDBDir == b.MMDBDir &&
+		a.DownloadSource == b.DownloadSource &&
+		a.CustomCityURL == b.CustomCityURL &&
+		a.CustomASNURL == b.CustomASNURL &&
+		a.CustomCountryURL == b.CustomCountryURL &&
+		a.MaxMindAccountID == b.MaxMindAccountID &&
+		a.MaxMindLicenseKeySecretID == b.MaxMindLicenseKeySecretID
+}
+
 // buildSafeCheckRedirect 为 GeoIP 在线查询和 MMDB 下载构造安全的重定向校验回调：
 //   - 限制最大重定向跳数；
-//   - 禁止 HTTPS 降级到 HTTP（以及 httpsOnly=true 时的任何非 HTTPS 跳转）及非 http/https 协议；
+//   - 禁止任何跳从 HTTPS 降级到 HTTP（覆盖 HTTP -> HTTPS -> HTTP 跳转链，以及 httpsOnly=true 时的任何非 HTTPS 跳转）；
 //   - 禁止在跳转 URL 中内嵌 userinfo，同时允许对象存储预签名查询参数；
 //   - 剥离所有凭据请求头（Authorization / Proxy-Authorization / Cookie），防止凭据泄漏到跳转目标；
 //   - 目标 IP 仍由底层 GuardedDialContext 逐跳按统一公网分类校验。
 func buildSafeCheckRedirect(origScheme string, httpsOnly bool) func(req *http.Request, via []*http.Request) error {
-	requireHTTPS := httpsOnly || strings.EqualFold(origScheme, "https")
+	baseRequireHTTPS := httpsOnly || strings.EqualFold(origScheme, "https")
 	return func(req *http.Request, via []*http.Request) error {
 		if len(via) >= maxHTTPRedirects {
 			return fmt.Errorf("stopped after %d redirects", maxHTTPRedirects)
 		}
 		if req == nil || req.URL == nil {
 			return errors.New("redirect target URL is empty")
+		}
+		requireHTTPS := baseRequireHTTPS
+		if !requireHTTPS {
+			for _, prev := range via {
+				if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") {
+					requireHTTPS = true
+					break
+				}
+			}
 		}
 		if err := validateRedirectURL(req.URL.String(), requireHTTPS); err != nil {
 			return err

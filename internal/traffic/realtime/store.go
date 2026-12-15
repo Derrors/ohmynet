@@ -74,9 +74,9 @@ type domainDelta struct {
 	totalDownload    int64
 	totalConnections int64
 	lastSeen         string
-	ips              map[string]struct{}
-	rules            map[string]struct{}
-	chains           map[string]struct{}
+	ips              map[string]int64
+	rules            map[string]int64
+	chains           map[string]int64
 }
 
 type ipDelta struct {
@@ -85,12 +85,12 @@ type ipDelta struct {
 	totalDownload    int64
 	totalConnections int64
 	lastSeen         string
-	domains          map[string]struct{}
-	chains           map[string]struct{}
-	rules            map[string]struct{}
+	domains          map[string]int64
+	chains           map[string]int64
+	rules            map[string]int64
 }
 
-type instanceDeltas struct {
+type trafficEpoch struct {
 	summary            summaryDelta
 	minutes            map[string]*minuteBucket
 	domains            map[string]*domainDelta
@@ -103,11 +103,19 @@ type instanceDeltas struct {
 	totalDeviceIPs     int
 	rules              map[string]*ruleDelta
 	ruleChains         map[string]*ruleChainDelta
-	countries          map[string]*countryDelta
 }
 
-func newInstanceDeltas() *instanceDeltas {
-	return &instanceDeltas{
+type countryEpoch struct {
+	countries map[string]*countryDelta
+}
+
+type instanceDeltas struct {
+	*trafficEpoch
+	*countryEpoch
+}
+
+func newTrafficEpoch() *trafficEpoch {
+	return &trafficEpoch{
 		minutes:       make(map[string]*minuteBucket),
 		domains:       make(map[string]*domainDelta),
 		ips:           make(map[string]*ipDelta),
@@ -117,7 +125,19 @@ func newInstanceDeltas() *instanceDeltas {
 		deviceIPs:     make(map[string]map[string]*ipDelta),
 		rules:         make(map[string]*ruleDelta),
 		ruleChains:    make(map[string]*ruleChainDelta),
-		countries:     make(map[string]*countryDelta),
+	}
+}
+
+func newCountryEpoch() *countryEpoch {
+	return &countryEpoch{
+		countries: make(map[string]*countryDelta),
+	}
+}
+
+func newInstanceDeltas() *instanceDeltas {
+	return &instanceDeltas{
+		trafficEpoch: newTrafficEpoch(),
+		countryEpoch: newCountryEpoch(),
 	}
 }
 
@@ -247,15 +267,16 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 	s.pruneOldBucketsLocked(inst.minutes, tsMS)
 
 	// Domain
+	weight := meta.Upload + meta.Download
 	if meta.Domain != "" {
 		dd := inst.domains[meta.Domain]
 		isNew := dd == nil
 		if isNew {
 			dd = &domainDelta{
 				domain: meta.Domain,
-				ips:    make(map[string]struct{}),
-				rules:  make(map[string]struct{}),
-				chains: make(map[string]struct{}),
+				ips:    make(map[string]int64),
+				rules:  make(map[string]int64),
+				chains: make(map[string]int64),
 			}
 			inst.domains[meta.Domain] = dd
 		}
@@ -263,9 +284,9 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 		dd.totalDownload += meta.Download
 		dd.totalConnections += connections
 		dd.lastSeen = iso
-		addCappedSet(dd.ips, meta.IP, lim.maxNestedSetEntries)
-		addCappedSet(dd.rules, ruleName, lim.maxNestedSetEntries)
-		addCappedSet(dd.chains, fullChain, lim.maxNestedSetEntries)
+		addCappedRefSet(dd.ips, meta.IP, weight, lim.maxNestedSetEntries)
+		addCappedRefSet(dd.rules, ruleName, weight, lim.maxNestedSetEntries)
+		addCappedRefSet(dd.chains, fullChain, weight, lim.maxNestedSetEntries)
 		if isNew && len(inst.domains) > lim.maxDomains {
 			evictMap(inst.domains, lim.maxDomains, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
 		}
@@ -278,9 +299,9 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 		if isNew {
 			id = &ipDelta{
 				ip:      meta.IP,
-				domains: make(map[string]struct{}),
-				chains:  make(map[string]struct{}),
-				rules:   make(map[string]struct{}),
+				domains: make(map[string]int64),
+				chains:  make(map[string]int64),
+				rules:   make(map[string]int64),
 			}
 			inst.ips[meta.IP] = id
 		}
@@ -288,9 +309,9 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 		id.totalDownload += meta.Download
 		id.totalConnections += connections
 		id.lastSeen = iso
-		addCappedSet(id.domains, meta.Domain, lim.maxNestedSetEntries)
-		addCappedSet(id.chains, fullChain, lim.maxNestedSetEntries)
-		addCappedSet(id.rules, ruleName, lim.maxNestedSetEntries)
+		addCappedRefSet(id.domains, meta.Domain, weight, lim.maxNestedSetEntries)
+		addCappedRefSet(id.chains, fullChain, weight, lim.maxNestedSetEntries)
+		addCappedRefSet(id.rules, ruleName, weight, lim.maxNestedSetEntries)
 		if isNew && len(inst.ips) > lim.maxIPs {
 			evictMap(inst.ips, lim.maxIPs, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
 		}
@@ -372,9 +393,9 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 			if isNewInner {
 				dd = &domainDelta{
 					domain: meta.Domain,
-					ips:    make(map[string]struct{}),
-					rules:  make(map[string]struct{}),
-					chains: make(map[string]struct{}),
+					ips:    make(map[string]int64),
+					rules:  make(map[string]int64),
+					chains: make(map[string]int64),
 				}
 				sub[meta.Domain] = dd
 				inst.totalDeviceDomains++
@@ -383,9 +404,9 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 			dd.totalDownload += meta.Download
 			dd.totalConnections += connections
 			dd.lastSeen = iso
-			addCappedSet(dd.ips, meta.IP, lim.maxNestedSetEntries)
-			addCappedSet(dd.rules, ruleName, lim.maxNestedSetEntries)
-			addCappedSet(dd.chains, fullChain, lim.maxNestedSetEntries)
+			addCappedRefSet(dd.ips, meta.IP, weight, lim.maxNestedSetEntries)
+			addCappedRefSet(dd.rules, ruleName, weight, lim.maxNestedSetEntries)
+			addCappedRefSet(dd.chains, fullChain, weight, lim.maxNestedSetEntries)
 
 			if isNewOuter && len(inst.deviceDomains) > lim.maxDeviceSources {
 				removed := evictOuterMap(inst.deviceDomains, lim.maxDeviceSources, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
@@ -418,9 +439,9 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 			if isNewInner {
 				id = &ipDelta{
 					ip:      meta.IP,
-					domains: make(map[string]struct{}),
-					chains:  make(map[string]struct{}),
-					rules:   make(map[string]struct{}),
+					domains: make(map[string]int64),
+					chains:  make(map[string]int64),
+					rules:   make(map[string]int64),
 				}
 				sub[meta.IP] = id
 				inst.totalDeviceIPs++
@@ -429,9 +450,9 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 			id.totalDownload += meta.Download
 			id.totalConnections += connections
 			id.lastSeen = iso
-			addCappedSet(id.domains, meta.Domain, lim.maxNestedSetEntries)
-			addCappedSet(id.chains, fullChain, lim.maxNestedSetEntries)
-			addCappedSet(id.rules, ruleName, lim.maxNestedSetEntries)
+			addCappedRefSet(id.domains, meta.Domain, weight, lim.maxNestedSetEntries)
+			addCappedRefSet(id.chains, fullChain, weight, lim.maxNestedSetEntries)
+			addCappedRefSet(id.rules, ruleName, weight, lim.maxNestedSetEntries)
 
 			if isNewOuter && len(inst.deviceIPs) > lim.maxDeviceSources {
 				removed := evictOuterMap(inst.deviceIPs, lim.maxDeviceSources, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
@@ -540,31 +561,22 @@ func (s *Store) ClearTrafficDimensions(instanceID string) {
 }
 
 // ClearTraffic 清空实例的全部流量未刷盘增量（刷盘成功后调用）。
+// 通过整体替换 trafficEpoch 实现 O(1) 隔离：已通过 PinInstance 钉住旧 epoch 的并发慢查询
+// 继续读取不可变的旧视图，既不阻塞写路径，也不会因并发刷盘发生撕裂或被迫重试。
 func (s *Store) ClearTraffic(instanceID string) {
 	s.mu.Lock()
 	if inst := s.byInstance[instanceID]; inst != nil {
-		inst.summary = summaryDelta{}
-		inst.minutes = make(map[string]*minuteBucket)
-		inst.domains = make(map[string]*domainDelta)
-		inst.ips = make(map[string]*ipDelta)
-		inst.proxies = make(map[string]*proxyDelta)
-		inst.devices = make(map[string]*deviceDelta)
-		inst.deviceDomains = make(map[string]map[string]*domainDelta)
-		inst.totalDeviceDomains = 0
-		inst.deviceIPs = make(map[string]map[string]*ipDelta)
-		inst.totalDeviceIPs = 0
-		inst.rules = make(map[string]*ruleDelta)
-		inst.ruleChains = make(map[string]*ruleChainDelta)
+		inst.trafficEpoch = newTrafficEpoch()
 	}
 	s.mu.Unlock()
 	s.notifyCleared(instanceID)
 }
 
-// ClearCountries 清空实例的国家维度未刷盘增量并触发通知。
+// ClearCountries 清空实例的国家维度未刷盘增量并触发通知（O(1) 替换 countryEpoch 隔离已钉住读视图）。
 func (s *Store) ClearCountries(instanceID string) {
 	s.mu.Lock()
 	if inst := s.byInstance[instanceID]; inst != nil {
-		inst.countries = make(map[string]*countryDelta)
+		inst.countryEpoch = newCountryEpoch()
 	}
 	s.mu.Unlock()
 	s.notifyCleared(instanceID)
@@ -640,11 +652,15 @@ func (s *Store) SubtractTrafficBatch(instanceID string, deltas []TrafficDelta) {
 			Chains:      chains,
 		})
 
+		weight := meta.Upload + meta.Download
 		if meta.Domain != "" {
 			if dd := inst.domains[meta.Domain]; dd != nil {
 				dd.totalUpload = subClamp(dd.totalUpload, meta.Upload)
 				dd.totalDownload = subClamp(dd.totalDownload, meta.Download)
 				dd.totalConnections = subClamp(dd.totalConnections, conns)
+				subRefSet(dd.ips, meta.IP, weight)
+				subRefSet(dd.rules, ruleName, weight)
+				subRefSet(dd.chains, fullChain, weight)
 				if dd.totalUpload == 0 && dd.totalDownload == 0 {
 					delete(inst.domains, meta.Domain)
 				}
@@ -656,6 +672,9 @@ func (s *Store) SubtractTrafficBatch(instanceID string, deltas []TrafficDelta) {
 				id.totalUpload = subClamp(id.totalUpload, meta.Upload)
 				id.totalDownload = subClamp(id.totalDownload, meta.Download)
 				id.totalConnections = subClamp(id.totalConnections, conns)
+				subRefSet(id.domains, meta.Domain, weight)
+				subRefSet(id.chains, fullChain, weight)
+				subRefSet(id.rules, ruleName, weight)
 				if id.totalUpload == 0 && id.totalDownload == 0 {
 					delete(inst.ips, meta.IP)
 				}
@@ -706,6 +725,9 @@ func (s *Store) SubtractTrafficBatch(instanceID string, deltas []TrafficDelta) {
 						dd.totalUpload = subClamp(dd.totalUpload, meta.Upload)
 						dd.totalDownload = subClamp(dd.totalDownload, meta.Download)
 						dd.totalConnections = subClamp(dd.totalConnections, conns)
+						subRefSet(dd.ips, meta.IP, weight)
+						subRefSet(dd.rules, ruleName, weight)
+						subRefSet(dd.chains, fullChain, weight)
 						if dd.totalUpload == 0 && dd.totalDownload == 0 {
 							delete(sub, meta.Domain)
 							if inst.totalDeviceDomains > 0 {
@@ -724,6 +746,9 @@ func (s *Store) SubtractTrafficBatch(instanceID string, deltas []TrafficDelta) {
 						id.totalUpload = subClamp(id.totalUpload, meta.Upload)
 						id.totalDownload = subClamp(id.totalDownload, meta.Download)
 						id.totalConnections = subClamp(id.totalConnections, conns)
+						subRefSet(id.domains, meta.Domain, weight)
+						subRefSet(id.chains, fullChain, weight)
+						subRefSet(id.rules, ruleName, weight)
 						if id.totalUpload == 0 && id.totalDownload == 0 {
 							delete(sub, meta.IP)
 							if inst.totalDeviceIPs > 0 {
@@ -741,9 +766,47 @@ func (s *Store) SubtractTrafficBatch(instanceID string, deltas []TrafficDelta) {
 }
 
 // InstanceView 为指定实例在 Store 读锁保护下的零拷贝只读视图，
-// 仅允许在 WithInstanceRead 回调内部使用，避免为查询深拷贝全量实时增量。
+// 仅允许在 WithInstanceRead 或 PinnedInstance.WithRead 回调内部使用，避免为查询深拷贝全量实时增量。
 type InstanceView struct {
 	inst *instanceDeltas
+}
+
+// PinnedInstance 表示与某次一致性读绑定的实例 epoch 句柄。
+// PinInstance 在持有 Store 读锁时立即执行调用方的代数校验并抓取当前 epoch 指针（O(1)、零拷贝），
+// 后续即使在 SQL 查询期间发生刷盘提交（ClearTraffic/ClearCountries 替换为新 epoch），
+// 已钉住的旧 epoch 保持不可变并与同一 SQLite WAL 读事务严格一致。
+type PinnedInstance struct {
+	store *Store
+	view  *instanceDeltas
+}
+
+// PinInstance 获取 Store 读锁并立即调用 verify（用于 seqlock 提交代核对）；
+// 若 verify 返回 false 则立即释放读锁并返回 false，否则返回绑定当前 epoch 的零拷贝句柄。
+func (s *Store) PinInstance(instanceID string, verify func() bool) (PinnedInstance, bool) {
+	s.mu.RLock()
+	if verify != nil && !verify() {
+		s.mu.RUnlock()
+		return PinnedInstance{}, false
+	}
+	var snap *instanceDeltas
+	if inst := s.byInstance[instanceID]; inst != nil {
+		snap = &instanceDeltas{
+			trafficEpoch: inst.trafficEpoch,
+			countryEpoch: inst.countryEpoch,
+		}
+	}
+	s.mu.RUnlock()
+	return PinnedInstance{store: s, view: snap}, true
+}
+
+// WithRead 在 Store 读锁保护下读取已钉住的实例 epoch 视图。
+func (p *PinnedInstance) WithRead(fn func(v *InstanceView)) {
+	if p == nil || p.store == nil || fn == nil {
+		return
+	}
+	p.store.mu.RLock()
+	defer p.store.mu.RUnlock()
+	fn(&InstanceView{inst: p.view})
 }
 
 // WithInstanceRead 持有 Store 读锁并向回调提供指定实例的零拷贝只读视图；

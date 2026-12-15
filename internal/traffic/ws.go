@@ -832,7 +832,7 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 	includeRT := s.svc.repo.Router().ShouldIncludeRealtime(tr)
 
 	var summary realtime.StatsSummary
-	buildErr := s.svc.withConsistentRead(qCtx, inst.ID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error {
+	buildErr := s.svc.withConsistentRead(qCtx, inst.ID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		local := realtime.StatsSummary{
 			Instance: &realtime.InstanceSummaryInfo{
 				ID:             inst.ID,
@@ -1007,7 +1007,7 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 		if includeRT && rt != nil {
 			nowClock := s.svc.clock()
 			nowMS := nowClock.UTC().UnixMilli()
-			rt.WithInstanceRead(inst.ID, func(v *realtime.InstanceView) {
+			rt.WithRead(func(v *realtime.InstanceView) {
 				if hasSumTotals {
 					up, down, conns := v.SummaryDelta()
 					sumTotals.TotalUpload += up

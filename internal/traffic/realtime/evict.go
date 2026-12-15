@@ -56,17 +56,33 @@ func defaultStoreLimits(maxMinutes int) storeLimits {
 	}
 }
 
-func addCappedSet(m map[string]struct{}, key string, maxEntries int) {
-	if key == "" {
+func addCappedRefSet(m map[string]int64, key string, weight int64, maxEntries int) {
+	if key == "" || weight <= 0 {
 		return
 	}
-	if _, exists := m[key]; exists {
+	if cur, exists := m[key]; exists {
+		m[key] = cur + weight
 		return
 	}
 	if maxEntries > 0 && len(m) >= maxEntries {
 		return
 	}
-	m[key] = struct{}{}
+	m[key] = weight
+}
+
+func subRefSet(m map[string]int64, key string, weight int64) {
+	if key == "" || weight <= 0 {
+		return
+	}
+	cur, exists := m[key]
+	if !exists {
+		return
+	}
+	if cur <= weight {
+		delete(m, key)
+		return
+	}
+	m[key] = cur - weight
 }
 
 // PruneIfNeeded 检查所有维度内存表容量上限，超限时淘汰按总流量排序最低的 25%（分钟桶淘汰最旧键）。

@@ -157,6 +157,7 @@ type Service struct {
 	commitStatesMu        sync.Mutex
 	commitStates          map[string]*instanceCommitState
 	afterReadTxPinHook    func(instanceID string, attempt int)
+	afterRealtimePinHook  func(instanceID string, attempt int)
 	consistentReadRetries atomic.Int64
 
 	// ownDomainsMu 缓存当前已启用 Exposure 的自有服务域名集合（M3d §3 / M6），
@@ -356,12 +357,13 @@ func (s *Service) withReadTx(ctx context.Context, fn func(qCtx context.Context, 
 
 // withConsistentRead 在不阻塞任何刷盘写入的前提下，获取指定实例在 SQLite WAL 只读事务
 // 与 RealtimeStore 内存视图之间严格一致的读视图；读事务在 fn 返回后立即释放。
-// 若读取与实时合并期间发生提交，最多重试 maxConsistentReadRetries 次，耗尽时返回明确错误。
+// 代数核对在 WAL 钉住后拿到实时读锁时立即执行并绑定零拷贝 epoch，因此后续 SQL 查询耗时
+// 与并发刷盘互不干扰；仅在 WAL 钉住到获取实时读锁的极短窗口内遇到提交才重试（最多 16 次）。
 func (s *Service) withConsistentRead(
 	ctx context.Context,
 	instanceID string,
 	includeRT bool,
-	fn func(qCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error,
+	fn func(qCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error,
 ) error {
 	if !includeRT {
 		return s.withReadTx(ctx, func(qCtx context.Context, txRepo *query.Repository) error {
@@ -400,24 +402,30 @@ func (s *Service) withConsistentRead(
 			hook(instanceID, attempt)
 		}
 
-		err = fn(qCtx, s.repo.WithReadTx(tx), s.realtime)
-		_ = tx.Rollback()
-		if err != nil {
-			return err
-		}
-
-		gen2 := st.gen.Load()
-		if gen2 == gen1 {
-			return nil
-		}
-
-		// 查询或实时合并期间恰好发生一次提交，丢弃本次结果并在提交窗口结束后重试。
-		s.consistentReadRetries.Add(1)
-		if gen2&1 == 1 {
-			if err := st.waitCommitDone(qCtx); err != nil {
-				return err
+		var gen2 uint64
+		pinned, ok := s.realtime.PinInstance(instanceID, func() bool {
+			gen2 = st.gen.Load()
+			return gen2 == gen1
+		})
+		if !ok {
+			_ = tx.Rollback()
+			// WAL 钉住到获取实时读锁的极短窗口内发生了提交，丢弃空事务并在提交结束后立即重试（不浪费任何 SQL）。
+			s.consistentReadRetries.Add(1)
+			if gen2&1 == 1 {
+				if err := st.waitCommitDone(qCtx); err != nil {
+					return err
+				}
 			}
+			continue
 		}
+
+		if hook := s.afterRealtimePinHook; hook != nil {
+			hook(instanceID, attempt)
+		}
+
+		err = fn(qCtx, s.repo.WithReadTx(tx), &pinned)
+		_ = tx.Rollback()
+		return err
 	}
 	return fmt.Errorf("%w after %d attempts", ErrConsistentReadExhausted, maxConsistentReadRetries)
 }
@@ -972,7 +980,7 @@ func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr q
 		todayDown   int64
 	)
 
-	if err := s.withConsistentRead(qCtx, inst.ID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error {
+	if err := s.withConsistentRead(qCtx, inst.ID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		dbSum, err := txRepo.GetSummary(txCtx, inst.ID, tr.Start, tr.End)
 		if err != nil {
 			return err
@@ -1005,7 +1013,7 @@ func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr q
 
 		if includeRT && rt != nil {
 			now := s.clock()
-			rt.WithInstanceRead(inst.ID, func(v *realtime.InstanceView) {
+			rt.WithRead(func(v *realtime.InstanceView) {
 				up, down, conns := v.SummaryDelta()
 				dbSum.TotalUpload += up
 				dbSum.TotalDownload += down
@@ -1097,13 +1105,15 @@ func (s *Service) GetDomainsPaginated(ctx context.Context, instanceID string, tr
 
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	var res realtime.PaginatedDomainStats
-	if err := s.withConsistentRead(qCtx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error {
+	if err := s.withConsistentRead(qCtx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		dbRes, err := txRepo.GetDomainStatsPaginated(txCtx, instanceID, opts, tr.Start, tr.End)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			res = rt.MergeDomainsPage(instanceID, dbRes, opts)
+			rt.WithRead(func(v *realtime.InstanceView) {
+				res = v.MergeDomainsPage(dbRes, opts)
+			})
 			return nil
 		}
 		res = dbRes
@@ -1124,13 +1134,16 @@ func (s *Service) GetDomainsPaginated(ctx context.Context, instanceID string, tr
 func (s *Service) GetIPsPaginated(ctx context.Context, instanceID string, tr query.TimeRange, opts realtime.PageOptions) (realtime.PaginatedIPStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	var out realtime.PaginatedIPStats
-	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error {
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		dbRes, err := txRepo.GetIPStatsPaginated(txCtx, instanceID, opts, tr.Start, tr.End)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			merged := rt.MergeIPsPage(instanceID, dbRes, opts)
+			var merged realtime.PaginatedIPStats
+			rt.WithRead(func(v *realtime.InstanceView) {
+				merged = v.MergeIPsPage(dbRes, opts)
+			})
 			merged.Data = txRepo.PopulateGeoIPs(txCtx, merged.Data)
 			out = merged
 			return nil
@@ -1147,13 +1160,15 @@ func (s *Service) GetIPsPaginated(ctx context.Context, instanceID string, tr que
 func (s *Service) GetProxyStats(ctx context.Context, instanceID string, tr query.TimeRange) ([]realtime.ProxyStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	var out []realtime.ProxyStats
-	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error {
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		base, err := txRepo.GetProxyStats(txCtx, instanceID, tr.Start, tr.End)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			out = mergeProxyStatsFirstHop(rt.MergeProxies(instanceID, base))
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = mergeProxyStatsFirstHop(v.MergeProxies(base))
+			})
 			return nil
 		}
 		out = base
@@ -1171,13 +1186,15 @@ func (s *Service) GetProxyDomains(ctx context.Context, instanceID, chain string,
 
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	var out []realtime.DomainStats
-	if err := s.withConsistentRead(qCtx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error {
+	if err := s.withConsistentRead(qCtx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		base, err := txRepo.GetProxyDomains(txCtx, instanceID, chain, limit, tr.Start, tr.End)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			out = rt.MergeProxyDomains(instanceID, chain, base, limit)
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = v.MergeProxyDomains(chain, base, limit)
+			})
 			return nil
 		}
 		out = base
@@ -1193,13 +1210,17 @@ func (s *Service) GetProxyDomains(ctx context.Context, instanceID, chain string,
 func (s *Service) GetProxyIPs(ctx context.Context, instanceID, chain string, tr query.TimeRange, limit int) ([]realtime.IPStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	var out []realtime.IPStats
-	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error {
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		base, err := txRepo.GetProxyIPs(txCtx, instanceID, chain, limit, tr.Start, tr.End)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			out = txRepo.PopulateGeoIPs(txCtx, rt.MergeProxyIPs(instanceID, chain, base, limit))
+			var merged []realtime.IPStats
+			rt.WithRead(func(v *realtime.InstanceView) {
+				merged = v.MergeProxyIPs(chain, base, limit)
+			})
+			out = txRepo.PopulateGeoIPs(txCtx, merged)
 			return nil
 		}
 		out = base
@@ -1214,13 +1235,15 @@ func (s *Service) GetProxyIPs(ctx context.Context, instanceID, chain string, tr 
 func (s *Service) GetRuleStats(ctx context.Context, instanceID string, tr query.TimeRange) ([]realtime.RuleStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	var out []realtime.RuleStats
-	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error {
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		base, err := txRepo.GetRuleStats(txCtx, instanceID, tr.Start, tr.End)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			out = rt.MergeRules(instanceID, base)
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = v.MergeRules(base)
+			})
 			return nil
 		}
 		out = base
@@ -1238,13 +1261,15 @@ func (s *Service) GetRuleDomains(ctx context.Context, instanceID, rule string, t
 
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	var out []realtime.DomainStats
-	if err := s.withConsistentRead(qCtx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error {
+	if err := s.withConsistentRead(qCtx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		base, err := txRepo.GetRuleDomains(txCtx, instanceID, rule, limit, tr.Start, tr.End)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			out = rt.MergeRuleDomains(instanceID, rule, base, limit)
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = v.MergeRuleDomains(rule, base, limit)
+			})
 			return nil
 		}
 		out = base
@@ -1260,13 +1285,17 @@ func (s *Service) GetRuleDomains(ctx context.Context, instanceID, rule string, t
 func (s *Service) GetRuleIPs(ctx context.Context, instanceID, rule string, tr query.TimeRange, limit int) ([]realtime.IPStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	var out []realtime.IPStats
-	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rtSnap *realtime.Store) error {
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		base, err := txRepo.GetRuleIPs(txCtx, instanceID, rule, limit, tr.Start, tr.End)
 		if err != nil {
 			return err
 		}
-		if includeRT && rtSnap != nil {
-			out = txRepo.PopulateGeoIPs(txCtx, rtSnap.MergeRuleIPs(instanceID, rule, base, limit))
+		if includeRT && rt != nil {
+			var merged []realtime.IPStats
+			rt.WithRead(func(v *realtime.InstanceView) {
+				merged = v.MergeRuleIPs(rule, base, limit)
+			})
+			out = txRepo.PopulateGeoIPs(txCtx, merged)
 			return nil
 		}
 		out = base
@@ -1281,10 +1310,12 @@ func (s *Service) GetRuleIPs(ctx context.Context, instanceID, rule string, tr qu
 func (s *Service) GetRuleChainFlow(ctx context.Context, instanceID, rule string, tr query.TimeRange) (realtime.RuleChainFlow, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	var out realtime.RuleChainFlow
-	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rtSnap *realtime.Store) error {
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		var rtRows []realtime.RuleChainRow
-		if includeRT && rtSnap != nil {
-			rtRows = rtSnap.RuleChainDeltas(instanceID)
+		if includeRT && rt != nil {
+			rt.WithRead(func(v *realtime.InstanceView) {
+				rtRows = v.RuleChainDeltas()
+			})
 		}
 		var err error
 		out, err = txRepo.GetRuleChainFlow(txCtx, instanceID, rule, tr.Start, tr.End, rtRows)
@@ -1299,10 +1330,12 @@ func (s *Service) GetRuleChainFlow(ctx context.Context, instanceID, rule string,
 func (s *Service) GetAllRuleChainFlows(ctx context.Context, instanceID string, tr query.TimeRange) (realtime.RuleChainFlowAll, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	var out realtime.RuleChainFlowAll
-	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rtSnap *realtime.Store) error {
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		var rtRows []realtime.RuleChainRow
-		if includeRT && rtSnap != nil {
-			rtRows = rtSnap.RuleChainDeltas(instanceID)
+		if includeRT && rt != nil {
+			rt.WithRead(func(v *realtime.InstanceView) {
+				rtRows = v.RuleChainDeltas()
+			})
 		}
 		var err error
 		out, err = txRepo.GetAllRuleChainFlows(txCtx, instanceID, tr.Start, tr.End, rtRows)
@@ -1317,13 +1350,15 @@ func (s *Service) GetAllRuleChainFlows(ctx context.Context, instanceID string, t
 func (s *Service) GetCountryStats(ctx context.Context, instanceID string, tr query.TimeRange, limit int) ([]realtime.CountryStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	var out []realtime.CountryStats
-	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error {
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		base, err := txRepo.GetCountryStats(txCtx, instanceID, limit, tr.Start, tr.End)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			out = rt.MergeCountries(instanceID, base, limit)
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = v.MergeCountries(base, limit)
+			})
 			return nil
 		}
 		out = base
@@ -1338,13 +1373,15 @@ func (s *Service) GetCountryStats(ctx context.Context, instanceID string, tr que
 func (s *Service) GetDeviceStats(ctx context.Context, instanceID string, tr query.TimeRange, limit int) ([]realtime.DeviceStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	var out []realtime.DeviceStats
-	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error {
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		base, err := txRepo.GetDevices(txCtx, instanceID, limit, tr.Start, tr.End)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			out = rt.MergeDevices(instanceID, base, limit)
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = v.MergeDevices(base, limit)
+			})
 			return nil
 		}
 		out = base
@@ -1407,13 +1444,15 @@ func (s *Service) GetDeviceDomains(ctx context.Context, instanceID, sourceIP str
 
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	var out []realtime.DomainStats
-	if err := s.withConsistentRead(qCtx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error {
+	if err := s.withConsistentRead(qCtx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		base, err := txRepo.GetDeviceDomains(txCtx, instanceID, sourceIP, limit, tr.Start, tr.End)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			out = rt.MergeDeviceDomains(instanceID, sourceIP, base, limit)
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = v.MergeDeviceDomains(sourceIP, base, limit)
+			})
 			return nil
 		}
 		out = base
@@ -1429,13 +1468,17 @@ func (s *Service) GetDeviceDomains(ctx context.Context, instanceID, sourceIP str
 func (s *Service) GetDeviceIPs(ctx context.Context, instanceID, sourceIP string, tr query.TimeRange, limit int) ([]realtime.IPStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	var out []realtime.IPStats
-	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rtSnap *realtime.Store) error {
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		base, err := txRepo.GetDeviceIPs(txCtx, instanceID, sourceIP, limit, tr.Start, tr.End)
 		if err != nil {
 			return err
 		}
-		if includeRT && rtSnap != nil {
-			out = txRepo.PopulateGeoIPs(txCtx, rtSnap.MergeDeviceIPs(instanceID, sourceIP, base, limit))
+		if includeRT && rt != nil {
+			var merged []realtime.IPStats
+			rt.WithRead(func(v *realtime.InstanceView) {
+				merged = v.MergeDeviceIPs(sourceIP, base, limit)
+			})
+			out = txRepo.PopulateGeoIPs(txCtx, merged)
 			return nil
 		}
 		out = base
@@ -1479,13 +1522,16 @@ func (s *Service) RevokeUserIfTokenKeyChanged(userID, currentTokenKey string) in
 func (s *Service) GetTrafficTrend(ctx context.Context, instanceID string, tr query.TimeRange, minutes int) ([]realtime.TrafficTrendPoint, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
 	var out []realtime.TrafficTrendPoint
-	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error {
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		base, err := txRepo.GetTrafficTrend(txCtx, instanceID, minutes, tr.Start, tr.End)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			out = rt.MergeTrend(instanceID, base, minutes, 1, s.clock().UTC().UnixMilli(), 0)
+			nowMS := s.clock().UTC().UnixMilli()
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = v.MergeTrend(base, minutes, 1, nowMS, 0)
+			})
 			return nil
 		}
 		out = base
@@ -1511,13 +1557,16 @@ func (s *Service) GetTrafficTrendAggregated(
 		points          []realtime.TrafficTrendPoint
 		effectiveBucket int
 	)
-	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error {
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		base, effBucket, err := txRepo.GetTrafficTrendAggregated(txCtx, instanceID, minutes, bucketMinutes, tr.Start, tr.End, tzOffsetMinutes)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			base = rt.MergeTrend(instanceID, base, minutes, effBucket, s.clock().UTC().UnixMilli(), tzOffsetMinutes)
+			nowMS := s.clock().UTC().UnixMilli()
+			rt.WithRead(func(v *realtime.InstanceView) {
+				base = v.MergeTrend(base, minutes, effBucket, nowMS, tzOffsetMinutes)
+			})
 		}
 		points = base
 		effectiveBucket = effBucket

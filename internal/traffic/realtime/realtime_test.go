@@ -332,3 +332,62 @@ func TestRealtimeStoreAllSubMapsStrictlyBounded(t *testing.T) {
 	}
 	store.mu.RUnlock()
 }
+
+func TestSubtractTrafficBatchCleansNestedAssociationSets(t *testing.T) {
+	store := NewStore(60, nil)
+	ts1 := time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC).UnixMilli()
+	ts2 := time.Date(2026, 12, 16, 1, 1, 0, 0, time.UTC).UnixMilli()
+
+	// 同一个域名经历两条流量：
+	// m1 经 IP 192.0.2.1 / RuleA / ProxyA（合计 10+90=100B），随后被缓冲聚合后整条驱逐；
+	// m2 经 IP 198.51.100.2 / RuleB / ProxyB（合计 20+180=200B），保留。
+	store.RecordTraffic("inst-1", TrafficMeta{
+		Domain: "shared.example.com", IP: "192.0.2.1", SourceIP: "192.168.1.10",
+		Rule: "DOMAIN", RulePayload: "a.example.com", Chains: []string{"ProxyA"},
+		Upload: 4, Download: 36,
+	}, 1, ts1)
+	store.RecordTraffic("inst-1", TrafficMeta{
+		Domain: "shared.example.com", IP: "192.0.2.1", SourceIP: "192.168.1.10",
+		Rule: "DOMAIN", RulePayload: "a.example.com", Chains: []string{"ProxyA"},
+		Upload: 6, Download: 54,
+	}, 1, ts1)
+	store.RecordTraffic("inst-1", TrafficMeta{
+		Domain: "shared.example.com", IP: "198.51.100.2", SourceIP: "192.168.1.10",
+		Rule: "MATCH", Chains: []string{"ProxyB"},
+		Upload: 20, Download: 180,
+	}, 1, ts2)
+
+	// 模拟 BatchBuffer 聚合后一次性驱逐 m1 的汇总记录（up=10, down=90）。
+	store.SubtractTrafficBatch("inst-1", []TrafficDelta{{
+		Meta: TrafficMeta{
+			Domain: "shared.example.com", IP: "192.0.2.1", SourceIP: "192.168.1.10",
+			Rule: "DOMAIN", RulePayload: "a.example.com", Chains: []string{"ProxyA"},
+			Upload: 10, Download: 90,
+		},
+		Connections: 2,
+		TimestampMS: ts1,
+	}})
+
+	doms := store.MergeDomains("inst-1", nil, 10)
+	if len(doms) != 1 {
+		t.Fatalf("expected 1 surviving domain, got %+v", doms)
+	}
+	if doms[0].TotalUpload != 20 || doms[0].TotalDownload != 180 {
+		t.Fatalf("unexpected totals after subtraction: %+v", doms[0])
+	}
+	for _, ip := range doms[0].IPs {
+		if ip == "192.0.2.1" {
+			t.Fatalf("evicted IP 192.0.2.1 remained in domain nested IPs set: %v", doms[0].IPs)
+		}
+	}
+	for _, ch := range doms[0].Chains {
+		if ch == "ProxyA" {
+			t.Fatalf("evicted chain ProxyA remained in domain nested Chains set: %v", doms[0].Chains)
+		}
+	}
+	for _, rl := range doms[0].Rules {
+		if rl == "DOMAIN(a.example.com)" {
+			t.Fatalf("evicted rule remained in domain nested Rules set: %v", doms[0].Rules)
+		}
+	}
+}

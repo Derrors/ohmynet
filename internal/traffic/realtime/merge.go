@@ -1062,7 +1062,7 @@ func matchesOwnDomainSet(domain string, set map[string]struct{}) bool {
 	return ok
 }
 
-func setMatchesChain(chains map[string]struct{}, target string) bool {
+func setMatchesChain(chains map[string]int64, target string) bool {
 	if target == "" {
 		return true
 	}
@@ -1074,7 +1074,7 @@ func setMatchesChain(chains map[string]struct{}, target string) bool {
 	return false
 }
 
-func setToSlice(m map[string]struct{}) []string {
+func setToSlice(m map[string]int64) []string {
 	if len(m) == 0 {
 		return []string{}
 	}
@@ -1086,7 +1086,7 @@ func setToSlice(m map[string]struct{}) []string {
 	return out
 }
 
-func mergeStringSet(existing []string, extra map[string]struct{}) []string {
+func mergeStringSet(existing []string, extra map[string]int64) []string {
 	seen := make(map[string]struct{}, len(existing)+len(extra))
 	for _, s := range existing {
 		if s != "" {
@@ -1098,7 +1098,15 @@ func mergeStringSet(existing []string, extra map[string]struct{}) []string {
 			seen[s] = struct{}{}
 		}
 	}
-	return setToSlice(seen)
+	if len(seen) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func matchesIPSearch(ip string, domains []string, search string) bool {
@@ -1116,7 +1124,7 @@ func matchesIPSearch(ip string, domains []string, search string) bool {
 	return false
 }
 
-func matchesIPSearchSet(ip string, domains map[string]struct{}, search string) bool {
+func matchesIPSearchSet(ip string, domains map[string]int64, search string) bool {
 	if search == "" {
 		return true
 	}

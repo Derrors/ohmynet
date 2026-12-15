@@ -747,3 +747,137 @@ func TestGeoIPDownloadSingleflightRerunsOnMidflightConfigChange(t *testing.T) {
 		t.Fatalf("expected both config A and updated config B downloaded once, got hitsA=%d hitsB=%d", hitsA.Load(), hitsB.Load())
 	}
 }
+
+func TestGeoIPRedirectChainForbidsHTTPToHTTPSToHTTPDowngrade(t *testing.T) {
+	var finalHTTPHits atomic.Int32
+	var tlsSrv *httptest.Server
+	var httpSrv *httptest.Server
+
+	httpSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/start":
+			// 第一跳：HTTP -> HTTPS（允许升级）
+			http.Redirect(w, r, tlsSrv.URL+"/hop", http.StatusFound)
+		case "/final-downgrade":
+			// 第二跳降级目标：绝不应被访问
+			finalHTTPHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"country":"US","country_name":"United States"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer httpSrv.Close()
+
+	tlsSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hop" {
+			// 第二跳：HTTPS -> HTTP（降级必须被拦截）
+			http.Redirect(w, r, httpSrv.URL+"/final-downgrade", http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer tlsSrv.Close()
+
+	svc := NewService(ServiceOptions{
+		Config: Config{
+			Mode:         ModeOnline,
+			MMDBDir:      t.TempDir(),
+			OnlineAPIURL: httpSrv.URL + "/start",
+		},
+		NetMgr:            newHardeningNetMgr(),
+		OnlineMinInterval: 1 * time.Millisecond,
+	})
+	svc.SetCheckTargetIPForTest(func(netip.Addr) error { return nil })
+	svc.SetRootCAsForTest(certPoolForServer(tlsSrv))
+	defer svc.Close()
+
+	if loc := svc.Lookup(context.Background(), "8.8.8.8"); loc != nil {
+		t.Fatalf("expected HTTP->HTTPS->HTTP redirect chain rejected, got %+v", loc)
+	}
+	if got := finalHTTPHits.Load(); got != 0 {
+		t.Fatalf("downgraded HTTP endpoint must receive 0 hits, got %d", got)
+	}
+}
+
+func TestGeoIPDownloadSingleflightIgnoresNonDownloadConfigUpdates(t *testing.T) {
+	cityRaw := buildMinimalMMDBBytes()
+	var (
+		hits     atomic.Int32
+		entered  = make(chan struct{})
+		release  = make(chan struct{})
+		once     sync.Once
+		joinedCh = make(chan struct{}, 1)
+	)
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/city.mmdb" {
+			http.NotFound(w, r)
+			return
+		}
+		hits.Add(1)
+		once.Do(func() { close(entered) })
+		<-release
+		_, _ = w.Write(cityRaw)
+	}))
+	defer tlsSrv.Close()
+
+	dir := t.TempDir()
+	svc := NewService(ServiceOptions{
+		Config: Config{
+			Mode:           ModeLocalFirst,
+			MMDBDir:        dir,
+			DownloadSource: DownloadSourceCustom,
+			CustomCityURL:  tlsSrv.URL + "/city.mmdb",
+			OnlineAPIURL:   "https://api.example.com/v1",
+		},
+		NetMgr: newHardeningNetMgr(),
+	})
+	svc.SetCheckTargetIPForTest(func(netip.Addr) error { return nil })
+	svc.SetRootCAsForTest(certPoolForServer(tlsSrv))
+	svc.testOnDownloadJoin = func() {
+		select {
+		case joinedCh <- struct{}{}:
+		default:
+		}
+	}
+	defer svc.Close()
+
+	err1 := make(chan error, 1)
+	go func() {
+		_, err := svc.DownloadMMDB(context.Background())
+		err1 <- err
+	}()
+	<-entered
+
+	// 在途期间只修改与下载无关的配置项（Mode / OnlineAPIURL / AutoDownload）：不应触发重复下载。
+	svc.UpdateConfig(Config{
+		Mode:           ModeLocal,
+		MMDBDir:        dir,
+		DownloadSource: DownloadSourceCustom,
+		CustomCityURL:  tlsSrv.URL + "/city.mmdb",
+		OnlineAPIURL:   "https://api.example.com/v2",
+		AutoDownload:   true,
+	})
+
+	err2 := make(chan error, 1)
+	go func() {
+		_, err := svc.DownloadMMDB(context.Background())
+		err2 <- err
+	}()
+	select {
+	case <-joinedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second DownloadMMDB caller to join singleflight")
+	}
+	close(release)
+
+	if err := <-err1; err != nil {
+		t.Fatalf("download 1 failed: %v", err)
+	}
+	if err := <-err2; err != nil {
+		t.Fatalf("download 2 failed: %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("non-download config update must not trigger duplicate MMDB download, got hits=%d want 1", got)
+	}
+}
