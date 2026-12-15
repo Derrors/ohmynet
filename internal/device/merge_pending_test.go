@@ -14,6 +14,7 @@ import (
 // TestDiscoveryNeverOverwritesUserMaintainedFields 覆盖 M5 D1 / §7 #4 表格测试：
 // 先由用户手动编辑 name、kind、notes、ips、vendor，再执行各类来源发现，断言用户维护字段 100% 不变。
 func TestDiscoveryNeverOverwritesUserMaintainedFields(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name           string
 		obsSource      string
@@ -109,6 +110,7 @@ func TestDiscoveryNeverOverwritesUserMaintainedFields(t *testing.T) {
 
 // TestDiscoveryMergeRulesTTLConflictIPMoveAndRandomizedMAC 覆盖 D2/D3/D4/§3.2 全部核心合并规则。
 func TestDiscoveryMergeRulesTTLConflictIPMoveAndRandomizedMAC(t *testing.T) {
+	t.Parallel()
 	env := setupDeviceTestEnv(t)
 	ctx := context.Background()
 
@@ -328,6 +330,7 @@ func TestDiscoveryMergeRulesTTLConflictIPMoveAndRandomizedMAC(t *testing.T) {
 
 // TestPendingConfirmMergeIgnoreAndRBAC 覆盖 D3 待确认流转（确认、合并、忽略、取消忽略）与 HTTP RBAC。
 func TestPendingConfirmMergeIgnoreAndRBAC(t *testing.T) {
+	t.Parallel()
 	env := setupDeviceTestEnv(t)
 	ctx := context.Background()
 
@@ -446,6 +449,7 @@ func TestPendingConfirmMergeIgnoreAndRBAC(t *testing.T) {
 //  4. reset_model_auto 恢复从观测记录中识别的型号；
 //  5. 主机名优先级严格满足 mDNS > SSDP > PTR。
 func TestSmartPendingNamingModelExtractionKindInferenceAndD1Protection(t *testing.T) {
+	t.Parallel()
 	env := setupDeviceTestEnv(t)
 	ctx := context.Background()
 	t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
@@ -610,6 +614,7 @@ func TestSmartPendingNamingModelExtractionKindInferenceAndD1Protection(t *testin
 // 1. 未确认设备上用户实际修改了类型或名称后，后续自动发现不会覆盖；
 // 2. 仅编辑备注（或提交未变化的 name/kind）不会把未确认设备的 name_source/kind_source 误锁成 manual。
 func TestManualKindAndNameOnUnconfirmedDeviceNotOverwrittenByDiscovery(t *testing.T) {
+	t.Parallel()
 	env := setupDeviceTestEnv(t)
 	ctx := context.Background()
 	t0 := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)

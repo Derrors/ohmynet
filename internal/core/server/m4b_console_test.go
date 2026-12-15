@@ -18,6 +18,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/proxy"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 	"github.com/coder/websocket"
 
@@ -81,6 +82,7 @@ func doJSONReq(t *testing.T, baseURL, method, path, bearer string, body any) (*h
 //   - §6 #6: 响应字段白名单哨兵（server、password、uuid、upstream provider URL、controller secret 绝不出现）；
 //   - §6 #11: RBAC（viewer 可读、所有写接口 403；admin 正常操作）。
 func TestM4bConsoleFullStackWhitelistRBACLogsAndSelectApply(t *testing.T) {
+	t.Parallel()
 	const (
 		sentinelCtrlSecret  = "SENTINEL_CTRL_SECRET_9911"
 		sentinelNodeServer  = "203.0.113.88"
@@ -347,14 +349,7 @@ rules:
 	defer fakeCtrl.Close()
 
 	// 启动完整 ohmynet 测试栈（真实 HTTP server）
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(tmpDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap app: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("run migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(tmpDir, "pb_data"))
 
 	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
 		DataRootDir:    tmpDir,

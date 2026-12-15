@@ -34,11 +34,11 @@ import (
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 )
 
 type syncBuffer struct {
@@ -471,14 +471,7 @@ type exposureTestEnv struct {
 func newExposureTestEnv(t *testing.T) *exposureTestEnv {
 	t.Helper()
 	dir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap app: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("run migrations: %v", err)
-	}
+	app := pbtest.NewAppAt(t, dir)
 
 	logBuf := &syncBuffer{}
 	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))

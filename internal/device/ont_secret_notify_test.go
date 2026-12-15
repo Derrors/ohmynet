@@ -13,9 +13,8 @@ import (
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
 	"github.com/Derrors/ohmynet/internal/device/adapter/zteont"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
-
-	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
 // TestNotifySecretChangedUnpausesAffectedONTAndPreservesMinInterval 验证 Wave 2 新增的 NotifySecretChanged 钩子：
@@ -23,15 +22,9 @@ import (
 //  2. 被引用密钥更新后，NotifySecretChanged 解除 AutoPollPaused 并恢复为 idle，同时保留 LastReadAt（遵守 D8 5 分钟保护）；
 //  3. 超过 5 分钟冷却后自动轮询使用新凭据恢复为 ok。
 func TestNotifySecretChangedUnpausesAffectedONTAndPreservesMinInterval(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, tmpDir)
 
 	logger := slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelError}))
 	auditSvc := audit.NewService(app, logger)

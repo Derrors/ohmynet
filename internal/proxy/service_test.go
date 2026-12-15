@@ -25,10 +25,10 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/proxy"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 )
 
 type syncLogBuf struct {
@@ -255,16 +255,7 @@ func newTestProxyHarness(t *testing.T, initialConfigYAML string) *testProxyHarne
 	t.Helper()
 	tmpDir := t.TempDir()
 	pbDir := filepath.Join(tmpDir, "pb_data")
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: pbDir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-
-	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Up(); err != nil {
-		t.Fatal(err)
-	}
+	app := pbtest.NewAppAt(t, pbDir)
 
 	logBuf := &syncLogBuf{}
 	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -359,6 +350,7 @@ func boolPtr(b bool) *bool    { return &b }
 
 // TestProxyImportGatingAndModeSwitch 验证 D3：未通过往返等价导入禁止切换 full 模式，通过后允许切换，关闭时重置自动应用。
 func TestProxyImportGatingAndModeSwitch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := `mixed-port: 7890
 proxies:
@@ -429,6 +421,7 @@ rules:
 //   - 恢复成功清零连续失败数、写 proxy.source.recovered 审计、不发恢复通知；
 //   - 快照清理保留最近 10 份 ok 快照并删除超过 7 天的 failed 快照。
 func TestProxyRefreshFailureRetentionNotifyAndRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := `mixed-port: 7890
 proxy-groups:
@@ -541,6 +534,7 @@ rules:
 
 // TestProxyD6AutoApplySubscriptionsAllConditions 验证 D6 订阅自动应用的默认关闭与全部 3 个条件 + 空节点边界。
 func TestProxyD6AutoApplySubscriptionsAllConditions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var subBody atomic.Value
 	buildNodesYAML := func(n int) string {
@@ -737,6 +731,7 @@ rules:
 // 验证订阅 URL、Header、透传 URL/Header、手动节点密码、订阅节点 UUID 与 private-key
 // 绝不出现在任何 API DTO、脱敏预览全文 diff、导入报告、审计日志或 slog 输出中。
 func TestProxySecretsSentinelZeroLeakage(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	sentinels := []string{
@@ -926,6 +921,7 @@ rules:
 }
 
 func TestDeviceSubCacheIntegrationLightweightStatusAndPlanstoreCaps(t *testing.T) {
+	t.Parallel()
 	baseCfg := `mixed-port: 7890
 allow-lan: true
 proxies:

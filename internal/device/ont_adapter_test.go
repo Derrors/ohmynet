@@ -20,11 +20,11 @@ import (
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
 	"github.com/Derrors/ohmynet/internal/device/adapter/zteont"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 )
 
 type stubONTAdapter struct {
@@ -105,17 +105,11 @@ func ptrUint64(v uint64) *uint64  { return &v }
 //  4. 光功率低于阈值或 PON 未注册触发 1 次通知，持续异常不重复，恢复后再触发 1 次恢复通知；
 //  5. 关联中的 device 密钥禁止被 secret.Delete 删除。
 func TestONTAdapterAuthFailPauseMinIntervalNotificationsAndZeroLeakSentinel(t *testing.T) {
+	t.Parallel()
 	const sentinelPass = "SENTINEL_ONT_VAULT_SECRET_774411"
 
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, tmpDir)
 
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -379,16 +373,10 @@ func (b *blockingONTAdapter) ReadSnapshot(ctx context.Context) (*adapter.ONTSnap
 
 // TestRefreshONTAdapterDiscardsStaleResultOnDetachAndReconfigure 验证在途光猫轮询不会覆盖中途解绑或重新配置后的状态。
 func TestRefreshONTAdapterDiscardsStaleResultOnDetachAndReconfigure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, tmpDir)
 
 	logger := slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelError}))
 	auditSvc := audit.NewService(app, logger)
@@ -551,16 +539,10 @@ func TestRefreshONTAdapterDiscardsStaleResultOnDetachAndReconfigure(t *testing.T
 
 // TestRefreshONTAdapterRateLimitEnforcedWhenSaveFails 验证持久化 Save 失败时，进程内频率限制仍能阻止 5 分钟内重复登录。
 func TestRefreshONTAdapterRateLimitEnforcedWhenSaveFails(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, tmpDir)
 
 	logger := slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelError}))
 	auditSvc := audit.NewService(app, logger)
@@ -655,16 +637,10 @@ func TestRefreshONTAdapterRateLimitEnforcedWhenSaveFails(t *testing.T) {
 
 // TestRefreshONTAdapterSessionExpiredDoesNotPauseAutoPoll 验证登录后会话失效不会触发永久暂停，5 分钟后自动恢复轮询。
 func TestRefreshONTAdapterSessionExpiredDoesNotPauseAutoPoll(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, tmpDir)
 
 	logger := slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelError}))
 	auditSvc := audit.NewService(app, logger)
@@ -744,16 +720,10 @@ func TestRefreshONTAdapterSessionExpiredDoesNotPauseAutoPoll(t *testing.T) {
 // 1. 首次配置新建密钥后设备 Save 失败 -> 自动删除新建密钥，不留孤儿密钥；
 // 2. 更新已有密钥后设备 Save 失败 -> 保持既有 secretID 引用一致并返回明确错误，允许后续重试。
 func TestConfigureONTAdapterCompensationOnDeviceSaveFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, tmpDir)
 
 	logger := slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelError}))
 	auditSvc := audit.NewService(app, logger)
@@ -879,16 +849,10 @@ func (n *recordNotifier) snapshot() []notify.Event {
 // TestRefreshONTAdapterConsecutiveSessionExpiredEscalatesToAuthFailed 验证连续 3 次 session_expired 自动升级为 auth_failed、
 // 暂停自动轮询并发出通知，重新保存凭据后清零连续计数并恢复。
 func TestRefreshONTAdapterConsecutiveSessionExpiredEscalatesToAuthFailed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, tmpDir)
 
 	logger := slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelError}))
 	auditSvc := audit.NewService(app, logger)
@@ -998,16 +962,10 @@ func TestRefreshONTAdapterConsecutiveSessionExpiredEscalatesToAuthFailed(t *test
 // 1. 中间穿插 unreachable / parse_failed 等错误不会把连续 session_expired 计数清零，累计到阈值仍升级为 auth_failed 并暂停；
 // 2. 光猫返回 rate_limited（锁定）时立即暂停自动轮询且保持连续计数不被归零，避免「SE、SE、RL」无限循环。
 func TestRefreshONTAdapterStreakPreservedAcrossOtherErrorsAndRateLimitedPauses(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, tmpDir)
 
 	logger := slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelError}))
 	auditSvc := audit.NewService(app, logger)
@@ -1180,16 +1138,10 @@ func (m *interceptSecretManager) Resolve(ctx context.Context, id string) (string
 // TestConfigureONTAdapterInProgressSkipsPrematureSchedulerPoll 验证更新光猫地址/用户名/密码时，
 // 密钥更新钩子在设备配置尚未落盘前不会提前解除暂停并触发使用「旧地址/旧用户名 + 新密码」的抢跑轮询，也不消耗 5 分钟限频配额。
 func TestConfigureONTAdapterInProgressSkipsPrematureSchedulerPoll(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, tmpDir)
 
 	logger := slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelError}))
 	auditSvc := audit.NewService(app, logger)

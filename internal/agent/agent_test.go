@@ -36,12 +36,12 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/migrations"
 	"github.com/miekg/dns"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 )
 
 type syncedLogBuf struct {
@@ -170,14 +170,7 @@ type agentTestEnv struct {
 func setupAgentTestEnv(t *testing.T, netCfg *netx.Config, resolveFn func(context.Context, string) ([]netip.Addr, error)) *agentTestEnv {
 	t.Helper()
 	rootDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
 
 	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
 		DataRootDir:    rootDir,

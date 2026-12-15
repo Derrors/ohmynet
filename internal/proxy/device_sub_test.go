@@ -448,6 +448,7 @@ func TestAggregateSubscriptionUserInfo(t *testing.T) {
 }
 
 func TestSubRateLimiterBoundedKeysAndInvalidInput(t *testing.T) {
+	t.Parallel()
 	h := newConsoleTestHarness(t)
 
 	// 发送 4500 个不同来源 IP 的失败请求，验证限速器键数严格受上限 4096 约束（§6 #9）

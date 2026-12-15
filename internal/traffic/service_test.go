@@ -28,14 +28,13 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/traffic"
 	"github.com/Derrors/ohmynet/internal/traffic/realtime"
 	"github.com/Derrors/ohmynet/internal/traffic/writer"
-	_ "github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"github.com/coder/websocket"
 )
 
@@ -88,14 +87,7 @@ func newTrafficTestEnv(t *testing.T, initialNow time.Time) *trafficTestEnv {
 	t.Helper()
 	tmpDir := t.TempDir()
 	pbDir := filepath.Join(tmpDir, "pb_data")
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: pbDir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
+	app := pbtest.NewAppAt(t, pbDir)
 
 	mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{
 		DataRootDir: tmpDir,

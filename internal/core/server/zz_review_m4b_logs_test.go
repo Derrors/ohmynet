@@ -17,6 +17,7 @@ import (
 
 // 探针 L1：逐个变体发原始请求，记录哪些让哨兵进入 _logs。结果只记日志，不判失败（这些都不是合法客户端会发的地址）。
 func TestZZReviewM4bLogsPathVariants(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	e.app.Settings().Logs.MaxDays = 7
 	e.app.Settings().Logs.MinLevel = -8
@@ -62,6 +63,7 @@ func TestZZReviewM4bLogsPathVariants(t *testing.T) {
 
 // 探针 L2：Content-Disposition 的 filename* 用 url.PathEscape，不转义 ' ( ) * , = 等 RFC 5987 attr-char 之外的字符。
 func TestZZReviewM4bContentDispositionFilenameStar(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	sub, err := e.svcs.Proxy.CreateDeviceSubscription(e.ctx, "admin1", "192.0.2.1", e.instID, proxy.DeviceSubscriptionInput{Name: "手机'a,b=c(1)\"\r\nX-Inj: y"})
 	if err != nil {

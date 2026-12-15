@@ -22,11 +22,11 @@ import (
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 	"github.com/miekg/dns"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/router"
 )
 
@@ -87,16 +87,7 @@ type ddnsTestEnv struct {
 func setupDDNSTestEnv(t *testing.T, enableFake bool, authDNSAddr string) *ddnsTestEnv {
 	t.Helper()
 	dir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{
-		DataDir: filepath.Join(dir, "pb_data"),
-	})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(dir, "pb_data"))
 
 	auditSvc := audit.NewService(app, nil)
 	authSvc := auth.NewService(app, auditSvc, nil)

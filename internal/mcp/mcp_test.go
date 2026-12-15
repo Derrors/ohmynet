@@ -16,6 +16,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/mcp"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -176,14 +177,7 @@ func (e *mcpTestEnv) doJSON(method, path, token string, body any) *httptest.Resp
 
 func setupMCPTestEnv(t *testing.T, readers mcp.Readers, maxBytes int) *mcpTestEnv {
 	t.Helper()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap app: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("run migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewApp(t)
 
 	auditSvc := audit.NewService(app, nil)
 	auditSvc.RegisterHooks()

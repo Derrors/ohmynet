@@ -27,6 +27,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
 	"github.com/Derrors/ohmynet/migrations"
@@ -56,14 +57,7 @@ func setupTunnelTestEnv(t *testing.T) *tunnelTestEnv {
 	t.Helper()
 	dataRoot := t.TempDir()
 	pbData := filepath.Join(dataRoot, "pb_data")
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: pbData})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap app: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("run migrations: %v", err)
-	}
+	app := pbtest.NewAppAt(t, pbData)
 
 	auditSvc := audit.NewService(app, nil)
 	authSvc := auth.NewService(app, auditSvc, nil)

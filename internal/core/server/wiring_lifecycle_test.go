@@ -17,6 +17,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/update"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ingress"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -26,6 +27,7 @@ import (
 // 组合根已将 traffic.Service.FindSecretReferences 注册为 secretSvc.RefChecker，
 // 删除仍被 traffic_settings.geoip_maxmind_license_secret 引用的密钥必须被拒绝（ErrSecretInUse），解除引用后允许删除。
 func TestSecretDeletionBlockedWhenReferencedByTrafficGeoIP(t *testing.T) {
+	t.Parallel()
 	_, svcs, _ := setupServerTestEnv(t)
 	ctx := context.Background()
 
@@ -69,15 +71,9 @@ func TestSecretDeletionBlockedWhenReferencedByTrafficGeoIP(t *testing.T) {
 // TestRegisterHooksDecoupledFromTrafficNil 验证 M9 Wave 3：
 // RegisterHooks 依赖 Services.App 而非 Services.Traffic != nil，即使 Traffic 为 nil 依然能注册用户与密钥钩子。
 func TestRegisterHooksDecoupledFromTrafficNil(t *testing.T) {
+	t.Parallel()
 	rootDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
 
 	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
 		DataRootDir:    rootDir,
@@ -175,15 +171,9 @@ func TestServicesLifecycleOrphanAuditRecoveryAndIdempotentStop(t *testing.T) {
 // TestCrossModuleAdaptersWiredInServer 验证 M9 Wave 3 跨模块只读适配器装配正确：
 // acme 经由 ddns / ingress 适配器可见 DNS 服务商与入口域名，且共享 Notifier 与 ClearImportLayout 已装配。
 func TestCrossModuleAdaptersWiredInServer(t *testing.T) {
+	t.Parallel()
 	rootDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
 
 	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
 		DataRootDir:    rootDir,

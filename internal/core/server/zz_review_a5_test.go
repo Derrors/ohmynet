@@ -16,6 +16,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/proxy"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -34,14 +35,7 @@ func zzSetupFull(t *testing.T) *zzEnv {
 	t.Helper()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(tmpDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if _, err := core.NewMigrationsRunner(app, core.AppMigrations).Up(); err != nil {
-		t.Fatal(err)
-	}
+	app := pbtest.NewAppAt(t, filepath.Join(tmpDir, "pb_data"))
 	logger := slog.New(slog.NewTextHandler(&syncLogBuffer{}, nil))
 	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: tmpDir, UseExplicitEnv: true, Logger: logger})
 	if err != nil {
@@ -113,6 +107,7 @@ func (e *zzEnv) set(t *testing.T, field string, v any) {
 // 探针 1：Exposure 实际同步的是 rule_direct + fake_ip_filter 两类条目（exposure/service.go:486-487）。
 // full + auto_apply_owned 下，期望两者都被自动应用（A5 #2：与 off 模式行为一致）。
 func TestZZReviewA5AutoApplyOwnedExposureShape(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	e.set(t, "auto_apply_owned", true)
 	res, err := e.svcs.MihomoManaged.OwnerSync(e.ctx, "system:exposure", "exposure:zz", []managed.OwnerEntrySpec{
@@ -151,6 +146,7 @@ func TestZZReviewA5AutoApplyOwnedExposureShape(t *testing.T) {
 
 // 探针 2：full 模式下 owner 删除 rule_direct（不自动应用），OwnerManagedStatus 是否仍报 synced。
 func TestZZReviewA5StatusAfterRemovalFullMode(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	specs := []managed.OwnerEntrySpec{{Kind: managed.KindRuleDirect, Value: "gone.example.com"}}
 	if _, err := e.svcs.MihomoManaged.OwnerSync(e.ctx, "system:exposure", "exposure:gone", specs); err != nil {

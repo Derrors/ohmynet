@@ -11,6 +11,7 @@ import (
 )
 
 func TestReviewNoopAfterImportVariousStyles(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"flow_and_comments": `mixed-port: 7890
 # 节点

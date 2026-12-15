@@ -22,6 +22,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/proxy"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -279,18 +280,11 @@ func buildReferenceConfigForE2E(subURL string) string {
 
 // TestProxyFullInProcessE2E 进程内完整端到端测试（M4a §9 #12、A4 #2、A5 #2/#3、D6、回滚与哨兵验证）。
 func TestProxyFullInProcessE2E(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	pbDir := filepath.Join(tmpDir, "pb_data")
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: pbDir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Up(); err != nil {
-		t.Fatal(err)
-	}
+	app := pbtest.NewAppAt(t, pbDir)
 
 	logBuf := &syncLogBuffer{}
 	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -669,6 +663,7 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 
 // TestProxyHTTPRoutesAndRBAC 验证 /api/proxy/* 全量路由的认证、viewer 只读限制、admin 写能力与 409 状态码。
 func TestProxyHTTPRoutesAndRBAC(t *testing.T) {
+	t.Parallel()
 	app, _, mux := setupServerTestEnv(t)
 
 	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)

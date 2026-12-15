@@ -9,10 +9,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
-	_ "github.com/Derrors/ohmynet/migrations"
-
-	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 )
 
 type stubNetdiagProvider struct {
@@ -26,18 +23,12 @@ func (p stubNetdiagProvider) LatestTopologySnapshot(_ context.Context) (*device.
 // TestBuildTopologyMissingDataCombinations 覆盖 M5 §7 #9：
 // 验证无光猫/无 UPnP/单层 NAT/双重 NAT/待确认与离线设备等各类缺失数据组合下输出合理。
 func TestBuildTopologyMissingDataCombinations(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
 
 	newSvc := func(t *testing.T, diag *device.NetdiagTopologySnapshot) *device.Service {
 		t.Helper()
-		app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
-		if err := app.Bootstrap(); err != nil {
-			t.Fatal(err)
-		}
-		if err := app.RunAllMigrations(); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = app.ClearBootstrap() })
+		app := pbtest.NewApp(t)
 		svc, err := device.NewService(device.ServiceConfig{
 			App:   app,
 			Clock: func() time.Time { return now },

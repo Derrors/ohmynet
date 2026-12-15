@@ -10,10 +10,8 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
-
-	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 )
 
 type spyMihomoTarget struct {
@@ -165,16 +163,10 @@ func (h *hookSpySet) calledModules() []string {
 // TestSecretHookDispatchMatrixByKind 通过假实现逐 kind 断言密钥更新、删除及 kind 变更事件
 // 只分发给订阅对应 kind 的模块，未订阅模块绝不被误触发，且证书重载带有超时上下文。
 func TestSecretHookDispatchMatrixByKind(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, tmpDir)
 
 	logger := slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelError}))
 	auditSvc := audit.NewService(app, logger)

@@ -47,6 +47,7 @@ func zzM4bCreateSub(t *testing.T, e *zzEnv, name string) *proxy.DeviceSubscripti
 // 编译之后、定向 UPDATE 之前：按 B2 要求，本次并发拉取影响 0 行必须返回 404（且不复活旧 token），
 // 之后旧 token 返回 404、新 token 返回 200。
 func TestZZReviewM4bFetchSaveRevivesRotatedToken(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	sub := zzM4bCreateSub(t, e, "zz-phone")
 	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
@@ -85,6 +86,7 @@ func TestZZReviewM4bFetchSaveRevivesRotatedToken(t *testing.T) {
 
 // 探针 S1b（B2 修复后适配）：同一窗口内停用订阅，定向 UPDATE 影响 0 行返回 404，绝不把 enabled 改回 true。
 func TestZZReviewM4bFetchSaveRevivesDisabledSub(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	sub := zzM4bCreateSub(t, e, "zz-tablet")
 	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
@@ -117,6 +119,7 @@ func TestZZReviewM4bFetchSaveRevivesDisabledSub(t *testing.T) {
 // 探针 S1-stress：不用钩子，真实并发：持续用旧 token 拉取的同时轮换一次。
 // B2 修复后全部 20 轮的旧 token 均返回 404，每轮使用独立来源 IP 避免跨轮次触发 §3.4 每 IP 10 次/分限速封禁。
 func TestZZReviewM4bFetchRotateRaceStress(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 	revived := 0
@@ -165,6 +168,7 @@ func TestZZReviewM4bFetchRotateRaceStress(t *testing.T) {
 // 探针 S2：Apply 成功但加密写入已部署记录失败时，ApplyPlan 只记 Warn 并返回成功；
 // deployed_ref 仍指向上一份记录，/sub 永久下发旧内容（直到下一次 Apply），哈希补建路径不会触发。
 func TestZZReviewM4bDeployedArtifactSaveFailureServesStaleForever(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	sub := zzM4bCreateSub(t, e, "zz-stale")
 	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
@@ -208,6 +212,7 @@ func TestZZReviewM4bDeployedArtifactSaveFailureServesStaleForever(t *testing.T) 
 
 // 探针 S3：删除 mihomo 实例后，加密已部署记录（含节点密码、上游订阅 URL）仍留在密钥库。
 func TestZZReviewM4bDeleteInstanceLeavesDeployedArtifactSecret(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	inst, _ := e.app.FindRecordById(migrations.CollectionMihomoInstances, e.instID)
 	ref := proxyApplyStateDeployedRef(inst)

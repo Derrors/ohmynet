@@ -29,6 +29,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/ingress"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/traffic"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
@@ -117,15 +118,9 @@ func m7EncodeProxyProtoV2(t *testing.T, srcIP string, srcPort uint16) []byte {
 //  3. 刷盘后核对：路由分钟/小时表、隧道分钟/小时表与实际传输载荷逐字节一致；API 返回正确且 XTCP 代理带 p2p_not_counted=true；
 //  4. D8 隐私全库扫描：遍历 traffic.db 每一张表的每一行、所有 /api/traffic/inbound/* 响应以及服务日志，断言 192.0.2.10 与 2001:db8::10 零出现。
 func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(tmpDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
+	app := pbtest.NewAppAt(t, filepath.Join(tmpDir, "pb_data"))
 
 	var svcLogBuf bytes.Buffer
 	svcLogger := slog.New(slog.NewJSONHandler(&svcLogBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))

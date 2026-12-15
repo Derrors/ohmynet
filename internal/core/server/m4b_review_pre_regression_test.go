@@ -50,6 +50,7 @@ func countDeployedSecrets(t *testing.T, svcs *server.Services) int {
 //  1. 并发 UpdateDeviceSubscription（改 template/enabled）与 RotateDeviceSubscription 互不覆盖各自列；
 //  2. 编译期间被轮换导致定向 UPDATE 影响 0 行的并发拉取返回 404 且绝不写 proxy.device_sub.fetch 审计。
 func TestM4bB2UpdateAndRotateDisjointColumnsAndNoFetchAuditOnReject(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	sub := zzM4bCreateSub(t, e, "b2-disjoint")
 	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
@@ -121,6 +122,7 @@ func TestM4bB2UpdateAndRotateDisjointColumnsAndNoFetchAuditOnReject(t *testing.T
 //   - 响应/结果带告警；
 //   - 故障恢复后 /sub 立即经由哈希补建下发最新配置（绝不永久下发旧内容）。
 func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	sub := zzM4bCreateSub(t, e, "m2-all-four")
 	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
@@ -297,6 +299,7 @@ func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 // 已被并发推进到更新的 C2 -> saveDeployedArtifactLocked 拒绝用 C1 覆盖，清空 deployed_ref 并写审计，
 // 后续 /sub 通过哈希补建拿到 C2 而非旧的 C1。
 func TestM4bM3DeployedArtifactInterleavingCASGuard(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	sub := zzM4bCreateSub(t, e, "m3-cas")
 	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
@@ -371,6 +374,7 @@ func TestM4bM3DeployedArtifactInterleavingCASGuard(t *testing.T) {
 //   - M10：full -> off -> 修改磁盘并重导 -> full 时，/sub 返回 404 且 Preview 报 ErrDeployedArtifactMissing；
 //     执行 noop Apply 后写出新记录，/sub 返回 200 且含新规则。
 func TestM4bM9SecretCountMatchesInstancesAndM10ReimportNoopApply(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 	sub1 := zzM4bCreateSub(t, e, "m9-inst1")
@@ -494,6 +498,7 @@ rules:
 //  1. 即使遭遇 4096 个互不相同的 IPv4 地址灌入，已被封禁的条目绝不被淘汰且键表总数 <= 4096；
 //  2. 同一 IPv6 /64 子网内不同主机地址共享同一限速键，第 11 次起返回 429。
 func TestM4bS5RateLimiterDistinctIPv4ChurnAndIPv6Slash64Bucketing(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 	hit := func(ip string) int {

@@ -18,6 +18,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/proxy"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -177,14 +178,7 @@ type consoleTestHarness struct {
 func newConsoleTestHarness(t *testing.T) *consoleTestHarness {
 	t.Helper()
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir + "/pb_data"})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap app: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("run migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, tmpDir+"/pb_data")
 
 	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
 		DataRootDir:    tmpDir,
@@ -315,6 +309,7 @@ func newConsoleTestHarness(t *testing.T) *consoleTestHarness {
 }
 
 func TestConsoleSelectValidationAndAudit(t *testing.T) {
+	t.Parallel()
 	h := newConsoleTestHarness(t)
 	ctx := context.Background()
 
@@ -353,6 +348,7 @@ func TestConsoleSelectValidationAndAudit(t *testing.T) {
 }
 
 func TestConsoleSpeedtestValidationFallbackLimitsAndDedup(t *testing.T) {
+	t.Parallel()
 	h := newConsoleTestHarness(t)
 	ctx := context.Background()
 
@@ -512,6 +508,7 @@ func TestConsoleSpeedtestValidationFallbackLimitsAndDedup(t *testing.T) {
 }
 
 func TestConsoleProvidersAndConnectionsAudit(t *testing.T) {
+	t.Parallel()
 	h := newConsoleTestHarness(t)
 	ctx := context.Background()
 
@@ -577,6 +574,7 @@ func TestConsoleProvidersAndConnectionsAudit(t *testing.T) {
 }
 
 func TestConsoleWriteRateLimitAndBoundedKeys(t *testing.T) {
+	t.Parallel()
 	h := newConsoleTestHarness(t)
 	ctx := context.Background()
 
@@ -606,6 +604,7 @@ func TestConsoleWriteRateLimitAndBoundedKeys(t *testing.T) {
 }
 
 func TestConsoleLogTicketLifecycle(t *testing.T) {
+	t.Parallel()
 	h := newConsoleTestHarness(t)
 
 	tk, err := h.svc.IssueConsoleLogTicket("u1", "tok1", h.instanceID)
@@ -645,6 +644,7 @@ func (s *noopConsoleLogSub) Unsubscribe()                    { s.once.Do(func() 
 // TestConsoleLogsWSConcurrentSlotReservationPreventsAcceptRace 确定性验证控制台日志 WS 并发上限槽位预占：
 // 第 8 条连接暂停在 websocket.Accept 之后、登记 wsClients 之前时，第 9 条握手必须直接返回 HTTP 429，且关闭后槽位完整释放。
 func TestConsoleLogsWSConcurrentSlotReservationPreventsAcceptRace(t *testing.T) {
+	t.Parallel()
 	h := newConsoleTestHarness(t)
 	h.console.subscribeLogsFn = func(_, _ string) ([]proxy.ConsoleLogEntry, proxy.ConsoleLogSubscription, error) {
 		return []proxy.ConsoleLogEntry{}, &noopConsoleLogSub{ch: make(chan proxy.ConsoleLogEntry)}, nil

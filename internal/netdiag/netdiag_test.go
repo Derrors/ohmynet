@@ -20,11 +20,11 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 	"github.com/miekg/dns"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/router"
 )
 
@@ -177,17 +177,7 @@ func startLocalDNS(t *testing.T, answerV4 string) string {
 
 func newTestApp(t *testing.T) core.App {
 	t.Helper()
-	app := core.NewBaseApp(core.BaseAppConfig{
-		DataDir: filepath.Join(t.TempDir(), "pb_data"),
-	})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	return app
+	return pbtest.NewAppAt(t, filepath.Join(t.TempDir(), "pb_data"))
 }
 
 func referenceSysNet() *fakeSysNet {

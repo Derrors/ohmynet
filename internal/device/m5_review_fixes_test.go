@@ -28,6 +28,7 @@ import (
 //   - M12：清空 vendor 保持 vendor_source=manual 不被 OUI 回填；ResetVendorAuto=true 恢复 oui 并回填；
 //   - S3：IgnoreMAC 同时删除同 MAC 的 confirmed=false 待确认设备，不删除 confirmed=true 设备。
 func TestM5ReviewFixesB2AliasMACsM11M12S3(t *testing.T) {
+	t.Parallel()
 	env := setupDeviceTestEnv(t)
 	ctx := context.Background()
 	env.svc.SetOUILookup(func(mac string) string {
@@ -180,6 +181,7 @@ func TestM5ReviewFixesB2AliasMACsM11M12S3(t *testing.T) {
 
 // TestM5ReviewFixesM3SecretRollbackAndS9ViewerRedaction 覆盖 M3（Configure 失败回滚新建密钥）与 S9（非管理员隐藏光猫管理地址与账号）。
 func TestM5ReviewFixesM3SecretRollbackAndS9ViewerRedaction(t *testing.T) {
+	t.Parallel()
 	env := newReviewEnv(t)
 	ctx := context.Background()
 	svc := env.newSvc(t)
@@ -326,6 +328,7 @@ func TestM5ReviewFixesM3SecretRollbackAndS9ViewerRedaction(t *testing.T) {
 // TestM5ReviewFixesPersistedFirmwareAndAuthPause 验证 qa.md A1 #1-#2（持久化 firmware_family 与 resolved_endpoints）
 // 以及 B1/M1（auth_failed 立即暂停自动轮询，重启后不再发起登录）。
 func TestM5ReviewFixesPersistedFirmwareAndAuthPause(t *testing.T) {
+	t.Parallel()
 	env := newReviewEnv(t)
 	ctx := context.Background()
 	svc := env.newSvc(t)
@@ -378,6 +381,7 @@ func TestM5ReviewFixesPersistedFirmwareAndAuthPause(t *testing.T) {
 //   - unsupported_firmware 同样置 auto_poll_paused=true 并停止自动轮询；
 //   - 重新保存变更 account_type 可解除暂停；login_path 持久化并在地址变更时重置。
 func TestM5ReviewONT1AccountTypeLoginPathAndUnsupportedFirmwarePause(t *testing.T) {
+	t.Parallel()
 	env := newReviewEnv(t)
 	ctx := context.Background()
 	svc := env.newSvc(t)

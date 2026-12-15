@@ -22,6 +22,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/proxy"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -111,6 +112,7 @@ func queryAllPBLogsText(t *testing.T, app core.App) (int, string) {
 //   - A4：PocketBase _logs 表实查（200/404/429、/extra、/、/SUB/、/Sub/、/%73ub/、/sub%2F、?x=、panic/500、Referer）及 slog/audit/panic 哨兵；
 //   - §6 #11：RBAC（viewer 403 管理接口、200 设备页摘要，/sub/ 免登录）。
 func TestM4bDeviceSubscriptionE2EAndLogsRedaction(t *testing.T) {
+	t.Parallel()
 	const (
 		sentinelCtrlSecret = "SENTINEL_E2E_CTRL_SECRET_5511"
 		sentinelNodePass   = "SENTINEL_E2E_NODE_PASS_5522"
@@ -160,14 +162,7 @@ rules:
 
 	_, fakeCtrl := newFakeMihomoController(t, sentinelCtrlSecret, cfgDir, map[string]string{"PROXY": "Node-Base"})
 
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(tmpDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap app: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("run migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(tmpDir, "pb_data"))
 
 	// 显式开启 PocketBase _logs 记录（MinLevel=-8 记录所有请求），确保 _logs 哨兵断言非空洞（A4）。
 	app.Settings().Logs.MaxDays = 7
@@ -711,6 +706,7 @@ rules:
 // TestM4bDeviceSubscriptionUserInfoHeaderE2E 验证多订阅来源的 subscription-userinfo 响应头端到端聚合：
 // 经 Apply 写入加密 DeployedArtifact 后，GET /sub/{token} 返回最早到期时间与最小剩余流量（§3.4 / §6 #9 / A3）。
 func TestM4bDeviceSubscriptionUserInfoHeaderE2E(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	cfgDir := filepath.Join(tmpDir, "mihomo")
 	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
@@ -744,14 +740,7 @@ rules:
 	}))
 	defer subB.Close()
 
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(tmpDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(tmpDir, "pb_data"))
 
 	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: tmpDir, UseExplicitEnv: true})
 	if err != nil {

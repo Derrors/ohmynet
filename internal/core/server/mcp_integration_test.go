@@ -23,6 +23,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/mcp/stdio"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -130,14 +131,7 @@ func (staticMCPTestSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) { re
 func setupFullMCPServerEnv(t *testing.T, onOutbound func(netx.TraceEvent)) (core.App, *server.Services, *core.ServeEvent, http.Handler, string, string) {
 	t.Helper()
 	dataRoot := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dataRoot + "/pb_data"})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap app: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("run migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, dataRoot+"/pb_data")
 
 	mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{DataRootDir: dataRoot})
 	if err != nil {
@@ -195,6 +189,7 @@ func setupFullMCPServerEnv(t *testing.T, onOutbound func(netx.TraceEvent)) (core
 // 1. 使用有效 MCP token 访问 /api/mcp/v1/* 以外的全部受保护业务路由一律返回 401；
 // 2. 使用管理员/查看者会话 JWT 访问 /api/mcp/v1/* 一律返回 401。
 func TestMCPAuthIsolationAcrossAllRegisteredRoutes(t *testing.T) {
+	t.Parallel()
 	_, svcs, se, mux, adminTok, viewerTok := setupFullMCPServerEnv(t, nil)
 
 	created, err := svcs.MCP.CreateToken(context.Background(), "admin", "127.0.0.1", mcp.CreateTokenInput{
@@ -326,6 +321,7 @@ func snapshotBusinessCollections(t *testing.T, app core.App) map[string]string {
 // - 使用官方 Go SDK MCP 客户端经 stdio 桥接连接完整 httptest 服务端，列出并调用全部 14 个工具；
 // - 断言：调用期间零出站（netx tracer 0 事件）、所有业务集合快照前后字节级一致、所有工具返回不含任何预置密文明文。
 func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *testing.T) {
+	t.Parallel()
 	var (
 		traceMu     sync.Mutex
 		traceActive bool

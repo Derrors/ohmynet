@@ -207,6 +207,7 @@ rules:
 }
 
 func TestM4bGroupCRUDAndCompileSupportRegexp2Lookahead(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	raw := `mixed-port: 7890
 proxies:

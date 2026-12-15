@@ -21,6 +21,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd"
 	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd/igdmock"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -114,14 +115,7 @@ func healthyPublicSnapshot(now time.Time) *device.NetdiagTopologySnapshot {
 func setupPortMappingEnv(t *testing.T, enableSwitch bool) *pmTestEnv {
 	t.Helper()
 	dir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(dir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(dir, "pb_data"))
 
 	env := &pmTestEnv{
 		app:      app,
@@ -186,6 +180,7 @@ func setupPortMappingEnv(t *testing.T, enableSwitch bool) *pmTestEnv {
 // 表驱动验证门槛 G 的每一项 (a)–(d)、全局开关关闭、私网/CGNAT/0.0.0.0/保留/不一致 WAN 及组合场景，
 // 在 Plan、Apply、续租（Renewal）、自动重建（AutoRebuild）全部 4 个入口中均严格拦截，且 mock 收到的写请求数为 0。
 func TestGateGEnforcedAcrossAllFourEntryPoints(t *testing.T) {
+	t.Parallel()
 	type gateCase struct {
 		name           string
 		wantReasonCode string
@@ -479,6 +474,7 @@ func TestGateGEnforcedAcrossAllFourEntryPoints(t *testing.T) {
 // 2. 删除前路由器映射被替换为他人的 -> 跳过删除、保留他人映射并产出告警；
 // 3. 删除前映射已消失（SOAP 714）-> 视为删除成功。
 func TestPortMappingOwnershipConflictAndSafeDelete(t *testing.T) {
+	t.Parallel()
 	env := setupPortMappingEnv(t, true)
 
 	// 1. 预置他人映射
@@ -579,6 +575,7 @@ func TestPortMappingOwnershipConflictAndSafeDelete(t *testing.T) {
 // - 门槛 G 正常时映射丢失可自动重建并写审计；
 // - 30 分钟内同类通知去重。
 func TestPortMappingLeaseRenewal725PermanentFallbackAutoRebuildAndNotifyDedup(t *testing.T) {
+	t.Parallel()
 	env := setupPortMappingEnv(t, true)
 
 	planned, err := env.svc.PlanPortMapping(context.Background(), "exposure:exp_lease", 18443, 8443)
@@ -677,6 +674,7 @@ func TestPortMappingLeaseRenewal725PermanentFallbackAutoRebuildAndNotifyDedup(t 
 // - 孤儿扫描在开关关闭时返回 409，开启后扫描出路由器端 ohmynet:* 孤儿（忽略非 ohmynet 条目），10 分钟内重复触发返回 429；
 // - EvaluatePortForwardAvailability 在双重 NAT + 开关关闭时返回 port_forward_double_nat 且发出 0 个 SOAP 请求。
 func TestPortMappingHTTPAPIRBACConfirmOrphanScanAndAvailability(t *testing.T) {
+	t.Parallel()
 	env := setupPortMappingEnv(t, false) // 初始开关关闭（D6 默认）
 
 	usersCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionUsers)
