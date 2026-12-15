@@ -1,7 +1,7 @@
 // Package agentd 实现运行在 VPS 端的独立 ohmynet-agent 守护进程（零 PocketBase 依赖）：
 // - 单文件原子持久化状态（0600，目录 0700）与跨进程文件锁；
 // - TLS 1.3 + SPKI 自签身份证书 + 独立的 frps ECDSA P-256 自签 CA/服务端证书（Q1）；
-// - 一次性配对码（≥128 位随机、15 分钟有效、连续失败 5 次作废）与两阶段 token 换发/吊销（Q4）；
+// - 一次性配对码（160 位随机、15 分钟有效、成功后作废，按来源 IP 限流）与两阶段 token 换发/吊销；
 // - 内嵌 frps v0.71.1 生命周期管理、自动回滚、日志凭据擦除与 mem 统计 + 工厂代次端口表（Q2）；
 // - 入站可达性探测（tcp / tls / nonce / frps_port）与防扫描/SSRF 目标过滤与限速（§4.1）。
 package agentd
@@ -40,7 +40,6 @@ const (
 	frpsKeyFileName   = "frps-tls.key"
 
 	PairCodeTTL          = 15 * time.Minute
-	PairCodeMaxFailures  = 5
 	PendingTokenTTL      = 10 * time.Minute // Q4 #3
 	certValidityDuration = 10 * 365 * 24 * time.Hour
 )
@@ -48,7 +47,7 @@ const (
 var (
 	// ErrCorruptState 表示状态文件损坏或校验失败，拒绝启动且绝不静默重置（§2.2）。
 	ErrCorruptState = errors.New("agent state file is corrupt")
-	// ErrInvalidPairCode 为配对码错误、过期、已用或达上限时的统一错误（§3 #3）。
+	// ErrInvalidPairCode 为配对码错误、过期或已用时的统一错误。
 	ErrInvalidPairCode = errors.New("invalid or expired pairing code")
 	// ErrUnauthorized 表示缺少或无效的 bearer token。
 	ErrUnauthorized = errors.New("unauthorized")
@@ -58,12 +57,11 @@ var (
 	ErrVersionConflict = errors.New("frps config version mismatch")
 )
 
-// PairCodeState 持久化当前配对码的 SHA-256 哈希、过期时间与失败次数。
+// PairCodeState 持久化当前配对码的 SHA-256 哈希、过期时间与一次性使用状态。
 type PairCodeState struct {
-	HashSHA256     string    `json:"hash_sha256,omitempty"`
-	ExpiresAt      time.Time `json:"expires_at,omitempty"`
-	FailedAttempts int       `json:"failed_attempts,omitempty"`
-	Used           bool      `json:"used,omitempty"`
+	HashSHA256 string    `json:"hash_sha256,omitempty"`
+	ExpiresAt  time.Time `json:"expires_at,omitempty"`
+	Used       bool      `json:"used,omitempty"`
 }
 
 // PairedClient 持久化单个已配对控制端的 token 哈希与可选待确认新 token 哈希（Q4 #3）。
@@ -97,11 +95,10 @@ type StateStore struct {
 	dataDir string
 	now     func() time.Time
 
-	mu             sync.Mutex
-	state          PersistedState
-	apiCert        tls.Certificate
-	spkiFP         string
-	inMemPairFails map[string]int // S6: 写盘失败时仍在内存中保留当前配对码的失败计数
+	mu      sync.Mutex
+	state   PersistedState
+	apiCert tls.Certificate
+	spkiFP  string
 }
 
 func clonePersistedState(st PersistedState) PersistedState {
@@ -135,9 +132,8 @@ func OpenStateStore(dataDir string, nowFn func() time.Time) (*StateStore, string
 	_ = os.Chmod(dataDir, 0o700)
 
 	store := &StateStore{
-		dataDir:        dataDir,
-		now:            nowFn,
-		inMemPairFails: make(map[string]int),
+		dataDir: dataDir,
+		now:     nowFn,
 	}
 
 	var initialCode string
@@ -233,16 +229,14 @@ func (s *StateStore) IssuePairCode() (spkiFP string, pairCode string, expiresAt 
 		prev := clonePersistedState(s.state)
 		exp := s.now().UTC().Add(PairCodeTTL)
 		s.state.PairCode = PairCodeState{
-			HashSHA256:     codeHash,
-			ExpiresAt:      exp,
-			FailedAttempts: 0,
-			Used:           false,
+			HashSHA256: codeHash,
+			ExpiresAt:  exp,
+			Used:       false,
 		}
 		if err := atomicWriteFile(s.statePath(), s.state); err != nil {
 			s.state = prev
 			return err
 		}
-		s.inMemPairFails = make(map[string]int)
 		spkiFP = s.spkiFP
 		pairCode = code
 		expiresAt = exp
@@ -285,7 +279,7 @@ func (s *StateStore) SnapshotFRPS() (configured bool, version string, cfg agentp
 }
 
 // Pair 使用一次性配对码换取 32 字节长期随机 token（§3 #1-#3）。
-// 无论配对码错误、过期、已用或已达 5 次上限，均返回统一错误 ErrInvalidPairCode。
+// 无论配对码错误、过期或已用，均返回统一错误 ErrInvalidPairCode。
 func (s *StateStore) Pair(rawCode, clientName string) (clientID string, rawToken string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -297,30 +291,16 @@ func (s *StateStore) Pair(rawCode, clientName string) (clientID string, rawToken
 		}
 		pc := &s.state.PairCode
 		now := s.now().UTC()
-		if pc.HashSHA256 == "" || pc.Used || pc.FailedAttempts >= PairCodeMaxFailures || now.After(pc.ExpiresAt) {
-			return ErrInvalidPairCode
-		}
-		origHash := pc.HashSHA256
-		recordFailure := func() error {
-			pc.FailedAttempts++
-			if s.inMemPairFails == nil {
-				s.inMemPairFails = make(map[string]int)
-			}
-			s.inMemPairFails[origHash] = pc.FailedAttempts
-			if pc.FailedAttempts >= PairCodeMaxFailures {
-				pc.Used = true
-				pc.HashSHA256 = ""
-			}
-			_ = atomicWriteFile(s.statePath(), s.state)
+		if pc.HashSHA256 == "" || pc.Used || now.After(pc.ExpiresAt) {
 			return ErrInvalidPairCode
 		}
 		norm := normalizePairCode(rawCode)
 		if norm == "" {
-			return recordFailure()
+			return ErrInvalidPairCode
 		}
 		gotHash := hashSecretHex(norm)
 		if subtle.ConstantTimeCompare([]byte(pc.HashSHA256), []byte(gotHash)) != 1 {
-			return recordFailure()
+			return ErrInvalidPairCode
 		}
 
 		// 配对码校验成功：立即一次性作废，生成 32 字节随机 token 并只保存 SHA-256 哈希。
@@ -335,7 +315,6 @@ func (s *StateStore) Pair(rawCode, clientName string) (clientID string, rawToken
 		prev := clonePersistedState(s.state)
 		pc.Used = true
 		pc.HashSHA256 = ""
-		pc.FailedAttempts = 0
 
 		s.state.Clients = append(s.state.Clients, PairedClient{
 			ID:        cid,
@@ -347,7 +326,6 @@ func (s *StateStore) Pair(rawCode, clientName string) (clientID string, rawToken
 			s.state = prev
 			return err
 		}
-		delete(s.inMemPairFails, origHash)
 		clientID = cid
 		rawToken = tok
 		return nil
@@ -579,21 +557,6 @@ func (s *StateStore) reloadFromDiskLocked() error {
 	st, err := parseAndValidateState(raw)
 	if err != nil {
 		return err
-	}
-	// S6: 合并内存中的配对失败高水位，避免磁盘暂时只读导致失败计数回退。
-	if h := st.PairCode.HashSHA256; h != "" && s.inMemPairFails != nil {
-		if memFails := s.inMemPairFails[h]; memFails > st.PairCode.FailedAttempts {
-			st.PairCode.FailedAttempts = memFails
-			if st.PairCode.FailedAttempts >= PairCodeMaxFailures {
-				st.PairCode.Used = true
-				st.PairCode.HashSHA256 = ""
-			}
-		}
-		// 清理与当前配对码无关的历史键，防止无界增长。
-		if len(s.inMemPairFails) > 4 {
-			keep := s.inMemPairFails[h]
-			s.inMemPairFails = map[string]int{h: keep}
-		}
 	}
 	s.state = st
 	return nil

@@ -294,6 +294,14 @@ func (s *Server) requireAuth(next func(w http.ResponseWriter, r *http.Request, c
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	srcIP := clientIPFromRemoteAddr(r.RemoteAddr)
 	rateKey := rateLimitIPKey(srcIP)
+	// 先按来源 IP（IPv6 按 /64）检查限流再校验配对码，超限直接返回 429 且不消耗或校验配对码。
+	if !s.authFailLimiter.Allow(rateKey) {
+		writeJSON(w, http.StatusTooManyRequests, agentproto.ErrorResponse{
+			Code:    "rate_limited",
+			Message: "too many pairing attempts",
+		})
+		return
+	}
 	body, err := readStrictBody(r)
 	if err != nil {
 		writeBodyReadError(w, err)
@@ -307,16 +315,9 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	// B1: 绝不在校验前登记请求提交的 pair_code；只有 agent 自己签发的 token 才进入擦除列表。
+	// 绝不在校验前登记请求提交的 pair_code；只有 agent 自己签发的 token 才进入擦除列表。
 	clientID, tok, err := s.store.Pair(req.PairCode, req.ClientName)
 	if err != nil {
-		if !s.authFailLimiter.Allow(rateKey) {
-			writeJSON(w, http.StatusTooManyRequests, agentproto.ErrorResponse{
-				Code:    "rate_limited",
-				Message: "too many pairing attempts",
-			})
-			return
-		}
 		s.logger.Warn("agent pairing rejected", "remote_ip", srcIP)
 		writeJSON(w, http.StatusUnauthorized, agentproto.ErrorResponse{
 			Code:    "invalid_pair_code",
@@ -324,7 +325,9 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	// 配对成功：作废初始配对码擦除条目并登记新签发的长期 token（B1）。
+	// 配对成功归还本次预占的失败限流槽位，避免合法配对占用错误限额。
+	s.authFailLimiter.RefundLast(rateKey)
+	// 配对成功：作废初始配对码擦除条目并登记新签发的长期 token。
 	s.scrubTrackMu.Lock()
 	if s.initialPairCode != "" {
 		UnregisterLogScrubSecret(s.initialPairCode)
@@ -748,6 +751,20 @@ func (l *slidingWindowLimiter) Allow(key string) bool {
 	}
 	l.events[key] = append(keep, now)
 	return true
+}
+
+func (l *slidingWindowLimiter) RefundLast(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ts := l.events[key]
+	if len(ts) == 0 {
+		return
+	}
+	if len(ts) == 1 {
+		delete(l.events, key)
+		return
+	}
+	l.events[key] = ts[:len(ts)-1]
 }
 
 func (l *slidingWindowLimiter) Len() int {

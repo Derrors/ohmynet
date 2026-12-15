@@ -435,6 +435,7 @@
       "edit": "编辑密钥",
       "empty": "尚未创建任何密钥",
       "name": "名称",
+      "systemGenerated": "系统生成",
       "namePlaceholder": "例如 cloudflare-dns-token",
       "kind": "类型",
       "kindPlaceholder": "cloudflare / aliyun / mihomo / generic",

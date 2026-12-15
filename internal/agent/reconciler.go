@@ -211,6 +211,7 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 				Kind:        secret.KindFRP,
 				Description: "Restored by agent frps snapshot revert",
 				Value:       tokenToPush,
+				SystemOwner: agentSystemOwner(agentID),
 			})
 			if cErr != nil {
 				return fmt.Errorf("restore frps auth token secret on revert: %w", cErr)
@@ -434,6 +435,7 @@ func (s *Service) resolveOrCreateFRPSecretForToken(ctx context.Context, rec *cor
 		Kind:        secret.KindFRP,
 		Description: "Restored by agent frps rollback",
 		Value:       tokenPlain,
+		SystemOwner: agentSystemOwner(rec.Id),
 	})
 	if cErr != nil {
 		return ""

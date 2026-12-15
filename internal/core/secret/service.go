@@ -253,17 +253,19 @@ type Metadata struct {
 	Name        string    `json:"name"`
 	Kind        string    `json:"kind"`
 	Description string    `json:"description"`
+	SystemOwner string    `json:"system_owner,omitempty"`
 	KeyVersion  int       `json:"key_version"`
 	Created     time.Time `json:"created"`
 	Updated     time.Time `json:"updated"`
 }
 
-// CreateInput 定义创建密钥的输入。
+// CreateInput 定义创建密钥的输入。SystemOwner 仅供系统内部代码路径写入，不接受外部 JSON 反序列化。
 type CreateInput struct {
 	Name        string `json:"name"`
 	Kind        string `json:"kind"`
 	Description string `json:"description"`
 	Value       string `json:"value"`
+	SystemOwner string `json:"-"`
 }
 
 // UpdateInput 定义更新密钥的输入；Value 为 nil 或空字符串表示保持原密文不变。
@@ -463,6 +465,7 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	rec.Set("name", name)
 	rec.Set("kind", kind)
 	rec.Set("description", strings.TrimSpace(in.Description))
+	rec.Set("system_owner", strings.TrimSpace(in.SystemOwner))
 	rec.Set("ciphertext", enc.Ciphertext)
 	rec.Set("nonce", enc.Nonce)
 	rec.Set("key_version", enc.KeyVersion)
@@ -735,6 +738,7 @@ func recordToMetadata(r *core.Record) Metadata {
 		Name:        r.GetString("name"),
 		Kind:        r.GetString("kind"),
 		Description: r.GetString("description"),
+		SystemOwner: strings.TrimSpace(r.GetString("system_owner")),
 		KeyVersion:  r.GetInt("key_version"),
 		Created:     r.GetDateTime("created").Time().UTC(),
 		Updated:     r.GetDateTime("updated").Time().UTC(),

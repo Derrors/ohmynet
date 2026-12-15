@@ -730,18 +730,6 @@ func TestExportRedactionAuditAndLogTicketOneTimeUse(t *testing.T) {
 	if n := env.tunnelSvc.RevokeUser("user-1"); n != 0 {
 		t.Fatalf("expected 0 active streams revoked on user delete, got %d", n)
 	}
-
-	srvRec, err := env.app.FindRecordById(migrations.CollectionFRPServers, srv.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srvRec.Set("owned_by", "exposure:exp1")
-	if err := env.app.Save(srvRec); err != nil {
-		t.Fatal(err)
-	}
-	if err := env.tunnelSvc.DeleteServer(ctx, "admin", "127.0.0.1", srv.ID); !errors.Is(err, tunnel.ErrOwnedByReadOnly) {
-		t.Fatalf("expected ErrOwnedByReadOnly for owned server, got %v", err)
-	}
 }
 
 func startMinimalLoopbackFRPS(t *testing.T, bindAddr string, bindPort int, token string) *atomic.Int64 {

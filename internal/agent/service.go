@@ -42,7 +42,12 @@ type SecretStore interface {
 	Update(ctx context.Context, actor, ip, id string, in secret.UpdateInput) (*secret.Metadata, error)
 	Delete(ctx context.Context, actor, ip, id string) error
 	Get(ctx context.Context, id string) (*secret.Metadata, error)
+	List(ctx context.Context) ([]secret.Metadata, error)
 	Resolve(ctx context.Context, id string) (string, error)
+}
+
+func agentSystemOwner(agentID string) string {
+	return "agent:" + strings.TrimSpace(agentID)
 }
 
 // MihomoOwnerSyncer 定义 agent 同步 mihomo TUN 排除（agent:<id>）的最小接口（D7）。
@@ -225,21 +230,25 @@ func (s *Service) CheckSecretReferences(_ context.Context, secretID string) ([]s
 		return nil, nil
 	}
 	var refs []string
-	if recs, err := s.app.FindAllRecords(migrations.CollectionAgents, dbx.Or(
+	recs, err := s.app.FindAllRecords(migrations.CollectionAgents, dbx.Or(
 		dbx.HashExp{"token": cleanID},
 		dbx.HashExp{"pending_token": cleanID},
-	)); err == nil {
-		for _, r := range recs {
-			refs = append(refs, fmt.Sprintf("agent:%s", r.GetString("name")))
-		}
+	))
+	if err != nil {
+		return nil, fmt.Errorf("check %s secret references: %w", migrations.CollectionAgents, err)
 	}
-	if cfgRecs, err := s.app.FindAllRecords(migrations.CollectionAgentFRPSConfigs, dbx.Or(
+	for _, r := range recs {
+		refs = append(refs, fmt.Sprintf("agent:%s", r.GetString("name")))
+	}
+	cfgRecs, err := s.app.FindAllRecords(migrations.CollectionAgentFRPSConfigs, dbx.Or(
 		dbx.HashExp{"auth_token": cleanID},
 		dbx.HashExp{"applied_auth_token": cleanID},
-	)); err == nil {
-		for _, r := range cfgRecs {
-			refs = append(refs, fmt.Sprintf("agent_frps_config:%s", r.GetString("agent")))
-		}
+	))
+	if err != nil {
+		return nil, fmt.Errorf("check %s secret references: %w", migrations.CollectionAgentFRPSConfigs, err)
+	}
+	for _, r := range cfgRecs {
+		refs = append(refs, fmt.Sprintf("agent_frps_config:%s", r.GetString("agent")))
 	}
 	return refs, nil
 }

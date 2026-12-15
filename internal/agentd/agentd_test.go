@@ -256,7 +256,7 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 		return resp.StatusCode, b
 	}
 
-	// 1. 错码、过期、重复使用返回完全相同的错误响应，且连续 5 次失败后作废。
+	// 1. 错码、过期、重复使用返回完全相同的错误响应，且多次错码不会全局作废配对码（按来源 IP 限流）。
 	stWrong, bodyWrong := doPair("WRONG-CODE-0000")
 	if stWrong != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on wrong pair code, got %d %s", stWrong, bodyWrong)
@@ -267,10 +267,14 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 			t.Fatalf("attempt %d expected 401, got %d", i+2, st)
 		}
 	}
-	// 第 6 次即使传正确初始配对码也必须已被作废，且错误体与错码一致。
-	stLocked, bodyLocked := doPair(srv.InitialPairCode())
-	if stLocked != http.StatusUnauthorized || string(bodyLocked) != string(bodyWrong) {
-		t.Fatalf("expected identical 401 after 5 failures, got %d %s vs %s", stLocked, bodyLocked, bodyWrong)
+	// 5 次错码后（未达限流 12）初始配对码仍有效，可直接配对成功；随后二次复用返回与错码一致的 401。
+	stInitOK, _ := doPair(srv.InitialPairCode())
+	if stInitOK != http.StatusOK {
+		t.Fatalf("expected initial pair code to remain valid after 5 wrong attempts within rate limit, got %d", stInitOK)
+	}
+	stInitReuse, bodyInitReuse := doPair(srv.InitialPairCode())
+	if stInitReuse != http.StatusUnauthorized || string(bodyInitReuse) != string(bodyWrong) {
+		t.Fatalf("expected identical 401 after successful single-use consumption, got %d %s vs %s", stInitReuse, bodyInitReuse, bodyWrong)
 	}
 
 	// 2. 通过在线刷新（模拟 pair-code 子命令）签发新码 -> 过期返回相同错误。

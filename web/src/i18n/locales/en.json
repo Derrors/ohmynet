@@ -435,6 +435,7 @@
       "edit": "Edit Secret",
       "empty": "No secrets stored yet",
       "name": "Name",
+      "systemGenerated": "System generated",
       "namePlaceholder": "e.g. cloudflare-dns-token",
       "kind": "Kind",
       "kindPlaceholder": "cloudflare / aliyun / mihomo / generic",

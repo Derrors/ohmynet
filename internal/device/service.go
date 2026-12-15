@@ -136,7 +136,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		pmSchedReset:       make(chan struct{}, 1),
 	}
 	if cfg.Reconciler != nil {
-		_ = cfg.Reconciler.Register(svc.PortMappingModule())
+		if err := cfg.Reconciler.Register(svc.PortMappingModule()); err != nil {
+			return nil, fmt.Errorf("register port mapping module: %w", err)
+		}
 	}
 	return svc, nil
 }

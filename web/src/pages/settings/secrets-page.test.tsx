@@ -121,6 +121,73 @@ describe("SecretsPage master key mismatch warning", () => {
     ).toBeInTheDocument();
     expect(screen.getByLabelText(/密文值|Secret Value/)).toBeDisabled();
   });
+
+  it("renders system-generated badge only for secrets with system_owner", async () => {
+    vi.spyOn(authModule, "useAuth").mockReturnValue({
+      initialized: true,
+      user: {
+        id: "u1",
+        email: "admin@example.com",
+        name: "Admin",
+        role: "admin",
+      },
+      loading: false,
+      login: vi.fn(),
+      setup: vi.fn(),
+      logout: vi.fn(),
+      refresh: vi.fn(),
+    });
+    vi.spyOn(api, "health").mockResolvedValue({
+      code: 200,
+      message: "API is healthy.",
+      data: {
+        version: "0.1.0",
+        commit: "abc1234",
+        build_time: "2026-12-09T15:00:00Z",
+        secrets_key_mismatch: false,
+      },
+    });
+    vi.spyOn(api, "listSecrets").mockResolvedValue({
+      items: [
+        {
+          id: "sec-sys-1",
+          name: "agent-vps1-frps-token-a1b2c3d4",
+          kind: "frp",
+          description: "Restored by agent frps rollback",
+          system_owner: "agent:ag1",
+          key_version: 1,
+          created: "2026-12-10T00:00:00Z",
+          updated: "2026-12-10T00:00:00Z",
+        },
+        {
+          id: "sec-usr-1",
+          name: "user-frp-token",
+          kind: "frp",
+          description: "User created",
+          key_version: 1,
+          created: "2026-12-10T00:00:00Z",
+          updated: "2026-12-10T00:00:00Z",
+        },
+      ],
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <SecretsPage />
+      </QueryClientProvider>,
+    );
+
+    const badges = await screen.findAllByText(/系统生成|System generated/);
+    // 桌面表格与移动端卡片各渲染 1 个（仅 sec-sys-1 有，sec-usr-1 无）
+    expect(badges).toHaveLength(2);
+    for (const badge of badges) {
+      expect(badge).toHaveAttribute("title", "agent:ag1");
+    }
+  });
 });
 
 describe("SetupPage token query param", () => {

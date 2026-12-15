@@ -123,6 +123,10 @@ func (f *failingSecretStore) Get(ctx context.Context, id string) (*secret.Metada
 	return f.inner.Get(ctx, id)
 }
 
+func (f *failingSecretStore) List(ctx context.Context) ([]secret.Metadata, error) {
+	return f.inner.List(ctx)
+}
+
 func (f *failingSecretStore) Resolve(ctx context.Context, id string) (string, error) {
 	return f.inner.Resolve(ctx, id)
 }

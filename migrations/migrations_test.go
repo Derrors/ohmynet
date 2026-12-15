@@ -207,7 +207,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	for _, fieldName := range []string{
 		"name", "server_addr", "server_port", "user", "auth_method", "auth_secret", "auth_config",
 		"transport", "log_config", "metadatas", "tls_client_key", "tls_client_cert", "tls_trusted_ca",
-		"description", "enabled", "auto_start", "owned_by", "status", "last_error", "resolved_ips", "resolved_at", "bound_local_ip",
+		"description", "enabled", "auto_start", "status", "last_error", "resolved_ips", "resolved_at", "bound_local_ip",
 	} {
 		if frpSrvCol.Fields.GetByName(fieldName) == nil {
 			t.Fatalf("frp_servers collection missing expected field %q", fieldName)
@@ -264,7 +264,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 	for _, fieldName := range []string{
 		"server", "name", "visitor_type", "server_name", "server_user", "secret_key", "bind_addr",
-		"bind_port", "keep_tunnel_open", "fallback_to", "fallback_timeout_ms", "transport", "description", "enabled", "owned_by",
+		"bind_port", "keep_tunnel_open", "fallback_to", "fallback_timeout_ms", "transport", "description", "enabled",
 	} {
 		if frpVisitorCol.Fields.GetByName(fieldName) == nil {
 			t.Fatalf("frp_visitors collection missing expected field %q", fieldName)
@@ -660,7 +660,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 
 	// 验证回滚后再迁移可正常执行（共 18 份迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(18); err != nil {
+	if _, err := runner.Down(19); err != nil {
 		t.Fatalf("migration down: %v", err)
 	}
 	for _, colName := range []string{
@@ -1117,7 +1117,7 @@ func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 	// 先回滚至 exposure 迁移（1700000009_m3d_exposure）共 10 份迁移。
-	if _, err := runner.Down(10); err != nil {
+	if _, err := runner.Down(11); err != nil {
 		t.Fatalf("down migrations through M3d: %v", err)
 	}
 
@@ -1137,7 +1137,7 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
 	// 先回退至设备发现迁移（1700000012）共 7 份迁移模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
-	if _, err := runner.Down(7); err != nil {
+	if _, err := runner.Down(8); err != nil {
 		t.Fatalf("down migrations through M5: %v", err)
 	}
 	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
@@ -1238,7 +1238,7 @@ func TestMigrationM7MihomoSampleInterval(t *testing.T) {
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
 	// 回退至 sample_interval_ms 迁移（1700000016）共 3 份迁移模拟存量实例
-	if _, err := runner.Down(3); err != nil {
+	if _, err := runner.Down(4); err != nil {
 		t.Fatalf("down migrations through M7: %v", err)
 	}
 	col, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
@@ -1287,7 +1287,7 @@ func TestMigration17DeviceModelAndPTR(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
-	if _, err := runner.Down(2); err != nil {
+	if _, err := runner.Down(3); err != nil {
 		t.Fatalf("down 1700000017: %v", err)
 	}
 	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
@@ -1337,7 +1337,7 @@ func TestMigration18DeviceKindAndNameSource(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
-	if _, err := runner.Down(1); err != nil {
+	if _, err := runner.Down(2); err != nil {
 		t.Fatalf("down 1700000018: %v", err)
 	}
 	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
@@ -1402,5 +1402,148 @@ func TestMigration18DeviceKindAndNameSource(t *testing.T) {
 		if got := rec.GetString("name_source"); got != tc.wantNameSource {
 			t.Fatalf("device %s name_source = %q, want %q", tc.id, got, tc.wantNameSource)
 		}
+	}
+}
+
+// TestMigration19SecretSystemOwnerAndTunnelOwnedBy 验证 1700000019：
+// 1. 为 secrets 新增 system_owner 并严格按三条件回填存量 agent frps 恢复密钥（命中与不命中）；
+// 2. 删除 frp_servers 与 frp_visitors 的 owned_by 字段（保留 frp_proxies.owned_by）。
+func TestMigration19SecretSystemOwnerAndTunnelOwnedBy(t *testing.T) {
+	app := newTestApp(t)
+	runner := core.NewMigrationsRunner(app, core.AppMigrations)
+
+	// 先降级 1700000019 构造升级前存量数据。
+	if _, err := runner.Down(1); err != nil {
+		t.Fatalf("down 1700000019: %v", err)
+	}
+	secCol, err := app.FindCollectionByNameOrId(migrations.CollectionSecrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secCol.Fields.GetByName("system_owner") != nil {
+		t.Fatalf("expected secrets.system_owner removed after down")
+	}
+	for _, colName := range []string{migrations.CollectionFRPServers, migrations.CollectionFRPVisitors} {
+		col, err := app.FindCollectionByNameOrId(colName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if col.Fields.GetByName("owned_by") == nil {
+			t.Fatalf("expected %s.owned_by restored after down", colName)
+		}
+	}
+
+	agentCol, err := app.FindCollectionByNameOrId(migrations.CollectionAgents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgCol, err := app.FindCollectionByNameOrId(migrations.CollectionAgentFRPSConfigs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeSecret := func(name, kind, desc string) *core.Record {
+		r := core.NewRecord(secCol)
+		r.Set("name", name)
+		r.Set("kind", kind)
+		r.Set("description", desc)
+		r.Set("ciphertext", "ct")
+		r.Set("nonce", "nc")
+		r.Set("key_version", 1)
+		if err := app.Save(r); err != nil {
+			t.Fatalf("save secret %s: %v", name, err)
+		}
+		return r
+	}
+	makeAgent := func(name, tokID string) *core.Record {
+		r := core.NewRecord(agentCol)
+		r.Set("name", name)
+		r.Set("url", "https://198.51.100.10:9443")
+		r.Set("spki_sha256", "sha256:0000000000000000000000000000000000000000000000000000000000000000")
+		r.Set("token", tokID)
+		r.Set("enabled", true)
+		if err := app.Save(r); err != nil {
+			t.Fatalf("save agent %s: %v", name, err)
+		}
+		return r
+	}
+
+	tok1 := makeSecret("agent-tok-1", "agent", "")
+	tok2 := makeSecret("agent-tok-2", "agent", "")
+	tok3 := makeSecret("agent-tok-3", "agent", "")
+	ag1 := makeAgent("vps-one", tok1.Id)
+	ag2 := makeAgent("vps-two", tok2.Id)
+	ag3 := makeAgent("vps-three", tok3.Id)
+
+	// 命中用例 1：revert 描述 + 匹配命名 + 仅被 ag1 的 auth_token 引用
+	hitRevert := makeSecret("agent-vps-one-frps-token-a1b2c3d4", "frp", "Restored by agent frps snapshot revert")
+	// 命中用例 2：rollback 描述 + 匹配命名 + 仅被 ag1 的 applied_auth_token 引用
+	hitRollback := makeSecret("agent-vps-one-frps-token-deadbeef", "frp", "Restored by agent frps rollback")
+	// 不命中 1：名称不符
+	missName := makeSecret("user-custom-frp-token", "frp", "Restored by agent frps rollback")
+	// 不命中 2：description 不精确匹配
+	missDesc := makeSecret("agent-vps-two-frps-token-11223344", "frp", "User manual note")
+	// 不命中 3：未被任何 agent 引用
+	missUnref := makeSecret("agent-orphan-frps-token-55667788", "frp", "Restored by agent frps rollback")
+	// 不命中 4：同时被 ag2 和 ag3 引用（多 agent 共享不得回填）
+	missShared := makeSecret("agent-shared-frps-token-99aabbcc", "frp", "Restored by agent frps snapshot revert")
+
+	saveCfg := func(agentID, authTok, appliedTok string) {
+		c := core.NewRecord(cfgCol)
+		c.Set("agent", agentID)
+		c.Set("auth_token", authTok)
+		c.Set("applied_auth_token", appliedTok)
+		if err := app.Save(c); err != nil {
+			t.Fatalf("save agent_frps_config for %s: %v", agentID, err)
+		}
+	}
+	saveCfg(ag1.Id, hitRevert.Id, hitRollback.Id)
+	saveCfg(ag2.Id, missShared.Id, missName.Id)
+	saveCfg(ag3.Id, missDesc.Id, missShared.Id)
+
+	// 重新执行迁移 1700000019。
+	if _, err := runner.Up(); err != nil {
+		t.Fatalf("re-up 1700000019: %v", err)
+	}
+
+	// 验证 system_owner 存量回填的命中与不命中场景。
+	backfillCases := []struct {
+		name      string
+		id        string
+		wantOwner string
+	}{
+		{"hit_revert_auth_token", hitRevert.Id, "agent:" + ag1.Id},
+		{"hit_rollback_applied_auth_token", hitRollback.Id, "agent:" + ag1.Id},
+		{"miss_wrong_name", missName.Id, ""},
+		{"miss_wrong_desc", missDesc.Id, ""},
+		{"miss_unreferenced", missUnref.Id, ""},
+		{"miss_shared_by_two_agents", missShared.Id, ""},
+	}
+	for _, tc := range backfillCases {
+		rec, err := app.FindRecordById(migrations.CollectionSecrets, tc.id)
+		if err != nil {
+			t.Fatalf("reload secret %s: %v", tc.name, err)
+		}
+		if got := rec.GetString("system_owner"); got != tc.wantOwner {
+			t.Errorf("%s: system_owner = %q, want %q", tc.name, got, tc.wantOwner)
+		}
+	}
+
+	// 验证 frp_servers 与 frp_visitors 的 owned_by 已删除，frp_proxies 的 owned_by 保留。
+	for _, colName := range []string{migrations.CollectionFRPServers, migrations.CollectionFRPVisitors} {
+		col, err := app.FindCollectionByNameOrId(colName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if col.Fields.GetByName("owned_by") != nil {
+			t.Fatalf("expected %s.owned_by removed after up", colName)
+		}
+	}
+	proxyCol, err := app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proxyCol.Fields.GetByName("owned_by") == nil {
+		t.Fatalf("expected %s.owned_by preserved", migrations.CollectionFRPProxies)
 	}
 }
