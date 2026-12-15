@@ -556,11 +556,12 @@ func (e *Engine) ensureSupervisor(serverID string) {
 		done:   make(chan struct{}),
 		wakeCh: make(chan struct{}, 1),
 	}
+	initialInst := e.instances[serverID]
 	e.supervisors[serverID] = entry
 	e.superWG.Add(1)
 	e.mu.Unlock()
 
-	go e.superviseServer(supCtx, serverID, entry)
+	go e.superviseServer(supCtx, serverID, entry, initialInst)
 }
 
 // startForSupervisor 在同一把 e.mu 锁下原子校验监管条目的归属与上下文有效性后再占位插入实例，
@@ -584,7 +585,7 @@ func (e *Engine) startForSupervisor(serverID string, entry *supervisorEntry, sup
 	return e.startReserved(serverID, inst)
 }
 
-func (e *Engine) superviseServer(supCtx context.Context, serverID string, entry *supervisorEntry) {
+func (e *Engine) superviseServer(supCtx context.Context, serverID string, entry *supervisorEntry, initialInst *instance) {
 	defer func() {
 		entry.cancel()
 		e.mu.Lock()
@@ -607,7 +608,11 @@ func (e *Engine) superviseServer(supCtx context.Context, serverID string, entry 
 			e.mu.Unlock()
 			return
 		}
-		inst := e.instances[serverID]
+		inst := initialInst
+		initialInst = nil
+		if inst == nil {
+			inst = e.instances[serverID]
+		}
 		e.mu.Unlock()
 
 		if inst != nil {

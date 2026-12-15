@@ -601,12 +601,16 @@ func TestNonceProbeNeverLeaksArbitraryBanner(t *testing.T) {
 	}
 	defer ln.Close()
 	go func() {
-		conn, aErr := ln.Accept()
-		if aErr != nil {
-			return
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.WriteString(c, "SSH-2.0-OpenSSH_9.6p1 SecretBanner\r\n")
+			}(conn)
 		}
-		defer conn.Close()
-		_, _ = io.WriteString(conn, "SSH-2.0-OpenSSH_9.6p1 SecretBanner\r\n")
 	}()
 	port := ln.Addr().(*net.TCPAddr).Port
 

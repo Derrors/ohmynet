@@ -68,7 +68,16 @@ func TestRotatingMultiADNSOrderDoesNotRestartFRPC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
+	var heldMu sync.Mutex
+	var heldConns []net.Conn
+	t.Cleanup(func() {
+		_ = ln.Close()
+		heldMu.Lock()
+		for _, c := range heldConns {
+			_ = c.Close()
+		}
+		heldMu.Unlock()
+	})
 	go func() {
 		for {
 			c, aErr := ln.Accept()
@@ -76,8 +85,17 @@ func TestRotatingMultiADNSOrderDoesNotRestartFRPC(t *testing.T) {
 				return
 			}
 			go func(conn net.Conn) {
+				_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 				buf := make([]byte, 64)
-				_, _ = conn.Read(buf)
+				n, rErr := conn.Read(buf)
+				if rErr != nil || n < 2 || !((buf[0] == 0x00 && buf[1] <= 0x03) || buf[0] == 'o') {
+					_ = conn.Close()
+					return
+				}
+				_ = conn.SetReadDeadline(time.Time{})
+				heldMu.Lock()
+				heldConns = append(heldConns, conn)
+				heldMu.Unlock()
 			}(c)
 		}
 	}()

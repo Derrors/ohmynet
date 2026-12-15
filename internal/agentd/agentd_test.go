@@ -467,7 +467,8 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 	}
 
 	// 实测 tcp / refused / tls / nonce（校验零发送字节） / no_route_family 与限速 6/min。
-	// 1. nonce 监听器：只写 nonce，并校验客户端不发送任何字节。
+	// 1. nonce 监听器：循环 accept，向每条连接写 nonce 并按对端地址记录收到的字节数，
+	//    忽略本机无关探测连接，仅对 prober 实际拨出的连接断言零应用层字节发送。
 	nonceLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -475,18 +476,34 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 	defer nonceLn.Close()
 	noncePort := nonceLn.Addr().(*net.TCPAddr).Port
 	const expectedNonce = "deadbeefcafebabe1234567890abcdef"
-	clientSentBytes := make(chan int, 1)
+	var (
+		nonceMu          sync.Mutex
+		nonceSentByPeer  = make(map[string]int)
+		noncePeerUpdated = make(chan struct{}, 16)
+		proberNoncePeer  string
+	)
 	go func() {
-		conn, err := nonceLn.Accept()
-		if err != nil {
-			return
+		for {
+			conn, aErr := nonceLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				peer := c.RemoteAddr().String()
+				_, _ = io.WriteString(c, agentproto.NonceLinePrefix+expectedNonce+"\n")
+				_ = c.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+				buf := make([]byte, 16)
+				n, _ := c.Read(buf)
+				nonceMu.Lock()
+				nonceSentByPeer[peer] = n
+				nonceMu.Unlock()
+				select {
+				case noncePeerUpdated <- struct{}{}:
+				default:
+				}
+			}(conn)
 		}
-		defer conn.Close()
-		_, _ = io.WriteString(conn, agentproto.NonceLinePrefix+expectedNonce+"\n")
-		_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-		buf := make([]byte, 16)
-		n, _ := conn.Read(buf)
-		clientSentBytes <- n
 	}()
 
 	// 2. TLS 监听器
@@ -544,7 +561,13 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 			}
 		}
 		d := &net.Dialer{Timeout: 3 * time.Second}
-		return d.DialContext(ctx, network, addr)
+		c, dErr := d.DialContext(ctx, network, addr)
+		if dErr == nil && addr == nonceLn.Addr().String() {
+			nonceMu.Lock()
+			proberNoncePeer = c.LocalAddr().String()
+			nonceMu.Unlock()
+		}
+		return c, dErr
 	})
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
@@ -593,8 +616,30 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 	if out.Results[0].Status != agentproto.ProbeStatusOpen || out.Results[0].Nonce != expectedNonce {
 		t.Fatalf("nonce probe mismatch: %+v", out.Results[0])
 	}
-	if sent := <-clientSentBytes; sent != 0 {
-		t.Fatalf("nonce prober sent %d bytes (must send 0 application bytes)", sent)
+	waitDeadline := time.NewTimer(2 * time.Second)
+	defer waitDeadline.Stop()
+	var (
+		gotSent int
+		found   bool
+	)
+	for !found {
+		nonceMu.Lock()
+		peer := proberNoncePeer
+		if peer != "" {
+			gotSent, found = nonceSentByPeer[peer]
+		}
+		nonceMu.Unlock()
+		if found {
+			break
+		}
+		select {
+		case <-noncePeerUpdated:
+		case <-waitDeadline.C:
+			t.Fatalf("timed out waiting for nonce listener to record prober peer %q", peer)
+		}
+	}
+	if gotSent != 0 {
+		t.Fatalf("nonce prober sent %d bytes (must send 0 application bytes)", gotSent)
 	}
 	if out.Results[1].Status != agentproto.ProbeStatusOpen || out.Results[1].CertSHA256 != expectedCertFP {
 		t.Fatalf("tls probe mismatch: got %+v want cert=%s", out.Results[1], expectedCertFP)
