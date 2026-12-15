@@ -570,14 +570,22 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 	}
 
 	if err := u.ServiceMgr.Stop(ctx); err != nil {
-		if ctx.Err() != nil {
-			if startErr := restoreServiceState(); startErr != nil {
-				reason := fmt.Sprintf("stop service canceled (%v); restore service failed: %v", err, startErr)
-				u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, reason, sourceLabel)
-				return nil, fmt.Errorf("stop service before update: %w (restore service failed: %v)", err, startErr)
+		// 无论 ctx 当时是否已取消，Stop 失败时只要原本在运行都必须用独立超时上下文重查服务状态；
+		// 若服务已不在运行（或状态不可判定，如 systemctl 子进程先被信号杀死但 stop 任务已提交给 systemd），
+		// 立即重新拉起服务，并在所有分支记录本次 apply 失败结果。
+		if wasActive {
+			checkCtx, cancelCheck := context.WithTimeout(context.Background(), u.rollbackStartTimeout())
+			stillActive, checkErr := u.ServiceMgr.IsActive(checkCtx)
+			cancelCheck()
+			if checkErr != nil || !stillActive {
+				if startErr := restoreServiceState(); startErr != nil {
+					reason := fmt.Sprintf("stop service failed (%v); restore service failed: %v", err, startErr)
+					u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, reason, sourceLabel)
+					return nil, fmt.Errorf("stop service before update: %w (restore service failed: %v)", err, startErr)
+				}
 			}
-			u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)
 		}
+		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)
 		return nil, fmt.Errorf("stop service before update: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -713,12 +721,9 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 		}
 		var healthErr error
 		if startErr == nil {
+			// HealthCheck 通过即视为升级提交点，不再在通过后二次检查 ctx.Err()，避免误回滚已成功的新版本及新写入数据；
+			// 若在 HealthCheck 进行中被取消，HealthCheck 本身会返回取消错误并触发自动回滚。
 			healthErr = u.ServiceMgr.HealthCheck(ctx, manifest.Version, u.HealthTimeout)
-			if healthErr == nil {
-				if cErr := ctx.Err(); cErr != nil {
-					healthErr = fmt.Errorf("update canceled during health check: %w", cErr)
-				}
-			}
 		}
 		if startErr != nil || healthErr != nil {
 			cause := startErr

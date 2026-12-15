@@ -321,7 +321,7 @@ func TestRuntimeExecuteWaitsForNonBootstrapCommandCleanupOnSignal(t *testing.T) 
 		}
 	})
 
-	t.Run("first_signal_returns_non_zero_even_when_command_returns_nil", func(t *testing.T) {
+	t.Run("first_signal_preserves_command_nil_return_when_command_succeeded", func(t *testing.T) {
 		dataDir := t.TempDir()
 		args := []string{"--dir", dataDir, "update", "test-nil-after-signal"}
 		rt := server.NewRuntime(args, fstest.MapFS{"index.html": {Data: []byte("ok")}})
@@ -337,6 +337,7 @@ func TestRuntimeExecuteWaitsForNonBootstrapCommandCleanupOnSignal(t *testing.T) 
 			RunE: func(cmd *cobra.Command, _ []string) error {
 				close(startedCh)
 				<-cmd.Context().Done()
+				// 模拟命令在信号到达前刚好完成并返回 nil：Execute 不得覆盖为失败。
 				return nil
 			},
 		})
@@ -358,11 +359,49 @@ func TestRuntimeExecuteWaitsForNonBootstrapCommandCleanupOnSignal(t *testing.T) 
 
 		select {
 		case execErr := <-errCh:
-			if execErr == nil {
-				t.Fatalf("expected non-nil error (non-zero exit) when interrupted by signal")
+			if execErr != nil {
+				t.Fatalf("expected command's own nil return preserved on first signal, got: %v", execErr)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for Execute to return")
+		}
+	})
+
+	t.Run("long_running_commands_return_error_when_context_canceled", func(t *testing.T) {
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		// 1. traffic import-neko
+		dataDir := t.TempDir()
+		srcDB := filepath.Join(t.TempDir(), "stats.db")
+		if err := os.WriteFile(srcDB, []byte("placeholder"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		importArgs := []string{"--dir", dataDir, "traffic", "import-neko", "--from", srcDB, "--backend-id", "1", "--instance", "inst-1"}
+		rtImport := server.NewRuntime(importArgs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+		rtImport.RootCmd.SetArgs(importArgs)
+		if err := rtImport.RootCmd.ExecuteContext(canceledCtx); err == nil {
+			t.Fatalf("expected traffic import-neko to return non-nil error on canceled context")
+		}
+
+		// 2. mcp
+		tokFile := filepath.Join(t.TempDir(), "mcp.token")
+		if err := os.WriteFile(tokFile, []byte("omn_mcp_testtoken0123456789abcdef\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mcpArgs := []string{"mcp", "--server", "http://127.0.0.1:1", "--token-file", tokFile}
+		rtMCP := server.NewRuntime(mcpArgs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+		rtMCP.RootCmd.SetArgs(mcpArgs)
+		if err := rtMCP.RootCmd.ExecuteContext(canceledCtx); err == nil {
+			t.Fatalf("expected mcp subcommand to return non-nil error on canceled context")
+		}
+
+		// 3. serve（Bootstrap 前已取消）
+		serveArgs := []string{"--dir", t.TempDir(), "serve", "--http", "127.0.0.1:0"}
+		rtServe := server.NewRuntime(serveArgs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+		rtServe.RootCmd.SetArgs(serveArgs)
+		if err := rtServe.RootCmd.ExecuteContext(canceledCtx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected serve before bootstrap to return context.Canceled, got: %v", err)
 		}
 	})
 

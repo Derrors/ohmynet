@@ -993,6 +993,13 @@ func TestRecoverCleansLeftoverRestoreStageAndReportsUnknownOnCorruptJournal(t *t
 		}
 	})
 
+	t.Run("systemctl_commands_use_isolated_process_group", func(t *testing.T) {
+		cmd := newSystemctlCmd(context.Background(), "stop", "ohmynet.service")
+		if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid {
+			t.Fatalf("expected systemctl command to set SysProcAttr.Setpgid=true, got %+v", cmd.SysProcAttr)
+		}
+	})
+
 	t.Run("cleans_empty_traffic_pre_restore_dir_and_preserves_non_empty", func(t *testing.T) {
 		dataDir := t.TempDir()
 		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "live")
@@ -1127,8 +1134,10 @@ func TestUpdaterApplyContextCancelAfterStopAndAfterBinaryReplace(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		mgr := &fakeServiceManager{
+		var mgr *fakeServiceManager
+		mgr = &fakeServiceManager{
 			onStop: func() error {
+				mgr.setInactive(true)
 				cancel()
 				return context.Canceled
 			},
@@ -1141,6 +1150,104 @@ func TestUpdaterApplyContextCancelAfterStopAndAfterBinaryReplace(t *testing.T) {
 		events := mgr.snapshotEvents()
 		if len(events) < 2 || events[0] != "stop" || events[len(events)-1] != "start" {
 			t.Fatalf("active service must be restored when Stop is canceled, events=%v", events)
+		}
+	})
+
+	t.Run("stop_error_before_ctx_cancel_rechecks_restarts_and_records_outcome", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "old-v1")
+		binPath := filepath.Join(t.TempDir(), "ohmynet")
+		if err := os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var mgr *fakeServiceManager
+		mgr = &fakeServiceManager{
+			onStop: func() error {
+				// 模拟 systemctl stop 子进程先被信号杀死且 systemd 停服任务已使服务下线，
+				// 而 Go 侧 ctx 在 5ms 后才被取消。
+				mgr.setInactive(true)
+				time.AfterFunc(5*time.Millisecond, cancel)
+				return errors.New("systemctl stop ohmynet.service: signal: interrupt")
+			},
+		}
+		u := newTestUpdater(t, pub, dataDir, binPath, mgr)
+		_, err := u.Apply(ctx, ApplyOptions{FromDir: v2Dir, Version: "v0.2.0"})
+		if err == nil {
+			t.Fatalf("expected error from Stop failure")
+		}
+		events := mgr.snapshotEvents()
+		if len(events) < 2 || events[0] != "stop" || events[len(events)-1] != "start" {
+			t.Fatalf("service stopped when Stop errored before ctx cancel must be restarted, events=%v", events)
+		}
+		st, sErr := ReadStatusFile(dataDir)
+		if sErr != nil || st == nil {
+			t.Fatalf("expected update-status.json recorded on Stop error: st=%+v err=%v", st, sErr)
+		}
+		if st.LastApplyResult != ApplyResultError || !strings.Contains(st.LastApplyError, "signal: interrupt") {
+			t.Fatalf("unexpected apply status after Stop error: %+v", st)
+		}
+	})
+
+	t.Run("stop_error_without_ctx_cancel_rechecks_restarts_when_stopped_and_records_outcome", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "old-v1")
+		binPath := filepath.Join(t.TempDir(), "ohmynet")
+		if err := os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var mgr *fakeServiceManager
+		mgr = &fakeServiceManager{
+			onStop: func() error {
+				mgr.setInactive(true)
+				return errors.New("systemctl stop timed out")
+			},
+		}
+		u := newTestUpdater(t, pub, dataDir, binPath, mgr)
+		_, err := u.Apply(context.Background(), ApplyOptions{FromDir: v2Dir, Version: "v0.2.0"})
+		if err == nil {
+			t.Fatalf("expected Stop error")
+		}
+		events := mgr.snapshotEvents()
+		if len(events) < 2 || events[0] != "stop" || events[len(events)-1] != "start" {
+			t.Fatalf("originally-active service now stopped after Stop error must be restarted, events=%v", events)
+		}
+		st, sErr := ReadStatusFile(dataDir)
+		if sErr != nil || st == nil || st.LastApplyResult != ApplyResultError {
+			t.Fatalf("expected LastApplyResult=error recorded on Stop failure, st=%+v err=%v", st, sErr)
+		}
+	})
+
+	t.Run("stop_error_when_still_active_skips_redundant_start_and_records_outcome", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "old-v1")
+		binPath := filepath.Join(t.TempDir(), "ohmynet")
+		if err := os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr := &fakeServiceManager{
+			onStop: func() error {
+				return errors.New("systemctl stop denied")
+			},
+		}
+		u := newTestUpdater(t, pub, dataDir, binPath, mgr)
+		_, err := u.Apply(context.Background(), ApplyOptions{FromDir: v2Dir, Version: "v0.2.0"})
+		if err == nil {
+			t.Fatalf("expected Stop error")
+		}
+		for _, ev := range mgr.snapshotEvents() {
+			if ev == "start" {
+				t.Fatalf("still-active service must not be redundantly started, events=%v", mgr.snapshotEvents())
+			}
+		}
+		st, sErr := ReadStatusFile(dataDir)
+		if sErr != nil || st == nil || st.LastApplyResult != ApplyResultError {
+			t.Fatalf("expected LastApplyResult=error recorded on Stop failure, st=%+v err=%v", st, sErr)
 		}
 	})
 
@@ -1284,6 +1391,53 @@ func TestUpdaterApplyContextCancelAfterStopAndAfterBinaryReplace(t *testing.T) {
 		events := mgr.snapshotEvents()
 		if len(events) < 5 || events[len(events)-2] != "stop" || events[len(events)-1] != "start" {
 			t.Fatalf("expected rollback stop + start after health cancel, events=%v", events)
+		}
+	})
+
+	t.Run("cancel_simultaneous_with_health_check_success_commits_upgrade", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "old-v1")
+		binPath := filepath.Join(t.TempDir(), "ohmynet")
+		if err := os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		startCalls := 0
+		mgr := &fakeServiceManager{
+			onStart: func() error {
+				startCalls++
+				if startCalls == 1 {
+					seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "committed-v2")
+				}
+				return nil
+			},
+			onHealth: func(string) error {
+				// 模拟健康检查已通过的同一瞬间收到取消信号：通过即视为提交点，不得回滚新版本数据。
+				cancel()
+				return nil
+			},
+		}
+		u := newTestUpdater(t, pub, dataDir, binPath, mgr)
+		res, err := u.Apply(ctx, ApplyOptions{FromDir: v2Dir, Version: "v0.2.0"})
+		if err != nil {
+			t.Fatalf("upgrade whose HealthCheck already succeeded must NOT be rolled back on simultaneous cancel, got: %v", err)
+		}
+		if res == nil || res.Outcome != ApplyResultOK {
+			t.Fatalf("expected ApplyResultOK, got %+v", res)
+		}
+		gotBin, rErr := os.ReadFile(binPath)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if string(gotBin) != "ohmynet-v0.2.0" {
+			t.Fatalf("binary must remain committed v0.2.0, got %q", string(gotBin))
+		}
+		tLabel, pbLabel := readDatabaseLabels(t, dataDir)
+		if tLabel != "committed-v2" || pbLabel != "committed-v2" {
+			t.Fatalf("new version data must be preserved after HealthCheck succeeded, got traffic=%q pb=%q", tLabel, pbLabel)
 		}
 	})
 }

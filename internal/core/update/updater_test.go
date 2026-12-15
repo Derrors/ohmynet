@@ -42,6 +42,12 @@ func (f *fakeServiceManager) IsActive(_ context.Context) (bool, error) {
 	return !f.inactive, nil
 }
 
+func (f *fakeServiceManager) setInactive(v bool) {
+	f.mu.Lock()
+	f.inactive = v
+	f.mu.Unlock()
+}
+
 func (f *fakeServiceManager) Stop(_ context.Context) error {
 	f.mu.Lock()
 	f.events = append(f.events, "stop")

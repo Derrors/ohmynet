@@ -186,27 +186,23 @@ func (rt *Runtime) Execute(args []string) error {
 	}()
 
 	var (
-		execErr      error
-		interrupted  bool
-		interruptSig os.Signal
+		execErr     error
+		interrupted bool
 	)
 	select {
-	case sig := <-sigCh:
+	case <-sigCh:
 		interrupted = true
-		interruptSig = sig
 		cancelRun()
 	case execErr = <-execCh:
 	}
 
 	if !rt.App.IsBootstrapped() {
 		if interrupted {
-			// 对未走 Bootstrap 的子命令（如 update、traffic、mcp），收到首个信号后必须等待命令完成回滚与清理，
-			// 并确保以非零状态退出；若再次收到信号则允许立即强制退出（同样返回非零错误）。
+			// 对未走 Bootstrap 的子命令（如 update、traffic、mcp），收到首个信号后等待命令完成回滚与清理，
+			// 以命令自身返回值为准（避免信号恰好落在命令成功完成之后被误报失败）；
+			// 若再次收到信号则允许立即强制退出并返回非零错误。
 			select {
 			case execErr = <-execCh:
-				if execErr == nil {
-					execErr = fmt.Errorf("command interrupted by signal %s", interruptSig)
-				}
 			case sig2 := <-sigCh:
 				return fmt.Errorf("command forcefully terminated by second signal %s", sig2)
 			}
