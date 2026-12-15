@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/secret"
@@ -637,5 +638,196 @@ func TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache(t *te
 				t.Fatalf("mixed external-IP host must NOT receive ingress token: protos=%v tokens=%v", rp, rt)
 			}
 		}
+	}
+}
+
+func TestAdminTargetNegativeCacheUsesShortTTL(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		adminMu   sync.Mutex
+		gotTokens []string
+	)
+	mockAdmin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/health" {
+			http.NotFound(w, r)
+			return
+		}
+		adminMu.Lock()
+		gotTokens = append(gotTokens, r.Header.Get(streamguard.HeaderIngressToken))
+		adminMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ttl-admin-ok"))
+	}))
+	defer mockAdmin.Close()
+
+	adminAddr := strings.TrimPrefix(mockAdmin.URL, "http://")
+	_, adminPortStr, err := net.SplitHostPort(adminAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+	auditSvc := audit.NewService(app, nil)
+	keyBytes := make([]byte, secret.MasterKeySize)
+	if _, err := rand.Read(keyBytes); err != nil {
+		t.Fatal(err)
+	}
+	mk := &secret.MasterKey{Bytes: keyBytes, Version: 1, Source: "test"}
+	secSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		clockMu        sync.Mutex
+		now            = time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC)
+		dynAdminActive atomic.Bool
+		dynLookups     atomic.Int32
+		posLookups     atomic.Int32
+	)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	netMgr := netx.NewManager(netx.Config{
+		LocalHostLookup: func(_ context.Context, host string) ([]netip.Addr, error) {
+			switch strings.ToLower(strings.TrimSpace(host)) {
+			case "dynnas":
+				dynLookups.Add(1)
+				if dynAdminActive.Load() {
+					return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+				}
+				// 初始解析包含外部地址，触发否定判定（isAdmin=false）。
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("198.51.100.88")}, nil
+			case "posnas":
+				posLookups.Add(1)
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			default:
+				return nil, fmt.Errorf("unknown host %q", host)
+			}
+		},
+	})
+
+	svc, err := ingress.NewService(ingress.ServiceConfig{
+		App:           app,
+		NetMgr:        netMgr,
+		Secrets:       secSvc,
+		Audit:         auditSvc,
+		AdminHTTPAddr: adminAddr,
+		Now:           nowFn,
+		LocalAllIPs: func() ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("::1")}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Stop)
+
+	st, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", ingress.Settings{
+		DirectListen: []string{"127.0.0.1:0"},
+		FRPListen:    "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var directAddr string
+	for _, ln := range st.Listeners {
+		if ln.Type == ingress.ListenerDirect && ln.Listening {
+			directAddr = ln.BoundAddr
+		}
+	}
+	const expectedToken = "short-neg-ttl-tok-123"
+	svc.SetIngressProtoToken(expectedToken)
+
+	env := &ingressTestEnv{
+		app:        app,
+		secrets:    secSvc,
+		auditSvc:   auditSvc,
+		netMgr:     netMgr,
+		svc:        svc,
+		directAddr: directAddr,
+	}
+	_, pool := env.insertValidCert(t, []string{"dyn-ui.example.com", "pos-ui.example.com"}, 9110, true)
+
+	col, err := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		host     string
+		upstream string
+	}{
+		{host: "dyn-ui.example.com", upstream: "http://dynnas:" + adminPortStr},
+		{host: "pos-ui.example.com", upstream: "http://posnas:" + adminPortStr},
+	} {
+		rec := core.NewRecord(col)
+		rec.Set("hostname", item.host)
+		rec.Set("upstream", item.upstream)
+		rec.Set("access", ingress.AccessPublic)
+		rec.Set("allow_admin_ui", true)
+		rec.Set("enabled", true)
+		if err := app.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := svc.ReloadRoutes(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 首次请求 posnas（肯定结果）与 dynnas（否定结果）。
+	if resp, _, _, err := env.doTLSRequest(t, directAddr, "pos-ui.example.com", "pos-ui.example.com", "/api/health", nil, pool, nil); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("posnas first request failed: resp=%v err=%v", resp, err)
+	}
+	_, _, _, _ = env.doTLSRequest(t, directAddr, "dyn-ui.example.com", "dyn-ui.example.com", "/api/health", nil, pool, nil)
+	posLookupsAfterFirst := posLookups.Load()
+
+	// 2. 切换 dynnas 为纯本机管理地址，仅推进 6 秒（> 5s 否定 TTL，但 < 30s 肯定 TTL）：
+	//    - dynnas 否定缓存必须已过期并重新解析，成功注入管理令牌；
+	//    - posnas 肯定缓存仍未过期（不增加解析次数）。
+	dynAdminActive.Store(true)
+	advance(6 * time.Second)
+
+	adminMu.Lock()
+	gotTokens = nil
+	adminMu.Unlock()
+
+	respDyn, _, _, err := env.doTLSRequest(t, directAddr, "dyn-ui.example.com", "dyn-ui.example.com", "/api/health", nil, pool, nil)
+	if err != nil || respDyn.StatusCode != http.StatusOK {
+		t.Fatalf("dynnas after 6s failed: resp=%v err=%v", respDyn, err)
+	}
+	adminMu.Lock()
+	dynToks := append([]string(nil), gotTokens...)
+	adminMu.Unlock()
+	if len(dynToks) != 1 || dynToks[0] != expectedToken {
+		t.Fatalf("negative cache must expire after ~5s and inject token on updated DNS, got tokens=%v", dynToks)
+	}
+
+	// 肯定结果在 6s 后（以及推进到 20s 时）仍保持缓存，不重复解析。
+	advance(14 * time.Second)
+	if resp, _, _, err := env.doTLSRequest(t, directAddr, "pos-ui.example.com", "pos-ui.example.com", "/api/health", nil, pool, nil); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("posnas cached request at 20s failed: resp=%v err=%v", resp, err)
+	}
+	if got := posLookups.Load(); got != posLookupsAfterFirst {
+		t.Fatalf("positive cache must remain valid for 30s (at 20s expected %d lookups, got %d)", posLookupsAfterFirst, got)
 	}
 }

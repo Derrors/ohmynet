@@ -959,8 +959,9 @@ var errNotAdminTarget = errors.New("dial target is not ohmynet admin listener")
 // adminTokenTransport 在把请求交给带内部令牌的连接池前先校验目标地址是否指向 ohmynet 管理监听，
 // 并在拨号层复核底层远端地址；普通上游直接走无令牌 regular 连接池，不会因回退路径提前关闭请求体。
 const (
-	adminTargetCacheTTL        = 30 * time.Second
-	adminTargetCacheMaxEntries = 256
+	adminTargetCacheTTL         = 30 * time.Second
+	adminTargetNegativeCacheTTL = 5 * time.Second
+	adminTargetCacheMaxEntries  = 256
 )
 
 type adminTargetCacheKey struct {
@@ -1048,10 +1049,14 @@ func (t *adminTokenTransport) storeCachedTarget(key adminTargetCacheKey, pinnedA
 			clear(t.cache)
 		}
 	}
+	ttl := adminTargetCacheTTL
+	if !isAdmin {
+		ttl = adminTargetNegativeCacheTTL
+	}
 	t.cache[key] = adminTargetCacheEntry{
 		pinnedAddr: pinnedAddr,
 		isAdmin:    isAdmin,
-		expiresAt:  now.Add(adminTargetCacheTTL),
+		expiresAt:  now.Add(ttl),
 	}
 }
 

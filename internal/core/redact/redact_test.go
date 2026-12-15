@@ -389,3 +389,101 @@ func TestAuditDetailWithKeyRespectsJSONMarshalerAndRawMessageWithAndWithoutNaN(t
 		})
 	}
 }
+
+type panickingJSONMarshaler struct{}
+
+func (panickingJSONMarshaler) MarshalJSON() ([]byte, error) {
+	panic("SENT_PANIC_SECRET_DO_NOT_LEAK")
+}
+
+type panickingTextMarshaler struct{}
+
+func (panickingTextMarshaler) MarshalText() ([]byte, error) {
+	panic("SENT_PANIC_TEXT_SECRET_DO_NOT_LEAK")
+}
+
+type ptrTextOnlyMarshaler struct {
+	Inner string
+}
+
+func (p *ptrTextOnlyMarshaler) MarshalText() ([]byte, error) {
+	return []byte("token=" + p.Inner), nil
+}
+
+func TestAuditDetailWithKeyRecoversPanickingMarshaler(t *testing.T) {
+	key := redact.DeriveHMACKey([]byte("0123456789abcdef0123456789abcdef"), redact.DomainProxyPreview)
+
+	for _, tc := range []struct {
+		name   string
+		detail map[string]any
+	}{
+		{
+			name:   "json_marshaler_panic_fast_path",
+			detail: map[string]any{"boom": panickingJSONMarshaler{}},
+		},
+		{
+			name:   "json_marshaler_panic_fallback_path",
+			detail: map[string]any{"nan": math.NaN(), "boom": panickingJSONMarshaler{}},
+		},
+		{
+			name:   "text_marshaler_panic_fallback_path",
+			detail: map[string]any{"nan": math.NaN(), "boom": panickingTextMarshaler{}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redact.AuditDetailWithKey(key, tc.detail)
+			if flag, _ := got["audit_detail_unserializable"].(bool); !flag {
+				t.Fatalf("%s: expected audit_detail_unserializable=true, got %#v", tc.name, got)
+			}
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("recovered detail must marshal cleanly: %v", err)
+			}
+			if strings.Contains(string(raw), "SENT_PANIC_") {
+				t.Fatalf("panic payload leaked into recovered audit detail: %s", string(raw))
+			}
+		})
+	}
+}
+
+func TestAuditDetailWithKeyHonorsNonAddressablePointerMarshaler(t *testing.T) {
+	key := redact.DeriveHMACKey([]byte("0123456789abcdef0123456789abcdef"), redact.DomainProxyPreview)
+
+	for _, withNaN := range []bool{false, true} {
+		mode := "without_nan"
+		if withNaN {
+			mode = "with_nan"
+		}
+		t.Run(mode, func(t *testing.T) {
+			detail := map[string]any{
+				"nonaddr_ptr_json": maskedPtrMarshaler{Inner: "SENT_NONADDR_JSON"},
+				"nonaddr_outer":    outerWithPtrField{Cfg: maskedPtrMarshaler{Inner: "SENT_NONADDR_FIELD"}},
+				"nonaddr_ptr_text": ptrTextOnlyMarshaler{Inner: "SENT_NONADDR_TEXT"},
+			}
+			if withNaN {
+				detail["nan"] = math.NaN()
+			}
+			got := redact.AuditDetailWithKey(key, detail)
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("marshal sanitized detail: %v", err)
+			}
+			encoded := string(raw)
+			for _, forbidden := range []string{"SENT_NONADDR_JSON", "SENT_NONADDR_FIELD", "SENT_NONADDR_TEXT"} {
+				if strings.Contains(encoded, forbidden) {
+					t.Fatalf("non-addressable pointer marshaler leaked %q: %s", forbidden, encoded)
+				}
+			}
+			if got["nonaddr_ptr_json"] != "***" {
+				t.Fatalf("nonaddr_ptr_json = %#v, want \"***\"", got["nonaddr_ptr_json"])
+			}
+			outer, ok := got["nonaddr_outer"].(map[string]any)
+			if !ok || outer["cfg"] != "***" {
+				t.Fatalf("nonaddr_outer = %#v, want map[cfg:***]", got["nonaddr_outer"])
+			}
+			if txt, _ := got["nonaddr_ptr_text"].(string); !strings.Contains(txt, "«redacted:") {
+				t.Fatalf("nonaddr_ptr_text = %#v, want redacted text", got["nonaddr_ptr_text"])
+			}
+		})
+	}
+}

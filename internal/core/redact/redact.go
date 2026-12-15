@@ -305,20 +305,30 @@ var (
 
 // AuditDetailWithKey 先在顶层做一次 JSON 归一（覆盖嵌套 map/slice 与任意结构体），
 // 再递归对字符串值执行统一脱敏（URL 凭据与查询参数、PEM、token 等）并对敏感键下的标量值遮蔽。
-// 当部分字段无法 JSON 序列化（如 NaN/Inf、chan、func、循环引用）时，改为单趟逐键反射遍历，
-// 按 encoding/json 优先级遵守 json.Marshaler / json.RawMessage / encoding.TextMarshaler，
-// 按当前递归路径检测 map/slice/pointer 循环引用并将不可序列化的单个值替换为不透明占位符，
-// 严禁逐层重复 json.Marshal 或退化为 fmt.Sprint 原值输出。
-func AuditDetailWithKey(key []byte, detail map[string]any) map[string]any {
+// 当部分字段无法 JSON 序列化（如 NaN/Inf、chan、func、循环引用）或包含不可取址的指针接收者 Marshaler 时，
+// 改为单趟逐键反射遍历，按 encoding/json 优先级遵守 json.Marshaler / json.RawMessage / encoding.TextMarshaler
+// （对不可取址但指针类型实现了 Marshaler 的值复制一份可取址副本调用），按当前递归路径检测循环引用；
+// 若自定义 Marshaler 内部发生 panic，统一 recover 并返回占位符与 audit_detail_unserializable 标记，避免击穿后台协程。
+func AuditDetailWithKey(key []byte, detail map[string]any) (res map[string]any) {
 	if len(detail) == 0 {
 		return map[string]any{}
 	}
-	if norm, ok := NormalizeJSONValue(detail); ok {
-		sanitized := redactAuditValue(key, norm, false)
-		if m, ok := sanitized.(map[string]any); ok && m != nil {
-			return m
+	defer func() {
+		if recover() != nil {
+			res = map[string]any{
+				"audit_detail_unserializable": true,
+				"detail":                      unserializableAuditPlaceholder,
+			}
 		}
-		return map[string]any{}
+	}()
+	if !hasNonAddressablePtrMarshaler(detail) {
+		if norm, ok := NormalizeJSONValue(detail); ok {
+			sanitized := redactAuditValue(key, norm, false)
+			if m, ok := sanitized.(map[string]any); ok && m != nil {
+				return m
+			}
+			return map[string]any{}
+		}
 	}
 	visiting := make(map[auditVisitKey]struct{})
 	if rv := reflect.ValueOf(detail); rv.Kind() == reflect.Map && !rv.IsNil() {
@@ -331,6 +341,122 @@ func AuditDetailWithKey(key []byte, detail map[string]any) map[string]any {
 		out[k] = normalizeAndRedactAuditValue(key, reflect.ValueOf(v), isAuditSensitiveValueKey(k), 1, visiting)
 	}
 	return out
+}
+
+func hasNonAddressablePtrMarshaler(detail map[string]any) bool {
+	visiting := make(map[auditVisitKey]struct{})
+	clean := make(map[auditVisitKey]struct{})
+	if rv := reflect.ValueOf(detail); rv.Kind() == reflect.Map && !rv.IsNil() {
+		vk := auditVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		visiting[vk] = struct{}{}
+		defer delete(visiting, vk)
+	}
+	for _, v := range detail {
+		if scanNonAddressablePtrMarshaler(reflect.ValueOf(v), 1, visiting, clean) {
+			return true
+		}
+	}
+	return false
+}
+
+func scanNonAddressablePtrMarshaler(rv reflect.Value, depth int, visiting, clean map[auditVisitKey]struct{}) bool {
+	if !rv.IsValid() {
+		return false
+	}
+	if depth >= maxAuditRedactDepth {
+		return true
+	}
+	for rv.Kind() == reflect.Interface {
+		if rv.IsNil() {
+			return false
+		}
+		rv = rv.Elem()
+	}
+	t := rv.Type()
+	if t == rawMessageType || t.Implements(jsonMarshalerType) || t.Implements(textMarshalerType) {
+		return false
+	}
+	if !rv.CanAddr() && (reflect.PointerTo(t).Implements(jsonMarshalerType) || reflect.PointerTo(t).Implements(textMarshalerType)) {
+		return true
+	}
+	switch rv.Kind() {
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return false
+		}
+		vk := auditVisitKey{ptr: rv.Pointer(), typ: t}
+		if _, ok := clean[vk]; ok {
+			return false
+		}
+		if _, seen := visiting[vk]; seen {
+			return true
+		}
+		visiting[vk] = struct{}{}
+		defer delete(visiting, vk)
+		if scanNonAddressablePtrMarshaler(rv.Elem(), depth+1, visiting, clean) {
+			return true
+		}
+		clean[vk] = struct{}{}
+	case reflect.Map:
+		if rv.IsNil() {
+			return false
+		}
+		vk := auditVisitKey{ptr: rv.Pointer(), typ: t}
+		if _, ok := clean[vk]; ok {
+			return false
+		}
+		if _, seen := visiting[vk]; seen {
+			return true
+		}
+		visiting[vk] = struct{}{}
+		defer delete(visiting, vk)
+		iter := rv.MapRange()
+		for iter.Next() {
+			if scanNonAddressablePtrMarshaler(iter.Value(), depth+1, visiting, clean) {
+				return true
+			}
+		}
+		clean[vk] = struct{}{}
+	case reflect.Slice:
+		if rv.IsNil() || rv.Len() == 0 || t.Elem().Kind() == reflect.Uint8 {
+			return false
+		}
+		vk := auditVisitKey{ptr: rv.Pointer(), typ: t}
+		if _, ok := clean[vk]; ok {
+			return false
+		}
+		if _, seen := visiting[vk]; seen {
+			return true
+		}
+		visiting[vk] = struct{}{}
+		defer delete(visiting, vk)
+		for i := 0; i < rv.Len(); i++ {
+			if scanNonAddressablePtrMarshaler(rv.Index(i), depth+1, visiting, clean) {
+				return true
+			}
+		}
+		clean[vk] = struct{}{}
+	case reflect.Array:
+		for i := 0; i < rv.Len(); i++ {
+			if scanNonAddressablePtrMarshaler(rv.Index(i), depth+1, visiting, clean) {
+				return true
+			}
+		}
+	case reflect.Struct:
+		for i := 0; i < t.NumField(); i++ {
+			sf := t.Field(i)
+			if !sf.IsExported() {
+				continue
+			}
+			if _, skip := auditStructFieldName(sf); skip {
+				continue
+			}
+			if scanNonAddressablePtrMarshaler(rv.Field(i), depth+1, visiting, clean) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func decodeAndRedactJSONBytes(key []byte, raw []byte, forceRedact bool) any {
@@ -356,38 +482,55 @@ func tryAuditCustomMarshaler(key []byte, rv reflect.Value, forceRedact bool) (an
 		return decodeAndRedactJSONBytes(key, rv.Bytes(), forceRedact), true
 	}
 
-	// 按 encoding/json 优先级：先 json.Marshaler（值本身，其次可取址时的指针），再 encoding.TextMarshaler。
-	if rv.CanInterface() && rv.Type().Implements(jsonMarshalerType) {
-		jm := rv.Interface().(json.Marshaler)
-		b, err := jm.MarshalJSON()
-		if err != nil {
-			return unserializableAuditPlaceholder, true
+	// 按 encoding/json 优先级并更严格脱敏：先 json.Marshaler，再 encoding.TextMarshaler；
+	// 即使值不可取址，只要其指针类型实现了 Marshaler，也复制一份可取址副本调用，防止字段明文泄漏。
+	if rv.CanInterface() {
+		if rv.Type().Implements(jsonMarshalerType) {
+			jm := rv.Interface().(json.Marshaler)
+			b, err := jm.MarshalJSON()
+			if err != nil {
+				return unserializableAuditPlaceholder, true
+			}
+			return decodeAndRedactJSONBytes(key, b, forceRedact), true
 		}
-		return decodeAndRedactJSONBytes(key, b, forceRedact), true
-	}
-	if rv.CanAddr() && rv.Addr().CanInterface() && rv.Addr().Type().Implements(jsonMarshalerType) {
-		jm := rv.Addr().Interface().(json.Marshaler)
-		b, err := jm.MarshalJSON()
-		if err != nil {
-			return unserializableAuditPlaceholder, true
+		if reflect.PointerTo(rv.Type()).Implements(jsonMarshalerType) {
+			var ptr reflect.Value
+			if rv.CanAddr() {
+				ptr = rv.Addr()
+			} else {
+				ptr = reflect.New(rv.Type())
+				ptr.Elem().Set(rv)
+			}
+			jm := ptr.Interface().(json.Marshaler)
+			b, err := jm.MarshalJSON()
+			if err != nil {
+				return unserializableAuditPlaceholder, true
+			}
+			return decodeAndRedactJSONBytes(key, b, forceRedact), true
 		}
-		return decodeAndRedactJSONBytes(key, b, forceRedact), true
-	}
-	if rv.CanInterface() && rv.Type().Implements(textMarshalerType) {
-		tm := rv.Interface().(encoding.TextMarshaler)
-		b, err := tm.MarshalText()
-		if err != nil {
-			return unserializableAuditPlaceholder, true
+		if rv.Type().Implements(textMarshalerType) {
+			tm := rv.Interface().(encoding.TextMarshaler)
+			b, err := tm.MarshalText()
+			if err != nil {
+				return unserializableAuditPlaceholder, true
+			}
+			return redactAuditValue(key, string(b), forceRedact), true
 		}
-		return redactAuditValue(key, string(b), forceRedact), true
-	}
-	if rv.CanAddr() && rv.Addr().CanInterface() && rv.Addr().Type().Implements(textMarshalerType) {
-		tm := rv.Addr().Interface().(encoding.TextMarshaler)
-		b, err := tm.MarshalText()
-		if err != nil {
-			return unserializableAuditPlaceholder, true
+		if reflect.PointerTo(rv.Type()).Implements(textMarshalerType) {
+			var ptr reflect.Value
+			if rv.CanAddr() {
+				ptr = rv.Addr()
+			} else {
+				ptr = reflect.New(rv.Type())
+				ptr.Elem().Set(rv)
+			}
+			tm := ptr.Interface().(encoding.TextMarshaler)
+			b, err := tm.MarshalText()
+			if err != nil {
+				return unserializableAuditPlaceholder, true
+			}
+			return redactAuditValue(key, string(b), forceRedact), true
 		}
-		return redactAuditValue(key, string(b), forceRedact), true
 	}
 	return nil, false
 }
