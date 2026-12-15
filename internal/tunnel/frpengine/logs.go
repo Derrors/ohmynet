@@ -477,7 +477,9 @@ func (e *Engine) StreamLog(
 	if _, wErr := fmt.Fprint(w, replayEndFrame); wErr != nil {
 		return wErr
 	}
-	flusher.Flush()
+	if wErr := streamguard.FlushSSE(w, flusher); wErr != nil {
+		return wErr
+	}
 
 	offset, err := file.Seek(0, io.SeekEnd)
 	if err != nil {
@@ -532,7 +534,9 @@ func (e *Engine) StreamLog(
 				}
 			}
 			if hasData {
-				flusher.Flush()
+				if wErr := streamguard.FlushSSE(w, flusher); wErr != nil {
+					return wErr
+				}
 			}
 		}
 	}

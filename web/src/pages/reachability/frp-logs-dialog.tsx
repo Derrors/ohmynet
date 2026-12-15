@@ -37,6 +37,40 @@ export interface ServerLogsDialogProps {
 const LOG_SSE_INITIAL_BACKOFF_MS = 1000;
 const LOG_SSE_MAX_BACKOFF_MS = 30_000;
 const LOG_SSE_MAX_RETRIES = 10;
+const LOG_MAX_LINES = 500;
+
+/**
+ * 将重连后服务端回放的尾部日志与界面已有日志做最长后缀-前缀重叠去重，
+ * 避免重复追加回放行，同时保留断线期间新增的日志行。
+ */
+export function mergeReplayLines(
+  prev: string[],
+  replay: string[],
+  maxLines = LOG_MAX_LINES,
+): string[] {
+  if (replay.length === 0) return prev;
+  const maxOverlap = Math.min(prev.length, replay.length);
+  let overlap = 0;
+  for (let k = maxOverlap; k >= 1; k--) {
+    let match = true;
+    const prevStart = prev.length - k;
+    for (let i = 0; i < k; i++) {
+      if (prev[prevStart + i] !== replay[i]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      overlap = k;
+      break;
+    }
+  }
+  const merged =
+    overlap === replay.length ? prev : [...prev, ...replay.slice(overlap)];
+  return merged.length > maxLines
+    ? merged.slice(merged.length - maxLines)
+    : merged;
+}
 
 export function ServerLogsDialog({ server, onClose }: ServerLogsDialogProps) {
   const { t } = useTranslation();
@@ -55,12 +89,17 @@ export function ServerLogsDialog({ server, onClose }: ServerLogsDialogProps) {
     }
     let closed = false;
     let es: EventSource | null = null;
+    let replayEndHandler: (() => void) | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let retryAttempt = 0;
     let tailLoaded = false;
 
     const closeEventSource = () => {
       if (!es) return;
+      if (replayEndHandler) {
+        es.removeEventListener("replay-end", replayEndHandler);
+        replayEndHandler = null;
+      }
       es.onopen = null;
       es.onmessage = null;
       es.onerror = null;
@@ -99,6 +138,20 @@ export function ServerLogsDialog({ server, onClose }: ServerLogsDialogProps) {
         const url = `/api/tunnel/servers/${encodeURIComponent(server.id)}/logs/stream?ticket=${encodeURIComponent(ticket.ticket)}&level=${encodeURIComponent(level)}`;
         const source = new EventSource(url);
         es = source;
+        let inReplay = true;
+        let replayBuf: string[] = [];
+
+        const handleReplayEnd = () => {
+          if (closed || es !== source) return;
+          inReplay = false;
+          const batch = replayBuf;
+          replayBuf = [];
+          if (pausedRef.current || batch.length === 0) return;
+          setLines((prev) => mergeReplayLines(prev, batch, LOG_MAX_LINES));
+        };
+        replayEndHandler = handleReplayEnd;
+        source.addEventListener("replay-end", handleReplayEnd);
+
         source.onopen = () => {
           if (closed || es !== source) return;
           retryAttempt = 0;
@@ -106,9 +159,16 @@ export function ServerLogsDialog({ server, onClose }: ServerLogsDialogProps) {
         };
         source.onmessage = (ev) => {
           if (closed || es !== source || pausedRef.current) return;
+          const line = String(ev.data);
+          if (inReplay) {
+            replayBuf.push(line);
+            return;
+          }
           setLines((prev) => {
-            const next = [...prev, String(ev.data)];
-            return next.length > 500 ? next.slice(next.length - 500) : next;
+            const next = [...prev, line];
+            return next.length > LOG_MAX_LINES
+              ? next.slice(next.length - LOG_MAX_LINES)
+              : next;
           });
         };
         source.onerror = () => {

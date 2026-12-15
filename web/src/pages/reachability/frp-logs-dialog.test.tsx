@@ -12,10 +12,29 @@ class FakeEventSource {
   onopen: (() => void) | null = null;
   onmessage: ((ev: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
+  private listeners = new Map<string, Array<(ev: { data: string }) => void>>();
 
   constructor(url: string) {
     this.url = url;
     FakeEventSource.instances.push(this);
+  }
+
+  addEventListener(type: string, cb: (ev: { data: string }) => void) {
+    const arr = this.listeners.get(type) ?? [];
+    arr.push(cb);
+    this.listeners.set(type, arr);
+  }
+
+  removeEventListener(type: string, cb: (ev: { data: string }) => void) {
+    const arr = this.listeners.get(type);
+    if (!arr) return;
+    this.listeners.set(type, arr.filter((fn) => fn !== cb));
+  }
+
+  emitEvent(type: string, data = "{}") {
+    for (const cb of this.listeners.get(type) ?? []) {
+      cb({ data });
+    }
   }
 
   close() {
@@ -127,5 +146,68 @@ describe("ServerLogsDialog SSE single-use ticket reconnect", () => {
 
     unmount();
     expect(second.closed).toBe(true);
+  });
+
+  it("deduplicates replayed log lines across reconnect without dropping new lines", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.spyOn(tunnelApi, "tailLogs").mockResolvedValue({
+      server_id: "srv-1",
+      lines: ["[1] boot", "[2] connected"],
+    });
+    vi.spyOn(tunnelApi, "issueLogTicket")
+      .mockResolvedValueOnce({ ticket: "ticket-a", expires_in_seconds: 60 })
+      .mockResolvedValueOnce({ ticket: "ticket-b", expires_in_seconds: 60 });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container, unmount } = render(
+      <QueryClientProvider client={qc}>
+        <ServerLogsDialog server={SAMPLE_SERVER} onClose={vi.fn()} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(FakeEventSource.instances).toHaveLength(1);
+    });
+    const first = FakeEventSource.instances[0];
+    act(() => {
+      first.onopen?.();
+      // 首次建连回放与 tailLogs 重叠的行 + replay-end + 一条实时行
+      first.onmessage?.({ data: "[1] boot" });
+      first.onmessage?.({ data: "[2] connected" });
+      first.emitEvent("replay-end");
+      first.onmessage?.({ data: "[3] proxy started" });
+    });
+
+    const pre = document.body.querySelector("pre");
+    expect(pre?.textContent).toBe("[1] boot\n[2] connected\n[3] proxy started");
+
+    // 断线重连后服务端回放最近日志（含重叠行 + 断线期间产生的新行）
+    act(() => {
+      first.onerror?.();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1100);
+    });
+    await waitFor(() => {
+      expect(FakeEventSource.instances).toHaveLength(2);
+    });
+
+    const second = FakeEventSource.instances[1];
+    act(() => {
+      second.onopen?.();
+      second.onmessage?.({ data: "[2] connected" });
+      second.onmessage?.({ data: "[3] proxy started" });
+      second.onmessage?.({ data: "[4] during reconnect" });
+      second.emitEvent("replay-end");
+      second.onmessage?.({ data: "[5] live after reconnect" });
+    });
+
+    expect(pre?.textContent).toBe(
+      "[1] boot\n[2] connected\n[3] proxy started\n[4] during reconnect\n[5] live after reconnect",
+    );
+
+    unmount();
   });
 });

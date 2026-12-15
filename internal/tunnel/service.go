@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -108,7 +109,8 @@ type Service struct {
 
 	schedRunner schedule.Runner
 
-	streamGuard *streamguard.Guard
+	streamGuard     *streamguard.Guard
+	sseWriteTimeout atomic.Int64
 
 	serverRefCheckersMu sync.RWMutex
 	serverRefCheckers   []func(ctx context.Context, serverID string) ([]string, error)

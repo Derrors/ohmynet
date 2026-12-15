@@ -80,7 +80,7 @@ type activeListener struct {
 }
 
 func (s *Service) buildReverseProxy(targetURL *url.URL, skipVerify bool, stripAuth bool, allowAdminUI bool) *httputil.ReverseProxy {
-	var transport *http.Transport
+	var transport http.RoundTripper
 	switch {
 	case allowAdminUI && skipVerify:
 		transport = s.transportSkipVerify
@@ -122,15 +122,12 @@ func (s *Service) buildReverseProxy(targetURL *url.URL, skipVerify bool, stripAu
 			pr.Out.Header.Del("X-Real-IP")
 
 			// 管理界面专属路由：保留原始 Host 以便控制面同源校验与 CSP 匹配访问域名，
-			// 并写入经进程内随机令牌签名的受信任协议头（绝不发往非管理外部上游）。
+			// 仅通过上下文传递接入协议，由 Transport 在拨号确认目标确为管理监听后才注入内部令牌头。
 			if allowAdminUI {
 				if pr.In.Host != "" {
 					pr.Out.Host = pr.In.Host
 				}
-				if tok := s.ingressProtoTokenValue(); tok != "" {
-					pr.Out.Header.Set(streamguard.HeaderIngressProto, proto)
-					pr.Out.Header.Set(streamguard.HeaderIngressToken, tok)
-				}
+				pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), ingressAdminProtoCtxKey{}, proto))
 			}
 
 			// basic_auth 路由在转发给上游前必须删除 Authorization 头

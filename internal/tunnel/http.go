@@ -274,9 +274,15 @@ func (s *Service) handleStreamLogs(e *core.RequestEvent) error {
 		return e.InternalServerError("streaming unsupported", nil)
 	}
 
+	// 清除 HTTP 服务级整体 WriteTimeout（如 PocketBase 的 5 分钟写超时），
+	// 并为每次 SSE 写入与心跳刷出施加短的单次写截止时间，防止慢/失联对端无限期占用连接槽。
+	sseW := streamguard.NewDeadlineSSEWriter(w, flusher, s.sseWriteTimeoutValue())
+	defer sseW.Close()
+
 	streamCtx, streamCancel := context.WithCancel(e.Request.Context())
 	handle, err := resv.Activate(func(streamguard.CloseReason) {
 		streamCancel()
+		sseW.Interrupt()
 	})
 	if err != nil {
 		streamCancel()
@@ -305,20 +311,22 @@ func (s *Service) handleStreamLogs(e *core.RequestEvent) error {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
+	if err := streamguard.FlushSSE(sseW, sseW); err != nil {
+		return nil
+	}
 
 	err = s.engine.StreamLog(
 		serverID,
 		minLevel,
 		s.serverNameMap(),
 		streamCtx,
-		w,
-		flusher,
+		sseW,
+		sseW,
 	)
 	if err != nil {
 		if errors.Is(err, frpengine.ErrLogNotFound) {
-			_, _ = io.WriteString(w, "event: replay-end\ndata: {}\n\n")
-			flusher.Flush()
+			_, _ = io.WriteString(sseW, "event: replay-end\ndata: {}\n\n")
+			_ = streamguard.FlushSSE(sseW, sseW)
 			return nil
 		}
 		if !errors.Is(err, streamCtx.Err()) {

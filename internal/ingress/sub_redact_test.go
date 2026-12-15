@@ -14,6 +14,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
@@ -278,5 +279,99 @@ func TestIngressRedactsSubTokenInAccessAndErrorLogs(t *testing.T) {
 	}
 	if !strings.Contains(errLogs, `"/sub/[redacted]"`) {
 		t.Fatalf("expected error logs to record redacted path /sub/[redacted], got:\n%s", errLogs)
+	}
+}
+
+func TestAllowAdminUIRouteInjectsIngressTokenOnlyForVerifiedAdminListener(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		adminGotProto string
+		adminGotToken string
+		adminMu       sync.Mutex
+	)
+	mockAdmin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		adminMu.Lock()
+		adminGotProto = r.Header.Get(streamguard.HeaderIngressProto)
+		adminGotToken = r.Header.Get(streamguard.HeaderIngressToken)
+		adminMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("admin-ok"))
+	}))
+	defer mockAdmin.Close()
+
+	var (
+		otherGotProto string
+		otherGotToken string
+		otherMu       sync.Mutex
+	)
+	nonAdminUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherMu.Lock()
+		otherGotProto = r.Header.Get(streamguard.HeaderIngressProto)
+		otherGotToken = r.Header.Get(streamguard.HeaderIngressToken)
+		otherMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("other-ok"))
+	}))
+	defer nonAdminUpstream.Close()
+
+	adminAddr := strings.TrimPrefix(mockAdmin.URL, "http://")
+	env, _, _ := setupIngressWithCapturedLogs(t, adminAddr)
+	const expectedToken = "ingress-internal-token-test-999"
+	env.svc.SetIngressProtoToken(expectedToken)
+
+	_, pool := env.insertValidCert(t, []string{"admin-real.example.com", "admin-misconf.example.com"}, 9102, true)
+
+	col, err := env.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range []struct {
+		host     string
+		upstream string
+	}{
+		{"admin-real.example.com", mockAdmin.URL},
+		{"admin-misconf.example.com", nonAdminUpstream.URL},
+	} {
+		rec := core.NewRecord(col)
+		rec.Set("hostname", spec.host)
+		rec.Set("upstream", spec.upstream)
+		rec.Set("access", ingress.AccessPublic)
+		rec.Set("allow_admin_ui", true)
+		rec.Set("enabled", true)
+		if err := env.app.Save(rec); err != nil {
+			t.Fatalf("save route %s: %v", spec.host, err)
+		}
+	}
+	if err := env.svc.ReloadRoutes(ctx); err != nil {
+		t.Fatalf("ReloadRoutes: %v", err)
+	}
+
+	respReal, bodyReal, _, err := env.doTLSRequest(t, env.directAddr, "admin-real.example.com", "admin-real.example.com", "/api/health", nil, pool, nil)
+	if err != nil {
+		t.Fatalf("request to real admin route failed: %v", err)
+	}
+	if respReal.StatusCode != http.StatusOK || string(bodyReal) != "admin-ok" {
+		t.Fatalf("real admin route unexpected response: %d %q", respReal.StatusCode, string(bodyReal))
+	}
+	adminMu.Lock()
+	gotAP, gotAT := adminGotProto, adminGotToken
+	adminMu.Unlock()
+	if gotAP != "https" || gotAT != expectedToken {
+		t.Fatalf("verified admin listener expected proto=https token=%q, got proto=%q token=%q", expectedToken, gotAP, gotAT)
+	}
+
+	respOther, bodyOther, _, err := env.doTLSRequest(t, env.directAddr, "admin-misconf.example.com", "admin-misconf.example.com", "/anything", nil, pool, nil)
+	if err != nil {
+		t.Fatalf("request to misconfigured non-admin route failed: %v", err)
+	}
+	if respOther.StatusCode != http.StatusOK || string(bodyOther) != "other-ok" {
+		t.Fatalf("misconfigured non-admin route unexpected response: %d %q", respOther.StatusCode, string(bodyOther))
+	}
+	otherMu.Lock()
+	gotOP, gotOT := otherGotProto, otherGotToken
+	otherMu.Unlock()
+	if gotOP != "" || gotOT != "" {
+		t.Fatalf("non-admin upstream MUST NOT receive internal ingress headers, got proto=%q token=%q", gotOP, gotOT)
 	}
 }

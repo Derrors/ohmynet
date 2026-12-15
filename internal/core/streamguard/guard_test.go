@@ -312,3 +312,124 @@ func TestStartWSKeepaliveDisconnectsSilentPeer(t *testing.T) {
 		t.Fatal("WS server handler did not exit after keepalive timeout")
 	}
 }
+
+func TestGuardCloseExecutesCloseCallbacksConcurrently(t *testing.T) {
+	t.Parallel()
+	g := streamguard.New(streamguard.Config{MaxConnsPerUser: 8})
+
+	const connCount = 3
+	for i := 0; i < connCount; i++ {
+		resv, err := g.AcquireSession("user-m7", "tk-1")
+		if err != nil {
+			t.Fatalf("AcquireSession[%d]: %v", i, err)
+		}
+		var handle *streamguard.ConnHandle
+		handle, err = resv.Activate(func(streamguard.CloseReason) {
+			time.Sleep(350 * time.Millisecond)
+			handle.Release()
+		})
+		if err != nil {
+			t.Fatalf("Activate[%d]: %v", i, err)
+		}
+	}
+
+	start := time.Now()
+	g.Close()
+	elapsed := time.Since(start)
+	if elapsed > 700*time.Millisecond {
+		t.Fatalf("Guard.Close closed %d slow connections serially in %v (want <= 700ms concurrent)", connCount, elapsed)
+	}
+}
+
+func TestGuardCloseConcurrentlyClosesUnresponsiveWebSocketsUnderOneSecond(t *testing.T) {
+	t.Parallel()
+	g := streamguard.New(streamguard.Config{MaxConnsPerUser: 8})
+
+	const connCount = 3
+	activated := make(chan struct{}, connCount)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resv, err := g.AcquireSession("user-ws-close", "tk-1")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusTooManyRequests)
+			return
+		}
+		defer resv.Release()
+
+		conn, rawConn, err := streamguard.AcceptWS(w, r, nil)
+		if err != nil {
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		handle, err := resv.Activate(func(reason streamguard.CloseReason) {
+			if reason == streamguard.CloseReasonRevoked {
+				streamguard.CloseWSBounded(conn, rawConn, streamguard.CloseCodeSessionRevoked, "Session revoked", 250*time.Millisecond)
+			} else {
+				streamguard.CloseWSBounded(conn, rawConn, websocket.StatusGoingAway, "server shutting down", 250*time.Millisecond)
+			}
+			cancel()
+		})
+		if err != nil {
+			cancel()
+			_ = conn.CloseNow()
+			return
+		}
+		defer func() {
+			cancel()
+			_ = conn.CloseNow()
+			handle.Release()
+		}()
+		activated <- struct{}{}
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	// 建立 3 条原始 TCP WebSocket 连接后不再读取任何帧，模拟无响应对端。
+	var rawConns []net.Conn
+	defer func() {
+		for _, c := range rawConns {
+			_ = c.Close()
+		}
+	}()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	for i := 0; i < connCount; i++ {
+		rawConn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial[%d]: %v", i, err)
+		}
+		rawConns = append(rawConns, rawConn)
+		reqText := "GET / HTTP/1.1\r\n" +
+			"Host: " + addr + "\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+			"Sec-WebSocket-Version: 13\r\n\r\n"
+		if _, err := rawConn.Write([]byte(reqText)); err != nil {
+			t.Fatalf("write handshake[%d]: %v", i, err)
+		}
+		buf := make([]byte, 512)
+		_ = rawConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, err := rawConn.Read(buf)
+		if err != nil || !strings.Contains(string(buf[:n]), "101 Switching Protocols") {
+			t.Fatalf("handshake[%d] failed: %q err=%v", i, string(buf[:n]), err)
+		}
+		select {
+		case <-activated:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for ws[%d] activation", i)
+		}
+	}
+
+	start := time.Now()
+	g.Close()
+	elapsed := time.Since(start)
+	if elapsed >= 1*time.Second {
+		t.Fatalf("Guard.Close took %v for %d unresponsive WebSockets (want < 1s)", elapsed, connCount)
+	}
+	if got := g.ActiveConnCount(); got != 0 {
+		t.Fatalf("expected 0 active connections after Guard.Close, got %d", got)
+	}
+}

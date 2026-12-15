@@ -24,6 +24,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/settings"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
 
@@ -77,8 +78,8 @@ type Service struct {
 	certStore                  *CertStore
 	lanChecker                 *LANChecker
 	rateLimiter                *BasicAuthRateLimiter
-	transportSecure            *http.Transport
-	transportSkipVerify        *http.Transport
+	transportSecure            *adminTokenTransport
+	transportSkipVerify        *adminTokenTransport
 	transportSecureNoAdmin     *http.Transport
 	transportSkipVerifyNoAdmin *http.Transport
 
@@ -155,19 +156,19 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		verifyBasicAuthFn: verifyFn,
 		basicAuthHMACKey:  hmacKey,
 		inboundStats:      NewInboundStatsRegistry(),
-		certStore:         NewCertStore(nowFn),
-		lanChecker:        NewLANChecker(prefixFn, cfg.LANPrefixCacheTTL, nowFn),
-		rateLimiter:       NewBasicAuthRateLimiter(nowFn),
-		transportSecure: netMgr.NewReverseProxyTransport(netx.HTTPClientOptions{
-			Family: netx.FamilyAny,
-		}),
-		transportSkipVerify: netMgr.NewReverseProxyTransport(netx.HTTPClientOptions{
-			Family:             netx.FamilyAny,
-			InsecureSkipVerify: true,
-		}),
+		certStore:   NewCertStore(nowFn),
+		lanChecker:  NewLANChecker(prefixFn, cfg.LANPrefixCacheTTL, nowFn),
+		rateLimiter: NewBasicAuthRateLimiter(nowFn),
 		authCache:         make(map[string]string),
 		authVerifiedCache: make(map[[32]byte]time.Time),
 	}
+	svc.transportSecure = svc.newAdminTokenTransport(netMgr, netx.HTTPClientOptions{
+		Family: netx.FamilyAny,
+	})
+	svc.transportSkipVerify = svc.newAdminTokenTransport(netMgr, netx.HTTPClientOptions{
+		Family:             netx.FamilyAny,
+		InsecureSkipVerify: true,
+	})
 	svc.transportSecureNoAdmin = svc.wrapAdminUIGuardTransport(netMgr.NewReverseProxyTransport(netx.HTTPClientOptions{
 		Family: netx.FamilyAny,
 	}))
@@ -907,6 +908,81 @@ func (s *Service) isConnToAdminUI(conn net.Conn) bool {
 		return false
 	}
 	return s.isAdminUIAddr(ip, port)
+}
+
+type ingressAdminProtoCtxKey struct{}
+
+var errNotAdminTarget = errors.New("dial target is not ohmynet admin listener")
+
+// adminTokenTransport 仅在实际拨号并确认底层远端地址确为 ohmynet 管理监听后，
+// 才通过专属连接池注入 X-Ohmynet-Ingress-Proto 与 X-Ohmynet-Ingress-Token；
+// 若路由误配指向普通上游，则在发出任何 HTTP 请求字节前关闭探针连接并回退到无令牌连接池。
+type adminTokenTransport struct {
+	svc       *Service
+	adminOnly *http.Transport
+	regular   *http.Transport
+}
+
+func (s *Service) newAdminTokenTransport(netMgr *netx.Manager, opts netx.HTTPClientOptions) *adminTokenTransport {
+	regular := netMgr.NewReverseProxyTransport(opts)
+	adminOnly := netMgr.NewReverseProxyTransport(opts)
+	baseDial := adminOnly.DialContext
+	adminOnly.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if host, portStr, splitErr := net.SplitHostPort(addr); splitErr == nil {
+			if port, pErr := strconv.Atoi(portStr); pErr == nil {
+				cleanHost := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+				if ip, ipErr := netip.ParseAddr(cleanHost); ipErr == nil {
+					if !s.isAdminUIAddr(ip, port) {
+						return nil, errNotAdminTarget
+					}
+				}
+			}
+		}
+		conn, err := baseDial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if !s.isConnToAdminUI(conn) {
+			_ = conn.Close()
+			return nil, errNotAdminTarget
+		}
+		return conn, nil
+	}
+	return &adminTokenTransport{
+		svc:       s,
+		adminOnly: adminOnly,
+		regular:   regular,
+	}
+}
+
+func (t *adminTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req.Header.Del(streamguard.HeaderIngressProto)
+	req.Header.Del(streamguard.HeaderIngressToken)
+
+	proto, hasProto := req.Context().Value(ingressAdminProtoCtxKey{}).(string)
+	tok := t.svc.ingressProtoTokenValue()
+	if hasProto && proto != "" && tok != "" && t.svc.adminHTTPAddr != "" {
+		out := req.Clone(req.Context())
+		out.Header.Set(streamguard.HeaderIngressProto, proto)
+		out.Header.Set(streamguard.HeaderIngressToken, tok)
+		resp, err := t.adminOnly.RoundTrip(out)
+		if err == nil || !errors.Is(err, errNotAdminTarget) {
+			return resp, err
+		}
+	}
+	return t.regular.RoundTrip(req)
+}
+
+func (t *adminTokenTransport) CloseIdleConnections() {
+	if t == nil {
+		return
+	}
+	if t.adminOnly != nil {
+		t.adminOnly.CloseIdleConnections()
+	}
+	if t.regular != nil {
+		t.regular.CloseIdleConnections()
+	}
 }
 
 // wrapAdminUIGuardTransport 为未开启 allow_admin_ui 的路由包裹拨号期管理界面保护（S10）：

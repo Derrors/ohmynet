@@ -1198,7 +1198,7 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 	if matchedProto != "" {
 		acceptOpts.Subprotocols = []string{matchedProto}
 	}
-	conn, err := websocket.Accept(w, r, acceptOpts)
+	conn, rawConn, err := streamguard.AcceptWS(w, r, acceptOpts)
 	if err != nil {
 		return
 	}
@@ -1209,9 +1209,9 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 	connCtx, cancel := context.WithCancel(context.Background())
 	handle, err := resv.Activate(func(reason streamguard.CloseReason) {
 		if reason == streamguard.CloseReasonRevoked {
-			_ = conn.Close(streamguard.CloseCodeSessionRevoked, "Session revoked")
+			streamguard.CloseWSBounded(conn, rawConn, streamguard.CloseCodeSessionRevoked, "Session revoked", streamguard.DefaultWSCloseTimeout)
 		} else {
-			_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+			streamguard.CloseWSBounded(conn, rawConn, websocket.StatusGoingAway, "server shutting down", streamguard.DefaultWSCloseTimeout)
 		}
 		cancel()
 	})
@@ -1219,11 +1219,11 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 		cancel()
 		switch {
 		case errors.Is(err, streamguard.ErrSessionRevoked):
-			_ = conn.Close(streamguard.CloseCodeSessionRevoked, "Session revoked")
+			streamguard.CloseWSBounded(conn, rawConn, streamguard.CloseCodeSessionRevoked, "Session revoked", streamguard.DefaultWSCloseTimeout)
 		case errors.Is(err, streamguard.ErrTooManyConns):
-			_ = conn.Close(websocket.StatusPolicyViolation, "too many concurrent connections")
+			streamguard.CloseWSBounded(conn, rawConn, websocket.StatusPolicyViolation, "too many concurrent connections", streamguard.DefaultWSCloseTimeout)
 		default:
-			_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+			streamguard.CloseWSBounded(conn, rawConn, websocket.StatusGoingAway, "server shutting down", streamguard.DefaultWSCloseTimeout)
 		}
 		return
 	}

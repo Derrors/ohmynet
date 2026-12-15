@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
 	"github.com/Derrors/ohmynet/migrations"
 
@@ -679,6 +680,31 @@ func (s *Service) SetSSEHeartbeatInterval(d time.Duration) {
 	if s.engine != nil {
 		s.engine.SetSSEHeartbeatInterval(d)
 	}
+}
+
+// SetSSEWriteTimeout 配置隧道日志 SSE 单次写入与刷出截止时间（<=0 时使用默认值）。
+func (s *Service) SetSSEWriteTimeout(d time.Duration) {
+	if s == nil {
+		return
+	}
+	s.sseWriteTimeout.Store(int64(d))
+}
+
+func (s *Service) sseWriteTimeoutValue() time.Duration {
+	if s != nil {
+		if d := time.Duration(s.sseWriteTimeout.Load()); d > 0 {
+			return d
+		}
+	}
+	return streamguard.DefaultSSEWriteTimeout
+}
+
+// ActiveLogStreamCount 返回当前活跃的隧道日志 SSE 连接数。
+func (s *Service) ActiveLogStreamCount() int {
+	if s == nil || s.streamGuard == nil {
+		return 0
+	}
+	return s.streamGuard.ActiveConnCount()
 }
 
 // IssueLogTicket 为当前登录用户签发 30 秒有效、绑定登录会话 tokenKey 的一次性 SSE 日志流票据。
