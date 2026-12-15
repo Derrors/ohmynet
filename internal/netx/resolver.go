@@ -24,11 +24,12 @@ var ErrDNSNXDOMAIN = errors.New("dns query returned NXDOMAIN")
 // Resolver 是绑定物理网卡源地址的自建 DNS 解析器。
 // 绝不依赖系统解析器（避免被宿主机 mihomo fake-ip DNS 劫持），并显式拒绝 198.18.0.0/15 响应。
 type Resolver struct {
-	upstreams []string
-	sourceV4  netip.Addr
-	sourceV6  netip.Addr
-	timeout   time.Duration
-	tracer    *Tracer
+	upstreams   []string
+	sourceV4    netip.Addr
+	sourceV6    netip.Addr
+	timeout     time.Duration
+	tracer      *Tracer
+	dialContext func(ctx context.Context, network, addr string, localAddr net.Addr) (net.Conn, error)
 }
 
 // NewResolver 创建自建 DNS 解析器。
@@ -605,7 +606,12 @@ func (r *Resolver) exchangeProto(ctx context.Context, proto, serverAddr string, 
 		Timeout:   r.timeout,
 		LocalAddr: localAddr,
 	}
-	rawConn, err := dialer.DialContext(dialCtx, network, serverAddr)
+	var rawConn net.Conn
+	if r.dialContext != nil {
+		rawConn, err = r.dialContext(dialCtx, network, serverAddr, localAddr)
+	} else {
+		rawConn, err = dialer.DialContext(dialCtx, network, serverAddr)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("dial dns %s (%s): %w", serverAddr, network, err)
 	}

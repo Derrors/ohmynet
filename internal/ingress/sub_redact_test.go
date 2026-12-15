@@ -145,6 +145,8 @@ func TestIngressRedactsSubTokenInAccessAndErrorLogs(t *testing.T) {
 		"sub.example.com",
 		"dead.example.com",
 		"admin-block.example.com",
+		"base-sub.example.com",
+		"base-dead-sub.example.com",
 	}, 9101, true)
 
 	enabled := true
@@ -154,6 +156,8 @@ func TestIngressRedactsSubTokenInAccessAndErrorLogs(t *testing.T) {
 	}{
 		{"sub.example.com", goodUpstream.URL},
 		{"dead.example.com", "http://" + deadAddr},
+		{"base-sub.example.com", goodUpstream.URL + "/sub"},
+		{"base-dead-sub.example.com", "http://" + deadAddr + "/sub"},
 	} {
 		if _, err := env.svc.CreateRoute(ctx, "admin", "127.0.0.1", ingress.RouteInput{
 			Hostname: tc.host,
@@ -232,6 +236,23 @@ func TestIngressRedactsSubTokenInAccessAndErrorLogs(t *testing.T) {
 		t.Fatalf("admin-blocked request: want 403, got %d", resp.StatusCode)
 	}
 
+	// D. 上游 URL 自带 /sub 前缀时，客户端请求 /<token> 拼接后命中 /sub/<token>，访问日志与错误日志均不得泄露 token。
+	const baseToken = "basetok-sensitive-1a2b3c4d5e6f"
+	resp, _, _, err = env.doTLSRequest(t, env.directAddr, "base-sub.example.com", "base-sub.example.com", "/"+baseToken, nil, pool, nil)
+	if err != nil {
+		t.Fatalf("base-sub request failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("base-sub request: want 200, got %d", resp.StatusCode)
+	}
+	resp, _, _, err = env.doTLSRequest(t, env.directAddr, "base-dead-sub.example.com", "base-dead-sub.example.com", "/"+baseToken, nil, pool, nil)
+	if err != nil {
+		t.Fatalf("base-dead-sub request failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("base-dead-sub request: want 502, got %d", resp.StatusCode)
+	}
+
 	// 断言上游真实收到原始 /sub/<token>（反代未破坏业务请求）
 	mu.Lock()
 	gotForwarded := append([]string(nil), forwardedPaths...)
@@ -243,10 +264,10 @@ func TestIngressRedactsSubTokenInAccessAndErrorLogs(t *testing.T) {
 	accessLogs := accessBuf.String()
 	errLogs := errBuf.String()
 
-	if strings.Contains(accessLogs, secretToken) {
+	if strings.Contains(accessLogs, secretToken) || strings.Contains(accessLogs, baseToken) {
 		t.Fatalf("access logs leaked subscription token:\n%s", accessLogs)
 	}
-	if strings.Contains(errLogs, secretToken) {
+	if strings.Contains(errLogs, secretToken) || strings.Contains(errLogs, baseToken) {
 		t.Fatalf("error logs leaked subscription token:\n%s", errLogs)
 	}
 	if !strings.Contains(accessLogs, `"/sub/[redacted]"`) {

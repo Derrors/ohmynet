@@ -69,22 +69,48 @@ func TestValidateSubscriptionTargetIPSSRFTable(t *testing.T) {
 		}
 	}
 
-	// allow_private=true 放行回环与私网，但仍拦截云元数据、组播、未指定、fake-ip。
-	for _, raw := range []string{"127.0.0.1", "::1", "10.0.0.5", "172.31.89.10", "192.168.1.20"} {
+	// allow_private=true 放行回环、RFC 1918 私网与非 fake-ip IPv6 ULA，但仍拦截云元数据、组播、未指定与 IPv4/IPv6 fake-ip。
+	for _, raw := range []string{"127.0.0.1", "::1", "10.0.0.5", "172.31.89.10", "192.168.1.20", "fd12:3456::1"} {
 		if err := proxy.ValidateSubscriptionTargetIP(netip.MustParseAddr(raw), true); err != nil {
 			t.Errorf("allow_private expected %s allowed, got %v", raw, err)
 		}
 	}
-	for _, raw := range []string{"169.254.169.254", "100.100.100.200", "fd00:ec2::254", "198.18.0.1", "0.0.0.0", "224.0.0.1"} {
+	for _, raw := range []string{"169.254.169.254", "100.100.100.200", "fd00:ec2::254", "198.18.0.1", "fc00::1", "0.0.0.0", "224.0.0.1"} {
 		if err := proxy.ValidateSubscriptionTargetIP(netip.MustParseAddr(raw), true); !errors.Is(err, proxy.ErrForbiddenSSRF) {
 			t.Errorf("allow_private expected %s still rejected, got %v", raw, err)
 		}
 	}
 }
 
+type noRouteTestSysNet struct{}
+
+func (noRouteTestSysNet) Links() ([]netx.LinkInfo, error)         { return nil, nil }
+func (noRouteTestSysNet) Addrs(string) ([]netx.IPAddrInfo, error) { return nil, nil }
+func (noRouteTestSysNet) Routes(int, int) ([]netx.RouteInfo, error) {
+	return nil, nil
+}
+func (noRouteTestSysNet) Rules(int) ([]netx.RuleInfo, error) { return nil, nil }
+func (noRouteTestSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLookupResult, error) {
+	return netx.RouteLookupResult{}, errors.New("no route in test")
+}
+func (noRouteTestSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) { return nil, nil }
+
 func TestSubscriptionFetcherSSRFRedirectsTimeoutLimitAndUserInfo(t *testing.T) {
 	ctx := context.Background()
-	netMgr := netx.NewManager(netx.Config{})
+	var nonLoopbackDials atomic.Int32
+	netMgr := netx.NewManager(netx.Config{
+		Sys: noRouteTestSysNet{},
+		Tracer: netx.NewTracer(true, nil, func(ev netx.TraceEvent) {
+			if ev.Kind == "dial" && !strings.HasPrefix(ev.RemoteAddr, "127.0.0.1:") && !strings.HasPrefix(ev.RemoteAddr, "[::1]:") {
+				nonLoopbackDials.Add(1)
+			}
+		}),
+	})
+	t.Cleanup(func() {
+		if got := nonLoopbackDials.Load(); got != 0 {
+			t.Errorf("SSRF test unexpectedly dialed %d non-loopback target(s)", got)
+		}
+	})
 
 	// 1. 严格模式下禁止直接访问回环或解析到私网的域名（绝不触达服务端）。
 	var unexpectedHits atomic.Int32

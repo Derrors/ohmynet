@@ -42,9 +42,9 @@ var (
 // ValidateSubscriptionTargetIP 校验订阅抓取解析出的目标 IP 是否允许访问（§3 #1、M7）。
 // 校验前统一剥离 IPv6 zone（防止 %eth0 绕过 netip.Prefix.Contains）：
 //   - 无论 allowPrivate 取何值，始终禁止：0.0.0.0/8、链路本地（169.254.0.0/16 含 169.254.170.2/169.254.169.254、fe80::/10）、
-//     云元数据（100.100.100.200、fd00:ec2::254）、fake-ip（198.18.0.0/15）、CGNAT（100.64.0.0/10）、IETF 协议段（192.0.0.0/24）、
+//     云元数据（100.100.100.200、fd00:ec2::254）、fake-ip（198.18.0.0/15 与 fc00::/18）、CGNAT（100.64.0.0/10）、IETF 协议段（192.0.0.0/24）、
 //     组播、未指定、保留/广播与 IPv6 过渡/废弃网段（NAT64、6to4、Teredo、::/96、fec0::/10、100::/64）；
-//   - 当 allowPrivate 为 true 时，仅额外放行 RFC 1918 私网、fc00::/7（排除 fd00:ec2::254）与回环地址（127.0.0.0/8、::1）。
+//   - 当 allowPrivate 为 true 时，仅额外放行 RFC 1918 私网、IPv6 ULA（fc00::/7 中排除 fake-ip 段 fc00::/18 与 fd00:ec2::254）与回环地址（127.0.0.0/8、::1）。
 func ValidateSubscriptionTargetIP(rawIP netip.Addr, allowPrivate bool) error {
 	if !rawIP.IsValid() {
 		return fmt.Errorf("%w: invalid IP address", ErrForbiddenSSRF)

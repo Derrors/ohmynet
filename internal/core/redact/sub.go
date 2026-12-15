@@ -49,13 +49,88 @@ func IsSubRequestPath(r *http.Request) bool {
 	return false
 }
 
+// IsSubRequestPathWithBase 在 IsSubRequestPath 基础上额外结合上游基础 URL 路径（例如上游配置为 http://host/sub），
+// 防止客户端访问 /<token> 经反向代理拼接为 /sub/<token> 后在访问日志或错误日志中泄露令牌。
+func IsSubRequestPathWithBase(base *url.URL, r *http.Request) bool {
+	if IsSubRequestPath(r) {
+		return true
+	}
+	if base == nil || r == nil || r.URL == nil {
+		return false
+	}
+	basePaths := make([]string, 0, 2)
+	if base.Path != "" && base.Path != "/" {
+		basePaths = append(basePaths, base.Path)
+	}
+	if base.RawPath != "" && base.RawPath != "/" && base.RawPath != base.Path {
+		basePaths = append(basePaths, base.RawPath)
+	}
+	if len(basePaths) == 0 {
+		return false
+	}
+
+	reqPaths := make([]string, 0, 3)
+	if r.URL.Path != "" {
+		reqPaths = append(reqPaths, r.URL.Path)
+	}
+	if r.URL.RawPath != "" && r.URL.RawPath != r.URL.Path {
+		reqPaths = append(reqPaths, r.URL.RawPath)
+	}
+	if r.RequestURI != "" {
+		rawTarget := r.RequestURI
+		if qIdx := strings.IndexAny(rawTarget, "?#"); qIdx >= 0 {
+			rawTarget = rawTarget[:qIdx]
+		}
+		if rawTarget != "" {
+			if pathPart := extractPathFromPossibleAbsoluteTarget(rawTarget); pathPart != "" {
+				reqPaths = append(reqPaths, pathPart)
+			} else {
+				reqPaths = append(reqPaths, rawTarget)
+			}
+		}
+	}
+	if len(reqPaths) == 0 {
+		reqPaths = append(reqPaths, "/")
+	}
+
+	for _, bp := range basePaths {
+		if MatchesSubPrefixIterative(bp) {
+			return true
+		}
+		for _, rp := range reqPaths {
+			if MatchesSubPrefixIterative(joinBaseAndReqPath(bp, rp)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func joinBaseAndReqPath(basePath, reqPath string) string {
+	aslash := strings.HasSuffix(basePath, "/")
+	bslash := strings.HasPrefix(reqPath, "/")
+	switch {
+	case aslash && bslash:
+		return basePath + reqPath[1:]
+	case !aslash && !bslash:
+		return basePath + "/" + reqPath
+	default:
+		return basePath + reqPath
+	}
+}
+
 // SanitizeSubRequestPath 返回可安全写入日志的请求路径：命中 /sub 或 /sub/* 时返回 SubRedactedPath，
 // 其他路径原样返回 r.URL.Path（不含查询串）。
 func SanitizeSubRequestPath(r *http.Request) string {
+	return SanitizeSubRequestPathWithBase(nil, r)
+}
+
+// SanitizeSubRequestPathWithBase 结合上游基础 URL 路径返回可安全写入日志的请求路径。
+func SanitizeSubRequestPathWithBase(base *url.URL, r *http.Request) string {
 	if r == nil || r.URL == nil {
 		return ""
 	}
-	if IsSubRequestPath(r) {
+	if IsSubRequestPathWithBase(base, r) {
 		return SubRedactedPath
 	}
 	return r.URL.Path
@@ -65,10 +140,15 @@ func SanitizeSubRequestPath(r *http.Request) string {
 //   - 若 err 为 *url.Error 且其 URL 命中 /sub/*（或当前请求本身命中 /sub/*），将 URL 路径替换为 SubRedactedPath；
 //   - 若文本中仍残留原始请求路径片段或带凭据 URL，一并替换为脱敏占位符。
 func SanitizeSubError(r *http.Request, err error) string {
+	return SanitizeSubErrorWithBase(nil, r, err)
+}
+
+// SanitizeSubErrorWithBase 在 SanitizeSubError 基础上结合上游基础 URL 路径脱敏错误文本中的订阅令牌。
+func SanitizeSubErrorWithBase(base *url.URL, r *http.Request, err error) string {
 	if err == nil {
 		return ""
 	}
-	isSubReq := IsSubRequestPath(r)
+	isSubReq := IsSubRequestPathWithBase(base, r)
 
 	var ue *url.Error
 	if errors.As(err, &ue) && ue != nil {
@@ -80,7 +160,7 @@ func SanitizeSubError(r *http.Request, err error) string {
 			}
 			inner := ""
 			if ue.Err != nil {
-				inner = scrubRemainingSubPath(r, StringURLs(ue.Err.Error()))
+				inner = scrubRemainingSubPath(r, StringURLs(ue.Err.Error()), isSubReq)
 			}
 			return ue.Op + " \"" + sanitizedURL + "\": " + inner
 		}
@@ -89,17 +169,17 @@ func SanitizeSubError(r *http.Request, err error) string {
 	msg := err.Error()
 	if isSubReq || MatchesSubPrefixIterative(msg) {
 		msg = StringURLs(msg)
-		msg = scrubRemainingSubPath(r, msg)
+		msg = scrubRemainingSubPath(r, msg, isSubReq)
 	}
 	return msg
 }
 
-func scrubRemainingSubPath(r *http.Request, msg string) string {
+func scrubRemainingSubPath(r *http.Request, msg string, forceScrubRequestPath bool) string {
 	if r == nil || r.URL == nil || msg == "" {
 		return msg
 	}
 	for _, cand := range []string{r.URL.RawPath, r.URL.Path} {
-		if cand != "" && cand != "/" && cand != SubRedactedPath && MatchesSubPrefixIterative(cand) {
+		if cand != "" && cand != "/" && cand != SubRedactedPath && (forceScrubRequestPath || MatchesSubPrefixIterative(cand)) {
 			msg = strings.ReplaceAll(msg, cand, SubRedactedPath)
 		}
 	}

@@ -535,6 +535,17 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	agentd.SetServerProberDialHookForTest(srv, func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, _, splitErr := net.SplitHostPort(addr)
+		if splitErr == nil {
+			if ip, parseErr := netip.ParseAddr(host); parseErr == nil && !ip.Unmap().IsLoopback() {
+				t.Errorf("unexpected non-loopback probe dial attempt to %s (%s)", addr, network)
+				return nil, errors.New("non-loopback dial forbidden in test")
+			}
+		}
+		d := &net.Dialer{Timeout: 3 * time.Second}
+		return d.DialContext(ctx, network, addr)
+	})
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}

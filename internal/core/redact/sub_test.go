@@ -55,4 +55,28 @@ func TestSanitizeSubRequestPathAndError(t *testing.T) {
 	if got := SanitizeSubRequestPath(nil); got != "" {
 		t.Fatalf("expected empty path for nil request, got %q", got)
 	}
+
+	// 上游基础路径为 /sub 或其变体时，拼接后的 /<token> 也必须脱敏；非 /sub 前缀不受影响。
+	for _, baseRaw := range []string{"http://127.0.0.1:8787/sub", "http://127.0.0.1:8787/SUB/", "http://127.0.0.1:8787/%73ub"} {
+		base, err := url.Parse(baseRaw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := &http.Request{Method: http.MethodGet, URL: &url.URL{Path: "/" + tok}, RequestURI: "/" + tok}
+		if got := SanitizeSubRequestPathWithBase(base, req); got != SubRedactedPath {
+			t.Fatalf("SanitizeSubRequestPathWithBase(%q, /<tok>) = %q, want %q", baseRaw, got, SubRedactedPath)
+		}
+		gotErr := SanitizeSubErrorWithBase(base, req, &url.Error{
+			Op:  "Get",
+			URL: baseRaw + "/" + tok,
+			Err: errors.New("dial failed on /" + tok),
+		})
+		if strings.Contains(gotErr, tok) || !strings.Contains(gotErr, SubRedactedPath) {
+			t.Fatalf("SanitizeSubErrorWithBase(%q) did not redact token: %q", baseRaw, gotErr)
+		}
+	}
+	nonSubBase, _ := url.Parse("http://127.0.0.1:8787/api")
+	if got := SanitizeSubRequestPathWithBase(nonSubBase, &http.Request{Method: http.MethodGet, URL: &url.URL{Path: "/submissions/42"}}); got != "/submissions/42" {
+		t.Fatalf("expected non-/sub base path preserved, got %q", got)
+	}
 }

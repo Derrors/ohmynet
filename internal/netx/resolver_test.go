@@ -9,9 +9,12 @@ import (
 	"go/token"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -219,8 +222,16 @@ func TestResolverRefusesNonLoopbackUpstreamWithoutMatchingSourceIP(t *testing.T)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
+	var dialCalls atomic.Int32
+	forbidDial := func(_ context.Context, network, addr string, _ net.Addr) (net.Conn, error) {
+		dialCalls.Add(1)
+		t.Errorf("unexpected DNS dial attempt to %s (%s) when matching physical source IP is absent", addr, network)
+		return nil, errors.New("dial forbidden in test")
+	}
+
 	// 仅有 IPv6 源地址、无 IPv4 源地址：严禁向非回环 IPv4 上游裸拨号
 	v6OnlyRes := netx.NewResolver([]string{"192.0.2.53:53"}, netip.Addr{}, netip.MustParseAddr("2001:db8::10"), time.Second, nil)
+	netx.SetResolverDialHookForTest(v6OnlyRes, forbidDial)
 
 	if _, err := v6OnlyRes.LookupIP(ctx, "example.com", netx.FamilyV4); err == nil || !strings.Contains(err.Error(), "no usable DNS upstream") {
 		t.Fatalf("expected LookupIP to refuse non-loopback IPv4 upstream without sourceV4, got: %v", err)
@@ -240,6 +251,8 @@ func TestResolverRefusesNonLoopbackUpstreamWithoutMatchingSourceIP(t *testing.T)
 
 	// 对称场景：仅有 IPv4 源地址、无 IPv6 源地址，直连非回环 IPv6 上游必须立即拒绝
 	v4OnlyRes := netx.NewResolver([]string{"[2001:db8::53]:53"}, netip.MustParseAddr("192.0.2.10"), netip.Addr{}, time.Second, nil)
+	netx.SetResolverDialHookForTest(v4OnlyRes, forbidDial)
+
 	if _, err := v4OnlyRes.LookupAtServer(ctx, "[2001:db8::53]:53", "example.com", netx.FamilyV6); err == nil || !strings.Contains(err.Error(), "no physical source IP") {
 		t.Fatalf("expected LookupAtServer to refuse unbound IPv6 dial, got: %v", err)
 	}
@@ -249,87 +262,475 @@ func TestResolverRefusesNonLoopbackUpstreamWithoutMatchingSourceIP(t *testing.T)
 	if _, _, _, err := v4OnlyRes.QueryUDPOnly(ctx, "[2001:db8::53]:53", "example.com", dns.TypeAAAA, nil); err == nil || !strings.Contains(err.Error(), "no physical source IP") {
 		t.Fatalf("expected QueryUDPOnly to refuse unbound IPv6 dial, got: %v", err)
 	}
+	if got := dialCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 dial calls for refused non-loopback DNS upstreams, got %d", got)
+	}
 }
 
-// TestResolverDialingConfinedToExchangeProtoASTGuard 通过 AST 守卫确保 resolver.go 内所有网络拨号与 DNS 报文交换
-// 均收口在 (*Resolver).exchangeProto 唯一入口内，防止后续新增查询函数绕过源地址绑定与应答校验。
-func TestResolverDialingConfinedToExchangeProtoASTGuard(t *testing.T) {
-	_, thisFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("failed to locate test file path")
-	}
-	resolverPath := filepath.Join(filepath.Dir(thisFile), "resolver.go")
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, resolverPath, nil, 0)
-	if err != nil {
-		t.Fatalf("parse resolver.go: %v", err)
-	}
+type netxGuardStats struct {
+	sawExchangeProtoDial bool
+	sawDialResolvedDial  bool
+}
 
-	sawExchangeProto := false
-	sawDialInExchangeProto := false
-	sawLocalAddrInExchangeProto := false
+func isNilExprAST(expr ast.Expr) bool {
+	for {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.Ident:
+			return e.Name == "nil"
+		case *ast.CallExpr:
+			if len(e.Args) == 1 {
+				return isNilExprAST(e.Args[0])
+			}
+			return false
+		default:
+			return false
+		}
+	}
+}
 
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil {
+func formatFuncKey(relName string, fn *ast.FuncDecl) string {
+	if fn == nil {
+		return relName + "::<top-level>"
+	}
+	if fn.Recv == nil || len(fn.Recv.List) == 0 {
+		return relName + "::" + fn.Name.Name
+	}
+	recv := fn.Recv.List[0].Type
+	switch r := recv.(type) {
+	case *ast.StarExpr:
+		if id, ok := r.X.(*ast.Ident); ok {
+			return fmt.Sprintf("%s::(*%s).%s", relName, id.Name, fn.Name.Name)
+		}
+	case *ast.Ident:
+		return fmt.Sprintf("%s::%s.%s", relName, r.Name, fn.Name.Name)
+	}
+	return relName + "::" + fn.Name.Name
+}
+
+func checkNetxDialAndDNSFile(fset *token.FileSet, file *ast.File, relName string) ([]string, netxGuardStats) {
+	var violations []string
+	var stats netxGuardStats
+
+	pkgAliases := make(map[string]string, len(file.Imports))
+	for _, imp := range file.Imports {
+		importPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
 			continue
 		}
-		isExchangeProto := fn.Name.Name == "exchangeProto" && fn.Recv != nil
-		if isExchangeProto {
-			sawExchangeProto = true
+		if imp.Name != nil {
+			if imp.Name.Name == "." {
+				pos := fset.Position(imp.Pos())
+				violations = append(violations, fmt.Sprintf("%s:%d: dot import of %q is forbidden in internal/netx", pos.Filename, pos.Line, importPath))
+				continue
+			}
+			if imp.Name.Name == "_" {
+				continue
+			}
+			pkgAliases[imp.Name.Name] = importPath
+			continue
 		}
+		base := importPath
+		if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
+			base = base[idx+1:]
+		}
+		pkgAliases[base] = importPath
+	}
 
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
+	resolveSelectorPkg := func(sel *ast.SelectorExpr) (pkgPath, name string, ok bool) {
+		id, ok := sel.X.(*ast.Ident)
+		if !ok {
+			return "", "", false
+		}
+		p, ok := pkgAliases[id.Name]
+		if !ok {
+			return "", "", false
+		}
+		return p, sel.Sel.Name, true
+	}
+
+	// unwrapValueType 剥离固定长度数组包装（[N]T 会直接分配零值 T），保留 *T 以允许只声明指针类型。
+	unwrapValueType := func(expr ast.Expr) (pkgPath, typeName string, ok bool) {
+		for {
+			if arr, isArr := expr.(*ast.ArrayType); isArr && arr.Len != nil {
+				expr = arr.Elt
+				continue
+			}
+			break
+		}
+		sel, ok := expr.(*ast.SelectorExpr)
+		if !ok {
+			return "", "", false
+		}
+		return resolveSelectorPkg(sel)
+	}
+
+	isForbiddenConstructType := func(pkgPath, typeName string) bool {
+		switch pkgPath {
+		case "net":
+			return typeName == "Dialer" || typeName == "ListenConfig"
+		case "github.com/miekg/dns":
+			return typeName == "Client" || typeName == "Conn"
+		case "crypto/tls":
+			return typeName == "Dialer"
+		default:
+			return false
+		}
+	}
+
+	hasNonNilKeyedField := func(lit *ast.CompositeLit, fieldName string) bool {
+		if len(lit.Elts) == 0 {
+			return false
+		}
+		for _, elt := range lit.Elts {
+			kv, ok := elt.(*ast.KeyValueExpr)
+			if !ok {
+				return false
+			}
+			key, ok := kv.Key.(*ast.Ident)
+			if ok && key.Name == fieldName {
+				return !isNilExprAST(kv.Value)
+			}
+		}
+		return false
+	}
+
+	const (
+		fnExchangeProto    = "resolver.go::(*Resolver).exchangeProto"
+		fnDialResolved     = "client.go::(*Manager).dialResolved"
+		fnSystemHTTPClient = "client.go::(*Manager).NewSystemHTTPClient"
+		fnDialViaProxy     = "proxy.go::(*Manager).DialViaProxy"
+		fnMulticastUDP4    = "client.go::(*Manager).ListenMulticastUDP4WithTTL"
+		fnMulticastUDP6    = "client.go::(*Manager).ListenMulticastUDP6"
+	)
+
+	inspectNode := func(fnKey string, root ast.Node) {
+		hasBoundDialer := false
+		hasDialCall := false
+
+		ast.Inspect(root, func(n ast.Node) bool {
 			switch node := n.(type) {
-			case *ast.CompositeLit:
-				if sel, ok := node.Type.(*ast.SelectorExpr); ok {
-					if pkg, ok := sel.X.(*ast.Ident); ok {
-						if (pkg.Name == "net" && sel.Sel.Name == "Dialer") || (pkg.Name == "dns" && sel.Sel.Name == "Client") {
-							if !isExchangeProto {
-								pos := fset.Position(node.Pos())
-								t.Errorf("%s:%d: %s.%s forbidden outside (*Resolver).exchangeProto (found in %s)",
-									pos.Filename, pos.Line, pkg.Name, sel.Sel.Name, fn.Name.Name)
-							}
-							for _, elt := range node.Elts {
-								if kv, ok := elt.(*ast.KeyValueExpr); ok {
-									if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "LocalAddr" {
-										sawLocalAddrInExchangeProto = true
-									}
-								}
-							}
+			case *ast.ValueSpec:
+				if node.Type != nil {
+					if pkgPath, typeName, ok := unwrapValueType(node.Type); ok && isForbiddenConstructType(pkgPath, typeName) {
+						pos := fset.Position(node.Pos())
+						violations = append(violations, fmt.Sprintf("%s:%d: value declaration of %s.%s is forbidden in %s", pos.Filename, pos.Line, pkgPath, typeName, fnKey))
+					}
+				}
+			case *ast.StructType:
+				if node.Fields != nil {
+					for _, f := range node.Fields.List {
+						if pkgPath, typeName, ok := unwrapValueType(f.Type); ok && isForbiddenConstructType(pkgPath, typeName) {
+							pos := fset.Position(f.Pos())
+							violations = append(violations, fmt.Sprintf("%s:%d: struct value field of %s.%s is forbidden in %s", pos.Filename, pos.Line, pkgPath, typeName, fnKey))
 						}
 					}
 				}
+			case *ast.CompositeLit:
+				// 检查复合字面量本身，以及 []T{{}} / map[K]T{k: {}} 的元素类型。
+				litType := node.Type
+				if arr, ok := litType.(*ast.ArrayType); ok {
+					litType = arr.Elt
+				} else if mp, ok := litType.(*ast.MapType); ok {
+					litType = mp.Value
+				}
+				if pkgPath, typeName, ok := unwrapValueType(litType); ok && isForbiddenConstructType(pkgPath, typeName) {
+					pos := fset.Position(node.Pos())
+					switch {
+					case pkgPath == "net" && typeName == "Dialer":
+						switch fnKey {
+						case fnExchangeProto, fnDialResolved:
+							if !hasNonNilKeyedField(node, "LocalAddr") {
+								violations = append(violations, fmt.Sprintf("%s:%d: net.Dialer in %s must specify a non-nil LocalAddr", pos.Filename, pos.Line, fnKey))
+							} else {
+								hasBoundDialer = true
+							}
+						case fnSystemHTTPClient, fnDialViaProxy:
+							// 显式白名单：系统自更新代理客户端与本机回环代理连接器。
+						default:
+							violations = append(violations, fmt.Sprintf("%s:%d: net.Dialer construction is forbidden in %s", pos.Filename, pos.Line, fnKey))
+						}
+					case pkgPath == "github.com/miekg/dns" && typeName == "Conn":
+						if fnKey != fnExchangeProto || !hasNonNilKeyedField(node, "Conn") {
+							violations = append(violations, fmt.Sprintf("%s:%d: dns.Conn construction is only allowed with bound Conn inside %s (found in %s)", pos.Filename, pos.Line, fnExchangeProto, fnKey))
+						}
+					case pkgPath == "net" && typeName == "ListenConfig":
+						if fnKey != fnMulticastUDP4 && fnKey != fnMulticastUDP6 {
+							violations = append(violations, fmt.Sprintf("%s:%d: net.ListenConfig construction is forbidden in %s", pos.Filename, pos.Line, fnKey))
+						}
+					default:
+						violations = append(violations, fmt.Sprintf("%s:%d: %s.%s construction is forbidden in %s", pos.Filename, pos.Line, pkgPath, typeName, fnKey))
+					}
+				}
 			case *ast.CallExpr:
+				// 禁止 new(net.Dialer) / new(dns.Client) / new(dns.Conn) / new(tls.Dialer) / new(net.ListenConfig)
+				if id, ok := node.Fun.(*ast.Ident); ok && id.Name == "new" && len(node.Args) == 1 {
+					if pkgPath, typeName, ok := unwrapValueType(node.Args[0]); ok && isForbiddenConstructType(pkgPath, typeName) {
+						pos := fset.Position(node.Pos())
+						violations = append(violations, fmt.Sprintf("%s:%d: new(%s.%s) is forbidden in %s", pos.Filename, pos.Line, pkgPath, typeName, fnKey))
+					}
+					return true
+				}
 				sel, ok := node.Fun.(*ast.SelectorExpr)
 				if !ok {
 					return true
 				}
-				name := sel.Sel.Name
-				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "net" {
-					if strings.HasPrefix(name, "Dial") || name == "ListenPacket" {
-						pos := fset.Position(node.Pos())
-						t.Errorf("%s:%d: direct net.%s forbidden in resolver.go (must go through bound net.Dialer in exchangeProto)",
-							pos.Filename, pos.Line, name)
+				if pkgPath, name, isPkgCall := resolveSelectorPkg(sel); isPkgCall {
+					pos := fset.Position(node.Pos())
+					switch pkgPath {
+					case "net":
+						if strings.HasPrefix(name, "Dial") || strings.HasPrefix(name, "Listen") {
+							violations = append(violations, fmt.Sprintf("%s:%d: direct net.%s call is forbidden in %s", pos.Filename, pos.Line, name, fnKey))
+						}
+					case "github.com/miekg/dns":
+						if strings.HasPrefix(name, "Dial") || strings.HasPrefix(name, "Exchange") {
+							violations = append(violations, fmt.Sprintf("%s:%d: direct dns.%s call is forbidden in %s", pos.Filename, pos.Line, name, fnKey))
+						}
+					case "crypto/tls":
+						if strings.HasPrefix(name, "Dial") {
+							violations = append(violations, fmt.Sprintf("%s:%d: direct tls.%s call is forbidden in %s", pos.Filename, pos.Line, name, fnKey))
+						}
 					}
+					return true
 				}
-				if name == "DialContext" || name == "Exchange" || name == "ExchangeContext" {
-					if !isExchangeProto {
-						pos := fset.Position(node.Pos())
-						t.Errorf("%s:%d: %s call forbidden outside (*Resolver).exchangeProto (found in %s)",
-							pos.Filename, pos.Line, name, fn.Name.Name)
-					} else if name == "DialContext" {
-						sawDialInExchangeProto = true
+				method := sel.Sel.Name
+				pos := fset.Position(node.Pos())
+				switch method {
+				case "Exchange", "ExchangeContext", "ExchangeWithConn", "ExchangeWithConnContext":
+					violations = append(violations, fmt.Sprintf("%s:%d: %s call is forbidden in internal/netx (found in %s)", pos.Filename, pos.Line, method, fnKey))
+				case "Dial", "DialTimeout", "DialContext":
+					switch fnKey {
+					case fnExchangeProto, fnDialResolved:
+						hasDialCall = true
+					case fnDialViaProxy:
+						// 显式白名单：本机回环代理连接器。
+					default:
+						violations = append(violations, fmt.Sprintf("%s:%d: %s call is forbidden outside whitelisted dialers (found in %s)", pos.Filename, pos.Line, method, fnKey))
 					}
 				}
 			}
 			return true
 		})
+
+		if fnKey == fnExchangeProto && hasBoundDialer && hasDialCall {
+			stats.sawExchangeProtoDial = true
+		}
+		if fnKey == fnDialResolved && hasBoundDialer && hasDialCall {
+			stats.sawDialResolvedDial = true
+		}
 	}
 
-	if !sawExchangeProto || !sawDialInExchangeProto || !sawLocalAddrInExchangeProto {
-		t.Fatalf("expected (*Resolver).exchangeProto with LocalAddr-bound DialContext, got exchangeProto=%v dial=%v localAddr=%v",
-			sawExchangeProto, sawDialInExchangeProto, sawLocalAddrInExchangeProto)
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Body != nil {
+				inspectNode(formatFuncKey(relName, d), d.Body)
+			}
+		default:
+			inspectNode(relName+"::<top-level>", d)
+		}
+	}
+	return violations, stats
+}
+
+// TestNetxDialAndDNSConfinedASTGuard 扫描 internal/netx 全部非测试源码，强制所有出站拨号与 DNS 报文交换
+// 收口在显式白名单函数内并绑定非 nil LocalAddr，防止新增文件或替换构造方式绕过源地址绑定。
+func TestNetxDialAndDNSConfinedASTGuard(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("failed to locate test file path")
+	}
+	netxDir := filepath.Dir(thisFile)
+	entries, err := os.ReadDir(netxDir)
+	if err != nil {
+		t.Fatalf("read internal/netx dir: %v", err)
+	}
+
+	fset := token.NewFileSet()
+	var totalStats netxGuardStats
+	scanned := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		fullPath := filepath.Join(netxDir, name)
+		file, err := parser.ParseFile(fset, fullPath, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		scanned++
+		violations, st := checkNetxDialAndDNSFile(fset, file, name)
+		for _, v := range violations {
+			t.Error(v)
+		}
+		if st.sawExchangeProtoDial {
+			totalStats.sawExchangeProtoDial = true
+		}
+		if st.sawDialResolvedDial {
+			totalStats.sawDialResolvedDial = true
+		}
+	}
+
+	if scanned == 0 {
+		t.Fatal("expected to scan at least one non-test Go file in internal/netx")
+	}
+	if !totalStats.sawExchangeProtoDial {
+		t.Fatal("expected resolver.go::(*Resolver).exchangeProto with non-nil LocalAddr net.Dialer and DialContext")
+	}
+	if !totalStats.sawDialResolvedDial {
+		t.Fatal("expected client.go::(*Manager).dialResolved with non-nil LocalAddr net.Dialer and DialContext")
+	}
+}
+
+// TestNetxDialAndDNSASTGuardNegativeCases 用真实绕过反例验证守卫本身不会漏报。
+func TestNetxDialAndDNSASTGuardNegativeCases(t *testing.T) {
+	cases := []struct {
+		name    string
+		relName string
+		src     string
+	}{
+		{
+			name:    "new_file_new_dns_client_exchange_context",
+			relName: "bypass_newfile.go",
+			src: `package netx
+import (
+	"context"
+	"github.com/miekg/dns"
+)
+func probeUnboundExchange(ctx context.Context, srv string, m *dns.Msg) (*dns.Msg, error) {
+	c := new(dns.Client)
+	r, _, err := c.ExchangeContext(ctx, m, srv)
+	return r, err
+}`,
+		},
+		{
+			name:    "new_net_dialer",
+			relName: "extra.go",
+			src: `package netx
+import (
+	"context"
+	"net"
+)
+func bad(ctx context.Context) {
+	d := new(net.Dialer)
+	_, _ = d.DialContext(ctx, "tcp", "192.0.2.1:80")
+}`,
+		},
+		{
+			name:    "var_net_dialer_value_decl",
+			relName: "extra.go",
+			src: `package netx
+import (
+	"context"
+	"net"
+)
+func bad(ctx context.Context) {
+	var d net.Dialer
+	_, _ = d.DialContext(ctx, "tcp", "192.0.2.1:80")
+}`,
+		},
+		{
+			name:    "package_level_var_dns_client",
+			relName: "extra.go",
+			src: `package netx
+import "github.com/miekg/dns"
+var globalClient dns.Client
+`,
+		},
+		{
+			name:    "direct_dns_dial_and_exchange",
+			relName: "extra.go",
+			src: `package netx
+import "github.com/miekg/dns"
+func bad(m *dns.Msg) {
+	_, _ = dns.Dial("udp", "192.0.2.53:53")
+	_, _ = dns.Exchange(m, "192.0.2.53:53")
+}`,
+		},
+		{
+			name:    "direct_net_listen_udp",
+			relName: "extra.go",
+			src: `package netx
+import "net"
+func bad() {
+	_, _ = net.ListenUDP("udp4", nil)
+}`,
+		},
+		{
+			name:    "exchangeProto_with_nil_LocalAddr",
+			relName: "resolver.go",
+			src: `package netx
+import (
+	"context"
+	"net"
+)
+type Resolver struct{}
+func (r *Resolver) exchangeProto(ctx context.Context) {
+	d := &net.Dialer{LocalAddr: nil}
+	_, _ = d.DialContext(ctx, "udp4", "192.0.2.53:53")
+}`,
+		},
+		{
+			name:    "exchangeProto_missing_LocalAddr",
+			relName: "resolver.go",
+			src: `package netx
+import (
+	"context"
+	"net"
+)
+type Resolver struct{}
+func (r *Resolver) exchangeProto(ctx context.Context) {
+	d := &net.Dialer{}
+	_, _ = d.DialContext(ctx, "udp4", "192.0.2.53:53")
+}`,
+		},
+		{
+			name:    "dialResolved_with_paren_nil_LocalAddr",
+			relName: "client.go",
+			src: `package netx
+import (
+	"context"
+	"net"
+)
+type Manager struct{}
+func (m *Manager) dialResolved(ctx context.Context) {
+	d := &net.Dialer{LocalAddr: (nil)}
+	_, _ = d.DialContext(ctx, "tcp4", "192.0.2.1:443")
+}`,
+		},
+		{
+			name:    "aliased_import_dns_conn_outside_exchangeProto",
+			relName: "extra.go",
+			src: `package netx
+import d "github.com/miekg/dns"
+func bad() any {
+	return &d.Conn{}
+}`,
+		},
+		{
+			name:    "dot_import_net_forbidden",
+			relName: "extra.go",
+			src: `package netx
+import . "net"
+func bad() { _ = IPv4len }
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, tc.relName, tc.src, 0)
+			if err != nil {
+				t.Fatalf("parse snippet %s: %v", tc.name, err)
+			}
+			violations, _ := checkNetxDialAndDNSFile(fset, file, tc.relName)
+			if len(violations) == 0 {
+				t.Fatalf("expected AST guard violation for bypass case %q, got none", tc.name)
+			}
+		})
 	}
 }
 

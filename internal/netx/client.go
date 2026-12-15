@@ -62,6 +62,7 @@ type Manager struct {
 	overrideV4      netip.Addr
 	overrideV6      netip.Addr
 	localHostLookup func(ctx context.Context, host string) ([]netip.Addr, error)
+	dialHook        func(ctx context.Context, network, addr string, localAddr net.Addr) (net.Conn, error)
 	now             func() time.Time
 
 	egressMu       sync.RWMutex
@@ -819,7 +820,13 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 			LocalAddr: localAddr,
 		}
 		connStart := time.Now()
-		conn, dialErr := dialer.DialContext(ctx, targetNet, net.JoinHostPort(ip.String(), port))
+		var conn net.Conn
+		var dialErr error
+		if m.dialHook != nil {
+			conn, dialErr = m.dialHook(ctx, targetNet, net.JoinHostPort(ip.String(), port), localAddr)
+		} else {
+			conn, dialErr = dialer.DialContext(ctx, targetNet, net.JoinHostPort(ip.String(), port))
+		}
 		if dialErr != nil {
 			// 拨号失败时立即失效物理出口缓存，避免源地址变更（如 DHCP 续租 / IPv6 PD 轮换）被旧缓存拖延恢复。
 			m.InvalidateEgressCache()

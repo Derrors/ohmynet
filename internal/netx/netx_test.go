@@ -475,6 +475,17 @@ func TestSingleLabelLocalHostnameTraceFakeIPRejectionAndDottedCustomDNS(t *testi
 			}
 		},
 	})
+	netx.SetManagerDialHookForTest(mgr, func(ctx context.Context, network, addr string, localAddr net.Addr) (net.Conn, error) {
+		host, _, splitErr := net.SplitHostPort(addr)
+		if splitErr == nil {
+			if ip, parseErr := netip.ParseAddr(host); parseErr == nil && !ip.Unmap().IsLoopback() {
+				t.Errorf("unexpected non-loopback dial attempt to %s (%s)", addr, network)
+				return nil, errors.New("non-loopback dial forbidden in test")
+			}
+		}
+		d := &net.Dialer{Timeout: 3 * time.Second, LocalAddr: localAddr}
+		return d.DialContext(ctx, network, addr)
+	})
 
 	client := mgr.NewHTTPClient(netx.HTTPClientOptions{
 		Timeout: 3 * time.Second,

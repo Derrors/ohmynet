@@ -125,7 +125,7 @@ func (s *Service) buildReverseProxy(targetURL *url.URL, skipVerify bool, stripAu
 			if errors.Is(err, context.Canceled) {
 				return
 			}
-			safePath := redact.SanitizeSubRequestPath(r)
+			safePath := redact.SanitizeSubRequestPathWithBase(targetURL, r)
 			if errors.Is(err, ErrAdminUIProtected) {
 				s.logger.Warn("ingress blocked upstream request targeting admin UI at dial time",
 					"host", stripHostPortLower(r.Host),
@@ -137,7 +137,7 @@ func (s *Service) buildReverseProxy(targetURL *url.URL, skipVerify bool, stripAu
 			s.logger.Warn("ingress upstream proxy error",
 				"host", stripHostPortLower(r.Host),
 				"path", safePath,
-				"error", redact.SanitizeSubError(r, err),
+				"error", redact.SanitizeSubErrorWithBase(targetURL, r, err),
 			)
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 		},
@@ -164,6 +164,7 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 		start := s.now()
 		ctr := unmatchedCtr
 		var matchedCtr *RouteCounter
+		var matchedUpstreamURL *url.URL
 		rw := newAccessLogResponseWriter(w, unmatchedCtr)
 		clientAddr, clientIPStr := parseClientIP(r.RemoteAddr)
 		reqHost := stripHostPortLower(r.Host)
@@ -186,7 +187,7 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 				slog.String("client_ip", clientIPStr),
 				slog.String("host", reqHost),
 				slog.String("method", r.Method),
-				slog.String("path", redact.SanitizeSubRequestPath(r)),
+				slog.String("path", redact.SanitizeSubRequestPathWithBase(matchedUpstreamURL, r)),
 				slog.Int("status", status),
 				slog.Int64("bytes", written),
 				slog.Int64("duration_ms", durMs),
@@ -211,6 +212,7 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 			http.Error(rw, "route not found", http.StatusNotFound)
 			return
 		}
+		matchedUpstreamURL = route.upstreamURL
 		if routeCtr := route.counterFor(isFRP); routeCtr != nil {
 			routeCtr.inflight.Add(1)
 			matchedCtr = routeCtr
