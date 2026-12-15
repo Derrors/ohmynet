@@ -994,3 +994,57 @@ func TestResolverHedgedParallelUpstreamsSkipsBlackhole(t *testing.T) {
 		t.Fatalf("expected healthy primary upstream not to hedge to second upstream, got %d hits", secondHits.Load())
 	}
 }
+
+func TestManagerDialHookPropagatesToInternalResolver(t *testing.T) {
+	dnsAddr := startLocalDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, q := range r.Question {
+			if q.Qtype == dns.TypeA {
+				m.Answer = append(m.Answer, &dns.A{
+					Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("127.0.0.1"),
+				})
+			}
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	mgr := netx.NewManager(netx.Config{
+		Sys:          &fakeSysNet{},
+		DNSUpstreams: []string{dnsAddr},
+	})
+
+	var hookDNSCalls atomic.Int32
+	sentinel := errors.New("intercepted-internal-dns-dial")
+	netx.SetManagerDialHookForTest(mgr, func(_ context.Context, network, addr string, _ net.Addr) (net.Conn, error) {
+		if addr == dnsAddr {
+			hookDNSCalls.Add(1)
+			return nil, sentinel
+		}
+		return nil, errors.New("unexpected dial to " + addr + " (" + network + ")")
+	})
+
+	// 1. NewHTTPClient 解析带点域名时内部新建的 Resolver 必须继承 Manager 的拨号钩子。
+	cli := mgr.NewHTTPClient(netx.HTTPClientOptions{
+		Timeout:      2 * time.Second,
+		DNSUpstreams: []string{dnsAddr},
+	})
+	resp, err := cli.Get("http://dotted.example.test/")
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if err == nil || !errors.Is(err, sentinel) {
+		t.Fatalf("expected NewHTTPClient dotted-host DNS dial intercepted by manager dial hook, got err=%v", err)
+	}
+	if got := hookDNSCalls.Load(); got == 0 {
+		t.Fatalf("expected manager dial hook invoked for internal Resolver DNS dial, got 0 calls")
+	}
+
+	// 2. Manager.Resolver 与 ResolverWithUpstreams 同样继承拨号钩子。
+	before := hookDNSCalls.Load()
+	_, err = mgr.Resolver(2*time.Second).LookupIP(context.Background(), "dotted.example.test", netx.FamilyV4)
+	if err == nil || !errors.Is(err, sentinel) || hookDNSCalls.Load() <= before {
+		t.Fatalf("expected Manager.Resolver to inherit dial hook, got err=%v delta=%d", err, hookDNSCalls.Load()-before)
+	}
+}

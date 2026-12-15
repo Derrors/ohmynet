@@ -309,6 +309,55 @@ func formatFuncKey(relName string, fn *ast.FuncDecl) string {
 	return relName + "::" + fn.Name.Name
 }
 
+// allowedNetxImports 显式白名单限定 internal/netx 非测试源码允许导入的包，
+// 拒绝第三方拨号库（如 golang.org/x/net/proxy、websocket 客户端等）或未审查的底层网络包绕过出站绑定。
+var allowedNetxImports = map[string]bool{
+	"bufio":                          true,
+	"bytes":                          true,
+	"context":                        true,
+	"crypto/rand":                    true,
+	"crypto/tls":                     true,
+	"crypto/x509":                    true,
+	"encoding/binary":                true,
+	"encoding/hex":                   true,
+	"errors":                         true,
+	"fmt":                            true,
+	"io":                             true,
+	"log/slog":                       true,
+	"math":                           true,
+	"net":                            true,
+	"net/http":                       true,
+	"net/netip":                      true,
+	"net/url":                        true,
+	"os":                             true,
+	"path/filepath":                  true,
+	"sort":                           true,
+	"strconv":                        true,
+	"strings":                        true,
+	"sync":                           true,
+	"sync/atomic":                    true,
+	"time":                           true,
+	"github.com/miekg/dns":           true,
+	"github.com/vishvananda/netlink": true,
+	"golang.org/x/sys/unix":          true,
+	"syscall":                        true,
+}
+
+// restrictedNetxImportFiles 对高权限底层包的导入进一步按文件名收口，禁止在新增或无关文件中导入。
+var restrictedNetxImportFiles = map[string]map[string]bool{
+	"syscall": {
+		"client.go":     true,
+		"icmp_linux.go": true,
+	},
+	"golang.org/x/sys/unix": {
+		"icmp_linux.go":   true,
+		"sysnet_linux.go": true,
+	},
+	"github.com/vishvananda/netlink": {
+		"sysnet_linux.go": true,
+	},
+}
+
 func checkNetxDialAndDNSFile(fset *token.FileSet, file *ast.File, relName string) ([]string, netxGuardStats) {
 	var violations []string
 	var stats netxGuardStats
@@ -319,9 +368,14 @@ func checkNetxDialAndDNSFile(fset *token.FileSet, file *ast.File, relName string
 		if err != nil {
 			continue
 		}
+		pos := fset.Position(imp.Pos())
+		if !allowedNetxImports[importPath] {
+			violations = append(violations, fmt.Sprintf("%s:%d: import %q is not in internal/netx allowlist", pos.Filename, pos.Line, importPath))
+		} else if allowedFiles, restricted := restrictedNetxImportFiles[importPath]; restricted && !allowedFiles[relName] {
+			violations = append(violations, fmt.Sprintf("%s:%d: import %q is forbidden in %s", pos.Filename, pos.Line, importPath, relName))
+		}
 		if imp.Name != nil {
 			if imp.Name.Name == "." {
-				pos := fset.Position(imp.Pos())
 				violations = append(violations, fmt.Sprintf("%s:%d: dot import of %q is forbidden in internal/netx", pos.Filename, pos.Line, importPath))
 				continue
 			}
@@ -366,14 +420,36 @@ func checkNetxDialAndDNSFile(fset *token.FileSet, file *ast.File, relName string
 		return resolveSelectorPkg(sel)
 	}
 
+	// unwrapAnyType 剥离指针与数组/切片包装，用于禁止通过类型别名或类型定义包装受限网络类型。
+	unwrapAnyType := func(expr ast.Expr) (pkgPath, typeName string, ok bool) {
+		for {
+			switch t := expr.(type) {
+			case *ast.StarExpr:
+				expr = t.X
+			case *ast.ArrayType:
+				expr = t.Elt
+			case *ast.ParenExpr:
+				expr = t.X
+			default:
+				sel, ok := expr.(*ast.SelectorExpr)
+				if !ok {
+					return "", "", false
+				}
+				return resolveSelectorPkg(sel)
+			}
+		}
+	}
+
 	isForbiddenConstructType := func(pkgPath, typeName string) bool {
 		switch pkgPath {
 		case "net":
-			return typeName == "Dialer" || typeName == "ListenConfig"
+			return typeName == "Dialer" || typeName == "ListenConfig" || typeName == "Resolver"
 		case "github.com/miekg/dns":
 			return typeName == "Client" || typeName == "Conn"
 		case "crypto/tls":
 			return typeName == "Dialer"
+		case "net/http":
+			return typeName == "Transport" || typeName == "Client"
 		default:
 			return false
 		}
@@ -398,12 +474,33 @@ func checkNetxDialAndDNSFile(fset *token.FileSet, file *ast.File, relName string
 
 	const (
 		fnExchangeProto    = "resolver.go::(*Resolver).exchangeProto"
+		fnProbeSystemDNS   = "resolver.go::ProbeSystemDNS"
+		fnResolveHost      = "client.go::(*Manager).ResolveHost"
 		fnDialResolved     = "client.go::(*Manager).dialResolved"
 		fnSystemHTTPClient = "client.go::(*Manager).NewSystemHTTPClient"
 		fnDialViaProxy     = "proxy.go::(*Manager).DialViaProxy"
 		fnMulticastUDP4    = "client.go::(*Manager).ListenMulticastUDP4WithTTL"
 		fnMulticastUDP6    = "client.go::(*Manager).ListenMulticastUDP6"
+		fnCheckICMP        = "icmp_linux.go::CheckUnprivilegedICMP"
+		fnPingICMP         = "icmp_linux.go::(*Manager).PingICMP"
 	)
+
+	isWhitelistedSystemResolverFn := func(fnKey string) bool {
+		return fnKey == fnResolveHost || fnKey == fnDialResolved || fnKey == fnProbeSystemDNS
+	}
+
+	isWhitelistedICMPSocketFn := func(fnKey string) bool {
+		return fnKey == fnCheckICMP || fnKey == fnPingICMP
+	}
+
+	isForbiddenSocketSym := func(name string) bool {
+		switch name {
+		case "Socket", "Socketpair", "Connect", "Bind", "Sendto", "Recvfrom", "Listen", "Accept", "Accept4", "Dial":
+			return true
+		default:
+			return false
+		}
+	}
 
 	inspectNode := func(fnKey string, root ast.Node) {
 		hasBoundDialer := false
@@ -411,6 +508,12 @@ func checkNetxDialAndDNSFile(fset *token.FileSet, file *ast.File, relName string
 
 		ast.Inspect(root, func(n ast.Node) bool {
 			switch node := n.(type) {
+			case *ast.TypeSpec:
+				// 禁止通过类型别名（type D = net.Dialer）或类型定义（type D net.Dialer）绕过受限类型构造检查。
+				if pkgPath, typeName, ok := unwrapAnyType(node.Type); ok && isForbiddenConstructType(pkgPath, typeName) {
+					pos := fset.Position(node.Pos())
+					violations = append(violations, fmt.Sprintf("%s:%d: type alias/definition %s of %s.%s is forbidden in %s", pos.Filename, pos.Line, node.Name.Name, pkgPath, typeName, fnKey))
+				}
 			case *ast.ValueSpec:
 				if node.Type != nil {
 					if pkgPath, typeName, ok := unwrapValueType(node.Type); ok && isForbiddenConstructType(pkgPath, typeName) {
@@ -459,54 +562,82 @@ func checkNetxDialAndDNSFile(fset *token.FileSet, file *ast.File, relName string
 						if fnKey != fnMulticastUDP4 && fnKey != fnMulticastUDP6 {
 							violations = append(violations, fmt.Sprintf("%s:%d: net.ListenConfig construction is forbidden in %s", pos.Filename, pos.Line, fnKey))
 						}
+					case pkgPath == "net/http" && typeName == "Transport":
+						if !hasNonNilKeyedField(node, "DialContext") {
+							violations = append(violations, fmt.Sprintf("%s:%d: http.Transport in %s must specify a non-nil DialContext", pos.Filename, pos.Line, fnKey))
+						}
+					case pkgPath == "net/http" && typeName == "Client":
+						if !hasNonNilKeyedField(node, "Transport") {
+							violations = append(violations, fmt.Sprintf("%s:%d: http.Client in %s must specify a non-nil Transport", pos.Filename, pos.Line, fnKey))
+						}
 					default:
 						violations = append(violations, fmt.Sprintf("%s:%d: %s.%s construction is forbidden in %s", pos.Filename, pos.Line, pkgPath, typeName, fnKey))
 					}
 				}
 			case *ast.CallExpr:
-				// 禁止 new(net.Dialer) / new(dns.Client) / new(dns.Conn) / new(tls.Dialer) / new(net.ListenConfig)
+				// 禁止 new(net.Dialer) / new(net.Resolver) / new(dns.Client) / new(dns.Conn) / new(tls.Dialer) / new(net.ListenConfig) / new(http.Transport) / new(http.Client)
 				if id, ok := node.Fun.(*ast.Ident); ok && id.Name == "new" && len(node.Args) == 1 {
 					if pkgPath, typeName, ok := unwrapValueType(node.Args[0]); ok && isForbiddenConstructType(pkgPath, typeName) {
 						pos := fset.Position(node.Pos())
 						violations = append(violations, fmt.Sprintf("%s:%d: new(%s.%s) is forbidden in %s", pos.Filename, pos.Line, pkgPath, typeName, fnKey))
 					}
-					return true
 				}
-				sel, ok := node.Fun.(*ast.SelectorExpr)
-				if !ok {
-					return true
-				}
-				if pkgPath, name, isPkgCall := resolveSelectorPkg(sel); isPkgCall {
-					pos := fset.Position(node.Pos())
+			case *ast.SelectorExpr:
+				pos := fset.Position(node.Pos())
+				// 1. 按选择器引用判定包级符号（同时拦截直接调用与函数值/变量引用，如 var f = net.Dial / http.DefaultClient.Do）。
+				if pkgPath, name, isPkgSel := resolveSelectorPkg(node); isPkgSel {
 					switch pkgPath {
+					case "net/http":
+						switch name {
+						case "Get", "Post", "PostForm", "Head", "DefaultClient", "DefaultTransport":
+							violations = append(violations, fmt.Sprintf("%s:%d: net/http.%s reference is forbidden in %s", pos.Filename, pos.Line, name, fnKey))
+						}
 					case "net":
-						if strings.HasPrefix(name, "Dial") || strings.HasPrefix(name, "Listen") {
-							violations = append(violations, fmt.Sprintf("%s:%d: direct net.%s call is forbidden in %s", pos.Filename, pos.Line, name, fnKey))
+						switch {
+						case strings.HasPrefix(name, "Dial") && name != "Dialer":
+							violations = append(violations, fmt.Sprintf("%s:%d: net.%s reference is forbidden in %s", pos.Filename, pos.Line, name, fnKey))
+						case strings.HasPrefix(name, "Listen") && name != "ListenConfig":
+							violations = append(violations, fmt.Sprintf("%s:%d: net.%s reference is forbidden in %s", pos.Filename, pos.Line, name, fnKey))
+						case strings.HasPrefix(name, "File"):
+							violations = append(violations, fmt.Sprintf("%s:%d: net.%s reference is forbidden in %s", pos.Filename, pos.Line, name, fnKey))
+						case name == "DefaultResolver" || strings.HasPrefix(name, "Lookup"):
+							if !isWhitelistedSystemResolverFn(fnKey) {
+								violations = append(violations, fmt.Sprintf("%s:%d: net.%s reference is forbidden outside whitelisted local/probe resolvers (found in %s)", pos.Filename, pos.Line, name, fnKey))
+							}
 						}
 					case "github.com/miekg/dns":
 						if strings.HasPrefix(name, "Dial") || strings.HasPrefix(name, "Exchange") {
-							violations = append(violations, fmt.Sprintf("%s:%d: direct dns.%s call is forbidden in %s", pos.Filename, pos.Line, name, fnKey))
+							violations = append(violations, fmt.Sprintf("%s:%d: dns.%s reference is forbidden in %s", pos.Filename, pos.Line, name, fnKey))
 						}
 					case "crypto/tls":
-						if strings.HasPrefix(name, "Dial") {
-							violations = append(violations, fmt.Sprintf("%s:%d: direct tls.%s call is forbidden in %s", pos.Filename, pos.Line, name, fnKey))
+						if strings.HasPrefix(name, "Dial") && name != "Dialer" {
+							violations = append(violations, fmt.Sprintf("%s:%d: tls.%s reference is forbidden in %s", pos.Filename, pos.Line, name, fnKey))
+						}
+					case "syscall":
+						if isForbiddenSocketSym(name) && !isWhitelistedICMPSocketFn(fnKey) {
+							violations = append(violations, fmt.Sprintf("%s:%d: syscall.%s reference is forbidden in %s", pos.Filename, pos.Line, name, fnKey))
+						}
+					case "golang.org/x/sys/unix":
+						if isForbiddenSocketSym(name) {
+							violations = append(violations, fmt.Sprintf("%s:%d: unix.%s reference is forbidden in %s", pos.Filename, pos.Line, name, fnKey))
 						}
 					}
 					return true
 				}
-				method := sel.Sel.Name
-				pos := fset.Position(node.Pos())
+
+				// 2. 非包级方法引用/调用（同时拦截 c.ExchangeContext / d.DialContext 调用与方法值逃逸 f := d.DialContext）。
+				method := node.Sel.Name
 				switch method {
 				case "Exchange", "ExchangeContext", "ExchangeWithConn", "ExchangeWithConnContext":
-					violations = append(violations, fmt.Sprintf("%s:%d: %s call is forbidden in internal/netx (found in %s)", pos.Filename, pos.Line, method, fnKey))
+					violations = append(violations, fmt.Sprintf("%s:%d: %s reference is forbidden in internal/netx (found in %s)", pos.Filename, pos.Line, method, fnKey))
 				case "Dial", "DialTimeout", "DialContext":
 					switch fnKey {
 					case fnExchangeProto, fnDialResolved:
 						hasDialCall = true
-					case fnDialViaProxy:
-						// 显式白名单：本机回环代理连接器。
+					case fnDialViaProxy, fnSystemHTTPClient:
+						// 显式白名单：本机回环代理连接器与系统自更新客户端。
 					default:
-						violations = append(violations, fmt.Sprintf("%s:%d: %s call is forbidden outside whitelisted dialers (found in %s)", pos.Filename, pos.Line, method, fnKey))
+						violations = append(violations, fmt.Sprintf("%s:%d: %s reference is forbidden outside whitelisted dialers (found in %s)", pos.Filename, pos.Line, method, fnKey))
 					}
 				}
 			}
@@ -716,6 +847,142 @@ func bad() any {
 import . "net"
 func bad() { _ = IPv4len }
 `,
+		},
+		{
+			name:    "http_get_forbidden",
+			relName: "extra.go",
+			src: `package netx
+import "net/http"
+func leak() { _, _ = http.Get("http://192.0.2.1/") }`,
+		},
+		{
+			name:    "http_default_client_forbidden",
+			relName: "extra.go",
+			src: `package netx
+import "net/http"
+func leak(r *http.Request) { _, _ = http.DefaultClient.Do(r) }`,
+		},
+		{
+			name:    "http_default_transport_forbidden",
+			relName: "extra.go",
+			src: `package netx
+import "net/http"
+func leak() http.RoundTripper { return http.DefaultTransport }`,
+		},
+		{
+			name:    "http_transport_without_dial_context",
+			relName: "extra.go",
+			src: `package netx
+import "net/http"
+func leak() *http.Client { return &http.Client{Transport: &http.Transport{}} }`,
+		},
+		{
+			name:    "http_transport_nil_dial_context",
+			relName: "extra.go",
+			src: `package netx
+import "net/http"
+func leak() *http.Transport { return &http.Transport{DialContext: nil} }`,
+		},
+		{
+			name:    "http_client_without_transport",
+			relName: "extra.go",
+			src: `package netx
+import "net/http"
+func leak() *http.Client { return &http.Client{} }`,
+		},
+		{
+			name:    "net_dial_function_value_reference",
+			relName: "extra.go",
+			src: `package netx
+import "net"
+var dialFn = net.Dial
+func leak() { _, _ = dialFn("udp", "192.0.2.1:53") }`,
+		},
+		{
+			name:    "syscall_socket_in_new_file",
+			relName: "extra.go",
+			src: `package netx
+import "syscall"
+func leak() (int, error) { return syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, 0) }`,
+		},
+		{
+			name:    "syscall_socket_in_client_go",
+			relName: "client.go",
+			src: `package netx
+import "syscall"
+func leak() (int, error) { return syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, 0) }`,
+		},
+		{
+			name:    "unix_socket_forbidden",
+			relName: "icmp_linux.go",
+			src: `package netx
+import "golang.org/x/sys/unix"
+func leak() (int, error) { return unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0) }`,
+		},
+		{
+			name:    "third_party_xnet_proxy_dial_import_rejected",
+			relName: "extra.go",
+			src: `package netx
+import ("context"; "golang.org/x/net/proxy")
+func leak() { _, _ = proxy.Dial(context.Background(), "tcp", "192.0.2.1:80") }`,
+		},
+		{
+			name:    "net_lookup_host_outside_whitelist",
+			relName: "extra.go",
+			src: `package netx
+import "net"
+func leak() { _, _ = net.LookupHost("example.com") }`,
+		},
+		{
+			name:    "net_default_resolver_outside_whitelist",
+			relName: "extra.go",
+			src: `package netx
+import ("context"; "net")
+func leak(ctx context.Context) ([]string, error) { return net.DefaultResolver.LookupHost(ctx, "example.com") }`,
+		},
+		{
+			name:    "net_resolver_literal_forbidden",
+			relName: "extra.go",
+			src: `package netx
+import ("context"; "net")
+func leak() { r := &net.Resolver{PreferGo: true}; _, _ = r.LookupHost(context.Background(), "example.com") }`,
+		},
+		{
+			name:    "type_alias_net_dialer_and_method_value",
+			relName: "extra.go",
+			src: `package netx
+import ("context"; "net")
+type D = net.Dialer
+func leak() { d := D{}; f := d.DialContext; _, _ = f(context.Background(), "tcp", "192.0.2.1:80") }`,
+		},
+		{
+			name:    "net_fileconn_forbidden",
+			relName: "extra.go",
+			src: `package netx
+import ("net"; "os")
+func leak(f *os.File) { _, _ = net.FileConn(f) }`,
+		},
+		{
+			name:    "second_unbound_http_get_in_whitelisted_dialResolved",
+			relName: "client.go",
+			src: `package netx
+import ("context"; "net"; "net/http")
+type Manager struct{}
+func (m *Manager) dialResolved(ctx context.Context) {
+	d := &net.Dialer{LocalAddr: &net.TCPAddr{}}
+	_, _ = d.DialContext(ctx, "tcp", "192.0.2.1:80")
+	_, _ = http.Get("http://192.0.2.1/")
+}`,
+		},
+		{
+			name:    "dns_conn_from_conn_outside_exchangeProto",
+			relName: "extra.go",
+			src: `package netx
+import ("net"; "github.com/miekg/dns")
+func leak(c net.Conn, m *dns.Msg) error {
+	dc := &dns.Conn{Conn: c}
+	return dc.WriteMsg(m)
+}`,
 		},
 	}
 
