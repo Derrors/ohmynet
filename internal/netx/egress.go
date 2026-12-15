@@ -10,18 +10,20 @@ import (
 
 // EgressInfo 描述选定的物理出口网卡及其 IPv4/IPv6 源地址与网关信息。
 type EgressInfo struct {
-	Interface     string       `json:"interface"`
-	LinkIndex     int          `json:"link_index"`
-	IPv4          netip.Addr   `json:"ipv4,omitempty"`
-	IPv4Prefix    int          `json:"ipv4_prefix,omitempty"`
-	GatewayV4     netip.Addr   `json:"gateway_v4,omitempty"`
-	IPv6          netip.Addr   `json:"ipv6,omitempty"`
-	IPv6Prefix    int          `json:"ipv6_prefix,omitempty"`
-	IPv6LinkLocal netip.Addr   `json:"ipv6_link_local,omitempty"`
-	GatewayV6     netip.Addr   `json:"gateway_v6,omitempty"`
-	IPv6Addrs     []IPAddrInfo `json:"ipv6_addrs,omitempty"`
-	AllIPv4       []IPAddrInfo `json:"all_ipv4,omitempty"`
-	HardwareMAC   string       `json:"hardware_mac,omitempty"`
+	Interface        string       `json:"interface"`
+	LinkIndex        int          `json:"link_index"`
+	FallbackUplink   bool         `json:"fallback_uplink,omitempty"`
+	FallbackGateways []netip.Addr `json:"fallback_gateways,omitempty"`
+	IPv4             netip.Addr   `json:"ipv4,omitempty"`
+	IPv4Prefix       int          `json:"ipv4_prefix,omitempty"`
+	GatewayV4        netip.Addr   `json:"gateway_v4,omitempty"`
+	IPv6             netip.Addr   `json:"ipv6,omitempty"`
+	IPv6Prefix       int          `json:"ipv6_prefix,omitempty"`
+	IPv6LinkLocal    netip.Addr   `json:"ipv6_link_local,omitempty"`
+	GatewayV6        netip.Addr   `json:"gateway_v6,omitempty"`
+	IPv6Addrs        []IPAddrInfo `json:"ipv6_addrs,omitempty"`
+	AllIPv4          []IPAddrInfo `json:"all_ipv4,omitempty"`
+	HardwareMAC      string       `json:"hardware_mac,omitempty"`
 }
 
 // IsVirtualLink 判断网络接口是否为 TUN、回环、Docker、veth、bridge、macvlan、ipvlan、ovs-system 或隧道等虚拟网卡（M5 §3.1 #1 / S5）。
@@ -132,9 +134,13 @@ func SelectPhysicalEgress(sys SysNet) (*EgressInfo, error) {
 
 	linkByIdx := make(map[int]LinkInfo, len(links))
 	linkByName := make(map[string]LinkInfo, len(links))
+	hasNonVirtualLink := false
 	for _, lk := range links {
 		linkByIdx[lk.Index] = lk
 		linkByName[lk.Name] = lk
+		if !IsVirtualLink(lk) {
+			hasNonVirtualLink = true
+		}
 	}
 
 	v4Routes, err := sys.Routes(RouteTableMain, FamilyV4)
@@ -201,9 +207,13 @@ func SelectPhysicalEgress(sys SysNet) (*EgressInfo, error) {
 
 	v4Route, v4Link, hasV4 := pickDefault(v4Routes, false)
 	v6Route, v6Link, hasV6 := pickDefault(v6Routes, false)
-	if !hasV4 && !hasV6 {
+	fallbackUplink := false
+	// 仅当当前网络命名空间内完全不存在任何非虚拟网卡（不看 UP/DOWN）时，
+	// 才回退到持有默认路由的 veth/macvlan/ipvlan 上联口；宿主机只要存在物理口（哪怕断线）一律不回退。
+	if !hasV4 && !hasV6 && !hasNonVirtualLink {
 		v4Route, v4Link, hasV4 = pickDefault(v4Routes, true)
 		v6Route, v6Link, hasV6 = pickDefault(v6Routes, true)
+		fallbackUplink = hasV4 || hasV6
 	}
 
 	if !hasV4 && !hasV6 {
@@ -216,9 +226,10 @@ func SelectPhysicalEgress(sys SysNet) (*EgressInfo, error) {
 	}
 
 	info := &EgressInfo{
-		Interface:   egressLink.Name,
-		LinkIndex:   egressLink.Index,
-		HardwareMAC: egressLink.HardwareAddr,
+		Interface:      egressLink.Name,
+		LinkIndex:      egressLink.Index,
+		FallbackUplink: fallbackUplink,
+		HardwareMAC:    egressLink.HardwareAddr,
 	}
 	if hasV4 && v4Route.Gw.IsValid() {
 		info.GatewayV4 = v4Route.Gw
@@ -227,6 +238,33 @@ func SelectPhysicalEgress(sys SysNet) (*EgressInfo, error) {
 		info.GatewayV6 = v6Route.Gw
 	} else if hasV6 && !hasV4 && v6Route.Gw.IsValid() {
 		info.GatewayV6 = v6Route.Gw
+	}
+	if fallbackUplink {
+		gwSeen := make(map[netip.Addr]struct{}, 2)
+		collectGateways := func(routes []RouteInfo) {
+			for _, r := range routes {
+				if !r.IsDefault || (r.Table != 0 && r.Table != RouteTableMain) || !r.Gw.IsValid() {
+					continue
+				}
+				lk, ok := resolveLink(r)
+				if !ok {
+					continue
+				}
+				if (egressLink.Name != "" && lk.Name != egressLink.Name) || (egressLink.Name == "" && lk.Index != egressLink.Index) {
+					continue
+				}
+				gw := r.Gw.Unmap().WithZone("")
+				if _, dup := gwSeen[gw]; !dup {
+					gwSeen[gw] = struct{}{}
+					info.FallbackGateways = append(info.FallbackGateways, gw)
+				}
+			}
+		}
+		collectGateways(v4Routes)
+		collectGateways(v6Routes)
+		sort.Slice(info.FallbackGateways, func(i, j int) bool {
+			return info.FallbackGateways[i].Compare(info.FallbackGateways[j]) < 0
+		})
 	}
 
 	addrs, err := sys.Addrs(egressLink.Name)

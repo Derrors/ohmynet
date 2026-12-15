@@ -90,11 +90,13 @@ type Manager struct {
 }
 
 type directLANTopologySnapshot struct {
-	links      []LinkInfo
-	addrs      []IPAddrInfo
-	physByIdx  map[int]bool
-	physByName map[string]bool
-	physCount  int
+	physByIdx          map[int]bool
+	physByName         map[string]bool
+	physCount          int
+	fallbackUplink     bool
+	fallbackEgressName string
+	fallbackEgressIdx  int
+	fallbackGateways   []netip.Addr
 }
 
 // NewManager 创建 netx 管理器实例。
@@ -939,24 +941,58 @@ func isZoneMatchingAddr(zone string, a IPAddrInfo) bool {
 	return false
 }
 
+func matchesFallbackGateway(norm netip.Addr, snap *directLANTopologySnapshot) bool {
+	if snap == nil || !snap.fallbackUplink || len(snap.fallbackGateways) == 0 {
+		return false
+	}
+	bare := norm.WithZone("")
+	for _, gw := range snap.fallbackGateways {
+		if !gw.IsValid() {
+			continue
+		}
+		gwBare := gw.Unmap().WithZone("")
+		if bare != gwBare {
+			continue
+		}
+		if gwBare.Is6() && gwBare.IsLinkLocalUnicast() && norm.Zone() != "" {
+			if snap.fallbackEgressName != "" && norm.Zone() == snap.fallbackEgressName {
+				return true
+			}
+			if snap.fallbackEgressIdx > 0 && norm.Zone() == strconv.Itoa(snap.fallbackEgressIdx) {
+				return true
+			}
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // checkDirectLANByTopology 按两步局域网直连判据评估非本机对端地址 norm：
-//  1. 落在任意虚拟网卡（TUN/TAP、WireGuard 等隧道、veth、未挂接物理网卡的网桥）的在链前缀或 zone 内 → 拒绝；
+//  1. 拒绝经容器/LXC 回退选出的上联网卡默认网关地址（IPv4/IPv6），以及落在任意虚拟网卡
+//     （TUN/TAP、WireGuard 等隧道、veth、未挂接物理网卡的网桥）在链前缀或 zone 内的对端；
 //  2. 否则仅接受：
 //     - RFC 1918 私网 IPv4 或 IPv6 ULA；
 //     - 链路本地单播（IPv6 要求 zone 为物理网卡；IPv4 169.254/16 要求落在物理网卡在链前缀内）；
 //     - IPv6 全局地址且落在物理网卡的在链前缀内。
-//     公网 IPv4 与 CGNAT（100.64.0.0/10）一律拒绝，即使与物理网卡同网段。
+//
+// 公网 IPv4 与 CGNAT（100.64.0.0/10）一律拒绝，即使与物理网卡同网段。
 func checkDirectLANByTopology(
 	norm netip.Addr,
 	snap *directLANTopologySnapshot,
+	localAddrs []IPAddrInfo,
 ) (allowed bool, reason string) {
 	bare := norm.WithZone("")
 	bitLen := bare.BitLen()
 	physByIdx := snap.physByIdx
 	physByName := snap.physByName
-	localAddrs := snap.addrs
 
-	// Step 1: 排除落在任何虚拟网卡在链前缀或虚拟 zone 内的对端。
+	// Step 1a: 经容器/LXC 回退选出的上联网卡，其默认网关（如 Docker 桥接宿主机网关）一律拒绝。
+	if matchesFallbackGateway(norm, snap) {
+		return false, "fallback_uplink_gateway_peer"
+	}
+
+	// Step 1b: 排除落在任何虚拟网卡在链前缀或虚拟 zone 内的对端。
 	if bare.Is6() && bare.IsLinkLocalUnicast() && norm.Zone() != "" {
 		if !isZonePhysicalLink(norm.Zone(), physByIdx, physByName) {
 			return false, "virtual_interface_peer"
@@ -1091,9 +1127,10 @@ func (m *Manager) loadDirectLANTopologySnapshot() (*directLANTopologySnapshot, e
 	if err != nil {
 		return nil, err
 	}
-	addrs, err := m.sys.Addrs("")
-	if err != nil {
-		return nil, err
+	for _, lk := range links {
+		if lk.TopologyUnreliable {
+			return nil, fmt.Errorf("network interface topology unavailable for %q", lk.Name)
+		}
 	}
 	egress, _ := m.selectPhysicalEgressCached()
 	physByIdx, physByName, physCount := classifyDirectLANLinks(links, egress)
@@ -1102,11 +1139,15 @@ func (m *Manager) loadDirectLANTopologySnapshot() (*directLANTopologySnapshot, e
 	}
 
 	snap := &directLANTopologySnapshot{
-		links:      links,
-		addrs:      addrs,
 		physByIdx:  physByIdx,
 		physByName: physByName,
 		physCount:  physCount,
+	}
+	if egress != nil && egress.FallbackUplink {
+		snap.fallbackUplink = true
+		snap.fallbackEgressName = egress.Interface
+		snap.fallbackEgressIdx = egress.LinkIndex
+		snap.fallbackGateways = append([]netip.Addr(nil), egress.FallbackGateways...)
 	}
 	if m.directLANCacheTTL > 0 {
 		m.directLANMu.Lock()
@@ -1119,11 +1160,12 @@ func (m *Manager) loadDirectLANTopologySnapshot() (*directLANTopologySnapshot, e
 	return snap, nil
 }
 
-// CheckDirectLANPeer 基于网卡与拓扑快照（带短 TTL 缓存）判定 TCP 对端 addr 是否允许访问仅限局域网直连的接口（例如 /sub）：
+// CheckDirectLANPeer 基于实时本机地址与短 TTL 缓存的网卡拓扑快照判定 TCP 对端 addr 是否允许访问仅限局域网直连的接口（例如 /sub）：
 //  1. 拒绝无效、回环、未指定或组播地址；
-//  2. sys 不可用、网卡/sysfs 读取失败或无法识别任何物理网卡（含物理出口）时整体闭环拒绝；
-//  3. 拒绝命中本机任一网卡地址的请求（链路本地 IPv6 按网卡 zone 精确比较）；
-//  4. 排除落在任何虚拟网卡在链前缀内的对端，随后仅放行 RFC 1918 / ULA、物理网卡 zone 链路本地或物理网卡在链前缀内的全局 IPv6。
+//  2. 每次实时读取本机网卡地址，拒绝命中本机任一网卡地址的请求（链路本地 IPv6 按网卡 zone 精确比较，避免拓扑缓存 TTL 内遗漏新增本机地址）；
+//  3. sys 不可用、网卡读取失败、sysfs 拓扑不可靠或无法识别任何物理网卡（含回退物理出口）时整体闭环拒绝；
+//  4. 拒绝经容器/LXC 回退选出上联网卡的默认网关地址（IPv4/IPv6）及落在任何虚拟网卡在链前缀内的对端，
+//     随后仅放行 RFC 1918 / ULA、物理网卡 zone 链路本地或物理网卡在链前缀内的全局 IPv6。
 func (m *Manager) CheckDirectLANPeer(addr netip.Addr) (allowed bool, reason string, err error) {
 	if !addr.IsValid() {
 		return false, "non_tcp_or_missing_peer", nil
@@ -1136,16 +1178,23 @@ func (m *Manager) CheckDirectLANPeer(addr netip.Addr) (allowed bool, reason stri
 	if bare.IsMulticast() {
 		return false, "non_lan_peer", nil
 	}
-	snap, err := m.loadDirectLANTopologySnapshot()
+	if m == nil || m.sys == nil {
+		return false, "local_interface_lookup_failed", errors.New("netx sysnet unavailable")
+	}
+	liveAddrs, err := m.sys.Addrs("")
 	if err != nil {
 		return false, "local_interface_lookup_failed", err
 	}
-	for _, a := range snap.addrs {
+	for _, a := range liveAddrs {
 		if matchesLocalAddr(norm, a) {
 			return false, "local_interface_ip", nil
 		}
 	}
-	allowed, reason = checkDirectLANByTopology(norm, snap)
+	snap, err := m.loadDirectLANTopologySnapshot()
+	if err != nil {
+		return false, "local_interface_lookup_failed", err
+	}
+	allowed, reason = checkDirectLANByTopology(norm, snap, liveAddrs)
 	return allowed, reason, nil
 }
 

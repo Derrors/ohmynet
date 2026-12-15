@@ -52,41 +52,49 @@ func isTUNInterface(sysNetRoot string, link netlink.Link) bool {
 }
 
 // Links 读取全部网络接口及其 TUN、硬件设备与网桥/下层拓扑标识。
-// 当 sysfs 根目录不可读或接口拓扑目录读取返回非 ENOENT 错误时直接报错，避免静默退化为全虚拟网卡。
+// 当 sysfs 根目录不可读/为空或接口拓扑目录读取返回非 ENOENT 错误时，不阻断 netlink 列表返回
+// （确保物理出口选择、设备发现与链路诊断不受影响），而是为受影响接口置位 TopologyUnreliable，
+// 由 /sub 局域网直连判定单独消费并整体闭环拒绝。
 func (l *LinuxSysNet) Links() ([]LinkInfo, error) {
-	sysRoot := l.sysRoot()
-	if _, err := os.ReadDir(sysRoot); err != nil {
-		return nil, fmt.Errorf("read sysfs net root %q: %w", sysRoot, err)
-	}
 	links, err := netlink.LinkList()
 	if err != nil {
 		return nil, fmt.Errorf("list links: %w", err)
 	}
+	sysRoot := l.sysRoot()
+	rootEntries, rootErr := os.ReadDir(sysRoot)
+	sysfsUnavailable := rootErr != nil || len(rootEntries) == 0
+
 	out := make([]LinkInfo, 0, len(links))
 	for _, lk := range links {
 		attrs := lk.Attrs()
-		hasDev, brPorts, lowerLinks, topoErr := InspectSysfsLinkTopology(sysRoot, attrs.Name)
-		if topoErr != nil {
-			if errors.Is(topoErr, os.ErrNotExist) {
-				// 接口在 netlink 枚举与 sysfs 读取之间瞬时消失时跳过该条目，避免单接口抖动误报。
-				continue
-			}
-			return nil, fmt.Errorf("inspect sysfs topology for %q: %w", attrs.Name, topoErr)
+		item := LinkInfo{
+			Index:        attrs.Index,
+			Name:         attrs.Name,
+			Type:         lk.Type(),
+			HardwareAddr: attrs.HardwareAddr.String(),
+			IsTUN:        isTUNInterface(sysRoot, lk),
+			IsUp:         attrs.Flags&net.FlagUp != 0,
+			IsLoopback:   attrs.Flags&net.FlagLoopback != 0,
+			MasterIndex:  attrs.MasterIndex,
 		}
-		phys := hasDev
-		out = append(out, LinkInfo{
-			Index:          attrs.Index,
-			Name:           attrs.Name,
-			Type:           lk.Type(),
-			HardwareAddr:   attrs.HardwareAddr.String(),
-			IsTUN:          isTUNInterface(sysRoot, lk),
-			IsUp:           attrs.Flags&net.FlagUp != 0,
-			IsLoopback:     attrs.Flags&net.FlagLoopback != 0,
-			MasterIndex:    attrs.MasterIndex,
-			BridgePorts:    brPorts,
-			LowerLinks:     lowerLinks,
-			PhysicalDevice: &phys,
-		})
+		if sysfsUnavailable {
+			item.TopologyUnreliable = true
+		} else {
+			hasDev, brPorts, lowerLinks, topoErr := InspectSysfsLinkTopology(sysRoot, attrs.Name)
+			if topoErr != nil {
+				if errors.Is(topoErr, os.ErrNotExist) {
+					// 接口在 netlink 枚举与 sysfs 读取之间瞬时消失时跳过该条目，避免单接口抖动误报。
+					continue
+				}
+				item.TopologyUnreliable = true
+			} else {
+				phys := hasDev
+				item.BridgePorts = brPorts
+				item.LowerLinks = lowerLinks
+				item.PhysicalDevice = &phys
+			}
+		}
+		out = append(out, item)
 	}
 	return out, nil
 }

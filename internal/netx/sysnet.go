@@ -57,17 +57,18 @@ var (
 
 // LinkInfo 描述系统网络接口基础信息及底层拓扑关系。
 type LinkInfo struct {
-	Index          int      `json:"index"`
-	Name           string   `json:"name"`
-	Type           string   `json:"type"`
-	HardwareAddr   string   `json:"hardware_addr,omitempty"`
-	IsTUN          bool     `json:"is_tun"`
-	IsUp           bool     `json:"is_up"`
-	IsLoopback     bool     `json:"is_loopback"`
-	MasterIndex    int      `json:"master_index,omitempty"`
-	BridgePorts    []string `json:"bridge_ports,omitempty"`
-	LowerLinks     []string `json:"lower_links,omitempty"`
-	PhysicalDevice *bool    `json:"physical_device,omitempty"`
+	Index              int      `json:"index"`
+	Name               string   `json:"name"`
+	Type               string   `json:"type"`
+	HardwareAddr       string   `json:"hardware_addr,omitempty"`
+	IsTUN              bool     `json:"is_tun"`
+	IsUp               bool     `json:"is_up"`
+	IsLoopback         bool     `json:"is_loopback"`
+	MasterIndex        int      `json:"master_index,omitempty"`
+	BridgePorts        []string `json:"bridge_ports,omitempty"`
+	LowerLinks         []string `json:"lower_links,omitempty"`
+	PhysicalDevice     *bool    `json:"physical_device,omitempty"`
+	TopologyUnreliable bool     `json:"topology_unreliable,omitempty"`
 }
 
 // InspectSysfsLinkTopology 通过读取 sysfs（默认 /sys/class/net）判断接口真实硬件与拓扑关系：
