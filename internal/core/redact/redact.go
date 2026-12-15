@@ -37,8 +37,7 @@ const (
 var defaultHMACKey = func() []byte {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
-		s := sha256.Sum256([]byte(DomainProxyPreview + ":fallback"))
-		return s[:]
+		panic("redact: crypto/rand.Read failed: " + err.Error())
 	}
 	return key
 }()

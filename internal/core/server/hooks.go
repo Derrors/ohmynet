@@ -1,17 +1,13 @@
 package server
 
 import (
-	"context"
 	"strings"
-	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
-
-const hookCertReloadTimeout = 10 * time.Second
 
 type mihomoSecretHookTarget interface {
 	NotifySecretChanged(secretID string)
@@ -24,7 +20,6 @@ type mihomoLogHubHookTarget interface {
 
 type ingressSecretHookTarget interface {
 	InvalidateSecretCache()
-	ReloadCertificates(ctx context.Context) error
 }
 
 type secretChangeNotifier interface {
@@ -137,15 +132,8 @@ func registerSecretHooks(app core.App, targets secretHookTargets) {
 					}
 				}
 			}
-			if targets.ingress != nil {
-				if secretKindMatches(e, secret.KindBasicAuth) {
-					targets.ingress.InvalidateSecretCache()
-				}
-				if secretKindMatches(e, secret.KindTLSKey) {
-					reloadCtx, cancel := context.WithTimeout(context.Background(), hookCertReloadTimeout)
-					_ = targets.ingress.ReloadCertificates(reloadCtx)
-					cancel()
-				}
+			if targets.ingress != nil && secretKindMatches(e, secret.KindBasicAuth) {
+				targets.ingress.InvalidateSecretCache()
 			}
 			if targets.tunnel != nil && secretKindMatches(e, secret.KindFRP) {
 				targets.tunnel.NotifySecretChanged(secretID)

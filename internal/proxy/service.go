@@ -954,6 +954,3 @@ func decodeProxyApplyState(raw any) ProxyApplyState {
 	_ = json.Unmarshal(b, &out)
 	return out
 }
-
-func proxySnapshotAAD(id string) string { return "proxy_snapshot:" + id }
-func manualNodeAAD(id string) string    { return "proxy_manual_node:" + id }

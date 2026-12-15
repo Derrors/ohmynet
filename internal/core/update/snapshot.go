@@ -1068,7 +1068,7 @@ func restoreSnapshotLocked(dataDir, snapshotID string) (RestoreOutcome, error) {
 }
 
 func validateSnapshotID(id string) error {
-	if !safeSnapshotIDPattern.MatchString(id) || strings.Contains(id, "..") {
+	if id == "." || !safeSnapshotIDPattern.MatchString(id) || strings.Contains(id, "..") {
 		return fmt.Errorf("invalid snapshot id %q", id)
 	}
 	return nil

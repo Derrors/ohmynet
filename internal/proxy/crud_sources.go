@@ -545,7 +545,7 @@ func (s *Service) CreateManualNode(ctx context.Context, actor, ip, instanceID st
 	}
 	rec := core.NewRecord(col)
 	rec.Id = core.GenerateDefaultRandomId()
-	cipher, nonce, keyVer, err := secret.SealRecord(s.masterKey, manualNodeAAD(rec.Id), string(rawJSON))
+	cipher, nonce, keyVer, err := secret.SealRecord(s.masterKey, secret.RecordDomainProxyManualNode, rec.Id, string(rawJSON))
 	if err != nil {
 		return nil, fmt.Errorf("encrypt manual node definition: %w", err)
 	}
@@ -601,7 +601,7 @@ func (s *Service) UpdateManualNode(ctx context.Context, actor, ip, nodeID string
 	if err != nil {
 		return nil, err
 	}
-	cipher, nonce, keyVer, err := secret.SealRecord(s.masterKey, manualNodeAAD(rec.Id), string(rawJSON))
+	cipher, nonce, keyVer, err := secret.SealRecord(s.masterKey, secret.RecordDomainProxyManualNode, rec.Id, string(rawJSON))
 	if err != nil {
 		return nil, err
 	}
@@ -687,7 +687,7 @@ func (s *Service) listManualNodeRecords(instanceID string) ([]*core.Record, erro
 }
 
 func (s *Service) decryptManualNode(rec *core.Record) (ProxyNode, error) {
-	plain, err := secret.OpenRecord(s.masterKey, manualNodeAAD(rec.Id), rec.GetString("definition"), rec.GetString("nonce"))
+	plain, err := secret.OpenRecord(s.masterKey, secret.RecordDomainProxyManualNode, rec.Id, rec.GetString("definition"), rec.GetString("nonce"))
 	if err != nil {
 		return nil, fmt.Errorf("decrypt manual node %s: %w", rec.Id, err)
 	}
@@ -720,7 +720,7 @@ func (s *Service) loadLatestSnapshotNodes(srcRec *core.Record) ([]ProxyNode, boo
 	if err != nil {
 		return nil, false, nil
 	}
-	plain, err := secret.OpenRecord(s.masterKey, proxySnapshotAAD(snRec.Id), snRec.GetString("content"), snRec.GetString("nonce"))
+	plain, err := secret.OpenRecord(s.masterKey, secret.RecordDomainProxySnapshot, snRec.Id, snRec.GetString("content"), snRec.GetString("nonce"))
 	if err != nil {
 		return nil, false, fmt.Errorf("decrypt proxy snapshot %s: %w", snRec.Id, err)
 	}

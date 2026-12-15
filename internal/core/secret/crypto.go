@@ -105,23 +105,55 @@ func decryptValue(key []byte, recordID string, ciphertextB64 string, nonceB64 st
 	return string(plain), nil
 }
 
-// SealRecord 使用主密钥对任意记录载荷做 AES-256-GCM 加密，并将 recordID 绑定为 AAD。
-// 供 core/snapshot 等内部模块复用主密钥加密敏感全文快照（D4）。
-func SealRecord(key *MasterKey, recordID, plaintext string) (ciphertextB64, nonceB64 string, keyVersion int, err error) {
+// RecordDomain 表示加密记录的 AAD 命名空间，用于隔离不同集合或用途的密文，防止跨表密文替换。
+// 底层字段未导出，外部包只能传入本包预定义的域值。
+type RecordDomain struct {
+	prefix string
+}
+
+var (
+	// RecordDomainSnapshot 用于 core/snapshot 加密配置快照（AAD 格式 "snapshot:<id>"）。
+	RecordDomainSnapshot = RecordDomain{prefix: "snapshot"}
+	// RecordDomainProxySnapshot 用于 proxy 订阅/本地文件源快照（AAD 格式 "proxy_snapshot:<id>"）。
+	RecordDomainProxySnapshot = RecordDomain{prefix: "proxy_snapshot"}
+	// RecordDomainProxyManualNode 用于 proxy 手动节点密文定义（AAD 格式 "proxy_manual_node:<id>"）。
+	RecordDomainProxyManualNode = RecordDomain{prefix: "proxy_manual_node"}
+)
+
+func buildRecordAAD(domain RecordDomain, recordID string) (string, error) {
+	if domain.prefix == "" {
+		return "", errors.New("valid record domain is required for AAD binding")
+	}
+	if recordID == "" {
+		return "", errors.New("record ID is required for AAD binding")
+	}
+	return domain.prefix + ":" + recordID, nil
+}
+
+// SealRecord 使用主密钥对指定域的记录载荷做 AES-256-GCM 加密，并将 "<domain>:<recordID>" 绑定为 AAD。
+func SealRecord(key *MasterKey, domain RecordDomain, recordID, plaintext string) (ciphertextB64, nonceB64 string, keyVersion int, err error) {
 	if key == nil || len(key.Bytes) != MasterKeySize {
 		return "", "", 0, errors.New("valid 32-byte master key is required")
 	}
-	enc, err := encryptValue(key.Bytes, key.Version, recordID, plaintext)
+	aad, err := buildRecordAAD(domain, recordID)
+	if err != nil {
+		return "", "", 0, err
+	}
+	enc, err := encryptValue(key.Bytes, key.Version, aad, plaintext)
 	if err != nil {
 		return "", "", 0, err
 	}
 	return enc.Ciphertext, enc.Nonce, enc.KeyVersion, nil
 }
 
-// OpenRecord 使用主密钥解密由 SealRecord 加密的记录载荷，强制校验 recordID AAD。
-func OpenRecord(key *MasterKey, recordID, ciphertextB64, nonceB64 string) (string, error) {
+// OpenRecord 使用主密钥解密由 SealRecord 加密的记录载荷，强制校验 "<domain>:<recordID>" AAD。
+func OpenRecord(key *MasterKey, domain RecordDomain, recordID, ciphertextB64, nonceB64 string) (string, error) {
 	if key == nil || len(key.Bytes) != MasterKeySize {
 		return "", ErrDecryptFailed
 	}
-	return decryptValue(key.Bytes, recordID, ciphertextB64, nonceB64)
+	aad, err := buildRecordAAD(domain, recordID)
+	if err != nil {
+		return "", ErrDecryptFailed
+	}
+	return decryptValue(key.Bytes, aad, ciphertextB64, nonceB64)
 }

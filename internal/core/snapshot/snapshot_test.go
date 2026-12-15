@@ -321,9 +321,15 @@ func TestEncryptedSnapshotStorageRedactionAndDiffGuard(t *testing.T) {
 		t.Fatalf("expected ErrEncryptedSnapshotDiffForbidden, got %v", err)
 	}
 
-	// S15: 快照密文使用域前缀 AAD ("snapshot:<id>")，不得与裸 <id>（secrets 域）互通解密
-	if _, err := secret.OpenRecord(mk, rawRec.Id, rawRec.GetString("content"), rawRec.GetString("nonce")); !errors.Is(err, secret.ErrDecryptFailed) {
-		t.Fatalf("expected snapshot ciphertext to fail decryption with bare recordID AAD, got %v", err)
+	// 快照密文绑定 RecordDomainSnapshot AAD，不得被其他域或零值域解密。
+	if _, err := secret.OpenRecord(mk, secret.RecordDomainProxySnapshot, rawRec.Id, rawRec.GetString("content"), rawRec.GetString("nonce")); !errors.Is(err, secret.ErrDecryptFailed) {
+		t.Fatalf("expected snapshot ciphertext to fail decryption with proxy_snapshot domain, got %v", err)
+	}
+	if _, err := secret.OpenRecord(mk, secret.RecordDomainProxyManualNode, rawRec.Id, rawRec.GetString("content"), rawRec.GetString("nonce")); !errors.Is(err, secret.ErrDecryptFailed) {
+		t.Fatalf("expected snapshot ciphertext to fail decryption with proxy_manual_node domain, got %v", err)
+	}
+	if _, err := secret.OpenRecord(mk, secret.RecordDomain{}, rawRec.Id, rawRec.GetString("content"), rawRec.GetString("nonce")); !errors.Is(err, secret.ErrDecryptFailed) {
+		t.Fatalf("expected snapshot ciphertext to fail decryption with zero domain, got %v", err)
 	}
 
 	// M3: DeleteByTarget 级联删除该目标下的全部快照，且不影响其他目标

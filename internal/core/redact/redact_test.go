@@ -1,6 +1,8 @@
 package redact_test
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"math"
@@ -589,5 +591,16 @@ func TestAuditDetailWithKeySkipsCopyingLockerAndNoCopyTypes(t *testing.T) {
 				t.Fatalf("unlocked_ptr = %#v, want \"***\"", got["unlocked_ptr"])
 			}
 		})
+	}
+}
+
+func TestDefaultHMACKeyIsRandom32Bytes(t *testing.T) {
+	key := redact.DefaultHMACKey()
+	if len(key) != 32 {
+		t.Fatalf("expected 32-byte default HMAC key, got %d", len(key))
+	}
+	legacyFallback := sha256.Sum256([]byte(redact.DomainProxyPreview + ":fallback"))
+	if bytes.Equal(key, legacyFallback[:]) {
+		t.Fatal("default HMAC key must never equal deterministic fallback digest")
 	}
 }

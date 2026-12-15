@@ -50,7 +50,16 @@ func (r *Runner) Start(ctx context.Context, name string, logger *slog.Logger, fn
 	r.mu.Unlock()
 
 	go func() {
-		defer close(done)
+		defer func() {
+			r.mu.Lock()
+			if r.done == done {
+				r.cancel = nil
+				r.done = nil
+			}
+			r.mu.Unlock()
+			cancel()
+			close(done)
+		}()
 		safeCall(name, logger, func() { fn(runCtx) })
 	}()
 	return true

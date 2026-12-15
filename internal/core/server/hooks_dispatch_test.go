@@ -6,7 +6,6 @@ import (
 	"slices"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/secret"
@@ -42,28 +41,14 @@ func (s *spyLogHubTarget) NotifyInstanceChanged(id string) {
 }
 
 type spyIngressTarget struct {
-	mu                sync.Mutex
-	cacheInvalidated  int
-	certReloads       int
-	reloadHasDeadline bool
-	reloadTimeout     time.Duration
+	mu               sync.Mutex
+	cacheInvalidated int
 }
 
 func (s *spyIngressTarget) InvalidateSecretCache() {
 	s.mu.Lock()
 	s.cacheInvalidated++
 	s.mu.Unlock()
-}
-
-func (s *spyIngressTarget) ReloadCertificates(ctx context.Context) error {
-	s.mu.Lock()
-	s.certReloads++
-	if dl, ok := ctx.Deadline(); ok {
-		s.reloadHasDeadline = true
-		s.reloadTimeout = time.Until(dl)
-	}
-	s.mu.Unlock()
-	return nil
 }
 
 type spyChangeNotifier struct {
@@ -106,9 +91,6 @@ func (h *hookSpySet) reset() {
 	h.logHub.mu.Unlock()
 	h.ingress.mu.Lock()
 	h.ingress.cacheInvalidated = 0
-	h.ingress.certReloads = 0
-	h.ingress.reloadHasDeadline = false
-	h.ingress.reloadTimeout = 0
 	h.ingress.mu.Unlock()
 	h.tunnel.mu.Lock()
 	h.tunnel.notified = nil
@@ -137,9 +119,6 @@ func (h *hookSpySet) calledModules() []string {
 	if h.ingress.cacheInvalidated > 0 {
 		got = append(got, "ingress_cache")
 	}
-	if h.ingress.certReloads > 0 {
-		got = append(got, "ingress_cert")
-	}
 	h.ingress.mu.Unlock()
 	h.tunnel.mu.Lock()
 	if len(h.tunnel.notified) > 0 {
@@ -161,7 +140,7 @@ func (h *hookSpySet) calledModules() []string {
 }
 
 // TestSecretHookDispatchMatrixByKind 通过假实现逐 kind 断言密钥更新、删除及 kind 变更事件
-// 只分发给订阅对应 kind 的模块，未订阅模块绝不被误触发，且证书重载带有超时上下文。
+// 只分发给订阅对应 kind 的模块，未订阅模块绝不被误触发；tls_key 证书重载由 ACME OnCertUpdated 显式触发，不经由密钥保存钩子。
 func TestSecretHookDispatchMatrixByKind(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -197,7 +176,7 @@ func TestSecretHookDispatchMatrixByKind(t *testing.T) {
 		secret.KindAliyun:      nil,
 		secret.KindDNSPod:      nil,
 		secret.KindACMEAccount: nil,
-		secret.KindTLSKey:      {"ingress_cert"},
+		secret.KindTLSKey:      nil,
 		secret.KindBasicAuth:   {"ingress_cache"},
 		secret.KindFRP:         {"agent", "tunnel"},
 		secret.KindAgent:       {"agent"},
@@ -246,16 +225,6 @@ func TestSecretHookDispatchMatrixByKind(t *testing.T) {
 			if got := spies.calledModules(); !slices.Equal(got, want) {
 				t.Fatalf("update kind=%s: notified modules=%v, want %v", kind, got, want)
 			}
-			if kind == secret.KindTLSKey {
-				spies.ingress.mu.Lock()
-				hasDL := spies.ingress.reloadHasDeadline
-				timeout := spies.ingress.reloadTimeout
-				spies.ingress.mu.Unlock()
-				if !hasDL || timeout <= 0 || timeout > hookCertReloadTimeout+time.Second {
-					t.Fatalf("tls_key ReloadCertificates expected bounded context deadline <= %v, got hasDeadline=%v remaining=%v",
-						hookCertReloadTimeout, hasDL, timeout)
-				}
-			}
 
 			// Delete：仅 basic_auth 触发 ingress_cache 失效，其余 kind 不触发任何模块
 			spies.reset()
@@ -289,7 +258,7 @@ func TestSecretHookDispatchMatrixByKind(t *testing.T) {
 			name:     "mihomo_to_tls_key",
 			fromKind: secret.KindMihomo,
 			toKind:   secret.KindTLSKey,
-			want:     []string{"ingress_cert", "mihomo", "mihomo_log_hub"},
+			want:     []string{"mihomo", "mihomo_log_hub"},
 		},
 		{
 			name:     "basic_auth_to_generic",
