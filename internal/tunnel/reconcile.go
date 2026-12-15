@@ -163,6 +163,80 @@ func equalIPSet(a, b []string) bool {
 	return true
 }
 
+func containsIP(list []string, target netip.Addr) bool {
+	target = target.Unmap()
+	if !target.IsValid() {
+		return false
+	}
+	for _, raw := range list {
+		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err == nil && addr.Unmap() == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) rotateTargetIP(serverID string, sortedIPs []netip.Addr, prev netip.Addr) (netip.Addr, bool) {
+	if len(sortedIPs) <= 1 {
+		return netip.Addr{}, false
+	}
+	prev = prev.Unmap()
+	startIdx := -1
+	if prev.IsValid() {
+		for i, ip := range sortedIPs {
+			if ip.Unmap() == prev {
+				startIdx = i
+				break
+			}
+		}
+	}
+	for step := 1; step <= len(sortedIPs); step++ {
+		cand := sortedIPs[(startIdx+step)%len(sortedIPs)].Unmap()
+		if !cand.IsValid() || cand == prev || netx.IsFakeIP(cand) {
+			continue
+		}
+		if _, err := s.selectSourceIPForTarget(cand); err == nil {
+			s.setLastTargetIP(serverID, cand)
+			return cand, true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+// handleConnectFailover 在同一目标 IP 连续连接/登录失败达到阈值后，轮换到已解析集合中的下一个可用 IP 并触发重启。
+func (s *Service) handleConnectFailover(ctx context.Context, serverID string) {
+	if ctx.Err() != nil {
+		return
+	}
+	unlock := s.lockServer(serverID)
+	rec, err := s.app.FindRecordById(migrations.CollectionFRPServers, serverID)
+	if err != nil || !rec.GetBool("enabled") {
+		unlock()
+		return
+	}
+	resolved := parseNonFakeIPs(decodeStringSlice(rec, "resolved_ips"))
+	unlock()
+
+	if len(resolved) <= 1 {
+		return
+	}
+	slices.SortFunc(resolved, func(a, b netip.Addr) int {
+		return a.Compare(b)
+	})
+	prev, _ := s.getLastTargetIP(serverID)
+	nextIP, ok := s.rotateTargetIP(serverID, resolved, prev)
+	if !ok {
+		return
+	}
+	s.logger.Warn("frp server hit consecutive connect failures; failing over to next resolved IP",
+		"server_id", serverID,
+		"previous_ip", prev.String(),
+		"next_ip", nextIP.String(),
+	)
+	s.engine.RequestRestart(serverID)
+}
+
 func (s *Service) chooseTargetAndSourceIP(serverID string, ips []netip.Addr) (netip.Addr, netip.Addr, error) {
 	if prev, ok := s.getLastTargetIP(serverID); ok {
 		for _, raw := range ips {
@@ -311,7 +385,13 @@ func (s *Service) refreshSingleServerByID(ctx context.Context, serverID string, 
 	}
 
 	newIPs := addrsToStrings(ips)
-	changed := !equalIPSet(freshOldIPs, newIPs)
+	// 仅在当前粘性目标 IP 已从最新解析集合消失时才触发重启；DNS 返回含当前目标的子集时只更新解析集与 TUN 排除，不中断现网连接。
+	needRestart := false
+	if lastTarget, hasTarget := s.getLastTargetIP(serverID); hasTarget {
+		needRestart = !containsIP(newIPs, lastTarget)
+	} else {
+		needRestart = !equalIPSet(freshOldIPs, newIPs)
+	}
 
 	cols := map[string]any{
 		"resolved_ips": mustJSON(newIPs),
@@ -338,8 +418,8 @@ func (s *Service) refreshSingleServerByID(ctx context.Context, serverID string, 
 	if len(dropped) > 0 {
 		s.handoffSharedIPs(ctx, serverID, dropped)
 	}
-	if changed && s.engine.IsRunning(serverID) {
-		s.logger.Info("frp server resolved IPs changed; restarting frpc",
+	if needRestart && s.engine.IsRunning(serverID) {
+		s.logger.Info("frp server active target IP disappeared from resolved set; restarting frpc",
 			"server_id", serverID,
 			"old_ips", freshOldIPs,
 			"new_ips", newIPs,

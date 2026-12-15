@@ -77,6 +77,8 @@ type ServiceConfig struct {
 	RetryMaxDelay               time.Duration
 	RetryJitter                 float64
 	RestartMinInterval          time.Duration
+	ConnectFailoverThreshold    int
+	EngineClock                 frpengine.Clock
 	// ResolveHostFunc 可选覆盖主机名解析逻辑（主要用于单元测试）。
 	ResolveHostFunc func(ctx context.Context, host string) ([]netip.Addr, error)
 	// SelectLocalIPFunc 可选覆盖物理出口源 IP 选择逻辑（主要用于单元测试）。
@@ -238,9 +240,12 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		RetryMaxDelay:               cfg.RetryMaxDelay,
 		RetryJitter:                 cfg.RetryJitter,
 		RestartMinInterval:          cfg.RestartMinInterval,
+		ConnectFailoverThreshold:    cfg.ConnectFailoverThreshold,
+		Clock:                       cfg.EngineClock,
 		OnBeforeReconnect: func(ctx context.Context, serverID string) {
 			_ = svc.refreshSingleServerByID(ctx, serverID, nil)
 		},
+		OnConnectFailover: svc.handleConnectFailover,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init frp engine: %w", err)
@@ -390,6 +395,8 @@ func (s *Service) NotifySecretChanged(secretID string) {
 	for srvID := range restartServers {
 		if s.engine.IsRunning(srvID) {
 			s.engine.RequestRestart(srvID)
+		} else if s.engine.IsSupervised(srvID) {
+			s.engine.WakeSupervisor(srvID)
 		}
 	}
 	for srvID := range reloadServers {
@@ -398,6 +405,8 @@ func (s *Service) NotifySecretChanged(secretID string) {
 		}
 		if s.engine.IsRunning(srvID) {
 			s.engine.RequestReload(srvID)
+		} else if s.engine.IsSupervised(srvID) {
+			s.engine.WakeSupervisor(srvID)
 		}
 	}
 }

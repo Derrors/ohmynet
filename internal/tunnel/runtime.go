@@ -189,7 +189,7 @@ func (s *Service) OnServerState(serverID string, state frpengine.ServerState, bo
 		"status":         string(state),
 		"bound_local_ip": strings.TrimSpace(boundLocalIP),
 	}
-	if lastErr != "" || state == frpengine.ServerStateRunning || state == frpengine.ServerStateStarting {
+	if lastErr != "" || state == frpengine.ServerStateRunning || state == frpengine.ServerStateStarting || state == frpengine.ServerStateStopped {
 		cols["last_error"] = truncateErr(lastErr)
 	}
 	if err := s.updateServerRuntimeCols(serverID, cols); err != nil {
@@ -302,6 +302,9 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 	rec, err := s.findServerRecord(serverID)
 	if err != nil {
 		unlock()
+		if errors.Is(err, ErrNotFound) {
+			return nil, errors.Join(err, frpengine.ErrServerDeleted)
+		}
 		return nil, err
 	}
 	if !rec.GetBool("enabled") {
@@ -339,7 +342,7 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 	fresh, err := s.app.FindRecordById(migrations.CollectionFRPServers, serverID)
 	if err != nil {
 		unlock()
-		return nil, fmt.Errorf("%w: server deleted during startup", ErrNotFound)
+		return nil, errors.Join(fmt.Errorf("%w: server deleted during startup", ErrNotFound), frpengine.ErrServerDeleted)
 	}
 	if !fresh.GetBool("enabled") {
 		name := fresh.GetString("name")

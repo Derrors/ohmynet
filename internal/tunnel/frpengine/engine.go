@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
-	"net"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -32,6 +31,7 @@ const (
 	defaultRetryMaxDelay               = 5 * time.Minute
 	defaultRetryJitter                 = 0.2
 	defaultRestartMinInterval          = 2 * time.Second
+	defaultConnectFailoverThreshold    = 3
 )
 
 var (
@@ -39,6 +39,8 @@ var (
 	ErrAlreadyRunning = errors.New("frpc is already running for this server")
 	// ErrLaunchCancelled 表示启动过程中收到了停止或关闭请求，已中止启动。
 	ErrLaunchCancelled = errors.New("frpc launch was cancelled by a stop request")
+	// ErrServerDeleted 表示目标服务器记录已被删除，监管协程应立即终止而非继续重试。
+	ErrServerDeleted = errors.New("frp server record was deleted")
 )
 
 // ServerState 表示 frpc 实例的运行状态。
@@ -116,28 +118,38 @@ type Options struct {
 	RetryJitter float64
 	// RestartMinInterval 为同一服务器连续自动重启之间的最小间隔（默认 2s）。
 	RestartMinInterval time.Duration
+	// ConnectFailoverThreshold 为连续建连或登录失败达到该次数后触发 OnConnectFailover 的阈值（默认 3；负值表示关闭）。
+	ConnectFailoverThreshold int
+	// OnConnectFailover 在同一实例连续连接或登录失败达到阈值时并行触发，供上层在多 A/AAAA 目标间轮换并重启。
+	OnConnectFailover func(ctx context.Context, serverID string)
+	// Clock 可选注入可控时钟（默认使用标准库真实时钟），用于监管退避、最小重启间隔与重连刷新限流。
+	Clock Clock
 	// InboundRegistry 可选注入 frpc 线缆入站计数注册表（默认按 Engine 独立创建，便于测试隔离）。
 	InboundRegistry *InboundTunnelRegistry
 }
 
 type instance struct {
-	svr              *client.Service
-	common           *v1.ClientCommonConfig
-	boundLocalIP     string
-	cancel           context.CancelFunc
-	graceful         bool
-	stopped          chan struct{}
-	stopCh           chan struct{}
-	stopChOnce       sync.Once
-	stopRequested    bool
-	reloadMu         sync.Mutex
-	reloadPending    bool
-	sourceHash       [32]byte
-	certFiles        map[string]bool
-	monitored        []ProxyIdentity
-	restartRequested bool
-	exiting          bool
-	everOpened       atomic.Bool
+	svr                 *client.Service
+	common              *v1.ClientCommonConfig
+	boundLocalIP        string
+	cancel              context.CancelFunc
+	loadCancel          context.CancelFunc
+	graceful            bool
+	stopped             chan struct{}
+	stopCh              chan struct{}
+	stopChOnce          sync.Once
+	stopRequested       bool
+	reloadMu            sync.Mutex
+	reloadPending       bool
+	restartPending      bool
+	buildStarted        bool
+	sourceHash          [32]byte
+	certFiles           map[string]bool
+	monitored           []ProxyIdentity
+	restartRequested    bool
+	exiting             bool
+	everLoggedIn        atomic.Bool
+	consecutiveFailures int
 }
 
 func (inst *instance) signalStop() {
@@ -150,6 +162,7 @@ func (inst *instance) signalStop() {
 type supervisorEntry struct {
 	cancel context.CancelFunc
 	done   chan struct{}
+	wakeCh chan struct{}
 }
 
 // Engine 管理多个独立的 frpc 客户端生命周期、热加载、受监管指数退避重试、证书落盘、状态监控与日志流。
@@ -160,6 +173,7 @@ type Engine struct {
 	loader                      ConfigLoader
 	observer                    Observer
 	logger                      *slog.Logger
+	clock                       Clock
 	reloadDelay                 time.Duration
 	stopTimeout                 time.Duration
 	observerDrainTimeout        time.Duration
@@ -172,6 +186,8 @@ type Engine struct {
 	retryMaxDelay               time.Duration
 	retryJitter                 float64
 	restartMinInterval          time.Duration
+	connectFailoverThreshold    int
+	onConnectFailover           func(context.Context, string)
 
 	obsMu            sync.Mutex // 独立于 e.mu，保护 observerClosed、observerInFlight 与 observerWG.Add，避免重入回调死锁
 	observerClosed   bool
@@ -181,6 +197,9 @@ type Engine struct {
 	reconnectMu       sync.Mutex
 	reconnectInFlight map[string]bool
 	reconnectLastAt   map[string]time.Time
+
+	failoverMu       sync.Mutex
+	failoverInFlight map[string]bool
 
 	instances     map[string]*instance
 	reloadTimers  map[string]*time.Timer
@@ -268,6 +287,16 @@ func New(opts Options) (*Engine, error) {
 	if restartMin <= 0 {
 		restartMin = defaultRestartMinInterval
 	}
+	failoverThreshold := opts.ConnectFailoverThreshold
+	if failoverThreshold == 0 {
+		failoverThreshold = defaultConnectFailoverThreshold
+	} else if failoverThreshold < 0 {
+		failoverThreshold = 0
+	}
+	clk := opts.Clock
+	if clk == nil {
+		clk = realClock{}
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Engine{
@@ -275,6 +304,7 @@ func New(opts Options) (*Engine, error) {
 		loader:                      opts.Loader,
 		observer:                    opts.Observer,
 		logger:                      logger,
+		clock:                       clk,
 		reloadDelay:                 reloadDelay,
 		stopTimeout:                 stopTimeout,
 		observerDrainTimeout:        observerDrainTimeout,
@@ -287,9 +317,12 @@ func New(opts Options) (*Engine, error) {
 		retryMaxDelay:               retryMax,
 		retryJitter:                 retryJitter,
 		restartMinInterval:          restartMin,
+		connectFailoverThreshold:    failoverThreshold,
+		onConnectFailover:           opts.OnConnectFailover,
 		observerInFlight:            make(map[string]int),
 		reconnectInFlight:           make(map[string]bool),
 		reconnectLastAt:             make(map[string]time.Time),
+		failoverInFlight:            make(map[string]bool),
 		instances:                   make(map[string]*instance),
 		reloadTimers:                make(map[string]*time.Timer),
 		supervisors:                 make(map[string]*supervisorEntry),
@@ -316,14 +349,21 @@ func (e *Engine) DrainInboundStats() []InboundTunnelDelta {
 	return e.inboundRegistry.SwapDeltas()
 }
 
-// MarkServerDeleted 在 frp_server 被删除后标记其计数桶，并解除日志路由器与凭据脱敏映射，避免删建循环导致内存堆积。
+// MarkServerDeleted 在 frp_server 被删除后标记其计数桶，取消残留监管，并解除日志路由器与凭据脱敏映射，避免删建循环导致内存或协程堆积。
 func (e *Engine) MarkServerDeleted(serverID string) {
 	if e == nil {
 		return
 	}
 	e.mu.Lock()
 	delete(e.lastRestartAt, serverID)
+	sup := e.supervisors[serverID]
+	if sup != nil {
+		delete(e.supervisors, serverID)
+	}
 	e.mu.Unlock()
+	if sup != nil {
+		sup.cancel()
+	}
 	e.reconnectMu.Lock()
 	delete(e.reconnectLastAt, serverID)
 	e.reconnectMu.Unlock()
@@ -429,6 +469,39 @@ func (e *Engine) EnsureSupervised(serverID string) {
 	e.ensureSupervisor(serverID)
 }
 
+// IsSupervised 返回指定服务器当前是否挂载了后台重试监管协程。
+func (e *Engine) IsSupervised(serverID string) bool {
+	if !validEntityID.MatchString(serverID) {
+		return false
+	}
+	e.mu.Lock()
+	_, ok := e.supervisors[serverID]
+	e.mu.Unlock()
+	return ok
+}
+
+// WakeSupervisor 唤醒正处于退避等待中的监管协程并重置退避计数，使其立即重试最新配置；无监管时返回 false。
+func (e *Engine) WakeSupervisor(serverID string) bool {
+	if !validEntityID.MatchString(serverID) {
+		return false
+	}
+	e.mu.Lock()
+	if e.closing {
+		e.mu.Unlock()
+		return false
+	}
+	entry := e.supervisors[serverID]
+	e.mu.Unlock()
+	if entry == nil {
+		return false
+	}
+	select {
+	case entry.wakeCh <- struct{}{}:
+	default:
+	}
+	return true
+}
+
 // CancelSupervision 立即终止指定服务器的重试监管并等待监管协程退出（不影响当前已在运行的 frpc）。
 func (e *Engine) CancelSupervision(serverID string) {
 	if !validEntityID.MatchString(serverID) {
@@ -460,12 +533,34 @@ func (e *Engine) ensureSupervisor(serverID string) {
 	entry := &supervisorEntry{
 		cancel: supCancel,
 		done:   make(chan struct{}),
+		wakeCh: make(chan struct{}, 1),
 	}
 	e.supervisors[serverID] = entry
 	e.superWG.Add(1)
 	e.mu.Unlock()
 
 	go e.superviseServer(supCtx, serverID, entry)
+}
+
+// startForSupervisor 在同一把 e.mu 锁下原子校验监管条目的归属与上下文有效性后再占位插入实例，
+// 防止与 Stop/CancelSupervision 交错导致已停止的 frpc 被意外复活。
+func (e *Engine) startForSupervisor(serverID string, entry *supervisorEntry, supCtx context.Context) error {
+	inst := &instance{
+		stopped: make(chan struct{}),
+		stopCh:  make(chan struct{}),
+	}
+	e.mu.Lock()
+	if e.closing || supCtx.Err() != nil || e.supervisors[serverID] != entry {
+		e.mu.Unlock()
+		return ErrLaunchCancelled
+	}
+	if _, exists := e.instances[serverID]; exists {
+		e.mu.Unlock()
+		return ErrAlreadyRunning
+	}
+	e.instances[serverID] = inst
+	e.mu.Unlock()
+	return e.startReserved(serverID, inst)
 }
 
 func (e *Engine) superviseServer(supCtx context.Context, serverID string, entry *supervisorEntry) {
@@ -487,6 +582,10 @@ func (e *Engine) superviseServer(supCtx context.Context, serverID string, entry 
 		}
 
 		e.mu.Lock()
+		if e.closing || supCtx.Err() != nil || e.supervisors[serverID] != entry {
+			e.mu.Unlock()
+			return
+		}
 		inst := e.instances[serverID]
 		e.mu.Unlock()
 
@@ -496,7 +595,7 @@ func (e *Engine) superviseServer(supCtx context.Context, serverID string, entry 
 			case <-supCtx.Done():
 				return
 			}
-			if inst.everOpened.Load() {
+			if inst.everLoggedIn.Load() {
 				attempt = 0
 			}
 			if supCtx.Err() != nil {
@@ -506,19 +605,26 @@ func (e *Engine) superviseServer(supCtx context.Context, serverID string, entry 
 			e.mu.Lock()
 			nextInst := e.instances[serverID]
 			closing := e.closing
+			stillOwned := e.supervisors[serverID] == entry
 			e.mu.Unlock()
-			if closing || supCtx.Err() != nil {
+			if closing || supCtx.Err() != nil || !stillOwned {
 				return
 			}
 			if nextInst != nil {
 				continue
 			}
 		} else {
-			err := e.Start(serverID)
+			// 消费本次启动前已积压的唤醒信号，保留启动过程中新到达的配置变更唤醒。
+			select {
+			case <-entry.wakeCh:
+				attempt = 0
+			default:
+			}
+			err := e.startForSupervisor(serverID, entry, supCtx)
 			if err == nil || errors.Is(err, ErrAlreadyRunning) {
 				continue
 			}
-			if errors.Is(err, ErrLaunchCancelled) || supCtx.Err() != nil {
+			if errors.Is(err, ErrLaunchCancelled) || errors.Is(err, ErrServerDeleted) || supCtx.Err() != nil {
 				return
 			}
 			e.logger.Warn("supervised frpc launch failed; scheduling retry with backoff",
@@ -528,11 +634,22 @@ func (e *Engine) superviseServer(supCtx context.Context, serverID string, entry 
 			)
 		}
 
+		// 若启动失败期间收到配置变更唤醒，立即重置退避并重新尝试。
+		select {
+		case <-entry.wakeCh:
+			attempt = 0
+			continue
+		default:
+		}
+
 		delay := computeRetryBackoff(attempt, e.retryInitialDelay, e.retryMaxDelay, e.retryJitter)
 		attempt++
-		timer := time.NewTimer(delay)
+		timer := e.clock.NewTimer(delay)
 		select {
-		case <-timer.C:
+		case <-timer.C():
+		case <-entry.wakeCh:
+			timer.Stop()
+			attempt = 0
 		case <-supCtx.Done():
 			timer.Stop()
 			return
@@ -612,14 +729,24 @@ func (e *Engine) startReserved(serverID string, inst *instance) error {
 		e.mu.Unlock()
 		return ErrLaunchCancelled
 	}
+	loadCtx, loadCancel := context.WithCancel(e.ctx)
+	inst.buildStarted = true
+	inst.loadCancel = loadCancel
 	e.mu.Unlock()
+	defer loadCancel()
 
 	e.invokeObserver(serverID, func(obs Observer) {
 		obs.OnServerState(serverID, ServerStateStarting, "", "")
 	})
 
-	svr, bundle, certFiles, err := e.buildService(serverID)
+	svr, bundle, certFiles, err := e.buildService(loadCtx, serverID)
 	if err != nil {
+		e.mu.Lock()
+		if inst.restartPending && !inst.stopRequested && !e.closing {
+			inst.restartPending = false
+			inst.restartRequested = true
+		}
+		e.mu.Unlock()
 		e.destroying(serverID, inst, err)
 		return err
 	}
@@ -633,6 +760,15 @@ func (e *Engine) startReserved(serverID string, inst *instance) error {
 		e.destroying(serverID, inst, nil)
 		return ErrLaunchCancelled
 	}
+	if inst.restartPending {
+		inst.restartPending = false
+		inst.restartRequested = true
+		e.mu.Unlock()
+		cancel()
+		svr.Close()
+		e.destroying(serverID, inst, nil)
+		return nil
+	}
 	inst.svr = svr
 	inst.common = bundle.Common
 	inst.boundLocalIP = bundle.BoundLocalIP
@@ -645,7 +781,7 @@ func (e *Engine) startReserved(serverID string, inst *instance) error {
 	inst.reloadPending = false
 	e.mu.Unlock()
 
-	// 保持 starting 状态并写入已选定的出站源 IP；直到首次 Connector.Open 成功后才转为 running。
+	// 保持 starting 状态并写入已选定的出站源 IP；直到真实控制会话登录成功后才转为 running。
 	e.invokeObserver(serverID, func(obs Observer) {
 		obs.OnServerState(serverID, ServerStateStarting, bundle.BoundLocalIP, "")
 	})
@@ -666,8 +802,8 @@ func (e *Engine) startReserved(serverID string, inst *instance) error {
 	return nil
 }
 
-func (e *Engine) buildService(serverID string) (*client.Service, *RuntimeBundle, map[string]bool, error) {
-	bundle, err := e.loader(e.ctx, serverID)
+func (e *Engine) buildService(loadCtx context.Context, serverID string) (*client.Service, *RuntimeBundle, map[string]bool, error) {
+	bundle, err := e.loader(loadCtx, serverID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -715,64 +851,6 @@ func (e *Engine) buildService(serverID string) (*client.Service, *RuntimeBundle,
 	return svr, bundle, pluginCertFileNames(bundle.Proxies), nil
 }
 
-type observedConnector struct {
-	inner        client.Connector
-	engine       *Engine
-	serverID     string
-	boundLocalIP string
-	everOpened   *atomic.Bool
-	opened       atomic.Bool
-}
-
-func (c *observedConnector) Open() error {
-	if err := c.inner.Open(); err != nil {
-		if c.engine.isSessionLive(c.serverID) {
-			c.engine.invokeObserver(c.serverID, func(obs Observer) {
-				obs.OnServerState(c.serverID, ServerStateError, c.boundLocalIP, sanitizeErrorText(err.Error()))
-			})
-		}
-		return err
-	}
-	c.opened.Store(true)
-	c.everOpened.Store(true)
-	c.engine.markSessionOpened(c.serverID)
-	if c.engine.isSessionLive(c.serverID) {
-		c.engine.invokeObserver(c.serverID, func(obs Observer) {
-			obs.OnServerState(c.serverID, ServerStateRunning, c.boundLocalIP, "")
-		})
-	}
-	return nil
-}
-
-func (c *observedConnector) Connect() (net.Conn, error) {
-	return c.inner.Connect()
-}
-
-func (c *observedConnector) Close() error {
-	err := c.inner.Close()
-	if c.opened.Swap(false) && c.engine.isSessionLive(c.serverID) {
-		c.engine.invokeObserver(c.serverID, func(obs Observer) {
-			obs.OnServerState(c.serverID, ServerStateError, c.boundLocalIP, "disconnected from server; reconnecting")
-		})
-		c.engine.mu.Lock()
-		var monitored []ProxyIdentity
-		if inst := c.engine.instances[c.serverID]; inst != nil {
-			monitored = append([]ProxyIdentity(nil), inst.monitored...)
-		}
-		c.engine.mu.Unlock()
-		if len(monitored) > 0 {
-			offline := make([]ProxyRuntimeState, 0, len(monitored))
-			for _, p := range monitored {
-				offline = append(offline, ProxyRuntimeState{ID: p.ID, Name: p.Name, Online: false, Phase: "closed"})
-			}
-			c.engine.invokeObserver(c.serverID, func(obs Observer) {
-				obs.OnProxiesObserved(c.serverID, offline)
-			})
-		}
-	}
-	return err
-}
-
 func (e *Engine) isSessionLive(serverID string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -780,34 +858,127 @@ func (e *Engine) isSessionLive(serverID string) bool {
 	return !e.closing && inst != nil && !inst.stopRequested && !inst.restartRequested && !inst.exiting
 }
 
-func (e *Engine) markSessionOpened(serverID string) {
+func (e *Engine) reportSessionEstablished(serverID, boundLocalIP string) {
 	e.mu.Lock()
 	if inst := e.instances[serverID]; inst != nil {
-		inst.everOpened.Store(true)
+		inst.everLoggedIn.Store(true)
+		inst.consecutiveFailures = 0
 	}
 	e.mu.Unlock()
+
+	e.invokeObserver(serverID, func(obs Observer) {
+		obs.OnServerState(serverID, ServerStateRunning, boundLocalIP, "")
+	})
+}
+
+func (e *Engine) reportSessionFailure(serverID, boundLocalIP string, err error) {
+	if err == nil {
+		return
+	}
+	msg := sanitizeErrorText(err.Error())
+	e.invokeObserver(serverID, func(obs Observer) {
+		obs.OnServerState(serverID, ServerStateError, boundLocalIP, msg)
+	})
+	e.recordConnectFailure(serverID)
+}
+
+func (e *Engine) recordConnectFailure(serverID string) {
+	if e.onConnectFailover == nil || e.connectFailoverThreshold <= 0 {
+		return
+	}
+	e.mu.Lock()
+	inst := e.instances[serverID]
+	if e.closing || inst == nil || inst.stopRequested || inst.restartRequested || inst.exiting {
+		e.mu.Unlock()
+		return
+	}
+	inst.consecutiveFailures++
+	shouldFailover := inst.consecutiveFailures >= e.connectFailoverThreshold
+	if shouldFailover {
+		inst.consecutiveFailures = 0
+	}
+	e.mu.Unlock()
+
+	if shouldFailover {
+		e.triggerConnectFailover(serverID)
+	}
+}
+
+func (e *Engine) triggerConnectFailover(serverID string) {
+	e.failoverMu.Lock()
+	if e.failoverInFlight[serverID] {
+		e.failoverMu.Unlock()
+		return
+	}
+	e.failoverInFlight[serverID] = true
+	e.failoverMu.Unlock()
+
+	e.obsMu.Lock()
+	if e.observerClosed {
+		e.obsMu.Unlock()
+		e.failoverMu.Lock()
+		delete(e.failoverInFlight, serverID)
+		e.failoverMu.Unlock()
+		return
+	}
+	e.observerWG.Add(1)
+	e.observerInFlight[serverID]++
+	e.obsMu.Unlock()
+
+	go func() {
+		defer func() {
+			e.obsMu.Lock()
+			if e.observerInFlight[serverID] <= 1 {
+				delete(e.observerInFlight, serverID)
+			} else {
+				e.observerInFlight[serverID]--
+			}
+			e.obsMu.Unlock()
+			e.observerWG.Done()
+			e.failoverMu.Lock()
+			delete(e.failoverInFlight, serverID)
+			e.failoverMu.Unlock()
+		}()
+		e.onConnectFailover(e.ctx, serverID)
+	}()
+}
+
+func (e *Engine) markMonitoredProxiesClosed(serverID string) {
+	e.mu.Lock()
+	var monitored []ProxyIdentity
+	if inst := e.instances[serverID]; inst != nil {
+		monitored = append([]ProxyIdentity(nil), inst.monitored...)
+	}
+	e.mu.Unlock()
+	if len(monitored) == 0 {
+		return
+	}
+	offline := make([]ProxyRuntimeState, 0, len(monitored))
+	for _, p := range monitored {
+		offline = append(offline, ProxyRuntimeState{ID: p.ID, Name: p.Name, Online: false, Phase: "closed"})
+	}
+	e.invokeObserver(serverID, func(obs Observer) {
+		obs.OnProxiesObserved(serverID, offline)
+	})
 }
 
 func (e *Engine) wrapSessionConnector(serverID, boundLocalIP string) func(context.Context, *v1.ClientCommonConfig) client.Connector {
 	var attempts atomic.Int64
-	var everOpened atomic.Bool
 	return func(ctx context.Context, cfg *v1.ClientCommonConfig) client.Connector {
 		if attempts.Add(1) > 1 && e.onBeforeReconnect != nil && e.isSessionLive(serverID) {
 			e.triggerReconnectRefresh(ctx, serverID)
 		}
-		return &observedConnector{
-			inner:        e.connectorCreator(ctx, cfg),
-			engine:       e,
-			serverID:     serverID,
-			boundLocalIP: boundLocalIP,
-			everOpened:   &everOpened,
+		wireProto := ""
+		if cfg != nil {
+			wireProto = cfg.Transport.WireProtocol
 		}
+		return newObservedConnector(ctx, wireProto, e.connectorCreator(ctx, cfg), e, serverID, boundLocalIP)
 	}
 }
 
-// triggerReconnectRefresh 按 server 去重并限流（默认 >= 1 分钟）地并行触发重连 DNS 刷新（review-1 S1）。
+// triggerReconnectRefresh 按 server 去重并限流（默认 >= 1 分钟）地并行触发重连 DNS 刷新。
 func (e *Engine) triggerReconnectRefresh(ctx context.Context, serverID string) {
-	now := time.Now()
+	now := e.clock.Now()
 	e.reconnectMu.Lock()
 	if e.reconnectInFlight[serverID] {
 		e.reconnectMu.Unlock()
@@ -918,8 +1089,10 @@ func (e *Engine) Reconcile(serverID string) error {
 		return nil
 	}
 	if inst.svr == nil {
-		// 启动快照构建尚未发布 svr，记录待补跑标记，由 startReserved 发布后立即补跑一次 Reconcile。
-		inst.reloadPending = true
+		// 仅在已开始调用 loader 时记录待补跑标记，避免覆盖尚未拉取最新配置的延迟重启等待窗口。
+		if inst.buildStarted {
+			inst.reloadPending = true
+		}
 		e.mu.Unlock()
 		return nil
 	}
@@ -985,7 +1158,17 @@ func (e *Engine) RequestRestart(serverID string) bool {
 
 func (e *Engine) requestRestart(serverID string, inst *instance) {
 	e.mu.Lock()
-	if e.instances[serverID] != inst || e.closing || inst.stopRequested {
+	if e.instances[serverID] != inst || e.closing || inst.stopRequested || inst.exiting {
+		e.mu.Unlock()
+		return
+	}
+	if inst.cancel == nil {
+		// 尚在最小重启间隔等待窗口或配置构建阶段：
+		//   - 未开始拉取配置时等待窗口结束后会自动读取最新配置，无需置位 restartRequested；
+		//   - 已开始拉取配置时可能读到了旧快照，登记 restartPending，待发布后立即补一次重启。
+		if inst.buildStarted {
+			inst.restartPending = true
+		}
 		e.mu.Unlock()
 		return
 	}
@@ -993,9 +1176,7 @@ func (e *Engine) requestRestart(serverID string, inst *instance) {
 	cancel := inst.cancel
 	e.mu.Unlock()
 	e.logger.Info("Common configuration changed; restarting frpc", "server_id", serverID)
-	if cancel != nil {
-		cancel()
-	}
+	cancel()
 }
 
 func (e *Engine) monitorServiceStatus(serverID string, inst *instance, ctx context.Context, done <-chan error) {
@@ -1004,6 +1185,8 @@ func (e *Engine) monitorServiceStatus(serverID string, inst *instance, ctx conte
 		e.destroying(serverID, inst, exitErr)
 	}()
 
+	stableTimer := time.NewTimer(e.startupStableWindow)
+	defer stableTimer.Stop()
 	select {
 	case err := <-done:
 		exitErr = err
@@ -1020,7 +1203,7 @@ func (e *Engine) monitorServiceStatus(serverID string, inst *instance, ctx conte
 			obs.OnStopped(serverID)
 		})
 		return
-	case <-time.After(e.startupStableWindow):
+	case <-stableTimer.C:
 		e.logger.Info("frpc is running", "server_id", serverID)
 	}
 
@@ -1151,7 +1334,7 @@ func (e *Engine) destroying(serverID string, inst *instance, exitErr error) {
 			}
 			e.instances[serverID] = next
 			if e.restartMinInterval > 0 {
-				now := time.Now()
+				now := e.clock.Now()
 				if last, ok := e.lastRestartAt[serverID]; ok {
 					if elapsed := now.Sub(last); elapsed < e.restartMinInterval {
 						restartWait = e.restartMinInterval - elapsed
@@ -1171,9 +1354,9 @@ func (e *Engine) destroying(serverID string, inst *instance, exitErr error) {
 		go func() {
 			defer e.restartWG.Done()
 			if restartWait > 0 {
-				timer := time.NewTimer(restartWait)
+				timer := e.clock.NewTimer(restartWait)
 				select {
-				case <-timer.C:
+				case <-timer.C():
 				case <-next.stopCh:
 					timer.Stop()
 					e.abortPendingRestart(serverID, next)
@@ -1200,6 +1383,53 @@ func (e *Engine) abortPendingRestart(serverID string, inst *instance) {
 	e.mu.Unlock()
 }
 
+// StopInstance 仅停止指定服务器当前运行中的 frpc 实例，不取消其后台监管协程。
+func (e *Engine) StopInstance(serverID string) error {
+	if !validEntityID.MatchString(serverID) {
+		return errors.New("invalid server id")
+	}
+	e.mu.Lock()
+	if t := e.reloadTimers[serverID]; t != nil {
+		t.Stop()
+		delete(e.reloadTimers, serverID)
+	}
+	inst, exists := e.instances[serverID]
+	var cancel, loadCancel context.CancelFunc
+	var svr *client.Service
+	if exists {
+		inst.stopRequested = true
+		inst.restartRequested = false
+		inst.restartPending = false
+		inst.signalStop()
+		cancel = inst.cancel
+		loadCancel = inst.loadCancel
+		svr = inst.svr
+	}
+	e.mu.Unlock()
+
+	if !exists {
+		return nil
+	}
+	if loadCancel != nil {
+		loadCancel()
+	}
+	if svr != nil {
+		svr.Close()
+	}
+	if cancel != nil {
+		cancel()
+	}
+
+	timer := time.NewTimer(e.stopTimeout)
+	defer timer.Stop()
+	select {
+	case <-inst.stopped:
+		return nil
+	case <-timer.C:
+		return errors.New("timed out waiting for frpc instance to stop")
+	}
+}
+
 // Stop 停止指定服务器的 frpc 实例及其监管协程并等待退出（最多 StopTimeout=10s）。手动停止永远覆盖待执行的自动重启与退避重试。
 func (e *Engine) Stop(serverID string) error {
 	if !validEntityID.MatchString(serverID) {
@@ -1215,19 +1445,24 @@ func (e *Engine) Stop(serverID string) error {
 		delete(e.supervisors, serverID)
 	}
 	inst, exists := e.instances[serverID]
-	var cancel context.CancelFunc
+	var cancel, loadCancel context.CancelFunc
 	var svr *client.Service
 	if exists {
 		inst.stopRequested = true
 		inst.restartRequested = false
+		inst.restartPending = false
 		inst.signalStop()
 		cancel = inst.cancel
+		loadCancel = inst.loadCancel
 		svr = inst.svr
 	}
 	e.mu.Unlock()
 
 	if sup != nil {
 		sup.cancel()
+	}
+	if loadCancel != nil {
+		loadCancel()
 	}
 	if svr != nil {
 		svr.Close()
@@ -1251,6 +1486,18 @@ func (e *Engine) Stop(serverID string) error {
 		case <-sup.done:
 		case <-timer.C:
 			return errors.New("timed out waiting for frpc supervisor to stop")
+		}
+	}
+	// 当服务器正处于监管退避等待（无活跃实例）时手动 Stop，同样上报 stopped 状态并清空旧错误，避免上层状态停留在 error。
+	if !exists && sup != nil {
+		e.mu.Lock()
+		stillStopped := !e.closing && e.instances[serverID] == nil
+		e.mu.Unlock()
+		if stillStopped {
+			e.invokeObserver(serverID, func(obs Observer) {
+				obs.OnServerState(serverID, ServerStateStopped, "", "")
+				obs.OnStopped(serverID)
+			})
 		}
 	}
 	return nil
@@ -1277,11 +1524,16 @@ func (e *Engine) StopAll() {
 	}
 	instances := make([]*instance, 0, len(e.instances))
 	var closers []func()
+	var loadCancels []context.CancelFunc
 	for _, inst := range e.instances {
 		inst.stopRequested = true
 		inst.restartRequested = false
+		inst.restartPending = false
 		inst.signalStop()
 		instances = append(instances, inst)
+		if inst.loadCancel != nil {
+			loadCancels = append(loadCancels, inst.loadCancel)
+		}
 		if svr := inst.svr; svr != nil {
 			if inst.graceful {
 				closers = append(closers, func() { svr.GracefulClose(500 * time.Millisecond) })
@@ -1293,6 +1545,9 @@ func (e *Engine) StopAll() {
 	e.mu.Unlock()
 
 	for _, cancelFn := range supCancels {
+		cancelFn()
+	}
+	for _, cancelFn := range loadCancels {
 		cancelFn()
 	}
 	for _, closeFn := range closers {

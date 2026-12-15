@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -17,7 +18,109 @@ import (
 
 	"github.com/fatedier/frp/client"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
+	"github.com/fatedier/frp/pkg/msg"
 )
+
+// fakeClock 为测试提供可控时钟与确定性定时器，消除真实 sleep 导致的脆弱时序依赖。
+type fakeClock struct {
+	mu      sync.Mutex
+	now     time.Time
+	timers  []*fakeTimer
+	created chan time.Duration
+}
+
+type fakeTimer struct {
+	clock    *fakeClock
+	deadline time.Time
+	duration time.Duration
+	ch       chan time.Time
+	stopped  bool
+	fired    bool
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{
+		now:     time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		created: make(chan time.Duration, 64),
+	}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) NewTimer(d time.Duration) Timer {
+	c.mu.Lock()
+	ft := &fakeTimer{
+		clock:    c,
+		deadline: c.now.Add(d),
+		duration: d,
+		ch:       make(chan time.Time, 1),
+	}
+	if d <= 0 {
+		ft.fired = true
+		ft.ch <- c.now
+	} else {
+		c.timers = append(c.timers, ft)
+	}
+	c.mu.Unlock()
+	select {
+	case c.created <- d:
+	default:
+	}
+	return ft
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	now := c.now
+	remaining := c.timers[:0]
+	var toFire []*fakeTimer
+	for _, ft := range c.timers {
+		if ft.stopped || ft.fired {
+			continue
+		}
+		if !ft.deadline.After(now) {
+			ft.fired = true
+			toFire = append(toFire, ft)
+		} else {
+			remaining = append(remaining, ft)
+		}
+	}
+	c.timers = remaining
+	c.mu.Unlock()
+
+	for _, ft := range toFire {
+		select {
+		case ft.ch <- now:
+		default:
+		}
+	}
+}
+
+func (c *fakeClock) WaitTimer(t *testing.T, timeout time.Duration) time.Duration {
+	t.Helper()
+	select {
+	case d := <-c.created:
+		return d
+	case <-time.After(timeout):
+		t.Fatal("timed out waiting for fakeClock timer creation")
+		return 0
+	}
+}
+
+func (t *fakeTimer) C() <-chan time.Time { return t.ch }
+
+func (t *fakeTimer) Stop() bool {
+	t.clock.mu.Lock()
+	defer t.clock.mu.Unlock()
+	wasActive := !t.stopped && !t.fired
+	t.stopped = true
+	return wasActive
+}
 
 func TestBuildClientCommonConfigSetsLoginFailExitFalse(t *testing.T) {
 	cfg, err := BuildClientCommonConfig(ServerSpec{
@@ -70,22 +173,28 @@ func TestComputeRetryBackoffBoundsAndGrowth(t *testing.T) {
 	}
 }
 
+// scriptedConnector 在内存管道上模拟真实 frp v1 登录握手（读取 Login 并回复 LoginResp），
+// 也可按需模拟黑洞阻塞登录、登录拒绝错误或登录后主动断连。
 type scriptedConnector struct {
-	ctx    context.Context
-	openFn func() error
-	closed chan struct{}
-	once   sync.Once
+	ctx       context.Context
+	openFn    func() error
+	loginErr  string
+	hangLogin bool
+	closed    chan struct{}
+	once      sync.Once
 }
 
 func (c *scriptedConnector) Open() error {
-	return c.openFn()
+	if c.openFn != nil {
+		return c.openFn()
+	}
+	return nil
 }
 
 func (c *scriptedConnector) Connect() (net.Conn, error) {
 	c1, c2 := net.Pipe()
 	go func() {
 		defer func() { _ = c2.Close() }()
-		// 持续排空写入侧，避免 frp 登录写入在无响应时永久阻塞，并在关闭或 ctx 取消时立即释放。
 		go func() {
 			select {
 			case <-c.closed:
@@ -94,6 +203,27 @@ func (c *scriptedConnector) Connect() (net.Conn, error) {
 			_ = c1.Close()
 			_ = c2.Close()
 		}()
+
+		rw := msg.NewV1ReadWriter(c2)
+		var loginMsg msg.Login
+		if err := rw.ReadMsgInto(&loginMsg); err != nil {
+			return
+		}
+		if c.hangLogin {
+			_, _ = io.Copy(io.Discard, c2)
+			return
+		}
+		resp := &msg.LoginResp{
+			Version: loginMsg.Version,
+			RunID:   "run-scripted-test",
+			Error:   c.loginErr,
+		}
+		if err := rw.WriteMsg(resp); err != nil {
+			return
+		}
+		if c.loginErr != "" {
+			return
+		}
 		_, _ = io.Copy(io.Discard, c2)
 	}()
 	return c1, nil
@@ -178,18 +308,20 @@ func TestEngineSupervisorStateMachineAndBackoffTable(t *testing.T) {
 		run  func(t *testing.T)
 	}{
 		{
-			name: "buildService fails then retries with backoff to running",
+			name: "buildService fails then retries with deterministic backoff to running",
 			run: func(t *testing.T) {
+				clk := newFakeClock()
 				obs := &recordObserver{}
 				var loadAttempts atomic.Int32
 
 				eng, err := New(Options{
 					DataDir:             t.TempDir(),
 					Observer:            obs,
-					StartupStableWindow: 40 * time.Millisecond,
-					ProxyCheckInterval:  40 * time.Millisecond,
-					RetryInitialDelay:   15 * time.Millisecond,
-					RetryMaxDelay:       60 * time.Millisecond,
+					Clock:               clk,
+					StartupStableWindow: 20 * time.Millisecond,
+					ProxyCheckInterval:  time.Hour,
+					RetryInitialDelay:   5 * time.Second,
+					RetryMaxDelay:       5 * time.Minute,
 					RetryJitter:         -1,
 					Loader: func(_ context.Context, serverID string) (*RuntimeBundle, error) {
 						n := loadAttempts.Add(1)
@@ -199,11 +331,7 @@ func TestEngineSupervisorStateMachineAndBackoffTable(t *testing.T) {
 						return newTestBundle(serverID, "tok-retry")
 					},
 					ConnectorCreator: func(ctx context.Context, _ *v1.ClientCommonConfig) client.Connector {
-						return &scriptedConnector{
-							ctx:    ctx,
-							closed: make(chan struct{}),
-							openFn: func() error { return nil },
-						}
+						return &scriptedConnector{ctx: ctx, closed: make(chan struct{})}
 					},
 				})
 				if err != nil {
@@ -214,6 +342,16 @@ func TestEngineSupervisorStateMachineAndBackoffTable(t *testing.T) {
 				if err := eng.StartSupervised("srvbuild0000001"); err != nil {
 					t.Fatalf("StartSupervised failed: %v", err)
 				}
+
+				// 精确验证第 1、2 次退避间隔为 5s 与 10s，无需真实等待
+				if got := clk.WaitTimer(t, 2*time.Second); got != 5*time.Second {
+					t.Fatalf("expected 1st backoff 5s, got %v", got)
+				}
+				clk.Advance(5 * time.Second)
+				if got := clk.WaitTimer(t, 2*time.Second); got != 10*time.Second {
+					t.Fatalf("expected 2nd backoff 10s, got %v", got)
+				}
+				clk.Advance(10 * time.Second)
 
 				waitForCondition(t, 3*time.Second, func() bool {
 					evs := obs.snapshot()
@@ -229,36 +367,46 @@ func TestEngineSupervisorStateMachineAndBackoffTable(t *testing.T) {
 					return false
 				}, "buildService failures to recover into running state")
 
-				if got := loadAttempts.Load(); got < 3 {
-					t.Fatalf("expected at least 3 loader attempts, got %d", got)
+				if got := loadAttempts.Load(); got != 3 {
+					t.Fatalf("expected exactly 3 loader attempts, got %d", got)
 				}
 			},
 		},
 		{
-			name: "first Open fails then retries into running without premature running state",
+			name: "Open alone without login never reports running and login success transitions starting -> error -> running",
 			run: func(t *testing.T) {
 				obs := &recordObserver{}
-				var openAttempts atomic.Int32
+				var attempts atomic.Int32
 
 				eng, err := New(Options{
 					DataDir:             t.TempDir(),
 					Observer:            obs,
-					StartupStableWindow: 40 * time.Millisecond,
-					ProxyCheckInterval:  40 * time.Millisecond,
+					StartupStableWindow: 20 * time.Millisecond,
+					ProxyCheckInterval:  time.Hour,
 					Loader: func(_ context.Context, serverID string) (*RuntimeBundle, error) {
 						return newTestBundle(serverID, "tok-open")
 					},
 					ConnectorCreator: func(ctx context.Context, _ *v1.ClientCommonConfig) client.Connector {
-						n := openAttempts.Add(1)
-						return &scriptedConnector{
-							ctx:    ctx,
-							closed: make(chan struct{}),
-							openFn: func() error {
-								if n == 1 {
-									return errors.New("simulated first dial refusal")
-								}
-								return nil
-							},
+						n := attempts.Add(1)
+						switch n {
+						case 1:
+							return &scriptedConnector{
+								ctx:    ctx,
+								closed: make(chan struct{}),
+								openFn: func() error { return errors.New("simulated first dial refusal") },
+							}
+						case 2:
+							// TCP 连通但登录被拒：绝不能上报 running，且必须保留真实拒绝原因
+							return &scriptedConnector{
+								ctx:      ctx,
+								closed:   make(chan struct{}),
+								loginErr: "token in login doesn't match token from configuration",
+							}
+						default:
+							return &scriptedConnector{
+								ctx:    ctx,
+								closed: make(chan struct{}),
+							}
 						}
 					},
 				})
@@ -271,51 +419,50 @@ func TestEngineSupervisorStateMachineAndBackoffTable(t *testing.T) {
 					t.Fatalf("Start failed: %v", err)
 				}
 
-				waitForCondition(t, 5*time.Second, func() bool {
+				// frp 内部 loopLoginUntilSuccess 首次失败退避约 2s、第二次失败约 4s，总计约 6.5s。
+				waitForCondition(t, 10*time.Second, func() bool {
 					evs := obs.snapshot()
-					seenErr := false
-					for _, e := range evs {
-						if e.state == ServerStateError && e.lastErr != "" {
-							seenErr = true
-						}
-						if seenErr && e.state == ServerStateRunning {
-							return true
-						}
-					}
-					return false
-				}, "transition starting -> error -> running after first Open failure")
+					return len(evs) > 0 && evs[len(evs)-1].state == ServerStateRunning
+				}, "transition starting -> error -> running after login succeeds")
 
 				evs := obs.snapshot()
-				startIdx, errIdx, runIdx := -1, -1, -1
+				startIdx, dialErrIdx, tokenErrIdx, runIdx := -1, -1, -1, -1
 				for i, e := range evs {
 					if e.state == ServerStateStarting && startIdx == -1 {
 						startIdx = i
 					}
-					if e.state == ServerStateError && errIdx == -1 {
-						errIdx = i
+					if e.state == ServerStateError && strings.Contains(e.lastErr, "simulated first dial refusal") && dialErrIdx == -1 {
+						dialErrIdx = i
+					}
+					if e.state == ServerStateError && strings.Contains(e.lastErr, "token in login doesn't match") && tokenErrIdx == -1 {
+						tokenErrIdx = i
 					}
 					if e.state == ServerStateRunning && runIdx == -1 {
 						runIdx = i
 					}
 				}
-				if startIdx == -1 || errIdx == -1 || runIdx == -1 || !(startIdx < errIdx && errIdx < runIdx) {
-					t.Fatalf("expected strict starting -> error -> running sequence, got %+v", evs)
+				if !(startIdx >= 0 && startIdx < dialErrIdx && dialErrIdx < tokenErrIdx && tokenErrIdx < runIdx) {
+					t.Fatalf("expected strict starting -> dial error -> token error -> running without premature running, got %+v", evs)
 				}
 			},
 		},
 		{
-			name: "manual Stop cancels supervision and stops further retries",
+			name: "manual Stop during backoff emits stopped state, clears error, and stops retries",
 			run: func(t *testing.T) {
+				clk := newFakeClock()
+				obs := &recordObserver{}
 				var loadAttempts atomic.Int32
 
 				eng, err := New(Options{
 					DataDir:           t.TempDir(),
-					RetryInitialDelay: 15 * time.Millisecond,
-					RetryMaxDelay:     30 * time.Millisecond,
+					Observer:          obs,
+					Clock:             clk,
+					RetryInitialDelay: 5 * time.Second,
+					RetryMaxDelay:     5 * time.Minute,
 					RetryJitter:       -1,
 					Loader: func(_ context.Context, _ string) (*RuntimeBundle, error) {
 						loadAttempts.Add(1)
-						return nil, errors.New("persistent upstream error")
+						return nil, errors.New("temporary dns failure")
 					},
 				})
 				if err != nil {
@@ -323,32 +470,128 @@ func TestEngineSupervisorStateMachineAndBackoffTable(t *testing.T) {
 				}
 				defer eng.StopAll()
 
-				if err := eng.StartSupervised("srvstop00000001"); err != nil {
+				const id = "srvstop00000001"
+				if err := eng.StartSupervised(id); err != nil {
 					t.Fatalf("StartSupervised failed: %v", err)
 				}
+				if got := clk.WaitTimer(t, 2*time.Second); got != 5*time.Second {
+					t.Fatalf("expected 5s backoff timer, got %v", got)
+				}
 				waitForCondition(t, 2*time.Second, func() bool {
-					return loadAttempts.Load() >= 2
-				}, "supervised retries to execute at least twice")
+					evs := obs.snapshot()
+					return len(evs) > 0 && evs[len(evs)-1].state == ServerStateError
+				}, "error state before Stop")
 
-				if err := eng.Stop("srvstop00000001"); err != nil {
+				if err := eng.Stop(id); err != nil {
 					t.Fatalf("Stop failed: %v", err)
 				}
+				evs := obs.snapshot()
+				last := evs[len(evs)-1]
+				if last.state != ServerStateStopped || last.lastErr != "" {
+					t.Fatalf("expected Stop during backoff to emit stopped with empty error, got %+v", last)
+				}
+				if eng.IsRunning(id) || eng.IsSupervised(id) {
+					t.Fatalf("expected neither running nor supervised after Stop")
+				}
+
 				afterStop := loadAttempts.Load()
-				time.Sleep(150 * time.Millisecond)
+				clk.Advance(10 * time.Minute)
+				time.Sleep(30 * time.Millisecond)
 				if got := loadAttempts.Load(); got != afterStop {
 					t.Fatalf("expected zero retries after manual Stop, attempts grew %d -> %d", afterStop, got)
 				}
 			},
 		},
 		{
-			name: "Stop and StopAll exit all supervised and running goroutines without leak",
+			name: "backoff resets after real login success and WakeSupervisor wakes long backoff immediately",
 			run: func(t *testing.T) {
+				clk := newFakeClock()
+				obs := &recordObserver{}
+				var loadAttempts atomic.Int32
+				var failBuild atomic.Bool
+				failBuild.Store(true)
+
 				eng, err := New(Options{
 					DataDir:             t.TempDir(),
-					StartupStableWindow: 30 * time.Millisecond,
-					ProxyCheckInterval:  30 * time.Millisecond,
-					RetryInitialDelay:   20 * time.Millisecond,
-					RetryMaxDelay:       40 * time.Millisecond,
+					Observer:            obs,
+					Clock:               clk,
+					StartupStableWindow: 20 * time.Millisecond,
+					ProxyCheckInterval:  time.Hour,
+					RetryInitialDelay:   5 * time.Second,
+					RetryMaxDelay:       5 * time.Minute,
+					RetryJitter:         -1,
+					Loader: func(_ context.Context, serverID string) (*RuntimeBundle, error) {
+						loadAttempts.Add(1)
+						if failBuild.Load() {
+							return nil, errors.New("broken config")
+						}
+						return newTestBundle(serverID, "tok-ok")
+					},
+					ConnectorCreator: func(ctx context.Context, _ *v1.ClientCommonConfig) client.Connector {
+						return &scriptedConnector{ctx: ctx, closed: make(chan struct{})}
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer eng.StopAll()
+
+				const id = "srvwake00000001"
+				if err := eng.StartSupervised(id); err != nil {
+					t.Fatal(err)
+				}
+				// 连续失败 3 次使退避增长到 5s -> 10s -> 20s
+				if d := clk.WaitTimer(t, 2*time.Second); d != 5*time.Second {
+					t.Fatalf("attempt 1 backoff want 5s, got %v", d)
+				}
+				clk.Advance(5 * time.Second)
+				if d := clk.WaitTimer(t, 2*time.Second); d != 10*time.Second {
+					t.Fatalf("attempt 2 backoff want 10s, got %v", d)
+				}
+				clk.Advance(10 * time.Second)
+				if d := clk.WaitTimer(t, 2*time.Second); d != 20*time.Second {
+					t.Fatalf("attempt 3 backoff want 20s, got %v", d)
+				}
+
+				// 20s 退避期间唤醒但配置仍失败：应立即重试且退避重置回 5s（无需推进时钟）
+				if !eng.WakeSupervisor(id) {
+					t.Fatal("expected WakeSupervisor to return true")
+				}
+				if d := clk.WaitTimer(t, 2*time.Second); d != 5*time.Second {
+					t.Fatalf("expected backoff reset to 5s after WakeSupervisor, got %v", d)
+				}
+
+				// 再次唤醒前修复配置：应无需推进时钟立即成功并进入 running
+				failBuild.Store(false)
+				if !eng.WakeSupervisor(id) {
+					t.Fatal("expected WakeSupervisor to return true")
+				}
+				waitForCondition(t, 2*time.Second, func() bool {
+					evs := obs.snapshot()
+					return len(evs) > 0 && evs[len(evs)-1].state == ServerStateRunning
+				}, "WakeSupervisor recovery to running")
+
+				// 成功登录后再模拟实例退出且下一次启动失败：因已真实登录过，退避应从 5s 重新起步
+				failBuild.Store(true)
+				if err := eng.StopInstance(id); err != nil {
+					t.Fatalf("StopInstance failed: %v", err)
+				}
+				if d := clk.WaitTimer(t, 2*time.Second); d != 5*time.Second {
+					t.Fatalf("expected post-login exit backoff reset to 5s, got %v", d)
+				}
+			},
+		},
+		{
+			name: "Stop and StopAll exit all supervised and running goroutines without leak",
+			run: func(t *testing.T) {
+				clk := newFakeClock()
+				eng, err := New(Options{
+					DataDir:             t.TempDir(),
+					Clock:               clk,
+					StartupStableWindow: 20 * time.Millisecond,
+					ProxyCheckInterval:  time.Hour,
+					RetryInitialDelay:   5 * time.Second,
+					RetryMaxDelay:       5 * time.Minute,
 					RetryJitter:         -1,
 					Loader: func(_ context.Context, serverID string) (*RuntimeBundle, error) {
 						if serverID == "srvleakfail0001" {
@@ -357,11 +600,7 @@ func TestEngineSupervisorStateMachineAndBackoffTable(t *testing.T) {
 						return newTestBundle(serverID, "tok-leak")
 					},
 					ConnectorCreator: func(ctx context.Context, _ *v1.ClientCommonConfig) client.Connector {
-						return &scriptedConnector{
-							ctx:    ctx,
-							closed: make(chan struct{}),
-							openFn: func() error { return nil },
-						}
+						return &scriptedConnector{ctx: ctx, closed: make(chan struct{})}
 					},
 				})
 				if err != nil {
@@ -399,25 +638,25 @@ func TestEngineSupervisorStateMachineAndBackoffTable(t *testing.T) {
 }
 
 func TestEngineSingleStartupLoadAndRestartMinInterval(t *testing.T) {
+	clk := newFakeClock()
+	obs := &recordObserver{}
 	var loadCount atomic.Int32
 	var tokenVer atomic.Int32
 	tokenVer.Store(1)
 
 	eng, err := New(Options{
 		DataDir:             t.TempDir(),
-		StartupStableWindow: 30 * time.Millisecond,
-		ProxyCheckInterval:  30 * time.Millisecond,
-		RestartMinInterval:  120 * time.Millisecond,
+		Observer:            obs,
+		Clock:               clk,
+		StartupStableWindow: 20 * time.Millisecond,
+		ProxyCheckInterval:  time.Hour,
+		RestartMinInterval:  2 * time.Second,
 		Loader: func(_ context.Context, serverID string) (*RuntimeBundle, error) {
 			loadCount.Add(1)
 			return newTestBundle(serverID, fmt.Sprintf("tok-%d", tokenVer.Load()))
 		},
 		ConnectorCreator: func(ctx context.Context, _ *v1.ClientCommonConfig) client.Connector {
-			return &scriptedConnector{
-				ctx:    ctx,
-				closed: make(chan struct{}),
-				openFn: func() error { return nil },
-			}
+			return &scriptedConnector{ctx: ctx, closed: make(chan struct{})}
 		},
 	})
 	if err != nil {
@@ -429,33 +668,333 @@ func TestEngineSingleStartupLoadAndRestartMinInterval(t *testing.T) {
 	if err := eng.Start(serverID); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
-	time.Sleep(60 * time.Millisecond)
+	waitForCondition(t, 2*time.Second, func() bool {
+		evs := obs.snapshot()
+		return len(evs) > 0 && evs[len(evs)-1].state == ServerStateRunning
+	}, "initial login running")
 
 	// 正常启动期间未收到并发热重载请求，loader 应严格只调用一次。
 	if got := loadCount.Load(); got != 1 {
 		t.Fatalf("expected exactly 1 loader call on normal startup, got %d", got)
 	}
 
-	// 连续两次重启之间必须遵守 RestartMinInterval 退避下限。
+	// 第一次重启立即执行，不产生等待定时器。
 	tokenVer.Store(2)
 	if !eng.RequestRestart(serverID) {
 		t.Fatal("first RequestRestart returned false")
 	}
 	waitForCondition(t, 2*time.Second, func() bool {
-		return loadCount.Load() >= 2
+		return loadCount.Load() >= 2 && eng.isSessionLive(serverID)
 	}, "first restart to complete")
-	tFirstRestart := time.Now()
 
+	// 立即发起第二次重启，必须等待完整 2s 的 RestartMinInterval 窗口。
 	tokenVer.Store(3)
 	if !eng.RequestRestart(serverID) {
 		t.Fatal("second RequestRestart returned false")
 	}
+	if d := clk.WaitTimer(t, 2*time.Second); d != 2*time.Second {
+		t.Fatalf("expected exact 2s restart wait timer, got %v", d)
+	}
+	clk.Advance(1999 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
+	if got := loadCount.Load(); got != 2 {
+		t.Fatalf("expected restart still waiting at 1999ms, loads=%d", got)
+	}
+	clk.Advance(1 * time.Millisecond)
 	waitForCondition(t, 2*time.Second, func() bool {
-		return loadCount.Load() >= 3
-	}, "second restart to complete after min interval")
-	elapsed := time.Since(tFirstRestart)
-	if elapsed < 90*time.Millisecond {
-		t.Fatalf("expected second consecutive restart to respect RestartMinInterval (~120ms), elapsed=%v", elapsed)
+		return loadCount.Load() == 3
+	}, "second restart to complete right at 2000ms")
+}
+
+func TestRequestRestartDuringRestartWaitAndBuildService(t *testing.T) {
+	t.Run("during RestartMinInterval wait stays live and reaches running", func(t *testing.T) {
+		const id = "srvwaitrestart1"
+		clk := newFakeClock()
+		obs := &recordObserver{}
+		var loads atomic.Int32
+
+		eng, err := New(Options{
+			DataDir:             t.TempDir(),
+			Observer:            obs,
+			Clock:               clk,
+			StartupStableWindow: 20 * time.Millisecond,
+			ProxyCheckInterval:  time.Hour,
+			RestartMinInterval:  2 * time.Second,
+			Loader: func(_ context.Context, serverID string) (*RuntimeBundle, error) {
+				loads.Add(1)
+				return newTestBundle(serverID, "tok")
+			},
+			ConnectorCreator: func(ctx context.Context, _ *v1.ClientCommonConfig) client.Connector {
+				return &scriptedConnector{ctx: ctx, closed: make(chan struct{})}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng.StopAll()
+
+		if err := eng.Start(id); err != nil {
+			t.Fatal(err)
+		}
+		waitForCondition(t, 2*time.Second, func() bool {
+			evs := obs.snapshot()
+			return len(evs) > 0 && evs[len(evs)-1].state == ServerStateRunning
+		}, "initial running")
+
+		// 第一次立即重启，随后立刻发起第二次重启进入 2s 等待窗口
+		eng.RequestRestart(id)
+		waitForCondition(t, 2*time.Second, func() bool {
+			return loads.Load() == 2 && eng.isSessionLive(id)
+		}, "first restart loaded")
+
+		eng.RequestRestart(id)
+		if d := clk.WaitTimer(t, 2*time.Second); d != 2*time.Second {
+			t.Fatalf("expected 2s restart wait timer, got %v", d)
+		}
+		// 等待窗口期内再次调用 RequestRestart 不得污染新实例的 restartRequested 标志
+		eng.RequestRestart(id)
+
+		clk.Advance(2 * time.Second)
+		waitForCondition(t, 2*time.Second, func() bool {
+			evs := obs.snapshot()
+			return loads.Load() == 3 && len(evs) > 0 && evs[len(evs)-1].state == ServerStateRunning
+		}, "restarted instance to reach running")
+
+		eng.mu.Lock()
+		inst := eng.instances[id]
+		rr := inst != nil && inst.restartRequested
+		eng.mu.Unlock()
+		if rr {
+			t.Fatal("expected inst.restartRequested=false after restart wait completes")
+		}
+		if !eng.isSessionLive(id) {
+			t.Fatal("expected isSessionLive=true after restart wait completes")
+		}
+	})
+
+	t.Run("during buildService schedules fresh reload automatically", func(t *testing.T) {
+		const id = "srvbuildrestart"
+		clk := newFakeClock()
+		obs := &recordObserver{}
+		var loads atomic.Int32
+		firstLoadEntered := make(chan struct{})
+		releaseFirstLoad := make(chan struct{})
+
+		eng, err := New(Options{
+			DataDir:             t.TempDir(),
+			Observer:            obs,
+			Clock:               clk,
+			StartupStableWindow: 20 * time.Millisecond,
+			ProxyCheckInterval:  time.Hour,
+			RestartMinInterval:  time.Millisecond,
+			Loader: func(_ context.Context, serverID string) (*RuntimeBundle, error) {
+				n := loads.Add(1)
+				if n == 1 {
+					close(firstLoadEntered)
+					<-releaseFirstLoad
+					return newTestBundle(serverID, "stale-tok")
+				}
+				return newTestBundle(serverID, "fresh-tok")
+			},
+			ConnectorCreator: func(ctx context.Context, _ *v1.ClientCommonConfig) client.Connector {
+				return &scriptedConnector{ctx: ctx, closed: make(chan struct{})}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng.StopAll()
+
+		startDone := make(chan error, 1)
+		go func() { startDone <- eng.Start(id) }()
+
+		select {
+		case <-firstLoadEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first buildService loader call")
+		}
+		// 在 buildService 尚未完成前触发 RequestRestart，随后放行首次 loader
+		if !eng.RequestRestart(id) {
+			t.Fatal("expected RequestRestart to return true during buildService")
+		}
+		close(releaseFirstLoad)
+		if err := <-startDone; err != nil {
+			t.Fatalf("Start returned unexpected error: %v", err)
+		}
+
+		// 第二次加载应自动触发，最终以新配置进入 running 且保持 live
+		waitForCondition(t, 2*time.Second, func() bool {
+			evs := obs.snapshot()
+			return loads.Load() >= 2 && len(evs) > 0 && evs[len(evs)-1].state == ServerStateRunning
+		}, "second build with fresh config to reach running")
+
+		if !eng.isSessionLive(id) {
+			t.Fatal("expected session live after buildService-pending restart")
+		}
+		eng.mu.Lock()
+		inst := eng.instances[id]
+		gotToken := ""
+		if inst != nil && inst.common != nil {
+			gotToken = inst.common.Auth.Token
+		}
+		eng.mu.Unlock()
+		if gotToken != "fresh-tok" {
+			t.Fatalf("expected active config token to be fresh-tok, got %q", gotToken)
+		}
+	})
+}
+
+func TestStopDoesNotRaceSupervisorIntoRevival(t *testing.T) {
+	const id = "srvstoprace0001"
+	const iters = 3000
+	dataDir := t.TempDir()
+	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	revivedLaunches := 0
+	runningAfterStop := 0
+
+	for i := 0; i < iters; i++ {
+		var engPtr atomic.Pointer[Engine]
+		var revived atomic.Bool
+		eng, err := New(Options{
+			DataDir:             dataDir,
+			Logger:              discardLogger,
+			StartupStableWindow: 20 * time.Millisecond,
+			ProxyCheckInterval:  time.Hour,
+			RetryInitialDelay:   time.Microsecond,
+			RetryMaxDelay:       time.Microsecond,
+			RetryJitter:         -1,
+			Loader: func(_ context.Context, serverID string) (*RuntimeBundle, error) {
+				e := engPtr.Load()
+				e.mu.Lock()
+				sup := e.supervisors[serverID]
+				inst := e.instances[serverID]
+				missed := sup == nil && inst != nil && !inst.stopRequested
+				e.mu.Unlock()
+				if missed {
+					revived.Store(true)
+					return newTestBundle(serverID, "tok")
+				}
+				return nil, errors.New("transient")
+			},
+			ConnectorCreator: func(ctx context.Context, _ *v1.ClientCommonConfig) client.Connector {
+				return &scriptedConnector{
+					ctx:    ctx,
+					closed: make(chan struct{}),
+					openFn: func() error { return errors.New("refused") },
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		engPtr.Store(eng)
+		_ = eng.StartSupervised(id)
+		time.Sleep(time.Duration(i%7) * 50 * time.Microsecond)
+		if err := eng.Stop(id); err != nil {
+			eng.StopAll()
+			t.Fatalf("iteration %d: Stop failed: %v", i, err)
+		}
+		if revived.Load() {
+			revivedLaunches++
+		}
+		if eng.IsRunning(id) || eng.IsSupervised(id) {
+			runningAfterStop++
+		}
+		eng.StopAll()
+	}
+
+	if revivedLaunches != 0 || runningAfterStop != 0 {
+		t.Fatalf("Stop raced supervisor across %d iterations: revivedLaunches=%d runningAfterStop=%d",
+			iters, revivedLaunches, runningAfterStop)
+	}
+}
+
+func TestStopInterruptsBlackholeLoginImmediately(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	accepted := make(chan struct{}, 1)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				_, _ = io.Copy(io.Discard, c)
+			}(conn)
+		}
+	}()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	obs := &recordObserver{}
+	eng, err := New(Options{
+		DataDir:             t.TempDir(),
+		Observer:            obs,
+		StartupStableWindow: 50 * time.Millisecond,
+		ProxyCheckInterval:  time.Hour,
+		Loader: func(_ context.Context, serverID string) (*RuntimeBundle, error) {
+			common, err := BuildClientCommonConfig(ServerSpec{
+				OriginalAddr:   "127.0.0.1",
+				ResolvedIP:     "127.0.0.1",
+				ConnectLocalIP: "127.0.0.1",
+				ServerPort:     port,
+				Auth:           AuthSpec{Method: "token", Token: "blackhole-tok"},
+				Transport:      TransportSpec{Protocol: "tcp", TLS: TLSTransport{Enable: boolPtr(false)}},
+			})
+			if err != nil {
+				return nil, err
+			}
+			return &RuntimeBundle{
+				ServerID:     serverID,
+				Common:       common,
+				CommonHash:   CommonConfigHash(common),
+				BoundLocalIP: "127.0.0.1",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.StopAll()
+
+	const id = "srvblackhole001"
+	if err := eng.Start(id); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	select {
+	case <-accepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for frpc to connect to blackhole listener")
+	}
+	// 等待客户端写出 Login 并阻塞在 exchangeLogin 的 10s 读超时中
+	time.Sleep(100 * time.Millisecond)
+
+	// 黑洞服务器从未回复 LoginResp，绝不能误报 running
+	for _, ev := range obs.snapshot() {
+		if ev.state == ServerStateRunning {
+			t.Fatalf("blackhole login must never report running, got events=%+v", obs.snapshot())
+		}
+	}
+
+	t0 := time.Now()
+	if err := eng.Stop(id); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	elapsed := time.Since(t0)
+	if elapsed >= time.Second {
+		t.Fatalf("expected Stop to interrupt blackhole login within 1s, took %v", elapsed)
+	}
+	if eng.IsRunning(id) {
+		t.Fatal("expected IsRunning=false after Stop")
 	}
 }
 
