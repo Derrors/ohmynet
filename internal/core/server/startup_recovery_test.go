@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/core/update"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
+	"github.com/Derrors/ohmynet/internal/traffic/importer"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -367,40 +370,129 @@ func TestRuntimeExecuteWaitsForNonBootstrapCommandCleanupOnSignal(t *testing.T) 
 		}
 	})
 
-	t.Run("long_running_commands_return_error_when_context_canceled", func(t *testing.T) {
-		canceledCtx, cancel := context.WithCancel(context.Background())
-		cancel()
-
-		// 1. traffic import-neko
-		dataDir := t.TempDir()
+	t.Run("long_running_commands_succeed_without_cancel_and_return_canceled_when_canceled", func(t *testing.T) {
+		// 1. traffic import-neko：构造合法可成功导入的小 neko 库，先验证不取消时返回 nil，再验证在暂存与入库之间取消返回 context.Canceled。
 		srcDB := filepath.Join(t.TempDir(), "stats.db")
-		if err := os.WriteFile(srcDB, []byte("placeholder"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		importArgs := []string{"--dir", dataDir, "traffic", "import-neko", "--from", srcDB, "--backend-id", "1", "--instance", "inst-1"}
-		rtImport := server.NewRuntime(importArgs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
-		rtImport.RootCmd.SetArgs(importArgs)
-		if err := rtImport.RootCmd.ExecuteContext(canceledCtx); err == nil {
-			t.Fatalf("expected traffic import-neko to return non-nil error on canceled context")
+		seedValidNekoDBForCancelTest(t, srcDB)
+
+		liveImportDir := t.TempDir()
+		liveImportArgs := []string{"--dir", liveImportDir, "traffic", "import-neko", "--from", srcDB, "--backend-id", "1", "--instance", "inst-live"}
+		rtImportLive := server.NewRuntime(liveImportArgs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+		rtImportLive.RootCmd.SetArgs(liveImportArgs)
+		if err := rtImportLive.RootCmd.ExecuteContext(context.Background()); err != nil {
+			t.Fatalf("traffic import-neko control run with live ctx must succeed, got: %v", err)
 		}
 
-		// 2. mcp
+		cancelImportDir := t.TempDir()
+		cancelImportCtx, cancelImport := context.WithCancel(context.Background())
+		defer cancelImport()
+		restoreStageHook := importer.SetStageHooksForTest(func(_ int, _ string) {
+			cancelImport()
+		}, -1)
+		defer restoreStageHook()
+
+		cancelImportArgs := []string{"--dir", cancelImportDir, "traffic", "import-neko", "--from", srcDB, "--backend-id", "1", "--instance", "inst-cancel"}
+		rtImportCancel := server.NewRuntime(cancelImportArgs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+		rtImportCancel.RootCmd.SetArgs(cancelImportArgs)
+		if err := rtImportCancel.RootCmd.ExecuteContext(cancelImportCtx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("traffic import-neko canceled mid-import must return context.Canceled, got: %v", err)
+		}
+
+		// 2. mcp：127.0.0.1 桩服务返回空工具列表 + os.Pipe 作为 stdin；
+		//    不取消且关闭 stdin（EOF）时返回 nil；stdin 保持打开并在启动后取消 ctx 时返回 context.Canceled。
+		var toolsFetched atomic.Int32
+		toolsReadyCh := make(chan struct{})
+		mcpStubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/mcp/v1/tools" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":{"tools":[]}}`))
+				if toolsFetched.Add(1) == 2 {
+					close(toolsReadyCh)
+				}
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer mcpStubSrv.Close()
+
 		tokFile := filepath.Join(t.TempDir(), "mcp.token")
 		if err := os.WriteFile(tokFile, []byte("omn_mcp_testtoken0123456789abcdef\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		mcpArgs := []string{"mcp", "--server", "http://127.0.0.1:1", "--token-file", tokFile}
-		rtMCP := server.NewRuntime(mcpArgs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
-		rtMCP.RootCmd.SetArgs(mcpArgs)
-		if err := rtMCP.RootCmd.ExecuteContext(canceledCtx); err == nil {
-			t.Fatalf("expected mcp subcommand to return non-nil error on canceled context")
+		mcpArgs := []string{"mcp", "--server", mcpStubSrv.URL, "--token-file", tokFile}
+
+		origStdin := os.Stdin
+		defer func() { os.Stdin = origStdin }()
+
+		// 2a. 对照：关闭写端产生干净 EOF，不取消 ctx 应正常返回 nil。
+		rEOF, wEOF, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = wEOF.Close()
+		os.Stdin = rEOF
+		rtMCPLive := server.NewRuntime(mcpArgs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+		rtMCPLive.RootCmd.SetArgs(mcpArgs)
+		liveMCPErr := rtMCPLive.RootCmd.ExecuteContext(context.Background())
+		_ = rEOF.Close()
+		os.Stdin = origStdin
+		if liveMCPErr != nil {
+			t.Fatalf("mcp control run with live ctx and EOF stdin must succeed, got: %v", liveMCPErr)
 		}
 
-		// 3. serve（Bootstrap 前已取消）
+		// 2b. 取消：保持写端打开使 stdio 阻塞，待工具列表加载完成后取消 ctx，必须返回 context.Canceled。
+		rOpen, wOpen, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = wOpen.Close()
+			_ = rOpen.Close()
+			os.Stdin = origStdin
+		}()
+		os.Stdin = rOpen
+		cancelMCPCtx, cancelMCP := context.WithCancel(context.Background())
+		defer cancelMCP()
+		rtMCPCancel := server.NewRuntime(mcpArgs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+		rtMCPCancel.RootCmd.SetArgs(mcpArgs)
+		mcpErrCh := make(chan error, 1)
+		go func() {
+			mcpErrCh <- rtMCPCancel.RootCmd.ExecuteContext(cancelMCPCtx)
+		}()
+		select {
+		case <-toolsReadyCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for mcp stub tools fetch")
+		}
+		// 稍作让步让 stdio 读协程进入阻塞态后取消 ctx。
+		time.Sleep(20 * time.Millisecond)
+		cancelMCP()
+		select {
+		case cancelMCPErr := <-mcpErrCh:
+			if !errors.Is(cancelMCPErr, context.Canceled) {
+				t.Fatalf("mcp canceled while blocking on stdin must return context.Canceled, got: %v", cancelMCPErr)
+			}
+		case <-time.After(3 * time.Second):
+			_ = wOpen.Close()
+			t.Fatal("timed out waiting for mcp to exit after ctx cancel")
+		}
+
+		// 3. serve（Bootstrap 前）：对照运行在未取消时可进入 OnServe，取消时返回 context.Canceled。
 		serveArgs := []string{"--dir", t.TempDir(), "serve", "--http", "127.0.0.1:0"}
-		rtServe := server.NewRuntime(serveArgs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
-		rtServe.RootCmd.SetArgs(serveArgs)
-		if err := rtServe.RootCmd.ExecuteContext(canceledCtx); !errors.Is(err, context.Canceled) {
+		sentinelReachedServe := errors.New("reached-on-serve")
+		rtServeLive := server.NewRuntime(serveArgs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+		rtServeLive.App.OnServe().BindFunc(func(_ *core.ServeEvent) error { return sentinelReachedServe })
+		rtServeLive.RootCmd.SetArgs(serveArgs)
+		if err := rtServeLive.RootCmd.ExecuteContext(context.Background()); !errors.Is(err, sentinelReachedServe) {
+			t.Fatalf("serve control run with live ctx expected OnServe hook reached, got: %v", err)
+		}
+
+		canceledServeCtx, cancelServe := context.WithCancel(context.Background())
+		cancelServe()
+		serveCancelArgs := []string{"--dir", t.TempDir(), "serve", "--http", "127.0.0.1:0"}
+		rtServeCancel := server.NewRuntime(serveCancelArgs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+		rtServeCancel.RootCmd.SetArgs(serveCancelArgs)
+		if err := rtServeCancel.RootCmd.ExecuteContext(canceledServeCtx); !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected serve before bootstrap to return context.Canceled, got: %v", err)
 		}
 	})
@@ -481,4 +573,26 @@ func TestRuntimeExecuteWaitsForNonBootstrapCommandCleanupOnSignal(t *testing.T) 
 		close(unblockCh)
 		<-goroutineExited
 	})
+}
+
+func seedValidNekoDBForCancelTest(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	stmts := []string{
+		`CREATE TABLE hourly_stats (backend_id INTEGER, hour TEXT, upload INTEGER, download INTEGER, connections INTEGER, PRIMARY KEY (backend_id, hour))`,
+		`CREATE TABLE minute_stats (backend_id INTEGER, minute TEXT, upload INTEGER, download INTEGER, connections INTEGER, PRIMARY KEY (backend_id, minute))`,
+		`CREATE TABLE domain_stats (backend_id INTEGER, domain TEXT, ips TEXT, total_upload INTEGER, total_download INTEGER, total_connections INTEGER, last_seen TEXT, rules TEXT, chains TEXT, PRIMARY KEY (backend_id, domain))`,
+		`INSERT INTO hourly_stats VALUES (1, '2026-12-16T00:00:00', 1000, 2000, 3)`,
+		`INSERT INTO minute_stats VALUES (1, '2026-12-16T00:05:00', 1000, 2000, 3)`,
+		`INSERT INTO domain_stats VALUES (1, 'app.example.com', '203.0.113.10', 1000, 2000, 3, '2026-12-16T00:05:00Z', 'Proxy', 'NodeUS > Proxy')`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("seed neko db %q: %v", s, err)
+		}
+	}
 }

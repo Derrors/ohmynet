@@ -7,10 +7,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1222,7 +1226,7 @@ func TestUpdaterApplyContextCancelAfterStopAndAfterBinaryReplace(t *testing.T) {
 		}
 	})
 
-	t.Run("stop_error_when_still_active_skips_redundant_start_and_records_outcome", func(t *testing.T) {
+	t.Run("stop_error_when_still_active_unconditionally_starts_and_records_outcome", func(t *testing.T) {
 		dataDir := t.TempDir()
 		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "old-v1")
 		binPath := filepath.Join(t.TempDir(), "ohmynet")
@@ -1230,9 +1234,11 @@ func TestUpdaterApplyContextCancelAfterStopAndAfterBinaryReplace(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// 模拟 systemd 中 stop 任务仍在队列中（IsActive 此时仍为 true），
+		// 若不无条件调用 Start，随后排队的 stop 执行仍会把服务停掉。
 		mgr := &fakeServiceManager{
 			onStop: func() error {
-				return errors.New("systemctl stop denied")
+				return errors.New("systemctl stop interrupted while stop job queued")
 			},
 		}
 		u := newTestUpdater(t, pub, dataDir, binPath, mgr)
@@ -1240,10 +1246,9 @@ func TestUpdaterApplyContextCancelAfterStopAndAfterBinaryReplace(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected Stop error")
 		}
-		for _, ev := range mgr.snapshotEvents() {
-			if ev == "start" {
-				t.Fatalf("still-active service must not be redundantly started, events=%v", mgr.snapshotEvents())
-			}
+		events := mgr.snapshotEvents()
+		if len(events) < 2 || events[0] != "stop" || events[len(events)-1] != "start" {
+			t.Fatalf("originally-active service must unconditionally call Start on Stop error to override any queued stop job, events=%v", events)
 		}
 		st, sErr := ReadStatusFile(dataDir)
 		if sErr != nil || st == nil || st.LastApplyResult != ApplyResultError {
@@ -1440,4 +1445,207 @@ func TestUpdaterApplyContextCancelAfterStopAndAfterBinaryReplace(t *testing.T) {
 			t.Fatalf("new version data must be preserved after HealthCheck succeeded, got traffic=%q pb=%q", tLabel, pbLabel)
 		}
 	})
+}
+
+func TestUpdaterCheckAndApplyCancelDuringDownload(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	v2Dir, manifest := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", CurrentTrafficDBSchema, CurrentPBMigration, "", []byte("ohmynet-v0.2.0"))
+
+	manifestName := "manifest-linux_amd64.json"
+	rawManifest, err := os.ReadFile(filepath.Join(v2Dir, manifestName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSig, err := os.ReadFile(filepath.Join(v2Dir, manifestName+".sig"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawArchive, err := os.ReadFile(filepath.Join(v2Dir, manifest.Asset))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		stallMu        sync.Mutex
+		stallPath      string
+		stallEnteredCh chan struct{}
+		stallReleaseCh chan struct{}
+		stallSignaled  atomic.Bool
+	)
+	setStall := func(path string) (entered chan struct{}, release chan struct{}) {
+		entered = make(chan struct{})
+		release = make(chan struct{})
+		stallSignaled.Store(false)
+		stallMu.Lock()
+		stallPath = path
+		stallEnteredCh = entered
+		stallReleaseCh = release
+		stallMu.Unlock()
+		return entered, release
+	}
+	clearStall := func() {
+		stallMu.Lock()
+		stallPath = ""
+		stallEnteredCh = nil
+		stallReleaseCh = nil
+		stallMu.Unlock()
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stallMu.Lock()
+		sp, entered, release := stallPath, stallEnteredCh, stallReleaseCh
+		stallMu.Unlock()
+		if sp != "" && strings.HasSuffix(r.URL.Path, sp) {
+			if stallSignaled.CompareAndSwap(false, true) && entered != nil {
+				close(entered)
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-release:
+			}
+		}
+
+		switch r.URL.Path {
+		case "/repos/Derrors/ohmynet/releases/latest":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"tag_name":"v0.2.0"}`))
+		case "/Derrors/ohmynet/releases/download/v0.2.0/" + manifestName:
+			_, _ = w.Write(rawManifest)
+		case "/Derrors/ohmynet/releases/download/v0.2.0/" + manifestName + ".sig":
+			_, _ = w.Write(rawSig)
+		case "/Derrors/ohmynet/releases/download/v0.2.0/" + manifest.Asset:
+			_, _ = w.Write(rawArchive)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	makeOnlineUpdater := func(t *testing.T) *Updater {
+		t.Helper()
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "old-v1")
+		binPath := filepath.Join(t.TempDir(), "ohmynet")
+		if err := os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		u := newTestUpdater(t, pub, dataDir, binPath, &fakeServiceManager{})
+		u.GitHubAPIBase = srv.URL
+		u.GitHubReleaseBase = srv.URL
+		u.ValidateURLFn = func(string) error { return nil }
+		u.HTTPClient = srv.Client()
+		return u
+	}
+
+	runUpdateCmd := func(t *testing.T, ctx context.Context, args ...string) error {
+		t.Helper()
+		u := makeOnlineUpdater(t)
+		cmd := newCommand(nil, func(_, _, _, _ string) (*Updater, error) {
+			return u, nil
+		})
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(args)
+		return cmd.ExecuteContext(ctx)
+	}
+
+	// 1. 对照：不取消 ctx 时，update check 与 update apply 均成功返回 nil。
+	if err := runUpdateCmd(t, context.Background(), "check"); err != nil {
+		t.Fatalf("update check control run with live ctx must succeed, err=%v", err)
+	}
+	if err := runUpdateCmd(t, context.Background(), "apply", "--version", "v0.2.0"); err != nil {
+		t.Fatalf("update apply control run with live ctx must succeed, err=%v", err)
+	}
+
+	// 2. update check 在下载 manifest 过程中取消 ctx，必须返回 context.Canceled。
+	entered, release := setStall("/" + manifestName)
+	checkCtx, cancelCheck := context.WithCancel(context.Background())
+	defer cancelCheck()
+	checkErrCh := make(chan error, 1)
+	go func() {
+		checkErrCh <- runUpdateCmd(t, checkCtx, "check")
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for update check manifest download")
+	}
+	cancelCheck()
+	select {
+	case cErr := <-checkErrCh:
+		close(release)
+		if !errors.Is(cErr, context.Canceled) {
+			t.Fatalf("update check canceled during manifest download must return context.Canceled, got: %v", cErr)
+		}
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for update check to abort on ctx cancel")
+	}
+	clearStall()
+
+	// 3. update apply 在下载归档过程中取消 ctx，必须返回 context.Canceled。
+	entered, release = setStall("/" + manifest.Asset)
+	applyCtx, cancelApply := context.WithCancel(context.Background())
+	defer cancelApply()
+	applyErrCh := make(chan error, 1)
+	go func() {
+		applyErrCh <- runUpdateCmd(t, applyCtx, "apply", "--version", "v0.2.0")
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for update apply archive download")
+	}
+	cancelApply()
+	select {
+	case aErr := <-applyErrCh:
+		close(release)
+		if !errors.Is(aErr, context.Canceled) {
+			t.Fatalf("update apply canceled during archive download must return context.Canceled, got: %v", aErr)
+		}
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for update apply to abort on ctx cancel")
+	}
+	clearStall()
+}
+
+func TestSystemdServiceManagerIsActiveExitCodes(t *testing.T) {
+	// 注意：使用 t.Setenv 修改 PATH，故不可 t.Parallel()。
+	for _, tc := range []struct {
+		name       string
+		script     string
+		wantActive bool
+		wantErr    bool
+	}{
+		{name: "exit_0_active", script: "#!/bin/sh\nexit 0\n", wantActive: true, wantErr: false},
+		{name: "exit_3_inactive", script: "#!/bin/sh\nexit 3\n", wantActive: false, wantErr: false},
+		{name: "exit_1_dbus_error", script: "#!/bin/sh\nexit 1\n", wantActive: false, wantErr: true},
+		{name: "exit_4_unknown_unit_error", script: "#!/bin/sh\nexit 4\n", wantActive: false, wantErr: true},
+		{name: "killed_by_signal_error", script: "#!/bin/sh\nkill -INT $$\n", wantActive: false, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubDir := t.TempDir()
+			stubPath := filepath.Join(stubDir, "systemctl")
+			if err := os.WriteFile(stubPath, []byte(tc.script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			mgr := &SystemdServiceManager{UnitName: "ohmynet.service"}
+			active, err := mgr.IsActive(context.Background())
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("%s: expected error from IsActive, got active=%v err=<nil>", tc.name, active)
+				}
+				return
+			}
+			if err != nil || active != tc.wantActive {
+				t.Fatalf("%s: got (active=%v, err=%v), want (active=%v, err=<nil>)", tc.name, active, err, tc.wantActive)
+			}
+		})
+	}
 }

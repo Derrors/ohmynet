@@ -570,19 +570,14 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 	}
 
 	if err := u.ServiceMgr.Stop(ctx); err != nil {
-		// 无论 ctx 当时是否已取消，Stop 失败时只要原本在运行都必须用独立超时上下文重查服务状态；
-		// 若服务已不在运行（或状态不可判定，如 systemctl 子进程先被信号杀死但 stop 任务已提交给 systemd），
-		// 立即重新拉起服务，并在所有分支记录本次 apply 失败结果。
+		// 无论 ctx 当时是否已取消，Stop 失败时只要原本在运行都必须无条件调用 Start：
+		// 若服务仍在运行，systemctl start 为幂等空操作；若 stop 正在执行，start 会排在其后恢复；
+		// 若 stop 仅已排队尚未生效，start 会替换该排队任务，避免重查 IsActive 时误判仍运行而遗漏拉起。
 		if wasActive {
-			checkCtx, cancelCheck := context.WithTimeout(context.Background(), u.rollbackStartTimeout())
-			stillActive, checkErr := u.ServiceMgr.IsActive(checkCtx)
-			cancelCheck()
-			if checkErr != nil || !stillActive {
-				if startErr := restoreServiceState(); startErr != nil {
-					reason := fmt.Sprintf("stop service failed (%v); restore service failed: %v", err, startErr)
-					u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, reason, sourceLabel)
-					return nil, fmt.Errorf("stop service before update: %w (restore service failed: %v)", err, startErr)
-				}
+			if startErr := restoreServiceState(); startErr != nil {
+				reason := fmt.Sprintf("stop service failed (%v); restore service failed: %v", err, startErr)
+				u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, reason, sourceLabel)
+				return nil, fmt.Errorf("stop service before update: %w (restore service failed: %v)", err, startErr)
 			}
 		}
 		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)

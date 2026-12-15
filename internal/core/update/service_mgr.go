@@ -67,7 +67,8 @@ func newSystemctlCmd(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// IsActive 调用 systemctl is-active 查询服务当前是否处于运行状态（M8 R1 S4）。
+// IsActive 调用 systemctl is-active 查询服务当前是否处于运行状态。
+// 按 systemd 退出码约定：0 表示运行中，3 表示未运行，其他非 0 退出码（如 dbus 错误 1、未知单元 4）或被信号终止一律返回错误。
 func (m *SystemdServiceManager) IsActive(ctx context.Context) (bool, error) {
 	cmd := newSystemctlCmd(ctx, "is-active", m.unit())
 	err := cmd.Run()
@@ -75,7 +76,7 @@ func (m *SystemdServiceManager) IsActive(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 3 {
 		return false, nil
 	}
 	return false, fmt.Errorf("systemctl is-active %s: %w", m.unit(), err)
