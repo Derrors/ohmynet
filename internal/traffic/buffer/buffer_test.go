@@ -373,3 +373,79 @@ func TestBatchBufferFlushDoesNotAliasEmptyGeoQueue(t *testing.T) {
 		t.Fatalf("country totals must not be double-counted: got (%d,%d,%d), want (1000,2500,1)", hw.countryUp, hw.countryDn, hw.countryCn)
 	}
 }
+
+func TestBatchBufferSingleMinuteOverflowPerformance(t *testing.T) {
+	buf := buffer.New()
+	buf.SetMaxEntries(buffer.DefaultMaxTrafficEntries)
+	baseTS := time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC).UnixMilli()
+
+	// 先填满单一分钟 20000 条。
+	for i := 0; i < buffer.DefaultMaxTrafficEntries; i++ {
+		buf.Add("inst-perf", writer.TrafficUpdate{
+			Domain:      fmt.Sprintf("seed-%d.example.com", i),
+			IP:          "192.0.2.1",
+			Chain:       "DIRECT",
+			Chains:      []string{"DIRECT"},
+			Rule:        "MATCH",
+			Download:    100,
+			TimestampMS: baseTS + int64(i%50000),
+		})
+	}
+	if buf.Size() != buffer.DefaultMaxTrafficEntries {
+		t.Fatalf("expected size=%d, got %d", buffer.DefaultMaxTrafficEntries, buf.Size())
+	}
+
+	// 同分钟再写入 2000 个新键，必须在 500ms 内完成（避免每键一次全量排序）。
+	start := time.Now()
+	for i := 0; i < 2000; i++ {
+		buf.Add("inst-perf", writer.TrafficUpdate{
+			Domain:      fmt.Sprintf("overflow-%d.example.com", i),
+			IP:          "192.0.2.2",
+			Chain:       "DIRECT",
+			Chains:      []string{"DIRECT"},
+			Rule:        "MATCH",
+			Download:    200,
+			TimestampMS: baseTS + 50000 + int64(i),
+		})
+	}
+	elapsed := time.Since(start)
+	if buf.Size() > buffer.DefaultMaxTrafficEntries {
+		t.Fatalf("buffer size %d exceeded hard cap %d", buf.Size(), buffer.DefaultMaxTrafficEntries)
+	}
+	if buf.TrafficDropped() < 2000 {
+		t.Fatalf("expected at least 2000 dropped entries, got %d", buf.TrafficDropped())
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("single-minute overflow of 2000 new keys took %v (want <= 500ms)", elapsed)
+	}
+
+	// 同样覆盖刷盘失败后将整批条目合并回已存在条目的单分钟缓冲路径，不得退化为逐条全量排序。
+	mergeStart := time.Now()
+	out := buf.Flush(context.Background(), &hookTrafficWriter{
+		onTraffic: func(_ string, _ []writer.TrafficUpdate) error {
+			// 在刷盘写库期间模拟新到达 3000 个同分钟键，随后写库失败触发大批量合并回缓冲。
+			for i := 0; i < 3000; i++ {
+				buf.Add("inst-perf", writer.TrafficUpdate{
+					Domain:      fmt.Sprintf("inflight-%d.example.com", i),
+					IP:          "203.0.113.10",
+					Chain:       "DIRECT",
+					Chains:      []string{"DIRECT"},
+					Rule:        "MATCH",
+					Download:    300,
+					TimestampMS: baseTS + 55000 + int64(i),
+				})
+			}
+			return errors.New("simulated write failure")
+		},
+	}, "inst-perf")
+	mergeElapsed := time.Since(mergeStart)
+	if out.TrafficOK {
+		t.Fatal("expected simulated flush failure")
+	}
+	if buf.Size() > buffer.DefaultMaxTrafficEntries {
+		t.Fatalf("buffer size %d exceeded hard cap after failed flush merge-back", buf.Size())
+	}
+	if mergeElapsed > 500*time.Millisecond {
+		t.Fatalf("failed-flush merge-back overflow took %v (want <= 500ms)", mergeElapsed)
+	}
+}

@@ -675,6 +675,95 @@ func TestGeoIPURLValidationAndDownloadHardening(t *testing.T) {
 	}
 }
 
+type memGeoCache struct {
+	mu    sync.Mutex
+	items map[string]*geoip.Location
+}
+
+func (m *memGeoCache) GetGeoIPCache(_ context.Context, ip string) (*geoip.Location, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	loc := m.items[ip]
+	if loc == nil {
+		return nil, nil
+	}
+	cp := *loc
+	return &cp, nil
+}
+
+func (m *memGeoCache) SaveGeoIPCache(_ context.Context, ip string, loc *geoip.Location) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.items == nil {
+		m.items = make(map[string]*geoip.Location)
+	}
+	cp := *loc
+	m.items[ip] = &cp
+	return nil
+}
+
+func TestLocalFirstPreservesLocalASNWhenOnlineReturnsUnknown(t *testing.T) {
+	mmdbDir := t.TempDir()
+	// 本地 City 库无国家记录（返回 Unknown），但 ASN 库包含明确 ASN 信息。
+	cityEmpty := buildTestCityMMDB("", "", "", "", "")
+	asnValid := buildTestASNMMDB(13335, "Example DNS Network")
+	if err := os.WriteFile(filepath.Join(mmdbDir, geoip.CityMMDBFile), cityEmpty, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mmdbDir, geoip.ASNMMDBFile), asnValid, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var onlineHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ip") == "" {
+			http.NotFound(w, r)
+			return
+		}
+		onlineHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"country":      "Unknown",
+			"country_name": "Unknown",
+		})
+	}))
+	defer srv.Close()
+
+	cache := &memGeoCache{}
+	svc := geoip.NewService(geoip.ServiceOptions{
+		Config: geoip.Config{
+			Mode:         geoip.ModeLocalFirst,
+			MMDBDir:      mmdbDir,
+			OnlineAPIURL: srv.URL,
+		},
+		NetMgr:            newTestNetMgr(),
+		Cache:             cache,
+		OnlineMinInterval: 1 * time.Millisecond,
+	})
+	svc.SetCheckTargetIPForTest(allowLoopbackTarget)
+	defer svc.Close()
+
+	loc := svc.Lookup(context.Background(), "1.1.1.1")
+	if loc == nil {
+		t.Fatal("expected non-nil location")
+	}
+	if loc.ASN != "AS13335" || loc.ASName != "Example DNS Network" {
+		t.Fatalf("expected local ASN preserved when online returns Unknown, got %+v", loc)
+	}
+	cached, _ := cache.GetGeoIPCache(context.Background(), "1.1.1.1")
+	if cached == nil || cached.ASN != "AS13335" {
+		t.Fatalf("expected local result persisted to cache, got %+v", cached)
+	}
+	// 再次查询在负缓存 TTL 内不应重复回源，且仍保留本地 ASN。
+	loc2 := svc.Lookup(context.Background(), "1.1.1.1")
+	if loc2 == nil || loc2.ASN != "AS13335" {
+		t.Fatalf("expected second lookup to preserve local ASN, got %+v", loc2)
+	}
+	if got := onlineHits.Load(); got != 1 {
+		t.Fatalf("expected online lookup called once, got %d", got)
+	}
+}
+
 // -----------------------------------------------------------------------------
 // 最小合法 MaxMind DB 二进制构造器（仅用于单元测试，零外部 writer 依赖）
 // -----------------------------------------------------------------------------

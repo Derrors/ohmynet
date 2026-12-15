@@ -827,115 +827,382 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 		return nil, false
 	}
 
-	summary := realtime.StatsSummary{
-		Instance: &realtime.InstanceSummaryInfo{
-			ID:             inst.ID,
-			Name:           inst.Name,
-			Enabled:        inst.Enabled,
-			CollectTraffic: inst.CollectTraffic,
-		},
-		TopDomains:  []realtime.DomainStats{},
-		TopIPs:      []realtime.IPStats{},
-		ProxyStats:  []realtime.ProxyStats{},
-		HourlyStats: []realtime.HourlyStats{},
+	qCtx, cancel := s.svc.withQueryTimeout(ctx)
+	defer cancel()
+
+	// 预先读取自有服务域名集合（不持实时锁与 DB 读事务），供多个域名维度复用。
+	needOwnDomains := (st.includeSummary && st.summaryFields.topDomains) ||
+		st.deviceSourceIP != "" ||
+		st.proxyChain != "" ||
+		st.ruleName != "" ||
+		st.domainsPage != nil
+	var ownSet map[string]struct{}
+	if needOwnDomains {
+		ownSet = s.svc.getOwnDomains(qCtx)
 	}
 
-	if st.includeSummary {
-		if full, err := s.svc.GetSummary(ctx, inst, st.timeRange); err == nil {
+	tr := st.timeRange
+	includeRT := s.svc.repo.Router().ShouldIncludeRealtime(tr)
+
+	var summary realtime.StatsSummary
+	buildErr := s.svc.withConsistentRead(qCtx, inst.ID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.Store) error {
+		local := realtime.StatsSummary{
+			Instance: &realtime.InstanceSummaryInfo{
+				ID:             inst.ID,
+				Name:           inst.Name,
+				Enabled:        inst.Enabled,
+				CollectTraffic: inst.CollectTraffic,
+			},
+			TopDomains:  []realtime.DomainStats{},
+			TopIPs:      []realtime.IPStats{},
+			ProxyStats:  []realtime.ProxyStats{},
+			HourlyStats: []realtime.HourlyStats{},
+		}
+
+		var (
+			sumTotals      query.SummaryTotals
+			hasSumTotals   bool
+			todayUp        int64
+			todayDown      int64
+			hasToday       bool
+			topDomains     []realtime.DomainStats
+			hasTopDomains  bool
+			topIPs         []realtime.IPStats
+			hasTopIPs      bool
+			proxyStats     []realtime.ProxyStats
+			hasProxyStats  bool
+			ruleStats      []realtime.RuleStats
+			hasRuleStats   bool
+			countryStats   []realtime.CountryStats
+			hasCountries   bool
+			deviceStats    []realtime.DeviceStats
+			hasDevices     bool
+			trendBase      []realtime.TrafficTrendPoint
+			trendEffBucket int
+			hasTrend       bool
+			devDomains     []realtime.DomainStats
+			hasDevDomains  bool
+			devIPs         []realtime.IPStats
+			hasDevIPs      bool
+			prxDomains     []realtime.DomainStats
+			hasPrxDomains  bool
+			prxIPs         []realtime.IPStats
+			hasPrxIPs      bool
+			rlDomains      []realtime.DomainStats
+			hasRlDomains   bool
+			rlIPs          []realtime.IPStats
+			hasRlIPs       bool
+			domPage        realtime.PaginatedDomainStats
+			domPageOpts    realtime.PageOptions
+			hasDomPage     bool
+			ipPage         realtime.PaginatedIPStats
+			hasIPPage      bool
+		)
+
+		if st.includeSummary {
 			if st.summaryFields.totals {
-				summary.TotalUpload = full.TotalUpload
-				summary.TotalDownload = full.TotalDownload
-				summary.TotalConnections = full.TotalConnections
-				summary.TotalDomains = full.TotalDomains
-				summary.TotalIPs = full.TotalIPs
-				summary.TotalProxies = full.TotalProxies
-				summary.TotalRules = full.TotalRules
-				summary.TodayUpload = full.TodayUpload
-				summary.TodayDownload = full.TodayDownload
-				summary.ActiveConnections = full.ActiveConnections
+				if v, err := txRepo.GetSummary(txCtx, inst.ID, tr.Start, tr.End); err == nil {
+					sumTotals = v
+					hasSumTotals = true
+				}
+				if up, down, err := txRepo.GetTrafficInRange(txCtx, inst.ID, tr.Start, tr.End); err == nil {
+					todayUp, todayDown = up, down
+					hasToday = true
+				}
 			}
 			if st.summaryFields.topDomains {
-				summary.TopDomains = full.TopDomains
+				if v, err := txRepo.GetTopDomainsLight(txCtx, inst.ID, 10, tr.Start, tr.End); err == nil {
+					topDomains = v
+					hasTopDomains = true
+				}
 			}
 			if st.summaryFields.topIPs {
-				summary.TopIPs = full.TopIPs
+				if v, err := txRepo.GetTopIPsLight(txCtx, inst.ID, 10, tr.Start, tr.End); err == nil {
+					topIPs = v
+					hasTopIPs = true
+				}
 			}
-			if st.summaryFields.proxyStats {
-				summary.ProxyStats = full.ProxyStats
+			if st.summaryFields.proxyStats || st.summaryFields.totals {
+				if v, err := txRepo.GetProxyStats(txCtx, inst.ID, tr.Start, tr.End); err == nil {
+					proxyStats = v
+					hasProxyStats = true
+				}
 			}
-			if st.summaryFields.ruleStats {
-				summary.RuleStats = full.RuleStats
+			if st.summaryFields.ruleStats || st.summaryFields.totals {
+				if v, err := txRepo.GetRuleStats(txCtx, inst.ID, tr.Start, tr.End); err == nil {
+					ruleStats = v
+					hasRuleStats = true
+				}
 			}
 			if st.summaryFields.hourlyStats {
-				summary.HourlyStats = full.HourlyStats
+				if v, err := txRepo.GetHourlyStats(txCtx, inst.ID, 24, tr.Start, tr.End); err == nil {
+					local.HourlyStats = v
+				}
+			}
+			if st.summaryFields.countryStats {
+				if v, err := txRepo.GetCountryStats(txCtx, inst.ID, 50, tr.Start, tr.End); err == nil {
+					countryStats = v
+					hasCountries = true
+				}
+			}
+			if st.summaryFields.deviceStats {
+				if v, err := txRepo.GetDevices(txCtx, inst.ID, 50, tr.Start, tr.End); err == nil {
+					deviceStats = v
+					hasDevices = true
+				}
 			}
 		}
-		if st.summaryFields.countryStats {
-			if countries, err := s.svc.GetCountryStats(ctx, inst.ID, st.timeRange, 50); err == nil {
-				summary.CountryStats = countries
-			}
-		}
-		if st.summaryFields.deviceStats {
-			if devices, err := s.svc.GetDeviceStats(ctx, inst.ID, st.timeRange, 50); err == nil {
-				summary.DeviceStats = devices
-			}
-		}
-	}
 
-	if st.includeTrend {
-		if pts, err := s.svc.GetTrafficTrendAggregated(ctx, inst.ID, st.timeRange, st.trendMinutes, st.trendBucketMinutes, st.tzOffsetMinutes); err == nil {
-			summary.TrendStats = pts
+		if st.includeTrend {
+			if base, effBucket, err := txRepo.GetTrafficTrendAggregated(txCtx, inst.ID, st.trendMinutes, st.trendBucketMinutes, tr.Start, tr.End, st.tzOffsetMinutes); err == nil {
+				trendBase = base
+				trendEffBucket = effBucket
+				hasTrend = true
+			}
 		}
-	}
-	if st.deviceSourceIP != "" {
-		summary.DeviceDetailSourceIP = st.deviceSourceIP
-		if doms, err := s.svc.GetDeviceDomains(ctx, inst.ID, st.deviceSourceIP, st.timeRange, st.deviceDetailLimit); err == nil {
-			summary.DeviceDomains = doms
+		if st.deviceSourceIP != "" {
+			local.DeviceDetailSourceIP = st.deviceSourceIP
+			if v, err := txRepo.GetDeviceDomains(txCtx, inst.ID, st.deviceSourceIP, st.deviceDetailLimit, tr.Start, tr.End); err == nil {
+				devDomains = v
+				hasDevDomains = true
+			}
+			if v, err := txRepo.GetDeviceIPs(txCtx, inst.ID, st.deviceSourceIP, st.deviceDetailLimit, tr.Start, tr.End); err == nil {
+				devIPs = v
+				hasDevIPs = true
+			}
 		}
-		if ips, err := s.svc.GetDeviceIPs(ctx, inst.ID, st.deviceSourceIP, st.timeRange, st.deviceDetailLimit); err == nil {
-			summary.DeviceIPs = ips
+		if st.proxyChain != "" {
+			local.ProxyDetailChain = st.proxyChain
+			if v, err := txRepo.GetProxyDomains(txCtx, inst.ID, st.proxyChain, st.proxyDetailLimit, tr.Start, tr.End); err == nil {
+				prxDomains = v
+				hasPrxDomains = true
+			}
+			if v, err := txRepo.GetProxyIPs(txCtx, inst.ID, st.proxyChain, st.proxyDetailLimit, tr.Start, tr.End); err == nil {
+				prxIPs = v
+				hasPrxIPs = true
+			}
 		}
-	}
-	if st.proxyChain != "" {
-		summary.ProxyDetailChain = st.proxyChain
-		if doms, err := s.svc.GetProxyDomains(ctx, inst.ID, st.proxyChain, st.timeRange, st.proxyDetailLimit); err == nil {
-			summary.ProxyDomains = doms
+		if st.ruleName != "" {
+			local.RuleDetailName = st.ruleName
+			if v, err := txRepo.GetRuleDomains(txCtx, inst.ID, st.ruleName, st.ruleDetailLimit, tr.Start, tr.End); err == nil {
+				rlDomains = v
+				hasRlDomains = true
+			}
+			if v, err := txRepo.GetRuleIPs(txCtx, inst.ID, st.ruleName, st.ruleDetailLimit, tr.Start, tr.End); err == nil {
+				rlIPs = v
+				hasRlIPs = true
+			}
 		}
-		if ips, err := s.svc.GetProxyIPs(ctx, inst.ID, st.proxyChain, st.timeRange, st.proxyDetailLimit); err == nil {
-			summary.ProxyIPs = ips
+		if st.domainsPage != nil {
+			domPageOpts = *st.domainsPage
+			if domPageOpts.OwnServiceOnly && len(ownSet) == 0 {
+				domPage = realtime.PaginatedDomainStats{Data: []realtime.DomainStats{}, Total: 0}
+				hasDomPage = true
+			} else {
+				if domPageOpts.OwnServiceOnly {
+					domPageOpts.OwnDomains = ownSet
+				}
+				if v, err := txRepo.GetDomainStatsPaginated(txCtx, inst.ID, domPageOpts, tr.Start, tr.End); err == nil {
+					domPage = v
+					hasDomPage = true
+				}
+			}
 		}
-	}
-	if st.ruleName != "" {
-		summary.RuleDetailName = st.ruleName
-		if doms, err := s.svc.GetRuleDomains(ctx, inst.ID, st.ruleName, st.timeRange, st.ruleDetailLimit); err == nil {
-			summary.RuleDomains = doms
+		if st.ipsPage != nil {
+			if v, err := txRepo.GetIPStatsPaginated(txCtx, inst.ID, *st.ipsPage, tr.Start, tr.End); err == nil {
+				ipPage = v
+				hasIPPage = true
+			}
 		}
-		if ips, err := s.svc.GetRuleIPs(ctx, inst.ID, st.ruleName, st.timeRange, st.ruleDetailLimit); err == nil {
-			summary.RuleIPs = ips
+
+		// 在单次实时读锁内原子合并所有已订阅维度，避免重复克隆与跨组件撕裂。
+		var ruleChainRT []realtime.RuleChainRow
+		if includeRT && rt != nil {
+			nowClock := s.svc.clock()
+			nowMS := nowClock.UTC().UnixMilli()
+			rt.WithInstanceRead(inst.ID, func(v *realtime.InstanceView) {
+				if hasSumTotals {
+					up, down, conns := v.SummaryDelta()
+					sumTotals.TotalUpload += up
+					sumTotals.TotalDownload += down
+					sumTotals.TotalConnections += conns
+				}
+				if hasToday {
+					dUp, dDown := v.TodayDelta(nowClock)
+					todayUp += dUp
+					todayDown += dDown
+				}
+				if hasTopDomains {
+					topDomains = v.MergeDomains(topDomains, 10)
+				}
+				if hasTopIPs {
+					topIPs = v.MergeIPs(topIPs, 10)
+				}
+				if hasProxyStats {
+					proxyStats = mergeProxyStatsFirstHop(v.MergeProxies(proxyStats))
+				}
+				if hasRuleStats {
+					ruleStats = v.MergeRules(ruleStats)
+				}
+				if hasCountries {
+					countryStats = v.MergeCountries(countryStats, 50)
+				}
+				if hasDevices {
+					deviceStats = v.MergeDevices(deviceStats, 50)
+				}
+				if hasTrend {
+					trendBase = v.MergeTrend(trendBase, st.trendMinutes, trendEffBucket, nowMS, st.tzOffsetMinutes)
+				}
+				if hasDevDomains {
+					devDomains = v.MergeDeviceDomains(st.deviceSourceIP, devDomains, st.deviceDetailLimit)
+				}
+				if hasDevIPs {
+					devIPs = v.MergeDeviceIPs(st.deviceSourceIP, devIPs, st.deviceDetailLimit)
+				}
+				if hasPrxDomains {
+					prxDomains = v.MergeProxyDomains(st.proxyChain, prxDomains, st.proxyDetailLimit)
+				}
+				if hasPrxIPs {
+					prxIPs = v.MergeProxyIPs(st.proxyChain, prxIPs, st.proxyDetailLimit)
+				}
+				if hasRlDomains {
+					rlDomains = v.MergeRuleDomains(st.ruleName, rlDomains, st.ruleDetailLimit)
+				}
+				if hasRlIPs {
+					rlIPs = v.MergeRuleIPs(st.ruleName, rlIPs, st.ruleDetailLimit)
+				}
+				if st.includeRuleChainFlow {
+					ruleChainRT = v.RuleChainDeltas()
+				}
+				if hasDomPage && !(domPageOpts.OwnServiceOnly && len(ownSet) == 0) {
+					domPage = v.MergeDomainsPage(domPage, domPageOpts)
+				}
+				if hasIPPage {
+					ipPage = v.MergeIPsPage(ipPage, *st.ipsPage)
+				}
+			})
 		}
-	}
-	if st.includeRuleChainFlow {
-		if dag, err := s.svc.GetAllRuleChainFlows(ctx, inst.ID, st.timeRange); err == nil {
-			summary.RuleChainFlowAll = &dag
+
+		if includeRT {
+			if hasTopIPs {
+				topIPs = txRepo.PopulateGeoIPs(txCtx, topIPs)
+			}
+			if hasDevIPs {
+				devIPs = txRepo.PopulateGeoIPs(txCtx, devIPs)
+			}
+			if hasPrxIPs {
+				prxIPs = txRepo.PopulateGeoIPs(txCtx, prxIPs)
+			}
+			if hasRlIPs {
+				rlIPs = txRepo.PopulateGeoIPs(txCtx, rlIPs)
+			}
+			if hasIPPage {
+				ipPage.Data = txRepo.PopulateGeoIPs(txCtx, ipPage.Data)
+			}
 		}
-	}
-	if st.domainsPage != nil {
-		if page, err := s.svc.GetDomainsPaginated(ctx, inst.ID, st.timeRange, *st.domainsPage); err == nil {
-			summary.DomainsPage = &page
+
+		if st.includeRuleChainFlow {
+			if dag, err := txRepo.GetAllRuleChainFlows(txCtx, inst.ID, tr.Start, tr.End, ruleChainRT); err == nil {
+				local.RuleChainFlowAll = &dag
+			}
+		}
+
+		if st.includeSummary {
+			if st.summaryFields.totals && hasSumTotals {
+				local.TotalUpload = sumTotals.TotalUpload
+				local.TotalDownload = sumTotals.TotalDownload
+				local.TotalConnections = sumTotals.TotalConnections
+				local.TotalDomains = sumTotals.UniqueDomains
+				local.TotalIPs = sumTotals.UniqueIPs
+				local.TotalProxies = len(proxyStats)
+				local.TotalRules = len(ruleStats)
+				if hasToday {
+					local.TodayUpload = todayUp
+					local.TodayDownload = todayDown
+				}
+				local.ActiveConnections = s.svc.trackedConnectionsCount(inst.ID)
+			}
+			if st.summaryFields.topDomains && hasTopDomains {
+				local.TopDomains = topDomains
+			}
+			if st.summaryFields.topIPs && hasTopIPs {
+				local.TopIPs = topIPs
+			}
+			if st.summaryFields.proxyStats && hasProxyStats {
+				local.ProxyStats = proxyStats
+			}
+			if st.summaryFields.ruleStats && hasRuleStats {
+				local.RuleStats = ruleStats
+			}
+			if st.summaryFields.countryStats && hasCountries {
+				local.CountryStats = countryStats
+			}
+			if st.summaryFields.deviceStats && hasDevices {
+				local.DeviceStats = deviceStats
+			}
+		}
+		if hasTrend {
+			if trendEffBucket != st.trendBucketMinutes {
+				pts := make([]realtime.TrafficTrendPoint, len(trendBase))
+				for i, pt := range trendBase {
+					pt.BucketMinutes = trendEffBucket
+					pts[i] = pt
+				}
+				local.TrendStats = pts
+			} else {
+				local.TrendStats = trendBase
+			}
+		}
+		if hasDevDomains {
+			local.DeviceDomains = devDomains
+		}
+		if hasDevIPs {
+			local.DeviceIPs = devIPs
+		}
+		if hasPrxDomains {
+			local.ProxyDomains = prxDomains
+		}
+		if hasPrxIPs {
+			local.ProxyIPs = prxIPs
+		}
+		if hasRlDomains {
+			local.RuleDomains = rlDomains
+		}
+		if hasRlIPs {
+			local.RuleIPs = rlIPs
+		}
+		if hasDomPage {
+			local.DomainsPage = &domPage
 			cp := *st.domainsPage
-			summary.DomainsPageQuery = &cp
+			local.DomainsPageQuery = &cp
 		}
-	}
-	if st.ipsPage != nil {
-		if page, err := s.svc.GetIPsPaginated(ctx, inst.ID, st.timeRange, *st.ipsPage); err == nil {
-			summary.IPsPage = &page
+		if hasIPPage {
+			local.IPsPage = &ipPage
 			cp := *st.ipsPage
-			summary.IPsPageQuery = &cp
+			local.IPsPageQuery = &cp
 		}
+
+		summary = local
+		return nil
+	})
+	if buildErr != nil || ctx.Err() != nil {
+		return nil, false
 	}
 
-	if ctx.Err() != nil {
-		return nil, false
+	if len(ownSet) > 0 {
+		annotateWithOwnSet := func(rows []realtime.DomainStats) {
+			for i := range rows {
+				norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rows[i].Domain), "."))
+				_, rows[i].OwnService = ownSet[norm]
+			}
+		}
+		annotateWithOwnSet(summary.TopDomains)
+		annotateWithOwnSet(summary.DeviceDomains)
+		annotateWithOwnSet(summary.ProxyDomains)
+		annotateWithOwnSet(summary.RuleDomains)
+		if summary.DomainsPage != nil {
+			annotateWithOwnSet(summary.DomainsPage.Data)
+		}
 	}
 
 	payload, err := json.Marshal(WSMessage{

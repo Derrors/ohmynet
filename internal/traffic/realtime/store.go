@@ -578,126 +578,181 @@ func (s *Store) ClearInstance(instanceID string) {
 	s.notifyCleared(instanceID)
 }
 
-// SnapshotInstance 返回指定实例当前未刷盘实时增量的不可变深拷贝快照。
-// 供只读查询在与 SQLite WAL 读事务对齐后无锁合并使用，避免查询耗时阻塞写路径。
-func (s *Store) SnapshotInstance(instanceID string) *Store {
-	snap := &Store{
-		maxMinutes: s.maxMinutes,
-		limits:     s.limits,
-		logger:     s.logger,
-		byInstance: make(map[string]*instanceDeltas, 1),
+// TrafficDelta 表示一条用于批量同步扣减实时增量的流量记录。
+type TrafficDelta struct {
+	Meta        TrafficMeta
+	Connections int64
+	TimestampMS int64
+}
+
+func subClamp(cur, delta int64) int64 {
+	v := cur - delta
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+// SubtractTrafficBatch 在单次写锁内批量扣减因缓冲触发硬上限而被丢弃的流量增量，
+// 保证实时摘要与各维度视图始终与待刷盘缓冲及最终落库数据保持一致。
+func (s *Store) SubtractTrafficBatch(instanceID string, deltas []TrafficDelta) {
+	if len(deltas) == 0 {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inst := s.byInstance[instanceID]
+	if inst == nil {
+		return
+	}
+
+	for _, d := range deltas {
+		meta := d.Meta
+		if meta.Upload <= 0 && meta.Download <= 0 {
+			continue
+		}
+		conns := d.Connections
+		if conns < 0 {
+			conns = 0
+		}
+
+		inst.summary.upload = subClamp(inst.summary.upload, meta.Upload)
+		inst.summary.download = subClamp(inst.summary.download, meta.Download)
+		inst.summary.connections = subClamp(inst.summary.connections, conns)
+
+		if d.TimestampMS > 0 {
+			minuteKey := normalize.ToMinuteKey(time.UnixMilli(d.TimestampMS).UTC())
+			if mb := inst.minutes[minuteKey]; mb != nil {
+				mb.upload = subClamp(mb.upload, meta.Upload)
+				mb.download = subClamp(mb.download, meta.Download)
+				if mb.upload == 0 && mb.download == 0 {
+					delete(inst.minutes, minuteKey)
+				}
+			}
+		}
+
+		chains := normalize.NormalizeChains(meta.Chains)
+		fullChain := normalize.FullChain(chains, "DIRECT")
+		ruleName := normalize.BuildRuleName(normalize.RuleNameInput{
+			Rule:        meta.Rule,
+			RulePayload: meta.RulePayload,
+			Chains:      chains,
+		})
+
+		if meta.Domain != "" {
+			if dd := inst.domains[meta.Domain]; dd != nil {
+				dd.totalUpload = subClamp(dd.totalUpload, meta.Upload)
+				dd.totalDownload = subClamp(dd.totalDownload, meta.Download)
+				dd.totalConnections = subClamp(dd.totalConnections, conns)
+				if dd.totalUpload == 0 && dd.totalDownload == 0 {
+					delete(inst.domains, meta.Domain)
+				}
+			}
+		}
+
+		if meta.IP != "" {
+			if id := inst.ips[meta.IP]; id != nil {
+				id.totalUpload = subClamp(id.totalUpload, meta.Upload)
+				id.totalDownload = subClamp(id.totalDownload, meta.Download)
+				id.totalConnections = subClamp(id.totalConnections, conns)
+				if id.totalUpload == 0 && id.totalDownload == 0 {
+					delete(inst.ips, meta.IP)
+				}
+			}
+		}
+
+		if pd := inst.proxies[fullChain]; pd != nil {
+			pd.totalUpload = subClamp(pd.totalUpload, meta.Upload)
+			pd.totalDownload = subClamp(pd.totalDownload, meta.Download)
+			pd.totalConnections = subClamp(pd.totalConnections, conns)
+			if pd.totalUpload == 0 && pd.totalDownload == 0 {
+				delete(inst.proxies, fullChain)
+			}
+		}
+
+		if ruleName != "" {
+			if rd := inst.rules[ruleName]; rd != nil {
+				rd.totalUpload = subClamp(rd.totalUpload, meta.Upload)
+				rd.totalDownload = subClamp(rd.totalDownload, meta.Download)
+				rd.totalConnections = subClamp(rd.totalConnections, conns)
+				if rd.totalUpload == 0 && rd.totalDownload == 0 {
+					delete(inst.rules, ruleName)
+				}
+			}
+			rcKey := ruleName + "\x00" + fullChain
+			if rcd := inst.ruleChains[rcKey]; rcd != nil {
+				rcd.totalUpload = subClamp(rcd.totalUpload, meta.Upload)
+				rcd.totalDownload = subClamp(rcd.totalDownload, meta.Download)
+				rcd.totalConnections = subClamp(rcd.totalConnections, conns)
+				if rcd.totalUpload == 0 && rcd.totalDownload == 0 {
+					delete(inst.ruleChains, rcKey)
+				}
+			}
+		}
+
+		if meta.SourceIP != "" {
+			if dev := inst.devices[meta.SourceIP]; dev != nil {
+				dev.totalUpload = subClamp(dev.totalUpload, meta.Upload)
+				dev.totalDownload = subClamp(dev.totalDownload, meta.Download)
+				dev.totalConnections = subClamp(dev.totalConnections, conns)
+				if dev.totalUpload == 0 && dev.totalDownload == 0 {
+					delete(inst.devices, meta.SourceIP)
+				}
+			}
+			if meta.Domain != "" {
+				if sub := inst.deviceDomains[meta.SourceIP]; sub != nil {
+					if dd := sub[meta.Domain]; dd != nil {
+						dd.totalUpload = subClamp(dd.totalUpload, meta.Upload)
+						dd.totalDownload = subClamp(dd.totalDownload, meta.Download)
+						dd.totalConnections = subClamp(dd.totalConnections, conns)
+						if dd.totalUpload == 0 && dd.totalDownload == 0 {
+							delete(sub, meta.Domain)
+							if inst.totalDeviceDomains > 0 {
+								inst.totalDeviceDomains--
+							}
+							if len(sub) == 0 {
+								delete(inst.deviceDomains, meta.SourceIP)
+							}
+						}
+					}
+				}
+			}
+			if meta.IP != "" {
+				if sub := inst.deviceIPs[meta.SourceIP]; sub != nil {
+					if id := sub[meta.IP]; id != nil {
+						id.totalUpload = subClamp(id.totalUpload, meta.Upload)
+						id.totalDownload = subClamp(id.totalDownload, meta.Download)
+						id.totalConnections = subClamp(id.totalConnections, conns)
+						if id.totalUpload == 0 && id.totalDownload == 0 {
+							delete(sub, meta.IP)
+							if inst.totalDeviceIPs > 0 {
+								inst.totalDeviceIPs--
+							}
+							if len(sub) == 0 {
+								delete(inst.deviceIPs, meta.SourceIP)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// InstanceView 为指定实例在 Store 读锁保护下的零拷贝只读视图，
+// 仅允许在 WithInstanceRead 回调内部使用，避免为查询深拷贝全量实时增量。
+type InstanceView struct {
+	inst *instanceDeltas
+}
+
+// WithInstanceRead 持有 Store 读锁并向回调提供指定实例的零拷贝只读视图；
+// 同一次推送或复合查询可在单次读锁内完成所有维度合并，避免反复全量深拷贝与跨维度撕裂。
+func (s *Store) WithInstanceRead(instanceID string, fn func(v *InstanceView)) {
+	if fn == nil {
+		return
 	}
 	s.mu.RLock()
-	src := s.byInstance[instanceID]
-	if src != nil {
-		snap.byInstance[instanceID] = cloneInstanceDeltas(src)
-	}
-	s.mu.RUnlock()
-	return snap
-}
-
-func cloneStringSet(src map[string]struct{}) map[string]struct{} {
-	if len(src) == 0 {
-		return make(map[string]struct{})
-	}
-	out := make(map[string]struct{}, len(src))
-	for k := range src {
-		out[k] = struct{}{}
-	}
-	return out
-}
-
-func cloneDomainDelta(src *domainDelta) *domainDelta {
-	if src == nil {
-		return nil
-	}
-	return &domainDelta{
-		domain:           src.domain,
-		totalUpload:      src.totalUpload,
-		totalDownload:    src.totalDownload,
-		totalConnections: src.totalConnections,
-		lastSeen:         src.lastSeen,
-		ips:              cloneStringSet(src.ips),
-		rules:            cloneStringSet(src.rules),
-		chains:           cloneStringSet(src.chains),
-	}
-}
-
-func cloneIPDelta(src *ipDelta) *ipDelta {
-	if src == nil {
-		return nil
-	}
-	return &ipDelta{
-		ip:               src.ip,
-		totalUpload:      src.totalUpload,
-		totalDownload:    src.totalDownload,
-		totalConnections: src.totalConnections,
-		lastSeen:         src.lastSeen,
-		domains:          cloneStringSet(src.domains),
-		chains:           cloneStringSet(src.chains),
-		rules:            cloneStringSet(src.rules),
-	}
-}
-
-func cloneInstanceDeltas(src *instanceDeltas) *instanceDeltas {
-	dst := &instanceDeltas{
-		summary:            src.summary,
-		minutes:            make(map[string]*minuteBucket, len(src.minutes)),
-		domains:            make(map[string]*domainDelta, len(src.domains)),
-		ips:                make(map[string]*ipDelta, len(src.ips)),
-		proxies:            make(map[string]*proxyDelta, len(src.proxies)),
-		devices:            make(map[string]*deviceDelta, len(src.devices)),
-		deviceDomains:      make(map[string]map[string]*domainDelta, len(src.deviceDomains)),
-		totalDeviceDomains: src.totalDeviceDomains,
-		deviceIPs:          make(map[string]map[string]*ipDelta, len(src.deviceIPs)),
-		totalDeviceIPs:     src.totalDeviceIPs,
-		rules:              make(map[string]*ruleDelta, len(src.rules)),
-		ruleChains:         make(map[string]*ruleChainDelta, len(src.ruleChains)),
-		countries:          make(map[string]*countryDelta, len(src.countries)),
-	}
-	for k, v := range src.minutes {
-		cp := *v
-		dst.minutes[k] = &cp
-	}
-	for k, v := range src.domains {
-		dst.domains[k] = cloneDomainDelta(v)
-	}
-	for k, v := range src.ips {
-		dst.ips[k] = cloneIPDelta(v)
-	}
-	for k, v := range src.proxies {
-		cp := *v
-		dst.proxies[k] = &cp
-	}
-	for k, v := range src.devices {
-		cp := *v
-		dst.devices[k] = &cp
-	}
-	for sip, sub := range src.deviceDomains {
-		cpSub := make(map[string]*domainDelta, len(sub))
-		for k, v := range sub {
-			cpSub[k] = cloneDomainDelta(v)
-		}
-		dst.deviceDomains[sip] = cpSub
-	}
-	for sip, sub := range src.deviceIPs {
-		cpSub := make(map[string]*ipDelta, len(sub))
-		for k, v := range sub {
-			cpSub[k] = cloneIPDelta(v)
-		}
-		dst.deviceIPs[sip] = cpSub
-	}
-	for k, v := range src.rules {
-		cp := *v
-		dst.rules[k] = &cp
-	}
-	for k, v := range src.ruleChains {
-		cp := *v
-		dst.ruleChains[k] = &cp
-	}
-	for k, v := range src.countries {
-		cp := *v
-		dst.countries[k] = &cp
-	}
-	return dst
+	defer s.mu.RUnlock()
+	fn(&InstanceView{inst: s.byInstance[instanceID]})
 }

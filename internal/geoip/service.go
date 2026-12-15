@@ -3,6 +3,7 @@
 package geoip
 
 import (
+	"container/list"
 	"context"
 	"crypto/x509"
 	"encoding/json"
@@ -74,12 +75,15 @@ type inflightCall struct {
 }
 
 type unknownCacheEntry struct {
+	ip        string
 	loc       *Location
 	expiresAt time.Time
+	elem      *list.Element
 }
 
 type downloadCall struct {
 	done chan struct{}
+	gen  uint64
 	res  *DownloadResult
 	err  error
 }
@@ -106,16 +110,17 @@ type Service struct {
 	testCheckTargetIP func(netip.Addr) error
 	testRootCAs       *x509.CertPool
 
-	cfgMu sync.RWMutex
-	cfg   Config
+	cfgMu  sync.RWMutex
+	cfg    Config
+	cfgGen uint64
 
 	mmdb *mmdbManager
 
 	memMu        sync.Mutex
 	memCache     map[string]*Location
 	memOrder     []string
-	unknownCache map[string]unknownCacheEntry
-	unknownOrder []string
+	unknownCache map[string]*unknownCacheEntry
+	unknownOrder *list.List
 	failedIPs    map[string]time.Time
 	lastFailGC   time.Time
 
@@ -207,9 +212,11 @@ func NewService(opts ServiceOptions) *Service {
 		downloadInterval: dlInterval,
 		maxMindBaseURL:   opts.MaxMindBaseURL,
 		cfg:              normCfg,
+		cfgGen:           1,
 		mmdb:             newMMDBManager(opts.MMDBRecheck, nowFn, logger),
 		memCache:         make(map[string]*Location),
-		unknownCache:     make(map[string]unknownCacheEntry),
+		unknownCache:     make(map[string]*unknownCacheEntry),
+		unknownOrder:     list.New(),
 		failedIPs:        make(map[string]time.Time),
 		inflight:         make(map[string]*inflightCall),
 		queueSignal:      make(chan struct{}, 1),
@@ -247,6 +254,12 @@ func (s *Service) Config() Config {
 	return s.cfg
 }
 
+func (s *Service) configSnapshot() (Config, uint64) {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.cfg, s.cfgGen
+}
+
 // UpdateConfig 动态更新 GeoIP 配置，并在目录变化时重新检测 MMDB。
 // 当切到严格 local 模式时，立即清空待发在线队列并取消在途在线请求，保证严格不出网（B4）。
 func (s *Service) UpdateConfig(next Config) Config {
@@ -255,6 +268,7 @@ func (s *Service) UpdateConfig(next Config) Config {
 	oldDir := s.cfg.MMDBDir
 	oldMode := s.cfg.Mode
 	s.cfg = norm
+	s.cfgGen++
 	s.cfgMu.Unlock()
 
 	if norm.Mode == ModeLocal {
@@ -352,9 +366,10 @@ func (s *Service) targetIPChecker() func(netip.Addr) error {
 
 // buildSafeCheckRedirect 为 GeoIP 在线查询和 MMDB 下载构造安全的重定向校验回调：
 //   - 限制最大重定向跳数；
-//   - 禁止 HTTPS 降级到 HTTP（以及 httpsOnly=true 时的任何非 HTTPS 跳转）；
-//   - 复用 ValidateSafeURL 校验目标 URL（禁止 userinfo 与敏感查询参数）；
-//   - 剥离所有凭据请求头（Authorization / Proxy-Authorization / Cookie），防止凭据泄漏到跳转目标。
+//   - 禁止 HTTPS 降级到 HTTP（以及 httpsOnly=true 时的任何非 HTTPS 跳转）及非 http/https 协议；
+//   - 禁止在跳转 URL 中内嵌 userinfo，同时允许对象存储预签名查询参数；
+//   - 剥离所有凭据请求头（Authorization / Proxy-Authorization / Cookie），防止凭据泄漏到跳转目标；
+//   - 目标 IP 仍由底层 GuardedDialContext 逐跳按统一公网分类校验。
 func buildSafeCheckRedirect(origScheme string, httpsOnly bool) func(req *http.Request, via []*http.Request) error {
 	requireHTTPS := httpsOnly || strings.EqualFold(origScheme, "https")
 	return func(req *http.Request, via []*http.Request) error {
@@ -364,10 +379,7 @@ func buildSafeCheckRedirect(origScheme string, httpsOnly bool) func(req *http.Re
 		if req == nil || req.URL == nil {
 			return errors.New("redirect target URL is empty")
 		}
-		if requireHTTPS && !strings.EqualFold(req.URL.Scheme, "https") {
-			return fmt.Errorf("refusing redirect scheme downgrade to %q", req.URL.Scheme)
-		}
-		if _, err := ValidateSafeURL("redirect_url", req.URL.String(), requireHTTPS); err != nil {
+		if err := validateRedirectURL(req.URL.String(), requireHTTPS); err != nil {
 			return err
 		}
 		req.Header.Del("Authorization")
@@ -426,9 +438,21 @@ func (s *Service) Lookup(ctx context.Context, rawIP string) *Location {
 				s.saveCaches(ctx, ip, loc)
 				return loc
 			}
-			// local_first 下本地未命中有效国家：尝试在线回源，在线失败时仍回退本地结果。
+			// local_first 下本地未命中有效国家：尝试在线回源。
+			// 若在线返回有效国家，则补齐本地已查到的非空字段（如 ASN）并保存缓存；
+			// 若在线失败或返回 Unknown，则保留本地 MMDB 字段（ASN 等）并照常写入缓存。
 			if onlineLoc := s.lookupOnlineSingleflight(ctx, ip); onlineLoc != nil {
-				return onlineLoc
+				if !isUnknownCountry(onlineLoc) {
+					merged := mergeFallbackLocationFields(onlineLoc, loc)
+					if merged != nil && *merged != *onlineLoc {
+						s.saveCaches(ctx, ip, merged)
+					}
+					return merged
+				}
+				merged := mergeFallbackLocationFields(loc, onlineLoc)
+				s.putUnknownCache(ip, merged)
+				s.saveCaches(ctx, ip, merged)
+				return merged
 			}
 			s.saveCaches(ctx, ip, loc)
 			return loc
@@ -806,16 +830,61 @@ func (s *Service) putMemCache(ip string, loc *Location) {
 	}
 }
 
+func mergeFallbackLocationFields(primary, fallback *Location) *Location {
+	if primary == nil {
+		if fallback == nil {
+			return nil
+		}
+		cp := *fallback
+		return &cp
+	}
+	out := *primary
+	if fallback == nil {
+		return &out
+	}
+	if out.City == "" {
+		out.City = fallback.City
+	}
+	if out.ASN == "" {
+		out.ASN = fallback.ASN
+	}
+	if out.ASName == "" {
+		out.ASName = fallback.ASName
+	}
+	if out.ASDomain == "" {
+		out.ASDomain = fallback.ASDomain
+	}
+	if (out.Continent == "" || out.Continent == "Unknown") && fallback.Continent != "" && fallback.Continent != "Unknown" {
+		out.Continent = fallback.Continent
+	}
+	if (out.ContinentName == "" || out.ContinentName == "Unknown") && fallback.ContinentName != "" && fallback.ContinentName != "Unknown" {
+		out.ContinentName = fallback.ContinentName
+	}
+	return &out
+}
+
+func (s *Service) removeUnknownLocked(ip string) {
+	ent, ok := s.unknownCache[ip]
+	if !ok {
+		return
+	}
+	if ent.elem != nil && s.unknownOrder != nil {
+		s.unknownOrder.Remove(ent.elem)
+		ent.elem = nil
+	}
+	delete(s.unknownCache, ip)
+}
+
 func (s *Service) getUnknownCache(ip string) *Location {
 	now := s.now()
 	s.memMu.Lock()
 	defer s.memMu.Unlock()
 	ent, ok := s.unknownCache[ip]
-	if !ok || ent.loc == nil {
+	if !ok || ent == nil || ent.loc == nil {
 		return nil
 	}
 	if !now.Before(ent.expiresAt) {
-		delete(s.unknownCache, ip)
+		s.removeUnknownLocked(ip)
 		return nil
 	}
 	cp := *ent.loc
@@ -830,41 +899,55 @@ func (s *Service) putUnknownCache(ip string, loc *Location) {
 	exp := s.now().Add(s.unknownCacheTTL)
 	s.memMu.Lock()
 	defer s.memMu.Unlock()
-	if _, exists := s.unknownCache[ip]; !exists {
-		s.unknownOrder = append(s.unknownOrder, ip)
+	if s.unknownOrder == nil {
+		s.unknownOrder = list.New()
 	}
-	s.unknownCache[ip] = unknownCacheEntry{loc: &cp, expiresAt: exp}
+	if ent, exists := s.unknownCache[ip]; exists && ent != nil {
+		ent.loc = &cp
+		ent.expiresAt = exp
+		if ent.elem != nil {
+			s.unknownOrder.MoveToBack(ent.elem)
+		} else {
+			ent.elem = s.unknownOrder.PushBack(ent)
+		}
+	} else {
+		ent = &unknownCacheEntry{
+			ip:        ip,
+			loc:       &cp,
+			expiresAt: exp,
+		}
+		ent.elem = s.unknownOrder.PushBack(ent)
+		s.unknownCache[ip] = ent
+	}
 
-	popped := false
-	for len(s.unknownCache) > s.memCacheMax && len(s.unknownOrder) > 0 {
-		oldest := s.unknownOrder[0]
-		s.unknownOrder[0] = ""
-		s.unknownOrder = s.unknownOrder[1:]
-		popped = true
-		delete(s.unknownCache, oldest)
-	}
-	if popped {
-		if len(s.unknownOrder) == 0 {
-			s.unknownOrder = nil
-		} else if cap(s.unknownOrder) > 64 && len(s.unknownOrder)*2 < cap(s.unknownOrder) {
-			compacted := make([]string, len(s.unknownOrder))
-			copy(compacted, s.unknownOrder)
-			s.unknownOrder = compacted
+	for len(s.unknownCache) > s.memCacheMax && s.unknownOrder.Len() > 0 {
+		front := s.unknownOrder.Front()
+		if front == nil {
+			break
+		}
+		s.unknownOrder.Remove(front)
+		if oldest, ok := front.Value.(*unknownCacheEntry); ok && oldest != nil {
+			oldest.elem = nil
+			delete(s.unknownCache, oldest.ip)
 		}
 	}
 }
 
 func (s *Service) deleteUnknownCache(ip string) {
 	s.memMu.Lock()
-	delete(s.unknownCache, ip)
+	s.removeUnknownLocked(ip)
 	s.memMu.Unlock()
 }
 
 func (s *Service) purgeUnknownFromMemCache() {
 	s.memMu.Lock()
 	defer s.memMu.Unlock()
-	s.unknownCache = make(map[string]unknownCacheEntry)
-	s.unknownOrder = nil
+	s.unknownCache = make(map[string]*unknownCacheEntry)
+	if s.unknownOrder != nil {
+		s.unknownOrder.Init()
+	} else {
+		s.unknownOrder = list.New()
+	}
 	prevLen := len(s.memOrder)
 	kept := s.memOrder[:0]
 	for _, ip := range s.memOrder {
@@ -925,8 +1008,8 @@ func (s *Service) maybeCleanupFailedIPs() {
 		}
 	}
 	for ip, ent := range s.unknownCache {
-		if !now.Before(ent.expiresAt) {
-			delete(s.unknownCache, ip)
+		if ent == nil || !now.Before(ent.expiresAt) {
+			s.removeUnknownLocked(ip)
 		}
 	}
 }

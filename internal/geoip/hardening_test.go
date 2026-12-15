@@ -530,3 +530,196 @@ func TestOnlineSingleflightDetachedFromFirstCallerCancel(t *testing.T) {
 		t.Fatalf("expected single upstream hit, got %d", got)
 	}
 }
+
+func TestGeoIPRedirectAllowsPresignedQueryParamsAndStripsAuth(t *testing.T) {
+	cityTar := buildMinimalMMDBTarGz(t, CityMMDBFile)
+	citySum := sha256.Sum256(cityTar)
+	asnTar := buildMinimalMMDBTarGz(t, ASNMMDBFile)
+	asnSum := sha256.Sum256(asnTar)
+
+	var (
+		leakedAuth atomic.Value
+		gotSig     atomic.Value
+		tlsSrv     *httptest.Server
+	)
+	tlsSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "GeoLite2-City") && strings.Contains(r.URL.RawQuery, "sha256"):
+			_, _ = w.Write([]byte(hex.EncodeToString(citySum[:]) + "  city.tar.gz\n"))
+		case strings.Contains(r.URL.Path, "GeoLite2-City"):
+			http.Redirect(w, r, tlsSrv.URL+"/r2/city.tar.gz?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=cred-placeholder&X-Amz-Signature=sig-placeholder&sig=short", http.StatusFound)
+		case r.URL.Path == "/r2/city.tar.gz":
+			leakedAuth.Store(r.Header.Get("Authorization"))
+			gotSig.Store(r.URL.Query().Get("X-Amz-Signature"))
+			_, _ = w.Write(cityTar)
+		case strings.Contains(r.URL.Path, "GeoLite2-ASN") && strings.Contains(r.URL.RawQuery, "sha256"):
+			_, _ = w.Write([]byte(hex.EncodeToString(asnSum[:]) + "  asn.tar.gz\n"))
+		case strings.Contains(r.URL.Path, "GeoLite2-ASN"):
+			_, _ = w.Write(asnTar)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsSrv.Close()
+
+	svc := NewService(ServiceOptions{
+		Config: Config{
+			Mode:                      ModeLocal,
+			MMDBDir:                   t.TempDir(),
+			DownloadSource:            DownloadSourceMaxMind,
+			MaxMindAccountID:          "acct-test",
+			MaxMindLicenseKeySecretID: "sec-mm",
+		},
+		NetMgr:         newHardeningNetMgr(),
+		Secrets:        testSecretMap{"sec-mm": "license-placeholder"},
+		MaxMindBaseURL: tlsSrv.URL,
+	})
+	svc.SetCheckTargetIPForTest(func(netip.Addr) error { return nil })
+	svc.SetRootCAsForTest(certPoolForServer(tlsSrv))
+	defer svc.Close()
+
+	res, err := svc.DownloadMMDB(context.Background())
+	if err != nil {
+		t.Fatalf("DownloadMMDB redirecting to pre-signed URL failed: %v", err)
+	}
+	if len(res.Updated) != 2 {
+		t.Fatalf("expected 2 updated files, got %+v", res)
+	}
+	if auth, _ := leakedAuth.Load().(string); auth != "" {
+		t.Fatalf("Authorization header leaked to pre-signed redirect target: %q", auth)
+	}
+	if sig, _ := gotSig.Load().(string); sig != "sig-placeholder" {
+		t.Fatalf("expected pre-signed query parameter preserved, got %q", sig)
+	}
+}
+
+func TestUnknownNegativeCacheOrderBoundedAndNoWrongEviction(t *testing.T) {
+	now := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	svc := NewService(ServiceOptions{
+		Config: Config{
+			Mode:    ModeOnline,
+			MMDBDir: t.TempDir(),
+		},
+		NetMgr:          newHardeningNetMgr(),
+		Now:             func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return now },
+		UnknownCacheTTL: 5 * time.Minute,
+		MemoryCacheMax:  100,
+	})
+	defer svc.Close()
+
+	// 100 个 IP × 200 轮「写入 → 过期」，顺序结构不得持续膨胀。
+	for round := 0; round < 200; round++ {
+		for i := 0; i < 100; i++ {
+			ip := fmt.Sprintf("198.51.100.%d", i+1)
+			svc.putUnknownCache(ip, &Location{Country: "Unknown", CountryName: "Unknown", Continent: "Unknown"})
+		}
+		nowMu.Lock()
+		now = now.Add(6 * time.Minute)
+		nowMu.Unlock()
+		for i := 0; i < 100; i++ {
+			ip := fmt.Sprintf("198.51.100.%d", i+1)
+			if got := svc.getUnknownCache(ip); got != nil {
+				t.Fatalf("round %d ip %s should have expired", round, ip)
+			}
+		}
+	}
+
+	svc.memMu.Lock()
+	cacheLen := len(svc.unknownCache)
+	orderLen := svc.unknownOrder.Len()
+	svc.memMu.Unlock()
+	if cacheLen != 0 || orderLen != 0 {
+		t.Fatalf("expected empty unknownCache and unknownOrder after expiry, got cache=%d order=%d", cacheLen, orderLen)
+	}
+
+	// 验证覆盖/过期重入不会在后续驱逐时误删新写入的条目。
+	hotIP := "203.0.113.1"
+	svc.putUnknownCache(hotIP, &Location{Country: "Unknown", CountryName: "Unknown", Continent: "Unknown"})
+	nowMu.Lock()
+	now = now.Add(6 * time.Minute)
+	nowMu.Unlock()
+	_ = svc.getUnknownCache(hotIP) // 过期清理
+	for i := 2; i <= 100; i++ {
+		svc.putUnknownCache(fmt.Sprintf("203.0.113.%d", i), &Location{Country: "Unknown", CountryName: "Unknown", Continent: "Unknown"})
+	}
+	// hotIP 作为最新写入的第 100 个条目，再加第 101 个条目应驱逐 203.0.113.2，而不是 hotIP。
+	svc.putUnknownCache(hotIP, &Location{Country: "Unknown", CountryName: "Unknown", Continent: "Unknown"})
+	svc.putUnknownCache("203.0.113.200", &Location{Country: "Unknown", CountryName: "Unknown", Continent: "Unknown"})
+	if svc.getUnknownCache(hotIP) == nil {
+		t.Fatal("freshly re-inserted hotIP was wrongly evicted by stale order entry")
+	}
+}
+
+func TestGeoIPDownloadSingleflightRerunsOnMidflightConfigChange(t *testing.T) {
+	cityRaw := buildMinimalMMDBBytes()
+	var (
+		hitsA     atomic.Int32
+		hitsB     atomic.Int32
+		enteredA  = make(chan struct{})
+		releaseA  = make(chan struct{})
+		enterOnce sync.Once
+	)
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/city-a.mmdb":
+			hitsA.Add(1)
+			enterOnce.Do(func() { close(enteredA) })
+			<-releaseA
+			_, _ = w.Write(cityRaw)
+		case "/city-b.mmdb":
+			hitsB.Add(1)
+			_, _ = w.Write(cityRaw)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsSrv.Close()
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	svc := NewService(ServiceOptions{
+		Config: Config{
+			Mode:           ModeLocal,
+			MMDBDir:        dirA,
+			DownloadSource: DownloadSourceCustom,
+			CustomCityURL:  tlsSrv.URL + "/city-a.mmdb",
+		},
+		NetMgr: newHardeningNetMgr(),
+	})
+	svc.SetCheckTargetIPForTest(func(netip.Addr) error { return nil })
+	svc.SetRootCAsForTest(certPoolForServer(tlsSrv))
+	defer svc.Close()
+
+	errA := make(chan error, 1)
+	go func() {
+		_, err := svc.DownloadMMDB(context.Background())
+		errA <- err
+	}()
+	<-enteredA
+
+	// 在途期间切换到新配置 B，再发起第二次 DownloadMMDB：必须等待 A 结束后按 B 重新下载。
+	svc.UpdateConfig(Config{
+		Mode:           ModeLocal,
+		MMDBDir:        dirB,
+		DownloadSource: DownloadSourceCustom,
+		CustomCityURL:  tlsSrv.URL + "/city-b.mmdb",
+	})
+
+	errB := make(chan error, 1)
+	go func() {
+		_, err := svc.DownloadMMDB(context.Background())
+		errB <- err
+	}()
+	close(releaseA)
+
+	if err := <-errA; err != nil {
+		t.Fatalf("download A failed: %v", err)
+	}
+	if err := <-errB; err != nil {
+		t.Fatalf("download B failed: %v", err)
+	}
+	if hitsA.Load() != 1 || hitsB.Load() != 1 {
+		t.Fatalf("expected both config A and updated config B downloaded once, got hitsA=%d hitsB=%d", hitsA.Load(), hitsB.Load())
+	}
+}

@@ -38,50 +38,57 @@ type DownloadResult struct {
 
 // DownloadMMDB 根据配置从 MaxMind 官方接口或自定义 URL 下载 MMDB，
 // 先写入临时文件并通过 maxminddb.Open 校验后原子替换，最后触发热加载。
-// 并发调用共享同一次在途下载（单飞互斥），且整轮下载受整体截止时间约束。
+// 并发调用共享同一次在途下载（单飞互斥），且整轮下载受整体截止时间约束；
+// 若在途期间配置发生变化，后续调用方会等待当前下载结束后按新配置重新发起下载。
 func (s *Service) DownloadMMDB(ctx context.Context) (*DownloadResult, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		cfg, wantGen := s.configSnapshot()
 
-	s.downloadMu.Lock()
-	if s.downloadClosed {
-		s.downloadMu.Unlock()
-		return nil, context.Canceled
-	}
-	call := s.downloadInflight
-	if call == nil {
-		call = &downloadCall{done: make(chan struct{})}
-		s.downloadInflight = call
-		s.workerWG.Add(1)
-		go func() {
-			defer s.workerWG.Done()
-			timeout := s.downloadTimeout
-			if timeout <= 0 {
-				timeout = DefaultDownloadTimeout
-			}
-			dlCtx, cancel := context.WithTimeout(s.workerCtx, timeout)
-			defer cancel()
-
-			res, err := s.executeDownloadMMDB(dlCtx)
-			call.res = res
-			call.err = err
-			close(call.done)
-
-			s.downloadMu.Lock()
-			if s.downloadInflight == call {
-				s.downloadInflight = nil
-			}
+		s.downloadMu.Lock()
+		if s.downloadClosed {
 			s.downloadMu.Unlock()
-		}()
-	}
-	s.downloadMu.Unlock()
+			return nil, context.Canceled
+		}
+		call := s.downloadInflight
+		if call == nil {
+			call = &downloadCall{done: make(chan struct{}), gen: wantGen}
+			s.downloadInflight = call
+			s.workerWG.Add(1)
+			go func(c *downloadCall, runCfg Config) {
+				defer s.workerWG.Done()
+				timeout := s.downloadTimeout
+				if timeout <= 0 {
+					timeout = DefaultDownloadTimeout
+				}
+				dlCtx, cancel := context.WithTimeout(s.workerCtx, timeout)
+				defer cancel()
 
-	select {
-	case <-call.done:
-		return cloneDownloadResult(call.res), call.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
+				res, err := s.executeDownloadMMDB(dlCtx, runCfg)
+				c.res = res
+				c.err = err
+
+				s.downloadMu.Lock()
+				if s.downloadInflight == c {
+					s.downloadInflight = nil
+				}
+				s.downloadMu.Unlock()
+				close(c.done)
+			}(call, cfg)
+		}
+		s.downloadMu.Unlock()
+
+		select {
+		case <-call.done:
+			if call.gen < wantGen {
+				continue
+			}
+			return cloneDownloadResult(call.res), call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }
 
@@ -99,8 +106,7 @@ func cloneDownloadResult(src *DownloadResult) *DownloadResult {
 	return out
 }
 
-func (s *Service) executeDownloadMMDB(ctx context.Context) (*DownloadResult, error) {
-	cfg := s.Config()
+func (s *Service) executeDownloadMMDB(ctx context.Context, cfg Config) (*DownloadResult, error) {
 	if cfg.MMDBDir == "" {
 		return nil, errors.New("geoip mmdb directory is not configured")
 	}

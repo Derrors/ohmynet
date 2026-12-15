@@ -266,6 +266,30 @@ func New(opts Options) *Collector {
 	if opts.MaxBufferEntries > 0 {
 		bb.SetMaxEntries(opts.MaxBufferEntries)
 	}
+	if opts.Realtime != nil {
+		rt := opts.Realtime
+		instID := opts.InstanceID
+		bb.SetOnTrafficEvicted(func(evicted []writer.TrafficUpdate) {
+			deltas := make([]realtime.TrafficDelta, 0, len(evicted))
+			for _, upd := range evicted {
+				deltas = append(deltas, realtime.TrafficDelta{
+					Meta: realtime.TrafficMeta{
+						Domain:      upd.Domain,
+						IP:          upd.IP,
+						SourceIP:    upd.SourceIP,
+						Chains:      upd.Chains,
+						Rule:        upd.Rule,
+						RulePayload: upd.RulePayload,
+						Upload:      upd.Upload,
+						Download:    upd.Download,
+					},
+					Connections: writer.NormalizeConnections(upd.Connections),
+					TimestampMS: upd.TimestampMS,
+				})
+			}
+			rt.SubtractTrafficBatch(instID, deltas)
+		})
+	}
 
 	nowMS := clock().UTC().UnixMilli()
 	geoCtx, geoCancel := context.WithCancel(context.Background())
