@@ -612,7 +612,7 @@ export function OverviewPage() {
                     {t("overview.networkSummary.natType")}
                   </div>
                   <div className="text-sm font-semibold">
-                    {t(`diagnostics.natTypes.${profile.nat.type}`, {
+                    {t(`diagnostics.nat.${profile.nat.type}`, {
                       defaultValue: profile.nat.type,
                     })}
                   </div>
@@ -627,8 +627,8 @@ export function OverviewPage() {
                   </div>
                   <div className="text-sm font-semibold">
                     {profile.ipv6.available
-                      ? t("diagnostics.cards.ipv6Available")
-                      : t("diagnostics.cards.ipv6Unavailable")}
+                      ? t("diagnostics.cards.ipv6Ready")
+                      : t("diagnostics.cards.ipv6None")}
                   </div>
                   <div className="text-xs font-mono text-muted-foreground truncate">
                     {profile.ipv6.prefix || "-"}
