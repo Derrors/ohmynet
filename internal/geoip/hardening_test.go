@@ -398,6 +398,14 @@ func TestGeoIPDownloadDeadlineAndSingleflight(t *testing.T) {
 	svc.SetCheckTargetIPForTest(func(netip.Addr) error { return nil })
 	defer svc.Close()
 
+	secondJoined := make(chan struct{}, 1)
+	svc.testOnDownloadJoin = func() {
+		select {
+		case secondJoined <- struct{}{}:
+		default:
+		}
+	}
+
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
 	wg.Add(2)
@@ -410,7 +418,11 @@ func TestGeoIPDownloadDeadlineAndSingleflight(t *testing.T) {
 		defer wg.Done()
 		_, errs[1] = svc.DownloadMMDB(context.Background())
 	}()
-	time.Sleep(60 * time.Millisecond)
+	select {
+	case <-secondJoined:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second DownloadMMDB caller to join singleflight")
+	}
 	close(gate)
 	wg.Wait()
 
@@ -502,6 +514,14 @@ func TestOnlineSingleflightDetachedFromFirstCallerCancel(t *testing.T) {
 	svc.SetCheckTargetIPForTest(func(netip.Addr) error { return nil })
 	defer svc.Close()
 
+	waiterJoined := make(chan struct{}, 1)
+	svc.testOnOnlineJoin = func() {
+		select {
+		case waiterJoined <- struct{}{}:
+		default:
+		}
+	}
+
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	res1Ch := make(chan *Location, 1)
 	go func() {
@@ -513,7 +533,11 @@ func TestOnlineSingleflightDetachedFromFirstCallerCancel(t *testing.T) {
 	go func() {
 		res2Ch <- svc.Lookup(context.Background(), "8.8.8.8")
 	}()
-	time.Sleep(40 * time.Millisecond)
+	select {
+	case <-waiterJoined:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second Lookup caller to join singleflight")
+	}
 
 	// 取消第一个调用方，但放行上游：第二个等待者必须稳定拿到完整结果。
 	cancel1()

@@ -105,10 +105,12 @@ type Service struct {
 	downloadInterval time.Duration
 	maxMindBaseURL   string
 
-	// testCheckTargetIP 与 testRootCAs 仅在测试编译期通过 export_test.go 设置；
+	// testCheckTargetIP、testRootCAs 与 singleflight 同步钩子仅在测试中使用；
 	// 生产路径始终使用 ipclass.CheckPublic 与系统信任根。
-	testCheckTargetIP func(netip.Addr) error
-	testRootCAs       *x509.CertPool
+	testCheckTargetIP  func(netip.Addr) error
+	testRootCAs        *x509.CertPool
+	testOnDownloadJoin func()
+	testOnOnlineJoin   func()
 
 	cfgMu  sync.RWMutex
 	cfg    Config
@@ -554,6 +556,7 @@ func (s *Service) lookupOnlineSingleflight(ctx context.Context, ip string) *Loca
 		return nil
 	}
 	call, exists := s.inflight[ip]
+	var joinHook func()
 	if !exists {
 		call = &inflightCall{done: make(chan struct{})}
 		s.inflight[ip] = call
@@ -571,8 +574,13 @@ func (s *Service) lookupOnlineSingleflight(ctx context.Context, ip string) *Loca
 			}
 			s.inflightMu.Unlock()
 		}()
+	} else {
+		joinHook = s.testOnOnlineJoin
 	}
 	s.inflightMu.Unlock()
+	if joinHook != nil {
+		joinHook()
+	}
 
 	select {
 	case <-call.done:

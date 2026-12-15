@@ -53,6 +53,7 @@ func (s *Service) DownloadMMDB(ctx context.Context) (*DownloadResult, error) {
 			return nil, context.Canceled
 		}
 		call := s.downloadInflight
+		var joinHook func()
 		if call == nil {
 			call = &downloadCall{done: make(chan struct{}), gen: wantGen}
 			s.downloadInflight = call
@@ -77,8 +78,13 @@ func (s *Service) DownloadMMDB(ctx context.Context) (*DownloadResult, error) {
 				s.downloadMu.Unlock()
 				close(c.done)
 			}(call, cfg)
+		} else {
+			joinHook = s.testOnDownloadJoin
 		}
 		s.downloadMu.Unlock()
+		if joinHook != nil {
+			joinHook()
+		}
 
 		select {
 		case <-call.done:

@@ -203,8 +203,13 @@ func TestGuardRevalidatesUserAndGenAfterActivateAndReleasesSlots(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireTicket 1: %v", err)
 	}
-	var closed1 atomic.Bool
-	h1, err := r1.Activate(func(streamguard.CloseReason) { closed1.Store(true) })
+	closed1 := make(chan struct{}, 1)
+	h1, err := r1.Activate(func(streamguard.CloseReason) {
+		select {
+		case closed1 <- struct{}{}:
+		default:
+		}
+	})
 	if err != nil {
 		t.Fatalf("Activate 1: %v", err)
 	}
@@ -232,11 +237,9 @@ func TestGuardRevalidatesUserAndGenAfterActivateAndReleasesSlots(t *testing.T) {
 	if n := g.RevokeUser("u1"); n != 1 {
 		t.Fatalf("expected 1 revoked conn, got %d", n)
 	}
-	deadline := time.Now().Add(time.Second)
-	for !closed1.Load() && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !closed1.Load() {
+	select {
+	case <-closed1:
+	case <-time.After(time.Second):
 		t.Fatal("expected h1 closeFn to be called on RevokeUser")
 	}
 }
@@ -318,14 +321,17 @@ func TestGuardCloseExecutesCloseCallbacksConcurrently(t *testing.T) {
 	g := streamguard.New(streamguard.Config{MaxConnsPerUser: 8})
 
 	const connCount = 3
+	entered := make(chan struct{}, connCount)
+	release := make(chan struct{})
 	for i := 0; i < connCount; i++ {
-		resv, err := g.AcquireSession("user-m7", "tk-1")
+		resv, err := g.AcquireSession("user-concurrent", "tk-1")
 		if err != nil {
 			t.Fatalf("AcquireSession[%d]: %v", i, err)
 		}
 		var handle *streamguard.ConnHandle
 		handle, err = resv.Activate(func(streamguard.CloseReason) {
-			time.Sleep(350 * time.Millisecond)
+			entered <- struct{}{}
+			<-release
 			handle.Release()
 		})
 		if err != nil {
@@ -333,11 +339,26 @@ func TestGuardCloseExecutesCloseCallbacksConcurrently(t *testing.T) {
 		}
 	}
 
-	start := time.Now()
-	g.Close()
-	elapsed := time.Since(start)
-	if elapsed > 700*time.Millisecond {
-		t.Fatalf("Guard.Close closed %d slow connections serially in %v (want <= 700ms concurrent)", connCount, elapsed)
+	closeDone := make(chan struct{})
+	go func() {
+		g.Close()
+		close(closeDone)
+	}()
+
+	// 若 Guard.Close 串行调用回调，则第 2、3 个回调永远不会进入，屏障会立刻超时失败。
+	for i := 0; i < connCount; i++ {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatalf("Guard.Close did not invoke all %d close callbacks concurrently (entered=%d)", connCount, i)
+		}
+	}
+	close(release)
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Guard.Close did not return after all callbacks were released")
 	}
 }
 
