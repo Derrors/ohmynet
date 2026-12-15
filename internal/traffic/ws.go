@@ -763,8 +763,13 @@ func (s *WSServer) broadcastStats(ctx context.Context, updatedInstanceID string,
 	if len(groupOrder) == 0 {
 		return
 	}
-	s.broadcastRuns.Add(1)
 
+	type preparedGroup struct {
+		clients []*wsClient
+		payload []byte
+	}
+	prepared := make([]preparedGroup, 0, len(groupOrder))
+	var totalPushed int64
 	for _, key := range groupOrder {
 		if ctx.Err() != nil {
 			return
@@ -774,13 +779,26 @@ func (s *WSServer) broadcastStats(ctx context.Context, updatedInstanceID string,
 		if !ok {
 			continue
 		}
-		s.broadcastGroups.Add(1)
-		for _, c := range g.clients {
+		prepared = append(prepared, preparedGroup{
+			clients: g.clients,
+			payload: payload,
+		})
+		totalPushed += int64(len(g.clients))
+	}
+	if len(prepared) == 0 {
+		return
+	}
+
+	// 严格先于向任何客户端发送帧更新指标：一旦客户端读到本轮广播帧，BroadcastMetrics 必然可见完整计数。
+	s.broadcastRuns.Add(1)
+	s.broadcastGroups.Add(int64(len(prepared)))
+	s.broadcastPushed.Add(totalPushed)
+	for _, pg := range prepared {
+		for _, c := range pg.clients {
 			c.mu.Lock()
 			c.lastSentAt = now
 			c.mu.Unlock()
-			c.enqueue(payload)
-			s.broadcastPushed.Add(1)
+			c.enqueue(pg.payload)
 		}
 	}
 }

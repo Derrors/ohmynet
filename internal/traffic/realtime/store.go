@@ -511,8 +511,9 @@ func (s *Store) SeedMinuteBucketForTest(instanceID, minuteKey string, upload, do
 }
 
 // ClearTraffic 清空实例的全部流量未刷盘增量（刷盘成功后调用）。
-// 通过整体替换 trafficEpoch 实现 O(1) 隔离：已通过 PinInstance 钉住旧 epoch 的并发慢查询
-// 继续读取不可变的旧视图，既不阻塞写路径，也不会因并发刷盘发生撕裂或被迫重试。
+// 通过整体替换 trafficEpoch 实现 O(1) 隔离：被换下的旧 epoch 不再接收后续写入，
+// 已通过 PinInstance 钉住该 epoch 的并发慢查询可在 Store 读锁保护下继续读取旧视图，
+// 既不阻塞写路径，也不会因并发刷盘发生撕裂或被迫重试。
 func (s *Store) ClearTraffic(instanceID string) {
 	s.mu.Lock()
 	if inst := s.byInstance[instanceID]; inst != nil {
@@ -722,9 +723,10 @@ type InstanceView struct {
 }
 
 // PinnedInstance 表示与某次一致性读绑定的实例 epoch 句柄。
-// PinInstance 在持有 Store 读锁时立即执行调用方的代数校验并抓取当前 epoch 指针（O(1)、零拷贝），
-// 后续即使在 SQL 查询期间发生刷盘提交（ClearTraffic/ClearCountries 替换为新 epoch），
-// 已钉住的旧 epoch 保持不可变并与同一 SQLite WAL 读事务严格一致。
+// PinInstance 在持有 Store 读锁时立即执行调用方的代数校验并抓取当前 epoch 指针（O(1)、零拷贝）：
+//   - 在发生刷盘替换之前，所指向的仍是当前活动 epoch，会继续接收新的实时写入，因此任何读取都必须通过 WithRead 持有 Store 读锁，绝不可在锁外访问；
+//   - 一旦并发刷盘调用 ClearTraffic/ClearCountries 将其换下，被换下的旧 epoch 不再被修改，
+//     从而与该 SQLite WAL 读事务保持一致且无需重试。
 type PinnedInstance struct {
 	store *Store
 	view  *instanceDeltas
