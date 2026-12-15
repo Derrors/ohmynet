@@ -58,25 +58,20 @@ func setupIngressWithCapturedLogs(t *testing.T, adminAddr string) (*ingressTestE
 	errLogger := slog.New(slog.NewJSONHandler(errBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	env := &ingressTestEnv{
-		app:        app,
-		secrets:    secSvc,
-		auditSvc:   auditSvc,
-		netMgr:     netMgr,
-		v6Prefixes: []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/64")},
+		app:      app,
+		secrets:  secSvc,
+		auditSvc: auditSvc,
+		netMgr:   netMgr,
 	}
 
 	svc, err := ingress.NewService(ingress.ServiceConfig{
-		App:               app,
-		NetMgr:            netMgr,
-		Secrets:           secSvc,
-		Audit:             auditSvc,
-		AdminHTTPAddr:     adminAddr,
-		Logger:            errLogger,
-		AccessLogger:      accessLogger,
-		LANPrefixCacheTTL: 0,
-		LocalV6Prefixes: func() ([]netip.Prefix, error) {
-			return append([]netip.Prefix(nil), env.v6Prefixes...), nil
-		},
+		App:           app,
+		NetMgr:        netMgr,
+		Secrets:       secSvc,
+		Audit:         auditSvc,
+		AdminHTTPAddr: adminAddr,
+		Logger:        errLogger,
+		AccessLogger:  accessLogger,
 		LocalAllIPs: func() ([]netip.Addr, error) {
 			return []netip.Addr{
 				netip.MustParseAddr("127.0.0.1"),
@@ -503,15 +498,11 @@ func TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache(t *te
 	})
 
 	svc, err := ingress.NewService(ingress.ServiceConfig{
-		App:               app,
-		NetMgr:            netMgr,
-		Secrets:           secSvc,
-		Audit:             auditSvc,
-		AdminHTTPAddr:     adminAddr,
-		LANPrefixCacheTTL: 0,
-		LocalV6Prefixes: func() ([]netip.Prefix, error) {
-			return []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/64")}, nil
-		},
+		App:           app,
+		NetMgr:        netMgr,
+		Secrets:       secSvc,
+		Audit:         auditSvc,
+		AdminHTTPAddr: adminAddr,
 		LocalAllIPs: func() ([]netip.Addr, error) {
 			return []netip.Addr{
 				netip.MustParseAddr("127.0.0.1"),

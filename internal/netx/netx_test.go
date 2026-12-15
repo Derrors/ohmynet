@@ -1348,11 +1348,15 @@ func TestCheckDirectLANPeerTreatsContainerAndLXCEgressAsPhysical(t *testing.T) {
 					t.Fatalf("%s: LAN peer %s must be allowed, got allowed=%v reason=%q err=%v", tc.name, allow, ok, reason, err)
 				}
 			}
-			for _, deny := range []string{"172.17.0.5", "100.100.9.9", "198.18.0.2"} {
+			for _, deny := range []string{"172.17.0.5", "100.100.9.9"} {
 				ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(deny))
 				if err != nil || ok || reason != "virtual_interface_peer" {
 					t.Fatalf("%s: virtual peer %s must be denied with virtual_interface_peer, got allowed=%v reason=%q err=%v", tc.name, deny, ok, reason, err)
 				}
+			}
+			// mihomo fake-ip 地址在拓扑检查前即被拒绝为 fake_ip_peer。
+			if ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr("198.18.0.2")); err != nil || ok || reason != "fake_ip_peer" {
+				t.Fatalf("%s: fake-ip peer 198.18.0.2 must be denied with fake_ip_peer, got allowed=%v reason=%q err=%v", tc.name, ok, reason, err)
 			}
 			// 回退上联口的默认网关一律拒绝。
 			if ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.1")); err != nil || ok || reason != "fallback_uplink_gateway_peer" {

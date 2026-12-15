@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,10 +23,81 @@ import (
 )
 
 const (
+	// ingressMaxConnections 限制单个监听器（direct 或 frp）的最大并发 TCP 连接数，
+	// 防止连接洪泛或大量慢连接耗尽文件描述符与内存。
+	ingressMaxConnections = 1024
+	// ingressReadHeaderTimeout 限制读取 HTTP 请求头的最长时间（10 秒），抵御慢速请求头攻击；
+	// 严禁设置整体 ReadTimeout/WriteTimeout，以免切断 SSE、WebSocket 与大文件传输。
 	ingressReadHeaderTimeout = 10 * time.Second
-	ingressIdleTimeout       = 120 * time.Second
-	ingressMaxHeaderBytes    = 64 * 1024
+	// ingressIdleTimeout 限制 Keep-Alive 空闲连接的最长存活时间（120 秒），
+	// 避免大量空闲连接长期占用并发连接上限。
+	ingressIdleTimeout = 120 * time.Second
+	// ingressMaxConcurrentStreams 限制单条 HTTP/2 连接的并发流上限（100），
+	// 防止单连接多路复用放大后端并发压力与内存开销。
+	ingressMaxConcurrentStreams = 100
+	// ingressMaxHeaderBytes 限制单条请求头最大字节数（64 KiB）。
+	ingressMaxHeaderBytes = 64 * 1024
 )
+
+// limitListener 为单个 net.Listener 提供并发连接数上限：达到上限后后续 Accept 阻塞等待空槽，
+// 已有连接不受影响；Close() 时立即唤醒等待中的 Accept，避免停机阻塞。
+type limitListener struct {
+	net.Listener
+	sem       chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func newLimitListener(ln net.Listener, maxConns int) net.Listener {
+	if maxConns <= 0 {
+		return ln
+	}
+	return &limitListener{
+		Listener: ln,
+		sem:      make(chan struct{}, maxConns),
+		done:     make(chan struct{}),
+	}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	select {
+	case <-l.done:
+		return nil, net.ErrClosed
+	case l.sem <- struct{}{}:
+	}
+
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limitListenerConn{
+		Conn:    c,
+		release: l.release,
+	}, nil
+}
+
+func (l *limitListener) release() {
+	<-l.sem
+}
+
+func (l *limitListener) Close() error {
+	err := l.Listener.Close()
+	l.closeOnce.Do(func() { close(l.done) })
+	return err
+}
+
+type limitListenerConn struct {
+	net.Conn
+	release   func()
+	closeOnce sync.Once
+}
+
+func (c *limitListenerConn) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(c.release)
+	return err
+}
 
 type compiledRoute struct {
 	id                    string
@@ -242,7 +314,7 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 		case AccessPublic:
 			// 直接放行
 		case AccessLANOnly:
-			if !s.lanChecker.Allow(listenerType, clientAddr) {
+			if !s.allowLANOnly(listenerType, clientAddr) {
 				http.Error(rw, "forbidden: lan_only access denied", http.StatusForbidden)
 				return
 			}
@@ -263,14 +335,43 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 	})
 }
 
+// allowLANOnly 执行 lan_only 访问控制：
+//   - frp 监听上一律拒绝（经由 frp 均为外部访客，绝不因 PROXY 头声称私网地址而放行）；
+//   - direct 监听复用 netx.Manager.CheckDirectLANPeer，与 /sub 保持完全一致的局域网直连对端判定。
+func (s *Service) allowLANOnly(listenerType string, clientAddr netip.Addr) bool {
+	if listenerType != ListenerDirect {
+		return false
+	}
+	if s.netMgr == nil {
+		return false
+	}
+	allowed, reason, err := s.netMgr.CheckDirectLANPeer(clientAddr)
+	if err != nil {
+		s.logger.Warn("ingress lan_only peer check failed; denying request",
+			"reason", reason,
+			"error", err,
+		)
+		return false
+	}
+	return allowed
+}
+
 func (s *Service) checkBasicAuth(ctx context.Context, w http.ResponseWriter, r *http.Request, route *compiledRoute, clientIP string) bool {
+	// 已通过验证并命中验证缓存的客户端直接放行，不受同出口地址失败限流影响。
+	user, pass, ok := r.BasicAuth()
+	if ok {
+		cacheKey := s.basicAuthCacheKey(route.basicAuthSecretID, user, pass)
+		if s.isBasicAuthVerifiedCached(cacheKey) {
+			return true
+		}
+	}
+
 	if s.rateLimiter.IsLimited(clientIP) {
 		w.Header().Set("Retry-After", "60")
 		http.Error(w, "too many authentication failures", http.StatusTooManyRequests)
 		return false
 	}
 
-	user, pass, ok := r.BasicAuth()
 	if !ok {
 		w.Header().Set("WWW-Authenticate", `Basic realm="ohmynet"`)
 		http.Error(w, "authentication required", http.StatusUnauthorized)
@@ -278,9 +379,6 @@ func (s *Service) checkBasicAuth(ctx context.Context, w http.ResponseWriter, r *
 	}
 
 	cacheKey := s.basicAuthCacheKey(route.basicAuthSecretID, user, pass)
-	if s.isBasicAuthVerifiedCached(cacheKey) {
-		return true
-	}
 
 	// 原子检查并预占失败配额，防止并发暴力破解在 bcrypt 校验完成前绕过限流阈值（TOCTOU）。
 	if !s.rateLimiter.Acquire(clientIP) {
@@ -308,36 +406,55 @@ func (s *Service) checkBasicAuth(ctx context.Context, w http.ResponseWriter, r *
 	return true
 }
 
+func (s *Service) effectiveMaxConnections() int {
+	if s.maxConnectionsOverride > 0 {
+		return s.maxConnectionsOverride
+	}
+	return ingressMaxConnections
+}
+
+func (s *Service) effectiveReadHeaderTimeout() time.Duration {
+	if s.readHeaderTimeoutOverride > 0 {
+		return s.readHeaderTimeoutOverride
+	}
+	return ingressReadHeaderTimeout
+}
+
 func (s *Service) startListener(listenerType, addr string) (*activeListener, error) {
 	tcpLn, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
 
-	var baseLn net.Listener = tcpLn
+	readHeaderTimeout := s.effectiveReadHeaderTimeout()
+	var baseLn net.Listener = newLimitListener(tcpLn, s.effectiveMaxConnections())
 	if listenerType == ListenerFRP {
-		// M3a §4.1：frp 监听必须要求每个连接先发 PROXY protocol v1 或 v2 头，否则关闭连接；
+		// frp 监听必须要求每个连接先发 PROXY protocol v1 或 v2 头，否则关闭连接；
 		// 仅信任 PROXY 头中的源地址。
 		baseLn = &proxyproto.Listener{
-			Listener: tcpLn,
+			Listener: baseLn,
 			ConnPolicy: func(proxyproto.ConnPolicyOptions) (proxyproto.Policy, error) {
 				return proxyproto.REQUIRE, nil
 			},
-			ReadHeaderTimeout: ingressReadHeaderTimeout,
+			ReadHeaderTimeout: readHeaderTimeout,
 		}
 	}
 	// direct 监听严禁挂载 proxyproto.Listener，绝不解析客户端发来的 PROXY 头。
 
 	tlsLn := tls.NewListener(baseLn, s.certStore.BuildTLSConfig())
 
-	// 两类监听统一设置 ReadHeaderTimeout 10s、IdleTimeout 120s、MaxHeaderBytes 64KB，
-	// 严禁设置 WriteTimeout 以完整支持流式响应与 WebSocket。
+	// 两类监听统一设置并发连接上限（1024）、ReadHeaderTimeout（10s）、IdleTimeout（120s）、
+	// HTTP/2 MaxConcurrentStreams（100）与 MaxHeaderBytes（64 KiB）；
+	// 不设整体 ReadTimeout / WriteTimeout 以完整支持流式响应、WebSocket 与大文件传输。
 	srv := &http.Server{
 		Handler:           s.newIngressHandler(listenerType),
-		ReadHeaderTimeout: ingressReadHeaderTimeout,
+		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       ingressIdleTimeout,
 		MaxHeaderBytes:    ingressMaxHeaderBytes,
-		ErrorLog:          slog.NewLogLogger(s.logger.Handler(), slog.LevelDebug),
+		HTTP2: &http.HTTP2Config{
+			MaxConcurrentStreams: ingressMaxConcurrentStreams,
+		},
+		ErrorLog: slog.NewLogLogger(s.logger.Handler(), slog.LevelDebug),
 	}
 
 	al := &activeListener{
@@ -386,12 +503,14 @@ func parseClientIP(remoteAddr string) (netip.Addr, string) {
 		host = h
 	}
 	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-	if idx := strings.IndexByte(host, '%'); idx >= 0 {
-		host = host[:idx]
-	}
+	// 保留 IPv6 zone 供 netx.CheckDirectLANPeer 做链路本地物理网卡 zone 校验；
+	// 返回给 X-Forwarded-For / 访问日志 / 限流器的字符串则剥离 zone。
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ip = ip.Unmap()
-		return ip, ip.String()
+		return ip, ip.WithZone("").String()
+	}
+	if idx := strings.IndexByte(host, '%'); idx >= 0 {
+		host = host[:idx]
 	}
 	return netip.Addr{}, host
 }

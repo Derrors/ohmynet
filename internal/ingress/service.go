@@ -42,42 +42,41 @@ const (
 
 // ServiceConfig 配置统一入口服务。
 type ServiceConfig struct {
-	App               core.App
-	NetMgr            *netx.Manager
-	Secrets           SecretStore
-	CertProvider      CertificateProvider // 可选：提供时替代直接查询 certificates 表加载可部署证书
-	Audit             audit.Recorder
-	Reconciler        *reconcile.Executor // 可选：提供时将 ingress 注册为 reconcile.StepApplier（M3d D2，仅处理 owned 对象）
-	AdminHTTPAddr     string              // ohmynet 管理界面实际监听地址，用于端口冲突校验与管理界面反代保护
-	Logger            *slog.Logger
-	AccessLogger      *slog.Logger
-	LANPrefixCacheTTL time.Duration
-	LocalV6Prefixes   func() ([]netip.Prefix, error)       // 仅测试覆盖使用，默认 netMgr.LocalGlobalIPv6Prefixes
-	LocalAllIPs       func() ([]netip.Addr, error)         // 仅测试覆盖使用，默认 netMgr.LocalAllIPs
-	VerifyBasicAuth   func(stored, user, pass string) bool // 仅测试覆盖使用，默认 secret.VerifyBasicAuth
-	Now               func() time.Time
+	App             core.App
+	NetMgr          *netx.Manager
+	Secrets         SecretStore
+	CertProvider    CertificateProvider // 可选：提供时替代直接查询 certificates 表加载可部署证书
+	Audit           audit.Recorder
+	Reconciler      *reconcile.Executor // 可选：提供时将 ingress 注册为 reconcile.StepApplier（M3d D2，仅处理 owned 对象）
+	AdminHTTPAddr   string              // ohmynet 管理界面实际监听地址，用于端口冲突校验与管理界面反代保护
+	Logger          *slog.Logger
+	AccessLogger    *slog.Logger
+	LocalAllIPs     func() ([]netip.Addr, error)         // 仅测试覆盖使用，默认 netMgr.LocalAllIPs
+	VerifyBasicAuth func(stored, user, pass string) bool // 仅测试覆盖使用，默认 secret.VerifyBasicAuth
+	Now             func() time.Time
 }
 
 // Service 管理 ingress 监听设置、TLS 证书热更新、入口路由 CRUD 与反向代理转发。
 // 路由与监听修改为进程内生效操作，不经由 Reconciler，但均记录审计并立即生效。
 type Service struct {
-	app               core.App
-	netMgr            *netx.Manager
-	secrets           SecretStore
-	audit             audit.Recorder
-	adminHTTPAddr     string
-	logger            *slog.Logger
-	accessLogger      *slog.Logger
-	now               func() time.Time
-	localAllIPsFn     func() ([]netip.Addr, error)
-	verifyBasicAuthFn func(stored, user, pass string) bool
-	basicAuthHMACKey  [32]byte
+	app                       core.App
+	netMgr                    *netx.Manager
+	secrets                   SecretStore
+	audit                     audit.Recorder
+	adminHTTPAddr             string
+	logger                    *slog.Logger
+	accessLogger              *slog.Logger
+	now                       func() time.Time
+	localAllIPsFn             func() ([]netip.Addr, error)
+	verifyBasicAuthFn         func(stored, user, pass string) bool
+	basicAuthHMACKey          [32]byte
+	maxConnectionsOverride    int           // 仅供内部测试调低单监听器并发连接上限
+	readHeaderTimeoutOverride time.Duration // 仅供内部测试调短慢速请求头超时
 
 	certProviderMu sync.RWMutex
 	certProvider   CertificateProvider
 
 	certStore                  *CertStore
-	lanChecker                 *LANChecker
 	rateLimiter                *BasicAuthRateLimiter
 	transportSecure            *adminTokenTransport
 	transportSkipVerify        *adminTokenTransport
@@ -126,10 +125,6 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	prefixFn := cfg.LocalV6Prefixes
-	if prefixFn == nil {
-		prefixFn = netMgr.LocalGlobalIPv6Prefixes
-	}
 	allIPsFn := cfg.LocalAllIPs
 	if allIPsFn == nil {
 		allIPsFn = netMgr.LocalAllIPs
@@ -159,7 +154,6 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		basicAuthHMACKey:  hmacKey,
 		inboundStats:      NewInboundStatsRegistry(),
 		certStore:         NewCertStore(nowFn),
-		lanChecker:        NewLANChecker(prefixFn, cfg.LANPrefixCacheTTL, nowFn),
 		rateLimiter:       NewBasicAuthRateLimiter(nowFn),
 		authCache:         make(map[string]string),
 		authVerifiedCache: make(map[[32]byte]time.Time),
@@ -215,6 +209,14 @@ func (s *Service) Start(ctx context.Context) error {
 	s.listenerMu.Unlock()
 
 	s.applyListenersLocked(st)
+	if warn := s.detectFallbackUplinkWarning(); warn != nil {
+		s.logger.Warn("ingress running in isolated container/LXC network namespace with fallback uplink; review lan_only isolation boundary",
+			"code", warn.Code,
+			"uplink_kind", warn.UplinkKind,
+			"interface", warn.Interface,
+			"detail", warn.Message,
+		)
+	}
 	return nil
 }
 
@@ -460,69 +462,138 @@ func (s *Service) Status(ctx context.Context) (*StatusResponse, error) {
 	}
 
 	return &StatusResponse{
-		Settings:    st,
-		Listeners:   statuses,
-		LoadedCerts: s.certStore.LoadedCount(),
-		RouteCount:  routeCount,
+		Settings:              st,
+		Listeners:             statuses,
+		LoadedCerts:           s.certStore.LoadedCount(),
+		RouteCount:            routeCount,
+		FallbackUplinkWarning: s.detectFallbackUplinkWarning(),
 	}, nil
 }
 
-// applyListenersLocked 必须在持有 s.reloadMu 时调用，确保并发重载不会交错泄漏 TCP 监听器。
+// detectFallbackUplinkWarning 在当前网络命名空间走容器/LXC 上联口回退时返回结构化告警，
+// 并按 veth 与 macvlan/ipvlan 分别给出准确说明。
+func (s *Service) detectFallbackUplinkWarning() *FallbackUplinkWarning {
+	if s == nil || s.netMgr == nil {
+		return nil
+	}
+	eg, err := s.netMgr.PhysicalEgress()
+	if err != nil || eg == nil || !eg.FallbackUplink {
+		return nil
+	}
+	kind := strings.ToLower(strings.TrimSpace(eg.FallbackUplinkKind))
+	if kind == "" {
+		kind = "veth"
+	}
+	iface := strings.TrimSpace(eg.Interface)
+	switch kind {
+	case "macvlan", "ipvlan":
+		return &FallbackUplinkWarning{
+			Code:       "fallback_uplink_l2_virtual",
+			UplinkKind: kind,
+			Interface:  iface,
+			Message: fmt.Sprintf(
+				"ohmynet is running in an isolated network namespace with a %s uplink (%s). Although %s preserves peer source IPs without NAT rewriting, host interfaces and bridges are not visible here; peers on the same segment are evaluated against this namespace topology and the uplink default gateway is denied for lan_only. Use network_mode: host or native installation for full host topology checks.",
+				kind, iface, kind,
+			),
+		}
+	default:
+		return &FallbackUplinkWarning{
+			Code:       "fallback_uplink_veth",
+			UplinkKind: kind,
+			Interface:  iface,
+			Message: fmt.Sprintf(
+				"ohmynet is running in an isolated network namespace with a %s uplink (%s). Traffic forwarded via the default gateway (such as docker-proxy or a host reverse proxy) is rejected by lan_only, but other containers on the same bridge network cannot be distinguished from LAN peers and will be allowed. Use network_mode: host or native installation if you rely on lan_only.",
+				kind, iface,
+			),
+		}
+	}
+}
+
+type listenerKey struct {
+	listenerType string
+	configAddr   string
+}
+
+// applyListenersLocked 必须在持有 s.reloadMu 时调用，按 (listenerType, configAddr) 做差量启停：
+// 先停止被移除的监听器，保持未变化的健康监听器继续运行（不断开活跃连接），重试之前失败的占位项，
+// 最后按配置顺序组装并启动新增监听器（Status 与 DirectListenPorts 均依赖配置顺序）。
 func (s *Service) applyListenersLocked(st Settings) {
 	s.listenerMu.Lock()
 	old := s.listeners
-	s.listeners = nil
 	running := s.started
+	if !running {
+		s.listeners = nil
+	}
 	s.listenerMu.Unlock()
 
-	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	for _, ln := range old {
-		ln.stop(stopCtx)
-	}
-	cancel()
-
 	if !running {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		for _, ln := range old {
+			ln.stop(stopCtx)
+		}
+		cancel()
 		return
 	}
 
-	var startedList []*activeListener
+	desired := make([]listenerKey, 0, len(st.DirectListen)+1)
 	for _, addr := range st.DirectListen {
-		ln, err := s.startListener(ListenerDirect, addr)
-		if err != nil {
-			if hint := lowPortBindHint(addr, err); hint != "" {
-				s.logger.Warn("failed to start ingress direct listener", "addr", addr, "error", err, "hint", hint)
-			} else {
-				s.logger.Warn("failed to start ingress direct listener", "addr", addr, "error", err)
+		desired = append(desired, listenerKey{listenerType: ListenerDirect, configAddr: addr})
+	}
+	if st.FRPListen != "" {
+		desired = append(desired, listenerKey{listenerType: ListenerFRP, configAddr: st.FRPListen})
+	}
+	desiredSet := make(map[listenerKey]bool, len(desired))
+	for _, k := range desired {
+		desiredSet[k] = true
+	}
+
+	kept := make(map[listenerKey]*activeListener, len(old))
+	toStop := make([]*activeListener, 0, len(old))
+	for _, ln := range old {
+		k := listenerKey{listenerType: ln.listenerType, configAddr: ln.configAddr}
+		// 仅保留仍在目标配置中且当前健康监听中的实例；之前失败的占位项（errMsg != "" 或 rawListener == nil）不保留以便重试。
+		if desiredSet[k] && ln.errMsg == "" && ln.rawListener != nil {
+			if _, dup := kept[k]; !dup {
+				kept[k] = ln
+				continue
 			}
-			startedList = append(startedList, &activeListener{
-				listenerType: ListenerDirect,
-				configAddr:   addr,
+		}
+		toStop = append(toStop, ln)
+	}
+
+	if len(toStop) > 0 {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		for _, ln := range toStop {
+			ln.stop(stopCtx)
+		}
+		cancel()
+	}
+
+	nextList := make([]*activeListener, 0, len(desired))
+	for _, k := range desired {
+		if existing, ok := kept[k]; ok {
+			nextList = append(nextList, existing)
+			continue
+		}
+		ln, err := s.startListener(k.listenerType, k.configAddr)
+		if err != nil {
+			if hint := lowPortBindHint(k.configAddr, err); hint != "" {
+				s.logger.Warn("failed to start ingress listener", "type", k.listenerType, "addr", k.configAddr, "error", err, "hint", hint)
+			} else {
+				s.logger.Warn("failed to start ingress listener", "type", k.listenerType, "addr", k.configAddr, "error", err)
+			}
+			nextList = append(nextList, &activeListener{
+				listenerType: k.listenerType,
+				configAddr:   k.configAddr,
 				errMsg:       err.Error(),
 			})
 			continue
 		}
-		startedList = append(startedList, ln)
-	}
-	if st.FRPListen != "" {
-		ln, err := s.startListener(ListenerFRP, st.FRPListen)
-		if err != nil {
-			if hint := lowPortBindHint(st.FRPListen, err); hint != "" {
-				s.logger.Warn("failed to start ingress frp listener", "addr", st.FRPListen, "error", err, "hint", hint)
-			} else {
-				s.logger.Warn("failed to start ingress frp listener", "addr", st.FRPListen, "error", err)
-			}
-			startedList = append(startedList, &activeListener{
-				listenerType: ListenerFRP,
-				configAddr:   st.FRPListen,
-				errMsg:       err.Error(),
-			})
-		} else {
-			startedList = append(startedList, ln)
-		}
+		nextList = append(nextList, ln)
 	}
 
 	s.listenerMu.Lock()
-	s.listeners = startedList
+	s.listeners = nextList
 	s.listenerMu.Unlock()
 }
 

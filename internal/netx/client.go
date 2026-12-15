@@ -1156,8 +1156,9 @@ func (m *Manager) loadDirectLANTopologySnapshot() (*directLANTopologySnapshot, e
 	return snap, nil
 }
 
-// CheckDirectLANPeer 基于实时本机地址与短 TTL 缓存的网卡拓扑快照判定 TCP 对端 addr 是否允许访问仅限局域网直连的接口（例如 /sub）：
-//  1. 拒绝无效、回环、未指定或组播地址；
+// CheckDirectLANPeer 基于实时本机地址与短 TTL 缓存的网卡拓扑快照判定 TCP 对端 addr 是否为可信的局域网直连对端
+// （供按设备订阅 /sub 与 ingress direct 监听的 lan_only 策略共用）：
+//  1. 拒绝无效、回环、未指定、组播地址以及 mihomo fake-ip 网段（IPv4 198.18.0.0/15 与 IPv6 fc00::/18）；
 //  2. 每次实时读取本机网卡地址，拒绝命中本机任一网卡地址的请求（链路本地 IPv6 按网卡 zone 精确比较，避免拓扑缓存 TTL 内遗漏新增本机地址）；
 //  3. sys 不可用、网卡读取失败、sysfs 拓扑不可靠或无法识别任何物理网卡（含回退物理出口）时整体闭环拒绝；
 //  4. 拒绝经容器/LXC 回退选出上联网卡的默认网关地址（IPv4/IPv6）及落在任何虚拟网卡在链前缀内的对端，
@@ -1173,6 +1174,9 @@ func (m *Manager) CheckDirectLANPeer(addr netip.Addr) (allowed bool, reason stri
 	}
 	if bare.IsMulticast() {
 		return false, "non_lan_peer", nil
+	}
+	if IsFakeIP(bare) {
+		return false, "fake_ip_peer", nil
 	}
 	if m == nil || m.sys == nil {
 		return false, "local_interface_lookup_failed", errors.New("netx sysnet unavailable")
