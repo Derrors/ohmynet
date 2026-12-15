@@ -1025,8 +1025,19 @@ func (t *adminTokenTransport) resolveAdminTarget(ctx context.Context, u *url.URL
 		return "", false
 	}
 
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil || len(ips) == 0 {
+	cleanHost := strings.TrimSuffix(strings.ToLower(host), ".")
+	var ips []netip.Addr
+	if cleanHost == "localhost" {
+		ips = []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("::1")}
+	} else if t.svc.netMgr != nil {
+		resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		resolved, lookupErr := t.svc.netMgr.Resolver(3*time.Second).LookupIP(resolveCtx, cleanHost, netx.FamilyAny)
+		if lookupErr != nil || len(resolved) == 0 {
+			return "", false
+		}
+		ips = resolved
+	} else {
 		return "", false
 	}
 	var matched string
