@@ -3,6 +3,12 @@ package secret_test
 import (
 	"bytes"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Derrors/ohmynet/internal/core/secret"
@@ -23,7 +29,7 @@ func TestSealAndOpenRecordDomainIsolationAndLegacyCompatibility(t *testing.T) {
 	}{
 		{
 			name:     "snapshot",
-			domain:   secret.RecordDomainSnapshot,
+			domain:   secret.SnapshotDomain(),
 			recordID: "rec-snap-001",
 			ct:       "IHaVOetkia3ndCSmyv2HoQZfU2na+p3GQZhepQZns0x/6B0=",
 			nonce:    "6bQcdSTAIwuwiCSN",
@@ -31,7 +37,7 @@ func TestSealAndOpenRecordDomainIsolationAndLegacyCompatibility(t *testing.T) {
 		},
 		{
 			name:     "proxy_snapshot",
-			domain:   secret.RecordDomainProxySnapshot,
+			domain:   secret.ProxySnapshotDomain(),
 			recordID: "rec-psnap-001",
 			ct:       "HTtqZDJhYPVi6i1C4rmbqdhNGmm+jBtGEd4rvMHH52yp+aNxjUv4jX8=",
 			nonce:    "bZvkcLtS6roTIY/k",
@@ -39,7 +45,7 @@ func TestSealAndOpenRecordDomainIsolationAndLegacyCompatibility(t *testing.T) {
 		},
 		{
 			name:     "proxy_manual_node",
-			domain:   secret.RecordDomainProxyManualNode,
+			domain:   secret.ProxyManualNodeDomain(),
 			recordID: "rec-node-001",
 			ct:       "KUBA4fS1tSaZOecHkwNt4HJllwYiyi+77EpDUwel9uA+",
 			nonce:    "INgFScVK3BF5fVyT",
@@ -48,9 +54,9 @@ func TestSealAndOpenRecordDomainIsolationAndLegacyCompatibility(t *testing.T) {
 	}
 
 	allDomains := []secret.RecordDomain{
-		secret.RecordDomainSnapshot,
-		secret.RecordDomainProxySnapshot,
-		secret.RecordDomainProxyManualNode,
+		secret.SnapshotDomain(),
+		secret.ProxySnapshotDomain(),
+		secret.ProxyManualNodeDomain(),
 	}
 
 	for _, tc := range goldenCases {
@@ -80,22 +86,90 @@ func TestSealAndOpenRecordDomainIsolationAndLegacyCompatibility(t *testing.T) {
 		if _, _, _, err := secret.SealRecord(mk, secret.RecordDomain{}, "rec-1", "payload"); err == nil {
 			t.Fatal("expected SealRecord with zero RecordDomain to fail")
 		}
-		ct, nonce, ver, err := secret.SealRecord(mk, secret.RecordDomainSnapshot, "rec-roundtrip", "secret-body")
+		ct, nonce, ver, err := secret.SealRecord(mk, secret.SnapshotDomain(), "rec-roundtrip", "secret-body")
 		if err != nil {
 			t.Fatalf("SealRecord: %v", err)
 		}
 		if ver != 1 {
 			t.Fatalf("expected key version 1, got %d", ver)
 		}
-		plain, err := secret.OpenRecord(mk, secret.RecordDomainSnapshot, "rec-roundtrip", ct, nonce)
+		plain, err := secret.OpenRecord(mk, secret.SnapshotDomain(), "rec-roundtrip", ct, nonce)
 		if err != nil || plain != "secret-body" {
 			t.Fatalf("OpenRecord roundtrip: plain=%q err=%v", plain, err)
 		}
-		if _, err := secret.OpenRecord(mk, secret.RecordDomainProxyManualNode, "rec-roundtrip", ct, nonce); !errors.Is(err, secret.ErrDecryptFailed) {
+		if _, err := secret.OpenRecord(mk, secret.ProxyManualNodeDomain(), "rec-roundtrip", ct, nonce); !errors.Is(err, secret.ErrDecryptFailed) {
 			t.Fatalf("expected cross-domain OpenRecord to fail with ErrDecryptFailed, got %v", err)
 		}
-		if _, err := secret.OpenRecord(mk, secret.RecordDomainSnapshot, "rec-other", ct, nonce); !errors.Is(err, secret.ErrDecryptFailed) {
+		if _, err := secret.OpenRecord(mk, secret.SnapshotDomain(), "rec-other", ct, nonce); !errors.Is(err, secret.ErrDecryptFailed) {
 			t.Fatalf("expected wrong recordID OpenRecord to fail with ErrDecryptFailed, got %v", err)
 		}
 	})
+}
+
+func TestNoExportedWritableRecordDomainVariables(t *testing.T) {
+	fset := token.NewFileSet()
+	var violations []string
+
+	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		file, parseErr := parser.ParseFile(fset, path, nil, 0)
+		if parseErr != nil {
+			return parseErr
+		}
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				typeMentionsDomain := exprMentionsRecordDomain(vs.Type)
+				for idx, name := range vs.Names {
+					if !name.IsExported() {
+						continue
+					}
+					rhsMentionsDomain := idx < len(vs.Values) && exprMentionsRecordDomain(vs.Values[idx])
+					if typeMentionsDomain || rhsMentionsDomain || strings.Contains(name.Name, "Domain") {
+						pos := fset.Position(name.Pos())
+						violations = append(violations, pos.String()+": exported writable domain var "+name.Name+" is forbidden; expose a read-only accessor function instead")
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk secret package: %v", err)
+	}
+	if len(violations) > 0 {
+		t.Fatalf("found forbidden exported domain variables:\n%s", strings.Join(violations, "\n"))
+	}
+}
+
+func exprMentionsRecordDomain(expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if id, ok := n.(*ast.Ident); ok {
+			if id.Name == "RecordDomain" || strings.Contains(id.Name, "Domain") || strings.HasPrefix(id.Name, "recordDomain") {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }

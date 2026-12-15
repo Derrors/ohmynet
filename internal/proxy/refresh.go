@@ -149,7 +149,7 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 	}
 	snRec := core.NewRecord(snapCol)
 	snRec.Id = core.GenerateDefaultRandomId()
-	cipher, nonce, keyVer, err := secret.SealRecord(s.masterKey, secret.RecordDomainProxySnapshot, snRec.Id, string(fetchRes.Body))
+	cipher, nonce, keyVer, err := secret.SealRecord(s.masterKey, secret.ProxySnapshotDomain(), snRec.Id, string(fetchRes.Body))
 	if err != nil {
 		return nil, fmt.Errorf("encrypt subscription snapshot: %w", err)
 	}

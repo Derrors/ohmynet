@@ -155,28 +155,7 @@ func TestNoIgnoredAuditRecordOrDuplicateHelpersGuard(t *testing.T) {
 			}
 
 			rel, _ := filepath.Rel(repoRoot, path)
-			ast.Inspect(file, func(n ast.Node) bool {
-				switch node := n.(type) {
-				case *ast.FuncDecl:
-					if node.Name.Name == "recordAudit" {
-						pos := fset.Position(node.Pos())
-						violations = append(violations, rel+":"+itoa(pos.Line)+": duplicate helper func recordAudit (use audit.RecordOrWarn)")
-					}
-				case *ast.ExprStmt:
-					if isAuditRecordCall(node.X) {
-						pos := fset.Position(node.Pos())
-						violations = append(violations, rel+":"+itoa(pos.Line)+": ignored return value from audit Record call")
-					}
-				case *ast.AssignStmt:
-					if len(node.Lhs) == 1 && len(node.Rhs) == 1 {
-						if ident, ok := node.Lhs[0].(*ast.Ident); ok && ident.Name == "_" && isAuditRecordCall(node.Rhs[0]) {
-							pos := fset.Position(node.Pos())
-							violations = append(violations, rel+":"+itoa(pos.Line)+": blank-discarded return value from audit Record call")
-						}
-					}
-				}
-				return true
-			})
+			violations = append(violations, checkAuditFile(fset, file, rel)...)
 			return nil
 		})
 		if err != nil {
@@ -189,16 +168,205 @@ func TestNoIgnoredAuditRecordOrDuplicateHelpersGuard(t *testing.T) {
 	}
 }
 
+func TestAuditGuardCatchesDeferGoAndMethodValueForms(t *testing.T) {
+	const src = `package demo
+
+import (
+	"context"
+	"github.com/Derrors/ohmynet/internal/core/audit"
+)
+
+func bad(ctx context.Context, rec audit.Recorder, svc *audit.Service, ev audit.Event, run func(func(context.Context, audit.Event) error)) {
+	rec.Record(ctx, ev)
+	_ = rec.Record(ctx, ev)
+	defer rec.Record(ctx, ev)
+	go rec.Record(ctx, ev)
+	fn := rec.Record
+	_ = fn(ctx, ev)
+	run(svc.Record)
+	mexpr := (*audit.Service).Record
+	_ = mexpr(svc, ctx, ev)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "bad.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse snippet: %v", err)
+	}
+	got := checkAuditFile(fset, file, "bad.go")
+	joined := strings.Join(got, "\n")
+	for _, wantSubstr := range []string{
+		"ignored return value",
+		"blank-discarded return value",
+		"deferred audit Record call",
+		"goroutine audit Record call",
+		"method value/expression",
+	} {
+		if !strings.Contains(joined, wantSubstr) {
+			t.Fatalf("expected guard to report %q, got:\n%s", wantSubstr, joined)
+		}
+	}
+	if len(got) < 7 {
+		t.Fatalf("expected at least 7 violations for snippet, got %d:\n%s", len(got), joined)
+	}
+}
+
+func checkAuditFile(fset *token.FileSet, file *ast.File, rel string) []string {
+	var violations []string
+
+	// 记录作为 CallExpr.Fun 直接调用的 SelectorExpr，便于识别未直接调用的方法值/方法表达式。
+	calledSelectors := make(map[*ast.SelectorExpr]bool)
+	ast.Inspect(file, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if sel, ok := unwrapParens(call.Fun).(*ast.SelectorExpr); ok {
+				calledSelectors[sel] = true
+			}
+		}
+		return true
+	})
+
+	// 收集函数/方法参数中类型为 PocketBase *core.RecordEvent / *core.RecordRequestEvent 的标识符，
+	// 避免把合法的 e.Record（PocketBase 事件字段）误判为 audit.Recorder.Record 方法值。
+	pbEventIdents := collectPBRecordEventIdents(file)
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.FuncDecl:
+			if node.Name.Name == "recordAudit" {
+				pos := fset.Position(node.Pos())
+				violations = append(violations, rel+":"+itoa(pos.Line)+": duplicate helper func recordAudit (use audit.RecordOrWarn)")
+			}
+		case *ast.ExprStmt:
+			if isAuditRecordCall(node.X) {
+				pos := fset.Position(node.Pos())
+				violations = append(violations, rel+":"+itoa(pos.Line)+": ignored return value from audit Record call")
+			}
+		case *ast.DeferStmt:
+			if isAuditRecordCall(node.Call) {
+				pos := fset.Position(node.Pos())
+				violations = append(violations, rel+":"+itoa(pos.Line)+": deferred audit Record call discards return error (use audit.RecordOrWarn)")
+			}
+		case *ast.GoStmt:
+			if isAuditRecordCall(node.Call) {
+				pos := fset.Position(node.Pos())
+				violations = append(violations, rel+":"+itoa(pos.Line)+": goroutine audit Record call discards return error (use audit.RecordOrWarn)")
+			}
+		case *ast.AssignStmt:
+			if len(node.Lhs) == 1 && len(node.Rhs) == 1 {
+				if ident, ok := node.Lhs[0].(*ast.Ident); ok && ident.Name == "_" && isAuditRecordCall(node.Rhs[0]) {
+					pos := fset.Position(node.Pos())
+					violations = append(violations, rel+":"+itoa(pos.Line)+": blank-discarded return value from audit Record call")
+				}
+			}
+		case *ast.SelectorExpr:
+			if node.Sel.Name != "Record" || calledSelectors[node] {
+				return true
+			}
+			if isAllowedNonCallRecordSelector(node, pbEventIdents) {
+				return true
+			}
+			pos := fset.Position(node.Pos())
+			violations = append(violations, rel+":"+itoa(pos.Line)+": audit Record method value/expression is forbidden (call audit.RecordOrWarn directly)")
+		}
+		return true
+	})
+	return violations
+}
+
+func unwrapParens(expr ast.Expr) ast.Expr {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			return expr
+		}
+		expr = p.X
+	}
+}
+
 func isAuditRecordCall(expr ast.Expr) bool {
-	call, ok := expr.(*ast.CallExpr)
-	if !ok || len(call.Args) != 2 {
+	call, ok := unwrapParens(expr).(*ast.CallExpr)
+	if !ok || (len(call.Args) != 2 && len(call.Args) != 3) {
 		return false
 	}
-	sel, ok := call.Fun.(*ast.SelectorExpr)
+	sel, ok := unwrapParens(call.Fun).(*ast.SelectorExpr)
 	if !ok || sel.Sel.Name != "Record" {
 		return false
 	}
+	// 3 参数仅限方法表达式 (*audit.Service).Record(svc, ctx, ev) / audit.Recorder.Record(rec, ctx, ev)
+	if len(call.Args) == 3 {
+		return isAuditMethodExprReceiver(sel.X)
+	}
 	return true
+}
+
+func isAuditMethodExprReceiver(x ast.Expr) bool {
+	switch v := unwrapParens(x).(type) {
+	case *ast.StarExpr:
+		return isAuditMethodExprReceiver(v.X)
+	case *ast.SelectorExpr:
+		return v.Sel.Name == "Service" || v.Sel.Name == "Recorder"
+	case *ast.Ident:
+		return v.Name == "Service" || v.Name == "Recorder"
+	default:
+		return false
+	}
+}
+
+func collectPBRecordEventIdents(file *ast.File) map[string]bool {
+	out := make(map[string]bool)
+	addFields := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, f := range fl.List {
+			if isPBRecordEventType(f.Type) {
+				for _, name := range f.Names {
+					out[name.Name] = true
+				}
+			}
+		}
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch fn := n.(type) {
+		case *ast.FuncDecl:
+			addFields(fn.Type.Params)
+		case *ast.FuncLit:
+			addFields(fn.Type.Params)
+		}
+		return true
+	})
+	return out
+}
+
+func isPBRecordEventType(expr ast.Expr) bool {
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = star.X
+	}
+	sel, ok := expr.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	return strings.HasSuffix(sel.Sel.Name, "RecordEvent") || strings.HasSuffix(sel.Sel.Name, "RecordRequestEvent")
+}
+
+func isAllowedNonCallRecordSelector(sel *ast.SelectorExpr, pbEventIdents map[string]bool) bool {
+	switch x := unwrapParens(sel.X).(type) {
+	case *ast.Ident:
+		// 包级类型引用：core.Record / provider.Record
+		if x.Name == "core" || x.Name == "provider" {
+			return true
+		}
+		// PocketBase 事件对象的 Record 字段：e.Record
+		if pbEventIdents[x.Name] {
+			return true
+		}
+	case *ast.SelectorExpr:
+		// 外部 API 结构体字段，例如 resp.DomainRecords.Record
+		if x.Sel.Name == "DomainRecords" {
+			return true
+		}
+	}
+	return false
 }
 
 func itoa(n int) string {

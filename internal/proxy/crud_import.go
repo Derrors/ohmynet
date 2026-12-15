@@ -182,7 +182,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 			}
 			rec := core.NewRecord(mnCol)
 			rec.Id = core.GenerateDefaultRandomId()
-			cipher, nonce, keyVer, err := secret.SealRecord(s.masterKey, secret.RecordDomainProxyManualNode, rec.Id, string(rawJSON))
+			cipher, nonce, keyVer, err := secret.SealRecord(s.masterKey, secret.ProxyManualNodeDomain(), rec.Id, string(rawJSON))
 			if err != nil {
 				return err
 			}
@@ -232,7 +232,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 			if src.Kind == SourceKindLocalFile && len(src.FileRawBytes) > 0 {
 				snRec := core.NewRecord(snapCol)
 				snRec.Id = core.GenerateDefaultRandomId()
-				cipher, nonce, keyVer, encErr := secret.SealRecord(s.masterKey, secret.RecordDomainProxySnapshot, snRec.Id, string(src.FileRawBytes))
+				cipher, nonce, keyVer, encErr := secret.SealRecord(s.masterKey, secret.ProxySnapshotDomain(), snRec.Id, string(src.FileRawBytes))
 				if encErr != nil {
 					return encErr
 				}

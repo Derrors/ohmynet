@@ -121,3 +121,73 @@ func TestRunnerConcurrentNaturalExitStopAndRestart(t *testing.T) {
 		t.Fatal("runner should not report running after final Stop")
 	}
 }
+
+func TestRunnerNaturalExitDuringStopStartPreservesNewRun(t *testing.T) {
+	var r Runner
+
+	aStarted := make(chan struct{})
+	aCanceled := make(chan struct{})
+	releaseA := make(chan struct{})
+
+	if !r.Start(context.Background(), "task-a", nil, func(ctx context.Context) {
+		close(aStarted)
+		<-ctx.Done()
+		close(aCanceled)
+		<-releaseA
+	}) {
+		t.Fatal("expected Start(A) to return true")
+	}
+	<-aStarted
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		r.Stop()
+	}()
+
+	select {
+	case <-aCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Stop to cancel A")
+	}
+
+	bStarted := make(chan struct{})
+	bCanceled := make(chan struct{})
+	if !r.Start(context.Background(), "task-b", nil, func(ctx context.Context) {
+		close(bStarted)
+		<-ctx.Done()
+		close(bCanceled)
+	}) {
+		t.Fatal("expected Start(B) during Stop(A) wait to return true")
+	}
+	select {
+	case <-bStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for B to start")
+	}
+
+	// 放行 A，使其 defer 在 B 正在运行时执行；若缺少 r.done == done 守卫，A 会误清 B 的 r.cancel/r.done。
+	close(releaseA)
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Stop(A) to finish")
+	}
+
+	if !r.Running() {
+		t.Fatal("Running()=false while B is alive")
+	}
+	if r.Start(context.Background(), "task-c", nil, func(context.Context) {}) {
+		t.Fatal("expected Start(C) to return false while B is alive")
+	}
+
+	r.Stop()
+	select {
+	case <-bCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Stop to cancel B")
+	}
+	if r.Running() {
+		t.Fatal("expected Running() to be false after stopping B")
+	}
+}

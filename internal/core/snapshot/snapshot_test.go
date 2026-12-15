@@ -321,11 +321,11 @@ func TestEncryptedSnapshotStorageRedactionAndDiffGuard(t *testing.T) {
 		t.Fatalf("expected ErrEncryptedSnapshotDiffForbidden, got %v", err)
 	}
 
-	// 快照密文绑定 RecordDomainSnapshot AAD，不得被其他域或零值域解密。
-	if _, err := secret.OpenRecord(mk, secret.RecordDomainProxySnapshot, rawRec.Id, rawRec.GetString("content"), rawRec.GetString("nonce")); !errors.Is(err, secret.ErrDecryptFailed) {
+	// 快照密文绑定 SnapshotDomain AAD，不得被其他域或零值域解密。
+	if _, err := secret.OpenRecord(mk, secret.ProxySnapshotDomain(), rawRec.Id, rawRec.GetString("content"), rawRec.GetString("nonce")); !errors.Is(err, secret.ErrDecryptFailed) {
 		t.Fatalf("expected snapshot ciphertext to fail decryption with proxy_snapshot domain, got %v", err)
 	}
-	if _, err := secret.OpenRecord(mk, secret.RecordDomainProxyManualNode, rawRec.Id, rawRec.GetString("content"), rawRec.GetString("nonce")); !errors.Is(err, secret.ErrDecryptFailed) {
+	if _, err := secret.OpenRecord(mk, secret.ProxyManualNodeDomain(), rawRec.Id, rawRec.GetString("content"), rawRec.GetString("nonce")); !errors.Is(err, secret.ErrDecryptFailed) {
 		t.Fatalf("expected snapshot ciphertext to fail decryption with proxy_manual_node domain, got %v", err)
 	}
 	if _, err := secret.OpenRecord(mk, secret.RecordDomain{}, rawRec.Id, rawRec.GetString("content"), rawRec.GetString("nonce")); !errors.Is(err, secret.ErrDecryptFailed) {

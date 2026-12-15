@@ -106,19 +106,25 @@ func decryptValue(key []byte, recordID string, ciphertextB64 string, nonceB64 st
 }
 
 // RecordDomain 表示加密记录的 AAD 命名空间，用于隔离不同集合或用途的密文，防止跨表密文替换。
-// 底层字段未导出，外部包只能传入本包预定义的域值。
+// 底层字段与预定义域实例均未导出，外部包只能通过只读访问函数获取有效域值，既无法构造自定义域也无法篡改全局域值。
 type RecordDomain struct {
 	prefix string
 }
 
 var (
-	// RecordDomainSnapshot 用于 core/snapshot 加密配置快照（AAD 格式 "snapshot:<id>"）。
-	RecordDomainSnapshot = RecordDomain{prefix: "snapshot"}
-	// RecordDomainProxySnapshot 用于 proxy 订阅/本地文件源快照（AAD 格式 "proxy_snapshot:<id>"）。
-	RecordDomainProxySnapshot = RecordDomain{prefix: "proxy_snapshot"}
-	// RecordDomainProxyManualNode 用于 proxy 手动节点密文定义（AAD 格式 "proxy_manual_node:<id>"）。
-	RecordDomainProxyManualNode = RecordDomain{prefix: "proxy_manual_node"}
+	recordDomainSnapshot        = RecordDomain{prefix: "snapshot"}
+	recordDomainProxySnapshot   = RecordDomain{prefix: "proxy_snapshot"}
+	recordDomainProxyManualNode = RecordDomain{prefix: "proxy_manual_node"}
 )
+
+// SnapshotDomain 返回 core/snapshot 加密配置快照的 AAD 域（格式 "snapshot:<id>"）。
+func SnapshotDomain() RecordDomain { return recordDomainSnapshot }
+
+// ProxySnapshotDomain 返回 proxy 订阅/本地文件源快照的 AAD 域（格式 "proxy_snapshot:<id>"）。
+func ProxySnapshotDomain() RecordDomain { return recordDomainProxySnapshot }
+
+// ProxyManualNodeDomain 返回 proxy 手动节点密文定义的 AAD 域（格式 "proxy_manual_node:<id>"）。
+func ProxyManualNodeDomain() RecordDomain { return recordDomainProxyManualNode }
 
 func buildRecordAAD(domain RecordDomain, recordID string) (string, error) {
 	if domain.prefix == "" {
