@@ -1121,30 +1121,6 @@ func extractManufacturerFromDetail(detail map[string]any) string {
 	return ""
 }
 
-func extractStringSliceFromDetail(detail map[string]any, key string) []string {
-	if len(detail) == 0 {
-		return nil
-	}
-	raw, ok := detail[key]
-	if !ok || raw == nil {
-		return nil
-	}
-	switch v := raw.(type) {
-	case []string:
-		return v
-	case []any:
-		out := make([]string, 0, len(v))
-		for _, item := range v {
-			if s, ok := item.(string); ok && s != "" {
-				out = append(out, s)
-			}
-		}
-		return out
-	default:
-		return nil
-	}
-}
-
 func (s *Service) lookupObservedModelLocked(rec *core.Record, mac string, aliasMACs, ips []string) (string, string) {
 	obsCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
 	if err != nil {

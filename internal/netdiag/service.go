@@ -100,6 +100,7 @@ type Service struct {
 	notifier        notify.Notifier
 	linkMu          sync.Mutex
 	linkEvalMu      sync.Mutex
+	linkTargetMu    sync.Mutex
 	linkSem         chan struct{}
 	linkWake        chan struct{}
 	linkSchedTick   time.Duration

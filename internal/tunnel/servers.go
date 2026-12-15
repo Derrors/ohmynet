@@ -343,11 +343,6 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 			return fmt.Errorf("%w: proxy %q is owned by %q", ErrOwnedByReadOnly, p.GetString("name"), owner)
 		}
 	}
-	visitors, err := s.listVisitorRecords(rec.Id)
-	if err != nil {
-		unlock()
-		return err
-	}
 
 	s.serverRefCheckersMu.RLock()
 	refCheckers := append([]func(ctx context.Context, serverID string) ([]string, error)(nil), s.serverRefCheckers...)
@@ -389,7 +384,7 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 			return fmt.Errorf("%w: proxy %q is owned by %q", ErrOwnedByReadOnly, p.GetString("name"), owner)
 		}
 	}
-	visitors, err = s.listVisitorRecords(rec.Id)
+	visitors, err := s.listVisitorRecords(rec.Id)
 	if err != nil {
 		unlock()
 		return err

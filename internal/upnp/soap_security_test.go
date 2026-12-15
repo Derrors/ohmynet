@@ -26,7 +26,7 @@ func TestCallReadOnlySOAPRejectsInvalidServiceTypeWithoutSendingRequest(t *testi
 	badTypes := []string{
 		"",
 		"urn:evil:service:WANIPConnection:1",
-		`urn:schemas-upnp-org:service:WANIPConnection:1"/><u:AddPortMapping xmlns:u="x`,
+		`urn:schemas-upnp-org:service:WANIPConnection:1"/><u:InjectedAction xmlns:u="x`,
 		"urn:schemas-upnp-org:service:WANIPConnection:3",
 		"urn:schemas-upnp-org:service:Layer3Forwarding:1",
 	}
