@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -12,6 +14,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
@@ -417,5 +420,209 @@ func TestAllowAdminUIRouteInjectsIngressTokenOnlyForVerifiedAdminListener(t *tes
 	}
 	if gotOP != "" || gotOT != "" {
 		t.Fatalf("non-admin upstream MUST NOT receive internal ingress headers on POST, got proto=%q token=%q", gotOP, gotOT)
+	}
+}
+
+// TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache 验证：
+// 1. 单标签主机名（如 http://nas:<adminPort>）经 netx.ResolveHost（localHostLookup）解析，
+//    保存路由时能触发 ErrAdminUIProtected，代理请求时能正确注入管理令牌；
+// 2. 双栈主机名同时返回本机 IPv4 与本机 AAAA 地址（管理监听仅绑 IPv4）时仍允许注入令牌，
+//    而包含非本机外部地址的混合解析（DNS 重绑定）仍被拒绝；
+// 3. 30 秒 TTL 缓存使同 host:port 连续请求复用预判结果，不重复触发解析。
+func TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache(t *testing.T) {
+	ctx := context.Background()
+
+	var adminMu sync.Mutex
+	var gotProtos, gotTokens []string
+	mockAdmin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		adminMu.Lock()
+		gotProtos = append(gotProtos, r.Header.Get(streamguard.HeaderIngressProto))
+		gotTokens = append(gotTokens, r.Header.Get(streamguard.HeaderIngressToken))
+		adminMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("nas-admin-ok"))
+	}))
+	defer mockAdmin.Close()
+
+	adminAddr := strings.TrimPrefix(mockAdmin.URL, "http://")
+	_, adminPortStr, err := net.SplitHostPort(adminAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+	auditSvc := audit.NewService(app, nil)
+	keyBytes := make([]byte, secret.MasterKeySize)
+	if _, err := rand.Read(keyBytes); err != nil {
+		t.Fatal(err)
+	}
+	mk := &secret.MasterKey{Bytes: keyBytes, Version: 1, Source: "test"}
+	secSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	localV6 := netip.MustParseAddr("2001:db8:1::50")
+	var lookupCount atomic.Int32
+	netMgr := netx.NewManager(netx.Config{
+		LocalHostLookup: func(_ context.Context, host string) ([]netip.Addr, error) {
+			lookupCount.Add(1)
+			switch strings.ToLower(strings.TrimSpace(host)) {
+			case "nas":
+				// 双栈本机主机名：本机回环 IPv4（匹配管理监听）+ 本机全局 IPv6（不监听管理端口但属于本机）。
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1"), localV6}, nil
+			case "rebind":
+				// 混合解析：包含非本机外部地址，必须拒绝注入令牌。
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("198.51.100.77")}, nil
+			default:
+				return nil, fmt.Errorf("unknown test host %q", host)
+			}
+		},
+	})
+
+	svc, err := ingress.NewService(ingress.ServiceConfig{
+		App:               app,
+		NetMgr:            netMgr,
+		Secrets:           secSvc,
+		Audit:             auditSvc,
+		AdminHTTPAddr:     adminAddr,
+		LANPrefixCacheTTL: 0,
+		LocalV6Prefixes: func() ([]netip.Prefix, error) {
+			return []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/64")}, nil
+		},
+		LocalAllIPs: func() ([]netip.Addr, error) {
+			return []netip.Addr{
+				netip.MustParseAddr("127.0.0.1"),
+				netip.MustParseAddr("::1"),
+				localV6,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Stop)
+
+	st, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", ingress.Settings{
+		DirectListen: []string{"127.0.0.1:0"},
+		FRPListen:    "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+	var directAddr string
+	for _, ln := range st.Listeners {
+		if ln.Type == ingress.ListenerDirect && ln.Listening {
+			directAddr = ln.BoundAddr
+		}
+	}
+	if directAddr == "" {
+		t.Fatal("direct listener not listening")
+	}
+
+	const expectedToken = "single-label-ingress-tok-777"
+	svc.SetIngressProtoToken(expectedToken)
+
+	env := &ingressTestEnv{
+		app:        app,
+		secrets:    secSvc,
+		auditSvc:   auditSvc,
+		netMgr:     netMgr,
+		svc:        svc,
+		directAddr: directAddr,
+	}
+	_, pool := env.insertValidCert(t, []string{"nas-ui.example.com", "rebind-ui.example.com"}, 9109, true)
+
+	// 1. 保存路由时，单标签主机名 http://nas:<adminPort> 必须触发 ErrAdminUIProtected。
+	allowFalse, allowTrue, enabledTrue := false, true, true
+	_, err = svc.CreateRoute(ctx, "admin", "127.0.0.1", ingress.RouteInput{
+		Hostname:     "nas-ui.example.com",
+		Upstream:     "http://nas:" + adminPortStr,
+		Access:       ingress.AccessPublic,
+		AllowAdminUI: &allowFalse,
+		Enabled:      &enabledTrue,
+	})
+	if !errors.Is(err, ingress.ErrAdminUIProtected) {
+		t.Fatalf("CreateRoute for http://nas:%s without allow_admin_ui: got err=%v, want ErrAdminUIProtected", adminPortStr, err)
+	}
+
+	// 2. 开启 allow_admin_ui=true 后允许保存。
+	if _, err := svc.CreateRoute(ctx, "admin", "127.0.0.1", ingress.RouteInput{
+		Hostname:     "nas-ui.example.com",
+		Upstream:     "http://nas:" + adminPortStr,
+		Access:       ingress.AccessPublic,
+		AllowAdminUI: &allowTrue,
+		Enabled:      &enabledTrue,
+	}); err != nil {
+		t.Fatalf("CreateRoute with allow_admin_ui=true failed: %v", err)
+	}
+
+	// 3. 连续发起两次代理请求：均须注入令牌（含双栈本机 AAAA 放行），且第二次命中 30s 缓存不增加解析次数。
+	lookupsBeforeProxy := lookupCount.Load()
+	for i := range 2 {
+		resp, body, _, reqErr := env.doTLSRequest(t, directAddr, "nas-ui.example.com", "nas-ui.example.com", "/api/health", nil, pool, nil)
+		if reqErr != nil {
+			t.Fatalf("proxy request #%d failed: %v", i+1, reqErr)
+		}
+		if resp.StatusCode != http.StatusOK || string(body) != "nas-admin-ok" {
+			t.Fatalf("proxy request #%d unexpected: %d %q", i+1, resp.StatusCode, string(body))
+		}
+	}
+	adminMu.Lock()
+	protos := append([]string(nil), gotProtos...)
+	tokens := append([]string(nil), gotTokens...)
+	adminMu.Unlock()
+	if len(protos) != 2 || protos[0] != "https" || protos[1] != "https" || tokens[0] != expectedToken || tokens[1] != expectedToken {
+		t.Fatalf("single-label dual-stack admin host must receive ingress token on both requests: protos=%v tokens=%v", protos, tokens)
+	}
+	if delta := lookupCount.Load() - lookupsBeforeProxy; delta != 1 {
+		t.Fatalf("expected 30s cache to resolve nas once across 2 proxy requests (plus pinned dial), got %d lookups", delta)
+	}
+
+	// 4. 包含非本机外部地址的混合解析主机名（rebind）不得注入管理令牌。
+	col, err := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebindRec := core.NewRecord(col)
+	rebindRec.Set("hostname", "rebind-ui.example.com")
+	rebindRec.Set("upstream", "http://rebind:"+adminPortStr)
+	rebindRec.Set("access", ingress.AccessPublic)
+	rebindRec.Set("allow_admin_ui", true)
+	rebindRec.Set("enabled", true)
+	if err := app.Save(rebindRec); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ReloadRoutes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	adminMu.Lock()
+	gotProtos = nil
+	gotTokens = nil
+	adminMu.Unlock()
+	respRebind, _, _, err := env.doTLSRequest(t, directAddr, "rebind-ui.example.com", "rebind-ui.example.com", "/api/health", nil, pool, nil)
+	if err != nil {
+		t.Fatalf("rebind request failed: %v", err)
+	}
+	if respRebind.StatusCode == http.StatusOK {
+		adminMu.Lock()
+		rp, rt := append([]string(nil), gotProtos...), append([]string(nil), gotTokens...)
+		adminMu.Unlock()
+		for _, tok := range rt {
+			if tok != "" {
+				t.Fatalf("mixed external-IP host must NOT receive ingress token: protos=%v tokens=%v", rp, rt)
+			}
+		}
 	}
 }

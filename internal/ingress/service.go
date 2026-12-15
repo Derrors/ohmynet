@@ -810,9 +810,7 @@ func (s *Service) checkAdminUIProtection(ctx context.Context, upstreamHost strin
 	} else if cleanHost == "localhost" {
 		upstreamIPs = append(upstreamIPs, netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("::1"))
 	} else if s.netMgr != nil {
-		resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		if resolved, err := s.netMgr.Resolver(3*time.Second).LookupIP(resolveCtx, cleanHost, netx.FamilyAny); err == nil {
+		if resolved, err := s.netMgr.ResolveHost(ctx, cleanHost, netx.FamilyAny, 3*time.Second); err == nil {
 			upstreamIPs = append(upstreamIPs, resolved...)
 		}
 	}
@@ -835,22 +833,41 @@ func (s *Service) isAdminUIAddr(ip netip.Addr, port int) bool {
 	if err != nil || adminPort == 0 || port != adminPort {
 		return false
 	}
+	var localIPs []netip.Addr
+	if isWildcardBindHost(adminHost) && !ip.Unmap().IsLoopback() {
+		localIPs, _ = s.snapshotLocalIPs()
+	}
+	return isAdminUIAddrWithLocalIPs(adminHost, adminPort, ip, port, localIPs)
+}
+
+func (s *Service) snapshotLocalIPs() ([]netip.Addr, error) {
+	if s.localAllIPsFn == nil {
+		return nil, nil
+	}
+	return s.localAllIPsFn()
+}
+
+func addrInSlice(target netip.Addr, list []netip.Addr) bool {
+	uip := target.Unmap()
+	for _, lip := range list {
+		if uip == lip.Unmap() {
+			return true
+		}
+	}
+	return false
+}
+
+func isAdminUIAddrWithLocalIPs(adminHost string, adminPort int, ip netip.Addr, port int, localIPs []netip.Addr) bool {
+	if adminPort == 0 || !ip.IsValid() || port != adminPort {
+		return false
+	}
 	uip := ip.Unmap()
 
 	if isWildcardBindHost(adminHost) {
 		if uip.IsLoopback() {
 			return true
 		}
-		if s.localAllIPsFn != nil {
-			if localIPs, err := s.localAllIPsFn(); err == nil {
-				for _, lip := range localIPs {
-					if uip == lip.Unmap() {
-						return true
-					}
-				}
-			}
-		}
-		return false
+		return addrInSlice(uip, localIPs)
 	}
 
 	if adminIP, err := netip.ParseAddr(adminHost); err == nil {
@@ -941,10 +958,30 @@ var errNotAdminTarget = errors.New("dial target is not ohmynet admin listener")
 
 // adminTokenTransport 在把请求交给带内部令牌的连接池前先校验目标地址是否指向 ohmynet 管理监听，
 // 并在拨号层复核底层远端地址；普通上游直接走无令牌 regular 连接池，不会因回退路径提前关闭请求体。
+const (
+	adminTargetCacheTTL        = 30 * time.Second
+	adminTargetCacheMaxEntries = 256
+)
+
+type adminTargetCacheKey struct {
+	adminAddr string
+	host      string
+	port      int
+}
+
+type adminTargetCacheEntry struct {
+	pinnedAddr string
+	isAdmin    bool
+	expiresAt  time.Time
+}
+
 type adminTokenTransport struct {
 	svc       *Service
 	adminOnly *http.Transport
 	regular   *http.Transport
+
+	cacheMu sync.Mutex
+	cache   map[adminTargetCacheKey]adminTargetCacheEntry
 }
 
 func (s *Service) newAdminTokenTransport(netMgr *netx.Manager, opts netx.HTTPClientOptions) *adminTokenTransport {
@@ -980,11 +1017,46 @@ func (s *Service) newAdminTokenTransport(netMgr *netx.Manager, opts netx.HTTPCli
 		svc:       s,
 		adminOnly: adminOnly,
 		regular:   regular,
+		cache:     make(map[adminTargetCacheKey]adminTargetCacheEntry),
+	}
+}
+
+func (t *adminTokenTransport) lookupCachedTarget(key adminTargetCacheKey, now time.Time) (string, bool, bool) {
+	t.cacheMu.Lock()
+	defer t.cacheMu.Unlock()
+	entry, ok := t.cache[key]
+	if !ok {
+		return "", false, false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(t.cache, key)
+		return "", false, false
+	}
+	return entry.pinnedAddr, entry.isAdmin, true
+}
+
+func (t *adminTokenTransport) storeCachedTarget(key adminTargetCacheKey, pinnedAddr string, isAdmin bool, now time.Time) {
+	t.cacheMu.Lock()
+	defer t.cacheMu.Unlock()
+	if len(t.cache) >= adminTargetCacheMaxEntries {
+		for k, v := range t.cache {
+			if !now.Before(v.expiresAt) {
+				delete(t.cache, k)
+			}
+		}
+		if len(t.cache) >= adminTargetCacheMaxEntries {
+			clear(t.cache)
+		}
+	}
+	t.cache[key] = adminTargetCacheEntry{
+		pinnedAddr: pinnedAddr,
+		isAdmin:    isAdmin,
+		expiresAt:  now.Add(adminTargetCacheTTL),
 	}
 }
 
 // resolveAdminTarget 在交由 adminOnly 连接池前先判定请求目标是否为已校验的管理监听地址。
-// 若目标为 IP 字面量直接比对；若为主机名则先解析并确认命中管理监听 IP（返回固定拨号地址避免 DNS 重绑定）。
+// 若目标为 IP 字面量直接比对；若为主机名则经 netx.ResolveHost 按与拨号一致的规则解析并固定拨号 IP（结果按 host:port 缓存 30s）。
 func (t *adminTokenTransport) resolveAdminTarget(ctx context.Context, u *url.URL) (string, bool) {
 	if u == nil || t.svc == nil {
 		return "", false
@@ -1012,27 +1084,40 @@ func (t *adminTokenTransport) resolveAdminTarget(ctx context.Context, u *url.URL
 	if err != nil || port <= 0 {
 		return "", false
 	}
-	if _, adminPortStr, splitErr := net.SplitHostPort(adminAddr); splitErr == nil {
-		if adminPort, pErr := strconv.Atoi(adminPortStr); pErr == nil && port != adminPort {
-			return "", false
-		}
-	}
-
-	if ip, ipErr := netip.ParseAddr(host); ipErr == nil {
-		if t.svc.isAdminUIAddr(ip, port) {
-			return net.JoinHostPort(ip.Unmap().String(), portStr), true
-		}
+	adminHost, adminPort, splitErr := parseAddrPort(adminAddr)
+	if splitErr != nil || adminPort == 0 || port != adminPort {
 		return "", false
 	}
 
 	cleanHost := strings.TrimSuffix(strings.ToLower(host), ".")
+	now := t.svc.now()
+	cacheKey := adminTargetCacheKey{adminAddr: adminAddr, host: cleanHost, port: port}
+	if pinned, isAdmin, hit := t.lookupCachedTarget(cacheKey, now); hit {
+		return pinned, isAdmin
+	}
+
+	if ip, ipErr := netip.ParseAddr(cleanHost); ipErr == nil {
+		var localIPs []netip.Addr
+		var localErr error
+		if isWildcardBindHost(adminHost) && !ip.Unmap().IsLoopback() {
+			localIPs, localErr = t.svc.snapshotLocalIPs()
+		}
+		if isAdminUIAddrWithLocalIPs(adminHost, adminPort, ip, port, localIPs) {
+			pinned := net.JoinHostPort(ip.Unmap().String(), portStr)
+			t.storeCachedTarget(cacheKey, pinned, true, now)
+			return pinned, true
+		}
+		if localErr == nil {
+			t.storeCachedTarget(cacheKey, "", false, now)
+		}
+		return "", false
+	}
+
 	var ips []netip.Addr
 	if cleanHost == "localhost" {
 		ips = []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("::1")}
 	} else if t.svc.netMgr != nil {
-		resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		resolved, lookupErr := t.svc.netMgr.Resolver(3*time.Second).LookupIP(resolveCtx, cleanHost, netx.FamilyAny)
+		resolved, lookupErr := t.svc.netMgr.ResolveHost(ctx, cleanHost, netx.FamilyAny, 3*time.Second)
 		if lookupErr != nil || len(resolved) == 0 {
 			return "", false
 		}
@@ -1040,21 +1125,45 @@ func (t *adminTokenTransport) resolveAdminTarget(ctx context.Context, u *url.URL
 	} else {
 		return "", false
 	}
+
+	needLocalIPs := isWildcardBindHost(adminHost)
+	if !needLocalIPs {
+		for _, ip := range ips {
+			if !ip.Unmap().IsLoopback() {
+				needLocalIPs = true
+				break
+			}
+		}
+	}
+	var localIPs []netip.Addr
+	var localErr error
+	if needLocalIPs {
+		localIPs, localErr = t.svc.snapshotLocalIPs()
+	}
+
 	var matched string
 	for _, ip := range ips {
 		ip = ip.Unmap()
-		if t.svc.isAdminUIAddr(ip, port) {
+		if isAdminUIAddrWithLocalIPs(adminHost, adminPort, ip, port, localIPs) {
 			if matched == "" {
 				matched = net.JoinHostPort(ip.String(), portStr)
 			}
 			continue
 		}
-		// 若主机名同时解析出非回环外部地址（如 DNS 污染/重绑定），拒绝注入管理令牌。
-		if !ip.IsLoopback() {
+		// 双栈本机主机名可能同时解析出不监听管理端口的本机地址（如仅绑 IPv4 时的本机 AAAA），
+		// 仅当出现不属于本机的外部地址（DNS 污染/重绑定）时才拒绝注入管理令牌。
+		if !ip.IsLoopback() && !addrInSlice(ip, localIPs) {
+			if localErr == nil {
+				t.storeCachedTarget(cacheKey, "", false, now)
+			}
 			return "", false
 		}
 	}
-	return matched, matched != ""
+	isAdmin := matched != ""
+	if isAdmin || localErr == nil {
+		t.storeCachedTarget(cacheKey, matched, isAdmin, now)
+	}
+	return matched, isAdmin
 }
 
 func (t *adminTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
