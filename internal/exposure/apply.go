@@ -11,6 +11,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
@@ -1111,7 +1112,7 @@ func extractMihomoSyncError(res *managedspec.OwnerSyncResult, err error) string 
 			}
 		}
 	}
-	return strings.Join(parts, "; ")
+	return redact.TextWithKey(nil, strings.Join(parts, "; "))
 }
 
 // RetryMihomoSync 单独重试该 Exposure 的 mihomo OwnerSync（不重建或重跑 Exposure 聚合 Plan，M3d M3）。

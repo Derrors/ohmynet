@@ -214,7 +214,7 @@ func (s *Service) handleIssueLogTicket(e *core.RequestEvent) error {
 				"message": err.Error(),
 			})
 		}
-		return e.InternalServerError("failed to issue log stream ticket", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, resp)
 }
@@ -272,7 +272,7 @@ func (s *Service) handleStreamLogs(e *core.RequestEvent) error {
 	w := e.Response
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		return e.InternalServerError("streaming unsupported", nil)
+		return httperr.Write5xx(e, s.logger, http.StatusInternalServerError, httperr.CodeInternalError, "streaming unsupported", nil, nil)
 	}
 
 	// 清除 HTTP 服务级整体 WriteTimeout（如 PocketBase 的 5 分钟写超时），
@@ -536,12 +536,17 @@ func readImportRequest(e *core.RequestEvent) ([]byte, string, ImportConfirmOptio
 func (s *Service) writeTunnelError(e *core.RequestEvent, err error) error {
 	var ve *ValidationError
 	if errors.As(err, &ve) {
-		status := http.StatusBadRequest
 		if ve.Code == CodePortConflict || ve.Code == CodeDomainConflict || ve.Code == CodeBindConflict {
-			status = http.StatusConflict
+			return e.JSON(http.StatusConflict, map[string]any{
+				"code":    http.StatusConflict,
+				"message": ve.Message,
+				"field":   ve.Field,
+				"reason":  ve.Code,
+				"params":  ve.Params,
+			})
 		}
-		return e.JSON(status, map[string]any{
-			"code":    status,
+		return e.JSON(http.StatusBadRequest, map[string]any{
+			"code":    http.StatusBadRequest,
 			"message": ve.Message,
 			"field":   ve.Field,
 			"reason":  ve.Code,

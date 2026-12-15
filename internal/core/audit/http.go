@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -59,7 +60,7 @@ func (s *Service) handleQuery(e *core.RequestEvent) error {
 
 	res, err := s.Query(e.Request.Context(), filter)
 	if err != nil {
-		return e.InternalServerError("failed to query audit logs", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }

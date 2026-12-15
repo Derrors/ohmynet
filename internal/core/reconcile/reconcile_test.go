@@ -515,8 +515,16 @@ func TestExecutorPersistedAuditRedactsSensitiveErrors(t *testing.T) {
 			{Module: "dns", Target: "example.com", Op: reconcile.OpUpdate, Reversible: true},
 		},
 	}
-	if _, err := exec.Execute(context.Background(), "admin1", plan); err == nil {
+	if res, err := exec.Execute(context.Background(), "admin1", plan); err == nil {
 		t.Fatal("expected execute failure")
+	} else if res != nil {
+		resJSON, _ := json.Marshal(res)
+		resStr := string(resJSON)
+		for _, s := range []string{sentinelURLPass, sentinelToken, sentinelPEM} {
+			if strings.Contains(resStr, s) {
+				t.Errorf("sentinel %q leaked in reconcile.Result diagnostics: %s", s, resStr)
+			}
+		}
 	}
 
 	page, err := audSvc.Query(context.Background(), audit.QueryFilter{Action: audit.ActionReconcileExecute})

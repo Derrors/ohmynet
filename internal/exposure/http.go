@@ -292,12 +292,15 @@ func (s *Service) writeExposureError(e *core.RequestEvent, err error) error {
 	}
 	var pmErr *device.PortMappingError
 	if errors.As(err, &pmErr) {
-		status := http.StatusBadRequest
 		if pmErr.ReasonCode == device.ReasonPortMappingConflict || pmErr.ReasonCode == device.ReasonPortMappingDisabled {
-			status = http.StatusConflict
+			return e.JSON(http.StatusConflict, map[string]any{
+				"code":        http.StatusConflict,
+				"reason_code": pmErr.ReasonCode,
+				"message":     pmErr.Error(),
+			})
 		}
-		return e.JSON(status, map[string]any{
-			"code":        status,
+		return e.JSON(http.StatusBadRequest, map[string]any{
+			"code":        http.StatusBadRequest,
 			"reason_code": pmErr.ReasonCode,
 			"message":     pmErr.Error(),
 		})

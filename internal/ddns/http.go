@@ -70,7 +70,7 @@ func (s *Service) handleMeta(e *core.RequestEvent) error {
 func (s *Service) handleListProviders(e *core.RequestEvent) error {
 	items, err := s.ListProviders(e.Request.Context())
 	if err != nil {
-		return e.InternalServerError("failed to list dns providers", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"items": items})
 }
@@ -222,7 +222,7 @@ func (s *Service) handleFakeClearFault(e *core.RequestEvent) error {
 func (s *Service) handleListIPSources(e *core.RequestEvent) error {
 	items, err := s.ListIPSources()
 	if err != nil {
-		return e.InternalServerError("failed to list ip sources", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"items": items})
 }
@@ -263,7 +263,7 @@ func (s *Service) handleDeleteIPSource(e *core.RequestEvent) error {
 func (s *Service) handleListRecords(e *core.RequestEvent) error {
 	items, err := s.ListRecords()
 	if err != nil {
-		return e.InternalServerError("failed to list dns records", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"items": items})
 }

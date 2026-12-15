@@ -4,6 +4,8 @@ package reconcile
 import (
 	"context"
 	"errors"
+
+	"github.com/Derrors/ohmynet/internal/core/redact"
 )
 
 // ErrStepSkipped 可由模块在 ApplyChange 中返回，表示重检后该步骤无需执行（例如调度器发现证书已被并发续签）。
@@ -42,18 +44,53 @@ func (e *codedError) ErrorCode() string { return e.code }
 
 func (e *codedError) ErrorParams() map[string]any { return e.params }
 
-// WrapCodedError 将错误包装为携带结构化错误码与参数的 CodedError（保留 errors.Is / errors.As 链）。
+// WrapCodedError 将错误包装为携带结构化错误码与参数的 CodedError（保留 errors.Is / errors.As 链），
+// 并在写入参数前统一做凭据脱敏。
 func WrapCodedError(err error, code string, params map[string]any) error {
-	return &codedError{err: err, code: code, params: params}
+	return &codedError{err: err, code: code, params: sanitizeParams(params)}
 }
 
-// ExtractCodedError 从错误链中提取结构化错误码与参数。
+// ExtractCodedError 从错误链中提取结构化错误码与已做凭据脱敏的参数副本。
 func ExtractCodedError(err error) (string, map[string]any, bool) {
 	var ce CodedError
 	if errors.As(err, &ce) && ce.ErrorCode() != "" {
-		return ce.ErrorCode(), ce.ErrorParams(), true
+		return ce.ErrorCode(), sanitizeParams(ce.ErrorParams()), true
 	}
 	return "", nil, false
+}
+
+func sanitizeParams(params map[string]any) map[string]any {
+	if len(params) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(params))
+	for k, v := range params {
+		out[k] = sanitizeValue(v)
+	}
+	return out
+}
+
+func sanitizeValue(v any) any {
+	switch x := v.(type) {
+	case string:
+		return redact.TextWithKey(nil, x)
+	case []string:
+		cp := make([]string, len(x))
+		for i, item := range x {
+			cp[i] = redact.TextWithKey(nil, item)
+		}
+		return cp
+	case []any:
+		cp := make([]any, len(x))
+		for i, item := range x {
+			cp[i] = sanitizeValue(item)
+		}
+		return cp
+	case map[string]any:
+		return sanitizeParams(x)
+	default:
+		return v
+	}
 }
 
 const (
@@ -137,17 +174,17 @@ func withStepRecorder(ctx context.Context, rec *stepRecorder) context.Context {
 	return context.WithValue(ctx, stepRecorderKey{}, rec)
 }
 
-// AddStepWarning 在 ApplyChange 执行期间向当前 StepResult 追加一条纯文本非致命告警。
+// AddStepWarning 在 ApplyChange 执行期间向当前 StepResult 追加一条纯文本非致命告警（自动脱敏凭据）。
 func AddStepWarning(ctx context.Context, warning string) {
 	if ctx == nil || warning == "" {
 		return
 	}
 	if rec, ok := ctx.Value(stepRecorderKey{}).(*stepRecorder); ok && rec != nil {
-		rec.warnings = append(rec.warnings, warning)
+		rec.warnings = append(rec.warnings, redact.TextWithKey(nil, warning))
 	}
 }
 
-// AddStepWarningCode 在 ApplyChange 执行期间向当前 StepResult 追加一条结构化非致命告警（R3 / C11）。
+// AddStepWarningCode 在 ApplyChange 执行期间向当前 StepResult 追加一条结构化非致命告警（R3 / C11，参数自动脱敏）。
 func AddStepWarningCode(ctx context.Context, code string, params map[string]any) {
 	if ctx == nil || code == "" {
 		return
@@ -155,7 +192,7 @@ func AddStepWarningCode(ctx context.Context, code string, params map[string]any)
 	if rec, ok := ctx.Value(stepRecorderKey{}).(*stepRecorder); ok && rec != nil {
 		rec.warningCodes = append(rec.warningCodes, StepWarning{
 			Code:   code,
-			Params: params,
+			Params: sanitizeParams(params),
 		})
 	}
 }

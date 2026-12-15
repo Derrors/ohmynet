@@ -96,3 +96,42 @@ func Write5xx(e *core.RequestEvent, logger *slog.Logger, status int, code, messa
 	body["error"] = message
 	return e.JSON(status, body)
 }
+
+// WriteStd5xx 为标准 net/http Handler 提供与 Write5xx 一致的脱敏日志与通用 5xx 文本响应。
+func WriteStd5xx(w http.ResponseWriter, r *http.Request, logger *slog.Logger, status int, message string, err error) {
+	if status < http.StatusInternalServerError || status > 599 {
+		status = http.StatusInternalServerError
+	}
+	if message == "" {
+		switch status {
+		case http.StatusBadGateway:
+			message = "upstream service request failed"
+		case http.StatusServiceUnavailable:
+			message = "service temporarily unavailable"
+		default:
+			message = "internal server error"
+		}
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	method := ""
+	path := ""
+	if r != nil {
+		method = r.Method
+		if r.URL != nil {
+			path = redact.SanitizeSubRequestPath(r)
+		}
+	}
+	errText := ""
+	if err != nil {
+		errText = redact.TextWithKey(nil, err.Error())
+	}
+	logger.Error("http 5xx error",
+		"status", status,
+		"method", method,
+		"path", path,
+		"error", errText,
+	)
+	http.Error(w, message, status)
+}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 )
 
 const (
@@ -168,7 +169,7 @@ func (e *Executor) ExecuteWithOptions(ctx context.Context, actor string, p *Plan
 				continue
 			}
 			res.Steps[i].Status = StatusFailed
-			res.Steps[i].Error = err.Error()
+			res.Steps[i].Error = redact.TextWithKey(nil, err.Error())
 			if code, params, ok := ExtractCodedError(err); ok {
 				res.Steps[i].ErrorCode = code
 				res.Steps[i].ErrorParams = params
@@ -219,11 +220,12 @@ func (e *Executor) ExecuteWithOptions(ctx context.Context, actor string, p *Plan
 				Code:   "reconcile.manual_irreversible_failed",
 			})
 		} else if err := resolvedMods[failedIdx].RevertChange(rollbackCtx, c); err != nil {
+			redactedErr := redact.TextWithKey(nil, err.Error())
 			res.Steps[failedIdx].Status = StatusRevertFailed
-			res.Steps[failedIdx].RollbackError = err.Error()
+			res.Steps[failedIdx].RollbackError = redactedErr
 			ma := ManualAction{
 				Change: stripChangePayload(c),
-				Reason: fmt.Sprintf("rollback of failed step failed: %v", err),
+				Reason: fmt.Sprintf("rollback of failed step failed: %s", redactedErr),
 			}
 			if code, params, ok := ExtractCodedError(err); ok {
 				ma.Code = code
@@ -251,11 +253,12 @@ func (e *Executor) ExecuteWithOptions(ctx context.Context, actor string, p *Plan
 		}
 
 		if err := resolvedMods[idx].RevertChange(rollbackCtx, c); err != nil {
+			redactedErr := redact.TextWithKey(nil, err.Error())
 			res.Steps[idx].Status = StatusRevertFailed
-			res.Steps[idx].RollbackError = err.Error()
+			res.Steps[idx].RollbackError = redactedErr
 			ma := ManualAction{
 				Change: stripChangePayload(c),
-				Reason: fmt.Sprintf("rollback failed: %v", err),
+				Reason: fmt.Sprintf("rollback failed: %s", redactedErr),
 			}
 			if code, params, ok := ExtractCodedError(err); ok {
 				ma.Code = code

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/migrations"
@@ -1175,8 +1176,18 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 	}
 	inst, err := s.requireConsoleInstance(instanceID)
 	if err != nil {
-		status := s.statusForError(err)
-		http.Error(w, err.Error(), status)
+		switch s.statusForError(err) {
+		case http.StatusNotFound:
+			http.Error(w, err.Error(), http.StatusNotFound)
+		case http.StatusBadRequest:
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		case http.StatusConflict:
+			http.Error(w, err.Error(), http.StatusConflict)
+		case http.StatusServiceUnavailable:
+			httperr.WriteStd5xx(w, r, s.logger, http.StatusServiceUnavailable, "service temporarily unavailable", err)
+		default:
+			httperr.WriteStd5xx(w, r, s.logger, http.StatusInternalServerError, "internal server error", err)
+		}
 		return
 	}
 

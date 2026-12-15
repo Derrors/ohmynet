@@ -285,12 +285,8 @@ func redactAdapterConfigForViewer(d *DeviceDTO) {
 func (s *Service) writeDeviceError(e *core.RequestEvent, err error) error {
 	var pme *PortMappingError
 	if errors.As(err, &pme) {
-		status := http.StatusConflict
-		if pme.ReasonCode == ReasonPortMappingDisabled {
-			status = http.StatusConflict
-		}
-		return e.JSON(status, map[string]any{
-			"code":        status,
+		return e.JSON(http.StatusConflict, map[string]any{
+			"code":        http.StatusConflict,
 			"reason_code": pme.ReasonCode,
 			"message":     pme.Error(),
 		})

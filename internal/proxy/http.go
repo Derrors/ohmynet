@@ -219,11 +219,7 @@ func (s *Service) handleRefreshSource(e *core.RequestEvent) error {
 			if status >= http.StatusInternalServerError {
 				return httperr.Write5xx(e, s.logger, status, "proxy_refresh_failed", "subscription refresh failed", err, map[string]any{"result": res})
 			}
-			return e.JSON(status, map[string]any{
-				"code":    status,
-				"message": err.Error(),
-				"result":  res,
-			})
+			return s.write4xxWithExtra(e, status, err, map[string]any{"result": res})
 		}
 		return s.writeError(e, err)
 	}
@@ -498,28 +494,17 @@ func (s *Service) handleApplyPlan(e *core.RequestEvent) error {
 	if err != nil {
 		if res != nil {
 			status := s.statusForError(err)
-			if status >= http.StatusInternalServerError {
-				extra := map[string]any{"result": res}
-				if code, params, ok := reconcile.ExtractCodedError(err); ok {
-					extra["error_code"] = code
-					if len(params) > 0 {
-						extra["error_params"] = params
-					}
+			extra := map[string]any{"result": res}
+			if code, params, ok := reconcile.ExtractCodedError(err); ok {
+				extra["error_code"] = code
+				if len(params) > 0 {
+					extra["error_params"] = params
 				}
+			}
+			if status >= http.StatusInternalServerError {
 				return httperr.Write5xx(e, s.logger, status, "proxy_apply_failed", "proxy apply operation failed", err, extra)
 			}
-			out := map[string]any{
-				"code":    status,
-				"message": err.Error(),
-				"result":  res,
-			}
-			if code, params, ok := reconcile.ExtractCodedError(err); ok {
-				out["error_code"] = code
-				if len(params) > 0 {
-					out["error_params"] = params
-				}
-			}
-			return e.JSON(status, out)
+			return s.write4xxWithExtra(e, status, err, extra)
 		}
 		return s.writeError(e, err)
 	}
@@ -607,7 +592,7 @@ func (s *Service) writeError(e *core.RequestEvent, err error) error {
 		})
 	case http.StatusConflict:
 		body := map[string]any{
-			"code":    status,
+			"code":    http.StatusConflict,
 			"message": err.Error(),
 		}
 		if code, params, ok := reconcile.ExtractCodedError(err); ok {
@@ -616,7 +601,7 @@ func (s *Service) writeError(e *core.RequestEvent, err error) error {
 				body["error_params"] = params
 			}
 		}
-		return e.JSON(status, body)
+		return e.JSON(http.StatusConflict, body)
 	case http.StatusBadGateway, http.StatusServiceUnavailable:
 		var extra map[string]any
 		if code, params, ok := reconcile.ExtractCodedError(err); ok {
@@ -629,6 +614,27 @@ func (s *Service) writeError(e *core.RequestEvent, err error) error {
 			return httperr.Write5xx(e, s.logger, http.StatusBadGateway, httperr.CodeBadGateway, "upstream proxy operation failed", err, extra)
 		}
 		return httperr.Write5xx(e, s.logger, http.StatusServiceUnavailable, httperr.CodeServiceUnavailable, "proxy service temporarily unavailable", err, extra)
+	default:
+		return httperr.WriteInternal(e, s.logger, err)
+	}
+}
+
+func (s *Service) write4xxWithExtra(e *core.RequestEvent, status int, err error, extra map[string]any) error {
+	body := make(map[string]any, len(extra)+2)
+	for k, v := range extra {
+		body[k] = v
+	}
+	body["code"] = status
+	body["message"] = err.Error()
+	switch status {
+	case http.StatusBadRequest:
+		return e.JSON(http.StatusBadRequest, body)
+	case http.StatusNotFound:
+		return e.JSON(http.StatusNotFound, body)
+	case http.StatusConflict:
+		return e.JSON(http.StatusConflict, body)
+	case http.StatusTooManyRequests:
+		return e.JSON(http.StatusTooManyRequests, body)
 	default:
 		return httperr.WriteInternal(e, s.logger, err)
 	}
