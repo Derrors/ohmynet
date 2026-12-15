@@ -692,6 +692,38 @@ func (m *Manager) LocalAllIPs() ([]netip.Addr, error) {
 	return out, nil
 }
 
+// IsLocalHostIP 判断 addr 是否为本机地址（回环地址、未指定地址或实时枚举的本机任一网卡地址）。
+// 直接读取底层 SysNet 实时接口信息，不走出口缓存，避免网卡地址变化后误判。
+func (m *Manager) IsLocalHostIP(addr netip.Addr) (bool, error) {
+	if !addr.IsValid() {
+		return false, nil
+	}
+	norm := addr.Unmap()
+	if norm.Zone() != "" {
+		norm = norm.WithZone("")
+	}
+	if norm.IsLoopback() || norm.IsUnspecified() {
+		return true, nil
+	}
+	if m == nil || m.sys == nil {
+		return false, nil
+	}
+	localIPs, err := m.LocalAllIPs()
+	if err != nil {
+		return false, err
+	}
+	for _, localIP := range localIPs {
+		ip := localIP.Unmap()
+		if ip.Zone() != "" {
+			ip = ip.WithZone("")
+		}
+		if ip == norm {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClientOptions) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {

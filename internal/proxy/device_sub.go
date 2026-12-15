@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -33,6 +34,8 @@ const (
 	subMaxFailsPerIPPerMin = 10
 	subBanDuration         = 10 * time.Minute
 	subRateLimiterMaxKeys  = 4096
+	subLocalWarnWindow     = 1 * time.Minute
+	subLocalWarnMaxKeys    = 256
 	subAuditMaxUARunes     = 64
 
 	// nasConfigDriftWarningMessage 为 A3 指定的外部漂移预览告警文案。
@@ -40,8 +43,9 @@ const (
 )
 
 var (
-	subNotFoundBody    = []byte("not found\n")
-	subRateLimitedBody = []byte("too many requests\n")
+	subNotFoundBody            = []byte("not found\n")
+	subRateLimitedBody         = []byte("too many requests\n")
+	subForbiddenDirectOnlyBody = []byte("forbidden: device subscription only accepts direct LAN connections\n")
 )
 
 // DeviceSubscriptionDTO 为管理端返回的设备订阅视图（绝不含 token_hash 或明文 token，D7）。
@@ -903,10 +907,13 @@ func (s *Service) PreviewDeviceSubscription(ctx context.Context, subID string, o
 // 公开订阅下发 GET /sub/{token}（§3.4 / D6 / D7 / A3 / A4）
 // -----------------------------------------------------------------------------
 
-// ServeSubInvalidPath 处理发往 /sub/* 的非规范路径（如 /sub/<t>/extra、/SUB/<t>、/%73ub/<t>、/sub%2F<t>），
-// 计入来源 IP 失败限速并返回与未知 token 完全相同的 404 响应（A4）。
+// ServeSubInvalidPath 处理发往 /sub/* 的非规范路径（如 /sub/<t>/extra、/SUB/<t>、/%73ub/<t>、/sub%2F<t>）：
+// 本机转发或非直连对端在解析与限速前直接拒绝；其余直连来源计入失败限速并返回与未知 token 相同的 404。
 func (s *Service) ServeSubInvalidPath(w http.ResponseWriter, r *http.Request) {
 	now := s.now().UTC()
+	if s.rejectIfNonDirectSubPeer(w, r, now) {
+		return
+	}
 	clientIP := extractDirectRemoteIP(r)
 	if banned, retryAfter := s.subLimit.isBanned(clientIP, now); banned {
 		writeSubRateLimited(w, retryAfter)
@@ -920,11 +927,15 @@ func (s *Service) ServeSubInvalidPath(w http.ResponseWriter, r *http.Request) {
 }
 
 // ServeDeviceSubscription 处理 GET /sub/{token}：
-//   - 无需会话认证，忽略 Host 与 X-Forwarded-*（D6 / §3.4）；
+//   - 仅接受局域网设备直连：TCP 对端为回环、本机任一网卡实时地址或非有效 IP（含进程内转发）时一律 403 拒绝，
+//     不解析 token、不计入失败限速，并按来源去重告警；绝不读取 X-Forwarded-* 等客户端可控头；
 //   - 未知、禁用、非 full 模式或无已部署记录一律返回逐字节相同的 404，并计入每 IP 10次/分 -> 429 持续 10 分钟的限速；
-//   - 绝不在任何日志、审计或错误中记录 token 明文（D7 / A4）。
+//   - 绝不在任何日志、审计或错误中记录 token 明文。
 func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request, rawToken string) {
 	now := s.now().UTC()
+	if s.rejectIfNonDirectSubPeer(w, r, now) {
+		return
+	}
 	clientIP := extractDirectRemoteIP(r)
 
 	if banned, retryAfter := s.subLimit.isBanned(clientIP, now); banned {
@@ -1111,6 +1122,116 @@ func writeSubRateLimited(w http.ResponseWriter, retryAfterSec int) {
 	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
 	w.WriteHeader(http.StatusTooManyRequests)
 	_, _ = w.Write(subRateLimitedBody)
+}
+
+func writeSubForbiddenDirectOnly(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = w.Write(subForbiddenDirectOnlyBody)
+}
+
+// rejectIfNonDirectSubPeer 仅依据 TCP RemoteAddr 判定请求是否来自本机或非直连转发路径。
+// 不读取任何 X-Forwarded-* 头；命中时返回 403、跳过 token 解析与失败限速，并写入去重告警日志。
+func (s *Service) rejectIfNonDirectSubPeer(w http.ResponseWriter, r *http.Request, now time.Time) bool {
+	peerRaw := extractDirectRemoteIP(r)
+	addr, err := netip.ParseAddr(peerRaw)
+	if err != nil || !addr.IsValid() {
+		s.logRejectedSubPeer(peerRaw, "non_tcp_or_missing_peer", nil, now)
+		writeSubForbiddenDirectOnly(w)
+		return true
+	}
+	norm := addr.Unmap()
+	if norm.Zone() != "" {
+		norm = norm.WithZone("")
+	}
+	if norm.IsLoopback() || norm.IsUnspecified() {
+		s.logRejectedSubPeer(norm.String(), "loopback_or_unspecified", nil, now)
+		writeSubForbiddenDirectOnly(w)
+		return true
+	}
+	if s.netMgr != nil {
+		isLocal, lookupErr := s.netMgr.IsLocalHostIP(norm)
+		if lookupErr != nil {
+			s.logRejectedSubPeer(norm.String(), "local_interface_lookup_failed", lookupErr, now)
+			writeSubForbiddenDirectOnly(w)
+			return true
+		}
+		if isLocal {
+			s.logRejectedSubPeer(norm.String(), "local_interface_ip", nil, now)
+			writeSubForbiddenDirectOnly(w)
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) logRejectedSubPeer(peerKey, reason string, lookupErr error, now time.Time) {
+	if s.logger == nil {
+		return
+	}
+	if s.subLocalWarn != nil && !s.subLocalWarn.shouldLog(peerKey+"|"+reason, now) {
+		return
+	}
+	if lookupErr != nil {
+		s.logger.Warn("rejected non-direct device subscription request",
+			"peer_ip", peerKey,
+			"reason", reason,
+			"path", redact.SubRedactedPath,
+			"error", lookupErr,
+		)
+		return
+	}
+	s.logger.Warn("rejected non-direct device subscription request",
+		"peer_ip", peerKey,
+		"reason", reason,
+		"path", redact.SubRedactedPath,
+	)
+}
+
+type subLocalWarnDeduper struct {
+	mu       sync.Mutex
+	window   time.Duration
+	maxKeys  int
+	lastSeen map[string]time.Time
+}
+
+func newSubLocalWarnDeduper(window time.Duration, maxKeys int) *subLocalWarnDeduper {
+	if window <= 0 {
+		window = subLocalWarnWindow
+	}
+	if maxKeys <= 0 {
+		maxKeys = subLocalWarnMaxKeys
+	}
+	return &subLocalWarnDeduper{
+		window:   window,
+		maxKeys:  maxKeys,
+		lastSeen: make(map[string]time.Time),
+	}
+}
+
+func (d *subLocalWarnDeduper) shouldLog(key string, now time.Time) bool {
+	if key == "" {
+		key = "unknown"
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if prev, ok := d.lastSeen[key]; ok && now.Sub(prev) < d.window {
+		return false
+	}
+	if len(d.lastSeen) >= d.maxKeys {
+		cutoff := now.Add(-d.window)
+		for k, ts := range d.lastSeen {
+			if ts.Before(cutoff) {
+				delete(d.lastSeen, k)
+			}
+		}
+		if len(d.lastSeen) >= d.maxKeys {
+			d.lastSeen = make(map[string]time.Time)
+		}
+	}
+	d.lastSeen[key] = now
+	return true
 }
 
 func extractDirectRemoteIP(r *http.Request) string {

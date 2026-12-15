@@ -36,7 +36,7 @@
 </p>
 
 - **One Exposure instead of six tools.** Publish a local service through `frp`, `ipv6`, `hybrid`, UPnP `port_forward`, or `auto`. `ohmynet` coordinates DDNS (Cloudflare / Aliyun), ACME DNS-01 TLS certificates, embedded `frpc`, `ingress` reverse proxy, and `mihomo` bypass rules in one atomic plan.
-- **Full `mihomo` takeover & per-device subscriptions.** Manage subscriptions, node deduplication, policy groups, and rules; preview redacted YAML diffs before atomic apply/rollback; switch nodes and stream logs live; serve per-device `/sub/{token}` links with rotatable tokens.
+- **Full `mihomo` takeover & per-device subscriptions.** Manage subscriptions, node deduplication, policy groups, and rules; preview redacted YAML diffs before atomic apply/rollback; switch nodes and stream logs live; serve per-device `/sub/{token}` links with rotatable tokens (direct LAN connections only).
 - **Traffic & link diagnostics that tell you *where* it broke.** Collect outbound traffic (from `mihomo`) and inbound traffic (from `ingress` + embedded `frpc`) in a standalone `traffic.db` without ever persisting visitor IPs. Run periodic direct-vs-proxy link probes to separate ISP faults from proxy or `frp` issues, alongside LAN device discovery and read-only ONT topology.
 - **Immune to proxy TUN & fake-ip loops.** Every outbound probe, DDNS update, ACME call, `frp` tunnel, and agent connection routes through `netx` bound directly to the physical NIC and custom DNS — enforced by compile-time Go AST guards.
 - **Preview before apply, rollback on failure.** Every state-mutating workflow runs through the declarative `Reconciler` (`Preview → Apply → Auto-Rollback`) with AES-256-GCM encrypted secrets, encrypted config snapshots, and an immutable audit log.
@@ -52,7 +52,7 @@
 | No router flashing or ONT cracking | ✅ | ✅ | ❌ | ✅ |
 | Coordinated DDNS + TLS + frp + IPv6 + UPnP | ✅ one Exposure | ❌ manual wiring | ⚠️ separate plugins | ⚠️ TLS + proxy only |
 | Physical-NIC egress (immune to TUN / fake-ip) | ✅ AST-enforced | ❌ breaks under TUN | ⚠️ manual policy routing | ❌ |
-| `mihomo` config takeover + per-device `/sub` | ✅ | ❌ | ⚠️ partial | ❌ |
+| `mihomo` config takeover + per-device `/sub` (LAN direct) | ✅ | ❌ | ⚠️ partial | ❌ |
 | Outbound + inbound traffic & link fault isolation | ✅ | ⚠️ outbound only | ⚠️ coarse stats | ❌ |
 | Preview diff, auto-rollback & audit log | ✅ | ❌ | ❌ | ❌ |
 | Scoped read-only MCP server for AI clients | ✅ 15 tools | ❌ | ❌ | ❌ |

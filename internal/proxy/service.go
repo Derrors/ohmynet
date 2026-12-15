@@ -126,6 +126,7 @@ type ServiceConfig struct {
 type Service struct {
 	app                 core.App
 	masterKey           *secret.MasterKey
+	netMgr              *netx.Manager
 	redactKey           []byte
 	secrets             SecretStore
 	audit               audit.Recorder
@@ -142,6 +143,7 @@ type Service struct {
 
 	console                *consoleState
 	subLimit               *subFailRateLimiter
+	subLocalWarn           *subLocalWarnDeduper
 	subCache               *deviceSubCache
 	subPanic               func()              // 仅供 A4 内部单测注入 /sub/ handler panic 验证脱敏恢复
 	beforeSaveDeployedHook func(instID string) // 仅供 M3 内部单测注入 Apply 与自动应用交错同步点
@@ -189,6 +191,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return &Service{
 		app:                 cfg.App,
 		masterKey:           cfg.MasterKey,
+		netMgr:              cfg.NetMgr,
 		redactKey:           DeriveRedactHMACKey(cfg.MasterKey),
 		secrets:             cfg.Secrets,
 		audit:               cfg.Audit,
@@ -204,6 +207,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		now:                 nowFn,
 		console:             newConsoleState(cfg.UserLookup, nowFn),
 		subLimit:            newSubFailRateLimiter(subRateLimiterMaxKeys),
+		subLocalWarn:        newSubLocalWarnDeduper(subLocalWarnWindow, subLocalWarnMaxKeys),
 		subCache:            newDeviceSubCache(deviceSubCacheMaxEntries, deviceSubCacheMaxBytes),
 		instLocks:           make(map[string]*sync.Mutex),
 		dirtyInst:           make(map[string]bool),
