@@ -815,8 +815,7 @@ func (v *InstanceView) MergeRuleDomains(rule string, base []DomainStats, limit i
 		return base
 	}
 	return mergeDomainMapWithTopK(v.inst.domains, base, limit, false, func(d *domainDelta) bool {
-		_, ok := d.rules[rule]
-		return ok
+		return d.rules.has(rule)
 	})
 }
 
@@ -826,8 +825,7 @@ func (v *InstanceView) MergeRuleIPs(rule string, base []IPStats, limit int) []IP
 		return base
 	}
 	return mergeIPMapWithTopK(v.inst.ips, base, limit, false, false, func(d *ipDelta) bool {
-		_, ok := d.rules[rule]
-		return ok
+		return d.rules.has(rule)
 	})
 }
 
@@ -1062,11 +1060,11 @@ func matchesOwnDomainSet(domain string, set map[string]struct{}) bool {
 	return ok
 }
 
-func setMatchesChain(chains map[string]int64, target string) bool {
+func setMatchesChain(chains cappedRefSet, target string) bool {
 	if target == "" {
 		return true
 	}
-	for full := range chains {
+	for full := range chains.entries {
 		if full == target || strings.HasPrefix(full, target+normalize.ChainSeparator) {
 			return true
 		}
@@ -1074,26 +1072,26 @@ func setMatchesChain(chains map[string]int64, target string) bool {
 	return false
 }
 
-func setToSlice(m map[string]int64) []string {
-	if len(m) == 0 {
+func setToSlice(m cappedRefSet) []string {
+	if len(m.entries) == 0 {
 		return []string{}
 	}
-	out := make([]string, 0, len(m))
-	for k := range m {
+	out := make([]string, 0, len(m.entries))
+	for k := range m.entries {
 		out = append(out, k)
 	}
 	sort.Strings(out)
 	return out
 }
 
-func mergeStringSet(existing []string, extra map[string]int64) []string {
-	seen := make(map[string]struct{}, len(existing)+len(extra))
+func mergeStringSet(existing []string, extra cappedRefSet) []string {
+	seen := make(map[string]struct{}, len(existing)+len(extra.entries))
 	for _, s := range existing {
 		if s != "" {
 			seen[s] = struct{}{}
 		}
 	}
-	for s := range extra {
+	for s := range extra.entries {
 		if s != "" {
 			seen[s] = struct{}{}
 		}
@@ -1124,14 +1122,14 @@ func matchesIPSearch(ip string, domains []string, search string) bool {
 	return false
 }
 
-func matchesIPSearchSet(ip string, domains map[string]int64, search string) bool {
+func matchesIPSearchSet(ip string, domains cappedRefSet, search string) bool {
 	if search == "" {
 		return true
 	}
 	if strings.Contains(strings.ToLower(ip), search) {
 		return true
 	}
-	for d := range domains {
+	for d := range domains.entries {
 		if strings.Contains(strings.ToLower(d), search) {
 			return true
 		}

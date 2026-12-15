@@ -2,14 +2,8 @@
 
 package frpengine
 
-import (
-	"fmt"
-	"os"
-)
+import "os"
 
-func logFileIdentity(fi os.FileInfo) string {
-	if fi == nil {
-		return "0"
-	}
-	return fmt.Sprintf("t%x", fi.ModTime().UnixNano())
+func logFileIdentity(_ os.FileInfo) string {
+	return "0"
 }

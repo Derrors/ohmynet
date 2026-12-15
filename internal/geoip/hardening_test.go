@@ -878,3 +878,129 @@ func TestGeoIPDownloadSingleflightIgnoresNonDownloadConfigUpdates(t *testing.T) 
 		t.Fatalf("non-download config update must not trigger duplicate MMDB download, got hits=%d want 1", got)
 	}
 }
+
+type mutableTestSecretStore struct {
+	mu     sync.RWMutex
+	values map[string]string
+}
+
+func (s *mutableTestSecretStore) Resolve(_ context.Context, id string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	v, ok := s.values[id]
+	if !ok {
+		return "", errors.New("secret not found")
+	}
+	return v, nil
+}
+
+func (s *mutableTestSecretStore) Set(id, val string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.values[id] = val
+}
+
+func TestGeoIPConcurrentDownloadTriggersRedownloadWhenLicenseKeyValueChanges(t *testing.T) {
+	cityTar := buildMinimalMMDBTarGz(t, "GeoLite2-City.mmdb")
+	asnTar := buildMinimalMMDBTarGz(t, "GeoLite2-ASN.mmdb")
+	shaHex := func(b []byte) string {
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:])
+	}
+
+	enteredOld := make(chan struct{})
+	releaseOld := make(chan struct{})
+	joinedCh := make(chan struct{}, 1)
+
+	var (
+		mu             sync.Mutex
+		seenPassesCity []string
+	)
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, pass, _ := r.BasicAuth()
+		suffix := r.URL.Query().Get("suffix")
+		switch {
+		case strings.Contains(r.URL.Path, "GeoLite2-City") && suffix == "tar.gz.sha256":
+			_, _ = w.Write([]byte(shaHex(cityTar) + "  GeoLite2-City.tar.gz\n"))
+		case strings.Contains(r.URL.Path, "GeoLite2-City") && suffix == "tar.gz":
+			mu.Lock()
+			seenPassesCity = append(seenPassesCity, pass)
+			firstOld := pass == "old-license-value" && len(seenPassesCity) == 1
+			mu.Unlock()
+			if firstOld {
+				close(enteredOld)
+				<-releaseOld
+				http.Error(w, "unauthorized old key", http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write(cityTar)
+		case strings.Contains(r.URL.Path, "GeoLite2-ASN") && suffix == "tar.gz.sha256":
+			_, _ = w.Write([]byte(shaHex(asnTar) + "  GeoLite2-ASN.tar.gz\n"))
+		case strings.Contains(r.URL.Path, "GeoLite2-ASN") && suffix == "tar.gz":
+			_, _ = w.Write(asnTar)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsSrv.Close()
+
+	secrets := &mutableTestSecretStore{values: map[string]string{"sec-mm-rotate": "old-license-value"}}
+	svc := NewService(ServiceOptions{
+		Config: Config{
+			Mode:                      ModeLocal,
+			MMDBDir:                   t.TempDir(),
+			DownloadSource:            DownloadSourceMaxMind,
+			MaxMindAccountID:          "123456",
+			MaxMindLicenseKeySecretID: "sec-mm-rotate",
+		},
+		NetMgr:         newHardeningNetMgr(),
+		Secrets:        secrets,
+		MaxMindBaseURL: tlsSrv.URL,
+	})
+	svc.SetCheckTargetIPForTest(func(netip.Addr) error { return nil })
+	svc.SetRootCAsForTest(certPoolForServer(tlsSrv))
+	svc.testOnDownloadJoin = func() {
+		select {
+		case joinedCh <- struct{}{}:
+		default:
+		}
+	}
+	defer svc.Close()
+
+	err1 := make(chan error, 1)
+	go func() {
+		_, err := svc.DownloadMMDB(context.Background())
+		err1 <- err
+	}()
+	<-enteredOld
+
+	// 保持同一个密钥 ID 不变，仅更新密钥库中的许可证值，再触发第二次 DownloadMMDB。
+	secrets.Set("sec-mm-rotate", "new-license-value")
+	svc.UpdateConfig(svc.Config())
+
+	err2 := make(chan error, 1)
+	go func() {
+		_, err := svc.DownloadMMDB(context.Background())
+		err2 <- err
+	}()
+	select {
+	case <-joinedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second DownloadMMDB to join in-flight call")
+	}
+	close(releaseOld)
+
+	if e1 := <-err1; e1 == nil {
+		t.Fatalf("expected first download with old license key to fail with 401")
+	}
+	if e2 := <-err2; e2 != nil {
+		t.Fatalf("expected second download after license key value rotation to re-download and succeed, got: %v", e2)
+	}
+
+	mu.Lock()
+	gotPasses := append([]string(nil), seenPassesCity...)
+	mu.Unlock()
+	if len(gotPasses) != 2 || gotPasses[0] != "old-license-value" || gotPasses[1] != "new-license-value" {
+		t.Fatalf("expected City downloaded with old then new license key, got %v", gotPasses)
+	}
+}

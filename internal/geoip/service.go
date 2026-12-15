@@ -82,10 +82,12 @@ type unknownCacheEntry struct {
 }
 
 type downloadCall struct {
-	done chan struct{}
-	gen  uint64
-	res  *DownloadResult
-	err  error
+	done       chan struct{}
+	gen        uint64
+	hasSecret  bool
+	secretHash [32]byte
+	res        *DownloadResult
+	err        error
 }
 
 // Service 提供线程安全的 GeoIP 解析服务（支持 local / local_first / online 三种模式）。

@@ -36,16 +36,57 @@ type DownloadResult struct {
 	Skipped []string `json:"skipped,omitempty"`
 }
 
+func (s *Service) resolveMaxMindLicense(ctx context.Context, cfg Config) (string, [32]byte, error) {
+	accountID := strings.TrimSpace(cfg.MaxMindAccountID)
+	secID := strings.TrimSpace(cfg.MaxMindLicenseKeySecretID)
+	if accountID == "" || secID == "" {
+		return "", [32]byte{}, errors.New("maxmind download requires account_id and license_key secret")
+	}
+	if s.secrets == nil {
+		return "", [32]byte{}, errors.New("secret store unavailable")
+	}
+	if getter, ok := s.secrets.(interface {
+		Get(ctx context.Context, id string) (*secret.Metadata, error)
+	}); ok {
+		meta, err := getter.Get(ctx, secID)
+		if err != nil || meta == nil {
+			return "", [32]byte{}, fmt.Errorf("lookup maxmind license secret: %w", err)
+		}
+		if !secret.IsKindAllowedForModule(ModuleName, meta.Kind) {
+			return "", [32]byte{}, secret.ScopeMismatchError(ModuleName, secID, meta.Kind)
+		}
+	}
+	licenseKey, err := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), secID)
+	if err != nil {
+		return "", [32]byte{}, fmt.Errorf("resolve maxmind license key: %w", err)
+	}
+	return licenseKey, sha256.Sum256([]byte(licenseKey)), nil
+}
+
 // DownloadMMDB 根据配置从 MaxMind 官方接口或自定义 URL 下载 MMDB，
 // 先写入临时文件并通过 maxminddb.Open 校验后原子替换，最后触发热加载。
 // 并发调用共享同一次在途下载（单飞互斥），且整轮下载受整体截止时间约束；
-// 若在途期间配置发生变化，后续调用方会等待当前下载结束后按新配置重新发起下载。
+// 若在途期间配置或密钥库中的许可证值发生变化，后续调用方会等待当前下载结束后按新配置重新发起下载。
 func (s *Service) DownloadMMDB(ctx context.Context) (*DownloadResult, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		cfg, wantGen := s.configSnapshot()
+
+		var (
+			licenseKey     string
+			wantHasSecret  bool
+			wantSecretHash [32]byte
+		)
+		if cfg.DownloadSource != DownloadSourceCustom {
+			var err error
+			licenseKey, wantSecretHash, err = s.resolveMaxMindLicense(ctx, cfg)
+			if err != nil {
+				return nil, err
+			}
+			wantHasSecret = true
+		}
 
 		s.downloadMu.Lock()
 		if s.downloadClosed {
@@ -55,10 +96,15 @@ func (s *Service) DownloadMMDB(ctx context.Context) (*DownloadResult, error) {
 		call := s.downloadInflight
 		var joinHook func()
 		if call == nil {
-			call = &downloadCall{done: make(chan struct{}), gen: wantGen}
+			call = &downloadCall{
+				done:       make(chan struct{}),
+				gen:        wantGen,
+				hasSecret:  wantHasSecret,
+				secretHash: wantSecretHash,
+			}
 			s.downloadInflight = call
 			s.workerWG.Add(1)
-			go func(c *downloadCall, runCfg Config) {
+			go func(c *downloadCall, runCfg Config, runLicenseKey string) {
 				defer s.workerWG.Done()
 				timeout := s.downloadTimeout
 				if timeout <= 0 {
@@ -67,7 +113,7 @@ func (s *Service) DownloadMMDB(ctx context.Context) (*DownloadResult, error) {
 				dlCtx, cancel := context.WithTimeout(s.workerCtx, timeout)
 				defer cancel()
 
-				res, err := s.executeDownloadMMDB(dlCtx, runCfg)
+				res, err := s.executeDownloadMMDB(dlCtx, runCfg, runLicenseKey)
 				c.res = res
 				c.err = err
 
@@ -77,7 +123,7 @@ func (s *Service) DownloadMMDB(ctx context.Context) (*DownloadResult, error) {
 				}
 				s.downloadMu.Unlock()
 				close(c.done)
-			}(call, cfg)
+			}(call, cfg, licenseKey)
 		} else {
 			joinHook = s.testOnDownloadJoin
 		}
@@ -88,7 +134,7 @@ func (s *Service) DownloadMMDB(ctx context.Context) (*DownloadResult, error) {
 
 		select {
 		case <-call.done:
-			if call.gen < wantGen {
+			if call.gen < wantGen || call.hasSecret != wantHasSecret || call.secretHash != wantSecretHash {
 				continue
 			}
 			return cloneDownloadResult(call.res), call.err
@@ -112,7 +158,7 @@ func cloneDownloadResult(src *DownloadResult) *DownloadResult {
 	return out
 }
 
-func (s *Service) executeDownloadMMDB(ctx context.Context, cfg Config) (*DownloadResult, error) {
+func (s *Service) executeDownloadMMDB(ctx context.Context, cfg Config, resolvedLicenseKey string) (*DownloadResult, error) {
 	if cfg.MMDBDir == "" {
 		return nil, errors.New("geoip mmdb directory is not configured")
 	}
@@ -147,27 +193,13 @@ func (s *Service) executeDownloadMMDB(ctx context.Context, cfg Config) (*Downloa
 		}
 	default: // DownloadSourceMaxMind
 		accountID := strings.TrimSpace(cfg.MaxMindAccountID)
-		secID := strings.TrimSpace(cfg.MaxMindLicenseKeySecretID)
-		if accountID == "" || secID == "" {
-			return nil, errors.New("maxmind download requires account_id and license_key secret")
-		}
-		if s.secrets == nil {
-			return nil, errors.New("secret store unavailable")
-		}
-		if getter, ok := s.secrets.(interface {
-			Get(ctx context.Context, id string) (*secret.Metadata, error)
-		}); ok {
-			meta, err := getter.Get(ctx, secID)
-			if err != nil || meta == nil {
-				return nil, fmt.Errorf("lookup maxmind license secret: %w", err)
+		licenseKey := resolvedLicenseKey
+		if licenseKey == "" {
+			var err error
+			licenseKey, _, err = s.resolveMaxMindLicense(ctx, cfg)
+			if err != nil {
+				return nil, err
 			}
-			if !secret.IsKindAllowedForModule(ModuleName, meta.Kind) {
-				return nil, secret.ScopeMismatchError(ModuleName, secID, meta.Kind)
-			}
-		}
-		licenseKey, err := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), secID)
-		if err != nil {
-			return nil, fmt.Errorf("resolve maxmind license key: %w", err)
 		}
 		base := strings.TrimRight(s.maxMindBaseURL, "/")
 		httpsOnly := false

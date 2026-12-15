@@ -1158,3 +1158,41 @@ func TestLoadSettingsSanitizeWarnsOncePerConfigAndRedactsEchoURL(t *testing.T) {
 		t.Fatalf("expected 2 total WARN logs after config changed, got %d:\n%s", count2, logs2)
 	}
 }
+
+func TestValidateAndNormalizeSettingsRedactsDNSUpstreamURLs(t *testing.T) {
+	const (
+		dnsPass   = "SENTINEL_DNS_URL_PASS"
+		dnsTok    = "SENTINEL_DNS_URL_TOKEN"
+		proxyPass = "SENTINEL_PROXY_URL_PASS"
+		proxyKey  = "SENTINEL_PROXY_URL_KEY"
+	)
+
+	cfg := netdiag.DefaultSettings()
+	cfg.DNSUpstreams = []string{
+		"https://admin:" + dnsPass + "@dns.example.com/dns-query?token=" + dnsTok,
+	}
+	_, _, err := netdiag.ValidateAndNormalizeSettings(cfg)
+	if err == nil {
+		t.Fatal("expected error for URL-formatted dns_upstreams")
+	}
+	if !errors.Is(err, netdiag.ErrInvalidSettings) {
+		t.Fatalf("expected ErrInvalidSettings, got: %v", err)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, dnsPass) || strings.Contains(msg, dnsTok) {
+		t.Fatalf("ValidateAndNormalizeSettings leaked DNS upstream URL credentials/query: %s", msg)
+	}
+	if !strings.Contains(msg, "dns.example.com") {
+		t.Fatalf("expected redacted DNS upstream host preserved for diagnostics, got: %s", msg)
+	}
+
+	linkCfg := netdiag.DefaultLinkSettings()
+	linkCfg.ProxyURL = "http://user:" + proxyPass + "@proxy.example.com:7890?key=" + proxyKey
+	_, err = netdiag.ValidateAndNormalizeLinkSettings(linkCfg)
+	if err == nil {
+		t.Fatal("expected error for non-loopback proxy_url")
+	}
+	if strings.Contains(err.Error(), proxyPass) || strings.Contains(err.Error(), proxyKey) {
+		t.Fatalf("ValidateAndNormalizeLinkSettings leaked proxy URL credentials/query: %s", err.Error())
+	}
+}

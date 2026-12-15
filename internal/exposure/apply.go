@@ -571,6 +571,12 @@ func (s *Service) finalizeJobRecord(jobID, status string, res *reconcile.Result,
 func (s *Service) recordStartupRecoveryJob(exposureID, planID, status string, res *reconcile.Result, recoveryState, errMsg, startedAt, finishedAt string) {
 	jobCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
 	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("lookup exposure_jobs collection for startup recovery job failed",
+				"exposure_id", exposureID,
+				"error", err,
+			)
+		}
 		return
 	}
 	if strings.TrimSpace(planID) == "" {
@@ -586,7 +592,14 @@ func (s *Service) recordStartupRecoveryJob(exposureID, planID, status string, re
 	rec.Set("actor", SystemActorExposure)
 	rec.Set("started_at", startedAt)
 	rec.Set("finished_at", finishedAt)
-	_ = s.app.Save(rec)
+	if err := s.app.Save(rec); err != nil && s.logger != nil {
+		s.logger.Warn("save startup recovery exposure job failed",
+			"exposure_id", exposureID,
+			"plan_id", planID,
+			"status", status,
+			"error", err,
+		)
+	}
 }
 
 func isPortMappingDisabledError(err error) bool {

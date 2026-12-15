@@ -74,9 +74,9 @@ type domainDelta struct {
 	totalDownload    int64
 	totalConnections int64
 	lastSeen         string
-	ips              map[string]int64
-	rules            map[string]int64
-	chains           map[string]int64
+	ips              cappedRefSet
+	rules            cappedRefSet
+	chains           cappedRefSet
 }
 
 type ipDelta struct {
@@ -85,9 +85,9 @@ type ipDelta struct {
 	totalDownload    int64
 	totalConnections int64
 	lastSeen         string
-	domains          map[string]int64
-	chains           map[string]int64
-	rules            map[string]int64
+	domains          cappedRefSet
+	chains           cappedRefSet
+	rules            cappedRefSet
 }
 
 type trafficEpoch struct {
@@ -272,21 +272,16 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 		dd := inst.domains[meta.Domain]
 		isNew := dd == nil
 		if isNew {
-			dd = &domainDelta{
-				domain: meta.Domain,
-				ips:    make(map[string]int64),
-				rules:  make(map[string]int64),
-				chains: make(map[string]int64),
-			}
+			dd = &domainDelta{domain: meta.Domain}
 			inst.domains[meta.Domain] = dd
 		}
 		dd.totalUpload += meta.Upload
 		dd.totalDownload += meta.Download
 		dd.totalConnections += connections
 		dd.lastSeen = iso
-		addCappedRefSet(dd.ips, meta.IP, weight, lim.maxNestedSetEntries)
-		addCappedRefSet(dd.rules, ruleName, weight, lim.maxNestedSetEntries)
-		addCappedRefSet(dd.chains, fullChain, weight, lim.maxNestedSetEntries)
+		dd.ips.add(meta.IP, weight, lim.maxNestedSetEntries)
+		dd.rules.add(ruleName, weight, lim.maxNestedSetEntries)
+		dd.chains.add(fullChain, weight, lim.maxNestedSetEntries)
 		if isNew && len(inst.domains) > lim.maxDomains {
 			evictMap(inst.domains, lim.maxDomains, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
 		}
@@ -297,21 +292,16 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 		id := inst.ips[meta.IP]
 		isNew := id == nil
 		if isNew {
-			id = &ipDelta{
-				ip:      meta.IP,
-				domains: make(map[string]int64),
-				chains:  make(map[string]int64),
-				rules:   make(map[string]int64),
-			}
+			id = &ipDelta{ip: meta.IP}
 			inst.ips[meta.IP] = id
 		}
 		id.totalUpload += meta.Upload
 		id.totalDownload += meta.Download
 		id.totalConnections += connections
 		id.lastSeen = iso
-		addCappedRefSet(id.domains, meta.Domain, weight, lim.maxNestedSetEntries)
-		addCappedRefSet(id.chains, fullChain, weight, lim.maxNestedSetEntries)
-		addCappedRefSet(id.rules, ruleName, weight, lim.maxNestedSetEntries)
+		id.domains.add(meta.Domain, weight, lim.maxNestedSetEntries)
+		id.chains.add(fullChain, weight, lim.maxNestedSetEntries)
+		id.rules.add(ruleName, weight, lim.maxNestedSetEntries)
 		if isNew && len(inst.ips) > lim.maxIPs {
 			evictMap(inst.ips, lim.maxIPs, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
 		}
@@ -391,12 +381,7 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 			dd := sub[meta.Domain]
 			isNewInner := dd == nil
 			if isNewInner {
-				dd = &domainDelta{
-					domain: meta.Domain,
-					ips:    make(map[string]int64),
-					rules:  make(map[string]int64),
-					chains: make(map[string]int64),
-				}
+				dd = &domainDelta{domain: meta.Domain}
 				sub[meta.Domain] = dd
 				inst.totalDeviceDomains++
 			}
@@ -404,9 +389,9 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 			dd.totalDownload += meta.Download
 			dd.totalConnections += connections
 			dd.lastSeen = iso
-			addCappedRefSet(dd.ips, meta.IP, weight, lim.maxNestedSetEntries)
-			addCappedRefSet(dd.rules, ruleName, weight, lim.maxNestedSetEntries)
-			addCappedRefSet(dd.chains, fullChain, weight, lim.maxNestedSetEntries)
+			dd.ips.add(meta.IP, weight, lim.maxNestedSetEntries)
+			dd.rules.add(ruleName, weight, lim.maxNestedSetEntries)
+			dd.chains.add(fullChain, weight, lim.maxNestedSetEntries)
 
 			if isNewOuter && len(inst.deviceDomains) > lim.maxDeviceSources {
 				removed := evictOuterMap(inst.deviceDomains, lim.maxDeviceSources, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
@@ -437,12 +422,7 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 			id := sub[meta.IP]
 			isNewInner := id == nil
 			if isNewInner {
-				id = &ipDelta{
-					ip:      meta.IP,
-					domains: make(map[string]int64),
-					chains:  make(map[string]int64),
-					rules:   make(map[string]int64),
-				}
+				id = &ipDelta{ip: meta.IP}
 				sub[meta.IP] = id
 				inst.totalDeviceIPs++
 			}
@@ -450,9 +430,9 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 			id.totalDownload += meta.Download
 			id.totalConnections += connections
 			id.lastSeen = iso
-			addCappedRefSet(id.domains, meta.Domain, weight, lim.maxNestedSetEntries)
-			addCappedRefSet(id.chains, fullChain, weight, lim.maxNestedSetEntries)
-			addCappedRefSet(id.rules, ruleName, weight, lim.maxNestedSetEntries)
+			id.domains.add(meta.Domain, weight, lim.maxNestedSetEntries)
+			id.chains.add(fullChain, weight, lim.maxNestedSetEntries)
+			id.rules.add(ruleName, weight, lim.maxNestedSetEntries)
 
 			if isNewOuter && len(inst.deviceIPs) > lim.maxDeviceSources {
 				removed := evictOuterMap(inst.deviceIPs, lim.maxDeviceSources, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
@@ -528,36 +508,6 @@ func (s *Store) SeedMinuteBucketForTest(instanceID, minuteKey string, upload, do
 	defer s.mu.Unlock()
 	inst := s.getOrCreateLocked(instanceID)
 	inst.minutes[minuteKey] = &minuteBucket{upload: upload, download: download, lastUpdated: lastUpdatedMS}
-}
-
-// ClearTrafficSummary 清空汇总与分钟趋势未刷盘增量并触发通知。
-func (s *Store) ClearTrafficSummary(instanceID string) {
-	s.mu.Lock()
-	if inst := s.byInstance[instanceID]; inst != nil {
-		inst.summary = summaryDelta{}
-		inst.minutes = make(map[string]*minuteBucket)
-	}
-	s.mu.Unlock()
-	s.notifyCleared(instanceID)
-}
-
-// ClearTrafficDimensions 清空各维度明细未刷盘增量并触发通知。
-func (s *Store) ClearTrafficDimensions(instanceID string) {
-	s.mu.Lock()
-	if inst := s.byInstance[instanceID]; inst != nil {
-		inst.domains = make(map[string]*domainDelta)
-		inst.ips = make(map[string]*ipDelta)
-		inst.proxies = make(map[string]*proxyDelta)
-		inst.devices = make(map[string]*deviceDelta)
-		inst.deviceDomains = make(map[string]map[string]*domainDelta)
-		inst.totalDeviceDomains = 0
-		inst.deviceIPs = make(map[string]map[string]*ipDelta)
-		inst.totalDeviceIPs = 0
-		inst.rules = make(map[string]*ruleDelta)
-		inst.ruleChains = make(map[string]*ruleChainDelta)
-	}
-	s.mu.Unlock()
-	s.notifyCleared(instanceID)
 }
 
 // ClearTraffic 清空实例的全部流量未刷盘增量（刷盘成功后调用）。
@@ -658,9 +608,9 @@ func (s *Store) SubtractTrafficBatch(instanceID string, deltas []TrafficDelta) {
 				dd.totalUpload = subClamp(dd.totalUpload, meta.Upload)
 				dd.totalDownload = subClamp(dd.totalDownload, meta.Download)
 				dd.totalConnections = subClamp(dd.totalConnections, conns)
-				subRefSet(dd.ips, meta.IP, weight)
-				subRefSet(dd.rules, ruleName, weight)
-				subRefSet(dd.chains, fullChain, weight)
+				dd.ips.sub(meta.IP, weight)
+				dd.rules.sub(ruleName, weight)
+				dd.chains.sub(fullChain, weight)
 				if dd.totalUpload == 0 && dd.totalDownload == 0 {
 					delete(inst.domains, meta.Domain)
 				}
@@ -672,9 +622,9 @@ func (s *Store) SubtractTrafficBatch(instanceID string, deltas []TrafficDelta) {
 				id.totalUpload = subClamp(id.totalUpload, meta.Upload)
 				id.totalDownload = subClamp(id.totalDownload, meta.Download)
 				id.totalConnections = subClamp(id.totalConnections, conns)
-				subRefSet(id.domains, meta.Domain, weight)
-				subRefSet(id.chains, fullChain, weight)
-				subRefSet(id.rules, ruleName, weight)
+				id.domains.sub(meta.Domain, weight)
+				id.chains.sub(fullChain, weight)
+				id.rules.sub(ruleName, weight)
 				if id.totalUpload == 0 && id.totalDownload == 0 {
 					delete(inst.ips, meta.IP)
 				}
@@ -725,9 +675,9 @@ func (s *Store) SubtractTrafficBatch(instanceID string, deltas []TrafficDelta) {
 						dd.totalUpload = subClamp(dd.totalUpload, meta.Upload)
 						dd.totalDownload = subClamp(dd.totalDownload, meta.Download)
 						dd.totalConnections = subClamp(dd.totalConnections, conns)
-						subRefSet(dd.ips, meta.IP, weight)
-						subRefSet(dd.rules, ruleName, weight)
-						subRefSet(dd.chains, fullChain, weight)
+						dd.ips.sub(meta.IP, weight)
+						dd.rules.sub(ruleName, weight)
+						dd.chains.sub(fullChain, weight)
 						if dd.totalUpload == 0 && dd.totalDownload == 0 {
 							delete(sub, meta.Domain)
 							if inst.totalDeviceDomains > 0 {
@@ -746,9 +696,9 @@ func (s *Store) SubtractTrafficBatch(instanceID string, deltas []TrafficDelta) {
 						id.totalUpload = subClamp(id.totalUpload, meta.Upload)
 						id.totalDownload = subClamp(id.totalDownload, meta.Download)
 						id.totalConnections = subClamp(id.totalConnections, conns)
-						subRefSet(id.domains, meta.Domain, weight)
-						subRefSet(id.chains, fullChain, weight)
-						subRefSet(id.rules, ruleName, weight)
+						id.domains.sub(meta.Domain, weight)
+						id.chains.sub(fullChain, weight)
+						id.rules.sub(ruleName, weight)
 						if id.totalUpload == 0 && id.totalDownload == 0 {
 							delete(sub, meta.IP)
 							if inst.totalDeviceIPs > 0 {

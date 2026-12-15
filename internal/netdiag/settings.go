@@ -99,7 +99,7 @@ func ValidateAndNormalizeLinkSettings(in LinkSettings) (LinkSettings, error) {
 	if proxyURL != "" {
 		norm, err := netx.ValidateLoopbackProxyURL(proxyURL)
 		if err != nil {
-			return LinkSettings{}, fmt.Errorf("%w: link.proxy_url: %v", ErrInvalidSettings, err)
+			return LinkSettings{}, fmt.Errorf("%w: link.proxy_url: %s", ErrInvalidSettings, redact.StringURLs(err.Error()))
 		}
 		proxyURL = norm
 	}
@@ -155,7 +155,7 @@ func ValidateAndNormalizeSettings(in Settings) (Settings, []string, error) {
 	for _, raw := range in.DNSUpstreams {
 		norm, _, err := netx.NormalizeDNSUpstream(raw)
 		if err != nil {
-			return Settings{}, nil, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
+			return Settings{}, nil, fmt.Errorf("%w: %s", ErrInvalidSettings, redact.StringURLs(err.Error()))
 		}
 		if _, dup := dnsSeen[norm]; !dup {
 			dnsSeen[norm] = struct{}{}

@@ -28,7 +28,7 @@ func TestRealtimeStoreOnCleared(t *testing.T) {
 
 		store.ClearTraffic("inst-7")
 		store.ClearCountries("inst-7")
-		store.ClearTrafficSummary("inst-8")
+		store.ClearInstance("inst-8")
 
 		if len(calls) != 3 {
 			t.Fatalf("expected 3 notifications, got %d (%v)", len(calls), calls)
@@ -327,8 +327,8 @@ func TestRealtimeStoreAllSubMapsStrictlyBounded(t *testing.T) {
 	hotDom := inst.domains["hot.example.com"]
 	if hotDom == nil {
 		t.Errorf("expected high-traffic hot.example.com to survive eviction")
-	} else if len(hotDom.ips) > store.limits.maxNestedSetEntries {
-		t.Errorf("nested ips set exceeded cap: %d > %d", len(hotDom.ips), store.limits.maxNestedSetEntries)
+	} else if hotDom.ips.len() > store.limits.maxNestedSetEntries {
+		t.Errorf("nested ips set exceeded cap: %d > %d", hotDom.ips.len(), store.limits.maxNestedSetEntries)
 	}
 	store.mu.RUnlock()
 }
@@ -388,6 +388,83 @@ func TestSubtractTrafficBatchCleansNestedAssociationSets(t *testing.T) {
 	for _, rl := range doms[0].Rules {
 		if rl == "DOMAIN(a.example.com)" {
 			t.Fatalf("evicted rule remained in domain nested Rules set: %v", doms[0].Rules)
+		}
+	}
+}
+
+func TestCappedNestedRefSetDoesNotPrematurelyDeleteUnflushedAfterOverflow(t *testing.T) {
+	store := NewStore(60, nil)
+	store.limits.maxNestedSetEntries = 2
+	ts := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC).UnixMilli()
+
+	// 1. 填满 2 项上限：ip1(10B)、ip2(10B)。
+	store.RecordTraffic("inst-1", TrafficMeta{
+		Domain: "cdn.example.com", IP: "192.0.2.1", Upload: 5, Download: 5, Chains: []string{"ProxyA"},
+	}, 1, ts)
+	store.RecordTraffic("inst-1", TrafficMeta{
+		Domain: "cdn.example.com", IP: "192.0.2.2", Upload: 5, Download: 5, Chains: []string{"ProxyA"},
+	}, 1, ts)
+
+	// 2. 触顶后新项 ip3(100B) 未进入集合（触发 overflow）。
+	store.RecordTraffic("inst-1", TrafficMeta{
+		Domain: "cdn.example.com", IP: "192.0.2.3", Upload: 50, Download: 50, Chains: []string{"ProxyA"},
+	}, 1, ts)
+
+	// 3. 驱逐 ip1(10B)，腾出一个空位。
+	store.SubtractTrafficBatch("inst-1", []TrafficDelta{{
+		Meta: TrafficMeta{
+			Domain: "cdn.example.com", IP: "192.0.2.1", Upload: 5, Download: 5, Chains: []string{"ProxyA"},
+		},
+		Connections: 1,
+		TimestampMS: ts,
+	}})
+
+	// 4. ip3 再次到来（50B）进入腾出的空位。
+	store.RecordTraffic("inst-1", TrafficMeta{
+		Domain: "cdn.example.com", IP: "192.0.2.3", Upload: 25, Download: 25, Chains: []string{"ProxyA"},
+	}, 1, ts)
+
+	// 5. 较早被上限丢弃的那条 ip3(100B) 被缓冲驱逐扣减：ip3 仍有 50B 未刷盘，绝不能提前删掉。
+	store.SubtractTrafficBatch("inst-1", []TrafficDelta{{
+		Meta: TrafficMeta{
+			Domain: "cdn.example.com", IP: "192.0.2.3", Upload: 50, Download: 50, Chains: []string{"ProxyA"},
+		},
+		Connections: 1,
+		TimestampMS: ts,
+	}})
+
+	doms := store.MergeDomains("inst-1", nil, 10)
+	if len(doms) != 1 {
+		t.Fatalf("expected 1 domain, got %+v", doms)
+	}
+	if doms[0].TotalUpload != 30 || doms[0].TotalDownload != 30 {
+		t.Fatalf("expected exact remaining totals 30/30, got %d/%d", doms[0].TotalUpload, doms[0].TotalDownload)
+	}
+	hasIP2, hasIP3 := false, false
+	for _, ip := range doms[0].IPs {
+		if ip == "192.0.2.2" {
+			hasIP2 = true
+		}
+		if ip == "192.0.2.3" {
+			hasIP3 = true
+		}
+	}
+	if !hasIP2 || !hasIP3 {
+		t.Fatalf("expected both 192.0.2.2 and unflushed 192.0.2.3 retained in nested IPs, got %v", doms[0].IPs)
+	}
+
+	// 触顶前已精确追踪的 ip2(10B) 被完全驱逐时，仍应被精确清理。
+	store.SubtractTrafficBatch("inst-1", []TrafficDelta{{
+		Meta: TrafficMeta{
+			Domain: "cdn.example.com", IP: "192.0.2.2", Upload: 5, Download: 5, Chains: []string{"ProxyA"},
+		},
+		Connections: 1,
+		TimestampMS: ts,
+	}})
+	domsAfter := store.MergeDomains("inst-1", nil, 10)
+	for _, ip := range domsAfter[0].IPs {
+		if ip == "192.0.2.2" {
+			t.Fatalf("pre-overflow evicted IP 192.0.2.2 should still be removed, got %v", domsAfter[0].IPs)
 		}
 	}
 }

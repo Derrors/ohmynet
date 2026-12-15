@@ -4,11 +4,34 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"io/fs"
 	"log/slog"
 	"strings"
 	"testing"
 	"time"
 )
+
+type syntheticModTimeFileInfo struct {
+	modTime time.Time
+	size    int64
+}
+
+func (f syntheticModTimeFileInfo) Name() string       { return "frpc.log" }
+func (f syntheticModTimeFileInfo) Size() int64        { return f.size }
+func (f syntheticModTimeFileInfo) Mode() fs.FileMode  { return 0o600 }
+func (f syntheticModTimeFileInfo) ModTime() time.Time { return f.modTime }
+func (f syntheticModTimeFileInfo) IsDir() bool        { return false }
+func (f syntheticModTimeFileInfo) Sys() any           { return nil }
+
+func TestLogFileIdentityDoesNotDependOnModTime(t *testing.T) {
+	t1 := time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)
+	t2 := t1.Add(5 * time.Second)
+	id1 := logFileIdentity(syntheticModTimeFileInfo{modTime: t1, size: 128})
+	id2 := logFileIdentity(syntheticModTimeFileInfo{modTime: t2, size: 256})
+	if id1 != id2 {
+		t.Fatalf("logFileIdentity without inode info must be constant across writes (not ModTime), got %q vs %q", id1, id2)
+	}
+}
 
 func TestLineReaderPartialBufferBounded(t *testing.T) {
 	var r lineReader

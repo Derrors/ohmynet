@@ -1,12 +1,15 @@
 package exposure_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -999,4 +1002,95 @@ type failingApplyModule struct {
 
 func (m *failingApplyModule) ApplyChange(context.Context, reconcile.Change) error {
 	return m.err
+}
+
+type syncedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestStartupRecoveryJobSaveFailureLogsWarning(t *testing.T) {
+	ctx := context.Background()
+	env := newExposureTestEnv(t)
+
+	provID := env.seedFakeDNSProvider(t, "rec-warn-dns", []string{"example.com"})
+	accID := env.seedACMEAccount(t)
+	frpID, _ := env.seedFRPServer(t, "rec-warn-frp", "tok-rec-warn", true)
+	svcItem, err := env.expSvc.CreateService(ctx, "admin", "127.0.0.1", exposure.ServiceInput{
+		Name: "rec-warn-svc", Scheme: "http", Host: "192.168.1.98", Port: 8080,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp, err := env.expSvc.CreateExposure(ctx, "admin", "127.0.0.1", exposure.ExposureInput{
+		Service: svcItem.ID, Hostname: "rec-warn.example.com", Strategy: exposure.StrategyFRP,
+		DNSProvider: provID, ACMEAccount: accID, FRPServer: frpID, FRPPublicIPv4: "203.0.113.10",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 将暴露记录置为残留的 applying 状态，使启动恢复触发 recordStartupRecoveryJob。
+	rec, err := env.app.FindRecordById(migrations.CollectionExposures, exp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Set("status", exposure.StatusApplying)
+	if err := env.app.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	// 拦截 startup_recovery 任务落库并返回错误。
+	const injectedErr = "injected startup recovery job save failure"
+	env.app.OnRecordValidate(migrations.CollectionExposureJobs).BindFunc(func(e *core.RecordEvent) error {
+		if e.Record != nil && e.Record.GetString("action") == exposure.PlanActionStartupRecovery {
+			return errors.New(injectedErr)
+		}
+		return e.Next()
+	})
+
+	var logBuf syncedLogBuffer
+	warnLogger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	recSvc, err := exposure.NewService(exposure.ServiceConfig{
+		App:           env.app,
+		Reconciler:    env.reconciler,
+		Audit:         env.auditSvc,
+		Secrets:       env.secretSvc,
+		Devices:       env.deviceSvc,
+		DDNS:          env.ddnsSvc,
+		ACME:          env.acmeSvc,
+		Ingress:       env.ingressSvc,
+		Tunnel:        env.tunnelWrap,
+		Agent:         env.agentStub,
+		Netdiag:       env.netdiag,
+		MihomoManaged: env.mihomo,
+		Logger:        warnLogger,
+		PlanTTL:       10 * time.Minute,
+		Now:           env.nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recSvc.Start(ctx)
+	t.Cleanup(recSvc.Stop)
+	if err := recSvc.WaitStartupRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, "level=WARN") || !strings.Contains(logs, injectedErr) {
+		t.Fatalf("expected WARN log containing %q when startup recovery job save fails, got:\n%s", injectedErr, logs)
+	}
 }
