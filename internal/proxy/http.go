@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -591,7 +592,7 @@ func (s *Service) writeError(e *core.RequestEvent, err error) error {
 			"message":     err.Error(),
 			"retry_after": retryAfter,
 		})
-	case http.StatusConflict, http.StatusBadGateway, http.StatusServiceUnavailable:
+	case http.StatusConflict:
 		body := map[string]any{
 			"code":    status,
 			"message": err.Error(),
@@ -603,7 +604,19 @@ func (s *Service) writeError(e *core.RequestEvent, err error) error {
 			}
 		}
 		return e.JSON(status, body)
+	case http.StatusBadGateway, http.StatusServiceUnavailable:
+		var extra map[string]any
+		if code, params, ok := reconcile.ExtractCodedError(err); ok {
+			extra = map[string]any{"error_code": code}
+			if len(params) > 0 {
+				extra["error_params"] = params
+			}
+		}
+		if status == http.StatusBadGateway {
+			return httperr.Write5xx(e, s.logger, http.StatusBadGateway, httperr.CodeBadGateway, "upstream proxy operation failed", err, extra)
+		}
+		return httperr.Write5xx(e, s.logger, http.StatusServiceUnavailable, httperr.CodeServiceUnavailable, "proxy service temporarily unavailable", err, extra)
 	default:
-		return e.InternalServerError(err.Error(), nil)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 }

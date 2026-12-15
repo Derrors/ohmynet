@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 	"github.com/Derrors/ohmynet/internal/device"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -55,7 +56,7 @@ func (s *Service) handlePortForwardAvailability(e *core.RequestEvent) error {
 func (s *Service) handleListServices(e *core.RequestEvent) error {
 	items, err := s.ListServices(e.Request.Context())
 	if err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"items": items})
 }
@@ -63,7 +64,7 @@ func (s *Service) handleListServices(e *core.RequestEvent) error {
 func (s *Service) handleGetService(e *core.RequestEvent) error {
 	item, err := s.GetService(e.Request.Context(), e.Request.PathValue("id"))
 	if err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -75,7 +76,7 @@ func (s *Service) handleCreateService(e *core.RequestEvent) error {
 	}
 	item, err := s.CreateService(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusCreated, item)
 }
@@ -87,14 +88,14 @@ func (s *Service) handleUpdateService(e *core.RequestEvent) error {
 	}
 	item, err := s.UpdateService(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), in)
 	if err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
 
 func (s *Service) handleDeleteService(e *core.RequestEvent) error {
 	if err := s.DeleteService(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"deleted": true})
 }
@@ -102,7 +103,7 @@ func (s *Service) handleDeleteService(e *core.RequestEvent) error {
 func (s *Service) handleListExposures(e *core.RequestEvent) error {
 	items, err := s.ListExposures(e.Request.Context())
 	if err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"items": items})
 }
@@ -110,7 +111,7 @@ func (s *Service) handleListExposures(e *core.RequestEvent) error {
 func (s *Service) handleGetExposure(e *core.RequestEvent) error {
 	item, err := s.GetExposure(e.Request.Context(), e.Request.PathValue("id"))
 	if err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -122,7 +123,7 @@ func (s *Service) handleCreateExposure(e *core.RequestEvent) error {
 	}
 	item, err := s.CreateExposure(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusCreated, item)
 }
@@ -134,14 +135,14 @@ func (s *Service) handleUpdateExposure(e *core.RequestEvent) error {
 	}
 	item, err := s.UpdateExposure(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), in)
 	if err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
 
 func (s *Service) handleDeleteDraftExposure(e *core.RequestEvent) error {
 	if err := s.DeleteDraftExposure(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id")); err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"deleted": true})
 }
@@ -156,7 +157,7 @@ func (s *Service) handlePreviewExposurePlan(e *core.RequestEvent) error {
 	}
 	preview, err := s.PreviewPlan(e.Request.Context(), auth.ActorFromEvent(e), e.Request.PathValue("id"), req.Action)
 	if err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, preview)
 }
@@ -178,7 +179,7 @@ func (s *Service) handleApplyExposurePlan(e *core.RequestEvent) error {
 		req,
 	)
 	if err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusAccepted, accepted)
 }
@@ -187,7 +188,7 @@ func (s *Service) handleListExposureJobs(e *core.RequestEvent) error {
 	limit, _ := strconv.Atoi(e.Request.URL.Query().Get("limit"))
 	items, err := s.ListJobs(e.Request.PathValue("id"), limit)
 	if err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"items": items})
 }
@@ -195,7 +196,7 @@ func (s *Service) handleListExposureJobs(e *core.RequestEvent) error {
 func (s *Service) handleGetJob(e *core.RequestEvent) error {
 	item, err := s.GetJob(e.Request.PathValue("jobId"))
 	if err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -203,7 +204,7 @@ func (s *Service) handleGetJob(e *core.RequestEvent) error {
 func (s *Service) handleRefreshExposureHealth(e *core.RequestEvent) error {
 	item, err := s.RefreshExposureStatus(e.Request.Context(), e.Request.PathValue("id"))
 	if err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -212,13 +213,11 @@ func (s *Service) handleRetryMihomoSync(e *core.RequestEvent) error {
 	item, err := s.RetryMihomoSync(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"))
 	if err != nil {
 		if item != nil {
-			return e.JSON(http.StatusBadGateway, map[string]any{
-				"code":     http.StatusBadGateway,
-				"message":  err.Error(),
+			return httperr.Write5xx(e, s.logger, http.StatusBadGateway, httperr.CodeBadGateway, "failed to sync mihomo configuration", err, map[string]any{
 				"exposure": item,
 			})
 		}
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -226,7 +225,7 @@ func (s *Service) handleRetryMihomoSync(e *core.RequestEvent) error {
 func (s *Service) handleGetOrphans(e *core.RequestEvent) error {
 	summary, err := s.GetOrphans(e.Request.Context())
 	if err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, summary)
 }
@@ -243,7 +242,7 @@ func (s *Service) handlePreviewOrphanPlan(e *core.RequestEvent) error {
 	}
 	preview, err := s.PreviewOrphanCleanupPlan(e.Request.Context(), auth.ActorFromEvent(e), body.Owner)
 	if err != nil {
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, preview)
 }
@@ -252,13 +251,11 @@ func (s *Service) handleApplyOrphanPlan(e *core.RequestEvent) error {
 	res, err := s.ApplyOrphanCleanupPlan(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("planId"))
 	if err != nil {
 		if res != nil {
-			return e.JSON(http.StatusInternalServerError, map[string]any{
-				"code":    http.StatusInternalServerError,
-				"message": err.Error(),
-				"result":  res,
+			return httperr.Write5xx(e, s.logger, http.StatusInternalServerError, httperr.CodeInternalError, "orphan cleanup failed", err, map[string]any{
+				"result": res,
 			})
 		}
-		return writeExposureError(e, err)
+		return s.writeExposureError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{
 		"success": true,
@@ -266,7 +263,7 @@ func (s *Service) handleApplyOrphanPlan(e *core.RequestEvent) error {
 	})
 }
 
-func writeExposureError(e *core.RequestEvent, err error) error {
+func (s *Service) writeExposureError(e *core.RequestEvent, err error) error {
 	var refErr *ReferenceError
 	if errors.As(err, &refErr) {
 		return e.JSON(http.StatusConflict, map[string]any{
@@ -320,6 +317,6 @@ func writeExposureError(e *core.RequestEvent, err error) error {
 			"message": err.Error(),
 		})
 	default:
-		return e.InternalServerError(err.Error(), nil)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 }

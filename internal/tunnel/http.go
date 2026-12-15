@@ -12,6 +12,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
@@ -582,6 +583,6 @@ func (s *Service) writeTunnelError(e *core.RequestEvent, err error) error {
 		errors.Is(err, frpengine.ErrLocalHostNotLiteral):
 		return e.BadRequestError(err.Error(), nil)
 	default:
-		return e.InternalServerError(err.Error(), nil)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 }

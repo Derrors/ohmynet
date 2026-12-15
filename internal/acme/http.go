@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -177,6 +178,6 @@ func (s *Service) writeACMEError(e *core.RequestEvent, err error) error {
 	case errors.Is(err, ErrInvalidInput), errors.Is(err, ErrUnsafeExportPath), errors.Is(err, ErrExportDisabled), errors.Is(err, secret.ErrScopeMismatch):
 		return e.BadRequestError(err.Error(), nil)
 	default:
-		return e.InternalServerError(err.Error(), nil)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 }

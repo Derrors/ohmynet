@@ -416,9 +416,10 @@ func (s *Server) handlePutFRPSConfig(w http.ResponseWriter, r *http.Request, cli
 				Message: ScrubLogText(err.Error()),
 			})
 		default:
+			s.logger.Error("failed to apply frps config", "client_id", clientID, "error", ScrubLogText(err.Error()))
 			writeJSON(w, http.StatusInternalServerError, agentproto.ErrorResponse{
 				Code:    "frps_apply_failed",
-				Message: ScrubLogText(err.Error()),
+				Message: "failed to apply frps configuration",
 			})
 		}
 		return

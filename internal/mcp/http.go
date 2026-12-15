@@ -11,6 +11,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -104,7 +105,7 @@ func adminActorID(e *core.RequestEvent) string {
 func (s *Service) handleListTokens(e *core.RequestEvent) error {
 	items, err := s.ListTokens(e.Request.Context())
 	if err != nil {
-		return writeMCPError(e, err)
+		return s.writeMCPError(e, err)
 	}
 	cats := append([]string(nil), AllCategories...)
 	return e.JSON(http.StatusOK, map[string]any{
@@ -120,7 +121,7 @@ func (s *Service) handleCreateToken(e *core.RequestEvent) error {
 	}
 	res, err := s.CreateToken(e.Request.Context(), adminActorID(e), e.RealIP(), in)
 	if err != nil {
-		return writeMCPError(e, err)
+		return s.writeMCPError(e, err)
 	}
 	return e.JSON(http.StatusCreated, res)
 }
@@ -133,7 +134,7 @@ func (s *Service) handleUpdateToken(e *core.RequestEvent) error {
 	}
 	dto, err := s.UpdateToken(e.Request.Context(), adminActorID(e), e.RealIP(), id, in)
 	if err != nil {
-		return writeMCPError(e, err)
+		return s.writeMCPError(e, err)
 	}
 	return e.JSON(http.StatusOK, dto)
 }
@@ -141,7 +142,7 @@ func (s *Service) handleUpdateToken(e *core.RequestEvent) error {
 func (s *Service) handleDeleteToken(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := s.DeleteToken(e.Request.Context(), adminActorID(e), e.RealIP(), id); err != nil {
-		return writeMCPError(e, err)
+		return s.writeMCPError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
 }
@@ -190,7 +191,7 @@ func (s *Service) handleCallTool(e *core.RequestEvent) error {
 		if errors.Is(err, ErrRateLimited) {
 			return writeRateLimitError(e, retryAfter)
 		}
-		return writeMCPError(e, err)
+		return s.writeMCPError(e, err)
 	}
 
 	e.Response.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -212,7 +213,7 @@ func writeRateLimitError(e *core.RequestEvent, retryAfter time.Duration) error {
 	})
 }
 
-func writeMCPError(e *core.RequestEvent, err error) error {
+func (s *Service) writeMCPError(e *core.RequestEvent, err error) error {
 	switch {
 	case errors.Is(err, ErrUnauthorized):
 		return e.JSON(http.StatusUnauthorized, map[string]any{
@@ -240,14 +241,8 @@ func writeMCPError(e *core.RequestEvent, err error) error {
 			"message": err.Error(),
 		})
 	case errors.Is(err, ErrReaderUnavailable):
-		return e.JSON(http.StatusServiceUnavailable, map[string]any{
-			"code":    http.StatusServiceUnavailable,
-			"message": err.Error(),
-		})
+		return httperr.Write5xx(e, s.logger, http.StatusServiceUnavailable, httperr.CodeServiceUnavailable, "mcp data reader unavailable", err, nil)
 	default:
-		return e.JSON(http.StatusInternalServerError, map[string]any{
-			"code":    http.StatusInternalServerError,
-			"message": "internal mcp error",
-		})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 }

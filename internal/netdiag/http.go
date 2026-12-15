@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -143,7 +144,7 @@ func (s *Service) handleCandidatePortCheck(e *core.RequestEvent) error {
 		case errors.Is(err, ErrInboundInvalid):
 			return e.BadRequestError(err.Error(), nil)
 		default:
-			return e.InternalServerError(err.Error(), nil)
+			return httperr.WriteInternal(e, s.logger, err)
 		}
 	}
 	return e.JSON(http.StatusOK, rep)
@@ -165,7 +166,7 @@ func (s *Service) handleInboundPortProbe(e *core.RequestEvent) error {
 		case errors.Is(err, ErrInboundInvalid):
 			return e.BadRequestError(err.Error(), nil)
 		default:
-			return e.InternalServerError(err.Error(), nil)
+			return httperr.WriteInternal(e, s.logger, err)
 		}
 	}
 	return e.JSON(http.StatusOK, res)

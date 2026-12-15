@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/traffic/query"
@@ -92,7 +93,7 @@ func parseRangeAndInstance(e *core.RequestEvent, s *Service) (*mihomo.InstanceDT
 		if errors.Is(err, ErrInstanceNotFound) {
 			return nil, query.TimeRange{}, e.JSON(http.StatusNotFound, map[string]string{"error": "No instance specified or active"})
 		}
-		return nil, query.TimeRange{}, e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return nil, query.TimeRange{}, httperr.WriteInternal(e, s.logger, err)
 	}
 	return inst, tr, nil
 }
@@ -131,7 +132,7 @@ func (s *Service) handleSummary(e *core.RequestEvent) error {
 	}
 	res, err := s.GetSummary(e.Request.Context(), inst, tr)
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -139,7 +140,7 @@ func (s *Service) handleSummary(e *core.RequestEvent) error {
 func (s *Service) handleGlobal(e *core.RequestEvent) error {
 	res, err := s.GetGlobalSummary(e.Request.Context())
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -160,7 +161,7 @@ func (s *Service) handleDomains(e *core.RequestEvent) error {
 		OwnServiceOnly: ownOnly,
 	})
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -177,7 +178,7 @@ func (s *Service) handleDomainProxyStats(e *core.RequestEvent) error {
 	}
 	res, err := s.repo.GetDomainProxyStats(e.Request.Context(), inst.ID, domain, tr.Start, tr.End, q.Get("sourceIP"), q.Get("sourceChain"))
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -195,7 +196,7 @@ func (s *Service) handleDomainIPDetails(e *core.RequestEvent) error {
 	limit := parseQueryLimit(q.Get("limit"), 100, 2000)
 	res, err := s.repo.GetDomainIPDetails(e.Request.Context(), inst.ID, domain, tr.Start, tr.End, limit, q.Get("sourceIP"), q.Get("sourceChain"))
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -214,7 +215,7 @@ func (s *Service) handleIPs(e *core.RequestEvent) error {
 		Search:    q.Get("search"),
 	})
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -231,7 +232,7 @@ func (s *Service) handleIPProxyStats(e *core.RequestEvent) error {
 	}
 	res, err := s.repo.GetIPProxyStats(e.Request.Context(), inst.ID, ip, tr.Start, tr.End, q.Get("sourceIP"), q.Get("sourceChain"))
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -249,7 +250,7 @@ func (s *Service) handleIPDomainDetails(e *core.RequestEvent) error {
 	limit := parseQueryLimit(q.Get("limit"), 100, 2000)
 	res, err := s.repo.GetIPDomainDetails(e.Request.Context(), inst.ID, ip, tr.Start, tr.End, limit, q.Get("sourceIP"), q.Get("sourceChain"))
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -261,7 +262,7 @@ func (s *Service) handleProxies(e *core.RequestEvent) error {
 	}
 	res, err := s.GetProxyStats(e.Request.Context(), inst.ID, tr)
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -278,7 +279,7 @@ func (s *Service) handleProxyDomains(e *core.RequestEvent) error {
 	}
 	res, err := s.GetProxyDomains(e.Request.Context(), inst.ID, chain, tr, parseQueryLimit(q.Get("limit"), 5000, 20000))
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -295,7 +296,7 @@ func (s *Service) handleProxyIPs(e *core.RequestEvent) error {
 	}
 	res, err := s.GetProxyIPs(e.Request.Context(), inst.ID, chain, tr, parseQueryLimit(q.Get("limit"), 5000, 20000))
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -307,7 +308,7 @@ func (s *Service) handleRules(e *core.RequestEvent) error {
 	}
 	res, err := s.GetRuleStats(e.Request.Context(), inst.ID, tr)
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -324,7 +325,7 @@ func (s *Service) handleRuleDomains(e *core.RequestEvent) error {
 	}
 	res, err := s.GetRuleDomains(e.Request.Context(), inst.ID, rule, tr, parseQueryLimit(q.Get("limit"), 5000, 20000))
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -341,7 +342,7 @@ func (s *Service) handleRuleIPs(e *core.RequestEvent) error {
 	}
 	res, err := s.GetRuleIPs(e.Request.Context(), inst.ID, rule, tr, parseQueryLimit(q.Get("limit"), 5000, 20000))
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -358,7 +359,7 @@ func (s *Service) handleRuleDomainProxyStats(e *core.RequestEvent) error {
 	}
 	res, err := s.repo.GetRuleDomainProxyStats(e.Request.Context(), inst.ID, rule, domain, tr.Start, tr.End)
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -375,7 +376,7 @@ func (s *Service) handleRuleDomainIPDetails(e *core.RequestEvent) error {
 	}
 	res, err := s.repo.GetRuleDomainIPDetails(e.Request.Context(), inst.ID, rule, domain, tr.Start, tr.End, parseQueryLimit(q.Get("limit"), 100, 2000))
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -392,7 +393,7 @@ func (s *Service) handleRuleIPProxyStats(e *core.RequestEvent) error {
 	}
 	res, err := s.repo.GetRuleIPProxyStats(e.Request.Context(), inst.ID, rule, ip, tr.Start, tr.End)
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -409,7 +410,7 @@ func (s *Service) handleRuleIPDomainDetails(e *core.RequestEvent) error {
 	}
 	res, err := s.repo.GetRuleIPDomainDetails(e.Request.Context(), inst.ID, rule, ip, tr.Start, tr.End, parseQueryLimit(q.Get("limit"), 100, 2000))
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -425,7 +426,7 @@ func (s *Service) handleRuleChainFlow(e *core.RequestEvent) error {
 	}
 	res, err := s.GetRuleChainFlow(e.Request.Context(), inst.ID, rule, tr)
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -437,7 +438,7 @@ func (s *Service) handleAllRuleChainFlows(e *core.RequestEvent) error {
 	}
 	res, err := s.GetAllRuleChainFlows(e.Request.Context(), inst.ID, tr)
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -448,11 +449,11 @@ func (s *Service) handleRuleProxyMap(e *core.RequestEvent) error {
 		if errors.Is(err, ErrInstanceNotFound) {
 			return e.JSON(http.StatusNotFound, map[string]string{"error": "No instance specified or active"})
 		}
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	res, err := s.repo.GetRuleProxyMap(e.Request.Context(), inst.ID)
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -465,7 +466,7 @@ func (s *Service) handleCountries(e *core.RequestEvent) error {
 	limit := parseQueryLimit(e.Request.URL.Query().Get("limit"), 50, 2000)
 	res, err := s.GetCountryStats(e.Request.Context(), inst.ID, tr, limit)
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -478,7 +479,7 @@ func (s *Service) handleDevices(e *core.RequestEvent) error {
 	limit := parseQueryLimit(e.Request.URL.Query().Get("limit"), 50, 2000)
 	res, err := s.GetDeviceStats(e.Request.Context(), inst.ID, tr, limit)
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -491,7 +492,7 @@ func (s *Service) handleDeviceDomains(e *core.RequestEvent) error {
 	q := e.Request.URL.Query()
 	res, err := s.GetDeviceDomains(e.Request.Context(), inst.ID, q.Get("sourceIP"), tr, parseQueryLimit(q.Get("limit"), 5000, 20000))
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -504,7 +505,7 @@ func (s *Service) handleDeviceIPs(e *core.RequestEvent) error {
 	q := e.Request.URL.Query()
 	res, err := s.GetDeviceIPs(e.Request.Context(), inst.ID, q.Get("sourceIP"), tr, parseQueryLimit(q.Get("limit"), 5000, 20000))
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -517,7 +518,7 @@ func (s *Service) handleHourly(e *core.RequestEvent) error {
 	hours := parseQueryLimit(e.Request.URL.Query().Get("hours"), 24, 24*30)
 	res, err := s.GetHourlyStats(e.Request.Context(), inst.ID, tr, hours)
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -530,7 +531,7 @@ func (s *Service) handleTrend(e *core.RequestEvent) error {
 	minutes := parseQueryLimit(e.Request.URL.Query().Get("minutes"), 30, 60*24*7)
 	res, err := s.GetTrafficTrend(e.Request.Context(), inst.ID, tr, minutes)
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -546,7 +547,7 @@ func (s *Service) handleTrendAggregated(e *core.RequestEvent) error {
 	tzOffset := ParseTZOffsetMinutes(q.Get("tzOffsetMinutes"))
 	res, err := s.GetTrafficTrendAggregated(e.Request.Context(), inst.ID, tr, minutes, bucket, tzOffset)
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -557,7 +558,7 @@ func (s *Service) handleConnections(e *core.RequestEvent) error {
 		if errors.Is(err, ErrInstanceNotFound) {
 			return e.JSON(http.StatusNotFound, map[string]string{"error": "No instance specified or active"})
 		}
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	limit := parseQueryLimit(e.Request.URL.Query().Get("limit"), 100, 2000)
 	return e.JSON(http.StatusOK, s.repo.GetRecentConnections(e.Request.Context(), inst.ID, limit))
@@ -610,7 +611,7 @@ func (s *Service) handleIssueWSTicket(e *core.RequestEvent) error {
 			e.Response.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 			return e.JSON(http.StatusTooManyRequests, map[string]string{"error": err.Error()})
 		}
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -641,7 +642,7 @@ func (s *Service) handleUpdateSettings(e *core.RequestEvent) error {
 		if errors.Is(err, ErrInvalidSettings) {
 			return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 		}
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -649,7 +650,7 @@ func (s *Service) handleUpdateSettings(e *core.RequestEvent) error {
 func (s *Service) handleDownloadGeoIP(e *core.RequestEvent) error {
 	res, err := s.DownloadGeoIP(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP())
 	if err != nil {
-		return e.JSON(http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return httperr.WriteBadGateway(e, s.logger, "geoip_download_failed", "failed to download GeoIP database", err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -657,7 +658,7 @@ func (s *Service) handleDownloadGeoIP(e *core.RequestEvent) error {
 func (s *Service) handleStatus(e *core.RequestEvent) error {
 	res, err := s.Status(e.Request.Context())
 	if err != nil {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }

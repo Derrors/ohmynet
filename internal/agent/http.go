@@ -7,6 +7,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/agentproto"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 
@@ -50,7 +51,7 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 func (s *Service) handleListAgents(e *core.RequestEvent) error {
 	items, err := s.ListAgents(e.Request.Context())
 	if err != nil {
-		return mapAgentHTTPError(e, err)
+		return s.mapAgentHTTPError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"items": items})
 }
@@ -58,7 +59,7 @@ func (s *Service) handleListAgents(e *core.RequestEvent) error {
 func (s *Service) handleGetAgent(e *core.RequestEvent) error {
 	item, err := s.GetAgent(e.Request.Context(), e.Request.PathValue("id"))
 	if err != nil {
-		return mapAgentHTTPError(e, err)
+		return s.mapAgentHTTPError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -70,7 +71,7 @@ func (s *Service) handlePairAgent(e *core.RequestEvent) error {
 	}
 	dto, err := s.PairAgent(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
-		return mapAgentHTTPError(e, err)
+		return s.mapAgentHTTPError(e, err)
 	}
 	return e.JSON(http.StatusCreated, dto)
 }
@@ -82,7 +83,7 @@ func (s *Service) handleUpdateAgent(e *core.RequestEvent) error {
 	}
 	dto, err := s.UpdateAgent(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), in)
 	if err != nil {
-		return mapAgentHTTPError(e, err)
+		return s.mapAgentHTTPError(e, err)
 	}
 	return e.JSON(http.StatusOK, dto)
 }
@@ -91,7 +92,7 @@ func (s *Service) handleDeleteAgent(e *core.RequestEvent) error {
 	force := strings.EqualFold(strings.TrimSpace(e.Request.URL.Query().Get("force")), "true") ||
 		strings.TrimSpace(e.Request.URL.Query().Get("force")) == "1"
 	if err := s.DeleteAgent(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), force); err != nil {
-		return mapAgentHTTPError(e, err)
+		return s.mapAgentHTTPError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
 }
@@ -99,7 +100,7 @@ func (s *Service) handleDeleteAgent(e *core.RequestEvent) error {
 func (s *Service) handlePollAgent(e *core.RequestEvent) error {
 	dto, err := s.PollAgent(e.Request.Context(), e.Request.PathValue("id"))
 	if err != nil {
-		return mapAgentHTTPError(e, err)
+		return s.mapAgentHTTPError(e, err)
 	}
 	return e.JSON(http.StatusOK, dto)
 }
@@ -107,7 +108,7 @@ func (s *Service) handlePollAgent(e *core.RequestEvent) error {
 func (s *Service) handleRotateToken(e *core.RequestEvent) error {
 	dto, err := s.RotateToken(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"))
 	if err != nil {
-		return mapAgentHTTPError(e, err)
+		return s.mapAgentHTTPError(e, err)
 	}
 	return e.JSON(http.StatusOK, dto)
 }
@@ -119,7 +120,7 @@ func (s *Service) handleSaveDesiredFRPSConfig(e *core.RequestEvent) error {
 	}
 	dto, err := s.SaveDesiredFRPSConfig(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), in)
 	if err != nil {
-		return mapAgentHTTPError(e, err)
+		return s.mapAgentHTTPError(e, err)
 	}
 	return e.JSON(http.StatusOK, dto)
 }
@@ -127,7 +128,7 @@ func (s *Service) handleSaveDesiredFRPSConfig(e *core.RequestEvent) error {
 func (s *Service) handlePreviewFRPSConfig(e *core.RequestEvent) error {
 	preview, err := s.PreviewFRPSConfig(e.Request.Context(), e.Request.PathValue("id"))
 	if err != nil {
-		return mapAgentHTTPError(e, err)
+		return s.mapAgentHTTPError(e, err)
 	}
 	return e.JSON(http.StatusOK, preview)
 }
@@ -135,7 +136,7 @@ func (s *Service) handlePreviewFRPSConfig(e *core.RequestEvent) error {
 func (s *Service) handlePreviewRevertFRPSConfig(e *core.RequestEvent) error {
 	preview, err := s.PreviewRevertFRPSConfig(e.Request.Context(), e.Request.PathValue("id"), e.Request.PathValue("snapId"))
 	if err != nil {
-		return mapAgentHTTPError(e, err)
+		return s.mapAgentHTTPError(e, err)
 	}
 	return e.JSON(http.StatusOK, preview)
 }
@@ -149,7 +150,7 @@ func (s *Service) handleApplyFRPSPlan(e *core.RequestEvent) error {
 	}
 	res, err := s.ApplyFRPSPlan(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"), body.PlanID)
 	if err != nil {
-		return mapAgentHTTPError(e, err)
+		return s.mapAgentHTTPError(e, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -157,12 +158,12 @@ func (s *Service) handleApplyFRPSPlan(e *core.RequestEvent) error {
 func (s *Service) handleListFRPSSnapshots(e *core.RequestEvent) error {
 	items, err := s.ListFRPSSnapshots(e.Request.Context(), e.Request.PathValue("id"))
 	if err != nil {
-		return mapAgentHTTPError(e, err)
+		return s.mapAgentHTTPError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"items": items})
 }
 
-func mapAgentHTTPError(e *core.RequestEvent, err error) error {
+func (s *Service) mapAgentHTTPError(e *core.RequestEvent, err error) error {
 	var inUse *InUseError
 	if errors.As(err, &inUse) {
 		return e.JSON(http.StatusConflict, map[string]any{
@@ -182,27 +183,20 @@ func mapAgentHTTPError(e *core.RequestEvent, err error) error {
 			"message": err.Error(),
 		})
 	case errors.Is(err, agentproto.ErrSPKIMismatch):
-		payload := map[string]any{
-			"code":    "fingerprint_mismatch",
-			"message": agentproto.ErrSPKIMismatch.Error(),
-		}
+		var extra map[string]any
 		var spkiErr *agentproto.SPKIMismatchError
 		if errors.As(err, &spkiErr) {
-			payload["expected_spki"] = spkiErr.Expected
-			payload["actual_spki"] = spkiErr.Actual
+			extra = map[string]any{
+				"expected_spki": spkiErr.Expected,
+				"actual_spki":   spkiErr.Actual,
+			}
 		}
-		return e.JSON(http.StatusBadGateway, payload)
+		return httperr.Write5xx(e, s.logger, http.StatusBadGateway, "fingerprint_mismatch", "agent TLS certificate fingerprint mismatch", err, extra)
 	case errors.Is(err, ErrAuthFailed):
-		return e.JSON(http.StatusBadGateway, map[string]any{
-			"code":    "auth_failed",
-			"message": err.Error(),
-		})
+		return httperr.WriteBadGateway(e, s.logger, "auth_failed", "agent authentication failed", err)
 	case errors.Is(err, ErrUnreachable):
-		return e.JSON(http.StatusBadGateway, map[string]any{
-			"code":    "unreachable",
-			"message": err.Error(),
-		})
+		return httperr.WriteBadGateway(e, s.logger, "unreachable", "agent unreachable", err)
 	default:
-		return e.InternalServerError(err.Error(), nil)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 }

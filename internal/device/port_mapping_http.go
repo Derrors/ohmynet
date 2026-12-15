@@ -29,7 +29,7 @@ func (s *Service) handleUpdatePortMappingSettings(e *core.RequestEvent) error {
 	}
 	updated, err := s.UpdatePortMappingSettings(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, updated)
 }
@@ -37,7 +37,7 @@ func (s *Service) handleUpdatePortMappingSettings(e *core.RequestEvent) error {
 func (s *Service) handleListPortMappings(e *core.RequestEvent) error {
 	items, err := s.ListManagedPortMappings(e.Request.Context())
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	orphans, scannedAt := s.CachedRouterOrphanPortMappings()
 	return e.JSON(http.StatusOK, map[string]any{
@@ -50,7 +50,7 @@ func (s *Service) handleListPortMappings(e *core.RequestEvent) error {
 func (s *Service) handleScanOrphanPortMappings(e *core.RequestEvent) error {
 	res, err := s.ScanOrphanPortMappings(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), true)
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }

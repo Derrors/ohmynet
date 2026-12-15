@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -110,24 +111,22 @@ func (s *Service) handleApplyPlan(e *core.RequestEvent) error {
 	res, err := s.ApplyPlan(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, req.PlanID)
 	if err != nil {
 		if res != nil {
-			status := http.StatusInternalServerError
-			if errors.Is(err, ErrConfigModifiedExternally) || errors.Is(err, ErrManageConfigDisabled) || errors.Is(err, ErrPlanExpired) {
-				status = http.StatusConflict
-			} else if errors.Is(err, ErrVerifyFailed) {
-				status = http.StatusBadGateway
-			}
-			body := map[string]any{
-				"code":    status,
-				"message": err.Error(),
-				"result":  res,
-			}
+			extra := map[string]any{"result": res}
 			if code, params, ok := reconcile.ExtractCodedError(err); ok {
-				body["error_code"] = code
+				extra["error_code"] = code
 				if len(params) > 0 {
-					body["error_params"] = params
+					extra["error_params"] = params
 				}
 			}
-			return e.JSON(status, body)
+			if errors.Is(err, ErrConfigModifiedExternally) || errors.Is(err, ErrManageConfigDisabled) || errors.Is(err, ErrPlanExpired) {
+				extra["code"] = http.StatusConflict
+				extra["message"] = err.Error()
+				return e.JSON(http.StatusConflict, extra)
+			}
+			if errors.Is(err, ErrVerifyFailed) {
+				return httperr.Write5xx(e, s.logger, http.StatusBadGateway, httperr.CodeBadGateway, "mihomo configuration verification failed", err, extra)
+			}
+			return httperr.Write5xx(e, s.logger, http.StatusInternalServerError, httperr.CodeInternalError, "failed to apply managed mihomo plan", err, extra)
 		}
 		return s.writeError(e, err)
 	}
@@ -167,6 +166,6 @@ func (s *Service) writeError(e *core.RequestEvent, err error) error {
 	case errors.Is(err, ErrWriteMethodForbidden):
 		return e.ForbiddenError(err.Error(), nil)
 	default:
-		return e.InternalServerError(err.Error(), nil)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 }

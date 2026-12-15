@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 
@@ -81,7 +82,7 @@ func (s *Service) handleCreateProvider(e *core.RequestEvent) error {
 	}
 	item, err := s.CreateProvider(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
-		return writeDDNSError(e, err)
+		return s.writeDDNSError(e, err)
 	}
 	return e.JSON(http.StatusCreated, item)
 }
@@ -94,7 +95,7 @@ func (s *Service) handleUpdateProvider(e *core.RequestEvent) error {
 	}
 	item, err := s.UpdateProvider(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
-		return writeDDNSError(e, err)
+		return s.writeDDNSError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -102,7 +103,7 @@ func (s *Service) handleUpdateProvider(e *core.RequestEvent) error {
 func (s *Service) handleDeleteProvider(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := s.DeleteProvider(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id); err != nil {
-		return writeDDNSError(e, err)
+		return s.writeDDNSError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
 }
@@ -127,7 +128,7 @@ func (s *Service) handleListProviderZones(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	zones, err := s.ListProviderZones(e.Request.Context(), id, true)
 	if err != nil {
-		return writeDDNSError(e, err)
+		return s.writeDDNSError(e, err)
 	}
 	if zones == nil {
 		zones = []string{}
@@ -146,7 +147,7 @@ func (s *Service) handleFakeListRecords(e *core.RequestEvent) error {
 	if pid != "" {
 		prov, err := s.GetProvider(e.Request.Context(), pid)
 		if err != nil {
-			return writeDDNSError(e, err)
+			return s.writeDDNSError(e, err)
 		}
 		if prov.Type != provider.TypeFake {
 			return e.BadRequestError("fake debug endpoint only applies to fake DNS providers", nil)
@@ -180,7 +181,7 @@ func (s *Service) handleFakeSetFault(e *core.RequestEvent) error {
 	if pid != "" {
 		prov, err := s.GetProvider(e.Request.Context(), pid)
 		if err != nil {
-			return writeDDNSError(e, err)
+			return s.writeDDNSError(e, err)
 		}
 		if prov.Type != provider.TypeFake {
 			return e.BadRequestError("fake fault injection only applies to fake DNS providers", nil)
@@ -205,7 +206,7 @@ func (s *Service) handleFakeClearFault(e *core.RequestEvent) error {
 	if pid != "" {
 		prov, err := s.GetProvider(e.Request.Context(), pid)
 		if err != nil {
-			return writeDDNSError(e, err)
+			return s.writeDDNSError(e, err)
 		}
 		if prov.Type != provider.TypeFake {
 			return e.BadRequestError("fake fault injection only applies to fake DNS providers", nil)
@@ -233,7 +234,7 @@ func (s *Service) handleCreateIPSource(e *core.RequestEvent) error {
 	}
 	item, err := s.CreateIPSource(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
-		return writeDDNSError(e, err)
+		return s.writeDDNSError(e, err)
 	}
 	return e.JSON(http.StatusCreated, item)
 }
@@ -246,7 +247,7 @@ func (s *Service) handleUpdateIPSource(e *core.RequestEvent) error {
 	}
 	item, err := s.UpdateIPSource(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
-		return writeDDNSError(e, err)
+		return s.writeDDNSError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -254,7 +255,7 @@ func (s *Service) handleUpdateIPSource(e *core.RequestEvent) error {
 func (s *Service) handleDeleteIPSource(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := s.DeleteIPSource(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id); err != nil {
-		return writeDDNSError(e, err)
+		return s.writeDDNSError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
 }
@@ -271,7 +272,7 @@ func (s *Service) handleGetRecord(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	item, err := s.GetRecord(id)
 	if err != nil {
-		return writeDDNSError(e, err)
+		return s.writeDDNSError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -301,7 +302,7 @@ func (s *Service) handlePatchRecordEnabled(e *core.RequestEvent) error {
 
 	item, err := s.SetRecordEnabled(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, enabled)
 	if err != nil {
-		return writeDDNSError(e, err)
+		return s.writeDDNSError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -313,7 +314,7 @@ func (s *Service) handleCreateRecordPlan(e *core.RequestEvent) error {
 	}
 	preview, err := s.PreviewCreatePlan(e.Request.Context(), auth.ActorFromEvent(e), in)
 	if err != nil {
-		return writeDDNSError(e, err)
+		return s.writeDDNSError(e, err)
 	}
 	return e.JSON(http.StatusOK, preview)
 }
@@ -328,7 +329,7 @@ func (s *Service) handleRecordPlan(e *core.RequestEvent) error {
 	}
 	preview, err := s.PreviewRecordPlan(e.Request.Context(), auth.ActorFromEvent(e), id, req)
 	if err != nil {
-		return writeDDNSError(e, err)
+		return s.writeDDNSError(e, err)
 	}
 	return e.JSON(http.StatusOK, preview)
 }
@@ -338,15 +339,13 @@ func (s *Service) handleApplyPlan(e *core.RequestEvent) error {
 	resp, err := s.ApplyPlan(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), planID)
 	if err != nil {
 		if resp != nil && resp.LocalPersistFailed {
-			return e.JSON(http.StatusInternalServerError, map[string]any{
-				"code":                 http.StatusInternalServerError,
-				"message":              err.Error(),
+			return httperr.Write5xx(e, s.logger, http.StatusInternalServerError, "local_persist_failed", "remote DNS updated but local state persistence failed", err, map[string]any{
 				"local_persist_failed": true,
 				"manual_actions":       resp.ManualActions,
 				"result":               resp.Result,
 			})
 		}
-		return writeDDNSError(e, err)
+		return s.writeDDNSError(e, err)
 	}
 	return e.JSON(http.StatusOK, resp)
 }
@@ -355,12 +354,12 @@ func (s *Service) handleSyncRecord(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	resp, err := s.SyncRecord(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id)
 	if err != nil {
-		return writeDDNSError(e, err)
+		return s.writeDDNSError(e, err)
 	}
 	return e.JSON(http.StatusOK, resp)
 }
 
-func writeDDNSError(e *core.RequestEvent, err error) error {
+func (s *Service) writeDDNSError(e *core.RequestEvent, err error) error {
 	var refErr *ReferenceError
 	if errors.As(err, &refErr) {
 		return e.JSON(http.StatusConflict, map[string]any{
@@ -424,6 +423,6 @@ func writeDDNSError(e *core.RequestEvent, err error) error {
 	case errors.Is(err, ErrInvalidInput), errors.Is(err, ipsource.ErrInvalidConfig), errors.Is(err, ipsource.ErrInvalidPublicIP), errors.Is(err, provider.ErrUnsupportedProvider), errors.Is(err, provider.ErrInvalidCredential):
 		return e.BadRequestError(err.Error(), nil)
 	default:
-		return e.InternalServerError(err.Error(), nil)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 }
