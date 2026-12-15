@@ -219,9 +219,9 @@ func (s *Service) OnAgentFRPSConfigApplied(ctx context.Context, agentID string) 
 			// RequestReload 重新加载配置并通过 CommonConfigHash 自动重启至新端口/token/CA。
 			s.engine.RequestReload(fresh.Id)
 		} else if enabled && fresh.GetBool("auto_start") && fresh.GetString("status") == string(frpengine.ServerStateError) {
-			go func(id string) {
-				_ = s.engine.Start(id)
-			}(fresh.Id)
+			if startErr := s.engine.StartSupervised(fresh.Id); startErr != nil {
+				s.logger.Warn("start supervised frpc after agent sync failed", "server_id", fresh.Id, "error", startErr)
+			}
 		}
 	}
 }

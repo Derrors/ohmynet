@@ -73,6 +73,10 @@ type ServiceConfig struct {
 	ProxyCheckInterval          time.Duration
 	ReloadDelay                 time.Duration
 	ReconnectRefreshMinInterval time.Duration
+	RetryInitialDelay           time.Duration
+	RetryMaxDelay               time.Duration
+	RetryJitter                 float64
+	RestartMinInterval          time.Duration
 	// ResolveHostFunc 可选覆盖主机名解析逻辑（主要用于单元测试）。
 	ResolveHostFunc func(ctx context.Context, host string) ([]netip.Addr, error)
 	// SelectLocalIPFunc 可选覆盖物理出口源 IP 选择逻辑（主要用于单元测试）。
@@ -109,10 +113,14 @@ type Service struct {
 	serverRefCheckersMu sync.RWMutex
 	serverRefCheckers   []func(ctx context.Context, serverID string) ([]string, error)
 
-	// serverStateChangedAt 记录每个 FrpServer 最近一次 frpc 状态迁移时间（供 M6a D10 只读关联）。
+	// serverStateChangedAt 记录每个 FrpServer 最近一次 frpc 状态迁移时间（供链路诊断只读关联）。
 	serverStateMu        sync.RWMutex
 	serverLastState      map[string]frpengine.ServerState
 	serverStateChangedAt map[string]time.Time
+
+	// lastTargetIP 记录每个服务器最近一次选定的目标 IP，在多 A/AAAA 顺序轮转时保持目标稳定，避免无谓重启。
+	targetIPMu   sync.RWMutex
+	lastTargetIP map[string]netip.Addr
 }
 
 // ServerStatusSummary 描述单个 FrpServer 的只读运行状态摘要（供 netdiag M6a D10/§6 读取，绝不触发新连接）。
@@ -214,6 +222,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		}),
 		serverLastState:      make(map[string]frpengine.ServerState),
 		serverStateChangedAt: make(map[string]time.Time),
+		lastTargetIP:         make(map[string]netip.Addr),
 	}
 
 	eng, err := frpengine.New(frpengine.Options{
@@ -225,6 +234,10 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		StartupStableWindow:         cfg.StartupStableWindow,
 		ProxyCheckInterval:          cfg.ProxyCheckInterval,
 		ReconnectRefreshMinInterval: cfg.ReconnectRefreshMinInterval,
+		RetryInitialDelay:           cfg.RetryInitialDelay,
+		RetryMaxDelay:               cfg.RetryMaxDelay,
+		RetryJitter:                 cfg.RetryJitter,
+		RestartMinInterval:          cfg.RestartMinInterval,
 		OnBeforeReconnect: func(ctx context.Context, serverID string) {
 			_ = svc.refreshSingleServerByID(ctx, serverID, nil)
 		},

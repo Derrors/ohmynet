@@ -65,6 +65,9 @@ func (s *Service) resolveServerAddr(ctx context.Context, host string) ([]netip.A
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no valid IP addresses resolved for %q", trimmed)
 	}
+	slices.SortFunc(out, func(a, b netip.Addr) int {
+		return a.Compare(b)
+	})
 	return out, nil
 }
 
@@ -105,7 +108,77 @@ func (s *Service) selectSourceIPForTarget(target netip.Addr) (netip.Addr, error)
 	return netip.Addr{}, fmt.Errorf("no physical IPv6 egress address available for %s", target)
 }
 
-func (s *Service) chooseTargetAndSourceIP(ips []netip.Addr) (netip.Addr, netip.Addr, error) {
+func (s *Service) getLastTargetIP(serverID string) (netip.Addr, bool) {
+	s.targetIPMu.RLock()
+	ip, ok := s.lastTargetIP[serverID]
+	s.targetIPMu.RUnlock()
+	return ip, ok && ip.IsValid()
+}
+
+func (s *Service) setLastTargetIP(serverID string, ip netip.Addr) {
+	ip = ip.Unmap()
+	if !ip.IsValid() {
+		return
+	}
+	s.targetIPMu.Lock()
+	if s.lastTargetIP == nil {
+		s.lastTargetIP = make(map[string]netip.Addr)
+	}
+	s.lastTargetIP[serverID] = ip
+	s.targetIPMu.Unlock()
+}
+
+func (s *Service) clearLastTargetIP(serverID string) {
+	s.targetIPMu.Lock()
+	delete(s.lastTargetIP, serverID)
+	s.targetIPMu.Unlock()
+}
+
+func equalIPSet(a, b []string) bool {
+	canonical := func(list []string) map[string]struct{} {
+		set := make(map[string]struct{}, len(list))
+		for _, raw := range list {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				continue
+			}
+			if addr, err := netip.ParseAddr(trimmed); err == nil {
+				set[addr.Unmap().String()] = struct{}{}
+			} else {
+				set[trimmed] = struct{}{}
+			}
+		}
+		return set
+	}
+	setA := canonical(a)
+	setB := canonical(b)
+	if len(setA) != len(setB) {
+		return false
+	}
+	for k := range setA {
+		if _, ok := setB[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) chooseTargetAndSourceIP(serverID string, ips []netip.Addr) (netip.Addr, netip.Addr, error) {
+	if prev, ok := s.getLastTargetIP(serverID); ok {
+		for _, raw := range ips {
+			ip := raw.Unmap()
+			if ip == prev {
+				if netx.IsFakeIP(ip) {
+					return netip.Addr{}, netip.Addr{}, fmt.Errorf("%w: %s", ErrFakeIPRejected, ip)
+				}
+				if src, err := s.selectSourceIPForTarget(ip); err == nil {
+					return ip, src, nil
+				}
+				break
+			}
+		}
+	}
+
 	var lastErr error
 	for _, raw := range ips {
 		ip := raw.Unmap()
@@ -114,6 +187,7 @@ func (s *Service) chooseTargetAndSourceIP(ips []netip.Addr) (netip.Addr, netip.A
 		}
 		src, err := s.selectSourceIPForTarget(ip)
 		if err == nil {
+			s.setLastTargetIP(serverID, ip)
 			return ip, src, nil
 		}
 		lastErr = err
@@ -237,7 +311,7 @@ func (s *Service) refreshSingleServerByID(ctx context.Context, serverID string, 
 	}
 
 	newIPs := addrsToStrings(ips)
-	changed := !slices.Equal(freshOldIPs, newIPs)
+	changed := !equalIPSet(freshOldIPs, newIPs)
 
 	cols := map[string]any{
 		"resolved_ips": mustJSON(newIPs),

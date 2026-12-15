@@ -1045,7 +1045,10 @@ func TestQ5TLSCAAndInsecureSkipVerifyAgainstInProcessFRPS(t *testing.T) {
 			if wantOnline && len(frps.observedLoginIPs()) > loginsBefore {
 				break
 			}
-			if !wantOnline && !eng.IsRunning(serverID) {
+			stateMu.Lock()
+			st, em := curState, lastErr
+			stateMu.Unlock()
+			if !wantOnline && st == frpengine.ServerStateError && em != "" {
 				break
 			}
 			time.Sleep(40 * time.Millisecond)
@@ -1064,8 +1067,8 @@ func TestQ5TLSCAAndInsecureSkipVerifyAgainstInProcessFRPS(t *testing.T) {
 			if loginsAfter > loginsBefore {
 				t.Fatalf("expected server %s NOT to pass TLS handshake, but frps recorded login", serverID)
 			}
-			if eng.IsRunning(serverID) || finalState != frpengine.ServerStateError {
-				t.Fatalf("expected server %s to exit with error state on TLS mismatch, got running=%v state=%s err=%s",
+			if !eng.IsRunning(serverID) || finalState != frpengine.ServerStateError || finalErr == "" {
+				t.Fatalf("expected server %s to stay alive in error state retrying on TLS mismatch, got running=%v state=%s err=%s",
 					serverID, eng.IsRunning(serverID), finalState, finalErr)
 			}
 		}

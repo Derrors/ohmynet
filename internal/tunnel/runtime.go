@@ -83,12 +83,13 @@ func (s *Service) ResetRuntimeStatus() error {
 	return nil
 }
 
-// Start 重置运行状态、兜底清理孤儿 TUN 排除条目、启动 10 分钟定时重新解析循环，并异步自动启动所有 auto_start=true 的已启用服务器。
+// Start 重置运行状态、兜底清理孤儿 TUN 排除条目与残留证书目录、启动定时重新解析循环，并异步监管启动所有 auto_start=true 的已启用服务器。
 func (s *Service) Start(ctx context.Context) {
 	if err := s.ResetRuntimeStatus(); err != nil {
 		s.logger.Warn("reset tunnel runtime status failed", "error", err)
 	}
 	s.reconcileOrphanTUNExcludeOwners(ctx)
+	s.cleanupOrphanServerDirs()
 
 	s.schedRunner.Start(ctx, "tunnel.refresh", s.logger, func(runCtx context.Context) {
 		s.autoStartServers(runCtx)
@@ -104,6 +105,30 @@ func (s *Service) Start(ctx context.Context) {
 			}
 		}
 	})
+}
+
+func (s *Service) cleanupOrphanServerDirs() {
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	if err != nil {
+		return
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).All(&recs); err != nil {
+		s.logger.Warn("query frp servers for orphan certificate directory cleanup failed", "error", err)
+		return
+	}
+	validIDs := make(map[string]struct{}, len(recs))
+	for _, r := range recs {
+		validIDs[r.Id] = struct{}{}
+	}
+	removed, err := s.engine.CleanupOrphanServerDirs(validIDs)
+	if err != nil {
+		s.logger.Warn("cleanup orphan frpc certificate directories failed", "error", err)
+		return
+	}
+	if len(removed) > 0 {
+		s.logger.Info("cleaned up orphan frpc certificate directories", "count", len(removed), "server_ids", removed)
+	}
 }
 
 // Stop 停止所有运行中的 frpc 实例（最长等待 10s，并等待在途 observer 与 reload 回调结束），随后优雅停止后台定时解析协程（M4c R1）。
@@ -131,8 +156,8 @@ func (s *Service) autoStartServers(ctx context.Context) {
 			return
 		default:
 		}
-		if err := s.engine.Start(r.Id); err != nil {
-			s.logger.Warn("auto-start frp server failed",
+		if err := s.engine.StartSupervised(r.Id); err != nil {
+			s.logger.Warn("auto-start supervised frp server failed",
 				"server_id", r.Id,
 				"name", r.GetString("name"),
 				"error", err,
@@ -365,7 +390,7 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 		s.handoffSharedIPs(ctx, serverID, droppedIPs)
 	}
 
-	targetIP, sourceIP, err := s.chooseTargetAndSourceIP(resolvedAddrs)
+	targetIP, sourceIP, err := s.chooseTargetAndSourceIP(serverID, resolvedAddrs)
 	if err != nil {
 		_ = s.updateServerRuntimeCols(serverID, map[string]any{"last_error": truncateErr(err.Error())})
 		return nil, err

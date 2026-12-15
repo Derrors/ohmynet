@@ -269,11 +269,13 @@ func BuildClientCommonConfig(spec ServerSpec) (*v1.ClientCommonConfig, error) {
 		tlsServerName = origAddr
 	}
 
+	loginFailExit := false
 	c := &v1.ClientCommonConfig{
-		ServerAddr: serverAddr,
-		ServerPort: spec.ServerPort,
-		User:       strings.TrimSpace(spec.User),
-		DNSServer:  "", // §3 #5：严禁设置 dnsServer，避免修改全局 net.DefaultResolver
+		ServerAddr:    serverAddr,
+		ServerPort:    spec.ServerPort,
+		User:          strings.TrimSpace(spec.User),
+		DNSServer:     "", // 严禁设置 dnsServer，避免修改全局 net.DefaultResolver
+		LoginFailExit: &loginFailExit,
 	}
 
 	// Auth

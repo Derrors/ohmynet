@@ -3,8 +3,6 @@ package tunnel
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
@@ -213,21 +211,27 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 
 	var droppedForHandoff []string
 	if !enabled {
-		if s.engine.IsRunning(rec.Id) {
-			_ = s.engine.Stop(rec.Id)
-		}
 		if prevEnabled || len(prevIPs) > 0 {
 			droppedForHandoff = s.syncServerTUNExcludeOwnedLocked(ctx, rec.Id, norm.Name, norm.ServerAddr, false, nil, prevIPs)
 		}
 		unlock()
+		// 在锁外停止运行实例与监管协程，避免与后台 loadRuntimeBundle 获取 per-server 锁发生锁序反转。
+		_ = s.engine.Stop(rec.Id)
+		s.clearLastTargetIP(rec.Id)
 		if len(droppedForHandoff) > 0 {
 			s.handoffSharedIPs(ctx, rec.Id, droppedForHandoff)
 		}
 	} else {
 		unlock()
+		if !autoStart {
+			s.engine.CancelSupervision(rec.Id)
+		}
+		if addrChanged {
+			s.clearLastTargetIP(rec.Id)
+		}
 		switch {
 		case addrChanged || !prevEnabled || len(prevIPs) == 0:
-			// M5：把修改前的 prevIPs 透传给 refreshSingleServerByID，确保改地址成功后共享 IP 交给其他同 IP 服务器。
+			// 把修改前的 prevIPs 透传给 refreshSingleServerByID，确保改地址成功后共享 IP 交给其他同 IP 服务器。
 			resErr := s.refreshSingleServerByID(ctx, rec.Id, prevIPs)
 			if resErr != nil && addrChanged {
 				// 地址变更后新地址解析失败（或命中 fake-ip）：清掉旧地址的 TUN 排除、触发共享 IP 交接并停止旧连接。
@@ -240,9 +244,7 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 				if len(dropped) > 0 {
 					s.handoffSharedIPs(ctx, rec.Id, dropped)
 				}
-				if s.engine.IsRunning(rec.Id) {
-					_ = s.engine.Stop(rec.Id)
-				}
+				_ = s.engine.Stop(rec.Id)
 			} else if resErr == nil && s.engine.IsRunning(rec.Id) {
 				s.engine.RequestRestart(rec.Id)
 			}
@@ -347,12 +349,60 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 		}
 	}
 
-	// S3：停止运行中的 frpc；若停止超时失败则中止删除，避免遗留孤儿 frpc 实例。
-	if s.engine.IsRunning(rec.Id) {
-		if stopErr := s.engine.Stop(rec.Id); stopErr != nil {
+	// 在释放 per-server 锁后停止运行中的 frpc 与后台监管协程，避免与 loadRuntimeBundle 产生锁序反转；
+	// 若停止超时失败则中止删除，避免遗留孤儿 frpc 实例。
+	serverID := rec.Id
+	unlock()
+	if stopErr := s.engine.Stop(serverID); stopErr != nil {
+		return fmt.Errorf("stop frpc before delete: %w", stopErr)
+	}
+
+	unlock = s.lockServer(id)
+	rec, err = s.findServerRecord(id)
+	if err != nil {
+		unlock()
+		return err
+	}
+	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
+		unlock()
+		return fmt.Errorf("%w: owned by %q", ErrOwnedByReadOnly, owner)
+	}
+	proxies, err = s.listProxyRecords(rec.Id)
+	if err != nil {
+		unlock()
+		return err
+	}
+	for _, p := range proxies {
+		if owner := strings.TrimSpace(p.GetString("owned_by")); owner != "" {
 			unlock()
-			return fmt.Errorf("stop frpc before delete: %w", stopErr)
+			return fmt.Errorf("%w: proxy %q is owned by %q", ErrOwnedByReadOnly, p.GetString("name"), owner)
 		}
+	}
+	visitors, err = s.listVisitorRecords(rec.Id)
+	if err != nil {
+		unlock()
+		return err
+	}
+	for _, v := range visitors {
+		if owner := strings.TrimSpace(v.GetString("owned_by")); owner != "" {
+			unlock()
+			return fmt.Errorf("%w: visitor %q is owned by %q", ErrOwnedByReadOnly, v.GetString("name"), owner)
+		}
+	}
+	for _, fn := range refCheckers {
+		extRefs, extErr := fn(ctx, rec.Id)
+		if extErr != nil {
+			unlock()
+			return fmt.Errorf("check external references for frp server %s: %w", rec.Id, extErr)
+		}
+		if len(extRefs) > 0 {
+			unlock()
+			return fmt.Errorf("%w: frp server is still referenced by %s", ErrConflict, strings.Join(extRefs, ", "))
+		}
+	}
+	if s.engine.IsRunning(rec.Id) {
+		unlock()
+		return fmt.Errorf("%w: frpc was restarted concurrently", ErrConflict)
 	}
 
 	prevIPs := decodeStringSlice(rec, "resolved_ips")
@@ -376,9 +426,13 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 		return fmt.Errorf("delete frp server: %w", err)
 	}
 
-	// 清理落盘的插件证书/TLS 临时目录，并标记入站计数桶在下次刷盘后回收（M7 D3 §4.4）
-	_ = os.RemoveAll(filepath.Join(s.dataDir, "certs", rec.Id))
+	// 通过 Engine 提供的安全接口清理实际落盘的 <dataDir>/frpc/<serverID> 目录（含 certs 与 plugin-certs），
+	// 并标记入站计数桶在下次刷盘后回收。
+	if cleanErr := s.engine.CleanupServerDir(rec.Id); cleanErr != nil {
+		s.logger.Warn("cleanup frpc certificate directory for deleted server failed", "server_id", rec.Id, "error", cleanErr)
+	}
 	s.engine.MarkServerDeleted(rec.Id)
+	s.clearLastTargetIP(rec.Id)
 
 	// B3：在持有 per-server 锁内同步清空 TUN 排除条目，彻底杜绝并发解析复活条目。
 	if s.mihomoManaged != nil {
@@ -442,6 +496,9 @@ func (s *Service) StartServer(ctx context.Context, actor, ip, id string) (*Serve
 	}
 
 	startErr := s.engine.Start(rec.Id)
+	if startErr == nil && rec.GetBool("auto_start") {
+		s.engine.EnsureSupervised(rec.Id)
+	}
 	res := audit.ResultOK
 	detail := map[string]any{"name": rec.GetString("name")}
 	if startErr != nil {
@@ -474,6 +531,7 @@ func (s *Service) StopServer(ctx context.Context, actor, ip, id string) (*Server
 		return nil, err
 	}
 	stopErr := s.engine.Stop(rec.Id)
+	s.clearLastTargetIP(rec.Id)
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.server.stop",
@@ -506,6 +564,9 @@ func (s *Service) RestartServer(ctx context.Context, actor, ip, id string) (*Ser
 		s.engine.RequestRestart(rec.Id)
 	} else if err := s.engine.Start(rec.Id); err != nil {
 		return nil, err
+	}
+	if rec.GetBool("auto_start") {
+		s.engine.EnsureSupervised(rec.Id)
 	}
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
