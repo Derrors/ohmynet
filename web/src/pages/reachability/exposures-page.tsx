@@ -65,6 +65,10 @@ function ExposureRecoveryTag({ state }: { state?: string }) {
     case "rolled_back_on_shutdown":
       label = t("exposure.detail.recovery.rolledBackTitle");
       break;
+    case "interrupted":
+      label = t("exposure.detail.recovery.interruptedTitle");
+      destructive = true;
+      break;
     case "interrupted_compensated":
       label = t("exposure.detail.recovery.compensatedTitle");
       break;

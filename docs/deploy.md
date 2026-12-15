@@ -74,7 +74,7 @@ sudo sh /path/to/release/install.sh \
 
 ### 1.5 服务加固与托管 mihomo 配置目录授权
 
-`ohmynet.service` 以非 root 系统用户 `ohmynet` 运行，启用了 `NoNewPrivileges=yes`、`ProtectSystem=strict`、`ProtectHome=read-only`、`PrivateTmp=yes`、`PrivateDevices=yes` 等加固选项，并仅授予 `CAP_NET_BIND_SERVICE`（不需要 `CAP_NET_RAW` 或 `NET_ADMIN`）。默认情况下，服务仅对 `/var/lib/ohmynet` 拥有写权限。
+`ohmynet.service` 以非 root 系统用户 `ohmynet` 运行，启用了 `NoNewPrivileges=yes`、`ProtectSystem=strict`、`ProtectHome=read-only`、`PrivateTmp=yes`、`PrivateDevices=yes` 等加固选项，并仅授予 `CAP_NET_BIND_SERVICE`（不需要 `CAP_NET_RAW` 或 `NET_ADMIN`）。默认情况下，服务仅对 `/var/lib/ohmynet` 拥有写权限。单元显式配置了 `TimeoutStopSec=60s`（不依赖不同发行版的默认超时），以完整覆盖停机阶段的 Exposure 关停回滚（最长 35 秒）、实时流并发关闭以及 `traffic.db` 最终刷盘。
 
 `install.sh` 不会修改 mihomo 的任何文件或权限。如果您在 ohmynet 中启用了「托管 mihomo 配置」功能，需要手工完成以下两步授权：
 
@@ -131,6 +131,7 @@ services:
     container_name: ohmynet
     network_mode: host
     restart: unless-stopped
+    stop_grace_period: 60s
     read_only: true
     cap_drop:
       - ALL
@@ -154,6 +155,8 @@ services:
 ```bash
 docker compose up -d
 ```
+
+> 停机宽限期说明：Compose 模板中显式设置了 `stop_grace_period: 60s`（Docker 默认仅 10 秒）。ohmynet 在收到 `SIGTERM` 后需按依赖顺序完成在途 Exposure 关停回滚（最长 35 秒）、并发关闭活跃 WebSocket/SSE 流以及 `traffic.db` 最终刷盘；若保持默认 10 秒，回滚与刷盘可能被 `SIGKILL` 截断。请勿将该值下调至 45 秒以下。
 
 ### 2.2 关于容器内低端口（`< 1024`）监听与 `ENTRYPOINT` 要求
 

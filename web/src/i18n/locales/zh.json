@@ -2450,6 +2450,8 @@
       "recovery": {
         "rolledBackTitle": "关停时已自动回滚",
         "rolledBackDesc": "服务关停取消了在途应用任务，已完成步骤已由执行器逆序回滚；可重新预览后再应用。",
+        "interruptedTitle": "拆除任务已中断，将在下次启动时继续",
+        "interruptedDesc": "拆除任务在停机或启动恢复期间未完成，已删除的资源未被反向重建；下次启动时将自动继续拆除剩余受管资源，也可手动核对后重新预览应用。",
         "compensatedTitle": "启动恢复已自动清理半成品资源",
         "compensatedDesc": "上次进程异常中断遗留的部分受管对象已在启动时自动补偿清理；请重新预览计划后再试。",
         "manualReconcileTitle": "应用中断，需人工核对后重新应用",

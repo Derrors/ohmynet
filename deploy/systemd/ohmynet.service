@@ -14,6 +14,8 @@ EnvironmentFile=/etc/ohmynet/ohmynet.env
 ExecStart=/usr/local/bin/ohmynet serve --http ${OHMYNET_LISTEN} --dir /var/lib/ohmynet
 Restart=on-failure
 RestartSec=5s
+# 覆盖完整优雅停机流程（Exposure 最长 35s 关停回滚 + 并发关闭实时流 + traffic.db 最终刷盘），不依赖系统默认值
+TimeoutStopSec=60s
 
 # Minimal capabilities (M8 §4.2)
 AmbientCapabilities=CAP_NET_BIND_SERVICE

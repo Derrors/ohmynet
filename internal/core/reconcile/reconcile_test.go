@@ -531,3 +531,87 @@ func TestExecutorPersistedAuditRedactsSensitiveErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestExecuteWithOptionsNoRollbackAndSkipRollbackOnCancel(t *testing.T) {
+	t.Run("NoRollback_skips_revert_on_step_error", func(t *testing.T) {
+		var trace []string
+		exec := reconcile.NewExecutor(&memoryAudit{})
+		_ = exec.Register(&fakeModule{name: "dns", log: &trace})
+		_ = exec.Register(&fakeModule{
+			name: "tunnel",
+			log:  &trace,
+			applyFn: func(context.Context, reconcile.Change) error {
+				return errors.New("teardown timeout")
+			},
+		})
+
+		plan := &reconcile.Plan{
+			ID:     "plan-no-rb",
+			Source: "exposure:teardown",
+			Changes: []reconcile.Change{
+				{Module: "dns", Target: "del-dns", Op: reconcile.OpDelete, Reversible: true},
+				{Module: "tunnel", Target: "del-tunnel", Op: reconcile.OpDelete, Reversible: true},
+			},
+		}
+		res, err := exec.ExecuteWithOptions(context.Background(), "admin1", plan, reconcile.ExecuteOptions{NoRollback: true})
+		if err == nil {
+			t.Fatal("expected error from step 2")
+		}
+		wantTrace := []string{"apply:dns:del-dns", "apply:tunnel:del-tunnel"}
+		if !slices.Equal(trace, wantTrace) {
+			t.Fatalf("NoRollback must not call RevertChange: trace=%v want=%v", trace, wantTrace)
+		}
+		if res.Steps[0].Status != reconcile.StatusApplied || res.Steps[1].Status != reconcile.StatusFailed {
+			t.Fatalf("unexpected step statuses: %+v", res.Steps)
+		}
+	})
+
+	t.Run("SkipRollbackOnCancel_skips_revert_on_cancel_but_rolls_back_on_normal_error", func(t *testing.T) {
+		var cancelTrace []string
+		exec1 := reconcile.NewExecutor(&memoryAudit{})
+		ctx, cancel := context.WithCancel(context.Background())
+		_ = exec1.Register(&fakeModule{name: "dns", log: &cancelTrace})
+		_ = exec1.Register(&fakeModule{
+			name: "tunnel",
+			log:  &cancelTrace,
+			applyFn: func(c context.Context, _ reconcile.Change) error {
+				cancel()
+				return c.Err()
+			},
+		})
+		plan := &reconcile.Plan{
+			ID:     "plan-skip-cancel",
+			Source: "exposure:delete",
+			Changes: []reconcile.Change{
+				{Module: "dns", Target: "del-dns", Op: reconcile.OpDelete, Reversible: true},
+				{Module: "tunnel", Target: "del-tunnel", Op: reconcile.OpDelete, Reversible: true},
+			},
+		}
+		_, err := exec1.ExecuteWithOptions(ctx, "admin1", plan, reconcile.ExecuteOptions{SkipRollbackOnCancel: true})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if !slices.Equal(cancelTrace, []string{"apply:dns:del-dns", "apply:tunnel:del-tunnel"}) {
+			t.Fatalf("SkipRollbackOnCancel must skip revert on cancel, trace=%v", cancelTrace)
+		}
+
+		var errTrace []string
+		exec2 := reconcile.NewExecutor(&memoryAudit{})
+		_ = exec2.Register(&fakeModule{name: "dns", log: &errTrace})
+		_ = exec2.Register(&fakeModule{
+			name: "tunnel",
+			log:  &errTrace,
+			applyFn: func(context.Context, reconcile.Change) error {
+				return errors.New("upstream 500")
+			},
+		})
+		_, err = exec2.ExecuteWithOptions(context.Background(), "admin1", plan, reconcile.ExecuteOptions{SkipRollbackOnCancel: true})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		wantErrTrace := []string{"apply:dns:del-dns", "apply:tunnel:del-tunnel", "revert:tunnel:del-tunnel", "revert:dns:del-dns"}
+		if !slices.Equal(errTrace, wantErrTrace) {
+			t.Fatalf("SkipRollbackOnCancel must still revert on non-cancel error, trace=%v want=%v", errTrace, wantErrTrace)
+		}
+	})
+}

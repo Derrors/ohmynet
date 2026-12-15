@@ -65,6 +65,7 @@ const (
 
 	// 中断任务恢复状态枚举（写入 ExposureStatusDetail 与 JobDTO，供前端与审计展示）。
 	RecoveryStateRolledBackOnShutdown = "rolled_back_on_shutdown"
+	RecoveryStateInterrupted          = "interrupted"
 	RecoveryStateCompensated          = "interrupted_compensated"
 	RecoveryStateManualReconcile      = "interrupted_manual_reconcile"
 	RecoveryStateCompensationFailed   = "interrupted_compensation_failed"
@@ -76,12 +77,13 @@ const (
 	PlanActionDelete  = "delete"
 
 	// 默认定时与超时常量。
-	DefaultPlanTTL         = 10 * time.Minute
-	DefaultHealthInterval  = 5 * time.Minute
-	DefaultOrphanInterval  = 1 * time.Hour
-	StaleProfileAge        = 24 * time.Hour
-	DefaultApplyTimeout    = 10 * time.Minute
-	DefaultStopWaitTimeout = 35 * time.Second // 覆盖 reconcile.Executor 30s 回滚超时并留出落库余量
+	DefaultPlanTTL                = 10 * time.Minute
+	DefaultHealthInterval         = 5 * time.Minute
+	DefaultOrphanInterval         = 1 * time.Hour
+	StaleProfileAge               = 24 * time.Hour
+	DefaultApplyTimeout           = 10 * time.Minute
+	DefaultStopWaitTimeout        = 35 * time.Second // 覆盖 reconcile.Executor 30s 回滚超时并留出落库余量
+	DefaultStartupRecoveryTimeout = 30 * time.Second // 启动恢复阶段单个 Exposure 的独立拆除限时
 )
 
 var (

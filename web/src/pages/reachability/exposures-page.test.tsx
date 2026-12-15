@@ -475,4 +475,61 @@ describe("M3d Exposures UI, confirm_overwrite, RetryMihomoSync, Owned badges, an
     expect(await screen.findByTestId("exposure-recovery-banner")).toBeInTheDocument();
     expect(await screen.findByTestId("exposure-job-recovery-badge")).toBeInTheDocument();
   });
+
+  it("displays interrupted contraction recovery state on Exposure table, detail banner, and job history", async () => {
+    mockAdminAuth();
+    const interruptedContraction = {
+      ...SAMPLE_EXPOSURE,
+      id: "exp-int-del",
+      hostname: "deleting.example.com",
+      status: "error" as const,
+      last_error: "delete job interrupted during service shutdown",
+      status_detail: {
+        ...SAMPLE_EXPOSURE.status_detail,
+        needs_replan: "interrupted_delete",
+        recovery_state: "interrupted",
+      },
+    };
+    vi.spyOn(exposureApi, "listExposures").mockResolvedValue({
+      items: [interruptedContraction],
+    });
+    vi.spyOn(exposureApi, "getOrphans").mockResolvedValue({
+      checked_at: "2026-12-16T00:00:00Z",
+      count: 0,
+      items: [],
+    });
+    vi.spyOn(exposureApi, "getExposure").mockResolvedValue(interruptedContraction);
+    vi.spyOn(exposureApi, "listJobs").mockResolvedValue({
+      items: [
+        {
+          id: "job-int-del-1",
+          exposure_id: interruptedContraction.id,
+          plan_id: "expp_int_del_1",
+          action: "delete",
+          status: "failed",
+          recovery_state: "interrupted",
+          error: "delete job interrupted during service shutdown",
+          started_at: "2026-12-16T00:00:00Z",
+          finished_at: "2026-12-16T00:01:00Z",
+          created: "2026-12-16T00:00:00Z",
+          updated: "2026-12-16T00:01:00Z",
+        },
+      ],
+    });
+
+    const user = userEvent.setup();
+    renderWithProviders(<ExposuresPage />);
+
+    const badge = await screen.findByTestId("exposure-recovery-badge");
+    expect(badge).toBeInTheDocument();
+    expect(badge.textContent).toMatch(/拆除任务已中断|Teardown Interrupted/);
+
+    await user.click(screen.getByText("deleting.example.com"));
+    const banner = await screen.findByTestId("exposure-recovery-banner");
+    expect(banner).toBeInTheDocument();
+    expect(banner.textContent).toMatch(/拆除任务已中断|Teardown Interrupted/);
+    const jobBadge = await screen.findByTestId("exposure-job-recovery-badge");
+    expect(jobBadge).toBeInTheDocument();
+    expect(jobBadge.textContent).toMatch(/拆除任务已中断|Teardown Interrupted/);
+  });
 });

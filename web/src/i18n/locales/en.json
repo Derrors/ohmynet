@@ -2450,6 +2450,8 @@
       "recovery": {
         "rolledBackTitle": "Rolled Back on Shutdown",
         "rolledBackDesc": "Service shutdown canceled the in-flight apply job and reverted completed steps in reverse order; preview a fresh plan before applying again.",
+        "interruptedTitle": "Teardown Interrupted — Will Retry on Next Startup",
+        "interruptedDesc": "A teardown job was interrupted during shutdown or startup recovery without recreating deleted resources. Remaining managed resources will be cleaned up on next startup, or you can inspect and preview manually.",
         "compensatedTitle": "Partial Resources Cleaned Up on Startup",
         "compensatedDesc": "Partial managed resources left by the interrupted process were automatically cleaned up on startup; preview a fresh plan before retrying.",
         "manualReconcileTitle": "Apply Interrupted — Manual Check Required",

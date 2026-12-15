@@ -512,6 +512,7 @@ export function ExposureDetailDialog({
               <div
                 data-testid="exposure-recovery-banner"
                 className={
+                  detail.recovery_state === "interrupted" ||
                   detail.recovery_state === "interrupted_manual_reconcile" ||
                   detail.recovery_state === "interrupted_compensation_failed"
                     ? "rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive flex items-start gap-2"
@@ -523,24 +524,30 @@ export function ExposureDetailDialog({
                   <div className="font-medium">
                     {detail.recovery_state === "rolled_back_on_shutdown"
                       ? t("exposure.detail.recovery.rolledBackTitle")
-                      : detail.recovery_state === "interrupted_compensated"
-                        ? t("exposure.detail.recovery.compensatedTitle")
-                        : detail.recovery_state ===
-                            "interrupted_compensation_failed"
-                          ? t(
-                              "exposure.detail.recovery.compensationFailedTitle",
-                            )
-                          : t("exposure.detail.recovery.manualReconcileTitle")}
+                      : detail.recovery_state === "interrupted"
+                        ? t("exposure.detail.recovery.interruptedTitle")
+                        : detail.recovery_state === "interrupted_compensated"
+                          ? t("exposure.detail.recovery.compensatedTitle")
+                          : detail.recovery_state ===
+                              "interrupted_compensation_failed"
+                            ? t(
+                                "exposure.detail.recovery.compensationFailedTitle",
+                              )
+                            : t("exposure.detail.recovery.manualReconcileTitle")}
                   </div>
                   <div>
                     {detail.recovery_state === "rolled_back_on_shutdown"
                       ? t("exposure.detail.recovery.rolledBackDesc")
-                      : detail.recovery_state === "interrupted_compensated"
-                        ? t("exposure.detail.recovery.compensatedDesc")
-                        : detail.recovery_state ===
-                            "interrupted_compensation_failed"
-                          ? t("exposure.detail.recovery.compensationFailedDesc")
-                          : t("exposure.detail.recovery.manualReconcileDesc")}
+                      : detail.recovery_state === "interrupted"
+                        ? t("exposure.detail.recovery.interruptedDesc")
+                        : detail.recovery_state === "interrupted_compensated"
+                          ? t("exposure.detail.recovery.compensatedDesc")
+                          : detail.recovery_state ===
+                              "interrupted_compensation_failed"
+                            ? t(
+                                "exposure.detail.recovery.compensationFailedDesc",
+                              )
+                            : t("exposure.detail.recovery.manualReconcileDesc")}
                   </div>
                 </div>
               </div>
@@ -976,16 +983,18 @@ export function ExposureDetailDialog({
                           >
                             {j.recovery_state === "rolled_back_on_shutdown"
                               ? t("exposure.detail.recovery.rolledBackTitle")
-                              : j.recovery_state === "interrupted_compensated"
-                                ? t("exposure.detail.recovery.compensatedTitle")
-                                : j.recovery_state ===
-                                    "interrupted_compensation_failed"
-                                  ? t(
-                                      "exposure.detail.recovery.compensationFailedTitle",
-                                    )
-                                  : t(
-                                      "exposure.detail.recovery.manualReconcileTitle",
-                                    )}
+                              : j.recovery_state === "interrupted"
+                                ? t("exposure.detail.recovery.interruptedTitle")
+                                : j.recovery_state === "interrupted_compensated"
+                                  ? t("exposure.detail.recovery.compensatedTitle")
+                                  : j.recovery_state ===
+                                      "interrupted_compensation_failed"
+                                    ? t(
+                                        "exposure.detail.recovery.compensationFailedTitle",
+                                      )
+                                    : t(
+                                        "exposure.detail.recovery.manualReconcileTitle",
+                                      )}
                           </Badge>
                         )}
                         <span className="font-medium">
