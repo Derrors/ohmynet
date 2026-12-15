@@ -482,6 +482,7 @@ export interface DeviceAdapterStatusDTO {
   last_success_at?: string;
   error_category?: string;
   error_message?: string;
+  consecutive_session_expired?: number;
   auto_poll_paused: boolean;
   alert_active?: boolean;
   alert_reason?: string;
@@ -503,7 +504,9 @@ export interface DeviceAdapterStatusDTO {
 export interface DeviceDTO {
   id: string;
   name: string;
+  name_source?: string;
   kind: DeviceKind;
+  kind_source?: string;
   mac: string;
   alias_macs?: string[];
   ips: string[];

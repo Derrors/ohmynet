@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/Derrors/ohmynet/internal/netx"
 )
 
 const (
@@ -29,6 +31,12 @@ const (
 	ObsSourceSSDP     = "ssdp"
 	ObsSourcePTR      = "ptr"
 	ObsSourceTraffic  = "traffic"
+
+	KindSourceManual = "manual"
+	KindSourceAuto   = "auto"
+
+	NameSourceManual = "manual"
+	NameSourceAuto   = "auto"
 
 	VendorSourceManual = "manual"
 	VendorSourceOUI    = "oui"
@@ -74,9 +82,6 @@ const (
 	// DefaultObservationRetentionDays 为 device_observations 默认保留天数（M5 §2：30 天）。
 	DefaultObservationRetentionDays = 30
 )
-
-// fakeIPPrefix 为 Clash/mihomo fake-ip 网段（198.18.0.0/15），发现流程一律排除。
-var fakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
 
 // AllowedKinds 定义设备类型合法枚举值。
 var AllowedKinds = []string{
@@ -136,43 +141,46 @@ type AdapterConfigView struct {
 	Enabled                bool    `json:"enabled"`
 }
 
-// AdapterStatus 存储设备适配器最近一次只读探测结果与错误分类（M5 §2 / §4.3 / M1）。
+// AdapterStatus 存储设备适配器最近一次只读探测结果与错误分类。
 type AdapterStatus struct {
-	State              string   `json:"state"` // ok | auth_failed | unreachable | parse_failed | rate_limited | unsupported_firmware | idle
-	LastReadAt         string   `json:"last_read_at,omitempty"`
-	LastSuccessAt      string   `json:"last_success_at,omitempty"`
-	ErrorCategory      string   `json:"error_category,omitempty"`
-	ErrorMessage       string   `json:"error_message,omitempty"`
-	AutoPollPaused     bool     `json:"auto_poll_paused"`
-	AlertActive        bool     `json:"alert_active"`
-	AlertReason        string   `json:"alert_reason,omitempty"`
-	PONStatus          string   `json:"pon_status,omitempty"`
-	PONRegistered      *bool    `json:"pon_registered,omitempty"`
-	RxPowerDBm         *float64 `json:"rx_power_dbm,omitempty"`
-	TxPowerDBm         *float64 `json:"tx_power_dbm,omitempty"`
-	TemperatureC       *float64 `json:"temperature_c,omitempty"`
-	VoltageV           *float64 `json:"voltage_v,omitempty"`
-	BiasCurrentMA      *float64 `json:"bias_current_ma,omitempty"`
-	WANIPv4            string   `json:"wan_ipv4,omitempty"`
-	WANIPv6            string   `json:"wan_ipv6,omitempty"`
-	WANIPv6Prefix      string   `json:"wan_ipv6_prefix,omitempty"`
-	WANGateway         string   `json:"wan_gateway,omitempty"`
-	WANIPv6Gateway     string   `json:"wan_ipv6_gateway,omitempty"`
-	WANConnectionState string   `json:"wan_connection_state,omitempty"`
-	WANConnectionType  string   `json:"wan_connection_type,omitempty"`
-	UptimeSeconds      *uint64  `json:"uptime_seconds,omitempty"`
-	Model              string   `json:"model,omitempty"`
-	FirmwareVersion    string   `json:"firmware_version,omitempty"`
-	HardwareVersion    string   `json:"hardware_version,omitempty"`
-	PONMode            string   `json:"pon_mode,omitempty"`
-	Warnings           []string `json:"warnings,omitempty"`
+	State                     string   `json:"state"` // ok | auth_failed | session_expired | unreachable | parse_failed | rate_limited | unsupported_firmware | idle
+	LastReadAt                string   `json:"last_read_at,omitempty"`
+	LastSuccessAt             string   `json:"last_success_at,omitempty"`
+	ErrorCategory             string   `json:"error_category,omitempty"`
+	ErrorMessage              string   `json:"error_message,omitempty"`
+	ConsecutiveSessionExpired int      `json:"consecutive_session_expired,omitempty"`
+	AutoPollPaused            bool     `json:"auto_poll_paused"`
+	AlertActive               bool     `json:"alert_active"`
+	AlertReason               string   `json:"alert_reason,omitempty"`
+	PONStatus                 string   `json:"pon_status,omitempty"`
+	PONRegistered             *bool    `json:"pon_registered,omitempty"`
+	RxPowerDBm                *float64 `json:"rx_power_dbm,omitempty"`
+	TxPowerDBm                *float64 `json:"tx_power_dbm,omitempty"`
+	TemperatureC              *float64 `json:"temperature_c,omitempty"`
+	VoltageV                  *float64 `json:"voltage_v,omitempty"`
+	BiasCurrentMA             *float64 `json:"bias_current_ma,omitempty"`
+	WANIPv4                   string   `json:"wan_ipv4,omitempty"`
+	WANIPv6                   string   `json:"wan_ipv6,omitempty"`
+	WANIPv6Prefix             string   `json:"wan_ipv6_prefix,omitempty"`
+	WANGateway                string   `json:"wan_gateway,omitempty"`
+	WANIPv6Gateway            string   `json:"wan_ipv6_gateway,omitempty"`
+	WANConnectionState        string   `json:"wan_connection_state,omitempty"`
+	WANConnectionType         string   `json:"wan_connection_type,omitempty"`
+	UptimeSeconds             *uint64  `json:"uptime_seconds,omitempty"`
+	Model                     string   `json:"model,omitempty"`
+	FirmwareVersion           string   `json:"firmware_version,omitempty"`
+	HardwareVersion           string   `json:"hardware_version,omitempty"`
+	PONMode                   string   `json:"pon_mode,omitempty"`
+	Warnings                  []string `json:"warnings,omitempty"`
 }
 
 // DeviceDTO 表示对外返回的设备记录。
 type DeviceDTO struct {
 	ID            string             `json:"id"`
 	Name          string             `json:"name"`
+	NameSource    string             `json:"name_source,omitempty"`
 	Kind          string             `json:"kind"`
+	KindSource    string             `json:"kind_source,omitempty"`
 	MAC           string             `json:"mac"`
 	AliasMACs     []string           `json:"alias_macs"`
 	IPs           []string           `json:"ips"`
@@ -421,7 +429,7 @@ func NormalizeIP(raw string) (string, error) {
 }
 
 // NormalizeDiscoveryIP 校验并规范化发现来源中的 IP：
-// 拒绝未指定、回环、多播与 fake-ip（198.18.0.0/15），并区分是否为链路本地地址（fe80::/10 或 169.254.0.0/16）。
+// 拒绝未指定、回环、多播与 fake-ip（198.18.0.0/15、fc00::/18），并区分是否为链路本地地址（fe80::/10 或 169.254.0.0/16）。
 func NormalizeDiscoveryIP(raw string) (ip string, family int, isLinkLocal bool, ok bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -438,7 +446,7 @@ func NormalizeDiscoveryIP(raw string) (ip string, family int, isLinkLocal bool, 
 	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() || addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() {
 		return "", 0, false, false
 	}
-	if addr.Is4() && fakeIPPrefix.Contains(addr) {
+	if netx.IsFakeIP(addr) {
 		return "", 0, false, false
 	}
 	fam := 4

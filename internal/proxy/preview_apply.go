@@ -453,14 +453,6 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 // 内部 Plan 构造与 Diff 统计
 // -----------------------------------------------------------------------------
 
-func (s *Service) buildPreviewOnly(ctx context.Context, instanceID string) (*PreviewResponse, error) {
-	p, err := s.buildPendingApplyPlanLocked(ctx, instanceID)
-	if err != nil {
-		return nil, err
-	}
-	return p.preview, nil
-}
-
 func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID string) (*pendingProxyPlan, error) {
 	inst, err := s.findInstance(instanceID)
 	if err != nil {
@@ -952,18 +944,6 @@ func extractRulesListFromRoot(root *yaml.Node) []string {
 		out = append(out, strings.TrimSpace(item.Value))
 	}
 	return out
-}
-
-func extractRulesList(cfgYAML []byte) []string {
-	root, _, err := parseRootMappingWithLines(cfgYAML)
-	if err != nil {
-		return nil
-	}
-	return extractRulesListFromRoot(root)
-}
-
-func countYAMLTopRules(cfgYAML []byte) int {
-	return len(extractRulesList(cfgYAML))
 }
 
 func diffStringSets(before, after []string) (added, removed []string) {

@@ -86,22 +86,6 @@ func FullChain(chains []string, fallback string) string {
 	return "DIRECT"
 }
 
-// ExtractDomain 按 neko-master 规则取域名：优先 metadata.host，为空回退 metadata.sniffHost。
-func ExtractDomain(host, sniffHost string) string {
-	if host != "" {
-		return host
-	}
-	return sniffHost
-}
-
-// ExtractRule 取规则字段，为空默认 "Match"。
-func ExtractRule(rule string) string {
-	if rule == "" {
-		return "Match"
-	}
-	return rule
-}
-
 // LastHop 返回 " > " 分隔链中的最后一跳。
 func LastHop(chain string) string {
 	parts := strings.Split(chain, ChainSeparator)

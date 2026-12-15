@@ -427,39 +427,6 @@ func extractGroupNodesByNameFromRoot(root *yaml.Node) map[string]*yaml.Node {
 	return out
 }
 
-// extractGroupNodesByName 解析 config.yaml 的 proxy-groups，返回 组名 -> 原始 *yaml.Node（供语义比较，M4b §4 #1）。
-func extractGroupNodesByName(cfg []byte) map[string]*yaml.Node {
-	if len(bytes.TrimSpace(cfg)) == 0 {
-		return make(map[string]*yaml.Node)
-	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal(bytes.TrimPrefix(cfg, []byte{0xEF, 0xBB, 0xBF}), &doc); err != nil {
-		return make(map[string]*yaml.Node)
-	}
-	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
-		return make(map[string]*yaml.Node)
-	}
-	return extractGroupNodesByNameFromRoot(doc.Content[0])
-}
-
-// semanticEqualManagedConfigs 判断两份 config.yaml 在除去受管 5 键内普通注释后的内容是否完全等价：
-//  1. 全部非接管顶层键语义一致；
-//  2. 5 个接管键语义一致、键序一致、空键存在性一致；
-//  3. rules 中的 `# ohmynet:managed ...` 托管行（顺序与注释）逐条一致。
-//
-// 用于导入后立即预览时，若仅有 proxy-groups 等受管区内的普通注释差异，避免无意义的写盘与非空 Plan（M4b §4 #1）。
-func semanticEqualManagedConfigs(curCfg, newCfg []byte) bool {
-	if bytes.Equal(curCfg, newCfg) {
-		return true
-	}
-	curRoot, curLines, err1 := parseRootMappingWithLines(curCfg)
-	newRoot, newLines, err2 := parseRootMappingWithLines(newCfg)
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	return semanticEqualManagedConfigsParsed(curRoot, curLines, newRoot, newLines)
-}
-
 func semanticEqualManagedConfigsParsed(curRoot *yaml.Node, curLines []string, newRoot *yaml.Node, newLines []string) bool {
 	if curRoot == nil || newRoot == nil {
 		return false

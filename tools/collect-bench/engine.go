@@ -56,14 +56,14 @@ type MinuteRecord struct {
 	EstUnseenDownLoss float64 `json:"est_unseen_down_loss"`
 
 	// WS 负载与活动连接规模
-	WSFrames         int64   `json:"ws_frames"`
-	WSBytes          int64   `json:"ws_bytes"`
-	WSMaxFrameBytes  int64   `json:"ws_max_frame_bytes"`
-	WSAvgFrameBytes  float64 `json:"ws_avg_frame_bytes"`
-	WSBytesPerSec    float64 `json:"ws_bytes_per_sec"`
-	ActiveConnsAvg   float64 `json:"active_conns_avg"`
-	ActiveConnsMax   int     `json:"active_conns_max"`
-	ActiveConnsSum   int64   `json:"-"`
+	WSFrames        int64   `json:"ws_frames"`
+	WSBytes         int64   `json:"ws_bytes"`
+	WSMaxFrameBytes int64   `json:"ws_max_frame_bytes"`
+	WSAvgFrameBytes float64 `json:"ws_avg_frame_bytes"`
+	WSBytesPerSec   float64 `json:"ws_bytes_per_sec"`
+	ActiveConnsAvg  float64 `json:"active_conns_avg"`
+	ActiveConnsMax  int     `json:"active_conns_max"`
+	ActiveConnsSum  int64   `json:"-"`
 
 	// 进程资源占用（单核百分比与 RSS KiB）
 	MihomoCPUPctAvg float64 `json:"mihomo_cpu_pct_avg"`
@@ -140,16 +140,16 @@ func (w *memTrafficWriter) snapshotAll() map[string]minuteCaptured {
 }
 
 type shadowConn struct {
-	startMS       int64
-	firstSeenMS   int64
-	lastSeenMS    int64
-	lastUpload    int64
-	lastDownload  int64
-	capturedUp    int64
-	capturedDown  int64
-	lastStepUp    int64
-	lastStepDown  int64
-	preexisting   bool
+	startMS      int64
+	firstSeenMS  int64
+	lastSeenMS   int64
+	lastUpload   int64
+	lastDownload int64
+	capturedUp   int64
+	capturedDown int64
+	lastStepUp   int64
+	lastStepDown int64
+	preexisting  bool
 }
 
 // BenchEngine 复用 internal/traffic/collector.Collector 计算被捕获流量，并同步统计真值差值、寿命分组与 WS 负载。

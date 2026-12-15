@@ -32,17 +32,6 @@ func RedactToken(plain string) string {
 	return redact.TokenWithKey(defaultRedactHMACKey, plain)
 }
 
-// RedactURLQueryAndUserInfoWithKey 脱敏 URL 中的 userinfo 与 host 之后的全部内容（path、query、fragment，B2 #2）。
-// 保留 scheme 与 host，防止 DoH 路径 token、订阅路径 token 或 query/userinfo 凭据泄露。
-func RedactURLQueryAndUserInfoWithKey(key []byte, raw string) string {
-	return redact.URLQueryAndUserInfoWithKey(key, raw)
-}
-
-// RedactURLQueryAndUserInfo 使用默认 HMAC 密钥脱敏 URL 中的 userinfo 及 host 之后的 path/query/fragment（B2 #2）。
-func RedactURLQueryAndUserInfo(raw string) string {
-	return redact.URLQueryAndUserInfoWithKey(defaultRedactHMACKey, raw)
-}
-
 // RedactPublicOrURLWithKey 若 raw 为公开的、不含 userinfo/query/fragment 的 http(s) 地址则原样返回，
 // 否则按 RedactURLQueryAndUserInfoWithKey 脱敏（M4b S1：用于控制台测速响应与 debug 日志）。
 func RedactPublicOrURLWithKey(key []byte, raw string) string {

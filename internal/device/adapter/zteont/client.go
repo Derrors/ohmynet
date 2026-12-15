@@ -857,24 +857,79 @@ func (c *whitelistedClient) endpointStats() []adapter.EndpointCallStat {
 	return out
 }
 
+// knownSessionCookieNames 限定光猫只读适配器认可的会话 Cookie 名（小写比对），
+// 排除 LoginErrCnt、_TESTCOOKIESUPPORT 等非会话辅助 Cookie，防止失败登录误判为已建会话。
+var knownSessionCookieNames = map[string]bool{
+	"sid":        true,
+	"gchsid":     true,
+	"sessionid":  true,
+	"sessid":     true,
+	"jsessionid": true,
+	"phpsessid":  true,
+}
+
+func isValidSessionCookie(ck *http.Cookie) (string, string, bool) {
+	if ck == nil {
+		return "", "", false
+	}
+	name := strings.TrimSpace(ck.Name)
+	val := strings.TrimSpace(ck.Value)
+	if name == "" || val == "" || strings.EqualFold(val, "deleted") || val == "0" {
+		return "", "", false
+	}
+	lowerName := strings.ToLower(name)
+	if !knownSessionCookieNames[lowerName] {
+		return "", "", false
+	}
+	if ck.MaxAge < 0 {
+		return "", "", false
+	}
+	return lowerName, val, true
+}
+
+func (c *whitelistedClient) snapshotSessionCookies() map[string]string {
+	out := make(map[string]string)
+	if c == nil || c.httpClient == nil || c.httpClient.Jar == nil || c.baseURL == nil {
+		return out
+	}
+	for _, ck := range c.httpClient.Jar.Cookies(c.baseURL) {
+		if key, val, ok := isValidSessionCookie(ck); ok {
+			out[key] = val
+		}
+	}
+	return out
+}
+
+// hasNewOrChangedSessionCookie 仅在登录 POST 响应（含跟随的同源重定向跳写入 jar）新下发了有效会话 Cookie，
+// 或使已有会话 Cookie 的值相对登录前快照发生变化时返回 true，防止登录前匿名 Cookie 被误判为登录已确认。
+func (c *whitelistedClient) hasNewOrChangedSessionCookie(before map[string]string, respCookies []*http.Cookie) bool {
+	hasChanged := func(list []*http.Cookie) bool {
+		for _, ck := range list {
+			key, val, ok := isValidSessionCookie(ck)
+			if !ok {
+				continue
+			}
+			if prev, existed := before[key]; !existed || prev != val {
+				return true
+			}
+		}
+		return false
+	}
+	if hasChanged(respCookies) {
+		return true
+	}
+	if c != nil && c.httpClient != nil && c.httpClient.Jar != nil && c.baseURL != nil {
+		return hasChanged(c.httpClient.Jar.Cookies(c.baseURL))
+	}
+	return false
+}
+
 func (c *whitelistedClient) hasSessionCookie(respCookies []*http.Cookie) bool {
 	check := func(list []*http.Cookie) bool {
 		for _, ck := range list {
-			if ck == nil {
-				continue
+			if _, _, ok := isValidSessionCookie(ck); ok {
+				return true
 			}
-			name := strings.TrimSpace(ck.Name)
-			val := strings.TrimSpace(ck.Value)
-			if name == "" || val == "" || strings.EqualFold(val, "deleted") || val == "0" {
-				continue
-			}
-			if strings.EqualFold(name, "_TESTCOOKIESUPPORT") {
-				continue
-			}
-			if ck.MaxAge < 0 {
-				continue
-			}
-			return true
 		}
 		return false
 	}

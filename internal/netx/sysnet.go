@@ -36,8 +36,11 @@ const (
 )
 
 var (
-	// fakeIPPrefix 为 Clash/mihomo fake-ip 默认占用的 RFC 2544 网段（198.18.0.0/15）。
+	// fakeIPPrefix 为 Clash/mihomo fake-ip 默认占用的 IPv4 RFC 2544 网段（198.18.0.0/15）。
 	fakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
+	// fakeIPv6Prefix 为 mihomo 默认占用的 IPv6 fake-ip 网段（fc00::/18）；
+	// 按 RFC 4193，局域网本地分配的 ULA 位于 fd00::/8，fc00::/8 未分配。
+	fakeIPv6Prefix = netip.MustParsePrefix("fc00::/18")
 	// cgnatPrefix 为 RFC 6598 运营商级 NAT 共享地址段（100.64.0.0/10）。
 	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 	// DefaultDNSUpstreams 为默认公共 DNS 上游（IP 字面量，避免解析自身陷入循环）。
@@ -50,8 +53,8 @@ var (
 
 	// ErrNoPhysicalEgress 表示无法在 main 表中找到非 TUN 的物理默认出口网卡。
 	ErrNoPhysicalEgress = errors.New("no physical default egress interface found in main routing table")
-	// ErrDNSFakeIPHijack 表示解析结果落入 fake-ip 网段（198.18.0.0/15）。
-	ErrDNSFakeIPHijack = errors.New("dns response contains fake-ip address in 198.18.0.0/15")
+	// ErrDNSFakeIPHijack 表示解析结果落入 fake-ip 网段（198.18.0.0/15 或 fc00::/18）。
+	ErrDNSFakeIPHijack = errors.New("dns response contains fake-ip address in 198.18.0.0/15 or fc00::/18")
 )
 
 // LinkInfo 描述系统网络接口基础信息。
@@ -134,13 +137,16 @@ type SysNet interface {
 	Neighbors(linkName string, family int) ([]NeighInfo, error)
 }
 
-// IsFakeIP 判断地址是否位于 mihomo/Clash fake-ip 网段（198.18.0.0/15）。
+// IsFakeIP 判断地址是否位于 mihomo/Clash 默认 fake-ip 网段（IPv4 198.18.0.0/15 或 IPv6 fc00::/18）。
 func IsFakeIP(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return false
 	}
 	addr = addr.Unmap()
-	return addr.Is4() && fakeIPPrefix.Contains(addr)
+	if addr.Is4() {
+		return fakeIPPrefix.Contains(addr)
+	}
+	return fakeIPv6Prefix.Contains(addr)
 }
 
 // IsCGNAT 判断地址是否位于 RFC 6598 运营商级 NAT 地址段（100.64.0.0/10）。

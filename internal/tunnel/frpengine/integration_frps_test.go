@@ -797,7 +797,7 @@ func TestFRPSHTTPSProxyWithIngressPROXYProtocolV2XFF(t *testing.T) {
 	if err := app.Bootstrap(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = app.ResetBootstrapState() })
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
 	if err := app.RunAllMigrations(); err != nil {
 		t.Fatal(err)
 	}
@@ -1045,7 +1045,10 @@ func TestQ5TLSCAAndInsecureSkipVerifyAgainstInProcessFRPS(t *testing.T) {
 			if wantOnline && len(frps.observedLoginIPs()) > loginsBefore {
 				break
 			}
-			if !wantOnline && !eng.IsRunning(serverID) {
+			stateMu.Lock()
+			st, em := curState, lastErr
+			stateMu.Unlock()
+			if !wantOnline && st == frpengine.ServerStateError && em != "" {
 				break
 			}
 			time.Sleep(40 * time.Millisecond)
@@ -1064,8 +1067,8 @@ func TestQ5TLSCAAndInsecureSkipVerifyAgainstInProcessFRPS(t *testing.T) {
 			if loginsAfter > loginsBefore {
 				t.Fatalf("expected server %s NOT to pass TLS handshake, but frps recorded login", serverID)
 			}
-			if eng.IsRunning(serverID) || finalState != frpengine.ServerStateError {
-				t.Fatalf("expected server %s to exit with error state on TLS mismatch, got running=%v state=%s err=%s",
+			if !eng.IsRunning(serverID) || finalState != frpengine.ServerStateError || finalErr == "" {
+				t.Fatalf("expected server %s to stay alive in error state retrying on TLS mismatch, got running=%v state=%s err=%s",
 					serverID, eng.IsRunning(serverID), finalState, finalErr)
 			}
 		}
@@ -1086,6 +1089,117 @@ func TestQ5TLSCAAndInsecureSkipVerifyAgainstInProcessFRPS(t *testing.T) {
 	t.Run("mismatched CA takes precedence over insecure=true", func(t *testing.T) {
 		runCase(t, "q5srv0000000005", wrongCA, true, false, false)
 	})
+}
+
+func TestFRPCWrongTokenNeverReportsRunningAndPreservesRealError(t *testing.T) {
+	const goodToken = "correct-secret-token-xyz"
+	frps := startInProcessFRPS(t, "127.0.0.1", goodToken, "", "", false)
+
+	var mu sync.Mutex
+	var states []frpengine.ServerState
+	var errs []string
+	obs := &q5TestObserver{
+		onState: func(state frpengine.ServerState, lastErr string) {
+			mu.Lock()
+			states = append(states, state)
+			errs = append(errs, lastErr)
+			mu.Unlock()
+		},
+	}
+
+	var activeToken atomic.Value
+	activeToken.Store("wrong-token-abc")
+
+	eng, err := frpengine.New(frpengine.Options{
+		DataDir:             t.TempDir(),
+		Observer:            obs,
+		StartupStableWindow: 50 * time.Millisecond,
+		ProxyCheckInterval:  time.Hour,
+		RestartMinInterval:  20 * time.Millisecond,
+		Loader: func(_ context.Context, id string) (*frpengine.RuntimeBundle, error) {
+			tok, _ := activeToken.Load().(string)
+			common, err := frpengine.BuildClientCommonConfig(frpengine.ServerSpec{
+				OriginalAddr:   "127.0.0.1",
+				ResolvedIP:     "127.0.0.1",
+				ConnectLocalIP: "127.0.0.1",
+				ServerPort:     frps.bindPort,
+				Auth:           frpengine.AuthSpec{Method: "token", Token: tok},
+				Transport:      frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: boolPtr(false)}},
+			})
+			if err != nil {
+				return nil, err
+			}
+			return &frpengine.RuntimeBundle{
+				ServerID:     id,
+				Common:       common,
+				CommonHash:   frpengine.CommonConfigHash(common),
+				BoundLocalIP: "127.0.0.1",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.StopAll()
+
+	const srvID = "srvbadtok000001"
+	if err := eng.Start(srvID); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	// 等待至少两次登录拒绝周期，验证从未误报 running 且真实 token 错误保留在 last_error 中。
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		errCount := 0
+		for _, st := range states {
+			if st == frpengine.ServerStateError {
+				errCount++
+			}
+		}
+		mu.Unlock()
+		if errCount >= 2 {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	mu.Lock()
+	snapStates := append([]frpengine.ServerState(nil), states...)
+	snapErrs := append([]string(nil), errs...)
+	mu.Unlock()
+
+	sawTokenErr := false
+	for i, st := range snapStates {
+		if st == frpengine.ServerStateRunning {
+			t.Fatalf("wrong token must never report running state, states=%v errs=%v", snapStates, snapErrs)
+		}
+		if st == frpengine.ServerStateError && strings.Contains(strings.ToLower(snapErrs[i]), "token") {
+			sawTokenErr = true
+		}
+	}
+	if !sawTokenErr {
+		t.Fatalf("expected real token mismatch error preserved in last_error, states=%v errs=%v", snapStates, snapErrs)
+	}
+
+	// 修复 token 并重启后，应真实登录成功并进入 running，同时清空错误。
+	activeToken.Store(goodToken)
+	if !eng.RequestRestart(srvID) {
+		t.Fatal("RequestRestart returned false")
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		reached := len(states) > 0 && states[len(states)-1] == frpengine.ServerStateRunning && errs[len(errs)-1] == ""
+		mu.Unlock()
+		if reached {
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	t.Fatalf("expected server to reach running after fixing token, states=%v errs=%v", states, errs)
 }
 
 type q5TestObserver struct {

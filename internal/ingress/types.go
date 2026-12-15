@@ -148,7 +148,7 @@ func NormalizeRouteHostname(raw string) (string, error) {
 	return h, nil
 }
 
-// ValidateUpstreamURL 校验并规范化上游地址：仅允许 http:// 或 https:// 加 host[:port]，不允许嵌入 userinfo。
+// ValidateUpstreamURL 校验并规范化上游地址：仅允许 http:// 或 https://，可附带可选基础路径，不允许嵌入 userinfo。
 func ValidateUpstreamURL(raw string) (*url.URL, string, int, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {

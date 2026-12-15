@@ -87,7 +87,7 @@ func SafeExtractTarGz(archivePath, destDir string, maxInflated int64) ([]string,
 			if err := os.MkdirAll(targetPath, 0o755); err != nil {
 				return nil, fmt.Errorf("mkdir %q: %w", cleanRel, err)
 			}
-		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeReg:
 			if _, dup := seen[cleanRel]; dup {
 				return nil, fmt.Errorf("%w: duplicate entry %q", ErrUnsafeArchiveEntry, cleanRel)
 			}

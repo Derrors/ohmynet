@@ -115,11 +115,6 @@ func IsSystemManagedKind(kind string) bool {
 	return k == KindTLSKey || k == KindACMEAccount || k == KindAgent
 }
 
-// IsValidKind 检查 kind 是否在允许的枚举集合内（大小写不敏感）。
-func IsValidKind(kind string) bool {
-	return allowedKindsSet[strings.ToLower(strings.TrimSpace(kind))]
-}
-
 // ValidateKind 校验并规范化密钥类型枚举；allowEmpty 为 true 时空值默认回退为 "generic"（用于新建兼容）。
 func ValidateKind(raw string, allowEmpty bool) (string, error) {
 	k := strings.ToLower(strings.TrimSpace(raw))

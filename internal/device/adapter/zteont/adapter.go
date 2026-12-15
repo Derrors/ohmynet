@@ -366,12 +366,13 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 		}
 	}()
 
+	preLoginCookies := cli.snapshotSessionCookies()
 	loginResp, err := cli.do(ctx, http.MethodPost, "/?_type=loginData&_tag=login_entry", form, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	loginConfirmed, loginErr := evaluateLuaLoginResponse(cli, loginResp)
+	loginConfirmed, loginErr := evaluateLuaLoginResponse(cli, preLoginCookies, loginResp)
 	if loginErr != nil {
 		// 服务端已明确拒绝登录（未建会话），无需再发登出 POST
 		shouldLogout = false
@@ -408,7 +409,7 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 
 	// 1. 光模块与 PON 状态页
 	for _, ep := range opticalEndpoints {
-		resp, kv, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep)
+		resp, kv, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep, loginConfirmed && hasParsedStatusPage(snap))
 		if authOrFatalErr != nil {
 			return nil, authOrFatalErr
 		}
@@ -428,7 +429,7 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 
 	// 2. 设备信息与在线时长页
 	for _, ep := range devInfoEndpoints {
-		_, kv, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep)
+		_, kv, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep, loginConfirmed && hasParsedStatusPage(snap))
 		if authOrFatalErr != nil {
 			return nil, authOrFatalErr
 		}
@@ -445,9 +446,9 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 		}
 	}
 
-	// 3. WAN 状态页（M10：支持多实例 INTERNET 筛选，绝不被 status_dev_info 覆盖）
+	// 3. WAN 状态页（支持多实例 INTERNET 筛选，绝不被 status_dev_info 覆盖）
 	for _, ep := range wanEndpoints {
-		resp, _, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep)
+		resp, _, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep, loginConfirmed && hasParsedStatusPage(snap))
 		if authOrFatalErr != nil {
 			return nil, authOrFatalErr
 		}
@@ -467,13 +468,13 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 		}
 	}
 
-	// B1 #2：登录后的所有状态页都读不到数据（readOK==0）一律归为 auth_failed 并暂停自动轮询。
+	// 登录后的所有状态页都读不到数据（readOK==0）一律按 fail-closed 归为 auth_failed 并暂停自动轮询。
 	if readOK == 0 {
 		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT status pages returned no authenticated data"}
 	}
 
 	if snap.Optical == nil && snap.WAN == nil && snap.Uptime == nil && snap.Device == nil {
-		// B1 #3：仅当登录已收到明确成功信号（如会话 Cookie 或 SUCC）时才归为 parse_failed；否则 fail-closed 归为 auth_failed。
+		// 仅当登录已收到明确成功信号（如会话 Cookie 或 SUCC）时才归为 parse_failed；否则 fail-closed 归为 auth_failed。
 		if loginConfirmed {
 			return nil, safeParseErr("no recognizable ONT status fields found")
 		}
@@ -484,14 +485,28 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 	return snap, nil
 }
 
-func fetchLuaStatusPage(ctx context.Context, cli *whitelistedClient, ep string) (*clientResponse, map[string]string, bool, error) {
+// hasParsedStatusPage 判断本次会话是否已成功解析出至少一个受保护状态页的有效数据。
+func hasParsedStatusPage(snap *adapter.ONTSnapshot) bool {
+	return snap != nil && (snap.Optical != nil || snap.WAN != nil || snap.Uptime != nil || snap.Device != nil)
+}
+
+// classifySessionLoss 区分「本次会话已确认登录且成功解析过至少一个状态页后被挤掉/过期」与「登录失败或首状态页即被拒」：
+// 仅当 sessionProven=true 时归为 session_expired（不暂停轮询），否则一律 fail-closed 归为 auth_failed。
+func classifySessionLoss(sessionProven bool, msg string) *adapter.AdapterError {
+	if sessionProven {
+		return &adapter.AdapterError{Category: adapter.ErrCategorySessionExpired, Message: msg}
+	}
+	return &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: msg}
+}
+
+func fetchLuaStatusPage(ctx context.Context, cli *whitelistedClient, ep string, loginConfirmed bool) (*clientResponse, map[string]string, bool, error) {
 	resp, err := cli.do(ctx, http.MethodGet, ep, nil, nil)
 	if err != nil {
 		if errors.Is(err, ErrCrossHostRedirect) || errors.Is(err, ErrDisallowedSameOriginRedirect) || errors.Is(err, ErrEndpointNotAllowed) {
 			return nil, nil, false, err
 		}
 		cat := adapter.ErrorCategory(err)
-		if cat == adapter.ErrCategoryAuthFailed || cat == adapter.ErrCategoryRateLimited {
+		if cat == adapter.ErrCategoryAuthFailed || cat == adapter.ErrCategorySessionExpired || cat == adapter.ErrCategoryRateLimited {
 			return nil, nil, false, err
 		}
 		return nil, nil, false, nil
@@ -499,19 +514,19 @@ func fetchLuaStatusPage(ctx context.Context, cli *whitelistedClient, ep string) 
 	if resp.StatusCode != http.StatusOK {
 		return nil, nil, false, nil
 	}
-	// B1 #2：重定向回登录页或命中登录页特征，立即归为 auth_failed
+	// 重定向回登录页或命中登录页特征：登录已确认则归为会话失效，未确认则 fail-closed 归为认证失败。
 	if isRedirectedToLogin(resp) || looksLikeLoginPage(resp.Body) {
-		return nil, nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT redirected status request to login page"}
+		return nil, nil, false, classifySessionLoss(loginConfirmed, "ONT redirected status request to login page")
 	}
 	if looksLikeSessionTimeout(resp.Body, nil) {
-		return nil, nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT session expired during read"}
+		return nil, nil, false, classifySessionLoss(loginConfirmed, "ONT session expired during read")
 	}
 	kv, kErr := ParseLuaXMLParams(resp.Body)
 	if kErr != nil {
 		return nil, nil, false, nil
 	}
 	if looksLikeSessionTimeout(resp.Body, kv) {
-		return nil, nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT session expired during read"}
+		return nil, nil, false, classifySessionLoss(loginConfirmed, "ONT session expired during read")
 	}
 	if len(kv) == 0 {
 		return nil, nil, false, nil
@@ -637,11 +652,12 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 		"Origin":  cli.originHeader(),
 		"Referer": cli.refererHeader(loginPath),
 	}
+	preLoginCookies := cli.snapshotSessionCookies()
 	loginResp, err := cli.do(ctx, http.MethodPost, loginPath, form, loginHeaders)
 	if err != nil {
 		return nil, err
 	}
-	loginConfirmed, loginErr := evaluateGCHLoginResponse(cli, loginResp)
+	loginConfirmed, loginErr := evaluateGCHLoginResponse(cli, preLoginCookies, loginResp)
 	if loginErr != nil {
 		shouldLogout = false
 		return nil, loginErr
@@ -667,12 +683,12 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT status menu request rejected"}
 		}
 		if isRedirectedToLogin(menuResp) || isGCHLoginPage(menuResp.Body) || looksLikeLoginPage(menuResp.Body) || looksLikeSessionTimeout(menuResp.Body, nil) {
-			// 登录已建会话，保留 S8 defer 登出照常执行以防会话残留（qa.md A4）。
-			return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT status menu redirected to login page"}
+			// 尚未解析到任何状态页，fail-closed 归为 auth_failed，并保留 defer 登出以防会话残留。
+			return nil, classifySessionLoss(false, "ONT status menu redirected to login page")
 		}
 		if menuResp.FinalURL != nil && menuResp.FinalURL.EscapedPath() == "/unicom.html" {
 			cli.setAuthenticated("/unicom.html")
-			// qa.md A5：仅当 /unicom.html 含有 template.gch 主内容 iframe 时，顺着本次已建立的 menu.gch -> unicom.html 会话读取 GET /template.gch（无 query，同源 Referer /unicom.html）。
+			// 仅当 /unicom.html 含有 template.gch 主内容 iframe 时，顺着本次已建立的 menu.gch -> unicom.html 会话读取 GET /template.gch（无 query，同源 Referer /unicom.html）。
 			if hasGCHTemplateFrame(menuResp.Body) {
 				tplHeaders := map[string]string{
 					"Referer": cli.refererHeader("/unicom.html"),
@@ -690,7 +706,7 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 						return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT status template frame request rejected"}
 					}
 					if isRedirectedToLogin(tplResp) || isGCHLoginPage(tplResp.Body) || looksLikeLoginPage(tplResp.Body) || looksLikeSessionTimeout(tplResp.Body, nil) {
-						return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT status template frame redirected to login page"}
+						return nil, classifySessionLoss(false, "ONT status template frame redirected to login page")
 					}
 					templateBody = tplResp.Body
 					cli.setAuthenticated("/template.gch")
@@ -708,9 +724,9 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 		ResolvedEndpoints: make(map[string]string, 4),
 	}
 
-	// qa.md A6 #1-#4：进入 /unicom.html 后严禁绕过 /template.gch 直接请求 /getpage.gch；
+	// 进入 /unicom.html 后严禁绕过 /template.gch 直接请求 /getpage.gch；
 	// 已进入 /template.gch 时直接复用 TABLE_DEV 解析设备信息（不访问 status_dev_info_t.gch），
-	// 并严格按顺序读取 3 个 A6 状态页（出错即停，S8 defer 照常登出）。
+	// 并严格按顺序读取 3 个状态页（出错即停，defer 照常登出）。
 	if cli.hasEnteredUnicomFrame() && !cli.hasEnteredTemplateFrame() {
 		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT .gch status pages returned no authenticated data"}
 	}
@@ -742,7 +758,7 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 	readOK := 0
 
 	for _, ep := range opticalEndpoints {
-		_, kv, ok, authOrFatalErr := fetchGCHStatusPage(ctx, cli, ep)
+		_, kv, ok, authOrFatalErr := fetchGCHStatusPage(ctx, cli, ep, loginConfirmed && hasParsedStatusPage(snap))
 		if authOrFatalErr != nil {
 			return nil, authOrFatalErr
 		}
@@ -760,7 +776,7 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 	}
 
 	for _, ep := range devInfoEndpoints {
-		_, kv, ok, authOrFatalErr := fetchGCHStatusPage(ctx, cli, ep)
+		_, kv, ok, authOrFatalErr := fetchGCHStatusPage(ctx, cli, ep, loginConfirmed && hasParsedStatusPage(snap))
 		if authOrFatalErr != nil {
 			return nil, authOrFatalErr
 		}
@@ -778,7 +794,7 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 	}
 
 	for _, ep := range wanEndpoints {
-		resp, _, ok, authOrFatalErr := fetchGCHStatusPage(ctx, cli, ep)
+		resp, _, ok, authOrFatalErr := fetchGCHStatusPage(ctx, cli, ep, loginConfirmed && hasParsedStatusPage(snap))
 		if authOrFatalErr != nil {
 			return nil, authOrFatalErr
 		}
@@ -810,12 +826,12 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 	return snap, nil
 }
 
-// readGCHTemplateStatusPages 按 qa.md A6 #1-#4 严格顺序读取 3 个已确认只读状态子页（均带 Referer: <origin>/template.gch）：
+// readGCHTemplateStatusPages 严格顺序读取 3 个已确认只读状态子页（均带 Referer: <origin>/template.gch）：
 //  1. /getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch（PON 光功率）
 //  2. /getpage.gch?pid=1002&nextpage=status_ethwan_if_t.gch（IPv4 WAN）
 //  3. /getpage.gch?pid=1002&nextpage=status_wanstatu_ipv6wansta_t.gch（IPv6 WAN）
 //
-// 任何一步出现 HTTP/网络/认证错误均立即停止返回错误（由调用方 S8 defer 照常登出）。
+// 任何一步出现 HTTP/网络/认证错误均立即停止返回错误（由调用方 defer 照常登出）。
 func readGCHTemplateStatusPages(ctx context.Context, cli *whitelistedClient, snap *adapter.ONTSnapshot, loginConfirmed bool) error {
 	const (
 		epOptical = "/getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch"
@@ -840,11 +856,12 @@ func readGCHTemplateStatusPages(ctx context.Context, cli *whitelistedClient, sna
 		if resp.StatusCode != http.StatusOK {
 			return nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryUnreachable, Message: fmt.Sprintf("ONT status subpage returned HTTP %d", resp.StatusCode)}
 		}
+		sessionProven := loginConfirmed && hasParsedStatusPage(snap)
 		if isRedirectedToLogin(resp) || isGCHLoginPage(resp.Body) || looksLikeLoginPage(resp.Body) {
-			return nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT redirected to login page"}
+			return nil, false, classifySessionLoss(sessionProven, "ONT redirected to login page")
 		}
 		if looksLikeSessionTimeout(resp.Body, nil) {
-			return nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT session expired during read"}
+			return nil, false, classifySessionLoss(sessionProven, "ONT session expired during read")
 		}
 		return resp, false, nil
 	}
@@ -909,14 +926,14 @@ func readGCHTemplateStatusPages(ctx context.Context, cli *whitelistedClient, sna
 	return nil
 }
 
-func fetchGCHStatusPage(ctx context.Context, cli *whitelistedClient, ep string) (*clientResponse, map[string]string, bool, error) {
+func fetchGCHStatusPage(ctx context.Context, cli *whitelistedClient, ep string, loginConfirmed bool) (*clientResponse, map[string]string, bool, error) {
 	resp, err := cli.do(ctx, http.MethodGet, ep, nil, nil)
 	if err != nil {
 		if errors.Is(err, ErrCrossHostRedirect) || errors.Is(err, ErrDisallowedSameOriginRedirect) || errors.Is(err, ErrEndpointNotAllowed) {
 			return nil, nil, false, err
 		}
 		cat := adapter.ErrorCategory(err)
-		if cat == adapter.ErrCategoryAuthFailed || cat == adapter.ErrCategoryRateLimited {
+		if cat == adapter.ErrCategoryAuthFailed || cat == adapter.ErrCategorySessionExpired || cat == adapter.ErrCategoryRateLimited {
 			return nil, nil, false, err
 		}
 		return nil, nil, false, nil
@@ -925,10 +942,10 @@ func fetchGCHStatusPage(ctx context.Context, cli *whitelistedClient, ep string) 
 		return nil, nil, false, nil
 	}
 	if isRedirectedToLogin(resp) || isGCHLoginPage(resp.Body) || looksLikeLoginPage(resp.Body) {
-		return nil, nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT redirected to login page"}
+		return nil, nil, false, classifySessionLoss(loginConfirmed, "ONT redirected to login page")
 	}
 	if looksLikeSessionTimeout(resp.Body, nil) {
-		return nil, nil, false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT session expired during read"}
+		return nil, nil, false, classifySessionLoss(loginConfirmed, "ONT session expired during read")
 	}
 	kv := ParseGCHParams(resp.Body)
 	if len(kv) == 0 {
@@ -948,7 +965,7 @@ func resolveRoleEndpoints(resolved map[string]string, role string, candidates []
 //   - 空响应、非 200、JSON、HTML、非法 XML、含任何错误字段或登录页标记 -> 立刻返回 auth_failed（锁定则返回 rate_limited）；
 //   - 仅当出现明确成功信号（会话 Cookie、sess_token、IF_ERRORSTR=SUCC 等）时返回 confirmed=true；
 //   - 干净空 XML 根在无显式错误时返回 confirmed=false，后续状态页若无有效结构仍一律归为 auth_failed。
-func evaluateLuaLoginResponse(cli *whitelistedClient, resp *clientResponse) (bool, error) {
+func evaluateLuaLoginResponse(cli *whitelistedClient, preLoginCookies map[string]string, resp *clientResponse) (bool, error) {
 	if resp == nil {
 		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT login rejected"}
 	}
@@ -1008,8 +1025,8 @@ func evaluateLuaLoginResponse(cli *whitelistedClient, resp *clientResponse) (boo
 	}
 
 	// 注意：ZTE Lua/XML 固件登录成功时常返回 Set-Cookie + <login_need_refresh>1</login_need_refresh> 通知前端跳转主界面；
-	// 仅在无错误字段且有明确会话 Cookie / SUCC / sess_token 时才认定 confirmed=true；无 Cookie 时由后续状态页 fail-closed 复核。
-	confirmed := cli.hasSessionCookie(resp.SetCookies) ||
+	// 仅在无错误字段且本次 POST 新下发/轮换了会话 Cookie（相对登录前 jar 快照），或明确返回 SUCC / sess_token 时才认定 confirmed=true。
+	confirmed := cli.hasNewOrChangedSessionCookie(preLoginCookies, resp.SetCookies) ||
 		strings.EqualFold(firstParam(kv, "IF_ERRORSTR"), "SUCC") ||
 		firstParam(kv, "sess_token", "SessToken", "sid") != "" ||
 		strings.EqualFold(firstParam(kv, "login_status", "loginResult"), "success") ||
@@ -1017,7 +1034,7 @@ func evaluateLuaLoginResponse(cli *whitelistedClient, resp *clientResponse) (boo
 	return confirmed, nil
 }
 
-func evaluateGCHLoginResponse(cli *whitelistedClient, resp *clientResponse) (bool, error) {
+func evaluateGCHLoginResponse(cli *whitelistedClient, preLoginCookies map[string]string, resp *clientResponse) (bool, error) {
 	if resp == nil {
 		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
 	}
@@ -1045,7 +1062,7 @@ func evaluateGCHLoginResponse(cli *whitelistedClient, resp *clientResponse) (boo
 	if isRedirectedToLogin(resp) || looksLikeGCHLoginFailure(trimmed) || isGCHLoginPage(trimmed) || looksLikeLoginPage(trimmed) {
 		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
 	}
-	confirmed := cli.hasSessionCookie(resp.SetCookies)
+	confirmed := cli.hasNewOrChangedSessionCookie(preLoginCookies, resp.SetCookies)
 	return confirmed, nil
 }
 

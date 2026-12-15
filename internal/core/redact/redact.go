@@ -66,11 +66,6 @@ func TokenWithKey(key []byte, plain string) string {
 	return fmt.Sprintf("«redacted:%s»", hex.EncodeToString(mac.Sum(nil))[:8])
 }
 
-// Token 使用进程级默认 HMAC 密钥生成脱敏占位符 `«redacted:<hmac前8位>»`。
-func Token(plain string) string {
-	return TokenWithKey(defaultHMACKey, plain)
-}
-
 // IsPublicURL 判断 raw 是否为不含 userinfo、query、fragment 的公开 http/https 地址。
 func IsPublicURL(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -119,11 +114,6 @@ func URLQueryAndUserInfoWithKey(key []byte, raw string) string {
 		b.WriteByte('/')
 	}
 	return b.String()
-}
-
-// URLQueryAndUserInfo 使用默认 HMAC 密钥脱敏 URL 中的 userinfo 及 host 之后的 path/query/fragment。
-func URLQueryAndUserInfo(raw string) string {
-	return URLQueryAndUserInfoWithKey(defaultHMACKey, raw)
 }
 
 // PublicOrURLWithKey 若 raw 为公开的、不含 userinfo/query/fragment 的 http(s) 地址则原样返回，

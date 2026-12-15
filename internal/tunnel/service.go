@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
@@ -73,6 +74,12 @@ type ServiceConfig struct {
 	ProxyCheckInterval          time.Duration
 	ReloadDelay                 time.Duration
 	ReconnectRefreshMinInterval time.Duration
+	RetryInitialDelay           time.Duration
+	RetryMaxDelay               time.Duration
+	RetryJitter                 float64
+	RestartMinInterval          time.Duration
+	ConnectFailoverThreshold    int
+	EngineClock                 frpengine.Clock
 	// ResolveHostFunc 可选覆盖主机名解析逻辑（主要用于单元测试）。
 	ResolveHostFunc func(ctx context.Context, host string) ([]netip.Addr, error)
 	// SelectLocalIPFunc 可选覆盖物理出口源 IP 选择逻辑（主要用于单元测试）。
@@ -109,10 +116,14 @@ type Service struct {
 	serverRefCheckersMu sync.RWMutex
 	serverRefCheckers   []func(ctx context.Context, serverID string) ([]string, error)
 
-	// serverStateChangedAt 记录每个 FrpServer 最近一次 frpc 状态迁移时间（供 M6a D10 只读关联）。
+	// serverStateChangedAt 记录每个 FrpServer 最近一次 frpc 状态迁移时间（供链路诊断只读关联）。
 	serverStateMu        sync.RWMutex
 	serverLastState      map[string]frpengine.ServerState
 	serverStateChangedAt map[string]time.Time
+
+	// lastTargetIP 记录每个服务器最近一次选定的目标 IP，在多 A/AAAA 顺序轮转时保持目标稳定，避免无谓重启。
+	targetIPMu   sync.RWMutex
+	lastTargetIP map[string]netip.Addr
 }
 
 // ServerStatusSummary 描述单个 FrpServer 的只读运行状态摘要（供 netdiag M6a D10/§6 读取，绝不触发新连接）。
@@ -214,6 +225,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		}),
 		serverLastState:      make(map[string]frpengine.ServerState),
 		serverStateChangedAt: make(map[string]time.Time),
+		lastTargetIP:         make(map[string]netip.Addr),
 	}
 
 	eng, err := frpengine.New(frpengine.Options{
@@ -225,9 +237,16 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		StartupStableWindow:         cfg.StartupStableWindow,
 		ProxyCheckInterval:          cfg.ProxyCheckInterval,
 		ReconnectRefreshMinInterval: cfg.ReconnectRefreshMinInterval,
+		RetryInitialDelay:           cfg.RetryInitialDelay,
+		RetryMaxDelay:               cfg.RetryMaxDelay,
+		RetryJitter:                 cfg.RetryJitter,
+		RestartMinInterval:          cfg.RestartMinInterval,
+		ConnectFailoverThreshold:    cfg.ConnectFailoverThreshold,
+		Clock:                       cfg.EngineClock,
 		OnBeforeReconnect: func(ctx context.Context, serverID string) {
 			_ = svc.refreshSingleServerByID(ctx, serverID, nil)
 		},
+		OnConnectFailover: svc.handleConnectFailover,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init frp engine: %w", err)
@@ -377,6 +396,8 @@ func (s *Service) NotifySecretChanged(secretID string) {
 	for srvID := range restartServers {
 		if s.engine.IsRunning(srvID) {
 			s.engine.RequestRestart(srvID)
+		} else if s.engine.IsSupervised(srvID) {
+			s.engine.WakeSupervisor(srvID)
 		}
 	}
 	for srvID := range reloadServers {
@@ -385,6 +406,8 @@ func (s *Service) NotifySecretChanged(secretID string) {
 		}
 		if s.engine.IsRunning(srvID) {
 			s.engine.RequestReload(srvID)
+		} else if s.engine.IsSupervised(srvID) {
+			s.engine.WakeSupervisor(srvID)
 		}
 	}
 }
@@ -626,12 +649,42 @@ func placeholderIfSet(secretID string) string {
 	return ""
 }
 
+const maxTruncatedErrRunes = 1800
+
+// truncateErr 清理不可见控制字符（将换行与制表折叠为单空格，丢弃 NUL/ESC/BEL 等控制符）并按 UTF-8 rune 截断，
+// 避免远端错误文本注入控制序列或在多字节字符中间截断破坏 UTF-8。
 func truncateErr(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) > 1800 {
-		return s[:1800]
+	if s == "" {
+		return ""
 	}
-	return s
+	var b strings.Builder
+	b.Grow(min(len(s), maxTruncatedErrRunes))
+	runes := 0
+	lastSpace := false
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == '\t' {
+			if runes > 0 && !lastSpace {
+				if runes >= maxTruncatedErrRunes {
+					break
+				}
+				b.WriteByte(' ')
+				runes++
+				lastSpace = true
+			}
+			continue
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		if runes >= maxTruncatedErrRunes {
+			break
+		}
+		b.WriteRune(r)
+		runes++
+		lastSpace = r == ' '
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func mapSaveError(err error, uniqueMsg string) error {

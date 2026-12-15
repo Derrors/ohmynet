@@ -232,6 +232,122 @@ func prunePluginCerts(dataDir, serverID string, current, previous map[string]boo
 	return nil
 }
 
+// RemoveServerDir 通过 os.Root 安全删除 <dataDir>/frpc/<serverID> 目录（含 certs/ 与 plugin-certs/），
+// 绝不跟随符号链接，确保删除服务器后磁盘上不遗留 TLS 与插件私钥文件。
+func RemoveServerDir(dataDir, serverID string) error {
+	if !validEntityID.MatchString(serverID) {
+		return fmt.Errorf("invalid server id")
+	}
+	root, err := os.OpenRoot(dataDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
+	frpcInfo, err := root.Lstat("frpc")
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if !frpcInfo.IsDir() || frpcInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("unsafe frpc certificate root directory")
+	}
+	frpcRoot, err := root.OpenRoot("frpc")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = frpcRoot.Close() }()
+
+	srvInfo, err := frpcRoot.Lstat(serverID)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if srvInfo.Mode()&os.ModeSymlink != 0 || !srvInfo.IsDir() {
+		if err := frpcRoot.Remove(serverID); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if err := frpcRoot.RemoveAll(serverID); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// CleanupOrphanServerDirs 扫描 <dataDir>/frpc/，清理不在 validIDs 中的孤儿服务器证书目录（通过 os.Root 防止符号链接逃逸）。
+func CleanupOrphanServerDirs(dataDir string, validIDs map[string]struct{}) ([]string, error) {
+	root, err := os.OpenRoot(dataDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	frpcInfo, err := root.Lstat("frpc")
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !frpcInfo.IsDir() || frpcInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("unsafe frpc certificate root directory")
+	}
+	frpcRoot, err := root.OpenRoot("frpc")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = frpcRoot.Close() }()
+
+	dir, err := frpcRoot.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	entries, err := dir.ReadDir(-1)
+	_ = dir.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	var removed []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !validEntityID.MatchString(name) {
+			continue
+		}
+		if _, ok := validIDs[name]; ok {
+			continue
+		}
+		info, lErr := frpcRoot.Lstat(name)
+		if lErr != nil {
+			continue
+		}
+		var rmErr error
+		if info.Mode()&os.ModeSymlink != 0 {
+			rmErr = frpcRoot.Remove(name)
+		} else if info.IsDir() {
+			rmErr = frpcRoot.RemoveAll(name)
+		} else {
+			continue
+		}
+		if rmErr != nil && !os.IsNotExist(rmErr) {
+			return removed, rmErr
+		}
+		removed = append(removed, name)
+	}
+	return removed, nil
+}
+
 // exportPluginCerts 将导出配置中的插件证书/私钥 PEM 替换为相对路径 certs/<proxyID>.{crt,key}，返回清单及内容。
 type ExportedCertFile struct {
 	RelPath string

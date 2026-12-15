@@ -444,20 +444,6 @@ func (m *FRPSManager) ApplyConfig(expectedVersion string, rawCfg agentproto.FRPS
 	return savedVer, m.statusLocked(), nil
 }
 
-// ReloadTLSFiles 在 frps TLS 证书轮换后重启当前运行中的内嵌 frps。
-func (m *FRPSManager) ReloadTLSFiles() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.running {
-		return nil
-	}
-	cfg := m.activeCfg
-	tok := m.activeToken
-	ver := m.activeVersion
-	m.stopLocked()
-	return m.startLocked(cfg, tok, ver)
-}
-
 // AllowedFRPSPorts 返回当前代次内嵌 frps 真实监听的 TCP 端口集合（Q2 #3：UDP 绝不放行）。
 func (m *FRPSManager) AllowedFRPSPorts() []int {
 	m.mu.Lock()

@@ -213,15 +213,19 @@ func (s *Service) OnAgentFRPSConfigApplied(ctx context.Context, agentID string) 
 		unlock()
 
 		if enabled && addrChanged {
+			s.clearLastTargetIP(fresh.Id)
 			_ = s.refreshSingleServerByID(ctx, fresh.Id, prevIPs)
 		}
 		if enabled && s.engine.IsRunning(fresh.Id) {
 			// RequestReload 重新加载配置并通过 CommonConfigHash 自动重启至新端口/token/CA。
 			s.engine.RequestReload(fresh.Id)
+		} else if enabled && s.engine.IsSupervised(fresh.Id) {
+			// 退避等待期间下发新配置时立即重置退避并唤醒监管协程重试。
+			s.engine.WakeSupervisor(fresh.Id)
 		} else if enabled && fresh.GetBool("auto_start") && fresh.GetString("status") == string(frpengine.ServerStateError) {
-			go func(id string) {
-				_ = s.engine.Start(id)
-			}(fresh.Id)
+			if startErr := s.engine.StartSupervised(fresh.Id); startErr != nil {
+				s.logger.Warn("start supervised frpc after agent sync failed", "server_id", fresh.Id, "error", startErr)
+			}
 		}
 	}
 }

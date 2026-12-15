@@ -54,6 +54,8 @@ func (s *Service) Confirm(ctx context.Context, actor, ip, id string, in ConfirmI
 		rec.Set("model", model)
 		rec.Set("model_source", ModelSourceManual)
 	}
+	rec.Set("kind_source", KindSourceManual)
+	rec.Set("name_source", NameSourceManual)
 	rec.Set("confirmed", true)
 	if rec.GetString("source") == "" {
 		rec.Set("source", SourceManual)

@@ -16,7 +16,6 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"runtime"
 	"strings"
 	"time"
 
@@ -37,7 +36,7 @@ const (
 	// CurrentTrafficDBSchema 为当前构建支持的 traffic.db PRAGMA user_version。
 	CurrentTrafficDBSchema = 2
 	// CurrentPBMigration 为当前构建包含的最新 PocketBase 迁移文件数字前缀。
-	CurrentPBMigration = "1700000017"
+	CurrentPBMigration = "1700000018"
 	// DefaultUserAgent 为更新出站请求使用的通用 User-Agent（不携带本机隐私信息，M8 §5.3）。
 	DefaultUserAgent = "ohmynet-updater/1"
 )
@@ -92,11 +91,6 @@ type Manifest struct {
 	TrafficDBSchema  int    `json:"traffic_db_schema"`
 	PBMigration      string `json:"pb_migration"`
 	MinSupportedFrom string `json:"min_supported_from,omitempty"`
-}
-
-// CurrentTarget 返回当前运行环境的发布目标平台标识（如 linux_amd64、linux_arm64）。
-func CurrentTarget() string {
-	return runtime.GOOS + "_" + runtime.GOARCH
 }
 
 // IsSupportedTarget 判断目标平台是否为受支持的 Linux 平台。

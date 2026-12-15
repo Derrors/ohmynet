@@ -56,14 +56,14 @@ type RunMeta struct {
 
 // TierAnalysis 为单档（1000/500/250ms）离线聚合结果（含同期 18790 归一与寿命分组归因）。
 type TierAnalysis struct {
-	IntervalMS        int     `json:"interval_ms"`
-	StartedAtUTC      string  `json:"started_at_utc"`
-	EndedAtUTC        string  `json:"ended_at_utc"`
-	StoppedEarly      bool    `json:"stopped_early"`
-	StopReason        string  `json:"stop_reason,omitempty"`
-	TotalMinutes      int     `json:"total_minutes"`
-	SettledMinutes    int     `json:"settled_minutes"`
-	TruthResetMinutes int     `json:"truth_reset_minutes"`
+	IntervalMS        int    `json:"interval_ms"`
+	StartedAtUTC      string `json:"started_at_utc"`
+	EndedAtUTC        string `json:"ended_at_utc"`
+	StoppedEarly      bool   `json:"stopped_early"`
+	StopReason        string `json:"stop_reason,omitempty"`
+	TotalMinutes      int    `json:"total_minutes"`
+	SettledMinutes    int    `json:"settled_minutes"`
+	TruthResetMinutes int    `json:"truth_reset_minutes"`
 
 	// 整体总量与捕获率
 	TruthUploadBytes      int64   `json:"truth_upload_bytes"`
@@ -93,49 +93,49 @@ type TierAnalysis struct {
 	NormalizedTotalRatio       float64 `json:"normalized_total_ratio"`
 
 	// 漏计来源估计（按连接寿命分组：<1s、1-10s、>10s）
-	TotalGapDownBytes     int64   `json:"total_gap_down_bytes"`
-	LT1sClosedCount       int64   `json:"lt_1s_closed_count"`
-	OneTo10sClosedCount   int64   `json:"1s_10s_closed_count"`
-	GT10sClosedCount      int64   `json:"gt_10s_closed_count"`
-	EstLT1sDownShare      float64 `json:"est_lt_1s_down_gap_share"`      // 已观测 <1s 尾部 + 未见超短连接占比
-	EstUnseenDownShare    float64 `json:"est_unseen_down_gap_share"`     // 未见超短连接（<interval）占总差额比例
-	Est1sTo10sDownShare   float64 `json:"est_1s_10s_down_gap_share"`     // 1-10s 连接尾部占总差额比例
-	EstGT10sDownShare     float64 `json:"est_gt_10s_down_gap_share"`     // >10s 连接尾部占总差额比例
+	TotalGapDownBytes   int64   `json:"total_gap_down_bytes"`
+	LT1sClosedCount     int64   `json:"lt_1s_closed_count"`
+	OneTo10sClosedCount int64   `json:"1s_10s_closed_count"`
+	GT10sClosedCount    int64   `json:"gt_10s_closed_count"`
+	EstLT1sDownShare    float64 `json:"est_lt_1s_down_gap_share"`  // 已观测 <1s 尾部 + 未见超短连接占比
+	EstUnseenDownShare  float64 `json:"est_unseen_down_gap_share"` // 未见超短连接（<interval）占总差额比例
+	Est1sTo10sDownShare float64 `json:"est_1s_10s_down_gap_share"` // 1-10s 连接尾部占总差额比例
+	EstGT10sDownShare   float64 `json:"est_gt_10s_down_gap_share"` // >10s 连接尾部占总差额比例
 
 	// WS 负载与资源占用
-	WSAvgFrameBytes    float64 `json:"ws_avg_frame_bytes"`
-	WSMaxFrameBytes    int64   `json:"ws_max_frame_bytes"`
-	WSBytesPerSecMean  float64 `json:"ws_bytes_per_sec_mean"`
-	WSBytesPerSecP95   float64 `json:"ws_bytes_per_sec_p95"`
-	ActiveConnsMean    float64 `json:"active_conns_mean"`
-	ActiveConnsMax     int     `json:"active_conns_max"`
-	MihomoCPUMeanPct   float64 `json:"mihomo_cpu_mean_pct"`
-	MihomoCPUP95Pct    float64 `json:"mihomo_cpu_p95_pct"`
-	MihomoCPUMaxPct    float64 `json:"mihomo_cpu_max_pct"`
-	MihomoCPUDeltaPP   float64 `json:"mihomo_cpu_delta_vs_baseline_pp"`
-	BenchCPUMeanPct    float64 `json:"bench_cpu_mean_pct"`
-	BenchRSSMaxMiB     float64 `json:"bench_rss_max_mib"`
+	WSAvgFrameBytes   float64 `json:"ws_avg_frame_bytes"`
+	WSMaxFrameBytes   int64   `json:"ws_max_frame_bytes"`
+	WSBytesPerSecMean float64 `json:"ws_bytes_per_sec_mean"`
+	WSBytesPerSecP95  float64 `json:"ws_bytes_per_sec_p95"`
+	ActiveConnsMean   float64 `json:"active_conns_mean"`
+	ActiveConnsMax    int     `json:"active_conns_max"`
+	MihomoCPUMeanPct  float64 `json:"mihomo_cpu_mean_pct"`
+	MihomoCPUP95Pct   float64 `json:"mihomo_cpu_p95_pct"`
+	MihomoCPUMaxPct   float64 `json:"mihomo_cpu_max_pct"`
+	MihomoCPUDeltaPP  float64 `json:"mihomo_cpu_delta_vs_baseline_pp"`
+	BenchCPUMeanPct   float64 `json:"bench_cpu_mean_pct"`
+	BenchRSSMaxMiB    float64 `json:"bench_rss_max_mib"`
 }
 
 // E2ReplaySummary 描述 E2「每分钟把 (真值 - 被捕获量) 记作未归属」的离线回放结果。
 type E2ReplaySummary struct {
-	IntervalMS              int         `json:"interval_ms"`
-	SettledMinutes          int         `json:"settled_minutes"`
-	PreE2DownloadErrorPct   float64     `json:"pre_e2_download_error_pct"`
-	PostE2DownloadErrorPct  float64     `json:"post_e2_download_error_pct"`
-	PreE2UploadErrorPct     float64     `json:"pre_e2_upload_error_pct"`
-	PostE2UploadErrorPct    float64     `json:"post_e2_upload_error_pct"`
-	PreE2TotalErrorPct      float64     `json:"pre_e2_total_error_pct"`
-	PostE2TotalErrorPct     float64     `json:"post_e2_total_error_pct"`
-	OvercountMinutes        int         `json:"overcount_minutes"` // captured > truth 的微小边界对齐分钟数
-	UnattributedDownBytes   int64       `json:"unattributed_down_bytes"`
-	UnattributedUpBytes     int64       `json:"unattributed_up_bytes"`
-	UnattributedDownShare   float64     `json:"unattributed_down_share_overall"`
-	UnattributedUpShare     float64     `json:"unattributed_up_share_overall"`
-	UnattributedTotalShare  float64     `json:"unattributed_total_share_overall"`
-	MinuteUnattrDownPct     Percentiles `json:"minute_unattributed_down_pct"`
-	MinuteUnattrUpPct       Percentiles `json:"minute_unattributed_up_pct"`
-	MinuteUnattrTotalPct    Percentiles `json:"minute_unattributed_total_pct"`
+	IntervalMS             int         `json:"interval_ms"`
+	SettledMinutes         int         `json:"settled_minutes"`
+	PreE2DownloadErrorPct  float64     `json:"pre_e2_download_error_pct"`
+	PostE2DownloadErrorPct float64     `json:"post_e2_download_error_pct"`
+	PreE2UploadErrorPct    float64     `json:"pre_e2_upload_error_pct"`
+	PostE2UploadErrorPct   float64     `json:"post_e2_upload_error_pct"`
+	PreE2TotalErrorPct     float64     `json:"pre_e2_total_error_pct"`
+	PostE2TotalErrorPct    float64     `json:"post_e2_total_error_pct"`
+	OvercountMinutes       int         `json:"overcount_minutes"` // captured > truth 的微小边界对齐分钟数
+	UnattributedDownBytes  int64       `json:"unattributed_down_bytes"`
+	UnattributedUpBytes    int64       `json:"unattributed_up_bytes"`
+	UnattributedDownShare  float64     `json:"unattributed_down_share_overall"`
+	UnattributedUpShare    float64     `json:"unattributed_up_share_overall"`
+	UnattributedTotalShare float64     `json:"unattributed_total_share_overall"`
+	MinuteUnattrDownPct    Percentiles `json:"minute_unattributed_down_pct"`
+	MinuteUnattrUpPct      Percentiles `json:"minute_unattributed_up_pct"`
+	MinuteUnattrTotalPct   Percentiles `json:"minute_unattributed_total_pct"`
 }
 
 // FullAnalysisReport 为 tools/collect-bench analyze 输出的完整只含汇总数字的 JSON 报告。
@@ -237,16 +237,16 @@ func AnalyzeTier(meta TierMeta, baselineCPU float64, rows []MinuteRecord, compar
 	ta.SettledMinutes = len(settled)
 
 	var (
-		upRates, downRates           []float64
-		wsBpsList                    []float64
-		mihomoCPUs, benchCPUs        []float64
-		totalWSBytes, totalWSFrames  int64
-		activeConnsSum               float64
-		cmpTruthUp, cmpTruthDown     int64
-		estLT1sTailDown              float64
-		estUnseenDown                float64
-		est1sTo10sDown               float64
-		estGT10sDown                 float64
+		upRates, downRates          []float64
+		wsBpsList                   []float64
+		mihomoCPUs, benchCPUs       []float64
+		totalWSBytes, totalWSFrames int64
+		activeConnsSum              float64
+		cmpTruthUp, cmpTruthDown    int64
+		estLT1sTailDown             float64
+		estUnseenDown               float64
+		est1sTo10sDown              float64
+		estGT10sDown                float64
 	)
 
 	const minTruthForMinuteRatio = 10 * 1024 // 10 KiB：避免极小流量分钟产生极端比率噪音
@@ -384,12 +384,12 @@ func ReplayE2(intervalMS int, settled []MinuteRecord) E2ReplaySummary {
 		SettledMinutes: len(settled),
 	}
 	var (
-		truthUp, truthDown       int64
-		capUp, capDown           int64
-		postUp, postDown         int64
-		unattrUpPcts             []float64
-		unattrDownPcts           []float64
-		unattrTotalPcts          []float64
+		truthUp, truthDown int64
+		capUp, capDown     int64
+		postUp, postDown   int64
+		unattrUpPcts       []float64
+		unattrDownPcts     []float64
+		unattrTotalPcts    []float64
 	)
 
 	const minTruthForPct = 10 * 1024

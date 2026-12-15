@@ -50,14 +50,24 @@ test: web/node_modules
 	cd web && pnpm test
 
 lint: web/node_modules
-	@unformatted=$$(gofmt -l cmd internal migrations); \
+	@set -euo pipefail; \
+	unformatted=$$(gofmt -l cmd internal migrations tools); \
 	if [ -n "$$unformatted" ]; then \
 		echo "The following Go files are not formatted with gofmt:"; \
 		echo "$$unformatted"; \
 		exit 1; \
 	fi
 	CGO_ENABLED=0 go mod tidy -diff
+	CGO_ENABLED=0 go -C tools/lint mod tidy -diff
 	CGO_ENABLED=0 go vet ./...
+	CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod staticcheck ./...
+	@set -euo pipefail; \
+	dead=$$(CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod deadcode -test ./...); \
+	if [ -n "$$dead" ]; then \
+		echo "The following Go functions are unreachable (deadcode -test):"; \
+		echo "$$dead"; \
+		exit 1; \
+	fi
 	CGO_ENABLED=0 go run ./tools/check-fixtures .
 	cd web && pnpm typecheck && pnpm lint
 

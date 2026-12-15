@@ -18,13 +18,13 @@ import (
 )
 
 const (
-	defaultHTTPTimeout    = 8 * time.Second
-	defaultDialTimeout    = 10 * time.Second
-	maxVersionBytes       = 64 * 1024
-	maxWSReadBytes        = 32 * 1024 * 1024
-	minIntervalMS         = 50
-	maxIntervalMS         = 60_000
-	envMihomoSecret       = "MIHOMO_SECRET"
+	defaultHTTPTimeout = 8 * time.Second
+	defaultDialTimeout = 10 * time.Second
+	maxVersionBytes    = 64 * 1024
+	maxWSReadBytes     = 32 * 1024 * 1024
+	minIntervalMS      = 50
+	maxIntervalMS      = 60_000
+	envMihomoSecret    = "MIHOMO_SECRET"
 )
 
 var (

@@ -22,10 +22,11 @@ const (
 	CapPortMapping Capability = "port_mapping"
 )
 
-// 标准化适配器错误分类（M5 §4.3 #4），禁止暴露凭据、Cookie、会话令牌或原始页面正文。
+// 标准化适配器错误分类，禁止暴露凭据、Cookie、会话令牌或原始页面正文。
 const (
 	ErrCategoryUnreachable         = "unreachable"
 	ErrCategoryAuthFailed          = "auth_failed"
+	ErrCategorySessionExpired      = "session_expired"
 	ErrCategoryParseFailed         = "parse_failed"
 	ErrCategoryRateLimited         = "rate_limited"
 	ErrCategoryUnsupportedFirmware = "unsupported_firmware"

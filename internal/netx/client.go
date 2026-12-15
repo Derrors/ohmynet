@@ -62,6 +62,7 @@ type Manager struct {
 	overrideV4      netip.Addr
 	overrideV6      netip.Addr
 	localHostLookup func(ctx context.Context, host string) ([]netip.Addr, error)
+	dialHook        func(ctx context.Context, network, addr string, localAddr net.Addr) (net.Conn, error)
 	now             func() time.Time
 
 	egressMu       sync.RWMutex
@@ -241,16 +242,24 @@ func (m *Manager) PhysicalEgress() (*EgressInfo, error) {
 	return egress, nil
 }
 
+func (m *Manager) newResolver(upstreams []string, srcV4, srcV6 netip.Addr, timeout time.Duration) *Resolver {
+	r := NewResolver(upstreams, srcV4, srcV6, timeout, m.tracer)
+	if m != nil && m.dialHook != nil {
+		r.dialContext = m.dialHook
+	}
+	return r
+}
+
 // Resolver 返回绑定当前物理出口源地址的自建 DNS 解析器。
 func (m *Manager) Resolver(timeout time.Duration) *Resolver {
 	srcV4, srcV6 := m.currentSourceIPs()
-	return NewResolver(m.DNSUpstreams(), srcV4, srcV6, timeout, m.tracer)
+	return m.newResolver(m.DNSUpstreams(), srcV4, srcV6, timeout)
 }
 
 // ResolverWithUpstreams 使用指定上游列表创建绑定当前物理出口源地址的自建 DNS 解析器。
 func (m *Manager) ResolverWithUpstreams(upstreams []string, timeout time.Duration) *Resolver {
 	srcV4, srcV6 := m.currentSourceIPs()
-	return NewResolver(upstreams, srcV4, srcV6, timeout, m.tracer)
+	return m.newResolver(upstreams, srcV4, srcV6, timeout)
 }
 
 // ResolveHost 按 netx 统一规则解析主机名或校验 IP 字面量：
@@ -751,7 +760,7 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 		if len(upstreams) == 0 {
 			upstreams = m.DNSUpstreams()
 		}
-		resolver := NewResolver(upstreams, srcV4, srcV6, minDuration(opts.Timeout, 4*time.Second), m.tracer)
+		resolver := m.newResolver(upstreams, srcV4, srcV6, minDuration(opts.Timeout, 4*time.Second))
 		ips, err = resolver.LookupIP(ctx, host, opts.Family)
 		if err != nil {
 			if errors.Is(err, ErrDNSFakeIPHijack) {
@@ -819,7 +828,13 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 			LocalAddr: localAddr,
 		}
 		connStart := time.Now()
-		conn, dialErr := dialer.DialContext(ctx, targetNet, net.JoinHostPort(ip.String(), port))
+		var conn net.Conn
+		var dialErr error
+		if m.dialHook != nil {
+			conn, dialErr = m.dialHook(ctx, targetNet, net.JoinHostPort(ip.String(), port), localAddr)
+		} else {
+			conn, dialErr = dialer.DialContext(ctx, targetNet, net.JoinHostPort(ip.String(), port))
+		}
 		if dialErr != nil {
 			// 拨号失败时立即失效物理出口缓存，避免源地址变更（如 DHCP 续租 / IPv6 PD 轮换）被旧缓存拖延恢复。
 			m.InvalidateEgressCache()

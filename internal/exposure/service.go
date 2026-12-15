@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,7 +58,6 @@ type pendingExposurePlan struct {
 	action           string
 	createdBy        string
 	expiresAt        time.Time
-	used             bool
 	fingerprint      string
 	resolvedStrategy string
 	resolveReason    string
@@ -89,7 +87,6 @@ type pendingOrphanPlan struct {
 	id           string
 	createdBy    string
 	expiresAt    time.Time
-	used         bool
 	orphanOwners []string
 	items        []OrphanItem
 	plan         *reconcile.Plan
@@ -640,13 +637,4 @@ func validateOptionalPublicIP(raw string, family int) (string, error) {
 
 func joinHostPort(host string, port int) string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
-}
-
-func sortedKeys(m map[string]struct{}) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }

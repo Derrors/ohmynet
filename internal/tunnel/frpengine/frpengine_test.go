@@ -684,7 +684,7 @@ func TestCommonEditRestartManualStopWinsAndLockFreeCallbacks(t *testing.T) {
 	defer eng.StopAll()
 
 	// 1. 构造运行中实例并触发公共配置变化 -> restartRequested=true，但手动 Stop 必须覆盖自动重启
-	svr, bundle, files, err := eng.buildService("srv000000000001")
+	svr, bundle, files, err := eng.buildService(context.Background(), "srv000000000001")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -885,16 +885,8 @@ func TestStopAllWaitsForInFlightObserverCallback(t *testing.T) {
 	eng.instances[srvID] = inst
 	eng.mu.Unlock()
 
-	var everOpened atomic.Bool
-	everOpened.Store(true)
-	conn := &observedConnector{
-		inner:        nopInnerConnector{},
-		engine:       eng,
-		serverID:     srvID,
-		boundLocalIP: "192.0.2.10",
-		everOpened:   &everOpened,
-	}
-	conn.opened.Store(true)
+	conn := newObservedConnector(context.Background(), "", nopInnerConnector{}, eng, srvID, "192.0.2.10")
+	conn.loggedIn.Store(true)
 
 	closeDone := make(chan struct{})
 	go func() {
@@ -958,16 +950,8 @@ func TestStopAllSuppressesObserverAfterReturn(t *testing.T) {
 
 	eng.StopAll()
 
-	var everOpened atomic.Bool
-	everOpened.Store(true)
-	conn := &observedConnector{
-		inner:        nopInnerConnector{},
-		engine:       eng,
-		serverID:     srvID,
-		boundLocalIP: "192.0.2.11",
-		everOpened:   &everOpened,
-	}
-	conn.opened.Store(true)
+	conn := newObservedConnector(context.Background(), "", nopInnerConnector{}, eng, srvID, "192.0.2.11")
+	conn.loggedIn.Store(true)
 	_ = conn.Close()
 
 	// 同时直接验证 invokeObserver 路径在关闭后也会静默跳过。
@@ -1025,16 +1009,8 @@ func TestStopAllObserverDrainTimeoutLogsServerIDOnly(t *testing.T) {
 	eng.instances[srvID] = inst
 	eng.mu.Unlock()
 
-	var everOpened atomic.Bool
-	everOpened.Store(true)
-	conn := &observedConnector{
-		inner:        nopInnerConnector{},
-		engine:       eng,
-		serverID:     srvID,
-		boundLocalIP: sentinelIP,
-		everOpened:   &everOpened,
-	}
-	conn.opened.Store(true)
+	conn := newObservedConnector(context.Background(), "", nopInnerConnector{}, eng, srvID, sentinelIP)
+	conn.loggedIn.Store(true)
 
 	closeDone := make(chan struct{})
 	go func() {

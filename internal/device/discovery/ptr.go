@@ -275,7 +275,6 @@ func cleanPTRHostname(raw, ip string) string {
 	} {
 		if strings.HasSuffix(lower, suffix) {
 			s = s[:len(s)-len(suffix)]
-			lower = strings.ToLower(s)
 			break
 		}
 	}

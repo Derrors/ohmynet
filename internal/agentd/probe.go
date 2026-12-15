@@ -51,6 +51,7 @@ type Prober struct {
 
 	ownIPsFn    func() []netip.Addr
 	hasFamilyFn func(ipv6 bool) bool
+	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // ProberConfig 配置入站探测器。
@@ -234,6 +235,14 @@ func (p *Prober) Probe(ctx context.Context, req agentproto.ProbeRequest) (*agent
 		)
 	}
 	return &agentproto.ProbeResponse{Results: results}, nil
+}
+
+func (p *Prober) dial(ctx context.Context, timeout time.Duration, network, addr string) (net.Conn, error) {
+	if p.dialContext != nil {
+		return p.dialContext(ctx, network, addr)
+	}
+	d := &net.Dialer{Timeout: timeout}
+	return d.DialContext(ctx, network, addr)
 }
 
 func skippedProbeResult(target agentproto.ProbeTarget) agentproto.ProbeResult {
@@ -430,8 +439,7 @@ func (p *Prober) probeOne(ctx context.Context, target agentproto.ProbeTarget, ow
 			}
 		}
 		dialAddr := net.JoinHostPort(dialHost, strconv.Itoa(target.Port))
-		d := &net.Dialer{Timeout: timeout}
-		conn, err := d.DialContext(targetCtx, dialNet, dialAddr)
+		conn, err := p.dial(targetCtx, timeout, dialNet, dialAddr)
 		if err != nil {
 			if isParentAborted() {
 				res.Status = agentproto.ProbeStatusSkipped
@@ -466,8 +474,7 @@ func (p *Prober) probeOne(ctx context.Context, target agentproto.ProbeTarget, ow
 			dialNet = "tcp6"
 		}
 		dialAddr := net.JoinHostPort(ip.String(), strconv.Itoa(target.Port))
-		d := &net.Dialer{Timeout: timeout}
-		conn, err := d.DialContext(targetCtx, dialNet, dialAddr)
+		conn, err := p.dial(targetCtx, timeout, dialNet, dialAddr)
 		if err != nil {
 			if isParentAborted() {
 				res.Status = agentproto.ProbeStatusSkipped

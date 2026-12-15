@@ -430,7 +430,17 @@ export function DevicesPage() {
     };
 
     if (editing) {
-      const updateBody: DeviceUpdateInput = { ...basePayload };
+      const updateBody: DeviceUpdateInput = {
+        mac: mac.trim(),
+        ips: finalIps,
+        notes: notes.trim(),
+      };
+      if (trimmedName !== (editing.name || "").trim()) {
+        updateBody.name = trimmedName;
+      }
+      if (kind !== editing.kind) {
+        updateBody.kind = kind;
+      }
       if (trimmedVendor !== (editing.vendor || "").trim()) {
         updateBody.vendor = trimmedVendor;
       }

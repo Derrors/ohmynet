@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -289,6 +290,10 @@ func TestSelfAddrFilteringAndContainerWarning(t *testing.T) {
 		t.Fatalf("expected --self-addr public IP in /v1/info.public_ips, got %+v", infoWithSelf.PublicIPs)
 	}
 
+	srvWithSelf.prober.dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		t.Errorf("unexpected dial attempt for rejected --self-addr target %s (%s)", addr, network)
+		return nil, errors.New("non-loopback dial forbidden in test")
+	}
 	resp, err := srvWithSelf.prober.Probe(context.Background(), agentproto.ProbeRequest{
 		Targets: []agentproto.ProbeTarget{
 			{IP: "172.31.88.14", Port: 8080, Mode: agentproto.ProbeModeTCP, TimeoutSec: 1},

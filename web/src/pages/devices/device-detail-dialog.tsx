@@ -50,6 +50,32 @@ function formatUptime(secs?: number): string {
   return `${m}m`;
 }
 
+function ontStateLabel(
+  state: string,
+  t: (key: string) => string,
+): string {
+  switch (state) {
+    case "idle":
+      return t("devicesPage.ont.states.idle");
+    case "ok":
+      return t("devicesPage.ont.states.ok");
+    case "auth_failed":
+      return t("devicesPage.ont.states.auth_failed");
+    case "session_expired":
+      return t("devicesPage.ont.states.session_expired");
+    case "unreachable":
+      return t("devicesPage.ont.states.unreachable");
+    case "parse_failed":
+      return t("devicesPage.ont.states.parse_failed");
+    case "rate_limited":
+      return t("devicesPage.ont.states.rate_limited");
+    case "unsupported_firmware":
+      return t("devicesPage.ont.states.unsupported_firmware");
+    default:
+      return state;
+  }
+}
+
 export function DeviceDetailDialog({
   device,
   open,
@@ -521,10 +547,21 @@ export function DeviceDetailDialog({
                       <span>
                         {ontStatus.error_category === "unsupported_firmware"
                           ? t("devicesPage.ont.unsupportedFirmwarePaused")
-                          : t("devicesPage.ont.authFailedPaused")}
+                          : ontStatus.error_category === "rate_limited"
+                            ? t("devicesPage.ont.rateLimitedPaused")
+                            : (ontStatus.consecutive_session_expired ?? 0) >= 3
+                              ? t("devicesPage.ont.sessionExpiredEscalatedPaused")
+                              : t("devicesPage.ont.authFailedPaused")}
                       </span>
                     </div>
                   )}
+                  {!ontStatus.auto_poll_paused &&
+                    ontStatus.error_category === "session_expired" && (
+                      <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>{t("devicesPage.ont.sessionExpiredNotice")}</span>
+                      </div>
+                    )}
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
                     <div className="rounded-md bg-card p-2.5 border border-border/50">
                       <div className="text-muted-foreground">
@@ -585,7 +622,8 @@ export function DeviceDetailDialog({
                   </div>
                   <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
                     <span>
-                      {t("devicesPage.ont.state")}: {ontStatus.state}
+                      {t("devicesPage.ont.state")}:{" "}
+                      {ontStateLabel(ontStatus.state, t)}
                     </span>
                     {ontStatus.last_read_at && (
                       <span>
@@ -594,8 +632,14 @@ export function DeviceDetailDialog({
                       </span>
                     )}
                     {ontStatus.error_category && (
-                      <span className="text-destructive">
-                        {ontStatus.error_category}
+                      <span
+                        className={
+                          ontStatus.error_category === "session_expired"
+                            ? "text-amber-700 dark:text-amber-300"
+                            : "text-destructive"
+                        }
+                      >
+                        {ontStateLabel(ontStatus.error_category, t)}
                         {ontStatus.error_message
                           ? ` (${ontStatus.error_message})`
                           : ""}

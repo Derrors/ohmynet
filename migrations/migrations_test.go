@@ -639,9 +639,9 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	if devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices); err != nil {
 		t.Fatalf("devices collection missing: %v", err)
 	} else {
-		for _, f := range []string{"model", "model_source"} {
+		for _, f := range []string{"model", "model_source", "kind_source", "name_source"} {
 			if devCol.Fields.GetByName(f) == nil {
-				t.Fatalf("devices missing 1700000017 field %q", f)
+				t.Fatalf("devices missing expected field %q", f)
 			}
 		}
 	}
@@ -658,9 +658,9 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		}
 	}
 
-	// 验证回滚后再迁移可正常执行（共 17 份迁移）。
+	// 验证回滚后再迁移可正常执行（共 18 份迁移）。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(17); err != nil {
+	if _, err := runner.Down(18); err != nil {
 		t.Fatalf("migration down: %v", err)
 	}
 	for _, colName := range []string{
@@ -1116,8 +1116,8 @@ func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	}
 
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	// 先回滚 1700000017 至 M3d（1700000009_m3d_exposure）共 9 份迁移。
-	if _, err := runner.Down(9); err != nil {
+	// 先回滚至 exposure 迁移（1700000009_m3d_exposure）共 10 份迁移。
+	if _, err := runner.Down(10); err != nil {
 		t.Fatalf("down migrations through M3d: %v", err)
 	}
 
@@ -1136,8 +1136,8 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
-	// 先回退 1700000017 至 M5（1700000012）共 6 份迁移模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
-	if _, err := runner.Down(6); err != nil {
+	// 先回退至设备发现迁移（1700000012）共 7 份迁移模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
+	if _, err := runner.Down(7); err != nil {
 		t.Fatalf("down migrations through M5: %v", err)
 	}
 	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
@@ -1237,8 +1237,8 @@ func TestMigrationM7MihomoSampleInterval(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
-	// 回退 1700000017 与 M7（1700000016）共 2 份迁移模拟存量实例
-	if _, err := runner.Down(2); err != nil {
+	// 回退至 sample_interval_ms 迁移（1700000016）共 3 份迁移模拟存量实例
+	if _, err := runner.Down(3); err != nil {
 		t.Fatalf("down migrations through M7: %v", err)
 	}
 	col, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
@@ -1287,7 +1287,7 @@ func TestMigration17DeviceModelAndPTR(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
-	if _, err := runner.Down(1); err != nil {
+	if _, err := runner.Down(2); err != nil {
 		t.Fatalf("down 1700000017: %v", err)
 	}
 	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
@@ -1328,5 +1328,79 @@ func TestMigration17DeviceModelAndPTR(t *testing.T) {
 	obs.Set("hostname", "printer-lan")
 	if err := app.Save(obs); err != nil {
 		t.Fatalf("save ptr observation after re-up: %v", err)
+	}
+}
+
+// TestMigration18DeviceKindAndNameSource 验证 1700000018 为 devices 新增 kind_source/name_source、
+// 正确回填存量已确认/未确认设备，并支持双向回滚与重升。
+func TestMigration18DeviceKindAndNameSource(t *testing.T) {
+	app := newTestApp(t)
+	runner := core.NewMigrationsRunner(app, core.AppMigrations)
+
+	if _, err := runner.Down(1); err != nil {
+		t.Fatalf("down 1700000018: %v", err)
+	}
+	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	if err != nil {
+		t.Fatalf("find devices after down: %v", err)
+	}
+	if devCol.Fields.GetByName("kind_source") != nil || devCol.Fields.GetByName("name_source") != nil {
+		t.Fatalf("expected kind_source/name_source removed on down migration")
+	}
+
+	// 写入升级前存量设备：已确认设备、未确认自动命名设备、未确认自定义命名设备。
+	confirmedDev := core.NewRecord(devCol)
+	confirmedDev.Set("name", "Confirmed Router")
+	confirmedDev.Set("kind", "router")
+	confirmedDev.Set("source", "discovered")
+	confirmedDev.Set("confirmed", true)
+	if err := app.Save(confirmedDev); err != nil {
+		t.Fatalf("save confirmed device: %v", err)
+	}
+
+	pendingAuto := core.NewRecord(devCol)
+	pendingAuto.Set("name", "Device-005311")
+	pendingAuto.Set("kind", "client")
+	pendingAuto.Set("mac", "00:00:5e:00:53:11")
+	pendingAuto.Set("source", "discovered")
+	pendingAuto.Set("confirmed", false)
+	if err := app.Save(pendingAuto); err != nil {
+		t.Fatalf("save pending auto device: %v", err)
+	}
+
+	pendingCustomName := core.NewRecord(devCol)
+	pendingCustomName.Set("name", "Bedroom TV")
+	pendingCustomName.Set("kind", "client")
+	pendingCustomName.Set("mac", "00:00:5e:00:53:12")
+	pendingCustomName.Set("source", "discovered")
+	pendingCustomName.Set("confirmed", false)
+	if err := app.Save(pendingCustomName); err != nil {
+		t.Fatalf("save pending custom-name device: %v", err)
+	}
+
+	if _, err := runner.Up(); err != nil {
+		t.Fatalf("re-up 1700000018: %v", err)
+	}
+
+	checks := []struct {
+		id             string
+		wantKindSource string
+		wantNameSource string
+	}{
+		{confirmedDev.Id, "manual", "manual"},
+		{pendingAuto.Id, "auto", "auto"},
+		{pendingCustomName.Id, "auto", "manual"},
+	}
+	for _, tc := range checks {
+		rec, err := app.FindRecordById(migrations.CollectionDevices, tc.id)
+		if err != nil {
+			t.Fatalf("reload device %s: %v", tc.id, err)
+		}
+		if got := rec.GetString("kind_source"); got != tc.wantKindSource {
+			t.Fatalf("device %s kind_source = %q, want %q", tc.id, got, tc.wantKindSource)
+		}
+		if got := rec.GetString("name_source"); got != tc.wantNameSource {
+			t.Fatalf("device %s name_source = %q, want %q", tc.id, got, tc.wantNameSource)
+		}
 	}
 }

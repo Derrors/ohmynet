@@ -539,7 +539,7 @@ func TestExposurePathsAndInboundIPv6PortFallback(t *testing.T) {
 	if err := app.RunAllMigrations(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = app.ResetBootstrapState() })
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	svc := netdiag.NewService(netdiag.ServiceConfig{
 		App:    app,

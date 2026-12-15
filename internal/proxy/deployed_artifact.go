@@ -214,14 +214,6 @@ func (s *Service) SetBeforeSaveDeployedHookForTest(fn func(instanceID string)) {
 	s.beforeSaveDeployedHook = fn
 }
 
-// saveDeployedArtifact 在 Apply / 回滚成功后保存加密已部署记录，并更新 mihomo_instances.last_proxy_apply_state.deployed_ref（A3）。
-func (s *Service) saveDeployedArtifact(ctx context.Context, actor, ip, instanceID, mode string, configBytes []byte, providerFiles map[string][]byte) (*DeployedArtifact, error) {
-	lock := s.instanceLock(instanceID)
-	lock.Lock()
-	defer lock.Unlock()
-	return s.saveDeployedArtifactLocked(ctx, actor, ip, instanceID, mode, configBytes, providerFiles)
-}
-
 func (s *Service) saveDeployedArtifactLocked(ctx context.Context, actor, ip, instanceID, mode string, configBytes []byte, providerFiles map[string][]byte) (*DeployedArtifact, error) {
 	recordSaveFailure := func(cause error) error {
 		// M2：保存失败（含 M3 并发哈希移动）时必须清空旧的 deployed_ref 并删除旧密钥，
@@ -371,13 +363,11 @@ func (s *Service) LoadOrBackfillDeployedArtifact(ctx context.Context, instanceID
 	lastApplySHA := strings.TrimSpace(inst.GetString("last_proxy_apply_sha256"))
 
 	var (
-		curCfg    []byte
 		curCfgSHA string
-		curProvs  map[string][]byte
 		readErr   error
 	)
 	if s.mihomoConfig != nil && inst.GetBool("manage_config") {
-		curCfg, curCfgSHA, curProvs, _, readErr = s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
+		_, curCfgSHA, _, _, readErr = s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
 	}
 
 	if strings.TrimSpace(state.DeployedRef) != "" {
@@ -424,7 +414,7 @@ func (s *Service) LoadOrBackfillDeployedArtifact(ctx context.Context, instanceID
 		return &loaded, false, nil
 	}
 
-	curCfg, curCfgSHA, curProvs, _, readErr = s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
+	curCfg, curCfgSHA, curProvs, _, readErr := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
 	if readErr != nil || curCfgSHA != strings.TrimSpace(freshInst.GetString("last_proxy_apply_sha256")) {
 		return nil, false, ErrDeployedArtifactMissing
 	}

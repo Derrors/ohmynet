@@ -265,7 +265,9 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 
 			rec = core.NewRecord(devCol)
 			rec.Set("name", preferredPendingName(hostname, model, mac))
+			rec.Set("name_source", NameSourceAuto)
 			rec.Set("kind", kind)
+			rec.Set("kind_source", KindSourceAuto)
 			rec.Set("mac", mac)
 			rec.Set("alias_macs", []string{})
 			rec.Set("ips", []string{})
@@ -341,21 +343,25 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 				rec.Set("hostname_source", hostnameSourceForObs(src))
 				dirtyIDs[rec.Id] = true
 			}
-			// 对尚未确认的自动发现设备：仅当名称仍处于自动占位符/旧自动建议时升级为可读名，且仅在类型仍为默认 client 时做高置信度类型推断；
-			// 若用户已手动编辑名称、类型或已确认，绝不覆盖（D1）。
+			// 对尚未确认的自动发现设备：仅当名称/类型仍非用户手动维护时，才升级自动建议名称或进行高置信度类型推断；
+			// 若用户已手动编辑名称、类型或已确认，绝不覆盖。
 			if !rec.GetBool("confirmed") && rec.GetString("source") == SourceDiscovered {
 				curName := strings.TrimSpace(rec.GetString("name"))
 				curHostname := strings.TrimSpace(rec.GetString("hostname"))
 				curModel := strings.TrimSpace(rec.GetString("model"))
-				desiredName := preferredPendingName(curHostname, curModel, primaryMAC)
-				if desiredName != "" && desiredName != curName && isAutoPendingName(curName, primaryMAC, prevHostname, prevModel) {
-					rec.Set("name", desiredName)
-					dirtyIDs[rec.Id] = true
+				if strings.TrimSpace(rec.GetString("name_source")) != NameSourceManual {
+					desiredName := preferredPendingName(curHostname, curModel, primaryMAC)
+					if desiredName != "" && desiredName != curName && isAutoPendingName(curName, primaryMAC, prevHostname, prevModel) {
+						rec.Set("name", desiredName)
+						rec.Set("name_source", NameSourceAuto)
+						dirtyIDs[rec.Id] = true
+					}
 				}
 				curKind := strings.TrimSpace(rec.GetString("kind"))
-				if curKind == "" || curKind == KindClient {
+				if strings.TrimSpace(rec.GetString("kind_source")) != KindSourceManual && (curKind == "" || curKind == KindClient) {
 					if inferred := inferDiscoveredKind(ipNorm, curHostname, curModel, detail, gatewayIPSet); inferred != "" && inferred != curKind {
 						rec.Set("kind", inferred)
+						rec.Set("kind_source", KindSourceAuto)
 						dirtyIDs[rec.Id] = true
 					}
 				}

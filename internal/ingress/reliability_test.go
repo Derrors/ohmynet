@@ -256,7 +256,7 @@ func newInternalTestApp(t *testing.T) (core.App, *secret.Service) {
 	if err := app.Bootstrap(); err != nil {
 		t.Fatalf("bootstrap app: %v", err)
 	}
-	t.Cleanup(func() { _ = app.ResetBootstrapState() })
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
 	if err := app.RunAllMigrations(); err != nil {
 		t.Fatalf("run migrations: %v", err)
 	}

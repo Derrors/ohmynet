@@ -88,9 +88,9 @@ func (r *FRPCStatsRegistry) Snapshot(serverID, proxyName string) ProxyTrafficSna
 }
 
 var (
-	frpcHookOnce      sync.Once
-	activeFRPCRegMu   sync.RWMutex
-	activeFRPCReg     *FRPCStatsRegistry
+	frpcHookOnce    sync.Once
+	activeFRPCRegMu sync.RWMutex
+	activeFRPCReg   *FRPCStatsRegistry
 )
 
 type countingClientProxy struct {
