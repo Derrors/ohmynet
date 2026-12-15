@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"reflect"
 	"strings"
 	"time"
 
@@ -102,10 +103,23 @@ type Recorder interface {
 	Record(ctx context.Context, ev Event) error
 }
 
-// RecordOrWarn 调用 rec.Record 写入审计事件；若 rec 为 nil 则静默返回。
+func isNilRecorder(rec Recorder) bool {
+	if rec == nil {
+		return true
+	}
+	rv := reflect.ValueOf(rec)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Map, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+// RecordOrWarn 调用 rec.Record 写入审计事件；若 rec 为 nil（含带类型的 nil 指针）则静默返回。
 // 写入失败时以 Warn 级别记录事件标识与脱敏错误信息，不输出 Detail 明文。
 func RecordOrWarn(ctx context.Context, rec Recorder, logger *slog.Logger, ev Event) {
-	if rec == nil {
+	if isNilRecorder(rec) {
 		return
 	}
 	if err := rec.Record(ctx, ev); err != nil {

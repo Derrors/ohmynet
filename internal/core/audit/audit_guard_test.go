@@ -69,6 +69,12 @@ func TestRecordOrWarnNilRecorderNoOp(t *testing.T) {
 		Action: "noop.test",
 		Result: audit.ResultOK,
 	})
+	var typedNil *audit.Service
+	audit.RecordOrWarn(context.Background(), typedNil, logger, audit.Event{
+		Actor:  "admin",
+		Action: "noop.typed_nil",
+		Result: audit.ResultOK,
+	})
 	if buf.Len() != 0 {
 		t.Fatalf("expected no log output when recorder is nil, got: %s", buf.String())
 	}
