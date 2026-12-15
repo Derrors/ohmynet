@@ -171,7 +171,7 @@ All 15 tools are **strictly read-only**: they query stored snapshots without tri
 | `ohmynet update check \| apply \| status` | Verify Ed25519 manifests and apply/rollback signed updates (root, systemd) |
 | `ohmynet mcp [--server URL] [--token-file PATH]` | Run the stateless read-only MCP stdio bridge for AI clients |
 | `ohmynet traffic import-neko --from <stats.db>` | Import historical traffic from a copied `neko-master` database |
-| `ohmynet superuser upsert <email> <password>` | PocketBase superuser maintenance (**stop the service first**; on Docker Compose, stop the container and run `docker compose run --rm ohmynet superuser upsert ... --dir /app/data` instead of `docker exec`) |
+| `ohmynet superuser upsert <email> <password>` | PocketBase superuser maintenance (**stop the service first**; on systemd, run `sudo systemctl stop ohmynet && sudo -u ohmynet /usr/local/bin/ohmynet superuser upsert ... --dir /var/lib/ohmynet && sudo systemctl start ohmynet` to avoid root-owned files in `pb_data`; on Docker Compose, stop the container and run `docker compose run --rm ohmynet superuser upsert ... --dir /app/data` instead of `docker exec`) |
 | `ohmynet-agent serve --data /data --listen 0.0.0.0:9443` | Run the optional VPS companion daemon with embedded `frps` |
 
 ## Documentation

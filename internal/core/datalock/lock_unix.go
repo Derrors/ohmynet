@@ -58,6 +58,9 @@ func AcquireWithTimeout(ctx context.Context, dataRootDir string, timeout time.Du
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	release, err := Acquire(dataRootDir)
 	if err == nil || !errors.Is(err, ErrLocked) || timeout <= 0 {
 		return release, err
@@ -71,7 +74,7 @@ func AcquireWithTimeout(ctx context.Context, dataRootDir string, timeout time.Du
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("%w: %v", ErrLocked, ctx.Err())
+			return nil, fmt.Errorf("%w: %w", ErrLocked, ctx.Err())
 		case <-deadline.C:
 			return nil, fmt.Errorf("%w (timed out after %s)", ErrLocked, timeout)
 		case <-ticker.C:

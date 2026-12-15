@@ -171,7 +171,7 @@ cat ./data/setup.token
 | `ohmynet update check \| apply \| status` | 检查、验签并执行自更新或回滚（root / systemd） |
 | `ohmynet mcp [--server URL] [--token-file PATH]` | 启动无状态只读 MCP stdio 薄桥供 AI 客户端连接 |
 | `ohmynet traffic import-neko --from <stats.db>` | 从静态拷贝的 `neko-master` 数据库导入历史流量 |
-| `ohmynet superuser upsert <email> <password>` | PocketBase 超级管理员维护命令（**执行前须先停止服务**；Docker Compose 部署须先停容器再执行 `docker compose run --rm ohmynet superuser upsert ... --dir /app/data`，运行中容器内 `docker exec` 会因数据目录锁失败） |
+| `ohmynet superuser upsert <email> <password>` | PocketBase 超级管理员维护命令（**执行前须先停止服务**；systemd 部署须执行 `sudo systemctl stop ohmynet && sudo -u ohmynet /usr/local/bin/ohmynet superuser upsert ... --dir /var/lib/ohmynet && sudo systemctl start ohmynet`，避免在 `pb_data` 下留下 root 属主文件；Docker Compose 部署须先停容器再执行 `docker compose run --rm ohmynet superuser upsert ... --dir /app/data`，运行中容器内 `docker exec` 会因数据目录锁失败） |
 | `ohmynet-agent serve --data /data --listen 0.0.0.0:9443` | 启动 VPS 端伴生守护进程（内嵌 `frps`） |
 
 ## 文档

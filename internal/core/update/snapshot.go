@@ -246,7 +246,8 @@ func cleanupRestoreJournalTmp(dataDir string) error {
 }
 
 // cleanupLeftoverRestoreStages 在无 journal 且已确认不存在非空 .pre-restore 孤儿备份时，
-// 安全清理残留的 .pb_data.restore-stage 与 .traffic.restore-stage 暂存拷贝目录，避免长期占用整份数据空间。
+// 安全清理残留的 .pb_data.restore-stage 与 .traffic.restore-stage 暂存拷贝目录，
+// 并顺带仅以 os.Remove 删除写入 journal 前崩溃遗留的空 .traffic.pre-restore 目录，避免长期占用空间或残留空目录。
 func cleanupLeftoverRestoreStages(dataDir string) error {
 	removed := false
 	for _, name := range []string{".pb_data.restore-stage", ".traffic.restore-stage"} {
@@ -258,6 +259,15 @@ func cleanupLeftoverRestoreStages(dataDir string) error {
 			return fmt.Errorf("remove stale restore staging dir %s: %w", p, err)
 		}
 		removed = true
+	}
+	trafficPreRestore := filepath.Join(dataDir, ".traffic.pre-restore")
+	if info, err := os.Lstat(trafficPreRestore); err == nil && info.IsDir() {
+		// 仅调用 os.Remove（只删除空目录），绝不递归删除可能含备份文件的目录。
+		if err := os.Remove(trafficPreRestore); err == nil {
+			removed = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove empty stale pre-restore dir %s: %w", trafficPreRestore, err)
+		}
 	}
 	if removed {
 		if err := fsyncDir(dataDir); err != nil {

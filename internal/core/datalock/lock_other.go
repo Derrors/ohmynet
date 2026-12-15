@@ -21,6 +21,11 @@ func Acquire(_ string) (func(), error) {
 }
 
 // AcquireWithTimeout 在非 Unix 平台的空实现。
-func AcquireWithTimeout(_ context.Context, _ string, _ time.Duration) (func(), error) {
+func AcquireWithTimeout(ctx context.Context, _ string, _ time.Duration) (func(), error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	return func() {}, nil
 }

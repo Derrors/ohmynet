@@ -185,8 +185,13 @@ ohmynet 严格隔离两套认证身份：
 2. **PocketBase Superuser（`_superusers` 集合）**：仅用于运维调试访问 PocketBase 内置管理后台 `/_/`，**不可调用 ohmynet 业务 API**（返回 403）。日常使用无需创建 superuser；由于管理子命令与 `ohmynet serve` 共享数据目录独占锁，**执行 `superuser` 等管理命令前必须先停止运行中的服务**：
 
 ```bash
-# 本地或 systemd 部署：先停服务，再执行维护命令
+# 本地开发部署：先停服务，再执行维护命令
 ./bin/ohmynet superuser upsert admin@example.com '<strong-password>' --dir ./data
+
+# systemd 部署：先停服务，并以 ohmynet 系统用户身份执行（避免在 pb_data 下留下 root 属主文件），完成后再启动服务
+sudo systemctl stop ohmynet
+sudo -u ohmynet /usr/local/bin/ohmynet superuser upsert admin@example.com '<strong-password>' --dir /var/lib/ohmynet
+sudo systemctl start ohmynet
 
 # Docker Compose 部署：不能对运行中容器执行 docker exec（会因数据目录锁失败），
 # 需先停止容器再通过一次性容器执行

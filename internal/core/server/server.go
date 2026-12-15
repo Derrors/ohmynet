@@ -175,8 +175,9 @@ func (rt *Runtime) Execute(args []string) error {
 	defer cancelRun()
 
 	execCh := make(chan error, 1)
-	sigCh := make(chan os.Signal, 1)
+	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	go func() {
 		execCh <- routine.SafeWrap(func() error {
@@ -184,18 +185,36 @@ func (rt *Runtime) Execute(args []string) error {
 		})()
 	}()
 
-	var execErr error
+	var (
+		execErr      error
+		interrupted  bool
+		interruptSig os.Signal
+	)
 	select {
-	case <-sigCh:
+	case sig := <-sigCh:
+		interrupted = true
+		interruptSig = sig
 		cancelRun()
 	case execErr = <-execCh:
 	}
 
-	signal.Stop(sigCh)
-
 	if !rt.App.IsBootstrapped() {
+		if interrupted {
+			// 对未走 Bootstrap 的子命令（如 update、traffic、mcp），收到首个信号后必须等待命令完成回滚与清理，
+			// 并确保以非零状态退出；若再次收到信号则允许立即强制退出（同样返回非零错误）。
+			select {
+			case execErr = <-execCh:
+				if execErr == nil {
+					execErr = fmt.Errorf("command interrupted by signal %s", interruptSig)
+				}
+			case sig2 := <-sigCh:
+				return fmt.Errorf("command forcefully terminated by second signal %s", sig2)
+			}
+		}
 		return execErr
 	}
+
+	signal.Stop(sigCh)
 
 	event := new(core.TerminateEvent)
 	event.App = rt.App
@@ -230,6 +249,9 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 
 			if err := update.RecoverRestoreJournalLocked(rt.DataRootDir, rt.Logger); err != nil {
 				return fmt.Errorf("recover interrupted snapshot restore: %w", err)
+			}
+			if err := cmd.Context().Err(); err != nil {
+				return err
 			}
 
 			if !rt.App.IsBootstrapped() {
@@ -315,6 +337,10 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				}
 				return nil
 			})
+
+			if err := cmd.Context().Err(); err != nil {
+				return err
+			}
 
 			// 管理面禁止自动绑定 0.0.0.0:80/443 或启用 autocert；TLS 与公网入口由 ingress 模块负责。
 			err = apis.Serve(rt.App, apis.ServeConfig{

@@ -536,14 +536,17 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 	}
 
 	// 5. 记录服务原状态后停止服务，并获取数据目录独占锁（与 serve、import-neko 共用 .ohmynet.lock），
-	// 一直持有到启动新服务（或恢复旧服务）之前；等待超时即中止升级并恢复原服务状态。
+	// 一直持有到启动新服务（或恢复旧服务）之前；等待超时或上下文取消即中止升级并恢复原服务状态。
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("update canceled before stopping service: %w", err)
+	}
 	wasActive, activeErr := u.ServiceMgr.IsActive(ctx)
 	if activeErr != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("update canceled while checking service status: %w", err)
+		}
 		// 无法查询状态时保守按原运行中处理，避免遗漏拉起。
 		wasActive = true
-	}
-	if err := u.ServiceMgr.Stop(ctx); err != nil {
-		return nil, fmt.Errorf("stop service before update: %w", err)
 	}
 	var unlockData func()
 	releaseDataLock := func() {
@@ -555,17 +558,41 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 	}
 	defer releaseDataLock()
 
-	restoreServiceState := func() {
+	restoreServiceState := func() error {
 		// 启动前必须先释放数据目录独占锁，确保 serve 能正常持锁启动。
 		releaseDataLock()
-		if wasActive {
-			_ = u.ServiceMgr.Start(context.Background())
+		if !wasActive {
+			return nil
 		}
+		startCtx, cancelStart := context.WithTimeout(context.Background(), u.rollbackStartTimeout())
+		defer cancelStart()
+		return u.ServiceMgr.Start(startCtx)
+	}
+
+	if err := u.ServiceMgr.Stop(ctx); err != nil {
+		if ctx.Err() != nil {
+			if startErr := restoreServiceState(); startErr != nil {
+				reason := fmt.Sprintf("stop service canceled (%v); restore service failed: %v", err, startErr)
+				u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, reason, sourceLabel)
+				return nil, fmt.Errorf("stop service before update: %w (restore service failed: %v)", err, startErr)
+			}
+			u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)
+		}
+		return nil, fmt.Errorf("stop service before update: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		if startErr := restoreServiceState(); startErr != nil {
+			reason := fmt.Sprintf("update canceled after stopping service (%v); restore service failed: %v", err, startErr)
+			u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, reason, sourceLabel)
+			return nil, fmt.Errorf("update canceled after stopping service: %w (restore service failed: %v)", err, startErr)
+		}
+		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)
+		return nil, fmt.Errorf("update canceled after stopping service: %w", err)
 	}
 
 	unlockData, err = datalock.AcquireWithTimeout(ctx, u.DataDir, u.dataLockTimeout())
 	if err != nil {
-		restoreServiceState()
+		_ = restoreServiceState()
 		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)
 		return nil, fmt.Errorf("acquire data directory lock before snapshot: %w", err)
 	}
@@ -575,22 +602,31 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)
 		return nil, fmt.Errorf("recover interrupted snapshot restore before snapshot: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		_ = restoreServiceState()
+		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)
+		return nil, fmt.Errorf("update canceled before pre-update snapshot: %w", err)
+	}
 
 	// 6. 创建升级前快照（含 WAL checkpoint 与磁盘空间检查；保护 opts.RestoreSnapshot 避免被清理；失败时中止并恢复原服务状态）。
 	snap, err := createSnapshotLocked(ctx, u.DataDir, u.CurrentVersion, u.Now(), u.FreeSpaceFn, opts.RestoreSnapshot)
 	if err != nil {
-		restoreServiceState()
+		_ = restoreServiceState()
 		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)
 		return nil, fmt.Errorf("create pre-update snapshot: %w", err)
 	}
 
 	// 仅在数据确实被改动过（已按 --restore-snapshot 恢复，或已启动过新版本）时才恢复数据快照。
 	dataModified := false
-	rollbackPreStart := func(cause error, restoreOldBin bool, prevBinPath string) error {
+	rollbackPreStart := func(cause error, restoreOldBin, hadPrevBin bool, prevBinPath string) error {
 		var rbErrs []error
 		if restoreOldBin {
-			if bErr := atomicReplaceBinary(prevBinPath, u.BinPath); bErr != nil {
-				rbErrs = append(rbErrs, fmt.Errorf("restore previous binary %s: %w", prevBinPath, bErr))
+			if hadPrevBin {
+				if bErr := atomicReplaceBinary(prevBinPath, u.BinPath); bErr != nil {
+					rbErrs = append(rbErrs, fmt.Errorf("restore previous binary %s: %w", prevBinPath, bErr))
+				}
+			} else if rErr := os.Remove(u.BinPath); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+				rbErrs = append(rbErrs, fmt.Errorf("remove newly placed binary %s: %w", u.BinPath, rErr))
 			}
 		}
 		if dataModified {
@@ -605,9 +641,21 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 			u.recordApplyOutcome(u.CurrentVersion, manifest.Version, snap.ID, ApplyResultError, reason, sourceLabel)
 			return fmt.Errorf("%w (rollback failed; refusing to restart service: %v)", cause, rbJoined)
 		}
-		restoreServiceState()
-		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, snap.ID, ApplyResultError, cause.Error(), sourceLabel)
+		outcome := ApplyResultError
+		if restoreOldBin || dataModified {
+			outcome = ApplyResultRolledBack
+		}
+		if startErr := restoreServiceState(); startErr != nil {
+			reason := fmt.Sprintf("%s (restart service warning: %v)", cause.Error(), startErr)
+			u.recordApplyOutcome(u.CurrentVersion, manifest.Version, snap.ID, outcome, reason, sourceLabel)
+			return fmt.Errorf("%w (restart service warning: %v)", cause, startErr)
+		}
+		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, snap.ID, outcome, cause.Error(), sourceLabel)
 		return cause
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, rollbackPreStart(fmt.Errorf("update canceled after snapshot: %w", err), false, false, "")
 	}
 
 	// 若跨数据结构降级指定了 --restore-snapshot，在替换二进制前恢复指定快照。
@@ -618,7 +666,10 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 			dataModified = true
 		}
 		if rErr != nil {
-			return nil, rollbackPreStart(fmt.Errorf("restore requested snapshot %q: %w", opts.RestoreSnapshot, rErr), false, "")
+			return nil, rollbackPreStart(fmt.Errorf("restore requested snapshot %q: %w", opts.RestoreSnapshot, rErr), false, false, "")
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, rollbackPreStart(fmt.Errorf("update canceled after restoring requested snapshot: %w", err), false, false, "")
 		}
 	}
 
@@ -629,27 +680,45 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 		prevTmp := prevBinPath + ".tmp"
 		if err := copyFileExact(u.BinPath, prevTmp, 0o755); err != nil {
 			_ = os.Remove(prevTmp)
-			return nil, rollbackPreStart(fmt.Errorf("backup previous binary to %s: %w", prevBinPath, err), false, "")
+			return nil, rollbackPreStart(fmt.Errorf("backup previous binary to %s: %w", prevBinPath, err), false, false, "")
 		}
 		if err := os.Rename(prevTmp, prevBinPath); err != nil {
 			_ = os.Remove(prevTmp)
-			return nil, rollbackPreStart(fmt.Errorf("commit previous binary backup %s: %w", prevBinPath, err), false, "")
+			return nil, rollbackPreStart(fmt.Errorf("commit previous binary backup %s: %w", prevBinPath, err), false, false, "")
 		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, rollbackPreStart(fmt.Errorf("update canceled before replacing binary: %w", err), false, false, "")
 	}
 
 	if err := atomicReplaceBinary(newBinPath, u.BinPath); err != nil {
 		// atomicReplaceBinary 失败时目标 u.BinPath 尚未被原子替换，无需再写回旧二进制。
-		return nil, rollbackPreStart(fmt.Errorf("replace binary %s: %w", u.BinPath, err), false, "")
+		return nil, rollbackPreStart(fmt.Errorf("replace binary %s: %w", u.BinPath, err), false, false, "")
 	}
 
-	// 8. 若未指定 --no-start，先释放数据目录独占锁，再启动新服务并在 60 秒内完成版本健康检查；失败则自动回滚。
+	if err := ctx.Err(); err != nil {
+		return nil, rollbackPreStart(fmt.Errorf("update canceled after replacing binary: %w", err), true, hadOldBin, prevBinPath)
+	}
+
+	// 8. 若未指定 --no-start，先释放数据目录独占锁，再启动新服务并在 60 秒内完成版本健康检查；失败或取消则自动回滚。
 	if !opts.NoStart {
 		releaseDataLock()
 		dataModified = true
 		startErr := u.ServiceMgr.Start(ctx)
+		if startErr == nil {
+			if cErr := ctx.Err(); cErr != nil {
+				startErr = fmt.Errorf("update canceled after starting new service: %w", cErr)
+			}
+		}
 		var healthErr error
 		if startErr == nil {
 			healthErr = u.ServiceMgr.HealthCheck(ctx, manifest.Version, u.HealthTimeout)
+			if healthErr == nil {
+				if cErr := ctx.Err(); cErr != nil {
+					healthErr = fmt.Errorf("update canceled during health check: %w", cErr)
+				}
+			}
 		}
 		if startErr != nil || healthErr != nil {
 			cause := startErr

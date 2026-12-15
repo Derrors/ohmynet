@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"github.com/spf13/cobra"
 	_ "modernc.org/sqlite"
 )
 
@@ -241,5 +244,202 @@ func TestServeStartupDataLockAndRestoreJournalRecovery(t *testing.T) {
 		if _, statErr := os.Stat(filepath.Join(dataDir, "pb_data")); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("pb_data must not be created when superuser sees orphan backup; stat err=%v", statErr)
 		}
+	})
+}
+
+// TestRuntimeExecuteWaitsForNonBootstrapCommandCleanupOnSignal 验证未走 Bootstrap 的子命令（如 update）
+// 在收到首个中断信号时会等待命令完成回滚清理并返回非零错误，收到第二个信号时允许强制退出并返回非零错误。
+func TestRuntimeExecuteWaitsForNonBootstrapCommandCleanupOnSignal(t *testing.T) {
+	t.Run("first_signal_waits_for_cleanup_and_returns_error", func(t *testing.T) {
+		dataDir := t.TempDir()
+		args := []string{"--dir", dataDir, "update", "test-wait-cleanup"}
+		rt := server.NewRuntime(args, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+		updateCmd, _, err := rt.RootCmd.Find([]string{"update"})
+		if err != nil || updateCmd == nil {
+			t.Fatalf("find update command: %v", err)
+		}
+
+		startedCh := make(chan struct{})
+		canceledCh := make(chan struct{})
+		releaseCleanupCh := make(chan struct{})
+		var cleanupDone atomic.Bool
+		sentinelRollbackErr := errors.New("rolled back after signal cancel")
+
+		updateCmd.AddCommand(&cobra.Command{
+			Use:          "test-wait-cleanup",
+			SilenceUsage: true,
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				close(startedCh)
+				<-cmd.Context().Done()
+				close(canceledCh)
+				<-releaseCleanupCh
+				cleanupDone.Store(true)
+				return sentinelRollbackErr
+			},
+		})
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- rt.Execute(args)
+		}()
+
+		select {
+		case <-startedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for subcommand start")
+		}
+
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatalf("send first SIGTERM: %v", err)
+		}
+
+		select {
+		case <-canceledCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for command context cancellation")
+		}
+
+		// 清理尚未完成前，Execute 绝不能提前返回 nil。
+		select {
+		case earlyErr := <-errCh:
+			close(releaseCleanupCh)
+			t.Fatalf("Execute returned prematurely before cleanup finished: err=%v, cleanupDone=%v", earlyErr, cleanupDone.Load())
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		close(releaseCleanupCh)
+		select {
+		case execErr := <-errCh:
+			if !cleanupDone.Load() {
+				t.Fatalf("expected cleanup to complete before Execute returned")
+			}
+			if !errors.Is(execErr, sentinelRollbackErr) {
+				t.Fatalf("expected Execute to return rollback error %v, got: %v", sentinelRollbackErr, execErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Execute to finish after cleanup")
+		}
+	})
+
+	t.Run("first_signal_returns_non_zero_even_when_command_returns_nil", func(t *testing.T) {
+		dataDir := t.TempDir()
+		args := []string{"--dir", dataDir, "update", "test-nil-after-signal"}
+		rt := server.NewRuntime(args, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+		updateCmd, _, err := rt.RootCmd.Find([]string{"update"})
+		if err != nil || updateCmd == nil {
+			t.Fatalf("find update command: %v", err)
+		}
+
+		startedCh := make(chan struct{})
+		updateCmd.AddCommand(&cobra.Command{
+			Use:          "test-nil-after-signal",
+			SilenceUsage: true,
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				close(startedCh)
+				<-cmd.Context().Done()
+				return nil
+			},
+		})
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- rt.Execute(args)
+		}()
+
+		select {
+		case <-startedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for subcommand start")
+		}
+
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatalf("send SIGTERM: %v", err)
+		}
+
+		select {
+		case execErr := <-errCh:
+			if execErr == nil {
+				t.Fatalf("expected non-nil error (non-zero exit) when interrupted by signal")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Execute to return")
+		}
+	})
+
+	t.Run("second_signal_forces_immediate_non_zero_exit", func(t *testing.T) {
+		dataDir := t.TempDir()
+		args := []string{"--dir", dataDir, "update", "test-force-second-signal"}
+		rt := server.NewRuntime(args, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+		updateCmd, _, err := rt.RootCmd.Find([]string{"update"})
+		if err != nil || updateCmd == nil {
+			t.Fatalf("find update command: %v", err)
+		}
+
+		startedCh := make(chan struct{})
+		canceledCh := make(chan struct{})
+		unblockCh := make(chan struct{})
+		goroutineExited := make(chan struct{})
+
+		updateCmd.AddCommand(&cobra.Command{
+			Use:          "test-force-second-signal",
+			SilenceUsage: true,
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				defer close(goroutineExited)
+				close(startedCh)
+				<-cmd.Context().Done()
+				close(canceledCh)
+				<-unblockCh
+				return nil
+			},
+		})
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- rt.Execute(args)
+		}()
+
+		select {
+		case <-startedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for subcommand start")
+		}
+
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatalf("send first SIGTERM: %v", err)
+		}
+		select {
+		case <-canceledCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for command context cancel")
+		}
+
+		// 确认第一个信号后仍在等待清理，然后再发第二个信号。
+		select {
+		case earlyErr := <-errCh:
+			close(unblockCh)
+			<-goroutineExited
+			t.Fatalf("Execute returned prematurely after first signal before second signal: err=%v", earlyErr)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		// 发送第二个信号强制退出，且必须返回非 nil 错误。
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatalf("send second SIGTERM: %v", err)
+		}
+		select {
+		case execErr := <-errCh:
+			if execErr == nil {
+				close(unblockCh)
+				<-goroutineExited
+				t.Fatalf("expected non-nil error on forced exit by second signal")
+			}
+		case <-time.After(3 * time.Second):
+			close(unblockCh)
+			<-goroutineExited
+			t.Fatal("timed out waiting for forced exit after second signal")
+		}
+
+		close(unblockCh)
+		<-goroutineExited
 	})
 }

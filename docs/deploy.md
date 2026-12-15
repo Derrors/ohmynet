@@ -109,6 +109,14 @@ sudo systemctl daemon-reload
 sudo systemctl restart ohmynet.service
 ```
 
+> 维护子命令提示：`superuser` 等 PocketBase 管理子命令同样持有数据目录独占锁，**执行前必须先停止主服务**。在 systemd 部署下请务必以 `ohmynet` 系统用户身份执行，避免在 `/var/lib/ohmynet/pb_data` 下留下 `root` 属主的文件导致服务重启后无法写入：
+>
+> ```bash
+> sudo systemctl stop ohmynet
+> sudo -u ohmynet /usr/local/bin/ohmynet superuser upsert admin@example.com '<strong-password>' --dir /var/lib/ohmynet
+> sudo systemctl start ohmynet
+> ```
+
 ---
 
 ## 2. 方式二：Docker Compose（`network_mode: host`）

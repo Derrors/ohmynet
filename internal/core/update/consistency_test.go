@@ -992,4 +992,298 @@ func TestRecoverCleansLeftoverRestoreStageAndReportsUnknownOnCorruptJournal(t *t
 			t.Fatalf("default rollbackStopTimeout = %v, want >= 70s to exceed TimeoutStopSec=60s with headroom", got)
 		}
 	})
+
+	t.Run("cleans_empty_traffic_pre_restore_dir_and_preserves_non_empty", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "live")
+		emptyPreRestore := filepath.Join(dataDir, ".traffic.pre-restore")
+		if err := os.MkdirAll(emptyPreRestore, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := RecoverRestoreJournal(dataDir, nil); err != nil {
+			t.Fatalf("RecoverRestoreJournal with empty .traffic.pre-restore: %v", err)
+		}
+		if fileExists(emptyPreRestore) {
+			t.Fatalf("expected empty .traffic.pre-restore directory to be removed on recovery")
+		}
+
+		// 非空 .traffic.pre-restore 仍必须拒绝恢复并完整保留备份文件。
+		if err := os.MkdirAll(emptyPreRestore, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		backupFile := filepath.Join(emptyPreRestore, "traffic.db")
+		if err := os.WriteFile(backupFile, []byte("real-backup"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := RecoverRestoreJournal(dataDir, nil); err == nil {
+			t.Fatalf("expected RecoverRestoreJournal to refuse non-empty .traffic.pre-restore without journal")
+		}
+		if !fileExists(backupFile) {
+			t.Fatalf("non-empty .traffic.pre-restore backup file must not be deleted")
+		}
+	})
+}
+
+func TestUpdaterApplyContextCancelAfterStopAndAfterBinaryReplace(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", CurrentTrafficDBSchema, CurrentPBMigration, "", []byte("ohmynet-v0.2.0"))
+
+	t.Run("cancel_after_service_stop_restores_active_service_without_swapping_binary", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "old-v1")
+		binPath := filepath.Join(t.TempDir(), "ohmynet")
+		if err := os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		mgr := &fakeServiceManager{
+			onStop: func() error {
+				cancel()
+				return nil
+			},
+		}
+		u := newTestUpdater(t, pub, dataDir, binPath, mgr)
+		_, err := u.Apply(ctx, ApplyOptions{FromDir: v2Dir, Version: "v0.2.0"})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled error after cancel following Stop, got: %v", err)
+		}
+
+		gotBin, rErr := os.ReadFile(binPath)
+		if rErr != nil {
+			t.Fatalf("read bin: %v", rErr)
+		}
+		if string(gotBin) != "ohmynet-v0.1.0" {
+			t.Fatalf("binary must remain old version after cancel following Stop, got %q", string(gotBin))
+		}
+
+		events := mgr.snapshotEvents()
+		if len(events) < 2 || events[0] != "stop" || events[len(events)-1] != "start" {
+			t.Fatalf("active service must be restored after cancel following Stop, events=%v", events)
+		}
+
+		tLabel, pbLabel := readDatabaseLabels(t, dataDir)
+		if tLabel != "old-v1" || pbLabel != "old-v1" {
+			t.Fatalf("databases must remain intact, got traffic=%q pb=%q", tLabel, pbLabel)
+		}
+	})
+
+	t.Run("cancel_after_service_stop_with_clean_db_restores_service_without_swapping_binary", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "old-v1")
+		// 模拟服务干净退出后无残留 -wal 文件的场景：checkpointSQLiteIfWAL 不会执行 SQL，
+		// Apply 自身必须在关键步骤检查 ctx.Err()，否则会继续替换二进制并返回成功。
+		if err := checkpointSQLiteIfWAL(context.Background(), filepath.Join(dataDir, "traffic.db")); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkpointSQLiteIfWAL(context.Background(), filepath.Join(dataDir, "pb_data", "data.db")); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(filepath.Join(dataDir, "traffic.db-wal"))
+		_ = os.Remove(filepath.Join(dataDir, "pb_data", "data.db-wal"))
+
+		binPath := filepath.Join(t.TempDir(), "ohmynet")
+		if err := os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		mgr := &fakeServiceManager{
+			onStop: func() error {
+				cancel()
+				return nil
+			},
+		}
+		u := newTestUpdater(t, pub, dataDir, binPath, mgr)
+		_, err := u.Apply(ctx, ApplyOptions{FromDir: v2Dir, Version: "v0.2.0"})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled error with clean DB after Stop cancel, got: %v", err)
+		}
+		gotBin, rErr := os.ReadFile(binPath)
+		if rErr != nil {
+			t.Fatalf("read bin: %v", rErr)
+		}
+		if string(gotBin) != "ohmynet-v0.1.0" {
+			t.Fatalf("binary must remain old version, got %q", string(gotBin))
+		}
+		events := mgr.snapshotEvents()
+		if len(events) < 2 || events[0] != "stop" || events[len(events)-1] != "start" {
+			t.Fatalf("active service must be restored, events=%v", events)
+		}
+	})
+
+	t.Run("cancel_during_stop_error_restores_active_service", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "old-v1")
+		binPath := filepath.Join(t.TempDir(), "ohmynet")
+		if err := os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		mgr := &fakeServiceManager{
+			onStop: func() error {
+				cancel()
+				return context.Canceled
+			},
+		}
+		u := newTestUpdater(t, pub, dataDir, binPath, mgr)
+		_, err := u.Apply(ctx, ApplyOptions{FromDir: v2Dir, Version: "v0.2.0"})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled error, got: %v", err)
+		}
+		events := mgr.snapshotEvents()
+		if len(events) < 2 || events[0] != "stop" || events[len(events)-1] != "start" {
+			t.Fatalf("active service must be restored when Stop is canceled, events=%v", events)
+		}
+	})
+
+	t.Run("cancel_after_service_stop_keeps_inactive_service_stopped", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "old-v1")
+		binPath := filepath.Join(t.TempDir(), "ohmynet")
+		if err := os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		mgr := &fakeServiceManager{
+			inactive: true,
+			onStop: func() error {
+				cancel()
+				return nil
+			},
+		}
+		u := newTestUpdater(t, pub, dataDir, binPath, mgr)
+		_, err := u.Apply(ctx, ApplyOptions{FromDir: v2Dir, Version: "v0.2.0"})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled error, got: %v", err)
+		}
+		for _, ev := range mgr.snapshotEvents() {
+			if ev == "start" {
+				t.Fatalf("originally-stopped service must not be started after cancel, events=%v", mgr.snapshotEvents())
+			}
+		}
+	})
+
+	t.Run("cancel_after_binary_replace_rolls_back_binary_data_and_restores_service", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "old-v1")
+		binPath := filepath.Join(t.TempDir(), "ohmynet")
+		if err := os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		startCalls := 0
+		sawNewBin := false
+		mgr := &fakeServiceManager{
+			onStart: func() error {
+				startCalls++
+				if startCalls == 1 {
+					// 首次 Start 时二进制已完成替换；模拟新版本已动过库同时收到取消信号。
+					raw, rErr := os.ReadFile(binPath)
+					if rErr == nil && string(raw) == "ohmynet-v0.2.0" {
+						sawNewBin = true
+					}
+					seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "mutated-v2")
+					cancel()
+				}
+				return nil
+			},
+		}
+		u := newTestUpdater(t, pub, dataDir, binPath, mgr)
+		_, err := u.Apply(ctx, ApplyOptions{FromDir: v2Dir, Version: "v0.2.0"})
+		if !sawNewBin {
+			t.Fatalf("expected binary to be replaced before first Start")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled error after cancel following binary replace, got: %v", err)
+		}
+
+		gotBin, rErr := os.ReadFile(binPath)
+		if rErr != nil {
+			t.Fatalf("read bin after rollback: %v", rErr)
+		}
+		if string(gotBin) != "ohmynet-v0.1.0" {
+			t.Fatalf("binary must be rolled back to old version, got %q", string(gotBin))
+		}
+
+		tLabel, pbLabel := readDatabaseLabels(t, dataDir)
+		if tLabel != "old-v1" || pbLabel != "old-v1" {
+			t.Fatalf("databases must be rolled back to pre-update snapshot, got traffic=%q pb=%q", tLabel, pbLabel)
+		}
+
+		events := mgr.snapshotEvents()
+		if len(events) < 4 || events[len(events)-2] != "stop" || events[len(events)-1] != "start" {
+			t.Fatalf("expected rollback stop + start to restore active service, events=%v", events)
+		}
+
+		st, sErr := ReadStatusFile(dataDir)
+		if sErr != nil {
+			t.Fatalf("read status file: %v", sErr)
+		}
+		if st.LastApplyResult != ApplyResultRolledBack {
+			t.Fatalf("expected LastApplyResult=%q, got %q", ApplyResultRolledBack, st.LastApplyResult)
+		}
+	})
+
+	t.Run("cancel_during_health_check_rolls_back_binary_data_and_restores_service", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "old-v1")
+		binPath := filepath.Join(t.TempDir(), "ohmynet")
+		if err := os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		startCalls := 0
+		mgr := &fakeServiceManager{
+			onStart: func() error {
+				startCalls++
+				if startCalls == 1 {
+					seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "mutated-v2-health")
+				}
+				return nil
+			},
+			onHealth: func(string) error {
+				cancel()
+				return context.Canceled
+			},
+		}
+		u := newTestUpdater(t, pub, dataDir, binPath, mgr)
+		_, err := u.Apply(ctx, ApplyOptions{FromDir: v2Dir, Version: "v0.2.0"})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled error, got: %v", err)
+		}
+
+		gotBin, rErr := os.ReadFile(binPath)
+		if rErr != nil {
+			t.Fatalf("read bin: %v", rErr)
+		}
+		if string(gotBin) != "ohmynet-v0.1.0" {
+			t.Fatalf("binary must be rolled back, got %q", string(gotBin))
+		}
+
+		tLabel, pbLabel := readDatabaseLabels(t, dataDir)
+		if tLabel != "old-v1" || pbLabel != "old-v1" {
+			t.Fatalf("databases must be rolled back, got traffic=%q pb=%q", tLabel, pbLabel)
+		}
+		events := mgr.snapshotEvents()
+		if len(events) < 5 || events[len(events)-2] != "stop" || events[len(events)-1] != "start" {
+			t.Fatalf("expected rollback stop + start after health cancel, events=%v", events)
+		}
+	})
 }
