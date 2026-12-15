@@ -489,9 +489,10 @@ func TestTrafficWSRevokedOnRealLogoutAndUserDeleteAndTicketRedactedInLogs(t *tes
 
 	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/traffic/ws"
 	dialWS := func(ticket string) (*websocket.Conn, *http.Response, error) {
-		return websocket.Dial(ctx, wsBase+"?ticket="+ticket, &websocket.DialOptions{
-			HTTPClient: srv.Client(),
-			HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+		return websocket.Dial(ctx, wsBase, &websocket.DialOptions{
+			HTTPClient:   srv.Client(),
+			Subprotocols: []string{"ohmynet-ticket." + ticket},
+			HTTPHeader:   http.Header{"Origin": []string{srv.URL}},
 		})
 	}
 
@@ -628,9 +629,10 @@ func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
 
 	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/traffic/ws"
 	dialWS := func(ticket string) *websocket.Conn {
-		conn, _, err := websocket.Dial(ctx, wsBase+"?ticket="+ticket, &websocket.DialOptions{
-			HTTPClient: srv.Client(),
-			HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+		conn, _, err := websocket.Dial(ctx, wsBase, &websocket.DialOptions{
+			HTTPClient:   srv.Client(),
+			Subprotocols: []string{"ohmynet-ticket." + ticket},
+			HTTPHeader:   http.Header{"Origin": []string{srv.URL}},
 		})
 		if err != nil {
 			t.Fatalf("dial WS failed: %v", err)
@@ -1113,14 +1115,21 @@ func TestFrontendHTMLCSPHeaderAndDeviceRouteWiring(t *testing.T) {
 		}
 	}
 
-	// HTTPS 反代头仅下发 wss://
-	reqHTTPS := httptest.NewRequest(http.MethodGet, "http://nas.example.com/traffic", nil)
+	// 服务端 TLS 请求仅下发 wss://；明文 HTTP 上客户端伪造的 X-Forwarded-Proto=https 不受信任
+	reqHTTPS := httptest.NewRequest(http.MethodGet, "https://nas.example.com/traffic", nil)
 	reqHTTPS.Host = "nas.example.com"
-	reqHTTPS.Header.Set("X-Forwarded-Proto", "https")
 	recHTTPS := httptest.NewRecorder()
 	mux.ServeHTTP(recHTTPS, reqHTTPS)
 	if csp := recHTTPS.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "connect-src 'self' wss://nas.example.com;") {
-		t.Fatalf("expected wss-only connect-src under X-Forwarded-Proto=https, got: %s", csp)
+		t.Fatalf("expected wss-only connect-src under TLS request, got: %s", csp)
+	}
+	reqSpoofedHTTPS := httptest.NewRequest(http.MethodGet, "http://nas.example.com/traffic", nil)
+	reqSpoofedHTTPS.Host = "nas.example.com"
+	reqSpoofedHTTPS.Header.Set("X-Forwarded-Proto", "https")
+	recSpoofedHTTPS := httptest.NewRecorder()
+	mux.ServeHTTP(recSpoofedHTTPS, reqSpoofedHTTPS)
+	if csp := recSpoofedHTTPS.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "connect-src 'self' ws://nas.example.com wss://nas.example.com;") {
+		t.Fatalf("expected plain HTTP request to ignore untrusted X-Forwarded-Proto=https, got: %s", csp)
 	}
 
 	// 恶意 Host 头（含分号/空格试图注入指令）必须被忽略回退到 'self'

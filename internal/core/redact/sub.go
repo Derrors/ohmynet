@@ -166,9 +166,8 @@ func SanitizeSubErrorWithBase(base *url.URL, r *http.Request, err error) string 
 		}
 	}
 
-	msg := err.Error()
+	msg := StringURLs(err.Error())
 	if isSubReq || MatchesSubPrefixIterative(msg) {
-		msg = StringURLs(msg)
 		msg = scrubRemainingSubPath(r, msg, isSubReq)
 	}
 	return msg

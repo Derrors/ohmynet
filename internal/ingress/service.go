@@ -82,8 +82,9 @@ type Service struct {
 	transportSecureNoAdmin     *http.Transport
 	transportSkipVerifyNoAdmin *http.Transport
 
-	routes       atomic.Pointer[routeTable]
-	inboundStats *InboundStatsRegistry
+	routes            atomic.Pointer[routeTable]
+	inboundStats      *InboundStatsRegistry
+	ingressProtoToken atomic.Value // 存储进程内随机字符串，供管理界面反代覆写受信任协议头
 
 	authCacheMu       sync.RWMutex
 	authCache         map[string]string      // secretID -> stored JSON (user + bcrypt hash, never plaintext password)
@@ -211,6 +212,22 @@ func (s *Service) Start(ctx context.Context) error {
 
 	s.applyListenersLocked(st)
 	return nil
+}
+
+// SetIngressProtoToken 注入进程内随机校验令牌，用于经本机 ingress 转发到管理界面时覆写受信任的接入协议头。
+func (s *Service) SetIngressProtoToken(token string) {
+	if s == nil {
+		return
+	}
+	s.ingressProtoToken.Store(strings.TrimSpace(token))
+}
+
+func (s *Service) ingressProtoTokenValue() string {
+	if s == nil {
+		return ""
+	}
+	v, _ := s.ingressProtoToken.Load().(string)
+	return v
 }
 
 // Stop 优雅关闭所有运行中的 ingress 监听器并释放连接池。

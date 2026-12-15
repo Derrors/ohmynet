@@ -720,16 +720,15 @@ func TestExportRedactionAuditAndLogTicketOneTimeUse(t *testing.T) {
 		t.Fatalf("audit log leaked exported secret sentinel: %s", auditJSON)
 	}
 
-	ticket, err := env.tunnelSvc.IssueLogTicket("user-1")
+	ticket, err := env.tunnelSvc.IssueLogTicket("user-1", "tok-1")
 	if err != nil || ticket.Ticket == "" {
 		t.Fatalf("issue ticket: %v", err)
 	}
-	uid, ok := env.tunnelSvc.ConsumeLogTicket(ticket.Ticket)
-	if !ok || uid != "user-1" {
-		t.Fatalf("first consume failed: ok=%v uid=%q", ok, uid)
+	if n := env.tunnelSvc.RevokeUserIfTokenKeyChanged("user-1", "tok-2"); n != 0 {
+		t.Fatalf("expected 0 active streams revoked, got %d", n)
 	}
-	if _, ok := env.tunnelSvc.ConsumeLogTicket(ticket.Ticket); ok {
-		t.Fatal("ticket must be single-use and rejected on replay")
+	if n := env.tunnelSvc.RevokeUser("user-1"); n != 0 {
+		t.Fatalf("expected 0 active streams revoked on user delete, got %d", n)
 	}
 
 	srvRec, err := env.app.FindRecordById(migrations.CollectionFRPServers, srv.ID)

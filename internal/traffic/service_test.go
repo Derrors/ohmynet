@@ -452,18 +452,20 @@ func TestWebSocketOneTimeTicketOriginCheckProtocolAndRevocation(t *testing.T) {
 	}
 
 	// 4. Cross-origin Origin header MUST be rejected with 403 BEFORE consuming ticket!
-	_, respOrigin, err := websocket.Dial(ctx, wsBaseURL+"/api/traffic/ws?ticket="+ticket1, &websocket.DialOptions{
-		HTTPClient: env.server.Client(),
-		HTTPHeader: http.Header{"Origin": []string{"http://evil.example.com"}},
+	_, respOrigin, err := websocket.Dial(ctx, wsBaseURL+"/api/traffic/ws", &websocket.DialOptions{
+		HTTPClient:   env.server.Client(),
+		Subprotocols: []string{"ohmynet-ticket." + ticket1},
+		HTTPHeader:   http.Header{"Origin": []string{"http://evil.example.com"}},
 	})
 	if err == nil || respOrigin == nil || respOrigin.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for cross-origin WS upgrade, err=%v resp=%v", err, respOrigin)
 	}
 
-	// 5. Same-origin Origin + still-unconsumed ticket1 succeeds!
-	conn1, _, err := websocket.Dial(ctx, wsBaseURL+"/api/traffic/ws?ticket="+ticket1, &websocket.DialOptions{
-		HTTPClient: env.server.Client(),
-		HTTPHeader: http.Header{"Origin": []string{env.server.URL}},
+	// 5. Same-origin Origin + still-unconsumed ticket1 via Sec-WebSocket-Protocol succeeds!
+	conn1, _, err := websocket.Dial(ctx, wsBaseURL+"/api/traffic/ws", &websocket.DialOptions{
+		HTTPClient:   env.server.Client(),
+		Subprotocols: []string{"ohmynet-ticket." + ticket1},
+		HTTPHeader:   http.Header{"Origin": []string{env.server.URL}},
 	})
 	if err != nil {
 		t.Fatalf("same-origin WS dial with valid ticket failed: %v", err)
@@ -502,8 +504,9 @@ func TestWebSocketOneTimeTicketOriginCheckProtocolAndRevocation(t *testing.T) {
 	}
 
 	// 6. Reusing ticket1 MUST fail (401 single-use!)
-	_, respReuse, err := websocket.Dial(ctx, wsBaseURL+"/api/traffic/ws?ticket="+ticket1, &websocket.DialOptions{
-		HTTPClient: env.server.Client(),
+	_, respReuse, err := websocket.Dial(ctx, wsBaseURL+"/api/traffic/ws", &websocket.DialOptions{
+		HTTPClient:   env.server.Client(),
+		Subprotocols: []string{"ohmynet-ticket." + ticket1},
 	})
 	if err == nil || respReuse == nil || respReuse.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on ticket reuse, err=%v resp=%v", err, respReuse)
@@ -512,8 +515,9 @@ func TestWebSocketOneTimeTicketOriginCheckProtocolAndRevocation(t *testing.T) {
 	// 7. Expired ticket (>30s) MUST fail (401)
 	ticketExp := issueTicket(env.viewerTok)
 	env.setNow(now.Add(31 * time.Second))
-	_, respExp, err := websocket.Dial(ctx, wsBaseURL+"/api/traffic/ws?ticket="+ticketExp, &websocket.DialOptions{
-		HTTPClient: env.server.Client(),
+	_, respExp, err := websocket.Dial(ctx, wsBaseURL+"/api/traffic/ws", &websocket.DialOptions{
+		HTTPClient:   env.server.Client(),
+		Subprotocols: []string{"ohmynet-ticket." + ticketExp},
 	})
 	if err == nil || respExp == nil || respExp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on expired ticket, err=%v resp=%v", err, respExp)
@@ -521,8 +525,9 @@ func TestWebSocketOneTimeTicketOriginCheckProtocolAndRevocation(t *testing.T) {
 
 	// 8. RevokeUser closes viewer's connection (4003) while keeping admin's connection alive
 	ticketAdmin := issueTicket(env.adminTok)
-	connAdmin, _, err := websocket.Dial(ctx, wsBaseURL+"/api/traffic/ws?ticket="+ticketAdmin, &websocket.DialOptions{
-		HTTPClient: env.server.Client(),
+	connAdmin, _, err := websocket.Dial(ctx, wsBaseURL+"/api/traffic/ws", &websocket.DialOptions{
+		HTTPClient:   env.server.Client(),
+		Subprotocols: []string{"ohmynet-ticket." + ticketAdmin},
 	})
 	if err != nil {
 		t.Fatalf("admin WS dial failed: %v", err)
@@ -837,9 +842,10 @@ func TestWSTicketHardeningAndSettingsSecurityGuards(t *testing.T) {
 		}
 		var tResp traffic.WSTicketResponse
 		_ = json.Unmarshal(r.Body.Bytes(), &tResp)
-		c, _, err := websocket.Dial(ctx, wsURL+"?ticket="+tResp.Ticket, &websocket.DialOptions{
-			HTTPClient: srv.Client(),
-			HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+		c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPClient:   srv.Client(),
+			Subprotocols: []string{"ohmynet-ticket." + tResp.Ticket},
+			HTTPHeader:   http.Header{"Origin": []string{srv.URL}},
 		})
 		if err != nil {
 			t.Fatalf("conn %d failed: %v", i, err)
@@ -849,9 +855,10 @@ func TestWSTicketHardeningAndSettingsSecurityGuards(t *testing.T) {
 	r9 := env.doReq(http.MethodPost, "/api/traffic/ws-ticket", env.adminTok, "")
 	var t9 traffic.WSTicketResponse
 	_ = json.Unmarshal(r9.Body.Bytes(), &t9)
-	_, resp9, err9 := websocket.Dial(ctx, wsURL+"?ticket="+t9.Ticket, &websocket.DialOptions{
-		HTTPClient: srv.Client(),
-		HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+	_, resp9, err9 := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPClient:   srv.Client(),
+		Subprotocols: []string{"ohmynet-ticket." + t9.Ticket},
+		HTTPHeader:   http.Header{"Origin": []string{srv.URL}},
 	})
 	if err9 == nil || resp9 == nil || resp9.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 for 9th concurrent WS conn, got resp=%v err=%v", resp9, err9)
@@ -1139,9 +1146,10 @@ func TestWSConcurrentSlotReservationPreventsAcceptRace(t *testing.T) {
 		if err := json.Unmarshal(r.Body.Bytes(), &tResp); err != nil {
 			t.Fatalf("decode ticket: %v", err)
 		}
-		return websocket.Dial(ctx, wsURL+"?ticket="+tResp.Ticket, &websocket.DialOptions{
-			HTTPClient: srv.Client(),
-			HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+		return websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPClient:   srv.Client(),
+			Subprotocols: []string{"ohmynet-ticket." + tResp.Ticket},
+			HTTPHeader:   http.Header{"Origin": []string{srv.URL}},
 		})
 	}
 

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/traffic/query"
 	"github.com/Derrors/ohmynet/internal/traffic/realtime"
@@ -600,9 +601,9 @@ func (s *Service) handleIssueWSTicket(e *core.RequestEvent) error {
 	}
 	res, err := s.ws.IssueTicket(e.Auth.Id, e.Auth.TokenKey())
 	if err != nil {
-		if errors.Is(err, ErrWSTicketRateLimited) {
+		if errors.Is(err, streamguard.ErrTicketRateLimited) {
 			retryAfter := 60
-			var rlErr *WSTicketRateLimitError
+			var rlErr *streamguard.TicketRateLimitError
 			if errors.As(err, &rlErr) && rlErr.RetryAfterSeconds > 0 {
 				retryAfter = rlErr.RetryAfterSeconds
 			}

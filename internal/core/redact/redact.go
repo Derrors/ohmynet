@@ -136,7 +136,7 @@ var (
 	// inlineURLPattern 匹配任意合法 scheme 的 URL（不要求词边界以覆盖 url_https:// 等前缀粘连，覆盖 socks5/ss 等协议）。
 	inlineURLPattern = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s'"<>]+`)
 	// inlineSensitiveParamPattern 兜底匹配不带 scheme 的 query/键值中的敏感参数。
-	inlineSensitiveParamPattern = regexp.MustCompile(`(?i)\b((?:api_|access_|refresh_|auth_|client_|private_|master_|license_|session_|sub_)?(?:token|key|secret|password|passwd|pass|auth|sig|signature|uuid))=([^\s&"'<>]+)`)
+	inlineSensitiveParamPattern = regexp.MustCompile(`(?i)\b((?:api_|access_|refresh_|auth_|client_|private_|master_|license_|session_|sub_)?(?:token|ticket|key|secret|password|passwd|pass|auth|sig|signature|uuid))=([^\s&"'<>]+)`)
 	// inlineBareUserinfoPattern 兜底匹配不带 scheme 或残余的 user:pass@ 凭据片段。
 	inlineBareUserinfoPattern = regexp.MustCompile(`([^\s'"<>/:@]+):([^\s'"<>@]+)@`)
 	// pemBlockPattern 匹配任意 PEM 块（私钥、证书等）。

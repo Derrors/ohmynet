@@ -909,3 +909,80 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 		t.Fatalf("§7 #3 violation: business collection set changed during read-only MCP tool calls")
 	}
 }
+
+// TestMCPListNetworkReportsSanitizesTypedProfileSlices 验证 mcpDiagnosticsAdapter.ListNetworkReports 返回的
+// 带类型切片（[]netdiag.ExposurePath 与 []netdiag.Recommendation）同样经过统一 JSON 归一与递归脱敏。
+func TestMCPListNetworkReportsSanitizesTypedProfileSlices(t *testing.T) {
+	t.Parallel()
+	app, svcs, _, mux, _, _ := setupFullMCPServerEnv(t, nil)
+
+	syntheticPEM := "-----BEGIN " + "PRIVATE KEY-----\nADAPTER_PEM_SECRET_771\n-----END " + "PRIVATE KEY-----"
+	ndCol, err := app.FindCollectionByNameOrId(migrations.CollectionNetdiagReports)
+	if err != nil {
+		t.Fatalf("find netdiag_reports: %v", err)
+	}
+	ndRec := core.NewRecord(ndCol)
+	ndRec.Set("nat_type", "double_nat")
+	ndRec.Set("has_public_ipv4", false)
+	ndRec.Set("has_ipv6", true)
+	ndRec.Set("trigger", "manual")
+	ndRec.Set("duration_ms", 120)
+	profileJSON, _ := json.Marshal(netdiag.Profile{
+		GeneratedAt: time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC),
+		Trigger:     "manual",
+		DurationMS:  120,
+		ExposurePaths: []netdiag.ExposurePath{
+			{
+				Path:       "frp",
+				Available:  false,
+				ReasonCode: "auth_failed",
+				Reason:     "upstream https://admin:ADAPTER_PATH_PASS_772@example.com/hook?token=ADAPTER_PATH_Q_773 " + syntheticPEM,
+			},
+		},
+		Recommendations: []netdiag.Recommendation{
+			{
+				Code:     "custom_check",
+				Severity: "warn",
+				Params: map[string]string{
+					"password": "ADAPTER_REC_PASS_774",
+					"detail":   "check omn_sub_ADAPTER_REC_TOK_775566 and Bearer ADAPTER_REC_BEARER_776677",
+				},
+			},
+		},
+	})
+	ndRec.Set("report_json", string(profileJSON))
+	if err := app.Save(ndRec); err != nil {
+		t.Fatalf("save netdiag_report: %v", err)
+	}
+
+	created, err := svcs.MCP.CreateToken(context.Background(), "admin", "127.0.0.1", mcp.CreateTokenInput{
+		Name:                   "adapter-typed-redact",
+		Categories:             []string{mcp.CategoryDiagnostics},
+		AcknowledgeDataSharing: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/mcp/v1/tools/list_network_reports/call", strings.NewReader(`{"limit":5}`))
+	req.Header.Set("Authorization", "Bearer "+created.PlaintextToken)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list_network_reports = %d %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, sentinel := range []string{
+		"ADAPTER_PEM_SECRET_771",
+		"ADAPTER_PATH_PASS_772",
+		"ADAPTER_PATH_Q_773",
+		"ADAPTER_REC_PASS_774",
+		"ADAPTER_REC_TOK_775566",
+		"ADAPTER_REC_BEARER_776677",
+	} {
+		if strings.Contains(body, sentinel) {
+			t.Fatalf("list_network_reports leaked sentinel %q from typed profile slices: %s", sentinel, body)
+		}
+	}
+}

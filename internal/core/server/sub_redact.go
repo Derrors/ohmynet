@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/redact"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/proxy"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -70,6 +71,8 @@ func subLogsScrubMiddleware() *hook.Handler[*core.RequestEvent] {
 		Func: func(e *core.RequestEvent) error {
 			if e.Request != nil {
 				redact.ScrubSubRefererHeader(e.Request)
+				// 兜底确保返回至 PocketBase activityLogger 记录 _logs 前，任何 URL 查询串中的 ticket/token 均已擦除。
+				defer streamguard.ScrubSensitiveQueryParams(e.Request)
 			}
 			isSub := redact.IsSubRequestPath(e.Request)
 			if isSub {

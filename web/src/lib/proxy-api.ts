@@ -1042,14 +1042,19 @@ export function issueConsoleLogTicket(
   );
 }
 
+export const CONSOLE_WS_TICKET_SUBPROTOCOL_PREFIX = "ohmynet-ticket.";
+
 export function buildConsoleLogsWSURL(
   instanceId: string,
-  ticket: string,
   level: ConsoleLogLevel,
 ): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const params = new URLSearchParams({ ticket, level });
+  const params = new URLSearchParams({ level });
   return `${proto}//${window.location.host}/api/proxy/instances/${encodeURIComponent(instanceId)}/console/logs/ws?${params.toString()}`;
+}
+
+export function buildConsoleLogsWSProtocols(ticket: string): string[] {
+  return [`${CONSOLE_WS_TICKET_SUBPROTOCOL_PREFIX}${ticket}`];
 }
 
 // =============================================================================

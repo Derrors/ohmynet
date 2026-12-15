@@ -662,9 +662,10 @@ func TestConsoleLogsWSConcurrentSlotReservationPreventsAcceptRace(t *testing.T) 
 		if err != nil {
 			t.Fatalf("IssueConsoleLogTicket: %v", err)
 		}
-		return websocket.Dial(ctx, wsURL+"?ticket="+tk.Ticket, &websocket.DialOptions{
-			HTTPClient: srv.Client(),
-			HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+		return websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPClient:   srv.Client(),
+			Subprotocols: []string{"ohmynet-ticket." + tk.Ticket},
+			HTTPHeader:   http.Header{"Origin": []string{srv.URL}},
 		})
 	}
 

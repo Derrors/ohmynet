@@ -2,14 +2,11 @@ package proxy
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
-	"net"
 	"net/http"
-	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -17,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/migrations"
 	"github.com/coder/websocket"
@@ -44,14 +42,8 @@ const (
 	// consoleMaxRateKeys 为限速表键数上限，防内存无界增长。
 	consoleMaxRateKeys = 1024
 
-	consoleLogTicketTTLSeconds     = 30
-	consoleLogTicketPrefix         = "ohmynet-ticket."
-	consoleLogMaxTicketsPerUserMin = 30
-	consoleLogMaxPendingPerUser    = 10
-	consoleLogMaxPendingGlobal     = 1000
-	consoleLogMaxWSConnsPerUser    = 8
-	consoleLogWSWriteTimeout       = 5 * time.Second
-	consoleLogWSReadLimitBytes     = 16 * 1024
+	consoleLogWSWriteTimeout   = 5 * time.Second
+	consoleLogWSReadLimitBytes = 16 * 1024
 )
 
 // ConsoleProxyItem 为经过字段白名单裁剪的控制台代理组/节点视图（§2.1 / D3）。
@@ -188,25 +180,7 @@ type ConsoleProviderRefreshResult struct {
 }
 
 // ConsoleLogTicketResponse 为 POST /api/proxy/instances/{id}/console/logs/ticket 的返回结构。
-type ConsoleLogTicketResponse struct {
-	Ticket    string `json:"ticket"`
-	ExpiresIn int    `json:"expires_in"`
-}
-
-type consoleLogTicket struct {
-	userID     string
-	tokenKey   string
-	instanceID string
-	expiresAt  time.Time
-}
-
-type consoleLogWSClient struct {
-	id       uint64
-	userID   string
-	tokenKey string
-	conn     *websocket.Conn
-	cancel   context.CancelFunc
-}
+type ConsoleLogTicketResponse = streamguard.TicketResponse
 
 type consoleState struct {
 	delayMu          sync.Mutex
@@ -217,36 +191,19 @@ type consoleState struct {
 	writeMu        sync.Mutex
 	adminWriteHist map[string][]time.Time
 
-	ticketMu      sync.Mutex
-	tickets       map[string]consoleLogTicket
-	ticketOrder   []string
-	ticketsByUser map[string][]string
-	ticketRate    map[string][]time.Time
-
-	wsMu              sync.Mutex
-	wsClosed          bool
-	wsNextID          uint64
-	wsClients         map[uint64]*consoleLogWSClient
-	wsPendingConns    map[string]int // 握手进行中按用户预占的并发连接槽位，消除并发超限 TOCTOU
-	wsRevokeGen       map[string]uint64
-	wsLatestTokKey    map[string]string
-	wsAfterAcceptHook func(userID string)
-	wsWG              sync.WaitGroup
+	logGuard *streamguard.Guard
 }
 
-func newConsoleState() *consoleState {
+func newConsoleState(userLookup streamguard.UserLookupFunc, clock func() time.Time) *consoleState {
 	return &consoleState{
 		instDelayActive:  make(map[string]int),
 		groupDelayActive: make(map[string]bool),
 		adminDelayHist:   make(map[string][]time.Time),
 		adminWriteHist:   make(map[string][]time.Time),
-		tickets:          make(map[string]consoleLogTicket),
-		ticketsByUser:    make(map[string][]string),
-		ticketRate:       make(map[string][]time.Time),
-		wsClients:        make(map[uint64]*consoleLogWSClient),
-		wsPendingConns:   make(map[string]int),
-		wsRevokeGen:      make(map[string]uint64),
-		wsLatestTokKey:   make(map[string]string),
+		logGuard: streamguard.New(streamguard.Config{
+			UserLookup: userLookup,
+			Clock:      clock,
+		}),
 	}
 }
 
@@ -1116,8 +1073,22 @@ func (s *Service) ConsoleCloseAllConnections(ctx context.Context, actor, ip, ins
 }
 
 // -----------------------------------------------------------------------------
-// 实时日志 WebSocket 一次性票据、会话吊销与推送循环（§2.1 / §2.3）
+// 实时日志 WebSocket（票据、同源、吊销、连接槽与保活统一委托 internal/core/streamguard）
 // -----------------------------------------------------------------------------
+
+// SetConsoleIngressToken 设置本机 ingress 转发协议校验令牌。
+func (s *Service) SetConsoleIngressToken(token string) {
+	if s.console != nil && s.console.logGuard != nil {
+		s.console.logGuard.SetIngressToken(token)
+	}
+}
+
+// SetConsoleWSKeepalive 配置控制台日志 WebSocket 服务端 Ping 间隔与 Pong 超时时间。
+func (s *Service) SetConsoleWSKeepalive(pingInterval, pongTimeout time.Duration) {
+	if s.console != nil && s.console.logGuard != nil {
+		s.console.logGuard.SetWSKeepalive(pingInterval, pongTimeout)
+	}
+}
 
 // IssueConsoleLogTicket 为已登录用户签发 30 秒有效、绑定用户与实例的一次性实时日志 WS 票据。
 func (s *Service) IssueConsoleLogTicket(userID, tokenKey, instanceID string) (ConsoleLogTicketResponse, error) {
@@ -1130,270 +1101,78 @@ func (s *Service) IssueConsoleLogTicket(userID, tokenKey, instanceID string) (Co
 		return ConsoleLogTicketResponse{}, err
 	}
 
-	var raw [32]byte
-	if _, err := rand.Read(raw[:]); err != nil {
+	res, err := s.console.logGuard.IssueTicket(userID, tokenKey, inst.Id)
+	if err != nil {
+		var rlErr *streamguard.TicketRateLimitError
+		if errors.As(err, &rlErr) {
+			return ConsoleLogTicketResponse{}, &RateLimitError{
+				RetryAfterSeconds: rlErr.RetryAfterSeconds,
+				Message:           "too many console log ticket requests, please retry later",
+			}
+		}
 		return ConsoleLogTicketResponse{}, err
 	}
-	token := hex.EncodeToString(raw[:])
-	now := s.now().UTC()
-
-	s.console.ticketMu.Lock()
-	ok, retrySec := allowSlidingWindow(s.console.ticketRate, userID, now, consoleRateWindow, consoleLogMaxTicketsPerUserMin, consoleMaxRateKeys)
-	if !ok {
-		s.console.ticketMu.Unlock()
-		return ConsoleLogTicketResponse{}, &RateLimitError{
-			RetryAfterSeconds: retrySec,
-			Message:           "too many console log ticket requests, please retry later",
-		}
-	}
-
-	// 均摊 O(1) 清理 FIFO 头部过期/已消费票据（清零弹出槽位并在空余过大时压缩，防止旧票据字符串长期驻留底层数组）
-	poppedOrder := false
-	for len(s.console.ticketOrder) > 0 {
-		head := s.console.ticketOrder[0]
-		t, exists := s.console.tickets[head]
-		if !exists || !now.Before(t.expiresAt) {
-			delete(s.console.tickets, head)
-			s.console.ticketOrder[0] = ""
-			s.console.ticketOrder = s.console.ticketOrder[1:]
-			poppedOrder = true
-			continue
-		}
-		break
-	}
-
-	// 单用户最多保留 10 张待用票据
-	userList := s.console.ticketsByUser[userID]
-	kept := userList[:0]
-	for _, tk := range userList {
-		if t, exists := s.console.tickets[tk]; exists && now.Before(t.expiresAt) {
-			kept = append(kept, tk)
-		} else {
-			delete(s.console.tickets, tk)
-		}
-	}
-	for i := len(kept); i < len(userList); i++ {
-		userList[i] = ""
-	}
-	for len(kept) >= consoleLogMaxPendingPerUser {
-		delete(s.console.tickets, kept[0])
-		kept[0] = ""
-		kept = kept[1:]
-	}
-	if cap(kept) > consoleLogMaxPendingPerUser*2 {
-		compacted := make([]string, len(kept), len(kept)+1)
-		copy(compacted, kept)
-		kept = compacted
-	}
-
-	// 全局待用票据总数上限 1000
-	for len(s.console.tickets) >= consoleLogMaxPendingGlobal && len(s.console.ticketOrder) > 0 {
-		evict := s.console.ticketOrder[0]
-		s.console.ticketOrder[0] = ""
-		s.console.ticketOrder = s.console.ticketOrder[1:]
-		poppedOrder = true
-		delete(s.console.tickets, evict)
-	}
-	if poppedOrder && cap(s.console.ticketOrder) > 64 && len(s.console.ticketOrder)*2 < cap(s.console.ticketOrder) {
-		compacted := make([]string, len(s.console.ticketOrder), len(s.console.ticketOrder)+1)
-		copy(compacted, s.console.ticketOrder)
-		s.console.ticketOrder = compacted
-	}
-
-	s.console.tickets[token] = consoleLogTicket{
-		userID:     userID,
-		tokenKey:   tokenKey,
-		instanceID: inst.Id,
-		expiresAt:  now.Add(consoleLogTicketTTLSeconds * time.Second),
-	}
-	s.console.ticketOrder = append(s.console.ticketOrder, token)
-	s.console.ticketsByUser[userID] = append(kept, token)
-	s.console.ticketMu.Unlock()
-
-	return ConsoleLogTicketResponse{
-		Ticket:    token,
-		ExpiresIn: consoleLogTicketTTLSeconds,
-	}, nil
-}
-
-func (s *Service) consumeConsoleLogTicket(token, instanceID string) (consoleLogTicket, bool) {
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return consoleLogTicket{}, false
-	}
-	now := s.now().UTC()
-	s.console.ticketMu.Lock()
-	t, ok := s.console.tickets[token]
-	if ok {
-		delete(s.console.tickets, token)
-	}
-	s.console.ticketMu.Unlock()
-	if !ok || !now.Before(t.expiresAt) || t.instanceID != instanceID {
-		return consoleLogTicket{}, false
-	}
-	return t, true
+	return res, nil
 }
 
 // RevokeConsoleUser 断开指定用户的全部控制台日志 WS 连接并作废待用票据（如删号时调用）。
 func (s *Service) RevokeConsoleUser(userID string) int {
-	s.console.ticketMu.Lock()
-	for k, v := range s.console.tickets {
-		if v.userID == userID {
-			delete(s.console.tickets, k)
-		}
+	if s.console == nil || s.console.logGuard == nil {
+		return 0
 	}
-	delete(s.console.ticketsByUser, userID)
-	s.console.ticketMu.Unlock()
-
-	s.console.wsMu.Lock()
-	s.console.wsRevokeGen[userID]++
-	delete(s.console.wsLatestTokKey, userID)
-	var victims []*consoleLogWSClient
-	for _, c := range s.console.wsClients {
-		if c.userID == userID {
-			victims = append(victims, c)
-		}
-	}
-	s.console.wsMu.Unlock()
-
-	for _, c := range victims {
-		go func(cl *consoleLogWSClient) {
-			_ = cl.conn.Close(websocket.StatusCode(4003), "Session revoked")
-			cl.cancel()
-		}(c)
-	}
-	return len(victims)
+	return s.console.logGuard.RevokeUser(userID)
 }
 
 // RevokeConsoleUserIfTokenKeyChanged 在用户登出或改密导致 tokenKey 变更时断开旧控制台日志 WS 并作废旧票据。
 func (s *Service) RevokeConsoleUserIfTokenKeyChanged(userID, currentTokenKey string) int {
-	s.console.ticketMu.Lock()
-	for k, v := range s.console.tickets {
-		if v.userID == userID && (currentTokenKey == "" || v.tokenKey != currentTokenKey) {
-			delete(s.console.tickets, k)
-		}
+	if s.console == nil || s.console.logGuard == nil {
+		return 0
 	}
-	if list, ok := s.console.ticketsByUser[userID]; ok {
-		kept := list[:0]
-		for _, k := range list {
-			if _, exists := s.console.tickets[k]; exists {
-				kept = append(kept, k)
-			}
-		}
-		if len(kept) == 0 {
-			delete(s.console.ticketsByUser, userID)
-		} else {
-			s.console.ticketsByUser[userID] = kept
-		}
-	}
-	s.console.ticketMu.Unlock()
-
-	s.console.wsMu.Lock()
-	if currentTokenKey == "" {
-		s.console.wsRevokeGen[userID]++
-		delete(s.console.wsLatestTokKey, userID)
-	} else {
-		s.console.wsLatestTokKey[userID] = currentTokenKey
-	}
-	var victims []*consoleLogWSClient
-	for _, c := range s.console.wsClients {
-		if c.userID == userID && (currentTokenKey == "" || c.tokenKey != currentTokenKey) {
-			victims = append(victims, c)
-		}
-	}
-	s.console.wsMu.Unlock()
-
-	for _, c := range victims {
-		go func(cl *consoleLogWSClient) {
-			_ = cl.conn.Close(websocket.StatusCode(4003), "Session revoked")
-			cl.cancel()
-		}(c)
-	}
-	return len(victims)
+	return s.console.logGuard.RevokeUserIfTokenKeyChanged(userID, currentTokenKey)
 }
 
 func (s *Service) closeConsoleLogsWS() {
-	if s.console == nil {
+	if s.console == nil || s.console.logGuard == nil {
 		return
 	}
-	s.console.wsMu.Lock()
-	if s.console.wsClosed {
-		s.console.wsMu.Unlock()
-		return
-	}
-	s.console.wsClosed = true
-	clients := make([]*consoleLogWSClient, 0, len(s.console.wsClients))
-	for _, c := range s.console.wsClients {
-		clients = append(clients, c)
-	}
-	s.console.wsMu.Unlock()
-
-	for _, c := range clients {
-		_ = c.conn.Close(websocket.StatusGoingAway, "server shutting down")
-		c.cancel()
-	}
-	s.console.wsWG.Wait()
+	s.console.logGuard.Close()
 }
 
-// SetConsoleWSAfterAcceptHook 仅供测试在 websocket.Accept 完成、连接尚未登记进 wsClients 前注入同步点，
-// 用于确定性验证并发连接上限槽位预占与握手竞态。
+// SetConsoleWSAfterAcceptHook 仅供测试在 websocket.Accept 完成、连接尚未登记前注入确定性同步点。
 func (s *Service) SetConsoleWSAfterAcceptHook(fn func(userID string)) {
-	if s.console == nil {
+	if s.console == nil || s.console.logGuard == nil {
 		return
 	}
-	s.console.wsMu.Lock()
-	s.console.wsAfterAcceptHook = fn
-	s.console.wsMu.Unlock()
+	s.console.logGuard.SetAfterAcceptHook(fn)
 }
 
 // ServeConsoleLogsWS 处理 GET /api/proxy/instances/{id}/console/logs/ws 实时日志 WebSocket 握手与推送。
 func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, instanceID string) {
-	// 0. 立即从 URL 中剥离 ?ticket= 与禁止的 ?token=，避免落入 PocketBase 请求日志。
-	ticket, matchedProto, hadForbiddenToken := extractConsoleWSTicket(r)
-	if hadForbiddenToken {
-		http.Error(w, "query token is forbidden; use one-time WebSocket ticket", http.StatusUnauthorized)
+	// 0. 严格仅从 Sec-WebSocket-Protocol 子协议提取票据，并第一时间剥离 URL 中非法出现的 ?ticket= / ?token=。
+	ticket, matchedProto, tkErr := streamguard.ExtractWSSubprotocolTicket(r)
+	if errors.Is(tkErr, streamguard.ErrForbiddenQueryToken) || errors.Is(tkErr, streamguard.ErrForbiddenQueryTicket) {
+		http.Error(w, tkErr.Error(), http.StatusUnauthorized)
 		return
 	}
 
-	// 1. 强制同源校验（防 CSWSH）。
-	if !verifyConsoleSameOrigin(r) {
+	// 1. 强制服务端协议同源校验（防 CSWSH，拒绝时不消耗票据）。
+	if !s.console.logGuard.VerifySameOrigin(r) {
 		http.Error(w, "cross-origin WebSocket connection rejected", http.StatusForbidden)
 		return
 	}
 
-	// 2. 校验日志级别（§2.2）。
+	// 2. 校验日志级别（参数非法时不消耗票据）。
 	level, err := validateConsoleLogLevel(r.URL.Query().Get("level"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	// 3. 核验一次性票据。
-	if ticket == "" {
-		http.Error(w, "WebSocket ticket is required", http.StatusUnauthorized)
+	// 3. 核验一次性票据并原子预占单用户连接槽位。
+	if tkErr != nil {
+		http.Error(w, tkErr.Error(), http.StatusUnauthorized)
 		return
 	}
-	tk, ok := s.consumeConsoleLogTicket(ticket, instanceID)
-	if !ok {
-		http.Error(w, "invalid or expired WebSocket ticket", http.StatusUnauthorized)
-		return
-	}
-
-	currentTokenKey := tk.tokenKey
-	if s.userLookup != nil {
-		liveKey, exists := s.userLookup(tk.userID)
-		if !exists {
-			http.Error(w, "user no longer valid", http.StatusUnauthorized)
-			return
-		}
-		currentTokenKey = liveKey
-		if tk.tokenKey != "" && currentTokenKey != tk.tokenKey {
-			http.Error(w, "WebSocket ticket revoked after session change", http.StatusUnauthorized)
-			return
-		}
-	}
-
-	// 4. 校验实例与控制台服务可用性。
 	inst, err := s.requireConsoleInstance(instanceID)
 	if err != nil {
 		status := s.statusForError(err)
@@ -1401,54 +1180,19 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 		return
 	}
 
-	// 5. 检查关闭状态、并发会话吊销与单用户连接数上限。
-	s.console.wsMu.Lock()
-	if s.console.wsClosed {
-		s.console.wsMu.Unlock()
-		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+	resv, err := s.console.logGuard.AcquireTicket(ticket, inst.Id)
+	if err != nil {
+		switch {
+		case errors.Is(err, streamguard.ErrTooManyConns):
+			http.Error(w, "too many concurrent console log WebSocket connections for user", http.StatusTooManyRequests)
+		case errors.Is(err, streamguard.ErrClosed):
+			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		default:
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+		}
 		return
 	}
-	if latest, ok := s.console.wsLatestTokKey[tk.userID]; ok && currentTokenKey != "" && latest != currentTokenKey {
-		s.console.wsMu.Unlock()
-		http.Error(w, "WebSocket ticket revoked after session change", http.StatusUnauthorized)
-		return
-	}
-	startGen := s.console.wsRevokeGen[tk.userID]
-	afterAccept := s.console.wsAfterAcceptHook
-	userConns := s.console.wsPendingConns[tk.userID]
-	for _, cl := range s.console.wsClients {
-		if cl.userID == tk.userID {
-			userConns++
-		}
-	}
-	if userConns >= consoleLogMaxWSConnsPerUser {
-		s.console.wsMu.Unlock()
-		http.Error(w, "too many concurrent console log WebSocket connections for user", http.StatusTooManyRequests)
-		return
-	}
-	// 在 websocket.Accept 握手前原子预占并发槽位，消除并发超限握手短暂返回 101 的竞态。
-	s.console.wsPendingConns[tk.userID]++
-	s.console.wsMu.Unlock()
-
-	slotPending := true
-	releasePendingLocked := func() {
-		if !slotPending {
-			return
-		}
-		slotPending = false
-		if n := s.console.wsPendingConns[tk.userID] - 1; n <= 0 {
-			delete(s.console.wsPendingConns, tk.userID)
-		} else {
-			s.console.wsPendingConns[tk.userID] = n
-		}
-	}
-	defer func() {
-		if slotPending {
-			s.console.wsMu.Lock()
-			releasePendingLocked()
-			s.console.wsMu.Unlock()
-		}
-	}()
+	defer resv.Release()
 
 	acceptOpts := &websocket.AcceptOptions{}
 	if matchedProto != "" {
@@ -1460,66 +1204,34 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 	}
 	conn.SetReadLimit(consoleLogWSReadLimitBytes)
 
-	if afterAccept != nil {
-		afterAccept(tk.userID)
-	}
+	resv.RunAfterAcceptHook()
 
 	connCtx, cancel := context.WithCancel(context.Background())
-	client := &consoleLogWSClient{
-		userID:   tk.userID,
-		tokenKey: currentTokenKey,
-		conn:     conn,
-		cancel:   cancel,
-	}
-
-	s.console.wsMu.Lock()
-	if s.console.wsClosed {
-		releasePendingLocked()
-		s.console.wsMu.Unlock()
-		cancel()
-		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
-		return
-	}
-	if s.console.wsRevokeGen[tk.userID] != startGen {
-		releasePendingLocked()
-		s.console.wsMu.Unlock()
-		cancel()
-		_ = conn.Close(websocket.StatusCode(4003), "Session revoked")
-		return
-	}
-	if latest, ok := s.console.wsLatestTokKey[tk.userID]; ok && currentTokenKey != "" && latest != currentTokenKey {
-		releasePendingLocked()
-		s.console.wsMu.Unlock()
-		cancel()
-		_ = conn.Close(websocket.StatusCode(4003), "Session revoked")
-		return
-	}
-	releasePendingLocked()
-	userConns = 0
-	for _, cl := range s.console.wsClients {
-		if cl.userID == tk.userID {
-			userConns++
+	handle, err := resv.Activate(func(reason streamguard.CloseReason) {
+		if reason == streamguard.CloseReasonRevoked {
+			_ = conn.Close(streamguard.CloseCodeSessionRevoked, "Session revoked")
+		} else {
+			_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
 		}
-	}
-	if userConns >= consoleLogMaxWSConnsPerUser {
-		s.console.wsMu.Unlock()
 		cancel()
-		_ = conn.Close(websocket.StatusPolicyViolation, "too many concurrent connections")
+	})
+	if err != nil {
+		cancel()
+		switch {
+		case errors.Is(err, streamguard.ErrSessionRevoked):
+			_ = conn.Close(streamguard.CloseCodeSessionRevoked, "Session revoked")
+		case errors.Is(err, streamguard.ErrTooManyConns):
+			_ = conn.Close(websocket.StatusPolicyViolation, "too many concurrent connections")
+		default:
+			_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+		}
 		return
 	}
-	s.console.wsNextID++
-	client.id = s.console.wsNextID
-	s.console.wsClients[client.id] = client
-	s.console.wsWG.Add(1)
-	s.console.wsMu.Unlock()
 
 	defer func() {
 		cancel()
-		s.console.wsMu.Lock()
-		delete(s.console.wsClients, client.id)
-		s.console.wsMu.Unlock()
 		_ = conn.CloseNow()
-		s.console.wsWG.Done()
+		handle.Release()
 	}()
 
 	backlog, sub, err := s.runtimeConsole.SubscribeLogs(inst.Id, level)
@@ -1542,7 +1254,7 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 		return
 	}
 
-	// 启动读取协程以及时感知浏览器关闭帧或断开事件。
+	// 启动读取协程以及时感知浏览器关闭帧、Pong 帧或断开事件。
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
@@ -1554,15 +1266,25 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 		}
 	}()
 
+	// 服务端定期发送 Ping，Pong 超时即断开半开连接并释放连接槽与上游日志订阅。
+	pingInt, pongTimeout := s.console.logGuard.WSKeepalive()
+	stopKeepalive := streamguard.StartWSKeepalive(connCtx, conn, func() {
+		cancel()
+		_ = conn.CloseNow()
+	}, pingInt, pongTimeout)
+	defer stopKeepalive()
+
 	for {
 		select {
 		case <-connCtx.Done():
+			stopKeepalive()
 			<-readDone
 			return
 		case entry, ok := <-sub.C():
 			if !ok {
 				_ = conn.Close(websocket.StatusNormalClosure, "log stream closed")
 				cancel()
+				stopKeepalive()
 				<-readDone
 				return
 			}
@@ -1571,6 +1293,7 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 				"entry": entry,
 			}); err != nil {
 				cancel()
+				stopKeepalive()
 				<-readDone
 				return
 			}
@@ -1586,71 +1309,4 @@ func writeConsoleWSJSON(ctx context.Context, conn *websocket.Conn, v any) error 
 	wctx, cancel := context.WithTimeout(ctx, consoleLogWSWriteTimeout)
 	defer cancel()
 	return conn.Write(wctx, websocket.MessageText, b)
-}
-
-func extractConsoleWSTicket(r *http.Request) (ticket string, matchedSubprotocol string, hadForbiddenToken bool) {
-	if r.URL != nil && r.URL.RawQuery != "" {
-		q := r.URL.Query()
-		if q.Has("token") {
-			hadForbiddenToken = true
-			q.Del("token")
-		}
-		if v := strings.TrimSpace(q.Get("ticket")); v != "" {
-			ticket = v
-		}
-		if q.Has("ticket") || hadForbiddenToken {
-			q.Del("ticket")
-			r.URL.RawQuery = q.Encode()
-			r.RequestURI = r.URL.RequestURI()
-		}
-	}
-	if hadForbiddenToken || ticket != "" {
-		return ticket, "", hadForbiddenToken
-	}
-	for _, hdr := range r.Header.Values("Sec-WebSocket-Protocol") {
-		for _, part := range strings.Split(hdr, ",") {
-			p := strings.TrimSpace(part)
-			if strings.HasPrefix(p, consoleLogTicketPrefix) {
-				if t := strings.TrimSpace(strings.TrimPrefix(p, consoleLogTicketPrefix)); t != "" {
-					return t, p, false
-				}
-			}
-		}
-	}
-	return "", "", false
-}
-
-func verifyConsoleSameOrigin(r *http.Request) bool {
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin == "" {
-		return true
-	}
-	u, err := url.Parse(origin)
-	if err != nil {
-		return false
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return false
-	}
-	if u.Host == "" {
-		return false
-	}
-	reqHost := strings.TrimSpace(r.Host)
-	if reqHost == "" {
-		return false
-	}
-	return normalizeConsoleHostPort(u.Host, scheme) == normalizeConsoleHostPort(reqHost, scheme)
-}
-
-func normalizeConsoleHostPort(hostport, scheme string) string {
-	h := strings.ToLower(strings.TrimSpace(hostport))
-	host, port, err := net.SplitHostPort(h)
-	if err != nil {
-		return strings.Trim(h, "[]")
-	}
-	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-		return strings.Trim(host, "[]")
-	}
-	return net.JoinHostPort(strings.Trim(host, "[]"), port)
 }

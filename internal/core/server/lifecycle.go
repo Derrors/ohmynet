@@ -37,30 +37,31 @@ const slowStopWarnAfter = 10 * time.Second
 
 // Services 聚合核心子服务与业务模块，供路由注册与生命周期调度使用。
 type Services struct {
-	App           core.App
-	DataRootDir   string
-	Notify        notify.Notifier
-	Audit         *audit.Service
-	Auth          *auth.Service
-	Secret        *secret.Service
-	Snapshot      *snapshot.Service
-	Reconciler    *reconcile.Executor
-	Netx          *netx.Manager
-	Netdiag       *netdiag.Service
-	DDNS          *ddns.Service
-	Device        *device.Service
-	Mihomo        *mihomo.Service
-	MihomoManaged *managed.Service
-	MihomoRuntime *mihomoruntime.Client
-	MihomoLogHub  *mihomoruntime.LogHub
-	Proxy         *proxy.Service
-	ACME          *acme.Service
-	Ingress       *ingress.Service
-	Tunnel        *tunnel.Service
-	Agent         *agent.Service
-	Exposure      *exposure.Service
-	Traffic       *traffic.Service
-	MCP           *mcp.Service
+	App               core.App
+	DataRootDir       string
+	Notify            notify.Notifier
+	Audit             *audit.Service
+	Auth              *auth.Service
+	Secret            *secret.Service
+	Snapshot          *snapshot.Service
+	Reconciler        *reconcile.Executor
+	Netx              *netx.Manager
+	Netdiag           *netdiag.Service
+	DDNS              *ddns.Service
+	Device            *device.Service
+	Mihomo            *mihomo.Service
+	MihomoManaged     *managed.Service
+	MihomoRuntime     *mihomoruntime.Client
+	MihomoLogHub      *mihomoruntime.LogHub
+	Proxy             *proxy.Service
+	ACME              *acme.Service
+	Ingress           *ingress.Service
+	Tunnel            *tunnel.Service
+	Agent             *agent.Service
+	Exposure          *exposure.Service
+	Traffic           *traffic.Service
+	MCP               *mcp.Service
+	IngressProtoToken string
 
 	logger      *slog.Logger
 	schedMu     sync.Mutex

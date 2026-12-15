@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/redact"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	proxyproto "github.com/pires/go-proxyproto"
 )
 
@@ -95,7 +96,7 @@ func (s *Service) buildReverseProxy(targetURL *url.URL, skipVerify bool, stripAu
 		Transport:     transport,
 		FlushInterval: -1, // 支持 SSE / 流式响应实时刷出
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			// 先删除所有客户端传入的代理来源头，防止伪造源地址或代理链
+			// 先删除所有客户端传入的代理来源头与内部协议头，防止伪造源地址、代理链或接入协议。
 			stripClientForwardedHeaders(pr.Out.Header)
 
 			pr.SetURL(targetURL)
@@ -108,7 +109,11 @@ func (s *Service) buildReverseProxy(targetURL *url.URL, skipVerify bool, stripAu
 			} else {
 				pr.Out.Header.Del("X-Forwarded-For")
 			}
-			pr.Out.Header.Set("X-Forwarded-Proto", "https")
+			proto := "http"
+			if pr.In.TLS != nil {
+				proto = "https"
+			}
+			pr.Out.Header.Set("X-Forwarded-Proto", proto)
 			if pr.In.Host != "" {
 				pr.Out.Header.Set("X-Forwarded-Host", pr.In.Host)
 			}
@@ -116,7 +121,19 @@ func (s *Service) buildReverseProxy(targetURL *url.URL, skipVerify bool, stripAu
 			pr.Out.Header.Del("Forwarded")
 			pr.Out.Header.Del("X-Real-IP")
 
-			// M3a §4.6：basic_auth 路由在转发给上游前必须删除 Authorization 头
+			// 管理界面专属路由：保留原始 Host 以便控制面同源校验与 CSP 匹配访问域名，
+			// 并写入经进程内随机令牌签名的受信任协议头（绝不发往非管理外部上游）。
+			if allowAdminUI {
+				if pr.In.Host != "" {
+					pr.Out.Host = pr.In.Host
+				}
+				if tok := s.ingressProtoTokenValue(); tok != "" {
+					pr.Out.Header.Set(streamguard.HeaderIngressProto, proto)
+					pr.Out.Header.Set(streamguard.HeaderIngressToken, tok)
+				}
+			}
+
+			// basic_auth 路由在转发给上游前必须删除 Authorization 头
 			if stripAuth {
 				pr.Out.Header.Del("Authorization")
 			}
@@ -147,8 +164,11 @@ func (s *Service) buildReverseProxy(targetURL *url.URL, skipVerify bool, stripAu
 func stripClientForwardedHeaders(h http.Header) {
 	h.Del("Forwarded")
 	h.Del("X-Real-IP")
+	h.Del(streamguard.HeaderIngressProto)
+	h.Del(streamguard.HeaderIngressToken)
 	for k := range h {
-		if strings.HasPrefix(strings.ToLower(k), "x-forwarded-") {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-forwarded-") || strings.HasPrefix(lk, "x-ohmynet-ingress-") {
 			h.Del(k)
 		}
 	}

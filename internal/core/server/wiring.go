@@ -19,6 +19,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
@@ -441,33 +442,43 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return nil, fmt.Errorf("init mcp service: %w", err)
 	}
 
+	ingressProtoToken, err := streamguard.NewIngressProtoToken()
+	if err != nil {
+		return nil, fmt.Errorf("generate ingress proto token: %w", err)
+	}
+	ingressSvc.SetIngressProtoToken(ingressProtoToken)
+	trafficSvc.WS().SetIngressToken(ingressProtoToken)
+	proxySvc.SetConsoleIngressToken(ingressProtoToken)
+	tunnelSvc.SetStreamIngressToken(ingressProtoToken)
+
 	ok = true
 	return &Services{
-		App:           app,
-		DataRootDir:   dataRootDir,
-		Notify:        notifier,
-		Audit:         auditSvc,
-		Auth:          authSvc,
-		Secret:        secretSvc,
-		Snapshot:      snapshotSvc,
-		Reconciler:    reconciler,
-		Netx:          netMgr,
-		Netdiag:       netdiagSvc,
-		DDNS:          ddnsSvc,
-		Device:        deviceSvc,
-		Mihomo:        mihomoSvc,
-		MihomoManaged: mihomoManagedSvc,
-		MihomoRuntime: mihomoRuntimeClient,
-		MihomoLogHub:  mihomoLogHub,
-		Proxy:         proxySvc,
-		ACME:          acmeSvc,
-		Ingress:       ingressSvc,
-		Tunnel:        tunnelSvc,
-		Agent:         agentSvc,
-		Exposure:      exposureSvc,
-		Traffic:       trafficSvc,
-		MCP:           mcpSvc,
-		logger:        logger,
+		App:               app,
+		DataRootDir:       dataRootDir,
+		Notify:            notifier,
+		Audit:             auditSvc,
+		Auth:              authSvc,
+		Secret:            secretSvc,
+		Snapshot:          snapshotSvc,
+		Reconciler:        reconciler,
+		Netx:              netMgr,
+		Netdiag:           netdiagSvc,
+		DDNS:              ddnsSvc,
+		Device:            deviceSvc,
+		Mihomo:            mihomoSvc,
+		MihomoManaged:     mihomoManagedSvc,
+		MihomoRuntime:     mihomoRuntimeClient,
+		MihomoLogHub:      mihomoLogHub,
+		Proxy:             proxySvc,
+		ACME:              acmeSvc,
+		Ingress:           ingressSvc,
+		Tunnel:            tunnelSvc,
+		Agent:             agentSvc,
+		Exposure:          exposureSvc,
+		Traffic:           trafficSvc,
+		MCP:               mcpSvc,
+		IngressProtoToken: ingressProtoToken,
+		logger:            logger,
 	}, nil
 }
 

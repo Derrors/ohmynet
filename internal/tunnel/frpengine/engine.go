@@ -220,6 +220,8 @@ type Engine struct {
 	sinkMu  sync.Mutex
 	logSink *engineLogSink
 
+	sseHeartbeatNS atomic.Int64
+
 	inboundRegistry *InboundTunnelRegistry
 }
 

@@ -131,7 +131,6 @@ type Service struct {
 	audit               audit.Recorder
 	mihomoConfig        MihomoConfigBridge
 	runtimeConsole      RuntimeConsoleBridge
-	userLookup          func(userID string) (tokenKey string, ok bool)
 	deviceLookup        func(ctx context.Context, deviceID string) (name string, exists bool, err error)
 	clearImportLayout   func(instanceID string) error
 	notifier            notify.Notifier
@@ -195,7 +194,6 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		audit:               cfg.Audit,
 		mihomoConfig:        cfg.MihomoConfig,
 		runtimeConsole:      cfg.RuntimeConsole,
-		userLookup:          cfg.UserLookup,
 		deviceLookup:        cfg.DeviceLookup,
 		clearImportLayout:   cfg.ClearImportLayout,
 		notifier:            notifier,
@@ -204,7 +202,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		logger:              logger,
 		planTTL:             planTTL,
 		now:                 nowFn,
-		console:             newConsoleState(),
+		console:             newConsoleState(cfg.UserLookup, nowFn),
 		subLimit:            newSubFailRateLimiter(subRateLimiterMaxKeys),
 		subCache:            newDeviceSubCache(deviceSubCacheMaxEntries, deviceSubCacheMaxBytes),
 		instLocks:           make(map[string]*sync.Mutex),

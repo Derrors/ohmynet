@@ -2,19 +2,12 @@ package mcp
 
 import (
 	"encoding/json"
-	"regexp"
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/redact"
 )
 
 const truncationHintText = "结果超过 256 KiB 上限，已截断；请缩小时间范围或减小 limit"
-
-var (
-	mcpTokenValueRe    = regexp.MustCompile(`omn_(?:mcp|sub)_[A-Za-z0-9_-]{8,}`)
-	bearerAuthHeaderRe = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9+/=._-]{8,}`)
-	pemBlockRe         = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----`)
-)
 
 // sensitiveKeySubstrings 匹配绝不允许出现在 MCP 工具响应中的敏感字段名（D9）。
 var sensitiveKeySubstrings = []string{
@@ -75,8 +68,20 @@ func isSensitiveKey(k string) bool {
 	return false
 }
 
-// sanitizeResult 对工具结果递归执行 D9 脱敏：移除/遮蔽敏感键、URL 凭据/query、明文 token 与 PEM 块。
+// sanitizeResult 先将任意工具结果经 JSON 归一，再递归剔除敏感键并对字符串执行统一脱敏，
+// 确保带类型的 Go 结构体、切片与自定义映射均无法绕过脱敏与裁剪。
 func sanitizeResult(key []byte, v any) any {
+	if v == nil {
+		return nil
+	}
+	norm, ok := redact.NormalizeJSONValue(v)
+	if !ok {
+		return nil
+	}
+	return sanitizeNormalizedValue(key, norm)
+}
+
+func sanitizeNormalizedValue(key []byte, v any) any {
 	switch x := v.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(x))
@@ -84,47 +89,20 @@ func sanitizeResult(key []byte, v any) any {
 			if isSensitiveKey(k) {
 				continue
 			}
-			out[k] = sanitizeResult(key, val)
+			out[k] = sanitizeNormalizedValue(key, val)
 		}
 		return out
 	case []any:
 		out := make([]any, len(x))
 		for i, item := range x {
-			out[i] = sanitizeResult(key, item)
-		}
-		return out
-	case []map[string]any:
-		out := make([]any, len(x))
-		for i, item := range x {
-			out[i] = sanitizeResult(key, item)
+			out[i] = sanitizeNormalizedValue(key, item)
 		}
 		return out
 	case string:
-		return sanitizeString(key, x)
+		return redact.TextWithKey(key, x)
 	default:
 		return v
 	}
-}
-
-func sanitizeString(key []byte, s string) string {
-	if s == "" {
-		return ""
-	}
-	out := redact.StringURLsWithKey(key, s)
-	out = pemBlockRe.ReplaceAllStringFunc(out, func(m string) string {
-		return redact.TokenWithKey(key, m)
-	})
-	out = mcpTokenValueRe.ReplaceAllStringFunc(out, func(m string) string {
-		return redact.TokenWithKey(key, m)
-	})
-	out = bearerAuthHeaderRe.ReplaceAllStringFunc(out, func(m string) string {
-		parts := strings.SplitN(m, " ", 2)
-		if len(parts) == 2 {
-			return parts[0] + " " + redact.TokenWithKey(key, parts[1])
-		}
-		return redact.TokenWithKey(key, m)
-	})
-	return out
 }
 
 // primaryListKeys 按优先级列举可安全截断的结果列表键名（D7）。
@@ -202,7 +180,7 @@ func marshalWithSizeCap(data map[string]any, maxBytes int) (raw json.RawMessage,
 		break
 	}
 
-	for limit := 4096; len(rawBytes) > maxBytes && limit >= 64; limit /= 2 {
+	for limit := 4096; len(rawBytes) > maxBytes && limit >= 32; limit /= 2 {
 		trimmed = truncateLongStringsMap(trimmed, limit)
 		trimmed["truncated"] = true
 		trimmed["truncation_hint"] = truncationHintText
@@ -252,27 +230,31 @@ func countResultItems(m map[string]any) int {
 	return 1
 }
 
-func truncateLongStringsMap(m map[string]any, maxLen int) map[string]any {
+func truncateLongStringsMap(m map[string]any, maxRunes int) map[string]any {
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		out[k] = truncateLongStringsVal(v, maxLen)
+		out[k] = truncateLongStringsVal(v, maxRunes)
 	}
 	return out
 }
 
-func truncateLongStringsVal(v any, maxLen int) any {
+func truncateLongStringsVal(v any, maxRunes int) any {
 	switch x := v.(type) {
 	case string:
-		if len(x) > maxLen {
-			return x[:maxLen] + "...(truncated)"
+		if maxRunes <= 0 || len(x) <= maxRunes {
+			return x
+		}
+		runes := []rune(x)
+		if len(runes) > maxRunes {
+			return string(runes[:maxRunes]) + "...(truncated)"
 		}
 		return x
 	case map[string]any:
-		return truncateLongStringsMap(x, maxLen)
+		return truncateLongStringsMap(x, maxRunes)
 	case []any:
 		out := make([]any, len(x))
 		for i, item := range x {
-			out[i] = truncateLongStringsVal(item, maxLen)
+			out[i] = truncateLongStringsVal(item, maxRunes)
 		}
 		return out
 	default:

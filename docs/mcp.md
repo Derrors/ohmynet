@@ -49,19 +49,19 @@ ohmynet 控制面服务端
 ### 2.3 隐私保护、响应脱敏与数据外发提示
 
 - **数据共享显式确认**：创建 Token 时必须显式确认 `acknowledge_data_sharing: true`——AI 客户端读取到的域名、设备名称、服务暴露结构与审计摘要可能会随对话上下文发送给外部 AI 模型服务商，请按最小必要原则勾选工具类别。
-- **敏感字段递归清洗**：工具返回结果在序列化前统一经过 `sanitizeResult` 递归脱敏，自动剔除包含 `password`、`secret`、`credential`、`private_key`、`token_hash`、`plaintext_token`、`auth_config`、`auth_token`、`access_token`、`refresh_token`、`subscription_url`、`upstream_url`、`basic_auth`、`tls_client_key`、`cookie`、`authorization`、`ciphertext`、`nonce` 等关键字的字段，并将字符串中可能出现的 URL 凭据/query、PEM 块、`omn_mcp_*`/`omn_sub_*` 及 `Bearer`/`Basic` 头进行脱敏替换。
+- **敏感字段递归清洗**：工具返回结果在序列化前统一先经 JSON 归一（确保任意嵌套结构体与带类型切片均无遗漏），再由 `sanitizeResult` 递归剔除包含 `password`、`secret`、`credential`、`private_key`、`token_hash`、`plaintext_token`、`auth_config`、`auth_token`、`access_token`、`refresh_token`、`subscription_url`、`upstream_url`、`basic_auth`、`tls_client_key`、`cookie`、`authorization`、`ciphertext`、`nonce` 等关键字的字段，并将字符串中可能出现的 URL 凭据/query、PEM 块、`omn_mcp_*`/`omn_sub_*` 及 `Bearer`/`Basic` 头进行脱敏替换；超限文本裁剪按 Unicode 字符（rune）截断，不会破坏多字节字符。
 - **零访客 IP 持久化**：`get_inbound_traffic` 仅返回按路由、服务暴露或隧道维度聚合的请求与字节统计，绝不记录或返回访客 IP。
 
 ### 2.4 限流、体积裁剪、传输约束与审计
 
 | 保护项 | 规则与默认值 |
 |---|---|
-| **调用限流** | 每个 Token 滑动 1 分钟窗口最多 **60 次**调用；超限返回 HTTP `429` 与 `Retry-After` 秒数 |
+| **调用限流** | 每个 Token 滑动 1 分钟窗口最多 **60 次**请求，同时覆盖 `GET /api/mcp/v1/tools` 与 `POST /api/mcp/v1/tools/{name}/call`，且在类别授权检查之前执行；超限返回 HTTP `429` 与 `Retry-After` 秒数 |
 | **输入边界** | 请求体上限 `64 KiB`；未知 JSON 字段严格拒绝；列表 `limit` 默认 `50`、上限 `500`；时间范围上限 **31 天**（入站流量同时受保留期约束） |
 | **响应裁剪** | 单次工具返回 JSON 严格不超过 **`256 KiB`**（stdio 端单次 HTTP 读取上限 `512 KiB`）；超限时自动二分截断主列表并在顶层标注 `"truncated": true` 与 `"truncation_hint"` |
 | **传输安全** | 薄桥强制同源请求、**禁止跟随 3xx 重定向**、默认超时 **30 秒**；`http://` 仅允许回环地址、RFC 1918 私网 IP、IPv6 ULA 或解析到上述地址段的单标签主机名，带点号域名或公网 IP 必须使用 `https://` |
 | **凭据传递** | CLI 刻意**不提供 `--token` 参数**（防止通过进程列表泄露）；仅支持 `--token-file`（强校验权限 ≤ `0600`）或环境变量 `OHMYNET_MCP_TOKEN`；stderr 日志仅打印前 12 位 `token_prefix` |
-| **审计追踪** | 每次工具调用写入 `mcp.tool_call`（actor 为 `mcp:<token_name>`，记录 `token_prefix`、`arg_keys`、`item_count`、`truncated` 与 `error_code`）；鉴权失败按来源 IP 1 分钟去重写 `mcp.auth.failure`；Token 变更记录 `mcp.token.create` / `update` / `delete` |
+| **审计追踪** | 每次工具调用写入 `mcp.tool_call`（actor 为 `mcp:<token_name>`，记录 `token_prefix`、`arg_keys`、`item_count`、`truncated` 与 `error_code`）；限流（`rate_limited`）与未授权类别拒绝（`forbidden_category`）按 Token + 来源 IP 1 分钟去重；鉴权失败按来源 IP 1 分钟去重写 `mcp.auth.failure`；Token 变更记录 `mcp.token.create` / `update` / `delete` |
 
 ---
 

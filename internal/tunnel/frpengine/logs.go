@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/fatedier/frp/pkg/util/log"
 	"github.com/fatedier/frp/pkg/util/xlog"
 	golog "github.com/fatedier/golib/log"
@@ -425,8 +426,25 @@ func (e *Engine) TailLogs(serverID, minLevel string, serverNames map[string]stri
 	return lines, nil
 }
 
+// SetSSEHeartbeatInterval 配置 SSE 日志流注释心跳间隔（<=0 时使用 streamguard 默认值 25s）。
+func (e *Engine) SetSSEHeartbeatInterval(d time.Duration) {
+	if d <= 0 {
+		e.sseHeartbeatNS.Store(0)
+		return
+	}
+	e.sseHeartbeatNS.Store(int64(d))
+}
+
+func (e *Engine) sseHeartbeatInterval() time.Duration {
+	if ns := e.sseHeartbeatNS.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return streamguard.DefaultSSEHeartbeatInterval
+}
+
 // StreamLog 通过 SSE 流式推送指定服务器（或 AllServers）的 frpc 日志。
-// 先回放最近 50 行并发送 replay-end 事件，之后每 500ms 增量追踪新日志与文件轮转直至 ctx 取消。
+// 先回放最近 50 行并发送 replay-end 事件，之后每 500ms 增量追踪新日志与文件轮转，
+// 并定期发送 SSE 注释心跳保活直至 ctx 取消或对端写入失败。
 func (e *Engine) StreamLog(
 	serverID string,
 	minLevel string,
@@ -452,9 +470,13 @@ func (e *Engine) StreamLog(
 
 	initialLines := tailMatching(file, 50, 4<<20, filter.apply)
 	for _, line := range initialLines {
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", line)
+		if _, wErr := fmt.Fprintf(w, "data: %s\n\n", line); wErr != nil {
+			return wErr
+		}
 	}
-	_, _ = fmt.Fprint(w, replayEndFrame)
+	if _, wErr := fmt.Fprint(w, replayEndFrame); wErr != nil {
+		return wErr
+	}
 	flusher.Flush()
 
 	offset, err := file.Seek(0, io.SeekEnd)
@@ -467,10 +489,17 @@ func (e *Engine) StreamLog(
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
+	heartbeatTicker := time.NewTicker(e.sseHeartbeatInterval())
+	defer heartbeatTicker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-heartbeatTicker.C:
+			if wErr := streamguard.WriteSSEHeartbeat(w, flusher); wErr != nil {
+				return wErr
+			}
 		case <-ticker.C:
 			fi, err := os.Stat(logPath)
 			if err != nil {
@@ -492,7 +521,9 @@ func (e *Engine) StreamLog(
 				offset += int64(n)
 				for _, line := range reader.feed(buf[:n]) {
 					if s, ok := filter.apply(line); ok {
-						_, _ = fmt.Fprintf(w, "data: %s\n\n", s)
+						if _, wErr := fmt.Fprintf(w, "data: %s\n\n", s); wErr != nil {
+							return wErr
+						}
 						hasData = true
 					}
 				}

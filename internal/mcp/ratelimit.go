@@ -6,9 +6,9 @@ import (
 )
 
 const (
-	rateLimitWindow      = time.Minute
-	authFailDedupWindow  = time.Minute
-	maxTrackedAuthFailIP = 4096
+	rateLimitWindow     = time.Minute
+	auditDedupWindow    = time.Minute
+	maxTrackedDedupKeys = 4096
 )
 
 // tokenRateLimiter 实现每个 MCP token 滑动 1 分钟窗口的调用限流（D7：默认 60 次/分钟）。
@@ -66,45 +66,45 @@ func (l *tokenRateLimiter) Forget(tokenID string) {
 	l.mu.Unlock()
 }
 
-// authFailureDeduper 实现按来源 IP 1 分钟去重的认证失败审计抑制器（D8）。
-type authFailureDeduper struct {
+// auditEventDeduper 实现按给定键在固定时间窗口内去重的审计抑制器（支持认证失败、限流与越权拒绝去重）。
+type auditEventDeduper struct {
 	mu       sync.Mutex
 	window   time.Duration
 	lastSeen map[string]time.Time
 }
 
-func newAuthFailureDeduper(window time.Duration) *authFailureDeduper {
+func newAuditEventDeduper(window time.Duration) *auditEventDeduper {
 	if window <= 0 {
-		window = authFailDedupWindow
+		window = auditDedupWindow
 	}
-	return &authFailureDeduper{
+	return &auditEventDeduper{
 		window:   window,
 		lastSeen: make(map[string]time.Time),
 	}
 }
 
-// ShouldLog 返回该来源 IP 在当前去重窗口内是否应写入一条认证失败审计日志。
-func (d *authFailureDeduper) ShouldLog(ip string, now time.Time) bool {
-	if ip == "" {
-		ip = "unknown"
+// ShouldLog 返回该去重键在当前窗口内是否应写入一条审计日志。
+func (d *auditEventDeduper) ShouldLog(key string, now time.Time) bool {
+	if key == "" {
+		key = "unknown"
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if prev, ok := d.lastSeen[ip]; ok && now.Sub(prev) < d.window {
+	if prev, ok := d.lastSeen[key]; ok && now.Sub(prev) < d.window {
 		return false
 	}
-	if len(d.lastSeen) >= maxTrackedAuthFailIP {
+	if len(d.lastSeen) >= maxTrackedDedupKeys {
 		cutoff := now.Add(-d.window)
 		for k, ts := range d.lastSeen {
 			if ts.Before(cutoff) {
 				delete(d.lastSeen, k)
 			}
 		}
-		if len(d.lastSeen) >= maxTrackedAuthFailIP {
+		if len(d.lastSeen) >= maxTrackedDedupKeys {
 			d.lastSeen = make(map[string]time.Time)
 		}
 	}
-	d.lastSeen[ip] = now
+	d.lastSeen[key] = now
 	return true
 }
