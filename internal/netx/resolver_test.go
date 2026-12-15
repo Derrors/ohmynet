@@ -4,8 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net"
 	"net/netip"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -229,6 +234,9 @@ func TestResolverRefusesNonLoopbackUpstreamWithoutMatchingSourceIP(t *testing.T)
 	if _, err := v6OnlyRes.LookupTXTAtServer(ctx, "192.0.2.53:53", "_acme-challenge.example.com"); err == nil || !strings.Contains(err.Error(), "no physical source IP") {
 		t.Fatalf("expected LookupTXTAtServer to refuse unbound IPv4 dial, got: %v", err)
 	}
+	if _, _, _, err := v6OnlyRes.QueryUDPOnly(ctx, "192.0.2.53:53", "example.com", dns.TypeA, nil); err == nil || !strings.Contains(err.Error(), "no physical source IP") {
+		t.Fatalf("expected QueryUDPOnly to refuse unbound IPv4 dial, got: %v", err)
+	}
 
 	// 对称场景：仅有 IPv4 源地址、无 IPv6 源地址，直连非回环 IPv6 上游必须立即拒绝
 	v4OnlyRes := netx.NewResolver([]string{"[2001:db8::53]:53"}, netip.MustParseAddr("192.0.2.10"), netip.Addr{}, time.Second, nil)
@@ -237,6 +245,91 @@ func TestResolverRefusesNonLoopbackUpstreamWithoutMatchingSourceIP(t *testing.T)
 	}
 	if _, err := v4OnlyRes.LookupTXTAtServer(ctx, "[2001:db8::53]:53", "_acme-challenge.example.com"); err == nil || !strings.Contains(err.Error(), "no physical source IP") {
 		t.Fatalf("expected LookupTXTAtServer to refuse unbound IPv6 dial, got: %v", err)
+	}
+	if _, _, _, err := v4OnlyRes.QueryUDPOnly(ctx, "[2001:db8::53]:53", "example.com", dns.TypeAAAA, nil); err == nil || !strings.Contains(err.Error(), "no physical source IP") {
+		t.Fatalf("expected QueryUDPOnly to refuse unbound IPv6 dial, got: %v", err)
+	}
+}
+
+// TestResolverDialingConfinedToExchangeProtoASTGuard 通过 AST 守卫确保 resolver.go 内所有网络拨号与 DNS 报文交换
+// 均收口在 (*Resolver).exchangeProto 唯一入口内，防止后续新增查询函数绕过源地址绑定与应答校验。
+func TestResolverDialingConfinedToExchangeProtoASTGuard(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("failed to locate test file path")
+	}
+	resolverPath := filepath.Join(filepath.Dir(thisFile), "resolver.go")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, resolverPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse resolver.go: %v", err)
+	}
+
+	sawExchangeProto := false
+	sawDialInExchangeProto := false
+	sawLocalAddrInExchangeProto := false
+
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		isExchangeProto := fn.Name.Name == "exchangeProto" && fn.Recv != nil
+		if isExchangeProto {
+			sawExchangeProto = true
+		}
+
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.CompositeLit:
+				if sel, ok := node.Type.(*ast.SelectorExpr); ok {
+					if pkg, ok := sel.X.(*ast.Ident); ok {
+						if (pkg.Name == "net" && sel.Sel.Name == "Dialer") || (pkg.Name == "dns" && sel.Sel.Name == "Client") {
+							if !isExchangeProto {
+								pos := fset.Position(node.Pos())
+								t.Errorf("%s:%d: %s.%s forbidden outside (*Resolver).exchangeProto (found in %s)",
+									pos.Filename, pos.Line, pkg.Name, sel.Sel.Name, fn.Name.Name)
+							}
+							for _, elt := range node.Elts {
+								if kv, ok := elt.(*ast.KeyValueExpr); ok {
+									if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "LocalAddr" {
+										sawLocalAddrInExchangeProto = true
+									}
+								}
+							}
+						}
+					}
+				}
+			case *ast.CallExpr:
+				sel, ok := node.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				name := sel.Sel.Name
+				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "net" {
+					if strings.HasPrefix(name, "Dial") || name == "ListenPacket" {
+						pos := fset.Position(node.Pos())
+						t.Errorf("%s:%d: direct net.%s forbidden in resolver.go (must go through bound net.Dialer in exchangeProto)",
+							pos.Filename, pos.Line, name)
+					}
+				}
+				if name == "DialContext" || name == "Exchange" || name == "ExchangeContext" {
+					if !isExchangeProto {
+						pos := fset.Position(node.Pos())
+						t.Errorf("%s:%d: %s call forbidden outside (*Resolver).exchangeProto (found in %s)",
+							pos.Filename, pos.Line, name, fn.Name.Name)
+					} else if name == "DialContext" {
+						sawDialInExchangeProto = true
+					}
+				}
+			}
+			return true
+		})
+	}
+
+	if !sawExchangeProto || !sawDialInExchangeProto || !sawLocalAddrInExchangeProto {
+		t.Fatalf("expected (*Resolver).exchangeProto with LocalAddr-bound DialContext, got exchangeProto=%v dial=%v localAddr=%v",
+			sawExchangeProto, sawDialInExchangeProto, sawLocalAddrInExchangeProto)
 	}
 }
 
