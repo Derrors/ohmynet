@@ -998,6 +998,94 @@ func TestStopInterruptsBlackholeLoginImmediately(t *testing.T) {
 	}
 }
 
+func TestObservedConnectorCancelDuringOpenIsRaceFree(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.2:0")
+	if err != nil {
+		t.Fatalf("listen loopback: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	accepted := make(chan struct{}, 64)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				_, _ = io.Copy(io.Discard, c)
+			}(conn)
+		}
+	}()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	common, err := BuildClientCommonConfig(ServerSpec{
+		OriginalAddr:   "127.0.0.2",
+		ResolvedIP:     "127.0.0.2",
+		ConnectLocalIP: "127.0.0.2",
+		ServerPort:     port,
+		Auth:           AuthSpec{Method: "token", Token: "race-tok"},
+		Transport:      TransportSpec{Protocol: "tcp", TLS: TLSTransport{Enable: boolPtr(false)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := common.Complete(); err != nil {
+		t.Fatalf("common.Complete: %v", err)
+	}
+	if common.Transport.TCPMux == nil || !*common.Transport.TCPMux {
+		t.Fatalf("expected TCPMux enabled after Complete")
+	}
+	eng, err := New(Options{
+		DataDir: t.TempDir(),
+		Loader: func(_ context.Context, _ string) (*RuntimeBundle, error) {
+			return nil, errors.New("unused")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.StopAll()
+
+	var acceptedHits int
+	for i := 0; i < 64; i++ {
+		for len(accepted) > 0 {
+			<-accepted
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		inner := defaultSafeConnectorCreator(ctx, common)
+		oc := newObservedConnector(ctx, common.Transport.WireProtocol, inner, eng, "srvopenrace0001", "127.0.0.2")
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := oc.Open(); err == nil {
+				_ = oc.Close()
+			}
+		}()
+		if i%2 == 0 {
+			select {
+			case <-accepted:
+				acceptedHits++
+			case <-done:
+			case <-time.After(time.Second):
+			}
+		} else {
+			runtime.Gosched()
+		}
+		cancel()
+		<-done
+	}
+	if acceptedHits == 0 {
+		t.Fatal("expected at least one TCP connection accepted during Open-vs-Cancel stress loop")
+	}
+}
+
 func TestRemoveServerDirRejectsPathTraversalAndSymlinkEscape(t *testing.T) {
 	dataDir := t.TempDir()
 	outsideDir := t.TempDir()

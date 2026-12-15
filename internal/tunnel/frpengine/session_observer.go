@@ -56,8 +56,12 @@ type observedConnector struct {
 
 	mu          sync.Mutex
 	activeConns map[net.Conn]struct{}
+	opened      bool
 	closed      bool
 	stopWatch   func() bool
+
+	innerCloseOnce sync.Once
+	innerCloseErr  error
 
 	controlWrapped       atomic.Bool
 	loggedIn             atomic.Bool
@@ -76,15 +80,17 @@ func newObservedConnector(ctx context.Context, wireProtocol string, inner client
 	}
 }
 
+func (c *observedConnector) closeInnerOnce() error {
+	c.innerCloseOnce.Do(func() {
+		c.innerCloseErr = c.inner.Close()
+	})
+	return c.innerCloseErr
+}
+
 func (c *observedConnector) Open() error {
 	if c.ctx != nil && c.ctx.Err() != nil {
 		return c.ctx.Err()
 	}
-	c.mu.Lock()
-	if c.ctx != nil && c.stopWatch == nil && !c.closed {
-		c.stopWatch = context.AfterFunc(c.ctx, c.abortOnCancel)
-	}
-	c.mu.Unlock()
 
 	if err := c.inner.Open(); err != nil {
 		if (c.ctx == nil || c.ctx.Err() == nil) && c.reportedLoginOutcome.CompareAndSwap(false, true) && c.engine.isSessionLive(c.serverID) {
@@ -92,6 +98,26 @@ func (c *observedConnector) Open() error {
 		}
 		return err
 	}
+
+	// c.inner.Open() 返回后底层 muxSession/quicConn 字段已初始化完毕且不再修改；
+	// 在此之后才登记 ctx 取消监听并允许关闭 c.inner，既避免与 defaultConnectorImpl.Open() 并发读写竞态，
+	// 也避免提前触发其 closeOnce 导致 muxSession 泄漏。
+	c.mu.Lock()
+	c.opened = true
+	if c.closed || (c.ctx != nil && c.ctx.Err() != nil) {
+		c.closed = true
+		c.mu.Unlock()
+		_ = c.closeInnerOnce()
+		if c.ctx != nil && c.ctx.Err() != nil {
+			return c.ctx.Err()
+		}
+		return net.ErrClosed
+	}
+	if c.ctx != nil && c.stopWatch == nil {
+		c.stopWatch = context.AfterFunc(c.ctx, c.abortOnCancel)
+	}
+	c.mu.Unlock()
+
 	// TCP/TLS 建连成功但尚未完成 frp 登录交换，保持 starting/error 状态，待 LoginResp 成功后才上报 running。
 	return nil
 }
@@ -100,6 +126,13 @@ func (c *observedConnector) Connect() (net.Conn, error) {
 	if c.ctx != nil && c.ctx.Err() != nil {
 		return nil, c.ctx.Err()
 	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	c.mu.Unlock()
+
 	raw, err := c.inner.Connect()
 	if err != nil {
 		if !c.loggedIn.Load() && (c.ctx == nil || c.ctx.Err() == nil) && c.reportedLoginOutcome.CompareAndSwap(false, true) && c.engine.isSessionLive(c.serverID) {
@@ -161,6 +194,7 @@ func (c *observedConnector) abortOnCancel() {
 		return
 	}
 	c.closed = true
+	opened := c.opened
 	conns := make([]net.Conn, 0, len(c.activeConns))
 	for conn := range c.activeConns {
 		conns = append(conns, conn)
@@ -171,7 +205,9 @@ func (c *observedConnector) abortOnCancel() {
 	for _, conn := range conns {
 		_ = conn.Close()
 	}
-	_ = c.inner.Close()
+	if opened {
+		_ = c.closeInnerOnce()
+	}
 }
 
 func (c *observedConnector) Close() error {
@@ -179,6 +215,7 @@ func (c *observedConnector) Close() error {
 	stopWatch := c.stopWatch
 	c.stopWatch = nil
 	c.closed = true
+	opened := c.opened
 	conns := make([]net.Conn, 0, len(c.activeConns))
 	for conn := range c.activeConns {
 		conns = append(conns, conn)
@@ -192,7 +229,10 @@ func (c *observedConnector) Close() error {
 	for _, conn := range conns {
 		_ = conn.Close()
 	}
-	err := c.inner.Close()
+	var err error
+	if opened {
+		err = c.closeInnerOnce()
+	}
 
 	// 仅当控制会话曾真正登录成功且非主动停机/重启时，才将关闭视为断线重连。
 	ctxActive := c.ctx == nil || c.ctx.Err() == nil
