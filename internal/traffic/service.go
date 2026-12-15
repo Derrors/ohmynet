@@ -555,8 +555,14 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 			OnInstanceChanged: func(dto mihomo.InstanceDTO) {
 				svc.syncInstanceCollector(dto)
 			},
-			OnBeforeDelete: func(ctx context.Context, instanceID string, deleteTraffic bool) error {
-				return svc.handleInstanceBeforeDelete(ctx, instanceID, deleteTraffic)
+			OnBeforeDelete: func(ctx context.Context, instanceID string, _ bool) error {
+				return svc.handleInstanceBeforeDelete(ctx, instanceID)
+			},
+			OnDeleteAborted: func(dto mihomo.InstanceDTO) {
+				svc.syncInstanceCollector(dto)
+			},
+			OnAfterDelete: func(ctx context.Context, instanceID string, deleteTraffic bool) error {
+				return svc.handleInstanceAfterDelete(ctx, instanceID, deleteTraffic)
 			},
 		})
 	}
@@ -628,6 +634,9 @@ func (s *Service) Stop() {
 	s.stopInboundFlusher()
 	s.retention.Stop()
 	s.ws.Close()
+	if s.favicon != nil {
+		s.favicon.Stop()
+	}
 
 	stopCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	for _, c := range cols {
@@ -699,8 +708,8 @@ func (s *Service) syncInstanceCollector(inst mihomo.InstanceDTO) {
 	s.logger.Info("started traffic collector for mihomo instance", "instance_id", inst.ID, "name", inst.Name)
 }
 
-func (s *Service) handleInstanceBeforeDelete(ctx context.Context, instanceID string, deleteTraffic bool) error {
-	// 1. 先停止采集并等待最后一次刷盘完成（qa.md Q3）。
+func (s *Service) handleInstanceBeforeDelete(ctx context.Context, instanceID string) error {
+	// 仅停止采集并等待最后一次刷盘完成（可逆操作）；不可逆的流量历史删除与 commitStates 清理移到 OnAfterDelete。
 	s.colMu.Lock()
 	col := s.collectors[instanceID]
 	delete(s.collectors, instanceID)
@@ -709,16 +718,20 @@ func (s *Service) handleInstanceBeforeDelete(ctx context.Context, instanceID str
 	if col != nil {
 		col.Stop(ctx)
 	}
+	return nil
+}
+
+func (s *Service) handleInstanceAfterDelete(ctx context.Context, instanceID string, deleteTraffic bool) error {
 	s.realtime.ClearInstance(instanceID)
 
-	// 2. 若 delete_traffic=true，则在单事务内清理该实例的全部流量记录。
+	// 若 delete_traffic=true，则在单事务内清理该实例的全部流量记录。
 	if deleteTraffic {
 		if err := s.db.DeleteInstanceData(ctx, instanceID); err != nil {
 			return fmt.Errorf("delete instance traffic data: %w", err)
 		}
 	}
 
-	// 3. 清理该实例的提交代状态条目（在途查询仍持有本地指针，完成时无影响）。
+	// 清理该实例的提交代状态条目（在途查询仍持有本地指针，完成时无影响）。
 	s.commitStatesMu.Lock()
 	delete(s.commitStates, instanceID)
 	s.commitStatesMu.Unlock()

@@ -1,8 +1,11 @@
 package managed
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,9 +21,10 @@ const (
 
 var validProviderFilenameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.yaml$`)
 
-// FileSystem 抽象 mihomo_config 模块的磁盘写入、目录同步与符号链接检查操作，
-// 便于单元测试注入故障并严格断言多文件写入与目录 fsync 的调用顺序（M4a §9 #8）。
+// FileSystem 抽象 mihomo_config 模块的磁盘读写、目录同步与符号链接检查操作，
+// 便于单元测试注入故障并严格断言多文件写入与目录 fsync 的调用顺序。
 type FileSystem interface {
+	Open(path string) (io.ReadCloser, error)
 	ReadFile(path string) ([]byte, error)
 	Lstat(path string) (os.FileInfo, error)
 	MkdirAll(path string, perm os.FileMode) error
@@ -32,6 +36,10 @@ type FileSystem interface {
 
 // osFileSystem 是基于真实操作系统的 FileSystem 实现，每次原子 rename 与删除后均执行目录 fsync。
 type osFileSystem struct{}
+
+func (osFileSystem) Open(path string) (io.ReadCloser, error) {
+	return os.Open(path)
+}
 
 func (osFileSystem) ReadFile(path string) ([]byte, error) {
 	return os.ReadFile(path)
@@ -206,6 +214,83 @@ func ReadAllManagedProviderFiles(fs FileSystem, configPath string) (map[string][
 		hashes[name] = SHA256Hex(raw)
 	}
 	return files, hashes, nil
+}
+
+func hashFileStream(fs FileSystem, path string) (string, error) {
+	rc, err := fs.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, rc); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// HashRegularConfigWithFS 流式计算常规 config.yaml 的 SHA-256（拒绝符号链接，不保留文件内容）。
+func HashRegularConfigWithFS(fs FileSystem, configPath string) (string, os.FileInfo, error) {
+	clean := filepath.Clean(strings.TrimSpace(configPath))
+	if clean == "" || clean == "." {
+		return "", nil, fmt.Errorf("%w: config_path is empty", ErrInvalidInput)
+	}
+	info, err := fs.Lstat(clean)
+	if err != nil {
+		return "", nil, fmt.Errorf("stat config file: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", nil, fmt.Errorf("%w: config_path must not be a symbolic link", ErrInvalidInput)
+	}
+	if !info.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("%w: config_path must be a regular file", ErrInvalidInput)
+	}
+	sum, err := hashFileStream(fs, clean)
+	if err != nil {
+		return "", nil, fmt.Errorf("hash config file: %w", err)
+	}
+	return sum, info, nil
+}
+
+// HashAllManagedProviderFiles 流式计算 <config_dir>/ohmynet-providers/ 下全部常规 .yaml 文件的 SHA-256（拒绝符号链接，不保留内容）。
+func HashAllManagedProviderFiles(fs FileSystem, configPath string) (map[string]string, error) {
+	provDir, err := ProviderDirForConfig(fs, configPath)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := fs.ReadDir(provDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]string{}, nil
+		}
+		return nil, fmt.Errorf("read provider directory: %w", err)
+	}
+
+	hashes := make(map[string]string, len(entries))
+	names := make([]string, 0, len(entries))
+	for _, ent := range entries {
+		names = append(names, ent.Name())
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		if !strings.HasSuffix(name, ".yaml") {
+			continue
+		}
+		if err := ValidateProviderFilename(name); err != nil {
+			continue
+		}
+		_, fullPath, err := ValidateProviderTargetPath(fs, configPath, name)
+		if err != nil {
+			return nil, err
+		}
+		sum, err := hashFileStream(fs, fullPath)
+		if err != nil {
+			return nil, fmt.Errorf("hash provider file %s: %w", name, err)
+		}
+		hashes[name] = sum
+	}
+	return hashes, nil
 }
 
 // ListUnknownProviderDirFiles 列出 <config_dir>/ohmynet-providers/ 中不在 knownManaged 集合内的文件（含非标准命名），

@@ -24,16 +24,18 @@ type SecretStore interface {
 	Resolve(ctx context.Context, id string) (string, error)
 }
 
-// InstanceHooks 允许下游模块（如 traffic、managed）监听 mihomo 实例的增删改生命周期事件。
+// InstanceHooks 允许下游模块（如 traffic、managed、proxy）监听 mihomo 实例的增删改生命周期事件。
 type InstanceHooks struct {
 	// OnInstanceChanged 在实例创建或更新后调用。
 	OnInstanceChanged func(dto InstanceDTO)
-	// OnConfigPathChanged 在实例 config_path 或 reload_path 发生变化时调用（M4a M4 #2：清除先前导入记录有效性）。
+	// OnConfigPathChanged 在实例 config_path 或 reload_path 发生变化时调用（清除先前导入记录有效性）。
 	OnConfigPathChanged func(instanceID string)
-	// OnBeforeDelete 在删除实例记录前调用：应先停止采集并等待最后一次刷盘完成，
-	// 若 deleteTraffic 为 true 则在同一事务内清理该实例的流量数据。
+	// OnBeforeDelete 在删除实例记录前调用：仅执行可逆准备（如停止采集并等待最后一次刷盘完成），
+	// 不得在此阶段删除流量历史或其他不可逆状态；若后续删除失败，将调用 OnDeleteAborted 恢复。
 	OnBeforeDelete func(ctx context.Context, instanceID string, deleteTraffic bool) error
-	// OnAfterDelete 在实例记录删除成功后调用（建议 3：避免删实例失败时提前清除托管条目与快照）。
+	// OnDeleteAborted 在删除实例记录失败（或前置钩子中途失败）时调用，用于恢复 OnBeforeDelete 暂停的采集与 Hub 订阅。
+	OnDeleteAborted func(dto InstanceDTO)
+	// OnAfterDelete 在实例记录删除成功后调用：执行不可逆级联清理（如按 deleteTraffic 删除流量历史、清理 commitStates、托管条目与加密快照）。
 	OnAfterDelete func(ctx context.Context, instanceID string, deleteTraffic bool) error
 }
 
@@ -569,37 +571,48 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	return &dto, nil
 }
 
-// DeleteInstance 删除 mihomo 实例：先停止采集与订阅并等待最后一次刷盘，再按 deleteTraffic 在单事务内清理流量数据。
+// DeleteInstance 删除 mihomo 实例：先停止采集并等待最后一次刷盘，再删除实例记录；
+// 若删库失败则恢复采集与 Hub 连接，仅在删除成功后才执行不可逆清理（流量历史、commitStates、托管条目与快照）。
 func (s *Service) DeleteInstance(ctx context.Context, actor, ip, id string, deleteTraffic bool) error {
 	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
 	if err != nil {
 		return ErrNotFound
 	}
 	name := rec.GetString("name")
+	dto := s.recordToDTO(ctx, rec)
 
-	// 1. 先通知下游模块停止采集、等待最后一次刷盘完成，并按需在单事务内清理流量数据。
+	// 1. 先通知下游模块执行可逆准备（停止采集并完成最终刷盘）；不可逆清理延后到 OnAfterDelete。
 	s.hooksMu.RLock()
 	hooks := append([]InstanceHooks(nil), s.hooks...)
 	s.hooksMu.RUnlock()
-	for _, h := range hooks {
+	for i, h := range hooks {
 		if h.OnBeforeDelete != nil {
 			if err := h.OnBeforeDelete(ctx, id, deleteTraffic); err != nil {
-				return fmt.Errorf("stop collector / cleanup traffic for instance %s: %w", id, err)
+				for j := 0; j < i; j++ {
+					if hooks[j].OnDeleteAborted != nil {
+						hooks[j].OnDeleteAborted(dto)
+					}
+				}
+				return fmt.Errorf("stop collector / prepare delete for instance %s: %w", id, err)
 			}
 		}
 	}
 
-	// 2. 强制断开该实例在 Hub 中的连接并清理指标与 gateway 缓存。
+	// 2. 删除实例记录；若失败则通知下游恢复已暂停的采集与 Hub 订阅，保留流量历史完好。
+	if err := s.app.Delete(rec); err != nil {
+		for _, h := range hooks {
+			if h.OnDeleteAborted != nil {
+				h.OnDeleteAborted(dto)
+			}
+		}
+		return fmt.Errorf("delete mihomo instance: %w", err)
+	}
+
+	// 3. 实例记录删除成功后，断开 Hub 剩余连接、清理指标与 gateway 缓存，并通知下游执行不可逆清理。
 	if s.gwCache != nil {
 		s.gwCache.invalidateInstance(id)
 	}
 	s.hub.DisconnectInstance(id)
-
-	// 3. 删除实例记录并写入审计日志。
-	if err := s.app.Delete(rec); err != nil {
-		return fmt.Errorf("delete mihomo instance: %w", err)
-	}
-	// 4. 实例删除成功后再通知下游执行级联清理（如托管条目与加密快照），避免删实例失败提前丢数据（建议 3）。
 	for _, h := range hooks {
 		if h.OnAfterDelete != nil {
 			if hookErr := h.OnAfterDelete(ctx, id, deleteTraffic); hookErr != nil {

@@ -184,6 +184,27 @@ func (s *Service) ReadConfigAndProviders(_ context.Context, instanceID string) (
 	return raw, SHA256Hex(raw), provFiles, provSHAs, nil
 }
 
+// ReadConfigAndProviderSHAs 只读流式计算指定实例的 config.yaml 与 ohmynet-providers/*.yaml 的 SHA-256（拒绝符号链接，不保留文件内容）。
+func (s *Service) ReadConfigAndProviderSHAs(_ context.Context, instanceID string) (
+	configSHA string,
+	providerSHAs map[string]string,
+	err error,
+) {
+	_, configPath, err := s.requireManagedInstance(instanceID)
+	if err != nil {
+		return "", nil, err
+	}
+	cfgSHA, _, err := HashRegularConfigWithFS(s.getFS(), configPath)
+	if err != nil {
+		return "", nil, err
+	}
+	provSHAs, err := HashAllManagedProviderFiles(s.getFS(), configPath)
+	if err != nil {
+		return "", nil, err
+	}
+	return cfgSHA, provSHAs, nil
+}
+
 // ReadSnapshotBundle 读取并解密属于指定实例的历史快照，自动兼容 M3a 纯文本与 M4a Bundle（A4 #2）。
 func (s *Service) ReadSnapshotBundle(ctx context.Context, instanceID, snapshotID string) (*SnapshotBundle, *SnapshotSummary, error) {
 	inst, err := s.findInstanceRecord(instanceID)

@@ -216,6 +216,9 @@ func (s *Service) handleRefreshSource(e *core.RequestEvent) error {
 	if err != nil {
 		if res != nil {
 			status := s.statusForError(err)
+			if status >= http.StatusInternalServerError {
+				return httperr.Write5xx(e, s.logger, status, "proxy_refresh_failed", "subscription refresh failed", err, map[string]any{"result": res})
+			}
 			return e.JSON(status, map[string]any{
 				"code":    status,
 				"message": err.Error(),
@@ -495,6 +498,16 @@ func (s *Service) handleApplyPlan(e *core.RequestEvent) error {
 	if err != nil {
 		if res != nil {
 			status := s.statusForError(err)
+			if status >= http.StatusInternalServerError {
+				extra := map[string]any{"result": res}
+				if code, params, ok := reconcile.ExtractCodedError(err); ok {
+					extra["error_code"] = code
+					if len(params) > 0 {
+						extra["error_params"] = params
+					}
+				}
+				return httperr.Write5xx(e, s.logger, status, "proxy_apply_failed", "proxy apply operation failed", err, extra)
+			}
 			out := map[string]any{
 				"code":    status,
 				"message": err.Error(),

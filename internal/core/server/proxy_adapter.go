@@ -29,6 +29,14 @@ func (a *proxyMihomoConfigAdapter) ReadConfigAndProviders(ctx context.Context, i
 	return cfg, cfgSHA, provs, provSHAs, nil
 }
 
+func (a *proxyMihomoConfigAdapter) ReadConfigAndProviderSHAs(ctx context.Context, instanceID string) (string, map[string]string, error) {
+	cfgSHA, provSHAs, err := a.svc.ReadConfigAndProviderSHAs(ctx, instanceID)
+	if err != nil {
+		return "", nil, translateManagedError(err)
+	}
+	return cfgSHA, provSHAs, nil
+}
+
 func (a *proxyMihomoConfigAdapter) ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sectionPresent map[string]bool) ([]byte, string, error) {
 	res, err := managed.ReplaceTopLevelSections(raw, desiredSections, sectionPresent)
 	if err != nil {

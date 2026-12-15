@@ -84,6 +84,7 @@ type ConfigApplySpec struct {
 // 通过该接口由 core/server 注入 managed.Service 适配器，使 internal/proxy 完全不导入 internal/mihomo/managed（D2、A4 #3）。
 type MihomoConfigBridge interface {
 	ReadConfigAndProviders(ctx context.Context, instanceID string) (configBytes []byte, configSHA string, providerFiles map[string][]byte, providerSHAs map[string]string, err error)
+	ReadConfigAndProviderSHAs(ctx context.Context, instanceID string) (configSHA string, providerSHAs map[string]string, err error)
 	ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sectionPresent map[string]bool) (newBytes []byte, afterSHA string, err error)
 	ExtractTopLevelSections(raw []byte, keys []string) (sections map[string]string, present map[string]bool, err error)
 	ExecuteProxyFull(ctx context.Context, actor, ip string, spec ConfigApplySpec) (*reconcile.Result, error)
@@ -304,7 +305,7 @@ func (s *Service) GetInstanceStatus(ctx context.Context, instanceID string) (*In
 			st.Counts.ManagedRules = len(mds)
 		}
 		if st.ManageConfig {
-			if _, curSHA, _, provSHAs, err := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id); err == nil {
+			if curSHA, provSHAs, err := s.mihomoConfig.ReadConfigAndProviderSHAs(ctx, inst.Id); err == nil {
 				st.CurrentConfigSHA256 = curSHA
 				curProvSHAs = provSHAs
 				if st.LastProxyApplySHA256 != "" && curSHA != st.LastProxyApplySHA256 {
@@ -372,7 +373,7 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 		// M4 #3：切换 full 模式前核对当前磁盘 config.yaml 哈希是否仍等于最近一次通过往返校验的导入哈希；
 		// 若导入后文件被改动过，必须重新导入并再次验证往返等价（返回 409）。
 		if s.mihomoConfig != nil {
-			_, curSHA, _, _, rErr := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
+			curSHA, _, rErr := s.mihomoConfig.ReadConfigAndProviderSHAs(ctx, inst.Id)
 			if rErr != nil {
 				lock.Unlock()
 				return nil, fmt.Errorf("read current config before enabling full mode: %w", rErr)

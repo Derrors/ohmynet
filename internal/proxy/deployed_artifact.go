@@ -367,7 +367,7 @@ func (s *Service) LoadOrBackfillDeployedArtifact(ctx context.Context, instanceID
 		readErr   error
 	)
 	if s.mihomoConfig != nil && inst.GetBool("manage_config") {
-		_, curCfgSHA, _, _, readErr = s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
+		curCfgSHA, _, readErr = s.mihomoConfig.ReadConfigAndProviderSHAs(ctx, inst.Id)
 	}
 
 	if strings.TrimSpace(state.DeployedRef) != "" {

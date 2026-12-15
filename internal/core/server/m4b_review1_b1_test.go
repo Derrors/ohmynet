@@ -241,11 +241,11 @@ rules:
 		if strings.Contains(bodyStr, sentinelRuntime) {
 			t.Errorf("%s: sentinel leaked in HTTP response: %s", tc.name, bodyStr)
 		}
-		if !strings.Contains(bodyStr, "HTTP 503") || !strings.Contains(bodyStr, "http://sub.example.com/«redacted:") {
-			t.Errorf("%s: expected HTTP 503 + redacted URL in response, got: %s", tc.name, bodyStr)
+		if strings.Contains(bodyStr, "HTTP 503") || strings.Contains(bodyStr, "mihomo controller returned error status") {
+			t.Errorf("%s: 502 response must not expose underlying upstream error detail, got: %s", tc.name, bodyStr)
 		}
-		if strings.Contains(bodyStr, "mihomo controller returned error status") {
-			t.Errorf("%s: browser response should keep only HTTP status and redacted message, got: %s", tc.name, bodyStr)
+		if !strings.Contains(bodyStr, `"code":"bad_gateway"`) {
+			t.Errorf("%s: expected generic bad_gateway code in 502 response, got: %s", tc.name, bodyStr)
 		}
 	}
 
