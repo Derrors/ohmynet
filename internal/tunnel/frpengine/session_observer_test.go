@@ -44,7 +44,7 @@ func (r *sniffOutcomeRecorder) snapshot() (int, error) {
 	return r.n, r.last
 }
 
-func runSniffConnPair(t *testing.T, proto string, server func(c net.Conn), client func(c net.Conn) error, oneByte bool) (*sniffOutcomeRecorder, error, *loginSniffConn) {
+func runSniffConnPair(t *testing.T, proto string, server func(c net.Conn), client func(c net.Conn) error, oneByte bool) (*sniffOutcomeRecorder, *loginSniffConn, error) {
 	t.Helper()
 	a, b := net.Pipe()
 	rec := &sniffOutcomeRecorder{}
@@ -62,13 +62,13 @@ func runSniffConnPair(t *testing.T, proto string, server func(c net.Conn), clien
 	err := client(s)
 	_ = a.Close()
 	<-srvDone
-	return rec, err, s
+	return rec, s, err
 }
 
 func TestLoginSniffConnV1HalfPacketsAndTransparency(t *testing.T) {
 	for _, oneByte := range []bool{false, true} {
 		trailer := []byte("POST-LOGIN-OPAQUE-BYTES")
-		rec, err, s := runSniffConnPair(t, "v1", func(c net.Conn) {
+		rec, s, err := runSniffConnPair(t, "v1", func(c net.Conn) {
 			_ = msg.NewV1ReadWriter(c).WriteMsg(&msg.LoginResp{RunID: "r1"})
 			_, _ = c.Write(trailer)
 		}, func(c net.Conn) error {
@@ -115,7 +115,7 @@ func TestLoginSniffConnV2HalfPacketsAndErrors(t *testing.T) {
 
 	for _, tc := range cases {
 		for _, oneByte := range []bool{false, true} {
-			rec, clientErr, s := runSniffConnPair(t, wire.ProtocolV2, func(c net.Conn) {
+			rec, s, clientErr := runSniffConnPair(t, wire.ProtocolV2, func(c net.Conn) {
 				wc := wire.NewConn(c)
 				_ = wc.WriteJSONFrame(wire.FrameTypeServerHello, wire.ServerHello{Error: tc.helloErr})
 				if tc.helloErr != "" {
