@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -692,36 +693,122 @@ func (m *Manager) LocalAllIPs() ([]netip.Addr, error) {
 	return out, nil
 }
 
+// matchesLocalAddr 判断对端地址 norm（保留 IPv6 zone）是否命中本机网卡地址 a。
+// 对于链路本地 IPv6（fe80::/10），仅当 zone 与网卡名或接口索引一致（或对端未携带 zone）时才视为命中，
+// 避免跨网卡（例如 eth0 对端与 docker0 本机）发生链路本地地址误判。
+func matchesLocalAddr(norm netip.Addr, a IPAddrInfo) bool {
+	localIP := a.IP.Unmap()
+	if !localIP.IsValid() {
+		return false
+	}
+	if norm.WithZone("") != localIP.WithZone("") {
+		return false
+	}
+	if norm.Is6() && norm.IsLinkLocalUnicast() {
+		peerZone := norm.Zone()
+		if peerZone != "" && (a.LinkName != "" || a.LinkIndex > 0) {
+			if peerZone == a.LinkName {
+				return true
+			}
+			if a.LinkIndex > 0 && peerZone == strconv.Itoa(a.LinkIndex) {
+				return true
+			}
+			return false
+		}
+	}
+	return true
+}
+
+// isDirectLANByAddrOrPrefix 判断非本机地址 norm 是否满足局域网直连判据：
+//   - RFC 1918 私网 IPv4（10/8、172.16/12、192.168/16）；
+//   - IPv6 ULA（fc00::/7）；
+//   - 链路本地单播（169.254/16、fe80::/10）；
+//   - 落在本机任一非回环网卡的在链前缀内（覆盖使用公网 IPv6 的局域网设备）。
+func isDirectLANByAddrOrPrefix(norm netip.Addr, localAddrs []IPAddrInfo) bool {
+	bare := norm.WithZone("")
+	if bare.IsPrivate() || bare.IsLinkLocalUnicast() {
+		return true
+	}
+	bitLen := bare.BitLen()
+	for _, a := range localAddrs {
+		localIP := a.IP.Unmap().WithZone("")
+		if !localIP.IsValid() || localIP.Is4() != bare.Is4() {
+			continue
+		}
+		if localIP.IsLoopback() || localIP.IsUnspecified() {
+			continue
+		}
+		if a.PrefixLen <= 0 || a.PrefixLen >= bitLen {
+			continue
+		}
+		pfx := netip.PrefixFrom(localIP, a.PrefixLen).Masked()
+		if pfx.Contains(bare) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsLocalHostIP 判断 addr 是否为本机地址（回环地址、未指定地址或实时枚举的本机任一网卡地址）。
-// 直接读取底层 SysNet 实时接口信息，不走出口缓存，避免网卡地址变化后误判。
+// 直接读取底层 SysNet 实时接口信息，不走出口缓存；sys 不可用或枚举失败时返回错误（闭环拒绝）。
+// 对于链路本地 IPv6 地址，按网卡 zone 比较，避免跨网卡碰撞。
 func (m *Manager) IsLocalHostIP(addr netip.Addr) (bool, error) {
 	if !addr.IsValid() {
 		return false, nil
 	}
 	norm := addr.Unmap()
-	if norm.Zone() != "" {
-		norm = norm.WithZone("")
-	}
-	if norm.IsLoopback() || norm.IsUnspecified() {
+	bare := norm.WithZone("")
+	if bare.IsLoopback() || bare.IsUnspecified() {
 		return true, nil
 	}
 	if m == nil || m.sys == nil {
-		return false, nil
+		return false, errors.New("netx sysnet unavailable")
 	}
-	localIPs, err := m.LocalAllIPs()
+	addrs, err := m.sys.Addrs("")
 	if err != nil {
 		return false, err
 	}
-	for _, localIP := range localIPs {
-		ip := localIP.Unmap()
-		if ip.Zone() != "" {
-			ip = ip.WithZone("")
-		}
-		if ip == norm {
+	for _, a := range addrs {
+		if matchesLocalAddr(norm, a) {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// CheckDirectLANPeer 基于实时网卡信息判定 TCP 对端 addr 是否允许访问仅限局域网直连的接口（例如 /sub）：
+//  1. 拒绝无效、回环、未指定或组播地址；
+//  2. sys 不可用或网卡读取失败时闭环拒绝；
+//  3. 拒绝命中本机任一网卡地址的请求（链路本地 IPv6 按网卡 zone 精确比较）；
+//  4. 要求对端为私网 IPv4、IPv6 ULA、链路本地地址或落在本机某网卡在链前缀内，否则拒绝。
+func (m *Manager) CheckDirectLANPeer(addr netip.Addr) (allowed bool, reason string, err error) {
+	if !addr.IsValid() {
+		return false, "non_tcp_or_missing_peer", nil
+	}
+	norm := addr.Unmap()
+	bare := norm.WithZone("")
+	if bare.IsLoopback() || bare.IsUnspecified() {
+		return false, "loopback_or_unspecified", nil
+	}
+	if bare.IsMulticast() {
+		return false, "non_lan_peer", nil
+	}
+	if m == nil || m.sys == nil {
+		return false, "local_interface_lookup_failed", errors.New("netx sysnet unavailable")
+	}
+	addrs, err := m.sys.Addrs("")
+	if err != nil {
+		return false, "local_interface_lookup_failed", err
+	}
+	for _, a := range addrs {
+		if matchesLocalAddr(norm, a) {
+			return false, "local_interface_ip", nil
+		}
+	}
+	if !isDirectLANByAddrOrPrefix(norm, addrs) {
+		return false, "non_lan_peer", nil
+	}
+	return true, "", nil
 }
 
 func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClientOptions) (net.Conn, error) {

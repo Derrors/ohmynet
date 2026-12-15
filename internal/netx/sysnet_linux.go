@@ -66,6 +66,16 @@ func (l *LinuxSysNet) Addrs(linkName string) ([]IPAddrInfo, error) {
 		return nil, fmt.Errorf("list links for addrs: %w", err)
 	}
 
+	linkByIndex := make(map[int]string, len(links))
+	var targetLink netlink.Link
+	for _, lk := range links {
+		attrs := lk.Attrs()
+		linkByIndex[attrs.Index] = attrs.Name
+		if linkName != "" && attrs.Name == linkName {
+			targetLink = lk
+		}
+	}
+
 	var procV6 []IPAddrInfo
 	if f, err := os.Open("/proc/net/if_inet6"); err == nil {
 		parsed, parseErr := ParseProcIfInet6(f)
@@ -84,58 +94,69 @@ func (l *LinuxSysNet) Addrs(linkName string) ([]IPAddrInfo, error) {
 		procMap[v6Key{link: item.LinkName, ip: item.IP}] = item
 	}
 
-	out := make([]IPAddrInfo, 0, 16)
+	var nlAddrs []netlink.Addr
+	if linkName == "" {
+		nlAddrs, err = netlink.AddrList(nil, netlink.FAMILY_ALL)
+		if err != nil {
+			return nil, fmt.Errorf("list all addrs: %w", err)
+		}
+	} else if targetLink != nil {
+		nlAddrs, err = netlink.AddrList(targetLink, netlink.FAMILY_ALL)
+		if err != nil {
+			return nil, fmt.Errorf("list addrs for link %q: %w", linkName, err)
+		}
+	}
+
+	out := make([]IPAddrInfo, 0, len(nlAddrs)+len(procV6))
 	seenV6 := make(map[v6Key]bool, len(procV6))
 
-	for _, lk := range links {
-		name := lk.Attrs().Name
-		if linkName != "" && name != linkName {
+	for _, a := range nlAddrs {
+		if a.IPNet == nil {
 			continue
 		}
-		nlAddrs, err := netlink.AddrList(lk, netlink.FAMILY_ALL)
-		if err != nil {
+		ip, ok := netip.AddrFromSlice(a.IPNet.IP)
+		if !ok {
 			continue
 		}
-		for _, a := range nlAddrs {
-			if a.IPNet == nil {
-				continue
-			}
-			ip, ok := netip.AddrFromSlice(a.IPNet.IP)
-			if !ok {
-				continue
-			}
-			ip = ip.Unmap()
-			ones, _ := a.IPNet.Mask.Size()
-			flags := uint32(a.Flags)
-			info := IPAddrInfo{
-				LinkIndex:   lk.Attrs().Index,
-				LinkName:    name,
-				IP:          ip,
-				PrefixLen:   ones,
-				Scope:       a.Scope,
-				Flags:       flags,
-				Temporary:   flags&FlagIPv6Temporary != 0,
-				Deprecated:  flags&FlagIPv6Deprecated != 0,
-				Permanent:   flags&FlagIPv6Permanent != 0,
-				PreferedLft: a.PreferedLft,
-				ValidLft:    a.ValidLft,
-			}
-			if ip.Is6() {
-				k := v6Key{link: name, ip: ip}
-				if pInfo, ok := procMap[k]; ok {
-					info.Flags |= pInfo.Flags
-					info.Temporary = info.Temporary || pInfo.Temporary
-					info.Deprecated = info.Deprecated || pInfo.Deprecated
-					info.Permanent = info.Permanent || pInfo.Permanent
-					if info.PrefixLen == 0 {
-						info.PrefixLen = pInfo.PrefixLen
-					}
-					info.Scope = pInfo.Scope
+		ip = ip.Unmap()
+		linkIdx := a.LinkIndex
+		if targetLink != nil && linkIdx == 0 {
+			linkIdx = targetLink.Attrs().Index
+		}
+		name := linkByIndex[linkIdx]
+		if linkName != "" && name == "" {
+			name = linkName
+		}
+		ones, _ := a.IPNet.Mask.Size()
+		flags := uint32(a.Flags)
+		info := IPAddrInfo{
+			LinkIndex:   linkIdx,
+			LinkName:    name,
+			IP:          ip,
+			PrefixLen:   ones,
+			Scope:       a.Scope,
+			Flags:       flags,
+			Temporary:   flags&FlagIPv6Temporary != 0,
+			Deprecated:  flags&FlagIPv6Deprecated != 0,
+			Permanent:   flags&FlagIPv6Permanent != 0,
+			PreferedLft: a.PreferedLft,
+			ValidLft:    a.ValidLft,
+		}
+		if ip.Is6() {
+			k := v6Key{link: name, ip: ip}
+			if pInfo, ok := procMap[k]; ok {
+				info.Flags |= pInfo.Flags
+				info.Temporary = info.Temporary || pInfo.Temporary
+				info.Deprecated = info.Deprecated || pInfo.Deprecated
+				info.Permanent = info.Permanent || pInfo.Permanent
+				if info.PrefixLen == 0 {
+					info.PrefixLen = pInfo.PrefixLen
 				}
-				seenV6[k] = true
+				info.Scope = pInfo.Scope
 			}
-			out = append(out, info)
+			seenV6[k] = true
 		}
+		out = append(out, info)
 	}
 
 	for _, item := range procV6 {

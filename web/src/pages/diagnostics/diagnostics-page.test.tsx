@@ -279,4 +279,48 @@ describe("DiagnosticsPage", () => {
     expect(screen.getByText("发现的 UPnP IGD 设备不是默认网关")).toBeInTheDocument();
     expect(screen.getByText("非默认网关（已排除 NAT 判定）")).toBeInTheDocument();
   });
+
+  it("displays sanitized echo-source and fallback warnings distinctly without mislabeling as plaintext HTTP", async () => {
+    window.localStorage.setItem("ohmynet-auth-token", "test-tok");
+    vi.spyOn(api, "authStatus").mockResolvedValue({ initialized: true });
+    vi.spyOn(api, "me").mockResolvedValue({
+      id: "u1",
+      email: "admin@example.com",
+      name: "Admin",
+      role: "admin",
+    });
+    vi.spyOn(api, "netdiagLatest").mockResolvedValue({ report: null });
+    vi.spyOn(api, "netdiagGetSettings").mockResolvedValue({
+      settings: {
+        echo_sources_v4: [
+          "https://a.example.com",
+          "https://b.example.com",
+          "https://c.example.com",
+        ],
+        echo_sources_v6: ["https://a6.example.com", "https://b6.example.com"],
+        dns_upstreams: ["203.0.113.53:53"],
+        interval_minutes: 15,
+      },
+      warnings: [
+        "echo_sources_v4_invalid_stripped",
+        "settings_fallback_defaults",
+      ],
+    });
+
+    await i18n.changeLanguage("zh");
+    renderDiagnostics();
+
+    await waitFor(() => {
+      expect(screen.getByText("诊断设置")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText("诊断设置"));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+    });
+    const alertText = screen.getByRole("alert").textContent ?? "";
+    expect(alertText).toContain("部分不合规的回显源");
+    expect(alertText).toContain("部分已保存的诊断配置项未通过校验");
+    expect(alertText).not.toContain("明文 http://");
+  });
 });

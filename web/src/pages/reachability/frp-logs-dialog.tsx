@@ -43,7 +43,7 @@ const LOG_MAX_LINES = 500;
  * 将重连后服务端回放的尾部日志与界面已有日志做最长后缀-前缀重叠去重，
  * 避免重复追加回放行，同时保留断线期间新增的日志行。
  */
-export function mergeReplayLines(
+function mergeReplayLines(
   prev: string[],
   replay: string[],
   maxLines = LOG_MAX_LINES,

@@ -161,7 +161,7 @@ describe("ServerLogsDialog SSE single-use ticket reconnect", () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
-    const { container, unmount } = render(
+    const { unmount } = render(
       <QueryClientProvider client={qc}>
         <ServerLogsDialog server={SAMPLE_SERVER} onClose={vi.fn()} />
       </QueryClientProvider>,

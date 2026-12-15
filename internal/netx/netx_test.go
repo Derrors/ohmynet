@@ -1048,3 +1048,81 @@ func TestManagerDialHookPropagatesToInternalResolver(t *testing.T) {
 		t.Fatalf("expected Manager.Resolver to inherit dial hook, got err=%v delta=%d", err, hookDNSCalls.Load()-before)
 	}
 }
+
+func TestCheckDirectLANPeerAndZoneAwareLocalHostIP(t *testing.T) {
+	t.Parallel()
+
+	// 1. nil Manager / nil SysNet 均必须闭环拒绝并返回错误。
+	var nilMgr *netx.Manager
+	if isLocal, err := nilMgr.IsLocalHostIP(netip.MustParseAddr("192.168.1.50")); err == nil || isLocal {
+		t.Fatalf("nil manager IsLocalHostIP expected error, got (%v, %v)", isLocal, err)
+	}
+	if ok, _, err := nilMgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.50")); err == nil || ok {
+		t.Fatalf("nil manager CheckDirectLANPeer expected error, got (%v, %v)", ok, err)
+	}
+	emptyMgr := &netx.Manager{}
+	if ok, _, err := emptyMgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.50")); err == nil || ok {
+		t.Fatalf("nil sys CheckDirectLANPeer expected error, got (%v, %v)", ok, err)
+	}
+
+	sys := &fakeSysNet{
+		addrs: []netx.IPAddrInfo{
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:1::10"), PrefixLen: 64, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("fe80::10"), PrefixLen: 64, Scope: 0x20},
+			{LinkIndex: 3, LinkName: "docker0", IP: netip.MustParseAddr("fe80::42"), PrefixLen: 64, Scope: 0x20},
+		},
+	}
+	mgr := netx.NewManager(netx.Config{Sys: sys})
+
+	// 2. 链路本地 IPv6 按 zone 比较：fe80::42%eth0 与 docker0 的 fe80::42 不冲突；
+	//    fe80::42%docker0 与 fe80::42%3（接口索引）命中本机拒绝。
+	eth0Peer := netip.MustParseAddr("fe80::42%eth0")
+	if isLocal, err := mgr.IsLocalHostIP(eth0Peer); err != nil || isLocal {
+		t.Fatalf("fe80::42%%eth0 must not match docker0 local IP: (%v, %v)", isLocal, err)
+	}
+	if ok, reason, err := mgr.CheckDirectLANPeer(eth0Peer); err != nil || !ok {
+		t.Fatalf("fe80::42%%eth0 expected allowed LAN peer, got (%v, %q, %v)", ok, reason, err)
+	}
+	for _, localLL := range []string{"fe80::42%docker0", "fe80::42%3", "fe80::10%eth0", "fe80::42"} {
+		addr := netip.MustParseAddr(localLL)
+		if isLocal, err := mgr.IsLocalHostIP(addr); err != nil || !isLocal {
+			t.Fatalf("expected %s to match local NIC, got (%v, %v)", localLL, isLocal, err)
+		}
+		if ok, reason, err := mgr.CheckDirectLANPeer(addr); err != nil || ok || reason != "local_interface_ip" {
+			t.Fatalf("expected %s rejected as local_interface_ip, got (%v, %q, %v)", localLL, ok, reason, err)
+		}
+	}
+
+	// 3. 在链公网 IPv6、RFC 1918、ULA 放行；前缀外公网 IPv6 与公网 IPv4 拒绝。
+	for _, allow := range []string{
+		"192.168.1.50",
+		"10.0.0.5",
+		"fd00:1234::5",
+		"2001:db8:1::50",
+		"::ffff:192.168.1.50",
+		"fe80::99%eth0",
+	} {
+		ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(allow))
+		if err != nil || !ok {
+			t.Fatalf("expected %s allowed, got (%v, %q, %v)", allow, ok, reason, err)
+		}
+	}
+	for _, deny := range []struct {
+		ip     string
+		reason string
+	}{
+		{"127.0.0.1", "loopback_or_unspecified"},
+		{"::1", "loopback_or_unspecified"},
+		{"192.168.1.10", "local_interface_ip"},
+		{"2001:db8:1::10", "local_interface_ip"},
+		{"2001:db8:99::50", "non_lan_peer"},
+		{"203.0.113.50", "non_lan_peer"},
+		{"::ffff:203.0.113.50", "non_lan_peer"},
+	} {
+		ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(deny.ip))
+		if err != nil || ok || reason != deny.reason {
+			t.Fatalf("expected %s denied with %q, got (%v, %q, %v)", deny.ip, deny.reason, ok, reason, err)
+		}
+	}
+}

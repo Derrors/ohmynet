@@ -11,16 +11,14 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"go/parser"
-	"go/token"
 	"io"
-	"io/fs"
 	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -81,38 +79,40 @@ func (b *syncedBuffer) String() string {
 	return b.buf.String()
 }
 
-// TestAgentDAndCmdZeroPocketBaseImports 守卫 D1：ohmynet-agent 绝不依赖 PocketBase。
+// TestAgentDAndCmdZeroPocketBaseImports 通过 go list -deps 校验传递依赖白名单：
+// ohmynet-agent 绝不直接或间接依赖 PocketBase，且仓内模块依赖严格限制在白名单内。
 func TestAgentDAndCmdZeroPocketBaseImports(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("runtime.Caller failed")
 	}
 	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
-	dirs := []string{
-		filepath.Join(repoRoot, "internal", "agentd"),
-		filepath.Join(repoRoot, "internal", "agentproto"),
-		filepath.Join(repoRoot, "cmd", "ohmynet-agent"),
+
+	const modulePrefix = "github.com/Derrors/ohmynet/"
+	allowedInternalDeps := map[string]bool{
+		modulePrefix + "cmd/ohmynet-agent":     true,
+		modulePrefix + "internal/agentd":       true,
+		modulePrefix + "internal/agentproto":   true,
+		modulePrefix + "internal/core/version": true,
+		modulePrefix + "internal/netx/ipclass": true,
 	}
-	fset := token.NewFileSet()
-	for _, d := range dirs {
-		err := filepath.WalkDir(d, func(path string, entry fs.DirEntry, err error) error {
-			if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".go") {
-				return err
-			}
-			f, parseErr := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
-			if parseErr != nil {
-				return parseErr
-			}
-			for _, imp := range f.Imports {
-				p := strings.Trim(imp.Path.Value, `"`)
-				if strings.Contains(p, "pocketbase") {
-					t.Errorf("%s must not import pocketbase (found %s)", path, p)
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
+
+	cmd := exec.Command("go", "list", "-deps", "./cmd/ohmynet-agent", "./internal/agentd", "./internal/agentproto")
+	cmd.Dir = repoRoot
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -deps failed: %v\n%s", err, string(out))
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		pkg := strings.TrimSpace(line)
+		if pkg == "" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(pkg), "pocketbase") {
+			t.Errorf("ohmynet-agent transitive dependency must not include pocketbase: %s", pkg)
+		}
+		if strings.HasPrefix(pkg, modulePrefix) && !allowedInternalDeps[pkg] {
+			t.Errorf("ohmynet-agent transitive internal dependency %q is outside allowlist", pkg)
 		}
 	}
 }

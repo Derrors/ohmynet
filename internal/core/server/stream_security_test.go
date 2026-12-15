@@ -173,6 +173,7 @@ func TestTrafficWSWorksViaIngressHTTPSAndRejectsDowngradeOrigin(t *testing.T) {
 
 	adminSrv := httptest.NewServer(mux)
 	defer adminSrv.Close()
+	svcs.Ingress.SetAdminHTTPAddr(adminSrv.Listener.Addr().String())
 
 	const adminHost = "admin.example.com"
 	certPEM, keyPEM, pool := makeStreamTestCert(t, adminHost)

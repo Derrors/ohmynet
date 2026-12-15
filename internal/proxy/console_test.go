@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/mihomo"
+	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
@@ -166,8 +168,47 @@ func (s *stubRuntimeConsole) SubscribeLogs(instanceID, level string) ([]proxy.Co
 	return nil, nil, errors.New("not implemented in stub")
 }
 
+type fakeProxyTestSysNet struct {
+	addrs []netx.IPAddrInfo
+}
+
+func (f *fakeProxyTestSysNet) Links() ([]netx.LinkInfo, error) {
+	return []netx.LinkInfo{
+		{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true},
+		{Index: 2, Name: "eth0", Type: "device", HardwareAddr: "02:00:00:00:00:10", IsUp: true},
+	}, nil
+}
+
+func (f *fakeProxyTestSysNet) Addrs(linkName string) ([]netx.IPAddrInfo, error) {
+	out := make([]netx.IPAddrInfo, 0, len(f.addrs))
+	for _, a := range f.addrs {
+		if linkName == "" || a.LinkName == linkName {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeProxyTestSysNet) Routes(int, int) ([]netx.RouteInfo, error)       { return nil, nil }
+func (f *fakeProxyTestSysNet) Rules(int) ([]netx.RuleInfo, error)              { return nil, nil }
+func (f *fakeProxyTestSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) { return nil, nil }
+func (f *fakeProxyTestSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLookupResult, error) {
+	return netx.RouteLookupResult{}, nil
+}
+
+func newFakeProxyTestNetMgr() *netx.Manager {
+	return netx.NewManager(netx.Config{
+		Sys: &fakeProxyTestSysNet{
+			addrs: []netx.IPAddrInfo{
+				{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+			},
+		},
+	})
+}
+
 type consoleTestHarness struct {
 	app        core.App
+	masterKey  *secret.MasterKey
 	auditSvc   *audit.Service
 	svc        *proxy.Service
 	console    *stubRuntimeConsole
@@ -288,6 +329,7 @@ func newConsoleTestHarness(t *testing.T) *consoleTestHarness {
 	svc, err := proxy.NewService(proxy.ServiceConfig{
 		App:            app,
 		MasterKey:      mk,
+		NetMgr:         newFakeProxyTestNetMgr(),
 		Secrets:        secretSvc,
 		Audit:          auditSvc,
 		RuntimeConsole: stub,
@@ -300,6 +342,7 @@ func newConsoleTestHarness(t *testing.T) *consoleTestHarness {
 
 	return &consoleTestHarness{
 		app:        app,
+		masterKey:  mk,
 		auditSvc:   auditSvc,
 		svc:        svc,
 		console:    stub,

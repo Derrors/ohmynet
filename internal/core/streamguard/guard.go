@@ -169,6 +169,26 @@ func StripAndVerifyIngressProto(r *http.Request, expectedToken string) *http.Req
 	return r.WithContext(WithVerifiedScheme(r.Context(), rawProto))
 }
 
+// IsViaIngress 判断请求是否经本机内置 ingress 转发（已通过中间件验证，或携带匹配的内部令牌头）。
+func IsViaIngress(r *http.Request, expectedToken string) bool {
+	if r == nil {
+		return false
+	}
+	if s := VerifiedSchemeFromContext(r.Context()); s == "http" || s == "https" {
+		return true
+	}
+	if expectedToken != "" {
+		rawTok := strings.TrimSpace(r.Header.Get(HeaderIngressToken))
+		rawProto := strings.ToLower(strings.TrimSpace(r.Header.Get(HeaderIngressProto)))
+		if rawTok != "" &&
+			subtle.ConstantTimeCompare([]byte(rawTok), []byte(expectedToken)) == 1 &&
+			(rawProto == "http" || rawProto == "https") {
+			return true
+		}
+	}
+	return false
+}
+
 // RequestScheme 返回服务端判定的实际请求协议（"https" 或 "http"）：
 //  1. 若直连为 TLS（r.TLS != nil），返回 "https"；
 //  2. 若上下文已有经校验的本机 ingress 协议，返回该协议；

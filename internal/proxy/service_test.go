@@ -23,7 +23,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
@@ -272,7 +271,7 @@ func newTestProxyHarness(t *testing.T, initialConfigYAML string) *testProxyHarne
 	if err != nil {
 		t.Fatal(err)
 	}
-	netMgr := netx.NewManager(netx.Config{})
+	netMgr := newFakeProxyTestNetMgr()
 
 	cfgDir := filepath.Join(tmpDir, "mihomo")
 	if err := os.MkdirAll(cfgDir, 0o750); err != nil {
@@ -980,7 +979,7 @@ rules:
 
 	fetchSub := func(tok string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "/sub/"+tok, nil)
-		req.RemoteAddr = "192.0.2.50:43210"
+		req.RemoteAddr = "192.168.1.50:43210"
 		rec := httptest.NewRecorder()
 		h.svc.ServeDeviceSubscription(rec, req, tok)
 		return rec

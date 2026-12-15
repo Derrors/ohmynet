@@ -851,4 +851,69 @@ describe("M4b Console, Device Subscriptions, and Apply Warnings UI", () => {
       screen.getByText("DOMAIN-SUFFIX,after-sub.example.com,DIRECT"),
     ).toBeInTheDocument();
   });
+
+  it("warns when /sub links are generated from loopback origin or via ingress", async () => {
+    expect(
+      proxyApi.detectSubAccessIssue(
+        { protocol: "http:", hostname: "127.0.0.1" },
+        false,
+      ),
+    ).toBe("loopback");
+    expect(
+      proxyApi.detectSubAccessIssue(
+        { protocol: "http:", hostname: "localhost" },
+        false,
+      ),
+    ).toBe("loopback");
+    expect(
+      proxyApi.detectSubAccessIssue({ protocol: "http:", hostname: "[::1]" }, false),
+    ).toBe("loopback");
+    expect(
+      proxyApi.detectSubAccessIssue(
+        { protocol: "http:", hostname: "192.168.1.10" },
+        true,
+      ),
+    ).toBe("ingress");
+    expect(
+      proxyApi.detectSubAccessIssue(
+        { protocol: "https:", hostname: "admin.example.com" },
+        false,
+      ),
+    ).toBe("ingress");
+    expect(
+      proxyApi.detectSubAccessIssue(
+        { protocol: "http:", hostname: "192.168.1.10" },
+        false,
+      ),
+    ).toBeNull();
+
+    // 1. 回环 origin（jsdom 默认 localhost）展示回环监听不可用提示。
+    const listSpy = vi
+      .spyOn(proxyApi, "listDeviceSubscriptions")
+      .mockResolvedValue({
+        items: [],
+        proxy_mode: "full",
+        has_deployed_artifact: true,
+        deployed_groups: ["PROXY"],
+        default_template: "mixed-port: 7890\n",
+        forbidden_template_keys: ["secret"],
+        via_ingress: false,
+      });
+    const loopbackView = renderM4bProxyRoute("/proxy/subscriptions");
+    await screen.findByText(/通过回环地址（127\.0\.0\.1 \/ localhost）访问控制面/);
+    loopbackView.unmount();
+
+    // 2. 经 ingress 访问（via_ingress=true）展示入口反代 403 提示。
+    listSpy.mockResolvedValue({
+      items: [],
+      proxy_mode: "full",
+      has_deployed_artifact: true,
+      deployed_groups: ["PROXY"],
+      default_template: "mixed-port: 7890\n",
+      forbidden_template_keys: ["secret"],
+      via_ingress: true,
+    });
+    renderM4bProxyRoute("/proxy/subscriptions");
+    await screen.findByText(/经由入口反代（Ingress \/ HTTPS）访问控制面/);
+  });
 });

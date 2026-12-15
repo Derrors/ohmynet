@@ -513,7 +513,7 @@ func TestM4bS5RateLimiterDistinctIPv4ChurnAndIPv6Slash64Bucketing(t *testing.T) 
 		return rec.Code
 	}
 
-	// 1. 封禁 192.168.1.66，再用 4100 个不同 /64 桶（2001:db8:1::1 ~ 2001:db8:1004::1）灌满限速表。
+	// 1. 封禁 192.168.1.66，再用 4100 个不同 /64 桶（fd00:db8:1::1 ~ fd00:db8:1004::1）灌满限速表。
 	for i := 0; i < 11; i++ {
 		hit("192.168.1.66")
 	}
@@ -521,7 +521,7 @@ func TestM4bS5RateLimiterDistinctIPv4ChurnAndIPv6Slash64Bucketing(t *testing.T) 
 		t.Fatalf("expected 192.168.1.66 banned (429), got %d", c)
 	}
 	for i := 1; i <= 4100; i++ {
-		hit(fmt.Sprintf("2001:db8:%x::1", i))
+		hit(fmt.Sprintf("fd00:db8:%x::1", i))
 	}
 	if keys := e.svcs.Proxy.SubRateLimiterKeyCount(); keys > 4096 {
 		t.Fatalf("S5: rate limiter exceeded 4096 key cap: %d", keys)
@@ -532,11 +532,11 @@ func TestM4bS5RateLimiterDistinctIPv4ChurnAndIPv6Slash64Bucketing(t *testing.T) 
 
 	// 2. 同一 IPv6 /64 子网内 11 个不同主机地址共享一个桶，第 11 次触发 429。
 	for i := 1; i <= 10; i++ {
-		if c := hit(fmt.Sprintf("2001:db8:cafe::%x", i)); c != http.StatusNotFound {
+		if c := hit(fmt.Sprintf("fd00:db8:cafe::%x", i)); c != http.StatusNotFound {
 			t.Fatalf("IPv6 /64 hit #%d expected 404, got %d", i, c)
 		}
 	}
-	if c := hit("2001:db8:cafe::ffff"); c != http.StatusTooManyRequests {
+	if c := hit("fd00:db8:cafe::ffff"); c != http.StatusTooManyRequests {
 		t.Fatalf("S5: 11th failure in same IPv6 /64 expected 429, got %d", c)
 	}
 }

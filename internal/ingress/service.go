@@ -86,6 +86,7 @@ type Service struct {
 	routes            atomic.Pointer[routeTable]
 	inboundStats      *InboundStatsRegistry
 	ingressProtoToken atomic.Value // 存储进程内随机字符串，供管理界面反代覆写受信任协议头
+	adminHTTPAddrVal  atomic.Value // 存储 ohmynet 管理界面实际监听地址（并发安全，支持动态绑定端口更新）
 
 	authCacheMu       sync.RWMutex
 	authCache         map[string]string      // secretID -> stored JSON (user + bcrypt hash, never plaintext password)
@@ -156,9 +157,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		verifyBasicAuthFn: verifyFn,
 		basicAuthHMACKey:  hmacKey,
 		inboundStats:      NewInboundStatsRegistry(),
-		certStore:   NewCertStore(nowFn),
-		lanChecker:  NewLANChecker(prefixFn, cfg.LANPrefixCacheTTL, nowFn),
-		rateLimiter: NewBasicAuthRateLimiter(nowFn),
+		certStore:         NewCertStore(nowFn),
+		lanChecker:        NewLANChecker(prefixFn, cfg.LANPrefixCacheTTL, nowFn),
+		rateLimiter:       NewBasicAuthRateLimiter(nowFn),
 		authCache:         make(map[string]string),
 		authVerifiedCache: make(map[[32]byte]time.Time),
 	}
@@ -180,6 +181,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		exact:     make(map[string]*compiledRoute),
 		wildcards: make(map[string]*compiledRoute),
 	})
+	svc.adminHTTPAddrVal.Store(strings.TrimSpace(cfg.AdminHTTPAddr))
 	if cfg.Reconciler != nil {
 		if err := cfg.Reconciler.Register(svc); err != nil {
 			return nil, fmt.Errorf("register %s module in reconciler: %w", ModuleName, err)
@@ -213,6 +215,24 @@ func (s *Service) Start(ctx context.Context) error {
 
 	s.applyListenersLocked(st)
 	return nil
+}
+
+// SetAdminHTTPAddr 动态设置 ohmynet 管理界面的实际监听地址（用于端口冲突校验与管理界面令牌注入校验）。
+func (s *Service) SetAdminHTTPAddr(addr string) {
+	if s == nil {
+		return
+	}
+	s.adminHTTPAddrVal.Store(strings.TrimSpace(addr))
+}
+
+func (s *Service) adminHTTPAddrValue() string {
+	if s == nil {
+		return ""
+	}
+	if v, ok := s.adminHTTPAddrVal.Load().(string); ok {
+		return v
+	}
+	return strings.TrimSpace(s.adminHTTPAddr)
 }
 
 // SetIngressProtoToken 注入进程内随机校验令牌，用于经本机 ingress 转发到管理界面时覆写受信任的接入协议头。
@@ -376,7 +396,7 @@ func (s *Service) GetSettings(_ context.Context) (Settings, error) {
 
 // UpdateSettings 校验、持久化并立即重新应用 ingress 监听配置（自动重启受影响的监听器）。
 func (s *Service) UpdateSettings(ctx context.Context, actor, ip string, in Settings) (*StatusResponse, error) {
-	validated, err := NormalizeAndValidateSettings(in, s.adminHTTPAddr)
+	validated, err := NormalizeAndValidateSettings(in, s.adminHTTPAddrValue())
 	if err != nil {
 		return nil, err
 	}
@@ -768,10 +788,11 @@ func (s *Service) DeleteRoute(ctx context.Context, actor, ip, id string) error {
 // 解析上游地址，若其指向 ohmynet 管理界面的监听地址（包括通配 0.0.0.0 / :: 对应本机所有地址），
 // 拒绝保存除非显式开启 allow_admin_ui=true。
 func (s *Service) checkAdminUIProtection(ctx context.Context, upstreamHost string, upstreamPort int) error {
-	if s.adminHTTPAddr == "" {
+	adminAddr := s.adminHTTPAddrValue()
+	if adminAddr == "" {
 		return nil
 	}
-	_, adminPort, err := parseAddrPort(s.adminHTTPAddr)
+	_, adminPort, err := parseAddrPort(adminAddr)
 	if err != nil || adminPort == 0 || upstreamPort != adminPort {
 		return nil
 	}
@@ -805,10 +826,11 @@ func (s *Service) checkAdminUIProtection(ctx context.Context, upstreamHost strin
 
 // isAdminUIAddr 判断给定目标 IP 与端口是否指向 ohmynet 管理界面监听地址（供保存时与拨号时复用，S10）。
 func (s *Service) isAdminUIAddr(ip netip.Addr, port int) bool {
-	if s.adminHTTPAddr == "" || !ip.IsValid() || port <= 0 {
+	adminAddr := s.adminHTTPAddrValue()
+	if adminAddr == "" || !ip.IsValid() || port <= 0 {
 		return false
 	}
-	adminHost, adminPort, err := parseAddrPort(s.adminHTTPAddr)
+	adminHost, adminPort, err := parseAddrPort(adminAddr)
 	if err != nil || adminPort == 0 || port != adminPort {
 		return false
 	}
@@ -961,7 +983,7 @@ func (t *adminTokenTransport) RoundTrip(req *http.Request) (*http.Response, erro
 
 	proto, hasProto := req.Context().Value(ingressAdminProtoCtxKey{}).(string)
 	tok := t.svc.ingressProtoTokenValue()
-	if hasProto && proto != "" && tok != "" && t.svc.adminHTTPAddr != "" {
+	if hasProto && proto != "" && tok != "" && t.svc.adminHTTPAddrValue() != "" {
 		out := req.Clone(req.Context())
 		out.Header.Set(streamguard.HeaderIngressProto, proto)
 		out.Header.Set(streamguard.HeaderIngressToken, tok)

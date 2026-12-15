@@ -18,6 +18,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
@@ -947,5 +948,105 @@ func TestSettingsValidationAndHTTPRBAC(t *testing.T) {
 	w2 := doReq(http.MethodPost, "/api/netdiag/run", adminRes.Token, "")
 	if w2.Code != http.StatusTooManyRequests || w2.Header().Get("Retry-After") == "" {
 		t.Fatalf("expected 429 with Retry-After on immediate second run, got %d headers=%v", w2.Code, w2.Header())
+	}
+}
+
+func TestLoadSettingsUpgradePreservesValidFieldsWhenEchoInvalid(t *testing.T) {
+	t.Parallel()
+	app := pbtest.NewApp(t)
+
+	// 模拟旧版合法保存但包含被新规则拒绝的回显源（私网字面量与 localhost）的配置。
+	legacy := netdiag.Settings{
+		EchoSourcesV4: []string{
+			"https://a.example.com/ip",
+			"https://b.example.com/ip",
+			"https://c.example.com/ip",
+			"https://192.168.1.1/ip",
+		},
+		EchoSourcesV6: []string{
+			"https://a6.example.com/ip",
+			"https://localhost/ip",
+		},
+		DNSUpstreams:    []string{"203.0.113.53:53"},
+		IntervalMinutes: 15,
+		Link: &netdiag.LinkSettings{
+			Enabled:      true,
+			ProxyURL:     "http://127.0.0.1:7890",
+			WindowRounds: 10,
+			Notify:       false,
+		},
+	}
+	if err := settings.Set(app, netdiag.SettingsKey, legacy); err != nil {
+		t.Fatalf("seed legacy settings: %v", err)
+	}
+
+	got, warns, err := netdiag.LoadSettings(app)
+	if err != nil {
+		t.Fatalf("LoadSettings failed: %v", err)
+	}
+	if len(warns) == 0 {
+		t.Fatalf("expected non-empty warnings when invalid echo URLs are stripped, got none")
+	}
+	// 非回显字段必须完整保留，不得被静默重置为默认值。
+	if got.IntervalMinutes != 15 {
+		t.Fatalf("IntervalMinutes lost on upgrade: got %d want 15", got.IntervalMinutes)
+	}
+	if len(got.DNSUpstreams) != 1 || got.DNSUpstreams[0] != "203.0.113.53:53" {
+		t.Fatalf("DNSUpstreams lost on upgrade: got %v", got.DNSUpstreams)
+	}
+	if got.Link == nil || !got.Link.Enabled || got.Link.ProxyURL != "http://127.0.0.1:7890" || got.Link.WindowRounds != 10 || got.Link.Notify {
+		t.Fatalf("Link settings lost on upgrade: got %+v", got.Link)
+	}
+	// V4 剩余 3 条合规源满足下限，仅剔除不合规条目。
+	if len(got.EchoSourcesV4) != 3 {
+		t.Fatalf("expected 3 kept V4 echo sources, got %v", got.EchoSourcesV4)
+	}
+	for _, u := range got.EchoSourcesV4 {
+		if strings.Contains(u, "192.168.1.1") {
+			t.Fatalf("disallowed V4 echo URL was not stripped: %v", got.EchoSourcesV4)
+		}
+	}
+	// V6 仅剩 1 条合规源，保留该条并补齐至最小条数，剔除 localhost。
+	if len(got.EchoSourcesV6) < netdiag.MinEchoSourcesV6 {
+		t.Fatalf("expected at least %d V6 echo sources, got %v", netdiag.MinEchoSourcesV6, got.EchoSourcesV6)
+	}
+	hasKeptV6 := false
+	for _, u := range got.EchoSourcesV6 {
+		if strings.Contains(u, "localhost") {
+			t.Fatalf("disallowed V6 echo URL was not stripped: %v", got.EchoSourcesV6)
+		}
+		if u == "https://a6.example.com/ip" {
+			hasKeptV6 = true
+		}
+	}
+	if !hasKeptV6 {
+		t.Fatalf("valid V6 echo URL should be preserved, got %v", got.EchoSourcesV6)
+	}
+
+	// 全部字段损坏时也不得静默返回 nil 告警，必须返回可见告警且产出有效配置。
+	broken := netdiag.Settings{
+		EchoSourcesV4:   []string{"https://localhost/ip"},
+		EchoSourcesV6:   []string{"https://192.0.2.1/ip"},
+		DNSUpstreams:    []string{"not-an-ip.example.com"},
+		IntervalMinutes: 1,
+		Link: &netdiag.LinkSettings{
+			Enabled:      true,
+			ProxyURL:     "http://example.com:8080",
+			WindowRounds: 999,
+			Notify:       true,
+		},
+	}
+	if err := settings.Set(app, netdiag.SettingsKey, broken); err != nil {
+		t.Fatalf("seed broken settings: %v", err)
+	}
+	gotBroken, warnsBroken, err := netdiag.LoadSettings(app)
+	if err != nil {
+		t.Fatalf("LoadSettings(broken) failed: %v", err)
+	}
+	if len(warnsBroken) == 0 {
+		t.Fatalf("expected visible warnings when persisted settings are invalid, got empty")
+	}
+	if _, _, vErr := netdiag.ValidateAndNormalizeSettings(gotBroken); vErr != nil {
+		t.Fatalf("sanitized settings must be valid, got err: %v", vErr)
 	}
 }

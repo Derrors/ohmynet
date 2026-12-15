@@ -1134,6 +1134,7 @@ export interface DeviceSubscriptionListResponse {
   deployed_groups: string[];
   default_template: string;
   forbidden_template_keys: string[];
+  via_ingress?: boolean;
 }
 
 export interface DeviceLinkedSubscriptionDTO {
@@ -1230,4 +1231,36 @@ export async function listDeviceLinkedSubscriptions(
  */
 export function buildDeviceSubURL(token: string): string {
   return `${window.location.origin}/sub/${encodeURIComponent(token)}`;
+}
+
+export type SubAccessIssue = "loopback" | "ingress" | null;
+
+/**
+ * 判断当前访问方式下生成的 /sub/{token} 链接是否无法被局域网设备直接使用：
+ * 经内置 ingress 或 HTTPS 访问时会被服务端 403 拒绝；经回环地址访问时局域网设备无法连通。
+ */
+export function detectSubAccessIssue(
+  loc: Pick<Location, "protocol" | "hostname">,
+  viaIngress?: boolean,
+): SubAccessIssue {
+  if (viaIngress === true || loc.protocol === "https:") {
+    return "ingress";
+  }
+  const host = loc.hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[/, "")
+    .replace(/\]$/, "")
+    .replace(/\.$/, "");
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "::1" ||
+    host === "0.0.0.0" ||
+    host === "::" ||
+    /^127(?:\.\d{1,3}){3}$/.test(host)
+  ) {
+    return "loopback";
+  }
+  return null;
 }

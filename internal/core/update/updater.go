@@ -57,10 +57,10 @@ type Updater struct {
 	GetEUID                func() int
 	IsInContainer          func() bool
 	FreeSpaceFn            func(string) (uint64, error)
-	HealthTimeout        time.Duration
-	DataLockTimeout      time.Duration
-	RollbackStopTimeout  time.Duration
-	RollbackStartTimeout time.Duration
+	HealthTimeout          time.Duration
+	DataLockTimeout        time.Duration
+	RollbackStopTimeout    time.Duration
+	RollbackStartTimeout   time.Duration
 
 	// restoreSnapshotFn 仅用于单元测试拦截或注入快照恢复错误，生产默认 nil（走 restoreSnapshotLocked）。
 	restoreSnapshotFn func(dataDir, snapshotID string) (RestoreOutcome, error)

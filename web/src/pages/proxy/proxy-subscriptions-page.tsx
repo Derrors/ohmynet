@@ -24,6 +24,7 @@ import {
   buildDeviceSubURL,
   createDeviceSubscription,
   deleteDeviceSubscription,
+  detectSubAccessIssue,
   listDeviceSubscriptions,
   previewDeviceSubscription,
   rotateDeviceSubscription,
@@ -373,9 +374,29 @@ export function ProxySubscriptionsPage() {
 
   const revealedUrl = revealed ? buildDeviceSubURL(revealed.token) : "";
   const isSaving = createMut.isPending || updateMut.isPending;
+  const subAccessIssue = detectSubAccessIssue(
+    window.location,
+    data?.via_ingress,
+  );
+  const subAccessWarning =
+    subAccessIssue === "ingress"
+      ? t("proxy.subscriptions.unusableIngressWarning")
+      : subAccessIssue === "loopback"
+        ? t("proxy.subscriptions.unusableLoopbackWarning")
+        : "";
 
   return (
     <div className="space-y-4">
+      {subAccessWarning && (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-xl border border-amber-500/50 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-200"
+        >
+          <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
+          <span>{subAccessWarning}</span>
+        </div>
+      )}
+
       {/* 状态提示条：非 full / 尚未 Apply / A3 漂移 */}
       {data && data.proxy_mode !== "full" && (
         <Card className="border-amber-500/50 bg-amber-500/5">
@@ -907,6 +928,13 @@ export function ProxySubscriptionsPage() {
               <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
               <span>{t("proxy.subscriptions.tokenModal.onceWarning")}</span>
             </div>
+
+            {subAccessWarning && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-200">
+                <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
+                <span>{subAccessWarning}</span>
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <Label htmlFor="revealed-sub-url">

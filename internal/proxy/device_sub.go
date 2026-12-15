@@ -20,6 +20,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/redact"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -126,6 +127,7 @@ type DeviceSubscriptionListResponse struct {
 	DeployedGroups        []string                `json:"deployed_groups"`
 	DefaultTemplate       string                  `json:"default_template"`
 	ForbiddenTemplateKeys []string                `json:"forbidden_template_keys"`
+	ViaIngress            bool                    `json:"via_ingress,omitempty"`
 }
 
 // DeviceLinkedSubscriptionDTO 为设备页展示的最小非敏感订阅摘要（§5）。
@@ -907,16 +909,28 @@ func (s *Service) PreviewDeviceSubscription(ctx context.Context, subID string, o
 // 公开订阅下发 GET /sub/{token}（§3.4 / D6 / D7 / A3 / A4）
 // -----------------------------------------------------------------------------
 
+func (s *Service) isViaIngressRequest(r *http.Request) bool {
+	var tok string
+	if s.console != nil && s.console.logGuard != nil {
+		tok = s.console.logGuard.IngressToken()
+	}
+	return streamguard.IsViaIngress(r, tok)
+}
+
 // ServeSubInvalidPath 处理发往 /sub/* 的非规范路径（如 /sub/<t>/extra、/SUB/<t>、/%73ub/<t>、/sub%2F<t>）：
-// 本机转发或非直连对端在解析与限速前直接拒绝；其余直连来源计入失败限速并返回与未知 token 相同的 404。
+// 先做零系统调用的基础对端检查与封禁检查，再做实时网卡与局域网判据校验；
+// 其余直连局域网来源计入失败限速并返回与未知 token 相同的 404。
 func (s *Service) ServeSubInvalidPath(w http.ResponseWriter, r *http.Request) {
 	now := s.now().UTC()
-	if s.rejectIfNonDirectSubPeer(w, r, now) {
+	peerAddr, clientIP, ok := s.parseDirectSubPeer(w, r, now)
+	if !ok {
 		return
 	}
-	clientIP := extractDirectRemoteIP(r)
 	if banned, retryAfter := s.subLimit.isBanned(clientIP, now); banned {
 		writeSubRateLimited(w, retryAfter)
+		return
+	}
+	if !s.verifyDirectLANSubPeer(w, peerAddr, now) {
 		return
 	}
 	if newlyBanned, retryAfter := s.subLimit.recordFailure(clientIP, now); newlyBanned {
@@ -927,19 +941,22 @@ func (s *Service) ServeSubInvalidPath(w http.ResponseWriter, r *http.Request) {
 }
 
 // ServeDeviceSubscription 处理 GET /sub/{token}：
-//   - 仅接受局域网设备直连：TCP 对端为回环、本机任一网卡实时地址或非有效 IP（含进程内转发）时一律 403 拒绝，
+//   - 仅接受局域网设备直连：TCP 对端为回环、本机任一网卡实时地址、非有效 IP 或非局域网地址时一律 403 拒绝，
 //     不解析 token、不计入失败限速，并按来源去重告警；绝不读取 X-Forwarded-* 等客户端可控头；
+//   - 已封禁来源在枚举网卡前即返回 429，降低高并发探测对系统的负担；
 //   - 未知、禁用、非 full 模式或无已部署记录一律返回逐字节相同的 404，并计入每 IP 10次/分 -> 429 持续 10 分钟的限速；
 //   - 绝不在任何日志、审计或错误中记录 token 明文。
 func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request, rawToken string) {
 	now := s.now().UTC()
-	if s.rejectIfNonDirectSubPeer(w, r, now) {
+	peerAddr, clientIP, ok := s.parseDirectSubPeer(w, r, now)
+	if !ok {
 		return
 	}
-	clientIP := extractDirectRemoteIP(r)
-
 	if banned, retryAfter := s.subLimit.isBanned(clientIP, now); banned {
 		writeSubRateLimited(w, retryAfter)
+		return
+	}
+	if !s.verifyDirectLANSubPeer(w, peerAddr, now) {
 		return
 	}
 
@@ -1131,39 +1148,44 @@ func writeSubForbiddenDirectOnly(w http.ResponseWriter) {
 	_, _ = w.Write(subForbiddenDirectOnlyBody)
 }
 
-// rejectIfNonDirectSubPeer 仅依据 TCP RemoteAddr 判定请求是否来自本机或非直连转发路径。
-// 不读取任何 X-Forwarded-* 头；命中时返回 403、跳过 token 解析与失败限速，并写入去重告警日志。
-func (s *Service) rejectIfNonDirectSubPeer(w http.ResponseWriter, r *http.Request, now time.Time) bool {
+// parseDirectSubPeer 仅依据 TCP RemoteAddr 解析并执行零系统调用的基础拒绝（空/非 IP、回环与未指定地址）。
+// 绝不读取任何 X-Forwarded-* 头；命中时返回 403、跳过 token 解析与失败限速，并写入去重告警日志。
+func (s *Service) parseDirectSubPeer(w http.ResponseWriter, r *http.Request, now time.Time) (netip.Addr, string, bool) {
 	peerRaw := extractDirectRemoteIP(r)
 	addr, err := netip.ParseAddr(peerRaw)
 	if err != nil || !addr.IsValid() {
 		s.logRejectedSubPeer(peerRaw, "non_tcp_or_missing_peer", nil, now)
 		writeSubForbiddenDirectOnly(w)
-		return true
+		return netip.Addr{}, "", false
 	}
 	norm := addr.Unmap()
-	if norm.Zone() != "" {
-		norm = norm.WithZone("")
-	}
-	if norm.IsLoopback() || norm.IsUnspecified() {
-		s.logRejectedSubPeer(norm.String(), "loopback_or_unspecified", nil, now)
+	bare := norm.WithZone("")
+	if bare.IsLoopback() || bare.IsUnspecified() {
+		s.logRejectedSubPeer(bare.String(), "loopback_or_unspecified", nil, now)
 		writeSubForbiddenDirectOnly(w)
-		return true
+		return netip.Addr{}, "", false
 	}
-	if s.netMgr != nil {
-		isLocal, lookupErr := s.netMgr.IsLocalHostIP(norm)
-		if lookupErr != nil {
-			s.logRejectedSubPeer(norm.String(), "local_interface_lookup_failed", lookupErr, now)
-			writeSubForbiddenDirectOnly(w)
-			return true
-		}
-		if isLocal {
-			s.logRejectedSubPeer(norm.String(), "local_interface_ip", nil, now)
-			writeSubForbiddenDirectOnly(w)
-			return true
-		}
+	return norm, peerRaw, true
+}
+
+// verifyDirectLANSubPeer 基于实时网卡信息校验对端为非本机且合法的局域网直连设备；
+// netMgr 不可用、网卡读取失败、命中本机任一网卡地址（链路本地按 zone 比较）或非局域网地址时均闭环返回 403。
+func (s *Service) verifyDirectLANSubPeer(w http.ResponseWriter, addr netip.Addr, now time.Time) bool {
+	if s.netMgr == nil {
+		s.logRejectedSubPeer(addr.String(), "local_interface_lookup_failed", errors.New("netx manager unavailable"), now)
+		writeSubForbiddenDirectOnly(w)
+		return false
 	}
-	return false
+	allowed, reason, lookupErr := s.netMgr.CheckDirectLANPeer(addr)
+	if lookupErr != nil || !allowed {
+		if reason == "" {
+			reason = "non_lan_peer"
+		}
+		s.logRejectedSubPeer(addr.String(), reason, lookupErr, now)
+		writeSubForbiddenDirectOnly(w)
+		return false
+	}
+	return true
 }
 
 func (s *Service) logRejectedSubPeer(peerKey, reason string, lookupErr error, now time.Time) {

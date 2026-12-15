@@ -7,7 +7,7 @@ ohmynet 提供两种功能完全一致的部署方式：
 | **`install.sh`（原生二进制 + systemd 系统服务）** | Debian / Ubuntu / 常规 Linux 主机与 NAS | `sudo ohmynet update apply`（Ed25519 签名自更新，支持自动回滚） |
 | **Docker Compose（`network_mode: host`）** | 习惯容器化运维的 NAS / Linux 主机 | 更换 `ghcr.io/derrors/ohmynet:<version>` 镜像标签并重建容器 |
 
-> 安全默认：两种部署方式默认均仅监听 `127.0.0.1:8787`。如需监听局域网地址（例如 `192.168.1.10:8787`），首次初始化时必须凭 `setup.token` 完成管理员创建，详见「[首次设置保护](#3-首次设置保护setuptoken)」。
+> 安全默认：两种部署方式默认均仅监听 `127.0.0.1:8787`。**默认仅监听 `127.0.0.1` 时按设备订阅 `/sub/{token}` 不可用**（`/sub` 仅接受局域网设备直连，且会拒绝本机回环或经 ingress/反代转发的请求）；如需在局域网内使用管理界面或 `/sub` 设备订阅，请将控制面监听绑定到局域网地址（例如 `192.168.1.10:8787`），首次初始化时必须凭 `setup.token` 完成管理员创建，详见「[首次设置保护](#3-首次设置保护setuptoken)」。
 >
 > 实时流与反代提示：ohmynet 控制面的 WebSocket / SSE 同源校验以服务端实际协议为准，不信任外部 `X-Forwarded-Proto`。**若在 ohmynet 前方套用外部 TLS 反向代理（外部终止 TLS 后以 HTTP 转发），实时流量推送、控制台日志与隧道日志流将被同源校验拒绝**；如需经 HTTPS 访问控制面，请使用内置 `ingress` 模块。
 

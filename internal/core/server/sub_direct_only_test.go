@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -32,27 +33,48 @@ import (
 )
 
 type mutableSubTestSysNet struct {
-	mu    sync.RWMutex
-	addrs []netx.IPAddrInfo
+	mu         sync.RWMutex
+	addrs      []netx.IPAddrInfo
+	addrsCalls int
+	addrsErr   error
 }
 
 func (s *mutableSubTestSysNet) Links() ([]netx.LinkInfo, error) {
 	return []netx.LinkInfo{
 		{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true},
 		{Index: 2, Name: "eth0", Type: "device", HardwareAddr: "02:00:00:00:00:10", IsUp: true},
+		{Index: 3, Name: "docker0", Type: "bridge", HardwareAddr: "02:00:00:00:00:20", IsUp: true},
 	}, nil
 }
 
 func (s *mutableSubTestSysNet) Addrs(linkName string) ([]netx.IPAddrInfo, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]netx.IPAddrInfo, 0, len(s.addrs))
-	for _, a := range s.addrs {
+	s.mu.Lock()
+	s.addrsCalls++
+	err := s.addrsErr
+	addrs := append([]netx.IPAddrInfo(nil), s.addrs...)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netx.IPAddrInfo, 0, len(addrs))
+	for _, a := range addrs {
 		if linkName == "" || a.LinkName == linkName {
 			out = append(out, a)
 		}
 	}
 	return out, nil
+}
+
+func (s *mutableSubTestSysNet) AddrsCallCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.addrsCalls
+}
+
+func (s *mutableSubTestSysNet) SetAddrsErr(err error) {
+	s.mu.Lock()
+	s.addrsErr = err
+	s.mu.Unlock()
 }
 
 func (s *mutableSubTestSysNet) SetAddrs(addrs []netx.IPAddrInfo) {
@@ -204,6 +226,7 @@ func TestSubForwardedViaIngressRejectedAndNoTokenLeak(t *testing.T) {
 
 	adminSrv := httptest.NewServer(wrapped)
 	defer adminSrv.Close()
+	svcs.Ingress.SetAdminHTTPAddr(adminSrv.Listener.Addr().String())
 
 	// 先触发一条金丝雀请求确保 PocketBase _logs 落库活跃，防止空表误通过。
 	_, adminTok := createStreamTestUserWithToken(t, app, "sub-ingress-admin@example.com", "admin")
@@ -360,6 +383,40 @@ func TestSubForwardedViaIngressRejectedAndNoTokenLeak(t *testing.T) {
 			t.Fatalf("token sentinel %q leaked into audit_logs", sentinel)
 		}
 	}
+
+	// 经 ingress 访问订阅管理列表应返回 via_ingress=true；直连管理监听则返回 via_ingress=false。
+	listPath := "/api/proxy/instances/" + sub.Instance + "/device-subscriptions"
+	ingListReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+hostPort+listPath, nil)
+	ingListReq.Header.Set("Authorization", "Bearer "+adminTok)
+	ingListResp, err := httpsClient.Do(ingListReq)
+	if err != nil {
+		t.Fatalf("GET device-subscriptions via ingress: %v", err)
+	}
+	var ingListOut proxy.DeviceSubscriptionListResponse
+	if err := json.NewDecoder(ingListResp.Body).Decode(&ingListOut); err != nil {
+		_ = ingListResp.Body.Close()
+		t.Fatalf("decode ingress list response: %v", err)
+	}
+	_ = ingListResp.Body.Close()
+	if ingListResp.StatusCode != http.StatusOK || !ingListOut.ViaIngress {
+		t.Fatalf("expected 200 and via_ingress=true via ingress, got status=%d via_ingress=%v", ingListResp.StatusCode, ingListOut.ViaIngress)
+	}
+
+	directListReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, adminSrv.URL+listPath, nil)
+	directListReq.Header.Set("Authorization", "Bearer "+adminTok)
+	directListResp, err := adminSrv.Client().Do(directListReq)
+	if err != nil {
+		t.Fatalf("GET device-subscriptions direct: %v", err)
+	}
+	var directListOut proxy.DeviceSubscriptionListResponse
+	if err := json.NewDecoder(directListResp.Body).Decode(&directListOut); err != nil {
+		_ = directListResp.Body.Close()
+		t.Fatalf("decode direct list response: %v", err)
+	}
+	_ = directListResp.Body.Close()
+	if directListResp.StatusCode != http.StatusOK || directListOut.ViaIngress {
+		t.Fatalf("expected 200 and via_ingress=false direct, got status=%d via_ingress=%v", directListResp.StatusCode, directListOut.ViaIngress)
+	}
 }
 
 // TestSubDirectLANWorksAndLocalInterfaceOrForgedXFFHandled 验证：
@@ -471,5 +528,86 @@ func TestSubDirectLANWorksAndLocalInterfaceOrForgedXFFHandled(t *testing.T) {
 
 	if strings.Contains(logBuf.String(), sub.Token) || strings.Contains(logBuf.String(), "INVALID_LOCAL_PATH_TOK") {
 		t.Fatalf("logs leaked subscription token")
+	}
+}
+
+// TestSubDirectLANCriteriaZoneAndBanOrder 验证 /sub 的局域网判据、链路本地 zone 比较、
+// 网卡失败闭环拒绝以及先查封禁再枚举网卡的顺序。
+func TestSubDirectLANCriteriaZoneAndBanOrder(t *testing.T) {
+	t.Parallel()
+	sys := &mutableSubTestSysNet{
+		addrs: []netx.IPAddrInfo{
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:1::10"), PrefixLen: 64, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("fe80::10"), PrefixLen: 64, Scope: 0x20},
+			{LinkIndex: 3, LinkName: "docker0", IP: netip.MustParseAddr("fe80::42"), PrefixLen: 64, Scope: 0x20},
+		},
+	}
+	_, svcs, wrapped, _, sub := setupSubDirectTestEnv(t, sys)
+
+	doReq := func(path, remoteAddr string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		wrapped.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. 不在本机在链前缀内的公网 IPv6 与公网 IPv4 对端一律 403 拒绝且不污染限速器。
+	for _, peer := range []string{"[2001:db8:99::50]:40001", "203.0.113.50:40002"} {
+		if rec := doReq("/sub/"+sub.Token, peer); rec.Code != http.StatusForbidden {
+			t.Fatalf("non-LAN public peer %q expected 403, got %d body=%q", peer, rec.Code, rec.Body.String())
+		}
+	}
+	if keys := svcs.Proxy.SubRateLimiterKeyCount(); keys != 0 {
+		t.Fatalf("non-LAN rejections must not enter rate limiter, got %d keys", keys)
+	}
+
+	// 2. 落在本机网卡在链前缀（2001:db8:1::/64）内的全局 IPv6 局域网设备放行。
+	if rec := doReq("/sub/"+sub.Token, "[2001:db8:1::50]:40003"); rec.Code != http.StatusOK {
+		t.Fatalf("on-link global IPv6 LAN peer expected 200, got %d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// 3. IPv6 ULA（fc00::/7）局域网设备放行。
+	if rec := doReq("/sub/"+sub.Token, "[fd00:db8::50]:40004"); rec.Code != http.StatusOK {
+		t.Fatalf("ULA IPv6 LAN peer expected 200, got %d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// 4. 链路本地 IPv6 按 zone 比较：eth0 对端 fe80::42%eth0 与 docker0 的 fe80::42 不冲突应放行；
+	//    而命中同网卡 zone 的 fe80::42%docker0 或 fe80::10%eth0 视为本机地址返回 403。
+	if rec := doReq("/sub/"+sub.Token, "[fe80::42%eth0]:40005"); rec.Code != http.StatusOK {
+		t.Fatalf("link-local peer fe80::42%%eth0 must not collide with docker0 fe80::42, expected 200 got %d body=%q", rec.Code, rec.Body.String())
+	}
+	for _, localLL := range []string{"[fe80::42%docker0]:40006", "[fe80::10%eth0]:40007"} {
+		if rec := doReq("/sub/"+sub.Token, localLL); rec.Code != http.StatusForbidden {
+			t.Fatalf("local link-local peer %q expected 403, got %d", localLL, rec.Code)
+		}
+	}
+
+	// 5. 网卡枚举失败时必须闭环拒绝（403）。
+	sys.SetAddrsErr(errors.New("simulated netlink failure"))
+	if rec := doReq("/sub/"+sub.Token, "192.168.1.50:40008"); rec.Code != http.StatusForbidden {
+		t.Fatalf("interface lookup failure expected 403, got %d", rec.Code)
+	}
+	sys.SetAddrsErr(nil)
+
+	// 6. 先检查封禁再枚举网卡：被封禁来源的后续请求直接 429 且不再调用 sys.Addrs。
+	for i := 1; i <= 11; i++ {
+		rec := doReq("/sub/ban-order-bad-tok", "192.168.1.88:40009")
+		if i <= 10 && rec.Code != http.StatusNotFound {
+			t.Fatalf("ban warmup #%d expected 404, got %d", i, rec.Code)
+		}
+		if i == 11 && rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("ban trigger #11 expected 429, got %d", rec.Code)
+		}
+	}
+	callsBefore := sys.AddrsCallCount()
+	for i := 0; i < 5; i++ {
+		if rec := doReq("/sub/ban-order-bad-tok", "192.168.1.88:40009"); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("banned request #%d expected 429, got %d", i, rec.Code)
+		}
+	}
+	if callsAfter := sys.AddrsCallCount(); callsAfter != callsBefore {
+		t.Fatalf("banned requests must not enumerate NICs: Addrs calls went %d -> %d", callsBefore, callsAfter)
 	}
 }

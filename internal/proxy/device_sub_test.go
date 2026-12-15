@@ -451,10 +451,10 @@ func TestSubRateLimiterBoundedKeysAndInvalidInput(t *testing.T) {
 	t.Parallel()
 	h := newConsoleTestHarness(t)
 
-	// 发送 4500 个不同来源 IP 的失败请求，验证限速器键数严格受上限 4096 约束（§6 #9）
+	// 发送 4500 个不同局域网来源 IP 的失败请求，验证限速器键数严格受上限 4096 约束（§6 #9）
 	for i := 0; i < 4500; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/sub/unknown-token", nil)
-		req.RemoteAddr = fmt.Sprintf("198.51.%d.%d:12345", (i/250)%250, (i%250)+1)
+		req.RemoteAddr = fmt.Sprintf("10.%d.%d.%d:12345", (i/62500)%250, (i/250)%250, (i%250)+1)
 		rec := httptest.NewRecorder()
 		h.svc.ServeDeviceSubscription(rec, req, "unknown-token")
 		if rec.Code != http.StatusNotFound {
@@ -465,10 +465,10 @@ func TestSubRateLimiterBoundedKeysAndInvalidInput(t *testing.T) {
 		t.Fatalf("rate limiter key count exceeded 4096 cap: %d", cnt)
 	}
 
-	// 同一个 IP 连续 10 次失败均为 404，第 11 次返回 429 并持续生效
+	// 同一个局域网 IP 连续 10 次失败均为 404，第 11 次返回 429 并持续生效
 	for i := 1; i <= 11; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/sub/bad-tok", nil)
-		req.RemoteAddr = "192.0.2.99:55555"
+		req.RemoteAddr = "192.168.1.99:55555"
 		rec := httptest.NewRecorder()
 		h.svc.ServeDeviceSubscription(rec, req, "bad-tok")
 		if i <= 10 && rec.Code != http.StatusNotFound {
@@ -477,6 +477,27 @@ func TestSubRateLimiterBoundedKeysAndInvalidInput(t *testing.T) {
 		if i == 11 && rec.Code != http.StatusTooManyRequests {
 			t.Fatalf("fail #11 expected 429, got %d", rec.Code)
 		}
+	}
+
+	// 未注入 NetMgr 时必须闭环拒绝（403），且不污染限速器。
+	noNetSvc, err := proxy.NewService(proxy.ServiceConfig{
+		App:       h.app,
+		MasterKey: h.masterKey,
+		Audit:     h.auditSvc,
+	})
+	if err != nil {
+		t.Fatalf("new proxy service without netMgr: %v", err)
+	}
+	t.Cleanup(noNetSvc.Stop)
+	noNetReq := httptest.NewRequest(http.MethodGet, "/sub/unknown-token", nil)
+	noNetReq.RemoteAddr = "192.168.1.99:55555"
+	noNetRec := httptest.NewRecorder()
+	noNetSvc.ServeDeviceSubscription(noNetRec, noNetReq, "unknown-token")
+	if noNetRec.Code != http.StatusForbidden {
+		t.Fatalf("nil NetMgr expected 403 fail-closed, got %d", noNetRec.Code)
+	}
+	if noNetSvc.SubRateLimiterKeyCount() != 0 {
+		t.Fatalf("nil NetMgr rejection must not record into rate limiter")
 	}
 
 	// 确认禁用/非存在路径校验

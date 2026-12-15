@@ -73,7 +73,7 @@
 
 ## Quick Start
 
-You need a Linux machine or NAS (`amd64` or `arm64`). Management listens on `127.0.0.1:8787` by default.
+You need a Linux machine or NAS (`amd64` or `arm64`). Management listens on `127.0.0.1:8787` by default. To let LAN devices fetch per-device `/sub/{token}` subscriptions, bind the management listener to a LAN address (for example `--listen 192.168.1.10:8787` or `--http 192.168.1.10:8787`); `/sub` cannot be used when listening on `127.0.0.1` alone.
 
 ### 1. Install and start
 

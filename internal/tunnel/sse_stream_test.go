@@ -186,7 +186,8 @@ func TestTunnelLogSSEDisconnectsStalledPeerAndReleasesSlot(t *testing.T) {
 		t.Fatalf("issue ticket: %v", err)
 	}
 
-	rawConn, err := net.DialTimeout("tcp4", ln.Addr().String(), 2*time.Second)
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	rawConn, err := dialer.DialContext(context.Background(), "tcp4", ln.Addr().String())
 	if err != nil {
 		t.Fatalf("dial SSE server: %v", err)
 	}

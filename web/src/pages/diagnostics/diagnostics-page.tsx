@@ -511,15 +511,50 @@ export function DiagnosticsPage() {
               </div>
             </div>
 
-            {(settingsWarnings.length > 0 || hasDraftPlaintextHTTP) && (
-              <div
-                role="alert"
-                className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 flex items-start gap-3 text-sm text-amber-700 dark:text-amber-300"
-              >
-                <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
-                <span>{t("diagnostics.settings.plaintextWarning")}</span>
-              </div>
-            )}
+            {(() => {
+              const alertMsgs: string[] = [];
+              const hasPlaintext =
+                hasDraftPlaintextHTTP ||
+                settingsWarnings.some((w) =>
+                  w.endsWith("_uses_plaintext_http"),
+                );
+              const hasEchoSanitized = settingsWarnings.some(
+                (w) =>
+                  w.endsWith("_invalid_stripped") ||
+                  w.endsWith("_defaults_filled"),
+              );
+              const hasOtherFallback = settingsWarnings.some(
+                (w) =>
+                  !w.endsWith("_uses_plaintext_http") &&
+                  !w.endsWith("_invalid_stripped") &&
+                  !w.endsWith("_defaults_filled"),
+              );
+              if (hasPlaintext) {
+                alertMsgs.push(t("diagnostics.settings.plaintextWarning"));
+              }
+              if (hasEchoSanitized) {
+                alertMsgs.push(
+                  t("diagnostics.settings.echoSourcesSanitizedWarning"),
+                );
+              }
+              if (hasOtherFallback) {
+                alertMsgs.push(t("diagnostics.settings.fallbackWarning"));
+              }
+              if (alertMsgs.length === 0) return null;
+              return (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 flex items-start gap-3 text-sm text-amber-700 dark:text-amber-300"
+                >
+                  <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    {alertMsgs.map((msg) => (
+                      <div key={msg}>{msg}</div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-2">
