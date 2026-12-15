@@ -3,12 +3,17 @@
 package netdiag
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/netx/ipclass"
@@ -185,24 +190,25 @@ func validateSingleEchoURL(field, raw string) (string, bool, error) {
 	if s == "" {
 		return "", false, fmt.Errorf("%w: %s contains empty URL", ErrInvalidSettings, field)
 	}
+	safeURL := redact.StringURLs(s)
 	u, err := url.Parse(s)
 	if err != nil || u.Host == "" {
-		return "", false, fmt.Errorf("%w: %s has invalid URL %q", ErrInvalidSettings, field, s)
+		return "", false, fmt.Errorf("%w: %s has invalid URL %q", ErrInvalidSettings, field, safeURL)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && scheme != "http" {
-		return "", false, fmt.Errorf("%w: %s URL %q must use https:// or http://", ErrInvalidSettings, field, s)
+		return "", false, fmt.Errorf("%w: %s URL %q must use https:// or http://", ErrInvalidSettings, field, safeURL)
 	}
 	if u.User != nil {
-		return "", false, fmt.Errorf("%w: %s URL %q must not embed credentials", ErrInvalidSettings, field, s)
+		return "", false, fmt.Errorf("%w: %s URL %q must not embed credentials", ErrInvalidSettings, field, safeURL)
 	}
 	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
 	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return "", false, fmt.Errorf("%w: %s URL %q targets disallowed local host", ErrInvalidSettings, field, s)
+		return "", false, fmt.Errorf("%w: %s URL %q targets disallowed local host", ErrInvalidSettings, field, safeURL)
 	}
 	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
 		if checkErr := ipclass.CheckPublic(ip); checkErr != nil {
-			return "", false, fmt.Errorf("%w: %s URL %q targets disallowed IP: %v", ErrInvalidSettings, field, s, checkErr)
+			return "", false, fmt.Errorf("%w: %s URL %q targets disallowed IP: %v", ErrInvalidSettings, field, safeURL, checkErr)
 		}
 	}
 	return s, scheme == "http", nil
@@ -368,28 +374,82 @@ func sanitizeLoadedSettings(stored Settings) (Settings, []string) {
 	return recovered, warns
 }
 
+var (
+	settingsWarnMu    sync.Mutex
+	settingsWarnState = make(map[string]string)
+)
+
+const maxSettingsWarnScopes = 128
+
+func settingsWarnScope(app core.App) string {
+	if app == nil {
+		return ""
+	}
+	if dir := strings.TrimSpace(app.DataDir()); dir != "" {
+		return dir
+	}
+	return fmt.Sprintf("%p", app)
+}
+
+func settingsSanitizeSignature(stored Settings, warns []string) string {
+	raw, _ := json.Marshal(struct {
+		Settings Settings `json:"s"`
+		Warns    []string `json:"w"`
+	}{Settings: stored, Warns: warns})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:16])
+}
+
+func shouldLogSettingsSanitizeWarn(scope, sig string) bool {
+	settingsWarnMu.Lock()
+	defer settingsWarnMu.Unlock()
+	if prev, ok := settingsWarnState[scope]; ok && prev == sig {
+		return false
+	}
+	if len(settingsWarnState) >= maxSettingsWarnScopes {
+		clear(settingsWarnState)
+	}
+	settingsWarnState[scope] = sig
+	return true
+}
+
+func clearSettingsSanitizeWarn(scope string) {
+	settingsWarnMu.Lock()
+	delete(settingsWarnState, scope)
+	settingsWarnMu.Unlock()
+}
+
 // LoadSettings 从 core/settings 读取持久化诊断配置；未配置时返回默认值。
 // 若持久化配置中存在因安全策略收紧而不再合法的单个条目，仅剔除/修正不合规项并保留其余有效字段，
-// 同时通过 warns 与日志向用户和运维明确告警，绝不静默丢弃整份配置。
+// 同时通过 warns 与脱敏日志（同一份配置进程内仅记录一次，变更后重新记录）向用户和运维明确告警，绝不静默丢弃整份配置。
 func LoadSettings(app core.App) (Settings, []string, error) {
 	stored, found, err := settings.Get[Settings](app, SettingsKey)
 	if err != nil {
 		return DefaultSettings(), nil, err
 	}
+	scope := settingsWarnScope(app)
 	if !found {
+		clearSettingsSanitizeWarn(scope)
 		return DefaultSettings(), nil, nil
 	}
 	norm, warns, err := ValidateAndNormalizeSettings(stored)
 	if err != nil {
 		recovered, recWarns := sanitizeLoadedSettings(stored)
+		for i, w := range recWarns {
+			recWarns[i] = redact.TextWithKey(nil, w)
+		}
 		if app != nil && app.Logger() != nil {
-			app.Logger().Warn("persisted netdiag settings sanitized on load",
-				"error", err,
-				"warnings", recWarns,
-			)
+			sig := settingsSanitizeSignature(stored, recWarns)
+			if shouldLogSettingsSanitizeWarn(scope, sig) {
+				app.Logger().Warn("persisted netdiag settings sanitized on load",
+					"error", redact.TextWithKey(nil, err.Error()),
+					"warnings", recWarns,
+				)
+			}
 		}
 		return recovered, recWarns, nil
 	}
+	clearSettingsSanitizeWarn(scope)
 	return norm, warns, nil
 }
 

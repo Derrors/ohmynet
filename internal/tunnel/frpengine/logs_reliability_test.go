@@ -13,19 +13,24 @@ import (
 func TestLineReaderPartialBufferBounded(t *testing.T) {
 	var r lineReader
 	huge := bytes.Repeat([]byte("A"), maxLineReaderPartialBytes+4096)
-	lines := r.feed(huge)
-	if len(lines) != 1 || len(lines[0]) != maxLineReaderPartialBytes {
+	lines := r.feedWithOffsets(huge, 0)
+	if len(lines) != 1 || len(lines[0].text) != maxLineReaderPartialBytes {
 		t.Fatalf("expected 1 bounded flushed line of %d bytes, got count=%d", maxLineReaderPartialBytes, len(lines))
 	}
 	if len(r.partial) > maxLineReaderPartialBytes {
 		t.Fatalf("expected partial buffer bounded <= %d, got %d", maxLineReaderPartialBytes, len(r.partial))
 	}
 
-	// 正常换行切分仍应准确无损。
+	// 正常换行切分与结束字节偏移均应准确无损。
 	r.reset()
-	got := r.feed([]byte("line1\nline2\npartial"))
-	if len(got) != 2 || got[0] != "line1" || got[1] != "line2" || string(r.partial) != "partial" {
-		t.Fatalf("unexpected normal split: lines=%v partial=%q", got, string(r.partial))
+	got := r.feedWithOffsets([]byte("line1\nline2\npartial"), 100)
+	if len(got) != 2 || got[0].text != "line1" || got[0].endOffset != 106 ||
+		got[1].text != "line2" || got[1].endOffset != 112 || string(r.partial) != "partial" {
+		t.Fatalf("unexpected normal split: lines=%+v partial=%q", got, string(r.partial))
+	}
+	got2 := r.feedWithOffsets([]byte("-end\n"), 119)
+	if len(got2) != 1 || got2[0].text != "partial-end" || got2[0].endOffset != 124 {
+		t.Fatalf("unexpected continued partial split: lines=%+v", got2)
 	}
 }
 

@@ -98,42 +98,57 @@ func TestTunnelLogSSEOutlivesServerWriteTimeout(t *testing.T) {
 
 	scanner := bufio.NewScanner(resp.Body)
 	gotInitial := false
+	gotInitialID := ""
+	lastID := ""
 	gotReplayEnd := false
 	for scanner.Scan() {
 		line := scanner.Text()
+		if strings.HasPrefix(line, "id: ") {
+			lastID = strings.TrimSpace(strings.TrimPrefix(line, "id: "))
+		}
 		if strings.Contains(line, "initial-replay-line") {
 			gotInitial = true
+			gotInitialID = lastID
 		}
 		if strings.HasPrefix(line, "event: replay-end") {
 			gotReplayEnd = true
 			break
 		}
 	}
-	if !gotInitial || !gotReplayEnd {
-		t.Fatalf("did not receive initial replay (%v) and replay-end (%v): err=%v", gotInitial, gotReplayEnd, scanner.Err())
+	if !gotInitial || !gotReplayEnd || gotInitialID == "" {
+		t.Fatalf("did not receive initial replay (%v, id=%q) and replay-end (%v): err=%v", gotInitial, gotInitialID, gotReplayEnd, scanner.Err())
 	}
 
-	// 等待超过服务器 WriteTimeout（180ms）后追加新日志，流必须依然存活并推送该行。
+	// 等待超过服务器 WriteTimeout（180ms）后追加两条逐字节相同的突发日志行，
+	// 流必须依然存活且为每条相同内容分配各自唯一且单调的 id:（文件偏移）。
 	time.Sleep(280 * time.Millisecond)
+	const burstLine = "2026-12-15 12:00:01.000 [I] [c.go:2] [ohmynet:srvA] post-writetimeout-line\n"
 	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.WriteString("2026-12-15 12:00:01.000 [I] [c.go:2] [ohmynet:srvA] post-writetimeout-line\n"); err != nil {
+	if _, err := f.WriteString(burstLine + burstLine); err != nil {
 		_ = f.Close()
 		t.Fatal(err)
 	}
 	_ = f.Close()
 
-	gotPostTimeoutLine := false
+	var postIDs []string
+	curID := ""
 	for scanner.Scan() {
-		if strings.Contains(scanner.Text(), "post-writetimeout-line") {
-			gotPostTimeoutLine = true
-			break
+		line := scanner.Text()
+		if strings.HasPrefix(line, "id: ") {
+			curID = strings.TrimSpace(strings.TrimPrefix(line, "id: "))
+		}
+		if strings.Contains(line, "post-writetimeout-line") {
+			postIDs = append(postIDs, curID)
+			if len(postIDs) == 2 {
+				break
+			}
 		}
 	}
-	if !gotPostTimeoutLine {
-		t.Fatalf("SSE stream dropped before receiving post-WriteTimeout line (scanner err=%v)", scanner.Err())
+	if len(postIDs) != 2 || postIDs[0] == "" || postIDs[1] == "" || postIDs[0] == postIDs[1] || postIDs[0] == gotInitialID {
+		t.Fatalf("expected 2 distinct non-empty SSE event IDs for identical burst lines, got initial=%q post=%v (scanner err=%v)", gotInitialID, postIDs, scanner.Err())
 	}
 }
 

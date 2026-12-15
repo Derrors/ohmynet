@@ -10,7 +10,7 @@ class FakeEventSource {
   url: string;
   closed = false;
   onopen: (() => void) | null = null;
-  onmessage: ((ev: { data: string }) => void) | null = null;
+  onmessage: ((ev: { data: string; lastEventId?: string }) => void) | null = null;
   onerror: (() => void) | null = null;
   private listeners = new Map<string, Array<(ev: { data: string }) => void>>();
 
@@ -148,11 +148,15 @@ describe("ServerLogsDialog SSE single-use ticket reconnect", () => {
     expect(second.closed).toBe(true);
   });
 
-  it("deduplicates replayed log lines across reconnect without dropping new lines", async () => {
+  it("deduplicates replayed log lines by SSE id without dropping identical burst lines", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.spyOn(tunnelApi, "tailLogs").mockResolvedValue({
       server_id: "srv-1",
-      lines: ["[1] boot", "[2] connected"],
+      lines: ["[1] boot", "[burst] identical"],
+      entries: [
+        { id: "1-1:10", line: "[1] boot" },
+        { id: "1-1:30", line: "[burst] identical" },
+      ],
     });
     vi.spyOn(tunnelApi, "issueLogTicket")
       .mockResolvedValueOnce({ ticket: "ticket-a", expires_in_seconds: 60 })
@@ -173,17 +177,17 @@ describe("ServerLogsDialog SSE single-use ticket reconnect", () => {
     const first = FakeEventSource.instances[0];
     act(() => {
       first.onopen?.();
-      // 首次建连回放与 tailLogs 重叠的行 + replay-end + 一条实时行
-      first.onmessage?.({ data: "[1] boot" });
-      first.onmessage?.({ data: "[2] connected" });
+      // 首次建连回放与 tailLogs 相同 ID 的行（去重），再收到同毫秒逐字节相同的突发新行（不同 ID，必须保留）。
+      first.onmessage?.({ lastEventId: "1-1:10", data: "[1] boot" });
+      first.onmessage?.({ lastEventId: "1-1:30", data: "[burst] identical" });
       first.emitEvent("replay-end");
-      first.onmessage?.({ data: "[3] proxy started" });
+      first.onmessage?.({ lastEventId: "1-1:50", data: "[burst] identical" });
     });
 
     const pre = document.body.querySelector("pre");
-    expect(pre?.textContent).toBe("[1] boot\n[2] connected\n[3] proxy started");
+    expect(pre?.textContent).toBe("[1] boot\n[burst] identical\n[burst] identical");
 
-    // 断线重连后服务端回放最近日志（含重叠行 + 断线期间产生的新行）
+    // 断线重连后服务端回放旧 ID 行 + 断线期间新产生的同文本突发行（新 ID 1-1:70）。
     act(() => {
       first.onerror?.();
     });
@@ -197,15 +201,15 @@ describe("ServerLogsDialog SSE single-use ticket reconnect", () => {
     const second = FakeEventSource.instances[1];
     act(() => {
       second.onopen?.();
-      second.onmessage?.({ data: "[2] connected" });
-      second.onmessage?.({ data: "[3] proxy started" });
-      second.onmessage?.({ data: "[4] during reconnect" });
+      second.onmessage?.({ lastEventId: "1-1:30", data: "[burst] identical" });
+      second.onmessage?.({ lastEventId: "1-1:50", data: "[burst] identical" });
+      second.onmessage?.({ lastEventId: "1-1:70", data: "[burst] identical" });
       second.emitEvent("replay-end");
-      second.onmessage?.({ data: "[5] live after reconnect" });
+      second.onmessage?.({ lastEventId: "1-1:90", data: "[live] after reconnect" });
     });
 
     expect(pre?.textContent).toBe(
-      "[1] boot\n[2] connected\n[3] proxy started\n[4] during reconnect\n[5] live after reconnect",
+      "[1] boot\n[burst] identical\n[burst] identical\n[burst] identical\n[live] after reconnect",
     );
 
     unmount();

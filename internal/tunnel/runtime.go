@@ -649,19 +649,21 @@ func (s *Service) TailLogs(_ context.Context, serverID, minLevel string, limit i
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	lines, err := s.engine.TailLogs(serverID, minLevel, s.serverNameMap(), limit)
+	entries, err := s.engine.TailLogEntries(serverID, minLevel, s.serverNameMap(), limit)
 	if err != nil {
 		if errors.Is(err, frpengine.ErrLogNotFound) {
-			return &LogsResponse{ServerID: serverID, Lines: []string{}}, nil
+			return &LogsResponse{ServerID: serverID, Lines: []string{}, Entries: []frpengine.LogEntry{}}, nil
 		}
 		return nil, err
 	}
-	if lines == nil {
-		lines = []string{}
+	lines := make([]string, len(entries))
+	for i, ent := range entries {
+		lines[i] = ent.Line
 	}
 	return &LogsResponse{
 		ServerID: serverID,
 		Lines:    lines,
+		Entries:  entries,
 	}, nil
 }
 

@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -934,11 +935,12 @@ func (s *Service) isConnToAdminUI(conn net.Conn) bool {
 
 type ingressAdminProtoCtxKey struct{}
 
+type verifiedAdminDialAddrKey struct{}
+
 var errNotAdminTarget = errors.New("dial target is not ohmynet admin listener")
 
-// adminTokenTransport 仅在实际拨号并确认底层远端地址确为 ohmynet 管理监听后，
-// 才通过专属连接池注入 X-Ohmynet-Ingress-Proto 与 X-Ohmynet-Ingress-Token；
-// 若路由误配指向普通上游，则在发出任何 HTTP 请求字节前关闭探针连接并回退到无令牌连接池。
+// adminTokenTransport 在把请求交给带内部令牌的连接池前先校验目标地址是否指向 ohmynet 管理监听，
+// 并在拨号层复核底层远端地址；普通上游直接走无令牌 regular 连接池，不会因回退路径提前关闭请求体。
 type adminTokenTransport struct {
 	svc       *Service
 	adminOnly *http.Transport
@@ -950,7 +952,11 @@ func (s *Service) newAdminTokenTransport(netMgr *netx.Manager, opts netx.HTTPCli
 	adminOnly := netMgr.NewReverseProxyTransport(opts)
 	baseDial := adminOnly.DialContext
 	adminOnly.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if host, portStr, splitErr := net.SplitHostPort(addr); splitErr == nil {
+		dialAddr := addr
+		if pinned, ok := ctx.Value(verifiedAdminDialAddrKey{}).(string); ok && pinned != "" {
+			dialAddr = pinned
+		}
+		if host, portStr, splitErr := net.SplitHostPort(dialAddr); splitErr == nil {
 			if port, pErr := strconv.Atoi(portStr); pErr == nil {
 				cleanHost := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 				if ip, ipErr := netip.ParseAddr(cleanHost); ipErr == nil {
@@ -960,7 +966,7 @@ func (s *Service) newAdminTokenTransport(netMgr *netx.Manager, opts netx.HTTPCli
 				}
 			}
 		}
-		conn, err := baseDial(ctx, network, addr)
+		conn, err := baseDial(ctx, network, dialAddr)
 		if err != nil {
 			return nil, err
 		}
@@ -977,19 +983,97 @@ func (s *Service) newAdminTokenTransport(netMgr *netx.Manager, opts netx.HTTPCli
 	}
 }
 
+// resolveAdminTarget 在交由 adminOnly 连接池前先判定请求目标是否为已校验的管理监听地址。
+// 若目标为 IP 字面量直接比对；若为主机名则先解析并确认命中管理监听 IP（返回固定拨号地址避免 DNS 重绑定）。
+func (t *adminTokenTransport) resolveAdminTarget(ctx context.Context, u *url.URL) (string, bool) {
+	if u == nil || t.svc == nil {
+		return "", false
+	}
+	adminAddr := t.svc.adminHTTPAddrValue()
+	if adminAddr == "" {
+		return "", false
+	}
+	host := strings.TrimSuffix(strings.TrimPrefix(u.Hostname(), "["), "]")
+	if host == "" {
+		return "", false
+	}
+	portStr := u.Port()
+	if portStr == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			portStr = "443"
+		case "http":
+			portStr = "80"
+		default:
+			return "", false
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 {
+		return "", false
+	}
+	if _, adminPortStr, splitErr := net.SplitHostPort(adminAddr); splitErr == nil {
+		if adminPort, pErr := strconv.Atoi(adminPortStr); pErr == nil && port != adminPort {
+			return "", false
+		}
+	}
+
+	if ip, ipErr := netip.ParseAddr(host); ipErr == nil {
+		if t.svc.isAdminUIAddr(ip, port) {
+			return net.JoinHostPort(ip.Unmap().String(), portStr), true
+		}
+		return "", false
+	}
+
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil || len(ips) == 0 {
+		return "", false
+	}
+	var matched string
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if t.svc.isAdminUIAddr(ip, port) {
+			if matched == "" {
+				matched = net.JoinHostPort(ip.String(), portStr)
+			}
+			continue
+		}
+		// 若主机名同时解析出非回环外部地址（如 DNS 污染/重绑定），拒绝注入管理令牌。
+		if !ip.IsLoopback() {
+			return "", false
+		}
+	}
+	return matched, matched != ""
+}
+
 func (t *adminTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req.Header.Del(streamguard.HeaderIngressProto)
 	req.Header.Del(streamguard.HeaderIngressToken)
 
 	proto, hasProto := req.Context().Value(ingressAdminProtoCtxKey{}).(string)
 	tok := t.svc.ingressProtoTokenValue()
-	if hasProto && proto != "" && tok != "" && t.svc.adminHTTPAddrValue() != "" {
-		out := req.Clone(req.Context())
-		out.Header.Set(streamguard.HeaderIngressProto, proto)
-		out.Header.Set(streamguard.HeaderIngressToken, tok)
-		resp, err := t.adminOnly.RoundTrip(out)
-		if err == nil || !errors.Is(err, errNotAdminTarget) {
-			return resp, err
+	if hasProto && proto != "" && tok != "" {
+		if pinnedAddr, ok := t.resolveAdminTarget(req.Context(), req.URL); ok {
+			outCtx := context.WithValue(req.Context(), verifiedAdminDialAddrKey{}, pinnedAddr)
+			out := req.Clone(outCtx)
+			out.Header.Set(streamguard.HeaderIngressProto, proto)
+			out.Header.Set(streamguard.HeaderIngressToken, tok)
+			resp, err := t.adminOnly.RoundTrip(out)
+			if err == nil || !errors.Is(err, errNotAdminTarget) {
+				return resp, err
+			}
+			// 仅在无请求体或可通过 GetBody 重建请求体时才允许回退，避免读取已被关闭的 Body。
+			if req.Body != nil && req.Body != http.NoBody {
+				if req.GetBody == nil {
+					return nil, err
+				}
+				rebuilt, rbErr := req.GetBody()
+				if rbErr != nil {
+					return nil, err
+				}
+				req = req.Clone(req.Context())
+				req.Body = rebuilt
+			}
 		}
 	}
 	return t.regular.RoundTrip(req)

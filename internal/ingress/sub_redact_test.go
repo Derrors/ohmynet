@@ -3,6 +3,8 @@ package ingress_test
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -303,15 +305,18 @@ func TestAllowAdminUIRouteInjectsIngressTokenOnlyForVerifiedAdminListener(t *tes
 	var (
 		otherGotProto string
 		otherGotToken string
+		otherGotBody  string
 		otherMu       sync.Mutex
 	)
 	nonAdminUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
 		otherMu.Lock()
 		otherGotProto = r.Header.Get(streamguard.HeaderIngressProto)
 		otherGotToken = r.Header.Get(streamguard.HeaderIngressToken)
+		otherGotBody = string(bodyBytes)
 		otherMu.Unlock()
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("other-ok"))
+		_, _ = w.Write([]byte("other-ok:" + string(bodyBytes)))
 	}))
 	defer nonAdminUpstream.Close()
 
@@ -365,7 +370,7 @@ func TestAllowAdminUIRouteInjectsIngressTokenOnlyForVerifiedAdminListener(t *tes
 	if err != nil {
 		t.Fatalf("request to misconfigured non-admin route failed: %v", err)
 	}
-	if respOther.StatusCode != http.StatusOK || string(bodyOther) != "other-ok" {
+	if respOther.StatusCode != http.StatusOK || string(bodyOther) != "other-ok:" {
 		t.Fatalf("misconfigured non-admin route unexpected response: %d %q", respOther.StatusCode, string(bodyOther))
 	}
 	otherMu.Lock()
@@ -373,5 +378,44 @@ func TestAllowAdminUIRouteInjectsIngressTokenOnlyForVerifiedAdminListener(t *tes
 	otherMu.Unlock()
 	if gotOP != "" || gotOT != "" {
 		t.Fatalf("non-admin upstream MUST NOT receive internal ingress headers, got proto=%q token=%q", gotOP, gotOT)
+	}
+
+	// 误配路由上带请求体的 POST 请求必须正常透传请求体返回 200（不得因浅拷贝关闭 Body 而 502），且上游收不到令牌头。
+	tlsClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:    pool,
+				ServerName: "admin-misconf.example.com",
+			},
+			DialContext: func(dctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(dctx, network, env.directAddr)
+			},
+		},
+	}
+	defer tlsClient.CloseIdleConnections()
+
+	const payload = `{"action":"save","value":42}`
+	postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://admin-misconf.example.com/api/save", strings.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	postReq.Header.Set("Content-Type", "application/json")
+	postResp, err := tlsClient.Do(postReq)
+	if err != nil {
+		t.Fatalf("POST to misconfigured non-admin route failed: %v", err)
+	}
+	postBody, _ := io.ReadAll(postResp.Body)
+	_ = postResp.Body.Close()
+	if postResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST to misconfigured non-admin route returned %d (body=%q), want 200", postResp.StatusCode, string(postBody))
+	}
+	otherMu.Lock()
+	gotOP, gotOT, gotOB := otherGotProto, otherGotToken, otherGotBody
+	otherMu.Unlock()
+	if gotOB != payload {
+		t.Fatalf("POST body corrupted: got %q want %q", gotOB, payload)
+	}
+	if gotOP != "" || gotOT != "" {
+		t.Fatalf("non-admin upstream MUST NOT receive internal ingress headers on POST, got proto=%q token=%q", gotOP, gotOT)
 	}
 }
