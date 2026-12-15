@@ -110,13 +110,15 @@ func setupIngressWithCapturedLogs(t *testing.T, adminAddr string) (*ingressTestE
 func TestIngressRedactsSubTokenInAccessAndErrorLogs(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. 正常上游（记录收到的真实路径，验证反代转发不破坏原路径，仅日志脱敏）
+	// 1. 正常上游（仅记录经由 ingress 反代转发的请求，忽略本机端口探测器的直连请求，验证反代转发不破坏原路径）
 	var mu sync.Mutex
 	var forwardedPaths []string
 	goodUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		forwardedPaths = append(forwardedPaths, r.URL.RequestURI())
-		mu.Unlock()
+		if r.Header.Get("X-Forwarded-Host") == "sub.example.com" {
+			mu.Lock()
+			forwardedPaths = append(forwardedPaths, r.URL.RequestURI())
+			mu.Unlock()
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	}))
