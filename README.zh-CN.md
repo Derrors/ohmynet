@@ -88,8 +88,11 @@ sudo sh install.sh
 **方式二：Docker Compose（`network_mode: host`）**
 
 ```bash
-mkdir -p data && sudo chown 1000:1000 data
-docker compose -f deploy/docker-compose.yml up -d
+mkdir -p ohmynet/data && cd ohmynet
+# 复制或下载 deploy/docker-compose.yml；如需托管 mihomo 配置再取消注释并修改 /mihomo 挂载路径
+curl -fsSLO https://raw.githubusercontent.com/Derrors/ohmynet/main/deploy/docker-compose.yml
+sudo chown 1000:1000 ./data
+docker compose up -d
 ```
 
 **方式三：从源码构建运行**
@@ -118,7 +121,10 @@ make build
 # systemd 安装
 sudo cat /var/lib/ohmynet/setup.token
 
-# Docker Compose 或源码运行
+# Docker Compose（在 ohmynet 目录内执行）
+sudo cat ./data/setup.token
+
+# 从源码本地运行
 cat ./data/setup.token
 ```
 

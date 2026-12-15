@@ -88,8 +88,11 @@ sudo sh install.sh
 **Option B — Docker Compose (`network_mode: host`)**
 
 ```bash
-mkdir -p data && sudo chown 1000:1000 data
-docker compose -f deploy/docker-compose.yml up -d
+mkdir -p ohmynet/data && cd ohmynet
+# Copy or download deploy/docker-compose.yml; edit the commented /mihomo mount only if you manage mihomo config
+curl -fsSLO https://raw.githubusercontent.com/Derrors/ohmynet/main/deploy/docker-compose.yml
+sudo chown 1000:1000 ./data
+docker compose up -d
 ```
 
 **Option C — Build from source**
@@ -118,7 +121,10 @@ make build
 # systemd install
 sudo cat /var/lib/ohmynet/setup.token
 
-# Docker Compose or local source run
+# Docker Compose (inside the ohmynet directory)
+sudo cat ./data/setup.token
+
+# Local source run
 cat ./data/setup.token
 ```
 

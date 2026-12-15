@@ -120,7 +120,7 @@ cd ohmynet
 sudo chown 1000:1000 ./data
 ```
 
-复制仓库中的 `deploy/docker-compose.yml` 并按需修改 mihomo 配置目录挂载路径（如果不需要托管 mihomo 配置，可删去 `/mihomo` 挂载行）：
+复制仓库中的 `deploy/docker-compose.yml`（默认已注释可选的 `/mihomo` 挂载行；如需托管 mihomo 配置，再取消注释并改为宿主机真实配置目录）：
 
 ```yaml
 services:
@@ -140,7 +140,8 @@ services:
       - /tmp:size=64m,noexec,nosuid,nodev
     volumes:
       - ./data:/app/data
-      - /path/to/mihomo/config:/mihomo
+      # 托管 mihomo 配置（可选：取消注释并修改为宿主机真实配置目录）
+      # - /path/to/mihomo/config:/mihomo
     environment:
       - OHMYNET_MASTER_KEY_FILE=/app/data/master.key
     command: ["serve", "--http", "127.0.0.1:8787", "--dir", "/app/data"]
@@ -197,7 +198,7 @@ OHMYNET_VERSION=v0.2.0 docker compose up -d
   ```
 - **Docker Compose 部署**：
   ```bash
-  cat ./data/setup.token
+  sudo cat ./data/setup.token
   # 或在容器内读取
   docker exec ohmynet cat /app/data/setup.token
   ```

@@ -20,7 +20,8 @@ services:
       - /tmp:size=64m,noexec,nosuid,nodev
     volumes:
       - ./data:/app/data
-      - /path/to/mihomo/config:/mihomo   # 托管 mihomo 配置（可选，按需修改宿主机路径）
+      # 托管 mihomo 配置（可选：取消注释并修改为宿主机真实配置目录）
+      # - /path/to/mihomo/config:/mihomo
     environment:
       - OHMYNET_MASTER_KEY_FILE=/app/data/master.key
     command: ["serve", "--http", "127.0.0.1:8787", "--dir", "/app/data"]
