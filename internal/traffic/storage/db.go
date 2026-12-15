@@ -92,8 +92,8 @@ func Open(path string) (*DB, error) {
 			_ = writeDB.Close()
 			return nil, fmt.Errorf("open traffic.db reader: %w", err)
 		}
-		readDB.SetMaxOpenConns(4)
-		readDB.SetMaxIdleConns(4)
+		readDB.SetMaxOpenConns(8)
+		readDB.SetMaxIdleConns(8)
 		if err := readDB.Ping(); err != nil {
 			_ = readDB.Close()
 			_ = writeDB.Close()

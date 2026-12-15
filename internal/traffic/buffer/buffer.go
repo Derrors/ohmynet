@@ -6,6 +6,8 @@ package buffer
 
 import (
 	"context"
+	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -51,27 +53,84 @@ type CommitAwareWriter interface {
 	WriteCountryBatchWithCommit(ctx context.Context, instanceID string, updates []writer.CountryUpdate, commitFn func(commit func() error) error) error
 }
 
-// DefaultMaxGeoQueueSize 为待刷盘国家增量缓冲的硬容量上限（按分钟 × 国家合并后的最大条目数），
-// 防止慢速 GeoIP 源或扫描风暴导致内存无界增长。
-const DefaultMaxGeoQueueSize = 4096
+const (
+	// DefaultMaxTrafficEntries 为待刷盘出站流量（与入站待重试）缓冲的硬容量上限（按聚合条目计），
+	// 超限时按最旧分钟桶丢弃，防止持续写失败时内存无界增长。
+	DefaultMaxTrafficEntries = 20000
+	// DefaultMaxGeoQueueSize 为待刷盘国家增量缓冲的硬容量上限（按分钟 × 国家合并后的最大条目数），
+	// 防止慢速 GeoIP 源或扫描风暴导致内存无界增长。
+	DefaultMaxGeoQueueSize = 4096
+
+	defaultDropLogInterval = 30 * time.Second
+)
 
 // BatchBuffer 在内存中按分钟桶与全维度键聚合待刷盘的流量增量与国家增量。
-// 刷盘时使用 swap-and-restore：若落库事务失败，未提交的批次会无损合并回内存缓冲，等待下次重试。
+// 刷盘时使用 swap-and-restore：若落库事务失败，未提交的批次会无损合并回内存缓冲，等待下次重试；
+// 当缓冲达到硬容量上限时，优先按最旧分钟桶驱逐并记录去重告警。
 type BatchBuffer struct {
-	mu            sync.Mutex
-	entries       map[string]writer.TrafficUpdate
-	geoQueue      map[string]GeoResult
-	maxGeoEntries int
-	geoDropped    int64
+	mu              sync.Mutex
+	entries         map[string]writer.TrafficUpdate
+	geoQueue        map[string]GeoResult
+	maxEntries      int
+	maxGeoEntries   int
+	trafficDropped  int64
+	droppedSinceLog int64
+	lastDropLog     time.Time
+	dropLogInterval time.Duration
+	clock           func() time.Time
+	logger          *slog.Logger
+	geoDropped      int64
 }
 
 // New 创建空批量缓冲器。
 func New() *BatchBuffer {
 	return &BatchBuffer{
-		entries:       make(map[string]writer.TrafficUpdate),
-		geoQueue:      make(map[string]GeoResult),
-		maxGeoEntries: DefaultMaxGeoQueueSize,
+		entries:         make(map[string]writer.TrafficUpdate),
+		geoQueue:        make(map[string]GeoResult),
+		maxEntries:      DefaultMaxTrafficEntries,
+		maxGeoEntries:   DefaultMaxGeoQueueSize,
+		dropLogInterval: defaultDropLogInterval,
+		clock:           time.Now,
+		logger:          slog.Default(),
 	}
+}
+
+// SetMaxEntries 配置流量缓冲的硬容量上限。
+func (b *BatchBuffer) SetMaxEntries(n int) {
+	if n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.maxEntries = n
+	b.evictOldestMinutesLocked()
+	b.mu.Unlock()
+}
+
+// SetClock 注入时钟函数（用于丢弃告警去重与确定性测试）。
+func (b *BatchBuffer) SetClock(fn func() time.Time) {
+	if fn == nil {
+		return
+	}
+	b.mu.Lock()
+	b.clock = fn
+	b.mu.Unlock()
+}
+
+// SetLogger 注入日志记录器（用于超限丢弃的去重告警）。
+func (b *BatchBuffer) SetLogger(l *slog.Logger) {
+	if l == nil {
+		return
+	}
+	b.mu.Lock()
+	b.logger = l
+	b.mu.Unlock()
+}
+
+// TrafficDropped 返回因触发流量缓冲硬上限而被按最旧分钟驱逐的条目总数。
+func (b *BatchBuffer) TrafficDropped() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.trafficDropped
 }
 
 // SetMaxGeoQueueSize 配置国家增量缓冲的硬容量上限（主要用于单元测试）。
@@ -138,6 +197,100 @@ func (b *BatchBuffer) mergeLocked(key string, upd writer.TrafficUpdate) {
 	conns := writer.NormalizeConnections(upd.Connections)
 	cp.Connections = writer.Int64Ptr(conns)
 	b.entries[key] = cp
+	b.evictOldestMinutesLocked()
+}
+
+func extractEntryMinuteKey(key string, upd writer.TrafficUpdate) string {
+	// key 格式：instanceID\x00minuteKey\x00...
+	if i := strings.IndexByte(key, '\x00'); i >= 0 {
+		rest := key[i+1:]
+		if j := strings.IndexByte(rest, '\x00'); j > 0 {
+			return rest[:j]
+		}
+	}
+	return normalize.ToMinuteKey(time.UnixMilli(upd.TimestampMS).UTC())
+}
+
+func (b *BatchBuffer) evictOldestMinutesLocked() {
+	if b.maxEntries <= 0 || len(b.entries) <= b.maxEntries {
+		return
+	}
+
+	var droppedNow int64
+	lastEvictedMin := ""
+
+	for len(b.entries) > b.maxEntries {
+		oldestMin := ""
+		distinctMinutes := make(map[string]struct{}, 4)
+		for k, upd := range b.entries {
+			mk := extractEntryMinuteKey(k, upd)
+			distinctMinutes[mk] = struct{}{}
+			if oldestMin == "" || mk < oldestMin {
+				oldestMin = mk
+			}
+		}
+
+		if len(distinctMinutes) >= 2 {
+			// 多分钟存在时整批丢弃最旧分钟桶，保留最新分钟流量。
+			lastEvictedMin = oldestMin
+			for k, upd := range b.entries {
+				if extractEntryMinuteKey(k, upd) == oldestMin {
+					delete(b.entries, k)
+					droppedNow++
+				}
+			}
+			continue
+		}
+
+		// 仅剩单个分钟桶仍超过硬上限时，按时间戳升序（同时间戳按 key 字典序）裁剪至上限。
+		type kv struct {
+			key string
+			ts  int64
+		}
+		items := make([]kv, 0, len(b.entries))
+		for k, upd := range b.entries {
+			items = append(items, kv{key: k, ts: upd.TimestampMS})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].ts != items[j].ts {
+				return items[i].ts < items[j].ts
+			}
+			return items[i].key < items[j].key
+		})
+		excess := len(b.entries) - b.maxEntries
+		lastEvictedMin = oldestMin
+		for i := 0; i < excess; i++ {
+			delete(b.entries, items[i].key)
+			droppedNow++
+		}
+	}
+
+	if droppedNow > 0 {
+		b.trafficDropped += droppedNow
+		b.droppedSinceLog += droppedNow
+		clock := b.clock
+		if clock == nil {
+			clock = time.Now
+		}
+		now := clock().UTC()
+		interval := b.dropLogInterval
+		if interval <= 0 {
+			interval = defaultDropLogInterval
+		}
+		if b.lastDropLog.IsZero() || now.Sub(b.lastDropLog) >= interval {
+			if b.logger != nil {
+				b.logger.Warn("traffic batch buffer exceeded hard cap; evicted oldest minute entries",
+					"evicted_minute", lastEvictedMin,
+					"dropped_since_last_log", b.droppedSinceLog,
+					"total_dropped", b.trafficDropped,
+					"buffer_size", len(b.entries),
+					"max_entries", b.maxEntries,
+				)
+			}
+			b.droppedSinceLog = 0
+			b.lastDropLog = now
+		}
+	}
 }
 
 // AddGeoResult 将一条 GeoIP 异步查询结果按「分钟 × 国家」合并加入待刷盘国家队列（有界）。

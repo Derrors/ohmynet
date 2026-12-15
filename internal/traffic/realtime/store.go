@@ -577,3 +577,127 @@ func (s *Store) ClearInstance(instanceID string) {
 	s.mu.Unlock()
 	s.notifyCleared(instanceID)
 }
+
+// SnapshotInstance 返回指定实例当前未刷盘实时增量的不可变深拷贝快照。
+// 供只读查询在与 SQLite WAL 读事务对齐后无锁合并使用，避免查询耗时阻塞写路径。
+func (s *Store) SnapshotInstance(instanceID string) *Store {
+	snap := &Store{
+		maxMinutes: s.maxMinutes,
+		limits:     s.limits,
+		logger:     s.logger,
+		byInstance: make(map[string]*instanceDeltas, 1),
+	}
+	s.mu.RLock()
+	src := s.byInstance[instanceID]
+	if src != nil {
+		snap.byInstance[instanceID] = cloneInstanceDeltas(src)
+	}
+	s.mu.RUnlock()
+	return snap
+}
+
+func cloneStringSet(src map[string]struct{}) map[string]struct{} {
+	if len(src) == 0 {
+		return make(map[string]struct{})
+	}
+	out := make(map[string]struct{}, len(src))
+	for k := range src {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
+func cloneDomainDelta(src *domainDelta) *domainDelta {
+	if src == nil {
+		return nil
+	}
+	return &domainDelta{
+		domain:           src.domain,
+		totalUpload:      src.totalUpload,
+		totalDownload:    src.totalDownload,
+		totalConnections: src.totalConnections,
+		lastSeen:         src.lastSeen,
+		ips:              cloneStringSet(src.ips),
+		rules:            cloneStringSet(src.rules),
+		chains:           cloneStringSet(src.chains),
+	}
+}
+
+func cloneIPDelta(src *ipDelta) *ipDelta {
+	if src == nil {
+		return nil
+	}
+	return &ipDelta{
+		ip:               src.ip,
+		totalUpload:      src.totalUpload,
+		totalDownload:    src.totalDownload,
+		totalConnections: src.totalConnections,
+		lastSeen:         src.lastSeen,
+		domains:          cloneStringSet(src.domains),
+		chains:           cloneStringSet(src.chains),
+		rules:            cloneStringSet(src.rules),
+	}
+}
+
+func cloneInstanceDeltas(src *instanceDeltas) *instanceDeltas {
+	dst := &instanceDeltas{
+		summary:            src.summary,
+		minutes:            make(map[string]*minuteBucket, len(src.minutes)),
+		domains:            make(map[string]*domainDelta, len(src.domains)),
+		ips:                make(map[string]*ipDelta, len(src.ips)),
+		proxies:            make(map[string]*proxyDelta, len(src.proxies)),
+		devices:            make(map[string]*deviceDelta, len(src.devices)),
+		deviceDomains:      make(map[string]map[string]*domainDelta, len(src.deviceDomains)),
+		totalDeviceDomains: src.totalDeviceDomains,
+		deviceIPs:          make(map[string]map[string]*ipDelta, len(src.deviceIPs)),
+		totalDeviceIPs:     src.totalDeviceIPs,
+		rules:              make(map[string]*ruleDelta, len(src.rules)),
+		ruleChains:         make(map[string]*ruleChainDelta, len(src.ruleChains)),
+		countries:          make(map[string]*countryDelta, len(src.countries)),
+	}
+	for k, v := range src.minutes {
+		cp := *v
+		dst.minutes[k] = &cp
+	}
+	for k, v := range src.domains {
+		dst.domains[k] = cloneDomainDelta(v)
+	}
+	for k, v := range src.ips {
+		dst.ips[k] = cloneIPDelta(v)
+	}
+	for k, v := range src.proxies {
+		cp := *v
+		dst.proxies[k] = &cp
+	}
+	for k, v := range src.devices {
+		cp := *v
+		dst.devices[k] = &cp
+	}
+	for sip, sub := range src.deviceDomains {
+		cpSub := make(map[string]*domainDelta, len(sub))
+		for k, v := range sub {
+			cpSub[k] = cloneDomainDelta(v)
+		}
+		dst.deviceDomains[sip] = cpSub
+	}
+	for sip, sub := range src.deviceIPs {
+		cpSub := make(map[string]*ipDelta, len(sub))
+		for k, v := range sub {
+			cpSub[k] = cloneIPDelta(v)
+		}
+		dst.deviceIPs[sip] = cpSub
+	}
+	for k, v := range src.rules {
+		cp := *v
+		dst.rules[k] = &cp
+	}
+	for k, v := range src.ruleChains {
+		cp := *v
+		dst.ruleChains[k] = &cp
+	}
+	for k, v := range src.countries {
+		cp := *v
+		dst.countries[k] = &cp
+	}
+	return dst
+}

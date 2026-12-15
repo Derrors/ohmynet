@@ -286,7 +286,7 @@ func (r *Repository) GetInboundSummary(ctx context.Context, win InboundWindow) (
 		WHERE %s >= ? AND %s <= ?
 		GROUP BY listener_type, is_unmatched`, rTable, rCol, rCol)
 
-	rows, err := r.db.ReadDB().QueryContext(ctx, routeSQL, win.StartKey, win.EndKey)
+	rows, err := r.readDB().QueryContext(ctx, routeSQL, win.StartKey, win.EndKey)
 	if err != nil {
 		return res, fmt.Errorf("query inbound route summary: %w", err)
 	}
@@ -325,7 +325,7 @@ func (r *Repository) GetInboundSummary(ctx context.Context, win InboundWindow) (
 			COALESCE(SUM(bytes_out), 0)
 		FROM %s
 		WHERE %s >= ? AND %s <= ?`, tTable, tCol, tCol)
-	if err := r.db.ReadDB().QueryRowContext(ctx, tunnelSQL, win.StartKey, win.EndKey).Scan(
+	if err := r.readDB().QueryRowContext(ctx, tunnelSQL, win.StartKey, win.EndKey).Scan(
 		&res.Tunnels.Conns, &res.Tunnels.BytesIn, &res.Tunnels.BytesOut,
 	); err != nil {
 		return res, fmt.Errorf("query inbound tunnel summary: %w", err)
@@ -380,7 +380,7 @@ func (r *Repository) QueryInboundRouteStats(ctx context.Context, win InboundWind
 		sqlStr += fmt.Sprintf(" LIMIT %d", limit)
 	}
 
-	rows, err := r.db.ReadDB().QueryContext(ctx, sqlStr, args...)
+	rows, err := r.readDB().QueryContext(ctx, sqlStr, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query inbound route stats: %w", err)
 	}
@@ -434,7 +434,7 @@ func (r *Repository) QueryInboundTunnelStats(ctx context.Context, win InboundWin
 		sqlStr += fmt.Sprintf(" LIMIT %d", limit)
 	}
 
-	rows, err := r.db.ReadDB().QueryContext(ctx, sqlStr, args...)
+	rows, err := r.readDB().QueryContext(ctx, sqlStr, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query inbound tunnel stats: %w", err)
 	}
@@ -493,7 +493,7 @@ func (r *Repository) QueryInboundRouteTrend(ctx context.Context, win InboundWind
 		GROUP BY %s
 		ORDER BY %s ASC`, rCol, rTable, strings.Join(where, " AND "), rCol, rCol)
 
-	rows, err := r.db.ReadDB().QueryContext(ctx, sqlStr, args...)
+	rows, err := r.readDB().QueryContext(ctx, sqlStr, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query inbound route trend: %w", err)
 	}
@@ -543,7 +543,7 @@ func (r *Repository) QueryInboundTunnelTrend(ctx context.Context, win InboundWin
 		GROUP BY %s
 		ORDER BY %s ASC`, tCol, tTable, strings.Join(where, " AND "), tCol, tCol)
 
-	rows, err := r.db.ReadDB().QueryContext(ctx, sqlStr, args...)
+	rows, err := r.readDB().QueryContext(ctx, sqlStr, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query inbound tunnel trend: %w", err)
 	}

@@ -1,9 +1,13 @@
 package buffer_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -225,6 +229,96 @@ func (w *hookTrafficWriter) WriteCountryBatch(_ context.Context, _ string, updat
 		w.countryCn += writer.NormalizeConnections(u.Connections)
 	}
 	return nil
+}
+
+func TestBatchBufferHardCapEvictsOldestMinuteWithDedupedWarnLog(t *testing.T) {
+	now := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC)
+	var logBuf bytes.Buffer
+
+	buf := buffer.New()
+	buf.SetMaxEntries(4)
+	buf.SetClock(func() time.Time { return now })
+	buf.SetLogger(slog.New(slog.NewTextHandler(&logBuf, nil)))
+
+	// 分钟 m0 写入 3 条，分钟 m1 写入 1 条 -> 刚好达到上限 4，无丢弃。
+	m0 := now.UnixMilli()
+	m1 := now.Add(1 * time.Minute).UnixMilli()
+	m2 := now.Add(2 * time.Minute).UnixMilli()
+	for i := 0; i < 3; i++ {
+		buf.Add("inst-cap", writer.TrafficUpdate{
+			Domain: fmt.Sprintf("m0-%d.example.com", i), IP: "192.0.2.1",
+			Chain: "DIRECT", Chains: []string{"DIRECT"}, Rule: "MATCH",
+			Download: 100, TimestampMS: m0,
+		})
+	}
+	buf.Add("inst-cap", writer.TrafficUpdate{
+		Domain: "m1-0.example.com", IP: "192.0.2.1",
+		Chain: "DIRECT", Chains: []string{"DIRECT"}, Rule: "MATCH",
+		Download: 200, TimestampMS: m1,
+	})
+	if buf.Size() != 4 || buf.TrafficDropped() != 0 {
+		t.Fatalf("expected size=4 dropped=0, got size=%d dropped=%d", buf.Size(), buf.TrafficDropped())
+	}
+
+	// 分钟 m2 写入第 5 条 -> 超过上限 4，整批驱逐最旧分钟 m0（3 条），保留 m1 与 m2 共 2 条，输出第 1 条告警。
+	buf.Add("inst-cap", writer.TrafficUpdate{
+		Domain: "m2-0.example.com", IP: "192.0.2.1",
+		Chain: "DIRECT", Chains: []string{"DIRECT"}, Rule: "MATCH",
+		Download: 300, TimestampMS: m2,
+	})
+	if buf.Size() != 2 || buf.TrafficDropped() != 3 {
+		t.Fatalf("expected size=2 dropped=3 after evicting m0, got size=%d dropped=%d", buf.Size(), buf.TrafficDropped())
+	}
+	warnCount1 := strings.Count(logBuf.String(), "traffic batch buffer exceeded hard cap")
+	if warnCount1 != 1 {
+		t.Fatalf("expected 1 warn log on first eviction, got %d: %s", warnCount1, logBuf.String())
+	}
+
+	// 10s 内（去重窗口 30s 内）再次触发驱逐（写入 3 条 m3 使总量超 4 -> 驱逐 m1），计数增加但日志被去重抑制。
+	now = now.Add(10 * time.Second)
+	m3 := now.Add(3 * time.Minute).UnixMilli()
+	for i := 0; i < 3; i++ {
+		buf.Add("inst-cap", writer.TrafficUpdate{
+			Domain: fmt.Sprintf("m3-%d.example.com", i), IP: "192.0.2.1",
+			Chain: "DIRECT", Chains: []string{"DIRECT"}, Rule: "MATCH",
+			Download: 400, TimestampMS: m3,
+		})
+	}
+	if buf.Size() != 4 || buf.TrafficDropped() != 4 {
+		t.Fatalf("expected size=4 dropped=4 after evicting m1, got size=%d dropped=%d", buf.Size(), buf.TrafficDropped())
+	}
+	if got := strings.Count(logBuf.String(), "traffic batch buffer exceeded hard cap"); got != 1 {
+		t.Fatalf("expected warn log deduped within 30s window, got %d", got)
+	}
+
+	// 推进超过 30s 并触发再次驱逐 -> 保留最新条目且触发第 2 条告警。
+	now = now.Add(35 * time.Second)
+	m4 := now.Add(4 * time.Minute).UnixMilli()
+	buf.Add("inst-cap", writer.TrafficUpdate{
+		Domain: "m4-0.example.com", IP: "192.0.2.1",
+		Chain: "DIRECT", Chains: []string{"DIRECT"}, Rule: "MATCH",
+		Download: 500, TimestampMS: m4,
+	})
+	if got := strings.Count(logBuf.String(), "traffic batch buffer exceeded hard cap"); got != 2 {
+		t.Fatalf("expected 2nd warn log after dedupe window elapsed, got %d", got)
+	}
+
+	// 验证剩余条目全部属于最新分钟（m3 与 m4），m0/m1/m2 均已按最旧分钟丢弃。
+	var flushed []writer.TrafficUpdate
+	out := buf.Flush(context.Background(), &hookTrafficWriter{
+		onTraffic: func(_ string, updates []writer.TrafficUpdate) error {
+			flushed = append(flushed, updates...)
+			return nil
+		},
+	}, "inst-cap")
+	if !out.TrafficOK || len(flushed) != 4 {
+		t.Fatalf("expected 4 newest entries flushed, got ok=%v len=%d", out.TrafficOK, len(flushed))
+	}
+	for _, u := range flushed {
+		if !strings.HasPrefix(u.Domain, "m3-") && !strings.HasPrefix(u.Domain, "m4-") {
+			t.Fatalf("unexpected older-minute entry survived eviction: %+v", u)
+		}
+	}
 }
 
 func TestBatchBufferFlushDoesNotAliasEmptyGeoQueue(t *testing.T) {

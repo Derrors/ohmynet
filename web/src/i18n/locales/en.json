@@ -2444,6 +2444,17 @@
       "refreshHealth": "Refresh Health",
       "degradedTitle": "Degraded Components Detected (read-only check; no auto-remediation)",
       "needsReplanNotice": "Underlying service changed; click \"Preview & Apply\" to propagate upstream updates.",
+      "needsReplanInterruptedNotice": "The previous apply job was interrupted by shutdown or restart; inspect resources and click \"Preview & Apply\" to retry.",
+      "recovery": {
+        "rolledBackTitle": "Rolled Back on Shutdown",
+        "rolledBackDesc": "Service shutdown canceled the in-flight apply job and reverted completed steps in reverse order; preview a fresh plan before applying again.",
+        "compensatedTitle": "Partial Resources Cleaned Up on Startup",
+        "compensatedDesc": "Partial managed resources left by the interrupted process were automatically cleaned up on startup; preview a fresh plan before retrying.",
+        "manualReconcileTitle": "Apply Interrupted — Manual Check Required",
+        "manualReconcileDesc": "This exposure already had live state, so startup recovery left existing resources untouched; inspect component health, preview a fresh plan, and retry.",
+        "compensationFailedTitle": "Startup Compensation Failed — Manual Check Required",
+        "compensationFailedDesc": "Automatic cleanup of partial resources failed on startup; inspect the job error and component health below, resolve any leftovers, and preview a fresh plan."
+      },
       "mihomoPendingNotice": "mihomo routing entries for this exposure are synced but awaiting confirmation.",
       "goToMihomoSettings": "Open mihomo Settings",
       "retryMihomoSync": "Retry mihomo Sync",

@@ -299,13 +299,14 @@ type MergeOptions struct {
 
 // MergeResult 记录单轮观测合并的脱敏统计结果。
 type MergeResult struct {
-	CreatedDevices      int          `json:"created_devices"`
-	UpdatedDevices      int          `json:"updated_devices"`
-	IgnoredMACs         int          `json:"ignored_macs"`
-	IPMoves             int          `json:"ip_moves"`
-	ExpiredIPs          int          `json:"expired_ips"`
-	Conflicts           []IPConflict `json:"conflicts,omitempty"`
-	UnmatchedTrafficIPs []string     `json:"unmatched_traffic_ips,omitempty"`
+	CreatedDevices          int          `json:"created_devices"`
+	UpdatedDevices          int          `json:"updated_devices"`
+	IgnoredMACs             int          `json:"ignored_macs"`
+	IPMoves                 int          `json:"ip_moves"`
+	ExpiredIPs              int          `json:"expired_ips"`
+	ObservationUpsertErrors int          `json:"observation_upsert_errors,omitempty"`
+	Conflicts               []IPConflict `json:"conflicts,omitempty"`
+	UnmatchedTrafficIPs     []string     `json:"unmatched_traffic_ips,omitempty"`
 }
 
 // ValidateKind 校验并规范化设备类型；allowEmpty 为 true 时默认返回 "client"。

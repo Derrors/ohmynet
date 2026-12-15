@@ -353,7 +353,7 @@ func hasAnyShortChain(chains []string) bool {
 }
 
 // loadRuleChainExpander 一次性加载指定实例的 rule_chain_traffic 映射，避免列表页逐行 N+1 查询。
-func loadRuleChainExpander(ctx context.Context, db *sql.DB, instanceID string) *ruleChainExpander {
+func loadRuleChainExpander(ctx context.Context, db readQuerier, instanceID string) *ruleChainExpander {
 	rows, err := db.QueryContext(ctx, `
 		SELECT rule, chain
 		FROM rule_chain_traffic

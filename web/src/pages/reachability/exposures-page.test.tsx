@@ -426,4 +426,53 @@ describe("M3d Exposures UI, confirm_overwrite, RetryMihomoSync, Owned badges, an
     await user.click(filterBtn);
     expect(onFilterChange).toHaveBeenCalledWith(true);
   });
+
+  it("displays interrupted apply recovery state on Exposure table, detail banner, and job history", async () => {
+    mockAdminAuth();
+    const interruptedExp = {
+      ...SAMPLE_EXPOSURE,
+      status: "error" as const,
+      last_error: "apply job interrupted by process restart",
+      status_detail: {
+        ...SAMPLE_EXPOSURE.status_detail,
+        needs_replan: "interrupted_apply",
+        recovery_state: "interrupted_manual_reconcile",
+      },
+    };
+    vi.spyOn(exposureApi, "listExposures").mockResolvedValue({
+      items: [interruptedExp],
+    });
+    vi.spyOn(exposureApi, "getOrphans").mockResolvedValue({
+      checked_at: "2026-12-15T00:00:00Z",
+      count: 0,
+      items: [],
+    });
+    vi.spyOn(exposureApi, "getExposure").mockResolvedValue(interruptedExp);
+    vi.spyOn(exposureApi, "listJobs").mockResolvedValue({
+      items: [
+        {
+          id: "job-int-1",
+          exposure_id: interruptedExp.id,
+          plan_id: "expp_int_1",
+          action: "apply",
+          status: "failed",
+          recovery_state: "interrupted_manual_reconcile",
+          error: "apply job interrupted by process restart",
+          started_at: "2026-12-15T00:00:00Z",
+          finished_at: "2026-12-15T00:01:00Z",
+          created: "2026-12-15T00:00:00Z",
+          updated: "2026-12-15T00:01:00Z",
+        },
+      ],
+    });
+
+    const user = userEvent.setup();
+    renderWithProviders(<ExposuresPage />);
+
+    expect(await screen.findByTestId("exposure-recovery-badge")).toBeInTheDocument();
+
+    await user.click(screen.getByText("app.example.com"));
+    expect(await screen.findByTestId("exposure-recovery-banner")).toBeInTheDocument();
+    expect(await screen.findByTestId("exposure-job-recovery-badge")).toBeInTheDocument();
+  });
 });

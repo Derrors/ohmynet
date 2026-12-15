@@ -56,6 +56,41 @@ import {
 import { ExposureWizardDialog } from "./exposure-wizard-dialog";
 import { ExposureDetailDialog } from "./exposure-detail-dialog";
 
+function ExposureRecoveryTag({ state }: { state?: string }) {
+  const { t } = useTranslation();
+  if (!state) return null;
+  let label = "";
+  let destructive = false;
+  switch (state) {
+    case "rolled_back_on_shutdown":
+      label = t("exposure.detail.recovery.rolledBackTitle");
+      break;
+    case "interrupted_compensated":
+      label = t("exposure.detail.recovery.compensatedTitle");
+      break;
+    case "interrupted_manual_reconcile":
+      label = t("exposure.detail.recovery.manualReconcileTitle");
+      destructive = true;
+      break;
+    case "interrupted_compensation_failed":
+      label = t("exposure.detail.recovery.compensationFailedTitle");
+      destructive = true;
+      break;
+    default:
+      return null;
+  }
+  return (
+    <Badge
+      variant={destructive ? "destructive" : "outline"}
+      className="text-[10px] gap-1"
+      data-testid="exposure-recovery-badge"
+    >
+      <AlertTriangle className="w-3 h-3" />
+      {label}
+    </Badge>
+  );
+}
+
 function ExposureStatusBadge({ status }: { status: string }) {
   const { t } = useTranslation();
   const label = t(`exposure.statuses.${status}`, { defaultValue: status });
@@ -429,7 +464,12 @@ export function ExposuresPage() {
                         </div>
                       </TableCell>
                       <TableCell>
-                        <ExposureStatusBadge status={exp.status} />
+                        <div className="flex flex-col items-start gap-1">
+                          <ExposureStatusBadge status={exp.status} />
+                          <ExposureRecoveryTag
+                            state={exp.status_detail?.recovery_state}
+                          />
+                        </div>
                       </TableCell>
                       <TableCell>
                         {exp.visitor_urls && exp.visitor_urls.length > 0 ? (

@@ -75,6 +75,7 @@ func (s *Service) refreshExposureStatusLocked(ctx context.Context, expRec *core.
 	if prevDetail != nil {
 		detail.AppliedHostname = prevDetail.AppliedHostname
 		detail.NeedsReplan = prevDetail.NeedsReplan
+		detail.RecoveryState = prevDetail.RecoveryState
 		detail.ReusedCertID = prevDetail.ReusedCertID
 		detail.MihomoSyncError = prevDetail.MihomoSyncError
 	}

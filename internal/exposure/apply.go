@@ -169,6 +169,11 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, exposureID, planID s
 	pending = consumed
 	s.usedPlans.Put(cleanPlanID, expRec.Id, pending.createdBy, expRec.Id)
 
+	parentCtx := s.currentLifecycleCtx()
+	if parentCtx.Err() != nil {
+		return nil, errors.New("exposure service is stopping")
+	}
+
 	// 创建持久化 job 记录并将 Exposure 置为 applying
 	jobCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
 	if err != nil {
@@ -207,7 +212,9 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, exposureID, planID s
 	delete(s.serviceChangedWhileApplying, expRec.Id)
 	s.jobsMu.Unlock()
 
-	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.applyTimeout)
+	// 异步 Apply 任务的父上下文挂在 Service 生命周期上（脱离单个 HTTP 请求取消，但受 Stop 取消控制），
+	// Stop 时触发 Executor 逆序回滚并在等待上限内收敛。
+	bgCtx, cancel := context.WithTimeout(parentCtx, s.applyTimeout)
 	s.jobWG.Add(1)
 	go func() {
 		defer s.jobWG.Done()
@@ -250,25 +257,43 @@ func (s *Service) runApplyJob(
 
 	if execErr != nil {
 		errMsg := truncateErr(execErr.Error())
+		recoveryState := ""
+		if s.currentLifecycleCtx().Err() != nil && errors.Is(execErr, context.Canceled) {
+			if res != nil && len(res.ManualActions) > 0 {
+				recoveryState = RecoveryStateManualReconcile
+			} else {
+				recoveryState = RecoveryStateRolledBackOnShutdown
+			}
+		}
 		if freshExp, fErr := s.findExposureRecord(exposureID); fErr == nil {
+			detail := decodeStatusDetail(freshExp.GetString("status_detail"))
+			if detail == nil {
+				detail = &ExposureStatusDetail{}
+			}
+			if recoveryState != "" {
+				detail.RecoveryState = recoveryState
+			}
 			if svcChanged {
 				freshExp.Set("status", StatusPending)
-				detail := decodeStatusDetail(freshExp.GetString("status_detail"))
-				if detail == nil {
-					detail = &ExposureStatusDetail{}
-				}
 				detail.NeedsReplan = "service_changed"
-				freshExp.Set("status_detail", encodeJSON(detail))
 			} else if prevStatus == StatusDisabled && pending.action == PlanActionDisable {
 				freshExp.Set("status", StatusDisabled)
 			} else {
 				freshExp.Set("status", StatusError)
+				if recoveryState != "" {
+					detail.NeedsReplan = "interrupted_apply"
+				}
+			}
+			if svcChanged || recoveryState != "" {
+				freshExp.Set("status_detail", encodeJSON(detail))
 			}
 			freshExp.Set("last_error", errMsg)
 			_ = s.app.Save(freshExp)
 		}
-		s.finalizeJobRecord(jobID, JobStatusFailed, res, errMsg, finishedAt)
-		s.recordAudit(ctx, audit.Event{
+		s.finalizeJobRecord(jobID, JobStatusFailed, res, recoveryState, errMsg, finishedAt)
+		auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer auditCancel()
+		s.recordAudit(auditCtx, audit.Event{
 			Actor:  actor,
 			Action: "exposure." + pending.action,
 			Target: exposureID,
@@ -278,6 +303,7 @@ func (s *Service) runApplyJob(
 				"plan_id":           pending.id,
 				"hostname":          hostname,
 				"resolved_strategy": pending.resolvedStrategy,
+				"recovery_state":    recoveryState,
 				"error":             errMsg,
 			},
 			IP: ip,
@@ -357,6 +383,7 @@ func (s *Service) runApplyJob(
 			detail.AppliedHostname = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
 			detail.ReusedCertID = pending.reusedCertID
 			detail.MihomoSyncError = mihomoSyncNote
+			detail.RecoveryState = ""
 			if pending.resolvedStrategy == StrategyPortForward && s.portMappings != nil {
 				if pmDTO, pmErr := s.portMappings.GetOwnedPortMapping(ctx, owner); pmErr == nil && pmDTO != nil {
 					detail.PortMapping = portMappingDTOToHealth(pmDTO)
@@ -390,7 +417,7 @@ func (s *Service) runApplyJob(
 
 	if deleteRecordErr != nil {
 		errText := truncateErr("managed resources removed, but failed to delete exposure record: " + deleteRecordErr.Error())
-		s.finalizeJobRecord(jobID, JobStatusFailed, res, errText, finishedAt)
+		s.finalizeJobRecord(jobID, JobStatusFailed, res, "", errText, finishedAt)
 		s.recordAudit(ctx, audit.Event{
 			Actor:  actor,
 			Action: "exposure." + pending.action,
@@ -417,7 +444,7 @@ func (s *Service) runApplyJob(
 		}
 	}
 
-	s.finalizeJobRecord(jobID, JobStatusSucceeded, res, "", finishedAt)
+	s.finalizeJobRecord(jobID, JobStatusSucceeded, res, "", "", finishedAt)
 
 	auditDetail := map[string]any{
 		"job_id":            jobID,
@@ -470,14 +497,31 @@ func (s *Service) waitBrieflyForFRPProxyOnline(ctx context.Context, owner string
 	}
 }
 
-func (s *Service) finalizeJobRecord(jobID, status string, res *reconcile.Result, errMsg, finishedAt string) {
+type persistedJobResult struct {
+	reconcile.Result
+	RecoveryState string `json:"recovery_state,omitempty"`
+}
+
+func encodeJobResult(res *reconcile.Result, recoveryState string) string {
+	if res == nil && recoveryState == "" {
+		return "{}"
+	}
+	var payload persistedJobResult
+	if res != nil {
+		payload.Result = *res
+	}
+	payload.RecoveryState = recoveryState
+	return encodeJSON(payload)
+}
+
+func (s *Service) finalizeJobRecord(jobID, status string, res *reconcile.Result, recoveryState, errMsg, finishedAt string) {
 	rec, err := s.app.FindRecordById(migrations.CollectionExposureJobs, jobID)
 	if err != nil {
 		return
 	}
 	rec.Set("status", status)
-	if res != nil {
-		rec.Set("result_json", encodeJSON(res))
+	if res != nil || recoveryState != "" {
+		rec.Set("result_json", encodeJobResult(res, recoveryState))
 	}
 	rec.Set("error", errMsg)
 	rec.Set("finished_at", finishedAt)
@@ -518,38 +562,257 @@ func (s *Service) ListJobs(exposureID string, limit int) ([]JobDTO, error) {
 	return out, nil
 }
 
-// recoverInterruptedJobsOnStartup 在进程启动时将中断遗留的 running job 标为 failed，
-// 并将处于 applying 状态的 Exposure 置为 error，提示重新预览（M3d D7 / §9 #9）。
-func (s *Service) recoverInterruptedJobsOnStartup() {
-	nowStr := s.now().UTC().Format(time.RFC3339)
-	const interruptMsg = "apply job interrupted by process restart; please preview a fresh plan and retry"
+// recoverInterruptedJobsOnStartup 在进程启动时恢复异常中断遗留的 running job 与 applying exposure：
+//   - 可安全自动补偿的场景（delete、disable，以及从未生效的首次 apply）：通过既有拆除 Plan 清理半成品受管资源；
+//   - 不可安全自动补偿的场景（已生效 Exposure 的更新 apply / enable 或补偿失败）：保留既有线上资源，
+//     在 Job 与 Exposure 上显式标注恢复状态与人工核对/重新预览提示。
+func (s *Service) recoverInterruptedJobsOnStartup(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	recCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 
+	nowStr := s.now().UTC().Format(time.RFC3339)
+
+	jobsByExp := make(map[string][]*core.Record)
 	if jobCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs); err == nil {
 		var running []*core.Record
-		if qErr := s.app.RecordQuery(jobCol).Where(dbx.HashExp{"status": JobStatusRunning}).All(&running); qErr == nil {
+		if qErr := s.app.RecordQuery(jobCol).
+			Where(dbx.HashExp{"status": JobStatusRunning}).
+			OrderBy("created DESC", "rowid DESC").
+			All(&running); qErr == nil {
 			for _, j := range running {
-				j.Set("status", JobStatusFailed)
-				j.Set("error", interruptMsg)
-				j.Set("finished_at", nowStr)
-				if saveErr := s.app.Save(j); saveErr != nil {
-					s.logger.Warn("failed to mark interrupted exposure job failed", "job_id", j.Id, "error", saveErr)
-				}
+				expID := strings.TrimSpace(j.GetString("exposure"))
+				jobsByExp[expID] = append(jobsByExp[expID], j)
 			}
 		}
 	}
 
+	expByID := make(map[string]*core.Record)
 	if expCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures); err == nil {
 		var applying []*core.Record
 		if qErr := s.app.RecordQuery(expCol).Where(dbx.HashExp{"status": StatusApplying}).All(&applying); qErr == nil {
 			for _, e := range applying {
-				e.Set("status", StatusError)
-				e.Set("last_error", interruptMsg)
-				if saveErr := s.app.Save(e); saveErr != nil {
-					s.logger.Warn("failed to recover applying exposure on startup", "exposure_id", e.Id, "error", saveErr)
-				}
+				expByID[e.Id] = e
 			}
 		}
 	}
+
+	// 补齐有 running job 但状态已不是 applying 的 Exposure 记录。
+	for expID := range jobsByExp {
+		if expID == "" {
+			continue
+		}
+		if _, ok := expByID[expID]; !ok {
+			if rec, err := s.findExposureRecord(expID); err == nil {
+				expByID[expID] = rec
+			}
+		}
+	}
+
+	seen := make(map[string]struct{}, len(jobsByExp)+len(expByID))
+	for expID := range jobsByExp {
+		seen[expID] = struct{}{}
+	}
+	for expID := range expByID {
+		seen[expID] = struct{}{}
+	}
+
+	compensatedAny := false
+	for expID := range seen {
+		jobs := jobsByExp[expID]
+		expRec := expByID[expID]
+
+		if expID == "" || expRec == nil {
+			const msg = "apply job interrupted by process restart; associated exposure no longer exists; check orphan resources"
+			res := &reconcile.Result{
+				ManualActions: []reconcile.ManualAction{{
+					Change: reconcile.Change{Module: ModuleName, Target: expID},
+					Reason: msg,
+					Code:   "exposure.interrupted_manual_reconcile",
+				}},
+			}
+			for _, j := range jobs {
+				s.finalizeJobRecord(j.Id, JobStatusFailed, res, RecoveryStateManualReconcile, msg, nowStr)
+			}
+			continue
+		}
+
+		unlock := s.lockExposure(expID)
+		action := ""
+		if len(jobs) > 0 {
+			action = strings.TrimSpace(jobs[0].GetString("action"))
+		}
+		detail := decodeStatusDetail(expRec.GetString("status_detail"))
+		if detail == nil {
+			detail = &ExposureStatusDetail{}
+		}
+		wasNeverLive := strings.TrimSpace(detail.AppliedHostname) == ""
+		canCompensate := action == PlanActionDelete ||
+			action == PlanActionDisable ||
+			(action == PlanActionApply && wasNeverLive)
+
+		if canCompensate {
+			owner := OwnerKey(expRec.Id)
+			teardownAction := PlanActionDisable
+			if action == PlanActionDelete {
+				teardownAction = PlanActionDelete
+			}
+			compRes, compErr := s.compensateInterruptedExposure(recCtx, expRec, teardownAction)
+			if compErr != nil {
+				errMsg := truncateErr("apply job interrupted by process restart; automatic startup compensation failed: " + compErr.Error())
+				detail.RecoveryState = RecoveryStateCompensationFailed
+				detail.NeedsReplan = "interrupted_apply"
+				expRec.Set("status", StatusError)
+				expRec.Set("last_error", errMsg)
+				expRec.Set("status_detail", encodeJSON(detail))
+				if saveErr := s.app.Save(expRec); saveErr != nil {
+					s.logger.Warn("failed to save exposure after failed startup compensation", "exposure_id", expRec.Id, "error", saveErr)
+				}
+				if compRes == nil {
+					compRes = &reconcile.Result{}
+				}
+				compRes.ManualActions = append(compRes.ManualActions, reconcile.ManualAction{
+					Change: reconcile.Change{Module: ModuleName, Target: owner},
+					Reason: errMsg,
+					Code:   "exposure.interrupted_compensation_failed",
+				})
+				for _, j := range jobs {
+					s.finalizeJobRecord(j.Id, JobStatusFailed, compRes, RecoveryStateCompensationFailed, errMsg, nowStr)
+				}
+				s.recordAudit(recCtx, audit.Event{
+					Actor:  audit.SystemActor(ModuleName),
+					Action: "exposure.startup_recover",
+					Target: expRec.Id,
+					Result: audit.ResultError,
+					Detail: map[string]any{
+						"action":         action,
+						"recovery_state": RecoveryStateCompensationFailed,
+						"error":          errMsg,
+					},
+				})
+				unlock()
+				continue
+			}
+
+			compensatedAny = true
+			const compMsg = "apply job interrupted by process restart; partial managed resources were automatically cleaned up on startup; preview a fresh plan before retrying"
+			switch action {
+			case PlanActionDelete:
+				if delErr := s.app.Delete(expRec); delErr != nil {
+					errMsg := truncateErr("apply job interrupted by process restart; resources cleaned up but failed to delete exposure record: " + delErr.Error())
+					detail.RecoveryState = RecoveryStateCompensationFailed
+					detail.NeedsReplan = "interrupted_apply"
+					expRec.Set("enabled", false)
+					expRec.Set("status", StatusError)
+					expRec.Set("last_error", errMsg)
+					expRec.Set("status_detail", encodeJSON(detail))
+					_ = s.app.Save(expRec)
+					for _, j := range jobs {
+						s.finalizeJobRecord(j.Id, JobStatusFailed, compRes, RecoveryStateCompensationFailed, errMsg, nowStr)
+					}
+					unlock()
+					continue
+				}
+			case PlanActionDisable:
+				detail.AppliedHostname = ""
+				detail.RecoveryState = RecoveryStateCompensated
+				detail.NeedsReplan = ""
+				expRec.Set("enabled", false)
+				expRec.Set("status", StatusDisabled)
+				expRec.Set("last_error", "")
+				expRec.Set("status_detail", encodeJSON(detail))
+				_ = s.app.Save(expRec)
+			default:
+				detail.RecoveryState = RecoveryStateCompensated
+				detail.NeedsReplan = "interrupted_apply"
+				expRec.Set("status", StatusPending)
+				expRec.Set("last_error", "")
+				expRec.Set("status_detail", encodeJSON(detail))
+				_ = s.app.Save(expRec)
+			}
+
+			for _, j := range jobs {
+				s.finalizeJobRecord(j.Id, JobStatusFailed, compRes, RecoveryStateCompensated, compMsg, nowStr)
+			}
+			s.recordAudit(recCtx, audit.Event{
+				Actor:  audit.SystemActor(ModuleName),
+				Action: "exposure.startup_recover",
+				Target: expRec.Id,
+				Result: audit.ResultOK,
+				Detail: map[string]any{
+					"action":         action,
+					"recovery_state": RecoveryStateCompensated,
+				},
+			})
+			unlock()
+			continue
+		}
+
+		// 无法安全自动补偿：保留既有线上对象，在 Exposure 与 Job 上标明需要人工核对并重新预览。
+		const manualMsg = "apply job interrupted by process restart; live resources were left untouched; inspect health, preview a fresh plan, and retry"
+		detail.RecoveryState = RecoveryStateManualReconcile
+		detail.NeedsReplan = "interrupted_apply"
+		expRec.Set("status", StatusError)
+		expRec.Set("last_error", manualMsg)
+		expRec.Set("status_detail", encodeJSON(detail))
+		if saveErr := s.app.Save(expRec); saveErr != nil {
+			s.logger.Warn("failed to recover applying exposure on startup", "exposure_id", expRec.Id, "error", saveErr)
+		}
+		manualRes := &reconcile.Result{
+			ManualActions: []reconcile.ManualAction{{
+				Change: reconcile.Change{Module: ModuleName, Target: OwnerKey(expRec.Id)},
+				Reason: manualMsg,
+				Code:   "exposure.interrupted_manual_reconcile",
+			}},
+		}
+		for _, j := range jobs {
+			s.finalizeJobRecord(j.Id, JobStatusFailed, manualRes, RecoveryStateManualReconcile, manualMsg, nowStr)
+		}
+		s.recordAudit(recCtx, audit.Event{
+			Actor:  audit.SystemActor(ModuleName),
+			Action: "exposure.startup_recover",
+			Target: expRec.Id,
+			Result: audit.ResultError,
+			Detail: map[string]any{
+				"action":         action,
+				"recovery_state": RecoveryStateManualReconcile,
+			},
+		})
+		unlock()
+	}
+
+	if compensatedAny {
+		s.notifyOwnDomainsChanged()
+	}
+}
+
+func (s *Service) compensateInterruptedExposure(ctx context.Context, expRec *core.Record, teardownAction string) (*reconcile.Result, error) {
+	owner := OwnerKey(expRec.Id)
+	ownedCerts, ownedRoutes, ownedProxies, ownedDNS, ownedPM, err := s.snapshotOwnerResources(ctx, owner)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot owned resources for startup compensation: %w", err)
+	}
+	plan, _, _, _, _, _, err := s.buildTeardownReconcilePlan(
+		ctx, teardownAction, expRec, ownedCerts, ownedRoutes, ownedProxies, ownedDNS, ownedPM,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("build startup compensation plan: %w", err)
+	}
+	var res *reconcile.Result
+	if len(plan.Changes) > 0 {
+		res, err = s.reconciler.Execute(ctx, SystemActorExposure, plan)
+		if err != nil {
+			return res, err
+		}
+	}
+	if s.mihomoManaged != nil {
+		if syncRes, mErr := s.mihomoManaged.OwnerSync(ctx, SystemActorExposure, owner, nil); extractMihomoSyncError(syncRes, mErr) != "" {
+			s.logger.Warn("exposure startup compensation mihomo clear failed", "owner", owner, "error", extractMihomoSyncError(syncRes, mErr))
+		}
+	}
+	return res, nil
 }
 
 func jobRecordToDTO(r *core.Record) JobDTO {
@@ -568,9 +831,13 @@ func jobRecordToDTO(r *core.Record) JobDTO {
 	}
 	raw := strings.TrimSpace(r.GetString("result_json"))
 	if raw != "" && raw != "{}" && raw != "null" {
-		var res reconcile.Result
-		if err := json.Unmarshal([]byte(raw), &res); err == nil {
-			dto.Result = &res
+		var wrapped persistedJobResult
+		if err := json.Unmarshal([]byte(raw), &wrapped); err == nil {
+			dto.RecoveryState = wrapped.RecoveryState
+			if wrapped.PlanID != "" || len(wrapped.Steps) > 0 || len(wrapped.ManualActions) > 0 || wrapped.Success {
+				resCopy := wrapped.Result
+				dto.Result = &resCopy
+			}
 		}
 	}
 	return dto

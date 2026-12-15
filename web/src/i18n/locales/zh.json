@@ -2444,6 +2444,17 @@
       "refreshHealth": "刷新状态",
       "degradedTitle": "检测到降级项（只读检查，不会自动修复）",
       "needsReplanNotice": "所属服务配置已修改，请点击「预览并应用」使上游变更生效。",
+      "needsReplanInterruptedNotice": "上一次应用任务因进程关停或重启被中断，请先检查资源状态再点击「预览并应用」重试。",
+      "recovery": {
+        "rolledBackTitle": "关停时已自动回滚",
+        "rolledBackDesc": "服务关停取消了在途应用任务，已完成步骤已由执行器逆序回滚；可重新预览后再应用。",
+        "compensatedTitle": "启动恢复已自动清理半成品资源",
+        "compensatedDesc": "上次进程异常中断遗留的部分受管对象已在启动时自动补偿清理；请重新预览计划后再试。",
+        "manualReconcileTitle": "应用中断，需人工核对后重新应用",
+        "manualReconcileDesc": "该暴露此前已有生效状态，启动恢复未自动删除线上对象；请核对各组件健康状态，预览新计划后重试。",
+        "compensationFailedTitle": "启动自动补偿失败，需人工核对",
+        "compensationFailedDesc": "启动时尝试清理中断遗留对象失败，请查看下方任务错误详情与各组件状态，处理后重新预览并应用。"
+      },
       "mihomoPendingNotice": "此暴露的 mihomo 分流条目已写入但尚未应用到配置文件。",
       "goToMihomoSettings": "前往 mihomo 设置页",
       "retryMihomoSync": "重新同步 mihomo",

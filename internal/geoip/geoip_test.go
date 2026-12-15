@@ -72,6 +72,8 @@ func newTestNetMgr() *netx.Manager {
 	})
 }
 
+func allowLoopbackTarget(netip.Addr) error { return nil }
+
 // TestPrivateReservedFakeIPAndDocAddressesNeverSentOnline 验证 C7 & qa.md Q1：
 // 私有、回环、链路本地、ULA、CGNAT（100.64.0.0/10）归 LOCAL；
 // fake-ip（198.18.0.0/15）、RFC 5737 / RFC 3849 文档地址、组播与保留段归 RESERVED；
@@ -189,6 +191,7 @@ func TestGeoIPThreeModesAndStatusSideEffectFree(t *testing.T) {
 		Cache:             cache,
 		OnlineMinInterval: 1 * time.Millisecond,
 	})
+	svc.SetCheckTargetIPForTest(allowLoopbackTarget)
 	defer svc.Close()
 
 	// 1. ModeLocal 且无 MMDB：Status 报告未就绪且 effective 保持 local，查询公网 IP 绝不发在线请求。
@@ -295,6 +298,7 @@ func TestOnlineSingleflightRateLimitCooldownAndQueueCap(t *testing.T) {
 		MaxQueueSize:      2,
 		MemoryCacheMax:    3,
 	})
+	svc.SetCheckTargetIPForTest(allowLoopbackTarget)
 	defer svc.Close()
 
 	// 1. 并发单飞合并：8 个 goroutine 同时查 1.1.1.1 只发 1 次 HTTP 请求。
@@ -426,6 +430,7 @@ func TestLocalMMDBHotReloadAndVerifiedDownload(t *testing.T) {
 		Secrets:        secResolver,
 		MaxMindBaseURL: dlSrv.URL,
 	})
+	svc.SetCheckTargetIPForTest(allowLoopbackTarget)
 	defer svc.Close()
 
 	// 1. 初始查询命中 V1（JP / AS2497）
@@ -513,6 +518,7 @@ func TestSwitchToLocalDrainsQueuedOnlineRequests(t *testing.T) {
 		OnlineMinInterval: 500 * time.Millisecond,
 		MaxQueueSize:      16,
 	})
+	svc.SetCheckTargetIPForTest(allowLoopbackTarget)
 	defer svc.Close()
 
 	// 1. 先让第一个请求卡在服务端占住单 worker，确保后续 4 个公网 DNS IP 全部进入等待队列。
@@ -645,6 +651,7 @@ func TestGeoIPURLValidationAndDownloadHardening(t *testing.T) {
 		Secrets:        &stubSecretResolver{values: map[string]string{"sec-1": "lic"}},
 		MaxMindBaseURL: dlSrv.URL,
 	})
+	svc.SetCheckTargetIPForTest(allowLoopbackTarget)
 	defer svc.Close()
 
 	if _, err := svc.DownloadMMDB(context.Background()); err == nil || !strings.Contains(err.Error(), "entry limit") {

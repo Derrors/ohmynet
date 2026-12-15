@@ -31,25 +31,26 @@ import (
 
 // ServiceConfig 配置 Exposure 编排服务。
 type ServiceConfig struct {
-	App            core.App
-	Reconciler     *reconcile.Executor
-	Audit          audit.Recorder
-	Logger         *slog.Logger
-	Secrets        SecretMetaReader
-	Devices        DeviceReader
-	PortMappings   PortMappingManager
-	DDNS           DDNSManager
-	ACME           ACMEManager
-	Ingress        IngressManager
-	Tunnel         TunnelManager
-	Agent          AgentManager
-	Netdiag        NetdiagInspector
-	MihomoManaged  MihomoManagedSyncer
-	PlanTTL        time.Duration
-	HealthInterval time.Duration
-	OrphanInterval time.Duration
-	ApplyTimeout   time.Duration
-	Now            func() time.Time
+	App             core.App
+	Reconciler      *reconcile.Executor
+	Audit           audit.Recorder
+	Logger          *slog.Logger
+	Secrets         SecretMetaReader
+	Devices         DeviceReader
+	PortMappings    PortMappingManager
+	DDNS            DDNSManager
+	ACME            ACMEManager
+	Ingress         IngressManager
+	Tunnel          TunnelManager
+	Agent           AgentManager
+	Netdiag         NetdiagInspector
+	MihomoManaged   MihomoManagedSyncer
+	PlanTTL         time.Duration
+	HealthInterval  time.Duration
+	OrphanInterval  time.Duration
+	ApplyTimeout    time.Duration
+	StopWaitTimeout time.Duration
+	Now             func() time.Time
 }
 
 type pendingExposurePlan struct {
@@ -94,25 +95,31 @@ type pendingOrphanPlan struct {
 
 // Service 管理内网 Service、Exposure 编排、聚合 Plan、异步 Apply、健康检查与孤儿扫描。
 type Service struct {
-	app            core.App
-	reconciler     *reconcile.Executor
-	audit          audit.Recorder
-	logger         *slog.Logger
-	secrets        SecretMetaReader
-	devices        DeviceReader
-	portMappings   PortMappingManager
-	ddns           DDNSManager
-	acme           ACMEManager
-	ingress        IngressManager
-	tunnel         TunnelManager
-	agent          AgentManager
-	netdiag        NetdiagInspector
-	mihomoManaged  MihomoManagedSyncer
-	planTTL        time.Duration
-	healthInterval time.Duration
-	orphanInterval time.Duration
-	applyTimeout   time.Duration
-	now            func() time.Time
+	app             core.App
+	reconciler      *reconcile.Executor
+	audit           audit.Recorder
+	logger          *slog.Logger
+	secrets         SecretMetaReader
+	devices         DeviceReader
+	portMappings    PortMappingManager
+	ddns            DDNSManager
+	acme            ACMEManager
+	ingress         IngressManager
+	tunnel          TunnelManager
+	agent           AgentManager
+	netdiag         NetdiagInspector
+	mihomoManaged   MihomoManagedSyncer
+	planTTL         time.Duration
+	healthInterval  time.Duration
+	orphanInterval  time.Duration
+	applyTimeout    time.Duration
+	stopWaitTimeout time.Duration
+	now             func() time.Time
+
+	lifecycleMu     sync.Mutex
+	lifecycleCtx    context.Context
+	lifecycleCancel context.CancelFunc
+	stopStartLink   func() bool
 
 	expLocksMu sync.Mutex
 	expLocks   map[string]*sync.Mutex
@@ -168,6 +175,10 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if applyTimeout <= 0 {
 		applyTimeout = DefaultApplyTimeout
 	}
+	stopWaitTimeout := cfg.StopWaitTimeout
+	if stopWaitTimeout <= 0 {
+		stopWaitTimeout = DefaultStopWaitTimeout
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -179,27 +190,32 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		storeTTL = planTTL + 30*time.Minute
 	}
 
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+
 	return &Service{
-		app:            cfg.App,
-		reconciler:     cfg.Reconciler,
-		audit:          cfg.Audit,
-		logger:         logger,
-		secrets:        cfg.Secrets,
-		devices:        cfg.Devices,
-		portMappings:   cfg.PortMappings,
-		ddns:           cfg.DDNS,
-		acme:           cfg.ACME,
-		ingress:        cfg.Ingress,
-		tunnel:         cfg.Tunnel,
-		agent:          cfg.Agent,
-		netdiag:        cfg.Netdiag,
-		mihomoManaged:  cfg.MihomoManaged,
-		planTTL:        planTTL,
-		healthInterval: healthInterval,
-		orphanInterval: orphanInterval,
-		applyTimeout:   applyTimeout,
-		now:            nowFn,
-		expLocks:       make(map[string]*sync.Mutex),
+		app:             cfg.App,
+		reconciler:      cfg.Reconciler,
+		audit:           cfg.Audit,
+		logger:          logger,
+		secrets:         cfg.Secrets,
+		devices:         cfg.Devices,
+		portMappings:    cfg.PortMappings,
+		ddns:            cfg.DDNS,
+		acme:            cfg.ACME,
+		ingress:         cfg.Ingress,
+		tunnel:          cfg.Tunnel,
+		agent:           cfg.Agent,
+		netdiag:         cfg.Netdiag,
+		mihomoManaged:   cfg.MihomoManaged,
+		planTTL:         planTTL,
+		healthInterval:  healthInterval,
+		orphanInterval:  orphanInterval,
+		applyTimeout:    applyTimeout,
+		stopWaitTimeout: stopWaitTimeout,
+		now:             nowFn,
+		lifecycleCtx:    lifeCtx,
+		lifecycleCancel: lifeCancel,
+		expLocks:        make(map[string]*sync.Mutex),
 		plans: planstore.New[*pendingExposurePlan](planstore.Config[*pendingExposurePlan]{
 			TTL:         storeTTL,
 			MaxEntries:  128,
@@ -267,12 +283,37 @@ func (s *Service) lockExposure(exposureID string) func() {
 	return mu.Unlock
 }
 
+func (s *Service) currentLifecycleCtx() context.Context {
+	s.lifecycleMu.Lock()
+	ctx := s.lifecycleCtx
+	s.lifecycleMu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // Start 在进程启动时：
-// 1. 将上次进程中断遗留的 running job 标为 failed，并把 applying 状态的 Exposure 标为 error（提示重新预览，M3d D7）；
-// 2. 执行首次孤儿对象扫描；
-// 3. 启动 5 分钟只读健康检查循环与每小时孤儿扫描循环。
+// 1. 绑定 Service 生命周期上下文，供后台 Apply 任务作为父上下文；
+// 2. 对上次进程中断遗留的 running job 与 applying exposure 执行启动恢复（能补偿的自动补偿，不能补偿的明确标注）；
+// 3. 启动首次孤儿对象扫描、5 分钟只读健康检查循环与每小时孤儿扫描循环。
 func (s *Service) Start(ctx context.Context) {
-	s.recoverInterruptedJobsOnStartup()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.lifecycleMu.Lock()
+	if s.stopStartLink != nil {
+		s.stopStartLink()
+		s.stopStartLink = nil
+	}
+	if s.lifecycleCtx == nil || s.lifecycleCtx.Err() != nil {
+		s.lifecycleCtx, s.lifecycleCancel = context.WithCancel(context.Background())
+	}
+	cancelFn := s.lifecycleCancel
+	s.stopStartLink = context.AfterFunc(ctx, cancelFn)
+	s.lifecycleMu.Unlock()
+
+	s.recoverInterruptedJobsOnStartup(ctx)
 
 	s.schedRunner.Start(ctx, "exposure.scheduler", s.logger, func(runCtx context.Context) {
 		if _, err := s.ScanOrphans(runCtx); err != nil && runCtx.Err() == nil {
@@ -299,17 +340,33 @@ func (s *Service) Start(ctx context.Context) {
 	})
 }
 
-// Stop 停止后台定时任务并等待在途 Apply 协程收敛退出。
+// Stop 取消 Service 生命周期上下文（通知所有在途 Apply 立即进入 Executor 逆序回滚），
+// 停止后台定时任务，并在覆盖回滚超时的等待上限（默认 35 秒）内等待在途任务收敛退出。
 func (s *Service) Stop() {
+	s.lifecycleMu.Lock()
+	if s.stopStartLink != nil {
+		s.stopStartLink()
+		s.stopStartLink = nil
+	}
+	if s.lifecycleCancel != nil {
+		s.lifecycleCancel()
+	}
+	s.lifecycleMu.Unlock()
+
 	s.schedRunner.Stop()
 	waitDone := make(chan struct{})
 	go func() {
 		s.jobWG.Wait()
 		close(waitDone)
 	}()
+	waitTimeout := s.stopWaitTimeout
+	if waitTimeout <= 0 {
+		waitTimeout = DefaultStopWaitTimeout
+	}
 	select {
 	case <-waitDone:
-	case <-time.After(5 * time.Second):
+	case <-time.After(waitTimeout):
+		s.logger.Warn("timed out waiting for in-flight exposure apply jobs to finish rollback", "timeout", waitTimeout.String())
 	}
 }
 

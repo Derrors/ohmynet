@@ -32,6 +32,10 @@ const (
 	DefaultBroadcastThrottle = 500 * time.Millisecond
 	// DefaultMaxActiveConnections 为单实例活动连接跟踪表上限保护，防止异常网关撑爆内存。
 	DefaultMaxActiveConnections = 50_000
+	// DefaultFlushBackoffInitial 为连续刷盘失败时的初始指数退避时长。
+	DefaultFlushBackoffInitial = 5 * time.Second
+	// DefaultFlushBackoffMax 为连续刷盘失败时的最大指数退避时长。
+	DefaultFlushBackoffMax = 5 * time.Minute
 
 	defaultGeoWorkers    = 4
 	defaultMaxGeoPending = 2048
@@ -63,6 +67,9 @@ type Options struct {
 	Clock                  func() time.Time
 	FlushInterval          time.Duration
 	FlushMaxBufferSize     int
+	MaxBufferEntries       int
+	FlushBackoffInitial    time.Duration
+	FlushBackoffMax        time.Duration
 	CleanupInterval        time.Duration
 	StaleConnectionTimeout time.Duration
 	PruneInterval          time.Duration
@@ -78,6 +85,7 @@ type Status struct {
 	Running              bool      `json:"running"`
 	TrackedConnections   int       `json:"tracked_connections"`
 	BufferSize           int       `json:"buffer_size"`
+	BufferDropped        int64     `json:"buffer_dropped"`
 	GeoBufferSize        int       `json:"geo_buffer_size"`
 	DroppedSnapshots     int64     `json:"dropped_snapshots"`
 	CounterResets        int64     `json:"counter_resets"`
@@ -156,14 +164,18 @@ type Collector struct {
 	lastSnapshotAtMS int64
 	lastBroadcastMS  int64
 
-	flushMu           sync.Mutex
-	lastPruneMS       int64
-	lastFlushAt       atomic.Int64 // UnixMilli
-	lastFlushErr      atomic.Value // string
-	counterResets     atomic.Int64
-	baselined         atomic.Int64
-	staleCleaned      atomic.Int64
-	capacityEvictions atomic.Int64
+	flushMu              sync.Mutex
+	flushBackoffInitial  time.Duration
+	flushBackoffMax      time.Duration
+	consecutiveFlushFail int
+	backoffUntilMS       atomic.Int64 // UnixMilli; 退避期内禁止按条目数或周期重复刷盘
+	lastPruneMS          int64
+	lastFlushAt          atomic.Int64 // UnixMilli
+	lastFlushErr         atomic.Value // string
+	counterResets        atomic.Int64
+	baselined            atomic.Int64
+	staleCleaned         atomic.Int64
+	capacityEvictions    atomic.Int64
 
 	runMu        sync.Mutex
 	running      bool
@@ -236,6 +248,25 @@ func New(opts Options) *Collector {
 		maxGeoPending = defaultMaxGeoPending
 	}
 
+	backoffInit := opts.FlushBackoffInitial
+	if backoffInit <= 0 {
+		backoffInit = DefaultFlushBackoffInitial
+	}
+	backoffMax := opts.FlushBackoffMax
+	if backoffMax <= 0 {
+		backoffMax = DefaultFlushBackoffMax
+	}
+	if backoffMax < backoffInit {
+		backoffMax = backoffInit
+	}
+
+	bb := buffer.New()
+	bb.SetClock(clock)
+	bb.SetLogger(logger)
+	if opts.MaxBufferEntries > 0 {
+		bb.SetMaxEntries(opts.MaxBufferEntries)
+	}
+
 	nowMS := clock().UTC().UnixMilli()
 	geoCtx, geoCancel := context.WithCancel(context.Background())
 
@@ -250,12 +281,14 @@ func New(opts Options) *Collector {
 		clock:                  clock,
 		flushInterval:          flushInterval,
 		flushMaxBufferSize:     flushMax,
+		flushBackoffInitial:    backoffInit,
+		flushBackoffMax:        backoffMax,
 		cleanupInterval:        cleanupInterval,
 		staleConnectionTimeout: staleTimeout,
 		pruneInterval:          pruneInterval,
 		broadcastThrottle:      broadcastThrottle,
 		maxActiveConnections:   maxConns,
-		batchBuffer:            buffer.New(),
+		batchBuffer:            bb,
 		activeConnections:      make(map[string]*trackedConnection),
 		evictedIDs:             make(map[string]uint64),
 		startedAtMS:            nowMS,
@@ -325,9 +358,13 @@ func (c *Collector) Start(sub Subscription) {
 			case <-stopCh:
 				return
 			case <-flushTicker.C:
-				c.flushWithTimeout(15 * time.Second)
+				if !c.inFlushBackoff(c.clock().UTC().UnixMilli()) {
+					c.flushWithTimeout(15 * time.Second)
+				}
 			case <-c.flushTrigger:
-				c.flushWithTimeout(15 * time.Second)
+				if !c.inFlushBackoff(c.clock().UTC().UnixMilli()) {
+					c.flushWithTimeout(15 * time.Second)
+				}
 			}
 		}
 	}()
@@ -596,7 +633,7 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 		c.dispatchGeoLookups(geoBatchByIP, nowMS)
 	}
 
-	if c.batchBuffer.Size() >= c.flushMaxBufferSize {
+	if c.batchBuffer.Size() >= c.flushMaxBufferSize && !c.inFlushBackoff(nowMS) {
 		c.triggerAsyncFlush()
 	}
 
@@ -876,6 +913,11 @@ func (c *Collector) triggerAsyncFlush() {
 	c.flushWithTimeout(15 * time.Second)
 }
 
+func (c *Collector) inFlushBackoff(nowMS int64) bool {
+	until := c.backoffUntilMS.Load()
+	return until > 0 && nowMS < until
+}
+
 func (c *Collector) flushWithTimeout(timeout time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -918,12 +960,28 @@ func (c *Collector) FlushNow(ctx context.Context) buffer.FlushOutcome {
 
 		out = c.batchBuffer.FlushWithHooks(ctx, c.writer, c.instanceID, hooks)
 		if out.HasTrafficUpdates || out.HasCountryUpdates {
-			c.lastFlushAt.Store(c.clock().UTC().UnixMilli())
+			now := c.clock().UTC()
+			c.lastFlushAt.Store(now.UnixMilli())
 			if err := errors.Join(out.TrafficErr, out.CountryErr); err != nil {
+				c.consecutiveFlushFail++
+				shift := c.consecutiveFlushFail - 1
+				if shift > 10 {
+					shift = 10
+				}
+				delay := c.flushBackoffInitial << shift
+				if delay <= 0 || delay > c.flushBackoffMax {
+					delay = c.flushBackoffMax
+				}
+				c.backoffUntilMS.Store(now.Add(delay).UnixMilli())
 				c.lastFlushErr.Store(err.Error())
-				c.logger.Warn("traffic flush failed; retained buffer for retry",
-					"instance_id", c.instanceID, "error", err)
+				c.logger.Warn("traffic flush failed; retained buffer for retry with backoff",
+					"instance_id", c.instanceID,
+					"consecutive_failures", c.consecutiveFlushFail,
+					"backoff", delay.String(),
+					"error", err)
 			} else {
+				c.consecutiveFlushFail = 0
+				c.backoffUntilMS.Store(0)
 				c.lastFlushErr.Store("")
 			}
 		}
@@ -964,6 +1022,7 @@ func (c *Collector) Status() Status {
 		Running:              running,
 		TrackedConnections:   tracked,
 		BufferSize:           c.batchBuffer.Size(),
+		BufferDropped:        c.batchBuffer.TrafficDropped(),
 		GeoBufferSize:        c.batchBuffer.GeoSize(),
 		DroppedSnapshots:     dropped,
 		CounterResets:        c.counterResets.Load(),
