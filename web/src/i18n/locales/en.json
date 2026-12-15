@@ -1678,6 +1678,10 @@
         "label": "SSDP Discovery",
         "desc": "Send ssdp:all and fetch XML only from private same-origin responder IPs"
       },
+      "ptr": {
+        "label": "LAN Reverse DNS (PTR)",
+        "desc": "Disabled by default. Queries the default gateway's DNS for reverse PTR lookups of LAN devices without an mDNS/SSDP hostname or manual name"
+      },
       "traffic": {
         "label": "mihomo Traffic Source IPs",
         "desc": "Refresh last_seen for known IPs and highlight unmatched source IPs without auto-creating devices"

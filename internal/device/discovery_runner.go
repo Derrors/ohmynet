@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/migrations"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
 const (
@@ -219,8 +223,8 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 	}
 	s.discState.running = true
 
-	// 判断本轮是否允许发起主动查询（mDNS / SSDP）
-	wantActive := st.MDNSEnabled || st.SSDPEnabled
+	// 判断本轮是否允许发起主动查询（mDNS / SSDP / PTR）
+	wantActive := st.MDNSEnabled || st.SSDPEnabled || st.PTREnabled
 	runActive := false
 	activeRateLimited := false
 	if wantActive {
@@ -289,8 +293,8 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 		}
 	}
 
-	if runActive && deps.PTR != nil {
-		ptrIPs := collectPTRCandidateIPs(allObs)
+	if runActive && st.PTREnabled && deps.PTR != nil {
+		ptrIPs := s.collectPTRCandidateIPs(allObs)
 		if len(ptrIPs) > 0 {
 			obs, pst, err := deps.PTR(ctx, st.Interface, ptrIPs, now)
 			sum.PTRStats = pst
@@ -379,17 +383,72 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 	return sum, nil
 }
 
-// collectPTRCandidateIPs 从当前轮已采集观测中筛出尚未通过 mDNS/SSDP 获得主机名的非链路本地 IP。
-func collectPTRCandidateIPs(obs []ObservationInput) []string {
-	namedIPs := make(map[string]struct{}, len(obs))
+// collectPTRCandidateIPs 从当前轮已采集观测中筛出需要 PTR 反查的非链路本地 IP，
+// 排除本轮已获 mDNS/SSDP 主机名的地址，以及数据库中已有 mDNS/SSDP 主机名或用户已命名的设备。
+func (s *Service) collectPTRCandidateIPs(obs []ObservationInput) []string {
+	excludedIPs := make(map[string]struct{}, len(obs))
+	excludedMACs := make(map[string]struct{})
+
 	for _, item := range obs {
+		src := strings.ToLower(strings.TrimSpace(item.Source))
+		if src != ObsSourceMDNS && src != ObsSourceSSDP {
+			continue
+		}
 		if sanitizeHostname(item.Hostname) == "" {
 			continue
 		}
 		if ipNorm, _, isLL, ok := NormalizeDiscoveryIP(item.IP); ok && !isLL {
-			namedIPs[ipNorm] = struct{}{}
+			excludedIPs[ipNorm] = struct{}{}
+		}
+		if mac, err := NormalizeMAC(item.MAC); err == nil && mac != "" {
+			excludedMACs[mac] = struct{}{}
 		}
 	}
+
+	if s != nil && s.app != nil {
+		if devCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDevices); err == nil {
+			var recs []*core.Record
+			if err := s.app.RecordQuery(devCol).All(&recs); err == nil {
+				for _, rec := range recs {
+					if !shouldExcludeDeviceFromPTR(rec) {
+						continue
+					}
+					if mac, mErr := NormalizeMAC(rec.GetString("mac")); mErr == nil && mac != "" {
+						excludedMACs[mac] = struct{}{}
+					}
+					for _, rawAlias := range decodeStringArrayField(rec, "alias_macs") {
+						if mac, mErr := NormalizeMAC(rawAlias); mErr == nil && mac != "" {
+							excludedMACs[mac] = struct{}{}
+						}
+					}
+					for _, rawIP := range decodeStringArrayField(rec, "ips") {
+						if ipNorm, _, isLL, ok := NormalizeDiscoveryIP(rawIP); ok && !isLL {
+							excludedIPs[ipNorm] = struct{}{}
+						}
+					}
+					for _, dip := range decodeDiscoveredIPsField(rec) {
+						if ipNorm, _, isLL, ok := NormalizeDiscoveryIP(dip.IP); ok && !isLL {
+							excludedIPs[ipNorm] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 若当前轮观测把某排除 MAC 映射到新 IP，也排除该 IP。
+	for _, item := range obs {
+		mac, err := NormalizeMAC(item.MAC)
+		if err != nil || mac == "" {
+			continue
+		}
+		if _, ex := excludedMACs[mac]; ex {
+			if ipNorm, _, isLL, ok := NormalizeDiscoveryIP(item.IP); ok && !isLL {
+				excludedIPs[ipNorm] = struct{}{}
+			}
+		}
+	}
+
 	seen := make(map[string]struct{}, len(obs))
 	out := make([]string, 0, len(obs))
 	for _, item := range obs {
@@ -397,7 +456,7 @@ func collectPTRCandidateIPs(obs []ObservationInput) []string {
 		if !ok || isLL {
 			continue
 		}
-		if _, named := namedIPs[ipNorm]; named {
+		if _, skip := excludedIPs[ipNorm]; skip {
 			continue
 		}
 		if _, dup := seen[ipNorm]; dup {
@@ -407,6 +466,24 @@ func collectPTRCandidateIPs(obs []ObservationInput) []string {
 		out = append(out, ipNorm)
 	}
 	return out
+}
+
+func shouldExcludeDeviceFromPTR(rec *core.Record) bool {
+	if rec == nil {
+		return false
+	}
+	// 用户已命名（含手动创建、已确认或手动改名）的设备无需 PTR 反查。
+	if strings.TrimSpace(rec.GetString("name_source")) == NameSourceManual || rec.GetBool("confirmed") {
+		return true
+	}
+	// 数据库中已有 mDNS 或 SSDP 更高优先级主机名的设备无需 PTR 反查。
+	if sanitizeHostname(rec.GetString("hostname")) != "" {
+		hs := strings.ToLower(strings.TrimSpace(rec.GetString("hostname_source")))
+		if hs == HostnameSourceMDNS || hs == HostnameSourceSSDP {
+			return true
+		}
+	}
+	return false
 }
 
 // GetDiscoveryStatus 返回脱敏的发现运行状态、累计统计与可选物理网卡列表。

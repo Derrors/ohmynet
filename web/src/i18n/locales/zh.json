@@ -1678,6 +1678,10 @@
         "label": "SSDP 设备发现",
         "desc": "发送 ssdp:all，仅对响应方自身私网地址读取设备描述 XML"
       },
+      "ptr": {
+        "label": "局域网 DNS 反查（PTR）",
+        "desc": "默认关闭。开启后会向默认网关的 DNS 查询局域网设备的反向解析，仅对尚无 mDNS/SSDP 主机名且未手动命名的设备生效"
+      },
       "traffic": {
         "label": "mihomo 流量源 IP",
         "desc": "仅刷新已知 IP 的最后活跃时间并提示未匹配源 IP，不自动建设备"

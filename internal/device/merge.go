@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -100,10 +101,12 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 		manualIPOwner := make(map[string]*core.Record, len(allDevs)*2)
 		discIPsByID := make(map[string][]DiscoveredIP, len(allDevs))
 		discIPOwner := make(map[string]string, len(allDevs)*2)
+		ontIPSet := make(map[string]bool)
 		dirtyIDs := make(map[string]bool)
 
 		for _, rec := range allDevs {
 			devByID[rec.Id] = rec
+			ontBound := isONTBoundRecord(rec)
 			if m, mErr := NormalizeMAC(rec.GetString("mac")); mErr == nil && m != "" {
 				devByMAC[m] = rec
 			}
@@ -120,6 +123,9 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 					if _, exists := manualIPOwner[norm]; !exists {
 						manualIPOwner[norm] = rec
 					}
+					if ontBound {
+						ontIPSet[norm] = true
+					}
 				}
 			}
 			dips := decodeDiscoveredIPsField(rec)
@@ -127,6 +133,16 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 			for _, d := range dips {
 				if d.IP != "" {
 					discIPOwner[d.IP] = rec.Id
+					if ontBound {
+						ontIPSet[d.IP] = true
+					}
+				}
+			}
+			if ontBound {
+				if cfg := decodeStoredAdapterConfig(rec); cfg != nil {
+					if addrIP := extractHostIPFromAddress(cfg.Address); addrIP != "" {
+						ontIPSet[addrIP] = true
+					}
 				}
 			}
 		}
@@ -333,7 +349,7 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 					}
 				}
 				kind := KindClient
-				if inferred := inferDiscoveredKind(ipNorm, hostname, model, detail, gatewayIPSet); inferred != "" {
+				if inferred := inferDiscoveredKind(ipNorm, hostname, model, detail, gatewayIPSet, ipNorm != "" && ontIPSet[ipNorm]); inferred != "" {
 					kind = inferred
 				}
 
@@ -432,8 +448,8 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 						}
 					}
 					curKind := strings.TrimSpace(rec.GetString("kind"))
-					if strings.TrimSpace(rec.GetString("kind_source")) != KindSourceManual && (curKind == "" || curKind == KindClient) {
-						if inferred := inferDiscoveredKind(ipNorm, curHostname, curModel, detail, gatewayIPSet); inferred != "" && inferred != curKind {
+					if !isONTBoundRecord(rec) && strings.TrimSpace(rec.GetString("kind_source")) != KindSourceManual && (curKind == "" || curKind == KindClient) {
+						if inferred := inferDiscoveredKind(ipNorm, curHostname, curModel, detail, gatewayIPSet, ipNorm != "" && ontIPSet[ipNorm]); inferred != "" && inferred != curKind {
 							rec.Set("kind", inferred)
 							rec.Set("kind_source", KindSourceAuto)
 							dirtyIDs[rec.Id] = true
@@ -1249,20 +1265,57 @@ func isAutoPendingName(curName, mac, prevHostname, prevModel string) bool {
 	return false
 }
 
-// inferDiscoveredKind 根据高置信度信号为尚未确认的自动发现设备推断类型（router / host），否则返回空串保持默认 client。
-func inferDiscoveredKind(ipNorm, hostname, model string, detail map[string]any, gatewayIPSet map[string]bool) string {
-	// 1. 路由器高置信度信号：命中物理出口默认网关 IP，或 SSDP 上报 InternetGatewayDevice / WANDevice
-	if ipNorm != "" && gatewayIPSet[ipNorm] {
-		return KindRouter
+func isONTBoundRecord(rec *core.Record) bool {
+	if rec == nil {
+		return false
 	}
-	for _, key := range []string{"deviceType", "st"} {
-		if raw, ok := detail[key]; ok {
-			if s, isStr := raw.(string); isStr {
-				lower := strings.ToLower(s)
-				if strings.Contains(lower, "internetgatewaydevice") ||
-					strings.Contains(lower, ":wandevice:") ||
-					strings.Contains(lower, ":wanconnectiondevice:") {
-					return KindRouter
+	if strings.TrimSpace(rec.GetString("kind")) == KindONT {
+		return true
+	}
+	if strings.TrimSpace(rec.GetString("adapter_type")) != "" {
+		return true
+	}
+	return decodeStoredAdapterConfig(rec) != nil
+}
+
+func extractHostIPFromAddress(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if norm, err := NormalizeIP(trimmed); err == nil {
+		return norm
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	if norm, err := NormalizeIP(u.Hostname()); err == nil {
+		return norm
+	}
+	return ""
+}
+
+// inferDiscoveredKind 根据高置信度信号为尚未确认的自动发现设备推断类型（router / host），否则返回空串保持默认 client。
+// 规则：
+//  1. 已绑定光猫的设备绝不因默认网关或 SSDP IGD 信号被改判为 router；
+//  2. 仅出现 _smb._tcp / _afpovertcp._tcp / _nfs._tcp 文件共享服务不足以判定为 host（桌面端开启共享同样会广播）；
+//  3. 客户端关键词按词边界匹配，避免 watchtower / netwatch-server 等服务器名称误命中 watch。
+func inferDiscoveredKind(ipNorm, hostname, model string, detail map[string]any, gatewayIPSet map[string]bool, isONTBound bool) string {
+	// 1. 路由器高置信度信号：命中物理出口默认网关 IP，或 SSDP 上报 InternetGatewayDevice / WANDevice（已绑定光猫时豁免）
+	if !isONTBound {
+		if ipNorm != "" && gatewayIPSet[ipNorm] {
+			return KindRouter
+		}
+		for _, key := range []string{"deviceType", "st"} {
+			if raw, ok := detail[key]; ok {
+				if s, isStr := raw.(string); isStr {
+					lower := strings.ToLower(s)
+					if strings.Contains(lower, "internetgatewaydevice") ||
+						strings.Contains(lower, ":wandevice:") ||
+						strings.Contains(lower, ":wanconnectiondevice:") {
+						return KindRouter
+					}
 				}
 			}
 		}
@@ -1278,37 +1331,76 @@ func inferDiscoveredKind(ipNorm, hostname, model string, detail map[string]any, 
 	) {
 		return KindHost
 	}
-	for _, svc := range extractStringSliceFromDetail(detail, "mdns_services") {
-		lower := strings.ToLower(svc)
-		if lower == "_smb._tcp" || lower == "_afpovertcp._tcp" || lower == "_nfs._tcp" {
-			return KindHost
-		}
-	}
 	return ""
 }
 
+var clientSingleWordMarkers = map[string]struct{}{
+	"iphone":     {},
+	"ipad":       {},
+	"macbook":    {},
+	"macbookpro": {},
+	"macbookair": {},
+	"imac":       {},
+	"appletv":    {},
+	"homepod":    {},
+	"watch":      {},
+	"pixel":      {},
+	"galaxy":     {},
+	"android":    {},
+	"xiaomi":     {},
+	"redmi":      {},
+	"huawei":     {},
+	"oppo":       {},
+	"vivo":       {},
+	"laptop":     {},
+	"phone":      {},
+	"tablet":     {},
+}
+
 func looksLikeClientDevice(hostname, model string) bool {
-	combined := strings.ToLower(hostname + " " + model)
-	for _, marker := range []string{
-		"iphone", "ipad", "macbook", "imac", "apple tv", "appletv",
-		"homepod", "apple watch", "watch", "pixel", "galaxy",
-		"android", "xiaomi", "redmi", "huawei", "oppo", "vivo",
-		"laptop", "phone", "tablet",
-	} {
-		if strings.Contains(combined, marker) {
+	tokens := splitAlnumTokens(hostname + " " + model)
+	for i, tok := range tokens {
+		if _, ok := clientSingleWordMarkers[tok]; ok {
 			return true
+		}
+		// 支持双词短语 "apple tv" / "apple watch"
+		if tok == "apple" && i+1 < len(tokens) && (tokens[i+1] == "tv" || tokens[i+1] == "watch") {
+			return true
+		}
+		// 兼容型号数字后缀（如 iPhone15,2 / Watch6,1 / MacBookPro18,1 / Pixel8）：
+		// 仅允许完整关键词后紧跟纯数字，不匹配 watchtower / netwatch 等普通词。
+		for marker := range clientSingleWordMarkers {
+			if len(tok) > len(marker) && strings.HasPrefix(tok, marker) && isAllASCIIZeroToNine(tok[len(marker):]) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func splitAlnumTokens(raw string) []string {
+	return strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	})
+}
+
+func isAllASCIIZeroToNine(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func hasHostnameToken(hostname string, targets ...string) bool {
 	if hostname == "" {
 		return false
 	}
-	tokens := strings.FieldsFunc(strings.ToLower(hostname), func(r rune) bool {
-		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
-	})
+	tokens := splitAlnumTokens(hostname)
 	for _, tok := range tokens {
 		for _, target := range targets {
 			if tok == target {

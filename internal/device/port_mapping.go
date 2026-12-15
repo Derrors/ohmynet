@@ -732,6 +732,12 @@ func (s *Service) ScanOrphanPortMappings(ctx context.Context, actor, ip string, 
 		})
 	}
 
+	s.logger.Info("upnp port mapping orphan scan completed",
+		"manual", manual,
+		"scanned_count", len(entries),
+		"orphan_count", len(orphans),
+	)
+
 	return &OrphanPortMappingScanResult{
 		ScannedCount: len(entries),
 		Orphans:      orphans,

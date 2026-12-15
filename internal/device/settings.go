@@ -39,6 +39,7 @@ type DiscoverySettings struct {
 	NeighborEnabled     bool   `json:"neighbor_enabled"`
 	MDNSEnabled         bool   `json:"mdns_enabled"`
 	SSDPEnabled         bool   `json:"ssdp_enabled"`
+	PTREnabled          bool   `json:"ptr_enabled"`
 	TrafficEnabled      bool   `json:"traffic_enabled"`
 	NeighborIntervalSec int    `json:"neighbor_interval_sec"`
 	ActiveIntervalSec   int    `json:"active_interval_sec"`
@@ -47,13 +48,14 @@ type DiscoverySettings struct {
 	Interface           string `json:"interface"`
 }
 
-// DefaultDiscoverySettings 返回满足 M5 D5/C3 约束的默认发现设置（总开关默认关闭）。
+// DefaultDiscoverySettings 返回默认设备发现设置（总开关与 PTR 反查默认关闭）。
 func DefaultDiscoverySettings() DiscoverySettings {
 	return DiscoverySettings{
 		Enabled:             false,
 		NeighborEnabled:     true,
 		MDNSEnabled:         true,
 		SSDPEnabled:         true,
+		PTREnabled:          false,
 		TrafficEnabled:      true,
 		NeighborIntervalSec: defaultNeighborIntSec,
 		ActiveIntervalSec:   defaultActiveIntSec,
@@ -130,6 +132,7 @@ func (s *Service) UpdateDiscoverySettings(ctx context.Context, actor, ip string,
 			"neighbor_enabled":      norm.NeighborEnabled,
 			"mdns_enabled":          norm.MDNSEnabled,
 			"ssdp_enabled":          norm.SSDPEnabled,
+			"ptr_enabled":           norm.PTREnabled,
 			"traffic_enabled":       norm.TrafficEnabled,
 			"neighbor_interval_sec": norm.NeighborIntervalSec,
 			"active_interval_sec":   norm.ActiveIntervalSec,
