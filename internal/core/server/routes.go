@@ -7,8 +7,11 @@ import (
 	"path"
 	"strings"
 
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
+
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/hook"
 )
 
 // RouteOptions 控制路由注册时的可选行为（如显式开启 CORS）。
@@ -39,6 +42,7 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 		}))
 	}
 
+	se.Router.Bind(ingressProtoMiddleware(svcs.IngressProtoToken))
 	se.Router.Bind(subLogsScrubMiddleware())
 	se.Router.Bind(healthEnrichMiddleware(svcs.Secret.KeyMismatch))
 
@@ -135,12 +139,25 @@ func servesHTML(webFS fs.FS, rawPath string) bool {
 	return false
 }
 
+func ingressProtoMiddleware(expectedToken string) *hook.Handler[*core.RequestEvent] {
+	return &hook.Handler[*core.RequestEvent]{
+		Id:       "ohmynetIngressProto",
+		Priority: apis.DefaultActivityLoggerMiddlewarePriority + 2,
+		Func: func(e *core.RequestEvent) error {
+			if e.Request != nil {
+				e.Request = streamguard.StripAndVerifyIngressProto(e.Request, expectedToken)
+			}
+			return e.Next()
+		},
+	}
+}
+
 // buildFrontendCSP 构造前端 HTML 的 Content-Security-Policy 头：
-// 禁用第三方资源与 unsafe-eval，并按当前请求的 Host 动态补齐同源 ws:/wss: 连接白名单。
+// 禁用第三方资源与 unsafe-eval，并按当前请求的 Host 与服务端判定协议动态补齐同源 ws:/wss: 连接白名单。
 func buildFrontendCSP(r *http.Request) string {
 	connectSrc := "'self'"
 	if host := sanitizeCSPHost(r.Host); host != "" {
-		isHTTPS := r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+		isHTTPS := streamguard.RequestScheme(r, "") == "https"
 		if isHTTPS {
 			connectSrc = fmt.Sprintf("'self' wss://%s", host)
 		} else {

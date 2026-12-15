@@ -18,6 +18,7 @@ import (
 // - admin 可创建/更新/删除 Service；
 // - 默认 EnableFakeDNS=false 时 /api/ddns/fake/records 与 /api/ddns/fake/fault 返回 404（A1）。
 func TestM3dExposureRoutesRBACAndFakeDebugRouteDisabled(t *testing.T) {
+	t.Parallel()
 	app, _, mux := setupServerTestEnv(t)
 
 	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)

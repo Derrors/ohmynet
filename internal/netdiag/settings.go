@@ -3,13 +3,20 @@
 package netdiag
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/netx/ipclass"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -92,7 +99,7 @@ func ValidateAndNormalizeLinkSettings(in LinkSettings) (LinkSettings, error) {
 	if proxyURL != "" {
 		norm, err := netx.ValidateLoopbackProxyURL(proxyURL)
 		if err != nil {
-			return LinkSettings{}, fmt.Errorf("%w: link.proxy_url: %v", ErrInvalidSettings, err)
+			return LinkSettings{}, fmt.Errorf("%w: link.proxy_url: %s", ErrInvalidSettings, redact.StringURLs(err.Error()))
 		}
 		proxyURL = norm
 	}
@@ -148,7 +155,7 @@ func ValidateAndNormalizeSettings(in Settings) (Settings, []string, error) {
 	for _, raw := range in.DNSUpstreams {
 		norm, _, err := netx.NormalizeDNSUpstream(raw)
 		if err != nil {
-			return Settings{}, nil, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
+			return Settings{}, nil, fmt.Errorf("%w: %s", ErrInvalidSettings, redact.StringURLs(err.Error()))
 		}
 		if _, dup := dnsSeen[norm]; !dup {
 			dnsSeen[norm] = struct{}{}
@@ -178,6 +185,35 @@ func ValidateAndNormalizeSettings(in Settings) (Settings, []string, error) {
 	}, warns, nil
 }
 
+func validateSingleEchoURL(field, raw string) (string, bool, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false, fmt.Errorf("%w: %s contains empty URL", ErrInvalidSettings, field)
+	}
+	safeURL := redact.StringURLs(s)
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return "", false, fmt.Errorf("%w: %s has invalid URL %q", ErrInvalidSettings, field, safeURL)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", false, fmt.Errorf("%w: %s URL %q must use https:// or http://", ErrInvalidSettings, field, safeURL)
+	}
+	if u.User != nil {
+		return "", false, fmt.Errorf("%w: %s URL %q must not embed credentials", ErrInvalidSettings, field, safeURL)
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return "", false, fmt.Errorf("%w: %s URL %q targets disallowed local host", ErrInvalidSettings, field, safeURL)
+	}
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if checkErr := ipclass.CheckPublic(ip); checkErr != nil {
+			return "", false, fmt.Errorf("%w: %s URL %q targets disallowed IP: %v", ErrInvalidSettings, field, safeURL, checkErr)
+		}
+	}
+	return s, scheme == "http", nil
+}
+
 func validateEchoURLList(field string, list []string, minLen, maxLen int) ([]string, []string, error) {
 	if len(list) < minLen || len(list) > maxLen {
 		return nil, nil, fmt.Errorf("%w: %s must contain between %d and %d URLs", ErrInvalidSettings, field, minLen, maxLen)
@@ -188,22 +224,11 @@ func validateEchoURLList(field string, list []string, minLen, maxLen int) ([]str
 	hasHTTP := false
 
 	for _, raw := range list {
-		s := strings.TrimSpace(raw)
-		if s == "" {
-			return nil, nil, fmt.Errorf("%w: %s contains empty URL", ErrInvalidSettings, field)
+		s, isHTTP, err := validateSingleEchoURL(field, raw)
+		if err != nil {
+			return nil, nil, err
 		}
-		u, err := url.Parse(s)
-		if err != nil || u.Host == "" {
-			return nil, nil, fmt.Errorf("%w: %s has invalid URL %q", ErrInvalidSettings, field, s)
-		}
-		scheme := strings.ToLower(u.Scheme)
-		if scheme != "https" && scheme != "http" {
-			return nil, nil, fmt.Errorf("%w: %s URL %q must use https:// or http://", ErrInvalidSettings, field, s)
-		}
-		if u.User != nil {
-			return nil, nil, fmt.Errorf("%w: %s URL %q must not embed credentials", ErrInvalidSettings, field, s)
-		}
-		if scheme == "http" {
+		if isHTTP {
 			hasHTTP = true
 		}
 		if _, dup := seen[s]; !dup {
@@ -220,19 +245,211 @@ func validateEchoURLList(field string, list []string, minLen, maxLen int) ([]str
 	return out, warns, nil
 }
 
+func sanitizeEchoURLListForLoad(field string, list, defaults []string, minLen, maxLen int) ([]string, []string) {
+	seen := make(map[string]struct{}, len(list)+len(defaults))
+	out := make([]string, 0, max(len(list), minLen))
+	var warns []string
+	stripped := 0
+	hasHTTP := false
+
+	for _, raw := range list {
+		s, isHTTP, err := validateSingleEchoURL(field, raw)
+		if err != nil {
+			stripped++
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		if len(out) >= maxLen {
+			stripped++
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+		if isHTTP {
+			hasHTTP = true
+		}
+	}
+	if stripped > 0 {
+		warns = append(warns, fmt.Sprintf("%s_invalid_stripped", field))
+	}
+	if len(out) < minLen {
+		for _, def := range defaults {
+			if len(out) >= minLen {
+				break
+			}
+			if _, dup := seen[def]; dup {
+				continue
+			}
+			seen[def] = struct{}{}
+			out = append(out, def)
+		}
+		warns = append(warns, fmt.Sprintf("%s_defaults_filled", field))
+	}
+	if hasHTTP {
+		warns = append(warns, fmt.Sprintf("%s_uses_plaintext_http", field))
+	}
+	return out, warns
+}
+
+func sanitizeLoadedSettings(stored Settings) (Settings, []string) {
+	defaults := DefaultSettings()
+	var warns []string
+
+	v4, warnsV4 := sanitizeEchoURLListForLoad("echo_sources_v4", stored.EchoSourcesV4, defaults.EchoSourcesV4, MinEchoSourcesV4, MaxEchoSources)
+	v6, warnsV6 := sanitizeEchoURLListForLoad("echo_sources_v6", stored.EchoSourcesV6, defaults.EchoSourcesV6, MinEchoSourcesV6, MaxEchoSources)
+	warns = append(warns, warnsV4...)
+	warns = append(warns, warnsV6...)
+
+	interval := stored.IntervalMinutes
+	if interval < MinIntervalMinutes || interval > MaxIntervalMinutes {
+		interval = defaults.IntervalMinutes
+		warns = append(warns, "interval_minutes_reset_to_default")
+	}
+
+	dnsSeen := make(map[string]struct{}, len(stored.DNSUpstreams))
+	dnsNorm := make([]string, 0, len(stored.DNSUpstreams))
+	dnsDropped := false
+	for _, raw := range stored.DNSUpstreams {
+		norm, _, err := netx.NormalizeDNSUpstream(raw)
+		if err != nil {
+			dnsDropped = true
+			continue
+		}
+		if _, dup := dnsSeen[norm]; dup {
+			continue
+		}
+		if len(dnsNorm) >= MaxDNSUpstreams {
+			dnsDropped = true
+			continue
+		}
+		dnsSeen[norm] = struct{}{}
+		dnsNorm = append(dnsNorm, norm)
+	}
+	if len(dnsNorm) == 0 {
+		dnsNorm = defaults.DNSUpstreams
+		dnsDropped = true
+	}
+	if dnsDropped {
+		warns = append(warns, "dns_upstreams_sanitized")
+	}
+
+	linkCfg := DefaultLinkSettings()
+	if stored.Link != nil {
+		linkCfg.Enabled = stored.Link.Enabled
+		linkCfg.Notify = stored.Link.Notify
+		linkSanitized := false
+		if stored.Link.WindowRounds >= MinLinkWindowRounds && stored.Link.WindowRounds <= MaxLinkWindowRounds {
+			linkCfg.WindowRounds = stored.Link.WindowRounds
+		} else {
+			linkSanitized = true
+		}
+		proxyURL := strings.TrimSpace(stored.Link.ProxyURL)
+		if proxyURL != "" {
+			if norm, err := netx.ValidateLoopbackProxyURL(proxyURL); err == nil {
+				linkCfg.ProxyURL = norm
+			} else {
+				linkSanitized = true
+			}
+		}
+		if linkSanitized {
+			warns = append(warns, "link_settings_sanitized")
+		}
+	}
+
+	recovered := Settings{
+		EchoSourcesV4:   v4,
+		EchoSourcesV6:   v6,
+		DNSUpstreams:    dnsNorm,
+		IntervalMinutes: interval,
+		Link:            &linkCfg,
+	}
+	if _, _, err := ValidateAndNormalizeSettings(recovered); err != nil {
+		return defaults, []string{"settings_fallback_defaults"}
+	}
+	if len(warns) == 0 {
+		warns = []string{"settings_fallback_defaults"}
+	}
+	return recovered, warns
+}
+
+var (
+	settingsWarnMu    sync.Mutex
+	settingsWarnState = make(map[string]string)
+)
+
+const maxSettingsWarnScopes = 128
+
+func settingsWarnScope(app core.App) string {
+	if app == nil {
+		return ""
+	}
+	if dir := strings.TrimSpace(app.DataDir()); dir != "" {
+		return dir
+	}
+	return fmt.Sprintf("%p", app)
+}
+
+func settingsSanitizeSignature(stored Settings, warns []string) string {
+	raw, _ := json.Marshal(struct {
+		Settings Settings `json:"s"`
+		Warns    []string `json:"w"`
+	}{Settings: stored, Warns: warns})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:16])
+}
+
+func shouldLogSettingsSanitizeWarn(scope, sig string) bool {
+	settingsWarnMu.Lock()
+	defer settingsWarnMu.Unlock()
+	if prev, ok := settingsWarnState[scope]; ok && prev == sig {
+		return false
+	}
+	if len(settingsWarnState) >= maxSettingsWarnScopes {
+		clear(settingsWarnState)
+	}
+	settingsWarnState[scope] = sig
+	return true
+}
+
+func clearSettingsSanitizeWarn(scope string) {
+	settingsWarnMu.Lock()
+	delete(settingsWarnState, scope)
+	settingsWarnMu.Unlock()
+}
+
 // LoadSettings 从 core/settings 读取持久化诊断配置；未配置时返回默认值。
+// 若持久化配置中存在因安全策略收紧而不再合法的单个条目，仅剔除/修正不合规项并保留其余有效字段，
+// 同时通过 warns 与脱敏日志（同一份配置进程内仅记录一次，变更后重新记录）向用户和运维明确告警，绝不静默丢弃整份配置。
 func LoadSettings(app core.App) (Settings, []string, error) {
 	stored, found, err := settings.Get[Settings](app, SettingsKey)
 	if err != nil {
 		return DefaultSettings(), nil, err
 	}
+	scope := settingsWarnScope(app)
 	if !found {
+		clearSettingsSanitizeWarn(scope)
 		return DefaultSettings(), nil, nil
 	}
 	norm, warns, err := ValidateAndNormalizeSettings(stored)
 	if err != nil {
-		return DefaultSettings(), nil, nil
+		recovered, recWarns := sanitizeLoadedSettings(stored)
+		for i, w := range recWarns {
+			recWarns[i] = redact.TextWithKey(nil, w)
+		}
+		if app != nil && app.Logger() != nil {
+			sig := settingsSanitizeSignature(stored, recWarns)
+			if shouldLogSettingsSanitizeWarn(scope, sig) {
+				app.Logger().Warn("persisted netdiag settings sanitized on load",
+					"error", redact.TextWithKey(nil, err.Error()),
+					"warnings", recWarns,
+				)
+			}
+		}
+		return recovered, recWarns, nil
 	}
+	clearSettingsSanitizeWarn(scope)
 	return norm, warns, nil
 }
 

@@ -3,6 +3,7 @@
 package netx
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -15,20 +16,34 @@ import (
 )
 
 // LinuxSysNet 基于 netlink、/sys/class/net 与 /proc/net/if_inet6 读取真实宿主机网络信息。
-type LinuxSysNet struct{}
+type LinuxSysNet struct {
+	sysNetRoot string
+}
 
 // NewLinuxSysNet 创建 Linux 系统网络读取实现。
 func NewLinuxSysNet() *LinuxSysNet {
 	return &LinuxSysNet{}
 }
 
-func isTUNInterface(link netlink.Link) bool {
+// NewLinuxSysNetWithRoot 创建指定 sysfs 根目录的 LinuxSysNet（主要用于测试覆盖 sysfs 拓扑与不可读路径）。
+func NewLinuxSysNetWithRoot(sysNetRoot string) *LinuxSysNet {
+	return &LinuxSysNet{sysNetRoot: strings.TrimSpace(sysNetRoot)}
+}
+
+func (l *LinuxSysNet) sysRoot() string {
+	if l != nil && strings.TrimSpace(l.sysNetRoot) != "" {
+		return l.sysNetRoot
+	}
+	return "/sys/class/net"
+}
+
+func isTUNInterface(sysNetRoot string, link netlink.Link) bool {
 	if link == nil {
 		return false
 	}
 	name := link.Attrs().Name
 	if name != "" {
-		if _, err := os.Stat(filepath.Join("/sys/class/net", name, "tun_flags")); err == nil {
+		if _, err := os.Stat(filepath.Join(sysNetRoot, name, "tun_flags")); err == nil {
 			return true
 		}
 	}
@@ -36,24 +51,50 @@ func isTUNInterface(link netlink.Link) bool {
 	return t == "tun" || t == "tuntap"
 }
 
-// Links 读取全部网络接口及其 TUN/状态标识。
+// Links 读取全部网络接口及其 TUN、硬件设备与网桥/下层拓扑标识。
+// 当 sysfs 根目录不可读/为空或接口拓扑目录读取返回非 ENOENT 错误时，不阻断 netlink 列表返回
+// （确保物理出口选择、设备发现与链路诊断不受影响），而是为受影响接口置位 TopologyUnreliable，
+// 由 /sub 局域网直连判定单独消费并整体闭环拒绝。
 func (l *LinuxSysNet) Links() ([]LinkInfo, error) {
 	links, err := netlink.LinkList()
 	if err != nil {
 		return nil, fmt.Errorf("list links: %w", err)
 	}
+	sysRoot := l.sysRoot()
+	rootEntries, rootErr := os.ReadDir(sysRoot)
+	sysfsUnavailable := rootErr != nil || len(rootEntries) == 0
+
 	out := make([]LinkInfo, 0, len(links))
 	for _, lk := range links {
 		attrs := lk.Attrs()
-		out = append(out, LinkInfo{
+		item := LinkInfo{
 			Index:        attrs.Index,
 			Name:         attrs.Name,
 			Type:         lk.Type(),
 			HardwareAddr: attrs.HardwareAddr.String(),
-			IsTUN:        isTUNInterface(lk),
+			IsTUN:        isTUNInterface(sysRoot, lk),
 			IsUp:         attrs.Flags&net.FlagUp != 0,
 			IsLoopback:   attrs.Flags&net.FlagLoopback != 0,
-		})
+			MasterIndex:  attrs.MasterIndex,
+		}
+		if sysfsUnavailable {
+			item.TopologyUnreliable = true
+		} else {
+			hasDev, brPorts, lowerLinks, topoErr := InspectSysfsLinkTopology(sysRoot, attrs.Name)
+			if topoErr != nil {
+				if errors.Is(topoErr, os.ErrNotExist) {
+					// 接口在 netlink 枚举与 sysfs 读取之间瞬时消失时跳过该条目，避免单接口抖动误报。
+					continue
+				}
+				item.TopologyUnreliable = true
+			} else {
+				phys := hasDev
+				item.BridgePorts = brPorts
+				item.LowerLinks = lowerLinks
+				item.PhysicalDevice = &phys
+			}
+		}
+		out = append(out, item)
 	}
 	return out, nil
 }
@@ -64,6 +105,16 @@ func (l *LinuxSysNet) Addrs(linkName string) ([]IPAddrInfo, error) {
 	links, err := netlink.LinkList()
 	if err != nil {
 		return nil, fmt.Errorf("list links for addrs: %w", err)
+	}
+
+	linkByIndex := make(map[int]string, len(links))
+	var targetLink netlink.Link
+	for _, lk := range links {
+		attrs := lk.Attrs()
+		linkByIndex[attrs.Index] = attrs.Name
+		if linkName != "" && attrs.Name == linkName {
+			targetLink = lk
+		}
 	}
 
 	var procV6 []IPAddrInfo
@@ -84,58 +135,69 @@ func (l *LinuxSysNet) Addrs(linkName string) ([]IPAddrInfo, error) {
 		procMap[v6Key{link: item.LinkName, ip: item.IP}] = item
 	}
 
-	out := make([]IPAddrInfo, 0, 16)
+	var nlAddrs []netlink.Addr
+	if linkName == "" {
+		nlAddrs, err = netlink.AddrList(nil, netlink.FAMILY_ALL)
+		if err != nil {
+			return nil, fmt.Errorf("list all addrs: %w", err)
+		}
+	} else if targetLink != nil {
+		nlAddrs, err = netlink.AddrList(targetLink, netlink.FAMILY_ALL)
+		if err != nil {
+			return nil, fmt.Errorf("list addrs for link %q: %w", linkName, err)
+		}
+	}
+
+	out := make([]IPAddrInfo, 0, len(nlAddrs)+len(procV6))
 	seenV6 := make(map[v6Key]bool, len(procV6))
 
-	for _, lk := range links {
-		name := lk.Attrs().Name
-		if linkName != "" && name != linkName {
+	for _, a := range nlAddrs {
+		if a.IPNet == nil {
 			continue
 		}
-		nlAddrs, err := netlink.AddrList(lk, netlink.FAMILY_ALL)
-		if err != nil {
+		ip, ok := netip.AddrFromSlice(a.IPNet.IP)
+		if !ok {
 			continue
 		}
-		for _, a := range nlAddrs {
-			if a.IPNet == nil {
-				continue
-			}
-			ip, ok := netip.AddrFromSlice(a.IPNet.IP)
-			if !ok {
-				continue
-			}
-			ip = ip.Unmap()
-			ones, _ := a.IPNet.Mask.Size()
-			flags := uint32(a.Flags)
-			info := IPAddrInfo{
-				LinkIndex:   lk.Attrs().Index,
-				LinkName:    name,
-				IP:          ip,
-				PrefixLen:   ones,
-				Scope:       a.Scope,
-				Flags:       flags,
-				Temporary:   flags&FlagIPv6Temporary != 0,
-				Deprecated:  flags&FlagIPv6Deprecated != 0,
-				Permanent:   flags&FlagIPv6Permanent != 0,
-				PreferedLft: a.PreferedLft,
-				ValidLft:    a.ValidLft,
-			}
-			if ip.Is6() {
-				k := v6Key{link: name, ip: ip}
-				if pInfo, ok := procMap[k]; ok {
-					info.Flags |= pInfo.Flags
-					info.Temporary = info.Temporary || pInfo.Temporary
-					info.Deprecated = info.Deprecated || pInfo.Deprecated
-					info.Permanent = info.Permanent || pInfo.Permanent
-					if info.PrefixLen == 0 {
-						info.PrefixLen = pInfo.PrefixLen
-					}
-					info.Scope = pInfo.Scope
+		ip = ip.Unmap()
+		linkIdx := a.LinkIndex
+		if targetLink != nil && linkIdx == 0 {
+			linkIdx = targetLink.Attrs().Index
+		}
+		name := linkByIndex[linkIdx]
+		if linkName != "" && name == "" {
+			name = linkName
+		}
+		ones, _ := a.IPNet.Mask.Size()
+		flags := uint32(a.Flags)
+		info := IPAddrInfo{
+			LinkIndex:   linkIdx,
+			LinkName:    name,
+			IP:          ip,
+			PrefixLen:   ones,
+			Scope:       a.Scope,
+			Flags:       flags,
+			Temporary:   flags&FlagIPv6Temporary != 0,
+			Deprecated:  flags&FlagIPv6Deprecated != 0,
+			Permanent:   flags&FlagIPv6Permanent != 0,
+			PreferedLft: a.PreferedLft,
+			ValidLft:    a.ValidLft,
+		}
+		if ip.Is6() {
+			k := v6Key{link: name, ip: ip}
+			if pInfo, ok := procMap[k]; ok {
+				info.Flags |= pInfo.Flags
+				info.Temporary = info.Temporary || pInfo.Temporary
+				info.Deprecated = info.Deprecated || pInfo.Deprecated
+				info.Permanent = info.Permanent || pInfo.Permanent
+				if info.PrefixLen == 0 {
+					info.PrefixLen = pInfo.PrefixLen
 				}
-				seenV6[k] = true
+				info.Scope = pInfo.Scope
 			}
-			out = append(out, info)
+			seenV6[k] = true
 		}
+		out = append(out, info)
 	}
 
 	for _, item := range procV6 {
@@ -151,7 +213,56 @@ func (l *LinuxSysNet) Addrs(linkName string) ([]IPAddrInfo, error) {
 	return out, nil
 }
 
-// Routes 读取指定路由表和地址族的路由项。
+// convertNetlinkRoute 将 netlink.Route 展开为一条或多条 RouteInfo。
+// 对于 ECMP/多路径路由（MultiPath 非空），将每个有效下一跳各自展开为独立 RouteInfo，
+// 以便出口选择与容器回退网关集合完整覆盖全部下一跳。
+func convertNetlinkRoute(r netlink.Route, linkNames map[int]string) []RouteInfo {
+	base := RouteInfo{
+		Table:    r.Table,
+		Family:   fromNetlinkFamily(r.Family),
+		Metric:   r.Priority,
+		Protocol: int(r.Protocol),
+	}
+	if r.Dst == nil {
+		base.IsDefault = true
+	} else if p, ok := ipNetToPrefix(r.Dst); ok {
+		base.Dst = p
+		if p.Bits() == 0 {
+			base.IsDefault = true
+		}
+	}
+	if src, ok := ipToAddr(r.Src); ok {
+		base.Src = src
+	}
+
+	if len(r.MultiPath) > 0 {
+		out := make([]RouteInfo, 0, len(r.MultiPath))
+		for _, nh := range r.MultiPath {
+			if nh == nil {
+				continue
+			}
+			ri := base
+			ri.LinkIndex = nh.LinkIndex
+			ri.LinkName = linkNames[nh.LinkIndex]
+			if gw, ok := ipToAddr(nh.Gw); ok {
+				ri.Gw = gw
+			}
+			out = append(out, ri)
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+
+	base.LinkIndex = r.LinkIndex
+	base.LinkName = linkNames[r.LinkIndex]
+	if gw, ok := ipToAddr(r.Gw); ok {
+		base.Gw = gw
+	}
+	return []RouteInfo{base}
+}
+
+// Routes 读取指定路由表和地址族的路由项（含 MultiPath 多下一跳展开）。
 func (l *LinuxSysNet) Routes(table int, family int) ([]RouteInfo, error) {
 	nlFamily := toNetlinkFamily(family)
 	filter := &netlink.Route{Table: table}
@@ -168,31 +279,7 @@ func (l *LinuxSysNet) Routes(table int, family int) ([]RouteInfo, error) {
 	linkNames := l.linkIndexMap()
 	out := make([]RouteInfo, 0, len(routes))
 	for _, r := range routes {
-		ri := RouteInfo{
-			Table:     r.Table,
-			Family:    fromNetlinkFamily(r.Family),
-			LinkIndex: r.LinkIndex,
-			LinkName:  linkNames[r.LinkIndex],
-			Metric:    r.Priority,
-			Protocol:  int(r.Protocol),
-		}
-		if r.Dst == nil {
-			ri.IsDefault = true
-		} else {
-			if p, ok := ipNetToPrefix(r.Dst); ok {
-				ri.Dst = p
-				if p.Bits() == 0 {
-					ri.IsDefault = true
-				}
-			}
-		}
-		if gw, ok := ipToAddr(r.Gw); ok {
-			ri.Gw = gw
-		}
-		if src, ok := ipToAddr(r.Src); ok {
-			ri.Src = src
-		}
-		out = append(out, ri)
+		out = append(out, convertNetlinkRoute(r, linkNames)...)
 	}
 	return out, nil
 }

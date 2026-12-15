@@ -7,16 +7,22 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/acme"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/core/update"
 	"github.com/Derrors/ohmynet/internal/ddns"
+	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
+	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -26,6 +32,7 @@ import (
 // 组合根已将 traffic.Service.FindSecretReferences 注册为 secretSvc.RefChecker，
 // 删除仍被 traffic_settings.geoip_maxmind_license_secret 引用的密钥必须被拒绝（ErrSecretInUse），解除引用后允许删除。
 func TestSecretDeletionBlockedWhenReferencedByTrafficGeoIP(t *testing.T) {
+	t.Parallel()
 	_, svcs, _ := setupServerTestEnv(t)
 	ctx := context.Background()
 
@@ -69,15 +76,9 @@ func TestSecretDeletionBlockedWhenReferencedByTrafficGeoIP(t *testing.T) {
 // TestRegisterHooksDecoupledFromTrafficNil 验证 M9 Wave 3：
 // RegisterHooks 依赖 Services.App 而非 Services.Traffic != nil，即使 Traffic 为 nil 依然能注册用户与密钥钩子。
 func TestRegisterHooksDecoupledFromTrafficNil(t *testing.T) {
+	t.Parallel()
 	rootDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
 
 	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
 		DataRootDir:    rootDir,
@@ -175,15 +176,9 @@ func TestServicesLifecycleOrphanAuditRecoveryAndIdempotentStop(t *testing.T) {
 // TestCrossModuleAdaptersWiredInServer 验证 M9 Wave 3 跨模块只读适配器装配正确：
 // acme 经由 ddns / ingress 适配器可见 DNS 服务商与入口域名，且共享 Notifier 与 ClearImportLayout 已装配。
 func TestCrossModuleAdaptersWiredInServer(t *testing.T) {
+	t.Parallel()
 	rootDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
 
 	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
 		DataRootDir:    rootDir,
@@ -254,5 +249,257 @@ func TestCrossModuleAdaptersWiredInServer(t *testing.T) {
 	}
 	if len(certDTO.IngressRoutes) != 1 || certDTO.IngressRoutes[0] != "app.example.com" {
 		t.Fatalf("expected ingress hostname matched via ingress adapter, got %v", certDTO.IngressRoutes)
+	}
+}
+
+type hookStepApplier struct {
+	inner    reconcile.StepApplier
+	onApply  func(ctx context.Context, c reconcile.Change) error
+	onRevert func(ctx context.Context, c reconcile.Change) error
+}
+
+func (h *hookStepApplier) Name() string { return h.inner.Name() }
+
+func (h *hookStepApplier) ApplyChange(ctx context.Context, c reconcile.Change) error {
+	if h.onApply != nil {
+		return h.onApply(ctx, c)
+	}
+	return h.inner.ApplyChange(ctx, c)
+}
+
+func (h *hookStepApplier) RevertChange(ctx context.Context, c reconcile.Change) error {
+	if h.onRevert != nil {
+		return h.onRevert(ctx, c)
+	}
+	return h.inner.RevertChange(ctx, c)
+}
+
+type runningTunnelManager struct {
+	exposure.TunnelManager
+}
+
+func (runningTunnelManager) IsServerRunning(string) bool { return true }
+
+// TestServicesStopCompletesExposureRollbackBeforeStoppingDependents 验证 Services.Stop() 的关机分层顺序：
+// 当 Exposure 扩张 Apply 正在执行时调用 Services.Stop()，Exposure 必须先完成在途任务的逆序回滚，
+// 回滚期间下游依赖（Ingress 监听器等）保持活跃；Exposure.Stop() 返回后下游模块才停止。
+func TestServicesStopCompletesExposureRollbackBeforeStoppingDependents(t *testing.T) {
+	t.Parallel()
+	rootDir := t.TempDir()
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
+
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+		DataRootDir:    rootDir,
+		UseExplicitEnv: true,
+	})
+	if err != nil {
+		t.Fatalf("load key: %v", err)
+	}
+	svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{
+		DataRootDir:   rootDir,
+		EnableFakeDNS: true,
+	})
+	if err != nil {
+		t.Fatalf("new services: %v", err)
+	}
+	t.Cleanup(svcs.Stop)
+
+	ctx := context.Background()
+	if _, err := svcs.Ingress.UpdateSettings(ctx, "admin-1", "127.0.0.1", ingress.Settings{
+		DirectListen: []string{"127.0.0.1:0"},
+		FRPListen:    "127.0.0.1:0",
+	}); err != nil {
+		t.Fatalf("configure ingress loopback listener: %v", err)
+	}
+
+	enteredTunnel := make(chan struct{})
+	var enteredOnce sync.Once
+	var ingressRevertCalled atomic.Bool
+	var ingressListeningDuringRevert atomic.Bool
+
+	customRec := reconcile.NewExecutor(svcs.Audit)
+	if err := customRec.Register(&hookStepApplier{
+		inner: svcs.Ingress,
+		onRevert: func(rctx context.Context, c reconcile.Change) error {
+			st, stErr := svcs.Ingress.Status(context.Background())
+			if stErr == nil && len(st.Listeners) > 0 {
+				allUp := true
+				for _, ln := range st.Listeners {
+					if !ln.Listening {
+						allUp = false
+						break
+					}
+				}
+				ingressListeningDuringRevert.Store(allUp)
+			}
+			ingressRevertCalled.Store(true)
+			return svcs.Ingress.RevertChange(rctx, c)
+		},
+	}); err != nil {
+		t.Fatalf("register ingress hook: %v", err)
+	}
+	if err := customRec.Register(&hookStepApplier{
+		inner: svcs.Tunnel,
+		onApply: func(actx context.Context, _ reconcile.Change) error {
+			enteredOnce.Do(func() { close(enteredTunnel) })
+			<-actx.Done()
+			return actx.Err()
+		},
+	}); err != nil {
+		t.Fatalf("register tunnel hook: %v", err)
+	}
+	if err := customRec.Register(svcs.DDNS); err != nil {
+		t.Fatalf("register ddns: %v", err)
+	}
+	if err := customRec.Register(&hookStepApplier{
+		inner:    svcs.ACME,
+		onApply:  func(context.Context, reconcile.Change) error { return nil },
+		onRevert: func(context.Context, reconcile.Change) error { return nil },
+	}); err != nil {
+		t.Fatalf("register acme hook: %v", err)
+	}
+
+	expSvc, err := exposure.NewService(exposure.ServiceConfig{
+		App:           app,
+		Reconciler:    customRec,
+		Audit:         svcs.Audit,
+		Secrets:       svcs.Secret,
+		Devices:       svcs.Device,
+		PortMappings:  svcs.Device,
+		DDNS:          svcs.DDNS,
+		ACME:          svcs.ACME,
+		Ingress:       svcs.Ingress,
+		Tunnel:        runningTunnelManager{TunnelManager: svcs.Tunnel},
+		Agent:         svcs.Agent,
+		Netdiag:       svcs.Netdiag,
+		MihomoManaged: svcs.MihomoManaged,
+	})
+	if err != nil {
+		t.Fatalf("new custom exposure service: %v", err)
+	}
+	svcs.Exposure.Stop()
+	svcs.Exposure = expSvc
+
+	svcs.Start(ctx)
+
+	stBefore, err := svcs.Ingress.Status(ctx)
+	if err != nil || len(stBefore.Listeners) == 0 {
+		t.Fatalf("expected ingress listening after Start, got %+v err=%v", stBefore, err)
+	}
+
+	zones := []string{"example.com"}
+	enabled := true
+	prov, err := svcs.DDNS.CreateProvider(ctx, "admin-1", "127.0.0.1", ddns.ProviderInput{
+		Name:    "stop-order-dns",
+		Type:    "fake",
+		Zones:   &zones,
+		Enabled: &enabled,
+	})
+	if err != nil {
+		t.Fatalf("create fake dns provider: %v", err)
+	}
+	frpTok, err := svcs.Secret.Create(ctx, "admin-1", "127.0.0.1", secret.CreateInput{
+		Name:  "stop-order-frp-tok",
+		Kind:  secret.KindFRP,
+		Value: "tok-stop-order",
+	})
+	if err != nil {
+		t.Fatalf("create frp token secret: %v", err)
+	}
+	autoStart := false
+	frpSrv, err := svcs.Tunnel.CreateServer(ctx, "admin-1", "127.0.0.1", tunnel.ServerInput{
+		Name:       "stop-order-vps",
+		ServerAddr: "198.51.100.20",
+		ServerPort: 7000,
+		AuthMethod: "token",
+		AuthSecret: frpTok.ID,
+		Enabled:    &enabled,
+		AutoStart:  &autoStart,
+	})
+	if err != nil {
+		t.Fatalf("create frp server: %v", err)
+	}
+
+	accKeySec, err := svcs.Secret.Create(ctx, "admin-1", "127.0.0.1", secret.CreateInput{
+		Name:  "stop-order-acme-key",
+		Kind:  secret.KindACMEAccount,
+		Value: "dummy-acme-key",
+	})
+	if err != nil {
+		t.Fatalf("create acme key secret: %v", err)
+	}
+	accCol, err := app.FindCollectionByNameOrId(migrations.CollectionACMEAccounts)
+	if err != nil {
+		t.Fatalf("find acme_accounts collection: %v", err)
+	}
+	accRec := core.NewRecord(accCol)
+	accRec.Set("email", "ops@example.com")
+	accRec.Set("ca", "letsencrypt_staging")
+	accRec.Set("directory_url", "https://acme-staging.example.com/directory")
+	accRec.Set("key", accKeySec.ID)
+	accRec.Set("status", "active")
+	if err := app.Save(accRec); err != nil {
+		t.Fatalf("save acme account: %v", err)
+	}
+
+	svcDTO, err := svcs.Exposure.CreateService(ctx, "admin-1", "127.0.0.1", exposure.ServiceInput{
+		Name:   "stop-order-svc",
+		Scheme: "http",
+		Host:   "192.168.1.95",
+		Port:   8080,
+	})
+	if err != nil {
+		t.Fatalf("create service: %v", err)
+	}
+	httpsPort := 8443
+	expDTO, err := svcs.Exposure.CreateExposure(ctx, "admin-1", "127.0.0.1", exposure.ExposureInput{
+		Service:           svcDTO.ID,
+		Hostname:          "stop-order.example.com",
+		Strategy:          exposure.StrategyFRP,
+		TLSMode:           exposure.TLSModeACME,
+		Access:            exposure.AccessPublic,
+		FRPServer:         frpSrv.ID,
+		FRPPublicIPv4:     "198.51.100.20",
+		FRPVhostHTTPSPort: &httpsPort,
+		DNSProvider:       prov.ID,
+		ACMEAccount:       accRec.Id,
+	})
+	if err != nil {
+		t.Fatalf("create exposure: %v", err)
+	}
+
+	preview, err := svcs.Exposure.PreviewPlan(ctx, "admin-1", expDTO.ID, exposure.PlanActionApply)
+	if err != nil {
+		t.Fatalf("preview plan: %v", err)
+	}
+	if _, err := svcs.Exposure.ApplyPlan(ctx, "admin-1", "127.0.0.1", expDTO.ID, preview.PlanID, exposure.ApplyRequest{}); err != nil {
+		t.Fatalf("apply plan: %v", err)
+	}
+
+	select {
+	case <-enteredTunnel:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for apply job to reach tunnel step")
+	}
+
+	// 触发整机 Services.Stop()：Exposure 必须先完成回滚，再停止 Ingress 等依赖模块。
+	svcs.Stop()
+
+	if !ingressRevertCalled.Load() {
+		t.Fatal("expected ingress RevertChange to be invoked during Services.Stop()")
+	}
+	if !ingressListeningDuringRevert.Load() {
+		t.Fatal("expected Ingress listener to remain active while Exposure rollback was executing")
+	}
+	stAfter, err := svcs.Ingress.Status(ctx)
+	if err != nil {
+		t.Fatalf("ingress status after stop: %v", err)
+	}
+	if len(stAfter.Listeners) != 0 {
+		t.Fatalf("expected Ingress listeners stopped after Services.Stop(), got %+v", stAfter.Listeners)
+	}
+	ownedAfter, err := svcs.Ingress.ListOwned(ctx, exposure.OwnerKey(expDTO.ID))
+	if err != nil || len(ownedAfter) != 0 {
+		t.Fatalf("expected owned ingress route reverted on shutdown, got %d err=%v", len(ownedAfter), err)
 	}
 }

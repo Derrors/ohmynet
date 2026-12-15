@@ -14,6 +14,7 @@ import (
 //  3. 后续修改某对象新增字段时，原有字段保持导入时的键序，新增字段按固定顺序排在后面；
 //  4. 预览摘要的 groups_changed 仅按语义比较，键序/引号差异不会误报。
 func TestM4aLegacyImportFirstPreviewNoopAndEmptySections(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("reference_structure_fixture_preview_is_noop", func(t *testing.T) {

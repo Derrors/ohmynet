@@ -3,12 +3,16 @@
 package geoip
 
 import (
+	"container/list"
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -17,6 +21,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/netx/ipclass"
 )
 
 const (
@@ -26,12 +31,17 @@ const (
 	DefaultOnlineMinInterval = 100 * time.Millisecond
 	// DefaultFailCooldown 为单个 IP 在线查询失败后的冷却时间（与规格 §4 / neko-master 一致：30 分钟）。
 	DefaultFailCooldown = 30 * time.Minute
+	// DefaultUnknownCacheTTL 为在线查询返回 Unknown 时的独立负缓存 TTL，避免冷却期内反复回源。
+	DefaultUnknownCacheTTL = 15 * time.Minute
+	// DefaultDownloadTimeout 为整轮 MMDB 下载校验的整体截止时间。
+	DefaultDownloadTimeout = 5 * time.Minute
 	// DefaultMemoryCacheMaxEntries 为内存缓存条目上限（与规格 §4 / neko-master 一致：50000）。
 	DefaultMemoryCacheMaxEntries = 50000
 	// onlineHTTPTimeout 为单次在线查询请求超时。
 	onlineHTTPTimeout   = 8 * time.Second
 	maxOnlineRespBytes  = 64 * 1024
 	failedCleanupPeriod = 10 * time.Minute
+	maxHTTPRedirects    = 5
 )
 
 // ServiceOptions 配置 GeoIP 服务依赖与调优参数（便于测试缩短间隔与上限）。
@@ -45,6 +55,8 @@ type ServiceOptions struct {
 	Now               func() time.Time
 	OnlineMinInterval time.Duration
 	FailCooldown      time.Duration
+	UnknownCacheTTL   time.Duration
+	DownloadTimeout   time.Duration
 	MaxQueueSize      int
 	MemoryCacheMax    int
 	MMDBRecheck       time.Duration
@@ -62,6 +74,22 @@ type inflightCall struct {
 	res  *Location
 }
 
+type unknownCacheEntry struct {
+	ip        string
+	loc       *Location
+	expiresAt time.Time
+	elem      *list.Element
+}
+
+type downloadCall struct {
+	done       chan struct{}
+	gen        uint64
+	hasSecret  bool
+	secretHash [32]byte
+	res        *DownloadResult
+	err        error
+}
+
 // Service 提供线程安全的 GeoIP 解析服务（支持 local / local_first / online 三种模式）。
 type Service struct {
 	netMgr           *netx.Manager
@@ -72,24 +100,41 @@ type Service struct {
 	defaultMMDBDir   string
 	onlineMinInt     time.Duration
 	failCooldown     time.Duration
+	unknownCacheTTL  time.Duration
+	downloadTimeout  time.Duration
 	maxQueueSize     int
 	memCacheMax      int
 	downloadInterval time.Duration
 	maxMindBaseURL   string
 
-	cfgMu sync.RWMutex
-	cfg   Config
+	// testCheckTargetIP、testRootCAs 与 singleflight 同步钩子仅在测试中使用；
+	// 生产路径始终使用 ipclass.CheckPublic 与系统信任根。
+	testCheckTargetIP  func(netip.Addr) error
+	testRootCAs        *x509.CertPool
+	testOnDownloadJoin func()
+	testOnOnlineJoin   func()
+
+	cfgMu  sync.RWMutex
+	cfg    Config
+	cfgGen uint64
 
 	mmdb *mmdbManager
 
-	memMu      sync.Mutex
-	memCache   map[string]*Location
-	memOrder   []string
-	failedIPs  map[string]time.Time
-	lastFailGC time.Time
+	memMu        sync.Mutex
+	memCache     map[string]*Location
+	memOrder     []string
+	unknownCache map[string]*unknownCacheEntry
+	unknownOrder *list.List
+	failedIPs    map[string]time.Time
+	lastFailGC   time.Time
 
-	inflightMu sync.Mutex
-	inflight   map[string]*inflightCall
+	inflightMu     sync.Mutex
+	inflightClosed bool
+	inflight       map[string]*inflightCall
+
+	downloadMu       sync.Mutex
+	downloadClosed   bool
+	downloadInflight *downloadCall
 
 	queueMu        sync.Mutex
 	queue          []onlineJob
@@ -131,6 +176,14 @@ func NewService(opts ServiceOptions) *Service {
 	if failCooldown <= 0 {
 		failCooldown = DefaultFailCooldown
 	}
+	unknownTTL := opts.UnknownCacheTTL
+	if unknownTTL <= 0 {
+		unknownTTL = DefaultUnknownCacheTTL
+	}
+	dlTimeout := opts.DownloadTimeout
+	if dlTimeout <= 0 {
+		dlTimeout = DefaultDownloadTimeout
+	}
 	maxQueue := opts.MaxQueueSize
 	if maxQueue <= 0 {
 		maxQueue = MaxOnlineQueueSize
@@ -156,13 +209,18 @@ func NewService(opts ServiceOptions) *Service {
 		defaultMMDBDir:   opts.DefaultMMDBDir,
 		onlineMinInt:     onlineMinInt,
 		failCooldown:     failCooldown,
+		unknownCacheTTL:  unknownTTL,
+		downloadTimeout:  dlTimeout,
 		maxQueueSize:     maxQueue,
 		memCacheMax:      memMax,
 		downloadInterval: dlInterval,
 		maxMindBaseURL:   opts.MaxMindBaseURL,
 		cfg:              normCfg,
+		cfgGen:           1,
 		mmdb:             newMMDBManager(opts.MMDBRecheck, nowFn, logger),
 		memCache:         make(map[string]*Location),
+		unknownCache:     make(map[string]*unknownCacheEntry),
+		unknownOrder:     list.New(),
 		failedIPs:        make(map[string]time.Time),
 		inflight:         make(map[string]*inflightCall),
 		queueSignal:      make(chan struct{}, 1),
@@ -200,6 +258,12 @@ func (s *Service) Config() Config {
 	return s.cfg
 }
 
+func (s *Service) configSnapshot() (Config, uint64) {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.cfg, s.cfgGen
+}
+
 // UpdateConfig 动态更新 GeoIP 配置，并在目录变化时重新检测 MMDB。
 // 当切到严格 local 模式时，立即清空待发在线队列并取消在途在线请求，保证严格不出网（B4）。
 func (s *Service) UpdateConfig(next Config) Config {
@@ -207,6 +271,9 @@ func (s *Service) UpdateConfig(next Config) Config {
 	s.cfgMu.Lock()
 	oldDir := s.cfg.MMDBDir
 	oldMode := s.cfg.Mode
+	if !downloadConfigEqual(s.cfg, norm) {
+		s.cfgGen++
+	}
 	s.cfg = norm
 	s.cfgMu.Unlock()
 
@@ -289,7 +356,62 @@ func (s *Service) Status() Status {
 
 // ReloadMMDB 强制重新加载本地 MMDB（供测试或运维手动刷新使用）。
 func (s *Service) ReloadMMDB() error {
-	return s.mmdb.Reload(s.Config().MMDBDir)
+	err := s.mmdb.Reload(s.Config().MMDBDir)
+	if err == nil {
+		s.purgeUnknownFromMemCache()
+	}
+	return err
+}
+
+func (s *Service) targetIPChecker() func(netip.Addr) error {
+	if s.testCheckTargetIP != nil {
+		return s.testCheckTargetIP
+	}
+	return ipclass.CheckPublic
+}
+
+func downloadConfigEqual(a, b Config) bool {
+	return a.MMDBDir == b.MMDBDir &&
+		a.DownloadSource == b.DownloadSource &&
+		a.CustomCityURL == b.CustomCityURL &&
+		a.CustomASNURL == b.CustomASNURL &&
+		a.CustomCountryURL == b.CustomCountryURL &&
+		a.MaxMindAccountID == b.MaxMindAccountID &&
+		a.MaxMindLicenseKeySecretID == b.MaxMindLicenseKeySecretID
+}
+
+// buildSafeCheckRedirect 为 GeoIP 在线查询和 MMDB 下载构造安全的重定向校验回调：
+//   - 限制最大重定向跳数；
+//   - 禁止任何跳从 HTTPS 降级到 HTTP（覆盖 HTTP -> HTTPS -> HTTP 跳转链，以及 httpsOnly=true 时的任何非 HTTPS 跳转）；
+//   - 禁止在跳转 URL 中内嵌 userinfo，同时允许对象存储预签名查询参数；
+//   - 剥离所有凭据请求头（Authorization / Proxy-Authorization / Cookie），防止凭据泄漏到跳转目标；
+//   - 目标 IP 仍由底层 GuardedDialContext 逐跳按统一公网分类校验。
+func buildSafeCheckRedirect(origScheme string, httpsOnly bool) func(req *http.Request, via []*http.Request) error {
+	baseRequireHTTPS := httpsOnly || strings.EqualFold(origScheme, "https")
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxHTTPRedirects {
+			return fmt.Errorf("stopped after %d redirects", maxHTTPRedirects)
+		}
+		if req == nil || req.URL == nil {
+			return errors.New("redirect target URL is empty")
+		}
+		requireHTTPS := baseRequireHTTPS
+		if !requireHTTPS {
+			for _, prev := range via {
+				if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") {
+					requireHTTPS = true
+					break
+				}
+			}
+		}
+		if err := validateRedirectURL(req.URL.String(), requireHTTPS); err != nil {
+			return err
+		}
+		req.Header.Del("Authorization")
+		req.Header.Del("Proxy-Authorization")
+		req.Header.Del("Cookie")
+		return nil
+	}
 }
 
 // Lookup 同步查询单个 IP 的地理与 ASN 信息（按当前模式路由，并对私有/保留/fake-ip/文档地址拦截）。
@@ -341,9 +463,21 @@ func (s *Service) Lookup(ctx context.Context, rawIP string) *Location {
 				s.saveCaches(ctx, ip, loc)
 				return loc
 			}
-			// local_first 下本地未命中有效国家：尝试在线回源，在线失败时仍回退本地结果。
+			// local_first 下本地未命中有效国家：尝试在线回源。
+			// 若在线返回有效国家，则补齐本地已查到的非空字段（如 ASN）并保存缓存；
+			// 若在线失败或返回 Unknown，则保留本地 MMDB 字段（ASN 等）并照常写入缓存。
 			if onlineLoc := s.lookupOnlineSingleflight(ctx, ip); onlineLoc != nil {
-				return onlineLoc
+				if !isUnknownCountry(onlineLoc) {
+					merged := mergeFallbackLocationFields(onlineLoc, loc)
+					if merged != nil && *merged != *onlineLoc {
+						s.saveCaches(ctx, ip, merged)
+					}
+					return merged
+				}
+				merged := mergeFallbackLocationFields(loc, onlineLoc)
+				s.putUnknownCache(ip, merged)
+				s.saveCaches(ctx, ip, merged)
+				return merged
 			}
 			s.saveCaches(ctx, ip, loc)
 			return loc
@@ -381,6 +515,12 @@ func (s *Service) LookupAsync(ip string, cb func(*Location)) {
 		cb(loc)
 		return
 	}
+	if cfg.Mode != ModeLocal {
+		if loc := s.getUnknownCache(ip); loc != nil {
+			cb(loc)
+			return
+		}
+	}
 
 	s.workerWG.Add(1)
 	go func() {
@@ -395,6 +535,14 @@ func (s *Service) LookupAsync(ip string, cb func(*Location)) {
 func (s *Service) Close() {
 	s.workerCancel()
 	s.autoDownloadRunner.Stop()
+
+	s.inflightMu.Lock()
+	s.inflightClosed = true
+	s.inflightMu.Unlock()
+
+	s.downloadMu.Lock()
+	s.downloadClosed = true
+	s.downloadMu.Unlock()
 
 	s.queueMu.Lock()
 	s.closed = true
@@ -418,34 +566,51 @@ func (s *Service) lookupOnlineSingleflight(ctx context.Context, ip string) *Loca
 	if cls, _ := ClassifyIP(ip); cls != IPClassPublic {
 		return nil
 	}
+	if loc := s.getUnknownCache(ip); loc != nil {
+		return loc
+	}
 	if s.isInFailCooldown(ip) {
 		return nil
 	}
 
 	s.inflightMu.Lock()
-	if call, ok := s.inflight[ip]; ok {
+	if s.inflightClosed {
 		s.inflightMu.Unlock()
-		select {
-		case <-call.done:
-			return call.res
-		case <-ctx.Done():
-			return nil
-		}
+		return nil
 	}
-	call := &inflightCall{done: make(chan struct{})}
-	s.inflight[ip] = call
+	call, exists := s.inflight[ip]
+	var joinHook func()
+	if !exists {
+		call = &inflightCall{done: make(chan struct{})}
+		s.inflight[ip] = call
+		s.workerWG.Add(1)
+		go func() {
+			defer s.workerWG.Done()
+			// 脱离首个调用方的 ctx：首个调用方取消仅退出其自身等待，不得中断同 IP 其他等待者。
+			res := s.enqueueOnline(s.currentOnlineContext(), ip)
+			call.res = res
+			close(call.done)
+
+			s.inflightMu.Lock()
+			if s.inflight[ip] == call {
+				delete(s.inflight, ip)
+			}
+			s.inflightMu.Unlock()
+		}()
+	} else {
+		joinHook = s.testOnOnlineJoin
+	}
 	s.inflightMu.Unlock()
+	if joinHook != nil {
+		joinHook()
+	}
 
-	res := s.enqueueOnline(ctx, ip)
-
-	call.res = res
-	close(call.done)
-
-	s.inflightMu.Lock()
-	delete(s.inflight, ip)
-	s.inflightMu.Unlock()
-
-	return res
+	select {
+	case <-call.done:
+		return call.res
+	case <-ctx.Done():
+		return nil
+	}
 }
 
 func (s *Service) enqueueOnline(ctx context.Context, ip string) *Location {
@@ -574,8 +739,16 @@ func (s *Service) fetchOnline(ctx context.Context, ip string) *Location {
 	}
 	req.Header.Set("Accept", "application/json")
 
+	parsedLookup, err := url.Parse(lookupURL)
+	if err != nil {
+		s.markFailed(ip)
+		return nil
+	}
 	httpClient := s.netMgr.NewHTTPClient(netx.HTTPClientOptions{
-		Timeout: onlineHTTPTimeout,
+		Timeout:       onlineHTTPTimeout,
+		RootCAs:       s.testRootCAs,
+		CheckTargetIP: s.targetIPChecker(),
+		CheckRedirect: buildSafeCheckRedirect(parsedLookup.Scheme, false),
 	})
 	resp, err := httpClient.Do(req)
 	if err != nil {
@@ -620,6 +793,12 @@ func (s *Service) fetchOnline(ctx context.Context, ip string) *Location {
 		}
 	}
 
+	if isUnknownCountry(loc) {
+		// 在线返回 Unknown 写入独立 TTL 负缓存，且绝不清除该 IP 已有的失败冷却记录。
+		s.putUnknownCache(ip, loc)
+		return loc
+	}
+
 	s.saveCaches(ctx, ip, loc)
 	return loc
 }
@@ -628,7 +807,10 @@ func (s *Service) saveCaches(ctx context.Context, ip string, loc *Location) {
 	if loc == nil {
 		return
 	}
-	s.clearFailed(ip)
+	if !isUnknownCountry(loc) {
+		s.clearFailed(ip)
+		s.deleteUnknownCache(ip)
+	}
 	s.putMemCache(ip, loc)
 	if s.cache != nil {
 		if err := s.cache.SaveGeoIPCache(ctx, ip, loc); err != nil {
@@ -679,9 +861,124 @@ func (s *Service) putMemCache(ip string, loc *Location) {
 	}
 }
 
+func mergeFallbackLocationFields(primary, fallback *Location) *Location {
+	if primary == nil {
+		if fallback == nil {
+			return nil
+		}
+		cp := *fallback
+		return &cp
+	}
+	out := *primary
+	if fallback == nil {
+		return &out
+	}
+	if out.City == "" {
+		out.City = fallback.City
+	}
+	if out.ASN == "" {
+		out.ASN = fallback.ASN
+	}
+	if out.ASName == "" {
+		out.ASName = fallback.ASName
+	}
+	if out.ASDomain == "" {
+		out.ASDomain = fallback.ASDomain
+	}
+	if (out.Continent == "" || out.Continent == "Unknown") && fallback.Continent != "" && fallback.Continent != "Unknown" {
+		out.Continent = fallback.Continent
+	}
+	if (out.ContinentName == "" || out.ContinentName == "Unknown") && fallback.ContinentName != "" && fallback.ContinentName != "Unknown" {
+		out.ContinentName = fallback.ContinentName
+	}
+	return &out
+}
+
+func (s *Service) removeUnknownLocked(ip string) {
+	ent, ok := s.unknownCache[ip]
+	if !ok {
+		return
+	}
+	if ent.elem != nil && s.unknownOrder != nil {
+		s.unknownOrder.Remove(ent.elem)
+		ent.elem = nil
+	}
+	delete(s.unknownCache, ip)
+}
+
+func (s *Service) getUnknownCache(ip string) *Location {
+	now := s.now()
+	s.memMu.Lock()
+	defer s.memMu.Unlock()
+	ent, ok := s.unknownCache[ip]
+	if !ok || ent == nil || ent.loc == nil {
+		return nil
+	}
+	if !now.Before(ent.expiresAt) {
+		s.removeUnknownLocked(ip)
+		return nil
+	}
+	cp := *ent.loc
+	return &cp
+}
+
+func (s *Service) putUnknownCache(ip string, loc *Location) {
+	if loc == nil {
+		return
+	}
+	cp := *loc
+	exp := s.now().Add(s.unknownCacheTTL)
+	s.memMu.Lock()
+	defer s.memMu.Unlock()
+	if s.unknownOrder == nil {
+		s.unknownOrder = list.New()
+	}
+	if ent, exists := s.unknownCache[ip]; exists && ent != nil {
+		ent.loc = &cp
+		ent.expiresAt = exp
+		if ent.elem != nil {
+			s.unknownOrder.MoveToBack(ent.elem)
+		} else {
+			ent.elem = s.unknownOrder.PushBack(ent)
+		}
+	} else {
+		ent = &unknownCacheEntry{
+			ip:        ip,
+			loc:       &cp,
+			expiresAt: exp,
+		}
+		ent.elem = s.unknownOrder.PushBack(ent)
+		s.unknownCache[ip] = ent
+	}
+
+	for len(s.unknownCache) > s.memCacheMax && s.unknownOrder.Len() > 0 {
+		front := s.unknownOrder.Front()
+		if front == nil {
+			break
+		}
+		s.unknownOrder.Remove(front)
+		if oldest, ok := front.Value.(*unknownCacheEntry); ok && oldest != nil {
+			oldest.elem = nil
+			delete(s.unknownCache, oldest.ip)
+		}
+	}
+}
+
+func (s *Service) deleteUnknownCache(ip string) {
+	s.memMu.Lock()
+	s.removeUnknownLocked(ip)
+	s.memMu.Unlock()
+}
+
 func (s *Service) purgeUnknownFromMemCache() {
 	s.memMu.Lock()
 	defer s.memMu.Unlock()
+	s.unknownCache = make(map[string]*unknownCacheEntry)
+	if s.unknownOrder != nil {
+		s.unknownOrder.Init()
+	} else {
+		s.unknownOrder = list.New()
+	}
 	prevLen := len(s.memOrder)
 	kept := s.memOrder[:0]
 	for _, ip := range s.memOrder {
@@ -739,6 +1036,11 @@ func (s *Service) maybeCleanupFailedIPs() {
 	for ip, failedAt := range s.failedIPs {
 		if now.Sub(failedAt) >= s.failCooldown {
 			delete(s.failedIPs, ip)
+		}
+	}
+	for ip, ent := range s.unknownCache {
+		if ent == nil || !now.Before(ent.expiresAt) {
+			s.removeUnknownLocked(ip)
 		}
 	}
 }

@@ -220,9 +220,15 @@ export interface FRPExportResponse {
   cert_files?: FRPExportCertFile[];
 }
 
+export interface FRPLogEntry {
+  id: string;
+  line: string;
+}
+
 export interface FRPLogsResponse {
   server_id: string;
   lines: string[];
+  entries?: FRPLogEntry[];
 }
 
 export interface FRPLogTicketResponse {

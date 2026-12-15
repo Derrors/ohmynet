@@ -21,6 +21,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/core/version"
 	"github.com/Derrors/ohmynet/internal/mihomo"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -31,14 +32,7 @@ import (
 func setupServerTestEnv(t *testing.T) (core.App, *server.Services, http.Handler) {
 	t.Helper()
 	rootDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
 
 	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
 		DataRootDir:    rootDir,
@@ -161,15 +155,9 @@ func TestHealthEndpointGuestAndSuperuser(t *testing.T) {
 }
 
 func TestHealthReportsMasterKeyMismatch(t *testing.T) {
+	t.Parallel()
 	rootDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
 
 	// 首次初始化写入第一把主密钥指纹。
 	mk1, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{
@@ -229,6 +217,7 @@ func TestHealthReportsMasterKeyMismatch(t *testing.T) {
 }
 
 func TestSPAFallbackExcludesAPIAndAdminPaths(t *testing.T) {
+	t.Parallel()
 	_, mux := setupServerTestMux(t)
 
 	// 客户端路由回退到 index.html。
@@ -264,6 +253,7 @@ func TestSPAFallbackExcludesAPIAndAdminPaths(t *testing.T) {
 }
 
 func TestCLIDefaultFlagsAndDataDirMapping(t *testing.T) {
+	t.Parallel()
 	customDir := filepath.Join(t.TempDir(), "custom-root")
 	rt := server.NewRuntime([]string{"serve", "--dir", customDir}, nil)
 
@@ -311,15 +301,9 @@ func TestCLIDefaultFlagsAndDataDirMapping(t *testing.T) {
 }
 
 func TestCORSDisabledByDefaultAndExplicitOriginsWork(t *testing.T) {
+	t.Parallel()
 	rootDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
 
 	mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{
 		DataRootDir:    rootDir,
@@ -397,15 +381,9 @@ func TestCORSDisabledByDefaultAndExplicitOriginsWork(t *testing.T) {
 }
 
 func TestM1RoutesRegisteredAndFakeProviderVisibility(t *testing.T) {
+	t.Parallel()
 	rootDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
 
 	mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{
 		DataRootDir:    rootDir,
@@ -459,6 +437,7 @@ func TestM1RoutesRegisteredAndFakeProviderVisibility(t *testing.T) {
 // 3. 删除用户记录后，活跃 WS 立即收到 4003，未用票据返回 401；
 // 4. PocketBase 请求日志不会记录明文 ?ticket=。
 func TestTrafficWSRevokedOnRealLogoutAndUserDeleteAndTicketRedactedInLogs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	app, mux := setupServerTestMux(t)
 	srv := httptest.NewServer(mux)
@@ -510,9 +489,10 @@ func TestTrafficWSRevokedOnRealLogoutAndUserDeleteAndTicketRedactedInLogs(t *tes
 
 	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/traffic/ws"
 	dialWS := func(ticket string) (*websocket.Conn, *http.Response, error) {
-		return websocket.Dial(ctx, wsBase+"?ticket="+ticket, &websocket.DialOptions{
-			HTTPClient: srv.Client(),
-			HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+		return websocket.Dial(ctx, wsBase, &websocket.DialOptions{
+			HTTPClient:   srv.Client(),
+			Subprotocols: []string{"ohmynet-ticket." + ticket},
+			HTTPHeader:   http.Header{"Origin": []string{srv.URL}},
 		})
 	}
 
@@ -601,6 +581,7 @@ func TestTrafficWSRevokedOnRealLogoutAndUserDeleteAndTicketRedactedInLogs(t *tes
 // 握手卡在 websocket.Accept 完成、连接尚未登记进 clients 期间发生并发登出、删号或 DB tokenKey 轮换时，
 // 连接必须在首帧推送之前收到 Close Code 4003；而并发修改非鉴权字段（name）则不受影响。
 func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	app, svcs, mux := setupServerTestEnv(t)
 	srv := httptest.NewServer(mux)
@@ -648,9 +629,10 @@ func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
 
 	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/traffic/ws"
 	dialWS := func(ticket string) *websocket.Conn {
-		conn, _, err := websocket.Dial(ctx, wsBase+"?ticket="+ticket, &websocket.DialOptions{
-			HTTPClient: srv.Client(),
-			HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+		conn, _, err := websocket.Dial(ctx, wsBase, &websocket.DialOptions{
+			HTTPClient:   srv.Client(),
+			Subprotocols: []string{"ohmynet-ticket." + ticket},
+			HTTPHeader:   http.Header{"Origin": []string{srv.URL}},
 		})
 		if err != nil {
 			t.Fatalf("dial WS failed: %v", err)
@@ -816,6 +798,7 @@ func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
 //     /api/mihomo/instances/{id}/test 必须明确显示 secret_scope_mismatch 及「密钥类型不符，请把 kind 改为 mihomo」；
 //  3. 管理员通过 PATCH /api/secrets/{id} 将 kind 改为 "mihomo" 后，Hub 自动重连并恢复采集。
 func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testing.T) {
+	t.Parallel()
 	const wantSecret = "legacy-mihomo-token-777"
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -868,16 +851,7 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 
 	// 1. 构造「迁移 1700000004 之前」的旧数据库：存在空 kind 的密钥并被 mihomo_instances 引用。
 	rootDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-
-	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Up(); err != nil {
-		t.Fatal(err)
-	}
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
 	// 清除 1700000004 迁移记录以模拟升级前状态（不依赖后续迁移数量）
 	if _, err := app.DB().NewQuery(`DELETE FROM {{_migrations}} WHERE [[file]] LIKE '1700000004_%'`).Execute(); err != nil {
 		t.Fatal(err)
@@ -1108,6 +1082,7 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 // 2. connect-src 按请求 Host 动态补齐 ws:/wss:，且恶意 Host 头被过滤防止 CSP 注入；
 // 3. /api/devices 路由已正确装配。
 func TestFrontendHTMLCSPHeaderAndDeviceRouteWiring(t *testing.T) {
+	t.Parallel()
 	_, mux := setupServerTestMux(t)
 
 	for _, p := range []string{"/", "/traffic", "/traffic/domains", "/devices"} {
@@ -1140,14 +1115,21 @@ func TestFrontendHTMLCSPHeaderAndDeviceRouteWiring(t *testing.T) {
 		}
 	}
 
-	// HTTPS 反代头仅下发 wss://
-	reqHTTPS := httptest.NewRequest(http.MethodGet, "http://nas.example.com/traffic", nil)
+	// 服务端 TLS 请求仅下发 wss://；明文 HTTP 上客户端伪造的 X-Forwarded-Proto=https 不受信任
+	reqHTTPS := httptest.NewRequest(http.MethodGet, "https://nas.example.com/traffic", nil)
 	reqHTTPS.Host = "nas.example.com"
-	reqHTTPS.Header.Set("X-Forwarded-Proto", "https")
 	recHTTPS := httptest.NewRecorder()
 	mux.ServeHTTP(recHTTPS, reqHTTPS)
 	if csp := recHTTPS.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "connect-src 'self' wss://nas.example.com;") {
-		t.Fatalf("expected wss-only connect-src under X-Forwarded-Proto=https, got: %s", csp)
+		t.Fatalf("expected wss-only connect-src under TLS request, got: %s", csp)
+	}
+	reqSpoofedHTTPS := httptest.NewRequest(http.MethodGet, "http://nas.example.com/traffic", nil)
+	reqSpoofedHTTPS.Host = "nas.example.com"
+	reqSpoofedHTTPS.Header.Set("X-Forwarded-Proto", "https")
+	recSpoofedHTTPS := httptest.NewRecorder()
+	mux.ServeHTTP(recSpoofedHTTPS, reqSpoofedHTTPS)
+	if csp := recSpoofedHTTPS.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "connect-src 'self' ws://nas.example.com wss://nas.example.com;") {
+		t.Fatalf("expected plain HTTP request to ignore untrusted X-Forwarded-Proto=https, got: %s", csp)
 	}
 
 	// 恶意 Host 头（含分号/空格试图注入指令）必须被忽略回退到 'self'
@@ -1172,6 +1154,7 @@ func TestFrontendHTMLCSPHeaderAndDeviceRouteWiring(t *testing.T) {
 // 通过 HTTP POST /api/mihomo/instances 动态创建并启用实例后，仅建立 1 条 Hub WS 订阅、
 // 仅运行 1 个采集器，且 summary 与 chain-flow-all DAG 每个节点的字节与连接数与上游流精确对账（零重复计数）。
 func TestAPICreatedMihomoInstanceExactReconciliation(t *testing.T) {
+	t.Parallel()
 	app, svcs, mux := setupServerTestEnv(t)
 
 	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
@@ -1380,6 +1363,7 @@ func TestAPICreatedMihomoInstanceExactReconciliation(t *testing.T) {
 //   - S2：系统托管密钥（acme_account / tls_key）禁止通过 API 修改 kind/value（403），普通密钥禁止改为这两种 kind（403）；
 //   - S13：被 mihomo / ddns / acme / ingress 引用的密钥通过 DELETE /api/secrets/{id} 删除时返回 409。
 func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
+	t.Parallel()
 	app, svcs, mux := setupServerTestEnv(t)
 	ctx := context.Background()
 
@@ -1593,6 +1577,7 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 //   - DELETE /api/secrets/{id} 对被 tunnel 引用的 frp 密钥返回 409；
 //   - SSE ticket 接口签发一次性票据，重复使用返回 401。
 func TestM3bTunnelHTTPRoutesRBACAndSentinelNoLeak(t *testing.T) {
+	t.Parallel()
 	app, svcs, mux := setupServerTestEnv(t)
 	ctx := context.Background()
 

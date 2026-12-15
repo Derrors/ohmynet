@@ -972,3 +972,141 @@ func TestPortForwardPlanFingerprintStableAcrossTimeRenewalAndObserve(t *testing.
 		t.Fatalf("expected 0 mappings after delete following ObservePortMapping degraded, got %+v", env.mock.Mappings())
 	}
 }
+
+// TestStartupRecoveryPortMappingDisabledMarksManualReconcileAndStopsRetryLoop 验证：
+// 当 port_forward 暴露的拆除任务中断且用户随后关闭了 UPnP 端口映射全局开关时，
+// 启动恢复不发任何 UPnP 写请求，并明确转为 interrupted_manual_reconcile + port_mapping_disabled 提示码，
+// 避免后续每次重启都因开关关闭无限重试失败。
+func TestStartupRecoveryPortMappingDisabledMarksManualReconcileAndStopsRetryLoop(t *testing.T) {
+	ctx := context.Background()
+	env := setupPortForwardE2EEnv(t)
+
+	if rec := env.doJSON(http.MethodPut, "/api/device/port-mapping/settings", env.adminTok, map[string]any{
+		"enabled": true, "confirm": true, "lease_seconds": 3600,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("enable port mapping = %d %s", rec.Code, rec.Body.String())
+	}
+
+	svcRec := env.doJSON(http.MethodPost, "/api/services", env.adminTok, map[string]any{
+		"name": "PF Recover Svc", "scheme": "http", "host": "192.168.1.26", "port": 8080,
+	})
+	if svcRec.Code != http.StatusCreated {
+		t.Fatalf("create service = %d %s", svcRec.Code, svcRec.Body.String())
+	}
+	var svcDTO exposure.ServiceDTO
+	_ = json.Unmarshal(svcRec.Body.Bytes(), &svcDTO)
+
+	expRec := env.doJSON(http.MethodPost, "/api/exposures", env.adminTok, map[string]any{
+		"service":          svcDTO.ID,
+		"hostname":         "pf-recover.example.com",
+		"strategy":         "port_forward",
+		"tls_mode":         "acme",
+		"access":           "public",
+		"pf_external_port": 18446,
+		"dns_provider":     env.dnsProvID,
+	})
+	if expRec.Code != http.StatusCreated {
+		t.Fatalf("create exposure = %d %s", expRec.Code, expRec.Body.String())
+	}
+	var expDTO exposure.ExposureDTO
+	_ = json.Unmarshal(expRec.Body.Bytes(), &expDTO)
+
+	planRec := env.doJSON(http.MethodPost, "/api/exposures/"+expDTO.ID+"/plan", env.adminTok, map[string]any{"action": "apply"})
+	if planRec.Code != http.StatusOK {
+		t.Fatalf("preview apply = %d %s", planRec.Code, planRec.Body.String())
+	}
+	var prev exposure.PlanPreviewDTO
+	_ = json.Unmarshal(planRec.Body.Bytes(), &prev)
+	applyRec := env.doJSON(http.MethodPost, "/api/exposures/"+expDTO.ID+"/plans/"+prev.PlanID+"/apply", env.adminTok, map[string]any{})
+	if applyRec.Code != http.StatusAccepted {
+		t.Fatalf("apply = %d %s", applyRec.Code, applyRec.Body.String())
+	}
+	var acc exposure.ApplyAcceptedResponse
+	_ = json.Unmarshal(applyRec.Body.Bytes(), &acc)
+	if job := env.waitJob(t, acc.JobID); job.Status != exposure.JobStatusSucceeded {
+		t.Fatalf("initial port_forward apply failed: %+v", job)
+	}
+	if len(env.mock.Mappings()) != 1 {
+		t.Fatalf("expected 1 router mapping after apply, got %+v", env.mock.Mappings())
+	}
+
+	// 模拟 delete 任务中断遗留（已落库 interrupted），随后用户关闭 UPnP 端口映射全局开关。
+	jobCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intJob := core.NewRecord(jobCol)
+	intJob.Set("exposure", expDTO.ID)
+	intJob.Set("plan_id", "expp_pf_del_int")
+	intJob.Set("action", exposure.PlanActionDelete)
+	intJob.Set("status", exposure.JobStatusFailed)
+	intJob.Set("result_json", `{"recovery_state":"interrupted"}`)
+	intJob.Set("error", "delete interrupted during service stop")
+	intJob.Set("started_at", env.Now().UTC().Format(time.RFC3339))
+	intJob.Set("finished_at", env.Now().UTC().Format(time.RFC3339))
+	if err := env.app.Save(intJob); err != nil {
+		t.Fatal(err)
+	}
+	dbExp, err := env.app.FindRecordById(migrations.CollectionExposures, expDTO.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbExp.Set("status", exposure.StatusError)
+	dbExp.Set("status_detail", `{"applied_hostname":"pf-recover.example.com","recovery_state":"interrupted","interrupted_action":"delete","needs_replan":"interrupted_apply"}`)
+	if err := env.app.Save(dbExp); err != nil {
+		t.Fatal(err)
+	}
+
+	if rec := env.doJSON(http.MethodPut, "/api/device/port-mapping/settings", env.adminTok, map[string]any{
+		"enabled": false,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("disable port mapping switch = %d %s", rec.Code, rec.Body.String())
+	}
+	env.mock.ResetRequests()
+
+	// 启动 #1：拆除遇到开关关闭，转为 interrupted_manual_reconcile + port_mapping_disabled，且不改写原 delete 任务。
+	env.exposureSvc.Start(ctx)
+	if err := env.exposureSvc.WaitStartupRecovery(ctx); err != nil {
+		t.Fatalf("WaitStartupRecovery #1: %v", err)
+	}
+	env.exposureSvc.Stop()
+
+	if env.mock.WriteRequestCount() != 0 {
+		t.Fatalf("expected 0 UPnP writes when port mapping switch is disabled, got %d", env.mock.WriteRequestCount())
+	}
+	gotExp, err := env.exposureSvc.GetExposure(ctx, expDTO.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotExp.Status != exposure.StatusError || gotExp.StatusDetail == nil ||
+		gotExp.StatusDetail.RecoveryState != exposure.RecoveryStateManualReconcile ||
+		gotExp.StatusDetail.RecoveryHintCode != exposure.RecoveryHintPortMappingDisabled {
+		t.Fatalf("expected manual_reconcile + port_mapping_disabled hint, got status=%s detail=%+v", gotExp.Status, gotExp.StatusDetail)
+	}
+	origJob, err := env.exposureSvc.GetJob(intJob.Id)
+	if err != nil || origJob.Error != "delete interrupted during service stop" {
+		t.Fatalf("original interrupted delete job must remain untouched, got %+v err=%v", origJob, err)
+	}
+	jobsAfterFirst, err := env.exposureSvc.ListJobs(expDTO.ID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 启动 #2：不再重复尝试失败，任务数与 UPnP 请求数均保持不变。
+	env.exposureSvc.Start(ctx)
+	if err := env.exposureSvc.WaitStartupRecovery(ctx); err != nil {
+		t.Fatalf("WaitStartupRecovery #2: %v", err)
+	}
+	env.exposureSvc.Stop()
+
+	jobsAfterSecond, err := env.exposureSvc.ListJobs(expDTO.ID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobsAfterSecond) != len(jobsAfterFirst) {
+		t.Fatalf("expected startup recovery not to loop infinitely when port mapping is disabled: jobs #1=%d #2=%d", len(jobsAfterFirst), len(jobsAfterSecond))
+	}
+	if env.mock.WriteRequestCount() != 0 {
+		t.Fatalf("expected 0 UPnP writes on second restart, got %d", env.mock.WriteRequestCount())
+	}
+}

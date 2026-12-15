@@ -110,10 +110,10 @@ ohmynet/
 │   ├── ohmynet/           # 控制面入口（serve / traffic / mcp / update / superuser）
 │   └── ohmynet-agent/     # VPS 端独立守护进程（内嵌 frps，无 PocketBase 依赖）
 ├── internal/
-│   ├── core/              # 核心地基：audit, auth, notify, planstore, reconcile, redact,
+│   ├── core/              # 核心地基：audit, auth, datalock（数据目录独占锁）, notify, planstore, reconcile, redact,
 │   │                      # schedule, secret, server (server/wiring/hooks/routes/lifecycle),
-│   │                      # settings, snapshot (Myers diff), tlsutil, update, version
-│   ├── netx/              # 物理出口绑定、池化 Transport、并行 DNS 解析、追踪与出网 AST 守卫
+│   │                      # settings, snapshot (Myers diff), streamguard（实时流鉴权/同源/吊销/保活）, tlsutil, update, version
+│   ├── netx/              # 物理出口绑定、池化 Transport、并行 DNS 解析、追踪、出网 AST 守卫与 ipclass/ 公网地址分类
 │   ├── netdiag/           # 网络环境诊断（TUN 检测、只读 UPnP、多源回显、IPv6）与 linkprobe 链路探测
 │   ├── ddns/              # DDNS 服务商适配（Cloudflare / 阿里云 / DNSPod / dev fake）、IP 来源与 Reconciler
 │   ├── acme/              # lego DNS-01 证书签发、自动续签与文件导出
@@ -121,7 +121,7 @@ ohmynet/
 │   ├── tunnel/            # 内嵌 frpc 引擎（frpengine）、隧道编排与入站计数
 │   ├── exposure/          # Service 与 Exposure（auto/frp/ipv6/hybrid/port_forward）编排层
 │   ├── mihomo/            # managedspec（中性规格）、managed（YAML AST 索引）、runtime 控制台与共享 Hub
-│   ├── proxy/             # 代理订阅抓取与解析、编译发布、按设备订阅 /sub/{token} 缓存
+│   ├── proxy/             # 代理订阅抓取与解析、编译发布、按设备订阅 /sub/{token}（仅局域网直连）与缓存
 │   ├── traffic/           # 独立 traffic.db 采集器、入站流量统计、聚合查询、保留清理、WS 推送与导入
 │   ├── geoip/             # 三模式 GeoIP 查询（local_first / local / online）、有界工作池与 MMDB 热加载
 │   ├── upnp/              # 中性 UPnP IGD 协议层（SSDP + SOAP）
@@ -182,10 +182,22 @@ ohmynet 严格隔离两套认证身份：
    - 所有写操作（如密钥的创建、更新、删除）均要求 `admin` 角色；
    - 原生 PocketBase `users` 密码登录接口已关闭，统一通过 `/api/auth/login`（带原子账号/IP 限流与审计）登录；
    - 令牌有效期 24 小时；调用 `/api/auth/logout` 时会轮换该用户的 `tokenKey`，因此会**使该用户在所有设备上的全部现有会话同时失效**（不仅限于当前请求携带的令牌）。
-2. **PocketBase Superuser（`_superusers` 集合）**：仅用于运维调试访问 PocketBase 内置管理后台 `/_/`，**不可调用 ohmynet 业务 API**（返回 403）。日常使用无需创建 superuser；如确需访问 `/_/`，可通过命令行创建：
+2. **PocketBase Superuser（`_superusers` 集合）**：仅用于运维调试访问 PocketBase 内置管理后台 `/_/`，**不可调用 ohmynet 业务 API**（返回 403）。日常使用无需创建 superuser；由于管理子命令与 `ohmynet serve` 共享数据目录独占锁，**执行 `superuser` 等管理命令前必须先停止运行中的服务**：
 
 ```bash
+# 本地开发部署：先停服务，再执行维护命令
 ./bin/ohmynet superuser upsert admin@example.com '<strong-password>' --dir ./data
+
+# systemd 部署：先停服务，并以 ohmynet 系统用户身份执行（避免在 pb_data 下留下 root 属主文件），完成后再启动服务
+sudo systemctl stop ohmynet
+sudo -u ohmynet /usr/local/bin/ohmynet superuser upsert admin@example.com '<strong-password>' --dir /var/lib/ohmynet
+sudo systemctl start ohmynet
+
+# Docker Compose 部署：不能对运行中容器执行 docker exec（会因数据目录锁失败），
+# 需先停止容器再通过一次性容器执行
+docker compose stop ohmynet
+docker compose run --rm ohmynet superuser upsert admin@example.com '<strong-password>' --dir /app/data
+docker compose up -d
 ```
 
 > 禁止在 `/_/` 管理后台中手工修改集合字段或 API 规则；所有表结构变更必须通过 `migrations/` 管理。
@@ -368,7 +380,8 @@ CGO_ENABLED=0 go run ./tools/release \
 
 - **SSDP / UPnP IGD 发现与端口映射边界**：`netdiag` 与 `upnp_wan` 仅执行只读 UPnP SOAP 动作，`port_forward` 端口映射写动作严格限定在 `internal/device/adapter/upnpigd/`（受全局开关与 AST 守卫双重约束），并严格校验 `LOCATION` 必须为等于 SSDP 应答发送方地址的 IP 字面量（且位于出口子网内；`upnp_wan` 与端口映射额外要求等于默认网关）、`controlURL` 必须与 `LOCATION` 同源并禁用 HTTP 重定向。需明确：**SSDP 发送方地址可被伪造，但劫持需要 ARP 欺骗，超出防护边界**。
 - **mihomo 控制器访问边界**：`internal/mihomo` 的默认控制器客户端内置只读白名单（仅允许 `GET` 与 WebSocket `GET /connections`），强制通过 `Authorization: Bearer <secret>` 请求头传递密钥；配置写入（`internal/mihomo/managed`）与控制台运行时操作（`internal/mihomo/runtime`）各自走独立受控白名单接口，要求管理员权限、显式配置开关（写配置需开启 `manage_config`）、限速与完整审计。
-- **WebSocket 鉴权边界**：`/api/traffic/ws` 使用短期（30 秒）一次性票据完成握手，并强制严格同源校验（仅允许与请求 `Host` 同源的 `Origin`）；长期 JWT 绝不出现在 URL query 中；用户登出时会立即以关闭码 `4003` 踢掉其所有活跃 WebSocket 连接。
+- **实时流鉴权边界（`internal/core/streamguard`）**：流量 WebSocket（`/api/traffic/ws`）、代理控制台日志 WebSocket 与隧道日志 SSE 统一采用短期（30 秒）一次性会话绑定票据；WebSocket 票据仅通过 `Sec-WebSocket-Protocol` 子协议传递，SSE 查询串票据在日志记录前强制擦除；同源校验以服务端实际协议（TLS 或本机 ingress 覆写的内部协议头）为准，绝不信任客户端 `X-Forwarded-Proto` 或 `Origin` 自身协议；用户登出、改密或被删除时立即吊销票据并以 `4003`（WS）或关闭流（SSE）断开活跃连接，并限制单用户并发槽位与定期服务端 Ping/心跳保活。注意：**如果在 ohmynet 前方部署外部 TLS 反向代理（由外部反代终止 TLS 后以明文 HTTP 转发到 ohmynet），浏览器发出的 `Origin` 为 `https://`，而控制面监听为明文 HTTP 且不信任外部 `X-Forwarded-Proto`，实时流（WebSocket 与 SSE）将被同源校验拒绝；对外 HTTPS 暴露管理界面请使用内置 `ingress` 模块**。
+- **按设备订阅 `/sub/{token}` 直连边界**：设备订阅接口只在控制面管理监听上提供，**只支持局域网设备直连**；对端 TCP 地址为回环地址、本机任一网卡实时地址（链路本地 IPv6 按网卡 zone 精确比较）、缺少真实对端地址（如经 ingress、内嵌 `frpc`、本机反代转发进入），或落在任何虚拟网卡（TUN/TAP、WireGuard 等隧道、veth、未挂接物理网卡的网桥）的在链前缀内时一律返回 `403 Forbidden`，不解析 token、不计入失败限速并记录去重告警；挂接物理网卡的网桥按真实拓扑视为物理网卡；仅当网络命名空间内不存在任何非虚拟网卡（LXC/容器独立网络命名空间，不看是否 UP）时，`netx` 物理出口才会回退到持有默认路由的 `veth`/`macvlan`/`ipvlan` 上联口（不含网桥及任何 TUN/WireGuard 隧道），该回退上联口在 `/sub` 判定中视为物理网卡，但其 IPv4/IPv6 默认网关地址一律拒绝（从而拦截经宿主机 `docker-proxy`、hairpin 或宿主机反向代理转发的流量）；其余请求仅在属于 RFC 1918 私网 IPv4、IPv6 ULA、物理网卡 zone 的链路本地地址或物理网卡在链前缀内的全局 IPv6 时放行（公网 IPv4 与 CGNAT 一律拒绝）；网卡拓扑无法可靠读取时（例如 sysfs 不可读，或一块物理网卡都识别不到）仅在本判定中整体闭环拒绝并记录告警，不影响出口选择、设备发现与链路诊断等其他网络探测；绝不读取或信任 `X-Forwarded-*` 请求头，token 明文不进入任何日志。**默认仅监听 `127.0.0.1:8787` 时 `/sub` 不可用**，需将管理监听绑定在局域网地址上并由局域网设备直连访问。**需特别注意：在 Docker 桥接网络中，同一桥接网络内的其他容器在拓扑上无法与局域网设备区分，会被当作局域网对端放行；如果同网络内存在转发公网流量的反向代理，直连限制随之失效，因此需要 `/sub` 时应使用 `network_mode: host` Compose 或 `install.sh` 原生安装。** 此外，WireGuard 等以 `/32` 地址接入并经路由到达的私网对端会按第 2 步私网规则放行，需由用户结合防火墙/路由策略自行把控。
 - **控制面默认绑定**：`ohmynet serve` 默认仅监听 `127.0.0.1:8787` 且默认关闭 CORS，不支持自动申请公网证书或自动绑定 `80/443`。
 - **ACME 边界与 CNAME 委托限制**：`internal/acme` 在进程内设置 `LEGO_DISABLE_CNAME_SUPPORT=true`，确保 lego 在 DNS-01 流程中不发起任何未绑定 `netx` 的系统 DNS 查询；因此**不支持通过 CNAME 委托 `_acme-challenge` 记录**。另外，自定义 ACME CA 的 `directory_url` 仅允许 `https://`，管理员可指向内网地址（例如隔离测试中的 Pebble）；请仅配置受信任的 CA 目录地址。
 - **统一入口（Ingress）`lan_only` 与网络模式**：`lan_only` 依赖客户端真实源 IP 判定是否来自局域网或本机当前物理出口 IPv6 前缀。生产部署必须使用 `network_mode: host`（参见 `docs/design.md §8`）；若运行在 Docker 桥接网络下并通过端口映射暴露，外部访客源 IP 可能被改写为网桥网关地址，导致 `lan_only` 隔离失效。

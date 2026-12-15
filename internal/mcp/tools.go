@@ -208,33 +208,20 @@ func (s *Service) toolsForToken(tok *authenticatedToken) []ToolDescriptor {
 	return out
 }
 
-// callToolForToken 执行单次工具调用并完成权限校验、限流、参数校验、脱敏、256 KiB 裁剪与审计记录（D2–D9）。
-func (s *Service) callToolForToken(ctx context.Context, tok *authenticatedToken, sourceIP, name string, rawArgs json.RawMessage) (*CallOutcome, time.Duration, error) {
-	tool, ok := s.toolsByName[strings.TrimSpace(name)]
-	if !ok {
-		return nil, 0, fmt.Errorf("%w: unknown tool %q", ErrNotFound, name)
+// allowTokenRequest 在类别鉴权和工具执行之前检查单 token 滑动窗口限流，超限时按 token+来源去重写入审计。
+func (s *Service) allowTokenRequest(ctx context.Context, tok *authenticatedToken, sourceIP, target string) (bool, time.Duration) {
+	allowed, retryAfter := s.rateLimiter.Allow(tok.ID, s.now())
+	if allowed {
+		return true, 0
 	}
-	if !tok.allowsCategory(tool.descriptor.Category) {
+	if s.shouldLogRejectAudit("rate_limited", tok.ID, sourceIP) {
+		if target == "" {
+			target = "/api/mcp/v1"
+		}
 		s.recordAudit(ctx, audit.Event{
 			Actor:  "mcp:" + tok.Name,
 			Action: AuditActionToolCall,
-			Target: tool.descriptor.Name,
-			Result: audit.ResultError,
-			IP:     sourceIP,
-			Detail: map[string]any{
-				"token_prefix": tok.TokenPrefix,
-				"category":     tool.descriptor.Category,
-				"error_code":   "forbidden_category",
-			},
-		})
-		return nil, 0, fmt.Errorf("%w: tool %q requires category %q", ErrForbidden, tool.descriptor.Name, tool.descriptor.Category)
-	}
-
-	if allowed, retryAfter := s.rateLimiter.Allow(tok.ID, s.now()); !allowed {
-		s.recordAudit(ctx, audit.Event{
-			Actor:  "mcp:" + tok.Name,
-			Action: AuditActionToolCall,
-			Target: tool.descriptor.Name,
+			Target: target,
 			Result: audit.ResultError,
 			IP:     sourceIP,
 			Detail: map[string]any{
@@ -242,7 +229,37 @@ func (s *Service) callToolForToken(ctx context.Context, tok *authenticatedToken,
 				"error_code":   "rate_limited",
 			},
 		})
+	}
+	return false, retryAfter
+}
+
+// callToolForToken 执行单次工具调用并完成限流、权限校验、参数校验、脱敏、256 KiB 裁剪与审计记录。
+func (s *Service) callToolForToken(ctx context.Context, tok *authenticatedToken, sourceIP, name string, rawArgs json.RawMessage) (*CallOutcome, time.Duration, error) {
+	trimmedName := strings.TrimSpace(name)
+	if allowed, retryAfter := s.allowTokenRequest(ctx, tok, sourceIP, trimmedName); !allowed {
 		return nil, retryAfter, ErrRateLimited
+	}
+
+	tool, ok := s.toolsByName[trimmedName]
+	if !ok {
+		return nil, 0, fmt.Errorf("%w: unknown tool %q", ErrNotFound, name)
+	}
+	if !tok.allowsCategory(tool.descriptor.Category) {
+		if s.shouldLogRejectAudit("forbidden_category", tok.ID, sourceIP) {
+			s.recordAudit(ctx, audit.Event{
+				Actor:  "mcp:" + tok.Name,
+				Action: AuditActionToolCall,
+				Target: tool.descriptor.Name,
+				Result: audit.ResultError,
+				IP:     sourceIP,
+				Detail: map[string]any{
+					"token_prefix": tok.TokenPrefix,
+					"category":     tool.descriptor.Category,
+					"error_code":   "forbidden_category",
+				},
+			})
+		}
+		return nil, 0, fmt.Errorf("%w: tool %q requires category %q", ErrForbidden, tool.descriptor.Name, tool.descriptor.Category)
 	}
 
 	argKeys, cleanRaw, parseErr := extractArgKeys(rawArgs)
@@ -275,9 +292,23 @@ func (s *Service) callToolForToken(ctx context.Context, tok *authenticatedToken,
 		return nil, 0, execErr
 	}
 
-	sanitized, _ := sanitizeResult(s.redactKey, resultMap).(map[string]any)
-	if sanitized == nil {
+	var sanitized map[string]any
+	if resultMap == nil {
 		sanitized = map[string]any{}
+	} else {
+		var normOK bool
+		sanitized, normOK = sanitizeResult(s.redactKey, resultMap).(map[string]any)
+		if !normOK || sanitized == nil {
+			s.recordAudit(ctx, audit.Event{
+				Actor:  "mcp:" + tok.Name,
+				Action: AuditActionToolCall,
+				Target: tool.descriptor.Name,
+				Result: audit.ResultError,
+				IP:     sourceIP,
+				Detail: buildToolAuditDetail(tok.TokenPrefix, argKeys, auditArgs, 0, false, "marshal_error"),
+			})
+			return nil, 0, fmt.Errorf("normalize tool result failed")
+		}
 	}
 
 	payload, itemCount, truncated, marshalErr := marshalWithSizeCap(sanitized, s.maxResultBytes)

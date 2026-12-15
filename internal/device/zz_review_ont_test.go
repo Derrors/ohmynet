@@ -14,6 +14,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -60,14 +61,7 @@ func (e *reviewEnv) newSvc(t *testing.T) *device.Service {
 func newReviewEnv(t *testing.T) *reviewEnv {
 	t.Helper()
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, tmpDir)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	auditSvc := audit.NewService(app, logger)
 	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: tmpDir, UseExplicitEnv: true, Logger: logger})
@@ -128,6 +122,7 @@ func countEvents(n *recordingNotifier, name string) int {
 
 // §4.3 #6：低光告警 → 一次读取失败（unreachable）→ 进程重启 → 仍然低光：不应再次告警。
 func TestReviewONTAlertDuplicatedAfterRestartFollowingReadError(t *testing.T) {
+	t.Parallel()
 	env := newReviewEnv(t)
 	ctx := context.Background()
 	svc1 := env.newSvc(t)
@@ -154,6 +149,7 @@ func TestReviewONTAlertDuplicatedAfterRestartFollowingReadError(t *testing.T) {
 
 // 对称情形：低光告警 → 读取失败 → 重启 → 恢复：应发一次恢复通知。
 func TestReviewONTRecoveryLostAfterRestartFollowingReadError(t *testing.T) {
+	t.Parallel()
 	env := newReviewEnv(t)
 	ctx := context.Background()
 	svc1 := env.newSvc(t)
@@ -176,6 +172,7 @@ func TestReviewONTRecoveryLostAfterRestartFollowingReadError(t *testing.T) {
 
 // 成功读取但本次没有光模块数据时，上一次的光功率仍作为「本次成功读取」的结果展示。
 func TestReviewONTStaleOpticalCarriedIntoNewSuccess(t *testing.T) {
+	t.Parallel()
 	env := newReviewEnv(t)
 	ctx := context.Background()
 	svc := env.newSvc(t)
@@ -198,6 +195,7 @@ func TestReviewONTStaleOpticalCarriedIntoNewSuccess(t *testing.T) {
 
 // §8 第 8 条：删除 ONT 设备后，其 kind=device 密钥应被清理。
 func TestReviewDeleteDeviceLeavesDeviceSecret(t *testing.T) {
+	t.Parallel()
 	env := newReviewEnv(t)
 	ctx := context.Background()
 	svc := env.newSvc(t)
@@ -218,6 +216,7 @@ func TestReviewDeleteDeviceLeavesDeviceSecret(t *testing.T) {
 
 // 并发手动刷新：同一窗口内只允许一次登录（读取）。
 func TestReviewConcurrentManualRefreshSingleRead(t *testing.T) {
+	t.Parallel()
 	env := newReviewEnv(t)
 	ctx := context.Background()
 	svc := env.newSvc(t)
@@ -239,6 +238,7 @@ func TestReviewConcurrentManualRefreshSingleRead(t *testing.T) {
 
 // auth_failed 暂停状态在重启后保持，自动轮询不再登录。
 func TestReviewAuthFailedPersistsAcrossRestart(t *testing.T) {
+	t.Parallel()
 	env := newReviewEnv(t)
 	ctx := context.Background()
 	svc1 := env.newSvc(t)

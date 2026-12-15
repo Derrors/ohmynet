@@ -22,11 +22,11 @@ import (
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 	"github.com/miekg/dns"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/router"
 )
 
@@ -87,16 +87,7 @@ type ddnsTestEnv struct {
 func setupDDNSTestEnv(t *testing.T, enableFake bool, authDNSAddr string) *ddnsTestEnv {
 	t.Helper()
 	dir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{
-		DataDir: filepath.Join(dir, "pb_data"),
-	})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(dir, "pb_data"))
 
 	auditSvc := audit.NewService(app, nil)
 	authSvc := auth.NewService(app, auditSvc, nil)
@@ -860,5 +851,85 @@ func TestApplyPlanDetectsLocalConfigDrift(t *testing.T) {
 	}
 	if !recAfter.VerifyNS || recAfter.TTL != 300 {
 		t.Fatalf("expected planA changes preserved (verify_ns=true, ttl=300), got %+v", recAfter)
+	}
+}
+
+func TestValidateProviderFailureAuditRedacted(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	const (
+		sentinelPass   = "SENTINEL_DDNS_PASS_301"
+		sentinelBearer = "SENTINEL_DDNS_BEARER_302"
+		sentinelQuery  = "SENTINEL_DDNS_QUERY_303"
+	)
+	cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":10000,"message":"auth failed for https://u:` + sentinelPass + `@api.example.com/v4?api_key=` + sentinelQuery + ` Authorization: Bearer ` + sentinelBearer + `"}]}`))
+	}))
+	defer cfSrv.Close()
+
+	dir := t.TempDir()
+	app := pbtest.NewAppAt(t, filepath.Join(dir, "pb_data"))
+	auditSvc := audit.NewService(app, nil)
+	mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{DataRootDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netMgr := netx.NewManager(netx.Config{})
+	reg := provider.NewRegistry(provider.RegistryConfig{
+		NetMgr:         netMgr,
+		CloudflareBase: cfSrv.URL,
+	})
+	svc, err := ddns.NewService(ddns.ServiceConfig{
+		App:        app,
+		NetMgr:     netMgr,
+		Secrets:    secSvc,
+		Audit:      auditSvc,
+		Reconciler: reconcile.NewExecutor(auditSvc),
+		Registry:   reg,
+		IPResolver: ipsource.NewResolver(netMgr, nil, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Stop)
+
+	cred, err := secSvc.Create(ctx, "admin1", "192.0.2.1", secret.CreateInput{
+		Name:  "cf-redact-test",
+		Kind:  secret.KindCloudflare,
+		Value: `{"api_token":"cf-dummy-token-value"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov, err := svc.CreateProvider(ctx, "admin1", "192.0.2.1", ddns.ProviderInput{
+		Name:       "cf-test",
+		Type:       provider.TypeCloudflare,
+		Credential: cred.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.ValidateProvider(ctx, "admin1", "192.0.2.1", prov.ID); err == nil {
+		t.Fatal("expected ValidateProvider error")
+	}
+
+	page, qErr := auditSvc.Query(ctx, audit.QueryFilter{Action: "ddns.provider.validate"})
+	if qErr != nil || len(page.Items) != 1 {
+		t.Fatalf("query ddns audit: len=%d err=%v", len(page.Items), qErr)
+	}
+	raw, _ := json.Marshal(page.Items[0])
+	stored := string(raw)
+	for _, s := range []string{sentinelPass, sentinelBearer, sentinelQuery} {
+		if strings.Contains(stored, s) {
+			t.Errorf("sentinel %q leaked in ddns audit log: %s", s, stored)
+		}
 	}
 }

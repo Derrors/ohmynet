@@ -353,8 +353,9 @@ type ExportResponse struct {
 
 // LogsResponse 描述服务器日志尾部快照响应。
 type LogsResponse struct {
-	ServerID string   `json:"server_id"`
-	Lines    []string `json:"lines"`
+	ServerID string               `json:"server_id"`
+	Lines    []string             `json:"lines"`
+	Entries  []frpengine.LogEntry `json:"entries,omitempty"`
 }
 
 // LogTicketResponse 描述用于 SSE 日志流鉴权的一次性短期票据。

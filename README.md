@@ -36,7 +36,7 @@
 </p>
 
 - **One Exposure instead of six tools.** Publish a local service through `frp`, `ipv6`, `hybrid`, UPnP `port_forward`, or `auto`. `ohmynet` coordinates DDNS (Cloudflare / Aliyun), ACME DNS-01 TLS certificates, embedded `frpc`, `ingress` reverse proxy, and `mihomo` bypass rules in one atomic plan.
-- **Full `mihomo` takeover & per-device subscriptions.** Manage subscriptions, node deduplication, policy groups, and rules; preview redacted YAML diffs before atomic apply/rollback; switch nodes and stream logs live; serve per-device `/sub/{token}` links with rotatable tokens.
+- **Full `mihomo` takeover & per-device subscriptions.** Manage subscriptions, node deduplication, policy groups, and rules; preview redacted YAML diffs before atomic apply/rollback; switch nodes and stream logs live; serve per-device `/sub/{token}` links with rotatable tokens (direct LAN connections only).
 - **Traffic & link diagnostics that tell you *where* it broke.** Collect outbound traffic (from `mihomo`) and inbound traffic (from `ingress` + embedded `frpc`) in a standalone `traffic.db` without ever persisting visitor IPs. Run periodic direct-vs-proxy link probes to separate ISP faults from proxy or `frp` issues, alongside LAN device discovery and read-only ONT topology.
 - **Immune to proxy TUN & fake-ip loops.** Every outbound probe, DDNS update, ACME call, `frp` tunnel, and agent connection routes through `netx` bound directly to the physical NIC and custom DNS — enforced by compile-time Go AST guards.
 - **Preview before apply, rollback on failure.** Every state-mutating workflow runs through the declarative `Reconciler` (`Preview → Apply → Auto-Rollback`) with AES-256-GCM encrypted secrets, encrypted config snapshots, and an immutable audit log.
@@ -52,7 +52,7 @@
 | No router flashing or ONT cracking | ✅ | ✅ | ❌ | ✅ |
 | Coordinated DDNS + TLS + frp + IPv6 + UPnP | ✅ one Exposure | ❌ manual wiring | ⚠️ separate plugins | ⚠️ TLS + proxy only |
 | Physical-NIC egress (immune to TUN / fake-ip) | ✅ AST-enforced | ❌ breaks under TUN | ⚠️ manual policy routing | ❌ |
-| `mihomo` config takeover + per-device `/sub` | ✅ | ❌ | ⚠️ partial | ❌ |
+| `mihomo` config takeover + per-device `/sub` (LAN direct) | ✅ | ❌ | ⚠️ partial | ❌ |
 | Outbound + inbound traffic & link fault isolation | ✅ | ⚠️ outbound only | ⚠️ coarse stats | ❌ |
 | Preview diff, auto-rollback & audit log | ✅ | ❌ | ❌ | ❌ |
 | Scoped read-only MCP server for AI clients | ✅ 15 tools | ❌ | ❌ | ❌ |
@@ -73,7 +73,7 @@
 
 ## Quick Start
 
-You need a Linux machine or NAS (`amd64` or `arm64`). Management listens on `127.0.0.1:8787` by default.
+You need a Linux machine or NAS (`amd64` or `arm64`). Management listens on `127.0.0.1:8787` by default. To let LAN devices fetch per-device `/sub/{token}` subscriptions, bind the management listener to a LAN address (for example `--listen 192.168.1.10:8787` or `--http 192.168.1.10:8787`); `/sub` cannot be used when listening on `127.0.0.1` alone.
 
 ### 1. Install and start
 
@@ -109,6 +109,7 @@ make build
 - **First-run setup token:** On first boot, `ohmynet` writes a one-time token to `<dir>/setup.token` (`0600`) and **never logs it**. Every request — including loopback — must supply this token to create the first admin account.
 - **Least privilege:** Runs as non-root (`ohmynet` / `1000:1000`) with only `CAP_NET_BIND_SERVICE` (for ingress ports 80/443). The production `Dockerfile` ships zero setuid/setgid binaries and runs with `no-new-privileges:true` and an exec-form `ENTRYPOINT`.
 - **Bridge networking (`-p`):** If you map ports with Docker bridge mode instead of `network_mode: host`, pass `serve --http 0.0.0.0:8787 --dir /app/data`.
+- **External TLS reverse proxy:** WebSocket and SSE same-origin checks use the server's actual transport scheme and ignore external `X-Forwarded-Proto`. Placing an external TLS-terminating reverse proxy in front of HTTP `ohmynet` causes real-time streams (traffic WS, console logs, tunnel logs) to be rejected; use the built-in `ingress` module for HTTPS access (see [docs/deploy.md](docs/deploy.md)).
 - **Signed self-updates:** On systemd installs, run `sudo ohmynet update check` / `sudo ohmynet update apply` (or enable `ohmynet-update.timer`). Failed upgrades roll back both binary and SQLite data atomically.
 - **VPS companion (`ohmynet-agent`):** See [docs/agent.md](docs/agent.md) for deploying the optional VPS node (`alpine:3.24` container or systemd) with embedded `frps`.
 - Full deployment, `mihomo` drop-in permissions, backup, and uninstall guide: [docs/deploy.md](docs/deploy.md).
@@ -170,7 +171,7 @@ All 15 tools are **strictly read-only**: they query stored snapshots without tri
 | `ohmynet update check \| apply \| status` | Verify Ed25519 manifests and apply/rollback signed updates (root, systemd) |
 | `ohmynet mcp [--server URL] [--token-file PATH]` | Run the stateless read-only MCP stdio bridge for AI clients |
 | `ohmynet traffic import-neko --from <stats.db>` | Import historical traffic from a copied `neko-master` database |
-| `ohmynet superuser upsert <email> <password>` | PocketBase superuser maintenance |
+| `ohmynet superuser upsert <email> <password>` | PocketBase superuser maintenance (**stop the service first**; on systemd, run `sudo systemctl stop ohmynet && sudo -u ohmynet /usr/local/bin/ohmynet superuser upsert ... --dir /var/lib/ohmynet && sudo systemctl start ohmynet` to avoid root-owned files in `pb_data`; on Docker Compose, stop the container and run `docker compose run --rm ohmynet superuser upsert ... --dir /app/data` instead of `docker exec`) |
 | `ohmynet-agent serve --data /data --listen 0.0.0.0:9443` | Run the optional VPS companion daemon with embedded `frps` |
 
 ## Documentation

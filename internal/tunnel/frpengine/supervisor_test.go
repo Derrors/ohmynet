@@ -942,12 +942,25 @@ func TestStopInterruptsBlackholeLoginImmediately(t *testing.T) {
 			if err != nil {
 				return
 			}
-			select {
-			case accepted <- struct{}{}:
-			default:
-			}
 			go func(c net.Conn) {
 				defer func() { _ = c.Close() }()
+				host, _, _ := net.SplitHostPort(c.RemoteAddr().String())
+				if host != "127.0.0.2" {
+					return
+				}
+				_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+				var head [2]byte
+				if _, err := io.ReadFull(c, head[:]); err != nil {
+					return
+				}
+				if !((head[0] == 0x00 && head[1] <= 0x03) || head[0] == 'o') {
+					return
+				}
+				_ = c.SetReadDeadline(time.Time{})
+				select {
+				case accepted <- struct{}{}:
+				default:
+				}
 				_, _ = io.Copy(io.Discard, c)
 			}(conn)
 		}
@@ -964,7 +977,7 @@ func TestStopInterruptsBlackholeLoginImmediately(t *testing.T) {
 			common, err := BuildClientCommonConfig(ServerSpec{
 				OriginalAddr:   "127.0.0.1",
 				ResolvedIP:     "127.0.0.1",
-				ConnectLocalIP: "127.0.0.1",
+				ConnectLocalIP: "127.0.0.2",
 				ServerPort:     port,
 				Auth:           AuthSpec{Method: "token", Token: "blackhole-tok"},
 				Transport:      TransportSpec{Protocol: "tcp", TLS: TLSTransport{Enable: boolPtr(false)}},
@@ -976,7 +989,7 @@ func TestStopInterruptsBlackholeLoginImmediately(t *testing.T) {
 				ServerID:     serverID,
 				Common:       common,
 				CommonHash:   CommonConfigHash(common),
-				BoundLocalIP: "127.0.0.1",
+				BoundLocalIP: "127.0.0.2",
 			}, nil
 		},
 	})
@@ -1031,12 +1044,16 @@ func TestObservedConnectorCancelDuringOpenIsRaceFree(t *testing.T) {
 			if err != nil {
 				return
 			}
-			select {
-			case accepted <- struct{}{}:
-			default:
-			}
 			go func(c net.Conn) {
 				defer func() { _ = c.Close() }()
+				host, _, _ := net.SplitHostPort(c.RemoteAddr().String())
+				if host != "127.0.0.2" {
+					return
+				}
+				select {
+				case accepted <- struct{}{}:
+				default:
+				}
 				_, _ = io.Copy(io.Discard, c)
 			}(conn)
 		}

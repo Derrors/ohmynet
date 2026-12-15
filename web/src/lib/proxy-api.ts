@@ -1042,14 +1042,19 @@ export function issueConsoleLogTicket(
   );
 }
 
+export const CONSOLE_WS_TICKET_SUBPROTOCOL_PREFIX = "ohmynet-ticket.";
+
 export function buildConsoleLogsWSURL(
   instanceId: string,
-  ticket: string,
   level: ConsoleLogLevel,
 ): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const params = new URLSearchParams({ ticket, level });
+  const params = new URLSearchParams({ level });
   return `${proto}//${window.location.host}/api/proxy/instances/${encodeURIComponent(instanceId)}/console/logs/ws?${params.toString()}`;
+}
+
+export function buildConsoleLogsWSProtocols(ticket: string): string[] {
+  return [`${CONSOLE_WS_TICKET_SUBPROTOCOL_PREFIX}${ticket}`];
 }
 
 // =============================================================================
@@ -1129,6 +1134,7 @@ export interface DeviceSubscriptionListResponse {
   deployed_groups: string[];
   default_template: string;
   forbidden_template_keys: string[];
+  via_ingress?: boolean;
 }
 
 export interface DeviceLinkedSubscriptionDTO {
@@ -1225,4 +1231,37 @@ export async function listDeviceLinkedSubscriptions(
  */
 export function buildDeviceSubURL(token: string): string {
   return `${window.location.origin}/sub/${encodeURIComponent(token)}`;
+}
+
+export type SubAccessIssue = "loopback" | "ingress" | null;
+
+/**
+ * 判断当前访问方式下生成的 /sub/{token} 链接是否无法被局域网设备直接使用：
+ * 仅依据后端验证后的 via_ingress 标记（经内置 ingress 转发会被 403 拒绝）及回环访问 origin，
+ * 不再把所有 https: 页面一律视作经 ingress 访问。
+ */
+export function detectSubAccessIssue(
+  loc: Pick<Location, "protocol" | "hostname">,
+  viaIngress?: boolean,
+): SubAccessIssue {
+  if (viaIngress === true) {
+    return "ingress";
+  }
+  const host = loc.hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[/, "")
+    .replace(/\]$/, "")
+    .replace(/\.$/, "");
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "::1" ||
+    host === "0.0.0.0" ||
+    host === "::" ||
+    /^127(?:\.\d{1,3}){3}$/.test(host)
+  ) {
+    return "loopback";
+  }
+  return null;
 }

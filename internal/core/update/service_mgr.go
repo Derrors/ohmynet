@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -58,23 +59,47 @@ func (m *SystemdServiceManager) unit() string {
 	return "ohmynet.service"
 }
 
-// IsActive 调用 systemctl is-active 查询服务当前是否处于运行状态（M8 R1 S4）。
+// newSystemctlCmd 构造运行在独立进程组（Setpgid: true）中的 systemctl 子进程，
+// 避免终端 Ctrl-C 或 systemd 停止信号先于 Go 上下文取消直接杀死 systemctl 子进程导致状态竞态。
+func newSystemctlCmd(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "systemctl", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd
+}
+
+// IsActive 调用 systemctl is-active 查询服务当前运行状态，并结合标准输出的状态字判定：
+//   - 退出码 0（active / reloading），或退出码 3 且状态字为 active / reloading / activating：视为运行中（覆盖自动重启间隙与重载中）；
+//   - 退出码 3 且状态字为 inactive / failed / deactivating（不存在的单元亦输出 inactive 并返回 3）：视为未运行；
+//   - 其他非 0 退出码（如 dbus 通信失败）、退出码 3 但状态字未知，或被信号终止：一律返回错误。
 func (m *SystemdServiceManager) IsActive(ctx context.Context) (bool, error) {
-	cmd := exec.CommandContext(ctx, "systemctl", "is-active", m.unit())
-	err := cmd.Run()
+	cmd := newSystemctlCmd(ctx, "is-active", m.unit())
+	out, err := cmd.Output()
 	if err == nil {
 		return true, nil
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		return false, nil
+		if exitErr.ExitCode() == 3 {
+			state := strings.TrimSpace(string(out))
+			switch state {
+			case "active", "reloading", "activating":
+				return true, nil
+			case "inactive", "failed", "deactivating":
+				return false, nil
+			default:
+				return false, fmt.Errorf("systemctl is-active %s: unexpected state %q (%w)", m.unit(), state, err)
+			}
+		}
+		if stderr := strings.TrimSpace(string(exitErr.Stderr)); stderr != "" {
+			return false, fmt.Errorf("systemctl is-active %s: %w (%s)", m.unit(), err, stderr)
+		}
 	}
 	return false, fmt.Errorf("systemctl is-active %s: %w", m.unit(), err)
 }
 
 // Stop 调用 systemctl stop 停止服务。
 func (m *SystemdServiceManager) Stop(ctx context.Context) error {
-	cmd := exec.CommandContext(ctx, "systemctl", "stop", m.unit())
+	cmd := newSystemctlCmd(ctx, "stop", m.unit())
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("systemctl stop %s: %w (%s)", m.unit(), err, strings.TrimSpace(string(out)))
@@ -84,7 +109,7 @@ func (m *SystemdServiceManager) Stop(ctx context.Context) error {
 
 // Start 调用 systemctl start 启动服务。
 func (m *SystemdServiceManager) Start(ctx context.Context) error {
-	cmd := exec.CommandContext(ctx, "systemctl", "start", m.unit())
+	cmd := newSystemctlCmd(ctx, "start", m.unit())
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("systemctl start %s: %w (%s)", m.unit(), err, strings.TrimSpace(string(out)))

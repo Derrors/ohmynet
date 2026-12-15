@@ -126,12 +126,12 @@ type ServiceConfig struct {
 type Service struct {
 	app                 core.App
 	masterKey           *secret.MasterKey
+	netMgr              *netx.Manager
 	redactKey           []byte
 	secrets             SecretStore
 	audit               audit.Recorder
 	mihomoConfig        MihomoConfigBridge
 	runtimeConsole      RuntimeConsoleBridge
-	userLookup          func(userID string) (tokenKey string, ok bool)
 	deviceLookup        func(ctx context.Context, deviceID string) (name string, exists bool, err error)
 	clearImportLayout   func(instanceID string) error
 	notifier            notify.Notifier
@@ -143,6 +143,7 @@ type Service struct {
 
 	console                *consoleState
 	subLimit               *subFailRateLimiter
+	subLocalWarn           *subLocalWarnDeduper
 	subCache               *deviceSubCache
 	subPanic               func()              // 仅供 A4 内部单测注入 /sub/ handler panic 验证脱敏恢复
 	beforeSaveDeployedHook func(instID string) // 仅供 M3 内部单测注入 Apply 与自动应用交错同步点
@@ -190,12 +191,12 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return &Service{
 		app:                 cfg.App,
 		masterKey:           cfg.MasterKey,
+		netMgr:              cfg.NetMgr,
 		redactKey:           DeriveRedactHMACKey(cfg.MasterKey),
 		secrets:             cfg.Secrets,
 		audit:               cfg.Audit,
 		mihomoConfig:        cfg.MihomoConfig,
 		runtimeConsole:      cfg.RuntimeConsole,
-		userLookup:          cfg.UserLookup,
 		deviceLookup:        cfg.DeviceLookup,
 		clearImportLayout:   cfg.ClearImportLayout,
 		notifier:            notifier,
@@ -204,8 +205,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		logger:              logger,
 		planTTL:             planTTL,
 		now:                 nowFn,
-		console:             newConsoleState(),
+		console:             newConsoleState(cfg.UserLookup, nowFn),
 		subLimit:            newSubFailRateLimiter(subRateLimiterMaxKeys),
+		subLocalWarn:        newSubLocalWarnDeduper(subLocalWarnWindow, subLocalWarnMaxKeys),
 		subCache:            newDeviceSubCache(deviceSubCacheMaxEntries, deviceSubCacheMaxBytes),
 		instLocks:           make(map[string]*sync.Mutex),
 		dirtyInst:           make(map[string]bool),

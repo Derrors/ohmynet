@@ -13,10 +13,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/device"
-	_ "github.com/Derrors/ohmynet/migrations"
-
-	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 )
 
 // TestDiscoveryRateLimitMasterSwitchFaultIsolationAndLogPrivacy 覆盖 M5 §7 #5 / C3 / §3.2：
@@ -26,14 +23,8 @@ import (
 //  4. 单个来源报错不阻断其余来源；
 //  5. 每轮 debug 汇总日志绝不含任何 MAC 或 IP 明细。
 func TestDiscoveryRateLimitMasterSwitchFaultIsolationAndLogPrivacy(t *testing.T) {
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	t.Parallel()
+	app := pbtest.NewApp(t)
 
 	var (
 		clockMu sync.Mutex
@@ -167,6 +158,7 @@ func TestDiscoveryRateLimitMasterSwitchFaultIsolationAndLogPrivacy(t *testing.T)
 }
 
 func TestDiscoverySettingsHTTPRBAC(t *testing.T) {
+	t.Parallel()
 	env := setupDeviceTestEnv(t)
 
 	// S4：viewer 不可读写发现设置、状态（含网卡名与错误明细）或触发发现

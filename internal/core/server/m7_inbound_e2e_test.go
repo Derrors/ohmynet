@@ -29,6 +29,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/ingress"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/traffic"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
@@ -117,15 +118,9 @@ func m7EncodeProxyProtoV2(t *testing.T, srcIP string, srcPort uint16) []byte {
 //  3. 刷盘后核对：路由分钟/小时表、隧道分钟/小时表与实际传输载荷逐字节一致；API 返回正确且 XTCP 代理带 p2p_not_counted=true；
 //  4. D8 隐私全库扫描：遍历 traffic.db 每一张表的每一行、所有 /api/traffic/inbound/* 响应以及服务日志，断言 192.0.2.10 与 2001:db8::10 零出现。
 func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(tmpDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
+	app := pbtest.NewAppAt(t, filepath.Join(tmpDir, "pb_data"))
 
 	var svcLogBuf bytes.Buffer
 	svcLogger := slog.New(slog.NewJSONHandler(&svcLogBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -195,7 +190,8 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	// 启动本地 TCP 后端（供 frps -> frpc 转发 3 条短连接）
+	// 启动本地 TCP 后端（供 frps -> frpc 转发 3 条短连接，校验魔法前缀忽略无关连接）
+	const m7TCPMagic = "OHMYNET-M7-TCP:"
 	tcpBackendLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -204,6 +200,7 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 	tcpBackendPort := tcpBackendLn.Addr().(*net.TCPAddr).Port
 	go func() {
 		reply := bytes.Repeat([]byte("T"), 2048)
+		magic := []byte(m7TCPMagic)
 		for {
 			c, err := tcpBackendLn.Accept()
 			if err != nil {
@@ -211,8 +208,12 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 			}
 			go func(conn net.Conn) {
 				defer conn.Close()
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 				req := make([]byte, 1024)
 				if _, err := io.ReadFull(conn, req); err != nil {
+					return
+				}
+				if !bytes.HasPrefix(req, magic) {
 					return
 				}
 				_, _ = conn.Write(reply)
@@ -220,7 +221,24 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 		}
 	}()
 
-	// 启动真实进程内 frps（127.0.0.1）
+	// 启动真实进程内 frps（127.0.0.1），通过 NewUserConn 插件仅放行 127.0.0.2 测试客户端，防止无关探测污染精确计数
+	frpsHookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Content struct {
+				RemoteAddr string `json:"remote_addr"`
+			} `json:"content"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		host, _, _ := net.SplitHostPort(payload.Content.RemoteAddr)
+		w.Header().Set("Content-Type", "application/json")
+		if host != "127.0.0.2" {
+			_, _ = w.Write([]byte(`{"reject":true,"reject_reason":"unexpected test peer"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"reject":false,"unchange":true}`))
+	}))
+	defer frpsHookSrv.Close()
+
 	frpsPort := m7AllocLoopbackPort(t)
 	frpsRemoteTCPPort := m7AllocLoopbackPort(t)
 	frpsCfg := &v1.ServerConfig{}
@@ -230,6 +248,14 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 	frpsCfg.Auth.Token = "m7-e2e-frps-token"
 	frpsCfg.Transport.TLS.Force = false
 	frpsCfg.Log.Level = "error"
+	frpsCfg.HTTPPlugins = []v1.HTTPPluginOptions{
+		{
+			Name: "allow-expected-peer",
+			Addr: strings.TrimPrefix(frpsHookSrv.URL, "http://"),
+			Path: "/hook",
+			Ops:  []string{"NewUserConn"},
+		},
+	}
 	frpsCfg.Complete()
 	frpsSvr, err := frpserver.NewService(frpsCfg)
 	if err != nil {
@@ -359,11 +385,17 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 	}
 
 	// 1) 通过 frps -> frpc 发 3 条 TCP 短连接（每条 1024B 入 / 2048B 出）
+	tcpDialer := &net.Dialer{
+		Timeout:   200 * time.Millisecond,
+		LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.2")},
+	}
+	tcpReqPayload := bytes.Repeat([]byte("A"), 1024)
+	copy(tcpReqPayload, []byte(m7TCPMagic))
 	for i := 0; i < 3; i++ {
 		var conn net.Conn
 		deadline := time.Now().Add(8 * time.Second)
 		for time.Now().Before(deadline) {
-			conn, err = net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", frpsRemoteTCPPort), 200*time.Millisecond)
+			conn, err = tcpDialer.DialContext(ctx, "tcp4", fmt.Sprintf("127.0.0.1:%d", frpsRemoteTCPPort))
 			if err == nil {
 				break
 			}
@@ -373,7 +405,7 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 			t.Fatalf("dial frps remote port: %v", err)
 		}
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-		if _, err := conn.Write(bytes.Repeat([]byte("A"), 1024)); err != nil {
+		if _, err := conn.Write(tcpReqPayload); err != nil {
 			conn.Close()
 			t.Fatal(err)
 		}

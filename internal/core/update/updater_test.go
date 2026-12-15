@@ -30,6 +30,7 @@ type fakeServiceManager struct {
 	mu           sync.Mutex
 	inactive     bool
 	events       []string
+	onIsActive   func() (bool, error)
 	onStart      func() error
 	onStop       func() error
 	onHealth     func(expectedVersion string) error
@@ -38,8 +39,19 @@ type fakeServiceManager struct {
 
 func (f *fakeServiceManager) IsActive(_ context.Context) (bool, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return !f.inactive, nil
+	fn := f.onIsActive
+	inactive := f.inactive
+	f.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return !inactive, nil
+}
+
+func (f *fakeServiceManager) setInactive(v bool) {
+	f.mu.Lock()
+	f.inactive = v
+	f.mu.Unlock()
 }
 
 func (f *fakeServiceManager) Stop(_ context.Context) error {
@@ -983,7 +995,7 @@ func TestRestoreSnapshotProtectedFromPruneAndAtomicOnFailure(t *testing.T) {
 	// Verify Updater.rollback() refuses to Start() service when RestoreSnapshot fails!
 	mgr2 := &fakeServiceManager{}
 	u2 := newTestUpdater(t, pub, dataDir, binPath, mgr2)
-	rbErr := u2.rollback(false, "", res.SnapshotID, true)
+	rbErr := u2.rollback(false, "", res.SnapshotID, true, true)
 	if rbErr == nil || !strings.Contains(rbErr.Error(), "refusing to restart") {
 		t.Fatalf("expected rollback to refuse restarting mismatched service, got: %v", rbErr)
 	}

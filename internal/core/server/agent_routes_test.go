@@ -17,6 +17,7 @@ import (
 // - viewer 调用所有写/触发接口（pair、rotate-token、frps/config、preview、apply、candidate-ports、probe）一律返回 403；
 // - 通过 /api/secrets 直接创建 kind=agent 的密钥被拒绝（400）。
 func TestM3cAgentAndInboundRoutesRBAC(t *testing.T) {
+	t.Parallel()
 	app, _, mux := setupServerTestEnv(t)
 
 	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)

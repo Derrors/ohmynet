@@ -9,6 +9,8 @@ services:
     container_name: ohmynet
     network_mode: host          # ingress 监听、组播发现、读取邻居表都需要
     restart: unless-stopped
+    # 覆盖完整优雅停机流程（Exposure 最长 35s 关停回滚 + 并发关闭实时流 + traffic.db 最终刷盘），避免 10s 默认超时被 SIGKILL 截断
+    stop_grace_period: 60s
     read_only: true
     cap_drop:
       - ALL

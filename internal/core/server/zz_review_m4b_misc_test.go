@@ -16,6 +16,7 @@ import (
 
 // 探针 M1：IP A 被封禁（429）后，另外 4096 个来源 IP 各失败一次，把 A 的封禁条目挤出限速表，A 立刻解封。
 func TestZZReviewM4bRateLimiterEvictsBannedKey(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 	hit := func(ip string) int {
@@ -42,6 +43,7 @@ func TestZZReviewM4bRateLimiterEvictsBannedKey(t *testing.T) {
 // 探针 M2：full -> off -> 修改 NAS 配置并重新导入 -> 切回 full（未 Apply）。
 // deployed_ref 没有失效，/sub 下发的是上一次 full 期间的记录，而不是重新导入后 NAS 实际运行的内容。
 func TestZZReviewM4bReimportKeepsStaleDeployedArtifact(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	sub, err := e.svcs.Proxy.CreateDeviceSubscription(e.ctx, "admin1", "192.0.2.1", e.instID, proxy.DeviceSubscriptionInput{Name: "zz-reimport"})
 	if err != nil {

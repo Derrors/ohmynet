@@ -37,9 +37,15 @@ type IPStatsWithRawGeo struct {
 	GeoIPArray []string
 }
 
+type readQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 // Repository 提供 traffic.db 的全部只读查询方法。
 type Repository struct {
 	db     *storage.DB
+	tx     *sql.Tx
 	router *Router
 	clock  func() time.Time
 }
@@ -56,12 +62,25 @@ func NewRepository(db *storage.DB, clock func() time.Time) *Repository {
 	}
 }
 
+// WithReadTx 返回绑定到指定只读事务的浅拷贝仓储，使同一查询中的多条 SELECT 共享同一 WAL 快照。
+func (r *Repository) WithReadTx(tx *sql.Tx) *Repository {
+	if tx == nil {
+		return r
+	}
+	cp := *r
+	cp.tx = tx
+	return &cp
+}
+
 // Router 返回事实表路由器（用于同步保留天数配置和判断实时合并窗口）。
 func (r *Repository) Router() *Router {
 	return r.router
 }
 
-func (r *Repository) readDB() *sql.DB {
+func (r *Repository) readDB() readQuerier {
+	if r.tx != nil {
+		return r.tx
+	}
 	return r.db.ReadDB()
 }
 

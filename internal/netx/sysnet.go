@@ -10,8 +10,13 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/Derrors/ohmynet/internal/netx/ipclass"
 )
 
 const (
@@ -36,13 +41,6 @@ const (
 )
 
 var (
-	// fakeIPPrefix 为 Clash/mihomo fake-ip 默认占用的 IPv4 RFC 2544 网段（198.18.0.0/15）。
-	fakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
-	// fakeIPv6Prefix 为 mihomo 默认占用的 IPv6 fake-ip 网段（fc00::/18）；
-	// 按 RFC 4193，局域网本地分配的 ULA 位于 fd00::/8，fc00::/8 未分配。
-	fakeIPv6Prefix = netip.MustParsePrefix("fc00::/18")
-	// cgnatPrefix 为 RFC 6598 运营商级 NAT 共享地址段（100.64.0.0/10）。
-	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 	// DefaultDNSUpstreams 为默认公共 DNS 上游（IP 字面量，避免解析自身陷入循环）。
 	// IPv6 上游仅在宿主机拥有公网 IPv6 稳定地址时启用。
 	DefaultDNSUpstreams = []string{
@@ -57,15 +55,86 @@ var (
 	ErrDNSFakeIPHijack = errors.New("dns response contains fake-ip address in 198.18.0.0/15 or fc00::/18")
 )
 
-// LinkInfo 描述系统网络接口基础信息。
+// LinkInfo 描述系统网络接口基础信息及底层拓扑关系。
 type LinkInfo struct {
-	Index        int    `json:"index"`
-	Name         string `json:"name"`
-	Type         string `json:"type"`
-	HardwareAddr string `json:"hardware_addr,omitempty"`
-	IsTUN        bool   `json:"is_tun"`
-	IsUp         bool   `json:"is_up"`
-	IsLoopback   bool   `json:"is_loopback"`
+	Index              int      `json:"index"`
+	Name               string   `json:"name"`
+	Type               string   `json:"type"`
+	HardwareAddr       string   `json:"hardware_addr,omitempty"`
+	IsTUN              bool     `json:"is_tun"`
+	IsUp               bool     `json:"is_up"`
+	IsLoopback         bool     `json:"is_loopback"`
+	MasterIndex        int      `json:"master_index,omitempty"`
+	BridgePorts        []string `json:"bridge_ports,omitempty"`
+	LowerLinks         []string `json:"lower_links,omitempty"`
+	PhysicalDevice     *bool    `json:"physical_device,omitempty"`
+	TopologyUnreliable bool     `json:"topology_unreliable,omitempty"`
+}
+
+// InspectSysfsLinkTopology 通过读取 sysfs（默认 /sys/class/net）判断接口真实硬件与拓扑关系：
+//   - physicalDevice：<root>/<if>/device 存在即为物理硬件接口；
+//   - bridgePorts：<root>/<if>/brif/* 下的网桥端口名；
+//   - lowerLinks：<root>/<if>/lower_* 符号链接与 bonding/slaves 下的下层接口名（覆盖 VLAN/bond/聚合）。
+//
+// 当 sysfs 目录不可读或返回权限/IO 错误时返回非 nil 错误，绝不静默退化为全虚拟网卡。
+func InspectSysfsLinkTopology(sysNetRoot, linkName string) (physicalDevice bool, bridgePorts []string, lowerLinks []string, err error) {
+	if strings.TrimSpace(sysNetRoot) == "" || strings.TrimSpace(linkName) == "" {
+		return false, nil, nil, errors.New("empty sysfs root or link name")
+	}
+	if strings.ContainsAny(linkName, "/\\") || linkName == "." || linkName == ".." {
+		return false, nil, nil, fmt.Errorf("invalid link name %q", linkName)
+	}
+	ifDir := filepath.Join(sysNetRoot, linkName)
+	entries, err := os.ReadDir(ifDir)
+	if err != nil {
+		return false, nil, nil, fmt.Errorf("read sysfs link dir %q: %w", ifDir, err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(ifDir, "device")); statErr == nil {
+		physicalDevice = true
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return false, nil, nil, fmt.Errorf("stat sysfs device %q: %w", linkName, statErr)
+	}
+	if brEntries, brErr := os.ReadDir(filepath.Join(ifDir, "brif")); brErr == nil {
+		if len(brEntries) > 0 {
+			bridgePorts = make([]string, 0, len(brEntries))
+			for _, ent := range brEntries {
+				if n := strings.TrimSpace(ent.Name()); n != "" {
+					bridgePorts = append(bridgePorts, n)
+				}
+			}
+			sort.Strings(bridgePorts)
+		}
+	} else if !errors.Is(brErr, os.ErrNotExist) {
+		return false, nil, nil, fmt.Errorf("read sysfs brif %q: %w", linkName, brErr)
+	}
+	lowerSeen := make(map[string]struct{})
+	for _, ent := range entries {
+		name := ent.Name()
+		if !strings.HasPrefix(name, "lower_") {
+			continue
+		}
+		lower := strings.TrimPrefix(name, "lower_")
+		if lower != "" {
+			lowerSeen[lower] = struct{}{}
+		}
+	}
+	if raw, slaveErr := os.ReadFile(filepath.Join(ifDir, "bonding", "slaves")); slaveErr == nil {
+		for _, f := range strings.Fields(string(raw)) {
+			if f != "" {
+				lowerSeen[f] = struct{}{}
+			}
+		}
+	} else if !errors.Is(slaveErr, os.ErrNotExist) {
+		return false, nil, nil, fmt.Errorf("read sysfs bonding slaves %q: %w", linkName, slaveErr)
+	}
+	if len(lowerSeen) > 0 {
+		lowerLinks = make([]string, 0, len(lowerSeen))
+		for n := range lowerSeen {
+			lowerLinks = append(lowerLinks, n)
+		}
+		sort.Strings(lowerLinks)
+	}
+	return physicalDevice, bridgePorts, lowerLinks, nil
 }
 
 // RouteInfo 描述路由表中的单条路由。
@@ -139,23 +208,12 @@ type SysNet interface {
 
 // IsFakeIP 判断地址是否位于 mihomo/Clash 默认 fake-ip 网段（IPv4 198.18.0.0/15 或 IPv6 fc00::/18）。
 func IsFakeIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return false
-	}
-	addr = addr.Unmap()
-	if addr.Is4() {
-		return fakeIPPrefix.Contains(addr)
-	}
-	return fakeIPv6Prefix.Contains(addr)
+	return ipclass.IsFakeIP(addr)
 }
 
 // IsCGNAT 判断地址是否位于 RFC 6598 运营商级 NAT 地址段（100.64.0.0/10）。
 func IsCGNAT(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return false
-	}
-	addr = addr.Unmap()
-	return addr.Is4() && cgnatPrefix.Contains(addr)
+	return ipclass.IsCGNAT(addr)
 }
 
 // IsPrivateIPv4 判断地址是否为 RFC 1918 私网 IPv4 地址。
@@ -176,22 +234,12 @@ func IsULA(addr netip.Addr) bool {
 	return addr.Is6() && addr.IsPrivate()
 }
 
-// IsPublicGlobalIP 判断地址是否适合写入公网 DNS 记录（拒绝私网、链路本地、回环、多播、ULA、CGNAT、fake-ip）。
+// IsPublicGlobalIP 判断地址是否适合写入公网 DNS 记录（统一委托 internal/netx/ipclass）。
 func IsPublicGlobalIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return false
-	}
-	addr = addr.Unmap()
-	if !addr.IsGlobalUnicast() {
-		return false
-	}
-	if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
-		return false
-	}
-	if IsFakeIP(addr) || IsCGNAT(addr) {
-		return false
-	}
-	return true
+	return ipclass.Check(addr, ipclass.Options{
+		AllowDocumentation: true,
+		AllowIPv4Mapped:    true,
+	}) == nil
 }
 
 // ParseProcIfInet6 解析 Linux /proc/net/if_inet6 格式内容。

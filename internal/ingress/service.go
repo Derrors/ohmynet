@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/settings"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
 
@@ -77,13 +79,15 @@ type Service struct {
 	certStore                  *CertStore
 	lanChecker                 *LANChecker
 	rateLimiter                *BasicAuthRateLimiter
-	transportSecure            *http.Transport
-	transportSkipVerify        *http.Transport
+	transportSecure            *adminTokenTransport
+	transportSkipVerify        *adminTokenTransport
 	transportSecureNoAdmin     *http.Transport
 	transportSkipVerifyNoAdmin *http.Transport
 
-	routes       atomic.Pointer[routeTable]
-	inboundStats *InboundStatsRegistry
+	routes            atomic.Pointer[routeTable]
+	inboundStats      *InboundStatsRegistry
+	ingressProtoToken atomic.Value // 存储进程内随机字符串，供管理界面反代覆写受信任协议头
+	adminHTTPAddrVal  atomic.Value // 存储 ohmynet 管理界面实际监听地址（并发安全，支持动态绑定端口更新）
 
 	authCacheMu       sync.RWMutex
 	authCache         map[string]string      // secretID -> stored JSON (user + bcrypt hash, never plaintext password)
@@ -157,16 +161,16 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		certStore:         NewCertStore(nowFn),
 		lanChecker:        NewLANChecker(prefixFn, cfg.LANPrefixCacheTTL, nowFn),
 		rateLimiter:       NewBasicAuthRateLimiter(nowFn),
-		transportSecure: netMgr.NewReverseProxyTransport(netx.HTTPClientOptions{
-			Family: netx.FamilyAny,
-		}),
-		transportSkipVerify: netMgr.NewReverseProxyTransport(netx.HTTPClientOptions{
-			Family:             netx.FamilyAny,
-			InsecureSkipVerify: true,
-		}),
 		authCache:         make(map[string]string),
 		authVerifiedCache: make(map[[32]byte]time.Time),
 	}
+	svc.transportSecure = svc.newAdminTokenTransport(netMgr, netx.HTTPClientOptions{
+		Family: netx.FamilyAny,
+	})
+	svc.transportSkipVerify = svc.newAdminTokenTransport(netMgr, netx.HTTPClientOptions{
+		Family:             netx.FamilyAny,
+		InsecureSkipVerify: true,
+	})
 	svc.transportSecureNoAdmin = svc.wrapAdminUIGuardTransport(netMgr.NewReverseProxyTransport(netx.HTTPClientOptions{
 		Family: netx.FamilyAny,
 	}))
@@ -178,6 +182,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		exact:     make(map[string]*compiledRoute),
 		wildcards: make(map[string]*compiledRoute),
 	})
+	svc.adminHTTPAddrVal.Store(strings.TrimSpace(cfg.AdminHTTPAddr))
 	if cfg.Reconciler != nil {
 		if err := cfg.Reconciler.Register(svc); err != nil {
 			return nil, fmt.Errorf("register %s module in reconciler: %w", ModuleName, err)
@@ -211,6 +216,40 @@ func (s *Service) Start(ctx context.Context) error {
 
 	s.applyListenersLocked(st)
 	return nil
+}
+
+// SetAdminHTTPAddr 动态设置 ohmynet 管理界面的实际监听地址（用于端口冲突校验与管理界面令牌注入校验）。
+func (s *Service) SetAdminHTTPAddr(addr string) {
+	if s == nil {
+		return
+	}
+	s.adminHTTPAddrVal.Store(strings.TrimSpace(addr))
+}
+
+func (s *Service) adminHTTPAddrValue() string {
+	if s == nil {
+		return ""
+	}
+	if v, ok := s.adminHTTPAddrVal.Load().(string); ok {
+		return v
+	}
+	return strings.TrimSpace(s.adminHTTPAddr)
+}
+
+// SetIngressProtoToken 注入进程内随机校验令牌，用于经本机 ingress 转发到管理界面时覆写受信任的接入协议头。
+func (s *Service) SetIngressProtoToken(token string) {
+	if s == nil {
+		return
+	}
+	s.ingressProtoToken.Store(strings.TrimSpace(token))
+}
+
+func (s *Service) ingressProtoTokenValue() string {
+	if s == nil {
+		return ""
+	}
+	v, _ := s.ingressProtoToken.Load().(string)
+	return v
 }
 
 // Stop 优雅关闭所有运行中的 ingress 监听器并释放连接池。
@@ -358,7 +397,7 @@ func (s *Service) GetSettings(_ context.Context) (Settings, error) {
 
 // UpdateSettings 校验、持久化并立即重新应用 ingress 监听配置（自动重启受影响的监听器）。
 func (s *Service) UpdateSettings(ctx context.Context, actor, ip string, in Settings) (*StatusResponse, error) {
-	validated, err := NormalizeAndValidateSettings(in, s.adminHTTPAddr)
+	validated, err := NormalizeAndValidateSettings(in, s.adminHTTPAddrValue())
 	if err != nil {
 		return nil, err
 	}
@@ -750,10 +789,11 @@ func (s *Service) DeleteRoute(ctx context.Context, actor, ip, id string) error {
 // 解析上游地址，若其指向 ohmynet 管理界面的监听地址（包括通配 0.0.0.0 / :: 对应本机所有地址），
 // 拒绝保存除非显式开启 allow_admin_ui=true。
 func (s *Service) checkAdminUIProtection(ctx context.Context, upstreamHost string, upstreamPort int) error {
-	if s.adminHTTPAddr == "" {
+	adminAddr := s.adminHTTPAddrValue()
+	if adminAddr == "" {
 		return nil
 	}
-	_, adminPort, err := parseAddrPort(s.adminHTTPAddr)
+	_, adminPort, err := parseAddrPort(adminAddr)
 	if err != nil || adminPort == 0 || upstreamPort != adminPort {
 		return nil
 	}
@@ -770,9 +810,7 @@ func (s *Service) checkAdminUIProtection(ctx context.Context, upstreamHost strin
 	} else if cleanHost == "localhost" {
 		upstreamIPs = append(upstreamIPs, netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("::1"))
 	} else if s.netMgr != nil {
-		resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		if resolved, err := s.netMgr.Resolver(3*time.Second).LookupIP(resolveCtx, cleanHost, netx.FamilyAny); err == nil {
+		if resolved, err := s.netMgr.ResolveHost(ctx, cleanHost, netx.FamilyAny, 3*time.Second); err == nil {
 			upstreamIPs = append(upstreamIPs, resolved...)
 		}
 	}
@@ -787,11 +825,40 @@ func (s *Service) checkAdminUIProtection(ctx context.Context, upstreamHost strin
 
 // isAdminUIAddr 判断给定目标 IP 与端口是否指向 ohmynet 管理界面监听地址（供保存时与拨号时复用，S10）。
 func (s *Service) isAdminUIAddr(ip netip.Addr, port int) bool {
-	if s.adminHTTPAddr == "" || !ip.IsValid() || port <= 0 {
+	adminAddr := s.adminHTTPAddrValue()
+	if adminAddr == "" || !ip.IsValid() || port <= 0 {
 		return false
 	}
-	adminHost, adminPort, err := parseAddrPort(s.adminHTTPAddr)
+	adminHost, adminPort, err := parseAddrPort(adminAddr)
 	if err != nil || adminPort == 0 || port != adminPort {
+		return false
+	}
+	var localIPs []netip.Addr
+	if isWildcardBindHost(adminHost) && !ip.Unmap().IsLoopback() {
+		localIPs, _ = s.snapshotLocalIPs()
+	}
+	return isAdminUIAddrWithLocalIPs(adminHost, adminPort, ip, port, localIPs)
+}
+
+func (s *Service) snapshotLocalIPs() ([]netip.Addr, error) {
+	if s.localAllIPsFn == nil {
+		return nil, nil
+	}
+	return s.localAllIPsFn()
+}
+
+func addrInSlice(target netip.Addr, list []netip.Addr) bool {
+	uip := target.Unmap()
+	for _, lip := range list {
+		if uip == lip.Unmap() {
+			return true
+		}
+	}
+	return false
+}
+
+func isAdminUIAddrWithLocalIPs(adminHost string, adminPort int, ip netip.Addr, port int, localIPs []netip.Addr) bool {
+	if adminPort == 0 || !ip.IsValid() || port != adminPort {
 		return false
 	}
 	uip := ip.Unmap()
@@ -800,16 +867,7 @@ func (s *Service) isAdminUIAddr(ip netip.Addr, port int) bool {
 		if uip.IsLoopback() {
 			return true
 		}
-		if s.localAllIPsFn != nil {
-			if localIPs, err := s.localAllIPsFn(); err == nil {
-				for _, lip := range localIPs {
-					if uip == lip.Unmap() {
-						return true
-					}
-				}
-			}
-		}
-		return false
+		return addrInSlice(uip, localIPs)
 	}
 
 	if adminIP, err := netip.ParseAddr(adminHost); err == nil {
@@ -890,6 +948,272 @@ func (s *Service) isConnToAdminUI(conn net.Conn) bool {
 		return false
 	}
 	return s.isAdminUIAddr(ip, port)
+}
+
+type ingressAdminProtoCtxKey struct{}
+
+type verifiedAdminDialAddrKey struct{}
+
+var errNotAdminTarget = errors.New("dial target is not ohmynet admin listener")
+
+// adminTokenTransport 在把请求交给带内部令牌的连接池前先校验目标地址是否指向 ohmynet 管理监听，
+// 并在拨号层复核底层远端地址；普通上游直接走无令牌 regular 连接池，不会因回退路径提前关闭请求体。
+const (
+	adminTargetCacheTTL         = 30 * time.Second
+	adminTargetNegativeCacheTTL = 5 * time.Second
+	adminTargetCacheMaxEntries  = 256
+)
+
+type adminTargetCacheKey struct {
+	adminAddr string
+	host      string
+	port      int
+}
+
+type adminTargetCacheEntry struct {
+	pinnedAddr string
+	isAdmin    bool
+	expiresAt  time.Time
+}
+
+type adminTokenTransport struct {
+	svc       *Service
+	adminOnly *http.Transport
+	regular   *http.Transport
+
+	cacheMu sync.Mutex
+	cache   map[adminTargetCacheKey]adminTargetCacheEntry
+}
+
+func (s *Service) newAdminTokenTransport(netMgr *netx.Manager, opts netx.HTTPClientOptions) *adminTokenTransport {
+	regular := netMgr.NewReverseProxyTransport(opts)
+	adminOnly := netMgr.NewReverseProxyTransport(opts)
+	baseDial := adminOnly.DialContext
+	adminOnly.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialAddr := addr
+		if pinned, ok := ctx.Value(verifiedAdminDialAddrKey{}).(string); ok && pinned != "" {
+			dialAddr = pinned
+		}
+		if host, portStr, splitErr := net.SplitHostPort(dialAddr); splitErr == nil {
+			if port, pErr := strconv.Atoi(portStr); pErr == nil {
+				cleanHost := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+				if ip, ipErr := netip.ParseAddr(cleanHost); ipErr == nil {
+					if !s.isAdminUIAddr(ip, port) {
+						return nil, errNotAdminTarget
+					}
+				}
+			}
+		}
+		conn, err := baseDial(ctx, network, dialAddr)
+		if err != nil {
+			return nil, err
+		}
+		if !s.isConnToAdminUI(conn) {
+			_ = conn.Close()
+			return nil, errNotAdminTarget
+		}
+		return conn, nil
+	}
+	return &adminTokenTransport{
+		svc:       s,
+		adminOnly: adminOnly,
+		regular:   regular,
+		cache:     make(map[adminTargetCacheKey]adminTargetCacheEntry),
+	}
+}
+
+func (t *adminTokenTransport) lookupCachedTarget(key adminTargetCacheKey, now time.Time) (string, bool, bool) {
+	t.cacheMu.Lock()
+	defer t.cacheMu.Unlock()
+	entry, ok := t.cache[key]
+	if !ok {
+		return "", false, false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(t.cache, key)
+		return "", false, false
+	}
+	return entry.pinnedAddr, entry.isAdmin, true
+}
+
+func (t *adminTokenTransport) storeCachedTarget(key adminTargetCacheKey, pinnedAddr string, isAdmin bool, now time.Time) {
+	t.cacheMu.Lock()
+	defer t.cacheMu.Unlock()
+	if len(t.cache) >= adminTargetCacheMaxEntries {
+		for k, v := range t.cache {
+			if !now.Before(v.expiresAt) {
+				delete(t.cache, k)
+			}
+		}
+		if len(t.cache) >= adminTargetCacheMaxEntries {
+			clear(t.cache)
+		}
+	}
+	ttl := adminTargetCacheTTL
+	if !isAdmin {
+		ttl = adminTargetNegativeCacheTTL
+	}
+	t.cache[key] = adminTargetCacheEntry{
+		pinnedAddr: pinnedAddr,
+		isAdmin:    isAdmin,
+		expiresAt:  now.Add(ttl),
+	}
+}
+
+// resolveAdminTarget 在交由 adminOnly 连接池前先判定请求目标是否为已校验的管理监听地址。
+// 若目标为 IP 字面量直接比对；若为主机名则经 netx.ResolveHost 按与拨号一致的规则解析并固定拨号 IP（结果按 host:port 缓存 30s）。
+func (t *adminTokenTransport) resolveAdminTarget(ctx context.Context, u *url.URL) (string, bool) {
+	if u == nil || t.svc == nil {
+		return "", false
+	}
+	adminAddr := t.svc.adminHTTPAddrValue()
+	if adminAddr == "" {
+		return "", false
+	}
+	host := strings.TrimSuffix(strings.TrimPrefix(u.Hostname(), "["), "]")
+	if host == "" {
+		return "", false
+	}
+	portStr := u.Port()
+	if portStr == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			portStr = "443"
+		case "http":
+			portStr = "80"
+		default:
+			return "", false
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 {
+		return "", false
+	}
+	adminHost, adminPort, splitErr := parseAddrPort(adminAddr)
+	if splitErr != nil || adminPort == 0 || port != adminPort {
+		return "", false
+	}
+
+	cleanHost := strings.TrimSuffix(strings.ToLower(host), ".")
+	now := t.svc.now()
+	cacheKey := adminTargetCacheKey{adminAddr: adminAddr, host: cleanHost, port: port}
+	if pinned, isAdmin, hit := t.lookupCachedTarget(cacheKey, now); hit {
+		return pinned, isAdmin
+	}
+
+	if ip, ipErr := netip.ParseAddr(cleanHost); ipErr == nil {
+		var localIPs []netip.Addr
+		var localErr error
+		if isWildcardBindHost(adminHost) && !ip.Unmap().IsLoopback() {
+			localIPs, localErr = t.svc.snapshotLocalIPs()
+		}
+		if isAdminUIAddrWithLocalIPs(adminHost, adminPort, ip, port, localIPs) {
+			pinned := net.JoinHostPort(ip.Unmap().String(), portStr)
+			t.storeCachedTarget(cacheKey, pinned, true, now)
+			return pinned, true
+		}
+		if localErr == nil {
+			t.storeCachedTarget(cacheKey, "", false, now)
+		}
+		return "", false
+	}
+
+	var ips []netip.Addr
+	if cleanHost == "localhost" {
+		ips = []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("::1")}
+	} else if t.svc.netMgr != nil {
+		resolved, lookupErr := t.svc.netMgr.ResolveHost(ctx, cleanHost, netx.FamilyAny, 3*time.Second)
+		if lookupErr != nil || len(resolved) == 0 {
+			return "", false
+		}
+		ips = resolved
+	} else {
+		return "", false
+	}
+
+	needLocalIPs := isWildcardBindHost(adminHost)
+	if !needLocalIPs {
+		for _, ip := range ips {
+			if !ip.Unmap().IsLoopback() {
+				needLocalIPs = true
+				break
+			}
+		}
+	}
+	var localIPs []netip.Addr
+	var localErr error
+	if needLocalIPs {
+		localIPs, localErr = t.svc.snapshotLocalIPs()
+	}
+
+	var matched string
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if isAdminUIAddrWithLocalIPs(adminHost, adminPort, ip, port, localIPs) {
+			if matched == "" {
+				matched = net.JoinHostPort(ip.String(), portStr)
+			}
+			continue
+		}
+		// 双栈本机主机名可能同时解析出不监听管理端口的本机地址（如仅绑 IPv4 时的本机 AAAA），
+		// 仅当出现不属于本机的外部地址（DNS 污染/重绑定）时才拒绝注入管理令牌。
+		if !ip.IsLoopback() && !addrInSlice(ip, localIPs) {
+			if localErr == nil {
+				t.storeCachedTarget(cacheKey, "", false, now)
+			}
+			return "", false
+		}
+	}
+	isAdmin := matched != ""
+	if isAdmin || localErr == nil {
+		t.storeCachedTarget(cacheKey, matched, isAdmin, now)
+	}
+	return matched, isAdmin
+}
+
+func (t *adminTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req.Header.Del(streamguard.HeaderIngressProto)
+	req.Header.Del(streamguard.HeaderIngressToken)
+
+	proto, hasProto := req.Context().Value(ingressAdminProtoCtxKey{}).(string)
+	tok := t.svc.ingressProtoTokenValue()
+	if hasProto && proto != "" && tok != "" {
+		if pinnedAddr, ok := t.resolveAdminTarget(req.Context(), req.URL); ok {
+			outCtx := context.WithValue(req.Context(), verifiedAdminDialAddrKey{}, pinnedAddr)
+			out := req.Clone(outCtx)
+			out.Header.Set(streamguard.HeaderIngressProto, proto)
+			out.Header.Set(streamguard.HeaderIngressToken, tok)
+			resp, err := t.adminOnly.RoundTrip(out)
+			if err == nil || !errors.Is(err, errNotAdminTarget) {
+				return resp, err
+			}
+			// 仅在无请求体或可通过 GetBody 重建请求体时才允许回退，避免读取已被关闭的 Body。
+			if req.Body != nil && req.Body != http.NoBody {
+				if req.GetBody == nil {
+					return nil, err
+				}
+				rebuilt, rbErr := req.GetBody()
+				if rbErr != nil {
+					return nil, err
+				}
+				req = req.Clone(req.Context())
+				req.Body = rebuilt
+			}
+		}
+	}
+	return t.regular.RoundTrip(req)
+}
+
+func (t *adminTokenTransport) CloseIdleConnections() {
+	if t == nil {
+		return
+	}
+	if t.adminOnly != nil {
+		t.adminOnly.CloseIdleConnections()
+	}
+	if t.regular != nil {
+		t.regular.CloseIdleConnections()
+	}
 }
 
 // wrapAdminUIGuardTransport 为未开启 allow_admin_ui 的路由包裹拨号期管理界面保护（S10）：

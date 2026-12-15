@@ -470,10 +470,14 @@ func (s *Service) ListAllOwnedByPrefix(_ context.Context, prefix string) ([]Rout
 
 // AdminHTTPPort 返回 ohmynet 管理界面当前监听端口（用于 D3 禁止将管理界面端口映射至公网）；未知时返回 0。
 func (s *Service) AdminHTTPPort() int {
-	if s == nil || strings.TrimSpace(s.adminHTTPAddr) == "" {
+	if s == nil {
 		return 0
 	}
-	_, port, err := parseAddrPort(s.adminHTTPAddr)
+	adminAddr := s.adminHTTPAddrValue()
+	if adminAddr == "" {
+		return 0
+	}
+	_, port, err := parseAddrPort(adminAddr)
 	if err != nil || port <= 0 {
 		return 0
 	}

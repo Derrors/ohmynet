@@ -177,7 +177,7 @@ type Module interface {
 - **审计**：所有 Apply、登录、密钥读取都会记录。
 - **通知**：`internal/core/notify` 定义统一 `Notifier` 接口与事件模型（`info` / `warn` / `critical`），当前内置默认实现 `AuditLogNotifier`（同时输出结构化日志并写入不可变审计表），预留接口供后续按需扩展 Webhook / IM 等外部通知渠道。
 - **调度与共享基础包**：`internal/core/schedule`、`internal/core/planstore`、`internal/core/tlsutil` 与 `internal/core/redact` 提供可复用的定时调度、计划持久化、TLS 证书辅助与统一脱敏能力，支撑 DDNS 轮询、证书续签、订阅刷新与诊断巡检。
-- **MCP（M6c / M7）**：`ohmynet mcp` 是基于官方 Go SDK 的无状态 stdio 薄桥，供本地 AI 客户端查询诊断、链路、出站与入站流量、设备、暴露与审计（共 15 个只读工具，覆盖 6 个类别）。工具清单与实现全部位于服务端 `/api/mcp/v1/*`，只读已存储状态、调用期间零外网请求、无任何写工具；使用管理员在 `/settings/mcp` 创建的专用 `omn_mcp_*` 只读 token（可按类别授权、设过期时间、随时撤销），每次调用均经脱敏、256 KiB 裁剪与限流并写入审计，详见 [docs/mcp.md](mcp.md)。
+- **MCP（M6c / M7）**：`ohmynet mcp` 是基于官方 Go SDK 的无状态 stdio 薄桥，供本地 AI 客户端查询诊断、链路、出站与入站流量、设备、暴露与审计（共 15 个只读工具，覆盖 6 个类别）。工具清单与实现全部位于服务端 `/api/mcp/v1/*`，只读已存储状态、调用期间零外网请求、无任何写工具；使用管理员在 `/settings/mcp` 创建的专用 `omn_mcp_*` 只读 token（可按类别授权、设过期时间、随时撤销），每次调用均经脱敏、256 KiB 裁剪与限流并写入审计，详见 [docs/mcp.md](mcp.md)。限流在类别授权检查之前执行，工具清单接口同样受限；被拒绝的调用（限流、越权）按 token 与来源去重后写审计，避免审计写放大。脱敏和裁剪先把工具结果归一为 JSON 结构，再统一处理，任何类型的结构化结果都不会绕过；字符串按字符截断，不破坏 UTF-8。
 
 ### 5.2 netdiag：网络环境诊断（第一个功能）
 
@@ -246,6 +246,13 @@ access: public              # public | basic_auth | lan_only
 4. **流量分析**：这个域名在流量页面上标注为「自有服务」。
 
 **组合约束**：`passthrough`/`none` 只用于 `frp` 策略，此时 frpc 直连后端、不经过 ingress，只能 `public`；`lan_only` 不能用于 `frp`。**执行顺序**：创建时 ACME → ingress → frp → DNS，删除时反向；任一步失败按逆序回滚。mihomo 联动在 Apply 成功后通过托管块的所有者同步生成待确认的变更，不进入 Exposure 的回滚链。**`auto`** 在生成 Plan 时根据环境画像选定具体策略并记录理由，之后不自动切换：IPv6 直连可用、且确认可达的直连端口中有一个与 frps vhost 端口一致时选 `hybrid`；端口不一致时选 `frp`；只有一条路径可用时选那一条。已有覆盖该域名的有效证书时直接复用。port_forward 只用 acme，access 只能是 public 或 basic_auth；创建时 ACME → ingress → 端口映射 → DNS。auto 不会选择 port_forward，必须显式指定。端口映射写入路由器前，实时确认路由器 WAN 为公网 IPv4 且与公网出口一致，否则拒绝；ohmynet 只删除描述为自己的映射。
+
+**中断的任务**（进程停止或崩溃时 Apply 尚未完成）按方向处理，正常停止与崩溃后重启的结果一致：
+- **收缩方向**（`delete`、`disable`）：用户已确认要撤下暴露，中断后不回滚。正常停止时直接中止，保留任务为「已中断」；下次启动时按模块当前记录重新生成拆除步骤并执行完。这些步骤只删除归该 Exposure 所有的资源，执行写审计。失败或超时时不得反向重建已删除的资源，保持「已中断」状态，下次启动再试，界面给出提示。
+- **扩张方向**（`apply`）：正常停止时由 Executor 逆序回滚。崩溃后重启时：
+  - 如果该 Exposure 从未生效过，按同样的拆除规则撤掉本次已创建的资源，避免半成品端口映射或 DNS 记录留在外部；
+  - 如果已经生效过，保持现网状态不动，标记「需要重新预览应用」，由用户通过 Preview & Apply 处理。
+- 启动时的恢复不得阻塞管理监听启动，每个 Exposure 单独限时。恢复与用户发起的 Apply 由同一把 Exposure 锁互斥。
 
 ### 5.7 tunnel：frp
 
@@ -396,7 +403,24 @@ type Adapter interface {
 - 外部系统（mihomo、DNS 服务商、agent、在线 GeoIP）的凭据只在后端使用，不下发给浏览器。
 - 所有写操作需要预览确认，并写入审计日志。例外是按实例显式开启的两类自动应用：托管块的所有者变更（`auto_apply_owned`），以及订阅节点更新（`auto_apply_subscriptions`，只在变更仅涉及订阅 provider 文件、配置文件未被外部修改、节点数变化在限度内时生效）。自动应用同样写审计和快照。
 - mihomo 控制台的运行时操作（切换节点、测速、刷新 provider、关闭连接）不改写配置，不经过预览，但同样只走白名单接口并写入审计。
-- 设备订阅 token 只保存哈希，明文只在创建或轮换时显示一次；可轮换，停用后立即失效；token 不进入任何日志。订阅接口只在管理监听上提供。
+- 设备订阅 token 只保存哈希，明文只在创建或轮换时显示一次；可轮换，停用后立即失效；token 不进入任何日志。订阅接口只在管理监听上提供，且只接受局域网设备直连：对端地址是本机地址（回环地址或本机任一网卡地址）的请求，视为经本机转发进入（ingress、内嵌 frpc、本机反代等），一律拒绝，不解析 token、不计入失败限速，并记录去重告警。此外，对端必须是局域网地址，否则同样拒绝，判定分两步：
+  1. 对端落在任何虚拟网卡的在链前缀内时拒绝。这类对端是本机上的容器、隧道或代理，从它们进入的请求视同经本机转发。虚拟网卡包括：TUN/TAP、WireGuard 等隧道网卡，veth，以及没有挂接物理网卡的网桥（如 docker0、`br-*`、`cni*`、`podman*`、`virbr*`）。挂接了物理网卡的网桥（例如 NAS 常用的 `br0` 内含 `eth0`）视为物理网卡。ohmynet 运行在容器或 LXC 自己的网络命名空间里时，命名空间内没有任何非虚拟网卡；只有在这种情况下（判定不看网卡是否 UP），netx 的物理出口选择才回退到持有默认路由的 veth、macvlan 或 ipvlan 上联网卡（docker0、`br-*` 等网桥名称除外，TUN、WireGuard 等隧道网卡在任何情况下都不选）。命名空间内只要存在非虚拟网卡（例如宿主机物理网卡断线），就不回退，按「没有物理出口」处理。经回退选出的上联网卡在本判定中视为物理网卡，但它的默认网关地址（IPv4 与 IPv6 网关）一律拒绝：在 Docker 桥接网络里，网关就是宿主机，经宿主机转发进入的请求（docker-proxy、hairpin、宿主机上的反向代理）都以网关地址出现；在 LXC 或 macvlan 里，网关是家用路由器，本来就不会拉取订阅。
+  2. 否则，满足以下任一条才接受：
+     - 私网 IPv4（RFC 1918）或 ULA；
+     - 链路本地地址，且其 zone 是物理网卡；
+     - IPv6 全局地址，且落在某个物理网卡的在链前缀内（覆盖使用公网 IPv6 的局域网设备）。
+  
+  公网 IPv4 一律拒绝，CGNAT 等非私网 IPv4 也一律拒绝，即使与本机物理网卡同网段。网卡拓扑无法可靠读取时（例如 sysfs 不可读，或一块物理网卡都识别不到），整体拒绝并记录告警，不得退化成部分放行。网卡拓扑不可读只影响本判定，不得让出口选择、设备发现、链路诊断等其他网络探测一起失败。在 Docker 桥接网络中，同一桥接网络里的其他容器与局域网设备在拓扑上无法区分，会被当作局域网对端放行；如果其中有转发公网流量的反向代理，直连限制随之失效。因此需要 `/sub` 时应使用 host 网络或原生安装，文档中要如实写明这一限制。判据只看 TCP 对端地址，不信任 `X-Forwarded-*` 等客户端可控请求头。网卡信息读取失败时拒绝。失败限速按直连对端地址计。因此，要让设备使用 `/sub`，管理监听必须绑定在局域网地址上（默认的 `127.0.0.1` 不行）；界面在当前访问方式下生成的订阅链接无法被设备使用时，应给出提示。外网设备如何拉取订阅见 §11 第 6 条。
+- 实时流（流量 WebSocket、控制台日志 WebSocket、隧道日志 SSE）统一规则：
+  - 用一次性短时票据鉴权，票据绑定签发时的登录会话；
+  - WebSocket 票据经 `Sec-WebSocket-Protocol` 子协议传递，不放进 URL；SSE 无法设置请求头，票据放在查询参数中时，服务端必须在请求被任何日志记录之前把它擦除；
+  - 用户登出、改密、被删除或会话吊销时，作废其未使用的票据并断开已建立的流；
+  - 同源校验以服务端实际协议为准（连接本身是否为 TLS；经本机 ingress 转发的请求，以 ingress 覆写的协议为准，客户端自带的同名请求头一律丢弃），不以 `Origin` 自身的协议为准；
+  - 以上规则由 `internal/core/streamguard` 统一实现，各模块不各自实现票据、同源、吊销与连接槽；
+  - 每个用户的并发流数量有上限；
+  - 服务端定期发送 Ping（WebSocket）或注释心跳（SSE），超时未响应即断开，不让半开连接占住连接槽和上游连接。
+- 审计兜底脱敏：审计 `detail` 写库前统一递归脱敏（URL 凭据与查询参数、PEM、token），调用方遗漏脱敏时也不会落库明文。
+- 后端主动外发的 HTTP 请求（GeoIP 库下载与在线查询、公网 IP 回显）只允许访问公网地址（全仓使用同一个地址分类实现，位于无外部依赖的 `internal/netx/ipclass`，控制面与 agent 共用），重定向的每一跳都重新校验目标地址，禁止从 HTTPS 降级到 HTTP；必须有整体截止时间。
 - 开源分发：README 中加入免责声明，代理模块只做配置管理。
 
 ## 8. 部署
@@ -468,12 +492,13 @@ services:
   - 只允许从 GitHub 的发布域名下载；
   - 只升级不降级，降级必须显式指定参数。
 - **应用步骤**：
-  1. 停止服务；
+  1. 停止服务，并获取数据目录独占锁（与 `serve`、`import-neko` 共用同一把锁），一直持有到第 4 步启动服务之前；获取失败说明仍有进程在使用数据目录，中止升级；
   2. 快照数据（`pb_data` 和 `traffic.db`，先执行 WAL checkpoint，最多保留 2 份；跨 schema 降级时显式保护 `--restore-snapshot` 指定的快照不被裁剪）；
   3. 原子替换二进制，并保留上一版；
   4. 启动服务；
   5. 健康检查：`/api/health` 返回的版本必须等于目标版本；
-  6. 健康检查失败时，自动回滚二进制并采用**两阶段原子切换（`RestoreSnapshot`）**恢复数据快照（任一环节失败时回滚已切换部分，且二进制或快照恢复失败时拒绝盲目拉起服务）；
+  6. 健康检查失败时，自动回滚二进制并采用**两阶段原子切换（`RestoreSnapshot`）**恢复数据快照（任一环节失败时回滚已切换部分，且二进制或快照恢复失败时拒绝盲目拉起服务）。只有数据确实被改动过（已启动过新版本，或已按 `--restore-snapshot` 恢复过）才恢复数据；在此之前失败的，只回滚二进制。恢复数据时同样持有数据目录独占锁；
+     - 崩溃原子性：`RestoreSnapshot` 先写入并 fsync 恢复意图日志（journal），每次 rename 之后都 fsync 数据目录。`serve` 与 `update` 启动时如发现残留的 journal，先把 `pb_data` 与 `traffic.db` 一致地前滚到快照，或回滚到恢复前的状态，再删除 journal；无法判定时拒绝启动，绝不以空库启动。没有 journal、但存在非空的恢复备份目录（例如旧版本在恢复中途崩溃留下的）时，同样拒绝启动，也拒绝执行新的恢复，并提示手工处理；不得自动删除这些备份目录；
   7. 服务启动时自动恢复因崩溃残留的 `.draining-*` 更新审计文件，并将 `update-audit-pending.json` 补写入不可变审计表。
 - **跨数据结构版本降级**：必须同时恢复对应的数据快照（`--allow-downgrade --restore-snapshot <id>`）。
 
@@ -498,10 +523,11 @@ ohmynet/
 │   ├── ohmynet/            # 控制面主程序入口（serve / traffic / mcp / update / superuser）
 │   └── ohmynet-agent/      # VPS agent 独立守护进程（内嵌 frps，无 PocketBase 依赖）
 ├── internal/
-│   ├── core/               # audit, auth, notify, planstore, reconcile, redact, schedule,
+│   ├── core/               # audit, auth, datalock（数据目录独占锁）, notify, planstore, reconcile, redact, schedule,
 │   │                       # secret, server (server/wiring/hooks/routes/lifecycle),
-│   │                       # settings, snapshot (线性空间 Myers diff), tlsutil, update, version
-│   ├── netx/               # 物理出口绑定、池化 HTTP Transport、并行 DNS 解析与出网 AST 守卫
+│   │                       # settings, snapshot (线性空间 Myers diff), streamguard（实时流票据/同源/吊销/连接槽/保活）,
+│   │                       # tlsutil, update, version
+│   ├── netx/               # 物理出口绑定、池化 HTTP Transport、并行 DNS 解析与出网 AST 守卫；ipclass/（无依赖的地址分类）
 │   ├── netdiag/            # 网络环境诊断与链路探测（linkprobe）
 │   ├── ddns/               # provider/{cloudflare,aliyun,dnspod,fake}, ipsource/
 │   ├── acme/               # lego DNS-01 证书签发、续签与导出

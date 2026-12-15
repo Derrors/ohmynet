@@ -17,6 +17,7 @@ import (
 )
 
 func TestSystemUpdateStatusReadOnlyEndpointAndAuditDrain(t *testing.T) {
+	t.Parallel()
 	app, svcs, mux := setupServerTestEnv(t)
 
 	// 1. Write sample update-status.json and update-audit-pending.json in DataRootDir

@@ -110,14 +110,20 @@ class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
 
   url: string;
+  protocols: string[];
   readyState = FakeWebSocket.CONNECTING;
   onopen: ((ev: Event) => void) | null = null;
   onmessage: ((ev: MessageEvent) => void) | null = null;
   onerror: ((ev: Event) => void) | null = null;
   onclose: ((ev: CloseEvent) => void) | null = null;
 
-  constructor(url: string) {
+  constructor(url: string, protocols?: string | string[]) {
     this.url = url;
+    this.protocols = Array.isArray(protocols)
+      ? protocols
+      : protocols
+        ? [protocols]
+        : [];
     FakeWebSocket.instances.push(this);
   }
 
@@ -130,6 +136,11 @@ class FakeWebSocket {
     this.onmessage?.(
       new MessageEvent("message", { data: JSON.stringify(data) }),
     );
+  }
+
+  emitClose(code: number, reason = "") {
+    this.readyState = FakeWebSocket.CLOSED;
+    this.onclose?.(new CloseEvent("close", { code, reason }));
   }
 
   close() {
@@ -324,7 +335,7 @@ describe("M4b Console, Device Subscriptions, and Apply Warnings UI", () => {
 
     const ticketSpy = vi
       .spyOn(proxyApi, "issueConsoleLogTicket")
-      .mockResolvedValue({ ticket: "ohmynet-ticket.test123", expires_in: 30 });
+      .mockResolvedValue({ ticket: "ticket-abc999", expires_in: 30 });
 
     renderM4bProxyRoute("/proxy/console");
 
@@ -388,14 +399,16 @@ describe("M4b Console, Device Subscriptions, and Apply Warnings UI", () => {
     fireEvent.click(screen.getByRole("button", { name: "确认关闭全部" }));
     await waitFor(() => expect(closeAllSpy).toHaveBeenCalledWith("inst-1"));
 
-    // 4. Logs tab: ticket -> WS without ?token=, live message, pause, keyword filter, clear
+    // 4. Logs tab: ticket via Sec-WebSocket-Protocol (never in URL), live message, pause, clear, 4003 unauthorized
     fireEvent.mouseDown(screen.getByRole("tab", { name: "实时日志" }));
     fireEvent.click(screen.getByRole("tab", { name: "实时日志" }));
     await waitFor(() => expect(ticketSpy).toHaveBeenCalledWith("inst-1"));
     await waitFor(() => expect(FakeWebSocket.instances.length).toBe(1));
     const ws = FakeWebSocket.instances[0];
-    expect(ws.url).toContain("ticket=ohmynet-ticket.test123");
+    expect(ws.url).not.toContain("ticket=");
+    expect(ws.url).not.toContain("ticket-abc999");
     expect(ws.url).not.toContain("token=");
+    expect(ws.protocols).toEqual(["ohmynet-ticket.ticket-abc999"]);
 
     act(() => {
       ws.emitOpen();
@@ -447,6 +460,18 @@ describe("M4b Console, Device Subscriptions, and Apply Warnings UI", () => {
     expect(
       screen.queryByText("connected via HK-01 to example.com"),
     ).not.toBeInTheDocument();
+
+    // Close code 4003 dispatches global ohmynet:unauthorized event
+    const onUnauthorized = vi.fn();
+    window.addEventListener("ohmynet:unauthorized", onUnauthorized);
+    try {
+      act(() => {
+        ws.emitClose(4003, "Session revoked");
+      });
+      expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener("ohmynet:unauthorized", onUnauthorized);
+    }
   });
 
   it("SubscriptionsPage creates sub with one-time URL + QR SVG, validates template, warns on include_upstream_urls, rotates, and previews", async () => {
@@ -825,5 +850,76 @@ describe("M4b Console, Device Subscriptions, and Apply Warnings UI", () => {
     expect(
       screen.getByText("DOMAIN-SUFFIX,after-sub.example.com,DIRECT"),
     ).toBeInTheDocument();
+  });
+
+  it("warns when /sub links are generated from loopback origin or via ingress", async () => {
+    expect(
+      proxyApi.detectSubAccessIssue(
+        { protocol: "http:", hostname: "127.0.0.1" },
+        false,
+      ),
+    ).toBe("loopback");
+    expect(
+      proxyApi.detectSubAccessIssue(
+        { protocol: "http:", hostname: "localhost" },
+        false,
+      ),
+    ).toBe("loopback");
+    expect(
+      proxyApi.detectSubAccessIssue({ protocol: "http:", hostname: "[::1]" }, false),
+    ).toBe("loopback");
+    expect(
+      proxyApi.detectSubAccessIssue(
+        { protocol: "http:", hostname: "192.168.1.10" },
+        true,
+      ),
+    ).toBe("ingress");
+    expect(
+      proxyApi.detectSubAccessIssue(
+        { protocol: "https:", hostname: "192.168.1.10" },
+        false,
+      ),
+    ).toBeNull();
+    expect(
+      proxyApi.detectSubAccessIssue(
+        { protocol: "https:", hostname: "admin.example.com" },
+        true,
+      ),
+    ).toBe("ingress");
+    expect(
+      proxyApi.detectSubAccessIssue(
+        { protocol: "http:", hostname: "192.168.1.10" },
+        false,
+      ),
+    ).toBeNull();
+
+    // 1. 回环 origin（jsdom 默认 localhost）展示回环监听不可用提示。
+    const listSpy = vi
+      .spyOn(proxyApi, "listDeviceSubscriptions")
+      .mockResolvedValue({
+        items: [],
+        proxy_mode: "full",
+        has_deployed_artifact: true,
+        deployed_groups: ["PROXY"],
+        default_template: "mixed-port: 7890\n",
+        forbidden_template_keys: ["secret"],
+        via_ingress: false,
+      });
+    const loopbackView = renderM4bProxyRoute("/proxy/subscriptions");
+    await screen.findByText(/通过回环地址（127\.0\.0\.1 \/ localhost）访问控制面/);
+    loopbackView.unmount();
+
+    // 2. 经 ingress 访问（via_ingress=true）展示入口反代 403 提示。
+    listSpy.mockResolvedValue({
+      items: [],
+      proxy_mode: "full",
+      has_deployed_artifact: true,
+      deployed_groups: ["PROXY"],
+      default_template: "mixed-port: 7890\n",
+      forbidden_template_keys: ["secret"],
+      via_ingress: true,
+    });
+    renderM4bProxyRoute("/proxy/subscriptions");
+    await screen.findByText(/经由入口反代（Ingress \/ HTTPS）访问控制面/);
   });
 });

@@ -19,6 +19,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
@@ -81,7 +82,14 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		cleanups = append(cleanups, fn)
 	}
 
+	var masterKeyBytes []byte
+	if masterKey != nil {
+		masterKeyBytes = masterKey.Bytes
+	}
+	redactKey := redact.DeriveHMACKey(masterKeyBytes, redact.DomainProxyPreview)
+
 	auditSvc := audit.NewService(app, logger)
+	auditSvc.SetRedactKey(redactKey)
 	notifier := notify.NewAuditLogNotifier(auditSvc, logger)
 	authSvc := auth.NewService(app, auditSvc, nil)
 	secretSvc, err := secret.NewService(app, masterKey, auditSvc)
@@ -146,13 +154,6 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return nil, fmt.Errorf("init device service: %w", err)
 	}
 	addCleanup(deviceSvc.Stop)
-
-	var masterKeyBytes []byte
-	if masterKey != nil {
-		masterKeyBytes = masterKey.Bytes
-	}
-	// M4b review-1 B1：由安装级主密钥派生唯一脱敏 HMAC 密钥，统一注入只读/配置写/运行时三类 mihomo 客户端与日志 Hub。
-	redactKey := redact.DeriveHMACKey(masterKeyBytes, redact.DomainProxyPreview)
 
 	mihomoSvc, err := mihomo.NewService(mihomo.ServiceConfig{
 		App:       app,
@@ -441,33 +442,43 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return nil, fmt.Errorf("init mcp service: %w", err)
 	}
 
+	ingressProtoToken, err := streamguard.NewIngressProtoToken()
+	if err != nil {
+		return nil, fmt.Errorf("generate ingress proto token: %w", err)
+	}
+	ingressSvc.SetIngressProtoToken(ingressProtoToken)
+	trafficSvc.WS().SetIngressToken(ingressProtoToken)
+	proxySvc.SetConsoleIngressToken(ingressProtoToken)
+	tunnelSvc.SetStreamIngressToken(ingressProtoToken)
+
 	ok = true
 	return &Services{
-		App:           app,
-		DataRootDir:   dataRootDir,
-		Notify:        notifier,
-		Audit:         auditSvc,
-		Auth:          authSvc,
-		Secret:        secretSvc,
-		Snapshot:      snapshotSvc,
-		Reconciler:    reconciler,
-		Netx:          netMgr,
-		Netdiag:       netdiagSvc,
-		DDNS:          ddnsSvc,
-		Device:        deviceSvc,
-		Mihomo:        mihomoSvc,
-		MihomoManaged: mihomoManagedSvc,
-		MihomoRuntime: mihomoRuntimeClient,
-		MihomoLogHub:  mihomoLogHub,
-		Proxy:         proxySvc,
-		ACME:          acmeSvc,
-		Ingress:       ingressSvc,
-		Tunnel:        tunnelSvc,
-		Agent:         agentSvc,
-		Exposure:      exposureSvc,
-		Traffic:       trafficSvc,
-		MCP:           mcpSvc,
-		logger:        logger,
+		App:               app,
+		DataRootDir:       dataRootDir,
+		Notify:            notifier,
+		Audit:             auditSvc,
+		Auth:              authSvc,
+		Secret:            secretSvc,
+		Snapshot:          snapshotSvc,
+		Reconciler:        reconciler,
+		Netx:              netMgr,
+		Netdiag:           netdiagSvc,
+		DDNS:              ddnsSvc,
+		Device:            deviceSvc,
+		Mihomo:            mihomoSvc,
+		MihomoManaged:     mihomoManagedSvc,
+		MihomoRuntime:     mihomoRuntimeClient,
+		MihomoLogHub:      mihomoLogHub,
+		Proxy:             proxySvc,
+		ACME:              acmeSvc,
+		Ingress:           ingressSvc,
+		Tunnel:            tunnelSvc,
+		Agent:             agentSvc,
+		Exposure:          exposureSvc,
+		Traffic:           trafficSvc,
+		MCP:               mcpSvc,
+		IngressProtoToken: ingressProtoToken,
+		logger:            logger,
 	}, nil
 }
 

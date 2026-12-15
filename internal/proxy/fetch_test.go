@@ -96,6 +96,7 @@ func (noRouteTestSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLookupResul
 func (noRouteTestSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) { return nil, nil }
 
 func TestSubscriptionFetcherSSRFRedirectsTimeoutLimitAndUserInfo(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var nonLoopbackDials atomic.Int32
 	netMgr := netx.NewManager(netx.Config{

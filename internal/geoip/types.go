@@ -239,6 +239,33 @@ func ValidateSafeURL(field, raw string, httpsOnly bool) (string, error) {
 	return u.String(), nil
 }
 
+// validateRedirectURL 校验 HTTP 重定向目标 URL：
+//   - 仅允许 http/https（requireHTTPS 为 true 时仅允许 https，防止 HTTPS 降级到 HTTP）；
+//   - 严禁内嵌 userinfo；
+//   - 不套用面向用户配置的查询参数黑名单，以兼容对象存储预签名下载地址（如 X-Amz-Signature / sig）。
+func validateRedirectURL(raw string, requireHTTPS bool) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("redirect_url is empty")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("redirect_url must be a valid URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if requireHTTPS {
+		if scheme != "https" {
+			return fmt.Errorf("refusing redirect scheme downgrade to %q", u.Scheme)
+		}
+	} else if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("redirect_url must use http or https scheme, got %q", u.Scheme)
+	}
+	if u.User != nil {
+		return fmt.Errorf("redirect_url must not embed credentials in URL")
+	}
+	return nil
+}
+
 // MaskUnsafeURL 对已存储但不符合安全规范的 URL 进行凭据打码（用于 GET 响应脱敏，R2 S2）。
 // 若 URL 合法原样返回且 unsafe=false；若不合法返回打码后的 URL 且 unsafe=true。
 func MaskUnsafeURL(field, raw string, httpsOnly bool) (masked string, unsafe bool) {

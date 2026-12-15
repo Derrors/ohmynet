@@ -2,14 +2,13 @@ package tunnel
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
 	"github.com/Derrors/ohmynet/migrations"
 
@@ -131,8 +130,11 @@ func (s *Service) cleanupOrphanServerDirs() {
 	}
 }
 
-// Stop 停止所有运行中的 frpc 实例（最长等待 10s，并等待在途 observer 与 reload 回调结束），随后优雅停止后台定时解析协程（M4c R1）。
+// Stop 先优雅关闭全部在途 SSE 日志流，再停止所有运行中的 frpc 实例并退出后台定时解析协程。
 func (s *Service) Stop() {
+	if s.streamGuard != nil {
+		s.streamGuard.Close()
+	}
 	s.engine.StopAll()
 	s.schedRunner.Stop()
 }
@@ -647,48 +649,92 @@ func (s *Service) TailLogs(_ context.Context, serverID, minLevel string, limit i
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	lines, err := s.engine.TailLogs(serverID, minLevel, s.serverNameMap(), limit)
+	entries, err := s.engine.TailLogEntries(serverID, minLevel, s.serverNameMap(), limit)
 	if err != nil {
 		if errors.Is(err, frpengine.ErrLogNotFound) {
-			return &LogsResponse{ServerID: serverID, Lines: []string{}}, nil
+			return &LogsResponse{ServerID: serverID, Lines: []string{}, Entries: []frpengine.LogEntry{}}, nil
 		}
 		return nil, err
 	}
-	if lines == nil {
-		lines = []string{}
+	lines := make([]string, len(entries))
+	for i, ent := range entries {
+		lines[i] = ent.Line
 	}
 	return &LogsResponse{
 		ServerID: serverID,
 		Lines:    lines,
+		Entries:  entries,
 	}, nil
 }
 
-// IssueLogTicket 为当前登录用户签发 30 秒一次性 SSE 日志流票据，避免在 EventSource URL 中传递长效 JWT。
-func (s *Service) IssueLogTicket(userID string) (*LogTicketResponse, error) {
-	var raw [24]byte
-	if _, err := rand.Read(raw[:]); err != nil {
+// SetStreamIngressToken 设置本机 ingress 转发协议校验令牌。
+func (s *Service) SetStreamIngressToken(token string) {
+	if s.streamGuard != nil {
+		s.streamGuard.SetIngressToken(token)
+	}
+}
+
+// SetSSEHeartbeatInterval 配置隧道日志 SSE 注释心跳保活间隔。
+func (s *Service) SetSSEHeartbeatInterval(d time.Duration) {
+	if s.streamGuard != nil {
+		s.streamGuard.SetSSEHeartbeatInterval(d)
+	}
+	if s.engine != nil {
+		s.engine.SetSSEHeartbeatInterval(d)
+	}
+}
+
+// SetSSEWriteTimeout 配置隧道日志 SSE 单次写入与刷出截止时间（<=0 时使用默认值）。
+func (s *Service) SetSSEWriteTimeout(d time.Duration) {
+	if s == nil {
+		return
+	}
+	s.sseWriteTimeout.Store(int64(d))
+}
+
+func (s *Service) sseWriteTimeoutValue() time.Duration {
+	if s != nil {
+		if d := time.Duration(s.sseWriteTimeout.Load()); d > 0 {
+			return d
+		}
+	}
+	return streamguard.DefaultSSEWriteTimeout
+}
+
+// ActiveLogStreamCount 返回当前活跃的隧道日志 SSE 连接数。
+func (s *Service) ActiveLogStreamCount() int {
+	if s == nil || s.streamGuard == nil {
+		return 0
+	}
+	return s.streamGuard.ActiveConnCount()
+}
+
+// IssueLogTicket 为当前登录用户签发 30 秒有效、绑定登录会话 tokenKey 的一次性 SSE 日志流票据。
+func (s *Service) IssueLogTicket(userID, tokenKey string) (*LogTicketResponse, error) {
+	res, err := s.streamGuard.IssueTicket(userID, tokenKey, "")
+	if err != nil {
 		return nil, err
 	}
-	tok := hex.EncodeToString(raw[:])
-	s.tickets.Put(tok, userID, userID, userID)
-
 	return &LogTicketResponse{
-		Ticket:           tok,
-		ExpiresInSeconds: int(logTicketTTL.Seconds()),
+		Ticket:           res.Ticket,
+		ExpiresInSeconds: res.ExpiresIn,
 	}, nil
 }
 
-// ConsumeLogTicket 校验并一次性消费 SSE 日志流票据。
-func (s *Service) ConsumeLogTicket(tok string) (string, bool) {
-	clean := strings.TrimSpace(tok)
-	if clean == "" {
-		return "", false
+// RevokeUser 断开指定用户的全部活跃隧道日志 SSE 流并作废其所有待用票据（如删除用户时调用）。
+func (s *Service) RevokeUser(userID string) int {
+	if s == nil || s.streamGuard == nil {
+		return 0
 	}
-	userID, err := s.tickets.Consume(clean, "")
-	if err != nil {
-		return "", false
+	return s.streamGuard.RevokeUser(userID)
+}
+
+// RevokeUserIfTokenKeyChanged 在用户登出或改密导致 tokenKey 变更时，断开旧会话 SSE 流并作废旧票据。
+func (s *Service) RevokeUserIfTokenKeyChanged(userID, currentTokenKey string) int {
+	if s == nil || s.streamGuard == nil {
+		return 0
 	}
-	return userID, true
+	return s.streamGuard.RevokeUserIfTokenKeyChanged(userID, currentTokenKey)
 }
 
 func (s *Service) serverNameMap() map[string]string {

@@ -24,6 +24,7 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  buildConsoleLogsWSProtocols,
   buildConsoleLogsWSURL,
   closeAllConsoleConnections,
   closeConsoleConnection,
@@ -205,8 +206,8 @@ export function ProxyConsolePage() {
     void issueConsoleLogTicket(instanceId)
       .then((res) => {
         if (cancelled) return;
-        const url = buildConsoleLogsWSURL(instanceId, res.ticket, logLevel);
-        ws = new WebSocket(url);
+        const url = buildConsoleLogsWSURL(instanceId, logLevel);
+        ws = new WebSocket(url, buildConsoleLogsWSProtocols(res.ticket));
         ws.onopen = () => {
           if (!cancelled) {
             setLogStatus("connected");
@@ -253,7 +254,10 @@ export function ProxyConsolePage() {
             setLogError(t("proxy.console.logs.wsError"));
           }
         };
-        ws.onclose = () => {
+        ws.onclose = (ev) => {
+          if (ev.code === 4003) {
+            window.dispatchEvent(new CustomEvent("ohmynet:unauthorized"));
+          }
           if (!cancelled) {
             setLogStatus((prev) => (prev === "error" ? "error" : "disconnected"));
           }

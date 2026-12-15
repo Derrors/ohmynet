@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/Derrors/ohmynet/internal/netx/ipclass"
 )
 
 const (
@@ -79,46 +81,6 @@ var (
 	ErrInvalidTarget = errors.New("invalid link probe target")
 )
 
-var (
-	blockedIPv4Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "This" network
-		netip.MustParsePrefix("10.0.0.0/8"),      // RFC 1918 private
-		netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT / shared address space
-		netip.MustParsePrefix("127.0.0.0/8"),     // RFC 1122 loopback
-		netip.MustParsePrefix("169.254.0.0/16"),  // RFC 3927 link-local
-		netip.MustParsePrefix("172.16.0.0/12"),   // RFC 1918 private
-		netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
-		netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
-		netip.MustParsePrefix("192.88.99.0/24"),  // RFC 7526 deprecated 6to4 relay anycast (A3)
-		netip.MustParsePrefix("192.168.0.0/16"),  // RFC 1918 private
-		netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking / mihomo fake-ip
-		netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
-		netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
-		netip.MustParsePrefix("224.0.0.0/4"),     // RFC 5771 multicast
-		netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved & limited broadcast
-	}
-
-	blockedIPv6Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("::/128"),        // unspecified
-		netip.MustParsePrefix("::1/128"),       // loopback
-		netip.MustParsePrefix("::/96"),         // deprecated IPv4-compatible IPv6
-		netip.MustParsePrefix("::ffff:0:0/96"), // IPv4-mapped IPv6 (also unmapped prior to check)
-		netip.MustParsePrefix("100::/64"),      // RFC 6666 discard-only
-		netip.MustParsePrefix("2001:db8::/32"), // RFC 3849 documentation
-		netip.MustParsePrefix("2001:2::/48"),   // RFC 5180 benchmarking
-		netip.MustParsePrefix("2001:10::/28"),  // RFC 4843 ORCHID
-		netip.MustParsePrefix("2001:20::/28"),  // RFC 7343 ORCHIDv2
-		netip.MustParsePrefix("2002::/16"),     // RFC 3056 deprecated 6to4 (A3 wholesale reject)
-		netip.MustParsePrefix("fc00::/7"),      // RFC 4193 ULA
-		netip.MustParsePrefix("fe80::/10"),     // RFC 4291 link-local
-		netip.MustParsePrefix("fec0::/10"),     // RFC 3879 deprecated site-local
-		netip.MustParsePrefix("ff00::/8"),      // RFC 4291 multicast
-	}
-
-	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
-	nat64LocalUsePrefix  = netip.MustParsePrefix("64:ff9b:1::/48")
-)
-
 // TargetSpec 描述一条链路诊断目标的规范化配置。
 type TargetSpec struct {
 	ID           string   `json:"id"`
@@ -135,71 +97,15 @@ type TargetSpec struct {
 	Sort         int      `json:"sort"`
 }
 
-// CheckTargetIP 采用公网白名单思路校验探测目标 IP（M6a D4 / A3 #1）：
-//  1. 拒绝无效地址及带 IPv6 zone 的地址；
-//  2. IPv4-mapped IPv6（::ffff:0:0/96）先 Unmap() 后按 IPv4 规则校验；
-//  3. 必须满足 IsGlobalUnicast()；
-//  4. 拒绝全部私网、回环、链路本地、CGNAT、ULA、组播、未指定、保留/测试/基准、6to4（2002::/16 整段）及 192.88.99.0/24；
-//  5. 对 NAT64（64:ff9b::/96 与 64:ff9b:1::/48）提取内嵌 IPv4 地址后再递归执行 IPv4 校验。
+// CheckTargetIP 采用公网白名单思路校验探测目标 IP（统一委托 internal/netx/ipclass）：
+//   - 拒绝无效地址、IPv6 zone、私网、回环、链路本地、CGNAT、ULA、组播、未指定、保留/测试/文档/基准段、
+//     6to4、Teredo（2001::/32）、SIIT（::ffff:0:0:0/96）及 RFC 8215 本地 NAT64（64:ff9b:1::/48 整段）；
+//   - IPv4-mapped IPv6（::ffff:0:0/96）解映射后按 IPv4 公网规则校验；
+//   - RFC 6052 Well-Known NAT64（64:ff9b::/96）提取内嵌 IPv4 后递归执行公网校验。
 func CheckTargetIP(ip netip.Addr) error {
-	if !ip.IsValid() {
-		return fmt.Errorf("%w: invalid IP address", ErrBlockedTarget)
+	if err := ipclass.Check(ip, ipclass.Options{AllowIPv4Mapped: true}); err != nil {
+		return fmt.Errorf("%w: %v", ErrBlockedTarget, err)
 	}
-	if ip.Zone() != "" {
-		return fmt.Errorf("%w: IPv6 zone is not allowed", ErrBlockedTarget)
-	}
-	if ip.Is4In6() {
-		ip = ip.Unmap()
-	}
-	if !ip.IsGlobalUnicast() {
-		return fmt.Errorf("%w: IP %s is not a global unicast address", ErrBlockedTarget, ip)
-	}
-
-	if ip.Is4() {
-		for _, pfx := range blockedIPv4Prefixes {
-			if pfx.Contains(ip) {
-				return fmt.Errorf("%w: IPv4 %s falls in disallowed prefix %s", ErrBlockedTarget, ip, pfx)
-			}
-		}
-		return nil
-	}
-
-	for _, pfx := range blockedIPv6Prefixes {
-		if pfx.Contains(ip) {
-			return fmt.Errorf("%w: IPv6 %s falls in disallowed prefix %s", ErrBlockedTarget, ip, pfx)
-		}
-	}
-
-	// RFC 6052 Well-Known NAT64 (64:ff9b::/96)：低 32 位为内嵌 IPv4。
-	if nat64WellKnownPrefix.Contains(ip) {
-		b := ip.As16()
-		embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
-		if err := CheckTargetIP(embedded); err != nil {
-			return fmt.Errorf("%w: NAT64 %s embeds disallowed IPv4 %s", ErrBlockedTarget, ip, embedded)
-		}
-		return nil
-	}
-
-	// RFC 8215 Local-Use NAT64 (64:ff9b:1::/48)：同时覆盖 /96 子前缀内嵌（末 4 字节）与 RFC 6052 /48 内嵌（字节 6..7, 9..10）。
-	if nat64LocalUsePrefix.Contains(ip) {
-		b := ip.As16()
-		if (b[12] | b[13] | b[14] | b[15]) != 0 {
-			embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
-			if err := CheckTargetIP(embedded); err != nil {
-				return fmt.Errorf("%w: NAT64 local-use %s embeds disallowed IPv4 %s", ErrBlockedTarget, ip, embedded)
-			}
-			return nil
-		}
-		if b[8] != 0 {
-			return fmt.Errorf("%w: NAT64 local-use %s has non-zero RFC 6052 u-octet", ErrBlockedTarget, ip)
-		}
-		embedded := netip.AddrFrom4([4]byte{b[6], b[7], b[9], b[10]})
-		if err := CheckTargetIP(embedded); err != nil {
-			return fmt.Errorf("%w: NAT64 local-use %s embeds disallowed IPv4 %s", ErrBlockedTarget, ip, embedded)
-		}
-		return nil
-	}
-
 	return nil
 }
 

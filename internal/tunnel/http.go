@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
 	"github.com/Derrors/ohmynet/migrations"
 
@@ -194,32 +196,75 @@ func (s *Service) handleTailLogs(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleIssueLogTicket(e *core.RequestEvent) error {
-	resp, err := s.IssueLogTicket(auth.ActorFromEvent(e))
+	if e.Auth == nil || e.Auth.Collection() == nil || e.Auth.Collection().Name != migrations.CollectionUsers {
+		return e.UnauthorizedError("authentication required", nil)
+	}
+	resp, err := s.IssueLogTicket(e.Auth.Id, e.Auth.TokenKey())
 	if err != nil {
+		var rlErr *streamguard.TicketRateLimitError
+		if errors.As(err, &rlErr) {
+			retryAfter := rlErr.RetryAfterSeconds
+			if retryAfter <= 0 {
+				retryAfter = 60
+			}
+			e.Response.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			return e.JSON(http.StatusTooManyRequests, map[string]any{
+				"code":    http.StatusTooManyRequests,
+				"message": err.Error(),
+			})
+		}
 		return e.InternalServerError("failed to issue log stream ticket", err)
 	}
 	return e.JSON(http.StatusOK, resp)
 }
 
 func (s *Service) handleStreamLogs(e *core.RequestEvent) error {
-	// 支持一次性 ticket（供浏览器 EventSource）或已认证 ohmynet users 会话（与 RequireUser 约定一致，S8）
-	authorized := e.Auth != nil && e.Auth.Collection() != nil && e.Auth.Collection().Name == migrations.CollectionUsers
-	if !authorized {
-		ticket := e.Request.URL.Query().Get("ticket")
-		if _, ok := s.ConsumeLogTicket(ticket); ok {
-			authorized = true
-		}
+	// 0. 无论成功或拒绝，第一时间从 URL 与 RequestURI 中提取并擦除 ?ticket= / ?token=，避免落入 PocketBase _logs。
+	ticket, tkErr := streamguard.ExtractAndScrubQueryTicket(e.Request)
+
+	// 1. 服务端协议同源校验（防跨站或跨协议请求消耗票据）。
+	if !s.streamGuard.VerifySameOrigin(e.Request) {
+		return e.ForbiddenError("cross-origin stream connection rejected", nil)
 	}
-	if !authorized {
-		return e.UnauthorizedError("valid log stream ticket or authentication required", nil)
+	if tkErr != nil {
+		return e.UnauthorizedError(tkErr.Error(), nil)
 	}
 
+	// 2. 先校验目标 server 存在性，避免非法路径消耗一次性票据。
 	serverID := e.Request.PathValue("id")
 	if serverID != frpengine.AllServers {
 		if _, err := s.findServerRecord(serverID); err != nil {
 			return s.writeTunnelError(e, err)
 		}
 	}
+
+	// 3. 通过 streamguard 校验一次性会话绑定票据或已认证 users 会话，并原子预占单用户并发连接槽位。
+	var (
+		resv *streamguard.Reservation
+		err  error
+	)
+	if e.Auth != nil && e.Auth.Collection() != nil && e.Auth.Collection().Name == migrations.CollectionUsers {
+		resv, err = s.streamGuard.AcquireSession(e.Auth.Id, e.Auth.TokenKey())
+	} else {
+		resv, err = s.streamGuard.AcquireTicket(ticket, "")
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, streamguard.ErrTooManyConns):
+			return e.JSON(http.StatusTooManyRequests, map[string]any{
+				"code":    http.StatusTooManyRequests,
+				"message": "too many concurrent log streams for user",
+			})
+		case errors.Is(err, streamguard.ErrClosed):
+			return e.JSON(http.StatusServiceUnavailable, map[string]any{
+				"code":    http.StatusServiceUnavailable,
+				"message": "server shutting down",
+			})
+		default:
+			return e.UnauthorizedError("valid log stream ticket or authentication required", nil)
+		}
+	}
+	defer resv.Release()
 
 	minLevel := strings.TrimSpace(e.Request.URL.Query().Get("level"))
 
@@ -229,28 +274,62 @@ func (s *Service) handleStreamLogs(e *core.RequestEvent) error {
 		return e.InternalServerError("streaming unsupported", nil)
 	}
 
+	// 清除 HTTP 服务级整体 WriteTimeout（如 PocketBase 的 5 分钟写超时），
+	// 并为每次 SSE 写入与心跳刷出施加短的单次写截止时间，防止慢/失联对端无限期占用连接槽。
+	sseW := streamguard.NewDeadlineSSEWriter(w, flusher, s.sseWriteTimeoutValue())
+	defer sseW.Close()
+
+	streamCtx, streamCancel := context.WithCancel(e.Request.Context())
+	handle, err := resv.Activate(func(streamguard.CloseReason) {
+		streamCancel()
+		sseW.Interrupt()
+	})
+	if err != nil {
+		streamCancel()
+		switch {
+		case errors.Is(err, streamguard.ErrTooManyConns):
+			return e.JSON(http.StatusTooManyRequests, map[string]any{
+				"code":    http.StatusTooManyRequests,
+				"message": "too many concurrent log streams for user",
+			})
+		case errors.Is(err, streamguard.ErrClosed):
+			return e.JSON(http.StatusServiceUnavailable, map[string]any{
+				"code":    http.StatusServiceUnavailable,
+				"message": "server shutting down",
+			})
+		default:
+			return e.UnauthorizedError("stream session revoked", nil)
+		}
+	}
+	defer func() {
+		streamCancel()
+		handle.Release()
+	}()
+
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
+	if err := streamguard.FlushSSE(sseW, sseW); err != nil {
+		return nil
+	}
 
-	err := s.engine.StreamLog(
+	err = s.engine.StreamLog(
 		serverID,
 		minLevel,
 		s.serverNameMap(),
-		e.Request.Context(),
-		w,
-		flusher,
+		streamCtx,
+		sseW,
+		sseW,
 	)
 	if err != nil {
 		if errors.Is(err, frpengine.ErrLogNotFound) {
-			_, _ = io.WriteString(w, "event: replay-end\ndata: {}\n\n")
-			flusher.Flush()
+			_, _ = io.WriteString(sseW, "event: replay-end\ndata: {}\n\n")
+			_ = streamguard.FlushSSE(sseW, sseW)
 			return nil
 		}
-		if !errors.Is(err, e.Request.Context().Err()) {
+		if !errors.Is(err, streamCtx.Err()) {
 			s.logger.Debug("tunnel SSE log stream ended", "server_id", serverID, "error", err)
 		}
 	}

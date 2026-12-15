@@ -15,20 +15,17 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-func (s *Service) buildTeardownPlan(
+func (s *Service) buildTeardownReconcilePlan(
 	ctx context.Context,
-	actor, action string,
+	action string,
 	expRec *core.Record,
 	ownedCerts []acme.CertificateDTO,
 	ownedRoutes []ingress.RouteDTO,
 	ownedProxies []tunnel.ProxyDTO,
 	ownedDNS []ddns.RecordDTO,
 	ownedPM *device.PortMappingDTO,
-	fingerprint string,
-) (*PlanPreviewDTO, error) {
+) (*reconcile.Plan, []DNSPreviewItem, *PortMappingPreviewInfo, *FRPProxyPreviewInfo, *CertPreviewInfo, []string, error) {
 	owner := OwnerKey(expRec.Id)
-	hostname := expRec.GetString("hostname")
-
 	planID := newRandomID("expp_")
 	plan := &reconcile.Plan{
 		ID:     planID,
@@ -36,7 +33,7 @@ func (s *Service) buildTeardownPlan(
 	}
 
 	var dnsPreviews []DNSPreviewItem
-	// 逆序拆除（§4.3 / M6b D12）：ddns → port_mapping → tunnel → ingress → (delete 时) acme
+	// 逆序拆除：ddns -> port_mapping -> tunnel -> ingress -> (delete 时) acme
 	for _, r := range ownedDNS {
 		st := s.dnsDTOToChangeState(r, owner)
 		plan.Changes = append(plan.Changes, reconcile.Change{
@@ -69,7 +66,7 @@ func (s *Service) buildTeardownPlan(
 		}
 		pmDelChanges, pmErr := s.portMappings.PlanDeleteOwnedPortMappings(ctx, owner)
 		if pmErr != nil {
-			return nil, pmErr
+			return nil, nil, nil, nil, nil, nil, pmErr
 		}
 		plan.Changes = append(plan.Changes, pmDelChanges...)
 		pmPreview = &PortMappingPreviewInfo{
@@ -153,7 +150,7 @@ func (s *Service) buildTeardownPlan(
 			certPreview = &CertPreviewInfo{Mode: "none"}
 		}
 	} else {
-		// 禁用（disable）时保留 owned 证书（§4.3），避免重新启用时再次签发。
+		// 禁用（disable）或首次 Apply 补偿清理时保留 owned 证书，避免重新启用或重试时再次签发。
 		if len(ownedCerts) > 0 {
 			c := ownedCerts[0]
 			certPreview = &CertPreviewInfo{
@@ -167,6 +164,29 @@ func (s *Service) buildTeardownPlan(
 			certPreview = &CertPreviewInfo{Mode: "none"}
 		}
 	}
+
+	return plan, dnsPreviews, pmPreview, frpPreview, certPreview, warnings, nil
+}
+
+func (s *Service) buildTeardownPlan(
+	ctx context.Context,
+	actor, action string,
+	expRec *core.Record,
+	ownedCerts []acme.CertificateDTO,
+	ownedRoutes []ingress.RouteDTO,
+	ownedProxies []tunnel.ProxyDTO,
+	ownedDNS []ddns.RecordDTO,
+	ownedPM *device.PortMappingDTO,
+	fingerprint string,
+) (*PlanPreviewDTO, error) {
+	hostname := expRec.GetString("hostname")
+	plan, dnsPreviews, pmPreview, frpPreview, certPreview, warnings, err := s.buildTeardownReconcilePlan(
+		ctx, action, expRec, ownedCerts, ownedRoutes, ownedProxies, ownedDNS, ownedPM,
+	)
+	if err != nil {
+		return nil, err
+	}
+	planID := plan.ID
 
 	mihomoInfo := s.buildMihomoPreview(ctx, expRec.GetBool("mihomo_link"), hostname, action)
 	hasChanges := planHasEffectiveChanges(plan) || action == PlanActionDelete || expRec.GetBool("enabled")

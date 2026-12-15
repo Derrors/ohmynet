@@ -12,6 +12,7 @@ import (
 
 // 审阅探针：测速失败路径必须释放并发槽与同组去重标记（预期通过）。
 func TestReviewDelaySlotReleasedOnError(t *testing.T) {
+	t.Parallel()
 	h := newConsoleTestHarness(t)
 	ctx := context.Background()
 	h.console.mu.Lock()
@@ -69,6 +70,7 @@ func TestReviewSpeedtestURLEmptyHostname(t *testing.T) {
 // 审阅探针：整组测速未传 url 时回退到 proxy_groups 中组的 url。M4a 规则下带 query 的组 url 在 API 中脱敏，
 // 但控制台测速响应的 url 字段与 debug 日志原样返回该 URL（含 query 中的凭据）。
 func TestReviewGroupSpeedtestURLQueryEchoed(t *testing.T) {
+	t.Parallel()
 	h := newConsoleTestHarness(t)
 	ctx := context.Background()
 	const tok = "SENTINELGROUPURLTOKEN"

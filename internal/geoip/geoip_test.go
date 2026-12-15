@@ -72,6 +72,8 @@ func newTestNetMgr() *netx.Manager {
 	})
 }
 
+func allowLoopbackTarget(netip.Addr) error { return nil }
+
 // TestPrivateReservedFakeIPAndDocAddressesNeverSentOnline 验证 C7 & qa.md Q1：
 // 私有、回环、链路本地、ULA、CGNAT（100.64.0.0/10）归 LOCAL；
 // fake-ip（198.18.0.0/15）、RFC 5737 / RFC 3849 文档地址、组播与保留段归 RESERVED；
@@ -79,6 +81,10 @@ func newTestNetMgr() *netx.Manager {
 func TestPrivateReservedFakeIPAndDocAddressesNeverSentOnline(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ip") == "" {
+			http.NotFound(w, r)
+			return
+		}
 		hits.Add(1)
 		http.Error(w, "must not be called", http.StatusInternalServerError)
 	}))
@@ -159,6 +165,10 @@ func TestPrivateReservedFakeIPAndDocAddressesNeverSentOnline(t *testing.T) {
 func TestGeoIPThreeModesAndStatusSideEffectFree(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ip") == "" {
+			http.NotFound(w, r)
+			return
+		}
 		hits.Add(1)
 		if r.URL.Query().Get("meituan") != "false" {
 			t.Errorf("expected meituan=false query param, got %s", r.URL.RawQuery)
@@ -189,6 +199,7 @@ func TestGeoIPThreeModesAndStatusSideEffectFree(t *testing.T) {
 		Cache:             cache,
 		OnlineMinInterval: 1 * time.Millisecond,
 	})
+	svc.SetCheckTargetIPForTest(allowLoopbackTarget)
 	defer svc.Close()
 
 	// 1. ModeLocal 且无 MMDB：Status 报告未就绪且 effective 保持 local，查询公网 IP 绝不发在线请求。
@@ -243,6 +254,10 @@ func TestOnlineSingleflightRateLimitCooldownAndQueueCap(t *testing.T) {
 		blockGate   chan struct{}
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ip") == "" {
+			http.NotFound(w, r)
+			return
+		}
 		hits.Add(1)
 		blockGateMu.Lock()
 		ch := blockGate
@@ -295,6 +310,7 @@ func TestOnlineSingleflightRateLimitCooldownAndQueueCap(t *testing.T) {
 		MaxQueueSize:      2,
 		MemoryCacheMax:    3,
 	})
+	svc.SetCheckTargetIPForTest(allowLoopbackTarget)
 	defer svc.Close()
 
 	// 1. 并发单飞合并：8 个 goroutine 同时查 1.1.1.1 只发 1 次 HTTP 请求。
@@ -426,6 +442,7 @@ func TestLocalMMDBHotReloadAndVerifiedDownload(t *testing.T) {
 		Secrets:        secResolver,
 		MaxMindBaseURL: dlSrv.URL,
 	})
+	svc.SetCheckTargetIPForTest(allowLoopbackTarget)
 	defer svc.Close()
 
 	// 1. 初始查询命中 V1（JP / AS2497）
@@ -489,6 +506,10 @@ func TestSwitchToLocalDrainsQueuedOnlineRequests(t *testing.T) {
 		firstOnce   sync.Once
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ip") == "" {
+			http.NotFound(w, r)
+			return
+		}
 		hits.Add(1)
 		firstOnce.Do(func() {
 			close(firstArriv)
@@ -513,6 +534,7 @@ func TestSwitchToLocalDrainsQueuedOnlineRequests(t *testing.T) {
 		OnlineMinInterval: 500 * time.Millisecond,
 		MaxQueueSize:      16,
 	})
+	svc.SetCheckTargetIPForTest(allowLoopbackTarget)
 	defer svc.Close()
 
 	// 1. 先让第一个请求卡在服务端占住单 worker，确保后续 4 个公网 DNS IP 全部进入等待队列。
@@ -645,10 +667,100 @@ func TestGeoIPURLValidationAndDownloadHardening(t *testing.T) {
 		Secrets:        &stubSecretResolver{values: map[string]string{"sec-1": "lic"}},
 		MaxMindBaseURL: dlSrv.URL,
 	})
+	svc.SetCheckTargetIPForTest(allowLoopbackTarget)
 	defer svc.Close()
 
 	if _, err := svc.DownloadMMDB(context.Background()); err == nil || !strings.Contains(err.Error(), "entry limit") {
 		t.Fatalf("expected tar entry limit error, got %v", err)
+	}
+}
+
+type memGeoCache struct {
+	mu    sync.Mutex
+	items map[string]*geoip.Location
+}
+
+func (m *memGeoCache) GetGeoIPCache(_ context.Context, ip string) (*geoip.Location, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	loc := m.items[ip]
+	if loc == nil {
+		return nil, nil
+	}
+	cp := *loc
+	return &cp, nil
+}
+
+func (m *memGeoCache) SaveGeoIPCache(_ context.Context, ip string, loc *geoip.Location) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.items == nil {
+		m.items = make(map[string]*geoip.Location)
+	}
+	cp := *loc
+	m.items[ip] = &cp
+	return nil
+}
+
+func TestLocalFirstPreservesLocalASNWhenOnlineReturnsUnknown(t *testing.T) {
+	mmdbDir := t.TempDir()
+	// 本地 City 库无国家记录（返回 Unknown），但 ASN 库包含明确 ASN 信息。
+	cityEmpty := buildTestCityMMDB("", "", "", "", "")
+	asnValid := buildTestASNMMDB(13335, "Example DNS Network")
+	if err := os.WriteFile(filepath.Join(mmdbDir, geoip.CityMMDBFile), cityEmpty, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mmdbDir, geoip.ASNMMDBFile), asnValid, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var onlineHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ip") == "" {
+			http.NotFound(w, r)
+			return
+		}
+		onlineHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"country":      "Unknown",
+			"country_name": "Unknown",
+		})
+	}))
+	defer srv.Close()
+
+	cache := &memGeoCache{}
+	svc := geoip.NewService(geoip.ServiceOptions{
+		Config: geoip.Config{
+			Mode:         geoip.ModeLocalFirst,
+			MMDBDir:      mmdbDir,
+			OnlineAPIURL: srv.URL,
+		},
+		NetMgr:            newTestNetMgr(),
+		Cache:             cache,
+		OnlineMinInterval: 1 * time.Millisecond,
+	})
+	svc.SetCheckTargetIPForTest(allowLoopbackTarget)
+	defer svc.Close()
+
+	loc := svc.Lookup(context.Background(), "1.1.1.1")
+	if loc == nil {
+		t.Fatal("expected non-nil location")
+	}
+	if loc.ASN != "AS13335" || loc.ASName != "Example DNS Network" {
+		t.Fatalf("expected local ASN preserved when online returns Unknown, got %+v", loc)
+	}
+	cached, _ := cache.GetGeoIPCache(context.Background(), "1.1.1.1")
+	if cached == nil || cached.ASN != "AS13335" {
+		t.Fatalf("expected local result persisted to cache, got %+v", cached)
+	}
+	// 再次查询在负缓存 TTL 内不应重复回源，且仍保留本地 ASN。
+	loc2 := svc.Lookup(context.Background(), "1.1.1.1")
+	if loc2 == nil || loc2.ASN != "AS13335" {
+		t.Fatalf("expected second lookup to preserve local ASN, got %+v", loc2)
+	}
+	if got := onlineHits.Load(); got != 1 {
+		t.Fatalf("expected online lookup called once, got %d", got)
 	}
 }
 

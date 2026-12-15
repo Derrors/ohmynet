@@ -10,14 +10,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
-	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
@@ -30,9 +31,6 @@ import (
 const (
 	defaultResolveTimeout  = 5 * time.Second
 	defaultResolveInterval = 10 * time.Minute
-	logTicketTTL           = 30 * time.Second
-	maxLogTickets          = 1024
-	maxLogTicketsPerUser   = 32
 )
 
 // SecretStore 定义 tunnel 模块依赖的最小密钥库接口（遵循 design §9 模块边界）。
@@ -111,7 +109,8 @@ type Service struct {
 
 	schedRunner schedule.Runner
 
-	tickets *planstore.Store[string]
+	streamGuard     *streamguard.Guard
+	sseWriteTimeout atomic.Int64
 
 	serverRefCheckersMu sync.RWMutex
 	serverRefCheckers   []func(ctx context.Context, serverID string) ([]string, error)
@@ -205,8 +204,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		resolveInterval = defaultResolveInterval
 	}
 
+	app := cfg.App
 	svc := &Service{
-		app:             cfg.App,
+		app:             app,
 		dataDir:         tunnelDataDir,
 		netMgr:          cfg.NetMgr,
 		secrets:         cfg.Secrets,
@@ -218,10 +218,14 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		resolveInterval: resolveInterval,
 		resolveHostFn:   cfg.ResolveHostFunc,
 		selectLocalIPFn: cfg.SelectLocalIPFunc,
-		tickets: planstore.New[string](planstore.Config[string]{
-			TTL:         logTicketTTL,
-			MaxEntries:  maxLogTickets,
-			MaxPerScope: maxLogTicketsPerUser,
+		streamGuard: streamguard.New(streamguard.Config{
+			UserLookup: func(userID string) (string, bool) {
+				rec, err := app.FindRecordById(migrations.CollectionUsers, userID)
+				if err != nil || rec == nil {
+					return "", false
+				}
+				return rec.TokenKey(), true
+			},
 		}),
 		serverLastState:      make(map[string]frpengine.ServerState),
 		serverStateChangedAt: make(map[string]time.Time),

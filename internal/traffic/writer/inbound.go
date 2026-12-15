@@ -56,47 +56,82 @@ func (d InboundTunnelDelta) IsZero() bool {
 	return d.Conns == 0 && d.BytesIn == 0 && d.BytesOut == 0
 }
 
-// FlushInbound 在单个事务内将入站路由与隧道增量同步 upsert 到分钟表与小时表（M7 D4）。
+// InboundBatch 表示单个时间桶对应的一批入站路由与隧道增量，供单事务批量刷盘使用。
+type InboundBatch struct {
+	Timestamp time.Time
+	Routes    []InboundRouteDelta
+	Tunnels   []InboundTunnelDelta
+}
+
+// FlushInbound 在单个事务内将入站路由与隧道增量同步 upsert 到分钟表与小时表。
 // 通过 Writer 单写队列与 storage.DB.WithWriteTx 执行，不另开写连接，确保分钟表与小时表严格一致。
 func (w *Writer) FlushInbound(ctx context.Context, ts time.Time, routes []InboundRouteDelta, tunnels []InboundTunnelDelta) error {
-	nonZeroRoutes := make([]InboundRouteDelta, 0, len(routes))
-	for _, r := range routes {
-		if !r.IsZero() {
-			nonZeroRoutes = append(nonZeroRoutes, r)
-		}
+	return w.FlushInboundBatches(ctx, []InboundBatch{{
+		Timestamp: ts,
+		Routes:    routes,
+		Tunnels:   tunnels,
+	}})
+}
+
+// FlushInboundBatches 在单个写事务内按各自时间戳批量落盘多组入站增量（支持失败保留后的跨分钟重试）。
+func (w *Writer) FlushInboundBatches(ctx context.Context, batches []InboundBatch) error {
+	type preparedBatch struct {
+		minuteKey string
+		hourKey   string
+		routes    []InboundRouteDelta
+		tunnels   []InboundTunnelDelta
 	}
-	nonZeroTunnels := make([]InboundTunnelDelta, 0, len(tunnels))
-	for _, tn := range tunnels {
-		if !tn.IsZero() {
-			nonZeroTunnels = append(nonZeroTunnels, tn)
+	prepared := make([]preparedBatch, 0, len(batches))
+	for _, b := range batches {
+		nonZeroRoutes := make([]InboundRouteDelta, 0, len(b.Routes))
+		for _, r := range b.Routes {
+			if !r.IsZero() {
+				nonZeroRoutes = append(nonZeroRoutes, r)
+			}
 		}
+		nonZeroTunnels := make([]InboundTunnelDelta, 0, len(b.Tunnels))
+		for _, tn := range b.Tunnels {
+			if !tn.IsZero() {
+				nonZeroTunnels = append(nonZeroTunnels, tn)
+			}
+		}
+		if len(nonZeroRoutes) == 0 && len(nonZeroTunnels) == 0 {
+			continue
+		}
+		ts := b.Timestamp
+		if ts.IsZero() {
+			ts = w.now()
+		}
+		utc := ts.UTC()
+		prepared = append(prepared, preparedBatch{
+			minuteKey: normalize.ToMinuteKey(utc),
+			hourKey:   normalize.ToHourKey(utc),
+			routes:    nonZeroRoutes,
+			tunnels:   nonZeroTunnels,
+		})
 	}
-	if len(nonZeroRoutes) == 0 && len(nonZeroTunnels) == 0 {
+	if len(prepared) == 0 {
 		return nil
 	}
-	if ts.IsZero() {
-		ts = w.now()
-	}
-	utc := ts.UTC()
-	minuteKey := normalize.ToMinuteKey(utc)
-	hourKey := normalize.ToHourKey(utc)
 
 	return w.enqueue(ctx, func(execCtx context.Context) error {
 		return w.db.WithWriteTx(execCtx, func(tx *sql.Tx) error {
-			if len(nonZeroRoutes) > 0 {
-				if err := upsertInboundRouteTable(execCtx, tx, "inbound_route_minute_stats", "minute", minuteKey, nonZeroRoutes); err != nil {
-					return err
+			for _, pb := range prepared {
+				if len(pb.routes) > 0 {
+					if err := upsertInboundRouteTable(execCtx, tx, "inbound_route_minute_stats", "minute", pb.minuteKey, pb.routes); err != nil {
+						return err
+					}
+					if err := upsertInboundRouteTable(execCtx, tx, "inbound_route_hourly_stats", "hour", pb.hourKey, pb.routes); err != nil {
+						return err
+					}
 				}
-				if err := upsertInboundRouteTable(execCtx, tx, "inbound_route_hourly_stats", "hour", hourKey, nonZeroRoutes); err != nil {
-					return err
-				}
-			}
-			if len(nonZeroTunnels) > 0 {
-				if err := upsertInboundTunnelTable(execCtx, tx, "inbound_tunnel_minute_stats", "minute", minuteKey, nonZeroTunnels); err != nil {
-					return err
-				}
-				if err := upsertInboundTunnelTable(execCtx, tx, "inbound_tunnel_hourly_stats", "hour", hourKey, nonZeroTunnels); err != nil {
-					return err
+				if len(pb.tunnels) > 0 {
+					if err := upsertInboundTunnelTable(execCtx, tx, "inbound_tunnel_minute_stats", "minute", pb.minuteKey, pb.tunnels); err != nil {
+						return err
+					}
+					if err := upsertInboundTunnelTable(execCtx, tx, "inbound_tunnel_hourly_stats", "hour", pb.hourKey, pb.tunnels); err != nil {
+						return err
+					}
 				}
 			}
 			if err := w.runBeforeCommitHook(tx); err != nil {

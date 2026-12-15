@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/fatedier/frp/pkg/util/log"
 	"github.com/fatedier/frp/pkg/util/xlog"
 	golog "github.com/fatedier/golib/log"
@@ -320,17 +321,24 @@ func (f lineFilter) apply(line string) (string, bool) {
 	return line[:idx] + line[idx+len(f.tag):], true
 }
 
-func tailMatching(file *os.File, n int, maxBytes int64, match func(string) (string, bool)) []string {
+// LogEntry 描述带稳定文件偏移标识的单条 frpc 日志（用于 SSE id: 精确去重）。
+type LogEntry struct {
+	ID   string `json:"id"`
+	Line string `json:"line"`
+}
+
+func tailMatchingEntries(file *os.File, n int, maxBytes int64, match func(string) (string, bool)) ([]LogEntry, int64, string) {
 	fi, err := file.Stat()
 	if err != nil || fi.Size() == 0 {
-		return nil
+		return nil, 0, logFileIdentity(fi)
 	}
+	fileID := logFileIdentity(fi)
 
 	const chunkSize = 64 * 1024
 	end := fi.Size()
 	pos := end
 	var buf []byte
-	var out []string
+	var out []LogEntry
 
 	for pos > 0 && end-pos < maxBytes && len(out) < n {
 		size := int64(chunkSize)
@@ -352,11 +360,30 @@ func tailMatching(file *os.File, n int, maxBytes int64, match func(string) (stri
 			}
 			cut = i + 1
 		}
-		lines := strings.Split(strings.TrimRight(string(buf[cut:]), "\n"), "\n")
-		var matched []string
-		for _, line := range lines {
-			if s, ok := match(line); ok {
-				matched = append(matched, s)
+		seg := buf[cut:]
+		segStart := pos + int64(cut)
+		var matched []LogEntry
+		for off := 0; off < len(seg); {
+			nl := bytes.IndexByte(seg[off:], '\n')
+			var rawLine []byte
+			var lineEnd int64
+			if nl >= 0 {
+				rawLine = seg[off : off+nl]
+				lineEnd = segStart + int64(off+nl+1)
+				off += nl + 1
+			} else {
+				rawLine = seg[off:]
+				lineEnd = segStart + int64(len(seg))
+				off = len(seg)
+			}
+			if len(rawLine) == 0 && nl < 0 {
+				break
+			}
+			if s, ok := match(string(rawLine)); ok {
+				matched = append(matched, LogEntry{
+					ID:   fmt.Sprintf("%s:%d", fileID, lineEnd),
+					Line: s,
+				})
 			}
 		}
 		out = append(matched, out...)
@@ -366,40 +393,79 @@ func tailMatching(file *os.File, n int, maxBytes int64, match func(string) (stri
 	if len(out) > n {
 		out = out[len(out)-n:]
 	}
-	return out
+	return out, end, fileID
+}
+
+type offsetLine struct {
+	endOffset int64
+	text      string
 }
 
 type lineReader struct {
-	partial []byte
+	partial      []byte
+	partialStart int64
+	hasStart     bool
 }
 
-func (r *lineReader) feed(data []byte) []string {
-	r.partial = append(r.partial, data...)
-	last := bytes.LastIndexByte(r.partial, '\n')
-	if last < 0 {
-		// 限制无换行超长日志行的内存缓存上限，避免异常输入导致 SSE 读缓冲无界增长。
-		if len(r.partial) > maxLineReaderPartialBytes {
-			line := string(r.partial[:maxLineReaderPartialBytes])
-			r.partial = nil
-			return []string{line}
-		}
+func (r *lineReader) feedWithOffsets(data []byte, dataStart int64) []offsetLine {
+	if len(data) == 0 {
 		return nil
 	}
-	complete := string(r.partial[:last])
-	tail := r.partial[last+1:]
-	if len(tail) > maxLineReaderPartialBytes {
-		tail = tail[:maxLineReaderPartialBytes]
+	if !r.hasStart {
+		r.partialStart = dataStart
+		r.hasStart = true
 	}
-	r.partial = append([]byte(nil), tail...)
-	return strings.Split(complete, "\n")
+	r.partial = append(r.partial, data...)
+
+	var out []offsetLine
+	consumed := 0
+	for {
+		nl := bytes.IndexByte(r.partial[consumed:], '\n')
+		if nl < 0 {
+			break
+		}
+		lineBytes := r.partial[consumed : consumed+nl]
+		endOff := r.partialStart + int64(consumed+nl+1)
+		out = append(out, offsetLine{
+			endOffset: endOff,
+			text:      string(lineBytes),
+		})
+		consumed += nl + 1
+	}
+	if consumed > 0 {
+		rem := r.partial[consumed:]
+		r.partialStart += int64(consumed)
+		if len(rem) == 0 {
+			r.partial = nil
+			r.hasStart = false
+		} else {
+			if len(rem) > maxLineReaderPartialBytes {
+				rem = rem[:maxLineReaderPartialBytes]
+			}
+			r.partial = append([]byte(nil), rem...)
+		}
+		return out
+	}
+
+	// 限制无换行超长日志行的内存缓存上限，避免异常输入导致 SSE 读缓冲无界增长。
+	if len(r.partial) > maxLineReaderPartialBytes {
+		line := string(r.partial[:maxLineReaderPartialBytes])
+		endOff := r.partialStart + int64(maxLineReaderPartialBytes)
+		r.partial = nil
+		r.hasStart = false
+		return []offsetLine{{endOffset: endOff, text: line}}
+	}
+	return nil
 }
 
 func (r *lineReader) reset() {
 	r.partial = nil
+	r.partialStart = 0
+	r.hasStart = false
 }
 
-// TailLogs 返回指定服务器（或 AllServers）的最近 maxLines 行日志（供非 SSE 快捷读取）。
-func (e *Engine) TailLogs(serverID, minLevel string, serverNames map[string]string, maxLines int) ([]string, error) {
+// TailLogEntries 返回指定服务器（或 AllServers）的最近 maxLines 条带偏移标识的日志记录。
+func (e *Engine) TailLogEntries(serverID, minLevel string, serverNames map[string]string, maxLines int) ([]LogEntry, error) {
 	if maxLines <= 0 {
 		maxLines = 50
 	}
@@ -412,21 +478,51 @@ func (e *Engine) TailLogs(serverID, minLevel string, serverNames map[string]stri
 	}
 	file, err := os.Open(SharedLogPath(e.dataDir))
 	if errors.Is(err, os.ErrNotExist) {
-		return []string{}, nil
+		return []LogEntry{}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = file.Close() }()
-	lines := tailMatching(file, maxLines, 4<<20, filter.apply)
-	if lines == nil {
-		return []string{}, nil
+	entries, _, _ := tailMatchingEntries(file, maxLines, 4<<20, filter.apply)
+	if entries == nil {
+		return []LogEntry{}, nil
+	}
+	return entries, nil
+}
+
+// TailLogs 返回指定服务器（或 AllServers）的最近 maxLines 行日志（供非 SSE 快捷读取）。
+func (e *Engine) TailLogs(serverID, minLevel string, serverNames map[string]string, maxLines int) ([]string, error) {
+	entries, err := e.TailLogEntries(serverID, minLevel, serverNames, maxLines)
+	if err != nil {
+		return nil, err
+	}
+	lines := make([]string, len(entries))
+	for i, ent := range entries {
+		lines[i] = ent.Line
 	}
 	return lines, nil
 }
 
+// SetSSEHeartbeatInterval 配置 SSE 日志流注释心跳间隔（<=0 时使用 streamguard 默认值 25s）。
+func (e *Engine) SetSSEHeartbeatInterval(d time.Duration) {
+	if d <= 0 {
+		e.sseHeartbeatNS.Store(0)
+		return
+	}
+	e.sseHeartbeatNS.Store(int64(d))
+}
+
+func (e *Engine) sseHeartbeatInterval() time.Duration {
+	if ns := e.sseHeartbeatNS.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return streamguard.DefaultSSEHeartbeatInterval
+}
+
 // StreamLog 通过 SSE 流式推送指定服务器（或 AllServers）的 frpc 日志。
-// 先回放最近 50 行并发送 replay-end 事件，之后每 500ms 增量追踪新日志与文件轮转直至 ctx 取消。
+// 每条日志帧均携带基于文件标识与结束字节偏移的 id:，先回放最近 50 行并发送 replay-end 事件，
+// 之后每 500ms 增量追踪新日志与文件轮转，并定期发送 SSE 注释心跳保活直至 ctx 取消或对端写入失败。
 func (e *Engine) StreamLog(
 	serverID string,
 	minLevel string,
@@ -450,16 +546,17 @@ func (e *Engine) StreamLog(
 	}
 	defer func() { _ = file.Close() }()
 
-	initialLines := tailMatching(file, 50, 4<<20, filter.apply)
-	for _, line := range initialLines {
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", line)
+	initialEntries, offset, curFileID := tailMatchingEntries(file, 50, 4<<20, filter.apply)
+	for _, ent := range initialEntries {
+		if _, wErr := fmt.Fprintf(w, "id: %s\ndata: %s\n\n", ent.ID, ent.Line); wErr != nil {
+			return wErr
+		}
 	}
-	_, _ = fmt.Fprint(w, replayEndFrame)
-	flusher.Flush()
-
-	offset, err := file.Seek(0, io.SeekEnd)
-	if err != nil {
-		return nil
+	if _, wErr := fmt.Fprint(w, replayEndFrame); wErr != nil {
+		return wErr
+	}
+	if wErr := streamguard.FlushSSE(w, flusher); wErr != nil {
+		return wErr
 	}
 
 	var reader lineReader
@@ -467,32 +564,48 @@ func (e *Engine) StreamLog(
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
+	heartbeatTicker := time.NewTicker(e.sseHeartbeatInterval())
+	defer heartbeatTicker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-heartbeatTicker.C:
+			if wErr := streamguard.WriteSSEHeartbeat(w, flusher); wErr != nil {
+				return wErr
+			}
 		case <-ticker.C:
 			fi, err := os.Stat(logPath)
 			if err != nil {
 				continue
 			}
-			if fi.Size() < offset {
+			newFileID := logFileIdentity(fi)
+			if fi.Size() < offset || (curFileID != "" && newFileID != curFileID) {
 				newFile, err := os.Open(logPath)
 				if err != nil {
 					continue
 				}
 				_ = file.Close()
 				file = newFile
+				if newFi, sErr := file.Stat(); sErr == nil {
+					curFileID = logFileIdentity(newFi)
+				} else {
+					curFileID = newFileID
+				}
 				offset = 0
 				reader.reset()
 			}
 			hasData := false
 			for {
-				n, readErr := file.ReadAt(buf, offset)
+				readStart := offset
+				n, readErr := file.ReadAt(buf, readStart)
 				offset += int64(n)
-				for _, line := range reader.feed(buf[:n]) {
-					if s, ok := filter.apply(line); ok {
-						_, _ = fmt.Fprintf(w, "data: %s\n\n", s)
+				for _, ol := range reader.feedWithOffsets(buf[:n], readStart) {
+					if s, ok := filter.apply(ol.text); ok {
+						if _, wErr := fmt.Fprintf(w, "id: %s:%d\ndata: %s\n\n", curFileID, ol.endOffset, s); wErr != nil {
+							return wErr
+						}
 						hasData = true
 					}
 				}
@@ -501,7 +614,9 @@ func (e *Engine) StreamLog(
 				}
 			}
 			if hasData {
-				flusher.Flush()
+				if wErr := streamguard.FlushSSE(w, flusher); wErr != nil {
+					return wErr
+				}
 			}
 		}
 	}

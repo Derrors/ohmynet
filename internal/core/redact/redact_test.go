@@ -1,8 +1,14 @@
 package redact_test
 
 import (
+	"encoding/json"
+	"errors"
+	"math"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/redact"
 )
@@ -92,5 +98,496 @@ func TestSanitizeDisplayStringStripsControlCharsAndCapsLength(t *testing.T) {
 	capped := redact.SanitizeDisplayString(long, 64)
 	if len([]rune(capped)) != 64 {
 		t.Fatalf("expected 64 runes, got %d", len([]rune(capped)))
+	}
+}
+
+func TestAuditDetailWithKeyHandlesUnserializableValuesWithoutLeakingPlaintext(t *testing.T) {
+	key := redact.DeriveHMACKey([]byte("0123456789abcdef0123456789abcdef"), redact.DomainProxyPreview)
+
+	type badStruct struct {
+		Ratio    float64 `json:"ratio"`
+		Password string  `json:"password"`
+	}
+
+	t.Run("nan_inf_chan_func_and_bad_struct_do_not_leak_sibling_secrets", func(t *testing.T) {
+		detail := map[string]any{
+			"loss_ratio": math.NaN(),
+			"provider": map[string]any{
+				"name":     "example-provider",
+				"password": "hunter2-plain",
+			},
+			"nested": map[string]any{
+				"inf":    math.Inf(1),
+				"secret": "SENTINEL_NESTED_SECRET_302",
+				"items": []any{
+					map[string]any{"token": "SENTINEL_SLICE_TOKEN_303"},
+					make(chan int),
+				},
+			},
+			"bad_struct": badStruct{
+				Ratio:    math.NaN(),
+				Password: "SENTINEL_STRUCT_SECRET_304",
+			},
+			"fn": func() {},
+		}
+
+		got := redact.AuditDetailWithKey(key, detail)
+		raw, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("sanitized detail must be JSON-marshalable: %v", err)
+		}
+		encoded := string(raw)
+
+		for _, sentinel := range []string{
+			"hunter2-plain",
+			"SENTINEL_NESTED_SECRET_302",
+			"SENTINEL_SLICE_TOKEN_303",
+			"SENTINEL_STRUCT_SECRET_304",
+		} {
+			if strings.Contains(encoded, sentinel) {
+				t.Errorf("sentinel %q leaked in sanitized audit detail: %s", sentinel, encoded)
+			}
+		}
+
+		prov, ok := got["provider"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected provider to remain a structured map, got %T (%v)", got["provider"], got["provider"])
+		}
+		if prov["name"] != "example-provider" {
+			t.Fatalf("expected provider.name preserved, got %v", prov["name"])
+		}
+		if pw, _ := prov["password"].(string); !strings.HasPrefix(pw, "«redacted:") {
+			t.Fatalf("expected provider.password to be HMAC redacted, got %v", prov["password"])
+		}
+	})
+
+	t.Run("cyclic_map_does_not_stack_overflow_or_leak_secrets", func(t *testing.T) {
+		cyclic := map[string]any{"password": "SENTINEL_CYCLE_PASS_301"}
+		cyclic["self"] = cyclic
+
+		got := redact.AuditDetailWithKey(key, map[string]any{
+			"cyclic": cyclic,
+			"ok":     "kept",
+		})
+		raw, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("sanitized detail must be JSON-marshalable: %v", err)
+		}
+		if strings.Contains(string(raw), "SENTINEL_CYCLE_PASS_301") {
+			t.Fatalf("cyclic secret leaked: %s", string(raw))
+		}
+		if got["ok"] != "kept" {
+			t.Fatalf("expected sibling field preserved, got %v", got["ok"])
+		}
+	})
+}
+
+func TestAuditDetailWithKeyHandlesBranchingCycleWithoutHanging(t *testing.T) {
+	key := redact.DeriveHMACKey([]byte("0123456789abcdef0123456789abcdef"), redact.DomainProxyPreview)
+
+	// 分叉为 2 的循环 map + 循环 slice + 非循环共享子 map（DAG）。
+	branching := map[string]any{
+		"password": "SENTINEL_BRANCH_CYCLE_PASS",
+		"label":    "keep-me",
+	}
+	branching["a"] = branching
+	branching["b"] = branching
+
+	cyclicSlice := make([]any, 2)
+	cyclicSlice[0] = cyclicSlice
+	cyclicSlice[1] = cyclicSlice
+
+	shared := map[string]any{
+		"password": "SENTINEL_SHARED_DAG_PASS",
+		"name":     "shared-node",
+	}
+
+	detail := map[string]any{
+		"branching": branching,
+		"slice":     cyclicSlice,
+		"dag_left":  shared,
+		"dag_right": shared,
+		"ok":        "preserved",
+	}
+
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- redact.AuditDetailWithKey(key, detail)
+	}()
+
+	var got map[string]any
+	select {
+	case got = <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("AuditDetailWithKey hung on branching cyclic map (> 1s)")
+	}
+
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("sanitized detail must be JSON-marshalable: %v", err)
+	}
+	encoded := string(raw)
+	for _, sentinel := range []string{"SENTINEL_BRANCH_CYCLE_PASS", "SENTINEL_SHARED_DAG_PASS"} {
+		if strings.Contains(encoded, sentinel) {
+			t.Fatalf("sentinel %q leaked: %s", sentinel, encoded)
+		}
+	}
+	if got["ok"] != "preserved" {
+		t.Fatalf("expected ok=preserved, got %v", got["ok"])
+	}
+	bm, ok := got["branching"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected branching map, got %T (%v)", got["branching"], got["branching"])
+	}
+	if bm["label"] != "keep-me" || bm["a"] != "[unserializable]" || bm["b"] != "[unserializable]" {
+		t.Fatalf("unexpected sanitized branching map: %+v", bm)
+	}
+	if pw, _ := bm["password"].(string); !strings.HasPrefix(pw, "«redacted:") {
+		t.Fatalf("expected branching password redacted, got %v", bm["password"])
+	}
+	// 非循环共享 DAG 两侧均应保留结构与脱敏，不得被误判为循环。
+	for _, side := range []string{"dag_left", "dag_right"} {
+		sub, ok := got[side].(map[string]any)
+		if !ok || sub["name"] != "shared-node" {
+			t.Fatalf("shared DAG %s should be preserved, got %#v", side, got[side])
+		}
+		if pw, _ := sub["password"].(string); !strings.HasPrefix(pw, "«redacted:") {
+			t.Fatalf("shared DAG %s password not redacted: %v", side, sub["password"])
+		}
+	}
+}
+
+type maskedValMarshaler struct {
+	Inner string
+}
+
+func (maskedValMarshaler) MarshalJSON() ([]byte, error) {
+	return []byte(`"***"`), nil
+}
+
+type maskedPtrMarshaler struct {
+	Inner string
+}
+
+func (*maskedPtrMarshaler) MarshalJSON() ([]byte, error) {
+	return []byte(`"***"`), nil
+}
+
+type outerWithPtrField struct {
+	Cfg maskedPtrMarshaler `json:"cfg"`
+}
+
+type failingJSONMarshaler struct {
+	Secret string
+}
+
+func (failingJSONMarshaler) MarshalJSON() ([]byte, error) {
+	return nil, errors.New("marshal failed")
+}
+
+type textOnlyMarshaler struct {
+	Value string
+}
+
+func (t textOnlyMarshaler) MarshalText() ([]byte, error) {
+	return []byte("token=" + t.Value), nil
+}
+
+func TestAuditDetailWithKeyRespectsJSONMarshalerAndRawMessageWithAndWithoutNaN(t *testing.T) {
+	key := redact.DeriveHMACKey([]byte("0123456789abcdef0123456789abcdef"), redact.DomainProxyPreview)
+
+	// 分别在无 NaN（走顶层 JSON 归一快路径，或单个非法字段触发降级）与有 NaN（强制走反射降级路径）下逐一覆盖。
+	for _, withNaN := range []bool{false, true} {
+		mode := "without_nan"
+		if withNaN {
+			mode = "with_nan"
+		}
+
+		t.Run("valid_marshalers_and_raw_json_"+mode, func(t *testing.T) {
+			detail := map[string]any{
+				"val_marshaler":  maskedValMarshaler{Inner: "SENT_VAL_MASK"},
+				"ptr_marshaler":  &maskedPtrMarshaler{Inner: "SENT_PTR_MASK"},
+				"addr_field":     &outerWithPtrField{Cfg: maskedPtrMarshaler{Inner: "SENT_ADDR_MASK"}},
+				"raw_valid":      json.RawMessage(`{"password":"SENT_RAW_JSON_PASS","ok":"kept"}`),
+				"text_marshaler": textOnlyMarshaler{Value: "SENT_TEXT_TOKEN"},
+			}
+			if withNaN {
+				detail["nan"] = math.NaN()
+			}
+
+			got := redact.AuditDetailWithKey(key, detail)
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("sanitized detail must marshal to JSON: %v", err)
+			}
+			encoded := string(raw)
+			for _, forbidden := range []string{
+				"SENT_VAL_MASK",
+				"SENT_PTR_MASK",
+				"SENT_ADDR_MASK",
+				"SENT_RAW_JSON_PASS",
+				"SENT_TEXT_TOKEN",
+			} {
+				if strings.Contains(encoded, forbidden) {
+					t.Fatalf("forbidden secret %q leaked in output: %s", forbidden, encoded)
+				}
+			}
+			if got["val_marshaler"] != "***" {
+				t.Fatalf("val_marshaler = %#v, want \"***\"", got["val_marshaler"])
+			}
+			if got["ptr_marshaler"] != "***" {
+				t.Fatalf("ptr_marshaler = %#v, want \"***\"", got["ptr_marshaler"])
+			}
+			outer, ok := got["addr_field"].(map[string]any)
+			if !ok || outer["cfg"] != "***" {
+				t.Fatalf("addr_field = %#v, want map[cfg:***] (pointer-receiver MarshalJSON on addressable field)", got["addr_field"])
+			}
+			rawValid, ok := got["raw_valid"].(map[string]any)
+			if !ok || rawValid["ok"] != "kept" {
+				t.Fatalf("raw_valid = %#v, want decoded map with ok=kept", got["raw_valid"])
+			}
+			if pw, _ := rawValid["password"].(string); !strings.HasPrefix(pw, "«redacted:") {
+				t.Fatalf("raw_valid.password = %#v, want redacted token", rawValid["password"])
+			}
+			if txt, _ := got["text_marshaler"].(string); !strings.Contains(txt, "«redacted:") {
+				t.Fatalf("text_marshaler = %#v, want redacted text", got["text_marshaler"])
+			}
+		})
+
+		t.Run("invalid_raw_and_failing_marshaler_"+mode, func(t *testing.T) {
+			detail := map[string]any{
+				"raw_invalid":     json.RawMessage("password=SENT_RAW_INVALID"),
+				"failing_marshal": failingJSONMarshaler{Secret: "SENT_FAIL_SECRET"},
+				"sibling":         "kept",
+			}
+			if withNaN {
+				detail["nan"] = math.NaN()
+			}
+
+			got := redact.AuditDetailWithKey(key, detail)
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("sanitized detail must marshal to JSON: %v", err)
+			}
+			encoded := string(raw)
+			for _, forbidden := range []string{
+				"SENT_RAW_INVALID",
+				"SENT_FAIL_SECRET",
+				"cGFzc3dvcmQ9U0VOVF9SQVdfSU5WQUxJRA==",
+			} {
+				if strings.Contains(encoded, forbidden) {
+					t.Fatalf("forbidden secret/base64 %q leaked in output: %s", forbidden, encoded)
+				}
+			}
+			if got["raw_invalid"] != "[unserializable]" {
+				t.Fatalf("raw_invalid = %#v, want [unserializable]", got["raw_invalid"])
+			}
+			if got["failing_marshal"] != "[unserializable]" {
+				t.Fatalf("failing_marshal = %#v, want [unserializable]", got["failing_marshal"])
+			}
+			if got["sibling"] != "kept" {
+				t.Fatalf("sibling = %#v, want kept", got["sibling"])
+			}
+		})
+	}
+}
+
+type panickingJSONMarshaler struct{}
+
+func (panickingJSONMarshaler) MarshalJSON() ([]byte, error) {
+	panic("SENT_PANIC_SECRET_DO_NOT_LEAK")
+}
+
+type panickingTextMarshaler struct{}
+
+func (panickingTextMarshaler) MarshalText() ([]byte, error) {
+	panic("SENT_PANIC_TEXT_SECRET_DO_NOT_LEAK")
+}
+
+type ptrTextOnlyMarshaler struct {
+	Inner string
+}
+
+func (p *ptrTextOnlyMarshaler) MarshalText() ([]byte, error) {
+	return []byte("token=" + p.Inner), nil
+}
+
+func TestAuditDetailWithKeyRecoversPanickingMarshaler(t *testing.T) {
+	key := redact.DeriveHMACKey([]byte("0123456789abcdef0123456789abcdef"), redact.DomainProxyPreview)
+
+	for _, tc := range []struct {
+		name   string
+		detail map[string]any
+	}{
+		{
+			name:   "json_marshaler_panic_fast_path",
+			detail: map[string]any{"boom": panickingJSONMarshaler{}},
+		},
+		{
+			name:   "json_marshaler_panic_fallback_path",
+			detail: map[string]any{"nan": math.NaN(), "boom": panickingJSONMarshaler{}},
+		},
+		{
+			name:   "text_marshaler_panic_fallback_path",
+			detail: map[string]any{"nan": math.NaN(), "boom": panickingTextMarshaler{}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redact.AuditDetailWithKey(key, tc.detail)
+			if flag, _ := got["audit_detail_unserializable"].(bool); !flag {
+				t.Fatalf("%s: expected audit_detail_unserializable=true, got %#v", tc.name, got)
+			}
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("recovered detail must marshal cleanly: %v", err)
+			}
+			if strings.Contains(string(raw), "SENT_PANIC_") {
+				t.Fatalf("panic payload leaked into recovered audit detail: %s", string(raw))
+			}
+		})
+	}
+}
+
+func TestAuditDetailWithKeyHonorsNonAddressablePointerMarshaler(t *testing.T) {
+	key := redact.DeriveHMACKey([]byte("0123456789abcdef0123456789abcdef"), redact.DomainProxyPreview)
+
+	for _, withNaN := range []bool{false, true} {
+		mode := "without_nan"
+		if withNaN {
+			mode = "with_nan"
+		}
+		t.Run(mode, func(t *testing.T) {
+			detail := map[string]any{
+				"nonaddr_ptr_json": maskedPtrMarshaler{Inner: "SENT_NONADDR_JSON"},
+				"nonaddr_outer":    outerWithPtrField{Cfg: maskedPtrMarshaler{Inner: "SENT_NONADDR_FIELD"}},
+				"nonaddr_ptr_text": ptrTextOnlyMarshaler{Inner: "SENT_NONADDR_TEXT"},
+			}
+			if withNaN {
+				detail["nan"] = math.NaN()
+			}
+			got := redact.AuditDetailWithKey(key, detail)
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("marshal sanitized detail: %v", err)
+			}
+			encoded := string(raw)
+			for _, forbidden := range []string{"SENT_NONADDR_JSON", "SENT_NONADDR_FIELD", "SENT_NONADDR_TEXT"} {
+				if strings.Contains(encoded, forbidden) {
+					t.Fatalf("non-addressable pointer marshaler leaked %q: %s", forbidden, encoded)
+				}
+			}
+			if got["nonaddr_ptr_json"] != "***" {
+				t.Fatalf("nonaddr_ptr_json = %#v, want \"***\"", got["nonaddr_ptr_json"])
+			}
+			outer, ok := got["nonaddr_outer"].(map[string]any)
+			if !ok || outer["cfg"] != "***" {
+				t.Fatalf("nonaddr_outer = %#v, want map[cfg:***]", got["nonaddr_outer"])
+			}
+			if txt, _ := got["nonaddr_ptr_text"].(string); !strings.Contains(txt, "«redacted:") {
+				t.Fatalf("nonaddr_ptr_text = %#v, want redacted text", got["nonaddr_ptr_text"])
+			}
+		})
+	}
+}
+
+type lockedPtrJSONMarshaler struct {
+	mu     sync.Mutex
+	Secret string
+}
+
+func (m *lockedPtrJSONMarshaler) MarshalJSON() ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return []byte(`"***"`), nil
+}
+
+type testNoCopyMarker struct{}
+
+func (*testNoCopyMarker) Lock() {}
+
+type noCopyPtrTextMarshaler struct {
+	_      testNoCopyMarker
+	Secret string
+}
+
+func (m *noCopyPtrTextMarshaler) MarshalText() ([]byte, error) {
+	return []byte("masked-text"), nil
+}
+
+type nestedArrayMutexMarshaler struct {
+	locks  [1]sync.Mutex
+	Secret string
+}
+
+func (m *nestedArrayMutexMarshaler) MarshalJSON() ([]byte, error) {
+	m.locks[0].Lock()
+	defer m.locks[0].Unlock()
+	return []byte(`"***"`), nil
+}
+
+func TestAuditDetailWithKeySkipsCopyingLockerAndNoCopyTypes(t *testing.T) {
+	key := redact.DeriveHMACKey([]byte("0123456789abcdef0123456789abcdef"), redact.DomainProxyPreview)
+
+	for _, withNaN := range []bool{false, true} {
+		mode := "without_nan"
+		if withNaN {
+			mode = "with_nan"
+		}
+		t.Run(mode, func(t *testing.T) {
+			locked := &lockedPtrJSONMarshaler{Secret: "SENT_LOCKED_MUTEX_SECRET"}
+			locked.mu.Lock()
+			defer locked.mu.Unlock()
+
+			arrLocked := &nestedArrayMutexMarshaler{Secret: "SENT_ARRAY_MUTEX_SECRET"}
+			arrLocked.locks[0].Lock()
+			defer arrLocked.locks[0].Unlock()
+
+			noCopyVal := &noCopyPtrTextMarshaler{Secret: "SENT_NOCOPY_SECRET"}
+
+			// 已解锁指针值本身可寻址、无需复制，应正常调用 Marshaler。
+			unlockedPtr := &lockedPtrJSONMarshaler{Secret: "SENT_UNLOCKED_PTR_SECRET"}
+
+			// 通过反射构造不可取址的值拷贝，模拟外部调用方按值装箱进 map[string]any 的场景，同时避免触发静态 copylocks 检查。
+			detail := map[string]any{
+				"locked_mutex": reflect.ValueOf(locked).Elem().Interface(),
+				"array_mutex":  reflect.ValueOf(arrLocked).Elem().Interface(),
+				"nocopy_text":  reflect.ValueOf(noCopyVal).Elem().Interface(),
+				"unlocked_ptr": unlockedPtr,
+			}
+			if withNaN {
+				detail["nan"] = math.NaN()
+			}
+
+			done := make(chan map[string]any, 1)
+			go func() {
+				done <- redact.AuditDetailWithKey(key, detail)
+			}()
+
+			var got map[string]any
+			select {
+			case got = <-done:
+			case <-time.After(1 * time.Second):
+				t.Fatalf("AuditDetailWithKey hung on non-addressable locked sync.Mutex value (copied lock and deadlocked)")
+			}
+
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("marshal sanitized detail: %v", err)
+			}
+			encoded := string(raw)
+			for _, forbidden := range []string{"SENT_LOCKED_MUTEX_SECRET", "SENT_ARRAY_MUTEX_SECRET", "SENT_NOCOPY_SECRET", "SENT_UNLOCKED_PTR_SECRET"} {
+				if strings.Contains(encoded, forbidden) {
+					t.Fatalf("secret %q leaked into audit detail: %s", forbidden, encoded)
+				}
+			}
+			for _, k := range []string{"locked_mutex", "array_mutex", "nocopy_text"} {
+				if got[k] != "[unserializable]" {
+					t.Fatalf("%s = %#v, want [unserializable]", k, got[k])
+				}
+			}
+			if got["unlocked_ptr"] != "***" {
+				t.Fatalf("unlocked_ptr = %#v, want \"***\"", got["unlocked_ptr"])
+			}
+		})
 	}
 }

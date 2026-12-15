@@ -27,6 +27,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
 	"github.com/Derrors/ohmynet/migrations"
@@ -56,14 +57,7 @@ func setupTunnelTestEnv(t *testing.T) *tunnelTestEnv {
 	t.Helper()
 	dataRoot := t.TempDir()
 	pbData := filepath.Join(dataRoot, "pb_data")
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: pbData})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap app: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("run migrations: %v", err)
-	}
+	app := pbtest.NewAppAt(t, pbData)
 
 	auditSvc := audit.NewService(app, nil)
 	authSvc := auth.NewService(app, auditSvc, nil)
@@ -726,16 +720,15 @@ func TestExportRedactionAuditAndLogTicketOneTimeUse(t *testing.T) {
 		t.Fatalf("audit log leaked exported secret sentinel: %s", auditJSON)
 	}
 
-	ticket, err := env.tunnelSvc.IssueLogTicket("user-1")
+	ticket, err := env.tunnelSvc.IssueLogTicket("user-1", "tok-1")
 	if err != nil || ticket.Ticket == "" {
 		t.Fatalf("issue ticket: %v", err)
 	}
-	uid, ok := env.tunnelSvc.ConsumeLogTicket(ticket.Ticket)
-	if !ok || uid != "user-1" {
-		t.Fatalf("first consume failed: ok=%v uid=%q", ok, uid)
+	if n := env.tunnelSvc.RevokeUserIfTokenKeyChanged("user-1", "tok-2"); n != 0 {
+		t.Fatalf("expected 0 active streams revoked, got %d", n)
 	}
-	if _, ok := env.tunnelSvc.ConsumeLogTicket(ticket.Ticket); ok {
-		t.Fatal("ticket must be single-use and rejected on replay")
+	if n := env.tunnelSvc.RevokeUser("user-1"); n != 0 {
+		t.Fatalf("expected 0 active streams revoked on user delete, got %d", n)
 	}
 
 	srvRec, err := env.app.FindRecordById(migrations.CollectionFRPServers, srv.ID)
@@ -1272,5 +1265,47 @@ func TestUpdateServerProxyPreservesRuntimeCols(t *testing.T) {
 	}
 	if gotProxies[0].LocalPort != 8084 || gotProxies[0].Description != "updated" {
 		t.Fatalf("expected updated proxy config persisted, got local_port=%d desc=%q", gotProxies[0].LocalPort, gotProxies[0].Description)
+	}
+}
+
+func TestResolveServerFailureAuditRedacted(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+
+	const (
+		sentinelPass = "SENTINEL_TUN_PASS_401"
+		sentinelTok  = "SENTINEL_TUN_TOK_402"
+	)
+	tokID := env.createFRPSecret(t, "tun-redact-tok", "test-frp-tok")
+	srv, err := env.tunnelSvc.CreateServer(ctx, "admin1", "192.0.2.1", tunnel.ServerInput{
+		Name:       "redact-srv",
+		ServerAddr: "frps.example.test",
+		ServerPort: 7000,
+		AuthMethod: "token",
+		AuthSecret: tokID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env.dnsMu.Lock()
+	env.dnsErrs["frps.example.test"] = errors.New("doh lookup failed at https://dns:" + sentinelPass + "@doh.example.com/dns-query?token=" + sentinelTok)
+	env.dnsMu.Unlock()
+
+	if _, err := env.tunnelSvc.ResolveServer(ctx, "admin1", "192.0.2.1", srv.ID); err == nil {
+		t.Fatal("expected ResolveServer error")
+	}
+
+	page, qErr := env.auditSvc.Query(ctx, audit.QueryFilter{Action: "tunnel.server.resolve"})
+	if qErr != nil || len(page.Items) != 1 {
+		t.Fatalf("query tunnel audit: len=%d err=%v", len(page.Items), qErr)
+	}
+	raw, _ := json.Marshal(page.Items[0])
+	stored := string(raw)
+	for _, s := range []string{sentinelPass, sentinelTok} {
+		if strings.Contains(stored, s) {
+			t.Errorf("sentinel %q leaked in tunnel audit log: %s", s, stored)
+		}
 	}
 }

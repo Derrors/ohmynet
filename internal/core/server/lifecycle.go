@@ -37,30 +37,31 @@ const slowStopWarnAfter = 10 * time.Second
 
 // Services 聚合核心子服务与业务模块，供路由注册与生命周期调度使用。
 type Services struct {
-	App           core.App
-	DataRootDir   string
-	Notify        notify.Notifier
-	Audit         *audit.Service
-	Auth          *auth.Service
-	Secret        *secret.Service
-	Snapshot      *snapshot.Service
-	Reconciler    *reconcile.Executor
-	Netx          *netx.Manager
-	Netdiag       *netdiag.Service
-	DDNS          *ddns.Service
-	Device        *device.Service
-	Mihomo        *mihomo.Service
-	MihomoManaged *managed.Service
-	MihomoRuntime *mihomoruntime.Client
-	MihomoLogHub  *mihomoruntime.LogHub
-	Proxy         *proxy.Service
-	ACME          *acme.Service
-	Ingress       *ingress.Service
-	Tunnel        *tunnel.Service
-	Agent         *agent.Service
-	Exposure      *exposure.Service
-	Traffic       *traffic.Service
-	MCP           *mcp.Service
+	App               core.App
+	DataRootDir       string
+	Notify            notify.Notifier
+	Audit             *audit.Service
+	Auth              *auth.Service
+	Secret            *secret.Service
+	Snapshot          *snapshot.Service
+	Reconciler        *reconcile.Executor
+	Netx              *netx.Manager
+	Netdiag           *netdiag.Service
+	DDNS              *ddns.Service
+	Device            *device.Service
+	Mihomo            *mihomo.Service
+	MihomoManaged     *managed.Service
+	MihomoRuntime     *mihomoruntime.Client
+	MihomoLogHub      *mihomoruntime.LogHub
+	Proxy             *proxy.Service
+	ACME              *acme.Service
+	Ingress           *ingress.Service
+	Tunnel            *tunnel.Service
+	Agent             *agent.Service
+	Exposure          *exposure.Service
+	Traffic           *traffic.Service
+	MCP               *mcp.Service
+	IngressProtoToken string
 
 	logger      *slog.Logger
 	schedMu     sync.Mutex
@@ -160,14 +161,25 @@ func (s *Services) StartAuditDrain(ctx context.Context) {
 	})
 }
 
-// Stop 按依赖分层并行优雅停止全部业务子服务，确保慢阻塞模块（如 ACME 远端清理）绝不阻塞 traffic.db 刷盘与关闭。
+// Stop 按依赖分层优雅停止全部业务子服务：
+//  1. 先完成 Exposure 停止（允许在途扩张 Apply 在依赖模块仍存活时逆序回滚，收缩任务直接中止）；
+//  2. 取消共享调度上下文并排空更新审计补写；
+//  3. 并发停止上层编排与入站/连接生产者（Proxy/LogHub/Tunnel/Ingress/Device），确保入站计数器不再产生新流量；
+//  4. 并发停止 Traffic（最终刷盘关闭 traffic.db）与其余独立网络/定时服务（ACME/Agent/DDNS/Netdiag）；
+//  5. 关闭底层共享连接池（Mihomo/Netx）。
 func (s *Services) Stop() {
 	if s == nil {
 		return
 	}
 	logger := s.log()
 
-	// 0. 立即取消共享调度上下文，并排空受控更新审计补写协程（防止与 DB 关闭竞态）。
+	// 1. 必须先于依赖模块（tunnel、ingress、device 端口映射、acme、ddns）完成 Exposure 停止，
+	//    确保在途扩张 Apply 的逆序回滚不会撞上正在关闭的下游模块。
+	if s.Exposure != nil {
+		stopParallel(logger, stopTask{name: "exposure", fn: s.Exposure.Stop})
+	}
+
+	// 2. 取消共享调度上下文，并排空受控更新审计补写协程（防止与 DB 关闭竞态）。
 	s.schedMu.Lock()
 	cancel := s.schedCancel
 	s.schedCancel = nil
@@ -177,14 +189,9 @@ func (s *Services) Stop() {
 	}
 	s.auditDrain.Stop()
 
-	// 1. 先并发停止上层编排与入站/连接生产者（Exposure/Proxy/LogHub/Tunnel/Ingress/Device），
+	// 3. 并发停止连接/入站生产者（Proxy/LogHub/Tunnel/Ingress/Device），
 	//    确保入站计数器在 Traffic 最终刷盘前不再产生新流量。
 	stopParallel(logger,
-		stopTask{name: "exposure", fn: func() {
-			if s.Exposure != nil {
-				s.Exposure.Stop()
-			}
-		}},
 		stopTask{name: "proxy", fn: func() {
 			if s.Proxy != nil {
 				s.Proxy.Stop()
@@ -212,7 +219,7 @@ func (s *Services) Stop() {
 		}},
 	)
 
-	// 2. 并发停止 Traffic（最终刷盘并关闭 traffic.db）与其余独立网络/定时服务（ACME/Agent/DDNS/Netdiag），
+	// 4. 并发停止 Traffic（最终刷盘并关闭 traffic.db）与其余独立网络/定时服务（ACME/Agent/DDNS/Netdiag），
 	//    避免单个长耗时远端任务阻塞流量库落盘。
 	stopParallel(logger,
 		stopTask{name: "traffic", fn: func() {
@@ -242,7 +249,7 @@ func (s *Services) Stop() {
 		}},
 	)
 
-	// 3. 所有订阅方与客户端已退出后，关闭 mihomo 共享连接 Hub 与 netx 复用的 HTTP 连接池。
+	// 5. 所有订阅方与客户端已退出后，关闭 mihomo 共享连接 Hub 与 netx 复用的 HTTP 连接池。
 	if s.Mihomo != nil {
 		s.Mihomo.Stop()
 	}

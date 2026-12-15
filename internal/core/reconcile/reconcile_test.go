@@ -2,6 +2,7 @@ package reconcile_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 )
 
 type memoryAudit struct {
@@ -481,4 +483,144 @@ func TestStepApplierAndChangePayloadIsolation(t *testing.T) {
 	if res.Steps[0].Change.Payload != nil {
 		t.Fatalf("expected Payload stripped from StepResult.Change, got %+v", res.Steps[0].Change.Payload)
 	}
+}
+
+func TestExecutorPersistedAuditRedactsSensitiveErrors(t *testing.T) {
+	t.Parallel()
+	app := pbtest.NewApp(t)
+	audSvc := audit.NewService(app, nil)
+	exec := reconcile.NewExecutor(audSvc)
+
+	const (
+		sentinelURLPass = "SENTINEL_EXEC_PASS_101"
+		sentinelToken   = "SENTINEL_EXEC_TOK_102"
+		sentinelPEM     = "SENTINEL_EXEC_PEM_103"
+	)
+	var trace []string
+	if err := exec.Register(&fakeModule{
+		name: "dns",
+		log:  &trace,
+		applyFn: func(context.Context, reconcile.Change) error {
+			return errors.New("POST https://u:" + sentinelURLPass + "@api.example.com/dns?token=" + sentinelToken +
+				" failed: -----BEGIN PRIVATE KEY-----\n" + sentinelPEM + "\n-----END PRIVATE KEY-----")
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	plan := &reconcile.Plan{
+		ID:     "plan-redact-1",
+		Source: "test:redact",
+		Changes: []reconcile.Change{
+			{Module: "dns", Target: "example.com", Op: reconcile.OpUpdate, Reversible: true},
+		},
+	}
+	if _, err := exec.Execute(context.Background(), "admin1", plan); err == nil {
+		t.Fatal("expected execute failure")
+	}
+
+	page, err := audSvc.Query(context.Background(), audit.QueryFilter{Action: audit.ActionReconcileExecute})
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("query audit: len=%d err=%v", len(page.Items), err)
+	}
+	raw, _ := json.Marshal(page.Items[0])
+	stored := string(raw)
+	for _, s := range []string{sentinelURLPass, sentinelToken, sentinelPEM} {
+		if strings.Contains(stored, s) {
+			t.Errorf("sentinel %q leaked in reconcile audit log: %s", s, stored)
+		}
+	}
+}
+
+func TestExecuteWithOptionsNoRollbackAndSkipRollbackWhen(t *testing.T) {
+	t.Run("NoRollback_skips_revert_on_step_error", func(t *testing.T) {
+		var trace []string
+		exec := reconcile.NewExecutor(&memoryAudit{})
+		_ = exec.Register(&fakeModule{name: "dns", log: &trace})
+		_ = exec.Register(&fakeModule{
+			name: "tunnel",
+			log:  &trace,
+			applyFn: func(context.Context, reconcile.Change) error {
+				return errors.New("teardown timeout")
+			},
+		})
+
+		plan := &reconcile.Plan{
+			ID:     "plan-no-rb",
+			Source: "exposure:teardown",
+			Changes: []reconcile.Change{
+				{Module: "dns", Target: "del-dns", Op: reconcile.OpDelete, Reversible: true},
+				{Module: "tunnel", Target: "del-tunnel", Op: reconcile.OpDelete, Reversible: true},
+			},
+		}
+		res, err := exec.ExecuteWithOptions(context.Background(), "admin1", plan, reconcile.ExecuteOptions{NoRollback: true})
+		if err == nil {
+			t.Fatal("expected error from step 2")
+		}
+		wantTrace := []string{"apply:dns:del-dns", "apply:tunnel:del-tunnel"}
+		if !slices.Equal(trace, wantTrace) {
+			t.Fatalf("NoRollback must not call RevertChange: trace=%v want=%v", trace, wantTrace)
+		}
+		if res.Steps[0].Status != reconcile.StatusApplied || res.Steps[1].Status != reconcile.StatusFailed {
+			t.Fatalf("unexpected step statuses: %+v", res.Steps)
+		}
+	})
+
+	t.Run("SkipRollbackWhen_distinguishes_shutdown_cancel_from_timeout_and_errors", func(t *testing.T) {
+		var shutdownTrace []string
+		exec1 := reconcile.NewExecutor(&memoryAudit{})
+		lifeCtx, lifeCancel := context.WithCancel(context.Background())
+		_ = exec1.Register(&fakeModule{name: "dns", log: &shutdownTrace})
+		_ = exec1.Register(&fakeModule{
+			name: "tunnel",
+			log:  &shutdownTrace,
+			applyFn: func(c context.Context, _ reconcile.Change) error {
+				lifeCancel()
+				return c.Err()
+			},
+		})
+		plan := &reconcile.Plan{
+			ID:     "plan-skip-when",
+			Source: "exposure:delete",
+			Changes: []reconcile.Change{
+				{Module: "dns", Target: "del-dns", Op: reconcile.OpDelete, Reversible: true},
+				{Module: "tunnel", Target: "del-tunnel", Op: reconcile.OpDelete, Reversible: true},
+			},
+		}
+		_, err := exec1.ExecuteWithOptions(lifeCtx, "admin1", plan, reconcile.ExecuteOptions{
+			SkipRollbackWhen: func() bool { return lifeCtx.Err() != nil },
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if !slices.Equal(shutdownTrace, []string{"apply:dns:del-dns", "apply:tunnel:del-tunnel"}) {
+			t.Fatalf("SkipRollbackWhen=true must skip revert on shutdown cancel, trace=%v", shutdownTrace)
+		}
+
+		// 单纯子上下文超时（但外部 lifeCtx 未取消）时，SkipRollbackWhen 返回 false，仍执行逆序回滚。
+		var timeoutTrace []string
+		exec2 := reconcile.NewExecutor(&memoryAudit{})
+		aliveLifeCtx := context.Background()
+		stepCtx, stepCancel := context.WithTimeout(aliveLifeCtx, 10*time.Millisecond)
+		defer stepCancel()
+		_ = exec2.Register(&fakeModule{name: "dns", log: &timeoutTrace})
+		_ = exec2.Register(&fakeModule{
+			name: "tunnel",
+			log:  &timeoutTrace,
+			applyFn: func(c context.Context, _ reconcile.Change) error {
+				<-c.Done()
+				return c.Err()
+			},
+		})
+		_, err = exec2.ExecuteWithOptions(stepCtx, "admin1", plan, reconcile.ExecuteOptions{
+			SkipRollbackWhen: func() bool { return aliveLifeCtx.Err() != nil },
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		wantRollbackTrace := []string{"apply:dns:del-dns", "apply:tunnel:del-tunnel", "revert:tunnel:del-tunnel", "revert:dns:del-dns"}
+		if !slices.Equal(timeoutTrace, wantRollbackTrace) {
+			t.Fatalf("SkipRollbackWhen=false must still revert on pure timeout, trace=%v want=%v", timeoutTrace, wantRollbackTrace)
+		}
+	})
 }

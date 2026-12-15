@@ -9,10 +9,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/discovery"
 	"github.com/Derrors/ohmynet/internal/netx"
-	_ "github.com/Derrors/ohmynet/migrations"
-
-	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 )
 
 type fakeSysNet struct {
@@ -83,14 +80,7 @@ func TestDiscoverNeighborsFilteringAndIPv6PrivacyMerge(t *testing.T) {
 	}
 
 	// 端到端合并进 device.Service 验证按 MAC 归并 + IPv6 TTL 过期移除
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewApp(t)
 
 	svc, err := device.NewService(device.ServiceConfig{App: app})
 	if err != nil {

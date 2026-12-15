@@ -6,6 +6,8 @@ package buffer
 
 import (
 	"context"
+	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -51,27 +53,98 @@ type CommitAwareWriter interface {
 	WriteCountryBatchWithCommit(ctx context.Context, instanceID string, updates []writer.CountryUpdate, commitFn func(commit func() error) error) error
 }
 
-// DefaultMaxGeoQueueSize 为待刷盘国家增量缓冲的硬容量上限（按分钟 × 国家合并后的最大条目数），
-// 防止慢速 GeoIP 源或扫描风暴导致内存无界增长。
-const DefaultMaxGeoQueueSize = 4096
+const (
+	// DefaultMaxTrafficEntries 为待刷盘出站流量（与入站待重试）缓冲的硬容量上限（按聚合条目计），
+	// 超限时按最旧分钟桶丢弃，防止持续写失败时内存无界增长。
+	DefaultMaxTrafficEntries = 20000
+	// DefaultMaxGeoQueueSize 为待刷盘国家增量缓冲的硬容量上限（按分钟 × 国家合并后的最大条目数），
+	// 防止慢速 GeoIP 源或扫描风暴导致内存无界增长。
+	DefaultMaxGeoQueueSize = 4096
+
+	defaultDropLogInterval = 30 * time.Second
+)
 
 // BatchBuffer 在内存中按分钟桶与全维度键聚合待刷盘的流量增量与国家增量。
-// 刷盘时使用 swap-and-restore：若落库事务失败，未提交的批次会无损合并回内存缓冲，等待下次重试。
+// 刷盘时使用 swap-and-restore：若落库事务失败，未提交的批次会无损合并回内存缓冲，等待下次重试；
+// 当缓冲达到硬容量上限时，优先按最旧分钟桶驱逐并记录去重告警。
 type BatchBuffer struct {
-	mu            sync.Mutex
-	entries       map[string]writer.TrafficUpdate
-	geoQueue      map[string]GeoResult
-	maxGeoEntries int
-	geoDropped    int64
+	mu               sync.Mutex
+	entries          map[string]writer.TrafficUpdate
+	minuteIndex      map[string]map[string]struct{}
+	geoQueue         map[string]GeoResult
+	maxEntries       int
+	maxGeoEntries    int
+	trafficDropped   int64
+	droppedSinceLog  int64
+	lastDropLog      time.Time
+	dropLogInterval  time.Duration
+	clock            func() time.Time
+	logger           *slog.Logger
+	geoDropped       int64
+	onTrafficEvicted func(evicted []writer.TrafficUpdate)
 }
 
 // New 创建空批量缓冲器。
 func New() *BatchBuffer {
 	return &BatchBuffer{
-		entries:       make(map[string]writer.TrafficUpdate),
-		geoQueue:      make(map[string]GeoResult),
-		maxGeoEntries: DefaultMaxGeoQueueSize,
+		entries:         make(map[string]writer.TrafficUpdate),
+		minuteIndex:     make(map[string]map[string]struct{}),
+		geoQueue:        make(map[string]GeoResult),
+		maxEntries:      DefaultMaxTrafficEntries,
+		maxGeoEntries:   DefaultMaxGeoQueueSize,
+		dropLogInterval: defaultDropLogInterval,
+		clock:           time.Now,
+		logger:          slog.Default(),
 	}
+}
+
+// SetOnTrafficEvicted 注册因触及硬容量上限被驱逐条目时的同步回调（在持有缓冲锁期间触发，
+// 供调用方同步扣减内存实时增量，保持与待刷盘缓冲一致）。
+func (b *BatchBuffer) SetOnTrafficEvicted(fn func(evicted []writer.TrafficUpdate)) {
+	b.mu.Lock()
+	b.onTrafficEvicted = fn
+	b.mu.Unlock()
+}
+
+// SetMaxEntries 配置流量缓冲的硬容量上限。
+func (b *BatchBuffer) SetMaxEntries(n int) {
+	if n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.maxEntries = n
+	evicted := b.evictOldestMinutesLocked()
+	if len(evicted) > 0 && b.onTrafficEvicted != nil {
+		b.onTrafficEvicted(evicted)
+	}
+	b.mu.Unlock()
+}
+
+// SetClock 注入时钟函数（用于丢弃告警去重与确定性测试）。
+func (b *BatchBuffer) SetClock(fn func() time.Time) {
+	if fn == nil {
+		return
+	}
+	b.mu.Lock()
+	b.clock = fn
+	b.mu.Unlock()
+}
+
+// SetLogger 注入日志记录器（用于超限丢弃的去重告警）。
+func (b *BatchBuffer) SetLogger(l *slog.Logger) {
+	if l == nil {
+		return
+	}
+	b.mu.Lock()
+	b.logger = l
+	b.mu.Unlock()
+}
+
+// TrafficDropped 返回因触发流量缓冲硬上限而被按最旧分钟驱逐的条目总数。
+func (b *BatchBuffer) TrafficDropped() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.trafficDropped
 }
 
 // SetMaxGeoQueueSize 配置国家增量缓冲的硬容量上限（主要用于单元测试）。
@@ -112,14 +185,18 @@ func (b *BatchBuffer) AddWithHook(instanceID string, upd writer.TrafficUpdate, o
 	key := makeEntryKey(instanceID, minuteKey, upd.Domain, upd.IP, upd.Chain, fullChain, upd.Rule, upd.RulePayload, upd.SourceIP)
 
 	b.mu.Lock()
-	b.mergeLocked(key, upd)
+	b.mergeNoEvictLocked(key, minuteKey, upd)
 	if onAdded != nil {
 		onAdded(upd)
+	}
+	evicted := b.evictOldestMinutesLocked()
+	if len(evicted) > 0 && b.onTrafficEvicted != nil {
+		b.onTrafficEvicted(evicted)
 	}
 	b.mu.Unlock()
 }
 
-func (b *BatchBuffer) mergeLocked(key string, upd writer.TrafficUpdate) {
+func (b *BatchBuffer) mergeNoEvictLocked(key, minuteKey string, upd writer.TrafficUpdate) {
 	if existing, ok := b.entries[key]; ok {
 		existing.Upload += upd.Upload
 		existing.Download += upd.Download
@@ -138,6 +215,141 @@ func (b *BatchBuffer) mergeLocked(key string, upd writer.TrafficUpdate) {
 	conns := writer.NormalizeConnections(upd.Connections)
 	cp.Connections = writer.Int64Ptr(conns)
 	b.entries[key] = cp
+	if minuteKey == "" {
+		minuteKey = extractEntryMinuteKey(key, cp)
+	}
+	if b.minuteIndex == nil {
+		b.minuteIndex = make(map[string]map[string]struct{})
+	}
+	bucket := b.minuteIndex[minuteKey]
+	if bucket == nil {
+		bucket = make(map[string]struct{})
+		b.minuteIndex[minuteKey] = bucket
+	}
+	bucket[key] = struct{}{}
+}
+
+func extractEntryMinuteKey(key string, upd writer.TrafficUpdate) string {
+	// key 格式：instanceID\x00minuteKey\x00...
+	if i := strings.IndexByte(key, '\x00'); i >= 0 {
+		rest := key[i+1:]
+		if j := strings.IndexByte(rest, '\x00'); j > 0 {
+			return rest[:j]
+		}
+	}
+	return normalize.ToMinuteKey(time.UnixMilli(upd.TimestampMS).UTC())
+}
+
+func (b *BatchBuffer) evictOldestMinutesLocked() []writer.TrafficUpdate {
+	if b.maxEntries <= 0 || len(b.entries) <= b.maxEntries {
+		return nil
+	}
+
+	var (
+		evicted        []writer.TrafficUpdate
+		droppedNow     int64
+		lastEvictedMin string
+	)
+
+	for len(b.entries) > b.maxEntries && len(b.minuteIndex) > 0 {
+		oldestMin := ""
+		for mk := range b.minuteIndex {
+			if oldestMin == "" || mk < oldestMin {
+				oldestMin = mk
+			}
+		}
+		bucket := b.minuteIndex[oldestMin]
+		if len(bucket) == 0 {
+			delete(b.minuteIndex, oldestMin)
+			continue
+		}
+
+		if len(b.minuteIndex) >= 2 {
+			// 多分钟存在时直接按分钟索引整批丢弃最旧分钟桶，摊还复杂度 O(1)。
+			lastEvictedMin = oldestMin
+			for k := range bucket {
+				if upd, ok := b.entries[k]; ok {
+					evicted = append(evicted, upd)
+					delete(b.entries, k)
+					droppedNow++
+				}
+			}
+			delete(b.minuteIndex, oldestMin)
+			continue
+		}
+
+		// 仅剩单个分钟桶仍超过硬上限时，一次裁剪至留有余量（90% 上限）的目标容量，
+		// 避免后续每个新键重复触发全量排序，将单分钟溢出的摊还复杂度压至 O(log n)。
+		type kv struct {
+			key string
+			ts  int64
+		}
+		items := make([]kv, 0, len(bucket))
+		for k := range bucket {
+			if upd, ok := b.entries[k]; ok {
+				items = append(items, kv{key: k, ts: upd.TimestampMS})
+			}
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].ts != items[j].ts {
+				return items[i].ts < items[j].ts
+			}
+			return items[i].key < items[j].key
+		})
+		headroom := b.maxEntries / 10
+		target := b.maxEntries - headroom
+		if target < 1 {
+			target = 1
+		}
+		trimCount := len(items) - target
+		if trimCount < 1 {
+			trimCount = 1
+		}
+		if trimCount > len(items) {
+			trimCount = len(items)
+		}
+		lastEvictedMin = oldestMin
+		for i := 0; i < trimCount; i++ {
+			k := items[i].key
+			if upd, ok := b.entries[k]; ok {
+				evicted = append(evicted, upd)
+				delete(b.entries, k)
+				droppedNow++
+			}
+			delete(bucket, k)
+		}
+		if len(bucket) == 0 {
+			delete(b.minuteIndex, oldestMin)
+		}
+	}
+
+	if droppedNow > 0 {
+		b.trafficDropped += droppedNow
+		b.droppedSinceLog += droppedNow
+		clock := b.clock
+		if clock == nil {
+			clock = time.Now
+		}
+		now := clock().UTC()
+		interval := b.dropLogInterval
+		if interval <= 0 {
+			interval = defaultDropLogInterval
+		}
+		if b.lastDropLog.IsZero() || now.Sub(b.lastDropLog) >= interval {
+			if b.logger != nil {
+				b.logger.Warn("traffic batch buffer exceeded hard cap; evicted oldest minute entries",
+					"evicted_minute", lastEvictedMin,
+					"dropped_since_last_log", b.droppedSinceLog,
+					"total_dropped", b.trafficDropped,
+					"buffer_size", len(b.entries),
+					"max_entries", b.maxEntries,
+				)
+			}
+			b.droppedSinceLog = 0
+			b.lastDropLog = now
+		}
+	}
+	return evicted
 }
 
 // AddGeoResult 将一条 GeoIP 异步查询结果按「分钟 × 国家」合并加入待刷盘国家队列（有界）。
@@ -240,6 +452,7 @@ func (b *BatchBuffer) HasPending() bool {
 func (b *BatchBuffer) Clear() {
 	b.mu.Lock()
 	b.entries = make(map[string]writer.TrafficUpdate)
+	b.minuteIndex = make(map[string]map[string]struct{})
 	b.geoQueue = make(map[string]GeoResult)
 	b.mu.Unlock()
 }
@@ -295,6 +508,7 @@ func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, insta
 	if len(b.entries) > 0 {
 		takenEntries = b.entries
 		b.entries = make(map[string]writer.TrafficUpdate)
+		b.minuteIndex = make(map[string]map[string]struct{})
 	}
 	var takenGeo map[string]GeoResult
 	if len(b.geoQueue) > 0 {
@@ -356,10 +570,14 @@ func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, insta
 		if err != nil {
 			out.TrafficOK = false
 			out.TrafficErr = err
-			// 写失败：无损合并回当前缓冲，确保不丢数据且下次重试可合并新增量。
+			// 写失败：先全量无损合并回缓冲，再统一执行一次按分钟索引的超限裁剪与实时同步扣减。
 			b.mu.Lock()
 			for k, upd := range takenEntries {
-				b.mergeLocked(k, upd)
+				b.mergeNoEvictLocked(k, "", upd)
+			}
+			evicted := b.evictOldestMinutesLocked()
+			if len(evicted) > 0 && b.onTrafficEvicted != nil {
+				b.onTrafficEvicted(evicted)
 			}
 			b.mu.Unlock()
 		} else if !hookRan && hooks.OnTrafficCommitted != nil {

@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1047,4 +1049,593 @@ func TestManagerDialHookPropagatesToInternalResolver(t *testing.T) {
 	if err == nil || !errors.Is(err, sentinel) || hookDNSCalls.Load() <= before {
 		t.Fatalf("expected Manager.Resolver to inherit dial hook, got err=%v delta=%d", err, hookDNSCalls.Load()-before)
 	}
+}
+
+func TestCheckDirectLANPeerAndZoneAwareLocalHostIP(t *testing.T) {
+	t.Parallel()
+
+	// 1. nil Manager / nil SysNet 均必须闭环拒绝并返回错误。
+	var nilMgr *netx.Manager
+	if isLocal, err := nilMgr.IsLocalHostIP(netip.MustParseAddr("192.168.1.50")); err == nil || isLocal {
+		t.Fatalf("nil manager IsLocalHostIP expected error, got (%v, %v)", isLocal, err)
+	}
+	if ok, _, err := nilMgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.50")); err == nil || ok {
+		t.Fatalf("nil manager CheckDirectLANPeer expected error, got (%v, %v)", ok, err)
+	}
+	emptyMgr := &netx.Manager{}
+	if ok, _, err := emptyMgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.50")); err == nil || ok {
+		t.Fatalf("nil sys CheckDirectLANPeer expected error, got (%v, %v)", ok, err)
+	}
+
+	physTrue := true
+	physFalse := false
+	sys := &fakeSysNet{
+		links: []netx.LinkInfo{
+			{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true, PhysicalDevice: &physFalse},
+			{Index: 2, Name: "eth0", Type: "device", IsUp: true, PhysicalDevice: &physTrue},
+			{Index: 3, Name: "docker0", Type: "bridge", IsUp: true, PhysicalDevice: &physFalse},
+		},
+		addrs: []netx.IPAddrInfo{
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:1::10"), PrefixLen: 64, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("fe80::10"), PrefixLen: 64, Scope: 0x20},
+			{LinkIndex: 3, LinkName: "docker0", IP: netip.MustParseAddr("fe80::42"), PrefixLen: 64, Scope: 0x20},
+		},
+	}
+	mgr := netx.NewManager(netx.Config{Sys: sys})
+
+	// 2. 链路本地 IPv6 按 zone 比较：fe80::42%eth0 与 docker0 的 fe80::42 不冲突；
+	//    fe80::42%docker0 与 fe80::42%3（接口索引）命中本机拒绝。
+	eth0Peer := netip.MustParseAddr("fe80::42%eth0")
+	if isLocal, err := mgr.IsLocalHostIP(eth0Peer); err != nil || isLocal {
+		t.Fatalf("fe80::42%%eth0 must not match docker0 local IP: (%v, %v)", isLocal, err)
+	}
+	if ok, reason, err := mgr.CheckDirectLANPeer(eth0Peer); err != nil || !ok {
+		t.Fatalf("fe80::42%%eth0 expected allowed LAN peer, got (%v, %q, %v)", ok, reason, err)
+	}
+	for _, localLL := range []string{"fe80::42%docker0", "fe80::42%3", "fe80::10%eth0", "fe80::42"} {
+		addr := netip.MustParseAddr(localLL)
+		if isLocal, err := mgr.IsLocalHostIP(addr); err != nil || !isLocal {
+			t.Fatalf("expected %s to match local NIC, got (%v, %v)", localLL, isLocal, err)
+		}
+		if ok, reason, err := mgr.CheckDirectLANPeer(addr); err != nil || ok || reason != "local_interface_ip" {
+			t.Fatalf("expected %s rejected as local_interface_ip, got (%v, %q, %v)", localLL, ok, reason, err)
+		}
+	}
+
+	// 3. 在链公网 IPv6、RFC 1918、ULA 放行；前缀外公网 IPv6 与公网 IPv4 拒绝。
+	for _, allow := range []string{
+		"192.168.1.50",
+		"10.0.0.5",
+		"fd00:1234::5",
+		"2001:db8:1::50",
+		"::ffff:192.168.1.50",
+		"fe80::99%eth0",
+	} {
+		ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(allow))
+		if err != nil || !ok {
+			t.Fatalf("expected %s allowed, got (%v, %q, %v)", allow, ok, reason, err)
+		}
+	}
+	for _, deny := range []struct {
+		ip     string
+		reason string
+	}{
+		{"127.0.0.1", "loopback_or_unspecified"},
+		{"::1", "loopback_or_unspecified"},
+		{"192.168.1.10", "local_interface_ip"},
+		{"2001:db8:1::10", "local_interface_ip"},
+		{"2001:db8:99::50", "non_lan_peer"},
+		{"203.0.113.50", "non_lan_peer"},
+		{"::ffff:203.0.113.50", "non_lan_peer"},
+	} {
+		ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(deny.ip))
+		if err != nil || ok || reason != deny.reason {
+			t.Fatalf("expected %s denied with %q, got (%v, %q, %v)", deny.ip, deny.reason, ok, reason, err)
+		}
+	}
+}
+
+func TestCheckDirectLANPeerExcludesVirtualInterfacesPublicV4AndCGNAT(t *testing.T) {
+	t.Parallel()
+
+	// 在临时目录构造真实 sysfs 拓扑（/sys/class/net/<if>/device、brif/*、bonding/slaves），
+	// 验证网桥完全按真实拓扑判定，绝不按名称前缀猜测（如 br-lan 挂 eth0 为物理，custombridge 无物理口为虚拟）。
+	sysRoot := t.TempDir()
+	mustMkdir := func(rel string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(sysRoot, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(sysRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustMkdir("lo")
+	mustMkdir("eth0/device")
+	mustMkdir("br0/brif/eth0")
+	mustMkdir("br-lan/brif/eth0")
+	mustMkdir("bond0")
+	mustWrite("bond0/bonding/slaves", "eth0\n")
+	mustMkdir("brbond/brif/bond0")
+	mustMkdir("docker0/brif/veth1234")
+	mustMkdir("veth1234")
+	mustMkdir("custombridge/brif")
+	mustWrite("mihomo/tun_flags", "0x1001\n")
+	mustMkdir("wg0")
+
+	buildLink := func(idx int, name, typ string, isLoopback, isTUN bool) netx.LinkInfo {
+		hasDev, brPorts, lowers, topoErr := netx.InspectSysfsLinkTopology(sysRoot, name)
+		if topoErr != nil {
+			t.Fatalf("InspectSysfsLinkTopology(%s): %v", name, topoErr)
+		}
+		phys := hasDev
+		return netx.LinkInfo{
+			Index:          idx,
+			Name:           name,
+			Type:           typ,
+			IsUp:           true,
+			IsLoopback:     isLoopback,
+			IsTUN:          isTUN,
+			BridgePorts:    brPorts,
+			LowerLinks:     lowers,
+			PhysicalDevice: &phys,
+		}
+	}
+
+	sys := &fakeSysNet{
+		links: []netx.LinkInfo{
+			buildLink(1, "lo", "loopback", true, false),
+			buildLink(2, "eth0", "device", false, false),
+			buildLink(3, "br0", "bridge", false, false),
+			buildLink(4, "docker0", "bridge", false, false),
+			buildLink(5, "mihomo", "tun", false, true),
+			buildLink(6, "wg0", "wireguard", false, false),
+			buildLink(7, "veth1234", "veth", false, false),
+			buildLink(8, "br-lan", "bridge", false, false),
+			buildLink(9, "custombridge", "bridge", false, false),
+			buildLink(10, "bond0", "bond", false, false),
+			buildLink(11, "brbond", "bridge", false, false),
+		},
+		addrs: []netx.IPAddrInfo{
+			{LinkIndex: 1, LinkName: "lo", IP: netip.MustParseAddr("127.0.0.1"), PrefixLen: 8},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:1::10"), PrefixLen: 64, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("203.0.113.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("198.51.100.10"), PrefixLen: 31, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("100.64.1.10"), PrefixLen: 16, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("fe80::10"), PrefixLen: 64, Scope: 0x20},
+			{LinkIndex: 3, LinkName: "br0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+			{LinkIndex: 3, LinkName: "br0", IP: netip.MustParseAddr("fe80::30"), PrefixLen: 64, Scope: 0x20},
+			{LinkIndex: 4, LinkName: "docker0", IP: netip.MustParseAddr("172.17.0.1"), PrefixLen: 16, Scope: netx.ScopeGlobal},
+			{LinkIndex: 4, LinkName: "docker0", IP: netip.MustParseAddr("fe80::42"), PrefixLen: 64, Scope: 0x20},
+			{LinkIndex: 5, LinkName: "mihomo", IP: netip.MustParseAddr("198.18.0.1"), PrefixLen: 16, Scope: netx.ScopeGlobal},
+			{LinkIndex: 6, LinkName: "wg0", IP: netip.MustParseAddr("100.100.0.1"), PrefixLen: 16, Scope: netx.ScopeGlobal},
+			{LinkIndex: 8, LinkName: "br-lan", IP: netip.MustParseAddr("10.10.20.1"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+			{LinkIndex: 9, LinkName: "custombridge", IP: netip.MustParseAddr("172.20.0.1"), PrefixLen: 16, Scope: netx.ScopeGlobal},
+			{LinkIndex: 11, LinkName: "brbond", IP: netip.MustParseAddr("10.10.30.1"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+		},
+	}
+	mgr := netx.NewManager(netx.Config{Sys: sys})
+
+	// 必须拒绝：虚拟网卡网段（docker0/custombridge/mihomo/wg0）、公网 IPv4（/24 与 /31）、CGNAT、虚拟/无 zone 链路本地。
+	for _, peer := range []string{
+		"172.17.0.5",
+		"172.20.0.5",
+		"198.18.0.2",
+		"100.100.9.9",
+		"100.64.1.99",
+		"203.0.113.99",
+		"198.51.100.11",
+		"fe80::99%docker0",
+		"fe80::99%custombridge",
+		"fe80::99",
+	} {
+		ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(peer))
+		if err != nil || ok {
+			t.Fatalf("virtual/public-v4/cgnat peer %s must be denied, got allowed=%v reason=%q err=%v", peer, ok, reason, err)
+		}
+	}
+
+	// 必须放行：挂接物理网卡的网桥（br0、br-lan、brbond）、物理网卡公网 IPv6 /64、路由后的其他 RFC 1918 私网、ULA、物理 zone 链路本地。
+	for _, peer := range []string{
+		"192.168.1.50",
+		"10.10.20.50",
+		"10.10.30.50",
+		"2001:db8:1::50",
+		"10.99.88.77",
+		"fd12:3456::50",
+		"fe80::99%eth0",
+		"fe80::99%br0",
+	} {
+		ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(peer))
+		if err != nil || !ok {
+			t.Fatalf("physical LAN peer %s must be allowed, got allowed=%v reason=%q err=%v", peer, ok, reason, err)
+		}
+	}
+}
+
+func TestCheckDirectLANPeerFailsClosedWhenNoPhysicalLinksIdentified(t *testing.T) {
+	t.Parallel()
+
+	t.Run("zero_physical_links_denies_routed_private_and_local_subnet", func(t *testing.T) {
+		physFalse := false
+		sys := &fakeSysNet{
+			links: []netx.LinkInfo{
+				{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true, PhysicalDevice: &physFalse},
+				{Index: 2, Name: "eth0", Type: "device", IsUp: true, PhysicalDevice: &physFalse},
+				{Index: 3, Name: "docker0", Type: "bridge", IsUp: true, PhysicalDevice: &physFalse},
+			},
+			addrs: []netx.IPAddrInfo{
+				{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+				{LinkIndex: 3, LinkName: "docker0", IP: netip.MustParseAddr("172.17.0.1"), PrefixLen: 16, Scope: netx.ScopeGlobal},
+			},
+		}
+		mgr := netx.NewManager(netx.Config{Sys: sys})
+
+		// 无法识别出任何物理网卡时，连经路由可达的私网对端 10.9.9.9 与本网段对端 192.168.1.50 都必须整体拒绝并返回 local_interface_lookup_failed。
+		for _, peer := range []string{"10.9.9.9", "192.168.1.50"} {
+			ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(peer))
+			if ok || reason != "local_interface_lookup_failed" || err == nil {
+				t.Fatalf("with zero physical interfaces, peer %s must fail closed with local_interface_lookup_failed + err, got allowed=%v reason=%q err=%v", peer, ok, reason, err)
+			}
+		}
+	})
+
+	t.Run("unreadable_sysfs_root_fails_closed_for_all_peers", func(t *testing.T) {
+		missingRoot := filepath.Join(t.TempDir(), "nonexistent-sys-class-net")
+		mgr := netx.NewManager(netx.Config{
+			Sys:               netx.NewLinuxSysNetWithRoot(missingRoot),
+			DirectLANCacheTTL: -1,
+		})
+		for _, peer := range []string{"10.9.9.9", "192.168.1.50"} {
+			ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(peer))
+			if ok || reason != "local_interface_lookup_failed" || err == nil {
+				t.Fatalf("unreadable sysfs root must deny peer %s with local_interface_lookup_failed + err, got allowed=%v reason=%q err=%v", peer, ok, reason, err)
+			}
+		}
+		if _, _, _, err := netx.InspectSysfsLinkTopology(missingRoot, "eth0"); err == nil {
+			t.Fatal("InspectSysfsLinkTopology on unreadable root must return error")
+		}
+	})
+}
+
+func TestCheckDirectLANPeerTreatsContainerAndLXCEgressAsPhysical(t *testing.T) {
+	t.Parallel()
+	physFalse := false
+
+	for _, tc := range []struct {
+		name     string
+		linkType string
+	}{
+		{name: "lxc_veth_uplink", linkType: "veth"},
+		{name: "container_macvlan_uplink", linkType: "macvlan"},
+		{name: "container_ipvlan_uplink", linkType: "ipvlan"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sys := &fakeSysNet{
+				links: []netx.LinkInfo{
+					{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true, PhysicalDevice: &physFalse},
+					{Index: 2, Name: "eth0", Type: tc.linkType, IsUp: true, PhysicalDevice: &physFalse},
+					{Index: 3, Name: "docker0", Type: "bridge", IsUp: true, PhysicalDevice: &physFalse},
+					{Index: 4, Name: "wg0", Type: "wireguard", IsUp: true, PhysicalDevice: &physFalse},
+					{Index: 5, Name: "mihomo", Type: "tun", IsUp: true, IsTUN: true, PhysicalDevice: &physFalse},
+				},
+				routes: []netx.RouteInfo{
+					{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Metric: 100, Gw: netip.MustParseAddr("192.168.1.1")},
+				},
+				addrs: []netx.IPAddrInfo{
+					{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+					{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:1::10"), PrefixLen: 64, Scope: netx.ScopeGlobal},
+					{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("fe80::10"), PrefixLen: 64, Scope: 0x20},
+					{LinkIndex: 3, LinkName: "docker0", IP: netip.MustParseAddr("172.17.0.1"), PrefixLen: 16, Scope: netx.ScopeGlobal},
+					{LinkIndex: 4, LinkName: "wg0", IP: netip.MustParseAddr("100.100.9.1"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+					{LinkIndex: 5, LinkName: "mihomo", IP: netip.MustParseAddr("198.18.0.1"), PrefixLen: 16, Scope: netx.ScopeGlobal},
+				},
+			}
+			mgr := netx.NewManager(netx.Config{Sys: sys})
+
+			for _, allow := range []string{"192.168.1.50", "2001:db8:1::50", "fe80::50%eth0", "10.0.0.5"} {
+				ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(allow))
+				if err != nil || !ok {
+					t.Fatalf("%s: LAN peer %s must be allowed, got allowed=%v reason=%q err=%v", tc.name, allow, ok, reason, err)
+				}
+			}
+			for _, deny := range []string{"172.17.0.5", "100.100.9.9", "198.18.0.2"} {
+				ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(deny))
+				if err != nil || ok || reason != "virtual_interface_peer" {
+					t.Fatalf("%s: virtual peer %s must be denied with virtual_interface_peer, got allowed=%v reason=%q err=%v", tc.name, deny, ok, reason, err)
+				}
+			}
+			// 回退上联口的默认网关一律拒绝。
+			if ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.1")); err != nil || ok || reason != "fallback_uplink_gateway_peer" {
+				t.Fatalf("%s: fallback uplink gateway 192.168.1.1 must be denied with fallback_uplink_gateway_peer, got (%v, %q, %v)", tc.name, ok, reason, err)
+			}
+		})
+	}
+
+	// 隧道（TUN / WireGuard）默认路由在任何情况下都不能被视为物理出口。
+	t.Run("tunnel_only_default_route_never_physical", func(t *testing.T) {
+		sys := &fakeSysNet{
+			links: []netx.LinkInfo{
+				{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true, PhysicalDevice: &physFalse},
+				{Index: 2, Name: "wg0", Type: "wireguard", IsUp: true, PhysicalDevice: &physFalse},
+				{Index: 3, Name: "mihomo", Type: "tun", IsUp: true, IsTUN: true, PhysicalDevice: &physFalse},
+			},
+			routes: []netx.RouteInfo{
+				{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "wg0", Metric: 10, Gw: netip.MustParseAddr("10.8.0.1")},
+				{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 3, LinkName: "mihomo", Metric: 5, Gw: netip.MustParseAddr("198.18.0.1")},
+			},
+			addrs: []netx.IPAddrInfo{
+				{LinkIndex: 2, LinkName: "wg0", IP: netip.MustParseAddr("10.8.0.2"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+				{LinkIndex: 3, LinkName: "mihomo", IP: netip.MustParseAddr("198.18.0.2"), PrefixLen: 16, Scope: netx.ScopeGlobal},
+			},
+		}
+		mgr := netx.NewManager(netx.Config{Sys: sys})
+		ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr("10.9.9.9"))
+		if ok || reason != "local_interface_lookup_failed" || err == nil {
+			t.Fatalf("tunnel-only namespace must fail closed with local_interface_lookup_failed, got allowed=%v reason=%q err=%v", ok, reason, err)
+		}
+	})
+}
+
+func TestCheckDirectLANPeerShortTTLCacheAndInvalidation(t *testing.T) {
+	t.Parallel()
+	physTrue := true
+	inner := &fakeSysNet{
+		links: []netx.LinkInfo{
+			{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true},
+			{Index: 2, Name: "eth0", Type: "device", IsUp: true, PhysicalDevice: &physTrue},
+		},
+		routes: []netx.RouteInfo{
+			{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Metric: 100, Gw: netip.MustParseAddr("192.168.1.1")},
+		},
+		addrs: []netx.IPAddrInfo{
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+		},
+	}
+	sys := &countingSysNet{inner: inner}
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	mgr := netx.NewManager(netx.Config{
+		Sys:               sys,
+		EgressCacheTTL:    5 * time.Second,
+		DirectLANCacheTTL: 5 * time.Second,
+		Now:               nowFn,
+	})
+
+	// 首次校验加载拓扑并缓存；TTL 内的后续请求必须复用缓存，不再重复枚举网卡。
+	if ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.50")); err != nil || !ok {
+		t.Fatalf("first CheckDirectLANPeer failed: (%v, %q, %v)", ok, reason, err)
+	}
+	callsAfterFirst := sys.LinksCalls()
+	for range 4 {
+		if ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.51")); err != nil || !ok {
+			t.Fatalf("cached CheckDirectLANPeer failed: (%v, %q, %v)", ok, reason, err)
+		}
+	}
+	if got := sys.LinksCalls(); got != callsAfterFirst {
+		t.Fatalf("expected direct-LAN topology cache hit within 5s TTL: calls=%d want %d", got, callsAfterFirst)
+	}
+
+	// 推进时钟越过 5s TTL 后必须自动刷新。
+	clockMu.Lock()
+	now = now.Add(6 * time.Second)
+	clockMu.Unlock()
+	if ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.52")); err != nil || !ok {
+		t.Fatalf("post-TTL CheckDirectLANPeer failed: (%v, %q, %v)", ok, reason, err)
+	}
+	callsAfterExpiry := sys.LinksCalls()
+	if callsAfterExpiry <= callsAfterFirst {
+		t.Fatalf("expected refresh after 5s TTL expiry: before=%d after=%d", callsAfterFirst, callsAfterExpiry)
+	}
+
+	// 主动失效出口/拓扑缓存后，即使未到 TTL 也必须立刻重读。
+	mgr.InvalidateEgressCache()
+	if ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.53")); err != nil || !ok {
+		t.Fatalf("post-invalidate CheckDirectLANPeer failed: (%v, %q, %v)", ok, reason, err)
+	}
+	if sys.LinksCalls() <= callsAfterExpiry {
+		t.Fatalf("expected immediate refresh after InvalidateEgressCache: before=%d after=%d", callsAfterExpiry, sys.LinksCalls())
+	}
+
+	// TTL 内本机新增地址时，是否本机地址的判定必须实时生效（不滞后于 5s 拓扑缓存），且不重复枚举 Links。
+	callsBeforeNewAddr := sys.LinksCalls()
+	inner.addrs = append(inner.addrs, netx.IPAddrInfo{
+		LinkIndex: 2,
+		LinkName:  "eth0",
+		IP:        netip.MustParseAddr("192.168.1.99"),
+		PrefixLen: 24,
+		Scope:     netx.ScopeGlobal,
+	})
+	if ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.99")); err != nil || ok || reason != "local_interface_ip" {
+		t.Fatalf("newly bound local IP within topology cache TTL must be rejected immediately as local_interface_ip, got (%v, %q, %v)", ok, reason, err)
+	}
+	if got := sys.LinksCalls(); got != callsBeforeNewAddr {
+		t.Fatalf("topology cache should still be reused while checking live Addrs: linksCalls=%d want %d", got, callsBeforeNewAddr)
+	}
+}
+
+func TestSelectPhysicalEgressAndDirectLANFallbackUplinkRules(t *testing.T) {
+	t.Parallel()
+	physFalse := false
+	physTrue := true
+
+	t.Run("docker_bridge_rejects_v4_and_v6_gateways_and_allows_sibling_container", func(t *testing.T) {
+		sys := &fakeSysNet{
+			links: []netx.LinkInfo{
+				{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true, PhysicalDevice: &physFalse},
+				{Index: 2, Name: "eth0", Type: "veth", IsUp: true, PhysicalDevice: &physFalse},
+			},
+			routes: []netx.RouteInfo{
+				{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Metric: 100, Gw: netip.MustParseAddr("172.17.0.1")},
+				{Table: netx.RouteTableMain, Family: netx.FamilyV6, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Metric: 100, Gw: netip.MustParseAddr("fd00:17::1")},
+				{Table: netx.RouteTableMain, Family: netx.FamilyV6, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Metric: 200, Gw: netip.MustParseAddr("fe80::1")},
+			},
+			addrs: []netx.IPAddrInfo{
+				{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("172.17.0.2"), PrefixLen: 16, Scope: netx.ScopeGlobal},
+				{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("fd00:17::2"), PrefixLen: 64, Scope: netx.ScopeGlobal},
+				{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("fe80::2"), PrefixLen: 64, Scope: 0x20},
+			},
+		}
+		mgr := netx.NewManager(netx.Config{Sys: sys})
+
+		for _, gw := range []string{"172.17.0.1", "fd00:17::1", "fe80::1%eth0"} {
+			ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(gw))
+			if err != nil || ok || reason != "fallback_uplink_gateway_peer" {
+				t.Fatalf("docker bridge fallback gateway %s must be denied with fallback_uplink_gateway_peer, got (%v, %q, %v)", gw, ok, reason, err)
+			}
+		}
+		for _, peer := range []string{"172.17.0.3", "fd00:17::3"} {
+			ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(peer))
+			if err != nil || !ok {
+				t.Fatalf("same-bridge sibling container %s must be allowed by topology design, got (%v, %q, %v)", peer, ok, reason, err)
+			}
+		}
+	})
+
+	t.Run("host_with_down_physical_link_never_falls_back_to_veth_or_macvlan", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			linkName string
+			linkType string
+			gw       string
+			ip       string
+		}{
+			{name: "down_eth0_with_veth_default_route", linkName: "veth0", linkType: "veth", gw: "172.17.0.1", ip: "172.17.0.2"},
+			{name: "down_eth0_with_macvlan_default_route", linkName: "macvlan0", linkType: "macvlan", gw: "192.168.1.1", ip: "192.168.1.20"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sys := &fakeSysNet{
+					links: []netx.LinkInfo{
+						{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true, PhysicalDevice: &physFalse},
+						{Index: 2, Name: "eth0", Type: "device", IsUp: false, PhysicalDevice: &physTrue},
+						{Index: 3, Name: tc.linkName, Type: tc.linkType, IsUp: true, PhysicalDevice: &physFalse},
+					},
+					routes: []netx.RouteInfo{
+						{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 3, LinkName: tc.linkName, Metric: 100, Gw: netip.MustParseAddr(tc.gw)},
+					},
+					addrs: []netx.IPAddrInfo{
+						{LinkIndex: 3, LinkName: tc.linkName, IP: netip.MustParseAddr(tc.ip), PrefixLen: 24, Scope: netx.ScopeGlobal},
+					},
+				}
+				eg, err := netx.SelectPhysicalEgress(sys)
+				if !errors.Is(err, netx.ErrNoPhysicalEgress) {
+					t.Fatalf("%s: expected ErrNoPhysicalEgress when host has down non-virtual eth0, got egress=%+v err=%v", tc.name, eg, err)
+				}
+			})
+		}
+	})
+
+	t.Run("unreadable_sysfs_root_does_not_break_links_while_denying_direct_lan", func(t *testing.T) {
+		missingRoot := filepath.Join(t.TempDir(), "nonexistent-sys-class-net-t2")
+		sys := netx.NewLinuxSysNetWithRoot(missingRoot)
+		links, err := sys.Links()
+		if err != nil {
+			t.Fatalf("unreadable sysfs must NOT fail LinuxSysNet.Links() for non-/sub callers, got err=%v", err)
+		}
+		if len(links) == 0 {
+			t.Fatalf("expected netlink links even when sysfs is unreadable")
+		}
+		mgr := netx.NewManager(netx.Config{
+			Sys:               sys,
+			DirectLANCacheTTL: -1,
+		})
+		for _, peer := range []string{"10.9.9.9", "192.168.1.50"} {
+			ok, reason, checkErr := mgr.CheckDirectLANPeer(netip.MustParseAddr(peer))
+			if ok || reason != "local_interface_lookup_failed" || checkErr == nil {
+				t.Fatalf("unreadable sysfs must still fail closed for /sub peer %s, got (%v, %q, %v)", peer, ok, reason, checkErr)
+			}
+		}
+	})
+
+	t.Run("unreliable_topology_keeps_egress_working_and_denies_direct_lan", func(t *testing.T) {
+		sys := &fakeSysNet{
+			links: []netx.LinkInfo{
+				{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true, TopologyUnreliable: true},
+				{Index: 2, Name: "eth0", Type: "device", IsUp: true, TopologyUnreliable: true},
+			},
+			routes: []netx.RouteInfo{
+				{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Metric: 100, Gw: netip.MustParseAddr("192.168.1.1")},
+			},
+			addrs: []netx.IPAddrInfo{
+				{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+			},
+		}
+		eg, err := netx.SelectPhysicalEgress(sys)
+		if err != nil || eg == nil || eg.Interface != "eth0" || eg.IPv4 != netip.MustParseAddr("192.168.1.10") {
+			t.Fatalf("SelectPhysicalEgress must still select eth0 when sysfs topology is unreliable, got egress=%+v err=%v", eg, err)
+		}
+		physLinks, err := netx.ListPhysicalLinks(sys)
+		if err != nil || len(physLinks) != 1 || physLinks[0].Name != "eth0" {
+			t.Fatalf("ListPhysicalLinks must still return eth0 when sysfs topology is unreliable, got %+v err=%v", physLinks, err)
+		}
+		mgr := netx.NewManager(netx.Config{Sys: sys})
+		for _, peer := range []string{"192.168.1.50", "10.9.9.9"} {
+			ok, reason, checkErr := mgr.CheckDirectLANPeer(netip.MustParseAddr(peer))
+			if ok || reason != "local_interface_lookup_failed" || checkErr == nil {
+				t.Fatalf("unreliable topology must fail closed for /sub peer %s, got (%v, %q, %v)", peer, ok, reason, checkErr)
+			}
+		}
+	})
+
+	t.Run("container_with_kernel_fallback_tunnels_still_selects_veth_uplink", func(t *testing.T) {
+		for _, tc := range []struct {
+			ifName string
+			ifType string
+		}{
+			{ifName: "erspan0", ifType: "erspan"},
+			{ifName: "ip6erspan0", ifType: "ip6erspan"},
+			{ifName: "ip6gretap0", ifType: "ip6gretap"},
+			{ifName: "ip_vti0", ifType: "vti"},
+			{ifName: "ip6_vti0", ifType: "vti6"},
+			{ifName: "geneve0", ifType: "geneve"},
+			{ifName: "bareudp0", ifType: "bareudp"},
+			{ifName: "gtp0", ifType: "gtp"},
+			{ifName: "macvtap0", ifType: "macvtap"},
+			{ifName: "ipvtap0", ifType: "ipvtap"},
+			{ifName: "nk0", ifType: "netkit"},
+		} {
+			t.Run(tc.ifType, func(t *testing.T) {
+				sys := &fakeSysNet{
+					links: []netx.LinkInfo{
+						{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true, PhysicalDevice: &physFalse},
+						{Index: 2, Name: "eth0", Type: "veth", IsUp: true, PhysicalDevice: &physFalse},
+						{Index: 3, Name: tc.ifName, Type: tc.ifType, IsUp: false, PhysicalDevice: &physFalse},
+					},
+					routes: []netx.RouteInfo{
+						{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Metric: 100, Gw: netip.MustParseAddr("192.168.1.1")},
+					},
+					addrs: []netx.IPAddrInfo{
+						{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+					},
+				}
+				eg, err := netx.SelectPhysicalEgress(sys)
+				if err != nil || eg == nil || eg.Interface != "eth0" || !eg.FallbackUplink {
+					t.Fatalf("with kernel fallback device %s(%s), expected fallback egress eth0, got egress=%+v err=%v", tc.ifName, tc.ifType, eg, err)
+				}
+				mgr := netx.NewManager(netx.Config{Sys: sys})
+				if ok, reason, checkErr := mgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.50")); checkErr != nil || !ok {
+					t.Fatalf("with %s(%s), LAN peer must be allowed, got (%v, %q, %v)", tc.ifName, tc.ifType, ok, reason, checkErr)
+				}
+				if ok, reason, checkErr := mgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.1")); checkErr != nil || ok || reason != "fallback_uplink_gateway_peer" {
+					t.Fatalf("with %s(%s), fallback gateway must be denied, got (%v, %q, %v)", tc.ifName, tc.ifType, ok, reason, checkErr)
+				}
+			})
+		}
+	})
 }

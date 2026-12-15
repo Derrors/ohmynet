@@ -4,29 +4,24 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 )
 
 func setupAuditTestApp(t *testing.T) (core.App, *audit.Service, http.Handler) {
 	t.Helper()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewApp(t)
 
 	svc := audit.NewService(app, nil)
 	svc.RegisterHooks()
@@ -224,5 +219,113 @@ func TestAuditHTTPAuthAndImmutability(t *testing.T) {
 				t.Fatalf("%s: expected 403 Forbidden, got %d: %s", tc.name, w.Code, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestAuditRecordRedactsDetailRecursively(t *testing.T) {
+	t.Parallel()
+	_, svc, _ := setupAuditTestApp(t)
+	ctx := context.Background()
+
+	type nestedPayload struct {
+		Endpoint string `json:"endpoint"`
+		Note     string `json:"note"`
+		Token    string `json:"token"`
+	}
+
+	sentinels := []string{
+		"SENTINEL_URL_PASS_881",
+		"SENTINEL_QUERY_KEY_882",
+		"SENTINEL_QUERY_TOK_883",
+		"SENTINEL_PEM_BODY_884",
+		"SENTINEL_BEARER_885",
+		"omn_mcp_SENTINEL_MCP_886",
+		"omn_sub_SENTINEL_SUB_887",
+		"SENTINEL_STRUCT_PASS_888",
+		"SENTINEL_STRUCT_RAW_TOK_889",
+		"SENTINEL_RAW_PASS_890",
+	}
+
+	err := svc.Record(ctx, audit.Event{
+		Actor:  "admin1",
+		Action: "test.redaction",
+		Target: "target-1",
+		Result: audit.ResultError,
+		Detail: map[string]any{
+			"name":         "cf-token",
+			"secret_id":    "sec-keep-1",
+			"token_prefix": "omn_mcp_abcd",
+			"error":        "upstream failed at https://user:SENTINEL_URL_PASS_881@api.example.com/v1?api_key=SENTINEL_QUERY_KEY_882&token=SENTINEL_QUERY_TOK_883",
+			"pem_dump":     "key=-----BEGIN PRIVATE KEY-----\nSENTINEL_PEM_BODY_884\n-----END PRIVATE KEY-----",
+			"auth_err":     "rejected Authorization: Bearer SENTINEL_BEARER_885 with omn_mcp_SENTINEL_MCP_886 and omn_sub_SENTINEL_SUB_887",
+			"password":     "SENTINEL_RAW_PASS_890",
+			"nested": map[string]any{
+				"items": []any{
+					nestedPayload{
+						Endpoint: "https://svc:SENTINEL_STRUCT_PASS_888@dns.example.com/update?token=SENTINEL_QUERY_TOK_883",
+						Note:     "safe-note",
+						Token:    "SENTINEL_STRUCT_RAW_TOK_889",
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("record audit event: %v", err)
+	}
+
+	page, err := svc.Query(ctx, audit.QueryFilter{Action: "test.redaction"})
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("query audit event: len=%d err=%v", len(page.Items), err)
+	}
+	rawJSON, err := json.Marshal(page.Items[0].Detail)
+	if err != nil {
+		t.Fatalf("marshal stored detail: %v", err)
+	}
+	stored := string(rawJSON)
+	for _, s := range sentinels {
+		if strings.Contains(stored, s) {
+			t.Errorf("sentinel %q leaked into persisted audit detail: %s", s, stored)
+		}
+	}
+	if page.Items[0].Detail["name"] != "cf-token" || page.Items[0].Detail["secret_id"] != "sec-keep-1" || page.Items[0].Detail["token_prefix"] != "omn_mcp_abcd" {
+		t.Fatalf("non-sensitive metadata altered: %+v", page.Items[0].Detail)
+	}
+}
+
+func TestAuditRecordHandlesUnserializableDetailWithoutPlaintextLeak(t *testing.T) {
+	t.Parallel()
+	_, svc, _ := setupAuditTestApp(t)
+	ctx := context.Background()
+
+	if err := svc.Record(ctx, audit.Event{
+		Actor:  "admin1",
+		Action: "test.redaction.nan",
+		Target: "target-nan",
+		Result: audit.ResultError,
+		Detail: map[string]any{
+			"loss_ratio": math.NaN(),
+			"provider": map[string]any{
+				"password": "hunter2-plain",
+				"name":     "isp-a",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("record audit event with NaN detail: %v", err)
+	}
+
+	page, err := svc.Query(ctx, audit.QueryFilter{Action: "test.redaction.nan"})
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("query audit event: len=%d err=%v", len(page.Items), err)
+	}
+	rawJSON, err := json.Marshal(page.Items[0].Detail)
+	if err != nil {
+		t.Fatalf("marshal stored detail: %v", err)
+	}
+	if strings.Contains(string(rawJSON), "hunter2-plain") {
+		t.Fatalf("plaintext password leaked into immutable audit table: %s", string(rawJSON))
+	}
+	if page.Items[0].Detail["loss_ratio"] != "[unserializable]" {
+		t.Fatalf("expected unserializable placeholder for loss_ratio, got %v", page.Items[0].Detail["loss_ratio"])
 	}
 }

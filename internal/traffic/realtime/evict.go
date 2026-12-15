@@ -56,17 +56,64 @@ func defaultStoreLimits(maxMinutes int) storeLimits {
 	}
 }
 
-func addCappedSet(m map[string]struct{}, key string, maxEntries int) {
-	if key == "" {
+const refWeightUnknown int64 = -1
+
+// cappedRefSet 维护带数量上限与精确流量权重计数的关联集合。
+// 一旦因触及上限丢弃过新键（overflowed=true），此后腾出空位再写入的新键按先到先占记为 refWeightUnknown，
+// 防止较早被上限丢弃的增量在后续缓冲驱逐扣减时把仍有未刷盘流量的关联项提前删除；
+// 这些 refWeightUnknown 项在下一次刷盘替换 epoch 前不会删除，因此刷盘前可能显示已无实时流量的关联项，
+// 并在占满上限后漏掉之后出现的活跃关联项，下一次刷盘成功后自动复位（数值统计仍保持精确）。触顶前已追踪的键仍保持精确计数。
+type cappedRefSet struct {
+	entries    map[string]int64
+	overflowed bool
+}
+
+func (c *cappedRefSet) add(key string, weight int64, maxEntries int) {
+	if key == "" || weight <= 0 {
 		return
 	}
-	if _, exists := m[key]; exists {
+	if cur, exists := c.entries[key]; exists {
+		if cur >= 0 {
+			c.entries[key] = cur + weight
+		}
 		return
 	}
-	if maxEntries > 0 && len(m) >= maxEntries {
+	if maxEntries > 0 && len(c.entries) >= maxEntries {
+		c.overflowed = true
 		return
 	}
-	m[key] = struct{}{}
+	if c.entries == nil {
+		c.entries = make(map[string]int64)
+	}
+	if c.overflowed {
+		c.entries[key] = refWeightUnknown
+		return
+	}
+	c.entries[key] = weight
+}
+
+func (c *cappedRefSet) sub(key string, weight int64) {
+	if key == "" || weight <= 0 || len(c.entries) == 0 {
+		return
+	}
+	cur, exists := c.entries[key]
+	if !exists || cur < 0 {
+		return
+	}
+	if cur <= weight {
+		delete(c.entries, key)
+		return
+	}
+	c.entries[key] = cur - weight
+}
+
+func (c cappedRefSet) has(key string) bool {
+	_, ok := c.entries[key]
+	return ok
+}
+
+func (c cappedRefSet) len() int {
+	return len(c.entries)
 }
 
 // PruneIfNeeded 检查所有维度内存表容量上限，超限时淘汰按总流量排序最低的 25%（分钟桶淘汰最旧键）。

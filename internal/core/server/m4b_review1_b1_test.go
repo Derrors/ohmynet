@@ -15,6 +15,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/proxy"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -28,6 +29,7 @@ import (
 //   - 只读客户端 GET /version 返回 503 且 body 带明文订阅 URL token；
 //   - 断言全部哨兵绝不出现在 HTTP 响应、slog 缓冲、audit_logs 中，且对外错误保留 HTTP 状态与脱敏后的 URL 片段。
 func TestM4bReview1B1ControllerUpstreamErrorsRedactedEverywhere(t *testing.T) {
+	t.Parallel()
 	const (
 		sentinelRuntime  = "SENTINEL_B1_RUNTIME_TOK_901"
 		sentinelConfigs  = "SENTINEL_B1_CONFIGS_TOK_902"
@@ -122,14 +124,7 @@ rules:
 	}))
 	defer fakeCtrl.Close()
 
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(tmpDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(tmpDir, "pb_data"))
 
 	logBuf := &syncLogBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))

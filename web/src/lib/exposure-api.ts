@@ -93,6 +93,8 @@ export interface ExposureStatusDetail {
   checked_at?: string;
   applied_hostname?: string;
   needs_replan?: string;
+  recovery_state?: string;
+  recovery_hint_code?: string;
   suggest_replan?: string;
   reused_cert_id?: string;
   mihomo_sync_error?: string;
@@ -286,6 +288,7 @@ export interface ExposureJobDTO {
   plan_id: string;
   action: string;
   status: "running" | "succeeded" | "failed" | string;
+  recovery_state?: string;
   result?: ReconcileExecutionResult;
   error?: string;
   actor?: string;

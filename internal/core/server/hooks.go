@@ -72,7 +72,7 @@ func RegisterHooks(svcs *Services) {
 		return
 	}
 
-	// 用户登出、改密（tokenKey 轮换）或被删除时，立即断开其活跃流量 WS 与控制台日志 WS（4003）并作废旧票据。
+	// 用户登出、改密（tokenKey 轮换）或被删除时，立即断开其活跃流量 WS、控制台日志 WS（4003）与隧道日志 SSE 流并作废旧票据。
 	app.OnRecordAfterUpdateSuccess(migrations.CollectionUsers).BindFunc(func(e *core.RecordEvent) error {
 		if e.Record != nil {
 			if svcs.Traffic != nil {
@@ -80,6 +80,9 @@ func RegisterHooks(svcs *Services) {
 			}
 			if svcs.Proxy != nil {
 				svcs.Proxy.RevokeConsoleUserIfTokenKeyChanged(e.Record.Id, e.Record.TokenKey())
+			}
+			if svcs.Tunnel != nil {
+				svcs.Tunnel.RevokeUserIfTokenKeyChanged(e.Record.Id, e.Record.TokenKey())
 			}
 		}
 		return e.Next()
@@ -91,6 +94,9 @@ func RegisterHooks(svcs *Services) {
 			}
 			if svcs.Proxy != nil {
 				svcs.Proxy.RevokeConsoleUser(e.Record.Id)
+			}
+			if svcs.Tunnel != nil {
+				svcs.Tunnel.RevokeUser(e.Record.Id)
 			}
 		}
 		return e.Next()

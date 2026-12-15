@@ -8,8 +8,18 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// NewCommand 创建 `ohmynet update` 根命令及 check / apply / status / run 四个子命令（M8 D4）。
+// NewCommand 创建 `ohmynet update` 根命令及 check / apply / status / run 四个子命令。
 func NewCommand(resolveRootDir func(cmd *cobra.Command) string) *cobra.Command {
+	return newCommand(resolveRootDir, NewDefaultUpdater)
+}
+
+func newCommand(
+	resolveRootDir func(cmd *cobra.Command) string,
+	newUpdater func(dataDir, binPath, envFile, healthURL string) (*Updater, error),
+) *cobra.Command {
+	if newUpdater == nil {
+		newUpdater = NewDefaultUpdater
+	}
 	var (
 		binPath   string
 		envFile   string
@@ -42,7 +52,7 @@ func NewCommand(resolveRootDir func(cmd *cobra.Command) string) *cobra.Command {
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			u, err := NewDefaultUpdater(effectiveDataDir(cmd), binPath, envFile, healthURL)
+			u, err := newUpdater(effectiveDataDir(cmd), binPath, envFile, healthURL)
 			if err != nil {
 				return err
 			}
@@ -76,7 +86,7 @@ func NewCommand(resolveRootDir func(cmd *cobra.Command) string) *cobra.Command {
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			u, err := NewDefaultUpdater(effectiveDataDir(cmd), binPath, envFile, healthURL)
+			u, err := newUpdater(effectiveDataDir(cmd), binPath, envFile, healthURL)
 			if err != nil {
 				return err
 			}
@@ -108,7 +118,7 @@ func NewCommand(resolveRootDir func(cmd *cobra.Command) string) *cobra.Command {
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			u, err := NewDefaultUpdater(effectiveDataDir(cmd), binPath, envFile, healthURL)
+			u, err := newUpdater(effectiveDataDir(cmd), binPath, envFile, healthURL)
 			if err != nil {
 				return err
 			}
@@ -156,7 +166,7 @@ func NewCommand(resolveRootDir func(cmd *cobra.Command) string) *cobra.Command {
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			u, err := NewDefaultUpdater(effectiveDataDir(cmd), binPath, envFile, healthURL)
+			u, err := newUpdater(effectiveDataDir(cmd), binPath, envFile, healthURL)
 			if err != nil {
 				return err
 			}

@@ -63,18 +63,31 @@ const (
 	JobStatusSucceeded = "succeeded"
 	JobStatusFailed    = "failed"
 
+	// 中断任务恢复状态枚举（写入 ExposureStatusDetail 与 JobDTO，供前端与审计展示）。
+	RecoveryStateRolledBackOnShutdown = "rolled_back_on_shutdown"
+	RecoveryStateInterrupted          = "interrupted"
+	RecoveryStateCompensated          = "interrupted_compensated"
+	RecoveryStateManualReconcile      = "interrupted_manual_reconcile"
+	RecoveryStateCompensationFailed   = "interrupted_compensation_failed"
+
+	// 中断恢复辅助提示码（细化人工处理原因，供前端展示操作指引）。
+	RecoveryHintPortMappingDisabled = "port_mapping_disabled"
+
 	// Plan 动作枚举。
-	PlanActionApply   = "apply"
-	PlanActionEnable  = "enable"
-	PlanActionDisable = "disable"
-	PlanActionDelete  = "delete"
+	PlanActionApply           = "apply"
+	PlanActionEnable          = "enable"
+	PlanActionDisable         = "disable"
+	PlanActionDelete          = "delete"
+	PlanActionStartupRecovery = "startup_recovery"
 
 	// 默认定时与超时常量。
-	DefaultPlanTTL        = 10 * time.Minute
-	DefaultHealthInterval = 5 * time.Minute
-	DefaultOrphanInterval = 1 * time.Hour
-	StaleProfileAge       = 24 * time.Hour
-	DefaultApplyTimeout   = 10 * time.Minute
+	DefaultPlanTTL                = 10 * time.Minute
+	DefaultHealthInterval         = 5 * time.Minute
+	DefaultOrphanInterval         = 1 * time.Hour
+	StaleProfileAge               = 24 * time.Hour
+	DefaultApplyTimeout           = 10 * time.Minute
+	DefaultStopWaitTimeout        = 35 * time.Second // 覆盖 reconcile.Executor 30s 回滚超时并留出落库余量
+	DefaultStartupRecoveryTimeout = 30 * time.Second // 启动恢复阶段单个 Exposure 的独立拆除限时
 )
 
 var (
@@ -326,6 +339,9 @@ type ExposureStatusDetail struct {
 	CheckedAt         string             `json:"checked_at,omitempty"`
 	AppliedHostname   string             `json:"applied_hostname,omitempty"`
 	NeedsReplan       string             `json:"needs_replan,omitempty"`
+	RecoveryState     string             `json:"recovery_state,omitempty"`
+	RecoveryHintCode  string             `json:"recovery_hint_code,omitempty"`
+	InterruptedAction string             `json:"interrupted_action,omitempty"`
 	SuggestReplan     string             `json:"suggest_replan,omitempty"`
 	ReusedCertID      string             `json:"reused_cert_id,omitempty"`
 	MihomoSyncError   string             `json:"mihomo_sync_error,omitempty"`
@@ -506,18 +522,19 @@ type ApplyAcceptedResponse struct {
 
 // JobDTO 为异步 Apply 任务状态与执行结果视图（D7）。
 type JobDTO struct {
-	ID         string            `json:"id"`
-	ExposureID string            `json:"exposure_id"`
-	PlanID     string            `json:"plan_id"`
-	Action     string            `json:"action"`
-	Status     string            `json:"status"`
-	Result     *reconcile.Result `json:"result,omitempty"`
-	Error      string            `json:"error,omitempty"`
-	Actor      string            `json:"actor,omitempty"`
-	StartedAt  string            `json:"started_at"`
-	FinishedAt string            `json:"finished_at,omitempty"`
-	Created    string            `json:"created"`
-	Updated    string            `json:"updated"`
+	ID            string            `json:"id"`
+	ExposureID    string            `json:"exposure_id"`
+	PlanID        string            `json:"plan_id"`
+	Action        string            `json:"action"`
+	Status        string            `json:"status"`
+	RecoveryState string            `json:"recovery_state,omitempty"`
+	Result        *reconcile.Result `json:"result,omitempty"`
+	Error         string            `json:"error,omitempty"`
+	Actor         string            `json:"actor,omitempty"`
+	StartedAt     string            `json:"started_at"`
+	FinishedAt    string            `json:"finished_at,omitempty"`
+	Created       string            `json:"created"`
+	Updated       string            `json:"updated"`
 }
 
 // OrphanItem 描述单个已不存在对应 Exposure 的孤儿受管对象（§3）。

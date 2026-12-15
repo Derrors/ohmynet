@@ -79,4 +79,19 @@ func TestSanitizeSubRequestPathAndError(t *testing.T) {
 	if got := SanitizeSubRequestPathWithBase(nonSubBase, &http.Request{Method: http.MethodGet, URL: &url.URL{Path: "/submissions/42"}}); got != "/submissions/42" {
 		t.Fatalf("expected non-/sub base path preserved, got %q", got)
 	}
+
+	// 非 /sub 路由的反向代理错误若包含 ?ticket= 等敏感查询参数也必须脱敏。
+	const sseTicket = "secret-sse-ticket-998877"
+	sseReq := &http.Request{
+		Method: http.MethodGet,
+		URL:    &url.URL{Path: "/api/tunnel/servers/srv1/logs/stream", RawQuery: "ticket=" + sseTicket},
+	}
+	sseErr := SanitizeSubErrorWithBase(nil, sseReq, &url.Error{
+		Op:  "Get",
+		URL: "http://127.0.0.1:8787/api/tunnel/servers/srv1/logs/stream?ticket=" + sseTicket,
+		Err: errors.New("bad gateway"),
+	})
+	if strings.Contains(sseErr, sseTicket) {
+		t.Fatalf("SanitizeSubErrorWithBase leaked SSE ticket in proxy error: %q", sseErr)
+	}
 }

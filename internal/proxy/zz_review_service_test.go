@@ -84,6 +84,7 @@ func zzSetupFull(t *testing.T, h *testProxyHarness, srvURLs map[string]string) m
 
 // 探针：D6 的 50% 基准取「上一份快照」而非「当前已部署」——被拦截一次后，第二次刷新即可自动应用大幅缩水的节点集。
 func TestZZReviewD6BaselineBypass(t *testing.T) {
+	t.Parallel()
 	var body atomic.Value
 	body.Store(zzNodes(10, ""))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body.Load().(string))) }))
@@ -112,6 +113,7 @@ func TestZZReviewD6BaselineBypass(t *testing.T) {
 
 // 探针：D6 只看触发刷新的那个源；另一个源此前被拦截的 0 节点快照会被捎带自动应用。
 func TestZZReviewD6CrossSourceBundling(t *testing.T) {
+	t.Parallel()
 	var bodyA, bodyB atomic.Value
 	bodyA.Store(zzNodes(10, ""))
 	bodyB.Store(strings.ReplaceAll(zzNodes(5, ""), "N-", "B-"))
@@ -199,6 +201,7 @@ rules:
 
 // 探针：往返比较用的是内存中的导入结果；落库后（JSON 字段、加密 JSON 定义）再编译出的结果是否仍与原文件等价。
 func TestZZReviewImportPersistFidelity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newTestProxyHarness(t, zzImportCfg)
 	imp, err := h.svc.ImportInstanceConfig(ctx, "a", "192.0.2.1", h.instanceID, proxy.ImportOptions{})

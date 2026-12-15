@@ -19,27 +19,10 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/agentproto"
+	"github.com/Derrors/ohmynet/internal/netx/ipclass"
 )
 
 const defaultMaxProbeConcurrency = 8
-
-var (
-	prefixCGNAT         = netip.MustParsePrefix("100.64.0.0/10")
-	prefixZeroNetV4     = netip.MustParsePrefix("0.0.0.0/8")
-	prefixIETFProtoV4   = netip.MustParsePrefix("192.0.0.0/24") // M5: RFC 6890 IETF Protocol Assignments
-	prefixBenchV4       = netip.MustParsePrefix("198.18.0.0/15")
-	prefixReservedV4    = netip.MustParsePrefix("240.0.0.0/4")
-	prefixULA           = netip.MustParsePrefix("fc00::/7")
-	prefixNAT64WellKn   = netip.MustParsePrefix("64:ff9b::/96")    // M5: RFC 6052 Well-Known NAT64
-	prefixNAT64Local    = netip.MustParsePrefix("64:ff9b:1::/48")  // M5: RFC 8215 Local-Use NAT64
-	prefix6to4          = netip.MustParsePrefix("2002::/16")       // M5: RFC 3056 6to4
-	prefixTeredo        = netip.MustParsePrefix("2001::/32")       // M5: RFC 4380 Teredo
-	prefixV4CompatV6    = netip.MustParsePrefix("::/96")           // M5: deprecated IPv4-compatible IPv6
-	prefixV4TransV6     = netip.MustParsePrefix("::ffff:0:0:0/96") // RFC 2765 IPv4-translated
-	prefixSiteLocalV6   = netip.MustParsePrefix("fec0::/10")       // M5: deprecated site-local IPv6
-	prefixDiscardOnlyV6 = netip.MustParsePrefix("100::/64")        // M5: RFC 6666 Discard-Only
-	addrBroadcastV4     = netip.MustParseAddr("255.255.255.255")
-)
 
 // Prober 实现 agent 侧入站可达性探测（§4.1），含严格目标地址过滤、防 SSRF/扫描器防护与地址族检测。
 type Prober struct {
@@ -255,31 +238,7 @@ func skippedProbeResult(target agentproto.ProbeTarget) agentproto.ProbeResult {
 	}
 }
 
-// isEmbeddedOrSpecialV6OrV4 判断地址是否属于 M5 需在公网探测中禁止的内嵌 IPv4 / 特殊过渡网段。
-// 注意：保留 RFC 5737 (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) 与 RFC 3849 (2001:db8::/32) 允许放行。
-func isForbiddenSpecialTransitionRange(ip netip.Addr) bool {
-	if ip.Is4() {
-		return prefixIETFProtoV4.Contains(ip)
-	}
-	if ip.Is6() {
-		if prefixNAT64WellKn.Contains(ip) ||
-			prefixNAT64Local.Contains(ip) ||
-			prefix6to4.Contains(ip) ||
-			prefixTeredo.Contains(ip) ||
-			prefixV4TransV6.Contains(ip) ||
-			prefixSiteLocalV6.Contains(ip) ||
-			prefixDiscardOnlyV6.Contains(ip) {
-			return true
-		}
-		// ::/96 含 :: 与 ::1；:: 由 IsUnspecified 拦截，::1 交由 IsLoopback 区分严格模式与测试开关，其余 ::/96 一律拒绝。
-		if prefixV4CompatV6.Contains(ip) && !ip.IsLoopback() && !ip.IsUnspecified() {
-			return true
-		}
-	}
-	return false
-}
-
-// ValidateTargetIP 校验非 frps_port 探测目标 IP 是否允许（供表格单元测试直接调用）。
+// ValidateTargetIP 校验非 frps_port 探测目标 IP 是否允许（统一委托 internal/netx/ipclass）。
 func (p *Prober) ValidateTargetIP(rawIP string, ownIPs []netip.Addr) (netip.Addr, error) {
 	trimmed := strings.TrimSpace(rawIP)
 	if trimmed == "" {
@@ -289,46 +248,16 @@ func (p *Prober) ValidateTargetIP(rawIP string, ownIPs []netip.Addr) (netip.Addr
 	if err != nil {
 		return netip.Addr{}, errors.New("target ip must be a valid IP literal")
 	}
-	// B2: 严禁任何带 IPv6 zone 后缀的地址，防止借 %eth0 绕过自身地址过滤或链路本地约束。
-	if ip.Zone() != "" {
-		return netip.Addr{}, errors.New("IPv6 zone identifier is forbidden")
-	}
-	// 必须在 Unmap 之前拒绝 IPv4-mapped IPv6（::ffff:0:0/96），即使开启测试开关也不允许绕过。
-	if ip.Is4In6() {
-		return netip.Addr{}, errors.New("IPv4-mapped IPv6 target is forbidden")
-	}
-	if ip.IsUnspecified() {
-		return netip.Addr{}, errors.New("unspecified address is forbidden")
-	}
-	if ip.IsMulticast() || ip.IsInterfaceLocalMulticast() || ip.IsLinkLocalMulticast() {
-		return netip.Addr{}, errors.New("multicast address is forbidden")
-	}
-	if ip.Is4() && (prefixZeroNetV4.Contains(ip) || prefixReservedV4.Contains(ip) || ip == addrBroadcastV4) {
-		return netip.Addr{}, errors.New("reserved address is forbidden")
-	}
-	if isForbiddenSpecialTransitionRange(ip) {
-		return netip.Addr{}, errors.New("embedded-IPv4 or special-purpose IP range is forbidden")
+	if err := ipclass.Check(ip, ipclass.Options{
+		AllowPrivate:         p.allowPrivateTargets,
+		AllowDocumentation:   true,
+		AllowIPv4Mapped:      false,
+		RejectWellKnownNAT64: true,
+	}); err != nil {
+		return netip.Addr{}, err
 	}
 
 	if !p.allowPrivateTargets {
-		if ip.IsLoopback() {
-			return netip.Addr{}, errors.New("loopback target is forbidden")
-		}
-		if ip.IsLinkLocalUnicast() {
-			return netip.Addr{}, errors.New("link-local target is forbidden")
-		}
-		if ip.IsPrivate() || prefixULA.Contains(ip) {
-			return netip.Addr{}, errors.New("private/ULA target is forbidden")
-		}
-		if ip.Is4() && prefixCGNAT.Contains(ip) {
-			return netip.Addr{}, errors.New("CGNAT 100.64.0.0/10 target is forbidden")
-		}
-		if ip.Is4() && prefixBenchV4.Contains(ip) {
-			return netip.Addr{}, errors.New("benchmarking 198.18.0.0/15 target is forbidden")
-		}
-		if !ip.IsGlobalUnicast() {
-			return netip.Addr{}, errors.New("target must be a global unicast public IP")
-		}
 		for _, self := range ownIPs {
 			if self.IsValid() && self.Unmap().WithZone("") == ip {
 				return netip.Addr{}, errors.New("probing agent own address is forbidden")
@@ -612,19 +541,11 @@ func classifyDialError(err error, _ bool, hasFamily bool) string {
 }
 
 func isPublicGlobalUnicast(ip netip.Addr) bool {
-	if !ip.IsValid() || ip.Zone() != "" || ip.Is4In6() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return false
-	}
-	if isForbiddenSpecialTransitionRange(ip) {
-		return false
-	}
-	if ip.Is4() && (prefixCGNAT.Contains(ip) || prefixZeroNetV4.Contains(ip) || prefixBenchV4.Contains(ip) || prefixReservedV4.Contains(ip) || ip == addrBroadcastV4) {
-		return false
-	}
-	if ip.Is6() && prefixULA.Contains(ip) {
-		return false
-	}
-	return ip.IsGlobalUnicast()
+	return ipclass.Check(ip, ipclass.Options{
+		AllowDocumentation:   true,
+		AllowIPv4Mapped:      false,
+		RejectWellKnownNAT64: true,
+	}) == nil
 }
 
 func collectHostIPs() []netip.Addr {

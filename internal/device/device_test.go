@@ -13,11 +13,11 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/device"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 )
 
 type deviceTestEnv struct {
@@ -50,14 +50,7 @@ func (e *deviceTestEnv) now() time.Time {
 
 func setupDeviceTestEnv(t *testing.T) *deviceTestEnv {
 	t.Helper()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewApp(t)
 
 	env := &deviceTestEnv{app: app}
 	auditSvc := audit.NewService(app, nil)
@@ -122,6 +115,7 @@ func (e *deviceTestEnv) doReq(method, path, token, body string) *httptest.Respon
 }
 
 func TestDeviceCRUDNormalizationUniquenessAndAudit(t *testing.T) {
+	t.Parallel()
 	env := setupDeviceTestEnv(t)
 	ctx := context.Background()
 
@@ -233,6 +227,7 @@ func TestDeviceCRUDNormalizationUniquenessAndAudit(t *testing.T) {
 }
 
 func TestDeviceRBACViewerAndUnauth(t *testing.T) {
+	t.Parallel()
 	env := setupDeviceTestEnv(t)
 
 	rAdmin := env.doReq(http.MethodPost, "/api/devices", env.adminToken, `{"name":"Router","kind":"router","ips":["192.168.1.1"]}`)
@@ -273,6 +268,7 @@ func TestDeviceRBACViewerAndUnauth(t *testing.T) {
 }
 
 func TestDeviceRuneLengthAndIPCountPrecheck(t *testing.T) {
+	t.Parallel()
 	env := setupDeviceTestEnv(t)
 
 	// S6：128 个中文字符（384 UTF-8 字节）应允许保存，129 个中文字符应拒绝（按字符数而非字节数）

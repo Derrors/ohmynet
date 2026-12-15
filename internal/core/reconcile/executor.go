@@ -81,12 +81,25 @@ func (e *Executor) Register(m StepApplier) error {
 	return nil
 }
 
+// ExecuteOptions 控制 Executor.ExecuteWithOptions 的执行与回滚行为。
+type ExecuteOptions struct {
+	// NoRollback 禁止在步骤失败或上下文取消时触发逆序回滚（用于启动拆除补偿等单向拆除场景）。
+	NoRollback bool
+	// SkipRollbackWhen 若非空且在执行失败后返回 true，则跳过逆序回滚；返回 false 时按默认策略逆序回滚。
+	SkipRollbackWhen func() bool
+}
+
 // Execute 校验并按顺序执行 Plan 中的每一步变更。
 // 执行前先整体校验所有步骤的 Op 合法性与模块注册情况；
 // 任一步失败或 ctx 取消时，停止执行后续步骤，并使用脱离原取消状态的独立超时上下文按逆序回滚：
 // - 失败的那一步（可能已部分生效）若可回滚则最先回滚，若不可回滚则记入 ManualActions；
 // - 随后按逆序回滚此前已成功执行的步骤。
 func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result, error) {
+	return e.ExecuteWithOptions(ctx, actor, p, ExecuteOptions{})
+}
+
+// ExecuteWithOptions 按给定选项执行 Plan，支持在单向拆除或收缩中止场景下跳过逆序回滚并仍写入审计日志。
+func (e *Executor) ExecuteWithOptions(ctx context.Context, actor string, p *Plan, opts ExecuteOptions) (*Result, error) {
 	if p == nil {
 		return nil, ErrInvalidPlan
 	}
@@ -167,6 +180,15 @@ func (e *Executor) Execute(ctx context.Context, actor string, p *Plan) (*Result,
 		res.Success = true
 		e.writeAudit(ctx, actor, p, res)
 		return res, nil
+	}
+
+	// 单向拆除或满足调用方指定的跳过条件（如关停中止收缩任务）时跳过逆序回滚，避免反向重建已删除的资源，同时仍使用独立上下文记录审计。
+	if opts.NoRollback || (opts.SkipRollbackWhen != nil && opts.SkipRollbackWhen()) {
+		res.Err = execErr
+		auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer auditCancel()
+		e.writeAudit(auditCtx, actor, p, res)
+		return res, res.Err
 	}
 
 	// 3. 触发逆序回滚：使用 context.WithoutCancel 搭配独立超时，避免原 ctx 取消导致回滚立即失败。

@@ -426,4 +426,169 @@ describe("M3d Exposures UI, confirm_overwrite, RetryMihomoSync, Owned badges, an
     await user.click(filterBtn);
     expect(onFilterChange).toHaveBeenCalledWith(true);
   });
+
+  it("displays interrupted apply recovery state on Exposure table, detail banner, and job history", async () => {
+    mockAdminAuth();
+    const interruptedExp = {
+      ...SAMPLE_EXPOSURE,
+      status: "error" as const,
+      last_error: "apply job interrupted by process restart",
+      status_detail: {
+        ...SAMPLE_EXPOSURE.status_detail,
+        needs_replan: "interrupted_apply",
+        recovery_state: "interrupted_manual_reconcile",
+      },
+    };
+    vi.spyOn(exposureApi, "listExposures").mockResolvedValue({
+      items: [interruptedExp],
+    });
+    vi.spyOn(exposureApi, "getOrphans").mockResolvedValue({
+      checked_at: "2026-12-15T00:00:00Z",
+      count: 0,
+      items: [],
+    });
+    vi.spyOn(exposureApi, "getExposure").mockResolvedValue(interruptedExp);
+    vi.spyOn(exposureApi, "listJobs").mockResolvedValue({
+      items: [
+        {
+          id: "job-int-1",
+          exposure_id: interruptedExp.id,
+          plan_id: "expp_int_1",
+          action: "apply",
+          status: "failed",
+          recovery_state: "interrupted_manual_reconcile",
+          error: "apply job interrupted by process restart",
+          started_at: "2026-12-15T00:00:00Z",
+          finished_at: "2026-12-15T00:01:00Z",
+          created: "2026-12-15T00:00:00Z",
+          updated: "2026-12-15T00:01:00Z",
+        },
+      ],
+    });
+
+    const user = userEvent.setup();
+    renderWithProviders(<ExposuresPage />);
+
+    expect(await screen.findByTestId("exposure-recovery-badge")).toBeInTheDocument();
+
+    await user.click(screen.getByText("app.example.com"));
+    expect(await screen.findByTestId("exposure-recovery-banner")).toBeInTheDocument();
+    expect(await screen.findByTestId("exposure-job-recovery-badge")).toBeInTheDocument();
+  });
+
+  it("displays interrupted contraction recovery state on Exposure table, detail banner, and job history", async () => {
+    mockAdminAuth();
+    const interruptedContraction = {
+      ...SAMPLE_EXPOSURE,
+      id: "exp-int-del",
+      hostname: "deleting.example.com",
+      status: "error" as const,
+      last_error: "delete job interrupted during service shutdown",
+      status_detail: {
+        ...SAMPLE_EXPOSURE.status_detail,
+        needs_replan: "interrupted_delete",
+        recovery_state: "interrupted",
+      },
+    };
+    vi.spyOn(exposureApi, "listExposures").mockResolvedValue({
+      items: [interruptedContraction],
+    });
+    vi.spyOn(exposureApi, "getOrphans").mockResolvedValue({
+      checked_at: "2026-12-16T00:00:00Z",
+      count: 0,
+      items: [],
+    });
+    vi.spyOn(exposureApi, "getExposure").mockResolvedValue(interruptedContraction);
+    vi.spyOn(exposureApi, "listJobs").mockResolvedValue({
+      items: [
+        {
+          id: "job-int-del-1",
+          exposure_id: interruptedContraction.id,
+          plan_id: "expp_int_del_1",
+          action: "delete",
+          status: "failed",
+          recovery_state: "interrupted",
+          error: "delete job interrupted during service shutdown",
+          started_at: "2026-12-16T00:00:00Z",
+          finished_at: "2026-12-16T00:01:00Z",
+          created: "2026-12-16T00:00:00Z",
+          updated: "2026-12-16T00:01:00Z",
+        },
+      ],
+    });
+
+    const user = userEvent.setup();
+    renderWithProviders(<ExposuresPage />);
+
+    const badge = await screen.findByTestId("exposure-recovery-badge");
+    expect(badge).toBeInTheDocument();
+    expect(badge.textContent).toMatch(/拆除任务已中断|Teardown Interrupted/);
+
+    await user.click(screen.getByText("deleting.example.com"));
+    const banner = await screen.findByTestId("exposure-recovery-banner");
+    expect(banner).toBeInTheDocument();
+    expect(banner.textContent).toMatch(/拆除任务已中断|Teardown Interrupted/);
+    const jobBadge = await screen.findByTestId("exposure-job-recovery-badge");
+    expect(jobBadge).toBeInTheDocument();
+    expect(jobBadge.textContent).toMatch(/拆除任务已中断|Teardown Interrupted/);
+  });
+
+  it("renders manual port-mapping-disabled recovery guidance and startup_recovery action label", async () => {
+    mockAdminAuth();
+    const pmPausedExposure: ExposureDTO = {
+      ...SAMPLE_EXPOSURE,
+      id: "exp-pf-paused",
+      hostname: "pf-paused.example.com",
+      strategy: "port_forward",
+      resolved_strategy: "port_forward",
+      status: "error",
+      status_detail: {
+        applied_hostname: "pf-paused.example.com",
+        recovery_state: "interrupted_manual_reconcile",
+        recovery_hint_code: "port_mapping_disabled",
+        needs_replan: "interrupted_apply",
+      },
+    };
+    vi.spyOn(exposureApi, "listExposures").mockResolvedValue({
+      items: [pmPausedExposure],
+    });
+    vi.spyOn(exposureApi, "listServices").mockResolvedValue({
+      items: [SAMPLE_SERVICE],
+    });
+    vi.spyOn(exposureApi, "getOrphans").mockResolvedValue({
+      checked_at: "2026-12-16T00:00:00Z",
+      count: 0,
+      items: [],
+    });
+    vi.spyOn(exposureApi, "getExposure").mockResolvedValue(pmPausedExposure);
+    vi.spyOn(exposureApi, "listJobs").mockResolvedValue({
+      items: [
+        {
+          id: "job-rec-pm-1",
+          exposure_id: pmPausedExposure.id,
+          plan_id: "exprec_pm_1",
+          action: "startup_recovery",
+          status: "failed",
+          recovery_state: "interrupted_manual_reconcile",
+          error: "interrupted teardown paused because UPnP port mapping is disabled",
+          started_at: "2026-12-16T00:02:00Z",
+          finished_at: "2026-12-16T00:02:01Z",
+          created: "2026-12-16T00:02:00Z",
+          updated: "2026-12-16T00:02:01Z",
+        },
+      ],
+    });
+
+    const user = userEvent.setup();
+    renderWithProviders(<ExposuresPage />);
+
+    const badge = await screen.findByTestId("exposure-recovery-badge");
+    expect(badge.textContent).toMatch(/端口映射已关闭|Port Mapping Disabled/);
+
+    await user.click(screen.getByText("pf-paused.example.com"));
+    const banner = await screen.findByTestId("exposure-recovery-banner");
+    expect(banner.textContent).toMatch(/端口映射已关闭|Port Mapping Disabled/);
+    expect(banner.textContent).toMatch(/重新开启端口映射|Re-enable UPnP port mapping/);
+    expect(screen.getByText(/启动恢复|Startup Recovery/)).toBeInTheDocument();
+  });
 });

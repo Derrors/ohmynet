@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -309,42 +310,37 @@ func TestFullAndOffModeRuleDirectByteIdenticalZeroDiff(t *testing.T) {
 }
 
 func TestLargeConfigASTTraversalPerformance(t *testing.T) {
-	// 构造 5,000+ 行真实规模配置（1,000+ 个代理节点 + 4,000+ 条规则），回归验证 O(N log N) 索引避免 O(N^2) 退化。
-	var b strings.Builder
-	b.WriteString("# 顶部用户注释必须逐字节保留\n")
-	b.WriteString("mixed-port: 7890\n")
-	b.WriteString("dns:\n")
-	b.WriteString("  enable: true\n")
-	b.WriteString("  enhanced-mode: fake-ip\n")
-	b.WriteString("  fake-ip-filter:\n")
-	b.WriteString("    - 'localhost.example.com'\n")
-	b.WriteString("proxies:\n")
-	for i := 0; i < 1050; i++ {
-		fmt.Fprintf(&b, "  - { name: \"node-%04d\", type: ss, server: 192.0.2.%d, port: %d, cipher: aes-128-gcm, password: dummy-%04d }\n",
-			i, (i%200)+1, 10000+i, i)
-	}
-	b.WriteString("proxy-groups:\n")
-	b.WriteString("  - name: PROXY\n")
-	b.WriteString("    type: select\n")
-	b.WriteString("    proxies:\n")
-	b.WriteString("      - node-0000\n")
-	b.WriteString("      - DIRECT\n")
-	b.WriteString("rules:\n")
-	for i := 0; i < 4050; i++ {
-		fmt.Fprintf(&b, "  - DOMAIN-SUFFIX,svc-%04d.example.com,PROXY\n", i)
-	}
-	b.WriteString("  - MATCH,DIRECT\n")
-	b.WriteString("# 底部用户注释与非接管段\n")
-	b.WriteString("profile:\n")
-	b.WriteString("  store-selected: true\n")
-
-	raw := []byte(b.String())
-	lineCount := bytes.Count(raw, []byte("\n"))
-	if lineCount < 5000 {
-		t.Fatalf("expected >= 5000 lines, got %d", lineCount)
+	buildConfig := func(numProxies, numRules int) []byte {
+		var b strings.Builder
+		b.WriteString("# 顶部用户注释必须逐字节保留\n")
+		b.WriteString("mixed-port: 7890\n")
+		b.WriteString("dns:\n")
+		b.WriteString("  enable: true\n")
+		b.WriteString("  enhanced-mode: fake-ip\n")
+		b.WriteString("  fake-ip-filter:\n")
+		b.WriteString("    - 'localhost.example.com'\n")
+		b.WriteString("proxies:\n")
+		for i := 0; i < numProxies; i++ {
+			fmt.Fprintf(&b, "  - { name: \"node-%04d\", type: ss, server: 192.0.2.%d, port: %d, cipher: aes-128-gcm, password: dummy-%04d }\n",
+				i, (i%200)+1, 10000+i, i)
+		}
+		b.WriteString("proxy-groups:\n")
+		b.WriteString("  - name: PROXY\n")
+		b.WriteString("    type: select\n")
+		b.WriteString("    proxies:\n")
+		b.WriteString("      - node-0000\n")
+		b.WriteString("      - DIRECT\n")
+		b.WriteString("rules:\n")
+		for i := 0; i < numRules; i++ {
+			fmt.Fprintf(&b, "  - DOMAIN-SUFFIX,svc-%04d.example.com,PROXY\n", i)
+		}
+		b.WriteString("  - MATCH,DIRECT\n")
+		b.WriteString("# 底部用户注释与非接管段\n")
+		b.WriteString("profile:\n")
+		b.WriteString("  store-selected: true\n")
+		return []byte(b.String())
 	}
 
-	startReplace := time.Now()
 	desired := map[string]string{
 		"proxies":      "proxies:\n  - { name: \"node-0000\", type: ss, server: 192.0.2.1, port: 10000, cipher: aes-128-gcm, password: dummy-0000 }",
 		"proxy-groups": "proxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - node-0000\n      - DIRECT",
@@ -355,8 +351,18 @@ func TestLargeConfigASTTraversalPerformance(t *testing.T) {
 		"proxy-groups": true,
 		"rules":        true,
 	}
-	repRes, err := managed.ReplaceTopLevelSections(raw, desired, present)
-	replaceElapsed := time.Since(startReplace)
+	editEntries := []managed.Entry{
+		{Kind: managed.KindRuleDirect, Value: "direct.example.com", OwnedBy: "ddns", Enabled: true},
+		{Kind: managed.KindFakeIPFilter, Value: "direct.example.com", OwnedBy: "ddns", Enabled: true},
+	}
+
+	// 1. 构造 5,000+ 行真实规模配置验证功能正确性（注释与非托管段无损、托管项准确）。
+	rawFull := buildConfig(1050, 4050)
+	lineCount := bytes.Count(rawFull, []byte("\n"))
+	if lineCount < 5000 {
+		t.Fatalf("expected >= 5000 lines, got %d", lineCount)
+	}
+	repRes, err := managed.ReplaceTopLevelSections(rawFull, desired, present)
 	if err != nil {
 		t.Fatalf("ReplaceTopLevelSections on %d-line config failed: %v", lineCount, err)
 	}
@@ -364,13 +370,7 @@ func TestLargeConfigASTTraversalPerformance(t *testing.T) {
 		!strings.Contains(string(repRes.NewBytes), "# 底部用户注释与非接管段") {
 		t.Fatalf("non-managed comments lost after large ReplaceTopLevelSections")
 	}
-
-	startEdit := time.Now()
-	editRes, err := managed.EditConfig(raw, []managed.Entry{
-		{Kind: managed.KindRuleDirect, Value: "direct.example.com", OwnedBy: "ddns", Enabled: true},
-		{Kind: managed.KindFakeIPFilter, Value: "direct.example.com", OwnedBy: "ddns", Enabled: true},
-	})
-	editElapsed := time.Since(startEdit)
+	editRes, err := managed.EditConfig(rawFull, editEntries)
 	if err != nil {
 		t.Fatalf("EditConfig on %d-line config failed: %v", lineCount, err)
 	}
@@ -378,11 +378,58 @@ func TestLargeConfigASTTraversalPerformance(t *testing.T) {
 		t.Fatalf("expected 2 managed entries after EditConfig, got %d", len(editRes.AfterManaged))
 	}
 
-	t.Logf("large YAML (%d lines): ReplaceTopLevelSections=%v, EditConfig=%v", lineCount, replaceElapsed, editElapsed)
-	if replaceElapsed > time.Second {
-		t.Fatalf("ReplaceTopLevelSections on %d lines took %v (expected < 1s)", lineCount, replaceElapsed)
+	// 2. 使用同轮交替相对扩展比（N vs 8N，取 3 轮中位数）验证接近 O(N log N) 而非 O(N^2)：
+	// 输入扩大 8 倍时，O(N log N) 约增至 ~8~11 倍，而 O(N^2) 会激增至 ~64 倍；相对比较对机器速度、负载与 -race 恒定倍率免疫。
+	rawSmall := buildConfig(100, 400)
+	rawLarge := buildConfig(800, 3200)
+
+	measureMedian := func(fn func([]byte) error) (smallMed, largeMed time.Duration) {
+		const rounds = 3
+		smallSamples := make([]time.Duration, 0, rounds)
+		largeSamples := make([]time.Duration, 0, rounds)
+		for i := 0; i < rounds; i++ {
+			t0 := time.Now()
+			if err := fn(rawSmall); err != nil {
+				t.Fatalf("small config round %d failed: %v", i, err)
+			}
+			smallSamples = append(smallSamples, time.Since(t0))
+
+			t1 := time.Now()
+			if err := fn(rawLarge); err != nil {
+				t.Fatalf("large config round %d failed: %v", i, err)
+			}
+			largeSamples = append(largeSamples, time.Since(t1))
+		}
+		sort.Slice(smallSamples, func(i, j int) bool { return smallSamples[i] < smallSamples[j] })
+		sort.Slice(largeSamples, func(i, j int) bool { return largeSamples[i] < largeSamples[j] })
+		return smallSamples[rounds/2], largeSamples[rounds/2]
 	}
-	if editElapsed > time.Second {
-		t.Fatalf("EditConfig on %d lines took %v (expected < 1s)", lineCount, editElapsed)
+
+	const maxRelativeRatio = 24.0
+	repSmall, repLarge := measureMedian(func(raw []byte) error {
+		_, err := managed.ReplaceTopLevelSections(raw, desired, present)
+		return err
+	})
+	editSmall, editLarge := measureMedian(func(raw []byte) error {
+		_, err := managed.EditConfig(raw, editEntries)
+		return err
+	})
+	if repSmall <= 0 {
+		repSmall = time.Microsecond
+	}
+	if editSmall <= 0 {
+		editSmall = time.Microsecond
+	}
+	repRatio := float64(repLarge) / float64(repSmall)
+	editRatio := float64(editLarge) / float64(editSmall)
+	t.Logf("8x YAML scaling (median of 3): ReplaceTopLevelSections=%v/%v (%.2fx), EditConfig=%v/%v (%.2fx)",
+		repLarge, repSmall, repRatio, editLarge, editSmall, editRatio)
+	if repRatio > maxRelativeRatio {
+		t.Fatalf("ReplaceTopLevelSections scaled super-linearly for 8x input: %v vs %v (ratio %.2fx > %.1fx)",
+			repLarge, repSmall, repRatio, maxRelativeRatio)
+	}
+	if editRatio > maxRelativeRatio {
+		t.Fatalf("EditConfig scaled super-linearly for 8x input: %v vs %v (ratio %.2fx > %.1fx)",
+			editLarge, editSmall, editRatio, maxRelativeRatio)
 	}
 }

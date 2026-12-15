@@ -20,6 +20,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/agentproto"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/netx/ipclass"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -330,7 +331,7 @@ func (s *Service) LocalProbeTargets(_ context.Context) ([]LocalTargetOption, str
 		if ip.Is6() {
 			fam = "ipv6"
 		}
-		isPriv := ip.IsPrivate() || ip.IsLoopback() || (ip.Is4() && netip.MustParsePrefix("100.64.0.0/10").Contains(ip))
+		isPriv := ip.IsPrivate() || ip.IsLoopback() || ipclass.IsCGNAT(ip)
 		ipStr := ip.String()
 		opts = append(opts, LocalTargetOption{
 			IP:        ipStr,
@@ -867,7 +868,7 @@ func (s *Service) resolveAndValidateLocalTargetIP(ctx context.Context, rawTarget
 		return netip.Addr{}, false, fmt.Errorf("%w: target_ip %s is not assigned to any local interface of ohmynet", ErrInboundInvalid, ip)
 	}
 
-	isPrivate := ip.IsPrivate() || ip.IsLoopback() || (ip.Is4() && netip.MustParsePrefix("100.64.0.0/10").Contains(ip))
+	isPrivate := ip.IsPrivate() || ip.IsLoopback() || ipclass.IsCGNAT(ip)
 	if isPrivate && !agentAllowsPrivate {
 		return netip.Addr{}, true, fmt.Errorf("%w: private/loopback target_ip %s requires agent --allow-private-probe-targets (test environments only)", ErrInboundInvalid, ip)
 	}

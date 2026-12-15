@@ -3,6 +3,7 @@ package inboundbench
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -167,8 +169,10 @@ func TestFRPCAndFRPSInboundAccountingPrototype(t *testing.T) {
 		numConns      = 5
 		reqBytesEach  = 8 * 1024  // 8 KiB 入站（访客 -> NAS）
 		respBytesEach = 24 * 1024 // 24 KiB 出站（NAS -> 访客）
+		benchMagic    = "OHMYNET-BENCH:"
 	)
 	respBuf := bytes.Repeat([]byte("R"), respBytesEach)
+	magicBytes := []byte(benchMagic)
 	go func() {
 		for {
 			c, aErr := backendLn.Accept()
@@ -177,8 +181,12 @@ func TestFRPCAndFRPSInboundAccountingPrototype(t *testing.T) {
 			}
 			go func(conn net.Conn) {
 				defer func() { _ = conn.Close() }()
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 				buf := make([]byte, reqBytesEach)
 				if _, rErr := io.ReadFull(conn, buf); rErr != nil {
+					return
+				}
+				if !bytes.HasPrefix(buf, magicBytes) {
 					return
 				}
 				_, _ = conn.Write(respBuf)
@@ -186,7 +194,24 @@ func TestFRPCAndFRPSInboundAccountingPrototype(t *testing.T) {
 		}
 	}()
 
-	// 2. 启动内嵌 frps（127.0.0.1 临时端口，纯明文 TCP 便于核对精确字节）
+	// 2. 启动内嵌 frps（127.0.0.1 临时端口，通过 NewUserConn 插件仅放行 127.0.0.2 测试客户端）
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Content struct {
+				RemoteAddr string `json:"remote_addr"`
+			} `json:"content"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		host, _, _ := net.SplitHostPort(payload.Content.RemoteAddr)
+		w.Header().Set("Content-Type", "application/json")
+		if host != "127.0.0.2" {
+			_, _ = w.Write([]byte(`{"reject":true,"reject_reason":"unexpected test peer"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"reject":false,"unchange":true}`))
+	}))
+	defer hookSrv.Close()
+
 	bindPort := freeTCPPort(t)
 	remotePort := freeTCPPort(t)
 	srvCfg := &v1.ServerConfig{}
@@ -195,6 +220,14 @@ func TestFRPCAndFRPSInboundAccountingPrototype(t *testing.T) {
 	srvCfg.Auth.Method = v1.AuthMethodToken
 	srvCfg.Auth.Token = "m6d-proto-test-token"
 	srvCfg.Transport.TLS.Force = false
+	srvCfg.HTTPPlugins = []v1.HTTPPluginOptions{
+		{
+			Name: "allow-expected-peer",
+			Addr: strings.TrimPrefix(hookSrv.URL, "http://"),
+			Path: "/hook",
+			Ops:  []string{"NewUserConn"},
+		},
+	}
 	srvCfg.Complete()
 
 	frpsSvc, err := frpserver.NewService(srvCfg)
@@ -258,9 +291,16 @@ func TestFRPCAndFRPSInboundAccountingPrototype(t *testing.T) {
 	}()
 
 	// 等待 frps 绑定 remotePort（代理上线）
+	benchDialer := &net.Dialer{
+		Timeout:   2 * time.Second,
+		LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.2")},
+	}
 	ready := false
 	for i := 0; i < 80; i++ {
-		if c, dErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", remotePort), 100*time.Millisecond); dErr == nil {
+		if c, dErr := (&net.Dialer{
+			Timeout:   100 * time.Millisecond,
+			LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.2")},
+		}).Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", remotePort)); dErr == nil {
 			_ = c.Close()
 			// 等待这条探测连接结束且重置统计前留少许缓冲
 			ready = true
@@ -291,8 +331,9 @@ func TestFRPCAndFRPSInboundAccountingPrototype(t *testing.T) {
 
 	// 4. 依次发起 5 条真实短连接，精确发送 reqBytesEach、接收 respBytesEach
 	reqPayload := bytes.Repeat([]byte("Q"), reqBytesEach)
+	copy(reqPayload, magicBytes)
 	for i := 0; i < numConns; i++ {
-		conn, dErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", remotePort), 2*time.Second)
+		conn, dErr := benchDialer.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", remotePort))
 		if dErr != nil {
 			t.Fatalf("dial remotePort conn %d: %v", i, dErr)
 		}
@@ -449,14 +490,22 @@ func runCountingConnBench(b *testing.B, wrapped bool) {
 	defer func() { _ = ln.Close() }()
 
 	done := make(chan struct{})
+	var acceptWG sync.WaitGroup
 	go func() {
 		defer close(done)
-		c, aErr := ln.Accept()
-		if aErr != nil {
-			return
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				acceptWG.Wait()
+				return
+			}
+			acceptWG.Add(1)
+			go func(conn net.Conn) {
+				defer acceptWG.Done()
+				defer func() { _ = conn.Close() }()
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
 		}
-		defer func() { _ = c.Close() }()
-		_, _ = io.Copy(io.Discard, c)
 	}()
 
 	rawConn, err := net.Dial("tcp", ln.Addr().String())

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/netx/ipclass"
 )
 
 const (
@@ -38,6 +39,9 @@ type EchoClient interface {
 type MultiSourceEchoClient struct {
 	netMgr  *netx.Manager
 	timeout time.Duration
+
+	// 仅限 *_test.go 在测试本地回环桩服务时覆盖目标 IP 校验，生产代码始终使用 ipclass.CheckPublic。
+	testCheckTargetIP func(netip.Addr) error
 }
 
 // NewMultiSourceEchoClient 创建多源回显客户端。
@@ -46,6 +50,13 @@ func NewMultiSourceEchoClient(netMgr *netx.Manager) *MultiSourceEchoClient {
 		netMgr:  netMgr,
 		timeout: echoSourceTimeout,
 	}
+}
+
+func (c *MultiSourceEchoClient) ipChecker() func(netip.Addr) error {
+	if c.testCheckTargetIP != nil {
+		return c.testCheckTargetIP
+	}
+	return ipclass.CheckPublic
 }
 
 // QueryPublicIP 查询指定地址族（FamilyV4 / FamilyV6）的公网出口地址：
@@ -68,13 +79,16 @@ func (c *MultiSourceEchoClient) QueryPublicIP(
 		timeout = echoSourceTimeout
 	}
 
+	// 公网 IP 回显客户端禁用重定向并强制校验目标 IP 为公网单播地址，
+	// 防止自定义或被劫持的回显源借助 3xx 跳转或 DNS 重绑定访问内网/回环/云元数据。
 	client := c.netMgr.NewHTTPClient(netx.HTTPClientOptions{
 		Timeout:         timeout,
 		Family:          family,
 		SourceV4:        srcV4,
 		SourceV6:        srcV6,
 		DNSUpstreams:    dnsUpstreams,
-		DisableRedirect: false,
+		DisableRedirect: true,
+		CheckTargetIP:   c.ipChecker(),
 	})
 
 	// 第一批最多并发请求前 3 个源；若不足 3 个成功，再按顺序补查剩余备选源，减少对第三方回显服务的冗余请求。

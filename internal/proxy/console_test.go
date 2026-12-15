@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,7 +18,9 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/mihomo"
+	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/proxy"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -165,8 +168,47 @@ func (s *stubRuntimeConsole) SubscribeLogs(instanceID, level string) ([]proxy.Co
 	return nil, nil, errors.New("not implemented in stub")
 }
 
+type fakeProxyTestSysNet struct {
+	addrs []netx.IPAddrInfo
+}
+
+func (f *fakeProxyTestSysNet) Links() ([]netx.LinkInfo, error) {
+	return []netx.LinkInfo{
+		{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true},
+		{Index: 2, Name: "eth0", Type: "device", HardwareAddr: "02:00:00:00:00:10", IsUp: true},
+	}, nil
+}
+
+func (f *fakeProxyTestSysNet) Addrs(linkName string) ([]netx.IPAddrInfo, error) {
+	out := make([]netx.IPAddrInfo, 0, len(f.addrs))
+	for _, a := range f.addrs {
+		if linkName == "" || a.LinkName == linkName {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeProxyTestSysNet) Routes(int, int) ([]netx.RouteInfo, error)       { return nil, nil }
+func (f *fakeProxyTestSysNet) Rules(int) ([]netx.RuleInfo, error)              { return nil, nil }
+func (f *fakeProxyTestSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) { return nil, nil }
+func (f *fakeProxyTestSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLookupResult, error) {
+	return netx.RouteLookupResult{}, nil
+}
+
+func newFakeProxyTestNetMgr() *netx.Manager {
+	return netx.NewManager(netx.Config{
+		Sys: &fakeProxyTestSysNet{
+			addrs: []netx.IPAddrInfo{
+				{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+			},
+		},
+	})
+}
+
 type consoleTestHarness struct {
 	app        core.App
+	masterKey  *secret.MasterKey
 	auditSvc   *audit.Service
 	svc        *proxy.Service
 	console    *stubRuntimeConsole
@@ -177,14 +219,7 @@ type consoleTestHarness struct {
 func newConsoleTestHarness(t *testing.T) *consoleTestHarness {
 	t.Helper()
 	tmpDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir + "/pb_data"})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap app: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("run migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, tmpDir+"/pb_data")
 
 	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
 		DataRootDir:    tmpDir,
@@ -294,6 +329,7 @@ func newConsoleTestHarness(t *testing.T) *consoleTestHarness {
 	svc, err := proxy.NewService(proxy.ServiceConfig{
 		App:            app,
 		MasterKey:      mk,
+		NetMgr:         newFakeProxyTestNetMgr(),
 		Secrets:        secretSvc,
 		Audit:          auditSvc,
 		RuntimeConsole: stub,
@@ -306,6 +342,7 @@ func newConsoleTestHarness(t *testing.T) *consoleTestHarness {
 
 	return &consoleTestHarness{
 		app:        app,
+		masterKey:  mk,
 		auditSvc:   auditSvc,
 		svc:        svc,
 		console:    stub,
@@ -315,6 +352,7 @@ func newConsoleTestHarness(t *testing.T) *consoleTestHarness {
 }
 
 func TestConsoleSelectValidationAndAudit(t *testing.T) {
+	t.Parallel()
 	h := newConsoleTestHarness(t)
 	ctx := context.Background()
 
@@ -353,6 +391,7 @@ func TestConsoleSelectValidationAndAudit(t *testing.T) {
 }
 
 func TestConsoleSpeedtestValidationFallbackLimitsAndDedup(t *testing.T) {
+	t.Parallel()
 	h := newConsoleTestHarness(t)
 	ctx := context.Background()
 
@@ -512,6 +551,7 @@ func TestConsoleSpeedtestValidationFallbackLimitsAndDedup(t *testing.T) {
 }
 
 func TestConsoleProvidersAndConnectionsAudit(t *testing.T) {
+	t.Parallel()
 	h := newConsoleTestHarness(t)
 	ctx := context.Background()
 
@@ -577,6 +617,7 @@ func TestConsoleProvidersAndConnectionsAudit(t *testing.T) {
 }
 
 func TestConsoleWriteRateLimitAndBoundedKeys(t *testing.T) {
+	t.Parallel()
 	h := newConsoleTestHarness(t)
 	ctx := context.Background()
 
@@ -606,6 +647,7 @@ func TestConsoleWriteRateLimitAndBoundedKeys(t *testing.T) {
 }
 
 func TestConsoleLogTicketLifecycle(t *testing.T) {
+	t.Parallel()
 	h := newConsoleTestHarness(t)
 
 	tk, err := h.svc.IssueConsoleLogTicket("u1", "tok1", h.instanceID)
@@ -645,6 +687,7 @@ func (s *noopConsoleLogSub) Unsubscribe()                    { s.once.Do(func() 
 // TestConsoleLogsWSConcurrentSlotReservationPreventsAcceptRace 确定性验证控制台日志 WS 并发上限槽位预占：
 // 第 8 条连接暂停在 websocket.Accept 之后、登记 wsClients 之前时，第 9 条握手必须直接返回 HTTP 429，且关闭后槽位完整释放。
 func TestConsoleLogsWSConcurrentSlotReservationPreventsAcceptRace(t *testing.T) {
+	t.Parallel()
 	h := newConsoleTestHarness(t)
 	h.console.subscribeLogsFn = func(_, _ string) ([]proxy.ConsoleLogEntry, proxy.ConsoleLogSubscription, error) {
 		return []proxy.ConsoleLogEntry{}, &noopConsoleLogSub{ch: make(chan proxy.ConsoleLogEntry)}, nil
@@ -662,9 +705,10 @@ func TestConsoleLogsWSConcurrentSlotReservationPreventsAcceptRace(t *testing.T) 
 		if err != nil {
 			t.Fatalf("IssueConsoleLogTicket: %v", err)
 		}
-		return websocket.Dial(ctx, wsURL+"?ticket="+tk.Ticket, &websocket.DialOptions{
-			HTTPClient: srv.Client(),
-			HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+		return websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPClient:   srv.Client(),
+			Subprotocols: []string{"ohmynet-ticket." + tk.Ticket},
+			HTTPHeader:   http.Header{"Origin": []string{srv.URL}},
 		})
 	}
 

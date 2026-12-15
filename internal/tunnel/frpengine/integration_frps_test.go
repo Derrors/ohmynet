@@ -2,6 +2,7 @@ package frpengine_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -223,12 +224,69 @@ func startInProcessFRPS(t *testing.T, bindAddr, token, certPEM, keyPEM string, w
 	return nil
 }
 
+type replayConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c *replayConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
+}
+
+// validateForwarderHandshake 按预期传输协议校验首包握手，过滤无关的本机回环探测连接。
+func validateForwarderHandshake(br *bufio.Reader, protocol string, tlsOn, terminateOuterTLS bool) ([]byte, bool) {
+	switch {
+	case protocol == "websocket" || protocol == "wss" || terminateOuterTLS:
+		var head bytes.Buffer
+		firstLine, err := br.ReadString('\n')
+		if err != nil {
+			return nil, false
+		}
+		head.WriteString(firstLine)
+		if !strings.HasPrefix(firstLine, "GET /~!frp") {
+			return nil, false
+		}
+		hasWSUpgrade := false
+		for head.Len() < 8192 {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return nil, false
+			}
+			head.WriteString(line)
+			if strings.Contains(strings.ToLower(line), "upgrade:") && strings.Contains(strings.ToLower(line), "websocket") {
+				hasWSUpgrade = true
+			}
+			if line == "\r\n" || line == "\n" {
+				break
+			}
+		}
+		return head.Bytes(), hasWSUpgrade
+	case tlsOn:
+		head := make([]byte, 2)
+		if _, err := io.ReadFull(br, head); err != nil {
+			return nil, false
+		}
+		// frp 自定义 TLS 首字节 (0x17 + 0x16) 或标准 TLS ClientHello (0x16 + 0x03)
+		ok := (head[0] == 0x17 && head[1] == 0x16) || (head[0] == 0x16 && head[1] == 0x03)
+		return head, ok
+	default:
+		head := make([]byte, 2)
+		if _, err := io.ReadFull(br, head); err != nil {
+			return nil, false
+		}
+		// yamux v0 帧头 (version=0x00, type<=0x03) 或原始 frp Login 消息首字节 'o'
+		ok := (head[0] == 0x00 && head[1] <= 0x03) || head[0] == 'o'
+		return head, ok
+	}
+}
+
 // startObservedForwarder 在真实 frps 前挂一层最小 TCP/TLS 透明转发器：
 // 记录内核级真实 TCP 源 IP（避免 websocket.Conn.RemoteAddr 返回 Origin URL），
-// 且当 terminateOuterTLS=true 时用外层标准 TLS 终结 wss（模拟 nginx/caddy 反向代理）并记录客户端 SNI。
-func startObservedForwarder(t *testing.T, targetAddr string, terminateOuterTLS bool, certPEM, keyPEM string) (port int, observed func() (srcIPs []string, snis []string)) {
+// 且仅对通过协议首包握手校验的预期 frpc 连接记账并转发，忽略无关连接；
+// 当 terminateOuterTLS=true 时用外层标准 TLS 终结 wss（模拟 nginx/caddy 反向代理）并记录客户端 SNI。
+func startObservedForwarder(t *testing.T, targetAddr, protocol string, tlsOn, terminateOuterTLS bool, certPEM, keyPEM string) (port int, observed func() (srcIPs []string, snis []string)) {
 	t.Helper()
-	// 监听 127.0.0.4 而非 127.0.0.1，避免本机回环端口探测进程偶然向 127.0.0.1 发起无关连接干扰源 IP 断言。
+	// 监听 127.0.0.4 而非 127.0.0.1，并配合首包握手校验隔离无关探测连接。
 	ln, err := net.Listen("tcp", "127.0.0.4:0")
 	if err != nil {
 		t.Fatalf("listen forwarder: %v", err)
@@ -263,13 +321,23 @@ func startObservedForwarder(t *testing.T, targetAddr string, terminateOuterTLS b
 				var clientConn net.Conn = c
 				sni := ""
 				if tlsCfg != nil {
+					_ = c.SetDeadline(time.Now().Add(2 * time.Second))
 					tc := tls.Server(c, tlsCfg)
 					if err := tc.Handshake(); err != nil {
 						return
 					}
+					_ = c.SetDeadline(time.Time{})
 					sni = tc.ConnectionState().ServerName
 					clientConn = tc
 				}
+				_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+				br := bufio.NewReader(clientConn)
+				head, ok := validateForwarderHandshake(br, protocol, tlsOn, terminateOuterTLS)
+				if !ok {
+					return
+				}
+				_ = clientConn.SetReadDeadline(time.Time{})
+
 				mu.Lock()
 				ips = append(ips, host)
 				if sni != "" {
@@ -282,8 +350,12 @@ func startObservedForwarder(t *testing.T, targetAddr string, terminateOuterTLS b
 					return
 				}
 				defer up.Close()
+				replayed := &replayConn{
+					Conn: clientConn,
+					r:    io.MultiReader(bytes.NewReader(head), br),
+				}
 				done := make(chan struct{}, 2)
-				go func() { _, _ = io.Copy(up, clientConn); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(up, replayed); done <- struct{}{} }()
 				go func() { _, _ = io.Copy(clientConn, up); done <- struct{}{} }()
 				<-done
 			}(rawConn)
@@ -325,7 +397,7 @@ func TestOutboundBindingProtocolsAgainstInProcessFRPS(t *testing.T) {
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			prevCount := len(frps.observedLoginIPs())
-			fwdPort, observed := startObservedForwarder(t, frpsTarget, tc.terminateOuterTLS, certPEM, keyPEM)
+			fwdPort, observed := startObservedForwarder(t, frpsTarget, tc.protocol, tc.tlsOn, tc.terminateOuterTLS, certPEM, keyPEM)
 			srvID := fmt.Sprintf("bindsrv%08d", i+1)
 
 			eng, err := frpengine.New(frpengine.Options{

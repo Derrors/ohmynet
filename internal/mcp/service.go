@@ -25,17 +25,18 @@ type ServiceConfig struct {
 
 // Service 提供 MCP token 生命周期管理、只读工具注册表、/api/mcp/v1/* 执行与审计能力。
 type Service struct {
-	app            core.App
-	audit          audit.Recorder
-	logger         *slog.Logger
-	redactKey      []byte
-	readers        Readers
-	rateLimiter    *tokenRateLimiter
-	authFailDedupe *authFailureDeduper
-	maxResultBytes int
-	now            func() time.Time
-	tools          []registeredTool
-	toolsByName    map[string]registeredTool
+	app               core.App
+	audit             audit.Recorder
+	logger            *slog.Logger
+	redactKey         []byte
+	readers           Readers
+	rateLimiter       *tokenRateLimiter
+	authFailDedupe    *auditEventDeduper
+	rejectAuditDedupe *auditEventDeduper
+	maxResultBytes    int
+	now               func() time.Time
+	tools             []registeredTool
+	toolsByName       map[string]registeredTool
 }
 
 // NewService 初始化 M6c MCP 服务。
@@ -58,18 +59,26 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 
 	s := &Service{
-		app:            cfg.App,
-		audit:          cfg.Audit,
-		logger:         logger,
-		redactKey:      redactKey,
-		readers:        cfg.Readers,
-		rateLimiter:    newTokenRateLimiter(cfg.RateLimitPerMinute, time.Minute),
-		authFailDedupe: newAuthFailureDeduper(time.Minute),
-		maxResultBytes: maxBytes,
-		now:            nowFn,
+		app:               cfg.App,
+		audit:             cfg.Audit,
+		logger:            logger,
+		redactKey:         redactKey,
+		readers:           cfg.Readers,
+		rateLimiter:       newTokenRateLimiter(cfg.RateLimitPerMinute, time.Minute),
+		authFailDedupe:    newAuditEventDeduper(time.Minute),
+		rejectAuditDedupe: newAuditEventDeduper(time.Minute),
+		maxResultBytes:    maxBytes,
+		now:               nowFn,
 	}
 	s.registerAllTools()
 	return s, nil
+}
+
+func (s *Service) shouldLogRejectAudit(reason, tokenID, sourceIP string) bool {
+	if sourceIP == "" {
+		sourceIP = "unknown"
+	}
+	return s.rejectAuditDedupe.ShouldLog(reason+":"+tokenID+"|"+sourceIP, s.now())
 }
 
 // RegisteredTools 返回全量已注册的只读工具元数据副本（用于测试与自省）。

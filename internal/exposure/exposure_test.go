@@ -1143,6 +1143,9 @@ func TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery(t *testing.T)
 	}
 
 	env.expSvc.Start(ctx)
+	if err := env.expSvc.WaitStartupRecovery(ctx); err != nil {
+		t.Fatalf("WaitStartupRecovery: %v", err)
+	}
 	env.expSvc.Stop()
 
 	recJob, err := env.expSvc.GetJob(staleJob.Id)

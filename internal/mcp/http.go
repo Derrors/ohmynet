@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
@@ -152,6 +153,9 @@ func (s *Service) handleListTools(e *core.RequestEvent) error {
 			"message": "Invalid or missing MCP token.",
 		})
 	}
+	if allowed, retryAfter := s.allowTokenRequest(e.Request.Context(), tok, e.RealIP(), "/api/mcp/v1/tools"); !allowed {
+		return writeRateLimitError(e, retryAfter)
+	}
 	return e.JSON(http.StatusOK, ToolsListResponse{
 		Tools: s.toolsForToken(tok),
 	})
@@ -183,16 +187,7 @@ func (s *Service) handleCallTool(e *core.RequestEvent) error {
 	outcome, retryAfter, err := s.callToolForToken(e.Request.Context(), tok, e.RealIP(), toolName, json.RawMessage(rawBody))
 	if err != nil {
 		if errors.Is(err, ErrRateLimited) {
-			secs := int(retryAfter.Seconds())
-			if secs < 1 {
-				secs = 1
-			}
-			e.Response.Header().Set("Retry-After", strconv.Itoa(secs))
-			return e.JSON(http.StatusTooManyRequests, map[string]any{
-				"code":        http.StatusTooManyRequests,
-				"message":     "MCP token rate limit exceeded (60 calls/minute).",
-				"retry_after": secs,
-			})
+			return writeRateLimitError(e, retryAfter)
 		}
 		return writeMCPError(e, err)
 	}
@@ -201,6 +196,19 @@ func (s *Service) handleCallTool(e *core.RequestEvent) error {
 	e.Response.WriteHeader(http.StatusOK)
 	_, err = e.Response.Write(outcome.Payload)
 	return err
+}
+
+func writeRateLimitError(e *core.RequestEvent, retryAfter time.Duration) error {
+	secs := int(retryAfter.Seconds())
+	if secs < 1 {
+		secs = 1
+	}
+	e.Response.Header().Set("Retry-After", strconv.Itoa(secs))
+	return e.JSON(http.StatusTooManyRequests, map[string]any{
+		"code":        http.StatusTooManyRequests,
+		"message":     "MCP token rate limit exceeded (60 calls/minute).",
+		"retry_after": secs,
+	})
 }
 
 func writeMCPError(e *core.RequestEvent, err error) error {

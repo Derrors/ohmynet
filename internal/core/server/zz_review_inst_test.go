@@ -13,6 +13,7 @@ import (
 
 // 审阅探针：经 mihomo 实例 API 绕过 auto_apply_subscriptions 需要 full 的约束；改 config_path 后仍保持 full。
 func TestZZReviewInstanceUpdateBypass(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	f, tr := false, true
 	_, err := e.svcs.Mihomo.UpdateInstance(e.ctx, "admin1", "192.0.2.1", e.instID, mihomo.InstanceInput{
@@ -26,6 +27,7 @@ func TestZZReviewInstanceUpdateBypass(t *testing.T) {
 }
 
 func TestZZReviewConfigPathChangeKeepsFull(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	newPath := t.TempDir() + "/other.yaml"
 	_ = writeFileZZ(newPath, "mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n")
@@ -49,6 +51,7 @@ func TestZZReviewConfigPathChangeKeepsFull(t *testing.T) {
 
 // 回归测试（M3）：full 模式下禁止走 M3a 的整文件 PreviewRollback（应改用 proxy 快照回滚接口）。
 func TestZZReviewFullModeRejectsM3aRollback(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	// M4b §4 #1 起导入后首次 Apply 为 noop（不写盘不产生多余快照）；此处新增一条规则并 Apply 以产生真实快照。
 	if _, err := e.svcs.Proxy.CreateRule(e.ctx, "admin1", "192.0.2.1", e.instID, proxy.RuleInput{
@@ -74,6 +77,7 @@ func TestZZReviewFullModeRejectsM3aRollback(t *testing.T) {
 
 // 回归测试（M4 #3）：导入之后配置文件被修改过，直接 SwitchProxyMode(full) 必须返回 409/ErrImportRequired。
 func TestZZReviewSwitchFullRejectsStaleImportHash(t *testing.T) {
+	t.Parallel()
 	e := zzSetupFull(t)
 	if _, err := e.svcs.Proxy.SwitchProxyMode(e.ctx, "admin1", "192.0.2.1", e.instID, proxy.ProxyModeOff); err != nil {
 		t.Fatal(err)

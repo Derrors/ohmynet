@@ -18,13 +18,15 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 	"github.com/miekg/dns"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
+	pblogger "ganigeorgiev.com/pocketbase/pocketbase/tools/logger"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/router"
 )
 
@@ -177,17 +179,7 @@ func startLocalDNS(t *testing.T, answerV4 string) string {
 
 func newTestApp(t *testing.T) core.App {
 	t.Helper()
-	app := core.NewBaseApp(core.BaseAppConfig{
-		DataDir: filepath.Join(t.TempDir(), "pb_data"),
-	})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	return app
+	return pbtest.NewAppAt(t, filepath.Join(t.TempDir(), "pb_data"))
 }
 
 func referenceSysNet() *fakeSysNet {
@@ -620,6 +612,12 @@ func TestMultiSourceEchoConsensusLimitsAndInconsistent(t *testing.T) {
 
 	mgr := netx.NewManager(netx.Config{Sys: referenceSysNet()})
 	echo := netdiag.NewMultiSourceEchoClient(mgr)
+	echo.SetCheckTargetIPForTest(func(ip netip.Addr) error {
+		if ip.Unmap().IsLoopback() {
+			return nil
+		}
+		return errors.New("non-loopback blocked in unit test")
+	})
 
 	// 1. 多数决：2 个一致 + 1 个超 4KB + 1 个返回 IPv6（地址族不匹配）+ 1 个备选一致 -> 确定结论。
 	s1 := makeSrv("203.0.113.7\n", http.StatusOK)
@@ -645,6 +643,83 @@ func TestMultiSourceEchoConsensusLimitsAndInconsistent(t *testing.T) {
 	// 3. fake-ip 响应必须被拒绝。
 	if _, err := netdiag.ParseEchoIP("198.18.0.5", netx.FamilyV4); !errors.Is(err, netx.ErrDNSFakeIPHijack) {
 		t.Fatalf("expected fake-ip rejection, got %v", err)
+	}
+}
+
+func TestMultiSourceEchoRejectsRedirectsAndNonPublicTargets(t *testing.T) {
+	var internalHits atomic.Int32
+	internalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		internalHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "203.0.113.99")
+	}))
+	defer internalSrv.Close()
+
+	var redirHits atomic.Int32
+	redirToLocal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirHits.Add(1)
+		http.Redirect(w, r, internalSrv.URL+"/secret", http.StatusFound)
+	}))
+	defer redirToLocal.Close()
+
+	redirToMeta := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirHits.Add(1)
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusMovedPermanently)
+	}))
+	defer redirToMeta.Close()
+
+	mgr := netx.NewManager(netx.Config{Sys: referenceSysNet()})
+	// 1. 生产默认客户端：直接请求 127.0.0.1 非公网地址必须在拨号前拦截，零触达目标服务。
+	prodEcho := netdiag.NewMultiSourceEchoClient(mgr)
+	directSum := prodEcho.QueryPublicIP(context.Background(), netx.FamilyV4, []string{internalSrv.URL, redirToLocal.URL}, netip.MustParseAddr("127.0.0.1"), netip.Addr{}, nil)
+	if directSum.Status != netdiag.EchoStatusUnavailable {
+		t.Fatalf("expected direct loopback echo target to be rejected, got %+v", directSum)
+	}
+	if got := internalHits.Load(); got != 0 {
+		t.Fatalf("expected 0 hits to loopback/internal target, got %d", got)
+	}
+	if got := redirHits.Load(); got != 0 {
+		t.Fatalf("expected 0 hits to loopback redirect server under prod checker, got %d", got)
+	}
+
+	// 2. 即使首跳源地址合法（测试放行 127.0.0.1 模拟公网回显源），3xx 重定向也必须被禁用，绝不跟随跳转。
+	redirEcho := netdiag.NewMultiSourceEchoClient(mgr)
+	redirEcho.SetCheckTargetIPForTest(func(ip netip.Addr) error {
+		if ip.Unmap().IsLoopback() {
+			return nil
+		}
+		return errors.New("non-loopback blocked in unit test")
+	})
+	redirSum := redirEcho.QueryPublicIP(context.Background(), netx.FamilyV4, []string{redirToLocal.URL, redirToMeta.URL}, netip.MustParseAddr("127.0.0.1"), netip.Addr{}, nil)
+	if redirSum.Status != netdiag.EchoStatusUnavailable {
+		t.Fatalf("expected redirected echo responses to fail, got %+v", redirSum)
+	}
+	if got := redirHits.Load(); got != 2 {
+		t.Fatalf("expected 2 initial hits to redirect servers, got %d", got)
+	}
+	if got := internalHits.Load(); got != 0 {
+		t.Fatalf("expected redirect target NEVER to be reached, got %d hits", got)
+	}
+	for _, r := range redirSum.Results {
+		if !strings.Contains(r.Error, "HTTP status 30") {
+			t.Fatalf("expected 3xx rejection error, got %+v", r)
+		}
+	}
+
+	// 3. 设置校验同样拒绝回环、localhost、云元数据与过渡网段字面量。
+	for _, badURL := range []string{
+		"http://127.0.0.1/ip",
+		"https://localhost/ip",
+		"https://sub.localhost/ip",
+		"http://169.254.169.254/latest/meta-data",
+		"https://[64:ff9b:1::8.8.8.8]/ip",
+		"https://[::ffff:0:127.0.0.1]/ip",
+	} {
+		cfg := netdiag.DefaultSettings()
+		cfg.EchoSourcesV4 = []string{badURL, "https://v4.ident.me", "https://ipv4.icanhazip.com"}
+		if _, _, err := netdiag.ValidateAndNormalizeSettings(cfg); err == nil {
+			t.Fatalf("expected ValidateAndNormalizeSettings to reject %q", badURL)
+		}
 	}
 }
 
@@ -874,5 +949,250 @@ func TestSettingsValidationAndHTTPRBAC(t *testing.T) {
 	w2 := doReq(http.MethodPost, "/api/netdiag/run", adminRes.Token, "")
 	if w2.Code != http.StatusTooManyRequests || w2.Header().Get("Retry-After") == "" {
 		t.Fatalf("expected 429 with Retry-After on immediate second run, got %d headers=%v", w2.Code, w2.Header())
+	}
+}
+
+func TestLoadSettingsUpgradePreservesValidFieldsWhenEchoInvalid(t *testing.T) {
+	t.Parallel()
+	app := pbtest.NewApp(t)
+
+	// 模拟旧版合法保存但包含被新规则拒绝的回显源（私网字面量与 localhost）的配置。
+	legacy := netdiag.Settings{
+		EchoSourcesV4: []string{
+			"https://a.example.com/ip",
+			"https://b.example.com/ip",
+			"https://c.example.com/ip",
+			"https://192.168.1.1/ip",
+		},
+		EchoSourcesV6: []string{
+			"https://a6.example.com/ip",
+			"https://localhost/ip",
+		},
+		DNSUpstreams:    []string{"203.0.113.53:53"},
+		IntervalMinutes: 15,
+		Link: &netdiag.LinkSettings{
+			Enabled:      true,
+			ProxyURL:     "http://127.0.0.1:7890",
+			WindowRounds: 10,
+			Notify:       false,
+		},
+	}
+	if err := settings.Set(app, netdiag.SettingsKey, legacy); err != nil {
+		t.Fatalf("seed legacy settings: %v", err)
+	}
+
+	got, warns, err := netdiag.LoadSettings(app)
+	if err != nil {
+		t.Fatalf("LoadSettings failed: %v", err)
+	}
+	if len(warns) == 0 {
+		t.Fatalf("expected non-empty warnings when invalid echo URLs are stripped, got none")
+	}
+	// 非回显字段必须完整保留，不得被静默重置为默认值。
+	if got.IntervalMinutes != 15 {
+		t.Fatalf("IntervalMinutes lost on upgrade: got %d want 15", got.IntervalMinutes)
+	}
+	if len(got.DNSUpstreams) != 1 || got.DNSUpstreams[0] != "203.0.113.53:53" {
+		t.Fatalf("DNSUpstreams lost on upgrade: got %v", got.DNSUpstreams)
+	}
+	if got.Link == nil || !got.Link.Enabled || got.Link.ProxyURL != "http://127.0.0.1:7890" || got.Link.WindowRounds != 10 || got.Link.Notify {
+		t.Fatalf("Link settings lost on upgrade: got %+v", got.Link)
+	}
+	// V4 剩余 3 条合规源满足下限，仅剔除不合规条目。
+	if len(got.EchoSourcesV4) != 3 {
+		t.Fatalf("expected 3 kept V4 echo sources, got %v", got.EchoSourcesV4)
+	}
+	for _, u := range got.EchoSourcesV4 {
+		if strings.Contains(u, "192.168.1.1") {
+			t.Fatalf("disallowed V4 echo URL was not stripped: %v", got.EchoSourcesV4)
+		}
+	}
+	// V6 仅剩 1 条合规源，保留该条并补齐至最小条数，剔除 localhost。
+	if len(got.EchoSourcesV6) < netdiag.MinEchoSourcesV6 {
+		t.Fatalf("expected at least %d V6 echo sources, got %v", netdiag.MinEchoSourcesV6, got.EchoSourcesV6)
+	}
+	hasKeptV6 := false
+	for _, u := range got.EchoSourcesV6 {
+		if strings.Contains(u, "localhost") {
+			t.Fatalf("disallowed V6 echo URL was not stripped: %v", got.EchoSourcesV6)
+		}
+		if u == "https://a6.example.com/ip" {
+			hasKeptV6 = true
+		}
+	}
+	if !hasKeptV6 {
+		t.Fatalf("valid V6 echo URL should be preserved, got %v", got.EchoSourcesV6)
+	}
+
+	// 全部字段损坏时也不得静默返回 nil 告警，必须返回可见告警且产出有效配置。
+	broken := netdiag.Settings{
+		EchoSourcesV4:   []string{"https://localhost/ip"},
+		EchoSourcesV6:   []string{"https://192.0.2.1/ip"},
+		DNSUpstreams:    []string{"not-an-ip.example.com"},
+		IntervalMinutes: 1,
+		Link: &netdiag.LinkSettings{
+			Enabled:      true,
+			ProxyURL:     "http://example.com:8080",
+			WindowRounds: 999,
+			Notify:       true,
+		},
+	}
+	if err := settings.Set(app, netdiag.SettingsKey, broken); err != nil {
+		t.Fatalf("seed broken settings: %v", err)
+	}
+	gotBroken, warnsBroken, err := netdiag.LoadSettings(app)
+	if err != nil {
+		t.Fatalf("LoadSettings(broken) failed: %v", err)
+	}
+	if len(warnsBroken) == 0 {
+		t.Fatalf("expected visible warnings when persisted settings are invalid, got empty")
+	}
+	if _, _, vErr := netdiag.ValidateAndNormalizeSettings(gotBroken); vErr != nil {
+		t.Fatalf("sanitized settings must be valid, got err: %v", vErr)
+	}
+}
+
+func TestLoadSettingsSanitizeWarnsOncePerConfigAndRedactsEchoURL(t *testing.T) {
+	t.Parallel()
+	app := pbtest.NewApp(t)
+
+	type pbLogFlusher interface {
+		WriteAll(context.Context) error
+	}
+	readWarnLogs := func() (int, string) {
+		t.Helper()
+		if h, ok := app.Logger().Handler().(pbLogFlusher); ok {
+			fctx := context.WithValue(context.Background(), pblogger.BlockKey, true)
+			if err := h.WriteAll(fctx); err != nil {
+				t.Fatalf("flush PocketBase logs: %v", err)
+			}
+		}
+		var rows []*core.Log
+		if err := app.LogQuery().OrderBy("created ASC").All(&rows); err != nil {
+			t.Fatalf("query _logs: %v", err)
+		}
+		var sb strings.Builder
+		count := 0
+		for _, r := range rows {
+			if r.Message == "persisted netdiag settings sanitized on load" {
+				count++
+			}
+			b, _ := json.Marshal(r)
+			sb.Write(b)
+			sb.WriteByte('\n')
+		}
+		return count, sb.String()
+	}
+
+	const secretToken = "SENTINEL_ECHO_TOKEN_98765"
+	cfg1 := netdiag.Settings{
+		EchoSourcesV4: []string{
+			"https://a.example.com/ip",
+			"https://b.example.com/ip",
+			"https://c.example.com/ip",
+			"https://127.0.0.1/ip?token=" + secretToken,
+		},
+		EchoSourcesV6:   append([]string(nil), netdiag.DefaultEchoSourcesV6...),
+		DNSUpstreams:    []string{"203.0.113.53:53"},
+		IntervalMinutes: 15,
+	}
+	if err := settings.Set(app, netdiag.SettingsKey, cfg1); err != nil {
+		t.Fatalf("seed cfg1: %v", err)
+	}
+
+	// 验证 ValidateAndNormalizeSettings 错误本身也已脱敏 URL 查询参数，不泄露明文 token。
+	_, _, valErr := netdiag.ValidateAndNormalizeSettings(cfg1)
+	if valErr == nil {
+		t.Fatal("expected validation error for loopback echo URL")
+	}
+	if strings.Contains(valErr.Error(), secretToken) {
+		t.Fatalf("ValidateAndNormalizeSettings leaked echo URL token in error: %v", valErr)
+	}
+
+	// 连续调用 5 次 LoadSettings，_logs 中仅应出现 1 条告警，且绝不含 token 明文。
+	for i := 0; i < 5; i++ {
+		_, warns, err := netdiag.LoadSettings(app)
+		if err != nil {
+			t.Fatalf("LoadSettings[%d]: %v", i, err)
+		}
+		if len(warns) == 0 {
+			t.Fatalf("LoadSettings[%d] expected warnings", i)
+		}
+		for _, w := range warns {
+			if strings.Contains(w, secretToken) {
+				t.Fatalf("returned warning leaked echo URL token: %q", w)
+			}
+		}
+	}
+
+	count1, logs1 := readWarnLogs()
+	if strings.Contains(logs1, secretToken) {
+		t.Fatalf("LoadSettings WARN log leaked echo URL token: %s", logs1)
+	}
+	if count1 != 1 {
+		t.Fatalf("expected exactly 1 WARN log for repeated LoadSettings on same config, got %d:\n%s", count1, logs1)
+	}
+
+	// 配置内容变化后，应重新记录 1 条告警（同样不含 token 明文）。
+	const secretToken2 = "SENTINEL_ECHO_TOKEN_54321"
+	cfg2 := cfg1
+	cfg2.EchoSourcesV4 = []string{
+		"https://a.example.com/ip",
+		"https://b.example.com/ip",
+		"https://c.example.com/ip",
+		"https://localhost/ip?key=" + secretToken2,
+	}
+	if err := settings.Set(app, netdiag.SettingsKey, cfg2); err != nil {
+		t.Fatalf("seed cfg2: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, _, err := netdiag.LoadSettings(app); err != nil {
+			t.Fatalf("LoadSettings(cfg2)[%d]: %v", i, err)
+		}
+	}
+	count2, logs2 := readWarnLogs()
+	if strings.Contains(logs2, secretToken2) {
+		t.Fatalf("LoadSettings WARN log leaked second echo URL token: %s", logs2)
+	}
+	if count2 != 2 {
+		t.Fatalf("expected 2 total WARN logs after config changed, got %d:\n%s", count2, logs2)
+	}
+}
+
+func TestValidateAndNormalizeSettingsRedactsDNSUpstreamURLs(t *testing.T) {
+	const (
+		dnsPass   = "SENTINEL_DNS_URL_PASS"
+		dnsTok    = "SENTINEL_DNS_URL_TOKEN"
+		proxyPass = "SENTINEL_PROXY_URL_PASS"
+		proxyKey  = "SENTINEL_PROXY_URL_KEY"
+	)
+
+	cfg := netdiag.DefaultSettings()
+	cfg.DNSUpstreams = []string{
+		"https://admin:" + dnsPass + "@dns.example.com/dns-query?token=" + dnsTok,
+	}
+	_, _, err := netdiag.ValidateAndNormalizeSettings(cfg)
+	if err == nil {
+		t.Fatal("expected error for URL-formatted dns_upstreams")
+	}
+	if !errors.Is(err, netdiag.ErrInvalidSettings) {
+		t.Fatalf("expected ErrInvalidSettings, got: %v", err)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, dnsPass) || strings.Contains(msg, dnsTok) {
+		t.Fatalf("ValidateAndNormalizeSettings leaked DNS upstream URL credentials/query: %s", msg)
+	}
+	if !strings.Contains(msg, "dns.example.com") {
+		t.Fatalf("expected redacted DNS upstream host preserved for diagnostics, got: %s", msg)
+	}
+
+	linkCfg := netdiag.DefaultLinkSettings()
+	linkCfg.ProxyURL = "http://user:" + proxyPass + "@proxy.example.com:7890?key=" + proxyKey
+	_, err = netdiag.ValidateAndNormalizeLinkSettings(linkCfg)
+	if err == nil {
+		t.Fatal("expected error for non-loopback proxy_url")
+	}
+	if strings.Contains(err.Error(), proxyPass) || strings.Contains(err.Error(), proxyKey) {
+		t.Fatalf("ValidateAndNormalizeLinkSettings leaked proxy URL credentials/query: %s", err.Error())
 	}
 }

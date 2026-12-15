@@ -33,6 +33,17 @@ func loadFixture(t *testing.T, name string) []byte {
 	return b
 }
 
+// newZTEStubServer 过滤宿主环境中偶发探测本机随机端口的无关 HTTP 请求（仅放行 zteont 客户端）。
+func newZTEStubServer(h http.Handler) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") != "ohmynet/1.0" {
+			http.NotFound(w, r)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+}
+
 // TestZTEONTEndpointWhitelistAndAddressValidation 覆盖 M5 D7 / §4.2 / §7 #7 表格测试。
 func TestZTEONTEndpointWhitelistAndAddressValidation(t *testing.T) {
 	// 1. 管理地址校验：仅接受私网 IP 字面量或 http(s)://<私网 IP>[:端口]
@@ -147,7 +158,7 @@ func TestZTEONTLuaXMLFullFlowLoginReadLogoutAndZeroLeakSentinel(t *testing.T) {
 	expectedHashBytes := sha256.Sum256([]byte(sentinelPass + "SANDBOX_LOGIN_SALT_123456"))
 	expectedHash := hex.EncodeToString(expectedHashBytes[:])
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		typ := r.URL.Query().Get("_type")
 		tag := r.URL.Query().Get("_tag")
 		w.Header().Set("Content-Type", "application/xml")
@@ -276,7 +287,7 @@ func TestZTEONTLuaXMLFullFlowLoginReadLogoutAndZeroLeakSentinel(t *testing.T) {
 // TestZTEONTGCHFlowCrossHostRedirectAndOpticalRangeValidation 验证经典 .gch 流程、跨主机重定向拦截与光功率范围校验。
 func TestZTEONTGCHFlowCrossHostRedirectAndOpticalRangeValidation(t *testing.T) {
 	var loggedOut atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.RawQuery == "_type=loginData&_tag=login_entry":
 			http.NotFound(w, r)
@@ -333,13 +344,13 @@ func TestZTEONTGCHFlowCrossHostRedirectAndOpticalRangeValidation(t *testing.T) {
 
 	// 2. 跨主机重定向拦截（D7）
 	evilHit := atomic.Bool{}
-	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	evilSrv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		evilHit.Store(true)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer evilSrv.Close()
 
-	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	redirSrv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, evilSrv.URL+"/steal", http.StatusFound)
 	}))
 	defer redirSrv.Close()
@@ -442,7 +453,7 @@ func TestZTEONTFailClosedLoginMatrix(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var logins atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				q := r.URL.Query()
 				switch {
 				case r.Method == http.MethodGet && q.Get("_tag") == "login_entry":
@@ -521,7 +532,7 @@ func TestZTEONTFailClosedLoginMatrix(t *testing.T) {
 	for _, tc := range gchFailClosedCases {
 		t.Run(tc.name, func(t *testing.T) {
 			var logins atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
 					http.SetCookie(w, &http.Cookie{Name: "SID", Value: "anon-1", Path: "/"})
@@ -563,7 +574,7 @@ func TestZTEONTFailClosedLoginMatrix(t *testing.T) {
 
 	t.Run("lua_wrong_password_rotated_sid_need_refresh", func(t *testing.T) {
 		var logins atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			q := r.URL.Query()
 			switch {
 			case r.Method == http.MethodGet && q.Get("_tag") == "login_entry":
@@ -700,7 +711,7 @@ func TestZTEONTParsingUnitsMultiWANScrubAndLogoutOnTransportError(t *testing.T) 
 
 	// 5. S8：登录 POST 传输断开时依然触发登出 POST
 	var logoutHit atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		switch {
 		case r.Method == http.MethodGet && q.Get("_tag") == "login_entry":
@@ -752,7 +763,7 @@ func TestZTEONTCaptureDirScrubbingAndEndpointStatsLog(t *testing.T) {
 		sentPPPoE  = "CAP_SENTINEL_PPPOE_5543"
 		sentSerial = "CAP_SENTINEL_SERIAL_3324"
 	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		switch {
 		case r.Method == http.MethodGet && q.Get("_tag") == "login_entry":
@@ -862,7 +873,7 @@ func TestZTEONTCaptureDirScrubbingAndEndpointStatsLog(t *testing.T) {
 	// 验证 MaxSessionRequests 仅允许收紧单会话请求预算，并在收紧到 4 时仍预留 1 额度执行 POST / 登出
 	var totalWireReqs atomic.Int32
 	var logoutCalled atomic.Int32
-	srvCap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srvCap := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		totalWireReqs.Add(1)
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
@@ -962,7 +973,7 @@ func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
 				expectedOrigin  string
 				expectedReferer string
 			)
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				if r.Method == http.MethodGet {
 					getPaths = append(getPaths, r.URL.RequestURI())
@@ -1181,7 +1192,7 @@ func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
 	// 3. 所有入口均非登录表单时返回 unsupported_firmware 且 POST 次数严格为 0
 	t.Run("unrecognized_entries_zero_post", func(t *testing.T) {
 		var posts atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost {
 				posts.Add(1)
 			}
@@ -1215,7 +1226,7 @@ func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
 	// 4. 登录 POST 返回 404 或 405 时归类为 unsupported_firmware（覆盖 Lua/XML 与 .gch）
 	for _, code := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
 		t.Run(fmt.Sprintf("gch_login_post_%d_is_unsupported_firmware", code), func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
 					_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
@@ -1248,7 +1259,7 @@ func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
 	t.Run("gch_root_locked_zero_post_and_fail_closed_login_form", func(t *testing.T) {
 		lockedBody := strings.Replace(string(loadFixture(t, "gch_root_sha256_login.html")), "if(0 == 3||0==3)", "if(3 == 3||0==3)", 1)
 		var posts atomic.Int32
-		srvLocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srvLocked := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost {
 				posts.Add(1)
 			}
@@ -1276,7 +1287,7 @@ func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
 		}
 
 		// 登录 POST 后仍返回原登录表单 -> fail-closed 判 auth_failed
-		srvReject := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srvReject := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/" && r.URL.RawQuery == "" {
 				_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
 				return
@@ -1328,7 +1339,7 @@ var Code = "305";
 			expectedOrigin  string
 			expectedReferer string
 		)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
 				http.SetCookie(w, &http.Cookie{Name: "GCH_PRE", Value: "SANDBOX_GCH_PRE", Path: "/"})
@@ -1463,7 +1474,7 @@ func TestZTEONTReviewONT5RootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
 
 		// 反向测试：经 whitelistedClient.do 发送被禁止表单时必须在发包前拒绝（服务端收到 0 请求）
 		var wireHits atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			wireHits.Add(1)
 			w.WriteHeader(http.StatusOK)
 		}))
@@ -1505,7 +1516,7 @@ func TestZTEONTReviewONT5RootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
 			logoutBody  string
 			logoutRef   string
 		)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw, _ := io.ReadAll(r.Body)
 			mu.Lock()
 			wireSeq = append(wireSeq, r.Method+" "+r.URL.RequestURI())
@@ -1599,7 +1610,7 @@ func TestZTEONTReviewONT5RootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
 			getReferers []string
 			loggedOut   bool
 		)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw, _ := io.ReadAll(r.Body)
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
@@ -1687,7 +1698,7 @@ func TestZTEONTReviewONT5RootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
 			loginAttempted atomic.Bool
 			logoutBody     atomic.Value
 		)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
 				_, _ = w.Write(loadFixture(t, "gch_root_sha256_login.html"))
@@ -1740,7 +1751,7 @@ func TestZTEONTReviewONT5RootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
 			targetHit atomic.Bool
 			loggedOut atomic.Bool
 		)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw, _ := io.ReadAll(r.Body)
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
@@ -1832,7 +1843,7 @@ func TestZTEONTReviewA4UnicomRedirectAndCaptureScrubbing(t *testing.T) {
 			}
 		}
 		var hits atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			hits.Add(1)
 			w.WriteHeader(http.StatusOK)
 		}))
@@ -1852,7 +1863,7 @@ func TestZTEONTReviewA4UnicomRedirectAndCaptureScrubbing(t *testing.T) {
 
 	// 2. 各种非法跳转至 /unicom.html 的反向测试（带 query、非 302、非 POST /menu.gch 来源、跨主机）
 	t.Run("unicom_redirect_negative_cases", func(t *testing.T) {
-		evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		evilSrv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		}))
 		defer evilSrv.Close()
@@ -1876,7 +1887,7 @@ func TestZTEONTReviewA4UnicomRedirectAndCaptureScrubbing(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				var unicomHits atomic.Int32
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					raw, _ := io.ReadAll(r.Body)
 					switch {
 					case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
@@ -1957,7 +1968,7 @@ func TestZTEONTReviewA4UnicomRedirectAndCaptureScrubbing(t *testing.T) {
 <a href="getpage.gch?pid=1002&nextpage=status_dev_info_t.gch">设备信息</a>
 </body></html>`
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw, _ := io.ReadAll(r.Body)
 			mu.Lock()
 			wireSeq = append(wireSeq, r.Method+" "+r.URL.RequestURI())
@@ -2121,7 +2132,7 @@ func TestZTEONTReviewA5TemplateFrameAndRedirectDiagnostics(t *testing.T) {
 		}
 
 		var hits atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			hits.Add(1)
 			w.WriteHeader(http.StatusOK)
 		}))
@@ -2148,7 +2159,7 @@ func TestZTEONTReviewA5TemplateFrameAndRedirectDiagnostics(t *testing.T) {
 			templateHits atomic.Int32
 			menuMode     atomic.Int32 // 0: direct 200; 1: 302->unicom(500); 2: 302->unicom(200)
 		)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw, _ := io.ReadAll(r.Body)
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
@@ -2277,7 +2288,7 @@ func TestZTEONTReviewA5TemplateFrameAndRedirectDiagnostics(t *testing.T) {
 			t.Fatalf("encode GB18030 fixture: %v", err)
 		}
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.UserAgent() != "ohmynet/1.0" {
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -2418,7 +2429,7 @@ func TestZTEONTReviewA5TemplateFrameAndRedirectDiagnostics(t *testing.T) {
 	// 4. 预算用尽中止的重定向同样统一落盘无值 0600 诊断头
 	t.Run("budget_exceeded_redirect_writes_diagnostic_capture", func(t *testing.T) {
 		var rootHits atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/" {
 				rootHits.Add(1)
 				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "SANDBOX_BUDGET_COOKIE", Path: "/"})
@@ -2474,13 +2485,13 @@ func TestZTEONTReviewA5TemplateFrameAndRedirectDiagnostics(t *testing.T) {
 	// 5. 登出返回跨主机 302 时同样不跟进且诊断头绝不记录外域主机或 query 值
 	t.Run("logout_cross_host_302_no_follow_and_redacts_location", func(t *testing.T) {
 		var evilHits atomic.Int32
-		evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		evilSrv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			evilHits.Add(1)
 			w.WriteHeader(http.StatusOK)
 		}))
 		defer evilSrv.Close()
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, evilSrv.URL+"/steal?secret=DO_NOT_LEAK", http.StatusFound)
 		}))
 		defer srv.Close()
@@ -2551,7 +2562,7 @@ func TestZTEONTReviewA6TemplateStatusPagesAndWANWhitelist(t *testing.T) {
 		}
 
 		var getpageHits atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw, _ := io.ReadAll(r.Body)
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
@@ -2735,7 +2746,7 @@ func TestZTEONTReviewA6TemplateStatusPagesAndWANWhitelist(t *testing.T) {
 			wireSeq     []string
 			getpageRefs map[string]string = make(map[string]string)
 		)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.UserAgent() != "ohmynet/1.0" {
 				// 忽略宿主环境本机端口探测器（非 ohmynet 客户端请求），保持单测确定性。
 				w.WriteHeader(http.StatusNoContent)
@@ -2903,7 +2914,7 @@ func TestZTEONTReviewA6TemplateStatusPagesAndWANWhitelist(t *testing.T) {
 			wanHits   atomic.Int32
 			loggedOut atomic.Bool
 		)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw, _ := io.ReadAll(r.Body)
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
@@ -3063,7 +3074,7 @@ func TestZTEONTUnicomRealSchemaParsingAndEntityScrubbing(t *testing.T) {
 // 3. 登录未确认，或即便下发/轮换了会话 Cookie 但首个状态页即被拒绝重定向回登录页，一律 fail-closed 归类为 auth_failed。
 func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testing.T) {
 	t.Run("lua_confirmed_parsed_optical_then_displaced", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			q := r.URL.Query()
 			switch {
 			case r.Method == http.MethodGet && q.Get("_tag") == "login_entry":
@@ -3107,7 +3118,7 @@ func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testi
 	})
 
 	t.Run("gch_confirmed_parsed_optical_then_redirect_to_login", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
 				_, _ = w.Write([]byte(`<html><form action="/login.gch"><input name="Username"><input name="Password"><input name="Frm_Logintoken" value="42"></form></html>`))
@@ -3147,7 +3158,7 @@ func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testi
 	})
 
 	t.Run("gch_no_cookie_unconfirmed_fail_closed", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
 				_, _ = w.Write([]byte(`<html><form action="/login.gch"><input name="Username"><input name="Password"><input name="Frm_Logintoken" value="42"></form></html>`))
@@ -3182,7 +3193,7 @@ func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testi
 	})
 
 	t.Run("gch_prelogin_cookie_wrong_password_fail_closed", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
 				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "prelogin-anon-sid", Path: "/"})
@@ -3219,7 +3230,7 @@ func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testi
 	})
 
 	t.Run("lua_prelogin_cookie_wrong_password_fail_closed", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			q := r.URL.Query()
 			switch {
 			case r.Method == http.MethodGet && q.Get("_tag") == "login_entry":
@@ -3258,7 +3269,7 @@ func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testi
 	})
 
 	t.Run("gch_prelogin_cookie_reemitted_unchanged_fail_closed", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
 				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "prelogin-anon-sid", Path: "/"})
@@ -3296,7 +3307,7 @@ func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testi
 	})
 
 	t.Run("gch_prelogin_cookie_rotated_on_login_parsed_first_page_then_displaced", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
 				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "prelogin-anon-sid", Path: "/"})
@@ -3338,7 +3349,7 @@ func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testi
 	})
 
 	t.Run("gch_unrelated_cookie_never_confirms_session_even_after_first_page", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
 				_, _ = w.Write([]byte(`<html><form action="/login.gch"><input name="Username"><input name="Password"><input name="Frm_Logintoken" value="42"></form></html>`))

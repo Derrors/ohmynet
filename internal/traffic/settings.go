@@ -22,13 +22,11 @@ const (
 	// ModuleName 为流量模块名称（用于审计日志标记）。
 	ModuleName = "traffic"
 
-	minRetentionDays    = 1
-	maxMinuteDays       = 90
-	maxHourlyDays       = 365
-	defaultMMDBSubdir   = "geoip"
-	trafficDBFilename   = "traffic.db"
-	wsTicketTTLSeconds  = 30
-	maxPendingWSTickets = 1000
+	minRetentionDays  = 1
+	maxMinuteDays     = 90
+	maxHourlyDays     = 365
+	defaultMMDBSubdir = "geoip"
+	trafficDBFilename = "traffic.db"
 )
 
 var (

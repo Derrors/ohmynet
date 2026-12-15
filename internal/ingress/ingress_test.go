@@ -32,10 +32,10 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"github.com/coder/websocket"
 	proxyproto "github.com/pires/go-proxyproto"
 )
@@ -72,14 +72,7 @@ func (b *syncBuffer) String() string {
 func setupIngressTestEnv(t *testing.T, adminAddr string) (*ingressTestEnv, *syncBuffer) {
 	t.Helper()
 	dir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	app := pbtest.NewAppAt(t, dir)
 
 	auditSvc := audit.NewService(app, nil)
 	keyBytes := make([]byte, secret.MasterKeySize)
@@ -772,14 +765,7 @@ func TestIngressAdminUIProtectionAndSettingsValidation(t *testing.T) {
 // 4. 超过 5 分钟 TTL 后缓存自动失效并重新校验。
 func TestIngressBasicAuthHMACCacheAndInvalidation(t *testing.T) {
 	dir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	app := pbtest.NewAppAt(t, dir)
 
 	auditSvc := audit.NewService(app, nil)
 	keyBytes := make([]byte, secret.MasterKeySize)
@@ -944,14 +930,7 @@ func TestIngressBasicAuthHMACCacheAndInvalidation(t *testing.T) {
 // 2. 即使不重新调用 ReloadCertificates，只要当前时间超过证书 NotAfter，GetCertificate 立即拒绝握手。
 func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
 	dir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	app := pbtest.NewAppAt(t, dir)
 
 	auditSvc := audit.NewService(app, nil)
 	keyBytes := make([]byte, secret.MasterKeySize)

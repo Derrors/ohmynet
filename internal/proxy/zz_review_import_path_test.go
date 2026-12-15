@@ -11,6 +11,7 @@ import (
 
 // 探针：local_file provider 的 path 可以指向配置目录之外（相对 ../ 、绝对路径、经由目录符号链接）。
 func TestZZReviewImportLocalPathEscape(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, mode := range []string{"dotdot", "abs", "dirsymlink"} {
 		h := newTestProxyHarness(t, "mixed-port: 7890\n")

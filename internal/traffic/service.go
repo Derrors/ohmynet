@@ -2,6 +2,7 @@ package traffic
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
@@ -59,6 +61,7 @@ type ServiceConfig struct {
 	FlushInterval        time.Duration
 	FlushMaxBufferSize   int
 	InboundFlushInterval time.Duration
+	QueryTimeout         time.Duration
 	FaviconOptions       *FaviconProxyOptions
 }
 
@@ -120,11 +123,14 @@ type Service struct {
 	flushInterval        time.Duration
 	flushMaxBufferSize   int
 	inboundFlushInterval time.Duration
+	queryTimeout         time.Duration
 
 	inboundMu        sync.RWMutex
 	inboundRouteSrc  InboundRouteDrainSource
 	inboundTunnelSrc InboundTunnelDrainSource
 	inboundLabels    InboundLabelResolver
+	inboundFlushMu   sync.Mutex
+	inboundPending   *inboundPendingBuffer
 
 	inboundRunner schedule.Runner
 
@@ -145,10 +151,14 @@ type Service struct {
 	stopped    bool
 	collectors map[string]*collector.Collector
 
-	// instLocksMu 保护按实例维度的读写锁（M1）：
-	// 写路径在 tx.Commit() 与清空 RealtimeStore 期间持写锁；查询在「读 DB + 读 RealtimeStore」全程持读锁。
-	instLocksMu sync.Mutex
-	instLocks   map[string]*sync.RWMutex
+	// commitStatesMu 保护按实例维度的无锁乐观提交代状态表：
+	// 写路径在 tx.Commit() 与清空 RealtimeStore 期间递增提交代为奇数（永不等待读者），
+	// 查询路径通过只读 WAL 事务 + RealtimeStore 零拷贝读锁视图校验提交代一致，彻底消除读写锁反转。
+	commitStatesMu        sync.Mutex
+	commitStates          map[string]*instanceCommitState
+	afterReadTxPinHook    func(instanceID string, attempt int)
+	afterRealtimePinHook  func(instanceID string, attempt int)
+	consistentReadRetries atomic.Int64
 
 	// ownDomainsMu 缓存当前已启用 Exposure 的自有服务域名集合（M3d §3 / M6），
 	// 通过代计数器防并发失效回填旧值，并附 5 分钟兜底 TTL。
@@ -160,7 +170,71 @@ type Service struct {
 	ownDomainsExpiresAt time.Time
 }
 
-const ownDomainsCacheTTL = 5 * time.Minute
+const (
+	ownDomainsCacheTTL = 5 * time.Minute
+
+	// DefaultQueryTimeout 为所有只读流量查询的统一默认超时时间，防止慢查询或死等拖垮只读连接池。
+	DefaultQueryTimeout = 10 * time.Second
+
+	// maxConsistentReadRetries 为乐观一致性读在持续遇到并发提交时的最大重试次数。
+	maxConsistentReadRetries = 16
+)
+
+// ErrConsistentReadExhausted 表示乐观一致性读在连续遇到并发提交窗口后达到最大重试上限。
+var ErrConsistentReadExhausted = errors.New("consistent traffic snapshot retry limit exceeded")
+
+// instanceCommitState 跟踪单个实例的「数据库提交 + 实时增量清空」边界世代（seqlock 语义）。
+// gen 为偶数表示静止态，奇数表示正在执行 tx.Commit() 与 RealtimeStore 清理；
+// 写路径仅通过 seqMu 串行自身，从不等待任何读者，从而彻底消除与写队列之间的锁反转。
+type instanceCommitState struct {
+	seqMu  sync.Mutex
+	gen    atomic.Uint64
+	waitMu sync.Mutex
+	waitCh chan struct{}
+}
+
+func (st *instanceCommitState) beginCommit() func() {
+	st.seqMu.Lock()
+	st.waitMu.Lock()
+	if st.waitCh == nil {
+		st.waitCh = make(chan struct{})
+	}
+	st.waitMu.Unlock()
+	st.gen.Add(1) // 变为奇数：标记提交窗口开启
+
+	return func() {
+		st.gen.Add(1) // 变为下一个偶数：标记提交与实时清理均已完成
+		st.waitMu.Lock()
+		ch := st.waitCh
+		st.waitCh = nil
+		st.waitMu.Unlock()
+		if ch != nil {
+			close(ch)
+		}
+		st.seqMu.Unlock()
+	}
+}
+
+func (st *instanceCommitState) waitCommitDone(ctx context.Context) error {
+	st.waitMu.Lock()
+	if st.gen.Load()&1 == 0 {
+		st.waitMu.Unlock()
+		return nil
+	}
+	ch := st.waitCh
+	if ch == nil {
+		ch = make(chan struct{})
+		st.waitCh = ch
+	}
+	st.waitMu.Unlock()
+
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 func (s *Service) nowTime() time.Time {
 	if s.clock != nil {
@@ -242,29 +316,118 @@ func (s *Service) annotateOwnServiceDomains(ctx context.Context, list []realtime
 	}
 }
 
-func (s *Service) instanceLock(instanceID string) *sync.RWMutex {
-	s.instLocksMu.Lock()
-	mu, ok := s.instLocks[instanceID]
+func (s *Service) instanceCommitState(instanceID string) *instanceCommitState {
+	s.commitStatesMu.Lock()
+	st, ok := s.commitStates[instanceID]
 	if !ok {
-		mu = &sync.RWMutex{}
-		s.instLocks[instanceID] = mu
+		st = &instanceCommitState{}
+		s.commitStates[instanceID] = st
 	}
-	s.instLocksMu.Unlock()
-	return mu
+	s.commitStatesMu.Unlock()
+	return st
 }
 
-// LockInstanceRead 获取指定实例的查询一致性读锁并返回解锁函数。
-func (s *Service) LockInstanceRead(instanceID string) func() {
-	mu := s.instanceLock(instanceID)
-	mu.RLock()
-	return mu.RUnlock
+// BeginInstanceCommit 标记指定实例进入「事务提交 + 清空实时增量」原子边界并返回结束函数。
+// 该操作仅与同实例其他提交串行，绝不等待任何只读查询。
+func (s *Service) BeginInstanceCommit(instanceID string) func() {
+	return s.instanceCommitState(instanceID).beginCommit()
 }
 
-// LockInstanceWrite 获取指定实例的刷盘提交一致性写锁并返回解锁函数。
-func (s *Service) LockInstanceWrite(instanceID string) func() {
-	mu := s.instanceLock(instanceID)
-	mu.Lock()
-	return mu.Unlock
+func (s *Service) withQueryTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := s.queryTimeout
+	if timeout <= 0 {
+		timeout = DefaultQueryTimeout
+	}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= timeout {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+func (s *Service) withReadTx(ctx context.Context, fn func(qCtx context.Context, txRepo *query.Repository) error) error {
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+	tx, err := s.db.ReadDB().BeginTx(qCtx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return fn(qCtx, s.repo.WithReadTx(tx))
+}
+
+// withConsistentRead 在不阻塞任何刷盘写入的前提下，获取指定实例在 SQLite WAL 只读事务
+// 与 RealtimeStore 内存视图之间严格一致的读视图；读事务在 fn 返回后立即释放。
+// 代数核对在 WAL 钉住后拿到实时读锁时立即执行并绑定零拷贝 epoch，因此后续 SQL 查询耗时
+// 与并发刷盘互不干扰；仅在 WAL 钉住到获取实时读锁的极短窗口内遇到提交才重试（最多 16 次）。
+func (s *Service) withConsistentRead(
+	ctx context.Context,
+	instanceID string,
+	includeRT bool,
+	fn func(qCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error,
+) error {
+	if !includeRT {
+		return s.withReadTx(ctx, func(qCtx context.Context, txRepo *query.Repository) error {
+			return fn(qCtx, txRepo, nil)
+		})
+	}
+
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+	st := s.instanceCommitState(instanceID)
+
+	for attempt := 0; attempt < maxConsistentReadRetries; attempt++ {
+		if err := qCtx.Err(); err != nil {
+			return err
+		}
+		gen1 := st.gen.Load()
+		for gen1&1 == 1 {
+			if err := st.waitCommitDone(qCtx); err != nil {
+				return err
+			}
+			gen1 = st.gen.Load()
+		}
+
+		tx, err := s.db.ReadDB().BeginTx(qCtx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return err
+		}
+		// 访问真实表以在 SQLite WAL 模式下立即锁定当前只读快照的 read-mark。
+		var metaKey string
+		if err := tx.QueryRowContext(qCtx, `SELECT key FROM traffic_meta LIMIT 1`).Scan(&metaKey); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			_ = tx.Rollback()
+			return err
+		}
+
+		if hook := s.afterReadTxPinHook; hook != nil {
+			hook(instanceID, attempt)
+		}
+
+		var gen2 uint64
+		pinned, ok := s.realtime.PinInstance(instanceID, func() bool {
+			gen2 = st.gen.Load()
+			return gen2 == gen1
+		})
+		if !ok {
+			_ = tx.Rollback()
+			// WAL 钉住到获取实时读锁的极短窗口内发生了提交，丢弃空事务并在提交结束后立即重试（不浪费任何 SQL）。
+			s.consistentReadRetries.Add(1)
+			if gen2&1 == 1 {
+				if err := st.waitCommitDone(qCtx); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+
+		if hook := s.afterRealtimePinHook; hook != nil {
+			hook(instanceID, attempt)
+		}
+
+		err = fn(qCtx, s.repo.WithReadTx(tx), &pinned)
+		_ = tx.Rollback()
+		return err
+	}
+	return fmt.Errorf("%w after %d attempts", ErrConsistentReadExhausted, maxConsistentReadRetries)
 }
 
 // NewService 初始化流量服务及其内部组件（打开独立的 traffic.db 并完成迁移）。
@@ -372,6 +535,8 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		flushInterval:        cfg.FlushInterval,
 		flushMaxBufferSize:   cfg.FlushMaxBufferSize,
 		inboundFlushInterval: cfg.InboundFlushInterval,
+		queryTimeout:         cfg.QueryTimeout,
+		inboundPending:       newInboundPendingBuffer(0, clock, logger),
 		db:                   db,
 		writer:               w,
 		realtime:             rtStore,
@@ -381,7 +546,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		favicon:              newFaviconProxy(favOpts),
 		settings:             initialSettings,
 		collectors:           make(map[string]*collector.Collector),
-		instLocks:            make(map[string]*sync.RWMutex),
+		commitStates:         make(map[string]*instanceCommitState),
 	}
 	svc.ws = newWSServer(svc)
 
@@ -517,9 +682,9 @@ func (s *Service) syncInstanceCollector(inst mihomo.InstanceDTO) {
 		GeoLookup:  geoLookupAdapter{svc: s.geo},
 		CommitLock: func() func() {
 			waitStart := time.Now()
-			unlock := s.LockInstanceWrite(instID)
+			done := s.BeginInstanceCommit(instID)
 			s.writer.RecordLockWait(time.Since(waitStart))
-			return unlock
+			return done
 		},
 		OnTrafficUpdate:    s.ws.NotifyTrafficUpdate,
 		Logger:             s.logger,
@@ -553,10 +718,10 @@ func (s *Service) handleInstanceBeforeDelete(ctx context.Context, instanceID str
 		}
 	}
 
-	// 3. 清理该实例的一致性读写锁条目（R2 S6；在途读请求仍持有本地指针，解锁无影响）。
-	s.instLocksMu.Lock()
-	delete(s.instLocks, instanceID)
-	s.instLocksMu.Unlock()
+	// 3. 清理该实例的提交代状态条目（在途查询仍持有本地指针，完成时无影响）。
+	s.commitStatesMu.Lock()
+	delete(s.commitStates, instanceID)
+	s.commitStatesMu.Unlock()
 	return nil
 }
 
@@ -800,71 +965,83 @@ func (s *Service) trackedConnectionsCount(instanceID string) int {
 
 // GetSummary 查询单实例概览统计并合并实时内存增量。
 func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr query.TimeRange) (realtime.StatsSummary, error) {
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(inst.ID)
-		defer unlock()
-	}
+	var (
+		sum         query.SummaryTotals
+		topDomains  []realtime.DomainStats
+		topIPs      []realtime.IPStats
+		proxyStats  []realtime.ProxyStats
+		ruleStats   []realtime.RuleStats
+		hourlyStats []realtime.HourlyStats
+		todayUp     int64
+		todayDown   int64
+	)
 
-	sum, err := s.repo.GetSummary(ctx, inst.ID, tr.Start, tr.End)
-	if err != nil {
+	if err := s.withConsistentRead(qCtx, inst.ID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		dbSum, err := txRepo.GetSummary(txCtx, inst.ID, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		dbTopDomains, err := txRepo.GetTopDomainsLight(txCtx, inst.ID, 10, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		dbTopIPs, err := txRepo.GetTopIPsLight(txCtx, inst.ID, 10, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		dbProxyStats, err := txRepo.GetProxyStats(txCtx, inst.ID, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		dbRuleStats, err := txRepo.GetRuleStats(txCtx, inst.ID, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		// hourlyStats 与 neko-master stats.service.ts:277 保持一致，直接读取落库小时统计（不合并未刷盘内存增量）。
+		dbHourlyStats, err := txRepo.GetHourlyStats(txCtx, inst.ID, 24, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		dbTodayUp, dbTodayDown, err := txRepo.GetTrafficInRange(txCtx, inst.ID, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+
+		if includeRT && rt != nil {
+			now := s.clock()
+			rt.WithRead(func(v *realtime.InstanceView) {
+				up, down, conns := v.SummaryDelta()
+				dbSum.TotalUpload += up
+				dbSum.TotalDownload += down
+				dbSum.TotalConnections += conns
+				dbTopDomains = v.MergeDomains(dbTopDomains, 10)
+				dbTopIPs = v.MergeIPs(dbTopIPs, 10)
+				dbProxyStats = mergeProxyStatsFirstHop(v.MergeProxies(dbProxyStats))
+				dbRuleStats = v.MergeRules(dbRuleStats)
+				dUp, dDown := v.TodayDelta(now)
+				dbTodayUp += dUp
+				dbTodayDown += dDown
+			})
+			dbTopIPs = txRepo.PopulateGeoIPs(txCtx, dbTopIPs)
+		}
+
+		sum = dbSum
+		topDomains = dbTopDomains
+		topIPs = dbTopIPs
+		proxyStats = dbProxyStats
+		ruleStats = dbRuleStats
+		hourlyStats = dbHourlyStats
+		todayUp = dbTodayUp
+		todayDown = dbTodayDown
+		return nil
+	}); err != nil {
 		return realtime.StatsSummary{}, err
 	}
-	if includeRT {
-		up, down, conns := s.realtime.SummaryDelta(inst.ID)
-		sum.TotalUpload += up
-		sum.TotalDownload += down
-		sum.TotalConnections += conns
-	}
-
-	topDomains, err := s.repo.GetTopDomainsLight(ctx, inst.ID, 10, tr.Start, tr.End)
-	if err != nil {
-		return realtime.StatsSummary{}, err
-	}
-	if includeRT {
-		topDomains = s.realtime.MergeDomains(inst.ID, topDomains, 10)
-	}
-	s.annotateOwnServiceDomains(ctx, topDomains)
-
-	topIPs, err := s.repo.GetTopIPsLight(ctx, inst.ID, 10, tr.Start, tr.End)
-	if err != nil {
-		return realtime.StatsSummary{}, err
-	}
-	if includeRT {
-		topIPs = s.repo.PopulateGeoIPs(ctx, s.realtime.MergeIPs(inst.ID, topIPs, 10))
-	}
-
-	proxyStats, err := s.repo.GetProxyStats(ctx, inst.ID, tr.Start, tr.End)
-	if err != nil {
-		return realtime.StatsSummary{}, err
-	}
-	if includeRT {
-		proxyStats = mergeProxyStatsFirstHop(s.realtime.MergeProxies(inst.ID, proxyStats))
-	}
-
-	ruleStats, err := s.repo.GetRuleStats(ctx, inst.ID, tr.Start, tr.End)
-	if err != nil {
-		return realtime.StatsSummary{}, err
-	}
-	if includeRT {
-		ruleStats = s.realtime.MergeRules(inst.ID, ruleStats)
-	}
-
-	// hourlyStats 与 neko-master stats.service.ts:277 保持一致，直接读取落库小时统计（不合并未刷盘内存增量）。
-	hourlyStats, err := s.repo.GetHourlyStats(ctx, inst.ID, 24, tr.Start, tr.End)
-	if err != nil {
-		return realtime.StatsSummary{}, err
-	}
-
-	todayUp, todayDown, err := s.repo.GetTrafficInRange(ctx, inst.ID, tr.Start, tr.End)
-	if err != nil {
-		return realtime.StatsSummary{}, err
-	}
-	if includeRT {
-		dUp, dDown := s.realtime.TodayDelta(inst.ID, s.clock())
-		todayUp += dUp
-		todayDown += dDown
-	}
+	s.annotateOwnServiceDomains(qCtx, topDomains)
 
 	return realtime.StatsSummary{
 		Instance: &realtime.InstanceSummaryInfo{
@@ -893,18 +1070,32 @@ func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr q
 
 // GetGlobalSummary 查询所有实例的全局流量汇总（与 neko-master stats.service.ts:464 一致，直接读库不合并实时增量）。
 func (s *Service) GetGlobalSummary(ctx context.Context) (realtime.GlobalSummary, error) {
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
 	instCount := 0
 	if s.mihomo != nil {
-		if list, err := s.mihomo.ListInstances(ctx); err == nil {
+		if list, err := s.mihomo.ListInstances(qCtx); err == nil {
 			instCount = len(list)
 		}
 	}
-	return s.repo.GetGlobalSummary(ctx, instCount)
+	var out realtime.GlobalSummary
+	if err := s.withReadTx(qCtx, func(txCtx context.Context, txRepo *query.Repository) error {
+		var err error
+		out, err = txRepo.GetGlobalSummary(txCtx, instCount)
+		return err
+	}); err != nil {
+		return realtime.GlobalSummary{}, err
+	}
+	return out, nil
 }
 
-// GetDomainsPaginated 分页查询域名统计并按需合并实时增量（对齐 neko-master stats.service.ts:470-490，B1；M3d 新增 own_service 标注与过滤）。
+// GetDomainsPaginated 分页查询域名统计并按需合并实时增量（对齐 neko-master stats.service.ts:470-490；支持 own_service 标注与过滤）。
 func (s *Service) GetDomainsPaginated(ctx context.Context, instanceID string, tr query.TimeRange, opts realtime.PageOptions) (realtime.PaginatedDomainStats, error) {
-	ownSet := s.getOwnDomains(ctx)
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
+	ownSet := s.getOwnDomains(qCtx)
 	if opts.OwnServiceOnly {
 		if len(ownSet) == 0 {
 			return realtime.PaginatedDomainStats{Data: []realtime.DomainStats{}, Total: 0}, nil
@@ -913,17 +1104,22 @@ func (s *Service) GetDomainsPaginated(ctx context.Context, instanceID string, tr
 	}
 
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-	}
-	dbRes, err := s.repo.GetDomainStatsPaginated(ctx, instanceID, opts, tr.Start, tr.End)
-	if err != nil {
+	var res realtime.PaginatedDomainStats
+	if err := s.withConsistentRead(qCtx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		dbRes, err := txRepo.GetDomainStatsPaginated(txCtx, instanceID, opts, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		if includeRT && rt != nil {
+			rt.WithRead(func(v *realtime.InstanceView) {
+				res = v.MergeDomainsPage(dbRes, opts)
+			})
+			return nil
+		}
+		res = dbRes
+		return nil
+	}); err != nil {
 		return realtime.PaginatedDomainStats{Data: []realtime.DomainStats{}}, err
-	}
-	res := dbRes
-	if includeRT {
-		res = s.realtime.MergeDomainsPage(instanceID, dbRes, opts)
 	}
 	if len(ownSet) > 0 {
 		for i := range res.Data {
@@ -934,183 +1130,266 @@ func (s *Service) GetDomainsPaginated(ctx context.Context, instanceID string, tr
 	return res, nil
 }
 
-// GetIPsPaginated 分页查询目标 IP 统计并按需合并实时增量与 GeoIP 缓存（对齐 neko-master stats.service.ts:537-557，B1）。
+// GetIPsPaginated 分页查询目标 IP 统计并按需合并实时增量与 GeoIP 缓存（对齐 neko-master stats.service.ts:537-557）。
 func (s *Service) GetIPsPaginated(ctx context.Context, instanceID string, tr query.TimeRange, opts realtime.PageOptions) (realtime.PaginatedIPStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-	}
-	dbRes, err := s.repo.GetIPStatsPaginated(ctx, instanceID, opts, tr.Start, tr.End)
-	if err != nil {
+	var out realtime.PaginatedIPStats
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		dbRes, err := txRepo.GetIPStatsPaginated(txCtx, instanceID, opts, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		if includeRT && rt != nil {
+			var merged realtime.PaginatedIPStats
+			rt.WithRead(func(v *realtime.InstanceView) {
+				merged = v.MergeIPsPage(dbRes, opts)
+			})
+			merged.Data = txRepo.PopulateGeoIPs(txCtx, merged.Data)
+			out = merged
+			return nil
+		}
+		out = dbRes
+		return nil
+	}); err != nil {
 		return realtime.PaginatedIPStats{Data: []realtime.IPStats{}}, err
 	}
-	if includeRT {
-		merged := s.realtime.MergeIPsPage(instanceID, dbRes, opts)
-		merged.Data = s.repo.PopulateGeoIPs(ctx, merged.Data)
-		return merged, nil
-	}
-	return dbRes, nil
+	return out, nil
 }
 
 // GetProxyStats 查询代理统计并按首跳合并实时增量。
 func (s *Service) GetProxyStats(ctx context.Context, instanceID string, tr query.TimeRange) ([]realtime.ProxyStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-	}
-	base, err := s.repo.GetProxyStats(ctx, instanceID, tr.Start, tr.End)
-	if err != nil {
+	var out []realtime.ProxyStats
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		base, err := txRepo.GetProxyStats(txCtx, instanceID, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		if includeRT && rt != nil {
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = mergeProxyStatsFirstHop(v.MergeProxies(base))
+			})
+			return nil
+		}
+		out = base
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	if includeRT {
-		return mergeProxyStatsFirstHop(s.realtime.MergeProxies(instanceID, base)), nil
-	}
-	return base, nil
+	return out, nil
 }
 
 // GetProxyDomains 查询某代理链下域名排行并合并实时增量。
 func (s *Service) GetProxyDomains(ctx context.Context, instanceID, chain string, tr query.TimeRange, limit int) ([]realtime.DomainStats, error) {
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-	}
-	base, err := s.repo.GetProxyDomains(ctx, instanceID, chain, limit, tr.Start, tr.End)
-	if err != nil {
+	var out []realtime.DomainStats
+	if err := s.withConsistentRead(qCtx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		base, err := txRepo.GetProxyDomains(txCtx, instanceID, chain, limit, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		if includeRT && rt != nil {
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = v.MergeProxyDomains(chain, base, limit)
+			})
+			return nil
+		}
+		out = base
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	if includeRT {
-		base = s.realtime.MergeProxyDomains(instanceID, chain, base, limit)
-	}
-	s.annotateOwnServiceDomains(ctx, base)
-	return base, nil
+	s.annotateOwnServiceDomains(qCtx, out)
+	return out, nil
 }
 
 // GetProxyIPs 查询某代理链下 IP 排行并合并实时增量。
 func (s *Service) GetProxyIPs(ctx context.Context, instanceID, chain string, tr query.TimeRange, limit int) ([]realtime.IPStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-	}
-	base, err := s.repo.GetProxyIPs(ctx, instanceID, chain, limit, tr.Start, tr.End)
-	if err != nil {
+	var out []realtime.IPStats
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		base, err := txRepo.GetProxyIPs(txCtx, instanceID, chain, limit, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		if includeRT && rt != nil {
+			var merged []realtime.IPStats
+			rt.WithRead(func(v *realtime.InstanceView) {
+				merged = v.MergeProxyIPs(chain, base, limit)
+			})
+			out = txRepo.PopulateGeoIPs(txCtx, merged)
+			return nil
+		}
+		out = base
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	if includeRT {
-		return s.repo.PopulateGeoIPs(ctx, s.realtime.MergeProxyIPs(instanceID, chain, base, limit)), nil
-	}
-	return base, nil
+	return out, nil
 }
 
 // GetRuleStats 查询规则统计并合并实时增量。
 func (s *Service) GetRuleStats(ctx context.Context, instanceID string, tr query.TimeRange) ([]realtime.RuleStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-	}
-	base, err := s.repo.GetRuleStats(ctx, instanceID, tr.Start, tr.End)
-	if err != nil {
+	var out []realtime.RuleStats
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		base, err := txRepo.GetRuleStats(txCtx, instanceID, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		if includeRT && rt != nil {
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = v.MergeRules(base)
+			})
+			return nil
+		}
+		out = base
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	if includeRT {
-		return s.realtime.MergeRules(instanceID, base), nil
-	}
-	return base, nil
+	return out, nil
 }
 
 // GetRuleDomains 查询某规则下域名排行并合并实时增量。
 func (s *Service) GetRuleDomains(ctx context.Context, instanceID, rule string, tr query.TimeRange, limit int) ([]realtime.DomainStats, error) {
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-	}
-	base, err := s.repo.GetRuleDomains(ctx, instanceID, rule, limit, tr.Start, tr.End)
-	if err != nil {
+	var out []realtime.DomainStats
+	if err := s.withConsistentRead(qCtx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		base, err := txRepo.GetRuleDomains(txCtx, instanceID, rule, limit, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		if includeRT && rt != nil {
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = v.MergeRuleDomains(rule, base, limit)
+			})
+			return nil
+		}
+		out = base
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	if includeRT {
-		base = s.realtime.MergeRuleDomains(instanceID, rule, base, limit)
-	}
-	s.annotateOwnServiceDomains(ctx, base)
-	return base, nil
+	s.annotateOwnServiceDomains(qCtx, out)
+	return out, nil
 }
 
 // GetRuleIPs 查询某规则下 IP 排行并合并实时增量。
 func (s *Service) GetRuleIPs(ctx context.Context, instanceID, rule string, tr query.TimeRange, limit int) ([]realtime.IPStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-	}
-	base, err := s.repo.GetRuleIPs(ctx, instanceID, rule, limit, tr.Start, tr.End)
-	if err != nil {
+	var out []realtime.IPStats
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		base, err := txRepo.GetRuleIPs(txCtx, instanceID, rule, limit, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		if includeRT && rt != nil {
+			var merged []realtime.IPStats
+			rt.WithRead(func(v *realtime.InstanceView) {
+				merged = v.MergeRuleIPs(rule, base, limit)
+			})
+			out = txRepo.PopulateGeoIPs(txCtx, merged)
+			return nil
+		}
+		out = base
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	if includeRT {
-		return s.repo.PopulateGeoIPs(ctx, s.realtime.MergeRuleIPs(instanceID, rule, base, limit)), nil
-	}
-	return base, nil
+	return out, nil
 }
 
 // GetRuleChainFlow 查询单规则链流向图并按需合并实时增量。
 func (s *Service) GetRuleChainFlow(ctx context.Context, instanceID, rule string, tr query.TimeRange) (realtime.RuleChainFlow, error) {
-	var rtRows []realtime.RuleChainRow
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-		rtRows = s.realtime.RuleChainDeltas(instanceID)
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	var out realtime.RuleChainFlow
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		var rtRows []realtime.RuleChainRow
+		if includeRT && rt != nil {
+			rt.WithRead(func(v *realtime.InstanceView) {
+				rtRows = v.RuleChainDeltas()
+			})
+		}
+		var err error
+		out, err = txRepo.GetRuleChainFlow(txCtx, instanceID, rule, tr.Start, tr.End, rtRows)
+		return err
+	}); err != nil {
+		return realtime.RuleChainFlow{}, err
 	}
-	return s.repo.GetRuleChainFlow(ctx, instanceID, rule, tr.Start, tr.End, rtRows)
+	return out, nil
 }
 
 // GetAllRuleChainFlows 查询全量规则链流向 DAG 并按需合并实时增量。
 func (s *Service) GetAllRuleChainFlows(ctx context.Context, instanceID string, tr query.TimeRange) (realtime.RuleChainFlowAll, error) {
-	var rtRows []realtime.RuleChainRow
-	if s.repo.Router().ShouldIncludeRealtime(tr) {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-		rtRows = s.realtime.RuleChainDeltas(instanceID)
+	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	var out realtime.RuleChainFlowAll
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		var rtRows []realtime.RuleChainRow
+		if includeRT && rt != nil {
+			rt.WithRead(func(v *realtime.InstanceView) {
+				rtRows = v.RuleChainDeltas()
+			})
+		}
+		var err error
+		out, err = txRepo.GetAllRuleChainFlows(txCtx, instanceID, tr.Start, tr.End, rtRows)
+		return err
+	}); err != nil {
+		return realtime.RuleChainFlowAll{}, err
 	}
-	return s.repo.GetAllRuleChainFlows(ctx, instanceID, tr.Start, tr.End, rtRows)
+	return out, nil
 }
 
 // GetCountryStats 查询国家/地区流量统计并合并实时增量。
 func (s *Service) GetCountryStats(ctx context.Context, instanceID string, tr query.TimeRange, limit int) ([]realtime.CountryStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-	}
-	base, err := s.repo.GetCountryStats(ctx, instanceID, limit, tr.Start, tr.End)
-	if err != nil {
+	var out []realtime.CountryStats
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		base, err := txRepo.GetCountryStats(txCtx, instanceID, limit, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		if includeRT && rt != nil {
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = v.MergeCountries(base, limit)
+			})
+			return nil
+		}
+		out = base
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	if includeRT {
-		return s.realtime.MergeCountries(instanceID, base, limit), nil
-	}
-	return base, nil
+	return out, nil
 }
 
 // GetDeviceStats 查询设备流量统计并合并实时增量。
 func (s *Service) GetDeviceStats(ctx context.Context, instanceID string, tr query.TimeRange, limit int) ([]realtime.DeviceStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-	}
-	base, err := s.repo.GetDevices(ctx, instanceID, limit, tr.Start, tr.End)
-	if err != nil {
+	var out []realtime.DeviceStats
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		base, err := txRepo.GetDevices(txCtx, instanceID, limit, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		if includeRT && rt != nil {
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = v.MergeDevices(base, limit)
+			})
+			return nil
+		}
+		out = base
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	if includeRT {
-		return s.realtime.MergeDevices(instanceID, base, limit), nil
-	}
-	return base, nil
+	return out, nil
 }
 
 // RecentSourceIPs 返回最近 window 时间窗口内所有已启用 mihomo 实例上观测到的去重源 IP 列表（M5 D10 / §3.1 #4）。
@@ -1160,45 +1439,70 @@ func (s *Service) RecentSourceIPs(ctx context.Context, window time.Duration) ([]
 
 // GetDeviceDomains 查询指定设备的域名排行并合并实时增量。
 func (s *Service) GetDeviceDomains(ctx context.Context, instanceID, sourceIP string, tr query.TimeRange, limit int) ([]realtime.DomainStats, error) {
+	qCtx, cancel := s.withQueryTimeout(ctx)
+	defer cancel()
+
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-	}
-	base, err := s.repo.GetDeviceDomains(ctx, instanceID, sourceIP, limit, tr.Start, tr.End)
-	if err != nil {
+	var out []realtime.DomainStats
+	if err := s.withConsistentRead(qCtx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		base, err := txRepo.GetDeviceDomains(txCtx, instanceID, sourceIP, limit, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		if includeRT && rt != nil {
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = v.MergeDeviceDomains(sourceIP, base, limit)
+			})
+			return nil
+		}
+		out = base
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	if includeRT {
-		base = s.realtime.MergeDeviceDomains(instanceID, sourceIP, base, limit)
-	}
-	s.annotateOwnServiceDomains(ctx, base)
-	return base, nil
+	s.annotateOwnServiceDomains(qCtx, out)
+	return out, nil
 }
 
 // GetDeviceIPs 查询指定设备的 IP 排行并合并实时增量。
 func (s *Service) GetDeviceIPs(ctx context.Context, instanceID, sourceIP string, tr query.TimeRange, limit int) ([]realtime.IPStats, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-	}
-	base, err := s.repo.GetDeviceIPs(ctx, instanceID, sourceIP, limit, tr.Start, tr.End)
-	if err != nil {
+	var out []realtime.IPStats
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		base, err := txRepo.GetDeviceIPs(txCtx, instanceID, sourceIP, limit, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		if includeRT && rt != nil {
+			var merged []realtime.IPStats
+			rt.WithRead(func(v *realtime.InstanceView) {
+				merged = v.MergeDeviceIPs(sourceIP, base, limit)
+			})
+			out = txRepo.PopulateGeoIPs(txCtx, merged)
+			return nil
+		}
+		out = base
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	if includeRT {
-		return s.repo.PopulateGeoIPs(ctx, s.realtime.MergeDeviceIPs(instanceID, sourceIP, base, limit)), nil
-	}
-	return base, nil
+	return out, nil
 }
 
 // GetHourlyStats 查询小时统计（与 neko-master stats.service.ts:1428 一致，直接读库）。
 func (s *Service) GetHourlyStats(ctx context.Context, instanceID string, tr query.TimeRange, hours int) ([]realtime.HourlyStats, error) {
-	return s.repo.GetHourlyStats(ctx, instanceID, hours, tr.Start, tr.End)
+	var out []realtime.HourlyStats
+	if err := s.withReadTx(ctx, func(txCtx context.Context, txRepo *query.Repository) error {
+		var err error
+		out, err = txRepo.GetHourlyStats(txCtx, instanceID, hours, tr.Start, tr.End)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
-// RevokeUser 断开指定用户的全部活跃流量 WebSocket 连接并作废其所有未消费票据（B3）。
+// RevokeUser 断开指定用户的全部活跃流量 WebSocket 连接并作废其所有未消费票据。
 func (s *Service) RevokeUser(userID string) int {
 	if s == nil || s.ws == nil {
 		return 0
@@ -1206,7 +1510,7 @@ func (s *Service) RevokeUser(userID string) int {
 	return s.ws.RevokeUser(userID)
 }
 
-// RevokeUserIfTokenKeyChanged 仅断开并作废与当前用户 tokenKey 不匹配的旧会话 WS 与票据（B3）。
+// RevokeUserIfTokenKeyChanged 仅断开并作废与当前用户 tokenKey 不匹配的旧会话 WS 与票据。
 func (s *Service) RevokeUserIfTokenKeyChanged(userID, currentTokenKey string) int {
 	if s == nil || s.ws == nil {
 		return 0
@@ -1217,18 +1521,25 @@ func (s *Service) RevokeUserIfTokenKeyChanged(userID, currentTokenKey string) in
 // GetTrafficTrend 查询原始粒度流量趋势并合并实时增量。
 func (s *Service) GetTrafficTrend(ctx context.Context, instanceID string, tr query.TimeRange, minutes int) ([]realtime.TrafficTrendPoint, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-	}
-	base, err := s.repo.GetTrafficTrend(ctx, instanceID, minutes, tr.Start, tr.End)
-	if err != nil {
+	var out []realtime.TrafficTrendPoint
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		base, err := txRepo.GetTrafficTrend(txCtx, instanceID, minutes, tr.Start, tr.End)
+		if err != nil {
+			return err
+		}
+		if includeRT && rt != nil {
+			nowMS := s.clock().UTC().UnixMilli()
+			rt.WithRead(func(v *realtime.InstanceView) {
+				out = v.MergeTrend(base, minutes, 1, nowMS, 0)
+			})
+			return nil
+		}
+		out = base
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	if includeRT {
-		return s.realtime.MergeTrend(instanceID, base, minutes, 1, s.clock().UTC().UnixMilli(), 0), nil
-	}
-	return base, nil
+	return out, nil
 }
 
 // GetTrafficTrendAggregated 查询分桶聚合流量趋势；当实际分桶与请求分桶不同（如超过分钟保留期自动升档至 60m）
@@ -1242,17 +1553,26 @@ func (s *Service) GetTrafficTrendAggregated(
 	tzOffsetMinutes int,
 ) ([]realtime.TrafficTrendPoint, error) {
 	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
-	if includeRT {
-		unlock := s.LockInstanceRead(instanceID)
-		defer unlock()
-	}
-	base, effectiveBucket, err := s.repo.GetTrafficTrendAggregated(ctx, instanceID, minutes, bucketMinutes, tr.Start, tr.End, tzOffsetMinutes)
-	if err != nil {
+	var (
+		points          []realtime.TrafficTrendPoint
+		effectiveBucket int
+	)
+	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
+		base, effBucket, err := txRepo.GetTrafficTrendAggregated(txCtx, instanceID, minutes, bucketMinutes, tr.Start, tr.End, tzOffsetMinutes)
+		if err != nil {
+			return err
+		}
+		if includeRT && rt != nil {
+			nowMS := s.clock().UTC().UnixMilli()
+			rt.WithRead(func(v *realtime.InstanceView) {
+				base = v.MergeTrend(base, minutes, effBucket, nowMS, tzOffsetMinutes)
+			})
+		}
+		points = base
+		effectiveBucket = effBucket
+		return nil
+	}); err != nil {
 		return nil, err
-	}
-	points := base
-	if includeRT {
-		points = s.realtime.MergeTrend(instanceID, base, minutes, effectiveBucket, s.clock().UTC().UnixMilli(), tzOffsetMinutes)
 	}
 	if effectiveBucket != bucketMinutes {
 		out := make([]realtime.TrafficTrendPoint, len(points))

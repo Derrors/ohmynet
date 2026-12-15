@@ -30,6 +30,7 @@ func (s *Service) handleListDeviceSubscriptions(e *core.RequestEvent) error {
 	if err != nil {
 		return s.writeError(e, err)
 	}
+	res.ViaIngress = s.isViaIngressRequest(e.Request)
 	return e.JSON(http.StatusOK, res)
 }
 

@@ -7,7 +7,11 @@ ohmynet 提供两种功能完全一致的部署方式：
 | **`install.sh`（原生二进制 + systemd 系统服务）** | Debian / Ubuntu / 常规 Linux 主机与 NAS | `sudo ohmynet update apply`（Ed25519 签名自更新，支持自动回滚） |
 | **Docker Compose（`network_mode: host`）** | 习惯容器化运维的 NAS / Linux 主机 | 更换 `ghcr.io/derrors/ohmynet:<version>` 镜像标签并重建容器 |
 
-> 安全默认：两种部署方式默认均仅监听 `127.0.0.1:8787`。如需监听局域网地址（例如 `192.168.1.10:8787`），首次初始化时必须凭 `setup.token` 完成管理员创建，详见「[首次设置保护](#3-首次设置保护setuptoken)」。
+> 安全默认：两种部署方式默认均仅监听 `127.0.0.1:8787`。**默认仅监听 `127.0.0.1` 时按设备订阅 `/sub/{token}` 不可用**（`/sub` 仅接受局域网设备直连，且会拒绝本机回环或经 ingress/反代转发的请求）；如需在局域网内使用管理界面或 `/sub` 设备订阅，请将控制面监听绑定到局域网地址（例如 `192.168.1.10:8787`），首次初始化时必须凭 `setup.token` 完成管理员创建，详见「[首次设置保护](#3-首次设置保护setuptoken)」。
+>
+> 容器网络与 `/sub` 提示：**需要使用按设备订阅 `/sub` 时，请使用本项目自带的 `network_mode: host` Docker Compose 或 `install.sh` 原生安装**。若自行改用 Docker 桥接网络，虽然经宿主机转发的连接（如 `docker-proxy`、hairpin、宿主机上的反向代理）会以默认网关地址出现并被 `/sub` 拒绝，但**同一桥接网络内的其他容器在拓扑上与局域网设备无法区分，会被当作局域网对端放行**；若其中有转发公网流量的反向代理，直连限制将随之失效。在 LXC 或容器独立网络命名空间（命名空间内无非虚拟网卡）中，直连上联口（`veth`/`macvlan`/`ipvlan`）在 `/sub` 中视为物理口，但其 IPv4/IPv6 默认网关一律拒绝；另外，WireGuard 等以 `/32` 地址接入并经路由到达的私网对端会按私网规则放行，如需限制请通过宿主防火墙或路由策略自行把控。
+>
+> 实时流与反代提示：ohmynet 控制面的 WebSocket / SSE 同源校验以服务端实际协议为准，不信任外部 `X-Forwarded-Proto`。**若在 ohmynet 前方套用外部 TLS 反向代理（外部终止 TLS 后以 HTTP 转发），实时流量推送、控制台日志与隧道日志流将被同源校验拒绝**；如需经 HTTPS 访问控制面，请使用内置 `ingress` 模块。
 
 ---
 
@@ -72,7 +76,7 @@ sudo sh /path/to/release/install.sh \
 
 ### 1.5 服务加固与托管 mihomo 配置目录授权
 
-`ohmynet.service` 以非 root 系统用户 `ohmynet` 运行，启用了 `NoNewPrivileges=yes`、`ProtectSystem=strict`、`ProtectHome=read-only`、`PrivateTmp=yes`、`PrivateDevices=yes` 等加固选项，并仅授予 `CAP_NET_BIND_SERVICE`（不需要 `CAP_NET_RAW` 或 `NET_ADMIN`）。默认情况下，服务仅对 `/var/lib/ohmynet` 拥有写权限。
+`ohmynet.service` 以非 root 系统用户 `ohmynet` 运行，启用了 `NoNewPrivileges=yes`、`ProtectSystem=strict`、`ProtectHome=read-only`、`PrivateTmp=yes`、`PrivateDevices=yes` 等加固选项，并仅授予 `CAP_NET_BIND_SERVICE`（不需要 `CAP_NET_RAW` 或 `NET_ADMIN`）。默认情况下，服务仅对 `/var/lib/ohmynet` 拥有写权限。单元显式配置了 `TimeoutStopSec=60s`（不依赖不同发行版的默认超时），以完整覆盖停机阶段的 Exposure 关停回滚（最长 35 秒）、实时流并发关闭以及 `traffic.db` 最终刷盘。
 
 `install.sh` 不会修改 mihomo 的任何文件或权限。如果您在 ohmynet 中启用了「托管 mihomo 配置」功能，需要手工完成以下两步授权：
 
@@ -105,6 +109,14 @@ sudo systemctl daemon-reload
 sudo systemctl restart ohmynet.service
 ```
 
+> 维护子命令提示：`superuser` 等 PocketBase 管理子命令同样持有数据目录独占锁，**执行前必须先停止主服务**。在 systemd 部署下请务必以 `ohmynet` 系统用户身份执行，避免在 `/var/lib/ohmynet/pb_data` 下留下 `root` 属主的文件导致服务重启后无法写入：
+>
+> ```bash
+> sudo systemctl stop ohmynet
+> sudo -u ohmynet /usr/local/bin/ohmynet superuser upsert admin@example.com '<strong-password>' --dir /var/lib/ohmynet
+> sudo systemctl start ohmynet
+> ```
+
 ---
 
 ## 2. 方式二：Docker Compose（`network_mode: host`）
@@ -129,6 +141,7 @@ services:
     container_name: ohmynet
     network_mode: host
     restart: unless-stopped
+    stop_grace_period: 60s
     read_only: true
     cap_drop:
       - ALL
@@ -152,6 +165,10 @@ services:
 ```bash
 docker compose up -d
 ```
+
+> 停机宽限期说明：Compose 模板中显式设置了 `stop_grace_period: 60s`（Docker 默认仅 10 秒）。ohmynet 在收到 `SIGTERM` 后需按依赖顺序完成在途 Exposure 关停回滚（最长 35 秒）、并发关闭活跃 WebSocket/SSE 流以及 `traffic.db` 最终刷盘；若保持默认 10 秒，回滚与刷盘可能被 `SIGKILL` 截断。请勿将该值下调至 45 秒以下。
+>
+> 维护子命令提示：`superuser` 等 PocketBase 管理子命令同样持有数据目录独占锁，**执行前必须先停止主服务**。在 Docker Compose 部署下，切勿对运行中的容器执行 `docker exec`（会因锁冲突失败），应先停止容器再用一次性容器执行：`docker compose stop ohmynet && docker compose run --rm ohmynet superuser upsert <email> '<password>' --dir /app/data && docker compose up -d`。
 
 ### 2.2 关于容器内低端口（`< 1024`）监听与 `ENTRYPOINT` 要求
 

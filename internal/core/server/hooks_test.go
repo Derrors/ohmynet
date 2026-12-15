@@ -15,6 +15,7 @@ import (
 // TestONTConfigurePasswordUpdateWithHooksDoesNotDeadlock 验证在真实组合根钩子注册后，
 // 已配置光猫适配器再次保存新密码不会因写锁与密钥更新钩子重入而死锁，且后续设备写入操作保持畅通。
 func TestONTConfigurePasswordUpdateWithHooksDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
 	_, svcs, _ := setupServerTestEnv(t)
 	ctx := context.Background()
 
@@ -102,6 +103,7 @@ func TestONTConfigurePasswordUpdateWithHooksDoesNotDeadlock(t *testing.T) {
 // 2. 密钥更新钩子按 kind（含变更前后的旧/新 kind）精准分发，更新无关 kind 不会触发设备模块扫描与变更；
 // 3. 当设备密钥发生更新或 kind 由/向 device 变更时，才触发光猫暂停解除。
 func TestSecretHooksDispatchByKindWithoutReentrancyBlock(t *testing.T) {
+	t.Parallel()
 	app, svcs, _ := setupServerTestEnv(t)
 	ctx := context.Background()
 

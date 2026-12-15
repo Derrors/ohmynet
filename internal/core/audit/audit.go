@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -103,8 +104,9 @@ type Recorder interface {
 
 // Service 实现审计日志的持久化、不可变保护和查询。
 type Service struct {
-	app    core.App
-	logger *slog.Logger
+	app       core.App
+	logger    *slog.Logger
+	redactKey []byte
 }
 
 // NewService 创建审计服务实例。
@@ -113,9 +115,18 @@ func NewService(app core.App, logger *slog.Logger) *Service {
 		logger = slog.Default()
 	}
 	return &Service{
-		app:    app,
-		logger: logger,
+		app:       app,
+		logger:    logger,
+		redactKey: redact.DefaultHMACKey(),
 	}
+}
+
+// SetRedactKey 注入安装级脱敏 HMAC 密钥（用于审计详情兜底脱敏）。
+func (s *Service) SetRedactKey(key []byte) {
+	if len(key) == 0 {
+		return
+	}
+	s.redactKey = append([]byte(nil), key...)
 }
 
 // RegisterHooks 注册集合请求钩子，禁止通过 API 修改或删除审计日志（包括 superuser）。
@@ -150,16 +161,17 @@ func (s *Service) Record(_ context.Context, ev Event) error {
 		actor = SystemActor("unknown")
 	}
 
-	detail := ev.Detail
-	if detail == nil {
-		detail = map[string]any{}
+	detail := redact.AuditDetailWithKey(s.redactKey, ev.Detail)
+	target := ev.Target
+	if target != "" && !redact.IsPublicURL(target) {
+		target = redact.TextWithKey(s.redactKey, target)
 	}
 
 	rec := core.NewRecord(col)
 	rec.Set("time", ts)
 	rec.Set("actor", actor)
 	rec.Set("action", ev.Action)
-	rec.Set("target", ev.Target)
+	rec.Set("target", target)
 	rec.Set("result", result)
 	rec.Set("detail", detail)
 	rec.Set("ip", ev.IP)

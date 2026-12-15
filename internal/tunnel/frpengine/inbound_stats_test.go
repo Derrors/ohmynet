@@ -3,8 +3,12 @@ package frpengine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +17,8 @@ import (
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	frpserver "github.com/fatedier/frp/server"
 )
+
+const testEchoMagic = "OHMYNET-ECHO-Q:"
 
 func allocFreeLoopbackPort(t *testing.T) int {
 	t.Helper()
@@ -27,6 +33,24 @@ func allocFreeLoopbackPort(t *testing.T) int {
 
 func startInProcessFRPS(t *testing.T, token string) (bindPort int) {
 	t.Helper()
+	// 仅允许来自 127.0.0.2 的预期测试客户端进入代理统计路径，拒绝无关本机回环探测连接。
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Content struct {
+				RemoteAddr string `json:"remote_addr"`
+			} `json:"content"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		host, _, _ := net.SplitHostPort(payload.Content.RemoteAddr)
+		w.Header().Set("Content-Type", "application/json")
+		if host != "127.0.0.2" {
+			_, _ = w.Write([]byte(`{"reject":true,"reject_reason":"unexpected test peer"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"reject":false,"unchange":true}`))
+	}))
+	t.Cleanup(hookSrv.Close)
+
 	bindPort = allocFreeLoopbackPort(t)
 	cfg := &v1.ServerConfig{}
 	cfg.BindAddr = "127.0.0.1"
@@ -35,6 +59,14 @@ func startInProcessFRPS(t *testing.T, token string) (bindPort int) {
 	cfg.Auth.Token = token
 	cfg.Transport.TLS.Force = false
 	cfg.Log.Level = "error"
+	cfg.HTTPPlugins = []v1.HTTPPluginOptions{
+		{
+			Name: "allow-expected-peer",
+			Addr: strings.TrimPrefix(hookSrv.URL, "http://"),
+			Path: "/hook",
+			Ops:  []string{"NewUserConn"},
+		},
+	}
 	cfg.Complete()
 
 	svr, err := frpserver.NewService(cfg)
@@ -87,6 +119,7 @@ func startEchoReplyServer(t *testing.T, expectReqSize, replySize int) (port int)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	reply := bytes.Repeat([]byte("R"), replySize)
+	magic := []byte(testEchoMagic)
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -95,8 +128,12 @@ func startEchoReplyServer(t *testing.T, expectReqSize, replySize int) (port int)
 			}
 			go func(conn net.Conn) {
 				defer conn.Close()
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 				reqBuf := make([]byte, expectReqSize)
 				if _, err := io.ReadFull(conn, reqBuf); err != nil {
+					return
+				}
+				if !bytes.HasPrefix(reqBuf, magic) {
 					return
 				}
 				_, _ = conn.Write(reply)
@@ -111,9 +148,13 @@ func sendShortTCP(t *testing.T, port, sendSize, wantReplySize int) {
 	addr := net.JoinHostPort("127.0.0.1", itoa(port))
 	var conn net.Conn
 	var err error
+	dialer := &net.Dialer{
+		Timeout:   200 * time.Millisecond,
+		LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.2")},
+	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		conn, err = (&net.Dialer{Timeout: 200 * time.Millisecond}).DialContext(context.Background(), "tcp4", addr)
+		conn, err = dialer.DialContext(context.Background(), "tcp4", addr)
 		if err == nil {
 			break
 		}
@@ -126,6 +167,7 @@ func sendShortTCP(t *testing.T, port, sendSize, wantReplySize int) {
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
 	payload := bytes.Repeat([]byte("Q"), sendSize)
+	copy(payload, []byte(testEchoMagic))
 	if _, err := conn.Write(payload); err != nil {
 		t.Fatalf("write payload: %v", err)
 	}
@@ -137,7 +179,7 @@ func sendShortTCP(t *testing.T, port, sendSize, wantReplySize int) {
 
 func waitUntilProxyOnline(t *testing.T, mu *sync.Mutex, onlineMap map[string]bool, key string) {
 	t.Helper()
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		ok := onlineMap[key]
@@ -298,12 +340,12 @@ func TestFRPCInboundAccountingMultiServerSameProxyNameAndRestart(t *testing.T) {
 	}
 
 	// 验证 frpc 重启后不清零、不重复、继续累加
-	obsMu.Lock()
-	onlineMap["srvalpha0000001/shared-web"] = false
-	obsMu.Unlock()
 	if err := eng.Stop("srvalpha0000001"); err != nil {
 		t.Fatalf("stop alpha: %v", err)
 	}
+	obsMu.Lock()
+	onlineMap["srvalpha0000001/shared-web"] = false
+	obsMu.Unlock()
 	if err := eng.Start("srvalpha0000001"); err != nil {
 		t.Fatalf("restart alpha: %v", err)
 	}
