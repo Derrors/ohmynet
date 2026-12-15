@@ -245,6 +245,28 @@ func cleanupRestoreJournalTmp(dataDir string) error {
 	return nil
 }
 
+// cleanupLeftoverRestoreStages 在无 journal 且已确认不存在非空 .pre-restore 孤儿备份时，
+// 安全清理残留的 .pb_data.restore-stage 与 .traffic.restore-stage 暂存拷贝目录，避免长期占用整份数据空间。
+func cleanupLeftoverRestoreStages(dataDir string) error {
+	removed := false
+	for _, name := range []string{".pb_data.restore-stage", ".traffic.restore-stage"} {
+		p := filepath.Join(dataDir, name)
+		if !fileExists(p) {
+			continue
+		}
+		if err := os.RemoveAll(p); err != nil {
+			return fmt.Errorf("remove stale restore staging dir %s: %w", p, err)
+		}
+		removed = true
+	}
+	if removed {
+		if err := fsyncDir(dataDir); err != nil {
+			return fmt.Errorf("fsync data dir after removing restore staging dirs: %w", err)
+		}
+	}
+	return nil
+}
+
 // RecoverRestoreJournal 获取数据目录独占锁并恢复任何因崩溃残留的快照切换现场。
 func RecoverRestoreJournal(dataDir string, logger *slog.Logger) error {
 	if strings.TrimSpace(dataDir) == "" {
@@ -274,7 +296,10 @@ func RecoverRestoreJournalLocked(dataDir string, logger *slog.Logger) error {
 			if orphanErr := CheckOrphanPreRestoreBackups(dataDir); orphanErr != nil {
 				return orphanErr
 			}
-			return cleanupRestoreJournalTmp(dataDir)
+			if err := cleanupRestoreJournalTmp(dataDir); err != nil {
+				return err
+			}
+			return cleanupLeftoverRestoreStages(dataDir)
 		}
 		return fmt.Errorf("read restore journal %s: %w (inspect %s before starting)", journalPath, err, dataDir)
 	}
@@ -773,6 +798,9 @@ func RestoreSnapshot(dataDir, snapshotID string) error {
 func restoreSnapshotLocked(dataDir, snapshotID string) (RestoreOutcome, error) {
 	// 入口先恢复任何因上一次崩溃遗留的恢复日志，绝不覆盖或删除未恢复的 .pre-restore 备份。
 	if err := RecoverRestoreJournalLocked(dataDir, nil); err != nil {
+		if HasRestoreJournal(dataDir) {
+			return RestoreDataStateUnknown, fmt.Errorf("recover pending restore journal before restore: %w", err)
+		}
 		return RestoreDataUnchanged, fmt.Errorf("recover pending restore journal before restore: %w", err)
 	}
 

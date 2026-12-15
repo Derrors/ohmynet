@@ -109,6 +109,7 @@ make build
 - **首次初始化令牌**：首次启动仅在 `<dir>/setup.token`（权限 `0600`）生成一次性令牌，**绝不打印到日志**；所有请求（含回环地址）创建首个管理员时均须提供该令牌。
 - **最小权限加固**：非 root（`ohmynet` / `1000:1000`）运行，仅授予 `CAP_NET_BIND_SERVICE`（用于 `ingress` 绑定 80/443）。生产 `Dockerfile` 镜像内零 setuid/setgid 文件，配合 `no-new-privileges:true` 与 exec 形式 `ENTRYPOINT`。
 - **容器桥接网络（`-p`）**：若不使用 `network_mode: host`，请显式传入 `serve --http 0.0.0.0:8787 --dir /app/data`。
+- **外部 TLS 反向代理限制**：WebSocket / SSE 同源校验以服务端实际协议为准，不信任外部 `X-Forwarded-Proto`。若在 ohmynet 前套用外部 TLS 终止反代（以 HTTP 转发），实时流量推送、控制台日志与隧道日志流会被同源校验拒绝；如需 HTTPS 访问控制面，请使用内置 `ingress` 模块（详见 [docs/deploy.md](docs/deploy.md)）。
 - **签名自更新**：systemd 部署可直接执行 `sudo ohmynet update check` / `sudo ohmynet update apply`（或启用 `ohmynet-update.timer`），失败自动原子回滚二进制与数据快照。
 - **VPS 伴生节点（`ohmynet-agent`）**：需要 `frp` 穿透或公网入站探测时，参见 [docs/agent.md](docs/agent.md) 在 VPS 上部署内嵌 `frps` 的加固容器或 systemd 服务。
 - 完整安装、托管 `mihomo` 权限配置、备份、回滚与卸载见 [docs/deploy.md](docs/deploy.md)。
@@ -170,7 +171,7 @@ cat ./data/setup.token
 | `ohmynet update check \| apply \| status` | 检查、验签并执行自更新或回滚（root / systemd） |
 | `ohmynet mcp [--server URL] [--token-file PATH]` | 启动无状态只读 MCP stdio 薄桥供 AI 客户端连接 |
 | `ohmynet traffic import-neko --from <stats.db>` | 从静态拷贝的 `neko-master` 数据库导入历史流量 |
-| `ohmynet superuser upsert <email> <password>` | PocketBase 超级管理员维护命令 |
+| `ohmynet superuser upsert <email> <password>` | PocketBase 超级管理员维护命令（**执行前须先停止服务**；Docker Compose 部署须先停容器再执行 `docker compose run --rm ohmynet superuser upsert ... --dir /app/data`，运行中容器内 `docker exec` 会因数据目录锁失败） |
 | `ohmynet-agent serve --data /data --listen 0.0.0.0:9443` | 启动 VPS 端伴生守护进程（内嵌 `frps`） |
 
 ## 文档

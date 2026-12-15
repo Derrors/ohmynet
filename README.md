@@ -109,6 +109,7 @@ make build
 - **First-run setup token:** On first boot, `ohmynet` writes a one-time token to `<dir>/setup.token` (`0600`) and **never logs it**. Every request — including loopback — must supply this token to create the first admin account.
 - **Least privilege:** Runs as non-root (`ohmynet` / `1000:1000`) with only `CAP_NET_BIND_SERVICE` (for ingress ports 80/443). The production `Dockerfile` ships zero setuid/setgid binaries and runs with `no-new-privileges:true` and an exec-form `ENTRYPOINT`.
 - **Bridge networking (`-p`):** If you map ports with Docker bridge mode instead of `network_mode: host`, pass `serve --http 0.0.0.0:8787 --dir /app/data`.
+- **External TLS reverse proxy:** WebSocket and SSE same-origin checks use the server's actual transport scheme and ignore external `X-Forwarded-Proto`. Placing an external TLS-terminating reverse proxy in front of HTTP `ohmynet` causes real-time streams (traffic WS, console logs, tunnel logs) to be rejected; use the built-in `ingress` module for HTTPS access (see [docs/deploy.md](docs/deploy.md)).
 - **Signed self-updates:** On systemd installs, run `sudo ohmynet update check` / `sudo ohmynet update apply` (or enable `ohmynet-update.timer`). Failed upgrades roll back both binary and SQLite data atomically.
 - **VPS companion (`ohmynet-agent`):** See [docs/agent.md](docs/agent.md) for deploying the optional VPS node (`alpine:3.24` container or systemd) with embedded `frps`.
 - Full deployment, `mihomo` drop-in permissions, backup, and uninstall guide: [docs/deploy.md](docs/deploy.md).
@@ -170,7 +171,7 @@ All 15 tools are **strictly read-only**: they query stored snapshots without tri
 | `ohmynet update check \| apply \| status` | Verify Ed25519 manifests and apply/rollback signed updates (root, systemd) |
 | `ohmynet mcp [--server URL] [--token-file PATH]` | Run the stateless read-only MCP stdio bridge for AI clients |
 | `ohmynet traffic import-neko --from <stats.db>` | Import historical traffic from a copied `neko-master` database |
-| `ohmynet superuser upsert <email> <password>` | PocketBase superuser maintenance |
+| `ohmynet superuser upsert <email> <password>` | PocketBase superuser maintenance (**stop the service first**; on Docker Compose, stop the container and run `docker compose run --rm ohmynet superuser upsert ... --dir /app/data` instead of `docker exec`) |
 | `ohmynet-agent serve --data /data --listen 0.0.0.0:9443` | Run the optional VPS companion daemon with embedded `frps` |
 
 ## Documentation

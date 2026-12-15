@@ -157,6 +157,8 @@ docker compose up -d
 ```
 
 > 停机宽限期说明：Compose 模板中显式设置了 `stop_grace_period: 60s`（Docker 默认仅 10 秒）。ohmynet 在收到 `SIGTERM` 后需按依赖顺序完成在途 Exposure 关停回滚（最长 35 秒）、并发关闭活跃 WebSocket/SSE 流以及 `traffic.db` 最终刷盘；若保持默认 10 秒，回滚与刷盘可能被 `SIGKILL` 截断。请勿将该值下调至 45 秒以下。
+>
+> 维护子命令提示：`superuser` 等 PocketBase 管理子命令同样持有数据目录独占锁，**执行前必须先停止主服务**。在 Docker Compose 部署下，切勿对运行中的容器执行 `docker exec`（会因锁冲突失败），应先停止容器再用一次性容器执行：`docker compose stop ohmynet && docker compose run --rm ohmynet superuser upsert <email> '<password>' --dir /app/data && docker compose up -d`。
 
 ### 2.2 关于容器内低端口（`< 1024`）监听与 `ENTRYPOINT` 要求
 

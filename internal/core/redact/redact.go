@@ -9,11 +9,16 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
+	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -286,10 +291,16 @@ const maxAuditRedactDepth = 32
 
 const unserializableAuditPlaceholder = "[unserializable]"
 
-// AuditDetailWithKey 先将审计 Detail 做 JSON 归一（覆盖嵌套 map/slice 与任意结构体），
+type auditVisitKey struct {
+	ptr uintptr
+	typ reflect.Type
+}
+
+// AuditDetailWithKey 先在顶层做一次 JSON 归一（覆盖嵌套 map/slice 与任意结构体），
 // 再递归对字符串值执行统一脱敏（URL 凭据与查询参数、PEM、token 等）并对敏感键下的标量值遮蔽。
-// 当部分字段无法 JSON 序列化（如 NaN/Inf、chan、func、循环引用）时，逐键递归归一并仅将不可序列化的单个值
-// 替换为不透明占位符，严禁退化为 fmt.Sprint 原值输出。
+// 当部分字段无法 JSON 序列化（如 NaN/Inf、chan、func、循环引用）时，改为单趟逐键反射遍历，
+// 按当前递归路径检测 map/slice/pointer 循环引用并将不可序列化的单个值替换为不透明占位符，
+// 严禁逐层重复 json.Marshal 或退化为 fmt.Sprint 原值输出。
 func AuditDetailWithKey(key []byte, detail map[string]any) map[string]any {
 	if len(detail) == 0 {
 		return map[string]any{}
@@ -301,37 +312,186 @@ func AuditDetailWithKey(key []byte, detail map[string]any) map[string]any {
 		}
 		return map[string]any{}
 	}
+	visiting := make(map[auditVisitKey]struct{})
+	if rv := reflect.ValueOf(detail); rv.Kind() == reflect.Map && !rv.IsNil() {
+		vk := auditVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		visiting[vk] = struct{}{}
+		defer delete(visiting, vk)
+	}
 	out := make(map[string]any, len(detail))
 	for k, v := range detail {
-		out[k] = normalizeAndRedactAuditEntry(key, v, isAuditSensitiveValueKey(k), 0)
+		out[k] = normalizeAndRedactAuditEntry(key, v, isAuditSensitiveValueKey(k), 1, visiting)
 	}
 	return out
 }
 
-func normalizeAndRedactAuditEntry(key []byte, v any, forceRedact bool, depth int) any {
+func normalizeAndRedactAuditEntry(key []byte, v any, forceRedact bool, depth int, visiting map[auditVisitKey]struct{}) any {
+	if v == nil {
+		return nil
+	}
 	if depth >= maxAuditRedactDepth {
 		return unserializableAuditPlaceholder
 	}
-	if norm, ok := NormalizeJSONValue(v); ok {
-		return redactAuditValue(key, norm, forceRedact)
-	}
-	switch x := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(x))
-		for k, val := range x {
-			childForce := forceRedact || isAuditSensitiveValueKey(k)
-			out[k] = normalizeAndRedactAuditEntry(key, val, childForce, depth+1)
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Interface:
+		if rv.IsNil() {
+			return nil
+		}
+		return normalizeAndRedactAuditEntry(key, rv.Elem().Interface(), forceRedact, depth, visiting)
+
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return nil
+		}
+		vk := auditVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if _, seen := visiting[vk]; seen {
+			return unserializableAuditPlaceholder
+		}
+		visiting[vk] = struct{}{}
+		defer delete(visiting, vk)
+		if tm, ok := v.(encoding.TextMarshaler); ok {
+			b, err := tm.MarshalText()
+			if err != nil {
+				return unserializableAuditPlaceholder
+			}
+			return redactAuditValue(key, string(b), forceRedact)
+		}
+		return normalizeAndRedactAuditEntry(key, rv.Elem().Interface(), forceRedact, depth+1, visiting)
+
+	case reflect.Map:
+		if rv.IsNil() {
+			return nil
+		}
+		vk := auditVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if _, seen := visiting[vk]; seen {
+			return unserializableAuditPlaceholder
+		}
+		visiting[vk] = struct{}{}
+		defer delete(visiting, vk)
+
+		out := make(map[string]any, rv.Len())
+		iter := rv.MapRange()
+		for iter.Next() {
+			kStr, ok := auditMapKeyString(iter.Key())
+			if !ok {
+				return unserializableAuditPlaceholder
+			}
+			childForce := forceRedact || isAuditSensitiveValueKey(kStr)
+			out[kStr] = normalizeAndRedactAuditEntry(key, iter.Value().Interface(), childForce, depth+1, visiting)
 		}
 		return out
-	case []any:
-		out := make([]any, len(x))
-		for i, item := range x {
-			out[i] = normalizeAndRedactAuditEntry(key, item, forceRedact, depth+1)
+
+	case reflect.Slice:
+		if rv.IsNil() {
+			return nil
+		}
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			return redactAuditValue(key, base64.StdEncoding.EncodeToString(rv.Bytes()), forceRedact)
+		}
+		if rv.Len() > 0 {
+			vk := auditVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+			if _, seen := visiting[vk]; seen {
+				return unserializableAuditPlaceholder
+			}
+			visiting[vk] = struct{}{}
+			defer delete(visiting, vk)
+		}
+		out := make([]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			out[i] = normalizeAndRedactAuditEntry(key, rv.Index(i).Interface(), forceRedact, depth+1, visiting)
 		}
 		return out
+
+	case reflect.Array:
+		out := make([]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			out[i] = normalizeAndRedactAuditEntry(key, rv.Index(i).Interface(), forceRedact, depth+1, visiting)
+		}
+		return out
+
+	case reflect.String:
+		return redactAuditValue(key, rv.String(), forceRedact)
+
+	case reflect.Bool:
+		return redactAuditValue(key, rv.Bool(), forceRedact)
+
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return redactAuditValue(key, rv.Int(), forceRedact)
+
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return redactAuditValue(key, rv.Uint(), forceRedact)
+
+	case reflect.Float32, reflect.Float64:
+		f := rv.Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return unserializableAuditPlaceholder
+		}
+		return redactAuditValue(key, f, forceRedact)
+
+	case reflect.Struct:
+		if tm, ok := v.(encoding.TextMarshaler); ok {
+			b, err := tm.MarshalText()
+			if err != nil {
+				return unserializableAuditPlaceholder
+			}
+			return redactAuditValue(key, string(b), forceRedact)
+		}
+		rt := rv.Type()
+		out := make(map[string]any, rt.NumField())
+		for i := 0; i < rt.NumField(); i++ {
+			sf := rt.Field(i)
+			if !sf.IsExported() {
+				continue
+			}
+			name, skip := auditStructFieldName(sf)
+			if skip {
+				continue
+			}
+			childForce := forceRedact || isAuditSensitiveValueKey(name)
+			out[name] = normalizeAndRedactAuditEntry(key, rv.Field(i).Interface(), childForce, depth+1, visiting)
+		}
+		return out
+
 	default:
 		return unserializableAuditPlaceholder
 	}
+}
+
+func auditMapKeyString(kv reflect.Value) (string, bool) {
+	switch kv.Kind() {
+	case reflect.String:
+		return kv.String(), true
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(kv.Int(), 10), true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return strconv.FormatUint(kv.Uint(), 10), true
+	default:
+		if tm, ok := kv.Interface().(encoding.TextMarshaler); ok {
+			b, err := tm.MarshalText()
+			if err != nil {
+				return "", false
+			}
+			return string(b), true
+		}
+		return "", false
+	}
+}
+
+func auditStructFieldName(sf reflect.StructField) (string, bool) {
+	tag := sf.Tag.Get("json")
+	if tag == "-" {
+		return "", true
+	}
+	if tag != "" {
+		if idx := strings.IndexByte(tag, ','); idx >= 0 {
+			tag = tag[:idx]
+		}
+		if tag != "" {
+			return tag, false
+		}
+	}
+	return sf.Name, false
 }
 
 func redactAuditValue(key []byte, v any, forceRedact bool) any {

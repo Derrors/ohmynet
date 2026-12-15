@@ -77,11 +77,13 @@ func (u *Updater) dataLockTimeout() time.Duration {
 	return defaultDataLockTimeout
 }
 
+const defaultRollbackStopTimeout = 75 * time.Second
+
 func (u *Updater) rollbackStopTimeout() time.Duration {
 	if u.RollbackStopTimeout > 0 {
 		return u.RollbackStopTimeout
 	}
-	return 30 * time.Second
+	return defaultRollbackStopTimeout
 }
 
 func (u *Updater) rollbackStartTimeout() time.Duration {

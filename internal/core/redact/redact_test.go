@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/redact"
 )
@@ -176,4 +177,79 @@ func TestAuditDetailWithKeyHandlesUnserializableValuesWithoutLeakingPlaintext(t 
 			t.Fatalf("expected sibling field preserved, got %v", got["ok"])
 		}
 	})
+}
+
+func TestAuditDetailWithKeyHandlesBranchingCycleWithoutHanging(t *testing.T) {
+	key := redact.DeriveHMACKey([]byte("0123456789abcdef0123456789abcdef"), redact.DomainProxyPreview)
+
+	// 分叉为 2 的循环 map + 循环 slice + 非循环共享子 map（DAG）。
+	branching := map[string]any{
+		"password": "SENTINEL_BRANCH_CYCLE_PASS",
+		"label":    "keep-me",
+	}
+	branching["a"] = branching
+	branching["b"] = branching
+
+	cyclicSlice := make([]any, 2)
+	cyclicSlice[0] = cyclicSlice
+	cyclicSlice[1] = cyclicSlice
+
+	shared := map[string]any{
+		"password": "SENTINEL_SHARED_DAG_PASS",
+		"name":     "shared-node",
+	}
+
+	detail := map[string]any{
+		"branching": branching,
+		"slice":     cyclicSlice,
+		"dag_left":  shared,
+		"dag_right": shared,
+		"ok":        "preserved",
+	}
+
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- redact.AuditDetailWithKey(key, detail)
+	}()
+
+	var got map[string]any
+	select {
+	case got = <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("AuditDetailWithKey hung on branching cyclic map (> 1s)")
+	}
+
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("sanitized detail must be JSON-marshalable: %v", err)
+	}
+	encoded := string(raw)
+	for _, sentinel := range []string{"SENTINEL_BRANCH_CYCLE_PASS", "SENTINEL_SHARED_DAG_PASS"} {
+		if strings.Contains(encoded, sentinel) {
+			t.Fatalf("sentinel %q leaked: %s", sentinel, encoded)
+		}
+	}
+	if got["ok"] != "preserved" {
+		t.Fatalf("expected ok=preserved, got %v", got["ok"])
+	}
+	bm, ok := got["branching"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected branching map, got %T (%v)", got["branching"], got["branching"])
+	}
+	if bm["label"] != "keep-me" || bm["a"] != "[unserializable]" || bm["b"] != "[unserializable]" {
+		t.Fatalf("unexpected sanitized branching map: %+v", bm)
+	}
+	if pw, _ := bm["password"].(string); !strings.HasPrefix(pw, "«redacted:") {
+		t.Fatalf("expected branching password redacted, got %v", bm["password"])
+	}
+	// 非循环共享 DAG 两侧均应保留结构与脱敏，不得被误判为循环。
+	for _, side := range []string{"dag_left", "dag_right"} {
+		sub, ok := got[side].(map[string]any)
+		if !ok || sub["name"] != "shared-node" {
+			t.Fatalf("shared DAG %s should be preserved, got %#v", side, got[side])
+		}
+		if pw, _ := sub["password"].(string); !strings.HasPrefix(pw, "«redacted:") {
+			t.Fatalf("shared DAG %s password not redacted: %v", side, sub["password"])
+		}
+	}
 }

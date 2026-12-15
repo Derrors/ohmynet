@@ -939,3 +939,57 @@ func (m *timeoutCheckingServiceMgr) Start(ctx context.Context) error        { re
 func (m *timeoutCheckingServiceMgr) HealthCheck(context.Context, string, time.Duration) error {
 	return nil
 }
+
+func TestRecoverCleansLeftoverRestoreStageAndReportsUnknownOnCorruptJournal(t *testing.T) {
+	t.Run("cleans_restore_stage_dirs_without_journal_when_no_orphan_backups", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "live")
+		pbStage := filepath.Join(dataDir, ".pb_data.restore-stage")
+		trStage := filepath.Join(dataDir, ".traffic.restore-stage")
+		if err := os.MkdirAll(pbStage, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pbStage, "data.db"), []byte("stage-copy"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(trStage, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(trStage, "traffic.db"), []byte("stage-copy"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := RecoverRestoreJournal(dataDir, nil); err != nil {
+			t.Fatalf("RecoverRestoreJournal: %v", err)
+		}
+		if fileExists(pbStage) || fileExists(trStage) {
+			t.Fatalf("expected leftover restore-stage directories removed, pbStage=%v trStage=%v", fileExists(pbStage), fileExists(trStage))
+		}
+	})
+
+	t.Run("restore_entry_corrupt_journal_returns_state_unknown", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "v1")
+		snap, err := CreateSnapshot(context.Background(), dataDir, "v0.1.0", time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC), func(string) (uint64, error) { return 1 << 30, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dataDir, RestoreJournalFileName), []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		outcome, err := restoreSnapshotLocked(dataDir, snap.ID)
+		if err == nil {
+			t.Fatal("expected corrupt journal error")
+		}
+		if outcome != RestoreDataStateUnknown {
+			t.Fatalf("expected RestoreDataStateUnknown when pending journal remains after recovery failure, got %v", outcome)
+		}
+	})
+
+	t.Run("default_rollback_stop_timeout_covers_systemd_stop_grace_period", func(t *testing.T) {
+		u := &Updater{}
+		if got := u.rollbackStopTimeout(); got < 70*time.Second {
+			t.Fatalf("default rollbackStopTimeout = %v, want >= 70s to exceed TimeoutStopSec=60s with headroom", got)
+		}
+	})
+}
