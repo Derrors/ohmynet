@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	proxyproto "github.com/pires/go-proxyproto"
 )
 
@@ -124,18 +125,19 @@ func (s *Service) buildReverseProxy(targetURL *url.URL, skipVerify bool, stripAu
 			if errors.Is(err, context.Canceled) {
 				return
 			}
+			safePath := redact.SanitizeSubRequestPath(r)
 			if errors.Is(err, ErrAdminUIProtected) {
 				s.logger.Warn("ingress blocked upstream request targeting admin UI at dial time",
 					"host", stripHostPortLower(r.Host),
-					"path", r.URL.Path,
+					"path", safePath,
 				)
 				http.Error(w, "forbidden: upstream targets ohmynet admin UI", http.StatusForbidden)
 				return
 			}
 			s.logger.Warn("ingress upstream proxy error",
 				"host", stripHostPortLower(r.Host),
-				"path", r.URL.Path,
-				"error", err.Error(),
+				"path", safePath,
+				"error", redact.SanitizeSubError(r, err),
 			)
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 		},
@@ -178,13 +180,13 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 				matchedCtr.inflight.Add(-1)
 			}
 			durMs := s.now().Sub(start).Milliseconds()
-			// M3a §4.4：访问日志只记录时间、监听类型、客户端 IP、Host、方法、路径（不含查询串）、状态码、字节数、耗时
+			// 访问日志只记录时间、监听类型、客户端 IP、Host、方法、脱敏后的路径（不含查询串与 /sub/* token）、状态码、字节数、耗时
 			s.accessLogger.Info("ingress access",
 				slog.String("listener", listenerType),
 				slog.String("client_ip", clientIPStr),
 				slog.String("host", reqHost),
 				slog.String("method", r.Method),
-				slog.String("path", r.URL.Path),
+				slog.String("path", redact.SanitizeSubRequestPath(r)),
 				slog.Int("status", status),
 				slog.Int64("bytes", written),
 				slog.Int64("duration_ms", durMs),
