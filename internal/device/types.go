@@ -30,6 +30,12 @@ const (
 	ObsSourcePTR      = "ptr"
 	ObsSourceTraffic  = "traffic"
 
+	KindSourceManual = "manual"
+	KindSourceAuto   = "auto"
+
+	NameSourceManual = "manual"
+	NameSourceAuto   = "auto"
+
 	VendorSourceManual = "manual"
 	VendorSourceOUI    = "oui"
 	VendorSourceMDNS   = "mdns"
@@ -136,9 +142,9 @@ type AdapterConfigView struct {
 	Enabled                bool    `json:"enabled"`
 }
 
-// AdapterStatus 存储设备适配器最近一次只读探测结果与错误分类（M5 §2 / §4.3 / M1）。
+// AdapterStatus 存储设备适配器最近一次只读探测结果与错误分类。
 type AdapterStatus struct {
-	State              string   `json:"state"` // ok | auth_failed | unreachable | parse_failed | rate_limited | unsupported_firmware | idle
+	State              string   `json:"state"` // ok | auth_failed | session_expired | unreachable | parse_failed | rate_limited | unsupported_firmware | idle
 	LastReadAt         string   `json:"last_read_at,omitempty"`
 	LastSuccessAt      string   `json:"last_success_at,omitempty"`
 	ErrorCategory      string   `json:"error_category,omitempty"`
@@ -172,7 +178,9 @@ type AdapterStatus struct {
 type DeviceDTO struct {
 	ID            string             `json:"id"`
 	Name          string             `json:"name"`
+	NameSource    string             `json:"name_source,omitempty"`
 	Kind          string             `json:"kind"`
+	KindSource    string             `json:"kind_source,omitempty"`
 	MAC           string             `json:"mac"`
 	AliasMACs     []string           `json:"alias_macs"`
 	IPs           []string           `json:"ips"`

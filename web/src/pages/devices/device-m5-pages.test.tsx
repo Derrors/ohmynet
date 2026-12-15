@@ -270,6 +270,56 @@ describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
     });
   });
 
+  it("renders non-paused session_expired notice for ONT adapter", async () => {
+    const ontDevice: DeviceDTO = {
+      id: "dev-ont-session",
+      name: "China Unicom ONT",
+      kind: "ont",
+      kind_source: "manual",
+      name_source: "manual",
+      mac: "00:00:5e:00:53:09",
+      ips: ["192.168.1.1"],
+      source: "manual",
+      confirmed: true,
+      adapter: "zte-ont-web",
+      adapter_config: {
+        adapter: "zte-ont-web",
+        address: "http://192.168.1.1",
+        username: "user",
+        password_set: true,
+        poll_interval_sec: 300,
+        low_rx_power_threshold_dbm: -27,
+        enabled: true,
+      },
+      adapter_status: {
+        state: "session_expired",
+        auto_poll_paused: false,
+        error_category: "session_expired",
+        error_message: "ONT session expired during read",
+      },
+      notes: "",
+      created: "2026-12-15T01:00:00Z",
+      updated: "2026-12-15T03:00:00Z",
+    };
+
+    vi.spyOn(deviceApi, "listObservations").mockResolvedValue({ items: [] });
+    vi.spyOn(proxyApi, "listDeviceLinkedSubscriptions").mockResolvedValue([]);
+
+    renderWithProviders(
+      <DeviceDetailDialog
+        device={ontDevice}
+        open={true}
+        onOpenChange={vi.fn()}
+        isAdmin={true}
+        onEdit={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/自动轮询未暂停/)).toBeTruthy();
+    expect(screen.queryByText(/已自动暂停轮询/)).toBeNull();
+    expect(screen.getByText(/状态: 会话失效/)).toBeTruthy();
+  });
+
   it("renders DeviceTopologyPage SVG graph, double NAT warning, and node detail drawer", async () => {
     vi.spyOn(deviceApi, "getTopology").mockResolvedValue({
       generated_at: "2026-12-12T03:00:00Z",

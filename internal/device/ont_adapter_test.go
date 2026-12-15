@@ -351,3 +351,509 @@ func TestONTAdapterAuthFailPauseMinIntervalNotificationsAndZeroLeakSentinel(t *t
 		t.Fatalf("expected vault-decrypted passwords passed to adapter factory, got count=%d", len(seenPasswords))
 	}
 }
+
+type blockingONTAdapter struct {
+	stubONTAdapter
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingONTAdapter) ReadSnapshot(ctx context.Context) (*adapter.ONTSnapshot, error) {
+	b.calls.Add(1)
+	if b.entered != nil {
+		select {
+		case b.entered <- struct{}{}:
+		default:
+		}
+	}
+	if b.release != nil {
+		<-b.release
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.err != nil {
+		return nil, b.err
+	}
+	return b.snap, nil
+}
+
+// TestRefreshONTAdapterDiscardsStaleResultOnDetachAndReconfigure 验证在途光猫轮询不会覆盖中途解绑或重新配置后的状态。
+func TestRefreshONTAdapterDiscardsStaleResultOnDetachAndReconfigure(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	logger := slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelError}))
+	auditSvc := audit.NewService(app, logger)
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: tmpDir, UseExplicitEnv: true, Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		adpMu     sync.Mutex
+		activeAdp adapter.ONTSnapshotReader
+		nowMu     sync.Mutex
+		curNow    = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	)
+	svc, err := device.NewService(device.ServiceConfig{
+		App:     app,
+		Audit:   auditSvc,
+		Secrets: secSvc,
+		Logger:  logger,
+		Clock: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curNow
+		},
+		ONTFactory: func(_, _, _, _, _ string) (adapter.ONTSnapshotReader, error) {
+			adpMu.Lock()
+			defer adpMu.Unlock()
+			return activeAdp, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ont, err := svc.Create(ctx, "admin", "127.0.0.1", device.CreateInput{
+		Name: "Race ONT",
+		Kind: device.KindONT,
+		IPs:  []string{"192.168.1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 场景 1：轮询进行中解除适配器绑定，旧轮询完成后不得复活 adapter_status。
+	pass1 := "pass-v1"
+	if _, err := svc.ConfigureONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, device.ONTAdapterConfigInput{
+		Adapter:         zteont.AdapterID,
+		Address:         "http://192.168.1.1",
+		Username:        "user",
+		Password:        &pass1,
+		PollIntervalSec: 300,
+		Enabled:         true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rx := -18.5
+	blk1 := &blockingONTAdapter{
+		stubONTAdapter: stubONTAdapter{
+			snap: &adapter.ONTSnapshot{
+				Optical: &adapter.OpticalStatus{PONStatus: "O5", RxPowerDBm: &rx},
+			},
+		},
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	adpMu.Lock()
+	activeAdp = blk1
+	adpMu.Unlock()
+
+	pollDone := make(chan error, 1)
+	go func() {
+		_, _, pErr := svc.RefreshONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, true)
+		pollDone <- pErr
+	}()
+
+	<-blk1.entered
+	if _, err := svc.DetachONTAdapter(ctx, "admin", "127.0.0.1", ont.ID); err != nil {
+		t.Fatalf("DetachONTAdapter during in-flight poll: %v", err)
+	}
+	close(blk1.release)
+	if err := <-pollDone; err != nil {
+		t.Fatalf("RefreshONTAdapter returned unexpected err: %v", err)
+	}
+
+	afterDetach, err := svc.Get(ctx, ont.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterDetach.Adapter != "" || afterDetach.AdapterConfig != nil || afterDetach.AdapterStatus != nil {
+		t.Fatalf("stale poll resurrected adapter_status after detach: adapter=%q cfg=%+v status=%+v",
+			afterDetach.Adapter, afterDetach.AdapterConfig, afterDetach.AdapterStatus)
+	}
+
+	// 场景 2：轮询进行中返回 auth_failed，期间用户已重配新密码；旧轮询完成后不得把设备重新置为 auto_poll_paused=true。
+	nowMu.Lock()
+	curNow = curNow.Add(10 * time.Minute)
+	nowMu.Unlock()
+	pass2 := "pass-v2"
+	if _, err := svc.ConfigureONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, device.ONTAdapterConfigInput{
+		Adapter:         zteont.AdapterID,
+		Address:         "http://192.168.1.1",
+		Username:        "user",
+		Password:        &pass2,
+		PollIntervalSec: 300,
+		Enabled:         true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	blk2 := &blockingONTAdapter{
+		stubONTAdapter: stubONTAdapter{
+			err: &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "bad password"},
+		},
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	adpMu.Lock()
+	activeAdp = blk2
+	adpMu.Unlock()
+
+	pollDone2 := make(chan error, 1)
+	go func() {
+		_, _, pErr := svc.RefreshONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, true)
+		pollDone2 <- pErr
+	}()
+
+	<-blk2.entered
+	pass3 := "pass-v3-fixed"
+	if _, err := svc.ConfigureONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, device.ONTAdapterConfigInput{
+		Adapter:         zteont.AdapterID,
+		Address:         "http://192.168.1.1",
+		Username:        "user",
+		Password:        &pass3,
+		PollIntervalSec: 300,
+		Enabled:         true,
+	}); err != nil {
+		t.Fatalf("reconfigure during in-flight poll: %v", err)
+	}
+	close(blk2.release)
+	if err := <-pollDone2; err != nil {
+		t.Fatalf("second RefreshONTAdapter returned unexpected err: %v", err)
+	}
+
+	afterReconfig, err := svc.Get(ctx, ont.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterReconfig.AdapterStatus == nil {
+		t.Fatal("expected adapter_status present after reconfigure")
+	}
+	if afterReconfig.AdapterStatus.AutoPollPaused || afterReconfig.AdapterStatus.State == adapter.ErrCategoryAuthFailed {
+		t.Fatalf("stale auth_failed poll overwrote reconfigured ONT status: %+v", afterReconfig.AdapterStatus)
+	}
+}
+
+// TestRefreshONTAdapterRateLimitEnforcedWhenSaveFails 验证持久化 Save 失败时，进程内频率限制仍能阻止 5 分钟内重复登录。
+func TestRefreshONTAdapterRateLimitEnforcedWhenSaveFails(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	logger := slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelError}))
+	auditSvc := audit.NewService(app, logger)
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: tmpDir, UseExplicitEnv: true, Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var failSave atomic.Bool
+	app.OnRecordUpdate(migrations.CollectionDevices).BindFunc(func(e *core.RecordEvent) error {
+		if failSave.Load() {
+			return errors.New("simulated transient database save error")
+		}
+		return e.Next()
+	})
+
+	rx := -19.0
+	stub := &stubONTAdapter{
+		snap: &adapter.ONTSnapshot{
+			Optical: &adapter.OpticalStatus{PONStatus: "O5", RxPowerDBm: &rx},
+		},
+	}
+	curNow := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
+	svc, err := device.NewService(device.ServiceConfig{
+		App:     app,
+		Audit:   auditSvc,
+		Secrets: secSvc,
+		Logger:  logger,
+		Clock:   func() time.Time { return curNow },
+		ONTFactory: func(_, _, _, _, _ string) (adapter.ONTSnapshotReader, error) {
+			return stub, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ont, err := svc.Create(ctx, "admin", "127.0.0.1", device.CreateInput{
+		Name: "RateLimit ONT",
+		Kind: device.KindONT,
+		IPs:  []string{"192.168.1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass := "ont-pass"
+	if _, err := svc.ConfigureONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, device.ONTAdapterConfigInput{
+		Adapter:         zteont.AdapterID,
+		Address:         "http://192.168.1.1",
+		Username:        "user",
+		Password:        &pass,
+		PollIntervalSec: 300,
+		Enabled:         true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 令本次刷新的 Save 失败，使持久化 LastReadAt 未落盘。
+	failSave.Store(true)
+	if _, _, err := svc.RefreshONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, true); err != nil {
+		t.Fatalf("first RefreshONTAdapter failed: %v", err)
+	}
+	failSave.Store(false)
+	if got := stub.calls.Load(); got != 1 {
+		t.Fatalf("expected 1 adapter call, got %d", got)
+	}
+
+	// 1 分钟后再次刷新，尽管数据库未存 LastReadAt，进程内时间仍应命中 5 分钟限频。
+	curNow = curNow.Add(1 * time.Minute)
+	_, cached, err := svc.RefreshONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, true)
+	if err != nil {
+		t.Fatalf("second RefreshONTAdapter failed: %v", err)
+	}
+	if !cached || stub.calls.Load() != 1 {
+		t.Fatalf("expected in-memory rate limit to prevent repeat login within 5m, got cached=%v calls=%d", cached, stub.calls.Load())
+	}
+
+	// 满 5 分钟后应允许下一次真实刷新。
+	curNow = curNow.Add(5 * time.Minute)
+	_, cached, err = svc.RefreshONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, true)
+	if err != nil {
+		t.Fatalf("third RefreshONTAdapter failed: %v", err)
+	}
+	if cached || stub.calls.Load() != 2 {
+		t.Fatalf("expected refresh allowed after 5m, got cached=%v calls=%d", cached, stub.calls.Load())
+	}
+}
+
+// TestRefreshONTAdapterSessionExpiredDoesNotPauseAutoPoll 验证登录后会话失效不会触发永久暂停，5 分钟后自动恢复轮询。
+func TestRefreshONTAdapterSessionExpiredDoesNotPauseAutoPoll(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	logger := slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelError}))
+	auditSvc := audit.NewService(app, logger)
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: tmpDir, UseExplicitEnv: true, Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stub := &stubONTAdapter{
+		err: &adapter.AdapterError{Category: adapter.ErrCategorySessionExpired, Message: "ONT session displaced"},
+	}
+	curNow := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	svc, err := device.NewService(device.ServiceConfig{
+		App:     app,
+		Audit:   auditSvc,
+		Secrets: secSvc,
+		Logger:  logger,
+		Clock:   func() time.Time { return curNow },
+		ONTFactory: func(_, _, _, _, _ string) (adapter.ONTSnapshotReader, error) {
+			return stub, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ont, err := svc.Create(ctx, "admin", "127.0.0.1", device.CreateInput{
+		Name: "SessionExpired ONT",
+		Kind: device.KindONT,
+		IPs:  []string{"192.168.1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass := "ont-pass"
+	if _, err := svc.ConfigureONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, device.ONTAdapterConfigInput{
+		Adapter:         zteont.AdapterID,
+		Address:         "http://192.168.1.1",
+		Username:        "user",
+		Password:        &pass,
+		PollIntervalSec: 300,
+		Enabled:         true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, cached, err := svc.RefreshONTAdapter(ctx, "system", "127.0.0.1", ont.ID, false)
+	if err != nil || cached {
+		t.Fatalf("expected live poll, got cached=%v err=%v", cached, err)
+	}
+	if st.State != adapter.ErrCategorySessionExpired || st.AutoPollPaused {
+		t.Fatalf("session_expired must not pause auto polling, got %+v", st)
+	}
+
+	// 5 分钟后自动轮询应继续尝试并成功恢复。
+	rx := -17.5
+	stub.mu.Lock()
+	stub.err = nil
+	stub.snap = &adapter.ONTSnapshot{Optical: &adapter.OpticalStatus{PONStatus: "O5", RxPowerDBm: &rx}}
+	stub.mu.Unlock()
+
+	curNow = curNow.Add(5 * time.Minute)
+	st2, cached2, err := svc.RefreshONTAdapter(ctx, "system", "127.0.0.1", ont.ID, false)
+	if err != nil || cached2 {
+		t.Fatalf("expected retry after 5m, got cached=%v err=%v", cached2, err)
+	}
+	if st2.State != "ok" || st2.AutoPollPaused {
+		t.Fatalf("expected ok after retry, got %+v", st2)
+	}
+}
+
+// TestConfigureONTAdapterCompensationOnDeviceSaveFailure 验证设备落盘失败时对密钥写入的补偿行为：
+// 1. 首次配置新建密钥后设备 Save 失败 -> 自动删除新建密钥，不留孤儿密钥；
+// 2. 更新已有密钥后设备 Save 失败 -> 保持既有 secretID 引用一致并返回明确错误，允许后续重试。
+func TestConfigureONTAdapterCompensationOnDeviceSaveFailure(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: tmpDir})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.RunAllMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	logger := slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelError}))
+	auditSvc := audit.NewService(app, logger)
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: tmpDir, UseExplicitEnv: true, Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var failSave atomic.Bool
+	app.OnRecordUpdate(migrations.CollectionDevices).BindFunc(func(e *core.RecordEvent) error {
+		if failSave.Load() {
+			return errors.New("simulated device save failure")
+		}
+		return e.Next()
+	})
+
+	svc, err := device.NewService(device.ServiceConfig{
+		App:     app,
+		Audit:   auditSvc,
+		Secrets: secSvc,
+		Logger:  logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ont, err := svc.Create(ctx, "admin", "127.0.0.1", device.CreateInput{
+		Name: "Compensate ONT",
+		Kind: device.KindONT,
+		IPs:  []string{"192.168.1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 场景 1：首次配置时设备 Save 失败，刚创建的密钥必须被补偿删除。
+	failSave.Store(true)
+	pass1 := "initial-pass"
+	if _, err := svc.ConfigureONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, device.ONTAdapterConfigInput{
+		Adapter:         zteont.AdapterID,
+		Address:         "http://192.168.1.1",
+		Username:        "user",
+		Password:        &pass1,
+		PollIntervalSec: 300,
+		Enabled:         true,
+	}); err == nil {
+		t.Fatal("expected ConfigureONTAdapter error when device save fails")
+	}
+	failSave.Store(false)
+
+	listAfterCreateFail, err := secSvc.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listAfterCreateFail) != 0 {
+		t.Fatalf("expected newly created secret compensated (deleted), still have %d secrets", len(listAfterCreateFail))
+	}
+
+	// 正常完成首次配置。
+	if _, err := svc.ConfigureONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, device.ONTAdapterConfigInput{
+		Adapter:         zteont.AdapterID,
+		Address:         "http://192.168.1.1",
+		Username:        "user",
+		Password:        &pass1,
+		PollIntervalSec: 300,
+		Enabled:         true,
+	}); err != nil {
+		t.Fatalf("initial ConfigureONTAdapter failed: %v", err)
+	}
+	listOK, err := secSvc.List(ctx)
+	if err != nil || len(listOK) != 1 {
+		t.Fatalf("expected 1 device secret, got %d (err=%v)", len(listOK), err)
+	}
+	origSecretID := listOK[0].ID
+
+	// 场景 2：更新密码时设备 Save 失败，返回明确错误且设备仍引用同一 secretID（无孤儿密钥、引用一致）。
+	failSave.Store(true)
+	pass2 := "updated-pass"
+	_, err = svc.ConfigureONTAdapter(ctx, "admin", "127.0.0.1", ont.ID, device.ONTAdapterConfigInput{
+		Adapter:         zteont.AdapterID,
+		Address:         "http://192.168.1.2",
+		Username:        "user2",
+		Password:        &pass2,
+		PollIntervalSec: 600,
+		Enabled:         true,
+	})
+	failSave.Store(false)
+	if err == nil || !strings.Contains(err.Error(), "credential updated in vault") {
+		t.Fatalf("expected explicit error stating credential was updated while device save failed, got: %v", err)
+	}
+	listAfterUpdateFail, err := secSvc.List(ctx)
+	if err != nil || len(listAfterUpdateFail) != 1 || listAfterUpdateFail[0].ID != origSecretID {
+		t.Fatalf("expected single consistent secret %q, got %+v (err=%v)", origSecretID, listAfterUpdateFail, err)
+	}
+	resolved, err := secSvc.Resolve(secret.WithCaller(ctx, device.ModuleName), origSecretID)
+	if err != nil || resolved != pass2 {
+		t.Fatalf("expected updated secret value resolvable, got %q (err=%v)", resolved, err)
+	}
+}

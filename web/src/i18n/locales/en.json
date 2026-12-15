@@ -1572,6 +1572,17 @@
       "refreshNow": "Refresh Now",
       "authFailedPaused": "ONT login failed; automatic polling is paused to prevent lockout. Verify and re-save credentials to resume.",
       "unsupportedFirmwarePaused": "ONT login endpoint or firmware protocol is unsupported; automatic polling is paused. Check address, account role, or firmware and re-save to resume.",
+      "sessionExpiredNotice": "ONT session expired or was displaced during read; automatic polling remains active and will retry after the 5-minute minimum interval.",
+      "states": {
+        "idle": "Idle",
+        "ok": "OK",
+        "auth_failed": "Auth Failed",
+        "session_expired": "Session Expired",
+        "unreachable": "Unreachable",
+        "parse_failed": "Parse Failed",
+        "rate_limited": "Rate Limited",
+        "unsupported_firmware": "Unsupported Firmware"
+      },
       "ponStatus": "PON Status",
       "rxPower": "Rx Optical Power",
       "txPower": "Tx Optical Power",

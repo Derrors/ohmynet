@@ -89,10 +89,32 @@ func (s *Service) buildDefaultONTAdapter(cfg *storedAdapterConfig, password, ifa
 	}
 }
 
-// ConfigureONTAdapter 为 kind=ont 的设备关联或更新光猫只读适配器（M5 §4.2 / D8）：
+// ontConfigFingerprint 记录影响光猫会话的关键配置摘要，与配置代数配合校验在途轮询是否已过期。
+type ontConfigFingerprint struct {
+	Adapter          string
+	Address          string
+	Username         string
+	AccountType      string
+	PasswordSecretID string
+}
+
+func ontConfigFingerprintOf(cfg *storedAdapterConfig) ontConfigFingerprint {
+	if cfg == nil {
+		return ontConfigFingerprint{}
+	}
+	return ontConfigFingerprint{
+		Adapter:          cfg.Adapter,
+		Address:          cfg.Address,
+		Username:         cfg.Username,
+		AccountType:      cfg.AccountType,
+		PasswordSecretID: strings.TrimSpace(cfg.PasswordSecretID),
+	}
+}
+
+// ConfigureONTAdapter 为 kind=ont 的设备关联或更新光猫只读适配器：
 //   - 管理地址仅接受私网 IP 或 http(s)://<私网 IP>[:端口]，拒绝域名；
-//   - 密码加密存入密钥库（kind=device，仅 device 模块可解密），绝不明文落库或进日志；
-//   - 重新保存凭据后解除 auth_failed 自动轮询暂停状态。
+//   - 密码加密存入密钥库（kind=device，仅 device 模块可解密），且密钥写入在释放 writeMu 后执行，避免与密钥更新钩子重入死锁；
+//   - 重新保存凭据后解除 auth_failed 自动轮询暂停状态，并递增配置代数以丢弃在途过期轮询结果。
 func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID string, in ONTAdapterConfigInput) (*DeviceDTO, error) {
 	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" {
@@ -140,28 +162,39 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 		threshold = math.Round(tVal*100) / 100
 	}
 
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	// 串行化同一服务上的光猫配置/解绑/删除操作，但绝不在持有 writeMu 时调用密钥库写操作。
+	s.ontConfigMu.Lock()
+	defer s.ontConfigMu.Unlock()
 
+	s.writeMu.Lock()
 	rec, err := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
 	if err != nil {
+		s.writeMu.Unlock()
 		return nil, ErrNotFound
 	}
 	if rec.GetString("kind") != KindONT {
+		s.writeMu.Unlock()
 		return nil, fmt.Errorf("%w: ONT adapter can only be attached to devices with kind=ont", ErrInvalidInput)
 	}
-
 	prevCfg := decodeStoredAdapterConfig(rec)
-	secretID := ""
+	existingSecretID := ""
 	if prevCfg != nil {
-		secretID = strings.TrimSpace(prevCfg.PasswordSecretID)
+		existingSecretID = strings.TrimSpace(prevCfg.PasswordSecretID)
+	}
+	s.writeMu.Unlock()
+
+	hasNewPassword := in.Password != nil && *in.Password != ""
+	if !hasNewPassword && existingSecretID == "" {
+		return nil, fmt.Errorf("%w: password is required when configuring ONT adapter for the first time", ErrInvalidInput)
 	}
 
+	secretID := existingSecretID
 	passwordUpdated := false
 	createdSecretID := ""
-	if in.Password != nil && *in.Password != "" {
+	updatedExistingSecret := false
+	if hasNewPassword {
 		plain := *in.Password
-		if secretID == "" {
+		if existingSecretID == "" {
 			secName := fmt.Sprintf("device-ont-%s", deviceID)
 			meta, cErr := s.secrets.Create(ctx, actor, ip, secret.CreateInput{
 				Name:        secName,
@@ -175,26 +208,58 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 			secretID = meta.ID
 			createdSecretID = meta.ID
 		} else {
-			if _, uErr := s.secrets.Update(ctx, actor, ip, secretID, secret.UpdateInput{
+			if _, uErr := s.secrets.Update(ctx, actor, ip, existingSecretID, secret.UpdateInput{
 				Value: &plain,
 			}); uErr != nil {
 				return nil, fmt.Errorf("update ONT credential in secret vault: %w", uErr)
 			}
+			updatedExistingSecret = true
 		}
 		passwordUpdated = true
-	} else if secretID == "" {
-		return nil, fmt.Errorf("%w: password is required when configuring ONT adapter for the first time", ErrInvalidInput)
+	}
+
+	compensateCreatedSecret := func() {
+		if createdSecretID == "" {
+			return
+		}
+		if dErr := s.secrets.Delete(ctx, actor, ip, createdSecretID); dErr != nil {
+			s.logger.Warn("failed to compensate newly created ONT secret after device save error",
+				"device_id", deviceID, "secret_id", createdSecretID, "error", dErr)
+		}
+	}
+
+	s.writeMu.Lock()
+	rec, err = s.app.FindRecordById(migrations.CollectionDevices, deviceID)
+	if err != nil {
+		s.writeMu.Unlock()
+		compensateCreatedSecret()
+		return nil, ErrNotFound
+	}
+	if rec.GetString("kind") != KindONT {
+		s.writeMu.Unlock()
+		compensateCreatedSecret()
+		return nil, fmt.Errorf("%w: ONT adapter can only be attached to devices with kind=ont", ErrInvalidInput)
+	}
+	latestPrevCfg := decodeStoredAdapterConfig(rec)
+	latestSecretID := ""
+	if latestPrevCfg != nil {
+		latestSecretID = strings.TrimSpace(latestPrevCfg.PasswordSecretID)
+	}
+	if latestSecretID != existingSecretID {
+		s.writeMu.Unlock()
+		compensateCreatedSecret()
+		return nil, fmt.Errorf("%w: ONT adapter configuration changed concurrently", ErrConflict)
 	}
 
 	var persistedFamily string
 	var persistedLoginPath string
 	var persistedEndpoints map[string]string
-	if prevCfg != nil && prevCfg.Address == normURL.String() {
-		persistedFamily = prevCfg.FirmwareFamily
-		persistedLoginPath = prevCfg.LoginPath
-		if len(prevCfg.ResolvedEndpoints) > 0 {
-			persistedEndpoints = make(map[string]string, len(prevCfg.ResolvedEndpoints))
-			for k, v := range prevCfg.ResolvedEndpoints {
+	if latestPrevCfg != nil && latestPrevCfg.Address == normURL.String() {
+		persistedFamily = latestPrevCfg.FirmwareFamily
+		persistedLoginPath = latestPrevCfg.LoginPath
+		if len(latestPrevCfg.ResolvedEndpoints) > 0 {
+			persistedEndpoints = make(map[string]string, len(latestPrevCfg.ResolvedEndpoints))
+			for k, v := range latestPrevCfg.ResolvedEndpoints {
 				persistedEndpoints[k] = v
 			}
 		}
@@ -224,12 +289,12 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 	rec.Set("capabilities", caps)
 	rec.Set("adapter_config", newCfg)
 
-	// D8 & review-ont-1 #2/#4：用户重新保存凭据（或变更用户名/地址/账号角色）后解除自动轮询暂停状态。
+	// 用户重新保存凭据（或变更用户名/地址/账号角色）后解除自动轮询暂停状态。
 	curStatus := decodeAdapterStatus(rec)
 	if curStatus == nil {
 		curStatus = &AdapterStatus{State: ontAdapterStateIdle}
-	} else if passwordUpdated || (prevCfg != nil && (prevCfg.Username != username || prevCfg.Address != newCfg.Address || prevCfg.AccountType != accountType)) {
-		if curStatus.AutoPollPaused || curStatus.State == adapter.ErrCategoryAuthFailed || curStatus.State == adapter.ErrCategoryUnsupportedFirmware {
+	} else if passwordUpdated || (latestPrevCfg != nil && (latestPrevCfg.Username != username || latestPrevCfg.Address != newCfg.Address || latestPrevCfg.AccountType != accountType)) {
+		if curStatus.AutoPollPaused || curStatus.State == adapter.ErrCategoryAuthFailed || curStatus.State == adapter.ErrCategoryUnsupportedFirmware || curStatus.State == adapter.ErrCategorySessionExpired {
 			curStatus.AutoPollPaused = false
 			curStatus.State = ontAdapterStateIdle
 			curStatus.ErrorCategory = ""
@@ -238,15 +303,26 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 	}
 	rec.Set("adapter_status", curStatus)
 
-	if err := s.app.Save(rec); err != nil {
-		// M3：Save 失败时回滚刚刚新建的 kind=device 密钥，绝不留下孤儿密钥。
+	if saveErr := s.app.Save(rec); saveErr != nil {
+		s.writeMu.Unlock()
 		if createdSecretID != "" {
-			_ = s.secrets.Delete(ctx, actor, ip, createdSecretID)
+			// 新建密钥在释放 writeMu 后回滚删除，避免留下孤儿密钥。
+			compensateCreatedSecret()
+			return nil, fmt.Errorf("save ONT adapter config: %w", saveErr)
 		}
-		return nil, fmt.Errorf("save ONT adapter config: %w", err)
+		if updatedExistingSecret {
+			// 既有密钥已更新且设备仍引用同一 secretID（引用保持一致），记录告警并返回明确错误提示用户重试保存配置。
+			s.logger.Warn("ONT credential was updated in vault but saving device adapter config failed; reference remains consistent",
+				"device_id", deviceID, "secret_id", existingSecretID, "error", saveErr)
+			return nil, fmt.Errorf("ONT credential updated in vault, but saving device adapter config failed (retry save): %w", saveErr)
+		}
+		return nil, fmt.Errorf("save ONT adapter config: %w", saveErr)
 	}
 
+	s.ontConfigGen[deviceID]++
 	dto := recordToDTO(rec)
+	s.writeMu.Unlock()
+
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: ActionAdapterConfigure,
@@ -264,18 +340,20 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 	return &dto, nil
 }
 
-// DetachONTAdapter 解除设备的光猫适配器配置，并清理不再使用的 device 凭据。
+// DetachONTAdapter 解除设备的光猫适配器配置，递增配置代数使在途轮询失效，并在释放写锁后清理不再使用的 device 凭据。
 func (s *Service) DetachONTAdapter(ctx context.Context, actor, ip, deviceID string) (*DeviceDTO, error) {
 	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" {
 		return nil, ErrNotFound
 	}
 
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	s.ontConfigMu.Lock()
+	defer s.ontConfigMu.Unlock()
 
+	s.writeMu.Lock()
 	rec, err := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
 	if err != nil {
+		s.writeMu.Unlock()
 		return nil, ErrNotFound
 	}
 
@@ -289,15 +367,19 @@ func (s *Service) DetachONTAdapter(ctx context.Context, actor, ip, deviceID stri
 	rec.Set("adapter_config", nil)
 	rec.Set("adapter_status", nil)
 	if err := s.app.Save(rec); err != nil {
+		s.writeMu.Unlock()
 		return nil, fmt.Errorf("detach ONT adapter: %w", err)
 	}
 
-	// 先解绑再尝试删除关联的 device 密钥（容忍已被其他方式清理）
+	s.ontConfigGen[deviceID]++
+	dto := recordToDTO(rec)
+	s.writeMu.Unlock()
+
+	// 释放 writeMu 后再尝试删除关联的 device 密钥（容忍已被其他方式清理）。
 	if oldSecretID != "" && s.secrets != nil {
 		_ = s.secrets.Delete(ctx, actor, ip, oldSecretID)
 	}
 
-	dto := recordToDTO(rec)
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,
 		Action: ActionAdapterConfigure,
@@ -332,11 +414,11 @@ func (s *Service) CheckSecretReferences(_ context.Context, secretID string) ([]s
 	return refs, nil
 }
 
-// RefreshONTAdapter 执行单台光猫的只读轮询或手动刷新（M5 §4.2 / §4.3 / D8）：
-//   - 距上次读取不足 5 分钟时直接返回缓存状态（不触碰光猫，手动重试同样遵守）；
-//   - 登录失败一次立即置 state=auth_failed 且 auto_poll_paused=true，停止后续自动轮询；
-//   - 成功时写入 adapter_status 并更新设备的 last_seen；
-//   - 光功率低于阈值或 PON 未注册时发一次告警通知，恢复后再发一次，不重复通知。
+// RefreshONTAdapter 执行单台光猫的只读轮询或手动刷新：
+//   - 距上次探测不足 5 分钟时直接返回缓存状态（取持久化 LastReadAt 与进程内探测时间的较大者，落盘失败也不绕过限频）；
+//   - 登录失败或固件不受支持立即置 auto_poll_paused=true；登录后会话被挤掉/过期（session_expired）不暂停自动轮询；
+//   - 网络读前后校验配置代数与关键字段摘要，若中途已解绑或重配则丢弃过期结果，绝不复活已解绑状态或覆写解除后的暂停态；
+//   - 成功时写入 adapter_status 并更新设备的 last_seen；光功率低于阈值或 PON 未注册时发一次告警通知，恢复后再发一次。
 func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID string, manual bool) (*AdapterStatus, bool, error) {
 	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" {
@@ -346,34 +428,52 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 	s.ontPollMu.Lock()
 	defer s.ontPollMu.Unlock()
 
+	s.writeMu.Lock()
 	rec, err := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
 	if err != nil {
+		s.writeMu.Unlock()
 		return nil, false, ErrNotFound
 	}
 	cfg := decodeStoredAdapterConfig(rec)
 	if cfg == nil || cfg.Adapter == "" || cfg.Address == "" || cfg.PasswordSecretID == "" {
+		s.writeMu.Unlock()
 		return nil, false, fmt.Errorf("%w: device has no configured ONT adapter", ErrConflict)
 	}
+	deviceName := rec.GetString("name")
+	prevStatus := decodeAdapterStatus(rec)
+	startGen := s.ontConfigGen[deviceID]
+	startFP := ontConfigFingerprintOf(cfg)
+	memLastAttempt := s.ontLastAttempt[deviceID]
+	s.writeMu.Unlock()
 
 	now := s.now().UTC()
-	prevStatus := decodeAdapterStatus(rec)
 
-	// 自动轮询：若处于禁用或 auth_failed 暂停状态，直接跳过。
+	// 自动轮询：若处于禁用或已暂停状态，直接跳过。
 	if !manual {
 		if !cfg.Enabled || (prevStatus != nil && prevStatus.AutoPollPaused) {
 			return prevStatus, true, nil
 		}
 	}
 
-	// §4.2 & D8：硬最小间隔 5 分钟（手动刷新与重试同样受约束，不足 5 分钟返回缓存）。
+	// 硬最小间隔 5 分钟（手动刷新与重试同样受约束），取持久化 LastReadAt 与进程内 lastAttempt 的较大者。
 	minGap := time.Duration(MinONTPollIntervalSec) * time.Second
 	if !manual && cfg.PollIntervalSec > MinONTPollIntervalSec {
 		minGap = time.Duration(cfg.PollIntervalSec) * time.Second
 	}
+	latestAttempt := memLastAttempt
 	if prevStatus != nil && prevStatus.LastReadAt != "" {
-		if lastRead, pErr := time.Parse(time.RFC3339, prevStatus.LastReadAt); pErr == nil && now.Sub(lastRead) < minGap {
+		if lastRead, pErr := time.Parse(time.RFC3339, prevStatus.LastReadAt); pErr == nil && lastRead.After(latestAttempt) {
+			latestAttempt = lastRead
+		}
+	}
+	if !latestAttempt.IsZero() && now.Sub(latestAttempt) < minGap {
+		if prevStatus != nil {
 			return prevStatus, true, nil
 		}
+		return &AdapterStatus{
+			State:      ontAdapterStateIdle,
+			LastReadAt: latestAttempt.Format(time.RFC3339),
+		}, true, nil
 	}
 
 	if s.secrets == nil {
@@ -403,6 +503,21 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 		return nil, false, err
 	}
 
+	// 发出实际网络探测前登记进程内探测时间，并二次确认配置尚未在解绑/重配中变更。
+	s.writeMu.Lock()
+	if s.ontConfigGen[deviceID] != startGen {
+		var curSt *AdapterStatus
+		if curRec, cErr := s.app.FindRecordById(migrations.CollectionDevices, deviceID); cErr == nil {
+			curSt = decodeAdapterStatus(curRec)
+		}
+		s.writeMu.Unlock()
+		s.logger.Debug("aborting ONT adapter refresh before network probe because configuration changed",
+			"device_id", deviceID, "start_gen", startGen)
+		return curSt, false, nil
+	}
+	s.ontLastAttempt[deviceID] = now
+	s.writeMu.Unlock()
+
 	snap, readErr := adp.ReadSnapshot(ctx)
 
 	var (
@@ -418,7 +533,7 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 	}
 
 	if readErr != nil {
-		// 读取失败时保留上次元数据（如 LastSuccessAt、AlertActive/AlertReason），不误改告警状态（M1）。
+		// 读取失败时保留上次元数据（如 LastSuccessAt、AlertActive/AlertReason），不误改告警状态。
 		if prevStatus != nil {
 			nextStatus = *prevStatus
 		}
@@ -428,11 +543,14 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 		nextStatus.ErrorCategory = cat
 		nextStatus.ErrorMessage = sanitizeONTErrorMessage(cat, readErr)
 		if cat == adapter.ErrCategoryAuthFailed || cat == adapter.ErrCategoryUnsupportedFirmware {
-			// D8 & review-ont-1 #2：登录失败或登录端点不支持（404/405）立即停止自动轮询！
+			// 登录失败或登录端点不支持（404/405）立即停止自动轮询，防止反复登录触发光猫锁定。
 			nextStatus.AutoPollPaused = true
+		} else if cat == adapter.ErrCategorySessionExpired {
+			// 登录已确认但会话在读取中被挤掉/过期：凭据本身有效，不暂停后续自动轮询（仍受 5 分钟最小间隔约束）。
+			nextStatus.AutoPollPaused = false
 		}
 	} else {
-		// M2：读取成功时从空读数结构开始填，绝不把上一次的光功率/PON/WAN/uptime/型号带入本次成功结果。
+		// 读取成功时从空读数结构开始填，绝不把上一次的光功率/PON/WAN/uptime/型号带入本次成功结果。
 		nextStatus = AdapterStatus{
 			State:          ontAdapterStateOK,
 			LastReadAt:     now.Format(time.RFC3339),
@@ -468,7 +586,7 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 			nextStatus.PONMode = snap.Device.PONMode
 		}
 
-		// M1：在落盘前依据本次读数计算并持久化 alert_active 与 alert_reason，重启后仍严格保持一致。
+		// 在落盘前依据本次读数计算并持久化 alert_active 与 alert_reason，重启后仍严格保持一致。
 		hasOpticalSignal = nextStatus.RxPowerDBm != nil || nextStatus.PONRegistered != nil
 		if hasOpticalSignal {
 			lowPower = nextStatus.RxPowerDBm != nil && *nextStatus.RxPowerDBm < threshold
@@ -494,7 +612,7 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 		}
 	}
 
-	// 持久化适配器状态（含 alert_active / alert_reason），同时持久化已识别的 firmware_family、login_path 与端点（§4.3 #5 / qa.md A1 #1-#2 / review-ont-1 #1）。
+	// 持久化适配器状态（含 alert_active / alert_reason），同时持久化已识别的 firmware_family、login_path 与端点。
 	// 当返回 unsupported_firmware 时不固化错误的 login_path，以免锁死错误路径。
 	persistFamily := detectedFamily
 	persistLoginPath := detectedLoginPath
@@ -512,46 +630,62 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 
 	s.writeMu.Lock()
 	freshRec, fErr := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
+	freshCfg := (*storedAdapterConfig)(nil)
 	if fErr == nil {
-		freshRec.Set("adapter_status", nextStatus)
-		if readErr == nil {
-			advanceLastSeen(freshRec, now)
+		freshCfg = decodeStoredAdapterConfig(freshRec)
+	}
+	stale := fErr != nil ||
+		freshRec.GetString("kind") != KindONT ||
+		freshCfg == nil || freshCfg.Adapter == "" || freshCfg.Address == "" || freshCfg.PasswordSecretID == "" ||
+		s.ontConfigGen[deviceID] != startGen ||
+		ontConfigFingerprintOf(freshCfg) != startFP
+	if stale {
+		var curStatus *AdapterStatus
+		if fErr == nil {
+			curStatus = decodeAdapterStatus(freshRec)
 		}
-		if allowPersistDetected && (persistFamily != "" || persistLoginPath != "" || len(persistEndpoints) > 0) {
-			if freshCfg := decodeStoredAdapterConfig(freshRec); freshCfg != nil {
-				cfgChanged := false
-				if persistFamily != "" && freshCfg.FirmwareFamily != persistFamily {
-					freshCfg.FirmwareFamily = persistFamily
+		s.writeMu.Unlock()
+		s.logger.Debug("discarding stale ONT adapter refresh result because adapter was detached or reconfigured",
+			"device_id", deviceID, "start_gen", startGen)
+		return curStatus, false, nil
+	}
+
+	freshRec.Set("adapter_status", nextStatus)
+	if readErr == nil {
+		advanceLastSeen(freshRec, now)
+	}
+	if allowPersistDetected && (persistFamily != "" || persistLoginPath != "" || len(persistEndpoints) > 0) {
+		cfgChanged := false
+		if persistFamily != "" && freshCfg.FirmwareFamily != persistFamily {
+			freshCfg.FirmwareFamily = persistFamily
+			cfgChanged = true
+		}
+		if persistLoginPath != "" && freshCfg.LoginPath != persistLoginPath {
+			freshCfg.LoginPath = persistLoginPath
+			cfgChanged = true
+		}
+		if len(persistEndpoints) > 0 {
+			if freshCfg.ResolvedEndpoints == nil {
+				freshCfg.ResolvedEndpoints = make(map[string]string, len(persistEndpoints))
+			}
+			for k, v := range persistEndpoints {
+				if v != "" && freshCfg.ResolvedEndpoints[k] != v {
+					freshCfg.ResolvedEndpoints[k] = v
 					cfgChanged = true
-				}
-				if persistLoginPath != "" && freshCfg.LoginPath != persistLoginPath {
-					freshCfg.LoginPath = persistLoginPath
-					cfgChanged = true
-				}
-				if len(persistEndpoints) > 0 {
-					if freshCfg.ResolvedEndpoints == nil {
-						freshCfg.ResolvedEndpoints = make(map[string]string, len(persistEndpoints))
-					}
-					for k, v := range persistEndpoints {
-						if v != "" && freshCfg.ResolvedEndpoints[k] != v {
-							freshCfg.ResolvedEndpoints[k] = v
-							cfgChanged = true
-						}
-					}
-				}
-				if cfgChanged {
-					freshRec.Set("adapter_config", freshCfg)
 				}
 			}
 		}
-		if saveErr := s.app.Save(freshRec); saveErr != nil {
-			s.logger.Warn("failed to persist ONT adapter status", "device_id", deviceID, "error", saveErr)
+		if cfgChanged {
+			freshRec.Set("adapter_config", freshCfg)
 		}
+	}
+	if saveErr := s.app.Save(freshRec); saveErr != nil {
+		s.logger.Warn("failed to persist ONT adapter status", "device_id", deviceID, "error", saveErr)
 	}
 	s.writeMu.Unlock()
 
 	if readErr == nil && hasOpticalSignal {
-		s.emitONTNotification(ctx, deviceID, rec.GetString("name"), threshold, wasAlert, lowPower, ponDown, &nextStatus, now)
+		s.emitONTNotification(ctx, deviceID, deviceName, threshold, wasAlert, lowPower, ponDown, &nextStatus, now)
 	}
 
 	if manual {
@@ -665,6 +799,8 @@ func sanitizeONTErrorMessage(category string, err error) string {
 	switch category {
 	case adapter.ErrCategoryAuthFailed:
 		return "ONT authentication failed; automatic polling paused until credentials are re-saved"
+	case adapter.ErrCategorySessionExpired:
+		return "ONT session expired or was displaced after login; automatic polling will retry after the minimum interval"
 	case adapter.ErrCategoryRateLimited:
 		return "ONT login or status endpoint is rate limited"
 	case adapter.ErrCategoryParseFailed:
@@ -676,9 +812,9 @@ func sanitizeONTErrorMessage(category string, err error) string {
 	}
 }
 
-// NotifySecretChanged 供密钥库更新回调（Wave 3 server/hooks.go 接入）通知指定密钥已轮换：
-// 若存在引用该密钥的 ONT 设备，解除其因 auth_failed 触发的自动轮询暂停状态（仍保留 LastReadAt 遵守 D8 5 分钟保护），
-// 并唤醒光猫轮询调度器以尽快使用新凭据刷新。
+// NotifySecretChanged 供密钥库更新回调通知指定密钥已轮换：
+// 若存在引用该密钥的 ONT 设备，递增配置代数使在途轮询结果失效，并解除因 auth_failed 触发的自动轮询暂停状态
+// （保留 LastReadAt 与进程内限频以遵守 5 分钟保护），同时唤醒光猫轮询调度器以尽快使用新凭据刷新。
 func (s *Service) NotifySecretChanged(secretID string) {
 	secretID = strings.TrimSpace(secretID)
 	if s == nil || s.app == nil || secretID == "" {
@@ -706,6 +842,7 @@ func (s *Service) NotifySecretChanged(secretID string) {
 			continue
 		}
 		matched++
+		s.ontConfigGen[rec.Id]++
 		curStatus := decodeAdapterStatus(rec)
 		if curStatus != nil && (curStatus.AutoPollPaused || curStatus.State == adapter.ErrCategoryAuthFailed) {
 			curStatus.AutoPollPaused = false

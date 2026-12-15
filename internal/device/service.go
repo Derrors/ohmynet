@@ -69,6 +69,8 @@ type Service struct {
 	pmLastOrphanScanAt time.Time
 	pmAppliedMutations map[string]portMappingStepMutation
 
+	// 锁顺序约定：ontConfigMu -> writeMu；ontPollMu -> writeMu；
+	// 持有 writeMu 时禁止调用 secrets 写接口或反向获取 ontConfigMu/ontPollMu，避免与密钥变更钩子重入死锁。
 	writeMu sync.Mutex
 
 	trafficHintMu       sync.RWMutex
@@ -78,7 +80,10 @@ type Service struct {
 	discDeps   DiscoveryRunnerDeps
 	discState  discoveryState
 
-	ontPollMu sync.Mutex
+	ontConfigMu    sync.Mutex
+	ontPollMu      sync.Mutex
+	ontConfigGen   map[string]uint64    // 由 writeMu 保护：配置变更/解绑/删除/密钥轮换时递增，用于丢弃在途过期轮询结果
+	ontLastAttempt map[string]time.Time // 由 writeMu 保护：进程内光猫探测时间，防止落盘失败绕过 5 分钟限频
 
 	discRunner    schedule.Runner
 	ontRunner     schedule.Runner
@@ -122,6 +127,8 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		pmLastObserve:      make(map[string]time.Time),
 		pmLastNotify:       make(map[string]time.Time),
 		pmAppliedMutations: make(map[string]portMappingStepMutation),
+		ontConfigGen:       make(map[string]uint64),
+		ontLastAttempt:     make(map[string]time.Time),
 		schedReset:         make(chan struct{}, 1),
 		ontSchedReset:      make(chan struct{}, 1),
 		pmSchedReset:       make(chan struct{}, 1),
@@ -277,7 +284,9 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 
 	rec := core.NewRecord(col)
 	rec.Set("name", name)
+	rec.Set("name_source", NameSourceManual)
 	rec.Set("kind", kind)
+	rec.Set("kind_source", KindSourceManual)
 	rec.Set("mac", mac)
 	rec.Set("alias_macs", []string{})
 	rec.Set("ips", ips)
@@ -341,7 +350,9 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 
 	cur := recordToDTO(rec)
 	name := cur.Name
+	nameSource := cur.NameSource
 	kind := cur.Kind
+	kindSource := cur.KindSource
 	mac := cur.MAC
 	aliasMACs := append([]string(nil), cur.AliasMACs...)
 	ips := cur.IPs
@@ -360,6 +371,7 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		if utf8.RuneCountInString(name) > maxNameLength {
 			return nil, fmt.Errorf("%w: name exceeds %d characters", ErrInvalidInput, maxNameLength)
 		}
+		nameSource = NameSourceManual
 	}
 	if in.Kind != nil {
 		k, err := ValidateKind(*in.Kind, false)
@@ -367,6 +379,7 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 			return nil, err
 		}
 		kind = k
+		kindSource = KindSourceManual
 	}
 	if in.MAC != nil {
 		m, err := NormalizeMAC(*in.MAC)
@@ -441,7 +454,9 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 	}
 
 	rec.Set("name", name)
+	rec.Set("name_source", nameSource)
 	rec.Set("kind", kind)
+	rec.Set("kind_source", kindSource)
 	rec.Set("mac", mac)
 	rec.Set("alias_macs", aliasMACs)
 	rec.Set("mac_randomized", IsRandomizedMAC(mac))
@@ -499,18 +514,20 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 	return &dto, nil
 }
 
-// Delete 删除设备记录、清理关联的光猫 device 凭据（M3）并写入审计日志。
+// Delete 删除设备记录、在释放设备写锁后清理关联的光猫 device 凭据，并写入审计日志。
 func (s *Service) Delete(ctx context.Context, actor, ip, id string) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return ErrNotFound
 	}
 
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	s.ontConfigMu.Lock()
+	defer s.ontConfigMu.Unlock()
 
+	s.writeMu.Lock()
 	rec, err := s.app.FindRecordById(migrations.CollectionDevices, id)
 	if err != nil {
+		s.writeMu.Unlock()
 		return ErrNotFound
 	}
 	name := rec.GetString("name")
@@ -519,10 +536,15 @@ func (s *Service) Delete(ctx context.Context, actor, ip, id string) error {
 		oldSecretID = strings.TrimSpace(prev.PasswordSecretID)
 	}
 
-	// M3：先删设备记录释放引用检查，再删除关联的 kind=device 密钥。
+	// 先删设备记录释放引用检查并递增配置代数（令任何在途光猫刷新丢弃结果），再释放 writeMu 删除密钥。
 	if err := s.app.Delete(rec); err != nil {
+		s.writeMu.Unlock()
 		return fmt.Errorf("delete device: %w", err)
 	}
+	s.ontConfigGen[id]++
+	delete(s.ontLastAttempt, id)
+	s.writeMu.Unlock()
+
 	if oldSecretID != "" && s.secrets != nil {
 		if dErr := s.secrets.Delete(ctx, actor, ip, oldSecretID); dErr != nil {
 			s.logger.Warn("failed to delete ONT adapter secret after deleting device", "device_id", id, "error", dErr)
@@ -698,7 +720,9 @@ func recordToDTO(r *core.Record) DeviceDTO {
 	return DeviceDTO{
 		ID:            r.Id,
 		Name:          r.GetString("name"),
+		NameSource:    r.GetString("name_source"),
 		Kind:          kind,
+		KindSource:    r.GetString("kind_source"),
 		MAC:           r.GetString("mac"),
 		AliasMACs:     aliasMACs,
 		IPs:           ips,

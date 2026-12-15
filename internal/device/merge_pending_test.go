@@ -605,3 +605,97 @@ func TestSmartPendingNamingModelExtractionKindInferenceAndD1Protection(t *testin
 		t.Fatalf("expected reset_model_auto to restore DS923+ (mdns), got %+v", restored)
 	}
 }
+
+// TestManualKindAndNameOnUnconfirmedDeviceNotOverwrittenByDiscovery 验证未确认设备上用户手动设置的类型（含显式设为 client）
+// 与名称（含与旧自动建议同名的手动保存）不会被后续自动发现覆盖。
+func TestManualKindAndNameOnUnconfirmedDeviceNotOverwrittenByDiscovery(t *testing.T) {
+	env := setupDeviceTestEnv(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	env.setNow(t0)
+
+	// 第 1 轮：发现两台未确认设备，其中一台带有 SSDP model 触发默认待确认名。
+	_, err := env.svc.ApplyObservations(ctx, []device.ObservationInput{
+		{MAC: "00:00:5e:00:53:61", IP: "192.168.1.61", Source: device.ObsSourceNeighbor, ObservedAt: t0},
+		{
+			MAC:        "00:00:5e:00:53:62",
+			IP:         "192.168.1.62",
+			Source:     device.ObsSourceSSDP,
+			Detail:     map[string]any{"model": "HomeBox-Mini"},
+			ObservedAt: t0,
+		},
+	}, device.MergeOptions{Now: t0})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := env.svc.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byMAC := make(map[string]device.DeviceDTO, len(list))
+	for _, d := range list {
+		byMAC[d.MAC] = d
+	}
+	devKind := byMAC["00:00:5e:00:53:61"]
+	devName := byMAC["00:00:5e:00:53:62"]
+
+	// 用户通过 Update 手动将第一台未确认设备的 kind 设为 client，不确认设备。
+	manualClient := device.KindClient
+	if _, err := env.svc.Update(ctx, "admin1", "192.0.2.1", devKind.ID, device.UpdateInput{
+		Kind: &manualClient,
+	}); err != nil {
+		t.Fatalf("update pending device kind: %v", err)
+	}
+
+	// 用户通过 Update 手动保存第二台未确认设备的名称（即便值恰好等于当前 model）。
+	lockedName := "HomeBox-Mini"
+	if _, err := env.svc.Update(ctx, "admin1", "192.0.2.1", devName.ID, device.UpdateInput{
+		Name: &lockedName,
+	}); err != nil {
+		t.Fatalf("update pending device name: %v", err)
+	}
+
+	// 第 2 轮：发现强类型推断信号（默认网关 + IGD + NAS 主机名）与更高优先级 mDNS 主机名。
+	t1 := t0.Add(time.Minute)
+	env.setNow(t1)
+	_, err = env.svc.ApplyObservations(ctx, []device.ObservationInput{
+		{
+			IP:       "192.168.1.61",
+			Source:   device.ObsSourceSSDP,
+			Hostname: "synology-nas",
+			Detail: map[string]any{
+				"deviceType": "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+			},
+			ObservedAt: t1,
+		},
+		{
+			IP:         "192.168.1.62",
+			Source:     device.ObsSourceMDNS,
+			Hostname:   "new-mdns-name.local",
+			ObservedAt: t1,
+		},
+	}, device.MergeOptions{
+		Now:        t1,
+		GatewayIPs: []string{"192.168.1.61"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gotKindDev, err := env.svc.Get(ctx, devKind.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotKindDev.Kind != device.KindClient {
+		t.Fatalf("manual kind=client on unconfirmed device was overwritten to %q", gotKindDev.Kind)
+	}
+
+	gotNameDev, err := env.svc.Get(ctx, devName.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotNameDev.Name != lockedName {
+		t.Fatalf("manual name=%q on unconfirmed device was overwritten to %q", lockedName, gotNameDev.Name)
+	}
+}

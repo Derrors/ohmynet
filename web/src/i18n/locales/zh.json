@@ -1572,6 +1572,17 @@
       "refreshNow": "立即刷新",
       "authFailedPaused": "上次登录光猫失败，已自动暂停轮询以防触发锁定；请核对并重新保存凭据后恢复。",
       "unsupportedFirmwarePaused": "光猫网页入口或登录协议不受支持，已自动暂停轮询；请核对地址、账号角色或固件版本后重新保存配置。",
+      "sessionExpiredNotice": "光猫会话在读取过程中失效或被其他登录挤掉；自动轮询未暂停，将在最短 5 分钟间隔后自动重试。",
+      "states": {
+        "idle": "待探测",
+        "ok": "正常",
+        "auth_failed": "认证失败",
+        "session_expired": "会话失效",
+        "unreachable": "不可达",
+        "parse_failed": "解析失败",
+        "rate_limited": "已限流",
+        "unsupported_firmware": "固件不受支持"
+      },
       "ponStatus": "PON 状态",
       "rxPower": "接收光功率 (Rx)",
       "txPower": "发送光功率 (Tx)",
