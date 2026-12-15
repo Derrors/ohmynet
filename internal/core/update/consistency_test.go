@@ -1538,10 +1538,11 @@ func TestUpdaterCheckAndApplyCancelDuringDownload(t *testing.T) {
 		return u
 	}
 
-	runUpdateCmd := func(t *testing.T, ctx context.Context, args ...string) error {
-		t.Helper()
-		u := makeOnlineUpdater(t)
-		cmd := newCommand(nil, func(_, _, _, _ string) (*Updater, error) {
+	runUpdateCmdWith := func(u *Updater, ctx context.Context, args ...string) error {
+		cmd := newCommand(nil, func(_, _, envFile, _ string) (*Updater, error) {
+			if envFile != "" {
+				u.EnvFile = envFile
+			}
 			return u, nil
 		})
 		cmd.SetOut(io.Discard)
@@ -1550,21 +1551,38 @@ func TestUpdaterCheckAndApplyCancelDuringDownload(t *testing.T) {
 		return cmd.ExecuteContext(ctx)
 	}
 
-	// 1. 对照：不取消 ctx 时，update check 与 update apply 均成功返回 nil。
-	if err := runUpdateCmd(t, context.Background(), "check"); err != nil {
+	autoEnvFile := filepath.Join(t.TempDir(), "ohmynet.env")
+	if err := os.WriteFile(autoEnvFile, []byte("OHMYNET_UPDATE_POLICY=auto\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 对照：不取消 ctx 时，update check、update apply 与 update run (policy=auto) 均成功返回 nil。
+	if err := runUpdateCmdWith(makeOnlineUpdater(t), context.Background(), "check"); err != nil {
 		t.Fatalf("update check control run with live ctx must succeed, err=%v", err)
 	}
-	if err := runUpdateCmd(t, context.Background(), "apply", "--version", "v0.2.0"); err != nil {
+	if err := runUpdateCmdWith(makeOnlineUpdater(t), context.Background(), "apply", "--version", "v0.2.0"); err != nil {
 		t.Fatalf("update apply control run with live ctx must succeed, err=%v", err)
+	}
+	uLiveRun := makeOnlineUpdater(t)
+	if err := runUpdateCmdWith(uLiveRun, context.Background(), "--env-file", autoEnvFile, "run"); err != nil {
+		t.Fatalf("update run (policy=auto) control run with live ctx must succeed, err=%v", err)
+	}
+	gotRunBin, err := os.ReadFile(uLiveRun.BinPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotRunBin) != "ohmynet-v0.2.0" {
+		t.Fatalf("update run (policy=auto) control run did not apply v0.2.0 binary, got %q", string(gotRunBin))
 	}
 
 	// 2. update check 在下载 manifest 过程中取消 ctx，必须返回 context.Canceled。
 	entered, release := setStall("/" + manifestName)
 	checkCtx, cancelCheck := context.WithCancel(context.Background())
 	defer cancelCheck()
+	uCancelCheck := makeOnlineUpdater(t)
 	checkErrCh := make(chan error, 1)
 	go func() {
-		checkErrCh <- runUpdateCmd(t, checkCtx, "check")
+		checkErrCh <- runUpdateCmdWith(uCancelCheck, checkCtx, "check")
 	}()
 	select {
 	case <-entered:
@@ -1589,9 +1607,10 @@ func TestUpdaterCheckAndApplyCancelDuringDownload(t *testing.T) {
 	entered, release = setStall("/" + manifest.Asset)
 	applyCtx, cancelApply := context.WithCancel(context.Background())
 	defer cancelApply()
+	uCancelApply := makeOnlineUpdater(t)
 	applyErrCh := make(chan error, 1)
 	go func() {
-		applyErrCh <- runUpdateCmd(t, applyCtx, "apply", "--version", "v0.2.0")
+		applyErrCh <- runUpdateCmdWith(uCancelApply, applyCtx, "apply", "--version", "v0.2.0")
 	}()
 	select {
 	case <-entered:
@@ -1611,6 +1630,81 @@ func TestUpdaterCheckAndApplyCancelDuringDownload(t *testing.T) {
 		t.Fatal("timed out waiting for update apply to abort on ctx cancel")
 	}
 	clearStall()
+
+	// 4. update run (policy=auto) 在完成检查后进入自动下载归档期间取消 ctx，必须返回 context.Canceled 且不替换二进制。
+	entered, release = setStall("/" + manifest.Asset)
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+	uCancelRun := makeOnlineUpdater(t)
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- runUpdateCmdWith(uCancelRun, runCtx, "--env-file", autoEnvFile, "run")
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for update run auto-apply archive download")
+	}
+	cancelRun()
+	select {
+	case rErr := <-runErrCh:
+		close(release)
+		if !errors.Is(rErr, context.Canceled) {
+			t.Fatalf("update run (policy=auto) canceled during archive download must return context.Canceled, got: %v", rErr)
+		}
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for update run to abort on ctx cancel")
+	}
+	clearStall()
+	gotCancelRunBin, err := os.ReadFile(uCancelRun.BinPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotCancelRunBin) != "ohmynet-v0.1.0" {
+		t.Fatalf("canceled update run must not replace binary, got %q", string(gotCancelRunBin))
+	}
+}
+
+func TestUpdaterApplyAbortsAndRecordsErrorWhenIsActiveFails(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", CurrentTrafficDBSchema, CurrentPBMigration, "", []byte("ohmynet-v0.2.0"))
+
+	dataDir := t.TempDir()
+	seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "old-v1")
+	binPath := filepath.Join(t.TempDir(), "ohmynet")
+	if err := os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := &fakeServiceManager{
+		onIsActive: func() (bool, error) {
+			return false, errors.New("systemctl is-active ohmynet.service: dbus connection failed")
+		},
+	}
+	u := newTestUpdater(t, pub, dataDir, binPath, mgr)
+	_, err := u.Apply(context.Background(), ApplyOptions{FromDir: v2Dir, Version: "v0.2.0"})
+	if err == nil || !strings.Contains(err.Error(), "dbus connection failed") {
+		t.Fatalf("expected Apply to abort with IsActive error, got: %v", err)
+	}
+	if events := mgr.snapshotEvents(); len(events) != 0 {
+		t.Fatalf("Apply must abort before calling Stop/Start when IsActive fails, events=%v", events)
+	}
+	gotBin, rErr := os.ReadFile(binPath)
+	if rErr != nil {
+		t.Fatal(rErr)
+	}
+	if string(gotBin) != "ohmynet-v0.1.0" {
+		t.Fatalf("binary must remain untouched on IsActive error, got %q", string(gotBin))
+	}
+	st, sErr := ReadStatusFile(dataDir)
+	if sErr != nil || st == nil {
+		t.Fatalf("expected update-status.json recorded on IsActive error, st=%+v err=%v", st, sErr)
+	}
+	if st.LastApplyResult != ApplyResultError || !strings.Contains(st.LastApplyError, "dbus connection failed") {
+		t.Fatalf("unexpected apply status after IsActive failure: %+v", st)
+	}
 }
 
 func TestSystemdServiceManagerIsActiveExitCodes(t *testing.T) {
@@ -1621,10 +1715,17 @@ func TestSystemdServiceManagerIsActiveExitCodes(t *testing.T) {
 		wantActive bool
 		wantErr    bool
 	}{
-		{name: "exit_0_active", script: "#!/bin/sh\nexit 0\n", wantActive: true, wantErr: false},
-		{name: "exit_3_inactive", script: "#!/bin/sh\nexit 3\n", wantActive: false, wantErr: false},
-		{name: "exit_1_dbus_error", script: "#!/bin/sh\nexit 1\n", wantActive: false, wantErr: true},
-		{name: "exit_4_unknown_unit_error", script: "#!/bin/sh\nexit 4\n", wantActive: false, wantErr: true},
+		{name: "exit_0_active", script: "#!/bin/sh\necho active\nexit 0\n", wantActive: true, wantErr: false},
+		{name: "exit_0_reloading", script: "#!/bin/sh\necho reloading\nexit 0\n", wantActive: true, wantErr: false},
+		{name: "exit_3_activating", script: "#!/bin/sh\necho activating\nexit 3\n", wantActive: true, wantErr: false},
+		{name: "exit_3_reloading", script: "#!/bin/sh\necho reloading\nexit 3\n", wantActive: true, wantErr: false},
+		{name: "exit_3_inactive", script: "#!/bin/sh\necho inactive\nexit 3\n", wantActive: false, wantErr: false},
+		{name: "exit_3_failed", script: "#!/bin/sh\necho failed\nexit 3\n", wantActive: false, wantErr: false},
+		{name: "exit_3_deactivating", script: "#!/bin/sh\necho deactivating\nexit 3\n", wantActive: false, wantErr: false},
+		{name: "exit_3_unknown_state_error", script: "#!/bin/sh\necho maintenance\nexit 3\n", wantActive: false, wantErr: true},
+		{name: "exit_3_empty_stdout_error", script: "#!/bin/sh\nexit 3\n", wantActive: false, wantErr: true},
+		{name: "exit_1_dbus_error", script: "#!/bin/sh\necho 'Failed to connect to bus' >&2\nexit 1\n", wantActive: false, wantErr: true},
+		{name: "exit_4_error", script: "#!/bin/sh\nexit 4\n", wantActive: false, wantErr: true},
 		{name: "killed_by_signal_error", script: "#!/bin/sh\nkill -INT $$\n", wantActive: false, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

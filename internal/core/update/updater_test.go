@@ -30,6 +30,7 @@ type fakeServiceManager struct {
 	mu           sync.Mutex
 	inactive     bool
 	events       []string
+	onIsActive   func() (bool, error)
 	onStart      func() error
 	onStop       func() error
 	onHealth     func(expectedVersion string) error
@@ -38,8 +39,13 @@ type fakeServiceManager struct {
 
 func (f *fakeServiceManager) IsActive(_ context.Context) (bool, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return !f.inactive, nil
+	fn := f.onIsActive
+	inactive := f.inactive
+	f.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return !inactive, nil
 }
 
 func (f *fakeServiceManager) setInactive(v bool) {

@@ -543,10 +543,11 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 	wasActive, activeErr := u.ServiceMgr.IsActive(ctx)
 	if activeErr != nil {
 		if err := ctx.Err(); err != nil {
+			u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)
 			return nil, fmt.Errorf("update canceled while checking service status: %w", err)
 		}
-		// 无法查询状态时保守按原运行中处理，避免遗漏拉起。
-		wasActive = true
+		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, activeErr.Error(), sourceLabel)
+		return nil, fmt.Errorf("check service status before update: %w", activeErr)
 	}
 	var unlockData func()
 	releaseDataLock := func() {
