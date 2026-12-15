@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -483,6 +485,108 @@ func TestAuditDetailWithKeyHonorsNonAddressablePointerMarshaler(t *testing.T) {
 			}
 			if txt, _ := got["nonaddr_ptr_text"].(string); !strings.Contains(txt, "«redacted:") {
 				t.Fatalf("nonaddr_ptr_text = %#v, want redacted text", got["nonaddr_ptr_text"])
+			}
+		})
+	}
+}
+
+type lockedPtrJSONMarshaler struct {
+	mu     sync.Mutex
+	Secret string
+}
+
+func (m *lockedPtrJSONMarshaler) MarshalJSON() ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return []byte(`"***"`), nil
+}
+
+type testNoCopyMarker struct{}
+
+func (*testNoCopyMarker) Lock() {}
+
+type noCopyPtrTextMarshaler struct {
+	_      testNoCopyMarker
+	Secret string
+}
+
+func (m *noCopyPtrTextMarshaler) MarshalText() ([]byte, error) {
+	return []byte("masked-text"), nil
+}
+
+type nestedArrayMutexMarshaler struct {
+	locks  [1]sync.Mutex
+	Secret string
+}
+
+func (m *nestedArrayMutexMarshaler) MarshalJSON() ([]byte, error) {
+	m.locks[0].Lock()
+	defer m.locks[0].Unlock()
+	return []byte(`"***"`), nil
+}
+
+func TestAuditDetailWithKeySkipsCopyingLockerAndNoCopyTypes(t *testing.T) {
+	key := redact.DeriveHMACKey([]byte("0123456789abcdef0123456789abcdef"), redact.DomainProxyPreview)
+
+	for _, withNaN := range []bool{false, true} {
+		mode := "without_nan"
+		if withNaN {
+			mode = "with_nan"
+		}
+		t.Run(mode, func(t *testing.T) {
+			locked := &lockedPtrJSONMarshaler{Secret: "SENT_LOCKED_MUTEX_SECRET"}
+			locked.mu.Lock()
+			defer locked.mu.Unlock()
+
+			arrLocked := &nestedArrayMutexMarshaler{Secret: "SENT_ARRAY_MUTEX_SECRET"}
+			arrLocked.locks[0].Lock()
+			defer arrLocked.locks[0].Unlock()
+
+			noCopyVal := &noCopyPtrTextMarshaler{Secret: "SENT_NOCOPY_SECRET"}
+
+			// 已解锁指针值本身可寻址、无需复制，应正常调用 Marshaler。
+			unlockedPtr := &lockedPtrJSONMarshaler{Secret: "SENT_UNLOCKED_PTR_SECRET"}
+
+			// 通过反射构造不可取址的值拷贝，模拟外部调用方按值装箱进 map[string]any 的场景，同时避免触发静态 copylocks 检查。
+			detail := map[string]any{
+				"locked_mutex": reflect.ValueOf(locked).Elem().Interface(),
+				"array_mutex":  reflect.ValueOf(arrLocked).Elem().Interface(),
+				"nocopy_text":  reflect.ValueOf(noCopyVal).Elem().Interface(),
+				"unlocked_ptr": unlockedPtr,
+			}
+			if withNaN {
+				detail["nan"] = math.NaN()
+			}
+
+			done := make(chan map[string]any, 1)
+			go func() {
+				done <- redact.AuditDetailWithKey(key, detail)
+			}()
+
+			var got map[string]any
+			select {
+			case got = <-done:
+			case <-time.After(1 * time.Second):
+				t.Fatalf("AuditDetailWithKey hung on non-addressable locked sync.Mutex value (copied lock and deadlocked)")
+			}
+
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("marshal sanitized detail: %v", err)
+			}
+			encoded := string(raw)
+			for _, forbidden := range []string{"SENT_LOCKED_MUTEX_SECRET", "SENT_ARRAY_MUTEX_SECRET", "SENT_NOCOPY_SECRET", "SENT_UNLOCKED_PTR_SECRET"} {
+				if strings.Contains(encoded, forbidden) {
+					t.Fatalf("secret %q leaked into audit detail: %s", forbidden, encoded)
+				}
+			}
+			for _, k := range []string{"locked_mutex", "array_mutex", "nocopy_text"} {
+				if got[k] != "[unserializable]" {
+					t.Fatalf("%s = %#v, want [unserializable]", k, got[k])
+				}
+			}
+			if got["unlocked_ptr"] != "***" {
+				t.Fatalf("unlocked_ptr = %#v, want \"***\"", got["unlocked_ptr"])
 			}
 		})
 	}

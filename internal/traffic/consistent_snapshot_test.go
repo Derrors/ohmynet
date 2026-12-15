@@ -3,6 +3,7 @@ package traffic
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -334,20 +335,6 @@ func TestWSPushLatencyWithLargeRealtimeStore(t *testing.T) {
 	rt := svc.Realtime()
 	tsMS := now.UnixMilli()
 
-	// 写入 50000 个独立域名与 50000 个独立 IP，模拟大规模未刷盘实时增量。
-	const n = 50000
-	for i := 0; i < n; i++ {
-		rt.RecordTraffic(instID, realtime.TrafficMeta{
-			Domain:   fmt.Sprintf("host-%05d.example.com", i),
-			IP:       fmt.Sprintf("2001:db8::%x:%x", (i>>16)+1, i&0xffff),
-			SourceIP: fmt.Sprintf("192.168.1.%d", (i%20)+10),
-			Chains:   []string{"ProxyA", "Group1"},
-			Rule:     "MATCH",
-			Upload:   int64(i + 1),
-			Download: int64((i + 1) * 10),
-		}, 1, tsMS)
-	}
-
 	st := wsClientState{
 		instance:             instID,
 		includeSummary:       true,
@@ -370,13 +357,71 @@ func TestWSPushLatencyWithLargeRealtimeStore(t *testing.T) {
 		},
 	}
 
-	start := time.Now()
-	payload, ok := svc.ws.buildStatsPayload(context.Background(), instDTO, st, now)
-	elapsed := time.Since(start)
-	if !ok || len(payload) == 0 {
-		t.Fatal("expected non-empty WS stats payload")
+	seedRange := func(from, to int) {
+		for i := from; i < to; i++ {
+			rt.RecordTraffic(instID, realtime.TrafficMeta{
+				Domain:   fmt.Sprintf("host-%05d.example.com", i),
+				IP:       fmt.Sprintf("2001:db8::%x:%x", (i>>16)+1, i&0xffff),
+				SourceIP: fmt.Sprintf("192.168.1.%d", (i%20)+10),
+				Chains:   []string{"ProxyA", "Group1"},
+				Rule:     "MATCH",
+				Upload:   int64(i + 1),
+				Download: int64((i + 1) * 10),
+			}, 1, tsMS)
+		}
 	}
-	if elapsed > 500*time.Millisecond {
-		t.Fatalf("single WS stats push with %d realtime domains/IPs took %v (want <= 500ms)", n, elapsed)
+
+	// 1. 先写入 2000 组独立域名与 IP，预热后测量单次 buildStatsPayload 的堆分配次数。
+	const smallN = 2000
+	seedRange(0, smallN)
+	if payload, ok := svc.ws.buildStatsPayload(context.Background(), instDTO, st, now); !ok || len(payload) == 0 {
+		t.Fatal("expected non-empty WS stats payload at smallN")
+	}
+	allocsSmall := testing.AllocsPerRun(3, func() {
+		payload, ok := svc.ws.buildStatsPayload(context.Background(), instDTO, st, now)
+		if !ok || len(payload) == 0 {
+			t.Fatal("expected non-empty WS stats payload during smallN measurement")
+		}
+	})
+
+	// 2. 扩充至 20000 组（10 倍基数，新增 36000 条实时域名/IP 记录），使用零拷贝读视图与 Top-K 最小堆时，
+	// 堆分配次数与输出规模 K 绑定而非随实时表总量 N 线性膨胀（全量克隆或物化会额外分配数万次）。
+	const largeN = 20000
+	seedRange(smallN, largeN)
+	var lastPayload []byte
+	allocsLarge := testing.AllocsPerRun(3, func() {
+		payload, ok := svc.ws.buildStatsPayload(context.Background(), instDTO, st, now)
+		if !ok || len(payload) == 0 {
+			t.Fatal("expected non-empty WS stats payload during largeN measurement")
+		}
+		lastPayload = payload
+	})
+
+	t.Logf("buildStatsPayload allocs/run: N=%d -> %.0f, N=%d -> %.0f (delta=%.0f)",
+		smallN, allocsSmall, largeN, allocsLarge, allocsLarge-allocsSmall)
+
+	// 若退化为全量克隆或 O(N) 落选对象分配，新增 18000 个域名 + 18000 个 IP 会使每次推送增加至少 36000 次堆分配。
+	const maxAllowedDelta = 2000.0
+	if allocsLarge-allocsSmall > maxAllowedDelta {
+		t.Fatalf("buildStatsPayload allocations scaled linearly with realtime cardinality: N=%d allocs=%.0f, N=%d allocs=%.0f (delta=%.0f > %.0f)",
+			smallN, allocsSmall, largeN, allocsLarge, allocsLarge-allocsSmall, maxAllowedDelta)
+	}
+
+	// 同时校验返回载荷中的 Top-10 与分页结果准确无误。
+	var frame struct {
+		Type string                `json:"type"`
+		Data realtime.StatsSummary `json:"data"`
+	}
+	if err := json.Unmarshal(lastPayload, &frame); err != nil {
+		t.Fatalf("unmarshal WS stats payload: %v", err)
+	}
+	if len(frame.Data.TopDomains) != 10 || frame.Data.TopDomains[0].Domain != "host-19999.example.com" {
+		t.Fatalf("unexpected top domains at N=%d: len=%d first=%+v", largeN, len(frame.Data.TopDomains), frame.Data.TopDomains[:min(1, len(frame.Data.TopDomains))])
+	}
+	if frame.Data.DomainsPage == nil || frame.Data.DomainsPage.Total != largeN || len(frame.Data.DomainsPage.Data) != 50 {
+		t.Fatalf("unexpected domains page at N=%d: %+v", largeN, frame.Data.DomainsPage)
+	}
+	if frame.Data.IPsPage == nil || frame.Data.IPsPage.Total != largeN || len(frame.Data.IPsPage.Data) != 50 {
+		t.Fatalf("unexpected ips page at N=%d: %+v", largeN, frame.Data.IPsPage)
 	}
 }

@@ -379,7 +379,16 @@ func TestBatchBufferSingleMinuteOverflowPerformance(t *testing.T) {
 	buf.SetMaxEntries(buffer.DefaultMaxTrafficEntries)
 	baseTS := time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC).UnixMilli()
 
-	// 先填满单一分钟 20000 条。
+	var evictBatches int64
+	var evictedItems int64
+	buf.SetOnTrafficEvicted(func(evicted []writer.TrafficUpdate) {
+		if len(evicted) > 0 {
+			evictBatches++
+			evictedItems += int64(len(evicted))
+		}
+	})
+
+	// 先填满单一分钟 20000 条，尚未触顶不应发生驱逐。
 	for i := 0; i < buffer.DefaultMaxTrafficEntries; i++ {
 		buf.Add("inst-perf", writer.TrafficUpdate{
 			Domain:      fmt.Sprintf("seed-%d.example.com", i),
@@ -394,10 +403,14 @@ func TestBatchBufferSingleMinuteOverflowPerformance(t *testing.T) {
 	if buf.Size() != buffer.DefaultMaxTrafficEntries {
 		t.Fatalf("expected size=%d, got %d", buffer.DefaultMaxTrafficEntries, buf.Size())
 	}
+	if evictBatches != 0 {
+		t.Fatalf("expected 0 eviction batches before cap exceeded, got %d", evictBatches)
+	}
 
-	// 同分钟再写入 2000 个新键，必须在 500ms 内完成（避免每键一次全量排序）。
-	start := time.Now()
-	for i := 0; i < 2000; i++ {
+	// 同分钟再写入 2500 个新键：按 10% 余量（headroom=2000）整批裁剪时最多触发 2 次排序驱逐，
+	// 而若退化为每键一次全量排序则会触发 2500 次驱逐批次。
+	const overflowKeys = 2500
+	for i := 0; i < overflowKeys; i++ {
 		buf.Add("inst-perf", writer.TrafficUpdate{
 			Domain:      fmt.Sprintf("overflow-%d.example.com", i),
 			IP:          "192.0.2.2",
@@ -408,19 +421,26 @@ func TestBatchBufferSingleMinuteOverflowPerformance(t *testing.T) {
 			TimestampMS: baseTS + 50000 + int64(i),
 		})
 	}
-	elapsed := time.Since(start)
 	if buf.Size() > buffer.DefaultMaxTrafficEntries {
 		t.Fatalf("buffer size %d exceeded hard cap %d", buf.Size(), buffer.DefaultMaxTrafficEntries)
 	}
-	if buf.TrafficDropped() < 2000 {
-		t.Fatalf("expected at least 2000 dropped entries, got %d", buf.TrafficDropped())
+	if buf.TrafficDropped() < overflowKeys {
+		t.Fatalf("expected at least %d dropped entries, got %d", overflowKeys, buf.TrafficDropped())
 	}
-	if elapsed > 500*time.Millisecond {
-		t.Fatalf("single-minute overflow of 2000 new keys took %v (want <= 500ms)", elapsed)
+	if evictedItems != buf.TrafficDropped() {
+		t.Fatalf("evicted callback items %d != TrafficDropped %d", evictedItems, buf.TrafficDropped())
+	}
+	headroom := buffer.DefaultMaxTrafficEntries / 10
+	maxExpectedBatches := int64((overflowKeys+headroom-1)/headroom) + 1
+	if evictBatches == 0 || evictBatches > maxExpectedBatches {
+		t.Fatalf("single-minute overflow of %d keys triggered %d eviction batches (want 1..%d via headroom trimming)",
+			overflowKeys, evictBatches, maxExpectedBatches)
 	}
 
-	// 同样覆盖刷盘失败后将整批条目合并回已存在条目的单分钟缓冲路径，不得退化为逐条全量排序。
-	mergeStart := time.Now()
+	// 同样覆盖刷盘失败后将整批条目合并回已存在条目的单分钟缓冲路径：
+	// 所有待合并条目入表后再统一执行一次裁剪（evictBatches == 1），不得退化为逐条全量排序。
+	evictBatches = 0
+	evictedItems = 0
 	out := buf.Flush(context.Background(), &hookTrafficWriter{
 		onTraffic: func(_ string, _ []writer.TrafficUpdate) error {
 			// 在刷盘写库期间模拟新到达 3000 个同分钟键，随后写库失败触发大批量合并回缓冲。
@@ -438,14 +458,16 @@ func TestBatchBufferSingleMinuteOverflowPerformance(t *testing.T) {
 			return errors.New("simulated write failure")
 		},
 	}, "inst-perf")
-	mergeElapsed := time.Since(mergeStart)
 	if out.TrafficOK {
 		t.Fatal("expected simulated flush failure")
 	}
 	if buf.Size() > buffer.DefaultMaxTrafficEntries {
 		t.Fatalf("buffer size %d exceeded hard cap after failed flush merge-back", buf.Size())
 	}
-	if mergeElapsed > 500*time.Millisecond {
-		t.Fatalf("failed-flush merge-back overflow took %v (want <= 500ms)", mergeElapsed)
+	if evictBatches != 1 {
+		t.Fatalf("failed-flush merge-back overflow triggered %d eviction batches (want exactly 1 consolidated trim)", evictBatches)
+	}
+	if evictedItems < 1000 {
+		t.Fatalf("expected failed-flush merge-back to actually trim overflow entries, evicted=%d", evictedItems)
 	}
 }

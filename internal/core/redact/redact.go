@@ -301,13 +301,45 @@ var (
 	jsonMarshalerType = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
 	textMarshalerType = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
 	rawMessageType    = reflect.TypeOf(json.RawMessage(nil))
+	lockMethodType    = reflect.TypeOf((*interface{ Lock() })(nil)).Elem()
 )
+
+// typeContainsNoCopyOrLocker 递归检查类型按值复制时是否会复制 sync.Locker（含 sync.Mutex / sync.RWMutex）
+// 或遵循 noCopy 约定的字段（含未导出字段），避免为调用指针接收者 Marshaler 复制已加锁的互斥锁导致永久死锁。
+func typeContainsNoCopyOrLocker(t reflect.Type) bool {
+	return typeContainsNoCopyOrLockerSeen(t, make(map[reflect.Type]bool))
+}
+
+func typeContainsNoCopyOrLockerSeen(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if t == nil || seen[t] {
+		return false
+	}
+	seen[t] = true
+	if t.Implements(lockMethodType) {
+		return true
+	}
+	if t.Kind() != reflect.Pointer && reflect.PointerTo(t).Implements(lockMethodType) {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.Struct:
+		for i := 0; i < t.NumField(); i++ {
+			if typeContainsNoCopyOrLockerSeen(t.Field(i).Type, seen) {
+				return true
+			}
+		}
+	case reflect.Array:
+		return typeContainsNoCopyOrLockerSeen(t.Elem(), seen)
+	}
+	return false
+}
 
 // AuditDetailWithKey 先在顶层做一次 JSON 归一（覆盖嵌套 map/slice 与任意结构体），
 // 再递归对字符串值执行统一脱敏（URL 凭据与查询参数、PEM、token 等）并对敏感键下的标量值遮蔽。
 // 当部分字段无法 JSON 序列化（如 NaN/Inf、chan、func、循环引用）或包含不可取址的指针接收者 Marshaler 时，
 // 改为单趟逐键反射遍历，按 encoding/json 优先级遵守 json.Marshaler / json.RawMessage / encoding.TextMarshaler
-// （对不可取址但指针类型实现了 Marshaler 的值复制一份可取址副本调用），按当前递归路径检测循环引用；
+// （对不可取址但指针类型实现了 Marshaler 的值复制一份可取址副本调用；若类型含 sync.Locker 或 noCopy 字段则不复制并直接输出占位符），
+// 按当前递归路径检测循环引用；
 // 若自定义 Marshaler 内部发生 panic，统一 recover 并返回占位符与 audit_detail_unserializable 标记，避免击穿后台协程。
 func AuditDetailWithKey(key []byte, detail map[string]any) (res map[string]any) {
 	if len(detail) == 0 {
@@ -498,6 +530,9 @@ func tryAuditCustomMarshaler(key []byte, rv reflect.Value, forceRedact bool) (an
 			if rv.CanAddr() {
 				ptr = rv.Addr()
 			} else {
+				if typeContainsNoCopyOrLocker(rv.Type()) {
+					return unserializableAuditPlaceholder, true
+				}
 				ptr = reflect.New(rv.Type())
 				ptr.Elem().Set(rv)
 			}
@@ -521,6 +556,9 @@ func tryAuditCustomMarshaler(key []byte, rv reflect.Value, forceRedact bool) (an
 			if rv.CanAddr() {
 				ptr = rv.Addr()
 			} else {
+				if typeContainsNoCopyOrLocker(rv.Type()) {
+					return unserializableAuditPlaceholder, true
+				}
 				ptr = reflect.New(rv.Type())
 				ptr.Elem().Set(rv)
 			}
