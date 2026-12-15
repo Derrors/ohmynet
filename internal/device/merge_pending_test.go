@@ -606,15 +606,16 @@ func TestSmartPendingNamingModelExtractionKindInferenceAndD1Protection(t *testin
 	}
 }
 
-// TestManualKindAndNameOnUnconfirmedDeviceNotOverwrittenByDiscovery 验证未确认设备上用户手动设置的类型（含显式设为 client）
-// 与名称（含与旧自动建议同名的手动保存）不会被后续自动发现覆盖。
+// TestManualKindAndNameOnUnconfirmedDeviceNotOverwrittenByDiscovery 验证：
+// 1. 未确认设备上用户实际修改了类型或名称后，后续自动发现不会覆盖；
+// 2. 仅编辑备注（或提交未变化的 name/kind）不会把未确认设备的 name_source/kind_source 误锁成 manual。
 func TestManualKindAndNameOnUnconfirmedDeviceNotOverwrittenByDiscovery(t *testing.T) {
 	env := setupDeviceTestEnv(t)
 	ctx := context.Background()
 	t0 := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
 	env.setNow(t0)
 
-	// 第 1 轮：发现两台未确认设备，其中一台带有 SSDP model 触发默认待确认名。
+	// 第 1 轮：发现三台未确认设备（含一台带 SSDP model 的设备与一台只改备注的对照设备）。
 	_, err := env.svc.ApplyObservations(ctx, []device.ObservationInput{
 		{MAC: "00:00:5e:00:53:61", IP: "192.168.1.61", Source: device.ObsSourceNeighbor, ObservedAt: t0},
 		{
@@ -624,6 +625,7 @@ func TestManualKindAndNameOnUnconfirmedDeviceNotOverwrittenByDiscovery(t *testin
 			Detail:     map[string]any{"model": "HomeBox-Mini"},
 			ObservedAt: t0,
 		},
+		{MAC: "00:00:5e:00:53:63", IP: "192.168.1.63", Source: device.ObsSourceNeighbor, ObservedAt: t0},
 	}, device.MergeOptions{Now: t0})
 	if err != nil {
 		t.Fatal(err)
@@ -639,31 +641,49 @@ func TestManualKindAndNameOnUnconfirmedDeviceNotOverwrittenByDiscovery(t *testin
 	}
 	devKind := byMAC["00:00:5e:00:53:61"]
 	devName := byMAC["00:00:5e:00:53:62"]
+	devNotesOnly := byMAC["00:00:5e:00:53:63"]
 
-	// 用户通过 Update 手动将第一台未确认设备的 kind 设为 client，不确认设备。
-	manualClient := device.KindClient
+	// 1. 用户实际修改第一台未确认设备的 kind（client -> host），不确认设备。
+	manualHost := device.KindHost
 	if _, err := env.svc.Update(ctx, "admin1", "192.0.2.1", devKind.ID, device.UpdateInput{
-		Kind: &manualClient,
+		Kind: &manualHost,
 	}); err != nil {
 		t.Fatalf("update pending device kind: %v", err)
 	}
 
-	// 用户通过 Update 手动保存第二台未确认设备的名称（即便值恰好等于当前 model）。
-	lockedName := "HomeBox-Mini"
+	// 2. 用户实际修改第二台未确认设备的名称。
+	customName := "Study-Box"
 	if _, err := env.svc.Update(ctx, "admin1", "192.0.2.1", devName.ID, device.UpdateInput{
-		Name: &lockedName,
+		Name: &customName,
 	}); err != nil {
 		t.Fatalf("update pending device name: %v", err)
 	}
 
-	// 第 2 轮：发现强类型推断信号（默认网关 + IGD + NAS 主机名）与更高优先级 mDNS 主机名。
+	// 3. 对第三台未确认设备提交完整编辑表单但仅修改备注（name 与 kind 与原值相同），不得锁死为 manual。
+	sameName := devNotesOnly.Name
+	sameKind := devNotesOnly.Kind
+	notes := "bedroom desk"
+	afterNotesOnly, err := env.svc.Update(ctx, "admin1", "192.0.2.1", devNotesOnly.ID, device.UpdateInput{
+		Name:  &sameName,
+		Kind:  &sameKind,
+		Notes: &notes,
+	})
+	if err != nil {
+		t.Fatalf("update pending device notes only: %v", err)
+	}
+	if afterNotesOnly.NameSource == device.NameSourceManual || afterNotesOnly.KindSource == device.KindSourceManual {
+		t.Fatalf("saving unchanged name/kind with notes-only edit must not lock sources to manual: name_source=%q kind_source=%q",
+			afterNotesOnly.NameSource, afterNotesOnly.KindSource)
+	}
+
+	// 第 2 轮：发现强类型推断信号（默认网关 + IGD）与更高优先级 mDNS 主机名。
 	t1 := t0.Add(time.Minute)
 	env.setNow(t1)
 	_, err = env.svc.ApplyObservations(ctx, []device.ObservationInput{
 		{
 			IP:       "192.168.1.61",
 			Source:   device.ObsSourceSSDP,
-			Hostname: "synology-nas",
+			Hostname: "isp-router",
 			Detail: map[string]any{
 				"deviceType": "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
 			},
@@ -675,9 +695,18 @@ func TestManualKindAndNameOnUnconfirmedDeviceNotOverwrittenByDiscovery(t *testin
 			Hostname:   "new-mdns-name.local",
 			ObservedAt: t1,
 		},
+		{
+			IP:       "192.168.1.63",
+			Source:   device.ObsSourceSSDP,
+			Hostname: "Bedroom-Router",
+			Detail: map[string]any{
+				"deviceType": "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+			},
+			ObservedAt: t1,
+		},
 	}, device.MergeOptions{
 		Now:        t1,
-		GatewayIPs: []string{"192.168.1.61"},
+		GatewayIPs: []string{"192.168.1.61", "192.168.1.63"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -687,15 +716,23 @@ func TestManualKindAndNameOnUnconfirmedDeviceNotOverwrittenByDiscovery(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotKindDev.Kind != device.KindClient {
-		t.Fatalf("manual kind=client on unconfirmed device was overwritten to %q", gotKindDev.Kind)
+	if gotKindDev.Kind != device.KindHost || gotKindDev.KindSource != device.KindSourceManual {
+		t.Fatalf("manual kind=host on unconfirmed device was overwritten: kind=%q source=%q", gotKindDev.Kind, gotKindDev.KindSource)
 	}
 
 	gotNameDev, err := env.svc.Get(ctx, devName.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotNameDev.Name != lockedName {
-		t.Fatalf("manual name=%q on unconfirmed device was overwritten to %q", lockedName, gotNameDev.Name)
+	if gotNameDev.Name != customName || gotNameDev.NameSource != device.NameSourceManual {
+		t.Fatalf("manual name=%q on unconfirmed device was overwritten: name=%q source=%q", customName, gotNameDev.Name, gotNameDev.NameSource)
+	}
+
+	gotNotesDev, err := env.svc.Get(ctx, devNotesOnly.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotNotesDev.Kind != device.KindRouter || gotNotesDev.Name != "Bedroom-Router" {
+		t.Fatalf("expected notes-only edited pending device to stay auto-enrichable, got name=%q kind=%q", gotNotesDev.Name, gotNotesDev.Kind)
 	}
 }

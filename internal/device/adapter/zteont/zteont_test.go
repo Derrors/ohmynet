@@ -3022,4 +3022,191 @@ func TestZTEONTSessionDisplacedAfterConfirmedLoginReturnsSessionExpired(t *testi
 			t.Fatalf("expected session_expired after confirmed GCH login, got %q (err=%v)", got, err)
 		}
 	})
+
+	t.Run("gch_no_cookie_unconfirmed_fail_closed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
+				_, _ = w.Write([]byte(`<html><form action="/login.gch"><input name="Username"><input name="Password"><input name="Frm_Logintoken" value="42"></form></html>`))
+			case r.Method == http.MethodPost && r.URL.Path == "/login.gch":
+				_, _ = w.Write([]byte("<html><body><script>top.location='/';</script></body></html>"))
+			case r.Method == http.MethodPost && r.URL.Path == "/logout.gch":
+				_, _ = w.Write([]byte("ok"))
+			case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
+				http.Redirect(w, r, "/login.gch", http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "WRONG",
+			FirmwareFamily:       FirmwareFamilyGCH,
+			LoginPath:            "/login.gch",
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = adp.ReadSnapshot(context.Background())
+		if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryAuthFailed {
+			t.Fatalf("expected auth_failed when login was never confirmed, got %q (err=%v)", got, err)
+		}
+	})
+
+	t.Run("gch_prelogin_cookie_wrong_password_fail_closed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "prelogin-anon-sid", Path: "/"})
+				_, _ = w.Write([]byte(`<html><form action="/login.gch"><input name="Username"><input name="Password"><input name="Frm_Logintoken" value="42"></form></html>`))
+			case r.Method == http.MethodPost && r.URL.Path == "/login.gch":
+				// 错误密码：固件返回一个不含已知失败特征的页面，且不下发新 Cookie
+				_, _ = w.Write([]byte("<html><body><script>top.location='/';</script></body></html>"))
+			case r.Method == http.MethodPost && r.URL.Path == "/logout.gch":
+				_, _ = w.Write([]byte("ok"))
+			case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
+				http.Redirect(w, r, "/login.gch", http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "WRONG",
+			FirmwareFamily:       FirmwareFamilyGCH,
+			LoginPath:            "/login.gch",
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = adp.ReadSnapshot(context.Background())
+		if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryAuthFailed {
+			t.Fatalf("expected auth_failed when only pre-login anonymous cookie exists, got %q (err=%v)", got, err)
+		}
+	})
+
+	t.Run("lua_prelogin_cookie_wrong_password_fail_closed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			switch {
+			case r.Method == http.MethodGet && q.Get("_tag") == "login_entry":
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "prelogin-anon-sid", Path: "/"})
+				_, _ = w.Write(loadFixture(t, "lua_login_entry.xml"))
+			case r.Method == http.MethodGet && q.Get("_tag") == "login_token":
+				_, _ = w.Write(loadFixture(t, "lua_login_token.xml"))
+			case r.Method == http.MethodPost && q.Get("_tag") == "login_entry":
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = w.Write([]byte(`<ajax_response_xml_root><login_need_refresh>1</login_need_refresh></ajax_response_xml_root>`))
+			case r.Method == http.MethodPost && q.Get("_tag") == "logout_entry":
+				_, _ = w.Write([]byte(`<ajax_response_xml_root/>`))
+			case r.Method == http.MethodGet && q.Get("_type") == "menuData":
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = w.Write([]byte(`<ajax_response_xml_root><login_need_refresh>1</login_need_refresh></ajax_response_xml_root>`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "WRONG",
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = adp.ReadSnapshot(context.Background())
+		if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryAuthFailed {
+			t.Fatalf("expected auth_failed when Lua login only has pre-login anonymous cookie, got %q (err=%v)", got, err)
+		}
+	})
+
+	t.Run("gch_prelogin_cookie_reemitted_unchanged_fail_closed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "prelogin-anon-sid", Path: "/"})
+				_, _ = w.Write([]byte(`<html><form action="/login.gch"><input name="Username"><input name="Password"><input name="Frm_Logintoken" value="42"></form></html>`))
+			case r.Method == http.MethodPost && r.URL.Path == "/login.gch":
+				// 重复下发相同的匿名 Cookie 值，不构成新会话确认
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "prelogin-anon-sid", Path: "/"})
+				_, _ = w.Write([]byte("<html><body><script>top.location='/';</script></body></html>"))
+			case r.Method == http.MethodPost && r.URL.Path == "/logout.gch":
+				_, _ = w.Write([]byte("ok"))
+			case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
+				http.Redirect(w, r, "/login.gch", http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "WRONG",
+			FirmwareFamily:       FirmwareFamilyGCH,
+			LoginPath:            "/login.gch",
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = adp.ReadSnapshot(context.Background())
+		if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryAuthFailed {
+			t.Fatalf("expected auth_failed when POST re-emits unchanged pre-login cookie, got %q (err=%v)", got, err)
+		}
+	})
+
+	t.Run("gch_prelogin_cookie_rotated_on_login_then_displaced", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/login.gch":
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "prelogin-anon-sid", Path: "/"})
+				_, _ = w.Write([]byte(`<html><form action="/login.gch"><input name="Username"><input name="Password"><input name="Frm_Logintoken" value="42"></form></html>`))
+			case r.Method == http.MethodPost && r.URL.Path == "/login.gch":
+				// 密码正确：登录 POST 轮换了会话 Cookie 值
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "authed-sid-v2", Path: "/"})
+				_, _ = w.Write([]byte("<html><body>login ok</body></html>"))
+			case r.Method == http.MethodPost && r.URL.Path == "/logout.gch":
+				_, _ = w.Write([]byte("ok"))
+			case r.Method == http.MethodGet && r.URL.Path == "/getpage.gch":
+				http.Redirect(w, r, "/login.gch", http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		adp, err := NewAdapter(Config{
+			NetMgr:               netx.NewManager(netx.Config{}),
+			Address:              srv.URL,
+			Username:             "user",
+			Password:             "pass",
+			FirmwareFamily:       FirmwareFamilyGCH,
+			LoginPath:            "/login.gch",
+			allowLoopbackForTest: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = adp.ReadSnapshot(context.Background())
+		if got := adapter.ErrorCategory(err); got != adapter.ErrCategorySessionExpired {
+			t.Fatalf("expected session_expired after login rotated session cookie, got %q (err=%v)", got, err)
+		}
+	})
 }

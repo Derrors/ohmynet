@@ -84,6 +84,7 @@ type Service struct {
 	ontPollMu      sync.Mutex
 	ontConfigGen   map[string]uint64    // 由 writeMu 保护：配置变更/解绑/删除/密钥轮换时递增，用于丢弃在途过期轮询结果
 	ontLastAttempt map[string]time.Time // 由 writeMu 保护：进程内光猫探测时间，防止落盘失败绕过 5 分钟限频
+	ontConfiguring map[string]int       // 由 writeMu 保护：配置写入进行中的光猫设备计数，防止密钥钩子提前唤醒调度器用旧配置抢跑
 
 	discRunner    schedule.Runner
 	ontRunner     schedule.Runner
@@ -129,6 +130,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		pmAppliedMutations: make(map[string]portMappingStepMutation),
 		ontConfigGen:       make(map[string]uint64),
 		ontLastAttempt:     make(map[string]time.Time),
+		ontConfiguring:     make(map[string]int),
 		schedReset:         make(chan struct{}, 1),
 		ontSchedReset:      make(chan struct{}, 1),
 		pmSchedReset:       make(chan struct{}, 1),
@@ -371,7 +373,10 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		if utf8.RuneCountInString(name) > maxNameLength {
 			return nil, fmt.Errorf("%w: name exceeds %d characters", ErrInvalidInput, maxNameLength)
 		}
-		nameSource = NameSourceManual
+		// 仅在名称相对原值发生实际变更时置为 manual，避免完整编辑表单只改备注时误锁待确认设备名称。
+		if name != cur.Name {
+			nameSource = NameSourceManual
+		}
 	}
 	if in.Kind != nil {
 		k, err := ValidateKind(*in.Kind, false)
@@ -379,7 +384,10 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 			return nil, err
 		}
 		kind = k
-		kindSource = KindSourceManual
+		// 仅在设备类型相对原值发生实际变更时置为 manual。
+		if kind != cur.Kind {
+			kindSource = KindSourceManual
+		}
 	}
 	if in.MAC != nil {
 		m, err := NormalizeMAC(*in.MAC)

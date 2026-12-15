@@ -1572,7 +1572,8 @@
       "refreshNow": "Refresh Now",
       "authFailedPaused": "ONT login failed; automatic polling is paused to prevent lockout. Verify and re-save credentials to resume.",
       "unsupportedFirmwarePaused": "ONT login endpoint or firmware protocol is unsupported; automatic polling is paused. Check address, account role, or firmware and re-save to resume.",
-      "sessionExpiredNotice": "ONT session expired or was displaced during read; automatic polling remains active and will retry after the 5-minute minimum interval.",
+      "sessionExpiredEscalatedPaused": "ONT session expired 3 consecutive times; escalated to authentication failure and paused automatic polling to prevent lockout. Verify credentials and re-save to resume.",
+      "sessionExpiredNotice": "ONT session expired or was displaced during read; automatic polling remains active and will retry after the 5-minute minimum interval (3 consecutive session expirations escalate to auth failure and pause polling).",
       "states": {
         "idle": "Idle",
         "ok": "OK",

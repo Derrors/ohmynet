@@ -366,12 +366,13 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 		}
 	}()
 
+	preLoginCookies := cli.snapshotSessionCookies()
 	loginResp, err := cli.do(ctx, http.MethodPost, "/?_type=loginData&_tag=login_entry", form, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	loginConfirmed, loginErr := evaluateLuaLoginResponse(cli, loginResp)
+	loginConfirmed, loginErr := evaluateLuaLoginResponse(cli, preLoginCookies, loginResp)
 	if loginErr != nil {
 		// 服务端已明确拒绝登录（未建会话），无需再发登出 POST
 		shouldLogout = false
@@ -646,11 +647,12 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 		"Origin":  cli.originHeader(),
 		"Referer": cli.refererHeader(loginPath),
 	}
+	preLoginCookies := cli.snapshotSessionCookies()
 	loginResp, err := cli.do(ctx, http.MethodPost, loginPath, form, loginHeaders)
 	if err != nil {
 		return nil, err
 	}
-	loginConfirmed, loginErr := evaluateGCHLoginResponse(cli, loginResp)
+	loginConfirmed, loginErr := evaluateGCHLoginResponse(cli, preLoginCookies, loginResp)
 	if loginErr != nil {
 		shouldLogout = false
 		return nil, loginErr
@@ -958,7 +960,7 @@ func resolveRoleEndpoints(resolved map[string]string, role string, candidates []
 //   - 空响应、非 200、JSON、HTML、非法 XML、含任何错误字段或登录页标记 -> 立刻返回 auth_failed（锁定则返回 rate_limited）；
 //   - 仅当出现明确成功信号（会话 Cookie、sess_token、IF_ERRORSTR=SUCC 等）时返回 confirmed=true；
 //   - 干净空 XML 根在无显式错误时返回 confirmed=false，后续状态页若无有效结构仍一律归为 auth_failed。
-func evaluateLuaLoginResponse(cli *whitelistedClient, resp *clientResponse) (bool, error) {
+func evaluateLuaLoginResponse(cli *whitelistedClient, preLoginCookies map[string]string, resp *clientResponse) (bool, error) {
 	if resp == nil {
 		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT login rejected"}
 	}
@@ -1018,8 +1020,8 @@ func evaluateLuaLoginResponse(cli *whitelistedClient, resp *clientResponse) (boo
 	}
 
 	// 注意：ZTE Lua/XML 固件登录成功时常返回 Set-Cookie + <login_need_refresh>1</login_need_refresh> 通知前端跳转主界面；
-	// 仅在无错误字段且有明确会话 Cookie / SUCC / sess_token 时才认定 confirmed=true；无 Cookie 时由后续状态页 fail-closed 复核。
-	confirmed := cli.hasSessionCookie(resp.SetCookies) ||
+	// 仅在无错误字段且本次 POST 新下发/轮换了会话 Cookie（相对登录前 jar 快照），或明确返回 SUCC / sess_token 时才认定 confirmed=true。
+	confirmed := cli.hasNewOrChangedSessionCookie(preLoginCookies, resp.SetCookies) ||
 		strings.EqualFold(firstParam(kv, "IF_ERRORSTR"), "SUCC") ||
 		firstParam(kv, "sess_token", "SessToken", "sid") != "" ||
 		strings.EqualFold(firstParam(kv, "login_status", "loginResult"), "success") ||
@@ -1027,7 +1029,7 @@ func evaluateLuaLoginResponse(cli *whitelistedClient, resp *clientResponse) (boo
 	return confirmed, nil
 }
 
-func evaluateGCHLoginResponse(cli *whitelistedClient, resp *clientResponse) (bool, error) {
+func evaluateGCHLoginResponse(cli *whitelistedClient, preLoginCookies map[string]string, resp *clientResponse) (bool, error) {
 	if resp == nil {
 		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
 	}
@@ -1055,7 +1057,7 @@ func evaluateGCHLoginResponse(cli *whitelistedClient, resp *clientResponse) (boo
 	if isRedirectedToLogin(resp) || looksLikeGCHLoginFailure(trimmed) || isGCHLoginPage(trimmed) || looksLikeLoginPage(trimmed) {
 		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
 	}
-	confirmed := cli.hasSessionCookie(resp.SetCookies)
+	confirmed := cli.hasNewOrChangedSessionCookie(preLoginCookies, resp.SetCookies)
 	return confirmed, nil
 }
 

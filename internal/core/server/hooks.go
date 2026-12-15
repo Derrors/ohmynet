@@ -13,6 +13,33 @@ import (
 
 const hookCertReloadTimeout = 10 * time.Second
 
+type mihomoSecretHookTarget interface {
+	NotifySecretChanged(secretID string)
+	InstanceIDsBySecret(secretID string) []string
+}
+
+type mihomoLogHubHookTarget interface {
+	NotifyInstanceChanged(instanceID string)
+}
+
+type ingressSecretHookTarget interface {
+	InvalidateSecretCache()
+	ReloadCertificates(ctx context.Context) error
+}
+
+type secretChangeNotifier interface {
+	NotifySecretChanged(secretID string)
+}
+
+type secretHookTargets struct {
+	mihomo       mihomoSecretHookTarget
+	mihomoLogHub mihomoLogHubHookTarget
+	ingress      ingressSecretHookTarget
+	tunnel       secretChangeNotifier
+	agent        secretChangeNotifier
+	device       secretChangeNotifier
+}
+
 // secretKindMatches 检查密钥变更前（Original）与变更后的 kind 是否命中目标集合，
 // 确保仅将更新/删除通知分发给关心对应 kind 的模块，同时兼容 kind 变更迁移场景。
 func secretKindMatches(e *core.RecordEvent, targets ...string) bool {
@@ -69,43 +96,66 @@ func RegisterHooks(svcs *Services) {
 		return e.Next()
 	})
 
-	// 密钥元数据或密文更新后，按新旧 kind 精准通知关心该类型的依赖方，避免无关密钥变更引发跨模块锁竞争与全表扫描。
+	var targets secretHookTargets
+	if svcs.Mihomo != nil {
+		targets.mihomo = svcs.Mihomo
+	}
+	if svcs.MihomoLogHub != nil {
+		targets.mihomoLogHub = svcs.MihomoLogHub
+	}
+	if svcs.Ingress != nil {
+		targets.ingress = svcs.Ingress
+	}
+	if svcs.Tunnel != nil {
+		targets.tunnel = svcs.Tunnel
+	}
+	if svcs.Agent != nil {
+		targets.agent = svcs.Agent
+	}
+	if svcs.Device != nil {
+		targets.device = svcs.Device
+	}
+	registerSecretHooks(app, targets)
+}
+
+// registerSecretHooks 绑定密钥更新与删除后的按 kind 精准分发钩子。
+func registerSecretHooks(app core.App, targets secretHookTargets) {
 	app.OnRecordAfterUpdateSuccess(migrations.CollectionSecrets).BindFunc(func(e *core.RecordEvent) error {
 		if e.Record != nil {
 			secretID := e.Record.Id
-			if svcs.Mihomo != nil && secretKindMatches(e, secret.KindMihomo) {
-				svcs.Mihomo.NotifySecretChanged(secretID)
-				if svcs.MihomoLogHub != nil {
-					for _, instID := range svcs.Mihomo.InstanceIDsBySecret(secretID) {
-						svcs.MihomoLogHub.NotifyInstanceChanged(instID)
+			if targets.mihomo != nil && secretKindMatches(e, secret.KindMihomo) {
+				targets.mihomo.NotifySecretChanged(secretID)
+				if targets.mihomoLogHub != nil {
+					for _, instID := range targets.mihomo.InstanceIDsBySecret(secretID) {
+						targets.mihomoLogHub.NotifyInstanceChanged(instID)
 					}
 				}
 			}
-			if svcs.Ingress != nil {
+			if targets.ingress != nil {
 				if secretKindMatches(e, secret.KindBasicAuth) {
-					svcs.Ingress.InvalidateSecretCache()
+					targets.ingress.InvalidateSecretCache()
 				}
 				if secretKindMatches(e, secret.KindTLSKey) {
 					reloadCtx, cancel := context.WithTimeout(context.Background(), hookCertReloadTimeout)
-					_ = svcs.Ingress.ReloadCertificates(reloadCtx)
+					_ = targets.ingress.ReloadCertificates(reloadCtx)
 					cancel()
 				}
 			}
-			if svcs.Tunnel != nil && secretKindMatches(e, secret.KindFRP) {
-				svcs.Tunnel.NotifySecretChanged(secretID)
+			if targets.tunnel != nil && secretKindMatches(e, secret.KindFRP) {
+				targets.tunnel.NotifySecretChanged(secretID)
 			}
-			if svcs.Agent != nil && secretKindMatches(e, secret.KindAgent, secret.KindFRP) {
-				svcs.Agent.NotifySecretChanged(secretID)
+			if targets.agent != nil && secretKindMatches(e, secret.KindAgent, secret.KindFRP) {
+				targets.agent.NotifySecretChanged(secretID)
 			}
-			if svcs.Device != nil && secretKindMatches(e, secret.KindDevice) {
-				svcs.Device.NotifySecretChanged(secretID)
+			if targets.device != nil && secretKindMatches(e, secret.KindDevice) {
+				targets.device.NotifySecretChanged(secretID)
 			}
 		}
 		return e.Next()
 	})
 	app.OnRecordAfterDeleteSuccess(migrations.CollectionSecrets).BindFunc(func(e *core.RecordEvent) error {
-		if e.Record != nil && svcs.Ingress != nil && secretKindMatches(e, secret.KindBasicAuth) {
-			svcs.Ingress.InvalidateSecretCache()
+		if e.Record != nil && targets.ingress != nil && secretKindMatches(e, secret.KindBasicAuth) {
+			targets.ingress.InvalidateSecretCache()
 		}
 		return e.Next()
 	})
