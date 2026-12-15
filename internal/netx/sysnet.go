@@ -74,45 +74,57 @@ type LinkInfo struct {
 //   - physicalDevice：<root>/<if>/device 存在即为物理硬件接口；
 //   - bridgePorts：<root>/<if>/brif/* 下的网桥端口名；
 //   - lowerLinks：<root>/<if>/lower_* 符号链接与 bonding/slaves 下的下层接口名（覆盖 VLAN/bond/聚合）。
-func InspectSysfsLinkTopology(sysNetRoot, linkName string) (physicalDevice bool, bridgePorts []string, lowerLinks []string) {
+//
+// 当 sysfs 目录不可读或返回权限/IO 错误时返回非 nil 错误，绝不静默退化为全虚拟网卡。
+func InspectSysfsLinkTopology(sysNetRoot, linkName string) (physicalDevice bool, bridgePorts []string, lowerLinks []string, err error) {
 	if strings.TrimSpace(sysNetRoot) == "" || strings.TrimSpace(linkName) == "" {
-		return false, nil, nil
+		return false, nil, nil, errors.New("empty sysfs root or link name")
 	}
 	if strings.ContainsAny(linkName, "/\\") || linkName == "." || linkName == ".." {
-		return false, nil, nil
+		return false, nil, nil, fmt.Errorf("invalid link name %q", linkName)
 	}
 	ifDir := filepath.Join(sysNetRoot, linkName)
-	if _, err := os.Lstat(filepath.Join(ifDir, "device")); err == nil {
-		physicalDevice = true
+	entries, err := os.ReadDir(ifDir)
+	if err != nil {
+		return false, nil, nil, fmt.Errorf("read sysfs link dir %q: %w", ifDir, err)
 	}
-	if entries, err := os.ReadDir(filepath.Join(ifDir, "brif")); err == nil && len(entries) > 0 {
-		bridgePorts = make([]string, 0, len(entries))
-		for _, ent := range entries {
-			if n := strings.TrimSpace(ent.Name()); n != "" {
-				bridgePorts = append(bridgePorts, n)
+	if _, statErr := os.Lstat(filepath.Join(ifDir, "device")); statErr == nil {
+		physicalDevice = true
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return false, nil, nil, fmt.Errorf("stat sysfs device %q: %w", linkName, statErr)
+	}
+	if brEntries, brErr := os.ReadDir(filepath.Join(ifDir, "brif")); brErr == nil {
+		if len(brEntries) > 0 {
+			bridgePorts = make([]string, 0, len(brEntries))
+			for _, ent := range brEntries {
+				if n := strings.TrimSpace(ent.Name()); n != "" {
+					bridgePorts = append(bridgePorts, n)
+				}
 			}
+			sort.Strings(bridgePorts)
 		}
-		sort.Strings(bridgePorts)
+	} else if !errors.Is(brErr, os.ErrNotExist) {
+		return false, nil, nil, fmt.Errorf("read sysfs brif %q: %w", linkName, brErr)
 	}
 	lowerSeen := make(map[string]struct{})
-	if entries, err := os.ReadDir(ifDir); err == nil {
-		for _, ent := range entries {
-			name := ent.Name()
-			if !strings.HasPrefix(name, "lower_") {
-				continue
-			}
-			lower := strings.TrimPrefix(name, "lower_")
-			if lower != "" {
-				lowerSeen[lower] = struct{}{}
-			}
+	for _, ent := range entries {
+		name := ent.Name()
+		if !strings.HasPrefix(name, "lower_") {
+			continue
+		}
+		lower := strings.TrimPrefix(name, "lower_")
+		if lower != "" {
+			lowerSeen[lower] = struct{}{}
 		}
 	}
-	if raw, err := os.ReadFile(filepath.Join(ifDir, "bonding", "slaves")); err == nil {
+	if raw, slaveErr := os.ReadFile(filepath.Join(ifDir, "bonding", "slaves")); slaveErr == nil {
 		for _, f := range strings.Fields(string(raw)) {
 			if f != "" {
 				lowerSeen[f] = struct{}{}
 			}
 		}
+	} else if !errors.Is(slaveErr, os.ErrNotExist) {
+		return false, nil, nil, fmt.Errorf("read sysfs bonding slaves %q: %w", linkName, slaveErr)
 	}
 	if len(lowerSeen) > 0 {
 		lowerLinks = make([]string, 0, len(lowerSeen))
@@ -121,7 +133,7 @@ func InspectSysfsLinkTopology(sysNetRoot, linkName string) (physicalDevice bool,
 		}
 		sort.Strings(lowerLinks)
 	}
-	return physicalDevice, bridgePorts, lowerLinks
+	return physicalDevice, bridgePorts, lowerLinks, nil
 }
 
 // RouteInfo 描述路由表中的单条路由。

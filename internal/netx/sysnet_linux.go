@@ -3,6 +3,7 @@
 package netx
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -22,6 +23,11 @@ type LinuxSysNet struct {
 // NewLinuxSysNet 创建 Linux 系统网络读取实现。
 func NewLinuxSysNet() *LinuxSysNet {
 	return &LinuxSysNet{}
+}
+
+// NewLinuxSysNetWithRoot 创建指定 sysfs 根目录的 LinuxSysNet（主要用于测试覆盖 sysfs 拓扑与不可读路径）。
+func NewLinuxSysNetWithRoot(sysNetRoot string) *LinuxSysNet {
+	return &LinuxSysNet{sysNetRoot: strings.TrimSpace(sysNetRoot)}
 }
 
 func (l *LinuxSysNet) sysRoot() string {
@@ -46,16 +52,27 @@ func isTUNInterface(sysNetRoot string, link netlink.Link) bool {
 }
 
 // Links 读取全部网络接口及其 TUN、硬件设备与网桥/下层拓扑标识。
+// 当 sysfs 根目录不可读或接口拓扑目录读取返回非 ENOENT 错误时直接报错，避免静默退化为全虚拟网卡。
 func (l *LinuxSysNet) Links() ([]LinkInfo, error) {
+	sysRoot := l.sysRoot()
+	if _, err := os.ReadDir(sysRoot); err != nil {
+		return nil, fmt.Errorf("read sysfs net root %q: %w", sysRoot, err)
+	}
 	links, err := netlink.LinkList()
 	if err != nil {
 		return nil, fmt.Errorf("list links: %w", err)
 	}
-	sysRoot := l.sysRoot()
 	out := make([]LinkInfo, 0, len(links))
 	for _, lk := range links {
 		attrs := lk.Attrs()
-		hasDev, brPorts, lowerLinks := InspectSysfsLinkTopology(sysRoot, attrs.Name)
+		hasDev, brPorts, lowerLinks, topoErr := InspectSysfsLinkTopology(sysRoot, attrs.Name)
+		if topoErr != nil {
+			if errors.Is(topoErr, os.ErrNotExist) {
+				// 接口在 netlink 枚举与 sysfs 读取之间瞬时消失时跳过该条目，避免单接口抖动误报。
+				continue
+			}
+			return nil, fmt.Errorf("inspect sysfs topology for %q: %w", attrs.Name, topoErr)
+		}
 		phys := hasDev
 		out = append(out, LinkInfo{
 			Index:          attrs.Index,

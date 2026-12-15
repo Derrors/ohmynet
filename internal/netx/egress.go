@@ -52,6 +52,53 @@ func IsVirtualLink(lk LinkInfo) bool {
 	return false
 }
 
+// isTunnelOrLoopbackLink 判断接口是否为 TUN/TAP、WireGuard 等隧道或回环接口（在任何场景下均不得视为物理出口）。
+func isTunnelOrLoopbackLink(lk LinkInfo) bool {
+	if lk.IsTUN || lk.IsLoopback {
+		return true
+	}
+	typ := strings.ToLower(strings.TrimSpace(lk.Type))
+	switch typ {
+	case "tun", "tuntap", "wireguard", "dummy", "vxlan",
+		"gre", "gretap", "ip6gre", "sit", "ip6tnl", "ipip", "xfrm",
+		"ifb", "nlmon", "vrf", "loopback":
+		return true
+	}
+	name := strings.ToLower(strings.TrimSpace(lk.Name))
+	if name == "" || name == "lo" || name == "ovs-system" {
+		return true
+	}
+	for _, pfx := range []string{"utun", "tun", "wg", "tailscale"} {
+		if strings.HasPrefix(name, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// isContainerUplinkLink 判断接口是否为容器或 LXC 独立网络命名空间中的上联口（veth/macvlan/ipvlan）。
+// 隧道接口（TUN/WireGuard 等）与网桥（docker0/br-* 等）在任何情况下都不属于此类。
+func isContainerUplinkLink(lk LinkInfo) bool {
+	if isTunnelOrLoopbackLink(lk) {
+		return false
+	}
+	typ := strings.ToLower(strings.TrimSpace(lk.Type))
+	switch typ {
+	case "veth", "macvlan", "ipvlan":
+	default:
+		return false
+	}
+	name := strings.ToLower(strings.TrimSpace(lk.Name))
+	for _, pfx := range []string{
+		"docker", "br-", "virbr", "cni", "flannel", "calico", "podman", "kube-", "dummy",
+	} {
+		if strings.HasPrefix(name, pfx) {
+			return false
+		}
+	}
+	return true
+}
+
 // ListPhysicalLinks 返回所有非虚拟的可用物理网卡列表（按名称排序，供 M5 设备发现使用）。
 func ListPhysicalLinks(sys SysNet) ([]LinkInfo, error) {
 	if sys == nil {
@@ -110,7 +157,7 @@ func SelectPhysicalEgress(sys SysNet) (*EgressInfo, error) {
 		return LinkInfo{}, false
 	}
 
-	pickDefault := func(routes []RouteInfo) (RouteInfo, LinkInfo, bool) {
+	pickDefault := func(routes []RouteInfo, allowContainerUplink bool) (RouteInfo, LinkInfo, bool) {
 		type candidate struct {
 			route RouteInfo
 			link  LinkInfo
@@ -127,9 +174,13 @@ func SelectPhysicalEgress(sys SysNet) (*EgressInfo, error) {
 			if !ok {
 				continue
 			}
-			// S5：统一使用 IsVirtualLink 排除 TUN/回环/网桥/veth/macvlan/ipvlan/ovs-system 等虚拟接口。
+			// 优先跳过虚拟网卡（宿主机上有物理/OVS 出口时始终选物理口）；
+			// 若整个命名空间内无任何非虚拟默认路由（LXC/容器独立网络命名空间），
+			// 二轮回退允许 veth/macvlan/ipvlan 上联口，但仍严格禁止 TUN/WireGuard/网桥。
 			if IsVirtualLink(lk) {
-				continue
+				if !allowContainerUplink || !isContainerUplinkLink(lk) {
+					continue
+				}
 			}
 			cands = append(cands, candidate{route: r, link: lk})
 		}
@@ -148,8 +199,12 @@ func SelectPhysicalEgress(sys SysNet) (*EgressInfo, error) {
 		return cands[0].route, cands[0].link, true
 	}
 
-	v4Route, v4Link, hasV4 := pickDefault(v4Routes)
-	v6Route, v6Link, hasV6 := pickDefault(v6Routes)
+	v4Route, v4Link, hasV4 := pickDefault(v4Routes, false)
+	v6Route, v6Link, hasV6 := pickDefault(v6Routes, false)
+	if !hasV4 && !hasV6 {
+		v4Route, v4Link, hasV4 = pickDefault(v4Routes, true)
+		v6Route, v6Link, hasV6 = pickDefault(v6Routes, true)
+	}
 
 	if !hasV4 && !hasV6 {
 		return nil, ErrNoPhysicalEgress

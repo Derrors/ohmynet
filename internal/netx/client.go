@@ -20,6 +20,8 @@ import (
 const (
 	// defaultEgressCacheTTL 为物理出口探测结果的默认短 TTL，避免每次拨号/探测重复触发 netlink 路由枚举。
 	defaultEgressCacheTTL = 4 * time.Second
+	// defaultDirectLANCacheTTL 为 /sub 局域网直连网卡拓扑快照的默认短 TTL（5 秒，网卡拓扑变化时随出口缓存一并失效）。
+	defaultDirectLANCacheTTL = 5 * time.Second
 	// maxPooledTransports 限制 Manager 内复用 HTTP Transport 连接池的槽位上限，防止异常参数导致内存无界增长。
 	maxPooledTransports = 64
 )
@@ -36,6 +38,11 @@ type Config struct {
 	//   - < 0：显式禁用缓存；
 	//   - == 0：使用真实 LinuxSysNet 时默认启用 4 秒缓存，注入自定义测试 SysNet 时默认禁用以保持测试确定性。
 	EgressCacheTTL time.Duration
+	// DirectLANCacheTTL 可选配置 /sub 局域网直连拓扑快照缓存 TTL：
+	//   - > 0：启用指定时长的短 TTL 缓存；
+	//   - < 0：显式禁用缓存；
+	//   - == 0：使用真实 LinuxSysNet 时默认启用 5 秒缓存，注入自定义测试 SysNet 时默认禁用以保持测试确定性。
+	DirectLANCacheTTL time.Duration
 	// Now 可选时钟函数（供单元测试注入确定时间）。
 	Now func() time.Time
 	// LocalHostLookup 可选覆盖单标签本地主机名（无点号，如 localhost 或 Docker 容器名）的解析器（主要用于单元测试，M7）。
@@ -72,8 +79,22 @@ type Manager struct {
 	egressCacheAt  time.Time
 	egressGen      uint64
 
+	directLANMu       sync.RWMutex
+	directLANCacheTTL time.Duration
+	directLANCache    *directLANTopologySnapshot
+	directLANCacheAt  time.Time
+	directLANGen      uint64
+
 	transportMu   sync.RWMutex
 	transportPool map[transportPoolKey]*http.Transport
+}
+
+type directLANTopologySnapshot struct {
+	links      []LinkInfo
+	addrs      []IPAddrInfo
+	physByIdx  map[int]bool
+	physByName map[string]bool
+	physCount  int
 }
 
 // NewManager 创建 netx 管理器实例。
@@ -102,16 +123,25 @@ func NewManager(cfg Config) *Manager {
 	} else if cacheTTL < 0 {
 		cacheTTL = 0
 	}
+	directLANTTL := cfg.DirectLANCacheTTL
+	if directLANTTL == 0 {
+		if _, isReal := sys.(*LinuxSysNet); isReal {
+			directLANTTL = defaultDirectLANCacheTTL
+		}
+	} else if directLANTTL < 0 {
+		directLANTTL = 0
+	}
 	return &Manager{
-		sys:             sys,
-		dnsUpstreams:    upstreams,
-		tracer:          tracer,
-		overrideV4:      cfg.OverrideSourceV4.Unmap(),
-		overrideV6:      cfg.OverrideSourceV6.Unmap(),
-		localHostLookup: cfg.LocalHostLookup,
-		now:             nowFn,
-		egressCacheTTL:  cacheTTL,
-		transportPool:   make(map[transportPoolKey]*http.Transport),
+		sys:               sys,
+		dnsUpstreams:      upstreams,
+		tracer:            tracer,
+		overrideV4:        cfg.OverrideSourceV4.Unmap(),
+		overrideV6:        cfg.OverrideSourceV6.Unmap(),
+		localHostLookup:   cfg.LocalHostLookup,
+		now:               nowFn,
+		egressCacheTTL:    cacheTTL,
+		directLANCacheTTL: directLANTTL,
+		transportPool:     make(map[transportPoolKey]*http.Transport),
 	}
 }
 
@@ -150,7 +180,7 @@ func (m *Manager) DNSUpstreams() []string {
 	return out
 }
 
-// InvalidateEgressCache 主动失效物理出口短 TTL 缓存，确保网络拓扑变更或拨号异常时下一次探测立即刷新。
+// InvalidateEgressCache 主动失效物理出口与局域网拓扑短 TTL 缓存，确保网络拓扑变更或拨号异常时下一次探测立即刷新。
 func (m *Manager) InvalidateEgressCache() {
 	if m == nil {
 		return
@@ -160,6 +190,19 @@ func (m *Manager) InvalidateEgressCache() {
 	m.egressCache = nil
 	m.egressCacheAt = time.Time{}
 	m.egressMu.Unlock()
+	m.InvalidateDirectLANCache()
+}
+
+// InvalidateDirectLANCache 主动失效 /sub 局域网直连拓扑快照缓存。
+func (m *Manager) InvalidateDirectLANCache() {
+	if m == nil {
+		return
+	}
+	m.directLANMu.Lock()
+	m.directLANGen++
+	m.directLANCache = nil
+	m.directLANCacheAt = time.Time{}
+	m.directLANMu.Unlock()
 }
 
 // CloseIdleConnections 关闭管理器连接池内所有复用的 HTTP Transport 空闲连接（供服务优雅停机调用）。
@@ -730,12 +773,14 @@ func isAlwaysVirtualLinkType(typ string) bool {
 	return false
 }
 
-// classifyDirectLANLinks 基于真实网卡与网桥/下层设备拓扑将全部接口分类为「物理接口」或「虚拟接口」：
-//   - TUN/TAP、WireGuard、veth、隧道及回环接口一律为虚拟接口；
+// classifyDirectLANLinks 基于真实网卡、网桥/下层设备拓扑以及 PhysicalEgress 判定结果，
+// 将全部接口分类为「物理接口」或「虚拟接口」，并返回识别到的物理接口数量：
+//   - TUN/TAP、WireGuard 等隧道及回环接口在任何情况下一律为虚拟接口；
+//   - netx 判定的物理出口网卡（egress）视为物理接口，即使其类型为 veth、macvlan 或 ipvlan（兼容 LXC/容器独立网络命名空间）；
 //   - 网桥（type == "bridge" 或存在 brif 端口）严格按真实挂接端口判定（不按名称前缀猜测）：
 //     至少挂接一个物理网卡（或其下层最终挂接物理网卡，如 br0 -> bond0 -> eth0）时视为物理接口，否则视为虚拟接口；
 //   - 其余接口优先依据 /sys/class/net/<if>/device（PhysicalDevice），若为 false 则递归检查 LowerLinks（VLAN/bond）。
-func classifyDirectLANLinks(links []LinkInfo) (physByIdx map[int]bool, physByName map[string]bool) {
+func classifyDirectLANLinks(links []LinkInfo, egress *EgressInfo) (physByIdx map[int]bool, physByName map[string]bool, physCount int) {
 	byIdx := make(map[int]LinkInfo, len(links))
 	byName := make(map[string]LinkInfo, len(links))
 	slavesByMaster := make(map[int][]string)
@@ -748,6 +793,21 @@ func classifyDirectLANLinks(links []LinkInfo) (physByIdx map[int]bool, physByNam
 		}
 		if lk.MasterIndex > 0 && lk.Name != "" {
 			slavesByMaster[lk.MasterIndex] = append(slavesByMaster[lk.MasterIndex], lk.Name)
+		}
+	}
+
+	egressPhysName := ""
+	if egress != nil {
+		var egressLink LinkInfo
+		var found bool
+		if egress.Interface != "" {
+			egressLink, found = byName[egress.Interface]
+		}
+		if !found && egress.LinkIndex > 0 {
+			egressLink, found = byIdx[egress.LinkIndex]
+		}
+		if found && !isTunnelOrLoopbackLink(egressLink) && egressLink.Name != "" {
+			egressPhysName = egressLink.Name
 		}
 	}
 
@@ -771,7 +831,12 @@ func classifyDirectLANLinks(links []LinkInfo) (physByIdx map[int]bool, physByNam
 
 		var res bool
 		switch {
-		case lk.IsLoopback || lk.IsTUN || isAlwaysVirtualLinkType(lk.Type):
+		case isTunnelOrLoopbackLink(lk):
+			res = false
+		case egressPhysName != "" && lk.Name == egressPhysName:
+			// PhysicalEgress 选定的非隧道出口网卡视为物理网卡（覆盖 LXC/容器的 veth、macvlan、ipvlan 上联口）。
+			res = true
+		case isAlwaysVirtualLinkType(lk.Type):
 			res = false
 		case strings.EqualFold(strings.TrimSpace(lk.Type), "bridge") || len(lk.BridgePorts) > 0:
 			// 网桥严格按真实挂接端口拓扑判定（brif/* 与 netlink MasterIndex），绝不按名称前缀猜测。
@@ -825,8 +890,11 @@ func classifyDirectLANLinks(links []LinkInfo) (physByIdx map[int]bool, physByNam
 		if lk.Index > 0 {
 			physByIdx[lk.Index] = p
 		}
+		if p {
+			physCount++
+		}
 	}
-	return physByIdx, physByName
+	return physByIdx, physByName, physCount
 }
 
 func isAddrOnPhysicalLink(a IPAddrInfo, physByIdx map[int]bool, physByName map[string]bool) bool {
@@ -880,12 +948,13 @@ func isZoneMatchingAddr(zone string, a IPAddrInfo) bool {
 //     公网 IPv4 与 CGNAT（100.64.0.0/10）一律拒绝，即使与物理网卡同网段。
 func checkDirectLANByTopology(
 	norm netip.Addr,
-	links []LinkInfo,
-	localAddrs []IPAddrInfo,
+	snap *directLANTopologySnapshot,
 ) (allowed bool, reason string) {
 	bare := norm.WithZone("")
 	bitLen := bare.BitLen()
-	physByIdx, physByName := classifyDirectLANLinks(links)
+	physByIdx := snap.physByIdx
+	physByName := snap.physByName
+	localAddrs := snap.addrs
 
 	// Step 1: 排除落在任何虚拟网卡在链前缀或虚拟 zone 内的对端。
 	if bare.Is6() && bare.IsLinkLocalUnicast() && norm.Zone() != "" {
@@ -1001,9 +1070,58 @@ func (m *Manager) IsLocalHostIP(addr netip.Addr) (bool, error) {
 	return false, nil
 }
 
-// CheckDirectLANPeer 基于实时网卡与拓扑信息判定 TCP 对端 addr 是否允许访问仅限局域网直连的接口（例如 /sub）：
+func (m *Manager) loadDirectLANTopologySnapshot() (*directLANTopologySnapshot, error) {
+	if m == nil || m.sys == nil {
+		return nil, errors.New("netx sysnet unavailable")
+	}
+	var startGen uint64
+	if m.directLANCacheTTL > 0 {
+		now := m.now()
+		m.directLANMu.RLock()
+		if m.directLANCache != nil && now.Sub(m.directLANCacheAt) < m.directLANCacheTTL {
+			cached := m.directLANCache
+			m.directLANMu.RUnlock()
+			return cached, nil
+		}
+		startGen = m.directLANGen
+		m.directLANMu.RUnlock()
+	}
+
+	links, err := m.sys.Links()
+	if err != nil {
+		return nil, err
+	}
+	addrs, err := m.sys.Addrs("")
+	if err != nil {
+		return nil, err
+	}
+	egress, _ := m.selectPhysicalEgressCached()
+	physByIdx, physByName, physCount := classifyDirectLANLinks(links, egress)
+	if physCount == 0 {
+		return nil, errors.New("no physical network interface identified")
+	}
+
+	snap := &directLANTopologySnapshot{
+		links:      links,
+		addrs:      addrs,
+		physByIdx:  physByIdx,
+		physByName: physByName,
+		physCount:  physCount,
+	}
+	if m.directLANCacheTTL > 0 {
+		m.directLANMu.Lock()
+		if m.directLANGen == startGen {
+			m.directLANCache = snap
+			m.directLANCacheAt = m.now()
+		}
+		m.directLANMu.Unlock()
+	}
+	return snap, nil
+}
+
+// CheckDirectLANPeer 基于网卡与拓扑快照（带短 TTL 缓存）判定 TCP 对端 addr 是否允许访问仅限局域网直连的接口（例如 /sub）：
 //  1. 拒绝无效、回环、未指定或组播地址；
-//  2. sys 不可用或网卡/地址读取失败时闭环拒绝；
+//  2. sys 不可用、网卡/sysfs 读取失败或无法识别任何物理网卡（含物理出口）时整体闭环拒绝；
 //  3. 拒绝命中本机任一网卡地址的请求（链路本地 IPv6 按网卡 zone 精确比较）；
 //  4. 排除落在任何虚拟网卡在链前缀内的对端，随后仅放行 RFC 1918 / ULA、物理网卡 zone 链路本地或物理网卡在链前缀内的全局 IPv6。
 func (m *Manager) CheckDirectLANPeer(addr netip.Addr) (allowed bool, reason string, err error) {
@@ -1018,23 +1136,16 @@ func (m *Manager) CheckDirectLANPeer(addr netip.Addr) (allowed bool, reason stri
 	if bare.IsMulticast() {
 		return false, "non_lan_peer", nil
 	}
-	if m == nil || m.sys == nil {
-		return false, "local_interface_lookup_failed", errors.New("netx sysnet unavailable")
-	}
-	links, err := m.sys.Links()
+	snap, err := m.loadDirectLANTopologySnapshot()
 	if err != nil {
 		return false, "local_interface_lookup_failed", err
 	}
-	addrs, err := m.sys.Addrs("")
-	if err != nil {
-		return false, "local_interface_lookup_failed", err
-	}
-	for _, a := range addrs {
+	for _, a := range snap.addrs {
 		if matchesLocalAddr(norm, a) {
 			return false, "local_interface_ip", nil
 		}
 	}
-	allowed, reason = checkDirectLANByTopology(norm, links, addrs)
+	allowed, reason = checkDirectLANByTopology(norm, snap)
 	return allowed, reason, nil
 }
 
