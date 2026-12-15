@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/datalock"
 	"github.com/Derrors/ohmynet/internal/traffic/storage"
 	_ "modernc.org/sqlite"
 )
@@ -156,7 +157,7 @@ func ImportNeko(ctx context.Context, targetDB *storage.DB, opts Options) (*Repor
 	if targetPath := targetDB.Path(); targetPath != "" && targetPath != ":memory:" && !strings.HasPrefix(targetPath, "file::memory:") {
 		targetDir = filepath.Dir(targetPath)
 		if !opts.SkipDataDirLock {
-			releaseLock, lockErr := storage.AcquireServeLock(targetDir)
+			releaseLock, lockErr := datalock.Acquire(targetDir)
 			if lockErr != nil {
 				return nil, lockErr
 			}

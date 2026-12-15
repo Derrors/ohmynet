@@ -81,7 +81,14 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		cleanups = append(cleanups, fn)
 	}
 
+	var masterKeyBytes []byte
+	if masterKey != nil {
+		masterKeyBytes = masterKey.Bytes
+	}
+	redactKey := redact.DeriveHMACKey(masterKeyBytes, redact.DomainProxyPreview)
+
 	auditSvc := audit.NewService(app, logger)
+	auditSvc.SetRedactKey(redactKey)
 	notifier := notify.NewAuditLogNotifier(auditSvc, logger)
 	authSvc := auth.NewService(app, auditSvc, nil)
 	secretSvc, err := secret.NewService(app, masterKey, auditSvc)
@@ -146,13 +153,6 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return nil, fmt.Errorf("init device service: %w", err)
 	}
 	addCleanup(deviceSvc.Stop)
-
-	var masterKeyBytes []byte
-	if masterKey != nil {
-		masterKeyBytes = masterKey.Bytes
-	}
-	// M4b review-1 B1：由安装级主密钥派生唯一脱敏 HMAC 密钥，统一注入只读/配置写/运行时三类 mihomo 客户端与日志 Hub。
-	redactKey := redact.DeriveHMACKey(masterKeyBytes, redact.DomainProxyPreview)
 
 	mihomoSvc, err := mihomo.NewService(mihomo.ServiceConfig{
 		App:       app,

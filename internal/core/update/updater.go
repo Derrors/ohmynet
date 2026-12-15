@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/datalock"
 	"github.com/Derrors/ohmynet/internal/core/version"
 	"github.com/Derrors/ohmynet/internal/netx"
 
@@ -28,6 +29,7 @@ const (
 	defaultGitHubAPIBase     = "https://api.github.com"
 	defaultGitHubReleaseBase = "https://github.com"
 	maxRedirectHops          = 5
+	defaultDataLockTimeout   = 15 * time.Second
 )
 
 var (
@@ -56,10 +58,28 @@ type Updater struct {
 	IsInContainer          func() bool
 	FreeSpaceFn            func(string) (uint64, error)
 	HealthTimeout          time.Duration
+	DataLockTimeout        time.Duration
+
+	// restoreSnapshotFn 仅用于单元测试拦截或注入快照恢复错误，生产默认 nil（走 restoreSnapshotLocked）。
+	restoreSnapshotFn func(dataDir, snapshotID string) error
 
 	// 以下地址仅在单元测试覆盖，默认指向官方 GitHub API 与 Release 域名。
 	GitHubAPIBase     string
 	GitHubReleaseBase string
+}
+
+func (u *Updater) dataLockTimeout() time.Duration {
+	if u.DataLockTimeout > 0 {
+		return u.DataLockTimeout
+	}
+	return defaultDataLockTimeout
+}
+
+func (u *Updater) restoreDataSnapshotLocked(snapshotID string) error {
+	if u.restoreSnapshotFn != nil {
+		return u.restoreSnapshotFn(u.DataDir, snapshotID)
+	}
+	return restoreSnapshotLocked(u.DataDir, snapshotID)
 }
 
 // CheckOptions 控制 ohmynet update check 行为。
@@ -293,10 +313,21 @@ func (u *Updater) Status() (*StatusSummary, error) {
 	return &s, nil
 }
 
-// Check 拉取并验签最新清单，把结果写入 <DataDir>/update-status.json（M8 §5.1）。
+// Check 拉取并验签最新清单，把结果写入 <DataDir>/update-status.json。
 func (u *Updater) Check(ctx context.Context, opts CheckOptions) (*StatusFile, error) {
 	if err := u.checkEnvironment(true); err != nil {
 		return nil, err
+	}
+	if HasRestoreJournal(u.DataDir) {
+		rel, lockErr := datalock.AcquireWithTimeout(ctx, u.DataDir, u.dataLockTimeout())
+		if lockErr != nil {
+			return nil, fmt.Errorf("acquire data lock to recover interrupted restore journal: %w", lockErr)
+		}
+		recErr := RecoverRestoreJournalLocked(u.DataDir, nil)
+		rel()
+		if recErr != nil {
+			return nil, fmt.Errorf("recover interrupted snapshot restore: %w", recErr)
+		}
 	}
 
 	now := u.Now().UTC()
@@ -376,12 +407,25 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 		return nil, errors.New("service manager is not configured")
 	}
 
-	// 1. 排他锁防止并发执行 apply（M8 §5.6）。
+	// 1. 排他锁防止并发执行 apply。
 	unlock, err := acquireUpdateLock(u.DataDir)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+
+	// 若上一次快照恢复中途崩溃留下残留 journal，先在独占锁下恢复一致状态，避免后续读 schema 或快照看到半成品。
+	if HasRestoreJournal(u.DataDir) {
+		relJournalLock, lockErr := datalock.AcquireWithTimeout(ctx, u.DataDir, u.dataLockTimeout())
+		if lockErr != nil {
+			return nil, fmt.Errorf("acquire data lock to recover interrupted restore journal: %w", lockErr)
+		}
+		recErr := RecoverRestoreJournalLocked(u.DataDir, nil)
+		relJournalLock()
+		if recErr != nil {
+			return nil, fmt.Errorf("recover interrupted snapshot restore: %w", recErr)
+		}
+	}
 
 	// 开发构建禁止自动比较，apply 必须显式指定 --version（qa.md Q2）。
 	if !semver.IsValid(u.CurrentVersion) && strings.TrimSpace(opts.Version) == "" {
@@ -473,7 +517,8 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 		return nil, errors.New("extracted archive is missing regular ohmynet binary")
 	}
 
-	// 5. 记录服务原状态后停止服务（M8 §5.4 Step 2 / R1 S4：失败或回滚时恢复为原来的运行/停止状态）。
+	// 5. 记录服务原状态后停止服务，并获取数据目录独占锁（与 serve、import-neko 共用 .ohmynet.lock），
+	// 一直持有到启动新服务（或恢复旧服务）之前；等待超时即中止升级并恢复原服务状态。
 	wasActive, activeErr := u.ServiceMgr.IsActive(ctx)
 	if activeErr != nil {
 		// 无法查询状态时保守按原运行中处理，避免遗漏拉起。
@@ -482,64 +527,103 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 	if err := u.ServiceMgr.Stop(ctx); err != nil {
 		return nil, fmt.Errorf("stop service before update: %w", err)
 	}
+	var unlockData func()
+	releaseDataLock := func() {
+		if unlockData != nil {
+			fn := unlockData
+			unlockData = nil
+			fn()
+		}
+	}
+	defer releaseDataLock()
+
 	restoreServiceState := func() {
-		// 切换二进制前的任意失败均恢复原服务运行状态（即使传入了 --no-start，旧二进制仍完好且之前处于运行中）。
+		// 启动前必须先释放数据目录独占锁，确保 serve 能正常持锁启动。
+		releaseDataLock()
 		if wasActive {
 			_ = u.ServiceMgr.Start(context.Background())
 		}
 	}
 
-	// 6. 创建升级前快照（含 WAL checkpoint 与磁盘空间检查；保护 opts.RestoreSnapshot 避免被清理；失败时中止并恢复原服务状态！M8 §5.4 Step 3 / M9 P0）。
-	snap, err := CreateSnapshot(ctx, u.DataDir, u.CurrentVersion, u.Now(), u.FreeSpaceFn, opts.RestoreSnapshot)
+	unlockData, err = datalock.AcquireWithTimeout(ctx, u.DataDir, u.dataLockTimeout())
+	if err != nil {
+		restoreServiceState()
+		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)
+		return nil, fmt.Errorf("acquire data directory lock before snapshot: %w", err)
+	}
+
+	if err := RecoverRestoreJournalLocked(u.DataDir, nil); err != nil {
+		releaseDataLock()
+		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)
+		return nil, fmt.Errorf("recover interrupted snapshot restore before snapshot: %w", err)
+	}
+
+	// 6. 创建升级前快照（含 WAL checkpoint 与磁盘空间检查；保护 opts.RestoreSnapshot 避免被清理；失败时中止并恢复原服务状态）。
+	snap, err := createSnapshotLocked(ctx, u.DataDir, u.CurrentVersion, u.Now(), u.FreeSpaceFn, opts.RestoreSnapshot)
 	if err != nil {
 		restoreServiceState()
 		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)
 		return nil, fmt.Errorf("create pre-update snapshot: %w", err)
 	}
 
+	// 仅在数据确实被改动过（已按 --restore-snapshot 恢复，或已启动过新版本）时才恢复数据快照。
+	dataModified := false
+	rollbackPreStart := func(cause error, restoreOldBin bool, prevBinPath string) error {
+		var rbErrs []error
+		if restoreOldBin {
+			if bErr := atomicReplaceBinary(prevBinPath, u.BinPath); bErr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("restore previous binary %s: %w", prevBinPath, bErr))
+			}
+		}
+		if dataModified {
+			if sErr := u.restoreDataSnapshotLocked(snap.ID); sErr != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("restore pre-update snapshot %s: %w", snap.ID, sErr))
+			}
+		}
+		if len(rbErrs) > 0 {
+			releaseDataLock()
+			rbJoined := errors.Join(rbErrs...)
+			reason := fmt.Sprintf("%s (rollback errors: %v)", cause.Error(), rbJoined)
+			u.recordApplyOutcome(u.CurrentVersion, manifest.Version, snap.ID, ApplyResultError, reason, sourceLabel)
+			return fmt.Errorf("%w (rollback failed; refusing to restart service: %v)", cause, rbJoined)
+		}
+		restoreServiceState()
+		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, snap.ID, ApplyResultError, cause.Error(), sourceLabel)
+		return cause
+	}
+
 	// 若跨数据结构降级指定了 --restore-snapshot，在替换二进制前恢复指定快照。
 	if strings.TrimSpace(opts.RestoreSnapshot) != "" {
-		if rErr := RestoreSnapshot(u.DataDir, opts.RestoreSnapshot); rErr != nil {
-			_ = RestoreSnapshot(u.DataDir, snap.ID)
-			restoreServiceState()
-			u.recordApplyOutcome(u.CurrentVersion, manifest.Version, snap.ID, ApplyResultError, rErr.Error(), sourceLabel)
-			return nil, fmt.Errorf("restore requested snapshot %q: %w", opts.RestoreSnapshot, rErr)
+		dataModified = true
+		if rErr := u.restoreDataSnapshotLocked(opts.RestoreSnapshot); rErr != nil {
+			return nil, rollbackPreStart(fmt.Errorf("restore requested snapshot %q: %w", opts.RestoreSnapshot, rErr), false, "")
 		}
 	}
 
-	// 7. 原子替换二进制，旧版保存为 ohmynet.prev（M8 §5.4 Step 4）。
+	// 7. 原子替换二进制，旧版保存为 ohmynet.prev。
 	prevBinPath := u.BinPath + ".prev"
 	hadOldBin := fileExists(u.BinPath)
 	if hadOldBin {
 		prevTmp := prevBinPath + ".tmp"
 		if err := copyFileExact(u.BinPath, prevTmp, 0o755); err != nil {
 			_ = os.Remove(prevTmp)
-			_ = RestoreSnapshot(u.DataDir, snap.ID)
-			restoreServiceState()
-			u.recordApplyOutcome(u.CurrentVersion, manifest.Version, snap.ID, ApplyResultError, err.Error(), sourceLabel)
-			return nil, fmt.Errorf("backup previous binary to %s: %w", prevBinPath, err)
+			return nil, rollbackPreStart(fmt.Errorf("backup previous binary to %s: %w", prevBinPath, err), false, "")
 		}
 		if err := os.Rename(prevTmp, prevBinPath); err != nil {
 			_ = os.Remove(prevTmp)
-			_ = RestoreSnapshot(u.DataDir, snap.ID)
-			restoreServiceState()
-			u.recordApplyOutcome(u.CurrentVersion, manifest.Version, snap.ID, ApplyResultError, err.Error(), sourceLabel)
-			return nil, fmt.Errorf("commit previous binary backup %s: %w", prevBinPath, err)
+			return nil, rollbackPreStart(fmt.Errorf("commit previous binary backup %s: %w", prevBinPath, err), false, "")
 		}
 	}
 
 	if err := atomicReplaceBinary(newBinPath, u.BinPath); err != nil {
-		if hadOldBin {
-			_ = atomicReplaceBinary(prevBinPath, u.BinPath)
-		}
-		_ = RestoreSnapshot(u.DataDir, snap.ID)
-		restoreServiceState()
-		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, snap.ID, ApplyResultError, err.Error(), sourceLabel)
-		return nil, fmt.Errorf("replace binary %s: %w", u.BinPath, err)
+		// atomicReplaceBinary 失败时目标 u.BinPath 尚未被原子替换，无需再写回旧二进制。
+		return nil, rollbackPreStart(fmt.Errorf("replace binary %s: %w", u.BinPath, err), false, "")
 	}
 
-	// 8. 若未指定 --no-start，启动新服务并在 60 秒内完成版本健康检查；失败则自动回滚（M8 §5.4 Steps 5-7）。
+	// 8. 若未指定 --no-start，先释放数据目录独占锁，再启动新服务并在 60 秒内完成版本健康检查；失败则自动回滚。
 	if !opts.NoStart {
+		releaseDataLock()
+		dataModified = true
 		startErr := u.ServiceMgr.Start(ctx)
 		var healthErr error
 		if startErr == nil {
@@ -550,7 +634,7 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 			if cause == nil {
 				cause = healthErr
 			}
-			rollbackErr := u.rollback(hadOldBin, prevBinPath, snap.ID, wasActive)
+			rollbackErr := u.rollback(hadOldBin, prevBinPath, snap.ID, wasActive, dataModified)
 			reason := cause.Error()
 			if rollbackErr != nil {
 				reason = fmt.Sprintf("%s (rollback warnings: %v)", reason, rollbackErr)
@@ -574,7 +658,7 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 	}, nil
 }
 
-func (u *Updater) rollback(hadOldBin bool, prevBinPath, snapshotID string, restartOld bool) error {
+func (u *Updater) rollback(hadOldBin bool, prevBinPath, snapshotID string, restartOld, restoreData bool) error {
 	rbCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -583,19 +667,37 @@ func (u *Updater) rollback(hadOldBin bool, prevBinPath, snapshotID string, resta
 	if err := u.ServiceMgr.Stop(rbCtx); err != nil {
 		errs = append(errs, fmt.Errorf("stop failed service: %w", err))
 	}
+
+	unlockData, lockErr := datalock.AcquireWithTimeout(rbCtx, u.DataDir, u.dataLockTimeout())
+	if lockErr != nil {
+		restoreFailed = true
+		errs = append(errs, fmt.Errorf("acquire data directory lock for rollback: %w", lockErr))
+	}
+	releaseDataLock := func() {
+		if unlockData != nil {
+			fn := unlockData
+			unlockData = nil
+			fn()
+		}
+	}
+	defer releaseDataLock()
+
 	if hadOldBin {
 		if err := atomicReplaceBinary(prevBinPath, u.BinPath); err != nil {
 			restoreFailed = true
 			errs = append(errs, fmt.Errorf("restore previous binary %s: %w", prevBinPath, err))
 		}
 	}
-	if err := RestoreSnapshot(u.DataDir, snapshotID); err != nil {
-		restoreFailed = true
-		errs = append(errs, fmt.Errorf("restore snapshot %s: %w", snapshotID, err))
+	if restoreData && lockErr == nil {
+		if err := u.restoreDataSnapshotLocked(snapshotID); err != nil {
+			restoreFailed = true
+			errs = append(errs, fmt.Errorf("restore snapshot %s: %w", snapshotID, err))
+		}
 	}
+	releaseDataLock()
 	if restartOld {
 		if restoreFailed {
-			// M9 P0：二进制或数据快照任一恢复失败时严禁盲目拉起服务，防止版本错配导致数据库损坏。
+			// 二进制或数据快照任一恢复失败时严禁盲目拉起服务，防止版本错配导致数据库损坏。
 			errs = append(errs, errors.New("refusing to restart service because binary or snapshot restore failed; manual recovery required"))
 		} else if err := u.ServiceMgr.Start(rbCtx); err != nil {
 			errs = append(errs, fmt.Errorf("restart rolled-back service: %w", err))

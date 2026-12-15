@@ -1710,6 +1710,13 @@ func TestModuleBoundaryImportASTGuard(t *testing.T) {
 			forbiddenImport: "github.com/Derrors/ohmynet/internal/netdiag",
 			reason:          "use neutral package internal/upnp instead of importing internal/netdiag",
 		},
+		{
+			dirs: []string{
+				filepath.Join(repoRoot, "internal", "core", "update"),
+			},
+			forbiddenImport: "github.com/Derrors/ohmynet/internal/traffic",
+			reason:          "core/update must use neutral internal/core/datalock and must not import internal/traffic/...",
+		},
 	}
 
 	for _, rule := range rules {

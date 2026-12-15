@@ -2,6 +2,7 @@ package reconcile_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 )
 
 type memoryAudit struct {
@@ -480,5 +482,52 @@ func TestStepApplierAndChangePayloadIsolation(t *testing.T) {
 	}
 	if res.Steps[0].Change.Payload != nil {
 		t.Fatalf("expected Payload stripped from StepResult.Change, got %+v", res.Steps[0].Change.Payload)
+	}
+}
+
+func TestExecutorPersistedAuditRedactsSensitiveErrors(t *testing.T) {
+	t.Parallel()
+	app := pbtest.NewApp(t)
+	audSvc := audit.NewService(app, nil)
+	exec := reconcile.NewExecutor(audSvc)
+
+	const (
+		sentinelURLPass = "SENTINEL_EXEC_PASS_101"
+		sentinelToken   = "SENTINEL_EXEC_TOK_102"
+		sentinelPEM     = "SENTINEL_EXEC_PEM_103"
+	)
+	var trace []string
+	if err := exec.Register(&fakeModule{
+		name: "dns",
+		log:  &trace,
+		applyFn: func(context.Context, reconcile.Change) error {
+			return errors.New("POST https://u:" + sentinelURLPass + "@api.example.com/dns?token=" + sentinelToken +
+				" failed: -----BEGIN PRIVATE KEY-----\n" + sentinelPEM + "\n-----END PRIVATE KEY-----")
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	plan := &reconcile.Plan{
+		ID:     "plan-redact-1",
+		Source: "test:redact",
+		Changes: []reconcile.Change{
+			{Module: "dns", Target: "example.com", Op: reconcile.OpUpdate, Reversible: true},
+		},
+	}
+	if _, err := exec.Execute(context.Background(), "admin1", plan); err == nil {
+		t.Fatal("expected execute failure")
+	}
+
+	page, err := audSvc.Query(context.Background(), audit.QueryFilter{Action: audit.ActionReconcileExecute})
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("query audit: len=%d err=%v", len(page.Items), err)
+	}
+	raw, _ := json.Marshal(page.Items[0])
+	stored := string(raw)
+	for _, s := range []string{sentinelURLPass, sentinelToken, sentinelPEM} {
+		if strings.Contains(stored, s) {
+			t.Errorf("sentinel %q leaked in reconcile audit log: %s", s, stored)
+		}
 	}
 }

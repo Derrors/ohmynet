@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/datalock"
 	"github.com/Derrors/ohmynet/internal/traffic/importer"
 	"github.com/Derrors/ohmynet/internal/traffic/storage"
 	_ "modernc.org/sqlite"
@@ -294,19 +295,19 @@ func TestImportNekoPreservesExistingGeoCacheAndRefusesRunningServer(t *testing.T
 		t.Fatal(err)
 	}
 
-	// 1. 模拟 ohmynet serve 正在运行（持有数据目录独占锁）：ImportNeko 必须拒绝并返回 ErrServeRunning！
-	releaseLock, err := storage.AcquireServeLock(targetDir)
+	// 1. 模拟 ohmynet serve 正在运行（持有数据目录独占锁）：ImportNeko 必须拒绝并返回 ErrLocked！
+	releaseLock, err := datalock.Acquire(targetDir)
 	if err != nil {
-		t.Fatalf("AcquireServeLock failed: %v", err)
+		t.Fatalf("datalock.Acquire failed: %v", err)
 	}
 	_, err = importer.ImportNeko(ctx, dstDB, importer.Options{
 		FromPath:   srcPath,
 		BackendID:  1,
 		InstanceID: "inst-lock-test",
 	})
-	if !errors.Is(err, storage.ErrServeRunning) {
+	if !errors.Is(err, datalock.ErrLocked) {
 		releaseLock()
-		t.Fatalf("expected ErrServeRunning while serve lock held, got %v", err)
+		t.Fatalf("expected datalock.ErrLocked while serve lock held, got %v", err)
 	}
 	releaseLock()
 
@@ -363,7 +364,7 @@ func TestImportNekoStatConsistencyRetryExclusiveLockAndDataDirStaging(t *testing
 		observedAttempts = append(observedAttempts, attempt)
 		observedStageDir = stageDir
 		// 检查导入期间排他锁确实由 ImportNeko 持有，阻止 serve 中途启动。
-		if rel, lockErr := storage.AcquireServeLock(targetDir); errors.Is(lockErr, storage.ErrServeRunning) {
+		if rel, lockErr := datalock.Acquire(targetDir); errors.Is(lockErr, datalock.ErrLocked) {
 			lockBusyDuringImport = true
 		} else if lockErr == nil {
 			rel()
@@ -401,7 +402,7 @@ func TestImportNekoStatConsistencyRetryExclusiveLockAndDataDirStaging(t *testing
 	}
 
 	// 导入完成后：锁已释放，且目标目录不残留任何 .import-tmp-* 临时目录。
-	relAfter, err := storage.AcquireServeLock(targetDir)
+	relAfter, err := datalock.Acquire(targetDir)
 	if err != nil {
 		t.Fatalf("expected data-dir lock released after import, got: %v", err)
 	}

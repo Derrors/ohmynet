@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/datalock"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/update"
 	"github.com/Derrors/ohmynet/internal/core/version"
@@ -150,6 +151,9 @@ func (rt *Runtime) Execute(args []string) error {
 	rt.RootCmd.SetArgs(args)
 
 	if !rt.skipBootstrap(args) {
+		if update.HasRestoreJournal(rt.DataRootDir) {
+			return fmt.Errorf("unrecovered snapshot restore journal detected in %q; start ohmynet serve or run recovery before executing administrative database commands", rt.DataRootDir)
+		}
 		if err := os.MkdirAll(rt.App.DataDir(), 0o700); err != nil {
 			return fmt.Errorf("create data directory %q: %w", rt.App.DataDir(), err)
 		}
@@ -207,12 +211,35 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				httpAddr = DefaultHTTPAddr
 			}
 
-			// 获取数据根目录进程锁，供离线命令（如 traffic import-neko）检测服务是否仍在运行（S10）。
-			releaseServeLock, err := storage.AcquireServeLock(rt.DataRootDir)
+			// 获取数据根目录进程锁，与 traffic import-neko、update apply 及独立快照恢复互斥。
+			// 必须在 Bootstrap 打开 pb_data 之前持锁并恢复可能因崩溃残留的快照恢复日志，避免以空库或混搭库启动。
+			releaseServeLock, err := datalock.Acquire(rt.DataRootDir)
 			if err != nil {
 				return fmt.Errorf("acquire data directory lock: %w", err)
 			}
 			defer releaseServeLock()
+
+			if err := update.RecoverRestoreJournalLocked(rt.DataRootDir, rt.Logger); err != nil {
+				return fmt.Errorf("recover interrupted snapshot restore: %w", err)
+			}
+
+			if !rt.App.IsBootstrapped() {
+				if err := os.MkdirAll(rt.App.DataDir(), 0o700); err != nil {
+					return fmt.Errorf("create data directory %q: %w", rt.App.DataDir(), err)
+				}
+				if err := rt.App.Bootstrap(); err != nil {
+					return err
+				}
+			}
+			defer func() {
+				if rt.App.IsBootstrapped() {
+					event := new(core.TerminateEvent)
+					event.App = rt.App
+					_ = rt.App.OnTerminate().Trigger(event, func(e *core.TerminateEvent) error {
+						return e.App.ClearBootstrap()
+					})
+				}
+			}()
 
 			// 必须先运行迁移，再初始化依赖集合的服务与主密钥。
 			if err := rt.App.RunAllMigrations(); err != nil {
@@ -329,12 +356,16 @@ func (rt *Runtime) newTrafficCommand() *cobra.Command {
 			"Do NOT point --from at a live running neko-master database; ohmynet serve must also be stopped during import.",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			// R3：导入全过程持有 <dir>/.ohmynet.lock 排他锁，防止 ohmynet serve 在导入中途启动。
-			releaseLock, err := storage.AcquireServeLock(rt.DataRootDir)
+			// 导入全过程持有 <dir>/.ohmynet.lock 排他锁，防止 ohmynet serve 或更新任务中途启动。
+			releaseLock, err := datalock.Acquire(rt.DataRootDir)
 			if err != nil {
 				return err
 			}
 			defer releaseLock()
+
+			if err := update.RecoverRestoreJournalLocked(rt.DataRootDir, rt.Logger); err != nil {
+				return fmt.Errorf("recover interrupted snapshot restore: %w", err)
+			}
 
 			dbPath := filepath.Join(rt.DataRootDir, "traffic.db")
 			dstDB, err := storage.Open(dbPath)
@@ -379,7 +410,7 @@ func (rt *Runtime) skipBootstrap(args []string) bool {
 	if err != nil {
 		return true
 	}
-	if cmd != nil && (cmd.Name() == "traffic" || (cmd.Parent() != nil && cmd.Parent().Name() == "traffic") || cmd.Name() == "mcp" || cmd.Name() == "update" || (cmd.Parent() != nil && cmd.Parent().Name() == "update")) {
+	if cmd != nil && (cmd.Name() == "serve" || cmd.Name() == "traffic" || (cmd.Parent() != nil && cmd.Parent().Name() == "traffic") || cmd.Name() == "mcp" || cmd.Name() == "update" || (cmd.Parent() != nil && cmd.Parent().Name() == "update")) {
 		return true
 	}
 	for _, arg := range args {

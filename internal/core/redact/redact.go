@@ -5,6 +5,7 @@
 package redact
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -135,9 +136,15 @@ var (
 	// inlineURLPattern 匹配任意合法 scheme 的 URL（不要求词边界以覆盖 url_https:// 等前缀粘连，覆盖 socks5/ss 等协议）。
 	inlineURLPattern = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s'"<>]+`)
 	// inlineSensitiveParamPattern 兜底匹配不带 scheme 的 query/键值中的敏感参数。
-	inlineSensitiveParamPattern = regexp.MustCompile(`(?i)\b(token|key|secret|password|passwd|pass|auth|sig|signature|uuid)=([^\s&"'<>]+)`)
+	inlineSensitiveParamPattern = regexp.MustCompile(`(?i)\b((?:api_|access_|refresh_|auth_|client_|private_|master_|license_|session_|sub_)?(?:token|key|secret|password|passwd|pass|auth|sig|signature|uuid))=([^\s&"'<>]+)`)
 	// inlineBareUserinfoPattern 兜底匹配不带 scheme 或残余的 user:pass@ 凭据片段。
 	inlineBareUserinfoPattern = regexp.MustCompile(`([^\s'"<>/:@]+):([^\s'"<>@]+)@`)
+	// pemBlockPattern 匹配任意 PEM 块（私钥、证书等）。
+	pemBlockPattern = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----`)
+	// ohmynetTokenPattern 匹配 ohmynet 自有明文令牌（MCP 与设备订阅令牌）。
+	ohmynetTokenPattern = regexp.MustCompile(`omn_(?:mcp|sub)_[A-Za-z0-9_-]{8,}`)
+	// authHeaderPattern 匹配内联 HTTP Authorization 凭据头值（Bearer / Basic）。
+	authHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9+/=._-]{8,}`)
 )
 
 // StringURLsWithKey 扫描任意字符串中嵌入的 URL 与敏感凭据，脱敏其 userinfo、path/query/fragment 及敏感参数：
@@ -196,6 +203,142 @@ func StringURLsWithKey(key []byte, s string) string {
 // StringURLs 使用进程级默认 HMAC 密钥脱敏字符串中嵌入的 URL 与敏感参数。
 func StringURLs(s string) string {
 	return StringURLsWithKey(defaultHMACKey, s)
+}
+
+// TextWithKey 使用指定 HMAC 密钥对任意文本统一执行 PEM 块、URL 凭据与查询参数、ohmynet 令牌以及 Bearer/Basic 认证头的脱敏。
+func TextWithKey(key []byte, s string) string {
+	if s == "" {
+		return ""
+	}
+	out := s
+	// 先整体替换 PEM 块，避免 key=-----BEGIN ... 被键值正则截断首行而暴露正文。
+	if strings.Contains(out, "-----BEGIN ") {
+		out = pemBlockPattern.ReplaceAllStringFunc(out, func(m string) string {
+			return TokenWithKey(key, m)
+		})
+	}
+	out = StringURLsWithKey(key, out)
+	if strings.Contains(out, "omn_") {
+		out = ohmynetTokenPattern.ReplaceAllStringFunc(out, func(m string) string {
+			return TokenWithKey(key, m)
+		})
+	}
+	out = authHeaderPattern.ReplaceAllStringFunc(out, func(m string) string {
+		parts := strings.SplitN(m, " ", 2)
+		if len(parts) == 2 {
+			if strings.HasPrefix(parts[1], "«redacted:") {
+				return m
+			}
+			return parts[0] + " " + TokenWithKey(key, parts[1])
+		}
+		return TokenWithKey(key, m)
+	})
+	return out
+}
+
+// NormalizeJSONValue 将任意 Go 值（含嵌套结构体、带类型切片与映射）通过 JSON 编解码归一为通用 JSON 值树，
+// 保留数字原始字面量（json.Number），供递归脱敏与裁剪统一遍历。
+func NormalizeJSONValue(v any) (any, bool) {
+	if v == nil {
+		return nil, true
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var normalized any
+	if err := dec.Decode(&normalized); err != nil {
+		return nil, false
+	}
+	return normalized, true
+}
+
+var auditSensitiveValueKeys = map[string]struct{}{
+	"password":        {},
+	"passwd":          {},
+	"secret":          {},
+	"token":           {},
+	"api_key":         {},
+	"access_token":    {},
+	"refresh_token":   {},
+	"auth_token":      {},
+	"plaintext_token": {},
+	"private_key":     {},
+	"tls_client_key":  {},
+	"authorization":   {},
+	"cookie":          {},
+	"credential":      {},
+	"credentials":     {},
+	"basic_auth":      {},
+	"ciphertext":      {},
+	"master_key":      {},
+	"license_key":     {},
+}
+
+func isAuditSensitiveValueKey(k string) bool {
+	_, ok := auditSensitiveValueKeys[strings.ToLower(strings.TrimSpace(k))]
+	return ok
+}
+
+// AuditDetailWithKey 先将审计 Detail 做 JSON 归一（覆盖嵌套 map/slice 与任意结构体），
+// 再递归对字符串值执行统一脱敏（URL 凭据与查询参数、PEM、token 等）并对敏感键下的标量值遮蔽。
+func AuditDetailWithKey(key []byte, detail map[string]any) map[string]any {
+	if len(detail) == 0 {
+		return map[string]any{}
+	}
+	norm, ok := NormalizeJSONValue(detail)
+	if !ok {
+		out := make(map[string]any, len(detail))
+		for k, v := range detail {
+			if isAuditSensitiveValueKey(k) {
+				out[k] = TokenWithKey(key, fmt.Sprint(v))
+				continue
+			}
+			out[k] = TextWithKey(key, fmt.Sprint(v))
+		}
+		return out
+	}
+	sanitized := redactAuditValue(key, norm, false)
+	if m, ok := sanitized.(map[string]any); ok && m != nil {
+		return m
+	}
+	return map[string]any{}
+}
+
+func redactAuditValue(key []byte, v any, forceRedact bool) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			childForce := forceRedact || isAuditSensitiveValueKey(k)
+			out[k] = redactAuditValue(key, val, childForce)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = redactAuditValue(key, item, forceRedact)
+		}
+		return out
+	case string:
+		if x == "" {
+			return ""
+		}
+		if forceRedact {
+			if strings.HasPrefix(x, "«redacted:") && strings.HasSuffix(x, "»") {
+				return x
+			}
+			return TokenWithKey(key, x)
+		}
+		return TextWithKey(key, x)
+	default:
+		if forceRedact && v != nil {
+			return TokenWithKey(key, fmt.Sprint(v))
+		}
+		return v
+	}
 }
 
 func redactRawURLFragment(key []byte, match string) string {

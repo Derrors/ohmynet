@@ -1512,3 +1512,50 @@ func TestStartupCleanupSkipsConcurrentIssuanceAndPostStartTXT(t *testing.T) {
 		t.Fatalf("certB RenewNow failed: %v", rErr)
 	}
 }
+
+func TestCreateAccountFailureAuditRedacted(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	env := newACMETestEnv(t, netx.NewManager(netx.Config{}))
+
+	const (
+		sentinelPass = "SENTINEL_ACME_PASS_201"
+		sentinelTok  = "SENTINEL_ACME_TOK_202"
+		sentinelPEM  = "SENTINEL_ACME_PEM_203"
+	)
+	svc, err := acme.NewService(acme.ServiceConfig{
+		App:        env.app,
+		Secrets:    env.secrets,
+		Audit:      env.auditSvc,
+		Reconciler: env.reconciler,
+		Registry:   env.registry,
+		NetMgr:     env.netMgr,
+		RegisterAccountFunc: func(context.Context, string, string, string, crypto.PrivateKey) (string, error) {
+			pemBlock := "-----BEGIN " + "EC PRIVATE KEY-----\n" + sentinelPEM + "\n-----END " + "EC PRIVATE KEY-----"
+			return "", errors.New("ca failed at https://acme:" + sentinelPass + "@ca.example.com/dir?token=" + sentinelTok + " key=" + pemBlock)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = svc.CreateAccount(ctx, "admin1", "192.0.2.1", acme.AccountInput{
+		CA:    acme.CALetsEncryptStaging,
+		Email: "ops@example.com",
+	})
+	if err == nil {
+		t.Fatal("expected CreateAccount error")
+	}
+
+	page, qErr := env.auditSvc.Query(ctx, audit.QueryFilter{Action: "acme.account.create"})
+	if qErr != nil || len(page.Items) != 1 {
+		t.Fatalf("query acme audit: len=%d err=%v", len(page.Items), qErr)
+	}
+	raw, _ := json.Marshal(page.Items[0])
+	stored := string(raw)
+	for _, s := range []string{sentinelPass, sentinelTok, sentinelPEM} {
+		if strings.Contains(stored, s) {
+			t.Errorf("sentinel %q leaked in acme audit log: %s", s, stored)
+		}
+	}
+}

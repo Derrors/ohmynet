@@ -983,7 +983,7 @@ func TestRestoreSnapshotProtectedFromPruneAndAtomicOnFailure(t *testing.T) {
 	// Verify Updater.rollback() refuses to Start() service when RestoreSnapshot fails!
 	mgr2 := &fakeServiceManager{}
 	u2 := newTestUpdater(t, pub, dataDir, binPath, mgr2)
-	rbErr := u2.rollback(false, "", res.SnapshotID, true)
+	rbErr := u2.rollback(false, "", res.SnapshotID, true, true)
 	if rbErr == nil || !strings.Contains(rbErr.Error(), "refusing to restart") {
 		t.Fatalf("expected rollback to refuse restarting mismatched service, got: %v", rbErr)
 	}
