@@ -401,7 +401,7 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, ip string, in Setti
 		for k, v := range linkDetail {
 			detail[k] = v
 		}
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "netdiag.settings.update",
 			Target: SettingsKey,
@@ -514,7 +514,7 @@ func (s *Service) executeAndStore(ctx context.Context, trigger, actor, ip string
 		if profile.Error != "" {
 			res = audit.ResultError
 		}
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "netdiag.run",
 			Target: pbRec.Id,
@@ -530,7 +530,7 @@ func (s *Service) executeAndStore(ctx context.Context, trigger, actor, ip string
 			IP: ip,
 		})
 		if profile.IPv6.PrefixChanged {
-			_ = s.audit.Record(ctx, audit.Event{
+			audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 				Actor:  audit.SystemActor("netdiag"),
 				Action: "netdiag.ipv6_prefix_changed",
 				Target: pbRec.Id,

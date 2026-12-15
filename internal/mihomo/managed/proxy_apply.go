@@ -375,7 +375,7 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 	if execErr != nil {
 		detail["error"] = execErr.Error()
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: action,
 		Target: target,

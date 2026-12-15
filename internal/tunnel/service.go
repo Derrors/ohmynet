@@ -474,13 +474,6 @@ func checkNoPrivateKeyInPublicPEM(fieldName, pemText string) error {
 	return nil
 }
 
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	_ = s.audit.Record(ctx, ev)
-}
-
 func decodeTransportSpec(r *core.Record) frpengine.TransportSpec {
 	var tr frpengine.TransportSpec
 	_ = r.UnmarshalJSONField("transport", &tr)

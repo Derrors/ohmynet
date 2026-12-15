@@ -264,15 +264,6 @@ func (s *Service) nameExists(col *core.Collection, name, excludeID string) (bool
 	return len(existing) > 0, nil
 }
 
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	if err := s.audit.Record(ctx, ev); err != nil {
-		s.logger.Warn("failed to record ddns audit event", "action", ev.Action, "error", err)
-	}
-}
-
 func (s *Service) lockKeys(keys []string) func() {
 	sorted := uniqueSortedStrings(keys...)
 	mus := make([]*sync.Mutex, 0, len(sorted))

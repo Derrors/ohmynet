@@ -42,7 +42,7 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 	// 通过 netx SPKI 固定客户端发起配对（指纹不符在 TLS 握手即断开，不发出配对码）。
 	pairResp, err := s.client.Pair(ctx, normURL, normSPKI, pairCode, "ohmynet")
 	if err != nil {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "agent.pair",
 			Target: name,
@@ -169,7 +169,7 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 		agentRec = fresh
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "agent.pair",
 		Target: agentRec.Id,
@@ -267,7 +267,7 @@ func (s *Service) UpdateAgent(ctx context.Context, actor, ip, id string, in Upda
 		}
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "agent.update",
 		Target: id,
@@ -319,7 +319,7 @@ func (s *Service) RotateToken(ctx context.Context, actor, ip, agentID string) (*
 		Value:       rotResp.Token,
 	})
 	if err != nil {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "agent.token.rotate",
 			Target: agentID,
@@ -345,7 +345,7 @@ func (s *Service) RotateToken(ctx context.Context, actor, ip, agentID string) (*
 			_ = s.updateAgentRuntimeCols(agentID, map[string]any{"pending_token": ""})
 			_ = s.secrets.Delete(ctx, actor, ip, pendingMeta.ID)
 		}
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "agent.token.rotate",
 			Target: agentID,
@@ -372,7 +372,7 @@ func (s *Service) RotateToken(ctx context.Context, actor, ip, agentID string) (*
 		}
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "agent.token.rotate",
 		Target: agentID,
@@ -467,7 +467,7 @@ func (s *Service) DeleteAgent(ctx context.Context, actor, ip, agentID string, fo
 	}
 	_ = frpsAuthSecretID
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "agent.delete",
 		Target: agentID,
@@ -601,7 +601,7 @@ func (s *Service) handleAgentCallFailure(ctx context.Context, rec *core.Record, 
 		"last_error": errMsg,
 	})
 	if auditAction != "" && prevStatus != nextStatus {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  SystemActorAgent,
 			Action: auditAction,
 			Target: rec.Id,

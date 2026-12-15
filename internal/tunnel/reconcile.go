@@ -322,7 +322,7 @@ func (s *Service) ResolveServer(ctx context.Context, actor, ip, serverID string)
 		res = audit.ResultError
 		detail["error"] = resolveErr.Error()
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.server.resolve",
 		Target: reloaded.Id,

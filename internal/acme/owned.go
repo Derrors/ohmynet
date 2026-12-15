@@ -266,7 +266,7 @@ func (s *Service) ReleaseOwnedCertificate(ctx context.Context, owner string, cer
 			_ = s.secrets.Delete(ctx, audit.SystemActor(ModuleName), "", keyID)
 		}
 		_ = s.notifyCertUpdated(ctx)
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "acme.cert.release_owned",
 			Target: cleanID,

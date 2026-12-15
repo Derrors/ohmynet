@@ -724,7 +724,7 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 		s.engine.RequestReload(targetServerID)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.import.confirm",
 		Target: res.ServerID,

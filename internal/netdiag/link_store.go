@@ -97,7 +97,7 @@ func (s *Service) CreateLinkTarget(ctx context.Context, actor, ip string, spec l
 	s.notifyLinkScheduler()
 
 	if s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "netdiag.link.target.create",
 			Target: created.ID,
@@ -162,7 +162,7 @@ func (s *Service) UpdateLinkTarget(ctx context.Context, actor, ip, id string, sp
 	s.notifyLinkScheduler()
 
 	if s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "netdiag.link.target.update",
 			Target: updated.ID,
@@ -219,7 +219,7 @@ func (s *Service) DeleteLinkTarget(ctx context.Context, actor, ip, id string) er
 	s.notifyLinkScheduler()
 
 	if s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "netdiag.link.target.delete",
 			Target: id,

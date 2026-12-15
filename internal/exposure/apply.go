@@ -331,7 +331,7 @@ func (s *Service) runApplyJob(
 		s.finalizeJobRecord(jobID, JobStatusFailed, res, recoveryState, errMsg, finishedAt)
 		auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer auditCancel()
-		s.recordAudit(auditCtx, audit.Event{
+		audit.RecordOrWarn(auditCtx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "exposure." + pending.action,
 			Target: exposureID,
@@ -458,7 +458,7 @@ func (s *Service) runApplyJob(
 	if deleteRecordErr != nil {
 		errText := truncateErr("managed resources removed, but failed to delete exposure record: " + deleteRecordErr.Error())
 		s.finalizeJobRecord(jobID, JobStatusFailed, res, "", errText, finishedAt)
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "exposure." + pending.action,
 			Target: exposureID,
@@ -496,7 +496,7 @@ func (s *Service) runApplyJob(
 	if mihomoSyncNote != "" {
 		auditDetail["mihomo_sync_warn"] = mihomoSyncNote
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "exposure." + pending.action,
 		Target: exposureID,
@@ -874,7 +874,7 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 					Code:   "exposure.port_mapping_disabled_manual_teardown",
 				})
 				recordRecoveryOutcome(JobStatusFailed, compRes, RecoveryStateManualReconcile, pmDisabledMsg, pmDisabledMsg)
-				s.recordAudit(auditCtx, audit.Event{
+				audit.RecordOrWarn(auditCtx, s.audit, s.logger, audit.Event{
 					Actor:  audit.SystemActor(ModuleName),
 					Action: "exposure.startup_recover",
 					Target: expRec.Id,
@@ -913,7 +913,7 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 				Code:   "exposure.interrupted_compensation_failed",
 			})
 			recordRecoveryOutcome(JobStatusFailed, compRes, failState, errMsg, errMsg)
-			s.recordAudit(auditCtx, audit.Event{
+			audit.RecordOrWarn(auditCtx, s.audit, s.logger, audit.Event{
 				Actor:  audit.SystemActor(ModuleName),
 				Action: "exposure.startup_recover",
 				Target: expRec.Id,
@@ -967,7 +967,7 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 		}
 
 		recordRecoveryOutcome(JobStatusSucceeded, compRes, RecoveryStateCompensated, compMsg, "")
-		s.recordAudit(auditCtx, audit.Event{
+		audit.RecordOrWarn(auditCtx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "exposure.startup_recover",
 			Target: expRec.Id,
@@ -1000,7 +1000,7 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 		}},
 	}
 	recordRecoveryOutcome(JobStatusFailed, manualRes, RecoveryStateManualReconcile, manualMsg, manualMsg)
-	s.recordAudit(auditCtx, audit.Event{
+	audit.RecordOrWarn(auditCtx, s.audit, s.logger, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),
 		Action: "exposure.startup_recover",
 		Target: expRec.Id,
@@ -1162,7 +1162,7 @@ func (s *Service) RetryMihomoSync(ctx context.Context, actor, ip, exposureID str
 		auditRes = audit.ResultError
 		auditDetail["error"] = syncErrMsg
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "exposure.mihomo_sync",
 		Target: expRec.Id,

@@ -676,7 +676,7 @@ func (s *Service) ConsoleSelectProxy(ctx context.Context, actor, ip, instanceID,
 		return nil, err
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.console.select",
 		Target: inst.Id,
@@ -881,7 +881,7 @@ func (s *Service) ConsoleRefreshProvider(ctx context.Context, actor, ip, instanc
 		}
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.console.provider_refresh",
 		Target: inst.Id,
@@ -931,7 +931,7 @@ func (s *Service) ConsoleHealthCheckProvider(ctx context.Context, actor, ip, ins
 		return err
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.console.provider_healthcheck",
 		Target: inst.Id,
@@ -1012,7 +1012,7 @@ func (s *Service) ConsoleCloseConnection(ctx context.Context, actor, ip, instanc
 	if chains == nil {
 		chains = []string{}
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.console.connection_close",
 		Target: inst.Id,
@@ -1056,7 +1056,7 @@ func (s *Service) ConsoleCloseAllConnections(ctx context.Context, actor, ip, ins
 	}
 	s.runtimeConsole.InvalidateConnectionsCache(inst.Id)
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.console.connections_close_all",
 		Target: inst.Id,

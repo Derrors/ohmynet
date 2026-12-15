@@ -266,7 +266,7 @@ func (s *Service) syncOwnerForInstance(
 	}
 
 	if out.Added > 0 || out.Removed > 0 {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "mihomo.managed.owner_sync",
 			Target: targetForInstance(inst.GetString("name")),

@@ -417,7 +417,7 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 	}
 	lock.Unlock()
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.instance.mode",
 		Target: inst.Id,
@@ -478,7 +478,7 @@ func (s *Service) ApplyInstanceSettings(ctx context.Context, actor, ip, instance
 	if err := s.app.Save(inst); err != nil {
 		return nil, fmt.Errorf("update proxy instance settings: %w", err)
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.instance.settings",
 		Target: inst.Id,
@@ -611,7 +611,7 @@ func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, 
 	// M9：删除 mihomo 实例后清理密钥库中属于该实例的加密已部署记录（proxy-deployed-<id>*），不留孤儿密钥。
 	s.cleanupDeployedArtifactSecrets(ctx, audit.SystemActor(ModuleName), "127.0.0.1", id, "")
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),
 		Action: "proxy.instance.cleanup",
 		Target: id,
@@ -837,15 +837,6 @@ func (s *Service) createOrUpdateManagedSecret(ctx context.Context, actor, ip, ex
 		return "", err
 	}
 	return meta.ID, nil
-}
-
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	if err := s.audit.Record(ctx, ev); err != nil && s.logger != nil {
-		s.logger.Warn("failed to record proxy audit event", "action", ev.Action, "error", err)
-	}
 }
 
 func decodeJSONField[T any](rec *core.Record, field string) T {

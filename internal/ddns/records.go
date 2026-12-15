@@ -66,7 +66,7 @@ func (s *Service) SetRecordEnabled(ctx context.Context, actor, ip, id string, en
 		return nil, fmt.Errorf("update record enabled: %w", err)
 	}
 	dto := s.enrichRecordDTO(rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ddns.record.toggle",
 		Target: id,
@@ -393,7 +393,7 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, planID string) (*App
 				Reason: fmt.Sprintf("远端 DNS 已变更，但本地数据库保存失败（%v）；请核对远端记录并重新同步本地配置", persistErr),
 			})
 		}
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "ddns.apply.local_persist_failed",
 			Target: pending.ID,

@@ -67,7 +67,7 @@ func (s *Service) CreateService(ctx context.Context, actor, ip string, in Servic
 	}
 
 	dto := serviceRecordToDTO(rec, s.loadDeviceNameMap(), s.loadServiceExposureCountMap())
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "exposure.service.create",
 		Target: dto.ID,
@@ -160,7 +160,7 @@ func (s *Service) UpdateService(ctx context.Context, actor, ip, id string, in Se
 	}
 
 	dto := serviceRecordToDTO(rec, s.loadDeviceNameMap(), s.loadServiceExposureCountMap())
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "exposure.service.update",
 		Target: dto.ID,
@@ -210,7 +210,7 @@ func (s *Service) DeleteService(ctx context.Context, actor, ip, id string) error
 		return fmt.Errorf("delete service: %w", err)
 	}
 	s.svcRefMu.Unlock()
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "exposure.service.delete",
 		Target: id,

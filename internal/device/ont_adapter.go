@@ -357,7 +357,7 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 	dto := recordToDTO(rec)
 	s.writeMu.Unlock()
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: ActionAdapterConfigure,
 		Target: deviceID,
@@ -414,7 +414,7 @@ func (s *Service) DetachONTAdapter(ctx context.Context, actor, ip, deviceID stri
 		_ = s.secrets.Delete(ctx, actor, ip, oldSecretID)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: ActionAdapterConfigure,
 		Target: deviceID,
@@ -768,7 +768,7 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 		if readErr != nil {
 			resTag = audit.ResultError
 		}
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: ActionAdapterRefresh,
 			Target: deviceID,

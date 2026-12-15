@@ -114,7 +114,7 @@ func (s *Service) CreateAccount(ctx context.Context, actor, ip string, in Accoun
 	}
 	regURI, err := regFn(ctx, dirURL, email, caBundle, privKey)
 	if err != nil {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "acme.account.create",
 			Target: dirURL,
@@ -152,7 +152,7 @@ func (s *Service) CreateAccount(ctx context.Context, actor, ip string, in Accoun
 	}
 
 	dto := recordToAccountDTO(rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "acme.account.create",
 		Target: dto.ID,
@@ -201,7 +201,7 @@ func (s *Service) DeleteAccount(ctx context.Context, actor, ip, id string) error
 	if keyID != "" {
 		_ = s.secrets.Delete(ctx, actor, ip, keyID)
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "acme.account.delete",
 		Target: id,

@@ -418,7 +418,7 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, ip string, in Setti
 	}
 	s.reloadMu.Unlock()
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ingress.settings.update",
 		Target: SettingsKey,
@@ -639,7 +639,7 @@ func (s *Service) CreateRoute(ctx context.Context, actor, ip string, in RouteInp
 	_ = s.ReloadRoutes(ctx)
 	dto := s.recordToRouteDTO(rec)
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ingress.route.create",
 		Target: dto.Hostname,
@@ -737,7 +737,7 @@ func (s *Service) UpdateRoute(ctx context.Context, actor, ip, id string, in Rout
 	_ = s.ReloadRoutes(ctx)
 	dto := s.recordToRouteDTO(rec)
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ingress.route.update",
 		Target: dto.Hostname,
@@ -770,7 +770,7 @@ func (s *Service) DeleteRoute(ctx context.Context, actor, ip, id string) error {
 	}
 	_ = s.ReloadRoutes(ctx)
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ingress.route.delete",
 		Target: host,
@@ -1376,11 +1376,4 @@ func (s *Service) recordToRouteDTO(r *core.Record) RouteDTO {
 		Created:               r.GetString("created"),
 		Updated:               r.GetString("updated"),
 	}
-}
-
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	_ = s.audit.Record(ctx, ev)
 }

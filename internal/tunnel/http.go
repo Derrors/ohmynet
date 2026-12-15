@@ -160,7 +160,7 @@ func (s *Service) handleExportServer(e *core.RequestEvent) error {
 
 	if includeSecrets {
 		if !auth.IsAdmin(e) {
-			s.recordAudit(e.Request.Context(), audit.Event{
+			audit.RecordOrWarn(e.Request.Context(), s.audit, s.logger, audit.Event{
 				Actor:  auth.ActorFromEvent(e),
 				Action: "tunnel.server.export_with_secrets",
 				Target: e.Request.PathValue("id"),

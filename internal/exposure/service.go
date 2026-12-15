@@ -598,13 +598,6 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 // 通用辅助函数
 // -----------------------------------------------------------------------------
 
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	_ = s.audit.Record(ctx, ev)
-}
-
 func mihomoEntriesForExposure(hostname string) []managedspec.OwnerEntrySpec {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
 	if h == "" {

@@ -219,7 +219,7 @@ func (s *Service) saveDeployedArtifactLocked(ctx context.Context, actor, ip, ins
 		// M2：保存失败（含 M3 并发哈希移动）时必须清空旧的 deployed_ref 并删除旧密钥，
 		// 使后续 /sub 拉取在磁盘哈希一致时能够触发哈希补建，而非永久下发旧内容。
 		s.clearDeployedArtifactRefLocked(ctx, actor, ip, instanceID)
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "proxy.deployed_artifact.save_failed",
 			Target: instanceID,
@@ -423,7 +423,7 @@ func (s *Service) LoadOrBackfillDeployedArtifact(ctx context.Context, instanceID
 	if err != nil {
 		return nil, false, err
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),
 		Action: "proxy.deployed_artifact.backfill",
 		Target: inst.Id,

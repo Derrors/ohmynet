@@ -107,7 +107,7 @@ func (s *Service) CreateCertificate(ctx context.Context, actor, ip string, in Ce
 	}
 
 	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(ctx), s.loadIngressHostnames(ctx))
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "acme.cert.create",
 		Target: dto.ID,
@@ -229,7 +229,7 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 		_ = s.notifyCertUpdated(ctx)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "acme.cert.update",
 		Target: dto.ID,
@@ -279,7 +279,7 @@ func (s *Service) DeleteCertificate(ctx context.Context, actor, ip, id string) (
 	}
 	_ = s.notifyCertUpdated(ctx)
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "acme.cert.delete",
 		Target: id,

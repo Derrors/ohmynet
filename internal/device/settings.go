@@ -119,7 +119,7 @@ func (s *Service) UpdateDiscoverySettings(ctx context.Context, actor, ip string,
 	if err := settings.Set(s.app, DiscoverySettingsKey, norm); err != nil {
 		return DiscoverySettings{}, fmt.Errorf("save discovery settings: %w", err)
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: ActionDiscoverySettings,
 		Target: DiscoverySettingsKey,

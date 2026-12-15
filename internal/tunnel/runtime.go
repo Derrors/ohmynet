@@ -236,7 +236,7 @@ func (s *Service) OnProxiesObserved(serverID string, states []frpengine.ProxyRun
 				"from", prevStatus,
 				"to", nextStatus,
 			)
-			s.recordAudit(context.Background(), audit.Event{
+			audit.RecordOrWarn(context.Background(), s.audit, s.logger, audit.Event{
 				Actor:  SystemActorTunnel,
 				Action: "tunnel.proxy.status_change",
 				Target: st.ID,
@@ -260,7 +260,7 @@ func (s *Service) OnUnexpectedExit(serverID string, exitErr error) {
 		errMsg = truncateErr(exitErr.Error())
 	}
 	s.logger.Warn("frpc exited unexpectedly", "server_id", serverID, "error", errMsg)
-	s.recordAudit(context.Background(), audit.Event{
+	audit.RecordOrWarn(context.Background(), s.audit, s.logger, audit.Event{
 		Actor:  SystemActorTunnel,
 		Action: "tunnel.server.unexpected_exit",
 		Target: serverID,
@@ -615,7 +615,7 @@ func (s *Service) ExportServerToml(ctx context.Context, actor, ip, serverID stri
 
 	// 导出带凭据时强制记录审计日志（M3b §4 #6）
 	if includeSecrets {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "tunnel.server.export_with_secrets",
 			Target: rec.Id,

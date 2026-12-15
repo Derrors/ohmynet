@@ -102,6 +102,32 @@ type Recorder interface {
 	Record(ctx context.Context, ev Event) error
 }
 
+// RecordOrWarn 调用 rec.Record 写入审计事件；若 rec 为 nil 则静默返回。
+// 写入失败时以 Warn 级别记录事件标识与脱敏错误信息，不输出 Detail 明文。
+func RecordOrWarn(ctx context.Context, rec Recorder, logger *slog.Logger, ev Event) {
+	if rec == nil {
+		return
+	}
+	if err := rec.Record(ctx, ev); err != nil {
+		var redactKey []byte
+		if svc, ok := rec.(*Service); ok && svc != nil {
+			redactKey = svc.redactKey
+			if logger == nil {
+				logger = svc.logger
+			}
+		}
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.Warn("failed to record audit event",
+			"action", ev.Action,
+			"actor", ev.Actor,
+			"result", ev.Result,
+			"error", redact.TextWithKey(redactKey, err.Error()),
+		)
+	}
+}
+
 // Service 实现审计日志的持久化、不可变保护和查询。
 type Service struct {
 	app       core.App
@@ -141,9 +167,14 @@ func (s *Service) RegisterHooks() {
 
 // Record 将审计事件写入 audit_logs 集合。
 func (s *Service) Record(_ context.Context, ev Event) error {
+	actor := strings.TrimSpace(ev.Actor)
+	if actor == "" {
+		actor = SystemActor("unknown")
+	}
+
 	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionAuditLogs)
 	if err != nil {
-		return fmt.Errorf("find audit_logs collection: %w", err)
+		return fmt.Errorf("find audit_logs collection (action=%s, actor=%s): %w", ev.Action, actor, err)
 	}
 
 	ts := ev.Time.UTC()
@@ -154,11 +185,6 @@ func (s *Service) Record(_ context.Context, ev Event) error {
 	result := ev.Result
 	if result != ResultOK && result != ResultError {
 		result = ResultOK
-	}
-
-	actor := strings.TrimSpace(ev.Actor)
-	if actor == "" {
-		actor = SystemActor("unknown")
 	}
 
 	detail := redact.AuditDetailWithKey(s.redactKey, ev.Detail)
@@ -177,12 +203,7 @@ func (s *Service) Record(_ context.Context, ev Event) error {
 	rec.Set("ip", ev.IP)
 
 	if err := s.app.Save(rec); err != nil {
-		s.logger.Error("failed to persist audit log",
-			"action", ev.Action,
-			"actor", actor,
-			"error", err,
-		)
-		return fmt.Errorf("save audit log: %w", err)
+		return fmt.Errorf("save audit log (action=%s, actor=%s): %w", ev.Action, actor, err)
 	}
 
 	return nil

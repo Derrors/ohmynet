@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,7 @@ type Executor struct {
 	mu              sync.RWMutex
 	modules         map[string]StepApplier
 	audit           audit.Recorder
+	logger          *slog.Logger
 	rollbackTimeout time.Duration
 }
 
@@ -47,11 +49,21 @@ func WithRollbackTimeout(d time.Duration) Option {
 	}
 }
 
+// WithLogger 注入日志记录器（供审计写入失败等路径记录告警）。
+func WithLogger(logger *slog.Logger) Option {
+	return func(e *Executor) {
+		if logger != nil {
+			e.logger = logger
+		}
+	}
+}
+
 // NewExecutor 创建 Reconciler 执行器。
 func NewExecutor(recorder audit.Recorder, opts ...Option) *Executor {
 	e := &Executor{
 		modules:         make(map[string]StepApplier),
 		audit:           recorder,
+		logger:          slog.Default(),
 		rollbackTimeout: DefaultRollbackTimeout,
 	}
 	for _, opt := range opts {
@@ -367,7 +379,7 @@ func (e *Executor) writeAudit(ctx context.Context, actor string, p *Plan, res *R
 
 	// 使用脱离取消的上下文保证审计记录在取消场景下也能落盘。
 	auditCtx := context.WithoutCancel(ctx)
-	_ = e.audit.Record(auditCtx, audit.Event{
+	audit.RecordOrWarn(auditCtx, e.audit, e.logger, audit.Event{
 		Actor:  actor,
 		Action: audit.ActionReconcileExecute,
 		Target: target,

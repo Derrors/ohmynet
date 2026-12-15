@@ -562,7 +562,7 @@ func (s *Service) CreateDeviceSubscription(ctx context.Context, actor, ip, insta
 		return nil, fmt.Errorf("create device subscription: %w", err)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.device_sub.create",
 		Target: rec.Id,
@@ -703,7 +703,7 @@ func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID
 	}
 
 	s.invalidateDeviceSubCacheForSub(updatedRec.Id)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.device_sub.update",
 		Target: updatedRec.Id,
@@ -737,7 +737,7 @@ func (s *Service) DeleteDeviceSubscription(ctx context.Context, actor, ip, subID
 		return fmt.Errorf("delete device subscription: %w", err)
 	}
 	s.invalidateDeviceSubCacheForSub(rec.Id)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.device_sub.delete",
 		Target: rec.Id,
@@ -796,7 +796,7 @@ func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID
 		return nil, ErrNotFound
 	}
 	s.invalidateDeviceSubCacheForSub(fresh.Id)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.device_sub.rotate",
 		Target: fresh.Id,
@@ -1089,7 +1089,7 @@ func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request
 
 	// §3.4：每次成功拉取写审计（订阅 ID、token_prefix、来源 IP、User-Agent 前 64 字符）
 	ua := truncateRunes(strings.TrimSpace(r.UserAgent()), subAuditMaxUARunes)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),
 		Action: "proxy.device_sub.fetch",
 		Target: subRec.Id,

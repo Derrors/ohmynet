@@ -184,7 +184,7 @@ func (s *Service) RunDiscoveryNow(ctx context.Context, actor, ip string) (*Disco
 	if err != nil {
 		return nil, err
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: ActionDiscoveryRun,
 		Target: DiscoverySettingsKey,

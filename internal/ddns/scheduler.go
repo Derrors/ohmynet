@@ -236,7 +236,7 @@ func (s *Service) syncSingleRecord(ctx context.Context, initialRec *core.Record,
 		}
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ddns.sync",
 		Target: rec.Id,
@@ -263,7 +263,7 @@ func (s *Service) markSyncFailure(ctx context.Context, rec *core.Record, actor, 
 	rec.Set("next_retry_at", nextRetry)
 	_ = s.app.Save(rec)
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ddns.sync",
 		Target: rec.Id,

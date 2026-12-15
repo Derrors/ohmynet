@@ -828,7 +828,7 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in
 	s.repo.Router().SetHourlyRetentionDays(norm.RetentionHourlyDays)
 
 	if s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "traffic.settings.update",
 			Target: SettingsKey,
@@ -860,7 +860,7 @@ func (s *Service) DownloadGeoIP(ctx context.Context, actor, sourceIP string) (*g
 		} else if res != nil {
 			detail["updated"] = res.Updated
 		}
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "traffic.geoip.download",
 			Target: "geoip_mmdb",

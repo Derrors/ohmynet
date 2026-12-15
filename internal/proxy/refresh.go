@@ -181,7 +181,7 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 	s.pruneSnapshotsForSource(srcRec.Id, now)
 
 	changed := prevSHA != fetchRes.SHA256 || prevNodeCount != len(procRes.Nodes)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.source.refresh",
 		Target: srcRec.Id,
@@ -199,7 +199,7 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 	})
 	if prevConsecFail > 0 {
 		// A1 / M11 #2：恢复时写 proxy.source.fetch_recovered 审计，不发通知。
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "proxy.source.fetch_recovered",
 			Target: srcRec.Id,
@@ -268,7 +268,7 @@ func (s *Service) recordRefreshFailure(
 	_ = s.app.Save(srcRec)
 	s.pruneSnapshotsForSource(srcRec.Id, s.now().UTC())
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.source.refresh",
 		Target: srcRec.Id,
@@ -388,7 +388,7 @@ func (s *Service) evaluateAndMaybeAutoApplySubscriptionLocked(
 	}
 	if !eligible {
 		s.storePendingPlan(pending)
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "proxy.auto_apply.skipped",
 			Target: inst.Id,

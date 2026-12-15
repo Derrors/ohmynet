@@ -406,7 +406,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 	} else {
 		s.markInstanceModelChanged(inst.Id)
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.import",
 		Target: inst.Id,

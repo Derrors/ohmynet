@@ -315,7 +315,7 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	}
 
 	dto := recordToDTO(rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: ActionDeviceCreate,
 		Target: dto.ID,
@@ -506,7 +506,7 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 	}
 
 	dto := recordToDTO(rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: ActionDeviceUpdate,
 		Target: dto.ID,
@@ -559,7 +559,7 @@ func (s *Service) Delete(ctx context.Context, actor, ip, id string) error {
 		}
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: ActionDeviceDelete,
 		Target: id,
@@ -774,13 +774,4 @@ func isUniqueConstraintErr(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "unique") || strings.Contains(msg, "constraint failed")
-}
-
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	if err := s.audit.Record(ctx, ev); err != nil {
-		s.logger.Warn("failed to record device audit event", "action", ev.Action, "target", ev.Target, "error", err)
-	}
 }

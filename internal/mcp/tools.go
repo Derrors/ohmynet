@@ -218,7 +218,8 @@ func (s *Service) allowTokenRequest(ctx context.Context, tok *authenticatedToken
 		if target == "" {
 			target = "/api/mcp/v1"
 		}
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+			Time:   s.now().UTC(),
 			Actor:  "mcp:" + tok.Name,
 			Action: AuditActionToolCall,
 			Target: target,
@@ -246,7 +247,8 @@ func (s *Service) callToolForToken(ctx context.Context, tok *authenticatedToken,
 	}
 	if !tok.allowsCategory(tool.descriptor.Category) {
 		if s.shouldLogRejectAudit("forbidden_category", tok.ID, sourceIP) {
-			s.recordAudit(ctx, audit.Event{
+			audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+				Time:   s.now().UTC(),
 				Actor:  "mcp:" + tok.Name,
 				Action: AuditActionToolCall,
 				Target: tool.descriptor.Name,
@@ -264,7 +266,8 @@ func (s *Service) callToolForToken(ctx context.Context, tok *authenticatedToken,
 
 	argKeys, cleanRaw, parseErr := extractArgKeys(rawArgs)
 	if parseErr != nil {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+			Time:   s.now().UTC(),
 			Actor:  "mcp:" + tok.Name,
 			Action: AuditActionToolCall,
 			Target: tool.descriptor.Name,
@@ -281,7 +284,8 @@ func (s *Service) callToolForToken(ctx context.Context, tok *authenticatedToken,
 	resultMap, auditArgs, execErr := tool.exec(ctx, cleanRaw)
 	if execErr != nil {
 		errCode := classifyToolErrorCode(execErr)
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+			Time:   s.now().UTC(),
 			Actor:  "mcp:" + tok.Name,
 			Action: AuditActionToolCall,
 			Target: tool.descriptor.Name,
@@ -299,7 +303,8 @@ func (s *Service) callToolForToken(ctx context.Context, tok *authenticatedToken,
 		var normOK bool
 		sanitized, normOK = sanitizeResult(s.redactKey, resultMap).(map[string]any)
 		if !normOK || sanitized == nil {
-			s.recordAudit(ctx, audit.Event{
+			audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+				Time:   s.now().UTC(),
 				Actor:  "mcp:" + tok.Name,
 				Action: AuditActionToolCall,
 				Target: tool.descriptor.Name,
@@ -313,7 +318,8 @@ func (s *Service) callToolForToken(ctx context.Context, tok *authenticatedToken,
 
 	payload, itemCount, truncated, marshalErr := marshalWithSizeCap(sanitized, s.maxResultBytes)
 	if marshalErr != nil {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+			Time:   s.now().UTC(),
 			Actor:  "mcp:" + tok.Name,
 			Action: AuditActionToolCall,
 			Target: tool.descriptor.Name,
@@ -324,7 +330,8 @@ func (s *Service) callToolForToken(ctx context.Context, tok *authenticatedToken,
 		return nil, 0, marshalErr
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+		Time:   s.now().UTC(),
 		Actor:  "mcp:" + tok.Name,
 		Action: AuditActionToolCall,
 		Target: tool.descriptor.Name,

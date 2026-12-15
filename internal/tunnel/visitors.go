@@ -73,7 +73,7 @@ func (s *Service) CreateVisitor(ctx context.Context, actor, ip, serverID string,
 		s.engine.RequestReload(srv.Id)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.visitor.create",
 		Target: rec.Id,
@@ -129,7 +129,7 @@ func (s *Service) UpdateVisitor(ctx context.Context, actor, ip, id string, in Vi
 		s.engine.RequestReload(serverID)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.visitor.update",
 		Target: rec.Id,
@@ -170,7 +170,7 @@ func (s *Service) DeleteVisitor(ctx context.Context, actor, ip, id string) error
 		s.engine.RequestReload(serverID)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.visitor.delete",
 		Target: rec.Id,
@@ -229,7 +229,7 @@ func (s *Service) BatchSetVisitorsEnabled(ctx context.Context, actor, ip string,
 		}
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.visitor.batch_enable",
 		Target: fmt.Sprintf("count:%d", updated),

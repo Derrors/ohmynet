@@ -76,7 +76,7 @@ func (s *Service) CreateProxy(ctx context.Context, actor, ip, serverID string, i
 		s.engine.RequestReload(srv.Id)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.proxy.create",
 		Target: rec.Id,
@@ -148,7 +148,7 @@ func (s *Service) UpdateProxy(ctx context.Context, actor, ip, id string, in Prox
 		s.engine.RequestReload(serverID)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.proxy.update",
 		Target: rec.Id,
@@ -187,7 +187,7 @@ func (s *Service) DeleteProxy(ctx context.Context, actor, ip, id string) error {
 		s.engine.RequestReload(serverID)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.proxy.delete",
 		Target: rec.Id,
@@ -253,7 +253,7 @@ func (s *Service) BatchSetProxiesEnabled(ctx context.Context, actor, ip string, 
 		}
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.proxy.batch_enable",
 		Target: fmt.Sprintf("count:%d", updated),

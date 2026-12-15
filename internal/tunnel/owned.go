@@ -333,7 +333,7 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 		s.engine.RequestReload(srv.Id)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),
 		Action: "tunnel.proxy.upsert_owned",
 		Target: saved.Id,
@@ -390,7 +390,7 @@ func (s *Service) DeleteOwnedProxy(ctx context.Context, owner, serverID, name st
 		if s.engine.IsRunning(srvID) {
 			s.engine.RequestReload(srvID)
 		}
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "tunnel.proxy.delete_owned",
 			Target: rec.Id,

@@ -54,7 +54,8 @@ func (s *Service) requireMCPToken() *hook.Handler[*core.RequestEvent] {
 			if err != nil {
 				ip := e.RealIP()
 				if s.authFailDedupe.ShouldLog(ip, s.now()) {
-					s.recordAudit(e.Request.Context(), audit.Event{
+					audit.RecordOrWarn(e.Request.Context(), s.audit, s.logger, audit.Event{
+						Time:   s.now().UTC(),
 						Actor:  "mcp:anonymous",
 						Action: AuditActionAuthFailure,
 						Target: e.Request.URL.Path,

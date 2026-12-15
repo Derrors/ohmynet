@@ -486,10 +486,3 @@ func shortRandHex(nBytes int) string {
 func randomPlanID() string {
 	return "agp_" + shortRandHex(8)
 }
-
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	_ = s.audit.Record(ctx, ev)
-}

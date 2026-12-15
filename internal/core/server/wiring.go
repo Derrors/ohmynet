@@ -92,12 +92,14 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	auditSvc.SetRedactKey(redactKey)
 	notifier := notify.NewAuditLogNotifier(auditSvc, logger)
 	authSvc := auth.NewService(app, auditSvc, nil)
+	authSvc.SetLogger(logger)
 	secretSvc, err := secret.NewService(app, masterKey, auditSvc)
 	if err != nil {
 		return nil, fmt.Errorf("init secret service: %w", err)
 	}
+	secretSvc.SetLogger(logger)
 	snapshotSvc := snapshot.NewServiceWithKey(app, masterKey)
-	reconciler := reconcile.NewExecutor(auditSvc)
+	reconciler := reconcile.NewExecutor(auditSvc, reconcile.WithLogger(logger))
 
 	tracer := opts.NetTracer
 	if tracer == nil {

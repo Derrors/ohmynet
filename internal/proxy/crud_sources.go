@@ -210,7 +210,7 @@ func (s *Service) CreateSource(ctx context.Context, actor, ip, instanceID string
 	}
 	dto := s.recordToSourceDTO(rec)
 	s.markInstanceModelChanged(inst.Id)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.source.create",
 		Target: rec.Id,
@@ -311,7 +311,7 @@ func (s *Service) UpdateSource(ctx context.Context, actor, ip, sourceID string, 
 	}
 	dto := s.recordToSourceDTO(rec)
 	s.markInstanceModelChanged(dto.Instance)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.source.update",
 		Target: rec.Id,
@@ -341,7 +341,7 @@ func (s *Service) DeleteSource(ctx context.Context, actor, ip, sourceID string) 
 		return fmt.Errorf("delete proxy source: %w", err)
 	}
 	s.markInstanceModelChanged(instID)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.source.delete",
 		Target: rec.Id,
@@ -564,7 +564,7 @@ func (s *Service) CreateManualNode(ctx context.Context, actor, ip, instanceID st
 		return nil, err
 	}
 	s.markInstanceModelChanged(inst.Id)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.manual_node.create",
 		Target: rec.Id,
@@ -623,7 +623,7 @@ func (s *Service) UpdateManualNode(ctx context.Context, actor, ip, nodeID string
 		return nil, err
 	}
 	s.markInstanceModelChanged(dto.Instance)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.manual_node.update",
 		Target: rec.Id,
@@ -645,7 +645,7 @@ func (s *Service) DeleteManualNode(ctx context.Context, actor, ip, nodeID string
 		return err
 	}
 	s.markInstanceModelChanged(instID)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.manual_node.delete",
 		Target: rec.Id,

@@ -194,7 +194,7 @@ func (s *Service) RunLinkProbes(ctx context.Context, actor, ip string, req LinkR
 	}
 
 	if s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "netdiag.link.run",
 			Target: "link_probe",

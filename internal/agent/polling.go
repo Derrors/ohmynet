@@ -151,7 +151,7 @@ func (s *Service) PollAgent(ctx context.Context, agentID string) (*AgentDTO, err
 
 	if caChanged {
 		s.logger.Warn("agent frps CA certificate changed; updating linked frp servers", "agent_id", agentID, "name", rec.GetString("name"))
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  SystemActorAgent,
 			Action: "agent.frps_ca_changed",
 			Target: agentID,

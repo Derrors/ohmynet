@@ -347,7 +347,7 @@ func (s *Service) UpsertOwnedRoute(ctx context.Context, owner string, spec Owned
 	_ = s.ReloadRoutes(ctx)
 	dto := s.recordToRouteDTO(rec)
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),
 		Action: "ingress.route.upsert_owned",
 		Target: dto.Hostname,
@@ -395,7 +395,7 @@ func (s *Service) DeleteOwnedRoute(ctx context.Context, owner, hostname string) 
 			return fmt.Errorf("delete owned ingress route: %w", err)
 		}
 		_ = s.ReloadRoutes(ctx)
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "ingress.route.delete_owned",
 			Target: host,

@@ -484,13 +484,6 @@ func (s *Service) notifyCertUpdated(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	_ = s.audit.Record(ctx, ev)
-}
-
 type dnsProvBrief struct {
 	name string
 	typ  string

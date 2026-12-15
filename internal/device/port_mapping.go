@@ -718,7 +718,7 @@ func (s *Service) ScanOrphanPortMappings(ctx context.Context, actor, ip string, 
 	s.pmStateMu.Unlock()
 
 	if (manual || len(orphans) > 0) && s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "device.port_mapping.scan_orphans",
 			Target: ep.LocationHost,
@@ -877,7 +877,7 @@ func (s *Service) auditAndNotifyPortMapping(ctx context.Context, owner, kind, se
 	s.pmStateMu.Unlock()
 
 	if s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleNamePortMapping),
 			Action: "device.port_mapping." + kind,
 			Target: owner,

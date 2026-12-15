@@ -284,10 +284,18 @@ type Service struct {
 	app         core.App
 	key         *MasterKey
 	audit       audit.Recorder
+	logger      *slog.Logger
 	keyMismatch bool
 
 	refCheckersMu sync.RWMutex
 	refCheckers   []RefChecker
+}
+
+// SetLogger 注入日志记录器（供审计写入失败等路径记录脱敏告警）。
+func (s *Service) SetLogger(logger *slog.Logger) {
+	if logger != nil {
+		s.logger = logger
+	}
 }
 
 // RegisterRefChecker 注册删除密钥前的跨模块引用检查回调（M3a S13）。
@@ -309,9 +317,10 @@ func NewService(app core.App, key *MasterKey, recorder audit.Recorder) (*Service
 	}
 
 	svc := &Service{
-		app:   app,
-		key:   key,
-		audit: recorder,
+		app:    app,
+		key:    key,
+		audit:  recorder,
+		logger: slog.Default(),
 	}
 
 	mismatch, err := svc.verifyOrInitFingerprint()
@@ -465,7 +474,7 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 		return nil, fmt.Errorf("save secret: %w", err)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: audit.ActionSecretCreate,
 		Target: rec.Id,
@@ -561,7 +570,7 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		return nil, fmt.Errorf("update secret: %w", err)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: audit.ActionSecretUpdate,
 		Target: rec.Id,
@@ -608,7 +617,7 @@ func (s *Service) Delete(ctx context.Context, actor, ip, id string) error {
 		return fmt.Errorf("delete secret: %w", err)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: audit.ActionSecretDelete,
 		Target: id,
@@ -629,7 +638,7 @@ func (s *Service) Resolve(ctx context.Context, id string) (string, error) {
 
 	rec, err := s.findByID(id)
 	if err != nil {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: audit.ActionSecretResolve,
 			Target: id,
@@ -643,7 +652,7 @@ func (s *Service) Resolve(ctx context.Context, id string) (string, error) {
 	}
 
 	if !IsKindAllowedForModule(caller, rec.GetString("kind")) {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: audit.ActionSecretResolve,
 			Target: id,
@@ -664,7 +673,7 @@ func (s *Service) Resolve(ctx context.Context, id string) (string, error) {
 		rec.GetString("nonce"),
 	)
 	if err != nil {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: audit.ActionSecretResolve,
 			Target: rec.Id,
@@ -679,7 +688,7 @@ func (s *Service) Resolve(ctx context.Context, id string) (string, error) {
 		return "", fmt.Errorf("%w: secret %q (id=%s)", ErrDecryptFailed, rec.GetString("name"), rec.Id)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: audit.ActionSecretResolve,
 		Target: rec.Id,
@@ -718,13 +727,6 @@ func (s *Service) nameExists(col *core.Collection, name, excludeID string) (bool
 		return false, fmt.Errorf("check secret name uniqueness: %w", err)
 	}
 	return count > 0, nil
-}
-
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	_ = s.audit.Record(ctx, ev)
 }
 
 func recordToMetadata(r *core.Record) Metadata {

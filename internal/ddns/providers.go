@@ -87,7 +87,7 @@ func (s *Service) CreateProvider(ctx context.Context, actor, ip string, in Provi
 	}
 
 	dto := s.providerRecordToDTO(ctx, rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ddns.provider.create",
 		Target: rec.Id,
@@ -153,7 +153,7 @@ func (s *Service) UpdateProvider(ctx context.Context, actor, ip, id string, in P
 	s.invalidateProviderZoneCache(rec.Id)
 
 	dto := s.providerRecordToDTO(ctx, rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ddns.provider.update",
 		Target: rec.Id,
@@ -192,7 +192,7 @@ func (s *Service) DeleteProvider(ctx context.Context, actor, ip, id string) erro
 		return fmt.Errorf("delete dns provider: %w", err)
 	}
 	s.invalidateProviderZoneCache(id)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ddns.provider.delete",
 		Target: id,
@@ -216,7 +216,7 @@ func (s *Service) ValidateProvider(ctx context.Context, actor, ip, id string) er
 		res = audit.ResultError
 		detail["error"] = err.Error()
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ddns.provider.validate",
 		Target: id,

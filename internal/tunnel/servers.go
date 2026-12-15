@@ -110,7 +110,7 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 		}
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.server.create",
 		Target: rec.Id,
@@ -127,7 +127,7 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 		IP: ip,
 	})
 	if norm.TLSInsecureSkipVerify {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "tunnel.server.tls_insecure_changed",
 			Target: rec.Id,
@@ -286,7 +286,7 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 		rec = reloaded
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.server.update",
 		Target: rec.Id,
@@ -302,7 +302,7 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 		IP: ip,
 	})
 	if prevInsecure != norm.TLSInsecureSkipVerify {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "tunnel.server.tls_insecure_changed",
 			Target: rec.Id,
@@ -475,7 +475,7 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 	}
 	s.cleanupUnreferencedSecrets(ctx, actor, ip, secretIDs)
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.server.delete",
 		Target: rec.Id,
@@ -508,7 +508,7 @@ func (s *Service) StartServer(ctx context.Context, actor, ip, id string) (*Serve
 			"status":     string(frpengine.ServerStateError),
 			"last_error": frpengine.ErrTLSCAUnverified.Error(),
 		})
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "tunnel.server.start",
 			Target: rec.Id,
@@ -533,7 +533,7 @@ func (s *Service) StartServer(ctx context.Context, actor, ip, id string) (*Serve
 		res = audit.ResultError
 		detail["error"] = truncateErr(startErr.Error())
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.server.start",
 		Target: rec.Id,
@@ -567,7 +567,7 @@ func (s *Service) StopServer(ctx context.Context, actor, ip, id string) (*Server
 		}
 		unlock()
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.server.stop",
 		Target: rec.Id,
@@ -604,7 +604,7 @@ func (s *Service) RestartServer(ctx context.Context, actor, ip, id string) (*Ser
 	if rec.GetBool("auto_start") {
 		s.engine.EnsureSupervised(rec.Id)
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.server.restart",
 		Target: rec.Id,

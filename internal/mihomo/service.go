@@ -386,7 +386,7 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	}
 
 	dto := s.recordToDTO(ctx, rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "mihomo.instance.create",
 		Target: rec.Id,
@@ -558,7 +558,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 		},
 		"has_secret": dto.Secret != "",
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "mihomo.instance.update",
 		Target: rec.Id,
@@ -607,7 +607,7 @@ func (s *Service) DeleteInstance(ctx context.Context, actor, ip, id string, dele
 			}
 		}
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "mihomo.instance.delete",
 		Target: id,
@@ -662,7 +662,7 @@ func (s *Service) TestInstance(ctx context.Context, actor, ip, id string) (*Test
 		auditResult = audit.ResultError
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "mihomo.instance.test",
 		Target: id,
@@ -751,14 +751,5 @@ func (s *Service) notifyChanged(dto InstanceDTO) {
 		if h.OnInstanceChanged != nil {
 			h.OnInstanceChanged(dto)
 		}
-	}
-}
-
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	if err := s.audit.Record(ctx, ev); err != nil {
-		s.logger.Warn("failed to record mihomo audit event", "action", ev.Action, "error", err)
 	}
 }
