@@ -425,3 +425,88 @@ func TestWSPushLatencyWithLargeRealtimeStore(t *testing.T) {
 		t.Fatalf("unexpected ips page at N=%d: %+v", largeN, frame.Data.IPsPage)
 	}
 }
+
+type stubBroadcastInstanceProvider struct {
+	inst mihomo.InstanceDTO
+}
+
+func (p stubBroadcastInstanceProvider) ListInstances(context.Context) ([]mihomo.InstanceDTO, error) {
+	return []mihomo.InstanceDTO{p.inst}, nil
+}
+
+func (p stubBroadcastInstanceProvider) ResolveInstance(_ context.Context, _ string) (*mihomo.InstanceDTO, error) {
+	cp := p.inst
+	return &cp, nil
+}
+
+func (p stubBroadcastInstanceProvider) Subscribe(string) (*mihomo.Subscription, error) {
+	return nil, nil
+}
+func (p stubBroadcastInstanceProvider) HubStatus(string) mihomo.HubInstanceStatus {
+	return mihomo.HubInstanceStatus{}
+}
+func (p stubBroadcastInstanceProvider) RegisterHooks(mihomo.InstanceHooks) {}
+
+func TestWSBroadcastCanceledDuringLastGroupSkipsAllEnqueueAndMetrics(t *testing.T) {
+	now := time.Date(2026, 12, 16, 4, 0, 0, 0, time.UTC)
+	instID := "inst-ws-cancel"
+	instDTO := mihomo.InstanceDTO{ID: instID, Name: "inst-ws-cancel", Enabled: true, CollectTraffic: true}
+
+	svc, err := NewService(ServiceConfig{
+		DBPath: ":memory:",
+		Mihomo: stubBroadcastInstanceProvider{inst: instDTO},
+		Clock:  func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Stop()
+
+	c1 := &wsClient{
+		id:     1,
+		sendCh: make(chan []byte, 1),
+		state: wsClientState{
+			instance:       instID,
+			includeSummary: true,
+			summaryFields:  defaultSummaryFieldMask(),
+		},
+	}
+	c2 := &wsClient{
+		id:     2,
+		sendCh: make(chan []byte, 1),
+		state: wsClientState{
+			instance:           instID,
+			includeSummary:     true,
+			summaryFields:      defaultSummaryFieldMask(),
+			includeTrend:       true,
+			trendMinutes:       60,
+			trendBucketMinutes: 5,
+		},
+	}
+
+	bCtx, cancelBroadcast := context.WithCancel(context.Background())
+	defer cancelBroadcast()
+
+	groupCalls := 0
+	svc.afterRealtimePinHook = func(_ string, _ int) {
+		groupCalls++
+		if groupCalls == 2 {
+			// 在最后一个订阅组构建期间取消上下文。
+			cancelBroadcast()
+		}
+	}
+	defer func() { svc.afterRealtimePinHook = nil }()
+
+	svc.ws.broadcastStats(bCtx, instID, []*wsClient{c1, c2})
+
+	if groupCalls != 2 {
+		t.Fatalf("expected both subscription groups to start building, got groupCalls=%d", groupCalls)
+	}
+	if len(c1.sendCh) != 0 || len(c2.sendCh) != 0 {
+		t.Fatalf("expected 0 frames enqueued when ctx canceled during last group build, got c1=%d c2=%d", len(c1.sendCh), len(c2.sendCh))
+	}
+	runs, groups, pushed := svc.ws.BroadcastMetrics()
+	if runs != 0 || groups != 0 || pushed != 0 {
+		t.Fatalf("expected BroadcastMetrics=(0,0,0) when ctx canceled during last group build, got (%d,%d,%d)", runs, groups, pushed)
+	}
+}

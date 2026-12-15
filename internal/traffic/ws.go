@@ -200,9 +200,9 @@ func newWSServer(svc *Service) *WSServer {
 }
 
 // BroadcastMetrics 返回广播统计指标：
-//   - runs：至少成功构建并投递出一帧的广播轮次计数（构建期间上下文取消或无有效订阅组时不投递帧且不计入 runs）；
-//   - groups：完成载荷构建并进入投递的去重订阅组总数；
-//   - pushed：向客户端发送队列投递的总帧数（按每个已构建组的订阅客户端数累计）。
+//   - runs：完成全部订阅组构建（构建期间上下文未取消且至少存在一个有效组）并进入入队阶段的广播轮次计数；
+//   - groups：完成载荷构建并进入入队阶段的去重订阅组总数；
+//   - pushed：向客户端发送队列（1 槽位最新覆盖缓冲）执行入队的累计次数（慢客户端可能覆盖尚未发出的旧帧，并非网络实际发出的帧数）。
 //
 // 三项指标均先于客户端入队原子更新，客户端收到本轮帧时即可观测到完整计数。
 func (s *WSServer) BroadcastMetrics() (runs, groups, pushed int64) {
@@ -790,7 +790,7 @@ func (s *WSServer) broadcastStats(ctx context.Context, updatedInstanceID string,
 		})
 		totalPushed += int64(len(g.clients))
 	}
-	if len(prepared) == 0 {
+	if ctx.Err() != nil || len(prepared) == 0 {
 		return
 	}
 

@@ -61,8 +61,8 @@ const refWeightUnknown int64 = -1
 // cappedRefSet 维护带数量上限与精确流量权重计数的关联集合。
 // 一旦因触及上限丢弃过新键（overflowed=true），此后腾出空位再写入的新键按先到先占记为 refWeightUnknown，
 // 防止较早被上限丢弃的增量在后续缓冲驱逐扣减时把仍有未刷盘流量的关联项提前删除；
-// 这些 refWeightUnknown 项在下一次刷盘替换 epoch 前不会删除，即使其对应流量随后被驱逐也会继续保留展示，
-// 因此刷盘前关联列表可能略偏多（数值统计仍保持精确）。触顶前已追踪的键仍保持精确计数。
+// 这些 refWeightUnknown 项在下一次刷盘替换 epoch 前不会删除，因此刷盘前可能显示已无实时流量的关联项，
+// 并在占满上限后漏掉之后出现的活跃关联项，下一次刷盘成功后自动复位（数值统计仍保持精确）。触顶前已追踪的键仍保持精确计数。
 type cappedRefSet struct {
 	entries    map[string]int64
 	overflowed bool

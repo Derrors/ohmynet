@@ -438,13 +438,17 @@ func TestBatchBufferSingleMinuteOverflowPerformance(t *testing.T) {
 	}
 
 	// 同样覆盖刷盘失败后将整批条目合并回已存在条目的单分钟缓冲路径：
-	// 所有待合并条目入表后再统一执行一次裁剪（evictBatches == 1），不得退化为逐条全量排序。
+	// 当前缓冲余量约 18498 条，在途新增 4500 条（时间戳落在 55000..59499ms 仍在同一分钟内），
+	// 合并后超出上限约 2998 条（> 10% 余量 2000 条）：
+	// 先全量合并再统一裁剪仅触发 1 次驱逐批次（evictBatches == 1），
+	// 若退化为合并循环内逐条检查驱逐则会触发至少 2 次驱逐批次。
 	evictBatches = 0
 	evictedItems = 0
+	const inflightKeys = 4500
 	out := buf.Flush(context.Background(), &hookTrafficWriter{
 		onTraffic: func(_ string, _ []writer.TrafficUpdate) error {
-			// 在刷盘写库期间模拟新到达 3000 个同分钟键，随后写库失败触发大批量合并回缓冲。
-			for i := 0; i < 3000; i++ {
+			// 在刷盘写库期间模拟新到达 4500 个同分钟键，随后写库失败触发大批量合并回缓冲。
+			for i := 0; i < inflightKeys; i++ {
 				buf.Add("inst-perf", writer.TrafficUpdate{
 					Domain:      fmt.Sprintf("inflight-%d.example.com", i),
 					IP:          "203.0.113.10",
@@ -467,7 +471,7 @@ func TestBatchBufferSingleMinuteOverflowPerformance(t *testing.T) {
 	if evictBatches != 1 {
 		t.Fatalf("failed-flush merge-back overflow triggered %d eviction batches (want exactly 1 consolidated trim)", evictBatches)
 	}
-	if evictedItems < 1000 {
+	if evictedItems < 4500 {
 		t.Fatalf("expected failed-flush merge-back to actually trim overflow entries, evicted=%d", evictedItems)
 	}
 }
