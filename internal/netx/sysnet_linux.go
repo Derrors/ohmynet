@@ -15,20 +15,29 @@ import (
 )
 
 // LinuxSysNet 基于 netlink、/sys/class/net 与 /proc/net/if_inet6 读取真实宿主机网络信息。
-type LinuxSysNet struct{}
+type LinuxSysNet struct {
+	sysNetRoot string
+}
 
 // NewLinuxSysNet 创建 Linux 系统网络读取实现。
 func NewLinuxSysNet() *LinuxSysNet {
 	return &LinuxSysNet{}
 }
 
-func isTUNInterface(link netlink.Link) bool {
+func (l *LinuxSysNet) sysRoot() string {
+	if l != nil && strings.TrimSpace(l.sysNetRoot) != "" {
+		return l.sysNetRoot
+	}
+	return "/sys/class/net"
+}
+
+func isTUNInterface(sysNetRoot string, link netlink.Link) bool {
 	if link == nil {
 		return false
 	}
 	name := link.Attrs().Name
 	if name != "" {
-		if _, err := os.Stat(filepath.Join("/sys/class/net", name, "tun_flags")); err == nil {
+		if _, err := os.Stat(filepath.Join(sysNetRoot, name, "tun_flags")); err == nil {
 			return true
 		}
 	}
@@ -36,23 +45,30 @@ func isTUNInterface(link netlink.Link) bool {
 	return t == "tun" || t == "tuntap"
 }
 
-// Links 读取全部网络接口及其 TUN/状态标识。
+// Links 读取全部网络接口及其 TUN、硬件设备与网桥/下层拓扑标识。
 func (l *LinuxSysNet) Links() ([]LinkInfo, error) {
 	links, err := netlink.LinkList()
 	if err != nil {
 		return nil, fmt.Errorf("list links: %w", err)
 	}
+	sysRoot := l.sysRoot()
 	out := make([]LinkInfo, 0, len(links))
 	for _, lk := range links {
 		attrs := lk.Attrs()
+		hasDev, brPorts, lowerLinks := InspectSysfsLinkTopology(sysRoot, attrs.Name)
+		phys := hasDev
 		out = append(out, LinkInfo{
-			Index:        attrs.Index,
-			Name:         attrs.Name,
-			Type:         lk.Type(),
-			HardwareAddr: attrs.HardwareAddr.String(),
-			IsTUN:        isTUNInterface(lk),
-			IsUp:         attrs.Flags&net.FlagUp != 0,
-			IsLoopback:   attrs.Flags&net.FlagLoopback != 0,
+			Index:          attrs.Index,
+			Name:           attrs.Name,
+			Type:           lk.Type(),
+			HardwareAddr:   attrs.HardwareAddr.String(),
+			IsTUN:          isTUNInterface(sysRoot, lk),
+			IsUp:           attrs.Flags&net.FlagUp != 0,
+			IsLoopback:     attrs.Flags&net.FlagLoopback != 0,
+			MasterIndex:    attrs.MasterIndex,
+			BridgePorts:    brPorts,
+			LowerLinks:     lowerLinks,
+			PhysicalDevice: &phys,
 		})
 	}
 	return out, nil

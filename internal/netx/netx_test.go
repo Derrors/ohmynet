@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1065,7 +1067,14 @@ func TestCheckDirectLANPeerAndZoneAwareLocalHostIP(t *testing.T) {
 		t.Fatalf("nil sys CheckDirectLANPeer expected error, got (%v, %v)", ok, err)
 	}
 
+	physTrue := true
+	physFalse := false
 	sys := &fakeSysNet{
+		links: []netx.LinkInfo{
+			{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true, PhysicalDevice: &physFalse},
+			{Index: 2, Name: "eth0", Type: "device", IsUp: true, PhysicalDevice: &physTrue},
+			{Index: 3, Name: "docker0", Type: "bridge", IsUp: true, PhysicalDevice: &physFalse},
+		},
 		addrs: []netx.IPAddrInfo{
 			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
 			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:1::10"), PrefixLen: 64, Scope: netx.ScopeGlobal},
@@ -1123,6 +1132,129 @@ func TestCheckDirectLANPeerAndZoneAwareLocalHostIP(t *testing.T) {
 		ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(deny.ip))
 		if err != nil || ok || reason != deny.reason {
 			t.Fatalf("expected %s denied with %q, got (%v, %q, %v)", deny.ip, deny.reason, ok, reason, err)
+		}
+	}
+}
+
+func TestCheckDirectLANPeerExcludesVirtualInterfacesPublicV4AndCGNAT(t *testing.T) {
+	t.Parallel()
+
+	// 在临时目录构造真实 sysfs 拓扑（/sys/class/net/<if>/device、brif/*、bonding/slaves），
+	// 验证网桥完全按真实拓扑判定，绝不按名称前缀猜测（如 br-lan 挂 eth0 为物理，custombridge 无物理口为虚拟）。
+	sysRoot := t.TempDir()
+	mustMkdir := func(rel string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(sysRoot, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(sysRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustMkdir("lo")
+	mustMkdir("eth0/device")
+	mustMkdir("br0/brif/eth0")
+	mustMkdir("br-lan/brif/eth0")
+	mustMkdir("bond0")
+	mustWrite("bond0/bonding/slaves", "eth0\n")
+	mustMkdir("brbond/brif/bond0")
+	mustMkdir("docker0/brif/veth1234")
+	mustMkdir("veth1234")
+	mustMkdir("custombridge/brif")
+	mustWrite("mihomo/tun_flags", "0x1001\n")
+	mustMkdir("wg0")
+
+	buildLink := func(idx int, name, typ string, isLoopback, isTUN bool) netx.LinkInfo {
+		hasDev, brPorts, lowers := netx.InspectSysfsLinkTopology(sysRoot, name)
+		phys := hasDev
+		return netx.LinkInfo{
+			Index:          idx,
+			Name:           name,
+			Type:           typ,
+			IsUp:           true,
+			IsLoopback:     isLoopback,
+			IsTUN:          isTUN,
+			BridgePorts:    brPorts,
+			LowerLinks:     lowers,
+			PhysicalDevice: &phys,
+		}
+	}
+
+	sys := &fakeSysNet{
+		links: []netx.LinkInfo{
+			buildLink(1, "lo", "loopback", true, false),
+			buildLink(2, "eth0", "device", false, false),
+			buildLink(3, "br0", "bridge", false, false),
+			buildLink(4, "docker0", "bridge", false, false),
+			buildLink(5, "mihomo", "tun", false, true),
+			buildLink(6, "wg0", "wireguard", false, false),
+			buildLink(7, "veth1234", "veth", false, false),
+			buildLink(8, "br-lan", "bridge", false, false),
+			buildLink(9, "custombridge", "bridge", false, false),
+			buildLink(10, "bond0", "bond", false, false),
+			buildLink(11, "brbond", "bridge", false, false),
+		},
+		addrs: []netx.IPAddrInfo{
+			{LinkIndex: 1, LinkName: "lo", IP: netip.MustParseAddr("127.0.0.1"), PrefixLen: 8},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:1::10"), PrefixLen: 64, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("203.0.113.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("198.51.100.10"), PrefixLen: 31, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("100.64.1.10"), PrefixLen: 16, Scope: netx.ScopeGlobal},
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("fe80::10"), PrefixLen: 64, Scope: 0x20},
+			{LinkIndex: 3, LinkName: "br0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+			{LinkIndex: 3, LinkName: "br0", IP: netip.MustParseAddr("fe80::30"), PrefixLen: 64, Scope: 0x20},
+			{LinkIndex: 4, LinkName: "docker0", IP: netip.MustParseAddr("172.17.0.1"), PrefixLen: 16, Scope: netx.ScopeGlobal},
+			{LinkIndex: 4, LinkName: "docker0", IP: netip.MustParseAddr("fe80::42"), PrefixLen: 64, Scope: 0x20},
+			{LinkIndex: 5, LinkName: "mihomo", IP: netip.MustParseAddr("198.18.0.1"), PrefixLen: 16, Scope: netx.ScopeGlobal},
+			{LinkIndex: 6, LinkName: "wg0", IP: netip.MustParseAddr("100.100.0.1"), PrefixLen: 16, Scope: netx.ScopeGlobal},
+			{LinkIndex: 8, LinkName: "br-lan", IP: netip.MustParseAddr("10.10.20.1"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+			{LinkIndex: 9, LinkName: "custombridge", IP: netip.MustParseAddr("172.20.0.1"), PrefixLen: 16, Scope: netx.ScopeGlobal},
+			{LinkIndex: 11, LinkName: "brbond", IP: netip.MustParseAddr("10.10.30.1"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+		},
+	}
+	mgr := netx.NewManager(netx.Config{Sys: sys})
+
+	// 必须拒绝：虚拟网卡网段（docker0/custombridge/mihomo/wg0）、公网 IPv4（/24 与 /31）、CGNAT、虚拟/无 zone 链路本地。
+	for _, peer := range []string{
+		"172.17.0.5",
+		"172.20.0.5",
+		"198.18.0.2",
+		"100.100.9.9",
+		"100.64.1.99",
+		"203.0.113.99",
+		"198.51.100.11",
+		"fe80::99%docker0",
+		"fe80::99%custombridge",
+		"fe80::99",
+	} {
+		ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(peer))
+		if err != nil || ok {
+			t.Fatalf("virtual/public-v4/cgnat peer %s must be denied, got allowed=%v reason=%q err=%v", peer, ok, reason, err)
+		}
+	}
+
+	// 必须放行：挂接物理网卡的网桥（br0、br-lan、brbond）、物理网卡公网 IPv6 /64、路由后的其他 RFC 1918 私网、ULA、物理 zone 链路本地。
+	for _, peer := range []string{
+		"192.168.1.50",
+		"10.10.20.50",
+		"10.10.30.50",
+		"2001:db8:1::50",
+		"10.99.88.77",
+		"fd12:3456::50",
+		"fe80::99%eth0",
+		"fe80::99%br0",
+	} {
+		ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(peer))
+		if err != nil || !ok {
+			t.Fatalf("physical LAN peer %s must be allowed, got allowed=%v reason=%q err=%v", peer, ok, reason, err)
 		}
 	}
 }

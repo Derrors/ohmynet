@@ -719,34 +719,259 @@ func matchesLocalAddr(norm netip.Addr, a IPAddrInfo) bool {
 	return true
 }
 
-// isDirectLANByAddrOrPrefix 判断非本机地址 norm 是否满足局域网直连判据：
-//   - RFC 1918 私网 IPv4（10/8、172.16/12、192.168/16）；
-//   - IPv6 ULA（fc00::/7）；
-//   - 链路本地单播（169.254/16、fe80::/10）；
-//   - 落在本机任一非回环网卡的在链前缀内（覆盖使用公网 IPv6 的局域网设备）。
-func isDirectLANByAddrOrPrefix(norm netip.Addr, localAddrs []IPAddrInfo) bool {
-	bare := norm.WithZone("")
-	if bare.IsPrivate() || bare.IsLinkLocalUnicast() {
+// isAlwaysVirtualLinkType 判断接口类型是否恒为纯虚拟/隧道/容器接口（即使无名字前缀也不视为物理接口）。
+func isAlwaysVirtualLinkType(typ string) bool {
+	switch strings.ToLower(strings.TrimSpace(typ)) {
+	case "tun", "tuntap", "veth", "wireguard", "dummy", "vxlan",
+		"gre", "gretap", "ip6gre", "sit", "ip6tnl", "ipip", "xfrm",
+		"ifb", "nlmon", "vrf", "loopback":
 		return true
 	}
+	return false
+}
+
+// classifyDirectLANLinks 基于真实网卡与网桥/下层设备拓扑将全部接口分类为「物理接口」或「虚拟接口」：
+//   - TUN/TAP、WireGuard、veth、隧道及回环接口一律为虚拟接口；
+//   - 网桥（type == "bridge" 或存在 brif 端口）严格按真实挂接端口判定（不按名称前缀猜测）：
+//     至少挂接一个物理网卡（或其下层最终挂接物理网卡，如 br0 -> bond0 -> eth0）时视为物理接口，否则视为虚拟接口；
+//   - 其余接口优先依据 /sys/class/net/<if>/device（PhysicalDevice），若为 false 则递归检查 LowerLinks（VLAN/bond）。
+func classifyDirectLANLinks(links []LinkInfo) (physByIdx map[int]bool, physByName map[string]bool) {
+	byIdx := make(map[int]LinkInfo, len(links))
+	byName := make(map[string]LinkInfo, len(links))
+	slavesByMaster := make(map[int][]string)
+	for _, lk := range links {
+		if lk.Index > 0 {
+			byIdx[lk.Index] = lk
+		}
+		if lk.Name != "" {
+			byName[lk.Name] = lk
+		}
+		if lk.MasterIndex > 0 && lk.Name != "" {
+			slavesByMaster[lk.MasterIndex] = append(slavesByMaster[lk.MasterIndex], lk.Name)
+		}
+	}
+
+	memo := make(map[string]bool, len(links))
+	visiting := make(map[string]bool, len(links))
+
+	var isPhys func(name string) bool
+	isPhys = func(name string) bool {
+		if v, ok := memo[name]; ok {
+			return v
+		}
+		if visiting[name] {
+			return false
+		}
+		lk, exists := byName[name]
+		if !exists {
+			return false
+		}
+		visiting[name] = true
+		defer delete(visiting, name)
+
+		var res bool
+		switch {
+		case lk.IsLoopback || lk.IsTUN || isAlwaysVirtualLinkType(lk.Type):
+			res = false
+		case strings.EqualFold(strings.TrimSpace(lk.Type), "bridge") || len(lk.BridgePorts) > 0:
+			// 网桥严格按真实挂接端口拓扑判定（brif/* 与 netlink MasterIndex），绝不按名称前缀猜测。
+			portSeen := make(map[string]struct{}, len(lk.BridgePorts)+len(slavesByMaster[lk.Index]))
+			for _, p := range lk.BridgePorts {
+				portSeen[p] = struct{}{}
+			}
+			for _, p := range slavesByMaster[lk.Index] {
+				portSeen[p] = struct{}{}
+			}
+			for p := range portSeen {
+				if isPhys(p) {
+					res = true
+					break
+				}
+			}
+		case lk.PhysicalDevice != nil:
+			if *lk.PhysicalDevice {
+				res = true
+			} else {
+				for _, low := range lk.LowerLinks {
+					if isPhys(low) {
+						res = true
+						break
+					}
+				}
+			}
+		case len(lk.LowerLinks) > 0:
+			for _, low := range lk.LowerLinks {
+				if isPhys(low) {
+					res = true
+					break
+				}
+			}
+		default:
+			res = !IsVirtualLink(lk)
+		}
+
+		memo[name] = res
+		return res
+	}
+
+	physByIdx = make(map[int]bool, len(links))
+	physByName = make(map[string]bool, len(links))
+	for _, lk := range links {
+		p := false
+		if lk.Name != "" {
+			p = isPhys(lk.Name)
+			physByName[lk.Name] = p
+		}
+		if lk.Index > 0 {
+			physByIdx[lk.Index] = p
+		}
+	}
+	return physByIdx, physByName
+}
+
+func isAddrOnPhysicalLink(a IPAddrInfo, physByIdx map[int]bool, physByName map[string]bool) bool {
+	if a.LinkName != "" {
+		if p, ok := physByName[a.LinkName]; ok {
+			return p
+		}
+	}
+	if a.LinkIndex > 0 {
+		if p, ok := physByIdx[a.LinkIndex]; ok {
+			return p
+		}
+	}
+	return false
+}
+
+func isZonePhysicalLink(zone string, physByIdx map[int]bool, physByName map[string]bool) bool {
+	if zone == "" {
+		return false
+	}
+	if p, ok := physByName[zone]; ok {
+		return p
+	}
+	if idx, err := strconv.Atoi(zone); err == nil && idx > 0 {
+		if p, ok := physByIdx[idx]; ok {
+			return p
+		}
+	}
+	return false
+}
+
+func isZoneMatchingAddr(zone string, a IPAddrInfo) bool {
+	if zone == "" {
+		return false
+	}
+	if a.LinkName != "" && zone == a.LinkName {
+		return true
+	}
+	if a.LinkIndex > 0 && zone == strconv.Itoa(a.LinkIndex) {
+		return true
+	}
+	return false
+}
+
+// checkDirectLANByTopology 按两步局域网直连判据评估非本机对端地址 norm：
+//  1. 落在任意虚拟网卡（TUN/TAP、WireGuard 等隧道、veth、未挂接物理网卡的网桥）的在链前缀或 zone 内 → 拒绝；
+//  2. 否则仅接受：
+//     - RFC 1918 私网 IPv4 或 IPv6 ULA；
+//     - 链路本地单播（IPv6 要求 zone 为物理网卡；IPv4 169.254/16 要求落在物理网卡在链前缀内）；
+//     - IPv6 全局地址且落在物理网卡的在链前缀内。
+//     公网 IPv4 与 CGNAT（100.64.0.0/10）一律拒绝，即使与物理网卡同网段。
+func checkDirectLANByTopology(
+	norm netip.Addr,
+	links []LinkInfo,
+	localAddrs []IPAddrInfo,
+) (allowed bool, reason string) {
+	bare := norm.WithZone("")
 	bitLen := bare.BitLen()
+	physByIdx, physByName := classifyDirectLANLinks(links)
+
+	// Step 1: 排除落在任何虚拟网卡在链前缀或虚拟 zone 内的对端。
+	if bare.Is6() && bare.IsLinkLocalUnicast() && norm.Zone() != "" {
+		if !isZonePhysicalLink(norm.Zone(), physByIdx, physByName) {
+			return false, "virtual_interface_peer"
+		}
+	}
 	for _, a := range localAddrs {
 		localIP := a.IP.Unmap().WithZone("")
-		if !localIP.IsValid() || localIP.Is4() != bare.Is4() {
+		if !localIP.IsValid() || localIP.IsLoopback() || localIP.IsUnspecified() {
 			continue
 		}
-		if localIP.IsLoopback() || localIP.IsUnspecified() {
+		if isAddrOnPhysicalLink(a, physByIdx, physByName) {
 			continue
 		}
-		if a.PrefixLen <= 0 || a.PrefixLen >= bitLen {
+		if localIP.Is6() && localIP.IsLinkLocalUnicast() {
+			// 链路本地 IPv6 按接口 zone 隔离：仅当对端无 zone 或 zone 命中该虚拟接口时才视为虚拟接口对端，
+			// 避免 docker0 的 fe80::/64 误拦来自物理网卡 eth0 的 fe80::...%eth0。
+			if bare.Is6() && bare.IsLinkLocalUnicast() && (norm.Zone() == "" || isZoneMatchingAddr(norm.Zone(), a)) {
+				return false, "virtual_interface_peer"
+			}
+			continue
+		}
+		if localIP.Is4() != bare.Is4() {
+			continue
+		}
+		if a.PrefixLen <= 0 || a.PrefixLen > bitLen {
 			continue
 		}
 		pfx := netip.PrefixFrom(localIP, a.PrefixLen).Masked()
 		if pfx.Contains(bare) {
-			return true
+			return false, "virtual_interface_peer"
 		}
 	}
-	return false
+
+	// Step 2a: RFC 1918 私网 IPv4 或 IPv6 ULA（均已通过 Step 1 虚拟网段排除）。
+	if bare.IsPrivate() {
+		return true, ""
+	}
+
+	// Step 2b: 链路本地地址（IPv6 必须携带指向物理网卡的 zone；IPv4 必须落在物理网卡在链前缀内）。
+	if bare.IsLinkLocalUnicast() {
+		if bare.Is6() {
+			if norm.Zone() != "" && isZonePhysicalLink(norm.Zone(), physByIdx, physByName) {
+				return true, ""
+			}
+			return false, "non_lan_peer"
+		}
+		for _, a := range localAddrs {
+			if !isAddrOnPhysicalLink(a, physByIdx, physByName) {
+				continue
+			}
+			localIP := a.IP.Unmap().WithZone("")
+			if !localIP.IsValid() || !localIP.Is4() || localIP.IsLoopback() || localIP.IsUnspecified() {
+				continue
+			}
+			if a.PrefixLen <= 0 || a.PrefixLen >= 32 {
+				continue
+			}
+			if netip.PrefixFrom(localIP, a.PrefixLen).Masked().Contains(bare) {
+				return true, ""
+			}
+		}
+		return false, "non_lan_peer"
+	}
+
+	// Step 2c: IPv6 全局地址且落在某个物理网卡的在链前缀内（公网 IPv4 与 CGNAT 一律拒绝）。
+	if bare.Is6() && bare.IsGlobalUnicast() {
+		for _, a := range localAddrs {
+			if !isAddrOnPhysicalLink(a, physByIdx, physByName) {
+				continue
+			}
+			localIP := a.IP.Unmap().WithZone("")
+			if !localIP.IsValid() || !localIP.Is6() || localIP.IsLoopback() || localIP.IsUnspecified() {
+				continue
+			}
+			if a.PrefixLen <= 0 || a.PrefixLen >= 128 {
+				continue
+			}
+			if netip.PrefixFrom(localIP, a.PrefixLen).Masked().Contains(bare) {
+				return true, ""
+			}
+		}
+	}
+
+	return false, "non_lan_peer"
 }
 
 // IsLocalHostIP 判断 addr 是否为本机地址（回环地址、未指定地址或实时枚举的本机任一网卡地址）。
@@ -776,11 +1001,11 @@ func (m *Manager) IsLocalHostIP(addr netip.Addr) (bool, error) {
 	return false, nil
 }
 
-// CheckDirectLANPeer 基于实时网卡信息判定 TCP 对端 addr 是否允许访问仅限局域网直连的接口（例如 /sub）：
+// CheckDirectLANPeer 基于实时网卡与拓扑信息判定 TCP 对端 addr 是否允许访问仅限局域网直连的接口（例如 /sub）：
 //  1. 拒绝无效、回环、未指定或组播地址；
-//  2. sys 不可用或网卡读取失败时闭环拒绝；
+//  2. sys 不可用或网卡/地址读取失败时闭环拒绝；
 //  3. 拒绝命中本机任一网卡地址的请求（链路本地 IPv6 按网卡 zone 精确比较）；
-//  4. 要求对端为私网 IPv4、IPv6 ULA、链路本地地址或落在本机某网卡在链前缀内，否则拒绝。
+//  4. 排除落在任何虚拟网卡在链前缀内的对端，随后仅放行 RFC 1918 / ULA、物理网卡 zone 链路本地或物理网卡在链前缀内的全局 IPv6。
 func (m *Manager) CheckDirectLANPeer(addr netip.Addr) (allowed bool, reason string, err error) {
 	if !addr.IsValid() {
 		return false, "non_tcp_or_missing_peer", nil
@@ -796,6 +1021,10 @@ func (m *Manager) CheckDirectLANPeer(addr netip.Addr) (allowed bool, reason stri
 	if m == nil || m.sys == nil {
 		return false, "local_interface_lookup_failed", errors.New("netx sysnet unavailable")
 	}
+	links, err := m.sys.Links()
+	if err != nil {
+		return false, "local_interface_lookup_failed", err
+	}
 	addrs, err := m.sys.Addrs("")
 	if err != nil {
 		return false, "local_interface_lookup_failed", err
@@ -805,10 +1034,8 @@ func (m *Manager) CheckDirectLANPeer(addr netip.Addr) (allowed bool, reason stri
 			return false, "local_interface_ip", nil
 		}
 	}
-	if !isDirectLANByAddrOrPrefix(norm, addrs) {
-		return false, "non_lan_peer", nil
-	}
-	return true, "", nil
+	allowed, reason = checkDirectLANByTopology(norm, links, addrs)
+	return allowed, reason, nil
 }
 
 func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClientOptions) (net.Conn, error) {

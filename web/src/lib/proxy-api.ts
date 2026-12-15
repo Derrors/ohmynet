@@ -1237,13 +1237,14 @@ export type SubAccessIssue = "loopback" | "ingress" | null;
 
 /**
  * 判断当前访问方式下生成的 /sub/{token} 链接是否无法被局域网设备直接使用：
- * 经内置 ingress 或 HTTPS 访问时会被服务端 403 拒绝；经回环地址访问时局域网设备无法连通。
+ * 仅依据后端验证后的 via_ingress 标记（经内置 ingress 转发会被 403 拒绝）及回环访问 origin，
+ * 不再把所有 https: 页面一律视作经 ingress 访问。
  */
 export function detectSubAccessIssue(
   loc: Pick<Location, "protocol" | "hostname">,
   viaIngress?: boolean,
 ): SubAccessIssue {
-  if (viaIngress === true || loc.protocol === "https:") {
+  if (viaIngress === true) {
     return "ingress";
   }
   const host = loc.hostname

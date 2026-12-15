@@ -10,6 +10,9 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -52,15 +55,73 @@ var (
 	ErrDNSFakeIPHijack = errors.New("dns response contains fake-ip address in 198.18.0.0/15 or fc00::/18")
 )
 
-// LinkInfo 描述系统网络接口基础信息。
+// LinkInfo 描述系统网络接口基础信息及底层拓扑关系。
 type LinkInfo struct {
-	Index        int    `json:"index"`
-	Name         string `json:"name"`
-	Type         string `json:"type"`
-	HardwareAddr string `json:"hardware_addr,omitempty"`
-	IsTUN        bool   `json:"is_tun"`
-	IsUp         bool   `json:"is_up"`
-	IsLoopback   bool   `json:"is_loopback"`
+	Index          int      `json:"index"`
+	Name           string   `json:"name"`
+	Type           string   `json:"type"`
+	HardwareAddr   string   `json:"hardware_addr,omitempty"`
+	IsTUN          bool     `json:"is_tun"`
+	IsUp           bool     `json:"is_up"`
+	IsLoopback     bool     `json:"is_loopback"`
+	MasterIndex    int      `json:"master_index,omitempty"`
+	BridgePorts    []string `json:"bridge_ports,omitempty"`
+	LowerLinks     []string `json:"lower_links,omitempty"`
+	PhysicalDevice *bool    `json:"physical_device,omitempty"`
+}
+
+// InspectSysfsLinkTopology 通过读取 sysfs（默认 /sys/class/net）判断接口真实硬件与拓扑关系：
+//   - physicalDevice：<root>/<if>/device 存在即为物理硬件接口；
+//   - bridgePorts：<root>/<if>/brif/* 下的网桥端口名；
+//   - lowerLinks：<root>/<if>/lower_* 符号链接与 bonding/slaves 下的下层接口名（覆盖 VLAN/bond/聚合）。
+func InspectSysfsLinkTopology(sysNetRoot, linkName string) (physicalDevice bool, bridgePorts []string, lowerLinks []string) {
+	if strings.TrimSpace(sysNetRoot) == "" || strings.TrimSpace(linkName) == "" {
+		return false, nil, nil
+	}
+	if strings.ContainsAny(linkName, "/\\") || linkName == "." || linkName == ".." {
+		return false, nil, nil
+	}
+	ifDir := filepath.Join(sysNetRoot, linkName)
+	if _, err := os.Lstat(filepath.Join(ifDir, "device")); err == nil {
+		physicalDevice = true
+	}
+	if entries, err := os.ReadDir(filepath.Join(ifDir, "brif")); err == nil && len(entries) > 0 {
+		bridgePorts = make([]string, 0, len(entries))
+		for _, ent := range entries {
+			if n := strings.TrimSpace(ent.Name()); n != "" {
+				bridgePorts = append(bridgePorts, n)
+			}
+		}
+		sort.Strings(bridgePorts)
+	}
+	lowerSeen := make(map[string]struct{})
+	if entries, err := os.ReadDir(ifDir); err == nil {
+		for _, ent := range entries {
+			name := ent.Name()
+			if !strings.HasPrefix(name, "lower_") {
+				continue
+			}
+			lower := strings.TrimPrefix(name, "lower_")
+			if lower != "" {
+				lowerSeen[lower] = struct{}{}
+			}
+		}
+	}
+	if raw, err := os.ReadFile(filepath.Join(ifDir, "bonding", "slaves")); err == nil {
+		for _, f := range strings.Fields(string(raw)) {
+			if f != "" {
+				lowerSeen[f] = struct{}{}
+			}
+		}
+	}
+	if len(lowerSeen) > 0 {
+		lowerLinks = make([]string, 0, len(lowerSeen))
+		for n := range lowerSeen {
+			lowerLinks = append(lowerLinks, n)
+		}
+		sort.Strings(lowerLinks)
+	}
+	return physicalDevice, bridgePorts, lowerLinks
 }
 
 // RouteInfo 描述路由表中的单条路由。

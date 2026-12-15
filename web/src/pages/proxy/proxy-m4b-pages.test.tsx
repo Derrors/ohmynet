@@ -876,8 +876,14 @@ describe("M4b Console, Device Subscriptions, and Apply Warnings UI", () => {
     ).toBe("ingress");
     expect(
       proxyApi.detectSubAccessIssue(
-        { protocol: "https:", hostname: "admin.example.com" },
+        { protocol: "https:", hostname: "192.168.1.10" },
         false,
+      ),
+    ).toBeNull();
+    expect(
+      proxyApi.detectSubAccessIssue(
+        { protocol: "https:", hostname: "admin.example.com" },
+        true,
       ),
     ).toBe("ingress");
     expect(

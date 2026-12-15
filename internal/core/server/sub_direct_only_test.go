@@ -540,6 +540,7 @@ func TestSubDirectLANCriteriaZoneAndBanOrder(t *testing.T) {
 			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
 			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:1::10"), PrefixLen: 64, Scope: netx.ScopeGlobal},
 			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("fe80::10"), PrefixLen: 64, Scope: 0x20},
+			{LinkIndex: 3, LinkName: "docker0", IP: netip.MustParseAddr("172.17.0.1"), PrefixLen: 16, Scope: netx.ScopeGlobal},
 			{LinkIndex: 3, LinkName: "docker0", IP: netip.MustParseAddr("fe80::42"), PrefixLen: 64, Scope: 0x20},
 		},
 	}
@@ -553,8 +554,8 @@ func TestSubDirectLANCriteriaZoneAndBanOrder(t *testing.T) {
 		return rec
 	}
 
-	// 1. 不在本机在链前缀内的公网 IPv6 与公网 IPv4 对端一律 403 拒绝且不污染限速器。
-	for _, peer := range []string{"[2001:db8:99::50]:40001", "203.0.113.50:40002"} {
+	// 1. 不在物理在链前缀内的公网 IPv6、公网 IPv4 及 docker0 虚拟网桥对端一律 403 拒绝且不污染限速器。
+	for _, peer := range []string{"[2001:db8:99::50]:40001", "203.0.113.50:40002", "172.17.0.5:40003"} {
 		if rec := doReq("/sub/"+sub.Token, peer); rec.Code != http.StatusForbidden {
 			t.Fatalf("non-LAN public peer %q expected 403, got %d body=%q", peer, rec.Code, rec.Body.String())
 		}
