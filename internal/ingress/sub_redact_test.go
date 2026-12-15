@@ -296,6 +296,10 @@ func TestAllowAdminUIRouteInjectsIngressTokenOnlyForVerifiedAdminListener(t *tes
 		adminMu       sync.Mutex
 	)
 	mockAdmin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/health" {
+			http.NotFound(w, r)
+			return
+		}
 		adminMu.Lock()
 		adminGotProto = r.Header.Get(streamguard.HeaderIngressProto)
 		adminGotToken = r.Header.Get(streamguard.HeaderIngressToken)
@@ -312,6 +316,10 @@ func TestAllowAdminUIRouteInjectsIngressTokenOnlyForVerifiedAdminListener(t *tes
 		otherMu       sync.Mutex
 	)
 	nonAdminUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.NotFound(w, r)
+			return
+		}
 		bodyBytes, _ := io.ReadAll(r.Body)
 		otherMu.Lock()
 		otherGotProto = r.Header.Get(streamguard.HeaderIngressProto)
@@ -435,6 +443,11 @@ func TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache(t *te
 	var adminMu sync.Mutex
 	var gotProtos, gotTokens []string
 	mockAdmin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 仅统计测试目标路径 /api/health，忽略宿主机本地端口探测器发往 GET / 的无关请求。
+		if r.URL.Path != "/api/health" {
+			http.NotFound(w, r)
+			return
+		}
 		adminMu.Lock()
 		gotProtos = append(gotProtos, r.Header.Get(streamguard.HeaderIngressProto))
 		gotTokens = append(gotTokens, r.Header.Get(streamguard.HeaderIngressToken))
