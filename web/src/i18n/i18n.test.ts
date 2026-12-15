@@ -165,4 +165,16 @@ describe("check-i18n static analyzer rules", () => {
     expect(res.unsupportedPatterns.some((m) => m.includes("getFixedT"))).toBe(true);
     expect(res.unwhitelistedDynamicCalls.length).toBe(2);
   });
+
+  it("rejects useTranslation calls with explicit namespace arguments", () => {
+    const res = analyze(`
+      import { useTranslation } from "react-i18next";
+      export function Ns() {
+        const { t } = useTranslation("other");
+        return <div>{t("overview.title")}</div>;
+      }
+    `);
+    expect(res.hasErrors).toBe(true);
+    expect(res.unsupportedPatterns.some((m) => m.includes("命名空间"))).toBe(true);
+  });
 });

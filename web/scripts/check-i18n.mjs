@@ -7,7 +7,7 @@
  *    - 单插值模板字面量键 `prefix.${x}` 的静态前缀必须在语言包中存在；
  *    - 带后缀的单插值模板 `prefix.${x}.suffix` 必须同时校验前缀存在且其下所有子项均含对应后缀；
  *    - 无法静态解析的动态键（或多段插值模板）必须登记在下方显式白名单中并注明理由（同时检查白名单无过期条目）；
- *    - 禁止 <Trans> / i18nKey / withTranslation、重命名 t 解构或别名、getFixedT(...)、useTranslation(..., { keyPrefix }) 等静态校验无法覆盖的写法。
+ *    - 禁止 <Trans> / i18nKey / withTranslation、重命名 t 解构或别名、getFixedT(...)、useTranslation 指定命名空间或 keyPrefix 等静态校验无法覆盖的写法。
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -389,6 +389,14 @@ export function runI18nCheck({ zh, en, files, whitelist = DYNAMIC_KEY_WHITELIST 
 
     function inspectUseTranslationCall(node) {
       const line = formatLine(sf, node);
+      if (node.arguments.length >= 1) {
+        const nsArg = node.arguments[0];
+        if (!(ts.isIdentifier(nsArg) && nsArg.text === "undefined")) {
+          unsupportedPatterns.push(
+            `${relPath}:${line}: useTranslation 禁止指定命名空间参数（${nsArg.getText(sf)}），请使用默认单命名空间 const { t } = useTranslation()`,
+          );
+        }
+      }
       if (node.arguments.length >= 2) {
         const opts = node.arguments[1];
         if (ts.isObjectLiteralExpression(opts)) {
