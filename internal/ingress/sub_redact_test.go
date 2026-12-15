@@ -424,11 +424,11 @@ func TestAllowAdminUIRouteInjectsIngressTokenOnlyForVerifiedAdminListener(t *tes
 }
 
 // TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache 验证：
-// 1. 单标签主机名（如 http://nas:<adminPort>）经 netx.ResolveHost（localHostLookup）解析，
-//    保存路由时能触发 ErrAdminUIProtected，代理请求时能正确注入管理令牌；
-// 2. 双栈主机名同时返回本机 IPv4 与本机 AAAA 地址（管理监听仅绑 IPv4）时仍允许注入令牌，
-//    而包含非本机外部地址的混合解析（DNS 重绑定）仍被拒绝；
-// 3. 30 秒 TTL 缓存使同 host:port 连续请求复用预判结果，不重复触发解析。
+//  1. 单标签主机名（如 http://nas:<adminPort>）经 netx.ResolveHost（localHostLookup）解析，
+//     保存路由时能触发 ErrAdminUIProtected，代理请求时能正确注入管理令牌；
+//  2. 双栈主机名同时返回本机 IPv4 与本机 AAAA 地址（管理监听仅绑 IPv4）时仍允许注入令牌，
+//     而包含非本机外部地址的混合解析（DNS 重绑定）仍被拒绝；
+//  3. 30 秒 TTL 缓存使同 host:port 连续请求复用预判结果，不重复触发解析。
 func TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache(t *testing.T) {
 	ctx := context.Background()
 
