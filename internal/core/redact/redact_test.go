@@ -2,6 +2,7 @@ package redact_test
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"strings"
 	"testing"
@@ -251,5 +252,140 @@ func TestAuditDetailWithKeyHandlesBranchingCycleWithoutHanging(t *testing.T) {
 		if pw, _ := sub["password"].(string); !strings.HasPrefix(pw, "«redacted:") {
 			t.Fatalf("shared DAG %s password not redacted: %v", side, sub["password"])
 		}
+	}
+}
+
+type maskedValMarshaler struct {
+	Inner string
+}
+
+func (maskedValMarshaler) MarshalJSON() ([]byte, error) {
+	return []byte(`"***"`), nil
+}
+
+type maskedPtrMarshaler struct {
+	Inner string
+}
+
+func (*maskedPtrMarshaler) MarshalJSON() ([]byte, error) {
+	return []byte(`"***"`), nil
+}
+
+type outerWithPtrField struct {
+	Cfg maskedPtrMarshaler `json:"cfg"`
+}
+
+type failingJSONMarshaler struct {
+	Secret string
+}
+
+func (failingJSONMarshaler) MarshalJSON() ([]byte, error) {
+	return nil, errors.New("marshal failed")
+}
+
+type textOnlyMarshaler struct {
+	Value string
+}
+
+func (t textOnlyMarshaler) MarshalText() ([]byte, error) {
+	return []byte("token=" + t.Value), nil
+}
+
+func TestAuditDetailWithKeyRespectsJSONMarshalerAndRawMessageWithAndWithoutNaN(t *testing.T) {
+	key := redact.DeriveHMACKey([]byte("0123456789abcdef0123456789abcdef"), redact.DomainProxyPreview)
+
+	// 分别在无 NaN（走顶层 JSON 归一快路径，或单个非法字段触发降级）与有 NaN（强制走反射降级路径）下逐一覆盖。
+	for _, withNaN := range []bool{false, true} {
+		mode := "without_nan"
+		if withNaN {
+			mode = "with_nan"
+		}
+
+		t.Run("valid_marshalers_and_raw_json_"+mode, func(t *testing.T) {
+			detail := map[string]any{
+				"val_marshaler":  maskedValMarshaler{Inner: "SENT_VAL_MASK"},
+				"ptr_marshaler":  &maskedPtrMarshaler{Inner: "SENT_PTR_MASK"},
+				"addr_field":     &outerWithPtrField{Cfg: maskedPtrMarshaler{Inner: "SENT_ADDR_MASK"}},
+				"raw_valid":      json.RawMessage(`{"password":"SENT_RAW_JSON_PASS","ok":"kept"}`),
+				"text_marshaler": textOnlyMarshaler{Value: "SENT_TEXT_TOKEN"},
+			}
+			if withNaN {
+				detail["nan"] = math.NaN()
+			}
+
+			got := redact.AuditDetailWithKey(key, detail)
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("sanitized detail must marshal to JSON: %v", err)
+			}
+			encoded := string(raw)
+			for _, forbidden := range []string{
+				"SENT_VAL_MASK",
+				"SENT_PTR_MASK",
+				"SENT_ADDR_MASK",
+				"SENT_RAW_JSON_PASS",
+				"SENT_TEXT_TOKEN",
+			} {
+				if strings.Contains(encoded, forbidden) {
+					t.Fatalf("forbidden secret %q leaked in output: %s", forbidden, encoded)
+				}
+			}
+			if got["val_marshaler"] != "***" {
+				t.Fatalf("val_marshaler = %#v, want \"***\"", got["val_marshaler"])
+			}
+			if got["ptr_marshaler"] != "***" {
+				t.Fatalf("ptr_marshaler = %#v, want \"***\"", got["ptr_marshaler"])
+			}
+			outer, ok := got["addr_field"].(map[string]any)
+			if !ok || outer["cfg"] != "***" {
+				t.Fatalf("addr_field = %#v, want map[cfg:***] (pointer-receiver MarshalJSON on addressable field)", got["addr_field"])
+			}
+			rawValid, ok := got["raw_valid"].(map[string]any)
+			if !ok || rawValid["ok"] != "kept" {
+				t.Fatalf("raw_valid = %#v, want decoded map with ok=kept", got["raw_valid"])
+			}
+			if pw, _ := rawValid["password"].(string); !strings.HasPrefix(pw, "«redacted:") {
+				t.Fatalf("raw_valid.password = %#v, want redacted token", rawValid["password"])
+			}
+			if txt, _ := got["text_marshaler"].(string); !strings.Contains(txt, "«redacted:") {
+				t.Fatalf("text_marshaler = %#v, want redacted text", got["text_marshaler"])
+			}
+		})
+
+		t.Run("invalid_raw_and_failing_marshaler_"+mode, func(t *testing.T) {
+			detail := map[string]any{
+				"raw_invalid":     json.RawMessage("password=SENT_RAW_INVALID"),
+				"failing_marshal": failingJSONMarshaler{Secret: "SENT_FAIL_SECRET"},
+				"sibling":         "kept",
+			}
+			if withNaN {
+				detail["nan"] = math.NaN()
+			}
+
+			got := redact.AuditDetailWithKey(key, detail)
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("sanitized detail must marshal to JSON: %v", err)
+			}
+			encoded := string(raw)
+			for _, forbidden := range []string{
+				"SENT_RAW_INVALID",
+				"SENT_FAIL_SECRET",
+				"cGFzc3dvcmQ9U0VOVF9SQVdfSU5WQUxJRA==",
+			} {
+				if strings.Contains(encoded, forbidden) {
+					t.Fatalf("forbidden secret/base64 %q leaked in output: %s", forbidden, encoded)
+				}
+			}
+			if got["raw_invalid"] != "[unserializable]" {
+				t.Fatalf("raw_invalid = %#v, want [unserializable]", got["raw_invalid"])
+			}
+			if got["failing_marshal"] != "[unserializable]" {
+				t.Fatalf("failing_marshal = %#v, want [unserializable]", got["failing_marshal"])
+			}
+			if got["sibling"] != "kept" {
+				t.Fatalf("sibling = %#v, want kept", got["sibling"])
+			}
+		})
 	}
 }

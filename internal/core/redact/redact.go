@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/url"
 	"reflect"
@@ -296,9 +297,16 @@ type auditVisitKey struct {
 	typ reflect.Type
 }
 
+var (
+	jsonMarshalerType = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
+	textMarshalerType = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
+	rawMessageType    = reflect.TypeOf(json.RawMessage(nil))
+)
+
 // AuditDetailWithKey 先在顶层做一次 JSON 归一（覆盖嵌套 map/slice 与任意结构体），
 // 再递归对字符串值执行统一脱敏（URL 凭据与查询参数、PEM、token 等）并对敏感键下的标量值遮蔽。
 // 当部分字段无法 JSON 序列化（如 NaN/Inf、chan、func、循环引用）时，改为单趟逐键反射遍历，
+// 按 encoding/json 优先级遵守 json.Marshaler / json.RawMessage / encoding.TextMarshaler，
 // 按当前递归路径检测 map/slice/pointer 循环引用并将不可序列化的单个值替换为不透明占位符，
 // 严禁逐层重复 json.Marshal 或退化为 fmt.Sprint 原值输出。
 func AuditDetailWithKey(key []byte, detail map[string]any) map[string]any {
@@ -320,26 +328,85 @@ func AuditDetailWithKey(key []byte, detail map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(detail))
 	for k, v := range detail {
-		out[k] = normalizeAndRedactAuditEntry(key, v, isAuditSensitiveValueKey(k), 1, visiting)
+		out[k] = normalizeAndRedactAuditValue(key, reflect.ValueOf(v), isAuditSensitiveValueKey(k), 1, visiting)
 	}
 	return out
 }
 
-func normalizeAndRedactAuditEntry(key []byte, v any, forceRedact bool, depth int, visiting map[auditVisitKey]struct{}) any {
-	if v == nil {
+func decodeAndRedactJSONBytes(key []byte, raw []byte, forceRedact bool) any {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var decoded any
+	if err := dec.Decode(&decoded); err != nil {
+		return unserializableAuditPlaceholder
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return unserializableAuditPlaceholder
+	}
+	return redactAuditValue(key, decoded, forceRedact)
+}
+
+func tryAuditCustomMarshaler(key []byte, rv reflect.Value, forceRedact bool) (any, bool) {
+	// 显式处理 json.RawMessage：按 JSON 解码后再脱敏，非法 JSON 一律输出占位符，绝不做 base64。
+	if rv.Type() == rawMessageType {
+		if rv.IsNil() {
+			return nil, true
+		}
+		return decodeAndRedactJSONBytes(key, rv.Bytes(), forceRedact), true
+	}
+
+	// 按 encoding/json 优先级：先 json.Marshaler（值本身，其次可取址时的指针），再 encoding.TextMarshaler。
+	if rv.CanInterface() && rv.Type().Implements(jsonMarshalerType) {
+		jm := rv.Interface().(json.Marshaler)
+		b, err := jm.MarshalJSON()
+		if err != nil {
+			return unserializableAuditPlaceholder, true
+		}
+		return decodeAndRedactJSONBytes(key, b, forceRedact), true
+	}
+	if rv.CanAddr() && rv.Addr().CanInterface() && rv.Addr().Type().Implements(jsonMarshalerType) {
+		jm := rv.Addr().Interface().(json.Marshaler)
+		b, err := jm.MarshalJSON()
+		if err != nil {
+			return unserializableAuditPlaceholder, true
+		}
+		return decodeAndRedactJSONBytes(key, b, forceRedact), true
+	}
+	if rv.CanInterface() && rv.Type().Implements(textMarshalerType) {
+		tm := rv.Interface().(encoding.TextMarshaler)
+		b, err := tm.MarshalText()
+		if err != nil {
+			return unserializableAuditPlaceholder, true
+		}
+		return redactAuditValue(key, string(b), forceRedact), true
+	}
+	if rv.CanAddr() && rv.Addr().CanInterface() && rv.Addr().Type().Implements(textMarshalerType) {
+		tm := rv.Addr().Interface().(encoding.TextMarshaler)
+		b, err := tm.MarshalText()
+		if err != nil {
+			return unserializableAuditPlaceholder, true
+		}
+		return redactAuditValue(key, string(b), forceRedact), true
+	}
+	return nil, false
+}
+
+func normalizeAndRedactAuditValue(key []byte, rv reflect.Value, forceRedact bool, depth int, visiting map[auditVisitKey]struct{}) any {
+	if !rv.IsValid() {
 		return nil
 	}
 	if depth >= maxAuditRedactDepth {
 		return unserializableAuditPlaceholder
 	}
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.Interface:
+	for rv.Kind() == reflect.Interface {
 		if rv.IsNil() {
 			return nil
 		}
-		return normalizeAndRedactAuditEntry(key, rv.Elem().Interface(), forceRedact, depth, visiting)
+		rv = rv.Elem()
+	}
 
+	switch rv.Kind() {
 	case reflect.Pointer:
 		if rv.IsNil() {
 			return nil
@@ -350,25 +417,26 @@ func normalizeAndRedactAuditEntry(key []byte, v any, forceRedact bool, depth int
 		}
 		visiting[vk] = struct{}{}
 		defer delete(visiting, vk)
-		if tm, ok := v.(encoding.TextMarshaler); ok {
-			b, err := tm.MarshalText()
-			if err != nil {
-				return unserializableAuditPlaceholder
-			}
-			return redactAuditValue(key, string(b), forceRedact)
+		if res, handled := tryAuditCustomMarshaler(key, rv, forceRedact); handled {
+			return res
 		}
-		return normalizeAndRedactAuditEntry(key, rv.Elem().Interface(), forceRedact, depth+1, visiting)
+		return normalizeAndRedactAuditValue(key, rv.Elem(), forceRedact, depth+1, visiting)
 
 	case reflect.Map:
+		if !rv.IsNil() {
+			vk := auditVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+			if _, seen := visiting[vk]; seen {
+				return unserializableAuditPlaceholder
+			}
+			visiting[vk] = struct{}{}
+			defer delete(visiting, vk)
+		}
+		if res, handled := tryAuditCustomMarshaler(key, rv, forceRedact); handled {
+			return res
+		}
 		if rv.IsNil() {
 			return nil
 		}
-		vk := auditVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
-		if _, seen := visiting[vk]; seen {
-			return unserializableAuditPlaceholder
-		}
-		visiting[vk] = struct{}{}
-		defer delete(visiting, vk)
 
 		out := make(map[string]any, rv.Len())
 		iter := rv.MapRange()
@@ -378,18 +446,12 @@ func normalizeAndRedactAuditEntry(key []byte, v any, forceRedact bool, depth int
 				return unserializableAuditPlaceholder
 			}
 			childForce := forceRedact || isAuditSensitiveValueKey(kStr)
-			out[kStr] = normalizeAndRedactAuditEntry(key, iter.Value().Interface(), childForce, depth+1, visiting)
+			out[kStr] = normalizeAndRedactAuditValue(key, iter.Value(), childForce, depth+1, visiting)
 		}
 		return out
 
 	case reflect.Slice:
-		if rv.IsNil() {
-			return nil
-		}
-		if rv.Type().Elem().Kind() == reflect.Uint8 {
-			return redactAuditValue(key, base64.StdEncoding.EncodeToString(rv.Bytes()), forceRedact)
-		}
-		if rv.Len() > 0 {
+		if !rv.IsNil() && rv.Len() > 0 && rv.Type().Elem().Kind() != reflect.Uint8 {
 			vk := auditVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
 			if _, seen := visiting[vk]; seen {
 				return unserializableAuditPlaceholder
@@ -397,16 +459,31 @@ func normalizeAndRedactAuditEntry(key []byte, v any, forceRedact bool, depth int
 			visiting[vk] = struct{}{}
 			defer delete(visiting, vk)
 		}
+		if res, handled := tryAuditCustomMarshaler(key, rv, forceRedact); handled {
+			return res
+		}
+		if rv.IsNil() {
+			return nil
+		}
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			return redactAuditValue(key, base64.StdEncoding.EncodeToString(rv.Bytes()), forceRedact)
+		}
 		out := make([]any, rv.Len())
 		for i := 0; i < rv.Len(); i++ {
-			out[i] = normalizeAndRedactAuditEntry(key, rv.Index(i).Interface(), forceRedact, depth+1, visiting)
+			out[i] = normalizeAndRedactAuditValue(key, rv.Index(i), forceRedact, depth+1, visiting)
 		}
 		return out
+	}
 
+	if res, handled := tryAuditCustomMarshaler(key, rv, forceRedact); handled {
+		return res
+	}
+
+	switch rv.Kind() {
 	case reflect.Array:
 		out := make([]any, rv.Len())
 		for i := 0; i < rv.Len(); i++ {
-			out[i] = normalizeAndRedactAuditEntry(key, rv.Index(i).Interface(), forceRedact, depth+1, visiting)
+			out[i] = normalizeAndRedactAuditValue(key, rv.Index(i), forceRedact, depth+1, visiting)
 		}
 		return out
 
@@ -430,13 +507,6 @@ func normalizeAndRedactAuditEntry(key []byte, v any, forceRedact bool, depth int
 		return redactAuditValue(key, f, forceRedact)
 
 	case reflect.Struct:
-		if tm, ok := v.(encoding.TextMarshaler); ok {
-			b, err := tm.MarshalText()
-			if err != nil {
-				return unserializableAuditPlaceholder
-			}
-			return redactAuditValue(key, string(b), forceRedact)
-		}
 		rt := rv.Type()
 		out := make(map[string]any, rt.NumField())
 		for i := 0; i < rt.NumField(); i++ {
@@ -449,7 +519,7 @@ func normalizeAndRedactAuditEntry(key []byte, v any, forceRedact bool, depth int
 				continue
 			}
 			childForce := forceRedact || isAuditSensitiveValueKey(name)
-			out[name] = normalizeAndRedactAuditEntry(key, rv.Field(i).Interface(), childForce, depth+1, visiting)
+			out[name] = normalizeAndRedactAuditValue(key, rv.Field(i), childForce, depth+1, visiting)
 		}
 		return out
 
