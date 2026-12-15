@@ -418,6 +418,9 @@ func (s *Service) refreshSingleServerByID(ctx context.Context, serverID string, 
 	if len(dropped) > 0 {
 		s.handoffSharedIPs(ctx, serverID, dropped)
 	}
+	if !equalIPSet(freshOldIPs, newIPs) {
+		s.engine.ResetFailoverBackoff(serverID)
+	}
 	if needRestart && s.engine.IsRunning(serverID) {
 		s.logger.Info("frp server active target IP disappeared from resolved set; restarting frpc",
 			"server_id", serverID,

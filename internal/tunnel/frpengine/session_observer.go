@@ -16,7 +16,21 @@ import (
 	"github.com/fatedier/frp/pkg/proto/wire"
 )
 
-const maxLoginSniffBytes = 64 * 1024
+const (
+	// 与 fatedier/golib/msg/json.defaultMaxMsgLength (10240) 对齐，避免超限报文在 frp 拒收后窥探器继续挂起等待。
+	maxLoginV1SniffBytes = 10240
+	// 与 frp wire.DefaultMaxFramePayloadSize (64 KiB) 对齐。
+	maxLoginV2SniffBytes = wire.DefaultMaxFramePayloadSize
+)
+
+// loginRejectedError 表示远端 frps 在协议层（LoginResp / ServerHello）明确拒绝登录（如 token 不匹配）。
+// 此类错误并非底层网络/节点不可达，不应计入多 IP 故障切换计数。
+type loginRejectedError struct {
+	err error
+}
+
+func (e *loginRejectedError) Error() string { return e.err.Error() }
+func (e *loginRejectedError) Unwrap() error { return e.err }
 
 // Timer 抽象定时器接口，便于测试注入可控假时钟。
 type Timer interface {
@@ -94,7 +108,7 @@ func (c *observedConnector) Open() error {
 
 	if err := c.inner.Open(); err != nil {
 		if (c.ctx == nil || c.ctx.Err() == nil) && c.reportedLoginOutcome.CompareAndSwap(false, true) && c.engine.isSessionLive(c.serverID) {
-			c.engine.reportSessionFailure(c.serverID, c.boundLocalIP, err)
+			c.engine.reportSessionFailure(c.serverID, c.boundLocalIP, err, true)
 		}
 		return err
 	}
@@ -136,7 +150,7 @@ func (c *observedConnector) Connect() (net.Conn, error) {
 	raw, err := c.inner.Connect()
 	if err != nil {
 		if !c.loggedIn.Load() && (c.ctx == nil || c.ctx.Err() == nil) && c.reportedLoginOutcome.CompareAndSwap(false, true) && c.engine.isSessionLive(c.serverID) {
-			c.engine.reportSessionFailure(c.serverID, c.boundLocalIP, err)
+			c.engine.reportSessionFailure(c.serverID, c.boundLocalIP, err, true)
 		}
 		return nil, err
 	}
@@ -177,7 +191,9 @@ func (c *observedConnector) handleLoginOutcome(err error) {
 	ctxActive := c.ctx == nil || c.ctx.Err() == nil
 	if err != nil {
 		if ctxActive && c.engine.isSessionLive(c.serverID) {
-			c.engine.reportSessionFailure(c.serverID, c.boundLocalIP, err)
+			var rejected *loginRejectedError
+			countForFailover := !errors.As(err, &rejected)
+			c.engine.reportSessionFailure(c.serverID, c.boundLocalIP, err, countForFailover)
 		}
 		return
 	}
@@ -243,7 +259,7 @@ func (c *observedConnector) Close() error {
 		c.engine.markMonitoredProxiesClosed(c.serverID)
 	} else if !c.reportedLoginOutcome.Load() && ctxActive && c.engine.isSessionLive(c.serverID) {
 		c.reportedLoginOutcome.Store(true)
-		c.engine.reportSessionFailure(c.serverID, c.boundLocalIP, errors.New("login to server failed"))
+		c.engine.reportSessionFailure(c.serverID, c.boundLocalIP, errors.New("login to server failed"), true)
 	}
 	return err
 }
@@ -317,7 +333,11 @@ func (s *loginSniffConn) consume(chunk []byte) {
 		return
 	}
 	s.buf = append(s.buf, chunk...)
-	if len(s.buf)-s.offset > maxLoginSniffBytes*2 {
+	maxBuf := maxLoginV1SniffBytes * 2
+	if s.wireProtocol == wire.ProtocolV2 {
+		maxBuf = maxLoginV2SniffBytes * 2
+	}
+	if len(s.buf)-s.offset > maxBuf {
 		s.finish(errors.New("frp login response exceeded maximum frame size"))
 		return
 	}
@@ -340,7 +360,7 @@ func (s *loginSniffConn) consumeV1() {
 		return
 	}
 	length := int64(binary.BigEndian.Uint64(s.buf[1:9]))
-	if length < 0 || length > maxLoginSniffBytes {
+	if length < 0 || length > maxLoginV1SniffBytes {
 		s.finish(fmt.Errorf("invalid frp login response length %d", length))
 		return
 	}
@@ -353,7 +373,7 @@ func (s *loginSniffConn) consumeV1() {
 		return
 	}
 	if resp.Error != "" {
-		s.finish(errors.New(resp.Error))
+		s.finish(&loginRejectedError{err: errors.New(resp.Error)})
 		return
 	}
 	s.finish(nil)
@@ -365,7 +385,7 @@ func (s *loginSniffConn) consumeV2() {
 		frameType := binary.BigEndian.Uint16(hdr[0:2])
 		flags := binary.BigEndian.Uint16(hdr[2:4])
 		length := int(binary.BigEndian.Uint32(hdr[4:8]))
-		if flags != 0 || length < 0 || length > maxLoginSniffBytes {
+		if flags != 0 || length < 0 || length > maxLoginV2SniffBytes {
 			s.finish(fmt.Errorf("invalid frp v2 login frame header (flags=%d len=%d)", flags, length))
 			return
 		}
@@ -386,7 +406,7 @@ func (s *loginSniffConn) consumeV2() {
 				return
 			}
 			if hello.Error != "" {
-				s.finish(errors.New(hello.Error))
+				s.finish(&loginRejectedError{err: errors.New(hello.Error)})
 				return
 			}
 			s.v2ServerHelloSeen = true
@@ -408,7 +428,7 @@ func (s *loginSniffConn) consumeV2() {
 			return
 		}
 		if resp.Error != "" {
-			s.finish(errors.New(resp.Error))
+			s.finish(&loginRejectedError{err: errors.New(resp.Error)})
 			return
 		}
 		s.finish(nil)

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
@@ -648,12 +649,42 @@ func placeholderIfSet(secretID string) string {
 	return ""
 }
 
+const maxTruncatedErrRunes = 1800
+
+// truncateErr 清理不可见控制字符（将换行与制表折叠为单空格，丢弃 NUL/ESC/BEL 等控制符）并按 UTF-8 rune 截断，
+// 避免远端错误文本注入控制序列或在多字节字符中间截断破坏 UTF-8。
 func truncateErr(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) > 1800 {
-		return s[:1800]
+	if s == "" {
+		return ""
 	}
-	return s
+	var b strings.Builder
+	b.Grow(min(len(s), maxTruncatedErrRunes))
+	runes := 0
+	lastSpace := false
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == '\t' {
+			if runes > 0 && !lastSpace {
+				if runes >= maxTruncatedErrRunes {
+					break
+				}
+				b.WriteByte(' ')
+				runes++
+				lastSpace = true
+			}
+			continue
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		if runes >= maxTruncatedErrRunes {
+			break
+		}
+		b.WriteRune(r)
+		runes++
+		lastSpace = r == ' '
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func mapSaveError(err error, uniqueMsg string) error {

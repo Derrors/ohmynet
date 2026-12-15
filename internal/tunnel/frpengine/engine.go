@@ -165,6 +165,11 @@ type supervisorEntry struct {
 	wakeCh chan struct{}
 }
 
+type failoverBackoffState struct {
+	rotations     int
+	nextAllowedAt time.Time
+}
+
 // Engine 管理多个独立的 frpc 客户端生命周期、热加载、受监管指数退避重试、证书落盘、状态监控与日志流。
 // 严格不依赖 PocketBase。
 type Engine struct {
@@ -200,6 +205,7 @@ type Engine struct {
 
 	failoverMu       sync.Mutex
 	failoverInFlight map[string]bool
+	failoverStates   map[string]*failoverBackoffState
 
 	instances     map[string]*instance
 	reloadTimers  map[string]*time.Timer
@@ -323,6 +329,7 @@ func New(opts Options) (*Engine, error) {
 		reconnectInFlight:           make(map[string]bool),
 		reconnectLastAt:             make(map[string]time.Time),
 		failoverInFlight:            make(map[string]bool),
+		failoverStates:              make(map[string]*failoverBackoffState),
 		instances:                   make(map[string]*instance),
 		reloadTimers:                make(map[string]*time.Timer),
 		supervisors:                 make(map[string]*supervisorEntry),
@@ -367,6 +374,7 @@ func (e *Engine) MarkServerDeleted(serverID string) {
 	e.reconnectMu.Lock()
 	delete(e.reconnectLastAt, serverID)
 	e.reconnectMu.Unlock()
+	e.ResetFailoverBackoff(serverID)
 	e.sinkMu.Lock()
 	sink := e.logSink
 	e.sinkMu.Unlock()
@@ -480,7 +488,18 @@ func (e *Engine) IsSupervised(serverID string) bool {
 	return ok
 }
 
-// WakeSupervisor 唤醒正处于退避等待中的监管协程并重置退避计数，使其立即重试最新配置；无监管时返回 false。
+// ResetFailoverBackoff 重置指定服务器的多 IP 故障切换退避状态（用于登录成功、DNS 集合变化、配置更新或手动停机后）。
+func (e *Engine) ResetFailoverBackoff(serverID string) {
+	if e == nil || serverID == "" {
+		return
+	}
+	e.failoverMu.Lock()
+	delete(e.failoverStates, serverID)
+	e.failoverMu.Unlock()
+}
+
+// WakeSupervisor 唤醒正处于退避等待中的监管协程并重置退避计数，使其立即重试最新配置；
+// 无监管或实例已在运行中时返回 false（避免在 wakeCh 中滞留过期唤醒信号导致后续崩溃跳过首次退避）。
 func (e *Engine) WakeSupervisor(serverID string) bool {
 	if !validEntityID.MatchString(serverID) {
 		return false
@@ -491,8 +510,10 @@ func (e *Engine) WakeSupervisor(serverID string) bool {
 		return false
 	}
 	entry := e.supervisors[serverID]
+	_, running := e.instances[serverID]
 	e.mu.Unlock()
-	if entry == nil {
+	e.ResetFailoverBackoff(serverID)
+	if entry == nil || running {
 		return false
 	}
 	select {
@@ -590,6 +611,11 @@ func (e *Engine) superviseServer(supCtx context.Context, serverID string, entry 
 		e.mu.Unlock()
 
 		if inst != nil {
+			// 实例已在运行中，清空可能遗留的过期唤醒信号，确保若实例随后异常退出仍按正常退避重试。
+			select {
+			case <-entry.wakeCh:
+			default:
+			}
 			select {
 			case <-inst.stopped:
 			case <-supCtx.Done():
@@ -865,13 +891,14 @@ func (e *Engine) reportSessionEstablished(serverID, boundLocalIP string) {
 		inst.consecutiveFailures = 0
 	}
 	e.mu.Unlock()
+	e.ResetFailoverBackoff(serverID)
 
 	e.invokeObserver(serverID, func(obs Observer) {
 		obs.OnServerState(serverID, ServerStateRunning, boundLocalIP, "")
 	})
 }
 
-func (e *Engine) reportSessionFailure(serverID, boundLocalIP string, err error) {
+func (e *Engine) reportSessionFailure(serverID, boundLocalIP string, err error, countForFailover bool) {
 	if err == nil {
 		return
 	}
@@ -879,7 +906,9 @@ func (e *Engine) reportSessionFailure(serverID, boundLocalIP string, err error) 
 	e.invokeObserver(serverID, func(obs Observer) {
 		obs.OnServerState(serverID, ServerStateError, boundLocalIP, msg)
 	})
-	e.recordConnectFailure(serverID)
+	if countForFailover {
+		e.recordConnectFailure(serverID)
+	}
 }
 
 func (e *Engine) recordConnectFailure(serverID string) {
@@ -893,25 +922,42 @@ func (e *Engine) recordConnectFailure(serverID string) {
 		return
 	}
 	inst.consecutiveFailures++
-	shouldFailover := inst.consecutiveFailures >= e.connectFailoverThreshold
-	if shouldFailover {
-		inst.consecutiveFailures = 0
-	}
+	reached := inst.consecutiveFailures >= e.connectFailoverThreshold
 	e.mu.Unlock()
 
-	if shouldFailover {
+	if reached {
 		e.triggerConnectFailover(serverID)
 	}
 }
 
 func (e *Engine) triggerConnectFailover(serverID string) {
+	now := e.clock.Now()
 	e.failoverMu.Lock()
 	if e.failoverInFlight[serverID] {
 		e.failoverMu.Unlock()
 		return
 	}
+	st := e.failoverStates[serverID]
+	if st != nil && now.Before(st.nextAllowedAt) {
+		// 处于故障切换指数退避窗口内：保持当前 frpc 使用其自身退避，不触发高频重启风暴。
+		e.failoverMu.Unlock()
+		return
+	}
+	if st == nil {
+		st = &failoverBackoffState{}
+		e.failoverStates[serverID] = st
+	}
+	st.rotations++
+	delay := computeRetryBackoff(st.rotations, e.retryInitialDelay, e.retryMaxDelay, e.retryJitter)
+	st.nextAllowedAt = now.Add(delay)
 	e.failoverInFlight[serverID] = true
 	e.failoverMu.Unlock()
+
+	e.mu.Lock()
+	if inst := e.instances[serverID]; inst != nil {
+		inst.consecutiveFailures = 0
+	}
+	e.mu.Unlock()
 
 	e.obsMu.Lock()
 	if e.observerClosed {
@@ -1457,6 +1503,7 @@ func (e *Engine) Stop(serverID string) error {
 		svr = inst.svr
 	}
 	e.mu.Unlock()
+	e.ResetFailoverBackoff(serverID)
 
 	if sup != nil {
 		sup.cancel()

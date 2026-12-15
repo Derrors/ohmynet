@@ -88,6 +88,7 @@ func TestRotatingMultiADNSOrderDoesNotRestartFRPC(t *testing.T) {
 	ipB := netip.MustParseAddr("127.0.0.2")
 
 	// 重建一个带有轮询翻转多 A 记录的 tunnel.Service。
+	clk := newTunnelFakeClock()
 	tunSvc, err := tunnel.NewService(tunnel.ServiceConfig{
 		App:                 env.app,
 		DataRootDir:         env.dataRoot,
@@ -100,6 +101,7 @@ func TestRotatingMultiADNSOrderDoesNotRestartFRPC(t *testing.T) {
 		StartupStableWindow: 100 * time.Millisecond,
 		ProxyCheckInterval:  100 * time.Millisecond,
 		ReloadDelay:         30 * time.Millisecond,
+		EngineClock:         clk,
 		ResolveHostFunc: func(_ context.Context, host string) ([]netip.Addr, error) {
 			if host != "multi-a.example.test" {
 				return []netip.Addr{ipA}, nil
@@ -152,14 +154,18 @@ func TestRotatingMultiADNSOrderDoesNotRestartFRPC(t *testing.T) {
 	if _, err := tunSvc.StartServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
 		t.Fatalf("StartServer failed: %v", err)
 	}
-	// 等待一次正常启动稳定
-	time.Sleep(80 * time.Millisecond)
+	if !tunSvc.Engine().IsRunning(srv.ID) {
+		t.Fatal("expected frpc instance running after StartServer")
+	}
 
 	beforeResolves := resolveCount.Load()
 	// 连续 4 次刷新（每次 DNS 返回的 A 记录顺序都翻转），不应触发 frpc 重启
 	for i := 0; i < 4; i++ {
 		tunSvc.RefreshAllServers(ctx)
-		time.Sleep(40 * time.Millisecond)
+		clk.Advance(time.Minute)
+	}
+	if got := clk.PendingTimers(); got != 0 {
+		t.Fatalf("expected 0 pending restart timers on DNS order rotation, got %d", got)
 	}
 	afterResolves := resolveCount.Load()
 
@@ -632,6 +638,18 @@ func (c *tunnelFakeClock) WaitTimer(t *testing.T, timeout time.Duration) time.Du
 	}
 }
 
+func (c *tunnelFakeClock) PendingTimers() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, ft := range c.timers {
+		if !ft.stopped && !ft.fired {
+			n++
+		}
+	}
+	return n
+}
+
 func (ft *tunnelFakeTimer) C() <-chan time.Time { return ft.ch }
 
 func (ft *tunnelFakeTimer) Stop() bool {
@@ -672,6 +690,7 @@ func TestMultiADNSRotatingSubsetDoesNotRestartAndFailoverRotatesDeadIP(t *testin
 		var dnsPhase atomic.Int32 // 0: [ip1, ip2]; 1: [ip1, ip3] (subset keeps ip1); 2: [ip2, ip3] (ip1 gone)
 		var selectCalls atomic.Int32
 		var lastTarget atomic.Value
+		clk := newTunnelFakeClock()
 
 		tunSvc, err := tunnel.NewService(tunnel.ServiceConfig{
 			App:                 env.app,
@@ -685,6 +704,7 @@ func TestMultiADNSRotatingSubsetDoesNotRestartAndFailoverRotatesDeadIP(t *testin
 			StartupStableWindow: 40 * time.Millisecond,
 			ProxyCheckInterval:  time.Hour,
 			RestartMinInterval:  20 * time.Millisecond,
+			EngineClock:         clk,
 			ResolveHostFunc: func(_ context.Context, _ string) ([]netip.Addr, error) {
 				switch dnsPhase.Load() {
 				case 0:
@@ -748,7 +768,10 @@ func TestMultiADNSRotatingSubsetDoesNotRestartAndFailoverRotatesDeadIP(t *testin
 		if _, err := tunSvc.ResolveServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
 			t.Fatalf("ResolveServer phase 1 failed: %v", err)
 		}
-		time.Sleep(150 * time.Millisecond)
+		clk.Advance(time.Minute)
+		if got := clk.PendingTimers(); got != 0 {
+			t.Fatalf("expected 0 pending restart timers for DNS subset keeping active target, got %d", got)
+		}
 		if got := selectCalls.Load(); got != callsAfterStart {
 			t.Fatalf("rotating DNS subset still containing active IP must NOT restart frpc (selectCalls %d -> %d)", callsAfterStart, got)
 		}
@@ -866,6 +889,89 @@ func TestMultiADNSRotatingSubsetDoesNotRestartAndFailoverRotatesDeadIP(t *testin
 		}
 		if len(targets) < 2 || targets[0] != ipDead.String() || targets[len(targets)-1] != ipLive.String() {
 			t.Fatalf("expected target rotation %s -> %s, got sequence %v", ipDead, ipLive, targets)
+		}
+	})
+
+	t.Run("wrong token on multi-A server never triggers failover rotation", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		port, _ := startLocalFRPS(t, "127.0.0.1", "expected-server-token")
+		clk := newTunnelFakeClock()
+
+		ip1 := netip.MustParseAddr("127.0.0.1")
+		ip2 := netip.MustParseAddr("127.0.0.2")
+		var selectCalls atomic.Int32
+
+		tunSvc, err := tunnel.NewService(tunnel.ServiceConfig{
+			App:                      env.app,
+			DataRootDir:              env.dataRoot,
+			NetMgr:                   env.netMgr,
+			Secrets:                  env.secretSvc,
+			MihomoManaged:            env.managedSvc,
+			Audit:                    env.auditSvc,
+			ResolveTimeout:           2 * time.Second,
+			ResolveInterval:          time.Hour,
+			StartupStableWindow:      40 * time.Millisecond,
+			ProxyCheckInterval:       time.Hour,
+			RestartMinInterval:       20 * time.Millisecond,
+			ConnectFailoverThreshold: 1, // 设为 1：若登录被拒被误计入故障切换，第 1 次失败即会立刻触发轮换并使测试失败。
+			EngineClock:              clk,
+			ResolveHostFunc: func(_ context.Context, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{ip1, ip2}, nil
+			},
+			SelectLocalIPFunc: func(_ netip.Addr) (netip.Addr, error) {
+				selectCalls.Add(1)
+				return ip1, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tunSvc.Stop)
+
+		tokMeta, err := env.secretSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+			Name: "wrong-multi-a-tok", Kind: secret.KindFRP, Value: "wrong-client-token",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		enabled := true
+		tlsOff := false
+		srv, err := tunSvc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+			Name:       "Wrong Token Multi-A VPS",
+			ServerAddr: "wrong-tok.example.test",
+			ServerPort: port,
+			AuthMethod: "token",
+			AuthSecret: tokMeta.ID,
+			Transport:  frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: &tlsOff}},
+			Enabled:    &enabled,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tunSvc.StartServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
+			t.Fatalf("StartServer failed: %v", err)
+		}
+
+		// 等待真实 frps 拒绝登录并将真实 token 错误写入 last_error。
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if got, gerr := tunSvc.GetServer(ctx, srv.ID); gerr == nil &&
+				got.Status == string(frpengine.ServerStateError) &&
+				strings.Contains(got.LastError, "token") {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		clk.Advance(time.Hour)
+		got, err := tunSvc.GetServer(ctx, srv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != string(frpengine.ServerStateError) || !strings.Contains(got.LastError, "token") {
+			t.Fatalf("expected error status with real token mismatch message, got status=%q last_error=%q", got.Status, got.LastError)
+		}
+		if n := selectCalls.Load(); n != 1 {
+			t.Fatalf("wrong token must NOT trigger multi-A failover rotation, expected 1 build/select call, got %d", n)
 		}
 	})
 }

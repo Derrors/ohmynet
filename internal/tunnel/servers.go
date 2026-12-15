@@ -522,10 +522,10 @@ func (s *Service) StartServer(ctx context.Context, actor, ip, id string) (*Serve
 		return nil, frpengine.ErrTLSCAUnverified
 	}
 
+	s.engine.ResetFailoverBackoff(rec.Id)
 	startErr := s.engine.Start(rec.Id)
 	if startErr == nil && rec.GetBool("auto_start") {
 		s.engine.EnsureSupervised(rec.Id)
-		s.engine.WakeSupervisor(rec.Id)
 	}
 	res := audit.ResultOK
 	detail := map[string]any{"name": rec.GetString("name")}
@@ -595,6 +595,7 @@ func (s *Service) RestartServer(ctx context.Context, actor, ip, id string) (*Ser
 	if !rec.GetBool("enabled") {
 		return nil, fmt.Errorf("%w: server %q is disabled", ErrConflict, rec.GetString("name"))
 	}
+	s.engine.ResetFailoverBackoff(rec.Id)
 	if s.engine.IsRunning(rec.Id) {
 		s.engine.RequestRestart(rec.Id)
 	} else if err := s.engine.Start(rec.Id); err != nil {
@@ -602,7 +603,6 @@ func (s *Service) RestartServer(ctx context.Context, actor, ip, id string) (*Ser
 	}
 	if rec.GetBool("auto_start") {
 		s.engine.EnsureSupervised(rec.Id)
-		s.engine.WakeSupervisor(rec.Id)
 	}
 	s.recordAudit(ctx, audit.Event{
 		Actor:  actor,

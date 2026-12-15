@@ -19,6 +19,7 @@ import (
 	"github.com/fatedier/frp/client"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
+	"github.com/fatedier/frp/pkg/proto/wire"
 )
 
 // fakeClock 为测试提供可控时钟与确定性定时器，消除真实 sleep 导致的脆弱时序依赖。
@@ -110,6 +111,18 @@ func (c *fakeClock) WaitTimer(t *testing.T, timeout time.Duration) time.Duration
 		t.Fatal("timed out waiting for fakeClock timer creation")
 		return 0
 	}
+}
+
+func (c *fakeClock) PendingTimers() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, ft := range c.timers {
+		if !ft.stopped && !ft.fired {
+			n++
+		}
+	}
+	return n
 }
 
 func (t *fakeTimer) C() <-chan time.Time { return t.ch }
@@ -495,8 +508,11 @@ func TestEngineSupervisorStateMachineAndBackoffTable(t *testing.T) {
 				}
 
 				afterStop := loadAttempts.Load()
+				if got := clk.PendingTimers(); got != 0 {
+					t.Fatalf("expected 0 pending timers after manual Stop, got %d", got)
+				}
 				clk.Advance(10 * time.Minute)
-				time.Sleep(30 * time.Millisecond)
+				runtime.Gosched()
 				if got := loadAttempts.Load(); got != afterStop {
 					t.Fatalf("expected zero retries after manual Stop, attempts grew %d -> %d", afterStop, got)
 				}
@@ -696,7 +712,10 @@ func TestEngineSingleStartupLoadAndRestartMinInterval(t *testing.T) {
 		t.Fatalf("expected exact 2s restart wait timer, got %v", d)
 	}
 	clk.Advance(1999 * time.Millisecond)
-	time.Sleep(30 * time.Millisecond)
+	runtime.Gosched()
+	if got := clk.PendingTimers(); got != 1 {
+		t.Fatalf("expected restart timer still pending at 1999ms, pending=%d", got)
+	}
 	if got := loadCount.Load(); got != 2 {
 		t.Fatalf("expected restart still waiting at 1999ms, loads=%d", got)
 	}
@@ -1085,6 +1104,296 @@ func TestObservedConnectorCancelDuringOpenIsRaceFree(t *testing.T) {
 		t.Fatal("expected at least one TCP connection accepted during Open-vs-Cancel stress loop")
 	}
 }
+
+func TestWakeSupervisorWhileRunningDoesNotSkipNextBackoff(t *testing.T) {
+	clk := newFakeClock()
+	var loads atomic.Int32
+
+	eng, err := New(Options{
+		DataDir:             t.TempDir(),
+		Clock:               clk,
+		StartupStableWindow: 20 * time.Millisecond,
+		ProxyCheckInterval:  time.Hour,
+		RetryInitialDelay:   10 * time.Second,
+		RetryMaxDelay:       5 * time.Minute,
+		RetryJitter:         -1,
+		Loader: func(_ context.Context, serverID string) (*RuntimeBundle, error) {
+			loads.Add(1)
+			return newTestBundle(serverID, "wake-running-tok")
+		},
+		ConnectorCreator: func(ctx context.Context, _ *v1.ClientCommonConfig) client.Connector {
+			return &scriptedConnector{ctx: ctx, closed: make(chan struct{})}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.StopAll()
+
+	const id = "srvwakerunning1"
+	if err := eng.Start(id); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	eng.EnsureSupervised(id)
+	// 在实例运行中调用 WakeSupervisor 不得往 wakeCh 留存滞留唤醒信号。
+	if woke := eng.WakeSupervisor(id); woke {
+		t.Fatalf("expected WakeSupervisor while running to return false without buffering stale wake")
+	}
+
+	// 模拟运行中实例异常停止：监管协程必须先进入完整 10s 初始退避，不能因滞留唤醒跳过首次退避立即重建。
+	if err := eng.StopInstance(id); err != nil {
+		t.Fatalf("StopInstance failed: %v", err)
+	}
+	d := clk.WaitTimer(t, 3*time.Second)
+	if d != 10*time.Second {
+		t.Fatalf("expected 10s initial backoff timer after crash, got %v", d)
+	}
+	clk.Advance(9 * time.Second)
+	runtime.Gosched()
+	if got := loads.Load(); got != 1 {
+		t.Fatalf("expected still waiting in 10s backoff before timer expires, loads=%d", got)
+	}
+	// 到期后才触发第 2 次启动。
+	clk.Advance(1 * time.Second)
+	waitForCondition(t, 3*time.Second, func() bool { return loads.Load() == 2 }, "supervised relaunch after backoff expires")
+}
+
+func TestConnectFailoverBackoffBoundedAndWrongTokenNoRotation(t *testing.T) {
+	t.Run("all IPs dead failover obeys exponential backoff and resets on login success", func(t *testing.T) {
+		clk := newFakeClock()
+		var failoverCalls atomic.Int32
+		failoverDone := make(chan struct{}, 32)
+		eng, err := New(Options{
+			DataDir:                  t.TempDir(),
+			Clock:                    clk,
+			RetryInitialDelay:        5 * time.Second,
+			RetryMaxDelay:            5 * time.Minute,
+			RetryJitter:              -1,
+			ConnectFailoverThreshold: 3,
+			OnConnectFailover: func(_ context.Context, _ string) {
+				failoverCalls.Add(1)
+				select {
+				case failoverDone <- struct{}{}:
+				default:
+				}
+			},
+			Loader: func(_ context.Context, serverID string) (*RuntimeBundle, error) {
+				return newTestBundle(serverID, "failover-bk-tok")
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng.StopAll()
+
+		const id = "srvfailoverbk01"
+		eng.mu.Lock()
+		eng.instances[id] = &instance{stopped: make(chan struct{}), stopCh: make(chan struct{})}
+		eng.mu.Unlock()
+		defer func() {
+			eng.mu.Lock()
+			delete(eng.instances, id)
+			eng.mu.Unlock()
+		}()
+
+		waitFailover := func(want int32) {
+			t.Helper()
+			select {
+			case <-failoverDone:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for failover #%d (current=%d)", want, failoverCalls.Load())
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				eng.failoverMu.Lock()
+				inFlight := eng.failoverInFlight[id]
+				eng.failoverMu.Unlock()
+				if !inFlight {
+					break
+				}
+				runtime.Gosched()
+			}
+			if got := failoverCalls.Load(); got != want {
+				t.Fatalf("expected failoverCalls=%d, got %d", want, got)
+			}
+		}
+
+		// t=0: 连续 3 次拨号失败立即触发第 1 次故障切换（无额外延迟），随后进入 10s 退避窗口。
+		for i := 0; i < 3; i++ {
+			eng.reportSessionFailure(id, "127.0.0.1", errors.New("dial tcp: connection refused"), true)
+		}
+		waitFailover(1)
+
+		// 在接下来 10 分钟（600s）内持续每秒注入 3 次拨号失败：
+		// 按 10s -> 20s -> 40s -> 80s -> 160s -> 300s 指数退避，10 分钟内总切换次数必须严格有界（共 6 次，而非 100+ 次）。
+		expectedAt := []time.Duration{
+			10 * time.Second,
+			30 * time.Second,
+			70 * time.Second,
+			150 * time.Second,
+			310 * time.Second,
+		}
+		var elapsed time.Duration
+		nextIdx := 0
+		for elapsed < 600*time.Second {
+			clk.Advance(1 * time.Second)
+			elapsed += 1 * time.Second
+			for i := 0; i < 3; i++ {
+				eng.reportSessionFailure(id, "127.0.0.1", errors.New("dial tcp: connection refused"), true)
+			}
+			if nextIdx < len(expectedAt) && elapsed == expectedAt[nextIdx] {
+				nextIdx++
+				waitFailover(int32(1 + nextIdx))
+			}
+		}
+		// 退避窗口未到前不会多触发，10 分钟总计恰好 6 次（t=0,10,30,70,150,310；下次在 610s）。
+		if got := failoverCalls.Load(); got != 6 {
+			t.Fatalf("expected strictly bounded 6 failovers across 10m outage, got %d", got)
+		}
+
+		// 一旦登录成功，故障切换退避立即清零：后续再次连续失败 3 次可立刻切换。
+		eng.reportSessionEstablished(id, "127.0.0.1")
+		for i := 0; i < 3; i++ {
+			eng.reportSessionFailure(id, "127.0.0.1", errors.New("dial tcp: connection refused"), true)
+		}
+		waitFailover(7)
+	})
+
+	t.Run("LoginResp and ServerHello rejections never count toward failover", func(t *testing.T) {
+		clk := newFakeClock()
+		var failoverCalls atomic.Int32
+		obs := &recordObserver{}
+		eng, err := New(Options{
+			DataDir:                  t.TempDir(),
+			Clock:                    clk,
+			Observer:                 obs,
+			ConnectFailoverThreshold: 2,
+			OnConnectFailover: func(_ context.Context, _ string) {
+				failoverCalls.Add(1)
+			},
+			Loader: func(_ context.Context, serverID string) (*RuntimeBundle, error) {
+				return newTestBundle(serverID, "auth-reject-tok")
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng.StopAll()
+
+		const id = "srvauthreject01"
+		inst := &instance{stopped: make(chan struct{}), stopCh: make(chan struct{})}
+		eng.mu.Lock()
+		eng.instances[id] = inst
+		eng.mu.Unlock()
+		defer func() {
+			eng.mu.Lock()
+			delete(eng.instances, id)
+			eng.mu.Unlock()
+		}()
+
+		// 1. v1 LoginResp.Error（错 token）重复 4 次均不得计入故障切换。
+		for i := 0; i < 4; i++ {
+			inner := &scriptedConnector{
+				ctx:      context.Background(),
+				loginErr: "token in login doesn't match",
+				closed:   make(chan struct{}),
+			}
+			oc := newObservedConnector(context.Background(), "v1", inner, eng, id, "127.0.0.1")
+			if err := oc.Open(); err != nil {
+				t.Fatalf("v1 Open #%d: %v", i, err)
+			}
+			conn, err := oc.Connect()
+			if err != nil {
+				t.Fatalf("v1 Connect #%d: %v", i, err)
+			}
+			_ = msg.NewV1ReadWriter(conn).WriteMsg(&msg.Login{User: "u"})
+			var resp msg.LoginResp
+			_ = msg.NewV1ReadWriter(conn).ReadMsgInto(&resp)
+			_ = conn.Close()
+			_ = oc.Close()
+			clk.Advance(time.Minute)
+		}
+
+		// 2. v2 ServerHello.Error 与 v2 LoginResp.Error 同样不得计入故障切换。
+		for _, tc := range []struct {
+			helloErr string
+			loginErr string
+		}{
+			{helloErr: "version mismatch"},
+			{loginErr: "token in login doesn't match"},
+		} {
+			c1, c2 := net.Pipe()
+			go func(helloErr, loginErr string) {
+				defer func() { _ = c2.Close() }()
+				wc := wire.NewConn(c2)
+				_ = wc.WriteJSONFrame(wire.FrameTypeServerHello, wire.ServerHello{Error: helloErr})
+				if helloErr != "" {
+					return
+				}
+				_ = msg.NewV2ReadWriterWithConn(wc).WriteMsg(&msg.LoginResp{Error: loginErr})
+			}(tc.helloErr, tc.loginErr)
+			inner := &pipeConnector{conn: c1}
+			oc := newObservedConnector(context.Background(), wire.ProtocolV2, inner, eng, id, "127.0.0.1")
+			if err := oc.Open(); err != nil {
+				t.Fatalf("v2 Open: %v", err)
+			}
+			conn, err := oc.Connect()
+			if err != nil {
+				t.Fatalf("v2 Connect: %v", err)
+			}
+			wc := wire.NewConn(conn)
+			f, err := wc.ReadFrame()
+			if err != nil {
+				t.Fatalf("v2 ReadFrame: %v", err)
+			}
+			var hello wire.ServerHello
+			_ = wc.UnmarshalFrame(f, &hello)
+			if hello.Error == "" {
+				var resp msg.LoginResp
+				_ = msg.NewV2ReadWriterWithConn(wc).ReadMsgInto(&resp)
+			}
+			_ = conn.Close()
+			_ = oc.Close()
+			clk.Advance(time.Minute)
+		}
+
+		eng.observerWG.Wait()
+		eng.mu.Lock()
+		consec := inst.consecutiveFailures
+		eng.mu.Unlock()
+		if consec != 0 {
+			t.Fatalf("expected consecutiveFailures=0 after auth rejections, got %d", consec)
+		}
+		if got := failoverCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 failover rotations on auth rejection (LoginResp/ServerHello), got %d", got)
+		}
+		evs := obs.snapshot()
+		sawTokenErr := false
+		sawHelloErr := false
+		for _, ev := range evs {
+			if ev.state == ServerStateRunning {
+				t.Fatalf("auth rejection must never report running: %+v", evs)
+			}
+			if ev.state == ServerStateError && strings.Contains(ev.lastErr, "token in login doesn't match") {
+				sawTokenErr = true
+			}
+			if ev.state == ServerStateError && strings.Contains(ev.lastErr, "version mismatch") {
+				sawHelloErr = true
+			}
+		}
+		if !sawTokenErr || !sawHelloErr {
+			t.Fatalf("expected both token and server hello errors in observer events, got %+v", evs)
+		}
+	})
+}
+
+type pipeConnector struct {
+	conn net.Conn
+}
+
+func (p *pipeConnector) Open() error                { return nil }
+func (p *pipeConnector) Connect() (net.Conn, error) { return p.conn, nil }
+func (p *pipeConnector) Close() error               { return p.conn.Close() }
 
 func TestRemoveServerDirRejectsPathTraversalAndSymlinkEscape(t *testing.T) {
 	dataDir := t.TempDir()
