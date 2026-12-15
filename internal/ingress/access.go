@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Derrors/ohmynet/internal/netx"
 )
 
 var (
@@ -54,6 +56,11 @@ func (c *LANChecker) Allow(listenerType string, clientIP netip.Addr) bool {
 		return false
 	}
 	ip := clientIP.Unmap()
+	// 拒绝 mihomo fake-ip 地址（198.18.0.0/15 与 IPv6 默认段 fc00::/18），防止合成代理地址被误判为局域网客户端；
+	// RFC 4193 局域网本地分配的 ULA（fd00::/8）仍正常放行。
+	if netx.IsFakeIP(ip) {
+		return false
+	}
 
 	if ip.Is4() {
 		if ipv4LoopbackPrefix.Contains(ip) {

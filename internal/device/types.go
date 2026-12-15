@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/Derrors/ohmynet/internal/netx"
 )
 
 const (
@@ -80,9 +82,6 @@ const (
 	// DefaultObservationRetentionDays 为 device_observations 默认保留天数（M5 §2：30 天）。
 	DefaultObservationRetentionDays = 30
 )
-
-// fakeIPPrefix 为 Clash/mihomo fake-ip 网段（198.18.0.0/15），发现流程一律排除。
-var fakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
 
 // AllowedKinds 定义设备类型合法枚举值。
 var AllowedKinds = []string{
@@ -429,7 +428,7 @@ func NormalizeIP(raw string) (string, error) {
 }
 
 // NormalizeDiscoveryIP 校验并规范化发现来源中的 IP：
-// 拒绝未指定、回环、多播与 fake-ip（198.18.0.0/15），并区分是否为链路本地地址（fe80::/10 或 169.254.0.0/16）。
+// 拒绝未指定、回环、多播与 fake-ip（198.18.0.0/15、fc00::/18），并区分是否为链路本地地址（fe80::/10 或 169.254.0.0/16）。
 func NormalizeDiscoveryIP(raw string) (ip string, family int, isLinkLocal bool, ok bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -446,7 +445,7 @@ func NormalizeDiscoveryIP(raw string) (ip string, family int, isLinkLocal bool, 
 	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() || addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() {
 		return "", 0, false, false
 	}
-	if addr.Is4() && fakeIPPrefix.Contains(addr) {
+	if netx.IsFakeIP(addr) {
 		return "", 0, false, false
 	}
 	fam := 4

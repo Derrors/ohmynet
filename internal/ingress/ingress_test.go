@@ -490,10 +490,10 @@ func TestIngressLANOnlyAllCases(t *testing.T) {
 		}
 	}
 
-	// 2. direct 监听 + 前缀外公网 IPv6 / 公网 IPv4 -> 拒绝
-	for _, denyIP := range []string{"2001:db8:999::1", "198.51.100.1", "203.0.113.9"} {
+	// 2. direct 监听 + 前缀外公网 IPv6 / 公网 IPv4 / fake-ip（198.18.0.0/15 与 fc00::/18） -> 拒绝
+	for _, denyIP := range []string{"2001:db8:999::1", "198.51.100.1", "203.0.113.9", "198.18.0.1", "fc00::1"} {
 		if checker.Allow(ingress.ListenerDirect, netip.MustParseAddr(denyIP)) {
-			t.Fatalf("expected external IP %s denied on direct", denyIP)
+			t.Fatalf("expected external/fake IP %s denied on direct", denyIP)
 		}
 	}
 

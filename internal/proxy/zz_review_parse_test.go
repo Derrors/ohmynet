@@ -93,16 +93,16 @@ func TestZZReviewSSRFTable(t *testing.T) {
 			t.Errorf("SSRF filter allowed %s", s)
 		}
 	}
-	// M7：allow_private=true 仍必须严格拒绝链路本地（含 169.254.170.2 ECS 元数据）、云元数据与 fake-ip。
-	for _, s := range []string{"169.254.169.254", "fd00:ec2::254", "198.18.0.1", "169.254.170.2", "169.254.1.1", "fe80::1%eth0", "0.0.0.1"} {
+	// allow_private=true 仍必须严格拒绝链路本地（含 169.254.170.2 ECS 元数据）、云元数据与 fake-ip（含 IPv6 默认段 fc00::/18）。
+	for _, s := range []string{"169.254.169.254", "fd00:ec2::254", "198.18.0.1", "fc00::1", "169.254.170.2", "169.254.1.1", "fe80::1%eth0", "0.0.0.1"} {
 		if err := ValidateSubscriptionTargetIP(netip.MustParseAddr(s), true); err == nil {
-			t.Errorf("M7: allow_private=true must still reject %s", s)
+			t.Errorf("allow_private=true must still reject %s", s)
 		}
 	}
-	// M7：allow_private=true 放行 RFC 1918、fc00::/7 与回环。
-	for _, s := range []string{"127.0.0.1", "::1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "fc00::1"} {
+	// allow_private=true 放行 RFC 1918、RFC 4193 本地 ULA（fd00::/8）与回环。
+	for _, s := range []string{"127.0.0.1", "::1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "fd00::1"} {
 		if err := ValidateSubscriptionTargetIP(netip.MustParseAddr(s), true); err != nil {
-			t.Errorf("M7: allow_private=true should permit %s, got: %v", s, err)
+			t.Errorf("allow_private=true should permit %s, got: %v", s, err)
 		}
 	}
 	// B2 #3：确认脱敏标签采用带密钥的 HMAC（不同密钥输出不同哈希，且相同密钥确定一致）。

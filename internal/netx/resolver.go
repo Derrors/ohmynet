@@ -15,6 +15,7 @@ import (
 const (
 	defaultDNSTimeout    = 4 * time.Second
 	defaultDNSHedgeDelay = 150 * time.Millisecond
+	maxCNAMEChainLen     = 8
 )
 
 // ErrDNSNXDOMAIN 表示权威或上游 DNS 明确返回 NXDOMAIN（域名或记录不存在）。
@@ -136,30 +137,18 @@ func (r *Resolver) LookupNS(ctx context.Context, zone string) ([]string, error) 
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[string]struct{})
-	out := make([]string, 0, len(resp.Answer))
-	for _, rr := range resp.Answer {
-		if ns, ok := rr.(*dns.NS); ok {
-			host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(ns.Ns)), ".")
-			if host != "" {
-				if _, exists := seen[host]; !exists {
-					seen[host] = struct{}{}
-					out = append(out, host)
-				}
-			}
-		}
-	}
+	out := extractNSAnswers(resp, zone)
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no NS records found for zone %q", zone)
 	}
 	return out, nil
 }
 
-// QueryUDPOnly 按 M6a D1 向指定 DNS 服务器（IP 或 IP:port）发送单次 UDP 查询：
+// QueryUDPOnly 向指定 DNS 服务器（IP 或 IP:port）发送单次 UDP 查询：
 //   - 显式绑定物理出口源地址（非回环目标无对应协议族物理源地址时直接拒绝，避免落入 TUN）；
 //   - 拨号前可选调用 checkTargetIP 校验服务器 IP；
 //   - 超时或截断（TC=1）时绝不回退 TCP；
-//   - 校验响应中不包含 198.18.0.0/15 fake-ip。
+//   - 严格校验应答 ID/QR/Question，并校验 A/AAAA 响应中不包含 fake-ip（198.18.0.0/15 或 fc00::/18）。
 func (r *Resolver) QueryUDPOnly(ctx context.Context, serverAddr, name string, qtype uint16, checkTargetIP func(netip.Addr) error) (*dns.Msg, int, time.Duration, error) {
 	normServer, srvIP, err := NormalizeDNSUpstream(serverAddr)
 	if err != nil {
@@ -199,7 +188,7 @@ func (r *Resolver) QueryUDPOnly(ctx context.Context, serverAddr, name string, qt
 		return resp, family, elapsed, err
 	}
 	if qtype == dns.TypeA || qtype == dns.TypeAAAA {
-		if _, hijackErr := extractIPAnswers(resp, qtype); hijackErr != nil {
+		if _, hijackErr := extractIPAnswers(resp, qname, qtype); hijackErr != nil {
 			return resp, family, elapsed, hijackErr
 		}
 	}
@@ -220,10 +209,10 @@ func (r *Resolver) LookupAtServer(ctx context.Context, serverAddr, name string, 
 	if err != nil {
 		return nil, err
 	}
-	return extractIPAnswers(resp, qtype)
+	return extractIPAnswers(resp, name, qtype)
 }
 
-// LookupTXTAtServer 直接向指定 DNS 服务器（IP:port）查询 TXT 记录（供 ACME DNS-01 权威传播检查使用，M3a §3.2）。
+// LookupTXTAtServer 直接向指定 DNS 服务器（IP:port）查询 TXT 记录（供 ACME DNS-01 权威传播检查使用）。
 // 绑定物理出口源地址，绝不依赖系统解析器。
 func (r *Resolver) LookupTXTAtServer(ctx context.Context, serverAddr, name string) ([]string, error) {
 	normServer, _, err := NormalizeDNSUpstream(serverAddr)
@@ -248,13 +237,7 @@ func (r *Resolver) LookupTXTAtServer(ctx context.Context, serverAddr, name strin
 	if resp.Rcode != dns.RcodeSuccess {
 		return nil, fmt.Errorf("DNS TXT query at %s returned rcode %s", normServer, dns.RcodeToString[resp.Rcode])
 	}
-	out := make([]string, 0, len(resp.Answer))
-	for _, rr := range resp.Answer {
-		if txt, ok := rr.(*dns.TXT); ok {
-			out = append(out, strings.Join(txt.Txt, ""))
-		}
-	}
-	return out, nil
+	return extractTXTAnswers(resp, name), nil
 }
 
 func (r *Resolver) queryIPRecords(ctx context.Context, host string, qtype uint16) ([]netip.Addr, error) {
@@ -262,12 +245,67 @@ func (r *Resolver) queryIPRecords(ctx context.Context, host string, qtype uint16
 	if err != nil {
 		return nil, err
 	}
-	return extractIPAnswers(resp, qtype)
+	return extractIPAnswers(resp, host, qtype)
 }
 
-func extractIPAnswers(resp *dns.Msg, qtype uint16) ([]netip.Addr, error) {
+func canonicalFQDN(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return ""
+	}
+	return strings.ToLower(dns.Fqdn(trimmed))
+}
+
+// validAnswerOwners 返回本次查询允许接收的记录 owner 集合：查询名本身以及从查询名出发的有限长度 CNAME 链目标（防环、上限 maxCNAMEChainLen 跳）。
+func validAnswerOwners(qname string, answers []dns.RR) map[string]struct{} {
+	root := canonicalFQDN(qname)
+	owners := make(map[string]struct{}, 4)
+	if root == "" {
+		return owners
+	}
+	owners[root] = struct{}{}
+
+	cnameNext := make(map[string]string)
+	for _, rr := range answers {
+		cn, ok := rr.(*dns.CNAME)
+		if !ok {
+			continue
+		}
+		owner := canonicalFQDN(cn.Hdr.Name)
+		target := canonicalFQDN(cn.Target)
+		if owner == "" || target == "" {
+			continue
+		}
+		if _, exists := cnameNext[owner]; !exists {
+			cnameNext[owner] = target
+		}
+	}
+
+	cur := root
+	for hops := 0; hops < maxCNAMEChainLen; hops++ {
+		next, ok := cnameNext[cur]
+		if !ok || next == "" {
+			break
+		}
+		if _, seen := owners[next]; seen {
+			break
+		}
+		owners[next] = struct{}{}
+		cur = next
+	}
+	return owners
+}
+
+func extractIPAnswers(resp *dns.Msg, qname string, qtype uint16) ([]netip.Addr, error) {
+	if resp == nil {
+		return nil, nil
+	}
+	owners := validAnswerOwners(qname, resp.Answer)
 	out := make([]netip.Addr, 0, len(resp.Answer))
 	for _, rr := range resp.Answer {
+		if _, ok := owners[canonicalFQDN(rr.Header().Name)]; !ok {
+			continue
+		}
 		switch v := rr.(type) {
 		case *dns.A:
 			if qtype != dns.TypeA {
@@ -291,10 +329,58 @@ func extractIPAnswers(resp *dns.Msg, qtype uint16) ([]netip.Addr, error) {
 				continue
 			}
 			ip = ip.Unmap()
+			if IsFakeIP(ip) {
+				return nil, fmt.Errorf("%w: got %s", ErrDNSFakeIPHijack, ip)
+			}
 			out = append(out, ip)
 		}
 	}
 	return out, nil
+}
+
+func extractNSAnswers(resp *dns.Msg, zone string) []string {
+	if resp == nil {
+		return nil
+	}
+	owners := validAnswerOwners(zone, resp.Answer)
+	seen := make(map[string]struct{})
+	out := make([]string, 0, len(resp.Answer))
+	for _, rr := range resp.Answer {
+		ns, ok := rr.(*dns.NS)
+		if !ok {
+			continue
+		}
+		if _, valid := owners[canonicalFQDN(ns.Hdr.Name)]; !valid {
+			continue
+		}
+		host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(ns.Ns)), ".")
+		if host != "" {
+			if _, exists := seen[host]; !exists {
+				seen[host] = struct{}{}
+				out = append(out, host)
+			}
+		}
+	}
+	return out
+}
+
+func extractTXTAnswers(resp *dns.Msg, name string) []string {
+	if resp == nil {
+		return nil
+	}
+	owners := validAnswerOwners(name, resp.Answer)
+	out := make([]string, 0, len(resp.Answer))
+	for _, rr := range resp.Answer {
+		txt, ok := rr.(*dns.TXT)
+		if !ok {
+			continue
+		}
+		if _, valid := owners[canonicalFQDN(txt.Hdr.Name)]; !valid {
+			continue
+		}
+		out = append(out, strings.Join(txt.Txt, ""))
+	}
+	return out
 }
 
 func (r *Resolver) usableUpstreams() []string {
@@ -309,8 +395,13 @@ func (r *Resolver) usableUpstreams() []string {
 			continue
 		}
 		srvIP = srvIP.Unmap()
-		if srvIP.Is6() && !srvIP.IsLoopback() && !r.sourceV6.IsValid() {
-			continue
+		if !srvIP.IsLoopback() {
+			if srvIP.Is6() && !r.sourceV6.IsValid() {
+				continue
+			}
+			if srvIP.Is4() && !r.sourceV4.IsValid() {
+				continue
+			}
 		}
 		candidates = append(candidates, srv)
 	}
@@ -331,7 +422,7 @@ func (r *Resolver) exchangeAnyUpstream(ctx context.Context, name string, qtype u
 		if err != nil {
 			return nil, err
 		}
-		if _, checkErr := extractIPAnswers(resp, qtype); errors.Is(checkErr, ErrDNSFakeIPHijack) {
+		if _, checkErr := extractIPAnswers(resp, name, qtype); errors.Is(checkErr, ErrDNSFakeIPHijack) {
 			return nil, checkErr
 		}
 		return resp, nil
@@ -350,7 +441,7 @@ func (r *Resolver) exchangeAnyUpstream(ctx context.Context, name string, qtype u
 		go func() {
 			resp, err := r.exchangeServer(queryCtx, srv, name, qtype)
 			if err == nil {
-				if _, checkErr := extractIPAnswers(resp, qtype); errors.Is(checkErr, ErrDNSFakeIPHijack) {
+				if _, checkErr := extractIPAnswers(resp, name, qtype); errors.Is(checkErr, ErrDNSFakeIPHijack) {
 					resp = nil
 					err = checkErr
 				}
@@ -464,6 +555,21 @@ func (r *Resolver) exchangeServer(ctx context.Context, serverAddr, name string, 
 	return resp, nil
 }
 
+func dnsResponseMatchesQuery(query, resp *dns.Msg) bool {
+	if query == nil || resp == nil || len(query.Question) == 0 {
+		return false
+	}
+	if !resp.Response || resp.Id != query.Id || len(resp.Question) != 1 {
+		return false
+	}
+	q := query.Question[0]
+	rq := resp.Question[0]
+	if rq.Qtype != q.Qtype || rq.Qclass != q.Qclass {
+		return false
+	}
+	return strings.EqualFold(dns.Fqdn(rq.Name), dns.Fqdn(q.Name))
+}
+
 func (r *Resolver) exchangeProto(ctx context.Context, proto, serverAddr string, msg *dns.Msg, qname string) (*dns.Msg, error) {
 	host, _, err := net.SplitHostPort(serverAddr)
 	if err != nil {
@@ -480,13 +586,16 @@ func (r *Resolver) exchangeProto(ctx context.Context, proto, serverAddr string, 
 		network = proto + "6"
 	}
 
+	// 硬防线：非回环目标必须绑定对应协议族的物理出口源地址，绝不允许 LocalAddr == nil 裸拨号落入 TUN。
+	src := chooseSourceForTarget(srvIP, r.sourceV4, r.sourceV6)
+	if !src.IsValid() {
+		return nil, fmt.Errorf("no physical source IP available for dns target %s (%s)", serverAddr, network)
+	}
 	var localAddr net.Addr
-	if src := chooseSourceForTarget(srvIP, r.sourceV4, r.sourceV6); src.IsValid() {
-		if proto == "udp" {
-			localAddr = &net.UDPAddr{IP: net.IP(src.AsSlice())}
-		} else {
-			localAddr = &net.TCPAddr{IP: net.IP(src.AsSlice())}
-		}
+	if proto == "udp" {
+		localAddr = &net.UDPAddr{IP: net.IP(src.AsSlice())}
+	} else {
+		localAddr = &net.TCPAddr{IP: net.IP(src.AsSlice())}
 	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, r.timeout)
@@ -527,9 +636,17 @@ func (r *Resolver) exchangeProto(ctx context.Context, proto, serverAddr string, 
 	if err := dnsConn.WriteMsg(msg); err != nil {
 		return nil, fmt.Errorf("write dns query to %s: %w", serverAddr, err)
 	}
-	resp, err := dnsConn.ReadMsg()
-	if err != nil {
-		return nil, fmt.Errorf("read dns response from %s: %w", serverAddr, err)
+	var resp *dns.Msg
+	for {
+		cand, rErr := dnsConn.ReadMsg()
+		if rErr != nil {
+			return nil, fmt.Errorf("read dns response from %s: %w", serverAddr, rErr)
+		}
+		if !dnsResponseMatchesQuery(msg, cand) {
+			continue
+		}
+		resp = cand
+		break
 	}
 	if resp.Rcode == dns.RcodeNameError {
 		return resp, fmt.Errorf("%w: %s at %s", ErrDNSNXDOMAIN, qname, serverAddr)
@@ -540,23 +657,39 @@ func (r *Resolver) exchangeProto(ctx context.Context, proto, serverAddr string, 
 	return resp, nil
 }
 
-// ProbeSystemDNS 仅用于网络诊断检测「系统解析器是否被 fake-ip 劫持」。
+// ProbeSystemDNS 仅用于网络诊断检测「系统解析器是否被 fake-ip 劫持」（同时探测 IPv4 与 IPv6）。
 // 隔离在 internal/netx 包内，确保 netdiag 与 ddns 业务代码绝不直接调用系统默认解析器。
 func ProbeSystemDNS(ctx context.Context, host string) ([]netip.Addr, bool, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	ips, err := net.DefaultResolver.LookupNetIP(probeCtx, "ip4", host)
-	if err != nil {
-		return nil, false, err
-	}
-	hijacked := false
-	out := make([]netip.Addr, 0, len(ips))
-	for _, ip := range ips {
-		ip = ip.Unmap()
-		out = append(out, ip)
-		if IsFakeIP(ip) {
-			hijacked = true
+
+	var (
+		out      []netip.Addr
+		seen     = make(map[netip.Addr]struct{}, 4)
+		hijacked bool
+		lastErr  error
+		anyOK    bool
+	)
+	for _, netFamily := range []string{"ip4", "ip6"} {
+		ips, err := net.DefaultResolver.LookupNetIP(probeCtx, netFamily, host)
+		if err != nil {
+			lastErr = err
+			continue
 		}
+		anyOK = true
+		for _, ip := range ips {
+			ip = ip.Unmap()
+			if _, dup := seen[ip]; !dup {
+				seen[ip] = struct{}{}
+				out = append(out, ip)
+			}
+			if IsFakeIP(ip) {
+				hijacked = true
+			}
+		}
+	}
+	if !anyOK && lastErr != nil {
+		return nil, false, lastErr
 	}
 	return out, hijacked, nil
 }
