@@ -58,10 +58,11 @@ lint: web/node_modules
 		exit 1; \
 	fi
 	CGO_ENABLED=0 go mod tidy -diff
+	CGO_ENABLED=0 go -C tools/lint mod tidy -diff
 	CGO_ENABLED=0 go vet ./...
-	CGO_ENABLED=0 go tool staticcheck ./...
+	CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod staticcheck ./...
 	@set -euo pipefail; \
-	dead=$$(CGO_ENABLED=0 go tool deadcode -test ./...); \
+	dead=$$(CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod deadcode -test ./...); \
 	if [ -n "$$dead" ]; then \
 		echo "The following Go functions are unreachable (deadcode -test):"; \
 		echo "$$dead"; \
