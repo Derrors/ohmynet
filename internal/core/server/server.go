@@ -151,8 +151,17 @@ func (rt *Runtime) Execute(args []string) error {
 	rt.RootCmd.SetArgs(args)
 
 	if !rt.skipBootstrap(args) {
+		releaseAdminLock, err := datalock.Acquire(rt.DataRootDir)
+		if err != nil {
+			return fmt.Errorf("acquire data directory lock: %w", err)
+		}
+		defer releaseAdminLock()
+
 		if update.HasRestoreJournal(rt.DataRootDir) {
 			return fmt.Errorf("unrecovered snapshot restore journal detected in %q; start ohmynet serve or run recovery before executing administrative database commands", rt.DataRootDir)
+		}
+		if err := update.CheckOrphanPreRestoreBackups(rt.DataRootDir); err != nil {
+			return err
 		}
 		if err := os.MkdirAll(rt.App.DataDir(), 0o700); err != nil {
 			return fmt.Errorf("create data directory %q: %w", rt.App.DataDir(), err)

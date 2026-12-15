@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -289,5 +290,42 @@ func TestAuditRecordRedactsDetailRecursively(t *testing.T) {
 	}
 	if page.Items[0].Detail["name"] != "cf-token" || page.Items[0].Detail["secret_id"] != "sec-keep-1" || page.Items[0].Detail["token_prefix"] != "omn_mcp_abcd" {
 		t.Fatalf("non-sensitive metadata altered: %+v", page.Items[0].Detail)
+	}
+}
+
+func TestAuditRecordHandlesUnserializableDetailWithoutPlaintextLeak(t *testing.T) {
+	t.Parallel()
+	_, svc, _ := setupAuditTestApp(t)
+	ctx := context.Background()
+
+	if err := svc.Record(ctx, audit.Event{
+		Actor:  "admin1",
+		Action: "test.redaction.nan",
+		Target: "target-nan",
+		Result: audit.ResultError,
+		Detail: map[string]any{
+			"loss_ratio": math.NaN(),
+			"provider": map[string]any{
+				"password": "hunter2-plain",
+				"name":     "isp-a",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("record audit event with NaN detail: %v", err)
+	}
+
+	page, err := svc.Query(ctx, audit.QueryFilter{Action: "test.redaction.nan"})
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("query audit event: len=%d err=%v", len(page.Items), err)
+	}
+	rawJSON, err := json.Marshal(page.Items[0].Detail)
+	if err != nil {
+		t.Fatalf("marshal stored detail: %v", err)
+	}
+	if strings.Contains(string(rawJSON), "hunter2-plain") {
+		t.Fatalf("plaintext password leaked into immutable audit table: %s", string(rawJSON))
+	}
+	if page.Items[0].Detail["loss_ratio"] != "[unserializable]" {
+		t.Fatalf("expected unserializable placeholder for loss_ratio, got %v", page.Items[0].Detail["loss_ratio"])
 	}
 }

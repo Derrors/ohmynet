@@ -31,10 +31,23 @@ const (
 	snapshotMetaFileName             = "snapshot-meta.json"
 
 	// RestoreJournalFileName 为崩溃原子恢复使用的意图日志文件名。
-	RestoreJournalFileName = ".restore-journal.json"
-	restoreJournalVersion  = 1
-	restoreStatePrepared   = "prepared"
-	restoreStateCommitted  = "committed"
+	RestoreJournalFileName    = ".restore-journal.json"
+	restoreJournalTmpFileName = ".restore-journal.json.tmp"
+	restoreJournalVersion     = 1
+	restoreStatePrepared      = "prepared"
+	restoreStateCommitted     = "committed"
+)
+
+// RestoreOutcome 表示快照恢复调用对主库数据的实际影响状态。
+type RestoreOutcome int
+
+const (
+	// RestoreDataUnchanged 表示主库数据未被改动（写入意图日志前失败，或已通过意图日志完整回滚）。
+	RestoreDataUnchanged RestoreOutcome = iota
+	// RestoreDataCommitted 表示目标快照已提交至主库位置（即使后续目录同步或备份清理失败）。
+	RestoreDataCommitted
+	// RestoreDataStateUnknown 表示主库数据状态不确定（切换中途失败且回滚未完成）。
+	RestoreDataStateUnknown
 )
 
 type restoreJournal struct {
@@ -50,11 +63,16 @@ type restoreJournal struct {
 	CreatedAt          string   `json:"created_at"`
 }
 
-// 以下未导出崩溃点钩子仅用于单元测试模拟进程突然中断，生产环境始终为 nil（no-op）。
+// 以下未导出钩子仅用于单元测试模拟进程中断或目录同步失败，生产环境始终为 nil。
 var (
-	restoreCrashHook func(stage string) error
-	recoverCrashHook func(stage string) error
+	restoreCrashHook           func(stage string) error
+	recoverCrashHook           func(stage string) error
+	afterJournalRenameSyncHook func(state string) error
 )
+
+func isAllowedTrafficExt(ext string) bool {
+	return ext == "" || ext == "-wal" || ext == "-shm"
+}
 
 func injectRestoreCrash(stage string) error {
 	if restoreCrashHook != nil {
@@ -123,26 +141,31 @@ func writeFileSynced(path string, data []byte, perm os.FileMode) error {
 	return f.Close()
 }
 
-func writeRestoreJournal(dataDir string, j restoreJournal) error {
+func writeRestoreJournal(dataDir string, j restoreJournal) (bool, error) {
 	raw, err := json.MarshalIndent(j, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal restore journal: %w", err)
+		return false, fmt.Errorf("marshal restore journal: %w", err)
 	}
 	raw = append(raw, '\n')
-	tmpPath := filepath.Join(dataDir, RestoreJournalFileName+".tmp")
+	tmpPath := filepath.Join(dataDir, restoreJournalTmpFileName)
 	finalPath := filepath.Join(dataDir, RestoreJournalFileName)
 	if err := writeFileSynced(tmpPath, raw, 0o600); err != nil {
-		return fmt.Errorf("write temp restore journal: %w", err)
+		return false, fmt.Errorf("write temp restore journal: %w", err)
 	}
 	matchDirOwner(tmpPath, dataDir)
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("commit restore journal: %w", err)
+		return false, fmt.Errorf("commit restore journal: %w", err)
+	}
+	if afterJournalRenameSyncHook != nil {
+		if err := afterJournalRenameSyncHook(j.State); err != nil {
+			return true, fmt.Errorf("fsync data dir after journal commit: %w", err)
+		}
 	}
 	if err := fsyncDir(dataDir); err != nil {
-		return fmt.Errorf("fsync data dir after journal commit: %w", err)
+		return true, fmt.Errorf("fsync data dir after journal commit: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
 // HasRestoreJournal 返回数据目录中是否存在未清理的快照恢复意图日志。
@@ -151,6 +174,75 @@ func HasRestoreJournal(dataDir string) bool {
 		return false
 	}
 	return fileExists(filepath.Join(dataDir, RestoreJournalFileName))
+}
+
+func isNonEmptyBackupPath(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.IsDir() {
+		return true, nil
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return false, err
+	}
+	return len(entries) > 0, nil
+}
+
+// CheckOrphanPreRestoreBackups 检查在没有恢复意图日志的情况下是否存在非空的恢复备份目录
+// （如旧版本恢复中途崩溃遗留的 .pb_data.pre-restore 或 .traffic.pre-restore）。
+// 仅忽略空目录（例如写入意图日志前中断留下的空 .traffic.pre-restore）。
+func CheckOrphanPreRestoreBackups(dataDir string) error {
+	if strings.TrimSpace(dataDir) == "" {
+		return nil
+	}
+	candidates := []string{".pb_data.pre-restore", ".traffic.pre-restore"}
+	var found []string
+	for _, name := range candidates {
+		p := filepath.Join(dataDir, name)
+		nonEmpty, err := isNonEmptyBackupPath(p)
+		if err != nil {
+			return fmt.Errorf("inspect pre-restore backup %s: %w; refusing to start (manual recovery required in %s)", p, err, dataDir)
+		}
+		if nonEmpty {
+			found = append(found, name)
+		}
+	}
+	if len(found) > 0 {
+		return fmt.Errorf("orphan pre-restore backup (%s) detected in %s without %s; refusing to start or overwrite backups (inspect %s and restore manually before restarting)",
+			strings.Join(found, ", "), dataDir, RestoreJournalFileName, dataDir)
+	}
+	return nil
+}
+
+// HasPendingRestoreState 返回数据目录中是否存在待处理的恢复意图日志、临时日志文件或非空遗留备份目录。
+func HasPendingRestoreState(dataDir string) bool {
+	if strings.TrimSpace(dataDir) == "" {
+		return false
+	}
+	if HasRestoreJournal(dataDir) || fileExists(filepath.Join(dataDir, restoreJournalTmpFileName)) {
+		return true
+	}
+	return CheckOrphanPreRestoreBackups(dataDir) != nil
+}
+
+func cleanupRestoreJournalTmp(dataDir string) error {
+	tmpPath := filepath.Join(dataDir, restoreJournalTmpFileName)
+	if !fileExists(tmpPath) {
+		return nil
+	}
+	if err := os.Remove(tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove stale temp restore journal %s: %w", tmpPath, err)
+	}
+	if err := fsyncDir(dataDir); err != nil {
+		return fmt.Errorf("fsync data dir after removing temp restore journal: %w", err)
+	}
+	return nil
 }
 
 // RecoverRestoreJournal 获取数据目录独占锁并恢复任何因崩溃残留的快照切换现场。
@@ -167,9 +259,10 @@ func RecoverRestoreJournal(dataDir string, logger *slog.Logger) error {
 }
 
 // RecoverRestoreJournalLocked 在调用方已持有数据目录独占锁的前提下，检测并恢复残留的快照恢复意图日志：
+//   - 无 journal 时：若存在非空的 .pb_data.pre-restore 或 .traffic.pre-restore，一律拒绝并保留备份；否则清理孤立的 .tmp；
 //   - state == "prepared"：一致回滚 pb_data 与 traffic.db 至恢复前状态，清理临时目录并删除 journal；
 //   - state == "committed"：校验两份目标库完整就位后清理备份目录并删除 journal；
-//   - 日志损坏、版本/状态未知或主库与备份同时缺失时拒绝启动并返回可操作错误。
+//   - 日志损坏、版本/状态/扩展名非法或主库与备份同时缺失时拒绝启动并返回可操作错误。
 func RecoverRestoreJournalLocked(dataDir string, logger *slog.Logger) error {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil
@@ -178,7 +271,10 @@ func RecoverRestoreJournalLocked(dataDir string, logger *slog.Logger) error {
 	raw, err := os.ReadFile(journalPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			if orphanErr := CheckOrphanPreRestoreBackups(dataDir); orphanErr != nil {
+				return orphanErr
+			}
+			return cleanupRestoreJournalTmp(dataDir)
 		}
 		return fmt.Errorf("read restore journal %s: %w (inspect %s before starting)", journalPath, err, dataDir)
 	}
@@ -191,6 +287,16 @@ func RecoverRestoreJournalLocked(dataDir string, logger *slog.Logger) error {
 	}
 	if j.Version != restoreJournalVersion {
 		return fmt.Errorf("unsupported restore journal version %d in %s; refusing to start (manual recovery required in %s)", j.Version, journalPath, dataDir)
+	}
+	for _, ext := range j.LiveTrafficFiles {
+		if !isAllowedTrafficExt(ext) {
+			return fmt.Errorf("invalid live_traffic_files entry %q in restore journal %s; refusing to start (manual recovery required in %s)", ext, journalPath, dataDir)
+		}
+	}
+	for _, ext := range j.StagedTrafficFiles {
+		if !isAllowedTrafficExt(ext) {
+			return fmt.Errorf("invalid staged_traffic_files entry %q in restore journal %s; refusing to start (manual recovery required in %s)", ext, journalPath, dataDir)
+		}
 	}
 
 	trafficStageDir := filepath.Join(dataDir, ".traffic.restore-stage")
@@ -286,6 +392,9 @@ func RecoverRestoreJournalLocked(dataDir string, logger *slog.Logger) error {
 		if err := os.Remove(journalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove restore journal after rollback: %w", err)
 		}
+		if err := os.Remove(filepath.Join(dataDir, restoreJournalTmpFileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove temp restore journal after rollback: %w", err)
+		}
 		if err := fsyncDir(dataDir); err != nil {
 			return fmt.Errorf("fsync data dir after removing journal: %w", err)
 		}
@@ -314,6 +423,9 @@ func RecoverRestoreJournalLocked(dataDir string, logger *slog.Logger) error {
 		}
 		if err := os.Remove(journalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove committed restore journal: %w", err)
+		}
+		if err := os.Remove(filepath.Join(dataDir, restoreJournalTmpFileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove temp restore journal after committed cleanup: %w", err)
 		}
 		if err := fsyncDir(dataDir); err != nil {
 			return fmt.Errorf("fsync data dir after removing committed journal: %w", err)
@@ -654,25 +766,26 @@ func RestoreSnapshot(dataDir, snapshotID string) error {
 		return err
 	}
 	defer release()
-	return restoreSnapshotLocked(dataDir, snapshotID)
+	_, err = restoreSnapshotLocked(dataDir, snapshotID)
+	return err
 }
 
-func restoreSnapshotLocked(dataDir, snapshotID string) error {
+func restoreSnapshotLocked(dataDir, snapshotID string) (RestoreOutcome, error) {
 	// 入口先恢复任何因上一次崩溃遗留的恢复日志，绝不覆盖或删除未恢复的 .pre-restore 备份。
 	if err := RecoverRestoreJournalLocked(dataDir, nil); err != nil {
-		return fmt.Errorf("recover pending restore journal before restore: %w", err)
+		return RestoreDataUnchanged, fmt.Errorf("recover pending restore journal before restore: %w", err)
 	}
 
 	meta, err := ReadSnapshotMeta(dataDir, snapshotID)
 	if err != nil {
-		return err
+		return RestoreDataUnchanged, err
 	}
 	snapDir := filepath.Join(dataDir, SnapshotsDirName, snapshotID)
 	if meta.HasTrafficDB && !fileExists(filepath.Join(snapDir, "traffic.db")) {
-		return fmt.Errorf("snapshot %q missing traffic.db", snapshotID)
+		return RestoreDataUnchanged, fmt.Errorf("snapshot %q missing traffic.db", snapshotID)
 	}
 	if meta.HasPBData && !fileExists(filepath.Join(snapDir, "pb_data")) {
-		return fmt.Errorf("snapshot %q missing pb_data", snapshotID)
+		return RestoreDataUnchanged, fmt.Errorf("snapshot %q missing pb_data", snapshotID)
 	}
 
 	// Phase 1: 完整暂存两份数据库并 fsync，此时尚未触碰任何主库或写入意图日志。
@@ -682,7 +795,7 @@ func restoreSnapshotLocked(dataDir, snapshotID string) error {
 	pbBackup := filepath.Join(dataDir, ".pb_data.pre-restore")
 	for _, p := range []string{trafficStageDir, trafficBackupDir, pbStage, pbBackup} {
 		if err := os.RemoveAll(p); err != nil {
-			return fmt.Errorf("clean stale restore temp %s: %w", p, err)
+			return RestoreDataUnchanged, fmt.Errorf("clean stale restore temp %s: %w", p, err)
 		}
 	}
 
@@ -701,44 +814,44 @@ func restoreSnapshotLocked(dataDir, snapshotID string) error {
 	stagedTrafficFiles := make([]string, 0, len(trafficFiles))
 	if meta.HasTrafficDB {
 		if err := os.MkdirAll(trafficStageDir, 0o700); err != nil {
-			return fmt.Errorf("create traffic.db restore stage dir: %w", err)
+			return RestoreDataUnchanged, fmt.Errorf("create traffic.db restore stage dir: %w", err)
 		}
 		src := filepath.Join(snapDir, "traffic.db")
 		dst := filepath.Join(trafficStageDir, "traffic.db")
 		if err := copyFileExact(src, dst, 0o600); err != nil {
-			return fmt.Errorf("stage traffic.db restore: %w", err)
+			return RestoreDataUnchanged, fmt.Errorf("stage traffic.db restore: %w", err)
 		}
 		matchDirOwner(dst, dataDir)
 		stagedTrafficFiles = append(stagedTrafficFiles, "")
 		for _, ext := range []string{"-wal", "-shm"} {
 			if fileExists(src + ext) {
 				if err := copyFileExact(src+ext, dst+ext, 0o600); err != nil {
-					return fmt.Errorf("stage traffic.db%s restore: %w", ext, err)
+					return RestoreDataUnchanged, fmt.Errorf("stage traffic.db%s restore: %w", ext, err)
 				}
 				matchDirOwner(dst+ext, dataDir)
 				stagedTrafficFiles = append(stagedTrafficFiles, ext)
 			}
 		}
 		if err := fsyncDir(trafficStageDir); err != nil {
-			return fmt.Errorf("fsync traffic.db restore stage dir: %w", err)
+			return RestoreDataUnchanged, fmt.Errorf("fsync traffic.db restore stage dir: %w", err)
 		}
 	}
 
 	if meta.HasPBData {
 		if err := copyDirRecursive(filepath.Join(snapDir, "pb_data"), pbStage); err != nil {
-			return fmt.Errorf("stage pb_data restore: %w", err)
+			return RestoreDataUnchanged, fmt.Errorf("stage pb_data restore: %w", err)
 		}
 		chownTreeMatchDir(pbStage, dataDir)
 		if err := fsyncDirTree(pbStage); err != nil {
-			return fmt.Errorf("fsync pb_data restore stage dir: %w", err)
+			return RestoreDataUnchanged, fmt.Errorf("fsync pb_data restore stage dir: %w", err)
 		}
 	}
 
 	if err := os.MkdirAll(trafficBackupDir, 0o700); err != nil {
-		return fmt.Errorf("create traffic.db pre-restore backup dir: %w", err)
+		return RestoreDataUnchanged, fmt.Errorf("create traffic.db pre-restore backup dir: %w", err)
 	}
 	if err := fsyncDir(dataDir); err != nil {
-		return fmt.Errorf("fsync data dir after staging: %w", err)
+		return RestoreDataUnchanged, fmt.Errorf("fsync data dir after staging: %w", err)
 	}
 
 	trafficDest := filepath.Join(dataDir, "traffic.db")
@@ -754,7 +867,14 @@ func restoreSnapshotLocked(dataDir, snapshotID string) error {
 
 	if err := injectRestoreCrash("before_journal_write"); err != nil {
 		abortedByCrash = true
-		return err
+		return RestoreDataUnchanged, err
+	}
+
+	rollbackOnFailure := func(opErr error) (RestoreOutcome, error) {
+		if rbErr := RecoverRestoreJournalLocked(dataDir, nil); rbErr != nil {
+			return RestoreDataStateUnknown, fmt.Errorf("%w (rollback recovery also failed: %v)", opErr, rbErr)
+		}
+		return RestoreDataUnchanged, opErr
 	}
 
 	// Phase 2: 写入并 fsync prepared 意图日志后再开始切换主库。
@@ -770,22 +890,20 @@ func restoreSnapshotLocked(dataDir, snapshotID string) error {
 		HadLivePB:          hadLivePB,
 		CreatedAt:          time.Now().UTC().Format(time.RFC3339),
 	}
-	if err := writeRestoreJournal(dataDir, journal); err != nil {
-		return err
+	preparedRenamed, err := writeRestoreJournal(dataDir, journal)
+	if err != nil {
+		if preparedRenamed {
+			cleanupStage = false
+			return rollbackOnFailure(err)
+		}
+		return RestoreDataUnchanged, err
 	}
 	// journal 落盘后由 RecoverRestoreJournalLocked 统一负责失败回滚与临时目录清理。
 	cleanupStage = false
 
 	if err := injectRestoreCrash("after_journal_prepared"); err != nil {
 		abortedByCrash = true
-		return err
-	}
-
-	rollbackOnFailure := func(opErr error) error {
-		if rbErr := RecoverRestoreJournalLocked(dataDir, nil); rbErr != nil {
-			return fmt.Errorf("%w (rollback recovery also failed: %v)", opErr, rbErr)
-		}
-		return opErr
+		return RestoreDataStateUnknown, err
 	}
 
 	// 2A. 移走旧 traffic.db* 至备份目录（每次 rename 后 fsync 目录）。
@@ -800,10 +918,14 @@ func restoreSnapshotLocked(dataDir, snapshotID string) error {
 		if err := fsyncDir(dataDir); err != nil {
 			return rollbackOnFailure(fmt.Errorf("fsync data dir after moving traffic.db%s: %w", ext, err))
 		}
+		if err := injectRestoreCrash("after_move_live_traffic_file:" + ext); err != nil {
+			abortedByCrash = true
+			return RestoreDataStateUnknown, err
+		}
 	}
 	if err := injectRestoreCrash("after_move_live_traffic"); err != nil {
 		abortedByCrash = true
-		return err
+		return RestoreDataStateUnknown, err
 	}
 
 	// 2B. 移走旧 pb_data 至备份目录。
@@ -817,7 +939,7 @@ func restoreSnapshotLocked(dataDir, snapshotID string) error {
 	}
 	if err := injectRestoreCrash("after_move_live_pb"); err != nil {
 		abortedByCrash = true
-		return err
+		return RestoreDataStateUnknown, err
 	}
 
 	// 2C. 提升新 traffic.db* 至主目录。
@@ -830,10 +952,14 @@ func restoreSnapshotLocked(dataDir, snapshotID string) error {
 			return rollbackOnFailure(fmt.Errorf("fsync data dir after promoting traffic.db%s: %w", ext, err))
 		}
 		_ = fsyncDir(trafficStageDir)
+		if err := injectRestoreCrash("after_promote_traffic_file:" + ext); err != nil {
+			abortedByCrash = true
+			return RestoreDataStateUnknown, err
+		}
 	}
 	if err := injectRestoreCrash("after_promote_traffic"); err != nil {
 		abortedByCrash = true
-		return err
+		return RestoreDataStateUnknown, err
 	}
 
 	// 2D. 提升新 pb_data 至主目录。
@@ -847,54 +973,60 @@ func restoreSnapshotLocked(dataDir, snapshotID string) error {
 	}
 	if err := injectRestoreCrash("after_promote_pb"); err != nil {
 		abortedByCrash = true
-		return err
+		return RestoreDataStateUnknown, err
 	}
 
 	// Phase 3: 两份目标库已全部就位且目录已 fsync，提交 committed 意图日志后再清理旧备份。
+	// 一旦 committed 意图日志 rename 落盘，此次切换在语义上已提交：即使随后的目录 fsync 或备份清理失败，
+	// 也严禁反向回滚，应明确返回 RestoreDataCommitted，交由恢复流程完成后续清理。
 	journal.State = restoreStateCommitted
-	if err := writeRestoreJournal(dataDir, journal); err != nil {
-		return rollbackOnFailure(err)
+	committedRenamed, err := writeRestoreJournal(dataDir, journal)
+	if err != nil {
+		if !committedRenamed {
+			return rollbackOnFailure(err)
+		}
+		return RestoreDataCommitted, fmt.Errorf("committed restore journal fsync failed (target databases are already in place): %w", err)
 	}
 	if err := injectRestoreCrash("after_journal_committed"); err != nil {
 		abortedByCrash = true
-		return err
+		return RestoreDataCommitted, err
 	}
 
 	if err := os.RemoveAll(trafficStageDir); err != nil {
-		return fmt.Errorf("remove traffic restore stage: %w", err)
+		return RestoreDataCommitted, fmt.Errorf("remove traffic restore stage: %w", err)
 	}
 	if err := os.RemoveAll(trafficBackupDir); err != nil {
-		return fmt.Errorf("remove traffic pre-restore backup: %w", err)
+		return RestoreDataCommitted, fmt.Errorf("remove traffic pre-restore backup: %w", err)
 	}
 	if err := fsyncDir(dataDir); err != nil {
-		return fmt.Errorf("fsync data dir after traffic backup cleanup: %w", err)
+		return RestoreDataCommitted, fmt.Errorf("fsync data dir after traffic backup cleanup: %w", err)
 	}
 	if err := injectRestoreCrash("after_delete_traffic_backup"); err != nil {
 		abortedByCrash = true
-		return err
+		return RestoreDataCommitted, err
 	}
 
 	if err := os.RemoveAll(pbStage); err != nil {
-		return fmt.Errorf("remove pb_data restore stage: %w", err)
+		return RestoreDataCommitted, fmt.Errorf("remove pb_data restore stage: %w", err)
 	}
 	if err := os.RemoveAll(pbBackup); err != nil {
-		return fmt.Errorf("remove pb_data pre-restore backup: %w", err)
+		return RestoreDataCommitted, fmt.Errorf("remove pb_data pre-restore backup: %w", err)
 	}
 	if err := fsyncDir(dataDir); err != nil {
-		return fmt.Errorf("fsync data dir after pb_data backup cleanup: %w", err)
+		return RestoreDataCommitted, fmt.Errorf("fsync data dir after pb_data backup cleanup: %w", err)
 	}
 	if err := injectRestoreCrash("before_journal_delete"); err != nil {
 		abortedByCrash = true
-		return err
+		return RestoreDataCommitted, err
 	}
 
 	if err := os.Remove(filepath.Join(dataDir, RestoreJournalFileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove restore journal: %w", err)
+		return RestoreDataCommitted, fmt.Errorf("remove restore journal: %w", err)
 	}
 	if err := fsyncDir(dataDir); err != nil {
-		return fmt.Errorf("fsync data dir after journal delete: %w", err)
+		return RestoreDataCommitted, fmt.Errorf("fsync data dir after journal delete: %w", err)
 	}
-	return nil
+	return RestoreDataCommitted, nil
 }
 
 func validateSnapshotID(id string) error {

@@ -282,29 +282,56 @@ func isAuditSensitiveValueKey(k string) bool {
 	return ok
 }
 
+const maxAuditRedactDepth = 32
+
+const unserializableAuditPlaceholder = "[unserializable]"
+
 // AuditDetailWithKey 先将审计 Detail 做 JSON 归一（覆盖嵌套 map/slice 与任意结构体），
 // 再递归对字符串值执行统一脱敏（URL 凭据与查询参数、PEM、token 等）并对敏感键下的标量值遮蔽。
+// 当部分字段无法 JSON 序列化（如 NaN/Inf、chan、func、循环引用）时，逐键递归归一并仅将不可序列化的单个值
+// 替换为不透明占位符，严禁退化为 fmt.Sprint 原值输出。
 func AuditDetailWithKey(key []byte, detail map[string]any) map[string]any {
 	if len(detail) == 0 {
 		return map[string]any{}
 	}
-	norm, ok := NormalizeJSONValue(detail)
-	if !ok {
-		out := make(map[string]any, len(detail))
-		for k, v := range detail {
-			if isAuditSensitiveValueKey(k) {
-				out[k] = TokenWithKey(key, fmt.Sprint(v))
-				continue
-			}
-			out[k] = TextWithKey(key, fmt.Sprint(v))
+	if norm, ok := NormalizeJSONValue(detail); ok {
+		sanitized := redactAuditValue(key, norm, false)
+		if m, ok := sanitized.(map[string]any); ok && m != nil {
+			return m
+		}
+		return map[string]any{}
+	}
+	out := make(map[string]any, len(detail))
+	for k, v := range detail {
+		out[k] = normalizeAndRedactAuditEntry(key, v, isAuditSensitiveValueKey(k), 0)
+	}
+	return out
+}
+
+func normalizeAndRedactAuditEntry(key []byte, v any, forceRedact bool, depth int) any {
+	if depth >= maxAuditRedactDepth {
+		return unserializableAuditPlaceholder
+	}
+	if norm, ok := NormalizeJSONValue(v); ok {
+		return redactAuditValue(key, norm, forceRedact)
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			childForce := forceRedact || isAuditSensitiveValueKey(k)
+			out[k] = normalizeAndRedactAuditEntry(key, val, childForce, depth+1)
 		}
 		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = normalizeAndRedactAuditEntry(key, item, forceRedact, depth+1)
+		}
+		return out
+	default:
+		return unserializableAuditPlaceholder
 	}
-	sanitized := redactAuditValue(key, norm, false)
-	if m, ok := sanitized.(map[string]any); ok && m != nil {
-		return m
-	}
-	return map[string]any{}
 }
 
 func redactAuditValue(key []byte, v any, forceRedact bool) any {

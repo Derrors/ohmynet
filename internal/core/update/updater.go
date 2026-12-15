@@ -57,11 +57,13 @@ type Updater struct {
 	GetEUID                func() int
 	IsInContainer          func() bool
 	FreeSpaceFn            func(string) (uint64, error)
-	HealthTimeout          time.Duration
-	DataLockTimeout        time.Duration
+	HealthTimeout        time.Duration
+	DataLockTimeout      time.Duration
+	RollbackStopTimeout  time.Duration
+	RollbackStartTimeout time.Duration
 
 	// restoreSnapshotFn 仅用于单元测试拦截或注入快照恢复错误，生产默认 nil（走 restoreSnapshotLocked）。
-	restoreSnapshotFn func(dataDir, snapshotID string) error
+	restoreSnapshotFn func(dataDir, snapshotID string) (RestoreOutcome, error)
 
 	// 以下地址仅在单元测试覆盖，默认指向官方 GitHub API 与 Release 域名。
 	GitHubAPIBase     string
@@ -75,7 +77,21 @@ func (u *Updater) dataLockTimeout() time.Duration {
 	return defaultDataLockTimeout
 }
 
-func (u *Updater) restoreDataSnapshotLocked(snapshotID string) error {
+func (u *Updater) rollbackStopTimeout() time.Duration {
+	if u.RollbackStopTimeout > 0 {
+		return u.RollbackStopTimeout
+	}
+	return 30 * time.Second
+}
+
+func (u *Updater) rollbackStartTimeout() time.Duration {
+	if u.RollbackStartTimeout > 0 {
+		return u.RollbackStartTimeout
+	}
+	return 30 * time.Second
+}
+
+func (u *Updater) restoreDataSnapshotLocked(snapshotID string) (RestoreOutcome, error) {
 	if u.restoreSnapshotFn != nil {
 		return u.restoreSnapshotFn(u.DataDir, snapshotID)
 	}
@@ -318,7 +334,7 @@ func (u *Updater) Check(ctx context.Context, opts CheckOptions) (*StatusFile, er
 	if err := u.checkEnvironment(true); err != nil {
 		return nil, err
 	}
-	if HasRestoreJournal(u.DataDir) {
+	if HasPendingRestoreState(u.DataDir) {
 		rel, lockErr := datalock.AcquireWithTimeout(ctx, u.DataDir, u.dataLockTimeout())
 		if lockErr != nil {
 			return nil, fmt.Errorf("acquire data lock to recover interrupted restore journal: %w", lockErr)
@@ -414,8 +430,8 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 	}
 	defer unlock()
 
-	// 若上一次快照恢复中途崩溃留下残留 journal，先在独占锁下恢复一致状态，避免后续读 schema 或快照看到半成品。
-	if HasRestoreJournal(u.DataDir) {
+	// 若上一次快照恢复中途崩溃留下残留 journal 或遗留备份目录，先在独占锁下恢复或拒绝，避免后续读 schema 或快照看到半成品。
+	if HasPendingRestoreState(u.DataDir) {
 		relJournalLock, lockErr := datalock.AcquireWithTimeout(ctx, u.DataDir, u.dataLockTimeout())
 		if lockErr != nil {
 			return nil, fmt.Errorf("acquire data lock to recover interrupted restore journal: %w", lockErr)
@@ -576,7 +592,7 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 			}
 		}
 		if dataModified {
-			if sErr := u.restoreDataSnapshotLocked(snap.ID); sErr != nil {
+			if _, sErr := u.restoreDataSnapshotLocked(snap.ID); sErr != nil {
 				rbErrs = append(rbErrs, fmt.Errorf("restore pre-update snapshot %s: %w", snap.ID, sErr))
 			}
 		}
@@ -593,9 +609,13 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 	}
 
 	// 若跨数据结构降级指定了 --restore-snapshot，在替换二进制前恢复指定快照。
+	// 仅在恢复已提交或数据状态不确定时标记 dataModified；若在写入 journal 前失败或已完整回滚，则数据未动。
 	if strings.TrimSpace(opts.RestoreSnapshot) != "" {
-		dataModified = true
-		if rErr := u.restoreDataSnapshotLocked(opts.RestoreSnapshot); rErr != nil {
+		outcome, rErr := u.restoreDataSnapshotLocked(opts.RestoreSnapshot)
+		if outcome != RestoreDataUnchanged {
+			dataModified = true
+		}
+		if rErr != nil {
 			return nil, rollbackPreStart(fmt.Errorf("restore requested snapshot %q: %w", opts.RestoreSnapshot, rErr), false, "")
 		}
 	}
@@ -659,16 +679,20 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 }
 
 func (u *Updater) rollback(hadOldBin bool, prevBinPath, snapshotID string, restartOld, restoreData bool) error {
-	rbCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
 	var errs []error
 	restoreFailed := false
-	if err := u.ServiceMgr.Stop(rbCtx); err != nil {
-		errs = append(errs, fmt.Errorf("stop failed service: %w", err))
+
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), u.rollbackStopTimeout())
+	stopErr := u.ServiceMgr.Stop(stopCtx)
+	cancelStop()
+	if stopErr != nil {
+		errs = append(errs, fmt.Errorf("stop failed service: %w", stopErr))
 	}
 
-	unlockData, lockErr := datalock.AcquireWithTimeout(rbCtx, u.DataDir, u.dataLockTimeout())
+	lockTimeout := u.dataLockTimeout()
+	lockCtx, cancelLock := context.WithTimeout(context.Background(), lockTimeout)
+	unlockData, lockErr := datalock.AcquireWithTimeout(lockCtx, u.DataDir, lockTimeout)
+	cancelLock()
 	if lockErr != nil {
 		restoreFailed = true
 		errs = append(errs, fmt.Errorf("acquire data directory lock for rollback: %w", lockErr))
@@ -689,7 +713,7 @@ func (u *Updater) rollback(hadOldBin bool, prevBinPath, snapshotID string, resta
 		}
 	}
 	if restoreData && lockErr == nil {
-		if err := u.restoreDataSnapshotLocked(snapshotID); err != nil {
+		if _, err := u.restoreDataSnapshotLocked(snapshotID); err != nil {
 			restoreFailed = true
 			errs = append(errs, fmt.Errorf("restore snapshot %s: %w", snapshotID, err))
 		}
@@ -699,8 +723,13 @@ func (u *Updater) rollback(hadOldBin bool, prevBinPath, snapshotID string, resta
 		if restoreFailed {
 			// 二进制或数据快照任一恢复失败时严禁盲目拉起服务，防止版本错配导致数据库损坏。
 			errs = append(errs, errors.New("refusing to restart service because binary or snapshot restore failed; manual recovery required"))
-		} else if err := u.ServiceMgr.Start(rbCtx); err != nil {
-			errs = append(errs, fmt.Errorf("restart rolled-back service: %w", err))
+		} else {
+			startCtx, cancelStart := context.WithTimeout(context.Background(), u.rollbackStartTimeout())
+			startErr := u.ServiceMgr.Start(startCtx)
+			cancelStart()
+			if startErr != nil {
+				errs = append(errs, fmt.Errorf("restart rolled-back service: %w", startErr))
+			}
 		}
 	}
 	return errors.Join(errs...)

@@ -176,4 +176,70 @@ func TestServeStartupDataLockAndRestoreJournalRecovery(t *testing.T) {
 			t.Fatalf("pb_data must not be created when journal recovery fails; stat err=%v", statErr)
 		}
 	})
+
+	t.Run("refuses_start_on_orphan_pre_restore_backup_without_journal", func(t *testing.T) {
+		t.Parallel()
+		dataDir := t.TempDir()
+		pbBackup := filepath.Join(dataDir, ".pb_data.pre-restore")
+		if err := os.MkdirAll(pbBackup, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pbBackup, "data.db"), []byte("legacy-pb-backup"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		args := []string{"--dir", dataDir, "serve", "--http", "127.0.0.1:0"}
+		rt := server.NewRuntime(args, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+		sentinelServed := errors.New("unexpected-serve-started")
+		rt.App.OnServe().BindFunc(func(_ *core.ServeEvent) error {
+			return sentinelServed
+		})
+		err := rt.Execute(args)
+		if err == nil || !strings.Contains(err.Error(), "recover interrupted snapshot restore") {
+			t.Fatalf("expected serve to refuse start on orphan .pb_data.pre-restore backup, got: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dataDir, "pb_data")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("pb_data must not be created when orphan backup exists; stat err=%v", statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(pbBackup, "data.db")); statErr != nil {
+			t.Fatalf("orphan .pb_data.pre-restore backup must remain untouched; stat err=%v", statErr)
+		}
+	})
+
+	t.Run("superuser_subcommand_holds_datalock_and_refuses_orphan_backup", func(t *testing.T) {
+		t.Parallel()
+		dataDir := t.TempDir()
+		release, err := datalock.Acquire(dataDir)
+		if err != nil {
+			t.Fatalf("acquire lock: %v", err)
+		}
+		defer release()
+
+		args := []string{"--dir", dataDir, "superuser", "upsert", "admin@example.com", "StrongPass123!"}
+		rt := server.NewRuntime(args, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+		err = rt.Execute(args)
+		if !errors.Is(err, datalock.ErrLocked) {
+			t.Fatalf("expected datalock.ErrLocked for superuser while lock held, got: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dataDir, "pb_data")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("pb_data must not be created when superuser sees held lock; stat err=%v", statErr)
+		}
+
+		release()
+		pbBackup := filepath.Join(dataDir, ".pb_data.pre-restore")
+		if err := os.MkdirAll(pbBackup, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pbBackup, "data.db"), []byte("legacy"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rt2 := server.NewRuntime(args, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+		err = rt2.Execute(args)
+		if err == nil || !strings.Contains(err.Error(), "pre-restore") {
+			t.Fatalf("expected superuser to refuse on orphan pre-restore backup, got: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dataDir, "pb_data")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("pb_data must not be created when superuser sees orphan backup; stat err=%v", statErr)
+		}
+	})
 }

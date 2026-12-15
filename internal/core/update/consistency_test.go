@@ -17,6 +17,43 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/datalock"
 )
 
+func seedWALSQLite(t *testing.T, dstPath string, setupSQL string, label string) {
+	t.Helper()
+	scratch := t.TempDir()
+	srcPath := filepath.Join(scratch, "seed.db")
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(srcPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;"); err != nil {
+		t.Fatalf("enable WAL on %s: %v", dstPath, err)
+	}
+	if _, err := db.Exec(setupSQL); err != nil {
+		t.Fatalf("seed base schema on %s: %v", dstPath, err)
+	}
+	if _, err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE);"); err != nil {
+		t.Fatalf("checkpoint base on %s: %v", dstPath, err)
+	}
+	// 最新标记仅写入 WAL 帧，若恢复时丢失或错配 -wal 将读回 stale-base 并立即失败。
+	if _, err := db.Exec("UPDATE marker SET v = ?;", label); err != nil {
+		t.Fatalf("write WAL frame on %s: %v", dstPath, err)
+	}
+	for _, ext := range []string{"", "-wal", "-shm"} {
+		info, statErr := os.Stat(srcPath + ext)
+		if statErr != nil {
+			t.Fatalf("expected WAL file %s%s to exist: %v", srcPath, ext, statErr)
+		}
+		if ext == "-wal" && info.Size() == 0 {
+			t.Fatalf("expected non-empty WAL file for %s", dstPath)
+		}
+		if err := copyFileExact(srcPath+ext, dstPath+ext, 0o600); err != nil {
+			t.Fatalf("copy %s%s: %v", dstPath, ext, err)
+		}
+	}
+}
+
 func seedLabeledDatabases(t *testing.T, dataDir string, trafficSchema int, label string) {
 	t.Helper()
 	_ = os.Remove(filepath.Join(dataDir, "traffic.db"))
@@ -32,35 +69,22 @@ func seedLabeledDatabases(t *testing.T, dataDir string, trafficSchema int, label
 		}
 	}
 
-	tdb, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(dataDir, "traffic.db")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tdb.Exec(fmt.Sprintf("PRAGMA user_version = %d; CREATE TABLE marker(v TEXT); INSERT INTO marker VALUES (?);", trafficSchema), label); err != nil {
-		_ = tdb.Close()
-		t.Fatal(err)
-	}
-	_ = tdb.Close()
-
-	pdb, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(dataDir, "pb_data", "data.db")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pdb.Exec(`
-		CREATE TABLE _migrations (file TEXT PRIMARY KEY, applied INTEGER);
-		INSERT INTO _migrations VALUES ('1700000016_m7_mihomo_sample_interval.go', 1);
-		CREATE TABLE marker(v TEXT);
-		INSERT INTO marker VALUES (?);
-	`, label); err != nil {
-		_ = pdb.Close()
-		t.Fatal(err)
-	}
-	_ = pdb.Close()
+	seedWALSQLite(t, filepath.Join(dataDir, "traffic.db"),
+		fmt.Sprintf("PRAGMA user_version = %d; CREATE TABLE marker(v TEXT); INSERT INTO marker VALUES ('stale-base');", trafficSchema),
+		label,
+	)
+	seedWALSQLite(t, filepath.Join(dataDir, "pb_data", "data.db"),
+		`CREATE TABLE _migrations (file TEXT PRIMARY KEY, applied INTEGER);
+		 INSERT INTO _migrations VALUES ('1700000016_m7_mihomo_sample_interval.go', 1);
+		 CREATE TABLE marker(v TEXT);
+		 INSERT INTO marker VALUES ('stale-base');`,
+		label,
+	)
 }
 
 func readDatabaseLabels(t *testing.T, dataDir string) (trafficLabel, pbLabel string) {
 	t.Helper()
-	tdb, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(dataDir, "traffic.db"))+"?mode=ro")
+	tdb, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(dataDir, "traffic.db")))
 	if err != nil {
 		t.Fatalf("open traffic.db: %v", err)
 	}
@@ -69,7 +93,7 @@ func readDatabaseLabels(t *testing.T, dataDir string) (trafficLabel, pbLabel str
 		t.Fatalf("read traffic.db marker: %v", err)
 	}
 
-	pdb, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(dataDir, "pb_data", "data.db"))+"?mode=ro")
+	pdb, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(dataDir, "pb_data", "data.db")))
 	if err != nil {
 		t.Fatalf("open pb_data/data.db: %v", err)
 	}
@@ -152,7 +176,7 @@ func TestDataDirLockMutuallyExcludesSnapshotRestoreApplyAndRollback(t *testing.T
 	}
 	uFlow := newTestUpdater(t, pub, dataDir, binPath, mgrFlow)
 	uFlow.DataLockTimeout = 500 * time.Millisecond
-	uFlow.restoreSnapshotFn = func(dir, sid string) error {
+	uFlow.restoreSnapshotFn = func(dir, sid string) (RestoreOutcome, error) {
 		r, lErr := datalock.Acquire(dir)
 		if errors.Is(lErr, datalock.ErrLocked) {
 			lockHeldOnRestore = true
@@ -176,6 +200,7 @@ func TestRestoreSnapshotCrashAtomicityEveryStepAndRecovery(t *testing.T) {
 	t.Cleanup(func() {
 		restoreCrashHook = nil
 		recoverCrashHook = nil
+		afterJournalRenameSyncHook = nil
 	})
 	simErr := errors.New("simulated sudden process crash")
 
@@ -190,6 +215,18 @@ func TestRestoreSnapshotCrashAtomicityEveryStepAndRecovery(t *testing.T) {
 		},
 		{
 			stage:    "after_journal_prepared",
+			wantSide: "old",
+		},
+		{
+			stage:    "after_move_live_traffic_file:",
+			wantSide: "old",
+		},
+		{
+			stage:    "after_move_live_traffic_file:-wal",
+			wantSide: "old",
+		},
+		{
+			stage:    "after_move_live_traffic_file:-shm",
 			wantSide: "old",
 		},
 		{
@@ -209,6 +246,18 @@ func TestRestoreSnapshotCrashAtomicityEveryStepAndRecovery(t *testing.T) {
 					t.Fatal("expected both live pb_data and traffic.db absent in pb-missing crash window")
 				}
 			},
+		},
+		{
+			stage:    "after_promote_traffic_file:",
+			wantSide: "old",
+		},
+		{
+			stage:    "after_promote_traffic_file:-wal",
+			wantSide: "old",
+		},
+		{
+			stage:    "after_promote_traffic_file:-shm",
+			wantSide: "old",
 		},
 		{
 			stage:    "after_promote_traffic",
@@ -240,14 +289,23 @@ func TestRestoreSnapshotCrashAtomicityEveryStepAndRecovery(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.stage, func(t *testing.T) {
 			dataDir := t.TempDir()
-			// 先写入目标快照数据（label="new"）并创建快照。
+			// 先写入 WAL 模式目标快照数据（label="new"）并创建快照。
 			seedLabeledDatabases(t, dataDir, 1, "new")
 			snap, err := CreateSnapshot(context.Background(), dataDir, "v0.1.0", time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC), func(string) (uint64, error) { return 1 << 30, nil })
 			if err != nil {
 				t.Fatalf("create snapshot: %v", err)
 			}
-			// 再把当前主库改写为 label="old"，模拟准备恢复快照。
+			// 让快照内也携带真实 WAL 附属文件，覆盖 stagedTrafficFiles 含 ""/-wal/-shm 的逐文件提升与回滚。
+			snapTrafficPath := filepath.Join(dataDir, SnapshotsDirName, snap.ID, "traffic.db")
+			seedWALSQLite(t, snapTrafficPath,
+				"PRAGMA user_version = 1; CREATE TABLE marker(v TEXT); INSERT INTO marker VALUES ('stale-base');",
+				"new",
+			)
+			// 再把当前主库改写为 WAL 模式 label="old"（含 -wal/-shm），模拟准备恢复快照。
 			seedLabeledDatabases(t, dataDir, 2, "old")
+			if !fileExists(filepath.Join(dataDir, "traffic.db-wal")) || !fileExists(filepath.Join(dataDir, "traffic.db-shm")) {
+				t.Fatal("precondition: expected live traffic.db-wal and traffic.db-shm to exist")
+			}
 
 			restoreCrashHook = func(stage string) error {
 				if stage == tc.stage {
@@ -341,7 +399,7 @@ func TestRestoreSnapshotCrashAtomicityEveryStepAndRecovery(t *testing.T) {
 			SnapshotID: "v0.1.0-snap",
 			HadLivePB:  true,
 		}
-		if err := writeRestoreJournal(dirMissing, j); err != nil {
+		if _, err := writeRestoreJournal(dirMissing, j); err != nil {
 			t.Fatal(err)
 		}
 		if err := RecoverRestoreJournal(dirMissing, nil); err == nil || !strings.Contains(err.Error(), "refusing to start") {
@@ -356,11 +414,39 @@ func TestRestoreSnapshotCrashAtomicityEveryStepAndRecovery(t *testing.T) {
 			SnapshotID:    "v0.1.0-snap",
 			HasSnapshotPB: true,
 		}
-		if err := writeRestoreJournal(dirCommittedMissing, j2); err != nil {
+		if _, err := writeRestoreJournal(dirCommittedMissing, j2); err != nil {
 			t.Fatal(err)
 		}
 		if err := RecoverRestoreJournal(dirCommittedMissing, nil); err == nil || !strings.Contains(err.Error(), "refusing to start") {
 			t.Fatalf("expected refusal when committed pb_data missing, got: %v", err)
+		}
+
+		// 4. 非白名单附属文件扩展名（防止损坏或畸形 journal 触及无关路径）
+		for _, bad := range []struct {
+			name   string
+			live   []string
+			staged []string
+		}{
+			{name: "bad_live_ext", live: []string{"/../master.key"}},
+			{name: "bad_staged_ext", staged: []string{".bak"}},
+		} {
+			dirBadExt := t.TempDir()
+			jBad := restoreJournal{
+				Version:            restoreJournalVersion,
+				State:              restoreStatePrepared,
+				SnapshotID:         "v0.1.0-snap",
+				LiveTrafficFiles:   bad.live,
+				StagedTrafficFiles: bad.staged,
+			}
+			if _, err := writeRestoreJournal(dirBadExt, jBad); err != nil {
+				t.Fatal(err)
+			}
+			if err := RecoverRestoreJournal(dirBadExt, nil); err == nil || !strings.Contains(err.Error(), "refusing to start") {
+				t.Fatalf("%s: expected refusal on non-whitelisted traffic file ext, got: %v", bad.name, err)
+			}
+			if !HasRestoreJournal(dirBadExt) {
+				t.Fatalf("%s: invalid journal must remain intact for operator inspection", bad.name)
+			}
 		}
 	})
 
@@ -450,13 +536,31 @@ func TestUpdaterApplyConditionalSnapshotRestoreAndErrorPropagation(t *testing.T)
 			wantServiceRestart: false,
 		},
 		{
-			name:               "requested_restore_fail_propagates_rollback_restore_error",
+			name:               "requested_restore_fail_unchanged_skips_rollback_and_restarts",
 			downgradeWithSnap:  true,
-			failPhase:          "requested_restore",
+			failPhase:          "requested_restore_unchanged",
+			failRollbackSnap:   true,
+			wantRestoreCalls:   1,
+			wantErrContains:    "simulated pre-commit snapshot failure",
+			wantServiceRestart: true,
+		},
+		{
+			name:               "requested_restore_fail_unknown_propagates_rollback_restore_error",
+			downgradeWithSnap:  true,
+			failPhase:          "requested_restore_unknown",
 			failRollbackSnap:   true,
 			wantRestoreCalls:   2,
 			wantErrContains:    "injected rollback restore error",
 			wantServiceRestart: false,
+		},
+		{
+			name:               "requested_restore_fail_committed_restores_pre_update_and_restarts",
+			downgradeWithSnap:  true,
+			failPhase:          "requested_restore_committed",
+			failRollbackSnap:   false,
+			wantRestoreCalls:   2,
+			wantErrContains:    "simulated post-commit cleanup failure",
+			wantServiceRestart: true,
 		},
 		{
 			name:               "new_version_start_fail_restores_data_and_restarts_old",
@@ -549,13 +653,20 @@ func TestUpdaterApplyConditionalSnapshotRestoreAndErrorPropagation(t *testing.T)
 			u.Now = func() time.Time { return time.Date(2026, 12, 15, 4, 0, 0, 0, time.UTC) }
 
 			restoreCalls := 0
-			u.restoreSnapshotFn = func(dir, sid string) error {
+			u.restoreSnapshotFn = func(dir, sid string) (RestoreOutcome, error) {
 				restoreCalls++
-				if tc.failPhase == "requested_restore" && restoreCalls == 1 {
-					return errors.New("simulated requested snapshot failure")
+				if restoreCalls == 1 {
+					switch tc.failPhase {
+					case "requested_restore_unchanged":
+						return RestoreDataUnchanged, errors.New("simulated pre-commit snapshot failure")
+					case "requested_restore_unknown":
+						return RestoreDataStateUnknown, errors.New("simulated unknown-state snapshot failure")
+					case "requested_restore_committed":
+						return RestoreDataCommitted, errors.New("simulated post-commit cleanup failure")
+					}
 				}
 				if tc.failRollbackSnap && ((tc.downgradeWithSnap && restoreCalls == 2) || (!tc.downgradeWithSnap && restoreCalls == 1)) {
-					return errors.New("injected rollback restore error")
+					return RestoreDataStateUnknown, errors.New("injected rollback restore error")
 				}
 				return restoreSnapshotLocked(dir, sid)
 			}
@@ -583,4 +694,248 @@ func TestUpdaterApplyConditionalSnapshotRestoreAndErrorPropagation(t *testing.T)
 			}
 		})
 	}
+}
+
+func TestOrphanPreRestoreBackupsRefuseRecoveryAndPreserveData(t *testing.T) {
+	t.Run("non_empty_pb_backup_without_journal_refuses_recovery_and_restore", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, 1, "snap-v1")
+		snap, err := CreateSnapshot(context.Background(), dataDir, "v0.1.0", time.Date(2026, 12, 15, 5, 0, 0, 0, time.UTC), func(string) (uint64, error) { return 1 << 30, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 模拟旧版本恢复中断：pb_data 移至 .pb_data.pre-restore 且无 journal。
+		pbBackup := filepath.Join(dataDir, ".pb_data.pre-restore")
+		if err := os.Rename(filepath.Join(dataDir, "pb_data"), pbBackup); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := RecoverRestoreJournal(dataDir, nil); err == nil || !strings.Contains(err.Error(), "refusing to start") {
+			t.Fatalf("expected RecoverRestoreJournal refusal on orphan .pb_data.pre-restore, got: %v", err)
+		}
+		if err := RestoreSnapshot(dataDir, snap.ID); err == nil {
+			t.Fatal("expected RestoreSnapshot to refuse when orphan .pb_data.pre-restore exists")
+		}
+		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+		binPath := filepath.Join(t.TempDir(), "ohmynet")
+		if err := os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", CurrentTrafficDBSchema, CurrentPBMigration, "", []byte("ohmynet-v0.2.0"))
+		mgr := &fakeServiceManager{}
+		u := newTestUpdater(t, pub, dataDir, binPath, mgr)
+		if _, err := u.Apply(context.Background(), ApplyOptions{FromDir: v2Dir, Version: "v0.2.0"}); err == nil {
+			t.Fatal("expected Updater.Apply to refuse when orphan .pb_data.pre-restore exists")
+		}
+		if len(mgr.snapshotEvents()) != 0 {
+			t.Fatalf("Updater.Apply should refuse before stopping service on orphan backup, events=%v", mgr.snapshotEvents())
+		}
+		if !fileExists(filepath.Join(pbBackup, "data.db")) {
+			t.Fatal("orphan .pb_data.pre-restore backup was deleted by RestoreSnapshot or Updater.Apply")
+		}
+		if fileExists(filepath.Join(dataDir, "pb_data")) {
+			t.Fatal("pb_data should not be auto-created on orphan backup refusal")
+		}
+	})
+
+	t.Run("non_empty_traffic_backup_without_journal_refuses_recovery", func(t *testing.T) {
+		dataDir := t.TempDir()
+		trafficBackup := filepath.Join(dataDir, ".traffic.pre-restore")
+		if err := os.MkdirAll(trafficBackup, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(trafficBackup, "traffic.db"), []byte("legacy-traffic"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := RecoverRestoreJournal(dataDir, nil); err == nil || !strings.Contains(err.Error(), "refusing to start") {
+			t.Fatalf("expected refusal on non-empty .traffic.pre-restore, got: %v", err)
+		}
+		if !fileExists(filepath.Join(trafficBackup, "traffic.db")) {
+			t.Fatal("orphan .traffic.pre-restore backup must be preserved")
+		}
+	})
+
+	t.Run("empty_traffic_backup_dir_without_journal_is_ignored", func(t *testing.T) {
+		dataDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dataDir, ".traffic.pre-restore"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := RecoverRestoreJournal(dataDir, nil); err != nil {
+			t.Fatalf("empty .traffic.pre-restore dir from pre-journal crash must not block startup, got: %v", err)
+		}
+	})
+}
+
+func TestUpdaterApplyUnchangedDataOnPreJournalRequestedRestoreFailure(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	dataDir := t.TempDir()
+	seedLabeledDatabases(t, dataDir, 1, "old-schema-1")
+	oldSnap, err := CreateSnapshot(context.Background(), dataDir, "v0.1.0", time.Date(2026, 12, 14, 1, 0, 0, 0, time.UTC), func(string) (uint64, error) { return 1 << 30, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 删除快照内的 pb_data，使恢复在写入 journal 之前失败（数据完全未动）。
+	if err := os.RemoveAll(filepath.Join(dataDir, SnapshotsDirName, oldSnap.ID, "pb_data")); err != nil {
+		t.Fatal(err)
+	}
+	seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "cur-v2")
+
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "ohmynet")
+	if err := os.WriteFile(binPath, []byte("ohmynet-current"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	releaseDir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.1.0", "linux_amd64", 1, CurrentPBMigration, "", []byte("ohmynet-v0.1.0"))
+	mgr := &fakeServiceManager{}
+	u := newTestUpdater(t, pub, dataDir, binPath, mgr)
+	u.CurrentVersion = "v0.2.0"
+
+	restoreCalls := 0
+	u.restoreSnapshotFn = func(dir, sid string) (RestoreOutcome, error) {
+		restoreCalls++
+		if restoreCalls == 2 {
+			return RestoreDataStateUnknown, errors.New("unexpected rollback restore on unchanged data")
+		}
+		return restoreSnapshotLocked(dir, sid)
+	}
+
+	_, applyErr := u.Apply(context.Background(), ApplyOptions{
+		FromDir:         releaseDir,
+		Version:         "v0.1.0",
+		AllowDowngrade:  true,
+		RestoreSnapshot: oldSnap.ID,
+	})
+	if applyErr == nil {
+		t.Fatal("expected Apply to fail on corrupt requested snapshot")
+	}
+	if restoreCalls != 1 {
+		t.Fatalf("expected only 1 restore attempt (skip rollback restore when data unchanged), got %d (err=%v)", restoreCalls, applyErr)
+	}
+	events := mgr.snapshotEvents()
+	if len(events) == 0 || events[len(events)-1] != "start" {
+		t.Fatalf("expected original service restarted when data was unchanged, events=%v", events)
+	}
+}
+
+func TestRestoreJournalTempCleanupAndCommittedFsyncFailureSemantics(t *testing.T) {
+	t.Cleanup(func() {
+		afterJournalRenameSyncHook = nil
+	})
+
+	t.Run("removes_stale_journal_tmp_on_recovery", func(t *testing.T) {
+		dataDir := t.TempDir()
+		tmpPath := filepath.Join(dataDir, restoreJournalTmpFileName)
+		if err := os.WriteFile(tmpPath, []byte(`{"partial":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := RecoverRestoreJournal(dataDir, nil); err != nil {
+			t.Fatalf("RecoverRestoreJournal failed: %v", err)
+		}
+		if fileExists(tmpPath) {
+			t.Fatal("stale .restore-journal.json.tmp should be removed during recovery")
+		}
+	})
+
+	t.Run("committed_journal_rename_ok_then_fsync_fail_reports_committed_without_rollback", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLabeledDatabases(t, dataDir, 1, "target-new")
+		snap, err := CreateSnapshot(context.Background(), dataDir, "v0.1.0", time.Date(2026, 12, 15, 6, 0, 0, 0, time.UTC), func(string) (uint64, error) { return 1 << 30, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedLabeledDatabases(t, dataDir, 2, "before-old")
+
+		syncErr := errors.New("injected post-rename dir fsync failure")
+		afterJournalRenameSyncHook = func(state string) error {
+			if state == restoreStateCommitted {
+				return syncErr
+			}
+			return nil
+		}
+		outcome, err := restoreSnapshotLocked(dataDir, snap.ID)
+		afterJournalRenameSyncHook = nil
+
+		if !errors.Is(err, syncErr) {
+			t.Fatalf("expected injected fsync error, got: %v", err)
+		}
+		if outcome != RestoreDataCommitted {
+			t.Fatalf("outcome = %v, want RestoreDataCommitted", outcome)
+		}
+		// 已提交的目标库不得被回滚，且 committed journal 保持待清理状态。
+		gotTraffic, gotPB := readDatabaseLabels(t, dataDir)
+		if gotTraffic != "target-new" || gotPB != "target-new" {
+			t.Fatalf("committed databases must not be rolled back; got traffic=%q pb=%q", gotTraffic, gotPB)
+		}
+		if !HasRestoreJournal(dataDir) {
+			t.Fatal("expected committed journal to remain for post-commit cleanup")
+		}
+		if err := RecoverRestoreJournal(dataDir, nil); err != nil {
+			t.Fatalf("subsequent recovery should finish post-commit cleanup: %v", err)
+		}
+		if HasRestoreJournal(dataDir) {
+			t.Fatal("committed journal should be cleaned up after recovery")
+		}
+		gotTraffic, gotPB = readDatabaseLabels(t, dataDir)
+		if gotTraffic != "target-new" || gotPB != "target-new" {
+			t.Fatalf("databases after cleanup recovery = (%q, %q), want target-new", gotTraffic, gotPB)
+		}
+	})
+}
+
+func TestUpdaterRollbackUsesIndependentStepTimeouts(t *testing.T) {
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	dataDir := t.TempDir()
+	seedLabeledDatabases(t, dataDir, CurrentTrafficDBSchema, "v1")
+	snap, err := CreateSnapshot(context.Background(), dataDir, "v0.1.0", time.Date(2026, 12, 15, 7, 0, 0, 0, time.UTC), func(string) (uint64, error) { return 1 << 30, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(t.TempDir(), "ohmynet")
+	prevBinPath := binPath + ".prev"
+	if err := os.WriteFile(binPath, []byte("new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prevBinPath, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 让 Stop 耗尽自身的 RollbackStopTimeout，验证随后的锁等待与 Start 各自获得全新超时预算而非立即 DeadlineExceeded。
+	var startCtxErr error
+	mgr := &timeoutCheckingServiceMgr{
+		onStop: func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		onStart: func(ctx context.Context) error {
+			startCtxErr = ctx.Err()
+			return nil
+		},
+	}
+	u := newTestUpdater(t, pub, dataDir, binPath, mgr)
+	u.RollbackStopTimeout = 40 * time.Millisecond
+	u.DataLockTimeout = 200 * time.Millisecond
+	u.RollbackStartTimeout = 200 * time.Millisecond
+
+	rbErr := u.rollback(true, prevBinPath, snap.ID, true, true)
+	if rbErr == nil || !strings.Contains(rbErr.Error(), "stop failed service") {
+		t.Fatalf("expected stop timeout error to be recorded, got: %v", rbErr)
+	}
+	if strings.Contains(rbErr.Error(), "acquire data directory lock") {
+		t.Fatalf("lock acquisition should not fail due to exhausted stop context: %v", rbErr)
+	}
+	if startCtxErr != nil {
+		t.Fatalf("Start received an already-expired context from Stop: %v", startCtxErr)
+	}
+}
+
+type timeoutCheckingServiceMgr struct {
+	onStop  func(context.Context) error
+	onStart func(context.Context) error
+}
+
+func (m *timeoutCheckingServiceMgr) IsActive(context.Context) (bool, error) { return true, nil }
+func (m *timeoutCheckingServiceMgr) Stop(ctx context.Context) error         { return m.onStop(ctx) }
+func (m *timeoutCheckingServiceMgr) Start(ctx context.Context) error        { return m.onStart(ctx) }
+func (m *timeoutCheckingServiceMgr) HealthCheck(context.Context, string, time.Duration) error {
+	return nil
 }

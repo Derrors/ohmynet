@@ -1,6 +1,8 @@
 package redact_test
 
 import (
+	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 
@@ -93,4 +95,85 @@ func TestSanitizeDisplayStringStripsControlCharsAndCapsLength(t *testing.T) {
 	if len([]rune(capped)) != 64 {
 		t.Fatalf("expected 64 runes, got %d", len([]rune(capped)))
 	}
+}
+
+func TestAuditDetailWithKeyHandlesUnserializableValuesWithoutLeakingPlaintext(t *testing.T) {
+	key := redact.DeriveHMACKey([]byte("0123456789abcdef0123456789abcdef"), redact.DomainProxyPreview)
+
+	type badStruct struct {
+		Ratio    float64 `json:"ratio"`
+		Password string  `json:"password"`
+	}
+
+	t.Run("nan_inf_chan_func_and_bad_struct_do_not_leak_sibling_secrets", func(t *testing.T) {
+		detail := map[string]any{
+			"loss_ratio": math.NaN(),
+			"provider": map[string]any{
+				"name":     "example-provider",
+				"password": "hunter2-plain",
+			},
+			"nested": map[string]any{
+				"inf":    math.Inf(1),
+				"secret": "SENTINEL_NESTED_SECRET_302",
+				"items": []any{
+					map[string]any{"token": "SENTINEL_SLICE_TOKEN_303"},
+					make(chan int),
+				},
+			},
+			"bad_struct": badStruct{
+				Ratio:    math.NaN(),
+				Password: "SENTINEL_STRUCT_SECRET_304",
+			},
+			"fn": func() {},
+		}
+
+		got := redact.AuditDetailWithKey(key, detail)
+		raw, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("sanitized detail must be JSON-marshalable: %v", err)
+		}
+		encoded := string(raw)
+
+		for _, sentinel := range []string{
+			"hunter2-plain",
+			"SENTINEL_NESTED_SECRET_302",
+			"SENTINEL_SLICE_TOKEN_303",
+			"SENTINEL_STRUCT_SECRET_304",
+		} {
+			if strings.Contains(encoded, sentinel) {
+				t.Errorf("sentinel %q leaked in sanitized audit detail: %s", sentinel, encoded)
+			}
+		}
+
+		prov, ok := got["provider"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected provider to remain a structured map, got %T (%v)", got["provider"], got["provider"])
+		}
+		if prov["name"] != "example-provider" {
+			t.Fatalf("expected provider.name preserved, got %v", prov["name"])
+		}
+		if pw, _ := prov["password"].(string); !strings.HasPrefix(pw, "«redacted:") {
+			t.Fatalf("expected provider.password to be HMAC redacted, got %v", prov["password"])
+		}
+	})
+
+	t.Run("cyclic_map_does_not_stack_overflow_or_leak_secrets", func(t *testing.T) {
+		cyclic := map[string]any{"password": "SENTINEL_CYCLE_PASS_301"}
+		cyclic["self"] = cyclic
+
+		got := redact.AuditDetailWithKey(key, map[string]any{
+			"cyclic": cyclic,
+			"ok":     "kept",
+		})
+		raw, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("sanitized detail must be JSON-marshalable: %v", err)
+		}
+		if strings.Contains(string(raw), "SENTINEL_CYCLE_PASS_301") {
+			t.Fatalf("cyclic secret leaked: %s", string(raw))
+		}
+		if got["ok"] != "kept" {
+			t.Fatalf("expected sibling field preserved, got %v", got["ok"])
+		}
+	})
 }
