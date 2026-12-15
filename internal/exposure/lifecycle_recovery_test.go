@@ -2,9 +2,11 @@ package exposure_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -691,4 +693,310 @@ func TestStartupRecoveryNonBlockingAllowsHTTPRequestsAndSharesExposureLock(t *te
 	if err != nil || gotExp.Status != exposure.StatusDisabled || gotExp.Enabled {
 		t.Fatalf("expected exposure disabled after async recovery, got %+v err=%v", gotExp, err)
 	}
+}
+
+// TestStaleInterruptedStateClearedOnNewApplyAndFinishedJobsNeverOverwritten 验证：
+// 1. disable 正常停止中断 → 重启补偿失败保持 interrupted（原任务记录不被改写，新增 startup_recovery 记录）；
+// 2. 用户随后发起新 apply 并因 DNS 500 普通失败（非中断）：必须清空旧 interrupted 状态；
+// 3. 再次重启时，启动恢复不得触碰或改写该条普通失败的 apply 任务（真实错误与结果必须保留）。
+func TestStaleInterruptedStateClearedOnNewApplyAndFinishedJobsNeverOverwritten(t *testing.T) {
+	ctx := context.Background()
+	env := newExposureTestEnv(t)
+
+	provID := env.seedFakeDNSProvider(t, "stale-dns", []string{"example.com"})
+	accID := env.seedACMEAccount(t)
+	frpID, _ := env.seedFRPServer(t, "stale-frp", "tok-stale", true)
+	svc, err := env.expSvc.CreateService(ctx, "admin", "127.0.0.1", exposure.ServiceInput{
+		Name: "stale-svc", Scheme: "http", Host: "192.168.1.96", Port: 8080,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp, err := env.expSvc.CreateExposure(ctx, "admin", "127.0.0.1", exposure.ExposureInput{
+		Service: svc.ID, Hostname: "stale-state.example.com", Strategy: exposure.StrategyFRP,
+		TLSMode: exposure.TLSModeACME, Access: exposure.AccessPublic, FRPServer: frpID,
+		FRPPublicIPv4: "198.51.100.10", FRPVhostHTTPSPort: intPtr(8443), DNSProvider: provID, ACMEAccount: accID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevApply, err := env.expSvc.PreviewPlan(ctx, "admin", exp.ID, exposure.PlanActionApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j := env.applyAndWait(t, exp.ID, prevApply.PlanID, false); j.Status != exposure.JobStatusSucceeded {
+		t.Fatalf("initial apply failed: %+v", j)
+	}
+
+	// Step 1: disable 在正常 Stop 时被打断，产出已结束的 interrupted 任务。
+	env.expSvc.Start(ctx)
+	if err := env.expSvc.WaitStartupRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 1)
+	origTunnel := env.tunnelMod.inner
+	env.tunnelMod.inner = &ctxBlockingModule{StepApplier: origTunnel, entered: entered}
+	prevDis, err := env.expSvc.PreviewPlan(ctx, "admin", exp.ID, exposure.PlanActionDisable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acceptedDis, err := env.expSvc.ApplyPlan(ctx, "admin", "127.0.0.1", exp.ID, prevDis.PlanID, exposure.ApplyRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for disable tunnel step")
+	}
+	env.expSvc.Stop()
+	env.tunnelMod.inner = origTunnel
+
+	disJobBeforeRetry, err := env.expSvc.GetJob(acceptedDis.JobID)
+	if err != nil || disJobBeforeRetry.RecoveryState != exposure.RecoveryStateInterrupted {
+		t.Fatalf("expected disable job interrupted after Stop, got %+v err=%v", disJobBeforeRetry, err)
+	}
+	origDisErr := disJobBeforeRetry.Error
+	origDisPlanID := ""
+	if disJobBeforeRetry.Result != nil {
+		origDisPlanID = disJobBeforeRetry.Result.PlanID
+	}
+
+	// Step 2: 重启后续做仍失败（tunnel 返回错误），保持 interrupted，且绝不能改写原已结束的 disable 任务记录。
+	env.tunnelMod.inner = &failingApplyModule{
+		StepApplier: origTunnel,
+		err:         errors.New("tunnel unreachable during startup retry"),
+	}
+	env.expSvc.Start(ctx)
+	if err := env.expSvc.WaitStartupRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	env.tunnelMod.inner = origTunnel
+
+	disJobAfterRetry, err := env.expSvc.GetJob(acceptedDis.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disJobAfterRetry.Error != origDisErr {
+		t.Fatalf("finished interrupted disable job was overwritten by startup retry: got error=%q want %q", disJobAfterRetry.Error, origDisErr)
+	}
+	if disJobAfterRetry.Result == nil || disJobAfterRetry.Result.PlanID != origDisPlanID {
+		t.Fatalf("finished interrupted disable job result_json was replaced: got plan=%+v want %q", disJobAfterRetry.Result, origDisPlanID)
+	}
+	gotExpAfterStep2, err := env.expSvc.GetExposure(ctx, exp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotExpAfterStep2.StatusDetail == nil || gotExpAfterStep2.StatusDetail.RecoveryState != exposure.RecoveryStateInterrupted {
+		t.Fatalf("expected exposure to remain interrupted after failed retry, got %+v", gotExpAfterStep2.StatusDetail)
+	}
+	// Step 2 应新增独立的 startup_recovery 任务记录，而不是覆盖原已结束的 disable 任务。
+	jobsAfterStep2, err := env.expSvc.ListJobs(exp.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundStartupRec := false
+	for _, j := range jobsAfterStep2 {
+		if j.Action == exposure.PlanActionStartupRecovery && j.Status == exposure.JobStatusFailed && j.RecoveryState == exposure.RecoveryStateInterrupted {
+			foundStartupRec = true
+			break
+		}
+	}
+	if !foundStartupRec {
+		t.Fatalf("expected a separate startup_recovery job record after retry, got %+v", jobsAfterStep2)
+	}
+
+	// Step 3: 用户重新发起 apply，因 DNS 服务商返回 500 普通失败（非中断）。
+	origDNS := env.ddnsMod.inner
+	env.ddnsMod.inner = &failingApplyModule{
+		StepApplier: origDNS,
+		err:         errors.New("dns provider returned HTTP 500"),
+	}
+	defer func() { env.ddnsMod.inner = origDNS }()
+
+	prevReapply, err := env.expSvc.PreviewPlan(ctx, "admin", exp.ID, exposure.PlanActionApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failedApplyJob := env.applyAndWait(t, exp.ID, prevReapply.PlanID, false)
+	if failedApplyJob.Status != exposure.JobStatusFailed || !strings.Contains(failedApplyJob.Error, "HTTP 500") {
+		t.Fatalf("expected apply job to fail with HTTP 500, got %+v", failedApplyJob)
+	}
+	if failedApplyJob.RecoveryState != "" {
+		t.Fatalf("normal failed apply must have empty recovery_state, got %q", failedApplyJob.RecoveryState)
+	}
+	gotExpAfterFail, err := env.expSvc.GetExposure(ctx, exp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotExpAfterFail.StatusDetail != nil && gotExpAfterFail.StatusDetail.RecoveryState != "" {
+		t.Fatalf("stale recovery_state was NOT cleared by new apply job: got %q", gotExpAfterFail.StatusDetail.RecoveryState)
+	}
+	env.expSvc.Stop()
+
+	// Step 4: 再次重启后，该普通失败的 apply 任务绝不能被改写为 interrupted_manual_reconcile。
+	env.expSvc.Start(ctx)
+	if err := env.expSvc.WaitStartupRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	env.expSvc.Stop()
+
+	jobAfterRestart, err := env.expSvc.GetJob(failedApplyJob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jobAfterRestart.RecoveryState != "" {
+		t.Fatalf("startup recovery rewrote unrelated failed apply job recovery_state to %q", jobAfterRestart.RecoveryState)
+	}
+	if !strings.Contains(jobAfterRestart.Error, "HTTP 500") {
+		t.Fatalf("startup recovery lost original HTTP 500 error: got %q", jobAfterRestart.Error)
+	}
+
+	// 额外防御验证：即使历史遗留库中 status_detail 仍残留旧 recovery_state=interrupted，
+	// 只要最新业务任务是非中断态的已结束任务，重启时也只清理旧标记而不改写该任务。
+	expRecStale, err := env.app.FindRecordById(migrations.CollectionExposures, exp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expRecStale.Set("status_detail", `{"applied_hostname":"stale-state.example.com","recovery_state":"interrupted","needs_replan":"interrupted_apply"}`)
+	if err := env.app.Save(expRecStale); err != nil {
+		t.Fatal(err)
+	}
+	env.expSvc.Start(ctx)
+	if err := env.expSvc.WaitStartupRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	env.expSvc.Stop()
+
+	jobAfterLegacyClean, err := env.expSvc.GetJob(failedApplyJob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jobAfterLegacyClean.RecoveryState != "" || !strings.Contains(jobAfterLegacyClean.Error, "HTTP 500") {
+		t.Fatalf("startup recovery must not overwrite newer non-interrupted job even with legacy stale detail: got %+v", jobAfterLegacyClean)
+	}
+	expAfterLegacyClean, err := env.expSvc.GetExposure(ctx, exp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expAfterLegacyClean.StatusDetail != nil && expAfterLegacyClean.StatusDetail.RecoveryState != "" {
+		t.Fatalf("expected legacy stale recovery_state cleared, got %+v", expAfterLegacyClean.StatusDetail)
+	}
+}
+
+// TestContractionApplyTimeoutRollsBackAndIsNotInterrupted 验证：
+// 收缩任务（delete/disable）遇到单纯的 applyTimeout 超时（进程未停止，lifeCtx 未取消）时，
+// 按普通失败处理：Executor 逆序回滚已删除步骤，且不得标记 recovery_state="interrupted"。
+func TestContractionApplyTimeoutRollsBackAndIsNotInterrupted(t *testing.T) {
+	ctx := context.Background()
+	env := newExposureTestEnv(t)
+
+	// 构造极短 ApplyTimeout（200ms）的服务实例，验证纯超时与进程停机取消的差异。
+	shortSvc, err := exposure.NewService(exposure.ServiceConfig{
+		App:           env.app,
+		Reconciler:    env.reconciler,
+		Audit:         env.auditSvc,
+		Secrets:       env.secretSvc,
+		Devices:       env.deviceSvc,
+		DDNS:          env.ddnsSvc,
+		ACME:          env.acmeSvc,
+		Ingress:       env.ingressSvc,
+		Tunnel:        env.tunnelWrap,
+		Agent:         env.agentStub,
+		Netdiag:       env.netdiag,
+		MihomoManaged: env.mihomo,
+		PlanTTL:       10 * time.Minute,
+		ApplyTimeout:  200 * time.Millisecond,
+		Now:           env.nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(shortSvc.Stop)
+
+	provID := env.seedFakeDNSProvider(t, "to-dns", []string{"example.com"})
+	accID := env.seedACMEAccount(t)
+	frpID, _ := env.seedFRPServer(t, "to-frp", "tok-to", true)
+	svc, err := shortSvc.CreateService(ctx, "admin", "127.0.0.1", exposure.ServiceInput{
+		Name: "to-svc", Scheme: "http", Host: "192.168.1.97", Port: 8080,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp, err := shortSvc.CreateExposure(ctx, "admin", "127.0.0.1", exposure.ExposureInput{
+		Service: svc.ID, Hostname: "timeout-del.example.com", Strategy: exposure.StrategyFRP,
+		TLSMode: exposure.TLSModeACME, Access: exposure.AccessPublic, FRPServer: frpID,
+		FRPPublicIPv4: "198.51.100.10", FRPVhostHTTPSPort: intPtr(8443), DNSProvider: provID, ACMEAccount: accID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 用默认超时的 env.expSvc 完成初始 apply，确保建库快速稳定。
+	prevApply, err := env.expSvc.PreviewPlan(ctx, "admin", exp.ID, exposure.PlanActionApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j := env.applyAndWait(t, exp.ID, prevApply.PlanID, false); j.Status != exposure.JobStatusSucceeded {
+		t.Fatalf("initial apply failed: %+v", j)
+	}
+
+	shortSvc.Start(ctx)
+	if err := shortSvc.WaitStartupRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	origTunnel := env.tunnelMod.inner
+	env.tunnelMod.inner = &ctxBlockingModule{StepApplier: origTunnel, entered: make(chan struct{}, 1)}
+	defer func() { env.tunnelMod.inner = origTunnel }()
+
+	prevDel, err := shortSvc.PreviewPlan(ctx, "admin", exp.ID, exposure.PlanActionDelete)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := shortSvc.ApplyPlan(ctx, "admin", "127.0.0.1", exp.ID, prevDel.PlanID, exposure.ApplyRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	var job *exposure.JobDTO
+	for time.Now().Before(deadline) {
+		j, jErr := shortSvc.GetJob(accepted.JobID)
+		if jErr != nil {
+			t.Fatal(jErr)
+		}
+		if j.Status != exposure.JobStatusRunning {
+			job = j
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if job == nil {
+		t.Fatal("timed out waiting for shortSvc delete job")
+	}
+	if job.Status != exposure.JobStatusFailed {
+		t.Fatalf("expected delete job to fail on applyTimeout, got %+v", job)
+	}
+	if job.RecoveryState != "" {
+		t.Fatalf("pure applyTimeout must NOT mark contraction job interrupted, got recovery_state=%q", job.RecoveryState)
+	}
+	// 第一步被删除的 DNS 记录应被 Executor 正常逆序回滚恢复。
+	if recs, err := env.ddnsSvc.ListOwned(exposure.OwnerKey(exp.ID)); err != nil || len(recs) != 1 {
+		t.Fatalf("expected DNS record rolled back after pure applyTimeout, got %d (err=%v)", len(recs), err)
+	}
+	gotExp, err := shortSvc.GetExposure(ctx, exp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotExp.StatusDetail != nil && gotExp.StatusDetail.RecoveryState != "" {
+		t.Fatalf("pure applyTimeout must NOT set exposure recovery_state, got %q", gotExp.StatusDetail.RecoveryState)
+	}
+}
+
+type failingApplyModule struct {
+	reconcile.StepApplier
+	err error
+}
+
+func (m *failingApplyModule) ApplyChange(context.Context, reconcile.Change) error {
+	return m.err
 }

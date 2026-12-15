@@ -12,6 +12,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/ddns"
+	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/migrations"
 
@@ -197,6 +198,17 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, exposureID, planID s
 	prevStatus := expRec.GetString("status")
 	hostname := expRec.GetString("hostname")
 	mihomoLink := expRec.GetBool("mihomo_link")
+	// 新任务开始时立即清除旧的恢复状态，避免后续普通失败或重启误将该 Exposure 当作遗留中断继续恢复。
+	if curDetail := decodeStatusDetail(expRec.GetString("status_detail")); curDetail != nil &&
+		(curDetail.RecoveryState != "" || curDetail.RecoveryHintCode != "" || curDetail.InterruptedAction != "" || curDetail.NeedsReplan == "interrupted_apply") {
+		curDetail.RecoveryState = ""
+		curDetail.RecoveryHintCode = ""
+		curDetail.InterruptedAction = ""
+		if curDetail.NeedsReplan == "interrupted_apply" {
+			curDetail.NeedsReplan = ""
+		}
+		expRec.Set("status_detail", encodeJSON(curDetail))
+	}
 	expRec.Set("status", StatusApplying)
 	expRec.Set("last_error", "")
 	if err := s.app.Save(expRec); err != nil {
@@ -247,7 +259,11 @@ func (s *Service) runApplyJob(
 	owner := OwnerKey(exposureID)
 	contraction := isContractionAction(pending.action)
 	execOpts := reconcile.ExecuteOptions{
-		SkipRollbackOnCancel: contraction,
+		// 仅在进程停机/取消（lifeCtx 已取消）中止收缩任务时跳过回滚；
+		// 单纯的 applyTimeout 超时或模块报错不属于停机中断，必须由 Executor 正常逆序回滚。
+		SkipRollbackWhen: func() bool {
+			return contraction && lifeCtx != nil && lifeCtx.Err() != nil
+		},
 	}
 	res, execErr := s.reconciler.ExecuteWithOptions(ctx, actor, plan, execOpts)
 
@@ -266,10 +282,11 @@ func (s *Service) runApplyJob(
 
 	if execErr != nil {
 		errMsg := truncateErr(execErr.Error())
-		// 直接以生命周期上下文状态判定关停取消，避免依赖模块以 %v 包装错误时丢失 recovery_state。
+		// 仅以生命周期上下文状态判定进程关停中断（单纯 applyTimeout 超时不视作中断），
+		// 同时避免依赖模块以 %v 包装错误时丢失 recovery_state。
 		shutdownCanceled := lifeCtx != nil && lifeCtx.Err() != nil
 		recoveryState := ""
-		if contraction && (shutdownCanceled || ctx.Err() != nil) {
+		if contraction && shutdownCanceled {
 			recoveryState = RecoveryStateInterrupted
 		} else if shutdownCanceled {
 			if res != nil && len(res.ManualActions) > 0 {
@@ -283,23 +300,31 @@ func (s *Service) runApplyJob(
 			if detail == nil {
 				detail = &ExposureStatusDetail{}
 			}
-			if recoveryState != "" {
-				detail.RecoveryState = recoveryState
+			// 无论本次是否为中断，都显式覆盖恢复字段，确保普通失败彻底清掉旧的恢复状态。
+			detail.RecoveryState = recoveryState
+			detail.RecoveryHintCode = ""
+			if recoveryState == RecoveryStateInterrupted || recoveryState == RecoveryStateCompensationFailed {
+				detail.InterruptedAction = pending.action
+			} else {
+				detail.InterruptedAction = ""
 			}
 			if svcChanged && !contraction {
 				freshExp.Set("status", StatusPending)
 				detail.NeedsReplan = "service_changed"
 			} else if prevStatus == StatusDisabled && pending.action == PlanActionDisable && recoveryState == "" {
 				freshExp.Set("status", StatusDisabled)
+				if detail.NeedsReplan == "interrupted_apply" {
+					detail.NeedsReplan = ""
+				}
 			} else {
 				freshExp.Set("status", StatusError)
 				if recoveryState != "" {
 					detail.NeedsReplan = "interrupted_apply"
+				} else if detail.NeedsReplan == "interrupted_apply" {
+					detail.NeedsReplan = ""
 				}
 			}
-			if svcChanged || recoveryState != "" {
-				freshExp.Set("status_detail", encodeJSON(detail))
-			}
+			freshExp.Set("status_detail", encodeJSON(detail))
 			freshExp.Set("last_error", errMsg)
 			_ = s.app.Save(freshExp)
 		}
@@ -397,6 +422,8 @@ func (s *Service) runApplyJob(
 			detail.ReusedCertID = pending.reusedCertID
 			detail.MihomoSyncError = mihomoSyncNote
 			detail.RecoveryState = ""
+			detail.RecoveryHintCode = ""
+			detail.InterruptedAction = ""
 			if pending.resolvedStrategy == StrategyPortForward && s.portMappings != nil {
 				if pmDTO, pmErr := s.portMappings.GetOwnedPortMapping(ctx, owner); pmErr == nil && pmDTO != nil {
 					detail.PortMapping = portMappingDTOToHealth(pmDTO)
@@ -541,6 +568,38 @@ func (s *Service) finalizeJobRecord(jobID, status string, res *reconcile.Result,
 	_ = s.app.Save(rec)
 }
 
+func (s *Service) recordStartupRecoveryJob(exposureID, planID, status string, res *reconcile.Result, recoveryState, errMsg, startedAt, finishedAt string) {
+	jobCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
+	if err != nil {
+		return
+	}
+	if strings.TrimSpace(planID) == "" {
+		planID = newRandomID("exprec_")
+	}
+	rec := core.NewRecord(jobCol)
+	rec.Set("exposure", exposureID)
+	rec.Set("plan_id", planID)
+	rec.Set("action", PlanActionStartupRecovery)
+	rec.Set("status", status)
+	rec.Set("result_json", encodeJobResult(res, recoveryState))
+	rec.Set("error", errMsg)
+	rec.Set("actor", SystemActorExposure)
+	rec.Set("started_at", startedAt)
+	rec.Set("finished_at", finishedAt)
+	_ = s.app.Save(rec)
+}
+
+func isPortMappingDisabledError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, device.ErrPortMappingDisabled) {
+		return true
+	}
+	var pmErr *device.PortMappingError
+	return errors.As(err, &pmErr) && pmErr != nil && pmErr.ReasonCode == device.ReasonPortMappingDisabled
+}
+
 // GetJob 返回单个异步 Apply 任务状态与执行结果（D7）。
 func (s *Service) GetJob(jobID string) (*JobDTO, error) {
 	rec, err := s.app.FindRecordById(migrations.CollectionExposureJobs, strings.TrimSpace(jobID))
@@ -652,21 +711,28 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 		return false
 	}
 
-	nowStr := s.now().UTC().Format(time.RFC3339)
+	startedStr := s.now().UTC().Format(time.RFC3339)
 
-	// 在锁内重新加载该 Exposure 的 running 任务与最新历史任务。
+	// 在锁内重新加载该 Exposure 的 running 任务与最近一条非启动恢复任务。
 	var runningJobs []*core.Record
-	var latestJobs []*core.Record
+	var latestNonRecoveryJobs []*core.Record
 	if jobCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs); err == nil {
 		_ = s.app.RecordQuery(jobCol).
 			Where(dbx.HashExp{"exposure": expID, "status": JobStatusRunning}).
 			OrderBy("created DESC", "rowid DESC").
 			All(&runningJobs)
 		_ = s.app.RecordQuery(jobCol).
-			Where(dbx.HashExp{"exposure": expID}).
+			Where(dbx.And(
+				dbx.HashExp{"exposure": expID},
+				dbx.Not(dbx.HashExp{"action": PlanActionStartupRecovery}),
+			)).
 			OrderBy("created DESC", "rowid DESC").
-			Limit(5).
-			All(&latestJobs)
+			Limit(1).
+			All(&latestNonRecoveryJobs)
+	}
+	var latestNonRecoveryJob *core.Record
+	if len(latestNonRecoveryJobs) > 0 {
+		latestNonRecoveryJob = latestNonRecoveryJobs[0]
 	}
 
 	var expRec *core.Record
@@ -688,8 +754,9 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 				Code:   "exposure.interrupted_manual_reconcile",
 			}},
 		}
+		finishedStr := s.now().UTC().Format(time.RFC3339)
 		for _, j := range runningJobs {
-			s.finalizeJobRecord(j.Id, JobStatusFailed, res, RecoveryStateManualReconcile, msg, nowStr)
+			s.finalizeJobRecord(j.Id, JobStatusFailed, res, RecoveryStateManualReconcile, msg, finishedStr)
 		}
 		return false
 	}
@@ -698,20 +765,59 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 	if detail == nil {
 		detail = &ExposureStatusDetail{}
 	}
+	hasRunning := len(runningJobs) > 0
+	isApplying := expRec.GetString("status") == StatusApplying
 	needsRetryInterrupted := detail.RecoveryState == RecoveryStateInterrupted || detail.RecoveryState == RecoveryStateCompensationFailed
-	if len(runningJobs) == 0 && expRec.GetString("status") != StatusApplying && !needsRetryInterrupted {
-		// 已被并发用户操作处理完毕，直接跳过。
-		return false
+	if !hasRunning && !isApplying {
+		if !needsRetryInterrupted {
+			// 已被并发用户操作处理完毕，直接跳过。
+			return false
+		}
+		// 仅恢复“确实处于中断态”的任务：若最近一条业务任务已正常结束（非中断态），
+		// 说明 Exposure 上的旧 recovery_state 已过时，清理旧标记但不触碰任何已结束任务记录。
+		if latestNonRecoveryJob != nil {
+			latestDTO := jobRecordToDTO(latestNonRecoveryJob)
+			if latestDTO.Status != JobStatusRunning &&
+				latestDTO.RecoveryState != RecoveryStateInterrupted &&
+				latestDTO.RecoveryState != RecoveryStateCompensationFailed {
+				detail.RecoveryState = ""
+				detail.RecoveryHintCode = ""
+				detail.InterruptedAction = ""
+				if detail.NeedsReplan == "interrupted_apply" {
+					detail.NeedsReplan = ""
+				}
+				expRec.Set("status_detail", encodeJSON(detail))
+				_ = s.app.Save(expRec)
+				return false
+			}
+		}
 	}
 
-	// 定位本次恢复对应的任务记录与动作方向。
-	jobsToUpdate := runningJobs
+	// 定位本次恢复对应的原始动作方向：优先取崩溃遗留的 running 任务，其次取持久化记录的 interrupted_action，最后回退到最近一条业务任务。
 	action := ""
-	if len(runningJobs) > 0 {
+	if hasRunning {
 		action = strings.TrimSpace(runningJobs[0].GetString("action"))
-	} else if len(latestJobs) > 0 {
-		action = strings.TrimSpace(latestJobs[0].GetString("action"))
-		jobsToUpdate = latestJobs[:1]
+	} else if strings.TrimSpace(detail.InterruptedAction) != "" {
+		action = strings.TrimSpace(detail.InterruptedAction)
+	} else if latestNonRecoveryJob != nil {
+		action = strings.TrimSpace(latestNonRecoveryJob.GetString("action"))
+	}
+
+	// 仅对崩溃时仍处于 running（从未结束）的任务调用 finalizeJobRecord；
+	// 已结束的任务记录绝不改写，而是新增一条 action=startup_recovery 的独立任务记录，保留原错误与原步骤结果。
+	recordRecoveryOutcome := func(recoveryJobStatus string, res *reconcile.Result, recoveryState, runningJobErr, recoveryJobErr string) {
+		finishedStr := s.now().UTC().Format(time.RFC3339)
+		if hasRunning {
+			for _, j := range runningJobs {
+				s.finalizeJobRecord(j.Id, JobStatusFailed, res, recoveryState, runningJobErr, finishedStr)
+			}
+			return
+		}
+		planID := ""
+		if res != nil {
+			planID = strings.TrimSpace(res.PlanID)
+		}
+		s.recordStartupRecoveryJob(expRec.Id, planID, recoveryJobStatus, res, recoveryState, recoveryJobErr, startedStr, finishedStr)
 	}
 
 	wasNeverLive := strings.TrimSpace(detail.AppliedHostname) == ""
@@ -734,12 +840,50 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 		}
 		compRes, compErr := s.compensateInterruptedExposure(expCtx, expRec, teardownAction)
 		if compErr != nil {
+			if isPortMappingDisabledError(compErr) {
+				const pmDisabledMsg = "interrupted teardown paused because UPnP port mapping is disabled; re-enable UPnP port mapping and re-run disable/delete, or manually remove the router mapping and temporarily re-enable the switch to finish local cleanup"
+				detail.RecoveryState = RecoveryStateManualReconcile
+				detail.RecoveryHintCode = RecoveryHintPortMappingDisabled
+				detail.InterruptedAction = ""
+				detail.NeedsReplan = "interrupted_apply"
+				expRec.Set("status", StatusError)
+				expRec.Set("last_error", pmDisabledMsg)
+				expRec.Set("status_detail", encodeJSON(detail))
+				if saveErr := s.app.Save(expRec); saveErr != nil {
+					s.logger.Warn("failed to save exposure after port-mapping-disabled startup recovery pause", "exposure_id", expRec.Id, "error", saveErr)
+				}
+				if compRes == nil {
+					compRes = &reconcile.Result{}
+				}
+				compRes.ManualActions = append(compRes.ManualActions, reconcile.ManualAction{
+					Change: reconcile.Change{Module: ModuleName, Target: owner},
+					Reason: pmDisabledMsg,
+					Code:   "exposure.port_mapping_disabled_manual_teardown",
+				})
+				recordRecoveryOutcome(JobStatusFailed, compRes, RecoveryStateManualReconcile, pmDisabledMsg, pmDisabledMsg)
+				s.recordAudit(auditCtx, audit.Event{
+					Actor:  audit.SystemActor(ModuleName),
+					Action: "exposure.startup_recover",
+					Target: expRec.Id,
+					Result: audit.ResultError,
+					Detail: map[string]any{
+						"action":             action,
+						"recovery_state":     RecoveryStateManualReconcile,
+						"recovery_hint_code": RecoveryHintPortMappingDisabled,
+						"error":              pmDisabledMsg,
+					},
+				})
+				return false
+			}
+
 			errMsg := truncateErr("interrupted exposure teardown did not complete on startup (deleted resources were kept deleted; will retry on next startup): " + compErr.Error())
 			failState := RecoveryStateCompensationFailed
 			if contraction {
 				failState = RecoveryStateInterrupted
 			}
 			detail.RecoveryState = failState
+			detail.RecoveryHintCode = ""
+			detail.InterruptedAction = action
 			detail.NeedsReplan = "interrupted_apply"
 			expRec.Set("status", StatusError)
 			expRec.Set("last_error", errMsg)
@@ -755,9 +899,7 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 				Reason: errMsg,
 				Code:   "exposure.interrupted_compensation_failed",
 			})
-			for _, j := range jobsToUpdate {
-				s.finalizeJobRecord(j.Id, JobStatusFailed, compRes, failState, errMsg, nowStr)
-			}
+			recordRecoveryOutcome(JobStatusFailed, compRes, failState, errMsg, errMsg)
 			s.recordAudit(auditCtx, audit.Event{
 				Actor:  audit.SystemActor(ModuleName),
 				Action: "exposure.startup_recover",
@@ -778,20 +920,22 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 			if delErr := s.app.Delete(expRec); delErr != nil {
 				errMsg := truncateErr("interrupted delete cleaned up resources, but failed to delete exposure record: " + delErr.Error())
 				detail.RecoveryState = RecoveryStateInterrupted
+				detail.RecoveryHintCode = ""
+				detail.InterruptedAction = PlanActionDelete
 				detail.NeedsReplan = "interrupted_apply"
 				expRec.Set("enabled", false)
 				expRec.Set("status", StatusError)
 				expRec.Set("last_error", errMsg)
 				expRec.Set("status_detail", encodeJSON(detail))
 				_ = s.app.Save(expRec)
-				for _, j := range jobsToUpdate {
-					s.finalizeJobRecord(j.Id, JobStatusFailed, compRes, RecoveryStateInterrupted, errMsg, nowStr)
-				}
+				recordRecoveryOutcome(JobStatusFailed, compRes, RecoveryStateInterrupted, errMsg, errMsg)
 				return true
 			}
 		case PlanActionDisable:
 			detail.AppliedHostname = ""
 			detail.RecoveryState = RecoveryStateCompensated
+			detail.RecoveryHintCode = ""
+			detail.InterruptedAction = ""
 			detail.NeedsReplan = ""
 			expRec.Set("enabled", false)
 			expRec.Set("status", StatusDisabled)
@@ -800,6 +944,8 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 			_ = s.app.Save(expRec)
 		default:
 			detail.RecoveryState = RecoveryStateCompensated
+			detail.RecoveryHintCode = ""
+			detail.InterruptedAction = ""
 			detail.NeedsReplan = "interrupted_apply"
 			expRec.Set("status", StatusPending)
 			expRec.Set("last_error", "")
@@ -807,9 +953,7 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 			_ = s.app.Save(expRec)
 		}
 
-		for _, j := range jobsToUpdate {
-			s.finalizeJobRecord(j.Id, JobStatusFailed, compRes, RecoveryStateCompensated, compMsg, nowStr)
-		}
+		recordRecoveryOutcome(JobStatusSucceeded, compRes, RecoveryStateCompensated, compMsg, "")
 		s.recordAudit(auditCtx, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "exposure.startup_recover",
@@ -826,6 +970,8 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 	// 无法安全自动补偿（已生效 Exposure 的扩张 Apply 中断）：保留既有线上对象，在 Exposure 与 Job 上标明需要人工核对并重新预览。
 	const manualMsg = "apply job interrupted by process restart; live resources were left untouched; inspect health, preview a fresh plan, and retry"
 	detail.RecoveryState = RecoveryStateManualReconcile
+	detail.RecoveryHintCode = ""
+	detail.InterruptedAction = ""
 	detail.NeedsReplan = "interrupted_apply"
 	expRec.Set("status", StatusError)
 	expRec.Set("last_error", manualMsg)
@@ -840,9 +986,7 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 			Code:   "exposure.interrupted_manual_reconcile",
 		}},
 	}
-	for _, j := range jobsToUpdate {
-		s.finalizeJobRecord(j.Id, JobStatusFailed, manualRes, RecoveryStateManualReconcile, manualMsg, nowStr)
-	}
+	recordRecoveryOutcome(JobStatusFailed, manualRes, RecoveryStateManualReconcile, manualMsg, manualMsg)
 	s.recordAudit(auditCtx, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),
 		Action: "exposure.startup_recover",

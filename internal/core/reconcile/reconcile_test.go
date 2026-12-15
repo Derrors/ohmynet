@@ -532,7 +532,7 @@ func TestExecutorPersistedAuditRedactsSensitiveErrors(t *testing.T) {
 	}
 }
 
-func TestExecuteWithOptionsNoRollbackAndSkipRollbackOnCancel(t *testing.T) {
+func TestExecuteWithOptionsNoRollbackAndSkipRollbackWhen(t *testing.T) {
 	t.Run("NoRollback_skips_revert_on_step_error", func(t *testing.T) {
 		var trace []string
 		exec := reconcile.NewExecutor(&memoryAudit{})
@@ -566,52 +566,61 @@ func TestExecuteWithOptionsNoRollbackAndSkipRollbackOnCancel(t *testing.T) {
 		}
 	})
 
-	t.Run("SkipRollbackOnCancel_skips_revert_on_cancel_but_rolls_back_on_normal_error", func(t *testing.T) {
-		var cancelTrace []string
+	t.Run("SkipRollbackWhen_distinguishes_shutdown_cancel_from_timeout_and_errors", func(t *testing.T) {
+		var shutdownTrace []string
 		exec1 := reconcile.NewExecutor(&memoryAudit{})
-		ctx, cancel := context.WithCancel(context.Background())
-		_ = exec1.Register(&fakeModule{name: "dns", log: &cancelTrace})
+		lifeCtx, lifeCancel := context.WithCancel(context.Background())
+		_ = exec1.Register(&fakeModule{name: "dns", log: &shutdownTrace})
 		_ = exec1.Register(&fakeModule{
 			name: "tunnel",
-			log:  &cancelTrace,
+			log:  &shutdownTrace,
 			applyFn: func(c context.Context, _ reconcile.Change) error {
-				cancel()
+				lifeCancel()
 				return c.Err()
 			},
 		})
 		plan := &reconcile.Plan{
-			ID:     "plan-skip-cancel",
+			ID:     "plan-skip-when",
 			Source: "exposure:delete",
 			Changes: []reconcile.Change{
 				{Module: "dns", Target: "del-dns", Op: reconcile.OpDelete, Reversible: true},
 				{Module: "tunnel", Target: "del-tunnel", Op: reconcile.OpDelete, Reversible: true},
 			},
 		}
-		_, err := exec1.ExecuteWithOptions(ctx, "admin1", plan, reconcile.ExecuteOptions{SkipRollbackOnCancel: true})
+		_, err := exec1.ExecuteWithOptions(lifeCtx, "admin1", plan, reconcile.ExecuteOptions{
+			SkipRollbackWhen: func() bool { return lifeCtx.Err() != nil },
+		})
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
-		if !slices.Equal(cancelTrace, []string{"apply:dns:del-dns", "apply:tunnel:del-tunnel"}) {
-			t.Fatalf("SkipRollbackOnCancel must skip revert on cancel, trace=%v", cancelTrace)
+		if !slices.Equal(shutdownTrace, []string{"apply:dns:del-dns", "apply:tunnel:del-tunnel"}) {
+			t.Fatalf("SkipRollbackWhen=true must skip revert on shutdown cancel, trace=%v", shutdownTrace)
 		}
 
-		var errTrace []string
+		// 单纯子上下文超时（但外部 lifeCtx 未取消）时，SkipRollbackWhen 返回 false，仍执行逆序回滚。
+		var timeoutTrace []string
 		exec2 := reconcile.NewExecutor(&memoryAudit{})
-		_ = exec2.Register(&fakeModule{name: "dns", log: &errTrace})
+		aliveLifeCtx := context.Background()
+		stepCtx, stepCancel := context.WithTimeout(aliveLifeCtx, 10*time.Millisecond)
+		defer stepCancel()
+		_ = exec2.Register(&fakeModule{name: "dns", log: &timeoutTrace})
 		_ = exec2.Register(&fakeModule{
 			name: "tunnel",
-			log:  &errTrace,
-			applyFn: func(context.Context, reconcile.Change) error {
-				return errors.New("upstream 500")
+			log:  &timeoutTrace,
+			applyFn: func(c context.Context, _ reconcile.Change) error {
+				<-c.Done()
+				return c.Err()
 			},
 		})
-		_, err = exec2.ExecuteWithOptions(context.Background(), "admin1", plan, reconcile.ExecuteOptions{SkipRollbackOnCancel: true})
-		if err == nil {
-			t.Fatal("expected error")
+		_, err = exec2.ExecuteWithOptions(stepCtx, "admin1", plan, reconcile.ExecuteOptions{
+			SkipRollbackWhen: func() bool { return aliveLifeCtx.Err() != nil },
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
 		}
-		wantErrTrace := []string{"apply:dns:del-dns", "apply:tunnel:del-tunnel", "revert:tunnel:del-tunnel", "revert:dns:del-dns"}
-		if !slices.Equal(errTrace, wantErrTrace) {
-			t.Fatalf("SkipRollbackOnCancel must still revert on non-cancel error, trace=%v want=%v", errTrace, wantErrTrace)
+		wantRollbackTrace := []string{"apply:dns:del-dns", "apply:tunnel:del-tunnel", "revert:tunnel:del-tunnel", "revert:dns:del-dns"}
+		if !slices.Equal(timeoutTrace, wantRollbackTrace) {
+			t.Fatalf("SkipRollbackWhen=false must still revert on pure timeout, trace=%v want=%v", timeoutTrace, wantRollbackTrace)
 		}
 	})
 }

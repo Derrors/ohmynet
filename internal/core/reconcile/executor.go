@@ -85,8 +85,8 @@ func (e *Executor) Register(m StepApplier) error {
 type ExecuteOptions struct {
 	// NoRollback 禁止在步骤失败或上下文取消时触发逆序回滚（用于启动拆除补偿等单向拆除场景）。
 	NoRollback bool
-	// SkipRollbackOnCancel 仅在上下文已取消或超时导致中止时跳过逆序回滚，常规步骤错误仍执行逆序回滚。
-	SkipRollbackOnCancel bool
+	// SkipRollbackWhen 若非空且在执行失败后返回 true，则跳过逆序回滚；返回 false 时按默认策略逆序回滚。
+	SkipRollbackWhen func() bool
 }
 
 // Execute 校验并按顺序执行 Plan 中的每一步变更。
@@ -182,8 +182,8 @@ func (e *Executor) ExecuteWithOptions(ctx context.Context, actor string, p *Plan
 		return res, nil
 	}
 
-	// 单向拆除或收缩方向取消时按选项跳过逆序回滚，避免反向重建已删除的资源，同时仍使用独立上下文记录审计。
-	if opts.NoRollback || (opts.SkipRollbackOnCancel && ctx.Err() != nil) {
+	// 单向拆除或满足调用方指定的跳过条件（如关停中止收缩任务）时跳过逆序回滚，避免反向重建已删除的资源，同时仍使用独立上下文记录审计。
+	if opts.NoRollback || (opts.SkipRollbackWhen != nil && opts.SkipRollbackWhen()) {
 		res.Err = execErr
 		auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer auditCancel()

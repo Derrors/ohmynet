@@ -94,6 +94,7 @@ export interface ExposureStatusDetail {
   applied_hostname?: string;
   needs_replan?: string;
   recovery_state?: string;
+  recovery_hint_code?: string;
   suggest_replan?: string;
   reused_cert_id?: string;
   mihomo_sync_error?: string;

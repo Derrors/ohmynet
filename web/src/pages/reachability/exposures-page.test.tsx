@@ -532,4 +532,63 @@ describe("M3d Exposures UI, confirm_overwrite, RetryMihomoSync, Owned badges, an
     expect(jobBadge).toBeInTheDocument();
     expect(jobBadge.textContent).toMatch(/拆除任务已中断|Teardown Interrupted/);
   });
+
+  it("renders manual port-mapping-disabled recovery guidance and startup_recovery action label", async () => {
+    mockAdminAuth();
+    const pmPausedExposure: ExposureDTO = {
+      ...SAMPLE_EXPOSURE,
+      id: "exp-pf-paused",
+      hostname: "pf-paused.example.com",
+      strategy: "port_forward",
+      resolved_strategy: "port_forward",
+      status: "error",
+      status_detail: {
+        applied_hostname: "pf-paused.example.com",
+        recovery_state: "interrupted_manual_reconcile",
+        recovery_hint_code: "port_mapping_disabled",
+        needs_replan: "interrupted_apply",
+      },
+    };
+    vi.spyOn(exposureApi, "listExposures").mockResolvedValue({
+      items: [pmPausedExposure],
+    });
+    vi.spyOn(exposureApi, "listServices").mockResolvedValue({
+      items: [SAMPLE_SERVICE],
+    });
+    vi.spyOn(exposureApi, "getOrphans").mockResolvedValue({
+      checked_at: "2026-12-16T00:00:00Z",
+      count: 0,
+      items: [],
+    });
+    vi.spyOn(exposureApi, "getExposure").mockResolvedValue(pmPausedExposure);
+    vi.spyOn(exposureApi, "listJobs").mockResolvedValue({
+      items: [
+        {
+          id: "job-rec-pm-1",
+          exposure_id: pmPausedExposure.id,
+          plan_id: "exprec_pm_1",
+          action: "startup_recovery",
+          status: "failed",
+          recovery_state: "interrupted_manual_reconcile",
+          error: "interrupted teardown paused because UPnP port mapping is disabled",
+          started_at: "2026-12-16T00:02:00Z",
+          finished_at: "2026-12-16T00:02:01Z",
+          created: "2026-12-16T00:02:00Z",
+          updated: "2026-12-16T00:02:01Z",
+        },
+      ],
+    });
+
+    const user = userEvent.setup();
+    renderWithProviders(<ExposuresPage />);
+
+    const badge = await screen.findByTestId("exposure-recovery-badge");
+    expect(badge.textContent).toMatch(/端口映射已关闭|Port Mapping Disabled/);
+
+    await user.click(screen.getByText("pf-paused.example.com"));
+    const banner = await screen.findByTestId("exposure-recovery-banner");
+    expect(banner.textContent).toMatch(/端口映射已关闭|Port Mapping Disabled/);
+    expect(banner.textContent).toMatch(/重新开启端口映射|Re-enable UPnP port mapping/);
+    expect(screen.getByText(/启动恢复|Startup Recovery/)).toBeInTheDocument();
+  });
 });

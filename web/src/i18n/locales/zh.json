@@ -2345,7 +2345,8 @@
       "apply": "预览并应用",
       "enable": "重新启用",
       "disable": "禁用",
-      "delete": "删除"
+      "delete": "删除",
+      "startup_recovery": "启动恢复"
     },
     "modules": {
       "acme": "ACME 证书",
@@ -2456,6 +2457,8 @@
         "compensatedDesc": "上次进程异常中断遗留的部分受管对象已在启动时自动补偿清理；请重新预览计划后再试。",
         "manualReconcileTitle": "应用中断，需人工核对后重新应用",
         "manualReconcileDesc": "该暴露此前已有生效状态，启动恢复未自动删除线上对象；请核对各组件健康状态，预览新计划后重试。",
+        "portMappingDisabledTitle": "端口映射已关闭，中断拆除需人工处理",
+        "portMappingDisabledDesc": "UPnP 端口映射全局开关已关闭，启动恢复无法自动拆除路由器上的遗留映射。请先在「设备」页重新开启端口映射并重新预览执行禁用/删除；若已在路由器上手工删除该映射，可临时开启开关完成本地记录清理（路由器返回不存在将按已拆除处理），清理后再关闭开关。",
         "compensationFailedTitle": "启动自动补偿失败，需人工核对",
         "compensationFailedDesc": "启动时尝试清理中断遗留对象失败，请查看下方任务错误详情与各组件状态，处理后重新预览并应用。"
       },

@@ -56,7 +56,13 @@ import {
 import { ExposureWizardDialog } from "./exposure-wizard-dialog";
 import { ExposureDetailDialog } from "./exposure-detail-dialog";
 
-function ExposureRecoveryTag({ state }: { state?: string }) {
+function ExposureRecoveryTag({
+  state,
+  hintCode,
+}: {
+  state?: string;
+  hintCode?: string;
+}) {
   const { t } = useTranslation();
   if (!state) return null;
   let label = "";
@@ -73,7 +79,10 @@ function ExposureRecoveryTag({ state }: { state?: string }) {
       label = t("exposure.detail.recovery.compensatedTitle");
       break;
     case "interrupted_manual_reconcile":
-      label = t("exposure.detail.recovery.manualReconcileTitle");
+      label =
+        hintCode === "port_mapping_disabled"
+          ? t("exposure.detail.recovery.portMappingDisabledTitle")
+          : t("exposure.detail.recovery.manualReconcileTitle");
       destructive = true;
       break;
     case "interrupted_compensation_failed":
@@ -472,6 +481,7 @@ export function ExposuresPage() {
                           <ExposureStatusBadge status={exp.status} />
                           <ExposureRecoveryTag
                             state={exp.status_detail?.recovery_state}
+                            hintCode={exp.status_detail?.recovery_hint_code}
                           />
                         </div>
                       </TableCell>

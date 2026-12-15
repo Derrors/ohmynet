@@ -2345,7 +2345,8 @@
       "apply": "Preview & Apply",
       "enable": "Enable",
       "disable": "Disable",
-      "delete": "Delete"
+      "delete": "Delete",
+      "startup_recovery": "Startup Recovery"
     },
     "modules": {
       "acme": "ACME Certificate",
@@ -2456,6 +2457,8 @@
         "compensatedDesc": "Partial managed resources left by the interrupted process were automatically cleaned up on startup; preview a fresh plan before retrying.",
         "manualReconcileTitle": "Apply Interrupted — Manual Check Required",
         "manualReconcileDesc": "This exposure already had live state, so startup recovery left existing resources untouched; inspect component health, preview a fresh plan, and retry.",
+        "portMappingDisabledTitle": "Port Mapping Disabled — Manual Teardown Required",
+        "portMappingDisabledDesc": "The global UPnP port mapping switch is disabled, so startup recovery cannot automatically remove the router mapping. Re-enable UPnP port mapping on the Devices page and re-run disable/delete; if you already removed the mapping manually on your router, temporarily re-enable the switch to finish local cleanup (not-found on router is treated as removed) and disable it again afterward.",
         "compensationFailedTitle": "Startup Compensation Failed — Manual Check Required",
         "compensationFailedDesc": "Automatic cleanup of partial resources failed on startup; inspect the job error and component health below, resolve any leftovers, and preview a fresh plan."
       },

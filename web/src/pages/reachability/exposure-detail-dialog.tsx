@@ -533,7 +533,14 @@ export function ExposureDetailDialog({
                             ? t(
                                 "exposure.detail.recovery.compensationFailedTitle",
                               )
-                            : t("exposure.detail.recovery.manualReconcileTitle")}
+                            : detail.recovery_hint_code ===
+                                "port_mapping_disabled"
+                              ? t(
+                                  "exposure.detail.recovery.portMappingDisabledTitle",
+                                )
+                              : t(
+                                  "exposure.detail.recovery.manualReconcileTitle",
+                                )}
                   </div>
                   <div>
                     {detail.recovery_state === "rolled_back_on_shutdown"
@@ -547,7 +554,14 @@ export function ExposureDetailDialog({
                             ? t(
                                 "exposure.detail.recovery.compensationFailedDesc",
                               )
-                            : t("exposure.detail.recovery.manualReconcileDesc")}
+                            : detail.recovery_hint_code ===
+                                "port_mapping_disabled"
+                              ? t(
+                                  "exposure.detail.recovery.portMappingDisabledDesc",
+                                )
+                              : t(
+                                  "exposure.detail.recovery.manualReconcileDesc",
+                                )}
                   </div>
                 </div>
               </div>

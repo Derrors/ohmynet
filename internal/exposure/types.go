@@ -70,11 +70,15 @@ const (
 	RecoveryStateManualReconcile      = "interrupted_manual_reconcile"
 	RecoveryStateCompensationFailed   = "interrupted_compensation_failed"
 
+	// 中断恢复辅助提示码（细化人工处理原因，供前端展示操作指引）。
+	RecoveryHintPortMappingDisabled = "port_mapping_disabled"
+
 	// Plan 动作枚举。
-	PlanActionApply   = "apply"
-	PlanActionEnable  = "enable"
-	PlanActionDisable = "disable"
-	PlanActionDelete  = "delete"
+	PlanActionApply           = "apply"
+	PlanActionEnable          = "enable"
+	PlanActionDisable         = "disable"
+	PlanActionDelete          = "delete"
+	PlanActionStartupRecovery = "startup_recovery"
 
 	// 默认定时与超时常量。
 	DefaultPlanTTL                = 10 * time.Minute
@@ -336,6 +340,8 @@ type ExposureStatusDetail struct {
 	AppliedHostname   string             `json:"applied_hostname,omitempty"`
 	NeedsReplan       string             `json:"needs_replan,omitempty"`
 	RecoveryState     string             `json:"recovery_state,omitempty"`
+	RecoveryHintCode  string             `json:"recovery_hint_code,omitempty"`
+	InterruptedAction string             `json:"interrupted_action,omitempty"`
 	SuggestReplan     string             `json:"suggest_replan,omitempty"`
 	ReusedCertID      string             `json:"reused_cert_id,omitempty"`
 	MihomoSyncError   string             `json:"mihomo_sync_error,omitempty"`
