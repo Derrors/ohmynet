@@ -17,7 +17,7 @@ func TestPortMappingErrorRedactsCredentials(t *testing.T) {
 		probeToken = "UPNP_ERR_TOK_34343"
 	)
 	fault := &upnpigd.SOAPFaultError{
-		Action:     "AddPortMapping",
+		Action:     "PortMapOp",
 		Code:       718,
 		ReasonCode: ReasonPortMappingConflict,
 		ShortDesc:  "conflict https://router:" + probePass + "@192.168.1.1:5000/ctl?token=" + probeToken,
