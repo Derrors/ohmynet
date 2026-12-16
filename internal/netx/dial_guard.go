@@ -28,7 +28,8 @@ func checkOutboundDialGuard(network, addr string) error {
 	return nil
 }
 
-// SetOutboundDialGuardForTest 安装全局出站拨号守卫，返回恢复函数（仅供测试验证不出网）。
+// SetOutboundDialGuardForTest 安装全局出站拨号守卫，返回恢复函数（仅供 internal/netx 包内测试使用；
+// 包外测试禁止引用此函数，由 AST 守卫强制校验）。
 func SetOutboundDialGuardForTest(fn OutboundDialGuard) func() {
 	var next *outboundDialGuardHolder
 	if fn != nil {
@@ -87,11 +88,18 @@ func InstallLoopbackOnlyDialGuardForTest() (*LoopbackGuardStats, func()) {
 }
 
 // RunWithLoopbackDialGuardForTest 为各测试包的 TestMain 提供统一入口，按固定顺序执行：
-// 1) 安装仅放行回环地址的全局出站拨号守卫；
-// 2) 运行 m.Run()；
-// 3) 若拦截到任意非回环出站拨号，输出诊断信息并返回非零退出码（1）；
-// 4) 无论正常返回或 panic 均恢复安装前的全局守卫。
+//  1. 安装仅放行回环地址的全局出站拨号守卫；
+//  2. 运行 m.Run()；
+//  3. 若拦截到任意非回环出站拨号，输出诊断信息并有意统一返回退出码 1（不保留 m.Run 原退出码，
+//     确保任何外发尝试都作为明确失败信号上报）；
+//  4. 无论正常返回或 panic 均恢复安装前的全局守卫。
+//
 // 参数使用最小接口类型，避免生产包引入 testing 依赖。
+//
+// 测试外发守卫防护边界：
+//   - 防护目标是防止测试无意中发起外网访问；
+//   - init()、包级变量初始化在 TestMain 之前执行，以及测试代码故意绕过守卫（例如直接使用系统调用）
+//     均不在本机制防护范围内，由代码审阅与隔离网络命名空间门禁（ns-run.sh 零外发包计数）共同兜底。
 func RunWithLoopbackDialGuardForTest(m interface{ Run() int }, pkg string) int {
 	return runWithLoopbackDialGuardForTest(m, pkg, os.Stderr)
 }
