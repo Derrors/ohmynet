@@ -480,3 +480,139 @@ func TestServiceCertificateProviderInjection(t *testing.T) {
 		t.Fatalf("expected provider2.example.com cert matched: %v", err)
 	}
 }
+
+type flakyCertProvider struct {
+	mu           sync.Mutex
+	failuresLeft int
+	failErr      error
+	materials    []CertificateMaterial
+	calls        int
+	onCall       chan int
+}
+
+func (p *flakyCertProvider) ListIngressCertificates(_ context.Context) ([]CertificateMaterial, error) {
+	p.mu.Lock()
+	p.calls++
+	callNum := p.calls
+	shouldFail := p.failuresLeft > 0
+	if shouldFail {
+		p.failuresLeft--
+	}
+	err := p.failErr
+	mats := p.materials
+	ch := p.onCall
+	p.mu.Unlock()
+
+	if ch != nil {
+		ch <- callNum
+	}
+	if shouldFail {
+		return nil, err
+	}
+	return mats, nil
+}
+
+// TestIngressStartupCertLoadFailureRetriesAndReportsStatus 验证启动时证书加载失败会：
+// 1. 在 Status() 中暴露 cert_load_error；
+// 2. 启动带指数退避的后台重试并在证书提供者恢复后自动加载证书；
+// 3. 成功加载后清除 cert_load_error 并退出重试协程。
+func TestIngressStartupCertLoadFailureRetriesAndReportsStatus(t *testing.T) {
+	app, secSvc := newInternalTestApp(t)
+	certPEM, keyPEM := generateSelfSignedCertPEM(t, []string{"retry.example.com"})
+	provider := &flakyCertProvider{
+		failuresLeft: 2, // 首次启动 + 第 1 次重试失败，第 2 次重试成功
+		failErr:      errors.New("temporary cert storage unavailable"),
+		materials: []CertificateMaterial{
+			{ID: "cert-retry-ok", CertPEM: certPEM, KeyPEM: keyPEM},
+		},
+		onCall: make(chan int, 8),
+	}
+
+	svc, err := NewService(ServiceConfig{
+		App:                app,
+		NetMgr:             netx.NewManager(netx.Config{Sys: staticIngressInternalSysNet{}}),
+		Secrets:            secSvc,
+		CertProvider:       provider,
+		AdminHTTPAddr:      "127.0.0.1:8787",
+		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		CertRetryBaseDelay: 2 * time.Second,
+		CertRetryMaxDelay:  5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Stop)
+
+	waitDelays := make(chan time.Duration, 8)
+	releaseWait := make(chan struct{}, 8)
+	svc.certRetryWaitFn = func(ctx context.Context, d time.Duration) error {
+		waitDelays <- d
+		select {
+		case <-releaseWait:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// 首次加载（Start 内同步执行）失败：Status 必须暴露 cert_load_error 且 LoadedCerts 为 0。
+	if call := <-provider.onCall; call != 1 {
+		t.Fatalf("expected first provider call=1, got %d", call)
+	}
+	st, err := svc.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.LoadedCerts != 0 {
+		t.Fatalf("expected 0 loaded certs after initial failure, got %d", st.LoadedCerts)
+	}
+	if !strings.Contains(st.CertLoadError, "temporary cert storage unavailable") {
+		t.Fatalf("expected Status.CertLoadError to contain failure reason, got %q", st.CertLoadError)
+	}
+
+	// 第 1 次退避应为 2s；放行后第 2 次加载仍失败。
+	select {
+	case d := <-waitDelays:
+		if d != 2*time.Second {
+			t.Fatalf("expected first retry backoff 2s, got %v", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first cert load retry")
+	}
+	releaseWait <- struct{}{}
+	if call := <-provider.onCall; call != 2 {
+		t.Fatalf("expected second provider call=2, got %d", call)
+	}
+
+	// 第 2 次退避应指数翻倍为 4s；放行后第 3 次加载成功并清除 cert_load_error。
+	select {
+	case d := <-waitDelays:
+		if d != 4*time.Second {
+			t.Fatalf("expected second retry backoff 4s, got %v", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second cert load retry")
+	}
+	releaseWait <- struct{}{}
+	if call := <-provider.onCall; call != 3 {
+		t.Fatalf("expected third provider call=3, got %d", call)
+	}
+
+	// 同步等待重试协程完成状态更新并退出（Stop 会等待 certRetryWG 归零，也可先用 Reload 前后无竞态观测）。
+	svc.certRetryWG.Wait()
+
+	stAfter, err := svc.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status after recovery: %v", err)
+	}
+	if stAfter.LoadedCerts != 1 {
+		t.Fatalf("expected 1 loaded cert after retry recovery, got %d", stAfter.LoadedCerts)
+	}
+	if stAfter.CertLoadError != "" {
+		t.Fatalf("expected Status.CertLoadError cleared after recovery, got %q", stAfter.CertLoadError)
+	}
+}

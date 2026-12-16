@@ -30,24 +30,3 @@ func IsAdmin(e *core.RequestEvent) bool {
 	}
 	return UserRole(e.Auth) == RoleAdmin
 }
-
-// NewUserTokenKeyLookup 返回按用户 ID 查询当前 tokenKey 的统一函数，供各模块 streamguard 复用。
-func NewUserTokenKeyLookup(app core.App) func(userID string) (string, bool) {
-	if app == nil {
-		return nil
-	}
-	return func(userID string) (string, bool) {
-		return lookupUserTokenKey(app, userID)
-	}
-}
-
-func lookupUserTokenKey(app core.App, userID string) (string, bool) {
-	if app == nil {
-		return "", false
-	}
-	rec, err := app.FindRecordById(collections.CollectionUsers, userID)
-	if err != nil || rec == nil {
-		return "", false
-	}
-	return rec.TokenKey(), true
-}

@@ -235,6 +235,7 @@ func setupAgentTestEnv(t *testing.T, netCfg *netx.Config, resolveFn func(context
 		Snapshots:           snapshotSvc,
 		Reconciler:          reconciler,
 		Audit:               auditSvc,
+		UserLookup:          func(string) (string, bool, error) { return "", true, nil },
 		Logger:              logger,
 		ReloadDelay:         30 * time.Millisecond,
 		StartupStableWindow: 150 * time.Millisecond,

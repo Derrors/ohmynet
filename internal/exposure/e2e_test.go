@@ -320,6 +320,7 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 		AgentProvider:       &e2eTunnelAgentAdapter{svc: agentSvc},
 		Reconciler:          reconciler,
 		Audit:               auditSvc,
+		UserLookup:          func(string) (string, bool, error) { return "", true, nil },
 		Logger:              logger,
 		ReloadDelay:         30 * time.Millisecond,
 		StartupStableWindow: 150 * time.Millisecond,

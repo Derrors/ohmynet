@@ -305,7 +305,12 @@ func (s *Service) RenewDueCertificates(ctx context.Context) RenewSummary {
 			continue
 		}
 		if markedExpired {
-			_ = s.notifyCertUpdated(ctx)
+			if reloadErr := s.notifyCertUpdated(ctx); reloadErr != nil {
+				s.logger.Warn("reload ingress certificates after marking certificate expired failed",
+					"cert_id", certID,
+					"error", reloadErr,
+				)
+			}
 		}
 		if !due {
 			summary.Skipped++

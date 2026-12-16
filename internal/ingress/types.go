@@ -111,11 +111,12 @@ type FallbackUplinkWarning struct {
 	Message    string `json:"message"`
 }
 
-// StatusResponse 返回监听器运行状态、证书数量、路由总数与容器回退告警（如有）。
+// StatusResponse 返回监听器运行状态、证书数量、路由总数、证书加载错误状态与容器回退告警（如有）。
 type StatusResponse struct {
 	Settings              Settings               `json:"settings"`
 	Listeners             []ListenerStatus       `json:"listeners"`
 	LoadedCerts           int                    `json:"loaded_certs"`
+	CertLoadError         string                 `json:"cert_load_error,omitempty"`
 	RouteCount            int                    `json:"route_count"`
 	FallbackUplinkWarning *FallbackUplinkWarning `json:"fallback_uplink_warning,omitempty"`
 }

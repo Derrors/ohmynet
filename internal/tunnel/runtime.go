@@ -82,8 +82,11 @@ func (s *Service) ResetRuntimeStatus() error {
 	return nil
 }
 
-// Start 重置运行状态、兜底清理孤儿 TUN 排除条目与残留证书目录、启动定时重新解析循环，并异步监管启动所有 auto_start=true 的已启用服务器。
-func (s *Service) Start(ctx context.Context) {
+// Start 校验必需依赖、重置运行状态、兜底清理孤儿 TUN 排除条目与残留证书目录、启动定时重新解析循环，并异步监管启动所有 auto_start=true 的已启用服务器。
+func (s *Service) Start(ctx context.Context) error {
+	if err := s.ValidateRequiredDeps(); err != nil {
+		return err
+	}
 	if err := s.ResetRuntimeStatus(); err != nil {
 		s.logger.Warn("reset tunnel runtime status failed", "error", err)
 	}
@@ -104,6 +107,7 @@ func (s *Service) Start(ctx context.Context) {
 			}
 		}
 	})
+	return nil
 }
 
 func (s *Service) cleanupOrphanServerDirs() {

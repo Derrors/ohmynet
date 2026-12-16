@@ -21,8 +21,9 @@ import (
 func TestWithConsistentReadDeterministicCommitHookConservesTotalsAndRetries(t *testing.T) {
 	now := time.Date(2026, 12, 15, 14, 30, 0, 0, time.UTC)
 	svc, err := NewService(ServiceConfig{
-		DBPath: filepath.Join(t.TempDir(), "traffic.db"),
-		Clock:  func() time.Time { return now },
+		DBPath:     filepath.Join(t.TempDir(), "traffic.db"),
+		Clock:      func() time.Time { return now },
+		UserLookup: func(string) (string, bool, error) { return "", true, nil },
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -106,8 +107,9 @@ func TestWithConsistentReadDeterministicCommitHookConservesTotalsAndRetries(t *t
 func TestWithConsistentReadReturnsErrorWhenRetryLimitExhausted(t *testing.T) {
 	now := time.Date(2026, 12, 15, 14, 35, 0, 0, time.UTC)
 	svc, err := NewService(ServiceConfig{
-		DBPath: ":memory:",
-		Clock:  func() time.Time { return now },
+		DBPath:     ":memory:",
+		Clock:      func() time.Time { return now },
+		UserLookup: func(string) (string, bool, error) { return "", true, nil },
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -138,8 +140,9 @@ func TestWithConsistentReadReturnsErrorWhenRetryLimitExhausted(t *testing.T) {
 func TestWithConsistentReadCommitDuringSQLDoesNotRetryAndConservesTotals(t *testing.T) {
 	now := time.Date(2026, 12, 16, 1, 30, 0, 0, time.UTC)
 	svc, err := NewService(ServiceConfig{
-		DBPath: filepath.Join(t.TempDir(), "traffic.db"),
-		Clock:  func() time.Time { return now },
+		DBPath:     filepath.Join(t.TempDir(), "traffic.db"),
+		Clock:      func() time.Time { return now },
+		UserLookup: func(string) (string, bool, error) { return "", true, nil },
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -224,8 +227,9 @@ func TestWithConsistentReadCommitDuringSQLDoesNotRetryAndConservesTotals(t *test
 func TestBatchBufferEvictionSyncsRealtimeSummaryWithDB(t *testing.T) {
 	now := time.Date(2026, 12, 15, 15, 0, 0, 0, time.UTC)
 	svc, err := NewService(ServiceConfig{
-		DBPath: ":memory:",
-		Clock:  func() time.Time { return now },
+		DBPath:     ":memory:",
+		Clock:      func() time.Time { return now },
+		UserLookup: func(string) (string, bool, error) { return "", true, nil },
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -322,8 +326,9 @@ func TestBatchBufferEvictionSyncsRealtimeSummaryWithDB(t *testing.T) {
 func TestWSPushLatencyWithLargeRealtimeStore(t *testing.T) {
 	now := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
 	svc, err := NewService(ServiceConfig{
-		DBPath: ":memory:",
-		Clock:  func() time.Time { return now },
+		DBPath:     ":memory:",
+		Clock:      func() time.Time { return now },
+		UserLookup: func(string) (string, bool, error) { return "", true, nil },
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -453,9 +458,10 @@ func TestWSBroadcastCanceledDuringLastGroupSkipsAllEnqueueAndMetrics(t *testing.
 	instDTO := mihomo.InstanceDTO{ID: instID, Name: "inst-ws-cancel", Enabled: true, CollectTraffic: true}
 
 	svc, err := NewService(ServiceConfig{
-		DBPath: ":memory:",
-		Mihomo: stubBroadcastInstanceProvider{inst: instDTO},
-		Clock:  func() time.Time { return now },
+		DBPath:     ":memory:",
+		Mihomo:     stubBroadcastInstanceProvider{inst: instDTO},
+		Clock:      func() time.Time { return now },
+		UserLookup: func(string) (string, bool, error) { return "", true, nil },
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)

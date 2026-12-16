@@ -23,6 +23,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/settings"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
 
@@ -126,7 +127,7 @@ type ServiceConfig struct {
 	MihomoInstances     MihomoInstanceReader
 	MihomoConfig        MihomoConfigBridge
 	RuntimeConsole      RuntimeConsoleBridge
-	UserLookup          func(userID string) (tokenKey string, ok bool)
+	UserLookup          streamguard.UserLookupFunc
 	DeviceLookup        func(ctx context.Context, deviceID string) (name string, exists bool, err error)
 	Notifier            notify.Notifier
 	Fetcher             *SubscriptionFetcher
@@ -197,6 +198,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 	if cfg.MihomoInstances == nil {
 		return nil, errors.New("proxy service requires mihomo instance reader")
+	}
+	if cfg.UserLookup == nil {
+		return nil, errors.New("proxy service requires UserLookup")
 	}
 	logger := cfg.Logger
 	if logger == nil {

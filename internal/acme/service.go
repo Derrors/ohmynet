@@ -240,17 +240,33 @@ func (s *Service) SetIngressHostnameReader(r IngressHostnameReader) {
 	s.hookMu.Unlock()
 }
 
-// ValidateRequiredDeps 校验所有可延迟注入的必需跨模块依赖是否均已就绪。
+// ValidateRequiredDeps 校验所有可延迟注入的必需跨模块依赖与引用检查器均已就绪。
 func (s *Service) ValidateRequiredDeps() error {
 	if s == nil {
 		return nil
 	}
+	s.hookMu.RLock()
+	dnsReader := s.dnsProviderReader
+	ingressReader := s.ingressHostnameReader
+	onCertUpdated := s.onCertUpdated
+	s.hookMu.RUnlock()
+
+	s.accountRefCheckersMu.RLock()
+	accRefCount := len(s.accountRefCheckers)
+	s.accountRefCheckersMu.RUnlock()
+
 	var errs []error
-	if s.getDNSProviderReader() == nil {
+	if dnsReader == nil {
 		errs = append(errs, fmt.Errorf("%w: DNSProviderInfoReader", ErrDependencyMissing))
 	}
-	if s.getIngressHostnameReader() == nil {
+	if ingressReader == nil {
 		errs = append(errs, fmt.Errorf("%w: IngressHostnameReader", ErrDependencyMissing))
+	}
+	if onCertUpdated == nil {
+		errs = append(errs, fmt.Errorf("%w: OnCertUpdated", ErrDependencyMissing))
+	}
+	if accRefCount == 0 {
+		errs = append(errs, fmt.Errorf("%w: AccountRefChecker", ErrDependencyMissing))
 	}
 	return errors.Join(errs...)
 }

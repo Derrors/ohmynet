@@ -196,13 +196,14 @@ func (c *SSDPClient) Discover(ctx context.Context, ifaceName string, now time.Ti
 	}
 
 	searchRes, err := upnp.SearchSSDP(ctx, upnp.SSDPSearchOptions{
-		NetMgr:         c.netMgr,
-		SourceIP:       egress.IPv4,
-		Targets:        []string{upnp.SSDPTargetAll},
-		Timeout:        c.collectWindow,
-		MaxPacketBytes: maxSSDPPacketBytes,
-		MaxResponses:   maxSSDPResponses,
-		OpenUDP4:       c.openUDP4,
+		NetMgr:           c.netMgr,
+		SourceIP:         egress.IPv4,
+		Targets:          []string{upnp.SSDPTargetAll},
+		Timeout:          c.collectWindow,
+		MaxPacketBytes:   maxSSDPPacketBytes,
+		MaxResponses:     maxSSDPResponses,
+		IgnoreReadErrors: true,
+		OpenUDP4:         c.openUDP4,
 	})
 	var stats SSDPStats
 	if searchRes != nil {

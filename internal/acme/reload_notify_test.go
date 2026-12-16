@@ -1,9 +1,12 @@
 package acme_test
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -180,5 +183,85 @@ func TestAllCertificateLifecyclePathsNotifyIngress(t *testing.T) {
 	}
 	if got := reloadCalls.Load(); got != 1 {
 		t.Fatalf("exposure teardown cert cleanup: expected OnCertUpdated called 1 time, got %d", got)
+	}
+}
+
+func TestOnCertUpdatedFailureLogsWarnAndSurfacesWarning(t *testing.T) {
+	ctx := context.Background()
+	env := newACMETestEnv(t, nil)
+	dnsProvID := env.createFakeDNSProvider(t, "fake-reload-fail")
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	reloadErr := errors.New("simulated ingress reload failure")
+	svc, err := acme.NewService(acme.ServiceConfig{
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		Logger:           logger,
+		Now:              env.nowFn,
+		OnCertUpdated: func(context.Context) error {
+			return reloadErr
+		},
+		RegisterAccountFunc: func(context.Context, string, string, string, crypto.PrivateKey) (string, error) {
+			return "https://acme.example.test/acct/reload-fail", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("acme.NewService: %v", err)
+	}
+	t.Cleanup(svc.Stop)
+
+	acc, err := svc.CreateAccount(ctx, "admin", "127.0.0.1", acme.AccountInput{
+		CA:           acme.CACustom,
+		DirectoryURL: "https://127.0.0.1:14000/dir",
+		Email:        "ops@example.com",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	deployTrue := true
+	cert, err := svc.CreateCertificate(ctx, "admin", "127.0.0.1", acme.CertificateInput{
+		Domains:       []string{"reload-fail.example.com"},
+		AccountID:     acc.ID,
+		DNSProviderID: dnsProvID,
+		DeployIngress: &deployTrue,
+	})
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+
+	deployFalse := false
+	updated, err := svc.UpdateCertificate(ctx, "admin", "127.0.0.1", cert.ID, acme.CertificateInput{
+		Domains:       []string{"reload-fail.example.com"},
+		AccountID:     acc.ID,
+		DNSProviderID: dnsProvID,
+		DeployIngress: &deployFalse,
+	})
+	if err != nil {
+		t.Fatalf("UpdateCertificate: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "simulated ingress reload failure") {
+		t.Fatalf("UpdateCertificate: expected Warn log on ingress reload failure, got logs=%q", logBuf.String())
+	}
+	if len(updated.Warnings) != 1 || updated.Warnings[0].Code != acme.WarnIngressReloadFailed {
+		t.Fatalf("UpdateCertificate: expected WarnIngressReloadFailed in DTO.Warnings, got %+v", updated.Warnings)
+	}
+
+	logBuf.Reset()
+	delRes, err := svc.DeleteCertificate(ctx, "admin", "127.0.0.1", cert.ID)
+	if err != nil {
+		t.Fatalf("DeleteCertificate: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "simulated ingress reload failure") {
+		t.Fatalf("DeleteCertificate: expected Warn log on ingress reload failure, got logs=%q", logBuf.String())
+	}
+	if len(delRes.Warnings) != 1 || delRes.Warnings[0].Code != acme.WarnIngressReloadFailed {
+		t.Fatalf("DeleteCertificate: expected WarnIngressReloadFailed in DeleteCertificateResult.Warnings, got %+v", delRes.Warnings)
 	}
 }

@@ -13,20 +13,24 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/acme"
+	"github.com/Derrors/ohmynet/internal/agent"
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/core/settings"
+	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/core/update"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
+	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
+	"github.com/Derrors/ohmynet/internal/traffic"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -628,41 +632,185 @@ func TestWiringProxyDeleteBeforeAndAbortHooksManagePendingMarker(t *testing.T) {
 	}
 }
 
-// TestServicesStartFailsWhenRequiredDependencyMissing 验证组合根装配后若缺少任一必需的跨模块延迟依赖，
+// TestServicesStartFailsWhenRequiredDependencyMissing 验证组合根装配后若缺少任一必需的跨模块延迟依赖或引用检查器，
 // Services.Start 必须返回明确错误并中止启动，不得静默降级或回退直查数据库。
 func TestServicesStartFailsWhenRequiredDependencyMissing(t *testing.T) {
+	noopUserLookup := func(string) (string, bool, error) { return "", true, nil }
 	cases := []struct {
-		name    string
-		breakFn func(svcs *server.Services)
-		wantErr error
+		name       string
+		breakFn    func(t *testing.T, svcs *server.Services, mk *secret.MasterKey)
+		wantErr    error
+		wantSubstr string
 	}{
 		{
 			name: "missing_acme_dns_provider_reader",
-			breakFn: func(svcs *server.Services) {
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
 				svcs.ACME.SetDNSProviderInfoReader(nil)
 			},
-			wantErr: acme.ErrDependencyMissing,
+			wantErr:    acme.ErrDependencyMissing,
+			wantSubstr: "DNSProviderInfoReader",
 		},
 		{
 			name: "missing_acme_ingress_hostname_reader",
-			breakFn: func(svcs *server.Services) {
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
 				svcs.ACME.SetIngressHostnameReader(nil)
 			},
-			wantErr: acme.ErrDependencyMissing,
+			wantErr:    acme.ErrDependencyMissing,
+			wantSubstr: "IngressHostnameReader",
+		},
+		{
+			name: "missing_acme_on_cert_updated",
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				svcs.ACME.SetOnCertUpdated(nil)
+			},
+			wantErr:    acme.ErrDependencyMissing,
+			wantSubstr: "OnCertUpdated",
+		},
+		{
+			name: "missing_acme_account_ref_checker",
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				bareACME, err := acme.NewService(acme.ServiceConfig{
+					App:           svcs.App,
+					NetMgr:        svcs.Netx,
+					Secrets:       svcs.Secret,
+					Audit:         svcs.Audit,
+					Reconciler:    reconcile.NewExecutor(svcs.Audit),
+					Registry:      svcs.DDNS.Registry(),
+					OnCertUpdated: svcs.Ingress.ReloadCertificates,
+				})
+				if err != nil {
+					t.Fatalf("acme.NewService: %v", err)
+				}
+				t.Cleanup(bareACME.Stop)
+				svcs.ACME = bareACME
+			},
+			wantErr:    acme.ErrDependencyMissing,
+			wantSubstr: "AccountRefChecker",
 		},
 		{
 			name: "missing_ingress_certificate_provider",
-			breakFn: func(svcs *server.Services) {
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
 				svcs.Ingress.SetCertificateProvider(nil)
 			},
-			wantErr: ingress.ErrDependencyMissing,
+			wantErr:    ingress.ErrDependencyMissing,
+			wantSubstr: "CertificateProvider",
 		},
 		{
 			name: "missing_mihomo_managed_proxy_state_bridge",
-			breakFn: func(s *server.Services) {
+			breakFn: func(_ *testing.T, s *server.Services, _ *secret.MasterKey) {
 				s.MihomoManaged.SetProxyStateBridge(nil)
 			},
-			wantErr: managed.ErrDependencyMissing,
+			wantErr:    managed.ErrDependencyMissing,
+			wantSubstr: "proxy state bridge",
+		},
+		{
+			name: "missing_agent_frp_server_ref_checker",
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				svcs.Agent.SetFRPServerRefChecker(nil)
+			},
+			wantErr:    agent.ErrDependencyMissing,
+			wantSubstr: "FRPServerRefChecker",
+		},
+		{
+			name: "missing_agent_on_frps_config_applied",
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				svcs.Agent.SetOnFRPSConfigApplied(nil)
+			},
+			wantErr:    agent.ErrDependencyMissing,
+			wantSubstr: "OnFRPSConfigApplied",
+		},
+		{
+			name: "missing_proxy_device_lookup",
+			breakFn: func(t *testing.T, svcs *server.Services, mk *secret.MasterKey) {
+				bareProxy, err := proxy.NewService(proxy.ServiceConfig{
+					App:             svcs.App,
+					MasterKey:       mk,
+					Audit:           svcs.Audit,
+					MihomoInstances: svcs.Mihomo,
+					UserLookup:      noopUserLookup,
+				})
+				if err != nil {
+					t.Fatalf("proxy.NewService: %v", err)
+				}
+				t.Cleanup(bareProxy.Stop)
+				svcs.Proxy = bareProxy
+			},
+			wantErr:    proxy.ErrDependencyMissing,
+			wantSubstr: "DeviceLookup",
+		},
+		{
+			name: "missing_secret_ref_checker",
+			breakFn: func(t *testing.T, svcs *server.Services, mk *secret.MasterKey) {
+				bareSecret, err := secret.NewService(svcs.App, mk, svcs.Audit)
+				if err != nil {
+					t.Fatalf("secret.NewService: %v", err)
+				}
+				svcs.Secret = bareSecret
+			},
+			wantErr:    secret.ErrDependencyMissing,
+			wantSubstr: "RefChecker",
+		},
+		{
+			name: "missing_ddns_provider_ref_checker",
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				bareDDNS, err := ddns.NewService(ddns.ServiceConfig{
+					App:        svcs.App,
+					NetMgr:     svcs.Netx,
+					Secrets:    svcs.Secret,
+					Audit:      svcs.Audit,
+					Reconciler: reconcile.NewExecutor(svcs.Audit),
+				})
+				if err != nil {
+					t.Fatalf("ddns.NewService: %v", err)
+				}
+				t.Cleanup(bareDDNS.Stop)
+				bareDDNS.RegisterIPSourceRefChecker(svcs.Exposure.CheckIPSourceReferences)
+				svcs.DDNS = bareDDNS
+			},
+			wantErr:    ddns.ErrDependencyMissing,
+			wantSubstr: "ProviderRefChecker",
+		},
+		{
+			name: "missing_ddns_ip_source_ref_checker",
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				bareDDNS, err := ddns.NewService(ddns.ServiceConfig{
+					App:        svcs.App,
+					NetMgr:     svcs.Netx,
+					Secrets:    svcs.Secret,
+					Audit:      svcs.Audit,
+					Reconciler: reconcile.NewExecutor(svcs.Audit),
+				})
+				if err != nil {
+					t.Fatalf("ddns.NewService: %v", err)
+				}
+				t.Cleanup(bareDDNS.Stop)
+				bareDDNS.RegisterProviderRefChecker(svcs.Exposure.CheckDNSProviderReferences)
+				svcs.DDNS = bareDDNS
+			},
+			wantErr:    ddns.ErrDependencyMissing,
+			wantSubstr: "IPSourceRefChecker",
+		},
+		{
+			name: "missing_tunnel_server_ref_checker",
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				bareTunnel, err := tunnel.NewService(tunnel.ServiceConfig{
+					App:         svcs.App,
+					DataRootDir: t.TempDir(),
+					NetMgr:      svcs.Netx,
+					Secrets:     svcs.Secret,
+					Snapshots:   svcs.Snapshot,
+					Reconciler:  reconcile.NewExecutor(svcs.Audit),
+					Audit:       svcs.Audit,
+					UserLookup:  noopUserLookup,
+				})
+				if err != nil {
+					t.Fatalf("tunnel.NewService: %v", err)
+				}
+				t.Cleanup(bareTunnel.Stop)
+				svcs.Tunnel = bareTunnel
+			},
+			wantErr:    tunnel.ErrDependencyMissing,
+			wantSubstr: "ServerRefChecker",
 		},
 	}
 
@@ -682,13 +830,90 @@ func TestServicesStartFailsWhenRequiredDependencyMissing(t *testing.T) {
 			}
 			t.Cleanup(svcs.Stop)
 
-			tc.breakFn(svcs)
+			tc.breakFn(t, svcs, mk)
 
-			if err := svcs.Start(context.Background()); !errors.Is(err, tc.wantErr) {
+			err = svcs.Start(context.Background())
+			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("expected Services.Start error %v, got %v", tc.wantErr, err)
+			}
+			if tc.wantSubstr != "" && !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("expected Services.Start error to mention %q, got %v", tc.wantSubstr, err)
 			}
 		})
 	}
+}
+
+func TestStreamServicesRequireUserLookup(t *testing.T) {
+	t.Parallel()
+	app := pbtest.NewApp(t)
+	mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{DataRootDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("load master key: %v", err)
+	}
+	auditSvc := audit.NewService(app, nil)
+	secretSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatalf("secret.NewService: %v", err)
+	}
+	snapSvc := snapshot.NewService(app)
+	rec := reconcile.NewExecutor(auditSvc)
+	netMgr := netx.NewManager(netx.Config{Sys: staticMCPTestSysNet{}})
+	mihomoSvc, err := mihomo.NewService(mihomo.ServiceConfig{App: app, Audit: auditSvc})
+	if err != nil {
+		t.Fatalf("mihomo.NewService: %v", err)
+	}
+
+	t.Run("traffic_nil_user_lookup", func(t *testing.T) {
+		svc, err := traffic.NewService(traffic.ServiceConfig{
+			App:         app,
+			DataRootDir: t.TempDir(),
+			Mihomo:      mihomoSvc,
+			NetMgr:      netMgr,
+			Audit:       auditSvc,
+		})
+		if err == nil {
+			svc.Stop()
+			t.Fatalf("expected traffic.NewService to reject nil UserLookup, got nil error")
+		}
+		if !strings.Contains(err.Error(), "UserLookup") {
+			t.Fatalf("expected UserLookup error, got %v", err)
+		}
+	})
+
+	t.Run("tunnel_nil_user_lookup", func(t *testing.T) {
+		svc, err := tunnel.NewService(tunnel.ServiceConfig{
+			App:         app,
+			DataRootDir: t.TempDir(),
+			NetMgr:      netMgr,
+			Secrets:     secretSvc,
+			Snapshots:   snapSvc,
+			Reconciler:  rec,
+			Audit:       auditSvc,
+		})
+		if err == nil {
+			svc.Stop()
+			t.Fatalf("expected tunnel.NewService to reject nil UserLookup, got nil error")
+		}
+		if !strings.Contains(err.Error(), "UserLookup") {
+			t.Fatalf("expected UserLookup error, got %v", err)
+		}
+	})
+
+	t.Run("proxy_nil_user_lookup", func(t *testing.T) {
+		svc, err := proxy.NewService(proxy.ServiceConfig{
+			App:             app,
+			MasterKey:       mk,
+			Audit:           auditSvc,
+			MihomoInstances: mihomoSvc,
+		})
+		if err == nil {
+			svc.Stop()
+			t.Fatalf("expected proxy.NewService to reject nil UserLookup, got nil error")
+		}
+		if !strings.Contains(err.Error(), "UserLookup") {
+			t.Fatalf("expected UserLookup error, got %v", err)
+		}
+	})
 }
 
 // TestProxyApplyPlanSurfacesStructuredWarningWhenStateSaveFails 验证端到端 Apply 链路：

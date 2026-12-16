@@ -15,7 +15,6 @@ import (
 	"unicode"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
-	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
@@ -291,6 +290,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if cfg.Snapshots == nil {
 		return nil, errors.New("tunnel service requires snapshot store")
 	}
+	if cfg.UserLookup == nil {
+		return nil, errors.New("tunnel service requires UserLookup")
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -312,9 +314,6 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 
 	app := cfg.App
 	userLookup := cfg.UserLookup
-	if userLookup == nil {
-		userLookup = auth.NewUserTokenKeyLookup(app)
-	}
 	svc := &Service{
 		app:           app,
 		dataDir:       tunnelDataDir,

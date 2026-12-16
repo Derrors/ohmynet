@@ -285,31 +285,48 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 	}
 	recMu.Unlock()
 
+	var reloadErr error
 	if prevDeploy != newDeploy {
-		_ = s.notifyCertUpdated(ctx)
+		if err := s.notifyCertUpdated(ctx); err != nil {
+			reloadErr = err
+			s.logger.Warn("reload ingress certificates after certificate update failed",
+				"cert_id", dto.ID,
+				"deploy_ingress", newDeploy,
+				"error", err,
+			)
+			dto.Warnings = append(dto.Warnings, WarningItem{
+				Code:   WarnIngressReloadFailed,
+				Params: map[string]any{"error": err.Error()},
+			})
+		}
 	}
 
+	detail := map[string]any{
+		"domains":                 dto.Domains,
+		"deploy_ingress":          dto.DeployIngress,
+		"export_dir":              dto.ExportDir,
+		"domains_changed":         domainsChanged,
+		"reissue_config_changed":  reissueConfigChanged,
+		"effective_on_next_issue": dto.EffectiveOnNextIssue,
+		"status":                  dto.Status,
+	}
+	if reloadErr != nil {
+		detail["reload_error"] = reloadErr.Error()
+		detail["warnings"] = dto.Warnings
+	}
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "acme.cert.update",
 		Target: dto.ID,
 		Result: audit.ResultOK,
-		Detail: map[string]any{
-			"domains":                 dto.Domains,
-			"deploy_ingress":          dto.DeployIngress,
-			"export_dir":              dto.ExportDir,
-			"domains_changed":         domainsChanged,
-			"reissue_config_changed":  reissueConfigChanged,
-			"effective_on_next_issue": dto.EffectiveOnNextIssue,
-			"status":                  dto.Status,
-		},
-		IP: ip,
+		Detail: detail,
+		IP:     ip,
 	})
 	return &dto, nil
 }
 
-// DeleteCertificate 删除证书及其私钥，并通知 ingress 卸载该证书；返回原匹配该证书的 ingress 路由列表供提示（持记录锁）。
-func (s *Service) DeleteCertificate(ctx context.Context, actor, ip, id string) ([]string, error) {
+// DeleteCertificate 删除证书及其私钥，并通知 ingress 卸载该证书；返回原匹配该证书的 ingress 路由列表与附加告警（持记录锁）。
+func (s *Service) DeleteCertificate(ctx context.Context, actor, ip, id string) (*DeleteCertificateResult, error) {
 	cleanID := strings.TrimSpace(id)
 	recMu := s.recordLockForCert(cleanID)
 	recMu.Lock()
@@ -340,22 +357,45 @@ func (s *Service) DeleteCertificate(ctx context.Context, actor, ip, id string) (
 	recMu.Unlock()
 
 	if keyID != "" {
-		_ = s.secrets.Delete(ctx, actor, ip, keyID)
+		if delKeyErr := s.secrets.Delete(ctx, actor, ip, keyID); delKeyErr != nil {
+			s.logger.Warn("delete certificate private key secret failed", "cert_id", id, "secret_id", keyID, "error", delKeyErr)
+		}
 	}
-	_ = s.notifyCertUpdated(ctx)
 
+	res := &DeleteCertificateResult{
+		UsedByIngressRoutes: usedBy,
+	}
+	var reloadErr error
+	if err := s.notifyCertUpdated(ctx); err != nil {
+		reloadErr = err
+		s.logger.Warn("reload ingress certificates after certificate delete failed",
+			"cert_id", id,
+			"domains", domains,
+			"error", err,
+		)
+		res.Warnings = append(res.Warnings, WarningItem{
+			Code:   WarnIngressReloadFailed,
+			Params: map[string]any{"error": err.Error()},
+		})
+	}
+
+	detail := map[string]any{
+		"domains":        domains,
+		"ingress_routes": usedBy,
+	}
+	if reloadErr != nil {
+		detail["reload_error"] = reloadErr.Error()
+		detail["warnings"] = res.Warnings
+	}
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "acme.cert.delete",
 		Target: id,
 		Result: audit.ResultOK,
-		Detail: map[string]any{
-			"domains":        domains,
-			"ingress_routes": usedBy,
-		},
-		IP: ip,
+		Detail: detail,
+		IP:     ip,
 	})
-	return usedBy, nil
+	return res, nil
 }
 
 func hasCurrentlyValidCert(rec *core.Record, now time.Time) bool {

@@ -621,21 +621,21 @@ func TestAuthUserHelpersAndTokenKeyLookup(t *testing.T) {
 		t.Fatal("admin must pass IsAdmin")
 	}
 
-	// 统一的 tokenKey 查询在 Service 方法与包级构造函数间行为一致。
-	fnLookup := auth.NewUserTokenKeyLookup(app)
-	for name, lookup := range map[string]func(string) (string, bool){
-		"service": authSvc.LookupUserTokenKey,
-		"helper":  fnLookup,
-	} {
-		tk, ok := lookup(viewer.Id)
-		if !ok || tk != viewer.TokenKey() {
-			t.Fatalf("%s lookup existing user: got (%q, %v), want (%q, true)", name, tk, ok, viewer.TokenKey())
-		}
-		if tk, ok := lookup("nonexistent-user-id"); ok || tk != "" {
-			t.Fatalf("%s lookup missing user: got (%q, %v), want (\"\", false)", name, tk, ok)
-		}
-		if tk, ok := lookup(su.Id); ok || tk != "" {
-			t.Fatalf("%s lookup superuser ID must not match users collection: got (%q, %v)", name, tk, ok)
-		}
+	// authSvc.LookupUserTokenKey 必须准确区分：已存在用户、不存在用户（sql.ErrNoRows -> exists=false, err=nil）与底层数据库故障（err!=nil）。
+	tk, ok, err := authSvc.LookupUserTokenKey(viewer.Id)
+	if err != nil || !ok || tk != viewer.TokenKey() {
+		t.Fatalf("lookup existing user: got (%q, %v, %v), want (%q, true, nil)", tk, ok, err, viewer.TokenKey())
+	}
+	if tk, ok, err := authSvc.LookupUserTokenKey("nonexistent-user-id"); err != nil || ok || tk != "" {
+		t.Fatalf("lookup missing user: got (%q, %v, %v), want (\"\", false, nil)", tk, ok, err)
+	}
+	if tk, ok, err := authSvc.LookupUserTokenKey(su.Id); err != nil || ok || tk != "" {
+		t.Fatalf("lookup superuser ID must not match users collection: got (%q, %v, %v)", tk, ok, err)
+	}
+
+	// nil receiver / 未初始化 app 必须返回明确错误，绝不伪装成「用户不存在/会话已吊销」。
+	var nilSvc *auth.Service
+	if _, ok, err := nilSvc.LookupUserTokenKey(viewer.Id); err == nil || ok {
+		t.Fatalf("nil auth service lookup must return error, got ok=%v err=%v", ok, err)
 	}
 }

@@ -230,6 +230,7 @@ func TestScheduledRefreshAutoApplyPersistsAndLogsWarnings(t *testing.T) {
 		Audit:           auditSvc,
 		MihomoInstances: mihomoSvc,
 		MihomoConfig:    bridge,
+		UserLookup:      func(string) (string, bool, error) { return "", true, nil },
 		Logger:          logger,
 		Now:             func() time.Time { return now },
 	})

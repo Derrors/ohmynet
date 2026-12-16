@@ -146,6 +146,7 @@ func setupTunnelTestEnv(t *testing.T) *tunnelTestEnv {
 		MihomoManaged:       managedSvc,
 		Reconciler:          recExec,
 		Audit:               auditSvc,
+		UserLookup:          authSvc.LookupUserTokenKey,
 		ResolveTimeout:      2 * time.Second,
 		ResolveInterval:     time.Hour,
 		StartupStableWindow: 150 * time.Millisecond,

@@ -599,6 +599,7 @@ func newExposureTestEnv(t *testing.T) *exposureTestEnv {
 		Snapshots:   snapshot.NewService(app),
 		Reconciler:  reconcile.NewExecutor(auditSvc),
 		Audit:       auditSvc,
+		UserLookup:  func(string) (string, bool, error) { return "", true, nil },
 		Logger:      logger,
 	})
 	if err != nil {

@@ -406,18 +406,20 @@ func (s *Service) DeleteAgent(ctx context.Context, actor, ip, agentID string, fo
 		return err
 	}
 
-	// Q4 #1：存在关联 frp_server 时一律返回 409 Conflict（强制删除同样受限）。
+	// 存在关联 frp_server 时一律返回 409 Conflict（强制删除同样受限）；
+	// 缺少引用检查器时闭环拒绝，绝不静默放行删除。
 	s.hooksMu.RLock()
 	refChecker := s.frpServerRefChecker
 	s.hooksMu.RUnlock()
-	if refChecker != nil {
-		refs, refErr := refChecker(ctx, agentID)
-		if refErr != nil {
-			return fmt.Errorf("check referencing frp servers: %w", refErr)
-		}
-		if len(refs) > 0 {
-			return &InUseError{AgentID: agentID, References: refs}
-		}
+	if refChecker == nil {
+		return fmt.Errorf("%w: FRPServerRefChecker", ErrDependencyMissing)
+	}
+	refs, refErr := refChecker(ctx, agentID)
+	if refErr != nil {
+		return fmt.Errorf("check referencing frp servers: %w", refErr)
+	}
+	if len(refs) > 0 {
+		return &InUseError{AgentID: agentID, References: refs}
 	}
 
 	baseURL := rec.GetString("url")

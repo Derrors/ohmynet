@@ -297,8 +297,11 @@ func computeBackoff(failCount int) time.Duration {
 	return d
 }
 
-// Start 启动 DDNS 定时巡检循环（默认每 5 分钟）；重复调用幂等。
-func (s *Service) Start(ctx context.Context) {
+// Start 校验必需依赖后启动 DDNS 定时巡检循环（默认每 5 分钟）；重复调用幂等。
+func (s *Service) Start(ctx context.Context) error {
+	if err := s.ValidateRequiredDeps(); err != nil {
+		return err
+	}
 	s.schedRunner.StartLoop(ctx, schedule.LoopOptions{
 		Name:     "ddns.sync",
 		Interval: s.syncInterval,
@@ -308,6 +311,7 @@ func (s *Service) Start(ctx context.Context) {
 			s.logger.Warn("ddns scheduled sync pass error", "error", err)
 		}
 	})
+	return nil
 }
 
 // Stop 优雅停止 DDNS 定时巡检循环。

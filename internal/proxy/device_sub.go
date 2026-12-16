@@ -517,8 +517,15 @@ func (s *Service) CreateDeviceSubscription(ctx context.Context, actor, ip, insta
 		return nil, err
 	}
 	devID := strings.TrimSpace(in.Device)
-	if devID != "" && s.deviceLookup != nil {
-		if _, exists, lErr := s.deviceLookup(ctx, devID); lErr != nil || !exists {
+	if devID != "" {
+		if s.deviceLookup == nil {
+			return nil, fmt.Errorf("%w: DeviceLookup", ErrDependencyMissing)
+		}
+		_, exists, lErr := s.deviceLookup(ctx, devID)
+		if lErr != nil {
+			return nil, fmt.Errorf("lookup device %q: %w", devID, lErr)
+		}
+		if !exists {
 			return nil, fmt.Errorf("%w: device %q not found", ErrInvalidInput, devID)
 		}
 	}
@@ -600,8 +607,15 @@ func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID
 		return nil, err
 	}
 	devID := strings.TrimSpace(in.Device)
-	if devID != "" && s.deviceLookup != nil {
-		if _, exists, lErr := s.deviceLookup(ctx, devID); lErr != nil || !exists {
+	if devID != "" {
+		if s.deviceLookup == nil {
+			return nil, fmt.Errorf("%w: DeviceLookup", ErrDependencyMissing)
+		}
+		_, exists, lErr := s.deviceLookup(ctx, devID)
+		if lErr != nil {
+			return nil, fmt.Errorf("lookup device %q: %w", devID, lErr)
+		}
+		if !exists {
 			return nil, fmt.Errorf("%w: device %q not found", ErrInvalidInput, devID)
 		}
 	}

@@ -435,6 +435,9 @@ func (s *Service) withConsistentRead(
 
 // NewService 初始化流量服务及其内部组件（打开独立的 traffic.db 并完成迁移）。
 func NewService(cfg ServiceConfig) (*Service, error) {
+	if cfg.UserLookup == nil {
+		return nil, errors.New("traffic service requires UserLookup")
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()

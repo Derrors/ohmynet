@@ -63,6 +63,7 @@ func setupLoopbackTunnelService(t *testing.T, env *tunnelTestEnv, agentProv tunn
 		AgentProvider:       agentProv,
 		Reconciler:          reconcile.NewExecutor(env.auditSvc),
 		Audit:               env.auditSvc,
+		UserLookup:          func(string) (string, bool, error) { return "", true, nil },
 		ResolveTimeout:      2 * time.Second,
 		ResolveInterval:     time.Hour,
 		StartupStableWindow: 50 * time.Millisecond,

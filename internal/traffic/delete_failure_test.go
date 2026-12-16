@@ -98,6 +98,7 @@ func setupDeleteLifecycleEnv(t *testing.T) *testDeleteEnv {
 		DataRootDir:   rootDir,
 		NetMgr:        netMgr,
 		Mihomo:        mihomoSvc,
+		UserLookup:    func(string) (string, bool, error) { return "", true, nil },
 		FlushInterval: time.Hour,
 	})
 	if err != nil {
@@ -382,6 +383,7 @@ func TestDeleteMihomoInstanceCleanupFailureSurfacesErrorAndRecoversOnRestart(t *
 		DataRootDir:   env.rootDir,
 		NetMgr:        env.netMgr,
 		Mihomo:        env.mihomoSvc,
+		UserLookup:    func(string) (string, bool, error) { return "", true, nil },
 		FlushInterval: time.Hour,
 	})
 	if err != nil {

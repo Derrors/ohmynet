@@ -52,6 +52,7 @@ func TestOnAgentFRPSConfigAppliedStartsSupervisedForUnsupervisedErrorServer(t *t
 		AgentProvider:       prov,
 		Reconciler:          reconcile.NewExecutor(env.auditSvc),
 		Audit:               env.auditSvc,
+		UserLookup:          func(string) (string, bool, error) { return "", true, nil },
 		EngineClock:         clk,
 		ResolveTimeout:      time.Second,
 		ResolveInterval:     time.Hour,

@@ -587,7 +587,22 @@ func (s *Service) pruneSnapshotsForSource(sourceID string, now time.Time) {
 }
 
 // StartScheduler 启动订阅定时刷新调度器，并在启动时补完上次中断或失败的实例删除级联清理任务。
-func (s *Service) StartScheduler(ctx context.Context) {
+// ValidateRequiredDeps 校验 proxy 服务必需的跨模块依赖均已配置。
+func (s *Service) ValidateRequiredDeps() error {
+	if s == nil {
+		return nil
+	}
+	if s.deviceLookup == nil {
+		return fmt.Errorf("%w: DeviceLookup", ErrDependencyMissing)
+	}
+	return nil
+}
+
+// StartScheduler 校验必需依赖后启动定时刷新调度器（每分钟扫描到期订阅源），并先行恢复上次未完成的实例清理任务。
+func (s *Service) StartScheduler(ctx context.Context) error {
+	if err := s.ValidateRequiredDeps(); err != nil {
+		return err
+	}
 	if err := s.RecoverPendingInstanceCleanups(ctx); err != nil && s.logger != nil {
 		s.logger.Warn("pending proxy instance cleanup recovery finished with errors", "error", err)
 	}
@@ -596,6 +611,7 @@ func (s *Service) StartScheduler(ctx context.Context) {
 		Interval: 1 * time.Minute,
 		Logger:   s.logger,
 	}, s.runDueRefreshes)
+	return nil
 }
 
 // Stop 停止定时刷新调度器及活跃控制台日志 WebSocket 客户端并等待退出。

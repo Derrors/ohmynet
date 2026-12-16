@@ -60,6 +60,8 @@ func TestOnAfterDeleteInstanceReportsFailureAuditsErrorAndRecoversOnStartup(t *t
 		Secrets:         secStore,
 		Audit:           auditSvc,
 		MihomoInstances: newTestMihomoService(t, app),
+		UserLookup:      func(string) (string, bool, error) { return "", true, nil },
+		DeviceLookup:    func(context.Context, string) (string, bool, error) { return "", false, nil },
 		Logger:          logger,
 	})
 	if err != nil {

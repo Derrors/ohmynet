@@ -279,15 +279,28 @@ func (s *Service) ReleaseOwnedCertificate(ctx context.Context, owner string, cer
 		recMu.Unlock()
 
 		if keyID != "" {
-			_ = s.secrets.Delete(ctx, audit.SystemActor(ModuleName), "", keyID)
+			if delKeyErr := s.secrets.Delete(ctx, audit.SystemActor(ModuleName), "", keyID); delKeyErr != nil {
+				s.logger.Warn("delete owned certificate private key secret failed", "cert_id", cleanID, "secret_id", keyID, "error", delKeyErr)
+			}
 		}
-		_ = s.notifyCertUpdated(ctx)
+		detail := map[string]any{"owner": cleanOwner, "domains": domains}
+		if reloadErr := s.notifyCertUpdated(ctx); reloadErr != nil {
+			s.logger.Warn("reload ingress certificates after releasing owned certificate failed",
+				"cert_id", cleanID,
+				"owner", cleanOwner,
+				"error", reloadErr,
+			)
+			reconcile.AddStepWarningCode(ctx, WarnIngressReloadFailed, map[string]any{
+				"error": reloadErr.Error(),
+			})
+			detail["reload_error"] = reloadErr.Error()
+		}
 		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "acme.cert.release_owned",
 			Target: cleanID,
 			Result: audit.ResultOK,
-			Detail: map[string]any{"owner": cleanOwner, "domains": domains},
+			Detail: detail,
 		})
 		return nil
 	}

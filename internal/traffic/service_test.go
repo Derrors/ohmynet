@@ -167,6 +167,7 @@ func newTrafficTestEnv(t *testing.T, initialNow time.Time) *trafficTestEnv {
 		NetMgr:      netMgr,
 		Secrets:     secretSvc,
 		Audit:       auditSvc,
+		UserLookup:  authSvc.LookupUserTokenKey,
 		Logger:      quietLogger(),
 		Clock:       env.getNow,
 	})
@@ -900,6 +901,7 @@ func TestStoredUnsafeGeoIPURLWarnsAndMasksOnGET(t *testing.T) {
 		App:         env.app,
 		DataRootDir: t.TempDir(),
 		DBPath:      ":memory:",
+		UserLookup:  func(string) (string, bool, error) { return "", true, nil },
 		Logger:      warnLogger,
 		Clock:       func() time.Time { return now },
 	})

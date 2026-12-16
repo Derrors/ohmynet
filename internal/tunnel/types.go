@@ -98,6 +98,8 @@ var (
 	ErrServerUnavailable = errors.New("frp server is not published or is pending deletion")
 	// ErrCorruptAppliedState 表示数据库中的 applied JSON 已损坏，绝不能当作「从未发布」放行。
 	ErrCorruptAppliedState = errors.New("corrupt applied frp state")
+	// ErrDependencyMissing 表示必需的跨模块依赖或引用检查器尚未注入。
+	ErrDependencyMissing = errors.New("tunnel required dependency not configured")
 )
 
 // PublishedServerView 描述 frp_servers 经 Reconciler 发布后的只读视图，供外部模块（如 exposure、traffic）消费。

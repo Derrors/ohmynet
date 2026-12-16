@@ -70,12 +70,22 @@ type Services struct {
 	auditDrain  schedule.Runner
 }
 
-// ValidateRequiredDeps 校验全部依赖延迟注入的子服务均已完成必需依赖装配。
+// ValidateRequiredDeps 校验全部依赖延迟注入或引用检查器注册的子服务均已完成必需依赖装配。
 func (s *Services) ValidateRequiredDeps() error {
 	if s == nil {
 		return nil
 	}
 	var errs []error
+	if s.Secret != nil {
+		if err := s.Secret.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.DDNS != nil {
+		if err := s.DDNS.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if s.ACME != nil {
 		if err := s.ACME.ValidateRequiredDeps(); err != nil {
 			errs = append(errs, err)
@@ -86,8 +96,23 @@ func (s *Services) ValidateRequiredDeps() error {
 			errs = append(errs, err)
 		}
 	}
+	if s.Tunnel != nil {
+		if err := s.Tunnel.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.Agent != nil {
+		if err := s.Agent.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if s.MihomoManaged != nil {
 		if err := s.MihomoManaged.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.Proxy != nil {
+		if err := s.Proxy.ValidateRequiredDeps(); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -119,7 +144,10 @@ func (s *Services) Start(ctx context.Context) error {
 		s.Netdiag.Start(runCtx)
 	}
 	if s.DDNS != nil {
-		s.DDNS.Start(runCtx)
+		if err := s.DDNS.Start(runCtx); err != nil {
+			s.Stop()
+			return err
+		}
 	}
 	if s.Traffic != nil {
 		s.Traffic.Start(runCtx)
@@ -137,16 +165,25 @@ func (s *Services) Start(ctx context.Context) error {
 		}
 	}
 	if s.Tunnel != nil {
-		s.Tunnel.Start(runCtx)
+		if err := s.Tunnel.Start(runCtx); err != nil {
+			s.Stop()
+			return err
+		}
 	}
 	if s.Agent != nil {
-		s.Agent.Start(runCtx)
+		if err := s.Agent.Start(runCtx); err != nil {
+			s.Stop()
+			return err
+		}
 	}
 	if s.Exposure != nil {
 		s.Exposure.Start(runCtx)
 	}
 	if s.Proxy != nil {
-		s.Proxy.StartScheduler(runCtx)
+		if err := s.Proxy.StartScheduler(runCtx); err != nil {
+			s.Stop()
+			return err
+		}
 	}
 	if s.Device != nil {
 		s.Device.Start(runCtx)

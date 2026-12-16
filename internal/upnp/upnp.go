@@ -476,18 +476,21 @@ func (c *ReadOnlyUPnPClient) discoverSSDP(ctx context.Context, srcV4 netip.Addr)
 		Timeout:  c.timeout,
 		OpenUDP4: c.openUDP4,
 	})
-	if err != nil {
-		return nil, err
-	}
-	candidates := make([]SSDPCandidate, 0, len(res.Responses))
-	for _, resp := range res.Responses {
-		if !isValidSSDPLocationScheme(resp.Location) {
-			continue
+	var candidates []SSDPCandidate
+	if res != nil {
+		candidates = make([]SSDPCandidate, 0, len(res.Responses))
+		for _, resp := range res.Responses {
+			if !isValidSSDPLocationScheme(resp.Location) {
+				continue
+			}
+			candidates = append(candidates, SSDPCandidate{
+				Location: resp.Location,
+				SenderIP: resp.SenderIP,
+			})
 		}
-		candidates = append(candidates, SSDPCandidate{
-			Location: resp.Location,
-			SenderIP: resp.SenderIP,
-		})
+	}
+	if err != nil {
+		return candidates, err
 	}
 	return candidates, nil
 }

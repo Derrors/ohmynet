@@ -117,6 +117,7 @@ func TestRotatingMultiADNSOrderDoesNotRestartFRPC(t *testing.T) {
 		MihomoManaged:       env.managedSvc,
 		Reconciler:          reconcile.NewExecutor(env.auditSvc),
 		Audit:               env.auditSvc,
+		UserLookup:          func(string) (string, bool, error) { return "", true, nil },
 		ResolveTimeout:      2 * time.Second,
 		ResolveInterval:     time.Hour,
 		StartupStableWindow: 100 * time.Millisecond,
@@ -248,6 +249,7 @@ func TestDeleteServerRemovesMaterializedCertFilesAndCleansOrphans(t *testing.T) 
 		MihomoManaged:       env.managedSvc,
 		Reconciler:          reconcile.NewExecutor(env.auditSvc),
 		Audit:               env.auditSvc,
+		UserLookup:          func(string) (string, bool, error) { return "", true, nil },
 		ResolveTimeout:      2 * time.Second,
 		ResolveInterval:     time.Hour,
 		StartupStableWindow: 100 * time.Millisecond,
@@ -334,7 +336,10 @@ func TestDeleteServerRemovesMaterializedCertFilesAndCleansOrphans(t *testing.T) 
 	}
 	startCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	tunSvc.Start(startCtx)
+	tunSvc.RegisterServerRefChecker(func(context.Context, string) ([]string, error) { return nil, nil })
+	if err := tunSvc.Start(startCtx); err != nil {
+		t.Fatalf("tunSvc.Start: %v", err)
+	}
 	if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
 		t.Fatalf("expected orphan frpc directory %s cleaned on Service.Start, stat err=%v", orphanDir, err)
 	}
@@ -368,6 +373,7 @@ func TestStickyTargetIPAndSupervisedAutoStartDeleteNoDeadlock(t *testing.T) {
 		MihomoManaged:       env.managedSvc,
 		Reconciler:          reconcile.NewExecutor(env.auditSvc),
 		Audit:               env.auditSvc,
+		UserLookup:          func(string) (string, bool, error) { return "", true, nil },
 		ResolveTimeout:      2 * time.Second,
 		ResolveInterval:     time.Hour,
 		StartupStableWindow: 40 * time.Millisecond,
@@ -493,7 +499,10 @@ func TestStickyTargetIPAndSupervisedAutoStartDeleteNoDeadlock(t *testing.T) {
 
 	startCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	tunSvc.Start(startCtx)
+	tunSvc.RegisterServerRefChecker(func(context.Context, string) ([]string, error) { return nil, nil })
+	if err := tunSvc.Start(startCtx); err != nil {
+		t.Fatalf("tunSvc.Start: %v", err)
+	}
 
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && failingAttempts.Load() < 3 {
@@ -757,6 +766,7 @@ func TestMultiADNSRotatingSubsetDoesNotRestartAndFailoverRotatesDeadIP(t *testin
 			MihomoManaged:       env.managedSvc,
 			Reconciler:          reconcile.NewExecutor(env.auditSvc),
 			Audit:               env.auditSvc,
+			UserLookup:          func(string) (string, bool, error) { return "", true, nil },
 			ResolveTimeout:      2 * time.Second,
 			ResolveInterval:     time.Hour,
 			StartupStableWindow: 40 * time.Millisecond,
@@ -882,6 +892,7 @@ func TestMultiADNSRotatingSubsetDoesNotRestartAndFailoverRotatesDeadIP(t *testin
 			MihomoManaged:            env.managedSvc,
 			Reconciler:               reconcile.NewExecutor(env.auditSvc),
 			Audit:                    env.auditSvc,
+			UserLookup:               func(string) (string, bool, error) { return "", true, nil },
 			ResolveTimeout:           2 * time.Second,
 			ResolveInterval:          time.Hour,
 			StartupStableWindow:      40 * time.Millisecond,
@@ -972,6 +983,7 @@ func TestMultiADNSRotatingSubsetDoesNotRestartAndFailoverRotatesDeadIP(t *testin
 			MihomoManaged:            env.managedSvc,
 			Reconciler:               reconcile.NewExecutor(env.auditSvc),
 			Audit:                    env.auditSvc,
+			UserLookup:               func(string) (string, bool, error) { return "", true, nil },
 			ResolveTimeout:           2 * time.Second,
 			ResolveInterval:          time.Hour,
 			StartupStableWindow:      40 * time.Millisecond,
@@ -1100,6 +1112,7 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 			Reconciler:          reconcile.NewExecutor(env.auditSvc),
 			AgentProvider:       prov,
 			Audit:               env.auditSvc,
+			UserLookup:          func(string) (string, bool, error) { return "", true, nil },
 			EngineClock:         clk,
 			ResolveTimeout:      time.Second,
 			ResolveInterval:     time.Hour,
@@ -1229,6 +1242,7 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 			MihomoManaged:       env.managedSvc,
 			Reconciler:          reconcile.NewExecutor(env.auditSvc),
 			Audit:               env.auditSvc,
+			UserLookup:          func(string) (string, bool, error) { return "", true, nil },
 			EngineClock:         clk,
 			ResolveTimeout:      time.Second,
 			ResolveInterval:     time.Hour,
@@ -1396,6 +1410,7 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 			MihomoManaged:     env.managedSvc,
 			Reconciler:        reconcile.NewExecutor(env.auditSvc),
 			Audit:             env.auditSvc,
+			UserLookup:        func(string) (string, bool, error) { return "", true, nil },
 			EngineClock:       clk,
 			ResolveTimeout:    time.Second,
 			ResolveInterval:   time.Hour,

@@ -68,16 +68,32 @@ func (s *stubPacketConn) SetReadDeadline(time.Time) error  { return nil }
 func (s *stubPacketConn) SetWriteDeadline(time.Time) error { return nil }
 
 type blockingSSDPConn struct {
-	local  *net.UDPAddr
-	closeC chan struct{}
-	once   sync.Once
+	local       *net.UDPAddr
+	incoming    []stubPacket
+	idx         int
+	readEntered chan struct{}
+	enterOnce   sync.Once
+	closeC      chan struct{}
+	once        sync.Once
 }
 
-func newBlockingSSDPConn(local *net.UDPAddr) *blockingSSDPConn {
-	return &blockingSSDPConn{local: local, closeC: make(chan struct{})}
+func newBlockingSSDPConn(local *net.UDPAddr, incoming ...stubPacket) *blockingSSDPConn {
+	return &blockingSSDPConn{
+		local:       local,
+		incoming:    incoming,
+		readEntered: make(chan struct{}),
+		closeC:      make(chan struct{}),
+	}
 }
 
-func (b *blockingSSDPConn) ReadFrom([]byte) (int, net.Addr, error) {
+func (b *blockingSSDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if b.idx < len(b.incoming) {
+		pkt := b.incoming[b.idx]
+		b.idx++
+		n := copy(p, pkt.data)
+		return n, pkt.from, nil
+	}
+	b.enterOnce.Do(func() { close(b.readEntered) })
 	<-b.closeC
 	return 0, nil, net.ErrClosed
 }
@@ -217,14 +233,14 @@ func TestSearchSSDPTargetsDedupLimitsAndCtxCancel(t *testing.T) {
 		t.Fatal("expected empty targets rejected")
 	}
 
-	// 验证 ctx 取消立即解除 ReadFrom 阻塞
+	// 验证 ctx 取消立即解除 ReadFrom 阻塞（经确定性通道同步，不依赖 sleep 或耗时阈值）
 	bConn := newBlockingSSDPConn(&net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 51001})
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	go func() {
-		time.Sleep(30 * time.Millisecond)
+		<-bConn.readEntered
 		cancel()
 	}()
-	start := time.Now()
 	_, err = SearchSSDP(ctx, SSDPSearchOptions{
 		SourceIP: srcIP,
 		Targets:  []string{SSDPTargetAll},
@@ -233,9 +249,6 @@ func TestSearchSSDPTargetsDedupLimitsAndCtxCancel(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("expected SearchSSDP to unblock immediately on ctx cancel, took %v", elapsed)
 	}
 }
 
@@ -264,5 +277,94 @@ func TestReadOnlyUPnPClientDiscoverSSDPFiltersNonHTTPScheme(t *testing.T) {
 	}
 	if len(cands) != 1 || cands[0].Location != "http://192.168.1.1:52869/desc.xml" || cands[0].SenderIP != netip.MustParseAddr("192.168.1.1") {
 		t.Fatalf("unexpected SSDP candidates: %+v", cands)
+	}
+}
+
+// TestDiscoverSSDPUsesFirstValidLocationAndKeepsCandidatesOnCancel 验证 UPnP SSDP 发现保留两项历史语义：
+// 1. 同一报文含多个 LOCATION 头时取第一个合法 HTTP/HTTPS URL（跳过非法 scheme，不被后续重复头覆盖）；
+// 2. ctx 取消时仍返回此前已收到的合法候选列表，不丢弃已采集结果。
+func TestDiscoverSSDPUsesFirstValidLocationAndKeepsCandidatesOnCancel(t *testing.T) {
+	t.Run("first_valid_location", func(t *testing.T) {
+		// 多 LOCATION 报文：跳过非法 ftp，取第一个合法 http URL，不被第二个合法 URL 覆盖。
+		multiLoc := []byte("HTTP/1.1 200 OK\r\n" +
+			"LOCATION: ftp://192.168.1.1/ignored.xml\r\n" +
+			"LOCATION: http://192.168.1.1:5000/first-valid.xml\r\n" +
+			"LOCATION: http://192.168.1.1:5000/second-later.xml\r\n" +
+			"SERVER: Router/1.0\r\n\r\n")
+		loc, _, _ := ParseSSDPResponseHeaders(multiLoc)
+		if loc != "http://192.168.1.1:5000/first-valid.xml" {
+			t.Fatalf("expected first valid LOCATION http://192.168.1.1:5000/first-valid.xml, got %q", loc)
+		}
+	})
+
+	t.Run("keeps_candidates_on_cancel", func(t *testing.T) {
+		// ctx 在收到第一个合法候选后取消：discoverSSDP 必须同时返回已收集到的候选与 context.Canceled。
+		bConn := newBlockingSSDPConn(
+			&net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 51003},
+			stubPacket{
+				data: []byte("HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:5000/early.xml\r\nSERVER: Router/1\r\n\r\n"),
+				from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 1900},
+			},
+		)
+		cli := NewReadOnlyUPnPClient(nil, nil)
+		cli.timeout = 5 * time.Second
+		cli.openUDP4 = func(netip.Addr) (net.PacketConn, error) { return bConn, nil }
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			<-bConn.readEntered
+			cancel()
+		}()
+
+		cands, err := cli.discoverSSDP(ctx, netip.MustParseAddr("192.168.1.2"))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got err=%v", err)
+		}
+		if len(cands) != 1 || cands[0].Location != "http://192.168.1.1:5000/early.xml" {
+			t.Fatalf("expected already-collected candidate preserved on ctx cancel, got %+v", cands)
+		}
+	})
+}
+
+// TestSearchSSDPHardeningNonHTTPStatusAndDefaultMaxResponses 验证 SSDP 搜索的两项安全加固：
+// 1. 仅接受起始行以 HTTP/ 开头的应答报文（拒绝伪造或回环请求/NOTIFY）；
+// 2. 默认单轮最多处理 DefaultSSDPMaxResponses（512）个 UDP 报文，防止泛洪耗尽资源。
+func TestSearchSSDPHardeningNonHTTPStatusAndDefaultMaxResponses(t *testing.T) {
+	// 1. 非 HTTP/ 起始行即使包含合法 LOCATION 也必须被忽略。
+	nonHTTPPackets := []string{
+		"NOTIFY * HTTP/1.1\r\nLOCATION: http://192.168.1.1:5000/notify.xml\r\nSERVER: Router/1\r\n\r\n",
+		"M-SEARCH * HTTP/1.1\r\nLOCATION: http://192.168.1.1:5000/msearch.xml\r\n\r\n",
+		"GARBAGE\r\nLOCATION: http://192.168.1.1:5000/garbage.xml\r\n\r\n",
+	}
+	for _, raw := range nonHTTPPackets {
+		if loc, srv, st := ParseSSDPResponseHeaders([]byte(raw)); loc != "" || srv != "" || st != "" {
+			t.Fatalf("expected non-HTTP/ status line rejected for %q, got loc=%q srv=%q st=%q", raw, loc, srv, st)
+		}
+	}
+
+	// 2. 默认 MaxResponses=512 上限：构造 600 个不同应答，单轮只处理前 512 个报文。
+	packets := make([]stubPacket, DefaultSSDPMaxResponses+88)
+	for i := range packets {
+		packets[i] = stubPacket{
+			data: []byte("HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.10:5000/dev-" + string(rune('a'+(i%26))) + ".xml\r\nSERVER: Dev/1\r\n\r\n"),
+			from: &net.UDPAddr{IP: net.IPv4(192, 168, byte(1+(i/200)), byte(1+(i%200))), Port: 1900},
+		}
+	}
+	conn := &stubPacketConn{
+		local:    &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 51004},
+		incoming: packets,
+	}
+	res, err := SearchSSDP(context.Background(), SSDPSearchOptions{
+		SourceIP: netip.MustParseAddr("192.168.1.2"),
+		Targets:  []string{SSDPTargetAll},
+		Timeout:  200 * time.Millisecond,
+		OpenUDP4: func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+	})
+	if err != nil {
+		t.Fatalf("SearchSSDP: %v", err)
+	}
+	if res.PacketsReceived != DefaultSSDPMaxResponses {
+		t.Fatalf("expected default MaxResponses cap=%d, got %d", DefaultSSDPMaxResponses, res.PacketsReceived)
 	}
 }

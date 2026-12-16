@@ -276,6 +276,8 @@ func (s *Service) handleStreamLogs(e *core.RequestEvent) error {
 				"code":    http.StatusServiceUnavailable,
 				"message": "server shutting down",
 			})
+		case errors.Is(err, streamguard.ErrUserLookupFailed):
+			return httperr.Write5xx(e, s.logger, http.StatusInternalServerError, httperr.CodeInternalError, "session verification unavailable", err, nil)
 		default:
 			return e.UnauthorizedError("valid log stream ticket or authentication required", nil)
 		}
@@ -313,6 +315,8 @@ func (s *Service) handleStreamLogs(e *core.RequestEvent) error {
 				"code":    http.StatusServiceUnavailable,
 				"message": "server shutting down",
 			})
+		case errors.Is(err, streamguard.ErrUserLookupFailed):
+			return httperr.Write5xx(e, s.logger, http.StatusInternalServerError, httperr.CodeInternalError, "session verification unavailable", err, nil)
 		default:
 			return e.UnauthorizedError("stream session revoked", nil)
 		}

@@ -54,6 +54,8 @@ var (
 	ErrPlanDrifted = errors.New("remote DNS state drifted since preview, please preview again")
 	// ErrPlanLocalDrifted 表示本地记录配置在预览之后已发生变化或被删除，要求重新预览。
 	ErrPlanLocalDrifted = fmt.Errorf("%w: local record changed since preview", ErrPlanDrifted)
+	// ErrDependencyMissing 表示必需的跨模块引用检查器尚未注册。
+	ErrDependencyMissing = errors.New("ddns required dependency not configured")
 )
 
 // ReferenceError 表示尝试删除仍被 DDNS 记录或外部模块（如 ACME 证书、待清理 TXT）引用的服务商或 IP 来源。

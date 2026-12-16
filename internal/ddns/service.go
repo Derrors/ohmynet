@@ -210,6 +210,25 @@ func (s *Service) RegisterIPSourceRefChecker(fn ProviderRefChecker) {
 	s.refCheckersMu.Unlock()
 }
 
+// ValidateRequiredDeps 校验删除 DNS 服务商与 IP 来源所需的跨模块引用检查器均已注册。
+func (s *Service) ValidateRequiredDeps() error {
+	if s == nil {
+		return nil
+	}
+	s.refCheckersMu.RLock()
+	provCount := len(s.providerRefCheckers)
+	ipCount := len(s.ipSourceRefCheckers)
+	s.refCheckersMu.RUnlock()
+	var errs []error
+	if provCount == 0 {
+		errs = append(errs, fmt.Errorf("%w: ProviderRefChecker", ErrDependencyMissing))
+	}
+	if ipCount == 0 {
+		errs = append(errs, fmt.Errorf("%w: IPSourceRefChecker", ErrDependencyMissing))
+	}
+	return errors.Join(errs...)
+}
+
 // FindSecretReferences 返回引用指定密钥 ID 的 DNS 服务商列表（供 secret.Service 删除前检查，S13）。
 func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]string, error) {
 	secretID = strings.TrimSpace(secretID)

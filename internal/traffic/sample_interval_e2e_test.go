@@ -172,6 +172,7 @@ func TestD1SampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 		Mihomo:        mihomoSvc,
 		NetMgr:        netMgr,
 		Secrets:       secSvc,
+		UserLookup:    func(string) (string, bool, error) { return "", true, nil },
 		FlushInterval: 100 * time.Millisecond,
 	})
 	if err != nil {
@@ -244,6 +245,7 @@ func TestD1SampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 		Mihomo:      mihomoSvc,
 		NetMgr:      netMgr,
 		Secrets:     secSvc,
+		UserLookup:  func(string) (string, bool, error) { return "", true, nil },
 	})
 	if err != nil {
 		t.Fatalf("reopen traffic svc: %v", err)

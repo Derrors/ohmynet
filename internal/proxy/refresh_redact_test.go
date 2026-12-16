@@ -76,6 +76,7 @@ func TestRefreshFailureRedactsBearerAndPEMAcrossPersistedAndNotifiedSinks(t *tes
 		Secrets:         secretSvc,
 		Audit:           auditSvc,
 		MihomoInstances: newTestMihomoService(t, app),
+		UserLookup:      func(string) (string, bool, error) { return "", true, nil },
 		Notifier:        notifier,
 		Fetcher:         fetcher,
 		Logger:          logger,

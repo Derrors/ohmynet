@@ -333,7 +333,10 @@ func newConsoleTestHarness(t *testing.T) *consoleTestHarness {
 		Audit:           auditSvc,
 		MihomoInstances: newTestMihomoService(t, app),
 		RuntimeConsole:  stub,
-		Logger:          logger,
+		UserLookup: func(userID string) (string, bool, error) {
+			return "tok" + strings.TrimPrefix(userID, "u"), true, nil
+		},
+		Logger: logger,
 	})
 	if err != nil {
 		t.Fatalf("new proxy service: %v", err)

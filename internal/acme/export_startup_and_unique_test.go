@@ -550,6 +550,9 @@ func TestServiceStartTriggersStartupExportRecovery(t *testing.T) {
 		}
 	}
 
+	svc.SetOnCertUpdated(func(context.Context) error { return nil })
+	svc.RegisterAccountRefChecker(func(context.Context, string) ([]string, error) { return nil, nil })
+
 	runCtx, cancel := context.WithCancel(ctx)
 	if err := svc.Start(runCtx); err != nil {
 		t.Fatalf("svc.Start: %v", err)

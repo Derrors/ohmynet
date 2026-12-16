@@ -130,6 +130,7 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 		DataRootDir: rootDir,
 		DBPath:      ":memory:",
 		NetMgr:      netMgr,
+		UserLookup:  func(string) (string, bool, error) { return "", true, nil },
 		Clock:       nowFn,
 		FaviconOptions: &traffic.FaviconProxyOptions{
 			CacheDir:        cacheDir,

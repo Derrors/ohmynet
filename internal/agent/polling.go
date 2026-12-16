@@ -19,8 +19,11 @@ import (
 	"ganigeorgiev.com/pocketbase/dbx"
 )
 
-// Start 启动每分钟状态巡检与每 10 分钟地址解析/TUN 排除同步循环（§5.3）。
-func (s *Service) Start(ctx context.Context) {
+// Start 校验必需依赖后启动每分钟状态巡检与每 10 分钟地址解析/TUN 排除同步循环（§5.3）。
+func (s *Service) Start(ctx context.Context) error {
+	if err := s.ValidateRequiredDeps(); err != nil {
+		return err
+	}
 	s.reconcileOrphanTUNExcludeOwners(ctx)
 
 	s.schedRunner.Start(ctx, "agent.polling", s.logger, func(runCtx context.Context) {
@@ -44,6 +47,7 @@ func (s *Service) Start(ctx context.Context) {
 			}
 		}
 	})
+	return nil
 }
 
 // Stop 优雅停止后台巡检循环。

@@ -133,31 +133,38 @@ type AccountInput struct {
 
 // CertificateDTO 为 API 返回的证书视图（cert_pem 为公开链，绝不含私钥明文）。
 type CertificateDTO struct {
-	ID                   string   `json:"id"`
-	Domains              []string `json:"domains"`
-	AccountID            string   `json:"account"`
-	AccountCA            string   `json:"account_ca,omitempty"`
-	DNSProviderID        string   `json:"dns_provider"`
-	DNSProviderName      string   `json:"dns_provider_name,omitempty"`
-	DNSProviderType      string   `json:"dns_provider_type,omitempty"`
-	KeyType              string   `json:"key_type"`
-	Status               string   `json:"status"`
-	CertPEM              string   `json:"cert_pem,omitempty"`
-	KeyID                string   `json:"key,omitempty"`
-	NotBefore            string   `json:"not_before,omitempty"`
-	NotAfter             string   `json:"not_after,omitempty"`
-	LastError            string   `json:"last_error,omitempty"`
-	FailCount            int      `json:"fail_count"`
-	NextAttemptAt        string   `json:"next_attempt_at,omitempty"`
-	DailyAttempts        int      `json:"daily_attempts"`
-	DailyAttemptsDate    string   `json:"daily_attempts_date,omitempty"`
-	DeployIngress        bool     `json:"deploy_ingress"`
-	ExportDir            string   `json:"export_dir,omitempty"`
-	OwnedBy              string   `json:"owned_by,omitempty"`
-	IngressRoutes        []string `json:"ingress_routes,omitempty"`          // 当前引用/匹配此证书的 ingress 路由主机名提示
-	EffectiveOnNextIssue bool     `json:"effective_on_next_issue,omitempty"` // R2：配置变更将在下次签发时生效的提示标志
-	Created              string   `json:"created"`
-	Updated              string   `json:"updated"`
+	ID                   string        `json:"id"`
+	Domains              []string      `json:"domains"`
+	AccountID            string        `json:"account"`
+	AccountCA            string        `json:"account_ca,omitempty"`
+	DNSProviderID        string        `json:"dns_provider"`
+	DNSProviderName      string        `json:"dns_provider_name,omitempty"`
+	DNSProviderType      string        `json:"dns_provider_type,omitempty"`
+	KeyType              string        `json:"key_type"`
+	Status               string        `json:"status"`
+	CertPEM              string        `json:"cert_pem,omitempty"`
+	KeyID                string        `json:"key,omitempty"`
+	NotBefore            string        `json:"not_before,omitempty"`
+	NotAfter             string        `json:"not_after,omitempty"`
+	LastError            string        `json:"last_error,omitempty"`
+	FailCount            int           `json:"fail_count"`
+	NextAttemptAt        string        `json:"next_attempt_at,omitempty"`
+	DailyAttempts        int           `json:"daily_attempts"`
+	DailyAttemptsDate    string        `json:"daily_attempts_date,omitempty"`
+	DeployIngress        bool          `json:"deploy_ingress"`
+	ExportDir            string        `json:"export_dir,omitempty"`
+	OwnedBy              string        `json:"owned_by,omitempty"`
+	IngressRoutes        []string      `json:"ingress_routes,omitempty"`          // 当前引用/匹配此证书的 ingress 路由主机名提示
+	EffectiveOnNextIssue bool          `json:"effective_on_next_issue,omitempty"` // R2：配置变更将在下次签发时生效的提示标志
+	Warnings             []WarningItem `json:"warnings,omitempty"`                // 更新后的附加告警（例如 ingress 热重载失败）
+	Created              string        `json:"created"`
+	Updated              string        `json:"updated"`
+}
+
+// DeleteCertificateResult 表示删除证书后的受影响路由与附加告警（如 ingress 卸载重载失败）。
+type DeleteCertificateResult struct {
+	UsedByIngressRoutes []string      `json:"used_by_ingress_routes"`
+	Warnings            []WarningItem `json:"warnings,omitempty"`
 }
 
 // CertificateInput 为创建/更新证书配置的请求体。

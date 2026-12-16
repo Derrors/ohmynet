@@ -379,6 +379,7 @@ func newTestProxyHarness(t *testing.T, initialConfigYAML string) *testProxyHarne
 		Audit:           auditSvc,
 		MihomoInstances: mihomoSvc,
 		MihomoConfig:    bridge,
+		UserLookup:      func(string) (string, bool, error) { return "", true, nil },
 		Notifier:        notifier,
 		Logger:          logger,
 		Now: func() time.Time {

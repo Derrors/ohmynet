@@ -179,6 +179,25 @@ func (s *Service) SetOnFRPSConfigApplied(fn func(ctx context.Context, agentID st
 	s.hooksMu.Unlock()
 }
 
+// ValidateRequiredDeps 校验 agent 服务必需的跨模块延迟依赖均已注入。
+func (s *Service) ValidateRequiredDeps() error {
+	if s == nil {
+		return nil
+	}
+	s.hooksMu.RLock()
+	refChecker := s.frpServerRefChecker
+	onApplied := s.onFRPSConfigApplied
+	s.hooksMu.RUnlock()
+	var errs []error
+	if refChecker == nil {
+		errs = append(errs, fmt.Errorf("%w: FRPServerRefChecker", ErrDependencyMissing))
+	}
+	if onApplied == nil {
+		errs = append(errs, fmt.Errorf("%w: OnFRPSConfigApplied", ErrDependencyMissing))
+	}
+	return errors.Join(errs...)
+}
+
 func (s *Service) notifyFRPSConfigApplied(ctx context.Context, agentID string) {
 	s.hooksMu.RLock()
 	fn := s.onFRPSConfigApplied

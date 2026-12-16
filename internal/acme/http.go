@@ -115,14 +115,18 @@ func (s *Service) handleUpdateCertificate(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleDeleteCertificate(e *core.RequestEvent) error {
-	usedBy, err := s.DeleteCertificate(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"))
+	res, err := s.DeleteCertificate(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), e.Request.PathValue("id"))
 	if err != nil {
 		return s.writeACMEError(e, err)
 	}
-	return e.JSON(http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"deleted":                true,
-		"used_by_ingress_routes": usedBy,
-	})
+		"used_by_ingress_routes": res.UsedByIngressRoutes,
+	}
+	if len(res.Warnings) > 0 {
+		payload["warnings"] = res.Warnings
+	}
+	return e.JSON(http.StatusOK, payload)
 }
 
 func (s *Service) handlePreviewIssue(e *core.RequestEvent) error {

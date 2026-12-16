@@ -159,11 +159,22 @@ func (s *Service) SetLogger(logger *slog.Logger) {
 }
 
 // LookupUserTokenKey 按用户 ID 查询 ohmynet users 集合当前 tokenKey。
-func (s *Service) LookupUserTokenKey(userID string) (string, bool) {
-	if s == nil {
-		return "", false
+// 用户不存在（sql.ErrNoRows）返回 ("", false, nil)；数据库或其他查询故障返回 ("", false, err)。
+func (s *Service) LookupUserTokenKey(userID string) (string, bool, error) {
+	if s == nil || s.app == nil {
+		return "", false, errors.New("auth service app is nil")
 	}
-	return lookupUserTokenKey(s.app, userID)
+	rec, err := s.app.FindRecordById(collections.CollectionUsers, userID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if rec == nil {
+		return "", false, nil
+	}
+	return rec.TokenKey(), true, nil
 }
 
 // SetSetupLimiter 允许替换初始化接口专用按 IP 限流器（供测试或自定义限流策略使用）。

@@ -62,6 +62,8 @@ type SSDPSearchOptions struct {
 	MaxPacketBytes int
 	// MaxResponses 为单轮最多读取的 UDP 报文数；<= 0 时使用 DefaultSSDPMaxResponses。
 	MaxResponses int
+	// IgnoreReadErrors 为 true 时，在 ctx 未取消的情况下遇到非超时 UDP 读错误将终止本轮读取并返回已收集响应与 nil 错误。
+	IgnoreReadErrors bool
 	// OpenUDP4 可选覆盖底层多播 UDP4 socket 构造器（仅用于单元测试）；为空时走 NetMgr.ListenMulticastUDP4。
 	OpenUDP4 func(srcIP netip.Addr) (net.PacketConn, error)
 }
@@ -167,7 +169,7 @@ func SearchSSDP(ctx context.Context, opts SSDPSearchOptions) (*SSDPSearchResult,
 			if errors.As(rErr, &ne) && ne.Timeout() {
 				break
 			}
-			if len(res.Responses) > 0 {
+			if len(res.Responses) > 0 || opts.IgnoreReadErrors {
 				break
 			}
 			return res, fmt.Errorf("read SSDP response: %w", rErr)
@@ -206,9 +208,12 @@ func SearchSSDP(ctx context.Context, opts SSDPSearchOptions) (*SSDPSearchResult,
 
 // ParseSSDPResponseHeaders 解析单条 SSDP HTTP 应答报文中的 LOCATION、SERVER 与 ST 响应头。
 // 非 HTTP/ 起始行的报文（例如回环收到的 M-SEARCH 请求或非标准载荷）直接忽略并返回空值。
+// 当报文含多个 LOCATION 头时，优先取第一个合法的 http/https URL（带非空 host），
+// 仅在全部 LOCATION 均非法时回退到第一个非空原始值，供调用方按需统计拒绝数。
 func ParseSSDPResponseHeaders(raw []byte) (location, server, st string) {
 	sc := bufio.NewScanner(bytes.NewReader(raw))
 	firstLine := true
+	var firstValidLocation, firstRawLocation string
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if firstLine {
@@ -228,12 +233,22 @@ func ParseSSDPResponseHeaders(raw []byte) (location, server, st string) {
 		val := strings.TrimSpace(v)
 		switch strings.ToLower(strings.TrimSpace(k)) {
 		case "location":
-			location = val
+			if val != "" && firstRawLocation == "" {
+				firstRawLocation = val
+			}
+			if firstValidLocation == "" && isValidSSDPLocationScheme(val) {
+				firstValidLocation = val
+			}
 		case "server":
 			server = val
 		case "st":
 			st = val
 		}
+	}
+	if firstValidLocation != "" {
+		location = firstValidLocation
+	} else {
+		location = firstRawLocation
 	}
 	return location, server, st
 }

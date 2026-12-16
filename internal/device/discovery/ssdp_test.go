@@ -419,3 +419,43 @@ func TestSSDPDiscoverPreservesPhysicalSourceAndInterfaceBinding(t *testing.T) {
 		})
 	}
 }
+
+type nonTimeoutErrPacketConn struct {
+	local net.Addr
+	err   error
+}
+
+func (c *nonTimeoutErrPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	return 0, nil, c.err
+}
+func (c *nonTimeoutErrPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+func (c *nonTimeoutErrPacketConn) Close() error                              { return nil }
+func (c *nonTimeoutErrPacketConn) LocalAddr() net.Addr                       { return c.local }
+func (c *nonTimeoutErrPacketConn) SetDeadline(time.Time) error               { return nil }
+func (c *nonTimeoutErrPacketConn) SetReadDeadline(time.Time) error           { return nil }
+func (c *nonTimeoutErrPacketConn) SetWriteDeadline(time.Time) error          { return nil }
+
+func TestSSDPDiscoverNonTimeoutReadErrorReturnsEmptyNil(t *testing.T) {
+	sys := &fakeSysNet{
+		links:  []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}},
+		routes: []netx.RouteInfo{{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1")}},
+		addrs:  []netx.IPAddrInfo{{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.2"), PrefixLen: 24}},
+	}
+	netMgr := netx.NewManager(netx.Config{Sys: sys})
+	conn := &nonTimeoutErrPacketConn{
+		local: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50225},
+		err:   errors.New("simulated non-timeout udp read failure"),
+	}
+	cli := discovery.NewSSDPClient(netMgr, discovery.SSDPOptions{
+		CollectWindow: 50 * time.Millisecond,
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+	})
+
+	obs, stats, err := cli.Discover(context.Background(), "", time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("expected nil error on non-timeout SSDP read failure, got %v", err)
+	}
+	if len(obs) != 0 || stats.PacketsReceived != 0 {
+		t.Fatalf("expected empty result on immediate non-timeout read failure, got obs=%+v stats=%+v", obs, stats)
+	}
+}

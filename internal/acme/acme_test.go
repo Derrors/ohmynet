@@ -832,6 +832,9 @@ func TestSchedulerStartRunsInitialCheckWithoutWaiting12Hours(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	svc.SetOnCertUpdated(func(context.Context) error { return nil })
+	svc.RegisterAccountRefChecker(func(context.Context, string) ([]string, error) { return nil, nil })
+
 	runCtx, cancel := context.WithCancel(context.Background())
 	if err := svc.Start(runCtx); err != nil {
 		t.Fatalf("svc.Start: %v", err)

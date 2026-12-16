@@ -1205,6 +1205,8 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 			http.Error(w, "too many concurrent console log WebSocket connections for user", http.StatusTooManyRequests)
 		case errors.Is(err, streamguard.ErrClosed):
 			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		case errors.Is(err, streamguard.ErrUserLookupFailed):
+			httperr.WriteStd5xx(w, r, s.logger, http.StatusInternalServerError, "session verification unavailable", err)
 		default:
 			http.Error(w, err.Error(), http.StatusUnauthorized)
 		}
@@ -1238,6 +1240,9 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 		switch {
 		case errors.Is(err, streamguard.ErrSessionRevoked):
 			streamguard.CloseWSBounded(conn, rawConn, streamguard.CloseCodeSessionRevoked, "Session revoked", streamguard.DefaultWSCloseTimeout)
+		case errors.Is(err, streamguard.ErrUserLookupFailed):
+			s.logger.Warn("console log websocket user verification failed during activation", "error", err)
+			streamguard.CloseWSBounded(conn, rawConn, websocket.StatusInternalError, "session verification unavailable", streamguard.DefaultWSCloseTimeout)
 		case errors.Is(err, streamguard.ErrTooManyConns):
 			streamguard.CloseWSBounded(conn, rawConn, websocket.StatusPolicyViolation, "too many concurrent connections", streamguard.DefaultWSCloseTimeout)
 		default:

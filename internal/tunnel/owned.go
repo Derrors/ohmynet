@@ -64,6 +64,20 @@ func (s *Service) RegisterServerRefChecker(fn func(ctx context.Context, serverID
 	s.serverRefCheckersMu.Unlock()
 }
 
+// ValidateRequiredDeps 校验删除 frp_server 前所需的跨模块引用检查器已注册。
+func (s *Service) ValidateRequiredDeps() error {
+	if s == nil {
+		return nil
+	}
+	s.serverRefCheckersMu.RLock()
+	count := len(s.serverRefCheckers)
+	s.serverRefCheckersMu.RUnlock()
+	if count == 0 {
+		return fmt.Errorf("%w: ServerRefChecker", ErrDependencyMissing)
+	}
+	return nil
+}
+
 // IsServerRunning 返回指定 frp_server 当前在引擎中是否处于运行状态（供 Exposure 预检与健康检查使用）。
 func (s *Service) IsServerRunning(serverID string) bool {
 	return s.engine != nil && s.engine.IsRunning(strings.TrimSpace(serverID))

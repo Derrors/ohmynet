@@ -90,6 +90,8 @@ var (
 	ErrImmutableSecret = errors.New("system-managed secret kind and value cannot be modified")
 	// ErrInUse 表示密钥仍被其他业务资源引用，拒绝删除（M3a S13）。
 	ErrInUse = errors.New("secret is still referenced by active resources")
+	// ErrDependencyMissing 表示必需的跨模块引用检查器尚未注册。
+	ErrDependencyMissing = errors.New("secret required dependency not configured")
 )
 
 // InUseError 携带阻止删除密钥的引用对象列表。
@@ -308,6 +310,20 @@ func (s *Service) RegisterRefChecker(fn RefChecker) {
 	s.refCheckersMu.Lock()
 	s.refCheckers = append(s.refCheckers, fn)
 	s.refCheckersMu.Unlock()
+}
+
+// ValidateRequiredDeps 校验删除密钥前所需的跨模块引用检查器已注册。
+func (s *Service) ValidateRequiredDeps() error {
+	if s == nil {
+		return nil
+	}
+	s.refCheckersMu.RLock()
+	count := len(s.refCheckers)
+	s.refCheckersMu.RUnlock()
+	if count == 0 {
+		return fmt.Errorf("%w: RefChecker", ErrDependencyMissing)
+	}
+	return nil
 }
 
 // NewService 创建密钥库服务实例，并校验或初始化主密钥指纹。
