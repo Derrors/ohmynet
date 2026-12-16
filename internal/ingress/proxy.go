@@ -63,10 +63,6 @@ type connSourceKeys struct {
 	agg56   string
 }
 
-func (k connSourceKeys) empty() bool {
-	return k.primary == "" && k.agg56 == ""
-}
-
 // connLimiter 管理单个监听器的全局并发连接数、按来源并发连接数（IPv4 单地址、IPv6 /64 与 /56 两级聚合）
 // 以及按进入空闲时间排序的 Keep-Alive 连接队列；仅在来源未超限的前提下，全局名额用满时优先关闭最早进入空闲的连接。
 type connLimiter struct {

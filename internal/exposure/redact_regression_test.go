@@ -91,7 +91,7 @@ func TestStartupRecoveryCompensationFailureRedactsCredentials(t *testing.T) {
 	const (
 		probePass   = "EXP_COMP_PW_77889"
 		probeToken  = "EXP_COMP_TOK_99001"
-		probeBearer = "EXP_COMP_BEARER_ABCDEF123456"
+		probeBearer = "EXP_COMP_BEARER_XYZ987654321"
 	)
 	origIngress := env.ingressMod.inner
 	env.ingressMod.inner = &failingCompensateModule{
