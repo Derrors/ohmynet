@@ -253,7 +253,7 @@ func (s *Service) issueCertByID(ctx context.Context, certID string) error {
 				"env_var":    EnvCertExportRoot,
 			})
 		} else {
-			outDir, expErr := ExportCertificate(s.exportRoot, exportDir, res.CertPEM, res.KeyPEM)
+			outDir, expErr := s.exportCertificateChecked(freshRec.Id, exportDir, res.CertPEM, res.KeyPEM)
 			if expErr != nil {
 				reconcile.AddStepWarningCode(ctx, WarnExportFailed, map[string]any{
 					"export_dir": exportDir,

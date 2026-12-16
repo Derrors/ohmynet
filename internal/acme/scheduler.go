@@ -87,8 +87,10 @@ func (s *Service) Stop() {
 }
 
 // RecoverStartupExports 在服务启动时扫描所有配置了 export_dir 的证书记录：
-// 先对目录执行受管残留文件恢复与清理；若确实发现并恢复了崩溃残留且该证书当前拥有有效签发材料，
-// 则立即重新成对导出最新证书与私钥，避免目录在下次续签前（最长约 60 天）一直停留在旧态或残缺态。
+//   - 先检测存量配置中是否存在多张证书指向同一规范真实目录（含符号链接别名），发现冲突时记录告警并跳过自动恢复/重导，防止互相覆盖；
+//   - 对无冲突目录依次获取证书签发锁（issueLockForCert）与记录锁（recordLockForCert），先执行受管残留文件恢复与清理；
+//   - 若确实发现并恢复了崩溃残留且该证书当前拥有有效签发材料，则在签发锁保护下立即重新成对导出最新证书与私钥，
+//     避免与启动后立即发起的新签发并发交错，也避免目录在下次续签前（最长约 60 天）停留在旧态或残缺态。
 func (s *Service) RecoverStartupExports(ctx context.Context) int {
 	if s.exportRoot == "" {
 		return 0
@@ -103,6 +105,31 @@ func (s *Service) RecoverStartupExports(ctx context.Context) int {
 		return 0
 	}
 
+	// 启动期预检存量重复的规范 export_dir（含符号链接别名），冲突证书仅告警并跳过自动重导。
+	canonicalOwners := make(map[string][]string, len(recs))
+	for _, r := range recs {
+		rawDir := strings.TrimSpace(r.GetString("export_dir"))
+		if rawDir == "" {
+			continue
+		}
+		if resolved, rErr := ResolveSafeExportDir(s.exportRoot, rawDir); rErr == nil {
+			canonicalOwners[resolved] = append(canonicalOwners[resolved], r.Id)
+		}
+	}
+	conflictingCertIDs := make(map[string]bool)
+	for resolvedDir, owners := range canonicalOwners {
+		if len(owners) <= 1 {
+			continue
+		}
+		s.logger.Warn("detected duplicate ACME export_dir across certificates on startup; skipping automatic recovery and re-export",
+			"resolved_dir", resolvedDir,
+			"cert_ids", owners,
+		)
+		for _, id := range owners {
+			conflictingCertIDs[id] = true
+		}
+	}
+
 	recoveredCount := 0
 	now := s.now().UTC()
 	for _, r := range recs {
@@ -114,22 +141,32 @@ func (s *Service) RecoverStartupExports(ctx context.Context) int {
 		if strings.TrimSpace(r.GetString("export_dir")) == "" {
 			continue
 		}
+		if conflictingCertIDs[r.Id] {
+			continue
+		}
+
+		// 遵守全局锁序 issueLockForCert -> recordLockForCert -> exportDirLock，避免重导与并发新签发交错覆盖。
+		issueMu := s.issueLockForCert(r.Id)
+		issueMu.Lock()
 
 		recMu := s.recordLockForCert(r.Id)
 		recMu.Lock()
 		fresh, findErr := s.findCertRecord(r.Id)
 		if findErr != nil {
 			recMu.Unlock()
+			issueMu.Unlock()
 			continue
 		}
 		exportDir := strings.TrimSpace(fresh.GetString("export_dir"))
 		if exportDir == "" {
 			recMu.Unlock()
+			issueMu.Unlock()
 			continue
 		}
 		hadLeftover, recErr := RecoverExportDir(s.exportRoot, exportDir)
 		if recErr != nil {
 			recMu.Unlock()
+			issueMu.Unlock()
 			s.logger.Warn("startup ACME export recovery failed",
 				"cert_id", fresh.Id,
 				"export_dir", exportDir,
@@ -139,6 +176,7 @@ func (s *Service) RecoverStartupExports(ctx context.Context) int {
 		}
 		if !hadLeftover {
 			recMu.Unlock()
+			issueMu.Unlock()
 			continue
 		}
 		recoveredCount++
@@ -151,6 +189,7 @@ func (s *Service) RecoverStartupExports(ctx context.Context) int {
 		if canReexport {
 			keyPEM, keyErr := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), keyID)
 			if keyErr != nil {
+				issueMu.Unlock()
 				s.logger.Warn("startup ACME export re-export key resolve failed",
 					"cert_id", r.Id,
 					"export_dir", exportDir,
@@ -158,7 +197,7 @@ func (s *Service) RecoverStartupExports(ctx context.Context) int {
 				)
 				continue
 			}
-			if _, expErr := ExportCertificate(s.exportRoot, exportDir, []byte(certPEM), []byte(keyPEM)); expErr != nil {
+			if _, expErr := s.exportCertificateChecked(fresh.Id, exportDir, []byte(certPEM), []byte(keyPEM)); expErr != nil {
 				s.logger.Warn("startup ACME export re-export failed",
 					"cert_id", r.Id,
 					"export_dir", exportDir,
@@ -166,6 +205,7 @@ func (s *Service) RecoverStartupExports(ctx context.Context) int {
 				)
 			}
 		}
+		issueMu.Unlock()
 	}
 	return recoveredCount
 }

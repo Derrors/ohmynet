@@ -356,7 +356,9 @@ func (s *Service) validateExportDirInput(raw string) (string, error) {
 	return rel, nil
 }
 
-// checkExportDirUniqueLocked 检查是否已有其他证书占用同一导出目录（规范化后相对路径或实际目录路径一致）。
+// checkExportDirUniqueLocked 检查是否已有其他证书占用同一导出目录：
+// 除比较规范化后的相对路径外，还会通过 ResolveSafeExportDir 解析最长已存在前缀的符号链接，
+// 拒绝通过符号链接别名指向同一真实目录的不同证书配置。
 func (s *Service) checkExportDirUniqueLocked(exportDir, excludeCertID string) error {
 	if exportDir == "" {
 		return nil
@@ -392,6 +394,55 @@ func (s *Service) checkExportDirUniqueLocked(exportDir, excludeCertID string) er
 		}
 	}
 	return nil
+}
+
+// findConflictingExportCertLocked 查找除 excludeCertID 外是否还有其他证书解析到同一真实目录 canonicalTarget。
+func (s *Service) findConflictingExportCert(excludeCertID, canonicalTarget string) (string, error) {
+	if canonicalTarget == "" || s.exportRoot == "" {
+		return "", nil
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	if err != nil {
+		return "", err
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).All(&recs); err != nil {
+		return "", err
+	}
+	for _, r := range recs {
+		if r.Id == excludeCertID {
+			continue
+		}
+		otherRaw := strings.TrimSpace(r.GetString("export_dir"))
+		if otherRaw == "" {
+			continue
+		}
+		if otherResolved, rErr := ResolveSafeExportDir(s.exportRoot, otherRaw); rErr == nil && otherResolved == canonicalTarget {
+			return r.Id, nil
+		}
+	}
+	return "", nil
+}
+
+// exportCertificateChecked 在持有目标真实目录锁后复核该目录是否同时被其他证书占用（防止保存后新增符号链接别名），
+// 检测到冲突时记录告警并拒绝写入；否则执行成对原子导出。
+func (s *Service) exportCertificateChecked(certID, exportDir string, certPEM, keyPEM []byte) (string, error) {
+	return exportCertificateLockedCheck(s.exportRoot, exportDir, certPEM, keyPEM, func(realTarget string) error {
+		conflictID, err := s.findConflictingExportCert(certID, realTarget)
+		if err != nil {
+			return fmt.Errorf("verify export_dir uniqueness: %w", err)
+		}
+		if conflictID != "" {
+			s.logger.Warn("refusing ACME certificate export because multiple certificates resolve to the same target directory",
+				"cert_id", certID,
+				"conflicting_cert_id", conflictID,
+				"export_dir", exportDir,
+				"resolved_dir", realTarget,
+			)
+			return fmt.Errorf("%w: export_dir %q resolves to the same directory as certificate %s", ErrConflict, exportDir, conflictID)
+		}
+		return nil
+	})
 }
 
 func (s *Service) findCertRecord(id string) (*core.Record, error) {

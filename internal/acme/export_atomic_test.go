@@ -3,9 +3,13 @@ package acme
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -304,6 +308,129 @@ func TestExportLeftoverRecoveryOrphanNoCertBakAndStrictFilenameFilter(t *testing
 			}
 		}
 	})
+
+	t.Run("symlink_matching_managed_leftover_name_is_skipped_untouched", func(t *testing.T) {
+		dir := t.TempDir()
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "sensitive.pem")
+		if err := os.WriteFile(outsideFile, []byte("OUTSIDE-DATA"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range map[string][]byte{
+			"fullchain.pem": certV1,
+			"privkey.pem":   keyV1,
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tmpLink := filepath.Join(dir, ".ohmynet-privkey-7777.tmp")
+		bakLink := filepath.Join(dir, ".ohmynet-fullchain-7777.bak")
+		if err := os.Symlink(outsideFile, tmpLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, bakLink); err != nil {
+			t.Fatal(err)
+		}
+
+		recovered, err := recoverAndCleanLeftoverExportFiles(dir, filepath.Join(dir, "fullchain.pem"), filepath.Join(dir, "privkey.pem"))
+		if err != nil {
+			t.Fatalf("recoverAndCleanLeftoverExportFiles: %v", err)
+		}
+		if recovered {
+			t.Fatal("expected recovered=false when only symlink leftovers exist")
+		}
+		for _, p := range []string{tmpLink, bakLink} {
+			fi, lerr := os.Lstat(p)
+			if lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("expected symlink %s preserved untouched, lstat err=%v", filepath.Base(p), lerr)
+			}
+		}
+		gotOutside, err := os.ReadFile(outsideFile)
+		if err != nil || string(gotOutside) != "OUTSIDE-DATA" {
+			t.Fatalf("outside symlink target was modified: got=%q err=%v", gotOutside, err)
+		}
+		gotCert, _ := os.ReadFile(filepath.Join(dir, "fullchain.pem"))
+		gotKey, _ := os.ReadFile(filepath.Join(dir, "privkey.pem"))
+		if !bytes.Equal(gotCert, certV1) || !bytes.Equal(gotKey, keyV1) {
+			t.Fatalf("existing cert/key pair must remain untouched, got cert=%q key=%q", gotCert, gotKey)
+		}
+	})
+}
+
+func TestExportCertificateDirLockSerializesConcurrentExports(t *testing.T) {
+	exportRoot := t.TempDir()
+	realDir := filepath.Join(exportRoot, "shared-target")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	aliasDir := filepath.Join(exportRoot, "shared-alias")
+	if err := os.Symlink(realDir, aliasDir); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 8
+	const iters = 6
+	var (
+		activeInside atomic.Int32
+		overlapFound atomic.Bool
+		wg           sync.WaitGroup
+		errCh        = make(chan error, workers*iters)
+	)
+	start := make(chan struct{})
+	for w := 0; w < workers; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < iters; i++ {
+				dirArg := "shared-target"
+				if (w+i)%2 == 1 {
+					dirArg = "shared-alias"
+				}
+				tag := fmt.Sprintf("PAIR-W%d-I%d", w, i)
+				cert := []byte("-----BEGIN CERTIFICATE-----\n" + tag + "\n-----END CERTIFICATE-----\n")
+				key := []byte("-----BEGIN PRIVATE KEY-----\n" + tag + "\n-----END PRIVATE KEY-----\n")
+				_, err := exportCertificateLockedCheck(exportRoot, dirArg, cert, key, func(string) error {
+					if activeInside.Add(1) != 1 {
+						overlapFound.Store(true)
+					}
+					runtime.Gosched()
+					activeInside.Add(-1)
+					return nil
+				})
+				if err != nil {
+					errCh <- err
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent export failed: %v", err)
+	}
+	if overlapFound.Load() {
+		t.Fatal("detected concurrent writers overlapping inside exportDirLocks for the same canonical directory")
+	}
+
+	gotCert, err := os.ReadFile(filepath.Join(realDir, "fullchain.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotKey, err := os.ReadFile(filepath.Join(realDir, "privkey.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	certTag := strings.TrimSpace(strings.Split(string(gotCert), "\n")[1])
+	keyTag := strings.TrimSpace(strings.Split(string(gotKey), "\n")[1])
+	if certTag == "" || certTag != keyTag {
+		t.Fatalf("final fullchain/privkey pair mismatch after concurrent exports: cert=%q key=%q", certTag, keyTag)
+	}
+	assertOnlyExpectedExportFiles(t, realDir, []string{"fullchain.pem", "privkey.pem"})
 }
 
 func assertOnlyExpectedExportFiles(t *testing.T, dir string, want []string) {

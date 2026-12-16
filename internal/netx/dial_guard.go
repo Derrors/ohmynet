@@ -58,7 +58,7 @@ func (s *LoopbackGuardStats) BlockedAddrs() []string {
 }
 
 // InstallLoopbackOnlyDialGuardForTest 安装仅放行回环地址（127.0.0.0/8 与 ::1）的全局拨号守卫：
-// 任何非回环目标均立即返回错误并递增计数，用于验证测试期间完全不出网。
+// 任何非回环拨号、非回环系统 DNS 解析以及组播 socket 创建均立即返回错误并递增计数，用于验证测试期间完全不出网。
 func InstallLoopbackOnlyDialGuardForTest() (*LoopbackGuardStats, func()) {
 	stats := &LoopbackGuardStats{}
 	restore := SetOutboundDialGuardForTest(func(network, addr string) error {
@@ -67,8 +67,13 @@ func InstallLoopbackOnlyDialGuardForTest() (*LoopbackGuardStats, func()) {
 			host = h
 		}
 		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-		if ip, err := netip.ParseAddr(host); err == nil && ip.Unmap().IsLoopback() {
-			return nil
+		if !strings.HasSuffix(network, "-multicast") {
+			if ip, err := netip.ParseAddr(host); err == nil && ip.Unmap().IsLoopback() {
+				return nil
+			}
+			if network == "system-dns" && strings.EqualFold(host, "localhost") {
+				return nil
+			}
 		}
 		stats.count.Add(1)
 		stats.mu.Lock()

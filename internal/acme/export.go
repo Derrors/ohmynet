@@ -57,7 +57,8 @@ func ValidateExportDirRelative(raw string) (string, error) {
 	return strings.Join(cleanParts, "/"), nil
 }
 
-// ResolveSafeExportDir 将 exportDir 严格限定在 exportRoot 之下并校验所有已存在目录段不存在逃逸符号链接。
+// ResolveSafeExportDir 将 exportDir 严格限定在 exportRoot 之下并校验所有已存在目录段不存在逃逸符号链接；
+// 返回解析最长已存在前缀符号链接并拼接剩余不存在路径段后的规范绝对路径，以便唯一性校验与目录锁准确识别符号链接别名。
 func ResolveSafeExportDir(exportRoot, exportDir string) (string, error) {
 	rootRaw := strings.TrimSpace(exportRoot)
 	if rootRaw == "" {
@@ -86,27 +87,38 @@ func ResolveSafeExportDir(exportRoot, exportDir string) (string, error) {
 
 	segments := strings.Split(rel, "/")
 	cur := realRoot
-	for _, seg := range segments {
-		cur = filepath.Join(cur, seg)
-		fi, lstatErr := os.Lstat(cur)
+	remainingIdx := len(segments)
+	for i, seg := range segments {
+		next := filepath.Join(cur, seg)
+		fi, lstatErr := os.Lstat(next)
 		if lstatErr != nil {
 			if errors.Is(lstatErr, os.ErrNotExist) {
+				remainingIdx = i
 				break
 			}
 			return "", fmt.Errorf("%w: stat export path segment: %v", ErrUnsafeExportPath, lstatErr)
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
-			resolved, evalErr := filepath.EvalSymlinks(cur)
+			resolved, evalErr := filepath.EvalSymlinks(next)
 			if evalErr != nil {
 				return "", fmt.Errorf("%w: symlink in export path cannot be resolved: %v", ErrUnsafeExportPath, evalErr)
 			}
 			if !isPathWithinRoot(realRoot, resolved) {
 				return "", fmt.Errorf("%w: symlink escapes %s", ErrUnsafeExportPath, EnvCertExportRoot)
 			}
+			cur = resolved
+		} else {
+			cur = next
 		}
 	}
 
-	candidate := filepath.Join(realRoot, filepath.FromSlash(rel))
+	candidate := cur
+	if remainingIdx < len(segments) {
+		parts := make([]string, 0, 1+len(segments)-remainingIdx)
+		parts = append(parts, cur)
+		parts = append(parts, segments[remainingIdx:]...)
+		candidate = filepath.Join(parts...)
+	}
 	if !isPathWithinRoot(realRoot, candidate) {
 		return "", fmt.Errorf("%w: export_dir escapes %s", ErrUnsafeExportPath, EnvCertExportRoot)
 	}
@@ -116,6 +128,10 @@ func ResolveSafeExportDir(exportRoot, exportDir string) (string, error) {
 // ExportCertificate 将证书链（fullchain.pem）与私钥（privkey.pem）成对原子替换写入受限导出目录（权限严格 0600）。
 // 两个新文件先写入同目录临时文件并 fsync，对原文件建立可恢复副本后再依次替换；任一步失败立即恢复原配对，完成后 fsync 目录并清理副本。
 func ExportCertificate(exportRoot, exportDir string, certPEM, keyPEM []byte) (string, error) {
+	return exportCertificateLockedCheck(exportRoot, exportDir, certPEM, keyPEM, nil)
+}
+
+func exportCertificateLockedCheck(exportRoot, exportDir string, certPEM, keyPEM []byte, beforeWriteLocked func(realTarget string) error) (string, error) {
 	targetDir, err := ResolveSafeExportDir(exportRoot, exportDir)
 	if err != nil {
 		return "", err
@@ -143,6 +159,12 @@ func ExportCertificate(exportRoot, exportDir string, certPEM, keyPEM []byte) (st
 
 	unlockDir := lockExportDir(realTarget)
 	defer unlockDir()
+
+	if beforeWriteLocked != nil {
+		if err := beforeWriteLocked(realTarget); err != nil {
+			return "", err
+		}
+	}
 
 	certPath := filepath.Join(realTarget, "fullchain.pem")
 	keyPath := filepath.Join(realTarget, "privkey.pem")

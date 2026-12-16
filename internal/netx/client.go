@@ -328,6 +328,9 @@ func (m *Manager) ResolveHost(ctx context.Context, host string, family int, time
 		lookupFn := m.localHostLookup
 		if lookupFn == nil {
 			lookupFn = func(lctx context.Context, h string) ([]netip.Addr, error) {
+				if err := checkOutboundDialGuard("system-dns", h); err != nil {
+					return nil, err
+				}
 				return net.DefaultResolver.LookupNetIP(lctx, "ip", h)
 			}
 		}
@@ -1196,6 +1199,9 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 		lookupFn := m.localHostLookup
 		if lookupFn == nil {
 			lookupFn = func(lctx context.Context, h string) ([]netip.Addr, error) {
+				if err := checkOutboundDialGuard("system-dns", h); err != nil {
+					return nil, err
+				}
 				return net.DefaultResolver.LookupNetIP(lctx, "ip", h)
 			}
 		}
@@ -1390,6 +1396,10 @@ func (m *Manager) ListenMulticastUDP4WithTTL(srcIP netip.Addr, ttl int) (*net.UD
 		},
 	}
 
+	if err := checkOutboundDialGuard("udp4-multicast", net.JoinHostPort(srcIP.String(), "0")); err != nil {
+		return nil, err
+	}
+
 	pc, err := lc.ListenPacket(context.Background(), "udp4", net.JoinHostPort(srcIP.String(), "0"))
 	if err != nil {
 		return nil, fmt.Errorf("listen multicast udp4 on %s: %w", srcIP, err)
@@ -1442,6 +1452,9 @@ func (m *Manager) ListenMulticastUDP6(srcIP netip.Addr, ifaceName string, linkIn
 	bindHost := srcIP.String()
 	if srcIP.IsLinkLocalUnicast() && strings.TrimSpace(ifaceName) != "" {
 		bindHost = srcIP.String() + "%" + strings.TrimSpace(ifaceName)
+	}
+	if err := checkOutboundDialGuard("udp6-multicast", net.JoinHostPort(bindHost, "0")); err != nil {
+		return nil, err
 	}
 	pc, err := lc.ListenPacket(context.Background(), "udp6", net.JoinHostPort(bindHost, "0"))
 	if err != nil {
