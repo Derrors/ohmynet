@@ -566,3 +566,192 @@ func TestServiceStartTriggersStartupExportRecovery(t *testing.T) {
 	}
 	t.Fatalf("Service.Start did not trigger startup export recovery within deadline")
 }
+
+// TestRecoverStartupExportsTryLockSkipsActiveIssuanceWithoutBlockingOrOverwriting 验证：
+//  1. 某证书正在执行签发（持有 issueLockForCert）期间调用 RecoverStartupExports，
+//     必须通过 TryLock 立即跳过并返回（不阻塞等待签发完成，也不触碰目录或用库中旧证书覆盖新文件）；
+//  2. 若将 issueLockForCert 替换为局部锁或改回阻塞 Lock，均会在本测试中立即失败。
+func TestRecoverStartupExportsTryLockSkipsActiveIssuanceWithoutBlockingOrOverwriting(t *testing.T) {
+	ctx := context.Background()
+	env := newACMETestEnv(t, nil)
+	exportRoot := t.TempDir()
+
+	oldCert, oldKey := makeSelfSignedPEM(t, "trylock-issue.example.com", env.now.Add(-2*time.Hour), env.now.Add(30*24*time.Hour))
+	newCert, newKey := makeSelfSignedPEM(t, "trylock-issue.example.com", env.now.Add(-time.Minute), env.now.Add(90*24*time.Hour))
+
+	inIssue := make(chan struct{})
+	releaseIssue := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseIssue) }) }
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	svc, err := acme.NewService(acme.ServiceConfig{
+		App:        env.app,
+		NetMgr:     env.netMgr,
+		Secrets:    env.secrets,
+		Audit:      env.auditSvc,
+		Reconciler: env.reconciler,
+		Registry:   env.registry,
+		ExportRoot: exportRoot,
+		Logger:     logger,
+		Now:        env.nowFn,
+		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
+			return "https://acme.example.com/acct/trylock-test", nil
+		},
+		IssueFunc: func(_ context.Context, _ acme.IssueRequest) (*acme.IssueResult, error) {
+			close(inIssue)
+			<-releaseIssue
+			return &acme.IssueResult{
+				CertPEM: newCert,
+				KeyPEM:  newKey,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("new acme svc: %v", err)
+	}
+
+	acc, err := svc.CreateAccount(ctx, "admin", "127.0.0.1", acme.AccountInput{
+		CA:    acme.CALetsEncryptStaging,
+		Email: "ops@example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provRec := core.NewRecord(provCol)
+	provRec.Set("name", "fake-prov-trylock")
+	provRec.Set("type", "fake")
+	if err := env.app.Save(provRec); err != nil {
+		t.Fatal(err)
+	}
+
+	dirName := "trylock-app"
+	cert, err := svc.CreateCertificate(ctx, "admin", "127.0.0.1", acme.CertificateInput{
+		Domains:       []string{"trylock-issue.example.com"},
+		AccountID:     acc.ID,
+		DNSProviderID: provRec.Id,
+		KeyType:       acme.KeyTypeEC256,
+		ExportDir:     &dirName,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 数据库里预置一份有效旧证书，导出目录中同时存在模拟刚写出的新内容与崩溃残留文件：
+	// 若 RecoverStartupExports 没拿到同一把 issueLock 而是继续运行，就会清掉残留并用库里的 oldCert 覆盖目录！
+	oldKeyMeta, err := env.secrets.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+		Name:  "trylock-old-key",
+		Kind:  secret.KindTLSKey,
+		Value: string(oldKey),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := env.app.FindRecordById(migrations.CollectionCertificates, cert.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Set("status", acme.StatusValid)
+	rec.Set("cert_pem", string(oldCert))
+	rec.Set("key", oldKeyMeta.ID)
+	rec.Set("not_before", env.now.Add(-2*time.Hour).Format(time.RFC3339))
+	rec.Set("not_after", env.now.Add(30*24*time.Hour).Format(time.RFC3339))
+	if err := env.app.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	targetPath := filepath.Join(exportRoot, dirName)
+	if err := os.MkdirAll(targetPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	leftoverPath := filepath.Join(targetPath, ".ohmynet-privkey-7777.tmp")
+	for name, body := range map[string][]byte{
+		"fullchain.pem":             newCert,
+		"privkey.pem":               newKey,
+		".ohmynet-privkey-7777.tmp": []byte("IN-FLIGHT-LEFTOVER"),
+	} {
+		if err := os.WriteFile(filepath.Join(targetPath, name), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	plan, err := svc.PreviewIssue(ctx, cert.ID)
+	if err != nil {
+		t.Fatalf("PreviewIssue: %v", err)
+	}
+	issueErrCh := make(chan error, 1)
+	issueDone := make(chan struct{})
+	go func() {
+		defer close(issueDone)
+		_, aErr := svc.ApplyIssue(ctx, "admin", "127.0.0.1", cert.ID, plan.PlanID)
+		issueErrCh <- aErr
+	}()
+	// 确保任何失败路径都先放行签发并等待后台协程退出，再进入 pbtest 的 app 关闭清理。
+	t.Cleanup(func() {
+		release()
+		<-issueDone
+	})
+
+	select {
+	case <-inIssue:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ApplyIssue to acquire issueLock")
+	}
+
+	// 签发持有 issueLock 期间调用 RecoverStartupExports：必须通过 TryLock 立即跳过返回 0，不得阻塞、不得覆写新文件。
+	recDone := make(chan int, 1)
+	recExited := make(chan struct{})
+	go func() {
+		defer close(recExited)
+		recDone <- svc.RecoverStartupExports(ctx)
+	}()
+	t.Cleanup(func() {
+		release()
+		<-recExited
+	})
+
+	select {
+	case n := <-recDone:
+		if n != 0 {
+			t.Fatalf("expected RecoverStartupExports to skip locked cert and return 0, got %d", n)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("RecoverStartupExports blocked on held issueLock instead of skipping via TryLock")
+	}
+
+	// 断言磁盘上的新文件未被旧证书覆盖，且跳过日志已记录。
+	gotCertMid, err := os.ReadFile(filepath.Join(targetPath, "fullchain.pem"))
+	if err != nil || !bytes.Equal(gotCertMid, newCert) {
+		t.Fatalf("RecoverStartupExports overwrote active cert file while issuance held issueLock")
+	}
+	if _, statErr := os.Lstat(leftoverPath); statErr != nil {
+		t.Fatalf("RecoverStartupExports touched directory while issuance held issueLock (stat err=%v)", statErr)
+	}
+	if !strings.Contains(logBuf.String(), "skipping startup ACME export recovery because certificate issuance is in progress") {
+		t.Fatalf("expected skip log message when issueLock is held, got logs=%s", logBuf.String())
+	}
+
+	// 放行签发：最终磁盘上为最新签发证书与私钥，且残留文件由签发导出前清理完成。
+	release()
+	select {
+	case aErr := <-issueErrCh:
+		if aErr != nil {
+			t.Fatalf("ApplyIssue failed: %v", aErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ApplyIssue to finish")
+	}
+	gotCertFinal, err := os.ReadFile(filepath.Join(targetPath, "fullchain.pem"))
+	if err != nil || !bytes.Equal(gotCertFinal, newCert) {
+		t.Fatalf("expected final fullchain.pem to match newly issued cert")
+	}
+	gotKeyFinal, err := os.ReadFile(filepath.Join(targetPath, "privkey.pem"))
+	if err != nil || !bytes.Equal(gotKeyFinal, newKey) {
+		t.Fatalf("expected final privkey.pem to match newly issued key")
+	}
+}

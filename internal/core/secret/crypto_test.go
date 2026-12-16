@@ -108,7 +108,7 @@ func TestSealAndOpenRecordDomainIsolationAndLegacyCompatibility(t *testing.T) {
 
 func TestNoExportedWritableRecordDomainVariables(t *testing.T) {
 	fset := token.NewFileSet()
-	var violations []string
+	var files []*ast.File
 
 	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -121,21 +121,23 @@ func TestNoExportedWritableRecordDomainVariables(t *testing.T) {
 		if parseErr != nil {
 			return parseErr
 		}
-		violations = append(violations, checkRecordDomainExportGuard(fset, file)...)
+		files = append(files, file)
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("walk secret package: %v", err)
 	}
+	violations := checkRecordDomainExportGuard(fset, files...)
 	if len(violations) > 0 {
 		t.Fatalf("found forbidden exported domain declarations:\n%s", strings.Join(violations, "\n"))
 	}
 }
 
 func TestRecordDomainExportGuardCatchesBypassPatterns(t *testing.T) {
-	const src = `package secret
+	const srcA = `package secret
 
 var ExportedDomain = SnapshotDomain()
+var hiddenCustom = RecordDomain{}
 func MutableDomain() *RecordDomain { return nil }
 func MutableDomains() []*RecordDomain { return nil }
 func MutableDomainMap() map[string]*RecordDomain { return nil }
@@ -149,24 +151,34 @@ func LeakViaAny() any { return &recordDomainProxySnapshot }
 func LeakViaCallback(fn func(*RecordDomain)) { fn(&recordDomainProxyManualNode) }
 func SafeDomain() RecordDomain { return RecordDomain{} }
 `
+	const srcB = `package secret
+
+func LeakCrossFileCustomDomainVar() any { return &hiddenCustom }
+`
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "bad.go", src, 0)
+	fileA, err := parser.ParseFile(fset, "bad_a.go", srcA, 0)
 	if err != nil {
-		t.Fatalf("parse snippet: %v", err)
+		t.Fatalf("parse snippet A: %v", err)
 	}
-	got := checkRecordDomainExportGuard(fset, file)
-	if len(got) != 7 {
-		t.Fatalf("expected 7 violations (1 exported var + 3 pointer-returning funcs + 3 &recordDomain* address-of), got %d:\n%s", len(got), strings.Join(got, "\n"))
+	fileB, err := parser.ParseFile(fset, "bad_b.go", srcB, 0)
+	if err != nil {
+		t.Fatalf("parse snippet B: %v", err)
+	}
+	got := checkRecordDomainExportGuard(fset, fileA, fileB)
+	if len(got) != 8 {
+		t.Fatalf("expected 8 violations (1 exported var + 3 pointer-returning funcs + 3 &recordDomain* + 1 cross-file &hiddenCustom), got %d:\n%s", len(got), strings.Join(got, "\n"))
 	}
 }
 
-func checkRecordDomainExportGuard(fset *token.FileSet, file *ast.File) []string {
+func checkRecordDomainExportGuard(fset *token.FileSet, files ...*ast.File) []string {
 	var violations []string
 	domainVarNames := make(map[string]bool)
-	for _, decl := range file.Decls {
-		switch d := decl.(type) {
-		case *ast.GenDecl:
-			if d.Tok != token.VAR {
+
+	// 第一遍在全包范围内收集所有 RecordDomain 包级变量名，并拒绝任何导出的可写域变量。
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			d, ok := decl.(*ast.GenDecl)
+			if !ok || d.Tok != token.VAR {
 				continue
 			}
 			for _, spec := range d.Specs {
@@ -190,8 +202,14 @@ func checkRecordDomainExportGuard(fset *token.FileSet, file *ast.File) []string 
 					}
 				}
 			}
-		case *ast.FuncDecl:
-			if d.Name == nil || !d.Name.IsExported() || d.Type == nil || d.Type.Results == nil {
+		}
+	}
+
+	// 第二遍在全包范围内校验导出函数返回值及对任意包级 domain 变量（含跨文件）的取地址操作。
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			d, ok := decl.(*ast.FuncDecl)
+			if !ok || d.Name == nil || !d.Name.IsExported() || d.Type == nil || d.Type.Results == nil {
 				continue
 			}
 			for _, field := range d.Type.Results.List {
@@ -202,28 +220,28 @@ func checkRecordDomainExportGuard(fset *token.FileSet, file *ast.File) []string 
 				}
 			}
 		}
-	}
 
-	// 禁止非测试代码对包级 recordDomain* 变量取地址，阻断经由结构体字段、any 或回调参数间接泄出可变指针。
-	ast.Inspect(file, func(n ast.Node) bool {
-		u, ok := n.(*ast.UnaryExpr)
-		if !ok || u.Op != token.AND {
-			return true
-		}
-		target := u.X
-		for {
-			if p, ok := target.(*ast.ParenExpr); ok {
-				target = p.X
-				continue
+		// 禁止非测试代码对包级 domain 变量取地址，阻断经由结构体字段、any 或回调参数间接泄出可变指针。
+		ast.Inspect(file, func(n ast.Node) bool {
+			u, ok := n.(*ast.UnaryExpr)
+			if !ok || u.Op != token.AND {
+				return true
 			}
-			break
-		}
-		if id, ok := target.(*ast.Ident); ok && (domainVarNames[id.Name] || strings.HasPrefix(id.Name, "recordDomain")) {
-			pos := fset.Position(u.Pos())
-			violations = append(violations, pos.String()+": taking address of package-level domain var "+id.Name+" is forbidden")
-		}
-		return true
-	})
+			target := u.X
+			for {
+				if p, ok := target.(*ast.ParenExpr); ok {
+					target = p.X
+					continue
+				}
+				break
+			}
+			if id, ok := target.(*ast.Ident); ok && (domainVarNames[id.Name] || strings.HasPrefix(id.Name, "recordDomain")) {
+				pos := fset.Position(u.Pos())
+				violations = append(violations, pos.String()+": taking address of package-level domain var "+id.Name+" is forbidden")
+			}
+			return true
+		})
+	}
 
 	return violations
 }

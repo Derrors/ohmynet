@@ -301,6 +301,7 @@ func TestSameInstanceNotifyLockSerializesUpdateAndDelete(t *testing.T) {
 
 	// 3. 确定性等待 DeleteInstance 进入 lockInstanceNotify 队列（refs >= 2）；
 	//    若通知锁失效（空操作），DeleteInstance 会立即冲入 OnAfterDelete 或提前返回。
+	queued := false
 	waitDeadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(waitDeadline) {
 		select {
@@ -314,12 +315,16 @@ func TestSameInstanceNotifyLockSerializesUpdateAndDelete(t *testing.T) {
 		}
 		svc.notifyLocksMu.Lock()
 		entry := svc.notifyLocks[inst.ID]
-		queued := entry != nil && entry.refs >= 2
+		queued = entry != nil && entry.refs >= 2
 		svc.notifyLocksMu.Unlock()
 		if queued {
 			break
 		}
 		runtime.Gosched()
+	}
+	if !queued {
+		close(releaseUpdate)
+		t.Fatal("timed out waiting for DeleteInstance to queue on same-instance notify lock (refs < 2)")
 	}
 
 	// 4. 在 UpdateInstance 尚未释放锁前多次让出调度，验证 DeleteInstance 绝不进入 OnAfterDelete。

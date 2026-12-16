@@ -88,7 +88,8 @@ func (s *Service) Stop() {
 
 // RecoverStartupExports 在服务启动时扫描所有配置了 export_dir 的证书记录：
 //   - 先检测存量配置中是否存在多张证书指向同一规范真实目录（含符号链接别名），发现冲突时记录告警并跳过自动恢复/重导，防止互相覆盖；
-//   - 对无冲突目录依次获取证书签发锁（issueLockForCert）与记录锁（recordLockForCert），先执行受管残留文件恢复与清理；
+//   - 对无冲突目录先 TryLock 证书签发锁（issueLockForCert）：若该证书正处于签发中（锁已被占用），记录日志并跳过而不阻塞启动流程；
+//   - 成功拿到签发锁后再获取记录锁（recordLockForCert），执行受管残留文件恢复与清理；
 //   - 若确实发现并恢复了崩溃残留且该证书当前拥有有效签发材料，则在签发锁保护下立即重新成对导出最新证书与私钥，
 //     避免与启动后立即发起的新签发并发交错，也避免目录在下次续签前（最长约 60 天）停留在旧态或残缺态。
 func (s *Service) RecoverStartupExports(ctx context.Context) int {
@@ -145,9 +146,15 @@ func (s *Service) RecoverStartupExports(ctx context.Context) int {
 			continue
 		}
 
-		// 遵守全局锁序 issueLockForCert -> recordLockForCert -> exportDirLock，避免重导与并发新签发交错覆盖。
+		// 遵守全局锁序 issueLockForCert -> recordLockForCert -> exportDirLock，避免重导与并发新签发交错覆盖；
+		// 使用 TryLock 与 CleanupStalePendingTXT 保持一致：若该证书正在签发中（持续数分钟的 DNS-01 流程），直接跳过而不阻塞启动恢复。
 		issueMu := s.issueLockForCert(r.Id)
-		issueMu.Lock()
+		if !issueMu.TryLock() {
+			s.logger.Info("skipping startup ACME export recovery because certificate issuance is in progress",
+				"cert_id", r.Id,
+			)
+			continue
+		}
 
 		recMu := s.recordLockForCert(r.Id)
 		recMu.Lock()

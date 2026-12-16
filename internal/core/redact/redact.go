@@ -149,7 +149,7 @@ var (
 	// ohmynetTokenPattern 匹配 ohmynet 自有明文令牌（MCP 与设备订阅令牌）。
 	ohmynetTokenPattern = regexp.MustCompile(`omn_(?:mcp|sub)_[A-Za-z0-9_-]{8,}`)
 	// authHeaderPattern 按 RFC 6750 b64token（[A-Za-z0-9\-._~+/]+=*）并兼容 URL 百分号编码片段（%XX）匹配内联 Bearer / Basic 凭据值。
-	authHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+(?:[A-Za-z0-9\-._~+/]|%[0-9A-Fa-f]{2})+(?:=|%3[Dd])*`)
+	authHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+(?:[A-Za-z0-9\-._~+/]|%[0-9A-Fa-f]{2})+=*`)
 )
 
 // StringURLsWithKey 扫描任意字符串中嵌入的 URL 与敏感凭据，脱敏其 userinfo、path/query/fragment 及敏感参数：
@@ -861,7 +861,7 @@ func UpstreamErrorMessageWithKey(key []byte, raw []byte, allowPlainText bool, ma
 	return redacted
 }
 
-// SanitizeDisplayString 过滤所有 C0 (0x00–0x1F)、DEL (0x7F) 与 C1 (0x80–0x9F) 控制字符，
+// SanitizeDisplayString 过滤所有 C0 (0x00–0x1F)、DEL (0x7F)、C1 (0x80–0x9F) 控制字符与 Unicode 不可见格式字符（Cf），
 // 去除首尾空白，并在 maxRunes > 0 时按 Unicode 字符数截断（M5 M7 / S1 共享清洗函数）。
 func SanitizeDisplayString(raw string, maxRunes int) string {
 	if raw == "" {
@@ -871,7 +871,7 @@ func SanitizeDisplayString(raw string, maxRunes int) string {
 	started := false
 	count := 0
 	for _, r := range raw {
-		if r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) {
+		if r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) || unicode.Is(unicode.Cf, r) {
 			continue
 		}
 		if !started && unicode.IsSpace(r) {
@@ -887,8 +887,10 @@ func SanitizeDisplayString(raw string, maxRunes int) string {
 	return strings.TrimRightFunc(b.String(), unicode.IsSpace)
 }
 
-// SanitizeAndRedactDisplayString 按「先去控制字符（保留空白分隔）→ 再凭据脱敏 → 最后按字符数截断」顺序清洗展示文本，
-// 防止通过插入控制字符（如 "Bearer\x01 <token>" 或换行分隔）绕过脱敏匹配，并避免截断破坏完整凭据模式。
+// SanitizeAndRedactDisplayString 按「先规整空白并剔除控制/不可见格式字符 → 再凭据脱敏 → 最后按字符数截断」顺序清洗展示文本：
+// 所有 Unicode 空白（含 \t/\n/\r、NBSP U+00A0、行/段分隔符 U+2028/U+2029 等）统一规整为 ASCII 空格，
+// 其余控制字符及不可见格式字符（含 ZWSP U+200B、软连字符 U+00AD、BOM U+FEFF 等 unicode.Cf）一律移除，
+// 防止通过插入控制字符或不可见/非 ASCII 空白绕过脱敏匹配，并避免截断破坏完整凭据模式。
 func SanitizeAndRedactDisplayString(key []byte, raw string, maxRunes int) string {
 	if raw == "" {
 		return ""
@@ -897,9 +899,9 @@ func SanitizeAndRedactDisplayString(key []byte, raw string, maxRunes int) string
 	b.Grow(len(raw))
 	for _, r := range raw {
 		switch {
-		case r == '\t' || r == '\n' || r == '\r':
+		case unicode.IsSpace(r):
 			b.WriteByte(' ')
-		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F):
+		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) || unicode.Is(unicode.Cf, r):
 			continue
 		default:
 			b.WriteRune(r)

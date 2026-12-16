@@ -700,4 +700,52 @@ func TestSanitizeAndRedactDisplayStringOrderDefeatsControlCharSmuggling(t *testi
 	if !strings.Contains(got, "«redacted:") {
 		t.Fatalf("expected redacted marker, got: %q", got)
 	}
+
+	unicodeCases := []struct {
+		name   string
+		input  string
+		secret string
+	}{
+		{
+			name:   "nbsp_after_bearer",
+			input:  "auth failed: Bearer" + string(rune(0x00A0)) + "NBSP_SECRET_TOKEN_1122",
+			secret: "NBSP_SECRET_TOKEN_1122",
+		},
+		{
+			name:   "zwsp_inside_scheme_and_token",
+			input:  "auth failed: Bea" + string(rune(0x200B)) + "rer ZWSP" + string(rune(0x200B)) + "_SECRET_TOKEN_2233",
+			secret: "SECRET_TOKEN_2233",
+		},
+		{
+			name:   "line_separator_u2028",
+			input:  "auth failed: Bearer" + string(rune(0x2028)) + "LINESEP_SECRET_TOKEN_3344",
+			secret: "LINESEP_SECRET_TOKEN_3344",
+		},
+		{
+			name:   "paragraph_separator_u2029",
+			input:  "auth failed: Bearer" + string(rune(0x2029)) + "PARASEP_SECRET_TOKEN_4455",
+			secret: "PARASEP_SECRET_TOKEN_4455",
+		},
+		{
+			name:   "bom_ufeff_smuggling",
+			input:  string(rune(0xFEFF)) + "Bearer" + string(rune(0xFEFF)) + " BOM_SECRET_TOKEN_5566",
+			secret: "BOM_SECRET_TOKEN_5566",
+		},
+		{
+			name:   "soft_hyphen_u00ad_smuggling",
+			input:  "auth failed: Bea" + string(rune(0x00AD)) + "rer SOFTHYPHEN" + string(rune(0x00AD)) + "_SECRET_TOKEN_6677",
+			secret: "SECRET_TOKEN_6677",
+		},
+	}
+	for _, tc := range unicodeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := redact.SanitizeAndRedactDisplayString(nil, tc.input, 256)
+			if strings.Contains(out, tc.secret) {
+				t.Fatalf("SanitizeAndRedactDisplayString leaked %q: %q", tc.secret, out)
+			}
+			if !strings.Contains(out, "«redacted:") {
+				t.Fatalf("expected redacted placeholder, got: %q", out)
+			}
+		})
+	}
 }

@@ -256,6 +256,27 @@ func badWriteHeaderInIfBranch(w http.ResponseWriter, cond bool, cause error) {
 	_, _ = w.Write([]byte(cause.Error())) // 20
 }
 
+func badWriteHeaderInLoopAndSelect(w http.ResponseWriter, items []int, ch <-chan struct{}, cause error) {
+	for i := 0; i < 1; i++ {
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+	_, _ = w.Write([]byte(cause.Error())) // 21
+
+	w.WriteHeader(http.StatusOK)
+	for range items {
+		w.WriteHeader(http.StatusBadGateway)
+	}
+	_, _ = w.Write([]byte(cause.Error())) // 22
+
+	w.WriteHeader(http.StatusOK)
+	select {
+	case <-ch:
+		w.WriteHeader(http.StatusServiceUnavailable)
+	default:
+	}
+	_, _ = w.Write([]byte(cause.Error())) // 23
+}
+
 func okHandler(e fakeEvent, logger *slog.Logger, w http.ResponseWriter, cond bool, cause error) error {
 	logger.Error("internal failure", "error", cause.Error())
 	_ = e.JSON(http.StatusBadRequest, map[string]any{"error": cause.Error()})
@@ -280,8 +301,8 @@ func okHandler(e fakeEvent, logger *slog.Logger, w http.ResponseWriter, cond boo
 	}
 	info := typeCheckFiles(fset, []*ast.File{file}, importer.Default())
 	got := check5xxFile(fset, file, "bad.go", info)
-	if len(got) != 20 {
-		t.Fatalf("expected exactly 20 violations (20 bad patterns, 0 false positives in okHandler), got %d:\n%s", len(got), strings.Join(got, "\n"))
+	if len(got) != 23 {
+		t.Fatalf("expected exactly 23 violations (23 bad patterns, 0 false positives in okHandler), got %d:\n%s", len(got), strings.Join(got, "\n"))
 	}
 }
 
@@ -677,14 +698,23 @@ func (sc *funcScope) inspectStmt(st ast.Stmt, headerRisky bool) bool {
 		}
 		return headerRisky || anyRisky
 	case *ast.SelectStmt:
+		hasDefault := false
+		anyRisky := false
 		for _, clause := range s.Body.List {
 			cc := clause.(*ast.CommClause)
-			if cc.Comm != nil {
+			if cc.Comm == nil {
+				hasDefault = true
+			} else {
 				sc.inspectStmt(cc.Comm, headerRisky)
 			}
-			sc.inspectStmts(cc.Body, headerRisky)
+			if sc.inspectStmts(cc.Body, headerRisky) {
+				anyRisky = true
+			}
 		}
-		return headerRisky
+		if hasDefault {
+			return anyRisky
+		}
+		return headerRisky || anyRisky
 	case *ast.ForStmt:
 		if s.Init != nil {
 			sc.inspectStmt(s.Init, headerRisky)
@@ -693,12 +723,12 @@ func (sc *funcScope) inspectStmt(st ast.Stmt, headerRisky bool) bool {
 		if s.Post != nil {
 			sc.inspectStmt(s.Post, headerRisky)
 		}
-		sc.inspectStmts(s.Body.List, headerRisky)
-		return headerRisky
+		bodyRisky := sc.inspectStmts(s.Body.List, headerRisky)
+		return headerRisky || bodyRisky
 	case *ast.RangeStmt:
 		sc.inspectExpr(s.X, headerRisky)
-		sc.inspectStmts(s.Body.List, headerRisky)
-		return headerRisky
+		bodyRisky := sc.inspectStmts(s.Body.List, headerRisky)
+		return headerRisky || bodyRisky
 	case *ast.DeferStmt:
 		sc.inspectExpr(s.Call, headerRisky)
 		return headerRisky

@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -731,6 +732,67 @@ func TestSystemdServiceManagerHealthCheckAndURLNormalization(t *testing.T) {
 	}
 	if err := mgr.HealthCheck(context.Background(), "v9.9.9", 80*time.Millisecond); err == nil || !strings.Contains(err.Error(), "version mismatch") {
 		t.Fatalf("expected version mismatch timeout error, got: %v", err)
+	}
+}
+
+func TestUpdaterDefaultHealthCheckClientIgnoresProxyEnv(t *testing.T) {
+	// 构造不可达的宿主机代理环境变量，并清空 NO_PROXY，模拟 OHMYNET_LISTEN 为局域网地址且环境配置代理的场景。
+	t.Setenv("HTTP_PROXY", "http://192.0.2.99:8080")
+	t.Setenv("http_proxy", "http://192.0.2.99:8080")
+	t.Setenv("HTTPS_PROXY", "http://192.0.2.99:8080")
+	t.Setenv("https_proxy", "http://192.0.2.99:8080")
+	t.Setenv("ALL_PROXY", "socks5://192.0.2.99:1080")
+	t.Setenv("all_proxy", "socks5://192.0.2.99:1080")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/health" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":200,"message":"API is healthy.","data":{"version":"v0.2.0"}}`))
+	}))
+	defer srv.Close()
+
+	u, err := NewDefaultUpdater(t.TempDir(), filepath.Join(t.TempDir(), "ohmynet"), filepath.Join(t.TempDir(), "ohmynet.env"), "http://192.168.1.10:8787/api/health")
+	if err != nil {
+		t.Fatalf("NewDefaultUpdater: %v", err)
+	}
+	sm, ok := u.ServiceMgr.(*SystemdServiceManager)
+	if !ok {
+		t.Fatalf("expected *SystemdServiceManager, got %T", u.ServiceMgr)
+	}
+	tr, ok := sm.HTTPClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport for health check client, got %T", sm.HTTPClient.Transport)
+	}
+
+	// 1. 针对非回环局域网监听地址校验 Transport.Proxy 不会解析环境代理。
+	lanReq, err := http.NewRequest(http.MethodGet, "http://192.168.1.10:8787/api/health", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.Proxy != nil {
+		if pu, pErr := tr.Proxy(lanReq); pErr != nil || pu != nil {
+			t.Fatalf("health check transport must not use proxy for LAN address, got proxy=%v err=%v", pu, pErr)
+		}
+	}
+
+	// 2. 端到端通过该客户端请求非回环局域网 HealthURL（仅将目标拨号映射到本地回环测试服务，拒绝任何指向代理地址的拨号）：
+	//    若健康检查客户端误用 ProxyFromEnvironment，则会试图连接 192.0.2.99:8080 并失败。
+	trClone := tr.Clone()
+	trClone.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != "192.168.1.10:8787" {
+			return nil, fmt.Errorf("unexpected health check dial target %q (proxy env leaked)", addr)
+		}
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}
+	sm.HTTPClient = &http.Client{Timeout: sm.HTTPClient.Timeout, Transport: trClone}
+	sm.PollInterval = 10 * time.Millisecond
+	if err := sm.HealthCheck(context.Background(), "v0.2.0", 2*time.Second); err != nil {
+		t.Fatalf("health check should succeed directly without proxy, got: %v", err)
 	}
 }
 
