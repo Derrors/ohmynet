@@ -712,6 +712,62 @@ func TestTextWithKeyBearerAndBasicCharsetTableDriven(t *testing.T) {
 			mustNotContain: []string{"NEL_DIRECT_TOK_9911", "NEL_BASIC_TOK_9922"},
 			mustContain:    []string{"Bearer «redacted:", "Basic «redacted:"},
 		},
+		{
+			name:           "text_with_key_ctrl_x01_only_separator",
+			input:          "Bearer\x01CTRL_DIRECT_3333 Basic\x01dXNlcjpwYXNzX2RpcmVjdA==",
+			mustNotContain: []string{"CTRL_DIRECT_3333", "dXNlcjpwYXNzX2RpcmVjdA=="},
+			mustContain:    []string{"Bearer «redacted:", "Basic «redacted:"},
+		},
+		{
+			name: "text_with_key_mid_token_cf_and_ctrl_bearer",
+			input: "a=Bearer SECRETTOKA" + string(rune(0x200B)) + "BCDEFGHIJKLMNOPQRS1234 " +
+				"b=Bearer SECRETTOKB\x01BCDEFGHIJKLMNOPQRS2345 " +
+				"c=Bearer SECRETTOKC" + string(rune(0x00AD)) + "BCDEFGHIJKLMNOPQRS3456 " +
+				"d=Bearer SECRETTOKD" + string(rune(0x200D)) + "BCDEFGHIJKLMNOPQRS4567",
+			mustNotContain: []string{
+				"SECRETTOKA", "BCDEFGHIJKLMNOPQRS1234",
+				"SECRETTOKB", "BCDEFGHIJKLMNOPQRS2345",
+				"SECRETTOKC", "BCDEFGHIJKLMNOPQRS3456",
+				"SECRETTOKD", "BCDEFGHIJKLMNOPQRS4567",
+			},
+			mustContain: []string{"Bearer «redacted:"},
+		},
+		{
+			name: "text_with_key_mid_token_cf_and_ctrl_basic",
+			input: "a=Basic dXNlcjpwYXNz" + string(rune(0x200B)) + "d29yZEFCREVGR0g= " +
+				"b=Basic dXNlcjpwYXNz\x01d29yZEhJSktMTU4= " +
+				"c=Basic dXNlcjpwYXNz" + string(rune(0x00AD)) + "d29yZE9QUVJTVFU= " +
+				"d=Basic dXNlcjpwYXNz" + string(rune(0x200D)) + "d29yZFZXWFlaMDE=",
+			mustNotContain: []string{
+				"dXNlcjpwYXNz",
+				"d29yZEFCREVGR0g=", "d29yZEhJSktMTU4=", "d29yZE9QUVJTVFU=", "d29yZFZXWFlaMDE=",
+			},
+			mustContain: []string{"Basic «redacted:"},
+		},
+		{
+			name:           "text_with_key_kv_mid_token_cf_bearer_and_basic",
+			input:          "auth=Bearer abc" + string(rune(0x200B)) + "defghijkl~SECRET err=Basic dXN" + string(rune(0x200B)) + "lcjpwYXNzd29yZA==",
+			mustNotContain: []string{"defghijkl", "SECRET", "lcjpwYXNzd29yZA=="},
+			mustContain:    []string{"«redacted:"},
+		},
+		{
+			name:           "text_with_key_two_credentials_separated_only_by_cf",
+			input:          "Bearer FIRST_DIRECT_1111" + string(rune(0x200B)) + "Bearer SECOND_DIRECT_2222",
+			mustNotContain: []string{"FIRST_DIRECT_1111", "SECOND_DIRECT_2222"},
+			mustContain:    []string{"Bearer «redacted:"},
+		},
+		{
+			name:           "text_with_key_short_phrases_with_invisible_chars_preserved",
+			input:          "Bearer to" + strings.Repeat(string(rune(0x200B)), 4) + "ken and Basic Au" + strings.Repeat(string(rune(0x200B)), 5) + "th",
+			mustNotContain: []string{"«redacted:"},
+			mustContain:    []string{"to", "ken", "Au", "th"},
+		},
+		{
+			name:           "text_with_key_newline_not_swallowed_into_token",
+			input:          "Bearer VISIBLE_TOK_123456\nplain_next_line",
+			mustNotContain: []string{"VISIBLE_TOK_123456"},
+			mustContain:    []string{"Bearer «redacted:", "\nplain_next_line"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -873,4 +929,64 @@ func TestSanitizeAndRedactDisplayStringOrderDefeatsControlCharSmuggling(t *testi
 			t.Fatalf("expected full Bearer redaction placeholder, got %q", out)
 		}
 	})
+
+	// 验证 scheme 前后紧邻 Cf 或 C0 控制字符时不会因字符删除导致词元粘连或漏出相邻凭据。
+	adjacentCases := []struct {
+		name           string
+		input          string
+		mustNotContain []string
+		mustContain    []string
+	}{
+		{
+			name:           "cf_before_bearer_adjacent_to_word",
+			input:          "auth" + string(rune(0x200B)) + "Bearer PRE_CF_SECRET_TOK_1111",
+			mustNotContain: []string{"PRE_CF_SECRET_TOK_1111", string(rune(0x200B))},
+			mustContain:    []string{"Bearer «redacted:"},
+		},
+		{
+			name:           "ctrl_x01_before_bearer_adjacent_to_word",
+			input:          "auth\x01Bearer PRE_CTRL_SECRET_TOK_2222",
+			mustNotContain: []string{"PRE_CTRL_SECRET_TOK_2222", "\x01"},
+			mustContain:    []string{"Bearer «redacted:"},
+		},
+		{
+			name:           "cf_before_basic_adjacent_to_word",
+			input:          "auth" + string(rune(0x200B)) + "Basic dXNlcjpwYXNzX3ByZV9jZg==",
+			mustNotContain: []string{"dXNlcjpwYXNzX3ByZV9jZg==", string(rune(0x200B))},
+			mustContain:    []string{"Basic «redacted:"},
+		},
+		{
+			name:           "two_credentials_separated_only_by_cf",
+			input:          "Bearer FIRST_TOK_11111111" + string(rune(0x200B)) + "Bearer SECOND_TOK_22222222",
+			mustNotContain: []string{"FIRST_TOK_11111111", "SECOND_TOK_22222222", string(rune(0x200B))},
+			mustContain:    []string{"Bearer «redacted:"},
+		},
+		{
+			name:           "bearer_and_basic_separated_only_by_cf",
+			input:          "Bearer FIRST_TOK_33333333" + string(rune(0xFEFF)) + "Basic dXNlcjpwYXNzX3NlY29uZA==",
+			mustNotContain: []string{"FIRST_TOK_33333333", "dXNlcjpwYXNzX3NlY29uZA==", string(rune(0xFEFF))},
+			mustContain:    []string{"Bearer «redacted:", "Basic «redacted:"},
+		},
+		{
+			name:           "ctrl_x01_only_separator_after_scheme",
+			input:          "Bearer\x01CTRL_ONLY_SEP_TOK_4444 Basic\x01dXNlcjpwYXNzX2N0cmxfc2Vw",
+			mustNotContain: []string{"CTRL_ONLY_SEP_TOK_4444", "dXNlcjpwYXNzX2N0cmxfc2Vw", "\x01"},
+			mustContain:    []string{"Bearer «redacted:", "Basic «redacted:"},
+		},
+	}
+	for _, tc := range adjacentCases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := redact.SanitizeAndRedactDisplayString(nil, tc.input, 256)
+			for _, bad := range tc.mustNotContain {
+				if strings.Contains(out, bad) {
+					t.Fatalf("SanitizeAndRedactDisplayString leaked %q in %q", bad, out)
+				}
+			}
+			for _, want := range tc.mustContain {
+				if !strings.Contains(out, want) {
+					t.Fatalf("expected %q in %q", want, out)
+				}
+			}
+		})
+	}
 }

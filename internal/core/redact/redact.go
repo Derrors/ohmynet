@@ -148,18 +148,38 @@ var (
 	pemBlockPattern = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----`)
 	// ohmynetTokenPattern 匹配 ohmynet 自有明文令牌（MCP 与设备订阅令牌）。
 	ohmynetTokenPattern = regexp.MustCompile(`omn_(?:mcp|sub)_[A-Za-z0-9_-]{8,}`)
-	// authHeaderPattern 按 RFC 6750 b64token（[A-Za-z0-9\-._~+/]+=*）并兼容 URL 百分号编码片段（%XX）匹配内联 Bearer / Basic 凭据值；
-	// 分隔符覆盖 ASCII 空白、垂直制表符（\v）、NEL（U+0085）、Unicode 分隔符（\p{Z}，含 Zs 与 U+2028/U+2029）及不可见格式字符（\p{Cf}），
-	// 防止直接调用 TextWithKey（未经过展示清洗）时被非 ASCII 空白或零宽格式字符绕过。
-	// 已知边界：全角字母（如 Ｂｅａｒｅｒ）、形近字母与 Unicode 组合字符不在本正则的匹配与防护范围内。
-	authHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)[\s\v\x{85}\p{Z}\p{Cf}]+(?:[A-Za-z0-9\-._~+/]|%[0-9A-Fa-f]{2})+=*`)
-	// authHeaderCfSepPattern 匹配认证方案名（Bearer/Basic）后紧邻的不可见格式字符（\p{Cf}），
-	// 供 SanitizeAndRedactDisplayString 在剔除全部 Cf 字符前将其规整为 ASCII 空格，避免仅以 Cf 分隔的凭据粘连失效。
-	authHeaderCfSepPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)[\p{Cf}]+`)
+	// authHeaderPattern 按 RFC 6750 b64token（[A-Za-z0-9\-._~+/]+=*）并兼容 URL 百分号编码片段（%XX）匹配内联 Bearer / Basic 凭据值：
+	//   - scheme 与凭据间的分隔符覆盖全部空白（\s、\p{Z}）与格式/控制字符（\p{Cf}、\p{Cc}）；
+	//   - 凭据主体与尾部 "=" 填充段允许夹杂 \p{Cf} 与非空白 \p{Cc}（剔除 \t\n\v\f\r 与 U+0085 NEL），避免中段不可见字符截断匹配导致后半段明文漏出；
+	//   - 长度下限（8）在回调中按剔除 Cf/Cc 后的可见字符计算，避免误伤 "Basic Auth"、"Bearer token" 等短文本。
+	//
+	// 脱敏防护边界：面向自然出现在上游错误文本、URL 与请求头中的凭据，覆盖 ASCII/Unicode 空白、Cf 与控制字符在
+	// scheme 前后、scheme 与 token 之间以及 token 中段出现的情形；全角字母（如 Ｂｅａｒｅｒ）、形近字母与 Unicode 组合字符等
+	// 刻意构造的混淆不在防护范围内（能够伪造此类混淆的上游本身已持有明文凭据）。
+	authHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)[\s\p{Z}\p{Cf}\p{Cc}]+(?:[A-Za-z0-9\-._~+/]|%[0-9A-Fa-f]{2})(?:[A-Za-z0-9\-._~+/]|%[0-9A-Fa-f]{2}|[\p{Cf}\x00-\x08\x0e-\x1f\x7f-\x{84}\x{86}-\x{9f}])*(?:[\p{Cf}\x00-\x08\x0e-\x1f\x7f-\x{84}\x{86}-\x{9f}]*=)*`)
+	// trailingAuthSchemePattern 识别凭据匹配尾部经 Cf/Cc 粘连的下一个 Bearer/Basic 方案名，
+	// 供 redactAuthHeadersWithKey 截停在前一凭据末尾，防止吞掉紧随其后的第二段认证头。
+	trailingAuthSchemePattern = regexp.MustCompile(`(?i)[\p{Cf}\p{Cc}]+(Bearer|Basic)$`)
+	// authHeaderCfPrePattern / authHeaderCfSepPattern 分别匹配认证方案名（Bearer/Basic）前、后紧邻的格式或控制字符（\p{Cf}/\p{Cc}），
+	// 供 SanitizeAndRedactDisplayString 在全量删除 Cf/Cc 前将其规整为 ASCII 空格，防止 scheme 与相邻词元粘连导致 \b 失效。
+	authHeaderCfPrePattern = regexp.MustCompile(`(?i)[\p{Cf}\p{Cc}]+(Bearer|Basic)`)
+	authHeaderCfSepPattern = regexp.MustCompile(`(?i)(Bearer|Basic)[\p{Cf}\p{Cc}]+`)
 )
 
 func isAuthHeaderSep(r rune) bool {
-	return unicode.IsSpace(r) || unicode.Is(unicode.Z, r) || unicode.Is(unicode.Cf, r)
+	return unicode.IsSpace(r) || unicode.Is(unicode.Z, r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Cc, r)
+}
+
+func stripInvisibleFormatAndCtrl(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Cc, r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // isDisallowedFormatRune 判断字符是否为应剔除的 Unicode 格式控制字符（Cf）：
@@ -243,19 +263,7 @@ func TextWithKey(key []byte, s string) string {
 		})
 	}
 	// 再整体替换 Bearer / Basic 认证头，避免 auth=Bearer <token> 被键值正则先替换 "Bearer" 而暴露后续凭据明文。
-	out = authHeaderPattern.ReplaceAllStringFunc(out, func(m string) string {
-		idx := strings.IndexFunc(m, isAuthHeaderSep)
-		if idx <= 0 {
-			return TokenWithKey(key, m)
-		}
-		scheme := m[:idx]
-		val := strings.TrimLeftFunc(m[idx:], isAuthHeaderSep)
-		// 保留短于 8 字符的普通英文短语（如 "Basic Auth"、"Bearer token"），仅脱敏实际凭据长度的值。
-		if len(val) < 8 || strings.HasPrefix(val, "«redacted:") {
-			return m
-		}
-		return scheme + " " + TokenWithKey(key, val)
-	})
+	out = redactAuthHeadersWithKey(key, out)
 	out = StringURLsWithKey(key, out)
 	if strings.Contains(out, "omn_") {
 		out = ohmynetTokenPattern.ReplaceAllStringFunc(out, func(m string) string {
@@ -263,6 +271,56 @@ func TextWithKey(key []byte, s string) string {
 		})
 	}
 	return out
+}
+
+func redactAuthHeadersWithKey(key []byte, s string) string {
+	var b strings.Builder
+	pos := 0
+	for pos < len(s) {
+		loc := authHeaderPattern.FindStringIndex(s[pos:])
+		if loc == nil {
+			if pos == 0 {
+				return s
+			}
+			b.WriteString(s[pos:])
+			return b.String()
+		}
+		start := pos + loc[0]
+		end := pos + loc[1]
+		m := s[start:end]
+
+		idx := strings.IndexFunc(m, isAuthHeaderSep)
+		if idx <= 0 {
+			b.WriteString(s[pos:start])
+			b.WriteString(TokenWithKey(key, m))
+			pos = end
+			continue
+		}
+		scheme := m[:idx]
+		afterSep := strings.TrimLeftFunc(m[idx:], isAuthHeaderSep)
+		valStartInM := len(m) - len(afterSep)
+		val := afterSep
+
+		// 若匹配尾部以 Cf/Cc + 下一个 Bearer/Basic 结束，将本次匹配截停在该 Cf/Cc 之前，
+		// 使下一轮从第二个 scheme 重新匹配，既不吞掉后续凭据也不改写非敏感文本。
+		if tloc := trailingAuthSchemePattern.FindStringIndex(val); tloc != nil && tloc[0] > 0 {
+			val = val[:tloc[0]]
+			end = start + valStartInM + tloc[0]
+		}
+
+		visible := stripInvisibleFormatAndCtrl(val)
+		b.WriteString(s[pos:start])
+		// 长度下限按剔除 Cf/Cc 后的可见字符计算，保留 "Basic Auth"、"Bearer token" 等短文本，仅脱敏实际凭据。
+		if len(visible) < 8 || strings.HasPrefix(visible, "«redacted:") {
+			b.WriteString(s[start:end])
+		} else {
+			b.WriteString(scheme)
+			b.WriteByte(' ')
+			b.WriteString(TokenWithKey(key, visible))
+		}
+		pos = end
+	}
+	return b.String()
 }
 
 // NormalizeJSONValue 将任意 Go 值（含嵌套结构体、带类型切片与映射）通过 JSON 编解码归一为通用 JSON 值树，
@@ -907,20 +965,22 @@ func SanitizeDisplayString(raw string, maxRunes int) string {
 	return strings.TrimRightFunc(b.String(), unicode.IsSpace)
 }
 
-// SanitizeAndRedactDisplayString 面向错误与故障展示文本，按「先规整 scheme 后的 Cf 分隔符 → 再清洗
+// SanitizeAndRedactDisplayString 面向错误与故障展示文本，按「先规整 scheme 前后的 Cf/Cc 分隔符 → 再清洗
 // （空白归一为 ASCII 空格，并删除全部 C0/DEL/C1 控制字符与全部 Unicode Cf 格式字符，包括 U+200C ZWNJ 与 U+200D ZWJ）
 // → 再单遍脱敏（TextWithKey）→ 最后按字符数截断」顺序处理：
-//   - 规整 scheme 后紧邻的 Cf 分隔符可防止仅以格式字符分隔的凭据在删除 Cf 后粘连成单一词元；
+//   - 规整 scheme 前后紧邻的 Cf/Cc 分隔符可防止 scheme 与相邻词元粘连（如前导词元或前一凭据吞并 scheme）或与后续 token 粘连；
 //   - 先清洗再单遍脱敏可防止在 token 中段插入控制字符或 Cf 字符（含 ZWJ/ZWNJ）时仅替换前半段而泄露后半段明文；
-//   - 已知边界：全角字母（如 Ｂｅａｒｅｒ）、形近字母与 Unicode 组合字符不在脱敏匹配范围内。
+//   - 脱敏防护边界：覆盖自然出现在上游错误文本、URL 与请求头中的凭据（含空白、Cf、控制字符位于 scheme 前后/分隔处/token 中段），
+//     全角字母（如 Ｂｅａｒｅｒ）、形近字母与 Unicode 组合字符等刻意构造的混淆不在防护范围内。
 //
 // 若仅需清洗设备主机名/型号/厂商等普通展示字段（需保留组合 emoji 的 ZWJ 与文字连字 ZWNJ），请使用 SanitizeDisplayString。
 func SanitizeAndRedactDisplayString(key []byte, raw string, maxRunes int) string {
 	if raw == "" {
 		return ""
 	}
-	// 第一步仅规整 Bearer/Basic 后紧邻的 Cf 分隔符为普通空格，不做脱敏，避免 token 中段走私字符截断整段匹配。
-	normalizedSep := authHeaderCfSepPattern.ReplaceAllString(raw, "$1 ")
+	// 第一步仅规整 Bearer/Basic 前后紧邻的 Cf/Cc 为普通空格，不做脱敏，既避免删除后与相邻词元粘连，也避免 token 中段走私截断匹配。
+	normalizedSep := authHeaderCfPrePattern.ReplaceAllString(raw, " $1")
+	normalizedSep = authHeaderCfSepPattern.ReplaceAllString(normalizedSep, "$1 ")
 
 	// 第二步清洗错误文本：将所有 Unicode 空白/分隔符归一为 ASCII 空格，并剔除全部 C0/DEL/C1 及全部 Cf（含 ZWJ/ZWNJ）。
 	var b strings.Builder
