@@ -129,7 +129,7 @@ func (s *Service) CreateRuleProvider(ctx context.Context, actor, ip, instanceID 
 	}
 	dto := recordToRuleProviderDTO(rec)
 	s.markInstanceModelChanged(inst.Id)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.rule_provider.create",
 		Target: rec.Id,
@@ -205,7 +205,7 @@ func (s *Service) UpdateRuleProvider(ctx context.Context, actor, ip, id string, 
 	}
 	dto := recordToRuleProviderDTO(rec)
 	s.markInstanceModelChanged(instID)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.rule_provider.update",
 		Target: rec.Id,
@@ -227,7 +227,7 @@ func (s *Service) DeleteRuleProvider(ctx context.Context, actor, ip, id string) 
 		return err
 	}
 	s.markInstanceModelChanged(instID)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.rule_provider.delete",
 		Target: rec.Id,
@@ -370,7 +370,7 @@ func (s *Service) CreateRule(ctx context.Context, actor, ip, instanceID string, 
 	}
 	dto := recordToRuleDTO(createdRec)
 	s.markInstanceModelChanged(inst.Id)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.rule.create",
 		Target: createdRec.Id,
@@ -405,7 +405,7 @@ func (s *Service) UpdateRule(ctx context.Context, actor, ip, ruleID string, in R
 	}
 	dto := recordToRuleDTO(rec)
 	s.markInstanceModelChanged(dto.Instance)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.rule.update",
 		Target: rec.Id,
@@ -426,7 +426,7 @@ func (s *Service) DeleteRule(ctx context.Context, actor, ip, ruleID string) erro
 		return err
 	}
 	s.markInstanceModelChanged(instID)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.rule.delete",
 		Target: rec.Id,

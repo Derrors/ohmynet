@@ -565,13 +565,17 @@ describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
 
     expect(await screen.findByText("设备发现设置")).toBeTruthy();
     expect(await screen.findByText(/总开关默认关闭/)).toBeTruthy();
+    expect(await screen.findByText(/默认网关的 DNS 查询局域网设备的反向解析/)).toBeTruthy();
+    const ptrSwitch = screen.getByRole("switch", { name: /PTR/ });
+    expect(ptrSwitch).toHaveAttribute("aria-checked", "false");
 
-    // 开启总开关并保存
+    // 开启总开关与 PTR 反查开关并保存
     fireEvent.click(screen.getByRole("switch", { name: /启用设备发现/ }));
+    fireEvent.click(ptrSwitch);
     fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
     await waitFor(() => {
       expect(saveSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ enabled: true }),
+        expect.objectContaining({ enabled: true, ptr_enabled: true }),
       );
     });
   });

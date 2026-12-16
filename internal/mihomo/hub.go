@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/coder/websocket"
 )
@@ -114,12 +115,14 @@ func (s *Subscription) deliver(snap Snapshot) bool {
 	select {
 	case <-s.ch:
 		overwritten = true
-		s.dropped.Add(1)
 	default:
 	}
 	select {
 	case s.ch <- snap:
 	default:
+	}
+	if overwritten {
+		s.dropped.Add(1)
 	}
 	return overwritten
 }
@@ -169,6 +172,9 @@ type Hub struct {
 	fbCache    map[string]fallbackConnCacheEntry
 	fbInflight map[string]*fallbackConnCall
 	fbGen      map[string]uint64 // S3：每实例缓存代数，防止失效后旧飞行请求回写过时快照
+
+	// afterResolveHook 仅供单测在配置解析与登记 activeCancel 之间注入并发通知。
+	afterResolveHook func(instanceID string)
 }
 
 type instanceRunner struct {
@@ -191,6 +197,7 @@ type instanceRunner struct {
 	lastError     string
 	lastErrorCode string
 	activeCancel  context.CancelFunc
+	reloadGen     uint64
 }
 
 // NewHub 创建 mihomo 共享订阅 Hub。
@@ -586,23 +593,25 @@ func (r *instanceRunner) incReconnect() {
 }
 
 func (r *instanceRunner) triggerReload() {
+	r.stateMu.Lock()
+	r.reloadGen++
 	select {
 	case r.reloadCh <- struct{}{}:
 	default:
 	}
-	r.stateMu.RLock()
 	cancel := r.activeCancel
-	r.stateMu.RUnlock()
+	r.stateMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
 }
 
 func (r *instanceRunner) setState(connected bool, errCode, lastErr string) {
+	cleanErr := redact.TextWithKey(nil, lastErr)
 	r.stateMu.Lock()
 	r.connected = connected
-	if lastErr != "" || connected {
-		r.lastError = lastErr
+	if cleanErr != "" || connected {
+		r.lastError = cleanErr
 		r.lastErrorCode = errCode
 	}
 	r.stateMu.Unlock()
@@ -618,11 +627,14 @@ func (r *instanceRunner) run(ctx context.Context) {
 			return
 		}
 
-		// 排空尚未处理的 reload 信号，避免旧事件引发多余重连。
+		// 在锁内排空旧 reload 信号并记录当前代数，确保配置解析与登记 activeCancel 之间的通知不会丢失。
+		r.stateMu.Lock()
 		select {
 		case <-r.reloadCh:
 		default:
 		}
+		gen := r.reloadGen
+		r.stateMu.Unlock()
 
 		if r.hub.resolver == nil {
 			r.setState(false, ErrorCodeConnectFailed, "mihomo config resolver unavailable")
@@ -657,8 +669,19 @@ func (r *instanceRunner) run(ctx context.Context) {
 			}
 		}
 
+		if hook := r.hub.afterResolveHook; hook != nil {
+			hook(r.instanceID)
+		}
+
 		sessCtx, sessCancel := context.WithCancel(ctx)
 		r.stateMu.Lock()
+		if r.reloadGen != gen {
+			r.stateMu.Unlock()
+			sessCancel()
+			attempt = 0
+			r.incReconnect()
+			continue
+		}
 		r.activeCancel = sessCancel
 		r.stateMu.Unlock()
 
@@ -666,6 +689,7 @@ func (r *instanceRunner) run(ctx context.Context) {
 
 		r.stateMu.Lock()
 		r.activeCancel = nil
+		reloaded := r.reloadGen != gen
 		r.stateMu.Unlock()
 		sessCancel()
 
@@ -675,12 +699,10 @@ func (r *instanceRunner) run(ctx context.Context) {
 		}
 
 		// 如果是配置热更新触发的断开，立即无退避重连新配置。
-		select {
-		case <-r.reloadCh:
+		if reloaded {
 			attempt = 0
 			r.incReconnect()
 			continue
-		default:
 		}
 
 		if connectedOnce {
@@ -724,52 +746,14 @@ func (r *instanceRunner) runSession(ctx context.Context, cfg *ConnectionConfig) 
 	r.setState(true, "", "")
 	r.hub.logger.Info("mihomo /connections websocket connected", "instance_id", r.instanceID)
 
-	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().UnixNano())
-
-	hbCtx, hbCancel := context.WithCancel(ctx)
-	var hbWG sync.WaitGroup
-	hbWG.Add(1)
-	go func() {
-		defer hbWG.Done()
-		ticker := time.NewTicker(r.hub.heartbeatInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-hbCtx.Done():
-				return
-			case <-ticker.C:
-				idle := time.Since(time.Unix(0, lastActivity.Load()))
-				if idle > r.hub.heartbeatTimeout {
-					r.hub.logger.Warn("mihomo /connections websocket silent timeout; terminating",
-						"instance_id", r.instanceID,
-						"idle_ms", idle.Milliseconds(),
-						"timeout_ms", r.hub.heartbeatTimeout.Milliseconds(),
-					)
-					_ = conn.CloseNow()
-					return
-				}
-				pingTimeout := r.hub.heartbeatInterval / 2
-				if pingTimeout < 50*time.Millisecond {
-					pingTimeout = 50 * time.Millisecond
-				}
-				if pingTimeout > 5*time.Second {
-					pingTimeout = 5 * time.Second
-				}
-				pCtx, pCancel := context.WithTimeout(hbCtx, pingTimeout)
-				err := conn.Ping(pCtx)
-				pCancel()
-				if err == nil {
-					lastActivity.Store(time.Now().UnixNano())
-				}
-			}
-		}
-	}()
-	defer func() {
-		hbCancel()
-		_ = conn.CloseNow()
-		hbWG.Wait()
-	}()
+	hb := StartWSHeartbeat(ctx, conn, WSHeartbeatOptions{
+		Interval:   r.hub.heartbeatInterval,
+		Timeout:    r.hub.heartbeatTimeout,
+		Logger:     r.hub.logger,
+		StreamName: "/connections",
+		InstanceID: r.instanceID,
+	})
+	defer hb.Stop()
 
 	for {
 		msgType, payload, err := conn.Read(ctx)
@@ -777,7 +761,7 @@ func (r *instanceRunner) runSession(ctx context.Context, cfg *ConnectionConfig) 
 			return true, err
 		}
 		now := r.hub.nowFn()
-		lastActivity.Store(time.Now().UnixNano())
+		hb.Touch()
 		if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
 			continue
 		}

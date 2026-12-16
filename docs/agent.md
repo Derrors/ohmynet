@@ -8,7 +8,7 @@
 - **传输加密与双向身份验证**：
   - agent 仅监听 **HTTPS（强制 TLS 1.3）**，不提供明文 HTTP。
   - 首次启动时自动生成独立的 ECDSA P-256 密钥与 10 年自签证书；`ohmynet` 通过 **SPKI SHA-256 公钥指纹固定**认证 agent（指纹不符时在 TLS 握手阶段立即断开，不发送配对码或 token）。
-  - 首次配对使用 agent 启动时输出的一次性配对码（≥128 位随机、15 分钟有效、连续失败 5 次自动作废）换取 32 字节长期随机 token；agent 状态文件仅存 token 的 SHA-256 哈希，采用常量时间比对。
+  - 首次配对使用 agent 启动时输出的一次性配对码（160 位随机、15 分钟有效、成功后即作废）换取 32 字节长期随机 token；配对接口在校验配对码前先按来源 IP（IPv6 按 `/64`）限流，不会被来自其他来源的全局失败尝试提前作废；agent 状态文件仅存 token 的 SHA-256 哈希，采用常量时间比对。
 - **独立 frps TLS 证书**：agent 另行生成一套与 API 密钥完全隔离的 ECDSA P-256 自签 CA/服务端证书（SAN 固定为 `ohmynet-frps.internal`）专供内嵌 `frps` 使用；`ohmynet` 通过已固定指纹的 `/v1/info` 获取其公开 CA 证书并自动派生给关联的 `frp_server`，使 `frpc` 默认走严格校验的 TLS 连接。
 - **最小权限与最小暴露面**：
   - 仅开放受控的 `frps` 配置白名单（`bindPort`、`vhostHTTPPort`、`vhostHTTPSPort`、`subDomainHost`、`auth.token`、`transport.tls.force`、`transport.maxPoolCount`、`allowPorts`、`maxPortsPerClient`、`log.level`）；严禁开放 `webServer`（dashboard）、`httpPlugins`、`sshTunnelGateway`、`enablePrometheus`、`kcpBindPort`、`quicBindPort` 及 `bindAddr`。
@@ -179,7 +179,7 @@ sudo journalctl -u ohmynet-agent -n 30 --no-pager
 1. 打开 `ohmynet` → **设置 → VPS Agent** → 点击「配对 Agent」。
 2. 填入名称、Agent 地址（例如 `https://vps.example.com:9443` 或 `https://198.51.100.10:9443`）、上述 `SPKI_SHA256` 指纹与一次性 `PAIR_CODE`。
 3. 配对成功后，在 Agent 详情页配置 `frps` 白名单参数与认证密钥，点击「预览变更」核对 diff 后再「应用配置」。
-4. 如需重新配对或配对码已过期/失败 5 次作废，可在 VPS 上在线生成新配对码（无需重启服务，旧码立即失效）：
+4. 如需重新配对或配对码已过期，可在 VPS 上在线生成新配对码（无需重启服务，旧码立即失效）：
    - Docker：`docker exec ohmynet-agent /usr/local/bin/ohmynet-agent pair-code --data /data`
    - systemd：`sudo -u ohmynet-agent /usr/local/bin/ohmynet-agent pair-code --data /var/lib/ohmynet-agent`
 

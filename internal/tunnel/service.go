@@ -16,6 +16,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
@@ -474,13 +475,6 @@ func checkNoPrivateKeyInPublicPEM(fieldName, pemText string) error {
 	return nil
 }
 
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	_ = s.audit.Record(ctx, ev)
-}
-
 func decodeTransportSpec(r *core.Record) frpengine.TransportSpec {
 	var tr frpengine.TransportSpec
 	_ = r.UnmarshalJSONField("transport", &tr)
@@ -655,10 +649,10 @@ func placeholderIfSet(secretID string) string {
 
 const maxTruncatedErrRunes = 1800
 
-// truncateErr 清理不可见控制字符（将换行与制表折叠为单空格，丢弃 NUL/ESC/BEL 等控制符）并按 UTF-8 rune 截断，
-// 避免远端错误文本注入控制序列或在多字节字符中间截断破坏 UTF-8。
+// truncateErr 先做凭据脱敏，再清理不可见控制字符（将换行与制表折叠为单空格，丢弃 NUL/ESC/BEL 等控制符）并按 UTF-8 rune 截断，
+// 避免远端错误文本泄露凭据、注入控制序列或在多字节字符中间截断破坏 UTF-8。
 func truncateErr(s string) string {
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(redact.TextWithKey(nil, s))
 	if s == "" {
 		return ""
 	}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -66,6 +67,14 @@ func (s *Service) RegisterServerRefChecker(fn func(ctx context.Context, serverID
 // IsServerRunning 返回指定 frp_server 当前在引擎中是否处于运行状态（供 Exposure 预检与健康检查使用）。
 func (s *Service) IsServerRunning(serverID string) bool {
 	return s.engine != nil && s.engine.IsRunning(strings.TrimSpace(serverID))
+}
+
+// ProxyRuntimeStatuses 返回指定运行中服务器下各代理的实时 frpc 运行状态映射（key 为代理名）。
+func (s *Service) ProxyRuntimeStatuses(serverID string) map[string]frpengine.ProxyRuntimeState {
+	if s.engine == nil {
+		return nil
+	}
+	return s.engine.ProxyStatuses(strings.TrimSpace(serverID))
 }
 
 var _ reconcile.StepApplier = (*Service)(nil)
@@ -333,7 +342,7 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 		s.engine.RequestReload(srv.Id)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),
 		Action: "tunnel.proxy.upsert_owned",
 		Target: saved.Id,
@@ -390,7 +399,7 @@ func (s *Service) DeleteOwnedProxy(ctx context.Context, owner, serverID, name st
 		if s.engine.IsRunning(srvID) {
 			s.engine.RequestReload(srvID)
 		}
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "tunnel.proxy.delete_owned",
 			Target: rec.Id,

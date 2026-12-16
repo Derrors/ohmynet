@@ -95,31 +95,45 @@ type LogHubTimer interface {
 
 // LogHubOptions 配置实时日志共享 Hub。
 type LogHubOptions struct {
-	Client         *Client
-	Resolver       mihomo.ConfigResolver
-	Logger         *slog.Logger
-	RedactPayload  func(string) string
-	IdleDisconnect time.Duration
-	MaxBufferLines int
-	NowFn          func() time.Time
-	AfterFunc      func(d time.Duration, fn func()) LogHubTimer
+	Client            *Client
+	Resolver          mihomo.ConfigResolver
+	Logger            *slog.Logger
+	RedactPayload     func(string) string
+	IdleDisconnect    time.Duration
+	MaxBufferLines    int
+	HeartbeatInterval time.Duration
+	HeartbeatTimeout  time.Duration
+	ReconnectBase     time.Duration
+	ReconnectMax      time.Duration
+	NowFn             func() time.Time
+	AfterFunc         func(d time.Duration, fn func()) LogHubTimer
 }
 
 // LogHub 为每个 mihomo 实例维护最多一条 /logs 上游 WS 连接（有订阅时才建连、无订阅 60s 后断开、内存最多 1000 行、入缓冲前脱敏 URL）。
 type LogHub struct {
-	client         *Client
-	resolver       mihomo.ConfigResolver
-	logger         *slog.Logger
-	redactPayload  func(string) string
-	idleDisconnect time.Duration
-	maxBufferLines int
-	nowFn          func() time.Time
-	afterFunc      func(d time.Duration, fn func()) LogHubTimer
+	client            *Client
+	resolver          mihomo.ConfigResolver
+	logger            *slog.Logger
+	redactPayload     func(string) string
+	idleDisconnect    time.Duration
+	maxBufferLines    int
+	heartbeatInterval time.Duration
+	heartbeatTimeout  time.Duration
+	reconnectBase     time.Duration
+	reconnectMax      time.Duration
+	nowFn             func() time.Time
+	afterFunc         func(d time.Duration, fn func()) LogHubTimer
 
 	mu      sync.Mutex
 	closed  bool
 	nextSub uint64
 	runners map[string]*logInstanceRunner
+
+	// 以下钩子仅供同包单测用于确定性驱动并发通知与心跳节拍。
+	afterResolveHook     func(instanceID string)
+	heartbeatTickCh      <-chan time.Time
+	heartbeatPingTimeout time.Duration
+	onHeartbeatPing      func(err error)
 }
 
 type logInstanceRunner struct {
@@ -136,6 +150,7 @@ type logInstanceRunner struct {
 	cancel      context.CancelFunc
 	done        chan struct{}
 	reloadCh    chan struct{}
+	reloadGen   uint64
 	activeClean func()
 	stopped     bool
 }
@@ -158,6 +173,22 @@ func NewLogHub(opts LogHubOptions) *LogHub {
 	if maxBuf <= 0 {
 		maxBuf = MaxLogBufferLines
 	}
+	hbInterval := opts.HeartbeatInterval
+	if hbInterval <= 0 {
+		hbInterval = mihomo.DefaultHeartbeatInterval
+	}
+	hbTimeout := opts.HeartbeatTimeout
+	if hbTimeout <= 0 {
+		hbTimeout = mihomo.DefaultHeartbeatTimeout
+	}
+	recBase := opts.ReconnectBase
+	if recBase <= 0 {
+		recBase = mihomo.DefaultReconnectBase
+	}
+	recMax := opts.ReconnectMax
+	if recMax <= 0 {
+		recMax = mihomo.DefaultReconnectMax
+	}
 	nowFn := opts.NowFn
 	if nowFn == nil {
 		nowFn = time.Now
@@ -169,15 +200,19 @@ func NewLogHub(opts LogHubOptions) *LogHub {
 		}
 	}
 	return &LogHub{
-		client:         opts.Client,
-		resolver:       opts.Resolver,
-		logger:         logger,
-		redactPayload:  redactFn,
-		idleDisconnect: idle,
-		maxBufferLines: maxBuf,
-		nowFn:          nowFn,
-		afterFunc:      afterFn,
-		runners:        make(map[string]*logInstanceRunner),
+		client:            opts.Client,
+		resolver:          opts.Resolver,
+		logger:            logger,
+		redactPayload:     redactFn,
+		idleDisconnect:    idle,
+		maxBufferLines:    maxBuf,
+		heartbeatInterval: hbInterval,
+		heartbeatTimeout:  hbTimeout,
+		reconnectBase:     recBase,
+		reconnectMax:      recMax,
+		nowFn:             nowFn,
+		afterFunc:         afterFn,
+		runners:           make(map[string]*logInstanceRunner),
 	}
 }
 
@@ -381,6 +416,7 @@ func (r *logInstanceRunner) stopAndCloseAll() {
 }
 
 func (r *logInstanceRunner) signalReloadLocked() {
+	r.reloadGen++
 	select {
 	case r.reloadCh <- struct{}{}:
 	default:
@@ -444,10 +480,14 @@ func (r *logInstanceRunner) run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		// 在锁内排空旧 reload 信号并记录当前代数，确保配置解析与登记 activeClean 之间的通知不会丢失。
+		r.mu.Lock()
 		select {
 		case <-r.reloadCh:
 		default:
 		}
+		gen := r.reloadGen
+		r.mu.Unlock()
 
 		if r.hub.resolver == nil || r.hub.client == nil {
 			return
@@ -460,7 +500,16 @@ func (r *logInstanceRunner) run(ctx context.Context) {
 			continue
 		}
 
+		if hook := r.hub.afterResolveHook; hook != nil {
+			hook(r.instanceID)
+		}
+
 		r.mu.Lock()
+		if r.reloadGen != gen {
+			r.mu.Unlock()
+			attempt = 0
+			continue
+		}
 		level := r.upstreamLv
 		sessCtx, sessCancel := context.WithCancel(ctx)
 		r.activeClean = sessCancel
@@ -470,6 +519,7 @@ func (r *logInstanceRunner) run(ctx context.Context) {
 
 		r.mu.Lock()
 		r.activeClean = nil
+		reloaded := r.reloadGen != gen
 		r.mu.Unlock()
 		sessCancel()
 
@@ -479,11 +529,9 @@ func (r *logInstanceRunner) run(ctx context.Context) {
 		if connectedOnce {
 			attempt = 0
 		}
-		select {
-		case <-r.reloadCh:
+		if reloaded {
 			attempt = 0
 			continue
-		default:
 		}
 		if !r.waitBackoff(ctx, &attempt) {
 			return
@@ -496,13 +544,26 @@ func (r *logInstanceRunner) runSession(ctx context.Context, cfg *mihomo.Connecti
 	if err != nil {
 		return false
 	}
-	defer func() { _ = conn.CloseNow() }()
+
+	hb := mihomo.StartWSHeartbeat(ctx, conn, mihomo.WSHeartbeatOptions{
+		Interval:     r.hub.heartbeatInterval,
+		Timeout:      r.hub.heartbeatTimeout,
+		PingTimeout:  r.hub.heartbeatPingTimeout,
+		Logger:       r.hub.logger,
+		StreamName:   "/logs",
+		InstanceID:   r.instanceID,
+		NowFn:        r.hub.nowFn,
+		TickCh:       r.hub.heartbeatTickCh,
+		OnPingResult: r.hub.onHeartbeatPing,
+	})
+	defer hb.Stop()
 
 	for {
 		msgType, data, err := conn.Read(ctx)
 		if err != nil {
 			return true
 		}
+		hb.Touch()
 		if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
 			continue
 		}
@@ -518,7 +579,7 @@ func (r *logInstanceRunner) runSession(ctx context.Context, cfg *mihomo.Connecti
 }
 
 func (r *logInstanceRunner) waitBackoff(ctx context.Context, attempt *int) bool {
-	delay := mihomo.CalculateBackoffDelay(*attempt, time.Second, 30*time.Second, true)
+	delay := mihomo.CalculateBackoffDelay(*attempt, r.hub.reconnectBase, r.hub.reconnectMax, true)
 	*attempt++
 	t := time.NewTimer(delay)
 	defer t.Stop()

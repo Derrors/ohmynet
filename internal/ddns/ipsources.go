@@ -66,7 +66,7 @@ func (s *Service) CreateIPSource(ctx context.Context, actor, ip string, in IPSou
 	}
 
 	dto := ipSourceRecordToDTO(rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ddns.ipsource.create",
 		Target: rec.Id,
@@ -160,7 +160,7 @@ func (s *Service) UpdateIPSource(ctx context.Context, actor, ip, id string, in I
 	}
 
 	dto := ipSourceRecordToDTO(rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ddns.ipsource.update",
 		Target: rec.Id,
@@ -201,7 +201,7 @@ func (s *Service) DeleteIPSource(ctx context.Context, actor, ip, id string) erro
 	if err := s.app.Delete(rec); err != nil {
 		return fmt.Errorf("delete ip source: %w", err)
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ddns.ipsource.delete",
 		Target: id,

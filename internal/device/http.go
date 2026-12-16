@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -49,7 +50,7 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 func (s *Service) handleList(e *core.RequestEvent) error {
 	items, err := s.List(e.Request.Context())
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	if !auth.IsAdmin(e) {
 		for i := range items {
@@ -68,7 +69,7 @@ func (s *Service) handleGet(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	item, err := s.Get(e.Request.Context(), id)
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	if !auth.IsAdmin(e) {
 		redactAdapterConfigForViewer(item)
@@ -86,7 +87,7 @@ func (s *Service) handleListObservations(e *core.RequestEvent) error {
 	}
 	items, err := s.ListObservations(e.Request.Context(), id, limit)
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{
 		"items": items,
@@ -100,7 +101,7 @@ func (s *Service) handleCreate(e *core.RequestEvent) error {
 	}
 	item, err := s.Create(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusCreated, item)
 }
@@ -113,7 +114,7 @@ func (s *Service) handleUpdate(e *core.RequestEvent) error {
 	}
 	item, err := s.Update(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -121,7 +122,7 @@ func (s *Service) handleUpdate(e *core.RequestEvent) error {
 func (s *Service) handleDelete(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := s.Delete(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id); err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
 }
@@ -136,7 +137,7 @@ func (s *Service) handleConfirm(e *core.RequestEvent) error {
 	}
 	item, err := s.Confirm(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -149,7 +150,7 @@ func (s *Service) handleMerge(e *core.RequestEvent) error {
 	}
 	item, err := s.MergeInto(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in.TargetDeviceID)
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -164,7 +165,7 @@ func (s *Service) handleIgnoreDevice(e *core.RequestEvent) error {
 	}
 	item, err := s.IgnoreDevice(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in.Note)
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -172,7 +173,7 @@ func (s *Service) handleIgnoreDevice(e *core.RequestEvent) error {
 func (s *Service) handleListIgnoredMACs(e *core.RequestEvent) error {
 	items, err := s.ListIgnoredMACs(e.Request.Context())
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{
 		"items": items,
@@ -186,7 +187,7 @@ func (s *Service) handleIgnoreMAC(e *core.RequestEvent) error {
 	}
 	item, err := s.IgnoreMAC(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusCreated, item)
 }
@@ -194,7 +195,7 @@ func (s *Service) handleIgnoreMAC(e *core.RequestEvent) error {
 func (s *Service) handleUnignoreMAC(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := s.UnignoreMAC(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id); err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
 }
@@ -210,7 +211,7 @@ func (s *Service) handleUpdateDiscoverySettings(e *core.RequestEvent) error {
 	}
 	saved, err := s.UpdateDiscoverySettings(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, saved)
 }
@@ -222,7 +223,7 @@ func (s *Service) handleGetDiscoveryStatus(e *core.RequestEvent) error {
 func (s *Service) handleRunDiscovery(e *core.RequestEvent) error {
 	sum, err := s.RunDiscoveryNow(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP())
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, sum)
 }
@@ -235,7 +236,7 @@ func (s *Service) handleConfigureAdapter(e *core.RequestEvent) error {
 	}
 	dto, err := s.ConfigureONTAdapter(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, dto)
 }
@@ -244,7 +245,7 @@ func (s *Service) handleDetachAdapter(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	dto, err := s.DetachONTAdapter(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id)
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, dto)
 }
@@ -253,7 +254,7 @@ func (s *Service) handleRefreshAdapter(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	status, cached, err := s.RefreshONTAdapter(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, true)
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{
 		"status": status,
@@ -264,7 +265,7 @@ func (s *Service) handleRefreshAdapter(e *core.RequestEvent) error {
 func (s *Service) handleTopology(e *core.RequestEvent) error {
 	topo, err := s.BuildTopology(e.Request.Context())
 	if err != nil {
-		return writeDeviceError(e, err)
+		return s.writeDeviceError(e, err)
 	}
 	return e.JSON(http.StatusOK, topo)
 }
@@ -281,15 +282,11 @@ func redactAdapterConfigForViewer(d *DeviceDTO) {
 	d.AdapterConfig = &cp
 }
 
-func writeDeviceError(e *core.RequestEvent, err error) error {
+func (s *Service) writeDeviceError(e *core.RequestEvent, err error) error {
 	var pme *PortMappingError
 	if errors.As(err, &pme) {
-		status := http.StatusConflict
-		if pme.ReasonCode == ReasonPortMappingDisabled {
-			status = http.StatusConflict
-		}
-		return e.JSON(status, map[string]any{
-			"code":        status,
+		return e.JSON(http.StatusConflict, map[string]any{
+			"code":        http.StatusConflict,
 			"reason_code": pme.ReasonCode,
 			"message":     pme.Error(),
 		})
@@ -310,6 +307,6 @@ func writeDeviceError(e *core.RequestEvent, err error) error {
 	case errors.Is(err, ErrInvalidInput):
 		return e.BadRequestError(err.Error(), nil)
 	default:
-		return e.InternalServerError(err.Error(), nil)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 }

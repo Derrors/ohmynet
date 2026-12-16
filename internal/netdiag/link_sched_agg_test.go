@@ -11,6 +11,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/netdiag/linkprobe"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	_ "github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -36,14 +37,7 @@ func (p *countingLinkProber) Probe(_ context.Context, req linkprobe.ProbeRequest
 
 func newInternalNetdiagTestService(t *testing.T, prober linkprobe.Prober, clock func() time.Time) (*Service, core.App) {
 	t.Helper()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap app: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	app := pbtest.NewApp(t)
 	svc := NewService(ServiceConfig{
 		App:        app,
 		LinkProber: prober,

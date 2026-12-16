@@ -58,7 +58,7 @@ func newServerLogger(serverID string) *xlog.Logger {
 // 并按 serverID 将带 [ohmynet:<id>] 标签的日志路由到对应 Engine 的日志文件，同时在落盘前执行活跃凭据兜底脱敏。
 type engineLogSink struct {
 	path      string
-	writer    *golog.RotateFileWriter
+	writer    io.WriteCloser
 	threshold atomic.Int32
 
 	mu        sync.RWMutex
@@ -121,9 +121,7 @@ func (s *engineLogSink) unregisterServer(serverID string) {
 	s.mu.Unlock()
 }
 
-func (s *engineLogSink) scrubLine(p []byte) []byte {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *engineLogSink) scrubLineLocked(p []byte) []byte {
 	if len(s.secrets) == 0 {
 		return p
 	}
@@ -142,25 +140,24 @@ func (s *engineLogSink) writeLine(p []byte, level golog.Level) {
 	if int32(level) < s.threshold.Load() {
 		return
 	}
-	clean := s.scrubLine(p)
-	s.mu.RLock()
-	closed := s.closed
-	s.mu.RUnlock()
-	if closed {
+	// 在同一写锁内完成关闭检查、凭据脱敏与底层写入，与 close() 严格互斥，防止关闭后重开文件句柄。
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
 		return
 	}
+	clean := s.scrubLineLocked(p)
 	_, _ = s.writer.Write(clean)
 }
 
 func (s *engineLogSink) close() {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.Unlock()
 		return
 	}
 	s.closed = true
-	s.mu.Unlock()
-	s.writer.Close()
+	_ = s.writer.Close()
 }
 
 type globalLogRouter struct {

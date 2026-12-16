@@ -614,7 +614,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	req, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/api/mcp/tokens", bytes.NewReader(createBody))
 	req.Header.Set("Authorization", "Bearer "+adminTok)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpSrv.Client().Do(req)
 	if err != nil || resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /api/mcp/tokens failed: err=%v status=%v", err, resp)
 	}

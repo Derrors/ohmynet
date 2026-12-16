@@ -53,51 +53,19 @@ func (s *Service) GetLinkTarget(_ context.Context, id string) (*LinkTarget, erro
 	return &t, nil
 }
 
-// CreateLinkTarget 校验并创建链路诊断目标（受 D4 上限 20、CheckTargetIP、22 端口确认与 D6 ICMP 能力约束）。
+// CreateLinkTarget 校验并创建链路诊断目标（受上限 20、CheckTargetIP、22 端口确认与 ICMP 能力约束）。
 func (s *Service) CreateLinkTarget(ctx context.Context, actor, ip string, spec linkprobe.TargetSpec) (*LinkTarget, error) {
-	norm, err := linkprobe.ValidateTargetSpec(spec)
-	if err != nil {
-		return nil, err
-	}
-	if norm.Kind == linkprobe.KindICMP && !s.linkICMPCapability().Available {
-		return nil, fmt.Errorf("%w: %s", ErrLinkICMPUnavailable, s.linkICMPCapability().Reason)
-	}
-
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionLinkProbeTargets)
-	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionLinkProbeTargets, err)
-	}
-
-	existing, err := s.ListLinkTargets(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(existing) >= MaxLinkProbeTargets {
-		return nil, ErrLinkTargetLimit
-	}
-	// S1：拒绝重复的（类型 + 规范化地址）组合，避免同一远端被多条记录叠加探测频率。
-	for _, t := range existing {
-		if t.Kind == norm.Kind && strings.EqualFold(t.Address, norm.Address) {
-			return nil, ErrLinkTargetDuplicate
-		}
-	}
-
-	pathsJSON, err := json.Marshal(norm.Paths)
+	s.linkTargetMu.Lock()
+	created, err := s.createLinkTargetLocked(ctx, spec)
+	s.linkTargetMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
 
-	rec := core.NewRecord(col)
-	applyTargetSpecToRecord(rec, norm, string(pathsJSON))
-	if err := s.app.Save(rec); err != nil {
-		return nil, fmt.Errorf("save link probe target: %w", err)
-	}
-
-	created := recordToLinkTarget(rec)
 	s.notifyLinkScheduler()
 
 	if s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "netdiag.link.target.create",
 			Target: created.ID,
@@ -119,17 +87,53 @@ func (s *Service) CreateLinkTarget(ctx context.Context, actor, ip string, spec l
 	return &created, nil
 }
 
+func (s *Service) createLinkTargetLocked(ctx context.Context, spec linkprobe.TargetSpec) (LinkTarget, error) {
+	norm, err := linkprobe.ValidateTargetSpec(spec)
+	if err != nil {
+		return LinkTarget{}, err
+	}
+	if norm.Kind == linkprobe.KindICMP && !s.linkICMPCapability().Available {
+		return LinkTarget{}, fmt.Errorf("%w: %s", ErrLinkICMPUnavailable, s.linkICMPCapability().Reason)
+	}
+
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionLinkProbeTargets)
+	if err != nil {
+		return LinkTarget{}, fmt.Errorf("find %s collection: %w", migrations.CollectionLinkProbeTargets, err)
+	}
+
+	existing, err := s.ListLinkTargets(ctx)
+	if err != nil {
+		return LinkTarget{}, err
+	}
+	if len(existing) >= MaxLinkProbeTargets {
+		return LinkTarget{}, ErrLinkTargetLimit
+	}
+	// 拒绝重复的（类型 + 规范化地址）组合，避免同一远端被多条记录叠加探测频率。
+	for _, t := range existing {
+		if t.Kind == norm.Kind && strings.EqualFold(t.Address, norm.Address) {
+			return LinkTarget{}, ErrLinkTargetDuplicate
+		}
+	}
+
+	pathsJSON, err := json.Marshal(norm.Paths)
+	if err != nil {
+		return LinkTarget{}, err
+	}
+
+	rec := core.NewRecord(col)
+	applyTargetSpecToRecord(rec, norm, string(pathsJSON))
+	if err := s.app.Save(rec); err != nil {
+		return LinkTarget{}, fmt.Errorf("save link probe target: %w", err)
+	}
+	return recordToLinkTarget(rec), nil
+}
+
 // UpdateLinkTarget 校验并更新现有链路诊断目标。
 func (s *Service) UpdateLinkTarget(ctx context.Context, actor, ip, id string, spec linkprobe.TargetSpec) (*LinkTarget, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil, ErrLinkTargetNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionLinkProbeTargets, id)
-	if err != nil {
-		return nil, ErrLinkTargetNotFound
-	}
-
 	norm, err := linkprobe.ValidateTargetSpec(spec)
 	if err != nil {
 		return nil, err
@@ -137,32 +141,43 @@ func (s *Service) UpdateLinkTarget(ctx context.Context, actor, ip, id string, sp
 	if norm.Kind == linkprobe.KindICMP && !s.linkICMPCapability().Available {
 		return nil, fmt.Errorf("%w: %s", ErrLinkICMPUnavailable, s.linkICMPCapability().Reason)
 	}
-	// S1：更新时同样拒绝与其他记录重复的（类型 + 规范化地址）组合。
-	existing, err := s.ListLinkTargets(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, t := range existing {
-		if t.ID != id && t.Kind == norm.Kind && strings.EqualFold(t.Address, norm.Address) {
-			return nil, ErrLinkTargetDuplicate
-		}
-	}
-
 	pathsJSON, err := json.Marshal(norm.Paths)
 	if err != nil {
 		return nil, err
 	}
 
-	applyTargetSpecToRecord(rec, norm, string(pathsJSON))
-	if err := s.app.Save(rec); err != nil {
-		return nil, fmt.Errorf("update link probe target: %w", err)
+	s.linkTargetMu.Lock()
+	rec, err := s.app.FindRecordById(migrations.CollectionLinkProbeTargets, id)
+	if err != nil {
+		s.linkTargetMu.Unlock()
+		return nil, ErrLinkTargetNotFound
 	}
 
+	// 在锁内完成去重检查与保存，防止并发更新产生重复（类型 + 规范化地址）。
+	existing, err := s.ListLinkTargets(ctx)
+	if err != nil {
+		s.linkTargetMu.Unlock()
+		return nil, err
+	}
+	for _, t := range existing {
+		if t.ID != id && t.Kind == norm.Kind && strings.EqualFold(t.Address, norm.Address) {
+			s.linkTargetMu.Unlock()
+			return nil, ErrLinkTargetDuplicate
+		}
+	}
+
+	applyTargetSpecToRecord(rec, norm, string(pathsJSON))
+	if err := s.app.Save(rec); err != nil {
+		s.linkTargetMu.Unlock()
+		return nil, fmt.Errorf("update link probe target: %w", err)
+	}
 	updated := recordToLinkTarget(rec)
+	s.linkTargetMu.Unlock()
+
 	s.notifyLinkScheduler()
 
 	if s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "netdiag.link.target.update",
 			Target: updated.ID,
@@ -185,11 +200,18 @@ func (s *Service) UpdateLinkTarget(ctx context.Context, actor, ip, id string, sp
 }
 
 // DeleteLinkTarget 删除链路诊断目标并级联清理其样本、小时聚合与去抖状态。
+// 获取 linkEvalMu（再获取 linkTargetMu）与在途探测落盘及状态评估严格互斥，避免目标复活或残留孤儿样本。
 func (s *Service) DeleteLinkTarget(ctx context.Context, actor, ip, id string) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return ErrLinkTargetNotFound
 	}
+
+	s.linkEvalMu.Lock()
+	defer s.linkEvalMu.Unlock()
+	s.linkTargetMu.Lock()
+	defer s.linkTargetMu.Unlock()
+
 	rec, err := s.app.FindRecordById(migrations.CollectionLinkProbeTargets, id)
 	if err != nil {
 		return ErrLinkTargetNotFound
@@ -197,13 +219,21 @@ func (s *Service) DeleteLinkTarget(ctx context.Context, actor, ip, id string) er
 	name := rec.GetString("name")
 	kind := rec.GetString("kind")
 
-	if err := s.app.Delete(rec); err != nil {
-		return fmt.Errorf("delete link probe target: %w", err)
+	// 在单事务内删除关联样本、小时聚合与目标记录，任何清理失败均回滚并返回错误。
+	if err := s.app.RunInTransaction(func(txApp core.App) error {
+		if _, qErr := txApp.DB().NewQuery("DELETE FROM link_probe_samples WHERE target = {:id}").Bind(dbx.Params{"id": id}).Execute(); qErr != nil {
+			return fmt.Errorf("delete link probe samples: %w", qErr)
+		}
+		if _, qErr := txApp.DB().NewQuery("DELETE FROM link_probe_hourly WHERE target = {:id}").Bind(dbx.Params{"id": id}).Execute(); qErr != nil {
+			return fmt.Errorf("delete link probe hourly: %w", qErr)
+		}
+		if dErr := txApp.Delete(rec); dErr != nil {
+			return fmt.Errorf("delete link probe target: %w", dErr)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
-
-	// 清理关联样本与小时聚合
-	_, _ = s.app.DB().NewQuery("DELETE FROM link_probe_samples WHERE target = {:id}").Bind(dbx.Params{"id": id}).Execute()
-	_, _ = s.app.DB().NewQuery("DELETE FROM link_probe_hourly WHERE target = {:id}").Bind(dbx.Params{"id": id}).Execute()
 
 	// 清理内存调度状态与持久化去抖状态
 	s.linkMu.Lock()
@@ -213,13 +243,16 @@ func (s *Service) DeleteLinkTarget(ctx context.Context, actor, ip, id string) er
 	st := s.loadLinkPersistedStateLocked()
 	delete(st.Paths, linkStateKey(id, linkprobe.PathDirect))
 	delete(st.Paths, linkStateKey(id, linkprobe.PathProxy))
-	_ = s.saveLinkPersistedStateLocked(st)
+	saveErr := s.saveLinkPersistedStateLocked(st)
 	s.linkMu.Unlock()
+	if saveErr != nil && s.logger != nil {
+		s.logger.Warn("save link persisted state after target delete failed", "target_id", id, "error", saveErr)
+	}
 
 	s.notifyLinkScheduler()
 
 	if s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "netdiag.link.target.delete",
 			Target: id,
@@ -234,10 +267,12 @@ func (s *Service) DeleteLinkTarget(ctx context.Context, actor, ip, id string) er
 	return nil
 }
 
-// ApplyRecommendedLinkTargets 幂等填入 §3.3 的 7 个公开推荐目标（不修改全局开关，不重复添加已存在的 kind+address）。
+// ApplyRecommendedLinkTargets 幂等填入 7 个公开推荐目标（不修改全局开关，不重复添加已存在的 kind+address）。
 func (s *Service) ApplyRecommendedLinkTargets(ctx context.Context, actor, ip string) ([]LinkTarget, int, error) {
+	s.linkTargetMu.Lock()
 	existing, err := s.ListLinkTargets(ctx)
 	if err != nil {
+		s.linkTargetMu.Unlock()
 		return nil, 0, err
 	}
 	seen := make(map[string]bool, len(existing))
@@ -254,18 +289,65 @@ func (s *Service) ApplyRecommendedLinkTargets(ctx context.Context, actor, ip str
 		}
 	}
 	if len(existing)+len(toCreate) > MaxLinkProbeTargets {
+		s.linkTargetMu.Unlock()
 		return nil, 0, ErrLinkTargetLimit
 	}
 
-	added := 0
+	createdList := make([]LinkTarget, 0, len(toCreate))
 	for _, spec := range toCreate {
-		if _, err := s.CreateLinkTarget(ctx, actor, ip, spec); err != nil {
-			return nil, added, err
+		created, cErr := s.createLinkTargetLocked(ctx, spec)
+		if cErr != nil {
+			s.linkTargetMu.Unlock()
+			return nil, len(createdList), cErr
 		}
-		added++
+		createdList = append(createdList, created)
 	}
-	all, err := s.ListLinkTargets(ctx)
-	return all, added, err
+	all, listErr := s.ListLinkTargets(ctx)
+	s.linkTargetMu.Unlock()
+
+	if len(createdList) > 0 {
+		s.notifyLinkScheduler()
+		if s.audit != nil {
+			for _, created := range createdList {
+				audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+					Actor:  actor,
+					Action: "netdiag.link.target.create",
+					Target: created.ID,
+					Result: audit.ResultOK,
+					Detail: map[string]any{
+						"name":           created.Name,
+						"kind":           created.Kind,
+						"address":        linkprobe.SanitizeAddressForLog(created.Kind, created.Address),
+						"paths":          created.Paths,
+						"region":         created.Region,
+						"frp_server":     created.FRPServer,
+						"allow_ssh_port": created.AllowSSHPort,
+						"enabled":        created.Enabled,
+						"interval_sec":   created.IntervalSec,
+					},
+					IP: ip,
+				})
+			}
+		}
+	}
+	return all, len(createdList), listErr
+}
+
+// insertLinkSampleIfTargetExists 在持有 linkEvalMu 时确认目标仍存在再写入样本，
+// 防止在途探测于 DeleteLinkTarget 之后写入孤儿样本。
+func (s *Service) insertLinkSampleIfTargetExists(res linkprobe.ProbeResult) (bool, error) {
+	s.linkEvalMu.Lock()
+	defer s.linkEvalMu.Unlock()
+	if _, err := s.app.FindRecordById(migrations.CollectionLinkProbeTargets, res.TargetID); err != nil {
+		return false, nil
+	}
+	if hook := s.afterSampleExistsCheckHook; hook != nil {
+		hook(res.TargetID)
+	}
+	if err := s.InsertLinkSample(res); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // InsertLinkSample 将单条探测样本写入 link_probe_samples（不存储真实 IP、响应头或响应体）。

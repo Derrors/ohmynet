@@ -90,7 +90,7 @@ func (s *Service) CreateGroup(ctx context.Context, actor, ip, instanceID string,
 	}
 	dto := recordToGroupDTO(rec)
 	s.markInstanceModelChanged(inst.Id)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.group.create",
 		Target: rec.Id,
@@ -130,7 +130,7 @@ func (s *Service) UpdateGroup(ctx context.Context, actor, ip, groupID string, in
 	}
 	dto := recordToGroupDTO(rec)
 	s.markInstanceModelChanged(dto.Instance)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.group.update",
 		Target: rec.Id,
@@ -152,7 +152,7 @@ func (s *Service) DeleteGroup(ctx context.Context, actor, ip, groupID string) er
 		return err
 	}
 	s.markInstanceModelChanged(instID)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.group.delete",
 		Target: rec.Id,
@@ -286,7 +286,7 @@ func (s *Service) reorderRecords(ctx context.Context, actor, ip, instanceID, col
 		return err
 	}
 	s.markInstanceModelChanged(inst.Id)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: auditAction,
 		Target: inst.Id,

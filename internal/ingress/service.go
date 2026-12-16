@@ -42,43 +42,55 @@ const (
 
 // ServiceConfig 配置统一入口服务。
 type ServiceConfig struct {
-	App               core.App
-	NetMgr            *netx.Manager
-	Secrets           SecretStore
-	CertProvider      CertificateProvider // 可选：提供时替代直接查询 certificates 表加载可部署证书
-	Audit             audit.Recorder
-	Reconciler        *reconcile.Executor // 可选：提供时将 ingress 注册为 reconcile.StepApplier（M3d D2，仅处理 owned 对象）
-	AdminHTTPAddr     string              // ohmynet 管理界面实际监听地址，用于端口冲突校验与管理界面反代保护
-	Logger            *slog.Logger
-	AccessLogger      *slog.Logger
-	LANPrefixCacheTTL time.Duration
-	LocalV6Prefixes   func() ([]netip.Prefix, error)       // 仅测试覆盖使用，默认 netMgr.LocalGlobalIPv6Prefixes
-	LocalAllIPs       func() ([]netip.Addr, error)         // 仅测试覆盖使用，默认 netMgr.LocalAllIPs
-	VerifyBasicAuth   func(stored, user, pass string) bool // 仅测试覆盖使用，默认 secret.VerifyBasicAuth
-	Now               func() time.Time
+	App             core.App
+	NetMgr          *netx.Manager
+	Secrets         SecretStore
+	CertProvider    CertificateProvider // 可选：提供时替代直接查询 certificates 表加载可部署证书
+	Audit           audit.Recorder
+	Reconciler      *reconcile.Executor // 可选：提供时将 ingress 注册为 reconcile.StepApplier（M3d D2，仅处理 owned 对象）
+	AdminHTTPAddr   string              // ohmynet 管理界面实际监听地址，用于端口冲突校验与管理界面反代保护
+	Logger          *slog.Logger
+	AccessLogger    *slog.Logger
+	LocalAllIPs     func() ([]netip.Addr, error)         // 仅测试覆盖使用，默认 netMgr.LocalAllIPs
+	VerifyBasicAuth func(stored, user, pass string) bool // 仅测试覆盖使用，默认 secret.VerifyBasicAuth
+	Now             func() time.Time
+}
+
+type secretAuthEpoch struct {
+	global uint64
+	secret uint64
+}
+
+type authVerifiedEntry struct {
+	expiresAt time.Time
+	secretID  string
 }
 
 // Service 管理 ingress 监听设置、TLS 证书热更新、入口路由 CRUD 与反向代理转发。
 // 路由与监听修改为进程内生效操作，不经由 Reconciler，但均记录审计并立即生效。
 type Service struct {
-	app               core.App
-	netMgr            *netx.Manager
-	secrets           SecretStore
-	audit             audit.Recorder
-	adminHTTPAddr     string
-	logger            *slog.Logger
-	accessLogger      *slog.Logger
-	now               func() time.Time
-	localAllIPsFn     func() ([]netip.Addr, error)
-	verifyBasicAuthFn func(stored, user, pass string) bool
-	basicAuthHMACKey  [32]byte
+	app                       core.App
+	netMgr                    *netx.Manager
+	secrets                   SecretStore
+	audit                     audit.Recorder
+	adminHTTPAddr             string
+	logger                    *slog.Logger
+	accessLogger              *slog.Logger
+	now                       func() time.Time
+	localAllIPsFn             func() ([]netip.Addr, error)
+	verifyBasicAuthFn         func(stored, user, pass string) bool
+	basicAuthHMACKey          [32]byte
+	basicAuthCookieKey        [32]byte
+	maxConnectionsOverride    int           // 仅供内部测试调低单监听器并发连接上限
+	maxConnsPerSourceOverride int           // 仅供内部测试调低单来源并发连接上限
+	readHeaderTimeoutOverride time.Duration // 仅供内部测试调短慢速请求头超时
 
 	certProviderMu sync.RWMutex
 	certProvider   CertificateProvider
 
 	certStore                  *CertStore
-	lanChecker                 *LANChecker
 	rateLimiter                *BasicAuthRateLimiter
+	lanTopoWarn                *netx.PeerWarnDeduper
 	transportSecure            *adminTokenTransport
 	transportSkipVerify        *adminTokenTransport
 	transportSecureNoAdmin     *http.Transport
@@ -90,8 +102,11 @@ type Service struct {
 	adminHTTPAddrVal  atomic.Value // 存储 ohmynet 管理界面实际监听地址（并发安全，支持动态绑定端口更新）
 
 	authCacheMu       sync.RWMutex
-	authCache         map[string]string      // secretID -> stored JSON (user + bcrypt hash, never plaintext password)
-	authVerifiedCache map[[32]byte]time.Time // HMAC-SHA256(key, secretID|user|pass) -> expiresAt（仅存验证成功，M4）
+	authCacheGen      uint64                         // 缓存代数：clearAuthCache 与密钥失效均递增，用于判断是否允许写回缓存
+	authGlobalEpoch   uint64                         // 全局凭据代数：无指定 secretID 的全量失效时递增
+	authSecretEpochs  map[string]uint64              // 按 secretID 维护的 Cookie 凭据代数：单个密钥更新/删除仅使该密钥的 Cookie 失效
+	authCache         map[string]string              // secretID -> stored JSON (user + bcrypt hash, never plaintext password)
+	authVerifiedCache map[[32]byte]authVerifiedEntry // HMAC-SHA256(key, secretID|user|pass) -> 过期时间与归属 secretID（仅存验证成功）
 
 	// reloadMu 串行化 Start / Stop / UpdateSettings 对监听器的启停与状态切换，避免并发重载泄漏 TCP 端口；
 	// 锁序约定：reloadMu 始终先于 listenerMu 获取，listenerMu 仅用于保护 listeners/started/curSettings 瞬时读写。
@@ -126,10 +141,6 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	prefixFn := cfg.LocalV6Prefixes
-	if prefixFn == nil {
-		prefixFn = netMgr.LocalGlobalIPv6Prefixes
-	}
 	allIPsFn := cfg.LocalAllIPs
 	if allIPsFn == nil {
 		allIPsFn = netMgr.LocalAllIPs
@@ -143,26 +154,32 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if _, err := rand.Read(hmacKey[:]); err != nil {
 		return nil, fmt.Errorf("generate ingress basic_auth cache HMAC key: %w", err)
 	}
+	var cookieKey [32]byte
+	if _, err := rand.Read(cookieKey[:]); err != nil {
+		return nil, fmt.Errorf("generate ingress basic_auth cookie signing key: %w", err)
+	}
 
 	svc := &Service{
-		app:               cfg.App,
-		netMgr:            netMgr,
-		secrets:           cfg.Secrets,
-		certProvider:      cfg.CertProvider,
-		audit:             cfg.Audit,
-		adminHTTPAddr:     strings.TrimSpace(cfg.AdminHTTPAddr),
-		logger:            logger,
-		accessLogger:      accessLogger,
-		now:               nowFn,
-		localAllIPsFn:     allIPsFn,
-		verifyBasicAuthFn: verifyFn,
-		basicAuthHMACKey:  hmacKey,
-		inboundStats:      NewInboundStatsRegistry(),
-		certStore:         NewCertStore(nowFn),
-		lanChecker:        NewLANChecker(prefixFn, cfg.LANPrefixCacheTTL, nowFn),
-		rateLimiter:       NewBasicAuthRateLimiter(nowFn),
-		authCache:         make(map[string]string),
-		authVerifiedCache: make(map[[32]byte]time.Time),
+		app:                cfg.App,
+		netMgr:             netMgr,
+		secrets:            cfg.Secrets,
+		certProvider:       cfg.CertProvider,
+		audit:              cfg.Audit,
+		adminHTTPAddr:      strings.TrimSpace(cfg.AdminHTTPAddr),
+		logger:             logger,
+		accessLogger:       accessLogger,
+		now:                nowFn,
+		localAllIPsFn:      allIPsFn,
+		verifyBasicAuthFn:  verifyFn,
+		basicAuthHMACKey:   hmacKey,
+		basicAuthCookieKey: cookieKey,
+		inboundStats:       NewInboundStatsRegistry(),
+		certStore:          NewCertStore(nowFn),
+		rateLimiter:        NewBasicAuthRateLimiter(nowFn),
+		lanTopoWarn:        netx.NewPeerWarnDeduper(time.Minute, 256),
+		authSecretEpochs:   make(map[string]uint64),
+		authCache:          make(map[string]string),
+		authVerifiedCache:  make(map[[32]byte]authVerifiedEntry),
 	}
 	svc.transportSecure = svc.newAdminTokenTransport(netMgr, netx.HTTPClientOptions{
 		Family: netx.FamilyAny,
@@ -215,6 +232,14 @@ func (s *Service) Start(ctx context.Context) error {
 	s.listenerMu.Unlock()
 
 	s.applyListenersLocked(st)
+	if warn := s.detectFallbackUplinkWarning(); warn != nil {
+		s.logger.Warn("ingress running in isolated container/LXC network namespace with fallback uplink; review lan_only isolation boundary",
+			"code", warn.Code,
+			"uplink_kind", warn.UplinkKind,
+			"interface", warn.Interface,
+			"detail", warn.Message,
+		)
+	}
 	return nil
 }
 
@@ -292,11 +317,46 @@ func (s *Service) ReloadCertificates(ctx context.Context) error {
 	return s.certStore.Reload(ctx, s.app, s.secrets, s.logger)
 }
 
-// InvalidateSecretCache 清空内存中的 basic_auth 哈希缓存及已验证凭据 HMAC 缓存（密钥更新/删除后调用，M4）。
+// InvalidateSecret 针对指定 secretID 精准清理其 basic_auth 哈希缓存及已验证凭据缓存，
+// 并仅递增该 secretID 的 Cookie 凭据代数，使其他路由的合法免限流 Cookie 与并发校验不受无关密钥变更影响。
+func (s *Service) InvalidateSecret(secretID string) {
+	cleanID := strings.TrimSpace(secretID)
+	if cleanID == "" {
+		s.InvalidateSecretCache()
+		return
+	}
+	s.authCacheMu.Lock()
+	s.authCacheGen++
+	if s.authSecretEpochs == nil {
+		s.authSecretEpochs = make(map[string]uint64)
+	}
+	s.authSecretEpochs[cleanID]++
+	delete(s.authCache, cleanID)
+	for k, entry := range s.authVerifiedCache {
+		if entry.secretID == cleanID {
+			delete(s.authVerifiedCache, k)
+		}
+	}
+	s.authCacheMu.Unlock()
+}
+
+// InvalidateSecretCache 全量清空内存中的 basic_auth 哈希缓存及已验证凭据 HMAC 缓存，
+// 并递增全局 Cookie 凭据代数，使此前签发的免限流 Cookie 立即失效而不触发 bcrypt。
 func (s *Service) InvalidateSecretCache() {
 	s.authCacheMu.Lock()
+	s.authCacheGen++
+	s.authGlobalEpoch++
 	s.authCache = make(map[string]string)
-	s.authVerifiedCache = make(map[[32]byte]time.Time)
+	s.authVerifiedCache = make(map[[32]byte]authVerifiedEntry)
+	s.authCacheMu.Unlock()
+}
+
+// clearAuthCache 仅清空内存缓存并递增缓存代数，不递增 Cookie 凭据代数（供路由重载使用，避免无关路由变更导致全部 Basic Auth Cookie 失效）。
+func (s *Service) clearAuthCache() {
+	s.authCacheMu.Lock()
+	s.authCacheGen++
+	s.authCache = make(map[string]string)
+	s.authVerifiedCache = make(map[[32]byte]authVerifiedEntry)
 	s.authCacheMu.Unlock()
 }
 
@@ -374,7 +434,7 @@ func (s *Service) ReloadRoutes(_ context.Context) error {
 		s.inboundStats.SetActiveKeys(activeKeys)
 	}
 	s.routes.Store(next)
-	s.InvalidateSecretCache()
+	s.clearAuthCache()
 	return nil
 }
 
@@ -418,7 +478,7 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, ip string, in Setti
 	}
 	s.reloadMu.Unlock()
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ingress.settings.update",
 		Target: SettingsKey,
@@ -460,69 +520,138 @@ func (s *Service) Status(ctx context.Context) (*StatusResponse, error) {
 	}
 
 	return &StatusResponse{
-		Settings:    st,
-		Listeners:   statuses,
-		LoadedCerts: s.certStore.LoadedCount(),
-		RouteCount:  routeCount,
+		Settings:              st,
+		Listeners:             statuses,
+		LoadedCerts:           s.certStore.LoadedCount(),
+		RouteCount:            routeCount,
+		FallbackUplinkWarning: s.detectFallbackUplinkWarning(),
 	}, nil
 }
 
-// applyListenersLocked 必须在持有 s.reloadMu 时调用，确保并发重载不会交错泄漏 TCP 监听器。
+// detectFallbackUplinkWarning 在当前网络命名空间走容器/LXC 上联口回退时返回结构化告警，
+// 并按 veth 与 macvlan/ipvlan 分别给出准确说明。
+func (s *Service) detectFallbackUplinkWarning() *FallbackUplinkWarning {
+	if s == nil || s.netMgr == nil {
+		return nil
+	}
+	eg, err := s.netMgr.PhysicalEgress()
+	if err != nil || eg == nil || !eg.FallbackUplink {
+		return nil
+	}
+	kind := strings.ToLower(strings.TrimSpace(eg.FallbackUplinkKind))
+	if kind == "" {
+		kind = "veth"
+	}
+	iface := strings.TrimSpace(eg.Interface)
+	switch kind {
+	case "macvlan", "ipvlan":
+		return &FallbackUplinkWarning{
+			Code:       "fallback_uplink_l2_virtual",
+			UplinkKind: kind,
+			Interface:  iface,
+			Message: fmt.Sprintf(
+				"ohmynet is running in an isolated network namespace with a %s uplink (%s). Although %s preserves peer source IPs without NAT rewriting, host interfaces and bridges are not visible here; peers on the same segment are evaluated against this namespace topology and the uplink default gateway is denied for lan_only. Use network_mode: host or native installation for full host topology checks.",
+				kind, iface, kind,
+			),
+		}
+	default:
+		return &FallbackUplinkWarning{
+			Code:       "fallback_uplink_veth",
+			UplinkKind: kind,
+			Interface:  iface,
+			Message: fmt.Sprintf(
+				"ohmynet is running in an isolated network namespace with a %s uplink (%s). Traffic forwarded via the default gateway (such as docker-proxy or a host reverse proxy) is rejected by lan_only, but other containers on the same bridge network cannot be distinguished from LAN peers and will be allowed; when LXC is bridged directly to the LAN, both LAN devices and other containers on the same bridge are allowed. Use network_mode: host or native installation if you rely on lan_only.",
+				kind, iface,
+			),
+		}
+	}
+}
+
+type listenerKey struct {
+	listenerType string
+	configAddr   string
+}
+
+// applyListenersLocked 必须在持有 s.reloadMu 时调用，按 (listenerType, configAddr) 做差量启停：
+// 先停止被移除的监听器，保持未变化的健康监听器继续运行（不断开活跃连接），重试之前失败的占位项，
+// 最后按配置顺序组装并启动新增监听器（Status 与 DirectListenPorts 均依赖配置顺序）。
 func (s *Service) applyListenersLocked(st Settings) {
 	s.listenerMu.Lock()
 	old := s.listeners
-	s.listeners = nil
 	running := s.started
+	if !running {
+		s.listeners = nil
+	}
 	s.listenerMu.Unlock()
 
-	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	for _, ln := range old {
-		ln.stop(stopCtx)
-	}
-	cancel()
-
 	if !running {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		for _, ln := range old {
+			ln.stop(stopCtx)
+		}
+		cancel()
 		return
 	}
 
-	var startedList []*activeListener
+	desired := make([]listenerKey, 0, len(st.DirectListen)+1)
 	for _, addr := range st.DirectListen {
-		ln, err := s.startListener(ListenerDirect, addr)
-		if err != nil {
-			if hint := lowPortBindHint(addr, err); hint != "" {
-				s.logger.Warn("failed to start ingress direct listener", "addr", addr, "error", err, "hint", hint)
-			} else {
-				s.logger.Warn("failed to start ingress direct listener", "addr", addr, "error", err)
+		desired = append(desired, listenerKey{listenerType: ListenerDirect, configAddr: addr})
+	}
+	if st.FRPListen != "" {
+		desired = append(desired, listenerKey{listenerType: ListenerFRP, configAddr: st.FRPListen})
+	}
+	desiredSet := make(map[listenerKey]bool, len(desired))
+	for _, k := range desired {
+		desiredSet[k] = true
+	}
+
+	kept := make(map[listenerKey]*activeListener, len(old))
+	toStop := make([]*activeListener, 0, len(old))
+	for _, ln := range old {
+		k := listenerKey{listenerType: ln.listenerType, configAddr: ln.configAddr}
+		// 仅保留仍在目标配置中且当前健康监听中的实例；之前失败的占位项（errMsg != "" 或 rawListener == nil）不保留以便重试。
+		if desiredSet[k] && ln.errMsg == "" && ln.rawListener != nil {
+			if _, dup := kept[k]; !dup {
+				kept[k] = ln
+				continue
 			}
-			startedList = append(startedList, &activeListener{
-				listenerType: ListenerDirect,
-				configAddr:   addr,
+		}
+		toStop = append(toStop, ln)
+	}
+
+	if len(toStop) > 0 {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		for _, ln := range toStop {
+			ln.stop(stopCtx)
+		}
+		cancel()
+	}
+
+	nextList := make([]*activeListener, 0, len(desired))
+	for _, k := range desired {
+		if existing, ok := kept[k]; ok {
+			nextList = append(nextList, existing)
+			continue
+		}
+		ln, err := s.startListener(k.listenerType, k.configAddr)
+		if err != nil {
+			if hint := lowPortBindHint(k.configAddr, err); hint != "" {
+				s.logger.Warn("failed to start ingress listener", "type", k.listenerType, "addr", k.configAddr, "error", err, "hint", hint)
+			} else {
+				s.logger.Warn("failed to start ingress listener", "type", k.listenerType, "addr", k.configAddr, "error", err)
+			}
+			nextList = append(nextList, &activeListener{
+				listenerType: k.listenerType,
+				configAddr:   k.configAddr,
 				errMsg:       err.Error(),
 			})
 			continue
 		}
-		startedList = append(startedList, ln)
-	}
-	if st.FRPListen != "" {
-		ln, err := s.startListener(ListenerFRP, st.FRPListen)
-		if err != nil {
-			if hint := lowPortBindHint(st.FRPListen, err); hint != "" {
-				s.logger.Warn("failed to start ingress frp listener", "addr", st.FRPListen, "error", err, "hint", hint)
-			} else {
-				s.logger.Warn("failed to start ingress frp listener", "addr", st.FRPListen, "error", err)
-			}
-			startedList = append(startedList, &activeListener{
-				listenerType: ListenerFRP,
-				configAddr:   st.FRPListen,
-				errMsg:       err.Error(),
-			})
-		} else {
-			startedList = append(startedList, ln)
-		}
+		nextList = append(nextList, ln)
 	}
 
 	s.listenerMu.Lock()
-	s.listeners = startedList
+	s.listeners = nextList
 	s.listenerMu.Unlock()
 }
 
@@ -639,7 +768,7 @@ func (s *Service) CreateRoute(ctx context.Context, actor, ip string, in RouteInp
 	_ = s.ReloadRoutes(ctx)
 	dto := s.recordToRouteDTO(rec)
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ingress.route.create",
 		Target: dto.Hostname,
@@ -737,7 +866,7 @@ func (s *Service) UpdateRoute(ctx context.Context, actor, ip, id string, in Rout
 	_ = s.ReloadRoutes(ctx)
 	dto := s.recordToRouteDTO(rec)
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ingress.route.update",
 		Target: dto.Hostname,
@@ -770,7 +899,7 @@ func (s *Service) DeleteRoute(ctx context.Context, actor, ip, id string) error {
 	}
 	_ = s.ReloadRoutes(ctx)
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ingress.route.delete",
 		Target: host,
@@ -1281,30 +1410,55 @@ func (s *Service) basicAuthCacheKey(secretID, user, pass string) [32]byte {
 	return sum
 }
 
-func (s *Service) isBasicAuthVerifiedCached(key [32]byte) bool {
-	now := s.now()
-	s.authCacheMu.RLock()
-	exp, ok := s.authVerifiedCache[key]
-	s.authCacheMu.RUnlock()
-	return ok && now.Before(exp)
+func (s *Service) epochForSecretLocked(secretID string) secretAuthEpoch {
+	return secretAuthEpoch{
+		global: s.authGlobalEpoch,
+		secret: s.authSecretEpochs[secretID],
+	}
 }
 
-func (s *Service) cacheBasicAuthVerified(key [32]byte) {
+func (s *Service) currentSecretEpoch(secretID string) secretAuthEpoch {
+	s.authCacheMu.RLock()
+	epoch := s.epochForSecretLocked(secretID)
+	s.authCacheMu.RUnlock()
+	return epoch
+}
+
+func (s *Service) isBasicAuthVerifiedCached(key [32]byte, secretID string) (bool, secretAuthEpoch) {
+	now := s.now()
+	s.authCacheMu.RLock()
+	entry, ok := s.authVerifiedCache[key]
+	epoch := s.epochForSecretLocked(secretID)
+	s.authCacheMu.RUnlock()
+	return ok && entry.secretID == secretID && now.Before(entry.expiresAt), epoch
+}
+
+// cacheBasicAuthVerifiedIfCurrent 在该密钥与全局凭据代数均未变更的前提下写入验证缓存。
+// 返回 false 表示校验期间发生了凭据失效或轮换，调用方不得放行旧结果，而应重新解析并复核最新密钥。
+func (s *Service) cacheBasicAuthVerifiedIfCurrent(key [32]byte, secretID string, expectedGen uint64, expectedEpoch secretAuthEpoch) bool {
 	now := s.now()
 	exp := now.Add(basicAuthVerifiedCacheTTL)
 	s.authCacheMu.Lock()
 	defer s.authCacheMu.Unlock()
+	if s.epochForSecretLocked(secretID) != expectedEpoch {
+		return false
+	}
+	if s.authCacheGen != expectedGen {
+		// 仅发生 clearAuthCache（如 ReloadRoutes）而凭据代数未变：不写回缓存，但本次校验依然有效。
+		return true
+	}
 	if len(s.authVerifiedCache) >= basicAuthVerifiedCacheMax {
 		for k, v := range s.authVerifiedCache {
-			if !now.Before(v) {
+			if !now.Before(v.expiresAt) {
 				delete(s.authVerifiedCache, k)
 			}
 		}
 		if len(s.authVerifiedCache) >= basicAuthVerifiedCacheMax {
-			s.authVerifiedCache = make(map[[32]byte]time.Time)
+			s.authVerifiedCache = make(map[[32]byte]authVerifiedEntry)
 		}
 	}
-	s.authVerifiedCache[key] = exp
+	s.authVerifiedCache[key] = authVerifiedEntry{expiresAt: exp, secretID: secretID}
+	return true
 }
 
 func (s *Service) validateBasicAuthBinding(ctx context.Context, access, secretID string) error {
@@ -1324,25 +1478,41 @@ func (s *Service) validateBasicAuthBinding(ctx context.Context, access, secretID
 	return nil
 }
 
-func (s *Service) resolveBasicAuthSecret(ctx context.Context, secretID string) (string, error) {
+func (s *Service) resolveBasicAuthSecret(ctx context.Context, secretID string) (string, uint64, secretAuthEpoch, error) {
 	if secretID == "" {
-		return "", errors.New("empty basic_auth secret id")
+		return "", 0, secretAuthEpoch{}, errors.New("empty basic_auth secret id")
 	}
-	s.authCacheMu.RLock()
-	cached, ok := s.authCache[secretID]
-	s.authCacheMu.RUnlock()
-	if ok {
-		return cached, nil
-	}
+	const maxResolveAttempts = 3
+	for attempt := 0; attempt < maxResolveAttempts; attempt++ {
+		s.authCacheMu.RLock()
+		gen := s.authCacheGen
+		epoch := s.epochForSecretLocked(secretID)
+		cached, ok := s.authCache[secretID]
+		s.authCacheMu.RUnlock()
+		if ok {
+			return cached, gen, epoch, nil
+		}
 
-	val, err := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), secretID)
-	if err != nil {
-		return "", err
+		val, err := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), secretID)
+		if err != nil {
+			return "", 0, secretAuthEpoch{}, err
+		}
+
+		s.authCacheMu.Lock()
+		curEpoch := s.epochForSecretLocked(secretID)
+		if curEpoch == epoch {
+			// 仅缓存代数变化（如 ReloadRoutes）而凭据代数未变时，本次读到的值仍有效：
+			// 不写回缓存，直接返回结果而不触发无谓重试。
+			if s.authCacheGen == gen {
+				s.authCache[secretID] = val
+			}
+			s.authCacheMu.Unlock()
+			return val, gen, epoch, nil
+		}
+		// 解析期间该密钥（或全局）凭据代数发生了变化：丢弃此次过期结果（绝不写回缓存）并重读最新值。
+		s.authCacheMu.Unlock()
 	}
-	s.authCacheMu.Lock()
-	s.authCache[secretID] = val
-	s.authCacheMu.Unlock()
-	return val, nil
+	return "", 0, secretAuthEpoch{}, errors.New("basic_auth secret rotated concurrently during resolve")
 }
 
 func (s *Service) findRouteRecord(id string) (*core.Record, error) {
@@ -1376,11 +1546,4 @@ func (s *Service) recordToRouteDTO(r *core.Record) RouteDTO {
 		Created:               r.GetString("created"),
 		Updated:               r.GetString("updated"),
 	}
-}
-
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	_ = s.audit.Record(ctx, ev)
 }

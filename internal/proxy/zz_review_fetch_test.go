@@ -34,7 +34,7 @@ func TestZZReviewCrossOriginCustomHeaderLeak(t *testing.T) {
 	defer a.Close()
 	au, _ := url.Parse(a.URL)
 
-	f := proxy.NewSubscriptionFetcher(netx.NewManager(netx.Config{}), zzLoopResolver)
+	f := proxy.NewSubscriptionFetcher(netx.NewManager(netx.Config{Sys: noRouteTestSysNet{}}), zzLoopResolver)
 	_, err := f.Fetch(context.Background(), proxy.FetchRequest{
 		URL:          "http://sub.example.com:" + au.Port() + "/s",
 		Headers:      map[string]string{"X-Token": "SENTINEL-HDR", "Authorization": "Bearer SENTINEL-AUTH", "Proxy-Authorization": "Basic SENTINEL-PA"},
@@ -69,7 +69,7 @@ func TestZZReviewGzipBomb(t *testing.T) {
 	}))
 	defer srv.Close()
 	t.Logf("compressed size=%d", buf.Len())
-	f := proxy.NewSubscriptionFetcher(netx.NewManager(netx.Config{}), nil)
+	f := proxy.NewSubscriptionFetcher(netx.NewManager(netx.Config{Sys: noRouteTestSysNet{}}), nil)
 	_, err := f.Fetch(context.Background(), proxy.FetchRequest{URL: srv.URL, AllowPrivate: true})
 	if !errors.Is(err, proxy.ErrResponseTooLarge) {
 		t.Errorf("gzip bomb not rejected as too large: %v", err)
@@ -85,7 +85,7 @@ func TestZZReviewNumericHostForms(t *testing.T) {
 	}))
 	defer srv.Close()
 	u, _ := url.Parse(srv.URL)
-	f := proxy.NewSubscriptionFetcher(netx.NewManager(netx.Config{DNSUpstreams: []string{"127.0.0.1:1"}, LocalHostLookup: func(_ context.Context, h string) ([]netip.Addr, error) {
+	f := proxy.NewSubscriptionFetcher(netx.NewManager(netx.Config{Sys: noRouteTestSysNet{}, DNSUpstreams: []string{"127.0.0.1:1"}, LocalHostLookup: func(_ context.Context, h string) ([]netip.Addr, error) {
 		t.Logf("local lookup %q", h)
 		return nil, errors.New("blocked in probe")
 	}}), nil)

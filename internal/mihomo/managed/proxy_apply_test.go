@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,18 +19,20 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 )
 
 // recordingFS 包装真实文件系统，记录每次原子写入与目录 fsync 调用顺序，并支持按文件名精准注入故障（§9 #8）。
 type recordingFS struct {
-	mu          sync.Mutex
-	ops         []string
-	failOnWrite map[string]error
-	syncDirs    []string
+	mu            sync.Mutex
+	ops           []string
+	failOnWrite   map[string]error
+	syncDirs      []string
+	readFileCalls int
+	openCalls     int
 }
 
 func (f *recordingFS) record(op string) {
@@ -38,7 +41,19 @@ func (f *recordingFS) record(op string) {
 	f.mu.Unlock()
 }
 
-func (f *recordingFS) ReadFile(path string) ([]byte, error)       { return os.ReadFile(path) }
+func (f *recordingFS) Open(path string) (io.ReadCloser, error) {
+	f.mu.Lock()
+	f.openCalls++
+	f.mu.Unlock()
+	return os.Open(path)
+}
+
+func (f *recordingFS) ReadFile(path string) ([]byte, error) {
+	f.mu.Lock()
+	f.readFileCalls++
+	f.mu.Unlock()
+	return os.ReadFile(path)
+}
 func (f *recordingFS) Lstat(path string) (os.FileInfo, error)     { return os.Lstat(path) }
 func (f *recordingFS) ReadDir(path string) ([]os.DirEntry, error) { return os.ReadDir(path) }
 
@@ -102,14 +117,7 @@ func (f *recordingFS) AtomicWritePreserveMode(path string, data []byte, mode os.
 func setupProxyManagedTestEnv(t *testing.T, ctrlHandler http.Handler) (*core.BaseApp, *managed.Service, *snapshot.Service, string, string, *httptest.Server) {
 	t.Helper()
 	rootDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
 
 	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: rootDir, UseExplicitEnv: true})
 	if err != nil {

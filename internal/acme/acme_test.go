@@ -13,6 +13,7 @@ import (
 	"errors"
 	"math/big"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,6 +35,34 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/miekg/dns"
 )
+
+type staticACMETestSysNet struct{}
+
+func (staticACMETestSysNet) Links() ([]netx.LinkInfo, error) {
+	return []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}}, nil
+}
+func (staticACMETestSysNet) Addrs(string) ([]netx.IPAddrInfo, error) {
+	return []netx.IPAddrInfo{
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8::10"), PrefixLen: 64, Scope: netx.ScopeGlobal, Permanent: true},
+	}, nil
+}
+func (staticACMETestSysNet) Routes(table, family int) ([]netx.RouteInfo, error) {
+	if table != 0 && table != netx.RouteTableMain {
+		return nil, nil
+	}
+	if family == netx.FamilyV6 {
+		return nil, nil
+	}
+	return []netx.RouteInfo{
+		{Table: netx.RouteTableMain, Family: netx.FamilyV4, Dst: netip.MustParsePrefix("0.0.0.0/0"), IsDefault: true, Gw: netip.MustParseAddr("192.168.1.1"), Src: netip.MustParseAddr("192.168.1.10"), LinkIndex: 2, LinkName: "eth0", Metric: 100},
+	}, nil
+}
+func (staticACMETestSysNet) Rules(int) ([]netx.RuleInfo, error) { return nil, nil }
+func (staticACMETestSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLookupResult, error) {
+	return netx.RouteLookupResult{LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1"), Src: netip.MustParseAddr("192.168.1.10"), Table: netx.RouteTableMain}, nil
+}
+func (staticACMETestSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) { return nil, nil }
 
 type acmeTestEnv struct {
 	app        *core.BaseApp
@@ -401,7 +430,10 @@ func TestAuthoritativeNSPropagationCheckViaNetx(t *testing.T) {
 	ns2Addr, _ := startUDP(nsHandler(&ns2HasTXT))
 
 	// 测试单权威覆盖（authNSOverride）：未写入前 false，写入后 true
-	netMgr := netx.NewManager(netx.Config{DNSUpstreams: []string{ns1Addr}})
+	netMgr := netx.NewManager(netx.Config{
+		Sys:          staticACMETestSysNet{},
+		DNSUpstreams: []string{ns1Addr},
+	})
 	valsBefore, err := netMgr.Resolver(3*time.Second).LookupTXTAtServer(context.Background(), ns1Addr, "_acme-challenge.app.example.com")
 	if err != nil {
 		t.Fatal(err)

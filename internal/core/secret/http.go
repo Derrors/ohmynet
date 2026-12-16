@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -30,7 +31,7 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 func (s *Service) handleList(e *core.RequestEvent) error {
 	items, err := s.List(e.Request.Context())
 	if err != nil {
-		return e.InternalServerError("failed to list secrets", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	kinds := append([]string(nil), AllowedKinds...)
 	return e.JSON(http.StatusOK, map[string]any{
@@ -43,7 +44,7 @@ func (s *Service) handleGet(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	meta, err := s.Get(e.Request.Context(), id)
 	if err != nil {
-		return mapServiceError(e, err)
+		return s.mapServiceError(e, err)
 	}
 	return e.JSON(http.StatusOK, meta)
 }
@@ -53,6 +54,8 @@ func (s *Service) handleCreate(e *core.RequestEvent) error {
 	if err := e.BindBody(&in); err != nil {
 		return e.BadRequestError("invalid request body", nil)
 	}
+	// system_owner 仅允许系统内部路径写入，绝不经 HTTP API 设置。
+	in.SystemOwner = ""
 	// R4 / S2：系统托管密钥（tls_key / acme_account）禁止经 HTTP API 手动新建，仅允许 ACME 等内部模块通过 Service 创建。
 	if IsSystemManagedKind(in.Kind) {
 		return e.JSON(http.StatusForbidden, map[string]any{
@@ -63,7 +66,7 @@ func (s *Service) handleCreate(e *core.RequestEvent) error {
 
 	meta, err := s.Create(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
-		return mapServiceError(e, err)
+		return s.mapServiceError(e, err)
 	}
 	return e.JSON(http.StatusCreated, meta)
 }
@@ -77,7 +80,7 @@ func (s *Service) handleUpdate(e *core.RequestEvent) error {
 
 	meta, err := s.Update(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
-		return mapServiceError(e, err)
+		return s.mapServiceError(e, err)
 	}
 	return e.JSON(http.StatusOK, meta)
 }
@@ -85,12 +88,12 @@ func (s *Service) handleUpdate(e *core.RequestEvent) error {
 func (s *Service) handleDelete(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := s.Delete(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id); err != nil {
-		return mapServiceError(e, err)
+		return s.mapServiceError(e, err)
 	}
 	return e.NoContent(http.StatusNoContent)
 }
 
-func mapServiceError(e *core.RequestEvent, err error) error {
+func (s *Service) mapServiceError(e *core.RequestEvent, err error) error {
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return e.NotFoundError("secret not found", nil)
@@ -123,6 +126,6 @@ func mapServiceError(e *core.RequestEvent, err error) error {
 	case errors.Is(err, ErrInvalidInput):
 		return e.BadRequestError(err.Error(), nil)
 	default:
-		return e.InternalServerError("secret operation failed", nil)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 }

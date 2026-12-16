@@ -23,6 +23,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -30,15 +31,7 @@ import (
 
 func setupIngressWithCapturedLogs(t *testing.T, adminAddr string) (*ingressTestEnv, *syncBuffer, *syncBuffer) {
 	t.Helper()
-	dir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	app := pbtest.NewApp(t)
 
 	auditSvc := audit.NewService(app, nil)
 	keyBytes := make([]byte, secret.MasterKeySize)
@@ -50,7 +43,7 @@ func setupIngressWithCapturedLogs(t *testing.T, adminAddr string) (*ingressTestE
 	if err != nil {
 		t.Fatal(err)
 	}
-	netMgr := netx.NewManager(netx.Config{})
+	netMgr := netx.NewManager(netx.Config{Sys: staticIngressTestSysNet{}})
 
 	accessBuf := &syncBuffer{}
 	errBuf := &syncBuffer{}
@@ -58,25 +51,20 @@ func setupIngressWithCapturedLogs(t *testing.T, adminAddr string) (*ingressTestE
 	errLogger := slog.New(slog.NewJSONHandler(errBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	env := &ingressTestEnv{
-		app:        app,
-		secrets:    secSvc,
-		auditSvc:   auditSvc,
-		netMgr:     netMgr,
-		v6Prefixes: []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/64")},
+		app:      app,
+		secrets:  secSvc,
+		auditSvc: auditSvc,
+		netMgr:   netMgr,
 	}
 
 	svc, err := ingress.NewService(ingress.ServiceConfig{
-		App:               app,
-		NetMgr:            netMgr,
-		Secrets:           secSvc,
-		Audit:             auditSvc,
-		AdminHTTPAddr:     adminAddr,
-		Logger:            errLogger,
-		AccessLogger:      accessLogger,
-		LANPrefixCacheTTL: 0,
-		LocalV6Prefixes: func() ([]netip.Prefix, error) {
-			return append([]netip.Prefix(nil), env.v6Prefixes...), nil
-		},
+		App:           app,
+		NetMgr:        netMgr,
+		Secrets:       secSvc,
+		Audit:         auditSvc,
+		AdminHTTPAddr: adminAddr,
+		Logger:        errLogger,
+		AccessLogger:  accessLogger,
 		LocalAllIPs: func() ([]netip.Addr, error) {
 			return []netip.Addr{
 				netip.MustParseAddr("127.0.0.1"),
@@ -464,15 +452,7 @@ func TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache(t *te
 		t.Fatal(err)
 	}
 
-	dir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	app := pbtest.NewApp(t)
 	auditSvc := audit.NewService(app, nil)
 	keyBytes := make([]byte, secret.MasterKeySize)
 	if _, err := rand.Read(keyBytes); err != nil {
@@ -487,6 +467,7 @@ func TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache(t *te
 	localV6 := netip.MustParseAddr("2001:db8:1::50")
 	var lookupCount atomic.Int32
 	netMgr := netx.NewManager(netx.Config{
+		Sys: staticIngressTestSysNet{},
 		LocalHostLookup: func(_ context.Context, host string) ([]netip.Addr, error) {
 			lookupCount.Add(1)
 			switch strings.ToLower(strings.TrimSpace(host)) {
@@ -503,15 +484,11 @@ func TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache(t *te
 	})
 
 	svc, err := ingress.NewService(ingress.ServiceConfig{
-		App:               app,
-		NetMgr:            netMgr,
-		Secrets:           secSvc,
-		Audit:             auditSvc,
-		AdminHTTPAddr:     adminAddr,
-		LANPrefixCacheTTL: 0,
-		LocalV6Prefixes: func() ([]netip.Prefix, error) {
-			return []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/64")}, nil
-		},
+		App:           app,
+		NetMgr:        netMgr,
+		Secrets:       secSvc,
+		Audit:         auditSvc,
+		AdminHTTPAddr: adminAddr,
 		LocalAllIPs: func() ([]netip.Addr, error) {
 			return []netip.Addr{
 				netip.MustParseAddr("127.0.0.1"),
@@ -667,15 +644,7 @@ func TestAdminTargetNegativeCacheUsesShortTTL(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	app := pbtest.NewApp(t)
 	auditSvc := audit.NewService(app, nil)
 	keyBytes := make([]byte, secret.MasterKeySize)
 	if _, err := rand.Read(keyBytes); err != nil {
@@ -706,6 +675,7 @@ func TestAdminTargetNegativeCacheUsesShortTTL(t *testing.T) {
 	}
 
 	netMgr := netx.NewManager(netx.Config{
+		Sys: staticIngressTestSysNet{},
 		LocalHostLookup: func(_ context.Context, host string) ([]netip.Addr, error) {
 			switch strings.ToLower(strings.TrimSpace(host)) {
 			case "dynnas":

@@ -89,7 +89,6 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 
 	rec := core.NewRecord(col)
 	applyServerFields(rec, norm, enabled, autoStart)
-	rec.Set("owned_by", "")
 	rec.Set("status", string(frpengine.ServerStateStopped))
 	rec.Set("last_error", "")
 	rec.Set("resolved_ips", "[]")
@@ -110,7 +109,7 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 		}
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.server.create",
 		Target: rec.Id,
@@ -127,7 +126,7 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 		IP: ip,
 	})
 	if norm.TLSInsecureSkipVerify {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "tunnel.server.tls_insecure_changed",
 			Target: rec.Id,
@@ -286,7 +285,7 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 		rec = reloaded
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.server.update",
 		Target: rec.Id,
@@ -302,7 +301,7 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 		IP: ip,
 	})
 	if prevInsecure != norm.TLSInsecureSkipVerify {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "tunnel.server.tls_insecure_changed",
 			Target: rec.Id,
@@ -331,12 +330,8 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 		unlock()
 		return err
 	}
-	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
-		unlock()
-		return fmt.Errorf("%w: owned by %q", ErrOwnedByReadOnly, owner)
-	}
 
-	// 检查子代理/访问者是否有 owned_by 保护
+	// 检查子代理是否有 owned_by 保护
 	proxies, err := s.listProxyRecords(rec.Id)
 	if err != nil {
 		unlock()
@@ -346,17 +341,6 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 		if owner := strings.TrimSpace(p.GetString("owned_by")); owner != "" {
 			unlock()
 			return fmt.Errorf("%w: proxy %q is owned by %q", ErrOwnedByReadOnly, p.GetString("name"), owner)
-		}
-	}
-	visitors, err := s.listVisitorRecords(rec.Id)
-	if err != nil {
-		unlock()
-		return err
-	}
-	for _, v := range visitors {
-		if owner := strings.TrimSpace(v.GetString("owned_by")); owner != "" {
-			unlock()
-			return fmt.Errorf("%w: visitor %q is owned by %q", ErrOwnedByReadOnly, v.GetString("name"), owner)
 		}
 	}
 
@@ -389,10 +373,6 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 		unlock()
 		return err
 	}
-	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
-		unlock()
-		return fmt.Errorf("%w: owned by %q", ErrOwnedByReadOnly, owner)
-	}
 	proxies, err = s.listProxyRecords(rec.Id)
 	if err != nil {
 		unlock()
@@ -404,16 +384,10 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 			return fmt.Errorf("%w: proxy %q is owned by %q", ErrOwnedByReadOnly, p.GetString("name"), owner)
 		}
 	}
-	visitors, err = s.listVisitorRecords(rec.Id)
+	visitors, err := s.listVisitorRecords(rec.Id)
 	if err != nil {
 		unlock()
 		return err
-	}
-	for _, v := range visitors {
-		if owner := strings.TrimSpace(v.GetString("owned_by")); owner != "" {
-			unlock()
-			return fmt.Errorf("%w: visitor %q is owned by %q", ErrOwnedByReadOnly, v.GetString("name"), owner)
-		}
 	}
 	for _, fn := range refCheckers {
 		extRefs, extErr := fn(ctx, rec.Id)
@@ -475,7 +449,7 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 	}
 	s.cleanupUnreferencedSecrets(ctx, actor, ip, secretIDs)
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.server.delete",
 		Target: rec.Id,
@@ -508,7 +482,7 @@ func (s *Service) StartServer(ctx context.Context, actor, ip, id string) (*Serve
 			"status":     string(frpengine.ServerStateError),
 			"last_error": frpengine.ErrTLSCAUnverified.Error(),
 		})
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "tunnel.server.start",
 			Target: rec.Id,
@@ -533,7 +507,7 @@ func (s *Service) StartServer(ctx context.Context, actor, ip, id string) (*Serve
 		res = audit.ResultError
 		detail["error"] = truncateErr(startErr.Error())
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.server.start",
 		Target: rec.Id,
@@ -567,7 +541,7 @@ func (s *Service) StopServer(ctx context.Context, actor, ip, id string) (*Server
 		}
 		unlock()
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.server.stop",
 		Target: rec.Id,
@@ -604,7 +578,7 @@ func (s *Service) RestartServer(ctx context.Context, actor, ip, id string) (*Ser
 	if rec.GetBool("auto_start") {
 		s.engine.EnsureSupervised(rec.Id)
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.server.restart",
 		Target: rec.Id,
@@ -846,7 +820,6 @@ func (s *Service) recordToServerDTO(r *core.Record) ServerDTO {
 		Description:           r.GetString("description"),
 		Enabled:               r.GetBool("enabled"),
 		AutoStart:             r.GetBool("auto_start"),
-		OwnedBy:               r.GetString("owned_by"),
 		AgentID:               agentID,
 		AgentName:             agentName,
 		AgentFRPSCAChangedAt:  agentCAChangedAt,

@@ -8,8 +8,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/netx"
-
-	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 )
 
 // TestDirectPortAcceptsIPv4AndAdminPort 验证 M6b D5 / D3：
@@ -18,14 +17,7 @@ import (
 func TestDirectPortAcceptsIPv4AndAdminPort(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
+	app := pbtest.NewApp(t)
 
 	auditSvc := audit.NewService(app, nil)
 	mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{DataRootDir: dir})
@@ -38,7 +30,7 @@ func TestDirectPortAcceptsIPv4AndAdminPort(t *testing.T) {
 	}
 	svc, err := ingress.NewService(ingress.ServiceConfig{
 		App:           app,
-		NetMgr:        netx.NewManager(netx.Config{}),
+		NetMgr:        netx.NewManager(netx.Config{Sys: staticIngressTestSysNet{}}),
 		Secrets:       secSvc,
 		Audit:         auditSvc,
 		AdminHTTPAddr: "127.0.0.1:8787",

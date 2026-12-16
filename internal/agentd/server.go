@@ -43,8 +43,8 @@ type ServerConfig struct {
 	AuthFailLimitPerMin int
 	AuthFailMaxKeys     int
 	ProbeLimitPerMin    int
-	OwnIPsFn            func() []netip.Addr
-	HasFamilyFn         func(ipv6 bool) bool
+	OwnIPsFn            func() []netip.Addr  // 可注入本机地址枚举函数（为空时枚举宿主网卡，测试应注入静态实现）
+	HasFamilyFn         func(ipv6 bool) bool // 可注入出网地址族探测函数（为空时枚举宿主网卡，测试应注入静态实现）
 }
 
 // Server 为 ohmynet-agent 的完整运行实例（HTTPS TLS 1.3 API + 内嵌 frps + 入站探测）。
@@ -250,6 +250,9 @@ func (s *Server) Close(ctx context.Context) error {
 	var err error
 	if s.httpServer != nil {
 		err = s.httpServer.Shutdown(ctx)
+		if err != nil {
+			_ = s.httpServer.Close()
+		}
 	}
 	s.frps.Stop()
 	return err
@@ -294,6 +297,14 @@ func (s *Server) requireAuth(next func(w http.ResponseWriter, r *http.Request, c
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	srcIP := clientIPFromRemoteAddr(r.RemoteAddr)
 	rateKey := rateLimitIPKey(srcIP)
+	// 先按来源 IP（IPv6 按 /64）检查限流再校验配对码，超限直接返回 429 且不消耗或校验配对码。
+	if !s.authFailLimiter.Allow(rateKey) {
+		writeJSON(w, http.StatusTooManyRequests, agentproto.ErrorResponse{
+			Code:    "rate_limited",
+			Message: "too many pairing attempts",
+		})
+		return
+	}
 	body, err := readStrictBody(r)
 	if err != nil {
 		writeBodyReadError(w, err)
@@ -307,16 +318,9 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	// B1: 绝不在校验前登记请求提交的 pair_code；只有 agent 自己签发的 token 才进入擦除列表。
+	// 绝不在校验前登记请求提交的 pair_code；只有 agent 自己签发的 token 才进入擦除列表。
 	clientID, tok, err := s.store.Pair(req.PairCode, req.ClientName)
 	if err != nil {
-		if !s.authFailLimiter.Allow(rateKey) {
-			writeJSON(w, http.StatusTooManyRequests, agentproto.ErrorResponse{
-				Code:    "rate_limited",
-				Message: "too many pairing attempts",
-			})
-			return
-		}
 		s.logger.Warn("agent pairing rejected", "remote_ip", srcIP)
 		writeJSON(w, http.StatusUnauthorized, agentproto.ErrorResponse{
 			Code:    "invalid_pair_code",
@@ -324,7 +328,9 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	// 配对成功：作废初始配对码擦除条目并登记新签发的长期 token（B1）。
+	// 配对成功归还本次预占的失败限流槽位，避免合法配对占用错误限额。
+	s.authFailLimiter.RefundLast(rateKey)
+	// 配对成功：作废初始配对码擦除条目并登记新签发的长期 token。
 	s.scrubTrackMu.Lock()
 	if s.initialPairCode != "" {
 		UnregisterLogScrubSecret(s.initialPairCode)
@@ -416,9 +422,10 @@ func (s *Server) handlePutFRPSConfig(w http.ResponseWriter, r *http.Request, cli
 				Message: ScrubLogText(err.Error()),
 			})
 		default:
+			s.logger.Error("failed to apply frps config", "client_id", clientID, "error", ScrubLogText(err.Error()))
 			writeJSON(w, http.StatusInternalServerError, agentproto.ErrorResponse{
 				Code:    "frps_apply_failed",
-				Message: ScrubLogText(err.Error()),
+				Message: "failed to apply frps configuration",
 			})
 		}
 		return
@@ -747,6 +754,20 @@ func (l *slidingWindowLimiter) Allow(key string) bool {
 	}
 	l.events[key] = append(keep, now)
 	return true
+}
+
+func (l *slidingWindowLimiter) RefundLast(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ts := l.events[key]
+	if len(ts) == 0 {
+		return
+	}
+	if len(ts) == 1 {
+		delete(l.events, key)
+		return
+	}
+	l.events[key] = ts[:len(ts)-1]
 }
 
 func (l *slidingWindowLimiter) Len() int {

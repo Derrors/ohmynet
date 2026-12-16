@@ -66,7 +66,7 @@ func (s *Service) Confirm(ctx context.Context, actor, ip, id string, in ConfirmI
 	}
 
 	dto := recordToDTO(rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: ActionDeviceConfirm,
 		Target: dto.ID,
@@ -244,7 +244,7 @@ func (s *Service) MergeInto(ctx context.Context, actor, ip, sourceID, targetID s
 	}
 
 	dto := recordToDTO(dstRec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: ActionDeviceMerge,
 		Target: dstRec.Id,
@@ -321,7 +321,7 @@ func (s *Service) IgnoreDevice(ctx context.Context, actor, ip, id, note string) 
 	}
 
 	dto := ignoredMACRecordToDTO(saved)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: ActionDeviceIgnore,
 		Target: id,
@@ -394,7 +394,7 @@ func (s *Service) IgnoreMAC(ctx context.Context, actor, ip string, in IgnoreMACI
 	}
 
 	dto := ignoredMACRecordToDTO(saved)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: ActionDeviceIgnore,
 		Target: dto.ID,
@@ -437,7 +437,7 @@ func (s *Service) UnignoreMAC(ctx context.Context, actor, ip, id string) error {
 	if err := s.app.Delete(rec); err != nil {
 		return fmt.Errorf("delete ignored mac: %w", err)
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: ActionDeviceUnignore,
 		Target: id,

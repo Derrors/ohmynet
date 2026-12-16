@@ -126,11 +126,21 @@ type faviconProxy struct {
 	faviconIMBase string
 	googleBase    string
 
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
 	mu       sync.Mutex
+	closed   bool
 	failed   map[string]time.Time
 	rateHits []time.Time
 	inflight map[string]*faviconInflight
 	diskMu   sync.Mutex
+
+	// beforeFinishHook 仅供同包测试在关闭 call.done 与 wg.Done 之前阻塞抓取协程，确定性验证 Stop 等待逻辑。
+	beforeFinishHook func()
+	// onInflightJoinHook 仅供同包测试在第二个调用方挂入已有单飞请求后发出确定性同步信号，替代固定 sleep。
+	onInflightJoinHook func()
 }
 
 func newFaviconProxy(opts FaviconProxyOptions) *faviconProxy {
@@ -166,6 +176,7 @@ func newFaviconProxy(opts FaviconProxyOptions) *faviconProxy {
 	if gBase == "" {
 		gBase = defaultFaviconGoogleBaseURL
 	}
+	pCtx, pCancel := context.WithCancel(context.Background())
 	return &faviconProxy{
 		cacheDir:      strings.TrimSpace(opts.CacheDir),
 		netMgr:        netMgr,
@@ -176,9 +187,25 @@ func newFaviconProxy(opts FaviconProxyOptions) *faviconProxy {
 		maxReqPerMin:  rateLimit,
 		faviconIMBase: fimBase,
 		googleBase:    gBase,
+		ctx:           pCtx,
+		cancel:        pCancel,
 		failed:        make(map[string]time.Time),
 		inflight:      make(map[string]*faviconInflight),
 	}
+}
+
+// Stop 取消全部在途上游图标抓取并等待后台协程退出（可安全重复调用）。
+func (p *faviconProxy) Stop() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	p.mu.Unlock()
+
+	p.cancel()
+	p.wg.Wait()
 }
 
 // normalizeFaviconDomain 严格校验域名：拒绝 IP 字面量、URL/路径、单标签主机、
@@ -281,6 +308,10 @@ func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*
 
 	// 2. 合并同域名的并发上游抓取，并检查失败冷却
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, context.Canceled
+	}
 	if until, cooling := p.failed[cacheKey]; cooling {
 		if p.now().Before(until) {
 			p.mu.Unlock()
@@ -289,7 +320,11 @@ func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*
 		delete(p.failed, cacheKey)
 	}
 	if call, exists := p.inflight[cacheKey]; exists {
+		hook := p.onInflightJoinHook
 		p.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		select {
 		case <-call.done:
 			return call.res, call.err
@@ -297,8 +332,12 @@ func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*
 			return nil, ctx.Err()
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return nil, err
+	}
 
-	// 3. 校验每分钟上游请求速率上限（顺带清理过期失败冷却项，S4）
+	// 3. 校验每分钟上游请求速率上限（顺带清理过期失败冷却项）
 	if retryAfterSec, allowed := p.allowUpstreamRateLocked(); !allowed {
 		p.mu.Unlock()
 		return nil, &FaviconRateLimitError{RetryAfterSeconds: retryAfterSec}
@@ -306,25 +345,44 @@ func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*
 
 	call := &faviconInflight{done: make(chan struct{})}
 	p.inflight[cacheKey] = call
+	p.wg.Add(1)
 	p.mu.Unlock()
 
-	res, fetchErr := p.fetchFromUpstream(ctx, prov, domain)
+	// 合并抓取运行在独立子上下文（派生自 faviconProxy 生命周期上下文而非首个调用方 ctx），
+	// 防止首个调用方取消连带中断其余等待者或错误写入失败冷却。
+	go func() {
+		defer p.wg.Done()
+		defer close(call.done)
 
-	p.mu.Lock()
-	delete(p.inflight, cacheKey)
-	if fetchErr != nil && !errors.Is(fetchErr, context.Canceled) {
-		p.failed[cacheKey] = p.now().Add(p.failCooldown)
+		fetchCtx, fetchCancel := context.WithTimeout(p.ctx, faviconHTTPTimeout)
+		defer fetchCancel()
+
+		res, fetchErr := p.fetchFromUpstream(fetchCtx, prov, domain)
+
+		p.mu.Lock()
+		delete(p.inflight, cacheKey)
+		if fetchErr != nil && !errors.Is(fetchErr, context.Canceled) {
+			p.failed[cacheKey] = p.now().Add(p.failCooldown)
+		}
+		p.mu.Unlock()
+
+		if fetchErr == nil && res != nil {
+			p.writeDiskCache(prov, domain, res.Data, res.ContentType)
+		}
+
+		call.res = res
+		call.err = fetchErr
+		if hook := p.beforeFinishHook; hook != nil {
+			hook()
+		}
+	}()
+
+	select {
+	case <-call.done:
+		return call.res, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	p.mu.Unlock()
-
-	if fetchErr == nil && res != nil {
-		p.writeDiskCache(prov, domain, res.Data, res.ContentType)
-	}
-
-	call.res = res
-	call.err = fetchErr
-	close(call.done)
-	return res, fetchErr
 }
 
 func (p *faviconProxy) allowUpstreamRateLocked() (retryAfterSec int, allowed bool) {
@@ -372,7 +430,7 @@ func (p *faviconProxy) fetchFromUpstream(ctx context.Context, provider, domain s
 	targetURL := p.upstreamURL(provider, domain)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("%w: build request: %v", ErrFaviconUpstream, err)
+		return nil, fmt.Errorf("%w: build request: %w", ErrFaviconUpstream, err)
 	}
 	req.Header.Set("Accept", "image/png,image/x-icon,image/vnd.microsoft.icon,image/webp,image/jpeg,image/gif,image/avif,*/*;q=0.1")
 
@@ -383,7 +441,7 @@ func (p *faviconProxy) fetchFromUpstream(ctx context.Context, provider, domain s
 	})
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: request failed: %v", ErrFaviconUpstream, err)
+		return nil, fmt.Errorf("%w: request failed: %w", ErrFaviconUpstream, err)
 	}
 	defer resp.Body.Close()
 
@@ -398,7 +456,7 @@ func (p *faviconProxy) fetchFromUpstream(ctx context.Context, provider, domain s
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, faviconMaxBodyBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("%w: read body: %v", ErrFaviconUpstream, err)
+		return nil, fmt.Errorf("%w: read body: %w", ErrFaviconUpstream, err)
 	}
 	if len(body) == 0 {
 		return nil, fmt.Errorf("%w: empty favicon body", ErrFaviconUpstream)

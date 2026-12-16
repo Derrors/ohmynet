@@ -29,6 +29,7 @@ export interface DiscoverySettingsDTO {
   neighbor_enabled: boolean;
   mdns_enabled: boolean;
   ssdp_enabled: boolean;
+  ptr_enabled?: boolean;
   traffic_enabled: boolean;
   neighbor_interval_sec: number;
   active_interval_sec: number;

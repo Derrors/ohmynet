@@ -19,11 +19,11 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	_ "github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"github.com/coder/websocket"
 )
 
@@ -350,7 +350,20 @@ func TestHubSharedSubscriptionSlowConsumerDropAndReload(t *testing.T) {
 		}
 	}
 
-	// slowSub 读出的应是最新一帧（500），且至少被覆盖 4 次。
+	// 确定性等待 hub 完成对 slowSub 第 5 帧的扇出覆盖（不再依赖 fastSub 与 slowSub 在 map 中的遍历顺序）。
+	dropDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dropDeadline) {
+		if slowSub.Dropped() == 4 && hub.Status("inst1").DroppedSnapshots == 4 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if slowSub.Dropped() != 4 || hub.Status("inst1").DroppedSnapshots != 4 {
+		t.Fatalf("timed out waiting for slowSub fan-out completion: slowSub.Dropped=%d hub.Dropped=%d",
+			slowSub.Dropped(), hub.Status("inst1").DroppedSnapshots)
+	}
+
+	// slowSub 读出的应是最新一帧（500），且恰好被覆盖 4 次。
 	select {
 	case snap := <-slowSub.C():
 		if snap.Data.UploadTotal != 500 {
@@ -487,14 +500,7 @@ func TestMihomoInstancesServiceCRUDResolveAndDeleteHooks(t *testing.T) {
 	defer mockCtrl.Close()
 
 	dataDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(dataDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(dataDir, "pb_data"))
 
 	auditSvc := audit.NewService(app, nil)
 	authSvc := auth.NewService(app, auditSvc, nil)
@@ -770,14 +776,7 @@ func TestReadOnlyClientRejectsControllerURLQueryAndFragment(t *testing.T) {
 // TestInstance 拒绝请求且返回固定文案（不回显 URL）；重新保存合法地址后标志清零。
 func TestLegacyStoredControllerURLWithQueryFlagsNeedsResaveAndBlocksRequests(t *testing.T) {
 	dataDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(dataDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(dataDir, "pb_data"))
 
 	auditSvc := audit.NewService(app, nil)
 	km, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{DataRootDir: dataDir})

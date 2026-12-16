@@ -9,6 +9,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
@@ -66,7 +67,7 @@ func (s *Service) SetRecordEnabled(ctx context.Context, actor, ip, id string, en
 		return nil, fmt.Errorf("update record enabled: %w", err)
 	}
 	dto := s.enrichRecordDTO(rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "ddns.record.toggle",
 		Target: id,
@@ -382,6 +383,7 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, planID string) (*App
 	// 远端成功后落库本地 dns_records
 	persistedRec, deletedID, persistErr := s.persistAfterApply(pending)
 	if persistErr != nil {
+		cleanErr := redact.TextWithKey(nil, persistErr.Error())
 		manualActions := append([]reconcile.ManualAction(nil), res.ManualActions...)
 		if remoteMutated {
 			var ch reconcile.Change
@@ -390,10 +392,10 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, planID string) (*App
 			}
 			manualActions = append(manualActions, reconcile.ManualAction{
 				Change: ch,
-				Reason: fmt.Sprintf("远端 DNS 已变更，但本地数据库保存失败（%v）；请核对远端记录并重新同步本地配置", persistErr),
+				Reason: fmt.Sprintf("远端 DNS 已变更，但本地数据库保存失败（%s）；请核对远端记录并重新同步本地配置", cleanErr),
 			})
 		}
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "ddns.apply.local_persist_failed",
 			Target: pending.ID,
@@ -402,7 +404,7 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, planID string) (*App
 				"plan_id":        pending.ID,
 				"action":         pending.Action,
 				"remote_mutated": remoteMutated,
-				"error":          persistErr.Error(),
+				"error":          cleanErr,
 				"manual_actions": manualActions,
 			},
 			IP: ip,

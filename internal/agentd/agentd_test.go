@@ -233,6 +233,8 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 		Logger:              logger,
 		Now:                 clock,
 		AuthFailLimitPerMin: 12,
+		OwnIPsFn:            func() []netip.Addr { return nil },
+		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -240,10 +242,15 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = srv.Close(context.Background()) }()
+	defer func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer ccancel()
+		_ = srv.Close(cctx)
+	}()
 
 	baseURL := "https://" + srv.Addr()
 	client := newPinnedTestClient(t, srv.SPKIFingerprint())
+	defer client.CloseIdleConnections()
 
 	doPair := func(code string) (int, []byte) {
 		body, _ := json.Marshal(agentproto.PairRequest{PairCode: code, ClientName: "ohmynet-test"})
@@ -256,7 +263,7 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 		return resp.StatusCode, b
 	}
 
-	// 1. 错码、过期、重复使用返回完全相同的错误响应，且连续 5 次失败后作废。
+	// 1. 错码、过期、重复使用返回完全相同的错误响应，且多次错码不会全局作废配对码（按来源 IP 限流）。
 	stWrong, bodyWrong := doPair("WRONG-CODE-0000")
 	if stWrong != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on wrong pair code, got %d %s", stWrong, bodyWrong)
@@ -267,10 +274,14 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 			t.Fatalf("attempt %d expected 401, got %d", i+2, st)
 		}
 	}
-	// 第 6 次即使传正确初始配对码也必须已被作废，且错误体与错码一致。
-	stLocked, bodyLocked := doPair(srv.InitialPairCode())
-	if stLocked != http.StatusUnauthorized || string(bodyLocked) != string(bodyWrong) {
-		t.Fatalf("expected identical 401 after 5 failures, got %d %s vs %s", stLocked, bodyLocked, bodyWrong)
+	// 5 次错码后（未达限流 12）初始配对码仍有效，可直接配对成功；随后二次复用返回与错码一致的 401。
+	stInitOK, _ := doPair(srv.InitialPairCode())
+	if stInitOK != http.StatusOK {
+		t.Fatalf("expected initial pair code to remain valid after 5 wrong attempts within rate limit, got %d", stInitOK)
+	}
+	stInitReuse, bodyInitReuse := doPair(srv.InitialPairCode())
+	if stInitReuse != http.StatusUnauthorized || string(bodyInitReuse) != string(bodyWrong) {
+		t.Fatalf("expected identical 401 after successful single-use consumption, got %d %s vs %s", stInitReuse, bodyInitReuse, bodyWrong)
 	}
 
 	// 2. 通过在线刷新（模拟 pair-code 子命令）签发新码 -> 过期返回相同错误。
@@ -417,7 +428,11 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 		netip.MustParseAddr("127.0.0.1"),
 	}
 
-	strictProber := agentd.NewProber(agentd.ProberConfig{AllowPrivateTargets: false})
+	strictProber := agentd.NewProber(agentd.ProberConfig{
+		AllowPrivateTargets: false,
+		OwnIPsFn:            func() []netip.Addr { return nil },
+		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
+	})
 	forbiddenStrict := []string{
 		"127.0.0.1",
 		"::1",
@@ -454,7 +469,11 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 	}
 
 	// 开启 --allow-private-probe-targets 放行私网与回环，但仍拒绝 IPv4-mapped IPv6、组播、未指定与 agent 非回环自身 IP。
-	testProber := agentd.NewProber(agentd.ProberConfig{AllowPrivateTargets: true})
+	testProber := agentd.NewProber(agentd.ProberConfig{
+		AllowPrivateTargets: true,
+		OwnIPsFn:            func() []netip.Addr { return nil },
+		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
+	})
 	for _, allowed := range []string{"127.0.0.1", "::1", "172.31.88.17", "10.0.0.5", "192.168.1.10"} {
 		if _, err := testProber.ValidateTargetIP(allowed, ownIPs); err != nil {
 			t.Errorf("test prober expected %q allowed, got: %v", allowed, err)
@@ -545,6 +564,7 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 		ListenAddr:          "127.0.0.1:0",
 		FRPSBindAddr:        "127.0.0.1",
 		AllowPrivateTargets: true,
+		OwnIPsFn:            func() []netip.Addr { return nil },
 		HasFamilyFn: func(ipv6 bool) bool {
 			return !ipv6 // 模拟无 IPv6 出口
 		},
@@ -572,9 +592,14 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = srv.Close(context.Background()) }()
+	defer func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer ccancel()
+		_ = srv.Close(cctx)
+	}()
 
 	client := newPinnedTestClient(t, srv.SPKIFingerprint())
+	defer client.CloseIdleConnections()
 	baseURL := "https://" + srv.Addr()
 	pairBody, _ := json.Marshal(agentproto.PairRequest{PairCode: srv.InitialPairCode()})
 	resp, err := client.Post(baseURL+agentproto.PathPair, "application/json", bytes.NewReader(pairBody))
@@ -690,6 +715,8 @@ func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
 		FRPSBindAddr:        "127.0.0.1",
 		AllowPrivateTargets: false, // frps_port 例外在关闭测试开关时也必须工作！
 		Logger:              logger,
+		OwnIPsFn:            func() []netip.Addr { return nil },
+		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -697,9 +724,14 @@ func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = srv.Close(context.Background()) }()
+	defer func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer ccancel()
+		_ = srv.Close(cctx)
+	}()
 
 	client := newPinnedTestClient(t, srv.SPKIFingerprint())
+	defer client.CloseIdleConnections()
 	baseURL := "https://" + srv.Addr()
 	pairBody, _ := json.Marshal(agentproto.PairRequest{PairCode: srv.InitialPairCode()})
 	resp, err := client.Post(baseURL+agentproto.PathPair, "application/json", bytes.NewReader(pairBody))

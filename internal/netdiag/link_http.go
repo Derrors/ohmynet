@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 	"github.com/Derrors/ohmynet/internal/netdiag/linkprobe"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -31,7 +32,7 @@ func (s *Service) registerLinkRoutes(se *core.ServeEvent) {
 func (s *Service) handleLinkStatus(e *core.RequestEvent) error {
 	status, err := s.GetLinkStatus(e.Request.Context())
 	if err != nil {
-		return e.InternalServerError("failed to query link diagnostics status", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	if !auth.IsAdmin(e) {
 		for i := range status.Targets {
@@ -60,7 +61,7 @@ func (s *Service) handleLinkSamples(e *core.RequestEvent) error {
 		if errors.Is(err, ErrLinkInvalidQuery) {
 			return e.BadRequestError(err.Error(), nil)
 		}
-		return e.InternalServerError("failed to query link probe samples", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, resp)
 }
@@ -68,7 +69,7 @@ func (s *Service) handleLinkSamples(e *core.RequestEvent) error {
 func (s *Service) handleLinkListTargets(e *core.RequestEvent) error {
 	items, err := s.ListLinkTargets(e.Request.Context())
 	if err != nil {
-		return e.InternalServerError("failed to list link probe targets", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	if !auth.IsAdmin(e) {
 		for i := range items {
@@ -88,7 +89,7 @@ func (s *Service) handleLinkCreateTarget(e *core.RequestEvent) error {
 	}
 	created, err := s.CreateLinkTarget(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
-		return writeLinkTargetError(e, err)
+		return s.writeLinkTargetError(e, err)
 	}
 	return e.JSON(http.StatusCreated, created)
 }
@@ -96,7 +97,7 @@ func (s *Service) handleLinkCreateTarget(e *core.RequestEvent) error {
 func (s *Service) handleLinkApplyRecommendedTargets(e *core.RequestEvent) error {
 	items, added, err := s.ApplyRecommendedLinkTargets(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP())
 	if err != nil {
-		return writeLinkTargetError(e, err)
+		return s.writeLinkTargetError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{
 		"items": items,
@@ -112,7 +113,7 @@ func (s *Service) handleLinkUpdateTarget(e *core.RequestEvent) error {
 	}
 	updated, err := s.UpdateLinkTarget(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {
-		return writeLinkTargetError(e, err)
+		return s.writeLinkTargetError(e, err)
 	}
 	return e.JSON(http.StatusOK, updated)
 }
@@ -120,7 +121,7 @@ func (s *Service) handleLinkUpdateTarget(e *core.RequestEvent) error {
 func (s *Service) handleLinkDeleteTarget(e *core.RequestEvent) error {
 	id := strings.TrimSpace(e.Request.PathValue("id"))
 	if err := s.DeleteLinkTarget(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id); err != nil {
-		return writeLinkTargetError(e, err)
+		return s.writeLinkTargetError(e, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"deleted": true})
 }
@@ -134,12 +135,12 @@ func (s *Service) handleLinkRun(e *core.RequestEvent) error {
 	}
 	res, err := s.RunLinkProbes(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
-		return writeLinkTargetError(e, err)
+		return s.writeLinkTargetError(e, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
 
-func writeLinkTargetError(e *core.RequestEvent, err error) error {
+func (s *Service) writeLinkTargetError(e *core.RequestEvent, err error) error {
 	switch {
 	case errors.Is(err, ErrLinkTargetNotFound):
 		return e.NotFoundError(err.Error(), nil)
@@ -157,7 +158,7 @@ func writeLinkTargetError(e *core.RequestEvent, err error) error {
 		errors.Is(err, ErrLinkTargetLimit):
 		return e.BadRequestError(err.Error(), nil)
 	default:
-		return e.InternalServerError("link probe operation failed", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 }
 

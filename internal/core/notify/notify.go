@@ -96,7 +96,7 @@ func (n *AuditLogNotifier) Notify(ctx context.Context, ev Event) error {
 		if name := strings.TrimSpace(ev.Event); name != "" {
 			action = mod + ".notification." + name
 		}
-		_ = n.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, n.audit, n.logger, audit.Event{
 			Actor:  audit.SystemActor(mod),
 			Action: action,
 			Target: ev.TargetID,

@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	_ "github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -252,14 +254,7 @@ func TestAccessLogResponseWriterInterim1xx(t *testing.T) {
 
 func newInternalTestApp(t *testing.T) (core.App, *secret.Service) {
 	t.Helper()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap app: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("run migrations: %v", err)
-	}
+	app := pbtest.NewApp(t)
 	keyBytes := make([]byte, secret.MasterKeySize)
 	if _, err := rand.Read(keyBytes); err != nil {
 		t.Fatalf("master key bytes: %v", err)
@@ -294,6 +289,7 @@ func TestServiceConcurrentListenerReloadNoLeak(t *testing.T) {
 	app, secSvc := newInternalTestApp(t)
 	svc, err := NewService(ServiceConfig{
 		App:           app,
+		NetMgr:        netx.NewManager(netx.Config{Sys: staticIngressInternalSysNet{}}),
 		Secrets:       secSvc,
 		AdminHTTPAddr: "127.0.0.1:8787",
 		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -401,6 +397,7 @@ func TestServiceCertificateProviderInjection(t *testing.T) {
 
 	svc, err := NewService(ServiceConfig{
 		App:           app,
+		NetMgr:        netx.NewManager(netx.Config{Sys: staticIngressInternalSysNet{}}),
 		Secrets:       secSvc,
 		AdminHTTPAddr: "127.0.0.1:8787",
 		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),

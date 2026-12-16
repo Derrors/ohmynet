@@ -268,5 +268,82 @@ describe("IngressPage & route validation", () => {
         }),
       ),
     );
+    expect(
+      screen.queryByTestId("ingress-fallback-uplink-warning"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("displays distinct warning banners for veth vs macvlan/ipvlan fallback uplinks", async () => {
+    const baseStatus = {
+      settings: {
+        direct_listen: ["[::]:8443"],
+        frp_listen: "",
+      },
+      listeners: [
+        {
+          type: "direct" as const,
+          address: "[::]:8443",
+          listening: true,
+          bound_addr: "[::]:8443",
+        },
+      ],
+      loaded_certs: 0,
+      route_count: 0,
+    };
+
+    vi.spyOn(m3aApi, "listIngressRoutes").mockResolvedValue({ items: [] });
+    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+
+    const statusSpy = vi
+      .spyOn(m3aApi, "getIngressStatus")
+      .mockResolvedValue({
+        ...baseStatus,
+        fallback_uplink_warning: {
+          code: "fallback_uplink_veth",
+          uplink_kind: "veth",
+          interface: "eth0",
+          message: "veth fallback",
+        },
+      });
+
+    const first = renderIngress();
+    const vethBanner = await screen.findByTestId(
+      "ingress-fallback-uplink-warning",
+    );
+    expect(vethBanner).toHaveAttribute(
+      "data-warning-code",
+      "fallback_uplink_veth",
+    );
+    expect(vethBanner.textContent).toMatch(/veth/);
+    expect(vethBanner.textContent).toMatch(/eth0/);
+    expect(vethBanner.textContent).toMatch(
+      /同一桥接网络中的其他容器|other containers on the same bridge network/,
+    );
+    expect(vethBanner.textContent).toMatch(/LXC/);
+    first.unmount();
+
+    statusSpy.mockResolvedValue({
+      ...baseStatus,
+      fallback_uplink_warning: {
+        code: "fallback_uplink_l2_virtual",
+        uplink_kind: "macvlan",
+        interface: "eth0",
+        message: "macvlan fallback",
+      },
+    });
+
+    renderIngress();
+    const l2Banner = await screen.findByTestId(
+      "ingress-fallback-uplink-warning",
+    );
+    expect(l2Banner).toHaveAttribute(
+      "data-warning-code",
+      "fallback_uplink_l2_virtual",
+    );
+    expect(l2Banner.textContent).toMatch(/macvlan/);
+    expect(l2Banner.textContent).toMatch(
+      /保留对端原始源 IP|preserves peer source IPs/,
+    );
+    expect(l2Banner.textContent).not.toMatch(/改写为 172|rewrite external IPs/);
   });
 });

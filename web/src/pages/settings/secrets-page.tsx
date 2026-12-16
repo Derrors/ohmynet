@@ -334,7 +334,17 @@ export function SecretsPage() {
                     {items.map((item) => (
                       <TableRow key={item.id}>
                         <TableCell className="font-medium font-mono">
-                          {item.name}
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span>{item.name}</span>
+                            {item.system_owner && (
+                              <Badge
+                                variant="outline"
+                                title={item.system_owner}
+                              >
+                                {t("settings.secrets.systemGenerated")}
+                              </Badge>
+                            )}
+                          </div>
                         </TableCell>
                         <TableCell>
                           {item.kind ? (
@@ -393,9 +403,14 @@ export function SecretsPage() {
                         <p className="font-medium font-mono text-sm truncate">
                           {item.name}
                         </p>
-                        <div className="flex items-center gap-2 mt-1">
+                        <div className="flex items-center gap-2 mt-1 flex-wrap">
                           {item.kind && (
                             <Badge variant="secondary">{item.kind}</Badge>
+                          )}
+                          {item.system_owner && (
+                            <Badge variant="outline" title={item.system_owner}>
+                              {t("settings.secrets.systemGenerated")}
+                            </Badge>
                           )}
                           <span className="text-xs font-mono text-muted-foreground tabular-nums">
                             v{item.key_version}

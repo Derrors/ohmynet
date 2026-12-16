@@ -186,9 +186,12 @@ func NewDefaultUpdater(dataDir, binPath, envFile, healthURL string) (*Updater, e
 	}
 	u.HTTPClient = u.buildDownloadHTTPClient()
 	u.ServiceMgr = &SystemdServiceManager{
-		UnitName:   "ohmynet.service",
-		HealthURL:  healthURL,
-		HTTPClient: netMgr.NewSystemHTTPClient(netx.HTTPClientOptions{Timeout: 5 * time.Second}),
+		UnitName:  "ohmynet.service",
+		HealthURL: healthURL,
+		HTTPClient: netMgr.NewSystemHTTPClient(netx.HTTPClientOptions{
+			Timeout:      5 * time.Second,
+			DisableProxy: true,
+		}),
 	}
 	return u, nil
 }

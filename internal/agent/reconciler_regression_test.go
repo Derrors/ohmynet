@@ -31,8 +31,8 @@ import (
 func TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken(t *testing.T) {
 	ctx := context.Background()
 	env := setupAgentTestEnv(t, nil, nil)
-	apiAddr := fmt.Sprintf("127.0.0.1:%d", reserveFreeLoopbackPort(t))
-	agSrv := startLocalAgentD(t, t.TempDir(), apiAddr, nil, false)
+	agSrv := startLocalAgentD(t, t.TempDir(), "127.0.0.1:0", nil, false)
+	apiAddr := agSrv.Addr()
 
 	dto, err := env.agentSvc.PairAgent(ctx, "admin", "127.0.0.1", agent.PairInput{
 		Name:       "b3-m1-vps",
@@ -56,8 +56,8 @@ func TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	ports := reserveDistinctLoopbackPorts(t, 3)
-	port1, port2, port4 := ports[0], ports[1], ports[2]
+	heldPorts := reserveHeldLoopbackPorts(t, 3)
+	port1, port2, port4 := heldPorts[0].Port, heldPorts[1].Port, heldPorts[2].Port
 
 	previewPlan := func(port int, secID string) string {
 		if _, err := env.agentSvc.SaveDesiredFRPSConfig(ctx, "admin", "", dto.ID, agent.DesiredFRPSConfigInput{
@@ -73,8 +73,10 @@ func TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken(t *t
 		return p.PlanID
 	}
 
-	// Step 1: Apply v1 (port1, sec1) 并关联 frp_server
-	if _, err := env.agentSvc.ApplyFRPSPlan(ctx, "admin", "", dto.ID, previewPlan(port1, sec1.ID)); err != nil {
+	// Step 1: Apply v1 (port1, sec1) 并关联 frp_server（应用前才释放占位监听）
+	v1PlanID := previewPlan(port1, sec1.ID)
+	heldPorts[0].Release()
+	if _, err := env.agentSvc.ApplyFRPSPlan(ctx, "admin", "", dto.ID, v1PlanID); err != nil {
 		t.Fatalf("apply v1: %v", err)
 	}
 	srvDTO, err := env.tunnelSvc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
@@ -94,6 +96,7 @@ func TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
+	heldPorts[1].Release()
 	if _, err := env.agentSvc.ApplyFRPSPlan(ctx, "admin", "", dto.ID, freshPreview.PlanID); err != nil {
 		t.Fatalf("apply v2: %v", err)
 	}
@@ -165,7 +168,9 @@ func TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken(t *t
 	if _, err := env.agentSvc.ApplyFRPSPlan(ctx, "admin", "", dto.ID, revPrev.PlanID); err != nil {
 		t.Fatalf("Apply revert to v1: %v", err)
 	}
-	if _, err := env.agentSvc.ApplyFRPSPlan(ctx, "admin", "", dto.ID, previewPlan(port4, sec3.ID)); err != nil {
+	v4PlanID := previewPlan(port4, sec3.ID)
+	heldPorts[2].Release()
+	if _, err := env.agentSvc.ApplyFRPSPlan(ctx, "admin", "", dto.ID, v4PlanID); err != nil {
 		t.Fatalf("Apply v4: %v", err)
 	}
 
@@ -577,8 +582,8 @@ func TestPairInvalidFRPSCACertRevokesTokenAndLinkDeleteSerialization(t *testing.
 	}
 
 	// S4: 并发 DeleteAgent 与 CreateServer(agent_id) 互斥校验
-	apiAddr := fmt.Sprintf("127.0.0.1:%d", reserveFreeLoopbackPort(t))
-	agSrv := startLocalAgentD(t, t.TempDir(), apiAddr, nil, false)
+	agSrv := startLocalAgentD(t, t.TempDir(), "127.0.0.1:0", nil, false)
+	apiAddr := agSrv.Addr()
 	dto, err := env.agentSvc.PairAgent(ctx, "admin", "", agent.PairInput{
 		Name: "s4-ag", URL: "https://" + apiAddr, SPKISHA256: agSrv.SPKIFingerprint(), PairCode: agSrv.InitialPairCode(),
 	})

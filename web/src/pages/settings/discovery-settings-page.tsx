@@ -58,6 +58,7 @@ const DEFAULT_SETTINGS: DiscoverySettingsDTO = {
   neighbor_enabled: true,
   mdns_enabled: true,
   ssdp_enabled: true,
+  ptr_enabled: false,
   traffic_enabled: true,
   neighbor_interval_sec: 60,
   active_interval_sec: 300,
@@ -306,6 +307,7 @@ export function DiscoverySettingsPage() {
                     ["neighbor_enabled", "neighbor"],
                     ["mdns_enabled", "mdns"],
                     ["ssdp_enabled", "ssdp"],
+                    ["ptr_enabled", "ptr"],
                     ["traffic_enabled", "traffic"],
                   ] as const
                 ).map(([field, key]) => (
@@ -323,7 +325,7 @@ export function DiscoverySettingsPage() {
                     </div>
                     <Switch
                       id={`disc-${field}`}
-                      checked={form[field]}
+                      checked={Boolean(form[field])}
                       onCheckedChange={(checked) =>
                         setForm((prev) => ({ ...prev, [field]: checked }))
                       }

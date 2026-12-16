@@ -135,7 +135,6 @@ describe("OverviewPage", () => {
           description: "",
           enabled: true,
           auto_start: true,
-          owned_by: "",
           status: "running",
           last_error: "",
           resolved_ips: [],

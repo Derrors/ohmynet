@@ -300,7 +300,7 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 	if execErr != nil {
 		auditResult = audit.ResultError
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "mihomo.managed." + pending.mode,
 		Target: pending.target,

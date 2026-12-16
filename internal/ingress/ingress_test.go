@@ -40,6 +40,34 @@ import (
 	proxyproto "github.com/pires/go-proxyproto"
 )
 
+type staticIngressTestSysNet struct{}
+
+func (staticIngressTestSysNet) Links() ([]netx.LinkInfo, error) {
+	return []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}}, nil
+}
+func (staticIngressTestSysNet) Addrs(string) ([]netx.IPAddrInfo, error) {
+	return []netx.IPAddrInfo{
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8::10"), PrefixLen: 64, Scope: netx.ScopeGlobal, Permanent: true},
+	}, nil
+}
+func (staticIngressTestSysNet) Routes(table, family int) ([]netx.RouteInfo, error) {
+	if table != 0 && table != netx.RouteTableMain {
+		return nil, nil
+	}
+	if family == netx.FamilyV6 {
+		return nil, nil
+	}
+	return []netx.RouteInfo{
+		{Table: netx.RouteTableMain, Family: netx.FamilyV4, Dst: netip.MustParsePrefix("0.0.0.0/0"), IsDefault: true, Gw: netip.MustParseAddr("192.168.1.1"), Src: netip.MustParseAddr("192.168.1.10"), LinkIndex: 2, LinkName: "eth0", Metric: 100},
+	}, nil
+}
+func (staticIngressTestSysNet) Rules(int) ([]netx.RuleInfo, error) { return nil, nil }
+func (staticIngressTestSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLookupResult, error) {
+	return netx.RouteLookupResult{LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1"), Src: netip.MustParseAddr("192.168.1.10"), Table: netx.RouteTableMain}, nil
+}
+func (staticIngressTestSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) { return nil, nil }
+
 type ingressTestEnv struct {
 	app        *core.BaseApp
 	secrets    *secret.Service
@@ -48,8 +76,6 @@ type ingressTestEnv struct {
 	svc        *ingress.Service
 	directAddr string
 	frpAddr    string
-	prefixMu   sync.Mutex
-	v6Prefixes []netip.Prefix
 }
 
 type syncBuffer struct {
@@ -84,32 +110,25 @@ func setupIngressTestEnv(t *testing.T, adminAddr string) (*ingressTestEnv, *sync
 	if err != nil {
 		t.Fatal(err)
 	}
-	netMgr := netx.NewManager(netx.Config{})
+	netMgr := netx.NewManager(netx.Config{Sys: staticIngressTestSysNet{}})
 
 	logBuf := &syncBuffer{}
 	accessLogger := slog.New(slog.NewJSONHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	env := &ingressTestEnv{
-		app:        app,
-		secrets:    secSvc,
-		auditSvc:   auditSvc,
-		netMgr:     netMgr,
-		v6Prefixes: []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/64")},
+		app:      app,
+		secrets:  secSvc,
+		auditSvc: auditSvc,
+		netMgr:   netMgr,
 	}
 
 	svc, err := ingress.NewService(ingress.ServiceConfig{
-		App:               app,
-		NetMgr:            netMgr,
-		Secrets:           secSvc,
-		Audit:             auditSvc,
-		AdminHTTPAddr:     adminAddr,
-		AccessLogger:      accessLogger,
-		LANPrefixCacheTTL: 0, // 测试中每次立即读取最新前缀
-		LocalV6Prefixes: func() ([]netip.Prefix, error) {
-			env.prefixMu.Lock()
-			defer env.prefixMu.Unlock()
-			return append([]netip.Prefix(nil), env.v6Prefixes...), nil
-		},
+		App:           app,
+		NetMgr:        netMgr,
+		Secrets:       secSvc,
+		Audit:         auditSvc,
+		AdminHTTPAddr: adminAddr,
+		AccessLogger:  accessLogger,
 		LocalAllIPs: func() ([]netip.Addr, error) {
 			return []netip.Addr{
 				netip.MustParseAddr("127.0.0.1"),
@@ -461,47 +480,8 @@ func TestIngressProxyProtocolOnFRPAndIgnoredOnDirect(t *testing.T) {
 }
 
 func TestIngressLANOnlyAllCases(t *testing.T) {
-	// 单元测试 LANChecker：全局 IPv6 前缀内放行、前缀外拒绝、前缀变化后动态切换、frp 监听一律拒绝
-	var (
-		mu       sync.Mutex
-		prefixes = []netip.Prefix{netip.MustParsePrefix("2001:db8:100::/64")}
-	)
-	checker := ingress.NewLANChecker(func() ([]netip.Prefix, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]netip.Prefix(nil), prefixes...), nil
-	}, 0, nil)
-
-	// 1. direct 监听 + 当前全局 IPv6 前缀内 -> 放行
-	if !checker.Allow(ingress.ListenerDirect, netip.MustParseAddr("2001:db8:100::42")) {
-		t.Fatalf("expected IPv6 address inside local global prefix to be allowed on direct")
-	}
-	// RFC1918 / ULA / fe80 / loopback -> 放行
-	for _, okIP := range []string{"10.1.2.3", "172.16.5.6", "192.168.1.9", "127.0.0.1", "::1", "fd12::1", "fe80::1"} {
-		if !checker.Allow(ingress.ListenerDirect, netip.MustParseAddr(okIP)) {
-			t.Fatalf("expected LAN IP %s allowed on direct", okIP)
-		}
-	}
-
-	// 2. direct 监听 + 前缀外公网 IPv6 / 公网 IPv4 / fake-ip（198.18.0.0/15 与 fc00::/18） -> 拒绝
-	for _, denyIP := range []string{"2001:db8:999::1", "198.51.100.1", "203.0.113.9", "198.18.0.1", "fc00::1"} {
-		if checker.Allow(ingress.ListenerDirect, netip.MustParseAddr(denyIP)) {
-			t.Fatalf("expected external/fake IP %s denied on direct", denyIP)
-		}
-	}
-
-	// 3. 全局 IPv6 前缀变化后，旧前缀拒绝、新前缀放行
-	mu.Lock()
-	prefixes = []netip.Prefix{netip.MustParsePrefix("2001:db8:200::/64")}
-	mu.Unlock()
-	if checker.Allow(ingress.ListenerDirect, netip.MustParseAddr("2001:db8:100::42")) {
-		t.Fatalf("expected old global IPv6 prefix to be denied after prefix change")
-	}
-	if !checker.Allow(ingress.ListenerDirect, netip.MustParseAddr("2001:db8:200::42")) {
-		t.Fatalf("expected new global IPv6 prefix to be allowed after prefix change")
-	}
-
-	// 4. frp 监听即使声称私网/回环 IP 也一律拒绝（端到端验证 HTTP 403）
+	// 端到端验证 lan_only 统一复用 netx.CheckDirectLANPeer：
+	// 本机回环地址（127.0.0.1）与 frp 监听（即便 PROXY 头声称私网地址）一律返回 403 Forbidden。
 	env, _ := setupIngressTestEnv(t, "0.0.0.0:8090")
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("lan-secret"))
@@ -518,13 +498,13 @@ func TestIngressLANOnlyAllCases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// direct 从 127.0.0.1 访问 -> 200 OK
+	// direct 从回环 127.0.0.1 访问 -> 与 /sub 一致，回环/本机地址不再视为局域网对端，返回 403 Forbidden。
 	respDirect, _, _, err := env.doTLSRequest(t, env.directAddr, "lan.example.com", "lan.example.com", "/", nil, pool, nil)
-	if err != nil || respDirect.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on direct loopback for lan_only, got err=%v resp=%v", err, respDirect)
+	if err != nil || respDirect.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden on direct loopback for lan_only, got err=%v resp=%v", err, respDirect)
 	}
 
-	// frp 即使 PROXY 头声称 192.168.1.5 -> 必须返回 403 Forbidden
+	// frp 即使 PROXY 头声称 192.168.1.5 -> 必须返回 403 Forbidden。
 	lanProxyHdr := []byte("PROXY TCP4 192.168.1.5 127.0.0.1 12345 18443\r\n")
 	respFRP, _, _, err := env.doTLSRequest(t, env.frpAddr, "lan.example.com", "lan.example.com", "/", nil, pool, lanProxyHdr)
 	if err != nil || respFRP.StatusCode != http.StatusForbidden {
@@ -777,7 +757,7 @@ func TestIngressBasicAuthHMACCacheAndInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	netMgr := netx.NewManager(netx.Config{})
+	netMgr := netx.NewManager(netx.Config{Sys: staticIngressTestSysNet{}})
 
 	var clockMu sync.Mutex
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)

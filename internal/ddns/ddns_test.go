@@ -112,6 +112,7 @@ func setupDDNSTestEnv(t *testing.T, enableFake bool, authDNSAddr string) *ddnsTe
 	netMgr := netx.NewManager(netx.Config{
 		Sys:              sys,
 		OverrideSourceV4: netip.MustParseAddr("127.0.0.1"),
+		DNSUpstreams:     []string{"127.0.0.1:1"},
 	})
 	reg := provider.NewRegistry(provider.RegistryConfig{
 		NetMgr:     netMgr,
@@ -881,7 +882,7 @@ func TestValidateProviderFailureAuditRedacted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	netMgr := netx.NewManager(netx.Config{})
+	netMgr := netx.NewManager(netx.Config{DNSUpstreams: []string{"127.0.0.1:1"}})
 	reg := provider.NewRegistry(provider.RegistryConfig{
 		NetMgr:         netMgr,
 		CloudflareBase: cfSrv.URL,

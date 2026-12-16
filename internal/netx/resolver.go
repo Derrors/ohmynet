@@ -609,6 +609,8 @@ func (r *Resolver) exchangeProto(ctx context.Context, proto, serverAddr string, 
 	var rawConn net.Conn
 	if r.dialContext != nil {
 		rawConn, err = r.dialContext(dialCtx, network, serverAddr, localAddr)
+	} else if guardErr := checkOutboundDialGuard(network, serverAddr); guardErr != nil {
+		err = guardErr
 	} else {
 		rawConn, err = dialer.DialContext(dialCtx, network, serverAddr)
 	}
@@ -666,6 +668,9 @@ func (r *Resolver) exchangeProto(ctx context.Context, proto, serverAddr string, 
 // ProbeSystemDNS 仅用于网络诊断检测「系统解析器是否被 fake-ip 劫持」（同时探测 IPv4 与 IPv6）。
 // 隔离在 internal/netx 包内，确保 netdiag 与 ddns 业务代码绝不直接调用系统默认解析器。
 func ProbeSystemDNS(ctx context.Context, host string) ([]netip.Addr, bool, error) {
+	if err := checkOutboundDialGuard("system-dns", strings.TrimSpace(host)); err != nil {
+		return nil, false, err
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 

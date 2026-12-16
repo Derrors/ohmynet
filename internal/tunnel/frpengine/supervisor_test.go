@@ -1074,6 +1074,7 @@ func TestObservedConnectorCancelDuringOpenIsRaceFree(t *testing.T) {
 	if err := common.Complete(); err != nil {
 		t.Fatalf("common.Complete: %v", err)
 	}
+	common.Transport.ProxyURL = ""
 	if common.Transport.TCPMux == nil || !*common.Transport.TCPMux {
 		t.Fatalf("expected TCPMux enabled after Complete")
 	}

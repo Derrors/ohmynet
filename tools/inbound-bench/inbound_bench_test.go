@@ -64,10 +64,11 @@ func TestIngressCounterHTTPAndWebSocketAccuracy(t *testing.T) {
 	stats := &RouteStats{}
 	proxySrv := httptest.NewServer(WrapIngressHandler(stats, rp))
 	defer proxySrv.Close()
+	cli := proxySrv.Client()
 
 	// 1. POST 200 echo (4096 B in, 4096 B out)
 	payload := bytes.Repeat([]byte("A"), 4096)
-	resp, err := http.Post(proxySrv.URL+"/echo", "application/octet-stream", bytes.NewReader(payload))
+	resp, err := cli.Post(proxySrv.URL+"/echo", "application/octet-stream", bytes.NewReader(payload))
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /echo failed: err=%v resp=%v", err, resp)
 	}
@@ -78,14 +79,14 @@ func TestIngressCounterHTTPAndWebSocketAccuracy(t *testing.T) {
 	}
 
 	// 2. 404 & 502 status classification
-	r404, err := http.Get(proxySrv.URL + "/missing")
+	r404, err := cli.Get(proxySrv.URL + "/missing")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _ = io.ReadAll(r404.Body)
 	_ = r404.Body.Close()
 
-	r502, err := http.Get(proxySrv.URL + "/fail")
+	r502, err := cli.Get(proxySrv.URL + "/fail")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +108,7 @@ func TestIngressCounterHTTPAndWebSocketAccuracy(t *testing.T) {
 	wsURL := "ws" + proxySrv.URL[len("http"):] + "/ws"
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	wsConn, _, err := websocket.Dial(ctx, wsURL, nil)
+	wsConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPClient: cli})
 	if err != nil {
 		t.Fatalf("ws dial: %v", err)
 	}
@@ -250,6 +251,11 @@ func TestFRPCAndFRPSInboundAccountingPrototype(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
+	// 清除代理环境变量并清空 frpc ProxyURL，避免 frp ClientCommonConfig.Complete() 读取宿主机代理配置。
+	for _, envKey := range []string{"http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"} {
+		t.Setenv(envKey, "")
+	}
+
 	// 3. 启动内嵌 frpc 并配置带 Annotations["ohmynet.server_id"] 的 TCP 代理
 	const (
 		serverID  = "srv-proto-1"
@@ -262,6 +268,7 @@ func TestFRPCAndFRPSInboundAccountingPrototype(t *testing.T) {
 	cliCfg.Auth.Token = "m6d-proto-test-token"
 	cliCfg.Transport.TLS.Enable = new(bool) // false，简化本地环回原型
 	cliCfg.Complete()
+	cliCfg.Transport.ProxyURL = ""
 
 	pxyCfg := &v1.TCPProxyConfig{}
 	pxyCfg.Name = proxyName

@@ -18,6 +18,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
@@ -42,7 +43,12 @@ type SecretStore interface {
 	Update(ctx context.Context, actor, ip, id string, in secret.UpdateInput) (*secret.Metadata, error)
 	Delete(ctx context.Context, actor, ip, id string) error
 	Get(ctx context.Context, id string) (*secret.Metadata, error)
+	List(ctx context.Context) ([]secret.Metadata, error)
 	Resolve(ctx context.Context, id string) (string, error)
+}
+
+func agentSystemOwner(agentID string) string {
+	return "agent:" + strings.TrimSpace(agentID)
 }
 
 // MihomoOwnerSyncer 定义 agent 同步 mihomo TUN 排除（agent:<id>）的最小接口（D7）。
@@ -130,10 +136,14 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if resolveInt <= 0 {
 		resolveInt = DefaultResolveInterval
 	}
+	client := NewClient(cfg.NetMgr)
+	if cfg.ResolveHostFunc != nil {
+		client.SetResolveHostFunc(cfg.ResolveHostFunc)
+	}
 	return &Service{
 		app:             cfg.App,
 		netMgr:          cfg.NetMgr,
-		client:          NewClient(cfg.NetMgr),
+		client:          client,
 		secrets:         cfg.Secrets,
 		snapshots:       cfg.Snapshots,
 		executor:        cfg.Executor,
@@ -225,21 +235,25 @@ func (s *Service) CheckSecretReferences(_ context.Context, secretID string) ([]s
 		return nil, nil
 	}
 	var refs []string
-	if recs, err := s.app.FindAllRecords(migrations.CollectionAgents, dbx.Or(
+	recs, err := s.app.FindAllRecords(migrations.CollectionAgents, dbx.Or(
 		dbx.HashExp{"token": cleanID},
 		dbx.HashExp{"pending_token": cleanID},
-	)); err == nil {
-		for _, r := range recs {
-			refs = append(refs, fmt.Sprintf("agent:%s", r.GetString("name")))
-		}
+	))
+	if err != nil {
+		return nil, fmt.Errorf("check %s secret references: %w", migrations.CollectionAgents, err)
 	}
-	if cfgRecs, err := s.app.FindAllRecords(migrations.CollectionAgentFRPSConfigs, dbx.Or(
+	for _, r := range recs {
+		refs = append(refs, fmt.Sprintf("agent:%s", r.GetString("name")))
+	}
+	cfgRecs, err := s.app.FindAllRecords(migrations.CollectionAgentFRPSConfigs, dbx.Or(
 		dbx.HashExp{"auth_token": cleanID},
 		dbx.HashExp{"applied_auth_token": cleanID},
-	)); err == nil {
-		for _, r := range cfgRecs {
-			refs = append(refs, fmt.Sprintf("agent_frps_config:%s", r.GetString("agent")))
-		}
+	))
+	if err != nil {
+		return nil, fmt.Errorf("check %s secret references: %w", migrations.CollectionAgentFRPSConfigs, err)
+	}
+	for _, r := range cfgRecs {
+		refs = append(refs, fmt.Sprintf("agent_frps_config:%s", r.GetString("agent")))
 	}
 	return refs, nil
 }
@@ -452,9 +466,10 @@ func sanitizeError(err error) string {
 	if err == nil {
 		return ""
 	}
-	s := strings.TrimSpace(err.Error())
-	if len(s) > 512 {
-		return s[:512]
+	s := strings.TrimSpace(redact.TextWithKey(nil, err.Error()))
+	runes := []rune(s)
+	if len(runes) > 512 {
+		return string(runes[:512])
 	}
 	return s
 }
@@ -471,10 +486,11 @@ func sanitizeSecretNamePart(s string) string {
 			break
 		}
 	}
-	if b.Len() == 0 {
+	trimmed := strings.Trim(b.String(), "-")
+	if trimmed == "" {
 		return "vps"
 	}
-	return strings.Trim(b.String(), "-")
+	return trimmed
 }
 
 func shortRandHex(nBytes int) string {
@@ -485,11 +501,4 @@ func shortRandHex(nBytes int) string {
 
 func randomPlanID() string {
 	return "agp_" + shortRandHex(8)
-}
-
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	_ = s.audit.Record(ctx, ev)
 }

@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"context"
 	"log/slog"
 	"time"
 
@@ -88,16 +87,4 @@ func (s *Service) RegisteredTools() []ToolDescriptor {
 		out = append(out, t.descriptor)
 	}
 	return out
-}
-
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	if ev.Time.IsZero() {
-		ev.Time = s.now().UTC()
-	}
-	if err := s.audit.Record(ctx, ev); err != nil {
-		s.logger.Warn("failed to record mcp audit log", "action", ev.Action, "error", err)
-	}
 }

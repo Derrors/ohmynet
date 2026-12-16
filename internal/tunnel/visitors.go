@@ -55,7 +55,6 @@ func (s *Service) CreateVisitor(ctx context.Context, actor, ip, serverID string,
 	rec := core.NewRecord(col)
 	rec.Set("server", srv.Id)
 	applyVisitorFields(rec, norm, enabled)
-	rec.Set("owned_by", "")
 
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		if err := ensureUniqueVisitorNameTx(txApp, srv.Id, norm.Name, ""); err != nil {
@@ -73,7 +72,7 @@ func (s *Service) CreateVisitor(ctx context.Context, actor, ip, serverID string,
 		s.engine.RequestReload(srv.Id)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.visitor.create",
 		Target: rec.Id,
@@ -129,7 +128,7 @@ func (s *Service) UpdateVisitor(ctx context.Context, actor, ip, id string, in Vi
 		s.engine.RequestReload(serverID)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.visitor.update",
 		Target: rec.Id,
@@ -146,14 +145,11 @@ func (s *Service) UpdateVisitor(ctx context.Context, actor, ip, id string, in Vi
 	return &dto, nil
 }
 
-// DeleteVisitor 删除单条访问者（受 owned_by 保护）并级联清理不再被引用的关联密钥。
+// DeleteVisitor 删除单条访问者并级联清理不再被引用的关联密钥。
 func (s *Service) DeleteVisitor(ctx context.Context, actor, ip, id string) error {
 	rec, err := s.findVisitorRecord(id)
 	if err != nil {
 		return err
-	}
-	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
-		return fmt.Errorf("%w: owned by %q", ErrOwnedByReadOnly, owner)
 	}
 	serverID := rec.GetString("server")
 	name := rec.GetString("name")
@@ -170,7 +166,7 @@ func (s *Service) DeleteVisitor(ctx context.Context, actor, ip, id string) error
 		s.engine.RequestReload(serverID)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.visitor.delete",
 		Target: rec.Id,
@@ -229,7 +225,7 @@ func (s *Service) BatchSetVisitorsEnabled(ctx context.Context, actor, ip string,
 		}
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.visitor.batch_enable",
 		Target: fmt.Sprintf("count:%d", updated),
@@ -386,7 +382,6 @@ func (s *Service) recordToVisitorDTO(r *core.Record) VisitorDTO {
 		Transport:         decodeJSONMap(r, "transport"),
 		Description:       r.GetString("description"),
 		Enabled:           r.GetBool("enabled"),
-		OwnedBy:           r.GetString("owned_by"),
 		UnsupportedReason: visitorUnsupportedReason(r.GetString("visitor_type"), r.GetString("bind_addr")),
 		Created:           r.GetString("created"),
 		Updated:           r.GetString("updated"),

@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/Derrors/ohmynet/internal/core/httperr"
+
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
@@ -24,7 +26,7 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 func (s *Service) handleStatus(e *core.RequestEvent) error {
 	initialized, err := s.IsInitialized(e.Request.Context())
 	if err != nil {
-		return e.InternalServerError("failed to check initialization status", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{
 		"initialized": initialized,
@@ -58,7 +60,7 @@ func (s *Service) handleSetup(e *core.RequestEvent) error {
 		case errors.Is(err, ErrInvalidInput):
 			return e.BadRequestError(err.Error(), nil)
 		default:
-			return e.InternalServerError("failed to initialize administrator", nil)
+			return httperr.WriteInternal(e, s.logger, err)
 		}
 	}
 	return e.JSON(http.StatusCreated, res)
@@ -89,7 +91,7 @@ func (s *Service) handleLogin(e *core.RequestEvent) error {
 		case errors.Is(err, ErrInvalidCredentials):
 			return e.UnauthorizedError(ErrInvalidCredentials.Error(), nil)
 		default:
-			return e.InternalServerError("login failed", nil)
+			return httperr.WriteInternal(e, s.logger, err)
 		}
 	}
 
@@ -98,7 +100,7 @@ func (s *Service) handleLogin(e *core.RequestEvent) error {
 
 func (s *Service) handleLogout(e *core.RequestEvent) error {
 	if err := s.Logout(e.Request.Context(), e.Auth, e.RealIP()); err != nil {
-		return e.InternalServerError("failed to logout", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.NoContent(http.StatusNoContent)
 }

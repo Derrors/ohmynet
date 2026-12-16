@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/migrations"
 
@@ -114,12 +115,12 @@ func (s *Service) CreateAccount(ctx context.Context, actor, ip string, in Accoun
 	}
 	regURI, err := regFn(ctx, dirURL, email, caBundle, privKey)
 	if err != nil {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "acme.account.create",
 			Target: dirURL,
 			Result: audit.ResultError,
-			Detail: map[string]any{"ca": ca, "email": email, "error": err.Error()},
+			Detail: map[string]any{"ca": ca, "email": email, "error": redact.TextWithKey(nil, err.Error())},
 			IP:     ip,
 		})
 		return nil, fmt.Errorf("register ACME account with CA: %w", err)
@@ -152,7 +153,7 @@ func (s *Service) CreateAccount(ctx context.Context, actor, ip string, in Accoun
 	}
 
 	dto := recordToAccountDTO(rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "acme.account.create",
 		Target: dto.ID,
@@ -201,7 +202,7 @@ func (s *Service) DeleteAccount(ctx context.Context, actor, ip, id string) error
 	if keyID != "" {
 		_ = s.secrets.Delete(ctx, actor, ip, keyID)
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "acme.account.delete",
 		Target: id,

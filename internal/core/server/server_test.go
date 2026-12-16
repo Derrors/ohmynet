@@ -41,7 +41,9 @@ func setupServerTestEnv(t *testing.T) (core.App, *server.Services, http.Handler)
 	if err != nil {
 		t.Fatalf("load key: %v", err)
 	}
-	svcs, err := server.NewServices(app, mk, nil)
+	svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{
+		SysNet: staticMCPTestSysNet{},
+	})
 	if err != nil {
 		t.Fatalf("new services: %v", err)
 	}
@@ -167,7 +169,7 @@ func TestHealthReportsMasterKeyMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := server.NewServices(app, mk1, nil); err != nil {
+	if _, err := server.NewServicesWithOptions(app, mk1, nil, server.ServiceOptions{SysNet: staticMCPTestSysNet{}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -181,7 +183,7 @@ func TestHealthReportsMasterKeyMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svcs2, err := server.NewServices(app, mk2, nil)
+	svcs2, err := server.NewServicesWithOptions(app, mk2, nil, server.ServiceOptions{SysNet: staticMCPTestSysNet{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +314,9 @@ func TestCORSDisabledByDefaultAndExplicitOriginsWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svcs, err := server.NewServices(app, mk, nil)
+	svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{
+		SysNet: staticMCPTestSysNet{},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -394,7 +398,7 @@ func TestM1RoutesRegisteredAndFakeProviderVisibility(t *testing.T) {
 	}
 
 	// 1. 默认配置：fake_provider_enabled 必须为 false，且未登录访问 netdiag/ddns 均返回 401。
-	svcsDefault, err := server.NewServices(app, mk, nil)
+	svcsDefault, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{SysNet: staticMCPTestSysNet{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +426,7 @@ func TestM1RoutesRegisteredAndFakeProviderVisibility(t *testing.T) {
 	}
 
 	// 2. 启用 EnableFakeDNS 后，meta 暴露 fake 服务商。
-	svcsDev, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{EnableFakeDNS: true})
+	svcsDev, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{EnableFakeDNS: true, SysNet: staticMCPTestSysNet{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -953,6 +957,7 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 
 	svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{
 		DataRootDir: rootDir,
+		SysNet:      staticMCPTestSysNet{},
 	})
 	if err != nil {
 		t.Fatal(err)

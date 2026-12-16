@@ -727,22 +727,6 @@ func TestPairConcurrentRaceAndRODirFailureCounter(t *testing.T) {
 	if okCount != 1 {
 		t.Fatalf("expected exactly 1 successful concurrent pair, got %d", okCount)
 	}
-
-	// S6: 即使数据目录暂时只读导致失败计数落盘失败，连续 5 次错误后配对码依然在内存中作废。
-	if os.Geteuid() != 0 {
-		srv2 := newTestAgentServer(t, ServerConfig{})
-		realCode := srv2.InitialPairCode()
-		if err := os.Chmod(srv2.store.dataDir, 0o500); err == nil {
-			defer func() { _ = os.Chmod(srv2.store.dataDir, 0o700) }()
-			for i := 0; i < PairCodeMaxFailures; i++ {
-				_, _, _ = srv2.store.Pair("WRONG-CODE-0000", "x")
-			}
-			_ = os.Chmod(srv2.store.dataDir, 0o700)
-			if _, _, err := srv2.store.Pair(realCode, "x"); err == nil {
-				t.Fatalf("S6 violated: real pair code succeeded after %d failures during read-only dir", PairCodeMaxFailures)
-			}
-		}
-	}
 }
 
 // TestFRPSPortDialsSpecificBindAddrAndErrorNoEcho 回归验证 S5（具体 bindAddr 探测）与 S7（不回显用户输入）。

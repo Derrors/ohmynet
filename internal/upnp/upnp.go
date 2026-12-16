@@ -46,6 +46,8 @@ var allowedReadOnlySOAPActions = map[string]struct{}{
 var (
 	// ErrActionNotAllowed 表示尝试调用白名单之外的 UPnP SOAP 动作。
 	ErrActionNotAllowed = errors.New("upnp soap action is not in the read-only whitelist")
+	// ErrServiceTypeNotAllowed 表示尝试调用受支持 IGD 服务类型白名单之外的 serviceType。
+	ErrServiceTypeNotAllowed = errors.New("upnp service type is not supported")
 	// ErrIGDNotFound 表示局域网内未发现可信的 UPnP IGD 路由器。
 	ErrIGDNotFound = errors.New("no trusted UPnP IGD router discovered")
 	// ErrUntrustedSSDPOrigin 表示 SSDP LOCATION 不满足 IP 字面量、发送方一致或同子网安全校验。
@@ -694,29 +696,37 @@ func (c *ReadOnlyUPnPClient) CallReadOnlySOAP(
 	if !IsAllowedReadOnlySOAPAction(action) {
 		return nil, fmt.Errorf("%w: %q", ErrActionNotAllowed, action)
 	}
+	cleanServiceType := strings.TrimSpace(serviceType)
+	if !IsSupportedIGDServiceType(cleanServiceType) {
+		return nil, fmt.Errorf("%w: %q", ErrServiceTypeNotAllowed, serviceType)
+	}
 	if httpClient == nil {
 		httpClient = c.newHTTPClient(netip.Addr{})
 	}
 
-	soapAction := fmt.Sprintf(`"%s#%s"`, serviceType, action)
+	soapAction := fmt.Sprintf(`"%s#%s"`, cleanServiceType, action)
+	var escapedST bytes.Buffer
+	if err := xml.EscapeText(&escapedST, []byte(cleanServiceType)); err != nil {
+		return nil, fmt.Errorf("escape upnp serviceType: %w", err)
+	}
 	envelope := fmt.Sprintf(
 		`<?xml version="1.0" encoding="utf-8"?>`+
 			`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">`+
 			`<s:Body><u:%s xmlns:u="%s"/></s:Body></s:Envelope>`,
-		action, serviceType,
+		action, escapedST.String(),
 	)
 
-	c.logger.Info("upnp read-only soap call",
+	c.logger.Debug("upnp read-only soap call",
 		"action", action,
 		"soap_action", soapAction,
-		"service_type", serviceType,
+		"service_type", cleanServiceType,
 		"control_url", controlURL,
 	)
 	if c.onSOAPCall != nil {
 		c.onSOAPCall(SOAPCallLog{
 			Action:      action,
 			SOAPAction:  soapAction,
-			ServiceType: serviceType,
+			ServiceType: cleanServiceType,
 			ControlURL:  controlURL,
 		})
 	}
@@ -798,7 +808,7 @@ func parseIGDDescription(data []byte) (*igdDescription, error) {
 			if ctrl == "" {
 				continue
 			}
-			if strings.Contains(st, ":WANIPConnection:") || strings.Contains(st, ":WANPPPConnection:") {
+			if IsSupportedIGDServiceType(st) {
 				out.ServiceType = st
 				out.ControlURL = ctrl
 				return

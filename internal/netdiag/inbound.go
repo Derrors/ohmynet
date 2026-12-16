@@ -705,7 +705,7 @@ func (s *Service) RunCandidatePortCheck(ctx context.Context, actor, ip string, i
 	s.persistCandidatePortsToLatestReport(report)
 
 	if s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "netdiag.inbound.candidate_ports",
 			Target: selected.ID,
@@ -773,7 +773,7 @@ func (s *Service) RunInboundPortProbe(ctx context.Context, actor, ip string, in 
 	}
 	res := resp.Results[0]
 	if s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "netdiag.inbound.probe",
 			Target: selected.ID,

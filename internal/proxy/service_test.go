@@ -75,6 +75,8 @@ type stubConfigBridge struct {
 	snapshotBodies map[string]proxy.ConfigSnapshotBundle
 	directRules    []proxy.ManagedDirectRule
 	applyCount     int
+	readFullCalls  int
+	readSHACalls   int
 	failApplyErr   error
 }
 
@@ -86,6 +88,7 @@ func (b *stubConfigBridge) shaHex(raw []byte) string {
 func (b *stubConfigBridge) ReadConfigAndProviders(_ context.Context, _ string) ([]byte, string, map[string][]byte, map[string]string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.readFullCalls++
 	cfg, err := os.ReadFile(b.configPath)
 	if err != nil {
 		return nil, "", nil, nil, err
@@ -105,6 +108,42 @@ func (b *stubConfigBridge) ReadConfigAndProviders(_ context.Context, _ string) (
 		}
 	}
 	return cfg, b.shaHex(cfg), provs, shas, nil
+}
+
+func (b *stubConfigBridge) ReadConfigAndProviderSHAs(_ context.Context, _ string) (string, map[string]string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.readSHACalls++
+	cfg, err := os.ReadFile(b.configPath)
+	if err != nil {
+		return "", nil, err
+	}
+	shas := map[string]string{}
+	if ents, err := os.ReadDir(b.providerDir); err == nil {
+		for _, e := range ents {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {
+				continue
+			}
+			raw, rErr := os.ReadFile(filepath.Join(b.providerDir, e.Name()))
+			if rErr == nil {
+				shas[e.Name()] = b.shaHex(raw)
+			}
+		}
+	}
+	return b.shaHex(cfg), shas, nil
+}
+
+func (b *stubConfigBridge) resetReadCounts() {
+	b.mu.Lock()
+	b.readFullCalls = 0
+	b.readSHACalls = 0
+	b.mu.Unlock()
+}
+
+func (b *stubConfigBridge) readCounts() (full, shaOnly int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.readFullCalls, b.readSHACalls
 }
 
 func (b *stubConfigBridge) ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sectionPresent map[string]bool) ([]byte, string, error) {

@@ -11,6 +11,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
@@ -331,7 +332,7 @@ func (s *Service) runApplyJob(
 		s.finalizeJobRecord(jobID, JobStatusFailed, res, recoveryState, errMsg, finishedAt)
 		auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer auditCancel()
-		s.recordAudit(auditCtx, audit.Event{
+		audit.RecordOrWarn(auditCtx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "exposure." + pending.action,
 			Target: exposureID,
@@ -458,7 +459,7 @@ func (s *Service) runApplyJob(
 	if deleteRecordErr != nil {
 		errText := truncateErr("managed resources removed, but failed to delete exposure record: " + deleteRecordErr.Error())
 		s.finalizeJobRecord(jobID, JobStatusFailed, res, "", errText, finishedAt)
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "exposure." + pending.action,
 			Target: exposureID,
@@ -496,7 +497,7 @@ func (s *Service) runApplyJob(
 	if mihomoSyncNote != "" {
 		auditDetail["mihomo_sync_warn"] = mihomoSyncNote
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "exposure." + pending.action,
 		Target: exposureID,
@@ -838,8 +839,7 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 	canCompensate := contraction || ((action == PlanActionApply || action == PlanActionEnable) && wasNeverLive)
 
 	// 每个 Exposure 使用独立超时上下文，避免单个缓慢外部请求耗尽其他 Exposure 的恢复预算。
-	expTimeout := s.getStartupRecoveryTimeout()
-	expCtx, expCancel := context.WithTimeout(lifeCtx, expTimeout)
+	expCtx, expCancel := s.newStartupRecoveryExpContext(lifeCtx)
 	defer expCancel()
 
 	auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(lifeCtx), 5*time.Second)
@@ -874,7 +874,7 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 					Code:   "exposure.port_mapping_disabled_manual_teardown",
 				})
 				recordRecoveryOutcome(JobStatusFailed, compRes, RecoveryStateManualReconcile, pmDisabledMsg, pmDisabledMsg)
-				s.recordAudit(auditCtx, audit.Event{
+				audit.RecordOrWarn(auditCtx, s.audit, s.logger, audit.Event{
 					Actor:  audit.SystemActor(ModuleName),
 					Action: "exposure.startup_recover",
 					Target: expRec.Id,
@@ -913,7 +913,7 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 				Code:   "exposure.interrupted_compensation_failed",
 			})
 			recordRecoveryOutcome(JobStatusFailed, compRes, failState, errMsg, errMsg)
-			s.recordAudit(auditCtx, audit.Event{
+			audit.RecordOrWarn(auditCtx, s.audit, s.logger, audit.Event{
 				Actor:  audit.SystemActor(ModuleName),
 				Action: "exposure.startup_recover",
 				Target: expRec.Id,
@@ -967,7 +967,7 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 		}
 
 		recordRecoveryOutcome(JobStatusSucceeded, compRes, RecoveryStateCompensated, compMsg, "")
-		s.recordAudit(auditCtx, audit.Event{
+		audit.RecordOrWarn(auditCtx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "exposure.startup_recover",
 			Target: expRec.Id,
@@ -1000,7 +1000,7 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 		}},
 	}
 	recordRecoveryOutcome(JobStatusFailed, manualRes, RecoveryStateManualReconcile, manualMsg, manualMsg)
-	s.recordAudit(auditCtx, audit.Event{
+	audit.RecordOrWarn(auditCtx, s.audit, s.logger, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),
 		Action: "exposure.startup_recover",
 		Target: expRec.Id,
@@ -1086,9 +1086,10 @@ func clonePlan(p *reconcile.Plan) *reconcile.Plan {
 }
 
 func truncateErr(msg string) string {
-	trimmed := strings.TrimSpace(msg)
-	if len(trimmed) > 3800 {
-		return trimmed[:3800] + "..."
+	trimmed := strings.TrimSpace(redact.TextWithKey(nil, msg))
+	runes := []rune(trimmed)
+	if len(runes) > 3800 {
+		return string(runes[:3800]) + "..."
 	}
 	return trimmed
 }
@@ -1111,7 +1112,7 @@ func extractMihomoSyncError(res *managedspec.OwnerSyncResult, err error) string 
 			}
 		}
 	}
-	return strings.Join(parts, "; ")
+	return redact.TextWithKey(nil, strings.Join(parts, "; "))
 }
 
 // RetryMihomoSync 单独重试该 Exposure 的 mihomo OwnerSync（不重建或重跑 Exposure 聚合 Plan，M3d M3）。
@@ -1162,7 +1163,7 @@ func (s *Service) RetryMihomoSync(ctx context.Context, actor, ip, exposureID str
 		auditRes = audit.ResultError
 		auditDetail["error"] = syncErrMsg
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "exposure.mihomo_sync",
 		Target: expRec.Id,

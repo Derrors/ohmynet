@@ -101,12 +101,21 @@ type RouteInput struct {
 	Enabled               *bool  `json:"enabled,omitempty"`
 }
 
-// StatusResponse 返回监听器运行状态、证书数量与路由总数。
+// FallbackUplinkWarning 描述出口选择走了容器/LXC 上联口回退时的 lan_only 边界告警。
+type FallbackUplinkWarning struct {
+	Code       string `json:"code"`        // fallback_uplink_veth | fallback_uplink_l2_virtual
+	UplinkKind string `json:"uplink_kind"` // veth | macvlan | ipvlan
+	Interface  string `json:"interface,omitempty"`
+	Message    string `json:"message"`
+}
+
+// StatusResponse 返回监听器运行状态、证书数量、路由总数与容器回退告警（如有）。
 type StatusResponse struct {
-	Settings    Settings         `json:"settings"`
-	Listeners   []ListenerStatus `json:"listeners"`
-	LoadedCerts int              `json:"loaded_certs"`
-	RouteCount  int              `json:"route_count"`
+	Settings              Settings               `json:"settings"`
+	Listeners             []ListenerStatus       `json:"listeners"`
+	LoadedCerts           int                    `json:"loaded_certs"`
+	RouteCount            int                    `json:"route_count"`
+	FallbackUplinkWarning *FallbackUplinkWarning `json:"fallback_uplink_warning,omitempty"`
 }
 
 // NormalizeRouteHostname 校验并规范化路由域名（精确域名或单层通配符 *.example.com）。

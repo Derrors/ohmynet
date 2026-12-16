@@ -102,7 +102,7 @@ func (s *Service) UpdatePortMappingSettings(ctx context.Context, actor, ip strin
 	}
 
 	if s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "device.port_mapping.settings.update",
 			Target: PortMappingSettingsKey,

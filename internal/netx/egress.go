@@ -10,20 +10,21 @@ import (
 
 // EgressInfo 描述选定的物理出口网卡及其 IPv4/IPv6 源地址与网关信息。
 type EgressInfo struct {
-	Interface        string       `json:"interface"`
-	LinkIndex        int          `json:"link_index"`
-	FallbackUplink   bool         `json:"fallback_uplink,omitempty"`
-	FallbackGateways []netip.Addr `json:"fallback_gateways,omitempty"`
-	IPv4             netip.Addr   `json:"ipv4,omitempty"`
-	IPv4Prefix       int          `json:"ipv4_prefix,omitempty"`
-	GatewayV4        netip.Addr   `json:"gateway_v4,omitempty"`
-	IPv6             netip.Addr   `json:"ipv6,omitempty"`
-	IPv6Prefix       int          `json:"ipv6_prefix,omitempty"`
-	IPv6LinkLocal    netip.Addr   `json:"ipv6_link_local,omitempty"`
-	GatewayV6        netip.Addr   `json:"gateway_v6,omitempty"`
-	IPv6Addrs        []IPAddrInfo `json:"ipv6_addrs,omitempty"`
-	AllIPv4          []IPAddrInfo `json:"all_ipv4,omitempty"`
-	HardwareMAC      string       `json:"hardware_mac,omitempty"`
+	Interface          string       `json:"interface"`
+	LinkIndex          int          `json:"link_index"`
+	FallbackUplink     bool         `json:"fallback_uplink,omitempty"`
+	FallbackUplinkKind string       `json:"fallback_uplink_kind,omitempty"`
+	FallbackGateways   []netip.Addr `json:"fallback_gateways,omitempty"`
+	IPv4               netip.Addr   `json:"ipv4,omitempty"`
+	IPv4Prefix         int          `json:"ipv4_prefix,omitempty"`
+	GatewayV4          netip.Addr   `json:"gateway_v4,omitempty"`
+	IPv6               netip.Addr   `json:"ipv6,omitempty"`
+	IPv6Prefix         int          `json:"ipv6_prefix,omitempty"`
+	IPv6LinkLocal      netip.Addr   `json:"ipv6_link_local,omitempty"`
+	GatewayV6          netip.Addr   `json:"gateway_v6,omitempty"`
+	IPv6Addrs          []IPAddrInfo `json:"ipv6_addrs,omitempty"`
+	AllIPv4            []IPAddrInfo `json:"all_ipv4,omitempty"`
+	HardwareMAC        string       `json:"hardware_mac,omitempty"`
 }
 
 // tunnelOrAlwaysVirtualLinkTypes 集中维护在任何场景下均不得视为物理网卡的隧道/纯虚拟 netlink 类型，
@@ -262,6 +263,9 @@ func SelectPhysicalEgress(sys SysNet) (*EgressInfo, error) {
 		LinkIndex:      egressLink.Index,
 		FallbackUplink: fallbackUplink,
 		HardwareMAC:    egressLink.HardwareAddr,
+	}
+	if fallbackUplink {
+		info.FallbackUplinkKind = strings.ToLower(strings.TrimSpace(egressLink.Type))
 	}
 	if hasV4 && v4Route.Gw.IsValid() {
 		info.GatewayV4 = v4Route.Gw

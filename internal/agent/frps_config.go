@@ -41,7 +41,7 @@ func (s *Service) SaveDesiredFRPSConfig(ctx context.Context, actor, ip, agentID 
 		return nil, err
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "agent.frps_config.save",
 		Target: agentID,

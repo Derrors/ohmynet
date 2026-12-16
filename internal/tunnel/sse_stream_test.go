@@ -87,7 +87,9 @@ func TestTunnelLogSSEOutlivesServerWriteTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := (&http.Client{}).Do(req)
+	sseClient := &http.Client{Transport: &http.Transport{}}
+	defer sseClient.CloseIdleConnections()
+	resp, err := sseClient.Do(req)
 	if err != nil {
 		t.Fatalf("open SSE stream: %v", err)
 	}

@@ -3,12 +3,10 @@
 package netx
 
 import (
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/vishvananda/netlink"
@@ -16,39 +14,11 @@ import (
 )
 
 // LinuxSysNet 基于 netlink、/sys/class/net 与 /proc/net/if_inet6 读取真实宿主机网络信息。
-type LinuxSysNet struct {
-	sysNetRoot string
-}
+type LinuxSysNet struct{}
 
 // NewLinuxSysNet 创建 Linux 系统网络读取实现。
 func NewLinuxSysNet() *LinuxSysNet {
 	return &LinuxSysNet{}
-}
-
-// NewLinuxSysNetWithRoot 创建指定 sysfs 根目录的 LinuxSysNet（主要用于测试覆盖 sysfs 拓扑与不可读路径）。
-func NewLinuxSysNetWithRoot(sysNetRoot string) *LinuxSysNet {
-	return &LinuxSysNet{sysNetRoot: strings.TrimSpace(sysNetRoot)}
-}
-
-func (l *LinuxSysNet) sysRoot() string {
-	if l != nil && strings.TrimSpace(l.sysNetRoot) != "" {
-		return l.sysNetRoot
-	}
-	return "/sys/class/net"
-}
-
-func isTUNInterface(sysNetRoot string, link netlink.Link) bool {
-	if link == nil {
-		return false
-	}
-	name := link.Attrs().Name
-	if name != "" {
-		if _, err := os.Stat(filepath.Join(sysNetRoot, name, "tun_flags")); err == nil {
-			return true
-		}
-	}
-	t := strings.ToLower(link.Type())
-	return t == "tun" || t == "tuntap"
 }
 
 // Links 读取全部网络接口及其 TUN、硬件设备与网桥/下层拓扑标识。
@@ -60,43 +30,20 @@ func (l *LinuxSysNet) Links() ([]LinkInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list links: %w", err)
 	}
-	sysRoot := l.sysRoot()
-	rootEntries, rootErr := os.ReadDir(sysRoot)
-	sysfsUnavailable := rootErr != nil || len(rootEntries) == 0
-
-	out := make([]LinkInfo, 0, len(links))
+	raw := make([]LinkInfo, 0, len(links))
 	for _, lk := range links {
 		attrs := lk.Attrs()
-		item := LinkInfo{
+		raw = append(raw, LinkInfo{
 			Index:        attrs.Index,
 			Name:         attrs.Name,
 			Type:         lk.Type(),
 			HardwareAddr: attrs.HardwareAddr.String(),
-			IsTUN:        isTUNInterface(sysRoot, lk),
 			IsUp:         attrs.Flags&net.FlagUp != 0,
 			IsLoopback:   attrs.Flags&net.FlagLoopback != 0,
 			MasterIndex:  attrs.MasterIndex,
-		}
-		if sysfsUnavailable {
-			item.TopologyUnreliable = true
-		} else {
-			hasDev, brPorts, lowerLinks, topoErr := InspectSysfsLinkTopology(sysRoot, attrs.Name)
-			if topoErr != nil {
-				if errors.Is(topoErr, os.ErrNotExist) {
-					// 接口在 netlink 枚举与 sysfs 读取之间瞬时消失时跳过该条目，避免单接口抖动误报。
-					continue
-				}
-				item.TopologyUnreliable = true
-			} else {
-				phys := hasDev
-				item.BridgePorts = brPorts
-				item.LowerLinks = lowerLinks
-				item.PhysicalDevice = &phys
-			}
-		}
-		out = append(out, item)
+		})
 	}
-	return out, nil
+	return EnrichLinksWithSysfsTopology("/sys/class/net", raw), nil
 }
 
 // Addrs 读取指定网卡（或全部网卡）的 IPv4 与 IPv6 地址。

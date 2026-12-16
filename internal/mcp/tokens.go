@@ -103,7 +103,8 @@ func (s *Service) CreateToken(ctx context.Context, actor, sourceIP string, in Cr
 	}
 
 	dto := recordToTokenDTO(rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+		Time:   s.now().UTC(),
 		Actor:  actor,
 		Action: AuditActionTokenCreate,
 		Target: rec.Id,
@@ -185,7 +186,8 @@ func (s *Service) UpdateToken(ctx context.Context, actor, sourceIP, id string, i
 	}
 
 	dto := recordToTokenDTO(rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+		Time:   s.now().UTC(),
 		Actor:  actor,
 		Action: AuditActionTokenUpdate,
 		Target: rec.Id,
@@ -217,7 +219,8 @@ func (s *Service) DeleteToken(ctx context.Context, actor, sourceIP, id string) e
 		return fmt.Errorf("delete mcp token: %w", err)
 	}
 	s.rateLimiter.Forget(id)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+		Time:   s.now().UTC(),
 		Actor:  actor,
 		Action: AuditActionTokenDelete,
 		Target: id,

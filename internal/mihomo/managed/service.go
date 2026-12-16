@@ -258,7 +258,7 @@ func (s *Service) CreateEntry(ctx context.Context, actor, ip, instanceID string,
 	}
 
 	dto := recordToEntry(rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "mihomo.managed.entry.create",
 		Target: targetForInstance(inst.GetString("name")),
@@ -315,7 +315,7 @@ func (s *Service) UpdateEntry(ctx context.Context, actor, ip, instanceID, entryI
 	}
 
 	dto := recordToEntry(rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "mihomo.managed.entry.update",
 		Target: targetForInstance(inst.GetString("name")),
@@ -349,7 +349,7 @@ func (s *Service) DeleteEntry(ctx context.Context, actor, ip, instanceID, entryI
 	if err := s.app.Delete(rec); err != nil {
 		return fmt.Errorf("delete managed entry: %w", err)
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "mihomo.managed.entry.delete",
 		Target: targetForInstance(inst.GetString("name")),
@@ -431,7 +431,7 @@ func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, 
 
 	s.plans.DeleteScope(id)
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),
 		Action: "mihomo.managed.instance.cleanup",
 		Target: snapTarget,
@@ -626,13 +626,4 @@ func mapString(v any, key string) string {
 	}
 	s, _ := m[key].(string)
 	return s
-}
-
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	if err := s.audit.Record(ctx, ev); err != nil {
-		s.logger.Warn("failed to record mihomo managed audit event", "action", ev.Action, "error", err)
-	}
 }

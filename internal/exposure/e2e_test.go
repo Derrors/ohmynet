@@ -40,10 +40,9 @@ import (
 	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 
-	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	proxyproto "github.com/pires/go-proxyproto"
 )
 
@@ -190,6 +189,8 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 		FRPSBindAddr:        "127.0.0.1",
 		AllowPrivateTargets: true,
 		SelfAddrs:           []netip.Addr{netip.MustParseAddr("198.51.100.20")},
+		OwnIPsFn:            func() []netip.Addr { return nil },
+		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
 	})
 	if err != nil {
 		t.Fatalf("agentd.NewServer: %v", err)
@@ -201,14 +202,7 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 
 	// 3. 初始化完整控制面（PocketBase + Reconciler + ddns/acme/ingress/tunnel/agent/exposure）
 	rootDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap app: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	auditSvc := audit.NewService(app, logger)
@@ -222,7 +216,10 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 	snapSvc := snapshot.NewServiceWithKey(app, mk)
 	reconciler := reconcile.NewExecutor(auditSvc)
 	sysNet := &stubSysNet{ipv4: "192.168.1.50", ipv6: "2001:db8:3d::10"}
-	netMgr := netx.NewManager(netx.Config{Sys: sysNet})
+	netMgr := netx.NewManager(netx.Config{
+		Sys:          sysNet,
+		DNSUpstreams: []string{"127.0.0.1:1"},
+	})
 
 	fakeStore := provider.NewFakeStore()
 	reg := provider.NewRegistry(provider.RegistryConfig{
@@ -249,6 +246,7 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 	frpListenPort := reserveFreeLoopbackPort(t)
 	ingressSvc, err := ingress.NewService(ingress.ServiceConfig{
 		App:           app,
+		NetMgr:        netMgr,
 		Secrets:       secSvc,
 		Audit:         auditSvc,
 		Reconciler:    reconciler,
@@ -579,7 +577,7 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 	}
 
 	// =========================================================================
-	// Case C: ipv6 策略（tls=acme, access=lan_only）：回环(LAN)返回 200；公网源 IP 返回 403
+	// Case C: ipv6 策略（tls=acme, access=lan_only）：统一局域网直连判定下，回环地址与 frp 监听均返回 403
 	// =========================================================================
 	expLAN, err := expSvc.CreateExposure(ctx, "admin", "127.0.0.1", exposure.ExposureInput{
 		Service:     svcDTO.ID,
@@ -595,14 +593,20 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 	}
 	applyJob(t, expLAN.ID, exposure.PlanActionApply)
 
+	ownedLANRoutes, err := ingressSvc.ListOwned(ctx, exposure.OwnerKey(expLAN.ID))
+	if err != nil || len(ownedLANRoutes) != 1 || ownedLANRoutes[0].Access != ingress.AccessLANOnly {
+		t.Fatalf("expected 1 owned lan_only ingress route, got %+v err=%v", ownedLANRoutes, err)
+	}
+
+	// 回环地址视为本机转发来源，不再视作局域网对端；TLS 握手正常完成但返回 403
 	lanClient := newHTTPSClient("lan-only.m3d.test", fmt.Sprintf("127.0.0.1:%d", directPort))
-	respLANOK, err := lanClient.Get("https://lan-only.m3d.test/lan-ok")
+	respLANLoopback, err := lanClient.Get("https://lan-only.m3d.test/lan-loopback")
 	if err != nil {
 		t.Fatalf("direct GET lan_only from loopback: %v", err)
 	}
-	_ = respLANOK.Body.Close()
-	if respLANOK.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for lan_only from loopback, got %d", respLANOK.StatusCode)
+	_ = respLANLoopback.Body.Close()
+	if respLANLoopback.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for lan_only from loopback under unified LAN peer policy, got %d", respLANLoopback.StatusCode)
 	}
 
 	pubClient := &http.Client{

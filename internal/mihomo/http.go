@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -131,14 +132,8 @@ func (s *Service) writeMihomoError(e *core.RequestEvent, err error) error {
 	case errors.Is(err, ErrWriteMethodForbidden):
 		return e.ForbiddenError(err.Error(), nil)
 	case errors.Is(err, ErrGatewayUpstream):
-		if s != nil && s.logger != nil {
-			s.logger.Warn("mihomo gateway upstream request failed", "path", e.Request.URL.Path, "error", err)
-		}
-		return e.JSON(http.StatusBadGateway, map[string]any{
-			"code":    http.StatusBadGateway,
-			"message": "mihomo controller gateway request failed",
-		})
+		return httperr.WriteBadGateway(e, s.logger, httperr.CodeBadGateway, "mihomo controller gateway request failed", err)
 	default:
-		return e.InternalServerError(err.Error(), nil)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 }

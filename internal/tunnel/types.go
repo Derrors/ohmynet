@@ -174,7 +174,6 @@ type ServerDTO struct {
 	Description           string                  `json:"description"`
 	Enabled               bool                    `json:"enabled"`
 	AutoStart             bool                    `json:"auto_start"`
-	OwnedBy               string                  `json:"owned_by"`
 	AgentID               string                  `json:"agent_id,omitempty"`
 	AgentName             string                  `json:"agent_name,omitempty"`
 	AgentFRPSCAChangedAt  string                  `json:"agent_frps_ca_changed_at,omitempty"`
@@ -308,7 +307,6 @@ type VisitorDTO struct {
 	Transport         map[string]any `json:"transport"`
 	Description       string         `json:"description"`
 	Enabled           bool           `json:"enabled"`
-	OwnedBy           string         `json:"owned_by"`
 	UnsupportedReason string         `json:"unsupported_reason,omitempty"`
 	Created           string         `json:"created"`
 	Updated           string         `json:"updated"`

@@ -53,11 +53,6 @@ type ServiceOptions struct {
 	NetTracer     *netx.Tracer
 }
 
-// NewServices 使用默认选项（关闭 fake DNS 服务商）初始化核心与业务服务。
-func NewServices(app core.App, masterKey *secret.MasterKey, logger *slog.Logger) (*Services, error) {
-	return NewServicesWithOptions(app, masterKey, logger, ServiceOptions{})
-}
-
 // NewServicesWithOptions 初始化并装配全部核心与业务服务（带失败时 LIFO 自动回滚清理栈）。
 func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *slog.Logger, opts ServiceOptions) (*Services, error) {
 	if logger == nil {
@@ -92,12 +87,14 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	auditSvc.SetRedactKey(redactKey)
 	notifier := notify.NewAuditLogNotifier(auditSvc, logger)
 	authSvc := auth.NewService(app, auditSvc, nil)
+	authSvc.SetLogger(logger)
 	secretSvc, err := secret.NewService(app, masterKey, auditSvc)
 	if err != nil {
 		return nil, fmt.Errorf("init secret service: %w", err)
 	}
+	secretSvc.SetLogger(logger)
 	snapshotSvc := snapshot.NewServiceWithKey(app, masterKey)
-	reconciler := reconcile.NewExecutor(auditSvc)
+	reconciler := reconcile.NewExecutor(auditSvc, reconcile.WithLogger(logger))
 
 	tracer := opts.NetTracer
 	if tracer == nil {
@@ -389,6 +386,8 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 			exposureSvc.OnMihomoInstanceChanged(dto)
 		},
 		OnConfigPathChanged: proxySvc.OnInstanceConfigPathChanged,
+		OnBeforeDelete:      proxySvc.OnBeforeDeleteInstance,
+		OnDeleteAborted:     proxySvc.OnDeleteAbortedInstance,
 		OnAfterDelete: func(ctx context.Context, instanceID string, managed bool) error {
 			mihomoLogHub.DisconnectInstance(instanceID)
 			err1 := mihomoManagedSvc.OnAfterDeleteInstance(ctx, instanceID, managed)

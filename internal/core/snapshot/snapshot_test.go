@@ -13,22 +13,13 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
-
-	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 )
 
 func newSnapshotTestSvc(t *testing.T) *snapshot.Service {
 	t.Helper()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewApp(t)
 	return snapshot.NewService(app)
 }
 
@@ -218,14 +209,7 @@ func TestSnapshotConcurrentSavePreservesLinearParentChain(t *testing.T) {
 }
 
 func TestEncryptedSnapshotStorageRedactionAndDiffGuard(t *testing.T) {
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewApp(t)
 
 	keyBytes := make([]byte, secret.MasterKeySize)
 	if _, err := rand.Read(keyBytes); err != nil {
@@ -321,9 +305,15 @@ func TestEncryptedSnapshotStorageRedactionAndDiffGuard(t *testing.T) {
 		t.Fatalf("expected ErrEncryptedSnapshotDiffForbidden, got %v", err)
 	}
 
-	// S15: 快照密文使用域前缀 AAD ("snapshot:<id>")，不得与裸 <id>（secrets 域）互通解密
-	if _, err := secret.OpenRecord(mk, rawRec.Id, rawRec.GetString("content"), rawRec.GetString("nonce")); !errors.Is(err, secret.ErrDecryptFailed) {
-		t.Fatalf("expected snapshot ciphertext to fail decryption with bare recordID AAD, got %v", err)
+	// 快照密文绑定 SnapshotDomain AAD，不得被其他域或零值域解密。
+	if _, err := secret.OpenRecord(mk, secret.ProxySnapshotDomain(), rawRec.Id, rawRec.GetString("content"), rawRec.GetString("nonce")); !errors.Is(err, secret.ErrDecryptFailed) {
+		t.Fatalf("expected snapshot ciphertext to fail decryption with proxy_snapshot domain, got %v", err)
+	}
+	if _, err := secret.OpenRecord(mk, secret.ProxyManualNodeDomain(), rawRec.Id, rawRec.GetString("content"), rawRec.GetString("nonce")); !errors.Is(err, secret.ErrDecryptFailed) {
+		t.Fatalf("expected snapshot ciphertext to fail decryption with proxy_manual_node domain, got %v", err)
+	}
+	if _, err := secret.OpenRecord(mk, secret.RecordDomain{}, rawRec.Id, rawRec.GetString("content"), rawRec.GetString("nonce")); !errors.Is(err, secret.ErrDecryptFailed) {
+		t.Fatalf("expected snapshot ciphertext to fail decryption with zero domain, got %v", err)
 	}
 
 	// M3: DeleteByTarget 级联删除该目标下的全部快照，且不影响其他目标

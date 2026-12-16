@@ -531,7 +531,7 @@ func (c *Client) CallSOAP(ctx context.Context, ep *GatewayEndpoint, action, args
 		bodyBlock,
 	)
 
-	c.logger.Info("upnp port mapping soap call",
+	c.logger.Debug("upnp port mapping soap call",
 		"action", action,
 		"is_write", IsWriteAction(action),
 		"service_type", ep.ServiceType,

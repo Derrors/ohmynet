@@ -20,8 +20,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,15 +46,71 @@ import (
 	proxyproto "github.com/pires/go-proxyproto"
 )
 
-func m7AllocLoopbackPort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+type m7HeldLoopbackPort struct {
+	Port int
+	ln   net.Listener
+	once sync.Once
+}
+
+func (h *m7HeldLoopbackPort) Release() {
+	if h == nil {
+		return
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
+	h.once.Do(func() {
+		if h.ln != nil {
+			_ = h.ln.Close()
+		}
+	})
+}
+
+// m7ReserveHeldLoopbackPorts 在内核临时端口段之外分配 n 个互异空闲回环端口并持续持有监听，
+// 直到调用方在真正启动服务绑定端口前显式 Release()，最大限度压缩端口分配到绑定之间的竞争窗口。
+func m7ReserveHeldLoopbackPorts(t *testing.T, n int) []*m7HeldLoopbackPort {
+	t.Helper()
+	ephemeralLo := 32768
+	if raw, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
+		fields := strings.Fields(string(raw))
+		if len(fields) >= 1 {
+			if v, pErr := strconv.Atoi(fields[0]); pErr == nil && v >= 20500 {
+				ephemeralLo = v
+			}
+		}
+	}
+	// 将非临时端口段 [20000, ephemeralLo-1] 的后半段分配给 internal/core/server，
+	// 与 internal/agent 测试使用的前半段严格不相交，消除跨包并发测试的端口碰撞窗口。
+	fullHi := ephemeralLo - 1
+	if fullHi <= 20000+200 {
+		fullHi = 32000
+	}
+	lo := 20000 + (fullHi-20000)/2 + 1
+	hi := fullHi
+	span := hi - lo + 1
+	var b [2]byte
+	_, _ = rand.Read(b[:])
+	cursor := lo + int(uint16(b[0])<<8|uint16(b[1]))%span
+
+	held := make([]*m7HeldLoopbackPort, 0, n)
+	for tried := 0; tried < span && len(held) < n; tried++ {
+		cand := cursor
+		cursor++
+		if cursor > hi {
+			cursor = lo
+		}
+		ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cand))
+		if err != nil {
+			continue
+		}
+		hp := &m7HeldLoopbackPort{Port: cand, ln: ln}
+		t.Cleanup(hp.Release)
+		held = append(held, hp)
+	}
+	if len(held) < n {
+		for _, hp := range held {
+			hp.Release()
+		}
+		t.Fatalf("failed to allocate %d non-ephemeral loopback ports in [%d,%d]", n, lo, hi)
+	}
+	return held
 }
 
 func m7SelfSignedCert(t *testing.T, domains []string) (certPEM, keyPEM []byte, pool *x509.CertPool) {
@@ -130,6 +189,7 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 	}
 	svcs, err := server.NewServicesWithOptions(app, mk, svcLogger, server.ServiceOptions{
 		DataRootDir: tmpDir,
+		SysNet:      staticMCPTestSysNet{},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -221,8 +281,9 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 		}
 	}()
 
-	// 启动真实进程内 frps（127.0.0.1），通过 NewUserConn 插件仅放行 127.0.0.2 测试客户端，防止无关探测污染精确计数
-	frpsHookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// 启动真实进程内 frps（127.0.0.1），通过 NewUserConn 插件仅放行 127.0.0.2 测试客户端，防止无关探测污染精确计数。
+	// 使用 HTTPS 插件地址触发 frp 使用独立 &http.Transport{Proxy: nil}，避免宿主机 HTTP_PROXY 劫持本地回环回调。
+	frpsHookSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload struct {
 			Content struct {
 				RemoteAddr string `json:"remote_addr"`
@@ -239,8 +300,9 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 	}))
 	defer frpsHookSrv.Close()
 
-	frpsPort := m7AllocLoopbackPort(t)
-	frpsRemoteTCPPort := m7AllocLoopbackPort(t)
+	frpPortHolders := m7ReserveHeldLoopbackPorts(t, 2)
+	frpsPortHolder, frpsRemotePortHolder := frpPortHolders[0], frpPortHolders[1]
+	frpsPort, frpsRemoteTCPPort := frpsPortHolder.Port, frpsRemotePortHolder.Port
 	frpsCfg := &v1.ServerConfig{}
 	frpsCfg.BindAddr = "127.0.0.1"
 	frpsCfg.BindPort = frpsPort
@@ -250,13 +312,16 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 	frpsCfg.Log.Level = "error"
 	frpsCfg.HTTPPlugins = []v1.HTTPPluginOptions{
 		{
-			Name: "allow-expected-peer",
-			Addr: strings.TrimPrefix(frpsHookSrv.URL, "http://"),
-			Path: "/hook",
-			Ops:  []string{"NewUserConn"},
+			Name:      "allow-expected-peer",
+			Addr:      frpsHookSrv.URL,
+			Path:      "/hook",
+			Ops:       []string{"NewUserConn"},
+			TLSVerify: false,
 		},
 	}
 	frpsCfg.Complete()
+	// 直到真正启动 frps 绑定 BindPort 前才释放占位监听，消除提前释放造成的端口抢占窗口。
+	frpsPortHolder.Release()
 	frpsSvr, err := frpserver.NewService(frpsCfg)
 	if err != nil {
 		t.Fatal(err)
@@ -380,29 +445,38 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// 直到即将启动 frpc 触发 frps 打开 remotePort 前才释放占位监听。
+	frpsRemotePortHolder.Release()
 	if _, err := svcs.Tunnel.StartServer(ctx, adminRes.User.ID, "127.0.0.1", srvDTO.ID); err != nil {
 		t.Fatal(err)
 	}
 
+	// 等待 frpc 侧代理真正进入 running 状态（即 frpc 已处理完 NewProxyResp 且 ProxyWrapper.Phase==running，
+	// 避免 frps 先打开 remotePort 后 frpc 尚未就绪导致 InWorkConn 直接关闭连接引发 EOF）。
+	readyDeadline := time.Now().Add(10 * time.Second)
+	proxyReady := false
+	for time.Now().Before(readyDeadline) {
+		if st := svcs.Tunnel.ProxyRuntimeStatuses(srvDTO.ID); st["m7-tcp-echo"].Online {
+			proxyReady = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !proxyReady {
+		t.Fatalf("frpc proxy m7-tcp-echo did not reach running state: %+v", svcs.Tunnel.ProxyRuntimeStatuses(srvDTO.ID))
+	}
+
 	// 1) 通过 frps -> frpc 发 3 条 TCP 短连接（每条 1024B 入 / 2048B 出）
 	tcpDialer := &net.Dialer{
-		Timeout:   200 * time.Millisecond,
+		Timeout:   2 * time.Second,
 		LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.2")},
 	}
 	tcpReqPayload := bytes.Repeat([]byte("A"), 1024)
 	copy(tcpReqPayload, []byte(m7TCPMagic))
 	for i := 0; i < 3; i++ {
-		var conn net.Conn
-		deadline := time.Now().Add(8 * time.Second)
-		for time.Now().Before(deadline) {
-			conn, err = tcpDialer.DialContext(ctx, "tcp4", fmt.Sprintf("127.0.0.1:%d", frpsRemoteTCPPort))
-			if err == nil {
-				break
-			}
-			time.Sleep(40 * time.Millisecond)
-		}
+		conn, err := tcpDialer.DialContext(ctx, "tcp4", fmt.Sprintf("127.0.0.1:%d", frpsRemoteTCPPort))
 		if err != nil {
-			t.Fatalf("dial frps remote port: %v", err)
+			t.Fatalf("dial frps remote port (conn #%d): %v", i+1, err)
 		}
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 		if _, err := conn.Write(tcpReqPayload); err != nil {
@@ -412,7 +486,7 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 		got := make([]byte, 2048)
 		if _, err := io.ReadFull(conn, got); err != nil {
 			conn.Close()
-			t.Fatal(err)
+			t.Fatalf("read frps remote port echo (conn #%d): %v", i+1, err)
 		}
 		_ = conn.Close()
 	}
@@ -486,19 +560,12 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 		rFRP.Body.Close()
 	}
 
-	time.Sleep(150 * time.Millisecond)
-
-	// 刷盘入库（单事务同步写分钟表与小时表）
-	if err := svcs.Traffic.FlushInboundNow(ctx); err != nil {
-		t.Fatalf("FlushInboundNow: %v", err)
-	}
-
 	// 4) 通过 HTTP API 查询所有 5 个入站端点，校验数值精确一致且响应零访客 IP
 	fetchJSON := func(path string) []byte {
 		t.Helper()
 		req, _ := http.NewRequest(http.MethodGet, apiSrv.URL+path, nil)
 		req.Header.Set("Authorization", adminTok)
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := apiSrv.Client().Do(req)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
 		}
@@ -514,7 +581,26 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 		return body
 	}
 
+	// 轮询刷盘直至 3 条 frp TCP 工作连接与 4 条 HTTP/WS 请求的异步关闭记账全部落库（替代固定 sleep）。
 	var sum traffic.InboundSummaryResponse
+	flushDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(flushDeadline) {
+		if err := svcs.Traffic.FlushInboundNow(ctx); err != nil {
+			t.Fatalf("FlushInboundNow: %v", err)
+		}
+		if err := json.Unmarshal(fetchJSON("/api/traffic/inbound/summary?window=24h"), &sum); err != nil {
+			t.Fatal(err)
+		}
+		if sum.Tunnels.Conns >= 3 && sum.Tunnels.BytesOut >= 3*2048 &&
+			sum.Routes.ByListener["direct"].Requests >= 2 &&
+			sum.Routes.ByListener["frp"].Requests >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := svcs.Traffic.FlushInboundNow(ctx); err != nil {
+		t.Fatalf("final FlushInboundNow: %v", err)
+	}
 	if err := json.Unmarshal(fetchJSON("/api/traffic/inbound/summary?window=24h"), &sum); err != nil {
 		t.Fatal(err)
 	}

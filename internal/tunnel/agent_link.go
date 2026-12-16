@@ -99,7 +99,7 @@ func (s *Service) ListServerStatuses(_ context.Context) ([]ServerStatusSummary, 
 		}
 		lastErr := strings.TrimSpace(srv.GetString("last_error"))
 		if lastErr != "" {
-			lastErr = redact.SanitizeDisplayString(redact.StringURLs(lastErr), 256)
+			lastErr = redact.SanitizeDisplayString(redact.TextWithKey(nil, lastErr), 256)
 		}
 		changedAt := ""
 		if ts, ok := changedAtSnapshot[srv.Id]; ok && !ts.IsZero() {

@@ -562,7 +562,7 @@ func (s *Service) CreateDeviceSubscription(ctx context.Context, actor, ip, insta
 		return nil, fmt.Errorf("create device subscription: %w", err)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.device_sub.create",
 		Target: rec.Id,
@@ -703,7 +703,7 @@ func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID
 	}
 
 	s.invalidateDeviceSubCacheForSub(updatedRec.Id)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.device_sub.update",
 		Target: updatedRec.Id,
@@ -737,7 +737,7 @@ func (s *Service) DeleteDeviceSubscription(ctx context.Context, actor, ip, subID
 		return fmt.Errorf("delete device subscription: %w", err)
 	}
 	s.invalidateDeviceSubCacheForSub(rec.Id)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.device_sub.delete",
 		Target: rec.Id,
@@ -796,7 +796,7 @@ func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID
 		return nil, ErrNotFound
 	}
 	s.invalidateDeviceSubCacheForSub(fresh.Id)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.device_sub.rotate",
 		Target: fresh.Id,
@@ -1089,7 +1089,7 @@ func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request
 
 	// §3.4：每次成功拉取写审计（订阅 ID、token_prefix、来源 IP、User-Agent 前 64 字符）
 	ua := truncateRunes(strings.TrimSpace(r.UserAgent()), subAuditMaxUARunes)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),
 		Action: "proxy.device_sub.fetch",
 		Target: subRec.Id,
@@ -1192,7 +1192,7 @@ func (s *Service) logRejectedSubPeer(peerKey, reason string, lookupErr error, no
 	if s.logger == nil {
 		return
 	}
-	if s.subLocalWarn != nil && !s.subLocalWarn.shouldLog(peerKey+"|"+reason, now) {
+	if s.subLocalWarn != nil && !s.subLocalWarn.ShouldLog(peerKey+"|"+reason, now) {
 		return
 	}
 	if lookupErr != nil {
@@ -1209,51 +1209,6 @@ func (s *Service) logRejectedSubPeer(peerKey, reason string, lookupErr error, no
 		"reason", reason,
 		"path", redact.SubRedactedPath,
 	)
-}
-
-type subLocalWarnDeduper struct {
-	mu       sync.Mutex
-	window   time.Duration
-	maxKeys  int
-	lastSeen map[string]time.Time
-}
-
-func newSubLocalWarnDeduper(window time.Duration, maxKeys int) *subLocalWarnDeduper {
-	if window <= 0 {
-		window = subLocalWarnWindow
-	}
-	if maxKeys <= 0 {
-		maxKeys = subLocalWarnMaxKeys
-	}
-	return &subLocalWarnDeduper{
-		window:   window,
-		maxKeys:  maxKeys,
-		lastSeen: make(map[string]time.Time),
-	}
-}
-
-func (d *subLocalWarnDeduper) shouldLog(key string, now time.Time) bool {
-	if key == "" {
-		key = "unknown"
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if prev, ok := d.lastSeen[key]; ok && now.Sub(prev) < d.window {
-		return false
-	}
-	if len(d.lastSeen) >= d.maxKeys {
-		cutoff := now.Add(-d.window)
-		for k, ts := range d.lastSeen {
-			if ts.Before(cutoff) {
-				delete(d.lastSeen, k)
-			}
-		}
-		if len(d.lastSeen) >= d.maxKeys {
-			d.lastSeen = make(map[string]time.Time)
-		}
-	}
-	d.lastSeen[key] = now
-	return true
 }
 
 func extractDirectRemoteIP(r *http.Request) string {

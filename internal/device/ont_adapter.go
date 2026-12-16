@@ -61,7 +61,7 @@ type ONTAdapterConfigInput struct {
 	Enabled                bool     `json:"enabled"`
 }
 
-func (s *Service) buildDefaultONTAdapter(cfg *storedAdapterConfig, password, iface string, onDetected func(family, loginPath string)) (adapter.ONTSnapshotReader, error) {
+func (s *Service) buildDefaultONTAdapter(cfg *storedAdapterConfig, password, iface, prevState string, onDetected func(family, loginPath string)) (adapter.ONTSnapshotReader, error) {
 	switch strings.ToLower(strings.TrimSpace(cfg.Adapter)) {
 	case zteont.AdapterID:
 		maxReqs := 0
@@ -85,6 +85,7 @@ func (s *Service) buildDefaultONTAdapter(cfg *storedAdapterConfig, password, ifa
 			CaptureDir:         strings.TrimSpace(os.Getenv("OHMYNET_ZTEONT_CAPTURE_DIR")),
 			MaxSessionRequests: maxReqs,
 			Logger:             s.logger,
+			PreviousState:      prevState,
 			Clock:              s.now,
 		})
 	default:
@@ -357,7 +358,7 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 	dto := recordToDTO(rec)
 	s.writeMu.Unlock()
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: ActionAdapterConfigure,
 		Target: deviceID,
@@ -414,7 +415,7 @@ func (s *Service) DetachONTAdapter(ctx context.Context, actor, ip, deviceID stri
 		_ = s.secrets.Delete(ctx, actor, ip, oldSecretID)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: ActionAdapterConfigure,
 		Target: deviceID,
@@ -539,7 +540,11 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 	if s.ontFactory != nil {
 		adp, err = s.ontFactory(cfg.Adapter, cfg.Address, cfg.Username, password, discSettings.Interface)
 	} else {
-		adp, err = s.buildDefaultONTAdapter(cfg, password, discSettings.Interface, onDetected)
+		prevState := ""
+		if prevStatus != nil {
+			prevState = prevStatus.State
+		}
+		adp, err = s.buildDefaultONTAdapter(cfg, password, discSettings.Interface, prevState, onDetected)
 	}
 	if err != nil {
 		return nil, false, err
@@ -768,7 +773,7 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 		if readErr != nil {
 			resTag = audit.ResultError
 		}
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: ActionAdapterRefresh,
 			Target: deviceID,

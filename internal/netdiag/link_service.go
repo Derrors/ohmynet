@@ -194,7 +194,7 @@ func (s *Service) RunLinkProbes(ctx context.Context, actor, ip string, req LinkR
 	}
 
 	if s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "netdiag.link.run",
 			Target: "link_probe",
@@ -372,7 +372,23 @@ func (s *Service) nextLinkWakeDelay(ctx context.Context) time.Duration {
 }
 
 // tryAcquireTargetRun 检查目标冷却与下次调度时间，并在满足条件时占用执行槽位。
+// 回查 SQLite 最近样本时间在 linkMu 之外执行，避免持锁进行同步磁盘 I/O。
 func (s *Service) tryAcquireTargetRun(targetID string, intervalSec int, now time.Time, scheduled bool) bool {
+	s.linkMu.Lock()
+	if s.linkInflight[targetID] {
+		s.linkMu.Unlock()
+		return false
+	}
+	lastAt := s.linkLastProbeAt[targetID]
+	needDBLookup := lastAt.IsZero()
+	s.linkMu.Unlock()
+
+	var dbLast time.Time
+	if needDBLookup {
+		// 重启后回查 DB 最近样本时间，确保跨重启同样遵守单目标 60 秒下限。
+		dbLast = s.latestTargetProbeTimeFromDB(targetID)
+	}
+
 	s.linkMu.Lock()
 	defer s.linkMu.Unlock()
 
@@ -380,13 +396,10 @@ func (s *Service) tryAcquireTargetRun(targetID string, intervalSec int, now time
 		return false
 	}
 
-	lastAt := s.linkLastProbeAt[targetID]
-	if lastAt.IsZero() {
-		// 重启后回查 DB 最近样本时间，确保跨重启同样遵守单目标 60 秒下限。
-		if dbLast := s.latestTargetProbeTimeFromDB(targetID); !dbLast.IsZero() {
-			lastAt = dbLast
-			s.linkLastProbeAt[targetID] = dbLast
-		}
+	lastAt = s.linkLastProbeAt[targetID]
+	if lastAt.IsZero() && !dbLast.IsZero() {
+		lastAt = dbLast
+		s.linkLastProbeAt[targetID] = dbLast
 	}
 	if !lastAt.IsZero() && now.Sub(lastAt) < LinkTargetMinCooldown {
 		return false
@@ -490,8 +503,13 @@ func (s *Service) executeTargetBatch(ctx context.Context, targets []LinkTarget, 
 				if pr.At.IsZero() {
 					pr.At = s.now().UTC()
 				}
-				if err := s.InsertLinkSample(pr); err != nil && s.logger != nil {
+				inserted, err := s.insertLinkSampleIfTargetExists(pr)
+				if err != nil && s.logger != nil {
 					s.logger.Warn("insert link probe sample failed", "target_id", t.ID, "path", p, "error", err)
+				}
+				if !inserted {
+					// 目标在探测进行期间已被删除：跳过样本写入与后续去抖评估，不留孤儿数据。
+					continue
 				}
 				targetResults = append(targetResults, pr)
 				targetPairs = append(targetPairs, linkStateKey(t.ID, p))
@@ -546,6 +564,9 @@ func (s *Service) evaluateAndNotifyAfterProbe(ctx context.Context, probedPairs m
 	targets, err := s.ListLinkTargets(ctx)
 	if err != nil {
 		return
+	}
+	if hook := s.afterEvalListTargetsHook; hook != nil {
+		hook()
 	}
 	frpServers := s.listFRPStatuses(ctx)
 	frpByID := make(map[string]FrpServerStatus, len(frpServers))

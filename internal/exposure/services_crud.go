@@ -67,7 +67,7 @@ func (s *Service) CreateService(ctx context.Context, actor, ip string, in Servic
 	}
 
 	dto := serviceRecordToDTO(rec, s.loadDeviceNameMap(), s.loadServiceExposureCountMap())
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "exposure.service.create",
 		Target: dto.ID,
@@ -91,23 +91,31 @@ func (s *Service) CreateService(ctx context.Context, actor, ip string, in Servic
 //   - 原状态为 applying → 登记待 Apply job 结束后再置为 pending；
 //   - 审计日志记录受影响的 Exposure ID 列表。
 func (s *Service) UpdateService(ctx context.Context, actor, ip, id string, in ServiceInput) (*ServiceDTO, error) {
+	// 与 CreateExposure/UpdateExposure（持 svcRefMu.RLock）及 DeleteService 互斥，
+	// 防止并发把 Service 改为 http 与创建/更新 passthrough Exposure 产生非法组合。
+	// 注意锁序：先释放 svcRefMu 再逐个获取 lockExposure，避免与 UpdateExposure 发生锁序反转。
+	s.svcRefMu.Lock()
 	rec, err := s.findServiceRecord(id)
 	if err != nil {
+		s.svcRefMu.Unlock()
 		return nil, err
 	}
 	name, devID, scheme, host, port, skipVerify, note, err := s.validateServiceInput(in, rec.Id)
 	if err != nil {
+		s.svcRefMu.Unlock()
 		return nil, err
 	}
 
 	// 检查是否有 passthrough 暴露引用该服务，若把 scheme 改为 http 则拒绝（§2.3：passthrough 要求 Service 为 https）
 	refExps, err := s.findExposuresByService(rec.Id)
 	if err != nil {
+		s.svcRefMu.Unlock()
 		return nil, err
 	}
 	if scheme != "https" {
 		for _, exp := range refExps {
 			if exp.GetString("tls_mode") == TLSModePassthrough {
+				s.svcRefMu.Unlock()
 				return nil, fmt.Errorf("%w: cannot change service scheme to %q while passthrough exposure %q (%s) requires https", ErrConflict, scheme, exp.GetString("hostname"), exp.Id)
 			}
 		}
@@ -121,11 +129,13 @@ func (s *Service) UpdateService(ctx context.Context, actor, ip, id string, in Se
 	rec.Set("upstream_tls_skip_verify", skipVerify)
 	rec.Set("note", note)
 	if err := s.app.Save(rec); err != nil {
+		s.svcRefMu.Unlock()
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return nil, fmt.Errorf("%w: service name %q already exists", ErrConflict, name)
 		}
 		return nil, fmt.Errorf("update service: %w", err)
 	}
+	s.svcRefMu.Unlock()
 
 	affectedIDs := make([]string, 0, len(refExps))
 	for _, exp := range refExps {
@@ -160,7 +170,7 @@ func (s *Service) UpdateService(ctx context.Context, actor, ip, id string, in Se
 	}
 
 	dto := serviceRecordToDTO(rec, s.loadDeviceNameMap(), s.loadServiceExposureCountMap())
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "exposure.service.update",
 		Target: dto.ID,
@@ -210,7 +220,7 @@ func (s *Service) DeleteService(ctx context.Context, actor, ip, id string) error
 		return fmt.Errorf("delete service: %w", err)
 	}
 	s.svcRefMu.Unlock()
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "exposure.service.delete",
 		Target: id,

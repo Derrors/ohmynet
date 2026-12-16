@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 	"github.com/Derrors/ohmynet/internal/traffic/query"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -23,18 +24,18 @@ func parseInboundLimitParam(raw string) (int, error) {
 	return query.ValidateInboundLimit(n)
 }
 
-func writeInboundQueryError(e *core.RequestEvent, err error) error {
+func (s *Service) writeInboundQueryError(e *core.RequestEvent, err error) error {
 	if errors.Is(err, query.ErrInboundInvalidQuery) || errors.Is(err, query.ErrInvalidTimeRange) {
 		return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
-	return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	return httperr.WriteInternal(e, s.logger, err)
 }
 
 func (s *Service) handleInboundSummary(e *core.RequestEvent) error {
 	q := e.Request.URL.Query()
 	res, err := s.GetInboundSummary(e.Request.Context(), q.Get("start"), q.Get("end"), q.Get("window"), q.Get("granularity"))
 	if err != nil {
-		return writeInboundQueryError(e, err)
+		return s.writeInboundQueryError(e, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -52,7 +53,7 @@ func (s *Service) handleInboundTrend(e *core.RequestEvent) error {
 		q.Get("granularity"),
 	)
 	if err != nil {
-		return writeInboundQueryError(e, err)
+		return s.writeInboundQueryError(e, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -61,7 +62,7 @@ func (s *Service) handleInboundRoutes(e *core.RequestEvent) error {
 	q := e.Request.URL.Query()
 	lim, err := parseInboundLimitParam(q.Get("limit"))
 	if err != nil {
-		return writeInboundQueryError(e, err)
+		return s.writeInboundQueryError(e, err)
 	}
 	includeUnmatched := true
 	if raw := strings.ToLower(strings.TrimSpace(q.Get("include_unmatched"))); raw == "0" || raw == "false" {
@@ -80,7 +81,7 @@ func (s *Service) handleInboundRoutes(e *core.RequestEvent) error {
 		lim,
 	)
 	if err != nil {
-		return writeInboundQueryError(e, err)
+		return s.writeInboundQueryError(e, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -89,7 +90,7 @@ func (s *Service) handleInboundExposures(e *core.RequestEvent) error {
 	q := e.Request.URL.Query()
 	lim, err := parseInboundLimitParam(q.Get("limit"))
 	if err != nil {
-		return writeInboundQueryError(e, err)
+		return s.writeInboundQueryError(e, err)
 	}
 	res, err := s.GetInboundExposures(
 		e.Request.Context(),
@@ -101,7 +102,7 @@ func (s *Service) handleInboundExposures(e *core.RequestEvent) error {
 		lim,
 	)
 	if err != nil {
-		return writeInboundQueryError(e, err)
+		return s.writeInboundQueryError(e, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -110,7 +111,7 @@ func (s *Service) handleInboundTunnels(e *core.RequestEvent) error {
 	q := e.Request.URL.Query()
 	lim, err := parseInboundLimitParam(q.Get("limit"))
 	if err != nil {
-		return writeInboundQueryError(e, err)
+		return s.writeInboundQueryError(e, err)
 	}
 	res, err := s.GetInboundTunnels(
 		e.Request.Context(),
@@ -123,7 +124,7 @@ func (s *Service) handleInboundTunnels(e *core.RequestEvent) error {
 		lim,
 	)
 	if err != nil {
-		return writeInboundQueryError(e, err)
+		return s.writeInboundQueryError(e, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }

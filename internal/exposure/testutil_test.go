@@ -485,7 +485,10 @@ func newExposureTestEnv(t *testing.T) *exposureTestEnv {
 	}
 
 	sysNet := &stubSysNet{ipv4: "192.168.1.50", ipv6: "2001:db8:3d::10"}
-	netMgr := netx.NewManager(netx.Config{Sys: sysNet})
+	netMgr := netx.NewManager(netx.Config{
+		Sys:          sysNet,
+		DNSUpstreams: []string{"127.0.0.1:1"},
+	})
 	fakeStore := provider.NewFakeStore()
 	reg := provider.NewRegistry(provider.RegistryConfig{
 		NetMgr:     netMgr,
@@ -529,6 +532,7 @@ func newExposureTestEnv(t *testing.T) *exposureTestEnv {
 
 	ingressSvc, err := ingress.NewService(ingress.ServiceConfig{
 		App:           app,
+		NetMgr:        netMgr,
 		Secrets:       secSvc,
 		Audit:         auditSvc,
 		Logger:        logger,

@@ -42,7 +42,7 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 	// 通过 netx SPKI 固定客户端发起配对（指纹不符在 TLS 握手即断开，不发出配对码）。
 	pairResp, err := s.client.Pair(ctx, normURL, normSPKI, pairCode, "ohmynet")
 	if err != nil {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "agent.pair",
 			Target: name,
@@ -169,7 +169,7 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 		agentRec = fresh
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "agent.pair",
 		Target: agentRec.Id,
@@ -267,7 +267,7 @@ func (s *Service) UpdateAgent(ctx context.Context, actor, ip, id string, in Upda
 		}
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "agent.update",
 		Target: id,
@@ -319,7 +319,7 @@ func (s *Service) RotateToken(ctx context.Context, actor, ip, agentID string) (*
 		Value:       rotResp.Token,
 	})
 	if err != nil {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "agent.token.rotate",
 			Target: agentID,
@@ -345,7 +345,7 @@ func (s *Service) RotateToken(ctx context.Context, actor, ip, agentID string) (*
 			_ = s.updateAgentRuntimeCols(agentID, map[string]any{"pending_token": ""})
 			_ = s.secrets.Delete(ctx, actor, ip, pendingMeta.ID)
 		}
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "agent.token.rotate",
 			Target: agentID,
@@ -372,7 +372,7 @@ func (s *Service) RotateToken(ctx context.Context, actor, ip, agentID string) (*
 		}
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "agent.token.rotate",
 		Target: agentID,
@@ -448,16 +448,20 @@ func (s *Service) DeleteAgent(ctx context.Context, actor, ip, agentID string, fo
 		_, _ = s.snapshots.DeleteByTarget(ctx, ReconcilerModuleName, frpsSnapshotTarget(agentID))
 	}
 
-	// 删除 agent 记录（级联删除 agent_frps_configs）。
-	var frpsAuthSecretID string
+	// 删除 agent 记录（级联删除 agent_frps_configs）；先收集关联配置中的 frp 密钥供后续按系统所有者清理。
+	systemSecretCandidates := make(map[string]struct{})
 	if cfgRec, cErr := s.findFRPSConfigRecord(agentID); cErr == nil && cfgRec != nil {
-		frpsAuthSecretID = strings.TrimSpace(cfgRec.GetString("auth_token"))
+		for _, field := range []string{"auth_token", "applied_auth_token"} {
+			if secID := strings.TrimSpace(cfgRec.GetString(field)); secID != "" {
+				systemSecretCandidates[secID] = struct{}{}
+			}
+		}
 	}
 	if err := s.app.Delete(rec); err != nil {
 		return fmt.Errorf("delete agent record: %w", err)
 	}
 
-	// 清理仅属于本 agent 的 token / pending_token 密钥（frp auth_token 若不再被其他资源引用才可保留由用户管理或忽略 InUse）。
+	// 清理仅属于本 agent 的 token / pending_token 密钥。
 	for _, secID := range []string{tokenID, pendingID} {
 		if secID != "" {
 			if delErr := s.secrets.Delete(ctx, actor, ip, secID); delErr != nil && !errors.Is(delErr, secret.ErrNotFound) {
@@ -465,9 +469,42 @@ func (s *Service) DeleteAgent(ctx context.Context, actor, ip, agentID string, fo
 			}
 		}
 	}
-	_ = frpsAuthSecretID
 
-	s.recordAudit(ctx, audit.Event{
+	// 清理系统为该 agent 自动生成的 frp 密钥；用户自建密钥绝不自动删除，仍被其他资源引用（ErrInUse）时保留并记 Info。
+	owner := agentSystemOwner(agentID)
+	if metas, listErr := s.secrets.List(ctx); listErr == nil {
+		for _, meta := range metas {
+			if strings.TrimSpace(meta.SystemOwner) == owner {
+				systemSecretCandidates[meta.ID] = struct{}{}
+			}
+		}
+	} else {
+		s.logger.Warn("list secrets for agent system-secret cleanup failed", "agent_id", agentID, "error", listErr)
+	}
+	for secID := range systemSecretCandidates {
+		if secID == "" || secID == tokenID || secID == pendingID {
+			continue
+		}
+		meta, gErr := s.secrets.Get(ctx, secID)
+		if gErr != nil {
+			if !errors.Is(gErr, secret.ErrNotFound) {
+				s.logger.Warn("inspect candidate agent frp secret failed", "agent_id", agentID, "secret_id", secID, "error", gErr)
+			}
+			continue
+		}
+		if strings.TrimSpace(meta.SystemOwner) != owner {
+			continue
+		}
+		if delErr := s.secrets.Delete(ctx, actor, ip, secID); delErr != nil {
+			if errors.Is(delErr, secret.ErrInUse) {
+				s.logger.Info("retained system-generated agent frp secret still in use", "agent_id", agentID, "secret_id", secID)
+			} else if !errors.Is(delErr, secret.ErrNotFound) {
+				s.logger.Warn("cleanup system-generated agent frp secret failed", "agent_id", agentID, "secret_id", secID, "error", delErr)
+			}
+		}
+	}
+
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "agent.delete",
 		Target: agentID,
@@ -493,9 +530,13 @@ func (s *Service) resolveActiveTokenWithRecoveryLocked(ctx context.Context, rec 
 	if pendingID != "" {
 		pendingPlain, pErr := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), pendingID)
 		if pErr != nil {
-			// pending 密钥不存在则清理字段回退旧 token
-			_ = s.updateAgentRuntimeCols(agentID, map[string]any{"pending_token": ""})
-			rec.Set("pending_token", "")
+			if errors.Is(pErr, secret.ErrNotFound) {
+				// pending 密钥不存在则清理字段回退旧 token
+				_ = s.updateAgentRuntimeCols(agentID, map[string]any{"pending_token": ""})
+				rec.Set("pending_token", "")
+			} else {
+				return "", fmt.Errorf("resolve pending agent token: %w", pErr)
+			}
 		} else {
 			confirmErr := s.client.ConfirmToken(ctx, baseURL, spki, strings.TrimSpace(pendingPlain))
 			if confirmErr == nil {
@@ -601,7 +642,7 @@ func (s *Service) handleAgentCallFailure(ctx context.Context, rec *core.Record, 
 		"last_error": errMsg,
 	})
 	if auditAction != "" && prevStatus != nextStatus {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  SystemActorAgent,
 			Action: auditAction,
 			Target: rec.Id,

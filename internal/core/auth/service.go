@@ -129,6 +129,7 @@ func RequireRole(allowedRoles ...string) *hook.Handler[*core.RequestEvent] {
 type Service struct {
 	app            core.App
 	audit          audit.Recorder
+	logger         *slog.Logger
 	limiter        *LoginLimiter
 	setupLimiter   *LoginLimiter
 	setupMu        sync.Mutex
@@ -144,8 +145,16 @@ func NewService(app core.App, recorder audit.Recorder, limiter *LoginLimiter) *S
 	return &Service{
 		app:          app,
 		audit:        recorder,
+		logger:       slog.Default(),
 		limiter:      limiter,
 		setupLimiter: NewLoginLimiter(LimiterConfig{}),
+	}
+}
+
+// SetLogger 注入日志记录器（供审计写入失败等路径记录脱敏告警）。
+func (s *Service) SetLogger(logger *slog.Logger) {
+	if logger != nil {
+		s.logger = logger
 	}
 }
 
@@ -282,7 +291,7 @@ func (s *Service) Setup(ctx context.Context, ip string, in SetupInput) (*AuthRes
 
 	if limiter != nil {
 		if ok, retryAfter := limiter.Acquire("", ip); !ok {
-			s.recordAudit(ctx, audit.Event{
+			audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 				Actor:  "anonymous",
 				Action: audit.ActionAuthSetup,
 				Target: "setup",
@@ -310,7 +319,7 @@ func (s *Service) Setup(ctx context.Context, ip string, in SetupInput) (*AuthRes
 
 	provided := strings.TrimSpace(in.Token)
 	if s.setupToken == "" || provided == "" || subtle.ConstantTimeCompare([]byte(s.setupToken), []byte(provided)) != 1 {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  "anonymous",
 			Action: audit.ActionAuthSetup,
 			Target: "setup",
@@ -388,7 +397,7 @@ func (s *Service) Setup(ctx context.Context, ip string, in SetupInput) (*AuthRes
 		return nil, 0, fmt.Errorf("generate auth token: %w", err)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  created.Id,
 		Action: audit.ActionAuthSetup,
 		Target: created.Id,
@@ -415,7 +424,7 @@ func (s *Service) Login(ctx context.Context, ip string, in LoginInput) (*AuthRes
 
 	// 原子检查并预占失败次数，消除并发登录请求绕过限流的 TOCTOU 窗口。
 	if ok, retryAfter := s.limiter.Acquire(email, ip); !ok {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  email,
 			Action: audit.ActionAuthLoginFailure,
 			Target: email,
@@ -436,7 +445,7 @@ func (s *Service) Login(ctx context.Context, ip string, in LoginInput) (*AuthRes
 		}
 		// 账号不存在时执行恒定开销比较以减少时序差异。
 		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(in.Password))
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  email,
 			Action: audit.ActionAuthLoginFailure,
 			Target: email,
@@ -450,7 +459,7 @@ func (s *Service) Login(ctx context.Context, ip string, in LoginInput) (*AuthRes
 	}
 
 	if !rec.ValidatePassword(in.Password) {
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  rec.Id,
 			Action: audit.ActionAuthLoginFailure,
 			Target: rec.Id,
@@ -470,7 +479,7 @@ func (s *Service) Login(ctx context.Context, ip string, in LoginInput) (*AuthRes
 		return nil, 0, fmt.Errorf("generate auth token: %w", err)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  rec.Id,
 		Action: audit.ActionAuthLoginSuccess,
 		Target: rec.Id,
@@ -497,7 +506,7 @@ func (s *Service) Logout(ctx context.Context, user *core.Record, ip string) erro
 		return fmt.Errorf("revoke user tokens on logout: %w", err)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  user.Id,
 		Action: audit.ActionAuthLogout,
 		Target: user.Id,
@@ -516,13 +525,6 @@ func (s *Service) countUsers(app core.App) (int, error) {
 		return 0, fmt.Errorf("count users: %w", err)
 	}
 	return count, nil
-}
-
-func (s *Service) recordAudit(ctx context.Context, ev audit.Event) {
-	if s.audit == nil {
-		return
-	}
-	_ = s.audit.Record(ctx, ev)
 }
 
 func recordToUserInfo(r *core.Record) UserInfo {

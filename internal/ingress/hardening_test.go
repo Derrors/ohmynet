@@ -1,0 +1,1249 @@
+package ingress
+
+import (
+	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
+	"github.com/Derrors/ohmynet/migrations"
+	proxyproto "github.com/pires/go-proxyproto"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+type staticIngressInternalSysNet struct{}
+
+func (staticIngressInternalSysNet) Links() ([]netx.LinkInfo, error) {
+	return []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}}, nil
+}
+func (staticIngressInternalSysNet) Addrs(string) ([]netx.IPAddrInfo, error) {
+	return []netx.IPAddrInfo{
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8::10"), PrefixLen: 64, Scope: netx.ScopeGlobal, Permanent: true},
+	}, nil
+}
+func (staticIngressInternalSysNet) Routes(table, family int) ([]netx.RouteInfo, error) {
+	if table != 0 && table != netx.RouteTableMain {
+		return nil, nil
+	}
+	if family == netx.FamilyV6 {
+		return nil, nil
+	}
+	return []netx.RouteInfo{
+		{Table: netx.RouteTableMain, Family: netx.FamilyV4, Dst: netip.MustParsePrefix("0.0.0.0/0"), IsDefault: true, Gw: netip.MustParseAddr("192.168.1.1"), Src: netip.MustParseAddr("192.168.1.10"), LinkIndex: 2, LinkName: "eth0", Metric: 100},
+	}, nil
+}
+func (staticIngressInternalSysNet) Rules(int) ([]netx.RuleInfo, error) { return nil, nil }
+func (staticIngressInternalSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLookupResult, error) {
+	return netx.RouteLookupResult{LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1"), Src: netip.MustParseAddr("192.168.1.10"), Table: netx.RouteTableMain}, nil
+}
+func (staticIngressInternalSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) {
+	return nil, nil
+}
+
+func setupInternalIngressService(t *testing.T, netMgr *netx.Manager) (*Service, *core.BaseApp, *secret.Service) {
+	return setupInternalIngressServiceWithNow(t, netMgr, nil)
+}
+
+func setupInternalIngressServiceWithNow(t *testing.T, netMgr *netx.Manager, nowFn func() time.Time) (*Service, *core.BaseApp, *secret.Service) {
+	t.Helper()
+	app := pbtest.NewApp(t)
+
+	keyBytes := make([]byte, secret.MasterKeySize)
+	_, _ = rand.Read(keyBytes)
+	secSvc, err := secret.NewService(app, &secret.MasterKey{Bytes: keyBytes, Version: 1, Source: "test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if netMgr == nil {
+		netMgr = netx.NewManager(netx.Config{
+			Sys:              staticIngressInternalSysNet{},
+			OverrideSourceV4: netip.MustParseAddr("192.168.1.10"),
+		})
+	}
+	svc, err := NewService(ServiceConfig{
+		App:           app,
+		NetMgr:        netMgr,
+		Secrets:       secSvc,
+		AdminHTTPAddr: "127.0.0.1:8787",
+		Now:           nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Stop)
+	return svc, app, secSvc
+}
+
+func insertInternalTestCert(t *testing.T, app *core.BaseApp, secSvc *secret.Service, svc *Service, domain string) *x509.CertPool {
+	t.Helper()
+	ctx := context.Background()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(9001),
+		Subject:               pkix.Name{CommonName: domain},
+		DNSNames:              []string{domain},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	keySec, err := secSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+		Name:  "tls-" + domain,
+		Kind:  secret.KindTLSKey,
+		Value: string(keyPEM),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	col, err := app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := core.NewRecord(col)
+	rec.Set("account", "acc-test")
+	rec.Set("dns_provider", "prov-test")
+	rec.Set("key_type", "ec256")
+	rec.Set("domains", fmt.Sprintf("[%q]", domain))
+	rec.Set("cert_pem", string(certPEM))
+	rec.Set("key", keySec.ID)
+	rec.Set("not_before", time.Now().Add(-time.Hour).UTC().Format(time.RFC3339))
+	rec.Set("not_after", tmpl.NotAfter.UTC().Format(time.RFC3339))
+	rec.Set("status", "valid")
+	rec.Set("deploy_ingress", true)
+	if err := app.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ReloadCertificates(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(certPEM)
+	return pool
+}
+
+func TestBasicAuthSignedBypassCookiePreventsBruteForceAndStripsFromUpstream(t *testing.T) {
+	ctx := context.Background()
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	svc, app, secSvc := setupInternalIngressServiceWithNow(t, nil, nowFn)
+	var verifyCalls atomic.Int64
+	svc.verifyBasicAuthFn = func(_ string, user, pass string) bool {
+		verifyCalls.Add(1)
+		return user == "alice" && pass == "pw-0421"
+	}
+	poolA := insertInternalTestCert(t, app, secSvc, svc, "auth.example.com")
+	poolB := insertInternalTestCert(t, app, secSvc, svc, "other.example.com")
+
+	var (
+		backendMu          sync.Mutex
+		lastBackendCookies []string
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backendMu.Lock()
+		lastBackendCookies = append([]string(nil), r.Header.Values("Cookie")...)
+		backendMu.Unlock()
+		_, _ = w.Write([]byte("secret-ok"))
+	}))
+	defer upstream.Close()
+
+	baSec, err := secSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+		Name:  "portal-ba",
+		Kind:  secret.KindBasicAuth,
+		Value: "alice:pw-0421",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateRoute(ctx, "admin", "127.0.0.1", RouteInput{
+		Hostname:          "auth.example.com",
+		Upstream:          upstream.URL,
+		Access:            AccessBasicAuth,
+		BasicAuthSecretID: baSec.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateRoute(ctx, "admin", "127.0.0.1", RouteInput{
+		Hostname:          "other.example.com",
+		Upstream:          upstream.URL,
+		Access:            AccessBasicAuth,
+		BasicAuthSecretID: baSec.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	st, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+		DirectListen: []string{"127.0.0.1:0"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := st.Listeners[0].BoundAddr
+
+	newClient := func(host string, pool *x509.CertPool) *http.Client {
+		return &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{ServerName: host, RootCAs: pool},
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, network, addr)
+				},
+			},
+		}
+	}
+	clientA := newClient("auth.example.com", poolA)
+	defer clientA.CloseIdleConnections()
+	clientB := newClient("other.example.com", poolB)
+	defer clientB.CloseIdleConnections()
+
+	doReq := func(cl *http.Client, host, userPass, cookieHdr string) (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodGet, "https://"+host+"/", nil)
+		if err != nil {
+			return nil, err
+		}
+		if userPass != "" {
+			req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(userPass)))
+		}
+		if cookieHdr != "" {
+			req.Header.Set("Cookie", cookieHdr)
+		}
+		return cl.Do(req)
+	}
+
+	// 1. 合法用户登录成功：下发签名 Cookie（HttpOnly / Secure / SameSite=Lax / 12h）
+	resp1, err := doReq(clientA, "auth.example.com", "alice:pw-0421", "")
+	if err != nil {
+		t.Fatalf("initial valid login: %v", err)
+	}
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on initial login, got %d", resp1.StatusCode)
+	}
+	var bypassCookie *http.Cookie
+	for _, c := range resp1.Cookies() {
+		if c.Name == basicAuthBypassCookieName {
+			bypassCookie = c
+			break
+		}
+	}
+	if bypassCookie == nil {
+		t.Fatalf("expected %s cookie on successful basic auth, got cookies=%+v", basicAuthBypassCookieName, resp1.Cookies())
+	}
+	if !bypassCookie.HttpOnly || !bypassCookie.Secure || bypassCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("unexpected cookie security attributes: %+v", bypassCookie)
+	}
+	if bypassCookie.MaxAge != int(basicAuthBypassCookieTTL/time.Second) {
+		t.Fatalf("expected cookie MaxAge=%d (12h), got %d", int(basicAuthBypassCookieTTL/time.Second), bypassCookie.MaxAge)
+	}
+
+	// 2. 攻击者从同出口 IP 触发限流，再尝试穷举包含已缓存真实密码 pw-0421 在内的候选口令：全部必须返回 429！
+	for i := 0; i < 12; i++ {
+		r, err := doReq(clientA, "auth.example.com", "alice:wrong-init", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+	}
+	for i := 415; i <= 430; i++ {
+		guess := fmt.Sprintf("alice:pw-%04d", i)
+		r, err := doReq(clientA, "auth.example.com", guess, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("rate-limited probe without cookie guessed %q and got %d (must be 429)", guess, r.StatusCode)
+		}
+	}
+
+	// 3. 携带有效签名 Cookie 且凭据一致的合法客户端在限流期间仍返回 200，且后端收不到内部 Cookie（但保留业务 Cookie）
+	validCookieHdr := fmt.Sprintf("app_session=keep-me; %s=%s; theme=dark", bypassCookie.Name, bypassCookie.Value)
+	respLegit, err := doReq(clientA, "auth.example.com", "alice:pw-0421", validCookieHdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respLegit.Body.Close()
+	if respLegit.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for legitimate client with valid signed cookie during rate limit, got %d", respLegit.StatusCode)
+	}
+	backendMu.Lock()
+	gotCookies := strings.Join(lastBackendCookies, "; ")
+	backendMu.Unlock()
+	if strings.Contains(gotCookies, basicAuthBypassCookieName) || strings.Contains(gotCookies, bypassCookie.Value) {
+		t.Fatalf("internal bypass cookie leaked to upstream backend: %q", gotCookies)
+	}
+	if !strings.Contains(gotCookies, "app_session=keep-me") || !strings.Contains(gotCookies, "theme=dark") {
+		t.Fatalf("expected non-internal cookies preserved for backend, got %q", gotCookies)
+	}
+
+	// 仅带内部 Cookie 时，转发到后端后不应残留空 Cookie 头
+	respOnlyInternal, err := doReq(clientA, "auth.example.com", "alice:pw-0421", bypassCookie.Name+"="+bypassCookie.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respOnlyInternal.Body.Close()
+	if respOnlyInternal.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", respOnlyInternal.StatusCode)
+	}
+	backendMu.Lock()
+	gotOnly := append([]string(nil), lastBackendCookies...)
+	backendMu.Unlock()
+	if len(gotOnly) != 0 {
+		t.Fatalf("expected Cookie header stripped completely when only bypass cookie sent, got %v", gotOnly)
+	}
+
+	// 4. 篡改 Cookie（改中间字节）、仅改 base64 尾字符填充位、换路由、换凭据（均在限流窗口内）：一律不能跳过限流（返回 429）
+	expPart, sigPart, hasDot := strings.Cut(bypassCookie.Value, ".")
+	if !hasDot {
+		t.Fatalf("unexpected bypass cookie format: %q", bypassCookie.Value)
+	}
+	sigBytes, err := base64.RawURLEncoding.Strict().DecodeString(sigPart)
+	if err != nil {
+		t.Fatalf("strict decode bypass cookie signature: %v", err)
+	}
+	midFlipped := append([]byte(nil), sigBytes...)
+	midFlipped[len(midFlipped)/2] ^= 0x55
+	tampered := bypassCookie.Name + "=" + expPart + "." + base64.RawURLEncoding.EncodeToString(midFlipped)
+	if r, err := doReq(clientA, "auth.example.com", "alice:pw-0421", tampered); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("tampered cookie (middle byte flipped) must not bypass rate limit, got %d", r.StatusCode)
+		}
+	}
+
+	// 仅翻转 32 字节 RawURL base64 尾字符的低位填充比特：非 Strict 解码会还原出完全相同的 32 字节，
+	// 启用 RawURLEncoding.Strict() 后必须拒绝这种非规范编码（返回 429）。
+	const urlB64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	lastIdx := strings.IndexByte(urlB64Alphabet, sigPart[len(sigPart)-1])
+	if lastIdx < 0 {
+		t.Fatalf("unexpected last base64 char %q", sigPart[len(sigPart)-1])
+	}
+	nonCanonicalSig := sigPart[:len(sigPart)-1] + string(urlB64Alphabet[lastIdx^1])
+	if looseDecoded, err := base64.RawURLEncoding.DecodeString(nonCanonicalSig); err != nil || string(looseDecoded) != string(sigBytes) {
+		t.Fatalf("test setup bug: expected non-strict decode to match original bytes (err=%v)", err)
+	}
+	if _, err := base64.RawURLEncoding.Strict().DecodeString(nonCanonicalSig); err == nil {
+		t.Fatal("test setup bug: expected Strict decode to reject non-canonical padding bits")
+	}
+	paddingTampered := bypassCookie.Name + "=" + expPart + "." + nonCanonicalSig
+	if r, err := doReq(clientA, "auth.example.com", "alice:pw-0421", paddingTampered); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("non-canonical padding-bit tampered cookie must be rejected with 429, got %d", r.StatusCode)
+		}
+	}
+	if r, err := doReq(clientB, "other.example.com", "alice:pw-0421", bypassCookie.Name+"="+bypassCookie.Value); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("cookie from another route must not bypass rate limit, got %d", r.StatusCode)
+		}
+	}
+	if r, err := doReq(clientA, "auth.example.com", "alice:other-pass", bypassCookie.Name+"="+bypassCookie.Value); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("cookie with mismatched Authorization credentials must not bypass rate limit, got %d", r.StatusCode)
+		}
+	}
+
+	// 5. 推进时钟超过 12 小时令 Cookie 过期，重新触发限流后，过期 Cookie 无法再跳过限流（返回 429）
+	advance(basicAuthBypassCookieTTL + time.Minute)
+	for i := 0; i < 12; i++ {
+		r, err := doReq(clientA, "auth.example.com", "alice:wrong-after-exp", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+	}
+	if r, err := doReq(clientA, "auth.example.com", "alice:pw-0421", bypassCookie.Name+"="+bypassCookie.Value); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("expired cookie must not bypass rate limit, got %d", r.StatusCode)
+		}
+	}
+
+	// 6. 限流窗口过后重新签发 Cookie，随后密钥缓存失效（模拟密码轮换调用 InvalidateSecretCache），
+	// 旧 Cookie 立即失效且不得触发 bcrypt 校验
+	advance(2 * time.Minute)
+	respFresh, err := doReq(clientA, "auth.example.com", "alice:pw-0421", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respFresh.Body.Close()
+	if respFresh.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after rate limit window elapsed, got %d", respFresh.StatusCode)
+	}
+	var freshCookie *http.Cookie
+	for _, c := range respFresh.Cookies() {
+		if c.Name == basicAuthBypassCookieName {
+			freshCookie = c
+			break
+		}
+	}
+	if freshCookie == nil {
+		t.Fatalf("expected fresh bypass cookie, got %+v", respFresh.Cookies())
+	}
+	for i := 0; i < 12; i++ {
+		r, err := doReq(clientA, "auth.example.com", "alice:wrong-before-rotate", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+	}
+	svc.InvalidateSecretCache()
+	callsBeforeInvalidated := verifyCalls.Load()
+	if r, err := doReq(clientA, "auth.example.com", "alice:pw-0421", freshCookie.Name+"="+freshCookie.Value); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("cookie issued before InvalidateSecretCache must not bypass rate limit, got %d", r.StatusCode)
+		}
+	}
+	if verifyCalls.Load() != callsBeforeInvalidated {
+		t.Fatalf("invalidated cookie triggered verifyBasicAuthFn (%d -> %d)", callsBeforeInvalidated, verifyCalls.Load())
+	}
+}
+
+func TestApplyListenersDiffPreservesUnchangedListenerAndActiveSSE(t *testing.T) {
+	ctx := context.Background()
+	svc, app, secSvc := setupInternalIngressService(t, nil)
+	pool := insertInternalTestCert(t, app, secSvc, svc, "sse.example.com")
+
+	sseReady := make(chan struct{})
+	var sseReadyOnce sync.Once
+	sseSendSecond := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "no flusher", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "data: event-1\n\n")
+		flusher.Flush()
+		sseReadyOnce.Do(func() { close(sseReady) })
+
+		select {
+		case <-sseSendSecond:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: event-2\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	if _, err := svc.CreateRoute(ctx, "admin", "127.0.0.1", RouteInput{
+		Hostname: "sse.example.com",
+		Upstream: upstream.URL,
+		Access:   AccessPublic,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 找三个空闲端口用于显式配置地址（因为 diff 按 configAddr 匹配）
+	allocFreeAddr := func() string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := ln.Addr().String()
+		_ = ln.Close()
+		return a
+	}
+	addrKeep := allocFreeAddr()
+	addrOld := allocFreeAddr()
+	addrNew := allocFreeAddr()
+
+	if _, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+		DirectListen: []string{addrKeep, addrOld},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc.listenerMu.Lock()
+	if len(svc.listeners) != 2 {
+		svc.listenerMu.Unlock()
+		t.Fatalf("expected 2 listeners, got %d", len(svc.listeners))
+	}
+	origKeepListener := svc.listeners[0]
+	svc.listenerMu.Unlock()
+
+	// 在 addrKeep 上建立一条活跃的 SSE 长连接
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{ServerName: "sse.example.com", RootCAs: pool},
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, addrKeep)
+			},
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	req, _ := http.NewRequest(http.MethodGet, "https://sse.example.com/events", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("open SSE on addrKeep: %v", err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	select {
+	case <-sseReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSE stream did not produce first event")
+	}
+	line1, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(line1, "event-1") {
+		t.Fatalf("read first SSE event failed: line=%q err=%v", line1, err)
+	}
+	_, _ = reader.ReadString('\n') // blank line
+
+	// 修改第二个地址（addrOld -> addrNew），保留 addrKeep
+	stAfter, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+		DirectListen: []string{addrKeep, addrNew},
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings diff failed: %v", err)
+	}
+	if len(stAfter.Listeners) != 2 || stAfter.Listeners[0].Address != addrKeep || stAfter.Listeners[1].Address != addrNew {
+		t.Fatalf("unexpected listener order after diff update: %+v", stAfter.Listeners)
+	}
+
+	// 断言 addrKeep 仍是同一个 activeListener 实例
+	svc.listenerMu.Lock()
+	afterKeepListener := svc.listeners[0]
+	svc.listenerMu.Unlock()
+	if afterKeepListener != origKeepListener {
+		t.Fatalf("unchanged listener %s was recreated instead of preserved", addrKeep)
+	}
+
+	// 释放第二个 SSE 事件，断言原有长连接仍然完好收到 event-2
+	close(sseSendSecond)
+	line2, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(line2, "event-2") {
+		t.Fatalf("active SSE connection on unchanged listener was broken during UpdateSettings: line=%q err=%v", line2, err)
+	}
+
+	// 验证失败占位项会在后续重载时被重试，且保持配置顺序。
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflictAddr := blocker.Addr().String()
+	stFail, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+		DirectListen: []string{addrKeep, conflictAddr},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stFail.Listeners) != 2 || !stFail.Listeners[0].Listening || stFail.Listeners[1].Listening || stFail.Listeners[1].Error == "" {
+		t.Fatalf("expected failed placeholder for occupied port, got %+v", stFail.Listeners)
+	}
+	_ = blocker.Close()
+
+	stRetry, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+		DirectListen: []string{addrKeep, conflictAddr},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stRetry.Listeners) != 2 || !stRetry.Listeners[0].Listening || !stRetry.Listeners[1].Listening || stRetry.Listeners[1].Address != conflictAddr {
+		t.Fatalf("expected previously failed listener to succeed on retry in order, got %+v", stRetry.Listeners)
+	}
+}
+
+func TestIngressListenerResourceLimitsAndSlowHeaderTimeout(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("default_limits_applied_to_direct_and_frp_without_overall_rw_timeout", func(t *testing.T) {
+		svc, app, secSvc := setupInternalIngressService(t, nil)
+		_ = insertInternalTestCert(t, app, secSvc, svc, "cfg.example.com")
+		if err := svc.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+			DirectListen: []string{"127.0.0.1:0"},
+			FRPListen:    "127.0.0.1:0",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		svc.listenerMu.Lock()
+		listeners := append([]*activeListener(nil), svc.listeners...)
+		svc.listenerMu.Unlock()
+		if len(listeners) != 2 {
+			t.Fatalf("expected 2 listeners (direct+frp), got %d", len(listeners))
+		}
+		for _, al := range listeners {
+			srv := al.server
+			if srv == nil {
+				t.Fatalf("listener %s has nil http.Server", al.listenerType)
+			}
+			if srv.ReadHeaderTimeout != ingressReadHeaderTimeout {
+				t.Errorf("%s ReadHeaderTimeout=%v want %v", al.listenerType, srv.ReadHeaderTimeout, ingressReadHeaderTimeout)
+			}
+			if srv.IdleTimeout != ingressIdleTimeout {
+				t.Errorf("%s IdleTimeout=%v want %v", al.listenerType, srv.IdleTimeout, ingressIdleTimeout)
+			}
+			if srv.ReadTimeout != 0 || srv.WriteTimeout != 0 {
+				t.Errorf("%s must not set overall ReadTimeout/WriteTimeout, got read=%v write=%v", al.listenerType, srv.ReadTimeout, srv.WriteTimeout)
+			}
+			if srv.HTTP2 == nil || srv.HTTP2.MaxConcurrentStreams != ingressMaxConcurrentStreams {
+				t.Errorf("%s HTTP2.MaxConcurrentStreams=%+v want %d", al.listenerType, srv.HTTP2, ingressMaxConcurrentStreams)
+			}
+		}
+	})
+
+	t.Run("http2_settings_frame_advertises_max_concurrent_streams_100", func(t *testing.T) {
+		svc, app, secSvc := setupInternalIngressService(t, nil)
+		pool := insertInternalTestCert(t, app, secSvc, svc, "h2.example.com")
+		if err := svc.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		st, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+			DirectListen: []string{"127.0.0.1:0"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := st.Listeners[0].BoundAddr
+
+		conn, err := tls.Dial("tcp", addr, &tls.Config{
+			ServerName: "h2.example.com",
+			RootCAs:    pool,
+			NextProtos: []string{"h2"},
+		})
+		if err != nil {
+			t.Fatalf("h2 tls dial: %v", err)
+		}
+		defer conn.Close()
+		if proto := conn.ConnectionState().NegotiatedProtocol; proto != "h2" {
+			t.Fatalf("expected negotiated protocol h2, got %q", proto)
+		}
+
+		// 发送 HTTP/2 客户端序言与空 SETTINGS 帧，读取服务端首个非 ACK SETTINGS 帧并核对 MAX_CONCURRENT_STREAMS=100。
+		const h2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+		emptySettings := []byte{0, 0, 0, 0x04, 0x00, 0, 0, 0, 0}
+		if _, err := conn.Write(append([]byte(h2Preface), emptySettings...)); err != nil {
+			t.Fatalf("write h2 preface: %v", err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+
+		var foundMaxStreams bool
+		var gotMaxStreams uint32
+		for frameIdx := 0; frameIdx < 4 && !foundMaxStreams; frameIdx++ {
+			hdr := make([]byte, 9)
+			if _, err := io.ReadFull(conn, hdr); err != nil {
+				t.Fatalf("read h2 frame header %d: %v", frameIdx, err)
+			}
+			length := int(hdr[0])<<16 | int(hdr[1])<<8 | int(hdr[2])
+			frameType := hdr[3]
+			flags := hdr[4]
+			payload := make([]byte, length)
+			if length > 0 {
+				if _, err := io.ReadFull(conn, payload); err != nil {
+					t.Fatalf("read h2 frame payload %d: %v", frameIdx, err)
+				}
+			}
+			if frameType == 0x04 && (flags&0x01) == 0 {
+				for i := 0; i+6 <= len(payload); i += 6 {
+					id := binary.BigEndian.Uint16(payload[i : i+2])
+					val := binary.BigEndian.Uint32(payload[i+2 : i+6])
+					if id == 0x03 {
+						foundMaxStreams = true
+						gotMaxStreams = val
+					}
+				}
+			}
+		}
+		if !foundMaxStreams || gotMaxStreams != ingressMaxConcurrentStreams {
+			t.Fatalf("HTTP/2 SETTINGS MAX_CONCURRENT_STREAMS = (%v, %d), want (true, %d)", foundMaxStreams, gotMaxStreams, ingressMaxConcurrentStreams)
+		}
+	})
+
+	t.Run("global_limit_full_with_idle_connections_evicts_earliest_idle_for_new_connection", func(t *testing.T) {
+		svc, app, secSvc := setupInternalIngressService(t, nil)
+		svc.maxConnectionsOverride = 2
+		svc.maxConnsPerSourceOverride = 10
+		pool := insertInternalTestCert(t, app, secSvc, svc, "evict.example.com")
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer upstream.Close()
+		if _, err := svc.CreateRoute(ctx, "admin", "127.0.0.1", RouteInput{
+			Hostname: "evict.example.com",
+			Upstream: upstream.URL,
+			Access:   AccessPublic,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		st, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+			DirectListen: []string{"127.0.0.1:0"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := st.Listeners[0].BoundAddr
+
+		doH1Req := func(conn *tls.Conn, br *bufio.Reader) error {
+			if _, err := fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: evict.example.com\r\n\r\n"); err != nil {
+				return err
+			}
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				return err
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("unexpected status %d", resp.StatusCode)
+			}
+			return nil
+		}
+
+		tlsCfg := &tls.Config{ServerName: "evict.example.com", RootCAs: pool, NextProtos: []string{"http/1.1"}}
+		c1, err := tls.Dial("tcp", addr, tlsCfg)
+		if err != nil {
+			t.Fatalf("dial c1: %v", err)
+		}
+		defer c1.Close()
+		br1 := bufio.NewReader(c1)
+		if err := doH1Req(c1, br1); err != nil {
+			t.Fatalf("c1 first req: %v", err)
+		}
+		// 确保 c1 先于 c2 进入 StateIdle
+		time.Sleep(30 * time.Millisecond)
+
+		c2, err := tls.Dial("tcp", addr, tlsCfg)
+		if err != nil {
+			t.Fatalf("dial c2: %v", err)
+		}
+		defer c2.Close()
+		br2 := bufio.NewReader(c2)
+		if err := doH1Req(c2, br2); err != nil {
+			t.Fatalf("c2 first req: %v", err)
+		}
+		time.Sleep(30 * time.Millisecond)
+
+		// 全局名额已满（2/2）且 c1/c2 均为空闲保持连接：c3 必须在 2 秒期限内淘汰最早进入空闲的 c1 并成功获得 200，
+		// 同时 c2 保持存活；若去掉 ConnState 驱逐，c3 会卡在 2 秒超时失败而非苦等 120 秒 IdleTimeout。
+		c3, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", addr, tlsCfg)
+		if err != nil {
+			t.Fatalf("dial c3 within 2s deadline: %v", err)
+		}
+		defer c3.Close()
+		_ = c3.SetDeadline(time.Now().Add(2 * time.Second))
+		br3 := bufio.NewReader(c3)
+		if err := doH1Req(c3, br3); err != nil {
+			t.Fatalf("c3 should succeed within 2s by evicting earliest idle conn c1: %v", err)
+		}
+		_ = c3.SetDeadline(time.Time{})
+
+		// c1 应已被服务端关闭
+		_ = c1.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		if _, err := br1.ReadByte(); err == nil {
+			t.Fatal("expected earliest idle connection c1 to be closed upon eviction")
+		}
+		// c2 仍保持可用
+		if err := doH1Req(c2, br2); err != nil {
+			t.Fatalf("newer idle connection c2 must stay alive after c1 eviction: %v", err)
+		}
+	})
+
+	t.Run("max_connections_queues_excess_when_active_connections_occupy_all_slots", func(t *testing.T) {
+		svc, app, secSvc := setupInternalIngressService(t, nil)
+		svc.maxConnectionsOverride = 2
+		svc.maxConnsPerSourceOverride = 10
+		pool := insertInternalTestCert(t, app, secSvc, svc, "cap.example.com")
+
+		releaseActive := make(chan struct{})
+		var activeEntered atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/hold" {
+				activeEntered.Add(1)
+				select {
+				case <-releaseActive:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer upstream.Close()
+		if _, err := svc.CreateRoute(ctx, "admin", "127.0.0.1", RouteInput{
+			Hostname: "cap.example.com",
+			Upstream: upstream.URL,
+			Access:   AccessPublic,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		st, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+			DirectListen: []string{"127.0.0.1:0"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := st.Listeners[0].BoundAddr
+
+		tlsCfg := &tls.Config{ServerName: "cap.example.com", RootCAs: pool, NextProtos: []string{"http/1.1"}}
+		holdClient := func(path string) (chan error, func()) {
+			c, err := tls.Dial("tcp", addr, tlsCfg)
+			if err != nil {
+				t.Fatalf("dial %s: %v", path, err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				defer c.Close()
+				if _, wErr := fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: cap.example.com\r\nConnection: close\r\n\r\n", path); wErr != nil {
+					done <- wErr
+					return
+				}
+				resp, rErr := http.ReadResponse(bufio.NewReader(c), nil)
+				if rErr != nil {
+					done <- rErr
+					return
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					done <- fmt.Errorf("status=%d", resp.StatusCode)
+					return
+				}
+				done <- nil
+			}()
+			return done, func() { _ = c.Close() }
+		}
+
+		c1Done, closeC1 := holdClient("/hold")
+		defer closeC1()
+		c2Done, closeC2 := holdClient("/hold")
+		defer closeC2()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for activeEntered.Load() < 2 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if activeEntered.Load() < 2 {
+			t.Fatalf("expected 2 active in-flight requests, got %d", activeEntered.Load())
+		}
+
+		// 两条连接均处于活跃请求中（无空闲连接可腾退），第 3 条连接必须排队等待空槽。
+		c3Done := make(chan error, 1)
+		go func() {
+			c3, dErr := tls.Dial("tcp", addr, tlsCfg)
+			if dErr != nil {
+				c3Done <- dErr
+				return
+			}
+			defer c3.Close()
+			if _, wErr := fmt.Fprintf(c3, "GET /fast HTTP/1.1\r\nHost: cap.example.com\r\nConnection: close\r\n\r\n"); wErr != nil {
+				c3Done <- wErr
+				return
+			}
+			resp, rErr := http.ReadResponse(bufio.NewReader(c3), nil)
+			if rErr != nil {
+				c3Done <- rErr
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				c3Done <- fmt.Errorf("status=%d", resp.StatusCode)
+				return
+			}
+			c3Done <- nil
+		}()
+
+		select {
+		case err := <-c3Done:
+			t.Fatalf("expected 3rd connection to wait while 2 active connections hold all slots, finished early: %v", err)
+		case <-time.After(120 * time.Millisecond):
+		}
+
+		// 释放活跃请求后，c1/c2 正常完成且 c3 立刻获得名额并返回 200。
+		close(releaseActive)
+		for name, ch := range map[string]chan error{"c1": c1Done, "c2": c2Done, "c3": c3Done} {
+			select {
+			case err := <-ch:
+				if err != nil {
+					t.Fatalf("%s failed: %v", name, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s did not complete after releasing active slots", name)
+			}
+		}
+	})
+
+	t.Run("direct_per_source_limit_blocks_excess_from_same_ip_while_other_source_succeeds", func(t *testing.T) {
+		svc, app, secSvc := setupInternalIngressService(t, nil)
+		svc.maxConnectionsOverride = 10
+		svc.maxConnsPerSourceOverride = 2
+		pool := insertInternalTestCert(t, app, secSvc, svc, "src.example.com")
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer upstream.Close()
+		if _, err := svc.CreateRoute(ctx, "admin", "127.0.0.1", RouteInput{
+			Hostname: "src.example.com",
+			Upstream: upstream.URL,
+			Access:   AccessPublic,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		st, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+			DirectListen: []string{"127.0.0.1:0"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := st.Listeners[0].BoundAddr
+		tlsCfg := &tls.Config{ServerName: "src.example.com", RootCAs: pool, NextProtos: []string{"http/1.1"}}
+
+		dialFrom := func(localIP string) (*tls.Conn, error) {
+			d := &net.Dialer{
+				LocalAddr: &net.TCPAddr{IP: net.ParseIP(localIP)},
+				Timeout:   2 * time.Second,
+			}
+			raw, err := d.Dial("tcp", addr)
+			if err != nil {
+				return nil, err
+			}
+			tc := tls.Client(raw, tlsCfg)
+			_ = tc.SetDeadline(time.Now().Add(2 * time.Second))
+			if err := tc.Handshake(); err != nil {
+				_ = raw.Close()
+				return nil, err
+			}
+			_ = tc.SetDeadline(time.Time{})
+			return tc, nil
+		}
+		sendReq := func(tc *tls.Conn) error {
+			if _, err := fmt.Fprintf(tc, "GET / HTTP/1.1\r\nHost: src.example.com\r\n\r\n"); err != nil {
+				return err
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(tc), nil)
+			if err != nil {
+				return err
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("status=%d", resp.StatusCode)
+			}
+			return nil
+		}
+
+		// 来源 127.0.0.1 占满单来源上限（2）
+		c1, err := dialFrom("127.0.0.1")
+		if err != nil {
+			t.Fatalf("127.0.0.1 conn 1: %v", err)
+		}
+		defer c1.Close()
+		if err := sendReq(c1); err != nil {
+			t.Fatalf("c1 req: %v", err)
+		}
+		c2, err := dialFrom("127.0.0.1")
+		if err != nil {
+			t.Fatalf("127.0.0.1 conn 2: %v", err)
+		}
+		defer c2.Close()
+		if err := sendReq(c2); err != nil {
+			t.Fatalf("c2 req: %v", err)
+		}
+
+		// 来源 127.0.0.1 第 3 条连接应被拒绝关闭
+		if c3, err := dialFrom("127.0.0.1"); err == nil {
+			reqErr := sendReq(c3)
+			_ = c3.Close()
+			if reqErr == nil {
+				t.Fatal("expected 3rd connection from 127.0.0.1 to be rejected by per-source limit")
+			}
+		}
+
+		// 另一来源 127.0.0.2 不受影响，仍可正常连接并得到 200
+		other, err := dialFrom("127.0.0.2")
+		if err != nil {
+			t.Fatalf("other source 127.0.0.2 must still connect when 127.0.0.1 hits per-source limit: %v", err)
+		}
+		defer other.Close()
+		if err := sendReq(other); err != nil {
+			t.Fatalf("other source 127.0.0.2 request failed: %v", err)
+		}
+	})
+
+	t.Run("frp_per_source_limit_counts_by_proxy_header_source_ip_and_ipv6_64", func(t *testing.T) {
+		svc, app, secSvc := setupInternalIngressService(t, nil)
+		svc.maxConnectionsOverride = 16
+		svc.maxConnsPerSourceOverride = 2
+		pool := insertInternalTestCert(t, app, secSvc, svc, "frp.example.com")
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("frp-ok"))
+		}))
+		defer upstream.Close()
+		if _, err := svc.CreateRoute(ctx, "admin", "127.0.0.1", RouteInput{
+			Hostname: "frp.example.com",
+			Upstream: upstream.URL,
+			Access:   AccessPublic,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		st, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+			FRPListen: "127.0.0.1:0",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := st.Listeners[0].BoundAddr
+		_, portStr, _ := net.SplitHostPort(addr)
+		var dstPort int
+		_, _ = fmt.Sscanf(portStr, "%d", &dstPort)
+		tlsCfg := &tls.Config{ServerName: "frp.example.com", RootCAs: pool, NextProtos: []string{"http/1.1"}}
+
+		dialFRP := func(proxySrcIP string) (*tls.Conn, error) {
+			raw, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", addr)
+			if err != nil {
+				return nil, err
+			}
+			ip := net.ParseIP(proxySrcIP)
+			tp := proxyproto.TCPv4
+			dstIP := net.ParseIP("127.0.0.1")
+			if ip.To4() == nil {
+				tp = proxyproto.TCPv6
+				dstIP = net.ParseIP("::1")
+			}
+			hdr := &proxyproto.Header{
+				Version:           2,
+				Command:           proxyproto.PROXY,
+				TransportProtocol: tp,
+				SourceAddr:        &net.TCPAddr{IP: ip, Port: 50000},
+				DestinationAddr:   &net.TCPAddr{IP: dstIP, Port: dstPort},
+			}
+			if _, err := hdr.WriteTo(raw); err != nil {
+				_ = raw.Close()
+				return nil, err
+			}
+			tc := tls.Client(raw, tlsCfg)
+			_ = tc.SetDeadline(time.Now().Add(2 * time.Second))
+			if err := tc.Handshake(); err != nil {
+				_ = raw.Close()
+				return nil, err
+			}
+			_ = tc.SetDeadline(time.Time{})
+			return tc, nil
+		}
+		sendReq := func(tc *tls.Conn) error {
+			if _, err := fmt.Fprintf(tc, "GET / HTTP/1.1\r\nHost: frp.example.com\r\n\r\n"); err != nil {
+				return err
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(tc), nil)
+			if err != nil {
+				return err
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("status=%d", resp.StatusCode)
+			}
+			return nil
+		}
+
+		// 所有 TCP 连接都来自 127.0.0.1，但按 PROXY 头中的源地址分别计数：
+		// 198.51.100.10 占满 2 条连接，第 3 条被拒；198.51.100.20 仍可正常连接。
+		a1, err := dialFRP("198.51.100.10")
+		if err != nil {
+			t.Fatalf("frp A1: %v", err)
+		}
+		defer a1.Close()
+		if err := sendReq(a1); err != nil {
+			t.Fatal(err)
+		}
+		a2, err := dialFRP("198.51.100.10")
+		if err != nil {
+			t.Fatalf("frp A2: %v", err)
+		}
+		defer a2.Close()
+		if err := sendReq(a2); err != nil {
+			t.Fatal(err)
+		}
+		if a3, err := dialFRP("198.51.100.10"); err == nil {
+			rErr := sendReq(a3)
+			_ = a3.Close()
+			if rErr == nil {
+				t.Fatal("expected 3rd frp connection from PROXY source 198.51.100.10 to be rejected")
+			}
+		}
+
+		b1, err := dialFRP("198.51.100.20")
+		if err != nil {
+			t.Fatalf("frp other PROXY source 198.51.100.20 must succeed: %v", err)
+		}
+		defer b1.Close()
+		if err := sendReq(b1); err != nil {
+			t.Fatalf("frp other-source req: %v", err)
+		}
+
+		// IPv6 按 /64 聚合：2001:db8:abcd::1 与 ::2 共享同一 /64 桶，::3 被拒；另一 /64（2001:db8:beef::1）放行。
+		v6a, err := dialFRP("2001:db8:abcd::1")
+		if err != nil {
+			t.Fatalf("frp v6a: %v", err)
+		}
+		defer v6a.Close()
+		if err := sendReq(v6a); err != nil {
+			t.Fatal(err)
+		}
+		v6b, err := dialFRP("2001:db8:abcd::2")
+		if err != nil {
+			t.Fatalf("frp v6b: %v", err)
+		}
+		defer v6b.Close()
+		if err := sendReq(v6b); err != nil {
+			t.Fatal(err)
+		}
+		if v6c, err := dialFRP("2001:db8:abcd::3"); err == nil {
+			rErr := sendReq(v6c)
+			_ = v6c.Close()
+			if rErr == nil {
+				t.Fatal("expected 3rd frp connection in same IPv6 /64 (2001:db8:abcd::/64) to be rejected")
+			}
+		}
+		v6other, err := dialFRP("2001:db8:beef::1")
+		if err != nil {
+			t.Fatalf("frp other IPv6 /64 must succeed: %v", err)
+		}
+		defer v6other.Close()
+		if err := sendReq(v6other); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("slow_request_header_closed_after_read_header_timeout", func(t *testing.T) {
+		svc, app, secSvc := setupInternalIngressService(t, nil)
+		svc.readHeaderTimeoutOverride = 120 * time.Millisecond
+		pool := insertInternalTestCert(t, app, secSvc, svc, "slow.example.com")
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer upstream.Close()
+		if _, err := svc.CreateRoute(ctx, "admin", "127.0.0.1", RouteInput{
+			Hostname: "slow.example.com",
+			Upstream: upstream.URL,
+			Access:   AccessPublic,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		st, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+			DirectListen: []string{"127.0.0.1:0"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := st.Listeners[0].BoundAddr
+
+		conn, err := tls.Dial("tcp", addr, &tls.Config{ServerName: "slow.example.com", RootCAs: pool})
+		if err != nil {
+			t.Fatalf("dial slow header test: %v", err)
+		}
+		defer conn.Close()
+
+		// 只发送不完整的 HTTP 请求头，不发终止空行。
+		if _, err := fmt.Fprint(conn, "GET / HTTP/1.1\r\nHost: slow.example.com\r\n"); err != nil {
+			t.Fatalf("write partial headers: %v", err)
+		}
+
+		_ = conn.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+		buf := make([]byte, 64)
+		_, readErr := conn.Read(buf)
+		if readErr == nil {
+			t.Fatal("expected server to close connection after slow request header timeout")
+		}
+		if ne, ok := readErr.(net.Error); ok && ne.Timeout() {
+			t.Fatalf("client read timed out before server closed slow-header connection: %v", readErr)
+		}
+	})
+}

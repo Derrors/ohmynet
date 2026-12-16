@@ -302,12 +302,26 @@ export function IngressPage() {
   };
 
   const status = statusQuery.data;
+  const fallbackUplinkWarning = status?.fallback_uplink_warning;
   const routes = routesQuery.data?.items ?? [];
   const listeners = status?.listeners ?? [];
   const directListeners = listeners.filter((l) => l.type === "direct");
   const frpListeners = listeners.filter((l) => l.type === "frp");
   const savingRoute =
     createRouteMutation.isPending || updateRouteMutation.isPending;
+
+  const fallbackUplinkWarningText = React.useMemo(() => {
+    if (!fallbackUplinkWarning) return "";
+    const kind = fallbackUplinkWarning.uplink_kind || "veth";
+    const iface = fallbackUplinkWarning.interface || "-";
+    if (fallbackUplinkWarning.code === "fallback_uplink_l2_virtual") {
+      return t("ingress.fallbackUplinkWarningL2Virtual", { kind, iface });
+    }
+    if (fallbackUplinkWarning.code === "fallback_uplink_veth") {
+      return t("ingress.fallbackUplinkWarningVeth", { kind, iface });
+    }
+    return fallbackUplinkWarning.message;
+  }, [fallbackUplinkWarning, t]);
 
   return (
     <div className="space-y-6">
@@ -345,6 +359,23 @@ export function IngressPage() {
           )}
         </div>
       </div>
+
+      {fallbackUplinkWarning && (
+        <div
+          role="status"
+          data-testid="ingress-fallback-uplink-warning"
+          data-warning-code={fallbackUplinkWarning.code}
+          className="flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-semibold">
+              {t("ingress.fallbackUplinkWarningTitle")}
+            </p>
+            <p>{fallbackUplinkWarningText}</p>
+          </div>
+        </div>
+      )}
 
       {/* Listeners Status & Configuration */}
       <Card>

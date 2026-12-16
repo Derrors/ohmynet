@@ -580,7 +580,6 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			srvRec := core.NewRecord(srvCol)
 			autoStart := opts.AutoStart && srvEnabled
 			applyServerFields(srvRec, validatedServerInput, srvEnabled, autoStart)
-			srvRec.Set("owned_by", "")
 			srvRec.Set("status", string(frpengine.ServerStateStopped))
 			srvRec.Set("resolved_ips", "[]")
 			srvRec.Set("resolved_at", "")
@@ -673,7 +672,6 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			vRec.Set("server", targetServerID)
 			vEnabled := !pv.item.willDisable
 			applyVisitorFields(vRec, pv.validated, vEnabled)
-			vRec.Set("owned_by", "")
 			if pv.item.willDisable {
 				res.VisitorsDisabled++
 			} else if cerr := checkVisitorConflicts(txApp, vRec); cerr != nil {
@@ -724,7 +722,7 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 		s.engine.RequestReload(targetServerID)
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "tunnel.import.confirm",
 		Target: res.ServerID,

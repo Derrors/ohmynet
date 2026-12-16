@@ -81,7 +81,6 @@ export interface FRPServerDTO {
   description: string;
   enabled: boolean;
   auto_start: boolean;
-  owned_by: string;
   agent_id?: string;
   agent_name?: string;
   agent_frps_ca_changed_at?: string;
@@ -185,7 +184,6 @@ export interface FRPVisitorDTO {
   transport: Record<string, unknown>;
   description: string;
   enabled: boolean;
-  owned_by: string;
   unsupported_reason?: string;
   created: string;
   updated: string;

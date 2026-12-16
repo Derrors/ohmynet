@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/migrations"
@@ -676,7 +677,7 @@ func (s *Service) ConsoleSelectProxy(ctx context.Context, actor, ip, instanceID,
 		return nil, err
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.console.select",
 		Target: inst.Id,
@@ -881,7 +882,7 @@ func (s *Service) ConsoleRefreshProvider(ctx context.Context, actor, ip, instanc
 		}
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.console.provider_refresh",
 		Target: inst.Id,
@@ -931,7 +932,7 @@ func (s *Service) ConsoleHealthCheckProvider(ctx context.Context, actor, ip, ins
 		return err
 	}
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.console.provider_healthcheck",
 		Target: inst.Id,
@@ -1012,7 +1013,7 @@ func (s *Service) ConsoleCloseConnection(ctx context.Context, actor, ip, instanc
 	if chains == nil {
 		chains = []string{}
 	}
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.console.connection_close",
 		Target: inst.Id,
@@ -1056,7 +1057,7 @@ func (s *Service) ConsoleCloseAllConnections(ctx context.Context, actor, ip, ins
 	}
 	s.runtimeConsole.InvalidateConnectionsCache(inst.Id)
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.console.connections_close_all",
 		Target: inst.Id,
@@ -1175,8 +1176,18 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 	}
 	inst, err := s.requireConsoleInstance(instanceID)
 	if err != nil {
-		status := s.statusForError(err)
-		http.Error(w, err.Error(), status)
+		switch s.statusForError(err) {
+		case http.StatusNotFound:
+			http.Error(w, err.Error(), http.StatusNotFound)
+		case http.StatusBadRequest:
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		case http.StatusConflict:
+			http.Error(w, err.Error(), http.StatusConflict)
+		case http.StatusServiceUnavailable:
+			httperr.WriteStd5xx(w, r, s.logger, http.StatusServiceUnavailable, "service temporarily unavailable", err)
+		default:
+			httperr.WriteStd5xx(w, r, s.logger, http.StatusInternalServerError, "internal server error", err)
+		}
 		return
 	}
 

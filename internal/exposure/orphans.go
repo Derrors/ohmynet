@@ -421,7 +421,7 @@ func (s *Service) ApplyOrphanCleanupPlan(ctx context.Context, actor, ip, planID 
 	if len(planCopy.Changes) > 0 {
 		res, err = s.reconciler.Execute(ctx, actor, planCopy)
 		if err != nil {
-			s.recordAudit(ctx, audit.Event{
+			audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 				Actor:  actor,
 				Action: "exposure.orphans.cleanup",
 				Target: planID,
@@ -448,7 +448,7 @@ func (s *Service) ApplyOrphanCleanupPlan(ctx context.Context, actor, ip, planID 
 	}
 
 	_, _ = s.ScanOrphans(ctx)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "exposure.orphans.cleanup",
 		Target: planID,

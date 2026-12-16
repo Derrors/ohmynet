@@ -1,5 +1,10 @@
 // Ported from foru17/neko-master@a45e01de4f78 (MIT License):
 //   - apps/collector/src/modules/collector/gateway.collector.ts
+//
+// 相对 neko-master 的有意偏差说明：
+//   - 计数器回退改为上行与下行各自独立判定：仅某单方向回退时，该方向按新累计值计入、另一方向仍按差值计入，
+//     且不将连接重置为新连接（避免未回退方向把全部历史累计字节重复计入形成流量尖峰，并避免多计连接数）；
+//     仅当上行与下行同时回退时，才置 counted=false 按新连接重新计数。
 package collector
 
 import (
@@ -133,7 +138,8 @@ type geoPendingJob struct {
 }
 
 // Collector 消费单个 mihomo 实例的 /connections 快照流，计算每条连接增量、写入实时视图与批量缓冲并定时落库。
-// 严格保留 neko-master@a45e01de 的采集语义（含基线宽限、计数器回退、连接关闭最后 <1s 增量自然丢失与断网不驱逐）。
+// 总体沿用 neko-master@a45e01de 的采集语义（基线宽限、连接关闭最后 <1s 增量自然丢失与断网不驱逐）；
+// 唯一偏差在于计数器回退按上行/下行分别独立判定，仅双方向同时回退时才按新连接重新计数（见文件头说明）。
 type Collector struct {
 	instanceID             string
 	writer                 buffer.TrafficWriter
@@ -579,16 +585,26 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 			continue
 		}
 
-		// 已跟踪连接：计算增量或处理计数器回退
+		// 已跟踪连接：按上行与下行各自计算增量或处理计数器回退；
+		// 仅当两方向同时回退时，才视为连接重置并重新计入连接数。
+		upReset := conn.Upload < existing.lastUpload
+		downReset := conn.Download < existing.lastDownload
 		var uploadDelta, downloadDelta int64
-		if conn.Upload < existing.lastUpload || conn.Download < existing.lastDownload {
+		if upReset {
 			uploadDelta = conn.Upload
-			downloadDelta = conn.Download
-			existing.counted = false
-			counterResets++
 		} else {
 			uploadDelta = conn.Upload - existing.lastUpload
+		}
+		if downReset {
+			downloadDelta = conn.Download
+		} else {
 			downloadDelta = conn.Download - existing.lastDownload
+		}
+		if upReset || downReset {
+			counterResets++
+		}
+		if upReset && downReset {
+			existing.counted = false
 		}
 
 		// 即使空闲也刷新 lastUpload/lastDownload/lastSeenMS，防止长连接被误驱逐。
@@ -649,7 +665,7 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 	}
 	if counterResets > 0 {
 		c.counterResets.Add(int64(counterResets))
-		c.logger.Info("detected traffic counter resets; counted current totals as new traffic",
+		c.logger.Info("detected traffic counter regressions; counted each regressed direction from its new cumulative value",
 			"instance_id", c.instanceID, "count", counterResets)
 	}
 

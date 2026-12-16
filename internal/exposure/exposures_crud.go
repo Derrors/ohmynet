@@ -88,7 +88,7 @@ func (s *Service) CreateExposure(ctx context.Context, actor, ip string, in Expos
 	s.svcRefMu.RUnlock()
 
 	dto := s.exposureRecordToDTO(ctx, rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "exposure.create",
 		Target: dto.ID,
@@ -143,7 +143,7 @@ func (s *Service) UpdateExposure(ctx context.Context, actor, ip, id string, in E
 	s.svcRefMu.RUnlock()
 
 	dto := s.exposureRecordToDTO(ctx, rec)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "exposure.update",
 		Target: dto.ID,
@@ -192,7 +192,7 @@ func (s *Service) DeleteDraftExposure(ctx context.Context, actor, ip, id string)
 		return fmt.Errorf("delete draft exposure: %w", err)
 	}
 	s.notifyOwnDomainsChanged()
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "exposure.delete_draft",
 		Target: id,

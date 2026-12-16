@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 )
 
 const (
@@ -491,7 +492,11 @@ func DrainPendingAudits(ctx context.Context, dataDir string, rec audit.Recorder,
 		}
 		if err := rec.Record(ctx, auditEv); err != nil {
 			if logger != nil {
-				logger.Warn("failed to record pending update audit event", "error", err)
+				logger.Warn("failed to record pending update audit event",
+					"action", auditEv.Action,
+					"actor", auditEv.Actor,
+					"error", redact.TextWithKey(nil, err.Error()),
+				)
 			}
 			failed = append(failed, ev)
 			continue
@@ -501,7 +506,7 @@ func DrainPendingAudits(ctx context.Context, dataDir string, rec audit.Recorder,
 
 	if len(failed) > 0 {
 		if rErr := appendPendingAudits(dataDir, failed); rErr != nil && logger != nil {
-			logger.Warn("failed to re-enqueue unrecorded update audit events", "error", rErr)
+			logger.Warn("failed to re-enqueue unrecorded update audit events", "error", redact.TextWithKey(nil, rErr.Error()))
 		}
 	}
 	return written

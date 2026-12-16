@@ -67,10 +67,6 @@ type Store interface {
 	Diff(a, b Snapshot) string
 }
 
-func snapshotAAD(recordID string) string {
-	return "snapshot:" + recordID
-}
-
 // Service 实现基于 PocketBase snapshots 集合的快照存储。
 type Service struct {
 	app       core.App
@@ -148,7 +144,7 @@ func (s *Service) Save(_ context.Context, in SaveInput) (*Snapshot, bool, error)
 		rec.Set("target", target)
 		if in.Encrypted {
 			recordID := core.GenerateDefaultRandomId()
-			ciphertext, nonce, keyVersion, encErr := secret.SealRecord(s.masterKey, snapshotAAD(recordID), in.Content)
+			ciphertext, nonce, keyVersion, encErr := secret.SealRecord(s.masterKey, secret.SnapshotDomain(), recordID, in.Content)
 			if encErr != nil {
 				return fmt.Errorf("encrypt snapshot: %w", encErr)
 			}
@@ -221,7 +217,7 @@ func (s *Service) GetDecrypted(_ context.Context, id string) (*Snapshot, string,
 	if s.masterKey == nil || len(s.masterKey.Bytes) != secret.MasterKeySize {
 		return nil, "", ErrEncryptionKeyRequired
 	}
-	plain, err := secret.OpenRecord(s.masterKey, snapshotAAD(rec.Id), rec.GetString("content"), rec.GetString("nonce"))
+	plain, err := secret.OpenRecord(s.masterKey, secret.SnapshotDomain(), rec.Id, rec.GetString("content"), rec.GetString("nonce"))
 	if err != nil {
 		return nil, "", fmt.Errorf("decrypt snapshot %q: %w", id, err)
 	}

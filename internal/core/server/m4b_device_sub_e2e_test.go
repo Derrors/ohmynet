@@ -180,6 +180,7 @@ rules:
 	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	svcs, err := server.NewServicesWithOptions(app, mk, logger, server.ServiceOptions{
 		DataRootDir: tmpDir,
+		SysNet:      staticMCPTestSysNet{},
 	})
 	if err != nil {
 		t.Fatalf("new services: %v", err)
@@ -356,7 +357,7 @@ rules:
 				req.Header.Set(k, v)
 			}
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := apiSrv.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -614,7 +615,7 @@ rules:
 	refReq, _ := http.NewRequest(http.MethodGet, apiSrv.URL+"/api/proxy/instances/ref-scrub-check-67890/status", nil)
 	refReq.Header.Set("Authorization", "Bearer "+adminTok)
 	refReq.Header.Set("Referer", "http://127.0.0.1/sub/"+newToken)
-	refResp, err := http.DefaultClient.Do(refReq)
+	refResp, err := apiSrv.Client().Do(refReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -752,7 +753,10 @@ rules:
 	if err != nil {
 		t.Fatal(err)
 	}
-	svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{DataRootDir: tmpDir})
+	svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{
+		DataRootDir: tmpDir,
+		SysNet:      staticMCPTestSysNet{},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

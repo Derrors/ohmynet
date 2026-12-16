@@ -718,7 +718,7 @@ func (s *Service) ScanOrphanPortMappings(ctx context.Context, actor, ip string, 
 	s.pmStateMu.Unlock()
 
 	if (manual || len(orphans) > 0) && s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "device.port_mapping.scan_orphans",
 			Target: ep.LocationHost,
@@ -731,6 +731,12 @@ func (s *Service) ScanOrphanPortMappings(ctx context.Context, actor, ip string, 
 			IP: ip,
 		})
 	}
+
+	s.logger.Info("upnp port mapping orphan scan completed",
+		"manual", manual,
+		"scanned_count", len(entries),
+		"orphan_count", len(orphans),
+	)
 
 	return &OrphanPortMappingScanResult{
 		ScannedCount: len(entries),
@@ -833,7 +839,7 @@ func wrapUPnPError(err error) error {
 		if code != "" {
 			return &PortMappingError{
 				ReasonCode: code,
-				Message:    redact.SanitizeDisplayString(fault.Error(), 256),
+				Message:    redact.SanitizeAndRedactDisplayString(nil, fault.Error(), 256),
 				Cause:      err,
 			}
 		}
@@ -877,7 +883,7 @@ func (s *Service) auditAndNotifyPortMapping(ctx context.Context, owner, kind, se
 	s.pmStateMu.Unlock()
 
 	if s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleNamePortMapping),
 			Action: "device.port_mapping." + kind,
 			Target: owner,
@@ -967,7 +973,7 @@ func (s *Service) upsertPortMappingRecord(owner string, ep *upnpigd.GatewayEndpo
 	} else {
 		rec.Set("expires_at", "")
 	}
-	rec.Set("last_error", redact.SanitizeDisplayString(lastErr, 512))
+	rec.Set("last_error", redact.SanitizeAndRedactDisplayString(nil, lastErr, 512))
 	return s.app.Save(rec)
 }
 

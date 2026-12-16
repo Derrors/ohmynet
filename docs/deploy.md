@@ -9,7 +9,10 @@ ohmynet 提供两种功能完全一致的部署方式：
 
 > 安全默认：两种部署方式默认均仅监听 `127.0.0.1:8787`。**默认仅监听 `127.0.0.1` 时按设备订阅 `/sub/{token}` 不可用**（`/sub` 仅接受局域网设备直连，且会拒绝本机回环或经 ingress/反代转发的请求）；如需在局域网内使用管理界面或 `/sub` 设备订阅，请将控制面监听绑定到局域网地址（例如 `192.168.1.10:8787`），首次初始化时必须凭 `setup.token` 完成管理员创建，详见「[首次设置保护](#3-首次设置保护setuptoken)」。
 >
-> 容器网络与 `/sub` 提示：**需要使用按设备订阅 `/sub` 时，请使用本项目自带的 `network_mode: host` Docker Compose 或 `install.sh` 原生安装**。若自行改用 Docker 桥接网络，虽然经宿主机转发的连接（如 `docker-proxy`、hairpin、宿主机上的反向代理）会以默认网关地址出现并被 `/sub` 拒绝，但**同一桥接网络内的其他容器在拓扑上与局域网设备无法区分，会被当作局域网对端放行**；若其中有转发公网流量的反向代理，直连限制将随之失效。在 LXC 或容器独立网络命名空间（命名空间内无非虚拟网卡）中，直连上联口（`veth`/`macvlan`/`ipvlan`）在 `/sub` 中视为物理口，但其 IPv4/IPv6 默认网关一律拒绝；另外，WireGuard 等以 `/32` 地址接入并经路由到达的私网对端会按私网规则放行，如需限制请通过宿主防火墙或路由策略自行把控。
+> 容器网络与 `/sub`、ingress `lan_only` 提示：**按设备订阅 `/sub` 与内置 ingress 的 `lan_only` 路由共用同一套局域网直连判定（拒绝回环、本机地址、mihomo fake-ip 网段 `198.18.0.0/15` / `fc00::/18`、虚拟网卡前缀、容器上联默认网关，以及经 ingress `frp` 监听进入的请求），需要可靠使用时请使用本项目自带的 `network_mode: host` Docker Compose 或 `install.sh` 原生安装**。当运行在容器或 LXC 独立网络命名空间（命名空间内无非虚拟网卡，出口回退到 `veth`/`macvlan`/`ipvlan` 上联口）时，ingress 会在启动日志记告警并在界面展示状态横幅：
+> - **Docker 桥接 / LXC `veth`**：经宿主机默认网关转发的连接（如 `docker-proxy`、hairpin、宿主机反代）会被拒绝，但**同一桥接网络内的其他容器在拓扑上与局域网设备无法区分，会被当作局域网对端放行**（若同网络内存在转发公网流量的反向代理，直连限制将随之失效）；当 LXC 桥接到局域网时，同网桥上的局域网设备和其他容器都会被放行；
+> - **`macvlan`/`ipvlan`**：虽然保留对端原始源 IP、不会改写源地址，但容器命名空间内看不到宿主机网卡与网桥拓扑，同网段对端仅按当前命名空间拓扑判定，且上联口 IPv4/IPv6 默认网关一律拒绝；
+> - 另外，WireGuard 等以 `/32` 地址接入并经路由到达的私网对端会按私网规则放行，如需限制请通过宿主防火墙或路由策略自行把控。
 >
 > 实时流与反代提示：ohmynet 控制面的 WebSocket / SSE 同源校验以服务端实际协议为准，不信任外部 `X-Forwarded-Proto`。**若在 ohmynet 前方套用外部 TLS 反向代理（外部终止 TLS 后以 HTTP 转发），实时流量推送、控制台日志与隧道日志流将被同源校验拒绝**；如需经 HTTPS 访问控制面，请使用内置 `ingress` 模块。
 
@@ -109,6 +112,24 @@ sudo systemctl daemon-reload
 sudo systemctl restart ohmynet.service
 ```
 
+### 1.6 ACME 证书文件导出目录授权（可选，`OHMYNET_CERT_EXPORT_ROOT`）
+
+若需要将 ACME 签发/续签的证书同步导出到本机目录供外部程序读取，可在 `/etc/ohmynet/ohmynet.env`（Docker 部署则在 `docker-compose.yml` 环境变量中）设置 `OHMYNET_CERT_EXPORT_ROOT=/path/to/export-root`（不设置时文件导出默认关闭）。证书配置中的 `export_dir` 必须为相对路径（禁止绝对路径、`..` 与符号链接逃逸），且不同证书不可指向同一个真实导出目录：创建与更新时均按符号链接解析后的真实路径判重（目录尚不存在时按最长已存在前缀解析），冲突返回 `409 Conflict`；实际导出前还会在真实目录锁内再次复核唯一性，若检测到保存后才建立的符号链接别名冲突，会拒绝写入并产生 `acme.export_failed` 告警。服务启动时也会扫描全部证书配置，若发现存量重复目录（含符号链接别名），将仅记录告警日志并跳过冲突证书的自动残留恢复与重导——**已有的重复配置会导致涉及的这几张证书全部停止导出**，需要运维手动修正 `export_dir` 或清理冲突的符号链接后重新导出。正常导出后在该子目录下固定成对原子替换为 `fullchain.pem` 与 `privkey.pem`（权限 `0600`），任一步失败自动恢复原配对并做目录 `fsync`；若进程在两次替换之间异常中断遗留 `.ohmynet-fullchain-*.{tmp,bak}` 或 `.ohmynet-privkey-*.{tmp,bak}` 残留文件（绝不触碰目录内其他用户文件），服务启动时与下次导出前都会自动执行残留恢复：存在旧 `fullchain` 备份时恢复原一致配对；若原导出前不存在 `fullchain.pem`（无 `fullchain` 备份，即使目录内原本已有旧 `privkey.pem`），则会删除半成品 `fullchain.pem`，绝不留下「新证书 + 旧私钥」的不配对组合；若该证书当前已有有效签发材料且未处于并发签发中，启动恢复还会自动重新成对导出最新文件。
+
+在 systemd `ProtectSystem=strict` 加固下，除设置 `OHMYNET_CERT_EXPORT_ROOT` 外，还需为导出根目录放行写路径并授予 `ohmynet` 用户读写权限：
+
+```bash
+sudo mkdir -p /etc/systemd/system/ohmynet.service.d
+sudo tee /etc/systemd/system/ohmynet.service.d/acme-export.conf >/dev/null <<'EOF'
+[Service]
+ReadWritePaths=/path/to/export-root
+EOF
+sudo setfacl -R -m u:ohmynet:rwX /path/to/export-root
+sudo setfacl -d -m u:ohmynet:rwX /path/to/export-root
+sudo systemctl daemon-reload
+sudo systemctl restart ohmynet.service
+```
+
 > 维护子命令提示：`superuser` 等 PocketBase 管理子命令同样持有数据目录独占锁，**执行前必须先停止主服务**。在 systemd 部署下请务必以 `ohmynet` 系统用户身份执行，避免在 `/var/lib/ohmynet/pb_data` 下留下 `root` 属主的文件导致服务重启后无法写入：
 >
 > ```bash
@@ -116,6 +137,8 @@ sudo systemctl restart ohmynet.service
 > sudo -u ohmynet /usr/local/bin/ohmynet superuser upsert admin@example.com '<strong-password>' --dir /var/lib/ohmynet
 > sudo systemctl start ohmynet
 > ```
+>
+> 请勿通过 PocketBase 超级管理员后台直接删除 `mihomo_instances` 记录：直接操作底层集合会绕过 ohmynet 的实例删除生命周期钩子（停止流量采集、清理流量历史及级联清理托管配置与代理数据），不受支持；删除 mihomo 实例请始终通过 ohmynet Web 控制台或 `DELETE /api/mihomo/instances/{id}` 接口执行。
 
 ---
 

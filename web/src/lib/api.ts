@@ -63,6 +63,7 @@ export interface SecretMetadata {
   name: string;
   kind: string;
   description: string;
+  system_owner?: string;
   key_version: number;
   created: string;
   updated: string;

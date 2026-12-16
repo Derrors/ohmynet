@@ -435,6 +435,7 @@
       "edit": "编辑密钥",
       "empty": "尚未创建任何密钥",
       "name": "名称",
+      "systemGenerated": "系统生成",
       "namePlaceholder": "例如 cloudflare-dns-token",
       "kind": "类型",
       "kindPlaceholder": "cloudflare / aliyun / mihomo / generic",
@@ -1677,6 +1678,10 @@
         "label": "SSDP 设备发现",
         "desc": "发送 ssdp:all，仅对响应方自身私网地址读取设备描述 XML"
       },
+      "ptr": {
+        "label": "局域网 DNS 反查（PTR）",
+        "desc": "默认关闭。开启后会向默认网关的 DNS 查询局域网设备的反向解析，仅对尚无 mDNS/SSDP 主机名且未手动命名的设备生效"
+      },
       "traffic": {
         "label": "mihomo 流量源 IP",
         "desc": "仅刷新已知 IP 的最后活跃时间并提示未匹配源 IP，不自动建设备"
@@ -1864,7 +1869,10 @@
       "basicAuthRequired": "选择 basic_auth 访问控制时必须选择一个 Basic Auth 密钥",
       "adminUIConfirmRequired": "开启允许代理管理界面前必须勾选风险二次确认"
     },
-    "lanOnlyHostNetworkNotice": "提示：仅局域网 (lan_only) 依赖客户端真实源 IP；容器化部署必须使用 network_mode: host，在 Docker 桥接端口映射下外部请求可能被改写为 172.x 网桥地址导致隔离失效。"
+    "lanOnlyHostNetworkNotice": "提示：仅局域网 (lan_only) 与设备订阅 /sub 共用局域网直连判定（拒绝回环、本机地址、虚拟网卡前缀、容器上联默认网关及 frp 监听）。容器化部署请使用 network_mode: host 或原生安装；在 Docker 桥接网络中，同一桥接网络内的其他容器会被当作局域网对端放行。",
+    "fallbackUplinkWarningTitle": "容器 / LXC 网络命名空间告警（lan_only 边界提示）",
+    "fallbackUplinkWarningVeth": "检测到当前运行在容器或 LXC 独立网络命名空间中，出口已回退至 {{kind}} 上联口（{{iface}}）。经默认网关转发进入的请求（如 docker-proxy 或宿主机反向代理）会被 lan_only 拒绝，但同一桥接网络中的其他容器在拓扑上无法与局域网设备区分，会被当作局域网对端放行；当 LXC 桥接到局域网时，同网桥上的局域网设备和其他容器都会被放行。如需可靠使用 lan_only，请改用 network_mode: host 或原生安装。",
+    "fallbackUplinkWarningL2Virtual": "检测到当前运行在容器或 LXC 独立网络命名空间中，出口已回退至 {{kind}} 上联口（{{iface}}）。虽然 {{kind}} 会保留对端原始源 IP、不会改写源地址，但当前命名空间内看不到宿主机网卡与网桥拓扑：同网段对端仅按当前命名空间拓扑判定，且该上联口的默认网关地址会被 lan_only 拒绝。如需完整宿主机拓扑判定，请使用 network_mode: host 或原生安装。"
   },
   "m3aWarnings": {
     "mihomo": {

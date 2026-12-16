@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/httperr"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -37,7 +38,7 @@ func (s *Service) handleLatest(e *core.RequestEvent) error {
 				"report": nil,
 			})
 		}
-		return e.InternalServerError("failed to query latest diagnostic report", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{
 		"report": rec,
@@ -51,7 +52,7 @@ func (s *Service) handleListReports(e *core.RequestEvent) error {
 
 	res, err := s.ListReports(page, perPage)
 	if err != nil {
-		return e.InternalServerError("failed to list diagnostic reports", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -72,7 +73,7 @@ func (s *Service) handleRun(e *core.RequestEvent) error {
 				"retry_after": secs,
 			})
 		}
-		return e.InternalServerError("failed to run network diagnostics", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{
 		"report": rec,
@@ -82,7 +83,7 @@ func (s *Service) handleRun(e *core.RequestEvent) error {
 func (s *Service) handleGetSettings(e *core.RequestEvent) error {
 	cfg, warns, err := s.GetSettings()
 	if err != nil {
-		return e.InternalServerError("failed to load netdiag settings", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	if !auth.IsAdmin(e) && cfg.Link != nil {
 		cp := *cfg.Link
@@ -105,7 +106,7 @@ func (s *Service) handlePutSettings(e *core.RequestEvent) error {
 		if errors.Is(err, ErrInvalidSettings) {
 			return e.BadRequestError(err.Error(), nil)
 		}
-		return e.InternalServerError("failed to save netdiag settings", err)
+		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{
 		"settings": saved,
@@ -143,7 +144,7 @@ func (s *Service) handleCandidatePortCheck(e *core.RequestEvent) error {
 		case errors.Is(err, ErrInboundInvalid):
 			return e.BadRequestError(err.Error(), nil)
 		default:
-			return e.InternalServerError(err.Error(), nil)
+			return httperr.WriteInternal(e, s.logger, err)
 		}
 	}
 	return e.JSON(http.StatusOK, rep)
@@ -165,7 +166,7 @@ func (s *Service) handleInboundPortProbe(e *core.RequestEvent) error {
 		case errors.Is(err, ErrInboundInvalid):
 			return e.BadRequestError(err.Error(), nil)
 		default:
-			return e.InternalServerError(err.Error(), nil)
+			return httperr.WriteInternal(e, s.logger, err)
 		}
 	}
 	return e.JSON(http.StatusOK, res)

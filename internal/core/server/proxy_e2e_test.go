@@ -298,6 +298,7 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 	}
 	svcs, err := server.NewServicesWithOptions(app, mk, logger, server.ServiceOptions{
 		DataRootDir: tmpDir,
+		SysNet:      staticMCPTestSysNet{},
 	})
 	if err != nil {
 		t.Fatal(err)

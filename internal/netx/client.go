@@ -328,6 +328,9 @@ func (m *Manager) ResolveHost(ctx context.Context, host string, family int, time
 		lookupFn := m.localHostLookup
 		if lookupFn == nil {
 			lookupFn = func(lctx context.Context, h string) ([]netip.Addr, error) {
+				if err := checkOutboundDialGuard("system-dns", h); err != nil {
+					return nil, err
+				}
 				return net.DefaultResolver.LookupNetIP(lctx, "ip", h)
 			}
 		}
@@ -433,6 +436,7 @@ type HTTPClientOptions struct {
 	SourceV4               netip.Addr
 	SourceV6               netip.Addr
 	DisableRedirect        bool
+	DisableProxy           bool                                               // 仅用于 NewSystemHTTPClient：显式关闭环境变量代理（Proxy: nil），例如升级后本机健康检查
 	CheckRedirect          func(req *http.Request, via []*http.Request) error // 可选自定义重定向策略（DisableRedirect 为 true 时忽略）
 	DisableClientTimeout   bool                                               // 为 WebSocket 长连接与大文件流式下载保留握手超时但关闭整体请求超时
 	DisableKeepAlives      bool                                               // 探测类请求禁用连接复用，确保每次测量完整建连/TLS 耗时
@@ -574,9 +578,11 @@ func (m *Manager) getOrCreateHTTPTransport(opts HTTPClientOptions, timeout time.
 //   - 本构造函数受 internal/netx/guard_test.go AST 守卫严格限制，全仓库生产代码中仅允许
 //     internal/core/update 调用（用于签名自更新下载与本机健康检查），禁止任何业务探测或
 //     常规网络模块调用以绕开物理网卡绑定约束；
-//   - 本客户端显式启用 http.ProxyFromEnvironment：一方面签名自更新下载的所有清单与归档均
+//   - 默认启用 http.ProxyFromEnvironment：一方面签名自更新下载的所有清单与归档均
 //     受内置 Ed25519 公钥签名与 SHA-256 严格校验，代理无法篡改交付内容；另一方面在中国大陆
-//     家庭网络环境下访问 GitHub Releases 往往依赖环境代理。
+//     家庭网络环境下访问 GitHub Releases 往往依赖环境代理；
+//   - 当 opts.DisableProxy 为 true 时显式将 Proxy 置为 nil，用于升级后的本机健康检查，
+//     避免局域网监听地址在配置环境代理时绕经代理而误触发回滚。
 func (m *Manager) NewSystemHTTPClient(opts HTTPClientOptions) *http.Client {
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -591,8 +597,12 @@ func (m *Manager) NewSystemHTTPClient(opts HTTPClientOptions) *http.Client {
 		Timeout:   minDuration(timeout, 15*time.Second),
 		KeepAlive: 30 * time.Second,
 	}
+	proxyFn := http.ProxyFromEnvironment
+	if opts.DisableProxy {
+		proxyFn = nil
+	}
 	transport := &http.Transport{
-		Proxy:                  http.ProxyFromEnvironment,
+		Proxy:                  proxyFn,
 		DisableKeepAlives:      opts.DisableKeepAlives,
 		MaxResponseHeaderBytes: opts.MaxResponseHeaderBytes,
 		MaxIdleConns:           8,
@@ -606,7 +616,12 @@ func (m *Manager) NewSystemHTTPClient(opts HTTPClientOptions) *http.Client {
 			InsecureSkipVerify:    opts.InsecureSkipVerify, //nolint:gosec // controlled by explicit test/client option
 			VerifyPeerCertificate: opts.VerifyPeerCertificate,
 		},
-		DialContext: dialer.DialContext,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if err := checkOutboundDialGuard(network, addr); err != nil {
+				return nil, err
+			}
+			return dialer.DialContext(ctx, network, addr)
+		},
 	}
 
 	clientTimeout := timeout
@@ -670,46 +685,6 @@ func (m *Manager) HasIPv6Source() bool {
 	}
 	_, srcV6 := m.currentSourceIPs()
 	return srcV6.IsValid()
-}
-
-// LocalGlobalIPv6Prefixes 返回 netx 选定物理出口网卡上全部有效全局单播 IPv6 前缀集合（忽略短于 /48 的过宽前缀，排除 docker/wireguard/TUN 等无关网卡，供 ingress lan_only 放行使用，M3a §4.5 / S9）。
-func (m *Manager) LocalGlobalIPv6Prefixes() ([]netip.Prefix, error) {
-	if m == nil || m.sys == nil {
-		return nil, nil
-	}
-	egress, err := m.selectPhysicalEgressCached()
-	if err != nil || egress == nil || egress.Interface == "" {
-		return nil, err
-	}
-	addrs, err := m.sys.Addrs(egress.Interface)
-	if err != nil {
-		return nil, err
-	}
-	seen := make(map[netip.Prefix]struct{})
-	out := make([]netip.Prefix, 0, 4)
-	for _, a := range addrs {
-		if a.LinkName != "" && a.LinkName != egress.Interface {
-			continue
-		}
-		ip := a.IP.Unmap()
-		if !ip.IsValid() || !ip.Is6() || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback() {
-			continue
-		}
-		if a.Scope != ScopeGlobal || a.Deprecated || (a.Flags&FlagIPv6Tentative) != 0 {
-			continue
-		}
-		bits := a.PrefixLen
-		if bits < 48 || bits > 128 {
-			continue
-		}
-		pfx := netip.PrefixFrom(ip, bits).Masked()
-		if _, ok := seen[pfx]; !ok {
-			seen[pfx] = struct{}{}
-			out = append(out, pfx)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
-	return out, nil
 }
 
 // LocalAllIPs 返回本机所有网卡上的 IP 地址集合（包含回环地址，供 ingress 管理界面保护比对使用，M3a §4.4）。
@@ -1156,8 +1131,9 @@ func (m *Manager) loadDirectLANTopologySnapshot() (*directLANTopologySnapshot, e
 	return snap, nil
 }
 
-// CheckDirectLANPeer 基于实时本机地址与短 TTL 缓存的网卡拓扑快照判定 TCP 对端 addr 是否允许访问仅限局域网直连的接口（例如 /sub）：
-//  1. 拒绝无效、回环、未指定或组播地址；
+// CheckDirectLANPeer 基于实时本机地址与短 TTL 缓存的网卡拓扑快照判定 TCP 对端 addr 是否为可信的局域网直连对端
+// （供按设备订阅 /sub 与 ingress direct 监听的 lan_only 策略共用）：
+//  1. 拒绝无效、回环、未指定、组播地址以及 mihomo fake-ip 网段（IPv4 198.18.0.0/15 与 IPv6 fc00::/18）；
 //  2. 每次实时读取本机网卡地址，拒绝命中本机任一网卡地址的请求（链路本地 IPv6 按网卡 zone 精确比较，避免拓扑缓存 TTL 内遗漏新增本机地址）；
 //  3. sys 不可用、网卡读取失败、sysfs 拓扑不可靠或无法识别任何物理网卡（含回退物理出口）时整体闭环拒绝；
 //  4. 拒绝经容器/LXC 回退选出上联网卡的默认网关地址（IPv4/IPv6）及落在任何虚拟网卡在链前缀内的对端，
@@ -1173,6 +1149,9 @@ func (m *Manager) CheckDirectLANPeer(addr netip.Addr) (allowed bool, reason stri
 	}
 	if bare.IsMulticast() {
 		return false, "non_lan_peer", nil
+	}
+	if IsFakeIP(bare) {
+		return false, "fake_ip_peer", nil
 	}
 	if m == nil || m.sys == nil {
 		return false, "local_interface_lookup_failed", errors.New("netx sysnet unavailable")
@@ -1200,12 +1179,25 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 		return nil, fmt.Errorf("invalid target address %q: %w", addr, err)
 	}
 
-	srcV4, srcV6 := m.currentSourceIPs()
-	if opts.SourceV4.IsValid() {
-		srcV4 = opts.SourceV4.Unmap()
-	}
-	if opts.SourceV6.IsValid() {
-		srcV6 = opts.SourceV6.Unmap()
+	var srcV4, srcV6 netip.Addr
+	sourcesLoaded := false
+	ensureSources := func() {
+		if sourcesLoaded {
+			return
+		}
+		sourcesLoaded = true
+		if opts.SourceV4.IsValid() && opts.SourceV6.IsValid() {
+			srcV4 = opts.SourceV4.Unmap()
+			srcV6 = opts.SourceV6.Unmap()
+			return
+		}
+		srcV4, srcV6 = m.currentSourceIPs()
+		if opts.SourceV4.IsValid() {
+			srcV4 = opts.SourceV4.Unmap()
+		}
+		if opts.SourceV6.IsValid() {
+			srcV6 = opts.SourceV6.Unmap()
+		}
 	}
 
 	dt := dialTraceFromContext(ctx)
@@ -1227,6 +1219,9 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 		lookupFn := m.localHostLookup
 		if lookupFn == nil {
 			lookupFn = func(lctx context.Context, h string) ([]netip.Addr, error) {
+				if err := checkOutboundDialGuard("system-dns", h); err != nil {
+					return nil, err
+				}
 				return net.DefaultResolver.LookupNetIP(lctx, "ip", h)
 			}
 		}
@@ -1258,6 +1253,9 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 			})
 		}
 	} else {
+		if isIPLiteral != nil {
+			ensureSources()
+		}
 		upstreams := opts.DNSUpstreams
 		if len(upstreams) == 0 {
 			upstreams = m.DNSUpstreams()
@@ -1313,7 +1311,11 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 			targetNet = "tcp6"
 			ipFamily = FamilyV6
 		}
-		chosenSrc := chooseSourceForTarget(ip, srcV4, srcV6)
+		var chosenSrc netip.Addr
+		if !ip.IsLoopback() {
+			ensureSources()
+			chosenSrc = chooseSourceForTarget(ip, srcV4, srcV6)
+		}
 		if !ip.IsLoopback() && !chosenSrc.IsValid() {
 			m.InvalidateEgressCache()
 			lastErr = fmt.Errorf("no physical source IP available for family %s", targetNet)
@@ -1332,10 +1334,13 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 		connStart := time.Now()
 		var conn net.Conn
 		var dialErr error
+		targetAddr := net.JoinHostPort(ip.String(), port)
 		if m.dialHook != nil {
-			conn, dialErr = m.dialHook(ctx, targetNet, net.JoinHostPort(ip.String(), port), localAddr)
+			conn, dialErr = m.dialHook(ctx, targetNet, targetAddr, localAddr)
+		} else if guardErr := checkOutboundDialGuard(targetNet, targetAddr); guardErr != nil {
+			dialErr = guardErr
 		} else {
-			conn, dialErr = dialer.DialContext(ctx, targetNet, net.JoinHostPort(ip.String(), port))
+			conn, dialErr = dialer.DialContext(ctx, targetNet, targetAddr)
 		}
 		if dialErr != nil {
 			// 拨号失败时立即失效物理出口缓存，避免源地址变更（如 DHCP 续租 / IPv6 PD 轮换）被旧缓存拖延恢复。
@@ -1418,6 +1423,10 @@ func (m *Manager) ListenMulticastUDP4WithTTL(srcIP netip.Addr, ttl int) (*net.UD
 		},
 	}
 
+	if err := checkOutboundDialGuard("udp4-multicast", net.JoinHostPort(srcIP.String(), "0")); err != nil {
+		return nil, err
+	}
+
 	pc, err := lc.ListenPacket(context.Background(), "udp4", net.JoinHostPort(srcIP.String(), "0"))
 	if err != nil {
 		return nil, fmt.Errorf("listen multicast udp4 on %s: %w", srcIP, err)
@@ -1470,6 +1479,9 @@ func (m *Manager) ListenMulticastUDP6(srcIP netip.Addr, ifaceName string, linkIn
 	bindHost := srcIP.String()
 	if srcIP.IsLinkLocalUnicast() && strings.TrimSpace(ifaceName) != "" {
 		bindHost = srcIP.String() + "%" + strings.TrimSpace(ifaceName)
+	}
+	if err := checkOutboundDialGuard("udp6-multicast", net.JoinHostPort(bindHost, "0")); err != nil {
+		return nil, err
 	}
 	pc, err := lc.ListenPacket(context.Background(), "udp6", net.JoinHostPort(bindHost, "0"))
 	if err != nil {

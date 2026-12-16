@@ -13,6 +13,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/notify"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/migrations"
@@ -149,7 +150,7 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 	}
 	snRec := core.NewRecord(snapCol)
 	snRec.Id = core.GenerateDefaultRandomId()
-	cipher, nonce, keyVer, err := secret.SealRecord(s.masterKey, proxySnapshotAAD(snRec.Id), string(fetchRes.Body))
+	cipher, nonce, keyVer, err := secret.SealRecord(s.masterKey, secret.ProxySnapshotDomain(), snRec.Id, string(fetchRes.Body))
 	if err != nil {
 		return nil, fmt.Errorf("encrypt subscription snapshot: %w", err)
 	}
@@ -181,7 +182,7 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 	s.pruneSnapshotsForSource(srcRec.Id, now)
 
 	changed := prevSHA != fetchRes.SHA256 || prevNodeCount != len(procRes.Nodes)
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.source.refresh",
 		Target: srcRec.Id,
@@ -199,7 +200,7 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 	})
 	if prevConsecFail > 0 {
 		// A1 / M11 #2：恢复时写 proxy.source.fetch_recovered 审计，不发通知。
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "proxy.source.fetch_recovered",
 			Target: srcRec.Id,
@@ -243,7 +244,7 @@ func (s *Service) recordRefreshFailure(
 	nowStr string,
 	cause error,
 ) (*RefreshResult, error) {
-	errMsg := RedactStringURLsWithKey(s.redactKey, cause.Error())
+	errMsg := redact.TextWithKey(s.redactKey, cause.Error())
 	// S5：按 UTF-8 rune 截断错误信息，避免在多字节字符中间截断。
 	errMsg = truncateRunes(errMsg, 512)
 	newStreak := prevConsecFail + 1
@@ -268,7 +269,7 @@ func (s *Service) recordRefreshFailure(
 	_ = s.app.Save(srcRec)
 	s.pruneSnapshotsForSource(srcRec.Id, s.now().UTC())
 
-	s.recordAudit(ctx, audit.Event{
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.source.refresh",
 		Target: srcRec.Id,
@@ -388,7 +389,7 @@ func (s *Service) evaluateAndMaybeAutoApplySubscriptionLocked(
 	}
 	if !eligible {
 		s.storePendingPlan(pending)
-		s.recordAudit(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "proxy.auto_apply.skipped",
 			Target: inst.Id,
@@ -539,8 +540,11 @@ func (s *Service) pruneSnapshotsForSource(sourceID string, now time.Time) {
 	}
 }
 
-// StartScheduler 启动订阅定时刷新调度器（§3 #8：按 refresh_interval_sec + 随机抖动，同一实例串行执行）。
+// StartScheduler 启动订阅定时刷新调度器，并在启动时补完上次中断或失败的实例删除级联清理任务。
 func (s *Service) StartScheduler(ctx context.Context) {
+	if err := s.RecoverPendingInstanceCleanups(ctx); err != nil && s.logger != nil {
+		s.logger.Warn("pending proxy instance cleanup recovery finished with errors", "error", err)
+	}
 	s.sched.StartLoop(ctx, schedule.LoopOptions{
 		Name:     "proxy.subscription_refresh",
 		Interval: 1 * time.Minute,

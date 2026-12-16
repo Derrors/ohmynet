@@ -292,7 +292,7 @@ func (s *Service) applyPortMappingChange(ctx context.Context, c reconcile.Change
 		reconcile.SetStepDetail(ctx, "permanent_lease", effectiveLease == 0)
 
 		if s.audit != nil {
-			_ = s.audit.Record(ctx, audit.Event{
+			audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 				Actor:  audit.SystemActor(ModuleNamePortMapping),
 				Action: "device.port_mapping.apply",
 				Target: fmt.Sprintf("%s:%d/TCP", gate.ep.LocationHost, after.ExternalPort),
@@ -439,7 +439,7 @@ func (s *Service) deleteOwnedMappingSafe(ctx context.Context, target *PortMappin
 			"external_port": target.ExternalPort,
 		})
 		if s.audit != nil {
-			_ = s.audit.Record(ctx, audit.Event{
+			audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 				Actor:  audit.SystemActor(ModuleNamePortMapping),
 				Action: "device.port_mapping.delete_skipped_foreign",
 				Target: fmt.Sprintf("%s:%d/TCP", ep.LocationHost, target.ExternalPort),
@@ -468,7 +468,7 @@ func (s *Service) deleteOwnedMappingSafe(ctx context.Context, target *PortMappin
 	}
 	s.removePortMappingDBAndCache(target.Owner, target.IGDLocationHost, ep.LocationHost, target.ExternalPort)
 	if s.audit != nil {
-		_ = s.audit.Record(ctx, audit.Event{
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleNamePortMapping),
 			Action: "device.port_mapping.delete",
 			Target: fmt.Sprintf("%s:%d/TCP", ep.LocationHost, target.ExternalPort),

@@ -14,6 +14,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
@@ -52,10 +53,17 @@ type IssueRequest struct {
 	TXTProvider   provider.TXTProvider
 }
 
-func (s *Service) issueCertByID(ctx context.Context, certID string) error {
+func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr error) {
 	issueMu := s.issueLockForCert(certID)
 	issueMu.Lock()
 	defer issueMu.Unlock()
+	defer func() {
+		// 若签发失败（非跳过），在仍持有签发锁时执行一次受管导出残留恢复：
+		// 覆盖「启动恢复因 TryLock 跳过、随后该次并发签发也失败」的边界，避免崩溃残留滞留至下次成功签发或重启。
+		if issueErr != nil && !errors.Is(issueErr, reconcile.ErrStepSkipped) {
+			s.recoverCertExportWithIssueLockHeld(ctx, certID, s.now().UTC(), true)
+		}
+	}()
 
 	recMu := s.recordLockForCert(certID)
 	now := s.now().UTC()
@@ -252,7 +260,7 @@ func (s *Service) issueCertByID(ctx context.Context, certID string) error {
 				"env_var":    EnvCertExportRoot,
 			})
 		} else {
-			outDir, expErr := ExportCertificate(s.exportRoot, exportDir, res.CertPEM, res.KeyPEM)
+			outDir, expErr := s.exportCertificateChecked(freshRec.Id, exportDir, res.CertPEM, res.KeyPEM)
 			if expErr != nil {
 				reconcile.AddStepWarningCode(ctx, WarnExportFailed, map[string]any{
 					"export_dir": exportDir,
@@ -584,8 +592,10 @@ func parsePrivateKeyPEM(raw string) (crypto.PrivateKey, error) {
 }
 
 func truncateError(msg string, maxLen int) string {
-	if len(msg) <= maxLen {
-		return msg
+	clean := redact.TextWithKey(nil, msg)
+	runes := []rune(clean)
+	if maxLen <= 0 || len(runes) <= maxLen {
+		return clean
 	}
-	return msg[:maxLen]
+	return string(runes[:maxLen])
 }

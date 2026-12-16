@@ -592,30 +592,6 @@ func TestResolverLookupTXTAtServer(t *testing.T) {
 	}
 }
 
-func TestManagerLocalGlobalIPv6Prefixes(t *testing.T) {
-	sys := referenceFixtureSysNet()
-	// S9: 添加非物理出口网卡（docker0/wg0）与过宽前缀（/32），应全部被过滤，仅保留物理出口网卡上的 >= /48 前缀
-	sys.links = append(sys.links,
-		netx.LinkInfo{Index: 10, Name: "docker0", Type: "bridge", IsUp: true},
-		netx.LinkInfo{Index: 11, Name: "wg0", Type: "wireguard", IsUp: true},
-	)
-	sys.addrs = append(sys.addrs,
-		netx.IPAddrInfo{LinkIndex: 10, LinkName: "docker0", IP: netip.MustParseAddr("2001:db8:d0c::1"), PrefixLen: 64, Scope: netx.ScopeGlobal},
-		netx.IPAddrInfo{LinkIndex: 11, LinkName: "wg0", IP: netip.MustParseAddr("2001:db8:999::1"), PrefixLen: 64, Scope: netx.ScopeGlobal},
-		netx.IPAddrInfo{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:2::1"), PrefixLen: 32, Scope: netx.ScopeGlobal},
-	)
-	mgr := netx.NewManager(netx.Config{
-		Sys: sys,
-	})
-	prefixes, err := mgr.LocalGlobalIPv6Prefixes()
-	if err != nil {
-		t.Fatalf("LocalGlobalIPv6Prefixes failed: %v", err)
-	}
-	if len(prefixes) != 1 || prefixes[0].String() != "2001:db8:1::/64" {
-		t.Fatalf("unexpected local global IPv6 prefixes: %v", prefixes)
-	}
-}
-
 // TestIsVirtualLinkUnifiedWithSelectPhysicalEgressAndOverrideScope 覆盖 M5 review-pre S5 与 S6：
 //   - IsVirtualLink 与 SelectPhysicalEgress 使用同一套虚拟网卡判定（含 bridge、ovs-system、macvlan、ipvlan）；
 //   - OVS 内部承载宿主机 LAN 的端口（非 ovs-system）被保留为合法物理出口；
@@ -1291,8 +1267,9 @@ func TestCheckDirectLANPeerFailsClosedWhenNoPhysicalLinksIdentified(t *testing.T
 
 	t.Run("unreadable_sysfs_root_fails_closed_for_all_peers", func(t *testing.T) {
 		missingRoot := filepath.Join(t.TempDir(), "nonexistent-sys-class-net")
+		sys := newUnreadableSysfsStaticAddrsSysNet(missingRoot)
 		mgr := netx.NewManager(netx.Config{
-			Sys:               netx.NewLinuxSysNetWithRoot(missingRoot),
+			Sys:               sys,
 			DirectLANCacheTTL: -1,
 		})
 		for _, peer := range []string{"10.9.9.9", "192.168.1.50"} {
@@ -1348,11 +1325,15 @@ func TestCheckDirectLANPeerTreatsContainerAndLXCEgressAsPhysical(t *testing.T) {
 					t.Fatalf("%s: LAN peer %s must be allowed, got allowed=%v reason=%q err=%v", tc.name, allow, ok, reason, err)
 				}
 			}
-			for _, deny := range []string{"172.17.0.5", "100.100.9.9", "198.18.0.2"} {
+			for _, deny := range []string{"172.17.0.5", "100.100.9.9"} {
 				ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr(deny))
 				if err != nil || ok || reason != "virtual_interface_peer" {
 					t.Fatalf("%s: virtual peer %s must be denied with virtual_interface_peer, got allowed=%v reason=%q err=%v", tc.name, deny, ok, reason, err)
 				}
+			}
+			// mihomo fake-ip 地址在拓扑检查前即被拒绝为 fake_ip_peer。
+			if ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr("198.18.0.2")); err != nil || ok || reason != "fake_ip_peer" {
+				t.Fatalf("%s: fake-ip peer 198.18.0.2 must be denied with fake_ip_peer, got allowed=%v reason=%q err=%v", tc.name, ok, reason, err)
 			}
 			// 回退上联口的默认网关一律拒绝。
 			if ok, reason, err := mgr.CheckDirectLANPeer(netip.MustParseAddr("192.168.1.1")); err != nil || ok || reason != "fallback_uplink_gateway_peer" {
@@ -1542,14 +1523,19 @@ func TestSelectPhysicalEgressAndDirectLANFallbackUplinkRules(t *testing.T) {
 	})
 
 	t.Run("unreadable_sysfs_root_does_not_break_links_while_denying_direct_lan", func(t *testing.T) {
-		missingRoot := filepath.Join(t.TempDir(), "nonexistent-sys-class-net-t2")
-		sys := netx.NewLinuxSysNetWithRoot(missingRoot)
+		missingRoot := filepath.Join(t.TempDir(), "nonexistent-sys-class-net")
+		sys := newUnreadableSysfsStaticAddrsSysNet(missingRoot)
 		links, err := sys.Links()
 		if err != nil {
-			t.Fatalf("unreadable sysfs must NOT fail LinuxSysNet.Links() for non-/sub callers, got err=%v", err)
+			t.Fatalf("unreadable sysfs must NOT fail Links() for non-/sub callers, got err=%v", err)
 		}
-		if len(links) == 0 {
-			t.Fatalf("expected netlink links even when sysfs is unreadable")
+		if len(links) != 2 {
+			t.Fatalf("expected 2 enriched links even when sysfs is unreadable, got %d", len(links))
+		}
+		for _, lk := range links {
+			if !lk.TopologyUnreliable {
+				t.Fatalf("expected link %q marked TopologyUnreliable when sysfs root is missing", lk.Name)
+			}
 		}
 		mgr := netx.NewManager(netx.Config{
 			Sys:               sys,
@@ -1560,6 +1546,55 @@ func TestSelectPhysicalEgressAndDirectLANFallbackUplinkRules(t *testing.T) {
 			if ok || reason != "local_interface_lookup_failed" || checkErr == nil {
 				t.Fatalf("unreadable sysfs must still fail closed for /sub peer %s, got (%v, %q, %v)", peer, ok, reason, checkErr)
 			}
+		}
+	})
+
+	t.Run("enrich_links_with_sysfs_topology_pure_paths", func(t *testing.T) {
+		sysRoot := t.TempDir()
+		// 构造物理网卡 eth0、网桥 br0（桥接 eth0）、TUN 网卡 utun0（带 tun_flags）。
+		// gone0 在 sysfs 中不存在（模拟 netlink 与 sysfs 之间的瞬时消失 ENOENT）。
+		// broken0 的 sysfs 路径是普通文件而非目录（模拟非 ENOENT 读取失败，触发 TopologyUnreliable）。
+		if err := os.MkdirAll(filepath.Join(sysRoot, "eth0", "device"), 0o755); err != nil {
+			t.Fatalf("mkdir eth0/device: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(sysRoot, "br0", "brif", "eth0"), 0o755); err != nil {
+			t.Fatalf("mkdir br0/brif/eth0: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(sysRoot, "utun0"), 0o755); err != nil {
+			t.Fatalf("mkdir utun0: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(sysRoot, "utun0", "tun_flags"), []byte("0x1001\n"), 0o644); err != nil {
+			t.Fatalf("write utun0/tun_flags: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(sysRoot, "broken0"), []byte("not-a-dir"), 0o644); err != nil {
+			t.Fatalf("write broken0 file: %v", err)
+		}
+
+		enriched := netx.EnrichLinksWithSysfsTopology(sysRoot, []netx.LinkInfo{
+			{Index: 2, Name: "eth0", Type: "device", IsUp: true},
+			{Index: 3, Name: "br0", Type: "bridge", IsUp: true},
+			{Index: 4, Name: "utun0", Type: "device", IsUp: true},
+			{Index: 5, Name: "gone0", Type: "veth", IsUp: true},
+			{Index: 6, Name: "broken0", Type: "device", IsUp: true},
+		})
+		byName := make(map[string]netx.LinkInfo, len(enriched))
+		for _, lk := range enriched {
+			byName[lk.Name] = lk
+		}
+		if _, exists := byName["gone0"]; exists {
+			t.Fatalf("expected ENOENT transient link gone0 to be skipped, got %+v", byName["gone0"])
+		}
+		if eth0, ok := byName["eth0"]; !ok || eth0.PhysicalDevice == nil || !*eth0.PhysicalDevice || eth0.TopologyUnreliable {
+			t.Fatalf("expected eth0 physical=true reliable, got %+v", eth0)
+		}
+		if br0, ok := byName["br0"]; !ok || len(br0.BridgePorts) != 1 || br0.BridgePorts[0] != "eth0" || br0.TopologyUnreliable {
+			t.Fatalf("expected br0 bridgePorts=[eth0], got %+v", br0)
+		}
+		if utun0, ok := byName["utun0"]; !ok || !utun0.IsTUN || utun0.TopologyUnreliable {
+			t.Fatalf("expected utun0 IsTUN=true via tun_flags, got %+v", utun0)
+		}
+		if broken0, ok := byName["broken0"]; !ok || !broken0.TopologyUnreliable {
+			t.Fatalf("expected broken0 TopologyUnreliable=true on non-ENOENT sysfs error, got %+v", broken0)
 		}
 	})
 
@@ -1638,4 +1673,56 @@ func TestSelectPhysicalEgressAndDirectLANFallbackUplinkRules(t *testing.T) {
 			})
 		}
 	})
+}
+
+// unreadableSysfsStaticAddrsSysNet 使用静态网卡与地址列表叠加指定 sysfs 根目录的拓扑读取，
+// 全程不调用真实 LinuxSysNet / netlink，避免测试触碰宿主机网卡表。
+type unreadableSysfsStaticAddrsSysNet struct {
+	sysNetRoot string
+	rawLinks   []netx.LinkInfo
+	addrs      []netx.IPAddrInfo
+}
+
+func newUnreadableSysfsStaticAddrsSysNet(sysNetRoot string) *unreadableSysfsStaticAddrsSysNet {
+	return &unreadableSysfsStaticAddrsSysNet{
+		sysNetRoot: sysNetRoot,
+		rawLinks: []netx.LinkInfo{
+			{Index: 1, Name: "lo", Type: "loopback", IsUp: true, IsLoopback: true},
+			{Index: 2, Name: "eth0", Type: "device", IsUp: true},
+		},
+		addrs: []netx.IPAddrInfo{
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+		},
+	}
+}
+
+func (s *unreadableSysfsStaticAddrsSysNet) Links() ([]netx.LinkInfo, error) {
+	return netx.EnrichLinksWithSysfsTopology(s.sysNetRoot, s.rawLinks), nil
+}
+
+func (s *unreadableSysfsStaticAddrsSysNet) Addrs(linkName string) ([]netx.IPAddrInfo, error) {
+	if linkName == "" {
+		return append([]netx.IPAddrInfo(nil), s.addrs...), nil
+	}
+	var out []netx.IPAddrInfo
+	for _, a := range s.addrs {
+		if a.LinkName == linkName {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (s *unreadableSysfsStaticAddrsSysNet) Routes(int, int) ([]netx.RouteInfo, error) {
+	return nil, nil
+}
+
+func (s *unreadableSysfsStaticAddrsSysNet) Rules(int) ([]netx.RuleInfo, error) { return nil, nil }
+
+func (s *unreadableSysfsStaticAddrsSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLookupResult, error) {
+	return netx.RouteLookupResult{}, nil
+}
+
+func (s *unreadableSysfsStaticAddrsSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) {
+	return nil, nil
 }

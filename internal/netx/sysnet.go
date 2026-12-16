@@ -137,6 +137,53 @@ func InspectSysfsLinkTopology(sysNetRoot, linkName string) (physicalDevice bool,
 	return physicalDevice, bridgePorts, lowerLinks, nil
 }
 
+// EnrichLinksWithSysfsTopology 对网卡基础列表叠加 sysfs 拓扑信息（TUN 标识、硬件设备、网桥端口与下层接口）：
+//   - 当 sysfs 根目录不可读或为空时，保留原始网卡列表（确保物理出口选择、设备发现与链路诊断不受影响），
+//     并为全部接口置位 TopologyUnreliable，供局域网直连判定闭环拒绝；
+//   - 当单个接口在枚举与 sysfs 读取之间瞬时消失（ENOENT）时跳过该条目；读取返回非 ENOENT 错误时置位 TopologyUnreliable。
+func EnrichLinksWithSysfsTopology(sysNetRoot string, links []LinkInfo) []LinkInfo {
+	sysRoot := strings.TrimSpace(sysNetRoot)
+	if sysRoot == "" {
+		sysRoot = "/sys/class/net"
+	}
+	rootEntries, rootErr := os.ReadDir(sysRoot)
+	sysfsUnavailable := rootErr != nil || len(rootEntries) == 0
+
+	out := make([]LinkInfo, 0, len(links))
+	for _, item := range links {
+		if !item.IsTUN {
+			if item.Name != "" {
+				if _, err := os.Stat(filepath.Join(sysRoot, item.Name, "tun_flags")); err == nil {
+					item.IsTUN = true
+				}
+			}
+			t := strings.ToLower(item.Type)
+			if t == "tun" || t == "tuntap" {
+				item.IsTUN = true
+			}
+		}
+		if sysfsUnavailable {
+			item.TopologyUnreliable = true
+		} else {
+			hasDev, brPorts, lowerLinks, topoErr := InspectSysfsLinkTopology(sysRoot, item.Name)
+			if topoErr != nil {
+				if errors.Is(topoErr, os.ErrNotExist) {
+					// 接口在枚举与 sysfs 读取之间瞬时消失时跳过该条目，避免单接口抖动误报。
+					continue
+				}
+				item.TopologyUnreliable = true
+			} else {
+				phys := hasDev
+				item.BridgePorts = brPorts
+				item.LowerLinks = lowerLinks
+				item.PhysicalDevice = &phys
+			}
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
 // RouteInfo 描述路由表中的单条路由。
 type RouteInfo struct {
 	Table     int          `json:"table"`
