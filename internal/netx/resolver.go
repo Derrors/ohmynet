@@ -609,6 +609,8 @@ func (r *Resolver) exchangeProto(ctx context.Context, proto, serverAddr string, 
 	var rawConn net.Conn
 	if r.dialContext != nil {
 		rawConn, err = r.dialContext(dialCtx, network, serverAddr, localAddr)
+	} else if guardErr := checkOutboundDialGuard(network, serverAddr); guardErr != nil {
+		err = guardErr
 	} else {
 		rawConn, err = dialer.DialContext(dialCtx, network, serverAddr)
 	}

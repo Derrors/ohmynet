@@ -240,10 +240,15 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = srv.Close(context.Background()) }()
+	defer func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer ccancel()
+		_ = srv.Close(cctx)
+	}()
 
 	baseURL := "https://" + srv.Addr()
 	client := newPinnedTestClient(t, srv.SPKIFingerprint())
+	defer client.CloseIdleConnections()
 
 	doPair := func(code string) (int, []byte) {
 		body, _ := json.Marshal(agentproto.PairRequest{PairCode: code, ClientName: "ohmynet-test"})
@@ -576,9 +581,14 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = srv.Close(context.Background()) }()
+	defer func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer ccancel()
+		_ = srv.Close(cctx)
+	}()
 
 	client := newPinnedTestClient(t, srv.SPKIFingerprint())
+	defer client.CloseIdleConnections()
 	baseURL := "https://" + srv.Addr()
 	pairBody, _ := json.Marshal(agentproto.PairRequest{PairCode: srv.InitialPairCode()})
 	resp, err := client.Post(baseURL+agentproto.PathPair, "application/json", bytes.NewReader(pairBody))
@@ -701,9 +711,14 @@ func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = srv.Close(context.Background()) }()
+	defer func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer ccancel()
+		_ = srv.Close(cctx)
+	}()
 
 	client := newPinnedTestClient(t, srv.SPKIFingerprint())
+	defer client.CloseIdleConnections()
 	baseURL := "https://" + srv.Addr()
 	pairBody, _ := json.Marshal(agentproto.PairRequest{PairCode: srv.InitialPairCode()})
 	resp, err := client.Post(baseURL+agentproto.PathPair, "application/json", bytes.NewReader(pairBody))

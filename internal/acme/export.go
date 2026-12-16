@@ -7,11 +7,22 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 )
 
 // exportRenameFn 允许包内单元测试在两次原子替换之间注入故障，验证成对回滚语义。
 var exportRenameFn = os.Rename
+
+// exportDirLocks 按导出目录绝对路径串行化导出与启动残留恢复，防止同一目录被并发改写。
+var exportDirLocks sync.Map
+
+func lockExportDir(realTarget string) func() {
+	v, _ := exportDirLocks.LoadOrStore(realTarget, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
 
 // ValidateExportDirRelative 对 export_dir 执行纯静态安全校验（不含文件系统检查）：
 // 必须为非空相对路径，拒绝绝对路径、Windows 盘符前缀、空字节与 ".." 段。
@@ -130,6 +141,9 @@ func ExportCertificate(exportRoot, exportDir string, certPEM, keyPEM []byte) (st
 		return "", fmt.Errorf("%w: target directory escapes export root", ErrUnsafeExportPath)
 	}
 
+	unlockDir := lockExportDir(realTarget)
+	defer unlockDir()
+
 	certPath := filepath.Join(realTarget, "fullchain.pem")
 	keyPath := filepath.Join(realTarget, "privkey.pem")
 	for _, p := range []string{certPath, keyPath} {
@@ -138,8 +152,8 @@ func ExportCertificate(exportRoot, exportDir string, certPEM, keyPEM []byte) (st
 		}
 	}
 
-	// 0. 导出开始前先恢复或清理历史异常中断遗留的 .ohmynet-* (.bak/.tmp) 残留文件。
-	if err := recoverAndCleanLeftoverExportFiles(realTarget, certPath, keyPath); err != nil {
+	// 0. 导出开始前先恢复或清理历史异常中断遗留的 .ohmynet-fullchain-* / .ohmynet-privkey-* (.bak/.tmp) 残留文件。
+	if _, err := recoverAndCleanLeftoverExportFiles(realTarget, certPath, keyPath); err != nil {
 		return "", fmt.Errorf("recover leftover export files: %w", err)
 	}
 
@@ -313,33 +327,90 @@ func createRollbackBackup(origPath, dir, pattern string) (string, error) {
 	return writeSyncedTempFile(dir, pattern, data, fi.Mode().Perm())
 }
 
-// recoverAndCleanLeftoverExportFiles 在每次导出开始前检查并处理进程异常中断遗留的 .ohmynet-* (.bak/.tmp) 文件：
+// RecoverExportDir 检查已存在的导出目录并恢复/清理上次进程异常中断遗留的受管临时/备份文件。
+// 返回 recovered=true 表示目录中存在并处理了残留文件；目录尚不存在时返回 (false, nil)。
+func RecoverExportDir(exportRoot, exportDir string) (bool, error) {
+	targetDir, err := ResolveSafeExportDir(exportRoot, exportDir)
+	if err != nil {
+		return false, err
+	}
+	fi, err := os.Lstat(targetDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return false, fmt.Errorf("%w: export target is not a regular directory", ErrUnsafeExportPath)
+	}
+	absRoot, _ := filepath.Abs(strings.TrimSpace(exportRoot))
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return false, fmt.Errorf("%w: resolve export root: %v", ErrUnsafeExportPath, err)
+	}
+	realTarget, err := filepath.EvalSymlinks(targetDir)
+	if err != nil {
+		return false, fmt.Errorf("%w: resolve target export directory: %v", ErrUnsafeExportPath, err)
+	}
+	if !isPathWithinRoot(realRoot, realTarget) {
+		return false, fmt.Errorf("%w: target directory escapes export root", ErrUnsafeExportPath)
+	}
+
+	unlockDir := lockExportDir(realTarget)
+	defer unlockDir()
+
+	certPath := filepath.Join(realTarget, "fullchain.pem")
+	keyPath := filepath.Join(realTarget, "privkey.pem")
+	for _, p := range []string{certPath, keyPath} {
+		if lfi, lerr := os.Lstat(p); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("%w: %s must not be a symlink", ErrUnsafeExportPath, filepath.Base(p))
+		}
+	}
+	return recoverAndCleanLeftoverExportFiles(realTarget, certPath, keyPath)
+}
+
+func isManagedExportLeftoverName(name string) (kind string, ext string, ok bool) {
+	switch {
+	case strings.HasPrefix(name, ".ohmynet-fullchain-") && strings.HasSuffix(name, ".tmp"):
+		return "fullchain", ".tmp", true
+	case strings.HasPrefix(name, ".ohmynet-privkey-") && strings.HasSuffix(name, ".tmp"):
+		return "privkey", ".tmp", true
+	case strings.HasPrefix(name, ".ohmynet-fullchain-") && strings.HasSuffix(name, ".bak"):
+		return "fullchain", ".bak", true
+	case strings.HasPrefix(name, ".ohmynet-privkey-") && strings.HasSuffix(name, ".bak"):
+		return "privkey", ".bak", true
+	default:
+		return "", "", false
+	}
+}
+
+// recoverAndCleanLeftoverExportFiles 在导出开始前或服务启动时检查并处理进程异常中断遗留的受管临时/备份文件：
+//   - 仅匹配 .ohmynet-fullchain-* 与 .ohmynet-privkey-* 且后缀为 .tmp 或 .bak 的普通文件，绝不触碰用户自定义文件或符号链接；
 //   - 若仅剩 privkey 的 .tmp 且 fullchain 的 .tmp 已消失，说明上次导出在两次 rename 之间崩溃：
-//     存在 fullchain .bak 时优先恢复原 fullchain.pem（与未替换的 privkey.pem 保持一致配对）；
-//     无 .bak（首次导出中断）时删除孤立的 fullchain.pem；
-//   - 随后清理全部残留的 .ohmynet-*.tmp 与 .ohmynet-*.bak 文件并 fsync 目录（绝不触碰非 .ohmynet-* 文件或符号链接）。
-func recoverAndCleanLeftoverExportFiles(dir, certPath, keyPath string) error {
+//     存在 fullchain .bak 时恢复原 fullchain.pem（与未替换的 privkey.pem 保持一致配对）；
+//     无 fullchain .bak 时（原导出前不存在 fullchain.pem，无论 privkey.pem 或其备份是否存在），
+//     一律删除本次半成品 fullchain.pem，绝不留下「新证书 + 旧私钥」的不配对组合或孤立证书；
+//   - 随后清理全部匹配到的残留 .tmp/.bak 文件并 fsync 目录。
+func recoverAndCleanLeftoverExportFiles(dir, certPath, _ string) (bool, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return false, nil
 		}
-		return err
+		return false, err
 	}
 
 	var (
 		certTmps []string
 		keyTmps  []string
 		certBaks []string
-		keyBaks  []string
 		allLeft  []string
 	)
 	for _, ent := range entries {
 		name := ent.Name()
-		if !strings.HasPrefix(name, ".ohmynet-") {
-			continue
-		}
-		if !strings.HasSuffix(name, ".tmp") && !strings.HasSuffix(name, ".bak") {
+		kind, ext, matched := isManagedExportLeftoverName(name)
+		if !matched {
 			continue
 		}
 		full := filepath.Join(dir, name)
@@ -348,25 +419,23 @@ func recoverAndCleanLeftoverExportFiles(dir, certPath, keyPath string) error {
 			if errors.Is(lErr, os.ErrNotExist) {
 				continue
 			}
-			return lErr
+			return false, lErr
 		}
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 			continue
 		}
 		allLeft = append(allLeft, full)
 		switch {
-		case strings.HasPrefix(name, ".ohmynet-fullchain-") && strings.HasSuffix(name, ".tmp"):
+		case kind == "fullchain" && ext == ".tmp":
 			certTmps = append(certTmps, full)
-		case strings.HasPrefix(name, ".ohmynet-privkey-") && strings.HasSuffix(name, ".tmp"):
+		case kind == "privkey" && ext == ".tmp":
 			keyTmps = append(keyTmps, full)
-		case strings.HasPrefix(name, ".ohmynet-fullchain-") && strings.HasSuffix(name, ".bak"):
+		case kind == "fullchain" && ext == ".bak":
 			certBaks = append(certBaks, full)
-		case strings.HasPrefix(name, ".ohmynet-privkey-") && strings.HasSuffix(name, ".bak"):
-			keyBaks = append(keyBaks, full)
 		}
 	}
 	if len(allLeft) == 0 {
-		return nil
+		return false, nil
 	}
 
 	// 识别「第一次 rename 已完成、第二次 rename 尚未执行」的崩溃残留态：
@@ -375,26 +444,30 @@ func recoverAndCleanLeftoverExportFiles(dir, certPath, keyPath string) error {
 	if len(certTmps) == 0 && len(keyTmps) > 0 {
 		if len(certBaks) > 0 {
 			if err := os.Rename(certBaks[0], certPath); err != nil {
-				return fmt.Errorf("restore fullchain.pem from leftover backup: %w", err)
+				return false, fmt.Errorf("restore fullchain.pem from leftover backup: %w", err)
 			}
 			restoredCertBak = certBaks[0]
-		} else if _, keyErr := os.Lstat(keyPath); errors.Is(keyErr, os.ErrNotExist) {
+		} else {
+			// 无 fullchain 备份说明原导出前不存在 fullchain.pem：无论 privkey.pem 或其备份是否存在，
+			// 必须删除半成品 fullchain.pem，避免留下孤立证书或「新证书 + 旧私钥」不配对状态。
 			if err := os.Remove(certPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("remove orphan fullchain.pem after interrupted initial export: %w", err)
+				return false, fmt.Errorf("remove unmatched fullchain.pem after interrupted export: %w", err)
 			}
 		}
 	}
-	_ = keyBaks
 
 	for _, p := range allLeft {
 		if p == restoredCertBak {
 			continue
 		}
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove leftover export file %s: %w", filepath.Base(p), err)
+			return false, fmt.Errorf("remove leftover export file %s: %w", filepath.Base(p), err)
 		}
 	}
-	return fsyncExportDir(dir)
+	if err := fsyncExportDir(dir); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func fsyncExportDir(dir string) error {

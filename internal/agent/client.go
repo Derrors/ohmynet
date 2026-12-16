@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -24,12 +25,22 @@ const (
 
 // Client 封装通过 netx 绑定物理网卡 + TLS 1.3 SPKI 公钥固定访问 ohmynet-agent 的客户端（D5）。
 type Client struct {
-	netMgr *netx.Manager
+	netMgr        *netx.Manager
+	resolveHostFn func(ctx context.Context, host string) ([]netip.Addr, error)
 }
 
 // NewClient 创建 agent HTTP 客户端包装器。
 func NewClient(netMgr *netx.Manager) *Client {
 	return &Client{netMgr: netMgr}
+}
+
+// SetResolveHostFunc 注入自定义主机解析函数，透传给底层 netx.HTTPClientOptions.ResolveHost，
+// 使配对、轮询、下发配置与吊销令牌等全部 HTTP 请求在测试中完全隔离、不触发真实 DNS 查询。
+func (c *Client) SetResolveHostFunc(fn func(ctx context.Context, host string) ([]netip.Addr, error)) {
+	if c == nil {
+		return
+	}
+	c.resolveHostFn = fn
 }
 
 // newPinnedHTTPClient 为 internal/agent 包内唯一构造 *http.Client 的入口（由 AST 守卫强制，D5）：
@@ -46,12 +57,23 @@ func (c *Client) newPinnedHTTPClient(spkiSHA256 string, timeout time.Duration) (
 	if timeout <= 0 {
 		timeout = defaultAgentHTTPTimeout
 	}
+	var resolveHost func(ctx context.Context, host string, family int) ([]netip.Addr, error)
+	if c.resolveHostFn != nil {
+		fn := c.resolveHostFn
+		resolveHost = func(ctx context.Context, host string, _ int) ([]netip.Addr, error) {
+			if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+				return []netip.Addr{ip.Unmap()}, nil
+			}
+			return fn(ctx, host)
+		}
+	}
 	return c.netMgr.NewHTTPClient(netx.HTTPClientOptions{
 		Timeout:               timeout,
 		DisableRedirect:       true,
 		TLSMinVersion:         tls.VersionTLS13,
 		InsecureSkipVerify:    true, // 仅与 VerifyPeerCertificate SPKI 固定配对使用（§3 #2）
 		VerifyPeerCertificate: verifier,
+		ResolveHost:           resolveHost,
 	}), nil
 }
 

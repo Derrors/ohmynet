@@ -102,7 +102,18 @@ func (s *Service) CreateCertificate(ctx context.Context, actor, ip string, in Ce
 	rec.Set("fail_count", 0)
 	rec.Set("daily_attempts", 0)
 
-	if err := s.app.Save(rec); err != nil {
+	if exportDir != "" {
+		s.exportDirConfigMu.Lock()
+		if dupErr := s.checkExportDirUniqueLocked(exportDir, ""); dupErr != nil {
+			s.exportDirConfigMu.Unlock()
+			return nil, dupErr
+		}
+		err = s.app.Save(rec)
+		s.exportDirConfigMu.Unlock()
+	} else {
+		err = s.app.Save(rec)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("create certificate: %w", err)
 	}
 
@@ -198,12 +209,16 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 	if in.DeployIngress != nil {
 		rec.Set("deploy_ingress", *in.DeployIngress)
 	}
+	exportDirChanged := false
+	newExportDir := strings.TrimSpace(rec.GetString("export_dir"))
 	if in.ExportDir != nil {
 		exportDir, err := s.validateExportDirInput(*in.ExportDir)
 		if err != nil {
 			recMu.Unlock()
 			return nil, err
 		}
+		newExportDir = exportDir
+		exportDirChanged = true
 		rec.Set("export_dir", exportDir)
 	}
 
@@ -214,7 +229,19 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 		rec.Set("next_attempt_at", "")
 	}
 
-	if err := s.app.Save(rec); err != nil {
+	if exportDirChanged && newExportDir != "" {
+		s.exportDirConfigMu.Lock()
+		if dupErr := s.checkExportDirUniqueLocked(newExportDir, rec.Id); dupErr != nil {
+			s.exportDirConfigMu.Unlock()
+			recMu.Unlock()
+			return nil, dupErr
+		}
+		err = s.app.Save(rec)
+		s.exportDirConfigMu.Unlock()
+	} else {
+		err = s.app.Save(rec)
+	}
+	if err != nil {
 		recMu.Unlock()
 		return nil, fmt.Errorf("update certificate: %w", err)
 	}
@@ -327,6 +354,44 @@ func (s *Service) validateExportDirInput(raw string) (string, error) {
 		return "", err
 	}
 	return rel, nil
+}
+
+// checkExportDirUniqueLocked 检查是否已有其他证书占用同一导出目录（规范化后相对路径或实际目录路径一致）。
+func (s *Service) checkExportDirUniqueLocked(exportDir, excludeCertID string) error {
+	if exportDir == "" {
+		return nil
+	}
+	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	if err != nil {
+		return err
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).All(&recs); err != nil {
+		return err
+	}
+	targetResolved := ""
+	if s.exportRoot != "" {
+		targetResolved, _ = ResolveSafeExportDir(s.exportRoot, exportDir)
+	}
+	for _, r := range recs {
+		if r.Id == excludeCertID {
+			continue
+		}
+		otherRaw := strings.TrimSpace(r.GetString("export_dir"))
+		if otherRaw == "" {
+			continue
+		}
+		otherNorm, normErr := ValidateExportDirRelative(otherRaw)
+		if normErr == nil && otherNorm == exportDir {
+			return fmt.Errorf("%w: export_dir %q is already assigned to another certificate", ErrConflict, exportDir)
+		}
+		if targetResolved != "" && s.exportRoot != "" {
+			if otherResolved, rErr := ResolveSafeExportDir(s.exportRoot, otherRaw); rErr == nil && otherResolved == targetResolved {
+				return fmt.Errorf("%w: export_dir %q resolves to the same directory as another certificate", ErrConflict, exportDir)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Service) findCertRecord(id string) (*core.Record, error) {

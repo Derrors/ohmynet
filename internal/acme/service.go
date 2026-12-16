@@ -116,9 +116,10 @@ type Service struct {
 	dnsProviderReader     DNSProviderInfoReader
 	ingressHostnameReader IngressHostnameReader
 
-	certLocksMu     sync.Mutex
-	certIssueLocks  map[string]*sync.Mutex // 串行化单张证书的签发/续签（跨网络 I/O）
-	certRecordLocks map[string]*sync.Mutex // 保护单张证书记录的短事务读改写（Update/Delete/Scheduler/ApplyChange，M9）
+	certLocksMu       sync.Mutex
+	certIssueLocks    map[string]*sync.Mutex // 串行化单张证书的签发/续签（跨网络 I/O）
+	certRecordLocks   map[string]*sync.Mutex // 保护单张证书记录的短事务读改写（Update/Delete/Scheduler/ApplyChange，M9）
+	exportDirConfigMu sync.Mutex             // 串行化证书 export_dir 唯一性校验与落库，防止两张证书并发配置为同一导出目录
 
 	plans *planstore.Store[*pendingIssuePlan]
 

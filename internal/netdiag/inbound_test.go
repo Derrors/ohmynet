@@ -26,9 +26,11 @@ import (
 	"github.com/Derrors/ohmynet/internal/agentd"
 	"github.com/Derrors/ohmynet/internal/agentproto"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
+	"github.com/Derrors/ohmynet/internal/upnp"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -85,16 +87,50 @@ func newLoopbackSysNet() *fakeSysNet {
 	}
 }
 
+type noopInboundUPnP struct{}
+
+func (noopInboundUPnP) DiscoverAndQuery(context.Context) (*upnp.RouterReport, error) {
+	return &upnp.RouterReport{}, nil
+}
+
+func (noopInboundUPnP) ExternalIPv4(context.Context) (netip.Addr, error) {
+	return netip.Addr{}, nil
+}
+
+type noopInboundEcho struct{}
+
+func (noopInboundEcho) QueryPublicIP(context.Context, int, []string, netip.Addr, netip.Addr, []string) netdiag.EchoSummary {
+	return netdiag.EchoSummary{Status: netdiag.EchoStatusUnavailable}
+}
+
 func newTestInboundNetdiagService(t *testing.T, sys *fakeSysNet) *netdiag.Service {
 	t.Helper()
 	rootDir := t.TempDir()
 	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
 
-	netMgr := netx.NewManager(netx.Config{Sys: sys})
+	// 注入纯本地回环 DNS 与假 UPnP/Echo/SystemDNS，确保入站诊断单测完全不触碰真实网络。
+	st := netdiag.DefaultSettings()
+	st.DNSUpstreams = []string{"127.0.0.1:1"}
+	st.EchoSourcesV4 = nil
+	st.EchoSourcesV6 = nil
+	if err := settings.Set(app, netdiag.SettingsKey, st); err != nil {
+		t.Fatalf("seed loopback netdiag settings: %v", err)
+	}
+
+	netMgr := netx.NewManager(netx.Config{
+		Sys:              sys,
+		OverrideSourceV4: netip.MustParseAddr("127.0.0.1"),
+		DNSUpstreams:     []string{"127.0.0.1:1"},
+	})
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	return netdiag.NewService(netdiag.ServiceConfig{
-		App:            app,
-		NetMgr:         netMgr,
+		App:    app,
+		NetMgr: netMgr,
+		UPnP:   noopInboundUPnP{},
+		Echo:   noopInboundEcho{},
+		SystemDNSProber: func(context.Context, string) ([]netip.Addr, bool, error) {
+			return []netip.Addr{netip.MustParseAddr("198.51.100.1")}, false, nil
+		},
 		Audit:          audit.NewService(app, logger),
 		Logger:         logger,
 		ManualCooldown: time.Millisecond,

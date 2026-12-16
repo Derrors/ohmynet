@@ -190,6 +190,13 @@ func setupAgentTestEnv(t *testing.T, netCfg *netx.Config, resolveFn func(context
 	if netCfg != nil {
 		ncfg = *netCfg
 	}
+	// 默认锁定本地回环源地址与本地关闭端口 DNS，防止任何未显式注入解析器的用例意外发出真实外网 DNS 请求。
+	if !ncfg.OverrideSourceV4.IsValid() {
+		ncfg.OverrideSourceV4 = netip.MustParseAddr("127.0.0.1")
+	}
+	if len(ncfg.DNSUpstreams) == 0 {
+		ncfg.DNSUpstreams = []string{"127.0.0.1:1"}
+	}
 	netMgr := netx.NewManager(ncfg)
 	auditSvc := audit.NewService(app, logger)
 	secretSvc, err := secret.NewService(app, mk, auditSvc)

@@ -70,6 +70,12 @@ func TestFaviconFirstCallerCancelDoesNotBreakWaiterOrTriggerCooldown(t *testing.
 		t.Fatal("upstream request did not start")
 	}
 
+	waiterJoined := make(chan struct{})
+	var joinOnce sync.Once
+	p.onInflightJoinHook = func() {
+		joinOnce.Do(func() { close(waiterJoined) })
+	}
+
 	// 第二个等待者加入同一单飞调用
 	type fetchOut struct {
 		res *FaviconResult
@@ -81,8 +87,12 @@ func TestFaviconFirstCallerCancelDoesNotBreakWaiterOrTriggerCooldown(t *testing.
 		res2Ch <- fetchOut{res: res, err: err}
 	}()
 
-	// 等待第二个调用方挂入 inflight
-	time.Sleep(40 * time.Millisecond)
+	// 确定性等待第二个调用方挂入 inflight，避免高并发负载下固定 sleep 误触发时序波动。
+	select {
+	case <-waiterJoined:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter 2 did not join inflight fetch")
+	}
 
 	// 取消第一个调用方，再放行上游响应
 	cancel1()

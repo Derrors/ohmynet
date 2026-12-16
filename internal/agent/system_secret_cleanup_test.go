@@ -13,6 +13,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/agent"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -21,7 +22,14 @@ import (
 
 func TestDeleteAgentCleansOnlyUnreferencedSystemGeneratedFRPSecrets(t *testing.T) {
 	ctx := context.Background()
-	// 强制删除路径会先尝试远端吊销；使用即时返回失败的假解析器避免等待真实黑洞地址超时。
+	dialStats, restoreGuard := netx.InstallLoopbackOnlyDialGuardForTest()
+	defer restoreGuard()
+	t.Cleanup(func() {
+		if dialStats.Count() != 0 {
+			t.Errorf("expected 0 non-loopback outbound dials during test, got %d: %v", dialStats.Count(), dialStats.BlockedAddrs())
+		}
+	})
+	// 强制删除路径会先尝试远端吊销；使用即时返回失败的假解析器避免等待真实黑洞地址超时或发任何出网 DNS 查询。
 	env := setupAgentTestEnv(t, nil, func(context.Context, string) ([]netip.Addr, error) {
 		return nil, errors.New("agent offline in unit test")
 	})

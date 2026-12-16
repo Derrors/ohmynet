@@ -163,8 +163,12 @@ func TestExportCertificateRecoversAndCleansLeftoverFilesFromMidRenameCrash(t *te
 			t.Fatal(err)
 		}
 	}
-	if err := recoverAndCleanLeftoverExportFiles(dirPost, filepath.Join(dirPost, "fullchain.pem"), filepath.Join(dirPost, "privkey.pem")); err != nil {
+	recovered, err := recoverAndCleanLeftoverExportFiles(dirPost, filepath.Join(dirPost, "fullchain.pem"), filepath.Join(dirPost, "privkey.pem"))
+	if err != nil {
 		t.Fatalf("recoverAndCleanLeftoverExportFiles: %v", err)
+	}
+	if !recovered {
+		t.Fatal("expected recovered=true when .bak leftovers existed")
 	}
 	gotCert, _ = os.ReadFile(filepath.Join(dirPost, "fullchain.pem"))
 	gotKey, _ = os.ReadFile(filepath.Join(dirPost, "privkey.pem"))
@@ -172,6 +176,134 @@ func TestExportCertificateRecoversAndCleansLeftoverFilesFromMidRenameCrash(t *te
 		t.Fatalf("expected v2 pair preserved when both renames already finished, got cert=%q key=%q", gotCert, gotKey)
 	}
 	assertOnlyExpectedExportFiles(t, dirPost, []string{"fullchain.pem", "privkey.pem"})
+}
+
+func TestExportLeftoverRecoveryOrphanNoCertBakAndStrictFilenameFilter(t *testing.T) {
+	certV1 := []byte("-----BEGIN CERTIFICATE-----\nCERT-V1\n-----END CERTIFICATE-----\n")
+	keyV1 := []byte("-----BEGIN PRIVATE KEY-----\nKEY-V1\n-----END PRIVATE KEY-----\n")
+	certV2 := []byte("-----BEGIN CERTIFICATE-----\nCERT-V2\n-----END CERTIFICATE-----\n")
+	keyV2 := []byte("-----BEGIN PRIVATE KEY-----\nKEY-V2\n-----END PRIVATE KEY-----\n")
+
+	t.Run("orphan_fullchain_from_initial_export_mid_rename_crash_is_removed", func(t *testing.T) {
+		// 首次导出在两次 rename 之间崩溃：仅存在新 fullchain.pem 与 .ohmynet-privkey-*.tmp，无 privkey.pem 也无 .bak。
+		dir := t.TempDir()
+		for name, body := range map[string][]byte{
+			"fullchain.pem":             certV2,
+			".ohmynet-privkey-3333.tmp": keyV2,
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		recovered, err := recoverAndCleanLeftoverExportFiles(dir, filepath.Join(dir, "fullchain.pem"), filepath.Join(dir, "privkey.pem"))
+		if err != nil {
+			t.Fatalf("recoverAndCleanLeftoverExportFiles: %v", err)
+		}
+		if !recovered {
+			t.Fatal("expected recovered=true")
+		}
+		assertOnlyExpectedExportFiles(t, dir, nil)
+	})
+
+	t.Run("only_staged_fullchain_tmp_leftover_cleaned_without_touching_existing_pair", func(t *testing.T) {
+		// 仅残留尚未 rename 的 .ohmynet-fullchain-*.tmp：清理临时文件，原有配对保持不变。
+		dir := t.TempDir()
+		for name, body := range map[string][]byte{
+			"fullchain.pem":               certV1,
+			"privkey.pem":                 keyV1,
+			".ohmynet-fullchain-4444.tmp": certV2,
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		recovered, err := recoverAndCleanLeftoverExportFiles(dir, filepath.Join(dir, "fullchain.pem"), filepath.Join(dir, "privkey.pem"))
+		if err != nil {
+			t.Fatalf("recoverAndCleanLeftoverExportFiles: %v", err)
+		}
+		if !recovered {
+			t.Fatal("expected recovered=true")
+		}
+		gotCert, _ := os.ReadFile(filepath.Join(dir, "fullchain.pem"))
+		gotKey, _ := os.ReadFile(filepath.Join(dir, "privkey.pem"))
+		if !bytes.Equal(gotCert, certV1) || !bytes.Equal(gotKey, keyV1) {
+			t.Fatalf("expected existing v1 pair untouched, got cert=%q key=%q", gotCert, gotKey)
+		}
+		assertOnlyExpectedExportFiles(t, dir, []string{"fullchain.pem", "privkey.pem"})
+	})
+
+	t.Run("no_certBak_with_existing_privkey_and_keyBak_removes_unmatched_new_fullchain", func(t *testing.T) {
+		// 导出前无 fullchain.pem（因此无 certBak），但原本已有旧 privkey.pem（因此有 keyBak）；
+		// 崩溃发生在 fullchain rename 之后、privkey rename 之前：
+		// 必须删除半成品新 fullchain.pem，恢复到「无证书 + 旧私钥」，绝不留下 (certV2, keyV1) 不配对状态。
+		dir := t.TempDir()
+		for name, body := range map[string][]byte{
+			"fullchain.pem":             certV2,
+			"privkey.pem":               keyV1,
+			".ohmynet-privkey-5555.bak": keyV1,
+			".ohmynet-privkey-5555.tmp": keyV2,
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		recovered, err := recoverAndCleanLeftoverExportFiles(dir, filepath.Join(dir, "fullchain.pem"), filepath.Join(dir, "privkey.pem"))
+		if err != nil {
+			t.Fatalf("recoverAndCleanLeftoverExportFiles: %v", err)
+		}
+		if !recovered {
+			t.Fatal("expected recovered=true")
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "fullchain.pem")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected unmatched fullchain.pem removed, stat err=%v", err)
+		}
+		gotKey, err := os.ReadFile(filepath.Join(dir, "privkey.pem"))
+		if err != nil || !bytes.Equal(gotKey, keyV1) {
+			t.Fatalf("expected original privkey.pem preserved, got=%q err=%v", gotKey, err)
+		}
+		assertOnlyExpectedExportFiles(t, dir, []string{"privkey.pem"})
+	})
+
+	t.Run("unrelated_dot_ohmynet_files_are_preserved_untouched", func(t *testing.T) {
+		// 用户在导出目录自行放置的 .ohmynet-notes.bak / .ohmynet-custom.tmp / .ohmynet-keep 必须原样保留。
+		dir := t.TempDir()
+		for name, body := range map[string][]byte{
+			"fullchain.pem":             certV1,
+			"privkey.pem":               keyV1,
+			".ohmynet-privkey-6666.bak": keyV1,
+			".ohmynet-notes.bak":        []byte("user-notes-bak"),
+			".ohmynet-custom.tmp":       []byte("user-custom-tmp"),
+			".ohmynet-keep":             []byte("user-keep"),
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		recovered, err := recoverAndCleanLeftoverExportFiles(dir, filepath.Join(dir, "fullchain.pem"), filepath.Join(dir, "privkey.pem"))
+		if err != nil {
+			t.Fatalf("recoverAndCleanLeftoverExportFiles: %v", err)
+		}
+		if !recovered {
+			t.Fatal("expected recovered=true for managed .ohmynet-privkey-6666.bak")
+		}
+		assertOnlyExpectedExportFiles(t, dir, []string{
+			"fullchain.pem",
+			"privkey.pem",
+			".ohmynet-notes.bak",
+			".ohmynet-custom.tmp",
+			".ohmynet-keep",
+		})
+		for name, want := range map[string]string{
+			".ohmynet-notes.bak":  "user-notes-bak",
+			".ohmynet-custom.tmp": "user-custom-tmp",
+			".ohmynet-keep":       "user-keep",
+		} {
+			got, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil || string(got) != want {
+				t.Fatalf("unrelated file %s corrupted: got=%q want=%q err=%v", name, got, want, err)
+			}
+		}
+	})
 }
 
 func assertOnlyExpectedExportFiles(t *testing.T, dir string, want []string) {

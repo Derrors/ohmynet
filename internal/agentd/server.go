@@ -250,6 +250,9 @@ func (s *Server) Close(ctx context.Context) error {
 	var err error
 	if s.httpServer != nil {
 		err = s.httpServer.Shutdown(ctx)
+		if err != nil {
+			_ = s.httpServer.Close()
+		}
 	}
 	s.frps.Stop()
 	return err

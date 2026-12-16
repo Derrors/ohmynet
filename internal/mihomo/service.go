@@ -54,6 +54,11 @@ type ServiceConfig struct {
 	RedactKey []byte
 }
 
+type instanceNotifyLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Service 管理 mihomo_instances CRUD、只读连通测试与共享 /connections 订阅 Hub。
 type Service struct {
 	app     core.App
@@ -64,9 +69,10 @@ type Service struct {
 	hub     *Hub
 	gwCache *gatewayCache
 
-	hooksMu  sync.RWMutex
-	hooks    []InstanceHooks
-	notifyMu sync.Mutex // 串行化 UpdateInstance 后置通知与 DeleteInstance 后置清理，防止并发更新为已删实例重启采集器
+	hooksMu       sync.RWMutex
+	hooks         []InstanceHooks
+	notifyLocksMu sync.Mutex
+	notifyLocks   map[string]*instanceNotifyLock // 按实例 ID 串行化 UpdateInstance 后置通知与 DeleteInstance 后置清理
 }
 
 const postDeleteCleanupTimeout = 30 * time.Second
@@ -85,12 +91,13 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		client.SetRedactKey(cfg.RedactKey)
 	}
 	svc := &Service{
-		app:     cfg.App,
-		secrets: cfg.Secrets,
-		audit:   cfg.Audit,
-		logger:  logger,
-		client:  client,
-		gwCache: newGatewayCache(cfg.GatewayCacheTTL, cfg.GatewayNow),
+		app:         cfg.App,
+		secrets:     cfg.Secrets,
+		audit:       cfg.Audit,
+		logger:      logger,
+		client:      client,
+		gwCache:     newGatewayCache(cfg.GatewayCacheTTL, cfg.GatewayNow),
+		notifyLocks: make(map[string]*instanceNotifyLock),
 	}
 
 	hubOpts := HubOptions{
@@ -139,6 +146,33 @@ func (s *Service) RegisterHooks(h InstanceHooks) {
 	s.hooksMu.Lock()
 	s.hooks = append(s.hooks, h)
 	s.hooksMu.Unlock()
+}
+
+// lockInstanceNotify 获取指定实例 ID 的引用计数互斥锁，使同一实例的更新通知与删除清理严格串行，
+// 同时允许不同实例并发执行通知与清理，避免单个慢实例阻塞全局。
+func (s *Service) lockInstanceNotify(instanceID string) func() {
+	s.notifyLocksMu.Lock()
+	if s.notifyLocks == nil {
+		s.notifyLocks = make(map[string]*instanceNotifyLock)
+	}
+	entry, ok := s.notifyLocks[instanceID]
+	if !ok {
+		entry = &instanceNotifyLock{}
+		s.notifyLocks[instanceID] = entry
+	}
+	entry.refs++
+	s.notifyLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.notifyLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.notifyLocks[instanceID] == entry {
+			delete(s.notifyLocks, instanceID)
+		}
+		s.notifyLocksMu.Unlock()
+	}
 }
 
 // Stop 关闭 Hub 与全部底层 WS 连接。
@@ -540,7 +574,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	}
 
 	dto := s.recordToDTO(ctx, rec)
-	s.notifyMu.Lock()
+	unlockNotify := s.lockInstanceNotify(rec.Id)
 	if freshRec, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, rec.Id); findErr == nil {
 		dto = s.recordToDTO(ctx, freshRec)
 		if s.gwCache != nil {
@@ -549,7 +583,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 		s.hub.NotifyInstanceChanged(rec.Id)
 		s.notifyChanged(dto)
 	}
-	s.notifyMu.Unlock()
+	unlockNotify()
 	auditDetail := map[string]any{
 		"name":            dto.Name,
 		"controller_url":  dto.ControllerURL,
@@ -630,7 +664,7 @@ func (s *Service) DeleteInstance(ctx context.Context, actor, ip, id string, dele
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), postDeleteCleanupTimeout)
 	defer cleanupCancel()
 
-	s.notifyMu.Lock()
+	unlockNotify := s.lockInstanceNotify(id)
 	if s.gwCache != nil {
 		s.gwCache.invalidateInstance(id)
 	}
@@ -647,7 +681,7 @@ func (s *Service) DeleteInstance(ctx context.Context, actor, ip, id string, dele
 			}
 		}
 	}
-	s.notifyMu.Unlock()
+	unlockNotify()
 
 	detail := map[string]any{
 		"name":           name,

@@ -157,7 +157,13 @@ func (m *Manager) DialViaProxy(ctx context.Context, proxyURL, targetAddr string,
 		Timeout:   timeout,
 		KeepAlive: 15 * time.Second,
 	}
-	conn, dialErr := dialer.DialContext(ctx, tcpNet, proxySpec.addr)
+	var conn net.Conn
+	var dialErr error
+	if guardErr := checkOutboundDialGuard(tcpNet, proxySpec.addr); guardErr != nil {
+		dialErr = guardErr
+	} else {
+		conn, dialErr = dialer.DialContext(ctx, tcpNet, proxySpec.addr)
+	}
 	if dialErr != nil {
 		if m != nil && m.tracer.Enabled() {
 			m.tracer.Log(TraceEvent{

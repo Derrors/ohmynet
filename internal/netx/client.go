@@ -606,7 +606,12 @@ func (m *Manager) NewSystemHTTPClient(opts HTTPClientOptions) *http.Client {
 			InsecureSkipVerify:    opts.InsecureSkipVerify, //nolint:gosec // controlled by explicit test/client option
 			VerifyPeerCertificate: opts.VerifyPeerCertificate,
 		},
-		DialContext: dialer.DialContext,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if err := checkOutboundDialGuard(network, addr); err != nil {
+				return nil, err
+			}
+			return dialer.DialContext(ctx, network, addr)
+		},
 	}
 
 	clientTimeout := timeout
@@ -1296,10 +1301,13 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 		connStart := time.Now()
 		var conn net.Conn
 		var dialErr error
+		targetAddr := net.JoinHostPort(ip.String(), port)
 		if m.dialHook != nil {
-			conn, dialErr = m.dialHook(ctx, targetNet, net.JoinHostPort(ip.String(), port), localAddr)
+			conn, dialErr = m.dialHook(ctx, targetNet, targetAddr, localAddr)
+		} else if guardErr := checkOutboundDialGuard(targetNet, targetAddr); guardErr != nil {
+			dialErr = guardErr
 		} else {
-			conn, dialErr = dialer.DialContext(ctx, targetNet, net.JoinHostPort(ip.String(), port))
+			conn, dialErr = dialer.DialContext(ctx, targetNet, targetAddr)
 		}
 		if dialErr != nil {
 			// 拨号失败时立即失效物理出口缓存，避免源地址变更（如 DHCP 续租 / IPv6 PD 轮换）被旧缓存拖延恢复。

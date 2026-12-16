@@ -136,10 +136,14 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if resolveInt <= 0 {
 		resolveInt = DefaultResolveInterval
 	}
+	client := NewClient(cfg.NetMgr)
+	if cfg.ResolveHostFunc != nil {
+		client.SetResolveHostFunc(cfg.ResolveHostFunc)
+	}
 	return &Service{
 		app:             cfg.App,
 		netMgr:          cfg.NetMgr,
-		client:          NewClient(cfg.NetMgr),
+		client:          client,
 		secrets:         cfg.Secrets,
 		snapshots:       cfg.Snapshots,
 		executor:        cfg.Executor,

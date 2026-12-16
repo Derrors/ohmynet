@@ -139,6 +139,8 @@ type faviconProxy struct {
 
 	// beforeFinishHook 仅供同包测试在关闭 call.done 与 wg.Done 之前阻塞抓取协程，确定性验证 Stop 等待逻辑。
 	beforeFinishHook func()
+	// onInflightJoinHook 仅供同包测试在第二个调用方挂入已有单飞请求后发出确定性同步信号，替代固定 sleep。
+	onInflightJoinHook func()
 }
 
 func newFaviconProxy(opts FaviconProxyOptions) *faviconProxy {
@@ -318,7 +320,11 @@ func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*
 		delete(p.failed, cacheKey)
 	}
 	if call, exists := p.inflight[cacheKey]; exists {
+		hook := p.onInflightJoinHook
 		p.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		select {
 		case <-call.done:
 			return call.res, call.err
