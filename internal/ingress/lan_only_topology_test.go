@@ -11,8 +11,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/netx"
-
-	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 )
 
 type stubIngressSysNet struct {
@@ -69,15 +68,7 @@ func (s *stubIngressSysNet) Neighbors(_ string, _ int) ([]netx.NeighInfo, error)
 
 func newTopologyIngressService(t *testing.T, sys netx.SysNet) (*Service, *netx.Manager, *bytes.Buffer) {
 	t.Helper()
-	dir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewApp(t)
 
 	keyBytes := make([]byte, secret.MasterKeySize)
 	for i := range keyBytes {
@@ -223,6 +214,9 @@ func TestIngressLANOnlyMatchesSubAcrossTopologiesFakeIPAndFallbackUplinkWarnings
 		if st.FallbackUplinkWarning.Code != "fallback_uplink_veth" || st.FallbackUplinkWarning.UplinkKind != "veth" || st.FallbackUplinkWarning.Interface != "eth0" {
 			t.Fatalf("unexpected veth warning payload: %+v", st.FallbackUplinkWarning)
 		}
+		if !strings.Contains(st.FallbackUplinkWarning.Message, "LXC is bridged directly to the LAN") {
+			t.Fatalf("veth warning should note LXC bridged-to-LAN behavior: %q", st.FallbackUplinkWarning.Message)
+		}
 		if !strings.Contains(logBuf.String(), "fallback_uplink_veth") {
 			t.Fatalf("expected startup Warn log for veth fallback uplink, got: %s", logBuf.String())
 		}
@@ -303,7 +297,7 @@ func TestIngressLANOnlyMatchesSubAcrossTopologiesFakeIPAndFallbackUplinkWarnings
 		})
 	}
 
-	t.Run("unreliable_topology_fails_closed_for_all_peers", func(t *testing.T) {
+	t.Run("unreliable_topology_fails_closed_for_all_peers_and_deduplicates_warn", func(t *testing.T) {
 		sys := &stubIngressSysNet{
 			links: []netx.LinkInfo{
 				{Index: 1, Name: "lo", Type: "loopback", IsLoopback: true, IsUp: true, PhysicalDevice: &physFalse},
@@ -313,7 +307,7 @@ func TestIngressLANOnlyMatchesSubAcrossTopologiesFakeIPAndFallbackUplinkWarnings
 				{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
 			},
 		}
-		svc, netMgr, _ := newTopologyIngressService(t, sys)
+		svc, netMgr, logBuf := newTopologyIngressService(t, sys)
 
 		for _, addr := range []string{"192.168.1.50", "10.0.0.5", "fd12::1", "fe80::42%eth0"} {
 			ip := netip.MustParseAddr(addr)
@@ -322,6 +316,9 @@ func TestIngressLANOnlyMatchesSubAcrossTopologiesFakeIPAndFallbackUplinkWarnings
 			if subErr == nil || subOK || lanOK {
 				t.Errorf("unreliable topology peer %s: expected fail-closed, got lan_only=%v sub=%v err=%v", addr, lanOK, subOK, subErr)
 			}
+		}
+		if got := strings.Count(logBuf.String(), "ingress lan_only peer check failed"); got != 1 {
+			t.Fatalf("expected topology-failure Warn to be deduplicated to 1 entry within window, got %d:\n%s", got, logBuf.String())
 		}
 	})
 }

@@ -70,7 +70,9 @@ type Service struct {
 	localAllIPsFn             func() ([]netip.Addr, error)
 	verifyBasicAuthFn         func(stored, user, pass string) bool
 	basicAuthHMACKey          [32]byte
+	basicAuthCookieKey        [32]byte
 	maxConnectionsOverride    int           // 仅供内部测试调低单监听器并发连接上限
+	maxConnsPerSourceOverride int           // 仅供内部测试调低单来源并发连接上限
 	readHeaderTimeoutOverride time.Duration // 仅供内部测试调短慢速请求头超时
 
 	certProviderMu sync.RWMutex
@@ -78,6 +80,7 @@ type Service struct {
 
 	certStore                  *CertStore
 	rateLimiter                *BasicAuthRateLimiter
+	lanTopoWarn                *netx.PeerWarnDeduper
 	transportSecure            *adminTokenTransport
 	transportSkipVerify        *adminTokenTransport
 	transportSecureNoAdmin     *http.Transport
@@ -91,6 +94,7 @@ type Service struct {
 	authCacheMu       sync.RWMutex
 	authCache         map[string]string      // secretID -> stored JSON (user + bcrypt hash, never plaintext password)
 	authVerifiedCache map[[32]byte]time.Time // HMAC-SHA256(key, secretID|user|pass) -> expiresAt（仅存验证成功，M4）
+	authEpoch         atomic.Uint64          // 密钥失效代数：InvalidateSecretCache 递增，使旧免限流 Cookie 立即失效而不触发 bcrypt
 
 	// reloadMu 串行化 Start / Stop / UpdateSettings 对监听器的启停与状态切换，避免并发重载泄漏 TCP 端口；
 	// 锁序约定：reloadMu 始终先于 listenerMu 获取，listenerMu 仅用于保护 listeners/started/curSettings 瞬时读写。
@@ -138,25 +142,31 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if _, err := rand.Read(hmacKey[:]); err != nil {
 		return nil, fmt.Errorf("generate ingress basic_auth cache HMAC key: %w", err)
 	}
+	var cookieKey [32]byte
+	if _, err := rand.Read(cookieKey[:]); err != nil {
+		return nil, fmt.Errorf("generate ingress basic_auth cookie signing key: %w", err)
+	}
 
 	svc := &Service{
-		app:               cfg.App,
-		netMgr:            netMgr,
-		secrets:           cfg.Secrets,
-		certProvider:      cfg.CertProvider,
-		audit:             cfg.Audit,
-		adminHTTPAddr:     strings.TrimSpace(cfg.AdminHTTPAddr),
-		logger:            logger,
-		accessLogger:      accessLogger,
-		now:               nowFn,
-		localAllIPsFn:     allIPsFn,
-		verifyBasicAuthFn: verifyFn,
-		basicAuthHMACKey:  hmacKey,
-		inboundStats:      NewInboundStatsRegistry(),
-		certStore:         NewCertStore(nowFn),
-		rateLimiter:       NewBasicAuthRateLimiter(nowFn),
-		authCache:         make(map[string]string),
-		authVerifiedCache: make(map[[32]byte]time.Time),
+		app:                cfg.App,
+		netMgr:             netMgr,
+		secrets:            cfg.Secrets,
+		certProvider:       cfg.CertProvider,
+		audit:              cfg.Audit,
+		adminHTTPAddr:      strings.TrimSpace(cfg.AdminHTTPAddr),
+		logger:             logger,
+		accessLogger:       accessLogger,
+		now:                nowFn,
+		localAllIPsFn:      allIPsFn,
+		verifyBasicAuthFn:  verifyFn,
+		basicAuthHMACKey:   hmacKey,
+		basicAuthCookieKey: cookieKey,
+		inboundStats:       NewInboundStatsRegistry(),
+		certStore:          NewCertStore(nowFn),
+		rateLimiter:        NewBasicAuthRateLimiter(nowFn),
+		lanTopoWarn:        netx.NewPeerWarnDeduper(time.Minute, 256),
+		authCache:          make(map[string]string),
+		authVerifiedCache:  make(map[[32]byte]time.Time),
 	}
 	svc.transportSecure = svc.newAdminTokenTransport(netMgr, netx.HTTPClientOptions{
 		Family: netx.FamilyAny,
@@ -296,6 +306,7 @@ func (s *Service) ReloadCertificates(ctx context.Context) error {
 
 // InvalidateSecretCache 清空内存中的 basic_auth 哈希缓存及已验证凭据 HMAC 缓存（密钥更新/删除后调用，M4）。
 func (s *Service) InvalidateSecretCache() {
+	s.authEpoch.Add(1)
 	s.authCacheMu.Lock()
 	s.authCache = make(map[string]string)
 	s.authVerifiedCache = make(map[[32]byte]time.Time)
@@ -502,7 +513,7 @@ func (s *Service) detectFallbackUplinkWarning() *FallbackUplinkWarning {
 			UplinkKind: kind,
 			Interface:  iface,
 			Message: fmt.Sprintf(
-				"ohmynet is running in an isolated network namespace with a %s uplink (%s). Traffic forwarded via the default gateway (such as docker-proxy or a host reverse proxy) is rejected by lan_only, but other containers on the same bridge network cannot be distinguished from LAN peers and will be allowed. Use network_mode: host or native installation if you rely on lan_only.",
+				"ohmynet is running in an isolated network namespace with a %s uplink (%s). Traffic forwarded via the default gateway (such as docker-proxy or a host reverse proxy) is rejected by lan_only, but other containers on the same bridge network cannot be distinguished from LAN peers and will be allowed; when LXC is bridged directly to the LAN, both LAN devices and other containers on the same bridge are allowed. Use network_mode: host or native installation if you rely on lan_only.",
 				kind, iface,
 			),
 		}

@@ -672,46 +672,6 @@ func (m *Manager) HasIPv6Source() bool {
 	return srcV6.IsValid()
 }
 
-// LocalGlobalIPv6Prefixes 返回 netx 选定物理出口网卡上全部有效全局单播 IPv6 前缀集合（忽略短于 /48 的过宽前缀，排除 docker/wireguard/TUN 等无关网卡，供 ingress lan_only 放行使用，M3a §4.5 / S9）。
-func (m *Manager) LocalGlobalIPv6Prefixes() ([]netip.Prefix, error) {
-	if m == nil || m.sys == nil {
-		return nil, nil
-	}
-	egress, err := m.selectPhysicalEgressCached()
-	if err != nil || egress == nil || egress.Interface == "" {
-		return nil, err
-	}
-	addrs, err := m.sys.Addrs(egress.Interface)
-	if err != nil {
-		return nil, err
-	}
-	seen := make(map[netip.Prefix]struct{})
-	out := make([]netip.Prefix, 0, 4)
-	for _, a := range addrs {
-		if a.LinkName != "" && a.LinkName != egress.Interface {
-			continue
-		}
-		ip := a.IP.Unmap()
-		if !ip.IsValid() || !ip.Is6() || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback() {
-			continue
-		}
-		if a.Scope != ScopeGlobal || a.Deprecated || (a.Flags&FlagIPv6Tentative) != 0 {
-			continue
-		}
-		bits := a.PrefixLen
-		if bits < 48 || bits > 128 {
-			continue
-		}
-		pfx := netip.PrefixFrom(ip, bits).Masked()
-		if _, ok := seen[pfx]; !ok {
-			seen[pfx] = struct{}{}
-			out = append(out, pfx)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
-	return out, nil
-}
-
 // LocalAllIPs 返回本机所有网卡上的 IP 地址集合（包含回环地址，供 ingress 管理界面保护比对使用，M3a §4.4）。
 func (m *Manager) LocalAllIPs() ([]netip.Addr, error) {
 	seen := map[netip.Addr]struct{}{

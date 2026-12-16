@@ -1192,7 +1192,7 @@ func (s *Service) logRejectedSubPeer(peerKey, reason string, lookupErr error, no
 	if s.logger == nil {
 		return
 	}
-	if s.subLocalWarn != nil && !s.subLocalWarn.shouldLog(peerKey+"|"+reason, now) {
+	if s.subLocalWarn != nil && !s.subLocalWarn.ShouldLog(peerKey+"|"+reason, now) {
 		return
 	}
 	if lookupErr != nil {
@@ -1209,51 +1209,6 @@ func (s *Service) logRejectedSubPeer(peerKey, reason string, lookupErr error, no
 		"reason", reason,
 		"path", redact.SubRedactedPath,
 	)
-}
-
-type subLocalWarnDeduper struct {
-	mu       sync.Mutex
-	window   time.Duration
-	maxKeys  int
-	lastSeen map[string]time.Time
-}
-
-func newSubLocalWarnDeduper(window time.Duration, maxKeys int) *subLocalWarnDeduper {
-	if window <= 0 {
-		window = subLocalWarnWindow
-	}
-	if maxKeys <= 0 {
-		maxKeys = subLocalWarnMaxKeys
-	}
-	return &subLocalWarnDeduper{
-		window:   window,
-		maxKeys:  maxKeys,
-		lastSeen: make(map[string]time.Time),
-	}
-}
-
-func (d *subLocalWarnDeduper) shouldLog(key string, now time.Time) bool {
-	if key == "" {
-		key = "unknown"
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if prev, ok := d.lastSeen[key]; ok && now.Sub(prev) < d.window {
-		return false
-	}
-	if len(d.lastSeen) >= d.maxKeys {
-		cutoff := now.Add(-d.window)
-		for k, ts := range d.lastSeen {
-			if ts.Before(cutoff) {
-				delete(d.lastSeen, k)
-			}
-		}
-		if len(d.lastSeen) >= d.maxKeys {
-			d.lastSeen = make(map[string]time.Time)
-		}
-	}
-	d.lastSeen[key] = now
-	return true
 }
 
 func extractDirectRemoteIP(r *http.Request) string {

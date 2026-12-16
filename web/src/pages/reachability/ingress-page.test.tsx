@@ -319,6 +319,7 @@ describe("IngressPage & route validation", () => {
     expect(vethBanner.textContent).toMatch(
       /同一桥接网络中的其他容器|other containers on the same bridge network/,
     );
+    expect(vethBanner.textContent).toMatch(/LXC/);
     first.unmount();
 
     statusSpy.mockResolvedValue({
