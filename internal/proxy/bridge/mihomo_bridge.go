@@ -1,4 +1,6 @@
-package server
+// Package bridge 负责将 mihomo 托管配置与运行时控制台能力适配为 internal/proxy 所需接口，
+// 并将 proxy.Service 适配为 internal/mihomo/managed 所需的反向回调接口，使组合根仅保留构造与注入。
+package bridge
 
 import (
 	"context"
@@ -15,13 +17,16 @@ import (
 	"github.com/Derrors/ohmynet/internal/proxy"
 )
 
-// proxyMihomoConfigAdapter 将 managed.Service 适配为 proxy.MihomoConfigBridge，
-// 使 internal/proxy 无需导入 internal/mihomo/managed 即可经由 mihomo_config 执行多文件写入与快照读取（M4a D2、A4 #3）。
-type proxyMihomoConfigAdapter struct {
+// NewMihomoConfigBridge 构造将 managed.Service 适配为 proxy.MihomoConfigBridge 的桥接实例。
+func NewMihomoConfigBridge(svc *managed.Service) proxy.MihomoConfigBridge {
+	return &mihomoConfigBridge{svc: svc}
+}
+
+type mihomoConfigBridge struct {
 	svc *managed.Service
 }
 
-func (a *proxyMihomoConfigAdapter) ReadConfigAndProviders(ctx context.Context, instanceID string) ([]byte, string, map[string][]byte, map[string]string, error) {
+func (a *mihomoConfigBridge) ReadConfigAndProviders(ctx context.Context, instanceID string) ([]byte, string, map[string][]byte, map[string]string, error) {
 	cfg, cfgSHA, provs, provSHAs, err := a.svc.ReadConfigAndProviders(ctx, instanceID)
 	if err != nil {
 		return nil, "", nil, nil, translateManagedError(err)
@@ -29,7 +34,7 @@ func (a *proxyMihomoConfigAdapter) ReadConfigAndProviders(ctx context.Context, i
 	return cfg, cfgSHA, provs, provSHAs, nil
 }
 
-func (a *proxyMihomoConfigAdapter) ReadConfigAndProviderSHAs(ctx context.Context, instanceID string) (string, map[string]string, error) {
+func (a *mihomoConfigBridge) ReadConfigAndProviderSHAs(ctx context.Context, instanceID string) (string, map[string]string, error) {
 	cfgSHA, provSHAs, err := a.svc.ReadConfigAndProviderSHAs(ctx, instanceID)
 	if err != nil {
 		return "", nil, translateManagedError(err)
@@ -37,7 +42,7 @@ func (a *proxyMihomoConfigAdapter) ReadConfigAndProviderSHAs(ctx context.Context
 	return cfgSHA, provSHAs, nil
 }
 
-func (a *proxyMihomoConfigAdapter) ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sectionPresent map[string]bool) ([]byte, string, error) {
+func (a *mihomoConfigBridge) ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sectionPresent map[string]bool) ([]byte, string, error) {
 	res, err := managed.ReplaceTopLevelSections(raw, desiredSections, sectionPresent)
 	if err != nil {
 		return nil, "", translateManagedError(err)
@@ -45,7 +50,7 @@ func (a *proxyMihomoConfigAdapter) ReplaceTopLevelSections(raw []byte, desiredSe
 	return res.NewBytes, res.AfterSHA256, nil
 }
 
-func (a *proxyMihomoConfigAdapter) ExtractTopLevelSections(raw []byte, keys []string) (map[string]string, map[string]bool, error) {
+func (a *mihomoConfigBridge) ExtractTopLevelSections(raw []byte, keys []string) (map[string]string, map[string]bool, error) {
 	sections, present, err := managed.ExtractTopLevelSections(raw, keys)
 	if err != nil {
 		return nil, nil, translateManagedError(err)
@@ -53,7 +58,7 @@ func (a *proxyMihomoConfigAdapter) ExtractTopLevelSections(raw []byte, keys []st
 	return sections, present, nil
 }
 
-func (a *proxyMihomoConfigAdapter) ExecuteProxyFull(ctx context.Context, actor, ip string, spec proxy.ConfigApplySpec) (*reconcile.Result, error) {
+func (a *mihomoConfigBridge) ExecuteProxyFull(ctx context.Context, actor, ip string, spec proxy.ConfigApplySpec) (*reconcile.Result, error) {
 	mode := spec.Mode
 	if mode == "" {
 		mode = managed.ChangeKindProxyFull
@@ -78,7 +83,7 @@ func (a *proxyMihomoConfigAdapter) ExecuteProxyFull(ctx context.Context, actor, 
 	return res, nil
 }
 
-func (a *proxyMihomoConfigAdapter) ListSnapshots(ctx context.Context, instanceID string) ([]proxy.ConfigSnapshotSummary, error) {
+func (a *mihomoConfigBridge) ListSnapshots(ctx context.Context, instanceID string) ([]proxy.ConfigSnapshotSummary, error) {
 	items, err := a.svc.ListSnapshots(ctx, instanceID)
 	if err != nil {
 		return nil, translateManagedError(err)
@@ -100,7 +105,7 @@ func (a *proxyMihomoConfigAdapter) ListSnapshots(ctx context.Context, instanceID
 	return out, nil
 }
 
-func (a *proxyMihomoConfigAdapter) ReadSnapshotBundle(ctx context.Context, instanceID, snapshotID string) (*proxy.ConfigSnapshotBundle, *proxy.ConfigSnapshotSummary, error) {
+func (a *mihomoConfigBridge) ReadSnapshotBundle(ctx context.Context, instanceID, snapshotID string) (*proxy.ConfigSnapshotBundle, *proxy.ConfigSnapshotSummary, error) {
 	bundle, meta, err := a.svc.ReadSnapshotBundle(ctx, instanceID, snapshotID)
 	if err != nil {
 		return nil, nil, translateManagedError(err)
@@ -130,7 +135,7 @@ func (a *proxyMihomoConfigAdapter) ReadSnapshotBundle(ctx context.Context, insta
 	return outBundle, outMeta, nil
 }
 
-func (a *proxyMihomoConfigAdapter) ListEnabledDirectRules(ctx context.Context, instanceID string) ([]proxy.ManagedDirectRule, error) {
+func (a *mihomoConfigBridge) ListEnabledDirectRules(ctx context.Context, instanceID string) ([]proxy.ManagedDirectRule, error) {
 	entries, err := a.svc.ListEnabledDirectRules(ctx, instanceID)
 	if err != nil {
 		return nil, translateManagedError(err)
@@ -145,7 +150,7 @@ func (a *proxyMihomoConfigAdapter) ListEnabledDirectRules(ctx context.Context, i
 	return out, nil
 }
 
-func (a *proxyMihomoConfigAdapter) ListUnknownProviderFiles(ctx context.Context, instanceID string, desiredFiles map[string]bool) ([]string, error) {
+func (a *mihomoConfigBridge) ListUnknownProviderFiles(ctx context.Context, instanceID string, desiredFiles map[string]bool) ([]string, error) {
 	items, err := a.svc.ListUnknownProviderFiles(ctx, instanceID, desiredFiles)
 	if err != nil {
 		return nil, translateManagedError(err)
@@ -175,13 +180,17 @@ func translateManagedError(err error) error {
 	}
 }
 
-// managedFullModeProxyAdapter 将 proxy.Service 适配为 managed.FullModeProxyBridge，
-// 支持 proxy_mode=full 下的 OwnerSync 与 auto_apply_owned（M4a A5 #2）。
-type managedFullModeProxyAdapter struct {
+// NewManagedFullModeProxyBridge 构造将 proxy.Service 适配为 managed.FullModeProxyBridge 的桥接实例，
+// 支持 full 接管模式下的托管直连规则同步与自动应用。
+func NewManagedFullModeProxyBridge(svc *proxy.Service) managed.FullModeProxyBridge {
+	return &managedFullModeProxyBridge{svc: svc}
+}
+
+type managedFullModeProxyBridge struct {
 	svc *proxy.Service
 }
 
-func (a *managedFullModeProxyAdapter) OnManagedDirectRulesChanged(ctx context.Context, actor, instanceID, owner string, autoApplyOwned bool) (*managed.FullModeOwnerSyncResult, error) {
+func (a *managedFullModeProxyBridge) OnManagedDirectRulesChanged(ctx context.Context, actor, instanceID, owner string, autoApplyOwned bool) (*managed.FullModeOwnerSyncResult, error) {
 	planID, hasChanges, autoApplied, skipped, skipReason, planErr, applyErr :=
 		a.svc.OnManagedDirectRulesChanged(ctx, actor, instanceID, owner, autoApplyOwned)
 	return &managed.FullModeOwnerSyncResult{
@@ -195,16 +204,24 @@ func (a *managedFullModeProxyAdapter) OnManagedDirectRulesChanged(ctx context.Co
 	}, nil
 }
 
-// proxyRuntimeConsoleAdapter 将 internal/mihomo/runtime 客户端、LogHub 与 internal/mihomo.Hub
-// 适配为 proxy.RuntimeConsoleBridge（M4b D2/D3/A1），使 internal/proxy 无需导入 internal/mihomo/runtime。
-type proxyRuntimeConsoleAdapter struct {
+// NewRuntimeConsoleBridge 构造将 mihomo 运行时客户端、LogHub 与 Hub 适配为 proxy.RuntimeConsoleBridge 的桥接实例。
+func NewRuntimeConsoleBridge(mihomoSvc *mihomo.Service, client *mihomoruntime.Client, logHub *mihomoruntime.LogHub, logger *slog.Logger) proxy.RuntimeConsoleBridge {
+	return &runtimeConsoleBridge{
+		mihomoSvc: mihomoSvc,
+		client:    client,
+		logHub:    logHub,
+		logger:    logger,
+	}
+}
+
+type runtimeConsoleBridge struct {
 	mihomoSvc *mihomo.Service
 	client    *mihomoruntime.Client
 	logHub    *mihomoruntime.LogHub
 	logger    *slog.Logger
 }
 
-func (a *proxyRuntimeConsoleAdapter) resolveConfig(ctx context.Context, instanceID string) (*mihomo.ConnectionConfig, error) {
+func (a *runtimeConsoleBridge) resolveConfig(ctx context.Context, instanceID string) (*mihomo.ConnectionConfig, error) {
 	if a.mihomoSvc == nil || a.client == nil {
 		return nil, proxy.ErrConsoleUnavailable
 	}
@@ -224,9 +241,9 @@ func (a *proxyRuntimeConsoleAdapter) resolveConfig(ctx context.Context, instance
 	return cfg, nil
 }
 
-// translateRuntimeError 将运行时客户端或 Hub 回退错误映射为不含 controller 地址的固定对外错误文案（B1/S4/D3），
+// translateRuntimeError 将运行时客户端或 Hub 错误映射为不含 controller 地址的固定对外错误文案，
 // 原始诊断详情仅记录至服务端 slog。
-func (a *proxyRuntimeConsoleAdapter) translateRuntimeError(op, instanceID string, err error) error {
+func (a *runtimeConsoleBridge) translateRuntimeError(op, instanceID string, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -241,7 +258,7 @@ func (a *proxyRuntimeConsoleAdapter) translateRuntimeError(op, instanceID string
 		if a.logger != nil {
 			a.logger.Warn("mihomo runtime upstream error", "op", op, "instance_id", instanceID, "error", err)
 		}
-		// M4b review-1 B1：对外响应仅保留 HTTP 状态码与经 core/redact 脱敏后的上游消息，
+		// 对外响应仅保留 HTTP 状态码与经 core/redact 脱敏后的上游消息，
 		// 传输层错误/超时等无状态码分支返回固定文案，绝不透传原始错误细节。
 		var upErr *mihomoruntime.UpstreamStatusError
 		if errors.As(err, &upErr) && upErr.StatusCode > 0 {
@@ -323,7 +340,7 @@ func convertMihomoConnectionsSnapshot(snap *mihomo.Snapshot) *proxy.ConsoleConne
 	return out
 }
 
-func (a *proxyRuntimeConsoleAdapter) GetProxies(ctx context.Context, instanceID string) (map[string]proxy.ConsoleProxyItem, error) {
+func (a *runtimeConsoleBridge) GetProxies(ctx context.Context, instanceID string) (map[string]proxy.ConsoleProxyItem, error) {
 	cfg, err := a.resolveConfig(ctx, instanceID)
 	if err != nil {
 		return nil, err
@@ -339,7 +356,7 @@ func (a *proxyRuntimeConsoleAdapter) GetProxies(ctx context.Context, instanceID 
 	return out, nil
 }
 
-func (a *proxyRuntimeConsoleAdapter) GetProxy(ctx context.Context, instanceID, name string) (*proxy.ConsoleProxyItem, error) {
+func (a *runtimeConsoleBridge) GetProxy(ctx context.Context, instanceID, name string) (*proxy.ConsoleProxyItem, error) {
 	cfg, err := a.resolveConfig(ctx, instanceID)
 	if err != nil {
 		return nil, err
@@ -352,7 +369,7 @@ func (a *proxyRuntimeConsoleAdapter) GetProxy(ctx context.Context, instanceID, n
 	return &out, nil
 }
 
-func (a *proxyRuntimeConsoleAdapter) SelectProxy(ctx context.Context, instanceID, group, member string) error {
+func (a *runtimeConsoleBridge) SelectProxy(ctx context.Context, instanceID, group, member string) error {
 	cfg, err := a.resolveConfig(ctx, instanceID)
 	if err != nil {
 		return err
@@ -360,7 +377,7 @@ func (a *proxyRuntimeConsoleAdapter) SelectProxy(ctx context.Context, instanceID
 	return a.translateRuntimeError("select_proxy", instanceID, a.client.SelectProxy(ctx, cfg.ControllerURL, cfg.Secret, group, member))
 }
 
-func (a *proxyRuntimeConsoleAdapter) DelayProxy(ctx context.Context, instanceID, name, testURL string, timeoutMS int) (int, error) {
+func (a *runtimeConsoleBridge) DelayProxy(ctx context.Context, instanceID, name, testURL string, timeoutMS int) (int, error) {
 	cfg, err := a.resolveConfig(ctx, instanceID)
 	if err != nil {
 		return 0, err
@@ -372,7 +389,7 @@ func (a *proxyRuntimeConsoleAdapter) DelayProxy(ctx context.Context, instanceID,
 	return res.Delay, nil
 }
 
-func (a *proxyRuntimeConsoleAdapter) DelayGroup(ctx context.Context, instanceID, group, testURL string, timeoutMS int) (map[string]int, error) {
+func (a *runtimeConsoleBridge) DelayGroup(ctx context.Context, instanceID, group, testURL string, timeoutMS int) (map[string]int, error) {
 	cfg, err := a.resolveConfig(ctx, instanceID)
 	if err != nil {
 		return nil, err
@@ -384,7 +401,7 @@ func (a *proxyRuntimeConsoleAdapter) DelayGroup(ctx context.Context, instanceID,
 	return res, nil
 }
 
-func (a *proxyRuntimeConsoleAdapter) GetProxyProviders(ctx context.Context, instanceID string) (map[string]proxy.ConsoleProviderItem, error) {
+func (a *runtimeConsoleBridge) GetProxyProviders(ctx context.Context, instanceID string) (map[string]proxy.ConsoleProviderItem, error) {
 	cfg, err := a.resolveConfig(ctx, instanceID)
 	if err != nil {
 		return nil, err
@@ -410,7 +427,7 @@ func (a *proxyRuntimeConsoleAdapter) GetProxyProviders(ctx context.Context, inst
 	return out, nil
 }
 
-func (a *proxyRuntimeConsoleAdapter) UpdateProxyProvider(ctx context.Context, instanceID, name string) error {
+func (a *runtimeConsoleBridge) UpdateProxyProvider(ctx context.Context, instanceID, name string) error {
 	cfg, err := a.resolveConfig(ctx, instanceID)
 	if err != nil {
 		return err
@@ -418,7 +435,7 @@ func (a *proxyRuntimeConsoleAdapter) UpdateProxyProvider(ctx context.Context, in
 	return a.translateRuntimeError("update_provider", instanceID, a.client.UpdateProxyProvider(ctx, cfg.ControllerURL, cfg.Secret, name))
 }
 
-func (a *proxyRuntimeConsoleAdapter) HealthCheckProxyProvider(ctx context.Context, instanceID, name string) error {
+func (a *runtimeConsoleBridge) HealthCheckProxyProvider(ctx context.Context, instanceID, name string) error {
 	cfg, err := a.resolveConfig(ctx, instanceID)
 	if err != nil {
 		return err
@@ -426,7 +443,7 @@ func (a *proxyRuntimeConsoleAdapter) HealthCheckProxyProvider(ctx context.Contex
 	return a.translateRuntimeError("healthcheck_provider", instanceID, a.client.HealthCheckProxyProvider(ctx, cfg.ControllerURL, cfg.Secret, name))
 }
 
-func (a *proxyRuntimeConsoleAdapter) GetConnectionsSnapshot(ctx context.Context, instanceID string) (*proxy.ConsoleConnectionsSnapshot, error) {
+func (a *runtimeConsoleBridge) GetConnectionsSnapshot(ctx context.Context, instanceID string) (*proxy.ConsoleConnectionsSnapshot, error) {
 	if a.mihomoSvc == nil || a.mihomoSvc.Hub() == nil {
 		return nil, proxy.ErrConsoleUnavailable
 	}
@@ -437,7 +454,7 @@ func (a *proxyRuntimeConsoleAdapter) GetConnectionsSnapshot(ctx context.Context,
 	return convertMihomoConnectionsSnapshot(snap), nil
 }
 
-func (a *proxyRuntimeConsoleAdapter) GetConnectionsForDeleteCheck(ctx context.Context, instanceID string) (*proxy.ConsoleConnectionsSnapshot, error) {
+func (a *runtimeConsoleBridge) GetConnectionsForDeleteCheck(ctx context.Context, instanceID string) (*proxy.ConsoleConnectionsSnapshot, error) {
 	if a.mihomoSvc == nil || a.mihomoSvc.Hub() == nil {
 		return nil, proxy.ErrConsoleUnavailable
 	}
@@ -448,7 +465,7 @@ func (a *proxyRuntimeConsoleAdapter) GetConnectionsForDeleteCheck(ctx context.Co
 	return convertMihomoConnectionsSnapshot(snap), nil
 }
 
-func (a *proxyRuntimeConsoleAdapter) DeleteConnection(ctx context.Context, instanceID, connID string) error {
+func (a *runtimeConsoleBridge) DeleteConnection(ctx context.Context, instanceID, connID string) error {
 	cfg, err := a.resolveConfig(ctx, instanceID)
 	if err != nil {
 		return err
@@ -456,7 +473,7 @@ func (a *proxyRuntimeConsoleAdapter) DeleteConnection(ctx context.Context, insta
 	return a.translateRuntimeError("delete_connection", instanceID, a.client.DeleteConnection(ctx, cfg.ControllerURL, cfg.Secret, connID))
 }
 
-func (a *proxyRuntimeConsoleAdapter) DeleteAllConnections(ctx context.Context, instanceID string) error {
+func (a *runtimeConsoleBridge) DeleteAllConnections(ctx context.Context, instanceID string) error {
 	cfg, err := a.resolveConfig(ctx, instanceID)
 	if err != nil {
 		return err
@@ -464,13 +481,13 @@ func (a *proxyRuntimeConsoleAdapter) DeleteAllConnections(ctx context.Context, i
 	return a.translateRuntimeError("delete_all_connections", instanceID, a.client.DeleteAllConnections(ctx, cfg.ControllerURL, cfg.Secret))
 }
 
-func (a *proxyRuntimeConsoleAdapter) InvalidateConnectionsCache(instanceID string) {
+func (a *runtimeConsoleBridge) InvalidateConnectionsCache(instanceID string) {
 	if a.mihomoSvc != nil && a.mihomoSvc.Hub() != nil {
 		a.mihomoSvc.Hub().InvalidateConnectionsCache(instanceID)
 	}
 }
 
-func (a *proxyRuntimeConsoleAdapter) SubscribeLogs(instanceID, level string) ([]proxy.ConsoleLogEntry, proxy.ConsoleLogSubscription, error) {
+func (a *runtimeConsoleBridge) SubscribeLogs(instanceID, level string) ([]proxy.ConsoleLogEntry, proxy.ConsoleLogSubscription, error) {
 	if a.logHub == nil {
 		return nil, nil, proxy.ErrConsoleUnavailable
 	}
@@ -487,6 +504,23 @@ func (a *proxyRuntimeConsoleAdapter) SubscribeLogs(instanceID, level string) ([]
 			Payload: h.Payload,
 		})
 	}
+	adapter := newConsoleLogSubAdapter(sub)
+	return backlog, adapter, nil
+}
+
+type logSubSource interface {
+	C() <-chan mihomoruntime.LogEntry
+	Unsubscribe()
+}
+
+type consoleLogSubAdapter struct {
+	sub  logSubSource
+	ch   chan proxy.ConsoleLogEntry
+	quit chan struct{}
+	once sync.Once
+}
+
+func newConsoleLogSubAdapter(sub logSubSource) *consoleLogSubAdapter {
 	adapter := &consoleLogSubAdapter{
 		sub:  sub,
 		ch:   make(chan proxy.ConsoleLogEntry, 128),
@@ -515,14 +549,7 @@ func (a *proxyRuntimeConsoleAdapter) SubscribeLogs(instanceID, level string) ([]
 			}
 		}
 	}()
-	return backlog, adapter, nil
-}
-
-type consoleLogSubAdapter struct {
-	sub  *mihomoruntime.LogSubscription
-	ch   chan proxy.ConsoleLogEntry
-	quit chan struct{}
-	once sync.Once
+	return adapter
 }
 
 func (a *consoleLogSubAdapter) C() <-chan proxy.ConsoleLogEntry {

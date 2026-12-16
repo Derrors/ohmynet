@@ -200,7 +200,7 @@ rules:
 	}
 	// 用与生产 OnServe 相同的 WrapSubHTTPHandler 包装 Server.Handler（A4）。
 	// httptest.NewServer 经本机回环建连，而 /sub 仅接受局域网设备直连；本端到端测试模拟一台局域网手机（192.168.1.77）直连访问。
-	wrappedHandler := server.WrapSubHTTPHandler(mux, svcs.Proxy, logger)
+	wrappedHandler := proxy.WrapSubHTTPHandler(mux, svcs.Proxy, logger)
 	lanSimulatedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r2 := r.Clone(r.Context())
 		r2.RemoteAddr = "192.168.1.77:54321"

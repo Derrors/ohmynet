@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/proxy"
 )
 
@@ -18,7 +17,7 @@ import (
 func TestZZReviewM4bRateLimiterEvictsBannedKey(t *testing.T) {
 	t.Parallel()
 	e := zzSetupFull(t)
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 	hit := func(ip string) int {
 		req := httptest.NewRequest(http.MethodGet, "/sub/zz-unknown-token", nil)
 		req.RemoteAddr = ip + ":40000"
@@ -49,7 +48,7 @@ func TestZZReviewM4bReimportKeepsStaleDeployedArtifact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 	if _, err := e.svcs.Proxy.SwitchProxyMode(e.ctx, "admin1", "192.0.2.1", e.instID, proxy.ProxyModeOff); err != nil {
 		t.Fatal(err)
 	}

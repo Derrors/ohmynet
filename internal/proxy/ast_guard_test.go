@@ -93,10 +93,10 @@ func TestProxyModuleBoundaryASTGuard(t *testing.T) {
 		ast.Inspect(fileAST, func(n ast.Node) bool {
 			switch node := n.(type) {
 			case *ast.SelectorExpr:
-				if id, ok := node.X.(*ast.Ident); ok && id.Name == "migrations" {
+				if id, ok := node.X.(*ast.Ident); ok && id.Name == "collections" {
 					if strings.HasPrefix(node.Sel.Name, "Collection") && !allowedMigrationConsts[node.Sel.Name] {
 						pos := fset.Position(node.Pos())
-						t.Errorf("%s:%d: forbidden external table constant migrations.%s in internal/proxy", name, pos.Line, node.Sel.Name)
+						t.Errorf("%s:%d: forbidden external table constant collections.%s in internal/proxy", name, pos.Line, node.Sel.Name)
 					}
 				}
 			case *ast.BasicLit:

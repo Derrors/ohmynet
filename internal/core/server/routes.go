@@ -9,6 +9,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
+	"github.com/Derrors/ohmynet/internal/proxy"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -44,7 +45,7 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 	}
 
 	se.Router.Bind(ingressProtoMiddleware(svcs.IngressProtoToken))
-	se.Router.Bind(subLogsScrubMiddleware())
+	se.Router.Bind(proxy.SubLogsScrubMiddleware())
 	se.Router.Bind(healthEnrichMiddleware(svcs.Secret.KeyMismatch))
 
 	svcs.Auth.RegisterRoutes(se)

@@ -1,4 +1,4 @@
-package server
+package proxy
 
 import (
 	"log/slog"
@@ -7,7 +7,6 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
-	"github.com/Derrors/ohmynet/internal/proxy"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -18,7 +17,7 @@ import (
 //   - 任何匹配 /sub 或 /sub/*（经 path.Clean、大小写无关，并同时检查 Path、RawPath 与 RequestURI）的请求均直接拦截处理，
 //     完全不进入 PocketBase 路由与 _logs 表（覆盖 200/404/429、/SUB/*、/%73ub/*、/sub%2F*、/sub/<t>/extra、?x=<t> 等全部变体）；
 //   - 内置脱敏 panic 恢复：发生 panic 时仅返回 500 并写不含 token/URL/recover 内容的固定日志。
-func WrapSubHTTPHandler(next http.Handler, svc *proxy.Service, logger *slog.Logger) http.Handler {
+func WrapSubHTTPHandler(next http.Handler, svc *Service, logger *slog.Logger) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -60,18 +59,18 @@ func WrapSubHTTPHandler(next http.Handler, svc *proxy.Service, logger *slog.Logg
 	})
 }
 
-// subLogsScrubMiddleware 为 PocketBase 路由层纵深防御中间件（位于 activityLogger 内侧）：
+// SubLogsScrubMiddleware 为 PocketBase 路由层纵深防御中间件（位于 activityLogger 内侧）：
 //  1. 清理任意 /api/* 请求 Referer 头中可能携带的 /sub/<token>；
-//  2. 若测试或调用方绕过 WrapSubHTTPHandler 直接调用 pbRouter，在返回至 activityLogger 前
-//     改写 URL.Path/RawPath/RawQuery/RequestURI，确保 token 绝不落入 PocketBase _logs 表。
-func subLogsScrubMiddleware() *hook.Handler[*core.RequestEvent] {
+//  2. 在返回至 activityLogger 记录 _logs 前擦除 URL 查询串中的 ticket/token；
+//  3. 若测试或调用方绕过 WrapSubHTTPHandler 直接调用 pbRouter，在返回至 activityLogger 前
+//     改写 URL.Path/RawPath/RawQuery/RequestURI，确保订阅 token 绝不落入 PocketBase _logs 表。
+func SubLogsScrubMiddleware() *hook.Handler[*core.RequestEvent] {
 	return &hook.Handler[*core.RequestEvent]{
 		Id:       "ohmynetSubLogsScrub",
 		Priority: apis.DefaultActivityLoggerMiddlewarePriority + 1,
 		Func: func(e *core.RequestEvent) error {
 			if e.Request != nil {
 				redact.ScrubSubRefererHeader(e.Request)
-				// 兜底确保返回至 PocketBase activityLogger 记录 _logs 前，任何 URL 查询串中的 ticket/token 均已擦除。
 				defer streamguard.ScrubSensitiveQueryParams(e.Request)
 			}
 			isSub := redact.IsSubRequestPath(e.Request)

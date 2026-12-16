@@ -160,7 +160,7 @@ rules:
 	if err != nil {
 		t.Fatalf("build mux: %v", err)
 	}
-	wrapped = server.WrapSubHTTPHandler(mux, svcs.Proxy, logger)
+	wrapped = proxy.WrapSubHTTPHandler(mux, svcs.Proxy, logger)
 
 	ctx := context.Background()
 	secMeta, err := svcs.Secret.Create(ctx, "admin", "192.0.2.1", secret.CreateInput{

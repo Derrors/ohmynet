@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/Derrors/ohmynet/internal/core/collections"
-	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/proxy"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -50,7 +49,7 @@ func TestZZReviewM4bFetchSaveRevivesRotatedToken(t *testing.T) {
 	t.Parallel()
 	e := zzSetupFull(t)
 	sub := zzM4bCreateSub(t, e, "zz-phone")
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 	if code, _ := zzM4bFetch(t, h, sub.Token); code != http.StatusOK {
 		t.Fatalf("baseline fetch: %d", code)
 	}
@@ -89,7 +88,7 @@ func TestZZReviewM4bFetchSaveRevivesDisabledSub(t *testing.T) {
 	t.Parallel()
 	e := zzSetupFull(t)
 	sub := zzM4bCreateSub(t, e, "zz-tablet")
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 
 	var armed atomic.Bool
 	armed.Store(true)
@@ -121,7 +120,7 @@ func TestZZReviewM4bFetchSaveRevivesDisabledSub(t *testing.T) {
 func TestZZReviewM4bFetchRotateRaceStress(t *testing.T) {
 	t.Parallel()
 	e := zzSetupFull(t)
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 	revived := 0
 	const rounds = 20
 	for i := 0; i < rounds; i++ {
@@ -171,7 +170,7 @@ func TestZZReviewM4bDeployedArtifactSaveFailureServesStaleForever(t *testing.T) 
 	t.Parallel()
 	e := zzSetupFull(t)
 	sub := zzM4bCreateSub(t, e, "zz-stale")
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 
 	var failArtifact atomic.Bool
 	e.app.OnRecordUpdate(collections.CollectionSecrets).BindFunc(func(ev *core.RecordEvent) error {

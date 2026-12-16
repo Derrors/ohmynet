@@ -53,7 +53,7 @@ func TestM4bB2UpdateAndRotateDisjointColumnsAndNoFetchAuditOnReject(t *testing.T
 	t.Parallel()
 	e := zzSetupFull(t)
 	sub := zzM4bCreateSub(t, e, "b2-disjoint")
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 
 	// 1. 并发 Update 与 Rotate，验证彼此修改的列全部保留。
 	const wantTemplate = "mixed-port: 17890\nmode: rule\n"
@@ -125,7 +125,7 @@ func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 	t.Parallel()
 	e := zzSetupFull(t)
 	sub := zzM4bCreateSub(t, e, "m2-all-four")
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 
 	// 准备一个由本地 httptest 提供的 subscription 来源用于路径 3（订阅自动应用）。
 	var subBody atomic.Value
@@ -302,7 +302,7 @@ func TestM4bM3DeployedArtifactInterleavingCASGuard(t *testing.T) {
 	t.Parallel()
 	e := zzSetupFull(t)
 	sub := zzM4bCreateSub(t, e, "m3-cas")
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 
 	const markerC1 = "m3-c1-older.example.com"
 	const markerC2 = "m3-c2-newer.example.com"
@@ -376,7 +376,7 @@ func TestM4bM3DeployedArtifactInterleavingCASGuard(t *testing.T) {
 func TestM4bM9SecretCountMatchesInstancesAndM10ReimportNoopApply(t *testing.T) {
 	t.Parallel()
 	e := zzSetupFull(t)
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 	sub1 := zzM4bCreateSub(t, e, "m9-inst1")
 
 	if got := countDeployedSecrets(t, e.svcs); got != 1 {
@@ -500,7 +500,7 @@ rules:
 func TestM4bS5RateLimiterDistinctIPv4ChurnAndIPv6Slash64Bucketing(t *testing.T) {
 	t.Parallel()
 	e := zzSetupFull(t)
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 	hit := func(ip string) int {
 		req := httptest.NewRequest(http.MethodGet, "/sub/s5-unknown-token", nil)
 		if strings.Contains(ip, ":") {
