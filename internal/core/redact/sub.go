@@ -156,7 +156,9 @@ func SanitizeSubErrorWithBase(base *url.URL, r *http.Request, err error) string 
 		if rawURL != "" && (isSubReq || MatchesSubPrefixIterative(rawURL)) {
 			sanitizedURL := SubRedactedPath
 			if u, parseErr := url.Parse(rawURL); parseErr == nil && u.Scheme != "" && u.Host != "" {
-				sanitizedURL = u.Scheme + "://" + u.Host + SubRedactedPath
+				if host, ok := safeURLHost(rawURL, u.Host); ok {
+					sanitizedURL = u.Scheme + "://" + host + SubRedactedPath
+				}
 			}
 			inner := ""
 			if ue.Err != nil {

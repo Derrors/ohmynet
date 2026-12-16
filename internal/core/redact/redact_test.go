@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Derrors/ohmynet/internal/core/redact"
 )
@@ -986,6 +987,105 @@ func TestSanitizeAndRedactDisplayStringOrderDefeatsControlCharSmuggling(t *testi
 				if !strings.Contains(out, want) {
 					t.Fatalf("expected %q in %q", want, out)
 				}
+			}
+		})
+	}
+}
+
+func TestShortAuthValueRescansSubsequentSchemeInTextAndDisplay(t *testing.T) {
+	cases := []struct {
+		name           string
+		input          string
+		mustNotContain string
+		wantPrefix     string
+	}{
+		{
+			name:           "basic_zwsp_bearer",
+			input:          "Basic" + string(rune(0x200B)) + "Bearer SECRETTOKEN12345",
+			mustNotContain: "SECRETTOKEN12345",
+			wantPrefix:     "Bearer «redacted:",
+		},
+		{
+			name:           "basic_ctrl_x01_bearer",
+			input:          "Basic\x01Bearer SECRETTOKEN12345",
+			mustNotContain: "SECRETTOKEN12345",
+			wantPrefix:     "Bearer «redacted:",
+		},
+		{
+			name:           "basic_plus_bearer",
+			input:          "Basic +Bearer SECRETTOKEN12345",
+			mustNotContain: "SECRETTOKEN12345",
+			wantPrefix:     "Bearer «redacted:",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("text_with_key_"+tc.name, func(t *testing.T) {
+			out := redact.TextWithKey(nil, tc.input)
+			if strings.Contains(out, tc.mustNotContain) {
+				t.Fatalf("TextWithKey leaked %q in %q", tc.mustNotContain, out)
+			}
+			if !strings.Contains(out, tc.wantPrefix) {
+				t.Fatalf("TextWithKey expected %q in %q", tc.wantPrefix, out)
+			}
+		})
+		t.Run("sanitize_and_redact_"+tc.name, func(t *testing.T) {
+			out := redact.SanitizeAndRedactDisplayString(nil, tc.input, 256)
+			if strings.Contains(out, tc.mustNotContain) {
+				t.Fatalf("SanitizeAndRedactDisplayString leaked %q in %q", tc.mustNotContain, out)
+			}
+			if !strings.Contains(out, tc.wantPrefix) {
+				t.Fatalf("SanitizeAndRedactDisplayString expected %q in %q", tc.wantPrefix, out)
+			}
+		})
+	}
+}
+
+func TestPercentEncodedInvalidUTF8HostPreservesValidUTF8(t *testing.T) {
+	cases := []struct {
+		name           string
+		input          string
+		mustNotContain []string
+	}{
+		{
+			name:           "percent_basic_host_with_secret_path",
+			input:          "upstream failed at http://%Basic/secret-token-1234",
+			mustNotContain: []string{"secret-token-1234", "\xba"},
+		},
+		{
+			name:           "percent_basic_host_with_userinfo_and_query",
+			input:          "dial https://alice:hunter2@host%Basic/api?token=topsecret99",
+			mustNotContain: []string{"alice", "hunter2", "topsecret99", "\xba"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("text_with_key_"+tc.name, func(t *testing.T) {
+			out := redact.TextWithKey(nil, tc.input)
+			if !utf8.ValidString(out) {
+				t.Fatalf("TextWithKey produced invalid UTF-8: %q", out)
+			}
+			for _, bad := range tc.mustNotContain {
+				if strings.Contains(out, bad) {
+					t.Fatalf("TextWithKey leaked %q in %q", bad, out)
+				}
+			}
+			if !strings.Contains(out, "«redacted:") {
+				t.Fatalf("expected redacted placeholder in %q", out)
+			}
+		})
+		t.Run("sanitize_and_redact_"+tc.name, func(t *testing.T) {
+			out := redact.SanitizeAndRedactDisplayString(nil, tc.input, 256)
+			if !utf8.ValidString(out) {
+				t.Fatalf("SanitizeAndRedactDisplayString produced invalid UTF-8: %q", out)
+			}
+			for _, bad := range tc.mustNotContain {
+				if strings.Contains(out, bad) {
+					t.Fatalf("SanitizeAndRedactDisplayString leaked %q in %q", bad, out)
+				}
+			}
+			if !strings.Contains(out, "«redacted:") {
+				t.Fatalf("expected redacted placeholder in %q", out)
 			}
 		})
 	}

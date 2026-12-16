@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // DomainProxyPreview 为安装级脱敏标签 HMAC 密钥的默认派生域（与 M4a 预览脱敏标签保持一致）。
@@ -75,7 +76,7 @@ func TokenWithKey(key []byte, plain string) string {
 // IsPublicURL 判断 raw 是否为不含 userinfo、query、fragment 的公开 http/https 地址。
 func IsPublicURL(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || !utf8.ValidString(u.Host) {
 		return false
 	}
 	scheme := strings.ToLower(u.Scheme)
@@ -85,11 +86,40 @@ func IsPublicURL(raw string) bool {
 	return u.User == nil && u.RawQuery == "" && u.Fragment == ""
 }
 
+// safeURLHost 仅在 url.Parse 解码后的 Host 为合法 UTF-8 时采用解码值；
+// 当 host 中含非 UTF-8 百分号序列（如 %Basic 中的 %Ba 被解码为 0xBA）时，回退保留原始未解码的合法 UTF-8 host 片段，
+// 若原始片段本身仍非合法 UTF-8 则返回 false 交由调用方整体脱敏。
+func safeURLHost(raw, parsedHost string) (string, bool) {
+	if utf8.ValidString(parsedHost) {
+		return parsedHost, true
+	}
+	trimmed := strings.TrimSpace(raw)
+	schemeIdx := strings.Index(trimmed, "://")
+	if schemeIdx < 0 {
+		return "", false
+	}
+	rest := trimmed[schemeIdx+3:]
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		rest = rest[:end]
+	}
+	if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+		rest = rest[at+1:]
+	}
+	if rest == "" || !utf8.ValidString(rest) {
+		return "", false
+	}
+	return rest, true
+}
+
 // URLQueryAndUserInfoWithKey 脱敏 URL 中的 userinfo 与 host 之后的全部内容（path、query、fragment）。
 // 仅保留 scheme 与 host，防止 DoH 路径 token、订阅路径 token 或 query/userinfo 凭据泄露。
 func URLQueryAndUserInfoWithKey(key []byte, raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Scheme == "" || u.Host == "" {
+		return TokenWithKey(key, raw)
+	}
+	host, ok := safeURLHost(raw, u.Host)
+	if !ok {
 		return TokenWithKey(key, raw)
 	}
 	var b strings.Builder
@@ -99,7 +129,7 @@ func URLQueryAndUserInfoWithKey(key []byte, raw string) string {
 		b.WriteString(TokenWithKey(key, u.User.String()))
 		b.WriteByte('@')
 	}
-	b.WriteString(u.Host)
+	b.WriteString(host)
 
 	escapedPath := u.EscapedPath()
 	hasNonRootPath := escapedPath != "" && escapedPath != "/"
@@ -155,7 +185,8 @@ var (
 	//
 	// 脱敏防护边界：面向自然出现在上游错误文本、URL 与请求头中的凭据，覆盖 ASCII/Unicode 空白、Cf 与控制字符在
 	// scheme 前后、scheme 与 token 之间以及 token 中段出现的情形；全角字母（如 Ｂｅａｒｅｒ）、形近字母与 Unicode 组合字符等
-	// 刻意构造的混淆不在防护范围内（能够伪造此类混淆的上游本身已持有明文凭据）。
+	// 刻意构造的混淆，以及在 TextWithKey 中将走私字符直接夹在 scheme 名称内部（如 Bea​rer）的情形，均不在本正则防护范围内
+	// （面向错误展示文本的 SanitizeAndRedactDisplayString 会在先清除全部 Cf/Cc 后处理 scheme 内部夹杂情形）。
 	authHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)[\s\p{Z}\p{Cf}\p{Cc}]+(?:[A-Za-z0-9\-._~+/]|%[0-9A-Fa-f]{2})(?:[A-Za-z0-9\-._~+/]|%[0-9A-Fa-f]{2}|[\p{Cf}\x00-\x08\x0e-\x1f\x7f-\x{84}\x{86}-\x{9f}])*(?:[\p{Cf}\x00-\x08\x0e-\x1f\x7f-\x{84}\x{86}-\x{9f}]*=)*`)
 	// trailingAuthSchemePattern 识别凭据匹配尾部经 Cf/Cc 粘连的下一个 Bearer/Basic 方案名，
 	// 供 redactAuthHeadersWithKey 截停在前一凭据末尾，防止吞掉紧随其后的第二段认证头。
@@ -311,13 +342,15 @@ func redactAuthHeadersWithKey(key []byte, s string) string {
 		visible := stripInvisibleFormatAndCtrl(val)
 		b.WriteString(s[pos:start])
 		// 长度下限按剔除 Cf/Cc 后的可见字符计算，保留 "Basic Auth"、"Bearer token" 等短文本，仅脱敏实际凭据。
+		// 当短值原样保留时，仅输出 scheme 与分隔符并从值起点继续扫描，避免 "Basic​Bearer <tok>" 等情形跳过后续 scheme。
 		if len(visible) < 8 || strings.HasPrefix(visible, "«redacted:") {
-			b.WriteString(s[start:end])
-		} else {
-			b.WriteString(scheme)
-			b.WriteByte(' ')
-			b.WriteString(TokenWithKey(key, visible))
+			b.WriteString(s[start : start+valStartInM])
+			pos = start + valStartInM
+			continue
 		}
+		b.WriteString(scheme)
+		b.WriteByte(' ')
+		b.WriteString(TokenWithKey(key, visible))
 		pos = end
 	}
 	return b.String()
