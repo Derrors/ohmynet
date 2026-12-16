@@ -604,3 +604,20 @@ func TestDefaultHMACKeyIsRandom32Bytes(t *testing.T) {
 		t.Fatal("default HMAC key must never equal deterministic fallback digest")
 	}
 }
+
+func TestTextWithKeyRedactsKeyValueAuthHeaders(t *testing.T) {
+	const (
+		bearerVal = "BEARER_SECRET_TOKEN_XYZ123"
+		basicVal  = "dXNlcjpzZWNyZXRwYXNz"
+	)
+	in := "upstream err auth=Bearer " + bearerVal + " authorization=Basic " + basicVal
+	got := redact.TextWithKey(nil, in)
+	for _, s := range []string{bearerVal, basicVal} {
+		if strings.Contains(got, s) {
+			t.Fatalf("TextWithKey leaked %q: %s", s, got)
+		}
+	}
+	if !strings.Contains(got, "«redacted:") {
+		t.Fatalf("expected redacted placeholder, got: %s", got)
+	}
+}

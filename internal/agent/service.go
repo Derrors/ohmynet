@@ -18,6 +18,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
@@ -461,9 +462,10 @@ func sanitizeError(err error) string {
 	if err == nil {
 		return ""
 	}
-	s := strings.TrimSpace(err.Error())
-	if len(s) > 512 {
-		return s[:512]
+	s := strings.TrimSpace(redact.TextWithKey(nil, err.Error()))
+	runes := []rune(s)
+	if len(runes) > 512 {
+		return string(runes[:512])
 	}
 	return s
 }

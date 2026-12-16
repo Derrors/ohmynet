@@ -1087,9 +1087,10 @@ func clonePlan(p *reconcile.Plan) *reconcile.Plan {
 }
 
 func truncateErr(msg string) string {
-	trimmed := strings.TrimSpace(msg)
-	if len(trimmed) > 3800 {
-		return trimmed[:3800] + "..."
+	trimmed := strings.TrimSpace(redact.TextWithKey(nil, msg))
+	runes := []rune(trimmed)
+	if len(runes) > 3800 {
+		return string(runes[:3800]) + "..."
 	}
 	return trimmed
 }

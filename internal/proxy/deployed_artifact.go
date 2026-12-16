@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 
 	"gopkg.in/yaml.v3"
@@ -227,7 +228,7 @@ func (s *Service) saveDeployedArtifactLocked(ctx context.Context, actor, ip, ins
 			Detail: map[string]any{
 				"instance_id": instanceID,
 				"mode":        mode,
-				"error":       cause.Error(),
+				"error":       redact.TextWithKey(s.redactKey, cause.Error()),
 			},
 			IP: ip,
 		})

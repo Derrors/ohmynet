@@ -5,13 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"go/ast"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,6 +23,8 @@ import (
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
+
+var errorInterfaceType = types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
 
 func TestWriteInternalHidesUnderlyingErrorAndLogsRedactedDetail(t *testing.T) {
 	var logBuf bytes.Buffer
@@ -110,16 +115,14 @@ func TestWrite5xxPreservesControlledExtraFieldsAndOverridesCoreFields(t *testing
 }
 
 // TestNo5xxRawErrorResponseGuard 静态扫描全部非测试 Go 文件，防止在 5xx 或非常量状态码 HTTP 响应中
-// 直接把 err.Error()/fmt.Sprint(err)/%v 格式化错误返回给客户端，并禁止绕过 httperr 使用 e.InternalServerError。
+// 直接或经函数内局部变量把错误文本返回给客户端，并禁止绕过 httperr 使用 InternalServerError/NewApiError。
 func TestNo5xxRawErrorResponseGuard(t *testing.T) {
 	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
 		t.Fatalf("resolve repo root: %v", err)
 	}
 
-	fset := token.NewFileSet()
-	var violations []string
-
+	dirFiles := make(map[string][]string)
 	for _, rootDir := range []string{"cmd", "internal"} {
 		base := filepath.Join(repoRoot, rootDir)
 		err := filepath.WalkDir(base, func(path string, d fs.DirEntry, walkErr error) error {
@@ -133,17 +136,41 @@ func TestNo5xxRawErrorResponseGuard(t *testing.T) {
 			if strings.Contains(filepath.ToSlash(path), "internal/core/httperr/") {
 				return nil
 			}
-			file, parseErr := parser.ParseFile(fset, path, nil, 0)
-			if parseErr != nil {
-				return parseErr
-			}
-
-			rel, _ := filepath.Rel(repoRoot, path)
-			violations = append(violations, check5xxFile(fset, file, rel)...)
+			dir := filepath.Dir(path)
+			dirFiles[dir] = append(dirFiles[dir], path)
 			return nil
 		})
 		if err != nil {
 			t.Fatalf("walk %s: %v", base, err)
+		}
+	}
+
+	dirs := make([]string, 0, len(dirFiles))
+	for d := range dirFiles {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+
+	var violations []string
+	for _, dir := range dirs {
+		paths := dirFiles[dir]
+		sort.Strings(paths)
+		fset := token.NewFileSet()
+		parsed := make([]*ast.File, 0, len(paths))
+		rels := make([]string, 0, len(paths))
+		for _, p := range paths {
+			file, parseErr := parser.ParseFile(fset, p, nil, 0)
+			if parseErr != nil {
+				t.Fatalf("parse %s: %v", p, parseErr)
+			}
+			rel, _ := filepath.Rel(repoRoot, p)
+			parsed = append(parsed, file)
+			rels = append(rels, rel)
+		}
+
+		info := typeCheckFiles(fset, parsed)
+		for i, file := range parsed {
+			violations = append(violations, check5xxFile(fset, file, rels[i], info)...)
 		}
 	}
 
@@ -157,18 +184,62 @@ func TestNo5xxGuardCatchesBypassPatterns(t *testing.T) {
 
 import (
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
-	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-func bad(e *core.RequestEvent, w http.ResponseWriter, status int, err error) error {
-	_ = e.InternalServerError("boom", err)
-	_ = e.Error(http.StatusInternalServerError, err.Error(), nil)
-	_ = e.String(http.StatusBadGateway, err.Error())
-	_ = e.JSON(status, map[string]any{"message": err.Error()})
-	_ = e.JSON(status, map[string]any{"message": fmt.Sprint(err)})
-	_ = e.String(status, fmt.Sprintf("failed: %v", err))
-	http.Error(w, fmt.Sprintf("err=%v", err), status)
+type customFailure struct{}
+
+func (customFailure) Error() string { return "boom" }
+
+type fakeEvent interface {
+	InternalServerError(string, any) error
+	Error(int, string, any) error
+	String(int, string) error
+	HTML(int, string) error
+	Blob(int, string, []byte) error
+	JSON(int, any) error
+}
+
+type fakeRouter struct{}
+
+func (fakeRouter) NewApiError(int, string, any) error { return nil }
+
+func bad(e fakeEvent, router fakeRouter, w http.ResponseWriter, status int, cause error, custom customFailure) error {
+	_ = e.InternalServerError("boom", cause)                                   // 1
+	_ = e.Error(http.StatusInternalServerError, "generic", cause)              // 2
+	_ = e.Error(status, "generic", cause)                                      // 3
+	_ = router.NewApiError(http.StatusInternalServerError, "generic", cause)   // 4
+	_ = router.NewApiError(status, "generic", cause)                           // 5
+	_ = e.String(http.StatusBadGateway, cause.Error())                         // 6
+	_ = e.HTML(http.StatusInternalServerError, fmt.Sprintf("<p>%v</p>", cause)) // 7
+	_ = e.Blob(http.StatusInternalServerError, "text/plain", []byte(cause.Error())) // 8
+	_ = e.JSON(status, map[string]any{"message": cause.Error()})               // 9
+	_ = e.JSON(status, map[string]any{"message": fmt.Sprint(custom)})          // 10
+	_ = e.String(status, fmt.Sprintf("failed: %v", cause))                     // 11
+	http.Error(w, fmt.Sprintf("cause=%v", cause), status)                      // 12
+
+	// 函数内局部变量传播（间接经由 msg / payload 返回给客户端）
+	msg := cause.Error()
+	payload := map[string]any{"error": msg}
+	_ = e.JSON(http.StatusInternalServerError, payload) // 13
+
+	// 先 WriteHeader(500) 再 Write / WriteString / Fprintf
+	w.WriteHeader(http.StatusInternalServerError)
+	_, _ = w.Write([]byte(cause.Error())) // 14
+	_, _ = io.WriteString(w, msg)         // 15
+	_, _ = fmt.Fprintf(w, "fail: %v", custom) // 16
+	return nil
+}
+
+func okHandler(e fakeEvent, logger *slog.Logger, w http.ResponseWriter, cause error) error {
+	logger.Error("internal failure", "error", cause.Error())
+	_ = e.JSON(http.StatusBadRequest, map[string]any{"error": cause.Error()})
+	w.WriteHeader(http.StatusBadRequest)
+	_, _ = w.Write([]byte(cause.Error()))
+	w.WriteHeader(http.StatusInternalServerError)
+	_, _ = w.Write([]byte("internal server error"))
 	return nil
 }
 `
@@ -177,85 +248,622 @@ func bad(e *core.RequestEvent, w http.ResponseWriter, status int, err error) err
 	if err != nil {
 		t.Fatalf("parse snippet: %v", err)
 	}
-	got := check5xxFile(fset, file, "bad.go")
-	if len(got) < 7 {
-		t.Fatalf("expected at least 7 violations, got %d:\n%s", len(got), strings.Join(got, "\n"))
+	info := typeCheckFiles(fset, []*ast.File{file})
+	got := check5xxFile(fset, file, "bad.go", info)
+	if len(got) != 16 {
+		t.Fatalf("expected exactly 16 violations (16 bad patterns, 0 false positives in okHandler), got %d:\n%s", len(got), strings.Join(got, "\n"))
 	}
 }
 
-func check5xxFile(fset *token.FileSet, file *ast.File, rel string) []string {
+func typeCheckFiles(fset *token.FileSet, files []*ast.File) *types.Info {
+	info := &types.Info{
+		Types: make(map[ast.Expr]types.TypeAndValue),
+		Defs:  make(map[*ast.Ident]types.Object),
+		Uses:  make(map[*ast.Ident]types.Object),
+	}
+	if len(files) == 0 {
+		return info
+	}
+	conf := types.Config{
+		Importer:                 importer.Default(),
+		Error:                    func(error) {},
+		DisableUnusedImportCheck: true,
+	}
+	_, _ = conf.Check(files[0].Name.Name, fset, files, info)
+	return info
+}
+
+type funcScope struct {
+	fset        *token.FileSet
+	rel         string
+	info        *types.Info
+	errVars     map[string]bool
+	taintedVars map[string]bool
+	violations  *[]string
+}
+
+func check5xxFile(fset *token.FileSet, file *ast.File, rel string, info *types.Info) []string {
 	var violations []string
-	ast.Inspect(file, func(n ast.Node) bool {
-		if cc, ok := n.(*ast.CaseClause); ok {
-			has5xxCase := false
-			for _, expr := range cc.List {
-				if is5xxStatusExpr(expr) {
-					has5xxCase = true
-					break
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		checkFuncBody(fset, rel, info, fn.Type, fn.Body, nil, nil, &violations)
+	}
+	return violations
+}
+
+func checkFuncBody(
+	fset *token.FileSet,
+	rel string,
+	info *types.Info,
+	funcType *ast.FuncType,
+	body *ast.BlockStmt,
+	parentErrVars map[string]bool,
+	parentTainted map[string]bool,
+	violations *[]string,
+) {
+	errVars := cloneBoolMap(parentErrVars)
+	taintedVars := cloneBoolMap(parentTainted)
+
+	collectLocalErrVars(funcType, body, info, errVars)
+	collectTaintedVars(body, info, errVars, taintedVars)
+
+	sc := &funcScope{
+		fset:        fset,
+		rel:         rel,
+		info:        info,
+		errVars:     errVars,
+		taintedVars: taintedVars,
+		violations:  violations,
+	}
+	sc.inspectStmts(body.List, false)
+}
+
+func cloneBoolMap(src map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(src))
+	for k, v := range src {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func collectLocalErrVars(funcType *ast.FuncType, body *ast.BlockStmt, info *types.Info, errVars map[string]bool) {
+	markFieldList := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			if isASTErrorType(field.Type) {
+				for _, name := range field.Names {
+					if name.Name != "_" {
+						errVars[name.Name] = true
+					}
 				}
 			}
-			if has5xxCase && containsHTTPResponseCall(cc.Body) && containsErrorTextExprInStmts(cc.Body) {
-				pos := fset.Position(cc.Pos())
-				violations = append(violations, rel+":"+strconv.Itoa(pos.Line)+": 5xx switch case formats raw error while writing HTTP response (use httperr.Write5xx)")
-			}
-			return true
 		}
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		// 1. 禁止绕过 httperr 调用 e.InternalServerError(...)（会把未脱敏 err 写入 PocketBase _logs）
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "InternalServerError" && len(call.Args) >= 1 {
-			pos := fset.Position(call.Pos())
-			violations = append(violations, rel+":"+strconv.Itoa(pos.Line)+": InternalServerError bypasses httperr redaction (use httperr.WriteInternal or httperr.Write5xx)")
-			return true
-		}
-		// 2. PocketBase e.Error(status, msg, ...)
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Error" && len(call.Args) >= 2 {
-			if pkgIdent, isHTTP := sel.X.(*ast.Ident); !isHTTP || pkgIdent.Name != "http" {
-				if is5xxStatusExpr(call.Args[0]) || (!isKnownNon5xxStatusExpr(call.Args[0]) && containsErrorTextExpr(call.Args[1])) {
-					pos := fset.Position(call.Pos())
-					violations = append(violations, rel+":"+strconv.Itoa(pos.Line)+": 5xx or dynamic-status e.Error passes error to client (use httperr.Write5xx)")
+	}
+	if funcType != nil {
+		markFieldList(funcType.Params)
+		markFieldList(funcType.Results)
+	}
+
+	inspectNonNested(body, func(n ast.Node) bool {
+		switch v := n.(type) {
+		case *ast.ValueSpec:
+			if isASTErrorType(v.Type) {
+				for _, name := range v.Names {
+					if name.Name != "_" {
+						errVars[name.Name] = true
+					}
 				}
-				return true
 			}
-		}
-		// 3. e.String(status, body)
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "String" && len(call.Args) == 2 {
-			if (is5xxStatusExpr(call.Args[0]) || !isKnownNon5xxStatusExpr(call.Args[0])) && containsErrorTextExpr(call.Args[1]) {
-				pos := fset.Position(call.Pos())
-				violations = append(violations, rel+":"+strconv.Itoa(pos.Line)+": 5xx or dynamic-status String response passes raw error text (use httperr.Write5xx)")
-			}
-			return true
-		}
-		// 4. e.JSON(status, body)
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "JSON" && len(call.Args) >= 2 {
-			if (is5xxStatusExpr(call.Args[0]) || !isKnownNon5xxStatusExpr(call.Args[0])) && containsErrorTextExpr(call.Args[1]) {
-				pos := fset.Position(call.Pos())
-				violations = append(violations, rel+":"+strconv.Itoa(pos.Line)+": 5xx or dynamic-status JSON response passes raw error text (use httperr.Write5xx)")
-			}
-			return true
-		}
-		// 5. writeJSON(w, status, body)
-		if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "writeJSON" && len(call.Args) >= 3 {
-			if (is5xxStatusExpr(call.Args[1]) || !isKnownNon5xxStatusExpr(call.Args[1])) && containsErrorTextExpr(call.Args[2]) {
-				pos := fset.Position(call.Pos())
-				violations = append(violations, rel+":"+strconv.Itoa(pos.Line)+": 5xx or dynamic-status writeJSON passes raw error text")
-			}
-			return true
-		}
-		// 6. http.Error(w, msg, status)
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Error" && len(call.Args) == 3 {
-			if pkgIdent, ok := sel.X.(*ast.Ident); ok && pkgIdent.Name == "http" {
-				if (is5xxStatusExpr(call.Args[2]) || !isKnownNon5xxStatusExpr(call.Args[2])) && containsErrorTextExpr(call.Args[1]) {
-					pos := fset.Position(call.Pos())
-					violations = append(violations, rel+":"+strconv.Itoa(pos.Line)+": 5xx or dynamic-status http.Error passes raw error text")
+			for i, name := range v.Names {
+				if name.Name != "_" && i < len(v.Values) && isErrorConstructorExpr(v.Values[i]) {
+					errVars[name.Name] = true
 				}
+			}
+		case *ast.AssignStmt:
+			for i, lhs := range v.Lhs {
+				id, ok := lhs.(*ast.Ident)
+				if !ok || id.Name == "_" {
+					continue
+				}
+				if i < len(v.Rhs) && isErrorConstructorExpr(v.Rhs[i]) {
+					errVars[id.Name] = true
+				}
+			}
+		case *ast.CallExpr:
+			if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
+				// x.Error() 说明 x 实现了 error 接口
+				if len(v.Args) == 0 && sel.Sel.Name == "Error" {
+					if id, ok := sel.X.(*ast.Ident); ok && id.Name != "_" {
+						errVars[id.Name] = true
+					}
+				}
+				// errors.Is(x, ...) / errors.As(x, ...) / errors.Unwrap(x)
+				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "errors" && len(v.Args) >= 1 {
+					if sel.Sel.Name == "Is" || sel.Sel.Name == "As" || sel.Sel.Name == "Unwrap" {
+						if id, ok := v.Args[0].(*ast.Ident); ok && id.Name != "_" {
+							errVars[id.Name] = true
+						}
+					}
+				}
+			}
+		case *ast.Ident:
+			if v.Name != "_" && isTypeInfoError(v, info) {
+				errVars[v.Name] = true
 			}
 		}
 		return true
 	})
-	return violations
+}
+
+func collectTaintedVars(body *ast.BlockStmt, info *types.Info, errVars, taintedVars map[string]bool) {
+	for {
+		changed := false
+		inspectNonNested(body, func(n ast.Node) bool {
+			switch v := n.(type) {
+			case *ast.AssignStmt:
+				for i, lhs := range v.Lhs {
+					id, ok := lhs.(*ast.Ident)
+					if !ok || id.Name == "_" || taintedVars[id.Name] {
+						continue
+					}
+					var rhs ast.Expr
+					if i < len(v.Rhs) {
+						rhs = v.Rhs[i]
+					} else if len(v.Rhs) == 1 {
+						rhs = v.Rhs[0]
+					}
+					if rhs != nil && containsErrorTextExpr(rhs, info, errVars, taintedVars) {
+						taintedVars[id.Name] = true
+						changed = true
+					}
+				}
+			case *ast.ValueSpec:
+				for i, name := range v.Names {
+					if name.Name == "_" || taintedVars[name.Name] {
+						continue
+					}
+					if i < len(v.Values) && containsErrorTextExpr(v.Values[i], info, errVars, taintedVars) {
+						taintedVars[name.Name] = true
+						changed = true
+					}
+				}
+			case *ast.CallExpr:
+				// buf.WriteString(err.Error()) / fmt.Fprintf(&buf, "%v", err)
+				if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
+					switch sel.Sel.Name {
+					case "WriteString", "Write":
+						if id, ok := sel.X.(*ast.Ident); ok && !taintedVars[id.Name] && len(v.Args) >= 1 {
+							if containsErrorTextExpr(v.Args[0], info, errVars, taintedVars) {
+								taintedVars[id.Name] = true
+								changed = true
+							}
+						}
+					case "Fprintf", "Fprint", "Fprintln":
+						if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "fmt" && len(v.Args) >= 2 {
+							if dst := unwrapAddrIdent(v.Args[0]); dst != "" && !taintedVars[dst] {
+								if callFormatsError(sel.Sel.Name, v.Args[1:], info, errVars, taintedVars) {
+									taintedVars[dst] = true
+									changed = true
+								}
+							}
+						}
+					}
+				}
+			}
+			return true
+		})
+		if !changed {
+			break
+		}
+	}
+}
+
+func unwrapAddrIdent(expr ast.Expr) string {
+	switch v := expr.(type) {
+	case *ast.Ident:
+		return v.Name
+	case *ast.UnaryExpr:
+		if v.Op == token.AND {
+			if id, ok := v.X.(*ast.Ident); ok {
+				return id.Name
+			}
+		}
+	}
+	return ""
+}
+
+func inspectNonNested(root ast.Node, fn func(ast.Node) bool) {
+	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit && n != root {
+			return false
+		}
+		return fn(n)
+	})
+}
+
+func (sc *funcScope) addViolation(pos token.Pos, msg string) {
+	p := sc.fset.Position(pos)
+	*sc.violations = append(*sc.violations, sc.rel+":"+strconv.Itoa(p.Line)+": "+msg)
+}
+
+func (sc *funcScope) inspectStmts(stmts []ast.Stmt, headerRisky bool) bool {
+	risky := headerRisky
+	for _, st := range stmts {
+		risky = sc.inspectStmt(st, risky)
+	}
+	return risky
+}
+
+func (sc *funcScope) inspectStmt(st ast.Stmt, headerRisky bool) bool {
+	if st == nil {
+		return headerRisky
+	}
+	switch s := st.(type) {
+	case *ast.BlockStmt:
+		return sc.inspectStmts(s.List, headerRisky)
+	case *ast.IfStmt:
+		if s.Init != nil {
+			sc.inspectStmt(s.Init, headerRisky)
+		}
+		sc.inspectExpr(s.Cond, headerRisky)
+		sc.inspectStmts(s.Body.List, headerRisky)
+		if s.Else != nil {
+			sc.inspectStmt(s.Else, headerRisky)
+		}
+		return headerRisky
+	case *ast.SwitchStmt:
+		if s.Init != nil {
+			sc.inspectStmt(s.Init, headerRisky)
+		}
+		sc.inspectExpr(s.Tag, headerRisky)
+		for _, clause := range s.Body.List {
+			sc.inspectCaseClause(clause.(*ast.CaseClause), headerRisky)
+		}
+		return headerRisky
+	case *ast.TypeSwitchStmt:
+		if s.Init != nil {
+			sc.inspectStmt(s.Init, headerRisky)
+		}
+		sc.inspectStmt(s.Assign, headerRisky)
+		for _, clause := range s.Body.List {
+			sc.inspectCaseClause(clause.(*ast.CaseClause), headerRisky)
+		}
+		return headerRisky
+	case *ast.SelectStmt:
+		for _, clause := range s.Body.List {
+			cc := clause.(*ast.CommClause)
+			if cc.Comm != nil {
+				sc.inspectStmt(cc.Comm, headerRisky)
+			}
+			sc.inspectStmts(cc.Body, headerRisky)
+		}
+		return headerRisky
+	case *ast.ForStmt:
+		if s.Init != nil {
+			sc.inspectStmt(s.Init, headerRisky)
+		}
+		sc.inspectExpr(s.Cond, headerRisky)
+		if s.Post != nil {
+			sc.inspectStmt(s.Post, headerRisky)
+		}
+		sc.inspectStmts(s.Body.List, headerRisky)
+		return headerRisky
+	case *ast.RangeStmt:
+		sc.inspectExpr(s.X, headerRisky)
+		sc.inspectStmts(s.Body.List, headerRisky)
+		return headerRisky
+	case *ast.DeferStmt:
+		sc.inspectExpr(s.Call, headerRisky)
+		return headerRisky
+	case *ast.GoStmt:
+		sc.inspectExpr(s.Call, headerRisky)
+		return headerRisky
+	case *ast.ReturnStmt:
+		for _, expr := range s.Results {
+			sc.inspectExpr(expr, headerRisky)
+		}
+		return false
+	case *ast.ExprStmt:
+		if nextRisky, changed := sc.checkWriteHeader(s.X); changed {
+			sc.inspectExpr(s.X, headerRisky)
+			return nextRisky
+		}
+		sc.inspectExpr(s.X, headerRisky)
+		return headerRisky
+	case *ast.AssignStmt:
+		for _, expr := range s.Rhs {
+			sc.inspectExpr(expr, headerRisky)
+		}
+		return headerRisky
+	case *ast.DeclStmt:
+		if gd, ok := s.Decl.(*ast.GenDecl); ok {
+			for _, spec := range gd.Specs {
+				if vs, ok := spec.(*ast.ValueSpec); ok {
+					for _, expr := range vs.Values {
+						sc.inspectExpr(expr, headerRisky)
+					}
+				}
+			}
+		}
+		return headerRisky
+	case *ast.LabeledStmt:
+		return sc.inspectStmt(s.Stmt, headerRisky)
+	default:
+		inspectNonNested(st, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				sc.checkCall(call, headerRisky)
+			} else if lit, ok := n.(*ast.FuncLit); ok {
+				checkFuncBody(sc.fset, sc.rel, sc.info, lit.Type, lit.Body, sc.errVars, sc.taintedVars, sc.violations)
+			}
+			return true
+		})
+		return headerRisky
+	}
+}
+
+func (sc *funcScope) inspectCaseClause(cc *ast.CaseClause, headerRisky bool) {
+	has5xxCase := false
+	for _, expr := range cc.List {
+		sc.inspectExpr(expr, headerRisky)
+		if is5xxStatusExpr(expr) {
+			has5xxCase = true
+		}
+	}
+	if has5xxCase && containsHTTPResponseCall(cc.Body) && sc.stmtsContainErrorText(cc.Body) {
+		sc.addViolation(cc.Pos(), "5xx switch case formats raw error while writing HTTP response (use httperr.Write5xx)")
+	}
+	sc.inspectStmts(cc.Body, headerRisky || has5xxCase)
+}
+
+func (sc *funcScope) checkWriteHeader(expr ast.Expr) (nextRisky bool, changed bool) {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return false, false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "WriteHeader" {
+		return false, false
+	}
+	statusExpr := call.Args[0]
+	if isKnownNon5xxStatusExpr(statusExpr) {
+		return false, true
+	}
+	return true, true
+}
+
+func (sc *funcScope) inspectExpr(expr ast.Expr, headerRisky bool) {
+	if expr == nil {
+		return
+	}
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if lit, ok := n.(*ast.FuncLit); ok {
+			checkFuncBody(sc.fset, sc.rel, sc.info, lit.Type, lit.Body, sc.errVars, sc.taintedVars, sc.violations)
+			return false
+		}
+		if call, ok := n.(*ast.CallExpr); ok {
+			sc.checkCall(call, headerRisky)
+		}
+		return true
+	})
+}
+
+func (sc *funcScope) checkCall(call *ast.CallExpr, headerRisky bool) {
+	// 1. 禁止绕过 httperr 调用 InternalServerError / NewInternalServerError
+	if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+		if (sel.Sel.Name == "InternalServerError" || sel.Sel.Name == "NewInternalServerError") && len(call.Args) >= 1 {
+			sc.addViolation(call.Pos(), sel.Sel.Name+" bypasses httperr redaction (use httperr.WriteInternal or httperr.Write5xx)")
+			return
+		}
+	}
+
+	// 2. PocketBase e.Error(status, msg, errData...) 与 router.NewApiError(status, msg, errData...)
+	if sel, ok := call.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Error" || sel.Sel.Name == "NewApiError") && len(call.Args) >= 2 {
+		pkgIdent, isPkg := sel.X.(*ast.Ident)
+		if !(sel.Sel.Name == "Error" && isPkg && pkgIdent.Name == "http") && !isLoggerErrorCall(sel, call.Args[0], sc.info) {
+			statusArg := call.Args[0]
+			if is5xxStatusExpr(statusArg) {
+				sc.addViolation(call.Pos(), "5xx "+sel.Sel.Name+" bypasses httperr redaction (use httperr.Write5xx)")
+				return
+			}
+			if !isKnownNon5xxStatusExpr(statusArg) {
+				msgLeaks := containsErrorTextExpr(call.Args[1], sc.info, sc.errVars, sc.taintedVars)
+				errArgLeaks := len(call.Args) >= 3 && !isNilIdent(call.Args[2]) &&
+					(isErrorExpr(call.Args[2], sc.info, sc.errVars) || containsErrorTextExpr(call.Args[2], sc.info, sc.errVars, sc.taintedVars))
+				if msgLeaks || errArgLeaks {
+					sc.addViolation(call.Pos(), "dynamic-status "+sel.Sel.Name+" passes error to client/logs (use httperr.Write5xx)")
+					return
+				}
+			}
+			return
+		}
+	}
+
+	// 3. e.String(status, body) / e.HTML(status, html) / e.JSON(status, body)
+	if sel, ok := call.Fun.(*ast.SelectorExpr); ok && len(call.Args) >= 2 {
+		switch sel.Sel.Name {
+		case "String", "HTML", "JSON":
+			if (is5xxStatusExpr(call.Args[0]) || !isKnownNon5xxStatusExpr(call.Args[0])) &&
+				containsErrorTextExpr(call.Args[1], sc.info, sc.errVars, sc.taintedVars) {
+				sc.addViolation(call.Pos(), "5xx or dynamic-status "+sel.Sel.Name+" response passes raw error text (use httperr.Write5xx)")
+				return
+			}
+		case "Blob":
+			if len(call.Args) >= 3 &&
+				(is5xxStatusExpr(call.Args[0]) || !isKnownNon5xxStatusExpr(call.Args[0])) &&
+				containsErrorTextExpr(call.Args[2], sc.info, sc.errVars, sc.taintedVars) {
+				sc.addViolation(call.Pos(), "5xx or dynamic-status Blob response passes raw error text (use httperr.Write5xx)")
+				return
+			}
+		}
+	}
+
+	// 4. writeJSON(w, status, body)
+	if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "writeJSON" && len(call.Args) >= 3 {
+		if (is5xxStatusExpr(call.Args[1]) || !isKnownNon5xxStatusExpr(call.Args[1])) &&
+			containsErrorTextExpr(call.Args[2], sc.info, sc.errVars, sc.taintedVars) {
+			sc.addViolation(call.Pos(), "5xx or dynamic-status writeJSON passes raw error text")
+			return
+		}
+	}
+
+	// 5. http.Error(w, msg, status)
+	if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Error" && len(call.Args) == 3 {
+		if pkgIdent, ok := sel.X.(*ast.Ident); ok && pkgIdent.Name == "http" {
+			if (is5xxStatusExpr(call.Args[2]) || !isKnownNon5xxStatusExpr(call.Args[2])) &&
+				containsErrorTextExpr(call.Args[1], sc.info, sc.errVars, sc.taintedVars) {
+				sc.addViolation(call.Pos(), "5xx or dynamic-status http.Error passes raw error text")
+				return
+			}
+		}
+	}
+
+	// 6. WriteHeader(5xx/dynamic) 之后直接向 ResponseWriter 写入错误文本
+	if headerRisky {
+		if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+			switch sel.Sel.Name {
+			case "Write":
+				if len(call.Args) == 1 && containsErrorTextExpr(call.Args[0], sc.info, sc.errVars, sc.taintedVars) {
+					sc.addViolation(call.Pos(), "5xx or dynamic-status WriteHeader followed by Write with raw error text")
+					return
+				}
+			case "WriteString":
+				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "io" && len(call.Args) == 2 &&
+					containsErrorTextExpr(call.Args[1], sc.info, sc.errVars, sc.taintedVars) {
+					sc.addViolation(call.Pos(), "5xx or dynamic-status WriteHeader followed by io.WriteString with raw error text")
+					return
+				}
+			case "Fprint", "Fprintln", "Fprintf":
+				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "fmt" && len(call.Args) >= 2 &&
+					callFormatsError(sel.Sel.Name, call.Args[1:], sc.info, sc.errVars, sc.taintedVars) {
+					sc.addViolation(call.Pos(), "5xx or dynamic-status WriteHeader followed by fmt."+sel.Sel.Name+" with raw error text")
+					return
+				}
+			case "Encode":
+				if len(call.Args) == 1 && isJSONEncoderReceiver(sel.X) &&
+					containsErrorTextExpr(call.Args[0], sc.info, sc.errVars, sc.taintedVars) {
+					sc.addViolation(call.Pos(), "5xx or dynamic-status WriteHeader followed by json.Encoder.Encode with raw error text")
+					return
+				}
+			}
+		}
+	}
+}
+
+func isJSONEncoderReceiver(expr ast.Expr) bool {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "NewEncoder" {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	return ok && pkg.Name == "json"
+}
+
+func (sc *funcScope) stmtsContainErrorText(stmts []ast.Stmt) bool {
+	for _, st := range stmts {
+		if containsErrorTextExpr(st, sc.info, sc.errVars, sc.taintedVars) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNilIdent(expr ast.Expr) bool {
+	id, ok := expr.(*ast.Ident)
+	return ok && id.Name == "nil"
+}
+
+func isLoggerErrorCall(sel *ast.SelectorExpr, firstArg ast.Expr, info *types.Info) bool {
+	if sel.Sel.Name != "Error" {
+		return false
+	}
+	// slog.Logger.Error(msg string, args ...any) 首参是字符串，而 e.Error(status int, msg string, errData any) 首参是状态码整数。
+	if lit, ok := firstArg.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+		return true
+	}
+	if info != nil {
+		if t := info.TypeOf(firstArg); t != nil {
+			if basic, ok := t.Underlying().(*types.Basic); ok && (basic.Info()&types.IsString) != 0 {
+				return true
+			}
+		}
+		if rt := info.TypeOf(sel.X); rt != nil && strings.Contains(rt.String(), "slog.Logger") {
+			return true
+		}
+	}
+	return false
+}
+
+func isASTErrorType(expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	id, ok := expr.(*ast.Ident)
+	return ok && id.Name == "error"
+}
+
+func isErrorConstructorExpr(expr ast.Expr) bool {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	return (pkg.Name == "errors" && (sel.Sel.Name == "New" || sel.Sel.Name == "Join")) ||
+		(pkg.Name == "fmt" && sel.Sel.Name == "Errorf")
+}
+
+func isTypeInfoError(expr ast.Expr, info *types.Info) bool {
+	if info == nil || expr == nil {
+		return false
+	}
+	t := info.TypeOf(expr)
+	if t == nil {
+		return false
+	}
+	if basic, ok := t.(*types.Basic); ok && basic.Kind() == types.Invalid {
+		return false
+	}
+	if t == types.Typ[types.UntypedNil] {
+		return false
+	}
+	return types.Implements(t, errorInterfaceType) || types.Implements(types.NewPointer(t), errorInterfaceType)
+}
+
+func hasKnownNonErrorType(expr ast.Expr, info *types.Info) bool {
+	if info == nil || expr == nil {
+		return false
+	}
+	t := info.TypeOf(expr)
+	if t == nil {
+		return false
+	}
+	if basic, ok := t.(*types.Basic); ok && basic.Kind() == types.Invalid {
+		return false
+	}
+	return !types.Implements(t, errorInterfaceType) && !types.Implements(types.NewPointer(t), errorInterfaceType)
 }
 
 func is5xxStatusExpr(expr ast.Expr) bool {
@@ -304,10 +912,17 @@ func isKnownNon5xxStatusExpr(expr ast.Expr) bool {
 	return false
 }
 
-func containsErrorTextExpr(node ast.Node) bool {
+func containsErrorTextExpr(node ast.Node, info *types.Info, errVars, taintedVars map[string]bool) bool {
+	if node == nil {
+		return false
+	}
 	found := false
-	ast.Inspect(node, func(n ast.Node) bool {
+	inspectNonNested(node, func(n ast.Node) bool {
 		if found {
+			return false
+		}
+		if id, ok := n.(*ast.Ident); ok && taintedVars[id.Name] {
+			found = true
 			return false
 		}
 		call, ok := n.(*ast.CallExpr)
@@ -326,24 +941,10 @@ func containsErrorTextExpr(node ast.Node) bool {
 		// fmt.Sprint(err) / fmt.Sprintln(err) / fmt.Sprintf("...%v...", err)
 		if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "fmt" {
 			switch sel.Sel.Name {
-			case "Sprint", "Sprintln":
-				for _, arg := range call.Args {
-					if looksLikeErrorExpr(arg) {
-						found = true
-						return false
-					}
-				}
-			case "Sprintf":
-				if len(call.Args) >= 2 {
-					if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING &&
-						(strings.Contains(lit.Value, "%v") || strings.Contains(lit.Value, "%+v") || strings.Contains(lit.Value, "%#v") || strings.Contains(lit.Value, "%s") || strings.Contains(lit.Value, "%q") || strings.Contains(lit.Value, "%w")) {
-						for _, arg := range call.Args[1:] {
-							if looksLikeErrorExpr(arg) {
-								found = true
-								return false
-							}
-						}
-					}
+			case "Sprint", "Sprintln", "Sprintf":
+				if callFormatsError(sel.Sel.Name, call.Args, info, errVars, taintedVars) {
+					found = true
+					return false
 				}
 			}
 		}
@@ -352,12 +953,44 @@ func containsErrorTextExpr(node ast.Node) bool {
 	return found
 }
 
-func looksLikeErrorExpr(expr ast.Expr) bool {
+func callFormatsError(fnName string, args []ast.Expr, info *types.Info, errVars, taintedVars map[string]bool) bool {
+	switch fnName {
+	case "Sprint", "Sprintln", "Fprint", "Fprintln":
+		for _, arg := range args {
+			if isErrorExpr(arg, info, errVars) || containsErrorTextExpr(arg, info, errVars, taintedVars) {
+				return true
+			}
+		}
+	case "Sprintf", "Fprintf":
+		if len(args) >= 2 {
+			if lit, ok := args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING &&
+				(strings.Contains(lit.Value, "%v") || strings.Contains(lit.Value, "%+v") || strings.Contains(lit.Value, "%#v") || strings.Contains(lit.Value, "%s") || strings.Contains(lit.Value, "%q") || strings.Contains(lit.Value, "%w")) {
+				for _, arg := range args[1:] {
+					if isErrorExpr(arg, info, errVars) || containsErrorTextExpr(arg, info, errVars, taintedVars) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isErrorExpr(expr ast.Expr, info *types.Info, errVars map[string]bool) bool {
 	if expr == nil {
+		return false
+	}
+	if isTypeInfoError(expr, info) {
+		return true
+	}
+	if hasKnownNonErrorType(expr, info) {
 		return false
 	}
 	switch v := expr.(type) {
 	case *ast.Ident:
+		if errVars[v.Name] {
+			return true
+		}
 		name := strings.ToLower(v.Name)
 		return name == "err" || strings.HasSuffix(name, "err") || strings.HasSuffix(name, "error") || strings.HasPrefix(name, "err")
 	case *ast.SelectorExpr:
@@ -374,7 +1007,7 @@ func looksLikeErrorExpr(expr ast.Expr) bool {
 func containsHTTPResponseCall(stmts []ast.Stmt) bool {
 	found := false
 	for _, st := range stmts {
-		ast.Inspect(st, func(n ast.Node) bool {
+		inspectNonNested(st, func(n ast.Node) bool {
 			if found {
 				return false
 			}
@@ -384,8 +1017,8 @@ func containsHTTPResponseCall(stmts []ast.Stmt) bool {
 			}
 			if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
 				switch sel.Sel.Name {
-				case "JSON", "String", "Error":
-					if len(call.Args) >= 2 {
+				case "JSON", "String", "HTML", "Blob", "Error", "NewApiError", "Write", "WriteString":
+					if len(call.Args) >= 1 {
 						found = true
 						return false
 					}
@@ -395,13 +1028,4 @@ func containsHTTPResponseCall(stmts []ast.Stmt) bool {
 		})
 	}
 	return found
-}
-
-func containsErrorTextExprInStmts(stmts []ast.Stmt) bool {
-	for _, st := range stmts {
-		if containsErrorTextExpr(st) {
-			return true
-		}
-	}
-	return false
 }

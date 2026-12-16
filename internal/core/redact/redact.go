@@ -222,12 +222,7 @@ func TextWithKey(key []byte, s string) string {
 			return TokenWithKey(key, m)
 		})
 	}
-	out = StringURLsWithKey(key, out)
-	if strings.Contains(out, "omn_") {
-		out = ohmynetTokenPattern.ReplaceAllStringFunc(out, func(m string) string {
-			return TokenWithKey(key, m)
-		})
-	}
+	// 再整体替换 Bearer / Basic 认证头，避免 auth=Bearer <token> 被键值正则先替换 "Bearer" 而暴露后续凭据明文。
 	out = authHeaderPattern.ReplaceAllStringFunc(out, func(m string) string {
 		parts := strings.SplitN(m, " ", 2)
 		if len(parts) == 2 {
@@ -238,6 +233,12 @@ func TextWithKey(key []byte, s string) string {
 		}
 		return TokenWithKey(key, m)
 	})
+	out = StringURLsWithKey(key, out)
+	if strings.Contains(out, "omn_") {
+		out = ohmynetTokenPattern.ReplaceAllStringFunc(out, func(m string) string {
+			return TokenWithKey(key, m)
+		})
+	}
 	return out
 }
 

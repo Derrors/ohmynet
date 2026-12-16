@@ -10,6 +10,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/migrations"
@@ -257,9 +258,10 @@ func (s *Service) markSyncFailure(ctx context.Context, rec *core.Record, actor, 
 	failCount := rec.GetInt("fail_count") + 1
 	backoff := computeBackoff(failCount)
 	nextRetry := s.now().UTC().Add(backoff).Format(time.RFC3339)
+	cleanErr := redact.TextWithKey(nil, syncErr.Error())
 
 	rec.Set("fail_count", failCount)
-	rec.Set("last_error", syncErr.Error())
+	rec.Set("last_error", cleanErr)
 	rec.Set("next_retry_at", nextRetry)
 	_ = s.app.Save(rec)
 
@@ -273,7 +275,7 @@ func (s *Service) markSyncFailure(ctx context.Context, rec *core.Record, actor, 
 			"type":          rec.GetString("type"),
 			"fail_count":    failCount,
 			"next_retry_at": nextRetry,
-			"error":         syncErr.Error(),
+			"error":         cleanErr,
 		},
 		IP: ip,
 	})

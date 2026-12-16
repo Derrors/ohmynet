@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/coder/websocket"
 )
@@ -606,10 +607,11 @@ func (r *instanceRunner) triggerReload() {
 }
 
 func (r *instanceRunner) setState(connected bool, errCode, lastErr string) {
+	cleanErr := redact.TextWithKey(nil, lastErr)
 	r.stateMu.Lock()
 	r.connected = connected
-	if lastErr != "" || connected {
-		r.lastError = lastErr
+	if cleanErr != "" || connected {
+		r.lastError = cleanErr
 		r.lastErrorCode = errCode
 	}
 	r.stateMu.Unlock()

@@ -62,7 +62,7 @@ func (s *Service) renewSinglePortMappingRecord(ctx context.Context, rec *core.Re
 	// 入口 3（续租）：发任何写动作前必须通过 D6 开关与门槛 G（a–d）。
 	gate, err := s.checkGateG(ctx)
 	if err != nil {
-		msg := redact.SanitizeDisplayString(err.Error(), 256)
+		msg := redact.SanitizeDisplayString(redact.TextWithKey(nil, err.Error()), 256)
 		rec.Set("status", PortMappingStatusDegraded)
 		rec.Set("last_error", msg)
 		_ = s.app.Save(rec)
@@ -88,7 +88,7 @@ func (s *Service) renewSinglePortMappingRecord(ctx context.Context, rec *core.Re
 		if errors.Is(getErr, upnpigd.ErrMappingNotFound) {
 			rebuilt = true
 		} else {
-			msg := redact.SanitizeDisplayString(wrapUPnPError(getErr).Error(), 256)
+			msg := redact.SanitizeDisplayString(redact.TextWithKey(nil, wrapUPnPError(getErr).Error()), 256)
 			rec.Set("status", PortMappingStatusDegraded)
 			rec.Set("last_error", msg)
 			_ = s.app.Save(rec)
@@ -120,7 +120,7 @@ func (s *Service) renewSinglePortMappingRecord(ctx context.Context, rec *core.Re
 	}
 	entry, effectiveLease, permFallback, addErr := s.addMappingWith725Fallback(ctx, gate.ep, extPort, intPort, desiredLease, desc)
 	if addErr != nil {
-		msg := redact.SanitizeDisplayString(addErr.Error(), 256)
+		msg := redact.SanitizeDisplayString(redact.TextWithKey(nil, addErr.Error()), 256)
 		rec.Set("status", PortMappingStatusDegraded)
 		rec.Set("last_error", msg)
 		_ = s.app.Save(rec)
@@ -197,7 +197,7 @@ func (s *Service) ObservePortMapping(ctx context.Context, owner string) (*PortMa
 	}
 	ep, locErr := pm.LocateGateway(ctx)
 	if locErr != nil {
-		msg := redact.SanitizeDisplayString(wrapUPnPError(locErr).Error(), 256)
+		msg := redact.SanitizeDisplayString(redact.TextWithKey(nil, wrapUPnPError(locErr).Error()), 256)
 		rec.Set("status", PortMappingStatusDegraded)
 		rec.Set("last_error", msg)
 		_ = s.app.Save(rec)
@@ -238,7 +238,7 @@ func (s *Service) ObservePortMapping(ctx context.Context, owner string) (*PortMa
 		// 映射丢失（如路由器重启）：入口 4（自动重建）必须通过完整门槛 G（a–d）！
 		gate, gateErr := s.checkGateG(ctx)
 		if gateErr != nil {
-			msg := fmt.Sprintf("port mapping missing on router and auto-rebuild blocked: %s", redact.SanitizeDisplayString(gateErr.Error(), 200))
+			msg := fmt.Sprintf("port mapping missing on router and auto-rebuild blocked: %s", redact.SanitizeDisplayString(redact.TextWithKey(nil, gateErr.Error()), 200))
 			rec.Set("status", PortMappingStatusDegraded)
 			rec.Set("last_error", msg)
 			_ = s.app.Save(rec)
@@ -261,7 +261,7 @@ func (s *Service) ObservePortMapping(ctx context.Context, owner string) (*PortMa
 		}
 		entry, effectiveLease, _, addErr := s.addMappingWith725Fallback(ctx, gate.ep, extPort, intPort, desiredLease, desc)
 		if addErr != nil {
-			msg := redact.SanitizeDisplayString(addErr.Error(), 256)
+			msg := redact.SanitizeDisplayString(redact.TextWithKey(nil, addErr.Error()), 256)
 			rec.Set("status", PortMappingStatusDegraded)
 			rec.Set("last_error", msg)
 			_ = s.app.Save(rec)
@@ -284,7 +284,7 @@ func (s *Service) ObservePortMapping(ctx context.Context, owner string) (*PortMa
 		}
 
 	default:
-		msg := redact.SanitizeDisplayString(wrapUPnPError(getErr).Error(), 256)
+		msg := redact.SanitizeDisplayString(redact.TextWithKey(nil, wrapUPnPError(getErr).Error()), 256)
 		rec.Set("status", PortMappingStatusDegraded)
 		rec.Set("last_error", msg)
 		_ = s.app.Save(rec)

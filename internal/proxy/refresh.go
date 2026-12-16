@@ -13,6 +13,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/notify"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/migrations"
@@ -243,7 +244,7 @@ func (s *Service) recordRefreshFailure(
 	nowStr string,
 	cause error,
 ) (*RefreshResult, error) {
-	errMsg := RedactStringURLsWithKey(s.redactKey, cause.Error())
+	errMsg := redact.TextWithKey(s.redactKey, cause.Error())
 	// S5：按 UTF-8 rune 截断错误信息，避免在多字节字符中间截断。
 	errMsg = truncateRunes(errMsg, 512)
 	newStreak := prevConsecFail + 1

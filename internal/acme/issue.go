@@ -14,6 +14,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
@@ -584,8 +585,10 @@ func parsePrivateKeyPEM(raw string) (crypto.PrivateKey, error) {
 }
 
 func truncateError(msg string, maxLen int) string {
-	if len(msg) <= maxLen {
-		return msg
+	clean := redact.TextWithKey(nil, msg)
+	runes := []rune(clean)
+	if maxLen <= 0 || len(runes) <= maxLen {
+		return clean
 	}
-	return msg[:maxLen]
+	return string(runes[:maxLen])
 }

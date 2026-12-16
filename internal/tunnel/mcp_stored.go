@@ -173,5 +173,5 @@ func sanitizeTunnelError(raw string) string {
 	if s == "" {
 		return ""
 	}
-	return redact.SanitizeDisplayString(redact.StringURLs(s), 256)
+	return redact.SanitizeDisplayString(redact.TextWithKey(nil, s), 256)
 }

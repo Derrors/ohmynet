@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/migrations"
 
@@ -119,7 +120,7 @@ func (s *Service) CreateAccount(ctx context.Context, actor, ip string, in Accoun
 			Action: "acme.account.create",
 			Target: dirURL,
 			Result: audit.ResultError,
-			Detail: map[string]any{"ca": ca, "email": email, "error": err.Error()},
+			Detail: map[string]any{"ca": ca, "email": email, "error": redact.TextWithKey(nil, err.Error())},
 			IP:     ip,
 		})
 		return nil, fmt.Errorf("register ACME account with CA: %w", err)

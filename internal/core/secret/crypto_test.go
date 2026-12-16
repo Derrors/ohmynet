@@ -121,12 +121,46 @@ func TestNoExportedWritableRecordDomainVariables(t *testing.T) {
 		if parseErr != nil {
 			return parseErr
 		}
-		for _, decl := range file.Decls {
-			gen, ok := decl.(*ast.GenDecl)
-			if !ok || gen.Tok != token.VAR {
+		violations = append(violations, checkRecordDomainExportGuard(fset, file)...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk secret package: %v", err)
+	}
+	if len(violations) > 0 {
+		t.Fatalf("found forbidden exported domain declarations:\n%s", strings.Join(violations, "\n"))
+	}
+}
+
+func TestRecordDomainExportGuardCatchesBypassPatterns(t *testing.T) {
+	const src = `package secret
+
+var ExportedDomain = SnapshotDomain()
+func MutableDomain() *RecordDomain { return nil }
+func MutableDomains() []*RecordDomain { return nil }
+func MutableDomainMap() map[string]*RecordDomain { return nil }
+func SafeDomain() RecordDomain { return RecordDomain{} }
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "bad.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse snippet: %v", err)
+	}
+	got := checkRecordDomainExportGuard(fset, file)
+	if len(got) != 4 {
+		t.Fatalf("expected 4 violations (1 exported var + 3 pointer-returning funcs), got %d:\n%s", len(got), strings.Join(got, "\n"))
+	}
+}
+
+func checkRecordDomainExportGuard(fset *token.FileSet, file *ast.File) []string {
+	var violations []string
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			if d.Tok != token.VAR {
 				continue
 			}
-			for _, spec := range gen.Specs {
+			for _, spec := range d.Specs {
 				vs, ok := spec.(*ast.ValueSpec)
 				if !ok {
 					continue
@@ -143,15 +177,38 @@ func TestNoExportedWritableRecordDomainVariables(t *testing.T) {
 					}
 				}
 			}
+		case *ast.FuncDecl:
+			if d.Name == nil || !d.Name.IsExported() || d.Type == nil || d.Type.Results == nil {
+				continue
+			}
+			for _, field := range d.Type.Results.List {
+				if typeReturnsRecordDomainPointer(field.Type) {
+					pos := fset.Position(d.Name.Pos())
+					violations = append(violations, pos.String()+": exported func "+d.Name.Name+" returns a pointer to RecordDomain; return RecordDomain by value instead")
+					break
+				}
+			}
 		}
-		return nil
+	}
+	return violations
+}
+
+func typeReturnsRecordDomainPointer(expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if star, ok := n.(*ast.StarExpr); ok && exprMentionsRecordDomain(star.X) {
+			found = true
+			return false
+		}
+		return true
 	})
-	if err != nil {
-		t.Fatalf("walk secret package: %v", err)
-	}
-	if len(violations) > 0 {
-		t.Fatalf("found forbidden exported domain variables:\n%s", strings.Join(violations, "\n"))
-	}
+	return found
 }
 
 func exprMentionsRecordDomain(expr ast.Expr) bool {

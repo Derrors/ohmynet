@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/netx"
 )
 
@@ -90,8 +91,9 @@ func (e *Engine) RunProbe(ctx context.Context, cfg Settings, settingsWarns []str
 	// 1. 物理出口网卡（main 表排除 TUN）
 	egress, egressErr := e.netMgr.PhysicalEgress()
 	if egressErr != nil {
-		profile.Egress.Error = egressErr.Error()
-		profile.Error = egressErr.Error()
+		cleanErr := redact.TextWithKey(nil, egressErr.Error())
+		profile.Egress.Error = cleanErr
+		profile.Error = cleanErr
 	} else {
 		profile.Egress = EgressReport{
 			Interface:  egress.Interface,
@@ -406,7 +408,7 @@ func (e *Engine) probeDNS(ctx context.Context, upstreams []string, srcV4, srcV6 
 		sysIPs, hijacked, err := e.systemDNSProber(ctx, e.dnsProbeHost)
 		if err != nil {
 			rep.SystemStatus = DNSStatusFailed
-			rep.SystemError = err.Error()
+			rep.SystemError = redact.TextWithKey(nil, err.Error())
 			rep.SystemFakeIPHijacked = false
 		} else {
 			for _, ip := range sysIPs {
