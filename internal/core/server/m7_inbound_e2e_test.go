@@ -445,6 +445,14 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// 经 Reconciler 预览并应用后启动 frpc。
+	tunPreview, err := svcs.Tunnel.PreviewPendingChanges(ctx, adminRes.User.ID, srvDTO.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svcs.Tunnel.ApplyPendingPlan(ctx, adminRes.User.ID, "127.0.0.1", tunPreview.PlanID); err != nil {
+		t.Fatal(err)
+	}
 	// 直到即将启动 frpc 触发 frps 打开 remotePort 前才释放占位监听。
 	frpsRemotePortHolder.Release()
 	if _, err := svcs.Tunnel.StartServer(ctx, adminRes.User.ID, "127.0.0.1", srvDTO.ID); err != nil {

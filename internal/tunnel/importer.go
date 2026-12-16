@@ -252,8 +252,6 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 	}
 
 	var createdSecretIDs []string
-	var createdNewServerID string
-	var createdServerEnabled bool
 
 	createSecret := func(nameHint, value string) (string, error) {
 		val := strings.TrimSpace(value)
@@ -304,6 +302,9 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 	if exactSrv != nil {
 		switch mode {
 		case ConflictSkip:
+			if exactSrv.GetBool("pending_delete") {
+				return nil, fmt.Errorf("%w: target server %q is pending deletion", ErrConflict, exactSrv.GetString("name"))
+			}
 			targetServerID = exactSrv.Id
 			targetServerName = exactSrv.GetString("name")
 			res.ServerID = targetServerID
@@ -570,7 +571,11 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 		plannedVisitors = append(plannedVisitors, pv)
 	}
 
-	// 2. 在单事务中原子写入 server、proxies、visitors 并回填 visitor fallback_to
+	// 2. 在单事务中原子写入 server、proxies、visitors 并回填 visitor fallback_to（全部以待发布状态写入，不直接生效）。
+	unlockTarget := func() {}
+	if targetServerID != "" {
+		unlockTarget = s.lockServer(targetServerID)
+	}
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		if targetServerID == "" {
 			srvCol, err := txApp.FindCollectionByNameOrId(collections.CollectionFRPServers)
@@ -584,6 +589,8 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			srvRec.Set("resolved_ips", "[]")
 			srvRec.Set("resolved_at", "")
 			srvRec.Set("bound_local_ip", "")
+			srvRec.Set("applied", "")
+			srvRec.Set("pending_delete", false)
 			if bundle.server.willDisable {
 				srvRec.Set("last_error", truncateErr(strings.Join(bundle.server.disableReasons, "; ")))
 			} else {
@@ -593,8 +600,6 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 				return err
 			}
 			targetServerID = srvRec.Id
-			createdNewServerID = srvRec.Id
-			createdServerEnabled = srvEnabled
 			res.ServerID = srvRec.Id
 			res.ServerName = targetServerName
 		}
@@ -618,13 +623,15 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			applyProxyFields(pRec, pp.validated, pEnabled)
 			pRec.Set("boot_status", "offline")
 			pRec.Set("owned_by", "")
+			pRec.Set("applied", "")
+			pRec.Set("pending_delete", false)
 			if pp.item.willDisable {
 				pRec.Set("last_error", truncateErr(strings.Join(pp.item.disableReasons, "; ")))
 				res.ProxiesDisabled++
 			} else {
 				pRec.Set("last_error", "")
 			}
-			// 若与同服务器现有代理发生端口/域名冲突，导入自动降级为禁用而不丢记录（§6 不覆盖且不损坏）
+			// 若与同服务器现有代理发生端口/域名冲突，导入自动降级为禁用而不丢记录（不覆盖且不损坏）
 			if pEnabled {
 				if cerr := checkProxyConflicts(txApp, pRec); cerr != nil {
 					pRec.Set("enabled", false)
@@ -672,6 +679,8 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			vRec.Set("server", targetServerID)
 			vEnabled := !pv.item.willDisable
 			applyVisitorFields(vRec, pv.validated, vEnabled)
+			vRec.Set("applied", "")
+			vRec.Set("pending_delete", false)
 			if pv.item.willDisable {
 				res.VisitorsDisabled++
 			} else if cerr := checkVisitorConflicts(txApp, vRec); cerr != nil {
@@ -711,16 +720,11 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 		_ = createdVisitorRecs
 		return nil
 	}); err != nil {
+		unlockTarget()
 		rollbackSecrets()
 		return nil, err
 	}
-
-	// 若新建了启用状态的服务器，立即按 Q4 执行 5s 解析与 TUN 排除同步
-	if createdNewServerID != "" && createdServerEnabled {
-		_ = s.refreshSingleServerByID(ctx, createdNewServerID, nil)
-	} else if targetServerID != "" && s.engine.IsRunning(targetServerID) && (res.ProxiesCreated+res.ProxiesRenamed+res.VisitorsCreated+res.VisitorsRenamed) > 0 {
-		s.engine.RequestReload(targetServerID)
-	}
+	unlockTarget()
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,

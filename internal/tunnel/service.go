@@ -17,16 +17,17 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/collections"
+	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
 
-	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
@@ -63,9 +64,10 @@ type ServiceConfig struct {
 	DataRootDir                 string
 	NetMgr                      *netx.Manager
 	Secrets                     SecretStore
+	Snapshots                   snapshot.Store
 	MihomoManaged               ManagedSyncer
 	AgentProvider               AgentProvider
-	Reconciler                  *reconcile.Executor // 可选：提供时将 tunnel 注册为 reconcile.StepApplier（M3d D2，仅处理 owned 对象）
+	Reconciler                  *reconcile.Executor
 	Audit                       audit.Recorder
 	UserLookup                  streamguard.UserLookupFunc
 	Logger                      *slog.Logger
@@ -94,12 +96,15 @@ type Service struct {
 	dataDir         string
 	netMgr          *netx.Manager
 	secrets         SecretStore
+	snapshots       snapshot.Store
+	reconciler      *reconcile.Executor
 	mihomoManaged   ManagedSyncer
 	agentProviderMu sync.RWMutex
 	agentProvider   AgentProvider
 	audit           audit.Recorder
 	logger          *slog.Logger
 	engine          *frpengine.Engine
+	plans           *planstore.Store[*pendingTunnelPlan]
 	resolveTimeout  time.Duration
 	resolveInterval time.Duration
 	resolveHostFn   func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -126,6 +131,12 @@ type Service struct {
 	// lastTargetIP 记录每个服务器最近一次选定的目标 IP，在多 A/AAAA 顺序轮转时保持目标稳定，避免无谓重启。
 	targetIPMu   sync.RWMutex
 	lastTargetIP map[string]netip.Addr
+
+	testHooksMu                 sync.RWMutex
+	beforeManualApplyLockHook   func(serverID string)
+	afterManualApplyDBHook      func(serverID string)
+	beforeManualApplyReloadHook func(serverID string) error
+	beforeOwnedUpsertLockHook   func(serverID string)
 }
 
 // ServerStatusSummary 描述单个 FrpServer 的只读运行状态摘要（供 netdiag M6a D10/§6 读取，绝不触发新连接）。
@@ -188,6 +199,12 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if cfg.NetMgr == nil {
 		return nil, errors.New("tunnel service requires netx manager")
 	}
+	if cfg.Reconciler == nil {
+		return nil, errors.New("tunnel service requires reconciler")
+	}
+	if cfg.Snapshots == nil {
+		return nil, errors.New("tunnel service requires snapshot store")
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -213,14 +230,22 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		userLookup = auth.NewUserTokenKeyLookup(app)
 	}
 	svc := &Service{
-		app:             app,
-		dataDir:         tunnelDataDir,
-		netMgr:          cfg.NetMgr,
-		secrets:         cfg.Secrets,
-		mihomoManaged:   cfg.MihomoManaged,
-		agentProvider:   cfg.AgentProvider,
-		audit:           cfg.Audit,
-		logger:          logger,
+		app:           app,
+		dataDir:       tunnelDataDir,
+		netMgr:        cfg.NetMgr,
+		secrets:       cfg.Secrets,
+		snapshots:     cfg.Snapshots,
+		reconciler:    cfg.Reconciler,
+		mihomoManaged: cfg.MihomoManaged,
+		agentProvider: cfg.AgentProvider,
+		audit:         cfg.Audit,
+		logger:        logger,
+		plans: planstore.New[*pendingTunnelPlan](planstore.Config[*pendingTunnelPlan]{
+			TTL:           tunnelPlanTTL,
+			MaxEntries:    tunnelPlanMaxEntries,
+			MaxPerScope:   tunnelPlanMaxPerScope,
+			MaxTotalBytes: tunnelPlanMaxTotalBytes,
+		}),
 		resolveTimeout:  resolveTimeout,
 		resolveInterval: resolveInterval,
 		resolveHostFn:   cfg.ResolveHostFunc,
@@ -257,10 +282,8 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		return nil, fmt.Errorf("init frp engine: %w", err)
 	}
 	svc.engine = eng
-	if cfg.Reconciler != nil {
-		if err := cfg.Reconciler.Register(svc); err != nil {
-			return nil, fmt.Errorf("register %s module in reconciler: %w", ModuleName, err)
-		}
+	if err := cfg.Reconciler.Register(svc); err != nil {
+		return nil, fmt.Errorf("register %s module in reconciler: %w", ModuleName, err)
 	}
 	return svc, nil
 }
@@ -285,7 +308,8 @@ func (s *Service) Engine() *frpengine.Engine {
 // 密钥引用检查（M3a S13 / M3b §2 & Q3 #3）与密文更新通知
 // -----------------------------------------------------------------------------
 
-// FindSecretReferences 检查指定密钥 ID 是否正被任何 frp_servers、frp_proxies 或 frp_visitors 引用。
+// FindSecretReferences 检查指定密钥 ID 是否正被任何 frp_servers、frp_proxies 或 frp_visitors
+// 的期望配置或已发布（applied）配置引用，确保仍被运行中配置依赖的密钥不可删除。
 // 覆盖全部 7 个凭据引用字段：
 //   - frp_servers: auth_secret, tls_client_key
 //   - frp_proxies: secret_key, http_password, plugin_password, plugin_tls_key
@@ -299,40 +323,50 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 
 	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers); err == nil {
 		var recs []*core.Record
-		if err := s.app.RecordQuery(col).
-			Where(dbx.Or(
-				dbx.HashExp{"auth_secret": cleanID},
-				dbx.HashExp{"tls_client_key": cleanID},
-			)).
-			All(&recs); err != nil {
+		if err := s.app.RecordQuery(col).All(&recs); err != nil {
 			return nil, err
 		}
 		for _, r := range recs {
-			if r.GetString("auth_secret") == cleanID {
+			if strings.TrimSpace(r.GetString("auth_secret")) == cleanID {
 				refs = append(refs, fmt.Sprintf("frp_server:%s(%s).auth_secret", r.Id, r.GetString("name")))
 			}
-			if r.GetString("tls_client_key") == cleanID {
+			if strings.TrimSpace(r.GetString("tls_client_key")) == cleanID {
 				refs = append(refs, fmt.Sprintf("frp_server:%s(%s).tls_client_key", r.Id, r.GetString("name")))
+			}
+			if ap := decodeAppliedServer(r); ap != nil {
+				if ap.AuthSecret == cleanID {
+					refs = append(refs, fmt.Sprintf("frp_server:%s(%s).applied.auth_secret", r.Id, ap.Name))
+				}
+				if ap.TLSClientKey == cleanID {
+					refs = append(refs, fmt.Sprintf("frp_server:%s(%s).applied.tls_client_key", r.Id, ap.Name))
+				}
 			}
 		}
 	}
 
 	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPProxies); err == nil {
 		var recs []*core.Record
-		if err := s.app.RecordQuery(col).
-			Where(dbx.Or(
-				dbx.HashExp{"secret_key": cleanID},
-				dbx.HashExp{"http_password": cleanID},
-				dbx.HashExp{"plugin_password": cleanID},
-				dbx.HashExp{"plugin_tls_key": cleanID},
-			)).
-			All(&recs); err != nil {
+		if err := s.app.RecordQuery(col).All(&recs); err != nil {
 			return nil, err
 		}
 		for _, r := range recs {
 			for _, field := range []string{"secret_key", "http_password", "plugin_password", "plugin_tls_key"} {
-				if r.GetString(field) == cleanID {
+				if strings.TrimSpace(r.GetString(field)) == cleanID {
 					refs = append(refs, fmt.Sprintf("frp_proxy:%s(%s).%s", r.Id, r.GetString("name"), field))
+				}
+			}
+			if ap := decodeAppliedProxy(r); ap != nil {
+				if ap.SecretKey == cleanID {
+					refs = append(refs, fmt.Sprintf("frp_proxy:%s(%s).applied.secret_key", r.Id, ap.Name))
+				}
+				if ap.HTTPPassword == cleanID {
+					refs = append(refs, fmt.Sprintf("frp_proxy:%s(%s).applied.http_password", r.Id, ap.Name))
+				}
+				if ap.PluginPassword == cleanID {
+					refs = append(refs, fmt.Sprintf("frp_proxy:%s(%s).applied.plugin_password", r.Id, ap.Name))
+				}
+				if ap.PluginTLSKey == cleanID {
+					refs = append(refs, fmt.Sprintf("frp_proxy:%s(%s).applied.plugin_tls_key", r.Id, ap.Name))
 				}
 			}
 		}
@@ -340,20 +374,23 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 
 	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPVisitors); err == nil {
 		var recs []*core.Record
-		if err := s.app.RecordQuery(col).
-			Where(dbx.HashExp{"secret_key": cleanID}).
-			All(&recs); err != nil {
+		if err := s.app.RecordQuery(col).All(&recs); err != nil {
 			return nil, err
 		}
 		for _, r := range recs {
-			refs = append(refs, fmt.Sprintf("frp_visitor:%s(%s).secret_key", r.Id, r.GetString("name")))
+			if strings.TrimSpace(r.GetString("secret_key")) == cleanID {
+				refs = append(refs, fmt.Sprintf("frp_visitor:%s(%s).secret_key", r.Id, r.GetString("name")))
+			}
+			if ap := decodeAppliedVisitor(r); ap != nil && ap.SecretKey == cleanID {
+				refs = append(refs, fmt.Sprintf("frp_visitor:%s(%s).applied.secret_key", r.Id, ap.Name))
+			}
 		}
 	}
 
 	return refs, nil
 }
 
-// NotifySecretChanged 在密钥库轮换某条 frp 密钥后，通知引用它的运行中 frpc 重新加载或重启。
+// NotifySecretChanged 在密钥库轮换某条 frp 密钥后，通知已发布配置（applied）中引用该密钥的运行中 frpc 重新加载或重启。
 func (s *Service) NotifySecretChanged(secretID string) {
 	cleanID := strings.TrimSpace(secretID)
 	if cleanID == "" {
@@ -364,36 +401,32 @@ func (s *Service) NotifySecretChanged(secretID string) {
 
 	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers); err == nil {
 		var recs []*core.Record
-		if err := s.app.RecordQuery(col).
-			Where(dbx.Or(dbx.HashExp{"auth_secret": cleanID}, dbx.HashExp{"tls_client_key": cleanID})).
-			All(&recs); err == nil {
+		if err := s.app.RecordQuery(col).All(&recs); err == nil {
 			for _, r := range recs {
-				restartServers[r.Id] = struct{}{}
+				if ap := decodeAppliedServer(r); ap != nil && (ap.AuthSecret == cleanID || ap.TLSClientKey == cleanID) {
+					restartServers[r.Id] = struct{}{}
+				}
 			}
 		}
 	}
 	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPProxies); err == nil {
 		var recs []*core.Record
-		if err := s.app.RecordQuery(col).
-			Where(dbx.Or(
-				dbx.HashExp{"secret_key": cleanID},
-				dbx.HashExp{"http_password": cleanID},
-				dbx.HashExp{"plugin_password": cleanID},
-				dbx.HashExp{"plugin_tls_key": cleanID},
-			)).
-			All(&recs); err == nil {
+		if err := s.app.RecordQuery(col).All(&recs); err == nil {
 			for _, r := range recs {
-				reloadServers[r.GetString("server")] = struct{}{}
+				if ap := decodeAppliedProxy(r); ap != nil &&
+					(ap.SecretKey == cleanID || ap.HTTPPassword == cleanID || ap.PluginPassword == cleanID || ap.PluginTLSKey == cleanID) {
+					reloadServers[r.GetString("server")] = struct{}{}
+				}
 			}
 		}
 	}
 	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPVisitors); err == nil {
 		var recs []*core.Record
-		if err := s.app.RecordQuery(col).
-			Where(dbx.HashExp{"secret_key": cleanID}).
-			All(&recs); err == nil {
+		if err := s.app.RecordQuery(col).All(&recs); err == nil {
 			for _, r := range recs {
-				reloadServers[r.GetString("server")] = struct{}{}
+				if ap := decodeAppliedVisitor(r); ap != nil && ap.SecretKey == cleanID {
+					reloadServers[r.GetString("server")] = struct{}{}
+				}
 			}
 		}
 	}
@@ -559,11 +592,20 @@ func collectServerSecretIDs(srv *core.Record, proxies, visitors []*core.Record) 
 		srv.GetString("auth_secret"),
 		srv.GetString("tls_client_key"),
 	}
+	if ap := decodeAppliedServer(srv); ap != nil {
+		ids = append(ids, ap.AuthSecret, ap.TLSClientKey)
+	}
 	for _, p := range proxies {
 		ids = append(ids, proxySecretIDs(p)...)
+		if ap := decodeAppliedProxy(p); ap != nil {
+			ids = append(ids, ap.SecretKey, ap.HTTPPassword, ap.PluginPassword, ap.PluginTLSKey)
+		}
 	}
 	for _, v := range visitors {
 		ids = append(ids, v.GetString("secret_key"))
+		if ap := decodeAppliedVisitor(v); ap != nil {
+			ids = append(ids, ap.SecretKey)
+		}
 	}
 	return dedupeNonEmpty(ids)
 }

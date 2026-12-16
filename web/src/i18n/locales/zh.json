@@ -2090,6 +2090,59 @@
       "wireBytesBadge": "含加密/压缩线缆字节",
       "loadError": "加载隧道入站流量失败",
       "loadFailedShort": "加载失败"
+    },
+    "pending": {
+      "banner": "当前有 {{count}} 项待发布的 frp 配置变更，预览并应用后才会生效到运行中的 frpc。",
+      "previewAndApply": "预览并应用",
+      "discard": "放弃更改",
+      "discardTitle": "确认放弃待发布变更",
+      "discardDesc": "确定要放弃全部待发布的手动配置修改吗？尚未发布的新建项将被删除，已发布项将恢复为当前生效配置（受管 Exposure 代理不受影响）。",
+      "discardSuccess": "已放弃待发布变更（恢复 {{restored}} 项，移除 {{deleted}} 项）",
+      "serverBadge": "{{count}} 项待发布",
+      "badges": {
+        "create": "待新增",
+        "update": "待更新",
+        "delete": "待删除"
+      }
+    },
+    "plan": {
+      "title": "预览 frp 配置变更计划",
+      "description": "确认下方逐项差异后再应用到运行中的 frpc 实例；应用失败将自动回滚至变更前状态。",
+      "driftedTitle": "配置已在预览后发生变化",
+      "driftedBody": "待发布的期望配置或已发布状态与本次预览不一致，请重新预览确认最新差异后再应用。",
+      "repreview": "重新预览",
+      "confirmApply": "确认应用",
+      "applying": "正在应用...",
+      "expiresAt": "计划有效期至",
+      "noop": "当前没有待发布的 frp 配置变更。",
+      "applySuccess": "已成功应用 {{count}} 台服务器的 frp 配置变更",
+      "kinds": {
+        "server": "服务器",
+        "proxy": "代理",
+        "visitor": "访问者"
+      },
+      "actions": {
+        "create": "新增",
+        "update": "修改",
+        "delete": "删除",
+        "enable": "启用",
+        "disable": "停用",
+        "noop": "无变更"
+      }
+    },
+    "snapshots": {
+      "tab": "快照",
+      "empty": "该服务器尚未生成配置快照，首次应用发布后将自动保存。",
+      "time": "时间",
+      "summary": "摘要",
+      "note": "备注",
+      "actor": "操作者",
+      "counts": "{{proxies}} 代理 / {{visitors}} 访问者",
+      "deletedMarker": "删除快照",
+      "rollback": "回滚至此快照",
+      "rollbackTitle": "确认载入快照配置",
+      "rollbackDesc": "将把快照 {{hash}} 的手动配置载入期望状态（不立即生效，不影响受管 Exposure 代理），随后请通过「预览并应用」确认发布。",
+      "rollbackSuccess": "已将快照载入期望配置（{{count}} 项待发布），请预览并应用。"
     }
   },
   "agents": {

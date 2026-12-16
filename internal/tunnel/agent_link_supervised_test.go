@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/collections"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
@@ -46,8 +47,10 @@ func TestOnAgentFRPSConfigAppliedStartsSupervisedForUnsupervisedErrorServer(t *t
 		DataRootDir:         env.dataRoot,
 		NetMgr:              env.netMgr,
 		Secrets:             env.secretSvc,
+		Snapshots:           env.snapshotSvc,
 		MihomoManaged:       env.managedSvc,
 		AgentProvider:       prov,
+		Reconciler:          reconcile.NewExecutor(env.auditSvc),
 		Audit:               env.auditSvc,
 		EngineClock:         clk,
 		ResolveTimeout:      time.Second,
@@ -77,6 +80,7 @@ func TestOnAgentFRPSConfigAppliedStartsSupervisedForUnsupervisedErrorServer(t *t
 	if err != nil {
 		t.Fatalf("CreateServer failed: %v", err)
 	}
+	publishTunnelChanges(t, tunSvc, srv.ID)
 
 	// 将服务器置为 status=error 且不处于运行/监管中，模拟历史失败后等待 agent 同步经 StartSupervised 拉起。
 	rec, err := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID)

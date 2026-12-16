@@ -12,7 +12,7 @@
 
 - **Service（内网服务）**：描述家庭局域网中的一个应用，包括上游协议（`http` / `https`）、内网主机或 IP（如 `192.168.1.50`）、端口（如 `8080`）、是否跳过自签名上游 TLS 校验以及可选关联的设备。修改 `Service` 不会静默改动现网，而是把已生效的 `Exposure` 标为 `pending` 并提示重新预览应用。
 - **Exposure（服务暴露）**：将一个 `Service` 暴露到一个精确域名（如 `app.example.com`，不支持通配符），并管理其生命周期（预览 → 异步 Apply → 健康检查 → 禁用/启用 → 删除）。
-- **所有者保护（`owned_by`）**：由 Exposure 自动创建的 DNS 记录、独立 IP 来源、ACME 证书、ingress 路由、frp 代理与 UPnP 端口映射均带有 `owned_by = exposure:<id>` 标记，在各自子页面以**只读**展示并附带跳转链接，防止手动误改。
+- **所有者保护（`owned_by`）**：由 Exposure 自动创建的 DNS 记录、独立 IP 来源、ACME 证书、ingress 路由、frp 代理与 UPnP 端口映射均带有 `owned_by = exposure:<id>` 标记，在各自子页面以**只读**展示并附带跳转链接，防止手动误改。Exposure 对 frp 代理的写入与手动 frp 配置的 Reconciler 流程完全隔离（详见 [docs/tunnel.md](tunnel.md)），不会顺带发布或覆盖未提交的手动 frp 变更。
 
 ### 1.2 五种暴露策略的原理与适用条件
 

@@ -33,11 +33,18 @@ func (s *Service) ListVisitors(_ context.Context, serverID string) ([]VisitorDTO
 	return out, nil
 }
 
-// CreateVisitor 在指定服务器下新建一条访问者。
+// CreateVisitor 在指定服务器下新建一条访问者期望配置（不立即生效，需经预览与应用发布）。
 func (s *Service) CreateVisitor(ctx context.Context, actor, ip, serverID string, in VisitorInput) (*VisitorDTO, error) {
-	srv, err := s.findServerRecord(serverID)
+	cleanSrvID := strings.TrimSpace(serverID)
+	unlock := s.lockServer(cleanSrvID)
+	srv, err := s.findServerRecord(cleanSrvID)
 	if err != nil {
+		unlock()
 		return nil, err
+	}
+	if srv.GetBool("pending_delete") {
+		unlock()
+		return nil, fmt.Errorf("%w: server %q is pending deletion", ErrConflict, srv.GetString("name"))
 	}
 	enabled := true
 	if in.Enabled != nil {
@@ -45,16 +52,20 @@ func (s *Service) CreateVisitor(ctx context.Context, actor, ip, serverID string,
 	}
 	norm, err := s.validateVisitorInput(ctx, srv.Id, "", in, enabled)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
 
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPVisitors)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
 	rec := core.NewRecord(col)
 	rec.Set("server", srv.Id)
 	applyVisitorFields(rec, norm, enabled)
+	rec.Set("applied", "")
+	rec.Set("pending_delete", false)
 
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		if err := ensureUniqueVisitorNameTx(txApp, srv.Id, norm.Name, ""); err != nil {
@@ -65,12 +76,10 @@ func (s *Service) CreateVisitor(ctx context.Context, actor, ip, serverID string,
 		}
 		return txApp.Save(rec)
 	}); err != nil {
+		unlock()
 		return nil, mapSaveError(err, "visitor name already exists on this server")
 	}
-
-	if s.engine.IsRunning(srv.Id) {
-		s.engine.RequestReload(srv.Id)
-	}
+	unlock()
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
@@ -89,24 +98,42 @@ func (s *Service) CreateVisitor(ctx context.Context, actor, ip, serverID string,
 	return &dto, nil
 }
 
-// UpdateVisitor 更新单条访问者配置。
+// UpdateVisitor 更新单条访问者期望配置（不立即热加载；清理不再被期望或 applied 引用的旧密钥）。
 func (s *Service) UpdateVisitor(ctx context.Context, actor, ip, id string, in VisitorInput) (*VisitorDTO, error) {
-	rec, err := s.findVisitorRecord(id)
+	initialRec, err := s.findVisitorRecord(id)
 	if err != nil {
 		return nil, err
 	}
-	serverID := rec.GetString("server")
+	serverID := initialRec.GetString("server")
+	unlock := s.lockServer(serverID)
+
+	rec, err := s.findVisitorRecord(id)
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	if rec.GetBool("pending_delete") {
+		unlock()
+		return nil, fmt.Errorf("%w: visitor %q is pending deletion", ErrConflict, rec.GetString("name"))
+	}
+	if srv, serr := s.findServerRecord(serverID); serr == nil && srv.GetBool("pending_delete") {
+		unlock()
+		return nil, fmt.Errorf("%w: server %q is pending deletion", ErrConflict, srv.GetString("name"))
+	}
+
 	enabled := rec.GetBool("enabled")
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
 	norm, err := s.validateVisitorInput(ctx, serverID, rec.Id, in, enabled)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
 
 	oldSecret := strings.TrimSpace(rec.GetString("secret_key"))
 	applyVisitorFields(rec, norm, enabled)
+	visCols := visitorConfigCols(desiredVisitorConfigFromRecord(rec))
 
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		if err := ensureUniqueVisitorNameTx(txApp, serverID, norm.Name, rec.Id); err != nil {
@@ -115,17 +142,18 @@ func (s *Service) UpdateVisitor(ctx context.Context, actor, ip, id string, in Vi
 		if err := checkVisitorConflicts(txApp, rec); err != nil {
 			return err
 		}
-		return txApp.Save(rec)
+		return applyVisitorColsTx(txApp, rec.Id, visCols)
 	}); err != nil {
+		unlock()
 		return nil, mapSaveError(err, "visitor name already exists on this server")
 	}
+	if reloaded, rerr := s.findVisitorRecord(rec.Id); rerr == nil {
+		rec = reloaded
+	}
+	unlock()
 
 	if oldSecret != "" && oldSecret != strings.TrimSpace(rec.GetString("secret_key")) {
 		s.cleanupUnreferencedSecrets(ctx, actor, ip, []string{oldSecret})
-	}
-
-	if s.engine.IsRunning(serverID) {
-		s.engine.RequestReload(serverID)
 	}
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
@@ -145,25 +173,40 @@ func (s *Service) UpdateVisitor(ctx context.Context, actor, ip, id string, in Vi
 	return &dto, nil
 }
 
-// DeleteVisitor 删除单条访问者并级联清理不再被引用的关联密钥。
+// DeleteVisitor 删除单条访问者：从未发布的行直接物理删除；已发布的行仅标记 pending_delete，发布后物理删除。
 func (s *Service) DeleteVisitor(ctx context.Context, actor, ip, id string) error {
-	rec, err := s.findVisitorRecord(id)
+	initialRec, err := s.findVisitorRecord(id)
 	if err != nil {
 		return err
 	}
-	serverID := rec.GetString("server")
+	serverID := initialRec.GetString("server")
+	unlock := s.lockServer(serverID)
+
+	rec, err := s.findVisitorRecord(id)
+	if err != nil {
+		unlock()
+		return err
+	}
 	name := rec.GetString("name")
 	secID := strings.TrimSpace(rec.GetString("secret_key"))
 
-	if err := s.app.Delete(rec); err != nil {
-		return fmt.Errorf("delete frp visitor: %w", err)
-	}
-	if secID != "" {
-		s.cleanupUnreferencedSecrets(ctx, actor, ip, []string{secID})
-	}
-
-	if s.engine.IsRunning(serverID) {
-		s.engine.RequestReload(serverID)
+	mode := "pending_delete"
+	if decodeAppliedVisitor(rec) == nil {
+		mode = "immediate"
+		if err := s.app.Delete(rec); err != nil {
+			unlock()
+			return fmt.Errorf("delete frp visitor: %w", err)
+		}
+		unlock()
+		if secID != "" {
+			s.cleanupUnreferencedSecrets(ctx, actor, ip, []string{secID})
+		}
+	} else {
+		if err := applyVisitorColsTx(s.app, rec.Id, map[string]any{"pending_delete": true}); err != nil {
+			unlock()
+			return fmt.Errorf("mark frp visitor pending_delete: %w", err)
+		}
+		unlock()
 	}
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
@@ -174,27 +217,61 @@ func (s *Service) DeleteVisitor(ctx context.Context, actor, ip, id string) error
 		Detail: map[string]any{
 			"server_id": serverID,
 			"name":      name,
+			"mode":      mode,
 		},
 		IP: ip,
 	})
 	return nil
 }
 
-// BatchSetVisitorsEnabled 批量启用或禁用访问者（全事务校验端口冲突与 Q1 限制）。
+// BatchSetVisitorsEnabled 批量启用或禁用访问者的期望状态（不立即热加载，全事务校验冲突）。
 func (s *Service) BatchSetVisitorsEnabled(ctx context.Context, actor, ip string, in BatchEnableInput) (*BatchEnableResult, error) {
 	ids := dedupeNonEmpty(in.IDs)
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("%w: ids is required", ErrInvalidInput)
 	}
 
-	affectedServers := make(map[string]struct{})
-	updated := 0
+	serverSet := make(map[string]struct{})
+	for _, id := range ids {
+		rec, err := s.findVisitorRecord(id)
+		if err != nil {
+			return nil, fmt.Errorf("%w: visitor %s", ErrNotFound, id)
+		}
+		serverSet[rec.GetString("server")] = struct{}{}
+	}
+	lockedServers := make([]string, 0, len(serverSet))
+	for sid := range serverSet {
+		lockedServers = append(lockedServers, sid)
+	}
+	for i := 0; i < len(lockedServers); i++ {
+		for j := i + 1; j < len(lockedServers); j++ {
+			if lockedServers[j] < lockedServers[i] {
+				lockedServers[i], lockedServers[j] = lockedServers[j], lockedServers[i]
+			}
+		}
+	}
+	unlocks := make([]func(), 0, len(lockedServers))
+	for _, sid := range lockedServers {
+		unlocks = append(unlocks, s.lockServer(sid))
+	}
+	defer func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}()
 
+	updated := 0
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		for _, id := range ids {
 			rec, err := txApp.FindRecordById(collections.CollectionFRPVisitors, id)
 			if err != nil {
 				return fmt.Errorf("%w: visitor %s", ErrNotFound, id)
+			}
+			if rec.GetBool("pending_delete") {
+				return fmt.Errorf("%w: visitor %q is pending deletion", ErrConflict, rec.GetString("name"))
+			}
+			if srv, serr := txApp.FindRecordById(collections.CollectionFRPServers, rec.GetString("server")); serr == nil && srv.GetBool("pending_delete") {
+				return fmt.Errorf("%w: server %q is pending deletion", ErrConflict, srv.GetString("name"))
 			}
 			if in.Enabled {
 				if reason := visitorUnsupportedReason(rec.GetString("visitor_type"), rec.GetString("bind_addr")); reason != "" {
@@ -208,21 +285,14 @@ func (s *Service) BatchSetVisitorsEnabled(ctx context.Context, actor, ip string,
 			if err := checkVisitorConflicts(txApp, rec); err != nil {
 				return err
 			}
-			if err := txApp.Save(rec); err != nil {
+			if err := applyVisitorColsTx(txApp, rec.Id, map[string]any{"enabled": in.Enabled}); err != nil {
 				return err
 			}
-			affectedServers[rec.GetString("server")] = struct{}{}
 			updated++
 		}
 		return nil
 	}); err != nil {
 		return nil, err
-	}
-
-	for srvID := range affectedServers {
-		if s.engine.IsRunning(srvID) {
-			s.engine.RequestReload(srvID)
-		}
 	}
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
@@ -296,7 +366,7 @@ func (s *Service) validateVisitorInputCore(ctx context.Context, serverID, selfID
 			return out, fmt.Errorf("%w: visitor cannot fallback to itself", ErrInvalidInput)
 		}
 		target, err := s.findVisitorRecord(out.FallbackTo)
-		if err != nil || target.GetString("server") != serverID {
+		if err != nil || target.GetString("server") != serverID || target.GetBool("pending_delete") {
 			return out, fmt.Errorf("%w: fallback_to must reference a visitor on the same server", ErrInvalidInput)
 		}
 	}
@@ -382,6 +452,8 @@ func (s *Service) recordToVisitorDTO(r *core.Record) VisitorDTO {
 		Transport:         decodeJSONMap(r, "transport"),
 		Description:       r.GetString("description"),
 		Enabled:           r.GetBool("enabled"),
+		Published:         decodeAppliedVisitor(r) != nil,
+		PendingAction:     visitorPendingAction(r),
 		UnsupportedReason: visitorUnsupportedReason(r.GetString("visitor_type"), r.GetString("bind_addr")),
 		Created:           r.GetString("created"),
 		Updated:           r.GetString("updated"),

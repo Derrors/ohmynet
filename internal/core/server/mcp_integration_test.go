@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -558,6 +559,8 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	fsRec.Set("enabled", false)
 	fsRec.Set("status", "error")
 	fsRec.Set("last_error", "dial https://admin:"+secretCanaries[0]+"@198.51.100.20:7000/auth?token="+secretCanaries[0]+" failed")
+	fsRec.Set("applied", fmt.Sprintf(`{"name":"vps-hk","server_addr":"198.51.100.20","server_port":7000,"auth_method":"token","auth_secret":%q,"auth_config":{},"transport":{"protocol":"tcp"},"log_config":{"level":"info","max_days":3},"metadatas":{},"enabled":false,"auto_start":false}`, frpSecID))
+	fsRec.Set("pending_delete", false)
 	if err := app.Save(fsRec); err != nil {
 		t.Fatalf("seed frp_server: %v", err)
 	}
@@ -571,6 +574,8 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	fpRec.Set("custom_domains", `["nas.example.com"]`)
 	fpRec.Set("enabled", true)
 	fpRec.Set("boot_status", "online")
+	fpRec.Set("applied", `{"name":"nas-https","proxy_type":"https","local_ip":"127.0.0.1","local_port":18443,"remote_port":0,"custom_domains":["nas.example.com"],"transport":{},"plugin":{},"allow_users":[],"health_check":{},"options":{},"enabled":true}`)
+	fpRec.Set("pending_delete", false)
 	if err := app.Save(fpRec); err != nil {
 		t.Fatalf("seed frp_proxy: %v", err)
 	}

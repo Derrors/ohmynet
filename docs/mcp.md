@@ -154,7 +154,7 @@ ohmynet mcp [--server URL] [--token-file PATH]
 |---|---|---|---|
 | `list_exposures` | `status`（`all` \| `active` \| `degraded` \| `pending` \| `disabled` \| `draft` \| `error`，默认 `all`）；`limit`（`1–500`，默认 `50`） | 列出已存储服务暴露（域名、策略、`resolved_strategy`、状态与访客 URL）；不触发健康刷新 | `exposures` 集合 |
 | `get_exposure` | `exposure_id`（**必填**） | 获取单条已存储暴露及其 `status_detail`（证书、入口、隧道、DNS、端口映射、mihomo 组件状态）；不发 SOAP 请求 | `exposures` 集合 |
-| `get_tunnel_status` | 无 | 获取已存储 `frp` 服务器与代理连接状态及脱敏后的近期错误（不含 token 与配置导出） | `tunnel` 运行状态 |
+| `get_tunnel_status` | 无 | 获取已发布（`applied`）`frp` 服务器与代理连接状态、脱敏后的近期错误及待发布变更标记（`published`、`pending_action`、`has_pending_changes`、`pending_changes_count`；不暴露未发布草稿为在线配置，不含 token 与配置导出） | `tunnel` 已发布状态与运行状态 |
 
 ### 5.6 `audit`（审计日志）
 

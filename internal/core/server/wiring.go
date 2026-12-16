@@ -233,6 +233,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		DataRootDir:   dataRootDir,
 		NetMgr:        netMgr,
 		Secrets:       secretSvc,
+		Snapshots:     snapshotSvc,
 		MihomoManaged: mihomoManagedSvc,
 		Reconciler:    reconciler,
 		Audit:         auditSvc,

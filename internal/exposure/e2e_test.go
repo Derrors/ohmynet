@@ -316,6 +316,7 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 		DataRootDir:         rootDir,
 		NetMgr:              netMgr,
 		Secrets:             secSvc,
+		Snapshots:           snapSvc,
 		AgentProvider:       &e2eTunnelAgentAdapter{svc: agentSvc},
 		Reconciler:          reconciler,
 		Audit:               auditSvc,
@@ -380,6 +381,13 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 	})
 	if err != nil {
 		t.Fatalf("CreateServer linked to agent: %v", err)
+	}
+	tunPlan, err := tunnelSvc.PreviewPendingChanges(ctx, "admin", frpSrv.ID)
+	if err != nil {
+		t.Fatalf("PreviewPendingChanges: %v", err)
+	}
+	if _, err := tunnelSvc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", tunPlan.PlanID); err != nil {
+		t.Fatalf("ApplyPendingPlan: %v", err)
 	}
 	if _, err := tunnelSvc.StartServer(ctx, "admin", "127.0.0.1", frpSrv.ID); err != nil {
 		t.Fatalf("StartServer: %v", err)

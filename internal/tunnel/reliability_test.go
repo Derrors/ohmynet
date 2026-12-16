@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/collections"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
@@ -112,7 +113,9 @@ func TestRotatingMultiADNSOrderDoesNotRestartFRPC(t *testing.T) {
 		DataRootDir:         env.dataRoot,
 		NetMgr:              env.netMgr,
 		Secrets:             env.secretSvc,
+		Snapshots:           env.snapshotSvc,
 		MihomoManaged:       env.managedSvc,
+		Reconciler:          reconcile.NewExecutor(env.auditSvc),
 		Audit:               env.auditSvc,
 		ResolveTimeout:      2 * time.Second,
 		ResolveInterval:     time.Hour,
@@ -161,6 +164,11 @@ func TestRotatingMultiADNSOrderDoesNotRestartFRPC(t *testing.T) {
 		Transport:  frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: &tlsOff}},
 		Enabled:    &enabled,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishTunnelChanges(t, tunSvc, srv.ID)
+	srv, err = tunSvc.GetServer(ctx, srv.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +244,9 @@ func TestDeleteServerRemovesMaterializedCertFilesAndCleansOrphans(t *testing.T) 
 		DataRootDir:         env.dataRoot,
 		NetMgr:              env.netMgr,
 		Secrets:             env.secretSvc,
+		Snapshots:           env.snapshotSvc,
 		MihomoManaged:       env.managedSvc,
+		Reconciler:          reconcile.NewExecutor(env.auditSvc),
 		Audit:               env.auditSvc,
 		ResolveTimeout:      2 * time.Second,
 		ResolveInterval:     time.Hour,
@@ -289,6 +299,7 @@ func TestDeleteServerRemovesMaterializedCertFilesAndCleansOrphans(t *testing.T) 
 	}); err != nil {
 		t.Fatal(err)
 	}
+	publishTunnelChanges(t, tunSvc, srv.ID)
 
 	// 启动一次使 frpengine 将 TLS 私钥与插件私钥落盘到 <dataRoot>/tunnel/frpc/<srv.ID>/
 	if _, err := tunSvc.StartServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
@@ -304,10 +315,11 @@ func TestDeleteServerRemovesMaterializedCertFilesAndCleansOrphans(t *testing.T) 
 		t.Fatalf("expected materialized plugin private key under %s/plugin-certs before delete", srvDir)
 	}
 
-	// 删除服务器后，落盘目录与所有私钥文件必须彻底清除
+	// 删除服务器并应用后，落盘目录与所有私钥文件必须彻底清除
 	if err := tunSvc.DeleteServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
 		t.Fatalf("DeleteServer failed: %v", err)
 	}
+	publishTunnelChanges(t, tunSvc, srv.ID)
 	if _, err := os.Stat(srvDir); !os.IsNotExist(err) {
 		t.Fatalf("expected server cert directory %s removed after DeleteServer, stat err=%v", srvDir, err)
 	}
@@ -352,7 +364,9 @@ func TestStickyTargetIPAndSupervisedAutoStartDeleteNoDeadlock(t *testing.T) {
 		DataRootDir:         env.dataRoot,
 		NetMgr:              env.netMgr,
 		Secrets:             env.secretSvc,
+		Snapshots:           env.snapshotSvc,
 		MihomoManaged:       env.managedSvc,
+		Reconciler:          reconcile.NewExecutor(env.auditSvc),
 		Audit:               env.auditSvc,
 		ResolveTimeout:      2 * time.Second,
 		ResolveInterval:     time.Hour,
@@ -412,6 +426,7 @@ func TestStickyTargetIPAndSupervisedAutoStartDeleteNoDeadlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	publishTunnelChanges(t, tunSvc, srv.ID)
 	if _, err := tunSvc.StartServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
 		t.Fatalf("StartServer phase 0 failed: %v", err)
 	}
@@ -474,6 +489,7 @@ func TestStickyTargetIPAndSupervisedAutoStartDeleteNoDeadlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	publishTunnelChanges(t, tunSvc, failSrv.ID)
 
 	startCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -489,7 +505,17 @@ func TestStickyTargetIPAndSupervisedAutoStartDeleteNoDeadlock(t *testing.T) {
 
 	delDone := make(chan error, 1)
 	go func() {
-		delDone <- tunSvc.DeleteServer(ctx, "admin", "127.0.0.1", failSrv.ID)
+		if err := tunSvc.DeleteServer(ctx, "admin", "127.0.0.1", failSrv.ID); err != nil {
+			delDone <- err
+			return
+		}
+		prev, err := tunSvc.PreviewPendingChanges(ctx, "admin", failSrv.ID)
+		if err != nil {
+			delDone <- err
+			return
+		}
+		_, err = tunSvc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", prev.PlanID)
+		delDone <- err
 	}()
 	select {
 	case err := <-delDone:
@@ -715,7 +741,9 @@ func TestMultiADNSRotatingSubsetDoesNotRestartAndFailoverRotatesDeadIP(t *testin
 			DataRootDir:         env.dataRoot,
 			NetMgr:              env.netMgr,
 			Secrets:             env.secretSvc,
+			Snapshots:           env.snapshotSvc,
 			MihomoManaged:       env.managedSvc,
+			Reconciler:          reconcile.NewExecutor(env.auditSvc),
 			Audit:               env.auditSvc,
 			ResolveTimeout:      2 * time.Second,
 			ResolveInterval:     time.Hour,
@@ -764,6 +792,7 @@ func TestMultiADNSRotatingSubsetDoesNotRestartAndFailoverRotatesDeadIP(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, tunSvc, srv.ID)
 		if _, err := tunSvc.StartServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
 			t.Fatalf("StartServer failed: %v", err)
 		}
@@ -837,7 +866,9 @@ func TestMultiADNSRotatingSubsetDoesNotRestartAndFailoverRotatesDeadIP(t *testin
 			DataRootDir:              env.dataRoot,
 			NetMgr:                   env.netMgr,
 			Secrets:                  env.secretSvc,
+			Snapshots:                env.snapshotSvc,
 			MihomoManaged:            env.managedSvc,
+			Reconciler:               reconcile.NewExecutor(env.auditSvc),
 			Audit:                    env.auditSvc,
 			ResolveTimeout:           2 * time.Second,
 			ResolveInterval:          time.Hour,
@@ -880,6 +911,7 @@ func TestMultiADNSRotatingSubsetDoesNotRestartAndFailoverRotatesDeadIP(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, tunSvc, srv.ID)
 		if _, err := tunSvc.StartServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
 			t.Fatalf("StartServer failed: %v", err)
 		}
@@ -924,7 +956,9 @@ func TestMultiADNSRotatingSubsetDoesNotRestartAndFailoverRotatesDeadIP(t *testin
 			DataRootDir:              env.dataRoot,
 			NetMgr:                   env.netMgr,
 			Secrets:                  env.secretSvc,
+			Snapshots:                env.snapshotSvc,
 			MihomoManaged:            env.managedSvc,
+			Reconciler:               reconcile.NewExecutor(env.auditSvc),
 			Audit:                    env.auditSvc,
 			ResolveTimeout:           2 * time.Second,
 			ResolveInterval:          time.Hour,
@@ -966,6 +1000,7 @@ func TestMultiADNSRotatingSubsetDoesNotRestartAndFailoverRotatesDeadIP(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, tunSvc, srv.ID)
 		if _, err := tunSvc.StartServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
 			t.Fatalf("StartServer failed: %v", err)
 		}
@@ -1048,7 +1083,9 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 			DataRootDir:         env.dataRoot,
 			NetMgr:              env.netMgr,
 			Secrets:             env.secretSvc,
+			Snapshots:           env.snapshotSvc,
 			MihomoManaged:       env.managedSvc,
+			Reconciler:          reconcile.NewExecutor(env.auditSvc),
 			AgentProvider:       prov,
 			Audit:               env.auditSvc,
 			EngineClock:         clk,
@@ -1093,6 +1130,7 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 		if err != nil {
 			t.Fatalf("CreateServer wake failed: %v", err)
 		}
+		publishTunnelChanges(t, tunSvc, "")
 
 		if err := tunSvc.Engine().StartSupervised(srv.ID); err != nil {
 			t.Fatal(err)
@@ -1175,7 +1213,9 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 			DataRootDir:         env.dataRoot,
 			NetMgr:              env.netMgr,
 			Secrets:             env.secretSvc,
+			Snapshots:           env.snapshotSvc,
 			MihomoManaged:       env.managedSvc,
+			Reconciler:          reconcile.NewExecutor(env.auditSvc),
 			Audit:               env.auditSvc,
 			EngineClock:         clk,
 			ResolveTimeout:      time.Second,
@@ -1218,6 +1258,7 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 		if err != nil {
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, tunSvc, srv.ID)
 		if err := tunSvc.Engine().StartSupervised(srv.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -1225,7 +1266,7 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 			t.Fatalf("expected 5m backoff timer, got %v", d)
 		}
 
-		// 不推进时钟，直接 UpdateServer 改为健康域名：必须立刻唤醒并进入 running。
+		// 不推进时钟，UpdateServer 改为健康域名并发布：必须立刻唤醒并进入 running。
 		if _, err := tunSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
 			Name:       "Wake And Toggle VPS",
 			ServerAddr: "healthy.example.test",
@@ -1238,6 +1279,7 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 		}); err != nil {
 			t.Fatalf("UpdateServer fix addr failed: %v", err)
 		}
+		publishTunnelChanges(t, tunSvc, srv.ID)
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
 			if got, gerr := tunSvc.GetServer(ctx, srv.ID); gerr == nil && got.Status == string(frpengine.ServerStateRunning) {
@@ -1249,7 +1291,7 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 			t.Fatalf("expected immediate wake and running without advancing 5m clock, got %+v", got)
 		}
 
-		// 2. 运行中且 auto_start=true 的服务器把地址改成无法解析的域名：旧实例应停止且保留后台监管（不取消）。
+		// 2. 运行中且 auto_start=true 的服务器把地址改成无法解析的域名并发布：旧实例应停止且保留后台监管（不取消）。
 		if _, err := tunSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
 			Name:       "Wake And Toggle VPS",
 			ServerAddr: "unresolvable.example.test",
@@ -1262,6 +1304,7 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 		}); err != nil {
 			t.Fatalf("UpdateServer broken addr failed: %v", err)
 		}
+		publishTunnelChanges(t, tunSvc, srv.ID)
 		if tunSvc.Engine().IsRunning(srv.ID) {
 			t.Fatal("expected old running instance stopped after addr change resolve failure")
 		}
@@ -1296,6 +1339,7 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 		}); err != nil {
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, tunSvc, srv.ID)
 		if tunSvc.Engine().IsSupervised(srv.ID) {
 			t.Fatal("expected auto_start=false to detach supervision")
 		}
@@ -1315,6 +1359,7 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 		}); err != nil {
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, tunSvc, srv.ID)
 		if !tunSvc.Engine().IsSupervised(srv.ID) {
 			t.Fatal("expected auto_start=true on running server to attach supervision")
 		}
@@ -1335,7 +1380,9 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 			DataRootDir:       env.dataRoot,
 			NetMgr:            env.netMgr,
 			Secrets:           env.secretSvc,
+			Snapshots:         env.snapshotSvc,
 			MihomoManaged:     env.managedSvc,
+			Reconciler:        reconcile.NewExecutor(env.auditSvc),
 			Audit:             env.auditSvc,
 			EngineClock:       clk,
 			ResolveTimeout:    time.Second,
@@ -1368,6 +1415,7 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 		if err != nil {
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, tunSvc, srv.ID)
 		if err := tunSvc.Engine().StartSupervised(srv.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -1376,6 +1424,7 @@ func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *test
 		if err := tunSvc.DeleteServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
 			t.Fatalf("DeleteServer failed: %v", err)
 		}
+		publishTunnelChanges(t, tunSvc, srv.ID)
 		if tunSvc.Engine().IsSupervised(srv.ID) || tunSvc.Engine().IsRunning(srv.ID) {
 			t.Fatal("expected zero supervisor/instance right after DeleteServer")
 		}

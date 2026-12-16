@@ -2,7 +2,6 @@ package tunnel
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -13,24 +12,28 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// TunnelServerStatusStored 为 M6c MCP get_tunnel_status 返回的单个 frp 服务器只读状态视图（不含任何 token/凭据/导出配置）。
+// TunnelServerStatusStored 为 MCP get_tunnel_status 返回的单个已发布 frp 服务器只读状态视图（不含任何 token/凭据/导出配置）。
 type TunnelServerStatusStored struct {
-	ID                string `json:"id"`
-	Name              string `json:"name"`
-	ServerAddr        string `json:"server_addr"`
-	ServerPort        int    `json:"server_port"`
-	Protocol          string `json:"protocol,omitempty"`
-	AgentLinked       bool   `json:"agent_linked"`
-	Enabled           bool   `json:"enabled"`
-	State             string `json:"state"`
-	BoundLocalIP      string `json:"bound_local_ip,omitempty"`
-	ProxyCount        int    `json:"proxy_count"`
-	OnlineProxyCount  int    `json:"online_proxy_count"`
-	LastError         string `json:"last_error,omitempty"`
-	LastStateChangeAt string `json:"last_state_change_at,omitempty"`
+	ID                  string `json:"id"`
+	Name                string `json:"name"`
+	ServerAddr          string `json:"server_addr"`
+	ServerPort          int    `json:"server_port"`
+	Protocol            string `json:"protocol,omitempty"`
+	AgentLinked         bool   `json:"agent_linked"`
+	Enabled             bool   `json:"enabled"`
+	State               string `json:"state"`
+	BoundLocalIP        string `json:"bound_local_ip,omitempty"`
+	ProxyCount          int    `json:"proxy_count"`
+	OnlineProxyCount    int    `json:"online_proxy_count"`
+	LastError           string `json:"last_error,omitempty"`
+	LastStateChangeAt   string `json:"last_state_change_at,omitempty"`
+	Published           bool   `json:"published"`
+	PendingAction       string `json:"pending_action,omitempty"`
+	HasPendingChanges   bool   `json:"has_pending_changes"`
+	PendingChangesCount int    `json:"pending_changes_count"`
 }
 
-// TunnelProxyStatusStored 为 M6c MCP get_tunnel_status 返回的单个 frp 代理只读状态视图（不含密钥/密码）。
+// TunnelProxyStatusStored 为 MCP get_tunnel_status 返回的单个已发布 frp 代理只读状态视图（不含密钥/密码）。
 type TunnelProxyStatusStored struct {
 	ID            string   `json:"id"`
 	ServerID      string   `json:"server_id"`
@@ -46,15 +49,19 @@ type TunnelProxyStatusStored struct {
 	Status        string   `json:"status"`
 	LastError     string   `json:"last_error,omitempty"`
 	OwnedBy       string   `json:"owned_by,omitempty"`
+	Published     bool     `json:"published"`
+	PendingAction string   `json:"pending_action,omitempty"`
 }
 
-// TunnelStatusStored 汇总所有 frp 服务器与代理的已存储只读状态。
+// TunnelStatusStored 汇总所有已发布 frp 服务器与代理的只读状态及待发布变更标记。
 type TunnelStatusStored struct {
-	Servers []TunnelServerStatusStored `json:"servers"`
-	Proxies []TunnelProxyStatusStored  `json:"proxies"`
+	Servers             []TunnelServerStatusStored `json:"servers"`
+	Proxies             []TunnelProxyStatusStored  `json:"proxies"`
+	HasPendingChanges   bool                       `json:"has_pending_changes"`
+	PendingChangesCount int                        `json:"pending_changes_count"`
 }
 
-// ListTunnelStatusStored 供 M6c MCP 只读工具查询 frp 服务器与代理的已存储连接状态及脱敏错误（D4/D9）：
+// ListTunnelStatusStored 供 MCP 只读工具查询 frp 服务器与代理的已发布（applied）配置状态、脱敏错误及待发布变更标记：
 // 不建立任何网络连接、不读取任何密钥、不导出配置文本。
 func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored, error) {
 	srvCol, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
@@ -75,14 +82,32 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 		return nil, fmt.Errorf("list frp proxies: %w", err)
 	}
 
+	visitorCol, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPVisitors)
+	if err != nil {
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionFRPVisitors, err)
+	}
+	var visitorRecs []*core.Record
+	if err := s.app.RecordQuery(visitorCol).OrderBy("server ASC", "name ASC", "id ASC").All(&visitorRecs); err != nil {
+		return nil, fmt.Errorf("list frp visitors: %w", err)
+	}
+
+	proxiesBySrv := make(map[string][]*core.Record, len(srvRecs))
 	proxyCountBySrv := make(map[string]int, len(srvRecs))
 	onlineCountBySrv := make(map[string]int, len(srvRecs))
 	for _, r := range proxyRecs {
 		sid := r.GetString("server")
-		proxyCountBySrv[sid]++
-		if strings.TrimSpace(r.GetString("boot_status")) == "online" {
-			onlineCountBySrv[sid]++
+		proxiesBySrv[sid] = append(proxiesBySrv[sid], r)
+		if decodeAppliedProxy(r) != nil {
+			proxyCountBySrv[sid]++
+			if strings.TrimSpace(r.GetString("boot_status")) == "online" {
+				onlineCountBySrv[sid]++
+			}
 		}
+	}
+	visitorsBySrv := make(map[string][]*core.Record, len(srvRecs))
+	for _, r := range visitorRecs {
+		sid := r.GetString("server")
+		visitorsBySrv[sid] = append(visitorsBySrv[sid], r)
 	}
 
 	s.serverStateMu.RLock()
@@ -94,11 +119,19 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 	}
 	s.serverStateMu.RUnlock()
 
+	totalPending := 0
 	srvNameByID := make(map[string]string, len(srvRecs))
 	servers := make([]TunnelServerStatusStored, 0, len(srvRecs))
 	for _, r := range srvRecs {
-		name := r.GetString("name")
-		srvNameByID[r.Id] = name
+		srvPending := countServerPendingChanges(r, proxiesBySrv[r.Id], visitorsBySrv[r.Id])
+		totalPending += srvPending
+
+		ap := decodeAppliedServer(r)
+		if ap == nil {
+			// 未发布服务器尚未生效，仅计入全局待发布计数，不作为已发布状态返回。
+			continue
+		}
+		srvNameByID[r.Id] = ap.Name
 		state := strings.TrimSpace(r.GetString("status"))
 		if state == "" {
 			state = string(frpengine.ServerStateStopped)
@@ -116,30 +149,37 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 				changedAt = upd.UTC().Format("2006-01-02T15:04:05Z")
 			}
 		}
-		var tr frpengine.TransportSpec
-		if rawTr := strings.TrimSpace(r.GetString("transport")); rawTr != "" {
-			_ = json.Unmarshal([]byte(rawTr), &tr)
-		}
 		servers = append(servers, TunnelServerStatusStored{
-			ID:                r.Id,
-			Name:              name,
-			ServerAddr:        r.GetString("server_addr"),
-			ServerPort:        r.GetInt("server_port"),
-			Protocol:          tr.Protocol,
-			AgentLinked:       strings.TrimSpace(r.GetString("agent")) != "",
-			Enabled:           r.GetBool("enabled"),
-			State:             state,
-			BoundLocalIP:      boundIP,
-			ProxyCount:        proxyCountBySrv[r.Id],
-			OnlineProxyCount:  onlineCountBySrv[r.Id],
-			LastError:         lastErr,
-			LastStateChangeAt: changedAt,
+			ID:                  r.Id,
+			Name:                ap.Name,
+			ServerAddr:          ap.ServerAddr,
+			ServerPort:          ap.ServerPort,
+			Protocol:            ap.Transport.Protocol,
+			AgentLinked:         ap.Agent != "",
+			Enabled:             ap.Enabled,
+			State:               state,
+			BoundLocalIP:        boundIP,
+			ProxyCount:          proxyCountBySrv[r.Id],
+			OnlineProxyCount:    onlineCountBySrv[r.Id],
+			LastError:           lastErr,
+			LastStateChangeAt:   changedAt,
+			Published:           true,
+			PendingAction:       serverPendingAction(r),
+			HasPendingChanges:   srvPending > 0,
+			PendingChangesCount: srvPending,
 		})
 	}
 
 	proxies := make([]TunnelProxyStatusStored, 0, len(proxyRecs))
 	for _, r := range proxyRecs {
+		ap := decodeAppliedProxy(r)
+		if ap == nil {
+			continue
+		}
 		srvID := r.GetString("server")
+		if _, srvPublished := srvNameByID[srvID]; !srvPublished {
+			continue
+		}
 		status := strings.TrimSpace(r.GetString("boot_status"))
 		if status == "" {
 			status = "offline"
@@ -148,23 +188,27 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 			ID:            r.Id,
 			ServerID:      srvID,
 			ServerName:    srvNameByID[srvID],
-			Name:          r.GetString("name"),
-			ProxyType:     r.GetString("proxy_type"),
-			LocalIP:       r.GetString("local_ip"),
-			LocalPort:     r.GetInt("local_port"),
-			RemotePort:    r.GetInt("remote_port"),
-			Subdomain:     r.GetString("subdomain"),
-			CustomDomains: decodeStringSlice(r, "custom_domains"),
-			Enabled:       r.GetBool("enabled"),
+			Name:          ap.Name,
+			ProxyType:     ap.ProxyType,
+			LocalIP:       ap.LocalIP,
+			LocalPort:     ap.LocalPort,
+			RemotePort:    ap.RemotePort,
+			Subdomain:     ap.Subdomain,
+			CustomDomains: ap.CustomDomains,
+			Enabled:       ap.Enabled,
 			Status:        status,
 			LastError:     sanitizeTunnelError(r.GetString("last_error")),
 			OwnedBy:       r.GetString("owned_by"),
+			Published:     true,
+			PendingAction: proxyPendingAction(r),
 		})
 	}
 
 	return &TunnelStatusStored{
-		Servers: servers,
-		Proxies: proxies,
+		Servers:             servers,
+		Proxies:             proxies,
+		HasPendingChanges:   totalPending > 0,
+		PendingChangesCount: totalPending,
 	}, nil
 }
 

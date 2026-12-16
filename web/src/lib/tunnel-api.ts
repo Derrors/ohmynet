@@ -92,10 +92,15 @@ export interface FRPServerDTO {
   proxy_count: number;
   online_proxy_count: number;
   visitor_count: number;
+  published?: boolean;
+  pending_action?: FRPPendingAction;
+  pending_changes_count?: number;
   unsupported_reason?: string;
   created: string;
   updated: string;
 }
+
+export type FRPPendingAction = "" | "create" | "update" | "delete";
 
 export interface FRPServerInput {
   name: string;
@@ -142,6 +147,8 @@ export interface FRPProxyDTO {
   boot_status: "offline" | "online" | "error";
   last_error: string;
   owned_by: string;
+  published?: boolean;
+  pending_action?: FRPPendingAction;
   unsupported_reason?: string;
   created: string;
   updated: string;
@@ -184,6 +191,8 @@ export interface FRPVisitorDTO {
   transport: Record<string, unknown>;
   description: string;
   enabled: boolean;
+  published?: boolean;
+  pending_action?: FRPPendingAction;
   unsupported_reason?: string;
   created: string;
   updated: string;
@@ -320,6 +329,73 @@ export interface FRPImportConfirmResult {
   warnings: FRPImportWarning[];
 }
 
+export interface FRPTunnelFieldDiff {
+  field: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+export interface FRPTunnelDiffItem {
+  resource_kind: "server" | "proxy" | "visitor";
+  resource_id: string;
+  name: string;
+  action: "create" | "update" | "delete" | "enable" | "disable";
+  fields?: FRPTunnelFieldDiff[];
+}
+
+export interface FRPServerPlanPreview {
+  server_id: string;
+  server_name: string;
+  op: "create" | "update" | "delete" | "noop";
+  items: FRPTunnelDiffItem[];
+}
+
+export interface FRPTunnelPlanPreview {
+  plan_id: string;
+  expires_at?: string;
+  noop: boolean;
+  has_changes: boolean;
+  servers: FRPServerPlanPreview[];
+  warnings?: string[];
+}
+
+export interface FRPTunnelPlanApplyResponse {
+  plan_id: string;
+  success: boolean;
+  servers_applied: number;
+  snapshot_ids?: Record<string, string>;
+  result?: {
+    manual_actions?: Array<{ reason: string }>;
+  };
+}
+
+export interface FRPDiscardPendingResult {
+  discarded_servers: number;
+  deleted_items: number;
+  restored_items: number;
+}
+
+export interface FRPServerSnapshotSummary {
+  id: string;
+  target: string;
+  content_hash: string;
+  parent?: string;
+  created_by?: string;
+  applied_at?: string;
+  note?: string;
+  created: string;
+  server_name?: string;
+  proxy_count: number;
+  visitor_count: number;
+  deleted?: boolean;
+}
+
+export interface FRPRollbackServerResult {
+  server_id: string;
+  snapshot_id: string;
+  pending_changes_count: number;
+}
+
 export const tunnelApi = {
   getCapabilities() {
     return tunnelRequest<TunnelCapabilities>("/api/tunnel/capabilities");
@@ -328,7 +404,10 @@ export const tunnelApi = {
     return tunnelRequest<ManagedStatusSummary>("/api/mihomo/managed/status");
   },
   listServers() {
-    return tunnelRequest<{ items: FRPServerDTO[] }>("/api/tunnel/servers");
+    return tunnelRequest<{
+      items: FRPServerDTO[];
+      pending_changes_count?: number;
+    }>("/api/tunnel/servers");
   },
   getServer(id: string) {
     return tunnelRequest<FRPServerDTO>(
@@ -515,5 +594,37 @@ export const tunnelApi = {
         auto_start: opts.auto_start,
       }),
     });
+  },
+  previewPlan(serverId?: string) {
+    return tunnelRequest<FRPTunnelPlanPreview>("/api/tunnel/plans/preview", {
+      method: "POST",
+      body: JSON.stringify(serverId ? { server_id: serverId } : {}),
+    });
+  },
+  applyPlan(planId: string) {
+    return tunnelRequest<FRPTunnelPlanApplyResponse>(
+      `/api/tunnel/plans/${encodeURIComponent(planId)}/apply`,
+      { method: "POST" },
+    );
+  },
+  discardPending(serverId?: string) {
+    return tunnelRequest<FRPDiscardPendingResult>(
+      "/api/tunnel/pending/discard",
+      {
+        method: "POST",
+        body: JSON.stringify(serverId ? { server_id: serverId } : {}),
+      },
+    );
+  },
+  listServerSnapshots(serverId: string) {
+    return tunnelRequest<{ items: FRPServerSnapshotSummary[] }>(
+      `/api/tunnel/servers/${encodeURIComponent(serverId)}/snapshots`,
+    );
+  },
+  rollbackServerSnapshot(serverId: string, snapshotId: string) {
+    return tunnelRequest<FRPRollbackServerResult>(
+      `/api/tunnel/servers/${encodeURIComponent(serverId)}/snapshots/${encodeURIComponent(snapshotId)}/rollback`,
+      { method: "POST" },
+    );
   },
 };

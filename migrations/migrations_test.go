@@ -1765,3 +1765,159 @@ func TestMigrationProxyInstanceSettingsUpAndDown(t *testing.T) {
 		t.Errorf("restored proxy_import_layout mismatch: %#v", restoredLayout)
 	}
 }
+
+func TestMigrationFRPPendingChangesUpAndDown(t *testing.T) {
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	runner := core.NewMigrationsRunner(app, core.AppMigrations)
+	if _, err := runner.Up(); err != nil {
+		t.Fatalf("initial up failed: %v", err)
+	}
+
+	// 回滚 1700000021 以模拟升级前的旧库。
+	if _, err := runner.Down(downCountThroughPrefix(t, "1700000021_")); err != nil {
+		t.Fatalf("downgrade before frp_pending_changes failed: %v", err)
+	}
+
+	srvCol, err := app.FindCollectionByNameOrId(collections.CollectionFRPServers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srvCol.Fields.GetByName("applied") != nil || srvCol.Fields.GetByName("pending_delete") != nil {
+		t.Fatalf("expected applied/pending_delete absent before upgrade")
+	}
+
+	srv := core.NewRecord(srvCol)
+	srv.Set("name", "legacy-vps")
+	srv.Set("server_addr", "198.51.100.10")
+	srv.Set("server_port", 7000)
+	srv.Set("auth_method", "token")
+	srv.Set("auth_secret", "sec_frp_01")
+	srv.Set("transport", `{"protocol":"tcp"}`)
+	srv.Set("log_config", `{"level":"info","max_days":3}`)
+	srv.Set("enabled", true)
+	srv.Set("auto_start", true)
+	if err := app.Save(srv); err != nil {
+		t.Fatalf("save legacy server: %v", err)
+	}
+
+	pxyCol, err := app.FindCollectionByNameOrId(collections.CollectionFRPProxies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pxy := core.NewRecord(pxyCol)
+	pxy.Set("server", srv.Id)
+	pxy.Set("name", "ssh-home")
+	pxy.Set("proxy_type", "tcp")
+	pxy.Set("local_ip", "192.168.1.10")
+	pxy.Set("local_port", 22)
+	pxy.Set("remote_port", 2222)
+	pxy.Set("custom_domains", `[]`)
+	pxy.Set("enabled", true)
+	if err := app.Save(pxy); err != nil {
+		t.Fatalf("save legacy proxy: %v", err)
+	}
+
+	visCol, err := app.FindCollectionByNameOrId(collections.CollectionFRPVisitors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vis := core.NewRecord(visCol)
+	vis.Set("server", srv.Id)
+	vis.Set("name", "stcp-vis")
+	vis.Set("visitor_type", "stcp")
+	vis.Set("server_name", "remote-ssh")
+	vis.Set("bind_addr", "127.0.0.1")
+	vis.Set("bind_port", 6000)
+	vis.Set("enabled", true)
+	if err := app.Save(vis); err != nil {
+		t.Fatalf("save legacy visitor: %v", err)
+	}
+
+	// 执行升级迁移。
+	if _, err := runner.Up(); err != nil {
+		t.Fatalf("upgrade to frp_pending_changes failed: %v", err)
+	}
+
+	// 验证三张集合均新增 applied 与 pending_delete，并已正确回填存量数据。
+	for _, colName := range []string{
+		collections.CollectionFRPServers,
+		collections.CollectionFRPProxies,
+		collections.CollectionFRPVisitors,
+	} {
+		col, err := app.FindCollectionByNameOrId(colName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if col.Fields.GetByName("applied") == nil || col.Fields.GetByName("pending_delete") == nil {
+			t.Fatalf("%s missing applied or pending_delete after upgrade", colName)
+		}
+	}
+
+	reSrv, err := app.FindRecordById(collections.CollectionFRPServers, srv.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reSrv.GetBool("pending_delete") {
+		t.Errorf("upgraded server pending_delete = true, want false")
+	}
+	var appliedSrv map[string]any
+	if err := json.Unmarshal([]byte(reSrv.GetString("applied")), &appliedSrv); err != nil {
+		t.Fatalf("unmarshal server applied: %v (raw=%q)", err, reSrv.GetString("applied"))
+	}
+	if appliedSrv["name"] != "legacy-vps" || appliedSrv["server_addr"] != "198.51.100.10" || appliedSrv["auth_secret"] != "sec_frp_01" {
+		t.Errorf("unexpected server applied backfill: %#v", appliedSrv)
+	}
+
+	rePxy, err := app.FindRecordById(collections.CollectionFRPProxies, pxy.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rePxy.GetBool("pending_delete") {
+		t.Errorf("upgraded proxy pending_delete = true, want false")
+	}
+	var appliedPxy map[string]any
+	if err := json.Unmarshal([]byte(rePxy.GetString("applied")), &appliedPxy); err != nil {
+		t.Fatalf("unmarshal proxy applied: %v (raw=%q)", err, rePxy.GetString("applied"))
+	}
+	if appliedPxy["name"] != "ssh-home" || appliedPxy["local_ip"] != "192.168.1.10" || appliedPxy["remote_port"] != float64(2222) {
+		t.Errorf("unexpected proxy applied backfill: %#v", appliedPxy)
+	}
+
+	reVis, err := app.FindRecordById(collections.CollectionFRPVisitors, vis.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reVis.GetBool("pending_delete") {
+		t.Errorf("upgraded visitor pending_delete = true, want false")
+	}
+	var appliedVis map[string]any
+	if err := json.Unmarshal([]byte(reVis.GetString("applied")), &appliedVis); err != nil {
+		t.Fatalf("unmarshal visitor applied: %v (raw=%q)", err, reVis.GetString("applied"))
+	}
+	if appliedVis["name"] != "stcp-vis" || appliedVis["server_name"] != "remote-ssh" || appliedVis["bind_port"] != float64(6000) {
+		t.Errorf("unexpected visitor applied backfill: %#v", appliedVis)
+	}
+
+	// 验证 down 迁移移除字段。
+	if _, err := runner.Down(downCountThroughPrefix(t, "1700000021_")); err != nil {
+		t.Fatalf("downgrade frp_pending_changes failed: %v", err)
+	}
+	for _, colName := range []string{
+		collections.CollectionFRPServers,
+		collections.CollectionFRPProxies,
+		collections.CollectionFRPVisitors,
+	} {
+		col, err := app.FindCollectionByNameOrId(colName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if col.Fields.GetByName("applied") != nil || col.Fields.GetByName("pending_delete") != nil {
+			t.Fatalf("%s still has applied or pending_delete after downgrade", colName)
+		}
+	}
+}

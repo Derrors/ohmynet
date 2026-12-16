@@ -2090,6 +2090,59 @@
       "wireBytesBadge": "Wire bytes (enc/comp)",
       "loadError": "Failed to load tunnel inbound traffic",
       "loadFailedShort": "Load failed"
+    },
+    "pending": {
+      "banner": "{{count}} pending frp configuration change(s). Preview and apply to publish them to running frpc instances.",
+      "previewAndApply": "Preview & Apply",
+      "discard": "Discard Changes",
+      "discardTitle": "Discard Pending Changes",
+      "discardDesc": "Discard all pending manual frp configuration changes? Unpublished additions will be removed and published rows restored to their active applied state (managed Exposure proxies are unaffected).",
+      "discardSuccess": "Discarded pending changes (restored {{restored}}, removed {{deleted}})",
+      "serverBadge": "{{count}} pending",
+      "badges": {
+        "create": "Pending Add",
+        "update": "Pending Edit",
+        "delete": "Pending Delete"
+      }
+    },
+    "plan": {
+      "title": "Preview frp Configuration Plan",
+      "description": "Review each change below before applying to running frpc instances. Failures roll back automatically.",
+      "driftedTitle": "Configuration changed since preview",
+      "driftedBody": "The desired or applied state has changed since this plan was generated. Re-preview to review the latest diff before applying.",
+      "repreview": "Re-preview",
+      "confirmApply": "Confirm & Apply",
+      "applying": "Applying...",
+      "expiresAt": "Plan expires at",
+      "noop": "No pending frp configuration changes.",
+      "applySuccess": "Applied frp configuration changes to {{count}} server(s)",
+      "kinds": {
+        "server": "Server",
+        "proxy": "Proxy",
+        "visitor": "Visitor"
+      },
+      "actions": {
+        "create": "Add",
+        "update": "Update",
+        "delete": "Delete",
+        "enable": "Enable",
+        "disable": "Disable",
+        "noop": "No-op"
+      }
+    },
+    "snapshots": {
+      "tab": "Snapshots",
+      "empty": "No configuration snapshots yet for this server. Snapshots are created automatically on Apply.",
+      "time": "Time",
+      "summary": "Summary",
+      "note": "Note",
+      "actor": "Actor",
+      "counts": "{{proxies}} proxies / {{visitors}} visitors",
+      "deletedMarker": "Deletion snapshot",
+      "rollback": "Rollback to Snapshot",
+      "rollbackTitle": "Load Snapshot into Desired State",
+      "rollbackDesc": "Load manual configuration from snapshot {{hash}} into desired state without affecting managed Exposure proxies. Review and apply the plan afterward to publish.",
+      "rollbackSuccess": "Snapshot loaded into desired state ({{count}} pending change(s)). Preview and apply to publish."
     }
   },
   "agents": {

@@ -27,6 +27,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
@@ -595,6 +596,8 @@ func newExposureTestEnv(t *testing.T) *exposureTestEnv {
 		DataRootDir: dir,
 		NetMgr:      netMgr,
 		Secrets:     secSvc,
+		Snapshots:   snapshot.NewService(app),
+		Reconciler:  reconcile.NewExecutor(auditSvc),
 		Audit:       auditSvc,
 		Logger:      logger,
 	})

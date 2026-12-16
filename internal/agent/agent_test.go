@@ -232,6 +232,8 @@ func setupAgentTestEnv(t *testing.T, netCfg *netx.Config, resolveFn func(context
 		DataRootDir:         rootDir,
 		NetMgr:              netMgr,
 		Secrets:             secretSvc,
+		Snapshots:           snapshotSvc,
+		Reconciler:          reconciler,
 		Audit:               auditSvc,
 		Logger:              logger,
 		ReloadDelay:         30 * time.Millisecond,
@@ -1173,6 +1175,13 @@ func TestAgentCAChangeAutoUpdatesLinkedServerAndAudits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tunPrev, err := env.tunnelSvc.PreviewPendingChanges(ctx, "admin", frpSvr.ID)
+	if err != nil {
+		t.Fatalf("PreviewPendingChanges: %v", err)
+	}
+	if _, err := env.tunnelSvc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", tunPrev.PlanID); err != nil {
+		t.Fatalf("ApplyPendingPlan: %v", err)
+	}
 	if _, err := env.tunnelSvc.StartServer(ctx, "admin", "127.0.0.1", frpSvr.ID); err != nil {
 		t.Fatalf("StartServer: %v", err)
 	}
@@ -1319,6 +1328,14 @@ func TestAgentFullInProcessE2E(t *testing.T) {
 		Enabled:    &enabled,
 	}); err != nil {
 		t.Fatalf("CreateProxy: %v", err)
+	}
+
+	tunPrev, err := env.tunnelSvc.PreviewPendingChanges(ctx, "admin", frpSvr.ID)
+	if err != nil {
+		t.Fatalf("PreviewPendingChanges: %v", err)
+	}
+	if _, err := env.tunnelSvc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", tunPrev.PlanID); err != nil {
+		t.Fatalf("ApplyPendingPlan: %v", err)
 	}
 
 	if _, err := env.tunnelSvc.StartServer(ctx, "admin", "127.0.0.1", frpSvr.ID); err != nil {

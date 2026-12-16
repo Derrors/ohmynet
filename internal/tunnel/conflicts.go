@@ -53,6 +53,9 @@ func checkProxyConflicts(app core.App, r *core.Record) error {
 			return nil // 0 表示由 frps 自动分配空闲端口
 		}
 		for _, o := range others {
+			if o.GetBool("pending_delete") {
+				continue
+			}
 			if o.GetInt("remote_port") == port && !opts.sharesWith(proxyConflictOptionsOf(o), proxyType) {
 				return &ValidationError{
 					Field:   "remote_port",
@@ -68,6 +71,9 @@ func checkProxyConflicts(app core.App, r *core.Record) error {
 	subdomain := strings.ToLower(strings.TrimSpace(r.GetString("subdomain")))
 	domains := lowerNonEmpty(decodeStringSlice(r, "custom_domains"))
 	for _, o := range others {
+		if o.GetBool("pending_delete") {
+			continue
+		}
 		other := proxyConflictOptionsOf(o)
 		if opts.sharesWith(other, proxyType) || (proxyType == "http" && !slicesOverlap(opts.locations(), other.locations())) {
 			continue
@@ -167,6 +173,9 @@ func checkVisitorConflicts(app core.App, r *core.Record) error {
 	}
 	addr := effectiveVisitorBindAddr(r)
 	for _, o := range others {
+		if o.GetBool("pending_delete") {
+			continue
+		}
 		if visitorTransportProto(r) != visitorTransportProto(o) {
 			continue
 		}

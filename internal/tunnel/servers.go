@@ -44,7 +44,7 @@ func (s *Service) GetServer(_ context.Context, id string) (*ServerDTO, error) {
 	return &dto, nil
 }
 
-// CreateServer 创建 frp 服务器配置；若 enabled=true 则立即经由 netx.Resolver 解析（5s 超时）并同步 TUN 排除（Q4 #2）。
+// CreateServer 创建 frp 服务器期望配置（不立即解析或写入 TUN 排除，需经预览与应用发布）。
 func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerInput) (*ServerDTO, error) {
 	enabled := true
 	if in.Enabled != nil {
@@ -55,7 +55,7 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 		autoStart = *in.AutoStart
 	}
 
-	// S4: 关联 agent 时持有 linkLock（锁序：agentLock -> serverLock -> linkLock），
+	// 关联 agent 时持有 linkLock（锁序：agentLock -> serverLock -> linkLock），
 	// 与 agent.DeleteAgent 的引用检查和删除串行化，防止并发绕过 409 保护。
 	unlockLink := func() {}
 	if agentID := strings.TrimSpace(in.AgentID); agentID != "" {
@@ -94,20 +94,14 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 	rec.Set("resolved_ips", "[]")
 	rec.Set("resolved_at", "")
 	rec.Set("bound_local_ip", "")
+	rec.Set("applied", "")
+	rec.Set("pending_delete", false)
 
 	if err := s.app.Save(rec); err != nil {
 		unlockLink()
 		return nil, mapSaveError(err, "server name already exists")
 	}
 	unlockLink()
-
-	// Q4 #2：启用状态下立即执行一次解析（5s 超时）；解析失败或 fake-ip 不阻塞保存，不写 TUN 排除条目。
-	if enabled {
-		_ = s.refreshSingleServerByID(ctx, rec.Id, nil)
-		if reloaded, rerr := s.findServerRecord(rec.Id); rerr == nil {
-			rec = reloaded
-		}
-	}
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
@@ -147,7 +141,7 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 	return &dto, nil
 }
 
-// UpdateServer 更新 frp 服务器配置，按需立即重新解析、更新 TUN 排除并热重启运行中的 frpc。
+// UpdateServer 更新 frp 服务器期望配置（不立即触发 DNS 解析、TUN 排除或 frpc 重载，需经预览与应用发布）。
 func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in ServerInput) (*ServerDTO, error) {
 	unlock := s.lockServer(id)
 	rec, err := s.findServerRecord(id)
@@ -155,13 +149,15 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 		unlock()
 		return nil, err
 	}
+	if rec.GetBool("pending_delete") {
+		unlock()
+		return nil, fmt.Errorf("%w: server %q is pending deletion", ErrConflict, rec.GetString("name"))
+	}
 
 	prevEnabled := rec.GetBool("enabled")
-	prevAutoStart := rec.GetBool("auto_start")
-	prevStatus := rec.GetString("status")
 	prevAddr := strings.TrimSpace(rec.GetString("server_addr"))
-	prevIPs := decodeStringSlice(rec, "resolved_ips")
 	prevInsecure := rec.GetBool("tls_insecure_skip_verify")
+	oldSecrets := dedupeNonEmpty([]string{rec.GetString("auth_secret"), rec.GetString("tls_client_key")})
 
 	enabled := prevEnabled
 	if in.Enabled != nil {
@@ -172,7 +168,7 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 		autoStart = *in.AutoStart
 	}
 
-	// S4: 持有 serverLock 后再取 linkLock（严格满足锁序 agentLock -> serverLock -> linkLock）。
+	// 持有 serverLock 后再取 linkLock（严格满足锁序 agentLock -> serverLock -> linkLock）。
 	unlockLink := func() {}
 	if agentID := strings.TrimSpace(in.AgentID); agentID != "" {
 		if prov := s.getAgentProvider(); prov != nil {
@@ -202,7 +198,8 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 
 	applyServerFields(rec, norm, enabled, autoStart)
 	addrChanged := !strings.EqualFold(prevAddr, norm.ServerAddr)
-	configCols := serverConfigCols(norm, enabled, autoStart, addrChanged)
+	// 仅更新期望配置列，不覆写已生效的 resolved_ips / applied 与运行态字段。
+	configCols := serverConfigCols(norm, enabled, autoStart, false)
 	if err := updateServerColsTx(s.app, rec.Id, configCols); err != nil {
 		unlockLink()
 		unlock()
@@ -210,79 +207,21 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 	}
 	unlockLink()
 
-	var droppedForHandoff []string
-	if !enabled {
-		if prevEnabled || len(prevIPs) > 0 {
-			droppedForHandoff = s.syncServerTUNExcludeOwnedLocked(ctx, rec.Id, norm.Name, norm.ServerAddr, false, nil, prevIPs)
-		}
-		unlock()
-		// 在锁外停止运行实例与监管协程，避免与后台 loadRuntimeBundle 获取 per-server 锁发生锁序反转。
-		_ = s.engine.Stop(rec.Id)
-		s.clearLastTargetIP(rec.Id)
-		if len(droppedForHandoff) > 0 {
-			s.handoffSharedIPs(ctx, rec.Id, droppedForHandoff)
-		}
-	} else {
-		wasRunning := s.engine.IsRunning(rec.Id)
-		wasSupervised := s.engine.IsSupervised(rec.Id)
-		unlock()
-		if !autoStart {
-			s.engine.CancelSupervision(rec.Id)
-		} else if wasRunning || (!prevAutoStart && prevStatus == string(frpengine.ServerStateError)) {
-			s.engine.EnsureSupervised(rec.Id)
-		}
-		if addrChanged {
-			s.clearLastTargetIP(rec.Id)
-		}
-		switch {
-		case addrChanged || !prevEnabled || len(prevIPs) == 0:
-			// 把修改前的 prevIPs 透传给 refreshSingleServerByID，确保改地址成功后共享 IP 交给其他同 IP 服务器。
-			resErr := s.refreshSingleServerByID(ctx, rec.Id, prevIPs)
-			if resErr != nil && addrChanged {
-				// 地址变更后新地址解析失败（或命中 fake-ip）：清掉旧地址的 TUN 排除、触发共享 IP 交接并停止旧连接。
-				// 若开启了 auto_start 且此前处于运行或受监管状态，仅停止当前旧实例并保留后台监管继续重试。
-				u2 := s.lockServer(rec.Id)
-				var dropped []string
-				if cur, cerr := s.app.FindRecordById(collections.CollectionFRPServers, rec.Id); cerr == nil && strings.EqualFold(strings.TrimSpace(cur.GetString("server_addr")), norm.ServerAddr) {
-					dropped = s.syncServerTUNExcludeOwnedLocked(ctx, rec.Id, cur.GetString("name"), norm.ServerAddr, false, nil, prevIPs)
-				}
-				u2()
-				if len(dropped) > 0 {
-					s.handoffSharedIPs(ctx, rec.Id, dropped)
-				}
-				if autoStart && (wasRunning || wasSupervised) {
-					_ = s.engine.StopInstance(rec.Id)
-					u3 := s.lockServer(rec.Id)
-					if cur, cerr := s.app.FindRecordById(collections.CollectionFRPServers, rec.Id); cerr == nil &&
-						strings.EqualFold(strings.TrimSpace(cur.GetString("server_addr")), norm.ServerAddr) &&
-						!s.engine.IsRunning(rec.Id) {
-						s.OnServerState(rec.Id, frpengine.ServerStateError, "", resErr.Error())
-					}
-					u3()
-					s.engine.EnsureSupervised(rec.Id)
-				} else {
-					_ = s.engine.Stop(rec.Id)
-				}
-			} else if resErr == nil {
-				if s.engine.IsRunning(rec.Id) {
-					s.engine.RequestRestart(rec.Id)
-				} else if s.engine.IsSupervised(rec.Id) {
-					s.engine.WakeSupervisor(rec.Id)
-				}
-			}
-		default:
-			// 地址未变且本来就已启用：若正在运行，通过 Reconcile 检测 common 变更触发重启或热重载；
-			// 若正处于受监管退避等待，则立即重置退避并唤醒重试最新配置。
-			if s.engine.IsRunning(rec.Id) {
-				s.engine.RequestReload(rec.Id)
-			} else if s.engine.IsSupervised(rec.Id) {
-				s.engine.WakeSupervisor(rec.Id)
-			}
-		}
-	}
-
 	if reloaded, rerr := s.findServerRecord(rec.Id); rerr == nil {
 		rec = reloaded
+	}
+	unlock()
+
+	// 清理已不再被期望或 applied 引用的旧密钥（被 applied 引用的密钥会被 FindSecretReferences 保护）。
+	newSecretSet := toStringSet([]string{rec.GetString("auth_secret"), rec.GetString("tls_client_key")})
+	detached := make([]string, 0)
+	for _, oldID := range oldSecrets {
+		if _, kept := newSecretSet[oldID]; !kept {
+			detached = append(detached, oldID)
+		}
+	}
+	if len(detached) > 0 {
+		s.cleanupUnreferencedSecrets(ctx, actor, ip, detached)
 	}
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
@@ -322,7 +261,7 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 	return &dto, nil
 }
 
-// DeleteServer 停止 frpc、级联删除所属 proxies/visitors、移除 TUN 排除条目并清理不再被引用的关联密钥（§2、§5、Q3 #3、review-1 B3/S3）。
+// DeleteServer 删除 frp 服务器：从未发布的服务器直接物理删除；已发布的服务器仅标记 pending_delete，经预览与应用后再停止运行实例并物理删除。
 func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error {
 	unlock := s.lockServer(id)
 	rec, err := s.findServerRecord(id)
@@ -331,123 +270,52 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 		return err
 	}
 
-	// 检查子代理是否有 owned_by 保护
 	proxies, err := s.listProxyRecords(rec.Id)
 	if err != nil {
 		unlock()
 		return err
 	}
-	for _, p := range proxies {
-		if owner := strings.TrimSpace(p.GetString("owned_by")); owner != "" {
-			unlock()
-			return fmt.Errorf("%w: proxy %q is owned by %q", ErrOwnedByReadOnly, p.GetString("name"), owner)
-		}
-	}
-
-	s.serverRefCheckersMu.RLock()
-	refCheckers := append([]func(ctx context.Context, serverID string) ([]string, error)(nil), s.serverRefCheckers...)
-	s.serverRefCheckersMu.RUnlock()
-	for _, fn := range refCheckers {
-		extRefs, extErr := fn(ctx, rec.Id)
-		if extErr != nil {
-			unlock()
-			return fmt.Errorf("check external references for frp server %s: %w", rec.Id, extErr)
-		}
-		if len(extRefs) > 0 {
-			unlock()
-			return fmt.Errorf("%w: frp server is still referenced by %s", ErrConflict, strings.Join(extRefs, ", "))
-		}
-	}
-
-	// 在释放 per-server 锁后停止运行中的 frpc 与后台监管协程，避免与 loadRuntimeBundle 产生锁序反转；
-	// 若停止超时失败则中止删除，避免遗留孤儿 frpc 实例。
-	serverID := rec.Id
-	unlock()
-	if stopErr := s.engine.Stop(serverID); stopErr != nil {
-		return fmt.Errorf("stop frpc before delete: %w", stopErr)
-	}
-
-	unlock = s.lockServer(id)
-	rec, err = s.findServerRecord(id)
-	if err != nil {
+	if err := s.checkServerDeleteAllowed(ctx, rec.Id, proxies); err != nil {
 		unlock()
 		return err
 	}
-	proxies, err = s.listProxyRecords(rec.Id)
-	if err != nil {
-		unlock()
-		return err
-	}
-	for _, p := range proxies {
-		if owner := strings.TrimSpace(p.GetString("owned_by")); owner != "" {
-			unlock()
-			return fmt.Errorf("%w: proxy %q is owned by %q", ErrOwnedByReadOnly, p.GetString("name"), owner)
-		}
-	}
+
 	visitors, err := s.listVisitorRecords(rec.Id)
 	if err != nil {
 		unlock()
 		return err
 	}
-	for _, fn := range refCheckers {
-		extRefs, extErr := fn(ctx, rec.Id)
-		if extErr != nil {
-			unlock()
-			return fmt.Errorf("check external references for frp server %s: %w", rec.Id, extErr)
-		}
-		if len(extRefs) > 0 {
-			unlock()
-			return fmt.Errorf("%w: frp server is still referenced by %s", ErrConflict, strings.Join(extRefs, ", "))
-		}
-	}
-	if s.engine.IsRunning(rec.Id) || s.engine.IsSupervised(rec.Id) {
-		unlock()
-		return fmt.Errorf("%w: frpc was restarted concurrently", ErrConflict)
-	}
 
-	prevIPs := decodeStringSlice(rec, "resolved_ips")
 	serverName := rec.GetString("name")
-	secretIDs := collectServerSecretIDs(rec, proxies, visitors)
-
-	if err := s.app.RunInTransaction(func(txApp core.App) error {
-		for _, v := range visitors {
-			if err := txApp.Delete(v); err != nil {
-				return err
+	mode := "pending_delete"
+	if decodeAppliedServer(rec) == nil {
+		mode = "immediate"
+		secretIDs := collectServerSecretIDs(rec, proxies, visitors)
+		if err := s.app.RunInTransaction(func(txApp core.App) error {
+			for _, v := range visitors {
+				if err := txApp.Delete(v); err != nil {
+					return err
+				}
 			}
-		}
-		for _, p := range proxies {
-			if err := txApp.Delete(p); err != nil {
-				return err
+			for _, p := range proxies {
+				if err := txApp.Delete(p); err != nil {
+					return err
+				}
 			}
+			return txApp.Delete(rec)
+		}); err != nil {
+			unlock()
+			return fmt.Errorf("delete frp server: %w", err)
 		}
-		return txApp.Delete(rec)
-	}); err != nil {
 		unlock()
-		return fmt.Errorf("delete frp server: %w", err)
-	}
-
-	s.clearLastTargetIP(rec.Id)
-
-	// 在持有 per-server 锁内同步清空 TUN 排除条目，彻底杜绝并发解析复活条目。
-	if s.mihomoManaged != nil {
-		if _, err := s.mihomoManaged.OwnerSync(ctx, SystemActorTunnel, ownerKeyForServer(rec.Id), nil); err != nil {
-			s.logger.Warn("clear mihomo TUN exclude for deleted frp server failed", "server_id", rec.Id, "error", err)
+		s.cleanupUnreferencedSecrets(ctx, actor, ip, secretIDs)
+	} else {
+		if err := updateServerColsTx(s.app, rec.Id, map[string]any{"pending_delete": true}); err != nil {
+			unlock()
+			return fmt.Errorf("mark frp server pending_delete: %w", err)
 		}
+		unlock()
 	}
-	unlock()
-
-	// 删除记录并释放 per-server 锁后再兜底停止任何窗口期内挂载的监管协程，随后清理证书目录与计数桶。
-	_ = s.engine.Stop(rec.Id)
-	if cleanErr := s.engine.CleanupServerDir(rec.Id); cleanErr != nil {
-		s.logger.Warn("cleanup frpc certificate directory for deleted server failed", "server_id", rec.Id, "error", cleanErr)
-	}
-	s.engine.MarkServerDeleted(rec.Id)
-
-	// 锁外触发共享 IP 交接（M5）与未引用密钥清理（Q3 #3）
-	if len(prevIPs) > 0 {
-		s.handoffSharedIPs(ctx, rec.Id, prevIPs)
-	}
-	s.cleanupUnreferencedSecrets(ctx, actor, ip, secretIDs)
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
@@ -456,6 +324,7 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 		Result: audit.ResultOK,
 		Detail: map[string]any{
 			"name":             serverName,
+			"mode":             mode,
 			"deleted_proxies":  len(proxies),
 			"deleted_visitors": len(visitors),
 		},
@@ -464,20 +333,24 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 	return nil
 }
 
-// StartServer 手动启动指定服务器的 frpc 实例。
+// StartServer 手动启动指定服务器的 frpc 实例（仅按已发布的 applied 配置校验与启动）。
 func (s *Service) StartServer(ctx context.Context, actor, ip, id string) (*ServerDTO, error) {
 	rec, err := s.findServerRecord(id)
 	if err != nil {
 		return nil, err
 	}
-	if !rec.GetBool("enabled") {
-		return nil, fmt.Errorf("%w: server %q is disabled", ErrConflict, rec.GetString("name"))
+	applied := decodeAppliedServer(rec)
+	if applied == nil {
+		return nil, fmt.Errorf("%w: server %q has not been published yet; apply pending changes first", ErrConflict, rec.GetString("name"))
 	}
-	tr := decodeTransportSpec(rec)
-	if reason := serverUnsupportedReason(rec.GetString("auth_method"), tr); reason != "" {
+	if !applied.Enabled {
+		return nil, fmt.Errorf("%w: server %q is disabled", ErrConflict, applied.Name)
+	}
+	tr := applied.Transport
+	if reason := serverUnsupportedReason(applied.AuthMethod, tr); reason != "" {
 		return nil, fmt.Errorf("%w: %s", ErrUnsupportedAtRuntime, reason)
 	}
-	if isServerTLSMissingCA(tr, rec.GetString("tls_trusted_ca"), rec.GetBool("tls_insecure_skip_verify")) {
+	if isServerTLSMissingCA(tr, applied.TLSTrustedCA, applied.TLSInsecureSkipVerify) {
 		_ = s.updateServerRuntimeCols(rec.Id, map[string]any{
 			"status":     string(frpengine.ServerStateError),
 			"last_error": frpengine.ErrTLSCAUnverified.Error(),
@@ -488,7 +361,7 @@ func (s *Service) StartServer(ctx context.Context, actor, ip, id string) (*Serve
 			Target: rec.Id,
 			Result: audit.ResultError,
 			Detail: map[string]any{
-				"name":  rec.GetString("name"),
+				"name":  applied.Name,
 				"error": frpengine.ErrTLSCAUnverified.Error(),
 			},
 			IP: ip,
@@ -498,11 +371,11 @@ func (s *Service) StartServer(ctx context.Context, actor, ip, id string) (*Serve
 
 	s.engine.ResetFailoverBackoff(rec.Id)
 	startErr := s.engine.Start(rec.Id)
-	if startErr == nil && rec.GetBool("auto_start") {
+	if startErr == nil && applied.AutoStart {
 		s.engine.EnsureSupervised(rec.Id)
 	}
 	res := audit.ResultOK
-	detail := map[string]any{"name": rec.GetString("name")}
+	detail := map[string]any{"name": applied.Name}
 	if startErr != nil {
 		res = audit.ResultError
 		detail["error"] = truncateErr(startErr.Error())
@@ -560,14 +433,18 @@ func (s *Service) StopServer(ctx context.Context, actor, ip, id string) (*Server
 	return &dto, nil
 }
 
-// RestartServer 重启指定服务器的 frpc 实例（若未运行则直接启动）。
+// RestartServer 重启指定服务器的 frpc 实例（仅按已发布的 applied 配置校验与启动）。
 func (s *Service) RestartServer(ctx context.Context, actor, ip, id string) (*ServerDTO, error) {
 	rec, err := s.findServerRecord(id)
 	if err != nil {
 		return nil, err
 	}
-	if !rec.GetBool("enabled") {
-		return nil, fmt.Errorf("%w: server %q is disabled", ErrConflict, rec.GetString("name"))
+	applied := decodeAppliedServer(rec)
+	if applied == nil {
+		return nil, fmt.Errorf("%w: server %q has not been published yet; apply pending changes first", ErrConflict, rec.GetString("name"))
+	}
+	if !applied.Enabled {
+		return nil, fmt.Errorf("%w: server %q is disabled", ErrConflict, applied.Name)
 	}
 	s.engine.ResetFailoverBackoff(rec.Id)
 	if s.engine.IsRunning(rec.Id) {
@@ -575,7 +452,7 @@ func (s *Service) RestartServer(ctx context.Context, actor, ip, id string) (*Ser
 	} else if err := s.engine.Start(rec.Id); err != nil {
 		return nil, err
 	}
-	if rec.GetBool("auto_start") {
+	if applied.AutoStart {
 		s.engine.EnsureSupervised(rec.Id)
 	}
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
@@ -583,7 +460,7 @@ func (s *Service) RestartServer(ctx context.Context, actor, ip, id string) (*Ser
 		Action: "tunnel.server.restart",
 		Target: rec.Id,
 		Result: audit.ResultOK,
-		Detail: map[string]any{"name": rec.GetString("name")},
+		Detail: map[string]any{"name": applied.Name},
 		IP:     ip,
 	})
 	reloaded, err := s.findServerRecord(rec.Id)
@@ -831,6 +708,9 @@ func (s *Service) recordToServerDTO(r *core.Record) ServerDTO {
 		ProxyCount:            len(proxies),
 		OnlineProxyCount:      onlineCount,
 		VisitorCount:          len(visitors),
+		Published:             decodeAppliedServer(r) != nil,
+		PendingAction:         serverPendingAction(r),
+		PendingChangesCount:   countServerPendingChanges(r, proxies, visitors),
 		UnsupportedReason:     serverUnsupportedReason(am, tr),
 		Created:               r.GetString("created"),
 		Updated:               r.GetString("updated"),
