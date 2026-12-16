@@ -2,8 +2,10 @@ package netx
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -82,4 +84,35 @@ func InstallLoopbackOnlyDialGuardForTest() (*LoopbackGuardStats, func()) {
 		return fmt.Errorf("outbound non-loopback dial blocked by test guard: %s %s", network, addr)
 	})
 	return stats, restore
+}
+
+// RunWithLoopbackDialGuardForTest 为各测试包的 TestMain 提供统一入口，按固定顺序执行：
+// 1) 安装仅放行回环地址的全局出站拨号守卫；
+// 2) 运行 m.Run()；
+// 3) 若拦截到任意非回环出站拨号，输出诊断信息并返回非零退出码（1）；
+// 4) 无论正常返回或 panic 均恢复安装前的全局守卫。
+// 参数使用最小接口类型，避免生产包引入 testing 依赖。
+func RunWithLoopbackDialGuardForTest(m interface{ Run() int }, pkg string) int {
+	return runWithLoopbackDialGuardForTest(m, pkg, os.Stderr)
+}
+
+func runWithLoopbackDialGuardForTest(m interface{ Run() int }, pkg string, errOut io.Writer) int {
+	stats, restore := InstallLoopbackOnlyDialGuardForTest()
+	defer restore()
+
+	if m == nil {
+		if errOut != nil {
+			_, _ = fmt.Fprintf(errOut, "FAIL: %s tests passed nil runner to RunWithLoopbackDialGuardForTest\n", pkg)
+		}
+		return 1
+	}
+
+	code := m.Run()
+	if stats.Count() != 0 {
+		if errOut != nil {
+			_, _ = fmt.Fprintf(errOut, "FAIL: %s tests attempted %d non-loopback outbound dial(s): %v\n", pkg, stats.Count(), stats.BlockedAddrs())
+		}
+		return 1
+	}
+	return code
 }

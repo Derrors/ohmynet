@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/build/constraint"
 	"go/parser"
@@ -17,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -378,10 +380,68 @@ func TestLoopbackDialDoesNotQueryHostSysNet(t *testing.T) {
 	}
 }
 
+type testRunnerFunc func() int
+
+func (f testRunnerFunc) Run() int { return f() }
+
+func TestRunWithLoopbackDialGuardForTestPublicAPI(t *testing.T) {
+	// 验证统一入口通过公开 API 正确串联：安装守卫 → m.Run() → 拦截外发时强制返回非 0 → 返回后恢复既有守卫。
+	var sentinelHits int
+	restoreOuter := netx.SetOutboundDialGuardForTest(func(network, addr string) error {
+		sentinelHits++
+		return fmt.Errorf("outer-sentinel: %s %s", network, addr)
+	})
+	defer restoreOuter()
+
+	// 1) 无外发拨号且 m.Run 返回 0 → 返回 0，且返回后恢复外层守卫。
+	code := netx.RunWithLoopbackDialGuardForTest(testRunnerFunc(func() int {
+		if ips, err := netx.NewManager(netx.Config{
+			OverrideSourceV4: netip.MustParseAddr("127.0.0.1"),
+			DNSUpstreams:     []string{"127.0.0.1:1"},
+		}).ResolveHost(context.Background(), "localhost", netx.FamilyAny, time.Second); err != nil || len(ips) == 0 {
+			t.Errorf("localhost resolve should succeed inside RunWithLoopbackDialGuardForTest, got ips=%v err=%v", ips, err)
+		}
+		return 0
+	}), "internal/netx")
+	if code != 0 {
+		t.Fatalf("expected 0 when no outbound dials attempted, got %d", code)
+	}
+	if _, _, err := netx.ProbeSystemDNS(context.Background(), "example.com"); err == nil || !strings.Contains(err.Error(), "outer-sentinel") {
+		t.Fatalf("expected outer guard restored after RunWithLoopbackDialGuardForTest, got err=%v", err)
+	}
+	if sentinelHits != 1 {
+		t.Fatalf("expected sentinelHits=1 after restore, got %d", sentinelHits)
+	}
+
+	// 2) m.Run 内部发起非回环 DNS 拨号（即使 m.Run 返回 0）→ 必须被拦截并返回非 0。
+	codeBlocked := netx.RunWithLoopbackDialGuardForTest(testRunnerFunc(func() int {
+		r := netx.NewResolver([]string{"203.0.113.53:53"}, netip.MustParseAddr("192.168.1.10"), netip.Addr{}, time.Second, nil)
+		_, err := r.LookupIP(context.Background(), "example.com", netx.FamilyV4)
+		if err == nil || !strings.Contains(err.Error(), "blocked by test guard") {
+			t.Errorf("expected resolver lookup blocked inside guard, got err=%v", err)
+		}
+		return 0
+	}), "synthetic/dial-guard-self-test")
+	if codeBlocked == 0 {
+		t.Fatal("expected non-zero exit code when non-loopback dial was attempted")
+	}
+
+	// 3) 无外发拨号但 m.Run 返回非 0 → 原样透传失败退出码。
+	if got := netx.RunWithLoopbackDialGuardForTest(testRunnerFunc(func() int { return 7 }), "synthetic/dial-guard-self-test"); got != 7 {
+		t.Fatalf("expected exit code 7 propagated, got %d", got)
+	}
+}
+
 // TestAllNetxLinkedTestPackagesInstallLoopbackDialGuard 通过 `go list -mod=readonly -test -json ./...`
-// 校验全仓库所有直接或传递链接 `internal/netx` 的测试二进制（不再枚举具体构造函数入口，覆盖
+// 校验全仓库所有直接或传递链接 `internal/netx` 的测试二进制（不枚举具体构造函数入口，覆盖
 // NewManager、NewResolver、NewSystemHTTPClient 及任意间接默认回退路径），确保每个受测包都包含
-// 无构建标签约束的 TestMain，并安装 InstallLoopbackOnlyDialGuardForTest 且在 stats.Count() != 0 时非零退出。
+// 无构建标签约束的唯一 TestMain，且函数体严格为单行统一入口：
+//
+//	os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "<pkg>"))
+//
+// 前提说明：`go list` 默认不附加 `-tags`，因此仅在特定自定义构建标签（如 `//go:build integration`）下
+// 参与编译的独立测试文件不在默认扫描集合中；目前仓库中唯一的此类文件（internal/acme/pebble_integration_test.go）
+// 所在包已安装无构建标签约束的 TestMain，因此在启用对应标签时同样受守卫保护。
 func TestAllNetxLinkedTestPackagesInstallLoopbackDialGuard(t *testing.T) {
 	root, err := findRepoRootFromNetx()
 	if err != nil {
@@ -426,12 +486,12 @@ func TestAllNetxLinkedTestPackagesInstallLoopbackDialGuard(t *testing.T) {
 			}
 			parsed[name] = af
 		}
-		if valid, reason := inspectTestFilesLoopbackGuard(parsed); !valid {
+		if valid, reason := inspectTestFilesLoopbackGuard(parsed, relDir); !valid {
 			violations = append(violations, relDir+": "+reason)
 		}
 	}
 	if len(violations) > 0 {
-		t.Fatalf("all test binaries linking %s (direct or transitive) must install TestMain loopback dial guard:\n%s",
+		t.Fatalf("all test binaries linking %s (direct or transitive) must call os.Exit(netx.RunWithLoopbackDialGuardForTest(m, \"<pkg>\")) in TestMain:\n%s",
 			netxImportPath, strings.Join(violations, "\n"))
 	}
 }
@@ -439,12 +499,14 @@ func TestAllNetxLinkedTestPackagesInstallLoopbackDialGuard(t *testing.T) {
 func TestNetxLinkedTestMainGuardNegativeCases(t *testing.T) {
 	t.Run("testmain_validation", func(t *testing.T) {
 		cases := []struct {
-			name      string
-			files     map[string]string
-			wantValid bool
+			name        string
+			expectedPkg string
+			files       map[string]string
+			wantValid   bool
 		}{
 			{
-				name: "missing_testmain",
+				name:        "missing_testmain",
+				expectedPkg: "internal/foo",
 				files: map[string]string{
 					"foo_test.go": `package foo_test
 import "testing"
@@ -454,7 +516,8 @@ func TestSmoke(t *testing.T) {}
 				wantValid: false,
 			},
 			{
-				name: "testmain_without_guard_call",
+				name:        "testmain_without_guard_call",
+				expectedPkg: "internal/foo",
 				files: map[string]string{
 					"foo_test.go": `package foo_test
 import (
@@ -467,7 +530,8 @@ func TestMain(m *testing.M) { os.Exit(m.Run()) }
 				wantValid: false,
 			},
 			{
-				name: "testmain_without_count_check",
+				name:        "testmain_handwritten_without_count_check_rejected",
+				expectedPkg: "internal/foo",
 				files: map[string]string{
 					"foo_test.go": `package foo_test
 import (
@@ -486,7 +550,8 @@ func TestMain(m *testing.M) {
 				wantValid: false,
 			},
 			{
-				name: "testmain_with_zero_exit_on_count_rejected",
+				name:        "testmain_handwritten_with_zero_exit_on_count_rejected",
+				expectedPkg: "internal/foo",
 				files: map[string]string{
 					"foo_test.go": `package foo_test
 import (
@@ -508,19 +573,18 @@ func TestMain(m *testing.M) {
 				wantValid: false,
 			},
 			{
-				name: "testmain_with_go_build_tag_rejected",
+				name:        "testmain_run_before_install_rejected",
+				expectedPkg: "internal/foo",
 				files: map[string]string{
-					"loopback_guard_test.go": `//go:build integration
-
-package foo_test
+					"foo_test.go": `package foo_test
 import (
 	"os"
 	"testing"
 	"github.com/Derrors/ohmynet/internal/netx"
 )
 func TestMain(m *testing.M) {
-	stats, restore := netx.InstallLoopbackOnlyDialGuardForTest()
 	code := m.Run()
+	stats, restore := netx.InstallLoopbackOnlyDialGuardForTest()
 	restore()
 	if stats.Count() != 0 {
 		os.Exit(1)
@@ -532,11 +596,10 @@ func TestMain(m *testing.M) {
 				wantValid: false,
 			},
 			{
-				name: "testmain_with_plus_build_tag_rejected",
+				name:        "testmain_count_branch_exits_code_rejected",
+				expectedPkg: "internal/foo",
 				files: map[string]string{
-					"loopback_guard_test.go": `// +build linux
-
-package foo_test
+					"foo_test.go": `package foo_test
 import (
 	"os"
 	"testing"
@@ -547,6 +610,29 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	restore()
 	if stats.Count() != 0 {
+		os.Exit(code)
+	}
+	os.Exit(code)
+}
+`,
+				},
+				wantValid: false,
+			},
+			{
+				name:        "testmain_restore_before_run_rejected",
+				expectedPkg: "internal/foo",
+				files: map[string]string{
+					"foo_test.go": `package foo_test
+import (
+	"os"
+	"testing"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(m *testing.M) {
+	stats, restore := netx.InstallLoopbackOnlyDialGuardForTest()
+	restore()
+	code := m.Run()
+	if stats.Count() != 0 {
 		os.Exit(1)
 	}
 	os.Exit(code)
@@ -556,29 +642,8 @@ func TestMain(m *testing.M) {
 				wantValid: false,
 			},
 			{
-				name: "valid_testmain_with_renamed_netx_import",
-				files: map[string]string{
-					"loopback_guard_test.go": `package foo_test
-import (
-	"os"
-	"testing"
-	nx "github.com/Derrors/ohmynet/internal/netx"
-)
-func TestMain(m *testing.M) {
-	stats, restore := nx.InstallLoopbackOnlyDialGuardForTest()
-	code := m.Run()
-	restore()
-	if stats.Count() != 0 {
-		os.Exit(1)
-	}
-	os.Exit(code)
-}
-`,
-				},
-				wantValid: true,
-			},
-			{
-				name: "valid_testmain_with_guard_and_count_exit",
+				name:        "testmain_handwritten_multiline_valid_looking_rejected_in_favor_of_unified_helper",
+				expectedPkg: "internal/foo",
 				files: map[string]string{
 					"foo_test.go": `package foo_test
 import (
@@ -597,6 +662,162 @@ func TestMain(m *testing.M) {
 }
 `,
 				},
+				wantValid: false,
+			},
+			{
+				name:        "testmain_extra_statement_before_unified_helper_rejected",
+				expectedPkg: "internal/foo",
+				files: map[string]string{
+					"loopback_guard_test.go": `package foo_test
+import (
+	"os"
+	"testing"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(m *testing.M) {
+	_ = m.Run()
+	os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "internal/foo"))
+}
+`,
+				},
+				wantValid: false,
+			},
+			{
+				name:        "testmain_missing_os_exit_wrapper_rejected",
+				expectedPkg: "internal/foo",
+				files: map[string]string{
+					"loopback_guard_test.go": `package foo_test
+import (
+	"testing"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(m *testing.M) {
+	_ = netx.RunWithLoopbackDialGuardForTest(m, "internal/foo")
+}
+`,
+				},
+				wantValid: false,
+			},
+			{
+				name:        "testmain_nil_runner_arg_rejected",
+				expectedPkg: "internal/foo",
+				files: map[string]string{
+					"loopback_guard_test.go": `package foo_test
+import (
+	"os"
+	"testing"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(m *testing.M) {
+	os.Exit(netx.RunWithLoopbackDialGuardForTest(nil, "internal/foo"))
+}
+`,
+				},
+				wantValid: false,
+			},
+			{
+				name:        "testmain_wrong_pkg_label_rejected",
+				expectedPkg: "internal/foo",
+				files: map[string]string{
+					"loopback_guard_test.go": `package foo_test
+import (
+	"os"
+	"testing"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(m *testing.M) {
+	os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "internal/bar"))
+}
+`,
+				},
+				wantValid: false,
+			},
+			{
+				name:        "testmain_with_go_build_tag_rejected",
+				expectedPkg: "internal/foo",
+				files: map[string]string{
+					"loopback_guard_test.go": `//go:build integration
+
+package foo_test
+import (
+	"os"
+	"testing"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(m *testing.M) {
+	os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "internal/foo"))
+}
+`,
+				},
+				wantValid: false,
+			},
+			{
+				name:        "testmain_with_plus_build_tag_rejected",
+				expectedPkg: "internal/foo",
+				files: map[string]string{
+					"loopback_guard_test.go": `// +build linux
+
+package foo_test
+import (
+	"os"
+	"testing"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(m *testing.M) {
+	os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "internal/foo"))
+}
+`,
+				},
+				wantValid: false,
+			},
+			{
+				name:        "valid_testmain_with_renamed_imports",
+				expectedPkg: "internal/foo",
+				files: map[string]string{
+					"loopback_guard_test.go": `package foo_test
+import (
+	sysos "os"
+	"testing"
+	nx "github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(runner *testing.M) {
+	sysos.Exit(nx.RunWithLoopbackDialGuardForTest(runner, "internal/foo"))
+}
+`,
+				},
+				wantValid: true,
+			},
+			{
+				name:        "valid_testmain_in_same_netx_package",
+				expectedPkg: "internal/netx",
+				files: map[string]string{
+					"loopback_guard_test.go": `package netx
+import (
+	"os"
+	"testing"
+)
+func TestMain(m *testing.M) {
+	os.Exit(RunWithLoopbackDialGuardForTest(m, "internal/netx"))
+}
+`,
+				},
+				wantValid: true,
+			},
+			{
+				name:        "valid_testmain_standard_single_line",
+				expectedPkg: "internal/foo",
+				files: map[string]string{
+					"loopback_guard_test.go": `package foo_test
+import (
+	"os"
+	"testing"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(m *testing.M) {
+	os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "internal/foo"))
+}
+`,
+				},
 				wantValid: true,
 			},
 		}
@@ -612,7 +833,7 @@ func TestMain(m *testing.M) {
 					}
 					parsed[name] = af
 				}
-				gotValid, reason := inspectTestFilesLoopbackGuard(parsed)
+				gotValid, reason := inspectTestFilesLoopbackGuard(parsed, tc.expectedPkg)
 				if gotValid != tc.wantValid {
 					t.Fatalf("got (valid=%v, reason=%q), want valid=%v", gotValid, reason, tc.wantValid)
 				}
@@ -788,8 +1009,10 @@ func selectNetxLinkedTestPackages(pkgs []goListPackage) []netxLinkedTestPackage 
 	return out
 }
 
-func inspectTestFilesLoopbackGuard(files map[string]*ast.File) (hasValidTestMain bool, reason string) {
-	foundTestMain := false
+func inspectTestFilesLoopbackGuard(files map[string]*ast.File, expectedPkg string) (hasValidTestMain bool, reason string) {
+	testMainCount := 0
+	var valid bool
+	var lastReason string
 	names := make([]string, 0, len(files))
 	for name := range files {
 		names = append(names, name)
@@ -801,28 +1024,35 @@ func inspectTestFilesLoopbackGuard(files map[string]*ast.File) (hasValidTestMain
 			continue
 		}
 		f := files[name]
-		aliases, isNetxPkg := netxAliasesForFile(f)
+		netxAliases, isNetxPkg := netxAliasesForFile(f)
+		osAliases := packageAliasesForFile(f, "os", "os")
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Recv != nil || fn.Name == nil || fn.Name.Name != "TestMain" || fn.Body == nil {
 				continue
 			}
-			foundTestMain = true
+			testMainCount++
 			if fileHasBuildConstraint(f) {
-				reason = name + ": TestMain file must not carry build constraints"
+				lastReason = name + ": TestMain file must not carry build constraints"
 				continue
 			}
-			if okReason := validateLoopbackGuardTestMain(fn.Body, aliases, isNetxPkg); okReason == "" {
-				return true, ""
+			if okReason := validateLoopbackGuardTestMain(fn, expectedPkg, netxAliases, osAliases, isNetxPkg); okReason == "" {
+				valid = true
 			} else {
-				reason = name + ": " + okReason
+				lastReason = name + ": " + okReason
 			}
 		}
 	}
-	if !foundTestMain {
-		return false, "missing TestMain installing netx.InstallLoopbackOnlyDialGuardForTest()"
+	if testMainCount == 0 {
+		return false, "missing TestMain calling os.Exit(netx.RunWithLoopbackDialGuardForTest(m, \"<pkg>\"))"
 	}
-	return false, reason
+	if testMainCount > 1 {
+		return false, fmt.Sprintf("found %d TestMain declarations; expected exactly one", testMainCount)
+	}
+	if valid {
+		return true, ""
+	}
+	return false, lastReason
 }
 
 func fileHasBuildConstraint(f *ast.File) bool {
@@ -840,6 +1070,24 @@ func fileHasBuildConstraint(f *ast.File) bool {
 		}
 	}
 	return false
+}
+
+func packageAliasesForFile(f *ast.File, importPath, defaultAlias string) map[string]bool {
+	aliases := make(map[string]bool)
+	for _, imp := range f.Imports {
+		if strings.Trim(imp.Path.Value, `"`) != importPath {
+			continue
+		}
+		if imp.Name != nil {
+			if imp.Name.Name == "_" || imp.Name.Name == "." {
+				continue
+			}
+			aliases[imp.Name.Name] = true
+		} else {
+			aliases[defaultAlias] = true
+		}
+	}
+	return aliases
 }
 
 func netxAliasesForFile(f *ast.File) (aliases map[string]bool, isNetxPkg bool) {
@@ -867,96 +1115,72 @@ func netxAliasesForFile(f *ast.File) (aliases map[string]bool, isNetxPkg bool) {
 	return aliases, isNetxPkg
 }
 
-func validateLoopbackGuardTestMain(body *ast.BlockStmt, aliases map[string]bool, isNetxPkg bool) string {
-	hasInstall := false
-	hasRun := false
-	hasCountExit := false
+func validateLoopbackGuardTestMain(fn *ast.FuncDecl, expectedPkg string, netxAliases map[string]bool, osAliases map[string]bool, isNetxPkg bool) string {
+	const expectedForm = `os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "<pkg>"))`
+	if fn.Type == nil || fn.Type.Params == nil || len(fn.Type.Params.List) != 1 || len(fn.Type.Params.List[0].Names) != 1 {
+		return "TestMain must accept a single named *testing.M parameter"
+	}
+	paramName := fn.Type.Params.List[0].Names[0].Name
+	if paramName == "" || paramName == "_" {
+		return "TestMain parameter must be named (not blank)"
+	}
+	if fn.Type.Results != nil && len(fn.Type.Results.List) != 0 {
+		return "TestMain must not declare return values"
+	}
+	if fn.Body == nil || len(fn.Body.List) != 1 {
+		return "TestMain body must contain exactly one statement: " + expectedForm
+	}
 
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.CallExpr:
-			switch fn := node.Fun.(type) {
-			case *ast.Ident:
-				if isNetxPkg && fn.Name == "InstallLoopbackOnlyDialGuardForTest" {
-					hasInstall = true
-				}
-			case *ast.SelectorExpr:
-				if fn.Sel == nil {
-					return true
-				}
-				if fn.Sel.Name == "InstallLoopbackOnlyDialGuardForTest" {
-					if id, ok := fn.X.(*ast.Ident); ok && aliases[id.Name] {
-						hasInstall = true
-					}
-				}
-				if fn.Sel.Name == "Run" {
-					hasRun = true
-				}
-			}
-		case *ast.IfStmt:
-			if exprCallsMethod(node.Cond, "Count") && blockCallsNonZeroExit(node.Body) {
-				hasCountExit = true
+	exprStmt, ok := fn.Body.List[0].(*ast.ExprStmt)
+	if !ok {
+		return "TestMain single statement must be an expression call: " + expectedForm
+	}
+	exitCall, ok := exprStmt.X.(*ast.CallExpr)
+	if !ok || exitCall.Ellipsis.IsValid() || len(exitCall.Args) != 1 {
+		return "TestMain must call " + expectedForm
+	}
+	exitSel, ok := exitCall.Fun.(*ast.SelectorExpr)
+	if !ok || exitSel.Sel == nil || exitSel.Sel.Name != "Exit" {
+		return "TestMain outer call must be os.Exit(...)"
+	}
+	exitPkgIdent, ok := exitSel.X.(*ast.Ident)
+	if !ok || !osAliases[exitPkgIdent.Name] {
+		return "TestMain outer call must reference imported os.Exit"
+	}
+
+	runCall, ok := exitCall.Args[0].(*ast.CallExpr)
+	if !ok || runCall.Ellipsis.IsValid() || len(runCall.Args) != 2 {
+		return "os.Exit argument must be netx.RunWithLoopbackDialGuardForTest(m, \"<pkg>\")"
+	}
+	validHelperCallee := false
+	switch callee := runCall.Fun.(type) {
+	case *ast.Ident:
+		validHelperCallee = isNetxPkg && callee.Name == "RunWithLoopbackDialGuardForTest"
+	case *ast.SelectorExpr:
+		if callee.Sel != nil && callee.Sel.Name == "RunWithLoopbackDialGuardForTest" {
+			if pkgIdent, ok := callee.X.(*ast.Ident); ok && netxAliases[pkgIdent.Name] {
+				validHelperCallee = true
 			}
 		}
-		return true
-	})
+	}
+	if !validHelperCallee {
+		return "os.Exit argument must call netx.RunWithLoopbackDialGuardForTest"
+	}
 
-	if !hasInstall {
-		return "TestMain does not call netx.InstallLoopbackOnlyDialGuardForTest()"
+	runnerArg, ok := runCall.Args[0].(*ast.Ident)
+	if !ok || runnerArg.Name != paramName {
+		return fmt.Sprintf("RunWithLoopbackDialGuardForTest first argument must be TestMain parameter %q", paramName)
 	}
-	if !hasRun {
-		return "TestMain does not run m.Run()"
+	pkgLit, ok := runCall.Args[1].(*ast.BasicLit)
+	if !ok || pkgLit.Kind != token.STRING {
+		return "RunWithLoopbackDialGuardForTest second argument must be a string literal package path"
 	}
-	if !hasCountExit {
-		return "TestMain does not exit non-zero when stats.Count() != 0"
+	pkgVal, err := strconv.Unquote(pkgLit.Value)
+	if err != nil || strings.TrimSpace(pkgVal) == "" {
+		return "RunWithLoopbackDialGuardForTest package path literal must be non-empty"
+	}
+	if expectedPkg != "" && pkgVal != expectedPkg {
+		return fmt.Sprintf("RunWithLoopbackDialGuardForTest pkg argument %q does not match package directory %q", pkgVal, expectedPkg)
 	}
 	return ""
-}
-
-func exprCallsMethod(expr ast.Expr, methodName string) bool {
-	if expr == nil {
-		return false
-	}
-	found := false
-	ast.Inspect(expr, func(n ast.Node) bool {
-		if found {
-			return false
-		}
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil && sel.Sel.Name == methodName {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
-}
-
-func blockCallsNonZeroExit(body *ast.BlockStmt) bool {
-	if body == nil {
-		return false
-	}
-	found := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		if found {
-			return false
-		}
-		call, ok := n.(*ast.CallExpr)
-		if !ok || len(call.Args) != 1 {
-			return true
-		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || sel.Sel == nil || sel.Sel.Name != "Exit" {
-			return true
-		}
-		if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.INT && lit.Value == "0" {
-			return true
-		}
-		found = true
-		return false
-	})
-	return found
 }
