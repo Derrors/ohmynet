@@ -311,18 +311,48 @@ func TestBasicAuthSignedBypassCookiePreventsBruteForceAndStripsFromUpstream(t *t
 		t.Fatalf("expected Cookie header stripped completely when only bypass cookie sent, got %v", gotOnly)
 	}
 
-	// 4. 篡改 Cookie、换路由、换凭据（均在限流窗口内）：一律不能跳过限流（返回 429）
-	tamperChar := "X"
-	if strings.HasSuffix(bypassCookie.Value, "X") {
-		tamperChar = "Y"
+	// 4. 篡改 Cookie（改中间字节）、仅改 base64 尾字符填充位、换路由、换凭据（均在限流窗口内）：一律不能跳过限流（返回 429）
+	expPart, sigPart, hasDot := strings.Cut(bypassCookie.Value, ".")
+	if !hasDot {
+		t.Fatalf("unexpected bypass cookie format: %q", bypassCookie.Value)
 	}
-	tampered := bypassCookie.Name + "=" + bypassCookie.Value[:len(bypassCookie.Value)-1] + tamperChar
+	sigBytes, err := base64.RawURLEncoding.Strict().DecodeString(sigPart)
+	if err != nil {
+		t.Fatalf("strict decode bypass cookie signature: %v", err)
+	}
+	midFlipped := append([]byte(nil), sigBytes...)
+	midFlipped[len(midFlipped)/2] ^= 0x55
+	tampered := bypassCookie.Name + "=" + expPart + "." + base64.RawURLEncoding.EncodeToString(midFlipped)
 	if r, err := doReq(clientA, "auth.example.com", "alice:pw-0421", tampered); err != nil {
 		t.Fatal(err)
 	} else {
 		_ = r.Body.Close()
 		if r.StatusCode != http.StatusTooManyRequests {
-			t.Fatalf("tampered cookie must not bypass rate limit, got %d", r.StatusCode)
+			t.Fatalf("tampered cookie (middle byte flipped) must not bypass rate limit, got %d", r.StatusCode)
+		}
+	}
+
+	// 仅翻转 32 字节 RawURL base64 尾字符的低位填充比特：非 Strict 解码会还原出完全相同的 32 字节，
+	// 启用 RawURLEncoding.Strict() 后必须拒绝这种非规范编码（返回 429）。
+	const urlB64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	lastIdx := strings.IndexByte(urlB64Alphabet, sigPart[len(sigPart)-1])
+	if lastIdx < 0 {
+		t.Fatalf("unexpected last base64 char %q", sigPart[len(sigPart)-1])
+	}
+	nonCanonicalSig := sigPart[:len(sigPart)-1] + string(urlB64Alphabet[lastIdx^1])
+	if looseDecoded, err := base64.RawURLEncoding.DecodeString(nonCanonicalSig); err != nil || string(looseDecoded) != string(sigBytes) {
+		t.Fatalf("test setup bug: expected non-strict decode to match original bytes (err=%v)", err)
+	}
+	if _, err := base64.RawURLEncoding.Strict().DecodeString(nonCanonicalSig); err == nil {
+		t.Fatal("test setup bug: expected Strict decode to reject non-canonical padding bits")
+	}
+	paddingTampered := bypassCookie.Name + "=" + expPart + "." + nonCanonicalSig
+	if r, err := doReq(clientA, "auth.example.com", "alice:pw-0421", paddingTampered); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("non-canonical padding-bit tampered cookie must be rejected with 429, got %d", r.StatusCode)
 		}
 	}
 	if r, err := doReq(clientB, "other.example.com", "alice:pw-0421", bypassCookie.Name+"="+bypassCookie.Value); err != nil {
@@ -733,16 +763,19 @@ func TestIngressListenerResourceLimitsAndSlowHeaderTimeout(t *testing.T) {
 		}
 		time.Sleep(30 * time.Millisecond)
 
-		// 全局名额已满（2/2）且 c1/c2 均为空闲保持连接：c3 必须淘汰最早进入空闲的 c1 并成功获得 200，同时 c2 保持存活。
-		c3, err := tls.Dial("tcp", addr, tlsCfg)
+		// 全局名额已满（2/2）且 c1/c2 均为空闲保持连接：c3 必须在 2 秒期限内淘汰最早进入空闲的 c1 并成功获得 200，
+		// 同时 c2 保持存活；若去掉 ConnState 驱逐，c3 会卡在 2 秒超时失败而非苦等 120 秒 IdleTimeout。
+		c3, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", addr, tlsCfg)
 		if err != nil {
-			t.Fatalf("dial c3: %v", err)
+			t.Fatalf("dial c3 within 2s deadline: %v", err)
 		}
 		defer c3.Close()
+		_ = c3.SetDeadline(time.Now().Add(2 * time.Second))
 		br3 := bufio.NewReader(c3)
 		if err := doH1Req(c3, br3); err != nil {
-			t.Fatalf("c3 should succeed by evicting earliest idle conn c1: %v", err)
+			t.Fatalf("c3 should succeed within 2s by evicting earliest idle conn c1: %v", err)
 		}
+		_ = c3.SetDeadline(time.Time{})
 
 		// c1 应已被服务端关闭
 		_ = c1.SetReadDeadline(time.Now().Add(500 * time.Millisecond))

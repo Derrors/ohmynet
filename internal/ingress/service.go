@@ -92,9 +92,10 @@ type Service struct {
 	adminHTTPAddrVal  atomic.Value // 存储 ohmynet 管理界面实际监听地址（并发安全，支持动态绑定端口更新）
 
 	authCacheMu       sync.RWMutex
+	authCacheGen      uint64                 // 缓存代数：clearAuthCache 与 InvalidateSecretCache 均递增，防止并发 Resolve 写回过期凭据
+	authCookieEpoch   uint64                 // Cookie 凭据代数：仅在 InvalidateSecretCache（密钥更新/删除）时递增，路由重载不影响已有合法 Cookie
 	authCache         map[string]string      // secretID -> stored JSON (user + bcrypt hash, never plaintext password)
-	authVerifiedCache map[[32]byte]time.Time // HMAC-SHA256(key, secretID|user|pass) -> expiresAt（仅存验证成功，M4）
-	authEpoch         atomic.Uint64          // 密钥失效代数：InvalidateSecretCache 递增，使旧免限流 Cookie 立即失效而不触发 bcrypt
+	authVerifiedCache map[[32]byte]time.Time // HMAC-SHA256(key, secretID|user|pass) -> expiresAt（仅存验证成功）
 
 	// reloadMu 串行化 Start / Stop / UpdateSettings 对监听器的启停与状态切换，避免并发重载泄漏 TCP 端口；
 	// 锁序约定：reloadMu 始终先于 listenerMu 获取，listenerMu 仅用于保护 listeners/started/curSettings 瞬时读写。
@@ -304,10 +305,21 @@ func (s *Service) ReloadCertificates(ctx context.Context) error {
 	return s.certStore.Reload(ctx, s.app, s.secrets, s.logger)
 }
 
-// InvalidateSecretCache 清空内存中的 basic_auth 哈希缓存及已验证凭据 HMAC 缓存（密钥更新/删除后调用，M4）。
+// InvalidateSecretCache 清空内存中的 basic_auth 哈希缓存及已验证凭据 HMAC 缓存，
+// 并递增 Cookie 凭据代数，使轮换/删除密钥前签发的免限流 Cookie 立即失效而不触发 bcrypt。
 func (s *Service) InvalidateSecretCache() {
-	s.authEpoch.Add(1)
 	s.authCacheMu.Lock()
+	s.authCacheGen++
+	s.authCookieEpoch++
+	s.authCache = make(map[string]string)
+	s.authVerifiedCache = make(map[[32]byte]time.Time)
+	s.authCacheMu.Unlock()
+}
+
+// clearAuthCache 仅清空内存缓存并递增缓存代数，不递增 Cookie 凭据代数（供路由重载使用，避免无关路由变更导致全部 Basic Auth Cookie 失效）。
+func (s *Service) clearAuthCache() {
+	s.authCacheMu.Lock()
+	s.authCacheGen++
 	s.authCache = make(map[string]string)
 	s.authVerifiedCache = make(map[[32]byte]time.Time)
 	s.authCacheMu.Unlock()
@@ -387,7 +399,7 @@ func (s *Service) ReloadRoutes(_ context.Context) error {
 		s.inboundStats.SetActiveKeys(activeKeys)
 	}
 	s.routes.Store(next)
-	s.InvalidateSecretCache()
+	s.clearAuthCache()
 	return nil
 }
 
@@ -1363,19 +1375,35 @@ func (s *Service) basicAuthCacheKey(secretID, user, pass string) [32]byte {
 	return sum
 }
 
-func (s *Service) isBasicAuthVerifiedCached(key [32]byte) bool {
+func (s *Service) currentAuthCookieEpoch() uint64 {
+	s.authCacheMu.RLock()
+	epoch := s.authCookieEpoch
+	s.authCacheMu.RUnlock()
+	return epoch
+}
+
+func (s *Service) isBasicAuthVerifiedCached(key [32]byte) (bool, uint64) {
 	now := s.now()
 	s.authCacheMu.RLock()
 	exp, ok := s.authVerifiedCache[key]
+	epoch := s.authCookieEpoch
 	s.authCacheMu.RUnlock()
-	return ok && now.Before(exp)
+	return ok && now.Before(exp), epoch
 }
 
-func (s *Service) cacheBasicAuthVerified(key [32]byte) {
+// cacheBasicAuthVerifiedIfCurrent 在仍处于同一 Cookie 凭据代数的前提下写入验证缓存。
+// 返回 false 表示校验期间发生了密钥轮换（authCookieEpoch 已变更），调用方必须拒绝本次旧凭据并不得签发 Cookie。
+func (s *Service) cacheBasicAuthVerifiedIfCurrent(key [32]byte, expectedGen, expectedEpoch uint64) bool {
 	now := s.now()
 	exp := now.Add(basicAuthVerifiedCacheTTL)
 	s.authCacheMu.Lock()
 	defer s.authCacheMu.Unlock()
+	if s.authCookieEpoch != expectedEpoch {
+		return false
+	}
+	if s.authCacheGen != expectedGen {
+		return true
+	}
 	if len(s.authVerifiedCache) >= basicAuthVerifiedCacheMax {
 		for k, v := range s.authVerifiedCache {
 			if !now.Before(v) {
@@ -1387,6 +1415,7 @@ func (s *Service) cacheBasicAuthVerified(key [32]byte) {
 		}
 	}
 	s.authVerifiedCache[key] = exp
+	return true
 }
 
 func (s *Service) validateBasicAuthBinding(ctx context.Context, access, secretID string) error {
@@ -1406,25 +1435,36 @@ func (s *Service) validateBasicAuthBinding(ctx context.Context, access, secretID
 	return nil
 }
 
-func (s *Service) resolveBasicAuthSecret(ctx context.Context, secretID string) (string, error) {
+func (s *Service) resolveBasicAuthSecret(ctx context.Context, secretID string) (string, uint64, uint64, error) {
 	if secretID == "" {
-		return "", errors.New("empty basic_auth secret id")
+		return "", 0, 0, errors.New("empty basic_auth secret id")
 	}
-	s.authCacheMu.RLock()
-	cached, ok := s.authCache[secretID]
-	s.authCacheMu.RUnlock()
-	if ok {
-		return cached, nil
-	}
+	const maxResolveAttempts = 3
+	for attempt := 0; attempt < maxResolveAttempts; attempt++ {
+		s.authCacheMu.RLock()
+		gen := s.authCacheGen
+		epoch := s.authCookieEpoch
+		cached, ok := s.authCache[secretID]
+		s.authCacheMu.RUnlock()
+		if ok {
+			return cached, gen, epoch, nil
+		}
 
-	val, err := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), secretID)
-	if err != nil {
-		return "", err
+		val, err := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), secretID)
+		if err != nil {
+			return "", 0, 0, err
+		}
+
+		s.authCacheMu.Lock()
+		if s.authCacheGen == gen && s.authCookieEpoch == epoch {
+			s.authCache[secretID] = val
+			s.authCacheMu.Unlock()
+			return val, gen, epoch, nil
+		}
+		// 解析期间发生了缓存失效或凭据轮换：丢弃此次过期结果（绝不写回缓存）并重读最新值。
+		s.authCacheMu.Unlock()
 	}
-	s.authCacheMu.Lock()
-	s.authCache[secretID] = val
-	s.authCacheMu.Unlock()
-	return val, nil
+	return "", 0, 0, errors.New("basic_auth secret rotated concurrently during resolve")
 }
 
 func (s *Service) findRouteRecord(id string) (*core.Record, error) {
