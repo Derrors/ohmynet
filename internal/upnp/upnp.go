@@ -1,8 +1,7 @@
-// Package upnp 提供严格只读并带来源/默认网关/同源校验的 SSDP 与 UPnP IGD 协议客户端，供 netdiag、ddns/ipsource 与 device/adapter/upnpigd 共同复用。
+// Package upnp 提供严格只读并带来源/默认网关/同源校验的 SSDP 与 UPnP IGD 协议客户端，供 netdiag、ddns/ipsource、device/discovery 与 device/adapter/upnpigd 共同复用。
 package upnp
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/xml"
@@ -140,6 +139,7 @@ type ReadOnlyUPnPClient struct {
 	timeout           time.Duration
 	onSOAPCall        func(SOAPCallLog)
 	httpClientFactory func(srcV4 netip.Addr) *http.Client
+	openUDP4          func(srcIP netip.Addr) (net.PacketConn, error)
 }
 
 // NewReadOnlyUPnPClient 创建绑定物理出口源地址的只读 UPnP 客户端。
@@ -316,7 +316,7 @@ func (c *ReadOnlyUPnPClient) QueryGatewayExternalIPv4(ctx context.Context, igd *
 	if err != nil {
 		return netip.Addr{}, err
 	}
-	ipStr := strings.TrimSpace(extractXMLElement(extBody, "NewExternalIPAddress"))
+	ipStr := strings.TrimSpace(ExtractXMLElement(extBody, "NewExternalIPAddress"))
 	if ipStr == "" {
 		return netip.Addr{}, errors.New("empty NewExternalIPAddress in UPnP response")
 	}
@@ -469,100 +469,35 @@ func effectivePort(u *url.URL) string {
 }
 
 func (c *ReadOnlyUPnPClient) discoverSSDP(ctx context.Context, srcV4 netip.Addr) ([]SSDPCandidate, error) {
-	conn, err := c.netMgr.ListenMulticastUDP4(srcV4)
-	if err != nil {
-		return nil, fmt.Errorf("open SSDP socket: %w", err)
-	}
-	defer func() { _ = conn.Close() }()
-
-	dstAddr, err := net.ResolveUDPAddr("udp4", ssdpMulticastAddr)
+	res, err := SearchSSDP(ctx, SSDPSearchOptions{
+		NetMgr:   c.netMgr,
+		SourceIP: srcV4,
+		Targets:  []string{SSDPTargetIGD1, SSDPTargetIGD2},
+		Timeout:  c.timeout,
+		OpenUDP4: c.openUDP4,
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	targets := []string{
-		"urn:schemas-upnp-org:device:InternetGatewayDevice:1",
-		"urn:schemas-upnp-org:device:InternetGatewayDevice:2",
-	}
-
-	waitDur := c.timeout
-	if waitDur <= 0 {
-		waitDur = 3 * time.Second
-	}
-	deadline := time.Now().Add(waitDur)
-	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-		deadline = dl
-	}
-	_ = conn.SetDeadline(deadline)
-
-	seen := make(map[string]struct{})
-	candidates := make([]SSDPCandidate, 0, 2)
-
-	for _, st := range targets {
-		req := fmt.Sprintf(
-			"M-SEARCH * HTTP/1.1\r\nHOST: %s\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: %s\r\n\r\n",
-			ssdpMulticastAddr, st,
-		)
-		c.netMgr.TraceUDP("ssdp", conn, dstAddr)
-		if _, err := conn.WriteToUDP([]byte(req), dstAddr); err != nil {
-			return nil, fmt.Errorf("send SSDP M-SEARCH: %w", err)
-		}
-	}
-
-	buf := make([]byte, 8192)
-	for {
-		select {
-		case <-ctx.Done():
-			return candidates, ctx.Err()
-		default:
-		}
-		n, raddr, err := conn.ReadFromUDP(buf)
-		if err != nil {
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				break
-			}
-			if len(candidates) > 0 {
-				break
-			}
-			return nil, fmt.Errorf("read SSDP response: %w", err)
-		}
-		if raddr == nil {
+	candidates := make([]SSDPCandidate, 0, len(res.Responses))
+	for _, resp := range res.Responses {
+		if !isValidSSDPLocationScheme(resp.Location) {
 			continue
 		}
-		senderIP, ok := netip.AddrFromSlice(raddr.IP)
-		if !ok {
-			continue
-		}
-		senderIP = senderIP.Unmap()
-		if loc := parseSSDPLocation(buf[:n]); loc != "" {
-			key := senderIP.String() + "|" + loc
-			if _, exists := seen[key]; !exists {
-				seen[key] = struct{}{}
-				candidates = append(candidates, SSDPCandidate{
-					Location: loc,
-					SenderIP: senderIP,
-				})
-			}
-		}
+		candidates = append(candidates, SSDPCandidate{
+			Location: resp.Location,
+			SenderIP: resp.SenderIP,
+		})
 	}
 	return candidates, nil
 }
 
-func parseSSDPLocation(raw []byte) string {
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		lower := strings.ToLower(line)
-		if strings.HasPrefix(lower, "location:") {
-			val := strings.TrimSpace(line[len("location:"):])
-			u, err := url.Parse(val)
-			if err == nil && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) && u.Host != "" {
-				return val
-			}
-		}
+func isValidSSDPLocationScheme(raw string) bool {
+	if raw == "" {
+		return false
 	}
-	return ""
+	u, err := url.Parse(raw)
+	return err == nil && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) && u.Host != ""
 }
 
 func (c *ReadOnlyUPnPClient) newHTTPClient(srcV4 netip.Addr) *http.Client {
@@ -658,7 +593,7 @@ func (c *ReadOnlyUPnPClient) QueryDescriptionURL(
 
 	// 1. GetExternalIPAddress
 	if extBody, err := c.CallReadOnlySOAP(ctx, httpClient, ctrlURL, desc.ServiceType, ActionGetExternalIPAddress); err == nil {
-		if ipStr := extractXMLElement(extBody, "NewExternalIPAddress"); ipStr != "" {
+		if ipStr := ExtractXMLElement(extBody, "NewExternalIPAddress"); ipStr != "" {
 			if ip, parseErr := netip.ParseAddr(strings.TrimSpace(ipStr)); parseErr == nil {
 				report.WANIPv4 = ip.Unmap().String()
 			}
@@ -669,8 +604,8 @@ func (c *ReadOnlyUPnPClient) QueryDescriptionURL(
 
 	// 2. GetStatusInfo（可选只读）
 	if statusBody, err := c.CallReadOnlySOAP(ctx, httpClient, ctrlURL, desc.ServiceType, ActionGetStatusInfo); err == nil {
-		report.ConnectionStatus = extractXMLElement(statusBody, "NewConnectionStatus")
-		if upStr := extractXMLElement(statusBody, "NewUptime"); upStr != "" {
+		report.ConnectionStatus = ExtractXMLElement(statusBody, "NewConnectionStatus")
+		if upStr := ExtractXMLElement(statusBody, "NewUptime"); upStr != "" {
 			if v, parseErr := strconv.ParseUint(strings.TrimSpace(upStr), 10, 64); parseErr == nil {
 				report.UptimeSeconds = v
 			}
@@ -679,7 +614,7 @@ func (c *ReadOnlyUPnPClient) QueryDescriptionURL(
 
 	// 3. GetConnectionTypeInfo（可选只读）
 	if typeBody, err := c.CallReadOnlySOAP(ctx, httpClient, ctrlURL, desc.ServiceType, ActionGetConnectionTypeInfo); err == nil {
-		report.ConnectionType = extractXMLElement(typeBody, "NewConnectionType")
+		report.ConnectionType = ExtractXMLElement(typeBody, "NewConnectionType")
 	}
 
 	return report, nil
@@ -823,7 +758,8 @@ func parseIGDDescription(data []byte) (*igdDescription, error) {
 	return out, nil
 }
 
-func extractXMLElement(data []byte, localName string) string {
+// ExtractXMLElement 从 XML/SOAP 响应体中提取首个匹配 localName（忽略大小写与命名空间前缀）的文本内容。
+func ExtractXMLElement(data []byte, localName string) string {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	for {
 		tok, err := dec.Token()

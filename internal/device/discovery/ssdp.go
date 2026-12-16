@@ -1,7 +1,6 @@
 package discovery
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/xml"
@@ -20,18 +19,18 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/upnp"
 )
 
 const (
-	ssdpMulticastAddr         = "239.255.255.250:1900"
 	defaultSSDPCollectWindow  = 2500 * time.Millisecond
 	defaultSSDPHTTPTimeout    = 3 * time.Second
-	defaultSSDPFetchBudget    = 10 * time.Second // M13：每轮 SSDP 描述抓取总时间预算 10 秒
-	maxSSDPLocationsPerSender = 4                // M13：每个发送方 IP 每轮最多抓取 4 个 LOCATION
-	maxSSDPDescBytes          = 64 * 1024        // M5 §3.1 #3：设备描述 XML 响应体上限 64 KiB
-	maxSSDPPacketBytes        = 8192
-	maxSSDPResponses          = 512
-	defaultSSDPCacheTTL       = 1 * time.Hour // M5 §3.1 #3：同一 LOCATION（含负缓存）缓存 1 小时
+	defaultSSDPFetchBudget    = 10 * time.Second
+	maxSSDPLocationsPerSender = 4
+	maxSSDPDescBytes          = 64 * 1024
+	maxSSDPPacketBytes        = upnp.DefaultSSDPMaxPacketBytes
+	maxSSDPResponses          = upnp.DefaultSSDPMaxResponses
+	defaultSSDPCacheTTL       = 1 * time.Hour
 	maxSSDPCacheEntries       = 512
 )
 
@@ -179,13 +178,6 @@ func isPrivateSSDPIP(ip netip.Addr) bool {
 	return netx.IsPrivateIPv4(ip) || netx.IsULA(ip)
 }
 
-type ssdpResponder struct {
-	senderIP netip.Addr
-	location string
-	server   string
-	st       string
-}
-
 // Discover 发送一次 `ST: ssdp:all` M-SEARCH 并只读解析合法私网响应方的设备描述。
 func (c *SSDPClient) Discover(ctx context.Context, ifaceName string, now time.Time) ([]device.ObservationInput, SSDPStats, error) {
 	if c == nil || c.netMgr == nil {
@@ -203,122 +195,61 @@ func (c *SSDPClient) Discover(ctx context.Context, ifaceName string, now time.Ti
 		return nil, SSDPStats{}, errors.New("physical egress has no IPv4 address for SSDP")
 	}
 
-	var conn net.PacketConn
-	if c.openUDP4 != nil {
-		conn, err = c.openUDP4(egress.IPv4)
-	} else {
-		conn, err = c.netMgr.ListenMulticastUDP4(egress.IPv4)
+	searchRes, err := upnp.SearchSSDP(ctx, upnp.SSDPSearchOptions{
+		NetMgr:         c.netMgr,
+		SourceIP:       egress.IPv4,
+		Targets:        []string{upnp.SSDPTargetAll},
+		Timeout:        c.collectWindow,
+		MaxPacketBytes: maxSSDPPacketBytes,
+		MaxResponses:   maxSSDPResponses,
+		OpenUDP4:       c.openUDP4,
+	})
+	var stats SSDPStats
+	if searchRes != nil {
+		stats.PacketsReceived = searchRes.PacketsReceived
 	}
 	if err != nil {
-		return nil, SSDPStats{}, fmt.Errorf("open ssdp udp4 socket: %w", err)
-	}
-	defer func() { _ = conn.Close() }()
-	// S2：ctx 取消时立即关闭 UDP socket，解除 ReadFrom 阻塞使 Stop 立刻返回。
-	stopClose := context.AfterFunc(ctx, func() {
-		_ = conn.Close()
-	})
-	defer stopClose()
-
-	dst := &net.UDPAddr{IP: net.IPv4(239, 255, 255, 250), Port: 1900}
-	req := fmt.Sprintf(
-		"M-SEARCH * HTTP/1.1\r\nHOST: %s\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n",
-		ssdpMulticastAddr,
-	)
-
-	deadline := time.Now().Add(c.collectWindow)
-	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-		deadline = dl
-	}
-	_ = conn.SetDeadline(deadline)
-
-	c.netMgr.TraceUDP("ssdp", conn, dst)
-	if _, err := conn.WriteTo([]byte(req), dst); err != nil {
-		return nil, SSDPStats{}, fmt.Errorf("send ssdp M-SEARCH: %w", err)
+		return nil, stats, err
 	}
 
-	var stats SSDPStats
-	responders := make(map[string]ssdpResponder)
-	buf := make([]byte, maxSSDPPacketBytes)
-	for stats.PacketsReceived < maxSSDPResponses {
-		select {
-		case <-ctx.Done():
-			return nil, stats, ctx.Err()
-		default:
-		}
-		n, raddr, rErr := conn.ReadFrom(buf)
-		if rErr != nil {
-			var ne net.Error
-			if errors.As(rErr, &ne) && ne.Timeout() {
-				break
-			}
-			break
-		}
-		if n <= 0 {
-			continue
-		}
-		stats.PacketsReceived++
-		ua, ok := raddr.(*net.UDPAddr)
-		if !ok || ua == nil {
-			continue
-		}
-		senderIP, ok := netip.AddrFromSlice(ua.IP)
-		if !ok {
-			continue
-		}
-		senderIP = senderIP.Unmap()
-		loc, srv, st := parseSSDPResponseHeaders(buf[:n])
-		if loc == "" && srv == "" {
-			continue
-		}
-		key := senderIP.String() + "|" + loc
-		if _, dup := responders[key]; !dup {
-			responders[key] = ssdpResponder{
-				senderIP: senderIP,
-				location: loc,
-				server:   srv,
-				st:       st,
-			}
-		}
-	}
-
-	// 按发送方 IP 聚合结果
+	// 按发送方 IP + LOCATION 稳定排序并聚合结果
 	byIP := make(map[string]device.ObservationInput)
-	keys := make([]string, 0, len(responders))
-	for k := range responders {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	stats.UniqueResponders = len(keys)
+	responses := append([]upnp.SSDPResponse(nil), searchRes.Responses...)
+	sort.Slice(responses, func(i, j int) bool {
+		ki := responses[i].SenderIP.String() + "|" + responses[i].Location
+		kj := responses[j].SenderIP.String() + "|" + responses[j].Location
+		return ki < kj
+	})
+	stats.UniqueResponders = len(responses)
 
 	fetchCtx, fetchCancel := context.WithTimeout(ctx, c.fetchBudget)
 	defer fetchCancel()
 	fetchedPerSender := make(map[netip.Addr]int)
 
-	for _, k := range keys {
-		resp := responders[k]
-		if !isPrivateSSDPIP(resp.senderIP) {
-			if resp.location != "" {
+	for _, resp := range responses {
+		if !isPrivateSSDPIP(resp.SenderIP) {
+			if resp.Location != "" {
 				stats.RejectedLocations++
 			}
 			continue
 		}
 
 		detail := map[string]any{}
-		if srvClean := redact.SanitizeDisplayString(resp.server, 255); srvClean != "" {
+		if srvClean := redact.SanitizeDisplayString(resp.Server, 255); srvClean != "" {
 			detail["server"] = srvClean
 		}
-		if stClean := redact.SanitizeDisplayString(resp.st, 255); stClean != "" {
+		if stClean := redact.SanitizeDisplayString(resp.ST, 255); stClean != "" {
 			detail["st"] = stClean
 		}
 		hostname := ""
 
-		if resp.location != "" {
-			locURL, vErr := ValidateSSDPLocationStrict(resp.location, resp.senderIP)
+		if resp.Location != "" {
+			locURL, vErr := ValidateSSDPLocationStrict(resp.Location, resp.SenderIP)
 			if vErr != nil {
 				stats.RejectedLocations++
-			} else if fetchedPerSender[resp.senderIP] < maxSSDPLocationsPerSender && fetchCtx.Err() == nil {
-				// M13：每个发送方每轮最多抓取 4 个 LOCATION，且全轮受 10 秒总预算约束，超出留待下一轮。
-				fetchedPerSender[resp.senderIP]++
+			} else if fetchedPerSender[resp.SenderIP] < maxSSDPLocationsPerSender && fetchCtx.Err() == nil {
+				// 每个发送方每轮最多抓取 4 个 LOCATION，且全轮受 10 秒总预算约束，超出留待下一轮。
+				fetchedPerSender[resp.SenderIP]++
 				desc, fromCache, fErr := c.FetchDescription(fetchCtx, locURL, egress.IPv4, now)
 				if fromCache {
 					stats.CacheHits++
@@ -350,7 +281,7 @@ func (c *SSDPClient) Discover(ctx context.Context, ifaceName string, now time.Ti
 			}
 		}
 
-		ipStr := resp.senderIP.String()
+		ipStr := resp.SenderIP.String()
 		if existing, ok := byIP[ipStr]; ok {
 			if hostname != "" && (existing.Hostname == "" || (isGenericSSDPName(existing.Hostname) && !isGenericSSDPName(hostname))) {
 				existing.Hostname = hostname
@@ -583,36 +514,4 @@ func chooseSSDPHostname(desc *SSDPDeviceDesc, model string) string {
 		return model
 	}
 	return desc.FriendlyName
-}
-
-func parseSSDPResponseHeaders(raw []byte) (location, server, st string) {
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	firstLine := true
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if firstLine {
-			firstLine = false
-			if !strings.HasPrefix(strings.ToUpper(line), "HTTP/") {
-				return "", "", ""
-			}
-			continue
-		}
-		if line == "" {
-			break
-		}
-		k, v, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		val := strings.TrimSpace(v)
-		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "location":
-			location = val
-		case "server":
-			server = val
-		case "st":
-			st = val
-		}
-	}
-	return location, server, st
 }
