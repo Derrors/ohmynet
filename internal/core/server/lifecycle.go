@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -69,10 +70,32 @@ type Services struct {
 	auditDrain  schedule.Runner
 }
 
-// Start 按依赖顺序启动全部后台调度服务及自更新待补写审计恢复/排空协程。
-func (s *Services) Start(ctx context.Context) {
+// ValidateRequiredDeps 校验全部依赖延迟注入的子服务均已完成必需依赖装配。
+func (s *Services) ValidateRequiredDeps() error {
 	if s == nil {
-		return
+		return nil
+	}
+	var errs []error
+	if s.ACME != nil {
+		if err := s.ACME.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.Ingress != nil {
+		if err := s.Ingress.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Start 校验必需依赖并按依赖顺序启动全部后台调度服务及自更新待补写审计恢复/排空协程。
+func (s *Services) Start(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	if err := s.ValidateRequiredDeps(); err != nil {
+		return err
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -81,13 +104,11 @@ func (s *Services) Start(ctx context.Context) {
 	s.schedMu.Lock()
 	if s.schedCancel != nil {
 		s.schedMu.Unlock()
-		return
+		return nil
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	s.schedCancel = cancel
 	s.schedMu.Unlock()
-
-	logger := s.log()
 
 	if s.Netdiag != nil {
 		s.Netdiag.Start(runCtx)
@@ -99,11 +120,15 @@ func (s *Services) Start(ctx context.Context) {
 		s.Traffic.Start(runCtx)
 	}
 	if s.ACME != nil {
-		s.ACME.Start(runCtx)
+		if err := s.ACME.Start(runCtx); err != nil {
+			s.Stop()
+			return err
+		}
 	}
 	if s.Ingress != nil {
 		if startErr := s.Ingress.Start(runCtx); startErr != nil {
-			logger.Warn("ingress startup encountered error", "error", startErr)
+			s.Stop()
+			return startErr
 		}
 	}
 	if s.Tunnel != nil {
@@ -123,6 +148,7 @@ func (s *Services) Start(ctx context.Context) {
 	}
 
 	s.StartAuditDrain(runCtx)
+	return nil
 }
 
 // StartAuditDrain 在服务启动后恢复意外崩溃残留的 .draining-* 更新审计文件并受控周期排空待补写队列。

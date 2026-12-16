@@ -306,7 +306,9 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				RegisterRoutesWithOptions(se, svcs, rt.webFS, RouteOptions{
 					AllowedOrigins: allowedOrigins,
 				})
-				svcs.Start(schedCtx)
+				if err := svcs.Start(schedCtx); err != nil {
+					return fmt.Errorf("start services: %w", err)
+				}
 				rt.Logger.Info("ohmynet server listening",
 					"http", httpAddr,
 					"data_dir", rt.DataRootDir,

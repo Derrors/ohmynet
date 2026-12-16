@@ -14,7 +14,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/agentproto"
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
-	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
@@ -236,6 +235,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		MihomoManaged: mihomoManagedSvc,
 		Reconciler:    reconciler,
 		Audit:         auditSvc,
+		UserLookup:    authSvc.LookupUserTokenKey,
 		Logger:        logger,
 	})
 	if err != nil {
@@ -279,6 +279,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		NetMgr:      netMgr,
 		Secrets:     secretSvc,
 		Audit:       auditSvc,
+		UserLookup:  authSvc.LookupUserTokenKey,
 		Logger:      logger,
 	})
 	if err != nil {
@@ -354,21 +355,9 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 			logHub:    mihomoLogHub,
 			logger:    logger,
 		},
-		UserLookup: func(userID string) (string, bool) {
-			rec, err := app.FindRecordById(collections.CollectionUsers, userID)
-			if err != nil || rec == nil {
-				return "", false
-			}
-			return rec.TokenKey(), true
-		},
-		DeviceLookup: func(_ context.Context, deviceID string) (string, bool, error) {
-			rec, err := app.FindRecordById(collections.CollectionDevices, deviceID)
-			if err != nil || rec == nil {
-				return "", false, nil
-			}
-			return rec.GetString("name"), true, nil
-		},
-		Logger: logger,
+		UserLookup:   authSvc.LookupUserTokenKey,
+		DeviceLookup: deviceSvc.LookupName,
+		Logger:       logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init proxy service: %w", err)
@@ -491,11 +480,17 @@ type acmeDNSProviderAdapter struct {
 
 func (a *acmeDNSProviderAdapter) GetDNSProviderInfo(ctx context.Context, id string) (*acme.DNSProviderInfo, error) {
 	if a == nil || a.svc == nil {
-		return nil, nil
+		return nil, fmt.Errorf("%w: ddns service unavailable", acme.ErrDependencyMissing)
 	}
 	dto, err := a.svc.GetProvider(ctx, id)
-	if err != nil || dto == nil {
+	if err != nil {
+		if errors.Is(err, ddns.ErrNotFound) {
+			return nil, acme.ErrNotFound
+		}
 		return nil, err
+	}
+	if dto == nil {
+		return nil, acme.ErrNotFound
 	}
 	return &acme.DNSProviderInfo{
 		ID:           dto.ID,
@@ -507,7 +502,7 @@ func (a *acmeDNSProviderAdapter) GetDNSProviderInfo(ctx context.Context, id stri
 
 func (a *acmeDNSProviderAdapter) ListDNSProviderInfos(ctx context.Context) ([]acme.DNSProviderInfo, error) {
 	if a == nil || a.svc == nil {
-		return nil, nil
+		return nil, fmt.Errorf("%w: ddns service unavailable", acme.ErrDependencyMissing)
 	}
 	list, err := a.svc.ListProviders(ctx)
 	if err != nil {
@@ -531,7 +526,7 @@ type acmeIngressHostnameAdapter struct {
 
 func (a *acmeIngressHostnameAdapter) ListIngressHostnames(ctx context.Context) ([]string, error) {
 	if a == nil || a.svc == nil {
-		return nil, nil
+		return nil, fmt.Errorf("%w: ingress service unavailable", acme.ErrDependencyMissing)
 	}
 	routes, err := a.svc.ListRoutes(ctx)
 	if err != nil {
@@ -552,7 +547,7 @@ type ingressCertProviderAdapter struct {
 
 func (a *ingressCertProviderAdapter) ListIngressCertificates(ctx context.Context) ([]ingress.CertificateMaterial, error) {
 	if a == nil || a.svc == nil {
-		return nil, nil
+		return nil, fmt.Errorf("%w: acme service unavailable", ingress.ErrDependencyMissing)
 	}
 	certs, err := a.svc.ListDeployableCertificates(ctx)
 	if err != nil {

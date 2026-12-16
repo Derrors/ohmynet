@@ -32,6 +32,7 @@ func TestOwnedRouteReconcilerProtectionAndIdempotency(t *testing.T) {
 		App:           app,
 		NetMgr:        netx.NewManager(netx.Config{Sys: staticIngressTestSysNet{}}),
 		Secrets:       secSvc,
+		CertProvider:  dbTestCertProvider{app: app},
 		Audit:         auditSvc,
 		Reconciler:    exec,
 		AdminHTTPAddr: "127.0.0.1:8787",

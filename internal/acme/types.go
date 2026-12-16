@@ -98,6 +98,8 @@ var (
 	ErrUnsafeExportPath = errors.New("unsafe certificate export path")
 	// ErrDailyLimitReached 表示该证书今日签发/续签尝试次数已达上限。
 	ErrDailyLimitReached = errors.New("certificate daily ACME attempt limit reached")
+	// ErrDependencyMissing 表示必需的跨模块依赖接口尚未注入。
+	ErrDependencyMissing = errors.New("acme required dependency not configured")
 )
 
 // SecretStore 定义 acme 依赖的最小密钥库接口，遵循模块边界（不直接查 secrets 表）。

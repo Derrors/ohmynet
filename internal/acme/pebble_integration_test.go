@@ -158,6 +158,8 @@ func TestPebbleDNS01ZeroLegoDNSQueries(t *testing.T) {
 		Audit:                    auditSvc,
 		Reconciler:               recExec,
 		Registry:                 reg,
+		DNSProviders:             dbTestDNSProviderReader{app: app},
+		IngressHostnames:         dbTestIngressHostnameReader{app: app},
 		PropagationTimeout:       30 * time.Second,
 		PollingInterval:          300 * time.Millisecond,
 		AuthoritativeDNSOverride: challDNSAddr,

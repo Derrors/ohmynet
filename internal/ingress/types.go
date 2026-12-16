@@ -49,6 +49,8 @@ var (
 	ErrInvalidInput = errors.New("invalid ingress input")
 	// ErrAdminUIProtected 表示上游指向 ohmynet 管理界面且未显式开启 allow_admin_ui。
 	ErrAdminUIProtected = errors.New("upstream points to ohmynet admin UI; set allow_admin_ui=true explicitly to allow")
+	// ErrDependencyMissing 表示必需的跨模块依赖接口尚未注入。
+	ErrDependencyMissing = errors.New("ingress required dependency not configured")
 )
 
 // SecretStore 定义 ingress 依赖的最小密钥库接口。

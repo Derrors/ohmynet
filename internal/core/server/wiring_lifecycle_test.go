@@ -386,7 +386,9 @@ func TestServicesStopCompletesExposureRollbackBeforeStoppingDependents(t *testin
 	svcs.Exposure.Stop()
 	svcs.Exposure = expSvc
 
-	svcs.Start(ctx)
+	if err := svcs.Start(ctx); err != nil {
+		t.Fatalf("svcs.Start: %v", err)
+	}
 
 	stBefore, err := svcs.Ingress.Status(ctx)
 	if err != nil || len(stBefore.Listeners) == 0 {
@@ -614,5 +616,61 @@ func TestWiringProxyDeleteBeforeAndAbortHooksManagePendingMarker(t *testing.T) {
 	}
 	if containsID(pendingAfterSuccess, inst.ID) {
 		t.Fatalf("expected %s cleared after successful delete cleanup, got %v", pendingKey, pendingAfterSuccess)
+	}
+}
+
+// TestServicesStartFailsWhenRequiredDependencyMissing 验证组合根装配后若缺少任一必需的跨模块延迟依赖，
+// Services.Start 必须返回明确错误并中止启动，不得静默降级或回退直查数据库。
+func TestServicesStartFailsWhenRequiredDependencyMissing(t *testing.T) {
+	cases := []struct {
+		name    string
+		breakFn func(svcs *server.Services)
+		wantErr error
+	}{
+		{
+			name: "missing_acme_dns_provider_reader",
+			breakFn: func(svcs *server.Services) {
+				svcs.ACME.SetDNSProviderInfoReader(nil)
+			},
+			wantErr: acme.ErrDependencyMissing,
+		},
+		{
+			name: "missing_acme_ingress_hostname_reader",
+			breakFn: func(svcs *server.Services) {
+				svcs.ACME.SetIngressHostnameReader(nil)
+			},
+			wantErr: acme.ErrDependencyMissing,
+		},
+		{
+			name: "missing_ingress_certificate_provider",
+			breakFn: func(svcs *server.Services) {
+				svcs.Ingress.SetCertificateProvider(nil)
+			},
+			wantErr: ingress.ErrDependencyMissing,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app := pbtest.NewApp(t)
+			mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{DataRootDir: t.TempDir()})
+			if err != nil {
+				t.Fatalf("load master key: %v", err)
+			}
+			svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{
+				DataRootDir: t.TempDir(),
+				SysNet:      staticMCPTestSysNet{},
+			})
+			if err != nil {
+				t.Fatalf("NewServicesWithOptions: %v", err)
+			}
+			t.Cleanup(svcs.Stop)
+
+			tc.breakFn(svcs)
+
+			if err := svcs.Start(context.Background()); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected Services.Start error %v, got %v", tc.wantErr, err)
+			}
+		})
 	}
 }

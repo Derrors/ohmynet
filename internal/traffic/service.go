@@ -17,6 +17,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/settings"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/geoip"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
@@ -54,6 +55,7 @@ type ServiceConfig struct {
 	NetMgr      *netx.Manager
 	Secrets     geoip.SecretResolver
 	Audit       audit.Recorder
+	UserLookup  streamguard.UserLookupFunc
 	Logger      *slog.Logger
 	Clock       func() time.Time
 
@@ -117,6 +119,7 @@ type Service struct {
 	mihomo         InstanceProvider
 	secrets        geoip.SecretResolver
 	audit          audit.Recorder
+	userLookup     streamguard.UserLookupFunc
 	logger         *slog.Logger
 	clock          func() time.Time
 
@@ -530,6 +533,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		mihomo:               cfg.Mihomo,
 		secrets:              cfg.Secrets,
 		audit:                cfg.Audit,
+		userLookup:           cfg.UserLookup,
 		logger:               logger,
 		clock:                clock,
 		flushInterval:        cfg.FlushInterval,

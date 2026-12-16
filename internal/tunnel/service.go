@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
@@ -66,6 +67,7 @@ type ServiceConfig struct {
 	AgentProvider               AgentProvider
 	Reconciler                  *reconcile.Executor // 可选：提供时将 tunnel 注册为 reconcile.StepApplier（M3d D2，仅处理 owned 对象）
 	Audit                       audit.Recorder
+	UserLookup                  streamguard.UserLookupFunc
 	Logger                      *slog.Logger
 	ResolveTimeout              time.Duration
 	ResolveInterval             time.Duration
@@ -206,6 +208,10 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 
 	app := cfg.App
+	userLookup := cfg.UserLookup
+	if userLookup == nil {
+		userLookup = auth.NewUserTokenKeyLookup(app)
+	}
 	svc := &Service{
 		app:             app,
 		dataDir:         tunnelDataDir,
@@ -220,13 +226,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		resolveHostFn:   cfg.ResolveHostFunc,
 		selectLocalIPFn: cfg.SelectLocalIPFunc,
 		streamGuard: streamguard.New(streamguard.Config{
-			UserLookup: func(userID string) (string, bool) {
-				rec, err := app.FindRecordById(collections.CollectionUsers, userID)
-				if err != nil || rec == nil {
-					return "", false
-				}
-				return rec.TokenKey(), true
-			},
+			UserLookup: userLookup,
 		}),
 		serverLastState:      make(map[string]frpengine.ServerState),
 		serverStateChangedAt: make(map[string]time.Time),

@@ -45,7 +45,7 @@ type ServiceConfig struct {
 	App             core.App
 	NetMgr          *netx.Manager
 	Secrets         SecretStore
-	CertProvider    CertificateProvider // 可选：提供时替代直接查询 certificates 表加载可部署证书
+	CertProvider    CertificateProvider // 必需依赖（亦可启动前经 SetCertificateProvider 注入）
 	Audit           audit.Recorder
 	Reconciler      *reconcile.Executor // 可选：提供时将 ingress 注册为 reconcile.StepApplier（M3d D2，仅处理 owned 对象）
 	AdminHTTPAddr   string              // ohmynet 管理界面实际监听地址，用于端口冲突校验与管理界面反代保护
@@ -208,8 +208,11 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return svc, nil
 }
 
-// Start 加载已持久化的监听设置、证书与路由，并启动已配置的 direct / frp 监听器。
+// Start 校验必需依赖、加载已持久化的监听设置、证书与路由，并启动已配置的 direct / frp 监听器。
 func (s *Service) Start(ctx context.Context) error {
+	if err := s.ValidateRequiredDeps(); err != nil {
+		return err
+	}
 	if err := s.ReloadCertificates(ctx); err != nil {
 		s.logger.Warn("initial ingress certificate load failed", "error", err)
 	}
@@ -299,22 +302,36 @@ func (s *Service) Stop() {
 	s.transportSkipVerifyNoAdmin.CloseIdleConnections()
 }
 
-// SetCertificateProvider 运行时注入可选的证书提供者（通常在 acme 初始化后由 server 装配调用）。
+// SetCertificateProvider 运行时注入必需的证书提供者（通常在 acme 初始化后由组合根装配调用）。
 func (s *Service) SetCertificateProvider(p CertificateProvider) {
 	s.certProviderMu.Lock()
 	s.certProvider = p
 	s.certProviderMu.Unlock()
 }
 
-// ReloadCertificates 从证书提供者（若已注入）或数据库热重载所有可部署证书（不重启监听器）。
+// ValidateRequiredDeps 校验所有可延迟注入的必需跨模块依赖是否均已就绪。
+func (s *Service) ValidateRequiredDeps() error {
+	if s == nil {
+		return nil
+	}
+	s.certProviderMu.RLock()
+	provider := s.certProvider
+	s.certProviderMu.RUnlock()
+	if provider == nil {
+		return fmt.Errorf("%w: CertificateProvider", ErrDependencyMissing)
+	}
+	return nil
+}
+
+// ReloadCertificates 从已注入的证书提供者热重载所有可部署证书（不重启监听器）。
 func (s *Service) ReloadCertificates(ctx context.Context) error {
 	s.certProviderMu.RLock()
 	provider := s.certProvider
 	s.certProviderMu.RUnlock()
-	if provider != nil {
-		return s.certStore.ReloadFromProvider(ctx, provider, s.secrets, s.logger)
+	if provider == nil {
+		return fmt.Errorf("%w: CertificateProvider", ErrDependencyMissing)
 	}
-	return s.certStore.Reload(ctx, s.app, s.secrets, s.logger)
+	return s.certStore.ReloadFromProvider(ctx, provider, s.secrets, s.logger)
 }
 
 // InvalidateSecret 针对指定 secretID 精准清理其 basic_auth 哈希缓存及已验证凭据缓存，

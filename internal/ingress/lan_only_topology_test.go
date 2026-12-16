@@ -86,6 +86,7 @@ func newTopologyIngressService(t *testing.T, sys netx.SysNet) (*Service, *netx.M
 		App:           app,
 		NetMgr:        netMgr,
 		Secrets:       secSvc,
+		CertProvider:  &dbInternalTestCertProvider{app: app},
 		AdminHTTPAddr: "127.0.0.1:8787",
 		Logger:        logger,
 	})

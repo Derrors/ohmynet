@@ -33,14 +33,16 @@ func seedACMEExportTestDeps(t *testing.T, env *acmeTestEnv) (*acme.Service, stri
 	exportRoot := t.TempDir()
 
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		ExportRoot: exportRoot,
-		Now:        env.nowFn,
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		ExportRoot:       exportRoot,
+		Now:              env.nowFn,
 		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
 			return "https://acme.example.com/acct/export-test", nil
 		},
@@ -290,15 +292,17 @@ func TestCertificateExportDirSymlinkAliasRejectedOnCreateUpdateExportAndStartup(
 
 	certBNew, keyBNew := makeSelfSignedPEM(t, "post-b.example.com", env.now.Add(-time.Hour), env.now.Add(60*24*time.Hour))
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		ExportRoot: exportRoot,
-		Logger:     logger,
-		Now:        env.nowFn,
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		ExportRoot:       exportRoot,
+		Logger:           logger,
+		Now:              env.nowFn,
 		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
 			return "https://acme.example.com/acct/symlink-test", nil
 		},
@@ -547,7 +551,9 @@ func TestServiceStartTriggersStartupExportRecovery(t *testing.T) {
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
-	svc.Start(runCtx)
+	if err := svc.Start(runCtx); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
 	defer func() {
 		cancel()
 		svc.Stop()
@@ -587,15 +593,17 @@ func TestRecoverStartupExportsTryLockSkipsActiveIssuanceWithoutBlockingOrOverwri
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		ExportRoot: exportRoot,
-		Logger:     logger,
-		Now:        env.nowFn,
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		ExportRoot:       exportRoot,
+		Logger:           logger,
+		Now:              env.nowFn,
 		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
 			return "https://acme.example.com/acct/trylock-test", nil
 		},
@@ -772,14 +780,16 @@ func TestFailedIssuanceRecoversSkippedStartupExportLeftovers(t *testing.T) {
 	release := func() { releaseOnce.Do(func() { close(releaseIssue) }) }
 
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		ExportRoot: exportRoot,
-		Now:        env.nowFn,
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		ExportRoot:       exportRoot,
+		Now:              env.nowFn,
 		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
 			return "https://acme.example.com/acct/fail-recover", nil
 		},

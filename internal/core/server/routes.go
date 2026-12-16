@@ -7,6 +7,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -48,7 +49,7 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 
 	svcs.Auth.RegisterRoutes(se)
 	svcs.Secret.RegisterRoutes(se)
-	svcs.Audit.RegisterRoutes(se)
+	svcs.Audit.RegisterRoutes(se, auth.RequireUser())
 	if svcs.Netdiag != nil {
 		svcs.Netdiag.RegisterRoutes(se)
 	}

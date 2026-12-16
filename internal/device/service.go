@@ -222,6 +222,25 @@ func (s *Service) Get(_ context.Context, id string) (*DeviceDTO, error) {
 	return &items[0], nil
 }
 
+// LookupName 按设备 ID 查询设备名称，供跨模块轻量只读关联使用（不存在时返回 "", false, nil）。
+func (s *Service) LookupName(_ context.Context, id string) (string, bool, error) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return "", false, nil
+	}
+	rec, err := s.app.FindRecordById(collections.CollectionDevices, cleanID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if rec == nil {
+		return "", false, nil
+	}
+	return rec.GetString("name"), true, nil
+}
+
 // Create 新建手动设备记录，执行类型/MAC/IP 规范化、跨设备 MAC/IP 冲突校验并写入审计日志。
 func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) (*DeviceDTO, error) {
 	name := strings.TrimSpace(in.Name)

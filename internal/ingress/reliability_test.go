@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,16 +21,19 @@ import (
 	"net/http/httputil"
 	"net/textproto"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	_ "github.com/Derrors/ohmynet/migrations"
 
+	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
@@ -291,6 +295,7 @@ func TestServiceConcurrentListenerReloadNoLeak(t *testing.T) {
 		App:           app,
 		NetMgr:        netx.NewManager(netx.Config{Sys: staticIngressInternalSysNet{}}),
 		Secrets:       secSvc,
+		CertProvider:  &dbInternalTestCertProvider{app: app},
 		AdminHTTPAddr: "127.0.0.1:8787",
 		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -345,11 +350,45 @@ func TestServiceConcurrentListenerReloadNoLeak(t *testing.T) {
 	}
 }
 
+type dbInternalTestCertProvider struct {
+	app core.App
+}
+
+func (p *dbInternalTestCertProvider) ListIngressCertificates(_ context.Context) ([]CertificateMaterial, error) {
+	col, err := p.app.FindCollectionByNameOrId(collections.CollectionCertificates)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := p.app.RecordQuery(col).
+		Where(dbx.HashExp{
+			"deploy_ingress": true,
+			"status":         []any{"valid", "pending", "renewing"},
+		}).
+		OrderBy("updated DESC", "id DESC").
+		All(&recs); err != nil {
+		return nil, err
+	}
+	out := make([]CertificateMaterial, 0, len(recs))
+	for _, rec := range recs {
+		out = append(out, CertificateMaterial{
+			ID:          rec.Id,
+			CertPEM:     strings.TrimSpace(rec.GetString("cert_pem")),
+			KeySecretID: strings.TrimSpace(rec.GetString("key")),
+		})
+	}
+	return out, nil
+}
+
 type stubCertProvider struct {
 	materials []CertificateMaterial
+	err       error
 }
 
 func (p *stubCertProvider) ListIngressCertificates(_ context.Context) ([]CertificateMaterial, error) {
+	if p.err != nil {
+		return nil, p.err
+	}
 	return p.materials, nil
 }
 
@@ -404,6 +443,21 @@ func TestServiceCertificateProviderInjection(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// 未注入必需依赖 CertificateProvider 时，Start 与 ReloadCertificates 均必须明确返回 ErrDependencyMissing。
+	if err := svc.Start(context.Background()); !errors.Is(err, ErrDependencyMissing) {
+		t.Fatalf("expected Start without CertProvider to fail with ErrDependencyMissing, got %v", err)
+	}
+	if err := svc.ReloadCertificates(context.Background()); !errors.Is(err, ErrDependencyMissing) {
+		t.Fatalf("expected ReloadCertificates without CertProvider to fail with ErrDependencyMissing, got %v", err)
+	}
+
+	// 提供者返回错误时，ReloadCertificates 必须透传错误而不是静默吞掉。
+	injectedErr := errors.New("cert provider read failed")
+	svc.SetCertificateProvider(&stubCertProvider{err: injectedErr})
+	if err := svc.ReloadCertificates(context.Background()); !errors.Is(err, injectedErr) {
+		t.Fatalf("expected ReloadCertificates to propagate provider error, got %v", err)
 	}
 
 	svc.SetCertificateProvider(&stubCertProvider{

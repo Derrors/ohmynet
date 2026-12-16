@@ -30,10 +30,14 @@ func isSchedulerOrigin(ctx context.Context) bool {
 }
 
 // Start 启动 ACME 后台任务：
+// 0. 校验必需的跨模块依赖均已注入，缺失时拒绝启动；
 // 1. 启动时立即补清 acme_pending_txt 中因上次异常中断而残留的 TXT 记录；
-// 2. 启动约 1 分钟后先执行一次自动续签巡检（M5，防止频繁重启导致 12h ticker 永远不触发）；
-// 3. 随后按 renewCheckInterval（默认 12h）周期巡检续签并重试远端 TXT 残留清理（S6）。
-func (s *Service) Start(ctx context.Context) {
+// 2. 启动约 1 分钟后先执行一次自动续签巡检；
+// 3. 随后按 renewCheckInterval（默认 12h）周期巡检续签并重试远端 TXT 残留清理。
+func (s *Service) Start(ctx context.Context) error {
+	if err := s.ValidateRequiredDeps(); err != nil {
+		return err
+	}
 	startedAt := s.now().UTC()
 	s.schedRunner.Start(ctx, "acme.renew", s.logger, func(runCtx context.Context) {
 		// 1. 启动时立即恢复已配置导出目录中可能残留的受管临时/备份文件（并在需要时重新导出有效证书）。
@@ -79,6 +83,7 @@ func (s *Service) Start(ctx context.Context) {
 			}
 		}
 	})
+	return nil
 }
 
 // Stop 优雅停止后台续签调度器并等待其退出。

@@ -3,6 +3,7 @@ package ddns
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -53,11 +54,18 @@ func (s *Service) invalidateProviderZoneCache(providerID string) {
 	s.zoneCacheMu.Unlock()
 }
 
-// GetProvider 返回单个 DNS 服务商元数据（供外部模块通过接口读取，不直接查 dns_providers 表，M3d C2）。
+// GetProvider 返回单个 DNS 服务商元数据，供外部模块通过只读接口查询。
 func (s *Service) GetProvider(ctx context.Context, providerID string) (*ProviderDTO, error) {
-	rec, err := s.app.FindRecordById(collections.CollectionDNSProviders, strings.TrimSpace(providerID))
-	if err != nil {
+	cleanID := strings.TrimSpace(providerID)
+	if cleanID == "" {
 		return nil, ErrNotFound
+	}
+	rec, err := s.app.FindRecordById(collections.CollectionDNSProviders, cleanID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("find dns provider %q: %w", cleanID, err)
 	}
 	if !s.registry.IsSupported(rec.GetString("type")) {
 		return nil, ErrNotFound

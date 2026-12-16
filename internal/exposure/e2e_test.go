@@ -262,20 +262,18 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 	}); err != nil {
 		t.Fatalf("UpdateSettings ingress: %v", err)
 	}
-	if err := ingressSvc.Start(ctx); err != nil {
-		t.Fatalf("ingress.Start: %v", err)
-	}
-	t.Cleanup(ingressSvc.Stop)
 
 	caCert, caKey, caPool := generateTestRootCA(t)
 	acmeSvc, err := acme.NewService(acme.ServiceConfig{
-		App:        app,
-		NetMgr:     netMgr,
-		Secrets:    secSvc,
-		Audit:      auditSvc,
-		Reconciler: reconciler,
-		Registry:   reg,
-		Logger:     logger,
+		App:              app,
+		NetMgr:           netMgr,
+		Secrets:          secSvc,
+		Audit:            auditSvc,
+		Reconciler:       reconciler,
+		Registry:         reg,
+		DNSProviders:     testACMEDNSProviderAdapter{svc: ddnsSvc},
+		IngressHostnames: testACMEIngressHostnameAdapter{svc: ingressSvc},
+		Logger:           logger,
 		OnCertUpdated: func(c context.Context) error {
 			return ingressSvc.ReloadCertificates(c)
 		},
@@ -290,6 +288,11 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
+	ingressSvc.SetCertificateProvider(testIngressCertProviderAdapter{svc: acmeSvc})
+	if err := ingressSvc.Start(ctx); err != nil {
+		t.Fatalf("ingress.Start: %v", err)
+	}
+	t.Cleanup(ingressSvc.Stop)
 
 	agentSvc, err := agent.NewService(agent.ServiceConfig{
 		App:       app,

@@ -35,14 +35,14 @@ type DNSProviderInfo struct {
 }
 
 // DNSProviderInfoReader 抽象 DNS 服务商只读查询能力（通常由 ddns 模块提供，避免跨模块直接查询 dns_providers 表）。
-// 未注入时自动回退到内置数据库查询，保持向后兼容。
+// 该接口为必需依赖，可通过 ServiceConfig 或 SetDNSProviderInfoReader 在启动前注入。
 type DNSProviderInfoReader interface {
 	GetDNSProviderInfo(ctx context.Context, id string) (*DNSProviderInfo, error)
 	ListDNSProviderInfos(ctx context.Context) ([]DNSProviderInfo, error)
 }
 
 // IngressHostnameReader 抽象 ingress 路由域名列表只读查询能力（通常由 ingress 模块提供，避免跨模块直接查询 ingress_routes 表）。
-// 未注入时自动回退到内置数据库查询，保持向后兼容。
+// 该接口为必需依赖，可通过 ServiceConfig 或 SetIngressHostnameReader 在启动前注入。
 type IngressHostnameReader interface {
 	ListIngressHostnames(ctx context.Context) ([]string, error)
 }
@@ -63,8 +63,8 @@ type ServiceConfig struct {
 	Audit                    audit.Recorder
 	Reconciler               *reconcile.Executor
 	Registry                 *provider.Registry
-	DNSProviders             DNSProviderInfoReader // 可选：提供时替代直接查询 dns_providers 表
-	IngressHostnames         IngressHostnameReader // 可选：提供时替代直接查询 ingress_routes 表
+	DNSProviders             DNSProviderInfoReader // 必需依赖（亦可启动前经 SetDNSProviderInfoReader 注入）
+	IngressHostnames         IngressHostnameReader // 必需依赖（亦可启动前经 SetIngressHostnameReader 注入）
 	Logger                   *slog.Logger
 	ExportRoot               string // 默认从 OHMYNET_CERT_EXPORT_ROOT 读取
 	PlanTTL                  time.Duration
@@ -226,18 +226,33 @@ func (s *Service) SetOnCertUpdated(fn func(ctx context.Context) error) {
 	s.hookMu.Unlock()
 }
 
-// SetDNSProviderInfoReader 运行时注入 DNS 服务商只读查询接口（Wave 3 server 装配使用）。
+// SetDNSProviderInfoReader 运行时注入必需的 DNS 服务商只读查询接口（供组合根装配使用）。
 func (s *Service) SetDNSProviderInfoReader(r DNSProviderInfoReader) {
 	s.hookMu.Lock()
 	s.dnsProviderReader = r
 	s.hookMu.Unlock()
 }
 
-// SetIngressHostnameReader 运行时注入 ingress 路由域名列表只读查询接口（Wave 3 server 装配使用）。
+// SetIngressHostnameReader 运行时注入必需的 ingress 路由域名列表只读查询接口（供组合根装配使用）。
 func (s *Service) SetIngressHostnameReader(r IngressHostnameReader) {
 	s.hookMu.Lock()
 	s.ingressHostnameReader = r
 	s.hookMu.Unlock()
+}
+
+// ValidateRequiredDeps 校验所有可延迟注入的必需跨模块依赖是否均已就绪。
+func (s *Service) ValidateRequiredDeps() error {
+	if s == nil {
+		return nil
+	}
+	var errs []error
+	if s.getDNSProviderReader() == nil {
+		errs = append(errs, fmt.Errorf("%w: DNSProviderInfoReader", ErrDependencyMissing))
+	}
+	if s.getIngressHostnameReader() == nil {
+		errs = append(errs, fmt.Errorf("%w: IngressHostnameReader", ErrDependencyMissing))
+	}
+	return errors.Join(errs...)
 }
 
 // ExportEnabled 返回是否配置了允许导出的根目录。
@@ -246,7 +261,7 @@ func (s *Service) ExportEnabled() bool {
 }
 
 // ListDeployableCertificates 返回所有 deploy_ingress=true 且 status ∈ {valid, pending, renewing} 的证书材料，
-// 供 Wave 3 桥接至 ingress.CertificateProvider，避免 ingress 直接查询 certificates 表。
+// 供组合根桥接至 ingress.CertificateProvider，避免 ingress 直接查询 certificates 表。
 func (s *Service) ListDeployableCertificates(ctx context.Context) ([]DeployableCertPEM, error) {
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
@@ -322,28 +337,32 @@ func (s *Service) getDNSProviderInfo(ctx context.Context, id string) (*DNSProvid
 	if cleanID == "" {
 		return nil, fmt.Errorf("%w: dns_provider is required", ErrInvalidInput)
 	}
-	if reader := s.getDNSProviderReader(); reader != nil {
-		info, err := reader.GetDNSProviderInfo(ctx, cleanID)
-		if err != nil || info == nil {
-			return nil, fmt.Errorf("%w: dns_provider %q not found", ErrInvalidInput, cleanID)
-		}
-		return info, nil
+	reader := s.getDNSProviderReader()
+	if reader == nil {
+		return nil, fmt.Errorf("%w: DNSProviderInfoReader", ErrDependencyMissing)
 	}
-	rec, err := s.app.FindRecordById(collections.CollectionDNSProviders, cleanID)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	info, err := reader.GetDNSProviderInfo(ctx, cleanID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: dns_provider %q not found", ErrInvalidInput, cleanID)
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("%w: dns_provider %q not found", ErrNotFound, cleanID)
+		}
+		return nil, fmt.Errorf("lookup dns_provider %q: %w", cleanID, err)
 	}
-	return &DNSProviderInfo{
-		ID:           rec.Id,
-		Name:         rec.GetString("name"),
-		Type:         rec.GetString("type"),
-		CredentialID: rec.GetString("credential"),
-	}, nil
+	if info == nil {
+		return nil, fmt.Errorf("%w: dns_provider %q not found", ErrNotFound, cleanID)
+	}
+	return info, nil
 }
 
 func (s *Service) findAndCheckDNSProvider(ctx context.Context, id string) (*DNSProviderInfo, error) {
 	info, err := s.getDNSProviderInfo(ctx, id)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("%w: dns_provider %q not found", ErrInvalidInput, strings.TrimSpace(id))
+		}
 		return nil, err
 	}
 	provType := strings.ToLower(strings.TrimSpace(info.Type))
@@ -490,59 +509,39 @@ type dnsProvBrief struct {
 	typ  string
 }
 
-func (s *Service) loadDNSProviderInfoMap(ctx context.Context) map[string]dnsProvBrief {
-	out := make(map[string]dnsProvBrief)
-	if reader := s.getDNSProviderReader(); reader != nil {
-		infos, err := reader.ListDNSProviderInfos(ctx)
-		if err != nil {
-			return out
-		}
-		for _, info := range infos {
-			out[info.ID] = dnsProvBrief{
-				name: info.Name,
-				typ:  info.Type,
-			}
-		}
-		return out
+func (s *Service) loadDNSProviderInfoMap(ctx context.Context) (map[string]dnsProvBrief, error) {
+	reader := s.getDNSProviderReader()
+	if reader == nil {
+		return nil, fmt.Errorf("%w: DNSProviderInfoReader", ErrDependencyMissing)
 	}
-	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	infos, err := reader.ListDNSProviderInfos(ctx)
 	if err != nil {
-		return out
+		return nil, fmt.Errorf("list dns providers: %w", err)
 	}
-	var recs []*core.Record
-	if err := s.app.RecordQuery(col).All(&recs); err != nil {
-		return out
-	}
-	for _, r := range recs {
-		out[r.Id] = dnsProvBrief{
-			name: r.GetString("name"),
-			typ:  r.GetString("type"),
+	out := make(map[string]dnsProvBrief, len(infos))
+	for _, info := range infos {
+		out[info.ID] = dnsProvBrief{
+			name: info.Name,
+			typ:  info.Type,
 		}
 	}
-	return out
+	return out, nil
 }
 
-func (s *Service) loadIngressHostnames(ctx context.Context) []string {
-	if reader := s.getIngressHostnameReader(); reader != nil {
-		hosts, err := reader.ListIngressHostnames(ctx)
-		if err != nil {
-			return nil
-		}
-		return hosts
+func (s *Service) loadIngressHostnames(ctx context.Context) ([]string, error) {
+	reader := s.getIngressHostnameReader()
+	if reader == nil {
+		return nil, fmt.Errorf("%w: IngressHostnameReader", ErrDependencyMissing)
 	}
-	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hosts, err := reader.ListIngressHostnames(ctx)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("list ingress hostnames: %w", err)
 	}
-	var recs []*core.Record
-	if err := s.app.RecordQuery(col).OrderBy("hostname ASC").All(&recs); err != nil {
-		return nil
-	}
-	out := make([]string, 0, len(recs))
-	for _, r := range recs {
-		if h := strings.TrimSpace(r.GetString("hostname")); h != "" {
-			out = append(out, h)
-		}
-	}
-	return out
+	return hosts, nil
 }

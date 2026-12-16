@@ -23,13 +23,15 @@ func TestAllCertificateLifecyclePathsNotifyIngress(t *testing.T) {
 	var reloadCalls atomic.Int32
 	var failIssue atomic.Bool
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		Now:        env.nowFn,
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		Now:              env.nowFn,
 		OnCertUpdated: func(context.Context) error {
 			reloadCalls.Add(1)
 			return nil

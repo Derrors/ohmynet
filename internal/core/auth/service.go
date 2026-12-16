@@ -158,6 +158,14 @@ func (s *Service) SetLogger(logger *slog.Logger) {
 	}
 }
 
+// LookupUserTokenKey 按用户 ID 查询 ohmynet users 集合当前 tokenKey。
+func (s *Service) LookupUserTokenKey(userID string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	return lookupUserTokenKey(s.app, userID)
+}
+
 // SetSetupLimiter 允许替换初始化接口专用按 IP 限流器（供测试或自定义限流策略使用）。
 func (s *Service) SetSetupLimiter(limiter *LoginLimiter) {
 	if limiter == nil {

@@ -470,8 +470,12 @@ func (s *Service) cleanupPendingRecords(ctx context.Context, recs []*core.Record
 		if !cached {
 			dnsInfo, err := s.getDNSProviderInfo(ctx, provID)
 			if err != nil {
-				// DNS 服务商本身已被删除，无法远端清理，移除孤立待清理记录避免无限堆积
-				_ = s.app.Delete(r)
+				if errors.Is(err, ErrNotFound) {
+					// DNS 服务商本身已被删除，无法远端清理，移除孤立待清理记录避免无限堆积
+					_ = s.app.Delete(r)
+					continue
+				}
+				s.logger.Warn("failed to lookup DNS provider for pending TXT cleanup", "provider_id", provID, "error", err)
 				continue
 			}
 			built, err := s.buildTXTProvider(acmeCtx, dnsInfo)

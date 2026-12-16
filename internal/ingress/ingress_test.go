@@ -35,6 +35,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 
+	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/coder/websocket"
 	proxyproto "github.com/pires/go-proxyproto"
@@ -67,6 +68,36 @@ func (staticIngressTestSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLooku
 	return netx.RouteLookupResult{LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1"), Src: netip.MustParseAddr("192.168.1.10"), Table: netx.RouteTableMain}, nil
 }
 func (staticIngressTestSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) { return nil, nil }
+
+type dbTestCertProvider struct {
+	app core.App
+}
+
+func (p dbTestCertProvider) ListIngressCertificates(_ context.Context) ([]ingress.CertificateMaterial, error) {
+	col, err := p.app.FindCollectionByNameOrId(collections.CollectionCertificates)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := p.app.RecordQuery(col).
+		Where(dbx.HashExp{
+			"deploy_ingress": true,
+			"status":         []any{"valid", "pending", "renewing"},
+		}).
+		OrderBy("updated DESC", "id DESC").
+		All(&recs); err != nil {
+		return nil, err
+	}
+	out := make([]ingress.CertificateMaterial, 0, len(recs))
+	for _, rec := range recs {
+		out = append(out, ingress.CertificateMaterial{
+			ID:          rec.Id,
+			CertPEM:     strings.TrimSpace(rec.GetString("cert_pem")),
+			KeySecretID: strings.TrimSpace(rec.GetString("key")),
+		})
+	}
+	return out, nil
+}
 
 type ingressTestEnv struct {
 	app        *core.BaseApp
@@ -126,6 +157,7 @@ func setupIngressTestEnv(t *testing.T, adminAddr string) (*ingressTestEnv, *sync
 		App:           app,
 		NetMgr:        netMgr,
 		Secrets:       secSvc,
+		CertProvider:  dbTestCertProvider{app: app},
 		Audit:         auditSvc,
 		AdminHTTPAddr: adminAddr,
 		AccessLogger:  accessLogger,
@@ -777,6 +809,7 @@ func TestIngressBasicAuthHMACCacheAndInvalidation(t *testing.T) {
 		App:           app,
 		NetMgr:        netMgr,
 		Secrets:       secSvc,
+		CertProvider:  dbTestCertProvider{app: app},
 		Audit:         auditSvc,
 		AdminHTTPAddr: "0.0.0.0:8090",
 		Now:           nowFn,
@@ -958,8 +991,9 @@ func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := cs.Reload(context.Background(), app, secSvc, nil); err != nil {
-		t.Fatalf("Reload failed: %v", err)
+	certProv := dbTestCertProvider{app: app}
+	if err := cs.ReloadFromProvider(context.Background(), certProv, secSvc, nil); err != nil {
+		t.Fatalf("ReloadFromProvider failed: %v", err)
 	}
 
 	// M6：数据库里的 fake.example.com 不在叶子 SAN 中，绝不可下发旧证书
@@ -979,8 +1013,8 @@ func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
 		if err := app.Save(rec); err != nil {
 			t.Fatal(err)
 		}
-		if err := cs.Reload(context.Background(), app, secSvc, nil); err != nil {
-			t.Fatalf("Reload with status=%s failed: %v", st, err)
+		if err := cs.ReloadFromProvider(context.Background(), certProv, secSvc, nil); err != nil {
+			t.Fatalf("ReloadFromProvider with status=%s failed: %v", st, err)
 		}
 		gotCert, err := cs.GetCertificate(&tls.ClientHelloInfo{ServerName: "real.example.com"})
 		if err != nil {
@@ -998,8 +1032,8 @@ func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
 	if err := app.Save(rec); err != nil {
 		t.Fatal(err)
 	}
-	if err := cs.Reload(context.Background(), app, secSvc, nil); err != nil {
-		t.Fatalf("Reload with status=failed failed: %v", err)
+	if err := cs.ReloadFromProvider(context.Background(), certProv, secSvc, nil); err != nil {
+		t.Fatalf("ReloadFromProvider with status=failed failed: %v", err)
 	}
 	if _, err := cs.GetCertificate(&tls.ClientHelloInfo{ServerName: "real.example.com"}); err == nil {
 		t.Fatalf("R2: expected status=failed cert to not be loaded")
@@ -1010,8 +1044,8 @@ func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
 	if err := app.Save(rec); err != nil {
 		t.Fatal(err)
 	}
-	if err := cs.Reload(context.Background(), app, secSvc, nil); err != nil {
-		t.Fatalf("Reload back to valid failed: %v", err)
+	if err := cs.ReloadFromProvider(context.Background(), certProv, secSvc, nil); err != nil {
+		t.Fatalf("ReloadFromProvider back to valid failed: %v", err)
 	}
 
 	// S12：不调用 Reload，推进时钟超过证书 48h NotAfter -> GetCertificate 必须立即拒绝

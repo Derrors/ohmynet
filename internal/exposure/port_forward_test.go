@@ -262,17 +262,20 @@ func setupPortForwardE2EEnv(t *testing.T) *pfE2EEnv {
 
 	// ACME（预置 *.example.com 有效覆盖证书，确保 ACME 步骤确定性复用，不依赖外网）
 	env.acmeSvc, err = acme.NewService(acme.ServiceConfig{
-		App:           app,
-		NetMgr:        netMgr,
-		Secrets:       env.secretSvc,
-		Audit:         env.auditSvc,
-		Reconciler:    env.reconciler,
-		Registry:      ddnsReg,
-		OnCertUpdated: env.ingressSvc.ReloadCertificates,
+		App:              app,
+		NetMgr:           netMgr,
+		Secrets:          env.secretSvc,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         ddnsReg,
+		DNSProviders:     testACMEDNSProviderAdapter{svc: env.ddnsSvc},
+		IngressHostnames: testACMEIngressHostnameAdapter{svc: env.ingressSvc},
+		OnCertUpdated:    env.ingressSvc.ReloadCertificates,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	env.ingressSvc.SetCertificateProvider(testIngressCertProviderAdapter{svc: env.acmeSvc})
 	accKeySec, err := env.secretSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
 		Name:  "pf-acme-account-key",
 		Kind:  secret.KindACMEAccount,

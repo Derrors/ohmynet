@@ -6,16 +6,18 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/httperr"
 
-	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/hook"
 )
 
-// RegisterRoutes 注册审计日志查询接口（仅限 ohmynet users 认证访问）。
-func (s *Service) RegisterRoutes(se *core.ServeEvent) {
-	se.Router.GET("/api/audit", s.handleQuery).Bind(apis.RequireAuth(collections.CollectionUsers))
+// RegisterRoutes 注册审计日志查询接口；鉴权中间件由调用方注入（通常为 auth.RequireUser()），缺失时立即中止注册。
+func (s *Service) RegisterRoutes(se *core.ServeEvent, requireUser *hook.Handler[*core.RequestEvent]) {
+	if requireUser == nil {
+		panic("audit.Service.RegisterRoutes requires non-nil auth middleware")
+	}
+	se.Router.GET("/api/audit", s.handleQuery).Bind(requireUser)
 }
 
 func (s *Service) handleQuery(e *core.RequestEvent) error {

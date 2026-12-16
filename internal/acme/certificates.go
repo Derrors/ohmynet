@@ -30,8 +30,14 @@ func (s *Service) ListCertificates(ctx context.Context) ([]CertificateDTO, error
 	}
 
 	accountCAs := s.loadAccountCAMap()
-	provInfo := s.loadDNSProviderInfoMap(ctx)
-	ingressHostnames := s.loadIngressHostnames(ctx)
+	provInfo, err := s.loadDNSProviderInfoMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ingressHostnames, err := s.loadIngressHostnames(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	out := make([]CertificateDTO, 0, len(recs))
 	for _, r := range recs {
@@ -47,7 +53,15 @@ func (s *Service) GetCertificate(ctx context.Context, id string) (*CertificateDT
 	if err != nil {
 		return nil, err
 	}
-	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(ctx), s.loadIngressHostnames(ctx))
+	provInfo, err := s.loadDNSProviderInfoMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ingressHostnames, err := s.loadIngressHostnames(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), provInfo, ingressHostnames)
 	return &dto, nil
 }
 
@@ -64,7 +78,12 @@ func (s *Service) CreateCertificate(ctx context.Context, actor, ip string, in Ce
 	if _, err := s.findAccountRecord(in.AccountID); err != nil {
 		return nil, fmt.Errorf("%w: invalid account: %v", ErrInvalidInput, err)
 	}
-	if _, err := s.findAndCheckDNSProvider(ctx, in.DNSProviderID); err != nil {
+	dnsProv, err := s.findAndCheckDNSProvider(ctx, in.DNSProviderID)
+	if err != nil {
+		return nil, err
+	}
+	ingressHostnames, err := s.loadIngressHostnames(ctx)
+	if err != nil {
 		return nil, err
 	}
 	rawExportDir := ""
@@ -117,7 +136,10 @@ func (s *Service) CreateCertificate(ctx context.Context, actor, ip string, in Ce
 		return nil, fmt.Errorf("create certificate: %w", err)
 	}
 
-	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(ctx), s.loadIngressHostnames(ctx))
+	provInfo := map[string]dnsProvBrief{
+		dnsProv.ID: {name: dnsProv.Name, typ: dnsProv.Type},
+	}
+	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), provInfo, ingressHostnames)
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "acme.cert.create",
@@ -229,6 +251,17 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 		rec.Set("next_attempt_at", "")
 	}
 
+	provInfo, err := s.loadDNSProviderInfoMap(ctx)
+	if err != nil {
+		recMu.Unlock()
+		return nil, err
+	}
+	ingressHostnames, err := s.loadIngressHostnames(ctx)
+	if err != nil {
+		recMu.Unlock()
+		return nil, err
+	}
+
 	if exportDirChanged && newExportDir != "" {
 		s.exportDirConfigMu.Lock()
 		if dupErr := s.checkExportDirUniqueLocked(newExportDir, rec.Id); dupErr != nil {
@@ -246,7 +279,7 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 		return nil, fmt.Errorf("update certificate: %w", err)
 	}
 	newDeploy := rec.GetBool("deploy_ingress")
-	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(ctx), s.loadIngressHostnames(ctx))
+	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), provInfo, ingressHostnames)
 	if domainsChanged || reissueConfigChanged {
 		dto.EffectiveOnNextIssue = true
 	}
@@ -275,7 +308,7 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 	return &dto, nil
 }
 
-// DeleteCertificate 删除证书及其私钥，并通知 ingress 卸载该证书；返回原匹配该证书的 ingress 路由列表供提示（M9：持记录锁）。
+// DeleteCertificate 删除证书及其私钥，并通知 ingress 卸载该证书；返回原匹配该证书的 ingress 路由列表供提示（持记录锁）。
 func (s *Service) DeleteCertificate(ctx context.Context, actor, ip, id string) ([]string, error) {
 	cleanID := strings.TrimSpace(id)
 	recMu := s.recordLockForCert(cleanID)
@@ -292,7 +325,12 @@ func (s *Service) DeleteCertificate(ctx context.Context, actor, ip, id string) (
 	}
 
 	domains := decodeDomains(rec.GetString("domains"))
-	usedBy := matchIngressHostnames(domains, s.loadIngressHostnames(ctx))
+	ingressHostnames, err := s.loadIngressHostnames(ctx)
+	if err != nil {
+		recMu.Unlock()
+		return nil, err
+	}
+	usedBy := matchIngressHostnames(domains, ingressHostnames)
 	keyID := rec.GetString("key")
 
 	if err := s.app.Delete(rec); err != nil {

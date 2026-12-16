@@ -61,6 +61,7 @@ func setupIngressWithCapturedLogs(t *testing.T, adminAddr string) (*ingressTestE
 		App:           app,
 		NetMgr:        netMgr,
 		Secrets:       secSvc,
+		CertProvider:  dbTestCertProvider{app: app},
 		Audit:         auditSvc,
 		AdminHTTPAddr: adminAddr,
 		Logger:        errLogger,
@@ -487,6 +488,7 @@ func TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache(t *te
 		App:           app,
 		NetMgr:        netMgr,
 		Secrets:       secSvc,
+		CertProvider:  dbTestCertProvider{app: app},
 		Audit:         auditSvc,
 		AdminHTTPAddr: adminAddr,
 		LocalAllIPs: func() ([]netip.Addr, error) {
@@ -698,6 +700,7 @@ func TestAdminTargetNegativeCacheUsesShortTTL(t *testing.T) {
 		App:           app,
 		NetMgr:        netMgr,
 		Secrets:       secSvc,
+		CertProvider:  dbTestCertProvider{app: app},
 		Audit:         auditSvc,
 		AdminHTTPAddr: adminAddr,
 		Now:           nowFn,

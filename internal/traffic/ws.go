@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/traffic/query"
@@ -166,14 +167,11 @@ type WSServer struct {
 func newWSServer(svc *Service) *WSServer {
 	ctx, cancel := context.WithCancel(context.Background())
 	var userLookup streamguard.UserLookupFunc
-	if svc != nil && svc.app != nil {
-		app := svc.app
-		userLookup = func(userID string) (string, bool) {
-			rec, err := app.FindRecordById("users", userID)
-			if err != nil || rec == nil {
-				return "", false
-			}
-			return rec.TokenKey(), true
+	if svc != nil {
+		if svc.userLookup != nil {
+			userLookup = svc.userLookup
+		} else if svc.app != nil {
+			userLookup = auth.NewUserTokenKeyLookup(svc.app)
 		}
 	}
 	var clock func() time.Time

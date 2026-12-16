@@ -88,6 +88,7 @@ func setupInternalIngressServiceWithNow(t *testing.T, netMgr *netx.Manager, nowF
 		App:           app,
 		NetMgr:        netMgr,
 		Secrets:       secSvc,
+		CertProvider:  &dbInternalTestCertProvider{app: app},
 		AdminHTTPAddr: "127.0.0.1:8787",
 		Now:           nowFn,
 	})

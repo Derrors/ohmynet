@@ -562,3 +562,80 @@ func TestRoleRBACFailClosedAndRejectsSuperuserOnBusinessAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestAuthUserHelpersAndTokenKeyLookup(t *testing.T) {
+	app := pbtest.NewApp(t)
+	authSvc := auth.NewService(app, nil, nil)
+
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
+	if err != nil {
+		t.Fatalf("find users: %v", err)
+	}
+	viewer := core.NewRecord(usersCol)
+	viewer.SetEmail("viewer-helper@example.com")
+	viewer.SetPassword("StrongPass123!")
+	viewer.Set("role", auth.RoleViewer)
+	if err := app.Save(viewer); err != nil {
+		t.Fatalf("save viewer: %v", err)
+	}
+
+	admin := core.NewRecord(usersCol)
+	admin.SetEmail("admin-helper@example.com")
+	admin.SetPassword("StrongPass123!")
+	admin.Set("role", auth.RoleAdmin)
+	if err := app.Save(admin); err != nil {
+		t.Fatalf("save admin: %v", err)
+	}
+
+	suCol, err := app.FindCollectionByNameOrId(core.CollectionNameSuperusers)
+	if err != nil {
+		t.Fatalf("find superusers: %v", err)
+	}
+	su := core.NewRecord(suCol)
+	su.SetEmail("su-helper@example.com")
+	su.SetPassword("StrongPass123!")
+	if err := app.Save(su); err != nil {
+		t.Fatalf("save superuser: %v", err)
+	}
+
+	// IsAuthenticatedUser 接受 users 集合的 viewer 与 admin，拒绝未认证与 superuser。
+	if auth.IsAuthenticatedUser(nil) {
+		t.Fatal("nil event must not be authenticated user")
+	}
+	if auth.IsAuthenticatedUser(&core.RequestEvent{}) {
+		t.Fatal("nil auth must not be authenticated user")
+	}
+	if auth.IsAuthenticatedUser(&core.RequestEvent{Auth: su}) {
+		t.Fatal("superuser must not pass IsAuthenticatedUser")
+	}
+	if !auth.IsAuthenticatedUser(&core.RequestEvent{Auth: viewer}) {
+		t.Fatal("viewer must pass IsAuthenticatedUser")
+	}
+	if !auth.IsAuthenticatedUser(&core.RequestEvent{Auth: admin}) {
+		t.Fatal("admin must pass IsAuthenticatedUser")
+	}
+	if auth.IsAdmin(&core.RequestEvent{Auth: viewer}) || auth.IsAdmin(&core.RequestEvent{Auth: su}) {
+		t.Fatal("viewer and superuser must not pass IsAdmin")
+	}
+	if !auth.IsAdmin(&core.RequestEvent{Auth: admin}) {
+		t.Fatal("admin must pass IsAdmin")
+	}
+
+	// 统一的 tokenKey 查询在 Service 方法与包级构造函数间行为一致。
+	fnLookup := auth.NewUserTokenKeyLookup(app)
+	for name, lookup := range map[string]func(string) (string, bool){
+		"service": authSvc.LookupUserTokenKey,
+		"helper":  fnLookup,
+	} {
+		tk, ok := lookup(viewer.Id)
+		if !ok || tk != viewer.TokenKey() {
+			t.Fatalf("%s lookup existing user: got (%q, %v), want (%q, true)", name, tk, ok, viewer.TokenKey())
+		}
+		if tk, ok := lookup("nonexistent-user-id"); ok || tk != "" {
+			t.Fatalf("%s lookup missing user: got (%q, %v), want (\"\", false)", name, tk, ok)
+		}
+		if tk, ok := lookup(su.Id); ok || tk != "" {
+			t.Fatalf("%s lookup superuser ID must not match users collection: got (%q, %v)", name, tk, ok)
+		}
+	}
+}

@@ -292,3 +292,30 @@ func TestDeviceRuneLengthAndIPCountPrecheck(t *testing.T) {
 		t.Fatalf("expected pre-parse too many IPs error, got %v", err)
 	}
 }
+
+func TestDeviceLookupName(t *testing.T) {
+	t.Parallel()
+	env := setupDeviceTestEnv(t)
+	ctx := context.Background()
+
+	created, err := env.svc.Create(ctx, "admin", "127.0.0.1", device.CreateInput{
+		Name: "LivingRoom-TV",
+		IPs:  []string{"192.0.2.42"},
+	})
+	if err != nil {
+		t.Fatalf("create device: %v", err)
+	}
+
+	name, exists, err := env.svc.LookupName(ctx, created.ID)
+	if err != nil || !exists || name != "LivingRoom-TV" {
+		t.Fatalf("LookupName existing = (%q, %v, %v), want (\"LivingRoom-TV\", true, nil)", name, exists, err)
+	}
+	name, exists, err = env.svc.LookupName(ctx, "nonexistent-device-id")
+	if err != nil || exists || name != "" {
+		t.Fatalf("LookupName missing = (%q, %v, %v), want (\"\", false, nil)", name, exists, err)
+	}
+	name, exists, err = env.svc.LookupName(ctx, "   ")
+	if err != nil || exists || name != "" {
+		t.Fatalf("LookupName empty = (%q, %v, %v), want (\"\", false, nil)", name, exists, err)
+	}
+}
