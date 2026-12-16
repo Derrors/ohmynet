@@ -97,7 +97,11 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 	for _, r := range proxyRecs {
 		sid := r.GetString("server")
 		proxiesBySrv[sid] = append(proxiesBySrv[sid], r)
-		if decodeAppliedProxy(r) != nil {
+		ap, decErr := decodeAppliedProxy(r)
+		if decErr != nil {
+			return nil, decErr
+		}
+		if ap != nil {
 			proxyCountBySrv[sid]++
 			if strings.TrimSpace(r.GetString("boot_status")) == "online" {
 				onlineCountBySrv[sid]++
@@ -123,13 +127,23 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 	srvNameByID := make(map[string]string, len(srvRecs))
 	servers := make([]TunnelServerStatusStored, 0, len(srvRecs))
 	for _, r := range srvRecs {
-		srvPending := countServerPendingChanges(r, proxiesBySrv[r.Id], visitorsBySrv[r.Id])
+		srvPending, pErr := countServerPendingChanges(r, proxiesBySrv[r.Id], visitorsBySrv[r.Id])
+		if pErr != nil {
+			return nil, pErr
+		}
 		totalPending += srvPending
 
-		ap := decodeAppliedServer(r)
+		ap, decErr := decodeAppliedServer(r)
+		if decErr != nil {
+			return nil, decErr
+		}
 		if ap == nil {
 			// 未发布服务器尚未生效，仅计入全局待发布计数，不作为已发布状态返回。
 			continue
+		}
+		srvPendingAct, actErr := serverPendingAction(r)
+		if actErr != nil {
+			return nil, actErr
 		}
 		srvNameByID[r.Id] = ap.Name
 		state := strings.TrimSpace(r.GetString("status"))
@@ -164,7 +178,7 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 			LastError:           lastErr,
 			LastStateChangeAt:   changedAt,
 			Published:           true,
-			PendingAction:       serverPendingAction(r),
+			PendingAction:       srvPendingAct,
 			HasPendingChanges:   srvPending > 0,
 			PendingChangesCount: srvPending,
 		})
@@ -172,13 +186,20 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 
 	proxies := make([]TunnelProxyStatusStored, 0, len(proxyRecs))
 	for _, r := range proxyRecs {
-		ap := decodeAppliedProxy(r)
+		ap, decErr := decodeAppliedProxy(r)
+		if decErr != nil {
+			return nil, decErr
+		}
 		if ap == nil {
 			continue
 		}
 		srvID := r.GetString("server")
 		if _, srvPublished := srvNameByID[srvID]; !srvPublished {
 			continue
+		}
+		pxyAct, actErr := proxyPendingAction(r)
+		if actErr != nil {
+			return nil, actErr
 		}
 		status := strings.TrimSpace(r.GetString("boot_status"))
 		if status == "" {
@@ -200,7 +221,7 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 			LastError:     sanitizeTunnelError(r.GetString("last_error")),
 			OwnedBy:       r.GetString("owned_by"),
 			Published:     true,
-			PendingAction: proxyPendingAction(r),
+			PendingAction: pxyAct,
 		})
 	}
 

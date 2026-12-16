@@ -211,8 +211,17 @@ func (s *Service) handleConnectFailover(ctx context.Context, serverID string) {
 	}
 	unlock := s.lockServer(serverID)
 	rec, err := s.app.FindRecordById(collections.CollectionFRPServers, serverID)
-	ap := decodeAppliedServer(rec)
-	if err != nil || ap == nil || !ap.Enabled {
+	if err != nil {
+		unlock()
+		return
+	}
+	ap, decErr := decodeAppliedServer(rec)
+	if decErr != nil {
+		s.logger.Error("skip failover for server with corrupt applied JSON", "server_id", serverID, "error", decErr)
+		unlock()
+		return
+	}
+	if ap == nil || !ap.Enabled {
 		unlock()
 		return
 	}
@@ -295,7 +304,12 @@ func (s *Service) RefreshAllServers(ctx context.Context) {
 			return
 		default:
 		}
-		if ap := decodeAppliedServer(rec); ap == nil || !ap.Enabled {
+		ap, decErr := decodeAppliedServer(rec)
+		if decErr != nil {
+			s.logger.Error("skip periodic DNS refresh for server with corrupt applied JSON", "server_id", rec.Id, "error", decErr)
+			continue
+		}
+		if ap == nil || !ap.Enabled {
 			continue
 		}
 		_ = s.refreshSingleServerByID(ctx, rec.Id, nil)
@@ -311,7 +325,10 @@ func (s *Service) ResolveServer(ctx context.Context, actor, ip, serverID string)
 	if err != nil {
 		return nil, err
 	}
-	ap := decodeAppliedServer(rec)
+	ap, decErr := decodeAppliedServer(rec)
+	if decErr != nil {
+		return nil, decErr
+	}
 	if ap == nil {
 		return nil, fmt.Errorf("%w: server %q has not been published yet; apply pending changes first", ErrConflict, rec.GetString("name"))
 	}
@@ -338,7 +355,10 @@ func (s *Service) ResolveServer(ctx context.Context, actor, ip, serverID string)
 		Detail: detail,
 		IP:     ip,
 	})
-	dto := s.recordToServerDTO(reloaded)
+	dto, dtoErr := s.recordToServerDTO(reloaded)
+	if dtoErr != nil {
+		return nil, dtoErr
+	}
 	if resolveErr != nil {
 		return &dto, resolveErr
 	}
@@ -353,8 +373,16 @@ func (s *Service) ResolveServer(ctx context.Context, actor, ip, serverID string)
 func (s *Service) refreshSingleServerByID(ctx context.Context, serverID string, prevIPsOverride []string) error {
 	unlock := s.lockServer(serverID)
 	snap, err := s.findServerRecord(serverID)
-	snapApplied := decodeAppliedServer(snap)
-	if err != nil || snapApplied == nil || !snapApplied.Enabled {
+	if err != nil {
+		unlock()
+		return nil
+	}
+	snapApplied, decErr := decodeAppliedServer(snap)
+	if decErr != nil {
+		unlock()
+		return decErr
+	}
+	if snapApplied == nil || !snapApplied.Enabled {
 		unlock()
 		return nil
 	}
@@ -369,8 +397,16 @@ func (s *Service) refreshSingleServerByID(ctx context.Context, serverID string, 
 
 	unlock = s.lockServer(serverID)
 	fresh, err := s.app.FindRecordById(collections.CollectionFRPServers, serverID)
-	freshApplied := decodeAppliedServer(fresh)
-	if err != nil || freshApplied == nil || !freshApplied.Enabled || !strings.EqualFold(strings.TrimSpace(freshApplied.ServerAddr), addr) {
+	if err != nil {
+		unlock()
+		return nil
+	}
+	freshApplied, decErr := decodeAppliedServer(fresh)
+	if decErr != nil {
+		unlock()
+		return decErr
+	}
+	if freshApplied == nil || !freshApplied.Enabled || !strings.EqualFold(strings.TrimSpace(freshApplied.ServerAddr), addr) {
 		unlock()
 		return nil
 	}
@@ -533,7 +569,14 @@ func (s *Service) reconcileOrphanTUNExcludeOwners(ctx context.Context) {
 	}
 	activeOwners := make(map[string]struct{}, len(allRecs))
 	for _, r := range allRecs {
-		if ap := decodeAppliedServer(r); ap != nil && ap.Enabled {
+		ap, decErr := decodeAppliedServer(r)
+		if decErr != nil {
+			// applied JSON 损坏时按保守策略视为活跃，绝不误删其 TUN 排除规则。
+			s.logger.Error("preserve TUN exclude owner for server with corrupt applied JSON", "server_id", r.Id, "error", decErr)
+			activeOwners[ownerKeyForServer(r.Id)] = struct{}{}
+			continue
+		}
+		if ap != nil && ap.Enabled {
 			activeOwners[ownerKeyForServer(r.Id)] = struct{}{}
 		}
 	}
@@ -545,7 +588,8 @@ func (s *Service) reconcileOrphanTUNExcludeOwners(ctx context.Context) {
 		unlock := s.lockServer(srvID)
 		// 锁内再次核对，防止与刚刚重新启用的 server 竞态
 		if fresh, err := s.app.FindRecordById(collections.CollectionFRPServers, srvID); err == nil {
-			if ap := decodeAppliedServer(fresh); ap != nil && ap.Enabled {
+			ap, decErr := decodeAppliedServer(fresh)
+			if decErr != nil || (ap != nil && ap.Enabled) {
 				unlock()
 				continue
 			}
@@ -577,8 +621,8 @@ func (s *Service) handoffSharedIPs(ctx context.Context, excludeServerID string, 
 		return
 	}
 	for _, other := range others {
-		ap := decodeAppliedServer(other)
-		if ap == nil || !ap.Enabled {
+		ap, decErr := decodeAppliedServer(other)
+		if decErr != nil || ap == nil || !ap.Enabled {
 			continue
 		}
 		otherIPs := decodeStringSlice(other, "resolved_ips")
@@ -617,8 +661,8 @@ func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 	defer cancel()
 	s.reconcileOrphanTUNExcludeOwners(ctx)
 	for _, r := range recs {
-		ap := decodeAppliedServer(r)
-		if ap == nil || !ap.Enabled {
+		ap, decErr := decodeAppliedServer(r)
+		if decErr != nil || ap == nil || !ap.Enabled {
 			continue
 		}
 		entries := ipsToTUNExcludeEntries(ap.Name, ap.ServerAddr, decodeStringSlice(r, "resolved_ips"))

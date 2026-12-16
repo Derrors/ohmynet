@@ -534,6 +534,17 @@ func (s *Service) handleApplyPlan(e *core.RequestEvent) error {
 	planID := strings.TrimSpace(e.Request.PathValue("id"))
 	resp, err := s.ApplyPendingPlan(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), planID)
 	if err != nil {
+		if resp != nil && resp.Result != nil {
+			// Plan 执行阶段失败（含部分回滚与人工介入项）：按统一契约返回脱敏后的结构化执行结果，避免丢弃 rollback_error 与 manual_actions。
+			return httperr.Write5xx(e, s.logger, http.StatusInternalServerError, "tunnel_apply_failed", "apply frp configuration changes failed", err, map[string]any{
+				"plan_id":         resp.PlanID,
+				"success":         false,
+				"servers_applied": resp.ServersApplied,
+				"snapshot_ids":    resp.SnapshotIDs,
+				"result":          resp.Result,
+				"manual_actions":  resp.Result.ManualActions,
+			})
+		}
 		return s.writeTunnelError(e, err)
 	}
 	return e.JSON(http.StatusOK, resp)

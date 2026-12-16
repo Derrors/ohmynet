@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -38,6 +37,18 @@ func waitProxyOnlineState(t *testing.T, svc *tunnel.Service, serverID, proxyName
 		time.Sleep(30 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for proxy %q online=%v on server %s (got statuses=%+v)", proxyName, wantOnline, serverID, svc.ProxyRuntimeStatuses(serverID))
+}
+
+func waitCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
 }
 
 func setupLoopbackTunnelService(t *testing.T, env *tunnelTestEnv, agentProv tunnel.AgentProvider) *tunnel.Service {
@@ -150,6 +161,7 @@ func TestManualEditsHoldUntilApplyUpdatesRunningEngineAndMCP(t *testing.T) {
 	}
 	waitProxyOnlineState(t, svc, srv.ID, "ssh-1", true, 5*time.Second)
 
+	reconcileBeforeEdits := svc.EngineReconcileCount(srv.ID)
 	// 编辑服务器、编辑已有代理、新增第二个代理：应用前运行中引擎与 MCP 已发布视图均不得变化。
 	if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
 		Name:        "main-edge",
@@ -184,7 +196,9 @@ func TestManualEditsHoldUntilApplyUpdatesRunningEngineAndMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	time.Sleep(120 * time.Millisecond)
+	if gotCount := svc.EngineReconcileCount(srv.ID); gotCount != reconcileBeforeEdits {
+		t.Fatalf("expected no engine reconcile before apply, before=%d after=%d", reconcileBeforeEdits, gotCount)
+	}
 	if st := svc.ProxyRuntimeStatuses(srv.ID); st["ssh-2"].Online || !st["ssh-1"].Online {
 		t.Fatalf("engine config mutated before apply: %+v", st)
 	}
@@ -849,7 +863,8 @@ func TestBatchEnableProxiesAndVisitorsStaysPendingUntilApply(t *testing.T) {
 	waitProxyOnlineState(t, svc, srv.ID, "bp1", true, 5*time.Second)
 	waitProxyOnlineState(t, svc, srv.ID, "bp2", true, 5*time.Second)
 
-	// 批量停用代理与访问者：应用前运行中代理仍在线。
+	reconcileBeforeBatch := svc.EngineReconcileCount(srv.ID)
+	// 批量停用代理与访问者：应用前运行中代理仍在线且引擎不触发热加载。
 	if _, err := svc.BatchSetProxiesEnabled(ctx, "admin", "127.0.0.1", tunnel.BatchEnableInput{
 		IDs: []string{p1.ID, p2.ID}, Enabled: false,
 	}); err != nil {
@@ -861,7 +876,9 @@ func TestBatchEnableProxiesAndVisitorsStaysPendingUntilApply(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	time.Sleep(120 * time.Millisecond)
+	if gotCount := svc.EngineReconcileCount(srv.ID); gotCount != reconcileBeforeBatch {
+		t.Fatalf("expected no engine reconcile on batch edit before apply, before=%d after=%d", reconcileBeforeBatch, gotCount)
+	}
 	if st := svc.ProxyRuntimeStatuses(srv.ID); !st["bp1"].Online || !st["bp2"].Online {
 		t.Fatalf("expected running proxies unchanged before apply, got %+v", st)
 	}
@@ -1059,7 +1076,9 @@ func TestSystemPathsNeverPublishUnrelatedManualPendingChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 执行 Exposure owned 路径 UpsertOwnedProxy：owned 代理应立即生效，但 manual-draft 与服务器描述修改仍处于待发布且不在运行引擎中。
+	reconcileBeforeOwned := svc.EngineReconcileCount(srv.ID)
+	// 执行 Exposure owned 路径 UpsertOwnedProxy：owned 代理应立即生效并触发热加载，
+	// 但 manual-draft 与服务器描述修改仍处于待发布且不进入运行引擎。
 	ownedDTO, err := svc.UpsertOwnedProxy(ctx, "exposure:exp-iso", srv.ID, tunnel.OwnedProxySpec{
 		Name: "exp-iso-https", ProxyType: "https", LocalIP: "127.0.0.1", LocalPort: 18443, CustomDomains: []string{"iso.example.com"}, Enabled: true,
 	})
@@ -1070,7 +1089,10 @@ func TestSystemPathsNeverPublishUnrelatedManualPendingChanges(t *testing.T) {
 		t.Fatalf("expected owned proxy published immediately, got %+v", ownedDTO)
 	}
 
-	time.Sleep(150 * time.Millisecond)
+	// 确定性等待 UpsertOwnedProxy 触发的热加载真正完成，再断言 manual-draft 未被加载。
+	waitCondition(t, 5*time.Second, "owned proxy engine reconcile completed", func() bool {
+		return svc.EngineReconcileCount(srv.ID) > reconcileBeforeOwned
+	})
 	if st := svc.ProxyRuntimeStatuses(srv.ID); st["manual-draft"].Online {
 		t.Fatalf("Exposure Apply accidentally published manual-draft into running engine: %+v", st)
 	}
@@ -1241,5 +1263,4 @@ func TestConcurrentManualApplyAndExposureOwnedProxyIsolated(t *testing.T) {
 	if gotSrv, err := svc.GetServer(ctx, srv.ID); err != nil || gotSrv.PendingChangesCount != 0 {
 		t.Fatalf("expected 0 pending changes after concurrent apply, got %+v err=%v", gotSrv, err)
 	}
-	_ = fmt.Sprintf("verified %d proxies", len(proxies))
 }

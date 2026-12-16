@@ -9,7 +9,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
 
-	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
@@ -29,7 +28,11 @@ func (s *Service) ListServers(_ context.Context) ([]ServerDTO, error) {
 	}
 	out := make([]ServerDTO, 0, len(recs))
 	for _, r := range recs {
-		out = append(out, s.recordToServerDTO(r))
+		dto, dtoErr := s.recordToServerDTO(r)
+		if dtoErr != nil {
+			return nil, dtoErr
+		}
+		out = append(out, dto)
 	}
 	return out, nil
 }
@@ -40,7 +43,10 @@ func (s *Service) GetServer(_ context.Context, id string) (*ServerDTO, error) {
 	if err != nil {
 		return nil, err
 	}
-	dto := s.recordToServerDTO(rec)
+	dto, err := s.recordToServerDTO(rec)
+	if err != nil {
+		return nil, err
+	}
 	return &dto, nil
 }
 
@@ -82,7 +88,7 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 		unlockLink()
 		return nil, err
 	}
-	if err := s.ensureUniqueServerName(norm.Name, ""); err != nil {
+	if err := s.ensureUniqueServerNameForPlan(s.app, norm.Name, "", nil); err != nil {
 		unlockLink()
 		return nil, err
 	}
@@ -134,7 +140,10 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 		})
 	}
 
-	dto := s.recordToServerDTO(rec)
+	dto, err := s.recordToServerDTO(rec)
+	if err != nil {
+		return nil, err
+	}
 	if isServerTLSEnabled(norm.Transport) && norm.TLSTrustedCA != "" && norm.TLSInsecureSkipVerify {
 		dto.Warnings = append(dto.Warnings, "同时设置了 frps CA 与跳过证书校验，运行期将以 CA 严格校验为准")
 	}
@@ -194,7 +203,7 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 		return nil, err
 	}
 	norm.AgentID = in.AgentID
-	if err := s.ensureUniqueServerName(norm.Name, rec.Id); err != nil {
+	if err := s.ensureUniqueServerNameForPlan(s.app, norm.Name, rec.Id, nil); err != nil {
 		unlockLink()
 		unlock()
 		return nil, err
@@ -258,7 +267,10 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 		})
 	}
 
-	dto := s.recordToServerDTO(rec)
+	dto, err := s.recordToServerDTO(rec)
+	if err != nil {
+		return nil, err
+	}
 	if isServerTLSEnabled(norm.Transport) && norm.TLSTrustedCA != "" && norm.TLSInsecureSkipVerify {
 		dto.Warnings = append(dto.Warnings, "同时设置了 frps CA 与跳过证书校验，运行期将以 CA 严格校验为准")
 	}
@@ -295,10 +307,19 @@ func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error 
 	}
 
 	serverName := rec.GetString("name")
+	appliedSrv, decErr := decodeAppliedServer(rec)
+	if decErr != nil {
+		unlock()
+		return decErr
+	}
 	mode := "pending_delete"
-	if decodeAppliedServer(rec) == nil {
+	if appliedSrv == nil {
 		mode = "immediate"
-		secretIDs := collectServerSecretIDs(rec, proxies, visitors)
+		secretIDs, secErr := collectServerSecretIDs(rec, proxies, visitors)
+		if secErr != nil {
+			unlock()
+			return secErr
+		}
 		if err := s.app.RunInTransaction(func(txApp core.App) error {
 			for _, v := range visitors {
 				if err := txApp.Delete(v); err != nil {
@@ -347,7 +368,10 @@ func (s *Service) StartServer(ctx context.Context, actor, ip, id string) (*Serve
 	if err != nil {
 		return nil, err
 	}
-	applied := decodeAppliedServer(rec)
+	applied, err := decodeAppliedServer(rec)
+	if err != nil {
+		return nil, err
+	}
 	if applied == nil {
 		return nil, fmt.Errorf("%w: server %q has not been published yet; apply pending changes first", ErrConflict, rec.GetString("name"))
 	}
@@ -403,7 +427,10 @@ func (s *Service) StartServer(ctx context.Context, actor, ip, id string) (*Serve
 	if err != nil {
 		return nil, err
 	}
-	dto := s.recordToServerDTO(reloaded)
+	dto, err := s.recordToServerDTO(reloaded)
+	if err != nil {
+		return nil, err
+	}
 	return &dto, nil
 }
 
@@ -437,7 +464,10 @@ func (s *Service) StopServer(ctx context.Context, actor, ip, id string) (*Server
 	if err != nil {
 		return nil, err
 	}
-	dto := s.recordToServerDTO(reloaded)
+	dto, err := s.recordToServerDTO(reloaded)
+	if err != nil {
+		return nil, err
+	}
 	return &dto, nil
 }
 
@@ -447,7 +477,10 @@ func (s *Service) RestartServer(ctx context.Context, actor, ip, id string) (*Ser
 	if err != nil {
 		return nil, err
 	}
-	applied := decodeAppliedServer(rec)
+	applied, err := decodeAppliedServer(rec)
+	if err != nil {
+		return nil, err
+	}
 	if applied == nil {
 		return nil, fmt.Errorf("%w: server %q has not been published yet; apply pending changes first", ErrConflict, rec.GetString("name"))
 	}
@@ -475,7 +508,10 @@ func (s *Service) RestartServer(ctx context.Context, actor, ip, id string) (*Ser
 	if err != nil {
 		return nil, err
 	}
-	dto := s.recordToServerDTO(reloaded)
+	dto, err := s.recordToServerDTO(reloaded)
+	if err != nil {
+		return nil, err
+	}
 	return &dto, nil
 }
 
@@ -583,21 +619,6 @@ func (s *Service) findServerRecord(id string) (*core.Record, error) {
 	return rec, nil
 }
 
-func (s *Service) ensureUniqueServerName(name, excludeID string) error {
-	exprs := []dbx.Expression{dbx.HashExp{"name": name}}
-	if excludeID != "" {
-		exprs = append(exprs, dbx.Not(dbx.HashExp{"id": excludeID}))
-	}
-	recs, err := s.app.FindAllRecords(collections.CollectionFRPServers, exprs...)
-	if err != nil {
-		return err
-	}
-	if len(recs) > 0 {
-		return fmt.Errorf("%w: server name %q already exists", ErrConflict, name)
-	}
-	return nil
-}
-
 func applyServerFields(rec *core.Record, in ServerInput, enabled, autoStart bool) {
 	rec.Set("name", in.Name)
 	rec.Set("agent", strings.TrimSpace(in.AgentID))
@@ -648,18 +669,37 @@ func serverConfigCols(in ServerInput, enabled, autoStart, addrChanged bool) map[
 	return cols
 }
 
-func (s *Service) recordToServerDTO(r *core.Record) ServerDTO {
+func (s *Service) recordToServerDTO(r *core.Record) (ServerDTO, error) {
 	tr := decodeTransportSpec(r)
 	am := r.GetString("auth_method")
 
-	proxies, _ := s.listProxyRecords(r.Id)
+	proxies, err := s.listProxyRecords(r.Id)
+	if err != nil {
+		return ServerDTO{}, err
+	}
 	onlineCount := 0
 	for _, p := range proxies {
 		if p.GetString("boot_status") == "online" {
 			onlineCount++
 		}
 	}
-	visitors, _ := s.listVisitorRecords(r.Id)
+	visitors, err := s.listVisitorRecords(r.Id)
+	if err != nil {
+		return ServerDTO{}, err
+	}
+
+	appliedSrv, err := decodeAppliedServer(r)
+	if err != nil {
+		return ServerDTO{}, err
+	}
+	pendingAction, err := serverPendingAction(r)
+	if err != nil {
+		return ServerDTO{}, err
+	}
+	pendingCount, err := countServerPendingChanges(r, proxies, visitors)
+	if err != nil {
+		return ServerDTO{}, err
+	}
 
 	status := r.GetString("status")
 	if status == "" {
@@ -716,11 +756,12 @@ func (s *Service) recordToServerDTO(r *core.Record) ServerDTO {
 		ProxyCount:            len(proxies),
 		OnlineProxyCount:      onlineCount,
 		VisitorCount:          len(visitors),
-		Published:             decodeAppliedServer(r) != nil,
-		PendingAction:         serverPendingAction(r),
-		PendingChangesCount:   countServerPendingChanges(r, proxies, visitors),
+		Published:             appliedSrv != nil,
+		PublishedEnabled:      appliedSrv != nil && appliedSrv.Enabled,
+		PendingAction:         pendingAction,
+		PendingChangesCount:   pendingCount,
 		UnsupportedReason:     serverUnsupportedReason(am, tr),
 		Created:               r.GetString("created"),
 		Updated:               r.GetString("updated"),
-	}
+	}, nil
 }

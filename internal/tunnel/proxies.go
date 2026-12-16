@@ -29,7 +29,11 @@ func (s *Service) ListProxies(_ context.Context, serverID string) ([]ProxyDTO, e
 	}
 	out := make([]ProxyDTO, 0, len(recs))
 	for _, r := range recs {
-		out = append(out, s.recordToProxyDTO(r))
+		dto, dtoErr := s.recordToProxyDTO(r)
+		if dtoErr != nil {
+			return nil, dtoErr
+		}
+		out = append(out, dto)
 	}
 	return out, nil
 }
@@ -102,7 +106,10 @@ func (s *Service) CreateProxy(ctx context.Context, actor, ip, serverID string, i
 		},
 		IP: ip,
 	})
-	dto := s.recordToProxyDTO(rec)
+	dto, err := s.recordToProxyDTO(rec)
+	if err != nil {
+		return nil, err
+	}
 	return &dto, nil
 }
 
@@ -194,7 +201,10 @@ func (s *Service) UpdateProxy(ctx context.Context, actor, ip, id string, in Prox
 		},
 		IP: ip,
 	})
-	dto := s.recordToProxyDTO(rec)
+	dto, err := s.recordToProxyDTO(rec)
+	if err != nil {
+		return nil, err
+	}
 	return &dto, nil
 }
 
@@ -223,8 +233,13 @@ func (s *Service) DeleteProxy(ctx context.Context, actor, ip, id string) error {
 	name := rec.GetString("name")
 	secretIDs := proxySecretIDs(rec)
 
+	appliedProxy, decErr := decodeAppliedProxy(rec)
+	if decErr != nil {
+		unlock()
+		return decErr
+	}
 	mode := "pending_delete"
-	if decodeAppliedProxy(rec) == nil {
+	if appliedProxy == nil {
 		mode = "immediate"
 		if err := s.app.Delete(rec); err != nil {
 			unlock()
@@ -609,11 +624,19 @@ func proxyConfigCols(in ProxyInput, enabled bool) map[string]any {
 	}
 }
 
-func (s *Service) recordToProxyDTO(r *core.Record) ProxyDTO {
+func (s *Service) recordToProxyDTO(r *core.Record) (ProxyDTO, error) {
 	plug := frpengine.RedactPrivateKeyPEMInMap(decodeJSONMap(r, "plugin"))
 	boot := r.GetString("boot_status")
 	if boot == "" {
 		boot = "offline"
+	}
+	ap, err := decodeAppliedProxy(r)
+	if err != nil {
+		return ProxyDTO{}, err
+	}
+	pendingAction, err := proxyPendingAction(r)
+	if err != nil {
+		return ProxyDTO{}, err
 	}
 	return ProxyDTO{
 		ID:                r.Id,
@@ -639,10 +662,10 @@ func (s *Service) recordToProxyDTO(r *core.Record) ProxyDTO {
 		BootStatus:        boot,
 		LastError:         r.GetString("last_error"),
 		OwnedBy:           r.GetString("owned_by"),
-		Published:         decodeAppliedProxy(r) != nil,
-		PendingAction:     proxyPendingAction(r),
+		Published:         ap != nil,
+		PendingAction:     pendingAction,
 		UnsupportedReason: proxyUnsupportedReason(r.GetString("proxy_type"), r.GetString("local_ip"), plug),
 		Created:           r.GetString("created"),
 		Updated:           r.GetString("updated"),
-	}
+	}, nil
 }

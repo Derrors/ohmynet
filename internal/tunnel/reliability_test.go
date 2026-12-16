@@ -711,18 +711,24 @@ func (ft *tunnelFakeTimer) Stop() bool {
 }
 
 type stubAgentProvider struct {
-	mu   sync.RWMutex
-	spec *tunnel.AgentLinkedServerSpec
+	mu        sync.RWMutex
+	spec      *tunnel.AgentLinkedServerSpec
+	err       error
+	lockCalls atomic.Int32
 }
 
 func (p *stubAgentProvider) ResolveLinkedServerConfig(_ context.Context, _ string) (*tunnel.AgentLinkedServerSpec, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	if p.err != nil {
+		return nil, p.err
+	}
 	cp := *p.spec
 	return &cp, nil
 }
 
 func (p *stubAgentProvider) LockAgentLink(_ string) func() {
+	p.lockCalls.Add(1)
 	return func() {}
 }
 

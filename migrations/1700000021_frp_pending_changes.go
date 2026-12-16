@@ -28,9 +28,12 @@ func upFRPPendingChanges(app core.App) error {
 		}
 		changed := false
 		if col.Fields.GetByName("applied") == nil {
+			// 各配置字段上限之和：frp_servers 约 287 KiB（双 64 KiB PEM + auth_config/transport/metadatas/log_config），
+			// frp_proxies 约 165 KiB（plugin/options/transport/health_check/custom_domains/allow_users）；
+			// 计入 JSON 换行与引号转义余量后设为 2 MiB，保证所有合法配置在迁移、应用和回滚重建时行为一致。
 			col.Fields.Add(&core.JSONField{
 				Name:    "applied",
-				MaxSize: 262144,
+				MaxSize: 2 * 1024 * 1024,
 			})
 			changed = true
 		}

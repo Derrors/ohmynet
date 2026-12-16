@@ -67,10 +67,11 @@ func (s *Service) CheckAgentReferences(_ context.Context, agentID string) ([]str
 	refs := make([]string, 0)
 	for _, r := range recs {
 		desiredMatch := strings.TrimSpace(r.GetString("agent")) == cleanID
-		appliedMatch := false
-		if ap := decodeAppliedServer(r); ap != nil && ap.Agent == cleanID {
-			appliedMatch = true
+		ap, decErr := decodeAppliedServer(r)
+		if decErr != nil {
+			return nil, decErr
 		}
+		appliedMatch := ap != nil && ap.Agent == cleanID
 		if desiredMatch || appliedMatch {
 			refs = append(refs, fmt.Sprintf("frp_server:%s (%s)", r.GetString("name"), r.Id))
 		}
@@ -115,7 +116,11 @@ func (s *Service) ListServerStatuses(_ context.Context) ([]ServerStatusSummary, 
 		}
 		name := srv.GetString("name")
 		enabled := false
-		if ap := decodeAppliedServer(srv); ap != nil {
+		ap, decErr := decodeAppliedServer(srv)
+		if decErr != nil {
+			return nil, decErr
+		}
+		if ap != nil {
 			name = ap.Name
 			enabled = ap.Enabled
 		}
@@ -139,7 +144,10 @@ func (s *Service) ListAgentTCPProxyTargets(_ context.Context) ([]AgentTCPProxyTa
 	}
 	var out []AgentTCPProxyTarget
 	for _, srv := range srvs {
-		ap := decodeAppliedServer(srv)
+		ap, decErr := decodeAppliedServer(srv)
+		if decErr != nil {
+			return nil, decErr
+		}
 		if ap == nil || ap.Agent == "" || !ap.Enabled {
 			continue
 		}
@@ -148,7 +156,10 @@ func (s *Service) ListAgentTCPProxyTargets(_ context.Context) ([]AgentTCPProxyTa
 			continue
 		}
 		for _, p := range proxies {
-			pp := decodeAppliedProxy(p)
+			pp, pDecErr := decodeAppliedProxy(p)
+			if pDecErr != nil {
+				return nil, pDecErr
+			}
 			if pp == nil || !pp.Enabled || pp.ProxyType != "tcp" {
 				continue
 			}
@@ -191,7 +202,11 @@ func (s *Service) OnAgentFRPSConfigApplied(ctx context.Context, agentID string) 
 	}
 	for _, srv := range srvs {
 		desiredLinked := strings.TrimSpace(srv.GetString("agent")) == cleanID
-		appliedPrev := decodeAppliedServer(srv)
+		appliedPrev, prevErr := decodeAppliedServer(srv)
+		if prevErr != nil {
+			s.logger.Error("skip agent hot-sync on server with corrupt applied JSON", "server_id", srv.Id, "error", prevErr)
+			continue
+		}
 		appliedLinked := appliedPrev != nil && appliedPrev.Agent == cleanID
 		if !desiredLinked && !appliedLinked {
 			continue
@@ -204,7 +219,12 @@ func (s *Service) OnAgentFRPSConfigApplied(ctx context.Context, agentID string) 
 			continue
 		}
 		desiredLinked = strings.TrimSpace(fresh.GetString("agent")) == cleanID
-		curApplied := decodeAppliedServer(fresh)
+		curApplied, curErr := decodeAppliedServer(fresh)
+		if curErr != nil {
+			unlock()
+			s.logger.Error("skip agent hot-sync on server with corrupt applied JSON", "server_id", srv.Id, "error", curErr)
+			continue
+		}
 		appliedLinked = curApplied != nil && curApplied.Agent == cleanID
 		if !desiredLinked && !appliedLinked {
 			unlock()

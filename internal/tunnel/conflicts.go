@@ -424,12 +424,18 @@ func buildEffectiveVisitorsForPlan(dbApp core.App, planServerSet map[string]bool
 			out = append(out, effectiveVisitorFromApplied(v.Id, sid, desiredVisitorConfigFromRecord(v)))
 		} else {
 			// 其他未纳入本 Plan 的服务器按其已发布状态参与冲突校验（无论是否已标记 pending_delete）。
-			av := decodeAppliedVisitor(v)
+			av, err := decodeAppliedVisitor(v)
+			if err != nil {
+				return nil, err
+			}
 			if av == nil {
 				continue
 			}
 			// 仅当所属服务器已发布时其访问者处于运行生效范围。
-			as := decodeAppliedServer(srv)
+			as, err := decodeAppliedServer(srv)
+			if err != nil {
+				return nil, err
+			}
 			if as == nil {
 				continue
 			}

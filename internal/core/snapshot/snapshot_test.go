@@ -349,3 +349,42 @@ func TestEncryptedSnapshotStorageRedactionAndDiffGuard(t *testing.T) {
 		t.Fatalf("expected ErrEncryptionKeyRequired without key, got %v", err)
 	}
 }
+
+func TestSnapshotDelete(t *testing.T) {
+	svc := newSnapshotTestSvc(t)
+	ctx := context.Background()
+
+	s1, _, err := svc.Save(ctx, snapshot.SaveInput{
+		Module:    "tunnel",
+		Target:    "tunnel:server:s1",
+		Content:   `{"v":1}`,
+		CreatedBy: "admin",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, _, err := svc.Save(ctx, snapshot.SaveInput{
+		Module:    "tunnel",
+		Target:    "tunnel:server:s1",
+		Content:   `{"v":2}`,
+		CreatedBy: "admin",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.Delete(ctx, s2.ID); err != nil {
+		t.Fatalf("Delete(s2): %v", err)
+	}
+	if _, err := svc.Get(ctx, s2.ID); !errors.Is(err, snapshot.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+	// 再次删除同一 ID 保持幂等返回 nil。
+	if err := svc.Delete(ctx, s2.ID); err != nil {
+		t.Fatalf("idempotent Delete(s2): %v", err)
+	}
+	// 同目标下其他快照不受影响。
+	if got, err := svc.Get(ctx, s1.ID); err != nil || got.ID != s1.ID {
+		t.Fatalf("expected s1 intact, got %+v err=%v", got, err)
+	}
+}

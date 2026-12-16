@@ -28,7 +28,11 @@ func (s *Service) ListVisitors(_ context.Context, serverID string) ([]VisitorDTO
 	}
 	out := make([]VisitorDTO, 0, len(recs))
 	for _, r := range recs {
-		out = append(out, s.recordToVisitorDTO(r))
+		dto, dtoErr := s.recordToVisitorDTO(r)
+		if dtoErr != nil {
+			return nil, dtoErr
+		}
+		out = append(out, dto)
 	}
 	return out, nil
 }
@@ -98,7 +102,10 @@ func (s *Service) CreateVisitor(ctx context.Context, actor, ip, serverID string,
 		},
 		IP: ip,
 	})
-	dto := s.recordToVisitorDTO(rec)
+	dto, err := s.recordToVisitorDTO(rec)
+	if err != nil {
+		return nil, err
+	}
 	return &dto, nil
 }
 
@@ -177,7 +184,10 @@ func (s *Service) UpdateVisitor(ctx context.Context, actor, ip, id string, in Vi
 		},
 		IP: ip,
 	})
-	dto := s.recordToVisitorDTO(rec)
+	dto, err := s.recordToVisitorDTO(rec)
+	if err != nil {
+		return nil, err
+	}
 	return &dto, nil
 }
 
@@ -202,8 +212,13 @@ func (s *Service) DeleteVisitor(ctx context.Context, actor, ip, id string) error
 	name := rec.GetString("name")
 	secID := strings.TrimSpace(rec.GetString("secret_key"))
 
+	appliedVis, decErr := decodeAppliedVisitor(rec)
+	if decErr != nil {
+		unlock()
+		return decErr
+	}
 	mode := "pending_delete"
-	if decodeAppliedVisitor(rec) == nil {
+	if appliedVis == nil {
 		mode = "immediate"
 		if err := s.app.Delete(rec); err != nil {
 			unlock()
@@ -452,7 +467,15 @@ func applyVisitorFields(rec *core.Record, in VisitorInput, enabled bool) {
 	rec.Set("enabled", enabled)
 }
 
-func (s *Service) recordToVisitorDTO(r *core.Record) VisitorDTO {
+func (s *Service) recordToVisitorDTO(r *core.Record) (VisitorDTO, error) {
+	av, err := decodeAppliedVisitor(r)
+	if err != nil {
+		return VisitorDTO{}, err
+	}
+	pendingAction, err := visitorPendingAction(r)
+	if err != nil {
+		return VisitorDTO{}, err
+	}
 	return VisitorDTO{
 		ID:                r.Id,
 		ServerID:          r.GetString("server"),
@@ -469,10 +492,10 @@ func (s *Service) recordToVisitorDTO(r *core.Record) VisitorDTO {
 		Transport:         decodeJSONMap(r, "transport"),
 		Description:       r.GetString("description"),
 		Enabled:           r.GetBool("enabled"),
-		Published:         decodeAppliedVisitor(r) != nil,
-		PendingAction:     visitorPendingAction(r),
+		Published:         av != nil,
+		PendingAction:     pendingAction,
 		UnsupportedReason: visitorUnsupportedReason(r.GetString("visitor_type"), r.GetString("bind_addr")),
 		Created:           r.GetString("created"),
 		Updated:           r.GetString("updated"),
-	}
+	}, nil
 }

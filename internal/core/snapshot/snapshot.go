@@ -63,6 +63,7 @@ type Store interface {
 	Get(ctx context.Context, id string) (*Snapshot, error)
 	GetDecrypted(ctx context.Context, id string) (*Snapshot, string, error)
 	List(ctx context.Context, target string) ([]Snapshot, error)
+	Delete(ctx context.Context, id string) error
 	DeleteByTarget(ctx context.Context, module, target string) (int, error)
 	Diff(a, b Snapshot) string
 }
@@ -224,7 +225,29 @@ func (s *Service) GetDecrypted(_ context.Context, id string) (*Snapshot, string,
 	return &snap, plain, nil
 }
 
-// DeleteByTarget 删除指定 (module, target) 下的全部快照（供实例删除时级联清理，M3）。
+// Delete 按 ID 删除单条快照（用于撤销已逆序回滚步骤产生的 applied 快照）。
+func (s *Service) Delete(_ context.Context, id string) error {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return nil
+	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
+	rec, err := s.app.FindRecordById(collections.CollectionSnapshots, cleanID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("find snapshot %q for deletion: %w", cleanID, err)
+	}
+	if err := s.app.Delete(rec); err != nil {
+		return fmt.Errorf("delete snapshot %q: %w", cleanID, err)
+	}
+	return nil
+}
+
+// DeleteByTarget 删除指定 (module, target) 下的全部快照（供实例删除时级联清理）。
 func (s *Service) DeleteByTarget(_ context.Context, module, target string) (int, error) {
 	module = strings.TrimSpace(module)
 	target = strings.TrimSpace(target)

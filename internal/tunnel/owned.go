@@ -77,6 +77,14 @@ func (s *Service) ProxyRuntimeStatuses(serverID string) map[string]frpengine.Pro
 	return s.engine.ProxyStatuses(strings.TrimSpace(serverID))
 }
 
+// EngineReconcileCount 返回指定服务器累计完成热加载的次数（用于只读诊断与确定性测试断言）。
+func (s *Service) EngineReconcileCount(serverID string) int64 {
+	if s.engine == nil {
+		return 0
+	}
+	return s.engine.ReconcileCount(strings.TrimSpace(serverID))
+}
+
 var _ reconcile.StepApplier = (*Service)(nil)
 
 // Name 实现 reconcile.StepApplier（M3d D2）。
@@ -97,15 +105,6 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 			return bErr
 		}
 		return s.applyManualServerChange(ctx, c, beforeManual, afterManual)
-	}
-	if beforeManual, isManual, err := decodeManualServerChangeState(c.Before); err != nil {
-		return err
-	} else if isManual {
-		return s.applyManualServerChange(ctx, c, beforeManual, &ManualServerChangeState{
-			Kind:     manualServerChangeKind,
-			ServerID: beforeManual.ServerID,
-			Deleted:  c.Op == reconcile.OpDelete,
-		})
 	}
 
 	switch c.Op {
@@ -246,7 +245,11 @@ func (s *Service) CheckManualProxyConflict(serverID, hostname, owner string) (*O
 			}
 		}
 		if !conflict {
-			if ap := decodeAppliedProxy(p); ap != nil {
+			ap, decErr := decodeAppliedProxy(p)
+			if decErr != nil {
+				return nil, decErr
+			}
+			if ap != nil {
 				appliedDomains := lowerNonEmpty(ap.CustomDomains)
 				if slices.Contains(appliedDomains, wantDomain) {
 					conflict = true
@@ -323,7 +326,12 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 		unlock()
 		return nil, err
 	}
-	if decodeAppliedServer(srv) == nil || srv.GetBool("pending_delete") || s.isPublishingDeletingServer(srv.Id) {
+	appliedSrv, err := decodeAppliedServer(srv)
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	if appliedSrv == nil || srv.GetBool("pending_delete") || s.isPublishingDeletingServer(srv.Id) {
 		unlock()
 		return nil, fmt.Errorf("%w: server %s is not published or is pending deletion", ErrServerUnavailable, srv.Id)
 	}
@@ -364,7 +372,11 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 		Description:    norm.Description,
 		Enabled:        en,
 	})
-	appliedJSON := canonicalJSONString(appliedCfg)
+	appliedJSON, err := encodeAppliedJSON(appliedCfg)
+	if err != nil {
+		unlock()
+		return nil, err
+	}
 
 	var saved *core.Record
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
@@ -381,7 +393,10 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 		for _, other := range allOnServer {
 			existingOwner := strings.TrimSpace(other.GetString("owned_by"))
 			desiredName := strings.TrimSpace(other.GetString("name"))
-			appliedOther := decodeAppliedProxy(other)
+			appliedOther, decErr := decodeAppliedProxy(other)
+			if decErr != nil {
+				return decErr
+			}
 			appliedName := ""
 			if appliedOther != nil {
 				appliedName = strings.TrimSpace(appliedOther.Name)
@@ -420,7 +435,11 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 			if !other.GetBool("pending_delete") {
 				otherEffective = append(otherEffective, effectiveProxyFromApplied(other.Id, srv.Id, other.GetString("owned_by"), desiredProxyConfigFromRecord(other)))
 			}
-			if ap := decodeAppliedProxy(other); ap != nil {
+			ap, decErr := decodeAppliedProxy(other)
+			if decErr != nil {
+				return decErr
+			}
+			if ap != nil {
 				otherEffective = append(otherEffective, effectiveProxyFromApplied(other.Id+":applied", srv.Id, other.GetString("owned_by"), *ap))
 			}
 		}
@@ -482,7 +501,10 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 			"enabled":        en,
 		},
 	})
-	dto := s.recordToProxyDTO(saved)
+	dto, err := s.recordToProxyDTO(saved)
+	if err != nil {
+		return nil, err
+	}
 	return &dto, nil
 }
 
@@ -599,12 +621,16 @@ func (s *Service) ListOwned(_ context.Context, owner string) ([]ProxyDTO, error)
 	}
 	out := make([]ProxyDTO, 0, len(recs))
 	for _, r := range recs {
-		out = append(out, s.recordToProxyDTO(r))
+		dto, dtoErr := s.recordToProxyDTO(r)
+		if dtoErr != nil {
+			return nil, dtoErr
+		}
+		out = append(out, dto)
 	}
 	return out, nil
 }
 
-// ListAllOwnedByPrefix 列出所有 owned_by 以指定前缀（如 "exposure:"）开头的 frp 代理，供孤儿扫描使用（M3d §3）。
+// ListAllOwnedByPrefix 列出所有 owned_by 以指定前缀（如 "exposure:"）开头的 frp 代理，供孤儿扫描使用。
 func (s *Service) ListAllOwnedByPrefix(_ context.Context, prefix string) ([]ProxyDTO, error) {
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPProxies)
 	if err != nil {
@@ -619,7 +645,11 @@ func (s *Service) ListAllOwnedByPrefix(_ context.Context, prefix string) ([]Prox
 	}
 	out := make([]ProxyDTO, 0, len(recs))
 	for _, r := range recs {
-		out = append(out, s.recordToProxyDTO(r))
+		dto, dtoErr := s.recordToProxyDTO(r)
+		if dtoErr != nil {
+			return nil, dtoErr
+		}
+		out = append(out, dto)
 	}
 	return out, nil
 }

@@ -68,6 +68,7 @@ const (
 	WarnTLSCAMissing              = "tls_ca_missing"
 	WarnObjectRejected            = "object_rejected"
 	WarnServerNameConflict        = "server_name_conflict"
+	WarnSnapshotSaveFailed        = "tunnel.snapshot_save_failed"
 )
 
 var (
@@ -95,6 +96,8 @@ var (
 	ErrPlanDrifted = errors.New("tunnel configuration changed since preview, please preview again")
 	// ErrServerUnavailable 表示 frp 服务器尚未发布或正处于待删除状态，暂不可供外部模块使用。
 	ErrServerUnavailable = errors.New("frp server is not published or is pending deletion")
+	// ErrCorruptAppliedState 表示数据库中的 applied JSON 已损坏，绝不能当作「从未发布」放行。
+	ErrCorruptAppliedState = errors.New("corrupt applied frp state")
 )
 
 // PublishedServerView 描述 frp_servers 经 Reconciler 发布后的只读视图，供外部模块（如 exposure、traffic）消费。
@@ -225,6 +228,7 @@ type ServerDTO struct {
 	OnlineProxyCount      int                     `json:"online_proxy_count"`
 	VisitorCount          int                     `json:"visitor_count"`
 	Published             bool                    `json:"published"`
+	PublishedEnabled      bool                    `json:"published_enabled"`
 	PendingAction         string                  `json:"pending_action,omitempty"`
 	PendingChangesCount   int                     `json:"pending_changes_count"`
 	UnsupportedReason     string                  `json:"unsupported_reason,omitempty"`
@@ -703,6 +707,7 @@ type ServerSnapshotSummary struct {
 	CreatedBy    string `json:"created_by"`
 	AppliedAt    string `json:"applied_at,omitempty"`
 	Note         string `json:"note"`
+	Action       string `json:"action"` // "baseline" | "applied" | "deleted"
 	Created      string `json:"created"`
 	ServerName   string `json:"server_name,omitempty"`
 	ProxyCount   int    `json:"proxy_count"`
@@ -728,10 +733,11 @@ type TunnelDiffItem struct {
 
 // ServerPlanPreview 描述单台服务器在 Plan 预览中的差异清单。
 type ServerPlanPreview struct {
-	ServerID   string           `json:"server_id"`
-	ServerName string           `json:"server_name"`
-	Op         string           `json:"op"` // "create" | "update" | "delete"
-	Items      []TunnelDiffItem `json:"items"`
+	ServerID        string           `json:"server_id"`
+	ServerName      string           `json:"server_name"`
+	Op              string           `json:"op"` // "create" | "update" | "delete"
+	Items           []TunnelDiffItem `json:"items"`
+	ValidationError string           `json:"validation_error,omitempty"`
 }
 
 // TunnelPlanPreview 描述手动 frp 配置变更的预览结果。

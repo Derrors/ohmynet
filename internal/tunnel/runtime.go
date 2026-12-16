@@ -157,7 +157,11 @@ func (s *Service) autoStartServers(ctx context.Context) {
 			return
 		default:
 		}
-		applied := decodeAppliedServer(r)
+		applied, decErr := decodeAppliedServer(r)
+		if decErr != nil {
+			s.logger.Error("skip auto-start for frp server with corrupt applied JSON", "server_id", r.Id, "error", decErr)
+			continue
+		}
 		if applied == nil || !applied.Enabled || !applied.AutoStart {
 			continue
 		}
@@ -312,7 +316,11 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 		}
 		return nil, err
 	}
-	appliedSrv := decodeAppliedServer(rec)
+	appliedSrv, decErr := decodeAppliedServer(rec)
+	if decErr != nil {
+		unlock()
+		return nil, decErr
+	}
 	if appliedSrv == nil {
 		name := rec.GetString("name")
 		unlock()
@@ -355,7 +363,11 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 		unlock()
 		return nil, errors.Join(fmt.Errorf("%w: server deleted during startup", ErrNotFound), frpengine.ErrServerDeleted)
 	}
-	freshApplied := decodeAppliedServer(fresh)
+	freshApplied, decErr := decodeAppliedServer(fresh)
+	if decErr != nil {
+		unlock()
+		return nil, decErr
+	}
 	if freshApplied == nil {
 		name := fresh.GetString("name")
 		unlock()
@@ -464,7 +476,10 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 	proxyItems := make([]frpengine.ProxyItem, 0, len(proxyRecs))
 	monitored := make([]frpengine.ProxyIdentity, 0, len(proxyRecs))
 	for _, p := range proxyRecs {
-		ap := decodeAppliedProxy(p)
+		ap, pErr := decodeAppliedProxy(p)
+		if pErr != nil {
+			return nil, pErr
+		}
 		if ap == nil || !ap.Enabled {
 			continue
 		}
@@ -494,13 +509,20 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 	}
 	visitorNameByID := make(map[string]string, len(visitorRecs))
 	for _, v := range visitorRecs {
-		if av := decodeAppliedVisitor(v); av != nil {
+		av, vErr := decodeAppliedVisitor(v)
+		if vErr != nil {
+			return nil, vErr
+		}
+		if av != nil {
 			visitorNameByID[v.Id] = strings.TrimSpace(av.Name)
 		}
 	}
 	visitorCfgs := make([]v1.VisitorConfigurer, 0, len(visitorRecs))
 	for _, v := range visitorRecs {
-		av := decodeAppliedVisitor(v)
+		av, vErr := decodeAppliedVisitor(v)
+		if vErr != nil {
+			return nil, vErr
+		}
 		if av == nil || !av.Enabled {
 			continue
 		}

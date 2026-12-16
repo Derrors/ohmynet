@@ -422,7 +422,11 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 			if strings.TrimSpace(r.GetString("tls_client_key")) == cleanID {
 				refs = append(refs, fmt.Sprintf("frp_server:%s(%s).tls_client_key", r.Id, r.GetString("name")))
 			}
-			if ap := decodeAppliedServer(r); ap != nil {
+			ap, decErr := decodeAppliedServer(r)
+			if decErr != nil {
+				return nil, decErr
+			}
+			if ap != nil {
 				if ap.AuthSecret == cleanID {
 					refs = append(refs, fmt.Sprintf("frp_server:%s(%s).applied.auth_secret", r.Id, ap.Name))
 				}
@@ -444,7 +448,11 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 					refs = append(refs, fmt.Sprintf("frp_proxy:%s(%s).%s", r.Id, r.GetString("name"), field))
 				}
 			}
-			if ap := decodeAppliedProxy(r); ap != nil {
+			ap, decErr := decodeAppliedProxy(r)
+			if decErr != nil {
+				return nil, decErr
+			}
+			if ap != nil {
 				if ap.SecretKey == cleanID {
 					refs = append(refs, fmt.Sprintf("frp_proxy:%s(%s).applied.secret_key", r.Id, ap.Name))
 				}
@@ -470,7 +478,11 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 			if strings.TrimSpace(r.GetString("secret_key")) == cleanID {
 				refs = append(refs, fmt.Sprintf("frp_visitor:%s(%s).secret_key", r.Id, r.GetString("name")))
 			}
-			if ap := decodeAppliedVisitor(r); ap != nil && ap.SecretKey == cleanID {
+			ap, decErr := decodeAppliedVisitor(r)
+			if decErr != nil {
+				return nil, decErr
+			}
+			if ap != nil && ap.SecretKey == cleanID {
 				refs = append(refs, fmt.Sprintf("frp_visitor:%s(%s).applied.secret_key", r.Id, ap.Name))
 			}
 		}
@@ -492,7 +504,12 @@ func (s *Service) NotifySecretChanged(secretID string) {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).All(&recs); err == nil {
 			for _, r := range recs {
-				if ap := decodeAppliedServer(r); ap != nil && (ap.AuthSecret == cleanID || ap.TLSClientKey == cleanID) {
+				ap, decErr := decodeAppliedServer(r)
+				if decErr != nil {
+					s.logger.Error("skip secret-change notify for server with corrupt applied JSON", "server_id", r.Id, "error", decErr)
+					continue
+				}
+				if ap != nil && (ap.AuthSecret == cleanID || ap.TLSClientKey == cleanID) {
 					restartServers[r.Id] = struct{}{}
 				}
 			}
@@ -502,7 +519,12 @@ func (s *Service) NotifySecretChanged(secretID string) {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).All(&recs); err == nil {
 			for _, r := range recs {
-				if ap := decodeAppliedProxy(r); ap != nil &&
+				ap, decErr := decodeAppliedProxy(r)
+				if decErr != nil {
+					s.logger.Error("skip secret-change notify for proxy with corrupt applied JSON", "proxy_id", r.Id, "error", decErr)
+					continue
+				}
+				if ap != nil &&
 					(ap.SecretKey == cleanID || ap.HTTPPassword == cleanID || ap.PluginPassword == cleanID || ap.PluginTLSKey == cleanID) {
 					reloadServers[r.GetString("server")] = struct{}{}
 				}
@@ -513,7 +535,12 @@ func (s *Service) NotifySecretChanged(secretID string) {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).All(&recs); err == nil {
 			for _, r := range recs {
-				if ap := decodeAppliedVisitor(r); ap != nil && ap.SecretKey == cleanID {
+				ap, decErr := decodeAppliedVisitor(r)
+				if decErr != nil {
+					s.logger.Error("skip secret-change notify for visitor with corrupt applied JSON", "visitor_id", r.Id, "error", decErr)
+					continue
+				}
+				if ap != nil && ap.SecretKey == cleanID {
 					reloadServers[r.GetString("server")] = struct{}{}
 				}
 			}
@@ -676,27 +703,39 @@ func proxySecretIDs(p *core.Record) []string {
 	})
 }
 
-func collectServerSecretIDs(srv *core.Record, proxies, visitors []*core.Record) []string {
+func collectServerSecretIDs(srv *core.Record, proxies, visitors []*core.Record) ([]string, error) {
 	ids := []string{
 		srv.GetString("auth_secret"),
 		srv.GetString("tls_client_key"),
 	}
-	if ap := decodeAppliedServer(srv); ap != nil {
-		ids = append(ids, ap.AuthSecret, ap.TLSClientKey)
+	apSrv, err := decodeAppliedServer(srv)
+	if err != nil {
+		return nil, err
+	}
+	if apSrv != nil {
+		ids = append(ids, apSrv.AuthSecret, apSrv.TLSClientKey)
 	}
 	for _, p := range proxies {
 		ids = append(ids, proxySecretIDs(p)...)
-		if ap := decodeAppliedProxy(p); ap != nil {
+		ap, err := decodeAppliedProxy(p)
+		if err != nil {
+			return nil, err
+		}
+		if ap != nil {
 			ids = append(ids, ap.SecretKey, ap.HTTPPassword, ap.PluginPassword, ap.PluginTLSKey)
 		}
 	}
 	for _, v := range visitors {
 		ids = append(ids, v.GetString("secret_key"))
-		if ap := decodeAppliedVisitor(v); ap != nil {
-			ids = append(ids, ap.SecretKey)
+		av, err := decodeAppliedVisitor(v)
+		if err != nil {
+			return nil, err
+		}
+		if av != nil {
+			ids = append(ids, av.SecretKey)
 		}
 	}
-	return dedupeNonEmpty(ids)
+	return dedupeNonEmpty(ids), nil
 }
 
 func dedupeNonEmpty(in []string) []string {
