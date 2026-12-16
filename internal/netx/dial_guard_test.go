@@ -1,15 +1,20 @@
 package netx_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"go/ast"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -373,115 +378,98 @@ func TestLoopbackDialDoesNotQueryHostSysNet(t *testing.T) {
 	}
 }
 
-// TestAllNetxManagerTestPackagesInstallLoopbackDialGuard 以 AST 守卫确保全仓库中凡是调用
-// netx.NewManager（或 netx.NewSystemHTTPClient）且包含测试文件的包，均在其测试目录中定义
-// TestMain 并安装 InstallLoopbackOnlyDialGuardForTest，避免新测试悄悄向公网发起外发连接。
-func TestAllNetxManagerTestPackagesInstallLoopbackDialGuard(t *testing.T) {
+// TestAllNetxLinkedTestPackagesInstallLoopbackDialGuard 通过 `go list -mod=readonly -test -json ./...`
+// 校验全仓库所有直接或传递链接 `internal/netx` 的测试二进制（不再枚举具体构造函数入口，覆盖
+// NewManager、NewResolver、NewSystemHTTPClient 及任意间接默认回退路径），确保每个受测包都包含
+// 无构建标签约束的 TestMain，并安装 InstallLoopbackOnlyDialGuardForTest 且在 stats.Count() != 0 时非零退出。
+func TestAllNetxLinkedTestPackagesInstallLoopbackDialGuard(t *testing.T) {
 	root, err := findRepoRootFromNetx()
 	if err != nil {
 		t.Fatalf("find repo root: %v", err)
 	}
 
-	dirFiles := make(map[string]map[string]*ast.File)
+	cmd := exec.Command("go", "list", "-mod=readonly", "-test", "-json", "./...")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOPROXY=off")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("go list -mod=readonly -test -json ./... failed: %v\nstderr:\n%s", err, stderr.String())
+	}
+
+	pkgs, err := decodeGoListPackages(&stdout)
+	if err != nil {
+		t.Fatalf("decode go list output: %v", err)
+	}
+
+	targets := selectNetxLinkedTestPackages(pkgs)
+	if len(targets) == 0 {
+		t.Fatal("dependency guard found zero netx-linked test binaries; go list filter misconfigured")
+	}
+
 	fset := token.NewFileSet()
-	for _, topDir := range []string{"cmd", "internal", "migrations", "tools"} {
-		walkRoot := filepath.Join(root, topDir)
-		walkErr := filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, wErr error) error {
-			if wErr != nil {
-				return wErr
-			}
-			if d.IsDir() {
-				name := d.Name()
-				if name == ".git" || name == "vendor" || name == "node_modules" || name == "testdata" {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if !strings.HasSuffix(d.Name(), ".go") {
-				return nil
-			}
-			f, pErr := parser.ParseFile(fset, path, nil, 0)
-			if pErr != nil {
-				return pErr
-			}
-			relDir, _ := filepath.Rel(root, filepath.Dir(path))
-			relDir = filepath.ToSlash(relDir)
-			if dirFiles[relDir] == nil {
-				dirFiles[relDir] = make(map[string]*ast.File)
-			}
-			dirFiles[relDir][d.Name()] = f
-			return nil
-		})
-		if walkErr != nil {
-			t.Fatalf("walk %s: %v", topDir, walkErr)
-		}
-	}
-
-	dirs := make([]string, 0, len(dirFiles))
-	for dir := range dirFiles {
-		dirs = append(dirs, dir)
-	}
-	sort.Strings(dirs)
-
 	var violations []string
-	guardedCount := 0
-	for _, dir := range dirs {
-		needsGuard, hasValidTestMain, reason := inspectPackageNetxLoopbackGuard(dirFiles[dir])
-		if !needsGuard {
-			continue
+	for _, target := range targets {
+		relDir, relErr := filepath.Rel(root, target.Dir)
+		if relErr != nil {
+			relDir = target.Dir
 		}
-		if !hasValidTestMain {
-			violations = append(violations, dir+": "+reason)
-			continue
+		relDir = filepath.ToSlash(relDir)
+
+		parsed := make(map[string]*ast.File, len(target.TestFiles))
+		for _, name := range target.TestFiles {
+			fullPath := filepath.Join(target.Dir, name)
+			af, pErr := parser.ParseFile(fset, fullPath, nil, parser.ParseComments)
+			if pErr != nil {
+				t.Fatalf("parse %s: %v", fullPath, pErr)
+			}
+			parsed[name] = af
 		}
-		guardedCount++
-	}
-	if guardedCount == 0 {
-		t.Fatal("AST guard found zero netx.Manager test packages; walker misconfigured")
+		if valid, reason := inspectTestFilesLoopbackGuard(parsed); !valid {
+			violations = append(violations, relDir+": "+reason)
+		}
 	}
 	if len(violations) > 0 {
-		t.Fatalf("test packages constructing netx.Manager/NewSystemHTTPClient must install TestMain loopback dial guard:\n%s", strings.Join(violations, "\n"))
+		t.Fatalf("all test binaries linking %s (direct or transitive) must install TestMain loopback dial guard:\n%s",
+			netxImportPath, strings.Join(violations, "\n"))
 	}
 }
 
-func TestNetxManagerTestMainASTGuardNegativeCases(t *testing.T) {
-	cases := []struct {
-		name      string
-		files     map[string]string
-		wantNeeds bool
-		wantValid bool
-	}{
-		{
-			name: "missing_testmain_in_test_pkg_calling_newmanager",
-			files: map[string]string{
-				"foo_test.go": `package foo_test
-import "github.com/Derrors/ohmynet/internal/netx"
-func f() { _ = netx.NewManager(netx.Config{}) }
+func TestNetxLinkedTestMainGuardNegativeCases(t *testing.T) {
+	t.Run("testmain_validation", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			files     map[string]string
+			wantValid bool
+		}{
+			{
+				name: "missing_testmain",
+				files: map[string]string{
+					"foo_test.go": `package foo_test
+import "testing"
+func TestSmoke(t *testing.T) {}
 `,
+				},
+				wantValid: false,
 			},
-			wantNeeds: true,
-			wantValid: false,
-		},
-		{
-			name: "testmain_without_guard_call",
-			files: map[string]string{
-				"foo_test.go": `package foo_test
+			{
+				name: "testmain_without_guard_call",
+				files: map[string]string{
+					"foo_test.go": `package foo_test
 import (
 	"os"
 	"testing"
-	"github.com/Derrors/ohmynet/internal/netx"
 )
 func TestMain(m *testing.M) { os.Exit(m.Run()) }
-func f() { _ = netx.NewManager(netx.Config{}) }
 `,
+				},
+				wantValid: false,
 			},
-			wantNeeds: true,
-			wantValid: false,
-		},
-		{
-			name: "testmain_without_count_check",
-			files: map[string]string{
-				"foo_test.go": `package foo_test
+			{
+				name: "testmain_without_count_check",
+				files: map[string]string{
+					"foo_test.go": `package foo_test
 import (
 	"os"
 	"testing"
@@ -493,42 +481,38 @@ func TestMain(m *testing.M) {
 	restore()
 	os.Exit(code)
 }
-func f() { _ = netx.NewManager(netx.Config{}) }
 `,
+				},
+				wantValid: false,
 			},
-			wantNeeds: true,
-			wantValid: false,
-		},
-		{
-			name: "prod_file_calls_newmanager_and_test_dir_missing_testmain",
-			files: map[string]string{
-				"svc.go": `package svc
-import "github.com/Derrors/ohmynet/internal/netx"
-func makeMgr() *netx.Manager { return netx.NewManager(netx.Config{}) }
+			{
+				name: "testmain_with_zero_exit_on_count_rejected",
+				files: map[string]string{
+					"foo_test.go": `package foo_test
+import (
+	"os"
+	"testing"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(m *testing.M) {
+	stats, restore := netx.InstallLoopbackOnlyDialGuardForTest()
+	code := m.Run()
+	restore()
+	if stats.Count() != 0 {
+		os.Exit(0)
+	}
+	os.Exit(code)
+}
 `,
-				"svc_test.go": `package svc_test
-import "testing"
-func TestSmoke(t *testing.T) {}
-`,
+				},
+				wantValid: false,
 			},
-			wantNeeds: true,
-			wantValid: false,
-		},
-		{
-			name: "renamed_netx_import_without_testmain",
-			files: map[string]string{
-				"foo_test.go": `package foo_test
-import nx "github.com/Derrors/ohmynet/internal/netx"
-func f() { _ = nx.NewManager(nx.Config{}) }
-`,
-			},
-			wantNeeds: true,
-			wantValid: false,
-		},
-		{
-			name: "valid_testmain_with_guard_and_count_exit",
-			files: map[string]string{
-				"foo_test.go": `package foo_test
+			{
+				name: "testmain_with_go_build_tag_rejected",
+				files: map[string]string{
+					"loopback_guard_test.go": `//go:build integration
+
+package foo_test
 import (
 	"os"
 	"testing"
@@ -543,78 +527,280 @@ func TestMain(m *testing.M) {
 	}
 	os.Exit(code)
 }
-func f() { _ = netx.NewManager(netx.Config{}) }
 `,
+				},
+				wantValid: false,
 			},
-			wantNeeds: true,
-			wantValid: true,
-		},
-		{
-			name: "prod_only_dir_without_tests_not_flagged",
-			files: map[string]string{
-				"main.go": `package main
-import "github.com/Derrors/ohmynet/internal/netx"
-func main() { _ = netx.NewManager(netx.Config{}) }
-`,
-			},
-			wantNeeds: false,
-			wantValid: false,
-		},
-	}
+			{
+				name: "testmain_with_plus_build_tag_rejected",
+				files: map[string]string{
+					"loopback_guard_test.go": `// +build linux
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fset := token.NewFileSet()
-			parsed := make(map[string]*ast.File, len(tc.files))
-			for name, src := range tc.files {
-				af, err := parser.ParseFile(fset, name, src, 0)
-				if err != nil {
-					t.Fatalf("parse %s: %v", name, err)
-				}
-				parsed[name] = af
-			}
-			gotNeeds, gotValid, reason := inspectPackageNetxLoopbackGuard(parsed)
-			if gotNeeds != tc.wantNeeds || gotValid != tc.wantValid {
-				t.Fatalf("got (needs=%v, valid=%v, reason=%q), want (needs=%v, valid=%v)",
-					gotNeeds, gotValid, reason, tc.wantNeeds, tc.wantValid)
-			}
-		})
+package foo_test
+import (
+	"os"
+	"testing"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(m *testing.M) {
+	stats, restore := netx.InstallLoopbackOnlyDialGuardForTest()
+	code := m.Run()
+	restore()
+	if stats.Count() != 0 {
+		os.Exit(1)
 	}
+	os.Exit(code)
+}
+`,
+				},
+				wantValid: false,
+			},
+			{
+				name: "valid_testmain_with_renamed_netx_import",
+				files: map[string]string{
+					"loopback_guard_test.go": `package foo_test
+import (
+	"os"
+	"testing"
+	nx "github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(m *testing.M) {
+	stats, restore := nx.InstallLoopbackOnlyDialGuardForTest()
+	code := m.Run()
+	restore()
+	if stats.Count() != 0 {
+		os.Exit(1)
+	}
+	os.Exit(code)
+}
+`,
+				},
+				wantValid: true,
+			},
+			{
+				name: "valid_testmain_with_guard_and_count_exit",
+				files: map[string]string{
+					"foo_test.go": `package foo_test
+import (
+	"os"
+	"testing"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(m *testing.M) {
+	stats, restore := netx.InstallLoopbackOnlyDialGuardForTest()
+	code := m.Run()
+	restore()
+	if stats.Count() != 0 {
+		os.Exit(1)
+	}
+	os.Exit(code)
+}
+`,
+				},
+				wantValid: true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fset := token.NewFileSet()
+				parsed := make(map[string]*ast.File, len(tc.files))
+				for name, src := range tc.files {
+					af, err := parser.ParseFile(fset, name, src, parser.ParseComments)
+					if err != nil {
+						t.Fatalf("parse %s: %v", name, err)
+					}
+					parsed[name] = af
+				}
+				gotValid, reason := inspectTestFilesLoopbackGuard(parsed)
+				if gotValid != tc.wantValid {
+					t.Fatalf("got (valid=%v, reason=%q), want valid=%v", gotValid, reason, tc.wantValid)
+				}
+			})
+		}
+	})
+
+	t.Run("dependency_graph_selection", func(t *testing.T) {
+		pkgs := []goListPackage{
+			// 无测试文件的普通包不应入选。
+			{
+				ImportPath: "github.com/Derrors/ohmynet/cmd/ohmynet",
+				Name:       "main",
+				Dir:        "/repo/cmd/ohmynet",
+				Deps:       []string{netxImportPath},
+			},
+			// 直接使用 netx（如 NewResolver）的测试包必须入选。
+			{
+				ImportPath:  "github.com/Derrors/ohmynet/internal/upnp",
+				Name:        "upnp",
+				Dir:         "/repo/internal/upnp",
+				TestGoFiles: []string{"soap_security_test.go"},
+			},
+			{
+				ImportPath: "github.com/Derrors/ohmynet/internal/upnp.test",
+				Name:       "main",
+				Dir:        "/repo/internal/upnp",
+				Deps:       []string{"github.com/Derrors/ohmynet/internal/upnp [github.com/Derrors/ohmynet/internal/upnp.test]", netxImportPath},
+			},
+			// 仅传递链接 netx 的测试包也必须入选。
+			{
+				ImportPath:   "github.com/Derrors/ohmynet/internal/traffic/writer",
+				Name:         "writer",
+				Dir:          "/repo/internal/traffic/writer",
+				XTestGoFiles: []string{"writer_test.go"},
+			},
+			{
+				ImportPath: "github.com/Derrors/ohmynet/internal/traffic/writer.test",
+				Name:       "main",
+				Dir:        "/repo/internal/traffic/writer",
+				Deps:       []string{"github.com/Derrors/ohmynet/internal/traffic", netxImportPath},
+			},
+			// netx 自身测试二进制（Deps 中为 netx [netx.test] 形态）必须入选。
+			{
+				ImportPath:   netxImportPath,
+				Name:         "netx",
+				Dir:          "/repo/internal/netx",
+				XTestGoFiles: []string{"loopback_guard_test.go", "netx_test.go"},
+			},
+			{
+				ImportPath: netxImportPath + ".test",
+				Name:       "main",
+				Dir:        "/repo/internal/netx",
+				Deps:       []string{netxImportPath + " [" + netxImportPath + ".test]"},
+			},
+			// 不依赖 netx 的纯工具测试包不应入选。
+			{
+				ImportPath:  "github.com/Derrors/ohmynet/internal/core/redact",
+				Name:        "redact",
+				Dir:         "/repo/internal/core/redact",
+				TestGoFiles: []string{"redact_test.go"},
+			},
+			{
+				ImportPath: "github.com/Derrors/ohmynet/internal/core/redact.test",
+				Name:       "main",
+				Dir:        "/repo/internal/core/redact",
+				Deps:       []string{"github.com/Derrors/ohmynet/internal/core/redact [github.com/Derrors/ohmynet/internal/core/redact.test]"},
+			},
+		}
+
+		targets := selectNetxLinkedTestPackages(pkgs)
+		got := make([]string, 0, len(targets))
+		for _, tgt := range targets {
+			got = append(got, tgt.ImportPath)
+		}
+		want := []string{
+			"github.com/Derrors/ohmynet/internal/netx",
+			"github.com/Derrors/ohmynet/internal/traffic/writer",
+			"github.com/Derrors/ohmynet/internal/upnp",
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("selectNetxLinkedTestPackages got %v, want %v", got, want)
+		}
+	})
 }
 
 const netxImportPath = "github.com/Derrors/ohmynet/internal/netx"
 
-func inspectPackageNetxLoopbackGuard(files map[string]*ast.File) (needsGuard bool, hasValidTestMain bool, reason string) {
-	hasTests := false
-	for name := range files {
-		if strings.HasSuffix(name, "_test.go") {
-			hasTests = true
-			break
+type goListPackage struct {
+	ImportPath   string   `json:"ImportPath"`
+	Name         string   `json:"Name"`
+	Dir          string   `json:"Dir"`
+	Deps         []string `json:"Deps"`
+	TestGoFiles  []string `json:"TestGoFiles"`
+	XTestGoFiles []string `json:"XTestGoFiles"`
+}
+
+type netxLinkedTestPackage struct {
+	ImportPath string
+	Dir        string
+	TestFiles  []string
+}
+
+func decodeGoListPackages(r io.Reader) ([]goListPackage, error) {
+	dec := json.NewDecoder(r)
+	var pkgs []goListPackage
+	for {
+		var p goListPackage
+		err := dec.Decode(&p)
+		if err == io.EOF {
+			return pkgs, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		pkgs = append(pkgs, p)
+	}
+}
+
+func depsLinkNetx(deps []string) bool {
+	prefix := netxImportPath + " ["
+	for _, dep := range deps {
+		if dep == netxImportPath || strings.HasPrefix(dep, prefix) {
+			return true
 		}
 	}
-	if !hasTests {
-		return false, false, ""
-	}
+	return false
+}
 
-	for _, f := range files {
-		aliases, isNetxPkg := netxAliasesForFile(f)
-		if !isNetxPkg && len(aliases) == 0 {
+func selectNetxLinkedTestPackages(pkgs []goListPackage) []netxLinkedTestPackage {
+	baseByImport := make(map[string]goListPackage, len(pkgs))
+	for _, p := range pkgs {
+		if strings.HasSuffix(p.ImportPath, ".test") || strings.Contains(p.ImportPath, " [") {
 			continue
 		}
-		if fileConstructsNetxClient(f, aliases, isNetxPkg) {
-			needsGuard = true
-			break
-		}
-	}
-	if !needsGuard {
-		return false, false, ""
+		baseByImport[p.ImportPath] = p
 	}
 
+	var out []netxLinkedTestPackage
+	seen := make(map[string]bool)
+	for _, p := range pkgs {
+		if p.Name != "main" || !strings.HasSuffix(p.ImportPath, ".test") {
+			continue
+		}
+		if !depsLinkNetx(p.Deps) {
+			continue
+		}
+		baseImport := strings.TrimSuffix(p.ImportPath, ".test")
+		if seen[baseImport] {
+			continue
+		}
+		seen[baseImport] = true
+
+		dir := p.Dir
+		var testFiles []string
+		if base, ok := baseByImport[baseImport]; ok {
+			if base.Dir != "" {
+				dir = base.Dir
+			}
+			testFiles = append(testFiles, base.TestGoFiles...)
+			testFiles = append(testFiles, base.XTestGoFiles...)
+		}
+		sort.Strings(testFiles)
+		out = append(out, netxLinkedTestPackage{
+			ImportPath: baseImport,
+			Dir:        dir,
+			TestFiles:  testFiles,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ImportPath < out[j].ImportPath
+	})
+	return out
+}
+
+func inspectTestFilesLoopbackGuard(files map[string]*ast.File) (hasValidTestMain bool, reason string) {
 	foundTestMain := false
-	for name, f := range files {
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
 		if !strings.HasSuffix(name, "_test.go") {
 			continue
 		}
+		f := files[name]
 		aliases, isNetxPkg := netxAliasesForFile(f)
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
@@ -622,17 +808,38 @@ func inspectPackageNetxLoopbackGuard(files map[string]*ast.File) (needsGuard boo
 				continue
 			}
 			foundTestMain = true
+			if fileHasBuildConstraint(f) {
+				reason = name + ": TestMain file must not carry build constraints"
+				continue
+			}
 			if okReason := validateLoopbackGuardTestMain(fn.Body, aliases, isNetxPkg); okReason == "" {
-				return true, true, ""
+				return true, ""
 			} else {
 				reason = name + ": " + okReason
 			}
 		}
 	}
 	if !foundTestMain {
-		return true, false, "missing TestMain installing netx.InstallLoopbackOnlyDialGuardForTest()"
+		return false, "missing TestMain installing netx.InstallLoopbackOnlyDialGuardForTest()"
 	}
-	return true, false, reason
+	return false, reason
+}
+
+func fileHasBuildConstraint(f *ast.File) bool {
+	if f == nil {
+		return false
+	}
+	for _, cg := range f.Comments {
+		if cg.Pos() >= f.Package {
+			continue
+		}
+		for _, c := range cg.List {
+			if constraint.IsGoBuild(c.Text) || constraint.IsPlusBuild(c.Text) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func netxAliasesForFile(f *ast.File) (aliases map[string]bool, isNetxPkg bool) {
@@ -658,42 +865,6 @@ func netxAliasesForFile(f *ast.File) (aliases map[string]bool, isNetxPkg bool) {
 		}
 	}
 	return aliases, isNetxPkg
-}
-
-func fileConstructsNetxClient(f *ast.File, aliases map[string]bool, isNetxPkg bool) bool {
-	found := false
-	ast.Inspect(f, func(n ast.Node) bool {
-		if found {
-			return false
-		}
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		switch fn := call.Fun.(type) {
-		case *ast.Ident:
-			if isNetxPkg && fn.Name == "NewManager" {
-				found = true
-				return false
-			}
-		case *ast.SelectorExpr:
-			if fn.Sel == nil {
-				return true
-			}
-			if fn.Sel.Name == "NewManager" {
-				if id, ok := fn.X.(*ast.Ident); ok && aliases[id.Name] {
-					found = true
-					return false
-				}
-			}
-			if fn.Sel.Name == "NewSystemHTTPClient" {
-				found = true
-				return false
-			}
-		}
-		return true
-	})
-	return found
 }
 
 func validateLoopbackGuardTestMain(body *ast.BlockStmt, aliases map[string]bool, isNetxPkg bool) string {
