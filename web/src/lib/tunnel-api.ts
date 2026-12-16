@@ -93,6 +93,7 @@ export interface FRPServerDTO {
   online_proxy_count: number;
   visitor_count: number;
   published?: boolean;
+  published_enabled?: boolean;
   pending_action?: FRPPendingAction;
   pending_changes_count?: number;
   unsupported_reason?: string;
@@ -348,6 +349,7 @@ export interface FRPServerPlanPreview {
   server_name: string;
   op: "create" | "update" | "delete" | "noop";
   items: FRPTunnelDiffItem[];
+  validation_error?: string;
 }
 
 export interface FRPTunnelPlanPreview {
@@ -359,13 +361,29 @@ export interface FRPTunnelPlanPreview {
   warnings?: string[];
 }
 
+export interface FRPTunnelPlanStepResult {
+  target?: string;
+  status?: string;
+  error?: string;
+  rollback_error?: string;
+  warning_codes?: WarningItem[];
+}
+
+export interface FRPTunnelManualAction {
+  reason: string;
+  code?: string;
+  params?: Record<string, string | number>;
+}
+
 export interface FRPTunnelPlanApplyResponse {
   plan_id: string;
   success: boolean;
   servers_applied: number;
   snapshot_ids?: Record<string, string>;
+  manual_actions?: FRPTunnelManualAction[];
   result?: {
-    manual_actions?: Array<{ reason: string }>;
+    steps?: FRPTunnelPlanStepResult[];
+    manual_actions?: FRPTunnelManualAction[];
   };
 }
 
@@ -383,6 +401,7 @@ export interface FRPServerSnapshotSummary {
   created_by?: string;
   applied_at?: string;
   note?: string;
+  action?: "baseline" | "applied" | "deleted";
   created: string;
   server_name?: string;
   proxy_count: number;

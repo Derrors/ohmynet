@@ -220,11 +220,14 @@ export function MihomoSettingsPage() {
   const updateMutation = useMutation({
     mutationFn: ({ id, body }: { id: string; body: MihomoInstanceInput }) =>
       trafficApi.updateMihomoInstance(id, body),
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       void queryClient.invalidateQueries({
         queryKey: MIHOMO_INSTANCES_QUERY_KEY,
       });
       void queryClient.invalidateQueries({ queryKey: ["traffic", "status"] });
+      void queryClient.invalidateQueries({
+        queryKey: ["proxy", "status", variables.id],
+      });
       toast.success(t("settings.mihomo.updatedToast"));
       setDialogOpen(false);
     },
@@ -236,11 +239,14 @@ export function MihomoSettingsPage() {
   const deleteMutation = useMutation({
     mutationFn: ({ id, withTraffic }: { id: string; withTraffic: boolean }) =>
       trafficApi.deleteMihomoInstance(id, withTraffic),
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       void queryClient.invalidateQueries({
         queryKey: MIHOMO_INSTANCES_QUERY_KEY,
       });
       void queryClient.invalidateQueries({ queryKey: ["traffic", "status"] });
+      void queryClient.invalidateQueries({
+        queryKey: ["proxy", "status", variables.id],
+      });
       toast.success(t("settings.mihomo.deletedToast"));
       setDeleting(null);
       setDeleteStep(1);

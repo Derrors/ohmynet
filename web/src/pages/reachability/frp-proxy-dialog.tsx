@@ -6,7 +6,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError, type SecretMetadata } from "@/lib/api";
+import type { SecretMetadata } from "@/lib/api";
 import {
   tunnelApi,
   type FRPProxyDTO,
@@ -32,6 +32,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
+  formatTunnelAPIError,
   SECRET_NONE,
   PROXY_TYPES,
   PROXY_PLUGINS,
@@ -167,7 +168,7 @@ export function ProxyFormDialog({
       onOpenChange(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatTunnelAPIError(err, t));
     },
   });
 

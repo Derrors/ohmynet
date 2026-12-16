@@ -1889,6 +1889,7 @@
       "selector_option_missing": "Previous option \"{{option}}\" in proxy group \"{{group}}\" no longer exists after reload; left unchanged.",
       "selector_restore_failed": "Failed to restore proxy group \"{{group}}\" to \"{{option}}\": {{error}}",
       "proxy_apply_state_save_failed": "Configuration was written and reloaded, but saving the deployed proxy state failed ({{error}}). Subsequent checks may report false external modifications or drift; check database health, then preview and apply again to refresh the baseline.",
+      "proxy_apply_state_read_failed": "The rendered configuration matched the file on disk, but reading the deployed proxy state failed ({{error}}); check database health, then preview and apply again to verify the baseline.",
       "verify_missing_direct_rules": "Direct rules missing from mihomo after reload: {{missing}} (for Docker deployments, ensure the config directory—not a single file—is bind-mounted).",
       "manual_rollback_read_failed": "Could not read config file for automatic rollback; restore manually from encrypted snapshot {{snapshot_id}} ({{error}}).",
       "manual_rollback_external_edit": "Config file was modified externally after write; refusing automatic overwrite. Restore manually from encrypted snapshot {{snapshot_id}}.",
@@ -1907,6 +1908,12 @@
     "reconcile": {
       "manual_irreversible_failed": "Step failed during apply and cannot be rolled back automatically; inspect for partial changes.",
       "manual_irreversible": "This step is not reversible; manual intervention is required."
+    },
+    "proxy": {
+      "deployed_artifact_save_failed": "Proxy configuration was written and reloaded, but saving the deployed artifact snapshot failed ({{error}}). Future diffs may be inaccurate; preview and apply again to rebuild the baseline artifact."
+    },
+    "tunnel": {
+      "snapshot_save_failed": "Configuration for frp server {{server_id}} was applied, but saving the snapshot failed ({{error}}). Check database health and re-apply if needed to record a snapshot."
     }
   },
   "common": {
@@ -1971,6 +1978,11 @@
     "statusError": "Error",
     "statusDisabled": "Disabled",
     "start": "Start",
+    "startDisabledUnpublished": "Server is not published yet; preview and apply before starting",
+    "startDisabledPendingEnable": "Published state is currently disabled; preview and apply the enable change before starting",
+    "startDisabledNotEnabled": "Published state is disabled and cannot be started",
+    "enabledDiffersPublishedHint": "Desired config is enabled, while the active published config is still disabled. Preview and apply before starting.",
+    "disabledDiffersPublishedHint": "Desired config is disabled, while the active published config is still enabled. Preview and apply to stop it.",
     "stop": "Stop",
     "restart": "Restart",
     "resolveNow": "Resolve DNS Now",
@@ -2099,17 +2111,28 @@
       "discardDesc": "Discard all pending manual frp configuration changes? Unpublished additions will be removed and published rows restored to their active applied state (managed Exposure proxies are unaffected).",
       "discardSuccess": "Discarded pending changes (restored {{restored}}, removed {{deleted}})",
       "serverBadge": "{{count}} pending",
+      "serverPendingDeleteHint": "This server is marked for deletion and will be removed together with its proxies and visitors on apply. Discard the pending delete before modifying child resources.",
+      "serverPendingDeleteDisabledHint": "Parent server is pending deletion; discard the deletion first to modify proxies or visitors",
+      "itemPendingDeleteDisabledHint": "This item is pending deletion; discard changes or apply the plan first",
       "badges": {
         "create": "Pending Add",
         "update": "Pending Edit",
         "delete": "Pending Delete"
       }
     },
+    "errors": {
+      "ownerConflict": "Resource \"{{resource}}\" conflicts with managed owner \"{{owner}}\". Change the name, port, or domain and retry.",
+      "ownerConflictWithId": "Resource \"{{resource}}\" conflicts with managed owner \"{{owner}}\" (ID: {{conflictId}}). Change the name, port, or domain and retry.",
+      "planExpired": "This plan has expired. Please re-preview before applying."
+    },
     "plan": {
       "title": "Preview frp Configuration Plan",
       "description": "Review each change below before applying to running frpc instances. Failures roll back automatically.",
       "driftedTitle": "Configuration changed since preview",
       "driftedBody": "The desired or applied state has changed since this plan was generated. Re-preview to review the latest diff before applying.",
+      "manualActionTitle": "Apply failed and requires manual follow-up",
+      "stepRollbackFailed": "Automatic rollback failed for {{target}}: {{error}}",
+      "validationErrorTitle": "Validation failed for this server (skipped from plan; other valid servers remain previewable)",
       "repreview": "Re-preview",
       "confirmApply": "Confirm & Apply",
       "applying": "Applying...",
@@ -2135,8 +2158,18 @@
       "empty": "No configuration snapshots yet for this server. Snapshots are created automatically on Apply.",
       "time": "Time",
       "summary": "Summary",
-      "note": "Note",
+      "type": "Type",
       "actor": "Actor",
+      "actions": {
+        "baseline": "Baseline",
+        "applied": "Applied",
+        "deleted": "Deleted"
+      },
+      "actors": {
+        "admin": "Admin",
+        "system": "System ({{module}})",
+        "user": "User {{id}}"
+      },
       "counts": "{{proxies}} proxies / {{visitors}} visitors",
       "deletedMarker": "Deletion snapshot",
       "rollback": "Rollback to Snapshot",
@@ -2656,7 +2689,10 @@
       "fullFileConfirmCheckbox": "I understand this will overwrite unmanaged sections (dns / tun) and want to preview full-file rollback",
       "fullFileConfirmAction": "Preview Full-File Rollback",
       "applySuccessWithWarnings": "Configuration applied with warnings",
-      "applyWarningsTitle": "Apply Warnings"
+      "applyWarningsTitle": "Apply Warnings",
+      "persistedWarningsTitle": "Warnings from last background auto-apply",
+      "persistedWarningsTime": "Recorded at {{time}}",
+      "persistedWarningsHint": "Inspect database or config file status as indicated above, then preview and run a manual apply on this page; a clean apply clears this notice automatically."
     },
     "sources": {
       "title": "Subscription & Node Sources",

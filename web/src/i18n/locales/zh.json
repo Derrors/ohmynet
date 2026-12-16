@@ -1889,6 +1889,7 @@
       "selector_option_missing": "策略组「{{group}}」原选项「{{option}}」在重载后已不存在，未恢复。",
       "selector_restore_failed": "恢复策略组「{{group}}」为「{{option}}」失败：{{error}}",
       "proxy_apply_state_save_failed": "配置文件已写入并重载成功，但保存代理已部署状态失败（{{error}}）。后续检查可能误判外部修改或漂移，请检查数据库状态后重新生成预览并执行一次应用以刷新基线。",
+      "proxy_apply_state_read_failed": "本次应用内容与当前配置一致，但读取代理已部署状态失败（{{error}}），无法确认基线是否同步；请检查数据库状态后重新生成预览并应用。",
       "verify_missing_direct_rules": "mihomo 重载后规则列表中缺少直连规则：{{missing}}（如采用容器部署，请检查是否错误使用了单文件挂载而非目录挂载）。",
       "manual_rollback_read_failed": "无法读取配置文件，请使用加密快照 {{snapshot_id}} 手动恢复（{{error}}）。",
       "manual_rollback_external_edit": "配置文件在写入后已被外部修改，拒绝自动覆盖，请使用加密快照 {{snapshot_id}} 手动恢复。",
@@ -1907,6 +1908,12 @@
     "reconcile": {
       "manual_irreversible_failed": "步骤执行失败且不支持自动回滚，可能残留部分变更，请人工核查。",
       "manual_irreversible": "该步骤不支持自动回滚，请人工介入处理。"
+    },
+    "proxy": {
+      "deployed_artifact_save_failed": "代理配置已写入并重载成功，但保存已部署产物快照失败（{{error}}）。下次预览或差异对比可能不准确，建议重新生成预览并执行一次应用以重建产物基线。"
+    },
+    "tunnel": {
+      "snapshot_save_failed": "frp 服务器 {{server_id}} 的配置已成功应用，但保存配置快照失败（{{error}}）。请检查数据库状态，必要时手动重新应用一次以补记快照。"
     }
   },
   "common": {
@@ -1971,6 +1978,11 @@
     "statusError": "异常",
     "statusDisabled": "已禁用",
     "start": "启动",
+    "startDisabledUnpublished": "服务器尚未发布，请先预览并应用后再启动",
+    "startDisabledPendingEnable": "已发布配置当前为禁用状态，请先预览并应用启用变更后再启动",
+    "startDisabledNotEnabled": "已发布配置当前处于禁用状态，无法启动",
+    "enabledDiffersPublishedHint": "期望配置已改为启用，但当前生效配置仍为禁用；请预览并应用后再启动。",
+    "disabledDiffersPublishedHint": "期望配置已改为禁用，但当前生效配置仍为启用；预览并应用后将停止运行。",
     "stop": "停止",
     "restart": "重启",
     "resolveNow": "立即重新解析",
@@ -2099,17 +2111,28 @@
       "discardDesc": "确定要放弃全部待发布的手动配置修改吗？尚未发布的新建项将被删除，已发布项将恢复为当前生效配置（受管 Exposure 代理不受影响）。",
       "discardSuccess": "已放弃待发布变更（恢复 {{restored}} 项，移除 {{deleted}} 项）",
       "serverBadge": "{{count}} 项待发布",
+      "serverPendingDeleteHint": "该服务器已标记为待删除，确认应用后将连同下属代理与访问者一并移除；在放弃删除前不可新增或修改其下属资源。",
+      "serverPendingDeleteDisabledHint": "所属服务器处于待删除状态，请先放弃删除后再编辑下属代理或访问者",
+      "itemPendingDeleteDisabledHint": "该条目已标记为待删除，请先放弃更改或应用计划",
       "badges": {
         "create": "待新增",
         "update": "待更新",
         "delete": "待删除"
       }
     },
+    "errors": {
+      "ownerConflict": "资源「{{resource}}」与受管所有者「{{owner}}」冲突，请修改名称、端口或域名后重试。",
+      "ownerConflictWithId": "资源「{{resource}}」与受管所有者「{{owner}}」（ID: {{conflictId}}）冲突，请修改名称、端口或域名后重试。",
+      "planExpired": "变更计划已过期，请重新预览后再应用。"
+    },
     "plan": {
       "title": "预览 frp 配置变更计划",
       "description": "确认下方逐项差异后再应用到运行中的 frpc 实例；应用失败将自动回滚至变更前状态。",
       "driftedTitle": "配置已在预览后发生变化",
       "driftedBody": "待发布的期望配置或已发布状态与本次预览不一致，请重新预览确认最新差异后再应用。",
+      "manualActionTitle": "应用失败且存在需要人工介入处理的事项",
+      "stepRollbackFailed": "步骤 {{target}} 自动回滚失败：{{error}}",
+      "validationErrorTitle": "该服务器配置校验未通过（本次计划已跳过，不影响其他合法服务器）",
       "repreview": "重新预览",
       "confirmApply": "确认应用",
       "applying": "正在应用...",
@@ -2135,8 +2158,18 @@
       "empty": "该服务器尚未生成配置快照，首次应用发布后将自动保存。",
       "time": "时间",
       "summary": "摘要",
-      "note": "备注",
+      "type": "类型",
       "actor": "操作者",
+      "actions": {
+        "baseline": "基线快照",
+        "applied": "发布快照",
+        "deleted": "删除快照"
+      },
+      "actors": {
+        "admin": "管理员",
+        "system": "系统（{{module}}）",
+        "user": "用户 {{id}}"
+      },
       "counts": "{{proxies}} 代理 / {{visitors}} 访问者",
       "deletedMarker": "删除快照",
       "rollback": "回滚至此快照",
@@ -2656,7 +2689,10 @@
       "fullFileConfirmCheckbox": "我已知晓此操作将覆盖 dns / tun 等非接管配置，确认生成整文件回滚预览",
       "fullFileConfirmAction": "生成整文件回滚预览",
       "applySuccessWithWarnings": "配置已应用，但存在需要注意的告警",
-      "applyWarningsTitle": "本次 Apply 附带告警"
+      "applyWarningsTitle": "本次 Apply 附带告警",
+      "persistedWarningsTitle": "最近一次后台自动应用产生告警",
+      "persistedWarningsTime": "记录于 {{time}}",
+      "persistedWarningsHint": "请按上述提示核查数据库或配置文件状态，随后在此页面重新生成预览并执行一次应用；成功完成一次无告警应用后该提示将自动清除。"
     },
     "sources": {
       "title": "订阅与节点来源",

@@ -147,6 +147,7 @@ describe("MihomoSettingsPage controller_url_needs_resave notice (M4b B1)", () =>
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
     render(
       <QueryClientProvider client={qc}>
         <MemoryRouter>
@@ -173,6 +174,11 @@ describe("MihomoSettingsPage controller_url_needs_resave notice (M4b B1)", () =>
     expect(updateSpy).toHaveBeenCalledWith(
       "inst-clean",
       expect.objectContaining({ sample_interval_ms: 500 }),
+    );
+    await vi.waitFor(() =>
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ["proxy", "status", "inst-clean"],
+      }),
     );
   });
 });

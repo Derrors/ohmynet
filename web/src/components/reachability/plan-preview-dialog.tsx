@@ -19,6 +19,7 @@ export interface ReconcilePlanPreviewDialogProps {
   title: string;
   description: string;
   contentClassName?: string;
+  preamble?: React.ReactNode;
   warnings?: string[];
   planDrifted: boolean;
   driftedTitle: string;
@@ -46,6 +47,7 @@ export function ReconcilePlanPreviewDialog({
   title,
   description,
   contentClassName = "max-w-xl",
+  preamble,
   warnings = [],
   planDrifted,
   driftedTitle,
@@ -76,6 +78,8 @@ export function ReconcilePlanPreviewDialog({
         </DialogHeader>
 
         <div className="space-y-4">
+          {preamble}
+
           {warnings.length > 0 && (
             <div className="space-y-1.5">
               {warnings.map((w, idx) => (

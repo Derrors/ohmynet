@@ -68,8 +68,8 @@
 | `GET /api/tunnel/servers/{id}/visitors` | 列出服务器下访问者（含 `published`、`pending_action`） |
 | `POST /api/tunnel/servers/{id}/visitors`、`PUT\|DELETE /api/tunnel/visitors/{id}`、`POST /api/tunnel/visitors/batch` | 维护访问者期望配置与批量启停 |
 | `POST /api/tunnel/import/preview`、`POST /api/tunnel/import/confirm` | podux `.toml`/`.zip` 导入预览与确认（导入结果处于待发布状态） |
-| `POST /api/tunnel/plans/preview` | 预览全部（或请求体 `{"server_id": "..."}` 指定单台）服务器的待发布变更并缓存 Plan |
-| `POST /api/tunnel/plans/{id}/apply` | 应用指定 Plan；指纹漂移返回 `409`（`reason: "plan_drifted"`），过期返回 `409`（`reason: "plan_expired"`），跨操作者返回 `403` |
-| `POST /api/tunnel/pending/discard` | 放弃全部（或 `{"server_id": "..."}` 指定单台）服务器的待发布手动变更 |
+| `POST /api/tunnel/plans/preview` | 预览全部（或通过 `?server_id=...` 查询参数 / 请求体 `{"server_id": "..."}` 指定单台）服务器的待发布变更并缓存 Plan；请求体非法、含未知字段或与查询参数 `server_id` 冲突时返回 `400` |
+| `POST /api/tunnel/plans/{id}/apply` | 应用指定 Plan；指纹漂移返回 `409`（`reason: "plan_drifted"`），过期返回 `409`（`reason: "plan_expired"`），跨操作者返回 `403`；执行失败时返回 `500` 并附带脱敏后的结构化 `result` 与 `manual_actions` |
+| `POST /api/tunnel/pending/discard` | 放弃全部（或通过 `?server_id=...` 查询参数 / 请求体 `{"server_id": "..."}` 指定单台）服务器的待发布手动变更；请求体非法、含未知字段或与查询参数 `server_id` 冲突时返回 `400` |
 | `GET /api/tunnel/servers/{id}/snapshots` | 列出指定服务器的配置快照摘要（不含明文凭据） |
 | `POST /api/tunnel/servers/{id}/snapshots/{snapId}/rollback` | 将选中快照载入手动行期望配置；与现有 `owned` 代理冲突时返回 `409`（`reason: "owner_conflict"`） |

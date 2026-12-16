@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, Loader2 } from "lucide-react";
 import { ReconcilePlanPreviewDialog } from "@/components/reachability/plan-preview-dialog";
+import { planOpBadgeClass } from "@/components/reachability/plan-op-badge";
 import type {
   DNSProviderDTO,
   DNSRecordDTO,
@@ -23,7 +24,6 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { opBadgeClass } from "./ddns-helpers";
 
 export interface DDNSRecordFormDialogProps {
   open: boolean;
@@ -346,6 +346,42 @@ export function DDNSPlanPreviewDialog({
       open={preview !== null}
       title={t("ddns.plan.title")}
       description={t("ddns.plan.description")}
+      preamble={
+        preview && (preview.desired_ip || (preview.overwrite_existing && preview.existing_remote)) ? (
+          <div className="space-y-4">
+            {preview.desired_ip && (
+              <div className="flex items-center justify-between text-xs rounded-lg border border-border/70 bg-secondary/20 px-3 py-2">
+                <span className="text-muted-foreground">
+                  {t("ddns.plan.desiredIP")}
+                </span>
+                <span className="font-mono font-semibold">
+                  {preview.desired_ip}
+                </span>
+              </div>
+            )}
+
+            {preview.overwrite_existing && preview.existing_remote && (
+              <div
+                role="alert"
+                className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 flex items-start gap-2.5 text-xs text-amber-700 dark:text-amber-300"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <div className="font-semibold">
+                    {t("ddns.plan.overwriteTitle")}
+                  </div>
+                  <div>
+                    {t("ddns.plan.overwriteBody", {
+                      oldIP: preview.existing_remote.value,
+                      newIP: preview.desired_ip,
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        ) : undefined
+      }
       warnings={preview?.plan.warns ?? []}
       planDrifted={planDrifted}
       driftedTitle={t("ddns.plan.driftedTitle")}
@@ -369,74 +405,40 @@ export function DDNSPlanPreviewDialog({
       onApply={() => preview && onApply(preview.plan_id)}
     >
       {preview && (
-        <div className="space-y-4">
-          {preview.desired_ip && (
-            <div className="flex items-center justify-between text-xs rounded-lg border border-border/70 bg-secondary/20 px-3 py-2">
-              <span className="text-muted-foreground">
-                {t("ddns.plan.desiredIP")}
-              </span>
-              <span className="font-mono font-semibold">
-                {preview.desired_ip}
-              </span>
-            </div>
-          )}
-
-          {preview.overwrite_existing && preview.existing_remote && (
+        <div className="space-y-2">
+          {preview.plan.changes.map((ch, idx) => (
             <div
-              role="alert"
-              className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 flex items-start gap-2.5 text-xs text-amber-700 dark:text-amber-300"
+              key={idx}
+              className="rounded-xl border border-border/70 p-3 space-y-1.5 text-xs"
             >
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              <div className="space-y-0.5">
-                <div className="font-semibold">
-                  {t("ddns.plan.overwriteTitle")}
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono font-semibold break-all">
+                  {ch.target}
+                </span>
+                <Badge variant="outline" className={planOpBadgeClass(ch.op)}>
+                  {t(`ddns.plan.ops.${ch.op}`, { defaultValue: ch.op })}
+                </Badge>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 font-mono text-[11px]">
+                <div className="rounded bg-secondary/40 px-2 py-1">
+                  <span className="text-muted-foreground mr-1">
+                    {t("ddns.plan.before")}:
+                  </span>
+                  {ch.before && typeof ch.before.value === "string"
+                    ? ch.before.value
+                    : "-"}
                 </div>
-                <div>
-                  {t("ddns.plan.overwriteBody", {
-                    oldIP: preview.existing_remote.value,
-                    newIP: preview.desired_ip,
-                  })}
+                <div className="rounded bg-secondary/40 px-2 py-1">
+                  <span className="text-muted-foreground mr-1">
+                    {t("ddns.plan.after")}:
+                  </span>
+                  {ch.after && typeof ch.after.value === "string"
+                    ? ch.after.value
+                    : "-"}
                 </div>
               </div>
             </div>
-          )}
-
-          {/* Change steps */}
-          <div className="space-y-2">
-            {preview.plan.changes.map((ch, idx) => (
-              <div
-                key={idx}
-                className="rounded-xl border border-border/70 p-3 space-y-1.5 text-xs"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono font-semibold break-all">
-                    {ch.target}
-                  </span>
-                  <Badge variant="outline" className={opBadgeClass(ch.op)}>
-                    {t(`ddns.plan.ops.${ch.op}`, { defaultValue: ch.op })}
-                  </Badge>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 font-mono text-[11px]">
-                  <div className="rounded bg-secondary/40 px-2 py-1">
-                    <span className="text-muted-foreground mr-1">
-                      {t("ddns.plan.before")}:
-                    </span>
-                    {ch.before && typeof ch.before.value === "string"
-                      ? ch.before.value
-                      : "-"}
-                  </div>
-                  <div className="rounded bg-secondary/40 px-2 py-1">
-                    <span className="text-muted-foreground mr-1">
-                      {t("ddns.plan.after")}:
-                    </span>
-                    {ch.after && typeof ch.after.value === "string"
-                      ? ch.after.value
-                      : "-"}
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
+          ))}
         </div>
       )}
     </ReconcilePlanPreviewDialog>

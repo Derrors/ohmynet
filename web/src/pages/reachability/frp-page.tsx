@@ -29,8 +29,10 @@ import { toast } from "sonner";
 import { api, APIError } from "@/lib/api";
 import { agentApi } from "@/lib/agent-api";
 import { useAuth } from "@/lib/auth";
+import { formatM3aWarning } from "@/lib/m3a-api";
 import { OwnedByBadge } from "@/components/reachability/owned-by-badge";
 import { planOpBadgeClass } from "@/components/reachability/plan-op-badge";
+import type { ReconcileManualAction } from "@/components/reachability/plan-preview-dialog";
 import {
   tunnelApi,
   type FRPPendingAction,
@@ -51,6 +53,10 @@ import {
   ServerLogsDialog,
   VisitorFormDialog,
 } from "./frp-dialogs";
+import {
+  extractTunnelManualActions,
+  formatTunnelAPIError,
+} from "./frp-dialog-shared";
 import { FRPPlanPreviewDialog } from "./frp-plan-preview-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -213,6 +219,9 @@ export function FRPPage() {
     string | undefined
   >(undefined);
   const [planDrifted, setPlanDrifted] = React.useState(false);
+  const [manualActions, setManualActions] = React.useState<
+    ReconcileManualAction[]
+  >([]);
   const [discardConfirmOpen, setDiscardConfirmOpen] = React.useState(false);
   const [rollbackTarget, setRollbackTarget] =
     React.useState<FRPServerSnapshotSummary | null>(null);
@@ -269,8 +278,7 @@ export function FRPPage() {
       toast.success(t("tunnel.serverStarted"));
       invalidateAll();
     },
-    onError: (err) =>
-      toast.error(err instanceof APIError ? err.message : String(err)),
+    onError: (err) => toast.error(formatTunnelAPIError(err, t)),
   });
 
   const stopMutation = useMutation({
@@ -279,8 +287,7 @@ export function FRPPage() {
       toast.success(t("tunnel.serverStopped"));
       invalidateAll();
     },
-    onError: (err) =>
-      toast.error(err instanceof APIError ? err.message : String(err)),
+    onError: (err) => toast.error(formatTunnelAPIError(err, t)),
   });
 
   const restartMutation = useMutation({
@@ -289,8 +296,7 @@ export function FRPPage() {
       toast.success(t("tunnel.serverRestarted"));
       invalidateAll();
     },
-    onError: (err) =>
-      toast.error(err instanceof APIError ? err.message : String(err)),
+    onError: (err) => toast.error(formatTunnelAPIError(err, t)),
   });
 
   const resolveMutation = useMutation({
@@ -299,8 +305,7 @@ export function FRPPage() {
       toast.success(t("tunnel.serverResolved"));
       invalidateAll();
     },
-    onError: (err) =>
-      toast.error(err instanceof APIError ? err.message : String(err)),
+    onError: (err) => toast.error(formatTunnelAPIError(err, t)),
   });
 
   const deleteServerMutation = useMutation({
@@ -310,8 +315,7 @@ export function FRPPage() {
       setDeletingServer(null);
       invalidateAll();
     },
-    onError: (err) =>
-      toast.error(err instanceof APIError ? err.message : String(err)),
+    onError: (err) => toast.error(formatTunnelAPIError(err, t)),
   });
 
   const deleteProxyMutation = useMutation({
@@ -321,8 +325,7 @@ export function FRPPage() {
       setDeletingProxy(null);
       invalidateAll();
     },
-    onError: (err) =>
-      toast.error(err instanceof APIError ? err.message : String(err)),
+    onError: (err) => toast.error(formatTunnelAPIError(err, t)),
   });
 
   const batchProxyMutation = useMutation({
@@ -333,8 +336,7 @@ export function FRPPage() {
       setSelectedProxyIds([]);
       invalidateAll();
     },
-    onError: (err) =>
-      toast.error(err instanceof APIError ? err.message : String(err)),
+    onError: (err) => toast.error(formatTunnelAPIError(err, t)),
   });
 
   const deleteVisitorMutation = useMutation({
@@ -344,8 +346,7 @@ export function FRPPage() {
       setDeletingVisitor(null);
       invalidateAll();
     },
-    onError: (err) =>
-      toast.error(err instanceof APIError ? err.message : String(err)),
+    onError: (err) => toast.error(formatTunnelAPIError(err, t)),
   });
 
   const batchVisitorMutation = useMutation({
@@ -356,8 +357,7 @@ export function FRPPage() {
       setSelectedVisitorIds([]);
       invalidateAll();
     },
-    onError: (err) =>
-      toast.error(err instanceof APIError ? err.message : String(err)),
+    onError: (err) => toast.error(formatTunnelAPIError(err, t)),
   });
 
   const previewPlanMutation = useMutation({
@@ -366,9 +366,9 @@ export function FRPPage() {
       setPlanScopeServerId(serverId);
       setPlanPreview(preview);
       setPlanDrifted(false);
+      setManualActions([]);
     },
-    onError: (err) =>
-      toast.error(err instanceof APIError ? err.message : String(err)),
+    onError: (err) => toast.error(formatTunnelAPIError(err, t)),
   });
 
   const applyPlanMutation = useMutation({
@@ -377,8 +377,15 @@ export function FRPPage() {
       toast.success(
         t("tunnel.plan.applySuccess", { count: res.servers_applied }),
       );
+      const stepWarnings = (res.result?.steps ?? []).flatMap(
+        (st) => st.warning_codes ?? [],
+      );
+      for (const w of stepWarnings) {
+        toast.warning(formatM3aWarning(t, w));
+      }
       setPlanPreview(null);
       setPlanDrifted(false);
+      setManualActions([]);
       invalidateAll();
     },
     onError: (err) => {
@@ -391,7 +398,11 @@ export function FRPPage() {
           setPlanDrifted(true);
         }
       }
-      toast.error(err instanceof APIError ? err.message : String(err));
+      const actions = extractTunnelManualActions(err, t);
+      if (actions.length > 0) {
+        setManualActions(actions);
+      }
+      toast.error(formatTunnelAPIError(err, t));
     },
   });
 
@@ -407,10 +418,10 @@ export function FRPPage() {
       setDiscardConfirmOpen(false);
       setPlanPreview(null);
       setPlanDrifted(false);
+      setManualActions([]);
       invalidateAll();
     },
-    onError: (err) =>
-      toast.error(err instanceof APIError ? err.message : String(err)),
+    onError: (err) => toast.error(formatTunnelAPIError(err, t)),
   });
 
   const rollbackSnapshotMutation = useMutation({
@@ -430,8 +441,7 @@ export function FRPPage() {
       setRollbackTarget(null);
       invalidateAll();
     },
-    onError: (err) =>
-      toast.error(err instanceof APIError ? err.message : String(err)),
+    onError: (err) => toast.error(formatTunnelAPIError(err, t)),
   });
 
   const totalPendingChanges = React.useMemo(() => {
@@ -455,6 +465,22 @@ export function FRPPage() {
   const proxies = proxiesQuery.data?.items ?? [];
   const visitors = visitorsQuery.data?.items ?? [];
   const snapshots = snapshotsQuery.data?.items ?? [];
+  const selectedServerPendingDelete =
+    selectedServer?.pending_action === "delete";
+
+  const formatSnapshotActor = (createdBy?: string) => {
+    const raw = (createdBy ?? "").trim();
+    if (!raw) return "—";
+    if (raw === "admin") {
+      return t("tunnel.snapshots.actors.admin");
+    }
+    if (raw.startsWith("system:")) {
+      return t("tunnel.snapshots.actors.system", {
+        module: raw.slice("system:".length) || "tunnel",
+      });
+    }
+    return t("tunnel.snapshots.actors.user", { id: raw });
+  };
 
   const renderPendingBadge = (action?: FRPPendingAction) => {
     if (!action) return null;
@@ -482,7 +508,10 @@ export function FRPPage() {
   };
 
   const renderServerStatusBadge = (srv: FRPServerDTO) => {
-    if (!srv.enabled) {
+    const isPublished = srv.published !== false;
+    const publishedEnabled =
+      srv.published_enabled ?? (isPublished ? srv.enabled : false);
+    if (!publishedEnabled && srv.status !== "running" && srv.status !== "starting") {
       return <Badge variant="secondary">{t("tunnel.statusDisabled")}</Badge>;
     }
     switch (srv.status) {
@@ -788,24 +817,36 @@ export function FRPPage() {
                               <Square className="w-3.5 h-3.5" />
                             </Button>
                           </>
-                        ) : (
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => startMutation.mutate(srv.id)}
-                            disabled={
-                              !srv.enabled ||
-                              srv.published === false ||
-                              srv.pending_action === "delete" ||
-                              Boolean(srv.unsupported_reason) ||
-                              startMutation.isPending
-                            }
-                            title={t("tunnel.start")}
-                          >
-                            <Play className="w-3.5 h-3.5" />
-                          </Button>
-                        ))}
+                        ) : (() => {
+                          const isPublished = srv.published !== false;
+                          const publishedEnabled =
+                            srv.published_enabled ??
+                            (isPublished ? srv.enabled : false);
+                          const startDisabledReason = !isPublished
+                            ? t("tunnel.startDisabledUnpublished")
+                            : srv.pending_action === "delete"
+                              ? t("tunnel.pending.serverPendingDeleteDisabledHint")
+                              : !publishedEnabled
+                                ? srv.enabled
+                                  ? t("tunnel.startDisabledPendingEnable")
+                                  : t("tunnel.startDisabledNotEnabled")
+                                : srv.unsupported_reason || undefined;
+                          return (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => startMutation.mutate(srv.id)}
+                              disabled={
+                                Boolean(startDisabledReason) ||
+                                startMutation.isPending
+                              }
+                              title={startDisabledReason || t("tunnel.start")}
+                            >
+                              <Play className="w-3.5 h-3.5" />
+                            </Button>
+                          );
+                        })())}
                       <Button
                         type="button"
                         variant="outline"
@@ -908,6 +949,19 @@ export function FRPPage() {
                     </div>
                   </div>
 
+                  {srv.published !== false &&
+                    srv.published_enabled !== undefined &&
+                    srv.enabled !== srv.published_enabled && (
+                      <div
+                        data-testid={`frp-published-enabled-hint-${srv.id}`}
+                        className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-800 dark:text-amber-300"
+                      >
+                        {srv.enabled
+                          ? t("tunnel.enabledDiffersPublishedHint")
+                          : t("tunnel.disabledDiffersPublishedHint")}
+                      </div>
+                    )}
+
                   {srv.unsupported_reason && (
                     <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-800 dark:text-amber-300">
                       {srv.unsupported_reason}
@@ -948,6 +1002,16 @@ export function FRPPage() {
               <div className="mt-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
                 <span>{t("tunnel.tlsUnverifiedWarning")}</span>
+              </div>
+            )}
+            {selectedServerPendingDelete && (
+              <div
+                role="status"
+                data-testid="frp-server-pending-delete-hint"
+                className="mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{t("tunnel.pending.serverPendingDeleteHint")}</span>
               </div>
             )}
           </CardHeader>
@@ -1065,6 +1129,12 @@ export function FRPPage() {
                     <Button
                       type="button"
                       size="sm"
+                      disabled={selectedServerPendingDelete}
+                      title={
+                        selectedServerPendingDelete
+                          ? t("tunnel.pending.serverPendingDeleteDisabledHint")
+                          : undefined
+                      }
                       onClick={() => {
                         setEditingProxy(null);
                         setProxyDialogOpen(true);
@@ -1129,6 +1199,7 @@ export function FRPPage() {
                                     aria-label={p.name}
                                     disabled={
                                       Boolean(p.owned_by) ||
+                                      selectedServerPendingDelete ||
                                       p.pending_action === "delete"
                                     }
                                     checked={selectedProxyIds.includes(p.id)}
@@ -1262,7 +1333,15 @@ export function FRPPage() {
                                     size="sm"
                                     disabled={
                                       Boolean(p.owned_by) ||
+                                      selectedServerPendingDelete ||
                                       p.pending_action === "delete"
+                                    }
+                                    title={
+                                      selectedServerPendingDelete
+                                        ? t("tunnel.pending.serverPendingDeleteDisabledHint")
+                                        : p.pending_action === "delete"
+                                          ? t("tunnel.pending.itemPendingDeleteDisabledHint")
+                                          : t("common.edit")
                                     }
                                     onClick={() => {
                                       setEditingProxy(p);
@@ -1278,7 +1357,15 @@ export function FRPPage() {
                                     className="text-destructive hover:text-destructive"
                                     disabled={
                                       Boolean(p.owned_by) ||
+                                      selectedServerPendingDelete ||
                                       p.pending_action === "delete"
+                                    }
+                                    title={
+                                      selectedServerPendingDelete
+                                        ? t("tunnel.pending.serverPendingDeleteDisabledHint")
+                                        : p.pending_action === "delete"
+                                          ? t("tunnel.pending.itemPendingDeleteDisabledHint")
+                                          : t("common.delete")
                                     }
                                     onClick={() => setDeletingProxy(p)}
                                   >
@@ -1335,6 +1422,12 @@ export function FRPPage() {
                     <Button
                       type="button"
                       size="sm"
+                      disabled={selectedServerPendingDelete}
+                      title={
+                        selectedServerPendingDelete
+                          ? t("tunnel.pending.serverPendingDeleteDisabledHint")
+                          : undefined
+                      }
                       onClick={() => {
                         setEditingVisitor(null);
                         setVisitorDialogOpen(true);
@@ -1377,7 +1470,10 @@ export function FRPPage() {
                                 <input
                                   type="checkbox"
                                   aria-label={v.name}
-                                  disabled={v.pending_action === "delete"}
+                                  disabled={
+                                    selectedServerPendingDelete ||
+                                    v.pending_action === "delete"
+                                  }
                                   checked={selectedVisitorIds.includes(v.id)}
                                   onChange={() => toggleVisitorSelection(v.id)}
                                 />
@@ -1427,7 +1523,17 @@ export function FRPPage() {
                                   type="button"
                                   variant="ghost"
                                   size="sm"
-                                  disabled={v.pending_action === "delete"}
+                                  disabled={
+                                    selectedServerPendingDelete ||
+                                    v.pending_action === "delete"
+                                  }
+                                  title={
+                                    selectedServerPendingDelete
+                                      ? t("tunnel.pending.serverPendingDeleteDisabledHint")
+                                      : v.pending_action === "delete"
+                                        ? t("tunnel.pending.itemPendingDeleteDisabledHint")
+                                        : t("common.edit")
+                                  }
                                   onClick={() => {
                                     setEditingVisitor(v);
                                     setVisitorDialogOpen(true);
@@ -1440,7 +1546,17 @@ export function FRPPage() {
                                   variant="ghost"
                                   size="sm"
                                   className="text-destructive hover:text-destructive"
-                                  disabled={v.pending_action === "delete"}
+                                  disabled={
+                                    selectedServerPendingDelete ||
+                                    v.pending_action === "delete"
+                                  }
+                                  title={
+                                    selectedServerPendingDelete
+                                      ? t("tunnel.pending.serverPendingDeleteDisabledHint")
+                                      : v.pending_action === "delete"
+                                        ? t("tunnel.pending.itemPendingDeleteDisabledHint")
+                                        : t("common.delete")
+                                  }
                                   onClick={() => setDeletingVisitor(v)}
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
@@ -1471,7 +1587,7 @@ export function FRPPage() {
                         <TableRow>
                           <TableHead>{t("tunnel.snapshots.time")}</TableHead>
                           <TableHead>{t("tunnel.snapshots.summary")}</TableHead>
-                          <TableHead>{t("tunnel.snapshots.note")}</TableHead>
+                          <TableHead>{t("tunnel.snapshots.type")}</TableHead>
                           <TableHead>{t("tunnel.snapshots.actor")}</TableHead>
                           {isAdmin && (
                             <TableHead className="text-right">
@@ -1481,59 +1597,72 @@ export function FRPPage() {
                         </TableRow>
                       </TableHeader>
                       <TableBody>
-                        {snapshots.map((snap) => (
-                          <TableRow key={snap.id}>
-                            <TableCell className="font-mono text-xs whitespace-nowrap">
-                              {formatTimestamp(
-                                snap.applied_at || snap.created,
-                                i18n.language,
-                              )}
-                            </TableCell>
-                            <TableCell className="text-xs">
-                              {snap.deleted ? (
-                                <Badge variant="destructive" className="text-[10px]">
-                                  {t("tunnel.snapshots.deletedMarker")}
-                                </Badge>
-                              ) : (
-                                <div className="space-y-0.5">
-                                  <div className="font-mono font-medium">
-                                    {snap.server_name || selectedServer.name}
-                                  </div>
-                                  <div className="text-muted-foreground">
-                                    {t("tunnel.snapshots.counts", {
-                                      proxies: snap.proxy_count,
-                                      visitors: snap.visitor_count,
-                                    })}
-                                  </div>
-                                </div>
-                              )}
-                            </TableCell>
-                            <TableCell className="text-xs text-muted-foreground max-w-[240px] truncate">
-                              {snap.note || "—"}
-                            </TableCell>
-                            <TableCell className="font-mono text-xs text-muted-foreground">
-                              {snap.created_by || "—"}
-                            </TableCell>
-                            {isAdmin && (
-                              <TableCell className="text-right">
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  size="sm"
-                                  disabled={
-                                    Boolean(snap.deleted) ||
-                                    rollbackSnapshotMutation.isPending
-                                  }
-                                  onClick={() => setRollbackTarget(snap)}
-                                  className="gap-1.5"
-                                >
-                                  <RotateCcw className="w-3.5 h-3.5" />
-                                  {t("tunnel.snapshots.rollback")}
-                                </Button>
+                        {snapshots.map((snap) => {
+                          const snapAction =
+                            snap.action ??
+                            (snap.deleted
+                              ? "deleted"
+                              : snap.applied_at
+                                ? "applied"
+                                : "baseline");
+                          return (
+                            <TableRow key={snap.id}>
+                              <TableCell className="font-mono text-xs whitespace-nowrap">
+                                {formatTimestamp(
+                                  snap.applied_at || snap.created,
+                                  i18n.language,
+                                )}
                               </TableCell>
-                            )}
-                          </TableRow>
-                        ))}
+                              <TableCell className="text-xs">
+                                {snap.deleted ? (
+                                  <Badge variant="destructive" className="text-[10px]">
+                                    {t("tunnel.snapshots.deletedMarker")}
+                                  </Badge>
+                                ) : (
+                                  <div className="space-y-0.5">
+                                    <div className="font-mono font-medium">
+                                      {snap.server_name || selectedServer.name}
+                                    </div>
+                                    <div className="text-muted-foreground">
+                                      {t("tunnel.snapshots.counts", {
+                                        proxies: snap.proxy_count,
+                                        visitors: snap.visitor_count,
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+                              </TableCell>
+                              <TableCell className="text-xs">
+                                <Badge variant="secondary" className="text-[10px]">
+                                  {t(`tunnel.snapshots.actions.${snapAction}`, {
+                                    defaultValue: snapAction,
+                                  })}
+                                </Badge>
+                              </TableCell>
+                              <TableCell className="text-xs text-muted-foreground">
+                                {formatSnapshotActor(snap.created_by)}
+                              </TableCell>
+                              {isAdmin && (
+                                <TableCell className="text-right">
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={
+                                      Boolean(snap.deleted) ||
+                                      rollbackSnapshotMutation.isPending
+                                    }
+                                    onClick={() => setRollbackTarget(snap)}
+                                    className="gap-1.5"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    {t("tunnel.snapshots.rollback")}
+                                  </Button>
+                                </TableCell>
+                              )}
+                            </TableRow>
+                          );
+                        })}
                       </TableBody>
                     </Table>
                   </div>
@@ -1593,12 +1722,14 @@ export function FRPPage() {
       <FRPPlanPreviewDialog
         preview={planPreview}
         planDrifted={planDrifted}
+        manualActions={manualActions}
         previewPending={previewPlanMutation.isPending}
         applyPending={applyPlanMutation.isPending}
         locale={i18n.language}
         onClose={() => {
           setPlanPreview(null);
           setPlanDrifted(false);
+          setManualActions([]);
         }}
         onRepreview={() => previewPlanMutation.mutate(planScopeServerId)}
         onApply={(planId) => applyPlanMutation.mutate(planId)}

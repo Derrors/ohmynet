@@ -595,4 +595,89 @@ describe("M4a Proxy Pages", () => {
     expect(screen.queryByRole("button", { name: "导入当前配置" })).toBeNull();
     expect(screen.queryByRole("button", { name: "生成预览" })).toBeNull();
   });
+
+  it("TakeoverPage renders persisted background auto-apply warnings with timestamp and recovery hint", async () => {
+    vi.spyOn(proxyApi, "getProxyInstanceStatus").mockResolvedValue({
+      ...BASE_STATUS,
+      last_apply_warnings: [
+        {
+          code: "mihomo.proxy_apply_state_save_failed",
+          params: { error: "disk full" },
+        },
+        {
+          code: "proxy.deployed_artifact_save_failed",
+          params: { error: "vault busy" },
+        },
+      ],
+      last_apply_warnings_at: "2026-12-16T08:30:00Z",
+    });
+    vi.spyOn(proxyApi, "listProxyImports").mockResolvedValue([]);
+    vi.spyOn(proxyApi, "listProxyConfigSnapshots").mockResolvedValue([]);
+
+    renderProxyRoute("/proxy/takeover?instance=inst-1");
+    const alert = await screen.findByTestId("proxy-persisted-apply-warnings");
+    expect(alert).toHaveTextContent(/最近一次后台自动应用产生告警/);
+    expect(alert).toHaveTextContent(/保存代理已部署状态失败（disk full）/);
+    expect(alert).toHaveTextContent(/保存已部署产物快照失败（vault busy）/);
+    expect(alert).toHaveTextContent(/成功完成一次无告警应用后该提示将自动清除/);
+  });
+
+  it("SourcesPage renders structured auto_apply.warning_codes with localized messages", async () => {
+    vi.spyOn(proxyApi, "listProxySources").mockResolvedValue([
+      {
+        id: "src-warn",
+        instance: "inst-1",
+        name: "airport-warn",
+        kind: "subscription",
+        has_url: true,
+        has_headers: false,
+        user_agent: "clash.meta",
+        allow_private: false,
+        refresh_interval_sec: 3600,
+        filter: "",
+        exclude_filter: "",
+        rename_rules: [],
+        name_prefix: "",
+        enabled: true,
+        order: 0,
+        last_fetch_at: "2026-12-16T09:00:00Z",
+        consecutive_failures: 0,
+        node_count: 10,
+        created: "2026-12-16T08:00:00Z",
+        updated: "2026-12-16T09:00:00Z",
+      },
+    ]);
+    vi.spyOn(proxyApi, "refreshProxySource").mockResolvedValue({
+      source_id: "src-warn",
+      source_name: "airport-warn",
+      snapshot_id: "ss-warn",
+      status: "ok",
+      node_count: 11,
+      prev_node_count: 10,
+      changed: true,
+      consecutive_failures: 0,
+      notified: false,
+      auto_apply: {
+        enabled: true,
+        eligible: true,
+        applied: true,
+        plan_id: "p-auto-warn",
+        reason: "applied_with_state_save_warning",
+        warning_codes: [
+          {
+            code: "mihomo.proxy_apply_state_save_failed",
+            params: { error: "sqlite locked" },
+          },
+        ],
+      },
+    });
+
+    renderProxyRoute("/proxy/sources?instance=inst-1");
+    await screen.findByText("airport-warn");
+
+    fireEvent.click(screen.getByRole("button", { name: "立即刷新" }));
+    expect(
+      await screen.findByText(/保存代理已部署状态失败（sqlite locked）/),
+    ).toBeInTheDocument();
+  });
 });

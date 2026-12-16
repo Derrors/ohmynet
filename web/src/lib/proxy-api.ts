@@ -50,6 +50,8 @@ export interface InstanceProxyStatus {
   counts: ImportCounts;
   has_pending_changes: boolean;
   pending_error?: string;
+  last_apply_warnings?: WarningItem[];
+  last_apply_warnings_at?: string;
 }
 
 export interface RoundTripDiffItem {

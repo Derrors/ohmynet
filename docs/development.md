@@ -154,7 +154,7 @@ ohmynet/
 - 文件名格式：`<序号>_<英文功能描述>.go`（例如 `1700000020_proxy_instance_settings.go`、`1700000021_frp_pending_changes.go`），**不得在文件名中包含内部阶段编号或评审编号**。
 - 历史迁移文件保持原文件名不变，避免影响已部署实例的迁移记录匹配。
 - 新增迁移必须同时实现可逆的 `up` 与 `down` 函数，并在 `migrations/migrations_test.go` 中覆盖存量数据迁移与回退测试；同时同步更新 `internal/core/update/manifest.go` 中的 `CurrentPBMigration`。
-- 业务模块引用集合名称统一导入零依赖包 `internal/core/collections`，禁止在非测试业务代码中直接导入 `migrations`（由 `internal/core/collections/migrations_import_guard_test.go` 与 `boundary_guard_test.go` 静态守卫强约束）。
+- 业务模块引用集合名称统一导入零依赖包 `internal/core/collections`，禁止在非测试业务代码中直接导入 `migrations`（由 `internal/core/collections/migrations_guard_test.go` 与 `boundary_guard_test.go` 静态守卫强约束）。
 
 ### 运行时数据目录布局
 

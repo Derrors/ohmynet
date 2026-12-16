@@ -178,6 +178,7 @@ All 15 tools are **strictly read-only**: they query stored snapshots without tri
 
 [Deployment & Updates](docs/deploy.md) ·
 [Service Exposure](docs/exposure.md) ·
+[FRP Tunnel](docs/tunnel.md) ·
 [VPS Agent](docs/agent.md) ·
 [Traffic API](docs/traffic-api.md) ·
 [MCP Integration](docs/mcp.md)
