@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -370,4 +371,421 @@ func TestLoopbackDialDoesNotQueryHostSysNet(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
 	}
+}
+
+// TestAllNetxManagerTestPackagesInstallLoopbackDialGuard 以 AST 守卫确保全仓库中凡是调用
+// netx.NewManager（或 netx.NewSystemHTTPClient）且包含测试文件的包，均在其测试目录中定义
+// TestMain 并安装 InstallLoopbackOnlyDialGuardForTest，避免新测试悄悄向公网发起外发连接。
+func TestAllNetxManagerTestPackagesInstallLoopbackDialGuard(t *testing.T) {
+	root, err := findRepoRootFromNetx()
+	if err != nil {
+		t.Fatalf("find repo root: %v", err)
+	}
+
+	dirFiles := make(map[string]map[string]*ast.File)
+	fset := token.NewFileSet()
+	for _, topDir := range []string{"cmd", "internal", "migrations", "tools"} {
+		walkRoot := filepath.Join(root, topDir)
+		walkErr := filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, wErr error) error {
+			if wErr != nil {
+				return wErr
+			}
+			if d.IsDir() {
+				name := d.Name()
+				if name == ".git" || name == "vendor" || name == "node_modules" || name == "testdata" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(d.Name(), ".go") {
+				return nil
+			}
+			f, pErr := parser.ParseFile(fset, path, nil, 0)
+			if pErr != nil {
+				return pErr
+			}
+			relDir, _ := filepath.Rel(root, filepath.Dir(path))
+			relDir = filepath.ToSlash(relDir)
+			if dirFiles[relDir] == nil {
+				dirFiles[relDir] = make(map[string]*ast.File)
+			}
+			dirFiles[relDir][d.Name()] = f
+			return nil
+		})
+		if walkErr != nil {
+			t.Fatalf("walk %s: %v", topDir, walkErr)
+		}
+	}
+
+	dirs := make([]string, 0, len(dirFiles))
+	for dir := range dirFiles {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+
+	var violations []string
+	guardedCount := 0
+	for _, dir := range dirs {
+		needsGuard, hasValidTestMain, reason := inspectPackageNetxLoopbackGuard(dirFiles[dir])
+		if !needsGuard {
+			continue
+		}
+		if !hasValidTestMain {
+			violations = append(violations, dir+": "+reason)
+			continue
+		}
+		guardedCount++
+	}
+	if guardedCount == 0 {
+		t.Fatal("AST guard found zero netx.Manager test packages; walker misconfigured")
+	}
+	if len(violations) > 0 {
+		t.Fatalf("test packages constructing netx.Manager/NewSystemHTTPClient must install TestMain loopback dial guard:\n%s", strings.Join(violations, "\n"))
+	}
+}
+
+func TestNetxManagerTestMainASTGuardNegativeCases(t *testing.T) {
+	cases := []struct {
+		name      string
+		files     map[string]string
+		wantNeeds bool
+		wantValid bool
+	}{
+		{
+			name: "missing_testmain_in_test_pkg_calling_newmanager",
+			files: map[string]string{
+				"foo_test.go": `package foo_test
+import "github.com/Derrors/ohmynet/internal/netx"
+func f() { _ = netx.NewManager(netx.Config{}) }
+`,
+			},
+			wantNeeds: true,
+			wantValid: false,
+		},
+		{
+			name: "testmain_without_guard_call",
+			files: map[string]string{
+				"foo_test.go": `package foo_test
+import (
+	"os"
+	"testing"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(m *testing.M) { os.Exit(m.Run()) }
+func f() { _ = netx.NewManager(netx.Config{}) }
+`,
+			},
+			wantNeeds: true,
+			wantValid: false,
+		},
+		{
+			name: "testmain_without_count_check",
+			files: map[string]string{
+				"foo_test.go": `package foo_test
+import (
+	"os"
+	"testing"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(m *testing.M) {
+	_, restore := netx.InstallLoopbackOnlyDialGuardForTest()
+	code := m.Run()
+	restore()
+	os.Exit(code)
+}
+func f() { _ = netx.NewManager(netx.Config{}) }
+`,
+			},
+			wantNeeds: true,
+			wantValid: false,
+		},
+		{
+			name: "prod_file_calls_newmanager_and_test_dir_missing_testmain",
+			files: map[string]string{
+				"svc.go": `package svc
+import "github.com/Derrors/ohmynet/internal/netx"
+func makeMgr() *netx.Manager { return netx.NewManager(netx.Config{}) }
+`,
+				"svc_test.go": `package svc_test
+import "testing"
+func TestSmoke(t *testing.T) {}
+`,
+			},
+			wantNeeds: true,
+			wantValid: false,
+		},
+		{
+			name: "renamed_netx_import_without_testmain",
+			files: map[string]string{
+				"foo_test.go": `package foo_test
+import nx "github.com/Derrors/ohmynet/internal/netx"
+func f() { _ = nx.NewManager(nx.Config{}) }
+`,
+			},
+			wantNeeds: true,
+			wantValid: false,
+		},
+		{
+			name: "valid_testmain_with_guard_and_count_exit",
+			files: map[string]string{
+				"foo_test.go": `package foo_test
+import (
+	"os"
+	"testing"
+	"github.com/Derrors/ohmynet/internal/netx"
+)
+func TestMain(m *testing.M) {
+	stats, restore := netx.InstallLoopbackOnlyDialGuardForTest()
+	code := m.Run()
+	restore()
+	if stats.Count() != 0 {
+		os.Exit(1)
+	}
+	os.Exit(code)
+}
+func f() { _ = netx.NewManager(netx.Config{}) }
+`,
+			},
+			wantNeeds: true,
+			wantValid: true,
+		},
+		{
+			name: "prod_only_dir_without_tests_not_flagged",
+			files: map[string]string{
+				"main.go": `package main
+import "github.com/Derrors/ohmynet/internal/netx"
+func main() { _ = netx.NewManager(netx.Config{}) }
+`,
+			},
+			wantNeeds: false,
+			wantValid: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			parsed := make(map[string]*ast.File, len(tc.files))
+			for name, src := range tc.files {
+				af, err := parser.ParseFile(fset, name, src, 0)
+				if err != nil {
+					t.Fatalf("parse %s: %v", name, err)
+				}
+				parsed[name] = af
+			}
+			gotNeeds, gotValid, reason := inspectPackageNetxLoopbackGuard(parsed)
+			if gotNeeds != tc.wantNeeds || gotValid != tc.wantValid {
+				t.Fatalf("got (needs=%v, valid=%v, reason=%q), want (needs=%v, valid=%v)",
+					gotNeeds, gotValid, reason, tc.wantNeeds, tc.wantValid)
+			}
+		})
+	}
+}
+
+const netxImportPath = "github.com/Derrors/ohmynet/internal/netx"
+
+func inspectPackageNetxLoopbackGuard(files map[string]*ast.File) (needsGuard bool, hasValidTestMain bool, reason string) {
+	hasTests := false
+	for name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			hasTests = true
+			break
+		}
+	}
+	if !hasTests {
+		return false, false, ""
+	}
+
+	for _, f := range files {
+		aliases, isNetxPkg := netxAliasesForFile(f)
+		if !isNetxPkg && len(aliases) == 0 {
+			continue
+		}
+		if fileConstructsNetxClient(f, aliases, isNetxPkg) {
+			needsGuard = true
+			break
+		}
+	}
+	if !needsGuard {
+		return false, false, ""
+	}
+
+	foundTestMain := false
+	for name, f := range files {
+		if !strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		aliases, isNetxPkg := netxAliasesForFile(f)
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || fn.Name == nil || fn.Name.Name != "TestMain" || fn.Body == nil {
+				continue
+			}
+			foundTestMain = true
+			if okReason := validateLoopbackGuardTestMain(fn.Body, aliases, isNetxPkg); okReason == "" {
+				return true, true, ""
+			} else {
+				reason = name + ": " + okReason
+			}
+		}
+	}
+	if !foundTestMain {
+		return true, false, "missing TestMain installing netx.InstallLoopbackOnlyDialGuardForTest()"
+	}
+	return true, false, reason
+}
+
+func netxAliasesForFile(f *ast.File) (aliases map[string]bool, isNetxPkg bool) {
+	if f.Name != nil && f.Name.Name == "netx" {
+		isNetxPkg = true
+	}
+	aliases = make(map[string]bool)
+	for _, imp := range f.Imports {
+		if strings.Trim(imp.Path.Value, `"`) != netxImportPath {
+			continue
+		}
+		if imp.Name != nil {
+			if imp.Name.Name == "_" {
+				continue
+			}
+			if imp.Name.Name == "." {
+				isNetxPkg = true
+				continue
+			}
+			aliases[imp.Name.Name] = true
+		} else {
+			aliases["netx"] = true
+		}
+	}
+	return aliases, isNetxPkg
+}
+
+func fileConstructsNetxClient(f *ast.File, aliases map[string]bool, isNetxPkg bool) bool {
+	found := false
+	ast.Inspect(f, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch fn := call.Fun.(type) {
+		case *ast.Ident:
+			if isNetxPkg && fn.Name == "NewManager" {
+				found = true
+				return false
+			}
+		case *ast.SelectorExpr:
+			if fn.Sel == nil {
+				return true
+			}
+			if fn.Sel.Name == "NewManager" {
+				if id, ok := fn.X.(*ast.Ident); ok && aliases[id.Name] {
+					found = true
+					return false
+				}
+			}
+			if fn.Sel.Name == "NewSystemHTTPClient" {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func validateLoopbackGuardTestMain(body *ast.BlockStmt, aliases map[string]bool, isNetxPkg bool) string {
+	hasInstall := false
+	hasRun := false
+	hasCountExit := false
+
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			switch fn := node.Fun.(type) {
+			case *ast.Ident:
+				if isNetxPkg && fn.Name == "InstallLoopbackOnlyDialGuardForTest" {
+					hasInstall = true
+				}
+			case *ast.SelectorExpr:
+				if fn.Sel == nil {
+					return true
+				}
+				if fn.Sel.Name == "InstallLoopbackOnlyDialGuardForTest" {
+					if id, ok := fn.X.(*ast.Ident); ok && aliases[id.Name] {
+						hasInstall = true
+					}
+				}
+				if fn.Sel.Name == "Run" {
+					hasRun = true
+				}
+			}
+		case *ast.IfStmt:
+			if exprCallsMethod(node.Cond, "Count") && blockCallsNonZeroExit(node.Body) {
+				hasCountExit = true
+			}
+		}
+		return true
+	})
+
+	if !hasInstall {
+		return "TestMain does not call netx.InstallLoopbackOnlyDialGuardForTest()"
+	}
+	if !hasRun {
+		return "TestMain does not run m.Run()"
+	}
+	if !hasCountExit {
+		return "TestMain does not exit non-zero when stats.Count() != 0"
+	}
+	return ""
+}
+
+func exprCallsMethod(expr ast.Expr, methodName string) bool {
+	if expr == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil && sel.Sel.Name == methodName {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func blockCallsNonZeroExit(body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel == nil || sel.Sel.Name != "Exit" {
+			return true
+		}
+		if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.INT && lit.Value == "0" {
+			return true
+		}
+		found = true
+		return false
+	})
+	return found
 }

@@ -183,7 +183,10 @@ func setupPortForwardE2EEnv(t *testing.T) *pfE2EEnv {
 		t.Fatal(err)
 	}
 
-	netMgr := netx.NewManager(netx.Config{Sys: &stubSysNet{ipv4: "192.168.1.10", ipv6: "2001:db8:3d::10"}})
+	netMgr := netx.NewManager(netx.Config{
+		Sys:          &stubSysNet{ipv4: "192.168.1.10", ipv6: "2001:db8:3d::10"},
+		DNSUpstreams: []string{"127.0.0.1:1"},
+	})
 	env.mock = igdmock.New(igdmock.Config{
 		WANIPv4: "203.0.113.10",
 		Now:     env.Now,

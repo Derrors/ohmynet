@@ -55,7 +55,7 @@ func TestOwnedUPnPWANSourceFollowsPublicIPAndRefusesNonPublic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	netMgr := netx.NewManager(netx.Config{})
+	netMgr := netx.NewManager(netx.Config{DNSUpstreams: []string{"127.0.0.1:1"}})
 	upnpCli := &mutableUPnPClient{ip: "203.0.113.20"}
 	curTime := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
 	svc, err := ddns.NewService(ddns.ServiceConfig{

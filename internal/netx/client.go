@@ -436,6 +436,7 @@ type HTTPClientOptions struct {
 	SourceV4               netip.Addr
 	SourceV6               netip.Addr
 	DisableRedirect        bool
+	DisableProxy           bool                                               // 仅用于 NewSystemHTTPClient：显式关闭环境变量代理（Proxy: nil），例如升级后本机健康检查
 	CheckRedirect          func(req *http.Request, via []*http.Request) error // 可选自定义重定向策略（DisableRedirect 为 true 时忽略）
 	DisableClientTimeout   bool                                               // 为 WebSocket 长连接与大文件流式下载保留握手超时但关闭整体请求超时
 	DisableKeepAlives      bool                                               // 探测类请求禁用连接复用，确保每次测量完整建连/TLS 耗时
@@ -577,9 +578,11 @@ func (m *Manager) getOrCreateHTTPTransport(opts HTTPClientOptions, timeout time.
 //   - 本构造函数受 internal/netx/guard_test.go AST 守卫严格限制，全仓库生产代码中仅允许
 //     internal/core/update 调用（用于签名自更新下载与本机健康检查），禁止任何业务探测或
 //     常规网络模块调用以绕开物理网卡绑定约束；
-//   - 本客户端显式启用 http.ProxyFromEnvironment：一方面签名自更新下载的所有清单与归档均
+//   - 默认启用 http.ProxyFromEnvironment：一方面签名自更新下载的所有清单与归档均
 //     受内置 Ed25519 公钥签名与 SHA-256 严格校验，代理无法篡改交付内容；另一方面在中国大陆
-//     家庭网络环境下访问 GitHub Releases 往往依赖环境代理。
+//     家庭网络环境下访问 GitHub Releases 往往依赖环境代理；
+//   - 当 opts.DisableProxy 为 true 时显式将 Proxy 置为 nil，用于升级后的本机健康检查，
+//     避免局域网监听地址在配置环境代理时绕经代理而误触发回滚。
 func (m *Manager) NewSystemHTTPClient(opts HTTPClientOptions) *http.Client {
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -594,8 +597,12 @@ func (m *Manager) NewSystemHTTPClient(opts HTTPClientOptions) *http.Client {
 		Timeout:   minDuration(timeout, 15*time.Second),
 		KeepAlive: 30 * time.Second,
 	}
+	proxyFn := http.ProxyFromEnvironment
+	if opts.DisableProxy {
+		proxyFn = nil
+	}
 	transport := &http.Transport{
-		Proxy:                  http.ProxyFromEnvironment,
+		Proxy:                  proxyFn,
 		DisableKeepAlives:      opts.DisableKeepAlives,
 		MaxResponseHeaderBytes: opts.MaxResponseHeaderBytes,
 		MaxIdleConns:           8,

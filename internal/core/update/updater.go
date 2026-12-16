@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -187,9 +186,12 @@ func NewDefaultUpdater(dataDir, binPath, envFile, healthURL string) (*Updater, e
 	}
 	u.HTTPClient = u.buildDownloadHTTPClient()
 	u.ServiceMgr = &SystemdServiceManager{
-		UnitName:   "ohmynet.service",
-		HealthURL:  healthURL,
-		HTTPClient: buildHealthCheckHTTPClient(),
+		UnitName:  "ohmynet.service",
+		HealthURL: healthURL,
+		HTTPClient: netMgr.NewSystemHTTPClient(netx.HTTPClientOptions{
+			Timeout:      5 * time.Second,
+			DisableProxy: true,
+		}),
 	}
 	return u, nil
 }
@@ -248,24 +250,6 @@ func (u *Updater) normalize() {
 	}
 	if u.HTTPClient == nil {
 		u.HTTPClient = u.buildDownloadHTTPClient()
-	}
-}
-
-// buildHealthCheckHTTPClient 构造升级后本机健康检查专用 HTTP 客户端：
-// 显式关闭代理（Proxy: nil），避免 OHMYNET_LISTEN 配置为局域网地址且环境存在代理变量时
-// 本机健康检查绕经代理导致误回滚。
-func buildHealthCheckHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			Proxy: nil,
-			DialContext: (&net.Dialer{
-				Timeout:   3 * time.Second,
-				KeepAlive: 15 * time.Second,
-			}).DialContext,
-			TLSHandshakeTimeout:   3 * time.Second,
-			ResponseHeaderTimeout: 5 * time.Second,
-		},
 	}
 }
 

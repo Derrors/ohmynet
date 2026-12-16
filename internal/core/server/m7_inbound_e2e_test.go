@@ -58,10 +58,14 @@ func m7AllocNonEphemeralLoopbackPorts(t *testing.T, n int) []int {
 			}
 		}
 	}
-	lo, hi := 20000, ephemeralLo-1
-	if hi <= lo+100 {
-		lo, hi = 20000, 32000
+	// 将非临时端口段 [20000, ephemeralLo-1] 的后半段分配给 internal/core/server，
+	// 与 internal/agent 测试使用的前半段严格不相交，消除跨包并发测试的端口碰撞窗口。
+	fullHi := ephemeralLo - 1
+	if fullHi <= 20000+200 {
+		fullHi = 32000
 	}
+	lo := 20000 + (fullHi-20000)/2 + 1
+	hi := fullHi
 	span := hi - lo + 1
 	var b [2]byte
 	_, _ = rand.Read(b[:])

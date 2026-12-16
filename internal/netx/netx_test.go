@@ -1267,8 +1267,9 @@ func TestCheckDirectLANPeerFailsClosedWhenNoPhysicalLinksIdentified(t *testing.T
 
 	t.Run("unreadable_sysfs_root_fails_closed_for_all_peers", func(t *testing.T) {
 		missingRoot := filepath.Join(t.TempDir(), "nonexistent-sys-class-net")
+		sys := newUnreadableSysfsStaticAddrsSysNet(missingRoot)
 		mgr := netx.NewManager(netx.Config{
-			Sys:               netx.NewLinuxSysNetWithRoot(missingRoot),
+			Sys:               sys,
 			DirectLANCacheTTL: -1,
 		})
 		for _, peer := range []string{"10.9.9.9", "192.168.1.50"} {
@@ -1523,7 +1524,7 @@ func TestSelectPhysicalEgressAndDirectLANFallbackUplinkRules(t *testing.T) {
 
 	t.Run("unreadable_sysfs_root_does_not_break_links_while_denying_direct_lan", func(t *testing.T) {
 		missingRoot := filepath.Join(t.TempDir(), "nonexistent-sys-class-net-t2")
-		sys := netx.NewLinuxSysNetWithRoot(missingRoot)
+		sys := newUnreadableSysfsStaticAddrsSysNet(missingRoot)
 		links, err := sys.Links()
 		if err != nil {
 			t.Fatalf("unreadable sysfs must NOT fail LinuxSysNet.Links() for non-/sub callers, got err=%v", err)
@@ -1618,4 +1619,51 @@ func TestSelectPhysicalEgressAndDirectLANFallbackUplinkRules(t *testing.T) {
 			})
 		}
 	})
+}
+
+// unreadableSysfsStaticAddrsSysNet 仅将 Links() 委托给带假 sysfs 根目录的真实 LinuxSysNet，
+// 其余接口（Addrs/Routes/Rules/RouteGet/Neighbors）使用静态假数据，防止测试读取宿主机真实网卡地址。
+type unreadableSysfsStaticAddrsSysNet struct {
+	linksSys netx.SysNet
+	addrs    []netx.IPAddrInfo
+}
+
+func newUnreadableSysfsStaticAddrsSysNet(sysNetRoot string) *unreadableSysfsStaticAddrsSysNet {
+	return &unreadableSysfsStaticAddrsSysNet{
+		linksSys: netx.NewLinuxSysNetWithRoot(sysNetRoot),
+		addrs: []netx.IPAddrInfo{
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+		},
+	}
+}
+
+func (s *unreadableSysfsStaticAddrsSysNet) Links() ([]netx.LinkInfo, error) {
+	return s.linksSys.Links()
+}
+
+func (s *unreadableSysfsStaticAddrsSysNet) Addrs(linkName string) ([]netx.IPAddrInfo, error) {
+	if linkName == "" {
+		return append([]netx.IPAddrInfo(nil), s.addrs...), nil
+	}
+	var out []netx.IPAddrInfo
+	for _, a := range s.addrs {
+		if a.LinkName == linkName {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (s *unreadableSysfsStaticAddrsSysNet) Routes(int, int) ([]netx.RouteInfo, error) {
+	return nil, nil
+}
+
+func (s *unreadableSysfsStaticAddrsSysNet) Rules(int) ([]netx.RuleInfo, error) { return nil, nil }
+
+func (s *unreadableSysfsStaticAddrsSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLookupResult, error) {
+	return netx.RouteLookupResult{}, nil
+}
+
+func (s *unreadableSysfsStaticAddrsSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) {
+	return nil, nil
 }

@@ -297,12 +297,14 @@ func initNonEphemeralPortRangeLocked() {
 			}
 		}
 	}
-	nonEphPortLo = 20000
-	nonEphPortHi = ephemeralLo - 1
-	if nonEphPortHi <= nonEphPortLo+100 {
-		nonEphPortLo = 20000
-		nonEphPortHi = 32000
+	// 将非临时端口段 [20000, ephemeralLo-1] 的前半段分配给 internal/agent，
+	// 与 internal/core/server 测试使用的后半段严格不相交，消除跨包并发测试的端口碰撞窗口。
+	fullHi := ephemeralLo - 1
+	if fullHi <= 20000+200 {
+		fullHi = 32000
 	}
+	nonEphPortLo = 20000
+	nonEphPortHi = nonEphPortLo + (fullHi-nonEphPortLo)/2
 	span := nonEphPortHi - nonEphPortLo + 1
 	var b [2]byte
 	_, _ = rand.Read(b[:])
