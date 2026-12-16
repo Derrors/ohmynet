@@ -88,6 +88,9 @@ type connLimiter struct {
 	waiters     atomic.Int64
 	waitersPeak atomic.Int64
 
+	// beforeWaitSelect 仅用于同包确定性并发测试，在入队并释放互斥锁后、进入等待 select 前触发同步钩子。
+	beforeWaitSelect func()
+
 	done      chan struct{}
 	closeOnce sync.Once
 }
@@ -236,17 +239,30 @@ func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-ch
 				break
 			}
 		}
+		beforeSelect := l.beforeWaitSelect
 		l.mu.Unlock()
 
+		if beforeSelect != nil {
+			beforeSelect()
+		}
+
 		var waitErr error
+		// 优先检查监听器关闭或本连接已取消，避免已关闭连接与唤醒信号竞争后白占名额而不接力。
 		select {
 		case <-l.done:
 			waitErr = net.ErrClosed
 		case <-cancelCh:
 			waitErr = net.ErrClosed
-		case <-timerCh:
-			waitErr = os.ErrDeadlineExceeded
-		case <-waiter.ch:
+		default:
+			select {
+			case <-l.done:
+				waitErr = net.ErrClosed
+			case <-cancelCh:
+				waitErr = net.ErrClosed
+			case <-timerCh:
+				waitErr = os.ErrDeadlineExceeded
+			case <-waiter.ch:
+			}
 		}
 		l.waiters.Add(-1)
 
