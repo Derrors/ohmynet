@@ -82,7 +82,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 
 > **采样间隔说明（`sample_interval_ms`）**：仅接受 `1000`（默认，与 `neko-master` 一致）与 `500`（高频采样，可提升短连接捕获率）两档，传入其他值返回 `400 Bad Request`；存量空值或 `0` 读出时自动归一化为 `1000`。评估依据见 [docs/evaluations/m6d-traffic-collection.md](evaluations/m6d-traffic-collection.md)。
 >
-> **代理接管设置分离说明**：`GET/POST/PUT /api/mihomo/instances` 仅管理 mihomo 实例本身的连接、路径、采集与托管开关，不再返回或接受代理配置接管相关字段（`proxy_mode`、`auto_apply_subscriptions`、`speedtest_url`、`last_proxy_apply_sha256`、`last_proxy_apply_state`、`proxy_import_layout`）。请求体若包含上述任意字段将返回 `400 Bad Request`，请改用 `GET /api/proxy/instances/{id}/status`、`PUT /api/proxy/instances/{id}/mode` 与 `PUT /api/proxy/instances/{id}/settings`。此外，通过 `PUT /api/mihomo/instances/{id}` 关闭 `manage_config` 或修改 `config_path`/`reload_path` 时，系统会在同一数据库事务内原子复位该实例的代理接管状态（关闭 `manage_config` 时复位 `proxy_mode` 与 `auto_apply_subscriptions`，修改路径时失效既有导入记录并清空导入布局）。
+> **代理接管设置分离说明**：`GET/POST/PUT /api/mihomo/instances` 仅管理 mihomo 实例本身的连接、路径、采集与托管开关，不再返回或接受代理配置接管相关字段（`proxy_mode`、`auto_apply_subscriptions`、`speedtest_url`、`last_proxy_apply_sha256`、`last_proxy_apply_state`、`proxy_import_layout`）。请求体若包含上述任意字段（不区分大小写）将返回 `400 Bad Request`，请改用 `GET /api/proxy/instances/{id}/status`、`PUT /api/proxy/instances/{id}/mode` 与 `PUT /api/proxy/instances/{id}/settings`。此外，通过 `PUT /api/mihomo/instances/{id}` 关闭 `manage_config` 或修改 `config_path`/`reload_path` 时，系统会在同一数据库事务内原子复位该实例的代理接管状态：关闭 `manage_config` 时复位 `proxy_mode` 与 `auto_apply_subscriptions`；修改 `config_path` 或 `reload_path` 时同时复位 `proxy_mode` 与 `auto_apply_subscriptions`、清空已部署状态（`last_apply_sha256` 与 `last_apply_state` 并清理关联的已部署加密记录）、清空导入布局（`import_layout`），并使既有导入记录失效（`round_trip_ok=false`）。
 
 ---
 

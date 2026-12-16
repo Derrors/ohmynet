@@ -6,8 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/collections"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -68,12 +72,78 @@ func decodeInstanceSettingsRecord(rec *core.Record) InstanceSettings {
 	}
 }
 
-func isUniqueConstraintError(err error) bool {
-	if err == nil {
-		return false
+func cloneStepWarnings(in []reconcile.StepWarning) []reconcile.StepWarning {
+	if len(in) == 0 {
+		return nil
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unique") || strings.Contains(msg, "constraint failed")
+	out := make([]reconcile.StepWarning, len(in))
+	for i, w := range in {
+		var params map[string]any
+		if len(w.Params) > 0 {
+			params = make(map[string]any, len(w.Params))
+			for k, v := range w.Params {
+				params[k] = v
+			}
+		}
+		out[i] = reconcile.StepWarning{Code: w.Code, Params: params}
+	}
+	return out
+}
+
+func (s *Service) getMemoryApplyWarnings(instanceID string) ([]reconcile.StepWarning, string) {
+	s.applyWarningsMu.RLock()
+	defer s.applyWarningsMu.RUnlock()
+	ent, ok := s.applyWarnings[strings.TrimSpace(instanceID)]
+	if !ok || len(ent.warnings) == 0 {
+		return nil, ""
+	}
+	return cloneStepWarnings(ent.warnings), ent.at
+}
+
+func (s *Service) setMemoryApplyWarnings(instanceID string, warnings []reconcile.StepWarning, at string) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return
+	}
+	s.applyWarningsMu.Lock()
+	defer s.applyWarningsMu.Unlock()
+	if s.applyWarnings == nil {
+		s.applyWarnings = make(map[string]applyWarningsEntry)
+	}
+	if len(warnings) == 0 {
+		delete(s.applyWarnings, id)
+		return
+	}
+	s.applyWarnings[id] = applyWarningsEntry{
+		warnings: cloneStepWarnings(warnings),
+		at:       at,
+	}
+}
+
+func (s *Service) recordOrphanDeployedRef(instanceID, secretID string) {
+	id := strings.TrimSpace(instanceID)
+	sid := strings.TrimSpace(secretID)
+	if id == "" || sid == "" {
+		return
+	}
+	s.orphanDeployedRefsMu.Lock()
+	defer s.orphanDeployedRefsMu.Unlock()
+	if s.orphanDeployedRefs == nil {
+		s.orphanDeployedRefs = make(map[string][]string)
+	}
+	s.orphanDeployedRefs[id] = append(s.orphanDeployedRefs[id], sid)
+}
+
+func (s *Service) takeOrphanDeployedRefs(instanceID string) []string {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return nil
+	}
+	s.orphanDeployedRefsMu.Lock()
+	defer s.orphanDeployedRefsMu.Unlock()
+	refs := s.orphanDeployedRefs[id]
+	delete(s.orphanDeployedRefs, id)
+	return refs
 }
 
 // findInstanceSettingsRecord 按实例 ID 查找 proxy_instance_settings 记录；不存在时返回 nil, nil。
@@ -115,8 +185,9 @@ func (s *Service) getInstanceSettings(qApp core.App, instanceID string) (Instanc
 	return decodeInstanceSettingsRecord(rec), nil
 }
 
-// upsertInstanceSettingsInTx 在给定事务内读取或首次创建 proxy_instance_settings 并执行变更；
-// 若并发首次创建命中唯一索引冲突，自动在事务内重读既有记录并重试一次。
+// upsertInstanceSettingsInTx 在给定事务内读取或首次创建 proxy_instance_settings 并执行变更。
+// 所有创建该记录的写入路径均在 SQLite 单写事务内执行且受 proxy.instanceLock 串行化
+// （事务内复位钩子仅经由 updateInstanceSettingsIfExistsInTx 更新既有行），因此不会发生并发首次创建冲突。
 func (s *Service) upsertInstanceSettingsInTx(
 	txApp core.App,
 	instanceID string,
@@ -131,43 +202,34 @@ func (s *Service) upsertInstanceSettingsInTx(
 		return defaultInstanceSettings(id), err
 	}
 
-	for attempt := 0; attempt < 2; attempt++ {
-		rec, err := s.findInstanceSettingsRecord(txApp, id)
-		if err != nil {
-			return defaultInstanceSettings(id), err
-		}
-		creating := false
-		var cur InstanceSettings
-		if rec == nil {
-			creating = true
-			rec = core.NewRecord(col)
-			rec.Set("instance", id)
-			rec.Set("proxy_mode", ProxyModeOff)
-			rec.Set("auto_apply_subscriptions", false)
-			rec.Set("speedtest_url", "")
-			rec.Set("last_apply_sha256", "")
-			cur = defaultInstanceSettings(id)
-		} else {
-			cur = decodeInstanceSettingsRecord(rec)
-		}
-
-		save, mErr := mutate(rec, cur)
-		if mErr != nil {
-			return cur, mErr
-		}
-		if !save {
-			return cur, nil
-		}
-		if saveErr := txApp.Save(rec); saveErr != nil {
-			if creating && attempt == 0 && isUniqueConstraintError(saveErr) {
-				continue
-			}
-			return cur, saveErr
-		}
-		return decodeInstanceSettingsRecord(rec), nil
+	rec, err := s.findInstanceSettingsRecord(txApp, id)
+	if err != nil {
+		return defaultInstanceSettings(id), err
+	}
+	var cur InstanceSettings
+	if rec == nil {
+		rec = core.NewRecord(col)
+		rec.Set("instance", id)
+		rec.Set("proxy_mode", ProxyModeOff)
+		rec.Set("auto_apply_subscriptions", false)
+		rec.Set("speedtest_url", "")
+		rec.Set("last_apply_sha256", "")
+		cur = defaultInstanceSettings(id)
+	} else {
+		cur = decodeInstanceSettingsRecord(rec)
 	}
 
-	return defaultInstanceSettings(id), fmt.Errorf("upsert proxy instance settings for %s failed after unique retry", id)
+	save, mErr := mutate(rec, cur)
+	if mErr != nil {
+		return cur, mErr
+	}
+	if !save {
+		return cur, nil
+	}
+	if saveErr := txApp.Save(rec); saveErr != nil {
+		return cur, saveErr
+	}
+	return decodeInstanceSettingsRecord(rec), nil
 }
 
 // updateInstanceSettingsIfExistsInTx 仅当 proxy_instance_settings 记录已存在时在事务内执行变更。
@@ -243,9 +305,10 @@ func (s *Service) AdvanceProxyApplySHA(_ context.Context, instanceID, expectedBe
 }
 
 // SaveProxyFullApplyState 在 full 模式写入或 noop 复核成功后持久化已部署配置哈希与托管文件/节点数基线：
-// 事务内重读最新记录并确认仍处于 full 模式，保留最新 deployed_ref/deployed_at，绝不覆盖并发复位状态；
-// 不获取 proxy 实例锁（调用方可能已沿 proxy.instanceLock -> managed.instanceLock 持锁进入）。
-func (s *Service) SaveProxyFullApplyState(_ context.Context, instanceID, _ string, afterSHA string, nextState *ProxyApplyState) error {
+// 调用方已持有 managed.instanceLock（代理全量写入路径同时沿 proxy.instanceLock -> managed.instanceLock 持锁），
+// 同一实例的代理写入已由锁串行化；因此仅在事务内重读并确认仍处于 full 模式（防止覆盖不持进程锁的
+// mihomo.UpdateInstance 同事务复位），不对 last_apply_sha256 做等值前置比较（首次应用或用户确认覆盖外部修改时旧哈希允许为空或不同于写前磁盘哈希）。
+func (s *Service) SaveProxyFullApplyState(_ context.Context, instanceID, afterSHA string, nextState *ProxyApplyState) error {
 	id := strings.TrimSpace(instanceID)
 	nextSHA := strings.TrimSpace(afterSHA)
 	if id == "" || nextSHA == "" {
@@ -266,6 +329,8 @@ func (s *Service) SaveProxyFullApplyState(_ context.Context, instanceID, _ strin
 					ProviderNodeCounts:   make(map[string]int, len(nextState.ProviderNodeCounts)),
 					DeployedRef:          cur.LastApplyState.DeployedRef,
 					DeployedAt:           cur.LastApplyState.DeployedAt,
+					LastApplyWarnings:    cloneStepWarnings(cur.LastApplyState.LastApplyWarnings),
+					LastApplyWarningsAt:  cur.LastApplyState.LastApplyWarningsAt,
 				}
 				for k, v := range nextState.ProviderNodeCounts {
 					merged.ProviderNodeCounts[k] = v
@@ -276,6 +341,52 @@ func (s *Service) SaveProxyFullApplyState(_ context.Context, instanceID, _ strin
 		})
 		return err
 	})
+}
+
+// RecordApplyWarnings 持久化最近一次应用（含后台自动应用与手动应用）的结构化告警及时间：
+// 当 warnings 非空时写入 proxy_instance_settings.last_apply_state 并同步内存兜底镜像，保留至下一次无告警成功应用；
+// 当 warnings 为空时同时清空数据库与内存中的历史告警。不获取 proxy 实例锁，可在托管块或代理写入完成后安全调用。
+func (s *Service) RecordApplyWarnings(_ context.Context, instanceID string, warnings []reconcile.StepWarning) error {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return nil
+	}
+	nowStr := ""
+	cleaned := cloneStepWarnings(warnings)
+	if len(cleaned) > 0 {
+		nowStr = s.now().UTC().Format(time.RFC3339)
+	}
+	s.setMemoryApplyWarnings(id, cleaned, nowStr)
+
+	return s.app.RunInTransaction(func(txApp core.App) error {
+		if len(cleaned) == 0 {
+			_, _, err := s.updateInstanceSettingsIfExistsInTx(txApp, id, func(rec *core.Record, cur InstanceSettings) (bool, error) {
+				if len(cur.LastApplyState.LastApplyWarnings) == 0 && cur.LastApplyState.LastApplyWarningsAt == "" {
+					return false, nil
+				}
+				st := cur.LastApplyState
+				st.LastApplyWarnings = nil
+				st.LastApplyWarningsAt = ""
+				rec.Set("last_apply_state", st)
+				return true, nil
+			})
+			return err
+		}
+		_, err := s.upsertInstanceSettingsInTx(txApp, id, func(rec *core.Record, cur InstanceSettings) (bool, error) {
+			st := cur.LastApplyState
+			st.LastApplyWarnings = cleaned
+			st.LastApplyWarningsAt = nowStr
+			rec.Set("last_apply_state", st)
+			return true, nil
+		})
+		return err
+	})
+}
+
+func (s *Service) recordApplyWarningsBestEffort(ctx context.Context, instanceID string, warnings []reconcile.StepWarning) {
+	if err := s.RecordApplyWarnings(ctx, instanceID, warnings); err != nil && s.logger != nil {
+		s.logger.Warn("failed to persist proxy apply warnings", "instance_id", instanceID, "error", err)
+	}
 }
 
 // OnMihomoInstanceUpdatedInTx 实现 mihomo.InstanceHooks.OnInstanceUpdatedInTx：
@@ -311,10 +422,15 @@ func (s *Service) OnMihomoInstanceUpdatedInTx(_ context.Context, txApp core.App,
 				rec.Set("last_apply_sha256", "")
 				dirty = true
 			}
+			if oldRef := strings.TrimSpace(cur.LastApplyState.DeployedRef); oldRef != "" {
+				s.recordOrphanDeployedRef(id, oldRef)
+			}
 			if cur.LastApplyState.DeployedRef != "" ||
 				cur.LastApplyState.DeployedAt != "" ||
 				len(cur.LastApplyState.ManagedProviderFiles) > 0 ||
-				len(cur.LastApplyState.ProviderNodeCounts) > 0 {
+				len(cur.LastApplyState.ProviderNodeCounts) > 0 ||
+				len(cur.LastApplyState.LastApplyWarnings) > 0 ||
+				cur.LastApplyState.LastApplyWarningsAt != "" {
 				rec.Set("last_apply_state", nil)
 				dirty = true
 			}
@@ -349,7 +465,8 @@ func (s *Service) OnMihomoInstanceUpdatedInTx(_ context.Context, txApp core.App,
 	return nil
 }
 
-// OnMihomoInstanceChanged 在实例更新事务提交后执行内存缓存失效（仅触碰叶子锁，不持有实例锁）。
+// OnMihomoInstanceChanged 在实例更新事务提交后执行内存缓存失效并清理路径变更复位留下的孤儿已部署密钥
+// （仅触碰叶子锁，不获取 proxy 实例锁，确保与 mihomo.notifyLock 及并发设置更新无锁序环）。
 func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 	id := strings.TrimSpace(dto.ID)
 	if id == "" {
@@ -357,11 +474,28 @@ func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 	}
 	s.markInstanceModelChanged(id)
 	s.invalidateDeviceSubCacheForInstance(id)
+	if refs := s.takeOrphanDeployedRefs(id); len(refs) > 0 {
+		s.setMemoryApplyWarnings(id, nil, "")
+		if s.secrets != nil {
+			for _, ref := range refs {
+				if delErr := s.secrets.Delete(context.Background(), audit.SystemActor(ModuleName), "127.0.0.1", ref); delErr != nil && !errors.Is(delErr, secret.ErrNotFound) && !errors.Is(delErr, secret.ErrInUse) {
+					if s.logger != nil {
+						s.logger.Warn("failed to delete orphaned proxy deployed artifact secret after instance update", "instance_id", id, "secret_id", ref, "error", delErr)
+					}
+				}
+			}
+		}
+	}
 }
 
 // SetBeforeApplySettingsTxHookForTest 仅供并发测试在 ApplyInstanceSettings 持锁后、进入写事务前注入同步点。
 func (s *Service) SetBeforeApplySettingsTxHookForTest(fn func(instanceID string)) {
 	s.beforeApplySettingsTxHook = fn
+}
+
+// SetOnInstanceLockContendedHookForTest 仅供并发测试观察第二个调用方在实例锁上进入阻塞等待。
+func (s *Service) SetOnInstanceLockContendedHookForTest(fn func(instanceID string)) {
+	s.onInstanceLockContendedHook = fn
 }
 
 // SetBeforeAdvanceApplySHAHookForTest 仅供并发测试在 AdvanceProxyApplySHA 进入写事务前注入同步点。

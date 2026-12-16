@@ -9,6 +9,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/collections"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -295,6 +296,7 @@ func (s *Service) syncOwnerForInstance(
 
 	m3aAutoApplied := false
 	m3aSkipped := false
+	var applyStepWarns []reconcile.StepWarning
 	if inst.GetBool("auto_apply_owned") && out.HasChanges {
 		allOwnedBySelf := len(preview.Changes) > 0
 		for _, ch := range preview.Changes {
@@ -307,12 +309,18 @@ func (s *Service) syncOwnerForInstance(
 			m3aSkipped = true
 			out.AutoApplySkipped = true
 			out.AutoApplySkipReason = "pending_unconfirmed_changes"
-		} else if _, applyErr := s.ApplyPlan(ctx, actor, "127.0.0.1", inst.Id, preview.PlanID); applyErr != nil {
+		} else if applyRes, applyErr := s.ApplyPlan(ctx, actor, "127.0.0.1", inst.Id, preview.PlanID); applyErr != nil {
 			out.ApplyError = applyErr.Error()
 		} else {
 			m3aAutoApplied = true
 			out.AutoApplied = true
 			out.HasChanges = false
+			if sw := collectReconcileStepWarnings(applyRes); len(sw) > 0 {
+				applyStepWarns = append(applyStepWarns, sw...)
+				for _, w := range sw {
+					out.Warnings = append(out.Warnings, WarningItem{Code: w.Code, Params: w.Params})
+				}
+			}
 		}
 	}
 
@@ -327,6 +335,7 @@ func (s *Service) syncOwnerForInstance(
 	if err != nil {
 		return nil, fmt.Errorf("read proxy mode for owner sync: %w", err)
 	}
+	proxyAutoApplied := false
 	if strings.EqualFold(strings.TrimSpace(proxyState.ProxyMode), "full") {
 		if bridge := s.getFullModeProxyBridge(); bridge != nil {
 			pRes, bErr := bridge.OnManagedDirectRulesChanged(ctx, actor, inst.Id, owner, inst.GetBool("auto_apply_owned"))
@@ -342,12 +351,19 @@ func (s *Service) syncOwnerForInstance(
 				if pRes.ApplyError != "" && out.ApplyError == "" {
 					out.ApplyError = pRes.ApplyError
 				}
+				if len(pRes.WarningCodes) > 0 {
+					applyStepWarns = append(applyStepWarns, pRes.WarningCodes...)
+					for _, w := range pRes.WarningCodes {
+						out.Warnings = append(out.Warnings, WarningItem{Code: w.Code, Params: w.Params})
+					}
+				}
 				if pRes.HasChanges {
 					out.HasChanges = true
 					if pRes.PlanID != "" {
 						out.PlanID = pRes.PlanID
 					}
 				}
+				proxyAutoApplied = pRes.AutoApplied
 				proxySkipped := pRes.AutoApplySkipped
 				if proxySkipped {
 					out.AutoApplySkipped = true
@@ -355,7 +371,7 @@ func (s *Service) syncOwnerForInstance(
 						out.AutoApplySkipReason = pRes.AutoApplySkipReason
 					}
 				}
-				// B1：标志不得自相矛盾——只有两段都没有跳过、没有报错且无残余待应用变更，并至少有一段自动应用时，AutoApplied 才为 true。
+				// 标志不得自相矛盾——只有两段都没有跳过、没有报错且无残余待应用变更，并至少有一段自动应用时，AutoApplied 才为 true。
 				if m3aSkipped || proxySkipped || out.HasChanges || out.PlanError != "" || out.ApplyError != "" {
 					out.AutoApplied = false
 				} else if m3aAutoApplied || pRes.AutoApplied {
@@ -364,6 +380,12 @@ func (s *Service) syncOwnerForInstance(
 					out.AutoApplySkipReason = ""
 				}
 			}
+		}
+	}
+	// 只要本次同步成功执行了至少一段自动应用，将汇总后的结构化告警持久化至实例状态（无告警时清除旧告警）。
+	if m3aAutoApplied || proxyAutoApplied {
+		if recErr := ps.RecordApplyWarnings(ctx, inst.Id, applyStepWarns); recErr != nil {
+			s.logger.Warn("failed to persist auto-apply warnings to proxy instance settings", "instance_id", inst.Id, "error", recErr)
 		}
 	}
 	return out, nil

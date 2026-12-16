@@ -191,7 +191,7 @@ type managedFullModeProxyBridge struct {
 }
 
 func (a *managedFullModeProxyBridge) OnManagedDirectRulesChanged(ctx context.Context, actor, instanceID, owner string, autoApplyOwned bool) (*managed.FullModeOwnerSyncResult, error) {
-	planID, hasChanges, autoApplied, skipped, skipReason, planErr, applyErr :=
+	planID, hasChanges, autoApplied, skipped, skipReason, planErr, applyErr, warnCodes :=
 		a.svc.OnManagedDirectRulesChanged(ctx, actor, instanceID, owner, autoApplyOwned)
 	return &managed.FullModeOwnerSyncResult{
 		PlanID:              planID,
@@ -201,6 +201,7 @@ func (a *managedFullModeProxyBridge) OnManagedDirectRulesChanged(ctx context.Con
 		AutoApplySkipReason: skipReason,
 		PlanError:           planErr,
 		ApplyError:          applyErr,
+		WarningCodes:        warnCodes,
 	}, nil
 }
 
@@ -245,7 +246,7 @@ func (a *managedProxyStateBridge) AdvanceProxyApplySHA(ctx context.Context, inst
 	return a.svc.AdvanceProxyApplySHA(ctx, instanceID, expectedBeforeSHA, afterSHA)
 }
 
-func (a *managedProxyStateBridge) SaveProxyFullApplyState(ctx context.Context, instanceID, expectedBeforeSHA, afterSHA string, nextState *managed.ProxyApplyState) error {
+func (a *managedProxyStateBridge) SaveProxyFullApplyState(ctx context.Context, instanceID, afterSHA string, nextState *managed.ProxyApplyState) error {
 	if a.svc == nil {
 		return fmt.Errorf("%w: proxy service is nil", managed.ErrDependencyMissing)
 	}
@@ -262,7 +263,14 @@ func (a *managedProxyStateBridge) SaveProxyFullApplyState(ctx context.Context, i
 			DeployedAt:           nextState.DeployedAt,
 		}
 	}
-	return a.svc.SaveProxyFullApplyState(ctx, instanceID, expectedBeforeSHA, afterSHA, converted)
+	return a.svc.SaveProxyFullApplyState(ctx, instanceID, afterSHA, converted)
+}
+
+func (a *managedProxyStateBridge) RecordApplyWarnings(ctx context.Context, instanceID string, warnings []reconcile.StepWarning) error {
+	if a.svc == nil {
+		return fmt.Errorf("%w: proxy service is nil", managed.ErrDependencyMissing)
+	}
+	return a.svc.RecordApplyWarnings(ctx, instanceID, warnings)
 }
 
 // NewRuntimeConsoleBridge 构造将 mihomo 运行时客户端、LogHub 与 Hub 适配为 proxy.RuntimeConsoleBridge 的桥接实例。

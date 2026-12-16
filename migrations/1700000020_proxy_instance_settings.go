@@ -2,7 +2,9 @@ package migrations
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -160,7 +162,10 @@ func downProxyInstanceSettings(app core.App) error {
 			}
 			inst, err := app.FindRecordById(collections.CollectionMihomoInstances, instID)
 			if err != nil {
-				continue
+				if errors.Is(err, sql.ErrNoRows) {
+					continue
+				}
+				return fmt.Errorf("find %s %s for downgrade: %w", collections.CollectionMihomoInstances, instID, err)
 			}
 			mode := "off"
 			if strings.EqualFold(strings.TrimSpace(sRec.GetString("proxy_mode")), "full") {

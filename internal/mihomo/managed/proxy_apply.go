@@ -41,7 +41,8 @@ type ProxyInstanceState struct {
 type ProxyStateBridge interface {
 	GetProxyState(ctx context.Context, instanceID string) (ProxyInstanceState, error)
 	AdvanceProxyApplySHA(ctx context.Context, instanceID, expectedBeforeSHA, afterSHA string) error
-	SaveProxyFullApplyState(ctx context.Context, instanceID, expectedBeforeSHA, afterSHA string, nextState *ProxyApplyState) error
+	SaveProxyFullApplyState(ctx context.Context, instanceID, afterSHA string, nextState *ProxyApplyState) error
+	RecordApplyWarnings(ctx context.Context, instanceID string, warnings []reconcile.StepWarning) error
 }
 
 func countYAMLProviderNodes(raw []byte) int {
@@ -64,7 +65,7 @@ const (
 	ChangeKindProxyRollback = "proxy_rollback"
 )
 
-// FullModeOwnerSyncResult 表示 full 模式下 OwnerSync 委托 proxy 模块处理 rule_direct 变更后的回执（A5 #2）。
+// FullModeOwnerSyncResult 表示 full 模式下 OwnerSync 委托 proxy 模块处理 rule_direct 变更后的回执。
 type FullModeOwnerSyncResult struct {
 	PlanID              string
 	HasChanges          bool
@@ -73,6 +74,7 @@ type FullModeOwnerSyncResult struct {
 	AutoApplySkipReason string
 	PlanError           string
 	ApplyError          string
+	WarningCodes        []reconcile.StepWarning
 }
 
 // FullModeProxyBridge 由 core/server 注入，在 proxy_mode=full 时连接 managed.Service 与 proxy.Service，
@@ -389,18 +391,18 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 			return nil, fmt.Errorf("%w: provider files were modified externally since plan preview", ErrConfigModifiedExternally)
 		}
 		// 导入或重新导入后首次 Apply 为 noop 时，磁盘哈希已核对与 Plan 完全一致，
-		// 经由 proxy 接口同步更新已部署配置哈希，若保存失败则向 Apply 结果返回结构化告警。
+		// 经由 proxy 接口同步更新已部署配置哈希，若读取或保存失败则向 Apply 结果与审计返回结构化告警。
 		curState, stateErr := ps.GetProxyState(ctx, inst.Id)
 		if stateErr != nil {
 			s.logger.Warn("failed to read proxy apply state on noop apply", "instance_id", inst.Id, "error", stateErr)
 			noopStateWarn = &reconcile.StepWarning{
-				Code: WarnProxyApplyStateSaveFailed,
+				Code: WarnProxyApplyStateReadFailed,
 				Params: map[string]any{
 					"error": redact.TextWithKey(s.redactKey, stateErr.Error()),
 				},
 			}
 		} else if strings.TrimSpace(curState.LastApplySHA256) != afterConfigSHA {
-			if saveErr := ps.SaveProxyFullApplyState(ctx, inst.Id, spec.ExpectedConfigSHA256, afterConfigSHA, nil); saveErr != nil {
+			if saveErr := ps.SaveProxyFullApplyState(ctx, inst.Id, afterConfigSHA, nil); saveErr != nil {
 				s.logger.Warn("failed to sync proxy last_apply_sha256 on noop apply", "instance_id", inst.Id, "error", saveErr)
 				noopStateWarn = &reconcile.StepWarning{
 					Code: WarnProxyApplyStateSaveFailed,
@@ -412,10 +414,13 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 		}
 	}
 
-	res, execErr := s.reconciler.Execute(ctx, actor, plan)
-	if noopStateWarn != nil && res != nil && len(res.Steps) > 0 {
-		res.Steps[0].WarningCodes = append(res.Steps[0].WarningCodes, *noopStateWarn)
+	var execOpts reconcile.ExecuteOptions
+	if noopStateWarn != nil {
+		execOpts.PreStepWarnings = map[int][]reconcile.StepWarning{
+			0: {*noopStateWarn},
+		}
 	}
+	res, execErr := s.reconciler.ExecuteWithOptions(ctx, actor, plan, execOpts)
 
 	// 记录脱敏审计日志（仅含哈希与计数，绝不含配置正文、订阅 URL 或节点密码）。
 	action := strings.TrimSpace(spec.AuditAction)
@@ -437,6 +442,9 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 	}
 	for k, v := range spec.AuditDetail {
 		detail[k] = v
+	}
+	if stepWarns := collectReconcileStepWarnings(res); len(stepWarns) > 0 {
+		detail["warning_codes"] = stepWarns
 	}
 	if execErr != nil {
 		detail["error"] = execErr.Error()
@@ -460,7 +468,7 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 //  5. 原子写入 config.yaml（temp+fsync+rename+dir fsync）；
 //  6. 调用 PUT /configs?force=true 重载；
 //  7. 调用 GET /providers/proxies 校验各 ohmynet provider 节点数，调用 GET /rules 校验规则条数；
-//  8. 全部通过后清理不再被引用的旧 provider 文件（已在第 2 步入快照），更新 last_proxy_apply_sha256 并恢复 Selector。
+//  8. 全部通过后清理不再被引用的旧 provider 文件（已在第 2 步入快照），更新 last_apply_sha256 并恢复 Selector。
 func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, payload *proxyFullExecPayload) error {
 	spec := payload.spec
 	inst, configPath, err := s.requireManagedInstance(spec.InstanceID)
@@ -655,8 +663,8 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 		}
 	}
 
-	// 第 8 步：全部校验通过 -> 清理回滚态、仅删除先前由 ohmynet 写过且不再被引用的旧 provider 文件（M9）、
-	// 更新 last_proxy_apply_sha256 与 last_proxy_apply_state（B4 / M9）、恢复 Selector。
+	// 第 8 步：全部校验通过 -> 清理回滚态、仅删除先前由 ohmynet 写过且不再被引用的旧 provider 文件、
+	// 更新 last_apply_sha256 与 last_apply_state、恢复 Selector。
 	s.popProxyWrittenState(stateKey)
 
 	removedAnyObsolete := false
@@ -695,16 +703,29 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 	for _, fn := range desiredNames {
 		nextApplyState.ProviderNodeCounts[fn] = countYAMLProviderNodes(spec.DesiredProviderFiles[fn])
 	}
-	if saveErr := ps.SaveProxyFullApplyState(ctx, inst.Id, spec.ExpectedConfigSHA256, payload.afterConfigSHA, &nextApplyState); saveErr != nil {
+	if saveErr := ps.SaveProxyFullApplyState(ctx, inst.Id, payload.afterConfigSHA, &nextApplyState); saveErr != nil {
 		s.logger.Warn("failed to update proxy last_apply_sha256/state", "instance_id", inst.Id, "error", saveErr)
 		reconcile.AddStepWarningCode(ctx, WarnProxyApplyStateSaveFailed, map[string]any{
 			"error": redact.TextWithKey(s.redactKey, saveErr.Error()),
 		})
 	}
 
-	// 恢复 Selector 选择（组改名/删除或旧选项不存在时跳过并告警，不报错，§5 #6）。
+	// 恢复 Selector 选择（组改名/删除或旧选项不存在时跳过并告警，不报错）。
 	s.restoreSelectors(ctx, controllerURL, secretPlain, beforeSelectors)
 	return nil
+}
+
+func collectReconcileStepWarnings(res *reconcile.Result) []reconcile.StepWarning {
+	if res == nil {
+		return nil
+	}
+	var out []reconcile.StepWarning
+	for _, st := range res.Steps {
+		if len(st.WarningCodes) > 0 {
+			out = append(out, st.WarningCodes...)
+		}
+	}
+	return out
 }
 
 // revertProxyFullChange 仅撤销本步实际写过的文件（§5 #3、S3）：

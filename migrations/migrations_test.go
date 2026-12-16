@@ -2,8 +2,11 @@ package migrations_test
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -1697,15 +1700,15 @@ func TestMigrationProxyInstanceSettingsUpAndDown(t *testing.T) {
 	if err := json.Unmarshal([]byte(recFull.GetString("last_apply_state")), &gotState); err != nil {
 		t.Fatalf("unmarshal migrated last_apply_state: %v (raw=%q)", err, recFull.GetString("last_apply_state"))
 	}
-	if gotState["deployed_ref"] != "sec_deployed_001" || gotState["deployed_at"] != "2026-12-15T10:00:00Z" {
-		t.Errorf("migrated last_apply_state mismatch: %#v", gotState)
+	if !reflect.DeepEqual(gotState, wantApplyState) {
+		t.Errorf("migrated last_apply_state mismatch:\ngot:  %#v\nwant: %#v", gotState, wantApplyState)
 	}
 	var gotLayout map[string]any
 	if err := json.Unmarshal([]byte(recFull.GetString("import_layout")), &gotLayout); err != nil {
 		t.Fatalf("unmarshal migrated import_layout: %v (raw=%q)", err, recFull.GetString("import_layout"))
 	}
-	if emptyMap, _ := gotLayout["empty_sections"].(map[string]any); emptyMap["proxies"] != true {
-		t.Errorf("migrated import_layout mismatch: %#v", gotLayout)
+	if !reflect.DeepEqual(gotLayout, wantLayout) {
+		t.Errorf("migrated import_layout mismatch:\ngot:  %#v\nwant: %#v", gotLayout, wantLayout)
 	}
 
 	recOff, err := app.FindFirstRecordByData(collections.CollectionProxyInstanceSettings, "instance", instOff.Id)
@@ -1727,7 +1730,28 @@ func TestMigrationProxyInstanceSettingsUpAndDown(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate proxy_instance_settings.instance")
 	}
 
-	// 3. 反向回滚后，6 个字段及数据完整还原回 mihomo_instances，集合已删除。
+	// 验证 cascadeDelete 生效：删除 mihomo_instances 时关联的 proxy_instance_settings 自动级联删除。
+	instCascade := core.NewRecord(instColAfter)
+	instCascade.Set("name", "mihomo-cascade")
+	instCascade.Set("controller_url", "http://192.0.2.12:9090")
+	instCascade.Set("enabled", true)
+	if err := app.Save(instCascade); err != nil {
+		t.Fatalf("save instCascade: %v", err)
+	}
+	cascadeSettings := core.NewRecord(settingsCol)
+	cascadeSettings.Set("instance", instCascade.Id)
+	cascadeSettings.Set("proxy_mode", "off")
+	if err := app.Save(cascadeSettings); err != nil {
+		t.Fatalf("save cascadeSettings: %v", err)
+	}
+	if err := app.Delete(instCascade); err != nil {
+		t.Fatalf("delete instCascade: %v", err)
+	}
+	if _, err := app.FindRecordById(collections.CollectionProxyInstanceSettings, cascadeSettings.Id); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected cascadeDelete to remove proxy_instance_settings row, got err=%v", err)
+	}
+
+	// 3. 反向回滚后，6 个字段及全部实例数据（含 instFull 与 instOff）完整还原回 mihomo_instances，集合已删除。
 	if _, err := runner.Down(downCountThroughPrefix(t, "1700000020_")); err != nil {
 		t.Fatalf("downgrade proxy_instance_settings failed: %v", err)
 	}
@@ -1754,15 +1778,32 @@ func TestMigrationProxyInstanceSettingsUpAndDown(t *testing.T) {
 	if err := json.Unmarshal([]byte(restoredFull.GetString("last_proxy_apply_state")), &restoredState); err != nil {
 		t.Fatalf("unmarshal restored last_proxy_apply_state: %v", err)
 	}
-	if restoredState["deployed_ref"] != "sec_deployed_001" {
-		t.Errorf("restored last_proxy_apply_state mismatch: %#v", restoredState)
+	if !reflect.DeepEqual(restoredState, wantApplyState) {
+		t.Errorf("restored last_proxy_apply_state mismatch:\ngot:  %#v\nwant: %#v", restoredState, wantApplyState)
 	}
 	var restoredLayout map[string]any
 	if err := json.Unmarshal([]byte(restoredFull.GetString("proxy_import_layout")), &restoredLayout); err != nil {
 		t.Fatalf("unmarshal restored proxy_import_layout: %v", err)
 	}
-	if emptyMap, _ := restoredLayout["empty_sections"].(map[string]any); emptyMap["proxies"] != true {
-		t.Errorf("restored proxy_import_layout mismatch: %#v", restoredLayout)
+	if !reflect.DeepEqual(restoredLayout, wantLayout) {
+		t.Errorf("restored proxy_import_layout mismatch:\ngot:  %#v\nwant: %#v", restoredLayout, wantLayout)
+	}
+
+	restoredOff, err := app.FindRecordById(collections.CollectionMihomoInstances, instOff.Id)
+	if err != nil {
+		t.Fatalf("find restored instOff: %v", err)
+	}
+	if got := restoredOff.GetString("proxy_mode"); got != "off" {
+		t.Errorf("restored instOff proxy_mode = %q, want off", got)
+	}
+	if restoredOff.GetBool("auto_apply_subscriptions") {
+		t.Errorf("restored instOff auto_apply_subscriptions = true, want false")
+	}
+	if got := restoredOff.GetString("speedtest_url"); got != "" {
+		t.Errorf("restored instOff speedtest_url = %q, want empty", got)
+	}
+	if got := restoredOff.GetString("last_proxy_apply_sha256"); got != "" {
+		t.Errorf("restored instOff last_proxy_apply_sha256 = %q, want empty", got)
 	}
 }
 

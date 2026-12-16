@@ -12,6 +12,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -205,16 +206,24 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 		}, err
 	}
 	// Apply（含 noop Apply 与 proxy_rollback）成功后，将实际部署内容加密保存为已部署记录；
-	// 若保存失败，saveDeployedArtifactLocked 已清空 deployed_ref 并写审计，此处在响应中附带告警，后续 /sub 将按哈希补建。
+	// 若保存失败，saveDeployedArtifactLocked 已清空 deployed_ref 并写审计，此处在响应与实例状态中附带结构化告警，后续 /sub 将按哈希补建。
 	var warnings []string
+	warningCodes := collectReconcileStepWarningCodes(res)
 	if s.secrets != nil {
 		if _, saveErr := s.saveDeployedArtifactLocked(ctx, actor, ip, inst.ID, pending.mode, pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil {
 			if s.logger != nil {
 				s.logger.Warn("failed to persist encrypted deployed proxy artifact", "instance_id", inst.ID, "mode", pending.mode, "error", saveErr)
 			}
 			warnings = append(warnings, fmt.Sprintf("已应用配置，但已部署记录保存失败（旧引用已清空，后续按设备订阅拉取将自动按哈希补建）：%v", saveErr))
+			warningCodes = append(warningCodes, reconcile.StepWarning{
+				Code: WarnDeployedArtifactSaveFailed,
+				Params: map[string]any{
+					"error": redact.TextWithKey(s.redactKey, saveErr.Error()),
+				},
+			})
 		}
 	}
+	s.recordApplyWarningsBestEffort(ctx, inst.ID, warningCodes)
 	s.markInstanceApplied(inst.ID)
 	return &ApplyResponse{
 		PlanID:            pending.id,
@@ -223,7 +232,7 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 		Success:           res == nil || res.Success,
 		AfterConfigSHA256: pending.afterConfigSHA,
 		Warnings:          warnings,
-		WarningCodes:      collectReconcileStepWarningCodes(res),
+		WarningCodes:      warningCodes,
 		ReconcileResult:   res,
 	}, nil
 }
@@ -398,17 +407,18 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 	skipReason string,
 	planErrStr string,
 	applyErrStr string,
+	warningCodes []reconcile.StepWarning,
 ) {
 	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
-		return "", false, false, false, "", err.Error(), ""
+		return "", false, false, false, "", err.Error(), "", nil
 	}
 	instSettings, err := s.getInstanceSettings(s.app, inst.ID)
 	if err != nil {
-		return "", false, false, false, "", err.Error(), ""
+		return "", false, false, false, "", err.Error(), "", nil
 	}
 	if instSettings.ProxyMode != ProxyModeFull || s.mihomoConfig == nil {
-		return "", false, false, false, "", "", ""
+		return "", false, false, false, "", "", "", nil
 	}
 
 	lock := s.instanceLock(inst.ID)
@@ -418,24 +428,24 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 	// 持锁后重读设置，防止在等锁期间已切出 full 模式或更新了基线哈希。
 	instSettings, err = s.getInstanceSettings(s.app, inst.ID)
 	if err != nil {
-		return "", false, false, false, "", err.Error(), ""
+		return "", false, false, false, "", err.Error(), "", nil
 	}
 	if instSettings.ProxyMode != ProxyModeFull {
-		return "", false, false, false, "", "", ""
+		return "", false, false, false, "", "", "", nil
 	}
 
 	pending, err := s.buildPendingApplyPlanLocked(ctx, inst.ID)
 	if err != nil {
-		return "", false, false, false, "", err.Error(), ""
+		return "", false, false, false, "", err.Error(), "", nil
 	}
 	if pending.preview.Noop {
-		return pending.id, false, false, false, "", "", ""
+		return pending.id, false, false, false, "", "", "", nil
 	}
 
 	if !autoApplyOwned {
 		s.markInstanceModelChanged(inst.ID)
 		s.storePendingPlan(pending)
-		return pending.id, true, false, false, "", "", ""
+		return pending.id, true, false, false, "", "", "", nil
 	}
 
 	// 检查是否满足自动应用条件：
@@ -446,7 +456,7 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 	if lastApplied == "" || lastApplied != pending.beforeConfigSHA {
 		s.markInstanceModelChanged(inst.ID)
 		s.storePendingPlan(pending)
-		return pending.id, true, false, true, "config_modified_externally", "", ""
+		return pending.id, true, false, true, "config_modified_externally", "", "", nil
 	}
 	desiredProvSHAs := make(map[string]string, len(pending.desiredProviderFiles))
 	for k, v := range pending.desiredProviderFiles {
@@ -455,13 +465,13 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 	if !equalStringMaps(pending.beforeProviderSHAs, desiredProvSHAs) {
 		s.markInstanceModelChanged(inst.ID)
 		s.storePendingPlan(pending)
-		return pending.id, true, false, true, "pending_unconfirmed_proxy_changes", "", ""
+		return pending.id, true, false, true, "pending_unconfirmed_proxy_changes", "", "", nil
 	}
 	curCfg, _, _, _, rErr := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.ID)
 	if rErr != nil || !onlyOwnerDirectRulesChanged(curCfg, pending.newConfigBytes, owner) {
 		s.markInstanceModelChanged(inst.ID)
 		s.storePendingPlan(pending)
-		return pending.id, true, false, true, "pending_unconfirmed_proxy_changes", "", ""
+		return pending.id, true, false, true, "pending_unconfirmed_proxy_changes", "", "", nil
 	}
 
 	spec := pending.toConfigApplySpec(
@@ -469,17 +479,28 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 		"proxy.owned.auto_apply",
 		map[string]any{"owner": owner, "auto_applied": true},
 	)
-	if _, aErr := s.mihomoConfig.ExecuteProxyFull(ctx, actor, "127.0.0.1", spec); aErr != nil {
+	execRes, aErr := s.mihomoConfig.ExecuteProxyFull(ctx, actor, "127.0.0.1", spec)
+	if aErr != nil {
 		s.storePendingPlan(pending)
-		return pending.id, true, false, false, "", "", aErr.Error()
+		return pending.id, true, false, false, "", "", aErr.Error(), collectReconcileStepWarningCodes(execRes)
 	}
+	stepWarns := collectReconcileStepWarningCodes(execRes)
 	if s.secrets != nil {
-		if _, saveErr := s.saveDeployedArtifactLocked(ctx, actor, "127.0.0.1", inst.ID, "owned_auto_apply", pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil && s.logger != nil {
-			s.logger.Warn("failed to persist deployed artifact after owned auto-apply", "instance_id", inst.ID, "error", saveErr)
+		if _, saveErr := s.saveDeployedArtifactLocked(ctx, actor, "127.0.0.1", inst.ID, "owned_auto_apply", pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("failed to persist deployed artifact after owned auto-apply", "instance_id", inst.ID, "error", saveErr)
+			}
+			stepWarns = append(stepWarns, reconcile.StepWarning{
+				Code: WarnDeployedArtifactSaveFailed,
+				Params: map[string]any{
+					"error": redact.TextWithKey(s.redactKey, saveErr.Error()),
+				},
+			})
 		}
 	}
+	s.recordApplyWarningsBestEffort(ctx, inst.ID, stepWarns)
 	s.markInstanceApplied(inst.ID)
-	return pending.id, false, true, false, "", "", ""
+	return pending.id, false, true, false, "", "", "", stepWarns
 }
 
 // -----------------------------------------------------------------------------

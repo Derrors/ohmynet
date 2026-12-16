@@ -383,7 +383,7 @@ func (s *Service) cleanupDeployedArtifactSecrets(ctx context.Context, actor, ip,
 
 // LoadOrBackfillDeployedArtifact 加载实例的加密已部署记录（A3）：
 //   - 若已存在 deployed_ref：从密钥库解密返回，并检测磁盘 config.yaml 是否存在外部漂移；
-//   - 若缺失 deployed_ref（例如从 M4a 升级的实例）：若当前磁盘 config.yaml 哈希等于 last_proxy_apply_sha256，
+//   - 若缺失 deployed_ref（例如旧版升级的实例）：若当前磁盘 config.yaml 哈希等于 last_apply_sha256，
 //     从现有文件补建加密记录并写审计（proxy.deployed_artifact.backfill）；否则返回 ErrDeployedArtifactMissing。
 func (s *Service) LoadOrBackfillDeployedArtifact(ctx context.Context, instanceID string) (art *DeployedArtifact, drifted bool, err error) {
 	inst, err := s.getInstance(ctx, instanceID)

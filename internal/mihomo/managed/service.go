@@ -51,7 +51,7 @@ type ServiceConfig struct {
 	Now        func() time.Time
 	// RedactKey 为安装级脱敏 HMAC 密钥（由组合根从 MasterKey 派生后注入，未注入时由 core/redact 回退进程随机密钥）。
 	RedactKey []byte
-	// ProxyState 可选在构造时传入，或在组合根装配完 proxy 服务后通过 SetProxyStateBridge 注入（必需依赖）。
+	// ProxyState 为必需依赖：可在构造时传入，或在组合根装配完 proxy 服务后通过 SetProxyStateBridge 注入；缺失时校验返回 ErrDependencyMissing。
 	ProxyState ProxyStateBridge
 }
 

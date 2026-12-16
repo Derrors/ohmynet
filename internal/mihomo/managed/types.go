@@ -74,6 +74,7 @@ const (
 	WarnSelectorQueryFailed       = "mihomo.selector_query_failed"
 	WarnSelectorOptionMissing     = "mihomo.selector_option_missing"
 	WarnSelectorRestoreFailed     = "mihomo.selector_restore_failed"
+	WarnProxyApplyStateReadFailed = "mihomo.proxy_apply_state_read_failed"
 	WarnProxyApplyStateSaveFailed = "mihomo.proxy_apply_state_save_failed"
 
 	ErrCodeVerifyMissingDirectRules   = "mihomo.verify_missing_direct_rules"

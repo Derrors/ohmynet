@@ -122,6 +122,8 @@ func TestMihomoHTTPRejectsLegacyProxyFieldsWith400(t *testing.T) {
 		value any
 	}{
 		{"proxy_mode", "full"},
+		{"Proxy_Mode", "full"},
+		{"AUTO_APPLY_SUBSCRIPTIONS", true},
 		{"auto_apply_subscriptions", false},
 		{"speedtest_url", "http://example.com/204"},
 		{"last_proxy_apply_sha256", "abc123"},
@@ -211,5 +213,22 @@ func TestMihomoUpdateInstanceRollsBackWhenInTxHookFails(t *testing.T) {
 	if rec.GetString("name") != "tx-inst" || rec.GetString("config_path") != "/tmp/old-config.yaml" || !rec.GetBool("manage_config") {
 		t.Fatalf("instance was not rolled back: name=%q config_path=%q manage_config=%v",
 			rec.GetString("name"), rec.GetString("config_path"), rec.GetBool("manage_config"))
+	}
+}
+
+// TestMihomoGetInstanceInTxRequiresTxApp 验证 GetInstanceInTx 传入 nil txApp 时返回错误，不静默回退到非事务读取。
+func TestMihomoGetInstanceInTxRequiresTxApp(t *testing.T) {
+	ctx := context.Background()
+	_, mihomoSvc, _, _ := setupMihomoHTTPTest(t)
+
+	created, err := mihomoSvc.CreateInstance(ctx, "admin", "127.0.0.1", mihomo.InstanceInput{
+		Name:          "tx-required",
+		ControllerURL: "http://127.0.0.1:9090",
+	})
+	if err != nil {
+		t.Fatalf("CreateInstance: %v", err)
+	}
+	if _, err := mihomoSvc.GetInstanceInTx(ctx, nil, created.ID); !errors.Is(err, mihomo.ErrInvalidInput) {
+		t.Fatalf("GetInstanceInTx(nil) = %v, want ErrInvalidInput", err)
 	}
 }

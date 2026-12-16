@@ -100,6 +100,9 @@ type ExecuteOptions struct {
 	NoRollback bool
 	// SkipRollbackWhen 若非空且在执行失败后返回 true，则跳过逆序回滚；返回 false 时按默认策略逆序回滚。
 	SkipRollbackWhen func() bool
+	// PreStepWarnings 为指定步骤索引预置结构化告警（如 OpNoop 在前置校验阶段产生的告警），
+	// 确保返回结果与 Executor 写入的 reconcile.execute 审计记录均包含该告警。
+	PreStepWarnings map[int][]StepWarning
 }
 
 // Execute 校验并按顺序执行 Plan 中的每一步变更。
@@ -153,6 +156,17 @@ func (e *Executor) ExecuteWithOptions(ctx context.Context, actor string, p *Plan
 			break
 		}
 
+		if len(opts.PreStepWarnings) > 0 {
+			if preWarns := opts.PreStepWarnings[i]; len(preWarns) > 0 {
+				for _, w := range preWarns {
+					res.Steps[i].WarningCodes = append(res.Steps[i].WarningCodes, StepWarning{
+						Code:   w.Code,
+						Params: sanitizeParams(w.Params),
+					})
+				}
+			}
+		}
+
 		if c.Op == OpNoop {
 			res.Steps[i].Status = StatusApplied
 			continue
@@ -164,7 +178,7 @@ func (e *Executor) ExecuteWithOptions(ctx context.Context, actor string, p *Plan
 			if errors.Is(err, ErrStepSkipped) {
 				res.Steps[i].Status = StatusSkipped
 				res.Steps[i].Warnings = rec.warnings
-				res.Steps[i].WarningCodes = rec.warningCodes
+				res.Steps[i].WarningCodes = append(res.Steps[i].WarningCodes, rec.warningCodes...)
 				res.Steps[i].Detail = rec.detail
 				continue
 			}
@@ -175,7 +189,7 @@ func (e *Executor) ExecuteWithOptions(ctx context.Context, actor string, p *Plan
 				res.Steps[i].ErrorParams = params
 			}
 			res.Steps[i].Warnings = rec.warnings
-			res.Steps[i].WarningCodes = rec.warningCodes
+			res.Steps[i].WarningCodes = append(res.Steps[i].WarningCodes, rec.warningCodes...)
 			res.Steps[i].Detail = rec.detail
 			failedIdx = i
 			execErr = fmt.Errorf("apply step %d (%s/%s): %w", i, c.Module, c.Target, err)
@@ -184,7 +198,7 @@ func (e *Executor) ExecuteWithOptions(ctx context.Context, actor string, p *Plan
 
 		res.Steps[i].Status = StatusApplied
 		res.Steps[i].Warnings = rec.warnings
-		res.Steps[i].WarningCodes = rec.warningCodes
+		res.Steps[i].WarningCodes = append(res.Steps[i].WarningCodes, rec.warningCodes...)
 		res.Steps[i].Detail = rec.detail
 		appliedIndices = append(appliedIndices, i)
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
@@ -43,12 +44,22 @@ func bindInstanceInput(e *core.RequestEvent) (InstanceInput, error) {
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
 		return in, fmt.Errorf("%w: invalid request body", ErrInvalidInput)
 	}
-	var rejected []string
+	rejectedSet := make(map[string]struct{}, len(rejectedProxyInstanceFields))
 	for _, key := range rejectedProxyInstanceFields {
-		if _, exists := fields[key]; exists {
-			rejected = append(rejected, key)
+		rejectedSet[strings.ToLower(key)] = struct{}{}
+	}
+	var rejected []string
+	seenRejected := make(map[string]struct{})
+	for rawKey := range fields {
+		lower := strings.ToLower(rawKey)
+		if _, exists := rejectedSet[lower]; exists {
+			if _, dup := seenRejected[lower]; !dup {
+				seenRejected[lower] = struct{}{}
+				rejected = append(rejected, lower)
+			}
 		}
 	}
+	sort.Strings(rejected)
 	if len(rejected) > 0 {
 		return in, fmt.Errorf(
 			"%w: field(s) %s are managed by proxy instance settings; use /api/proxy/instances/{id}/mode or /api/proxy/instances/{id}/settings instead",

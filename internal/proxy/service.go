@@ -98,12 +98,22 @@ type MihomoConfigBridge interface {
 	ListUnknownProviderFiles(ctx context.Context, instanceID string, desiredFiles map[string]bool) ([]string, error)
 }
 
-// ProxyApplyState 持久化在 proxy_instance_settings.last_apply_state 字段中（节点数基线 / 托管文件清单 / 已部署记录引用）。
+// WarnDeployedArtifactSaveFailed 表示已应用配置，但加密已部署记录保存失败（后续可按哈希补建或重新应用刷新）。
+const WarnDeployedArtifactSaveFailed = "proxy.deployed_artifact_save_failed"
+
+// ProxyApplyState 持久化在 proxy_instance_settings.last_apply_state 字段中（节点数基线 / 托管文件清单 / 已部署记录引用 / 最近一次应用告警）。
 type ProxyApplyState struct {
-	ManagedProviderFiles []string       `json:"managed_provider_files,omitempty"`
-	ProviderNodeCounts   map[string]int `json:"provider_node_counts,omitempty"`
-	DeployedRef          string         `json:"deployed_ref,omitempty"`
-	DeployedAt           string         `json:"deployed_at,omitempty"`
+	ManagedProviderFiles []string                `json:"managed_provider_files,omitempty"`
+	ProviderNodeCounts   map[string]int          `json:"provider_node_counts,omitempty"`
+	DeployedRef          string                  `json:"deployed_ref,omitempty"`
+	DeployedAt           string                  `json:"deployed_at,omitempty"`
+	LastApplyWarnings    []reconcile.StepWarning `json:"last_apply_warnings,omitempty"`
+	LastApplyWarningsAt  string                  `json:"last_apply_warnings_at,omitempty"`
+}
+
+type applyWarningsEntry struct {
+	warnings []reconcile.StepWarning
+	at       string
 }
 
 // ServiceConfig 配置 proxy 模块服务。
@@ -145,20 +155,27 @@ type Service struct {
 	planTTL             time.Duration
 	now                 func() time.Time
 
-	console                      *consoleState
-	subLimit                     *subFailRateLimiter
-	subLocalWarn                 *netx.PeerWarnDeduper
-	subCache                     *deviceSubCache
-	subPanic                     func()              // 仅供内部单测注入 /sub/ handler panic 验证脱敏恢复
-	beforeSaveDeployedHook       func(instID string) // 仅供内部单测注入 Apply 与自动应用交错同步点
-	beforeSubFetchUpdate         func(subID string)  // 仅供内部单测在拉取统计定向 UPDATE 前注入并发轮换/停用
-	beforeApplySettingsTxHook    func(instID string) // 仅供并发测试在 ApplyInstanceSettings 持锁后进入事务前注入同步点
-	beforeAdvanceApplySHAHook    func(instID string) // 仅供并发测试在 AdvanceProxyApplySHA 进入事务前注入同步点
+	console                       *consoleState
+	subLimit                      *subFailRateLimiter
+	subLocalWarn                  *netx.PeerWarnDeduper
+	subCache                      *deviceSubCache
+	subPanic                      func()              // 仅供内部单测注入 /sub/ handler panic 验证脱敏恢复
+	beforeSaveDeployedHook        func(instID string) // 仅供内部单测注入 Apply 与自动应用交错同步点
+	beforeSubFetchUpdate          func(subID string)  // 仅供内部单测在拉取统计定向 UPDATE 前注入并发轮换/停用
+	beforeApplySettingsTxHook     func(instID string) // 仅供并发测试在 ApplyInstanceSettings 持锁后进入事务前注入同步点
+	beforeAdvanceApplySHAHook     func(instID string) // 仅供并发测试在 AdvanceProxyApplySHA 进入事务前注入同步点
 	beforeSaveFullApplyStateHook  func(instID string) // 仅供并发测试在 SaveProxyFullApplyState 进入事务前注入同步点
 	beforeImportRoundTripSaveHook func(instID string) // 仅供并发测试在导入往返结果写回前注入同步点
+	onInstanceLockContendedHook   func(instID string) // 仅供并发测试观察第二个调用方在实例锁上进入等待
 
 	instLocksMu sync.Mutex
 	instLocks   map[string]*sync.Mutex
+
+	applyWarningsMu sync.RWMutex
+	applyWarnings   map[string]applyWarningsEntry
+
+	orphanDeployedRefsMu sync.Mutex
+	orphanDeployedRefs   map[string][]string
 
 	pendingCleanupMu sync.Mutex
 
@@ -223,6 +240,8 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		subLocalWarn:        netx.NewPeerWarnDeduper(subLocalWarnWindow, subLocalWarnMaxKeys),
 		subCache:            newDeviceSubCache(deviceSubCacheMaxEntries, deviceSubCacheMaxBytes),
 		instLocks:           make(map[string]*sync.Mutex),
+		applyWarnings:       make(map[string]applyWarningsEntry),
+		orphanDeployedRefs:  make(map[string][]string),
 		dirtyInst:           make(map[string]bool),
 		cleanKnown:          make(map[string]bool),
 		plans: planstore.New(planstore.Config[*pendingProxyPlan]{
@@ -238,23 +257,25 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 
 // InstanceProxyStatus 汇总单个 mihomo 实例的代理接管状态（供实例接管页、控制台与 Exposure 页展示）。
 type InstanceProxyStatus struct {
-	InstanceID             string       `json:"instance_id"`
-	InstanceName           string       `json:"instance_name"`
-	ManageConfig           bool         `json:"manage_config"`
-	ProxyMode              string       `json:"proxy_mode"`
-	AutoApplySubscriptions bool         `json:"auto_apply_subscriptions"`
-	SpeedtestURL           string       `json:"speedtest_url,omitempty"`
-	EffectiveSpeedtestURL  string       `json:"effective_speedtest_url"`
-	LastProxyApplySHA256   string       `json:"last_proxy_apply_sha256,omitempty"`
-	CurrentConfigSHA256    string       `json:"current_config_sha256,omitempty"`
-	ExternallyModified     bool         `json:"externally_modified"`
-	CanEnableFull          bool         `json:"can_enable_full"`
-	LatestImportID         string       `json:"latest_import_id,omitempty"`
-	LatestImportAt         string       `json:"latest_import_at,omitempty"`
-	LatestRoundTripOK      bool         `json:"latest_round_trip_ok"`
-	Counts                 ImportCounts `json:"counts"`
-	HasPendingChanges      bool         `json:"has_pending_changes"`
-	PendingError           string       `json:"pending_error,omitempty"`
+	InstanceID             string                  `json:"instance_id"`
+	InstanceName           string                  `json:"instance_name"`
+	ManageConfig           bool                    `json:"manage_config"`
+	ProxyMode              string                  `json:"proxy_mode"`
+	AutoApplySubscriptions bool                    `json:"auto_apply_subscriptions"`
+	SpeedtestURL           string                  `json:"speedtest_url,omitempty"`
+	EffectiveSpeedtestURL  string                  `json:"effective_speedtest_url"`
+	LastProxyApplySHA256   string                  `json:"last_proxy_apply_sha256,omitempty"`
+	CurrentConfigSHA256    string                  `json:"current_config_sha256,omitempty"`
+	ExternallyModified     bool                    `json:"externally_modified"`
+	CanEnableFull          bool                    `json:"can_enable_full"`
+	LatestImportID         string                  `json:"latest_import_id,omitempty"`
+	LatestImportAt         string                  `json:"latest_import_at,omitempty"`
+	LatestRoundTripOK      bool                    `json:"latest_round_trip_ok"`
+	Counts                 ImportCounts            `json:"counts"`
+	HasPendingChanges      bool                    `json:"has_pending_changes"`
+	PendingError           string                  `json:"pending_error,omitempty"`
+	LastApplyWarnings      []reconcile.StepWarning `json:"last_apply_warnings,omitempty"`
+	LastApplyWarningsAt    string                  `json:"last_apply_warnings_at,omitempty"`
 }
 
 // GetInstanceStatus 查询实例当前的代理配置接管状态（只读）。
@@ -282,6 +303,14 @@ func (s *Service) GetInstanceStatus(ctx context.Context, instanceID string) (*In
 		SpeedtestURL:           speedtestURL,
 		EffectiveSpeedtestURL:  effectiveSpeedtestURL,
 		LastProxyApplySHA256:   instSettings.LastApplySHA256,
+		LastApplyWarnings:      cloneStepWarnings(instSettings.LastApplyState.LastApplyWarnings),
+		LastApplyWarningsAt:    strings.TrimSpace(instSettings.LastApplyState.LastApplyWarningsAt),
+	}
+	if len(st.LastApplyWarnings) == 0 {
+		if memWarns, memAt := s.getMemoryApplyWarnings(inst.ID); len(memWarns) > 0 {
+			st.LastApplyWarnings = memWarns
+			st.LastApplyWarningsAt = memAt
+		}
 	}
 
 	var (
@@ -369,7 +398,7 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 		return nil, err
 	}
 	lock := s.instanceLock(inst.ID)
-	lock.Lock()
+	s.acquireInstanceLock(inst.ID, lock)
 
 	inst, err = s.getInstance(ctx, inst.ID)
 	if err != nil {
@@ -516,7 +545,7 @@ func (s *Service) ApplyInstanceSettings(ctx context.Context, actor, ip, instance
 	}
 
 	lock := s.instanceLock(inst.ID)
-	lock.Lock()
+	s.acquireInstanceLock(inst.ID, lock)
 
 	if s.beforeApplySettingsTxHook != nil {
 		s.beforeApplySettingsTxHook(inst.ID)
@@ -1020,6 +1049,15 @@ func (s *Service) instanceLock(instanceID string) *sync.Mutex {
 		s.instLocks[instanceID] = m
 	}
 	return m
+}
+
+func (s *Service) acquireInstanceLock(instanceID string, lock *sync.Mutex) {
+	if !lock.TryLock() {
+		if h := s.onInstanceLockContendedHook; h != nil {
+			h(instanceID)
+		}
+		lock.Lock()
+	}
 }
 
 func normalizeProxyMode(raw string) string {

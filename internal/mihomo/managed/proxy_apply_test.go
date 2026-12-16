@@ -115,11 +115,13 @@ func (f *recordingFS) AtomicWritePreserveMode(path string, data []byte, mode os.
 }
 
 type fakeProxyStateBridge struct {
-	mu      sync.Mutex
-	states  map[string]managed.ProxyInstanceState
-	getErr  error
-	advErr  error
-	saveErr error
+	mu         sync.Mutex
+	states     map[string]managed.ProxyInstanceState
+	lastWarns  map[string][]reconcile.StepWarning
+	getErr     error
+	advErr     error
+	saveErr    error
+	recordWErr error
 }
 
 func newFakeProxyStateBridge() *fakeProxyStateBridge {
@@ -167,7 +169,7 @@ func (f *fakeProxyStateBridge) AdvanceProxyApplySHA(_ context.Context, instanceI
 	return nil
 }
 
-func (f *fakeProxyStateBridge) SaveProxyFullApplyState(_ context.Context, instanceID, _ string, afterSHA string, nextState *managed.ProxyApplyState) error {
+func (f *fakeProxyStateBridge) SaveProxyFullApplyState(_ context.Context, instanceID, afterSHA string, nextState *managed.ProxyApplyState) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.saveErr != nil {
@@ -185,6 +187,23 @@ func (f *fakeProxyStateBridge) SaveProxyFullApplyState(_ context.Context, instan
 		st.LastApplyState = merged
 	}
 	f.states[instanceID] = st
+	return nil
+}
+
+func (f *fakeProxyStateBridge) RecordApplyWarnings(_ context.Context, instanceID string, warnings []reconcile.StepWarning) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.recordWErr != nil {
+		return f.recordWErr
+	}
+	if f.lastWarns == nil {
+		f.lastWarns = make(map[string][]reconcile.StepWarning)
+	}
+	if len(warnings) == 0 {
+		delete(f.lastWarns, instanceID)
+	} else {
+		f.lastWarns[instanceID] = append([]reconcile.StepWarning(nil), warnings...)
+	}
 	return nil
 }
 

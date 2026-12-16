@@ -6,10 +6,19 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
 func hasStepWarningCode(res *reconcile.Result, code string) bool {
@@ -152,6 +161,168 @@ func TestManagedApplyStateSaveFailureReturnsStructuredWarning(t *testing.T) {
 		}
 		if !hasStepWarningCode(res, managed.WarnProxyApplyStateSaveFailed) {
 			t.Fatalf("expected structured warning %q on managed block advance SHA failure, got steps=%+v", managed.WarnProxyApplyStateSaveFailed, res.Steps)
+		}
+	})
+
+	t.Run("noop_read_failure_uses_distinct_code_and_reaches_executor_audit", func(t *testing.T) {
+		rootDir := t.TempDir()
+		app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
+		auditSvc := audit.NewService(app, nil)
+		mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: rootDir, UseExplicitEnv: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		secSvc, err := secret.NewService(app, mk, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		secMeta, err := secSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+			Name:  "mihomo-audit-sec",
+			Kind:  secret.KindMihomo,
+			Value: "ctrl-secret",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapSvc := snapshot.NewServiceWithKey(app, mk)
+		recExec := reconcile.NewExecutor(auditSvc)
+		cfgDir := filepath.Join(rootDir, "mihomo")
+		if err := os.MkdirAll(cfgDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(cfgDir, "config.yaml")
+		origCfg := []byte("mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n")
+		if err := os.WriteFile(cfgPath, origCfg, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		instCol, _ := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
+		inst := core.NewRecord(instCol)
+		inst.Set("name", "audit-mihomo")
+		inst.Set("controller_url", "http://127.0.0.1:9090")
+		inst.Set("secret", secMeta.ID)
+		inst.Set("config_path", cfgPath)
+		inst.Set("manage_config", true)
+		inst.Set("enabled", true)
+		if err := app.Save(inst); err != nil {
+			t.Fatal(err)
+		}
+		proxyState := newFakeProxyStateBridge()
+		proxyState.getErr = errors.New("simulated db read failure on noop")
+		svc, err := managed.NewService(managed.ServiceConfig{
+			App:        app,
+			Secrets:    secSvc,
+			Snapshots:  snapSvc,
+			Audit:      auditSvc,
+			Reconciler: recExec,
+			ProxyState: proxyState,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := svc.ExecuteProxyFull(ctx, "admin", "127.0.0.1", managed.ProxyFullApplySpec{
+			InstanceID:             inst.Id,
+			ExpectedConfigSHA256:   managed.SHA256Hex(origCfg),
+			ExpectedProviderSHA256: map[string]string{},
+			NewConfigBytes:         origCfg,
+			DesiredProviderFiles:   map[string][]byte{},
+			ExpectedRuleCount:      1,
+		})
+		if err != nil {
+			t.Fatalf("ExecuteProxyFull noop: %v", err)
+		}
+		const wantReadCode = "mihomo.proxy_apply_state_read_failed"
+		if !hasStepWarningCode(res, wantReadCode) {
+			t.Fatalf("expected distinct warning code %q on noop read failure, got steps=%+v", wantReadCode, res.Steps)
+		}
+		// 确认 executor 写入的 reconcile.execute 审计记录也包含该告警码。
+		auditRecs, err := app.FindAllRecords(collections.CollectionAuditLogs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundInExecAudit := false
+		for _, rec := range auditRecs {
+			if rec.GetString("action") == audit.ActionReconcileExecute && strings.Contains(rec.GetString("detail"), wantReadCode) {
+				foundInExecAudit = true
+				break
+			}
+		}
+		if !foundInExecAudit {
+			t.Fatalf("expected reconcile.execute audit record to contain warning code %q", wantReadCode)
+		}
+	})
+
+	t.Run("owner_sync_auto_apply_owned_propagates_apply_warning", func(t *testing.T) {
+		app, svc, _, proxyState, instID, cfgPath, _ := setupProxyManagedTestEnvWithState(t, handler)
+		baseYAML := "mixed-port: 7890\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - '*.lan'\nrules:\n  - MATCH,DIRECT\n"
+		if err := os.WriteFile(cfgPath, []byte(baseYAML), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		instRec, err := app.FindRecordById(collections.CollectionMihomoInstances, instID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		instRec.Set("auto_apply_owned", true)
+		if err := app.Save(instRec); err != nil {
+			t.Fatal(err)
+		}
+		proxyState.setState(instID, managed.ProxyInstanceState{
+			ProxyMode:       "full",
+			LastApplySHA256: managed.SHA256Hex([]byte(baseYAML)),
+		})
+		proxyState.advErr = errors.New("simulated advance sha failure in owner sync")
+
+		syncRes, err := svc.OwnerSync(ctx, "system:exposure", "exposure:e1", []managed.OwnerEntrySpec{
+			{Kind: managed.KindFakeIPFilter, Value: "app.example.com", Note: "test"},
+		})
+		if err != nil {
+			t.Fatalf("OwnerSync: %v", err)
+		}
+		if len(syncRes.Instances) != 1 || !syncRes.Instances[0].AutoApplied {
+			t.Fatalf("expected auto-applied instance result, got %+v", syncRes)
+		}
+		foundWarn := false
+		for _, w := range syncRes.Instances[0].Warnings {
+			if w.Code == managed.WarnProxyApplyStateSaveFailed {
+				foundWarn = true
+				break
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected OwnerSync auto_apply_owned result to include warning %q, got warnings=%+v", managed.WarnProxyApplyStateSaveFailed, syncRes.Instances[0].Warnings)
+		}
+		// 校验后台自动应用告警已通过 RecordApplyWarnings 持久化至 proxy 状态。
+		proxyState.mu.Lock()
+		persistedWarns := append([]reconcile.StepWarning(nil), proxyState.lastWarns[instID]...)
+		proxyState.mu.Unlock()
+		foundPersisted := false
+		for _, w := range persistedWarns {
+			if w.Code == managed.WarnProxyApplyStateSaveFailed {
+				foundPersisted = true
+				break
+			}
+		}
+		if !foundPersisted {
+			t.Fatalf("expected OwnerSync auto_apply_owned to persist warning %q via RecordApplyWarnings, got %+v", managed.WarnProxyApplyStateSaveFailed, persistedWarns)
+		}
+
+		// 下一次无告警的自动应用成功后，历史告警必须被清除。
+		proxyState.advErr = nil
+		syncRes2, err := svc.OwnerSync(ctx, "system:exposure", "exposure:e1", []managed.OwnerEntrySpec{
+			{Kind: managed.KindFakeIPFilter, Value: "app.example.com", Note: "test"},
+			{Kind: managed.KindFakeIPFilter, Value: "app2.example.com", Note: "test2"},
+		})
+		if err != nil {
+			t.Fatalf("second OwnerSync: %v", err)
+		}
+		if len(syncRes2.Instances) != 1 || !syncRes2.Instances[0].AutoApplied {
+			t.Fatalf("expected second OwnerSync auto-applied, got %+v", syncRes2)
+		}
+		proxyState.mu.Lock()
+		remainingWarns := len(proxyState.lastWarns[instID])
+		proxyState.mu.Unlock()
+		if remainingWarns != 0 {
+			t.Fatalf("expected clean auto-apply to clear persisted warnings, got %d remaining", remainingWarns)
 		}
 	})
 }

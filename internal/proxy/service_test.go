@@ -90,6 +90,7 @@ type stubConfigBridge struct {
 	readFullCalls  int
 	readSHACalls   int
 	failApplyErr   error
+	stepWarnings   []reconcile.StepWarning
 }
 
 func (b *stubConfigBridge) shaHex(raw []byte) string {
@@ -250,13 +251,20 @@ func (b *stubConfigBridge) ExecuteProxyFull(_ context.Context, _ string, _ strin
 				nodeCounts[fn] = len(parsed.Nodes)
 			}
 		}
-		_ = b.proxySvc.SaveProxyFullApplyState(context.Background(), spec.InstanceID, spec.ExpectedConfigSHA256, b.shaHex(spec.NewConfigBytes), &proxy.ProxyApplyState{
+		_ = b.proxySvc.SaveProxyFullApplyState(context.Background(), spec.InstanceID, b.shaHex(spec.NewConfigBytes), &proxy.ProxyApplyState{
 			ManagedProviderFiles: managedFiles,
 			ProviderNodeCounts:   nodeCounts,
 		})
 	}
 	b.applyCount++
-	return &reconcile.Result{PlanID: spec.PlanID, Success: true}, nil
+	res := &reconcile.Result{PlanID: spec.PlanID, Success: true}
+	if len(b.stepWarnings) > 0 {
+		res.Steps = []reconcile.StepResult{{
+			Status:       reconcile.StatusApplied,
+			WarningCodes: append([]reconcile.StepWarning(nil), b.stepWarnings...),
+		}}
+	}
+	return res, nil
 }
 
 func (b *stubConfigBridge) ListUnknownProviderFiles(_ context.Context, _ string, _ map[string]bool) ([]string, error) {

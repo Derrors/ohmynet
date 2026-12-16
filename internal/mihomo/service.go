@@ -301,11 +301,10 @@ func (s *Service) GetInstance(ctx context.Context, id string) (*InstanceDTO, err
 // GetInstanceInTx 在调用方持有的数据库事务内按 ID 读取单个 mihomo 实例元数据，
 // 供其他模块在同事务内一致性地检查实例状态而不直接查询 mihomo_instances 表。
 func (s *Service) GetInstanceInTx(_ context.Context, txApp core.App, id string) (*InstanceDTO, error) {
-	qApp := txApp
-	if qApp == nil {
-		qApp = s.app
+	if txApp == nil {
+		return nil, fmt.Errorf("%w: txApp is required", ErrInvalidInput)
 	}
-	rec, err := qApp.FindRecordById(collections.CollectionMihomoInstances, id)
+	rec, err := txApp.FindRecordById(collections.CollectionMihomoInstances, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound

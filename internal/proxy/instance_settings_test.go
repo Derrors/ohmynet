@@ -3,14 +3,18 @@ package proxy_test
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/collections"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/proxy"
 
@@ -61,10 +65,10 @@ func importAndEnableFull(t *testing.T, h *testProxyHarness) {
 	}
 }
 
-// TestProxyInstanceSettingsDefaultsAndConcurrentFirstCreate 验证：
+// TestProxyInstanceSettingsDefaultsAndSerializedFirstCreate 验证：
 // 1. proxy_instance_settings 记录不存在时按默认值（off、false、空）返回；
-// 2. 多个并发首次写入同时触发创建记录时依赖唯一索引与事务安全收敛，不报错也不丢更新。
-func TestProxyInstanceSettingsDefaultsAndConcurrentFirstCreate(t *testing.T) {
+// 2. 多个并发首次写入经由 proxy.instanceLock 与 SQLite 单写事务串行收敛，不报错也不丢更新。
+func TestProxyInstanceSettingsDefaultsAndSerializedFirstCreate(t *testing.T) {
 	ctx := context.Background()
 	h, _ := setupInstanceSettingsTest(t)
 
@@ -116,8 +120,9 @@ func TestProxyInstanceSettingsDefaultsAndConcurrentFirstCreate(t *testing.T) {
 	}
 }
 
-// TestApplyInstanceSettingsConcurrentWithAutoApplyAndModeSwitch 使用确定性同步钩子验证：
-// ApplyInstanceSettings 持实例锁覆盖整个读改写过程，与订阅自动应用开关及接管模式切换并发执行时不丢更新。
+// TestApplyInstanceSettingsConcurrentWithAutoApplyAndModeSwitch 使用确定性锁竞争钩子验证：
+// ApplyInstanceSettings 与 SwitchProxyMode 持实例锁串行化整个读改写过程（不依赖任何 sleep 或超时阈值）；
+// 去掉实例锁时，并发模式切换会抢先落库导致设置更新失败并丢失 speedtest_url。
 func TestApplyInstanceSettingsConcurrentWithAutoApplyAndModeSwitch(t *testing.T) {
 	ctx := context.Background()
 
@@ -127,7 +132,8 @@ func TestApplyInstanceSettingsConcurrentWithAutoApplyAndModeSwitch(t *testing.T)
 
 		entered := make(chan struct{})
 		release := make(chan struct{})
-		var fired atomic.Bool
+		contended := make(chan struct{})
+		var fired, contendedOnce atomic.Bool
 		h.svc.SetBeforeApplySettingsTxHookForTest(func(instID string) {
 			if instID == h.instanceID && fired.CompareAndSwap(false, true) {
 				close(entered)
@@ -135,6 +141,12 @@ func TestApplyInstanceSettingsConcurrentWithAutoApplyAndModeSwitch(t *testing.T)
 			}
 		})
 		defer h.svc.SetBeforeApplySettingsTxHookForTest(nil)
+		h.svc.SetOnInstanceLockContendedHookForTest(func(instID string) {
+			if instID == h.instanceID && contendedOnce.CompareAndSwap(false, true) {
+				close(contended)
+			}
+		})
+		defer h.svc.SetOnInstanceLockContendedHookForTest(nil)
 
 		wantURL := "http://example.com/speed-concurrent"
 		autoOn := true
@@ -148,8 +160,8 @@ func TestApplyInstanceSettingsConcurrentWithAutoApplyAndModeSwitch(t *testing.T)
 		}()
 
 		<-entered
-		// goroutine 1 已持实例锁并停在事务写入前；此时启动 goroutine 2 开启 auto_apply_subscriptions，
-		// 应被实例锁串行阻塞而非并发覆写。
+		// goroutine 1 已持实例锁并停在事务写入前；启动 goroutine 2 开启 auto_apply_subscriptions，
+		// 必须确定性观察到 goroutine 2 进入实例锁阻塞等待（而非抢先完成）。
 		g2Done := make(chan error, 1)
 		go func() {
 			_, err := h.svc.ApplyInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.InstanceSettingsInput{
@@ -159,9 +171,11 @@ func TestApplyInstanceSettingsConcurrentWithAutoApplyAndModeSwitch(t *testing.T)
 		}()
 
 		select {
+		case <-contended:
 		case err := <-g2Done:
-			t.Fatalf("expected concurrent ApplyInstanceSettings to block on instance lock, finished early with err=%v", err)
-		case <-time.After(40 * time.Millisecond):
+			close(release)
+			<-g1Done
+			t.Fatalf("expected concurrent ApplyInstanceSettings to contend on instance lock, finished early with err=%v", err)
 		}
 
 		close(release)
@@ -181,19 +195,14 @@ func TestApplyInstanceSettingsConcurrentWithAutoApplyAndModeSwitch(t *testing.T)
 		}
 	})
 
-	t.Run("speedtest_url_concurrent_with_switch_proxy_mode_off", func(t *testing.T) {
+	t.Run("speedtest_url_and_auto_apply_concurrent_with_switch_proxy_mode_off", func(t *testing.T) {
 		h, _ := setupInstanceSettingsTest(t)
 		importAndEnableFull(t, h)
-		autoOn := true
-		if _, err := h.svc.ApplyInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.InstanceSettingsInput{
-			AutoApplySubscriptions: &autoOn,
-		}); err != nil {
-			t.Fatal(err)
-		}
 
 		entered := make(chan struct{})
 		release := make(chan struct{})
-		var fired atomic.Bool
+		contended := make(chan struct{})
+		var fired, contendedOnce atomic.Bool
 		h.svc.SetBeforeApplySettingsTxHookForTest(func(instID string) {
 			if instID == h.instanceID && fired.CompareAndSwap(false, true) {
 				close(entered)
@@ -201,12 +210,20 @@ func TestApplyInstanceSettingsConcurrentWithAutoApplyAndModeSwitch(t *testing.T)
 			}
 		})
 		defer h.svc.SetBeforeApplySettingsTxHookForTest(nil)
+		h.svc.SetOnInstanceLockContendedHookForTest(func(instID string) {
+			if instID == h.instanceID && contendedOnce.CompareAndSwap(false, true) {
+				close(contended)
+			}
+		})
+		defer h.svc.SetOnInstanceLockContendedHookForTest(nil)
 
 		wantURL := "http://example.com/speed-before-off"
+		autoOn := true
 		g1Done := make(chan error, 1)
 		go func() {
 			_, err := h.svc.ApplyInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.InstanceSettingsInput{
-				SpeedtestURL: &wantURL,
+				SpeedtestURL:           &wantURL,
+				AutoApplySubscriptions: &autoOn,
 			})
 			g1Done <- err
 		}()
@@ -218,11 +235,19 @@ func TestApplyInstanceSettingsConcurrentWithAutoApplyAndModeSwitch(t *testing.T)
 			g2Done <- err
 		}()
 
+		// 有实例锁时 SwitchProxyMode(off) 必须先阻塞等待 g1 写完 speedtest_url；
+		// 若去掉实例锁，SwitchProxyMode(off) 会抢先提交导致 g1 报 ErrReadOnlyMode 并丢失 speedtest_url。
+		bypassed := false
 		select {
+		case <-contended:
 		case err := <-g2Done:
-			t.Fatalf("expected SwitchProxyMode to block on instance lock, finished early with err=%v", err)
-		case <-time.After(40 * time.Millisecond):
+			bypassed = true
+			close(release)
+			g1Err := <-g1Done
+			stAfter, _ := h.svc.GetInstanceStatus(ctx, h.instanceID)
+			t.Fatalf("SwitchProxyMode bypassed instance lock (g2Err=%v, g1Err=%v, speedtest_url=%q — lost update)", err, g1Err, stAfter.SpeedtestURL)
 		}
+		_ = bypassed
 
 		close(release)
 		if err := <-g1Done; err != nil {
@@ -237,7 +262,7 @@ func TestApplyInstanceSettingsConcurrentWithAutoApplyAndModeSwitch(t *testing.T)
 			t.Fatal(err)
 		}
 		if st.ProxyMode != proxy.ProxyModeOff || st.AutoApplySubscriptions || st.SpeedtestURL != wantURL {
-			t.Fatalf("unexpected status after concurrent settings + mode off: %+v", st)
+			t.Fatalf("lost update or inconsistent status after concurrent settings + mode off: %+v", st)
 		}
 	})
 }
@@ -660,4 +685,279 @@ func TestImportRoundTripSaveDoesNotClobberConcurrentPathReset(t *testing.T) {
 			t.Fatal("expected LatestRoundTripOK=false after ABA path reset")
 		}
 	})
+}
+
+// TestPathChangeResetCleansUpOrphanDeployedArtifactSecret 验证修改 config_path 触发复位时，
+// 在事务提交后的回调中立即清理已不再被引用的 proxy-deployed-* 密钥，避免成为密钥库孤儿。
+func TestPathChangeResetCleansUpOrphanDeployedArtifactSecret(t *testing.T) {
+	ctx := context.Background()
+	h, mihomoSvc := setupInstanceSettingsTest(t)
+	h.secretSvc.RegisterRefChecker(h.svc.FindSecretReferences)
+	importAndEnableFull(t, h)
+
+	prev, err := h.svc.PreviewApply(ctx, h.instanceID)
+	if err != nil {
+		t.Fatalf("PreviewApply: %v", err)
+	}
+	if _, err := h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, prev.PlanID); err != nil {
+		t.Fatalf("ApplyPlan: %v", err)
+	}
+
+	snapBefore, err := h.svc.GetProxyInstanceState(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deployedRef := snapBefore.LastApplyState.DeployedRef
+	if deployedRef == "" {
+		t.Fatal("expected non-empty DeployedRef after full ApplyPlan")
+	}
+	if _, err := h.secretSvc.Get(ctx, deployedRef); err != nil {
+		t.Fatalf("expected deployed artifact secret %s to exist before path reset: %v", deployedRef, err)
+	}
+
+	instOrig, err := mihomoSvc.GetInstance(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPath := filepath.Join(filepath.Dir(h.configPath), "config-moved.yaml")
+	if err := os.WriteFile(newPath, []byte(instanceSettingsTestBaseYAML), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+		Name:       instOrig.Name,
+		ConfigPath: mihomo.StringOpt(newPath),
+	}); err != nil {
+		t.Fatalf("UpdateInstance(config_path): %v", err)
+	}
+
+	if _, err := h.secretSvc.Get(ctx, deployedRef); err == nil {
+		t.Fatalf("expected orphaned deployed artifact secret %s to be deleted after path reset commit", deployedRef)
+	}
+}
+
+// TestAdvanceProxyApplySHADoesNotAdvanceWhenHashChangedWhileStillFull 验证 CAS 等值检查：
+// 即使实例仍处于 full 模式，若当前 last_apply_sha256 已与 expectedBeforeSHA 不一致，绝不推进哈希。
+func TestAdvanceProxyApplySHADoesNotAdvanceWhenHashChangedWhileStillFull(t *testing.T) {
+	ctx := context.Background()
+	h, _ := setupInstanceSettingsTest(t)
+	importAndEnableFull(t, h)
+
+	stBefore, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stBefore.LastProxyApplySHA256 == "" {
+		t.Fatal("expected non-empty LastProxyApplySHA256 in full mode")
+	}
+
+	staleBefore := "1111111111111111111111111111111111111111111111111111111111111111"
+	wrongNext := "2222222222222222222222222222222222222222222222222222222222222222"
+	if err := h.svc.AdvanceProxyApplySHA(ctx, h.instanceID, staleBefore, wrongNext); err != nil {
+		t.Fatalf("AdvanceProxyApplySHA: %v", err)
+	}
+
+	stAfter, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfter.LastProxyApplySHA256 != stBefore.LastProxyApplySHA256 {
+		t.Fatalf("CAS violated while still full: got %q, want unchanged %q", stAfter.LastProxyApplySHA256, stBefore.LastProxyApplySHA256)
+	}
+}
+
+// TestSaveProxyFullApplyStateConcurrentWithMihomoReset 使用确定性同步钩子验证：
+// SaveProxyFullApplyState 进入事务前遭遇并发路径变更复位时，事务内重读发现已退出 full 模式，绝不覆盖复位结果。
+func TestSaveProxyFullApplyStateConcurrentWithMihomoReset(t *testing.T) {
+	ctx := context.Background()
+	h, mihomoSvc := setupInstanceSettingsTest(t)
+	importAndEnableFull(t, h)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var fired atomic.Bool
+	h.svc.SetBeforeSaveFullApplyStateHookForTest(func(instID string) {
+		if instID == h.instanceID && fired.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	})
+	defer h.svc.SetBeforeSaveFullApplyStateHookForTest(nil)
+
+	saveDone := make(chan error, 1)
+	go func() {
+		saveDone <- h.svc.SaveProxyFullApplyState(ctx, h.instanceID, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", &proxy.ProxyApplyState{
+			ManagedProviderFiles: []string{"src1.yaml"},
+			ProviderNodeCounts:   map[string]int{"src1.yaml": 3},
+		})
+	}()
+
+	<-entered
+
+	instOrig, err := mihomoSvc.GetInstance(ctx, h.instanceID)
+	if err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	newPath := filepath.Join(filepath.Dir(h.configPath), "config-save-race.yaml")
+	if err := os.WriteFile(newPath, []byte(instanceSettingsTestBaseYAML), 0o640); err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+		Name:       instOrig.Name,
+		ConfigPath: mihomo.StringOpt(newPath),
+	}); err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+
+	close(release)
+	if err := <-saveDone; err != nil {
+		t.Fatalf("SaveProxyFullApplyState returned unexpected error: %v", err)
+	}
+
+	snap, err := h.svc.GetProxyInstanceState(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.ProxyMode != proxy.ProxyModeOff || snap.LastApplySHA256 != "" || len(snap.LastApplyState.ManagedProviderFiles) != 0 {
+		t.Fatalf("SaveProxyFullApplyState overwrote concurrent reset state: %+v", snap)
+	}
+}
+
+// TestManagedDirectRulesAutoApplyPersistsAndClearsWarnings 验证 full 模式下托管直连规则自动应用路径：
+// ExecuteProxyFull 返回结构化告警时既回传给调用方，又持久化到 proxy 实例状态，直到下一次无告警应用成功后清除。
+func TestManagedDirectRulesAutoApplyPersistsAndClearsWarnings(t *testing.T) {
+	ctx := context.Background()
+	h, _ := setupInstanceSettingsTest(t)
+	importAndEnableFull(t, h)
+
+	// 先完成一次全量 Apply 建立基线。
+	prev0, err := h.svc.PreviewApply(ctx, h.instanceID)
+	if err != nil {
+		t.Fatalf("initial PreviewApply: %v", err)
+	}
+	if _, err := h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, prev0.PlanID); err != nil {
+		t.Fatalf("initial ApplyPlan: %v", err)
+	}
+
+	// 新增托管直连规则并在 ExecuteProxyFull 中注入状态保存告警。
+	h.bridge.mu.Lock()
+	h.bridge.directRules = []proxy.ManagedDirectRule{
+		{Value: "DOMAIN,app.example.com", OwnedBy: "exposure:e1"},
+	}
+	h.bridge.stepWarnings = []reconcile.StepWarning{
+		{Code: "mihomo.proxy_apply_state_save_failed", Params: map[string]any{"error": "simulated write err"}},
+	}
+	h.bridge.mu.Unlock()
+
+	_, hasChanges, autoApplied, skipped, _, planErr, applyErr, warns := h.svc.OnManagedDirectRulesChanged(
+		ctx, "system:exposure", h.instanceID, "exposure:e1", true,
+	)
+	if !autoApplied || hasChanges || skipped || planErr != "" || applyErr != "" {
+		t.Fatalf("unexpected OnManagedDirectRulesChanged result: hasChanges=%v autoApplied=%v skipped=%v planErr=%q applyErr=%q",
+			hasChanges, autoApplied, skipped, planErr, applyErr)
+	}
+	if len(warns) != 1 || warns[0].Code != "mihomo.proxy_apply_state_save_failed" {
+		t.Fatalf("expected warning code returned by OnManagedDirectRulesChanged, got %+v", warns)
+	}
+
+	stWarn, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stWarn.LastApplyWarnings) != 1 || stWarn.LastApplyWarnings[0].Code != "mihomo.proxy_apply_state_save_failed" || stWarn.LastApplyWarningsAt == "" {
+		t.Fatalf("expected warning persisted on instance status, got warnings=%+v at=%q", stWarn.LastApplyWarnings, stWarn.LastApplyWarningsAt)
+	}
+
+	// 下一次无告警的手动 Apply 成功后，历史告警必须清空。
+	h.bridge.mu.Lock()
+	h.bridge.stepWarnings = nil
+	h.bridge.mu.Unlock()
+	prev1, err := h.svc.PreviewApply(ctx, h.instanceID)
+	if err != nil {
+		t.Fatalf("second PreviewApply: %v", err)
+	}
+	if _, err := h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, prev1.PlanID); err != nil {
+		t.Fatalf("second ApplyPlan: %v", err)
+	}
+	stClean, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stClean.LastApplyWarnings) != 0 || stClean.LastApplyWarningsAt != "" {
+		t.Fatalf("expected clean ApplyPlan to clear persisted warnings, got warnings=%+v at=%q", stClean.LastApplyWarnings, stClean.LastApplyWarningsAt)
+	}
+}
+
+// TestSubscriptionAutoApplyWarningClassificationAndPersistence 验证订阅自动应用：
+// 1. 按告警码分别构造 reason（非状态保存失败告警不得误写成 deployed state save failed）；
+// 2. 告警持久化到实例状态，并在下一次无告警成功应用后清除。
+func TestSubscriptionAutoApplyWarningClassificationAndPersistence(t *testing.T) {
+	ctx := context.Background()
+	subBody := "proxies:\n  - {name: Sub-1, type: ss, server: 198.51.100.11, port: 443, cipher: aes-128-gcm, password: p1}\n  - {name: Sub-2, type: ss, server: 198.51.100.12, port: 443, cipher: aes-128-gcm, password: p2}\n"
+	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(subBody))
+	}))
+	defer subSrv.Close()
+
+	h, _ := setupInstanceSettingsTest(t)
+	importAndEnableFull(t, h)
+
+	autoOn := true
+	if _, err := h.svc.ApplyInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.InstanceSettingsInput{
+		AutoApplySubscriptions: &autoOn,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	src, err := h.svc.CreateSource(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.SourceInput{
+		Name:         "sub-warn",
+		Kind:         proxy.SourceKindSubscription,
+		URL:          strPtr(subSrv.URL + "/sub.yaml"),
+		AllowPrivate: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("CreateSource: %v", err)
+	}
+	if _, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID); err != nil {
+		t.Fatalf("initial RefreshSource: %v", err)
+	}
+	// 首次手动 Apply 建立 provider 节点基线。
+	prev0, err := h.svc.PreviewApply(ctx, h.instanceID)
+	if err != nil {
+		t.Fatalf("PreviewApply baseline: %v", err)
+	}
+	if _, err := h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, prev0.PlanID); err != nil {
+		t.Fatalf("ApplyPlan baseline: %v", err)
+	}
+
+	// 更新订阅内容（节点数不变，满足自动应用条件），并注入 selector 恢复告警。
+	subBody = "proxies:\n  - {name: Sub-1, type: ss, server: 198.51.100.21, port: 443, cipher: aes-128-gcm, password: p1}\n  - {name: Sub-2, type: ss, server: 198.51.100.22, port: 443, cipher: aes-128-gcm, password: p2}\n"
+	h.bridge.mu.Lock()
+	h.bridge.stepWarnings = []reconcile.StepWarning{
+		{Code: "mihomo.selector_restore_failed", Params: map[string]any{"group": "PROXY"}},
+	}
+	h.bridge.mu.Unlock()
+
+	refRes, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+	if err != nil {
+		t.Fatalf("RefreshSource auto-apply: %v", err)
+	}
+	if refRes.AutoApply == nil || !refRes.AutoApply.Applied {
+		t.Fatalf("expected auto-applied result, got %+v", refRes.AutoApply)
+	}
+	if strings.Contains(refRes.AutoApply.Reason, "deployed state save failed") {
+		t.Fatalf("selector warning must not be misclassified as deployed state save failed, got reason=%q", refRes.AutoApply.Reason)
+	}
+	if !strings.Contains(refRes.AutoApply.Reason, "mihomo.selector_restore_failed") {
+		t.Fatalf("expected reason to identify selector warning code, got %q", refRes.AutoApply.Reason)
+	}
+
+	stWarn, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stWarn.LastApplyWarnings) != 1 || stWarn.LastApplyWarnings[0].Code != "mihomo.selector_restore_failed" {
+		t.Fatalf("expected persisted selector warning on instance status, got %+v", stWarn.LastApplyWarnings)
+	}
 }
