@@ -40,6 +40,34 @@ import (
 	proxyproto "github.com/pires/go-proxyproto"
 )
 
+type staticIngressTestSysNet struct{}
+
+func (staticIngressTestSysNet) Links() ([]netx.LinkInfo, error) {
+	return []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}}, nil
+}
+func (staticIngressTestSysNet) Addrs(string) ([]netx.IPAddrInfo, error) {
+	return []netx.IPAddrInfo{
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8::10"), PrefixLen: 64, Scope: netx.ScopeGlobal, Permanent: true},
+	}, nil
+}
+func (staticIngressTestSysNet) Routes(table, family int) ([]netx.RouteInfo, error) {
+	if table != 0 && table != netx.RouteTableMain {
+		return nil, nil
+	}
+	if family == netx.FamilyV6 {
+		return nil, nil
+	}
+	return []netx.RouteInfo{
+		{Table: netx.RouteTableMain, Family: netx.FamilyV4, Dst: netip.MustParsePrefix("0.0.0.0/0"), IsDefault: true, Gw: netip.MustParseAddr("192.168.1.1"), Src: netip.MustParseAddr("192.168.1.10"), LinkIndex: 2, LinkName: "eth0", Metric: 100},
+	}, nil
+}
+func (staticIngressTestSysNet) Rules(int) ([]netx.RuleInfo, error) { return nil, nil }
+func (staticIngressTestSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLookupResult, error) {
+	return netx.RouteLookupResult{LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1"), Src: netip.MustParseAddr("192.168.1.10"), Table: netx.RouteTableMain}, nil
+}
+func (staticIngressTestSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) { return nil, nil }
+
 type ingressTestEnv struct {
 	app        *core.BaseApp
 	secrets    *secret.Service
@@ -82,7 +110,7 @@ func setupIngressTestEnv(t *testing.T, adminAddr string) (*ingressTestEnv, *sync
 	if err != nil {
 		t.Fatal(err)
 	}
-	netMgr := netx.NewManager(netx.Config{})
+	netMgr := netx.NewManager(netx.Config{Sys: staticIngressTestSysNet{}})
 
 	logBuf := &syncBuffer{}
 	accessLogger := slog.New(slog.NewJSONHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -729,7 +757,7 @@ func TestIngressBasicAuthHMACCacheAndInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	netMgr := netx.NewManager(netx.Config{})
+	netMgr := netx.NewManager(netx.Config{Sys: staticIngressTestSysNet{}})
 
 	var clockMu sync.Mutex
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)

@@ -529,6 +529,7 @@ func newExposureTestEnv(t *testing.T) *exposureTestEnv {
 
 	ingressSvc, err := ingress.NewService(ingress.ServiceConfig{
 		App:           app,
+		NetMgr:        netMgr,
 		Secrets:       secSvc,
 		Audit:         auditSvc,
 		Logger:        logger,

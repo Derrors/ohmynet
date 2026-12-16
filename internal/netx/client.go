@@ -1172,12 +1172,25 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 		return nil, fmt.Errorf("invalid target address %q: %w", addr, err)
 	}
 
-	srcV4, srcV6 := m.currentSourceIPs()
-	if opts.SourceV4.IsValid() {
-		srcV4 = opts.SourceV4.Unmap()
-	}
-	if opts.SourceV6.IsValid() {
-		srcV6 = opts.SourceV6.Unmap()
+	var srcV4, srcV6 netip.Addr
+	sourcesLoaded := false
+	ensureSources := func() {
+		if sourcesLoaded {
+			return
+		}
+		sourcesLoaded = true
+		if opts.SourceV4.IsValid() && opts.SourceV6.IsValid() {
+			srcV4 = opts.SourceV4.Unmap()
+			srcV6 = opts.SourceV6.Unmap()
+			return
+		}
+		srcV4, srcV6 = m.currentSourceIPs()
+		if opts.SourceV4.IsValid() {
+			srcV4 = opts.SourceV4.Unmap()
+		}
+		if opts.SourceV6.IsValid() {
+			srcV6 = opts.SourceV6.Unmap()
+		}
 	}
 
 	dt := dialTraceFromContext(ctx)
@@ -1233,6 +1246,9 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 			})
 		}
 	} else {
+		if isIPLiteral != nil {
+			ensureSources()
+		}
 		upstreams := opts.DNSUpstreams
 		if len(upstreams) == 0 {
 			upstreams = m.DNSUpstreams()
@@ -1288,7 +1304,11 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 			targetNet = "tcp6"
 			ipFamily = FamilyV6
 		}
-		chosenSrc := chooseSourceForTarget(ip, srcV4, srcV6)
+		var chosenSrc netip.Addr
+		if !ip.IsLoopback() {
+			ensureSources()
+			chosenSrc = chooseSourceForTarget(ip, srcV4, srcV6)
+		}
 		if !ip.IsLoopback() && !chosenSrc.IsValid() {
 			m.InvalidateEgressCache()
 			lastErr = fmt.Errorf("no physical source IP available for family %s", targetNet)

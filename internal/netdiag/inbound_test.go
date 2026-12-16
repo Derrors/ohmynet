@@ -565,7 +565,7 @@ func TestExposurePathsAndInboundIPv6PortFallback(t *testing.T) {
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	svc := netdiag.NewService(netdiag.ServiceConfig{
 		App:    app,
-		NetMgr: netx.NewManager(netx.Config{}),
+		NetMgr: netx.NewManager(netx.Config{Sys: newLoopbackSysNet()}),
 		Now:    func() time.Time { return now },
 	})
 

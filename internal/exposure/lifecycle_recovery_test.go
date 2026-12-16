@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -515,26 +516,64 @@ func TestStartupRecoveryTeardownTimeoutNeverRecreatesResourcesAndRetriesNextStar
 		t.Fatal(err)
 	}
 
-	// 启动 #1：为单 Exposure 恢复设 200ms 短超时，第二步 tunnel 阻塞直至超时。
-	env.expSvc.SetStartupRecoveryTimeout(200 * time.Millisecond)
+	// 启动 #1：用阻塞 hook + 可控超时上下文精确控制超时发生在第 2 步 tunnel，
+	// 确保第 1 步 DNS 删除在任何 CPU 负载下均已彻底完成后才触发 context.DeadlineExceeded。
+	var dnsApplyCalls, dnsRevertCalls atomic.Int32
+	origDNS := env.ddnsMod.inner
+	env.ddnsMod.inner = &countingStepApplier{
+		StepApplier: origDNS,
+		applyCalls:  &dnsApplyCalls,
+		revertCalls: &dnsRevertCalls,
+	}
+	defer func() { env.ddnsMod.inner = origDNS }()
+
 	origTunnel := env.tunnelMod.inner
 	entered := make(chan struct{}, 1)
 	env.tunnelMod.inner = &ctxBlockingModule{
 		StepApplier: origTunnel,
 		entered:     entered,
 	}
+	defer func() { env.tunnelMod.inner = origTunnel }()
+
+	manualCtx := newManualDeadlineContext(ctx)
+	env.expSvc.SetStartupRecoveryContextFactoryForTest(func(parent context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+		return manualCtx.withParent(parent)
+	})
+	defer env.expSvc.SetStartupRecoveryContextFactoryForTest(nil)
 
 	env.expSvc.Start(ctx)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for startup teardown to finish step 1 (DNS delete, applyCalls=%d) and enter step 2 (tunnel)", dnsApplyCalls.Load())
+	}
+
+	owner := exposure.OwnerKey(exp.ID)
+	// 先明确确认第 1 步 DNS 删除已经完成，避免把「尚未删掉」误判为「被反向重建」。
+	if dnsApplyCalls.Load() != 1 {
+		t.Fatalf("expected step 1 DNS delete to execute once before tunnel step, got applyCalls=%d", dnsApplyCalls.Load())
+	}
+	if dnsBeforeTO, err := env.ddnsSvc.ListOwned(owner); err != nil || len(dnsBeforeTO) != 0 {
+		t.Fatalf("step 1 DNS delete did not finish before entering tunnel step: found %d records (err=%v)", len(dnsBeforeTO), err)
+	}
+
+	// 第 2 步 tunnel 正在执行时确定性触发单 Exposure 恢复超时。
+	manualCtx.TriggerDeadlineExceeded()
+
 	if err := env.expSvc.WaitStartupRecovery(ctx); err != nil {
 		t.Fatalf("WaitStartupRecovery #1: %v", err)
 	}
 	env.expSvc.Stop()
+	env.expSvc.SetStartupRecoveryContextFactoryForTest(nil)
 	env.tunnelMod.inner = origTunnel
+	env.ddnsMod.inner = origDNS
 
-	owner := exposure.OwnerKey(exp.ID)
-	// 第一步已删除的 DNS 记录绝不能因第二步超时而被反向重建！
+	// 第 1 步已删除的 DNS 记录绝不能因第 2 步超时而触发回滚或被反向重建！
+	if got := dnsRevertCalls.Load(); got != 0 {
+		t.Fatalf("startup teardown timeout must NOT invoke DNS RevertChange, got revertCalls=%d", got)
+	}
 	if dnsAfterTO, err := env.ddnsSvc.ListOwned(owner); err != nil || len(dnsAfterTO) != 0 {
-		t.Fatalf("startup teardown timeout must NOT recreate deleted DNS record, found %d (err=%v)", len(dnsAfterTO), err)
+		t.Fatalf("startup teardown timeout recreated previously deleted DNS record: found %d (applyCalls=%d revertCalls=%d err=%v)", len(dnsAfterTO), dnsApplyCalls.Load(), dnsRevertCalls.Load(), err)
 	}
 	// tunnel / ingress 仍在，Exposure 保持 interrupted 状态等待下次启动继续拆除。
 	if rtsAfterTO, err := env.ingressSvc.ListOwned(ctx, owner); err != nil || len(rtsAfterTO) == 0 {
@@ -1002,6 +1041,107 @@ type failingApplyModule struct {
 
 func (m *failingApplyModule) ApplyChange(context.Context, reconcile.Change) error {
 	return m.err
+}
+
+type countingStepApplier struct {
+	reconcile.StepApplier
+	applyCalls  *atomic.Int32
+	revertCalls *atomic.Int32
+}
+
+func (m *countingStepApplier) ApplyChange(ctx context.Context, c reconcile.Change) error {
+	m.applyCalls.Add(1)
+	return m.StepApplier.ApplyChange(ctx, c)
+}
+
+func (m *countingStepApplier) RevertChange(ctx context.Context, c reconcile.Change) error {
+	m.revertCalls.Add(1)
+	return m.StepApplier.RevertChange(ctx, c)
+}
+
+// manualDeadlineContext 允许测试在阻塞 hook 精确命中的瞬间确定性触发 context.DeadlineExceeded，
+// 不依赖墙钟超时的时间窗口。
+type manualDeadlineContext struct {
+	mu       sync.Mutex
+	parent   context.Context
+	done     chan struct{}
+	err      error
+	deadline time.Time
+	stopLink func() bool
+}
+
+func newManualDeadlineContext(parent context.Context) *manualDeadlineContext {
+	if parent == nil {
+		parent = context.Background()
+	}
+	return &manualDeadlineContext{
+		parent: parent,
+		done:   make(chan struct{}),
+	}
+}
+
+func (m *manualDeadlineContext) withParent(parent context.Context) (context.Context, context.CancelFunc) {
+	m.mu.Lock()
+	if parent != nil {
+		m.parent = parent
+		m.stopLink = context.AfterFunc(parent, func() {
+			m.finish(parent.Err())
+		})
+	}
+	m.mu.Unlock()
+	return m, func() {
+		m.finish(context.Canceled)
+	}
+}
+
+func (m *manualDeadlineContext) TriggerDeadlineExceeded() {
+	m.finish(context.DeadlineExceeded)
+}
+
+func (m *manualDeadlineContext) finish(err error) {
+	m.mu.Lock()
+	if m.err == nil {
+		if err == nil {
+			err = context.Canceled
+		}
+		m.err = err
+		if errors.Is(err, context.DeadlineExceeded) {
+			m.deadline = time.Now()
+		}
+		close(m.done)
+	}
+	stopLink := m.stopLink
+	m.stopLink = nil
+	m.mu.Unlock()
+	if stopLink != nil {
+		stopLink()
+	}
+}
+
+func (m *manualDeadlineContext) Deadline() (time.Time, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.deadline.IsZero() {
+		return m.deadline, true
+	}
+	return m.parent.Deadline()
+}
+
+func (m *manualDeadlineContext) Done() <-chan struct{} {
+	return m.done
+}
+
+func (m *manualDeadlineContext) Err() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.err
+}
+
+func (m *manualDeadlineContext) Value(key any) any {
+	m.mu.Lock()
+	parent := m.parent
+	m.mu.Unlock()
+	return parent.Value(key)
 }
 
 type syncedLogBuffer struct {

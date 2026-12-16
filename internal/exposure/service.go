@@ -118,11 +118,12 @@ type Service struct {
 	startupRecoveryTimeout time.Duration
 	now                    func() time.Time
 
-	lifecycleMu     sync.Mutex
-	lifecycleCtx    context.Context
-	lifecycleCancel context.CancelFunc
-	stopStartLink   func() bool
-	recoveryDone    chan struct{}
+	lifecycleMu               sync.Mutex
+	lifecycleCtx              context.Context
+	lifecycleCancel           context.CancelFunc
+	stopStartLink             func() bool
+	recoveryDone              chan struct{}
+	startupRecoveryCtxFactory func(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc)
 
 	expLocksMu sync.Mutex
 	expLocks   map[string]*sync.Mutex
@@ -311,14 +312,25 @@ func (s *Service) SetStartupRecoveryTimeout(d time.Duration) {
 	s.lifecycleMu.Unlock()
 }
 
-func (s *Service) getStartupRecoveryTimeout() time.Duration {
+// SetStartupRecoveryContextFactoryForTest 注入启动恢复阶段单个 Exposure 超时上下文构造函数（仅供测试确定性触发超时）。
+func (s *Service) SetStartupRecoveryContextFactoryForTest(fn func(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc)) {
+	s.lifecycleMu.Lock()
+	s.startupRecoveryCtxFactory = fn
+	s.lifecycleMu.Unlock()
+}
+
+func (s *Service) newStartupRecoveryExpContext(parent context.Context) (context.Context, context.CancelFunc) {
 	s.lifecycleMu.Lock()
 	d := s.startupRecoveryTimeout
+	factory := s.startupRecoveryCtxFactory
 	s.lifecycleMu.Unlock()
 	if d <= 0 {
-		return DefaultStartupRecoveryTimeout
+		d = DefaultStartupRecoveryTimeout
 	}
-	return d
+	if factory != nil {
+		return factory(parent, d)
+	}
+	return context.WithTimeout(parent, d)
 }
 
 // WaitStartupRecovery 等待最近一次 Start 触发的异步启动恢复协程结束，供测试实现确定性同步。

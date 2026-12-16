@@ -129,6 +129,7 @@ func TestPebbleDNS01ZeroLegoDNSQueries(t *testing.T) {
 	}
 	recExec := reconcile.NewExecutor(auditSvc)
 	netMgr := netx.NewManager(netx.Config{
+		Sys:          staticACMETestSysNet{},
 		DNSUpstreams: []string{challDNSAddr},
 	})
 	reg := provider.NewRegistry(provider.RegistryConfig{

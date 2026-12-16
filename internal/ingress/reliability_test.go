@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	_ "github.com/Derrors/ohmynet/migrations"
 
@@ -288,6 +289,7 @@ func TestServiceConcurrentListenerReloadNoLeak(t *testing.T) {
 	app, secSvc := newInternalTestApp(t)
 	svc, err := NewService(ServiceConfig{
 		App:           app,
+		NetMgr:        netx.NewManager(netx.Config{Sys: staticIngressInternalSysNet{}}),
 		Secrets:       secSvc,
 		AdminHTTPAddr: "127.0.0.1:8787",
 		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -395,6 +397,7 @@ func TestServiceCertificateProviderInjection(t *testing.T) {
 
 	svc, err := NewService(ServiceConfig{
 		App:           app,
+		NetMgr:        netx.NewManager(netx.Config{Sys: staticIngressInternalSysNet{}}),
 		Secrets:       secSvc,
 		AdminHTTPAddr: "127.0.0.1:8787",
 		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),

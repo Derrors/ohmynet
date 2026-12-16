@@ -122,6 +122,7 @@ func TestLogHubReloadBetweenResolveAndActiveCleanReconnectsToNewConfig(t *testin
 func TestLogHubHeartbeatClosesHalfOpenAndReconnectsWhileSilentPongStaysAlive(t *testing.T) {
 	t.Run("half_open_without_pong_closes_and_reconnects", func(t *testing.T) {
 		var attempts atomic.Int32
+		firstConnected := make(chan struct{}, 1)
 		reconnected := make(chan struct{}, 1)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ws, err := websocket.Accept(w, r, nil)
@@ -132,6 +133,10 @@ func TestLogHubHeartbeatClosesHalfOpenAndReconnectsWhileSilentPongStaysAlive(t *
 
 			n := attempts.Add(1)
 			if n == 1 {
+				select {
+				case firstConnected <- struct{}{}:
+				default:
+				}
 				// 第一次连接模拟半开：不调用 ws.Read，因此不会回应任何 Ping 控制帧。
 				<-r.Context().Done()
 				return
@@ -153,6 +158,22 @@ func TestLogHubHeartbeatClosesHalfOpenAndReconnectsWhileSilentPongStaysAlive(t *
 		}))
 		defer srv.Close()
 
+		var clockMu sync.Mutex
+		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
+		tickCh := make(chan time.Time)
+		pingResults := make(chan error, 8)
+
 		res := &mutableLogResolver{
 			cfg: map[string]*mihomo.ConnectionConfig{
 				"inst-half-open": {InstanceID: "inst-half-open", ControllerURL: srv.URL, Enabled: true},
@@ -163,11 +184,20 @@ func TestLogHubHeartbeatClosesHalfOpenAndReconnectsWhileSilentPongStaysAlive(t *
 			Client:            NewClient(netMgr),
 			Resolver:          res,
 			IdleDisconnect:    time.Minute,
-			HeartbeatInterval: 40 * time.Millisecond,
+			HeartbeatInterval: time.Second,
 			HeartbeatTimeout:  120 * time.Millisecond,
-			ReconnectBase:     20 * time.Millisecond,
-			ReconnectMax:      50 * time.Millisecond,
+			ReconnectBase:     10 * time.Millisecond,
+			ReconnectMax:      30 * time.Millisecond,
+			NowFn:             nowFn,
 		})
+		hub.heartbeatTickCh = tickCh
+		hub.heartbeatPingTimeout = 40 * time.Millisecond
+		hub.onHeartbeatPing = func(err error) {
+			select {
+			case pingResults <- err:
+			default:
+			}
+		}
 		defer hub.Close()
 
 		sub, _, err := hub.Subscribe("inst-half-open", "info")
@@ -177,8 +207,60 @@ func TestLogHubHeartbeatClosesHalfOpenAndReconnectsWhileSilentPongStaysAlive(t *
 		defer sub.Unsubscribe()
 
 		select {
+		case <-firstConnected:
+		case <-time.After(3 * time.Second):
+			t.Fatal("initial half-open WS did not connect")
+		}
+
+		// 第 1 次节拍（未推进时钟）：借无缓冲 tickCh 同步确保 StartWSHeartbeat 已完成初始 Touch(t0)，
+		// 同时半开对端不回 Pong 导致 Ping 失败。
+		select {
+		case tickCh <- nowFn():
+		case <-time.After(3 * time.Second):
+			t.Fatal("heartbeat loop did not consume tick #1")
+		}
+		select {
+		case pErr := <-pingResults:
+			if pErr == nil {
+				t.Fatal("expected half-open Ping to fail without Pong")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for half-open Ping failure on tick #1")
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("connection closed prematurely before HeartbeatTimeout (attempts=%d)", got)
+		}
+
+		// 第 2 次节拍：推进 50ms (< 120ms)，半开 Ping 仍失败且不得刷新活跃时间。
+		advance(50 * time.Millisecond)
+		select {
+		case tickCh <- nowFn():
+		case <-time.After(3 * time.Second):
+			t.Fatal("heartbeat loop did not consume tick #2")
+		}
+		select {
+		case pErr := <-pingResults:
+			if pErr == nil {
+				t.Fatal("expected half-open Ping to fail without Pong on tick #2")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for half-open Ping failure on tick #2")
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("connection closed prematurely at 50ms < 120ms (attempts=%d)", got)
+		}
+
+		// 第 3 次节拍：累计静默时间达到 130ms > 120ms，心跳看门狗必须确定性断连并触发重连。
+		advance(80 * time.Millisecond)
+		select {
+		case tickCh <- nowFn():
+		case <-time.After(3 * time.Second):
+			t.Fatal("heartbeat loop did not consume tick #3")
+		}
+
+		select {
 		case <-reconnected:
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(3 * time.Second):
 			t.Fatalf("log hub did not terminate and reconnect half-open WS session (attempts=%d)", attempts.Load())
 		}
 
@@ -187,7 +269,7 @@ func TestLogHubHeartbeatClosesHalfOpenAndReconnectsWhileSilentPongStaysAlive(t *
 			if ent.Payload != "recovered-after-half-open" {
 				t.Fatalf("unexpected log payload after reconnect: %q", ent.Payload)
 			}
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(3 * time.Second):
 			t.Fatal("did not receive log entry after half-open reconnect")
 		}
 	})
@@ -215,6 +297,22 @@ func TestLogHubHeartbeatClosesHalfOpenAndReconnectsWhileSilentPongStaysAlive(t *
 		}))
 		defer srv.Close()
 
+		var clockMu sync.Mutex
+		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
+		tickCh := make(chan time.Time)
+		pingResults := make(chan error, 8)
+
 		res := &mutableLogResolver{
 			cfg: map[string]*mihomo.ConnectionConfig{
 				"inst-silent-ok": {InstanceID: "inst-silent-ok", ControllerURL: srv.URL, Enabled: true},
@@ -225,11 +323,20 @@ func TestLogHubHeartbeatClosesHalfOpenAndReconnectsWhileSilentPongStaysAlive(t *
 			Client:            NewClient(netMgr),
 			Resolver:          res,
 			IdleDisconnect:    time.Minute,
-			HeartbeatInterval: 40 * time.Millisecond,
-			HeartbeatTimeout:  120 * time.Millisecond,
-			ReconnectBase:     20 * time.Millisecond,
-			ReconnectMax:      50 * time.Millisecond,
+			HeartbeatInterval: time.Second,
+			HeartbeatTimeout:  100 * time.Millisecond,
+			ReconnectBase:     10 * time.Millisecond,
+			ReconnectMax:      30 * time.Millisecond,
+			NowFn:             nowFn,
 		})
+		hub.heartbeatTickCh = tickCh
+		hub.heartbeatPingTimeout = 3 * time.Second
+		hub.onHeartbeatPing = func(err error) {
+			select {
+			case pingResults <- err:
+			default:
+			}
+		}
 		defer hub.Close()
 
 		sub, _, err := hub.Subscribe("inst-silent-ok", "info")
@@ -240,12 +347,41 @@ func TestLogHubHeartbeatClosesHalfOpenAndReconnectsWhileSilentPongStaysAlive(t *
 
 		select {
 		case <-connected:
-		case <-time.After(2 * time.Second):
+		case <-time.After(3 * time.Second):
 			t.Fatal("silent log WS did not connect")
 		}
 
-		// 等待远超 HeartbeatTimeout (120ms) 的时间，确认连接没有被断开重连。
-		time.Sleep(320 * time.Millisecond)
+		// 先在 t0 同步一次节拍，确保初始 Touch(t0) 已完成，再推进 5 个心跳周期（每周期 60ms < 100ms，累计 300ms = 3x HeartbeatTimeout，期间无任何业务日志）：
+		// 每次 Ping 收到健康 Pong 后都会刷新活跃时间，因此同一条连接必须保持存活且零重连。
+		select {
+		case tickCh <- nowFn():
+		case <-time.After(3 * time.Second):
+			t.Fatal("heartbeat loop did not consume initial sync tick")
+		}
+		select {
+		case pErr := <-pingResults:
+			if pErr != nil {
+				t.Fatalf("expected healthy Pong on initial sync tick, got err=%v", pErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Pong on initial sync tick")
+		}
+		for i := 1; i <= 5; i++ {
+			advance(60 * time.Millisecond)
+			select {
+			case tickCh <- nowFn():
+			case <-time.After(3 * time.Second):
+				t.Fatalf("heartbeat loop did not consume tick #%d (attempts=%d)", i, attempts.Load())
+			}
+			select {
+			case pErr := <-pingResults:
+				if pErr != nil {
+					t.Fatalf("expected healthy Pong on tick #%d, got err=%v (attempts=%d)", i, pErr, attempts.Load())
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for Pong on tick #%d", i)
+			}
+		}
 		if got := attempts.Load(); got != 1 {
 			t.Fatalf("silent log stream with healthy Pong should stay connected without reconnecting, got attempts=%d", got)
 		}

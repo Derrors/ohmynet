@@ -839,8 +839,7 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 	canCompensate := contraction || ((action == PlanActionApply || action == PlanActionEnable) && wasNeverLive)
 
 	// 每个 Exposure 使用独立超时上下文，避免单个缓慢外部请求耗尽其他 Exposure 的恢复预算。
-	expTimeout := s.getStartupRecoveryTimeout()
-	expCtx, expCancel := context.WithTimeout(lifeCtx, expTimeout)
+	expCtx, expCancel := s.newStartupRecoveryExpContext(lifeCtx)
 	defer expCancel()
 
 	auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(lifeCtx), 5*time.Second)

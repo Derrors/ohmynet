@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -273,30 +274,115 @@ func setupAgentTestEnv(t *testing.T, netCfg *netx.Config, resolveFn func(context
 	}
 }
 
+var (
+	nonEphPortMu     sync.Mutex
+	nonEphPortInit   bool
+	nonEphPortLo     int
+	nonEphPortHi     int
+	nonEphPortCursor int
+	nonEphPortUsed   = map[int]struct{}{}
+)
+
+func initNonEphemeralPortRangeLocked() {
+	if nonEphPortInit {
+		return
+	}
+	nonEphPortInit = true
+	ephemeralLo := 32768
+	if raw, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
+		fields := strings.Fields(string(raw))
+		if len(fields) >= 1 {
+			if v, pErr := strconv.Atoi(fields[0]); pErr == nil && v >= 20500 {
+				ephemeralLo = v
+			}
+		}
+	}
+	nonEphPortLo = 20000
+	nonEphPortHi = ephemeralLo - 1
+	if nonEphPortHi <= nonEphPortLo+100 {
+		nonEphPortLo = 20000
+		nonEphPortHi = 32000
+	}
+	span := nonEphPortHi - nonEphPortLo + 1
+	var b [2]byte
+	_, _ = rand.Read(b[:])
+	offset := int(uint16(b[0])<<8|uint16(b[1])) % span
+	nonEphPortCursor = nonEphPortLo + offset
+}
+
+type heldLoopbackPort struct {
+	Port int
+	ln   net.Listener
+	once sync.Once
+}
+
+func (h *heldLoopbackPort) Release() {
+	if h == nil {
+		return
+	}
+	h.once.Do(func() {
+		if h.ln != nil {
+			_ = h.ln.Close()
+		}
+	})
+}
+
+// reserveHeldLoopbackPorts 在内核临时端口段（ip_local_port_range）之外分配 n 个互异空闲回环端口并持续持有监听，
+// 直到调用方在绑定前显式 Release()；即使释放后或重用期间也不会被并发 `:0` 监听或客户端临时源端口抢占。
+func reserveHeldLoopbackPorts(t *testing.T, n int) []*heldLoopbackPort {
+	t.Helper()
+	nonEphPortMu.Lock()
+	defer nonEphPortMu.Unlock()
+	initNonEphemeralPortRangeLocked()
+
+	span := nonEphPortHi - nonEphPortLo + 1
+	held := make([]*heldLoopbackPort, 0, n)
+	for len(held) < n {
+		var found *heldLoopbackPort
+		for tried := 0; tried < span; tried++ {
+			cand := nonEphPortCursor
+			nonEphPortCursor++
+			if nonEphPortCursor > nonEphPortHi {
+				nonEphPortCursor = nonEphPortLo
+			}
+			if _, used := nonEphPortUsed[cand]; used {
+				continue
+			}
+			ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cand))
+			if err != nil {
+				continue
+			}
+			nonEphPortUsed[cand] = struct{}{}
+			hp := &heldLoopbackPort{Port: cand, ln: ln}
+			t.Cleanup(hp.Release)
+			found = hp
+			break
+		}
+		if found == nil {
+			for _, hp := range held {
+				hp.Release()
+			}
+			t.Fatalf("exhausted non-ephemeral loopback port range [%d,%d]", nonEphPortLo, nonEphPortHi)
+		}
+		held = append(held, found)
+	}
+	return held
+}
+
 func reserveFreeLoopbackPort(t *testing.T) int {
 	t.Helper()
 	return reserveDistinctLoopbackPorts(t, 1)[0]
 }
 
-// reserveDistinctLoopbackPorts 同时持有 n 个回环 TCP 监听后再统一关闭，
-// 由内核保证分配出的 n 个临时端口两两互异，避免串行 bind(:0)+close 在 SO_REUSEADDR 下
-// 偶发复用同一端口导致 port1 == port2（M4c R2）。
+// reserveDistinctLoopbackPorts 在内核临时端口段之外分配 n 个互异空闲回环端口后再统一释放，
+// 避免并发测试中的 `:0` 监听或客户端临时源端口在 TOCTOU 窗口内抢占导致 bind: address already in use。
 func reserveDistinctLoopbackPorts(t *testing.T, n int) []int {
 	t.Helper()
-	lns := make([]net.Listener, 0, n)
-	ports := make([]int, 0, n)
-	defer func() {
-		for _, ln := range lns {
-			_ = ln.Close()
-		}
-	}()
-	for i := 0; i < n; i++ {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		lns = append(lns, ln)
-		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
+	held := reserveHeldLoopbackPorts(t, n)
+	ports := make([]int, len(held))
+	for i, hp := range held {
+		ports[i] = hp.Port
+		hp.Release()
 	}
 	return ports
 }
@@ -317,6 +403,8 @@ func startLocalAgentD(t *testing.T, dataDir string, listenAddr string, nowFn fun
 		AllowPrivateTargets: allowPrivate,
 		Now:                 nowFn,
 		Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+		OwnIPsFn:            func() []netip.Addr { return nil },
+		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
 	})
 	if err != nil {
 		t.Fatalf("agentd.NewServer: %v", err)

@@ -67,6 +67,17 @@ func startLocalUDPServer(t *testing.T, handler dns.HandlerFunc) (addr string, po
 // - 两个 NS 都有值返回 (true, nil)；
 // - NS 查找失败返回 (false, nil) 且不 panic；
 // - ctx 已取消时返回 (true, context.Canceled) 立即停止 lego 轮询。
+type staticACMEInternalSysNet struct{}
+
+func (staticACMEInternalSysNet) Links() ([]netx.LinkInfo, error)           { return nil, nil }
+func (staticACMEInternalSysNet) Addrs(string) ([]netx.IPAddrInfo, error)   { return nil, nil }
+func (staticACMEInternalSysNet) Routes(int, int) ([]netx.RouteInfo, error) { return nil, nil }
+func (staticACMEInternalSysNet) Rules(int) ([]netx.RuleInfo, error)        { return nil, nil }
+func (staticACMEInternalSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLookupResult, error) {
+	return netx.RouteLookupResult{}, nil
+}
+func (staticACMEInternalSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) { return nil, nil }
+
 func TestPreCheckTwoAuthoritativeNSAndCancel(t *testing.T) {
 	var (
 		mu         sync.RWMutex
@@ -156,8 +167,10 @@ func TestPreCheckTwoAuthoritativeNSAndCancel(t *testing.T) {
 	})
 
 	netMgr := netx.NewManager(netx.Config{
+		Sys:              staticACMEInternalSysNet{},
 		DNSUpstreams:     []string{upstreamAddr},
 		OverrideSourceV4: netip.MustParseAddr("127.0.0.1"),
+		OverrideSourceV6: netip.MustParseAddr("::1"),
 	})
 
 	makeProvider := func(ctx context.Context) *dns01ChallengeProvider {

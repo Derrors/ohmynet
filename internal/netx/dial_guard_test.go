@@ -6,6 +6,8 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -118,9 +120,7 @@ func TestNoForTestFunctionCallsInNonTestCodeASTGuard(t *testing.T) {
 				return pErr
 			}
 			rel, _ := filepath.Rel(root, path)
-			for _, v := range inspectNoForTestCalls(fset, rel, f) {
-				violations = append(violations, v)
-			}
+			violations = append(violations, inspectNoForTestCalls(fset, rel, f)...)
 			return nil
 		})
 		if walkErr != nil {
@@ -317,4 +317,57 @@ func itoaPos(n int) string {
 		n /= 10
 	}
 	return string(buf[i:])
+}
+
+type forbiddenSysNet struct {
+	t *testing.T
+}
+
+func (f forbiddenSysNet) Links() ([]netx.LinkInfo, error) {
+	f.t.Helper()
+	f.t.Errorf("unexpected SysNet.Links() call during loopback dial")
+	return nil, nil
+}
+func (f forbiddenSysNet) Addrs(string) ([]netx.IPAddrInfo, error) {
+	f.t.Helper()
+	f.t.Errorf("unexpected SysNet.Addrs() call during loopback dial")
+	return nil, nil
+}
+func (f forbiddenSysNet) Routes(int, int) ([]netx.RouteInfo, error) {
+	f.t.Helper()
+	f.t.Errorf("unexpected SysNet.Routes() call during loopback dial")
+	return nil, nil
+}
+func (f forbiddenSysNet) Rules(int) ([]netx.RuleInfo, error) {
+	f.t.Helper()
+	f.t.Errorf("unexpected SysNet.Rules() call during loopback dial")
+	return nil, nil
+}
+func (f forbiddenSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLookupResult, error) {
+	f.t.Helper()
+	f.t.Errorf("unexpected SysNet.RouteGet() call during loopback dial")
+	return netx.RouteLookupResult{}, nil
+}
+func (f forbiddenSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) {
+	f.t.Helper()
+	f.t.Errorf("unexpected SysNet.Neighbors() call during loopback dial")
+	return nil, nil
+}
+
+func TestLoopbackDialDoesNotQueryHostSysNet(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	mgr := netx.NewManager(netx.Config{Sys: forbiddenSysNet{t: t}})
+	cli := mgr.NewHTTPClient(netx.HTTPClientOptions{Timeout: 2 * time.Second})
+	resp, err := cli.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("loopback GET failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
 }

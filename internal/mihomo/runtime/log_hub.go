@@ -129,8 +129,11 @@ type LogHub struct {
 	nextSub uint64
 	runners map[string]*logInstanceRunner
 
-	// afterResolveHook 仅供单测在配置解析与登记 activeClean 之间注入并发通知。
-	afterResolveHook func(instanceID string)
+	// 以下钩子仅供同包单测用于确定性驱动并发通知与心跳节拍。
+	afterResolveHook     func(instanceID string)
+	heartbeatTickCh      <-chan time.Time
+	heartbeatPingTimeout time.Duration
+	onHeartbeatPing      func(err error)
 }
 
 type logInstanceRunner struct {
@@ -543,11 +546,15 @@ func (r *logInstanceRunner) runSession(ctx context.Context, cfg *mihomo.Connecti
 	}
 
 	hb := mihomo.StartWSHeartbeat(ctx, conn, mihomo.WSHeartbeatOptions{
-		Interval:   r.hub.heartbeatInterval,
-		Timeout:    r.hub.heartbeatTimeout,
-		Logger:     r.hub.logger,
-		StreamName: "/logs",
-		InstanceID: r.instanceID,
+		Interval:     r.hub.heartbeatInterval,
+		Timeout:      r.hub.heartbeatTimeout,
+		PingTimeout:  r.hub.heartbeatPingTimeout,
+		Logger:       r.hub.logger,
+		StreamName:   "/logs",
+		InstanceID:   r.instanceID,
+		NowFn:        r.hub.nowFn,
+		TickCh:       r.hub.heartbeatTickCh,
+		OnPingResult: r.hub.onHeartbeatPing,
 	})
 	defer hb.Stop()
 

@@ -21,8 +21,10 @@ func TestResolveHostFuncPropagatedAcrossPairStatusHeartbeatAndRevoke(t *testing.
 	// 若 ServiceConfig.ResolveHostFunc 未正确透传到底层 HTTP 客户端，
 	// 请求将尝试拨号非回环 DNS 203.0.113.53:53 并立即被 TestMain 回环拨号守卫拦截失败。
 	srv, err := agentd.NewServer(agentd.ServerConfig{
-		ListenAddr: "127.0.0.1:0",
-		DataDir:    t.TempDir(),
+		ListenAddr:  "127.0.0.1:0",
+		DataDir:     t.TempDir(),
+		OwnIPsFn:    func() []netip.Addr { return nil },
+		HasFamilyFn: func(ipv6 bool) bool { return !ipv6 },
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)

@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,6 +39,34 @@ import (
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	frpserver "github.com/fatedier/frp/server"
 )
+
+type staticFRPEngineTestSysNet struct{}
+
+func (staticFRPEngineTestSysNet) Links() ([]netx.LinkInfo, error) {
+	return []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}}, nil
+}
+func (staticFRPEngineTestSysNet) Addrs(string) ([]netx.IPAddrInfo, error) {
+	return []netx.IPAddrInfo{
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8::10"), PrefixLen: 64, Scope: netx.ScopeGlobal, Permanent: true},
+	}, nil
+}
+func (staticFRPEngineTestSysNet) Routes(table, family int) ([]netx.RouteInfo, error) {
+	if table != 0 && table != netx.RouteTableMain {
+		return nil, nil
+	}
+	if family == netx.FamilyV6 {
+		return nil, nil
+	}
+	return []netx.RouteInfo{
+		{Table: netx.RouteTableMain, Family: netx.FamilyV4, Dst: netip.MustParsePrefix("0.0.0.0/0"), IsDefault: true, Gw: netip.MustParseAddr("192.168.1.1"), Src: netip.MustParseAddr("192.168.1.10"), LinkIndex: 2, LinkName: "eth0", Metric: 100},
+	}, nil
+}
+func (staticFRPEngineTestSysNet) Rules(int) ([]netx.RuleInfo, error) { return nil, nil }
+func (staticFRPEngineTestSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLookupResult, error) {
+	return netx.RouteLookupResult{LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1"), Src: netip.MustParseAddr("192.168.1.10"), Table: netx.RouteTableMain}, nil
+}
+func (staticFRPEngineTestSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) { return nil, nil }
 
 func boolPtr(v bool) *bool { return &v }
 
@@ -883,7 +912,7 @@ func TestFRPSHTTPSProxyWithIngressPROXYProtocolV2XFF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	netMgr := netx.NewManager(netx.Config{})
+	netMgr := netx.NewManager(netx.Config{Sys: staticFRPEngineTestSysNet{}})
 
 	ingSvc, err := ingress.NewService(ingress.ServiceConfig{
 		App:     app,

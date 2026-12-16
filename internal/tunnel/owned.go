@@ -10,6 +10,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -66,6 +67,14 @@ func (s *Service) RegisterServerRefChecker(fn func(ctx context.Context, serverID
 // IsServerRunning 返回指定 frp_server 当前在引擎中是否处于运行状态（供 Exposure 预检与健康检查使用）。
 func (s *Service) IsServerRunning(serverID string) bool {
 	return s.engine != nil && s.engine.IsRunning(strings.TrimSpace(serverID))
+}
+
+// ProxyRuntimeStatuses 返回指定运行中服务器下各代理的实时 frpc 运行状态映射（key 为代理名）。
+func (s *Service) ProxyRuntimeStatuses(serverID string) map[string]frpengine.ProxyRuntimeState {
+	if s.engine == nil {
+		return nil
+	}
+	return s.engine.ProxyStatuses(strings.TrimSpace(serverID))
 }
 
 var _ reconcile.StepApplier = (*Service)(nil)

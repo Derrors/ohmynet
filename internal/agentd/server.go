@@ -43,8 +43,8 @@ type ServerConfig struct {
 	AuthFailLimitPerMin int
 	AuthFailMaxKeys     int
 	ProbeLimitPerMin    int
-	OwnIPsFn            func() []netip.Addr
-	HasFamilyFn         func(ipv6 bool) bool
+	OwnIPsFn            func() []netip.Addr  // 可注入本机地址枚举函数（为空时枚举宿主网卡，测试应注入静态实现）
+	HasFamilyFn         func(ipv6 bool) bool // 可注入出网地址族探测函数（为空时枚举宿主网卡，测试应注入静态实现）
 }
 
 // Server 为 ohmynet-agent 的完整运行实例（HTTPS TLS 1.3 API + 内嵌 frps + 入站探测）。

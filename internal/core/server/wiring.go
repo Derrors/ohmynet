@@ -53,11 +53,6 @@ type ServiceOptions struct {
 	NetTracer     *netx.Tracer
 }
 
-// NewServices 使用默认选项（关闭 fake DNS 服务商）初始化核心与业务服务。
-func NewServices(app core.App, masterKey *secret.MasterKey, logger *slog.Logger) (*Services, error) {
-	return NewServicesWithOptions(app, masterKey, logger, ServiceOptions{})
-}
-
 // NewServicesWithOptions 初始化并装配全部核心与业务服务（带失败时 LIFO 自动回滚清理栈）。
 func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *slog.Logger, opts ServiceOptions) (*Services, error) {
 	if logger == nil {

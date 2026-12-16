@@ -2,7 +2,10 @@ package server_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -10,7 +13,85 @@ import (
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/adapter/zteont"
 	"github.com/Derrors/ohmynet/migrations"
+	"golang.org/x/crypto/bcrypt"
 )
+
+// runHookOpWithWatchdog 在后台协程中执行钩子操作并监控潜在重入死锁。
+// 若超过 watchdog 仍未返回，会先等待慢协程退出（上限 drainWait）再中止测试，
+// 防止测试提前进入 t.Cleanup 关闭 PocketBase app 后被在途协程触发 SIGSEGV。
+func runHookOpWithWatchdog(watchdog, drainWait time.Duration, fn func() error) (timedOut bool, drained bool, opErr error) {
+	ch := make(chan error, 1)
+	go func() { ch <- fn() }()
+
+	timer := time.NewTimer(watchdog)
+	defer timer.Stop()
+	select {
+	case err := <-ch:
+		return false, true, err
+	case <-timer.C:
+		if drainWait <= 0 {
+			return true, false, nil
+		}
+		drainTimer := time.NewTimer(drainWait)
+		defer drainTimer.Stop()
+		select {
+		case err := <-ch:
+			return true, true, err
+		case <-drainTimer.C:
+			return true, false, nil
+		}
+	}
+}
+
+func mustRunHookOp(t *testing.T, watchdog time.Duration, label string, fn func() error) {
+	t.Helper()
+	drainWait := 10 * time.Second
+	if dl, ok := t.Deadline(); ok {
+		if rem := time.Until(dl) - 3*time.Second; rem > 0 && rem < drainWait {
+			drainWait = rem
+		}
+	}
+	timedOut, drained, err := runHookOpWithWatchdog(watchdog, drainWait, fn)
+	if timedOut {
+		t.Fatalf("%s timed out after %v (possible hook reentrancy deadlock; goroutine drained before cleanup=%v, err=%v)", label, watchdog, drained, err)
+	}
+	if err != nil {
+		t.Fatalf("%s failed: %v", label, err)
+	}
+}
+
+// TestHookWatchdogWaitsForSlowGoroutineBeforeCleanup 验证失败/超时路径下看门狗会等待慢协程退出后再进入资源清理，
+// 避免关闭底层 app 后触发 use-after-close / SIGSEGV。
+func TestHookWatchdogWaitsForSlowGoroutineBeforeCleanup(t *testing.T) {
+	t.Parallel()
+	var closed atomic.Bool
+	var usedAfterClose atomic.Bool
+	release := make(chan struct{})
+
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		close(release)
+	}()
+
+	timedOut, drained, _ := runHookOpWithWatchdog(15*time.Millisecond, 2*time.Second, func() error {
+		<-release
+		if closed.Load() {
+			usedAfterClose.Store(true)
+		}
+		return nil
+	})
+	closed.Store(true)
+
+	if !timedOut {
+		t.Fatalf("expected slow operation to trigger watchdog timeout")
+	}
+	if !drained {
+		t.Fatalf("expected watchdog to wait for slow goroutine exit before returning")
+	}
+	if usedAfterClose.Load() {
+		t.Fatalf("slow goroutine touched resource after cleanup closed it")
+	}
+}
 
 // TestONTConfigurePasswordUpdateWithHooksDoesNotDeadlock 验证在真实组合根钩子注册后，
 // 已配置光猫适配器再次保存新密码不会因写锁与密钥更新钩子重入而死锁，且后续设备写入操作保持畅通。
@@ -42,8 +123,7 @@ func TestONTConfigurePasswordUpdateWithHooksDoesNotDeadlock(t *testing.T) {
 
 	// 再次保存新密码会调用 secrets.Update，并同步触发 OnRecordAfterUpdateSuccess(secrets)。
 	passV2 := "rotated-ont-pass"
-	done := make(chan error, 1)
-	go func() {
+	mustRunHookOp(t, 15*time.Second, "update-ont-password", func() error {
 		_, cfgErr := svcs.Device.ConfigureONTAdapter(ctx, "admin-1", "127.0.0.1", ontDev.ID, device.ONTAdapterConfigInput{
 			Adapter:         zteont.AdapterID,
 			Address:         "http://192.168.1.1",
@@ -52,50 +132,23 @@ func TestONTConfigurePasswordUpdateWithHooksDoesNotDeadlock(t *testing.T) {
 			PollIntervalSec: 300,
 			Enabled:         true,
 		})
-		done <- cfgErr
-	}()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("update ONT password failed: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("ConfigureONTAdapter deadlocked when updating an existing ONT credential with server hooks registered")
-	}
+		return cfgErr
+	})
 
 	// 验证设备模块写锁已正常释放，后续设备更新与解绑均可在短时间内返回。
 	newName := "Home ONT Updated"
-	editDone := make(chan error, 1)
-	go func() {
+	mustRunHookOp(t, 15*time.Second, "device-update-after-ont-rotation", func() error {
 		_, uErr := svcs.Device.Update(ctx, "admin-1", "127.0.0.1", ontDev.ID, device.UpdateInput{
 			Name: &newName,
 		})
-		editDone <- uErr
-	}()
-	select {
-	case err := <-editDone:
-		if err != nil {
-			t.Fatalf("device Update after ONT password rotation failed: %v", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("device.Update blocked after ONT password rotation")
-	}
+		return uErr
+	})
 
 	// 解绑后再确认密钥与设备状态均可正常清理。
-	detachDone := make(chan error, 1)
-	go func() {
+	mustRunHookOp(t, 15*time.Second, "detach-ont-adapter", func() error {
 		_, dErr := svcs.Device.DetachONTAdapter(ctx, "admin-1", "127.0.0.1", ontDev.ID)
-		detachDone <- dErr
-	}()
-	select {
-	case err := <-detachDone:
-		if err != nil {
-			t.Fatalf("DetachONTAdapter failed: %v", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("DetachONTAdapter blocked")
-	}
+		return dErr
+	})
 }
 
 // TestSecretHooksDispatchByKindWithoutReentrancyBlock 验证真实钩子装配下：
@@ -142,19 +195,26 @@ func TestSecretHooksDispatchByKindWithoutReentrancyBlock(t *testing.T) {
 		t.Fatalf("save paused ONT status: %v", err)
 	}
 
-	// 1. 遍历所有非系统托管 kind，执行 Create -> Update -> Delete，均需在超时内完成且不阻塞。
+	// 1. 遍历所有非系统托管 kind，执行 Create -> Update -> Delete，均需在不阻塞的前提下完成。
+	// basic_auth 使用低 cost 合法预哈希 JSON（仍走完校验、加密、落库与 ingress 钩子），避免 -race 并发负载下
+	// DefaultCost bcrypt 触发无意义的 CPU 争用超时。
+	makePreHashedBasicAuth := func(user, pass string) string {
+		h, hErr := bcrypt.GenerateFromPassword([]byte(pass), bcrypt.MinCost)
+		if hErr != nil {
+			t.Fatalf("generate min-cost bcrypt hash: %v", hErr)
+		}
+		raw, mErr := json.Marshal(map[string]string{
+			"username":      user,
+			"password_hash": string(h),
+		})
+		if mErr != nil {
+			t.Fatalf("marshal basic_auth payload: %v", mErr)
+		}
+		return string(raw)
+	}
 	runWithTimeout := func(label string, fn func() error) {
 		t.Helper()
-		ch := make(chan error, 1)
-		go func() { ch <- fn() }()
-		select {
-		case err := <-ch:
-			if err != nil {
-				t.Fatalf("%s failed: %v", label, err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("%s timed out (possible hook reentrancy deadlock)", label)
-		}
+		mustRunHookOp(t, 15*time.Second, label, fn)
 	}
 
 	for _, kind := range secret.AllowedKinds {
@@ -164,11 +224,11 @@ func TestSecretHooksDispatchByKindWithoutReentrancyBlock(t *testing.T) {
 		val1 := "secret-v1-" + kind
 		val2 := "secret-v2-" + kind
 		if kind == secret.KindBasicAuth {
-			val1 = "user1:pass1"
-			val2 = "user1:pass2"
+			val1 = makePreHashedBasicAuth("user1", "pass1")
+			val2 = makePreHashedBasicAuth("user1", "pass2")
 		}
 		var createdID string
-		runWithTimeout("create-"+kind, func() error {
+		runWithTimeout(fmt.Sprintf("create-%s", kind), func() error {
 			meta, cErr := svcs.Secret.Create(ctx, "admin-1", "127.0.0.1", secret.CreateInput{
 				Name:  "hook-matrix-" + kind,
 				Kind:  kind,

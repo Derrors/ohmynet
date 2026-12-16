@@ -189,6 +189,8 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 		FRPSBindAddr:        "127.0.0.1",
 		AllowPrivateTargets: true,
 		SelfAddrs:           []netip.Addr{netip.MustParseAddr("198.51.100.20")},
+		OwnIPsFn:            func() []netip.Addr { return nil },
+		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
 	})
 	if err != nil {
 		t.Fatalf("agentd.NewServer: %v", err)

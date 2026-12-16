@@ -233,6 +233,8 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 		Logger:              logger,
 		Now:                 clock,
 		AuthFailLimitPerMin: 12,
+		OwnIPsFn:            func() []netip.Addr { return nil },
+		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -426,7 +428,11 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 		netip.MustParseAddr("127.0.0.1"),
 	}
 
-	strictProber := agentd.NewProber(agentd.ProberConfig{AllowPrivateTargets: false})
+	strictProber := agentd.NewProber(agentd.ProberConfig{
+		AllowPrivateTargets: false,
+		OwnIPsFn:            func() []netip.Addr { return nil },
+		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
+	})
 	forbiddenStrict := []string{
 		"127.0.0.1",
 		"::1",
@@ -463,7 +469,11 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 	}
 
 	// 开启 --allow-private-probe-targets 放行私网与回环，但仍拒绝 IPv4-mapped IPv6、组播、未指定与 agent 非回环自身 IP。
-	testProber := agentd.NewProber(agentd.ProberConfig{AllowPrivateTargets: true})
+	testProber := agentd.NewProber(agentd.ProberConfig{
+		AllowPrivateTargets: true,
+		OwnIPsFn:            func() []netip.Addr { return nil },
+		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
+	})
 	for _, allowed := range []string{"127.0.0.1", "::1", "172.31.88.17", "10.0.0.5", "192.168.1.10"} {
 		if _, err := testProber.ValidateTargetIP(allowed, ownIPs); err != nil {
 			t.Errorf("test prober expected %q allowed, got: %v", allowed, err)
@@ -554,6 +564,7 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 		ListenAddr:          "127.0.0.1:0",
 		FRPSBindAddr:        "127.0.0.1",
 		AllowPrivateTargets: true,
+		OwnIPsFn:            func() []netip.Addr { return nil },
 		HasFamilyFn: func(ipv6 bool) bool {
 			return !ipv6 // 模拟无 IPv6 出口
 		},
@@ -704,6 +715,8 @@ func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
 		FRPSBindAddr:        "127.0.0.1",
 		AllowPrivateTargets: false, // frps_port 例外在关闭测试开关时也必须工作！
 		Logger:              logger,
+		OwnIPsFn:            func() []netip.Addr { return nil },
+		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
 	})
 	if err != nil {
 		t.Fatal(err)

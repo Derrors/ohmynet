@@ -87,7 +87,9 @@ func TestRegisterHooksDecoupledFromTrafficNil(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load key: %v", err)
 	}
-	svcs, err := server.NewServices(app, mk, nil)
+	svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{
+		SysNet: staticMCPTestSysNet{},
+	})
 	if err != nil {
 		t.Fatalf("new services: %v", err)
 	}
@@ -190,6 +192,7 @@ func TestCrossModuleAdaptersWiredInServer(t *testing.T) {
 	svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{
 		DataRootDir:   rootDir,
 		EnableFakeDNS: true,
+		SysNet:        staticMCPTestSysNet{},
 	})
 	if err != nil {
 		t.Fatalf("new services: %v", err)
@@ -298,6 +301,7 @@ func TestServicesStopCompletesExposureRollbackBeforeStoppingDependents(t *testin
 	svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{
 		DataRootDir:   rootDir,
 		EnableFakeDNS: true,
+		SysNet:        staticMCPTestSysNet{},
 	})
 	if err != nil {
 		t.Fatalf("new services: %v", err)

@@ -12,17 +12,22 @@ import (
 
 // WSHeartbeatOptions 配置 WebSocket 会话的 Ping 心跳与静默超时参数。
 type WSHeartbeatOptions struct {
-	Interval   time.Duration
-	Timeout    time.Duration
-	Logger     *slog.Logger
-	StreamName string
-	InstanceID string
+	Interval     time.Duration
+	Timeout      time.Duration
+	PingTimeout  time.Duration // 可选单次 Ping 超时（为空时按 Interval/2 夹逼至 [20ms, 5s]）
+	Logger       *slog.Logger
+	StreamName   string
+	InstanceID   string
+	NowFn        func() time.Time // 可选时钟（为空时使用 time.Now）
+	TickCh       <-chan time.Time // 可选心跳节拍通道（为空时内部创建 time.NewTicker）
+	OnPingResult func(err error)  // 可选单次 Ping 完成回调（在成功 Touch 之后触发）
 }
 
 // WSHeartbeat 管理单条 WebSocket 会话的周期性 Ping 与静默超时强制断连。
 // 每次成功读取业务消息时调用 Touch；会话结束时调用 Stop（幂等并等待心跳协程退出）。
 type WSHeartbeat struct {
 	lastActivity atomic.Int64
+	nowFn        func() time.Time
 	cancel       context.CancelFunc
 	conn         *websocket.Conn
 	wg           sync.WaitGroup
@@ -49,9 +54,14 @@ func StartWSHeartbeat(ctx context.Context, conn *websocket.Conn, opts WSHeartbea
 	if streamName == "" {
 		streamName = "websocket"
 	}
+	nowFn := opts.NowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 
 	hbCtx, hbCancel := context.WithCancel(ctx)
 	hb := &WSHeartbeat{
+		nowFn:  nowFn,
 		cancel: hbCancel,
 		conn:   conn,
 	}
@@ -60,11 +70,15 @@ func StartWSHeartbeat(ctx context.Context, conn *websocket.Conn, opts WSHeartbea
 	hb.wg.Add(1)
 	go func() {
 		defer hb.wg.Done()
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+		tickCh := opts.TickCh
+		if tickCh == nil {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			tickCh = ticker.C
+		}
 
 		checkTimeout := func() bool {
-			idle := time.Since(time.Unix(0, hb.lastActivity.Load()))
+			idle := nowFn().Sub(time.Unix(0, hb.lastActivity.Load()))
 			if idle > timeout {
 				logger.Warn("mihomo websocket silent timeout; terminating",
 					"stream", streamName,
@@ -82,23 +96,30 @@ func StartWSHeartbeat(ctx context.Context, conn *websocket.Conn, opts WSHeartbea
 			select {
 			case <-hbCtx.Done():
 				return
-			case <-ticker.C:
+			case <-tickCh:
 				if checkTimeout() {
 					return
 				}
-				pingTimeout := interval / 2
-				if pingTimeout < 20*time.Millisecond {
-					pingTimeout = 20 * time.Millisecond
-				}
-				if pingTimeout > 5*time.Second {
-					pingTimeout = 5 * time.Second
+				pingTimeout := opts.PingTimeout
+				if pingTimeout <= 0 {
+					pingTimeout = interval / 2
+					if pingTimeout < 20*time.Millisecond {
+						pingTimeout = 20 * time.Millisecond
+					}
+					if pingTimeout > 5*time.Second {
+						pingTimeout = 5 * time.Second
+					}
 				}
 				pCtx, pCancel := context.WithTimeout(hbCtx, pingTimeout)
 				err := conn.Ping(pCtx)
 				pCancel()
 				if err == nil {
 					hb.Touch()
-				} else if hbCtx.Err() == nil && checkTimeout() {
+				}
+				if opts.OnPingResult != nil {
+					opts.OnPingResult(err)
+				}
+				if err != nil && hbCtx.Err() == nil && checkTimeout() {
 					return
 				}
 			}
@@ -110,7 +131,11 @@ func StartWSHeartbeat(ctx context.Context, conn *websocket.Conn, opts WSHeartbea
 
 // Touch 记录最新活跃时间（读取到业务帧或收到 Pong 时调用）。
 func (h *WSHeartbeat) Touch() {
-	h.lastActivity.Store(time.Now().UnixNano())
+	nowFn := h.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	h.lastActivity.Store(nowFn().UnixNano())
 }
 
 // Stop 停止心跳协程并关闭底层连接，等待协程完全退出（可安全重复调用）。

@@ -30,7 +30,7 @@ func TestOwnedRouteReconcilerProtectionAndIdempotency(t *testing.T) {
 	exec := reconcile.NewExecutor(auditSvc)
 	svc, err := ingress.NewService(ingress.ServiceConfig{
 		App:           app,
-		NetMgr:        netx.NewManager(netx.Config{}),
+		NetMgr:        netx.NewManager(netx.Config{Sys: staticIngressTestSysNet{}}),
 		Secrets:       secSvc,
 		Audit:         auditSvc,
 		Reconciler:    exec,

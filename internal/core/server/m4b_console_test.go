@@ -67,7 +67,9 @@ func doJSONReq(t *testing.T, baseURL, method, path, bearer string, body any) (*h
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	directClient := &http.Client{Transport: &http.Transport{}}
+	defer directClient.CloseIdleConnections()
+	resp, err := directClient.Do(req)
 	if err != nil {
 		t.Fatalf("do request %s %s: %v", method, path, err)
 	}
@@ -360,6 +362,7 @@ rules:
 	}
 	svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{
 		DataRootDir: tmpDir,
+		SysNet:      staticMCPTestSysNet{},
 	})
 	if err != nil {
 		t.Fatalf("new services: %v", err)
@@ -526,7 +529,9 @@ rules:
 	wsBase := "ws" + strings.TrimPrefix(apiSrv.URL, "http") + base + "/logs/ws"
 
 	// 5a. 禁止 ?token=
-	_, rResp, err := websocket.Dial(ctx, wsBase+"?token="+viewerTok, nil)
+	_, rResp, err := websocket.Dial(ctx, wsBase+"?token="+viewerTok, &websocket.DialOptions{
+		HTTPClient: apiSrv.Client(),
+	})
 	if err == nil || (rResp != nil && rResp.StatusCode != http.StatusUnauthorized) {
 		t.Fatalf("expected 401 rejecting ?token=, got err=%v resp=%v", err, rResp)
 	}
@@ -541,6 +546,7 @@ rules:
 
 	// 5c. 跨站 Origin 拒绝（不消耗票据）
 	_, rResp, err = websocket.Dial(ctx, wsBase+"?level=info", &websocket.DialOptions{
+		HTTPClient:   apiSrv.Client(),
 		Subprotocols: []string{"ohmynet-ticket." + ticketRes.Ticket},
 		HTTPHeader:   http.Header{"Origin": []string{"https://evil.example.com"}},
 	})
@@ -550,6 +556,7 @@ rules:
 
 	// 5d. 非法 level 拒绝（不消耗票据）
 	_, rResp, err = websocket.Dial(ctx, wsBase+"?level=trace", &websocket.DialOptions{
+		HTTPClient:   apiSrv.Client(),
 		Subprotocols: []string{"ohmynet-ticket." + ticketRes.Ticket},
 	})
 	if err == nil || (rResp != nil && rResp.StatusCode != http.StatusBadRequest) {
@@ -560,6 +567,7 @@ rules:
 	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer dialCancel()
 	wsConn, _, err := websocket.Dial(dialCtx, wsBase+"?level=info", &websocket.DialOptions{
+		HTTPClient:   apiSrv.Client(),
 		Subprotocols: []string{"ohmynet-ticket." + ticketRes.Ticket},
 	})
 	if err != nil {
@@ -569,6 +577,7 @@ rules:
 
 	// 票据已被消费，重复使用应返回 401
 	_, rResp, err = websocket.Dial(ctx, wsBase+"?level=info", &websocket.DialOptions{
+		HTTPClient:   apiSrv.Client(),
 		Subprotocols: []string{"ohmynet-ticket." + ticketRes.Ticket},
 	})
 	if err == nil || (rResp != nil && rResp.StatusCode != http.StatusUnauthorized) {

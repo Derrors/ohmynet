@@ -34,6 +34,36 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
+type staticIngressInternalSysNet struct{}
+
+func (staticIngressInternalSysNet) Links() ([]netx.LinkInfo, error) {
+	return []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}}, nil
+}
+func (staticIngressInternalSysNet) Addrs(string) ([]netx.IPAddrInfo, error) {
+	return []netx.IPAddrInfo{
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
+		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8::10"), PrefixLen: 64, Scope: netx.ScopeGlobal, Permanent: true},
+	}, nil
+}
+func (staticIngressInternalSysNet) Routes(table, family int) ([]netx.RouteInfo, error) {
+	if table != 0 && table != netx.RouteTableMain {
+		return nil, nil
+	}
+	if family == netx.FamilyV6 {
+		return nil, nil
+	}
+	return []netx.RouteInfo{
+		{Table: netx.RouteTableMain, Family: netx.FamilyV4, Dst: netip.MustParsePrefix("0.0.0.0/0"), IsDefault: true, Gw: netip.MustParseAddr("192.168.1.1"), Src: netip.MustParseAddr("192.168.1.10"), LinkIndex: 2, LinkName: "eth0", Metric: 100},
+	}, nil
+}
+func (staticIngressInternalSysNet) Rules(int) ([]netx.RuleInfo, error) { return nil, nil }
+func (staticIngressInternalSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLookupResult, error) {
+	return netx.RouteLookupResult{LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1"), Src: netip.MustParseAddr("192.168.1.10"), Table: netx.RouteTableMain}, nil
+}
+func (staticIngressInternalSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) {
+	return nil, nil
+}
+
 func setupInternalIngressService(t *testing.T, netMgr *netx.Manager) (*Service, *core.BaseApp, *secret.Service) {
 	return setupInternalIngressServiceWithNow(t, netMgr, nil)
 }
@@ -49,7 +79,10 @@ func setupInternalIngressServiceWithNow(t *testing.T, netMgr *netx.Manager, nowF
 		t.Fatal(err)
 	}
 	if netMgr == nil {
-		netMgr = netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")})
+		netMgr = netx.NewManager(netx.Config{
+			Sys:              staticIngressInternalSysNet{},
+			OverrideSourceV4: netip.MustParseAddr("192.168.1.10"),
+		})
 	}
 	svc, err := NewService(ServiceConfig{
 		App:           app,

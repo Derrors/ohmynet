@@ -43,7 +43,7 @@ func setupIngressWithCapturedLogs(t *testing.T, adminAddr string) (*ingressTestE
 	if err != nil {
 		t.Fatal(err)
 	}
-	netMgr := netx.NewManager(netx.Config{})
+	netMgr := netx.NewManager(netx.Config{Sys: staticIngressTestSysNet{}})
 
 	accessBuf := &syncBuffer{}
 	errBuf := &syncBuffer{}
@@ -467,6 +467,7 @@ func TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache(t *te
 	localV6 := netip.MustParseAddr("2001:db8:1::50")
 	var lookupCount atomic.Int32
 	netMgr := netx.NewManager(netx.Config{
+		Sys: staticIngressTestSysNet{},
 		LocalHostLookup: func(_ context.Context, host string) ([]netip.Addr, error) {
 			lookupCount.Add(1)
 			switch strings.ToLower(strings.TrimSpace(host)) {
@@ -674,6 +675,7 @@ func TestAdminTargetNegativeCacheUsesShortTTL(t *testing.T) {
 	}
 
 	netMgr := netx.NewManager(netx.Config{
+		Sys: staticIngressTestSysNet{},
 		LocalHostLookup: func(_ context.Context, host string) ([]netip.Addr, error) {
 			switch strings.ToLower(strings.TrimSpace(host)) {
 			case "dynnas":
