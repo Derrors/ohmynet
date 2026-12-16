@@ -40,10 +40,9 @@ import (
 	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 
-	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	proxyproto "github.com/pires/go-proxyproto"
 )
 
@@ -201,14 +200,7 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 
 	// 3. 初始化完整控制面（PocketBase + Reconciler + ddns/acme/ingress/tunnel/agent/exposure）
 	rootDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap app: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	auditSvc := audit.NewService(app, logger)

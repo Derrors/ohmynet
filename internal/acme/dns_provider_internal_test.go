@@ -12,10 +12,10 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"github.com/miekg/dns"
 )
 
@@ -230,14 +230,7 @@ func TestPreCheckTwoAuthoritativeNSAndCancel(t *testing.T) {
 // TestPresentPersistsPendingTXTBeforeAddTXT 验证 M10：
 // Present 必须先持久化 acme_pending_txt 再调用 AddTXT；当 AddTXT 失败且即时回滚也失败时，待清理表必须保留该记录供后续补清。
 func TestPresentPersistsPendingTXTBeforeAddTXT(t *testing.T) {
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap: %v", err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewApp(t)
 
 	pendingCol, err := app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
 	if err != nil {

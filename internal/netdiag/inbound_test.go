@@ -28,10 +28,10 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 )
 
 type mockInboundAgentProber struct {
@@ -88,14 +88,7 @@ func newLoopbackSysNet() *fakeSysNet {
 func newTestInboundNetdiagService(t *testing.T, sys *fakeSysNet) *netdiag.Service {
 	t.Helper()
 	rootDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
 
 	netMgr := netx.NewManager(netx.Config{Sys: sys})
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -532,14 +525,7 @@ func TestCandidatePortSkippedNonceMismatchAndConcurrentMutex(t *testing.T) {
 }
 
 func TestExposurePathsAndInboundIPv6PortFallback(t *testing.T) {
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(t.TempDir(), "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(t.TempDir(), "pb_data"))
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	svc := netdiag.NewService(netdiag.ServiceConfig{
 		App:    app,

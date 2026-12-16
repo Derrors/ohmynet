@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -20,7 +21,10 @@ import (
 
 func TestDeleteAgentCleansOnlyUnreferencedSystemGeneratedFRPSecrets(t *testing.T) {
 	ctx := context.Background()
-	env := setupAgentTestEnv(t, nil, nil)
+	// 强制删除路径会先尝试远端吊销；使用即时返回失败的假解析器避免等待真实黑洞地址超时。
+	env := setupAgentTestEnv(t, nil, func(context.Context, string) ([]netip.Addr, error) {
+		return nil, errors.New("agent offline in unit test")
+	})
 
 	// 创建用户自建 frp 密钥（无 system_owner）
 	userSec, err := env.secretRaw.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
@@ -48,7 +52,7 @@ func TestDeleteAgentCleansOnlyUnreferencedSystemGeneratedFRPSecrets(t *testing.T
 		}
 		rec := core.NewRecord(col)
 		rec.Set("name", name)
-		rec.Set("url", "https://198.51.100.10:9443")
+		rec.Set("url", "https://offline.example.test:9443")
 		rec.Set("spki_sha256", "sha256:0000000000000000000000000000000000000000000000000000000000000000")
 		rec.Set("token", tokSec.ID)
 		rec.Set("enabled", true)

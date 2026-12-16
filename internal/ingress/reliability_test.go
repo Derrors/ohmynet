@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	_ "github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -252,14 +253,7 @@ func TestAccessLogResponseWriterInterim1xx(t *testing.T) {
 
 func newInternalTestApp(t *testing.T) (core.App, *secret.Service) {
 	t.Helper()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap app: %v", err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatalf("run migrations: %v", err)
-	}
+	app := pbtest.NewApp(t)
 	keyBytes := make([]byte, secret.MasterKeySize)
 	if _, err := rand.Read(keyBytes); err != nil {
 		t.Fatalf("master key bytes: %v", err)

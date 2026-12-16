@@ -19,11 +19,11 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	_ "github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"github.com/coder/websocket"
 )
 
@@ -500,14 +500,7 @@ func TestMihomoInstancesServiceCRUDResolveAndDeleteHooks(t *testing.T) {
 	defer mockCtrl.Close()
 
 	dataDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(dataDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(dataDir, "pb_data"))
 
 	auditSvc := audit.NewService(app, nil)
 	authSvc := auth.NewService(app, auditSvc, nil)
@@ -783,14 +776,7 @@ func TestReadOnlyClientRejectsControllerURLQueryAndFragment(t *testing.T) {
 // TestInstance 拒绝请求且返回固定文案（不回显 URL）；重新保存合法地址后标志清零。
 func TestLegacyStoredControllerURLWithQueryFlagsNeedsResaveAndBlocksRequests(t *testing.T) {
 	dataDir := t.TempDir()
-	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(dataDir, "pb_data")})
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.RunAllMigrations(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	app := pbtest.NewAppAt(t, filepath.Join(dataDir, "pb_data"))
 
 	auditSvc := audit.NewService(app, nil)
 	km, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{DataRootDir: dataDir})
