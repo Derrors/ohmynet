@@ -173,22 +173,21 @@ func ReadRegularConfigWithFS(fs FileSystem, configPath string) ([]byte, os.FileI
 	return raw, info, nil
 }
 
-// ReadAllManagedProviderFiles 读取 <config_dir>/ohmynet-providers/ 下全部常规 .yaml 文件及其 SHA-256（拒绝符号链接）。
-func ReadAllManagedProviderFiles(fs FileSystem, configPath string) (map[string][]byte, map[string]string, error) {
+// walkManagedProviderFiles 统一遍历 <config_dir>/ohmynet-providers/ 下所有合法的常规 .yaml 文件（拒绝符号链接），
+// 供 ReadAllManagedProviderFiles 与 HashAllManagedProviderFiles 共用同一套目录枚举与校验逻辑。
+func walkManagedProviderFiles(fs FileSystem, configPath string, visit func(name, fullPath string) error) error {
 	provDir, err := ProviderDirForConfig(fs, configPath)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	entries, err := fs.ReadDir(provDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return map[string][]byte{}, map[string]string{}, nil
+			return nil
 		}
-		return nil, nil, fmt.Errorf("read provider directory: %w", err)
+		return fmt.Errorf("read provider directory: %w", err)
 	}
 
-	files := make(map[string][]byte, len(entries))
-	hashes := make(map[string]string, len(entries))
 	names := make([]string, 0, len(entries))
 	for _, ent := range entries {
 		names = append(names, ent.Name())
@@ -204,14 +203,30 @@ func ReadAllManagedProviderFiles(fs FileSystem, configPath string) (map[string][
 		}
 		_, fullPath, err := ValidateProviderTargetPath(fs, configPath, name)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
+		if err := visit(name, fullPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ReadAllManagedProviderFiles 读取 <config_dir>/ohmynet-providers/ 下全部常规 .yaml 文件及其 SHA-256（拒绝符号链接）。
+func ReadAllManagedProviderFiles(fs FileSystem, configPath string) (map[string][]byte, map[string]string, error) {
+	files := make(map[string][]byte)
+	hashes := make(map[string]string)
+	err := walkManagedProviderFiles(fs, configPath, func(name, fullPath string) error {
 		raw, err := fs.ReadFile(fullPath)
 		if err != nil {
-			return nil, nil, fmt.Errorf("read provider file %s: %w", name, err)
+			return fmt.Errorf("read provider file %s: %w", name, err)
 		}
 		files[name] = raw
 		hashes[name] = SHA256Hex(raw)
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	return files, hashes, nil
 }
@@ -254,41 +269,17 @@ func HashRegularConfigWithFS(fs FileSystem, configPath string) (string, os.FileI
 
 // HashAllManagedProviderFiles 流式计算 <config_dir>/ohmynet-providers/ 下全部常规 .yaml 文件的 SHA-256（拒绝符号链接，不保留内容）。
 func HashAllManagedProviderFiles(fs FileSystem, configPath string) (map[string]string, error) {
-	provDir, err := ProviderDirForConfig(fs, configPath)
-	if err != nil {
-		return nil, err
-	}
-	entries, err := fs.ReadDir(provDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return map[string]string{}, nil
-		}
-		return nil, fmt.Errorf("read provider directory: %w", err)
-	}
-
-	hashes := make(map[string]string, len(entries))
-	names := make([]string, 0, len(entries))
-	for _, ent := range entries {
-		names = append(names, ent.Name())
-	}
-	sort.Strings(names)
-
-	for _, name := range names {
-		if !strings.HasSuffix(name, ".yaml") {
-			continue
-		}
-		if err := ValidateProviderFilename(name); err != nil {
-			continue
-		}
-		_, fullPath, err := ValidateProviderTargetPath(fs, configPath, name)
-		if err != nil {
-			return nil, err
-		}
+	hashes := make(map[string]string)
+	err := walkManagedProviderFiles(fs, configPath, func(name, fullPath string) error {
 		sum, err := hashFileStream(fs, fullPath)
 		if err != nil {
-			return nil, fmt.Errorf("hash provider file %s: %w", name, err)
+			return fmt.Errorf("hash provider file %s: %w", name, err)
 		}
 		hashes[name] = sum
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return hashes, nil
 }

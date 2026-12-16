@@ -136,6 +136,9 @@ type faviconProxy struct {
 	rateHits []time.Time
 	inflight map[string]*faviconInflight
 	diskMu   sync.Mutex
+
+	// beforeFinishHook 仅供同包测试在关闭 call.done 与 wg.Done 之前阻塞抓取协程，确定性验证 Stop 等待逻辑。
+	beforeFinishHook func()
 }
 
 func newFaviconProxy(opts FaviconProxyOptions) *faviconProxy {
@@ -363,6 +366,9 @@ func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*
 
 		call.res = res
 		call.err = fetchErr
+		if hook := p.beforeFinishHook; hook != nil {
+			hook()
+		}
 	}()
 
 	select {

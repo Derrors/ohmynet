@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
@@ -63,9 +64,12 @@ type Service struct {
 	hub     *Hub
 	gwCache *gatewayCache
 
-	hooksMu sync.RWMutex
-	hooks   []InstanceHooks
+	hooksMu  sync.RWMutex
+	hooks    []InstanceHooks
+	notifyMu sync.Mutex // 串行化 UpdateInstance 后置通知与 DeleteInstance 后置清理，防止并发更新为已删实例重启采集器
 }
+
+const postDeleteCleanupTimeout = 30 * time.Second
 
 // NewService 创建 mihomo 服务实例。
 func NewService(cfg ServiceConfig) (*Service, error) {
@@ -536,11 +540,16 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	}
 
 	dto := s.recordToDTO(ctx, rec)
-	if s.gwCache != nil {
-		s.gwCache.invalidateInstance(rec.Id)
+	s.notifyMu.Lock()
+	if freshRec, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, rec.Id); findErr == nil {
+		dto = s.recordToDTO(ctx, freshRec)
+		if s.gwCache != nil {
+			s.gwCache.invalidateInstance(rec.Id)
+		}
+		s.hub.NotifyInstanceChanged(rec.Id)
+		s.notifyChanged(dto)
 	}
-	s.hub.NotifyInstanceChanged(rec.Id)
-	s.notifyChanged(dto)
+	s.notifyMu.Unlock()
 	auditDetail := map[string]any{
 		"name":            dto.Name,
 		"controller_url":  dto.ControllerURL,
@@ -572,66 +581,95 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 }
 
 // DeleteInstance 删除 mihomo 实例：先停止采集并等待最后一次刷盘，再删除实例记录；
-// 若删库失败则恢复采集与 Hub 连接，仅在删除成功后才执行不可逆清理（流量历史、commitStates、托管条目与快照）。
+// 若删库失败则按逆序恢复（重新读取最新实例记录），仅在删除成功后才使用脱离请求取消的独立超时上下文
+// 执行不可逆清理（流量历史、commitStates、托管条目与快照），清理失败会在返回值与审计日志中体现。
 func (s *Service) DeleteInstance(ctx context.Context, actor, ip, id string, deleteTraffic bool) error {
 	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
 	if err != nil {
 		return ErrNotFound
 	}
 	name := rec.GetString("name")
-	dto := s.recordToDTO(ctx, rec)
 
-	// 1. 先通知下游模块执行可逆准备（停止采集并完成最终刷盘）；不可逆清理延后到 OnAfterDelete。
+	// 1. 先通知下游模块执行可逆准备（持久化待清理标记、停止采集并完成最终刷盘）；不可逆清理延后到 OnAfterDelete。
 	s.hooksMu.RLock()
 	hooks := append([]InstanceHooks(nil), s.hooks...)
 	s.hooksMu.RUnlock()
+
+	abortHooks := func(upTo int) {
+		if upTo < 0 {
+			return
+		}
+		freshRec, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+		if findErr != nil {
+			return
+		}
+		freshDTO := s.recordToDTO(context.WithoutCancel(ctx), freshRec)
+		for j := upTo; j >= 0; j-- {
+			if hooks[j].OnDeleteAborted != nil {
+				hooks[j].OnDeleteAborted(freshDTO)
+			}
+		}
+	}
+
 	for i, h := range hooks {
 		if h.OnBeforeDelete != nil {
 			if err := h.OnBeforeDelete(ctx, id, deleteTraffic); err != nil {
-				for j := 0; j < i; j++ {
-					if hooks[j].OnDeleteAborted != nil {
-						hooks[j].OnDeleteAborted(dto)
-					}
-				}
+				abortHooks(i - 1)
 				return fmt.Errorf("stop collector / prepare delete for instance %s: %w", id, err)
 			}
 		}
 	}
 
-	// 2. 删除实例记录；若失败则通知下游恢复已暂停的采集与 Hub 订阅，保留流量历史完好。
+	// 2. 删除实例记录；若失败则按逆序通知下游按最新库中记录恢复采集与撤销待清理标记，保留流量历史完好。
 	if err := s.app.Delete(rec); err != nil {
-		for _, h := range hooks {
-			if h.OnDeleteAborted != nil {
-				h.OnDeleteAborted(dto)
-			}
-		}
+		abortHooks(len(hooks) - 1)
 		return fmt.Errorf("delete mihomo instance: %w", err)
 	}
 
-	// 3. 实例记录删除成功后，断开 Hub 剩余连接、清理指标与 gateway 缓存，并通知下游执行不可逆清理。
+	// 3. 实例记录删除成功后，使用脱离请求取消且带独立超时的上下文断开 Hub 连接、清理缓存并执行不可逆清理。
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), postDeleteCleanupTimeout)
+	defer cleanupCancel()
+
+	s.notifyMu.Lock()
 	if s.gwCache != nil {
 		s.gwCache.invalidateInstance(id)
 	}
 	s.hub.DisconnectInstance(id)
+	var cleanupErrs []error
 	for _, h := range hooks {
 		if h.OnAfterDelete != nil {
-			if hookErr := h.OnAfterDelete(ctx, id, deleteTraffic); hookErr != nil {
-				s.logger.Warn("post-delete cleanup hook failed for mihomo instance", "instance_id", id, "error", hookErr)
+			if hookErr := h.OnAfterDelete(cleanupCtx, id, deleteTraffic); hookErr != nil {
+				cleanupErrs = append(cleanupErrs, hookErr)
+				s.logger.Warn("post-delete cleanup hook failed for mihomo instance",
+					"instance_id", id,
+					"error", redact.TextWithKey(nil, hookErr.Error()),
+				)
 			}
 		}
 	}
-	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+	s.notifyMu.Unlock()
+
+	detail := map[string]any{
+		"name":           name,
+		"delete_traffic": deleteTraffic,
+	}
+	auditResult := audit.ResultOK
+	var retErr error
+	if len(cleanupErrs) > 0 {
+		joined := errors.Join(cleanupErrs...)
+		auditResult = audit.ResultError
+		detail["cleanup_error"] = redact.TextWithKey(nil, joined.Error())
+		retErr = fmt.Errorf("mihomo instance %s deleted, but post-delete cleanup failed: %w", id, joined)
+	}
+	audit.RecordOrWarn(cleanupCtx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "mihomo.instance.delete",
 		Target: id,
-		Result: audit.ResultOK,
-		Detail: map[string]any{
-			"name":           name,
-			"delete_traffic": deleteTraffic,
-		},
-		IP: ip,
+		Result: auditResult,
+		Detail: detail,
+		IP:     ip,
 	})
-	return nil
+	return retErr
 }
 
 // TestInstance 只读调用 GET /version 校验实例地址和 secret 是否可用。

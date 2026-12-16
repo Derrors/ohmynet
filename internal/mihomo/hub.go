@@ -114,12 +114,14 @@ func (s *Subscription) deliver(snap Snapshot) bool {
 	select {
 	case <-s.ch:
 		overwritten = true
-		s.dropped.Add(1)
 	default:
 	}
 	select {
 	case s.ch <- snap:
 	default:
+	}
+	if overwritten {
+		s.dropped.Add(1)
 	}
 	return overwritten
 }

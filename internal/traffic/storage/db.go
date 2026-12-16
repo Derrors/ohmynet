@@ -13,11 +13,13 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Derrors/ohmynet/internal/geoip"
 
@@ -281,6 +283,117 @@ var AllInstanceTables = []string{
 	"rule_chain_traffic",
 	"rule_domain_traffic",
 	"rule_ip_traffic",
+}
+
+const pendingInstanceCleanupPrefix = "pending_instance_cleanup:"
+
+// PendingInstanceCleanup 表示记录在 traffic.db 中、待完成最终清理的 mihomo 实例标记。
+type PendingInstanceCleanup struct {
+	InstanceID    string `json:"instance_id"`
+	DeleteTraffic bool   `json:"delete_traffic"`
+	CreatedAtUnix int64  `json:"created_at_unix"`
+}
+
+func pendingInstanceCleanupKey(instanceID string) string {
+	return pendingInstanceCleanupPrefix + instanceID
+}
+
+// SetPendingInstanceCleanup 在删除实例记录前向 traffic_meta 写入待清理标记，
+// 用于在删除成功后清理失败或进程崩溃时由下次启动自动补完清理。
+func (d *DB) SetPendingInstanceCleanup(ctx context.Context, instanceID string, deleteTraffic bool) error {
+	if instanceID == "" {
+		return nil
+	}
+	payload, err := json.Marshal(PendingInstanceCleanup{
+		InstanceID:    instanceID,
+		DeleteTraffic: deleteTraffic,
+		CreatedAtUnix: time.Now().UTC().Unix(),
+	})
+	if err != nil {
+		return fmt.Errorf("marshal pending instance cleanup %s: %w", instanceID, err)
+	}
+	return d.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`INSERT OR REPLACE INTO traffic_meta (key, value) VALUES (?, ?)`,
+			pendingInstanceCleanupKey(instanceID), string(payload),
+		)
+		if err != nil {
+			return fmt.Errorf("set pending instance cleanup %s: %w", instanceID, err)
+		}
+		return nil
+	})
+}
+
+// ClearPendingInstanceCleanup 撤销指定实例的待清理标记（实例删除失败回滚，或启动恢复发现实例仍存在时调用）。
+func (d *DB) ClearPendingInstanceCleanup(ctx context.Context, instanceID string) error {
+	if instanceID == "" {
+		return nil
+	}
+	return d.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM traffic_meta WHERE key = ?`, pendingInstanceCleanupKey(instanceID)); err != nil {
+			return fmt.Errorf("clear pending instance cleanup %s: %w", instanceID, err)
+		}
+		return nil
+	})
+}
+
+// ListPendingInstanceCleanups 列出 traffic_meta 中所有尚未完成的实例待清理标记。
+func (d *DB) ListPendingInstanceCleanups(ctx context.Context) ([]PendingInstanceCleanup, error) {
+	rows, err := d.readDB.QueryContext(ctx,
+		`SELECT key, value FROM traffic_meta WHERE key LIKE ? ORDER BY key ASC`,
+		pendingInstanceCleanupPrefix+"%",
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list pending instance cleanups: %w", err)
+	}
+	defer rows.Close()
+
+	var out []PendingInstanceCleanup
+	for rows.Next() {
+		var key, val string
+		if err := rows.Scan(&key, &val); err != nil {
+			return nil, fmt.Errorf("scan pending instance cleanup: %w", err)
+		}
+		var item PendingInstanceCleanup
+		if err := json.Unmarshal([]byte(val), &item); err != nil {
+			// 解析失败时按最保守策略保留删除历史标记，避免旧标记永远卡住
+			item = PendingInstanceCleanup{
+				InstanceID:    strings.TrimPrefix(key, pendingInstanceCleanupPrefix),
+				DeleteTraffic: false,
+			}
+		}
+		if item.InstanceID == "" {
+			item.InstanceID = strings.TrimPrefix(key, pendingInstanceCleanupPrefix)
+		}
+		if item.InstanceID != "" {
+			out = append(out, item)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate pending instance cleanups: %w", err)
+	}
+	return out, nil
+}
+
+// CompleteInstanceCleanup 在单事务中按需删除该实例的全部流量统计数据并清除待清理标记；
+// 若事务失败回滚，待清理标记保持落盘以便重启恢复。
+func (d *DB) CompleteInstanceCleanup(ctx context.Context, instanceID string, deleteTraffic bool) error {
+	if instanceID == "" {
+		return nil
+	}
+	return d.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		if deleteTraffic {
+			for _, table := range AllInstanceTables {
+				if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE instance_id = ?`, table), instanceID); err != nil {
+					return fmt.Errorf("delete %s for instance %s: %w", table, instanceID, err)
+				}
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM traffic_meta WHERE key = ?`, pendingInstanceCleanupKey(instanceID)); err != nil {
+			return fmt.Errorf("clear pending instance cleanup %s: %w", instanceID, err)
+		}
+		return nil
+	})
 }
 
 // DeleteInstanceData 在单个事务中清除指定 instance_id 的全部流量统计数据（保留共享 geoip_cache/asn_cache）。

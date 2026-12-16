@@ -137,6 +137,8 @@ sudo systemctl restart ohmynet.service
 > sudo -u ohmynet /usr/local/bin/ohmynet superuser upsert admin@example.com '<strong-password>' --dir /var/lib/ohmynet
 > sudo systemctl start ohmynet
 > ```
+>
+> 请勿通过 PocketBase 超级管理员后台直接删除 `mihomo_instances` 记录：直接操作底层集合会绕过 ohmynet 的实例删除生命周期钩子（停止流量采集、清理流量历史及级联清理托管配置与代理数据），不受支持；删除 mihomo 实例请始终通过 ohmynet Web 控制台或 `DELETE /api/mihomo/instances/{id}` 接口执行。
 
 ---
 

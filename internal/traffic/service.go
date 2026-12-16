@@ -555,11 +555,11 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 			OnInstanceChanged: func(dto mihomo.InstanceDTO) {
 				svc.syncInstanceCollector(dto)
 			},
-			OnBeforeDelete: func(ctx context.Context, instanceID string, _ bool) error {
-				return svc.handleInstanceBeforeDelete(ctx, instanceID)
+			OnBeforeDelete: func(ctx context.Context, instanceID string, deleteTraffic bool) error {
+				return svc.handleInstanceBeforeDelete(ctx, instanceID, deleteTraffic)
 			},
 			OnDeleteAborted: func(dto mihomo.InstanceDTO) {
-				svc.syncInstanceCollector(dto)
+				svc.handleInstanceDeleteAborted(dto)
 			},
 			OnAfterDelete: func(ctx context.Context, instanceID string, deleteTraffic bool) error {
 				return svc.handleInstanceAfterDelete(ctx, instanceID, deleteTraffic)
@@ -609,11 +609,55 @@ func (s *Service) Start(ctx context.Context) {
 		if err != nil {
 			s.logger.Warn("failed to list mihomo instances on traffic start", "error", err)
 		} else {
+			s.recoverPendingInstanceCleanups(ctx, instances)
 			for _, inst := range instances {
 				s.syncInstanceCollector(inst)
 			}
 		}
 	}
+}
+
+func (s *Service) recoverPendingInstanceCleanups(ctx context.Context, existingInstances []mihomo.InstanceDTO) {
+	pendings, err := s.db.ListPendingInstanceCleanups(ctx)
+	if err != nil {
+		s.logger.Warn("failed to list pending mihomo instance cleanups on traffic start", "error", err)
+		return
+	}
+	if len(pendings) == 0 {
+		return
+	}
+	existing := make(map[string]struct{}, len(existingInstances))
+	for _, inst := range existingInstances {
+		existing[inst.ID] = struct{}{}
+	}
+	for _, item := range pendings {
+		if _, alive := existing[item.InstanceID]; alive {
+			// 实例仍存在（上次删除中止或进程在删库前崩溃）：丢弃过期标记，不动历史数据。
+			if err := s.db.ClearPendingInstanceCleanup(ctx, item.InstanceID); err != nil {
+				s.logger.Warn("failed to clear stale pending cleanup marker for existing instance",
+					"instance_id", item.InstanceID, "error", err)
+			}
+			continue
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		err := s.handleInstanceAfterDelete(cleanupCtx, item.InstanceID, item.DeleteTraffic)
+		cancel()
+		if err != nil {
+			s.logger.Warn("failed to recover pending cleanup for deleted mihomo instance",
+				"instance_id", item.InstanceID, "delete_traffic", item.DeleteTraffic, "error", err)
+			continue
+		}
+		s.logger.Info("recovered pending cleanup for deleted mihomo instance",
+			"instance_id", item.InstanceID, "delete_traffic", item.DeleteTraffic)
+	}
+}
+
+// HasCollector 报告指定实例当前是否注册了活跃的流量采集器（供测试与内部诊断检查使用）。
+func (s *Service) HasCollector(instanceID string) bool {
+	s.colMu.Lock()
+	_, ok := s.collectors[instanceID]
+	s.colMu.Unlock()
+	return ok
 }
 
 // Stop 优雅关闭所有采集器（含最终刷盘）、WebSocket 连接、保留任务、GeoIP 协程、写落库器与 traffic.db。
@@ -708,8 +752,14 @@ func (s *Service) syncInstanceCollector(inst mihomo.InstanceDTO) {
 	s.logger.Info("started traffic collector for mihomo instance", "instance_id", inst.ID, "name", inst.Name)
 }
 
-func (s *Service) handleInstanceBeforeDelete(ctx context.Context, instanceID string) error {
-	// 仅停止采集并等待最后一次刷盘完成（可逆操作）；不可逆的流量历史删除与 commitStates 清理移到 OnAfterDelete。
+func (s *Service) handleInstanceBeforeDelete(ctx context.Context, instanceID string, deleteTraffic bool) error {
+	// 1. 先在 traffic.db 中写入「待清理」标记（在 app.Delete 之前）：
+	// 若删库成功后清理失败或进程崩溃，下次启动可据此补完；若删库失败则由 OnDeleteAborted 撤销。
+	if err := s.db.SetPendingInstanceCleanup(ctx, instanceID, deleteTraffic); err != nil {
+		return fmt.Errorf("persist pending instance cleanup marker: %w", err)
+	}
+
+	// 2. 停止采集并等待最后一次刷盘完成（可逆操作）；不可逆的流量历史删除与 commitStates 清理移到 OnAfterDelete。
 	s.colMu.Lock()
 	col := s.collectors[instanceID]
 	delete(s.collectors, instanceID)
@@ -721,14 +771,31 @@ func (s *Service) handleInstanceBeforeDelete(ctx context.Context, instanceID str
 	return nil
 }
 
+func (s *Service) handleInstanceDeleteAborted(dto mihomo.InstanceDTO) {
+	clearCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := s.db.ClearPendingInstanceCleanup(clearCtx, dto.ID); err != nil {
+		s.logger.Warn("failed to clear pending cleanup marker after aborted instance delete",
+			"instance_id", dto.ID, "error", err)
+	}
+	cancel()
+	s.syncInstanceCollector(dto)
+}
+
 func (s *Service) handleInstanceAfterDelete(ctx context.Context, instanceID string, deleteTraffic bool) error {
+	// 防御删除窗口内并发 UpdateInstance 重新挂起采集器：先摘除并停止残留采集器。
+	s.colMu.Lock()
+	col := s.collectors[instanceID]
+	delete(s.collectors, instanceID)
+	s.colMu.Unlock()
+	if col != nil {
+		col.Stop(ctx)
+	}
+
 	s.realtime.ClearInstance(instanceID)
 
-	// 若 delete_traffic=true，则在单事务内清理该实例的全部流量记录。
-	if deleteTraffic {
-		if err := s.db.DeleteInstanceData(ctx, instanceID); err != nil {
-			return fmt.Errorf("delete instance traffic data: %w", err)
-		}
+	// 在单事务内按 delete_traffic 清理流量记录并删除待清理标记；若失败回滚，标记留待重启恢复。
+	if err := s.db.CompleteInstanceCleanup(ctx, instanceID, deleteTraffic); err != nil {
+		return fmt.Errorf("delete instance traffic data: %w", err)
 	}
 
 	// 清理该实例的提交代状态条目（在途查询仍持有本地指针，完成时无影响）。

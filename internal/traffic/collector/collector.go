@@ -665,7 +665,7 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 	}
 	if counterResets > 0 {
 		c.counterResets.Add(int64(counterResets))
-		c.logger.Info("detected traffic counter resets; counted current totals as new traffic",
+		c.logger.Info("detected traffic counter regressions; counted each regressed direction from its new cumulative value",
 			"instance_id", c.instanceID, "count", counterResets)
 	}
 

@@ -236,3 +236,66 @@ func TestFaviconProxyStopCancelsInflightAndLeavesNoGoroutines(t *testing.T) {
 	// Stop() 幂等
 	p.Stop()
 }
+
+func TestFaviconStopBlocksUntilInflightFetchGoroutineExits(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(testPNGBytes)
+	}))
+	defer srv.Close()
+
+	enteredHook := make(chan struct{})
+	releaseHook := make(chan struct{})
+	var hookOnce sync.Once
+
+	netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")})
+	p := newFaviconProxy(FaviconProxyOptions{
+		CacheDir:        t.TempDir(),
+		NetMgr:          netMgr,
+		FailCooldown:    10 * time.Minute,
+		MaxReqPerMinute: 60,
+		FaviconIMBase:   srv.URL,
+	})
+	p.beforeFinishHook = func() {
+		hookOnce.Do(func() { close(enteredHook) })
+		<-releaseHook
+	}
+
+	// 启动抓取并推进至 beforeFinishHook（即 close(call.done) 与 wg.Done 之前）后阻塞。
+	fetchErrCh := make(chan error, 1)
+	go func() {
+		_, err := p.Fetch(context.Background(), FaviconProviderFaviconIM, "waitstop.example.com")
+		fetchErrCh <- err
+	}()
+
+	select {
+	case <-enteredHook:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background fetch goroutine did not reach beforeFinishHook")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		p.Stop()
+		close(stopDone)
+	}()
+
+	// 放行抓取协程前，Stop() 必须持续阻塞等待 wg，绝不能提前返回。
+	select {
+	case <-stopDone:
+		close(releaseHook)
+		t.Fatal("faviconProxy.Stop() returned before in-flight fetch goroutine exited")
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	close(releaseHook)
+
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("faviconProxy.Stop() did not return after in-flight fetch goroutine exited")
+	}
+	if err := <-fetchErrCh; err != nil {
+		t.Fatalf("expected fetch to succeed once hook released, got %v", err)
+	}
+}

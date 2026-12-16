@@ -341,17 +341,17 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 	defer lock.Unlock()
 
 	if op == reconcile.OpNoop {
-		// 即使 Plan 为无变更，也必须在 Apply 时复核磁盘文件哈希，确保外部修改仍返回 409。
+		// 即使 Plan 为无变更，也必须在 Apply 时流式复核磁盘文件哈希（不留存正文），确保外部修改仍返回 409。
 		fs := s.getFS()
 		configPath := strings.TrimSpace(inst.GetString("config_path"))
-		origConfig, _, rErr := ReadRegularConfigWithFS(fs, configPath)
+		origConfigSHA, _, rErr := HashRegularConfigWithFS(fs, configPath)
 		if rErr != nil {
 			return nil, rErr
 		}
-		if SHA256Hex(origConfig) != spec.ExpectedConfigSHA256 {
+		if origConfigSHA != spec.ExpectedConfigSHA256 {
 			return nil, fmt.Errorf("%w: config.yaml was modified externally since plan preview", ErrConfigModifiedExternally)
 		}
-		_, origProvSHAs, pErr := ReadAllManagedProviderFiles(fs, configPath)
+		origProvSHAs, pErr := HashAllManagedProviderFiles(fs, configPath)
 		if pErr != nil {
 			return nil, pErr
 		}
