@@ -149,13 +149,17 @@ var (
 	// ohmynetTokenPattern 匹配 ohmynet 自有明文令牌（MCP 与设备订阅令牌）。
 	ohmynetTokenPattern = regexp.MustCompile(`omn_(?:mcp|sub)_[A-Za-z0-9_-]{8,}`)
 	// authHeaderPattern 按 RFC 6750 b64token（[A-Za-z0-9\-._~+/]+=*）并兼容 URL 百分号编码片段（%XX）匹配内联 Bearer / Basic 凭据值；
-	// 分隔符覆盖 ASCII 空白、Unicode 空格（\p{Zs}）、行/段分隔符（U+2028/U+2029）及不可见格式字符（\p{Cf}），
-	// 防止直接调用 TextWithKey（未经过展示清洗）时被 Unicode 空白或零宽格式字符绕过。
-	authHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)[\s\p{Zs}\x{2028}\x{2029}\p{Cf}]+(?:[A-Za-z0-9\-._~+/]|%[0-9A-Fa-f]{2})+=*`)
+	// 分隔符覆盖 ASCII 空白、垂直制表符（\v）、NEL（U+0085）、Unicode 分隔符（\p{Z}，含 Zs 与 U+2028/U+2029）及不可见格式字符（\p{Cf}），
+	// 防止直接调用 TextWithKey（未经过展示清洗）时被非 ASCII 空白或零宽格式字符绕过。
+	// 已知边界：全角字母（如 Ｂｅａｒｅｒ）、形近字母与 Unicode 组合字符不在本正则的匹配与防护范围内。
+	authHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)[\s\v\x{85}\p{Z}\p{Cf}]+(?:[A-Za-z0-9\-._~+/]|%[0-9A-Fa-f]{2})+=*`)
+	// authHeaderCfSepPattern 匹配认证方案名（Bearer/Basic）后紧邻的不可见格式字符（\p{Cf}），
+	// 供 SanitizeAndRedactDisplayString 在剔除全部 Cf 字符前将其规整为 ASCII 空格，避免仅以 Cf 分隔的凭据粘连失效。
+	authHeaderCfSepPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)[\p{Cf}]+`)
 )
 
 func isAuthHeaderSep(r rune) bool {
-	return unicode.IsSpace(r) || r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r)
+	return unicode.IsSpace(r) || unicode.Is(unicode.Z, r) || unicode.Is(unicode.Cf, r)
 }
 
 // isDisallowedFormatRune 判断字符是否为应剔除的 Unicode 格式控制字符（Cf）：
@@ -903,23 +907,29 @@ func SanitizeDisplayString(raw string, maxRunes int) string {
 	return strings.TrimRightFunc(b.String(), unicode.IsSpace)
 }
 
-// SanitizeAndRedactDisplayString 按「先直接脱敏（捕获仅以零宽/格式字符分隔的凭据）→ 再规整空白并剔除控制/有害格式字符
-// （保留 U+200C ZWNJ 与 U+200D ZWJ）→ 再二次脱敏（捕获词内插入控制/格式字符的走私凭据）→ 最后按字符数截断」顺序清洗展示文本，
-// 防止通过插入控制字符、Unicode 空白或不可见格式字符绕过脱敏匹配，并避免截断破坏完整凭据模式。
+// SanitizeAndRedactDisplayString 面向错误与故障展示文本，按「先规整 scheme 后的 Cf 分隔符 → 再清洗
+// （空白归一为 ASCII 空格，并删除全部 C0/DEL/C1 控制字符与全部 Unicode Cf 格式字符，包括 U+200C ZWNJ 与 U+200D ZWJ）
+// → 再单遍脱敏（TextWithKey）→ 最后按字符数截断」顺序处理：
+//   - 规整 scheme 后紧邻的 Cf 分隔符可防止仅以格式字符分隔的凭据在删除 Cf 后粘连成单一词元；
+//   - 先清洗再单遍脱敏可防止在 token 中段插入控制字符或 Cf 字符（含 ZWJ/ZWNJ）时仅替换前半段而泄露后半段明文；
+//   - 已知边界：全角字母（如 Ｂｅａｒｅｒ）、形近字母与 Unicode 组合字符不在脱敏匹配范围内。
+//
+// 若仅需清洗设备主机名/型号/厂商等普通展示字段（需保留组合 emoji 的 ZWJ 与文字连字 ZWNJ），请使用 SanitizeDisplayString。
 func SanitizeAndRedactDisplayString(key []byte, raw string, maxRunes int) string {
 	if raw == "" {
 		return ""
 	}
-	// 第一遍脱敏：在移除 Cf 字符之前先执行 TextWithKey，防止 "Bearer​TOKEN" 等仅以格式字符分隔的凭据在删除后粘连成 "BearerTOKEN"。
-	preRedacted := TextWithKey(key, raw)
+	// 第一步仅规整 Bearer/Basic 后紧邻的 Cf 分隔符为普通空格，不做脱敏，避免 token 中段走私字符截断整段匹配。
+	normalizedSep := authHeaderCfSepPattern.ReplaceAllString(raw, "$1 ")
 
+	// 第二步清洗错误文本：将所有 Unicode 空白/分隔符归一为 ASCII 空格，并剔除全部 C0/DEL/C1 及全部 Cf（含 ZWJ/ZWNJ）。
 	var b strings.Builder
-	b.Grow(len(preRedacted))
-	for _, r := range preRedacted {
+	b.Grow(len(normalizedSep))
+	for _, r := range normalizedSep {
 		switch {
-		case unicode.IsSpace(r):
+		case unicode.IsSpace(r) || unicode.Is(unicode.Z, r):
 			b.WriteByte(' ')
-		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) || isDisallowedFormatRune(r):
+		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) || unicode.Is(unicode.Cf, r):
 			continue
 		default:
 			b.WriteRune(r)
@@ -929,11 +939,14 @@ func SanitizeAndRedactDisplayString(key []byte, raw string, maxRunes int) string
 	if cleaned == "" {
 		return ""
 	}
-	// 第二遍脱敏：捕获在词元内部插入控制/不可见字符（如 "Bearer\x01 <tok>"、"Bea​rer <tok>"）的走私凭据；
-	// 已生成的 «redacted:...» 占位符会被 TextWithKey 幂等跳过。
+	// 第三步对清洗后的连续文本执行单遍脱敏，确保长 token 内嵌走私字符被彻底移除后整段替换。
 	redacted := TextWithKey(key, cleaned)
 	if maxRunes <= 0 {
 		return redacted
 	}
-	return SanitizeDisplayString(redacted, maxRunes)
+	runes := []rune(redacted)
+	if len(runes) > maxRunes {
+		return strings.TrimRightFunc(string(runes[:maxRunes]), unicode.IsSpace)
+	}
+	return redacted
 }

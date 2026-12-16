@@ -247,7 +247,8 @@ func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-ch
 		}
 
 		var waitErr error
-		// 优先检查监听器关闭或本连接已取消，避免已关闭连接与唤醒信号竞争后白占名额而不接力。
+		// 优先检查监听器关闭或本连接已取消：调用前已取消的连接直接退出而不去竞争等待唤醒，
+		// 同时使「队头已被唤醒随即取消」时的接力路径在并发下可确定性触发（常规路径即使先被唤醒也会在后续退出时释放并接力）。
 		select {
 		case <-l.done:
 			waitErr = net.ErrClosed

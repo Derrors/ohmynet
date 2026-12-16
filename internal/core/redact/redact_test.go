@@ -102,18 +102,21 @@ func TestSanitizeDisplayStringStripsControlCharsAndCapsLength(t *testing.T) {
 		t.Fatalf("expected 64 runes, got %d", len([]rune(capped)))
 	}
 
-	// 验证 Unicode Cf 过滤口径：保留 ZWJ (U+200D，组合 emoji) 与 ZWNJ (U+200C，波斯文等正常连字)，
-	// 同时严格剔除 Bidi 欺骗控制符（U+202E）及 ZWSP/BOM 等其他不可见格式字符。
+	// 验证 Unicode Cf 过滤口径：
+	//   - SanitizeDisplayString 用于展示主机名/型号/厂商，保留 ZWJ (U+200D，组合 emoji) 与 ZWNJ (U+200C，波斯文等正常连字)，
+	//     同时严格剔除 Bidi 欺骗控制符（U+202E）及 ZWSP/BOM 等其他不可见格式字符；
+	//   - SanitizeAndRedactDisplayString 用于错误文本，严格删除全部 Cf 字符（含 ZWJ 与 ZWNJ），防止利用其截断或走私凭据。
 	familyEmoji := "👨" + string(rune(0x200D)) + "👩" + string(rune(0x200D)) + "👧"
 	persianZWNJ := "می" + string(rune(0x200C)) + "خواهم"
 	bidiInput := familyEmoji + " " + persianZWNJ + " " + string(rune(0x202E)) + "bidi" + string(rune(0x200B)) + "clean"
-	wantClean := familyEmoji + " " + persianZWNJ + " bidiclean"
+	wantDisplay := familyEmoji + " " + persianZWNJ + " bidiclean"
+	wantRedactedErr := "👨👩👧 میخواهم bidiclean"
 
-	if gotDisplay := redact.SanitizeDisplayString(bidiInput, 128); gotDisplay != wantClean {
-		t.Fatalf("SanitizeDisplayString = %q, want %q (must preserve ZWJ/ZWNJ and strip U+202E/U+200B)", gotDisplay, wantClean)
+	if gotDisplay := redact.SanitizeDisplayString(bidiInput, 128); gotDisplay != wantDisplay {
+		t.Fatalf("SanitizeDisplayString = %q, want %q (must preserve ZWJ/ZWNJ and strip U+202E/U+200B)", gotDisplay, wantDisplay)
 	}
-	if gotRedacted := redact.SanitizeAndRedactDisplayString(nil, bidiInput, 128); gotRedacted != wantClean {
-		t.Fatalf("SanitizeAndRedactDisplayString = %q, want %q (must preserve ZWJ/ZWNJ and strip U+202E/U+200B)", gotRedacted, wantClean)
+	if gotRedacted := redact.SanitizeAndRedactDisplayString(nil, bidiInput, 128); gotRedacted != wantRedactedErr {
+		t.Fatalf("SanitizeAndRedactDisplayString = %q, want %q (must strip all Cf including ZWJ/ZWNJ/U+202E/U+200B)", gotRedacted, wantRedactedErr)
 	}
 }
 
@@ -697,6 +700,18 @@ func TestTextWithKeyBearerAndBasicCharsetTableDriven(t *testing.T) {
 			mustNotContain: []string{"ZWSP_ONLY_TOK_4444", "BOM_ONLY_TOK_5555", "WJ_ONLY_TOK_6666", "MVS_ONLY_TOK_7777"},
 			mustContain:    []string{"Bearer «redacted:"},
 		},
+		{
+			name:           "text_with_key_vertical_tab_separator",
+			input:          "Bearer\vVTAB_DIRECT_TOK_8811 Basic\vVTAB_BASIC_TOK_8822",
+			mustNotContain: []string{"VTAB_DIRECT_TOK_8811", "VTAB_BASIC_TOK_8822"},
+			mustContain:    []string{"Bearer «redacted:", "Basic «redacted:"},
+		},
+		{
+			name:           "text_with_key_nel_u0085_separator",
+			input:          "Bearer" + string(rune(0x0085)) + "NEL_DIRECT_TOK_9911 Basic" + string(rune(0x0085)) + "NEL_BASIC_TOK_9922",
+			mustNotContain: []string{"NEL_DIRECT_TOK_9911", "NEL_BASIC_TOK_9922"},
+			mustContain:    []string{"Bearer «redacted:", "Basic «redacted:"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -800,4 +815,62 @@ func TestSanitizeAndRedactDisplayStringOrderDefeatsControlCharSmuggling(t *testi
 			}
 		})
 	}
+
+	// 验证在长 token 第 8 个字符之后夹入控制字符或 Cf 字符（含 ZWJ/ZWNJ）时，整段 token 必须被整体脱敏，
+	// 绝不能只替换前半段而把后半段以明文漏出（同时覆盖 Bearer 与 Basic 以及“Cf 分隔 + 中段走私”组合）。
+	midSmuggleChars := []struct {
+		name string
+		ch   string
+	}{
+		{name: "zwsp_u200b", ch: string(rune(0x200B))},
+		{name: "soft_hyphen_u00ad", ch: string(rune(0x00AD))},
+		{name: "bom_ufeff", ch: string(rune(0xFEFF))},
+		{name: "ctrl_x01", ch: "\x01"},
+		{name: "zwj_u200d", ch: string(rune(0x200D))},
+		{name: "zwnj_u200c", ch: string(rune(0x200C))},
+	}
+	for _, sc := range midSmuggleChars {
+		t.Run("mid_token_bearer_"+sc.name, func(t *testing.T) {
+			const prefix = "SECRETTOKA"
+			const suffix = "BCDEFGHIJKLMNOPQRS1234"
+			in := "upstream err: Bearer " + prefix + sc.ch + suffix
+			out := redact.SanitizeAndRedactDisplayString(nil, in, 256)
+			for _, bad := range []string{prefix, suffix, sc.ch} {
+				if strings.Contains(out, bad) {
+					t.Fatalf("Bearer mid-token smuggling (%s) leaked %q in %q", sc.name, bad, out)
+				}
+			}
+			if !strings.Contains(out, "Bearer «redacted:") {
+				t.Fatalf("expected full Bearer redaction placeholder, got %q", out)
+			}
+		})
+		t.Run("mid_token_basic_"+sc.name, func(t *testing.T) {
+			const prefix = "dXNlcjpwYXNz"
+			const suffix = "d29yZEFCREVGR0g="
+			in := "upstream err: Basic " + prefix + sc.ch + suffix
+			out := redact.SanitizeAndRedactDisplayString(nil, in, 256)
+			for _, bad := range []string{prefix, suffix, sc.ch} {
+				if strings.Contains(out, bad) {
+					t.Fatalf("Basic mid-token smuggling (%s) leaked %q in %q", sc.name, bad, out)
+				}
+			}
+			if !strings.Contains(out, "Basic «redacted:") {
+				t.Fatalf("expected full Basic redaction placeholder, got %q", out)
+			}
+		})
+	}
+	t.Run("cf_separator_combined_with_mid_token_cf", func(t *testing.T) {
+		const prefix = "SECRETTOKA"
+		const suffix = "BCDEFGHIJKLMNOPQRS5678"
+		in := "upstream err: Bearer" + string(rune(0x200B)) + prefix + string(rune(0x200D)) + suffix
+		out := redact.SanitizeAndRedactDisplayString(nil, in, 256)
+		for _, bad := range []string{prefix, suffix, string(rune(0x200B)), string(rune(0x200D))} {
+			if strings.Contains(out, bad) {
+				t.Fatalf("combined Cf-sep + mid-token Cf leaked %q in %q", bad, out)
+			}
+		}
+		if !strings.Contains(out, "Bearer «redacted:") {
+			t.Fatalf("expected full Bearer redaction placeholder, got %q", out)
+		}
+	})
 }
