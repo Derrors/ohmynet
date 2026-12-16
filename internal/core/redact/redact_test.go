@@ -621,3 +621,83 @@ func TestTextWithKeyRedactsKeyValueAuthHeaders(t *testing.T) {
 		t.Fatalf("expected redacted placeholder, got: %s", got)
 	}
 }
+
+func TestTextWithKeyBearerAndBasicCharsetTableDriven(t *testing.T) {
+	tests := []struct {
+		name           string
+		input          string
+		mustNotContain []string
+		mustContain    []string
+	}{
+		{
+			name:           "rfc6750_tilde_in_bearer_token",
+			input:          "Authorization: Bearer abcdefgh~SECRETTAIL",
+			mustNotContain: []string{"abcdefgh", "SECRETTAIL", "~SECRETTAIL"},
+			mustContain:    []string{"Bearer «redacted:"},
+		},
+		{
+			name:           "rfc6750_all_b64token_chars_with_padding",
+			input:          "header Bearer A1-._~+/Z9==",
+			mustNotContain: []string{"A1-._~+/Z9", "Z9=="},
+			mustContain:    []string{"Bearer «redacted:"},
+		},
+		{
+			name:           "basic_exact_8_chars_with_padding",
+			input:          "Authorization: Basic YWJjZA==",
+			mustNotContain: []string{"YWJjZA=="},
+			mustContain:    []string{"Basic «redacted:"},
+		},
+		{
+			name:           "percent_encoded_bearer_token",
+			input:          "Authorization: Bearer abcdefgh%7ESECRET%2BTAIL%3D%3D end",
+			mustNotContain: []string{"abcdefgh", "SECRET", "TAIL"},
+			mustContain:    []string{"Bearer «redacted:", " end"},
+		},
+		{
+			name:           "key_value_percent_encoded_bearer_token",
+			input:          "failed auth=Bearer abcdefgh%7ESECRET%2BTAIL%3D%3D end",
+			mustNotContain: []string{"abcdefgh", "SECRET", "TAIL"},
+			mustContain:    []string{"«redacted:", " end"},
+		},
+		{
+			name:           "short_english_phrases_preserved",
+			input:          "Basic Auth requires Bearer token header",
+			mustNotContain: []string{"«redacted:"},
+			mustContain:    []string{"Basic Auth", "Bearer token"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redact.TextWithKey(nil, tc.input)
+			for _, bad := range tc.mustNotContain {
+				if strings.Contains(got, bad) {
+					t.Fatalf("leaked %q in output: %s", bad, got)
+				}
+			}
+			for _, want := range tc.mustContain {
+				if !strings.Contains(got, want) {
+					t.Fatalf("expected %q in output: %s", want, got)
+				}
+			}
+		})
+	}
+}
+
+func TestSanitizeAndRedactDisplayStringOrderDefeatsControlCharSmuggling(t *testing.T) {
+	const (
+		probeTok     = "CTRL_SMUGGLED_TOK_9988"
+		probeLineTok = "NEWLINE_SEP_TOK_6655"
+		probeBody    = "PEM_CTRL_SMUGGLED_BODY_7766"
+	)
+	smuggled := "fault: Bearer\x01 " + probeTok + "\nBearer " + probeLineTok + " key=-----BEGIN PRIVATE KEY-----\r\n" + probeBody + "\r\n-----END PRIVATE KEY-----"
+	got := redact.SanitizeAndRedactDisplayString(nil, smuggled, 256)
+	for _, bad := range []string{probeTok, probeLineTok, probeBody, "\x01", "\r", "\n"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("SanitizeAndRedactDisplayString leaked %q: %q", bad, got)
+		}
+	}
+	if !strings.Contains(got, "«redacted:") {
+		t.Fatalf("expected redacted marker, got: %q", got)
+	}
+}

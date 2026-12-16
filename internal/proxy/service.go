@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,8 +18,10 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/migrations"
@@ -28,10 +31,11 @@ import (
 )
 
 const (
-	defaultPlanTTL      = 10 * time.Minute
-	maxPlanEntries      = 64
-	maxPlansPerInstance = 2
-	maxPlanTotalBytes   = 32 << 20 // 32 MiB
+	defaultPlanTTL                     = 10 * time.Minute
+	maxPlanEntries                     = 64
+	maxPlansPerInstance                = 2
+	maxPlanTotalBytes                  = 32 << 20 // 32 MiB
+	pendingInstanceCleanupsSettingsKey = "ohmynet.proxy.pending_instance_cleanups"
 )
 
 // SecretStore 定义 proxy 模块依赖的最小密钥库接口（所有密钥限定 kind="proxy"，D7）。
@@ -152,6 +156,8 @@ type Service struct {
 
 	instLocksMu sync.Mutex
 	instLocks   map[string]*sync.Mutex
+
+	pendingCleanupMu sync.Mutex
 
 	dirtyMu    sync.RWMutex
 	dirtyInst  map[string]bool
@@ -410,7 +416,9 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 		if oldDeployedRef != "" && s.secrets != nil {
 			_ = s.secrets.Delete(ctx, actor, ip, oldDeployedRef)
 		}
-		s.cleanupDeployedArtifactSecrets(ctx, actor, ip, inst.Id, "")
+		if cleanErr := s.cleanupDeployedArtifactSecrets(ctx, actor, ip, inst.Id, ""); cleanErr != nil && s.logger != nil {
+			s.logger.Warn("failed to clean up proxy deployed artifact secrets on mode off", "instance_id", inst.Id, "error", cleanErr)
+		}
 		s.invalidateDeviceSubCacheForInstance(inst.Id)
 	} else {
 		s.clearInstanceDirty(inst.Id)
@@ -561,29 +569,107 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 	return refs, nil
 }
 
-// OnAfterDeleteInstance 在 mihomo 实例被删除后级联清理该实例关联的全部 proxy_* 数据及未执行 Plan。
+// OnBeforeDeleteInstance 在删除 mihomo 实例记录之前先持久化待清理标记：
+// 若删库成功但后续清理失败或进程中断，下次启动可据此补完；若删库失败则由 OnDeleteAbortedInstance 撤销。
+func (s *Service) OnBeforeDeleteInstance(_ context.Context, instanceID string, _ bool) error {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return nil
+	}
+	if err := s.markPendingInstanceCleanup(id); err != nil {
+		return fmt.Errorf("persist pending proxy cleanup marker for instance %s: %w", id, err)
+	}
+	return nil
+}
+
+// OnDeleteAbortedInstance 在删除 mihomo 实例记录失败时撤销先前登记的待清理标记。
+func (s *Service) OnDeleteAbortedInstance(dto mihomo.InstanceDTO) {
+	id := strings.TrimSpace(dto.ID)
+	if id == "" {
+		return
+	}
+	if err := s.unmarkPendingInstanceCleanup(id); err != nil && s.logger != nil {
+		s.logger.Warn("failed to clear pending proxy cleanup marker after aborted instance delete", "instance_id", id, "error", err)
+	}
+}
+
+// OnAfterDeleteInstance 在 mihomo 实例被删除后级联清理该实例关联的全部 proxy_* 数据、加密已部署记录及未执行 Plan。
+// 任意表查询/删除或密钥清理失败都会汇总返回、在审计日志中记录 ResultError，并保留待清理标记待下次启动补完。
 func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, _ bool) error {
 	id := strings.TrimSpace(instanceID)
 	if id == "" {
 		return nil
 	}
+	return s.cleanupInstanceData(ctx, id, "after_delete")
+}
+
+// RecoverPendingInstanceCleanups 在启动时扫描并补完上次实例删除后未完成（或被中断）的 proxy 级联清理任务。
+// 若标记对应的 mihomo 实例记录仍存在（说明在删库前崩溃），仅清除无效标记而不触碰任何数据。
+func (s *Service) RecoverPendingInstanceCleanups(ctx context.Context) error {
+	pending, err := s.listPendingInstanceCleanups()
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("failed to load pending proxy instance cleanups", "error", err)
+		}
+		return err
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	var errs []error
+	for _, id := range pending {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
+		if _, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, id); findErr == nil {
+			// 实例记录仍在，说明删除未落库；撤销残留标记并保留业务数据。
+			if clearErr := s.unmarkPendingInstanceCleanup(id); clearErr != nil {
+				errs = append(errs, fmt.Errorf("clear stale proxy cleanup marker for live instance %s: %w", id, clearErr))
+			}
+			continue
+		} else if !errors.Is(findErr, sql.ErrNoRows) {
+			errs = append(errs, fmt.Errorf("check mihomo instance %s existence before proxy cleanup recovery: %w", id, findErr))
+			continue
+		}
+		if cleanErr := s.cleanupInstanceData(ctx, id, "startup_recovery"); cleanErr != nil {
+			errs = append(errs, fmt.Errorf("recover proxy cleanup for instance %s: %w", id, cleanErr))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Service) cleanupInstanceData(ctx context.Context, id, trigger string) error {
 	lock := s.instanceLock(id)
 	lock.Lock()
 	defer lock.Unlock()
 
-	// 先删除该实例下全部来源关联的快照，再删其他表。
-	if srcs, err := s.listSourceRecords(id); err == nil {
-		for _, src := range srcs {
-			if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxySnapshots); err == nil {
+	var errs []error
+
+	// 先删除该实例下全部来源关联的快照，再删其他表；单步失败不中断其余表的尽力清理，但所有错误均汇总上报。
+	srcs, srcErr := s.listSourceRecords(id)
+	if srcErr != nil {
+		errs = append(errs, fmt.Errorf("list proxy_sources for instance %s: %w", id, srcErr))
+	} else if len(srcs) > 0 {
+		snapCol, colErr := s.app.FindCollectionByNameOrId(migrations.CollectionProxySnapshots)
+		if colErr != nil {
+			errs = append(errs, fmt.Errorf("find %s collection: %w", migrations.CollectionProxySnapshots, colErr))
+		} else {
+			for _, src := range srcs {
 				var snaps []*core.Record
-				if err := s.app.RecordQuery(col).Where(dbx.HashExp{"source": src.Id}).All(&snaps); err == nil {
-					for _, sn := range snaps {
-						_ = s.app.Delete(sn)
+				if qErr := s.app.RecordQuery(snapCol).Where(dbx.HashExp{"source": src.Id}).All(&snaps); qErr != nil {
+					errs = append(errs, fmt.Errorf("list %s for source %s: %w", migrations.CollectionProxySnapshots, src.Id, qErr))
+					continue
+				}
+				for _, sn := range snaps {
+					if delErr := s.app.Delete(sn); delErr != nil && !errors.Is(delErr, sql.ErrNoRows) {
+						errs = append(errs, fmt.Errorf("delete %s %s: %w", migrations.CollectionProxySnapshots, sn.Id, delErr))
 					}
 				}
 			}
 		}
 	}
+
 	for _, colName := range []string{
 		migrations.CollectionProxyDeviceSubscriptions,
 		migrations.CollectionProxyImports,
@@ -593,14 +679,19 @@ func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, 
 		migrations.CollectionProxyNodesManual,
 		migrations.CollectionProxySources,
 	} {
-		col, err := s.app.FindCollectionByNameOrId(colName)
-		if err != nil {
+		col, colErr := s.app.FindCollectionByNameOrId(colName)
+		if colErr != nil {
+			errs = append(errs, fmt.Errorf("find %s collection: %w", colName, colErr))
 			continue
 		}
 		var recs []*core.Record
-		if err := s.app.RecordQuery(col).Where(dbx.HashExp{"instance": id}).All(&recs); err == nil {
-			for _, r := range recs {
-				_ = s.app.Delete(r)
+		if qErr := s.app.RecordQuery(col).Where(dbx.HashExp{"instance": id}).All(&recs); qErr != nil {
+			errs = append(errs, fmt.Errorf("list %s for instance %s: %w", colName, id, qErr))
+			continue
+		}
+		for _, r := range recs {
+			if delErr := s.app.Delete(r); delErr != nil && !errors.Is(delErr, sql.ErrNoRows) {
+				errs = append(errs, fmt.Errorf("delete %s %s: %w", colName, r.Id, delErr))
 			}
 		}
 	}
@@ -609,18 +700,137 @@ func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, 
 	s.invalidateDeviceSubCacheForInstance(id)
 	s.clearInstanceDirty(id)
 
-	// M9：删除 mihomo 实例后清理密钥库中属于该实例的加密已部署记录（proxy-deployed-<id>*），不留孤儿密钥。
-	s.cleanupDeployedArtifactSecrets(ctx, audit.SystemActor(ModuleName), "127.0.0.1", id, "")
+	// 清理密钥库中属于该实例的加密已部署记录（proxy-deployed-<id>*），不留孤儿密钥。
+	if secErr := s.cleanupDeployedArtifactSecrets(ctx, audit.SystemActor(ModuleName), "127.0.0.1", id, ""); secErr != nil {
+		errs = append(errs, secErr)
+	}
+
+	cleanupErr := errors.Join(errs...)
+	if cleanupErr != nil {
+		// 确保待清理标记已落盘（即使 OnAfterDeleteInstance 被直接调用而未经 OnBeforeDeleteInstance），以便重启后自动补完。
+		if markErr := s.markPendingInstanceCleanup(id); markErr != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("persist pending proxy cleanup marker: %w", markErr))
+		}
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+			Actor:  audit.SystemActor(ModuleName),
+			Action: "proxy.instance.cleanup",
+			Target: id,
+			Result: audit.ResultError,
+			Detail: map[string]any{
+				"instance_id": id,
+				"trigger":     trigger,
+				"error":       redact.SanitizeAndRedactDisplayString(s.redactKey, cleanupErr.Error(), 512),
+			},
+			IP: "127.0.0.1",
+		})
+		return cleanupErr
+	}
+
+	if unmarkErr := s.unmarkPendingInstanceCleanup(id); unmarkErr != nil {
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+			Actor:  audit.SystemActor(ModuleName),
+			Action: "proxy.instance.cleanup",
+			Target: id,
+			Result: audit.ResultError,
+			Detail: map[string]any{
+				"instance_id": id,
+				"trigger":     trigger,
+				"error":       redact.SanitizeAndRedactDisplayString(s.redactKey, unmarkErr.Error(), 512),
+			},
+			IP: "127.0.0.1",
+		})
+		return fmt.Errorf("clear pending proxy cleanup marker for instance %s: %w", id, unmarkErr)
+	}
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),
 		Action: "proxy.instance.cleanup",
 		Target: id,
 		Result: audit.ResultOK,
-		Detail: map[string]any{"instance_id": id},
-		IP:     "127.0.0.1",
+		Detail: map[string]any{
+			"instance_id": id,
+			"trigger":     trigger,
+		},
+		IP: "127.0.0.1",
 	})
 	return nil
+}
+
+func (s *Service) listPendingInstanceCleanups() ([]string, error) {
+	s.pendingCleanupMu.Lock()
+	defer s.pendingCleanupMu.Unlock()
+	ids, found, err := settings.Get[[]string](s.app, pendingInstanceCleanupsSettingsKey)
+	if err != nil {
+		return nil, err
+	}
+	if !found || len(ids) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func (s *Service) markPendingInstanceCleanup(instanceID string) error {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return nil
+	}
+	s.pendingCleanupMu.Lock()
+	defer s.pendingCleanupMu.Unlock()
+	ids, _, err := settings.Get[[]string](s.app, pendingInstanceCleanupsSettingsKey)
+	if err != nil {
+		return err
+	}
+	for _, cur := range ids {
+		if strings.TrimSpace(cur) == id {
+			return nil
+		}
+	}
+	ids = append(ids, id)
+	return settings.Set(s.app, pendingInstanceCleanupsSettingsKey, ids)
+}
+
+func (s *Service) unmarkPendingInstanceCleanup(instanceID string) error {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return nil
+	}
+	s.pendingCleanupMu.Lock()
+	defer s.pendingCleanupMu.Unlock()
+	ids, found, err := settings.Get[[]string](s.app, pendingInstanceCleanupsSettingsKey)
+	if err != nil {
+		return err
+	}
+	if !found || len(ids) == 0 {
+		return nil
+	}
+	filtered := make([]string, 0, len(ids))
+	changed := false
+	for _, cur := range ids {
+		if strings.TrimSpace(cur) == id {
+			changed = true
+			continue
+		}
+		if trimmed := strings.TrimSpace(cur); trimmed != "" {
+			filtered = append(filtered, trimmed)
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return settings.Set(s.app, pendingInstanceCleanupsSettingsKey, filtered)
 }
 
 // -----------------------------------------------------------------------------

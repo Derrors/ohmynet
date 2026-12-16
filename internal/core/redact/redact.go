@@ -148,8 +148,8 @@ var (
 	pemBlockPattern = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----`)
 	// ohmynetTokenPattern 匹配 ohmynet 自有明文令牌（MCP 与设备订阅令牌）。
 	ohmynetTokenPattern = regexp.MustCompile(`omn_(?:mcp|sub)_[A-Za-z0-9_-]{8,}`)
-	// authHeaderPattern 匹配内联 HTTP Authorization 凭据头值（Bearer / Basic）。
-	authHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9+/=._-]{8,}`)
+	// authHeaderPattern 按 RFC 6750 b64token（[A-Za-z0-9\-._~+/]+=*）并兼容 URL 百分号编码片段（%XX）匹配内联 Bearer / Basic 凭据值。
+	authHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+(?:[A-Za-z0-9\-._~+/]|%[0-9A-Fa-f]{2})+(?:=|%3[Dd])*`)
 )
 
 // StringURLsWithKey 扫描任意字符串中嵌入的 URL 与敏感凭据，脱敏其 userinfo、path/query/fragment 及敏感参数：
@@ -224,14 +224,17 @@ func TextWithKey(key []byte, s string) string {
 	}
 	// 再整体替换 Bearer / Basic 认证头，避免 auth=Bearer <token> 被键值正则先替换 "Bearer" 而暴露后续凭据明文。
 	out = authHeaderPattern.ReplaceAllStringFunc(out, func(m string) string {
-		parts := strings.SplitN(m, " ", 2)
-		if len(parts) == 2 {
-			if strings.HasPrefix(parts[1], "«redacted:") {
-				return m
-			}
-			return parts[0] + " " + TokenWithKey(key, parts[1])
+		idx := strings.IndexAny(m, " \t\r\n")
+		if idx <= 0 {
+			return TokenWithKey(key, m)
 		}
-		return TokenWithKey(key, m)
+		scheme := m[:idx]
+		val := strings.TrimLeft(m[idx:], " \t\r\n")
+		// 保留短于 8 字符的普通英文短语（如 "Basic Auth"、"Bearer token"），仅脱敏实际凭据长度的值。
+		if len(val) < 8 || strings.HasPrefix(val, "«redacted:") {
+			return m
+		}
+		return scheme + " " + TokenWithKey(key, val)
 	})
 	out = StringURLsWithKey(key, out)
 	if strings.Contains(out, "omn_") {
@@ -882,4 +885,33 @@ func SanitizeDisplayString(raw string, maxRunes int) string {
 		count++
 	}
 	return strings.TrimRightFunc(b.String(), unicode.IsSpace)
+}
+
+// SanitizeAndRedactDisplayString 按「先去控制字符（保留空白分隔）→ 再凭据脱敏 → 最后按字符数截断」顺序清洗展示文本，
+// 防止通过插入控制字符（如 "Bearer\x01 <token>" 或换行分隔）绕过脱敏匹配，并避免截断破坏完整凭据模式。
+func SanitizeAndRedactDisplayString(key []byte, raw string, maxRunes int) string {
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		switch {
+		case r == '\t' || r == '\n' || r == '\r':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if cleaned == "" {
+		return ""
+	}
+	redacted := TextWithKey(key, cleaned)
+	if maxRunes <= 0 {
+		return redacted
+	}
+	return SanitizeDisplayString(redacted, maxRunes)
 }

@@ -139,6 +139,14 @@ var ExportedDomain = SnapshotDomain()
 func MutableDomain() *RecordDomain { return nil }
 func MutableDomains() []*RecordDomain { return nil }
 func MutableDomainMap() map[string]*RecordDomain { return nil }
+
+type DomainHolder struct {
+	D *RecordDomain
+}
+
+func LeakViaStructField() DomainHolder { return DomainHolder{D: &recordDomainSnapshot} }
+func LeakViaAny() any { return &recordDomainProxySnapshot }
+func LeakViaCallback(fn func(*RecordDomain)) { fn(&recordDomainProxyManualNode) }
 func SafeDomain() RecordDomain { return RecordDomain{} }
 `
 	fset := token.NewFileSet()
@@ -147,13 +155,14 @@ func SafeDomain() RecordDomain { return RecordDomain{} }
 		t.Fatalf("parse snippet: %v", err)
 	}
 	got := checkRecordDomainExportGuard(fset, file)
-	if len(got) != 4 {
-		t.Fatalf("expected 4 violations (1 exported var + 3 pointer-returning funcs), got %d:\n%s", len(got), strings.Join(got, "\n"))
+	if len(got) != 7 {
+		t.Fatalf("expected 7 violations (1 exported var + 3 pointer-returning funcs + 3 &recordDomain* address-of), got %d:\n%s", len(got), strings.Join(got, "\n"))
 	}
 }
 
 func checkRecordDomainExportGuard(fset *token.FileSet, file *ast.File) []string {
 	var violations []string
+	domainVarNames := make(map[string]bool)
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
 		case *ast.GenDecl:
@@ -167,11 +176,15 @@ func checkRecordDomainExportGuard(fset *token.FileSet, file *ast.File) []string 
 				}
 				typeMentionsDomain := exprMentionsRecordDomain(vs.Type)
 				for idx, name := range vs.Names {
+					rhsMentionsDomain := idx < len(vs.Values) && exprMentionsRecordDomain(vs.Values[idx])
+					isDomainVar := typeMentionsDomain || rhsMentionsDomain || strings.Contains(name.Name, "Domain") || strings.HasPrefix(name.Name, "recordDomain")
+					if isDomainVar {
+						domainVarNames[name.Name] = true
+					}
 					if !name.IsExported() {
 						continue
 					}
-					rhsMentionsDomain := idx < len(vs.Values) && exprMentionsRecordDomain(vs.Values[idx])
-					if typeMentionsDomain || rhsMentionsDomain || strings.Contains(name.Name, "Domain") {
+					if isDomainVar {
 						pos := fset.Position(name.Pos())
 						violations = append(violations, pos.String()+": exported writable domain var "+name.Name+" is forbidden; expose a read-only accessor function instead")
 					}
@@ -190,6 +203,28 @@ func checkRecordDomainExportGuard(fset *token.FileSet, file *ast.File) []string 
 			}
 		}
 	}
+
+	// 禁止非测试代码对包级 recordDomain* 变量取地址，阻断经由结构体字段、any 或回调参数间接泄出可变指针。
+	ast.Inspect(file, func(n ast.Node) bool {
+		u, ok := n.(*ast.UnaryExpr)
+		if !ok || u.Op != token.AND {
+			return true
+		}
+		target := u.X
+		for {
+			if p, ok := target.(*ast.ParenExpr); ok {
+				target = p.X
+				continue
+			}
+			break
+		}
+		if id, ok := target.(*ast.Ident); ok && (domainVarNames[id.Name] || strings.HasPrefix(id.Name, "recordDomain")) {
+			pos := fset.Position(u.Pos())
+			violations = append(violations, pos.String()+": taking address of package-level domain var "+id.Name+" is forbidden")
+		}
+		return true
+	})
+
 	return violations
 }
 

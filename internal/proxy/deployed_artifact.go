@@ -283,16 +283,18 @@ func (s *Service) saveDeployedArtifactLocked(ctx context.Context, actor, ip, ins
 		return nil, recordSaveFailure(fmt.Errorf("save deployed_ref on instance: %w", err))
 	}
 
-	// M9：若生成了新密钥 ID，立即删除被替换掉的旧密钥，并清扫该实例残留的 proxy-deployed-* 孤儿密钥。
+	// 删除被替换掉的旧密钥，并清扫该实例残留的 proxy-deployed-* 孤儿密钥。
 	if prevRef != "" && prevRef != secID {
 		_ = s.secrets.Delete(ctx, actor, ip, prevRef)
 	}
-	s.cleanupDeployedArtifactSecrets(ctx, actor, ip, inst.Id, secID)
+	if cleanErr := s.cleanupDeployedArtifactSecrets(ctx, actor, ip, inst.Id, secID); cleanErr != nil && s.logger != nil {
+		s.logger.Warn("failed to clean up superseded proxy deployed artifact secrets", "instance_id", inst.Id, "error", cleanErr)
+	}
 	s.invalidateDeviceSubCacheForInstance(inst.Id)
 	return art, nil
 }
 
-// clearDeployedArtifactRefLocked 清空实例上的 deployed_ref / deployed_at 并删除关联及残留的 proxy-deployed-* 密钥（M2 / M9 / M10）。
+// clearDeployedArtifactRefLocked 清空实例上的 deployed_ref / deployed_at 并删除关联及残留的 proxy-deployed-* 密钥。
 func (s *Service) clearDeployedArtifactRefLocked(ctx context.Context, actor, ip, instanceID string) {
 	id := strings.TrimSpace(instanceID)
 	if id == "" {
@@ -314,30 +316,33 @@ func (s *Service) clearDeployedArtifactRefLocked(ctx context.Context, actor, ip,
 	if oldRef != "" && s.secrets != nil {
 		_ = s.secrets.Delete(ctx, actor, ip, oldRef)
 	}
-	s.cleanupDeployedArtifactSecrets(ctx, actor, ip, id, "")
+	if cleanErr := s.cleanupDeployedArtifactSecrets(ctx, actor, ip, id, ""); cleanErr != nil && s.logger != nil {
+		s.logger.Warn("failed to clean up proxy deployed artifact secrets", "instance_id", id, "error", cleanErr)
+	}
 	s.invalidateDeviceSubCacheForInstance(id)
 }
 
-// invalidateDeployedArtifactLocked 在重新导入或切出 full 模式后使旧已部署记录失效并清理密钥（M10）。
+// invalidateDeployedArtifactLocked 在重新导入或切出 full 模式后使旧已部署记录失效并清理密钥。
 func (s *Service) invalidateDeployedArtifactLocked(ctx context.Context, actor, ip, instanceID string) {
 	s.clearDeployedArtifactRefLocked(ctx, actor, ip, instanceID)
 }
 
-// cleanupDeployedArtifactSecrets 删除密钥库中属于指定实例、且不是 keepSecretID 的所有 proxy-deployed-<instanceID>* 密钥（M9）。
-func (s *Service) cleanupDeployedArtifactSecrets(ctx context.Context, actor, ip, instanceID, keepSecretID string) {
+// cleanupDeployedArtifactSecrets 删除密钥库中属于指定实例、且不是 keepSecretID 的所有 proxy-deployed-<instanceID>* 密钥。
+func (s *Service) cleanupDeployedArtifactSecrets(ctx context.Context, actor, ip, instanceID, keepSecretID string) error {
 	if s.secrets == nil {
-		return
+		return nil
 	}
 	id := strings.TrimSpace(instanceID)
 	if id == "" {
-		return
+		return nil
 	}
 	metas, err := s.secrets.List(ctx)
 	if err != nil {
-		return
+		return fmt.Errorf("list deployed artifact secrets for instance %s: %w", id, err)
 	}
 	prefix := "proxy-deployed-" + id
 	keep := strings.TrimSpace(keepSecretID)
+	var errs []error
 	for _, m := range metas {
 		if m.Kind != secret.KindProxy {
 			continue
@@ -346,9 +351,12 @@ func (s *Service) cleanupDeployedArtifactSecrets(ctx context.Context, actor, ip,
 			continue
 		}
 		if m.Name == prefix || strings.HasPrefix(m.Name, prefix+"-") {
-			_ = s.secrets.Delete(ctx, actor, ip, m.ID)
+			if delErr := s.secrets.Delete(ctx, actor, ip, m.ID); delErr != nil && !errors.Is(delErr, secret.ErrNotFound) {
+				errs = append(errs, fmt.Errorf("delete deployed artifact secret %s: %w", m.ID, delErr))
+			}
 		}
 	}
+	return errors.Join(errs...)
 }
 
 // LoadOrBackfillDeployedArtifact 加载实例的加密已部署记录（A3）：

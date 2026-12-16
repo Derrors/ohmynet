@@ -540,8 +540,11 @@ func (s *Service) pruneSnapshotsForSource(sourceID string, now time.Time) {
 	}
 }
 
-// StartScheduler 启动订阅定时刷新调度器（§3 #8：按 refresh_interval_sec + 随机抖动，同一实例串行执行）。
+// StartScheduler 启动订阅定时刷新调度器，并在启动时补完上次中断或失败的实例删除级联清理任务。
 func (s *Service) StartScheduler(ctx context.Context) {
+	if err := s.RecoverPendingInstanceCleanups(ctx); err != nil && s.logger != nil {
+		s.logger.Warn("pending proxy instance cleanup recovery finished with errors", "error", err)
+	}
 	s.sched.StartLoop(ctx, schedule.LoopOptions{
 		Name:     "proxy.subscription_refresh",
 		Interval: 1 * time.Minute,

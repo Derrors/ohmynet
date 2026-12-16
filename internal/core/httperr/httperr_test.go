@@ -151,6 +151,7 @@ func TestNo5xxRawErrorResponseGuard(t *testing.T) {
 	}
 	sort.Strings(dirs)
 
+	sharedImp := importer.Default()
 	var violations []string
 	for _, dir := range dirs {
 		paths := dirFiles[dir]
@@ -168,7 +169,7 @@ func TestNo5xxRawErrorResponseGuard(t *testing.T) {
 			rels = append(rels, rel)
 		}
 
-		info := typeCheckFiles(fset, parsed)
+		info := typeCheckFiles(fset, parsed, sharedImp)
 		for i, file := range parsed {
 			violations = append(violations, check5xxFile(fset, file, rels[i], info)...)
 		}
@@ -183,6 +184,7 @@ func TestNo5xxGuardCatchesBypassPatterns(t *testing.T) {
 	const src = `package demo
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -192,6 +194,10 @@ import (
 type customFailure struct{}
 
 func (customFailure) Error() string { return "boom" }
+
+type errBody struct {
+	Msg string
+}
 
 type fakeEvent interface {
 	InternalServerError(string, any) error
@@ -206,7 +212,7 @@ type fakeRouter struct{}
 
 func (fakeRouter) NewApiError(int, string, any) error { return nil }
 
-func bad(e fakeEvent, router fakeRouter, w http.ResponseWriter, status int, cause error, custom customFailure) error {
+func bad(e fakeEvent, router fakeRouter, w http.ResponseWriter, status int, cond bool, cause error, custom customFailure) error {
 	_ = e.InternalServerError("boom", cause)                                   // 1
 	_ = e.Error(http.StatusInternalServerError, "generic", cause)              // 2
 	_ = e.Error(status, "generic", cause)                                      // 3
@@ -220,24 +226,48 @@ func bad(e fakeEvent, router fakeRouter, w http.ResponseWriter, status int, caus
 	_ = e.String(status, fmt.Sprintf("failed: %v", cause))                     // 11
 	http.Error(w, fmt.Sprintf("cause=%v", cause), status)                      // 12
 
-	// 函数内局部变量传播（间接经由 msg / payload 返回给客户端）
+	// 函数内局部变量传播（标识符、结构体字段赋值、map 下标赋值）
 	msg := cause.Error()
 	payload := map[string]any{"error": msg}
 	_ = e.JSON(http.StatusInternalServerError, payload) // 13
 
-	// 先 WriteHeader(500) 再 Write / WriteString / Fprintf
+	var b errBody
+	b.Msg = cause.Error()
+	_ = e.JSON(http.StatusInternalServerError, b) // 14
+
+	body := map[string]any{}
+	body["message"] = cause.Error()
+	_ = e.JSON(http.StatusInternalServerError, body) // 15
+
+	// 先 WriteHeader(500) 再 Write / WriteString / Fprintf / 拆分变量 json.Encoder.Encode
 	w.WriteHeader(http.StatusInternalServerError)
-	_, _ = w.Write([]byte(cause.Error())) // 14
-	_, _ = io.WriteString(w, msg)         // 15
-	_, _ = fmt.Fprintf(w, "fail: %v", custom) // 16
+	_, _ = w.Write([]byte(cause.Error()))     // 16
+	_, _ = io.WriteString(w, msg)             // 17
+	_, _ = fmt.Fprintf(w, "fail: %v", custom) // 18
+	enc := json.NewEncoder(w)
+	_ = enc.Encode(map[string]any{"error": cause.Error()}) // 19
 	return nil
 }
 
-func okHandler(e fakeEvent, logger *slog.Logger, w http.ResponseWriter, cause error) error {
+func badWriteHeaderInIfBranch(w http.ResponseWriter, cond bool, cause error) {
+	if cond {
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+	_, _ = w.Write([]byte(cause.Error())) // 20
+}
+
+func okHandler(e fakeEvent, logger *slog.Logger, w http.ResponseWriter, cond bool, cause error) error {
 	logger.Error("internal failure", "error", cause.Error())
 	_ = e.JSON(http.StatusBadRequest, map[string]any{"error": cause.Error()})
+	if cond {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("internal server error"))
+		return nil
+	}
 	w.WriteHeader(http.StatusBadRequest)
 	_, _ = w.Write([]byte(cause.Error()))
+	enc := json.NewEncoder(w)
+	_ = enc.Encode(map[string]any{"error": cause.Error()})
 	w.WriteHeader(http.StatusInternalServerError)
 	_, _ = w.Write([]byte("internal server error"))
 	return nil
@@ -248,14 +278,16 @@ func okHandler(e fakeEvent, logger *slog.Logger, w http.ResponseWriter, cause er
 	if err != nil {
 		t.Fatalf("parse snippet: %v", err)
 	}
-	info := typeCheckFiles(fset, []*ast.File{file})
+	info := typeCheckFiles(fset, []*ast.File{file}, importer.Default())
 	got := check5xxFile(fset, file, "bad.go", info)
-	if len(got) != 16 {
-		t.Fatalf("expected exactly 16 violations (16 bad patterns, 0 false positives in okHandler), got %d:\n%s", len(got), strings.Join(got, "\n"))
+	if len(got) != 20 {
+		t.Fatalf("expected exactly 20 violations (20 bad patterns, 0 false positives in okHandler), got %d:\n%s", len(got), strings.Join(got, "\n"))
 	}
 }
 
-func typeCheckFiles(fset *token.FileSet, files []*ast.File) *types.Info {
+// typeCheckFiles 使用标准库 importer.Default() 做单包类型检查（可精确解析标准库与同包自定义类型；
+// 跨 internal/ 或第三方包的 error 类型由 collectLocalErrVars 的 AST 规则兜底识别）。
+func typeCheckFiles(fset *token.FileSet, files []*ast.File, imp types.Importer) *types.Info {
 	info := &types.Info{
 		Types: make(map[ast.Expr]types.TypeAndValue),
 		Defs:  make(map[*ast.Ident]types.Object),
@@ -264,8 +296,11 @@ func typeCheckFiles(fset *token.FileSet, files []*ast.File) *types.Info {
 	if len(files) == 0 {
 		return info
 	}
+	if imp == nil {
+		imp = importer.Default()
+	}
 	conf := types.Config{
-		Importer:                 importer.Default(),
+		Importer:                 imp,
 		Error:                    func(error) {},
 		DisableUnusedImportCheck: true,
 	}
@@ -274,12 +309,13 @@ func typeCheckFiles(fset *token.FileSet, files []*ast.File) *types.Info {
 }
 
 type funcScope struct {
-	fset        *token.FileSet
-	rel         string
-	info        *types.Info
-	errVars     map[string]bool
-	taintedVars map[string]bool
-	violations  *[]string
+	fset            *token.FileSet
+	rel             string
+	info            *types.Info
+	errVars         map[string]bool
+	taintedVars     map[string]bool
+	jsonEncoderVars map[string]bool
+	violations      *[]string
 }
 
 func check5xxFile(fset *token.FileSet, file *ast.File, rel string, info *types.Info) []string {
@@ -289,7 +325,7 @@ func check5xxFile(fset *token.FileSet, file *ast.File, rel string, info *types.I
 		if !ok || fn.Body == nil {
 			continue
 		}
-		checkFuncBody(fset, rel, info, fn.Type, fn.Body, nil, nil, &violations)
+		checkFuncBody(fset, rel, info, fn.Type, fn.Body, nil, nil, nil, &violations)
 	}
 	return violations
 }
@@ -302,21 +338,25 @@ func checkFuncBody(
 	body *ast.BlockStmt,
 	parentErrVars map[string]bool,
 	parentTainted map[string]bool,
+	parentEncoders map[string]bool,
 	violations *[]string,
 ) {
 	errVars := cloneBoolMap(parentErrVars)
 	taintedVars := cloneBoolMap(parentTainted)
+	jsonEncoderVars := cloneBoolMap(parentEncoders)
 
 	collectLocalErrVars(funcType, body, info, errVars)
 	collectTaintedVars(body, info, errVars, taintedVars)
+	collectJSONEncoderVars(body, info, jsonEncoderVars)
 
 	sc := &funcScope{
-		fset:        fset,
-		rel:         rel,
-		info:        info,
-		errVars:     errVars,
-		taintedVars: taintedVars,
-		violations:  violations,
+		fset:            fset,
+		rel:             rel,
+		info:            info,
+		errVars:         errVars,
+		taintedVars:     taintedVars,
+		jsonEncoderVars: jsonEncoderVars,
+		violations:      violations,
 	}
 	sc.inspectStmts(body.List, false)
 }
@@ -402,6 +442,80 @@ func collectLocalErrVars(funcType *ast.FuncType, body *ast.BlockStmt, info *type
 	})
 }
 
+func rootAssignIdent(expr ast.Expr) string {
+	for expr != nil {
+		switch v := expr.(type) {
+		case *ast.Ident:
+			if v.Name == "_" {
+				return ""
+			}
+			return v.Name
+		case *ast.SelectorExpr:
+			expr = v.X
+		case *ast.IndexExpr:
+			expr = v.X
+		case *ast.StarExpr:
+			expr = v.X
+		case *ast.ParenExpr:
+			expr = v.X
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+func collectJSONEncoderVars(body *ast.BlockStmt, info *types.Info, encoders map[string]bool) {
+	inspectNonNested(body, func(n ast.Node) bool {
+		switch v := n.(type) {
+		case *ast.AssignStmt:
+			for i, lhs := range v.Lhs {
+				name := rootAssignIdent(lhs)
+				if name == "" {
+					continue
+				}
+				if i < len(v.Rhs) && isJSONEncoderExpr(v.Rhs[i], info, encoders) {
+					encoders[name] = true
+				}
+			}
+		case *ast.ValueSpec:
+			for i, name := range v.Names {
+				if name.Name == "_" {
+					continue
+				}
+				if i < len(v.Values) && isJSONEncoderExpr(v.Values[i], info, encoders) {
+					encoders[name.Name] = true
+				}
+			}
+		}
+		return true
+	})
+}
+
+func isJSONEncoderExpr(expr ast.Expr, info *types.Info, encoders map[string]bool) bool {
+	if expr == nil {
+		return false
+	}
+	if id, ok := expr.(*ast.Ident); ok && encoders[id.Name] {
+		return true
+	}
+	if info != nil {
+		if t := info.TypeOf(expr); t != nil && strings.Contains(t.String(), "encoding/json.Encoder") {
+			return true
+		}
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "NewEncoder" {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	return ok && pkg.Name == "json"
+}
+
 func collectTaintedVars(body *ast.BlockStmt, info *types.Info, errVars, taintedVars map[string]bool) {
 	for {
 		changed := false
@@ -409,8 +523,8 @@ func collectTaintedVars(body *ast.BlockStmt, info *types.Info, errVars, taintedV
 			switch v := n.(type) {
 			case *ast.AssignStmt:
 				for i, lhs := range v.Lhs {
-					id, ok := lhs.(*ast.Ident)
-					if !ok || id.Name == "_" || taintedVars[id.Name] {
+					rootName := rootAssignIdent(lhs)
+					if rootName == "" || taintedVars[rootName] {
 						continue
 					}
 					var rhs ast.Expr
@@ -420,7 +534,7 @@ func collectTaintedVars(body *ast.BlockStmt, info *types.Info, errVars, taintedV
 						rhs = v.Rhs[0]
 					}
 					if rhs != nil && containsErrorTextExpr(rhs, info, errVars, taintedVars) {
-						taintedVars[id.Name] = true
+						taintedVars[rootName] = true
 						changed = true
 					}
 				}
@@ -439,9 +553,9 @@ func collectTaintedVars(body *ast.BlockStmt, info *types.Info, errVars, taintedV
 				if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
 					switch sel.Sel.Name {
 					case "WriteString", "Write":
-						if id, ok := sel.X.(*ast.Ident); ok && !taintedVars[id.Name] && len(v.Args) >= 1 {
+						if rootName := rootAssignIdent(sel.X); rootName != "" && !taintedVars[rootName] && len(v.Args) >= 1 {
 							if containsErrorTextExpr(v.Args[0], info, errVars, taintedVars) {
-								taintedVars[id.Name] = true
+								taintedVars[rootName] = true
 								changed = true
 							}
 						}
@@ -516,29 +630,52 @@ func (sc *funcScope) inspectStmt(st ast.Stmt, headerRisky bool) bool {
 			sc.inspectStmt(s.Init, headerRisky)
 		}
 		sc.inspectExpr(s.Cond, headerRisky)
-		sc.inspectStmts(s.Body.List, headerRisky)
+		bodyRisky := sc.inspectStmts(s.Body.List, headerRisky)
 		if s.Else != nil {
-			sc.inspectStmt(s.Else, headerRisky)
+			elseRisky := sc.inspectStmt(s.Else, headerRisky)
+			return bodyRisky || elseRisky
 		}
-		return headerRisky
+		return headerRisky || bodyRisky
 	case *ast.SwitchStmt:
 		if s.Init != nil {
 			sc.inspectStmt(s.Init, headerRisky)
 		}
 		sc.inspectExpr(s.Tag, headerRisky)
+		hasDefault := false
+		anyRisky := false
 		for _, clause := range s.Body.List {
-			sc.inspectCaseClause(clause.(*ast.CaseClause), headerRisky)
+			cc := clause.(*ast.CaseClause)
+			if len(cc.List) == 0 {
+				hasDefault = true
+			}
+			if sc.inspectCaseClause(cc, headerRisky) {
+				anyRisky = true
+			}
 		}
-		return headerRisky
+		if hasDefault {
+			return anyRisky
+		}
+		return headerRisky || anyRisky
 	case *ast.TypeSwitchStmt:
 		if s.Init != nil {
 			sc.inspectStmt(s.Init, headerRisky)
 		}
 		sc.inspectStmt(s.Assign, headerRisky)
+		hasDefault := false
+		anyRisky := false
 		for _, clause := range s.Body.List {
-			sc.inspectCaseClause(clause.(*ast.CaseClause), headerRisky)
+			cc := clause.(*ast.CaseClause)
+			if len(cc.List) == 0 {
+				hasDefault = true
+			}
+			if sc.inspectCaseClause(cc, headerRisky) {
+				anyRisky = true
+			}
 		}
-		return headerRisky
+		if hasDefault {
+			return anyRisky
+		}
+		return headerRisky || anyRisky
 	case *ast.SelectStmt:
 		for _, clause := range s.Body.List {
 			cc := clause.(*ast.CommClause)
@@ -603,7 +740,7 @@ func (sc *funcScope) inspectStmt(st ast.Stmt, headerRisky bool) bool {
 			if call, ok := n.(*ast.CallExpr); ok {
 				sc.checkCall(call, headerRisky)
 			} else if lit, ok := n.(*ast.FuncLit); ok {
-				checkFuncBody(sc.fset, sc.rel, sc.info, lit.Type, lit.Body, sc.errVars, sc.taintedVars, sc.violations)
+				checkFuncBody(sc.fset, sc.rel, sc.info, lit.Type, lit.Body, sc.errVars, sc.taintedVars, sc.jsonEncoderVars, sc.violations)
 			}
 			return true
 		})
@@ -611,7 +748,7 @@ func (sc *funcScope) inspectStmt(st ast.Stmt, headerRisky bool) bool {
 	}
 }
 
-func (sc *funcScope) inspectCaseClause(cc *ast.CaseClause, headerRisky bool) {
+func (sc *funcScope) inspectCaseClause(cc *ast.CaseClause, headerRisky bool) bool {
 	has5xxCase := false
 	for _, expr := range cc.List {
 		sc.inspectExpr(expr, headerRisky)
@@ -622,7 +759,7 @@ func (sc *funcScope) inspectCaseClause(cc *ast.CaseClause, headerRisky bool) {
 	if has5xxCase && containsHTTPResponseCall(cc.Body) && sc.stmtsContainErrorText(cc.Body) {
 		sc.addViolation(cc.Pos(), "5xx switch case formats raw error while writing HTTP response (use httperr.Write5xx)")
 	}
-	sc.inspectStmts(cc.Body, headerRisky || has5xxCase)
+	return sc.inspectStmts(cc.Body, headerRisky)
 }
 
 func (sc *funcScope) checkWriteHeader(expr ast.Expr) (nextRisky bool, changed bool) {
@@ -650,7 +787,7 @@ func (sc *funcScope) inspectExpr(expr ast.Expr, headerRisky bool) {
 			return false
 		}
 		if lit, ok := n.(*ast.FuncLit); ok {
-			checkFuncBody(sc.fset, sc.rel, sc.info, lit.Type, lit.Body, sc.errVars, sc.taintedVars, sc.violations)
+			checkFuncBody(sc.fset, sc.rel, sc.info, lit.Type, lit.Body, sc.errVars, sc.taintedVars, sc.jsonEncoderVars, sc.violations)
 			return false
 		}
 		if call, ok := n.(*ast.CallExpr); ok {
@@ -752,7 +889,7 @@ func (sc *funcScope) checkCall(call *ast.CallExpr, headerRisky bool) {
 					return
 				}
 			case "Encode":
-				if len(call.Args) == 1 && isJSONEncoderReceiver(sel.X) &&
+				if len(call.Args) == 1 && isJSONEncoderExpr(sel.X, sc.info, sc.jsonEncoderVars) &&
 					containsErrorTextExpr(call.Args[0], sc.info, sc.errVars, sc.taintedVars) {
 					sc.addViolation(call.Pos(), "5xx or dynamic-status WriteHeader followed by json.Encoder.Encode with raw error text")
 					return
@@ -760,19 +897,6 @@ func (sc *funcScope) checkCall(call *ast.CallExpr, headerRisky bool) {
 			}
 		}
 	}
-}
-
-func isJSONEncoderReceiver(expr ast.Expr) bool {
-	call, ok := expr.(*ast.CallExpr)
-	if !ok {
-		return false
-	}
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "NewEncoder" {
-		return false
-	}
-	pkg, ok := sel.X.(*ast.Ident)
-	return ok && pkg.Name == "json"
 }
 
 func (sc *funcScope) stmtsContainErrorText(stmts []ast.Stmt) bool {

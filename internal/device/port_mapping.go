@@ -839,7 +839,7 @@ func wrapUPnPError(err error) error {
 		if code != "" {
 			return &PortMappingError{
 				ReasonCode: code,
-				Message:    redact.SanitizeDisplayString(redact.TextWithKey(nil, fault.Error()), 256),
+				Message:    redact.SanitizeAndRedactDisplayString(nil, fault.Error(), 256),
 				Cause:      err,
 			}
 		}
@@ -973,7 +973,7 @@ func (s *Service) upsertPortMappingRecord(owner string, ep *upnpigd.GatewayEndpo
 	} else {
 		rec.Set("expires_at", "")
 	}
-	rec.Set("last_error", redact.SanitizeDisplayString(redact.TextWithKey(nil, lastErr), 512))
+	rec.Set("last_error", redact.SanitizeAndRedactDisplayString(nil, lastErr, 512))
 	return s.app.Save(rec)
 }
 

@@ -391,6 +391,8 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 			exposureSvc.OnMihomoInstanceChanged(dto)
 		},
 		OnConfigPathChanged: proxySvc.OnInstanceConfigPathChanged,
+		OnBeforeDelete:      proxySvc.OnBeforeDeleteInstance,
+		OnDeleteAborted:     proxySvc.OnDeleteAbortedInstance,
 		OnAfterDelete: func(ctx context.Context, instanceID string, managed bool) error {
 			mihomoLogHub.DisconnectInstance(instanceID)
 			err1 := mihomoManagedSvc.OnAfterDeleteInstance(ctx, instanceID, managed)
