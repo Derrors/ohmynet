@@ -374,6 +374,11 @@ func (s *Service) SetBeforeSaveFullApplyStateHookForTest(fn func(instanceID stri
 	s.beforeSaveFullApplyStateHook = fn
 }
 
+// SetBeforeImportRoundTripSaveHookForTest 仅供并发测试在导入往返结果写回前注入同步点。
+func (s *Service) SetBeforeImportRoundTripSaveHookForTest(fn func(instanceID string)) {
+	s.beforeImportRoundTripSaveHook = fn
+}
+
 func (s *Service) getInstance(ctx context.Context, instanceID string) (*mihomo.InstanceDTO, error) {
 	id := strings.TrimSpace(instanceID)
 	if id == "" {

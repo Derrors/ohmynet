@@ -341,7 +341,8 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		impRec.Set("instance", inst.ID)
 		impRec.Set("imported_at", nowStr)
 		impRec.Set("source_sha256", bundle.Report.SourceSHA256)
-		impRec.Set("round_trip_ok", bundle.Report.RoundTrip != nil && bundle.Report.RoundTrip.Equivalent)
+		// 事务内先以 round_trip_ok=false 落库，待持久化往返校验通过并在新事务中复核实例/路径未变后再更新。
+		impRec.Set("round_trip_ok", false)
 		impRec.Set("report", bundle.Report)
 		return txApp.Save(impRec)
 	}); err != nil {
@@ -391,9 +392,47 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		}
 	}
 	bundle.Report.RoundTrip = persistedRT
-	impRec.Set("round_trip_ok", persistedRT.Equivalent)
-	impRec.Set("report", bundle.Report)
-	if saveErr := s.app.Save(impRec); saveErr != nil {
+	if s.beforeImportRoundTripSaveHook != nil {
+		s.beforeImportRoundTripSaveHook(inst.ID)
+	}
+	wantLayoutJSON, _ := json.Marshal(bundle.Layout)
+	if saveErr := s.app.RunInTransaction(func(txApp core.App) error {
+		txInst, iErr := s.getInstanceInTx(ctx, txApp, inst.ID)
+		if iErr != nil {
+			return fmt.Errorf("%w: instance changed during import verification: %v", ErrConflict, iErr)
+		}
+		if !txInst.ManageConfig {
+			return fmt.Errorf("%w: instance manage_config disabled during import verification", ErrConflict)
+		}
+		if strings.TrimSpace(txInst.ConfigPath) != strings.TrimSpace(inst.ConfigPath) ||
+			strings.TrimSpace(txInst.ReloadPath) != strings.TrimSpace(inst.ReloadPath) {
+			return fmt.Errorf("%w: instance config path changed during import verification", ErrConflict)
+		}
+		curSettings, sErr := s.getInstanceSettings(txApp, inst.ID)
+		if sErr != nil {
+			return fmt.Errorf("reload proxy instance settings during import verification: %w", sErr)
+		}
+		if bundle.Layout != nil {
+			gotLayoutJSON, _ := json.Marshal(curSettings.ImportLayout)
+			if curSettings.ImportLayout == nil || string(gotLayoutJSON) != string(wantLayoutJSON) {
+				return fmt.Errorf("%w: import layout was reset during import verification", ErrConflict)
+			}
+		}
+		freshImp, fErr := txApp.FindRecordById(collections.CollectionProxyImports, impRec.Id)
+		if fErr != nil || freshImp == nil {
+			return fmt.Errorf("%w: import record changed during import verification", ErrConflict)
+		}
+		freshImp.Set("round_trip_ok", persistedRT.Equivalent)
+		freshImp.Set("report", bundle.Report)
+		if err := txApp.Save(freshImp); err != nil {
+			return err
+		}
+		impRec = freshImp
+		return nil
+	}); saveErr != nil {
+		if errors.Is(saveErr, ErrConflict) {
+			return nil, saveErr
+		}
 		return nil, fmt.Errorf("update import round-trip result: %w", saveErr)
 	}
 

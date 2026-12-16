@@ -545,3 +545,119 @@ func TestAdvanceProxyApplySHAConcurrentWithMihomoReset(t *testing.T) {
 		t.Fatalf("AdvanceProxyApplySHA overwrote reset state: %+v", stAfter)
 	}
 }
+
+// TestImportRoundTripSaveDoesNotClobberConcurrentPathReset 验证导入事务提交后、往返结果写回前
+// 发生并发 reload_path 变更复位时，延迟写回不得把 round_trip_ok 覆写回 true，且在未重新导入前禁止开启 full。
+func TestImportRoundTripSaveDoesNotClobberConcurrentPathReset(t *testing.T) {
+	ctx := context.Background()
+	h, mihomoSvc := setupInstanceSettingsTest(t)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var fired atomic.Bool
+	h.svc.SetBeforeImportRoundTripSaveHookForTest(func(instID string) {
+		if instID == h.instanceID && fired.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	})
+	defer h.svc.SetBeforeImportRoundTripSaveHookForTest(nil)
+
+	type impRes struct {
+		dto *proxy.ImportRecordDTO
+		err error
+	}
+	impCh := make(chan impRes, 1)
+	go func() {
+		dto, err := h.svc.ImportInstanceConfig(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ImportOptions{})
+		impCh <- impRes{dto: dto, err: err}
+	}()
+
+	<-entered
+	// 并发修改 reload_path 触发同事务复位（清空 import_layout、失效导入记录）。
+	if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+		Name:       "test-mihomo",
+		ReloadPath: mihomo.StringOpt("/etc/mihomo/reloaded-concurrent.yaml"),
+	}); err != nil {
+		close(release)
+		t.Fatalf("UpdateInstance(reload_path): %v", err)
+	}
+
+	close(release)
+	res := <-impCh
+	if !errors.Is(res.err, proxy.ErrConflict) {
+		t.Fatalf("expected ErrConflict when path changed before round-trip save, got dto=%+v err=%v", res.dto, res.err)
+	}
+
+	// 数据库中导入记录不得被覆写为 round_trip_ok=true，import_layout 仍为空。
+	st, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LatestRoundTripOK {
+		t.Fatalf("expected LatestRoundTripOK=false after concurrent path reset, got true")
+	}
+	settingsRec, err := h.app.FindFirstRecordByData(collections.CollectionProxyInstanceSettings, "instance", h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw := settingsRec.GetString("import_layout"); raw != "" && raw != "null" {
+		t.Fatalf("expected import_layout cleared, got %q", raw)
+	}
+
+	// 未重新导入前切换 full 模式必须被拒绝。
+	if _, err := h.svc.SwitchProxyMode(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ProxyModeFull); err == nil {
+		t.Fatal("expected SwitchProxyMode(full) rejected after concurrent path reset, got nil")
+	}
+
+	// ABA 场景：窗口内 reload_path 先改为新值再改回原值，import_layout 已被复位清空，延迟写回同样必须拒绝。
+	t.Run("aba_reload_path_change_still_rejected", func(t *testing.T) {
+		h2, mihomoSvc2 := setupInstanceSettingsTest(t)
+		instOrig, err := mihomoSvc2.GetInstance(ctx, h2.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entered2 := make(chan struct{})
+		release2 := make(chan struct{})
+		var fired2 atomic.Bool
+		h2.svc.SetBeforeImportRoundTripSaveHookForTest(func(instID string) {
+			if instID == h2.instanceID && fired2.CompareAndSwap(false, true) {
+				close(entered2)
+				<-release2
+			}
+		})
+		defer h2.svc.SetBeforeImportRoundTripSaveHookForTest(nil)
+
+		impCh2 := make(chan error, 1)
+		go func() {
+			_, iErr := h2.svc.ImportInstanceConfig(ctx, "admin1", "192.0.2.1", h2.instanceID, proxy.ImportOptions{})
+			impCh2 <- iErr
+		}()
+		<-entered2
+		if _, err := mihomoSvc2.UpdateInstance(ctx, "admin1", "192.0.2.1", h2.instanceID, mihomo.InstanceInput{
+			Name:       instOrig.Name,
+			ReloadPath: mihomo.StringOpt("/etc/mihomo/temp-other.yaml"),
+		}); err != nil {
+			close(release2)
+			t.Fatal(err)
+		}
+		if _, err := mihomoSvc2.UpdateInstance(ctx, "admin1", "192.0.2.1", h2.instanceID, mihomo.InstanceInput{
+			Name:       instOrig.Name,
+			ReloadPath: mihomo.StringOpt(instOrig.ReloadPath),
+		}); err != nil {
+			close(release2)
+			t.Fatal(err)
+		}
+		close(release2)
+		if err := <-impCh2; !errors.Is(err, proxy.ErrConflict) {
+			t.Fatalf("expected ErrConflict on ABA reload_path reset, got: %v", err)
+		}
+		st2, err := h2.svc.GetInstanceStatus(ctx, h2.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st2.LatestRoundTripOK {
+			t.Fatal("expected LatestRoundTripOK=false after ABA path reset")
+		}
+	})
+}

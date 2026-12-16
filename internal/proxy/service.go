@@ -154,7 +154,8 @@ type Service struct {
 	beforeSubFetchUpdate         func(subID string)  // 仅供内部单测在拉取统计定向 UPDATE 前注入并发轮换/停用
 	beforeApplySettingsTxHook    func(instID string) // 仅供并发测试在 ApplyInstanceSettings 持锁后进入事务前注入同步点
 	beforeAdvanceApplySHAHook    func(instID string) // 仅供并发测试在 AdvanceProxyApplySHA 进入事务前注入同步点
-	beforeSaveFullApplyStateHook func(instID string) // 仅供并发测试在 SaveProxyFullApplyState 进入事务前注入同步点
+	beforeSaveFullApplyStateHook  func(instID string) // 仅供并发测试在 SaveProxyFullApplyState 进入事务前注入同步点
+	beforeImportRoundTripSaveHook func(instID string) // 仅供并发测试在导入往返结果写回前注入同步点
 
 	instLocksMu sync.Mutex
 	instLocks   map[string]*sync.Mutex
