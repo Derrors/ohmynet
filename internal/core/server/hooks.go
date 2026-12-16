@@ -19,7 +19,7 @@ type mihomoLogHubHookTarget interface {
 }
 
 type ingressSecretHookTarget interface {
-	InvalidateSecretCache()
+	InvalidateSecret(secretID string)
 }
 
 type secretChangeNotifier interface {
@@ -133,7 +133,7 @@ func registerSecretHooks(app core.App, targets secretHookTargets) {
 				}
 			}
 			if targets.ingress != nil && secretKindMatches(e, secret.KindBasicAuth) {
-				targets.ingress.InvalidateSecretCache()
+				targets.ingress.InvalidateSecret(secretID)
 			}
 			if targets.tunnel != nil && secretKindMatches(e, secret.KindFRP) {
 				targets.tunnel.NotifySecretChanged(secretID)
@@ -149,7 +149,7 @@ func registerSecretHooks(app core.App, targets secretHookTargets) {
 	})
 	app.OnRecordAfterDeleteSuccess(migrations.CollectionSecrets).BindFunc(func(e *core.RecordEvent) error {
 		if e.Record != nil && targets.ingress != nil && secretKindMatches(e, secret.KindBasicAuth) {
-			targets.ingress.InvalidateSecretCache()
+			targets.ingress.InvalidateSecret(e.Record.Id)
 		}
 		return e.Next()
 	})

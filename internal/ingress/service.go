@@ -56,6 +56,16 @@ type ServiceConfig struct {
 	Now             func() time.Time
 }
 
+type secretAuthEpoch struct {
+	global uint64
+	secret uint64
+}
+
+type authVerifiedEntry struct {
+	expiresAt time.Time
+	secretID  string
+}
+
 // Service 管理 ingress 监听设置、TLS 证书热更新、入口路由 CRUD 与反向代理转发。
 // 路由与监听修改为进程内生效操作，不经由 Reconciler，但均记录审计并立即生效。
 type Service struct {
@@ -92,10 +102,11 @@ type Service struct {
 	adminHTTPAddrVal  atomic.Value // 存储 ohmynet 管理界面实际监听地址（并发安全，支持动态绑定端口更新）
 
 	authCacheMu       sync.RWMutex
-	authCacheGen      uint64                 // 缓存代数：clearAuthCache 与 InvalidateSecretCache 均递增，防止并发 Resolve 写回过期凭据
-	authCookieEpoch   uint64                 // Cookie 凭据代数：仅在 InvalidateSecretCache（密钥更新/删除）时递增，路由重载不影响已有合法 Cookie
-	authCache         map[string]string      // secretID -> stored JSON (user + bcrypt hash, never plaintext password)
-	authVerifiedCache map[[32]byte]time.Time // HMAC-SHA256(key, secretID|user|pass) -> expiresAt（仅存验证成功）
+	authCacheGen      uint64                         // 缓存代数：clearAuthCache 与密钥失效均递增，用于判断是否允许写回缓存
+	authGlobalEpoch   uint64                         // 全局凭据代数：无指定 secretID 的全量失效时递增
+	authSecretEpochs  map[string]uint64              // 按 secretID 维护的 Cookie 凭据代数：单个密钥更新/删除仅使该密钥的 Cookie 失效
+	authCache         map[string]string              // secretID -> stored JSON (user + bcrypt hash, never plaintext password)
+	authVerifiedCache map[[32]byte]authVerifiedEntry // HMAC-SHA256(key, secretID|user|pass) -> 过期时间与归属 secretID（仅存验证成功）
 
 	// reloadMu 串行化 Start / Stop / UpdateSettings 对监听器的启停与状态切换，避免并发重载泄漏 TCP 端口；
 	// 锁序约定：reloadMu 始终先于 listenerMu 获取，listenerMu 仅用于保护 listeners/started/curSettings 瞬时读写。
@@ -166,8 +177,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		certStore:          NewCertStore(nowFn),
 		rateLimiter:        NewBasicAuthRateLimiter(nowFn),
 		lanTopoWarn:        netx.NewPeerWarnDeduper(time.Minute, 256),
+		authSecretEpochs:   make(map[string]uint64),
 		authCache:          make(map[string]string),
-		authVerifiedCache:  make(map[[32]byte]time.Time),
+		authVerifiedCache:  make(map[[32]byte]authVerifiedEntry),
 	}
 	svc.transportSecure = svc.newAdminTokenTransport(netMgr, netx.HTTPClientOptions{
 		Family: netx.FamilyAny,
@@ -305,14 +317,37 @@ func (s *Service) ReloadCertificates(ctx context.Context) error {
 	return s.certStore.Reload(ctx, s.app, s.secrets, s.logger)
 }
 
-// InvalidateSecretCache 清空内存中的 basic_auth 哈希缓存及已验证凭据 HMAC 缓存，
-// 并递增 Cookie 凭据代数，使轮换/删除密钥前签发的免限流 Cookie 立即失效而不触发 bcrypt。
+// InvalidateSecret 针对指定 secretID 精准清理其 basic_auth 哈希缓存及已验证凭据缓存，
+// 并仅递增该 secretID 的 Cookie 凭据代数，使其他路由的合法免限流 Cookie 与并发校验不受无关密钥变更影响。
+func (s *Service) InvalidateSecret(secretID string) {
+	cleanID := strings.TrimSpace(secretID)
+	if cleanID == "" {
+		s.InvalidateSecretCache()
+		return
+	}
+	s.authCacheMu.Lock()
+	s.authCacheGen++
+	if s.authSecretEpochs == nil {
+		s.authSecretEpochs = make(map[string]uint64)
+	}
+	s.authSecretEpochs[cleanID]++
+	delete(s.authCache, cleanID)
+	for k, entry := range s.authVerifiedCache {
+		if entry.secretID == cleanID {
+			delete(s.authVerifiedCache, k)
+		}
+	}
+	s.authCacheMu.Unlock()
+}
+
+// InvalidateSecretCache 全量清空内存中的 basic_auth 哈希缓存及已验证凭据 HMAC 缓存，
+// 并递增全局 Cookie 凭据代数，使此前签发的免限流 Cookie 立即失效而不触发 bcrypt。
 func (s *Service) InvalidateSecretCache() {
 	s.authCacheMu.Lock()
 	s.authCacheGen++
-	s.authCookieEpoch++
+	s.authGlobalEpoch++
 	s.authCache = make(map[string]string)
-	s.authVerifiedCache = make(map[[32]byte]time.Time)
+	s.authVerifiedCache = make(map[[32]byte]authVerifiedEntry)
 	s.authCacheMu.Unlock()
 }
 
@@ -321,7 +356,7 @@ func (s *Service) clearAuthCache() {
 	s.authCacheMu.Lock()
 	s.authCacheGen++
 	s.authCache = make(map[string]string)
-	s.authVerifiedCache = make(map[[32]byte]time.Time)
+	s.authVerifiedCache = make(map[[32]byte]authVerifiedEntry)
 	s.authCacheMu.Unlock()
 }
 
@@ -1375,46 +1410,54 @@ func (s *Service) basicAuthCacheKey(secretID, user, pass string) [32]byte {
 	return sum
 }
 
-func (s *Service) currentAuthCookieEpoch() uint64 {
+func (s *Service) epochForSecretLocked(secretID string) secretAuthEpoch {
+	return secretAuthEpoch{
+		global: s.authGlobalEpoch,
+		secret: s.authSecretEpochs[secretID],
+	}
+}
+
+func (s *Service) currentSecretEpoch(secretID string) secretAuthEpoch {
 	s.authCacheMu.RLock()
-	epoch := s.authCookieEpoch
+	epoch := s.epochForSecretLocked(secretID)
 	s.authCacheMu.RUnlock()
 	return epoch
 }
 
-func (s *Service) isBasicAuthVerifiedCached(key [32]byte) (bool, uint64) {
+func (s *Service) isBasicAuthVerifiedCached(key [32]byte, secretID string) (bool, secretAuthEpoch) {
 	now := s.now()
 	s.authCacheMu.RLock()
-	exp, ok := s.authVerifiedCache[key]
-	epoch := s.authCookieEpoch
+	entry, ok := s.authVerifiedCache[key]
+	epoch := s.epochForSecretLocked(secretID)
 	s.authCacheMu.RUnlock()
-	return ok && now.Before(exp), epoch
+	return ok && entry.secretID == secretID && now.Before(entry.expiresAt), epoch
 }
 
-// cacheBasicAuthVerifiedIfCurrent 在仍处于同一 Cookie 凭据代数的前提下写入验证缓存。
-// 返回 false 表示校验期间发生了密钥轮换（authCookieEpoch 已变更），调用方必须拒绝本次旧凭据并不得签发 Cookie。
-func (s *Service) cacheBasicAuthVerifiedIfCurrent(key [32]byte, expectedGen, expectedEpoch uint64) bool {
+// cacheBasicAuthVerifiedIfCurrent 在该密钥与全局凭据代数均未变更的前提下写入验证缓存。
+// 返回 false 表示校验期间发生了凭据失效或轮换，调用方不得放行旧结果，而应重新解析并复核最新密钥。
+func (s *Service) cacheBasicAuthVerifiedIfCurrent(key [32]byte, secretID string, expectedGen uint64, expectedEpoch secretAuthEpoch) bool {
 	now := s.now()
 	exp := now.Add(basicAuthVerifiedCacheTTL)
 	s.authCacheMu.Lock()
 	defer s.authCacheMu.Unlock()
-	if s.authCookieEpoch != expectedEpoch {
+	if s.epochForSecretLocked(secretID) != expectedEpoch {
 		return false
 	}
 	if s.authCacheGen != expectedGen {
+		// 仅发生 clearAuthCache（如 ReloadRoutes）而凭据代数未变：不写回缓存，但本次校验依然有效。
 		return true
 	}
 	if len(s.authVerifiedCache) >= basicAuthVerifiedCacheMax {
 		for k, v := range s.authVerifiedCache {
-			if !now.Before(v) {
+			if !now.Before(v.expiresAt) {
 				delete(s.authVerifiedCache, k)
 			}
 		}
 		if len(s.authVerifiedCache) >= basicAuthVerifiedCacheMax {
-			s.authVerifiedCache = make(map[[32]byte]time.Time)
+			s.authVerifiedCache = make(map[[32]byte]authVerifiedEntry)
 		}
 	}
-	s.authVerifiedCache[key] = exp
+	s.authVerifiedCache[key] = authVerifiedEntry{expiresAt: exp, secretID: secretID}
 	return true
 }
 
@@ -1435,15 +1478,15 @@ func (s *Service) validateBasicAuthBinding(ctx context.Context, access, secretID
 	return nil
 }
 
-func (s *Service) resolveBasicAuthSecret(ctx context.Context, secretID string) (string, uint64, uint64, error) {
+func (s *Service) resolveBasicAuthSecret(ctx context.Context, secretID string) (string, uint64, secretAuthEpoch, error) {
 	if secretID == "" {
-		return "", 0, 0, errors.New("empty basic_auth secret id")
+		return "", 0, secretAuthEpoch{}, errors.New("empty basic_auth secret id")
 	}
 	const maxResolveAttempts = 3
 	for attempt := 0; attempt < maxResolveAttempts; attempt++ {
 		s.authCacheMu.RLock()
 		gen := s.authCacheGen
-		epoch := s.authCookieEpoch
+		epoch := s.epochForSecretLocked(secretID)
 		cached, ok := s.authCache[secretID]
 		s.authCacheMu.RUnlock()
 		if ok {
@@ -1452,19 +1495,24 @@ func (s *Service) resolveBasicAuthSecret(ctx context.Context, secretID string) (
 
 		val, err := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), secretID)
 		if err != nil {
-			return "", 0, 0, err
+			return "", 0, secretAuthEpoch{}, err
 		}
 
 		s.authCacheMu.Lock()
-		if s.authCacheGen == gen && s.authCookieEpoch == epoch {
-			s.authCache[secretID] = val
+		curEpoch := s.epochForSecretLocked(secretID)
+		if curEpoch == epoch {
+			// 仅缓存代数变化（如 ReloadRoutes）而凭据代数未变时，本次读到的值仍有效：
+			// 不写回缓存，直接返回结果而不触发无谓重试。
+			if s.authCacheGen == gen {
+				s.authCache[secretID] = val
+			}
 			s.authCacheMu.Unlock()
 			return val, gen, epoch, nil
 		}
-		// 解析期间发生了缓存失效或凭据轮换：丢弃此次过期结果（绝不写回缓存）并重读最新值。
+		// 解析期间该密钥（或全局）凭据代数发生了变化：丢弃此次过期结果（绝不写回缓存）并重读最新值。
 		s.authCacheMu.Unlock()
 	}
-	return "", 0, 0, errors.New("basic_auth secret rotated concurrently during resolve")
+	return "", 0, secretAuthEpoch{}, errors.New("basic_auth secret rotated concurrently during resolve")
 }
 
 func (s *Service) findRouteRecord(id string) (*core.Record, error) {

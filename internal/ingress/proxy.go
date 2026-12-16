@@ -16,6 +16,7 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -98,7 +99,7 @@ func newConnLimiter(maxTotal, maxPerSource int) *connLimiter {
 		perSource56:    make(map[string]int),
 		idleList:       list.New(),
 		idleMap:        make(map[net.Conn]*list.Element),
-		notifyCh:       make(chan struct{}, 1),
+		notifyCh:       make(chan struct{}),
 		done:           make(chan struct{}),
 	}
 }
@@ -124,19 +125,17 @@ func sourceKeysFromAddr(addr net.Addr) connSourceKeys {
 	return connSourceKeys{primary: rateLimitKey(ipStr)}
 }
 
-func (l *connLimiter) signal() {
-	select {
-	case l.notifyCh <- struct{}{}:
-	default:
-	}
+func (l *connLimiter) signalLocked() {
+	close(l.notifyCh)
+	l.notifyCh = make(chan struct{})
 }
 
 func (l *connLimiter) close() {
 	l.mu.Lock()
 	l.closed = true
+	l.signalLocked()
 	l.mu.Unlock()
 	l.closeOnce.Do(func() { close(l.done) })
-	l.signal()
 }
 
 func (l *connLimiter) exceedsSourceLimitLocked(keys connSourceKeys) bool {
@@ -154,10 +153,22 @@ func (l *connLimiter) exceedsSourceLimitLocked(keys connSourceKeys) bool {
 //     确保已超限来源绝不能驱逐其他来源的空闲连接；
 //  2. 若全局名额未满则原子占位；
 //  3. 若全局名额已满且存在空闲连接，优先淘汰最早进入空闲的 Keep-Alive 连接后重检；
-//  4. 否则等待连接释放、监听器关闭或本连接关闭。
+//  4. 否则等待连接释放、监听器关闭、本连接关闭或等待截止时间到期。
 //
 // 返回 (accepted, err)：accepted=false 表示被来源上限拒绝。
-func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-chan struct{}) (bool, error) {
+func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-chan struct{}, deadline time.Time) (bool, error) {
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	if !deadline.IsZero() {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false, os.ErrDeadlineExceeded
+		}
+		timer = time.NewTimer(rem)
+		defer timer.Stop()
+		timerCh = timer.C
+	}
+
 	for {
 		l.mu.Lock()
 		if l.closed {
@@ -189,6 +200,7 @@ func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-ch
 			_ = evicted.Close()
 			continue
 		}
+		waitCh := l.notifyCh
 		l.mu.Unlock()
 
 		select {
@@ -196,7 +208,9 @@ func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-ch
 			return false, net.ErrClosed
 		case <-cancelCh:
 			return false, net.ErrClosed
-		case <-l.notifyCh:
+		case <-timerCh:
+			return false, os.ErrDeadlineExceeded
+		case <-waitCh:
 		}
 	}
 }
@@ -220,8 +234,8 @@ func (l *connLimiter) releaseGlobal(keys connSourceKeys) {
 			l.perSource56[keys.agg56] = n - 1
 		}
 	}
+	l.signalLocked()
 	l.mu.Unlock()
-	l.signal()
 }
 
 // onConnState 接入 http.Server.ConnState，维护按进入空闲时间先后排序的空闲连接队列。
@@ -237,8 +251,8 @@ func (l *connLimiter) onConnState(c net.Conn, state http.ConnState) {
 		} else {
 			l.idleMap[c] = l.idleList.PushBack(c)
 		}
+		l.signalLocked()
 		l.mu.Unlock()
-		l.signal()
 		return
 	case http.StateActive, http.StateHijacked, http.StateClosed:
 		if elem, exists := l.idleMap[c]; exists {
@@ -270,7 +284,7 @@ func (l *trackedListener) Accept() (net.Conn, error) {
 			return nil, err
 		}
 		keys := sourceKeysFromAddr(c.RemoteAddr())
-		accepted, err := l.limiter.acquireGlobalWithSource(keys, nil)
+		accepted, err := l.limiter.acquireGlobalWithSource(keys, nil, time.Time{})
 		if err != nil {
 			_ = c.Close()
 			return nil, err
@@ -310,22 +324,29 @@ func (c *trackedConn) Close() error {
 // frpLimitListener 位于 proxyproto.Listener 之上，在每条连接完成 PROXY protocol 头解析后，
 // 先按头中的客户端源地址（IPv4 单地址、IPv6 /64 与 /56 两级聚合）校验来源上限，再占用全局名额或腾退空闲连接，
 // 与 direct 路径保持一致且不阻塞主 Accept 循环。
+// 预准入计数（inFlightPreAdmit）覆盖「读取 PROXY 头」与「等待全局名额」全过程，
+// 上限为 4×maxTotal 且带等待截止时间（admitTimeout），防止满载时未准入连接与 fd 无限堆积。
 type frpLimitListener struct {
 	net.Listener
 	limiter          *connLimiter
 	maxPreAdmit      int64
+	admitTimeout     time.Duration
 	inFlightPreAdmit atomic.Int64
 }
 
-func newFRPLimitListener(ln net.Listener, limiter *connLimiter) net.Listener {
+func newFRPLimitListener(ln net.Listener, limiter *connLimiter, admitTimeout time.Duration) *frpLimitListener {
 	maxPre := int64(limiter.maxTotal) * 4
-	if maxPre < 64 {
-		maxPre = 64
+	if maxPre < 4 {
+		maxPre = 4
+	}
+	if admitTimeout <= 0 {
+		admitTimeout = ingressReadHeaderTimeout
 	}
 	return &frpLimitListener{
-		Listener:    ln,
-		limiter:     limiter,
-		maxPreAdmit: maxPre,
+		Listener:     ln,
+		limiter:      limiter,
+		maxPreAdmit:  maxPre,
+		admitTimeout: admitTimeout,
 	}
 }
 
@@ -345,10 +366,11 @@ func (l *frpLimitListener) Accept() (net.Conn, error) {
 			continue
 		}
 		return &frpLimitedConn{
-			Conn:     pc,
-			limiter:  l.limiter,
-			parent:   l,
-			closedCh: make(chan struct{}),
+			Conn:          pc,
+			limiter:       l.limiter,
+			parent:        l,
+			admitDeadline: time.Now().Add(l.admitTimeout),
+			closedCh:      make(chan struct{}),
 		}, nil
 	}
 }
@@ -360,19 +382,35 @@ func (l *frpLimitListener) Close() error {
 
 type frpLimitedConn struct {
 	*proxyproto.Conn
-	limiter *connLimiter
-	parent  *frpLimitListener
+	limiter       *connLimiter
+	parent        *frpLimitListener
+	admitDeadline time.Time
 
 	admitMu      sync.Mutex
 	mu           sync.Mutex
 	checked      bool
 	admitted     bool
 	closed       bool
+	readDeadline time.Time
 	sourceKeys   connSourceKeys
 	rejectErr    error
 	closedCh     chan struct{}
 	closeChOnce  sync.Once
 	preAdmitOnce sync.Once
+}
+
+func (c *frpLimitedConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.readDeadline = t
+	c.mu.Unlock()
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *frpLimitedConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.readDeadline = t
+	c.mu.Unlock()
+	return c.Conn.SetReadDeadline(t)
 }
 
 func (c *frpLimitedConn) releasePreAdmit() {
@@ -413,9 +451,11 @@ func (c *frpLimitedConn) ensureAdmitted() error {
 	}
 	c.mu.Unlock()
 
+	// 预准入计数贯穿「解析 PROXY 头」与「等待全局名额」全过程，直至准入完成、拒绝、超时或关闭才释放。
+	defer c.releasePreAdmit()
+
 	// 在不持锁的情况下解析 PROXY protocol 头（受 proxyproto ReadHeaderTimeout 保护）。
 	hdr := c.Conn.ProxyHeader()
-	c.releasePreAdmit()
 
 	// PROXY 头缺失、非法或读取超时：不占用全局名额、不驱逐任何空闲连接，交由底层 Read 返回对应错误。
 	if hdr == nil {
@@ -430,21 +470,36 @@ func (c *frpLimitedConn) ensureAdmitted() error {
 		keys = sourceKeysFromAddr(hdr.SourceAddr)
 	}
 
-	accepted, err := c.limiter.acquireGlobalWithSource(keys, c.closedCh)
+	c.mu.Lock()
+	deadline := c.admitDeadline
+	if !c.readDeadline.IsZero() && (deadline.IsZero() || c.readDeadline.Before(deadline)) {
+		deadline = c.readDeadline
+	}
+	c.mu.Unlock()
+
+	accepted, err := c.limiter.acquireGlobalWithSource(keys, c.closedCh, deadline)
 
 	c.mu.Lock()
 	if err != nil {
 		c.checked = true
 		c.rejectErr = err
+		needClose := !c.closed
+		c.closed = true
 		c.mu.Unlock()
-		_ = c.Conn.Close()
+		if needClose {
+			_ = c.Conn.Close()
+		}
 		return err
 	}
 	if !accepted {
 		c.checked = true
 		c.rejectErr = errPerSourceConnLimit
+		needClose := !c.closed
+		c.closed = true
 		c.mu.Unlock()
-		_ = c.Conn.Close()
+		if needClose {
+			_ = c.Conn.Close()
+		}
 		return errPerSourceConnLimit
 	}
 	if c.closed {
@@ -545,6 +600,7 @@ type activeListener struct {
 	boundAddr    string
 	server       *http.Server
 	rawListener  net.Listener
+	frpLimiter   *frpLimitListener
 	done         chan struct{}
 	errMsg       string
 }
@@ -809,10 +865,12 @@ func (s *Service) allowLANOnly(listenerType string, clientAddr netip.Addr) bool 
 	return allowed
 }
 
-func (s *Service) computeBasicAuthCookieMAC(route *compiledRoute, credDigest [32]byte, cookieEpoch uint64, expUnix int64) []byte {
+func (s *Service) computeBasicAuthCookieMAC(route *compiledRoute, credDigest [32]byte, cookieEpoch secretAuthEpoch, expUnix int64) []byte {
 	h := hmac.New(sha256.New, s.basicAuthCookieKey[:])
 	_, _ = h.Write([]byte("ohmynet-ba-cookie-v1\x00"))
-	_, _ = h.Write([]byte(strconv.FormatUint(cookieEpoch, 10)))
+	_, _ = h.Write([]byte(strconv.FormatUint(cookieEpoch.global, 10)))
+	_, _ = h.Write([]byte{':'})
+	_, _ = h.Write([]byte(strconv.FormatUint(cookieEpoch.secret, 10)))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(route.id))
 	_, _ = h.Write([]byte{0})
@@ -826,12 +884,12 @@ func (s *Service) computeBasicAuthCookieMAC(route *compiledRoute, credDigest [32
 	return h.Sum(nil)
 }
 
-func (s *Service) signBasicAuthBypassCookie(route *compiledRoute, credDigest [32]byte, cookieEpoch uint64, expUnix int64) string {
+func (s *Service) signBasicAuthBypassCookie(route *compiledRoute, credDigest [32]byte, cookieEpoch secretAuthEpoch, expUnix int64) string {
 	mac := s.computeBasicAuthCookieMAC(route, credDigest, cookieEpoch, expUnix)
 	return strconv.FormatInt(expUnix, 10) + "." + base64.RawURLEncoding.EncodeToString(mac)
 }
 
-func (s *Service) setBasicAuthBypassCookie(w http.ResponseWriter, route *compiledRoute, credDigest [32]byte, cookieEpoch uint64) {
+func (s *Service) setBasicAuthBypassCookie(w http.ResponseWriter, route *compiledRoute, credDigest [32]byte, cookieEpoch secretAuthEpoch) {
 	exp := s.now().Add(basicAuthBypassCookieTTL)
 	http.SetCookie(w, &http.Cookie{
 		Name:     basicAuthBypassCookieName,
@@ -845,10 +903,10 @@ func (s *Service) setBasicAuthBypassCookie(w http.ResponseWriter, route *compile
 	})
 }
 
-func (s *Service) matchBasicAuthBypassCookie(r *http.Request, route *compiledRoute, credDigest [32]byte) (bool, time.Duration, uint64) {
+func (s *Service) matchBasicAuthBypassCookie(r *http.Request, route *compiledRoute, credDigest [32]byte) (bool, time.Duration, secretAuthEpoch) {
 	now := s.now()
 	nowUnix := now.Unix()
-	cookieEpoch := s.currentAuthCookieEpoch()
+	cookieEpoch := s.currentSecretEpoch(route.basicAuthSecretID)
 	for _, c := range r.Cookies() {
 		if c.Name != basicAuthBypassCookieName {
 			continue
@@ -870,7 +928,31 @@ func (s *Service) matchBasicAuthBypassCookie(r *http.Request, route *compiledRou
 			return true, time.Unix(expUnix, 0).Sub(now), cookieEpoch
 		}
 	}
-	return false, 0, 0
+	return false, 0, secretAuthEpoch{}
+}
+
+// verifyAndCacheBasicAuth 解析并校验 Basic Auth 凭据；若校验期间该密钥（或全局）凭据代数发生变化，
+// 绝不放行旧结果，也不直接误杀当前仍有效的密码，而是重新解析并复核最新密钥（最多重试 3 次）。
+func (s *Service) verifyAndCacheBasicAuth(ctx context.Context, secretID, user, pass string, credDigest [32]byte) (secretAuthEpoch, bool, error) {
+	const maxVerifyAttempts = 3
+	for attempt := 0; attempt < maxVerifyAttempts; attempt++ {
+		stored, cacheGen, resolvedEpoch, err := s.resolveBasicAuthSecret(ctx, secretID)
+		if err != nil {
+			return secretAuthEpoch{}, false, err
+		}
+		if !s.verifyBasicAuthFn(stored, user, pass) {
+			// 若校验失败期间刚好发生了凭据轮换，用户提交的可能是刚生效的新密码，重读最新密钥复核一次。
+			if s.currentSecretEpoch(secretID) != resolvedEpoch {
+				continue
+			}
+			return secretAuthEpoch{}, false, nil
+		}
+		if s.cacheBasicAuthVerifiedIfCurrent(credDigest, secretID, cacheGen, resolvedEpoch) {
+			return resolvedEpoch, true, nil
+		}
+		// 校验期间凭据代数已变更：重读最新密钥并重新校验（旧密码会在下一轮失败并返回 401，仍有效密码返回 200）。
+	}
+	return secretAuthEpoch{}, false, errors.New("basic_auth secret rotated concurrently during verification")
 }
 
 func (s *Service) checkBasicAuth(ctx context.Context, w http.ResponseWriter, r *http.Request, route *compiledRoute, clientIP string) bool {
@@ -881,30 +963,25 @@ func (s *Service) checkBasicAuth(ctx context.Context, w http.ResponseWriter, r *
 	if hasBasic {
 		credDigest := s.basicAuthCacheKey(route.basicAuthSecretID, user, pass)
 		if validCookie, remTTL, cookieEpoch := s.matchBasicAuthBypassCookie(r, route, credDigest); validCookie {
-			if verified, verifiedEpoch := s.isBasicAuthVerifiedCached(credDigest); verified && verifiedEpoch == cookieEpoch {
+			if verified, verifiedEpoch := s.isBasicAuthVerifiedCached(credDigest, route.basicAuthSecretID); verified && verifiedEpoch == cookieEpoch {
 				if remTTL < basicAuthBypassCookieTTL/2 {
 					s.setBasicAuthBypassCookie(w, route, credDigest, verifiedEpoch)
 				}
 				return true
 			}
-			stored, cacheGen, resolvedEpoch, err := s.resolveBasicAuthSecret(ctx, route.basicAuthSecretID)
+			resolvedEpoch, verified, err := s.verifyAndCacheBasicAuth(ctx, route.basicAuthSecretID, user, pass, credDigest)
 			if err != nil {
 				s.logger.Warn("failed to resolve basic_auth secret for ingress route", "route_id", route.id, "error", err)
 				w.Header().Set("WWW-Authenticate", `Basic realm="ohmynet"`)
 				http.Error(w, "authentication unavailable", http.StatusUnauthorized)
 				return false
 			}
-			if !s.verifyBasicAuthFn(stored, user, pass) {
+			if !verified {
 				w.Header().Set("WWW-Authenticate", `Basic realm="ohmynet"`)
 				http.Error(w, "invalid credentials", http.StatusUnauthorized)
 				return false
 			}
-			if !s.cacheBasicAuthVerifiedIfCurrent(credDigest, cacheGen, resolvedEpoch) {
-				w.Header().Set("WWW-Authenticate", `Basic realm="ohmynet"`)
-				http.Error(w, "invalid credentials", http.StatusUnauthorized)
-				return false
-			}
-			if remTTL < basicAuthBypassCookieTTL/2 {
+			if resolvedEpoch != cookieEpoch || remTTL < basicAuthBypassCookieTTL/2 {
 				s.setBasicAuthBypassCookie(w, route, credDigest, resolvedEpoch)
 			}
 			return true
@@ -932,13 +1009,13 @@ func (s *Service) checkBasicAuth(ctx context.Context, w http.ResponseWriter, r *
 	}
 
 	credDigest := s.basicAuthCacheKey(route.basicAuthSecretID, user, pass)
-	if verified, cookieEpoch := s.isBasicAuthVerifiedCached(credDigest); verified {
+	if verified, cookieEpoch := s.isBasicAuthVerifiedCached(credDigest, route.basicAuthSecretID); verified {
 		s.rateLimiter.Release(clientIP)
 		s.setBasicAuthBypassCookie(w, route, credDigest, cookieEpoch)
 		return true
 	}
 
-	stored, cacheGen, cookieEpoch, err := s.resolveBasicAuthSecret(ctx, route.basicAuthSecretID)
+	cookieEpoch, verified, err := s.verifyAndCacheBasicAuth(ctx, route.basicAuthSecretID, user, pass, credDigest)
 	if err != nil {
 		s.rateLimiter.Release(clientIP)
 		s.logger.Warn("failed to resolve basic_auth secret for ingress route", "route_id", route.id, "error", err)
@@ -946,15 +1023,7 @@ func (s *Service) checkBasicAuth(ctx context.Context, w http.ResponseWriter, r *
 		http.Error(w, "authentication unavailable", http.StatusUnauthorized)
 		return false
 	}
-
-	if !s.verifyBasicAuthFn(stored, user, pass) {
-		w.Header().Set("WWW-Authenticate", `Basic realm="ohmynet"`)
-		http.Error(w, "invalid credentials", http.StatusUnauthorized)
-		return false
-	}
-	if !s.cacheBasicAuthVerifiedIfCurrent(credDigest, cacheGen, cookieEpoch) {
-		// 校验期间密钥发生了轮换，拒绝旧凭据且不签发 Cookie，也不计入失败限流。
-		s.rateLimiter.Release(clientIP)
+	if !verified {
 		w.Header().Set("WWW-Authenticate", `Basic realm="ohmynet"`)
 		http.Error(w, "invalid credentials", http.StatusUnauthorized)
 		return false
@@ -993,7 +1062,10 @@ func (s *Service) startListener(listenerType, addr string) (*activeListener, err
 
 	readHeaderTimeout := s.effectiveReadHeaderTimeout()
 	limiter := newConnLimiter(s.effectiveMaxConnections(), s.effectiveMaxConnectionsPerSource())
-	var baseLn net.Listener
+	var (
+		baseLn     net.Listener
+		frpLimiter *frpLimitListener
+	)
 	if listenerType == ListenerFRP {
 		// frp 监听必须要求每个连接先发 PROXY protocol v1 或 v2 头，否则关闭连接；
 		// 仅信任 PROXY 头中的源地址，且在解析头后先校验两级来源上限（IPv4 单地址、IPv6 /64 与 /56），
@@ -1005,7 +1077,8 @@ func (s *Service) startListener(listenerType, addr string) (*activeListener, err
 			},
 			ReadHeaderTimeout: readHeaderTimeout,
 		}
-		baseLn = newFRPLimitListener(ppLn, limiter)
+		frpLimiter = newFRPLimitListener(ppLn, limiter, readHeaderTimeout)
+		baseLn = frpLimiter
 	} else {
 		// direct 监听严禁挂载 proxyproto.Listener，绝不解析客户端发来的 PROXY 头。
 		baseLn = newTrackedListener(tcpLn, limiter)
@@ -1034,6 +1107,7 @@ func (s *Service) startListener(listenerType, addr string) (*activeListener, err
 		boundAddr:    tcpLn.Addr().String(),
 		server:       srv,
 		rawListener:  tlsLn,
+		frpLimiter:   frpLimiter,
 		done:         make(chan struct{}),
 	}
 

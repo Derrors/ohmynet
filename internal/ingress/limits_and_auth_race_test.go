@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -366,6 +367,8 @@ func TestIngressStripsSpoofedBypassSetCookieFromBackend(t *testing.T) {
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Add("Set-Cookie", basicAuthBypassCookieName+"=forged.payload; Path=/; Secure; HttpOnly")
+		w.Header().Add("Set-Cookie", strings.ToUpper(basicAuthBypassCookieName)+"=forged.upper; Path=/; Secure; HttpOnly")
+		w.Header().Add("Set-Cookie", "  "+strings.ToLower(basicAuthBypassCookieName)+" =forged.lower; Path=/; Secure; HttpOnly")
 		w.Header().Add("Set-Cookie", "app_session=backend-legit; Path=/")
 		_, _ = w.Write([]byte("ok"))
 	}))
@@ -429,8 +432,8 @@ func TestIngressStripsSpoofedBypassSetCookieFromBackend(t *testing.T) {
 	}
 	foundApp := false
 	for _, c := range respPub.Cookies() {
-		if c.Name == basicAuthBypassCookieName {
-			t.Fatalf("backend spoofed %s cookie leaked on public route: %+v", basicAuthBypassCookieName, c)
+		if strings.EqualFold(c.Name, basicAuthBypassCookieName) {
+			t.Fatalf("backend spoofed %s cookie (case variant %q) leaked on public route: %+v", basicAuthBypassCookieName, c.Name, c)
 		}
 		if c.Name == "app_session" && c.Value == "backend-legit" {
 			foundApp = true
@@ -440,7 +443,7 @@ func TestIngressStripsSpoofedBypassSetCookieFromBackend(t *testing.T) {
 		t.Fatalf("expected backend app_session cookie preserved, got %+v", respPub.Cookies())
 	}
 
-	// 2. basic_auth 路由：只保留 ingress 自己签发的绕过 Cookie 与后端业务 Cookie，不得出现后端伪造值。
+	// 2. basic_auth 路由：只保留 ingress 自己签发的绕过 Cookie 与后端业务 Cookie，不得出现后端伪造值（含大小写变体）。
 	clAuth := newClient("spoof-auth.example.com", poolAuth)
 	defer clAuth.CloseIdleConnections()
 	req, _ := http.NewRequest(http.MethodGet, "https://spoof-auth.example.com/", nil)
@@ -456,10 +459,10 @@ func TestIngressStripsSpoofedBypassSetCookieFromBackend(t *testing.T) {
 	baCount := 0
 	foundApp = false
 	for _, c := range respAuth.Cookies() {
-		if c.Name == basicAuthBypassCookieName {
+		if strings.EqualFold(c.Name, basicAuthBypassCookieName) {
 			baCount++
-			if c.Value == "forged.payload" {
-				t.Fatalf("backend forged %s cookie leaked on basic_auth route", basicAuthBypassCookieName)
+			if strings.HasPrefix(c.Value, "forged.") {
+				t.Fatalf("backend forged %s cookie (%q=%q) leaked on basic_auth route", basicAuthBypassCookieName, c.Name, c.Value)
 			}
 		}
 		if c.Name == "app_session" && c.Value == "backend-legit" {

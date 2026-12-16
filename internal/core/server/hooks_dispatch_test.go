@@ -43,11 +43,13 @@ func (s *spyLogHubTarget) NotifyInstanceChanged(id string) {
 type spyIngressTarget struct {
 	mu               sync.Mutex
 	cacheInvalidated int
+	secretIDs        []string
 }
 
-func (s *spyIngressTarget) InvalidateSecretCache() {
+func (s *spyIngressTarget) InvalidateSecret(secretID string) {
 	s.mu.Lock()
 	s.cacheInvalidated++
+	s.secretIDs = append(s.secretIDs, secretID)
 	s.mu.Unlock()
 }
 

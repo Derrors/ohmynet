@@ -1,0 +1,745 @@
+package ingress
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	proxyproto "github.com/pires/go-proxyproto"
+)
+
+func countSelfFDs(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skipf("cannot read /proc/self/fd: %v", err)
+	}
+	return len(entries)
+}
+
+func TestFRPPreAdmitBoundedAndReclaimedOnDisconnectOrTimeout(t *testing.T) {
+	ctx := context.Background()
+	svc, app, secSvc := setupInternalIngressService(t, nil)
+	svc.maxConnectionsOverride = 2
+	svc.maxConnsPerSourceOverride = 2
+	svc.readHeaderTimeoutOverride = 200 * time.Millisecond
+	pool := insertInternalTestCert(t, app, secSvc, svc, "frp-wait.example.com")
+
+	holdStarted := make(chan struct{}, 2)
+	releaseHold := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hold" {
+			holdStarted <- struct{}{}
+			select {
+			case <-releaseHold:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+
+	if _, err := svc.CreateRoute(ctx, "admin", "127.0.0.1", RouteInput{
+		Hostname: "frp-wait.example.com",
+		Upstream: upstream.URL,
+		Access:   AccessPublic,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	st, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+		FRPListen: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := st.Listeners[0].BoundAddr
+	_, portStr, _ := net.SplitHostPort(addr)
+	var dstPort int
+	_, _ = fmt.Sscanf(portStr, "%d", &dstPort)
+
+	svc.listenerMu.Lock()
+	var frpLn *frpLimitListener
+	for _, al := range svc.listeners {
+		if al.listenerType == ListenerFRP {
+			frpLn = al.frpLimiter
+		}
+	}
+	svc.listenerMu.Unlock()
+	if frpLn == nil {
+		t.Fatal("expected frpLimitListener to be attached to active FRP listener")
+	}
+
+	tlsCfg := &tls.Config{ServerName: "frp-wait.example.com", RootCAs: pool, NextProtos: []string{"http/1.1"}}
+	writeProxyV2 := func(raw net.Conn, srcIP string) error {
+		hdr := &proxyproto.Header{
+			Version:           2,
+			Command:           proxyproto.PROXY,
+			TransportProtocol: proxyproto.TCPv4,
+			SourceAddr:        &net.TCPAddr{IP: net.ParseIP(srcIP), Port: 45000},
+			DestinationAddr:   &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: dstPort},
+		}
+		_, err := hdr.WriteTo(raw)
+		return err
+	}
+
+	// 1. 用 2 条活跃 /hold 请求占满全局名额（maxTotal=2）。
+	openHold := func(srcIP string) (chan error, func()) {
+		raw, err := (&net.Dialer{Timeout: 2 * time.Second}).Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("dial hold %s: %v", srcIP, err)
+		}
+		if err := writeProxyV2(raw, srcIP); err != nil {
+			_ = raw.Close()
+			t.Fatalf("write proxy header %s: %v", srcIP, err)
+		}
+		tc := tls.Client(raw, tlsCfg)
+		if err := tc.Handshake(); err != nil {
+			_ = raw.Close()
+			t.Fatalf("handshake hold %s: %v", srcIP, err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			defer tc.Close()
+			if _, wErr := fmt.Fprintf(tc, "GET /hold HTTP/1.1\r\nHost: frp-wait.example.com\r\nConnection: close\r\n\r\n"); wErr != nil {
+				done <- wErr
+				return
+			}
+			resp, rErr := http.ReadResponse(bufio.NewReader(tc), nil)
+			if rErr != nil {
+				done <- rErr
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				done <- fmt.Errorf("status=%d", resp.StatusCode)
+				return
+			}
+			done <- nil
+		}()
+		return done, func() { _ = tc.Close() }
+	}
+
+	h1Done, closeH1 := openHold("198.51.100.1")
+	defer closeH1()
+	h2Done, closeH2 := openHold("198.51.100.2")
+	defer closeH2()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-holdStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for 2 active hold requests")
+		}
+	}
+
+	baselineFDs := countSelfFDs(t)
+
+	// 2. 在全局名额占满状态下并发发起 120 条带合法 PROXY 头的连接，并监测预准入/等待者峰值不得超过 maxPreAdmit。
+	const burstCount = 120
+	var maxObservedPreAdmit atomic.Int64
+	stopSampling := make(chan struct{})
+	sampleDone := make(chan struct{})
+	go func() {
+		defer close(sampleDone)
+		for {
+			cur := frpLn.inFlightPreAdmit.Load()
+			for {
+				prev := maxObservedPreAdmit.Load()
+				if cur <= prev || maxObservedPreAdmit.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			select {
+			case <-stopSampling:
+				return
+			case <-time.After(2 * time.Millisecond):
+			}
+		}
+	}()
+
+	var (
+		burstMu    sync.Mutex
+		burstConns []net.Conn
+		wg         sync.WaitGroup
+	)
+	for i := 0; i < burstCount; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			raw, dErr := (&net.Dialer{Timeout: 2 * time.Second}).Dial("tcp", addr)
+			if dErr != nil {
+				return
+			}
+			srcIP := fmt.Sprintf("198.51.100.%d", 10+(idx%200))
+			_ = writeProxyV2(raw, srcIP)
+			// 发送 1 字节触发服务端 tls.Handshake -> frpLimitedConn.Read -> ensureAdmitted 进入等待。
+			_, _ = raw.Write([]byte{0x16})
+			burstMu.Lock()
+			burstConns = append(burstConns, raw)
+			burstMu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+
+	// 给服务端短暂调度窗口处理 Accept，再关闭全部客户端连接模拟对端断开。
+	time.Sleep(50 * time.Millisecond)
+	close(stopSampling)
+	<-sampleDone
+
+	if peak := maxObservedPreAdmit.Load(); peak > frpLn.maxPreAdmit {
+		t.Fatalf("frp inFlightPreAdmit peak=%d exceeded maxPreAdmit=%d", peak, frpLn.maxPreAdmit)
+	}
+
+	burstMu.Lock()
+	for _, c := range burstConns {
+		_ = c.Close()
+	}
+	burstMu.Unlock()
+
+	// 3. 等待等待截止时间（200ms）到期，断言全部等待者归零且进程 fd 回落至基线附近。
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if frpLn.inFlightPreAdmit.Load() == 0 && countSelfFDs(t) <= baselineFDs+16 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if cur := frpLn.inFlightPreAdmit.Load(); cur != 0 {
+		t.Fatalf("expected frp inFlightPreAdmit to drain to 0 after timeout/disconnect, got %d", cur)
+	}
+	if afterFDs := countSelfFDs(t); afterFDs > baselineFDs+16 {
+		t.Fatalf("expected fd count to return near baseline (%d), got %d", baselineFDs, afterFDs)
+	}
+
+	// 4. 释放 2 条活跃连接后，连续发起 maxPreAdmit+4 次正常请求并全部成功，
+	// 若 releasePreAdmit 漏减 inFlightPreAdmit，超过 maxPreAdmit 后必然失败。
+	close(releaseHold)
+	for name, ch := range map[string]chan error{"h1": h1Done, "h2": h2Done} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("%s failed: %v", name, err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s did not complete", name)
+		}
+	}
+
+	totalFollowups := int(frpLn.maxPreAdmit) + 4
+	for i := 0; i < totalFollowups; i++ {
+		raw, err := (&net.Dialer{Timeout: 2 * time.Second}).Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("followup %d dial: %v", i, err)
+		}
+		if err := writeProxyV2(raw, fmt.Sprintf("198.51.100.%d", 20+(i%50))); err != nil {
+			_ = raw.Close()
+			t.Fatalf("followup %d proxy header: %v", i, err)
+		}
+		tc := tls.Client(raw, tlsCfg)
+		_ = tc.SetDeadline(time.Now().Add(2 * time.Second))
+		if err := tc.Handshake(); err != nil {
+			_ = raw.Close()
+			t.Fatalf("followup %d handshake (possible preAdmit counter leak): %v", i, err)
+		}
+		if _, err := fmt.Fprintf(tc, "GET /fast HTTP/1.1\r\nHost: frp-wait.example.com\r\nConnection: close\r\n\r\n"); err != nil {
+			_ = tc.Close()
+			t.Fatalf("followup %d write: %v", i, err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(tc), nil)
+		if err != nil {
+			_ = tc.Close()
+			t.Fatalf("followup %d read resp: %v", i, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		_ = tc.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("followup %d status=%d", i, resp.StatusCode)
+		}
+	}
+	if cur := frpLn.inFlightPreAdmit.Load(); cur != 0 {
+		t.Fatalf("expected inFlightPreAdmit=0 after followups, got %d", cur)
+	}
+}
+
+func TestFRPLimitedConnDoubleCloseReleasesCountersOnce(t *testing.T) {
+	limiter := newConnLimiter(10, 4)
+	frpLn := newFRPLimitListener(nil, limiter, time.Second)
+
+	makeAdmittedConn := func(srcIP string) (*frpLimitedConn, net.Conn) {
+		client, server := net.Pipe()
+		pConn := proxyproto.NewConn(server, proxyproto.SetReadHeaderTimeout(time.Second))
+		frpLn.inFlightPreAdmit.Add(1)
+		fc := &frpLimitedConn{
+			Conn:          pConn,
+			limiter:       limiter,
+			parent:        frpLn,
+			admitDeadline: time.Now().Add(time.Second),
+			closedCh:      make(chan struct{}),
+		}
+		go func() {
+			hdr := &proxyproto.Header{
+				Version:           2,
+				Command:           proxyproto.PROXY,
+				TransportProtocol: proxyproto.TCPv6,
+				SourceAddr:        &net.TCPAddr{IP: net.ParseIP(srcIP), Port: 51000},
+				DestinationAddr:   &net.TCPAddr{IP: net.ParseIP("::1"), Port: 8443},
+			}
+			_, _ = hdr.WriteTo(client)
+		}()
+		if err := fc.ensureAdmitted(); err != nil {
+			t.Fatalf("ensureAdmitted(%s): %v", srcIP, err)
+		}
+		return fc, client
+	}
+
+	c1, peer1 := makeAdmittedConn("2001:db8:aa00:0101::1")
+	defer peer1.Close()
+	c2, peer2 := makeAdmittedConn("2001:db8:aa00:0101::2")
+	defer peer2.Close()
+
+	k64 := "2001:db8:aa00:101::/64"
+	k56 := "2001:db8:aa00:100::/56"
+
+	limiter.mu.Lock()
+	if limiter.activeTotal != 2 || limiter.perSource[k64] != 2 || limiter.perSource56[k56] != 2 {
+		t.Fatalf("expected counts (2,2,2), got total=%d k64=%d k56=%d", limiter.activeTotal, limiter.perSource[k64], limiter.perSource56[k56])
+	}
+	limiter.mu.Unlock()
+
+	// 连续 Close 两次 c1，各项连接计数只能递减一次，且 preAdmit 计数保持 0。
+	_ = c1.Close()
+	_ = c1.Close()
+
+	limiter.mu.Lock()
+	if limiter.activeTotal != 1 || limiter.perSource[k64] != 1 || limiter.perSource56[k56] != 1 {
+		t.Fatalf("double Close must decrement counters only once; got total=%d k64=%d k56=%d",
+			limiter.activeTotal, limiter.perSource[k64], limiter.perSource56[k56])
+	}
+	limiter.mu.Unlock()
+	if got := frpLn.inFlightPreAdmit.Load(); got != 0 {
+		t.Fatalf("expected inFlightPreAdmit=0 after double Close, got %d", got)
+	}
+
+	_ = c2.Close()
+	_ = c2.Close()
+
+	limiter.mu.Lock()
+	if limiter.activeTotal != 0 || len(limiter.perSource) != 0 || len(limiter.perSource56) != 0 {
+		t.Fatalf("expected all counters 0 after closing both conns, got total=%d perSource=%v perSource56=%v",
+			limiter.activeTotal, limiter.perSource, limiter.perSource56)
+	}
+	limiter.mu.Unlock()
+}
+
+func TestBasicAuthVerifyEpochRetryPerSecretIsolationAndReloadNoRetry(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("unrelated_secret_invalidation_keeps_other_route_cookie_and_global_invalidation_during_verify_retries_to_200", func(t *testing.T) {
+		svc, app, secSvc := setupInternalIngressService(t, nil)
+		secA, err := secSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+			Name:  "iso-sec-a",
+			Kind:  secret.KindBasicAuth,
+			Value: "alice:pw-a",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		secB, err := secSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+			Name:  "iso-sec-b",
+			Kind:  secret.KindBasicAuth,
+			Value: "bob:pw-b",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		storeA := &blockingSecretStore{
+			inner:       secSvc,
+			targetID:    secA.ID,
+			overrideVal: "alice:pw-a",
+		}
+		svc.secrets = storeA
+
+		var triggerGlobalOnce sync.Once
+		var triggerGlobalOnVerify atomic.Bool
+		svc.verifyBasicAuthFn = func(stored, user, pass string) bool {
+			if triggerGlobalOnVerify.Load() {
+				triggerGlobalOnce.Do(func() {
+					// 在 bcrypt 校验期间触发全量失效（模拟无关密钥走宽失效），但当前密码本身依然有效。
+					svc.InvalidateSecretCache()
+				})
+			}
+			return stored == user+":"+pass
+		}
+
+		poolA := insertInternalTestCert(t, app, secSvc, svc, "iso-a.example.com")
+		_ = insertInternalTestCert(t, app, secSvc, svc, "iso-b.example.com")
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer upstream.Close()
+
+		if _, err := svc.CreateRoute(ctx, "admin", "127.0.0.1", RouteInput{
+			Hostname:          "iso-a.example.com",
+			Upstream:          upstream.URL,
+			Access:            AccessBasicAuth,
+			BasicAuthSecretID: secA.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.CreateRoute(ctx, "admin", "127.0.0.1", RouteInput{
+			Hostname:          "iso-b.example.com",
+			Upstream:          upstream.URL,
+			Access:            AccessBasicAuth,
+			BasicAuthSecretID: secB.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		st, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+			DirectListen: []string{"127.0.0.1:0"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := st.Listeners[0].BoundAddr
+
+		clientA := &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{ServerName: "iso-a.example.com", RootCAs: poolA},
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, network, addr)
+				},
+			},
+		}
+		defer clientA.CloseIdleConnections()
+
+		doReq := func(userPass, cookieHdr string) (*http.Response, error) {
+			req, _ := http.NewRequest(http.MethodGet, "https://iso-a.example.com/", nil)
+			req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(userPass)))
+			if cookieHdr != "" {
+				req.Header.Set("Cookie", cookieHdr)
+			}
+			return clientA.Do(req)
+		}
+
+		// 1. 路由 A 校验期间发生全量 InvalidateSecretCache，但 A 的密码未变：必须重试校验并返回 200（不得误返回 401）。
+		triggerGlobalOnVerify.Store(true)
+		resp1, err := doReq("alice:pw-a", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp1.Body.Close()
+		if resp1.StatusCode != http.StatusOK {
+			t.Fatalf("valid password must get 200 via retry when unrelated invalidation occurs during verify, got %d", resp1.StatusCode)
+		}
+		var cookieA *http.Cookie
+		for _, c := range resp1.Cookies() {
+			if c.Name == basicAuthBypassCookieName {
+				cookieA = c
+			}
+		}
+		if cookieA == nil {
+			t.Fatalf("expected valid bypass cookie after retry, got %+v", resp1.Cookies())
+		}
+		triggerGlobalOnVerify.Store(false)
+
+		// 2. 触发同 IP 限流后，修改无关密钥 secB（按 secretID 精准失效）：路由 A 的 Cookie 仍有效并绕过限流返回 200！
+		for i := 0; i < 12; i++ {
+			r, _ := doReq("alice:wrong", "")
+			if r != nil {
+				_ = r.Body.Close()
+			}
+		}
+		svc.InvalidateSecret(secB.ID)
+		respStillValid, err := doReq("alice:pw-a", cookieA.Name+"="+cookieA.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = respStillValid.Body.Close()
+		if respStillValid.StatusCode != http.StatusOK {
+			t.Fatalf("invalidating unrelated secret B must not invalidate route A cookie, got %d", respStillValid.StatusCode)
+		}
+
+		// 3. 精准失效 secA 后，路由 A 的旧 Cookie 立即失效并被限流（429）。
+		svc.InvalidateSecret(secA.ID)
+		respInvalid, err := doReq("alice:pw-a", cookieA.Name+"="+cookieA.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = respInvalid.Body.Close()
+		if respInvalid.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("invalidating secret A must invalidate route A cookie (expect 429), got %d", respInvalid.StatusCode)
+		}
+	})
+
+	t.Run("target_secret_rotated_during_verify_rejects_old_password_without_cookie_on_normal_and_cookie_paths", func(t *testing.T) {
+		var clockMu sync.Mutex
+		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
+		svc, app, secSvc := setupInternalIngressServiceWithNow(t, nil, nowFn)
+		secA, err := secSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+			Name:  "rot-verify-sec",
+			Kind:  secret.KindBasicAuth,
+			Value: "alice:old-pw",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := &blockingSecretStore{
+			inner:       secSvc,
+			targetID:    secA.ID,
+			overrideVal: "alice:old-pw",
+		}
+		svc.secrets = store
+
+		var rotateOnNextVerify atomic.Bool
+		var rotateToVal atomic.Value
+		svc.verifyBasicAuthFn = func(stored, user, pass string) bool {
+			if rotateOnNextVerify.CompareAndSwap(true, false) {
+				// 此时 resolveBasicAuthSecret 已经返回旧哈希；在 bcrypt 校验执行过程中发生真正的密码轮换！
+				// 若 cacheBasicAuthVerifiedIfCurrent 去掉 epoch 校验或忽略返回值，此处旧密码将误返回 200 并签发 Cookie。
+				nextVal := rotateToVal.Load().(string)
+				store.setValue(nextVal)
+				svc.InvalidateSecret(secA.ID)
+			}
+			return stored == user+":"+pass
+		}
+
+		pool := insertInternalTestCert(t, app, secSvc, svc, "rot-verify.example.com")
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer upstream.Close()
+		if _, err := svc.CreateRoute(ctx, "admin", "127.0.0.1", RouteInput{
+			Hostname:          "rot-verify.example.com",
+			Upstream:          upstream.URL,
+			Access:            AccessBasicAuth,
+			BasicAuthSecretID: secA.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		st, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+			DirectListen: []string{"127.0.0.1:0"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := st.Listeners[0].BoundAddr
+		cl := &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{ServerName: "rot-verify.example.com", RootCAs: pool},
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, network, addr)
+				},
+			},
+		}
+		defer cl.CloseIdleConnections()
+
+		doReq := func(userPass, cookieHdr string) (*http.Response, error) {
+			req, _ := http.NewRequest(http.MethodGet, "https://rot-verify.example.com/", nil)
+			req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(userPass)))
+			if cookieHdr != "" {
+				req.Header.Set("Cookie", cookieHdr)
+			}
+			return cl.Do(req)
+		}
+
+		// 1. 正常路径：verify 期间密钥由 old-pw 轮换为 new-pw-1 -> 旧密码必须返回 401 且不签发 Cookie。
+		rotateToVal.Store("alice:new-pw-1")
+		rotateOnNextVerify.Store(true)
+		rOld, err := doReq("alice:old-pw", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = rOld.Body.Close()
+		if rOld.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("normal path: old password rotated during verify must return 401, got %d", rOld.StatusCode)
+		}
+		for _, c := range rOld.Cookies() {
+			if c.Name == basicAuthBypassCookieName {
+				t.Fatalf("normal path: rotated old password must not receive bypass cookie: %+v", c)
+			}
+		}
+
+		// 新密码 new-pw-1 登录成功并获得 Cookie。
+		rNew, err := doReq("alice:new-pw-1", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = rNew.Body.Close()
+		if rNew.StatusCode != http.StatusOK {
+			t.Fatalf("new password should return 200, got %d", rNew.StatusCode)
+		}
+		var ck *http.Cookie
+		for _, c := range rNew.Cookies() {
+			if c.Name == basicAuthBypassCookieName {
+				ck = c
+			}
+		}
+		if ck == nil {
+			t.Fatal("expected bypass cookie for new-pw-1")
+		}
+
+		// 2. Cookie 回退复核路径：推进时间使验证缓存过期（仍在 12h Cookie 有效期内），
+		// 在复核的 verify 期间轮换为 new-pw-2 -> 带旧凭据的请求必须返回 401 且不刷新 Cookie。
+		advance(basicAuthVerifiedCacheTTL + time.Minute)
+		rotateToVal.Store("alice:new-pw-2")
+		rotateOnNextVerify.Store(true)
+		rCookieOld, err := doReq("alice:new-pw-1", ck.Name+"="+ck.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = rCookieOld.Body.Close()
+		if rCookieOld.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("cookie fallback path: password rotated during verify must return 401, got %d", rCookieOld.StatusCode)
+		}
+		for _, c := range rCookieOld.Cookies() {
+			if c.Name == basicAuthBypassCookieName {
+				t.Fatalf("cookie fallback path: rejected credential must not receive bypass cookie: %+v", c)
+			}
+		}
+	})
+
+	t.Run("reload_routes_during_resolve_returns_value_without_retry_or_cache_poison", func(t *testing.T) {
+		svc, app, secSvc := setupInternalIngressService(t, nil)
+		secA, err := secSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+			Name:  "reload-no-retry-sec",
+			Kind:  secret.KindBasicAuth,
+			Value: "alice:pw-reload",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		enteredCh := make(chan struct{})
+		releaseCh := make(chan struct{})
+		store := &blockingSecretStore{
+			inner:       secSvc,
+			targetID:    secA.ID,
+			overrideVal: "alice:pw-reload",
+			blockNext:   true,
+			enteredCh:   enteredCh,
+			releaseCh:   releaseCh,
+		}
+		svc.secrets = store
+		svc.verifyBasicAuthFn = func(stored, user, pass string) bool {
+			return stored == user+":"+pass
+		}
+
+		pool := insertInternalTestCert(t, app, secSvc, svc, "reload-noretry.example.com")
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer upstream.Close()
+		if _, err := svc.CreateRoute(ctx, "admin", "127.0.0.1", RouteInput{
+			Hostname:          "reload-noretry.example.com",
+			Upstream:          upstream.URL,
+			Access:            AccessBasicAuth,
+			BasicAuthSecretID: secA.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		st, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+			DirectListen: []string{"127.0.0.1:0"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := st.Listeners[0].BoundAddr
+		cl := &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{ServerName: "reload-noretry.example.com", RootCAs: pool},
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, network, addr)
+				},
+			},
+		}
+		defer cl.CloseIdleConnections()
+
+		statusCh := make(chan int, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			req, _ := http.NewRequest(http.MethodGet, "https://reload-noretry.example.com/", nil)
+			req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("alice:pw-reload")))
+			r, rErr := cl.Do(req)
+			if rErr != nil {
+				errCh <- rErr
+				return
+			}
+			_ = r.Body.Close()
+			statusCh <- r.StatusCode
+		}()
+
+		select {
+		case <-enteredCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Resolve to block")
+		}
+
+		// 在 Resolve 阻塞期间连续执行 5 次 ReloadRoutes（只递增 authCacheGen，不递增凭据代数）。
+		for i := 0; i < 5; i++ {
+			if err := svc.ReloadRoutes(ctx); err != nil {
+				close(releaseCh)
+				t.Fatalf("ReloadRoutes #%d: %v", i, err)
+			}
+		}
+		close(releaseCh)
+
+		select {
+		case rErr := <-errCh:
+			t.Fatalf("request error: %v", rErr)
+		case code := <-statusCh:
+			if code != http.StatusOK {
+				t.Fatalf("expected 200 despite concurrent ReloadRoutes during Resolve, got %d", code)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for request")
+		}
+		if got := store.resolveCount.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 Resolve call without unnecessary retry on ReloadRoutes, got %d", got)
+		}
+		// 确认未写回过期缓存（authCache 为空）。
+		svc.authCacheMu.RLock()
+		_, cached := svc.authCache[secA.ID]
+		svc.authCacheMu.RUnlock()
+		if cached {
+			t.Fatal("expected authCache not written back when authCacheGen advanced during Resolve")
+		}
+	})
+}
