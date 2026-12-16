@@ -101,6 +101,20 @@ func TestSanitizeDisplayStringStripsControlCharsAndCapsLength(t *testing.T) {
 	if len([]rune(capped)) != 64 {
 		t.Fatalf("expected 64 runes, got %d", len([]rune(capped)))
 	}
+
+	// 验证 Unicode Cf 过滤口径：保留 ZWJ (U+200D，组合 emoji) 与 ZWNJ (U+200C，波斯文等正常连字)，
+	// 同时严格剔除 Bidi 欺骗控制符（U+202E）及 ZWSP/BOM 等其他不可见格式字符。
+	familyEmoji := "👨" + string(rune(0x200D)) + "👩" + string(rune(0x200D)) + "👧"
+	persianZWNJ := "می" + string(rune(0x200C)) + "خواهم"
+	bidiInput := familyEmoji + " " + persianZWNJ + " " + string(rune(0x202E)) + "bidi" + string(rune(0x200B)) + "clean"
+	wantClean := familyEmoji + " " + persianZWNJ + " bidiclean"
+
+	if gotDisplay := redact.SanitizeDisplayString(bidiInput, 128); gotDisplay != wantClean {
+		t.Fatalf("SanitizeDisplayString = %q, want %q (must preserve ZWJ/ZWNJ and strip U+202E/U+200B)", gotDisplay, wantClean)
+	}
+	if gotRedacted := redact.SanitizeAndRedactDisplayString(nil, bidiInput, 128); gotRedacted != wantClean {
+		t.Fatalf("SanitizeAndRedactDisplayString = %q, want %q (must preserve ZWJ/ZWNJ and strip U+202E/U+200B)", gotRedacted, wantClean)
+	}
 }
 
 func TestAuditDetailWithKeyHandlesUnserializableValuesWithoutLeakingPlaintext(t *testing.T) {
@@ -665,6 +679,24 @@ func TestTextWithKeyBearerAndBasicCharsetTableDriven(t *testing.T) {
 			mustNotContain: []string{"«redacted:"},
 			mustContain:    []string{"Basic Auth", "Bearer token"},
 		},
+		{
+			name:           "text_with_key_nbsp_separator",
+			input:          "Authorization: Bearer" + string(rune(0x00A0)) + "NBSP_DIRECT_TOK_1111",
+			mustNotContain: []string{"NBSP_DIRECT_TOK_1111"},
+			mustContain:    []string{"Bearer «redacted:"},
+		},
+		{
+			name:           "text_with_key_line_and_paragraph_separators",
+			input:          "Bearer" + string(rune(0x2028)) + "LINESEP_DIRECT_2222 Basic" + string(rune(0x2029)) + "PARASEP_DIRECT_3333",
+			mustNotContain: []string{"LINESEP_DIRECT_2222", "PARASEP_DIRECT_3333"},
+			mustContain:    []string{"Bearer «redacted:", "Basic «redacted:"},
+		},
+		{
+			name:           "text_with_key_cf_only_separators",
+			input:          "Bearer" + string(rune(0x200B)) + "ZWSP_ONLY_TOK_4444 Bearer" + string(rune(0xFEFF)) + "BOM_ONLY_TOK_5555 Bearer" + string(rune(0x2060)) + "WJ_ONLY_TOK_6666 Bearer" + string(rune(0x180E)) + "MVS_ONLY_TOK_7777",
+			mustNotContain: []string{"ZWSP_ONLY_TOK_4444", "BOM_ONLY_TOK_5555", "WJ_ONLY_TOK_6666", "MVS_ONLY_TOK_7777"},
+			mustContain:    []string{"Bearer «redacted:"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -735,6 +767,26 @@ func TestSanitizeAndRedactDisplayStringOrderDefeatsControlCharSmuggling(t *testi
 			name:   "soft_hyphen_u00ad_smuggling",
 			input:  "auth failed: Bea" + string(rune(0x00AD)) + "rer SOFTHYPHEN" + string(rune(0x00AD)) + "_SECRET_TOKEN_6677",
 			secret: "SECRET_TOKEN_6677",
+		},
+		{
+			name:   "zwsp_only_separator_between_scheme_and_token",
+			input:  "auth failed: Bearer" + string(rune(0x200B)) + "ZWSP_SEP_ONLY_TOKEN_7788",
+			secret: "ZWSP_SEP_ONLY_TOKEN_7788",
+		},
+		{
+			name:   "bom_only_separator_between_scheme_and_token",
+			input:  "auth failed: Bearer" + string(rune(0xFEFF)) + "BOM_SEP_ONLY_TOKEN_8899",
+			secret: "BOM_SEP_ONLY_TOKEN_8899",
+		},
+		{
+			name:   "word_joiner_u2060_only_separator",
+			input:  "auth failed: Bearer" + string(rune(0x2060)) + "WJ_SEP_ONLY_TOKEN_9900",
+			secret: "WJ_SEP_ONLY_TOKEN_9900",
+		},
+		{
+			name:   "mongolian_vowel_separator_u180e_only_separator",
+			input:  "auth failed: Bearer" + string(rune(0x180E)) + "MVS_SEP_ONLY_TOKEN_1011",
+			secret: "MVS_SEP_ONLY_TOKEN_1011",
 		},
 	}
 	for _, tc := range unicodeCases {

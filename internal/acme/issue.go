@@ -53,10 +53,17 @@ type IssueRequest struct {
 	TXTProvider   provider.TXTProvider
 }
 
-func (s *Service) issueCertByID(ctx context.Context, certID string) error {
+func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr error) {
 	issueMu := s.issueLockForCert(certID)
 	issueMu.Lock()
 	defer issueMu.Unlock()
+	defer func() {
+		// 若签发失败（非跳过），在仍持有签发锁时执行一次受管导出残留恢复：
+		// 覆盖「启动恢复因 TryLock 跳过、随后该次并发签发也失败」的边界，避免崩溃残留滞留至下次成功签发或重启。
+		if issueErr != nil && !errors.Is(issueErr, reconcile.ErrStepSkipped) {
+			s.recoverCertExportWithIssueLockHeld(ctx, certID, s.now().UTC(), true)
+		}
+	}()
 
 	recMu := s.recordLockForCert(certID)
 	now := s.now().UTC()

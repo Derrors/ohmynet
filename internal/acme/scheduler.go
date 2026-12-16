@@ -155,66 +155,88 @@ func (s *Service) RecoverStartupExports(ctx context.Context) int {
 			)
 			continue
 		}
-
-		recMu := s.recordLockForCert(r.Id)
-		recMu.Lock()
-		fresh, findErr := s.findCertRecord(r.Id)
-		if findErr != nil {
-			recMu.Unlock()
-			issueMu.Unlock()
-			continue
-		}
-		exportDir := strings.TrimSpace(fresh.GetString("export_dir"))
-		if exportDir == "" {
-			recMu.Unlock()
-			issueMu.Unlock()
-			continue
-		}
-		hadLeftover, recErr := RecoverExportDir(s.exportRoot, exportDir)
-		if recErr != nil {
-			recMu.Unlock()
-			issueMu.Unlock()
-			s.logger.Warn("startup ACME export recovery failed",
-				"cert_id", fresh.Id,
-				"export_dir", exportDir,
-				"error", redact.TextWithKey(nil, recErr.Error()),
-			)
-			continue
-		}
-		if !hadLeftover {
-			recMu.Unlock()
-			issueMu.Unlock()
-			continue
-		}
-		recoveredCount++
-
-		certPEM := fresh.GetString("cert_pem")
-		keyID := strings.TrimSpace(fresh.GetString("key"))
-		canReexport := strings.TrimSpace(certPEM) != "" && keyID != "" && hasCurrentlyValidCert(fresh, now)
-		recMu.Unlock()
-
-		if canReexport {
-			keyPEM, keyErr := s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), keyID)
-			if keyErr != nil {
-				issueMu.Unlock()
-				s.logger.Warn("startup ACME export re-export key resolve failed",
-					"cert_id", r.Id,
-					"export_dir", exportDir,
-					"error", redact.TextWithKey(nil, keyErr.Error()),
-				)
-				continue
-			}
-			if _, expErr := s.exportCertificateChecked(fresh.Id, exportDir, []byte(certPEM), []byte(keyPEM)); expErr != nil {
-				s.logger.Warn("startup ACME export re-export failed",
-					"cert_id", r.Id,
-					"export_dir", exportDir,
-					"error", redact.TextWithKey(nil, expErr.Error()),
-				)
-			}
+		if s.recoverCertExportWithIssueLockHeld(ctx, r.Id, now, false) {
+			recoveredCount++
 		}
 		issueMu.Unlock()
 	}
 	return recoveredCount
+}
+
+// recoverCertExportWithIssueLockHeld 在调用方已持有 certID 签发锁的前提下，按全局锁序
+// issueLockForCert -> recordLockForCert -> exportDirLock 恢复并清理受管导出残留文件；
+// 若确有残留且证书当前具备有效签发材料，则在签发锁保护下重新成对导出最新证书与私钥。
+// 当 checkConflict 为 true 时，会先校验规范真实目录不存在多证书冲突，避免误触重复目录。
+func (s *Service) recoverCertExportWithIssueLockHeld(ctx context.Context, certID string, now time.Time, checkConflict bool) bool {
+	if s.exportRoot == "" {
+		return false
+	}
+	recMu := s.recordLockForCert(certID)
+	recMu.Lock()
+	fresh, findErr := s.findCertRecord(certID)
+	if findErr != nil {
+		recMu.Unlock()
+		return false
+	}
+	exportDir := strings.TrimSpace(fresh.GetString("export_dir"))
+	if exportDir == "" {
+		recMu.Unlock()
+		return false
+	}
+	if checkConflict {
+		if resolvedDir, rErr := ResolveSafeExportDir(s.exportRoot, exportDir); rErr == nil {
+			if conflictID, cErr := s.findConflictingExportCert(fresh.Id, resolvedDir); cErr != nil || conflictID != "" {
+				recMu.Unlock()
+				s.logger.Warn("skipping ACME export leftover recovery due to conflicting export_dir",
+					"cert_id", fresh.Id,
+					"conflict_cert_id", conflictID,
+					"export_dir", exportDir,
+				)
+				return false
+			}
+		}
+	}
+	hadLeftover, recErr := RecoverExportDir(s.exportRoot, exportDir)
+	if recErr != nil {
+		recMu.Unlock()
+		s.logger.Warn("ACME export leftover recovery failed",
+			"cert_id", fresh.Id,
+			"export_dir", exportDir,
+			"error", redact.TextWithKey(nil, recErr.Error()),
+		)
+		return false
+	}
+	if !hadLeftover {
+		recMu.Unlock()
+		return false
+	}
+
+	certPEM := fresh.GetString("cert_pem")
+	keyID := strings.TrimSpace(fresh.GetString("key"))
+	canReexport := strings.TrimSpace(certPEM) != "" && keyID != "" && hasCurrentlyValidCert(fresh, now)
+	recMu.Unlock()
+
+	if canReexport {
+		resolveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		keyPEM, keyErr := s.secrets.Resolve(secret.WithCaller(resolveCtx, ModuleName), keyID)
+		if keyErr != nil {
+			s.logger.Warn("ACME export recovery re-export key resolve failed",
+				"cert_id", certID,
+				"export_dir", exportDir,
+				"error", redact.TextWithKey(nil, keyErr.Error()),
+			)
+			return true
+		}
+		if _, expErr := s.exportCertificateChecked(fresh.Id, exportDir, []byte(certPEM), []byte(keyPEM)); expErr != nil {
+			s.logger.Warn("ACME export recovery re-export failed",
+				"cert_id", certID,
+				"export_dir", exportDir,
+				"error", redact.TextWithKey(nil, expErr.Error()),
+			)
+		}
+	}
+	return true
 }
 
 // RenewSummary 记录单轮自动续签巡检结果（供日志与单元测试断言）。

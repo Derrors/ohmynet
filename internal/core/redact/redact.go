@@ -148,9 +148,25 @@ var (
 	pemBlockPattern = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----`)
 	// ohmynetTokenPattern 匹配 ohmynet 自有明文令牌（MCP 与设备订阅令牌）。
 	ohmynetTokenPattern = regexp.MustCompile(`omn_(?:mcp|sub)_[A-Za-z0-9_-]{8,}`)
-	// authHeaderPattern 按 RFC 6750 b64token（[A-Za-z0-9\-._~+/]+=*）并兼容 URL 百分号编码片段（%XX）匹配内联 Bearer / Basic 凭据值。
-	authHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+(?:[A-Za-z0-9\-._~+/]|%[0-9A-Fa-f]{2})+=*`)
+	// authHeaderPattern 按 RFC 6750 b64token（[A-Za-z0-9\-._~+/]+=*）并兼容 URL 百分号编码片段（%XX）匹配内联 Bearer / Basic 凭据值；
+	// 分隔符覆盖 ASCII 空白、Unicode 空格（\p{Zs}）、行/段分隔符（U+2028/U+2029）及不可见格式字符（\p{Cf}），
+	// 防止直接调用 TextWithKey（未经过展示清洗）时被 Unicode 空白或零宽格式字符绕过。
+	authHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)[\s\p{Zs}\x{2028}\x{2029}\p{Cf}]+(?:[A-Za-z0-9\-._~+/]|%[0-9A-Fa-f]{2})+=*`)
 )
+
+func isAuthHeaderSep(r rune) bool {
+	return unicode.IsSpace(r) || r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r)
+}
+
+// isDisallowedFormatRune 判断字符是否为应剔除的 Unicode 格式控制字符（Cf）：
+// 显式保留 U+200C（ZWNJ）与 U+200D（ZWJ），避免拆散组合 emoji（如 👨‍👩‍👧）或篡改波斯文/阿拉伯文等正常连字，
+// 其余 Cf 字符（如 Bidi 控制符、ZWSP U+200B、BOM U+FEFF、软连字符 U+00AD、Word Joiner U+2060 等）一律过滤。
+func isDisallowedFormatRune(r rune) bool {
+	if r == 0x200C || r == 0x200D {
+		return false
+	}
+	return unicode.Is(unicode.Cf, r)
+}
 
 // StringURLsWithKey 扫描任意字符串中嵌入的 URL 与敏感凭据，脱敏其 userinfo、path/query/fragment 及敏感参数：
 //  1. 先还原 JSON 转义斜杠 `\/` -> `/`；
@@ -224,12 +240,12 @@ func TextWithKey(key []byte, s string) string {
 	}
 	// 再整体替换 Bearer / Basic 认证头，避免 auth=Bearer <token> 被键值正则先替换 "Bearer" 而暴露后续凭据明文。
 	out = authHeaderPattern.ReplaceAllStringFunc(out, func(m string) string {
-		idx := strings.IndexAny(m, " \t\r\n")
+		idx := strings.IndexFunc(m, isAuthHeaderSep)
 		if idx <= 0 {
 			return TokenWithKey(key, m)
 		}
 		scheme := m[:idx]
-		val := strings.TrimLeft(m[idx:], " \t\r\n")
+		val := strings.TrimLeftFunc(m[idx:], isAuthHeaderSep)
 		// 保留短于 8 字符的普通英文短语（如 "Basic Auth"、"Bearer token"），仅脱敏实际凭据长度的值。
 		if len(val) < 8 || strings.HasPrefix(val, "«redacted:") {
 			return m
@@ -861,8 +877,8 @@ func UpstreamErrorMessageWithKey(key []byte, raw []byte, allowPlainText bool, ma
 	return redacted
 }
 
-// SanitizeDisplayString 过滤所有 C0 (0x00–0x1F)、DEL (0x7F)、C1 (0x80–0x9F) 控制字符与 Unicode 不可见格式字符（Cf），
-// 去除首尾空白，并在 maxRunes > 0 时按 Unicode 字符数截断（M5 M7 / S1 共享清洗函数）。
+// SanitizeDisplayString 过滤所有 C0 (0x00–0x1F)、DEL (0x7F)、C1 (0x80–0x9F) 控制字符与有害的 Unicode 格式字符（Cf，
+// 保留 U+200C ZWNJ 与 U+200D ZWJ 以免破坏组合 emoji 及正常文字连字），去除首尾空白，并在 maxRunes > 0 时按 Unicode 字符数截断。
 func SanitizeDisplayString(raw string, maxRunes int) string {
 	if raw == "" {
 		return ""
@@ -871,7 +887,7 @@ func SanitizeDisplayString(raw string, maxRunes int) string {
 	started := false
 	count := 0
 	for _, r := range raw {
-		if r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) || unicode.Is(unicode.Cf, r) {
+		if r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) || isDisallowedFormatRune(r) {
 			continue
 		}
 		if !started && unicode.IsSpace(r) {
@@ -887,21 +903,23 @@ func SanitizeDisplayString(raw string, maxRunes int) string {
 	return strings.TrimRightFunc(b.String(), unicode.IsSpace)
 }
 
-// SanitizeAndRedactDisplayString 按「先规整空白并剔除控制/不可见格式字符 → 再凭据脱敏 → 最后按字符数截断」顺序清洗展示文本：
-// 所有 Unicode 空白（含 \t/\n/\r、NBSP U+00A0、行/段分隔符 U+2028/U+2029 等）统一规整为 ASCII 空格，
-// 其余控制字符及不可见格式字符（含 ZWSP U+200B、软连字符 U+00AD、BOM U+FEFF 等 unicode.Cf）一律移除，
-// 防止通过插入控制字符或不可见/非 ASCII 空白绕过脱敏匹配，并避免截断破坏完整凭据模式。
+// SanitizeAndRedactDisplayString 按「先直接脱敏（捕获仅以零宽/格式字符分隔的凭据）→ 再规整空白并剔除控制/有害格式字符
+// （保留 U+200C ZWNJ 与 U+200D ZWJ）→ 再二次脱敏（捕获词内插入控制/格式字符的走私凭据）→ 最后按字符数截断」顺序清洗展示文本，
+// 防止通过插入控制字符、Unicode 空白或不可见格式字符绕过脱敏匹配，并避免截断破坏完整凭据模式。
 func SanitizeAndRedactDisplayString(key []byte, raw string, maxRunes int) string {
 	if raw == "" {
 		return ""
 	}
+	// 第一遍脱敏：在移除 Cf 字符之前先执行 TextWithKey，防止 "Bearer​TOKEN" 等仅以格式字符分隔的凭据在删除后粘连成 "BearerTOKEN"。
+	preRedacted := TextWithKey(key, raw)
+
 	var b strings.Builder
-	b.Grow(len(raw))
-	for _, r := range raw {
+	b.Grow(len(preRedacted))
+	for _, r := range preRedacted {
 		switch {
 		case unicode.IsSpace(r):
 			b.WriteByte(' ')
-		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) || unicode.Is(unicode.Cf, r):
+		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) || isDisallowedFormatRune(r):
 			continue
 		default:
 			b.WriteRune(r)
@@ -911,6 +929,8 @@ func SanitizeAndRedactDisplayString(key []byte, raw string, maxRunes int) string
 	if cleaned == "" {
 		return ""
 	}
+	// 第二遍脱敏：捕获在词元内部插入控制/不可见字符（如 "Bearer\x01 <tok>"、"Bea​rer <tok>"）的走私凭据；
+	// 已生成的 «redacted:...» 占位符会被 TextWithKey 幂等跳过。
 	redacted := TextWithKey(key, cleaned)
 	if maxRunes <= 0 {
 		return redacted

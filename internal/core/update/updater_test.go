@@ -769,15 +769,14 @@ func TestUpdaterDefaultHealthCheckClientIgnoresProxyEnv(t *testing.T) {
 		t.Fatalf("expected *http.Transport for health check client, got %T", sm.HTTPClient.Transport)
 	}
 
-	// 1. 针对非回环局域网监听地址校验 Transport.Proxy 不会解析环境代理。
-	lanReq, err := http.NewRequest(http.MethodGet, "http://192.168.1.10:8787/api/health", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// 1. 无条件断言健康检查 Transport.Proxy == nil（不依赖进程内缓存一次的 ProxyFromEnvironment，
+	//    确保无论测试执行顺序如何都能稳定拦截误用环境代理的回归）；同时核实下载客户端仍启用代理函数。
 	if tr.Proxy != nil {
-		if pu, pErr := tr.Proxy(lanReq); pErr != nil || pu != nil {
-			t.Fatalf("health check transport must not use proxy for LAN address, got proxy=%v err=%v", pu, pErr)
-		}
+		t.Fatalf("health check transport must set Proxy == nil, got non-nil Proxy func")
+	}
+	dlTr, ok := u.HTTPClient.Transport.(*http.Transport)
+	if !ok || dlTr.Proxy == nil {
+		t.Fatalf("download transport must retain environment proxy support, got transport=%T proxy=%v", u.HTTPClient.Transport, dlTr)
 	}
 
 	// 2. 端到端通过该客户端请求非回环局域网 HealthURL（仅将目标拨号映射到本地回环测试服务，拒绝任何指向代理地址的拨号）：

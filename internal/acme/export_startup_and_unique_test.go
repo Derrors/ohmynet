@@ -755,3 +755,161 @@ func TestRecoverStartupExportsTryLockSkipsActiveIssuanceWithoutBlockingOrOverwri
 		t.Fatalf("expected final privkey.pem to match newly issued key")
 	}
 }
+
+// TestFailedIssuanceRecoversSkippedStartupExportLeftovers 验证边界：
+// 启动恢复因并发签发持有 issueLock 而 TryLock 跳过后，即使本次签发最终失败，
+// 签发失败收尾仍会在持锁状态下恢复并清理导出目录崩溃残留、重新导出当前有效证书。
+func TestFailedIssuanceRecoversSkippedStartupExportLeftovers(t *testing.T) {
+	ctx := context.Background()
+	env := newACMETestEnv(t, nil)
+	exportRoot := t.TempDir()
+
+	validCert, validKey := makeSelfSignedPEM(t, "fail-recover.example.com", env.now.Add(-2*time.Hour), env.now.Add(60*24*time.Hour))
+
+	inIssue := make(chan struct{})
+	releaseIssue := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseIssue) }) }
+
+	svc, err := acme.NewService(acme.ServiceConfig{
+		App:        env.app,
+		NetMgr:     env.netMgr,
+		Secrets:    env.secrets,
+		Audit:      env.auditSvc,
+		Reconciler: env.reconciler,
+		Registry:   env.registry,
+		ExportRoot: exportRoot,
+		Now:        env.nowFn,
+		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
+			return "https://acme.example.com/acct/fail-recover", nil
+		},
+		IssueFunc: func(_ context.Context, _ acme.IssueRequest) (*acme.IssueResult, error) {
+			close(inIssue)
+			<-releaseIssue
+			return nil, errors.New("simulated ACME CA error")
+		},
+	})
+	if err != nil {
+		t.Fatalf("new acme svc: %v", err)
+	}
+
+	acc, err := svc.CreateAccount(ctx, "admin", "127.0.0.1", acme.AccountInput{
+		CA:    acme.CALetsEncryptStaging,
+		Email: "ops@example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provRec := core.NewRecord(provCol)
+	provRec.Set("name", "fake-prov-fail-recover")
+	provRec.Set("type", "fake")
+	if err := env.app.Save(provRec); err != nil {
+		t.Fatal(err)
+	}
+
+	dirName := "fail-recover-app"
+	cert, err := svc.CreateCertificate(ctx, "admin", "127.0.0.1", acme.CertificateInput{
+		Domains:       []string{"fail-recover.example.com"},
+		AccountID:     acc.ID,
+		DNSProviderID: provRec.Id,
+		KeyType:       acme.KeyTypeEC256,
+		ExportDir:     &dirName,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	keyMeta, err := env.secrets.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+		Name:  "fail-recover-key",
+		Kind:  secret.KindTLSKey,
+		Value: string(validKey),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := env.app.FindRecordById(migrations.CollectionCertificates, cert.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Set("status", acme.StatusValid)
+	rec.Set("cert_pem", string(validCert))
+	rec.Set("key", keyMeta.ID)
+	rec.Set("not_before", env.now.Add(-2*time.Hour).Format(time.RFC3339))
+	rec.Set("not_after", env.now.Add(60*24*time.Hour).Format(time.RFC3339))
+	if err := env.app.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	targetPath := filepath.Join(exportRoot, dirName)
+	if err := os.MkdirAll(targetPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	leftoverTmp := filepath.Join(targetPath, ".ohmynet-privkey-6666.tmp")
+	leftoverBak := filepath.Join(targetPath, ".ohmynet-fullchain-6666.bak")
+	for name, body := range map[string][]byte{
+		"fullchain.pem":               []byte("HALF-CERT"),
+		"privkey.pem":                 []byte("STALE-KEY"),
+		".ohmynet-fullchain-6666.bak": []byte("STALE-CERT"),
+		".ohmynet-privkey-6666.tmp":   []byte("HALF-KEY"),
+	} {
+		if err := os.WriteFile(filepath.Join(targetPath, name), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	plan, err := svc.PreviewIssue(ctx, cert.ID)
+	if err != nil {
+		t.Fatalf("PreviewIssue: %v", err)
+	}
+	issueErrCh := make(chan error, 1)
+	issueDone := make(chan struct{})
+	go func() {
+		defer close(issueDone)
+		_, aErr := svc.ApplyIssue(ctx, "admin", "127.0.0.1", cert.ID, plan.PlanID)
+		issueErrCh <- aErr
+	}()
+	t.Cleanup(func() {
+		release()
+		<-issueDone
+	})
+
+	select {
+	case <-inIssue:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ApplyIssue to enter IssueFunc")
+	}
+
+	// 启动恢复因 TryLock 跳过。
+	if n := svc.RecoverStartupExports(ctx); n != 0 {
+		t.Fatalf("expected RecoverStartupExports to skip locked cert and return 0, got %d", n)
+	}
+
+	// 放行签发并触发失败：失败收尾必须清理残留并重新导出当前有效证书对。
+	release()
+	select {
+	case aErr := <-issueErrCh:
+		if aErr == nil {
+			t.Fatal("expected ApplyIssue to fail with simulated ACME CA error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for failed ApplyIssue")
+	}
+
+	for _, p := range []string{leftoverTmp, leftoverBak} {
+		if _, statErr := os.Lstat(p); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected leftover %s removed during failed issuance teardown, statErr=%v", filepath.Base(p), statErr)
+		}
+	}
+	gotCert, err := os.ReadFile(filepath.Join(targetPath, "fullchain.pem"))
+	if err != nil || !bytes.Equal(gotCert, validCert) {
+		t.Fatalf("expected fullchain.pem restored to validCert after failed issuance teardown, got %q err=%v", gotCert, err)
+	}
+	gotKey, err := os.ReadFile(filepath.Join(targetPath, "privkey.pem"))
+	if err != nil || !bytes.Equal(gotKey, validKey) {
+		t.Fatalf("expected privkey.pem restored to validKey after failed issuance teardown, got %q err=%v", gotKey, err)
+	}
+}
