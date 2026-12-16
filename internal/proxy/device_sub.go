@@ -675,8 +675,8 @@ func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID
 			}
 		}
 
-		res, uErr := txApp.DB().NewQuery(`
-			UPDATE proxy_device_subscriptions
+		res, uErr := txApp.DB().NewQuery(
+			"UPDATE " + collections.CollectionProxyDeviceSubscriptions + `
 			SET name = {:name},
 				device = {:device},
 				enabled = {:enabled},
@@ -789,8 +789,8 @@ func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID
 		return nil, err
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339)
-	res, err := s.app.DB().NewQuery(`
-		UPDATE proxy_device_subscriptions
+	res, err := s.app.DB().NewQuery(
+		"UPDATE " + collections.CollectionProxyDeviceSubscriptions + `
 		SET token_hash = {:hash},
 			token_prefix = {:prefix},
 			rotated_at = {:rotated_at},
@@ -1089,8 +1089,8 @@ func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request
 	if s.beforeSubFetchUpdate != nil {
 		s.beforeSubFetchUpdate(subRec.Id)
 	}
-	res, uErr := s.app.DB().NewQuery(`
-		UPDATE proxy_device_subscriptions
+	res, uErr := s.app.DB().NewQuery(
+		"UPDATE " + collections.CollectionProxyDeviceSubscriptions + `
 		SET fetch_count = fetch_count + 1,
 			last_fetched_at = {:at},
 			last_fetched_ip = {:ip}

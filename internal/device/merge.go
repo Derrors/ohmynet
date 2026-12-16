@@ -601,10 +601,9 @@ func (s *Service) PruneOldObservations(_ context.Context, retentionDays int) (in
 		retentionDays = DefaultObservationRetentionDays
 	}
 	cutoff := s.now().UTC().AddDate(0, 0, -retentionDays).Format("2006-01-02 15:04:05.000Z")
-	res, err := s.app.DB().NewQuery(`
-		DELETE FROM {{device_observations}}
-		WHERE [[last_seen]] != '' AND [[last_seen]] < {:cutoff}
-	`).Bind(dbx.Params{"cutoff": cutoff}).Execute()
+	res, err := s.app.DB().NewQuery(
+		"DELETE FROM {{" + collections.CollectionDeviceObservations + "}} WHERE [[last_seen]] != '' AND [[last_seen]] < {:cutoff}",
+	).Bind(dbx.Params{"cutoff": cutoff}).Execute()
 	if err != nil {
 		return 0, fmt.Errorf("prune old device observations: %w", err)
 	}

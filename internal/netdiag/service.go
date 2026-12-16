@@ -359,6 +359,144 @@ func (s *Service) ListReportsStored(limit int) ([]ReportRecord, int, error) {
 	return items, total, nil
 }
 
+// StoredReportSummary 表示供只读接口（如 MCP list_network_reports）返回的诊断报告摘要。
+type StoredReportSummary struct {
+	ID              string           `json:"id"`
+	Created         string           `json:"created"`
+	Trigger         string           `json:"trigger"`
+	DurationMS      int64            `json:"duration_ms"`
+	NATType         string           `json:"nat_type"`
+	HasPublicIPv4   bool             `json:"has_public_ipv4"`
+	HasIPv6         bool             `json:"has_ipv6"`
+	Error           string           `json:"error"`
+	GeneratedAt     *time.Time       `json:"generated_at,omitempty"`
+	ExposurePaths   []ExposurePath   `json:"exposure_paths,omitempty"`
+	Recommendations []Recommendation `json:"recommendations,omitempty"`
+}
+
+// StoredNetworkProfileView 表示供只读接口返回的最新网络诊断画像（无报告时 Available=false）。
+type StoredNetworkProfileView struct {
+	Available bool          `json:"available"`
+	Message   string        `json:"message,omitempty"`
+	Report    *ReportRecord `json:"-"`
+}
+
+// TopologySummary 表示供设备拓扑与端口映射模块消费的只读网络诊断摘要（含 port_forward 可用性）。
+type TopologySummary struct {
+	Available             bool
+	GeneratedAt           time.Time
+	Interface             string
+	NASIPv4               string
+	NASIPv4Prefix         int
+	GatewayV4             string
+	NASIPv6               string
+	GatewayV6             string
+	NATType               string
+	HasPublicIPv4         bool
+	PublicIPv4            string
+	PublicIPv4Consistent  bool
+	PortForwardAvailable  bool
+	PortForwardReasonCode string
+	PortForwardReason     string
+	RouterFound           bool
+	RouterModel           string
+	RouterVendor          string
+	RouterFriendly        string
+	RouterWANIPv4         string
+	RouterIsGW            bool
+}
+
+// LatestTopologySummary 返回最新网络诊断画像的拓扑摘要（在 netdiag 内部完成 port_forward 路径选取）。
+func (s *Service) LatestTopologySummary(ctx context.Context) (*TopologySummary, error) {
+	prof, err := s.Latest(ctx)
+	if err != nil || prof == nil {
+		return nil, err
+	}
+	var (
+		pfAvail  bool
+		pfCode   string
+		pfReason string
+	)
+	for _, p := range prof.ExposurePaths {
+		if p.Path == PathPortForward {
+			pfAvail = p.Available
+			pfCode = p.ReasonCode
+			pfReason = p.Reason
+			break
+		}
+	}
+	return &TopologySummary{
+		Available:             true,
+		GeneratedAt:           prof.GeneratedAt,
+		Interface:             prof.Egress.Interface,
+		NASIPv4:               prof.Egress.IPv4,
+		NASIPv4Prefix:         prof.Egress.IPv4Prefix,
+		GatewayV4:             prof.Egress.GatewayV4,
+		NASIPv6:               prof.Egress.IPv6,
+		GatewayV6:             prof.Egress.GatewayV6,
+		NATType:               prof.NAT.Type,
+		HasPublicIPv4:         prof.NAT.HasPublicIPv4,
+		PublicIPv4:            prof.PublicIPv4.IP,
+		PublicIPv4Consistent:  prof.PublicIPv4.Consistent,
+		PortForwardAvailable:  pfAvail,
+		PortForwardReasonCode: pfCode,
+		PortForwardReason:     pfReason,
+		RouterFound:           prof.Router.Discovered,
+		RouterModel:           prof.Router.ModelName,
+		RouterVendor:          prof.Router.Manufacturer,
+		RouterFriendly:        prof.Router.FriendlyName,
+		RouterWANIPv4:         prof.Router.WANIPv4,
+		RouterIsGW:            prof.Router.IsDefaultGateway,
+	}, nil
+}
+
+// LatestNetworkProfileStored 返回最新持久化网络诊断报告；尚无报告时返回 Available=false 而非错误。
+func (s *Service) LatestNetworkProfileStored() (*StoredNetworkProfileView, error) {
+	rep, err := s.LatestReport()
+	if err != nil {
+		if errors.Is(err, ErrNoReport) {
+			return &StoredNetworkProfileView{
+				Available: false,
+				Message:   "no stored network diagnostic report available yet",
+			}, nil
+		}
+		return nil, err
+	}
+	return &StoredNetworkProfileView{
+		Available: true,
+		Report:    rep,
+	}, nil
+}
+
+// ListReportSummariesStored 查询历史诊断报告的裁剪摘要与总数（零出站，供只读消费者使用）。
+func (s *Service) ListReportSummariesStored(limit int) ([]StoredReportSummary, int, error) {
+	reports, total, err := s.ListReportsStored(limit)
+	if err != nil {
+		return nil, 0, err
+	}
+	items := make([]StoredReportSummary, 0, len(reports))
+	for _, r := range reports {
+		entry := StoredReportSummary{
+			ID:            r.ID,
+			Created:       r.Created,
+			Trigger:       r.Trigger,
+			DurationMS:    r.DurationMS,
+			NATType:       r.NATType,
+			HasPublicIPv4: r.HasPublicIPv4,
+			HasIPv6:       r.HasIPv6,
+			Error:         r.Error,
+		}
+		if r.Profile != nil {
+			genAt := r.Profile.GeneratedAt
+			entry.GeneratedAt = &genAt
+			entry.ExposurePaths = r.Profile.ExposurePaths
+			entry.Recommendations = r.Profile.Recommendations
+		}
+		items = append(items, entry)
+	}
+	return items, total, nil
+}
+
 // GetSettings 读取当前诊断配置及非阻断警告。
 func (s *Service) GetSettings() (Settings, []string, error) {
 	return LoadSettings(s.app)

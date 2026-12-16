@@ -33,9 +33,14 @@ const (
 	PlanActionDelete = "delete"
 )
 
+type ddnsNotFoundError string
+
+func (e ddnsNotFoundError) Error() string  { return string(e) }
+func (ddnsNotFoundError) IsNotFound() bool { return true }
+
 var (
 	// ErrNotFound 表示目标服务商、IP 来源、记录或 Plan 不存在。
-	ErrNotFound = errors.New("ddns resource not found")
+	ErrNotFound error = ddnsNotFoundError("ddns resource not found")
 	// ErrInvalidInput 表示请求参数不合法。
 	ErrInvalidInput = errors.New("invalid ddns input")
 	// ErrConflict 表示存在唯一性冲突或资源正在被引用。

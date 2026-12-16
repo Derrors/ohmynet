@@ -5,12 +5,37 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/netip"
 	"strings"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/traffic/query"
 	"github.com/Derrors/ohmynet/internal/traffic/realtime"
 )
+
+// DeviceIPSummary 表示按规范化 IP 关联的设备只读元信息。
+type DeviceIPSummary struct {
+	ID   string
+	Name string
+	Kind string
+}
+
+// DeviceIPIndexReader 只读提供「规范化 IP -> 设备摘要」索引（由组合根注入，避免 traffic 直查 devices 表）。
+type DeviceIPIndexReader func(ctx context.Context) (map[string]DeviceIPSummary, error)
+
+// SetDeviceIPIndexReader 注入设备 IP 索引只读数据源，供 dimension=device 排行补全设备名。
+func (s *Service) SetDeviceIPIndexReader(fn DeviceIPIndexReader) {
+	s.inboundMu.Lock()
+	s.deviceIPIndex = fn
+	s.inboundMu.Unlock()
+}
+
+func (s *Service) getDeviceIPIndexReader() DeviceIPIndexReader {
+	s.inboundMu.RLock()
+	fn := s.deviceIPIndex
+	s.inboundMu.RUnlock()
+	return fn
+}
 
 // StoredSummary 表示 M6c MCP get_traffic_summary 返回的纯只读流量汇总。
 type StoredSummary struct {
@@ -270,7 +295,68 @@ func (s *Service) GetTopStored(ctx context.Context, instanceRef, dimension strin
 		return nil, fmt.Errorf("unsupported traffic top dimension %q", dimension)
 	}
 
+	if dim == "device" && len(res.Items) > 0 {
+		if idxFn := s.getDeviceIPIndexReader(); idxFn != nil {
+			byIP, dErr := idxFn(ctx)
+			if dErr != nil {
+				s.logger.Warn("enrich top device traffic with stored device names failed", "error", dErr)
+			} else if len(byIP) > 0 {
+				for i := range res.Items {
+					normIP := canonicalTrafficIP(res.Items[i].Key)
+					if d, ok := byIP[normIP]; ok {
+						res.Items[i].Label = d.Name
+						if res.Items[i].Extra == nil {
+							res.Items[i].Extra = map[string]any{}
+						}
+						res.Items[i].Extra["device_id"] = d.ID
+						res.Items[i].Extra["device_name"] = d.Name
+						res.Items[i].Extra["device_kind"] = d.Kind
+					}
+				}
+			}
+		}
+	}
+
 	return res, nil
+}
+
+func canonicalTrafficIP(raw string) string {
+	s := strings.TrimSpace(raw)
+	if ip, err := netip.ParseAddr(s); err == nil {
+		return ip.Unmap().String()
+	}
+	return s
+}
+
+// GetInboundStored 供只读消费者（如 MCP get_inbound_traffic）按作用域与默认 24h 时间窗口查询入站流量统计。
+func (s *Service) GetInboundStored(ctx context.Context, scope, id string, from, to *time.Time, limit int) (any, error) {
+	var startStr, endStr, win string
+	if from == nil && to == nil {
+		win = "24h"
+	} else {
+		now := s.clock().UTC()
+		endT := now
+		if to != nil {
+			endT = to.UTC()
+		}
+		startT := endT.Add(-24 * time.Hour)
+		if from != nil {
+			startT = from.UTC()
+		}
+		startStr = startT.Format(time.RFC3339)
+		endStr = endT.Format(time.RFC3339)
+	}
+
+	switch scope {
+	case "route":
+		return s.GetInboundRoutes(ctx, id, "", "", startStr, endStr, win, "", true, limit)
+	case "exposure":
+		return s.GetInboundExposures(ctx, id, startStr, endStr, win, "", limit)
+	case "tunnel":
+		return s.GetInboundTunnels(ctx, id, "", startStr, endStr, win, "", limit)
+	default:
+		return nil, fmt.Errorf("%w: unsupported inbound scope %q", query.ErrInboundInvalidQuery, scope)
+	}
 }
 
 // GetTrendStored 供 M6c MCP 只读工具查询时间范围内的流量趋势（自动选择分桶粒度，零网络 I/O）。

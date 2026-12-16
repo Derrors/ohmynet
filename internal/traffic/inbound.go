@@ -396,6 +396,156 @@ type InboundLabelResolver interface {
 	ResolveInboundLabels(ctx context.Context) InboundLabelSnapshot
 }
 
+// InboundExposureMeta 表示入站标签解析所需的最小 Exposure 元信息。
+type InboundExposureMeta struct {
+	ID               string
+	ServiceName      string
+	Hostname         string
+	Strategy         string
+	ResolvedStrategy string
+}
+
+// InboundRouteMeta 表示入站标签解析所需的最小 ingress 路由元信息。
+type InboundRouteMeta struct {
+	ID       string
+	Hostname string
+	OwnedBy  string
+}
+
+// InboundTunnelServerMeta 表示入站标签解析所需的最小已发布 frp 服务器元信息。
+type InboundTunnelServerMeta struct {
+	ID   string
+	Name string
+}
+
+// InboundTunnelProxyMeta 表示入站标签解析所需的最小已发布 frp 代理元信息。
+type InboundTunnelProxyMeta struct {
+	ID         string
+	Name       string
+	ProxyType  string
+	Encrypted  bool
+	Compressed bool
+}
+
+// InboundLabelSources 聚合查询期解析入站展示标签所需的窄只读数据源。
+type InboundLabelSources struct {
+	ListExposures        func(ctx context.Context) ([]InboundExposureMeta, error)
+	ListRoutes           func(ctx context.Context) ([]InboundRouteMeta, error)
+	ListPublishedServers func(ctx context.Context) ([]InboundTunnelServerMeta, error)
+	ListPublishedProxies func(ctx context.Context, serverID string) ([]InboundTunnelProxyMeta, error)
+}
+
+type sourcedInboundLabelResolver struct {
+	sources InboundLabelSources
+	logger  *slog.Logger
+}
+
+// NewInboundLabelResolver 根据窄只读数据源构造入站展示标签解析器。
+// 任意子数据源读取失败均会记录 Warn 日志（不静默吞错），同时继续解析其余可用子域的展示标签。
+func NewInboundLabelResolver(sources InboundLabelSources, logger *slog.Logger) InboundLabelResolver {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &sourcedInboundLabelResolver{
+		sources: sources,
+		logger:  logger,
+	}
+}
+
+func (r *sourcedInboundLabelResolver) ResolveInboundLabels(ctx context.Context) InboundLabelSnapshot {
+	snap := InboundLabelSnapshot{
+		Routes:    make(map[string]InboundRouteLabel),
+		Exposures: make(map[string]InboundRouteLabel),
+		Servers:   make(map[string]string),
+		Proxies:   make(map[string]InboundTunnelLabel),
+	}
+	if r == nil {
+		return snap
+	}
+
+	if r.sources.ListExposures != nil {
+		exps, err := r.sources.ListExposures(ctx)
+		if err != nil {
+			r.logger.Warn("resolve inbound exposure labels failed", "error", err)
+		} else {
+			for _, e := range exps {
+				name := strings.TrimSpace(e.ServiceName)
+				if name == "" {
+					name = strings.TrimSpace(e.Hostname)
+				}
+				strat := strings.TrimSpace(e.ResolvedStrategy)
+				if strat == "" {
+					strat = strings.TrimSpace(e.Strategy)
+				}
+				snap.Exposures[e.ID] = InboundRouteLabel{
+					ExposureID:   e.ID,
+					ExposureName: name,
+					Hostname:     strings.TrimSpace(e.Hostname),
+					Strategy:     strat,
+				}
+			}
+		}
+	}
+
+	if r.sources.ListRoutes != nil {
+		routes, err := r.sources.ListRoutes(ctx)
+		if err != nil {
+			r.logger.Warn("resolve inbound route labels failed", "error", err)
+		} else {
+			for _, rt := range routes {
+				lbl := InboundRouteLabel{
+					RouteID:  rt.ID,
+					Hostname: strings.TrimSpace(rt.Hostname),
+				}
+				if strings.HasPrefix(rt.OwnedBy, "exposure:") {
+					eid := strings.TrimSpace(strings.TrimPrefix(rt.OwnedBy, "exposure:"))
+					lbl.ExposureID = eid
+					if expLbl, ok := snap.Exposures[eid]; ok {
+						lbl.ExposureName = expLbl.ExposureName
+						lbl.Strategy = expLbl.Strategy
+					}
+				}
+				snap.Routes[rt.ID] = lbl
+			}
+		}
+	}
+
+	if r.sources.ListPublishedServers != nil {
+		srvs, err := r.sources.ListPublishedServers(ctx)
+		if err != nil {
+			r.logger.Warn("resolve inbound tunnel server labels failed", "error", err)
+		} else {
+			for _, srv := range srvs {
+				srvName := strings.TrimSpace(srv.Name)
+				snap.Servers[srv.ID] = srvName
+				if r.sources.ListPublishedProxies == nil {
+					continue
+				}
+				proxies, pErr := r.sources.ListPublishedProxies(ctx, srv.ID)
+				if pErr != nil {
+					r.logger.Warn("resolve inbound tunnel proxy labels failed", "server_id", srv.ID, "error", pErr)
+					continue
+				}
+				for _, p := range proxies {
+					lbl := InboundTunnelLabel{
+						ServerID:   srv.ID,
+						ServerName: srvName,
+						ProxyID:    p.ID,
+						ProxyName:  strings.TrimSpace(p.Name),
+						ProxyType:  strings.ToLower(strings.TrimSpace(p.ProxyType)),
+						Encrypted:  p.Encrypted,
+						Compressed: p.Compressed,
+					}
+					snap.Proxies[srv.ID+"\x00"+lbl.ProxyName] = lbl
+					snap.AllProxies = append(snap.AllProxies, lbl)
+				}
+			}
+		}
+	}
+
+	return snap
+}
+
 // SetInboundSources 注入 ingress 与 tunnel 的入站计数交换源（由组合根在服务初始化完成后装配）。
 func (s *Service) SetInboundSources(routeSrc InboundRouteDrainSource, tunnelSrc InboundTunnelDrainSource) {
 	s.inboundMu.Lock()

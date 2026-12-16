@@ -221,10 +221,10 @@ func (s *Service) DeleteLinkTarget(ctx context.Context, actor, ip, id string) er
 
 	// 在单事务内删除关联样本、小时聚合与目标记录，任何清理失败均回滚并返回错误。
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
-		if _, qErr := txApp.DB().NewQuery("DELETE FROM link_probe_samples WHERE target = {:id}").Bind(dbx.Params{"id": id}).Execute(); qErr != nil {
+		if _, qErr := txApp.DB().NewQuery("DELETE FROM " + collections.CollectionLinkProbeSamples + " WHERE target = {:id}").Bind(dbx.Params{"id": id}).Execute(); qErr != nil {
 			return fmt.Errorf("delete link probe samples: %w", qErr)
 		}
-		if _, qErr := txApp.DB().NewQuery("DELETE FROM link_probe_hourly WHERE target = {:id}").Bind(dbx.Params{"id": id}).Execute(); qErr != nil {
+		if _, qErr := txApp.DB().NewQuery("DELETE FROM " + collections.CollectionLinkProbeHourly + " WHERE target = {:id}").Bind(dbx.Params{"id": id}).Execute(); qErr != nil {
 			return fmt.Errorf("delete link probe hourly: %w", qErr)
 		}
 		if dErr := txApp.Delete(rec); dErr != nil {
@@ -655,14 +655,14 @@ func (s *Service) RunLinkRetentionAndAggregation(_ context.Context) error {
 
 	// 清理超过 7 天的原始样本
 	rawCutoff := now.Add(-LinkSampleRetention).Format(pbDateLayout)
-	if _, err := s.app.DB().NewQuery("DELETE FROM link_probe_samples WHERE at < {:cutoff}").
+	if _, err := s.app.DB().NewQuery("DELETE FROM " + collections.CollectionLinkProbeSamples + " WHERE at < {:cutoff}").
 		Bind(dbx.Params{"cutoff": rawCutoff}).Execute(); err != nil {
 		return fmt.Errorf("prune expired link_probe_samples: %w", err)
 	}
 
 	// 清理超过 90 天的小时聚合
 	hourlyCutoff := now.Add(-LinkHourlyRetention).Truncate(time.Hour).Format(pbDateLayout)
-	if _, err := s.app.DB().NewQuery("DELETE FROM link_probe_hourly WHERE hour < {:cutoff}").
+	if _, err := s.app.DB().NewQuery("DELETE FROM " + collections.CollectionLinkProbeHourly + " WHERE hour < {:cutoff}").
 		Bind(dbx.Params{"cutoff": hourlyCutoff}).Execute(); err != nil {
 		return fmt.Errorf("prune expired link_probe_hourly: %w", err)
 	}

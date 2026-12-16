@@ -53,15 +53,25 @@ const (
 	pbDateLayout = "2006-01-02 15:04:05.000Z"
 )
 
+type linkNotFoundError string
+
+func (e linkNotFoundError) Error() string  { return string(e) }
+func (linkNotFoundError) IsNotFound() bool { return true }
+
+type linkInvalidInputError string
+
+func (e linkInvalidInputError) Error() string      { return string(e) }
+func (linkInvalidInputError) IsInvalidInput() bool { return true }
+
 var (
 	// ErrLinkTargetNotFound 表示指定链路诊断目标不存在。
-	ErrLinkTargetNotFound = errors.New("link probe target not found")
+	ErrLinkTargetNotFound error = linkNotFoundError("link probe target not found")
 	// ErrLinkTargetLimit 表示已达到最多 20 个链路诊断目标的上限（D4）。
 	ErrLinkTargetLimit = errors.New("maximum number of link probe targets (20) reached")
 	// ErrLinkICMPUnavailable 表示本机内核禁止非特权 ICMP ping socket（D6）。
 	ErrLinkICMPUnavailable = errors.New("unprivileged ICMP is unavailable on this host")
 	// ErrLinkInvalidQuery 表示链路样本或目标查询参数不合法。
-	ErrLinkInvalidQuery = errors.New("invalid link probe query")
+	ErrLinkInvalidQuery error = linkInvalidInputError("invalid link probe query")
 	// ErrLinkProbeDisabled 表示链路诊断总开关关闭，禁止发起探测（M2 / D12）。
 	ErrLinkProbeDisabled = errors.New("link diagnostics is disabled; enable it in settings before probing")
 	// ErrLinkTargetDisabled 表示显式指定的探测目标处于禁用状态（M2）。

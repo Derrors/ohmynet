@@ -2,8 +2,9 @@ package server
 
 import (
 	"context"
-	"strings"
+	"log/slog"
 
+	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/traffic"
@@ -70,91 +71,109 @@ func (a *trafficTunnelInboundAdapter) DrainInboundStats() []writer.InboundTunnel
 	return out
 }
 
-// trafficInboundLabelResolver 在查询期只读解析展示标签（纯本地 PocketBase 查询，零对外网络调用）。
-type trafficInboundLabelResolver struct {
-	ingressSvc  *ingress.Service
-	exposureSvc *exposure.Service
-	tunnelSvc   *tunnel.Service
+// newTrafficInboundLabelResolver 仅将各属主模块的只读查询装配进 traffic.NewInboundLabelResolver。
+func newTrafficInboundLabelResolver(
+	ingressSvc *ingress.Service,
+	exposureSvc *exposure.Service,
+	tunnelSvc *tunnel.Service,
+	logger *slog.Logger,
+) traffic.InboundLabelResolver {
+	return traffic.NewInboundLabelResolver(traffic.InboundLabelSources{
+		ListExposures: func(ctx context.Context) ([]traffic.InboundExposureMeta, error) {
+			if exposureSvc == nil {
+				return nil, nil
+			}
+			exps, err := exposureSvc.ListExposuresStored(ctx)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]traffic.InboundExposureMeta, len(exps))
+			for i, e := range exps {
+				out[i] = traffic.InboundExposureMeta{
+					ID:               e.ID,
+					ServiceName:      e.ServiceName,
+					Hostname:         e.Hostname,
+					Strategy:         e.Strategy,
+					ResolvedStrategy: e.ResolvedStrategy,
+				}
+			}
+			return out, nil
+		},
+		ListRoutes: func(ctx context.Context) ([]traffic.InboundRouteMeta, error) {
+			if ingressSvc == nil {
+				return nil, nil
+			}
+			routes, err := ingressSvc.ListRoutes(ctx)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]traffic.InboundRouteMeta, len(routes))
+			for i, rt := range routes {
+				out[i] = traffic.InboundRouteMeta{
+					ID:       rt.ID,
+					Hostname: rt.Hostname,
+					OwnedBy:  rt.OwnedBy,
+				}
+			}
+			return out, nil
+		},
+		ListPublishedServers: func(ctx context.Context) ([]traffic.InboundTunnelServerMeta, error) {
+			if tunnelSvc == nil {
+				return nil, nil
+			}
+			srvs, err := tunnelSvc.ListPublishedServers(ctx)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]traffic.InboundTunnelServerMeta, len(srvs))
+			for i, srv := range srvs {
+				out[i] = traffic.InboundTunnelServerMeta{
+					ID:   srv.ID,
+					Name: srv.Name,
+				}
+			}
+			return out, nil
+		},
+		ListPublishedProxies: func(ctx context.Context, serverID string) ([]traffic.InboundTunnelProxyMeta, error) {
+			if tunnelSvc == nil {
+				return nil, nil
+			}
+			proxies, err := tunnelSvc.ListPublishedProxies(ctx, serverID)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]traffic.InboundTunnelProxyMeta, len(proxies))
+			for i, p := range proxies {
+				out[i] = traffic.InboundTunnelProxyMeta{
+					ID:         p.ID,
+					Name:       p.Name,
+					ProxyType:  p.ProxyType,
+					Encrypted:  p.Encrypted,
+					Compressed: p.Compressed,
+				}
+			}
+			return out, nil
+		},
+	}, logger)
 }
 
-func (r *trafficInboundLabelResolver) ResolveInboundLabels(ctx context.Context) traffic.InboundLabelSnapshot {
-	snap := traffic.InboundLabelSnapshot{
-		Routes:    make(map[string]traffic.InboundRouteLabel),
-		Exposures: make(map[string]traffic.InboundRouteLabel),
-		Servers:   make(map[string]string),
-		Proxies:   make(map[string]traffic.InboundTunnelLabel),
-	}
-	if r == nil {
-		return snap
-	}
-
-	if r.exposureSvc != nil {
-		if exps, err := r.exposureSvc.ListExposuresStored(ctx); err == nil {
-			for _, e := range exps {
-				name := strings.TrimSpace(e.ServiceName)
-				if name == "" {
-					name = strings.TrimSpace(e.Hostname)
-				}
-				strat := strings.TrimSpace(e.ResolvedStrategy)
-				if strat == "" {
-					strat = strings.TrimSpace(e.Strategy)
-				}
-				snap.Exposures[e.ID] = traffic.InboundRouteLabel{
-					ExposureID:   e.ID,
-					ExposureName: name,
-					Hostname:     strings.TrimSpace(e.Hostname),
-					Strategy:     strat,
-				}
+func newTrafficDeviceIPIndexReader(deviceSvc *device.Service) traffic.DeviceIPIndexReader {
+	return func(ctx context.Context) (map[string]traffic.DeviceIPSummary, error) {
+		if deviceSvc == nil {
+			return nil, nil
+		}
+		raw, err := deviceSvc.ListStoredIPIndex(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]traffic.DeviceIPSummary, len(raw))
+		for k, v := range raw {
+			out[k] = traffic.DeviceIPSummary{
+				ID:   v.ID,
+				Name: v.Name,
+				Kind: v.Kind,
 			}
 		}
+		return out, nil
 	}
-
-	if r.ingressSvc != nil {
-		if routes, err := r.ingressSvc.ListRoutes(ctx); err == nil {
-			for _, rt := range routes {
-				lbl := traffic.InboundRouteLabel{
-					RouteID:  rt.ID,
-					Hostname: strings.TrimSpace(rt.Hostname),
-				}
-				if strings.HasPrefix(rt.OwnedBy, "exposure:") {
-					eid := strings.TrimSpace(strings.TrimPrefix(rt.OwnedBy, "exposure:"))
-					lbl.ExposureID = eid
-					if expLbl, ok := snap.Exposures[eid]; ok {
-						lbl.ExposureName = expLbl.ExposureName
-						lbl.Strategy = expLbl.Strategy
-					}
-				}
-				snap.Routes[rt.ID] = lbl
-			}
-		}
-	}
-
-	if r.tunnelSvc != nil {
-		if srvs, err := r.tunnelSvc.ListPublishedServers(ctx); err == nil {
-			for _, srv := range srvs {
-				snap.Servers[srv.ID] = strings.TrimSpace(srv.Name)
-				proxies, pErr := r.tunnelSvc.ListPublishedProxies(ctx, srv.ID)
-				if pErr != nil {
-					continue
-				}
-				for _, p := range proxies {
-					enc, _ := p.Transport["useEncryption"].(bool)
-					comp, _ := p.Transport["useCompression"].(bool)
-					lbl := traffic.InboundTunnelLabel{
-						ServerID:   srv.ID,
-						ServerName: strings.TrimSpace(srv.Name),
-						ProxyID:    p.ID,
-						ProxyName:  strings.TrimSpace(p.Name),
-						ProxyType:  strings.ToLower(strings.TrimSpace(p.ProxyType)),
-						Encrypted:  enc,
-						Compressed: comp,
-					}
-					snap.Proxies[srv.ID+"\x00"+lbl.ProxyName] = lbl
-					snap.AllProxies = append(snap.AllProxies, lbl)
-				}
-			}
-		}
-	}
-
-	return snap
 }

@@ -319,11 +319,8 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		&trafficIngressInboundAdapter{svc: ingressSvc},
 		&trafficTunnelInboundAdapter{svc: tunnelSvc},
 	)
-	trafficSvc.SetInboundLabelResolver(&trafficInboundLabelResolver{
-		ingressSvc:  ingressSvc,
-		exposureSvc: exposureSvc,
-		tunnelSvc:   tunnelSvc,
-	})
+	trafficSvc.SetInboundLabelResolver(newTrafficInboundLabelResolver(ingressSvc, exposureSvc, tunnelSvc, logger))
+	trafficSvc.SetDeviceIPIndexReader(newTrafficDeviceIPIndexReader(deviceSvc))
 
 	// M5 §3.1 / D10：接入设备发现全部来源（邻居表、mDNS、SSDP、traffic 只读源 IP 接口）。
 	deviceSvc.SetDiscoveryDeps(discovery.NewRunnerDeps(netMgr, trafficSvc))
@@ -386,23 +383,8 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		},
 	})
 
-	// M3a M12 / M3d：删除 DNS 服务商、IP 来源、ACME 账户、frp_server 前通过注入接口检查跨模块引用（遵守 design §9 模块边界）。
-	ddnsSvc.RegisterProviderRefChecker(func(ctx context.Context, providerID string) ([]ddns.RefRecord, error) {
-		acmeRefs, err := acmeSvc.FindDNSProviderReferences(ctx, providerID)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]ddns.RefRecord, 0, len(acmeRefs))
-		for _, r := range acmeRefs {
-			out = append(out, ddns.RefRecord{
-				ID:   r.ID,
-				Zone: r.Zone,
-				Name: r.Name,
-				Type: r.Type,
-			})
-		}
-		return out, nil
-	})
+	// 删除 DNS 服务商、IP 来源、ACME 账户、frp_server 前通过注入接口检查跨模块引用（遵守 design §9 模块边界）。
+	ddnsSvc.RegisterProviderRefChecker(acmeSvc.CheckDNSProviderReferences)
 	ddnsSvc.RegisterProviderRefChecker(exposureSvc.CheckDNSProviderReferences)
 	ddnsSvc.RegisterIPSourceRefChecker(exposureSvc.CheckIPSourceReferences)
 	acmeSvc.RegisterAccountRefChecker(exposureSvc.CheckACMEAccountReferences)
@@ -485,13 +467,10 @@ func (a *acmeDNSProviderAdapter) GetDNSProviderInfo(ctx context.Context, id stri
 	}
 	dto, err := a.svc.GetProvider(ctx, id)
 	if err != nil {
-		if errors.Is(err, ddns.ErrNotFound) {
-			return nil, acme.ErrNotFound
-		}
 		return nil, err
 	}
 	if dto == nil {
-		return nil, acme.ErrNotFound
+		return nil, nil
 	}
 	return &acme.DNSProviderInfo{
 		ID:           dto.ID,
@@ -689,44 +668,31 @@ func (a *deviceNetdiagAdapter) LatestTopologySnapshot(ctx context.Context) (*dev
 	if a == nil || a.svc == nil {
 		return nil, nil
 	}
-	prof, err := a.svc.Latest(ctx)
-	if err != nil || prof == nil {
+	sum, err := a.svc.LatestTopologySummary(ctx)
+	if err != nil || sum == nil {
 		return nil, err
 	}
-	var (
-		pfAvail  bool
-		pfCode   string
-		pfReason string
-	)
-	for _, p := range prof.ExposurePaths {
-		if p.Path == netdiag.PathPortForward {
-			pfAvail = p.Available
-			pfCode = p.ReasonCode
-			pfReason = p.Reason
-			break
-		}
-	}
 	return &device.NetdiagTopologySnapshot{
-		Available:             true,
-		GeneratedAt:           prof.GeneratedAt,
-		Interface:             prof.Egress.Interface,
-		NASIPv4:               prof.Egress.IPv4,
-		NASIPv4Prefix:         prof.Egress.IPv4Prefix,
-		GatewayV4:             prof.Egress.GatewayV4,
-		NASIPv6:               prof.Egress.IPv6,
-		GatewayV6:             prof.Egress.GatewayV6,
-		NATType:               prof.NAT.Type,
-		HasPublicIPv4:         prof.NAT.HasPublicIPv4,
-		PublicIPv4:            prof.PublicIPv4.IP,
-		PublicIPv4Consistent:  prof.PublicIPv4.Consistent,
-		PortForwardAvailable:  pfAvail,
-		PortForwardReasonCode: pfCode,
-		PortForwardReason:     pfReason,
-		RouterFound:           prof.Router.Discovered,
-		RouterModel:           prof.Router.ModelName,
-		RouterVendor:          prof.Router.Manufacturer,
-		RouterFriendly:        prof.Router.FriendlyName,
-		RouterWANIPv4:         prof.Router.WANIPv4,
-		RouterIsGW:            prof.Router.IsDefaultGateway,
+		Available:             sum.Available,
+		GeneratedAt:           sum.GeneratedAt,
+		Interface:             sum.Interface,
+		NASIPv4:               sum.NASIPv4,
+		NASIPv4Prefix:         sum.NASIPv4Prefix,
+		GatewayV4:             sum.GatewayV4,
+		NASIPv6:               sum.NASIPv6,
+		GatewayV6:             sum.GatewayV6,
+		NATType:               sum.NATType,
+		HasPublicIPv4:         sum.HasPublicIPv4,
+		PublicIPv4:            sum.PublicIPv4,
+		PublicIPv4Consistent:  sum.PublicIPv4Consistent,
+		PortForwardAvailable:  sum.PortForwardAvailable,
+		PortForwardReasonCode: sum.PortForwardReasonCode,
+		PortForwardReason:     sum.PortForwardReason,
+		RouterFound:           sum.RouterFound,
+		RouterModel:           sum.RouterModel,
+		RouterVendor:          sum.RouterVendor,
+		RouterFriendly:        sum.RouterFriendly,
+		RouterWANIPv4:         sum.RouterWANIPv4,
+		RouterIsGW:            sum.RouterIsGW,
 	}, nil
 }

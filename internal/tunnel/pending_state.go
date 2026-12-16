@@ -750,14 +750,18 @@ func (s *Service) ListPublishedProxies(_ context.Context, serverID string) ([]Pu
 		if applied == nil {
 			continue
 		}
+		enc, _ := applied.Transport["useEncryption"].(bool)
+		comp, _ := applied.Transport["useCompression"].(bool)
 		out = append(out, PublishedProxyView{
-			ID:        r.Id,
-			ServerID:  r.GetString("server"),
-			Name:      applied.Name,
-			ProxyType: applied.ProxyType,
-			Transport: clonePlainMap(applied.Transport),
-			Enabled:   applied.Enabled,
-			OwnedBy:   strings.TrimSpace(r.GetString("owned_by")),
+			ID:         r.Id,
+			ServerID:   r.GetString("server"),
+			Name:       applied.Name,
+			ProxyType:  applied.ProxyType,
+			Transport:  clonePlainMap(applied.Transport),
+			Encrypted:  enc,
+			Compressed: comp,
+			Enabled:    applied.Enabled,
+			OwnedBy:    strings.TrimSpace(r.GetString("owned_by")),
 		})
 	}
 	return out, nil

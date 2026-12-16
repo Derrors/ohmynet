@@ -115,13 +115,15 @@ type PublishedServerView struct {
 
 // PublishedProxyView 描述 frp_proxies 经 Reconciler 发布后的只读视图，供外部模块消费。
 type PublishedProxyView struct {
-	ID        string         `json:"id"`
-	ServerID  string         `json:"server_id"`
-	Name      string         `json:"name"`
-	ProxyType string         `json:"proxy_type"`
-	Transport map[string]any `json:"transport,omitempty"`
-	Enabled   bool           `json:"enabled"`
-	OwnedBy   string         `json:"owned_by,omitempty"`
+	ID         string         `json:"id"`
+	ServerID   string         `json:"server_id"`
+	Name       string         `json:"name"`
+	ProxyType  string         `json:"proxy_type"`
+	Transport  map[string]any `json:"transport,omitempty"`
+	Encrypted  bool           `json:"encrypted,omitempty"`
+	Compressed bool           `json:"compressed,omitempty"`
+	Enabled    bool           `json:"enabled"`
+	OwnedBy    string         `json:"owned_by,omitempty"`
 }
 
 // ValidationError 携带字段名与错误码（如冲突的代理/访问者名），供前端精确高亮与翻译。

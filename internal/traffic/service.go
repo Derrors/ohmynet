@@ -132,6 +132,7 @@ type Service struct {
 	inboundRouteSrc  InboundRouteDrainSource
 	inboundTunnelSrc InboundTunnelDrainSource
 	inboundLabels    InboundLabelResolver
+	deviceIPIndex    DeviceIPIndexReader
 	inboundFlushMu   sync.Mutex
 	inboundPending   *inboundPendingBuffer
 

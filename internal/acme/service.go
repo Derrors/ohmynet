@@ -16,6 +16,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
 
@@ -348,6 +349,11 @@ func (s *Service) getIngressHostnameReader() IngressHostnameReader {
 	return s.ingressHostnameReader
 }
 
+func isNotFoundError(err error) bool {
+	var nf interface{ IsNotFound() bool }
+	return errors.As(err, &nf) && nf.IsNotFound()
+}
+
 func (s *Service) getDNSProviderInfo(ctx context.Context, id string) (*DNSProviderInfo, error) {
 	cleanID := strings.TrimSpace(id)
 	if cleanID == "" {
@@ -362,7 +368,7 @@ func (s *Service) getDNSProviderInfo(ctx context.Context, id string) (*DNSProvid
 	}
 	info, err := reader.GetDNSProviderInfo(ctx, cleanID)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+		if errors.Is(err, ErrNotFound) || isNotFoundError(err) {
 			return nil, fmt.Errorf("%w: dns_provider %q not found", ErrNotFound, cleanID)
 		}
 		return nil, fmt.Errorf("lookup dns_provider %q: %w", cleanID, err)
@@ -454,6 +460,24 @@ func (s *Service) FindDNSProviderReferences(_ context.Context, providerID string
 		}
 	}
 	return refs, nil
+}
+
+// CheckDNSProviderReferences 实现 ddns.ProviderRefChecker：删除 DNS 服务商前返回所有引用它的 ACME 证书与待清理 TXT。
+func (s *Service) CheckDNSProviderReferences(ctx context.Context, providerID string) ([]ddns.RefRecord, error) {
+	acmeRefs, err := s.FindDNSProviderReferences(ctx, providerID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ddns.RefRecord, 0, len(acmeRefs))
+	for _, r := range acmeRefs {
+		out = append(out, ddns.RefRecord{
+			ID:   r.ID,
+			Zone: r.Zone,
+			Name: r.Name,
+			Type: r.Type,
+		})
+	}
+	return out, nil
 }
 
 // FindSecretReferences 返回引用指定密钥 ID 的 ACME 账户与证书列表（供 secret.Service 删除前检查，S13）。
