@@ -6,9 +6,32 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	golog "github.com/fatedier/golib/log"
 )
+
+type blockingLogWriter struct {
+	writeEntered chan struct{}
+	releaseWrite chan struct{}
+	writeOnce    sync.Once
+	closed       atomic.Bool
+	closedDuring atomic.Bool
+}
+
+func (w *blockingLogWriter) Write(p []byte) (int, error) {
+	w.writeOnce.Do(func() { close(w.writeEntered) })
+	<-w.releaseWrite
+	if w.closed.Load() {
+		w.closedDuring.Store(true)
+	}
+	return len(p), nil
+}
+
+func (w *blockingLogWriter) Close() error {
+	w.closed.Store(true)
+	return nil
+}
 
 type trackingLogWriter struct {
 	closed           atomic.Bool
@@ -118,6 +141,62 @@ func TestEngineLogSinkConcurrentWriteAndCloseDoesNotRaceOrReopenFile(t *testing.
 			if _, err := os.Stat(logPath); !os.IsNotExist(err) {
 				t.Fatalf("writeLine after close recreated log file: stat err=%v", err)
 			}
+		}
+	})
+
+	t.Run("close_blocks_deterministically_until_inflight_write_finishes", func(t *testing.T) {
+		bw := &blockingLogWriter{
+			writeEntered: make(chan struct{}),
+			releaseWrite: make(chan struct{}),
+		}
+		sink := &engineLogSink{
+			path:      "mem",
+			writer:    bw,
+			serverIDs: make(map[string]struct{}),
+			secrets:   make(map[string]map[string]struct{}),
+		}
+		sink.threshold.Store(int32(golog.InfoLevel))
+
+		writeDone := make(chan struct{})
+		go func() {
+			defer close(writeDone)
+			sink.writeLine([]byte("[ohmynet:s1] blocking write\n"), golog.InfoLevel)
+		}()
+
+		select {
+		case <-bw.writeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("writeLine did not enter writer.Write")
+		}
+
+		closeDone := make(chan struct{})
+		go func() {
+			defer close(closeDone)
+			sink.close()
+		}()
+
+		// 放行 Write 前，close() 必须持续阻塞等待写锁，不得提前关闭底层 writer 或返回。
+		select {
+		case <-closeDone:
+			close(bw.releaseWrite)
+			t.Fatal("engineLogSink.close() returned while writer.Write was still in flight")
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		close(bw.releaseWrite)
+
+		select {
+		case <-writeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("writeLine did not finish after release")
+		}
+		select {
+		case <-closeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("close() did not finish after writeLine released")
+		}
+		if bw.closedDuring.Load() {
+			t.Fatal("writer.Close() ran while writer.Write() was still executing")
 		}
 	})
 }

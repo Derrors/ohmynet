@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -343,6 +344,8 @@ func TestFRPCInboundAccountingMultiServerSameProxyNameAndRestart(t *testing.T) {
 	if err := eng.Stop("srvalpha0000001"); err != nil {
 		t.Fatalf("stop alpha: %v", err)
 	}
+	// frps 异步注销旧代理并关闭远端端口；先轮询拨号直到连接被拒，避免立即 Start 撞上 "proxy already exists"。
+	waitUntilTCPPortClosed(t, remotePortA)
 	obsMu.Lock()
 	onlineMap["srvalpha0000001/shared-web"] = false
 	obsMu.Unlock()
@@ -424,4 +427,19 @@ func BenchmarkFRPCTunnelCountingConn_32KiB(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func waitUntilTCPPortClosed(t *testing.T, port int) {
+	t.Helper()
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := (&net.Dialer{Timeout: 100 * time.Millisecond}).DialContext(context.Background(), "tcp", addr)
+		if err != nil {
+			return
+		}
+		_ = conn.Close()
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for frps remote port %d to close after Stop", port)
 }

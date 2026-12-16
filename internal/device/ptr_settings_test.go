@@ -48,11 +48,20 @@ func TestPTRDiscoveryToggleAndCandidateExclusion(t *testing.T) {
 
 	var ptrCalls atomic.Int32
 	var lastQueriedIPs []string
+	var neighborRows []device.ObservationInput
 	svc, err := device.NewService(device.ServiceConfig{
 		App:   app,
 		Clock: func() time.Time { return now },
 		DiscoveryDeps: device.DiscoveryRunnerDeps{
 			Neighbors: func(_ context.Context, _ string, ts time.Time) ([]device.ObservationInput, device.SourceRunStats, error) {
+				if len(neighborRows) > 0 {
+					rows := make([]device.ObservationInput, len(neighborRows))
+					for i, r := range neighborRows {
+						r.ObservedAt = ts
+						rows[i] = r
+					}
+					return rows, device.SourceRunStats{TotalRows: len(rows), AcceptedRows: len(rows)}, nil
+				}
 				return []device.ObservationInput{
 					{MAC: "00:00:5e:00:53:01", IP: "192.168.1.101", Source: device.ObsSourceNeighbor, ObservedAt: ts},
 					{MAC: "00:00:5e:00:53:02", IP: "192.168.1.102", Source: device.ObsSourceNeighbor, ObservedAt: ts},
@@ -141,6 +150,26 @@ func TestPTRDiscoveryToggleAndCandidateExclusion(t *testing.T) {
 	wantIPs := []string{"192.168.1.105"}
 	if !slices.Equal(lastQueriedIPs, wantIPs) {
 		t.Fatalf("PTR candidates = %v, want %v", lastQueriedIPs, wantIPs)
+	}
+
+	// 5. 已排除设备（已有 mDNS/SSDP 主机名或手动命名）经 DHCP 换到全新 IP 后，按 MAC 仍必须被排除在 PTR 候选之外。
+	neighborRows = []device.ObservationInput{
+		{MAC: "00:00:5e:00:53:01", IP: "192.168.1.201", Source: device.ObsSourceNeighbor},
+		{MAC: "00:00:5e:00:53:02", IP: "192.168.1.202", Source: device.ObsSourceNeighbor},
+		{MAC: "00:00:5e:00:53:03", IP: "192.168.1.203", Source: device.ObsSourceNeighbor},
+		{MAC: "00:00:5e:00:53:04", IP: "192.168.1.204", Source: device.ObsSourceNeighbor},
+		{MAC: "00:00:5e:00:53:05", IP: "192.168.1.205", Source: device.ObsSourceNeighbor},
+	}
+	now = now.Add(2 * time.Minute)
+	if _, err := svc.RunDiscoveryTick(ctx, true); err != nil {
+		t.Fatalf("RunDiscoveryTick after IP change: %v", err)
+	}
+	if got := ptrCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 PTR calls after IP change tick, got %d", got)
+	}
+	wantNewIPs := []string{"192.168.1.205"}
+	if !slices.Equal(lastQueriedIPs, wantNewIPs) {
+		t.Fatalf("PTR candidates after excluded devices changed IP = %v, want %v", lastQueriedIPs, wantNewIPs)
 	}
 }
 

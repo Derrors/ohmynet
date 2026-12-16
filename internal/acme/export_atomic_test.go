@@ -85,6 +85,95 @@ func TestExportCertificatePairedAtomicRollbackOnSecondRenameFailure(t *testing.T
 	assertOnlyExpectedExportFiles(t, outDir, []string{"fullchain.pem", "privkey.pem"})
 }
 
+func TestExportCertificateRecoversAndCleansLeftoverFilesFromMidRenameCrash(t *testing.T) {
+	exportRoot := t.TempDir()
+	certV1 := []byte("-----BEGIN CERTIFICATE-----\nCERT-V1\n-----END CERTIFICATE-----\n")
+	keyV1 := []byte("-----BEGIN PRIVATE KEY-----\nKEY-V1\n-----END PRIVATE KEY-----\n")
+	certV2 := []byte("-----BEGIN CERTIFICATE-----\nCERT-V2\n-----END CERTIFICATE-----\n")
+	keyV2 := []byte("-----BEGIN PRIVATE KEY-----\nKEY-V2\n-----END PRIVATE KEY-----\n")
+	certV3 := []byte("-----BEGIN CERTIFICATE-----\nCERT-V3\n-----END CERTIFICATE-----\n")
+	keyV3 := []byte("-----BEGIN PRIVATE KEY-----\nKEY-V3\n-----END PRIVATE KEY-----\n")
+
+	// 场景 1：模拟进程在两次 rename 之间崩溃：
+	// fullchain.pem 已被替换为 certV2，privkey.pem 仍是 keyV1，同时残留 .bak 和 privkey .tmp。
+	// 若下次导出在第二次 rename 时再次失败，也必须先恢复成一致的 (certV1, keyV1) 配对，绝不落成不匹配对。
+	dir := filepath.Join(exportRoot, "crash-between-renames")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string][]byte{
+		"fullchain.pem":               certV2,
+		"privkey.pem":                 keyV1,
+		".ohmynet-fullchain-1111.bak": certV1,
+		".ohmynet-privkey-1111.bak":   keyV1,
+		".ohmynet-privkey-1111.tmp":   keyV2,
+		"user-unrelated-readme.txt":   []byte("keep-me"),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	origRename := exportRenameFn
+	t.Cleanup(func() { exportRenameFn = origRename })
+	renameCalls := 0
+	exportRenameFn = func(oldpath, newpath string) error {
+		renameCalls++
+		if renameCalls == 2 {
+			return errors.New("fail second rename after crash recovery")
+		}
+		return os.Rename(oldpath, newpath)
+	}
+	if _, err := ExportCertificate(exportRoot, "crash-between-renames", certV3, keyV3); err == nil {
+		t.Fatal("expected ExportCertificate to fail on injected rename #2 error")
+	}
+
+	// 验证崩溃残留已被恢复为一致的 v1 配对、所有 .ohmynet-* 已清空、且非 .ohmynet-* 文件未被误删。
+	gotCert, _ := os.ReadFile(filepath.Join(dir, "fullchain.pem"))
+	gotKey, _ := os.ReadFile(filepath.Join(dir, "privkey.pem"))
+	if !bytes.Equal(gotCert, certV1) || !bytes.Equal(gotKey, keyV1) {
+		t.Fatalf("expected consistent v1 pair after crash recovery + rollback, got cert=%q key=%q", gotCert, gotKey)
+	}
+	assertOnlyExpectedExportFiles(t, dir, []string{"fullchain.pem", "privkey.pem", "user-unrelated-readme.txt"})
+
+	// 场景 2：正常重跑导出 v3 后，目录仅剩最新 (certV3, keyV3) 与用户文件，无任何残留。
+	exportRenameFn = origRename
+	if _, err := ExportCertificate(exportRoot, "crash-between-renames", certV3, keyV3); err != nil {
+		t.Fatalf("ExportCertificate v3 after recovery: %v", err)
+	}
+	gotCert, _ = os.ReadFile(filepath.Join(dir, "fullchain.pem"))
+	gotKey, _ = os.ReadFile(filepath.Join(dir, "privkey.pem"))
+	if !bytes.Equal(gotCert, certV3) || !bytes.Equal(gotKey, keyV3) {
+		t.Fatalf("expected v3 pair, got cert=%q key=%q", gotCert, gotKey)
+	}
+	assertOnlyExpectedExportFiles(t, dir, []string{"fullchain.pem", "privkey.pem", "user-unrelated-readme.txt"})
+
+	// 场景 3：两次 rename 都已完成、但进程在删除 .bak 前崩溃时，保留新配对并清理 .bak。
+	dirPost := filepath.Join(exportRoot, "crash-after-both-renames")
+	if err := os.MkdirAll(dirPost, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string][]byte{
+		"fullchain.pem":               certV2,
+		"privkey.pem":                 keyV2,
+		".ohmynet-fullchain-2222.bak": certV1,
+		".ohmynet-privkey-2222.bak":   keyV1,
+	} {
+		if err := os.WriteFile(filepath.Join(dirPost, name), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := recoverAndCleanLeftoverExportFiles(dirPost, filepath.Join(dirPost, "fullchain.pem"), filepath.Join(dirPost, "privkey.pem")); err != nil {
+		t.Fatalf("recoverAndCleanLeftoverExportFiles: %v", err)
+	}
+	gotCert, _ = os.ReadFile(filepath.Join(dirPost, "fullchain.pem"))
+	gotKey, _ = os.ReadFile(filepath.Join(dirPost, "privkey.pem"))
+	if !bytes.Equal(gotCert, certV2) || !bytes.Equal(gotKey, keyV2) {
+		t.Fatalf("expected v2 pair preserved when both renames already finished, got cert=%q key=%q", gotCert, gotKey)
+	}
+	assertOnlyExpectedExportFiles(t, dirPost, []string{"fullchain.pem", "privkey.pem"})
+}
+
 func assertOnlyExpectedExportFiles(t *testing.T, dir string, want []string) {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

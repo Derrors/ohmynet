@@ -565,6 +565,9 @@ func (s *Service) evaluateAndNotifyAfterProbe(ctx context.Context, probedPairs m
 	if err != nil {
 		return
 	}
+	if hook := s.afterEvalListTargetsHook; hook != nil {
+		hook()
+	}
 	frpServers := s.listFRPStatuses(ctx)
 	frpByID := make(map[string]FrpServerStatus, len(frpServers))
 	for _, fs := range frpServers {

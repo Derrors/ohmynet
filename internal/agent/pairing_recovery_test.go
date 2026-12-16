@@ -135,21 +135,78 @@ func TestResolveActiveTokenPendingErrorHandling(t *testing.T) {
 		}
 	})
 
-	t.Run("check_secret_references_returns_db_error", func(t *testing.T) {
-		errApp := pbtest.NewApp(t)
-		svc, err := NewService(ServiceConfig{App: errApp, NetMgr: netx.NewManager(netx.Config{}), Secrets: &errPendingSecretStore{}})
-		if err != nil {
-			t.Fatal(err)
+	t.Run("check_secret_references_returns_db_error_on_both_queries_and_blocks_secret_delete", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			dropTable string
+		}{
+			{name: "agents_query_error", dropTable: migrations.CollectionAgents},
+			{name: "agent_frps_configs_query_error", dropTable: migrations.CollectionAgentFRPSConfigs},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				errApp := pbtest.NewApp(t)
+				mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+					DataRootDir:    t.TempDir(),
+					UseExplicitEnv: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				secSvc, err := secret.NewService(errApp, mk, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				svc, err := NewService(ServiceConfig{App: errApp, NetMgr: netx.NewManager(netx.Config{}), Secrets: secSvc})
+				if err != nil {
+					t.Fatal(err)
+				}
+				secSvc.RegisterRefChecker(svc.CheckSecretReferences)
+
+				created, err := secSvc.Create(context.Background(), "admin", "127.0.0.1", secret.CreateInput{
+					Name:  "probe-ref-err-" + tc.name,
+					Kind:  secret.KindFRP,
+					Value: "super-secret-value",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// 仅破坏目标查询对应的表，确保两个查询分支各自独立触发并返回错误。
+				if _, err := errApp.DB().NewQuery("DROP TABLE " + tc.dropTable).Execute(); err != nil {
+					t.Fatalf("drop table %s: %v", tc.dropTable, err)
+				}
+
+				if _, err := svc.CheckSecretReferences(context.Background(), created.ID); err == nil {
+					t.Fatalf("expected CheckSecretReferences to fail when %s query fails", tc.dropTable)
+				}
+
+				// 经 secrets.Delete 端到端断言：引用检查出错时必须拒绝删除并保留原密钥记录。
+				if err := secSvc.Delete(context.Background(), "admin", "127.0.0.1", created.ID); err == nil {
+					t.Fatalf("expected secrets.Delete to be rejected when %s reference check fails", tc.dropTable)
+				}
+				if _, err := secSvc.Get(context.Background(), created.ID); err != nil {
+					t.Fatalf("secret record must remain intact after rejected delete: %v", err)
+				}
+			})
 		}
-		cfgCol, err := errApp.FindCollectionByNameOrId(migrations.CollectionAgentFRPSConfigs)
-		if err != nil {
-			t.Fatal(err)
+	})
+
+	t.Run("sanitize_secret_name_part_trims_before_fallback", func(t *testing.T) {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{"", "vps"},
+			{"   ", "vps"},
+			{"---", "vps"},
+			{"香港节点", "vps"},
+			{"-东京-01-", "01"},
+			{"My_VPS-01", "my_vps-01"},
 		}
-		if err := errApp.Delete(cfgCol); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := svc.CheckSecretReferences(context.Background(), "sec-any"); err == nil {
-			t.Fatal("expected CheckSecretReferences to return error when query fails")
+		for _, tc := range cases {
+			if got := sanitizeSecretNamePart(tc.in); got != tc.want {
+				t.Errorf("sanitizeSecretNamePart(%q) = %q, want %q", tc.in, got, tc.want)
+			}
 		}
 	})
 }

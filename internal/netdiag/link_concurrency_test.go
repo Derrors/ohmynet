@@ -146,6 +146,154 @@ func TestDeleteLinkTargetDuringInflightProbeLeavesNoOrphanSamplesOrResurrectedSt
 	}
 }
 
+func TestDeleteLinkTargetRequiresLinkEvalMuInBothCriticalWindows(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("window1_delete_between_existence_check_and_sample_insert", func(t *testing.T) {
+		svc, app := newInternalNetdiagTestService(t, nil, nil)
+		target, err := svc.CreateLinkTarget(ctx, "admin", "127.0.0.1", linkprobe.TargetSpec{
+			Name:        "window1-target",
+			Kind:        linkprobe.KindTCP,
+			Address:     "window1.example.com:443",
+			Region:      linkprobe.RegionIntl,
+			Paths:       []string{linkprobe.PathDirect},
+			Enabled:     true,
+			IntervalSec: 60,
+		})
+		if err != nil {
+			t.Fatalf("create target: %v", err)
+		}
+
+		deleteDone := make(chan error, 1)
+		var deleteSlippedIntoWindow atomic.Bool
+		var hookOnce sync.Once
+		svc.afterSampleExistsCheckHook = func(targetID string) {
+			if targetID != target.ID {
+				return
+			}
+			hookOnce.Do(func() {
+				go func() {
+					deleteDone <- svc.DeleteLinkTarget(ctx, "admin", "127.0.0.1", target.ID)
+				}()
+				// 若 DeleteLinkTarget 未持 linkEvalMu，将在此窗口内完成删除，随后本协程写入孤儿样本。
+				select {
+				case err := <-deleteDone:
+					deleteSlippedIntoWindow.Store(true)
+					deleteDone <- err
+				case <-time.After(80 * time.Millisecond):
+				}
+			})
+		}
+
+		if _, err := svc.insertLinkSampleIfTargetExists(linkprobe.ProbeResult{
+			TargetID:  target.ID,
+			Path:      linkprobe.PathDirect,
+			At:        time.Now().UTC(),
+			OK:        true,
+			TotalMs:   12,
+			ConnectMs: 8,
+		}); err != nil {
+			t.Fatalf("insertLinkSampleIfTargetExists: %v", err)
+		}
+
+		select {
+		case delErr := <-deleteDone:
+			if delErr != nil {
+				t.Fatalf("DeleteLinkTarget failed: %v", delErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("DeleteLinkTarget did not complete")
+		}
+
+		if deleteSlippedIntoWindow.Load() {
+			t.Error("DeleteLinkTarget bypassed linkEvalMu during existence-check -> sample-insert window")
+		}
+		var sampleCount int
+		if err := app.DB().NewQuery("SELECT COUNT(*) FROM link_probe_samples WHERE target = {:id}").
+			Bind(map[string]any{"id": target.ID}).Row(&sampleCount); err != nil {
+			t.Fatalf("count samples: %v", err)
+		}
+		if sampleCount != 0 {
+			t.Fatalf("expected 0 orphan samples for deleted target, got %d", sampleCount)
+		}
+	})
+
+	t.Run("window2_delete_between_eval_target_fetch_and_debounce_write", func(t *testing.T) {
+		svc, _ := newInternalNetdiagTestService(t, nil, nil)
+		cfg := DefaultSettings()
+		cfg.Link = &LinkSettings{
+			Enabled:      true,
+			WindowRounds: 5,
+		}
+		if _, _, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", cfg); err != nil {
+			t.Fatalf("enable link probe: %v", err)
+		}
+
+		target, err := svc.CreateLinkTarget(ctx, "admin", "127.0.0.1", linkprobe.TargetSpec{
+			Name:        "window2-target",
+			Kind:        linkprobe.KindTCP,
+			Address:     "window2.example.com:443",
+			Region:      linkprobe.RegionIntl,
+			Paths:       []string{linkprobe.PathDirect},
+			Enabled:     true,
+			IntervalSec: 60,
+		})
+		if err != nil {
+			t.Fatalf("create target: %v", err)
+		}
+		if err := svc.InsertLinkSample(linkprobe.ProbeResult{
+			TargetID:  target.ID,
+			Path:      linkprobe.PathDirect,
+			At:        time.Now().UTC(),
+			OK:        true,
+			TotalMs:   12,
+			ConnectMs: 8,
+		}); err != nil {
+			t.Fatalf("insert sample: %v", err)
+		}
+
+		deleteDone := make(chan error, 1)
+		var deleteSlippedIntoWindow atomic.Bool
+		var hookOnce sync.Once
+		svc.afterEvalListTargetsHook = func() {
+			hookOnce.Do(func() {
+				go func() {
+					deleteDone <- svc.DeleteLinkTarget(ctx, "admin", "127.0.0.1", target.ID)
+				}()
+				// 若 DeleteLinkTarget 未持 linkEvalMu，将在此窗口内删除目标并清空去抖状态，随后 evaluate 写回并令其复活。
+				select {
+				case err := <-deleteDone:
+					deleteSlippedIntoWindow.Store(true)
+					deleteDone <- err
+				case <-time.After(80 * time.Millisecond):
+				}
+			})
+		}
+
+		key := linkStateKey(target.ID, linkprobe.PathDirect)
+		svc.evaluateAndNotifyAfterProbe(ctx, map[string]bool{key: true})
+
+		select {
+		case delErr := <-deleteDone:
+			if delErr != nil {
+				t.Fatalf("DeleteLinkTarget failed: %v", delErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("DeleteLinkTarget did not complete")
+		}
+
+		if deleteSlippedIntoWindow.Load() {
+			t.Error("DeleteLinkTarget bypassed linkEvalMu during evaluate target-fetch -> debounce-write window")
+		}
+		svc.linkMu.Lock()
+		st := svc.loadLinkPersistedStateLocked()
+		svc.linkMu.Unlock()
+		if _, exists := st.Paths[key]; exists {
+			t.Fatalf("deleted target debounce state resurrected in persisted state: %+v", st.Paths[key])
+		}
+	})
+}
+
 func TestConcurrentCreateLinkTargetRespectsMaxCapAndDedup(t *testing.T) {
 	ctx := context.Background()
 	svc, _ := newInternalNetdiagTestService(t, nil, nil)

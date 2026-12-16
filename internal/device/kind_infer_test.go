@@ -112,6 +112,48 @@ func TestInferDiscoveredKindRulesAndFalsePositiveFixes(t *testing.T) {
 			want:     KindHost,
 		},
 		{
+			name:     "true_positive_nas01_numeric_suffix_is_host",
+			ip:       "192.168.1.52",
+			hostname: "nas01",
+			want:     KindHost,
+		},
+		{
+			name:     "true_positive_pve1_numeric_suffix_is_host",
+			ip:       "192.168.1.53",
+			hostname: "pve1",
+			want:     KindHost,
+		},
+		{
+			name:     "true_positive_server2_numeric_suffix_is_host",
+			ip:       "192.168.1.54",
+			hostname: "server2",
+			want:     KindHost,
+		},
+		{
+			name:     "true_positive_omv01_numeric_suffix_is_host",
+			ip:       "192.168.1.55",
+			hostname: "omv01",
+			want:     KindHost,
+		},
+		{
+			name:     "non_numeric_suffix_nasty_not_host",
+			ip:       "192.168.1.56",
+			hostname: "nasty-box",
+			want:     "",
+		},
+		{
+			name:     "non_numeric_suffix_serverside_not_host",
+			ip:       "192.168.1.57",
+			hostname: "serverside-app",
+			want:     "",
+		},
+		{
+			name:     "client_keyword_with_numeric_suffix_overrides_host_keyword",
+			ip:       "192.168.1.58",
+			hostname: "watch1-nas01",
+			want:     "",
+		},
+		{
 			name:     "true_positive_gateway_is_router",
 			ip:       "192.168.1.1",
 			hostname: "openwrt",
@@ -146,17 +188,19 @@ func TestApplyObservationsNeverReclassifiesONTBoundDeviceAsRouter(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// 创建一个已绑定为光猫（kind=ont 且 kind_source=auto、confirmed=false）的设备，
-	// 随后向其 MAC/IP 投递默认网关与 SSDP IGD 观测，断言绝不被改判为 router。
-	ontRec := core.NewRecord(devCol)
-	ontRec.Set("name", "Home ONT")
-	ontRec.Set("kind", KindONT)
-	ontRec.Set("kind_source", KindSourceAuto)
-	ontRec.Set("source", SourceDiscovered)
-	ontRec.Set("confirmed", false)
-	ontRec.Set("mac", "00:00:5e:00:53:99")
-	ontRec.Set("ips", []string{"192.168.1.1"})
-	if err := app.Save(ontRec); err != nil {
+	// 场景 1：已绑定光猫适配器（adapter="zte-ont-web"），但 kind 仍为 client（且 kind_source=auto、confirmed=false），
+	// 向其 MAC 投递另一网关 IP 与 SSDP IGD 观测（使 ontIPSet 不重合，专门验证 isONTBoundRecord 读取 adapter 字段的保护），
+	// 断言绝不被自动改判为 router。
+	ontClientRec := core.NewRecord(devCol)
+	ontClientRec.Set("name", "Bound ONT Client")
+	ontClientRec.Set("kind", KindClient)
+	ontClientRec.Set("kind_source", KindSourceAuto)
+	ontClientRec.Set("source", SourceDiscovered)
+	ontClientRec.Set("confirmed", false)
+	ontClientRec.Set("adapter", "zte-ont-web")
+	ontClientRec.Set("mac", "00:00:5e:00:53:99")
+	ontClientRec.Set("ips", []string{"192.168.1.1"})
+	if err := app.Save(ontClientRec); err != nil {
 		t.Fatal(err)
 	}
 
@@ -164,25 +208,44 @@ func TestApplyObservationsNeverReclassifiesONTBoundDeviceAsRouter(t *testing.T) 
 	_, err = svc.ApplyObservations(context.Background(), []ObservationInput{
 		{
 			MAC:        "00:00:5e:00:53:99",
-			IP:         "192.168.1.1",
+			IP:         "192.168.1.254",
 			Source:     ObsSourceSSDP,
 			Hostname:   "Gateway-IGD",
 			Detail:     map[string]any{"deviceType": "urn:schemas-upnp-org:device:InternetGatewayDevice:1"},
 			ObservedAt: now,
 		},
+		// 场景 2：全新 MAC 出现在已绑定光猫的 IP（192.168.1.1）上，并同时触发默认网关 + SSDP IGD 信号，
+		// 断言新建设备不会因 ontIPSet 保护缺失而被自动判为 router。
+		{
+			MAC:        "00:00:5e:00:53:9a",
+			IP:         "192.168.1.1",
+			Source:     ObsSourceSSDP,
+			Hostname:   "ONT-Gateway-IGD",
+			Detail:     map[string]any{"deviceType": "urn:schemas-upnp-org:device:InternetGatewayDevice:1"},
+			ObservedAt: now,
+		},
 	}, MergeOptions{
 		Now:        now,
-		GatewayIPs: []string{"192.168.1.1"},
+		GatewayIPs: []string{"192.168.1.1", "192.168.1.254"},
 	})
 	if err != nil {
 		t.Fatalf("ApplyObservations: %v", err)
 	}
-	reloaded, err := app.FindRecordById(migrations.CollectionDevices, ontRec.Id)
+
+	reloaded, err := app.FindRecordById(migrations.CollectionDevices, ontClientRec.Id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.GetString("kind") != KindONT {
-		t.Fatalf("ONT-bound device must stay kind=%q, got %q", KindONT, reloaded.GetString("kind"))
+	if reloaded.GetString("kind") != KindClient {
+		t.Fatalf("ONT-bound record (adapter=zte-ont-web, kind=client) must not be reclassified as router, got %q", reloaded.GetString("kind"))
+	}
+
+	newMACRec, err := app.FindFirstRecordByData(migrations.CollectionDevices, "mac", "00:00:5e:00:53:9a")
+	if err != nil {
+		t.Fatalf("expected newly observed MAC on ONT IP to be saved: %v", err)
+	}
+	if newMACRec.GetString("kind") != KindClient {
+		t.Fatalf("new MAC observed on ONT-bound IP must stay kind=%q, got %q", KindClient, newMACRec.GetString("kind"))
 	}
 }
 

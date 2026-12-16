@@ -341,6 +341,9 @@ func (s *Service) insertLinkSampleIfTargetExists(res linkprobe.ProbeResult) (boo
 	if _, err := s.app.FindRecordById(migrations.CollectionLinkProbeTargets, res.TargetID); err != nil {
 		return false, nil
 	}
+	if hook := s.afterSampleExistsCheckHook; hook != nil {
+		hook(res.TargetID)
+	}
 	if err := s.InsertLinkSample(res); err != nil {
 		return false, err
 	}

@@ -1248,7 +1248,7 @@ func isONTBoundRecord(rec *core.Record) bool {
 	if strings.TrimSpace(rec.GetString("kind")) == KindONT {
 		return true
 	}
-	if strings.TrimSpace(rec.GetString("adapter_type")) != "" {
+	if strings.TrimSpace(rec.GetString("adapter")) != "" {
 		return true
 	}
 	return decodeStoredAdapterConfig(rec) != nil
@@ -1379,7 +1379,7 @@ func hasHostnameToken(hostname string, targets ...string) bool {
 	tokens := splitAlnumTokens(hostname)
 	for _, tok := range tokens {
 		for _, target := range targets {
-			if tok == target {
+			if tok == target || (len(tok) > len(target) && strings.HasPrefix(tok, target) && isAllASCIIZeroToNine(tok[len(target):])) {
 				return true
 			}
 		}

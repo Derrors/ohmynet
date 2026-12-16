@@ -114,7 +114,7 @@ sudo systemctl restart ohmynet.service
 
 ### 1.6 ACME 证书文件导出目录授权（可选，`OHMYNET_CERT_EXPORT_ROOT`）
 
-若需要将 ACME 签发/续签的证书同步导出到本机目录供外部程序读取，可在 `/etc/ohmynet/ohmynet.env`（Docker 部署则在 `docker-compose.yml` 环境变量中）设置 `OHMYNET_CERT_EXPORT_ROOT=/path/to/export-root`（不设置时文件导出默认关闭）。证书配置中的 `export_dir` 必须为相对路径（禁止绝对路径、`..` 与符号链接逃逸），导出后在该子目录下固定成对原子替换为 `fullchain.pem` 与 `privkey.pem`（权限 `0600`），任一步失败自动恢复原配对并做目录 `fsync`。
+若需要将 ACME 签发/续签的证书同步导出到本机目录供外部程序读取，可在 `/etc/ohmynet/ohmynet.env`（Docker 部署则在 `docker-compose.yml` 环境变量中）设置 `OHMYNET_CERT_EXPORT_ROOT=/path/to/export-root`（不设置时文件导出默认关闭）。证书配置中的 `export_dir` 必须为相对路径（禁止绝对路径、`..` 与符号链接逃逸），导出后在该子目录下固定成对原子替换为 `fullchain.pem` 与 `privkey.pem`（权限 `0600`），任一步失败自动恢复原配对并做目录 `fsync`；若进程在两次替换之间异常中断遗留 `.ohmynet-*.bak`/`.tmp` 残留文件，下次导出开始时会自动恢复一致配对并清理残留。
 
 在 systemd `ProtectSystem=strict` 加固下，除设置 `OHMYNET_CERT_EXPORT_ROOT` 外，还需为导出根目录放行写路径并授予 `ohmynet` 用户读写权限：
 

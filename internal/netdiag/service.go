@@ -94,22 +94,24 @@ type Service struct {
 	candidateCheckMu sync.Mutex // S3: 全局互斥，防止两次候选端口检查同时监听互相误报 skipped_in_use
 
 	// M6a 链路诊断探测、调度、去抖状态、frp 只读关联与通知。
-	linkProber      linkprobe.Prober
-	linkDepsMu      sync.RWMutex
-	frpStatusReader FrpStatusReader
-	notifier        notify.Notifier
-	linkMu          sync.Mutex
-	linkEvalMu      sync.Mutex
-	linkTargetMu    sync.Mutex
-	linkSem         chan struct{}
-	linkWake        chan struct{}
-	linkSchedTick   time.Duration
-	linkJitterFn    func() float64
-	linkLastProbeAt map[string]time.Time
-	linkNextRunAt   map[string]time.Time
-	linkInflight    map[string]bool
-	linkLastMaintAt time.Time
-	linkLastAggHour time.Time
+	linkProber                 linkprobe.Prober
+	linkDepsMu                 sync.RWMutex
+	frpStatusReader            FrpStatusReader
+	notifier                   notify.Notifier
+	linkMu                     sync.Mutex
+	linkEvalMu                 sync.Mutex
+	linkTargetMu               sync.Mutex
+	linkSem                    chan struct{}
+	linkWake                   chan struct{}
+	linkSchedTick              time.Duration
+	linkJitterFn               func() float64
+	linkLastProbeAt            map[string]time.Time
+	linkNextRunAt              map[string]time.Time
+	linkInflight               map[string]bool
+	linkLastMaintAt            time.Time
+	linkLastAggHour            time.Time
+	afterSampleExistsCheckHook func(targetID string) // 仅供同包并发测试注入 DeleteLinkTarget 窗口
+	afterEvalListTargetsHook   func()                // 仅供同包并发测试注入 DeleteLinkTarget 窗口
 }
 
 // ServiceConfig 配置 netdiag Service。

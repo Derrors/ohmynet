@@ -480,10 +480,11 @@ func sanitizeSecretNamePart(s string) string {
 			break
 		}
 	}
-	if b.Len() == 0 {
+	trimmed := strings.Trim(b.String(), "-")
+	if trimmed == "" {
 		return "vps"
 	}
-	return strings.Trim(b.String(), "-")
+	return trimmed
 }
 
 func shortRandHex(nBytes int) string {

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/device/adapter"
@@ -57,6 +58,7 @@ type Config struct {
 	CaptureDir           string                         // 可选本地脱敏抓取目录（仅本地开发通过环境变量开启，默认关闭，qa.md A1 #3）
 	MaxSessionRequests   int                            // 可选单次会话请求上限（仅允许收紧，不可超过安全默认上限）
 	Logger               *slog.Logger                   // 用于 S8 登出失败 debug 日志与脱敏端点统计日志
+	PreviousState        string                         // 上一次轮询的持久化状态（如 "ok"）；未变更的常规成功轮询记 Debug，状态变化或失败记 Info
 	Clock                func() time.Time
 	randomNumFn          func() (string, error) // 仅用于包内确定性单测；生产默认使用 crypto/rand
 	allowLoopbackForTest bool
@@ -64,7 +66,9 @@ type Config struct {
 
 // Adapter 实现 zte-ont-web 光猫只读适配器（满足 Adapter / WANStatusReader / OpticalStatusReader / UptimeReader / ONTSnapshotReader）。
 type Adapter struct {
-	cfg Config
+	cfg        Config
+	stateMu    sync.Mutex
+	lastResult string
 }
 
 // NewAdapter 创建中兴光猫只读适配器。
@@ -83,7 +87,10 @@ func NewAdapter(cfg Config) (*Adapter, error) {
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
-	return &Adapter{cfg: cfg}, nil
+	return &Adapter{
+		cfg:        cfg,
+		lastResult: strings.ToLower(strings.TrimSpace(cfg.PreviousState)),
+	}, nil
 }
 
 // Name 返回适配器稳定标识符。
@@ -201,7 +208,21 @@ func (a *Adapter) ReadSnapshot(ctx context.Context) (snap *adapter.ONTSnapshot, 
 		if snap != nil && snap.LoginPath != "" {
 			lp = snap.LoginPath
 		}
-		a.cfg.Logger.Info("zte-ont session finished",
+		a.stateMu.Lock()
+		prevResult := a.lastResult
+		a.lastResult = resTag
+		a.stateMu.Unlock()
+
+		// 常规连续成功且固件/登录入口未变化时记 Debug，避免每 5 分钟产生噪音日志；
+		// 首次成功、状态切换或失败时记 Info，便于运维定位。
+		unchangedSuccess := resTag == "ok" && prevResult == "ok" &&
+			(strings.TrimSpace(a.cfg.FirmwareFamily) == "" || fam == strings.ToLower(strings.TrimSpace(a.cfg.FirmwareFamily))) &&
+			(strings.TrimSpace(a.cfg.LoginPath) == "" || lp == strings.TrimSpace(a.cfg.LoginPath))
+		logFn := a.cfg.Logger.Info
+		if unchangedSuccess {
+			logFn = a.cfg.Logger.Debug
+		}
+		logFn("zte-ont session finished",
 			"result", resTag,
 			"firmware_family", fam,
 			"login_path", lp,

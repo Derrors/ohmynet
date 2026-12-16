@@ -14,7 +14,7 @@ const (
 	agentFRPSRollbackSecretDesc = "Restored by agent frps rollback"
 )
 
-var agentFRPSSystemSecretNamePattern = regexp.MustCompile(`^agent-[a-z0-9_-]+-frps-token-[0-9a-f]+$`)
+var agentFRPSSystemSecretNamePattern = regexp.MustCompile(`^agent-[a-z0-9_-]*-frps-token-[0-9a-f]+$`)
 
 func init() {
 	m.Register(upSecretSystemOwnerAndTunnelOwnedBy, downSecretSystemOwnerAndTunnelOwnedBy)

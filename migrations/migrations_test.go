@@ -1471,14 +1471,18 @@ func TestMigration19SecretSystemOwnerAndTunnelOwnedBy(t *testing.T) {
 	tok1 := makeSecret("agent-tok-1", "agent", "")
 	tok2 := makeSecret("agent-tok-2", "agent", "")
 	tok3 := makeSecret("agent-tok-3", "agent", "")
+	tok4 := makeSecret("agent-tok-4", "agent", "")
 	ag1 := makeAgent("vps-one", tok1.Id)
 	ag2 := makeAgent("vps-two", tok2.Id)
 	ag3 := makeAgent("vps-three", tok3.Id)
+	ag4 := makeAgent("香港节点", tok4.Id)
 
 	// 命中用例 1：revert 描述 + 匹配命名 + 仅被 ag1 的 auth_token 引用
 	hitRevert := makeSecret("agent-vps-one-frps-token-a1b2c3d4", "frp", "Restored by agent frps snapshot revert")
 	// 命中用例 2：rollback 描述 + 匹配命名 + 仅被 ag1 的 applied_auth_token 引用
 	hitRollback := makeSecret("agent-vps-one-frps-token-deadbeef", "frp", "Restored by agent frps rollback")
+	// 命中用例 3：旧版本非 ASCII 节点名生成的 agent--frps-token-<hex> + 精确描述 + 单 agent 引用
+	hitLegacyEmptyPart := makeSecret("agent--frps-token-cafe1234", "frp", "Restored by agent frps rollback")
 	// 不命中 1：名称不符
 	missName := makeSecret("user-custom-frp-token", "frp", "Restored by agent frps rollback")
 	// 不命中 2：description 不精确匹配
@@ -1500,6 +1504,7 @@ func TestMigration19SecretSystemOwnerAndTunnelOwnedBy(t *testing.T) {
 	saveCfg(ag1.Id, hitRevert.Id, hitRollback.Id)
 	saveCfg(ag2.Id, missShared.Id, missName.Id)
 	saveCfg(ag3.Id, missDesc.Id, missShared.Id)
+	saveCfg(ag4.Id, hitLegacyEmptyPart.Id, "")
 
 	// 重新执行迁移 1700000019。
 	if _, err := runner.Up(); err != nil {
@@ -1514,6 +1519,7 @@ func TestMigration19SecretSystemOwnerAndTunnelOwnedBy(t *testing.T) {
 	}{
 		{"hit_revert_auth_token", hitRevert.Id, "agent:" + ag1.Id},
 		{"hit_rollback_applied_auth_token", hitRollback.Id, "agent:" + ag1.Id},
+		{"hit_legacy_non_ascii_empty_part", hitLegacyEmptyPart.Id, "agent:" + ag4.Id},
 		{"miss_wrong_name", missName.Id, ""},
 		{"miss_wrong_desc", missDesc.Id, ""},
 		{"miss_unreferenced", missUnref.Id, ""},

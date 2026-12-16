@@ -573,9 +573,6 @@ export function FRPPage() {
                             {t("tunnel.agentCAChangedBadge")}
                           </Badge>
                         )}
-                        {srv.owned_by && (
-                          <OwnedByBadge ownedBy={srv.owned_by} />
-                        )}
                       </div>
                       <CardDescription className="font-mono text-xs">
                         {srv.server_addr}:{srv.server_port}
@@ -673,7 +670,6 @@ export function FRPPage() {
                             variant="outline"
                             size="sm"
                             className="text-destructive hover:text-destructive"
-                            disabled={Boolean(srv.owned_by)}
                             onClick={() => setDeletingServer(srv)}
                             title={t("common.delete")}
                           >
@@ -1208,7 +1204,6 @@ export function FRPPage() {
                                   type="button"
                                   variant="ghost"
                                   size="sm"
-                                  disabled={Boolean(v.owned_by)}
                                   onClick={() => {
                                     setEditingVisitor(v);
                                     setVisitorDialogOpen(true);
@@ -1221,7 +1216,6 @@ export function FRPPage() {
                                   variant="ghost"
                                   size="sm"
                                   className="text-destructive hover:text-destructive"
-                                  disabled={Boolean(v.owned_by)}
                                   onClick={() => setDeletingVisitor(v)}
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
