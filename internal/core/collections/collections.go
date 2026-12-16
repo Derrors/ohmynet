@@ -78,6 +78,8 @@ const (
 	CollectionProxyImports = "proxy_imports"
 	// CollectionProxyDeviceSubscriptions 存储按设备生成的 mihomo 订阅配置与令牌哈希。
 	CollectionProxyDeviceSubscriptions = "proxy_device_subscriptions"
+	// CollectionProxyInstanceSettings 存储与 mihomo 实例一对一的代理接管设置与已部署状态。
+	CollectionProxyInstanceSettings = "proxy_instance_settings"
 
 	// CollectionDevices 存储家庭网络设备清单。
 	CollectionDevices = "devices"

@@ -114,7 +114,86 @@ func (f *recordingFS) AtomicWritePreserveMode(path string, data []byte, mode os.
 	return f.SyncDir(filepath.Dir(path))
 }
 
+type fakeProxyStateBridge struct {
+	mu      sync.Mutex
+	states  map[string]managed.ProxyInstanceState
+	getErr  error
+	advErr  error
+	saveErr error
+}
+
+func newFakeProxyStateBridge() *fakeProxyStateBridge {
+	return &fakeProxyStateBridge{
+		states: make(map[string]managed.ProxyInstanceState),
+	}
+}
+
+func (f *fakeProxyStateBridge) setState(instanceID string, st managed.ProxyInstanceState) {
+	f.mu.Lock()
+	f.states[instanceID] = st
+	f.mu.Unlock()
+}
+
+func (f *fakeProxyStateBridge) getState(instanceID string) managed.ProxyInstanceState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.states[instanceID]
+}
+
+func (f *fakeProxyStateBridge) GetProxyState(_ context.Context, instanceID string) (managed.ProxyInstanceState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.getErr != nil {
+		return managed.ProxyInstanceState{}, f.getErr
+	}
+	st, ok := f.states[instanceID]
+	if !ok {
+		return managed.ProxyInstanceState{ProxyMode: "off"}, nil
+	}
+	return st, nil
+}
+
+func (f *fakeProxyStateBridge) AdvanceProxyApplySHA(_ context.Context, instanceID, expectedBeforeSHA, afterSHA string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.advErr != nil {
+		return f.advErr
+	}
+	st := f.states[instanceID]
+	if st.ProxyMode == "full" && expectedBeforeSHA != "" && st.LastApplySHA256 == expectedBeforeSHA {
+		st.LastApplySHA256 = afterSHA
+		f.states[instanceID] = st
+	}
+	return nil
+}
+
+func (f *fakeProxyStateBridge) SaveProxyFullApplyState(_ context.Context, instanceID, _ string, afterSHA string, nextState *managed.ProxyApplyState) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.saveErr != nil {
+		return f.saveErr
+	}
+	st := f.states[instanceID]
+	if st.ProxyMode != "full" {
+		return nil
+	}
+	st.LastApplySHA256 = afterSHA
+	if nextState != nil {
+		merged := *nextState
+		merged.DeployedRef = st.LastApplyState.DeployedRef
+		merged.DeployedAt = st.LastApplyState.DeployedAt
+		st.LastApplyState = merged
+	}
+	f.states[instanceID] = st
+	return nil
+}
+
 func setupProxyManagedTestEnv(t *testing.T, ctrlHandler http.Handler) (*core.BaseApp, *managed.Service, *snapshot.Service, string, string, *httptest.Server) {
+	app, svc, snapSvc, _, instID, cfgPath, srv := setupProxyManagedTestEnvWithState(t, ctrlHandler)
+	return app, svc, snapSvc, instID, cfgPath, srv
+}
+
+func setupProxyManagedTestEnvWithState(t *testing.T, ctrlHandler http.Handler) (*core.BaseApp, *managed.Service, *snapshot.Service, *fakeProxyStateBridge, string, string, *httptest.Server) {
 	t.Helper()
 	rootDir := t.TempDir()
 	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
@@ -158,11 +237,13 @@ func setupProxyManagedTestEnv(t *testing.T, ctrlHandler http.Handler) (*core.Bas
 	inst.Set("secret", secMeta.ID)
 	inst.Set("config_path", cfgPath)
 	inst.Set("manage_config", true)
-	inst.Set("proxy_mode", "full")
 	inst.Set("enabled", true)
 	if err := app.Save(inst); err != nil {
 		t.Fatal(err)
 	}
+
+	proxyState := newFakeProxyStateBridge()
+	proxyState.setState(inst.Id, managed.ProxyInstanceState{ProxyMode: "full"})
 
 	svc, err := managed.NewService(managed.ServiceConfig{
 		App:        app,
@@ -170,11 +251,12 @@ func setupProxyManagedTestEnv(t *testing.T, ctrlHandler http.Handler) (*core.Bas
 		Secrets:    secSvc,
 		Snapshots:  snapSvc,
 		Reconciler: recExec,
+		ProxyState: proxyState,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return app, svc, snapSvc, inst.Id, cfgPath, srv
+	return app, svc, snapSvc, proxyState, inst.Id, cfgPath, srv
 }
 
 func TestProxyFullMultiFileOrderFsyncObsoleteCleanupAndRollbackFaults(t *testing.T) {
@@ -231,12 +313,12 @@ func TestProxyFullMultiFileOrderFsyncObsoleteCleanupAndRollbackFaults(t *testing
 		}
 	})
 
-	app, svc, _, instID, cfgPath, _ := setupProxyManagedTestEnv(t, handler)
+	_, svc, _, proxyState, instID, cfgPath, _ := setupProxyManagedTestEnvWithState(t, handler)
 	provDir := filepath.Join(filepath.Dir(cfgPath), managed.ManagedProvidersDirName)
 	if err := os.MkdirAll(provDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	// 预先放一个旧的（曾由 ohmynet 写入的）obsolete.yaml、一个用户自行放置的 user-custom.yaml（M9：不得删除）和一个保留并更新的文件。
+	// 预先放一个旧的（曾由 ohmynet 写入的）obsolete.yaml、一个用户自行放置的 user-custom.yaml（不得删除）和一个保留并更新的文件。
 	obsoletePath := filepath.Join(provDir, "obsolete.yaml")
 	if err := os.WriteFile(obsoletePath, []byte("proxies:\n  - {name: Obs}\n"), 0o640); err != nil {
 		t.Fatal(err)
@@ -250,15 +332,13 @@ func TestProxyFullMultiFileOrderFsyncObsoleteCleanupAndRollbackFaults(t *testing
 		t.Fatal(err)
 	}
 	// 登记上次由 ohmynet 写入的托管清单（仅包含 obsolete.yaml 和 src1.yaml，不含 user-custom.yaml）。
-	if instSeed, err := app.FindRecordById(collections.CollectionMihomoInstances, instID); err == nil {
-		instSeed.Set("last_proxy_apply_state", managed.ProxyApplyState{
+	proxyState.setState(instID, managed.ProxyInstanceState{
+		ProxyMode: "full",
+		LastApplyState: managed.ProxyApplyState{
 			ManagedProviderFiles: []string{"obsolete.yaml", "src1.yaml"},
 			ProviderNodeCounts:   map[string]int{"obsolete.yaml": 1, "src1.yaml": 1},
-		})
-		if err := app.Save(instSeed); err != nil {
-			t.Fatal(err)
-		}
-	}
+		},
+	})
 
 	rfs := &recordingFS{failOnWrite: map[string]error{}}
 	svc.SetFileSystem(rfs)
@@ -322,10 +402,9 @@ func TestProxyFullMultiFileOrderFsyncObsoleteCleanupAndRollbackFaults(t *testing
 		t.Fatalf("expected obsolete.yaml and original config.yaml saved in encrypted bundle snapshot, got err=%v bundle=%+v", err, bundle)
 	}
 
-	// 核对 last_proxy_apply_sha256 已更新。
-	instRec, _ := app.FindRecordById(collections.CollectionMihomoInstances, instID)
-	if instRec.GetString("last_proxy_apply_sha256") != managed.SHA256Hex(newCfg) {
-		t.Fatalf("expected last_proxy_apply_sha256 updated")
+	// 核对代理已部署哈希已通过 ProxyStateBridge 更新。
+	if got := proxyState.getState(instID).LastApplySHA256; got != managed.SHA256Hex(newCfg) {
+		t.Fatalf("expected proxy last_apply_sha256 updated, got %q want %q", got, managed.SHA256Hex(newCfg))
 	}
 
 	// 2. 注入第 2 个 provider 文件写盘失败 -> 断言第 1 个被改的 provider 恢复原样，新建的 provider 被删，config.yaml 保持原样！

@@ -238,6 +238,7 @@ func setupManagedTestEnv(t *testing.T, manageConfig bool) *managedTestEnv {
 		Snapshots:  snapSvc,
 		Audit:      auditSvc,
 		Reconciler: rec,
+		ProxyState: newFakeProxyStateBridge(),
 	})
 	if err != nil {
 		t.Fatal(err)

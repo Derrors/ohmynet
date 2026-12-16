@@ -14,6 +14,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/notify"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
@@ -22,14 +23,15 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// AutoApplyCheckResult 描述 D6 订阅自动应用的三个条件检查结论。
+// AutoApplyCheckResult 描述订阅自动应用的条件检查结论。
 type AutoApplyCheckResult struct {
-	Enabled  bool     `json:"enabled"`
-	Eligible bool     `json:"eligible"`
-	Applied  bool     `json:"applied"`
-	Reason   string   `json:"reason,omitempty"`
-	PlanID   string   `json:"plan_id,omitempty"`
-	Warnings []string `json:"warnings,omitempty"`
+	Enabled      bool                    `json:"enabled"`
+	Eligible     bool                    `json:"eligible"`
+	Applied      bool                    `json:"applied"`
+	Reason       string                  `json:"reason,omitempty"`
+	PlanID       string                  `json:"plan_id,omitempty"`
+	Warnings     []string                `json:"warnings,omitempty"`
+	WarningCodes []reconcile.StepWarning `json:"warning_codes,omitempty"`
 }
 
 // RefreshResult 描述单次订阅源刷新的结果（凭据不出现在任何字段中）。
@@ -307,10 +309,10 @@ func (s *Service) recordRefreshFailure(
 	}
 
 	var autoApply *AutoApplyCheckResult
-	if inst, iErr := s.findInstance(srcRec.GetString("instance")); iErr == nil {
-		if inst.GetBool("auto_apply_subscriptions") || normalizeProxyMode(inst.GetString("proxy_mode")) == ProxyModeFull {
+	if instSettings, sErr := s.getInstanceSettings(s.app, srcRec.GetString("instance")); sErr == nil {
+		if instSettings.AutoApplySubscriptions || instSettings.ProxyMode == ProxyModeFull {
 			autoApply = &AutoApplyCheckResult{
-				Enabled:  inst.GetBool("auto_apply_subscriptions"),
+				Enabled:  instSettings.AutoApplySubscriptions,
 				Eligible: false,
 				Applied:  false,
 				Reason:   "subscription refresh failed; previous snapshot retained: " + errMsg,
@@ -343,19 +345,23 @@ func (s *Service) evaluateAndMaybeAutoApplySubscriptionLocked(
 	instanceID, sourceID, sourceName string,
 	prevNodeCount, newNodeCount int,
 ) *AutoApplyCheckResult {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil
 	}
-	enabled := inst.GetBool("auto_apply_subscriptions")
+	instSettings, err := s.getInstanceSettings(s.app, inst.ID)
+	if err != nil {
+		return nil
+	}
+	enabled := instSettings.AutoApplySubscriptions
 	out := &AutoApplyCheckResult{Enabled: enabled}
 
-	if normalizeProxyMode(inst.GetString("proxy_mode")) != ProxyModeFull || !inst.GetBool("manage_config") || s.mihomoConfig == nil {
+	if instSettings.ProxyMode != ProxyModeFull || !inst.ManageConfig || s.mihomoConfig == nil {
 		out.Reason = "instance is not in full proxy mode"
 		return out
 	}
 
-	pending, err := s.buildPendingApplyPlanLocked(ctx, inst.Id)
+	pending, err := s.buildPendingApplyPlanLocked(ctx, inst.ID)
 	if err != nil {
 		out.Reason = fmt.Sprintf("preview plan failed: %v", err)
 		return out
@@ -365,12 +371,12 @@ func (s *Service) evaluateAndMaybeAutoApplySubscriptionLocked(
 		return out
 	}
 
-	// B4：基于「上次 Apply 时各 provider 文件的节点数」对 Plan 中每一个发生变化的 provider 文件执行 D6 判定：
+	// 基于「上次 Apply 时各 provider 文件的节点数」对 Plan 中每一个发生变化的 provider 文件执行自动应用判定：
 	//   - 任何变化 provider 节点数为 0、变化超 50%、新建无基线或被删除，整个 Plan 都不得自动应用；
 	//   - 防止连续刷新绕过 50% 阈值，也防止把另一来源被拦下的 0 节点快照捎带自动写入。
-	lastApplyState := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+	lastApplyState := instSettings.LastApplyState
 	eligible, reason := checkD6PlanAllProviders(
-		inst.GetString("last_proxy_apply_sha256"),
+		instSettings.LastApplySHA256,
 		pending.beforeConfigSHA,
 		pending.afterConfigSHA,
 		pending.preview.Summary.Sources,
@@ -392,7 +398,7 @@ func (s *Service) evaluateAndMaybeAutoApplySubscriptionLocked(
 		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "proxy.auto_apply.skipped",
-			Target: inst.Id,
+			Target: inst.ID,
 			Result: audit.ResultOK,
 			Detail: map[string]any{
 				"source_id":       sourceID,
@@ -407,7 +413,7 @@ func (s *Service) evaluateAndMaybeAutoApplySubscriptionLocked(
 		return out
 	}
 
-	// 三个条件全部满足 -> 经由 mihomo_config Reconciler 自动 Apply，写审计与快照（D6）。
+	// 三个条件全部满足 -> 经由 mihomo_config Reconciler 自动 Apply，写审计与快照。
 	baseForSource := lastApplyState.ProviderNodeCounts[sourceID+".yaml"]
 	applySpec := pending.toConfigApplySpec(
 		fmt.Sprintf("auto apply subscription update (%s: %d -> %d nodes)", sourceName, baseForSource, newNodeCount),
@@ -420,25 +426,27 @@ func (s *Service) evaluateAndMaybeAutoApplySubscriptionLocked(
 			"auto_applied":       true,
 		},
 	)
-	if _, applyErr := s.mihomoConfig.ExecuteProxyFull(ctx, audit.SystemActor(ModuleName), "127.0.0.1", applySpec); applyErr != nil {
+	execRes, applyErr := s.mihomoConfig.ExecuteProxyFull(ctx, audit.SystemActor(ModuleName), "127.0.0.1", applySpec)
+	if applyErr != nil {
 		s.storePendingPlan(pending)
 		out.Applied = false
 		out.Reason = fmt.Sprintf("auto apply execution failed: %v", applyErr)
 		return out
 	}
+	out.WarningCodes = collectReconcileStepWarningCodes(execRes)
 	if s.secrets != nil {
-		if _, saveErr := s.saveDeployedArtifactLocked(ctx, audit.SystemActor(ModuleName), "127.0.0.1", inst.Id, "subscription_auto_apply", pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil {
+		if _, saveErr := s.saveDeployedArtifactLocked(ctx, audit.SystemActor(ModuleName), "127.0.0.1", inst.ID, "subscription_auto_apply", pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil {
 			if s.logger != nil {
-				s.logger.Warn("failed to persist deployed artifact after subscription auto-apply", "instance_id", inst.Id, "error", saveErr)
+				s.logger.Warn("failed to persist deployed artifact after subscription auto-apply", "instance_id", inst.ID, "error", saveErr)
 			}
 			out.Warnings = append(out.Warnings, fmt.Sprintf("订阅已自动应用，但已部署记录保存失败（旧引用已清空，后续拉取将按哈希补建）：%v", saveErr))
 		}
 	}
-	s.markInstanceApplied(inst.Id)
+	s.markInstanceApplied(inst.ID)
 	out.Applied = true
 	out.Reason = "auto-applied subscription update"
-	if len(out.Warnings) > 0 {
-		out.Reason = "auto-applied subscription update (warning: deployed artifact save failed; cleared stale ref for hash backfill)"
+	if len(out.Warnings) > 0 || len(out.WarningCodes) > 0 {
+		out.Reason = "auto-applied subscription update (warning: deployed state save failed; re-preview and apply to refresh baseline)"
 	}
 	return out
 }

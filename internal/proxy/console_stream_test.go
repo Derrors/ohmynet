@@ -58,18 +58,18 @@ func newConsoleServiceWithUserLookup(t *testing.T) (core.App, *proxy.Service, *s
 	inst.Set("name", "console-stream-inst")
 	inst.Set("controller_url", "http://127.0.0.1:9090")
 	inst.Set("enabled", true)
-	inst.Set("proxy_mode", proxy.ProxyModeOff)
 	if err := app.Save(inst); err != nil {
 		t.Fatalf("save instance: %v", err)
 	}
 
 	stub := &stubRuntimeConsole{}
 	svc, err := proxy.NewService(proxy.ServiceConfig{
-		App:            app,
-		MasterKey:      mk,
-		Secrets:        secretSvc,
-		Audit:          auditSvc,
-		RuntimeConsole: stub,
+		App:             app,
+		MasterKey:       mk,
+		Secrets:         secretSvc,
+		Audit:           auditSvc,
+		MihomoInstances: newTestMihomoService(t, app),
+		RuntimeConsole:  stub,
 		UserLookup: func(userID string) (string, bool) {
 			rec, err := app.FindRecordById(collections.CollectionUsers, userID)
 			if err != nil || rec == nil {

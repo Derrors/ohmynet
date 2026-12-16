@@ -47,8 +47,6 @@ const SAMPLE_INSTANCES: MihomoInstanceDTO[] = [
     reload_path: "/root/.config/mihomo/config.yaml",
     manage_config: true,
     auto_apply_owned: true,
-    proxy_mode: "full",
-    auto_apply_subscriptions: false,
     collect_traffic: true,
     enabled: true,
     created: "2026-12-11T08:00:00Z",

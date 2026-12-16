@@ -30,6 +30,7 @@ import {
   type ConfigSnapshotSummary,
   type PreviewResponse,
 } from "@/lib/proxy-api";
+import { formatM3aWarning, type WarningItem } from "@/lib/m3a-api";
 import { MIHOMO_INSTANCES_QUERY_KEY } from "@/lib/mihomo-queries";
 import { useProxyContext } from "./proxy-context";
 import {
@@ -69,7 +70,9 @@ export function ProxyTakeoverPage() {
 
   const [stripForbidden, setStripForbidden] = useState(false);
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
-  const [applyWarnings, setApplyWarnings] = useState<string[]>([]);
+  const [applyWarnings, setApplyWarnings] = useState<
+    Array<WarningItem | string>
+  >([]);
   const [fullFileTargetSnap, setFullFileTargetSnap] =
     useState<ConfigSnapshotSummary | null>(null);
   const [fullFileConfirmed, setFullFileConfirmed] = useState(false);
@@ -186,7 +189,16 @@ export function ProxyTakeoverPage() {
     mutationFn: (planId: string) => applyProxyPlan(instanceId, planId),
     onSuccess: (res) => {
       setPreview(null);
-      const warns = res.warnings ?? [];
+      const structuredWarnings: WarningItem[] =
+        (res.warning_codes?.length ?? 0) > 0
+          ? res.warning_codes!
+          : (res.reconcile_result?.steps ?? []).flatMap(
+              (s) => s.warning_codes ?? [],
+            );
+      const warns: Array<WarningItem | string> = [
+        ...structuredWarnings,
+        ...(res.warnings ?? []),
+      ];
       setApplyWarnings(warns);
       invalidateAll();
       if (warns.length > 0) {
@@ -588,7 +600,7 @@ export function ProxyTakeoverPage() {
               </div>
               <ul className="list-disc list-inside space-y-1 text-xs text-amber-900 dark:text-amber-200">
                 {applyWarnings.map((w, idx) => (
-                  <li key={idx}>{w}</li>
+                  <li key={idx}>{formatM3aWarning(t, w)}</li>
                 ))}
               </ul>
             </div>

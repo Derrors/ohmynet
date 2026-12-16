@@ -5,24 +5,34 @@ import (
 	"os"
 	"testing"
 
-	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/proxy"
 )
 
-// 审阅探针：经 mihomo 实例 API 绕过 auto_apply_subscriptions 需要 full 的约束；改 config_path 后仍保持 full。
+// 审阅探针：关闭 manage_config 时同事务复位 proxy_mode 与 auto_apply_subscriptions；改 config_path 后同事务复位并使导入失效。
 func TestZZReviewInstanceUpdateBypass(t *testing.T) {
 	t.Parallel()
 	e := zzSetupFull(t)
-	f, tr := false, true
+	autoOn := true
+	if _, err := e.svcs.Proxy.ApplyInstanceSettings(e.ctx, "admin1", "192.0.2.1", e.instID, proxy.InstanceSettingsInput{
+		AutoApplySubscriptions: &autoOn,
+	}); err != nil {
+		t.Fatalf("enable auto_apply_subscriptions: %v", err)
+	}
+	f := false
 	_, err := e.svcs.Mihomo.UpdateInstance(e.ctx, "admin1", "192.0.2.1", e.instID, mihomo.InstanceInput{
-		Name: "zz", ManageConfig: &f, AutoApplySubscriptions: &tr,
+		Name: "zz", ManageConfig: &f,
 	})
-	r, _ := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
-	t.Logf("err=%v manage_config=%v proxy_mode=%q auto_apply_subscriptions=%v", err, r.GetBool("manage_config"), r.GetString("proxy_mode"), r.GetBool("auto_apply_subscriptions"))
-	if err == nil && r.GetBool("auto_apply_subscriptions") && r.GetString("proxy_mode") != "full" {
-		t.Errorf("invariant broken: auto_apply_subscriptions=true while proxy_mode=%q", r.GetString("proxy_mode"))
+	if err != nil {
+		t.Fatalf("UpdateInstance(manage_config=false): %v", err)
+	}
+	st, stErr := e.svcs.Proxy.GetInstanceStatus(e.ctx, e.instID)
+	if stErr != nil {
+		t.Fatalf("GetInstanceStatus: %v", stErr)
+	}
+	if st.ManageConfig || st.ProxyMode != proxy.ProxyModeOff || st.AutoApplySubscriptions {
+		t.Errorf("expected manage_config=false, proxy_mode=off, auto_apply_subscriptions=false; got %+v", st)
 	}
 }
 
@@ -34,18 +44,19 @@ func TestZZReviewConfigPathChangeKeepsFull(t *testing.T) {
 	_, err := e.svcs.Mihomo.UpdateInstance(e.ctx, "admin1", "192.0.2.1", e.instID, mihomo.InstanceInput{
 		Name: "zz", ConfigPath: mihomo.OptionalString{Set: true, Value: newPath},
 	})
-	r, _ := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
-	t.Logf("err=%v proxy_mode after config_path change=%q", err, r.GetString("proxy_mode"))
 	if err != nil {
 		t.Fatalf("unexpected UpdateInstance error: %v", err)
 	}
-	if r.GetString("proxy_mode") != "off" || r.GetBool("auto_apply_subscriptions") {
-		t.Errorf("M4 #2: expected proxy_mode=off and auto_apply_subscriptions=false after config_path change, got mode=%q auto=%v",
-			r.GetString("proxy_mode"), r.GetBool("auto_apply_subscriptions"))
+	st, stErr := e.svcs.Proxy.GetInstanceStatus(e.ctx, e.instID)
+	if stErr != nil {
+		t.Fatalf("GetInstanceStatus: %v", stErr)
+	}
+	if st.ProxyMode != proxy.ProxyModeOff || st.AutoApplySubscriptions || st.LastProxyApplySHA256 != "" {
+		t.Errorf("expected proxy_mode=off, auto_apply_subscriptions=false and cleared last_apply_sha256 after config_path change, got %+v", st)
 	}
 	// 清除导入有效性后，不重新导入不得直接切回 full 模式。
 	if _, swErr := e.svcs.Proxy.SwitchProxyMode(e.ctx, "admin1", "192.0.2.1", e.instID, proxy.ProxyModeFull); !errors.Is(swErr, proxy.ErrImportRequired) {
-		t.Errorf("M4 #2: expected ErrImportRequired after config_path change, got: %v", swErr)
+		t.Errorf("expected ErrImportRequired after config_path change, got: %v", swErr)
 	}
 }
 

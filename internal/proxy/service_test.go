@@ -24,6 +24,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 
@@ -65,10 +66,21 @@ func (n *recordingNotifier) Count() int {
 	return len(n.events)
 }
 
+func newTestMihomoService(t *testing.T, app core.App) *mihomo.Service {
+	t.Helper()
+	svc, err := mihomo.NewService(mihomo.ServiceConfig{App: app})
+	if err != nil {
+		t.Fatalf("new test mihomo service: %v", err)
+	}
+	t.Cleanup(svc.Stop)
+	return svc
+}
+
 // stubConfigBridge 轻量模拟 MihomoConfigBridge（用于隔离单元测试，不导入 internal/mihomo/managed）。
 type stubConfigBridge struct {
 	mu             sync.Mutex
 	app            core.App
+	proxySvc       *proxy.Service
 	configPath     string
 	providerDir    string
 	snapshots      []proxy.ConfigSnapshotSummary
@@ -229,8 +241,7 @@ func (b *stubConfigBridge) ExecuteProxyFull(_ context.Context, _ string, _ strin
 	if err := os.WriteFile(b.configPath, spec.NewConfigBytes, 0o640); err != nil {
 		return nil, err
 	}
-	if inst, err := b.app.FindRecordById(collections.CollectionMihomoInstances, spec.InstanceID); err == nil {
-		inst.Set("last_proxy_apply_sha256", b.shaHex(spec.NewConfigBytes))
+	if b.proxySvc != nil {
 		managedFiles := make([]string, 0, len(spec.DesiredProviderFiles))
 		nodeCounts := make(map[string]int, len(spec.DesiredProviderFiles))
 		for fn, data := range spec.DesiredProviderFiles {
@@ -239,11 +250,10 @@ func (b *stubConfigBridge) ExecuteProxyFull(_ context.Context, _ string, _ strin
 				nodeCounts[fn] = len(parsed.Nodes)
 			}
 		}
-		inst.Set("last_proxy_apply_state", proxy.ProxyApplyState{
+		_ = b.proxySvc.SaveProxyFullApplyState(context.Background(), spec.InstanceID, spec.ExpectedConfigSHA256, b.shaHex(spec.NewConfigBytes), &proxy.ProxyApplyState{
 			ManagedProviderFiles: managedFiles,
 			ProviderNodeCounts:   nodeCounts,
 		})
-		_ = b.app.Save(inst)
 	}
 	b.applyCount++
 	return &reconcile.Result{PlanID: spec.PlanID, Success: true}, nil
@@ -330,13 +340,12 @@ func newTestProxyHarness(t *testing.T, initialConfigYAML string) *testProxyHarne
 	inst.Set("controller_url", "http://127.0.0.1:9090")
 	inst.Set("config_path", cfgPath)
 	inst.Set("manage_config", true)
-	inst.Set("proxy_mode", "off")
-	inst.Set("auto_apply_subscriptions", false)
 	inst.Set("enabled", true)
 	if err := app.Save(inst); err != nil {
 		t.Fatal(err)
 	}
 
+	mihomoSvc := newTestMihomoService(t, app)
 	bridge := &stubConfigBridge{
 		app:         app,
 		configPath:  cfgPath,
@@ -355,14 +364,15 @@ func newTestProxyHarness(t *testing.T, initialConfigYAML string) *testProxyHarne
 		curTime:    time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC),
 	}
 	svc, err := proxy.NewService(proxy.ServiceConfig{
-		App:          app,
-		MasterKey:    mk,
-		NetMgr:       netMgr,
-		Secrets:      secretSvc,
-		Audit:        auditSvc,
-		MihomoConfig: bridge,
-		Notifier:     notifier,
-		Logger:       logger,
+		App:             app,
+		MasterKey:       mk,
+		NetMgr:          netMgr,
+		Secrets:         secretSvc,
+		Audit:           auditSvc,
+		MihomoInstances: mihomoSvc,
+		MihomoConfig:    bridge,
+		Notifier:        notifier,
+		Logger:          logger,
 		Now: func() time.Time {
 			h.nowMu.Lock()
 			defer h.nowMu.Unlock()
@@ -372,6 +382,11 @@ func newTestProxyHarness(t *testing.T, initialConfigYAML string) *testProxyHarne
 	if err != nil {
 		t.Fatal(err)
 	}
+	bridge.proxySvc = svc
+	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
+		OnInstanceUpdatedInTx: svc.OnMihomoInstanceUpdatedInTx,
+		OnInstanceChanged:     svc.OnMihomoInstanceChanged,
+	})
 	secretSvc.RegisterRefChecker(svc.FindSecretReferences)
 	h.svc = svc
 	return h
@@ -414,7 +429,8 @@ rules:
 		t.Fatalf("expected ErrImportRequired before import, got: %v", err)
 	}
 	// off 模式下禁止开启 auto_apply_subscriptions
-	if _, err := h.svc.UpdateInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, true); !errors.Is(err, proxy.ErrReadOnlyMode) {
+	autoTrue := true
+	if _, err := h.svc.ApplyInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.InstanceSettingsInput{AutoApplySubscriptions: &autoTrue}); !errors.Is(err, proxy.ErrReadOnlyMode) {
 		t.Fatalf("expected ErrReadOnlyMode for auto_apply_subscriptions in off mode, got: %v", err)
 	}
 
@@ -438,7 +454,7 @@ rules:
 	if st.AutoApplySubscriptions {
 		t.Fatalf("auto_apply_subscriptions must default to false (D6)")
 	}
-	st, err = h.svc.UpdateInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, true)
+	st, err = h.svc.ApplyInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.InstanceSettingsInput{AutoApplySubscriptions: &autoTrue})
 	if err != nil || !st.AutoApplySubscriptions {
 		t.Fatalf("expected auto_apply_subscriptions=true, got err=%v st=%+v", err, st)
 	}
@@ -660,7 +676,8 @@ rules:
 	if _, err := h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, p11.PlanID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.svc.UpdateInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, true); err != nil {
+	autoOn := true
+	if _, err := h.svc.ApplyInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.InstanceSettingsInput{AutoApplySubscriptions: &autoOn}); err != nil {
 		t.Fatal(err)
 	}
 	baseApplies = h.bridge.applyCount

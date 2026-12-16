@@ -162,7 +162,8 @@ func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 		t.Fatalf("ApplyPlan init: %v", err)
 	}
 	// 开启 auto_apply_subscriptions 与 auto_apply_owned。
-	if _, err := e.svcs.Proxy.UpdateInstanceSettings(e.ctx, "admin1", "192.0.2.1", e.instID, true); err != nil {
+	autoOn := true
+	if _, err := e.svcs.Proxy.ApplyInstanceSettings(e.ctx, "admin1", "192.0.2.1", e.instID, proxy.InstanceSettingsInput{AutoApplySubscriptions: &autoOn}); err != nil {
 		t.Fatalf("enable auto_apply_subscriptions: %v", err)
 	}
 	instRec, _ := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
@@ -188,8 +189,7 @@ func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 
 	assertClearedAndAudited := func(pathName string, prevAudits int) {
 		t.Helper()
-		instNow, _ := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
-		if ref := proxyApplyStateDeployedRef(instNow); ref != "" {
+		if ref := proxyApplyStateDeployedRef(e.app, e.instID); ref != "" {
 			t.Fatalf("%s: expected deployed_ref cleared on save failure, still got %q", pathName, ref)
 		}
 		if got := countAuditByAction(t, e.svcs, "proxy.deployed_artifact.save_failed"); got <= prevAudits {
@@ -331,14 +331,14 @@ func TestM4bM3DeployedArtifactInterleavingCASGuard(t *testing.T) {
 			t.Errorf("write c2 in hook: %v", wErr)
 			return
 		}
-		instNow, fErr := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
+		settingsNow, fErr := e.app.FindFirstRecordByData(collections.CollectionProxyInstanceSettings, "instance", e.instID)
 		if fErr != nil {
-			t.Errorf("find inst in hook: %v", fErr)
+			t.Errorf("find settings in hook: %v", fErr)
 			return
 		}
-		instNow.Set("last_proxy_apply_sha256", managed.SHA256Hex(c2Bytes))
-		if sErr := e.app.Save(instNow); sErr != nil {
-			t.Errorf("save inst sha in hook: %v", sErr)
+		settingsNow.Set("last_apply_sha256", managed.SHA256Hex(c2Bytes))
+		if sErr := e.app.Save(settingsNow); sErr != nil {
+			t.Errorf("save settings sha in hook: %v", sErr)
 		}
 	})
 	defer e.svcs.Proxy.SetBeforeSaveDeployedHookForTest(nil)
@@ -348,14 +348,13 @@ func TestM4bM3DeployedArtifactInterleavingCASGuard(t *testing.T) {
 		t.Fatalf("ApplyPlan: err=%v res=%+v", err, res)
 	}
 	if !hookFired.Load() {
-		t.Fatalf("expected M3 interleaving hook to fire")
+		t.Fatalf("expected interleaving hook to fire")
 	}
 	if len(res.Warnings) == 0 {
-		t.Fatalf("M3: expected warning when CAS rejected stale C1 deployed artifact")
+		t.Fatalf("expected warning when CAS rejected stale C1 deployed artifact")
 	}
-	instAfter, _ := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
-	if ref := proxyApplyStateDeployedRef(instAfter); ref != "" {
-		t.Fatalf("M3: expected deployed_ref cleared on CAS mismatch, got %q", ref)
+	if ref := proxyApplyStateDeployedRef(e.app, e.instID); ref != "" {
+		t.Fatalf("expected deployed_ref cleared on CAS mismatch, got %q", ref)
 	}
 
 	// /sub 应通过哈希补建返回 C2，而非旧的 C1！
@@ -410,7 +409,6 @@ rules:
 	inst2.Set("config_path", cfgPath2)
 	inst2.Set("reload_path", cfgPath2)
 	inst2.Set("manage_config", true)
-	inst2.Set("proxy_mode", "off")
 	inst2.Set("enabled", true)
 	if err := e.app.Save(inst2); err != nil {
 		t.Fatal(err)

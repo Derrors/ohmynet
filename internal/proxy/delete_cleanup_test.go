@@ -54,12 +54,13 @@ func TestOnAfterDeleteInstanceReportsFailureAuditsErrorAndRecoversOnStartup(t *t
 	secStore := &failingDeleteSecretStore{SecretStore: baseSecretSvc}
 
 	svc, err := proxy.NewService(proxy.ServiceConfig{
-		App:       app,
-		MasterKey: mk,
-		NetMgr:    newFakeProxyTestNetMgr(),
-		Secrets:   secStore,
-		Audit:     auditSvc,
-		Logger:    logger,
+		App:             app,
+		MasterKey:       mk,
+		NetMgr:          newFakeProxyTestNetMgr(),
+		Secrets:         secStore,
+		Audit:           auditSvc,
+		MihomoInstances: newTestMihomoService(t, app),
+		Logger:          logger,
 	})
 	if err != nil {
 		t.Fatal(err)

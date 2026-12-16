@@ -72,7 +72,6 @@ func zzSetupFull(t *testing.T) *zzEnv {
 	inst.Set("config_path", cfgPath)
 	inst.Set("reload_path", cfgPath)
 	inst.Set("manage_config", true)
-	inst.Set("proxy_mode", "off")
 	inst.Set("enabled", true)
 	if err := app.Save(inst); err != nil {
 		t.Fatal(err)

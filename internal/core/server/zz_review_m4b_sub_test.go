@@ -213,8 +213,7 @@ func TestZZReviewM4bDeployedArtifactSaveFailureServesStaleForever(t *testing.T) 
 func TestZZReviewM4bDeleteInstanceLeavesDeployedArtifactSecret(t *testing.T) {
 	t.Parallel()
 	e := zzSetupFull(t)
-	inst, _ := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
-	ref := proxyApplyStateDeployedRef(inst)
+	ref := proxyApplyStateDeployedRef(e.app, e.instID)
 	if ref == "" {
 		t.Fatal("expected deployed_ref after initial apply")
 	}
@@ -226,10 +225,14 @@ func TestZZReviewM4bDeleteInstanceLeavesDeployedArtifactSecret(t *testing.T) {
 	}
 }
 
-func proxyApplyStateDeployedRef(inst *core.Record) string {
+func proxyApplyStateDeployedRef(app core.App, instanceID string) string {
+	rec, err := app.FindFirstRecordByData(collections.CollectionProxyInstanceSettings, "instance", instanceID)
+	if err != nil || rec == nil {
+		return ""
+	}
 	var st struct {
 		DeployedRef string `json:"deployed_ref"`
 	}
-	_ = inst.UnmarshalJSONField("last_proxy_apply_state", &st)
+	_ = rec.UnmarshalJSONField("last_apply_state", &st)
 	return st.DeployedRef
 }

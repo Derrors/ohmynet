@@ -204,6 +204,67 @@ func (a *managedFullModeProxyBridge) OnManagedDirectRulesChanged(ctx context.Con
 	}, nil
 }
 
+// NewManagedProxyStateBridge 构造将 proxy.Service 适配为 managed.ProxyStateBridge 的桥接实例，
+// 供 mihomo 托管配置模块读写实例的代理接管模式与已部署状态。
+func NewManagedProxyStateBridge(svc *proxy.Service) managed.ProxyStateBridge {
+	return &managedProxyStateBridge{svc: svc}
+}
+
+type managedProxyStateBridge struct {
+	svc *proxy.Service
+}
+
+func (a *managedProxyStateBridge) GetProxyState(ctx context.Context, instanceID string) (managed.ProxyInstanceState, error) {
+	if a.svc == nil {
+		return managed.ProxyInstanceState{}, fmt.Errorf("%w: proxy service is nil", managed.ErrDependencyMissing)
+	}
+	st, err := a.svc.GetProxyInstanceState(ctx, instanceID)
+	if err != nil {
+		return managed.ProxyInstanceState{}, err
+	}
+	counts := make(map[string]int, len(st.LastApplyState.ProviderNodeCounts))
+	for k, v := range st.LastApplyState.ProviderNodeCounts {
+		counts[k] = v
+	}
+	return managed.ProxyInstanceState{
+		ProxyMode:       st.ProxyMode,
+		LastApplySHA256: st.LastApplySHA256,
+		LastApplyState: managed.ProxyApplyState{
+			ManagedProviderFiles: append([]string(nil), st.LastApplyState.ManagedProviderFiles...),
+			ProviderNodeCounts:   counts,
+			DeployedRef:          st.LastApplyState.DeployedRef,
+			DeployedAt:           st.LastApplyState.DeployedAt,
+		},
+	}, nil
+}
+
+func (a *managedProxyStateBridge) AdvanceProxyApplySHA(ctx context.Context, instanceID, expectedBeforeSHA, afterSHA string) error {
+	if a.svc == nil {
+		return fmt.Errorf("%w: proxy service is nil", managed.ErrDependencyMissing)
+	}
+	return a.svc.AdvanceProxyApplySHA(ctx, instanceID, expectedBeforeSHA, afterSHA)
+}
+
+func (a *managedProxyStateBridge) SaveProxyFullApplyState(ctx context.Context, instanceID, expectedBeforeSHA, afterSHA string, nextState *managed.ProxyApplyState) error {
+	if a.svc == nil {
+		return fmt.Errorf("%w: proxy service is nil", managed.ErrDependencyMissing)
+	}
+	var converted *proxy.ProxyApplyState
+	if nextState != nil {
+		counts := make(map[string]int, len(nextState.ProviderNodeCounts))
+		for k, v := range nextState.ProviderNodeCounts {
+			counts[k] = v
+		}
+		converted = &proxy.ProxyApplyState{
+			ManagedProviderFiles: append([]string(nil), nextState.ManagedProviderFiles...),
+			ProviderNodeCounts:   counts,
+			DeployedRef:          nextState.DeployedRef,
+			DeployedAt:           nextState.DeployedAt,
+		}
+	}
+	return a.svc.SaveProxyFullApplyState(ctx, instanceID, expectedBeforeSHA, afterSHA, converted)
+}
+
 // NewRuntimeConsoleBridge 构造将 mihomo 运行时客户端、LogHub 与 Hub 适配为 proxy.RuntimeConsoleBridge 的桥接实例。
 func NewRuntimeConsoleBridge(mihomoSvc *mihomo.Service, client *mihomoruntime.Client, logHub *mihomoruntime.LogHub, logger *slog.Logger) proxy.RuntimeConsoleBridge {
 	return &runtimeConsoleBridge{

@@ -1888,6 +1888,7 @@
       "selector_query_failed": "Failed to query proxy groups after reload; could not restore selector choices: {{error}}",
       "selector_option_missing": "Previous option \"{{option}}\" in proxy group \"{{group}}\" no longer exists after reload; left unchanged.",
       "selector_restore_failed": "Failed to restore proxy group \"{{group}}\" to \"{{option}}\": {{error}}",
+      "proxy_apply_state_save_failed": "Configuration was written and reloaded, but saving the deployed proxy state failed ({{error}}). Subsequent checks may report false external modifications or drift; check database health, then preview and apply again to refresh the baseline.",
       "verify_missing_direct_rules": "Direct rules missing from mihomo after reload: {{missing}} (for Docker deployments, ensure the config directory—not a single file—is bind-mounted).",
       "manual_rollback_read_failed": "Could not read config file for automatic rollback; restore manually from encrypted snapshot {{snapshot_id}} ({{error}}).",
       "manual_rollback_external_edit": "Config file was modified externally after write; refusing automatic overwrite. Restore manually from encrypted snapshot {{snapshot_id}}.",

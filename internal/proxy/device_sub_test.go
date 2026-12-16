@@ -481,9 +481,10 @@ func TestSubRateLimiterBoundedKeysAndInvalidInput(t *testing.T) {
 
 	// 未注入 NetMgr 时必须闭环拒绝（403），且不污染限速器。
 	noNetSvc, err := proxy.NewService(proxy.ServiceConfig{
-		App:       h.app,
-		MasterKey: h.masterKey,
-		Audit:     h.auditSvc,
+		App:             h.app,
+		MasterKey:       h.masterKey,
+		Audit:           h.auditSvc,
+		MihomoInstances: newTestMihomoService(t, h.app),
 	})
 	if err != nil {
 		t.Fatalf("new proxy service without netMgr: %v", err)

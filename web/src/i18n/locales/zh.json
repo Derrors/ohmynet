@@ -1888,6 +1888,7 @@
       "selector_query_failed": "重载后查询策略组状态失败，无法自动恢复策略组选择：{{error}}",
       "selector_option_missing": "策略组「{{group}}」原选项「{{option}}」在重载后已不存在，未恢复。",
       "selector_restore_failed": "恢复策略组「{{group}}」为「{{option}}」失败：{{error}}",
+      "proxy_apply_state_save_failed": "配置文件已写入并重载成功，但保存代理已部署状态失败（{{error}}）。后续检查可能误判外部修改或漂移，请检查数据库状态后重新生成预览并执行一次应用以刷新基线。",
       "verify_missing_direct_rules": "mihomo 重载后规则列表中缺少直连规则：{{missing}}（如采用容器部署，请检查是否错误使用了单文件挂载而非目录挂载）。",
       "manual_rollback_read_failed": "无法读取配置文件，请使用加密快照 {{snapshot_id}} 手动恢复（{{error}}）。",
       "manual_rollback_external_edit": "配置文件在写入后已被外部修改，拒绝自动覆盖，请使用加密快照 {{snapshot_id}} 手动恢复。",

@@ -98,7 +98,7 @@ type MihomoConfigBridge interface {
 	ListUnknownProviderFiles(ctx context.Context, instanceID string, desiredFiles map[string]bool) ([]string, error)
 }
 
-// ProxyApplyState 映射 mihomo_instances.last_proxy_apply_state 字段（B4 节点数基线 / M9 托管文件清单 / M4b A3 已部署记录引用）。
+// ProxyApplyState 持久化在 proxy_instance_settings.last_apply_state 字段中（节点数基线 / 托管文件清单 / 已部署记录引用）。
 type ProxyApplyState struct {
 	ManagedProviderFiles []string       `json:"managed_provider_files,omitempty"`
 	ProviderNodeCounts   map[string]int `json:"provider_node_counts,omitempty"`
@@ -108,17 +108,16 @@ type ProxyApplyState struct {
 
 // ServiceConfig 配置 proxy 模块服务。
 type ServiceConfig struct {
-	App            core.App
-	MasterKey      *secret.MasterKey
-	NetMgr         *netx.Manager
-	Secrets        SecretStore
-	Audit          audit.Recorder
-	MihomoConfig   MihomoConfigBridge
-	RuntimeConsole RuntimeConsoleBridge
-	UserLookup     func(userID string) (tokenKey string, ok bool)
-	DeviceLookup   func(ctx context.Context, deviceID string) (name string, exists bool, err error)
-	// ClearImportLayout 可选回调：在实例 config_path/reload_path 变更时清空实例的 proxy_import_layout（Wave 3 经 mihomo.Service 注入；为空时回退直接更新表）。
-	ClearImportLayout   func(instanceID string) error
+	App                 core.App
+	MasterKey           *secret.MasterKey
+	NetMgr              *netx.Manager
+	Secrets             SecretStore
+	Audit               audit.Recorder
+	MihomoInstances     MihomoInstanceReader
+	MihomoConfig        MihomoConfigBridge
+	RuntimeConsole      RuntimeConsoleBridge
+	UserLookup          func(userID string) (tokenKey string, ok bool)
+	DeviceLookup        func(ctx context.Context, deviceID string) (name string, exists bool, err error)
 	Notifier            notify.Notifier
 	Fetcher             *SubscriptionFetcher
 	PlaceholderKeywords []string
@@ -127,7 +126,7 @@ type ServiceConfig struct {
 	Now                 func() time.Time
 }
 
-// Service 管理 M4a/M4b 代理配置（订阅、快照、手动节点、策略组、规则、导入往返校验、预览、Apply、控制台与按设备订阅）。
+// Service 管理代理配置（订阅、快照、手动节点、策略组、规则、导入往返校验、预览、Apply、控制台与按设备订阅）。
 type Service struct {
 	app                 core.App
 	masterKey           *secret.MasterKey
@@ -135,10 +134,10 @@ type Service struct {
 	redactKey           []byte
 	secrets             SecretStore
 	audit               audit.Recorder
+	instances           MihomoInstanceReader
 	mihomoConfig        MihomoConfigBridge
 	runtimeConsole      RuntimeConsoleBridge
 	deviceLookup        func(ctx context.Context, deviceID string) (name string, exists bool, err error)
-	clearImportLayout   func(instanceID string) error
 	notifier            notify.Notifier
 	fetcher             *SubscriptionFetcher
 	placeholderKeywords []string
@@ -146,13 +145,16 @@ type Service struct {
 	planTTL             time.Duration
 	now                 func() time.Time
 
-	console                *consoleState
-	subLimit               *subFailRateLimiter
-	subLocalWarn           *netx.PeerWarnDeduper
-	subCache               *deviceSubCache
-	subPanic               func()              // 仅供 A4 内部单测注入 /sub/ handler panic 验证脱敏恢复
-	beforeSaveDeployedHook func(instID string) // 仅供 M3 内部单测注入 Apply 与自动应用交错同步点
-	beforeSubFetchUpdate   func(subID string)  // 仅供 B2 内部单测在拉取统计定向 UPDATE 前注入并发轮换/停用
+	console                      *consoleState
+	subLimit                     *subFailRateLimiter
+	subLocalWarn                 *netx.PeerWarnDeduper
+	subCache                     *deviceSubCache
+	subPanic                     func()              // 仅供内部单测注入 /sub/ handler panic 验证脱敏恢复
+	beforeSaveDeployedHook       func(instID string) // 仅供内部单测注入 Apply 与自动应用交错同步点
+	beforeSubFetchUpdate         func(subID string)  // 仅供内部单测在拉取统计定向 UPDATE 前注入并发轮换/停用
+	beforeApplySettingsTxHook    func(instID string) // 仅供并发测试在 ApplyInstanceSettings 持锁后进入事务前注入同步点
+	beforeAdvanceApplySHAHook    func(instID string) // 仅供并发测试在 AdvanceProxyApplySHA 进入事务前注入同步点
+	beforeSaveFullApplyStateHook func(instID string) // 仅供并发测试在 SaveProxyFullApplyState 进入事务前注入同步点
 
 	instLocksMu sync.Mutex
 	instLocks   map[string]*sync.Mutex
@@ -174,6 +176,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 	if cfg.MasterKey == nil || len(cfg.MasterKey.Bytes) != secret.MasterKeySize {
 		return nil, errors.New("proxy service requires valid master key")
+	}
+	if cfg.MihomoInstances == nil {
+		return nil, errors.New("proxy service requires mihomo instance reader")
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -202,10 +207,10 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		redactKey:           DeriveRedactHMACKey(cfg.MasterKey),
 		secrets:             cfg.Secrets,
 		audit:               cfg.Audit,
+		instances:           cfg.MihomoInstances,
 		mihomoConfig:        cfg.MihomoConfig,
 		runtimeConsole:      cfg.RuntimeConsole,
 		deviceLookup:        cfg.DeviceLookup,
-		clearImportLayout:   cfg.ClearImportLayout,
 		notifier:            notifier,
 		fetcher:             fetcher,
 		placeholderKeywords: append([]string(nil), cfg.PlaceholderKeywords...),
@@ -253,25 +258,29 @@ type InstanceProxyStatus struct {
 
 // GetInstanceStatus 查询实例当前的代理配置接管状态（只读）。
 func (s *Service) GetInstanceStatus(ctx context.Context, instanceID string) (*InstanceProxyStatus, error) {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	mode := normalizeProxyMode(inst.GetString("proxy_mode"))
-	speedtestURL := strings.TrimSpace(inst.GetString("speedtest_url"))
+	instSettings, err := s.getInstanceSettings(s.app, inst.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read proxy instance settings: %w", err)
+	}
+	mode := instSettings.ProxyMode
+	speedtestURL := instSettings.SpeedtestURL
 	effectiveSpeedtestURL := speedtestURL
 	if effectiveSpeedtestURL == "" {
 		effectiveSpeedtestURL = mihomo.DefaultSpeedtestURL
 	}
 	st := &InstanceProxyStatus{
-		InstanceID:             inst.Id,
-		InstanceName:           inst.GetString("name"),
-		ManageConfig:           inst.GetBool("manage_config"),
+		InstanceID:             inst.ID,
+		InstanceName:           inst.Name,
+		ManageConfig:           inst.ManageConfig,
 		ProxyMode:              mode,
-		AutoApplySubscriptions: inst.GetBool("auto_apply_subscriptions"),
+		AutoApplySubscriptions: instSettings.AutoApplySubscriptions,
 		SpeedtestURL:           speedtestURL,
 		EffectiveSpeedtestURL:  effectiveSpeedtestURL,
-		LastProxyApplySHA256:   strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")),
+		LastProxyApplySHA256:   instSettings.LastApplySHA256,
 	}
 
 	var (
@@ -281,23 +290,23 @@ func (s *Service) GetInstanceStatus(ctx context.Context, instanceID string) (*In
 		rps   []*core.Record
 		rules []*core.Record
 	)
-	if list, err := s.listSourceRecords(inst.Id); err == nil {
+	if list, err := s.listSourceRecords(inst.ID); err == nil {
 		srcs = list
 		st.Counts.Sources = len(list)
 	}
-	if list, err := s.listManualNodeRecords(inst.Id); err == nil {
+	if list, err := s.listManualNodeRecords(inst.ID); err == nil {
 		mns = list
 		st.Counts.ManualNodes = len(list)
 	}
-	if list, err := s.listGroupRecords(inst.Id); err == nil {
+	if list, err := s.listGroupRecords(inst.ID); err == nil {
 		grps = list
 		st.Counts.Groups = len(list)
 	}
-	if list, err := s.listRuleProviderRecords(inst.Id); err == nil {
+	if list, err := s.listRuleProviderRecords(inst.ID); err == nil {
 		rps = list
 		st.Counts.RuleProviders = len(list)
 	}
-	if list, err := s.listRuleRecords(inst.Id); err == nil {
+	if list, err := s.listRuleRecords(inst.ID); err == nil {
 		rules = list
 		st.Counts.Rules = len(list)
 	}
@@ -307,11 +316,11 @@ func (s *Service) GetInstanceStatus(ctx context.Context, instanceID string) (*In
 		readErr     error
 	)
 	if s.mihomoConfig != nil {
-		if mds, err := s.mihomoConfig.ListEnabledDirectRules(ctx, inst.Id); err == nil {
+		if mds, err := s.mihomoConfig.ListEnabledDirectRules(ctx, inst.ID); err == nil {
 			st.Counts.ManagedRules = len(mds)
 		}
 		if st.ManageConfig {
-			if curSHA, provSHAs, err := s.mihomoConfig.ReadConfigAndProviderSHAs(ctx, inst.Id); err == nil {
+			if curSHA, provSHAs, err := s.mihomoConfig.ReadConfigAndProviderSHAs(ctx, inst.ID); err == nil {
 				st.CurrentConfigSHA256 = curSHA
 				curProvSHAs = provSHAs
 				if st.LastProxyApplySHA256 != "" && curSHA != st.LastProxyApplySHA256 {
@@ -324,7 +333,7 @@ func (s *Service) GetInstanceStatus(ctx context.Context, instanceID string) (*In
 	}
 
 	importMatchesDisk := false
-	if latestImp, err := s.latestImportRecord(inst.Id); err == nil && latestImp != nil {
+	if latestImp, err := s.latestImportRecord(inst.ID); err == nil && latestImp != nil {
 		st.LatestImportID = latestImp.Id
 		st.LatestImportAt = latestImp.GetString("imported_at")
 		st.LatestRoundTripOK = latestImp.GetBool("round_trip_ok")
@@ -340,46 +349,49 @@ func (s *Service) GetInstanceStatus(ctx context.Context, instanceID string) (*In
 		if readErr != nil {
 			st.PendingError = readErr.Error()
 		} else {
-			st.HasPendingChanges = s.hasLightweightPendingChanges(inst, st, curProvSHAs, srcs, mns, grps, rps, rules)
+			st.HasPendingChanges = s.hasLightweightPendingChanges(inst, instSettings, st, curProvSHAs, srcs, mns, grps, rps, rules)
 		}
 	}
 	return st, nil
 }
 
-// SwitchProxyMode 切换实例的 proxy_mode（off <-> full，D3）。
-// 切换到 full 前强制校验：manage_config=true 且最近一次导入通过语义往返等价校验（round_trip_ok=true）。
+// SwitchProxyMode 切换实例的 proxy_mode（off <-> full）。
+// 切换到 full 前强制校验：manage_config=true、最近一次导入通过往返等价校验且磁盘 config.yaml 哈希未变化；
+// 实际写回在数据库事务内重读实例与设置并复核前置条件，防止覆盖并发实例更新触发的复位。
 func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, targetMode string) (*InstanceProxyStatus, error) {
 	mode := strings.ToLower(strings.TrimSpace(targetMode))
 	if mode != ProxyModeOff && mode != ProxyModeFull {
 		return nil, fmt.Errorf("%w: proxy_mode must be 'off' or 'full'", ErrInvalidInput)
 	}
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	lock := s.instanceLock(inst.Id)
+	lock := s.instanceLock(inst.ID)
 	lock.Lock()
-	inst, err = s.findInstance(inst.Id)
+
+	inst, err = s.getInstance(ctx, inst.ID)
 	if err != nil {
 		lock.Unlock()
 		return nil, err
 	}
-	prevMode := normalizeProxyMode(inst.GetString("proxy_mode"))
 
+	var curSHA string
 	if mode == ProxyModeFull {
-		if !inst.GetBool("manage_config") {
+		if !inst.ManageConfig {
 			lock.Unlock()
 			return nil, ErrManageConfigRequired
 		}
-		latestImp, err := s.latestImportRecord(inst.Id)
+		latestImp, err := s.latestImportRecord(inst.ID)
 		if err != nil || latestImp == nil || !latestImp.GetBool("round_trip_ok") {
 			lock.Unlock()
 			return nil, fmt.Errorf("%w: latest import must pass round-trip equivalence check before enabling full mode", ErrImportRequired)
 		}
-		// M4 #3：切换 full 模式前核对当前磁盘 config.yaml 哈希是否仍等于最近一次通过往返校验的导入哈希；
+		// 切换 full 模式前核对当前磁盘 config.yaml 哈希是否仍等于最近一次通过往返校验的导入哈希；
 		// 若导入后文件被改动过，必须重新导入并再次验证往返等价（返回 409）。
 		if s.mihomoConfig != nil {
-			curSHA, _, rErr := s.mihomoConfig.ReadConfigAndProviderSHAs(ctx, inst.Id)
+			var rErr error
+			curSHA, _, rErr = s.mihomoConfig.ReadConfigAndProviderSHAs(ctx, inst.ID)
 			if rErr != nil {
 				lock.Unlock()
 				return nil, fmt.Errorf("read current config before enabling full mode: %w", rErr)
@@ -389,147 +401,170 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 				lock.Unlock()
 				return nil, fmt.Errorf("%w: config file changed since last import (imported=%s, current=%s); please re-import before enabling full mode", ErrImportRequired, impSHA, curSHA)
 			}
-			if strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")) == "" {
-				inst.Set("last_proxy_apply_sha256", curSHA)
-			}
 		}
 	}
 
-	inst.Set("proxy_mode", mode)
-	var oldDeployedRef string
-	if mode == ProxyModeOff {
-		inst.Set("auto_apply_subscriptions", false)
-		// M10：切出 full 模式时清空 deployed_ref 并删除对应加密记录，避免后续重导再切回 full 下发旧记录。
-		st := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
-		if strings.TrimSpace(st.DeployedRef) != "" || st.DeployedAt != "" {
-			oldDeployedRef = strings.TrimSpace(st.DeployedRef)
-			st.DeployedRef = ""
-			st.DeployedAt = ""
-			inst.Set("last_proxy_apply_state", st)
+	var (
+		prevMode       string
+		oldDeployedRef string
+		instName       = inst.Name
+	)
+	if txErr := s.app.RunInTransaction(func(txApp core.App) error {
+		txInst, iErr := s.getInstanceInTx(ctx, txApp, inst.ID)
+		if iErr != nil {
+			return iErr
 		}
-	}
-	if err := s.app.Save(inst); err != nil {
+		instName = txInst.Name
+		if mode == ProxyModeFull {
+			if !txInst.ManageConfig {
+				return ErrManageConfigRequired
+			}
+			if strings.TrimSpace(txInst.ConfigPath) != strings.TrimSpace(inst.ConfigPath) ||
+				strings.TrimSpace(txInst.ReloadPath) != strings.TrimSpace(inst.ReloadPath) {
+				return fmt.Errorf("%w: instance config path changed; please re-import before enabling full mode", ErrImportRequired)
+			}
+			txImp, impErr := s.latestImportRecordInApp(txApp, txInst.ID)
+			if impErr != nil || txImp == nil || !txImp.GetBool("round_trip_ok") {
+				return fmt.Errorf("%w: latest import must pass round-trip equivalence check before enabling full mode", ErrImportRequired)
+			}
+			if curSHA != "" && strings.TrimSpace(txImp.GetString("source_sha256")) != curSHA {
+				return fmt.Errorf("%w: config file changed since last import; please re-import before enabling full mode", ErrImportRequired)
+			}
+		}
+
+		_, uErr := s.upsertInstanceSettingsInTx(txApp, txInst.ID, func(rec *core.Record, cur InstanceSettings) (bool, error) {
+			prevMode = cur.ProxyMode
+			rec.Set("proxy_mode", mode)
+			if mode == ProxyModeFull {
+				if curSHA != "" && cur.LastApplySHA256 == "" {
+					rec.Set("last_apply_sha256", curSHA)
+				}
+			} else {
+				rec.Set("auto_apply_subscriptions", false)
+				// 切出 full 模式时清空 deployed_ref 并由事务后清理对应加密记录，避免后续重导再切回 full 下发旧记录。
+				st := cur.LastApplyState
+				if strings.TrimSpace(st.DeployedRef) != "" || st.DeployedAt != "" {
+					oldDeployedRef = strings.TrimSpace(st.DeployedRef)
+					st.DeployedRef = ""
+					st.DeployedAt = ""
+					rec.Set("last_apply_state", st)
+				}
+			}
+			return true, nil
+		})
+		return uErr
+	}); txErr != nil {
 		lock.Unlock()
-		return nil, fmt.Errorf("update instance proxy_mode: %w", err)
+		return nil, txErr
 	}
+
 	if mode == ProxyModeOff {
 		if oldDeployedRef != "" && s.secrets != nil {
 			_ = s.secrets.Delete(ctx, actor, ip, oldDeployedRef)
 		}
-		if cleanErr := s.cleanupDeployedArtifactSecrets(ctx, actor, ip, inst.Id, ""); cleanErr != nil && s.logger != nil {
-			s.logger.Warn("failed to clean up proxy deployed artifact secrets on mode off", "instance_id", inst.Id, "error", cleanErr)
+		if cleanErr := s.cleanupDeployedArtifactSecrets(ctx, actor, ip, inst.ID, ""); cleanErr != nil && s.logger != nil {
+			s.logger.Warn("failed to clean up proxy deployed artifact secrets on mode off", "instance_id", inst.ID, "error", cleanErr)
 		}
-		s.invalidateDeviceSubCacheForInstance(inst.Id)
+		s.invalidateDeviceSubCacheForInstance(inst.ID)
 	} else {
-		s.clearInstanceDirty(inst.Id)
-		s.invalidateDeviceSubCacheForInstance(inst.Id)
+		s.clearInstanceDirty(inst.ID)
+		s.invalidateDeviceSubCacheForInstance(inst.ID)
 	}
 	lock.Unlock()
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.instance.mode",
-		Target: inst.Id,
+		Target: inst.ID,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
-			"instance_name": inst.GetString("name"),
+			"instance_name": instName,
 			"from":          prevMode,
 			"to":            mode,
 		},
 		IP: ip,
 	})
-	return s.GetInstanceStatus(ctx, inst.Id)
+	return s.GetInstanceStatus(ctx, inst.ID)
 }
 
-// InstanceSettingsInput 表示实例级代理设置的部分更新输入（M4a D6 + M4b A2）。
+// InstanceSettingsInput 表示实例级代理设置的部分更新输入。
 type InstanceSettingsInput struct {
 	AutoApplySubscriptions *bool   `json:"auto_apply_subscriptions,omitempty"`
 	SpeedtestURL           *string `json:"speedtest_url,omitempty"`
 }
 
-// UpdateInstanceSettings 更新实例级 auto_apply_subscriptions 设置（保留 M4a 既有签名兼容性）。
-func (s *Service) UpdateInstanceSettings(ctx context.Context, actor, ip, instanceID string, autoApplySubs bool) (*InstanceProxyStatus, error) {
-	return s.ApplyInstanceSettings(ctx, actor, ip, instanceID, InstanceSettingsInput{
-		AutoApplySubscriptions: &autoApplySubs,
-	})
-}
-
-// ApplyInstanceSettings 更新实例级代理设置（auto_apply_subscriptions 与 speedtest_url，M4b A2）。
+// ApplyInstanceSettings 更新实例级代理设置（auto_apply_subscriptions 与 speedtest_url）。
+// 整个读改写过程受 proxy 实例锁保护，并在数据库事务内重读实例与设置后写回，
+// 防止与并发设置更新、模式切换或 mihomo 实例更新复位发生丢更新或覆盖复位。
 func (s *Service) ApplyInstanceSettings(ctx context.Context, actor, ip, instanceID string, in InstanceSettingsInput) (*InstanceProxyStatus, error) {
-	inst, err := s.findInstance(instanceID)
-	if err != nil {
-		return nil, err
-	}
 	if in.AutoApplySubscriptions == nil && in.SpeedtestURL == nil {
 		return nil, fmt.Errorf("%w: at least one setting field is required", ErrInvalidInput)
 	}
-	detail := map[string]any{
-		"instance_name": inst.GetString("name"),
-	}
-	if in.AutoApplySubscriptions != nil {
-		autoApplySubs := *in.AutoApplySubscriptions
-		if autoApplySubs && normalizeProxyMode(inst.GetString("proxy_mode")) != ProxyModeFull {
-			return nil, fmt.Errorf("%w: auto_apply_subscriptions requires proxy_mode=full", ErrReadOnlyMode)
-		}
-		prev := inst.GetBool("auto_apply_subscriptions")
-		inst.Set("auto_apply_subscriptions", autoApplySubs)
-		detail["auto_apply_subscriptions"] = map[string]bool{"from": prev, "to": autoApplySubs}
-	}
+	var cleanURL string
 	if in.SpeedtestURL != nil {
-		cleanURL, vErr := mihomo.ValidateSpeedtestURL(*in.SpeedtestURL, true)
+		validated, vErr := mihomo.ValidateSpeedtestURL(*in.SpeedtestURL, true)
 		if vErr != nil {
 			return nil, fmt.Errorf("%w: %v", ErrInvalidInput, vErr)
 		}
-		prevURL := strings.TrimSpace(inst.GetString("speedtest_url"))
-		inst.Set("speedtest_url", cleanURL)
-		detail["speedtest_url"] = map[string]string{"from": prevURL, "to": cleanURL}
+		cleanURL = validated
 	}
-	if err := s.app.Save(inst); err != nil {
-		return nil, fmt.Errorf("update proxy instance settings: %w", err)
+
+	inst, err := s.getInstance(ctx, instanceID)
+	if err != nil {
+		return nil, err
 	}
+
+	lock := s.instanceLock(inst.ID)
+	lock.Lock()
+
+	if s.beforeApplySettingsTxHook != nil {
+		s.beforeApplySettingsTxHook(inst.ID)
+	}
+
+	var detail map[string]any
+	if txErr := s.app.RunInTransaction(func(txApp core.App) error {
+		txInst, iErr := s.getInstanceInTx(ctx, txApp, inst.ID)
+		if iErr != nil {
+			return iErr
+		}
+		detail = map[string]any{
+			"instance_name": txInst.Name,
+		}
+		_, uErr := s.upsertInstanceSettingsInTx(txApp, txInst.ID, func(rec *core.Record, cur InstanceSettings) (bool, error) {
+			if in.AutoApplySubscriptions != nil {
+				autoApplySubs := *in.AutoApplySubscriptions
+				if autoApplySubs && (!txInst.ManageConfig || cur.ProxyMode != ProxyModeFull) {
+					return false, fmt.Errorf("%w: auto_apply_subscriptions requires proxy_mode=full", ErrReadOnlyMode)
+				}
+				rec.Set("auto_apply_subscriptions", autoApplySubs)
+				detail["auto_apply_subscriptions"] = map[string]bool{"from": cur.AutoApplySubscriptions, "to": autoApplySubs}
+			}
+			if in.SpeedtestURL != nil {
+				rec.Set("speedtest_url", cleanURL)
+				detail["speedtest_url"] = map[string]string{"from": cur.SpeedtestURL, "to": cleanURL}
+			}
+			return true, nil
+		})
+		return uErr
+	}); txErr != nil {
+		lock.Unlock()
+		return nil, txErr
+	}
+	lock.Unlock()
+
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.instance.settings",
-		Target: inst.Id,
+		Target: inst.ID,
 		Result: audit.ResultOK,
 		Detail: detail,
 		IP:     ip,
 	})
-	return s.GetInstanceStatus(ctx, inst.Id)
+	return s.GetInstanceStatus(ctx, inst.ID)
 }
 
-// OnInstanceConfigPathChanged 在实例 config_path 或 reload_path 变化后使既有导入记录失效（M4 #2），
-// 确保重新开启 full 模式前必须对新配置文件重新执行导入与往返等价校验。
-func (s *Service) OnInstanceConfigPathChanged(instanceID string) {
-	id := strings.TrimSpace(instanceID)
-	if id == "" {
-		return
-	}
-	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyImports)
-	if err != nil {
-		return
-	}
-	var recs []*core.Record
-	if err := s.app.RecordQuery(col).
-		Where(dbx.HashExp{"instance": id, "round_trip_ok": true}).
-		All(&recs); err != nil {
-		return
-	}
-	for _, r := range recs {
-		r.Set("round_trip_ok", false)
-		_ = s.app.Save(r)
-	}
-	if s.clearImportLayout != nil {
-		_ = s.clearImportLayout(id)
-	} else if inst, findErr := s.app.FindRecordById(collections.CollectionMihomoInstances, id); findErr == nil {
-		inst.Set("proxy_import_layout", nil)
-		_ = s.app.Save(inst)
-	}
-	s.markInstanceModelChanged(id)
-}
-
-// FindSecretReferences 实现 secret.RefChecker：阻止删除仍被 proxy_sources 或 proxy_rule_providers 引用的密钥。
-func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]string, error) {
+// FindSecretReferences 实现 secret.RefChecker：阻止删除仍被 proxy_sources、proxy_rule_providers 或已部署记录引用的密钥。
+func (s *Service) FindSecretReferences(ctx context.Context, secretID string) ([]string, error) {
 	sid := strings.TrimSpace(secretID)
 	if sid == "" {
 		return nil, nil
@@ -555,13 +590,18 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 			}
 		}
 	}
-	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances); err == nil {
-		var insts []*core.Record
-		if err := s.app.RecordQuery(col).All(&insts); err == nil {
-			for _, inst := range insts {
-				st := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyInstanceSettings); err == nil {
+		var settingsRecs []*core.Record
+		if err := s.app.RecordQuery(col).All(&settingsRecs); err == nil {
+			for _, sr := range settingsRecs {
+				st := decodeProxyApplyState(sr.GetRaw("last_apply_state"))
 				if strings.TrimSpace(st.DeployedRef) == sid {
-					refs = append(refs, fmt.Sprintf("proxy_deployed_artifact:%s", inst.GetString("name")))
+					instID := strings.TrimSpace(sr.GetString("instance"))
+					instLabel := instID
+					if inst, iErr := s.getInstance(ctx, instID); iErr == nil && inst != nil && strings.TrimSpace(inst.Name) != "" {
+						instLabel = inst.Name
+					}
+					refs = append(refs, fmt.Sprintf("proxy_deployed_artifact:%s", instLabel))
 				}
 			}
 		}
@@ -622,13 +662,13 @@ func (s *Service) RecoverPendingInstanceCleanups(ctx context.Context) error {
 			errs = append(errs, ctx.Err())
 			break
 		}
-		if _, findErr := s.app.FindRecordById(collections.CollectionMihomoInstances, id); findErr == nil {
+		if _, findErr := s.getInstance(ctx, id); findErr == nil {
 			// 实例记录仍在，说明删除未落库；撤销残留标记并保留业务数据。
 			if clearErr := s.unmarkPendingInstanceCleanup(id); clearErr != nil {
 				errs = append(errs, fmt.Errorf("clear stale proxy cleanup marker for live instance %s: %w", id, clearErr))
 			}
 			continue
-		} else if !errors.Is(findErr, sql.ErrNoRows) {
+		} else if !errors.Is(findErr, ErrNotFound) {
 			errs = append(errs, fmt.Errorf("check mihomo instance %s existence before proxy cleanup recovery: %w", id, findErr))
 			continue
 		}
@@ -671,6 +711,7 @@ func (s *Service) cleanupInstanceData(ctx context.Context, id, trigger string) e
 	}
 
 	for _, colName := range []string{
+		collections.CollectionProxyInstanceSettings,
 		collections.CollectionProxyDeviceSubscriptions,
 		collections.CollectionProxyImports,
 		collections.CollectionProxyRules,
@@ -893,7 +934,8 @@ func (s *Service) clearInstanceDirty(instanceID string) {
 }
 
 func (s *Service) hasLightweightPendingChanges(
-	inst *core.Record,
+	inst *mihomo.InstanceDTO,
+	instSettings InstanceSettings,
 	st *InstanceProxyStatus,
 	curProvSHAs map[string]string,
 	srcs, mns, grps, rps, rules []*core.Record,
@@ -903,15 +945,15 @@ func (s *Service) hasLightweightPendingChanges(
 	}
 
 	s.dirtyMu.RLock()
-	dirty := s.dirtyInst[inst.Id]
-	known := s.cleanKnown[inst.Id]
+	dirty := s.dirtyInst[inst.ID]
+	known := s.cleanKnown[inst.ID]
 	s.dirtyMu.RUnlock()
 	if dirty {
 		return true
 	}
 
 	// 检查受管 provider 文件集合是否与磁盘不一致（无需解析 YAML 内容）。
-	lastState := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+	lastState := instSettings.LastApplyState
 	for _, fn := range lastState.ManagedProviderFiles {
 		if _, ok := curProvSHAs[fn]; !ok {
 			return true
@@ -925,9 +967,13 @@ func (s *Service) hasLightweightPendingChanges(
 		}
 	}
 
-	// 服务重启后尚未建立内存态时，按同一时钟域（PocketBase updated 时间戳）比对各业务表记录与实例最近一次保存时间。
+	// 服务重启后尚未建立内存态时，按同一时钟域（PocketBase updated 时间戳）比对各业务表记录与代理设置最近一次保存时间。
 	if !known {
-		if instUpdated, ok := parsePBTimestamp(inst.GetString("updated")); ok {
+		baselineUpdated := instSettings.Updated
+		if baselineUpdated == "" {
+			baselineUpdated = inst.Updated
+		}
+		if instUpdated, ok := parsePBTimestamp(baselineUpdated); ok {
 			for _, recs := range [][]*core.Record{srcs, mns, grps, rps, rules} {
 				for _, r := range recs {
 					if t, tOK := parsePBTimestamp(r.GetString("updated")); tOK && t.After(instUpdated) {
@@ -973,18 +1019,6 @@ func (s *Service) instanceLock(instanceID string) *sync.Mutex {
 		s.instLocks[instanceID] = m
 	}
 	return m
-}
-
-func (s *Service) findInstance(instanceID string) (*core.Record, error) {
-	id := strings.TrimSpace(instanceID)
-	if id == "" {
-		return nil, fmt.Errorf("%w: instance id is required", ErrInvalidInput)
-	}
-	rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, id)
-	if err != nil {
-		return nil, ErrNotFound
-	}
-	return rec, nil
 }
 
 func normalizeProxyMode(raw string) string {

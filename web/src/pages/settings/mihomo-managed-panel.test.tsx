@@ -351,6 +351,12 @@ describe("MihomoManagedPanel", () => {
                   error: "502 bad gateway",
                 },
               },
+              {
+                code: "mihomo.proxy_apply_state_save_failed",
+                params: {
+                  error: "sqlite busy",
+                },
+              },
             ],
           },
         ],
@@ -396,6 +402,12 @@ describe("MihomoManagedPanel", () => {
     ).toBeInTheDocument();
     expect(
       screen.getByText(/Failed to restore proxy group "ProxyGroup" to "NodeB": 502 bad gateway/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/saving the deployed proxy state failed \(sqlite busy\)/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/preview and apply again to refresh the baseline/i),
     ).toBeInTheDocument();
 
     // 2. Apply fails with error_code + manual_actions -> translated English error + manual rollback guidance

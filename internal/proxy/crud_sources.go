@@ -11,6 +11,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/mihomo"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -112,8 +113,8 @@ type ManualNodeInput struct {
 // Sources CRUD
 // -----------------------------------------------------------------------------
 
-func (s *Service) ListSources(_ context.Context, instanceID string) ([]SourceDTO, error) {
-	if _, err := s.findInstance(instanceID); err != nil {
+func (s *Service) ListSources(ctx context.Context, instanceID string) ([]SourceDTO, error) {
+	if _, err := s.getInstance(ctx, instanceID); err != nil {
 		return nil, err
 	}
 	recs, err := s.listSourceRecords(instanceID)
@@ -128,7 +129,7 @@ func (s *Service) ListSources(_ context.Context, instanceID string) ([]SourceDTO
 }
 
 func (s *Service) CreateSource(ctx context.Context, actor, ip, instanceID string, in SourceInput) (*SourceDTO, error) {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +157,7 @@ func (s *Service) CreateSource(ctx context.Context, actor, ip, instanceID string
 	if err != nil {
 		return nil, err
 	}
-	existing, _ := s.listSourceRecords(inst.Id)
+	existing, _ := s.listSourceRecords(inst.ID)
 	order := len(existing) + 1
 	if in.Order != nil && *in.Order > 0 {
 		order = *in.Order
@@ -179,7 +180,7 @@ func (s *Service) CreateSource(ctx context.Context, actor, ip, instanceID string
 	}
 
 	rec := core.NewRecord(col)
-	rec.Set("instance", inst.Id)
+	rec.Set("instance", inst.ID)
 	rec.Set("name", strings.TrimSpace(in.Name))
 	rec.Set("kind", strings.TrimSpace(in.Kind))
 	rec.Set("url_secret", urlSecID)
@@ -192,7 +193,6 @@ func (s *Service) CreateSource(ctx context.Context, actor, ip, instanceID string
 	rec.Set("rename_rules", nonNilRenameRules(in.RenameRules))
 	rec.Set("name_prefix", in.NamePrefix)
 	if in.Kind == SourceKindPassthroughHTTP {
-		// A4 #1：passthrough_http 仅使用 raw_options，health_check/override 两列留空。
 		rec.Set("raw_options", in.RawOptions)
 		rec.Set("health_check", nil)
 		rec.Set("override", nil)
@@ -209,13 +209,13 @@ func (s *Service) CreateSource(ctx context.Context, actor, ip, instanceID string
 		return nil, fmt.Errorf("%w: save proxy source: %v", ErrConflict, err)
 	}
 	dto := s.recordToSourceDTO(rec)
-	s.markInstanceModelChanged(inst.Id)
+	s.markInstanceModelChanged(inst.ID)
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.source.create",
 		Target: rec.Id,
 		Result: audit.ResultOK,
-		Detail: map[string]any{"instance_id": inst.Id, "name": dto.Name, "kind": dto.Kind},
+		Detail: map[string]any{"instance_id": inst.ID, "name": dto.Name, "kind": dto.Kind},
 		IP:     ip,
 	})
 	return &dto, nil
@@ -226,7 +226,7 @@ func (s *Service) UpdateSource(ctx context.Context, actor, ip, sourceID string, 
 	if err != nil {
 		return nil, ErrNotFound
 	}
-	inst, err := s.findInstance(rec.GetString("instance"))
+	inst, err := s.getInstance(ctx, rec.GetString("instance"))
 	if err != nil {
 		return nil, err
 	}
@@ -386,12 +386,12 @@ func (s *Service) ListSourceSnapshots(_ context.Context, sourceID string) ([]Sna
 }
 
 // ListSourceNodes 返回指定来源最近一次成功快照处理后的脱敏节点列表（绝不含密码/UUID 明文，§7 / §8）。
-func (s *Service) ListSourceNodes(_ context.Context, sourceID string) ([]ProxyNode, error) {
+func (s *Service) ListSourceNodes(ctx context.Context, sourceID string) ([]ProxyNode, error) {
 	rec, err := s.app.FindRecordById(collections.CollectionProxySources, strings.TrimSpace(sourceID))
 	if err != nil {
 		return nil, ErrNotFound
 	}
-	rawNodes, hasSnap, err := s.loadLatestSnapshotNodes(rec)
+	rawNodes, hasSnap, err := s.loadLatestSnapshotNodes(ctx, rec)
 	if err != nil {
 		return nil, err
 	}
@@ -417,7 +417,7 @@ func (s *Service) ListSourceNodes(_ context.Context, sourceID string) ([]ProxyNo
 	return out, nil
 }
 
-func (s *Service) validateSourceInput(ctx context.Context, inst *core.Record, in SourceInput, isCreate bool) error {
+func (s *Service) validateSourceInput(ctx context.Context, inst *mihomo.InstanceDTO, in SourceInput, isCreate bool) error {
 	name := strings.TrimSpace(in.Name)
 	if name == "" || len(name) > 128 {
 		return fmt.Errorf("%w: source name must be 1..128 characters", ErrInvalidInput)
@@ -443,10 +443,10 @@ func (s *Service) validateSourceInput(ctx context.Context, inst *core.Record, in
 			return fmt.Errorf("%w: local_file source requires local_path", ErrInvalidInput)
 		}
 		if lp := strings.TrimSpace(in.LocalPath); lp != "" {
-			// M5：新建与更新 local_file 来源时立即校验路径，禁止绝对路径、.. 与目录符号链接逃逸出 configDir。
+			// 新建与更新 local_file 来源时立即校验路径，禁止绝对路径、.. 与目录符号链接逃逸出 configDir。
 			cfgPath := ""
 			if inst != nil {
-				cfgPath = strings.TrimSpace(inst.GetString("config_path"))
+				cfgPath = strings.TrimSpace(inst.ConfigPath)
 			}
 			cfgDir := ""
 			if cfgPath != "" {
@@ -497,8 +497,8 @@ func (s *Service) validateSourceInput(ctx context.Context, inst *core.Record, in
 // Manual Nodes CRUD（AES-256-GCM 加密存储，API 返回脱敏副本）
 // -----------------------------------------------------------------------------
 
-func (s *Service) ListManualNodes(_ context.Context, instanceID string) ([]ManualNodeDTO, error) {
-	if _, err := s.findInstance(instanceID); err != nil {
+func (s *Service) ListManualNodes(ctx context.Context, instanceID string) ([]ManualNodeDTO, error) {
+	if _, err := s.getInstance(ctx, instanceID); err != nil {
 		return nil, err
 	}
 	recs, err := s.listManualNodeRecords(instanceID)
@@ -517,7 +517,7 @@ func (s *Service) ListManualNodes(_ context.Context, instanceID string) ([]Manua
 }
 
 func (s *Service) CreateManualNode(ctx context.Context, actor, ip, instanceID string, in ManualNodeInput) (*ManualNodeDTO, error) {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -529,7 +529,7 @@ func (s *Service) CreateManualNode(ctx context.Context, actor, ip, instanceID st
 	if err != nil {
 		return nil, err
 	}
-	existing, _ := s.listManualNodeRecords(inst.Id)
+	existing, _ := s.listManualNodeRecords(inst.ID)
 	order := len(existing) + 1
 	if in.Order != nil && *in.Order > 0 {
 		order = *in.Order
@@ -549,7 +549,7 @@ func (s *Service) CreateManualNode(ctx context.Context, actor, ip, instanceID st
 	if err != nil {
 		return nil, fmt.Errorf("encrypt manual node definition: %w", err)
 	}
-	rec.Set("instance", inst.Id)
+	rec.Set("instance", inst.ID)
 	rec.Set("name", name)
 	rec.Set("definition", cipher)
 	rec.Set("nonce", nonce)
@@ -563,13 +563,13 @@ func (s *Service) CreateManualNode(ctx context.Context, actor, ip, instanceID st
 	if err != nil {
 		return nil, err
 	}
-	s.markInstanceModelChanged(inst.Id)
+	s.markInstanceModelChanged(inst.ID)
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.manual_node.create",
 		Target: rec.Id,
 		Result: audit.ResultOK,
-		Detail: map[string]any{"instance_id": inst.Id, "name": dto.Name, "type": dto.Type},
+		Detail: map[string]any{"instance_id": inst.ID, "name": dto.Name, "type": dto.Type},
 		IP:     ip,
 	})
 	return &dto, nil
@@ -699,12 +699,12 @@ func (s *Service) decryptManualNode(rec *core.Record) (ProxyNode, error) {
 	return normalizeDecodedNode(m), nil
 }
 
-func (s *Service) loadLatestSnapshotNodes(srcRec *core.Record) ([]ProxyNode, bool, error) {
+func (s *Service) loadLatestSnapshotNodes(ctx context.Context, srcRec *core.Record) ([]ProxyNode, bool, error) {
 	if srcRec.GetString("kind") == SourceKindLocalFile {
-		// M5：每次读取 local_file 来源时都重新校验路径未逃逸 configDir 且非符号链接。
+		// 每次读取 local_file 来源时都重新校验路径未逃逸 configDir 且非符号链接。
 		if lp := strings.TrimSpace(srcRec.GetString("local_path")); lp != "" {
-			if inst, iErr := s.findInstance(srcRec.GetString("instance")); iErr == nil {
-				if cfgPath := strings.TrimSpace(inst.GetString("config_path")); cfgPath != "" {
+			if inst, iErr := s.getInstance(ctx, srcRec.GetString("instance")); iErr == nil {
+				if cfgPath := strings.TrimSpace(inst.ConfigPath); cfgPath != "" {
 					if _, _, pErr := validateLocalProviderPath(filepath.Dir(cfgPath), lp); pErr != nil {
 						return nil, false, pErr
 					}

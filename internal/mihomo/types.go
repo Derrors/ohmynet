@@ -63,10 +63,6 @@ type InstanceDTO struct {
 	ReloadPath               string `json:"reload_path"`
 	ManageConfig             bool   `json:"manage_config"`
 	AutoApplyOwned           bool   `json:"auto_apply_owned"`
-	ProxyMode                string `json:"proxy_mode"`
-	AutoApplySubscriptions   bool   `json:"auto_apply_subscriptions"`
-	LastProxyApplySHA256     string `json:"last_proxy_apply_sha256,omitempty"`
-	SpeedtestURL             string `json:"speedtest_url,omitempty"`
 	Enabled                  bool   `json:"enabled"`
 	CollectTraffic           bool   `json:"collect_traffic"`
 	SampleIntervalMS         int    `json:"sample_interval_ms"`
@@ -109,18 +105,16 @@ func (o OptionalString) MarshalJSON() ([]byte, error) {
 // InstanceInput 定义创建或更新 mihomo 实例的请求体。
 // 更新时，未传入 secret、config_path 或 reload_path 将保留原值；显式传入 "" 或 null 才会清空（M6）。
 type InstanceInput struct {
-	Name                   string         `json:"name"`
-	ControllerURL          string         `json:"controller_url"`
-	Secret                 OptionalString `json:"secret"`
-	ConfigPath             OptionalString `json:"config_path"`
-	ReloadPath             OptionalString `json:"reload_path"`
-	ManageConfig           *bool          `json:"manage_config,omitempty"`
-	AutoApplyOwned         *bool          `json:"auto_apply_owned,omitempty"`
-	AutoApplySubscriptions *bool          `json:"auto_apply_subscriptions,omitempty"`
-	SpeedtestURL           OptionalString `json:"speedtest_url"`
-	Enabled                *bool          `json:"enabled,omitempty"`
-	CollectTraffic         *bool          `json:"collect_traffic,omitempty"`
-	SampleIntervalMS       *int           `json:"sample_interval_ms,omitempty"`
+	Name             string         `json:"name"`
+	ControllerURL    string         `json:"controller_url"`
+	Secret           OptionalString `json:"secret"`
+	ConfigPath       OptionalString `json:"config_path"`
+	ReloadPath       OptionalString `json:"reload_path"`
+	ManageConfig     *bool          `json:"manage_config,omitempty"`
+	AutoApplyOwned   *bool          `json:"auto_apply_owned,omitempty"`
+	Enabled          *bool          `json:"enabled,omitempty"`
+	CollectTraffic   *bool          `json:"collect_traffic,omitempty"`
+	SampleIntervalMS *int           `json:"sample_interval_ms,omitempty"`
 }
 
 // VersionInfo 表示 mihomo controller GET /version 返回信息。

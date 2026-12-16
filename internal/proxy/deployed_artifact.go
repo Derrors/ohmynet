@@ -14,13 +14,14 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"gopkg.in/yaml.v3"
 )
 
 const deployedArtifactVersion = 1
 
-// DeployedArtifact 表示实例最近一次成功 Apply/回滚/补建后实际部署到 NAS 的代理配置记录（M4b A3）。
-// 仅加密存储在密钥库（kind="proxy"），mihomo_instances.last_proxy_apply_state 仅保存 deployed_ref 引用，绝不存明文。
+// DeployedArtifact 表示实例最近一次成功 Apply/回滚/补建后实际部署到 NAS 的代理配置记录。
+// 仅加密存储在密钥库（kind="proxy"），proxy_instance_settings.last_apply_state 仅保存 deployed_ref 引用，绝不存明文。
 // 按设备订阅完全基于此记录生成，不读取 proxy_sources、proxy_nodes_manual、proxy_groups、proxy_rules 等业务表。
 type DeployedArtifact struct {
 	Version            int               `json:"version"`
@@ -241,21 +242,27 @@ func (s *Service) saveDeployedArtifactLocked(ctx context.Context, actor, ip, ins
 	if s.beforeSaveDeployedHook != nil {
 		s.beforeSaveDeployedHook(instanceID)
 	}
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
+	if err != nil {
+		return nil, recordSaveFailure(err)
+	}
+	curSettings, err := s.getInstanceSettings(s.app, inst.ID)
 	if err != nil {
 		return nil, recordSaveFailure(err)
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339)
-	userInfos := s.collectDeployedUserInfos(inst.Id, providerFiles)
+	userInfos := s.collectDeployedUserInfos(inst.ID, providerFiles)
 	art, err := ExtractDeployedArtifactFromFiles(configBytes, providerFiles, userInfos, nowStr)
 	if err != nil {
 		return nil, recordSaveFailure(err)
 	}
 
-	// M3：保存前核对实例当前 last_proxy_apply_sha256，防止并发写盘推进后较晚的旧记录覆盖较新的已部署记录。
-	lastApplySHA := strings.TrimSpace(inst.GetString("last_proxy_apply_sha256"))
-	if lastApplySHA != "" && lastApplySHA != art.ConfigSHA256 {
-		return nil, recordSaveFailure(fmt.Errorf("%w: instance config hash moved on before deployed artifact could be saved (artifact=%s, current=%s)", ErrExternalModification, art.ConfigSHA256, lastApplySHA))
+	// 保存前核对实例当前 last_apply_sha256，防止并发写盘推进后较晚的旧记录覆盖较新的已部署记录。
+	if curSettings.ProxyMode != ProxyModeFull {
+		return nil, recordSaveFailure(fmt.Errorf("%w: instance proxy_mode is no longer full", ErrReadOnlyMode))
+	}
+	if curSettings.LastApplySHA256 != "" && curSettings.LastApplySHA256 != art.ConfigSHA256 {
+		return nil, recordSaveFailure(fmt.Errorf("%w: instance config hash moved on before deployed artifact could be saved (artifact=%s, current=%s)", ErrExternalModification, art.ConfigSHA256, curSettings.LastApplySHA256))
 	}
 
 	rawJSON, err := json.Marshal(art)
@@ -263,34 +270,45 @@ func (s *Service) saveDeployedArtifactLocked(ctx context.Context, actor, ip, ins
 		return nil, recordSaveFailure(fmt.Errorf("marshal deployed artifact: %w", err))
 	}
 
-	state := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
-	prevRef := strings.TrimSpace(state.DeployedRef)
-	secID, err := s.createOrUpdateManagedSecret(ctx, actor, ip, prevRef, "proxy-deployed-"+inst.Id, string(rawJSON))
+	prevRef := strings.TrimSpace(curSettings.LastApplyState.DeployedRef)
+	secID, err := s.createOrUpdateManagedSecret(ctx, actor, ip, prevRef, "proxy-deployed-"+inst.ID, string(rawJSON))
 	if err != nil {
 		return nil, recordSaveFailure(fmt.Errorf("encrypt deployed artifact: %w", err))
 	}
 
-	state.DeployedRef = secID
-	state.DeployedAt = nowStr
-	inst.Set("last_proxy_apply_state", state)
-	if lastApplySHA == "" {
-		inst.Set("last_proxy_apply_sha256", art.ConfigSHA256)
-	}
-	if err := s.app.Save(inst); err != nil {
+	if txErr := s.app.RunInTransaction(func(txApp core.App) error {
+		_, uErr := s.upsertInstanceSettingsInTx(txApp, inst.ID, func(rec *core.Record, fresh InstanceSettings) (bool, error) {
+			if fresh.ProxyMode != ProxyModeFull {
+				return false, fmt.Errorf("%w: instance proxy_mode was reset before deployed artifact could be saved", ErrReadOnlyMode)
+			}
+			if fresh.LastApplySHA256 != "" && fresh.LastApplySHA256 != art.ConfigSHA256 {
+				return false, fmt.Errorf("%w: instance config hash moved on before deployed artifact could be saved (artifact=%s, current=%s)", ErrExternalModification, art.ConfigSHA256, fresh.LastApplySHA256)
+			}
+			st := fresh.LastApplyState
+			st.DeployedRef = secID
+			st.DeployedAt = nowStr
+			rec.Set("last_apply_state", st)
+			if fresh.LastApplySHA256 == "" {
+				rec.Set("last_apply_sha256", art.ConfigSHA256)
+			}
+			return true, nil
+		})
+		return uErr
+	}); txErr != nil {
 		if prevRef == "" && secID != "" {
 			_ = s.secrets.Delete(ctx, actor, ip, secID)
 		}
-		return nil, recordSaveFailure(fmt.Errorf("save deployed_ref on instance: %w", err))
+		return nil, recordSaveFailure(fmt.Errorf("save deployed_ref on instance settings: %w", txErr))
 	}
 
 	// 删除被替换掉的旧密钥，并清扫该实例残留的 proxy-deployed-* 孤儿密钥。
 	if prevRef != "" && prevRef != secID {
 		_ = s.secrets.Delete(ctx, actor, ip, prevRef)
 	}
-	if cleanErr := s.cleanupDeployedArtifactSecrets(ctx, actor, ip, inst.Id, secID); cleanErr != nil && s.logger != nil {
-		s.logger.Warn("failed to clean up superseded proxy deployed artifact secrets", "instance_id", inst.Id, "error", cleanErr)
+	if cleanErr := s.cleanupDeployedArtifactSecrets(ctx, actor, ip, inst.ID, secID); cleanErr != nil && s.logger != nil {
+		s.logger.Warn("failed to clean up superseded proxy deployed artifact secrets", "instance_id", inst.ID, "error", cleanErr)
 	}
-	s.invalidateDeviceSubCacheForInstance(inst.Id)
+	s.invalidateDeviceSubCacheForInstance(inst.ID)
 	return art, nil
 }
 
@@ -301,17 +319,21 @@ func (s *Service) clearDeployedArtifactRefLocked(ctx context.Context, actor, ip,
 		return
 	}
 	var oldRef string
-	if inst, err := s.findInstance(id); err == nil {
-		st := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
-		oldRef = strings.TrimSpace(st.DeployedRef)
-		if oldRef != "" || st.DeployedAt != "" {
+	if txErr := s.app.RunInTransaction(func(txApp core.App) error {
+		_, _, err := s.updateInstanceSettingsIfExistsInTx(txApp, id, func(rec *core.Record, cur InstanceSettings) (bool, error) {
+			st := cur.LastApplyState
+			oldRef = strings.TrimSpace(st.DeployedRef)
+			if oldRef == "" && st.DeployedAt == "" {
+				return false, nil
+			}
 			st.DeployedRef = ""
 			st.DeployedAt = ""
-			inst.Set("last_proxy_apply_state", st)
-			if saveErr := s.app.Save(inst); saveErr != nil && s.logger != nil {
-				s.logger.Warn("failed to clear deployed_ref on instance", "instance_id", id, "error", saveErr)
-			}
-		}
+			rec.Set("last_apply_state", st)
+			return true, nil
+		})
+		return err
+	}); txErr != nil && s.logger != nil {
+		s.logger.Warn("failed to clear deployed_ref on instance settings", "instance_id", id, "error", txErr)
 	}
 	if oldRef != "" && s.secrets != nil {
 		_ = s.secrets.Delete(ctx, actor, ip, oldRef)
@@ -364,19 +386,23 @@ func (s *Service) cleanupDeployedArtifactSecrets(ctx context.Context, actor, ip,
 //   - 若缺失 deployed_ref（例如从 M4a 升级的实例）：若当前磁盘 config.yaml 哈希等于 last_proxy_apply_sha256，
 //     从现有文件补建加密记录并写审计（proxy.deployed_artifact.backfill）；否则返回 ErrDeployedArtifactMissing。
 func (s *Service) LoadOrBackfillDeployedArtifact(ctx context.Context, instanceID string) (art *DeployedArtifact, drifted bool, err error) {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, false, err
 	}
-	state := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
-	lastApplySHA := strings.TrimSpace(inst.GetString("last_proxy_apply_sha256"))
+	instSettings, err := s.getInstanceSettings(s.app, inst.ID)
+	if err != nil {
+		return nil, false, err
+	}
+	state := instSettings.LastApplyState
+	lastApplySHA := instSettings.LastApplySHA256
 
 	var (
 		curCfgSHA string
 		readErr   error
 	)
-	if s.mihomoConfig != nil && inst.GetBool("manage_config") {
-		curCfgSHA, _, readErr = s.mihomoConfig.ReadConfigAndProviderSHAs(ctx, inst.Id)
+	if s.mihomoConfig != nil && inst.ManageConfig {
+		curCfgSHA, _, readErr = s.mihomoConfig.ReadConfigAndProviderSHAs(ctx, inst.ID)
 	}
 
 	if strings.TrimSpace(state.DeployedRef) != "" {
@@ -396,21 +422,25 @@ func (s *Service) LoadOrBackfillDeployedArtifact(ctx context.Context, instanceID
 		return &loaded, drifted, nil
 	}
 
-	// M4a 遗留实例补建路径（A3）：仅当磁盘文件与 last_proxy_apply_sha256 完全一致时允许自动补建。
+	// 遗留实例补建路径：仅当磁盘文件与 last_apply_sha256 完全一致时允许自动补建。
 	if s.mihomoConfig == nil || readErr != nil || lastApplySHA == "" || curCfgSHA == "" || curCfgSHA != lastApplySHA {
 		return nil, false, ErrDeployedArtifactMissing
 	}
 
-	lock := s.instanceLock(inst.Id)
+	lock := s.instanceLock(inst.ID)
 	lock.Lock()
 	defer lock.Unlock()
 
 	// 加锁后二次确认，避免并发重复补建。
-	freshInst, err := s.findInstance(inst.Id)
+	freshInst, err := s.getInstance(ctx, inst.ID)
 	if err != nil {
 		return nil, false, err
 	}
-	freshState := decodeProxyApplyState(freshInst.GetRaw("last_proxy_apply_state"))
+	freshSettings, err := s.getInstanceSettings(s.app, inst.ID)
+	if err != nil {
+		return nil, false, err
+	}
+	freshState := freshSettings.LastApplyState
 	if strings.TrimSpace(freshState.DeployedRef) != "" {
 		plain, rErr := s.resolveProxySecret(ctx, freshState.DeployedRef)
 		if rErr != nil {
@@ -423,23 +453,23 @@ func (s *Service) LoadOrBackfillDeployedArtifact(ctx context.Context, instanceID
 		return &loaded, false, nil
 	}
 
-	curCfg, curCfgSHA, curProvs, _, readErr := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
-	if readErr != nil || curCfgSHA != strings.TrimSpace(freshInst.GetString("last_proxy_apply_sha256")) {
+	curCfg, curCfgSHA, curProvs, _, readErr := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.ID)
+	if readErr != nil || curCfgSHA != freshSettings.LastApplySHA256 {
 		return nil, false, ErrDeployedArtifactMissing
 	}
 
-	built, err := s.saveDeployedArtifactLocked(ctx, audit.SystemActor(ModuleName), "127.0.0.1", inst.Id, "backfill", curCfg, curProvs)
+	built, err := s.saveDeployedArtifactLocked(ctx, audit.SystemActor(ModuleName), "127.0.0.1", inst.ID, "backfill", curCfg, curProvs)
 	if err != nil {
 		return nil, false, err
 	}
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),
 		Action: "proxy.deployed_artifact.backfill",
-		Target: inst.Id,
+		Target: inst.ID,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
-			"instance_id":         inst.Id,
-			"instance_name":       freshInst.GetString("name"),
+			"instance_id":         inst.ID,
+			"instance_name":       freshInst.Name,
 			"config_sha256":       built.ConfigSHA256,
 			"provider_file_count": len(built.ProviderFiles),
 		},

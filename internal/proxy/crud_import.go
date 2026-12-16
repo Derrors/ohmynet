@@ -34,34 +34,34 @@ type ImportRecordDTO struct {
 // ImportInstanceConfig 只读读取目标 mihomo 实例的 config.yaml，将其 5 个接管键拆解存入 ohmynet 表，
 // 并立即执行语义往返比较、记录 proxy_imports 报告（绝不修改 config.yaml 或磁盘文件，§6）。
 func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceID string, opts ImportOptions) (*ImportRecordDTO, error) {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	if !inst.GetBool("manage_config") {
+	if !inst.ManageConfig {
 		return nil, ErrManageConfigRequired
 	}
 	if s.mihomoConfig == nil {
 		return nil, errors.New("mihomo config bridge unavailable")
 	}
 
-	lock := s.instanceLock(inst.Id)
+	lock := s.instanceLock(inst.ID)
 	lock.Lock()
 	defer lock.Unlock()
 
-	rawCfg, _, _, _, err := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
+	rawCfg, _, _, _, err := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.ID)
 	if err != nil {
 		return nil, fmt.Errorf("read config.yaml for import: %w", err)
 	}
-	cfgDir := filepath.Dir(strings.TrimSpace(inst.GetString("config_path")))
+	cfgDir := filepath.Dir(strings.TrimSpace(inst.ConfigPath))
 	bundle, err := ParseConfigForImport(rawCfg, cfgDir, opts)
 	if err != nil {
 		return nil, err
 	}
 
-	// S4：记录本次重导前被旧来源/旧规则提供者引用的密钥 ID，待事务提交后清理已无任何引用的孤儿密钥。
+	// 记录本次重导前被旧来源/旧规则提供者引用的密钥 ID，待事务提交后清理已无任何引用的孤儿密钥。
 	var supersededSecretIDs []string
-	if oldSrcs, err := s.listSourceRecords(inst.Id); err == nil {
+	if oldSrcs, err := s.listSourceRecords(inst.ID); err == nil {
 		for _, r := range oldSrcs {
 			if sid := strings.TrimSpace(r.GetString("url_secret")); sid != "" {
 				supersededSecretIDs = append(supersededSecretIDs, sid)
@@ -71,7 +71,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 			}
 		}
 	}
-	if oldRPs, err := s.listRuleProviderRecords(inst.Id); err == nil {
+	if oldRPs, err := s.listRuleProviderRecords(inst.ID); err == nil {
 		for _, r := range oldRPs {
 			if sid := strings.TrimSpace(r.GetString("url_secret")); sid != "" {
 				supersededSecretIDs = append(supersededSecretIDs, sid)
@@ -126,10 +126,23 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 	nowStr := s.now().UTC().Format(time.RFC3339)
 
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
+		// 事务内确认实例仍在且路径未发生并发变更，避免导入结果覆盖并发路径变更复位。
+		txInst, iErr := s.getInstanceInTx(ctx, txApp, inst.ID)
+		if iErr != nil {
+			return iErr
+		}
+		if !txInst.ManageConfig {
+			return ErrManageConfigRequired
+		}
+		if strings.TrimSpace(txInst.ConfigPath) != strings.TrimSpace(inst.ConfigPath) ||
+			strings.TrimSpace(txInst.ReloadPath) != strings.TrimSpace(inst.ReloadPath) {
+			return fmt.Errorf("%w: instance config path changed during import", ErrConflict)
+		}
+
 		// 清理该实例原有基线配置（保留历史 proxy_imports 记录以供追溯）
 		if srcCol, err := txApp.FindCollectionByNameOrId(collections.CollectionProxySources); err == nil {
 			var oldSrcs []*core.Record
-			if err := txApp.RecordQuery(srcCol).Where(dbx.HashExp{"instance": inst.Id}).All(&oldSrcs); err == nil {
+			if err := txApp.RecordQuery(srcCol).Where(dbx.HashExp{"instance": inst.ID}).All(&oldSrcs); err == nil {
 				if snapCol, sErr := txApp.FindCollectionByNameOrId(collections.CollectionProxySnapshots); sErr == nil {
 					for _, osr := range oldSrcs {
 						var oldSnaps []*core.Record
@@ -160,7 +173,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 				return err
 			}
 			var oldRecs []*core.Record
-			if err := txApp.RecordQuery(col).Where(dbx.HashExp{"instance": inst.Id}).All(&oldRecs); err != nil {
+			if err := txApp.RecordQuery(col).Where(dbx.HashExp{"instance": inst.ID}).All(&oldRecs); err != nil {
 				return err
 			}
 			for _, r := range oldRecs {
@@ -186,7 +199,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 			if err != nil {
 				return err
 			}
-			rec.Set("instance", inst.Id)
+			rec.Set("instance", inst.ID)
 			rec.Set("name", mn.Name)
 			rec.Set("definition", cipher)
 			rec.Set("nonce", nonce)
@@ -210,7 +223,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		for i, src := range bundle.Sources {
 			rec := core.NewRecord(srcCol)
 			rec.Id = core.GenerateDefaultRandomId()
-			rec.Set("instance", inst.Id)
+			rec.Set("instance", inst.ID)
 			rec.Set("name", src.Name)
 			rec.Set("kind", src.Kind)
 			rec.Set("url_secret", sourceURLSecrets[i])
@@ -263,7 +276,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		}
 		for _, g := range bundle.Groups {
 			rec := core.NewRecord(grpCol)
-			rec.Set("instance", inst.Id)
+			rec.Set("instance", inst.ID)
 			rec.Set("name", g.Name)
 			rec.Set("type", g.Type)
 			rec.Set("members", nonNilStrings(g.Members))
@@ -284,7 +297,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		}
 		for i, rp := range bundle.RuleProviders {
 			rec := core.NewRecord(rpCol)
-			rec.Set("instance", inst.Id)
+			rec.Set("instance", inst.ID)
 			rec.Set("name", rp.Name)
 			rec.Set("url_secret", rpURLSecrets[i])
 			rec.Set("headers_secret", rpHdrSecrets[i])
@@ -302,7 +315,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		}
 		for _, r := range bundle.Rules {
 			rec := core.NewRecord(ruleCol)
-			rec.Set("instance", inst.Id)
+			rec.Set("instance", inst.ID)
 			rec.Set("order", r.Order)
 			rec.Set("raw", r.Raw)
 			rec.Set("enabled", true)
@@ -311,12 +324,12 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 			}
 		}
 
-		// 保存导入时的键序与空键元数据到 mihomo_instances.proxy_import_layout（M4b §4 #1，纯结构不含凭据）。
-		if freshInst, findErr := txApp.FindRecordById(collections.CollectionMihomoInstances, inst.Id); findErr == nil {
-			freshInst.Set("proxy_import_layout", bundle.Layout)
-			if saveErr := txApp.Save(freshInst); saveErr != nil {
-				return saveErr
-			}
+		// 保存导入时的键序与空键元数据到 proxy_instance_settings.import_layout（纯结构不含凭据）。
+		if _, layoutErr := s.upsertInstanceSettingsInTx(txApp, inst.ID, func(rec *core.Record, _ InstanceSettings) (bool, error) {
+			rec.Set("import_layout", bundle.Layout)
+			return true, nil
+		}); layoutErr != nil {
+			return layoutErr
 		}
 
 		// 保存 proxy_imports 报告
@@ -325,7 +338,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 			return err
 		}
 		impRec = core.NewRecord(impCol)
-		impRec.Set("instance", inst.Id)
+		impRec.Set("instance", inst.ID)
 		impRec.Set("imported_at", nowStr)
 		impRec.Set("source_sha256", bundle.Report.SourceSHA256)
 		impRec.Set("round_trip_ok", bundle.Report.RoundTrip != nil && bundle.Report.RoundTrip.Equivalent)
@@ -335,8 +348,8 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		return nil, fmt.Errorf("persist imported proxy baseline: %w", err)
 	}
 
-	// M10：事务提交后，必须从数据库重新装配并编译（真实模拟 Apply 写出内容），再与原 config.yaml 做语义往返比较，
-	// 防止 JSON/加密落库过程造成类型或精度失真却误判 round_trip_ok=true（C2）。
+	// 事务提交后，必须从数据库重新装配并编译（真实模拟 Apply 写出内容），再与原 config.yaml 做语义往返比较，
+	// 防止 JSON/加密落库过程造成类型或精度失真却误判 round_trip_ok=true。
 	origFileProviders := make(map[string][]byte)
 	for _, src := range bundle.Sources {
 		if src.Kind == SourceKindLocalFile && len(src.FileRawBytes) > 0 {
@@ -344,7 +357,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		}
 	}
 	persistedRT := &RoundTripResult{Equivalent: false}
-	persistedIn, aErr := s.assembleCompileInput(ctx, inst.Id)
+	persistedIn, aErr := s.assembleCompileInput(ctx, inst.ID)
 	if aErr != nil {
 		persistedRT.DisallowedDiffs = append(persistedRT.DisallowedDiffs, RoundTripDiffItem{
 			Kind:    "persist_assemble_error",
@@ -396,20 +409,20 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		}
 	}
 
-	// M10：重新导入成功后清空旧的已部署记录引用并删除对应密钥，避免切回 full 模式后下发导入前的旧记录。
-	s.invalidateDeployedArtifactLocked(ctx, actor, ip, inst.Id)
+	// 重新导入成功后清空旧的已部署记录引用并删除对应密钥，避免切回 full 模式后下发导入前的旧记录。
+	s.invalidateDeployedArtifactLocked(ctx, actor, ip, inst.ID)
 
 	dto := recordToImportDTO(impRec)
 	if dto.RoundTripOK {
-		s.clearInstanceDirty(inst.Id)
-		s.invalidateDeviceSubCacheForInstance(inst.Id)
+		s.clearInstanceDirty(inst.ID)
+		s.invalidateDeviceSubCacheForInstance(inst.ID)
 	} else {
-		s.markInstanceModelChanged(inst.Id)
+		s.markInstanceModelChanged(inst.ID)
 	}
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.import",
-		Target: inst.Id,
+		Target: inst.ID,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
 			"import_id":     dto.ID,
@@ -422,8 +435,8 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 	return &dto, nil
 }
 
-func (s *Service) ListImports(_ context.Context, instanceID string) ([]ImportRecordDTO, error) {
-	if _, err := s.findInstance(instanceID); err != nil {
+func (s *Service) ListImports(ctx context.Context, instanceID string) ([]ImportRecordDTO, error) {
+	if _, err := s.getInstance(ctx, instanceID); err != nil {
 		return nil, err
 	}
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyImports)
@@ -446,12 +459,16 @@ func (s *Service) ListImports(_ context.Context, instanceID string) ([]ImportRec
 }
 
 func (s *Service) latestImportRecord(instanceID string) (*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyImports)
+	return s.latestImportRecordInApp(s.app, instanceID)
+}
+
+func (s *Service) latestImportRecordInApp(qApp core.App, instanceID string) (*core.Record, error) {
+	col, err := qApp.FindCollectionByNameOrId(collections.CollectionProxyImports)
 	if err != nil {
 		return nil, err
 	}
 	var recs []*core.Record
-	if err := s.app.RecordQuery(col).
+	if err := qApp.RecordQuery(col).
 		Where(dbx.HashExp{"instance": strings.TrimSpace(instanceID)}).
 		OrderBy("imported_at DESC", "created DESC").
 		Limit(1).

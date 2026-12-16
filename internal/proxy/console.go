@@ -404,15 +404,15 @@ func allowSlidingWindow(histMap map[string][]time.Time, key string, now time.Tim
 	return true, 0
 }
 
-func (s *Service) requireConsoleInstance(instanceID string) (*core.Record, error) {
+func (s *Service) requireConsoleInstance(ctx context.Context, instanceID string) (*mihomo.InstanceDTO, error) {
 	if s.runtimeConsole == nil {
 		return nil, ErrConsoleUnavailable
 	}
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	if !inst.GetBool("enabled") {
+	if !inst.Enabled {
 		return nil, fmt.Errorf("%w: mihomo instance is disabled", ErrConflict)
 	}
 	return inst, nil
@@ -490,10 +490,10 @@ func (s *Service) acquireDelaySlot(actor, instanceID, groupName string) (func(),
 	}, nil
 }
 
-// resolveSpeedtestURL 按 M4b A2 规定解析测速 URL：
+// resolveSpeedtestURL 按优先级解析测速 URL：
 //   - 单节点（groupName == ""）：请求参数 → 实例的 speedtest_url → mihomo.DefaultSpeedtestURL；
 //   - 整组（groupName != ""）：请求参数 → 组的 url（proxy_groups） → 实例的 speedtest_url → mihomo.DefaultSpeedtestURL。
-func (s *Service) resolveSpeedtestURL(inst *core.Record, groupName, reqURL string) (string, error) {
+func (s *Service) resolveSpeedtestURL(inst *mihomo.InstanceDTO, groupName, reqURL string) (string, error) {
 	if trimmed := strings.TrimSpace(reqURL); trimmed != "" {
 		u, err := mihomo.ValidateSpeedtestURL(trimmed, false)
 		if err != nil {
@@ -502,13 +502,17 @@ func (s *Service) resolveSpeedtestURL(inst *core.Record, groupName, reqURL strin
 		return u, nil
 	}
 	if groupName != "" {
-		if grpURL := s.lookupGroupSpeedtestURL(inst.Id, groupName); grpURL != "" {
+		if grpURL := s.lookupGroupSpeedtestURL(inst.ID, groupName); grpURL != "" {
 			if u, err := mihomo.ValidateSpeedtestURL(grpURL, false); err == nil && u != "" {
 				return u, nil
 			}
 		}
 	}
-	if instURL := strings.TrimSpace(inst.GetString("speedtest_url")); instURL != "" {
+	instSettings, err := s.getInstanceSettings(s.app, inst.ID)
+	if err != nil {
+		return "", fmt.Errorf("read proxy instance settings: %w", err)
+	}
+	if instURL := instSettings.SpeedtestURL; instURL != "" {
 		u, err := mihomo.ValidateSpeedtestURL(instURL, false)
 		if err != nil {
 			return "", fmt.Errorf("%w: invalid instance speedtest_url: %v", ErrInvalidInput, err)
@@ -543,18 +547,18 @@ func (s *Service) lookupGroupSpeedtestURL(instanceID, groupName string) string {
 
 // ConsoleGetProxies 获取经过字段白名单裁剪的策略组、节点列表与完整映射（§2.1 / D3）。
 func (s *Service) ConsoleGetProxies(ctx context.Context, instanceID string) (*ConsoleProxiesResponse, error) {
-	inst, err := s.requireConsoleInstance(instanceID)
+	inst, err := s.requireConsoleInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	rawProxies, err := s.runtimeConsole.GetProxies(ctx, inst.Id)
+	rawProxies, err := s.runtimeConsole.GetProxies(ctx, inst.ID)
 	if err != nil {
 		return nil, err
 	}
 
-	// 合并 proxy-providers 归属信息（§2.1：返回所属 provider，不因 provider 端点不可用而中断主列表）。
+	// 合并 proxy-providers 归属信息（返回所属 provider，不因 provider 端点不可用而中断主列表）。
 	nodeProvider := make(map[string]string)
-	if rawProviders, pErr := s.runtimeConsole.GetProxyProviders(ctx, inst.Id); pErr == nil {
+	if rawProviders, pErr := s.runtimeConsole.GetProxyProviders(ctx, inst.ID); pErr == nil {
 		provNames := make([]string, 0, len(rawProviders))
 		for k := range rawProviders {
 			provNames = append(provNames, k)
@@ -578,7 +582,7 @@ func (s *Service) ConsoleGetProxies(ctx context.Context, instanceID string) (*Co
 
 	// 优先按 proxy_groups 表中用户编排顺序排列策略组，其余按字母序（GLOBAL 置底）。
 	dbGroupOrder := make(map[string]int)
-	if grps, gErr := s.listGroupRecords(inst.Id); gErr == nil {
+	if grps, gErr := s.listGroupRecords(inst.ID); gErr == nil {
 		for idx, g := range grps {
 			dbGroupOrder[g.GetString("name")] = idx + 1
 		}
@@ -626,12 +630,15 @@ func (s *Service) ConsoleGetProxies(ctx context.Context, instanceID string) (*Co
 		return nodes[i].Name < nodes[j].Name
 	})
 
-	effURL := strings.TrimSpace(inst.GetString("speedtest_url"))
+	effURL := ""
+	if instSettings, sErr := s.getInstanceSettings(s.app, inst.ID); sErr == nil {
+		effURL = instSettings.SpeedtestURL
+	}
 	if effURL == "" {
 		effURL = mihomo.DefaultSpeedtestURL
 	}
 	return &ConsoleProxiesResponse{
-		InstanceID:            inst.Id,
+		InstanceID:            inst.ID,
 		EffectiveSpeedtestURL: effURL,
 		Groups:                groups,
 		Nodes:                 nodes,
@@ -639,10 +646,10 @@ func (s *Service) ConsoleGetProxies(ctx context.Context, instanceID string) (*Co
 	}, nil
 }
 
-// ConsoleSelectProxy 切换 Selector 策略组的当前节点（§2.2 / §2.3）。
+// ConsoleSelectProxy 切换 Selector 策略组的当前节点。
 // 严格校验实时 GET /proxies 结果中该组类型为 Selector 且 member 属于其成员，成功时写审计。
 func (s *Service) ConsoleSelectProxy(ctx context.Context, actor, ip, instanceID, group, member string) (*ConsoleSelectResult, error) {
-	inst, err := s.requireConsoleInstance(instanceID)
+	inst, err := s.requireConsoleInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -657,7 +664,7 @@ func (s *Service) ConsoleSelectProxy(ctx context.Context, actor, ip, instanceID,
 		return nil, fmt.Errorf("%w: member name is required and must be <= %d bytes", ErrInvalidInput, ConsoleSegmentMaxLen)
 	}
 
-	liveProxies, err := s.runtimeConsole.GetProxies(ctx, inst.Id)
+	liveProxies, err := s.runtimeConsole.GetProxies(ctx, inst.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -673,18 +680,18 @@ func (s *Service) ConsoleSelectProxy(ctx context.Context, actor, ip, instanceID,
 	}
 
 	oldVal := liveGroup.Now
-	if err := s.runtimeConsole.SelectProxy(ctx, inst.Id, group, member); err != nil {
+	if err := s.runtimeConsole.SelectProxy(ctx, inst.ID, group, member); err != nil {
 		return nil, err
 	}
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.console.select",
-		Target: inst.Id,
+		Target: inst.ID,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
-			"instance_id":   inst.Id,
-			"instance_name": inst.GetString("name"),
+			"instance_id":   inst.ID,
+			"instance_name": inst.Name,
 			"group":         group,
 			"old":           oldVal,
 			"new":           member,
@@ -698,9 +705,9 @@ func (s *Service) ConsoleSelectProxy(ctx context.Context, actor, ip, instanceID,
 	}, nil
 }
 
-// ConsoleDelayProxy 执行单节点测速（§2.2 / §2.3 / A2）。不写审计，只记 debug 日志。
+// ConsoleDelayProxy 执行单节点测速。不写审计，只记 debug 日志。
 func (s *Service) ConsoleDelayProxy(ctx context.Context, actor, instanceID, name, reqURL string, timeoutMS int) (*ConsoleDelayProxyResult, error) {
-	inst, err := s.requireConsoleInstance(instanceID)
+	inst, err := s.requireConsoleInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -716,18 +723,18 @@ func (s *Service) ConsoleDelayProxy(ctx context.Context, actor, instanceID, name
 		return nil, err
 	}
 
-	release, err := s.acquireDelaySlot(actor, inst.Id, "")
+	release, err := s.acquireDelaySlot(actor, inst.ID, "")
 	if err != nil {
 		return nil, err
 	}
 	defer release()
 
 	displayURL := RedactPublicOrURLWithKey(s.redactKey, testURL)
-	delay, err := s.runtimeConsole.DelayProxy(ctx, inst.Id, name, testURL, cleanTimeout)
+	delay, err := s.runtimeConsole.DelayProxy(ctx, inst.ID, name, testURL, cleanTimeout)
 	if err != nil {
 		if s.logger != nil {
 			s.logger.Debug("console proxy delay failed",
-				"instance_id", inst.Id,
+				"instance_id", inst.ID,
 				"actor", actor,
 				"proxy", name,
 				"url", displayURL,
@@ -740,7 +747,7 @@ func (s *Service) ConsoleDelayProxy(ctx context.Context, actor, instanceID, name
 
 	if s.logger != nil {
 		s.logger.Debug("console proxy delay completed",
-			"instance_id", inst.Id,
+			"instance_id", inst.ID,
 			"actor", actor,
 			"proxy", name,
 			"url", displayURL,
@@ -756,9 +763,9 @@ func (s *Service) ConsoleDelayProxy(ctx context.Context, actor, instanceID, name
 	}, nil
 }
 
-// ConsoleDelayGroup 执行整组测速（§2.2 / §2.3 / A2）。同一组正在测速时拒绝重复发起；不写审计，只记 debug 日志。
+// ConsoleDelayGroup 执行整组测速。同一组正在测速时拒绝重复发起；不写审计，只记 debug 日志。
 func (s *Service) ConsoleDelayGroup(ctx context.Context, actor, instanceID, group, reqURL string, timeoutMS int) (*ConsoleDelayGroupResult, error) {
-	inst, err := s.requireConsoleInstance(instanceID)
+	inst, err := s.requireConsoleInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -774,18 +781,18 @@ func (s *Service) ConsoleDelayGroup(ctx context.Context, actor, instanceID, grou
 		return nil, err
 	}
 
-	release, err := s.acquireDelaySlot(actor, inst.Id, group)
+	release, err := s.acquireDelaySlot(actor, inst.ID, group)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
 
 	displayURL := RedactPublicOrURLWithKey(s.redactKey, testURL)
-	delays, err := s.runtimeConsole.DelayGroup(ctx, inst.Id, group, testURL, cleanTimeout)
+	delays, err := s.runtimeConsole.DelayGroup(ctx, inst.ID, group, testURL, cleanTimeout)
 	if err != nil {
 		if s.logger != nil {
 			s.logger.Debug("console group delay failed",
-				"instance_id", inst.Id,
+				"instance_id", inst.ID,
 				"actor", actor,
 				"group", group,
 				"url", displayURL,
@@ -801,7 +808,7 @@ func (s *Service) ConsoleDelayGroup(ctx context.Context, actor, instanceID, grou
 
 	if s.logger != nil {
 		s.logger.Debug("console group delay completed",
-			"instance_id", inst.Id,
+			"instance_id", inst.ID,
 			"actor", actor,
 			"group", group,
 			"url", displayURL,
@@ -817,13 +824,13 @@ func (s *Service) ConsoleDelayGroup(ctx context.Context, actor, instanceID, grou
 	}, nil
 }
 
-// ConsoleGetProviders 获取经过字段白名单裁剪的 proxy-provider 列表（§2.1 / D3）。
+// ConsoleGetProviders 获取经过字段白名单裁剪的 proxy-provider 列表。
 func (s *Service) ConsoleGetProviders(ctx context.Context, instanceID string) ([]ConsoleProviderItem, error) {
-	inst, err := s.requireConsoleInstance(instanceID)
+	inst, err := s.requireConsoleInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := s.runtimeConsole.GetProxyProviders(ctx, inst.Id)
+	raw, err := s.runtimeConsole.GetProxyProviders(ctx, inst.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -841,10 +848,10 @@ func (s *Service) ConsoleGetProviders(ctx context.Context, instanceID string) ([
 	return out, nil
 }
 
-// ConsoleRefreshProvider 刷新 HTTP 类型的 proxy-provider（§2.2 / §2.3）。
+// ConsoleRefreshProvider 刷新 HTTP 类型的 proxy-provider。
 // File 类型由 ohmynet 管理，禁止通过控制台刷新。
 func (s *Service) ConsoleRefreshProvider(ctx context.Context, actor, ip, instanceID, name string) (*ConsoleProviderRefreshResult, error) {
-	inst, err := s.requireConsoleInstance(instanceID)
+	inst, err := s.requireConsoleInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -855,7 +862,7 @@ func (s *Service) ConsoleRefreshProvider(ctx context.Context, actor, ip, instanc
 		return nil, fmt.Errorf("%w: provider name: %v", ErrInvalidInput, err)
 	}
 
-	providers, err := s.runtimeConsole.GetProxyProviders(ctx, inst.Id)
+	providers, err := s.runtimeConsole.GetProxyProviders(ctx, inst.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -869,13 +876,13 @@ func (s *Service) ConsoleRefreshProvider(ctx context.Context, actor, ip, instanc
 
 	oldCount := pr.Count
 	oldUpdated := pr.UpdatedAt
-	if err := s.runtimeConsole.UpdateProxyProvider(ctx, inst.Id, name); err != nil {
+	if err := s.runtimeConsole.UpdateProxyProvider(ctx, inst.ID, name); err != nil {
 		return nil, err
 	}
 
 	newCount := oldCount
 	newUpdated := oldUpdated
-	if refreshed, rErr := s.runtimeConsole.GetProxyProviders(ctx, inst.Id); rErr == nil {
+	if refreshed, rErr := s.runtimeConsole.GetProxyProviders(ctx, inst.ID); rErr == nil {
 		if after, ok := refreshed[name]; ok {
 			newCount = after.Count
 			newUpdated = after.UpdatedAt
@@ -885,11 +892,11 @@ func (s *Service) ConsoleRefreshProvider(ctx context.Context, actor, ip, instanc
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.console.provider_refresh",
-		Target: inst.Id,
+		Target: inst.ID,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
-			"instance_id":    inst.Id,
-			"instance_name":  inst.GetString("name"),
+			"instance_id":    inst.ID,
+			"instance_name":  inst.Name,
 			"provider":       name,
 			"old_count":      oldCount,
 			"new_count":      newCount,
@@ -907,9 +914,9 @@ func (s *Service) ConsoleRefreshProvider(ctx context.Context, actor, ip, instanc
 	}, nil
 }
 
-// ConsoleHealthCheckProvider 触发 proxy-provider 健康检查（§2.2 / §2.3）。
+// ConsoleHealthCheckProvider 触发 proxy-provider 健康检查。
 func (s *Service) ConsoleHealthCheckProvider(ctx context.Context, actor, ip, instanceID, name string) error {
-	inst, err := s.requireConsoleInstance(instanceID)
+	inst, err := s.requireConsoleInstance(ctx, instanceID)
 	if err != nil {
 		return err
 	}
@@ -920,7 +927,7 @@ func (s *Service) ConsoleHealthCheckProvider(ctx context.Context, actor, ip, ins
 		return fmt.Errorf("%w: provider name: %v", ErrInvalidInput, err)
 	}
 
-	providers, err := s.runtimeConsole.GetProxyProviders(ctx, inst.Id)
+	providers, err := s.runtimeConsole.GetProxyProviders(ctx, inst.ID)
 	if err != nil {
 		return err
 	}
@@ -928,18 +935,18 @@ func (s *Service) ConsoleHealthCheckProvider(ctx context.Context, actor, ip, ins
 	if !ok {
 		return fmt.Errorf("%w: proxy provider %q not found on controller", ErrNotFound, name)
 	}
-	if err := s.runtimeConsole.HealthCheckProxyProvider(ctx, inst.Id, name); err != nil {
+	if err := s.runtimeConsole.HealthCheckProxyProvider(ctx, inst.ID, name); err != nil {
 		return err
 	}
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.console.provider_healthcheck",
-		Target: inst.Id,
+		Target: inst.ID,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
-			"instance_id":   inst.Id,
-			"instance_name": inst.GetString("name"),
+			"instance_id":   inst.ID,
+			"instance_name": inst.Name,
 			"provider":      name,
 			"vehicle_type":  pr.VehicleType,
 			"count":         pr.Count,
@@ -949,27 +956,27 @@ func (s *Service) ConsoleHealthCheckProvider(ctx context.Context, actor, ip, ins
 	return nil
 }
 
-// ConsoleGetConnections 获取控制台活动连接快照（A1：优先复用 Hub 5s 内快照，否则 10s 缓存+singleflight HTTP 回退）。
+// ConsoleGetConnections 获取控制台活动连接快照（优先复用 Hub 5s 内快照，否则 10s 缓存+singleflight HTTP 回退）。
 func (s *Service) ConsoleGetConnections(ctx context.Context, instanceID string) (*ConsoleConnectionsSnapshot, error) {
-	inst, err := s.requireConsoleInstance(instanceID)
+	inst, err := s.requireConsoleInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	snap, err := s.runtimeConsole.GetConnectionsSnapshot(ctx, inst.Id)
+	snap, err := s.runtimeConsole.GetConnectionsSnapshot(ctx, inst.ID)
 	if err != nil {
 		return nil, err
 	}
 	out := sanitizeConsoleConnectionsSnapshot(snap)
 	if out.InstanceID == "" {
-		out.InstanceID = inst.Id
+		out.InstanceID = inst.ID
 	}
 	return out, nil
 }
 
-// ConsoleCloseConnection 关闭单条活动连接（§2.2 / §2.3 / A1）。
+// ConsoleCloseConnection 关闭单条活动连接。
 // 先核对连接 ID 存在于当前快照（允许 10s 过期），审计 old 字段记录 host、rule 与 chains。
 func (s *Service) ConsoleCloseConnection(ctx context.Context, actor, ip, instanceID, connID string) error {
-	inst, err := s.requireConsoleInstance(instanceID)
+	inst, err := s.requireConsoleInstance(ctx, instanceID)
 	if err != nil {
 		return err
 	}
@@ -980,7 +987,7 @@ func (s *Service) ConsoleCloseConnection(ctx context.Context, actor, ip, instanc
 		return fmt.Errorf("%w: connection id: %v", ErrInvalidInput, err)
 	}
 
-	snap, err := s.runtimeConsole.GetConnectionsForDeleteCheck(ctx, inst.Id)
+	snap, err := s.runtimeConsole.GetConnectionsForDeleteCheck(ctx, inst.ID)
 	if err != nil {
 		return err
 	}
@@ -997,10 +1004,10 @@ func (s *Service) ConsoleCloseConnection(ctx context.Context, actor, ip, instanc
 		return fmt.Errorf("%w: connection %q not found in active connections snapshot", ErrNotFound, connID)
 	}
 
-	if err := s.runtimeConsole.DeleteConnection(ctx, inst.Id, connID); err != nil {
+	if err := s.runtimeConsole.DeleteConnection(ctx, inst.ID, connID); err != nil {
 		return err
 	}
-	s.runtimeConsole.InvalidateConnectionsCache(inst.Id)
+	s.runtimeConsole.InvalidateConnectionsCache(inst.ID)
 
 	host := strings.TrimSpace(target.Metadata.Host)
 	if host == "" {
@@ -1016,11 +1023,11 @@ func (s *Service) ConsoleCloseConnection(ctx context.Context, actor, ip, instanc
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.console.connection_close",
-		Target: inst.Id,
+		Target: inst.ID,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
-			"instance_id":   inst.Id,
-			"instance_name": inst.GetString("name"),
+			"instance_id":   inst.ID,
+			"instance_name": inst.Name,
 			"connection_id": connID,
 			"old": map[string]any{
 				"host":         host,
@@ -1035,9 +1042,9 @@ func (s *Service) ConsoleCloseConnection(ctx context.Context, actor, ip, instanc
 	return nil
 }
 
-// ConsoleCloseAllConnections 关闭全部活动连接（§2.2 / §2.3）。必须显式传入 confirm=true。
+// ConsoleCloseAllConnections 关闭全部活动连接。必须显式传入 confirm=true。
 func (s *Service) ConsoleCloseAllConnections(ctx context.Context, actor, ip, instanceID string, confirm bool) (int, error) {
-	inst, err := s.requireConsoleInstance(instanceID)
+	inst, err := s.requireConsoleInstance(ctx, instanceID)
 	if err != nil {
 		return 0, err
 	}
@@ -1049,22 +1056,22 @@ func (s *Service) ConsoleCloseAllConnections(ctx context.Context, actor, ip, ins
 	}
 
 	oldCount := 0
-	if snap, sErr := s.runtimeConsole.GetConnectionsForDeleteCheck(ctx, inst.Id); sErr == nil && snap != nil {
+	if snap, sErr := s.runtimeConsole.GetConnectionsForDeleteCheck(ctx, inst.ID); sErr == nil && snap != nil {
 		oldCount = len(snap.Connections)
 	}
-	if err := s.runtimeConsole.DeleteAllConnections(ctx, inst.Id); err != nil {
+	if err := s.runtimeConsole.DeleteAllConnections(ctx, inst.ID); err != nil {
 		return 0, err
 	}
-	s.runtimeConsole.InvalidateConnectionsCache(inst.Id)
+	s.runtimeConsole.InvalidateConnectionsCache(inst.ID)
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.console.connections_close_all",
-		Target: inst.Id,
+		Target: inst.ID,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
-			"instance_id":   inst.Id,
-			"instance_name": inst.GetString("name"),
+			"instance_id":   inst.ID,
+			"instance_name": inst.Name,
 			"old_count":     oldCount,
 			"new":           "all_closed",
 		},
@@ -1097,12 +1104,12 @@ func (s *Service) IssueConsoleLogTicket(userID, tokenKey, instanceID string) (Co
 	if userID == "" {
 		return ConsoleLogTicketResponse{}, fmt.Errorf("%w: user ID is required", ErrInvalidInput)
 	}
-	inst, err := s.requireConsoleInstance(instanceID)
+	inst, err := s.requireConsoleInstance(context.Background(), instanceID)
 	if err != nil {
 		return ConsoleLogTicketResponse{}, err
 	}
 
-	res, err := s.console.logGuard.IssueTicket(userID, tokenKey, inst.Id)
+	res, err := s.console.logGuard.IssueTicket(userID, tokenKey, inst.ID)
 	if err != nil {
 		var rlErr *streamguard.TicketRateLimitError
 		if errors.As(err, &rlErr) {
@@ -1174,7 +1181,7 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 		http.Error(w, tkErr.Error(), http.StatusUnauthorized)
 		return
 	}
-	inst, err := s.requireConsoleInstance(instanceID)
+	inst, err := s.requireConsoleInstance(r.Context(), instanceID)
 	if err != nil {
 		switch s.statusForError(err) {
 		case http.StatusNotFound:
@@ -1191,7 +1198,7 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 		return
 	}
 
-	resv, err := s.console.logGuard.AcquireTicket(ticket, inst.Id)
+	resv, err := s.console.logGuard.AcquireTicket(ticket, inst.ID)
 	if err != nil {
 		switch {
 		case errors.Is(err, streamguard.ErrTooManyConns):
@@ -1245,7 +1252,7 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 		handle.Release()
 	}()
 
-	backlog, sub, err := s.runtimeConsole.SubscribeLogs(inst.Id, level)
+	backlog, sub, err := s.runtimeConsole.SubscribeLogs(inst.ID, level)
 	if err != nil {
 		_ = conn.Close(websocket.StatusInternalError, "failed to subscribe logs")
 		return
@@ -1258,7 +1265,7 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 	}
 	if err := writeConsoleWSJSON(connCtx, conn, map[string]any{
 		"type":        "snapshot",
-		"instance_id": inst.Id,
+		"instance_id": inst.ID,
 		"level":       level,
 		"entries":     backlog,
 	}); err != nil {

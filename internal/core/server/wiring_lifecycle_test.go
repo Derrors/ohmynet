@@ -24,6 +24,8 @@ import (
 	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/mihomo"
+	"github.com/Derrors/ohmynet/internal/mihomo/managed"
+	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 
@@ -648,6 +650,13 @@ func TestServicesStartFailsWhenRequiredDependencyMissing(t *testing.T) {
 			},
 			wantErr: ingress.ErrDependencyMissing,
 		},
+		{
+			name: "missing_mihomo_managed_proxy_state_bridge",
+			breakFn: func(s *server.Services) {
+				s.MihomoManaged.SetProxyStateBridge(nil)
+			},
+			wantErr: managed.ErrDependencyMissing,
+		},
 	}
 
 	for _, tc := range cases {
@@ -672,5 +681,61 @@ func TestServicesStartFailsWhenRequiredDependencyMissing(t *testing.T) {
 				t.Fatalf("expected Services.Start error %v, got %v", tc.wantErr, err)
 			}
 		})
+	}
+}
+
+// TestProxyApplyPlanSurfacesStructuredWarningWhenStateSaveFails 验证端到端 Apply 链路：
+// 当文件写盘与重载均成功，但持久化 proxy_instance_settings 失败时，ApplyPlan 响应返回结构化告警码
+// mihomo.proxy_apply_state_save_failed（同时存在于 warning_codes 与 reconcile_result.steps[].warning_codes）。
+func TestProxyApplyPlanSurfacesStructuredWarningWhenStateSaveFails(t *testing.T) {
+	t.Parallel()
+	e := zzSetupFull(t)
+
+	if _, err := e.svcs.Proxy.CreateRule(e.ctx, "admin1", "192.0.2.1", e.instID, proxy.RuleInput{
+		Raw: "DOMAIN-SUFFIX,warn-state-save.example.com,DIRECT",
+	}); err != nil {
+		t.Fatalf("CreateRule: %v", err)
+	}
+	prev, err := e.svcs.Proxy.PreviewApply(e.ctx, e.instID)
+	if err != nil {
+		t.Fatalf("PreviewApply: %v", err)
+	}
+
+	var failSettings atomic.Bool
+	failSettings.Store(true)
+	e.app.OnRecordUpdate(collections.CollectionProxyInstanceSettings).BindFunc(func(ev *core.RecordEvent) error {
+		if failSettings.Load() {
+			return errors.New("injected proxy_instance_settings write error")
+		}
+		return ev.Next()
+	})
+	defer failSettings.Store(false)
+
+	res, err := e.svcs.Proxy.ApplyPlan(e.ctx, "admin1", "192.0.2.1", e.instID, prev.PlanID)
+	if err != nil || !res.Success {
+		t.Fatalf("ApplyPlan should succeed on config write with structured warning, got err=%v res=%+v", err, res)
+	}
+	foundTop := false
+	for _, w := range res.WarningCodes {
+		if w.Code == managed.WarnProxyApplyStateSaveFailed {
+			foundTop = true
+			break
+		}
+	}
+	if !foundTop {
+		t.Fatalf("expected %q in ApplyResponse.WarningCodes, got %+v", managed.WarnProxyApplyStateSaveFailed, res.WarningCodes)
+	}
+	foundStep := false
+	if res.ReconcileResult != nil {
+		for _, st := range res.ReconcileResult.Steps {
+			for _, w := range st.WarningCodes {
+				if w.Code == managed.WarnProxyApplyStateSaveFailed {
+					foundStep = true
+				}
+			}
+		}
+	}
+	if !foundStep {
+		t.Fatalf("expected %q in ReconcileResult.Steps[].WarningCodes, got %+v", managed.WarnProxyApplyStateSaveFailed, res.ReconcileResult)
 	}
 }

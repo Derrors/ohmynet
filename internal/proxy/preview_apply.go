@@ -63,13 +63,27 @@ type PreviewResponse struct {
 
 // ApplyResponse 是执行 Apply 或历史回滚后的响应体。
 type ApplyResponse struct {
-	PlanID            string            `json:"plan_id"`
-	InstanceID        string            `json:"instance_id"`
-	Mode              string            `json:"mode"`
-	Success           bool              `json:"success"`
-	AfterConfigSHA256 string            `json:"after_config_sha256"`
-	Warnings          []string          `json:"warnings,omitempty"`
-	ReconcileResult   *reconcile.Result `json:"reconcile_result,omitempty"`
+	PlanID            string                  `json:"plan_id"`
+	InstanceID        string                  `json:"instance_id"`
+	Mode              string                  `json:"mode"`
+	Success           bool                    `json:"success"`
+	AfterConfigSHA256 string                  `json:"after_config_sha256"`
+	Warnings          []string                `json:"warnings,omitempty"`
+	WarningCodes      []reconcile.StepWarning `json:"warning_codes,omitempty"`
+	ReconcileResult   *reconcile.Result       `json:"reconcile_result,omitempty"`
+}
+
+func collectReconcileStepWarningCodes(res *reconcile.Result) []reconcile.StepWarning {
+	if res == nil || len(res.Steps) == 0 {
+		return nil
+	}
+	var out []reconcile.StepWarning
+	for _, st := range res.Steps {
+		if len(st.WarningCodes) > 0 {
+			out = append(out, st.WarningCodes...)
+		}
+	}
+	return out
 }
 
 type pendingProxyPlan struct {
@@ -106,62 +120,66 @@ func (p *pendingProxyPlan) toConfigApplySpec(note, auditAction string, auditDeta
 	}
 }
 
-// PreviewApply 为指定实例编译当前代理配置并生成脱敏预览 Plan（§7）。
+// PreviewApply 为指定实例编译当前代理配置并生成脱敏预览 Plan。
 func (s *Service) PreviewApply(ctx context.Context, instanceID string) (*PreviewResponse, error) {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	if !inst.GetBool("manage_config") {
+	if !inst.ManageConfig {
 		return nil, ErrManageConfigRequired
 	}
 	if s.mihomoConfig == nil {
 		return nil, errors.New("mihomo config bridge unavailable")
 	}
 
-	lock := s.instanceLock(inst.Id)
+	lock := s.instanceLock(inst.ID)
 	lock.Lock()
 	defer lock.Unlock()
 
-	pending, err := s.buildPendingApplyPlanLocked(ctx, inst.Id)
+	pending, err := s.buildPendingApplyPlanLocked(ctx, inst.ID)
 	if err != nil {
 		return nil, err
 	}
 	if pending.preview != nil && pending.preview.Noop {
-		s.clearInstanceDirty(inst.Id)
+		s.clearInstanceDirty(inst.ID)
 	}
 	s.storePendingPlan(pending)
 	return pending.preview, nil
 }
 
-// ApplyPlan 经由 mihomo_config Reconciler 执行先前预览生成的 Plan（D2、D3、§5）。
+// ApplyPlan 经由 mihomo_config Reconciler 执行先前预览生成的 Plan。
 func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID string) (*ApplyResponse, error) {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	// M3：持 proxy 实例锁覆盖「ExecuteProxyFull + 保存已部署记录」整段，
+	// 持 proxy 实例锁覆盖「ExecuteProxyFull + 保存已部署记录」整段，
 	// 与 RefreshSource / OnManagedDirectRulesChanged 的锁序（proxy.instanceLock -> managed.instanceLock）保持严格一致，
 	// 防止手动 Apply 与自动应用交错导致旧内容覆盖新的已部署记录。
-	lock := s.instanceLock(inst.Id)
+	lock := s.instanceLock(inst.ID)
 	lock.Lock()
 	defer lock.Unlock()
 
-	inst, err = s.findInstance(inst.Id)
+	inst, err = s.getInstance(ctx, inst.ID)
 	if err != nil {
 		return nil, err
 	}
-	if !inst.GetBool("manage_config") {
+	if !inst.ManageConfig {
 		return nil, ErrManageConfigRequired
 	}
-	if normalizeProxyMode(inst.GetString("proxy_mode")) != ProxyModeFull {
+	instSettings, err := s.getInstanceSettings(s.app, inst.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read proxy instance settings: %w", err)
+	}
+	if instSettings.ProxyMode != ProxyModeFull {
 		return nil, ErrReadOnlyMode
 	}
 	if s.mihomoConfig == nil {
 		return nil, errors.New("mihomo config bridge unavailable")
 	}
 
-	pending, err := s.consumePendingPlan(inst.Id, planID)
+	pending, err := s.consumePendingPlan(inst.ID, planID)
 	if err != nil {
 		return nil, err
 	}
@@ -178,39 +196,41 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 	if err != nil {
 		return &ApplyResponse{
 			PlanID:            pending.id,
-			InstanceID:        inst.Id,
+			InstanceID:        inst.ID,
 			Mode:              pending.mode,
 			Success:           false,
 			AfterConfigSHA256: pending.afterConfigSHA,
+			WarningCodes:      collectReconcileStepWarningCodes(res),
 			ReconcileResult:   res,
 		}, err
 	}
-	// M4b A3 / M2：Apply（含 noop Apply 与 proxy_rollback）成功后，将实际部署内容加密保存为已部署记录；
+	// Apply（含 noop Apply 与 proxy_rollback）成功后，将实际部署内容加密保存为已部署记录；
 	// 若保存失败，saveDeployedArtifactLocked 已清空 deployed_ref 并写审计，此处在响应中附带告警，后续 /sub 将按哈希补建。
 	var warnings []string
 	if s.secrets != nil {
-		if _, saveErr := s.saveDeployedArtifactLocked(ctx, actor, ip, inst.Id, pending.mode, pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil {
+		if _, saveErr := s.saveDeployedArtifactLocked(ctx, actor, ip, inst.ID, pending.mode, pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil {
 			if s.logger != nil {
-				s.logger.Warn("failed to persist encrypted deployed proxy artifact", "instance_id", inst.Id, "mode", pending.mode, "error", saveErr)
+				s.logger.Warn("failed to persist encrypted deployed proxy artifact", "instance_id", inst.ID, "mode", pending.mode, "error", saveErr)
 			}
 			warnings = append(warnings, fmt.Sprintf("已应用配置，但已部署记录保存失败（旧引用已清空，后续按设备订阅拉取将自动按哈希补建）：%v", saveErr))
 		}
 	}
-	s.markInstanceApplied(inst.Id)
+	s.markInstanceApplied(inst.ID)
 	return &ApplyResponse{
 		PlanID:            pending.id,
-		InstanceID:        inst.Id,
+		InstanceID:        inst.ID,
 		Mode:              pending.mode,
 		Success:           res == nil || res.Success,
 		AfterConfigSHA256: pending.afterConfigSHA,
 		Warnings:          warnings,
+		WarningCodes:      collectReconcileStepWarningCodes(res),
 		ReconcileResult:   res,
 	}, nil
 }
 
 // ListConfigSnapshots 列出该实例由 mihomo_config 归档的加密快照历史（不含正文）。
 func (s *Service) ListConfigSnapshots(ctx context.Context, instanceID string) ([]ConfigSnapshotSummary, error) {
-	if _, err := s.findInstance(instanceID); err != nil {
+	if _, err := s.getInstance(ctx, instanceID); err != nil {
 		return nil, err
 	}
 	if s.mihomoConfig == nil {
@@ -219,15 +239,15 @@ func (s *Service) ListConfigSnapshots(ctx context.Context, instanceID string) ([
 	return s.mihomoConfig.ListSnapshots(ctx, instanceID)
 }
 
-// PreviewRollback 为从历史快照回滚生成预览 Plan（A4 #2）：
+// PreviewRollback 为从历史快照回滚生成预览 Plan：
 //   - scope="" 或 "proxy_keys"（默认）：仅恢复快照中的 5 个接管键和 provider 文件，保留当前文件的 dns/tun 等非接管部分；
 //   - scope="full_file"（需用户明确选择）：恢复整个 config.yaml 与 provider 文件，并附加覆盖非接管键告警。
 func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID, scope string) (*PreviewResponse, error) {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	if !inst.GetBool("manage_config") {
+	if !inst.ManageConfig {
 		return nil, ErrManageConfigRequired
 	}
 	if s.mihomoConfig == nil {
@@ -241,15 +261,15 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID, s
 		return nil, fmt.Errorf("%w: rollback scope must be 'proxy_keys' or 'full_file'", ErrInvalidInput)
 	}
 
-	lock := s.instanceLock(inst.Id)
+	lock := s.instanceLock(inst.ID)
 	lock.Lock()
 	defer lock.Unlock()
 
-	curCfg, curCfgSHA, curProvs, curProvSHAs, err := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
+	curCfg, curCfgSHA, curProvs, curProvSHAs, err := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.ID)
 	if err != nil {
 		return nil, err
 	}
-	bundle, _, err := s.mihomoConfig.ReadSnapshotBundle(ctx, inst.Id, strings.TrimSpace(snapshotID))
+	bundle, _, err := s.mihomoConfig.ReadSnapshotBundle(ctx, inst.ID, strings.TrimSpace(snapshotID))
 	if err != nil {
 		return nil, err
 	}
@@ -330,8 +350,8 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID, s
 	expiresAt := s.now().UTC().Add(s.planTTL)
 	preview := &PreviewResponse{
 		PlanID:             planID,
-		InstanceID:         inst.Id,
-		InstanceName:       inst.GetString("name"),
+		InstanceID:         inst.ID,
+		InstanceName:       inst.Name,
 		Mode:               "rollback",
 		Scope:              cleanScope,
 		RollbackSnapshotID: strings.TrimSpace(snapshotID),
@@ -346,7 +366,7 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID, s
 
 	pending := &pendingProxyPlan{
 		id:                     planID,
-		instanceID:             inst.Id,
+		instanceID:             inst.ID,
 		mode:                   "proxy_rollback",
 		scope:                  cleanScope,
 		rollbackSnapshotID:     strings.TrimSpace(snapshotID),
@@ -364,10 +384,10 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID, s
 	return preview, nil
 }
 
-// OnManagedDirectRulesChanged 实现 A5 #2 协同入口（由 core/server 注入 managed.Service）：
+// OnManagedDirectRulesChanged 实现托管直连规则协同入口（由组合根桥接注入 managed.Service）：
 // 当 proxy_mode=full 的实例收到 OwnerSync 更新 rule_direct 时：
 //   - 编译当前模型生成 Plan；
-//   - 若 autoApplyOwned=true 且配置文件哈希等于 last_proxy_apply_sha256、provider 文件与其余 4 个顶层键均无变化、
+//   - 若 autoApplyOwned=true 且配置文件哈希等于 last_apply_sha256、provider 文件与其余 4 个顶层键均无变化、
 //     且 rules 中变动仅属于该 owner 的 # ohmynet:managed 行，则经由 proxy_full 自动应用；
 //   - 否则保留待确认 Plan 并返回 AutoApplySkipped 提示。
 func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instanceID, owner string, autoApplyOwned bool) (
@@ -379,19 +399,32 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 	planErrStr string,
 	applyErrStr string,
 ) {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return "", false, false, false, "", err.Error(), ""
 	}
-	if normalizeProxyMode(inst.GetString("proxy_mode")) != ProxyModeFull || s.mihomoConfig == nil {
+	instSettings, err := s.getInstanceSettings(s.app, inst.ID)
+	if err != nil {
+		return "", false, false, false, "", err.Error(), ""
+	}
+	if instSettings.ProxyMode != ProxyModeFull || s.mihomoConfig == nil {
 		return "", false, false, false, "", "", ""
 	}
 
-	lock := s.instanceLock(inst.Id)
+	lock := s.instanceLock(inst.ID)
 	lock.Lock()
 	defer lock.Unlock()
 
-	pending, err := s.buildPendingApplyPlanLocked(ctx, inst.Id)
+	// 持锁后重读设置，防止在等锁期间已切出 full 模式或更新了基线哈希。
+	instSettings, err = s.getInstanceSettings(s.app, inst.ID)
+	if err != nil {
+		return "", false, false, false, "", err.Error(), ""
+	}
+	if instSettings.ProxyMode != ProxyModeFull {
+		return "", false, false, false, "", "", ""
+	}
+
+	pending, err := s.buildPendingApplyPlanLocked(ctx, inst.ID)
 	if err != nil {
 		return "", false, false, false, "", err.Error(), ""
 	}
@@ -400,18 +433,18 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 	}
 
 	if !autoApplyOwned {
-		s.markInstanceModelChanged(inst.Id)
+		s.markInstanceModelChanged(inst.ID)
 		s.storePendingPlan(pending)
 		return pending.id, true, false, false, "", "", ""
 	}
 
-	// 检查是否满足 A5 #2 自动应用条件：
-	// 1. config.yaml 未被外部修改（当前哈希 == last_proxy_apply_sha256）；
+	// 检查是否满足自动应用条件：
+	// 1. config.yaml 未被外部修改（当前哈希 == last_apply_sha256）；
 	// 2. provider 文件无任何变化；
 	// 3. 仅 rules 变化，且全部变化行均为该 owner 的 # ohmynet:managed owner=<owner> 行。
-	lastApplied := strings.TrimSpace(inst.GetString("last_proxy_apply_sha256"))
+	lastApplied := instSettings.LastApplySHA256
 	if lastApplied == "" || lastApplied != pending.beforeConfigSHA {
-		s.markInstanceModelChanged(inst.Id)
+		s.markInstanceModelChanged(inst.ID)
 		s.storePendingPlan(pending)
 		return pending.id, true, false, true, "config_modified_externally", "", ""
 	}
@@ -420,13 +453,13 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 		desiredProvSHAs[k] = sha256HexBytes(v)
 	}
 	if !equalStringMaps(pending.beforeProviderSHAs, desiredProvSHAs) {
-		s.markInstanceModelChanged(inst.Id)
+		s.markInstanceModelChanged(inst.ID)
 		s.storePendingPlan(pending)
 		return pending.id, true, false, true, "pending_unconfirmed_proxy_changes", "", ""
 	}
-	curCfg, _, _, _, rErr := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
+	curCfg, _, _, _, rErr := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.ID)
 	if rErr != nil || !onlyOwnerDirectRulesChanged(curCfg, pending.newConfigBytes, owner) {
-		s.markInstanceModelChanged(inst.Id)
+		s.markInstanceModelChanged(inst.ID)
 		s.storePendingPlan(pending)
 		return pending.id, true, false, true, "pending_unconfirmed_proxy_changes", "", ""
 	}
@@ -441,11 +474,11 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 		return pending.id, true, false, false, "", "", aErr.Error()
 	}
 	if s.secrets != nil {
-		if _, saveErr := s.saveDeployedArtifactLocked(ctx, actor, "127.0.0.1", inst.Id, "owned_auto_apply", pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil && s.logger != nil {
-			s.logger.Warn("failed to persist deployed artifact after owned auto-apply", "instance_id", inst.Id, "error", saveErr)
+		if _, saveErr := s.saveDeployedArtifactLocked(ctx, actor, "127.0.0.1", inst.ID, "owned_auto_apply", pending.newConfigBytes, pending.desiredProviderFiles); saveErr != nil && s.logger != nil {
+			s.logger.Warn("failed to persist deployed artifact after owned auto-apply", "instance_id", inst.ID, "error", saveErr)
 		}
 	}
-	s.markInstanceApplied(inst.Id)
+	s.markInstanceApplied(inst.ID)
 	return pending.id, false, true, false, "", "", ""
 }
 
@@ -454,11 +487,15 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 // -----------------------------------------------------------------------------
 
 func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID string) (*pendingProxyPlan, error) {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	compileIn, err := s.assembleCompileInput(ctx, inst.Id)
+	instSettings, err := s.getInstanceSettings(s.app, inst.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read proxy instance settings: %w", err)
+	}
+	compileIn, err := s.assembleCompileInput(ctx, inst.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -467,7 +504,7 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 		return nil, err
 	}
 
-	curCfg, curCfgSHA, curProvs, curProvSHAs, err := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.Id)
+	curCfg, curCfgSHA, curProvs, curProvSHAs, err := s.mihomoConfig.ReadConfigAndProviders(ctx, inst.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -487,8 +524,8 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 		sourceIDByFile[fname] = struct{ id, name string }{id: pf.SourceID, name: pf.SourceName}
 	}
 
-	// M9：仅将受 ohmynet 管理的 provider 文件纳入变更摘要与 noop 比较；目录中用户自行放置的未知文件不删除，并在预览中告警。
-	lastApplyState := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+	// 仅将受 ohmynet 管理的 provider 文件纳入变更摘要与 noop 比较；目录中用户自行放置的未知文件不删除，并在预览中告警。
+	lastApplyState := instSettings.LastApplyState
 	managedFileSet := make(map[string]bool, len(lastApplyState.ManagedProviderFiles)+len(desiredFileSet))
 	for _, fn := range lastApplyState.ManagedProviderFiles {
 		managedFileSet[fn] = true
@@ -506,7 +543,7 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 	}
 
 	warnings := append([]CompileWarning(nil), compiled.Warnings...)
-	if unknownFiles, uErr := s.mihomoConfig.ListUnknownProviderFiles(ctx, inst.Id, desiredFileSet); uErr == nil && len(unknownFiles) > 0 {
+	if unknownFiles, uErr := s.mihomoConfig.ListUnknownProviderFiles(ctx, inst.ID, desiredFileSet); uErr == nil && len(unknownFiles) > 0 {
 		warnings = append(warnings, CompileWarning{
 			Code:    "unknown_provider_dir_files",
 			Message: fmt.Sprintf("ohmynet-providers/ 目录中存在未知文件，ohmynet 不会删除它们：%s", strings.Join(unknownFiles, ", ")),
@@ -535,7 +572,7 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 		}
 	}
 
-	// M4b §4 #1：若受管 provider 文件无变更，且新旧 config.yaml 在 5 个接管键语义、键序、空键与托管 rule_direct 标记上完全一致
+	// 若受管 provider 文件无变更，且新旧 config.yaml 在 5 个接管键语义、键序、空键与托管 rule_direct 标记上完全一致
 	// （仅存在受管区内的普通注释差异），保持原 config.yaml 字节不变，使导入后首次预览 Plan 为 noop 且 redacted_config_diff 为空。
 	if equalStringMaps(curManagedProvSHAs, desiredProvSHAs) && semanticEqualManagedConfigsParsed(curRoot, curLines, newRoot, newLines) {
 		newCfgBytes = curCfg
@@ -546,7 +583,7 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 	// 先在只读 AST 上计算段级变更摘要（后续脱敏会原地改写 curDoc/newDoc 标量值与注释）。
 	summary := computeSectionChangeSummaryParsed(curRoot, newRoot, curManagedProvs, desiredProvs, sourceIDByFile)
 
-	lastApplied := strings.TrimSpace(inst.GetString("last_proxy_apply_sha256"))
+	lastApplied := instSettings.LastApplySHA256
 	extMod := lastApplied != "" && lastApplied != curCfgSHA
 
 	var (
@@ -570,9 +607,9 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 
 	extDiff := ""
 	if extMod {
-		// 若存在外部修改，尝试对照最近一次 Apply 快照给出脱敏的外部修改 diff（§5 #5），复用已脱敏的 beforeRedacted。
-		if snaps, sErr := s.mihomoConfig.ListSnapshots(ctx, inst.Id); sErr == nil && len(snaps) > 0 {
-			if b, _, bErr := s.mihomoConfig.ReadSnapshotBundle(ctx, inst.Id, snaps[0].ID); bErr == nil && b != nil {
+		// 若存在外部修改，尝试对照最近一次 Apply 快照给出脱敏的外部修改 diff，复用已脱敏的 beforeRedacted。
+		if snaps, sErr := s.mihomoConfig.ListSnapshots(ctx, inst.ID); sErr == nil && len(snaps) > 0 {
+			if b, _, bErr := s.mihomoConfig.ReadSnapshotBundle(ctx, inst.ID, snaps[0].ID); bErr == nil && b != nil {
 				if !hasBeforeRed {
 					if br, rErr := redactParsedYAMLDocInPlace(s.redactKey, curDoc); rErr == nil {
 						beforeRedacted = br
@@ -590,7 +627,7 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 
 	noop := curCfgSHA == afterCfgSHA && equalStringMaps(curManagedProvSHAs, desiredProvSHAs)
 	autoApplyCheck := evaluatePreviewD6Status(
-		inst.GetBool("auto_apply_subscriptions"),
+		instSettings.AutoApplySubscriptions,
 		lastApplied,
 		curCfgSHA,
 		afterCfgSHA,
@@ -602,8 +639,8 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 	expiresAt := s.now().UTC().Add(s.planTTL)
 	preview := &PreviewResponse{
 		PlanID:             planID,
-		InstanceID:         inst.Id,
-		InstanceName:       inst.GetString("name"),
+		InstanceID:         inst.ID,
+		InstanceName:       inst.Name,
 		Mode:               "apply",
 		Scope:              "proxy_keys",
 		Noop:               noop,
@@ -620,7 +657,7 @@ func (s *Service) buildPendingApplyPlanLocked(ctx context.Context, instanceID st
 
 	return &pendingProxyPlan{
 		id:                     planID,
-		instanceID:             inst.Id,
+		instanceID:             inst.ID,
 		mode:                   "proxy_full",
 		scope:                  "proxy_keys",
 		beforeConfigSHA:        curCfgSHA,
@@ -640,8 +677,8 @@ func (s *Service) assembleCompileInput(ctx context.Context, instanceID string) (
 		PlaceholderKeywords: s.placeholderKeywords,
 		Now:                 s.now().UTC(),
 	}
-	if inst, err := s.findInstance(instanceID); err == nil {
-		in.Layout = decodeJSONField[*ImportLayout](inst, "proxy_import_layout")
+	if instSettings, err := s.getInstanceSettings(s.app, instanceID); err == nil {
+		in.Layout = instSettings.ImportLayout
 	}
 
 	srcRecs, err := s.listSourceRecords(instanceID)
@@ -684,7 +721,7 @@ func (s *Service) assembleCompileInput(ctx context.Context, instanceID string) (
 				}
 			}
 		} else {
-			nodes, hasSnap, err := s.loadLatestSnapshotNodes(r)
+			nodes, hasSnap, err := s.loadLatestSnapshotNodes(ctx, r)
 			if err != nil {
 				return in, err
 			}

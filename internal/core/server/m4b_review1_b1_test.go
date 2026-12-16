@@ -182,7 +182,6 @@ rules:
 	instRec.Set("config_path", cfgPath)
 	instRec.Set("reload_path", cfgPath)
 	instRec.Set("manage_config", true)
-	instRec.Set("proxy_mode", "off")
 	instRec.Set("enabled", true)
 	if err := app.Save(instRec); err != nil {
 		t.Fatal(err)

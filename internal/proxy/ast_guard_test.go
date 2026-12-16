@@ -28,6 +28,7 @@ func TestProxyModuleBoundaryASTGuard(t *testing.T) {
 	}
 
 	forbiddenTables := map[string]bool{
+		"mihomo_instances":       true,
 		"mihomo_managed_entries": true,
 		"secrets":                true,
 		"snapshots":              true,
@@ -52,7 +53,6 @@ func TestProxyModuleBoundaryASTGuard(t *testing.T) {
 	}
 
 	allowedMigrationConsts := map[string]bool{
-		"CollectionMihomoInstances":          true,
 		"CollectionProxySources":             true,
 		"CollectionProxySnapshots":           true,
 		"CollectionProxyNodesManual":         true,
@@ -61,6 +61,7 @@ func TestProxyModuleBoundaryASTGuard(t *testing.T) {
 		"CollectionProxyRules":               true,
 		"CollectionProxyImports":             true,
 		"CollectionProxyDeviceSubscriptions": true,
+		"CollectionProxyInstanceSettings":    true,
 	}
 
 	fset := token.NewFileSet()

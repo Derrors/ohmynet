@@ -50,6 +50,8 @@ var (
 	ErrManualRollbackRequired = errors.New("manual rollback required")
 	// ErrEditInvariantViolation 表示写回前不变量校验未通过（非托管字节或非托管列表顺序发生变化），已中止写入（B1）。
 	ErrEditInvariantViolation = errors.New("managed config edit invariant check failed")
+	// ErrDependencyMissing 表示必需的跨模块依赖尚未通过装配注入。
+	ErrDependencyMissing = errors.New("mihomo managed required dependency not configured")
 )
 
 // 结构化告警码与漂移码（M13：由前端按当前语言环境翻译，后端不再输出写死中文）。
@@ -68,10 +70,11 @@ const (
 	DriftCodeModifiedExternally = "mihomo.drift.modified_externally"
 	DriftCodeOrphanInFile       = "mihomo.drift.orphan_in_file"
 
-	// R3：Apply 步骤告警码与失败/人工介入错误码（前端统一经 m3aWarnings.* 翻译）
-	WarnSelectorQueryFailed   = "mihomo.selector_query_failed"
-	WarnSelectorOptionMissing = "mihomo.selector_option_missing"
-	WarnSelectorRestoreFailed = "mihomo.selector_restore_failed"
+	// Apply 步骤告警码与失败/人工介入错误码（前端统一经 m3aWarnings.* 翻译）
+	WarnSelectorQueryFailed       = "mihomo.selector_query_failed"
+	WarnSelectorOptionMissing     = "mihomo.selector_option_missing"
+	WarnSelectorRestoreFailed     = "mihomo.selector_restore_failed"
+	WarnProxyApplyStateSaveFailed = "mihomo.proxy_apply_state_save_failed"
 
 	ErrCodeVerifyMissingDirectRules   = "mihomo.verify_missing_direct_rules"
 	ErrCodeManualRollbackReadFailed   = "mihomo.manual_rollback_read_failed"

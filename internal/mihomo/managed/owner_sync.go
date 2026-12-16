@@ -316,10 +316,18 @@ func (s *Service) syncOwnerForInstance(
 		}
 	}
 
-	// M4a A5 #2 / B1：proxy_mode=full 时，rule_direct 由 proxy 编译器负责；
-	// 上方托管块 Apply（如 fake-ip-filter / tun）已同步推进 last_proxy_apply_sha256，
-	// 此处再通知 proxy 桥接完成 rule_direct 协同，并保证合并后的 AutoApplied / AutoApplySkipped 标志绝不自相矛盾。
-	if strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full") {
+	// proxy_mode=full 时，rule_direct 由 proxy 编译器负责；
+	// 上方托管块 Apply（如 fake-ip-filter / tun）已同步推进已部署哈希，
+	// 此处再经由 proxy 接口核对接管模式并通知桥接完成 rule_direct 协同，保证合并后的标志绝不自相矛盾。
+	ps, err := s.requireProxyStateBridge()
+	if err != nil {
+		return nil, err
+	}
+	proxyState, err := ps.GetProxyState(ctx, inst.Id)
+	if err != nil {
+		return nil, fmt.Errorf("read proxy mode for owner sync: %w", err)
+	}
+	if strings.EqualFold(strings.TrimSpace(proxyState.ProxyMode), "full") {
 		if bridge := s.getFullModeProxyBridge(); bridge != nil {
 			pRes, bErr := bridge.OnManagedDirectRulesChanged(ctx, actor, inst.Id, owner, inst.GetBool("auto_apply_owned"))
 			if bErr != nil {
@@ -424,6 +432,10 @@ func (s *Service) OwnerManagedStatus(ctx context.Context, owner string, expected
 		wantKeys[entryKey{kind: e.kind, value: e.value}] = struct{}{}
 	}
 
+	ps, err := s.requireProxyStateBridge()
+	if err != nil {
+		return nil, err
+	}
 	instCol, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil, err
@@ -498,46 +510,52 @@ func (s *Service) OwnerManagedStatus(ctx context.Context, owner string, expected
 				}
 			}
 		}
-		// M4a A5 #3 / M1：proxy_mode=full 时，buildApplyPlan 跳过了 rules 段，
+		// proxy_mode=full 时，buildApplyPlan 跳过了 rules 段，
 		// 因此需双向核对配置文件 rules：
-		//   1. 期望的 rule_direct 均已生效（若存在同名非托管用户规则，视同 M2 去重跳过不误报待确认）；
-		//   2. 配置文件中任何带 owner=<cleanOwner> 的托管 rule_direct 行，若已不在期望集合中（残留条目），均判为待确认！
-		if !ownerPending && strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full") {
-			_, cfgPath, cfgErr := s.requireManagedInstance(inst.Id)
-			if cfgErr != nil {
-				out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, cfgErr))
+		//   1. 期望的 rule_direct 均已生效（若存在同名非托管用户规则，视同去重跳过不误报待确认）；
+		//   2. 配置文件中任何带 owner=<cleanOwner> 的托管 rule_direct 行，若已不在期望集合中（残留条目），均判为待确认。
+		if !ownerPending {
+			proxyState, stateErr := ps.GetProxyState(ctx, inst.Id)
+			if stateErr != nil {
+				out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, stateErr))
 				continue
 			}
-			rawCfg, _, rErr := ReadRegularConfigWithFS(s.getFS(), cfgPath)
-			if rErr != nil {
-				out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, rErr))
-				continue
-			}
-			inspected, iErr := InspectConfig(rawCfg)
-			if iErr != nil {
-				out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, iErr))
-				continue
-			}
-			presentDirect := make(map[string]bool)
-			for _, item := range inspected.ManagedItems {
-				if item.Kind != KindRuleDirect {
+			if strings.EqualFold(strings.TrimSpace(proxyState.ProxyMode), "full") {
+				_, cfgPath, cfgErr := s.requireManagedInstance(inst.Id)
+				if cfgErr != nil {
+					out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, cfgErr))
 					continue
 				}
-				presentDirect[item.Value] = true
-				// M1：检查该 owner 在配置文件中是否存在已删除但尚未移除的残留托管行
-				if strings.TrimSpace(item.OwnedBy) == cleanOwner {
-					if _, stillWanted := wantKeys[entryKey{kind: KindRuleDirect, value: item.Value}]; !stillWanted {
-						ownerPending = true
-						break
+				rawCfg, _, rErr := ReadRegularConfigWithFS(s.getFS(), cfgPath)
+				if rErr != nil {
+					out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, rErr))
+					continue
+				}
+				inspected, iErr := InspectConfig(rawCfg)
+				if iErr != nil {
+					out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, iErr))
+					continue
+				}
+				presentDirect := make(map[string]bool)
+				for _, item := range inspected.ManagedItems {
+					if item.Kind != KindRuleDirect {
+						continue
+					}
+					presentDirect[item.Value] = true
+					if strings.TrimSpace(item.OwnedBy) == cleanOwner {
+						if _, stillWanted := wantKeys[entryKey{kind: KindRuleDirect, value: item.Value}]; !stillWanted {
+							ownerPending = true
+							break
+						}
 					}
 				}
-			}
-			if !ownerPending {
-				unmanagedDirect := collectUnmanagedDirectRuleDomains(rawCfg)
-				for wk := range wantKeys {
-					if wk.kind == KindRuleDirect && !presentDirect[wk.value] && !unmanagedDirect[wk.value] {
-						ownerPending = true
-						break
+				if !ownerPending {
+					unmanagedDirect := collectUnmanagedDirectRuleDomains(rawCfg)
+					for wk := range wantKeys {
+						if wk.kind == KindRuleDirect && !presentDirect[wk.value] && !unmanagedDirect[wk.value] {
+							ownerPending = true
+							break
+						}
 					}
 				}
 			}

@@ -369,8 +369,6 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 	inst.Set("reload_path", cfgPath)
 	inst.Set("manage_config", true)
 	inst.Set("auto_apply_owned", false)
-	inst.Set("proxy_mode", "off")
-	inst.Set("auto_apply_subscriptions", false)
 	inst.Set("enabled", true)
 	if err := app.Save(inst); err != nil {
 		t.Fatal(err)
@@ -524,7 +522,8 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 	}
 
 	// 记录一个历史快照点供后面回滚验证（先再做一次 Apply 以便有一个含 4 节点 provider-a 的已归档快照）
-	if _, err := svcs.Proxy.UpdateInstanceSettings(ctx, "admin1", "192.0.2.1", inst.Id, true); err != nil {
+	autoOn := true
+	if _, err := svcs.Proxy.ApplyInstanceSettings(ctx, "admin1", "192.0.2.1", inst.Id, proxy.InstanceSettingsInput{AutoApplySubscriptions: &autoOn}); err != nil {
 		t.Fatal(err)
 	}
 	// Step 5: D6 自动应用（4 -> 5 节点自动应用，且触发加密快照归档 4 节点版本！）
@@ -719,7 +718,6 @@ rules:
 	inst.Set("config_path", cfgPath)
 	inst.Set("reload_path", cfgPath)
 	inst.Set("manage_config", true)
-	inst.Set("proxy_mode", "off")
 	inst.Set("enabled", true)
 	if err := app.Save(inst); err != nil {
 		t.Fatal(err)

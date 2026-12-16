@@ -43,8 +43,8 @@ type GroupInput struct {
 // Groups CRUD & Member Preview
 // -----------------------------------------------------------------------------
 
-func (s *Service) ListGroups(_ context.Context, instanceID string) ([]GroupDTO, error) {
-	if _, err := s.findInstance(instanceID); err != nil {
+func (s *Service) ListGroups(ctx context.Context, instanceID string) ([]GroupDTO, error) {
+	if _, err := s.getInstance(ctx, instanceID); err != nil {
 		return nil, err
 	}
 	recs, err := s.listGroupRecords(instanceID)
@@ -59,7 +59,7 @@ func (s *Service) ListGroups(_ context.Context, instanceID string) ([]GroupDTO, 
 }
 
 func (s *Service) CreateGroup(ctx context.Context, actor, ip, instanceID string, in GroupInput) (*GroupDTO, error) {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -70,13 +70,13 @@ func (s *Service) CreateGroup(ctx context.Context, actor, ip, instanceID string,
 	if err != nil {
 		return nil, err
 	}
-	existing, _ := s.listGroupRecords(inst.Id)
+	existing, _ := s.listGroupRecords(inst.ID)
 	order := len(existing) + 1
 	if in.Order != nil && *in.Order > 0 {
 		order = *in.Order
 	}
 	rec := core.NewRecord(col)
-	rec.Set("instance", inst.Id)
+	rec.Set("instance", inst.ID)
 	rec.Set("name", strings.TrimSpace(in.Name))
 	rec.Set("type", strings.ToLower(strings.TrimSpace(in.Type)))
 	rec.Set("members", nonNilStrings(in.Members))
@@ -89,13 +89,13 @@ func (s *Service) CreateGroup(ctx context.Context, actor, ip, instanceID string,
 		return nil, fmt.Errorf("%w: save proxy group: %v", ErrConflict, err)
 	}
 	dto := recordToGroupDTO(rec)
-	s.markInstanceModelChanged(inst.Id)
+	s.markInstanceModelChanged(inst.ID)
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.group.create",
 		Target: rec.Id,
 		Result: audit.ResultOK,
-		Detail: map[string]any{"instance_id": inst.Id, "name": dto.Name, "type": dto.Type},
+		Detail: map[string]any{"instance_id": inst.ID, "name": dto.Name, "type": dto.Type},
 		IP:     ip,
 	})
 	return &dto, nil
@@ -168,8 +168,8 @@ func (s *Service) ReorderGroups(ctx context.Context, actor, ip, instanceID strin
 }
 
 // PreviewGroupMembers 按 use + filter + exclude_filter 计算策略组实际会匹配到的节点名列表（供 UI 组预览，§8）。
-func (s *Service) PreviewGroupMembers(_ context.Context, instanceID string, useSources []string, filter, excludeFilter string) ([]string, error) {
-	if _, err := s.findInstance(instanceID); err != nil {
+func (s *Service) PreviewGroupMembers(ctx context.Context, instanceID string, useSources []string, filter, excludeFilter string) ([]string, error) {
+	if _, err := s.getInstance(ctx, instanceID); err != nil {
 		return nil, err
 	}
 	var filterRe, excludeRe *regexp.Regexp
@@ -202,7 +202,7 @@ func (s *Service) PreviewGroupMembers(_ context.Context, instanceID string, useS
 		if !sr.GetBool("enabled") || !wantUse[sr.GetString("name")] {
 			continue
 		}
-		rawNodes, hasSnap, err := s.loadLatestSnapshotNodes(sr)
+		rawNodes, hasSnap, err := s.loadLatestSnapshotNodes(ctx, sr)
 		if err != nil || !hasSnap {
 			continue
 		}
@@ -263,7 +263,7 @@ func recordToGroupDTO(r *core.Record) GroupDTO {
 }
 
 func (s *Service) reorderRecords(ctx context.Context, actor, ip, instanceID, colName, auditAction string, orderedIDs []string) error {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return err
 	}
@@ -273,8 +273,8 @@ func (s *Service) reorderRecords(ctx context.Context, actor, ip, instanceID, col
 			if err != nil {
 				return fmt.Errorf("%w: record %q not found", ErrNotFound, id)
 			}
-			if rec.GetString("instance") != inst.Id {
-				return fmt.Errorf("%w: record %q does not belong to instance %q", ErrInvalidInput, id, inst.Id)
+			if rec.GetString("instance") != inst.ID {
+				return fmt.Errorf("%w: record %q does not belong to instance %q", ErrInvalidInput, id, inst.ID)
 			}
 			rec.Set("order", idx+1)
 			if err := txApp.Save(rec); err != nil {
@@ -285,11 +285,11 @@ func (s *Service) reorderRecords(ctx context.Context, actor, ip, instanceID, col
 	}); err != nil {
 		return err
 	}
-	s.markInstanceModelChanged(inst.Id)
+	s.markInstanceModelChanged(inst.ID)
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: auditAction,
-		Target: inst.Id,
+		Target: inst.ID,
 		Result: audit.ResultOK,
 		Detail: map[string]any{"count": len(orderedIDs)},
 		IP:     ip,

@@ -53,6 +53,18 @@ type tunnelTestEnv struct {
 	dnsErrs map[string]error
 }
 
+type noopProxyStateBridge struct{}
+
+func (noopProxyStateBridge) GetProxyState(_ context.Context, _ string) (managed.ProxyInstanceState, error) {
+	return managed.ProxyInstanceState{ProxyMode: "off"}, nil
+}
+func (noopProxyStateBridge) AdvanceProxyApplySHA(_ context.Context, _, _, _ string) error {
+	return nil
+}
+func (noopProxyStateBridge) SaveProxyFullApplyState(_ context.Context, _, _, _ string, _ *managed.ProxyApplyState) error {
+	return nil
+}
+
 func setupTunnelTestEnv(t *testing.T) *tunnelTestEnv {
 	t.Helper()
 	dataRoot := t.TempDir()
@@ -95,6 +107,7 @@ func setupTunnelTestEnv(t *testing.T) *tunnelTestEnv {
 		Snapshots:  snapSvc,
 		Audit:      auditSvc,
 		Reconciler: recExec,
+		ProxyState: noopProxyStateBridge{},
 	})
 	if err != nil {
 		t.Fatal(err)

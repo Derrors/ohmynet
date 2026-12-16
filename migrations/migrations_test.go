@@ -28,6 +28,19 @@ func newTestApp(t *testing.T) core.App {
 	return app
 }
 
+// downCountThroughPrefix 计算从最新迁移回退至指定前缀（含该迁移）所需的步数，避免新增迁移时硬编码步数失效。
+func downCountThroughPrefix(t *testing.T, prefix string) int {
+	t.Helper()
+	items := core.AppMigrations.Items()
+	for i, item := range items {
+		if strings.HasPrefix(item.File, prefix) {
+			return len(items) - i
+		}
+	}
+	t.Fatalf("migration with prefix %q not found", prefix)
+	return 0
+}
+
 func TestInitialCollectionsMigration(t *testing.T) {
 	app := newTestApp(t)
 
@@ -436,14 +449,26 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		}
 	}
 
-	// 验证 M4a/M4b 集合（1700000010 / 1700000011）
+	// 验证代理与设备发现集合及 proxy_instance_settings 拆分结果
 	if col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances); err != nil {
 		t.Fatalf("mihomo_instances collection missing: %v", err)
 	} else {
-		for _, f := range []string{"proxy_mode", "auto_apply_subscriptions", "last_proxy_apply_sha256", "speedtest_url", "proxy_import_layout"} {
-			if col.Fields.GetByName(f) == nil {
-				t.Fatalf("mihomo_instances missing M4a/M4b field %q", f)
+		for _, f := range []string{"proxy_mode", "auto_apply_subscriptions", "last_proxy_apply_sha256", "last_proxy_apply_state", "speedtest_url", "proxy_import_layout"} {
+			if col.Fields.GetByName(f) != nil {
+				t.Fatalf("mihomo_instances should no longer contain migrated proxy field %q", f)
 			}
+		}
+	}
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionProxyInstanceSettings); err != nil {
+		t.Fatalf("proxy_instance_settings collection missing: %v", err)
+	} else {
+		for _, f := range []string{"instance", "proxy_mode", "auto_apply_subscriptions", "speedtest_url", "import_layout", "last_apply_state", "last_apply_sha256", "created", "updated"} {
+			if col.Fields.GetByName(f) == nil {
+				t.Fatalf("proxy_instance_settings missing field %q", f)
+			}
+		}
+		if col.ListRule != nil || col.ViewRule != nil || col.CreateRule != nil || col.UpdateRule != nil || col.DeleteRule != nil {
+			t.Fatalf("proxy_instance_settings must keep all API rules closed (nil)")
 		}
 	}
 	for _, colName := range []string{
@@ -455,6 +480,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		collections.CollectionProxyRules,
 		collections.CollectionProxyImports,
 		collections.CollectionProxyDeviceSubscriptions,
+		collections.CollectionProxyInstanceSettings,
 		collections.CollectionDeviceObservations,
 		collections.CollectionDeviceIgnoredMACs,
 	} {
@@ -659,12 +685,13 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		}
 	}
 
-	// 验证回滚后再迁移可正常执行（共 18 份迁移）。
+	// 验证全部迁移回滚后再迁移可正常执行。
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	if _, err := runner.Down(19); err != nil {
+	if _, err := runner.Down(len(core.AppMigrations.Items())); err != nil {
 		t.Fatalf("migration down: %v", err)
 	}
 	for _, colName := range []string{
+		collections.CollectionProxyInstanceSettings,
 		collections.CollectionMCPTokens,
 		collections.CollectionPortMappings,
 		collections.CollectionLinkProbeHourly,
@@ -793,6 +820,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		collections.CollectionProxyRuleProviders,
 		collections.CollectionProxyRules,
 		collections.CollectionProxyImports,
+		collections.CollectionProxyInstanceSettings,
 		collections.CollectionLinkProbeTargets,
 		collections.CollectionLinkProbeSamples,
 		collections.CollectionLinkProbeHourly,
@@ -804,10 +832,13 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		}
 	}
 	if col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances); err != nil ||
-		col.Fields.GetByName("proxy_mode") == nil ||
-		col.Fields.GetByName("auto_apply_subscriptions") == nil ||
-		col.Fields.GetByName("last_proxy_apply_sha256") == nil {
-		t.Fatalf("expected mihomo_instances M4a fields after re-up: %v", err)
+		col.Fields.GetByName("proxy_mode") != nil ||
+		col.Fields.GetByName("auto_apply_subscriptions") != nil ||
+		col.Fields.GetByName("last_proxy_apply_sha256") != nil ||
+		col.Fields.GetByName("last_proxy_apply_state") != nil ||
+		col.Fields.GetByName("speedtest_url") != nil ||
+		col.Fields.GetByName("proxy_import_layout") != nil {
+		t.Fatalf("expected legacy proxy fields removed from mihomo_instances after re-up: %v", err)
 	}
 }
 
@@ -1117,9 +1148,9 @@ func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	}
 
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
-	// 先回滚至 exposure 迁移（1700000009_m3d_exposure）共 10 份迁移。
-	if _, err := runner.Down(11); err != nil {
-		t.Fatalf("down migrations through M3d: %v", err)
+	// 先回滚至 exposure 迁移（1700000009_m3d_exposure）。
+	if _, err := runner.Down(downCountThroughPrefix(t, "1700000009_")); err != nil {
+		t.Fatalf("down migrations through 1700000009: %v", err)
 	}
 
 	if _, err := app.FindRecordById(collections.CollectionIPSources, manual.Id); err != nil {
@@ -1137,9 +1168,9 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
-	// 先回退至设备发现迁移（1700000012）共 7 份迁移模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
-	if _, err := runner.Down(8); err != nil {
-		t.Fatalf("down migrations through M5: %v", err)
+	// 先回退至设备发现迁移（1700000012）模拟升级前状态，写入两条存量设备（一条带 vendor，一条不带 vendor）。
+	if _, err := runner.Down(downCountThroughPrefix(t, "1700000012_")); err != nil {
+		t.Fatalf("down migrations through 1700000012: %v", err)
 	}
 	devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
@@ -1238,9 +1269,9 @@ func TestMigrationM7MihomoSampleInterval(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
-	// 回退至 sample_interval_ms 迁移（1700000016）共 3 份迁移模拟存量实例
-	if _, err := runner.Down(4); err != nil {
-		t.Fatalf("down migrations through M7: %v", err)
+	// 回退至 sample_interval_ms 迁移（1700000016）模拟存量实例
+	if _, err := runner.Down(downCountThroughPrefix(t, "1700000016_")); err != nil {
+		t.Fatalf("down migrations through 1700000016: %v", err)
 	}
 	col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
@@ -1288,7 +1319,7 @@ func TestMigration17DeviceModelAndPTR(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
-	if _, err := runner.Down(3); err != nil {
+	if _, err := runner.Down(downCountThroughPrefix(t, "1700000017_")); err != nil {
 		t.Fatalf("down 1700000017: %v", err)
 	}
 	devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
@@ -1338,7 +1369,7 @@ func TestMigration18DeviceKindAndNameSource(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
-	if _, err := runner.Down(2); err != nil {
+	if _, err := runner.Down(downCountThroughPrefix(t, "1700000018_")); err != nil {
 		t.Fatalf("down 1700000018: %v", err)
 	}
 	devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
@@ -1414,7 +1445,7 @@ func TestMigration19SecretSystemOwnerAndTunnelOwnedBy(t *testing.T) {
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
 	// 先降级 1700000019 构造升级前存量数据。
-	if _, err := runner.Down(1); err != nil {
+	if _, err := runner.Down(downCountThroughPrefix(t, "1700000019_")); err != nil {
 		t.Fatalf("down 1700000019: %v", err)
 	}
 	secCol, err := app.FindCollectionByNameOrId(collections.CollectionSecrets)
@@ -1552,5 +1583,185 @@ func TestMigration19SecretSystemOwnerAndTunnelOwnedBy(t *testing.T) {
 	}
 	if proxyCol.Fields.GetByName("owned_by") == nil {
 		t.Fatalf("expected %s.owned_by preserved", collections.CollectionFRPProxies)
+	}
+}
+
+// TestMigrationProxyInstanceSettingsUpAndDown 验证 proxy_instance_settings 拆分迁移的正向与反向回滚：
+// 1. 从旧库（字段仍在 mihomo_instances 上）升级时，所有 6 个字段（含 JSON 字段）完整迁移到 proxy_instance_settings；
+// 2. 升级后 mihomo_instances 已不包含这 6 个字段，proxy_instance_settings 强制实例唯一约束且不开放 API 规则；
+// 3. 反向回滚后 6 个字段及其数据完整还原至 mihomo_instances，proxy_instance_settings 集合被删除。
+func TestMigrationProxyInstanceSettingsUpAndDown(t *testing.T) {
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+	runner := core.NewMigrationsRunner(app, core.AppMigrations)
+	if _, err := runner.Up(); err != nil {
+		t.Fatalf("initial up failed: %v", err)
+	}
+	// 回退至 1700000020 迁移之前，以精确还原升级前表结构。
+	if _, err := runner.Down(downCountThroughPrefix(t, "1700000020_")); err != nil {
+		t.Fatalf("down to pre-split schema failed: %v", err)
+	}
+
+	instCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"proxy_mode", "auto_apply_subscriptions", "speedtest_url", "proxy_import_layout", "last_proxy_apply_state", "last_proxy_apply_sha256"} {
+		if instCol.Fields.GetByName(f) == nil {
+			t.Fatalf("pre-split mihomo_instances missing expected field %q", f)
+		}
+	}
+
+	wantApplyState := map[string]any{
+		"managed_provider_files": []any{"src1.yaml", "src2.yaml"},
+		"provider_node_counts":   map[string]any{"src1.yaml": float64(12), "src2.yaml": float64(5)},
+		"deployed_ref":           "sec_deployed_001",
+		"deployed_at":            "2026-12-15T10:00:00Z",
+	}
+	wantLayout := map[string]any{
+		"top_level_order": []any{"proxies", "proxy-providers", "proxy-groups", "rule-providers", "rules"},
+		"empty_sections":  map[string]any{"proxies": true},
+	}
+
+	instFull := core.NewRecord(instCol)
+	instFull.Set("name", "mihomo-full")
+	instFull.Set("controller_url", "http://192.0.2.10:9090")
+	instFull.Set("enabled", true)
+	instFull.Set("manage_config", true)
+	instFull.Set("proxy_mode", "full")
+	instFull.Set("auto_apply_subscriptions", true)
+	instFull.Set("speedtest_url", "http://example.com/generate_204")
+	instFull.Set("proxy_import_layout", wantLayout)
+	instFull.Set("last_proxy_apply_state", wantApplyState)
+	instFull.Set("last_proxy_apply_sha256", "deadbeef1234567890")
+	if err := app.Save(instFull); err != nil {
+		t.Fatalf("save pre-split instFull: %v", err)
+	}
+
+	instOff := core.NewRecord(instCol)
+	instOff.Set("name", "mihomo-off")
+	instOff.Set("controller_url", "http://192.0.2.11:9090")
+	instOff.Set("enabled", true)
+	instOff.Set("proxy_mode", "off")
+	instOff.Set("auto_apply_subscriptions", false)
+	if err := app.Save(instOff); err != nil {
+		t.Fatalf("save pre-split instOff: %v", err)
+	}
+
+	// 正向升级迁移。
+	if _, err := runner.Up(); err != nil {
+		t.Fatalf("upgrade proxy_instance_settings failed: %v", err)
+	}
+
+	// 1. mihomo_instances 不再包含旧的 6 个字段。
+	instColAfter, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"proxy_mode", "auto_apply_subscriptions", "speedtest_url", "proxy_import_layout", "last_proxy_apply_state", "last_proxy_apply_sha256"} {
+		if instColAfter.Fields.GetByName(f) != nil {
+			t.Fatalf("mihomo_instances still has legacy field %q after upgrade", f)
+		}
+	}
+
+	// 2. proxy_instance_settings 存在且数据逐字段一致（含 JSON 字段）。
+	settingsCol, err := app.FindCollectionByNameOrId(collections.CollectionProxyInstanceSettings)
+	if err != nil {
+		t.Fatalf("proxy_instance_settings missing after upgrade: %v", err)
+	}
+	if settingsCol.ListRule != nil || settingsCol.ViewRule != nil || settingsCol.CreateRule != nil || settingsCol.UpdateRule != nil || settingsCol.DeleteRule != nil {
+		t.Fatalf("proxy_instance_settings must not expose any API rules")
+	}
+
+	recFull, err := app.FindFirstRecordByData(collections.CollectionProxyInstanceSettings, "instance", instFull.Id)
+	if err != nil {
+		t.Fatalf("find migrated settings for instFull: %v", err)
+	}
+	if got := recFull.GetString("proxy_mode"); got != "full" {
+		t.Errorf("instFull proxy_mode = %q, want full", got)
+	}
+	if got := recFull.GetBool("auto_apply_subscriptions"); !got {
+		t.Errorf("instFull auto_apply_subscriptions = false, want true")
+	}
+	if got := recFull.GetString("speedtest_url"); got != "http://example.com/generate_204" {
+		t.Errorf("instFull speedtest_url = %q, want http://example.com/generate_204", got)
+	}
+	if got := recFull.GetString("last_apply_sha256"); got != "deadbeef1234567890" {
+		t.Errorf("instFull last_apply_sha256 = %q, want deadbeef1234567890", got)
+	}
+	var gotState map[string]any
+	if err := json.Unmarshal([]byte(recFull.GetString("last_apply_state")), &gotState); err != nil {
+		t.Fatalf("unmarshal migrated last_apply_state: %v (raw=%q)", err, recFull.GetString("last_apply_state"))
+	}
+	if gotState["deployed_ref"] != "sec_deployed_001" || gotState["deployed_at"] != "2026-12-15T10:00:00Z" {
+		t.Errorf("migrated last_apply_state mismatch: %#v", gotState)
+	}
+	var gotLayout map[string]any
+	if err := json.Unmarshal([]byte(recFull.GetString("import_layout")), &gotLayout); err != nil {
+		t.Fatalf("unmarshal migrated import_layout: %v (raw=%q)", err, recFull.GetString("import_layout"))
+	}
+	if emptyMap, _ := gotLayout["empty_sections"].(map[string]any); emptyMap["proxies"] != true {
+		t.Errorf("migrated import_layout mismatch: %#v", gotLayout)
+	}
+
+	recOff, err := app.FindFirstRecordByData(collections.CollectionProxyInstanceSettings, "instance", instOff.Id)
+	if err != nil {
+		t.Fatalf("find migrated settings for instOff: %v", err)
+	}
+	if got := recOff.GetString("proxy_mode"); got != "off" {
+		t.Errorf("instOff proxy_mode = %q, want off", got)
+	}
+	if recOff.GetBool("auto_apply_subscriptions") {
+		t.Errorf("instOff auto_apply_subscriptions = true, want false")
+	}
+
+	// 验证 instance 唯一约束生效。
+	dup := core.NewRecord(settingsCol)
+	dup.Set("instance", instFull.Id)
+	dup.Set("proxy_mode", "off")
+	if err := app.Save(dup); err == nil {
+		t.Fatalf("expected unique constraint failure on duplicate proxy_instance_settings.instance")
+	}
+
+	// 3. 反向回滚后，6 个字段及数据完整还原回 mihomo_instances，集合已删除。
+	if _, err := runner.Down(downCountThroughPrefix(t, "1700000020_")); err != nil {
+		t.Fatalf("downgrade proxy_instance_settings failed: %v", err)
+	}
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionProxyInstanceSettings); err == nil {
+		t.Fatalf("expected proxy_instance_settings deleted after down migration")
+	}
+	restoredFull, err := app.FindRecordById(collections.CollectionMihomoInstances, instFull.Id)
+	if err != nil {
+		t.Fatalf("find restored instFull: %v", err)
+	}
+	if got := restoredFull.GetString("proxy_mode"); got != "full" {
+		t.Errorf("restored proxy_mode = %q, want full", got)
+	}
+	if !restoredFull.GetBool("auto_apply_subscriptions") {
+		t.Errorf("restored auto_apply_subscriptions = false, want true")
+	}
+	if got := restoredFull.GetString("speedtest_url"); got != "http://example.com/generate_204" {
+		t.Errorf("restored speedtest_url = %q, want http://example.com/generate_204", got)
+	}
+	if got := restoredFull.GetString("last_proxy_apply_sha256"); got != "deadbeef1234567890" {
+		t.Errorf("restored last_proxy_apply_sha256 = %q, want deadbeef1234567890", got)
+	}
+	var restoredState map[string]any
+	if err := json.Unmarshal([]byte(restoredFull.GetString("last_proxy_apply_state")), &restoredState); err != nil {
+		t.Fatalf("unmarshal restored last_proxy_apply_state: %v", err)
+	}
+	if restoredState["deployed_ref"] != "sec_deployed_001" {
+		t.Errorf("restored last_proxy_apply_state mismatch: %#v", restoredState)
+	}
+	var restoredLayout map[string]any
+	if err := json.Unmarshal([]byte(restoredFull.GetString("proxy_import_layout")), &restoredLayout); err != nil {
+		t.Fatalf("unmarshal restored proxy_import_layout: %v", err)
+	}
+	if emptyMap, _ := restoredLayout["empty_sections"].(map[string]any); emptyMap["proxies"] != true {
+		t.Errorf("restored proxy_import_layout mismatch: %#v", restoredLayout)
 	}
 }

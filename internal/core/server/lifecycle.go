@@ -86,6 +86,11 @@ func (s *Services) ValidateRequiredDeps() error {
 			errs = append(errs, err)
 		}
 	}
+	if s.MihomoManaged != nil {
+		if err := s.MihomoManaged.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
 }
 

@@ -1,0 +1,411 @@
+package proxy
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/Derrors/ohmynet/internal/core/collections"
+	"github.com/Derrors/ohmynet/internal/mihomo"
+
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+// MihomoInstanceReader 定义 proxy 模块读取 mihomo 实例元数据的最小只读接口，
+// 避免 proxy 直接查询 mihomo_instances 表。
+type MihomoInstanceReader interface {
+	GetInstance(ctx context.Context, id string) (*mihomo.InstanceDTO, error)
+	GetInstanceInTx(ctx context.Context, txApp core.App, id string) (*mihomo.InstanceDTO, error)
+}
+
+// InstanceSettings 表示单个 mihomo 实例在 proxy_instance_settings 中持久化的代理设置与已部署状态。
+type InstanceSettings struct {
+	RecordID               string
+	InstanceID             string
+	ProxyMode              string
+	AutoApplySubscriptions bool
+	SpeedtestURL           string
+	ImportLayout           *ImportLayout
+	LastApplyState         ProxyApplyState
+	LastApplySHA256        string
+	Updated                string
+	Exists                 bool
+}
+
+// ProxyInstanceStateSnapshot 表示供 mihomo 托管配置模块经桥接读取的实例代理状态快照。
+type ProxyInstanceStateSnapshot struct {
+	ProxyMode       string
+	LastApplySHA256 string
+	LastApplyState  ProxyApplyState
+}
+
+func defaultInstanceSettings(instanceID string) InstanceSettings {
+	return InstanceSettings{
+		InstanceID: strings.TrimSpace(instanceID),
+		ProxyMode:  ProxyModeOff,
+		Exists:     false,
+	}
+}
+
+func decodeInstanceSettingsRecord(rec *core.Record) InstanceSettings {
+	if rec == nil {
+		return InstanceSettings{ProxyMode: ProxyModeOff}
+	}
+	return InstanceSettings{
+		RecordID:               rec.Id,
+		InstanceID:             strings.TrimSpace(rec.GetString("instance")),
+		ProxyMode:              normalizeProxyMode(rec.GetString("proxy_mode")),
+		AutoApplySubscriptions: rec.GetBool("auto_apply_subscriptions"),
+		SpeedtestURL:           strings.TrimSpace(rec.GetString("speedtest_url")),
+		ImportLayout:           decodeJSONField[*ImportLayout](rec, "import_layout"),
+		LastApplyState:         decodeProxyApplyState(rec.GetRaw("last_apply_state")),
+		LastApplySHA256:        strings.TrimSpace(rec.GetString("last_apply_sha256")),
+		Updated:                strings.TrimSpace(rec.GetString("updated")),
+		Exists:                 true,
+	}
+}
+
+func isUniqueConstraintError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique") || strings.Contains(msg, "constraint failed")
+}
+
+// findInstanceSettingsRecord 按实例 ID 查找 proxy_instance_settings 记录；不存在时返回 nil, nil。
+func (s *Service) findInstanceSettingsRecord(qApp core.App, instanceID string) (*core.Record, error) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return nil, fmt.Errorf("%w: instance id is required", ErrInvalidInput)
+	}
+	col, err := qApp.FindCollectionByNameOrId(collections.CollectionProxyInstanceSettings)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := qApp.RecordQuery(col).
+		Where(dbx.HashExp{"instance": id}).
+		Limit(1).
+		All(&recs); err != nil {
+		return nil, err
+	}
+	if len(recs) == 0 {
+		return nil, nil
+	}
+	return recs[0], nil
+}
+
+// getInstanceSettings 读取实例的代理设置与已部署状态；记录不存在时返回默认值（off、false、空）。
+func (s *Service) getInstanceSettings(qApp core.App, instanceID string) (InstanceSettings, error) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return defaultInstanceSettings(""), fmt.Errorf("%w: instance id is required", ErrInvalidInput)
+	}
+	rec, err := s.findInstanceSettingsRecord(qApp, id)
+	if err != nil {
+		return defaultInstanceSettings(id), err
+	}
+	if rec == nil {
+		return defaultInstanceSettings(id), nil
+	}
+	return decodeInstanceSettingsRecord(rec), nil
+}
+
+// upsertInstanceSettingsInTx 在给定事务内读取或首次创建 proxy_instance_settings 并执行变更；
+// 若并发首次创建命中唯一索引冲突，自动在事务内重读既有记录并重试一次。
+func (s *Service) upsertInstanceSettingsInTx(
+	txApp core.App,
+	instanceID string,
+	mutate func(rec *core.Record, cur InstanceSettings) (save bool, err error),
+) (InstanceSettings, error) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return defaultInstanceSettings(""), fmt.Errorf("%w: instance id is required", ErrInvalidInput)
+	}
+	col, err := txApp.FindCollectionByNameOrId(collections.CollectionProxyInstanceSettings)
+	if err != nil {
+		return defaultInstanceSettings(id), err
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		rec, err := s.findInstanceSettingsRecord(txApp, id)
+		if err != nil {
+			return defaultInstanceSettings(id), err
+		}
+		creating := false
+		var cur InstanceSettings
+		if rec == nil {
+			creating = true
+			rec = core.NewRecord(col)
+			rec.Set("instance", id)
+			rec.Set("proxy_mode", ProxyModeOff)
+			rec.Set("auto_apply_subscriptions", false)
+			rec.Set("speedtest_url", "")
+			rec.Set("last_apply_sha256", "")
+			cur = defaultInstanceSettings(id)
+		} else {
+			cur = decodeInstanceSettingsRecord(rec)
+		}
+
+		save, mErr := mutate(rec, cur)
+		if mErr != nil {
+			return cur, mErr
+		}
+		if !save {
+			return cur, nil
+		}
+		if saveErr := txApp.Save(rec); saveErr != nil {
+			if creating && attempt == 0 && isUniqueConstraintError(saveErr) {
+				continue
+			}
+			return cur, saveErr
+		}
+		return decodeInstanceSettingsRecord(rec), nil
+	}
+
+	return defaultInstanceSettings(id), fmt.Errorf("upsert proxy instance settings for %s failed after unique retry", id)
+}
+
+// updateInstanceSettingsIfExistsInTx 仅当 proxy_instance_settings 记录已存在时在事务内执行变更。
+func (s *Service) updateInstanceSettingsIfExistsInTx(
+	txApp core.App,
+	instanceID string,
+	mutate func(rec *core.Record, cur InstanceSettings) (save bool, err error),
+) (InstanceSettings, bool, error) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return defaultInstanceSettings(""), false, fmt.Errorf("%w: instance id is required", ErrInvalidInput)
+	}
+	rec, err := s.findInstanceSettingsRecord(txApp, id)
+	if err != nil {
+		return defaultInstanceSettings(id), false, err
+	}
+	if rec == nil {
+		return defaultInstanceSettings(id), false, nil
+	}
+	cur := decodeInstanceSettingsRecord(rec)
+	save, mErr := mutate(rec, cur)
+	if mErr != nil {
+		return cur, true, mErr
+	}
+	if !save {
+		return cur, true, nil
+	}
+	if saveErr := txApp.Save(rec); saveErr != nil {
+		return cur, true, saveErr
+	}
+	return decodeInstanceSettingsRecord(rec), true, nil
+}
+
+// GetProxyInstanceState 只读返回实例的接管模式与已部署状态（供 mihomo 托管配置模块经桥接调用）。
+func (s *Service) GetProxyInstanceState(_ context.Context, instanceID string) (ProxyInstanceStateSnapshot, error) {
+	st, err := s.getInstanceSettings(s.app, instanceID)
+	if err != nil {
+		return ProxyInstanceStateSnapshot{}, err
+	}
+	return ProxyInstanceStateSnapshot{
+		ProxyMode:       st.ProxyMode,
+		LastApplySHA256: st.LastApplySHA256,
+		LastApplyState:  st.LastApplyState,
+	}, nil
+}
+
+// AdvanceProxyApplySHA 在 full 模式下以 CAS 语义推进已部署配置哈希：
+// 仅当实例仍处于 full 模式且当前 last_apply_sha256 == expectedBeforeSHA（非空）时更新为 afterSHA，
+// 绝不覆盖并发实例更新触发的复位状态；且不获取 proxy 实例锁，避免与 managed 实例锁形成锁序环。
+func (s *Service) AdvanceProxyApplySHA(_ context.Context, instanceID, expectedBeforeSHA, afterSHA string) error {
+	id := strings.TrimSpace(instanceID)
+	wantBefore := strings.TrimSpace(expectedBeforeSHA)
+	nextSHA := strings.TrimSpace(afterSHA)
+	if id == "" || wantBefore == "" || nextSHA == "" {
+		return nil
+	}
+	if s.beforeAdvanceApplySHAHook != nil {
+		s.beforeAdvanceApplySHAHook(id)
+	}
+	return s.app.RunInTransaction(func(txApp core.App) error {
+		_, _, err := s.updateInstanceSettingsIfExistsInTx(txApp, id, func(rec *core.Record, cur InstanceSettings) (bool, error) {
+			if cur.ProxyMode != ProxyModeFull {
+				return false, nil
+			}
+			if cur.LastApplySHA256 != wantBefore {
+				return false, nil
+			}
+			rec.Set("last_apply_sha256", nextSHA)
+			return true, nil
+		})
+		return err
+	})
+}
+
+// SaveProxyFullApplyState 在 full 模式写入或 noop 复核成功后持久化已部署配置哈希与托管文件/节点数基线：
+// 事务内重读最新记录并确认仍处于 full 模式，保留最新 deployed_ref/deployed_at，绝不覆盖并发复位状态；
+// 不获取 proxy 实例锁（调用方可能已沿 proxy.instanceLock -> managed.instanceLock 持锁进入）。
+func (s *Service) SaveProxyFullApplyState(_ context.Context, instanceID, _ string, afterSHA string, nextState *ProxyApplyState) error {
+	id := strings.TrimSpace(instanceID)
+	nextSHA := strings.TrimSpace(afterSHA)
+	if id == "" || nextSHA == "" {
+		return nil
+	}
+	if s.beforeSaveFullApplyStateHook != nil {
+		s.beforeSaveFullApplyStateHook(id)
+	}
+	return s.app.RunInTransaction(func(txApp core.App) error {
+		_, _, err := s.updateInstanceSettingsIfExistsInTx(txApp, id, func(rec *core.Record, cur InstanceSettings) (bool, error) {
+			if cur.ProxyMode != ProxyModeFull {
+				return false, nil
+			}
+			rec.Set("last_apply_sha256", nextSHA)
+			if nextState != nil {
+				merged := ProxyApplyState{
+					ManagedProviderFiles: append([]string(nil), nextState.ManagedProviderFiles...),
+					ProviderNodeCounts:   make(map[string]int, len(nextState.ProviderNodeCounts)),
+					DeployedRef:          cur.LastApplyState.DeployedRef,
+					DeployedAt:           cur.LastApplyState.DeployedAt,
+				}
+				for k, v := range nextState.ProviderNodeCounts {
+					merged.ProviderNodeCounts[k] = v
+				}
+				rec.Set("last_apply_state", merged)
+			}
+			return true, nil
+		})
+		return err
+	})
+}
+
+// OnMihomoInstanceUpdatedInTx 实现 mihomo.InstanceHooks.OnInstanceUpdatedInTx：
+// 在 mihomo.UpdateInstance 的同一数据库事务内完成实例设置复位（严禁获取任何进程内锁）：
+//   - 关闭 manage_config：proxy_mode 与 auto_apply_subscriptions 复位为关闭；
+//   - 修改 config_path 或 reload_path：同上复位，并清空已部署状态与 import_layout，同时使 proxy_imports 的 round_trip_ok 置为 false。
+//
+// 任一步保存失败都会返回错误以回滚整个实例更新事务。
+func (s *Service) OnMihomoInstanceUpdatedInTx(_ context.Context, txApp core.App, before, after mihomo.InstanceDTO) error {
+	id := strings.TrimSpace(after.ID)
+	if id == "" {
+		return nil
+	}
+	configPathChanged := strings.TrimSpace(before.ConfigPath) != strings.TrimSpace(after.ConfigPath) ||
+		strings.TrimSpace(before.ReloadPath) != strings.TrimSpace(after.ReloadPath)
+	manageDisabled := !after.ManageConfig
+	if !manageDisabled && !configPathChanged {
+		return nil
+	}
+
+	if _, _, err := s.updateInstanceSettingsIfExistsInTx(txApp, id, func(rec *core.Record, cur InstanceSettings) (bool, error) {
+		dirty := false
+		if cur.ProxyMode != ProxyModeOff {
+			rec.Set("proxy_mode", ProxyModeOff)
+			dirty = true
+		}
+		if cur.AutoApplySubscriptions {
+			rec.Set("auto_apply_subscriptions", false)
+			dirty = true
+		}
+		if configPathChanged {
+			if cur.LastApplySHA256 != "" {
+				rec.Set("last_apply_sha256", "")
+				dirty = true
+			}
+			if cur.LastApplyState.DeployedRef != "" ||
+				cur.LastApplyState.DeployedAt != "" ||
+				len(cur.LastApplyState.ManagedProviderFiles) > 0 ||
+				len(cur.LastApplyState.ProviderNodeCounts) > 0 {
+				rec.Set("last_apply_state", nil)
+				dirty = true
+			}
+			if cur.ImportLayout != nil {
+				rec.Set("import_layout", nil)
+				dirty = true
+			}
+		}
+		return dirty, nil
+	}); err != nil {
+		return fmt.Errorf("reset proxy instance settings in transaction: %w", err)
+	}
+
+	if configPathChanged {
+		col, err := txApp.FindCollectionByNameOrId(collections.CollectionProxyImports)
+		if err != nil {
+			return fmt.Errorf("find %s in transaction: %w", collections.CollectionProxyImports, err)
+		}
+		var recs []*core.Record
+		if err := txApp.RecordQuery(col).
+			Where(dbx.HashExp{"instance": id, "round_trip_ok": true}).
+			All(&recs); err != nil {
+			return fmt.Errorf("list %s in transaction: %w", collections.CollectionProxyImports, err)
+		}
+		for _, r := range recs {
+			r.Set("round_trip_ok", false)
+			if err := txApp.Save(r); err != nil {
+				return fmt.Errorf("invalidate proxy import %s in transaction: %w", r.Id, err)
+			}
+		}
+	}
+	return nil
+}
+
+// OnMihomoInstanceChanged 在实例更新事务提交后执行内存缓存失效（仅触碰叶子锁，不持有实例锁）。
+func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
+	id := strings.TrimSpace(dto.ID)
+	if id == "" {
+		return
+	}
+	s.markInstanceModelChanged(id)
+	s.invalidateDeviceSubCacheForInstance(id)
+}
+
+// SetBeforeApplySettingsTxHookForTest 仅供并发测试在 ApplyInstanceSettings 持锁后、进入写事务前注入同步点。
+func (s *Service) SetBeforeApplySettingsTxHookForTest(fn func(instanceID string)) {
+	s.beforeApplySettingsTxHook = fn
+}
+
+// SetBeforeAdvanceApplySHAHookForTest 仅供并发测试在 AdvanceProxyApplySHA 进入写事务前注入同步点。
+func (s *Service) SetBeforeAdvanceApplySHAHookForTest(fn func(instanceID string)) {
+	s.beforeAdvanceApplySHAHook = fn
+}
+
+// SetBeforeSaveFullApplyStateHookForTest 仅供并发测试在 SaveProxyFullApplyState 进入写事务前注入同步点。
+func (s *Service) SetBeforeSaveFullApplyStateHookForTest(fn func(instanceID string)) {
+	s.beforeSaveFullApplyStateHook = fn
+}
+
+func (s *Service) getInstance(ctx context.Context, instanceID string) (*mihomo.InstanceDTO, error) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return nil, fmt.Errorf("%w: instance id is required", ErrInvalidInput)
+	}
+	if s.instances == nil {
+		return nil, errors.New("mihomo instance reader unavailable")
+	}
+	inst, err := s.instances.GetInstance(ctx, id)
+	if err != nil {
+		if errors.Is(err, mihomo.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return inst, nil
+}
+
+func (s *Service) getInstanceInTx(ctx context.Context, txApp core.App, instanceID string) (*mihomo.InstanceDTO, error) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return nil, fmt.Errorf("%w: instance id is required", ErrInvalidInput)
+	}
+	if s.instances == nil {
+		return nil, errors.New("mihomo instance reader unavailable")
+	}
+	inst, err := s.instances.GetInstanceInTx(ctx, txApp, id)
+	if err != nil {
+		if errors.Is(err, mihomo.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return inst, nil
+}

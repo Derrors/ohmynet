@@ -340,39 +340,43 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	})
 	addCleanup(mihomoLogHub.Close)
 
-	// M4a/M4b/M9：初始化代理配置接管与实时控制台服务，经由组合根适配器与共享 Notifier 桥接。
+	// 初始化代理配置接管与实时控制台服务，经由桥接与共享 Notifier 装配。
 	proxySvc, err := proxy.NewService(proxy.ServiceConfig{
-		App:               app,
-		MasterKey:         masterKey,
-		NetMgr:            netMgr,
-		Secrets:           secretSvc,
-		Audit:             auditSvc,
-		Notifier:          notifier,
-		MihomoConfig:      proxybridge.NewMihomoConfigBridge(mihomoManagedSvc),
-		ClearImportLayout: mihomoSvc.ClearImportLayout,
-		RuntimeConsole:    proxybridge.NewRuntimeConsoleBridge(mihomoSvc, mihomoRuntimeClient, mihomoLogHub, logger),
-		UserLookup:        authSvc.LookupUserTokenKey,
-		DeviceLookup:      deviceSvc.LookupName,
-		Logger:            logger,
+		App:             app,
+		MasterKey:       masterKey,
+		NetMgr:          netMgr,
+		Secrets:         secretSvc,
+		Audit:           auditSvc,
+		Notifier:        notifier,
+		MihomoInstances: mihomoSvc,
+		MihomoConfig:    proxybridge.NewMihomoConfigBridge(mihomoManagedSvc),
+		RuntimeConsole:  proxybridge.NewRuntimeConsoleBridge(mihomoSvc, mihomoRuntimeClient, mihomoLogHub, logger),
+		UserLookup:      authSvc.LookupUserTokenKey,
+		DeviceLookup:    deviceSvc.LookupName,
+		Logger:          logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init proxy service: %w", err)
 	}
 	addCleanup(proxySvc.Stop)
+	mihomoManagedSvc.SetProxyStateBridge(proxybridge.NewManagedProxyStateBridge(proxySvc))
 	mihomoManagedSvc.SetFullModeProxyBridge(proxybridge.NewManagedFullModeProxyBridge(proxySvc))
 
-	// M3a M3 / 建议 3 / M4a / M4b：删除 mihomo 实例成功后再经由 InstanceHooks 级联清理该实例的托管条目、加密快照、日志流与代理接管配置。
-	// M3b Q4 / M3c D7 / M3d D3：当 mihomo 实例 manage_config 切换为 true 时，自动补齐所有已启用 frp 服务器、VPS agent 与 Exposure 的托管条目（仅生成 Plan）。
+	// 注册 mihomo 实例生命周期钩子：
+	//   - 事务内钩子：关闭 manage_config 或修改路径时在同事务内复位 proxy_instance_settings 与导入记录有效性；
+	//   - 提交后钩子：刷新日志 Hub、下游托管条目与 proxy 内存缓存失效；
+	//   - 删除钩子：先登记可逆准备，删库成功后级联清理托管条目、快照、日志流与代理数据。
 	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
+		OnInstanceUpdatedInTx: proxySvc.OnMihomoInstanceUpdatedInTx,
 		OnInstanceChanged: func(dto mihomo.InstanceDTO) {
 			mihomoLogHub.NotifyInstanceChanged(dto.ID)
+			proxySvc.OnMihomoInstanceChanged(dto)
 			tunnelSvc.OnMihomoInstanceChanged(dto)
 			agentSvc.OnMihomoInstanceChanged(context.Background())
 			exposureSvc.OnMihomoInstanceChanged(dto)
 		},
-		OnConfigPathChanged: proxySvc.OnInstanceConfigPathChanged,
-		OnBeforeDelete:      proxySvc.OnBeforeDeleteInstance,
-		OnDeleteAborted:     proxySvc.OnDeleteAbortedInstance,
+		OnBeforeDelete:  proxySvc.OnBeforeDeleteInstance,
+		OnDeleteAborted: proxySvc.OnDeleteAbortedInstance,
 		OnAfterDelete: func(ctx context.Context, instanceID string, managed bool) error {
 			mihomoLogHub.DisconnectInstance(instanceID)
 			err1 := mihomoManagedSvc.OnAfterDeleteInstance(ctx, instanceID, managed)

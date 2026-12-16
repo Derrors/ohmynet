@@ -3,7 +3,6 @@ package managed
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,17 +11,16 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
-	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"gopkg.in/yaml.v3"
 )
 
-// ProxyApplyState 持久化在 mihomo_instances.last_proxy_apply_state 中，
-// 记录上次成功 Apply 写入的 ohmynet 托管 provider 文件清单（M9）、各文件节点数基线（B4）
-// 以及 M4b A3 加密已部署记录的密钥库引用（绝不存明文）。
+// ProxyApplyState 描述上次成功 Apply 写入的托管 provider 文件清单、各文件节点数基线
+// 以及加密已部署记录的密钥库引用（持久化在 proxy 模块自有的 proxy_instance_settings 中）。
 type ProxyApplyState struct {
 	ManagedProviderFiles []string       `json:"managed_provider_files,omitempty"`
 	ProviderNodeCounts   map[string]int `json:"provider_node_counts,omitempty"`
@@ -30,26 +28,20 @@ type ProxyApplyState struct {
 	DeployedAt           string         `json:"deployed_at,omitempty"`
 }
 
-// DecodeProxyApplyState 解析 mihomo_instances.last_proxy_apply_state JSON 字段。
-func DecodeProxyApplyState(raw any) ProxyApplyState {
-	var out ProxyApplyState
-	if raw == nil {
-		return out
-	}
-	var b []byte
-	switch x := raw.(type) {
-	case string:
-		b = []byte(x)
-	case []byte:
-		b = x
-	default:
-		b, _ = json.Marshal(x)
-	}
-	if len(bytes.TrimSpace(b)) == 0 || string(bytes.TrimSpace(b)) == "null" {
-		return out
-	}
-	_ = json.Unmarshal(b, &out)
-	return out
+// ProxyInstanceState 表示 managed 模块经由 proxy 接口读取的实例代理接管模式与已部署状态。
+type ProxyInstanceState struct {
+	ProxyMode       string
+	LastApplySHA256 string
+	LastApplyState  ProxyApplyState
+}
+
+// ProxyStateBridge 由组合根注入（由 proxy 模块实现），供 managed 模块读取接管模式与已部署状态，
+// 并在成功写入配置后推进已部署状态，确保 managed 不直接读写 proxy_instance_settings。
+// 该接口为 managed.Service 的必需依赖。
+type ProxyStateBridge interface {
+	GetProxyState(ctx context.Context, instanceID string) (ProxyInstanceState, error)
+	AdvanceProxyApplySHA(ctx context.Context, instanceID, expectedBeforeSHA, afterSHA string) error
+	SaveProxyFullApplyState(ctx context.Context, instanceID, expectedBeforeSHA, afterSHA string, nextState *ProxyApplyState) error
 }
 
 func countYAMLProviderNodes(raw []byte) int {
@@ -148,7 +140,7 @@ func (s *Service) SetFileSystem(fs FileSystem) {
 	s.fs = fs
 }
 
-// SetFullModeProxyBridge 注入 full 模式下的 proxy 协同桥接（由 core/server 装配，A5）。
+// SetFullModeProxyBridge 注入 full 模式下的 proxy 协同桥接（由组合根装配）。
 func (s *Service) SetFullModeProxyBridge(bridge FullModeProxyBridge) {
 	s.bridgeMu.Lock()
 	s.proxyBridge = bridge
@@ -159,6 +151,31 @@ func (s *Service) getFullModeProxyBridge() FullModeProxyBridge {
 	s.bridgeMu.RLock()
 	defer s.bridgeMu.RUnlock()
 	return s.proxyBridge
+}
+
+// SetProxyStateBridge 注入用于读写实例代理接管模式与已部署状态的桥接（必需依赖，由组合根装配）。
+func (s *Service) SetProxyStateBridge(bridge ProxyStateBridge) {
+	s.bridgeMu.Lock()
+	s.proxyState = bridge
+	s.bridgeMu.Unlock()
+}
+
+// ValidateRequiredDeps 检查 managed 服务必需的延迟注入依赖均已配置。
+func (s *Service) ValidateRequiredDeps() error {
+	if _, err := s.requireProxyStateBridge(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Service) requireProxyStateBridge() (ProxyStateBridge, error) {
+	s.bridgeMu.RLock()
+	ps := s.proxyState
+	s.bridgeMu.RUnlock()
+	if ps == nil {
+		return nil, fmt.Errorf("%w: proxy state bridge is required", ErrDependencyMissing)
+	}
+	return ps, nil
 }
 
 // ReadConfigAndProviders 只读读取指定实例的 config.yaml 与 ohmynet-providers/*.yaml 及各自 SHA-256（拒绝符号链接）。
@@ -239,13 +256,21 @@ func (s *Service) ReadSnapshotBundle(ctx context.Context, instanceID, snapshotID
 	return bundle, summary, nil
 }
 
-// ListUnknownProviderFiles 列出 ohmynet-providers/ 中非 ohmynet 管理的未知文件（供预览告警，M9）。
-func (s *Service) ListUnknownProviderFiles(_ context.Context, instanceID string, desiredFiles map[string]bool) ([]string, error) {
+// ListUnknownProviderFiles 列出 ohmynet-providers/ 中非 ohmynet 管理的未知文件（供预览告警）。
+func (s *Service) ListUnknownProviderFiles(ctx context.Context, instanceID string, desiredFiles map[string]bool) ([]string, error) {
+	ps, err := s.requireProxyStateBridge()
+	if err != nil {
+		return nil, err
+	}
 	inst, configPath, err := s.requireManagedInstance(instanceID)
 	if err != nil {
 		return nil, err
 	}
-	prevState := DecodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+	proxyState, err := ps.GetProxyState(ctx, inst.Id)
+	if err != nil {
+		return nil, fmt.Errorf("read proxy apply state: %w", err)
+	}
+	prevState := proxyState.LastApplyState
 	known := make(map[string]bool, len(prevState.ManagedProviderFiles)+len(desiredFiles))
 	for _, fn := range prevState.ManagedProviderFiles {
 		known[fn] = true
@@ -271,8 +296,12 @@ func (s *Service) ListEnabledDirectRules(_ context.Context, instanceID string) (
 	return out, nil
 }
 
-// ExecuteProxyFull 经由 mihomo_config Reconciler 执行 M4a 多文件写入、重载、写后校验与精确回滚（D2、§5）。
+// ExecuteProxyFull 经由 mihomo_config Reconciler 执行代理配置多文件写入、重载、写后校验与精确回滚。
 func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec ProxyFullApplySpec) (*reconcile.Result, error) {
+	ps, err := s.requireProxyStateBridge()
+	if err != nil {
+		return nil, err
+	}
 	inst, _, err := s.requireManagedInstance(spec.InstanceID)
 	if err != nil {
 		return nil, err
@@ -340,6 +369,7 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 	lock.Lock()
 	defer lock.Unlock()
 
+	var noopStateWarn *reconcile.StepWarning
 	if op == reconcile.OpNoop {
 		// 即使 Plan 为无变更，也必须在 Apply 时流式复核磁盘文件哈希（不留存正文），确保外部修改仍返回 409。
 		fs := s.getFS()
@@ -358,19 +388,34 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 		if !mapsEqualString(origProvSHAs, spec.ExpectedProviderSHA256) {
 			return nil, fmt.Errorf("%w: provider files were modified externally since plan preview", ErrConfigModifiedExternally)
 		}
-		// M4b §4 #1 / A3 / M10：导入或重新导入后首次 Apply 为 noop 时，磁盘哈希已核对与 Plan 完全一致，
-		// 同步更新 last_proxy_apply_sha256 为当前哈希，使后续 D6 自动应用与设备订阅已部署记录均可正常衔接。
-		if strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")) != afterConfigSHA {
-			if freshInst, findErr := s.app.FindRecordById(collections.CollectionMihomoInstances, inst.Id); findErr == nil {
-				freshInst.Set("last_proxy_apply_sha256", afterConfigSHA)
-				if saveErr := s.app.Save(freshInst); saveErr != nil {
-					s.logger.Warn("failed to sync last_proxy_apply_sha256 on noop apply", "instance_id", inst.Id, "error", saveErr)
+		// 导入或重新导入后首次 Apply 为 noop 时，磁盘哈希已核对与 Plan 完全一致，
+		// 经由 proxy 接口同步更新已部署配置哈希，若保存失败则向 Apply 结果返回结构化告警。
+		curState, stateErr := ps.GetProxyState(ctx, inst.Id)
+		if stateErr != nil {
+			s.logger.Warn("failed to read proxy apply state on noop apply", "instance_id", inst.Id, "error", stateErr)
+			noopStateWarn = &reconcile.StepWarning{
+				Code: WarnProxyApplyStateSaveFailed,
+				Params: map[string]any{
+					"error": redact.TextWithKey(s.redactKey, stateErr.Error()),
+				},
+			}
+		} else if strings.TrimSpace(curState.LastApplySHA256) != afterConfigSHA {
+			if saveErr := ps.SaveProxyFullApplyState(ctx, inst.Id, spec.ExpectedConfigSHA256, afterConfigSHA, nil); saveErr != nil {
+				s.logger.Warn("failed to sync proxy last_apply_sha256 on noop apply", "instance_id", inst.Id, "error", saveErr)
+				noopStateWarn = &reconcile.StepWarning{
+					Code: WarnProxyApplyStateSaveFailed,
+					Params: map[string]any{
+						"error": redact.TextWithKey(s.redactKey, saveErr.Error()),
+					},
 				}
 			}
 		}
 	}
 
 	res, execErr := s.reconciler.Execute(ctx, actor, plan)
+	if noopStateWarn != nil && res != nil && len(res.Steps) > 0 {
+		res.Steps[0].WarningCodes = append(res.Steps[0].WarningCodes, *noopStateWarn)
+	}
 
 	// 记录脱敏审计日志（仅含哈希与计数，绝不含配置正文、订阅 URL 或节点密码）。
 	action := strings.TrimSpace(spec.AuditAction)
@@ -460,7 +505,15 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 		}
 	}
 
-	prevApplyState := DecodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
+	ps, err := s.requireProxyStateBridge()
+	if err != nil {
+		return err
+	}
+	curProxyState, err := ps.GetProxyState(ctx, inst.Id)
+	if err != nil {
+		return fmt.Errorf("read proxy apply state before full apply: %w", err)
+	}
+	prevApplyState := curProxyState.LastApplyState
 	prevManagedSet := make(map[string]bool, len(prevApplyState.ManagedProviderFiles))
 	for _, fn := range prevApplyState.ManagedProviderFiles {
 		prevManagedSet[fn] = true
@@ -630,8 +683,9 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 		_ = fs.SyncDir(provDir)
 	}
 
-	// B4 / M9 / M4b A3：构造本次成功 Apply 后的托管文件清单与各 provider 文件节点数基线，
-	// 保留既有 deployed_ref/deployed_at（随后由 proxy 模块更新为本次加密已部署记录），持久化到 mihomo_instances。
+	// 构造本次成功 Apply 后的托管文件清单与各 provider 文件节点数基线，
+	// 经由 proxy 接口持久化至 proxy_instance_settings（保留最新 deployed_ref/deployed_at）；
+	// 若保存失败，除写日志外向 Apply 结果返回结构化告警，提示后续操作。
 	nextApplyState := ProxyApplyState{
 		ManagedProviderFiles: desiredNames,
 		ProviderNodeCounts:   make(map[string]int, len(desiredNames)),
@@ -641,12 +695,11 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 	for _, fn := range desiredNames {
 		nextApplyState.ProviderNodeCounts[fn] = countYAMLProviderNodes(spec.DesiredProviderFiles[fn])
 	}
-	if freshInst, findErr := s.app.FindRecordById(collections.CollectionMihomoInstances, inst.Id); findErr == nil {
-		freshInst.Set("last_proxy_apply_sha256", payload.afterConfigSHA)
-		freshInst.Set("last_proxy_apply_state", nextApplyState)
-		if saveErr := s.app.Save(freshInst); saveErr != nil {
-			s.logger.Warn("failed to update last_proxy_apply_sha256/state", "instance_id", inst.Id, "error", saveErr)
-		}
+	if saveErr := ps.SaveProxyFullApplyState(ctx, inst.Id, spec.ExpectedConfigSHA256, payload.afterConfigSHA, &nextApplyState); saveErr != nil {
+		s.logger.Warn("failed to update proxy last_apply_sha256/state", "instance_id", inst.Id, "error", saveErr)
+		reconcile.AddStepWarningCode(ctx, WarnProxyApplyStateSaveFailed, map[string]any{
+			"error": redact.TextWithKey(s.redactKey, saveErr.Error()),
+		})
 	}
 
 	// 恢复 Selector 选择（组改名/删除或旧选项不存在时跳过并告警，不报错，§5 #6）。

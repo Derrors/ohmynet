@@ -70,15 +70,16 @@ func TestRefreshFailureRedactsBearerAndPEMAcrossPersistedAndNotifiedSinks(t *tes
 
 	now := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
 	svc, err := proxy.NewService(proxy.ServiceConfig{
-		App:       app,
-		MasterKey: mk,
-		NetMgr:    netMgr,
-		Secrets:   secretSvc,
-		Audit:     auditSvc,
-		Notifier:  notifier,
-		Fetcher:   fetcher,
-		Logger:    logger,
-		Now:       func() time.Time { return now },
+		App:             app,
+		MasterKey:       mk,
+		NetMgr:          netMgr,
+		Secrets:         secretSvc,
+		Audit:           auditSvc,
+		MihomoInstances: newTestMihomoService(t, app),
+		Notifier:        notifier,
+		Fetcher:         fetcher,
+		Logger:          logger,
+		Now:             func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
