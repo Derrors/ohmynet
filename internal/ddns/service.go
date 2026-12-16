@@ -11,13 +11,13 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -216,7 +216,7 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 	if secretID == "" || s.app == nil {
 		return nil, nil
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		return nil, nil
 	}
@@ -232,7 +232,7 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 }
 
 func (s *Service) findReferencingRecords(field, targetID string) ([]RefRecord, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDNSRecords)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDNSRecords)
 	if err != nil {
 		return nil, err
 	}

@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -69,7 +69,7 @@ func (cs *CertStore) Reload(ctx context.Context, app core.App, secrets SecretSto
 	if app == nil || secrets == nil {
 		return nil
 	}
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return err
 	}

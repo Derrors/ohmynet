@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -74,7 +74,7 @@ func (s *Service) OwnerSync(ctx context.Context, actor, owner string, entries []
 		return nil, err
 	}
 
-	instCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +115,7 @@ func (s *Service) ListOwnersByPrefix(_ context.Context, prefix string) ([]string
 	if p == "" {
 		return nil, fmt.Errorf("%w: owner prefix is required", ErrInvalidInput)
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoManagedEntries)
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +180,7 @@ func (s *Service) syncOwnerForInstance(
 		InstanceName: inst.GetString("name"),
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoManagedEntries)
 	if err != nil {
 		return nil, err
 	}
@@ -363,7 +363,7 @@ func (s *Service) syncOwnerForInstance(
 
 // ManagedStatusSummary 汇总全部 mihomo 实例的托管状态与待应用变更（只读，不修改配置文件也不产生额外 pendingPlan）。
 func (s *Service) ManagedStatusSummary(ctx context.Context) (*ManagedStatusSummary, error) {
-	instCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil, err
 	}
@@ -424,11 +424,11 @@ func (s *Service) OwnerManagedStatus(ctx context.Context, owner string, expected
 		wantKeys[entryKey{kind: e.kind, value: e.value}] = struct{}{}
 	}
 
-	instCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil, err
 	}
-	entryCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	entryCol, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoManagedEntries)
 	if err != nil {
 		return nil, err
 	}

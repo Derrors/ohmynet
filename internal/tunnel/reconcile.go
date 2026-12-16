@@ -10,11 +10,11 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -210,7 +210,7 @@ func (s *Service) handleConnectFailover(ctx context.Context, serverID string) {
 		return
 	}
 	unlock := s.lockServer(serverID)
-	rec, err := s.app.FindRecordById(migrations.CollectionFRPServers, serverID)
+	rec, err := s.app.FindRecordById(collections.CollectionFRPServers, serverID)
 	if err != nil || !rec.GetBool("enabled") {
 		unlock()
 		return
@@ -276,7 +276,7 @@ func (s *Service) chooseTargetAndSourceIP(serverID string, ips []netip.Addr) (ne
 //   - 解析成功后始终幂等同步 TUN 排除，地址变化时重启运行中的 frpc；
 //   - 结束时兜底清理所有不属于现存且启用服务器的孤儿 frp_server:* 托管条目（B3）。
 func (s *Service) RefreshAllServers(ctx context.Context) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return
 	}
@@ -360,7 +360,7 @@ func (s *Service) refreshSingleServerByID(ctx context.Context, serverID string, 
 	}
 
 	unlock = s.lockServer(serverID)
-	fresh, err := s.app.FindRecordById(migrations.CollectionFRPServers, serverID)
+	fresh, err := s.app.FindRecordById(collections.CollectionFRPServers, serverID)
 	if err != nil || !fresh.GetBool("enabled") || !strings.EqualFold(strings.TrimSpace(fresh.GetString("server_addr")), addr) {
 		// B2/B3：解析期间记录被删除、禁用或改地址，丢弃陈旧结果，绝不写回旧值也不复活托管条目。
 		unlock()
@@ -517,7 +517,7 @@ func (s *Service) reconcileOrphanTUNExcludeOwners(ctx context.Context) {
 	if len(owners) == 0 {
 		return
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return
 	}
@@ -536,7 +536,7 @@ func (s *Service) reconcileOrphanTUNExcludeOwners(ctx context.Context) {
 		srvID := strings.TrimPrefix(owner, OwnerPrefixFRPServer)
 		unlock := s.lockServer(srvID)
 		// 锁内再次核对，防止与刚刚重新启用的 server 竞态
-		if fresh, err := s.app.FindRecordById(migrations.CollectionFRPServers, srvID); err == nil && fresh.GetBool("enabled") {
+		if fresh, err := s.app.FindRecordById(collections.CollectionFRPServers, srvID); err == nil && fresh.GetBool("enabled") {
 			unlock()
 			continue
 		}
@@ -555,7 +555,7 @@ func (s *Service) handoffSharedIPs(ctx context.Context, excludeServerID string, 
 	for _, ip := range droppedIPs {
 		droppedSet[ip] = struct{}{}
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return
 	}
@@ -589,7 +589,7 @@ func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 	if s.mihomoManaged == nil || !dto.ManageConfig {
 		return
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return
 	}

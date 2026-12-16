@@ -10,8 +10,8 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/update"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -53,7 +53,7 @@ func TestSystemUpdateStatusReadOnlyEndpointAndAuditDrain(t *testing.T) {
 	}
 
 	// 3. Create admin and viewer users and issue auth tokens
-	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatalf("find users collection: %v", err)
 	}

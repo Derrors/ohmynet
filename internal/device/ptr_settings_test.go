@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
@@ -17,7 +18,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd/igdmock"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -103,13 +103,13 @@ func TestPTRDiscoveryToggleAndCandidateExclusion(t *testing.T) {
 	//    - 192.168.1.103：未确认但数据库已有 ssdp 主机名 -> 必须排除
 	//    - 192.168.1.104：用户已命名（name_source=manual）-> 必须排除
 	//    - 192.168.1.105：未确认、无 mDNS/SSDP 主机名、自动占位名 -> 应保留为 PTR 候选！
-	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		t.Fatal(err)
 	}
 	setDevice := func(mac, hostname, hostnameSrc, name, nameSrc string, confirmed bool) {
 		var rec *core.Record
-		if found, fErr := app.FindFirstRecordByData(migrations.CollectionDevices, "mac", mac); fErr == nil && found != nil {
+		if found, fErr := app.FindFirstRecordByData(collections.CollectionDevices, "mac", mac); fErr == nil && found != nil {
 			rec = found
 		} else {
 			rec = core.NewRecord(devCol)

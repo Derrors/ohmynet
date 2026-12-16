@@ -18,9 +18,9 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -573,7 +573,7 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 	// 2. 在单事务中原子写入 server、proxies、visitors 并回填 visitor fallback_to
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		if targetServerID == "" {
-			srvCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+			srvCol, err := txApp.FindCollectionByNameOrId(collections.CollectionFRPServers)
 			if err != nil {
 				return err
 			}
@@ -599,7 +599,7 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			res.ServerName = targetServerName
 		}
 
-		proxyCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+		proxyCol, err := txApp.FindCollectionByNameOrId(collections.CollectionFRPProxies)
 		if err != nil {
 			return err
 		}
@@ -642,14 +642,14 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			}
 		}
 
-		visitorCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionFRPVisitors)
+		visitorCol, err := txApp.FindCollectionByNameOrId(collections.CollectionFRPVisitors)
 		if err != nil {
 			return err
 		}
 		createdVisitorRecs := make([]*core.Record, 0, len(plannedVisitors))
 		visitorIDByFinalName := make(map[string]string, len(plannedVisitors))
 		// 先收集目标服务器上已有访问者名 -> ID，供 fallback_to 解析
-		if existingVisitors, err := txApp.FindAllRecords(migrations.CollectionFRPVisitors, dbx.HashExp{"server": targetServerID}); err == nil {
+		if existingVisitors, err := txApp.FindAllRecords(collections.CollectionFRPVisitors, dbx.HashExp{"server": targetServerID}); err == nil {
 			for _, ev := range existingVisitors {
 				visitorIDByFinalName[ev.GetString("name")] = ev.Id
 			}
@@ -1489,7 +1489,7 @@ func (s *Service) buildImportPreview(bundle *parsedImportBundle) *ImportPreviewR
 
 // findExistingServerForImport 按 S7 区分精确匹配（名称且地址端口全相同）与仅名称冲突（名称相同但地址端口不同）。
 func (s *Service) findExistingServerForImport(name, addr string, port int) (exactMatch *core.Record, nameOnlyConflict *core.Record) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return nil, nil
 	}
@@ -1512,7 +1512,7 @@ func (s *Service) findExistingServerForImport(name, addr string, port int) (exac
 
 func (s *Service) allocateUniqueServerName(base string) string {
 	used := map[string]bool{}
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers); err == nil {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).All(&recs); err == nil {
 			for _, r := range recs {

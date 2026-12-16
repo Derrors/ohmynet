@@ -14,6 +14,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/acme"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
@@ -25,7 +26,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/tunnel"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -227,7 +227,7 @@ func TestCrossModuleAdaptersWiredInServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create acme account key secret: %v", err)
 	}
-	certCol, err := app.FindCollectionByNameOrId(migrations.CollectionACMEAccounts)
+	certCol, err := app.FindCollectionByNameOrId(collections.CollectionACMEAccounts)
 	if err != nil {
 		t.Fatalf("find acme_accounts collection: %v", err)
 	}
@@ -434,7 +434,7 @@ func TestServicesStopCompletesExposureRollbackBeforeStoppingDependents(t *testin
 	if err != nil {
 		t.Fatalf("create acme key secret: %v", err)
 	}
-	accCol, err := app.FindCollectionByNameOrId(migrations.CollectionACMEAccounts)
+	accCol, err := app.FindCollectionByNameOrId(collections.CollectionACMEAccounts)
 	if err != nil {
 		t.Fatalf("find acme_accounts collection: %v", err)
 	}
@@ -573,7 +573,7 @@ func TestWiringProxyDeleteBeforeAndAbortHooksManagePendingMarker(t *testing.T) {
 
 	// 注入可控删库失败钩子，验证删库中止时组合根装配的 OnDeleteAborted 撤销待清理标记。
 	var failDBDelete atomic.Bool
-	app.OnRecordDelete(migrations.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+	app.OnRecordDelete(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
 		if e.Record != nil && e.Record.Id == inst.ID && failDBDelete.Load() {
 			return errors.New("injected mihomo_instances DB delete failure")
 		}

@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -36,7 +36,7 @@ func updateServerColsTx(dbApp core.App, serverID string, cols map[string]any) er
 		params[k] = v
 	}
 	sets = append(sets, "[[updated]] = {:upd}")
-	q := fmt.Sprintf("UPDATE {{%s}} SET %s WHERE [[id]] = {:id}", migrations.CollectionFRPServers, strings.Join(sets, ", "))
+	q := fmt.Sprintf("UPDATE {{%s}} SET %s WHERE [[id]] = {:id}", collections.CollectionFRPServers, strings.Join(sets, ", "))
 	_, err := dbApp.DB().NewQuery(q).Bind(params).Execute()
 	return err
 }
@@ -60,7 +60,7 @@ func updateProxyColsTx(dbApp core.App, proxyID string, cols map[string]any) erro
 		params[k] = v
 	}
 	sets = append(sets, "[[updated]] = {:upd}")
-	q := fmt.Sprintf("UPDATE {{%s}} SET %s WHERE [[id]] = {:id}", migrations.CollectionFRPProxies, strings.Join(sets, ", "))
+	q := fmt.Sprintf("UPDATE {{%s}} SET %s WHERE [[id]] = {:id}", collections.CollectionFRPProxies, strings.Join(sets, ", "))
 	_, err := dbApp.DB().NewQuery(q).Bind(params).Execute()
 	return err
 }
@@ -74,10 +74,10 @@ func (s *Service) updateProxyRuntimeCols(proxyID string, cols map[string]any) er
 func (s *Service) ResetRuntimeStatus() error {
 	upd := time.Now().UTC().Format("2006-01-02 15:04:05.000Z")
 	_, _ = s.app.DB().NewQuery(
-		fmt.Sprintf("UPDATE {{%s}} SET [[status]] = {:st}, [[bound_local_ip]] = '', [[updated]] = {:upd} WHERE [[status]] != {:st} OR [[bound_local_ip]] != ''", migrations.CollectionFRPServers),
+		fmt.Sprintf("UPDATE {{%s}} SET [[status]] = {:st}, [[bound_local_ip]] = '', [[updated]] = {:upd} WHERE [[status]] != {:st} OR [[bound_local_ip]] != ''", collections.CollectionFRPServers),
 	).Bind(dbx.Params{"st": string(frpengine.ServerStateStopped), "upd": upd}).Execute()
 	_, _ = s.app.DB().NewQuery(
-		fmt.Sprintf("UPDATE {{%s}} SET [[boot_status]] = 'offline', [[updated]] = {:upd} WHERE [[boot_status]] != 'offline'", migrations.CollectionFRPProxies),
+		fmt.Sprintf("UPDATE {{%s}} SET [[boot_status]] = 'offline', [[updated]] = {:upd} WHERE [[boot_status]] != 'offline'", collections.CollectionFRPProxies),
 	).Bind(dbx.Params{"upd": upd}).Execute()
 	return nil
 }
@@ -107,7 +107,7 @@ func (s *Service) Start(ctx context.Context) {
 }
 
 func (s *Service) cleanupOrphanServerDirs() {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return
 	}
@@ -140,7 +140,7 @@ func (s *Service) Stop() {
 }
 
 func (s *Service) autoStartServers(ctx context.Context) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return
 	}
@@ -205,7 +205,7 @@ func (s *Service) OnProxiesObserved(serverID string, states []frpengine.ProxyRun
 		if st.ID == "" {
 			continue
 		}
-		rec, err := s.app.FindRecordById(migrations.CollectionFRPProxies, st.ID)
+		rec, err := s.app.FindRecordById(collections.CollectionFRPProxies, st.ID)
 		if err != nil {
 			continue
 		}
@@ -341,7 +341,7 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 	}
 
 	unlock = s.lockServer(serverID)
-	fresh, err := s.app.FindRecordById(migrations.CollectionFRPServers, serverID)
+	fresh, err := s.app.FindRecordById(collections.CollectionFRPServers, serverID)
 	if err != nil {
 		unlock()
 		return nil, errors.Join(fmt.Errorf("%w: server deleted during startup", ErrNotFound), frpengine.ErrServerDeleted)
@@ -739,7 +739,7 @@ func (s *Service) RevokeUserIfTokenKeyChanged(userID, currentTokenKey string) in
 
 func (s *Service) serverNameMap() map[string]string {
 	out := make(map[string]string)
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return out
 	}

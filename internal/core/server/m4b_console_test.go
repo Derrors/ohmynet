@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 	"github.com/coder/websocket"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -29,7 +29,7 @@ import (
 
 func createTestUserWithToken(t *testing.T, app core.App, email, role string) (*core.Record, string) {
 	t.Helper()
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatalf("find users collection: %v", err)
 	}
@@ -396,7 +396,7 @@ rules:
 	if err != nil {
 		t.Fatalf("create controller secret: %v", err)
 	}
-	instCol, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		t.Fatalf("find mihomo_instances: %v", err)
 	}

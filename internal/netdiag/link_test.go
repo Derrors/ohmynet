@@ -12,11 +12,11 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netdiag/linkprobe"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -822,7 +822,7 @@ func TestLinkRetentionAndHourlyAggregation(t *testing.T) {
 	}
 
 	// 直接写入 1 条 91 天前过期小时聚合与 1 条 10 天前有效小时聚合
-	hourlyCol, err := app.FindCollectionByNameOrId(migrations.CollectionLinkProbeHourly)
+	hourlyCol, err := app.FindCollectionByNameOrId(collections.CollectionLinkProbeHourly)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -853,7 +853,7 @@ func TestLinkRetentionAndHourlyAggregation(t *testing.T) {
 
 	// 验证原始样本只剩 H0 的 5 条（8 天前样本已删）
 	var rawCount int
-	if err := app.DB().Select("COUNT(*)").From(migrations.CollectionLinkProbeSamples).Row(&rawCount); err != nil {
+	if err := app.DB().Select("COUNT(*)").From(collections.CollectionLinkProbeSamples).Row(&rawCount); err != nil {
 		t.Fatal(err)
 	}
 	if rawCount != 5 {

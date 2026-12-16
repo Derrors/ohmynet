@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
@@ -24,7 +25,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -505,7 +505,7 @@ func (s *Service) OnInstanceConfigPathChanged(instanceID string) {
 	if id == "" {
 		return
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyImports)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyImports)
 	if err != nil {
 		return
 	}
@@ -521,7 +521,7 @@ func (s *Service) OnInstanceConfigPathChanged(instanceID string) {
 	}
 	if s.clearImportLayout != nil {
 		_ = s.clearImportLayout(id)
-	} else if inst, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, id); findErr == nil {
+	} else if inst, findErr := s.app.FindRecordById(collections.CollectionMihomoInstances, id); findErr == nil {
 		inst.Set("proxy_import_layout", nil)
 		_ = s.app.Save(inst)
 	}
@@ -535,7 +535,7 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 		return nil, nil
 	}
 	var refs []string
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxySources); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySources); err == nil {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).
 			Where(dbx.Or(dbx.HashExp{"url_secret": sid}, dbx.HashExp{"headers_secret": sid})).
@@ -545,7 +545,7 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 			}
 		}
 	}
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyRuleProviders); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyRuleProviders); err == nil {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).
 			Where(dbx.Or(dbx.HashExp{"url_secret": sid}, dbx.HashExp{"headers_secret": sid})).
@@ -555,7 +555,7 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 			}
 		}
 	}
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances); err == nil {
 		var insts []*core.Record
 		if err := s.app.RecordQuery(col).All(&insts); err == nil {
 			for _, inst := range insts {
@@ -622,7 +622,7 @@ func (s *Service) RecoverPendingInstanceCleanups(ctx context.Context) error {
 			errs = append(errs, ctx.Err())
 			break
 		}
-		if _, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, id); findErr == nil {
+		if _, findErr := s.app.FindRecordById(collections.CollectionMihomoInstances, id); findErr == nil {
 			// 实例记录仍在，说明删除未落库；撤销残留标记并保留业务数据。
 			if clearErr := s.unmarkPendingInstanceCleanup(id); clearErr != nil {
 				errs = append(errs, fmt.Errorf("clear stale proxy cleanup marker for live instance %s: %w", id, clearErr))
@@ -651,19 +651,19 @@ func (s *Service) cleanupInstanceData(ctx context.Context, id, trigger string) e
 	if srcErr != nil {
 		errs = append(errs, fmt.Errorf("list proxy_sources for instance %s: %w", id, srcErr))
 	} else if len(srcs) > 0 {
-		snapCol, colErr := s.app.FindCollectionByNameOrId(migrations.CollectionProxySnapshots)
+		snapCol, colErr := s.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots)
 		if colErr != nil {
-			errs = append(errs, fmt.Errorf("find %s collection: %w", migrations.CollectionProxySnapshots, colErr))
+			errs = append(errs, fmt.Errorf("find %s collection: %w", collections.CollectionProxySnapshots, colErr))
 		} else {
 			for _, src := range srcs {
 				var snaps []*core.Record
 				if qErr := s.app.RecordQuery(snapCol).Where(dbx.HashExp{"source": src.Id}).All(&snaps); qErr != nil {
-					errs = append(errs, fmt.Errorf("list %s for source %s: %w", migrations.CollectionProxySnapshots, src.Id, qErr))
+					errs = append(errs, fmt.Errorf("list %s for source %s: %w", collections.CollectionProxySnapshots, src.Id, qErr))
 					continue
 				}
 				for _, sn := range snaps {
 					if delErr := s.app.Delete(sn); delErr != nil && !errors.Is(delErr, sql.ErrNoRows) {
-						errs = append(errs, fmt.Errorf("delete %s %s: %w", migrations.CollectionProxySnapshots, sn.Id, delErr))
+						errs = append(errs, fmt.Errorf("delete %s %s: %w", collections.CollectionProxySnapshots, sn.Id, delErr))
 					}
 				}
 			}
@@ -671,13 +671,13 @@ func (s *Service) cleanupInstanceData(ctx context.Context, id, trigger string) e
 	}
 
 	for _, colName := range []string{
-		migrations.CollectionProxyDeviceSubscriptions,
-		migrations.CollectionProxyImports,
-		migrations.CollectionProxyRules,
-		migrations.CollectionProxyRuleProviders,
-		migrations.CollectionProxyGroups,
-		migrations.CollectionProxyNodesManual,
-		migrations.CollectionProxySources,
+		collections.CollectionProxyDeviceSubscriptions,
+		collections.CollectionProxyImports,
+		collections.CollectionProxyRules,
+		collections.CollectionProxyRuleProviders,
+		collections.CollectionProxyGroups,
+		collections.CollectionProxyNodesManual,
+		collections.CollectionProxySources,
 	} {
 		col, colErr := s.app.FindCollectionByNameOrId(colName)
 		if colErr != nil {
@@ -980,7 +980,7 @@ func (s *Service) findInstance(instanceID string) (*core.Record, error) {
 	if id == "" {
 		return nil, fmt.Errorf("%w: instance id is required", ErrInvalidInput)
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, id)
 	if err != nil {
 		return nil, ErrNotFound
 	}

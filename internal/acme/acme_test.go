@@ -24,13 +24,13 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/acme"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/miekg/dns"
@@ -134,7 +134,7 @@ func (e *acmeTestEnv) setNow(ts time.Time) {
 
 func (e *acmeTestEnv) createFakeDNSProvider(t *testing.T, name string) string {
 	t.Helper()
-	col, err := e.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	col, err := e.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +295,7 @@ func TestPendingTXTCleanupOnFailureAndStartup(t *testing.T) {
 		},
 		IssueFunc: func(ctx context.Context, req acme.IssueRequest) (*acme.IssueResult, error) {
 			// 模拟在失败路径上已写入 2 条同 FQDN TXT 且持久化了 pending 记录，随后签发失败
-			col, err := env.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+			col, err := env.app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 			if err != nil {
 				return nil, err
 			}
@@ -357,7 +357,7 @@ func TestPendingTXTCleanupOnFailureAndStartup(t *testing.T) {
 		t.Fatalf("expected only keep-other-txt-value after failure cleanup, got %+v", snap)
 	}
 
-	pendingCol, _ := env.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	pendingCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	var remPending []*core.Record
 	_ = env.app.RecordQuery(pendingCol).All(&remPending)
 	if len(remPending) != 0 {
@@ -568,7 +568,7 @@ func TestRenewalSchedulerThresholdBackoffDailyLimitAndSentinel(t *testing.T) {
 
 	allAccs, _ := svc.ListAccounts(ctx)
 	allCerts, _ := svc.ListCertificates(ctx)
-	auditCol, _ := env.app.FindCollectionByNameOrId(migrations.CollectionAuditLogs)
+	auditCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionAuditLogs)
 	var auditRecs []*core.Record
 	_ = env.app.RecordQuery(auditCol).All(&auditRecs)
 	var auditSummaries []map[string]any
@@ -641,7 +641,7 @@ func TestRenewalSchedulerThresholdBackoffDailyLimitAndSentinel(t *testing.T) {
 	// 同日内再推进（仍未跨 UTC 日，虽然超过了退避？注意现在约 12:00 + 7h = 19:00 UTC，推进 4h = 23:00 UTC）
 	// 即使再手动推进到同一天 23:50 UTC，由于当日已有 4 次尝试，必须被每日上限阻断！
 	// 强制把 next_attempt_at 调早，专门验证 daily_attempts==4 单独拦截
-	certRec, _ := env.app.FindRecordById(migrations.CollectionCertificates, cert.ID)
+	certRec, _ := env.app.FindRecordById(collections.CollectionCertificates, cert.ID)
 	certRec.Set("next_attempt_at", env.nowFn().Add(-time.Minute).UTC().Format(time.RFC3339))
 	_ = env.app.Save(certRec)
 	if sCap := svc.RenewDueCertificates(ctx); sCap.Attempted != 0 {
@@ -963,7 +963,7 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 	if _, err := svc.DeleteCertificate(ctx, "admin", "127.0.0.1", cert.ID); err != nil {
 		t.Fatal(err)
 	}
-	pendingCol, _ := env.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	pendingCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	ptRec := core.NewRecord(pendingCol)
 	ptRec.Set("provider", dnsProvID)
 	ptRec.Set("zone", "example.com")
@@ -1045,7 +1045,7 @@ func TestPeriodicCleanupSkipsActiveIssueLockAndFreshTXT(t *testing.T) {
 		TTL:   60,
 	})
 
-	pendingCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	pendingCol, err := env.app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1464,7 +1464,7 @@ func TestStartupCleanupSkipsConcurrentIssuanceAndPostStartTXT(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	col, err := env.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	col, err := env.app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	if err != nil {
 		t.Fatal(err)
 	}

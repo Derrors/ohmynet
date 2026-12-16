@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/adapter/zteont"
-	"github.com/Derrors/ohmynet/migrations"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -205,7 +205,7 @@ func TestSecretHooksDispatchByKindWithoutReentrancyBlock(t *testing.T) {
 	}
 
 	// 人为把光猫置为 auth_failed + auto_poll_paused=true。
-	rec, err := app.FindRecordById(migrations.CollectionDevices, ontDev.ID)
+	rec, err := app.FindRecordById(collections.CollectionDevices, ontDev.ID)
 	if err != nil {
 		t.Fatalf("find ONT record: %v", err)
 	}
@@ -287,7 +287,7 @@ func TestSecretHooksDispatchByKindWithoutReentrancyBlock(t *testing.T) {
 	}
 
 	// 3. 验证通过密钥库直接更新该光猫关联的 device 密钥时（包括将 kind 改为 generic 再改回），能解除光猫暂停状态。
-	ontRec, err := app.FindRecordById(migrations.CollectionDevices, ontDev.ID)
+	ontRec, err := app.FindRecordById(collections.CollectionDevices, ontDev.ID)
 	if err != nil {
 		t.Fatalf("reload ONT record: %v", err)
 	}

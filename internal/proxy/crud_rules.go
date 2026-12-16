@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -108,7 +108,7 @@ func (s *Service) CreateRuleProvider(ctx context.Context, actor, ip, instanceID 
 		}
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyRuleProviders)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyRuleProviders)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +141,7 @@ func (s *Service) CreateRuleProvider(ctx context.Context, actor, ip, instanceID 
 }
 
 func (s *Service) UpdateRuleProvider(ctx context.Context, actor, ip, id string, in RuleProviderInput) (*RuleProviderDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyRuleProviders, strings.TrimSpace(id))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyRuleProviders, strings.TrimSpace(id))
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -217,7 +217,7 @@ func (s *Service) UpdateRuleProvider(ctx context.Context, actor, ip, id string, 
 }
 
 func (s *Service) DeleteRuleProvider(ctx context.Context, actor, ip, id string) error {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyRuleProviders, strings.TrimSpace(id))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyRuleProviders, strings.TrimSpace(id))
 	if err != nil {
 		return ErrNotFound
 	}
@@ -295,7 +295,7 @@ func (s *Service) CreateRule(ctx context.Context, actor, ip, instanceID string, 
 
 	var createdRec *core.Record
 	err = s.app.RunInTransaction(func(txApp core.App) error {
-		col, cErr := txApp.FindCollectionByNameOrId(migrations.CollectionProxyRules)
+		col, cErr := txApp.FindCollectionByNameOrId(collections.CollectionProxyRules)
 		if cErr != nil {
 			return cErr
 		}
@@ -382,7 +382,7 @@ func (s *Service) CreateRule(ctx context.Context, actor, ip, instanceID string, 
 }
 
 func (s *Service) UpdateRule(ctx context.Context, actor, ip, ruleID string, in RuleInput) (*RuleDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyRules, strings.TrimSpace(ruleID))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyRules, strings.TrimSpace(ruleID))
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -417,7 +417,7 @@ func (s *Service) UpdateRule(ctx context.Context, actor, ip, ruleID string, in R
 }
 
 func (s *Service) DeleteRule(ctx context.Context, actor, ip, ruleID string) error {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyRules, strings.TrimSpace(ruleID))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyRules, strings.TrimSpace(ruleID))
 	if err != nil {
 		return ErrNotFound
 	}
@@ -438,11 +438,11 @@ func (s *Service) DeleteRule(ctx context.Context, actor, ip, ruleID string) erro
 }
 
 func (s *Service) ReorderRules(ctx context.Context, actor, ip, instanceID string, orderedIDs []string) error {
-	return s.reorderRecords(ctx, actor, ip, instanceID, migrations.CollectionProxyRules, "proxy.rule.reorder", orderedIDs)
+	return s.reorderRecords(ctx, actor, ip, instanceID, collections.CollectionProxyRules, "proxy.rule.reorder", orderedIDs)
 }
 
 func (s *Service) listRuleProviderRecords(instanceID string) ([]*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyRuleProviders)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyRuleProviders)
 	if err != nil {
 		return nil, err
 	}
@@ -455,7 +455,7 @@ func (s *Service) listRuleProviderRecords(instanceID string) ([]*core.Record, er
 }
 
 func (s *Service) listRuleRecords(instanceID string) ([]*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyRules)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyRules)
 	if err != nil {
 		return nil, err
 	}

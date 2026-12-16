@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
@@ -23,7 +24,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -221,7 +221,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		selectLocalIPFn: cfg.SelectLocalIPFunc,
 		streamGuard: streamguard.New(streamguard.Config{
 			UserLookup: func(userID string) (string, bool) {
-				rec, err := app.FindRecordById(migrations.CollectionUsers, userID)
+				rec, err := app.FindRecordById(collections.CollectionUsers, userID)
 				if err != nil || rec == nil {
 					return "", false
 				}
@@ -297,7 +297,7 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 	}
 	var refs []string
 
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers); err == nil {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).
 			Where(dbx.Or(
@@ -317,7 +317,7 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 		}
 	}
 
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPProxies); err == nil {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).
 			Where(dbx.Or(
@@ -338,7 +338,7 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 		}
 	}
 
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPVisitors); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPVisitors); err == nil {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).
 			Where(dbx.HashExp{"secret_key": cleanID}).
@@ -362,7 +362,7 @@ func (s *Service) NotifySecretChanged(secretID string) {
 	restartServers := make(map[string]struct{})
 	reloadServers := make(map[string]struct{})
 
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers); err == nil {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).
 			Where(dbx.Or(dbx.HashExp{"auth_secret": cleanID}, dbx.HashExp{"tls_client_key": cleanID})).
@@ -372,7 +372,7 @@ func (s *Service) NotifySecretChanged(secretID string) {
 			}
 		}
 	}
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPProxies); err == nil {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).
 			Where(dbx.Or(
@@ -387,7 +387,7 @@ func (s *Service) NotifySecretChanged(secretID string) {
 			}
 		}
 	}
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPVisitors); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPVisitors); err == nil {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).
 			Where(dbx.HashExp{"secret_key": cleanID}).

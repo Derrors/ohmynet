@@ -9,11 +9,11 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -22,7 +22,7 @@ import (
 // SyncRecord 手动立即同步单条已有记录（与 Apply 和定时同步共用记录锁）。
 // 拒绝手动同步 owned_by 非空的记录（定时调度器 RunScheduledSync 仍可按 IP 来源刷新，M3d D4 / §5.3）。
 func (s *Service) SyncRecord(ctx context.Context, actor, ip, recordID string) (*SyncResponse, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionDNSRecords, recordID)
+	rec, err := s.app.FindRecordById(collections.CollectionDNSRecords, recordID)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -34,7 +34,7 @@ func (s *Service) SyncRecord(ctx context.Context, actor, ip, recordID string) (*
 
 // RunScheduledSync 执行一轮定时巡检：仅处理已启用且不在退避冷却中的记录，只在 IP 变化时更新远端。
 func (s *Service) RunScheduledSync(ctx context.Context) error {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDNSRecords)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDNSRecords)
 	if err != nil {
 		return err
 	}
@@ -79,7 +79,7 @@ func (s *Service) syncSingleRecord(ctx context.Context, initialRec *core.Record,
 		}
 		u := s.lockKeys([]string{lockKey})
 
-		fresh, err := s.app.FindRecordById(migrations.CollectionDNSRecords, cur.Id)
+		fresh, err := s.app.FindRecordById(collections.CollectionDNSRecords, cur.Id)
 		if err != nil {
 			u()
 			return nil, ErrNotFound
@@ -118,7 +118,7 @@ func (s *Service) syncSingleRecord(ctx context.Context, initialRec *core.Record,
 		}
 	}
 
-	provRec, err := s.app.FindRecordById(migrations.CollectionDNSProviders, rec.GetString("provider"))
+	provRec, err := s.app.FindRecordById(collections.CollectionDNSProviders, rec.GetString("provider"))
 	if err != nil {
 		s.markSyncFailure(ctx, rec, actor, ip, fmt.Errorf("provider not found: %w", err))
 		return nil, err
@@ -129,7 +129,7 @@ func (s *Service) syncSingleRecord(ctx context.Context, initialRec *core.Record,
 		return nil, err
 	}
 
-	srcRec, err := s.app.FindRecordById(migrations.CollectionIPSources, rec.GetString("source"))
+	srcRec, err := s.app.FindRecordById(collections.CollectionIPSources, rec.GetString("source"))
 	if err != nil {
 		s.markSyncFailure(ctx, rec, actor, ip, fmt.Errorf("ip source not found: %w", err))
 		return nil, err

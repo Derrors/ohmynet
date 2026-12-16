@@ -4,7 +4,7 @@ import (
 	"context"
 	"strings"
 
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -46,11 +46,11 @@ func (s *Service) GetStored(ctx context.Context, id string, obsLimit int) (*Devi
 }
 
 func (s *Service) listObservationsStored(deviceID string, limit int) ([]ObservationDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionDevices, strings.TrimSpace(deviceID))
+	rec, err := s.app.FindRecordById(collections.CollectionDevices, strings.TrimSpace(deviceID))
 	if err != nil {
 		return nil, ErrNotFound
 	}
-	obsCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+	obsCol, err := s.app.FindCollectionByNameOrId(collections.CollectionDeviceObservations)
 	if err != nil {
 		return nil, err
 	}

@@ -14,7 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -37,9 +37,9 @@ func (t *authenticatedToken) allowsCategory(cat string) bool {
 
 // ListTokens 返回全部 MCP token 的只读元数据列表（永不含 token_hash）。
 func (s *Service) ListTokens(_ context.Context) ([]TokenDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMCPTokens)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMCPTokens)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionMCPTokens, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionMCPTokens, err)
 	}
 	var recs []*core.Record
 	if err := s.app.RecordQuery(col).OrderBy("created DESC", "id DESC").All(&recs); err != nil {
@@ -70,12 +70,12 @@ func (s *Service) CreateToken(ctx context.Context, actor, sourceIP string, in Cr
 		return nil, err
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMCPTokens)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMCPTokens)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionMCPTokens, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionMCPTokens, err)
 	}
 
-	if dup, _ := s.app.FindFirstRecordByData(migrations.CollectionMCPTokens, "name", name); dup != nil {
+	if dup, _ := s.app.FindFirstRecordByData(collections.CollectionMCPTokens, "name", name); dup != nil {
 		return nil, fmt.Errorf("%w: mcp token name %q already exists", ErrConflict, name)
 	}
 
@@ -129,7 +129,7 @@ func (s *Service) UpdateToken(ctx context.Context, actor, sourceIP, id string, i
 	if id == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionMCPTokens, id)
+	rec, err := s.app.FindRecordById(collections.CollectionMCPTokens, id)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -141,7 +141,7 @@ func (s *Service) UpdateToken(ctx context.Context, actor, sourceIP, id string, i
 			return nil, vErr
 		}
 		if name != rec.GetString("name") {
-			if dup, _ := s.app.FindFirstRecordByData(migrations.CollectionMCPTokens, "name", name); dup != nil && dup.Id != rec.Id {
+			if dup, _ := s.app.FindFirstRecordByData(collections.CollectionMCPTokens, "name", name); dup != nil && dup.Id != rec.Id {
 				return nil, fmt.Errorf("%w: mcp token name %q already exists", ErrConflict, name)
 			}
 			rec.Set("name", name)
@@ -208,7 +208,7 @@ func (s *Service) DeleteToken(ctx context.Context, actor, sourceIP, id string) e
 	if id == "" {
 		return ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionMCPTokens, id)
+	rec, err := s.app.FindRecordById(collections.CollectionMCPTokens, id)
 	if err != nil {
 		return ErrNotFound
 	}
@@ -249,7 +249,7 @@ func (s *Service) authenticateMCPToken(rawToken string) (*authenticatedToken, st
 	}
 
 	hashHex := hashMCPToken(token)
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMCPTokens)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMCPTokens)
 	if err != nil {
 		return nil, "store_unavailable", ErrUnauthorized
 	}

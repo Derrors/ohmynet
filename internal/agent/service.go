@@ -16,6 +16,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/agentproto"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
@@ -24,7 +25,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -235,22 +235,22 @@ func (s *Service) CheckSecretReferences(_ context.Context, secretID string) ([]s
 		return nil, nil
 	}
 	var refs []string
-	recs, err := s.app.FindAllRecords(migrations.CollectionAgents, dbx.Or(
+	recs, err := s.app.FindAllRecords(collections.CollectionAgents, dbx.Or(
 		dbx.HashExp{"token": cleanID},
 		dbx.HashExp{"pending_token": cleanID},
 	))
 	if err != nil {
-		return nil, fmt.Errorf("check %s secret references: %w", migrations.CollectionAgents, err)
+		return nil, fmt.Errorf("check %s secret references: %w", collections.CollectionAgents, err)
 	}
 	for _, r := range recs {
 		refs = append(refs, fmt.Sprintf("agent:%s", r.GetString("name")))
 	}
-	cfgRecs, err := s.app.FindAllRecords(migrations.CollectionAgentFRPSConfigs, dbx.Or(
+	cfgRecs, err := s.app.FindAllRecords(collections.CollectionAgentFRPSConfigs, dbx.Or(
 		dbx.HashExp{"auth_token": cleanID},
 		dbx.HashExp{"applied_auth_token": cleanID},
 	))
 	if err != nil {
-		return nil, fmt.Errorf("check %s secret references: %w", migrations.CollectionAgentFRPSConfigs, err)
+		return nil, fmt.Errorf("check %s secret references: %w", collections.CollectionAgentFRPSConfigs, err)
 	}
 	for _, r := range cfgRecs {
 		refs = append(refs, fmt.Sprintf("agent_frps_config:%s", r.GetString("agent")))
@@ -267,7 +267,7 @@ func (s *Service) NotifySecretChanged(secretID string) {
 		return
 	}
 	affected := make(map[string]struct{})
-	if recs, err := s.app.FindAllRecords(migrations.CollectionAgents, dbx.Or(
+	if recs, err := s.app.FindAllRecords(collections.CollectionAgents, dbx.Or(
 		dbx.HashExp{"token": cleanID},
 		dbx.HashExp{"pending_token": cleanID},
 	)); err == nil {
@@ -275,7 +275,7 @@ func (s *Service) NotifySecretChanged(secretID string) {
 			affected[r.Id] = struct{}{}
 		}
 	}
-	if cfgRecs, err := s.app.FindAllRecords(migrations.CollectionAgentFRPSConfigs, dbx.Or(
+	if cfgRecs, err := s.app.FindAllRecords(collections.CollectionAgentFRPSConfigs, dbx.Or(
 		dbx.HashExp{"auth_token": cleanID},
 		dbx.HashExp{"applied_auth_token": cleanID},
 	)); err == nil {
@@ -296,7 +296,7 @@ func (s *Service) findAgentRecord(id string) (*core.Record, error) {
 	if cleanID == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionAgents, cleanID)
+	rec, err := s.app.FindRecordById(collections.CollectionAgents, cleanID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -307,7 +307,7 @@ func (s *Service) findAgentRecord(id string) (*core.Record, error) {
 }
 
 func (s *Service) findFRPSConfigRecord(agentID string) (*core.Record, error) {
-	recs, err := s.app.FindAllRecords(migrations.CollectionAgentFRPSConfigs, dbx.HashExp{"agent": agentID})
+	recs, err := s.app.FindAllRecords(collections.CollectionAgentFRPSConfigs, dbx.HashExp{"agent": agentID})
 	if err != nil {
 		return nil, err
 	}
@@ -325,7 +325,7 @@ func (s *Service) findOrInitFRPSConfigRecord(agentID string) (*core.Record, erro
 	if rec != nil {
 		return rec, nil
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionAgentFRPSConfigs)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionAgentFRPSConfigs)
 	if err != nil {
 		return nil, err
 	}
@@ -341,7 +341,7 @@ func (s *Service) findOrInitFRPSConfigRecord(agentID string) (*core.Record, erro
 }
 
 func (s *Service) ensureUniqueAgentName(name, excludeID string) error {
-	recs, err := s.app.FindAllRecords(migrations.CollectionAgents, dbx.HashExp{"name": name})
+	recs, err := s.app.FindAllRecords(collections.CollectionAgents, dbx.HashExp{"name": name})
 	if err != nil {
 		return err
 	}

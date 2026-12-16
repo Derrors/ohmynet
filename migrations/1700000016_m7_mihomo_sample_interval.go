@@ -2,6 +2,7 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	m "ganigeorgiev.com/pocketbase/pocketbase/migrations"
@@ -12,9 +13,9 @@ func init() {
 }
 
 func upM7MihomoSampleInterval(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionMihomoInstances)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
-		return fmt.Errorf("find %s: %w", CollectionMihomoInstances, err)
+		return fmt.Errorf("find %s: %w", collections.CollectionMihomoInstances, err)
 	}
 	if col.Fields.GetByName("sample_interval_ms") != nil {
 		return nil
@@ -25,13 +26,13 @@ func upM7MihomoSampleInterval(app core.App) error {
 		OnlyInt: true,
 	})
 	if err := app.Save(col); err != nil {
-		return fmt.Errorf("add sample_interval_ms to %s: %w", CollectionMihomoInstances, err)
+		return fmt.Errorf("add sample_interval_ms to %s: %w", collections.CollectionMihomoInstances, err)
 	}
 	return nil
 }
 
 func downM7MihomoSampleInterval(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionMihomoInstances)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil
 	}
@@ -40,7 +41,7 @@ func downM7MihomoSampleInterval(app core.App) error {
 	}
 	col.Fields.RemoveByName("sample_interval_ms")
 	if err := app.Save(col); err != nil {
-		return fmt.Errorf("remove sample_interval_ms from %s: %w", CollectionMihomoInstances, err)
+		return fmt.Errorf("remove sample_interval_ms from %s: %w", collections.CollectionMihomoInstances, err)
 	}
 	return nil
 }

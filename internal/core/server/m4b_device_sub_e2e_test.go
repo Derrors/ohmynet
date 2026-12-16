@@ -18,12 +18,12 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -221,7 +221,7 @@ rules:
 	if err != nil {
 		t.Fatalf("create controller secret: %v", err)
 	}
-	instCol, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		t.Fatalf("find mihomo_instances: %v", err)
 	}
@@ -238,7 +238,7 @@ rules:
 	}
 
 	// 创建一个 devices 记录，验证关联及删除设备后订阅保留（§3.5）
-	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		t.Fatalf("find devices: %v", err)
 	}
@@ -274,7 +274,7 @@ rules:
 	}
 
 	// A3 明文哨兵：mihomo_instances.last_proxy_apply_state 只含 deployed_ref，不含节点密码/上游 URL/配置明文
-	freshInst, err := app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id)
+	freshInst, err := app.FindRecordById(collections.CollectionMihomoInstances, inst.Id)
 	if err != nil {
 		t.Fatalf("reload instance: %v", err)
 	}
@@ -461,7 +461,7 @@ rules:
 	}
 
 	// 6. A3：模拟 M4a 遗留实例（清空 deployed_ref，保留匹配的 last_proxy_apply_sha256）-> 首次拉取触发自动补建并写审计！
-	instForBackfill, err := app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id)
+	instForBackfill, err := app.FindRecordById(collections.CollectionMihomoInstances, inst.Id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +479,7 @@ rules:
 	}
 
 	// 6b. A3：清空 deployed_ref 且使 last_proxy_apply_sha256 与磁盘不一致 -> /sub/ 返回 404，Preview 返回 409 并提示「需要先 Apply 一次」
-	instNoArt, err := app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id)
+	instNoArt, err := app.FindRecordById(collections.CollectionMihomoInstances, inst.Id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,7 +530,7 @@ rules:
 	if err := app.Delete(devRec); err != nil {
 		t.Fatalf("delete device: %v", err)
 	}
-	subAfterDevDel, err := app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, created.ID)
+	subAfterDevDel, err := app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, created.ID)
 	if err != nil {
 		t.Fatalf("subscription should survive device deletion: %v", err)
 	}
@@ -762,7 +762,7 @@ rules:
 	}
 	t.Cleanup(svcs.Stop)
 
-	instCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, _ := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	inst := core.NewRecord(instCol)
 	inst.Set("name", "ui-lab")
 	inst.Set("controller_url", fakeCtrl.URL)

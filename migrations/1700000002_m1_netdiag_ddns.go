@@ -2,21 +2,11 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	m "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
-)
-
-const (
-	// CollectionNetdiagReports 存储网络诊断环境画像历史报告（最多保留 500 条）。
-	CollectionNetdiagReports = "netdiag_reports"
-	// CollectionDNSProviders 存储 DDNS 服务商配置（仅引用 secrets ID，不存明文凭据）。
-	CollectionDNSProviders = "dns_providers"
-	// CollectionIPSources 存储 DDNS IP 来源配置。
-	CollectionIPSources = "ip_sources"
-	// CollectionDNSRecords 存储 DDNS 解析记录配置与同步状态。
-	CollectionDNSRecords = "dns_records"
 )
 
 func init() {
@@ -25,26 +15,26 @@ func init() {
 
 func upM1NetdiagDDNS(app core.App) error {
 	if err := createNetdiagReportsCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionNetdiagReports, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionNetdiagReports, err)
 	}
 	if err := createDNSProvidersCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionDNSProviders, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionDNSProviders, err)
 	}
 	if err := createIPSourcesCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionIPSources, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionIPSources, err)
 	}
 	if err := createDNSRecordsCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionDNSRecords, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionDNSRecords, err)
 	}
 	return nil
 }
 
 func downM1NetdiagDDNS(app core.App) error {
 	for _, name := range []string{
-		CollectionDNSRecords,
-		CollectionIPSources,
-		CollectionDNSProviders,
-		CollectionNetdiagReports,
+		collections.CollectionDNSRecords,
+		collections.CollectionIPSources,
+		collections.CollectionDNSProviders,
+		collections.CollectionNetdiagReports,
 	} {
 		col, err := app.FindCollectionByNameOrId(name)
 		if err != nil {
@@ -58,11 +48,11 @@ func downM1NetdiagDDNS(app core.App) error {
 }
 
 func createNetdiagReportsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionNetdiagReports); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionNetdiagReports); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionNetdiagReports)
+	col := core.NewBaseCollection(collections.CollectionNetdiagReports)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -118,11 +108,11 @@ func createNetdiagReportsCollection(app core.App) error {
 }
 
 func createDNSProvidersCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionDNSProviders); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionDNSProviders); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionDNSProviders)
+	col := core.NewBaseCollection(collections.CollectionDNSProviders)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -165,11 +155,11 @@ func createDNSProvidersCollection(app core.App) error {
 }
 
 func createIPSourcesCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionIPSources); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionIPSources); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionIPSources)
+	col := core.NewBaseCollection(collections.CollectionIPSources)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -218,11 +208,11 @@ func createIPSourcesCollection(app core.App) error {
 }
 
 func createDNSRecordsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionDNSRecords); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionDNSRecords); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionDNSRecords)
+	col := core.NewBaseCollection(collections.CollectionDNSRecords)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil

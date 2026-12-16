@@ -12,10 +12,10 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -187,7 +187,7 @@ func TestM5ReviewFixesM3SecretRollbackAndS9ViewerRedaction(t *testing.T) {
 	svc := env.newSvc(t)
 
 	// 构造 HTTP 路由以测试 admin vs viewer 的 S9 响应脱敏
-	usersCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := env.app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +280,7 @@ func TestM5ReviewFixesM3SecretRollbackAndS9ViewerRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	countDeviceSecrets := func() int {
-		col, _ := env.app.FindCollectionByNameOrId(migrations.CollectionSecrets)
+		col, _ := env.app.FindCollectionByNameOrId(collections.CollectionSecrets)
 		var recs []*core.Record
 		_ = env.app.RecordQuery(col).All(&recs)
 		n := 0
@@ -296,7 +296,7 @@ func TestM5ReviewFixesM3SecretRollbackAndS9ViewerRedaction(t *testing.T) {
 	// 注入一次性保存失败钩子
 	var failOnce atomic.Bool
 	failOnce.Store(true)
-	env.app.OnRecordValidate(migrations.CollectionDevices).BindFunc(func(e *core.RecordEvent) error {
+	env.app.OnRecordValidate(collections.CollectionDevices).BindFunc(func(e *core.RecordEvent) error {
 		if e.Record.Id == ontFail.ID && failOnce.CompareAndSwap(true, false) {
 			return errors.New("injected save failure")
 		}
@@ -351,7 +351,7 @@ func TestM5ReviewFixesPersistedFirmwareAndAuthPause(t *testing.T) {
 	if _, _, err := svc.RefreshONTAdapter(ctx, "admin1", "192.0.2.1", id, false); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := env.app.FindRecordById(migrations.CollectionDevices, id)
+	rec, err := env.app.FindRecordById(collections.CollectionDevices, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +432,7 @@ func TestM5ReviewONT1AccountTypeLoginPathAndUnsupportedFirmwarePause(t *testing.
 	if _, _, err := svc.RefreshONTAdapter(ctx, "admin1", "192.0.2.1", ont.ID, false); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := env.app.FindRecordById(migrations.CollectionDevices, ont.ID)
+	rec, err := env.app.FindRecordById(collections.CollectionDevices, ont.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,7 +472,7 @@ func TestM5ReviewONT1AccountTypeLoginPathAndUnsupportedFirmwarePause(t *testing.
 	}
 
 	// S9 + review-ont-1 #4：viewer 隐藏 account_type
-	usersCol, _ := env.app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionUsers)
 	vu := core.NewRecord(usersCol)
 	vu.SetEmail("viewer-ont1@example.com")
 	vu.SetPassword("TestPass123456!")

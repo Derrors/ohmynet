@@ -5,10 +5,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -96,7 +96,7 @@ func (s *Service) RecoverStartupExports(ctx context.Context) int {
 	if s.exportRoot == "" {
 		return 0
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return 0
 	}
@@ -253,7 +253,7 @@ type RenewSummary struct {
 // M9：处理每张证书前在记录锁下重新读取最新数据库状态，防止覆盖并发续签或手工编辑。
 func (s *Service) RenewDueCertificates(ctx context.Context) RenewSummary {
 	var summary RenewSummary
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return summary
 	}

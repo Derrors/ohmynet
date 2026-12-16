@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/miekg/dns"
@@ -245,7 +245,7 @@ func TestPreCheckTwoAuthoritativeNSAndCancel(t *testing.T) {
 func TestPresentPersistsPendingTXTBeforeAddTXT(t *testing.T) {
 	app := pbtest.NewApp(t)
 
-	pendingCol, err := app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	pendingCol, err := app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	if err != nil {
 		t.Fatal(err)
 	}

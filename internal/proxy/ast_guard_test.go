@@ -89,7 +89,7 @@ func TestProxyModuleBoundaryASTGuard(t *testing.T) {
 			}
 		}
 
-		// 2. 禁止引用外部表常量或字符串字面量（允许的 migrations.Collection* 仅限 proxy_* 与 mihomo_instances）
+		// 2. 禁止引用外部表常量或字符串字面量（允许的 collections.Collection* 仅限 proxy_* 与 mihomo_instances）
 		ast.Inspect(fileAST, func(n ast.Node) bool {
 			switch node := n.(type) {
 			case *ast.SelectorExpr:

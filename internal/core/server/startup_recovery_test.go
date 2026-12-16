@@ -16,12 +16,13 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/datalock"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/core/update"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/traffic/importer"
-	"github.com/Derrors/ohmynet/migrations"
+	_ "github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/spf13/cobra"
@@ -62,7 +63,7 @@ func TestServeStartupDataLockAndRestoreJournalRecovery(t *testing.T) {
 
 		// 先用模板库在 pb_data 中写入真实用户记录，并写入带版本标记的 traffic.db。
 		app := pbtest.NewAppAt(t, pbDir)
-		usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+		usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -132,7 +133,7 @@ func TestServeStartupDataLockAndRestoreJournalRecovery(t *testing.T) {
 		args := []string{"--dir", dataDir, "serve", "--http", "127.0.0.1:0"}
 		rt := server.NewRuntime(args, fstest.MapFS{"index.html": {Data: []byte("ok")}})
 		rt.App.OnServe().BindFunc(func(se *core.ServeEvent) error {
-			u, fErr := se.App.FindAuthRecordByEmail(migrations.CollectionUsers, "recovered-admin@example.com")
+			u, fErr := se.App.FindAuthRecordByEmail(collections.CollectionUsers, "recovered-admin@example.com")
 			if fErr == nil && u != nil {
 				recoveredUserFound = true
 			}

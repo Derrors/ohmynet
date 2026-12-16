@@ -10,10 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 )
 
 func buildTestZip(t *testing.T, entries map[string]string) []byte {
@@ -212,11 +212,11 @@ bindPort = 6101
 		t.Fatalf("none auth must not revive dormant token: srv=%+v res=%+v", noneSrv, noneRes)
 	}
 
-	beforeCount, _ := env.app.FindAllRecords(migrations.CollectionFRPServers)
+	beforeCount, _ := env.app.FindAllRecords(collections.CollectionFRPServers)
 	if _, err := env.tunnelSvc.ConfirmPoduxImport(ctx, "admin", "127.0.0.1", []byte("serverAddr='127.0.0.1'\nauth.method='unsupported'\n"), "bad.toml", tunnel.ImportConfirmOptions{}); err == nil {
 		t.Fatal("expected invalid auth.method to fail")
 	}
-	afterCount, _ := env.app.FindAllRecords(migrations.CollectionFRPServers)
+	afterCount, _ := env.app.FindAllRecords(collections.CollectionFRPServers)
 	if len(afterCount) != len(beforeCount) {
 		t.Fatal("failed import left residual server record")
 	}
@@ -534,7 +534,7 @@ token = "abc"
 		if strings.Contains(err.Error(), sentinel) {
 			t.Fatalf("B4: confirm error leaked sentinel: %v", err)
 		}
-		if recs, _ := env.app.FindAllRecords(migrations.CollectionFRPServers); len(recs) != 0 {
+		if recs, _ := env.app.FindAllRecords(collections.CollectionFRPServers); len(recs) != 0 {
 			t.Fatalf("B4: rejected server must not be saved to DB, got %d", len(recs))
 		}
 	})
@@ -567,7 +567,7 @@ api_secret = "` + sentinel + `-APISEC"
 		if err == nil || strings.Contains(err.Error(), sentinel) {
 			t.Fatalf("B4: expected clean rejection without sentinel, got %v", err)
 		}
-		if recs, _ := env.app.FindAllRecords(migrations.CollectionFRPServers); len(recs) != 0 {
+		if recs, _ := env.app.FindAllRecords(collections.CollectionFRPServers); len(recs) != 0 {
 			t.Fatalf("B4: expected 0 server records in DB, got %d", len(recs))
 		}
 	})
@@ -625,7 +625,7 @@ localAddr = "127.0.0.1:443"
 		if res.ProxiesCreated != 1 || res.ProxiesRejected != 2 {
 			t.Fatalf("B4: expected 1 created and 2 rejected proxies, got %+v", res)
 		}
-		pRecs, _ := env.app.FindAllRecords(migrations.CollectionFRPProxies)
+		pRecs, _ := env.app.FindAllRecords(collections.CollectionFRPProxies)
 		if len(pRecs) != 1 || pRecs[0].GetString("name") != "clean-tcp" {
 			t.Fatalf("B4: expected only clean-tcp stored, got %d records", len(pRecs))
 		}
@@ -665,7 +665,7 @@ crtPath = "certs/key.pem"
 		if _, err := env.tunnelSvc.ConfirmPoduxImport(ctx, "admin", "127.0.0.1", zb, "x.zip", tunnel.ImportConfirmOptions{}); err == nil {
 			t.Fatalf("B5: expected confirm to reject zip with private key in certFile/trustedCaFile")
 		}
-		if recs, _ := env.app.FindAllRecords(migrations.CollectionFRPServers); len(recs) != 0 {
+		if recs, _ := env.app.FindAllRecords(collections.CollectionFRPServers); len(recs) != 0 {
 			t.Fatalf("B5: rejected zip server must not be stored in DB")
 		}
 
@@ -685,10 +685,10 @@ crtPath = "certs/key.pem"
 			t.Fatal(err)
 		}
 		// 直接模拟脏 DB 数据
-		sRec, _ := env.app.FindRecordById(migrations.CollectionFRPServers, srv.ID)
+		sRec, _ := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID)
 		sRec.Set("tls_trusted_ca", keyPEM)
 		_ = env.app.Save(sRec)
-		pRec, _ := env.app.FindRecordById(migrations.CollectionFRPProxies, prx.ID)
+		pRec, _ := env.app.FindRecordById(collections.CollectionFRPProxies, prx.ID)
 		pRec.Set("plugin", `{"type":"https2http","localAddr":"127.0.0.1:80","crtPath":"-----BEGIN PRIVATE KEY-----\n`+sentinel+`\n-----END PRIVATE KEY-----"}`)
 		_ = env.app.Save(pRec)
 

@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -55,7 +55,7 @@ func (s *Service) invalidateProviderZoneCache(providerID string) {
 
 // GetProvider 返回单个 DNS 服务商元数据（供外部模块通过接口读取，不直接查 dns_providers 表，M3d C2）。
 func (s *Service) GetProvider(ctx context.Context, providerID string) (*ProviderDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionDNSProviders, strings.TrimSpace(providerID))
+	rec, err := s.app.FindRecordById(collections.CollectionDNSProviders, strings.TrimSpace(providerID))
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -68,7 +68,7 @@ func (s *Service) GetProvider(ctx context.Context, providerID string) (*Provider
 
 // GetIPSource 返回单个 IP 来源配置（供 exposure 校验 ipv6_ip_source，M3d A2 / C2）。
 func (s *Service) GetIPSource(id string) (*IPSourceDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionIPSources, strings.TrimSpace(id))
+	rec, err := s.app.FindRecordById(collections.CollectionIPSources, strings.TrimSpace(id))
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -80,7 +80,7 @@ func (s *Service) GetIPSource(id string) (*IPSourceDTO, error) {
 // - fake 服务商仅返回显式配置的 zones，未配置时报错拒绝；
 // - Cloudflare / 阿里云调用 provider.ListZones（带 5 分钟短时缓存，forceRefresh=true 时强制穿透缓存）。
 func (s *Service) ListProviderZones(ctx context.Context, providerID string, forceRefresh bool) ([]string, error) {
-	provRec, err := s.app.FindRecordById(migrations.CollectionDNSProviders, strings.TrimSpace(providerID))
+	provRec, err := s.app.FindRecordById(collections.CollectionDNSProviders, strings.TrimSpace(providerID))
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -137,7 +137,7 @@ func (s *Service) ListProviderZones(ctx context.Context, providerID string, forc
 // - dns_providers.zones 非空时以它为准，越界拒绝；
 // - dns_providers.zones 为空时：fake 拒绝并要求显式配置；真实服务商调用 ListZones（带缓存），失败返回可操作错误，绝不回退放行。
 func (s *Service) ResolveZoneForHostname(ctx context.Context, providerID, hostname string) (zone string, provType string, err error) {
-	provRec, err := s.app.FindRecordById(migrations.CollectionDNSProviders, strings.TrimSpace(providerID))
+	provRec, err := s.app.FindRecordById(collections.CollectionDNSProviders, strings.TrimSpace(providerID))
 	if err != nil {
 		return "", "", fmt.Errorf("%w: dns provider %q not found", ErrNotFound, providerID)
 	}
@@ -206,7 +206,7 @@ func (s *Service) ListOwned(owner string) ([]RecordDTO, error) {
 	if cleanOwner == "" {
 		return nil, fmt.Errorf("%w: owner is required", ErrInvalidInput)
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDNSRecords)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDNSRecords)
 	if err != nil {
 		return nil, err
 	}
@@ -226,7 +226,7 @@ func (s *Service) ListOwned(owner string) ([]RecordDTO, error) {
 
 // ListAllOwnedByPrefix 列出所有 owned_by 以指定前缀（如 "exposure:"）开头的 DNS 记录，供孤儿扫描使用（M3d §3）。
 func (s *Service) ListAllOwnedByPrefix(prefix string) ([]RecordDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDNSRecords)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDNSRecords)
 	if err != nil {
 		return nil, err
 	}
@@ -351,7 +351,7 @@ func (s *Service) normalizeAndResolveOwnedSpec(ctx context.Context, spec OwnedRe
 	if provID == "" {
 		return OwnedRecordSpec{}, "", "", fmt.Errorf("%w: provider_id is required", ErrInvalidInput)
 	}
-	provRec, err := s.app.FindRecordById(migrations.CollectionDNSProviders, provID)
+	provRec, err := s.app.FindRecordById(collections.CollectionDNSProviders, provID)
 	if err != nil {
 		return OwnedRecordSpec{}, "", "", fmt.Errorf("%w: dns provider %q not found", ErrInvalidInput, provID)
 	}
@@ -436,7 +436,7 @@ func (s *Service) buildIPSourceConfigForOwnedSpec(spec OwnedRecordSpec, family i
 		if srcID == "" {
 			return ipsource.Config{}, fmt.Errorf("%w: existing_source_id is required when source_kind=existing", ErrInvalidInput)
 		}
-		srcRec, err := s.app.FindRecordById(migrations.CollectionIPSources, srcID)
+		srcRec, err := s.app.FindRecordById(collections.CollectionIPSources, srcID)
 		if err != nil {
 			return ipsource.Config{}, fmt.Errorf("%w: ip source %q not found", ErrInvalidInput, srcID)
 		}
@@ -464,7 +464,7 @@ func (s *Service) buildIPSourceConfigForOwnedSpec(spec OwnedRecordSpec, family i
 }
 
 func (s *Service) findLocalRecordByTuple(providerID, normZone, fqdn, recType string) (*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDNSRecords)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDNSRecords)
 	if err != nil {
 		return nil, err
 	}
@@ -523,7 +523,7 @@ func (s *Service) ensureOwnedIPSourceForRecord(owner, sourceKind string, family 
 		if srcID == "" {
 			return "", fmt.Errorf("%w: existing_source_id is required", ErrInvalidInput)
 		}
-		srcRec, err := s.app.FindRecordById(migrations.CollectionIPSources, srcID)
+		srcRec, err := s.app.FindRecordById(collections.CollectionIPSources, srcID)
 		if err != nil {
 			return "", fmt.Errorf("%w: referenced ip source %q not found", ErrInvalidInput, srcID)
 		}
@@ -533,7 +533,7 @@ func (s *Service) ensureOwnedIPSourceForRecord(owner, sourceKind string, family 
 		return srcRec.Id, nil
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIPSources)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIPSources)
 	if err != nil {
 		return "", err
 	}
@@ -559,7 +559,7 @@ func (s *Service) ensureOwnedIPSourceForRecord(owner, sourceKind string, family 
 	if existingLocal != nil {
 		curSrcID := strings.TrimSpace(existingLocal.GetString("source"))
 		if curSrcID != "" {
-			if curSrc, findErr := s.app.FindRecordById(migrations.CollectionIPSources, curSrcID); findErr == nil &&
+			if curSrc, findErr := s.app.FindRecordById(collections.CollectionIPSources, curSrcID); findErr == nil &&
 				strings.TrimSpace(curSrc.GetString("owned_by")) == owner {
 				refs, refErr := s.findReferencingRecords("source", curSrc.Id)
 				if refErr == nil && (len(refs) == 0 || (len(refs) == 1 && refs[0].ID == existingLocal.Id)) {
@@ -603,7 +603,7 @@ func (s *Service) cleanupUnreferencedOwnedIPSources(owner string) {
 	if cleanOwner == "" {
 		return
 	}
-	srcCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionIPSources)
+	srcCol, err := s.app.FindCollectionByNameOrId(collections.CollectionIPSources)
 	if err != nil {
 		return
 	}
@@ -790,7 +790,7 @@ func (s *Service) applyOwnedUpsert(ctx context.Context, after *ChangeState, op s
 	}
 
 	if localRec == nil {
-		col, cErr := s.app.FindCollectionByNameOrId(migrations.CollectionDNSRecords)
+		col, cErr := s.app.FindCollectionByNameOrId(collections.CollectionDNSRecords)
 		if cErr != nil {
 			return cErr
 		}

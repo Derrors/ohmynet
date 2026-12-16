@@ -12,8 +12,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/redact"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -77,13 +77,13 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 	)
 
 	err := s.app.RunInTransaction(func(txApp core.App) error {
-		devCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionDevices)
+		devCol, err := txApp.FindCollectionByNameOrId(collections.CollectionDevices)
 		if err != nil {
-			return fmt.Errorf("find %s collection: %w", migrations.CollectionDevices, err)
+			return fmt.Errorf("find %s collection: %w", collections.CollectionDevices, err)
 		}
-		obsCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+		obsCol, err := txApp.FindCollectionByNameOrId(collections.CollectionDeviceObservations)
 		if err != nil {
-			return fmt.Errorf("find %s collection: %w", migrations.CollectionDeviceObservations, err)
+			return fmt.Errorf("find %s collection: %w", collections.CollectionDeviceObservations, err)
 		}
 
 		ignoredSet, err := s.loadIgnoredMACSetLocked(txApp)
@@ -621,13 +621,13 @@ func (s *Service) ListObservations(_ context.Context, deviceID string, limit int
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
+	rec, err := s.app.FindRecordById(collections.CollectionDevices, deviceID)
 	if err != nil {
 		return nil, ErrNotFound
 	}
-	obsCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+	obsCol, err := s.app.FindCollectionByNameOrId(collections.CollectionDeviceObservations)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDeviceObservations, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionDeviceObservations, err)
 	}
 
 	macs := make([]any, 0, 1+maxAliasMACsPerDev)
@@ -756,9 +756,9 @@ func (s *Service) savePendingObservationTx(
 }
 
 func (s *Service) loadIgnoredMACSetLocked(app core.App) (map[string]bool, error) {
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionDeviceIgnoredMACs)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionDeviceIgnoredMACs)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDeviceIgnoredMACs, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionDeviceIgnoredMACs, err)
 	}
 	var recs []*core.Record
 	if err := app.RecordQuery(col).All(&recs); err != nil {
@@ -834,7 +834,7 @@ func (s *Service) attachIPConflicts(items []DeviceDTO) {
 		return
 	}
 
-	obsCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+	obsCol, err := s.app.FindCollectionByNameOrId(collections.CollectionDeviceObservations)
 	if err != nil {
 		return
 	}
@@ -1122,7 +1122,7 @@ func extractManufacturerFromDetail(detail map[string]any) string {
 }
 
 func (s *Service) lookupObservedModelLocked(rec *core.Record, mac string, aliasMACs, ips []string) (string, string) {
-	obsCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+	obsCol, err := s.app.FindCollectionByNameOrId(collections.CollectionDeviceObservations)
 	if err != nil {
 		return "", ""
 	}

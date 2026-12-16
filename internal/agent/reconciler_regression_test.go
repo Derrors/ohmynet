@@ -18,9 +18,9 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/agent"
 	"github.com/Derrors/ohmynet/internal/agentproto"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/tunnel"
-	"github.com/Derrors/ohmynet/migrations"
 )
 
 // TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken 回归验证 B3 与 M1：
@@ -516,7 +516,7 @@ func TestPreviewTokenRecoverySerializedWithPollAndRotate(t *testing.T) {
 
 	// 再发起 rotate#2（confirm 503），验证 P2 pending 指针完好且正式 token P1 完好。
 	_, _ = env.agentSvc.RotateToken(ctx, "admin", "", dto.ID)
-	rec, err := env.app.FindRecordById(migrations.CollectionAgents, dto.ID)
+	rec, err := env.app.FindRecordById(collections.CollectionAgents, dto.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

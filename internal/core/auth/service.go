@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -102,7 +102,7 @@ func UserRole(r *core.Record) string {
 
 // RequireUser 要求请求已通过 ohmynet users 集合鉴权（拒绝未登录 401，拒绝 superuser 等其他集合 403）。
 func RequireUser() *hook.Handler[*core.RequestEvent] {
-	return apis.RequireAuth(migrations.CollectionUsers)
+	return apis.RequireAuth(collections.CollectionUsers)
 }
 
 // RequireRole 要求请求用户为 ohmynet users 集合且具备指定角色之一，否则返回 403。
@@ -113,7 +113,7 @@ func RequireRole(allowedRoles ...string) *hook.Handler[*core.RequestEvent] {
 			if e.Auth == nil {
 				return e.UnauthorizedError("The request requires valid record authorization token.", nil)
 			}
-			if e.Auth.Collection().Name != migrations.CollectionUsers {
+			if e.Auth.Collection().Name != collections.CollectionUsers {
 				return e.ForbiddenError("The authorized record is not allowed to perform this action.", nil)
 			}
 			role := UserRole(e.Auth)
@@ -358,7 +358,7 @@ func (s *Service) Setup(ctx context.Context, ip string, in SetupInput) (*AuthRes
 			return ErrAlreadyInitialized
 		}
 
-		col, err := txApp.FindCollectionByNameOrId(migrations.CollectionUsers)
+		col, err := txApp.FindCollectionByNameOrId(collections.CollectionUsers)
 		if err != nil {
 			return fmt.Errorf("find users collection: %w", err)
 		}
@@ -438,7 +438,7 @@ func (s *Service) Login(ctx context.Context, ip string, in LoginInput) (*AuthRes
 		return nil, retryAfter, ErrRateLimited
 	}
 
-	rec, err := s.app.FindAuthRecordByEmail(migrations.CollectionUsers, email)
+	rec, err := s.app.FindAuthRecordByEmail(collections.CollectionUsers, email)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			return nil, 0, fmt.Errorf("find user: %w", err)
@@ -521,7 +521,7 @@ func (s *Service) Logout(ctx context.Context, user *core.Record, ip string) erro
 
 func (s *Service) countUsers(app core.App) (int, error) {
 	var count int
-	if err := app.DB().Select("COUNT(*)").From(migrations.CollectionUsers).Row(&count); err != nil {
+	if err := app.DB().Select("COUNT(*)").From(collections.CollectionUsers).Row(&count); err != nil {
 		return 0, fmt.Errorf("count users: %w", err)
 	}
 	return count, nil

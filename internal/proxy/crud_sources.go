@@ -9,8 +9,8 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -152,7 +152,7 @@ func (s *Service) CreateSource(ctx context.Context, actor, ip, instanceID string
 		}
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxySources)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySources)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +222,7 @@ func (s *Service) CreateSource(ctx context.Context, actor, ip, instanceID string
 }
 
 func (s *Service) UpdateSource(ctx context.Context, actor, ip, sourceID string, in SourceInput) (*SourceDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxySources, strings.TrimSpace(sourceID))
+	rec, err := s.app.FindRecordById(collections.CollectionProxySources, strings.TrimSpace(sourceID))
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -323,13 +323,13 @@ func (s *Service) UpdateSource(ctx context.Context, actor, ip, sourceID string, 
 }
 
 func (s *Service) DeleteSource(ctx context.Context, actor, ip, sourceID string) error {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxySources, strings.TrimSpace(sourceID))
+	rec, err := s.app.FindRecordById(collections.CollectionProxySources, strings.TrimSpace(sourceID))
 	if err != nil {
 		return ErrNotFound
 	}
 	instID := rec.GetString("instance")
 	name := rec.GetString("name")
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxySnapshots); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots); err == nil {
 		var snaps []*core.Record
 		if err := s.app.RecordQuery(col).Where(dbx.HashExp{"source": rec.Id}).All(&snaps); err == nil {
 			for _, sn := range snaps {
@@ -353,10 +353,10 @@ func (s *Service) DeleteSource(ctx context.Context, actor, ip, sourceID string) 
 }
 
 func (s *Service) ListSourceSnapshots(_ context.Context, sourceID string) ([]SnapshotDTO, error) {
-	if _, err := s.app.FindRecordById(migrations.CollectionProxySources, strings.TrimSpace(sourceID)); err != nil {
+	if _, err := s.app.FindRecordById(collections.CollectionProxySources, strings.TrimSpace(sourceID)); err != nil {
 		return nil, ErrNotFound
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxySnapshots)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots)
 	if err != nil {
 		return nil, err
 	}
@@ -387,7 +387,7 @@ func (s *Service) ListSourceSnapshots(_ context.Context, sourceID string) ([]Sna
 
 // ListSourceNodes 返回指定来源最近一次成功快照处理后的脱敏节点列表（绝不含密码/UUID 明文，§7 / §8）。
 func (s *Service) ListSourceNodes(_ context.Context, sourceID string) ([]ProxyNode, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxySources, strings.TrimSpace(sourceID))
+	rec, err := s.app.FindRecordById(collections.CollectionProxySources, strings.TrimSpace(sourceID))
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -525,7 +525,7 @@ func (s *Service) CreateManualNode(ctx context.Context, actor, ip, instanceID st
 	if err != nil {
 		return nil, err
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyNodesManual)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyNodesManual)
 	if err != nil {
 		return nil, err
 	}
@@ -576,7 +576,7 @@ func (s *Service) CreateManualNode(ctx context.Context, actor, ip, instanceID st
 }
 
 func (s *Service) UpdateManualNode(ctx context.Context, actor, ip, nodeID string, in ManualNodeInput) (*ManualNodeDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyNodesManual, strings.TrimSpace(nodeID))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyNodesManual, strings.TrimSpace(nodeID))
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -635,7 +635,7 @@ func (s *Service) UpdateManualNode(ctx context.Context, actor, ip, nodeID string
 }
 
 func (s *Service) DeleteManualNode(ctx context.Context, actor, ip, nodeID string) error {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyNodesManual, strings.TrimSpace(nodeID))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyNodesManual, strings.TrimSpace(nodeID))
 	if err != nil {
 		return ErrNotFound
 	}
@@ -661,7 +661,7 @@ func (s *Service) DeleteManualNode(ctx context.Context, actor, ip, nodeID string
 // -----------------------------------------------------------------------------
 
 func (s *Service) listSourceRecords(instanceID string) ([]*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxySources)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySources)
 	if err != nil {
 		return nil, err
 	}
@@ -674,7 +674,7 @@ func (s *Service) listSourceRecords(instanceID string) ([]*core.Record, error) {
 }
 
 func (s *Service) listManualNodeRecords(instanceID string) ([]*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyNodesManual)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyNodesManual)
 	if err != nil {
 		return nil, err
 	}
@@ -716,7 +716,7 @@ func (s *Service) loadLatestSnapshotNodes(srcRec *core.Record) ([]ProxyNode, boo
 	if snapID == "" {
 		return nil, false, nil
 	}
-	snRec, err := s.app.FindRecordById(migrations.CollectionProxySnapshots, snapID)
+	snRec, err := s.app.FindRecordById(collections.CollectionProxySnapshots, snapID)
 	if err != nil {
 		return nil, false, nil
 	}
@@ -734,7 +734,7 @@ func (s *Service) loadLatestSnapshotNodes(srcRec *core.Record) ([]ProxyNode, boo
 func (s *Service) recordToSourceDTO(r *core.Record) SourceDTO {
 	nodeCount := 0
 	if snapID := strings.TrimSpace(r.GetString("last_success_snapshot")); snapID != "" {
-		if snRec, err := s.app.FindRecordById(migrations.CollectionProxySnapshots, snapID); err == nil {
+		if snRec, err := s.app.FindRecordById(collections.CollectionProxySnapshots, snapID); err == nil {
 			nodeCount = snRec.GetInt("node_count")
 		}
 	}

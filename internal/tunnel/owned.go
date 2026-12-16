@@ -9,9 +9,9 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -283,7 +283,7 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 
 	var saved *core.Record
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
-		col, cErr := txApp.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+		col, cErr := txApp.FindCollectionByNameOrId(collections.CollectionFRPProxies)
 		if cErr != nil {
 			return cErr
 		}
@@ -370,7 +370,7 @@ func (s *Service) DeleteOwnedProxy(ctx context.Context, owner, serverID, name st
 	srvID := strings.TrimSpace(serverID)
 	cleanName := strings.TrimSpace(name)
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPProxies)
 	if err != nil {
 		return err
 	}
@@ -438,7 +438,7 @@ func (s *Service) ListOwned(_ context.Context, owner string) ([]ProxyDTO, error)
 	if cleanOwner == "" {
 		return nil, fmt.Errorf("%w: owner is required", ErrInvalidInput)
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPProxies)
 	if err != nil {
 		return nil, err
 	}
@@ -458,7 +458,7 @@ func (s *Service) ListOwned(_ context.Context, owner string) ([]ProxyDTO, error)
 
 // ListAllOwnedByPrefix 列出所有 owned_by 以指定前缀（如 "exposure:"）开头的 frp 代理，供孤儿扫描使用（M3d §3）。
 func (s *Service) ListAllOwnedByPrefix(_ context.Context, prefix string) ([]ProxyDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPProxies)
 	if err != nil {
 		return nil, err
 	}

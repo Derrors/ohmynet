@@ -29,11 +29,11 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/coder/websocket"
@@ -212,7 +212,7 @@ func (e *ingressTestEnv) insertValidCert(t *testing.T, domains []string, serial 
 		t.Fatal(err)
 	}
 
-	col, err := e.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := e.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +390,7 @@ func TestIngressSNIHost421XFFOverwriteAndCertHotReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	certRec, err := env.app.FindRecordById(migrations.CollectionCertificates, certID)
+	certRec, err := env.app.FindRecordById(collections.CollectionCertificates, certID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -574,7 +574,7 @@ func TestIngressBasicAuthRateLimitHeaderStripAndSentinel(t *testing.T) {
 
 	// 3. 哨兵检查（C3）：明文密码绝不出现在路由 API、访问日志或 secrets 表原始字段中
 	routeJSON, _ := json.Marshal(routeDTO)
-	secRec, _ := env.app.FindRecordById(migrations.CollectionSecrets, secMeta.ID)
+	secRec, _ := env.app.FindRecordById(collections.CollectionSecrets, secMeta.ID)
 	if strings.Contains(string(routeJSON), sentinelPlainPass) ||
 		strings.Contains(accessLog.String(), sentinelPlainPass) ||
 		strings.Contains(secRec.GetString("ciphertext"), sentinelPlainPass) {
@@ -941,7 +941,7 @@ func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1043,7 +1043,7 @@ func TestIngressAdminUIProtectionAtDialTime(t *testing.T) {
 	_, pool := env.insertValidCert(t, []string{"sneaky.example.com"}, 8501, true)
 
 	// 直接写入数据库路由（allow_admin_ui=false），模拟保存时未解析出管理地址的情形
-	col, err := env.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := env.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		t.Fatal(err)
 	}

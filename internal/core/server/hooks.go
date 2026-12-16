@@ -3,8 +3,8 @@ package server
 import (
 	"strings"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -68,7 +68,7 @@ func RegisterHooks(svcs *Services) {
 	}
 
 	// 用户登出、改密（tokenKey 轮换）或被删除时，立即断开其活跃流量 WS、控制台日志 WS（4003）与隧道日志 SSE 流并作废旧票据。
-	app.OnRecordAfterUpdateSuccess(migrations.CollectionUsers).BindFunc(func(e *core.RecordEvent) error {
+	app.OnRecordAfterUpdateSuccess(collections.CollectionUsers).BindFunc(func(e *core.RecordEvent) error {
 		if e.Record != nil {
 			if svcs.Traffic != nil {
 				svcs.Traffic.RevokeUserIfTokenKeyChanged(e.Record.Id, e.Record.TokenKey())
@@ -82,7 +82,7 @@ func RegisterHooks(svcs *Services) {
 		}
 		return e.Next()
 	})
-	app.OnRecordAfterDeleteSuccess(migrations.CollectionUsers).BindFunc(func(e *core.RecordEvent) error {
+	app.OnRecordAfterDeleteSuccess(collections.CollectionUsers).BindFunc(func(e *core.RecordEvent) error {
 		if e.Record != nil {
 			if svcs.Traffic != nil {
 				svcs.Traffic.RevokeUser(e.Record.Id)
@@ -121,7 +121,7 @@ func RegisterHooks(svcs *Services) {
 
 // registerSecretHooks 绑定密钥更新与删除后的按 kind 精准分发钩子。
 func registerSecretHooks(app core.App, targets secretHookTargets) {
-	app.OnRecordAfterUpdateSuccess(migrations.CollectionSecrets).BindFunc(func(e *core.RecordEvent) error {
+	app.OnRecordAfterUpdateSuccess(collections.CollectionSecrets).BindFunc(func(e *core.RecordEvent) error {
 		if e.Record != nil {
 			secretID := e.Record.Id
 			if targets.mihomo != nil && secretKindMatches(e, secret.KindMihomo) {
@@ -147,7 +147,7 @@ func registerSecretHooks(app core.App, targets secretHookTargets) {
 		}
 		return e.Next()
 	})
-	app.OnRecordAfterDeleteSuccess(migrations.CollectionSecrets).BindFunc(func(e *core.RecordEvent) error {
+	app.OnRecordAfterDeleteSuccess(collections.CollectionSecrets).BindFunc(func(e *core.RecordEvent) error {
 		if e.Record != nil && targets.ingress != nil && secretKindMatches(e, secret.KindBasicAuth) {
 			targets.ingress.InvalidateSecret(e.Record.Id)
 		}

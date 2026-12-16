@@ -12,11 +12,11 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/httperr"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -197,7 +197,7 @@ func (s *Service) handleTailLogs(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleIssueLogTicket(e *core.RequestEvent) error {
-	if e.Auth == nil || e.Auth.Collection() == nil || e.Auth.Collection().Name != migrations.CollectionUsers {
+	if e.Auth == nil || e.Auth.Collection() == nil || e.Auth.Collection().Name != collections.CollectionUsers {
 		return e.UnauthorizedError("authentication required", nil)
 	}
 	resp, err := s.IssueLogTicket(e.Auth.Id, e.Auth.TokenKey())
@@ -244,7 +244,7 @@ func (s *Service) handleStreamLogs(e *core.RequestEvent) error {
 		resv *streamguard.Reservation
 		err  error
 	)
-	if e.Auth != nil && e.Auth.Collection() != nil && e.Auth.Collection().Name == migrations.CollectionUsers {
+	if e.Auth != nil && e.Auth.Collection() != nil && e.Auth.Collection().Name == collections.CollectionUsers {
 		resv, err = s.streamGuard.AcquireSession(e.Auth.Id, e.Auth.TokenKey())
 	} else {
 		resv, err = s.streamGuard.AcquireTicket(ticket, "")

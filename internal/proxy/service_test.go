@@ -20,12 +20,12 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -229,7 +229,7 @@ func (b *stubConfigBridge) ExecuteProxyFull(_ context.Context, _ string, _ strin
 	if err := os.WriteFile(b.configPath, spec.NewConfigBytes, 0o640); err != nil {
 		return nil, err
 	}
-	if inst, err := b.app.FindRecordById(migrations.CollectionMihomoInstances, spec.InstanceID); err == nil {
+	if inst, err := b.app.FindRecordById(collections.CollectionMihomoInstances, spec.InstanceID); err == nil {
 		inst.Set("last_proxy_apply_sha256", b.shaHex(spec.NewConfigBytes))
 		managedFiles := make([]string, 0, len(spec.DesiredProviderFiles))
 		nodeCounts := make(map[string]int, len(spec.DesiredProviderFiles))
@@ -321,7 +321,7 @@ func newTestProxyHarness(t *testing.T, initialConfigYAML string) *testProxyHarne
 		t.Fatal(err)
 	}
 
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		t.Fatal(err)
 	}

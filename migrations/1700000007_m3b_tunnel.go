@@ -2,19 +2,11 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	m "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
-)
-
-const (
-	// CollectionFRPServers 存储受管 frps 服务器连接配置与运行状态（凭据仅存 secrets 引用）。
-	CollectionFRPServers = "frp_servers"
-	// CollectionFRPProxies 存储受管 frpc 代理配置（敏感凭据均存 secrets 引用）。
-	CollectionFRPProxies = "frp_proxies"
-	// CollectionFRPVisitors 存储受管 frpc 访问端配置（secret_key 仅存 secrets 引用）。
-	CollectionFRPVisitors = "frp_visitors"
 )
 
 func init() {
@@ -23,25 +15,25 @@ func init() {
 
 func upM3bTunnelCollections(app core.App) error {
 	if err := upgradeMihomoInstancesForAutoApplyOwned(app); err != nil {
-		return fmt.Errorf("upgrade %s collection: %w", CollectionMihomoInstances, err)
+		return fmt.Errorf("upgrade %s collection: %w", collections.CollectionMihomoInstances, err)
 	}
 	if err := createFRPServersCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionFRPServers, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionFRPServers, err)
 	}
 	if err := createFRPProxiesCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionFRPProxies, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionFRPProxies, err)
 	}
 	if err := createFRPVisitorsCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionFRPVisitors, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionFRPVisitors, err)
 	}
 	return nil
 }
 
 func downM3bTunnelCollections(app core.App) error {
 	for _, name := range []string{
-		CollectionFRPVisitors,
-		CollectionFRPProxies,
-		CollectionFRPServers,
+		collections.CollectionFRPVisitors,
+		collections.CollectionFRPProxies,
+		collections.CollectionFRPServers,
 	} {
 		col, err := app.FindCollectionByNameOrId(name)
 		if err != nil {
@@ -52,17 +44,17 @@ func downM3bTunnelCollections(app core.App) error {
 		}
 	}
 
-	if col, err := app.FindCollectionByNameOrId(CollectionMihomoInstances); err == nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances); err == nil {
 		col.Fields.RemoveByName("auto_apply_owned")
 		if err := app.Save(col); err != nil {
-			return fmt.Errorf("downgrade %s: %w", CollectionMihomoInstances, err)
+			return fmt.Errorf("downgrade %s: %w", collections.CollectionMihomoInstances, err)
 		}
 	}
 	return nil
 }
 
 func upgradeMihomoInstancesForAutoApplyOwned(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionMihomoInstances)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return err
 	}
@@ -74,11 +66,11 @@ func upgradeMihomoInstancesForAutoApplyOwned(app core.App) error {
 }
 
 func createFRPServersCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionFRPServers); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionFRPServers); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionFRPServers)
+	col := core.NewBaseCollection(collections.CollectionFRPServers)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -203,11 +195,11 @@ func createFRPServersCollection(app core.App) error {
 }
 
 func createFRPProxiesCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionFRPProxies); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionFRPProxies); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionFRPProxies)
+	col := core.NewBaseCollection(collections.CollectionFRPProxies)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -332,11 +324,11 @@ func createFRPProxiesCollection(app core.App) error {
 }
 
 func createFRPVisitorsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionFRPVisitors); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionFRPVisitors); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionFRPVisitors)
+	col := core.NewBaseCollection(collections.CollectionFRPVisitors)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil

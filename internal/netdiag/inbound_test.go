@@ -26,12 +26,12 @@ import (
 	"github.com/Derrors/ohmynet/internal/agentd"
 	"github.com/Derrors/ohmynet/internal/agentproto"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/upnp"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -569,7 +569,7 @@ func TestExposurePathsAndInboundIPv6PortFallback(t *testing.T) {
 		Now:    func() time.Time { return now },
 	})
 
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionNetdiagReports)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionNetdiagReports)
 	if err != nil {
 		t.Fatal(err)
 	}

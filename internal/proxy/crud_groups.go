@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -66,7 +66,7 @@ func (s *Service) CreateGroup(ctx context.Context, actor, ip, instanceID string,
 	if err := validateGroupInput(in); err != nil {
 		return nil, err
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyGroups)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyGroups)
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +102,7 @@ func (s *Service) CreateGroup(ctx context.Context, actor, ip, instanceID string,
 }
 
 func (s *Service) UpdateGroup(ctx context.Context, actor, ip, groupID string, in GroupInput) (*GroupDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyGroups, strings.TrimSpace(groupID))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyGroups, strings.TrimSpace(groupID))
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -142,7 +142,7 @@ func (s *Service) UpdateGroup(ctx context.Context, actor, ip, groupID string, in
 }
 
 func (s *Service) DeleteGroup(ctx context.Context, actor, ip, groupID string) error {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyGroups, strings.TrimSpace(groupID))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyGroups, strings.TrimSpace(groupID))
 	if err != nil {
 		return ErrNotFound
 	}
@@ -164,7 +164,7 @@ func (s *Service) DeleteGroup(ctx context.Context, actor, ip, groupID string) er
 }
 
 func (s *Service) ReorderGroups(ctx context.Context, actor, ip, instanceID string, orderedIDs []string) error {
-	return s.reorderRecords(ctx, actor, ip, instanceID, migrations.CollectionProxyGroups, "proxy.group.reorder", orderedIDs)
+	return s.reorderRecords(ctx, actor, ip, instanceID, collections.CollectionProxyGroups, "proxy.group.reorder", orderedIDs)
 }
 
 // PreviewGroupMembers 按 use + filter + exclude_filter 计算策略组实际会匹配到的节点名列表（供 UI 组预览，§8）。
@@ -233,7 +233,7 @@ func (s *Service) PreviewGroupMembers(_ context.Context, instanceID string, useS
 }
 
 func (s *Service) listGroupRecords(instanceID string) ([]*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyGroups)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyGroups)
 	if err != nil {
 		return nil, err
 	}

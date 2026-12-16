@@ -24,12 +24,10 @@ import (
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/traffic/importer"
 	"github.com/Derrors/ohmynet/internal/traffic/storage"
-	_ "github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	pbcmd "ganigeorgiev.com/pocketbase/pocketbase/cmd"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/list"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/routine"
 	"github.com/spf13/cobra"

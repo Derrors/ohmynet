@@ -2,15 +2,11 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	m "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
-)
-
-const (
-	// CollectionProxyDeviceSubscriptions 存储按设备生成的 mihomo 订阅配置与令牌哈希（M4b §3.1）。
-	CollectionProxyDeviceSubscriptions = "proxy_device_subscriptions"
 )
 
 func init() {
@@ -19,26 +15,26 @@ func init() {
 
 func upM4bConsoleAndDeviceSubs(app core.App) error {
 	if err := upgradeMihomoInstancesForM4b(app); err != nil {
-		return fmt.Errorf("upgrade %s collection for M4b: %w", CollectionMihomoInstances, err)
+		return fmt.Errorf("upgrade %s collection for M4b: %w", collections.CollectionMihomoInstances, err)
 	}
 	if err := createProxyDeviceSubscriptionsCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionProxyDeviceSubscriptions, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionProxyDeviceSubscriptions, err)
 	}
 	return nil
 }
 
 func downM4bConsoleAndDeviceSubs(app core.App) error {
-	if col, err := app.FindCollectionByNameOrId(CollectionProxyDeviceSubscriptions); err == nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionProxyDeviceSubscriptions); err == nil {
 		if err := app.Delete(col); err != nil {
-			return fmt.Errorf("delete collection %s: %w", CollectionProxyDeviceSubscriptions, err)
+			return fmt.Errorf("delete collection %s: %w", collections.CollectionProxyDeviceSubscriptions, err)
 		}
 	}
 
-	if col, err := app.FindCollectionByNameOrId(CollectionMihomoInstances); err == nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances); err == nil {
 		col.Fields.RemoveByName("speedtest_url")
 		col.Fields.RemoveByName("proxy_import_layout")
 		if err := app.Save(col); err != nil {
-			return fmt.Errorf("downgrade %s: %w", CollectionMihomoInstances, err)
+			return fmt.Errorf("downgrade %s: %w", collections.CollectionMihomoInstances, err)
 		}
 	}
 
@@ -46,7 +42,7 @@ func downM4bConsoleAndDeviceSubs(app core.App) error {
 }
 
 func upgradeMihomoInstancesForM4b(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionMihomoInstances)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return err
 	}
@@ -73,20 +69,20 @@ func upgradeMihomoInstancesForM4b(app core.App) error {
 }
 
 func createProxyDeviceSubscriptionsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionProxyDeviceSubscriptions); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionProxyDeviceSubscriptions); err == nil {
 		return nil
 	}
 
-	instCol, err := app.FindCollectionByNameOrId(CollectionMihomoInstances)
+	instCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
-		return fmt.Errorf("find %s: %w", CollectionMihomoInstances, err)
+		return fmt.Errorf("find %s: %w", collections.CollectionMihomoInstances, err)
 	}
-	devCol, err := app.FindCollectionByNameOrId(CollectionDevices)
+	devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
-		return fmt.Errorf("find %s: %w", CollectionDevices, err)
+		return fmt.Errorf("find %s: %w", collections.CollectionDevices, err)
 	}
 
-	col := core.NewBaseCollection(CollectionProxyDeviceSubscriptions)
+	col := core.NewBaseCollection(collections.CollectionProxyDeviceSubscriptions)
 	col.Fields.Add(
 		&core.RelationField{
 			Name:          "instance",

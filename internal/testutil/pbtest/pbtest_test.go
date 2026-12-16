@@ -14,8 +14,8 @@ import (
 	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 )
 
 // TestProductionAuthCollectionPasswordCostUnchanged 证明生产迁移路径的 bcrypt cost 未被任何测试提速改动降低，
@@ -50,7 +50,7 @@ func TestProductionAuthCollectionPasswordCostUnchanged(t *testing.T) {
 		}
 	}
 
-	usersCol, err := prodApp.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := prodApp.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatalf("find users collection: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestProductionAuthCollectionPasswordCostUnchanged(t *testing.T) {
 
 	// 2. 测试模板库（pbtest.NewApp）仅对测试使用 bcrypt.MinCost，且已包含完整迁移集合。
 	testApp := pbtest.NewApp(t)
-	testUsersCol, err := testApp.FindCollectionByNameOrId(migrations.CollectionUsers)
+	testUsersCol, err := testApp.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatalf("find test users collection: %v", err)
 	}

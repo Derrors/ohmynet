@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -20,7 +20,7 @@ import (
 
 // ListCertificates 列出所有证书及其关联的账户、DNS 服务商和匹配中的 ingress 路由名称。
 func (s *Service) ListCertificates(ctx context.Context) ([]CertificateDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +81,7 @@ func (s *Service) CreateCertificate(ctx context.Context, actor, ip string, in Ce
 		deployIngress = *in.DeployIngress
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return nil, err
 	}
@@ -363,7 +363,7 @@ func (s *Service) checkExportDirUniqueLocked(exportDir, excludeCertID string) er
 	if exportDir == "" {
 		return nil
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return err
 	}
@@ -401,7 +401,7 @@ func (s *Service) findConflictingExportCert(excludeCertID, canonicalTarget strin
 	if canonicalTarget == "" || s.exportRoot == "" {
 		return "", nil
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return "", err
 	}
@@ -450,7 +450,7 @@ func (s *Service) findCertRecord(id string) (*core.Record, error) {
 	if cleanID == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionCertificates, cleanID)
+	rec, err := s.app.FindRecordById(collections.CollectionCertificates, cleanID)
 	if err != nil {
 		return nil, ErrNotFound
 	}

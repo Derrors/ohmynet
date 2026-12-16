@@ -12,9 +12,9 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"gopkg.in/yaml.v3"
@@ -361,7 +361,7 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 		// M4b §4 #1 / A3 / M10：导入或重新导入后首次 Apply 为 noop 时，磁盘哈希已核对与 Plan 完全一致，
 		// 同步更新 last_proxy_apply_sha256 为当前哈希，使后续 D6 自动应用与设备订阅已部署记录均可正常衔接。
 		if strings.TrimSpace(inst.GetString("last_proxy_apply_sha256")) != afterConfigSHA {
-			if freshInst, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id); findErr == nil {
+			if freshInst, findErr := s.app.FindRecordById(collections.CollectionMihomoInstances, inst.Id); findErr == nil {
 				freshInst.Set("last_proxy_apply_sha256", afterConfigSHA)
 				if saveErr := s.app.Save(freshInst); saveErr != nil {
 					s.logger.Warn("failed to sync last_proxy_apply_sha256 on noop apply", "instance_id", inst.Id, "error", saveErr)
@@ -641,7 +641,7 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 	for _, fn := range desiredNames {
 		nextApplyState.ProviderNodeCounts[fn] = countYAMLProviderNodes(spec.DesiredProviderFiles[fn])
 	}
-	if freshInst, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id); findErr == nil {
+	if freshInst, findErr := s.app.FindRecordById(collections.CollectionMihomoInstances, inst.Id); findErr == nil {
 		freshInst.Set("last_proxy_apply_sha256", payload.afterConfigSHA)
 		freshInst.Set("last_proxy_apply_state", nextApplyState)
 		if saveErr := s.app.Save(freshInst); saveErr != nil {

@@ -14,8 +14,8 @@ import (
 	"testing"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 )
 
 type failingRecorder struct {
@@ -82,7 +82,7 @@ func TestRecordOrWarnNilRecorderNoOp(t *testing.T) {
 
 func TestRecordMissingCollectionReturnsContextualErrorAndWarns(t *testing.T) {
 	app := pbtest.NewApp(t)
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionAuditLogs)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionAuditLogs)
 	if err != nil {
 		t.Fatalf("find audit_logs: %v", err)
 	}

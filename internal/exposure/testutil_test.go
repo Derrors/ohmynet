@@ -23,6 +23,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/acme"
 	"github.com/Derrors/ohmynet/internal/agent"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ddns"
@@ -36,7 +37,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/tunnel"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -773,7 +773,7 @@ func (e *exposureTestEnv) seedValidCert(t *testing.T, accountID, providerID stri
 	if err != nil {
 		t.Fatalf("create cert key secret: %v", err)
 	}
-	col, err := e.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := e.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		t.Fatal(err)
 	}

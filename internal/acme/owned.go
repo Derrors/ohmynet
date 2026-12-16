@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -48,7 +48,7 @@ func (s *Service) FindCoveringCertificate(_ context.Context, hostname string) (*
 	if target == "" {
 		return nil, fmt.Errorf("%w: hostname is required", ErrInvalidInput)
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +167,7 @@ func (s *Service) ensureOwnedCertificate(ctx context.Context, owner string, doma
 		return nil, false, err
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return nil, false, err
 	}
@@ -294,7 +294,7 @@ func (s *Service) ListOwned(ctx context.Context, owner string) ([]CertificateDTO
 	if cleanOwner == "" {
 		return nil, fmt.Errorf("%w: owner is required", ErrInvalidInput)
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +317,7 @@ func (s *Service) ListOwned(ctx context.Context, owner string) ([]CertificateDTO
 
 // ListAllOwnedByPrefix 列出所有 owned_by 以指定前缀（如 "exposure:"）开头的证书，供孤儿扫描使用（M3d §3）。
 func (s *Service) ListAllOwnedByPrefix(ctx context.Context, prefix string) ([]CertificateDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return nil, err
 	}

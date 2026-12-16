@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -76,7 +76,7 @@ func setupDeviceTestEnv(t *testing.T) *deviceTestEnv {
 		t.Fatal(err)
 	}
 
-	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/httperr"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -15,7 +15,7 @@ import (
 
 // RegisterRoutes 注册审计日志查询接口（仅限 ohmynet users 认证访问）。
 func (s *Service) RegisterRoutes(se *core.ServeEvent) {
-	se.Router.GET("/api/audit", s.handleQuery).Bind(apis.RequireAuth(migrations.CollectionUsers))
+	se.Router.GET("/api/audit", s.handleQuery).Bind(apis.RequireAuth(collections.CollectionUsers))
 }
 
 func (s *Service) handleQuery(e *core.RequestEvent) error {

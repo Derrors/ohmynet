@@ -22,12 +22,12 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -370,7 +370,7 @@ func (s *Service) DrainInboundStats() []InboundRouteDelta {
 
 // ReloadRoutes 从数据库热重载全部已启用的入口路由表（不重启监听器，立即生效）。
 func (s *Service) ReloadRoutes(_ context.Context) error {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		return err
 	}
@@ -512,7 +512,7 @@ func (s *Service) Status(ctx context.Context) (*StatusResponse, error) {
 	s.listenerMu.Unlock()
 
 	routeCount := 0
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes); err == nil {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).All(&recs); err == nil {
 			routeCount = len(recs)
@@ -677,7 +677,7 @@ func lowPortBindHint(addr string, err error) string {
 
 // ListRoutes 列出所有入口路由并附带每条路由当前匹配的证书状态。
 func (s *Service) ListRoutes(_ context.Context) ([]RouteDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		return nil, err
 	}
@@ -744,7 +744,7 @@ func (s *Service) CreateRoute(ctx context.Context, actor, ip string, in RouteInp
 		enabled = *in.Enabled
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		return nil, err
 	}
@@ -1379,7 +1379,7 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 	if cleanID == "" || s.app == nil {
 		return nil, nil
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		return nil, err
 	}
@@ -1520,7 +1520,7 @@ func (s *Service) findRouteRecord(id string) (*core.Record, error) {
 	if cleanID == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionIngressRoutes, cleanID)
+	rec, err := s.app.FindRecordById(collections.CollectionIngressRoutes, cleanID)
 	if err != nil {
 		return nil, ErrNotFound
 	}

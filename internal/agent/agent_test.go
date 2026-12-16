@@ -32,6 +32,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/agentd"
 	"github.com/Derrors/ohmynet/internal/agentproto"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
@@ -39,7 +40,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/tunnel"
-	"github.com/Derrors/ohmynet/migrations"
 	"github.com/miekg/dns"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -564,7 +564,7 @@ func TestStatusSeparationAndAuditOnSecurityErrors(t *testing.T) {
 	}
 
 	// 确认审计日志包含两条安全事件
-	logs, err := env.app.FindAllRecords(migrations.CollectionAuditLogs)
+	logs, err := env.app.FindAllRecords(collections.CollectionAuditLogs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -732,7 +732,7 @@ func TestTokenRotationTwoPhaseAndFailureRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := env.app.FindRecordById(migrations.CollectionAgents, dto.ID)
+	rec, err := env.app.FindRecordById(collections.CollectionAgents, dto.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -765,7 +765,7 @@ func TestTokenRotationTwoPhaseAndFailureRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, _ = env.app.FindRecordById(migrations.CollectionAgents, dto.ID)
+	rec, _ = env.app.FindRecordById(collections.CollectionAgents, dto.ID)
 	rec.Set("pending_token", pendingMeta4.ID)
 	_ = env.app.Save(rec)
 
@@ -797,7 +797,7 @@ func TestTokenRotationTwoPhaseAndFailureRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, _ = env.app.FindRecordById(migrations.CollectionAgents, dto.ID)
+	rec, _ = env.app.FindRecordById(collections.CollectionAgents, dto.ID)
 	rec.Set("pending_token", pendingMeta5.ID)
 	_ = env.app.Save(rec)
 
@@ -974,7 +974,7 @@ func TestCredentialSentinelZeroLeak(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	auditRecs, err := env.app.FindAllRecords(migrations.CollectionAuditLogs)
+	auditRecs, err := env.app.FindAllRecords(collections.CollectionAuditLogs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1178,7 +1178,7 @@ func TestAgentCAChangeAutoUpdatesLinkedServerAndAudits(t *testing.T) {
 	}
 	waitServerRunning(t, env.tunnelSvc, frpSvr.ID, 6*time.Second)
 
-	oldRec, _ := env.app.FindRecordById(migrations.CollectionFRPServers, frpSvr.ID)
+	oldRec, _ := env.app.FindRecordById(collections.CollectionFRPServers, frpSvr.ID)
 	oldCA := oldRec.GetString("tls_trusted_ca")
 
 	// 在 agent 侧轮换 frps CA 证书并重载内嵌 frps TLS
@@ -1200,7 +1200,7 @@ func TestAgentCAChangeAutoUpdatesLinkedServerAndAudits(t *testing.T) {
 		t.Fatalf("expected frps_ca_changed_at set after CA rotation")
 	}
 
-	updatedRec, _ := env.app.FindRecordById(migrations.CollectionFRPServers, frpSvr.ID)
+	updatedRec, _ := env.app.FindRecordById(collections.CollectionFRPServers, frpSvr.ID)
 	gotCA := updatedRec.GetString("tls_trusted_ca")
 	if gotCA == oldCA || strings.TrimSpace(gotCA) != strings.TrimSpace(newCA) {
 		t.Fatalf("expected linked frp_server tls_trusted_ca auto-updated to rotated CA")
@@ -1210,7 +1210,7 @@ func TestAgentCAChangeAutoUpdatesLinkedServerAndAudits(t *testing.T) {
 	waitServerRunning(t, env.tunnelSvc, frpSvr.ID, 6*time.Second)
 
 	// 验证审计日志包含 agent.frps_ca_changed
-	logs, _ := env.app.FindAllRecords(migrations.CollectionAuditLogs)
+	logs, _ := env.app.FindAllRecords(collections.CollectionAuditLogs)
 	foundAudit := false
 	for _, r := range logs {
 		if r.GetString("action") == "agent.frps_ca_changed" && r.GetString("target") == dto.ID {

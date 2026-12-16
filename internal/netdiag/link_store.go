@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/netdiag/linkprobe"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -21,9 +21,9 @@ import (
 
 // ListLinkTargets 按 sort 升序、name 升序返回全部链路诊断目标。
 func (s *Service) ListLinkTargets(_ context.Context) ([]LinkTarget, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionLinkProbeTargets)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionLinkProbeTargets)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionLinkProbeTargets, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionLinkProbeTargets, err)
 	}
 	var recs []*core.Record
 	if err := s.app.RecordQuery(col).OrderBy("sort ASC", "name ASC", "id ASC").All(&recs); err != nil {
@@ -42,7 +42,7 @@ func (s *Service) GetLinkTarget(_ context.Context, id string) (*LinkTarget, erro
 	if id == "" {
 		return nil, ErrLinkTargetNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionLinkProbeTargets, id)
+	rec, err := s.app.FindRecordById(collections.CollectionLinkProbeTargets, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrLinkTargetNotFound
@@ -96,9 +96,9 @@ func (s *Service) createLinkTargetLocked(ctx context.Context, spec linkprobe.Tar
 		return LinkTarget{}, fmt.Errorf("%w: %s", ErrLinkICMPUnavailable, s.linkICMPCapability().Reason)
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionLinkProbeTargets)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionLinkProbeTargets)
 	if err != nil {
-		return LinkTarget{}, fmt.Errorf("find %s collection: %w", migrations.CollectionLinkProbeTargets, err)
+		return LinkTarget{}, fmt.Errorf("find %s collection: %w", collections.CollectionLinkProbeTargets, err)
 	}
 
 	existing, err := s.ListLinkTargets(ctx)
@@ -147,7 +147,7 @@ func (s *Service) UpdateLinkTarget(ctx context.Context, actor, ip, id string, sp
 	}
 
 	s.linkTargetMu.Lock()
-	rec, err := s.app.FindRecordById(migrations.CollectionLinkProbeTargets, id)
+	rec, err := s.app.FindRecordById(collections.CollectionLinkProbeTargets, id)
 	if err != nil {
 		s.linkTargetMu.Unlock()
 		return nil, ErrLinkTargetNotFound
@@ -212,7 +212,7 @@ func (s *Service) DeleteLinkTarget(ctx context.Context, actor, ip, id string) er
 	s.linkTargetMu.Lock()
 	defer s.linkTargetMu.Unlock()
 
-	rec, err := s.app.FindRecordById(migrations.CollectionLinkProbeTargets, id)
+	rec, err := s.app.FindRecordById(collections.CollectionLinkProbeTargets, id)
 	if err != nil {
 		return ErrLinkTargetNotFound
 	}
@@ -338,7 +338,7 @@ func (s *Service) ApplyRecommendedLinkTargets(ctx context.Context, actor, ip str
 func (s *Service) insertLinkSampleIfTargetExists(res linkprobe.ProbeResult) (bool, error) {
 	s.linkEvalMu.Lock()
 	defer s.linkEvalMu.Unlock()
-	if _, err := s.app.FindRecordById(migrations.CollectionLinkProbeTargets, res.TargetID); err != nil {
+	if _, err := s.app.FindRecordById(collections.CollectionLinkProbeTargets, res.TargetID); err != nil {
 		return false, nil
 	}
 	if hook := s.afterSampleExistsCheckHook; hook != nil {
@@ -352,9 +352,9 @@ func (s *Service) insertLinkSampleIfTargetExists(res linkprobe.ProbeResult) (boo
 
 // InsertLinkSample 将单条探测样本写入 link_probe_samples（不存储真实 IP、响应头或响应体）。
 func (s *Service) InsertLinkSample(res linkprobe.ProbeResult) error {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionLinkProbeSamples)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionLinkProbeSamples)
 	if err != nil {
-		return fmt.Errorf("find %s collection: %w", migrations.CollectionLinkProbeSamples, err)
+		return fmt.Errorf("find %s collection: %w", collections.CollectionLinkProbeSamples, err)
 	}
 	at := res.At.UTC()
 	if at.IsZero() {
@@ -433,7 +433,7 @@ func (s *Service) QueryLinkSamples(_ context.Context, targetID, path string, fro
 
 	if to.Sub(from) > LinkSamplesHourlyThreshold {
 		out.Resolution = "hourly"
-		col, err := s.app.FindCollectionByNameOrId(migrations.CollectionLinkProbeHourly)
+		col, err := s.app.FindCollectionByNameOrId(collections.CollectionLinkProbeHourly)
 		if err != nil {
 			return nil, err
 		}
@@ -477,7 +477,7 @@ func (s *Service) QueryLinkSamples(_ context.Context, targetID, path string, fro
 	}
 
 	out.Resolution = "raw"
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionLinkProbeSamples)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionLinkProbeSamples)
 	if err != nil {
 		return nil, err
 	}
@@ -513,11 +513,11 @@ func (s *Service) QueryLinkSamples(_ context.Context, targetID, path string, fro
 //  3. 删除超过 90 天的 link_probe_hourly 小时聚合记录。
 func (s *Service) RunLinkRetentionAndAggregation(_ context.Context) error {
 	now := s.now().UTC()
-	sampleCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionLinkProbeSamples)
+	sampleCol, err := s.app.FindCollectionByNameOrId(collections.CollectionLinkProbeSamples)
 	if err != nil {
 		return err
 	}
-	hourlyCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionLinkProbeHourly)
+	hourlyCol, err := s.app.FindCollectionByNameOrId(collections.CollectionLinkProbeHourly)
 	if err != nil {
 		return err
 	}
@@ -677,7 +677,7 @@ func (s *Service) RunLinkRetentionAndAggregation(_ context.Context) error {
 }
 
 func (s *Service) recentPathSamples(targetID, path string, limit int) ([]LinkSamplePoint, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionLinkProbeSamples)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionLinkProbeSamples)
 	if err != nil {
 		return nil, err
 	}
@@ -697,7 +697,7 @@ func (s *Service) recentPathSamples(targetID, path string, limit int) ([]LinkSam
 }
 
 func (s *Service) baseline24hP50(targetID, path string, now time.Time) (*float64, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionLinkProbeSamples)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionLinkProbeSamples)
 	if err != nil {
 		return nil, err
 	}
@@ -724,7 +724,7 @@ func (s *Service) baseline24hP50(targetID, path string, now time.Time) (*float64
 }
 
 func (s *Service) latestTargetProbeTimeFromDB(targetID string) time.Time {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionLinkProbeSamples)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionLinkProbeSamples)
 	if err != nil {
 		return time.Time{}
 	}

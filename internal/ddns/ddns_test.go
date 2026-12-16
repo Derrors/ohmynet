@@ -16,6 +16,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ddns"
@@ -23,7 +24,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 	"github.com/miekg/dns"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -163,7 +163,7 @@ func setupDDNSTestEnv(t *testing.T, enableFake bool, authDNSAddr string) *ddnsTe
 	env.adminTok = res.Token
 	env.adminID = res.User.ID
 
-	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, _ := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	mkUser := func(email, role string) (string, string) {
 		u := core.NewRecord(usersCol)
 		u.SetEmail(email)

@@ -12,12 +12,12 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -233,7 +233,7 @@ func (s *Service) CreateEntry(ctx context.Context, actor, ip, instanceID string,
 		return nil, err
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoManagedEntries)
 	if err != nil {
 		return nil, err
 	}
@@ -410,7 +410,7 @@ func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, 
 	defer lock.Unlock()
 
 	entriesDeleted := 0
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoManagedEntries); err == nil {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).Where(dbx.HashExp{"instance": id}).All(&recs); err != nil {
 			return fmt.Errorf("list managed entries for deleted instance %s: %w", id, err)
@@ -496,7 +496,7 @@ func (s *Service) findInstanceRecord(instanceID string) (*core.Record, error) {
 	if id == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -507,7 +507,7 @@ func (s *Service) findInstanceRecord(instanceID string) (*core.Record, error) {
 }
 
 func (s *Service) findEntryRecord(instanceID, entryID string) (*core.Record, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoManagedEntries, strings.TrimSpace(entryID))
+	rec, err := s.app.FindRecordById(collections.CollectionMihomoManagedEntries, strings.TrimSpace(entryID))
 	if err != nil || rec.GetString("instance") != instanceID {
 		return nil, ErrNotFound
 	}
@@ -515,7 +515,7 @@ func (s *Service) findEntryRecord(instanceID, entryID string) (*core.Record, err
 }
 
 func (s *Service) listEntriesByInstance(instanceID string) ([]Entry, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoManagedEntries)
 	if err != nil {
 		return nil, err
 	}

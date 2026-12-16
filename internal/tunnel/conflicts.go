@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -41,7 +41,7 @@ func checkProxyConflicts(app core.App, r *core.Record) error {
 		exprs = append(exprs, dbx.Not(dbx.HashExp{"id": r.Id}))
 	}
 
-	others, err := app.FindAllRecords(migrations.CollectionFRPProxies, exprs...)
+	others, err := app.FindAllRecords(collections.CollectionFRPProxies, exprs...)
 	if err != nil {
 		return err
 	}
@@ -161,7 +161,7 @@ func checkVisitorConflicts(app core.App, r *core.Record) error {
 		exprs = append(exprs, dbx.Not(dbx.HashExp{"id": r.Id}))
 	}
 
-	others, err := app.FindAllRecords(migrations.CollectionFRPVisitors, exprs...)
+	others, err := app.FindAllRecords(collections.CollectionFRPVisitors, exprs...)
 	if err != nil {
 		return err
 	}

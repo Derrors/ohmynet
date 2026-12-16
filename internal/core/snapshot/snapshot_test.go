@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 )
 
 func newSnapshotTestSvc(t *testing.T) *snapshot.Service {
@@ -238,7 +238,7 @@ func TestEncryptedSnapshotStorageRedactionAndDiffGuard(t *testing.T) {
 	}
 
 	// 1. 直接读取数据库集合记录：content 必须不是明文、不含哨兵字符串，且有 nonce 与 encrypted=true
-	rawRec, err := app.FindRecordById(migrations.CollectionSnapshots, s1.ID)
+	rawRec, err := app.FindRecordById(collections.CollectionSnapshots, s1.ID)
 	if err != nil {
 		t.Fatalf("find raw record: %v", err)
 	}

@@ -9,13 +9,13 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -177,7 +177,7 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, exposureID, planID s
 	}
 
 	// 创建持久化 job 记录并将 Exposure 置为 applying
-	jobCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
+	jobCol, err := s.app.FindCollectionByNameOrId(collections.CollectionExposureJobs)
 	if err != nil {
 		return nil, err
 	}
@@ -556,7 +556,7 @@ func encodeJobResult(res *reconcile.Result, recoveryState string) string {
 }
 
 func (s *Service) finalizeJobRecord(jobID, status string, res *reconcile.Result, recoveryState, errMsg, finishedAt string) {
-	rec, err := s.app.FindRecordById(migrations.CollectionExposureJobs, jobID)
+	rec, err := s.app.FindRecordById(collections.CollectionExposureJobs, jobID)
 	if err != nil {
 		return
 	}
@@ -570,7 +570,7 @@ func (s *Service) finalizeJobRecord(jobID, status string, res *reconcile.Result,
 }
 
 func (s *Service) recordStartupRecoveryJob(exposureID, planID, status string, res *reconcile.Result, recoveryState, errMsg, startedAt, finishedAt string) {
-	jobCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
+	jobCol, err := s.app.FindCollectionByNameOrId(collections.CollectionExposureJobs)
 	if err != nil {
 		if s.logger != nil {
 			s.logger.Warn("lookup exposure_jobs collection for startup recovery job failed",
@@ -616,7 +616,7 @@ func isPortMappingDisabledError(err error) bool {
 
 // GetJob 返回单个异步 Apply 任务状态与执行结果（D7）。
 func (s *Service) GetJob(jobID string) (*JobDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionExposureJobs, strings.TrimSpace(jobID))
+	rec, err := s.app.FindRecordById(collections.CollectionExposureJobs, strings.TrimSpace(jobID))
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -629,7 +629,7 @@ func (s *Service) ListJobs(exposureID string, limit int) ([]JobDTO, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposureJobs)
 	if err != nil {
 		return nil, err
 	}
@@ -660,7 +660,7 @@ func (s *Service) recoverInterruptedJobsOnStartup(lifeCtx context.Context) {
 	}
 
 	candidateSet := make(map[string]struct{})
-	if jobCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs); err == nil {
+	if jobCol, err := s.app.FindCollectionByNameOrId(collections.CollectionExposureJobs); err == nil {
 		var running []*core.Record
 		if qErr := s.app.RecordQuery(jobCol).
 			Where(dbx.HashExp{"status": JobStatusRunning}).
@@ -672,7 +672,7 @@ func (s *Service) recoverInterruptedJobsOnStartup(lifeCtx context.Context) {
 		}
 	}
 
-	if expCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures); err == nil {
+	if expCol, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures); err == nil {
 		var allExps []*core.Record
 		if qErr := s.app.RecordQuery(expCol).All(&allExps); qErr == nil {
 			for _, e := range allExps {
@@ -730,7 +730,7 @@ func (s *Service) recoverSingleExposureOnStartup(lifeCtx context.Context, expID 
 	// 在锁内重新加载该 Exposure 的 running 任务与最近一条非启动恢复任务。
 	var runningJobs []*core.Record
 	var latestNonRecoveryJobs []*core.Record
-	if jobCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs); err == nil {
+	if jobCol, err := s.app.FindCollectionByNameOrId(collections.CollectionExposureJobs); err == nil {
 		_ = s.app.RecordQuery(jobCol).
 			Where(dbx.HashExp{"exposure": expID, "status": JobStatusRunning}).
 			OrderBy("created DESC", "rowid DESC").

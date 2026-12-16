@@ -15,6 +15,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/acme"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ddns"
@@ -28,7 +29,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -281,7 +281,7 @@ func setupPortForwardE2EEnv(t *testing.T) *pfE2EEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	accCol, _ := app.FindCollectionByNameOrId(migrations.CollectionACMEAccounts)
+	accCol, _ := app.FindCollectionByNameOrId(collections.CollectionACMEAccounts)
 	accRec := core.NewRecord(accCol)
 	accRec.Set("ca", acme.CACustom)
 	accRec.Set("directory_url", "https://127.0.0.1:14000/dir")
@@ -300,7 +300,7 @@ func setupPortForwardE2EEnv(t *testing.T) *pfE2EEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	certCol, _ := app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	certCol, _ := app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	certRec := core.NewRecord(certCol)
 	certRec.Set("domains", `["*.example.com"]`)
 	certRec.Set("account", accRec.Id)
@@ -386,7 +386,7 @@ func setupPortForwardE2EEnv(t *testing.T) *pfE2EEnv {
 		t.Fatal(err)
 	}
 
-	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, _ := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	mkTok := func(email, role string) string {
 		u := core.NewRecord(usersCol)
 		u.SetEmail(email)
@@ -941,7 +941,7 @@ func TestPortForwardPlanFingerprintStableAcrossTimeRenewalAndObserve(t *testing.
 	var stalePreview exposure.PlanPreviewDTO
 	_ = json.Unmarshal(stalePlanRec.Body.Bytes(), &stalePreview)
 
-	pmRecs, pmFindErr := env.app.FindRecordsByFilter(migrations.CollectionPortMappings, "owner = {:owner}", "", 1, 0, map[string]any{"owner": owner})
+	pmRecs, pmFindErr := env.app.FindRecordsByFilter(collections.CollectionPortMappings, "owner = {:owner}", "", 1, 0, map[string]any{"owner": owner})
 	if pmFindErr != nil || len(pmRecs) != 1 {
 		t.Fatalf("find port_mappings record: recs=%d err=%v", len(pmRecs), pmFindErr)
 	}
@@ -1034,7 +1034,7 @@ func TestStartupRecoveryPortMappingDisabledMarksManualReconcileAndStopsRetryLoop
 	}
 
 	// 模拟 delete 任务中断遗留（已落库 interrupted），随后用户关闭 UPnP 端口映射全局开关。
-	jobCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
+	jobCol, err := env.app.FindCollectionByNameOrId(collections.CollectionExposureJobs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1050,7 +1050,7 @@ func TestStartupRecoveryPortMappingDisabledMarksManualReconcileAndStopsRetryLoop
 	if err := env.app.Save(intJob); err != nil {
 		t.Fatal(err)
 	}
-	dbExp, err := env.app.FindRecordById(migrations.CollectionExposures, expDTO.ID)
+	dbExp, err := env.app.FindRecordById(collections.CollectionExposures, expDTO.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

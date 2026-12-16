@@ -21,8 +21,8 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/acme"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -57,7 +57,7 @@ func seedACMEExportTestDeps(t *testing.T, env *acmeTestEnv) (*acme.Service, stri
 		t.Fatalf("create account: %v", err)
 	}
 
-	provCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	provCol, err := env.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestStartupRecoverExportsCleansLeftoversAndReexportsValidCert(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := env.app.FindRecordById(migrations.CollectionCertificates, cValid.ID)
+	rec, err := env.app.FindRecordById(collections.CollectionCertificates, cValid.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +320,7 @@ func TestCertificateExportDirSymlinkAliasRejectedOnCreateUpdateExportAndStartup(
 	if err != nil {
 		t.Fatal(err)
 	}
-	provCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	provCol, err := env.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -517,7 +517,7 @@ func TestServiceStartTriggersStartupExportRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := env.app.FindRecordById(migrations.CollectionCertificates, cert.ID)
+	rec, err := env.app.FindRecordById(collections.CollectionCertificates, cert.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -619,7 +619,7 @@ func TestRecoverStartupExportsTryLockSkipsActiveIssuanceWithoutBlockingOrOverwri
 	if err != nil {
 		t.Fatal(err)
 	}
-	provCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	provCol, err := env.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -652,7 +652,7 @@ func TestRecoverStartupExportsTryLockSkipsActiveIssuanceWithoutBlockingOrOverwri
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := env.app.FindRecordById(migrations.CollectionCertificates, cert.ID)
+	rec, err := env.app.FindRecordById(collections.CollectionCertificates, cert.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -800,7 +800,7 @@ func TestFailedIssuanceRecoversSkippedStartupExportLeftovers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	provCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	provCol, err := env.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -831,7 +831,7 @@ func TestFailedIssuanceRecoversSkippedStartupExportLeftovers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := env.app.FindRecordById(migrations.CollectionCertificates, cert.ID)
+	rec, err := env.app.FindRecordById(collections.CollectionCertificates, cert.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -12,9 +12,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/proxy"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -108,7 +108,7 @@ func TestZZReviewM4bFetchSaveRevivesDisabledSub(t *testing.T) {
 	if code, _ := zzM4bFetch(t, h, sub.Token); code != http.StatusNotFound {
 		t.Fatalf("racing fetch after concurrent disable expected 404 (0 rows affected), got %d", code)
 	}
-	r, _ := e.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, sub.ID)
+	r, _ := e.app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, sub.ID)
 	code, _ := zzM4bFetch(t, h, sub.Token)
 	t.Logf("after disable: enabled(db)=%v fetch -> %d", r.GetBool("enabled"), code)
 	if code == http.StatusOK || r.GetBool("enabled") {
@@ -174,7 +174,7 @@ func TestZZReviewM4bDeployedArtifactSaveFailureServesStaleForever(t *testing.T) 
 	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 
 	var failArtifact atomic.Bool
-	e.app.OnRecordUpdate(migrations.CollectionSecrets).BindFunc(func(ev *core.RecordEvent) error {
+	e.app.OnRecordUpdate(collections.CollectionSecrets).BindFunc(func(ev *core.RecordEvent) error {
 		if failArtifact.Load() && strings.HasPrefix(ev.Record.GetString("name"), "proxy-deployed-") {
 			return errors.New("zz injected secret store failure")
 		}
@@ -214,7 +214,7 @@ func TestZZReviewM4bDeployedArtifactSaveFailureServesStaleForever(t *testing.T) 
 func TestZZReviewM4bDeleteInstanceLeavesDeployedArtifactSecret(t *testing.T) {
 	t.Parallel()
 	e := zzSetupFull(t)
-	inst, _ := e.app.FindRecordById(migrations.CollectionMihomoInstances, e.instID)
+	inst, _ := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
 	ref := proxyApplyStateDeployedRef(inst)
 	if ref == "" {
 		t.Fatal("expected deployed_ref after initial apply")
@@ -222,7 +222,7 @@ func TestZZReviewM4bDeleteInstanceLeavesDeployedArtifactSecret(t *testing.T) {
 	if err := e.svcs.Mihomo.DeleteInstance(e.ctx, "admin1", "192.0.2.1", e.instID, false); err != nil {
 		t.Fatalf("DeleteInstance: %v", err)
 	}
-	if rec, err := e.app.FindRecordById(migrations.CollectionSecrets, ref); err == nil {
+	if rec, err := e.app.FindRecordById(collections.CollectionSecrets, ref); err == nil {
 		t.Errorf("deployed artifact secret %q (name=%q kind=%q) survives instance deletion", rec.Id, rec.GetString("name"), rec.GetString("kind"))
 	}
 }

@@ -22,11 +22,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/coder/websocket"
@@ -34,7 +34,7 @@ import (
 
 func createStreamTestUserWithToken(t *testing.T, app core.App, email, role string) (*core.Record, string) {
 	t.Helper()
-	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatalf("find users collection: %v", err)
 	}
@@ -185,7 +185,7 @@ func TestTrafficWSWorksViaIngressHTTPSAndRejectsDowngradeOrigin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create tls key secret: %v", err)
 	}
-	certsCol, err := app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	certsCol, err := app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		t.Fatalf("find certificates collection: %v", err)
 	}

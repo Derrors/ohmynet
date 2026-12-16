@@ -7,7 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
+	_ "github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -31,7 +32,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	app := newTestApp(t)
 
 	// 验证 users 集合已收紧规则且包含 role 字段。
-	users, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	users, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatalf("find users collection: %v", err)
 	}
@@ -49,7 +50,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 
 	// 验证 secrets 集合与规则。
-	secrets, err := app.FindCollectionByNameOrId(migrations.CollectionSecrets)
+	secrets, err := app.FindCollectionByNameOrId(collections.CollectionSecrets)
 	if err != nil {
 		t.Fatalf("find secrets collection: %v", err)
 	}
@@ -63,7 +64,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 
 	// 验证 audit_logs 集合与规则。
-	auditCol, err := app.FindCollectionByNameOrId(migrations.CollectionAuditLogs)
+	auditCol, err := app.FindCollectionByNameOrId(collections.CollectionAuditLogs)
 	if err != nil {
 		t.Fatalf("find audit_logs collection: %v", err)
 	}
@@ -77,7 +78,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 
 	// 验证 snapshots 集合与字段。
-	snapCol, err := app.FindCollectionByNameOrId(migrations.CollectionSnapshots)
+	snapCol, err := app.FindCollectionByNameOrId(collections.CollectionSnapshots)
 	if err != nil {
 		t.Fatalf("find snapshots collection: %v", err)
 	}
@@ -89,11 +90,11 @@ func TestInitialCollectionsMigration(t *testing.T) {
 
 	// 验证 M1 与 M2a 新增集合及其 API 规则均为 nil。
 	customCollections := map[string][]string{
-		migrations.CollectionNetdiagReports:  {"report_json", "nat_type", "has_public_ipv4", "has_ipv6", "trigger", "duration_ms", "error", "created", "updated"},
-		migrations.CollectionDNSProviders:    {"name", "type", "credential", "enabled", "created", "updated"},
-		migrations.CollectionIPSources:       {"name", "kind", "family", "params", "created", "updated"},
-		migrations.CollectionDNSRecords:      {"provider", "zone", "name", "type", "source", "ttl", "proxied", "owned_by", "enabled", "verify_ns", "last_ip", "last_sync", "last_error", "remote_id", "next_retry_at", "fail_count", "created", "updated"},
-		migrations.CollectionMihomoInstances: {"name", "controller_url", "secret", "config_path", "enabled", "collect_traffic", "created", "updated"},
+		collections.CollectionNetdiagReports:  {"report_json", "nat_type", "has_public_ipv4", "has_ipv6", "trigger", "duration_ms", "error", "created", "updated"},
+		collections.CollectionDNSProviders:    {"name", "type", "credential", "enabled", "created", "updated"},
+		collections.CollectionIPSources:       {"name", "kind", "family", "params", "created", "updated"},
+		collections.CollectionDNSRecords:      {"provider", "zone", "name", "type", "source", "ttl", "proxied", "owned_by", "enabled", "verify_ns", "last_ip", "last_sync", "last_error", "remote_id", "next_retry_at", "fail_count", "created", "updated"},
+		collections.CollectionMihomoInstances: {"name", "controller_url", "secret", "config_path", "enabled", "collect_traffic", "created", "updated"},
 	}
 	for colName, fields := range customCollections {
 		col, err := app.FindCollectionByNameOrId(colName)
@@ -111,7 +112,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 
 	// 验证 dns_records (provider, zone, name, type) 唯一约束。
-	recCol, _ := app.FindCollectionByNameOrId(migrations.CollectionDNSRecords)
+	recCol, _ := app.FindCollectionByNameOrId(collections.CollectionDNSRecords)
 	r1 := core.NewRecord(recCol)
 	r1.Set("provider", "p1")
 	r1.Set("zone", "example.com")
@@ -134,7 +135,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 
 	// 验证 mihomo_instances name 唯一约束。
-	mihomoCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	mihomoCol, _ := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	m1 := core.NewRecord(mihomoCol)
 	m1.Set("name", "home-mihomo")
 	m1.Set("controller_url", "http://127.0.0.1:9090")
@@ -151,7 +152,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 
 	// 验证 M2b 新增的 devices 集合结构、全封闭 API 规则及非空 MAC 唯一索引。
-	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		t.Fatalf("devices collection missing: %v", err)
 	}
@@ -197,7 +198,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	if mihomoCol.Fields.GetByName("auto_apply_owned") == nil {
 		t.Fatalf("mihomo_instances collection missing expected field auto_apply_owned")
 	}
-	frpSrvCol, err := app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	frpSrvCol, err := app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		t.Fatalf("frp_servers collection missing: %v", err)
 	}
@@ -230,7 +231,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate frp_servers name")
 	}
 
-	frpProxyCol, err := app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+	frpProxyCol, err := app.FindCollectionByNameOrId(collections.CollectionFRPProxies)
 	if err != nil {
 		t.Fatalf("frp_proxies collection missing: %v", err)
 	}
@@ -258,7 +259,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate frp_proxies (server, name)")
 	}
 
-	frpVisitorCol, err := app.FindCollectionByNameOrId(migrations.CollectionFRPVisitors)
+	frpVisitorCol, err := app.FindCollectionByNameOrId(collections.CollectionFRPVisitors)
 	if err != nil {
 		t.Fatalf("frp_visitors collection missing: %v", err)
 	}
@@ -288,7 +289,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 
 	// M3c：验证 agents、agent_frps_configs 与 frp_servers.agent 关联字段及唯一索引。
-	agentsCol, err := app.FindCollectionByNameOrId(migrations.CollectionAgents)
+	agentsCol, err := app.FindCollectionByNameOrId(collections.CollectionAgents)
 	if err != nil {
 		t.Fatalf("agents collection missing: %v", err)
 	}
@@ -317,7 +318,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate agents name")
 	}
 
-	agCfgCol, err := app.FindCollectionByNameOrId(migrations.CollectionAgentFRPSConfigs)
+	agCfgCol, err := app.FindCollectionByNameOrId(collections.CollectionAgentFRPSConfigs)
 	if err != nil {
 		t.Fatalf("agent_frps_configs collection missing: %v", err)
 	}
@@ -344,14 +345,14 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 
 	// M3d：验证 dns_providers.zones、ip_sources.owned_by、services、exposures、exposure_jobs 及唯一索引。
-	dnsProvCol, err := app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	dnsProvCol, err := app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		t.Fatalf("dns_providers collection missing: %v", err)
 	}
 	if dnsProvCol.Fields.GetByName("zones") == nil {
 		t.Fatalf("dns_providers collection missing expected M3d field %q", "zones")
 	}
-	ipSrcCol, err := app.FindCollectionByNameOrId(migrations.CollectionIPSources)
+	ipSrcCol, err := app.FindCollectionByNameOrId(collections.CollectionIPSources)
 	if err != nil {
 		t.Fatalf("ip_sources collection missing: %v", err)
 	}
@@ -359,7 +360,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("ip_sources collection missing expected M3d field %q", "owned_by")
 	}
 
-	svcCol, err := app.FindCollectionByNameOrId(migrations.CollectionServices)
+	svcCol, err := app.FindCollectionByNameOrId(collections.CollectionServices)
 	if err != nil {
 		t.Fatalf("services collection missing: %v", err)
 	}
@@ -385,7 +386,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate services name")
 	}
 
-	expCol, err := app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	expCol, err := app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		t.Fatalf("exposures collection missing: %v", err)
 	}
@@ -425,7 +426,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate exposures hostname")
 	}
 
-	jobCol, err := app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
+	jobCol, err := app.FindCollectionByNameOrId(collections.CollectionExposureJobs)
 	if err != nil {
 		t.Fatalf("exposure_jobs collection missing: %v", err)
 	}
@@ -436,7 +437,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 
 	// 验证 M4a/M4b 集合（1700000010 / 1700000011）
-	if col, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err != nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances); err != nil {
 		t.Fatalf("mihomo_instances collection missing: %v", err)
 	} else {
 		for _, f := range []string{"proxy_mode", "auto_apply_subscriptions", "last_proxy_apply_sha256", "speedtest_url", "proxy_import_layout"} {
@@ -446,16 +447,16 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		}
 	}
 	for _, colName := range []string{
-		migrations.CollectionProxySources,
-		migrations.CollectionProxySnapshots,
-		migrations.CollectionProxyNodesManual,
-		migrations.CollectionProxyGroups,
-		migrations.CollectionProxyRuleProviders,
-		migrations.CollectionProxyRules,
-		migrations.CollectionProxyImports,
-		migrations.CollectionProxyDeviceSubscriptions,
-		migrations.CollectionDeviceObservations,
-		migrations.CollectionDeviceIgnoredMACs,
+		collections.CollectionProxySources,
+		collections.CollectionProxySnapshots,
+		collections.CollectionProxyNodesManual,
+		collections.CollectionProxyGroups,
+		collections.CollectionProxyRuleProviders,
+		collections.CollectionProxyRules,
+		collections.CollectionProxyImports,
+		collections.CollectionProxyDeviceSubscriptions,
+		collections.CollectionDeviceObservations,
+		collections.CollectionDeviceIgnoredMACs,
 	} {
 		if _, err := app.FindCollectionByNameOrId(colName); err != nil {
 			t.Fatalf("expected M4/M5 collection %s: %v", colName, err)
@@ -463,7 +464,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 
 	// 验证 M5 devices 新增字段（1700000012）
-	if col, err := app.FindCollectionByNameOrId(migrations.CollectionDevices); err != nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionDevices); err != nil {
 		t.Fatalf("devices collection missing: %v", err)
 	} else {
 		for _, f := range []string{"source", "confirmed", "alias_macs", "discovered_ips", "hostname", "hostname_source", "mac_randomized", "first_seen", "vendor_source", "adapter_config", "adapter_status"} {
@@ -475,9 +476,9 @@ func TestInitialCollectionsMigration(t *testing.T) {
 
 	// 验证 M6a 链路诊断集合（1700000013）：字段、nil API 规则、零值写入与 hourly 唯一约束。
 	linkCollections := map[string][]string{
-		migrations.CollectionLinkProbeTargets: {"name", "kind", "address", "query_name", "paths", "region", "frp_server", "allow_ssh_port", "enabled", "interval_sec", "sort", "created", "updated"},
-		migrations.CollectionLinkProbeSamples: {"target", "path", "at", "ok", "error_category", "dns_ms", "connect_ms", "tls_ms", "ttfb_ms", "total_ms", "http_status", "remote_ip_family", "created"},
-		migrations.CollectionLinkProbeHourly:  {"target", "path", "hour", "count", "ok_count", "p50_ms", "p95_ms", "jitter_ms", "created", "updated"},
+		collections.CollectionLinkProbeTargets: {"name", "kind", "address", "query_name", "paths", "region", "frp_server", "allow_ssh_port", "enabled", "interval_sec", "sort", "created", "updated"},
+		collections.CollectionLinkProbeSamples: {"target", "path", "at", "ok", "error_category", "dns_ms", "connect_ms", "tls_ms", "ttfb_ms", "total_ms", "http_status", "remote_ip_family", "created"},
+		collections.CollectionLinkProbeHourly:  {"target", "path", "hour", "count", "ok_count", "p50_ms", "p95_ms", "jitter_ms", "created", "updated"},
 	}
 	for colName, fields := range linkCollections {
 		col, err := app.FindCollectionByNameOrId(colName)
@@ -493,7 +494,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 			}
 		}
 	}
-	ltCol, _ := app.FindCollectionByNameOrId(migrations.CollectionLinkProbeTargets)
+	ltCol, _ := app.FindCollectionByNameOrId(collections.CollectionLinkProbeTargets)
 	lt1 := core.NewRecord(ltCol)
 	lt1.Set("name", "AliDNS")
 	lt1.Set("kind", "dns")
@@ -506,7 +507,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	if err := app.Save(lt1); err != nil {
 		t.Fatalf("save link_probe_target: %v", err)
 	}
-	lsCol, _ := app.FindCollectionByNameOrId(migrations.CollectionLinkProbeSamples)
+	lsCol, _ := app.FindCollectionByNameOrId(collections.CollectionLinkProbeSamples)
 	ls1 := core.NewRecord(lsCol)
 	ls1.Set("target", lt1.Id)
 	ls1.Set("path", "direct")
@@ -523,7 +524,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	if err := app.Save(ls1); err != nil {
 		t.Fatalf("save link_probe_sample with zero timings: %v", err)
 	}
-	lhCol, _ := app.FindCollectionByNameOrId(migrations.CollectionLinkProbeHourly)
+	lhCol, _ := app.FindCollectionByNameOrId(collections.CollectionLinkProbeHourly)
 	lh1 := core.NewRecord(lhCol)
 	lh1.Set("target", lt1.Id)
 	lh1.Set("path", "direct")
@@ -547,9 +548,9 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 
 	// 验证 M6b 端口映射集合（1700000014）：字段、nil API 规则、唯一约束、lease=0 及 exposures 扩展字段。
-	pmCol, err := app.FindCollectionByNameOrId(migrations.CollectionPortMappings)
+	pmCol, err := app.FindCollectionByNameOrId(collections.CollectionPortMappings)
 	if err != nil {
-		t.Fatalf("expected M6b collection %s: %v", migrations.CollectionPortMappings, err)
+		t.Fatalf("expected M6b collection %s: %v", collections.CollectionPortMappings, err)
 	}
 	if pmCol.ListRule != nil || pmCol.ViewRule != nil || pmCol.CreateRule != nil || pmCol.UpdateRule != nil || pmCol.DeleteRule != nil {
 		t.Fatalf("expected port_mappings API rules to be nil")
@@ -588,16 +589,16 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	if err := app.Save(pmDup); err == nil {
 		t.Fatalf("expected unique constraint failure on duplicate port_mappings (igd_location_host, external_port, protocol)")
 	}
-	if expCol, err := app.FindCollectionByNameOrId(migrations.CollectionExposures); err != nil ||
+	if expCol, err := app.FindCollectionByNameOrId(collections.CollectionExposures); err != nil ||
 		expCol.Fields.GetByName("pf_external_port") == nil ||
 		expCol.Fields.GetByName("pf_internal_port") == nil {
 		t.Fatalf("expected exposures M6b fields pf_external_port/pf_internal_port: %v", err)
 	}
 
 	// 验证 M6c MCP token 集合（1700000015）：字段、nil API 规则、name 与 token_hash 唯一约束。
-	mcpCol, err := app.FindCollectionByNameOrId(migrations.CollectionMCPTokens)
+	mcpCol, err := app.FindCollectionByNameOrId(collections.CollectionMCPTokens)
 	if err != nil {
-		t.Fatalf("expected M6c collection %s: %v", migrations.CollectionMCPTokens, err)
+		t.Fatalf("expected M6c collection %s: %v", collections.CollectionMCPTokens, err)
 	}
 	if mcpCol.ListRule != nil || mcpCol.ViewRule != nil || mcpCol.CreateRule != nil || mcpCol.UpdateRule != nil || mcpCol.DeleteRule != nil {
 		t.Fatalf("expected mcp_tokens API rules to be nil")
@@ -636,7 +637,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 
 	// 验证 1700000017：devices.model / model_source 与 device_observations.source=ptr。
-	if devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices); err != nil {
+	if devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices); err != nil {
 		t.Fatalf("devices collection missing: %v", err)
 	} else {
 		for _, f := range []string{"model", "model_source", "kind_source", "name_source"} {
@@ -645,7 +646,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 			}
 		}
 	}
-	if obsCol, err := app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations); err != nil {
+	if obsCol, err := app.FindCollectionByNameOrId(collections.CollectionDeviceObservations); err != nil {
 		t.Fatalf("device_observations collection missing: %v", err)
 	} else {
 		ptrObs := core.NewRecord(obsCol)
@@ -664,78 +665,78 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("migration down: %v", err)
 	}
 	for _, colName := range []string{
-		migrations.CollectionMCPTokens,
-		migrations.CollectionPortMappings,
-		migrations.CollectionLinkProbeHourly,
-		migrations.CollectionLinkProbeSamples,
-		migrations.CollectionLinkProbeTargets,
-		migrations.CollectionDeviceIgnoredMACs,
-		migrations.CollectionDeviceObservations,
-		migrations.CollectionProxyDeviceSubscriptions,
-		migrations.CollectionProxyImports,
-		migrations.CollectionProxyRules,
-		migrations.CollectionProxyRuleProviders,
-		migrations.CollectionProxyGroups,
-		migrations.CollectionProxyNodesManual,
-		migrations.CollectionProxySnapshots,
-		migrations.CollectionProxySources,
+		collections.CollectionMCPTokens,
+		collections.CollectionPortMappings,
+		collections.CollectionLinkProbeHourly,
+		collections.CollectionLinkProbeSamples,
+		collections.CollectionLinkProbeTargets,
+		collections.CollectionDeviceIgnoredMACs,
+		collections.CollectionDeviceObservations,
+		collections.CollectionProxyDeviceSubscriptions,
+		collections.CollectionProxyImports,
+		collections.CollectionProxyRules,
+		collections.CollectionProxyRuleProviders,
+		collections.CollectionProxyGroups,
+		collections.CollectionProxyNodesManual,
+		collections.CollectionProxySnapshots,
+		collections.CollectionProxySources,
 	} {
 		if _, err := app.FindCollectionByNameOrId(colName); err == nil {
 			t.Fatalf("expected %s collection to be deleted on down migration", colName)
 		}
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionExposureJobs); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionExposureJobs); err == nil {
 		t.Fatalf("expected exposure_jobs collection to be deleted on down migration")
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionExposures); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionExposures); err == nil {
 		t.Fatalf("expected exposures collection to be deleted on down migration")
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionServices); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionServices); err == nil {
 		t.Fatalf("expected services collection to be deleted on down migration")
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionAgents); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionAgents); err == nil {
 		t.Fatalf("expected agents collection to be deleted on down migration")
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionAgentFRPSConfigs); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionAgentFRPSConfigs); err == nil {
 		t.Fatalf("expected agent_frps_configs collection to be deleted on down migration")
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPServers); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionFRPServers); err == nil {
 		t.Fatalf("expected frp_servers collection to be deleted on down migration")
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPProxies); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionFRPProxies); err == nil {
 		t.Fatalf("expected frp_proxies collection to be deleted on down migration")
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPVisitors); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionFRPVisitors); err == nil {
 		t.Fatalf("expected frp_visitors collection to be deleted on down migration")
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionIngressRoutes); err == nil {
 		t.Fatalf("expected ingress_routes collection to be deleted on down migration")
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionDevices); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionDevices); err == nil {
 		t.Fatalf("expected devices collection to be deleted on down migration")
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances); err == nil {
 		t.Fatalf("expected mihomo_instances collection to be deleted on down migration")
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionDNSRecords); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionDNSRecords); err == nil {
 		t.Fatalf("expected dns_records collection to be deleted on down migration")
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionSecrets); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionSecrets); err == nil {
 		t.Fatalf("expected secrets collection to be deleted on down migration")
 	}
 	if _, err := runner.Up(); err != nil {
 		t.Fatalf("migration up again: %v", err)
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionSecrets); err != nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionSecrets); err != nil {
 		t.Fatalf("expected secrets collection after re-up: %v", err)
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionDNSRecords); err != nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionDNSRecords); err != nil {
 		t.Fatalf("expected dns_records collection after re-up: %v", err)
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err != nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances); err != nil {
 		t.Fatalf("expected mihomo_instances collection after re-up: %v", err)
 	}
-	if col, err := app.FindCollectionByNameOrId(migrations.CollectionDevices); err != nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionDevices); err != nil {
 		t.Fatalf("expected devices collection after re-up: %v", err)
 	} else {
 		for _, f := range []string{"model", "model_source"} {
@@ -744,10 +745,10 @@ func TestInitialCollectionsMigration(t *testing.T) {
 			}
 		}
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes); err != nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionIngressRoutes); err != nil {
 		t.Fatalf("expected ingress_routes collection after re-up: %v", err)
 	}
-	if col, err := app.FindCollectionByNameOrId(migrations.CollectionFRPServers); err != nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionFRPServers); err != nil {
 		t.Fatalf("expected frp_servers collection after re-up: %v", err)
 	} else {
 		if col.Fields.GetByName("tls_insecure_skip_verify") == nil {
@@ -757,52 +758,52 @@ func TestInitialCollectionsMigration(t *testing.T) {
 			t.Fatalf("expected frp_servers.agent field after re-up")
 		}
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionAgents); err != nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionAgents); err != nil {
 		t.Fatalf("expected agents collection after re-up: %v", err)
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionAgentFRPSConfigs); err != nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionAgentFRPSConfigs); err != nil {
 		t.Fatalf("expected agent_frps_configs collection after re-up: %v", err)
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPProxies); err != nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionFRPProxies); err != nil {
 		t.Fatalf("expected frp_proxies collection after re-up: %v", err)
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionFRPVisitors); err != nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionFRPVisitors); err != nil {
 		t.Fatalf("expected frp_visitors collection after re-up: %v", err)
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionServices); err != nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionServices); err != nil {
 		t.Fatalf("expected services collection after re-up: %v", err)
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionExposures); err != nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionExposures); err != nil {
 		t.Fatalf("expected exposures collection after re-up: %v", err)
 	}
-	if _, err := app.FindCollectionByNameOrId(migrations.CollectionExposureJobs); err != nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionExposureJobs); err != nil {
 		t.Fatalf("expected exposure_jobs collection after re-up: %v", err)
 	}
-	if col, err := app.FindCollectionByNameOrId(migrations.CollectionDNSProviders); err != nil || col.Fields.GetByName("zones") == nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionDNSProviders); err != nil || col.Fields.GetByName("zones") == nil {
 		t.Fatalf("expected dns_providers.zones after re-up: %v", err)
 	}
-	if col, err := app.FindCollectionByNameOrId(migrations.CollectionIPSources); err != nil || col.Fields.GetByName("owned_by") == nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionIPSources); err != nil || col.Fields.GetByName("owned_by") == nil {
 		t.Fatalf("expected ip_sources.owned_by after re-up: %v", err)
 	}
 	for _, colName := range []string{
-		migrations.CollectionProxySources,
-		migrations.CollectionProxySnapshots,
-		migrations.CollectionProxyNodesManual,
-		migrations.CollectionProxyGroups,
-		migrations.CollectionProxyRuleProviders,
-		migrations.CollectionProxyRules,
-		migrations.CollectionProxyImports,
-		migrations.CollectionLinkProbeTargets,
-		migrations.CollectionLinkProbeSamples,
-		migrations.CollectionLinkProbeHourly,
-		migrations.CollectionPortMappings,
-		migrations.CollectionMCPTokens,
+		collections.CollectionProxySources,
+		collections.CollectionProxySnapshots,
+		collections.CollectionProxyNodesManual,
+		collections.CollectionProxyGroups,
+		collections.CollectionProxyRuleProviders,
+		collections.CollectionProxyRules,
+		collections.CollectionProxyImports,
+		collections.CollectionLinkProbeTargets,
+		collections.CollectionLinkProbeSamples,
+		collections.CollectionLinkProbeHourly,
+		collections.CollectionPortMappings,
+		collections.CollectionMCPTokens,
 	} {
 		if _, err := app.FindCollectionByNameOrId(colName); err != nil {
 			t.Fatalf("expected %s collection after re-up: %v", colName, err)
 		}
 	}
-	if col, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances); err != nil ||
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances); err != nil ||
 		col.Fields.GetByName("proxy_mode") == nil ||
 		col.Fields.GetByName("auto_apply_subscriptions") == nil ||
 		col.Fields.GetByName("last_proxy_apply_sha256") == nil {
@@ -832,7 +833,7 @@ func TestMigrationBackfillSecretKindsAndMultiModuleConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	secCol, err := app.FindCollectionByNameOrId(migrations.CollectionSecrets)
+	secCol, err := app.FindCollectionByNameOrId(collections.CollectionSecrets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -859,7 +860,7 @@ func TestMigrationBackfillSecretKindsAndMultiModuleConflict(t *testing.T) {
 	idUnreferenced := insertSecret("unreferenced", "")
 
 	// 插入 mihomo_instances 引用
-	mihomoCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	mihomoCol, _ := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	for _, pair := range []struct{ name, sec string }{
 		{"inst-empty", idMihomoEmpty},
 		{"inst-custom", idMihomoCustom},
@@ -889,7 +890,7 @@ func TestMigrationBackfillSecretKindsAndMultiModuleConflict(t *testing.T) {
 	}
 
 	// 插入 dns_providers 引用
-	dnsCol, _ := app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	dnsCol, _ := app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	for _, pair := range []struct{ name, pType, cred string }{
 		{"cf-prov", "cloudflare", idDNSEmptyCF},
 		{"fake-prov", "fake", idDNSEmptyFake},
@@ -918,7 +919,7 @@ func TestMigrationBackfillSecretKindsAndMultiModuleConflict(t *testing.T) {
 
 	expectKind := func(id, want string) {
 		t.Helper()
-		rec, err := app.FindRecordById(migrations.CollectionSecrets, id)
+		rec, err := app.FindRecordById(collections.CollectionSecrets, id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -945,7 +946,7 @@ func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 	app := newTestApp(t)
 
 	// 1. 验证 snapshots 与 mihomo_instances 新增字段。
-	snapCol, err := app.FindCollectionByNameOrId(migrations.CollectionSnapshots)
+	snapCol, err := app.FindCollectionByNameOrId(collections.CollectionSnapshots)
 	if err != nil {
 		t.Fatalf("find snapshots: %v", err)
 	}
@@ -958,7 +959,7 @@ func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 		t.Fatalf("expected snapshots.nonce to be hidden")
 	}
 
-	mihomoCol, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	mihomoCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		t.Fatalf("find mihomo_instances: %v", err)
 	}
@@ -970,22 +971,22 @@ func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 
 	// 2. 验证 M3a 新增的 5 个集合字段清单与 API 规则全为 nil（仅自定义 API 访问）。
 	m3aCollections := map[string][]string{
-		migrations.CollectionMihomoManagedEntries: {
+		collections.CollectionMihomoManagedEntries: {
 			"instance", "kind", "value", "owned_by", "note", "enabled", "created", "updated",
 		},
-		migrations.CollectionACMEAccounts: {
+		collections.CollectionACMEAccounts: {
 			"ca", "directory_url", "email", "key", "registration_uri", "ca_bundle", "created", "updated",
 		},
-		migrations.CollectionCertificates: {
+		collections.CollectionCertificates: {
 			"domains", "account", "dns_provider", "key_type", "status", "cert_pem", "key",
 			"not_before", "not_after", "last_error", "fail_count", "next_attempt_at",
 			"daily_attempts", "daily_attempts_date", "deploy_ingress", "export_dir", "owned_by",
 			"created", "updated",
 		},
-		migrations.CollectionACMEPendingTXT: {
+		collections.CollectionACMEPendingTXT: {
 			"provider", "zone", "fqdn", "value", "cert_id", "created",
 		},
-		migrations.CollectionIngressRoutes: {
+		collections.CollectionIngressRoutes: {
 			"hostname", "upstream", "upstream_tls_skip_verify", "access", "basic_auth",
 			"allow_admin_ui", "enabled", "owned_by", "created", "updated",
 		},
@@ -1006,7 +1007,7 @@ func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 	}
 
 	// 3. 验证唯一约束：mihomo_managed_entries (instance, kind, value)
-	meCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	meCol, _ := app.FindCollectionByNameOrId(collections.CollectionMihomoManagedEntries)
 	me1 := core.NewRecord(meCol)
 	me1.Set("instance", "inst1")
 	me1.Set("kind", "rule_direct")
@@ -1024,7 +1025,7 @@ func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 	}
 
 	// 4. 验证唯一约束：acme_accounts (directory_url, email)
-	accCol, _ := app.FindCollectionByNameOrId(migrations.CollectionACMEAccounts)
+	accCol, _ := app.FindCollectionByNameOrId(collections.CollectionACMEAccounts)
 	a1 := core.NewRecord(accCol)
 	a1.Set("ca", "custom")
 	a1.Set("directory_url", "https://127.0.0.1:14000/dir")
@@ -1043,7 +1044,7 @@ func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 	}
 
 	// 5. 验证唯一约束：ingress_routes (hostname)
-	irCol, _ := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	irCol, _ := app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	r1 := core.NewRecord(irCol)
 	r1.Set("hostname", "app.example.com")
 	r1.Set("upstream", "http://127.0.0.1:8080")
@@ -1061,7 +1062,7 @@ func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 	}
 
 	// 6. 验证唯一约束：acme_pending_txt (provider, fqdn, value)
-	ptCol, _ := app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	ptCol, _ := app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	p1 := core.NewRecord(ptCol)
 	p1.Set("provider", "prov1")
 	p1.Set("zone", "example.com")
@@ -1093,7 +1094,7 @@ func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	app := newTestApp(t)
 
-	ipCol, err := app.FindCollectionByNameOrId(migrations.CollectionIPSources)
+	ipCol, err := app.FindCollectionByNameOrId(collections.CollectionIPSources)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1121,10 +1122,10 @@ func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 		t.Fatalf("down migrations through M3d: %v", err)
 	}
 
-	if _, err := app.FindRecordById(migrations.CollectionIPSources, manual.Id); err != nil {
+	if _, err := app.FindRecordById(collections.CollectionIPSources, manual.Id); err != nil {
 		t.Fatalf("manual ip_source must survive M3d down migration, got: %v", err)
 	}
-	if _, err := app.FindRecordById(migrations.CollectionIPSources, ownedUnref.Id); err == nil {
+	if _, err := app.FindRecordById(collections.CollectionIPSources, ownedUnref.Id); err == nil {
 		t.Fatalf("S3: unreferenced owned ip_source should be deleted on M3d down migration")
 	}
 }
@@ -1140,7 +1141,7 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 	if _, err := runner.Down(8); err != nil {
 		t.Fatalf("down migrations through M5: %v", err)
 	}
-	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		t.Fatalf("find devices before M5: %v", err)
 	}
@@ -1172,7 +1173,7 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 		{legacy1.Id, "manual"},
 		{legacy2.Id, ""},
 	} {
-		rec, err := app.FindRecordById(migrations.CollectionDevices, tc.id)
+		rec, err := app.FindRecordById(collections.CollectionDevices, tc.id)
 		if err != nil {
 			t.Fatalf("find migrated device %s: %v", tc.id, err)
 		}
@@ -1186,7 +1187,7 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 	}
 
 	// 验证 device_observations 唯一约束 (mac, ip, source)
-	obsCol, err := app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+	obsCol, err := app.FindCollectionByNameOrId(collections.CollectionDeviceObservations)
 	if err != nil {
 		t.Fatalf("find device_observations: %v", err)
 	}
@@ -1214,7 +1215,7 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 	}
 
 	// 验证 device_ignored_macs 唯一约束 (mac)
-	ignCol, err := app.FindCollectionByNameOrId(migrations.CollectionDeviceIgnoredMACs)
+	ignCol, err := app.FindCollectionByNameOrId(collections.CollectionDeviceIgnoredMACs)
 	if err != nil {
 		t.Fatalf("find device_ignored_macs: %v", err)
 	}
@@ -1241,7 +1242,7 @@ func TestMigrationM7MihomoSampleInterval(t *testing.T) {
 	if _, err := runner.Down(4); err != nil {
 		t.Fatalf("down migrations through M7: %v", err)
 	}
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		t.Fatalf("find mihomo_instances before M7: %v", err)
 	}
@@ -1261,14 +1262,14 @@ func TestMigrationM7MihomoSampleInterval(t *testing.T) {
 	if _, err := runner.Up(); err != nil {
 		t.Fatalf("up M7 migration: %v", err)
 	}
-	colAfter, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	colAfter, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		t.Fatalf("find mihomo_instances after M7: %v", err)
 	}
 	if colAfter.Fields.GetByName("sample_interval_ms") == nil {
 		t.Fatalf("sample_interval_ms missing after up M7")
 	}
-	rec, err := app.FindRecordById(migrations.CollectionMihomoInstances, legacy.Id)
+	rec, err := app.FindRecordById(collections.CollectionMihomoInstances, legacy.Id)
 	if err != nil {
 		t.Fatalf("reload legacy mihomo instance: %v", err)
 	}
@@ -1290,7 +1291,7 @@ func TestMigration17DeviceModelAndPTR(t *testing.T) {
 	if _, err := runner.Down(3); err != nil {
 		t.Fatalf("down 1700000017: %v", err)
 	}
-	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		t.Fatalf("find devices after down: %v", err)
 	}
@@ -1301,7 +1302,7 @@ func TestMigration17DeviceModelAndPTR(t *testing.T) {
 	if _, err := runner.Up(); err != nil {
 		t.Fatalf("re-up 1700000017: %v", err)
 	}
-	devColAfter, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	devColAfter, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		t.Fatalf("find devices after up: %v", err)
 	}
@@ -1317,7 +1318,7 @@ func TestMigration17DeviceModelAndPTR(t *testing.T) {
 	if err := app.Save(dev); err != nil {
 		t.Fatalf("save device with model fields: %v", err)
 	}
-	obsCol, err := app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+	obsCol, err := app.FindCollectionByNameOrId(collections.CollectionDeviceObservations)
 	if err != nil {
 		t.Fatalf("find device_observations: %v", err)
 	}
@@ -1340,7 +1341,7 @@ func TestMigration18DeviceKindAndNameSource(t *testing.T) {
 	if _, err := runner.Down(2); err != nil {
 		t.Fatalf("down 1700000018: %v", err)
 	}
-	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		t.Fatalf("find devices after down: %v", err)
 	}
@@ -1392,7 +1393,7 @@ func TestMigration18DeviceKindAndNameSource(t *testing.T) {
 		{pendingCustomName.Id, "auto", "manual"},
 	}
 	for _, tc := range checks {
-		rec, err := app.FindRecordById(migrations.CollectionDevices, tc.id)
+		rec, err := app.FindRecordById(collections.CollectionDevices, tc.id)
 		if err != nil {
 			t.Fatalf("reload device %s: %v", tc.id, err)
 		}
@@ -1416,14 +1417,14 @@ func TestMigration19SecretSystemOwnerAndTunnelOwnedBy(t *testing.T) {
 	if _, err := runner.Down(1); err != nil {
 		t.Fatalf("down 1700000019: %v", err)
 	}
-	secCol, err := app.FindCollectionByNameOrId(migrations.CollectionSecrets)
+	secCol, err := app.FindCollectionByNameOrId(collections.CollectionSecrets)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if secCol.Fields.GetByName("system_owner") != nil {
 		t.Fatalf("expected secrets.system_owner removed after down")
 	}
-	for _, colName := range []string{migrations.CollectionFRPServers, migrations.CollectionFRPVisitors} {
+	for _, colName := range []string{collections.CollectionFRPServers, collections.CollectionFRPVisitors} {
 		col, err := app.FindCollectionByNameOrId(colName)
 		if err != nil {
 			t.Fatal(err)
@@ -1433,11 +1434,11 @@ func TestMigration19SecretSystemOwnerAndTunnelOwnedBy(t *testing.T) {
 		}
 	}
 
-	agentCol, err := app.FindCollectionByNameOrId(migrations.CollectionAgents)
+	agentCol, err := app.FindCollectionByNameOrId(collections.CollectionAgents)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfgCol, err := app.FindCollectionByNameOrId(migrations.CollectionAgentFRPSConfigs)
+	cfgCol, err := app.FindCollectionByNameOrId(collections.CollectionAgentFRPSConfigs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1526,7 +1527,7 @@ func TestMigration19SecretSystemOwnerAndTunnelOwnedBy(t *testing.T) {
 		{"miss_shared_by_two_agents", missShared.Id, ""},
 	}
 	for _, tc := range backfillCases {
-		rec, err := app.FindRecordById(migrations.CollectionSecrets, tc.id)
+		rec, err := app.FindRecordById(collections.CollectionSecrets, tc.id)
 		if err != nil {
 			t.Fatalf("reload secret %s: %v", tc.name, err)
 		}
@@ -1536,7 +1537,7 @@ func TestMigration19SecretSystemOwnerAndTunnelOwnedBy(t *testing.T) {
 	}
 
 	// 验证 frp_servers 与 frp_visitors 的 owned_by 已删除，frp_proxies 的 owned_by 保留。
-	for _, colName := range []string{migrations.CollectionFRPServers, migrations.CollectionFRPVisitors} {
+	for _, colName := range []string{collections.CollectionFRPServers, collections.CollectionFRPVisitors} {
 		col, err := app.FindCollectionByNameOrId(colName)
 		if err != nil {
 			t.Fatal(err)
@@ -1545,11 +1546,11 @@ func TestMigration19SecretSystemOwnerAndTunnelOwnedBy(t *testing.T) {
 			t.Fatalf("expected %s.owned_by removed after up", colName)
 		}
 	}
-	proxyCol, err := app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+	proxyCol, err := app.FindCollectionByNameOrId(collections.CollectionFRPProxies)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if proxyCol.Fields.GetByName("owned_by") == nil {
-		t.Fatalf("expected %s.owned_by preserved", migrations.CollectionFRPProxies)
+		t.Fatalf("expected %s.owned_by preserved", collections.CollectionFRPProxies)
 	}
 }

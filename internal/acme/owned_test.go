@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/acme"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -51,7 +51,7 @@ func TestFindCoveringCertificateAndOwnedLifecycleRollback(t *testing.T) {
 	ctx := context.Background()
 	env := newACMETestEnv(t, nil)
 
-	provCol, _ := env.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	provCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	provRec := core.NewRecord(provCol)
 	provRec.Set("name", "fake-acme")
 	provRec.Set("type", provider.TypeFake)

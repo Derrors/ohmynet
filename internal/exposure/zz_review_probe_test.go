@@ -11,13 +11,13 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/agent"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -412,7 +412,7 @@ func TestZZReviewDeletePlanDBDeleteFailureMarksExposureError(t *testing.T) {
 	// 注入一次性删除 exposures 行失败
 	var blockOnce atomic.Bool
 	blockOnce.Store(true)
-	env.app.OnRecordDelete(migrations.CollectionExposures).BindFunc(func(e *core.RecordEvent) error {
+	env.app.OnRecordDelete(collections.CollectionExposures).BindFunc(func(e *core.RecordEvent) error {
 		if e.Record.Id == exp.ID && blockOnce.Swap(false) {
 			return errors.New("injected sqlite delete failure")
 		}
@@ -447,7 +447,7 @@ func TestZZReviewPlanFingerprintCoversAgentConfigAndReusedCert(t *testing.T) {
 	accID := env.seedACMEAccount(t)
 
 	// 创建关联 agent 的 FRP 服务器
-	agentCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionAgents)
+	agentCol, err := env.app.FindCollectionByNameOrId(collections.CollectionAgents)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -461,7 +461,7 @@ func TestZZReviewPlanFingerprintCoversAgentConfigAndReusedCert(t *testing.T) {
 		t.Fatal(err)
 	}
 	frpID, _ := env.seedFRPServer(t, "vps-agent-s1", "tok-s1", true)
-	srvRec, err := env.app.FindRecordById(migrations.CollectionFRPServers, frpID)
+	srvRec, err := env.app.FindRecordById(collections.CollectionFRPServers, frpID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +511,7 @@ func TestZZReviewPlanFingerprintCoversAgentConfigAndReusedCert(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	certRec, err := env.app.FindRecordById(migrations.CollectionCertificates, reusedCertID)
+	certRec, err := env.app.FindRecordById(collections.CollectionCertificates, reusedCertID)
 	if err != nil {
 		t.Fatal(err)
 	}

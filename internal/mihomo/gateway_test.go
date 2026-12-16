@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -179,7 +179,7 @@ func TestGatewayReadOnlyEndpointsCacheSanitizationAndRBAC(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, _ := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	viewer := core.NewRecord(usersCol)
 	viewer.SetEmail("viewer@example.com")
 	viewer.SetPassword("StrongPass123!")
@@ -401,7 +401,7 @@ func TestGatewaySingleflightInvalidationRaceAndFixed502Message(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, _ := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	u := core.NewRecord(usersCol)
 	u.SetEmail("v502@example.com")
 	u.SetPassword("StrongPass123!")

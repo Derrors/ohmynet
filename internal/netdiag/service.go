@@ -13,11 +13,11 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/netdiag/linkprobe"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -257,7 +257,7 @@ func (s *Service) Latest(_ context.Context) (*Profile, error) {
 
 // LatestReport 返回最新一条持久化报告记录。
 func (s *Service) LatestReport() (*ReportRecord, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionNetdiagReports)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionNetdiagReports)
 	if err != nil {
 		return nil, err
 	}
@@ -283,13 +283,13 @@ func (s *Service) ListReports(page, perPage int) (*ReportPage, error) {
 		perPage = maxReportsPerPage
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionNetdiagReports)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionNetdiagReports)
 	if err != nil {
 		return nil, err
 	}
 
 	var total int
-	if err := s.app.DB().Select("COUNT(*)").From(migrations.CollectionNetdiagReports).Row(&total); err != nil {
+	if err := s.app.DB().Select("COUNT(*)").From(collections.CollectionNetdiagReports).Row(&total); err != nil {
 		return nil, fmt.Errorf("count netdiag reports: %w", err)
 	}
 
@@ -333,12 +333,12 @@ func (s *Service) ListReportsStored(limit int) ([]ReportRecord, int, error) {
 	if limit > 500 {
 		limit = 500
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionNetdiagReports)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionNetdiagReports)
 	if err != nil {
 		return nil, 0, err
 	}
 	var total int
-	if err := s.app.DB().Select("COUNT(*)").From(migrations.CollectionNetdiagReports).Row(&total); err != nil {
+	if err := s.app.DB().Select("COUNT(*)").From(collections.CollectionNetdiagReports).Row(&total); err != nil {
 		return nil, 0, fmt.Errorf("count netdiag reports: %w", err)
 	}
 	var records []*core.Record
@@ -487,9 +487,9 @@ func (s *Service) executeAndStore(ctx context.Context, trigger, actor, ip string
 		return nil, fmt.Errorf("marshal netdiag profile: %w", err)
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionNetdiagReports)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionNetdiagReports)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionNetdiagReports, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionNetdiagReports, err)
 	}
 
 	pbRec := core.NewRecord(col)
@@ -551,7 +551,7 @@ func (s *Service) executeAndStore(ctx context.Context, trigger, actor, ip string
 
 func (s *Service) pruneOldReports() error {
 	var total int
-	if err := s.app.DB().Select("COUNT(*)").From(migrations.CollectionNetdiagReports).Row(&total); err != nil {
+	if err := s.app.DB().Select("COUNT(*)").From(collections.CollectionNetdiagReports).Row(&total); err != nil {
 		return err
 	}
 	excess := total - s.maxReports
@@ -559,7 +559,7 @@ func (s *Service) pruneOldReports() error {
 		return nil
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionNetdiagReports)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionNetdiagReports)
 	if err != nil {
 		return err
 	}

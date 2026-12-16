@@ -15,13 +15,13 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
 	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -61,7 +61,7 @@ func TestPortMappingErrorRedactsCredentials(t *testing.T) {
 	if err := svc.upsertPortMappingRecord("exposure:test", ep, &entry, 3600, PortMappingStatusDegraded, time.Now().UTC(), rawErr); err != nil {
 		t.Fatalf("upsertPortMappingRecord: %v", err)
 	}
-	recs, err := app.FindAllRecords(migrations.CollectionPortMappings)
+	recs, err := app.FindAllRecords(collections.CollectionPortMappings)
 	if err != nil || len(recs) != 1 {
 		t.Fatalf("expected 1 port mapping record, got %d (err=%v)", len(recs), err)
 	}
@@ -161,7 +161,7 @@ func TestPortMappingLeasePathsRedactLastErrorAuditAndNotify(t *testing.T) {
 		})
 		svc.SetPortMapper(pm)
 
-		col, err := app.FindCollectionByNameOrId(migrations.CollectionPortMappings)
+		col, err := app.FindCollectionByNameOrId(collections.CollectionPortMappings)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -186,7 +186,7 @@ func TestPortMappingLeasePathsRedactLastErrorAuditAndNotify(t *testing.T) {
 
 	assertClean := func(t *testing.T, app *core.BaseApp, recID string, ntf *leaseTestNotifier, expectAudit, expectNotify bool) {
 		t.Helper()
-		saved, err := app.FindRecordById(migrations.CollectionPortMappings, recID)
+		saved, err := app.FindRecordById(collections.CollectionPortMappings, recID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -200,7 +200,7 @@ func TestPortMappingLeasePathsRedactLastErrorAuditAndNotify(t *testing.T) {
 			}
 		}
 
-		audRecs, err := app.FindAllRecords(migrations.CollectionAuditLogs)
+		audRecs, err := app.FindAllRecords(collections.CollectionAuditLogs)
 		if err != nil {
 			t.Fatal(err)
 		}

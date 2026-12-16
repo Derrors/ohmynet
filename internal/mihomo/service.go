@@ -10,10 +10,10 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -201,7 +201,7 @@ func (s *Service) InstanceIDsBySecret(secretID string) []string {
 	if secretID == "" || s.app == nil {
 		return nil
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil
 	}
@@ -222,7 +222,7 @@ func (s *Service) ClearImportLayout(instanceID string) error {
 	if id == "" || s.app == nil {
 		return nil
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, id)
 	if err != nil || rec == nil {
 		return nil
 	}
@@ -236,7 +236,7 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 	if secretID == "" || s.app == nil {
 		return nil, nil
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil, nil
 	}
@@ -253,7 +253,7 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 
 // ResolveConnectionConfig 实现 ConfigResolver：按需从 PocketBase 读取配置并从密钥库解析 secret。
 func (s *Service) ResolveConnectionConfig(ctx context.Context, instanceID string) (*ConnectionConfig, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, instanceID)
+	rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, instanceID)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -281,7 +281,7 @@ func (s *Service) ResolveConnectionConfig(ctx context.Context, instanceID string
 
 // ListInstances 按 created ASC, id ASC 的确定顺序返回全部 mihomo 实例。
 func (s *Service) ListInstances(ctx context.Context) ([]InstanceDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +298,7 @@ func (s *Service) ListInstances(ctx context.Context) ([]InstanceDTO, error) {
 
 // GetInstance 按 ID 获取单个 mihomo 实例元数据。
 func (s *Service) GetInstance(ctx context.Context, id string) (*InstanceDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, id)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -313,11 +313,11 @@ func (s *Service) GetInstance(ctx context.Context, id string) (*InstanceDTO, err
 func (s *Service) ResolveInstance(ctx context.Context, idOrName string) (*InstanceDTO, error) {
 	key := strings.TrimSpace(idOrName)
 	if key != "" {
-		if rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, key); err == nil {
+		if rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, key); err == nil {
 			dto := s.recordToDTO(ctx, rec)
 			return &dto, nil
 		}
-		col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+		col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 		if err != nil {
 			return nil, err
 		}
@@ -364,7 +364,7 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 		return nil, err
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil, err
 	}
@@ -449,7 +449,7 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 
 // UpdateInstance 更新 mihomo 实例配置，并触发 Hub 自动重连及下游钩子同步。
 func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in InstanceInput) (*InstanceDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, id)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -575,7 +575,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 
 	dto := s.recordToDTO(ctx, rec)
 	unlockNotify := s.lockInstanceNotify(rec.Id)
-	if freshRec, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, rec.Id); findErr == nil {
+	if freshRec, findErr := s.app.FindRecordById(collections.CollectionMihomoInstances, rec.Id); findErr == nil {
 		dto = s.recordToDTO(ctx, freshRec)
 		if s.gwCache != nil {
 			s.gwCache.invalidateInstance(rec.Id)
@@ -618,7 +618,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 // 若删库失败则按逆序恢复（重新读取最新实例记录），仅在删除成功后才使用脱离请求取消的独立超时上下文
 // 执行不可逆清理（流量历史、commitStates、托管条目与快照），清理失败会在返回值与审计日志中体现。
 func (s *Service) DeleteInstance(ctx context.Context, actor, ip, id string, deleteTraffic bool) error {
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, id)
 	if err != nil {
 		return ErrNotFound
 	}
@@ -633,7 +633,7 @@ func (s *Service) DeleteInstance(ctx context.Context, actor, ip, id string, dele
 		if upTo < 0 {
 			return
 		}
-		freshRec, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+		freshRec, findErr := s.app.FindRecordById(collections.CollectionMihomoInstances, id)
 		if findErr != nil {
 			return
 		}
@@ -708,7 +708,7 @@ func (s *Service) DeleteInstance(ctx context.Context, actor, ip, id string, dele
 
 // TestInstance 只读调用 GET /version 校验实例地址和 secret 是否可用。
 func (s *Service) TestInstance(ctx context.Context, actor, ip, id string) (*TestResult, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, id)
 	if err != nil {
 		return nil, ErrNotFound
 	}

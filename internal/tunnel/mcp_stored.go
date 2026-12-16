@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -57,18 +57,18 @@ type TunnelStatusStored struct {
 // ListTunnelStatusStored 供 M6c MCP 只读工具查询 frp 服务器与代理的已存储连接状态及脱敏错误（D4/D9）：
 // 不建立任何网络连接、不读取任何密钥、不导出配置文本。
 func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored, error) {
-	srvCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	srvCol, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionFRPServers, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionFRPServers, err)
 	}
 	var srvRecs []*core.Record
 	if err := s.app.RecordQuery(srvCol).OrderBy("name ASC", "id ASC").All(&srvRecs); err != nil {
 		return nil, fmt.Errorf("list frp servers: %w", err)
 	}
 
-	proxyCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+	proxyCol, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPProxies)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionFRPProxies, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionFRPProxies, err)
 	}
 	var proxyRecs []*core.Record
 	if err := s.app.RecordQuery(proxyCol).OrderBy("server ASC", "name ASC", "id ASC").All(&proxyRecs); err != nil {

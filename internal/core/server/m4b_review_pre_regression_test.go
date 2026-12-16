@@ -13,11 +13,11 @@ import (
 	"testing"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/proxy"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -80,7 +80,7 @@ func TestM4bB2UpdateAndRotateDisjointColumnsAndNoFetchAuditOnReject(t *testing.T
 	if rotErr != nil || updErr != nil {
 		t.Fatalf("concurrent rotate/update errors: rot=%v upd=%v", rotErr, updErr)
 	}
-	rec, err := e.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, sub.ID)
+	rec, err := e.app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, sub.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 	if _, err := e.svcs.Proxy.UpdateInstanceSettings(e.ctx, "admin1", "192.0.2.1", e.instID, true); err != nil {
 		t.Fatalf("enable auto_apply_subscriptions: %v", err)
 	}
-	instRec, _ := e.app.FindRecordById(migrations.CollectionMihomoInstances, e.instID)
+	instRec, _ := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
 	instRec.Set("auto_apply_owned", true)
 	if err := e.app.Save(instRec); err != nil {
 		t.Fatal(err)
@@ -173,13 +173,13 @@ func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 
 	// 注入密钥库故障钩子（同时拦截 Update 与 Create，以覆盖已有与新建两种情况）。
 	var failArtifact atomic.Bool
-	e.app.OnRecordUpdate(migrations.CollectionSecrets).BindFunc(func(ev *core.RecordEvent) error {
+	e.app.OnRecordUpdate(collections.CollectionSecrets).BindFunc(func(ev *core.RecordEvent) error {
 		if failArtifact.Load() && strings.HasPrefix(ev.Record.GetString("name"), "proxy-deployed-") {
 			return errors.New("injected secret update failure")
 		}
 		return ev.Next()
 	})
-	e.app.OnRecordCreate(migrations.CollectionSecrets).BindFunc(func(ev *core.RecordEvent) error {
+	e.app.OnRecordCreate(collections.CollectionSecrets).BindFunc(func(ev *core.RecordEvent) error {
 		if failArtifact.Load() && strings.HasPrefix(ev.Record.GetString("name"), "proxy-deployed-") {
 			return errors.New("injected secret create failure")
 		}
@@ -188,7 +188,7 @@ func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 
 	assertClearedAndAudited := func(pathName string, prevAudits int) {
 		t.Helper()
-		instNow, _ := e.app.FindRecordById(migrations.CollectionMihomoInstances, e.instID)
+		instNow, _ := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
 		if ref := proxyApplyStateDeployedRef(instNow); ref != "" {
 			t.Fatalf("%s: expected deployed_ref cleared on save failure, still got %q", pathName, ref)
 		}
@@ -331,7 +331,7 @@ func TestM4bM3DeployedArtifactInterleavingCASGuard(t *testing.T) {
 			t.Errorf("write c2 in hook: %v", wErr)
 			return
 		}
-		instNow, fErr := e.app.FindRecordById(migrations.CollectionMihomoInstances, e.instID)
+		instNow, fErr := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
 		if fErr != nil {
 			t.Errorf("find inst in hook: %v", fErr)
 			return
@@ -353,7 +353,7 @@ func TestM4bM3DeployedArtifactInterleavingCASGuard(t *testing.T) {
 	if len(res.Warnings) == 0 {
 		t.Fatalf("M3: expected warning when CAS rejected stale C1 deployed artifact")
 	}
-	instAfter, _ := e.app.FindRecordById(migrations.CollectionMihomoInstances, e.instID)
+	instAfter, _ := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
 	if ref := proxyApplyStateDeployedRef(instAfter); ref != "" {
 		t.Fatalf("M3: expected deployed_ref cleared on CAS mismatch, got %q", ref)
 	}
@@ -402,7 +402,7 @@ rules:
 	if err != nil {
 		t.Fatal(err)
 	}
-	col, _ := e.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	col, _ := e.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	inst2 := core.NewRecord(col)
 	inst2.Set("name", "zz2")
 	inst2.Set("controller_url", ctrlSrv2.URL)

@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
@@ -22,7 +23,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"gopkg.in/yaml.v3"
@@ -391,7 +391,7 @@ func TestApplyFlowEncryptedSnapshotPermissionsSelectorRestoreAndSentinelRedactio
 	}
 
 	// 验证数据库 snapshots 集合中加密保存，绝不含哨兵明文密码
-	col, err := env.app.FindCollectionByNameOrId(migrations.CollectionSnapshots)
+	col, err := env.app.FindCollectionByNameOrId(collections.CollectionSnapshots)
 	if err != nil {
 		t.Fatal(err)
 	}

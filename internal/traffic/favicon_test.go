@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/traffic"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -157,7 +157,7 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, _ := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	mkUser := func(email, role string) string {
 		u := core.NewRecord(usersCol)
 		u.SetEmail(email)

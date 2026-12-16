@@ -12,11 +12,11 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -59,7 +59,7 @@ func sha256Sum(b []byte) [32]byte {
 //   - 成功保留最近 10 份成功快照，失败快照清理早于 7 天的记录（§2）；
 //   - 若节点发生变动且实例开启 auto_apply_subscriptions，按 D6 三个条件判断是否自动 Apply，否则生成待确认 Plan。
 func (s *Service) RefreshSource(ctx context.Context, actor, ip, sourceID string) (*RefreshResult, error) {
-	srcRec, err := s.app.FindRecordById(migrations.CollectionProxySources, strings.TrimSpace(sourceID))
+	srcRec, err := s.app.FindRecordById(collections.CollectionProxySources, strings.TrimSpace(sourceID))
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -69,7 +69,7 @@ func (s *Service) RefreshSource(ctx context.Context, actor, ip, sourceID string)
 	defer lock.Unlock()
 
 	// 重新加载最新记录（锁内防并发竞争）
-	srcRec, err = s.app.FindRecordById(migrations.CollectionProxySources, srcRec.Id)
+	srcRec, err = s.app.FindRecordById(collections.CollectionProxySources, srcRec.Id)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -91,7 +91,7 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 	prevNodeCount := 0
 	prevSHA := ""
 	if prevSnapID != "" {
-		if prevSnap, err := s.app.FindRecordById(migrations.CollectionProxySnapshots, prevSnapID); err == nil {
+		if prevSnap, err := s.app.FindRecordById(collections.CollectionProxySnapshots, prevSnapID); err == nil {
 			prevNodeCount = prevSnap.GetInt("node_count")
 			prevSHA = prevSnap.GetString("sha256")
 		}
@@ -144,7 +144,7 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 	allWarnings = append(allWarnings, procRes.Warnings...)
 
 	// 加密归档成功快照。
-	snapCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxySnapshots)
+	snapCol, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots)
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +251,7 @@ func (s *Service) recordRefreshFailure(
 
 	// 保存失败快照记录（不覆盖 last_success_snapshot，确保编译不受影响，§3 #7）。
 	snapID := ""
-	if snapCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxySnapshots); err == nil {
+	if snapCol, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots); err == nil {
 		snRec := core.NewRecord(snapCol)
 		snRec.Set("source", srcRec.Id)
 		snRec.Set("fetched_at", nowStr)
@@ -512,7 +512,7 @@ func checkD6AutoApplyConditions(lastAppliedSHA, currentConfigSHA, afterConfigSHA
 
 // pruneSnapshotsForSource 保留最近 10 份成功快照，并清理早于 7 天的失败快照（§2）。
 func (s *Service) pruneSnapshotsForSource(sourceID string, now time.Time) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxySnapshots)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots)
 	if err != nil {
 		return
 	}
@@ -559,7 +559,7 @@ func (s *Service) Stop() {
 }
 
 func (s *Service) runDueRefreshes(ctx context.Context) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxySources)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySources)
 	if err != nil {
 		return
 	}

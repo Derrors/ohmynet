@@ -17,13 +17,13 @@ import (
 	"testing"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"gopkg.in/yaml.v3"
@@ -360,7 +360,7 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	instCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, _ := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	inst := core.NewRecord(instCol)
 	inst.Set("name", "e2e-mihomo")
 	inst.Set("controller_url", ctrlSrv.URL)
@@ -422,7 +422,7 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 	}
 
 	// Step 3: A5 #2 / B1 验证 full 模式下开启 auto_apply_owned 自动应用 Exposure 真实组合条目（同时下发 rule_direct + fake_ip_filter）
-	instRec, _ := app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id)
+	instRec, _ := app.FindRecordById(collections.CollectionMihomoInstances, inst.Id)
 	instRec.Set("auto_apply_owned", true)
 	if err := app.Save(instRec); err != nil {
 		t.Fatal(err)
@@ -667,7 +667,7 @@ func TestProxyHTTPRoutesAndRBAC(t *testing.T) {
 	t.Parallel()
 	app, _, mux := setupServerTestEnv(t)
 
-	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -712,7 +712,7 @@ rules:
 	}
 	_, ctrlSrv := newFakeMihomoController(t, "", cfgDir, map[string]string{"Proxy": "Node-A"})
 
-	instCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, _ := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	inst := core.NewRecord(instCol)
 	inst.Set("name", "rbac-mihomo")
 	inst.Set("controller_url", ctrlSrv.URL)

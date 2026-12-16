@@ -14,6 +14,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/agentproto"
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
@@ -39,7 +40,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/traffic"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/internal/upnp"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -355,14 +355,14 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 			logger:    logger,
 		},
 		UserLookup: func(userID string) (string, bool) {
-			rec, err := app.FindRecordById(migrations.CollectionUsers, userID)
+			rec, err := app.FindRecordById(collections.CollectionUsers, userID)
 			if err != nil || rec == nil {
 				return "", false
 			}
 			return rec.TokenKey(), true
 		},
 		DeviceLookup: func(_ context.Context, deviceID string) (string, bool, error) {
-			rec, err := app.FindRecordById(migrations.CollectionDevices, deviceID)
+			rec, err := app.FindRecordById(collections.CollectionDevices, deviceID)
 			if err != nil || rec == nil {
 				return "", false, nil
 			}

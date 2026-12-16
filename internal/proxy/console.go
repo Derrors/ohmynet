@@ -14,10 +14,10 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/httperr"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/mihomo"
-	"github.com/Derrors/ohmynet/migrations"
 	"github.com/coder/websocket"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -519,7 +519,7 @@ func (s *Service) resolveSpeedtestURL(inst *core.Record, groupName, reqURL strin
 }
 
 func (s *Service) lookupGroupSpeedtestURL(instanceID, groupName string) string {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyGroups)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyGroups)
 	if err != nil {
 		return ""
 	}

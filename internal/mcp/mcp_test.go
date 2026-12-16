@@ -15,9 +15,9 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/mcp"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -201,7 +201,7 @@ func setupMCPTestEnv(t *testing.T, readers mcp.Readers, maxBytes int) *mcpTestEn
 	env.mcpSvc = mcpSvc
 
 	// 创建管理员与查看者账号
-	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatalf("find users collection: %v", err)
 	}
@@ -301,7 +301,7 @@ func TestMCPTokenLifecycleAuthAndCategoryFiltering(t *testing.T) {
 	}
 
 	// 4. 数据库仅存 SHA-256 哈希，列表接口永不返回明文与 token_hash
-	dbRec, err := env.app.FindRecordById(migrations.CollectionMCPTokens, created.Token.ID)
+	dbRec, err := env.app.FindRecordById(collections.CollectionMCPTokens, created.Token.ID)
 	if err != nil {
 		t.Fatalf("find db mcp_token: %v", err)
 	}

@@ -21,6 +21,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
@@ -30,7 +31,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
@@ -1054,7 +1054,7 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 		if n := countManagedOwnerEntries(t, env, inst.ID, owner); n != 0 {
 			t.Fatalf("B3: resurrected %d managed entries for deleted owner %s", n, owner)
 		}
-		if _, err := env.app.FindRecordById(migrations.CollectionFRPServers, srv.ID); err == nil {
+		if _, err := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID); err == nil {
 			t.Fatalf("B3: deleted server record resurrected")
 		}
 	})

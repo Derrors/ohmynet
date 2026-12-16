@@ -17,8 +17,8 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -469,7 +469,7 @@ func TestLoginLockoutExpiryAndLogoutRevokesToken(t *testing.T) {
 func TestRoleRBACFailClosedAndRejectsSuperuserOnBusinessAPI(t *testing.T) {
 	app, _, _, mux, _ := setupAuthTestEnv(t, nil)
 
-	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatal(err)
 	}

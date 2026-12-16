@@ -6,8 +6,8 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -48,7 +48,7 @@ func (s *Service) CreateVisitor(ctx context.Context, actor, ip, serverID string,
 		return nil, err
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPVisitors)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPVisitors)
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +192,7 @@ func (s *Service) BatchSetVisitorsEnabled(ctx context.Context, actor, ip string,
 
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		for _, id := range ids {
-			rec, err := txApp.FindRecordById(migrations.CollectionFRPVisitors, id)
+			rec, err := txApp.FindRecordById(collections.CollectionFRPVisitors, id)
 			if err != nil {
 				return fmt.Errorf("%w: visitor %s", ErrNotFound, id)
 			}
@@ -312,7 +312,7 @@ func (s *Service) findVisitorRecord(id string) (*core.Record, error) {
 	if cleanID == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionFRPVisitors, cleanID)
+	rec, err := s.app.FindRecordById(collections.CollectionFRPVisitors, cleanID)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -320,7 +320,7 @@ func (s *Service) findVisitorRecord(id string) (*core.Record, error) {
 }
 
 func (s *Service) listVisitorRecords(serverID string) ([]*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPVisitors)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPVisitors)
 	if err != nil {
 		return nil, err
 	}
@@ -339,7 +339,7 @@ func ensureUniqueVisitorNameTx(txApp core.App, serverID, name, excludeID string)
 	if excludeID != "" {
 		exprs = append(exprs, dbx.Not(dbx.HashExp{"id": excludeID}))
 	}
-	recs, err := txApp.FindAllRecords(migrations.CollectionFRPVisitors, exprs...)
+	recs, err := txApp.FindAllRecords(collections.CollectionFRPVisitors, exprs...)
 	if err != nil {
 		return err
 	}

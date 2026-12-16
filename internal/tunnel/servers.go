@@ -6,8 +6,8 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -19,7 +19,7 @@ import (
 
 // ListServers 返回所有 frp 服务器及其代理/访问者计数。
 func (s *Service) ListServers(_ context.Context) ([]ServerDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +77,7 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 	}
 	norm.AgentID = in.AgentID
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		unlockLink()
 		return nil, err
@@ -243,7 +243,7 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 				// 若开启了 auto_start 且此前处于运行或受监管状态，仅停止当前旧实例并保留后台监管继续重试。
 				u2 := s.lockServer(rec.Id)
 				var dropped []string
-				if cur, cerr := s.app.FindRecordById(migrations.CollectionFRPServers, rec.Id); cerr == nil && strings.EqualFold(strings.TrimSpace(cur.GetString("server_addr")), norm.ServerAddr) {
+				if cur, cerr := s.app.FindRecordById(collections.CollectionFRPServers, rec.Id); cerr == nil && strings.EqualFold(strings.TrimSpace(cur.GetString("server_addr")), norm.ServerAddr) {
 					dropped = s.syncServerTUNExcludeOwnedLocked(ctx, rec.Id, cur.GetString("name"), norm.ServerAddr, false, nil, prevIPs)
 				}
 				u2()
@@ -253,7 +253,7 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 				if autoStart && (wasRunning || wasSupervised) {
 					_ = s.engine.StopInstance(rec.Id)
 					u3 := s.lockServer(rec.Id)
-					if cur, cerr := s.app.FindRecordById(migrations.CollectionFRPServers, rec.Id); cerr == nil &&
+					if cur, cerr := s.app.FindRecordById(collections.CollectionFRPServers, rec.Id); cerr == nil &&
 						strings.EqualFold(strings.TrimSpace(cur.GetString("server_addr")), norm.ServerAddr) &&
 						!s.engine.IsRunning(rec.Id) {
 						s.OnServerState(rec.Id, frpengine.ServerStateError, "", resErr.Error())
@@ -691,7 +691,7 @@ func (s *Service) findServerRecord(id string) (*core.Record, error) {
 	if cleanID == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionFRPServers, cleanID)
+	rec, err := s.app.FindRecordById(collections.CollectionFRPServers, cleanID)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -703,7 +703,7 @@ func (s *Service) ensureUniqueServerName(name, excludeID string) error {
 	if excludeID != "" {
 		exprs = append(exprs, dbx.Not(dbx.HashExp{"id": excludeID}))
 	}
-	recs, err := s.app.FindAllRecords(migrations.CollectionFRPServers, exprs...)
+	recs, err := s.app.FindAllRecords(collections.CollectionFRPServers, exprs...)
 	if err != nil {
 		return err
 	}

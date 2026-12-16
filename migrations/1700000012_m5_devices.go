@@ -2,6 +2,7 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"strings"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -10,34 +11,27 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
 )
 
-const (
-	// CollectionDeviceObservations 存储各发现来源（neighbor/mdns/ssdp/traffic）的原始设备观测记录（M5 §2）。
-	CollectionDeviceObservations = "device_observations"
-	// CollectionDeviceIgnoredMACs 存储用户已忽略的 MAC 列表，后续发现不再自动创建待确认设备（M5 D3 / §2）。
-	CollectionDeviceIgnoredMACs = "device_ignored_macs"
-)
-
 func init() {
 	m.Register(upM5Devices, downM5Devices)
 }
 
 func upM5Devices(app core.App) error {
 	if err := upgradeDevicesForM5(app); err != nil {
-		return fmt.Errorf("upgrade %s collection for M5: %w", CollectionDevices, err)
+		return fmt.Errorf("upgrade %s collection for M5: %w", collections.CollectionDevices, err)
 	}
 	if err := createDeviceObservationsCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionDeviceObservations, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionDeviceObservations, err)
 	}
 	if err := createDeviceIgnoredMACsCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionDeviceIgnoredMACs, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionDeviceIgnoredMACs, err)
 	}
 	return nil
 }
 
 func downM5Devices(app core.App) error {
 	for _, name := range []string{
-		CollectionDeviceIgnoredMACs,
-		CollectionDeviceObservations,
+		collections.CollectionDeviceIgnoredMACs,
+		collections.CollectionDeviceObservations,
 	} {
 		col, err := app.FindCollectionByNameOrId(name)
 		if err != nil {
@@ -48,7 +42,7 @@ func downM5Devices(app core.App) error {
 		}
 	}
 
-	if col, err := app.FindCollectionByNameOrId(CollectionDevices); err == nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionDevices); err == nil {
 		for _, fieldName := range []string{
 			"source",
 			"confirmed",
@@ -73,7 +67,7 @@ func downM5Devices(app core.App) error {
 		}
 		col.Indexes = kept
 		if err := app.Save(col); err != nil {
-			return fmt.Errorf("downgrade %s collection: %w", CollectionDevices, err)
+			return fmt.Errorf("downgrade %s collection: %w", collections.CollectionDevices, err)
 		}
 	}
 
@@ -81,7 +75,7 @@ func downM5Devices(app core.App) error {
 }
 
 func upgradeDevicesForM5(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionDevices)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		return err
 	}
@@ -202,11 +196,11 @@ func upgradeDevicesForM5(app core.App) error {
 }
 
 func createDeviceObservationsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionDeviceObservations); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionDeviceObservations); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionDeviceObservations)
+	col := core.NewBaseCollection(collections.CollectionDeviceObservations)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -266,11 +260,11 @@ func createDeviceObservationsCollection(app core.App) error {
 }
 
 func createDeviceIgnoredMACsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionDeviceIgnoredMACs); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionDeviceIgnoredMACs); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionDeviceIgnoredMACs)
+	col := core.NewBaseCollection(collections.CollectionDeviceIgnoredMACs)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil

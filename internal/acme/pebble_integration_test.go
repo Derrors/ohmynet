@@ -16,11 +16,11 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/acme"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
@@ -139,7 +139,7 @@ func TestPebbleDNS01ZeroLegoDNSQueries(t *testing.T) {
 	})
 
 	// 创建 fake DNS 服务商记录
-	dnsCol, err := app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	dnsCol, err := app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +232,7 @@ func TestPebbleDNS01ZeroLegoDNSQueries(t *testing.T) {
 	}
 
 	// 验证 pending TXT 已清空
-	pendingCol, _ := app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	pendingCol, _ := app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	var remaining []*core.Record
 	_ = app.RecordQuery(pendingCol).All(&remaining)
 	if len(remaining) != 0 {

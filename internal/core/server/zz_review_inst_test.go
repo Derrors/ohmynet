@@ -5,10 +5,10 @@ import (
 	"os"
 	"testing"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/proxy"
-	"github.com/Derrors/ohmynet/migrations"
 )
 
 // 审阅探针：经 mihomo 实例 API 绕过 auto_apply_subscriptions 需要 full 的约束；改 config_path 后仍保持 full。
@@ -19,7 +19,7 @@ func TestZZReviewInstanceUpdateBypass(t *testing.T) {
 	_, err := e.svcs.Mihomo.UpdateInstance(e.ctx, "admin1", "192.0.2.1", e.instID, mihomo.InstanceInput{
 		Name: "zz", ManageConfig: &f, AutoApplySubscriptions: &tr,
 	})
-	r, _ := e.app.FindRecordById(migrations.CollectionMihomoInstances, e.instID)
+	r, _ := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
 	t.Logf("err=%v manage_config=%v proxy_mode=%q auto_apply_subscriptions=%v", err, r.GetBool("manage_config"), r.GetString("proxy_mode"), r.GetBool("auto_apply_subscriptions"))
 	if err == nil && r.GetBool("auto_apply_subscriptions") && r.GetString("proxy_mode") != "full" {
 		t.Errorf("invariant broken: auto_apply_subscriptions=true while proxy_mode=%q", r.GetString("proxy_mode"))
@@ -34,7 +34,7 @@ func TestZZReviewConfigPathChangeKeepsFull(t *testing.T) {
 	_, err := e.svcs.Mihomo.UpdateInstance(e.ctx, "admin1", "192.0.2.1", e.instID, mihomo.InstanceInput{
 		Name: "zz", ConfigPath: mihomo.OptionalString{Set: true, Value: newPath},
 	})
-	r, _ := e.app.FindRecordById(migrations.CollectionMihomoInstances, e.instID)
+	r, _ := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
 	t.Logf("err=%v proxy_mode after config_path change=%q", err, r.GetString("proxy_mode"))
 	if err != nil {
 		t.Fatalf("unexpected UpdateInstance error: %v", err)

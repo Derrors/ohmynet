@@ -10,13 +10,13 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/acme"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/tunnel"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -463,7 +463,7 @@ func (s *Service) ApplyOrphanCleanupPlan(ctx context.Context, actor, ip, planID 
 }
 
 func (s *Service) loadAllValidExposureOwners() (map[string]struct{}, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		return nil, err
 	}

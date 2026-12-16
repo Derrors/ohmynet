@@ -1,7 +1,7 @@
 package auth
 
 import (
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -20,7 +20,7 @@ func IsAdmin(e *core.RequestEvent) bool {
 	if e == nil || e.Auth == nil {
 		return false
 	}
-	if e.Auth.Collection().Name != migrations.CollectionUsers {
+	if e.Auth.Collection().Name != collections.CollectionUsers {
 		return false
 	}
 	return UserRole(e.Auth) == RoleAdmin

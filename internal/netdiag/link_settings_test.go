@@ -10,10 +10,10 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/router"
@@ -143,7 +143,7 @@ func TestLinkSettingsDefaultsValidationAndBackwardCompat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, _ := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	viewer := core.NewRecord(usersCol)
 	viewer.SetEmail("viewer@example.com")
 	viewer.SetPassword("StrongPassword123!")
@@ -205,7 +205,7 @@ func TestLinkSettingsDefaultsValidationAndBackwardCompat(t *testing.T) {
 	}
 
 	// 验证审计日志不记录 proxy_url 明文（包括端口号）。
-	auditCol, err := app.FindCollectionByNameOrId(migrations.CollectionAuditLogs)
+	auditCol, err := app.FindCollectionByNameOrId(collections.CollectionAuditLogs)
 	if err != nil {
 		t.Fatal(err)
 	}

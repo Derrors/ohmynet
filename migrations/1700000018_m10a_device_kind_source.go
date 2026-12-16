@@ -2,6 +2,7 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"strings"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -13,9 +14,9 @@ func init() {
 }
 
 func upDeviceKindAndNameSource(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionDevices)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
-		return fmt.Errorf("find %s: %w", CollectionDevices, err)
+		return fmt.Errorf("find %s: %w", collections.CollectionDevices, err)
 	}
 
 	changed := false
@@ -35,14 +36,14 @@ func upDeviceKindAndNameSource(app core.App) error {
 	}
 	if changed {
 		if err := app.Save(col); err != nil {
-			return fmt.Errorf("add kind_source and name_source fields to %s: %w", CollectionDevices, err)
+			return fmt.Errorf("add kind_source and name_source fields to %s: %w", collections.CollectionDevices, err)
 		}
 	}
 
 	// 回填存量设备来源标记：已确认设备统一标记 manual，未确认设备类型标记 auto，名称结合既有自动命名规则判定。
 	var recs []*core.Record
 	if err := app.RecordQuery(col).All(&recs); err != nil {
-		return fmt.Errorf("list %s for backfill: %w", CollectionDevices, err)
+		return fmt.Errorf("list %s for backfill: %w", collections.CollectionDevices, err)
 	}
 	for _, rec := range recs {
 		dirty := false
@@ -105,7 +106,7 @@ func isMigrationAutoPendingName(name, mac, hostname, model string) bool {
 }
 
 func downDeviceKindAndNameSource(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionDevices)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		return nil
 	}
@@ -118,7 +119,7 @@ func downDeviceKindAndNameSource(app core.App) error {
 	}
 	if changed {
 		if err := app.Save(col); err != nil {
-			return fmt.Errorf("remove kind_source and name_source fields from %s: %w", CollectionDevices, err)
+			return fmt.Errorf("remove kind_source and name_source fields from %s: %w", collections.CollectionDevices, err)
 		}
 	}
 	return nil

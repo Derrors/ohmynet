@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/exposure"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -179,7 +179,7 @@ func TestStartupRecoveryCompensatesOrReportsInterruptedJobs(t *testing.T) {
 	if rts, _ := env.ingressSvc.ListOwned(ctx, ownerNew); len(rts) != 1 {
 		t.Fatalf("expected 1 partial ingress route seeded, got %d", len(rts))
 	}
-	jobCol, _ := env.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
+	jobCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionExposureJobs)
 	crashJobNew := core.NewRecord(jobCol)
 	crashJobNew.Set("exposure", expNew.ID)
 	crashJobNew.Set("plan_id", prevNew.PlanID)
@@ -189,7 +189,7 @@ func TestStartupRecoveryCompensatesOrReportsInterruptedJobs(t *testing.T) {
 	if err := env.app.Save(crashJobNew); err != nil {
 		t.Fatal(err)
 	}
-	expNewRec, _ := env.app.FindRecordById(migrations.CollectionExposures, expNew.ID)
+	expNewRec, _ := env.app.FindRecordById(collections.CollectionExposures, expNew.ID)
 	expNewRec.Set("status", exposure.StatusApplying)
 	if err := env.app.Save(expNewRec); err != nil {
 		t.Fatal(err)
@@ -220,7 +220,7 @@ func TestStartupRecoveryCompensatesOrReportsInterruptedJobs(t *testing.T) {
 	if err := env.app.Save(crashJobLive); err != nil {
 		t.Fatal(err)
 	}
-	expLiveRec, _ := env.app.FindRecordById(migrations.CollectionExposures, expLive.ID)
+	expLiveRec, _ := env.app.FindRecordById(collections.CollectionExposures, expLive.ID)
 	expLiveRec.Set("status", exposure.StatusApplying)
 	if err := env.app.Save(expLiveRec); err != nil {
 		t.Fatal(err)
@@ -500,7 +500,7 @@ func TestStartupRecoveryTeardownTimeoutNeverRecreatesResourcesAndRetriesNextStar
 	}
 
 	// 模拟 delete 任务运行中进程崩溃：写入 running delete job 并将 Exposure 置为 applying。
-	jobCol, _ := env.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
+	jobCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionExposureJobs)
 	crashDelJob := core.NewRecord(jobCol)
 	crashDelJob.Set("exposure", exp.ID)
 	crashDelJob.Set("plan_id", "expp_del_crash")
@@ -510,7 +510,7 @@ func TestStartupRecoveryTeardownTimeoutNeverRecreatesResourcesAndRetriesNextStar
 	if err := env.app.Save(crashDelJob); err != nil {
 		t.Fatal(err)
 	}
-	expRec, _ := env.app.FindRecordById(migrations.CollectionExposures, exp.ID)
+	expRec, _ := env.app.FindRecordById(collections.CollectionExposures, exp.ID)
 	expRec.Set("status", exposure.StatusApplying)
 	if err := env.app.Save(expRec); err != nil {
 		t.Fatal(err)
@@ -641,7 +641,7 @@ func TestStartupRecoveryNonBlockingAllowsHTTPRequestsAndSharesExposureLock(t *te
 	}
 
 	// 模拟 disable 崩溃遗留。
-	jobCol, _ := env.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
+	jobCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionExposureJobs)
 	crashDisJob := core.NewRecord(jobCol)
 	crashDisJob.Set("exposure", exp.ID)
 	crashDisJob.Set("plan_id", "expp_dis_async")
@@ -651,7 +651,7 @@ func TestStartupRecoveryNonBlockingAllowsHTTPRequestsAndSharesExposureLock(t *te
 	if err := env.app.Save(crashDisJob); err != nil {
 		t.Fatal(err)
 	}
-	expRec, _ := env.app.FindRecordById(migrations.CollectionExposures, exp.ID)
+	expRec, _ := env.app.FindRecordById(collections.CollectionExposures, exp.ID)
 	expRec.Set("status", exposure.StatusApplying)
 	if err := env.app.Save(expRec); err != nil {
 		t.Fatal(err)
@@ -896,7 +896,7 @@ func TestStaleInterruptedStateClearedOnNewApplyAndFinishedJobsNeverOverwritten(t
 
 	// 额外防御验证：即使历史遗留库中 status_detail 仍残留旧 recovery_state=interrupted，
 	// 只要最新业务任务是非中断态的已结束任务，重启时也只清理旧标记而不改写该任务。
-	expRecStale, err := env.app.FindRecordById(migrations.CollectionExposures, exp.ID)
+	expRecStale, err := env.app.FindRecordById(collections.CollectionExposures, exp.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1183,7 +1183,7 @@ func TestStartupRecoveryJobSaveFailureLogsWarning(t *testing.T) {
 	}
 
 	// 将暴露记录置为残留的 applying 状态，使启动恢复触发 recordStartupRecoveryJob。
-	rec, err := env.app.FindRecordById(migrations.CollectionExposures, exp.ID)
+	rec, err := env.app.FindRecordById(collections.CollectionExposures, exp.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1194,7 +1194,7 @@ func TestStartupRecoveryJobSaveFailureLogsWarning(t *testing.T) {
 
 	// 拦截 startup_recovery 任务落库并返回错误。
 	const injectedErr = "injected startup recovery job save failure"
-	env.app.OnRecordValidate(migrations.CollectionExposureJobs).BindFunc(func(e *core.RecordEvent) error {
+	env.app.OnRecordValidate(collections.CollectionExposureJobs).BindFunc(func(e *core.RecordEvent) error {
 		if e.Record != nil && e.Record.GetString("action") == exposure.PlanActionStartupRecovery {
 			return errors.New(injectedErr)
 		}

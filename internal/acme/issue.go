@@ -13,12 +13,12 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -384,7 +384,7 @@ func (s *Service) CleanupStalePendingTXT(ctx context.Context) int {
 }
 
 func (s *Service) cleanupPendingTXTBefore(ctx context.Context, cutoff time.Time) int {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	if err != nil {
 		return 0
 	}
@@ -441,7 +441,7 @@ func (s *Service) cleanupPendingTXTForCert(ctx context.Context, certID string) i
 	if certID == "" {
 		return 0
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	if err != nil {
 		return 0
 	}

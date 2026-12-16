@@ -11,11 +11,11 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -204,7 +204,7 @@ func TestReviewDeleteDeviceLeavesDeviceSecret(t *testing.T) {
 	if err := svc.Delete(ctx, "admin1", "192.0.2.1", id); err != nil {
 		t.Fatal(err)
 	}
-	col, _ := env.app.FindCollectionByNameOrId(migrations.CollectionSecrets)
+	col, _ := env.app.FindCollectionByNameOrId(collections.CollectionSecrets)
 	var recs []*core.Record
 	_ = env.app.RecordQuery(col).All(&recs)
 	for _, r := range recs {

@@ -14,13 +14,13 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -151,7 +151,7 @@ func setupProxyManagedTestEnv(t *testing.T, ctrlHandler http.Handler) (*core.Bas
 		t.Fatal(err)
 	}
 
-	instCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, _ := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	inst := core.NewRecord(instCol)
 	inst.Set("name", "test-mihomo")
 	inst.Set("controller_url", srv.URL)
@@ -250,7 +250,7 @@ func TestProxyFullMultiFileOrderFsyncObsoleteCleanupAndRollbackFaults(t *testing
 		t.Fatal(err)
 	}
 	// 登记上次由 ohmynet 写入的托管清单（仅包含 obsolete.yaml 和 src1.yaml，不含 user-custom.yaml）。
-	if instSeed, err := app.FindRecordById(migrations.CollectionMihomoInstances, instID); err == nil {
+	if instSeed, err := app.FindRecordById(collections.CollectionMihomoInstances, instID); err == nil {
 		instSeed.Set("last_proxy_apply_state", managed.ProxyApplyState{
 			ManagedProviderFiles: []string{"obsolete.yaml", "src1.yaml"},
 			ProviderNodeCounts:   map[string]int{"obsolete.yaml": 1, "src1.yaml": 1},
@@ -323,7 +323,7 @@ func TestProxyFullMultiFileOrderFsyncObsoleteCleanupAndRollbackFaults(t *testing
 	}
 
 	// 核对 last_proxy_apply_sha256 已更新。
-	instRec, _ := app.FindRecordById(migrations.CollectionMihomoInstances, instID)
+	instRec, _ := app.FindRecordById(collections.CollectionMihomoInstances, instID)
 	if instRec.GetString("last_proxy_apply_sha256") != managed.SHA256Hex(newCfg) {
 		t.Fatalf("expected last_proxy_apply_sha256 updated")
 	}

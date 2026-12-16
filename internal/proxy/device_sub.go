@@ -19,9 +19,9 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -422,7 +422,7 @@ func (s *Service) ListDeviceSubscriptions(ctx context.Context, instanceID string
 	if err != nil {
 		return nil, err
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyDeviceSubscriptions)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyDeviceSubscriptions)
 	if err != nil {
 		return nil, err
 	}
@@ -465,7 +465,7 @@ func (s *Service) ListDeviceSubscriptionsByDevice(_ context.Context, deviceID st
 	if devID == "" {
 		return nil, fmt.Errorf("%w: device id is required", ErrInvalidInput)
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyDeviceSubscriptions)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyDeviceSubscriptions)
 	if err != nil {
 		return nil, err
 	}
@@ -519,7 +519,7 @@ func (s *Service) CreateDeviceSubscription(ctx context.Context, actor, ip, insta
 		}
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyDeviceSubscriptions)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyDeviceSubscriptions)
 	if err != nil {
 		return nil, err
 	}
@@ -618,18 +618,18 @@ func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID
 		finalEn    bool
 	)
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
-		rec, fErr := txApp.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, cleanID)
+		rec, fErr := txApp.FindRecordById(collections.CollectionProxyDeviceSubscriptions, cleanID)
 		if fErr != nil {
 			return ErrNotFound
 		}
-		instRec, iErr := txApp.FindRecordById(migrations.CollectionMihomoInstances, rec.GetString("instance"))
+		instRec, iErr := txApp.FindRecordById(collections.CollectionMihomoInstances, rec.GetString("instance"))
 		if iErr != nil {
 			return ErrNotFound
 		}
 		instID = instRec.Id
 		instName = instRec.GetString("name")
 
-		col, cErr := txApp.FindCollectionByNameOrId(migrations.CollectionProxyDeviceSubscriptions)
+		col, cErr := txApp.FindCollectionByNameOrId(collections.CollectionProxyDeviceSubscriptions)
 		if cErr != nil {
 			return cErr
 		}
@@ -692,7 +692,7 @@ func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID
 		if affected, rErr := res.RowsAffected(); rErr != nil || affected == 0 {
 			return ErrNotFound
 		}
-		fresh, rErr := txApp.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, rec.Id)
+		fresh, rErr := txApp.FindRecordById(collections.CollectionProxyDeviceSubscriptions, rec.Id)
 		if rErr != nil {
 			return rErr
 		}
@@ -726,7 +726,7 @@ func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID
 
 // DeleteDeviceSubscription 删除按设备订阅（立即失效，旧 token 返回 404，§3.5）。
 func (s *Service) DeleteDeviceSubscription(ctx context.Context, actor, ip, subID string) error {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, strings.TrimSpace(subID))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, strings.TrimSpace(subID))
 	if err != nil {
 		return ErrNotFound
 	}
@@ -757,7 +757,7 @@ func (s *Service) DeleteDeviceSubscription(ctx context.Context, actor, ip, subID
 // 注意：本操作走定向 SQL UPDATE，不触发 PocketBase OnRecordUpdate 钩子与 realtime 事件。
 func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID string) (*DeviceSubscriptionWithTokenDTO, error) {
 	cleanID := strings.TrimSpace(subID)
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, cleanID)
+	rec, err := s.app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, cleanID)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -791,7 +791,7 @@ func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID
 	if affected, rErr := res.RowsAffected(); rErr != nil || affected == 0 {
 		return nil, ErrNotFound
 	}
-	fresh, err := s.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, rec.Id)
+	fresh, err := s.app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, rec.Id)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -817,7 +817,7 @@ func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID
 
 // PreviewDeviceSubscription 生成按设备订阅的脱敏预览与全部 D5/§3.3/A3 告警（§5 / A3）。
 func (s *Service) PreviewDeviceSubscription(ctx context.Context, subID string, override *DeviceSubscriptionPreviewInput) (*DeviceSubscriptionPreviewResponse, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, strings.TrimSpace(subID))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, strings.TrimSpace(subID))
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -984,7 +984,7 @@ func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyDeviceSubscriptions)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyDeviceSubscriptions)
 	if err != nil {
 		fail()
 		return

@@ -2,15 +2,11 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	m "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
-)
-
-const (
-	// CollectionDevices 存储家庭网络设备清单（M2b 起手动维护 IP→设备名，结构与 M5 对齐）。
-	CollectionDevices = "devices"
 )
 
 func init() {
@@ -22,22 +18,22 @@ func upM2bDevices(app core.App) error {
 }
 
 func downM2bDevices(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionDevices)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		return nil
 	}
 	if err := app.Delete(col); err != nil {
-		return fmt.Errorf("delete collection %s: %w", CollectionDevices, err)
+		return fmt.Errorf("delete collection %s: %w", collections.CollectionDevices, err)
 	}
 	return nil
 }
 
 func createDevicesCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionDevices); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionDevices); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionDevices)
+	col := core.NewBaseCollection(collections.CollectionDevices)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil

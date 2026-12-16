@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -24,7 +24,7 @@ func (s *Service) Confirm(ctx context.Context, actor, ip, id string, in ConfirmI
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	rec, err := s.app.FindRecordById(migrations.CollectionDevices, id)
+	rec, err := s.app.FindRecordById(collections.CollectionDevices, id)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -98,9 +98,9 @@ func (s *Service) MergeInto(ctx context.Context, actor, ip, sourceID, targetID s
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	devCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	devCol, err := s.app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDevices, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionDevices, err)
 	}
 	srcRec, err := s.app.FindRecordById(devCol, sourceID)
 	if err != nil {
@@ -272,7 +272,7 @@ func (s *Service) IgnoreDevice(ctx context.Context, actor, ip, id, note string) 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	rec, err := s.app.FindRecordById(migrations.CollectionDevices, id)
+	rec, err := s.app.FindRecordById(collections.CollectionDevices, id)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -284,9 +284,9 @@ func (s *Service) IgnoreDevice(ctx context.Context, actor, ip, id, note string) 
 		return nil, fmt.Errorf("%w: device has no MAC address to ignore", ErrInvalidInput)
 	}
 
-	ignCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDeviceIgnoredMACs)
+	ignCol, err := s.app.FindCollectionByNameOrId(collections.CollectionDeviceIgnoredMACs)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDeviceIgnoredMACs, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionDeviceIgnoredMACs, err)
 	}
 
 	var saved *core.Record
@@ -348,9 +348,9 @@ func (s *Service) IgnoreMAC(ctx context.Context, actor, ip string, in IgnoreMACI
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	ignCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDeviceIgnoredMACs)
+	ignCol, err := s.app.FindCollectionByNameOrId(collections.CollectionDeviceIgnoredMACs)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDeviceIgnoredMACs, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionDeviceIgnoredMACs, err)
 	}
 
 	var existing []*core.Record
@@ -372,7 +372,7 @@ func (s *Service) IgnoreMAC(ctx context.Context, actor, ip string, in IgnoreMACI
 		saved = rec
 
 		// S3：若已存在同 MAC 的待确认设备（confirmed=false），一并清理；绝不删除已确认设备。
-		if devCol, dErr := txApp.FindCollectionByNameOrId(migrations.CollectionDevices); dErr == nil {
+		if devCol, dErr := txApp.FindCollectionByNameOrId(collections.CollectionDevices); dErr == nil {
 			var pending []*core.Record
 			if qErr := txApp.RecordQuery(devCol).
 				Where(dbx.HashExp{"mac": mac, "confirmed": false}).
@@ -406,9 +406,9 @@ func (s *Service) IgnoreMAC(ctx context.Context, actor, ip string, in IgnoreMACI
 
 // ListIgnoredMACs 列出全部被忽略的 MAC。
 func (s *Service) ListIgnoredMACs(_ context.Context) ([]IgnoredMACDTO, error) {
-	ignCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDeviceIgnoredMACs)
+	ignCol, err := s.app.FindCollectionByNameOrId(collections.CollectionDeviceIgnoredMACs)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDeviceIgnoredMACs, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionDeviceIgnoredMACs, err)
 	}
 	var recs []*core.Record
 	if err := s.app.RecordQuery(ignCol).OrderBy("created DESC", "id DESC").All(&recs); err != nil {
@@ -430,7 +430,7 @@ func (s *Service) UnignoreMAC(ctx context.Context, actor, ip, id string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	rec, err := s.app.FindRecordById(migrations.CollectionDeviceIgnoredMACs, id)
+	rec, err := s.app.FindRecordById(collections.CollectionDeviceIgnoredMACs, id)
 	if err != nil {
 		return ErrNotFound
 	}

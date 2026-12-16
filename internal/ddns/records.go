@@ -8,12 +8,12 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -25,7 +25,7 @@ import (
 
 // ListRecords 列出全部 DDNS 记录及其同步状态。
 func (s *Service) ListRecords() ([]RecordDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDNSRecords)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDNSRecords)
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +42,7 @@ func (s *Service) ListRecords() ([]RecordDTO, error) {
 
 // GetRecord 返回单条 DDNS 记录详情。
 func (s *Service) GetRecord(id string) (*RecordDTO, error) {
-	r, err := s.app.FindRecordById(migrations.CollectionDNSRecords, id)
+	r, err := s.app.FindRecordById(collections.CollectionDNSRecords, id)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -52,7 +52,7 @@ func (s *Service) GetRecord(id string) (*RecordDTO, error) {
 
 // SetRecordEnabled 仅修改记录的 enabled 开关（不触碰远端 DNS 记录）；拒绝操作 owned_by 非空的记录（M3d D4）。
 func (s *Service) SetRecordEnabled(ctx context.Context, actor, ip, id string, enabled bool) (*RecordDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionDNSRecords, id)
+	rec, err := s.app.FindRecordById(collections.CollectionDNSRecords, id)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -135,7 +135,7 @@ func (s *Service) PreviewCreatePlan(ctx context.Context, actor string, in Record
 // PreviewRecordPlan 为已有 DDNS 记录生成 sync / update / delete 预览 Plan（不写本地库、不写远端）。
 // 拒绝操作 owned_by 非空的托管记录（M3d D4）。
 func (s *Service) PreviewRecordPlan(ctx context.Context, actor, recordID string, req RecordPlanRequest) (*PlanPreview, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionDNSRecords, recordID)
+	rec, err := s.app.FindRecordById(collections.CollectionDNSRecords, recordID)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -155,7 +155,7 @@ func (s *Service) PreviewRecordPlan(ctx context.Context, actor, recordID string,
 
 	// 删除预览
 	if action == PlanActionDelete {
-		provRec, err := s.app.FindRecordById(migrations.CollectionDNSProviders, rec.GetString("provider"))
+		provRec, err := s.app.FindRecordById(collections.CollectionDNSProviders, rec.GetString("provider"))
 		if err != nil {
 			return nil, fmt.Errorf("find provider: %w", err)
 		}
@@ -305,7 +305,7 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, planID string) (*App
 	// 持锁后先校验本地记录是否在预览后发生变更或被删除（S1：防止并发预览互相覆盖）。
 	var currentLocalRec *core.Record
 	if inspected.RecordID != "" {
-		rec, findErr := s.app.FindRecordById(migrations.CollectionDNSRecords, inspected.RecordID)
+		rec, findErr := s.app.FindRecordById(collections.CollectionDNSRecords, inspected.RecordID)
 		if findErr != nil {
 			return nil, ErrPlanLocalDrifted
 		}
@@ -448,7 +448,7 @@ func (s *Service) persistAfterApply(pending *PendingPlan) (*RecordDTO, string, e
 	nowStr := s.now().UTC().Format(time.RFC3339)
 	switch pending.Action {
 	case PlanActionDelete:
-		rec, err := s.app.FindRecordById(migrations.CollectionDNSRecords, pending.RecordID)
+		rec, err := s.app.FindRecordById(collections.CollectionDNSRecords, pending.RecordID)
 		if err != nil {
 			return nil, pending.RecordID, nil
 		}
@@ -458,7 +458,7 @@ func (s *Service) persistAfterApply(pending *PendingPlan) (*RecordDTO, string, e
 		return nil, pending.RecordID, nil
 
 	case PlanActionCreate:
-		col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDNSRecords)
+		col, err := s.app.FindCollectionByNameOrId(collections.CollectionDNSRecords)
 		if err != nil {
 			return nil, "", err
 		}
@@ -482,7 +482,7 @@ func (s *Service) persistAfterApply(pending *PendingPlan) (*RecordDTO, string, e
 		return &dto, "", nil
 
 	case PlanActionUpdate, PlanActionSync:
-		rec, err := s.app.FindRecordById(migrations.CollectionDNSRecords, pending.RecordID)
+		rec, err := s.app.FindRecordById(collections.CollectionDNSRecords, pending.RecordID)
 		if err != nil {
 			return nil, "", err
 		}
@@ -533,7 +533,7 @@ func (s *Service) validateRecordDraft(in RecordDraft, excludeRecordID string) (R
 		return RecordDraft{}, nil, ipsource.Config{}, fmt.Errorf("%w: provider and source are required", ErrInvalidInput)
 	}
 
-	provRec, err := s.app.FindRecordById(migrations.CollectionDNSProviders, provID)
+	provRec, err := s.app.FindRecordById(collections.CollectionDNSProviders, provID)
 	if err != nil {
 		return RecordDraft{}, nil, ipsource.Config{}, fmt.Errorf("%w: dns provider %q not found", ErrInvalidInput, provID)
 	}
@@ -542,7 +542,7 @@ func (s *Service) validateRecordDraft(in RecordDraft, excludeRecordID string) (R
 		return RecordDraft{}, nil, ipsource.Config{}, fmt.Errorf("%w: provider type %q is not enabled", ErrInvalidInput, provType)
 	}
 
-	srcRec, err := s.app.FindRecordById(migrations.CollectionIPSources, srcID)
+	srcRec, err := s.app.FindRecordById(collections.CollectionIPSources, srcID)
 	if err != nil {
 		return RecordDraft{}, nil, ipsource.Config{}, fmt.Errorf("%w: ip source %q not found", ErrInvalidInput, srcID)
 	}
@@ -579,7 +579,7 @@ func (s *Service) validateRecordDraft(in RecordDraft, excludeRecordID string) (R
 	proxied := in.Proxied && provType == provider.TypeCloudflare
 
 	// 校验 (provider, zone, name, type) 唯一性
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDNSRecords)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDNSRecords)
 	if err != nil {
 		return RecordDraft{}, nil, ipsource.Config{}, err
 	}
@@ -647,11 +647,11 @@ func (s *Service) enrichRecordDTO(r *core.Record) RecordDTO {
 		Created:     r.GetString("created"),
 		Updated:     r.GetString("updated"),
 	}
-	if prov, err := s.app.FindRecordById(migrations.CollectionDNSProviders, dto.Provider); err == nil {
+	if prov, err := s.app.FindRecordById(collections.CollectionDNSProviders, dto.Provider); err == nil {
 		dto.ProviderName = prov.GetString("name")
 		dto.ProviderType = prov.GetString("type")
 	}
-	if src, err := s.app.FindRecordById(migrations.CollectionIPSources, dto.Source); err == nil {
+	if src, err := s.app.FindRecordById(collections.CollectionIPSources, dto.Source); err == nil {
 		dto.SourceName = src.GetString("name")
 		dto.SourceKind = src.GetString("kind")
 	}

@@ -3,21 +3,11 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	m "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
-)
-
-const (
-	// CollectionUsers 是 PocketBase 内置用户认证集合名。
-	CollectionUsers = "users"
-	// CollectionSecrets 存储加密后的外部系统凭据。
-	CollectionSecrets = "secrets"
-	// CollectionAuditLogs 存储不可变审计日志。
-	CollectionAuditLogs = "audit_logs"
-	// CollectionSnapshots 存储模块配置快照。
-	CollectionSnapshots = "snapshots"
 )
 
 func init() {
@@ -41,7 +31,7 @@ func upInitialCollections(app core.App) error {
 }
 
 func downInitialCollections(app core.App) error {
-	for _, name := range []string{CollectionSnapshots, CollectionAuditLogs, CollectionSecrets} {
+	for _, name := range []string{collections.CollectionSnapshots, collections.CollectionAuditLogs, collections.CollectionSecrets} {
 		col, err := app.FindCollectionByNameOrId(name)
 		if err != nil {
 			continue
@@ -51,7 +41,7 @@ func downInitialCollections(app core.App) error {
 		}
 	}
 
-	users, err := app.FindCollectionByNameOrId(CollectionUsers)
+	users, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err == nil {
 		users.Fields.RemoveByName("role")
 		ownerRule := "id = @request.auth.id"
@@ -74,7 +64,7 @@ func downInitialCollections(app core.App) error {
 // - 关闭 PocketBase 原生 PasswordAuth 接口，使 /api/auth/login 成为唯一登录入口（减少攻击面）；
 // - 缩短 AuthToken 有效期至 24 小时（登出时会进一步轮换 tokenKey 立即吊销）。
 func configureUsersCollection(app core.App) error {
-	users, err := app.FindCollectionByNameOrId(CollectionUsers)
+	users, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		return err
 	}
@@ -100,11 +90,11 @@ func configureUsersCollection(app core.App) error {
 
 // createSecretsCollection 创建密钥库集合，全部 API 规则设为仅 superuser。
 func createSecretsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionSecrets); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionSecrets); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionSecrets)
+	col := core.NewBaseCollection(collections.CollectionSecrets)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -165,11 +155,11 @@ func createSecretsCollection(app core.App) error {
 
 // createAuditLogsCollection 创建审计日志集合，禁止通过集合 API 修改与删除。
 func createAuditLogsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionAuditLogs); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionAuditLogs); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionAuditLogs)
+	col := core.NewBaseCollection(collections.CollectionAuditLogs)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -223,11 +213,11 @@ func createAuditLogsCollection(app core.App) error {
 
 // createSnapshotsCollection 创建配置快照集合。
 func createSnapshotsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionSnapshots); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionSnapshots); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionSnapshots)
+	col := core.NewBaseCollection(collections.CollectionSnapshots)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil

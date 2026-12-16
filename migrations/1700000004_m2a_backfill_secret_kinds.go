@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"log/slog"
 	"sort"
 	"strings"
@@ -26,7 +27,7 @@ func init() {
 //   - 被 dns_providers.credential 引用的保留原非空值，空值写成该 provider 的 type（fake 或多类型冲突写成 "generic"）；
 //   - 若同一密钥被两个及以上模块同时引用，不修改其 kind，仅记录警告留给用户手工拆分处理。
 func upM2aBackfillSecretKinds(app core.App) error {
-	secretsCol, err := app.FindCollectionByNameOrId(CollectionSecrets)
+	secretsCol, err := app.FindCollectionByNameOrId(collections.CollectionSecrets)
 	if err != nil {
 		return nil
 	}
@@ -56,10 +57,10 @@ func upM2aBackfillSecretKinds(app core.App) error {
 	}
 
 	// 1. 收集 mihomo_instances.secret 引用
-	if mihomoCol, err := app.FindCollectionByNameOrId(CollectionMihomoInstances); err == nil {
+	if mihomoCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances); err == nil {
 		var recs []*core.Record
 		if err := app.RecordQuery(mihomoCol).All(&recs); err != nil {
-			return fmt.Errorf("query %s for secret kind backfill: %w", CollectionMihomoInstances, err)
+			return fmt.Errorf("query %s for secret kind backfill: %w", collections.CollectionMihomoInstances, err)
 		}
 		for _, r := range recs {
 			addRef(r.GetString("secret"), "mihomo", "")
@@ -85,10 +86,10 @@ func upM2aBackfillSecretKinds(app core.App) error {
 	}
 
 	// 3. 收集 dns_providers.credential 引用及其 provider type
-	if dnsCol, err := app.FindCollectionByNameOrId(CollectionDNSProviders); err == nil {
+	if dnsCol, err := app.FindCollectionByNameOrId(collections.CollectionDNSProviders); err == nil {
 		var recs []*core.Record
 		if err := app.RecordQuery(dnsCol).All(&recs); err != nil {
-			return fmt.Errorf("query %s for secret kind backfill: %w", CollectionDNSProviders, err)
+			return fmt.Errorf("query %s for secret kind backfill: %w", collections.CollectionDNSProviders, err)
 		}
 		for _, r := range recs {
 			addRef(r.GetString("credential"), "ddns", r.GetString("type"))
@@ -102,7 +103,7 @@ func upM2aBackfillSecretKinds(app core.App) error {
 	// 4. 遍历被引用密钥并按模块引用关系补写 kind
 	var allSecrets []*core.Record
 	if err := app.RecordQuery(secretsCol).All(&allSecrets); err != nil {
-		return fmt.Errorf("query %s for kind backfill: %w", CollectionSecrets, err)
+		return fmt.Errorf("query %s for kind backfill: %w", collections.CollectionSecrets, err)
 	}
 
 	for _, sec := range allSecrets {

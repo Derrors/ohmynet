@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -113,7 +113,7 @@ func (s *Service) Save(_ context.Context, in SaveInput) (*Snapshot, bool, error)
 	var created bool
 
 	err := s.app.RunInTransaction(func(txApp core.App) error {
-		col, err := txApp.FindCollectionByNameOrId(migrations.CollectionSnapshots)
+		col, err := txApp.FindCollectionByNameOrId(collections.CollectionSnapshots)
 		if err != nil {
 			return fmt.Errorf("find snapshots collection: %w", err)
 		}
@@ -186,7 +186,7 @@ func (s *Service) Get(_ context.Context, id string) (*Snapshot, error) {
 	if id == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionSnapshots, id)
+	rec, err := s.app.FindRecordById(collections.CollectionSnapshots, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -203,7 +203,7 @@ func (s *Service) GetDecrypted(_ context.Context, id string) (*Snapshot, string,
 	if id == "" {
 		return nil, "", ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionSnapshots, id)
+	rec, err := s.app.FindRecordById(collections.CollectionSnapshots, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, "", ErrNotFound
@@ -236,7 +236,7 @@ func (s *Service) DeleteByTarget(_ context.Context, module, target string) (int,
 
 	deleted := 0
 	err := s.app.RunInTransaction(func(txApp core.App) error {
-		col, err := txApp.FindCollectionByNameOrId(migrations.CollectionSnapshots)
+		col, err := txApp.FindCollectionByNameOrId(collections.CollectionSnapshots)
 		if err != nil {
 			return fmt.Errorf("find snapshots collection: %w", err)
 		}
@@ -262,7 +262,7 @@ func (s *Service) DeleteByTarget(_ context.Context, module, target string) (int,
 
 // List 按 target 查询全部历史快照（按最新在前排序；加密快照的 Content 始终为空）。
 func (s *Service) List(_ context.Context, target string) ([]Snapshot, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSnapshots)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionSnapshots)
 	if err != nil {
 		return nil, fmt.Errorf("find snapshots collection: %w", err)
 	}

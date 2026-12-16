@@ -2,28 +2,12 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	m "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
-)
-
-const (
-	// CollectionProxySources 存储代理节点来源（ohmynet 订阅 / 透传 http provider / 本地文件，M4a §2）。
-	CollectionProxySources = "proxy_sources"
-	// CollectionProxySnapshots 存储订阅抓取加密快照与解析元数据（M4a §2）。
-	CollectionProxySnapshots = "proxy_snapshots"
-	// CollectionProxyNodesManual 存储用户手动维护的顶层 proxies 加密定义（M4a §2）。
-	CollectionProxyNodesManual = "proxy_nodes_manual"
-	// CollectionProxyGroups 存储策略组配置（M4a §2）。
-	CollectionProxyGroups = "proxy_groups"
-	// CollectionProxyRuleProviders 存储透传的 rule-providers 配置（M4a §2）。
-	CollectionProxyRuleProviders = "proxy_rule_providers"
-	// CollectionProxyRules 存储有序规则文本（不含托管块 rule_direct，M4a §2）。
-	CollectionProxyRules = "proxy_rules"
-	// CollectionProxyImports 存储导入现有配置的基线记录与往返比较报告（M4a §2）。
-	CollectionProxyImports = "proxy_imports"
 )
 
 func init() {
@@ -32,41 +16,41 @@ func init() {
 
 func upM4aProxyCollections(app core.App) error {
 	if err := upgradeMihomoInstancesForProxy(app); err != nil {
-		return fmt.Errorf("upgrade %s collection for proxy: %w", CollectionMihomoInstances, err)
+		return fmt.Errorf("upgrade %s collection for proxy: %w", collections.CollectionMihomoInstances, err)
 	}
 	if err := createProxySourcesCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionProxySources, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionProxySources, err)
 	}
 	if err := createProxySnapshotsCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionProxySnapshots, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionProxySnapshots, err)
 	}
 	if err := createProxyNodesManualCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionProxyNodesManual, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionProxyNodesManual, err)
 	}
 	if err := createProxyGroupsCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionProxyGroups, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionProxyGroups, err)
 	}
 	if err := createProxyRuleProvidersCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionProxyRuleProviders, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionProxyRuleProviders, err)
 	}
 	if err := createProxyRulesCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionProxyRules, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionProxyRules, err)
 	}
 	if err := createProxyImportsCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionProxyImports, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionProxyImports, err)
 	}
 	return nil
 }
 
 func downM4aProxyCollections(app core.App) error {
 	for _, name := range []string{
-		CollectionProxyImports,
-		CollectionProxyRules,
-		CollectionProxyRuleProviders,
-		CollectionProxyGroups,
-		CollectionProxyNodesManual,
-		CollectionProxySnapshots,
-		CollectionProxySources,
+		collections.CollectionProxyImports,
+		collections.CollectionProxyRules,
+		collections.CollectionProxyRuleProviders,
+		collections.CollectionProxyGroups,
+		collections.CollectionProxyNodesManual,
+		collections.CollectionProxySnapshots,
+		collections.CollectionProxySources,
 	} {
 		col, err := app.FindCollectionByNameOrId(name)
 		if err != nil {
@@ -77,18 +61,18 @@ func downM4aProxyCollections(app core.App) error {
 		}
 	}
 
-	if col, err := app.FindCollectionByNameOrId(CollectionMihomoInstances); err == nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances); err == nil {
 		col.Fields.RemoveByName("proxy_mode")
 		col.Fields.RemoveByName("auto_apply_subscriptions")
 		col.Fields.RemoveByName("last_proxy_apply_sha256")
 		col.Fields.RemoveByName("last_proxy_apply_state")
 		if err := app.Save(col); err != nil {
-			return fmt.Errorf("downgrade %s: %w", CollectionMihomoInstances, err)
+			return fmt.Errorf("downgrade %s: %w", collections.CollectionMihomoInstances, err)
 		}
 	}
 
 	// S4：回滚 M4a 迁移时同步清理不再被任何模块使用的 kind="proxy" 孤儿密钥。
-	if secCol, err := app.FindCollectionByNameOrId(CollectionSecrets); err == nil {
+	if secCol, err := app.FindCollectionByNameOrId(collections.CollectionSecrets); err == nil {
 		var proxySecs []*core.Record
 		if err := app.RecordQuery(secCol).
 			Where(dbx.HashExp{"kind": "proxy"}).
@@ -102,7 +86,7 @@ func downM4aProxyCollections(app core.App) error {
 }
 
 func upgradeMihomoInstancesForProxy(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionMihomoInstances)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return err
 	}
@@ -144,10 +128,10 @@ func upgradeMihomoInstancesForProxy(app core.App) error {
 }
 
 func createProxySourcesCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionProxySources); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionProxySources); err == nil {
 		return nil
 	}
-	col := core.NewBaseCollection(CollectionProxySources)
+	col := core.NewBaseCollection(collections.CollectionProxySources)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -189,10 +173,10 @@ func createProxySourcesCollection(app core.App) error {
 }
 
 func createProxySnapshotsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionProxySnapshots); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionProxySnapshots); err == nil {
 		return nil
 	}
-	col := core.NewBaseCollection(CollectionProxySnapshots)
+	col := core.NewBaseCollection(collections.CollectionProxySnapshots)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -220,10 +204,10 @@ func createProxySnapshotsCollection(app core.App) error {
 }
 
 func createProxyNodesManualCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionProxyNodesManual); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionProxyNodesManual); err == nil {
 		return nil
 	}
-	col := core.NewBaseCollection(CollectionProxyNodesManual)
+	col := core.NewBaseCollection(collections.CollectionProxyNodesManual)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -249,10 +233,10 @@ func createProxyNodesManualCollection(app core.App) error {
 }
 
 func createProxyGroupsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionProxyGroups); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionProxyGroups); err == nil {
 		return nil
 	}
-	col := core.NewBaseCollection(CollectionProxyGroups)
+	col := core.NewBaseCollection(collections.CollectionProxyGroups)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -280,10 +264,10 @@ func createProxyGroupsCollection(app core.App) error {
 }
 
 func createProxyRuleProvidersCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionProxyRuleProviders); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionProxyRuleProviders); err == nil {
 		return nil
 	}
-	col := core.NewBaseCollection(CollectionProxyRuleProviders)
+	col := core.NewBaseCollection(collections.CollectionProxyRuleProviders)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -308,10 +292,10 @@ func createProxyRuleProvidersCollection(app core.App) error {
 }
 
 func createProxyRulesCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionProxyRules); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionProxyRules); err == nil {
 		return nil
 	}
-	col := core.NewBaseCollection(CollectionProxyRules)
+	col := core.NewBaseCollection(collections.CollectionProxyRules)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -334,10 +318,10 @@ func createProxyRulesCollection(app core.App) error {
 }
 
 func createProxyImportsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionProxyImports); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionProxyImports); err == nil {
 		return nil
 	}
-	col := core.NewBaseCollection(CollectionProxyImports)
+	col := core.NewBaseCollection(collections.CollectionProxyImports)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil

@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -61,7 +61,7 @@ func (s *Service) CheckAgentReferences(_ context.Context, agentID string) ([]str
 	if cleanID == "" {
 		return nil, nil
 	}
-	recs, err := s.app.FindAllRecords(migrations.CollectionFRPServers, dbx.HashExp{"agent": cleanID})
+	recs, err := s.app.FindAllRecords(collections.CollectionFRPServers, dbx.HashExp{"agent": cleanID})
 	if err != nil {
 		return nil, err
 	}
@@ -75,9 +75,9 @@ func (s *Service) CheckAgentReferences(_ context.Context, agentID string) ([]str
 // ListServerStatuses 只读返回所有 FrpServer 的当前状态、脱敏后的 last_error 与最近一次状态变化时间（M6a D10 / §6）。
 // 该方法不建立任何网络连接，也不触发 frpc 启动或重载。
 func (s *Service) ListServerStatuses(_ context.Context) ([]ServerStatusSummary, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionFRPServers, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionFRPServers, err)
 	}
 	var srvs []*core.Record
 	if err := s.app.RecordQuery(col).OrderBy("name ASC", "id ASC").All(&srvs); err != nil {
@@ -121,7 +121,7 @@ func (s *Service) ListServerStatuses(_ context.Context) ([]ServerStatusSummary, 
 
 // ListAgentTCPProxyTargets 列出所有关联 VPS agent 的启用 frp_server 上已启用的 TCP 代理端口，供 netdiag 执行 frps_port 探测（§4.2）。
 func (s *Service) ListAgentTCPProxyTargets(_ context.Context) ([]AgentTCPProxyTarget, error) {
-	srvs, err := s.app.FindAllRecords(migrations.CollectionFRPServers)
+	srvs, err := s.app.FindAllRecords(collections.CollectionFRPServers)
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +172,7 @@ func (s *Service) OnAgentFRPSConfigApplied(ctx context.Context, agentID string) 
 		s.logger.Warn("resolve linked agent frps config failed during hot-sync", "agent_id", cleanID, "error", err)
 		return
 	}
-	srvs, err := s.app.FindAllRecords(migrations.CollectionFRPServers, dbx.HashExp{"agent": cleanID})
+	srvs, err := s.app.FindAllRecords(collections.CollectionFRPServers, dbx.HashExp{"agent": cleanID})
 	if err != nil {
 		return
 	}

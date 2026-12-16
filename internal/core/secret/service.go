@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/settings"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -363,7 +363,7 @@ func (s *Service) verifyOrInitFingerprint() (bool, error) {
 
 	// 尚未持久化指纹：若已有存量密钥，先尝试解密一条验证主密钥一致性，
 	// 防止用错误主密钥覆盖写入指纹；若为空库则直接首次写入指纹。
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSecrets)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionSecrets)
 	if err != nil {
 		return false, fmt.Errorf("find secrets collection: %w", err)
 	}
@@ -390,7 +390,7 @@ func (s *Service) verifyOrInitFingerprint() (bool, error) {
 
 // List 返回所有密钥的元数据列表（按创建时间倒序），永不含明文或密文。
 func (s *Service) List(_ context.Context) ([]Metadata, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSecrets)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionSecrets)
 	if err != nil {
 		return nil, fmt.Errorf("find secrets collection: %w", err)
 	}
@@ -442,7 +442,7 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 		valueToStore = prepared
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSecrets)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionSecrets)
 	if err != nil {
 		return nil, fmt.Errorf("find secrets collection: %w", err)
 	}
@@ -710,7 +710,7 @@ func (s *Service) findByID(id string) (*core.Record, error) {
 	if id == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionSecrets, id)
+	rec, err := s.app.FindRecordById(collections.CollectionSecrets, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound

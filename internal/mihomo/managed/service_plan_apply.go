@@ -8,9 +8,9 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -436,7 +436,7 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	// B1：full 模式下若托管块写入前的哈希等于 last_proxy_apply_sha256，同步推进 last_proxy_apply_sha256 到写入后哈希，
 	// 防止后续 A5 rule_direct 与 D6 订阅自动应用将其误判为「外部修改」而永久卡死。
 	if isFullMode {
-		if freshInst, fErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id); fErr == nil {
+		if freshInst, fErr := s.app.FindRecordById(collections.CollectionMihomoInstances, inst.Id); fErr == nil {
 			if strings.TrimSpace(freshInst.GetString("last_proxy_apply_sha256")) == pending.beforeSHA256 {
 				freshInst.Set("last_proxy_apply_sha256", pending.afterSHA256)
 				if saveErr := s.app.Save(freshInst); saveErr != nil {

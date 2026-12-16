@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/coder/websocket"
@@ -50,7 +50,7 @@ func newConsoleServiceWithUserLookup(t *testing.T) (core.App, *proxy.Service, *s
 	if err != nil {
 		t.Fatalf("new secret service: %v", err)
 	}
-	instCol, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		t.Fatalf("find mihomo_instances: %v", err)
 	}
@@ -71,7 +71,7 @@ func newConsoleServiceWithUserLookup(t *testing.T) (core.App, *proxy.Service, *s
 		Audit:          auditSvc,
 		RuntimeConsole: stub,
 		UserLookup: func(userID string) (string, bool) {
-			rec, err := app.FindRecordById(migrations.CollectionUsers, userID)
+			rec, err := app.FindRecordById(collections.CollectionUsers, userID)
 			if err != nil || rec == nil {
 				return "", false
 			}
@@ -94,7 +94,7 @@ func TestConsoleLogsWSRevalidatesDeletedUserAfterAccept(t *testing.T) {
 		return []proxy.ConsoleLogEntry{{Seq: 1, Payload: "must-not-deliver"}}, &noopConsoleLogSub{ch: make(chan proxy.ConsoleLogEntry)}, nil
 	}
 
-	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatalf("find users collection: %v", err)
 	}

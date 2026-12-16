@@ -11,13 +11,13 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -248,7 +248,7 @@ func (s *Service) ExportEnabled() bool {
 // ListDeployableCertificates 返回所有 deploy_ingress=true 且 status ∈ {valid, pending, renewing} 的证书材料，
 // 供 Wave 3 桥接至 ingress.CertificateProvider，避免 ingress 直接查询 certificates 表。
 func (s *Service) ListDeployableCertificates(ctx context.Context) ([]DeployableCertPEM, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return nil, err
 	}
@@ -329,7 +329,7 @@ func (s *Service) getDNSProviderInfo(ctx context.Context, id string) (*DNSProvid
 		}
 		return info, nil
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionDNSProviders, cleanID)
+	rec, err := s.app.FindRecordById(collections.CollectionDNSProviders, cleanID)
 	if err != nil {
 		return nil, fmt.Errorf("%w: dns_provider %q not found", ErrInvalidInput, cleanID)
 	}
@@ -390,7 +390,7 @@ func (s *Service) FindDNSProviderReferences(_ context.Context, providerID string
 		return nil, nil
 	}
 	var refs []ProviderReference
-	if certCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates); err == nil {
+	if certCol, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates); err == nil {
 		var certs []*core.Record
 		if err := s.app.RecordQuery(certCol).Where(dbx.HashExp{"dns_provider": pid}).All(&certs); err != nil {
 			return nil, err
@@ -404,7 +404,7 @@ func (s *Service) FindDNSProviderReferences(_ context.Context, providerID string
 			})
 		}
 	}
-	if txtCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT); err == nil {
+	if txtCol, err := s.app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT); err == nil {
 		var txts []*core.Record
 		if err := s.app.RecordQuery(txtCol).Where(dbx.HashExp{"provider": pid}).All(&txts); err != nil {
 			return nil, err
@@ -428,7 +428,7 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 		return nil, nil
 	}
 	var refs []string
-	if accCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionACMEAccounts); err == nil {
+	if accCol, err := s.app.FindCollectionByNameOrId(collections.CollectionACMEAccounts); err == nil {
 		var accs []*core.Record
 		if err := s.app.RecordQuery(accCol).Where(dbx.HashExp{"key": sid}).All(&accs); err != nil {
 			return nil, err
@@ -437,7 +437,7 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 			refs = append(refs, fmt.Sprintf("acme_account:%s", a.Id))
 		}
 	}
-	if certCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates); err == nil {
+	if certCol, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates); err == nil {
 		var certs []*core.Record
 		if err := s.app.RecordQuery(certCol).Where(dbx.HashExp{"key": sid}).All(&certs); err != nil {
 			return nil, err
@@ -505,7 +505,7 @@ func (s *Service) loadDNSProviderInfoMap(ctx context.Context) map[string]dnsProv
 		}
 		return out
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		return out
 	}
@@ -530,7 +530,7 @@ func (s *Service) loadIngressHostnames(ctx context.Context) []string {
 		}
 		return hosts
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		return nil
 	}

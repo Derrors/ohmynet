@@ -7,12 +7,12 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/ingress"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -32,7 +32,7 @@ type resolvedFRPInfo struct {
 
 // ListExposures 列出全部 Exposure 及其派生只读字段与状态。
 func (s *Service) ListExposures(ctx context.Context) ([]ExposureDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +65,7 @@ func (s *Service) CreateExposure(ctx context.Context, actor, ip string, in Expos
 		s.svcRefMu.RUnlock()
 		return nil, err
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		s.svcRefMu.RUnlock()
 		return nil, err
@@ -275,7 +275,7 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 	}
 	out.hostname = hostname
 
-	expCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	expCol, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		return out, err
 	}
@@ -586,7 +586,7 @@ func (s *Service) resolveFRPInfoFromRecord(ctx context.Context, rec *core.Record
 }
 
 func (s *Service) findExposureRecord(id string) (*core.Record, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionExposures, strings.TrimSpace(id))
+	rec, err := s.app.FindRecordById(collections.CollectionExposures, strings.TrimSpace(id))
 	if err != nil {
 		return nil, ErrNotFound
 	}

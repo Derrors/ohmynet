@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ingress"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/coder/websocket"
@@ -167,7 +167,7 @@ func TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild(t *testing.T) {
 	ctx := context.Background()
 	en := true
 	// 1. Exposure 托管路由（direct + frp 公网）
-	col, err := env.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := env.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		t.Fatal(err)
 	}

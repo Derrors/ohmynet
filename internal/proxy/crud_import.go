@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -127,10 +127,10 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		// 清理该实例原有基线配置（保留历史 proxy_imports 记录以供追溯）
-		if srcCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxySources); err == nil {
+		if srcCol, err := txApp.FindCollectionByNameOrId(collections.CollectionProxySources); err == nil {
 			var oldSrcs []*core.Record
 			if err := txApp.RecordQuery(srcCol).Where(dbx.HashExp{"instance": inst.Id}).All(&oldSrcs); err == nil {
-				if snapCol, sErr := txApp.FindCollectionByNameOrId(migrations.CollectionProxySnapshots); sErr == nil {
+				if snapCol, sErr := txApp.FindCollectionByNameOrId(collections.CollectionProxySnapshots); sErr == nil {
 					for _, osr := range oldSrcs {
 						var oldSnaps []*core.Record
 						if err := txApp.RecordQuery(snapCol).Where(dbx.HashExp{"source": osr.Id}).All(&oldSnaps); err == nil {
@@ -150,10 +150,10 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 			}
 		}
 		for _, colName := range []string{
-			migrations.CollectionProxyRules,
-			migrations.CollectionProxyRuleProviders,
-			migrations.CollectionProxyGroups,
-			migrations.CollectionProxyNodesManual,
+			collections.CollectionProxyRules,
+			collections.CollectionProxyRuleProviders,
+			collections.CollectionProxyGroups,
+			collections.CollectionProxyNodesManual,
 		} {
 			col, err := txApp.FindCollectionByNameOrId(colName)
 			if err != nil {
@@ -171,7 +171,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		}
 
 		// 写入手动节点（加密）
-		mnCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxyNodesManual)
+		mnCol, err := txApp.FindCollectionByNameOrId(collections.CollectionProxyNodesManual)
 		if err != nil {
 			return err
 		}
@@ -199,11 +199,11 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		}
 
 		// 写入来源与 local_file 初始加密快照
-		srcCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxySources)
+		srcCol, err := txApp.FindCollectionByNameOrId(collections.CollectionProxySources)
 		if err != nil {
 			return err
 		}
-		snapCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxySnapshots)
+		snapCol, err := txApp.FindCollectionByNameOrId(collections.CollectionProxySnapshots)
 		if err != nil {
 			return err
 		}
@@ -257,7 +257,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		}
 
 		// 写入策略组
-		grpCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxyGroups)
+		grpCol, err := txApp.FindCollectionByNameOrId(collections.CollectionProxyGroups)
 		if err != nil {
 			return err
 		}
@@ -278,7 +278,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		}
 
 		// 写入 rule-providers
-		rpCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxyRuleProviders)
+		rpCol, err := txApp.FindCollectionByNameOrId(collections.CollectionProxyRuleProviders)
 		if err != nil {
 			return err
 		}
@@ -296,7 +296,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		}
 
 		// 写入规则
-		ruleCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxyRules)
+		ruleCol, err := txApp.FindCollectionByNameOrId(collections.CollectionProxyRules)
 		if err != nil {
 			return err
 		}
@@ -312,7 +312,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		}
 
 		// 保存导入时的键序与空键元数据到 mihomo_instances.proxy_import_layout（M4b §4 #1，纯结构不含凭据）。
-		if freshInst, findErr := txApp.FindRecordById(migrations.CollectionMihomoInstances, inst.Id); findErr == nil {
+		if freshInst, findErr := txApp.FindRecordById(collections.CollectionMihomoInstances, inst.Id); findErr == nil {
 			freshInst.Set("proxy_import_layout", bundle.Layout)
 			if saveErr := txApp.Save(freshInst); saveErr != nil {
 				return saveErr
@@ -320,7 +320,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		}
 
 		// 保存 proxy_imports 报告
-		impCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionProxyImports)
+		impCol, err := txApp.FindCollectionByNameOrId(collections.CollectionProxyImports)
 		if err != nil {
 			return err
 		}
@@ -426,7 +426,7 @@ func (s *Service) ListImports(_ context.Context, instanceID string) ([]ImportRec
 	if _, err := s.findInstance(instanceID); err != nil {
 		return nil, err
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyImports)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyImports)
 	if err != nil {
 		return nil, err
 	}
@@ -446,7 +446,7 @@ func (s *Service) ListImports(_ context.Context, instanceID string) ([]ImportRec
 }
 
 func (s *Service) latestImportRecord(instanceID string) (*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyImports)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyImports)
 	if err != nil {
 		return nil, err
 	}

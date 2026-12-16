@@ -2,17 +2,11 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	m "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
-)
-
-const (
-	// CollectionAgents 存储已配对 VPS ohmynet-agent 的连接信息、SPKI 指纹、密钥引用与运行状态（M3c §5.1）。
-	CollectionAgents = "agents"
-	// CollectionAgentFRPSConfigs 存储每个 agent 期望的 frps 白名单配置与版本信息（M3c §5.1）。
-	CollectionAgentFRPSConfigs = "agent_frps_configs"
 )
 
 func init() {
@@ -21,29 +15,29 @@ func init() {
 
 func upM3cAgentCollections(app core.App) error {
 	if err := createAgentsCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionAgents, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionAgents, err)
 	}
 	if err := createAgentFRPSConfigsCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionAgentFRPSConfigs, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionAgentFRPSConfigs, err)
 	}
 	if err := upgradeFRPServersForAgentLink(app); err != nil {
-		return fmt.Errorf("upgrade %s collection: %w", CollectionFRPServers, err)
+		return fmt.Errorf("upgrade %s collection: %w", collections.CollectionFRPServers, err)
 	}
 	return nil
 }
 
 func downM3cAgentCollections(app core.App) error {
-	if col, err := app.FindCollectionByNameOrId(CollectionFRPServers); err == nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionFRPServers); err == nil {
 		col.Fields.RemoveByName("agent")
 		col.RemoveIndex("idx_frp_servers_agent")
 		if err := app.Save(col); err != nil {
-			return fmt.Errorf("downgrade %s: %w", CollectionFRPServers, err)
+			return fmt.Errorf("downgrade %s: %w", collections.CollectionFRPServers, err)
 		}
 	}
 
 	for _, name := range []string{
-		CollectionAgentFRPSConfigs,
-		CollectionAgents,
+		collections.CollectionAgentFRPSConfigs,
+		collections.CollectionAgents,
 	} {
 		col, err := app.FindCollectionByNameOrId(name)
 		if err != nil {
@@ -57,11 +51,11 @@ func downM3cAgentCollections(app core.App) error {
 }
 
 func createAgentsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionAgents); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionAgents); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionAgents)
+	col := core.NewBaseCollection(collections.CollectionAgents)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -172,16 +166,16 @@ func createAgentsCollection(app core.App) error {
 }
 
 func createAgentFRPSConfigsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionAgentFRPSConfigs); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionAgentFRPSConfigs); err == nil {
 		return nil
 	}
 
-	agentsCol, err := app.FindCollectionByNameOrId(CollectionAgents)
+	agentsCol, err := app.FindCollectionByNameOrId(collections.CollectionAgents)
 	if err != nil {
-		return fmt.Errorf("find %s collection: %w", CollectionAgents, err)
+		return fmt.Errorf("find %s collection: %w", collections.CollectionAgents, err)
 	}
 
-	col := core.NewBaseCollection(CollectionAgentFRPSConfigs)
+	col := core.NewBaseCollection(collections.CollectionAgentFRPSConfigs)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -239,16 +233,16 @@ func createAgentFRPSConfigsCollection(app core.App) error {
 }
 
 func upgradeFRPServersForAgentLink(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionFRPServers)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return err
 	}
 	if col.Fields.GetByName("agent") != nil {
 		return nil
 	}
-	agentsCol, err := app.FindCollectionByNameOrId(CollectionAgents)
+	agentsCol, err := app.FindCollectionByNameOrId(collections.CollectionAgents)
 	if err != nil {
-		return fmt.Errorf("find %s collection: %w", CollectionAgents, err)
+		return fmt.Errorf("find %s collection: %w", collections.CollectionAgents, err)
 	}
 
 	col.Fields.Add(&core.RelationField{

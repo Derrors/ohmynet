@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -14,7 +14,7 @@ import (
 
 // ListServices 列出所有内网服务，附带关联设备名与引用 Exposure 数量（§2.1）。
 func (s *Service) ListServices(_ context.Context) ([]ServiceDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionServices)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionServices)
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +47,7 @@ func (s *Service) CreateService(ctx context.Context, actor, ip string, in Servic
 	if err != nil {
 		return nil, err
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionServices)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionServices)
 	if err != nil {
 		return nil, err
 	}
@@ -262,7 +262,7 @@ func (s *Service) validateServiceInput(in ServiceInput, excludeID string) (name,
 		return "", "", "", "", 0, false, "", fmt.Errorf("%w: service note exceeds 500 chars", ErrInvalidInput)
 	}
 
-	col, cErr := s.app.FindCollectionByNameOrId(migrations.CollectionServices)
+	col, cErr := s.app.FindCollectionByNameOrId(collections.CollectionServices)
 	if cErr != nil {
 		return "", "", "", "", 0, false, "", cErr
 	}
@@ -281,7 +281,7 @@ func (s *Service) validateServiceInput(in ServiceInput, excludeID string) (name,
 }
 
 func (s *Service) findServiceRecord(id string) (*core.Record, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionServices, strings.TrimSpace(id))
+	rec, err := s.app.FindRecordById(collections.CollectionServices, strings.TrimSpace(id))
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -289,7 +289,7 @@ func (s *Service) findServiceRecord(id string) (*core.Record, error) {
 }
 
 func (s *Service) findExposuresByService(serviceID string) ([]*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +317,7 @@ func (s *Service) loadDeviceNameMap() map[string]string {
 
 func (s *Service) loadServiceExposureCountMap() map[string]int {
 	out := make(map[string]int)
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		return out
 	}

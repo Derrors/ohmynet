@@ -2,15 +2,11 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	m "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
-)
-
-const (
-	// CollectionMihomoInstances 存储受管的 mihomo controller 实例元数据（secret 仅存 secrets 记录 ID）。
-	CollectionMihomoInstances = "mihomo_instances"
 )
 
 func init() {
@@ -22,22 +18,22 @@ func upM2aMihomoInstances(app core.App) error {
 }
 
 func downM2aMihomoInstances(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionMihomoInstances)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil
 	}
 	if err := app.Delete(col); err != nil {
-		return fmt.Errorf("delete collection %s: %w", CollectionMihomoInstances, err)
+		return fmt.Errorf("delete collection %s: %w", collections.CollectionMihomoInstances, err)
 	}
 	return nil
 }
 
 func createMihomoInstancesCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionMihomoInstances); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionMihomoInstances)
+	col := core.NewBaseCollection(collections.CollectionMihomoInstances)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
