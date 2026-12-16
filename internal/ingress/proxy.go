@@ -66,6 +66,11 @@ type connSourceKeys struct {
 
 // connLimiter 管理单个监听器的全局并发连接数、按来源并发连接数（IPv4 单地址、IPv6 /64 与 /56 两级聚合）
 // 以及按进入空闲时间排序的 Keep-Alive 连接队列；仅在来源未超限的前提下，全局名额用满时优先关闭最早进入空闲的连接。
+type connWaiter struct {
+	ch       chan struct{}
+	dequeued bool
+}
+
 type connLimiter struct {
 	maxTotal       int
 	maxPerSource   int
@@ -77,9 +82,12 @@ type connLimiter struct {
 	perSource56 map[string]int
 	idleList    *list.List
 	idleMap     map[net.Conn]*list.Element
+	waitQueue   *list.List
 	closed      bool
 
-	notifyCh  chan struct{}
+	waiters     atomic.Int64
+	waitersPeak atomic.Int64
+
 	done      chan struct{}
 	closeOnce sync.Once
 }
@@ -99,7 +107,7 @@ func newConnLimiter(maxTotal, maxPerSource int) *connLimiter {
 		perSource56:    make(map[string]int),
 		idleList:       list.New(),
 		idleMap:        make(map[net.Conn]*list.Element),
-		notifyCh:       make(chan struct{}),
+		waitQueue:      list.New(),
 		done:           make(chan struct{}),
 	}
 }
@@ -125,15 +133,27 @@ func sourceKeysFromAddr(addr net.Addr) connSourceKeys {
 	return connSourceKeys{primary: rateLimitKey(ipStr)}
 }
 
-func (l *connLimiter) signalLocked() {
-	close(l.notifyCh)
-	l.notifyCh = make(chan struct{})
+// signalOneLocked 仅唤醒队头单个等待者，避免每次名额释放广播唤醒全部等待协程。
+func (l *connLimiter) signalOneLocked() {
+	front := l.waitQueue.Front()
+	if front == nil {
+		return
+	}
+	waiter := front.Value.(*connWaiter)
+	waiter.dequeued = true
+	l.waitQueue.Remove(front)
+	close(waiter.ch)
 }
 
 func (l *connLimiter) close() {
 	l.mu.Lock()
 	l.closed = true
-	l.signalLocked()
+	for front := l.waitQueue.Front(); front != nil; front = l.waitQueue.Front() {
+		waiter := front.Value.(*connWaiter)
+		waiter.dequeued = true
+		l.waitQueue.Remove(front)
+		close(waiter.ch)
+	}
 	l.mu.Unlock()
 	l.closeOnce.Do(func() { close(l.done) })
 }
@@ -153,7 +173,8 @@ func (l *connLimiter) exceedsSourceLimitLocked(keys connSourceKeys) bool {
 //     确保已超限来源绝不能驱逐其他来源的空闲连接；
 //  2. 若全局名额未满则原子占位；
 //  3. 若全局名额已满且存在空闲连接，优先淘汰最早进入空闲的 Keep-Alive 连接后重检；
-//  4. 否则等待连接释放、监听器关闭、本连接关闭或等待截止时间到期。
+//  4. 否则入队等待单个唤醒信号、监听器关闭、本连接关闭或等待截止时间到期；
+//     若被唤醒的等待者未能消费名额（如因来源超限或同时超时取消），立即向下一等待者接力唤醒。
 //
 // 返回 (accepted, err)：accepted=false 表示被来源上限拒绝。
 func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-chan struct{}, deadline time.Time) (bool, error) {
@@ -169,6 +190,7 @@ func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-ch
 		timerCh = timer.C
 	}
 
+	woken := false
 	for {
 		l.mu.Lock()
 		if l.closed {
@@ -176,6 +198,9 @@ func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-ch
 			return false, net.ErrClosed
 		}
 		if l.exceedsSourceLimitLocked(keys) {
+			if woken && (l.activeTotal < l.maxTotal || l.idleList.Len() > 0) {
+				l.signalOneLocked()
+			}
 			l.mu.Unlock()
 			return false, nil
 		}
@@ -198,20 +223,45 @@ func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-ch
 			l.mu.Unlock()
 			_ = evicted.SetDeadline(time.Now())
 			_ = evicted.Close()
+			woken = false
 			continue
 		}
-		waitCh := l.notifyCh
+
+		waiter := &connWaiter{ch: make(chan struct{})}
+		elem := l.waitQueue.PushBack(waiter)
+		curWaiters := l.waiters.Add(1)
+		for {
+			prev := l.waitersPeak.Load()
+			if curWaiters <= prev || l.waitersPeak.CompareAndSwap(prev, curWaiters) {
+				break
+			}
+		}
 		l.mu.Unlock()
 
+		var waitErr error
 		select {
 		case <-l.done:
-			return false, net.ErrClosed
+			waitErr = net.ErrClosed
 		case <-cancelCh:
-			return false, net.ErrClosed
+			waitErr = net.ErrClosed
 		case <-timerCh:
-			return false, os.ErrDeadlineExceeded
-		case <-waitCh:
+			waitErr = os.ErrDeadlineExceeded
+		case <-waiter.ch:
 		}
+		l.waiters.Add(-1)
+
+		if waitErr != nil {
+			l.mu.Lock()
+			if !waiter.dequeued {
+				waiter.dequeued = true
+				l.waitQueue.Remove(elem)
+			} else if !l.closed && (l.activeTotal < l.maxTotal || l.idleList.Len() > 0) {
+				l.signalOneLocked()
+			}
+			l.mu.Unlock()
+			return false, waitErr
+		}
+		woken = true
 	}
 }
 
@@ -234,7 +284,7 @@ func (l *connLimiter) releaseGlobal(keys connSourceKeys) {
 			l.perSource56[keys.agg56] = n - 1
 		}
 	}
-	l.signalLocked()
+	l.signalOneLocked()
 	l.mu.Unlock()
 }
 
@@ -251,7 +301,7 @@ func (l *connLimiter) onConnState(c net.Conn, state http.ConnState) {
 		} else {
 			l.idleMap[c] = l.idleList.PushBack(c)
 		}
-		l.signalLocked()
+		l.signalOneLocked()
 		l.mu.Unlock()
 		return
 	case http.StateActive, http.StateHijacked, http.StateClosed:

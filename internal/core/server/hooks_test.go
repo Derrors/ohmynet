@@ -17,28 +17,37 @@ import (
 )
 
 // runHookOpWithWatchdog 在后台协程中执行钩子操作并监控潜在重入死锁。
-// 若超过 watchdog 仍未返回，会先等待慢协程退出（上限 drainWait）再中止测试，
-// 防止测试提前进入 t.Cleanup 关闭 PocketBase app 后被在途协程触发 SIGSEGV。
-func runHookOpWithWatchdog(watchdog, drainWait time.Duration, fn func() error) (timedOut bool, drained bool, opErr error) {
+// 参数 watchdogCh 可在单元测试中注入可控信号通道（传 nil 时使用 time.NewTimer(watchdog)）；
+// onWatchdogFired 在看门狗触发后、进入 drain 等待前调用，用于确定性同步测试。
+// 若超过 watchdog 仍未返回，会先等待慢协程退出（上限 drainWait）：
+//   - 在 drainWait 内退出（drained=true）：说明操作仅是过慢而非死锁，可安全返回后再清理资源；
+//   - 仍未退出（drained=false）：可能发生真死锁，调用方不得提前进入 app 清理以免触发 SIGSEGV。
+func runHookOpWithWatchdog(watchdog, drainWait time.Duration, watchdogCh <-chan time.Time, onWatchdogFired func(), fn func() error) (timedOut bool, drained bool, doneCh <-chan error, opErr error) {
 	ch := make(chan error, 1)
 	go func() { ch <- fn() }()
 
-	timer := time.NewTimer(watchdog)
-	defer timer.Stop()
+	if watchdogCh == nil {
+		timer := time.NewTimer(watchdog)
+		defer timer.Stop()
+		watchdogCh = timer.C
+	}
 	select {
 	case err := <-ch:
-		return false, true, err
-	case <-timer.C:
+		return false, true, ch, err
+	case <-watchdogCh:
+		if onWatchdogFired != nil {
+			onWatchdogFired()
+		}
 		if drainWait <= 0 {
-			return true, false, nil
+			return true, false, ch, nil
 		}
 		drainTimer := time.NewTimer(drainWait)
 		defer drainTimer.Stop()
 		select {
 		case err := <-ch:
-			return true, true, err
+			return true, true, ch, err
 		case <-drainTimer.C:
-			return true, false, nil
+			return true, false, ch, nil
 		}
 	}
 }
@@ -46,14 +55,16 @@ func runHookOpWithWatchdog(watchdog, drainWait time.Duration, fn func() error) (
 func mustRunHookOp(t *testing.T, watchdog time.Duration, label string, fn func() error) {
 	t.Helper()
 	drainWait := 10 * time.Second
-	if dl, ok := t.Deadline(); ok {
-		if rem := time.Until(dl) - 3*time.Second; rem > 0 && rem < drainWait {
-			drainWait = rem
-		}
-	}
-	timedOut, drained, err := runHookOpWithWatchdog(watchdog, drainWait, fn)
+	timedOut, drained, doneCh, err := runHookOpWithWatchdog(watchdog, drainWait, nil, nil, fn)
 	if timedOut {
-		t.Fatalf("%s timed out after %v (possible hook reentrancy deadlock; goroutine drained before cleanup=%v, err=%v)", label, watchdog, drained, err)
+		if drained {
+			t.Fatalf("%s exceeded watchdog %v but completed during drain (slow operation, not deadlock; err=%v)", label, watchdog, err)
+		}
+		// 协程在 drainWait 后仍未退出，疑似真死锁：不提前调用 t.Fatal（防止 t.Cleanup 关闭 app 触发 SIGSEGV），
+		// 而是继续阻塞等待后台协程退出或由 `go test -timeout` 输出完整协程栈定位死锁点。
+		t.Logf("%s still blocked after watchdog %v + drain %v; waiting for completion or go test -timeout goroutine stack dump", label, watchdog, drainWait)
+		lateErr := <-doneCh
+		t.Fatalf("%s exceeded watchdog %v and drain %v before eventually finishing (slow operation, not deadlock; err=%v)", label, watchdog, drainWait, lateErr)
 	}
 	if err != nil {
 		t.Fatalf("%s failed: %v", label, err)
@@ -61,25 +72,37 @@ func mustRunHookOp(t *testing.T, watchdog time.Duration, label string, fn func()
 }
 
 // TestHookWatchdogWaitsForSlowGoroutineBeforeCleanup 验证失败/超时路径下看门狗会等待慢协程退出后再进入资源清理，
-// 避免关闭底层 app 后触发 use-after-close / SIGSEGV。
+// 避免关闭底层 app 后触发 use-after-close / SIGSEGV（全程确定性通道同步，不依赖 sleep 时序）。
 func TestHookWatchdogWaitsForSlowGoroutineBeforeCleanup(t *testing.T) {
 	t.Parallel()
 	var closed atomic.Bool
 	var usedAfterClose atomic.Bool
+	entered := make(chan struct{})
 	release := make(chan struct{})
+	watchdogCh := make(chan time.Time, 1)
 
 	go func() {
-		time.Sleep(40 * time.Millisecond)
-		close(release)
+		<-entered
+		watchdogCh <- time.Now()
 	}()
 
-	timedOut, drained, _ := runHookOpWithWatchdog(15*time.Millisecond, 2*time.Second, func() error {
-		<-release
-		if closed.Load() {
-			usedAfterClose.Store(true)
-		}
-		return nil
-	})
+	timedOut, drained, _, _ := runHookOpWithWatchdog(
+		0,
+		5*time.Second,
+		watchdogCh,
+		func() {
+			// 看门狗确定性进入 drain 阶段后，放行慢协程验证其先退出再由调用方执行清理。
+			close(release)
+		},
+		func() error {
+			close(entered)
+			<-release
+			if closed.Load() {
+				usedAfterClose.Store(true)
+			}
+			return nil
+		},
+	)
 	closed.Store(true)
 
 	if !timedOut {

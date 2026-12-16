@@ -93,6 +93,7 @@ func (h *hookSpySet) reset() {
 	h.logHub.mu.Unlock()
 	h.ingress.mu.Lock()
 	h.ingress.cacheInvalidated = 0
+	h.ingress.secretIDs = nil
 	h.ingress.mu.Unlock()
 	h.tunnel.mu.Lock()
 	h.tunnel.notified = nil
@@ -227,6 +228,14 @@ func TestSecretHookDispatchMatrixByKind(t *testing.T) {
 			if got := spies.calledModules(); !slices.Equal(got, want) {
 				t.Fatalf("update kind=%s: notified modules=%v, want %v", kind, got, want)
 			}
+			if kind == secret.KindBasicAuth {
+				spies.ingress.mu.Lock()
+				gotIDs := append([]string(nil), spies.ingress.secretIDs...)
+				spies.ingress.mu.Unlock()
+				if !slices.Equal(gotIDs, []string{meta.ID}) {
+					t.Fatalf("update kind=basic_auth: InvalidateSecret IDs=%v, want [%s]", gotIDs, meta.ID)
+				}
+			}
 
 			// Delete：仅 basic_auth 触发 ingress_cache 失效，其余 kind 不触发任何模块
 			spies.reset()
@@ -239,6 +248,14 @@ func TestSecretHookDispatchMatrixByKind(t *testing.T) {
 			}
 			if got := spies.calledModules(); !slices.Equal(got, wantDel) {
 				t.Fatalf("delete kind=%s: notified modules=%v, want %v", kind, got, wantDel)
+			}
+			if kind == secret.KindBasicAuth {
+				spies.ingress.mu.Lock()
+				gotIDs := append([]string(nil), spies.ingress.secretIDs...)
+				spies.ingress.mu.Unlock()
+				if !slices.Equal(gotIDs, []string{meta.ID}) {
+					t.Fatalf("delete kind=basic_auth: InvalidateSecret IDs=%v, want [%s]", gotIDs, meta.ID)
+				}
 			}
 		})
 	}
@@ -310,6 +327,14 @@ func TestSecretHookDispatchMatrixByKind(t *testing.T) {
 			slices.Sort(want)
 			if got := spies.calledModules(); !slices.Equal(got, want) {
 				t.Fatalf("kind transition %s->%s: notified=%v, want %v", tc.fromKind, tc.toKind, got, want)
+			}
+			if tc.fromKind == secret.KindBasicAuth || tc.toKind == secret.KindBasicAuth {
+				spies.ingress.mu.Lock()
+				gotIDs := append([]string(nil), spies.ingress.secretIDs...)
+				spies.ingress.mu.Unlock()
+				if !slices.Equal(gotIDs, []string{meta.ID}) {
+					t.Fatalf("kind transition %s->%s: InvalidateSecret IDs=%v, want [%s]", tc.fromKind, tc.toKind, gotIDs, meta.ID)
+				}
 			}
 		})
 	}

@@ -206,6 +206,11 @@ func TestFRPPreAdmitBoundedAndReclaimedOnDisconnectOrTimeout(t *testing.T) {
 	if peak := maxObservedPreAdmit.Load(); peak > frpLn.maxPreAdmit {
 		t.Fatalf("frp inFlightPreAdmit peak=%d exceeded maxPreAdmit=%d", peak, frpLn.maxPreAdmit)
 	}
+	// 直接断言 connLimiter 内的真实等待协程峰值不超过 maxPreAdmit，且确有连接进入等待队列；
+	// 若退化为「读完 PROXY 头即释放预准入计数」，120 条并发连接会大量涌入 acquireGlobalWithSource 导致 waitersPeak 远超 maxPreAdmit。
+	if wPeak := frpLn.limiter.waitersPeak.Load(); wPeak == 0 || wPeak > frpLn.maxPreAdmit {
+		t.Fatalf("frp connLimiter waitersPeak=%d out of expected range (0, %d]", wPeak, frpLn.maxPreAdmit)
+	}
 
 	burstMu.Lock()
 	for _, c := range burstConns {
@@ -213,16 +218,19 @@ func TestFRPPreAdmitBoundedAndReclaimedOnDisconnectOrTimeout(t *testing.T) {
 	}
 	burstMu.Unlock()
 
-	// 3. 等待等待截止时间（200ms）到期，断言全部等待者归零且进程 fd 回落至基线附近。
+	// 3. 等待等待截止时间（200ms）到期，断言全部等待者与预准入计数归零且进程 fd 回落至基线附近。
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if frpLn.inFlightPreAdmit.Load() == 0 && countSelfFDs(t) <= baselineFDs+16 {
+		if frpLn.inFlightPreAdmit.Load() == 0 && frpLn.limiter.waiters.Load() == 0 && countSelfFDs(t) <= baselineFDs+16 {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	if cur := frpLn.inFlightPreAdmit.Load(); cur != 0 {
 		t.Fatalf("expected frp inFlightPreAdmit to drain to 0 after timeout/disconnect, got %d", cur)
+	}
+	if curW := frpLn.limiter.waiters.Load(); curW != 0 {
+		t.Fatalf("expected frp connLimiter waiters to drain to 0 after timeout/disconnect, got %d", curW)
 	}
 	if afterFDs := countSelfFDs(t); afterFDs > baselineFDs+16 {
 		t.Fatalf("expected fd count to return near baseline (%d), got %d", baselineFDs, afterFDs)
@@ -742,4 +750,210 @@ func TestBasicAuthVerifyEpochRetryPerSecretIsolationAndReloadNoRetry(t *testing.
 			t.Fatal("expected authCache not written back when authCacheGen advanced during Resolve")
 		}
 	})
+
+	t.Run("failed_verify_retries_to_200_and_sets_cookie_when_epoch_rotates_to_submitted_new_password", func(t *testing.T) {
+		svc, app, secSvc := setupInternalIngressService(t, nil)
+		secA, err := secSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
+			Name:  "rot-newpw-sec",
+			Kind:  secret.KindBasicAuth,
+			Value: "alice:old-pw",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := &blockingSecretStore{
+			inner:       secSvc,
+			targetID:    secA.ID,
+			overrideVal: "alice:old-pw",
+		}
+		svc.secrets = store
+
+		var verifyCalls atomic.Int32
+		svc.verifyBasicAuthFn = func(stored, user, pass string) bool {
+			if verifyCalls.Add(1) == 1 {
+				// 首次 resolve 拿到旧值 alice:old-pw，而客户端提交的正是刚轮换的新密码 alice:new-pw；
+				// 在本次失败校验期间密钥已轮换完成并递增 epoch，verifyAndCacheBasicAuth 必须重试并放行 200 + 签发 Cookie。
+				store.setValue("alice:new-pw")
+				svc.InvalidateSecret(secA.ID)
+			}
+			return stored == user+":"+pass
+		}
+
+		pool := insertInternalTestCert(t, app, secSvc, svc, "rot-newpw.example.com")
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer upstream.Close()
+		if _, err := svc.CreateRoute(ctx, "admin", "127.0.0.1", RouteInput{
+			Hostname:          "rot-newpw.example.com",
+			Upstream:          upstream.URL,
+			Access:            AccessBasicAuth,
+			BasicAuthSecretID: secA.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		st, err := svc.UpdateSettings(ctx, "admin", "127.0.0.1", Settings{
+			DirectListen: []string{"127.0.0.1:0"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := st.Listeners[0].BoundAddr
+		cl := &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{ServerName: "rot-newpw.example.com", RootCAs: pool},
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, network, addr)
+				},
+			},
+		}
+		defer cl.CloseIdleConnections()
+
+		doReq := func(userPass, cookieHdr string) (*http.Response, error) {
+			req, _ := http.NewRequest(http.MethodGet, "https://rot-newpw.example.com/", nil)
+			req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(userPass)))
+			if cookieHdr != "" {
+				req.Header.Set("Cookie", cookieHdr)
+			}
+			return cl.Do(req)
+		}
+
+		resp, err := doReq("alice:new-pw", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 via retry when submitted new password failed against stale resolved value and epoch rotated, got %d", resp.StatusCode)
+		}
+		if got := verifyCalls.Load(); got != 2 {
+			t.Fatalf("expected 2 verify calls (stale fail + rotated success), got %d", got)
+		}
+		var ck *http.Cookie
+		for _, c := range resp.Cookies() {
+			if c.Name == basicAuthBypassCookieName {
+				ck = c
+			}
+		}
+		if ck == nil {
+			t.Fatal("expected bypass cookie issued after failed-verify epoch retry")
+		}
+
+		// 触发限流后携带该 Cookie 访问仍返回 200，证明 Cookie 绑定了轮换后的新 epoch。
+		for i := 0; i < 12; i++ {
+			r, _ := doReq("alice:wrong", "")
+			if r != nil {
+				_ = r.Body.Close()
+			}
+		}
+		respCK, err := doReq("alice:new-pw", ck.Name+"="+ck.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = respCK.Body.Close()
+		if respCK.StatusCode != http.StatusOK {
+			t.Fatalf("expected cookie issued on failed-verify retry to remain valid under rate limit, got %d", respCK.StatusCode)
+		}
+	})
+}
+
+// TestConnLimiterSingleWakeupAndRelayOnSourceLimitAndCancel 验证 connLimiter 的 FIFO 单唤醒队列：
+//  1. 释放单个全局名额仅唤醒队头 1 个等待者，不会广播惊群；
+//  2. 若队头等待者醒来后因来源超限被拒绝（或唤醒与取消竞争），会接力唤醒下一个不同来源的等待者，不发生饥饿。
+func TestConnLimiterSingleWakeupAndRelayOnSourceLimitAndCancel(t *testing.T) {
+	limiter := newConnLimiter(2, 1)
+	defer limiter.close()
+
+	kA := connSourceKeys{primary: "198.51.100.1"}
+	kB := connSourceKeys{primary: "198.51.100.2"}
+	kC := connSourceKeys{primary: "198.51.100.3"}
+	kD := connSourceKeys{primary: "198.51.100.4"}
+
+	// 先占满 2 个全局名额（来源 A 与来源 B 各 1 个）。
+	if ok, err := limiter.acquireGlobalWithSource(kA, nil, time.Time{}); err != nil || !ok {
+		t.Fatalf("acquire kA: ok=%v err=%v", ok, err)
+	}
+	if ok, err := limiter.acquireGlobalWithSource(kB, nil, time.Time{}); err != nil || !ok {
+		t.Fatalf("acquire kB: ok=%v err=%v", ok, err)
+	}
+
+	type acqRes struct {
+		ok  bool
+		err error
+	}
+	waitForQueueLen := func(want int64) {
+		t.Helper()
+		dl := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) {
+			if limiter.waiters.Load() == want {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for waiters=%d, got %d", want, limiter.waiters.Load())
+	}
+
+	// 按顺序排入 3 个等待者：C1、C2（同属来源 C，maxPerSource=1）、D1（来源 D）。
+	c1Res := make(chan acqRes, 1)
+	go func() {
+		ok, err := limiter.acquireGlobalWithSource(kC, nil, time.Now().Add(3*time.Second))
+		c1Res <- acqRes{ok: ok, err: err}
+	}()
+	waitForQueueLen(1)
+
+	c2Res := make(chan acqRes, 1)
+	go func() {
+		ok, err := limiter.acquireGlobalWithSource(kC, nil, time.Now().Add(3*time.Second))
+		c2Res <- acqRes{ok: ok, err: err}
+	}()
+	waitForQueueLen(2)
+
+	d1Res := make(chan acqRes, 1)
+	go func() {
+		ok, err := limiter.acquireGlobalWithSource(kD, nil, time.Now().Add(3*time.Second))
+		d1Res <- acqRes{ok: ok, err: err}
+	}()
+	waitForQueueLen(3)
+
+	// 1. 释放 kA：仅唤醒队头 C1 并获得名额；C2 与 D1 保持阻塞。
+	limiter.releaseGlobal(kA)
+	select {
+	case r := <-c1Res:
+		if r.err != nil || !r.ok {
+			t.Fatalf("expected C1 to acquire slot, got %+v", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for C1")
+	}
+	if got := limiter.waiters.Load(); got != 2 {
+		t.Fatalf("expected 2 remaining waiters (C2, D1) after single wakeup, got %d", got)
+	}
+
+	// 2. 释放 kB：唤醒队头 C2，但此时来源 C 已达上限 (perSource[C]==1>=1) 被拒绝，
+	//    C2 必须接力唤醒队尾 D1，使 D1 拿到刚释放的全局名额而不饿死。
+	limiter.releaseGlobal(kB)
+	select {
+	case r := <-c2Res:
+		if r.err != nil || r.ok {
+			t.Fatalf("expected C2 rejected by per-source limit (false, nil), got %+v", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for C2 rejection")
+	}
+	select {
+	case r := <-d1Res:
+		if r.err != nil || !r.ok {
+			t.Fatalf("expected D1 to receive relayed wakeup and acquire slot, got %+v", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("D1 starved: C2 rejection failed to relay wakeup to next waiter")
+	}
+	if got := limiter.waiters.Load(); got != 0 {
+		t.Fatalf("expected 0 remaining waiters, got %d", got)
+	}
+	limiter.releaseGlobal(kC)
+	limiter.releaseGlobal(kD)
 }

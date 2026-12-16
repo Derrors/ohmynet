@@ -17,10 +17,12 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
+	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/core/update"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
+	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/migrations"
@@ -505,5 +507,112 @@ func TestServicesStopCompletesExposureRollbackBeforeStoppingDependents(t *testin
 	ownedAfter, err := svcs.Ingress.ListOwned(ctx, exposure.OwnerKey(expDTO.ID))
 	if err != nil || len(ownedAfter) != 0 {
 		t.Fatalf("expected owned ingress route reverted on shutdown, got %d err=%v", len(ownedAfter), err)
+	}
+}
+
+// TestWiringProxyDeleteBeforeAndAbortHooksManagePendingMarker 验证组合根对 mihomo 实例删除钩子的完整装配：
+//  1. OnBeforeDelete 触发时（在 wiring 之后注册的观察者中），settings 中已预先登记该实例的待补清理标记；
+//  2. 若删库失败，OnDeleteAborted 会及时撤销该待补清理标记，不留脏标记；
+//  3. 若删库成功，OnAfterDelete 清理完成后同样清除待补清理标记。
+func TestWiringProxyDeleteBeforeAndAbortHooksManagePendingMarker(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	rootDir := t.TempDir()
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
+
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+		DataRootDir:    rootDir,
+		UseExplicitEnv: true,
+	})
+	if err != nil {
+		t.Fatalf("load key: %v", err)
+	}
+	svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{
+		DataRootDir: rootDir,
+		SysNet:      staticMCPTestSysNet{},
+	})
+	if err != nil {
+		t.Fatalf("new services: %v", err)
+	}
+	t.Cleanup(svcs.Stop)
+
+	inst, err := svcs.Mihomo.CreateInstance(ctx, "admin-1", "127.0.0.1", mihomo.InstanceInput{
+		Name:          "wiring-del-inst",
+		ControllerURL: "http://127.0.0.1:19099",
+	})
+	if err != nil {
+		t.Fatalf("CreateInstance: %v", err)
+	}
+
+	const pendingKey = "ohmynet.proxy.pending_instance_cleanups"
+	containsID := func(list []string, target string) bool {
+		for _, item := range list {
+			if item == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 注册一个排在组合根 wiring 之后的 OnBeforeDelete 钩子，断言此时 proxySvc.OnBeforeDeleteInstance 已将标记写入 settings。
+	var beforeHookCalls atomic.Int32
+	var sawPendingInBefore atomic.Bool
+	svcs.Mihomo.RegisterHooks(mihomo.InstanceHooks{
+		OnBeforeDelete: func(_ context.Context, instanceID string, _ bool) error {
+			if instanceID != inst.ID {
+				return nil
+			}
+			beforeHookCalls.Add(1)
+			pending, found, gErr := settings.Get[[]string](app, pendingKey)
+			if gErr == nil && found && containsID(pending, inst.ID) {
+				sawPendingInBefore.Store(true)
+			}
+			return nil
+		},
+	})
+
+	// 注入可控删库失败钩子，验证删库中止时组合根装配的 OnDeleteAborted 撤销待清理标记。
+	var failDBDelete atomic.Bool
+	app.OnRecordDelete(migrations.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+		if e.Record != nil && e.Record.Id == inst.ID && failDBDelete.Load() {
+			return errors.New("injected mihomo_instances DB delete failure")
+		}
+		return e.Next()
+	})
+
+	// 1. 删库失败路径：OnBeforeDelete 已登记标记，失败后 OnDeleteAborted 必须撤销标记。
+	failDBDelete.Store(true)
+	if delErr := svcs.Mihomo.DeleteInstance(ctx, "admin-1", "127.0.0.1", inst.ID, false); delErr == nil {
+		t.Fatal("expected DeleteInstance to fail when DB delete fails")
+	}
+	if beforeHookCalls.Load() != 1 {
+		t.Fatalf("expected observer OnBeforeDelete called once, got %d", beforeHookCalls.Load())
+	}
+	if !sawPendingInBefore.Load() {
+		t.Fatalf("expected %s to contain %q inside post-wiring OnBeforeDelete (OnBeforeDelete hook not wired?)", pendingKey, inst.ID)
+	}
+	pendingAfterAbort, _, err := settings.Get[[]string](app, pendingKey)
+	if err != nil {
+		t.Fatalf("read pending marker after abort: %v", err)
+	}
+	if containsID(pendingAfterAbort, inst.ID) {
+		t.Fatalf("expected %s to remove %q after aborted DB delete (OnDeleteAborted hook not wired?), got %v", pendingKey, inst.ID, pendingAfterAbort)
+	}
+
+	// 2. 删库成功路径：OnBeforeDelete 再次登记标记，删库及 OnAfterDelete 完成后清除标记。
+	sawPendingInBefore.Store(false)
+	failDBDelete.Store(false)
+	if delErr := svcs.Mihomo.DeleteInstance(ctx, "admin-1", "127.0.0.1", inst.ID, false); delErr != nil {
+		t.Fatalf("expected DeleteInstance to succeed after clearing fault injection: %v", delErr)
+	}
+	if !sawPendingInBefore.Load() {
+		t.Fatalf("expected %s to contain %q before successful DB delete", pendingKey, inst.ID)
+	}
+	pendingAfterSuccess, _, err := settings.Get[[]string](app, pendingKey)
+	if err != nil {
+		t.Fatalf("read pending marker after success: %v", err)
+	}
+	if containsID(pendingAfterSuccess, inst.ID) {
+		t.Fatalf("expected %s cleared after successful delete cleanup, got %v", pendingKey, pendingAfterSuccess)
 	}
 }
