@@ -536,13 +536,6 @@ func TestStickyTargetIPAndSupervisedAutoStartDeleteNoDeadlock(t *testing.T) {
 // startLocalFRPS 在指定回环地址启动进程内真实 frps，并通过 HTTPPlugin 精确统计成功登录次数。
 func startLocalFRPS(t *testing.T, bindAddr, token string) (port int, logins *atomic.Int32) {
 	t.Helper()
-	ln, err := net.Listen("tcp4", net.JoinHostPort(bindAddr, "0"))
-	if err != nil {
-		t.Fatalf("allocate port on %s failed: %v", bindAddr, err)
-	}
-	port = ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-
 	var count atomic.Int32
 	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		count.Add(1)
@@ -551,29 +544,42 @@ func startLocalFRPS(t *testing.T, bindAddr, token string) (port int, logins *ato
 	}))
 	t.Cleanup(hookSrv.Close)
 
-	cfg := &v1.ServerConfig{
-		BindAddr:      bindAddr,
-		BindPort:      port,
-		ProxyBindAddr: bindAddr,
-		Auth: v1.AuthServerConfig{
-			Method: v1.AuthMethodToken,
-			Token:  token,
-		},
-		HTTPPlugins: []v1.HTTPPluginOptions{
-			{
-				Name: "count-login",
-				Addr: strings.TrimPrefix(hookSrv.URL, "http://"),
-				Path: "/hook",
-				Ops:  []string{"Login"},
+	var svr *frpserver.Service
+	for attempt := 0; attempt < 5; attempt++ {
+		ln, err := net.Listen("tcp4", net.JoinHostPort(bindAddr, "0"))
+		if err != nil {
+			t.Fatalf("allocate port on %s failed: %v", bindAddr, err)
+		}
+		port = ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+
+		cfg := &v1.ServerConfig{
+			BindAddr:      bindAddr,
+			BindPort:      port,
+			ProxyBindAddr: bindAddr,
+			Auth: v1.AuthServerConfig{
+				Method: v1.AuthMethodToken,
+				Token:  token,
 			},
-		},
-	}
-	if err := cfg.Complete(); err != nil {
-		t.Fatalf("frps ServerConfig.Complete: %v", err)
-	}
-	svr, err := frpserver.NewService(cfg)
-	if err != nil {
-		t.Fatalf("frpserver.NewService: %v", err)
+			HTTPPlugins: []v1.HTTPPluginOptions{
+				{
+					Name: "count-login",
+					Addr: strings.TrimPrefix(hookSrv.URL, "http://"),
+					Path: "/hook",
+					Ops:  []string{"Login"},
+				},
+			},
+		}
+		if err := cfg.Complete(); err != nil {
+			t.Fatalf("frps ServerConfig.Complete: %v", err)
+		}
+		svr, err = frpserver.NewService(cfg)
+		if err == nil {
+			break
+		}
+		if attempt == 4 || !strings.Contains(err.Error(), "address already in use") {
+			t.Fatalf("frpserver.NewService: %v", err)
+		}
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	go svr.Run(runCtx)

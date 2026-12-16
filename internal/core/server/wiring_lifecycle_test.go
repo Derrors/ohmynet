@@ -429,6 +429,13 @@ func TestServicesStopCompletesExposureRollbackBeforeStoppingDependents(t *testin
 	if err != nil {
 		t.Fatalf("create frp server: %v", err)
 	}
+	tunPlan, err := svcs.Tunnel.PreviewPendingChanges(ctx, "admin-1", frpSrv.ID)
+	if err != nil {
+		t.Fatalf("preview frp server: %v", err)
+	}
+	if _, err := svcs.Tunnel.ApplyPendingPlan(ctx, "admin-1", "127.0.0.1", tunPlan.PlanID); err != nil {
+		t.Fatalf("apply frp server: %v", err)
+	}
 
 	accKeySec, err := svcs.Secret.Create(ctx, "admin-1", "127.0.0.1", secret.CreateInput{
 		Name:  "stop-order-acme-key",

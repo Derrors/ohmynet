@@ -13,6 +13,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/ingress"
+	"github.com/Derrors/ohmynet/internal/tunnel"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -537,8 +538,11 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 }
 
 func (s *Service) resolveFRPServerInfo(ctx context.Context, serverID, fallbackIPv4, fallbackIPv6 string, fallbackHTTPSPort, fallbackHTTPPort *int) (*resolvedFRPInfo, error) {
-	srv, err := s.tunnel.GetServer(ctx, serverID)
+	srv, err := s.tunnel.GetPublishedServer(ctx, serverID)
 	if err != nil {
+		if errors.Is(err, tunnel.ErrServerUnavailable) {
+			return nil, fmt.Errorf("%w: referenced frp_server %q is not published or is pending deletion", ErrInvalidInput, serverID)
+		}
 		return nil, fmt.Errorf("%w: referenced frp_server %q not found", ErrInvalidInput, serverID)
 	}
 	info := &resolvedFRPInfo{

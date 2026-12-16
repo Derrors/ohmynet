@@ -38,6 +38,25 @@ func TestOwnedProxyReconcilerProtectionAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateProxy manual: %v", err)
 	}
+	if _, err := env.tunnelSvc.UpsertOwnedProxy(ctx, "exposure:e1", srv.ID, tunnel.OwnedProxySpec{
+		Name:          "exp-e1-https",
+		ProxyType:     "https",
+		LocalIP:       "127.0.0.1",
+		LocalPort:     18443,
+		CustomDomains: []string{"app.example.com"},
+		Enabled:       true,
+	}); !errors.Is(err, tunnel.ErrServerUnavailable) {
+		t.Fatalf("expected ErrServerUnavailable on UpsertOwnedProxy before server is published, got %v", err)
+	}
+
+	preview, err := env.tunnelSvc.PreviewPendingChanges(ctx, "admin", srv.ID)
+	if err != nil {
+		t.Fatalf("PreviewPendingChanges: %v", err)
+	}
+	if _, err := env.tunnelSvc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", preview.PlanID); err != nil {
+		t.Fatalf("ApplyPendingPlan: %v", err)
+	}
+
 	conflict, err := env.tunnelSvc.CheckManualProxyConflict(srv.ID, "manual.example.com", "exposure:e1")
 	if err != nil || conflict == nil || conflict.ConflictID != manualProxy.ID {
 		t.Fatalf("expected conflict with manual proxy %s, got %+v err=%v", manualProxy.ID, conflict, err)

@@ -130,10 +130,10 @@ func (r *trafficInboundLabelResolver) ResolveInboundLabels(ctx context.Context) 
 	}
 
 	if r.tunnelSvc != nil {
-		if srvs, err := r.tunnelSvc.ListServers(ctx); err == nil {
+		if srvs, err := r.tunnelSvc.ListPublishedServers(ctx); err == nil {
 			for _, srv := range srvs {
 				snap.Servers[srv.ID] = strings.TrimSpace(srv.Name)
-				proxies, pErr := r.tunnelSvc.ListProxies(ctx, srv.ID)
+				proxies, pErr := r.tunnelSvc.ListPublishedProxies(ctx, srv.ID)
 				if pErr != nil {
 					continue
 				}

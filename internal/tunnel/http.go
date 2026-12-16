@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -481,14 +482,46 @@ type tunnelScopePayload struct {
 	ServerID string `json:"server_id"`
 }
 
-func (s *Service) handlePreviewPlan(e *core.RequestEvent) error {
-	var in tunnelScopePayload
+// parseTunnelScopeRequest 严格解析 preview/discard 请求的 server_id 范围：
+// 请求体非空时必须为合法 JSON（禁止类型错误、未知字段与尾随数据），且若 query 与 body 同时指定 server_id 但不一致则返回 400。
+func parseTunnelScopeRequest(e *core.RequestEvent) (string, error) {
+	queryID := strings.TrimSpace(e.Request.URL.Query().Get("server_id"))
+	var bodyID string
 	if e.Request.Body != nil {
-		_ = e.BindBody(&in)
+		const maxScopeBodyBytes = 64 * 1024
+		raw, err := io.ReadAll(io.LimitReader(e.Request.Body, maxScopeBodyBytes+1))
+		if err != nil {
+			return "", fmt.Errorf("%w: failed to read request body", ErrInvalidInput)
+		}
+		if len(raw) > maxScopeBodyBytes {
+			return "", fmt.Errorf("%w: request body too large", ErrInvalidInput)
+		}
+		if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 {
+			var in tunnelScopePayload
+			dec := json.NewDecoder(bytes.NewReader(trimmed))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&in); err != nil {
+				return "", fmt.Errorf("%w: invalid JSON request body", ErrInvalidInput)
+			}
+			if err := dec.Decode(&struct{}{}); err != io.EOF {
+				return "", fmt.Errorf("%w: invalid trailing data in request body", ErrInvalidInput)
+			}
+			bodyID = strings.TrimSpace(in.ServerID)
+		}
 	}
-	serverID := strings.TrimSpace(in.ServerID)
-	if serverID == "" {
-		serverID = strings.TrimSpace(e.Request.URL.Query().Get("server_id"))
+	if queryID != "" && bodyID != "" && queryID != bodyID {
+		return "", fmt.Errorf("%w: conflicting server_id between query parameter and request body", ErrInvalidInput)
+	}
+	if bodyID != "" {
+		return bodyID, nil
+	}
+	return queryID, nil
+}
+
+func (s *Service) handlePreviewPlan(e *core.RequestEvent) error {
+	serverID, err := parseTunnelScopeRequest(e)
+	if err != nil {
+		return s.writeTunnelError(e, err)
 	}
 	preview, err := s.PreviewPendingChanges(e.Request.Context(), auth.ActorFromEvent(e), serverID)
 	if err != nil {
@@ -507,13 +540,9 @@ func (s *Service) handleApplyPlan(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleDiscardPending(e *core.RequestEvent) error {
-	var in tunnelScopePayload
-	if e.Request.Body != nil {
-		_ = e.BindBody(&in)
-	}
-	serverID := strings.TrimSpace(in.ServerID)
-	if serverID == "" {
-		serverID = strings.TrimSpace(e.Request.URL.Query().Get("server_id"))
+	serverID, err := parseTunnelScopeRequest(e)
+	if err != nil {
+		return s.writeTunnelError(e, err)
 	}
 	res, err := s.DiscardPendingChanges(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), serverID)
 	if err != nil {
@@ -674,7 +703,8 @@ func (s *Service) writeTunnelError(e *core.RequestEvent, err error) error {
 			"code":    http.StatusConflict,
 			"message": err.Error(),
 		})
-	case errors.Is(err, ErrConflict):
+	case errors.Is(err, ErrConflict),
+		errors.Is(err, ErrServerUnavailable):
 		return e.JSON(http.StatusConflict, map[string]any{
 			"code":    http.StatusConflict,
 			"message": err.Error(),

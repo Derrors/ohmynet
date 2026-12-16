@@ -38,6 +38,10 @@ func (s *Service) ListProxies(_ context.Context, serverID string) ([]ProxyDTO, e
 func (s *Service) CreateProxy(ctx context.Context, actor, ip, serverID string, in ProxyInput) (*ProxyDTO, error) {
 	cleanSrvID := strings.TrimSpace(serverID)
 	unlock := s.lockServer(cleanSrvID)
+	if err := s.ensureServerNotPublishing(cleanSrvID); err != nil {
+		unlock()
+		return nil, err
+	}
 	srv, err := s.findServerRecord(cleanSrvID)
 	if err != nil {
 		unlock()
@@ -111,6 +115,10 @@ func (s *Service) UpdateProxy(ctx context.Context, actor, ip, id string, in Prox
 	}
 	serverID := initialRec.GetString("server")
 	unlock := s.lockServer(serverID)
+	if err := s.ensureServerNotPublishing(serverID); err != nil {
+		unlock()
+		return nil, err
+	}
 
 	rec, err := s.findProxyRecord(id)
 	if err != nil {
@@ -198,6 +206,10 @@ func (s *Service) DeleteProxy(ctx context.Context, actor, ip, id string) error {
 	}
 	serverID := initialRec.GetString("server")
 	unlock := s.lockServer(serverID)
+	if err := s.ensureServerNotPublishing(serverID); err != nil {
+		unlock()
+		return err
+	}
 
 	rec, err := s.findProxyRecord(id)
 	if err != nil {
@@ -280,6 +292,11 @@ func (s *Service) BatchSetProxiesEnabled(ctx context.Context, actor, ip string, 
 			unlocks[i]()
 		}
 	}()
+	for _, sid := range lockedServers {
+		if err := s.ensureServerNotPublishing(sid); err != nil {
+			return nil, err
+		}
+	}
 
 	updated := 0
 	if err := s.app.RunInTransaction(func(txApp core.App) error {

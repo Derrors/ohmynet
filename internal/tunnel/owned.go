@@ -323,6 +323,17 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 		unlock()
 		return nil, err
 	}
+	if decodeAppliedServer(srv) == nil || srv.GetBool("pending_delete") || s.isPublishingDeletingServer(srv.Id) {
+		unlock()
+		return nil, fmt.Errorf("%w: server %s is not published or is pending deletion", ErrServerUnavailable, srv.Id)
+	}
+	if s.isPublishingDeletedProxyName(srv.Id, norm.Name) {
+		unlock()
+		return nil, &OwnerConflictError{
+			Resource: "frp_proxy",
+			Detail:   fmt.Sprintf("frp proxy name %q on server %s is currently being deleted by an active publish", norm.Name, srv.Id),
+		}
+	}
 	for _, d := range spec.CustomDomains {
 		if conflict, cErr := s.CheckManualProxyConflict(srv.Id, d, cleanOwner); cErr != nil {
 			unlock()
@@ -361,31 +372,63 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 		if cErr != nil {
 			return cErr
 		}
-		var existing []*core.Record
-		if qErr := txApp.RecordQuery(col).Where(dbx.HashExp{"server": srv.Id, "name": norm.Name}).Limit(1).All(&existing); qErr != nil {
+		var allOnServer []*core.Record
+		if qErr := txApp.RecordQuery(col).Where(dbx.HashExp{"server": srv.Id}).All(&allOnServer); qErr != nil {
 			return qErr
 		}
 
 		var rec *core.Record
-		if len(existing) > 0 {
-			rec = existing[0]
-			existingOwner := strings.TrimSpace(rec.GetString("owned_by"))
+		for _, other := range allOnServer {
+			existingOwner := strings.TrimSpace(other.GetString("owned_by"))
+			desiredName := strings.TrimSpace(other.GetString("name"))
+			appliedOther := decodeAppliedProxy(other)
+			appliedName := ""
+			if appliedOther != nil {
+				appliedName = strings.TrimSpace(appliedOther.Name)
+			}
+
+			if desiredName == norm.Name && existingOwner == cleanOwner {
+				rec = other
+				continue
+			}
 			if existingOwner != cleanOwner {
-				ownerDesc := "manual frp proxy"
-				if existingOwner != "" {
-					ownerDesc = fmt.Sprintf("owner %q", existingOwner)
-				}
-				return &OwnerConflictError{
-					ConflictID:    rec.Id,
-					ConflictOwner: existingOwner,
-					Resource:      "frp_proxy",
-					Detail:        fmt.Sprintf("frp proxy name %q on server %s conflicts with existing %s (id=%s)", norm.Name, srv.Id, ownerDesc, rec.Id),
+				if desiredName == norm.Name || (appliedName != "" && appliedName == norm.Name) {
+					ownerDesc := "manual frp proxy"
+					if existingOwner != "" {
+						ownerDesc = fmt.Sprintf("owner %q", existingOwner)
+					}
+					return &OwnerConflictError{
+						ConflictID:    other.Id,
+						ConflictOwner: existingOwner,
+						Resource:      "frp_proxy",
+						Detail:        fmt.Sprintf("frp proxy name %q on server %s conflicts with existing %s (id=%s)", norm.Name, srv.Id, ownerDesc, other.Id),
+					}
 				}
 			}
-			applyProxyFields(rec, norm, en)
-			if err := checkProxyConflicts(txApp, rec); err != nil {
-				return err
+		}
+
+		// 构造与所有其他代理（同时覆盖期望与已发布 applied 配置）的生效冲突校验集合。
+		otherEffective := make([]effectiveProxyEntry, 0, len(allOnServer)*2)
+		selfID := ""
+		if rec != nil {
+			selfID = rec.Id
+		}
+		for _, other := range allOnServer {
+			if other.Id == selfID {
+				continue
 			}
+			if !other.GetBool("pending_delete") {
+				otherEffective = append(otherEffective, effectiveProxyFromApplied(other.Id, srv.Id, other.GetString("owned_by"), desiredProxyConfigFromRecord(other)))
+			}
+			if ap := decodeAppliedProxy(other); ap != nil {
+				otherEffective = append(otherEffective, effectiveProxyFromApplied(other.Id+":applied", srv.Id, other.GetString("owned_by"), *ap))
+			}
+		}
+		if err := checkProxyConflictsAgainst(effectiveProxyFromApplied(selfID, srv.Id, cleanOwner, appliedCfg), otherEffective); err != nil {
+			return err
+		}
+
+		if rec != nil {
 			cols := proxyConfigCols(norm, en)
 			cols["applied"] = appliedJSON
 			cols["pending_delete"] = false
@@ -405,9 +448,6 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 			rec.Set("owned_by", cleanOwner)
 			rec.Set("applied", appliedJSON)
 			rec.Set("pending_delete", false)
-			if err := checkProxyConflicts(txApp, rec); err != nil {
-				return err
-			}
 			if err := txApp.Save(rec); err != nil {
 				return err
 			}

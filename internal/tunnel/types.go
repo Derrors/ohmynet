@@ -93,7 +93,31 @@ var (
 	ErrPlanExpired = errors.New("tunnel plan has expired or not found, please preview again")
 	// ErrPlanDrifted 表示预览之后服务器期望配置或已发布状态已发生变化，拒绝应用并要求重新预览。
 	ErrPlanDrifted = errors.New("tunnel configuration changed since preview, please preview again")
+	// ErrServerUnavailable 表示 frp 服务器尚未发布或正处于待删除状态，暂不可供外部模块使用。
+	ErrServerUnavailable = errors.New("frp server is not published or is pending deletion")
 )
+
+// PublishedServerView 描述 frp_servers 经 Reconciler 发布后的只读视图，供外部模块（如 exposure、traffic）消费。
+type PublishedServerView struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	AgentID    string `json:"agent_id,omitempty"`
+	ServerAddr string `json:"server_addr"`
+	ServerPort int    `json:"server_port"`
+	Enabled    bool   `json:"enabled"`
+	AutoStart  bool   `json:"auto_start"`
+}
+
+// PublishedProxyView 描述 frp_proxies 经 Reconciler 发布后的只读视图，供外部模块消费。
+type PublishedProxyView struct {
+	ID        string         `json:"id"`
+	ServerID  string         `json:"server_id"`
+	Name      string         `json:"name"`
+	ProxyType string         `json:"proxy_type"`
+	Transport map[string]any `json:"transport,omitempty"`
+	Enabled   bool           `json:"enabled"`
+	OwnedBy   string         `json:"owned_by,omitempty"`
+}
 
 // ValidationError 携带字段名与错误码（如冲突的代理/访问者名），供前端精确高亮与翻译。
 type ValidationError struct {

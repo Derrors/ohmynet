@@ -232,9 +232,9 @@ type PortMappingManager interface {
 	ListOrphanPortMappings(ctx context.Context, existingExposureIDs map[string]bool) ([]device.PortMappingOrphanEntry, error)
 }
 
-// TunnelManager 定义 exposure 依赖的 tunnel 模块所有者接口与服务器只读查询（§3）。
+// TunnelManager 定义 exposure 依赖的 tunnel 模块所有者接口与已发布服务器只读查询。
 type TunnelManager interface {
-	GetServer(ctx context.Context, id string) (*tunnel.ServerDTO, error)
+	GetPublishedServer(ctx context.Context, id string) (*tunnel.PublishedServerView, error)
 	IsServerRunning(serverID string) bool
 	CheckManualProxyConflict(serverID, hostname, owner string) (*tunnel.OwnerConflictError, error)
 	ListOwned(ctx context.Context, owner string) ([]tunnel.ProxyDTO, error)

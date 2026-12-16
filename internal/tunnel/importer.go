@@ -575,6 +575,11 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 	unlockTarget := func() {}
 	if targetServerID != "" {
 		unlockTarget = s.lockServer(targetServerID)
+		if err := s.ensureServerNotPublishing(targetServerID); err != nil {
+			unlockTarget()
+			rollbackSecrets()
+			return nil, err
+		}
 	}
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		if targetServerID == "" {

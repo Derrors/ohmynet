@@ -115,6 +115,13 @@ type Service struct {
 	serverLocksMu sync.Mutex
 	serverLocks   map[string]*refMutex
 
+	// publishMu 保护正在执行 Reconciler 发布的服务器集合（叶子锁，仅保护内存映射，绝不持锁等待其他锁或 I/O）。
+	// 同一服务器在发布开始到热加载与潜在回滚结束前，阻止并发手动编辑与二次发布，并保留待物理删除代理名以防 owned 并发撞名。
+	publishMu                sync.Mutex
+	publishingServers        map[string]string
+	publishingDeletingServer map[string]string
+	publishingDeletedNames   map[string]map[string]struct{}
+
 	schedRunner schedule.Runner
 
 	streamGuard     *streamguard.Guard
@@ -188,6 +195,85 @@ func (s *Service) serverLockCount() int {
 	return len(s.serverLocks)
 }
 
+func (s *Service) acquirePublishingServers(planID string, serverIDs []string, deletingServers map[string]bool, deletedProxyNames map[string][]string) error {
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	if s.publishingServers == nil {
+		s.publishingServers = make(map[string]string)
+	}
+	if s.publishingDeletingServer == nil {
+		s.publishingDeletingServer = make(map[string]string)
+	}
+	if s.publishingDeletedNames == nil {
+		s.publishingDeletedNames = make(map[string]map[string]struct{})
+	}
+	for _, sid := range serverIDs {
+		if activePlan, busy := s.publishingServers[sid]; busy && activePlan != "" {
+			return fmt.Errorf("%w: frp server %s has an active publish in progress", ErrConflict, sid)
+		}
+	}
+	for _, sid := range serverIDs {
+		s.publishingServers[sid] = planID
+		if deletingServers[sid] {
+			s.publishingDeletingServer[sid] = planID
+		}
+		if names := deletedProxyNames[sid]; len(names) > 0 {
+			set := make(map[string]struct{}, len(names))
+			for _, n := range names {
+				if clean := strings.TrimSpace(n); clean != "" {
+					set[clean] = struct{}{}
+				}
+			}
+			if len(set) > 0 {
+				s.publishingDeletedNames[sid] = set
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) releasePublishingServers(planID string, serverIDs []string) {
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	for _, sid := range serverIDs {
+		if s.publishingServers[sid] == planID {
+			delete(s.publishingServers, sid)
+			delete(s.publishingDeletedNames, sid)
+		}
+		if s.publishingDeletingServer[sid] == planID {
+			delete(s.publishingDeletingServer, sid)
+		}
+	}
+}
+
+func (s *Service) ensureServerNotPublishing(serverID string) error {
+	s.publishMu.Lock()
+	activePlan := s.publishingServers[strings.TrimSpace(serverID)]
+	s.publishMu.Unlock()
+	if activePlan != "" {
+		return fmt.Errorf("%w: frp server %s is currently publishing changes", ErrConflict, strings.TrimSpace(serverID))
+	}
+	return nil
+}
+
+func (s *Service) isPublishingDeletingServer(serverID string) bool {
+	s.publishMu.Lock()
+	activePlan := s.publishingDeletingServer[strings.TrimSpace(serverID)]
+	s.publishMu.Unlock()
+	return activePlan != ""
+}
+
+func (s *Service) isPublishingDeletedProxyName(serverID, name string) bool {
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	set := s.publishingDeletedNames[strings.TrimSpace(serverID)]
+	if len(set) == 0 {
+		return false
+	}
+	_, ok := set[strings.TrimSpace(name)]
+	return ok
+}
+
 // NewService 初始化 tunnel 服务与底层 PocketBase 无关的 frpengine.Engine。
 func NewService(cfg ServiceConfig) (*Service, error) {
 	if cfg.App == nil {
@@ -253,9 +339,12 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		streamGuard: streamguard.New(streamguard.Config{
 			UserLookup: userLookup,
 		}),
-		serverLastState:      make(map[string]frpengine.ServerState),
-		serverStateChangedAt: make(map[string]time.Time),
-		lastTargetIP:         make(map[string]netip.Addr),
+		serverLastState:          make(map[string]frpengine.ServerState),
+		serverStateChangedAt:     make(map[string]time.Time),
+		lastTargetIP:             make(map[string]netip.Addr),
+		publishingServers:        make(map[string]string),
+		publishingDeletingServer: make(map[string]string),
+		publishingDeletedNames:   make(map[string]map[string]struct{}),
 	}
 
 	eng, err := frpengine.New(frpengine.Options{

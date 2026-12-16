@@ -817,6 +817,13 @@ func (e *exposureTestEnv) seedFRPServer(t *testing.T, name, tokenVal string, run
 	if err != nil {
 		t.Fatalf("seed frp server: %v", err)
 	}
+	plan, err := e.tunnelSvc.PreviewPendingChanges(context.Background(), "admin", srv.ID)
+	if err != nil {
+		t.Fatalf("preview seed frp server: %v", err)
+	}
+	if _, err := e.tunnelSvc.ApplyPendingPlan(context.Background(), "admin", "127.0.0.1", plan.PlanID); err != nil {
+		t.Fatalf("apply seed frp server: %v", err)
+	}
 	e.tunnelWrap.setRunning(srv.ID, running)
 	return srv.ID, sec.ID
 }

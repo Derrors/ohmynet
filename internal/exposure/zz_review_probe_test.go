@@ -469,6 +469,13 @@ func TestZZReviewPlanFingerprintCoversAgentConfigAndReusedCert(t *testing.T) {
 	if err := env.app.Save(srvRec); err != nil {
 		t.Fatal(err)
 	}
+	tunPlan, err := env.tunnelSvc.PreviewPendingChanges(ctx, "admin", frpID)
+	if err != nil {
+		t.Fatalf("PreviewPendingChanges agent link: %v", err)
+	}
+	if _, err := env.tunnelSvc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", tunPlan.PlanID); err != nil {
+		t.Fatalf("ApplyPendingPlan agent link: %v", err)
+	}
 	env.agentStub.mu.Lock()
 	env.agentStub.configs[agentRec.Id] = &agent.LinkedFRPSServerConfig{
 		AgentID:        agentRec.Id,

@@ -37,6 +37,10 @@ func (s *Service) ListVisitors(_ context.Context, serverID string) ([]VisitorDTO
 func (s *Service) CreateVisitor(ctx context.Context, actor, ip, serverID string, in VisitorInput) (*VisitorDTO, error) {
 	cleanSrvID := strings.TrimSpace(serverID)
 	unlock := s.lockServer(cleanSrvID)
+	if err := s.ensureServerNotPublishing(cleanSrvID); err != nil {
+		unlock()
+		return nil, err
+	}
 	srv, err := s.findServerRecord(cleanSrvID)
 	if err != nil {
 		unlock()
@@ -106,6 +110,10 @@ func (s *Service) UpdateVisitor(ctx context.Context, actor, ip, id string, in Vi
 	}
 	serverID := initialRec.GetString("server")
 	unlock := s.lockServer(serverID)
+	if err := s.ensureServerNotPublishing(serverID); err != nil {
+		unlock()
+		return nil, err
+	}
 
 	rec, err := s.findVisitorRecord(id)
 	if err != nil {
@@ -181,6 +189,10 @@ func (s *Service) DeleteVisitor(ctx context.Context, actor, ip, id string) error
 	}
 	serverID := initialRec.GetString("server")
 	unlock := s.lockServer(serverID)
+	if err := s.ensureServerNotPublishing(serverID); err != nil {
+		unlock()
+		return err
+	}
 
 	rec, err := s.findVisitorRecord(id)
 	if err != nil {
@@ -259,6 +271,11 @@ func (s *Service) BatchSetVisitorsEnabled(ctx context.Context, actor, ip string,
 			unlocks[i]()
 		}
 	}()
+	for _, sid := range lockedServers {
+		if err := s.ensureServerNotPublishing(sid); err != nil {
+			return nil, err
+		}
+	}
 
 	updated := 0
 	if err := s.app.RunInTransaction(func(txApp core.App) error {

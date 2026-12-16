@@ -3,6 +3,7 @@
 package tunnel
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -235,4 +236,205 @@ func decodeStringSlice(r *core.Record, field string) []string {
 		return []string{}
 	}
 	return out
+}
+
+type effectiveProxyEntry struct {
+	ID            string
+	ServerID      string
+	Name          string
+	ProxyType     string
+	Enabled       bool
+	RemotePort    int
+	Subdomain     string
+	CustomDomains []string
+	Options       proxyConflictOptions
+	OwnedBy       string
+}
+
+type effectiveVisitorEntry struct {
+	ID          string
+	ServerID    string
+	Name        string
+	VisitorType string
+	Enabled     bool
+	BindAddr    string
+	BindPort    int
+}
+
+func proxyConflictOptionsFromMap(raw map[string]any) proxyConflictOptions {
+	if len(raw) == 0 {
+		return proxyConflictOptions{}
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return proxyConflictOptions{}
+	}
+	var out proxyConflictOptions
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
+func effectiveProxyFromApplied(id, serverID, ownedBy string, cfg AppliedProxyConfig) effectiveProxyEntry {
+	return effectiveProxyEntry{
+		ID:            id,
+		ServerID:      serverID,
+		Name:          strings.TrimSpace(cfg.Name),
+		ProxyType:     strings.ToLower(strings.TrimSpace(cfg.ProxyType)),
+		Enabled:       cfg.Enabled,
+		RemotePort:    cfg.RemotePort,
+		Subdomain:     strings.ToLower(strings.TrimSpace(cfg.Subdomain)),
+		CustomDomains: lowerNonEmpty(cfg.CustomDomains),
+		Options:       proxyConflictOptionsFromMap(cfg.Options),
+		OwnedBy:       strings.TrimSpace(ownedBy),
+	}
+}
+
+func effectiveVisitorFromApplied(id, serverID string, cfg AppliedVisitorConfig) effectiveVisitorEntry {
+	addr := strings.TrimSpace(cfg.BindAddr)
+	if addr == "" {
+		addr = "127.0.0.1"
+	}
+	return effectiveVisitorEntry{
+		ID:          id,
+		ServerID:    serverID,
+		Name:        strings.TrimSpace(cfg.Name),
+		VisitorType: strings.ToLower(strings.TrimSpace(cfg.VisitorType)),
+		Enabled:     cfg.Enabled,
+		BindAddr:    addr,
+		BindPort:    cfg.BindPort,
+	}
+}
+
+func checkProxyConflictsAgainst(target effectiveProxyEntry, others []effectiveProxyEntry) error {
+	if !target.Enabled {
+		return nil
+	}
+	switch target.ProxyType {
+	case "tcp", "udp", "http", "https", "tcpmux":
+	default:
+		return nil
+	}
+	if target.ProxyType == "tcp" || target.ProxyType == "udp" {
+		if target.RemotePort <= 0 {
+			return nil
+		}
+		for _, o := range others {
+			if o.ID == target.ID || !o.Enabled || o.ServerID != target.ServerID || o.ProxyType != target.ProxyType {
+				continue
+			}
+			if o.RemotePort == target.RemotePort && !target.Options.sharesWith(o.Options, target.ProxyType) {
+				return &ValidationError{
+					Field:   "remote_port",
+					Code:    CodePortConflict,
+					Message: fmt.Sprintf("Remote %s port %d is already used by proxy %q.", target.ProxyType, target.RemotePort, o.Name),
+					Params:  map[string]any{"name": o.Name},
+				}
+			}
+		}
+		return nil
+	}
+
+	for _, o := range others {
+		if o.ID == target.ID || !o.Enabled || o.ServerID != target.ServerID || o.ProxyType != target.ProxyType {
+			continue
+		}
+		if target.Options.sharesWith(o.Options, target.ProxyType) || (target.ProxyType == "http" && !slicesOverlap(target.Options.locations(), o.Options.locations())) {
+			continue
+		}
+		if target.Subdomain != "" && strings.EqualFold(o.Subdomain, target.Subdomain) {
+			return &ValidationError{
+				Field:   "subdomain",
+				Code:    CodeDomainConflict,
+				Message: fmt.Sprintf("Subdomain %q is already used by proxy %q.", target.Subdomain, o.Name),
+				Params:  map[string]any{"name": o.Name},
+			}
+		}
+		for _, d := range target.CustomDomains {
+			if slices.Contains(o.CustomDomains, d) {
+				return &ValidationError{
+					Field:   "custom_domains",
+					Code:    CodeDomainConflict,
+					Message: fmt.Sprintf("Domain %q is already used by proxy %q.", d, o.Name),
+					Params:  map[string]any{"name": o.Name},
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func visitorProtoFromType(vType string) string {
+	if strings.EqualFold(strings.TrimSpace(vType), "sudp") {
+		return "udp"
+	}
+	return "tcp"
+}
+
+func checkVisitorConflictsAgainst(target effectiveVisitorEntry, others []effectiveVisitorEntry) error {
+	if !target.Enabled || target.BindPort <= 0 {
+		return nil
+	}
+	targetProto := visitorProtoFromType(target.VisitorType)
+	for _, o := range others {
+		if o.ID == target.ID || !o.Enabled || o.BindPort != target.BindPort {
+			continue
+		}
+		if targetProto != visitorProtoFromType(o.VisitorType) {
+			continue
+		}
+		if bindAddrsOverlap(target.BindAddr, o.BindAddr) {
+			return &ValidationError{
+				Field:   "bind_port",
+				Code:    CodeBindConflict,
+				Message: fmt.Sprintf("Local port %d is already used by visitor %q.", target.BindPort, o.Name),
+				Params:  map[string]any{"name": o.Name},
+			}
+		}
+	}
+	return nil
+}
+
+// buildEffectiveVisitorsForPlan 构造本次 Plan 发布后的全宿主机访问者生效集合：
+//   - 本 Plan 涉及的服务器使用期望状态（排除其自身的 pending_delete 行与待删除服务器）；
+//   - 本 Plan 未涉及的其他服务器使用已发布（applied）状态，且其 pending_delete 行在尚未发布前仍算作生效占用。
+func buildEffectiveVisitorsForPlan(dbApp core.App, planServerSet map[string]bool) ([]effectiveVisitorEntry, error) {
+	allServers, err := dbApp.FindAllRecords(collections.CollectionFRPServers)
+	if err != nil {
+		return nil, err
+	}
+	srvByID := make(map[string]*core.Record, len(allServers))
+	for _, s := range allServers {
+		srvByID[s.Id] = s
+	}
+	allVisitors, err := dbApp.FindAllRecords(collections.CollectionFRPVisitors)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]effectiveVisitorEntry, 0, len(allVisitors))
+	for _, v := range allVisitors {
+		sid := v.GetString("server")
+		srv := srvByID[sid]
+		if srv == nil {
+			continue
+		}
+		if planServerSet[sid] {
+			if srv.GetBool("pending_delete") || v.GetBool("pending_delete") {
+				continue
+			}
+			out = append(out, effectiveVisitorFromApplied(v.Id, sid, desiredVisitorConfigFromRecord(v)))
+		} else {
+			// 其他未纳入本 Plan 的服务器按其已发布状态参与冲突校验（无论是否已标记 pending_delete）。
+			av := decodeAppliedVisitor(v)
+			if av == nil {
+				continue
+			}
+			// 仅当所属服务器已发布时其访问者处于运行生效范围。
+			as := decodeAppliedServer(srv)
+			if as == nil {
+				continue
+			}
+			out = append(out, effectiveVisitorFromApplied(v.Id, sid, *av))
+		}
+	}
+	return out, nil
 }

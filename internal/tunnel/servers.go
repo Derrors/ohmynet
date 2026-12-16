@@ -144,6 +144,10 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 // UpdateServer 更新 frp 服务器期望配置（不立即触发 DNS 解析、TUN 排除或 frpc 重载，需经预览与应用发布）。
 func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in ServerInput) (*ServerDTO, error) {
 	unlock := s.lockServer(id)
+	if err := s.ensureServerNotPublishing(id); err != nil {
+		unlock()
+		return nil, err
+	}
 	rec, err := s.findServerRecord(id)
 	if err != nil {
 		unlock()
@@ -264,6 +268,10 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 // DeleteServer 删除 frp 服务器：从未发布的服务器直接物理删除；已发布的服务器仅标记 pending_delete，经预览与应用后再停止运行实例并物理删除。
 func (s *Service) DeleteServer(ctx context.Context, actor, ip, id string) error {
 	unlock := s.lockServer(id)
+	if err := s.ensureServerNotPublishing(id); err != nil {
+		unlock()
+		return err
+	}
 	rec, err := s.findServerRecord(id)
 	if err != nil {
 		unlock()

@@ -48,17 +48,19 @@ type pendingTunnelPlan struct {
 }
 
 type manualPlanStepPayload struct {
-	mu              sync.Mutex
-	ServerID        string
-	Expected        serverFingerprints
-	Actor           string
-	IP              string
-	SnapshotIDs     map[string]string
-	SnapshotMu      *sync.Mutex
-	DBCommitted     bool
-	WasRunning      bool
-	WasSupervised   bool
-	PrevResolvedIPs []string
+	mu                sync.Mutex
+	ServerID          string
+	Expected          serverFingerprints
+	Actor             string
+	IP                string
+	SnapshotIDs       map[string]string
+	SnapshotMu        *sync.Mutex
+	DeferredSecretsMu *sync.Mutex
+	DeferredSecrets   *[]string
+	DBCommitted       bool
+	WasRunning        bool
+	WasSupervised     bool
+	PrevResolvedIPs   []string
 }
 
 func serverSnapshotTarget(serverID string) string {
@@ -716,15 +718,18 @@ func (s *Service) checkServerDeleteAllowed(ctx context.Context, srvID string, pr
 	return nil
 }
 
-func (s *Service) validateServerDesiredState(ctx context.Context, dbApp core.App, srv *core.Record, proxies, visitors []*core.Record) error {
+func (s *Service) validateServerDesiredState(ctx context.Context, dbApp core.App, srv *core.Record, proxies, visitors []*core.Record, planServerSet map[string]bool) error {
 	if srv.GetBool("pending_delete") {
 		return s.checkServerDeleteAllowed(ctx, srv.Id, proxies)
+	}
+	if len(planServerSet) == 0 {
+		planServerSet = map[string]bool{srv.Id: true}
 	}
 	desiredSrv := desiredServerConfigFromRecord(srv)
 	if _, err := s.validateServerInput(ctx, appliedServerToInput(desiredSrv), desiredSrv.Enabled); err != nil {
 		return err
 	}
-	if err := s.ensureUniqueServerNameTx(dbApp, desiredSrv.Name, srv.Id); err != nil {
+	if err := s.ensureUniqueServerNameForPlan(dbApp, desiredSrv.Name, srv.Id, planServerSet); err != nil {
 		return err
 	}
 
@@ -735,26 +740,49 @@ func (s *Service) validateServerDesiredState(ctx context.Context, dbApp core.App
 		}
 	}
 
+	// 构造同一服务器发布后的生效代理集合（含 owned 代理与非待删手动代理）用于名称与端口/域名冲突校验。
+	effectiveProxies := make([]effectiveProxyEntry, 0, len(proxies))
 	seenProxyNames := make(map[string]struct{}, len(proxies))
 	for _, p := range proxies {
+		owner := strings.TrimSpace(p.GetString("owned_by"))
+		if owner != "" {
+			cfg := desiredProxyConfigFromRecord(p)
+			if ap := decodeAppliedProxy(p); ap != nil {
+				cfg = *ap
+			}
+			if _, dup := seenProxyNames[cfg.Name]; dup {
+				return fmt.Errorf("%w: duplicate proxy name %q on server %s", ErrConflict, cfg.Name, srv.Id)
+			}
+			seenProxyNames[cfg.Name] = struct{}{}
+			effectiveProxies = append(effectiveProxies, effectiveProxyFromApplied(p.Id, srv.Id, owner, cfg))
+			continue
+		}
 		if p.GetBool("pending_delete") {
 			continue
 		}
-		name := strings.TrimSpace(p.GetString("name"))
-		if _, dup := seenProxyNames[name]; dup {
-			return fmt.Errorf("%w: duplicate proxy name %q on server %s", ErrConflict, name, srv.Id)
-		}
-		seenProxyNames[name] = struct{}{}
-		if strings.TrimSpace(p.GetString("owned_by")) != "" {
-			continue
-		}
 		dp := desiredProxyConfigFromRecord(p)
+		if _, dup := seenProxyNames[dp.Name]; dup {
+			return fmt.Errorf("%w: duplicate proxy name %q on server %s", ErrConflict, dp.Name, srv.Id)
+		}
+		seenProxyNames[dp.Name] = struct{}{}
 		if _, err := s.validateProxyInput(ctx, appliedProxyToInput(dp), dp.Enabled); err != nil {
 			return fmt.Errorf("proxy %q: %w", dp.Name, err)
 		}
-		if err := checkProxyConflicts(dbApp, p); err != nil {
+		effectiveProxies = append(effectiveProxies, effectiveProxyFromApplied(p.Id, srv.Id, "", dp))
+	}
+	for _, ep := range effectiveProxies {
+		if ep.OwnedBy != "" {
+			continue
+		}
+		if err := checkProxyConflictsAgainst(ep, effectiveProxies); err != nil {
 			return err
 		}
+	}
+
+	// 构造本次 Plan 发布后的全宿主机生效访问者集合（本 Plan 内服务器用期望状态，其余服务器用已发布 applied 状态且保留其未发布 pending_delete 占用）。
+	effectiveVisitors, err := buildEffectiveVisitorsForPlan(dbApp, planServerSet)
+	if err != nil {
+		return err
 	}
 
 	seenVisitorNames := make(map[string]struct{}, len(visitors))
@@ -775,24 +803,38 @@ func (s *Service) validateServerDesiredState(ctx context.Context, dbApp core.App
 		if _, err := s.validateVisitorInput(ctx, srv.Id, v.Id, appliedVisitorToInput(dv), dv.Enabled); err != nil {
 			return fmt.Errorf("visitor %q: %w", dv.Name, err)
 		}
-		if err := checkVisitorConflicts(dbApp, v); err != nil {
+		if err := checkVisitorConflictsAgainst(effectiveVisitorFromApplied(v.Id, srv.Id, dv), effectiveVisitors); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Service) ensureUniqueServerNameTx(dbApp core.App, name, excludeID string) error {
-	exprs := []dbx.Expression{dbx.HashExp{"name": name}}
-	if excludeID != "" {
-		exprs = append(exprs, dbx.Not(dbx.HashExp{"id": excludeID}))
-	}
-	recs, err := dbApp.FindAllRecords(collections.CollectionFRPServers, exprs...)
+func (s *Service) ensureUniqueServerNameForPlan(dbApp core.App, name, excludeID string, planServerSet map[string]bool) error {
+	allServers, err := dbApp.FindAllRecords(collections.CollectionFRPServers)
 	if err != nil {
 		return err
 	}
-	if len(recs) > 0 {
-		return fmt.Errorf("%w: server name %q already exists", ErrConflict, name)
+	for _, other := range allServers {
+		if other.Id == excludeID {
+			continue
+		}
+		if planServerSet[other.Id] {
+			if other.GetBool("pending_delete") {
+				continue
+			}
+			if strings.TrimSpace(other.GetString("name")) == name {
+				return fmt.Errorf("%w: server name %q already exists", ErrConflict, name)
+			}
+			continue
+		}
+		// 非本 Plan 服务器：同时校验已发布名称与期望名称（数据库唯一索引约束期望名称）。
+		if strings.TrimSpace(other.GetString("name")) == name {
+			return fmt.Errorf("%w: server name %q already exists", ErrConflict, name)
+		}
+		if ap := decodeAppliedServer(other); ap != nil && strings.TrimSpace(ap.Name) == name {
+			return fmt.Errorf("%w: server name %q conflicts with published server %s", ErrConflict, name, other.Id)
+		}
 	}
 	return nil
 }
@@ -830,7 +872,38 @@ func (s *Service) PreviewPendingChanges(ctx context.Context, actor, serverID str
 	affectedIDs := make([]string, 0)
 	var warnings []string
 
+	// 先筛选本次预览真正包含待发布变更的服务器集合，使跨服务器冲突校验精确对应「本次发布后的生效状态」。
+	planServerSet := make(map[string]bool, len(srvIDs))
+	pendingIDs := make([]string, 0, len(srvIDs))
 	for _, sid := range srvIDs {
+		unlock := s.lockServer(sid)
+		srv, err := s.findServerRecord(sid)
+		if err != nil {
+			unlock()
+			if errors.Is(err, ErrNotFound) && scopeID == "" {
+				continue
+			}
+			return nil, err
+		}
+		proxies, err := s.listProxyRecords(sid)
+		if err != nil {
+			unlock()
+			return nil, err
+		}
+		visitors, err := s.listVisitorRecords(sid)
+		if err != nil {
+			unlock()
+			return nil, err
+		}
+		hasPending := countServerPendingChanges(srv, proxies, visitors) > 0
+		unlock()
+		if hasPending {
+			planServerSet[sid] = true
+			pendingIDs = append(pendingIDs, sid)
+		}
+	}
+
+	for _, sid := range pendingIDs {
 		unlock := s.lockServer(sid)
 		srv, err := s.findServerRecord(sid)
 		if err != nil {
@@ -854,7 +927,7 @@ func (s *Service) PreviewPendingChanges(ctx context.Context, actor, serverID str
 			unlock()
 			continue
 		}
-		if err := s.validateServerDesiredState(ctx, s.app, srv, proxies, visitors); err != nil {
+		if err := s.validateServerDesiredState(ctx, s.app, srv, proxies, visitors, planServerSet); err != nil {
 			unlock()
 			return nil, err
 		}
@@ -1156,6 +1229,35 @@ func (s *Service) ApplyPendingPlan(ctx context.Context, actor, ip, planID string
 		return nil, err
 	}
 
+	// 预先收集待删除服务器与待物理删除代理名，在整个 Plan（含回滚）完成前锁定发布态，
+	// 阻止并发手动编辑与并发二次发布，并防止 owned 代理在 DB 提交到热加载间隙抢占被删代理名。
+	deletingServers := make(map[string]bool)
+	deletedProxyNames := make(map[string][]string)
+	for _, ch := range pending.Plan.Changes {
+		beforeSt, isManual, _ := decodeManualServerChangeState(ch.Before)
+		if !isManual || beforeSt == nil {
+			continue
+		}
+		sid := strings.TrimSpace(beforeSt.ServerID)
+		if ch.Op == reconcile.OpDelete {
+			deletingServers[sid] = true
+		}
+		for _, p := range beforeSt.Proxies {
+			if ch.Op == reconcile.OpDelete || p.PendingDelete {
+				if p.Config.Name != "" {
+					deletedProxyNames[sid] = append(deletedProxyNames[sid], p.Config.Name)
+				}
+				if p.DesiredConfig != nil && p.DesiredConfig.Name != "" {
+					deletedProxyNames[sid] = append(deletedProxyNames[sid], p.DesiredConfig.Name)
+				}
+			}
+		}
+	}
+	if err := s.acquirePublishingServers(cleanID, pending.ServerIDs, deletingServers, deletedProxyNames); err != nil {
+		return nil, err
+	}
+	defer s.releasePublishingServers(cleanID, pending.ServerIDs)
+
 	// 执行前预检所有服务器的期望与已发布双指纹，任一漂移则立即返回 409，不启动部分写入。
 	for _, sid := range pending.ServerIDs {
 		unlock := s.lockServer(sid)
@@ -1175,16 +1277,25 @@ func (s *Service) ApplyPendingPlan(ctx context.Context, actor, ip, planID string
 
 	snapIDs := make(map[string]string, len(pending.ServerIDs))
 	var snapMu sync.Mutex
+	var deferredSecretsMu sync.Mutex
+	var deferredSecrets []string
 	for i := range pending.Plan.Changes {
 		if pl, ok := pending.Plan.Changes[i].Payload[tunnelManualPayloadKey].(*manualPlanStepPayload); ok && pl != nil {
 			pl.Actor = actor
 			pl.IP = ip
 			pl.SnapshotIDs = snapIDs
 			pl.SnapshotMu = &snapMu
+			pl.DeferredSecretsMu = &deferredSecretsMu
+			pl.DeferredSecrets = &deferredSecrets
 		}
 	}
 
 	res, execErr := s.reconciler.Execute(ctx, actor, pending.Plan)
+	planSuccess := execErr == nil && res != nil && res.Success
+	if planSuccess && len(deferredSecrets) > 0 {
+		// 仅在整个 Plan 全部步骤成功后才执行不可逆的脱离引用密钥清理，避免后续步骤失败回滚后出现悬空密钥引用。
+		s.cleanupUnreferencedSecrets(ctx, actor, ip, dedupeNonEmpty(deferredSecrets))
+	}
 	appliedCount := 0
 	if res != nil {
 		for _, st := range res.Steps {
@@ -1195,7 +1306,7 @@ func (s *Service) ApplyPendingPlan(ctx context.Context, actor, ip, planID string
 	}
 	resp := &TunnelPlanApplyResponse{
 		PlanID:         pending.Plan.ID,
-		Success:        execErr == nil && res != nil && res.Success,
+		Success:        planSuccess,
 		ServersApplied: appliedCount,
 		SnapshotIDs:    snapIDs,
 		Result:         res,
@@ -1481,7 +1592,15 @@ func (s *Service) applyManualServerDelete(
 	if len(prevIPs) > 0 {
 		s.handoffSharedIPs(ctx, serverID, prevIPs)
 	}
-	s.cleanupUnreferencedSecrets(ctx, actor, ip, secretIDs)
+	if len(secretIDs) > 0 {
+		if payload != nil && payload.DeferredSecrets != nil && payload.DeferredSecretsMu != nil {
+			payload.DeferredSecretsMu.Lock()
+			*payload.DeferredSecrets = append(*payload.DeferredSecrets, secretIDs...)
+			payload.DeferredSecretsMu.Unlock()
+		} else {
+			s.cleanupUnreferencedSecrets(ctx, actor, ip, secretIDs)
+		}
+	}
 
 	appliedNow := time.Now().UTC()
 	if snap, snapErr := s.saveServerSnapshot(ctx, actor, serverID, ServerSnapshotContent{
@@ -1545,7 +1664,7 @@ func (s *Service) applyManualServerUpsert(
 			return fmt.Errorf("%w: server %s changed before apply", ErrPlanDrifted, serverID)
 		}
 	}
-	if err := s.validateServerDesiredState(ctx, s.app, srv, proxies, visitors); err != nil {
+	if err := s.validateServerDesiredState(ctx, s.app, srv, proxies, visitors, map[string]bool{serverID: true}); err != nil {
 		unlock()
 		return err
 	}
@@ -1760,7 +1879,13 @@ func (s *Service) applyManualServerUpsert(
 		}
 	}
 	if len(detached) > 0 {
-		s.cleanupUnreferencedSecrets(ctx, actor, ip, detached)
+		if payload != nil && payload.DeferredSecrets != nil && payload.DeferredSecretsMu != nil {
+			payload.DeferredSecretsMu.Lock()
+			*payload.DeferredSecrets = append(*payload.DeferredSecrets, detached...)
+			payload.DeferredSecretsMu.Unlock()
+		} else {
+			s.cleanupUnreferencedSecrets(ctx, actor, ip, detached)
+		}
 	}
 
 	appliedNow := time.Now().UTC()
@@ -2041,6 +2166,10 @@ func (s *Service) DiscardPendingChanges(ctx context.Context, actor, ip, serverID
 
 	for _, sid := range srvIDs {
 		unlock := s.lockServer(sid)
+		if err := s.ensureServerNotPublishing(sid); err != nil {
+			unlock()
+			return nil, err
+		}
 		srv, err := s.findServerRecord(sid)
 		if err != nil {
 			unlock()
@@ -2326,6 +2455,9 @@ func (s *Service) RollbackServerFromSnapshot(ctx context.Context, actor, ip, ser
 
 	unlock := s.lockServer(cleanSrvID)
 	defer unlock()
+	if err := s.ensureServerNotPublishing(cleanSrvID); err != nil {
+		return nil, err
+	}
 
 	srv, err := s.findServerRecord(cleanSrvID)
 	if err != nil {
@@ -2377,7 +2509,7 @@ func (s *Service) RollbackServerFromSnapshot(ctx context.Context, actor, ip, ser
 		}
 	}
 
-	if err := s.ensureUniqueServerNameTx(s.app, targetSrv.Name, srv.Id); err != nil {
+	if err := s.ensureUniqueServerNameForPlan(s.app, targetSrv.Name, srv.Id, map[string]bool{srv.Id: true}); err != nil {
 		return nil, err
 	}
 
@@ -2597,7 +2729,7 @@ func (s *Service) RollbackServerFromSnapshot(ctx context.Context, actor, ip, ser
 		if err != nil {
 			return err
 		}
-		return s.validateServerDesiredState(ctx, txApp, reloadedSrv, reloadedProxies, reloadedVisitors)
+		return s.validateServerDesiredState(ctx, txApp, reloadedSrv, reloadedProxies, reloadedVisitors, map[string]bool{srv.Id: true})
 	}); err != nil {
 		return nil, err
 	}
@@ -2624,6 +2756,85 @@ func (s *Service) RollbackServerFromSnapshot(ctx context.Context, actor, ip, ser
 		SnapshotID:          cleanSnapID,
 		PendingChangesCount: pendingCount,
 	}, nil
+}
+
+// GetPublishedServer 返回单个已发布 frp 服务器的只读视图（供 exposure 等外部模块消费）。
+// 若服务器从未发布或正处于 pending_delete 状态，则按不可用返回 ErrServerUnavailable。
+func (s *Service) GetPublishedServer(_ context.Context, id string) (*PublishedServerView, error) {
+	rec, err := s.findServerRecord(id)
+	if err != nil {
+		return nil, err
+	}
+	if rec.GetBool("pending_delete") {
+		return nil, fmt.Errorf("%w: server %s is pending deletion", ErrServerUnavailable, rec.Id)
+	}
+	applied := decodeAppliedServer(rec)
+	if applied == nil {
+		return nil, fmt.Errorf("%w: server %s has not been published", ErrServerUnavailable, rec.Id)
+	}
+	return &PublishedServerView{
+		ID:         rec.Id,
+		Name:       applied.Name,
+		AgentID:    applied.Agent,
+		ServerAddr: applied.ServerAddr,
+		ServerPort: applied.ServerPort,
+		Enabled:    applied.Enabled,
+		AutoStart:  applied.AutoStart,
+	}, nil
+}
+
+// ListPublishedServers 返回所有已发布（applied 非空）的 frp 服务器只读视图（含尚未发布删除的运行中服务器，供流量入站映射等只读消费）。
+func (s *Service) ListPublishedServers(_ context.Context) ([]PublishedServerView, error) {
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).OrderBy("created ASC").All(&recs); err != nil {
+		return nil, err
+	}
+	out := make([]PublishedServerView, 0, len(recs))
+	for _, r := range recs {
+		applied := decodeAppliedServer(r)
+		if applied == nil {
+			continue
+		}
+		out = append(out, PublishedServerView{
+			ID:         r.Id,
+			Name:       applied.Name,
+			AgentID:    applied.Agent,
+			ServerAddr: applied.ServerAddr,
+			ServerPort: applied.ServerPort,
+			Enabled:    applied.Enabled,
+			AutoStart:  applied.AutoStart,
+		})
+	}
+	return out, nil
+}
+
+// ListPublishedProxies 返回指定服务器下所有已发布（applied 非空）代理的只读视图。
+func (s *Service) ListPublishedProxies(_ context.Context, serverID string) ([]PublishedProxyView, error) {
+	recs, err := s.listProxyRecords(strings.TrimSpace(serverID))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PublishedProxyView, 0, len(recs))
+	for _, r := range recs {
+		applied := decodeAppliedProxy(r)
+		if applied == nil {
+			continue
+		}
+		out = append(out, PublishedProxyView{
+			ID:        r.Id,
+			ServerID:  r.GetString("server"),
+			Name:      applied.Name,
+			ProxyType: applied.ProxyType,
+			Transport: clonePlainMap(applied.Transport),
+			Enabled:   applied.Enabled,
+			OwnedBy:   strings.TrimSpace(r.GetString("owned_by")),
+		})
+	}
+	return out, nil
 }
 
 // -----------------------------------------------------------------------------
