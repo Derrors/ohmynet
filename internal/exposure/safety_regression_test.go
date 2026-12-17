@@ -1,6 +1,6 @@
 package exposure_test
 
-// 后端预审探针与回归测试（B1 / M3 / M4 / M5 / M7 / S1）。
+// 暴露计划漂移、回滚安全、策略解析与状态一致性回归测试。
 
 import (
 	"context"
@@ -67,13 +67,13 @@ func (f *failingListOwnedDDNS) ListOwned(owner string) ([]ddns.RecordDTO, error)
 	return f.DDNSManager.ListOwned(owner)
 }
 
-// newProbeService 基于同一 env 组装一个独立的 exposure.Service，使 ddns 模块带前置钩子，可替换 mihomo/ddns 实现。
-func newProbeService(t *testing.T, env *exposureTestEnv, ddnsHook *hookModule, mh exposure.MihomoManagedSyncer) *exposure.Service {
+// newHookedExposureService 基于同一 env 组装独立的 exposure.Service，使 ddns 模块带前置钩子并可替换 mihomo/ddns 实现。
+func newHookedExposureService(t *testing.T, env *exposureTestEnv, ddnsHook *hookModule, mh exposure.MihomoManagedSyncer) *exposure.Service {
 	t.Helper()
-	return newProbeServiceWithDDNS(t, env, ddnsHook, mh, env.ddnsSvc)
+	return newHookedExposureServiceWithDDNS(t, env, ddnsHook, mh, env.ddnsSvc)
 }
 
-func newProbeServiceWithDDNS(t *testing.T, env *exposureTestEnv, ddnsHook *hookModule, mh exposure.MihomoManagedSyncer, ddnsMgr exposure.DDNSManager) *exposure.Service {
+func newHookedExposureServiceWithDDNS(t *testing.T, env *exposureTestEnv, ddnsHook *hookModule, mh exposure.MihomoManagedSyncer, ddnsMgr exposure.DDNSManager) *exposure.Service {
 	t.Helper()
 	rec := reconcile.NewExecutor(env.auditSvc)
 	ddnsHook.inner = env.ddnsSvc
@@ -97,7 +97,7 @@ func newProbeServiceWithDDNS(t *testing.T, env *exposureTestEnv, ddnsHook *hookM
 	return svc
 }
 
-func probeWaitJob(t *testing.T, svc *exposure.Service, jobID string) *exposure.JobDTO {
+func waitExposureJob(t *testing.T, svc *exposure.Service, jobID string) *exposure.JobDTO {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
@@ -114,11 +114,11 @@ func probeWaitJob(t *testing.T, svc *exposure.Service, jobID string) *exposure.J
 	return nil
 }
 
-func probeCreateFRPExposure(t *testing.T, svc *exposure.Service, env *exposureTestEnv, host string) (*exposure.ExposureDTO, string) {
+func createFRPExposureFixture(t *testing.T, svc *exposure.Service, env *exposureTestEnv, host string) (*exposure.ExposureDTO, string) {
 	t.Helper()
 	provID := env.seedFakeDNSProvider(t, "fake-dns-"+host, []string{"example.com"})
 	accID := env.seedACMEAccount(t)
-	frpID, _ := env.seedFRPServer(t, "vps-"+host, "tok-probe", true)
+	frpID, _ := env.seedFRPServer(t, "vps-"+host, "tok-fixture", true)
 	s := env.seedService(t, "svc-"+host, "http", "192.168.1.40", 8080)
 	exp, err := svc.CreateExposure(context.Background(), "admin", "127.0.0.1", exposure.ExposureInput{
 		Service: s.ID, Hostname: host, Strategy: exposure.StrategyFRP,
@@ -131,13 +131,13 @@ func probeCreateFRPExposure(t *testing.T, svc *exposure.Service, env *exposureTe
 	return exp, provID
 }
 
-// B1 (1a)：job 执行到 ddns 步骤前远端新出现的未纳管同名记录，不得被 OpCreate 静默覆盖，必须报漂移并保留原值。
-func TestZZReviewOpCreateSilentlyAdoptsUnmanagedRemote(t *testing.T) {
+// job 执行到 ddns 步骤前远端新出现的未纳管同名记录，不得被 OpCreate 静默覆盖，必须报漂移并保留原值。
+func TestOpCreateRejectsUnmanagedRemoteDrift(t *testing.T) {
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	hook := &hookModule{}
-	svc := newProbeService(t, env, hook, nil)
-	exp, provID := probeCreateFRPExposure(t, svc, env, "race1.example.com")
+	svc := newHookedExposureService(t, env, hook, nil)
+	exp, provID := createFRPExposureFixture(t, svc, env, "race1.example.com")
 
 	var seeded provider.Record
 	hook.before = func(c reconcile.Change) {
@@ -153,7 +153,7 @@ func TestZZReviewOpCreateSilentlyAdoptsUnmanagedRemote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	j := probeWaitJob(t, svc, acc.JobID)
+	j := waitExposureJob(t, svc, acc.JobID)
 	snap := env.fakeStore.Snapshot(provID)
 	t.Logf("job=%s err=%q remote=%+v seededID=%s", j.Status, j.Error, snap, seeded.ID)
 	if j.Status != exposure.JobStatusFailed {
@@ -173,13 +173,13 @@ func TestZZReviewOpCreateSilentlyAdoptsUnmanagedRemote(t *testing.T) {
 	}
 }
 
-// B1 (1b)：ddns OpCreate 失败时，回滚不得删除远端未纳管同名记录。
-func TestZZReviewFailedOpCreateRollbackDeletesUnmanagedRemote(t *testing.T) {
+// ddns OpCreate 失败时，回滚不得删除远端未纳管同名记录。
+func TestFailedOpCreateRollbackPreservesUnmanagedRemote(t *testing.T) {
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	hook := &hookModule{}
-	svc := newProbeService(t, env, hook, nil)
-	exp, provID := probeCreateFRPExposure(t, svc, env, "race2.example.com")
+	svc := newHookedExposureService(t, env, hook, nil)
+	exp, provID := createFRPExposureFixture(t, svc, env, "race2.example.com")
 
 	var seeded provider.Record
 	hook.before = func(c reconcile.Change) {
@@ -196,7 +196,7 @@ func TestZZReviewFailedOpCreateRollbackDeletesUnmanagedRemote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	j := probeWaitJob(t, svc, acc.JobID)
+	j := waitExposureJob(t, svc, acc.JobID)
 	env.fakeStore.ClearFaults(provID)
 	snap := env.fakeStore.Snapshot(provID)
 	t.Logf("job=%s remote=%+v", j.Status, snap)
@@ -214,14 +214,14 @@ func TestZZReviewFailedOpCreateRollbackDeletesUnmanagedRemote(t *testing.T) {
 	}
 }
 
-// M3：mihomo OwnerSync 失败时必须将 status_detail.mihomo 与 Exposure 标为 degraded，并可通过 RetryMihomoSync 单独重试恢复。
-func TestZZReviewMihomoOwnerSyncFailureInvisible(t *testing.T) {
+// mihomo OwnerSync 失败时必须将 status_detail.mihomo 与 Exposure 标为 degraded，并可通过 RetryMihomoSync 单独重试恢复。
+func TestMihomoOwnerSyncFailureMarksDegradedAndRecoversOnRetry(t *testing.T) {
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	fm := &failingMihomo{stubMihomoManaged: newStubMihomoManaged()}
 	fm.fail.Store(true)
-	svc := newProbeService(t, env, &hookModule{}, fm)
-	exp, _ := probeCreateFRPExposure(t, svc, env, "mh.example.com")
+	svc := newHookedExposureService(t, env, &hookModule{}, fm)
+	exp, _ := createFRPExposureFixture(t, svc, env, "mh.example.com")
 	prev, err := svc.PreviewPlan(ctx, "admin", exp.ID, exposure.PlanActionApply)
 	if err != nil {
 		t.Fatal(err)
@@ -230,7 +230,7 @@ func TestZZReviewMihomoOwnerSyncFailureInvisible(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	j := probeWaitJob(t, svc, acc.JobID)
+	j := waitExposureJob(t, svc, acc.JobID)
 	if j.Status != exposure.JobStatusSucceeded {
 		t.Fatalf("D3: OwnerSync failure must not fail/rollback Exposure apply job, got %+v", j)
 	}
@@ -267,8 +267,8 @@ func TestZZReviewMihomoOwnerSyncFailureInvisible(t *testing.T) {
 	}
 }
 
-// M4：修订后的 §5.2 规则 — 已确认 open 的 direct 端口中若存在等于 frps vhostHTTPSPort 的端口，优先选用该端口并得到 hybrid。
-func TestZZReviewAutoIgnoresSecondOpenPortMatchingVhost(t *testing.T) {
+// 已确认 open 的 direct 端口中若存在等于 frps vhostHTTPSPort 的端口，auto 策略优先选用该端口并得到 hybrid。
+func TestAutoStrategyMatchesSecondOpenPortEqualToVhost(t *testing.T) {
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	if _, err := env.ingressSvc.UpdateSettings(ctx, "admin", "127.0.0.1", ingress.Settings{
@@ -303,9 +303,9 @@ func TestZZReviewAutoIgnoresSecondOpenPortMatchingVhost(t *testing.T) {
 	}
 }
 
-// M5：UpdateExposure 改 hostname 后（尚未 Apply），EnabledHostnames 必须继续返回已生效旧域名，不暴露未生效新域名；
+// UpdateExposure 改 hostname 后（尚未 Apply），EnabledHostnames 必须继续返回已生效旧域名，不暴露未生效新域名；
 // Apply 成功后切换为新域名并触发缓存失效。
-func TestZZReviewEnabledHostnamesUsesUnappliedHostname(t *testing.T) {
+func TestEnabledHostnamesExcludesUnappliedHostnameChange(t *testing.T) {
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	provID := env.seedFakeDNSProvider(t, "fake-dns", []string{"example.com"})
@@ -365,16 +365,16 @@ func TestZZReviewEnabledHostnamesUsesUnappliedHostname(t *testing.T) {
 	}
 }
 
-// M7 #1：DeleteDraftExposure 检查受管资源时 ListOwned 报错不得被吞掉，必须返回错误且保留 Exposure 记录。
-func TestZZReviewDeleteDraftDoesNotSwallowListOwnedError(t *testing.T) {
+// DeleteDraftExposure 检查受管资源时 ListOwned 报错不得被吞掉，必须返回错误且保留 Exposure 记录。
+func TestDeleteDraftDoesNotSwallowListOwnedError(t *testing.T) {
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	failDDNS := &failingListOwnedDDNS{
 		DDNSManager: env.ddnsSvc,
 		failErr:     errors.New("simulated ddns db read failure"),
 	}
-	svc := newProbeServiceWithDDNS(t, env, &hookModule{}, nil, failDDNS)
-	exp, _ := probeCreateFRPExposure(t, svc, env, "m7draft.example.com")
+	svc := newHookedExposureServiceWithDDNS(t, env, &hookModule{}, nil, failDDNS)
+	exp, _ := createFRPExposureFixture(t, svc, env, "m7draft.example.com")
 
 	err := svc.DeleteDraftExposure(ctx, "admin", "127.0.0.1", exp.ID)
 	if err == nil {
@@ -385,8 +385,8 @@ func TestZZReviewDeleteDraftDoesNotSwallowListOwnedError(t *testing.T) {
 	}
 }
 
-// M7 #2：PlanActionDelete 受管资源清理成功后若删除 exposures 行失败，不得把记录卡在 applying，必须标为 error 且 job 标为 failed。
-func TestZZReviewDeletePlanDBDeleteFailureMarksExposureError(t *testing.T) {
+// PlanActionDelete 受管资源清理成功后若删除 exposures 行失败，不得把记录卡在 applying，必须标为 error 且 job 标为 failed。
+func TestDeletePlanDBDeleteFailureMarksExposureError(t *testing.T) {
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	provID := env.seedFakeDNSProvider(t, "fake-dns-m7del", []string{"example.com"})
@@ -439,8 +439,8 @@ func TestZZReviewDeletePlanDBDeleteFailureMarksExposureError(t *testing.T) {
 	}
 }
 
-// S1：fingerprint 必须覆盖 agent 派生的公网 IP / vhost 端口以及被复用的外部证书；预览后若变化，Apply 必须返回 409 fingerprint mismatch。
-func TestZZReviewPlanFingerprintCoversAgentConfigAndReusedCert(t *testing.T) {
+// fingerprint 必须覆盖 agent 派生的公网 IP / vhost 端口以及被复用的外部证书；预览后若变化，Apply 必须返回 409 fingerprint mismatch。
+func TestPlanFingerprintCoversAgentConfigAndReusedCert(t *testing.T) {
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	provID := env.seedFakeDNSProvider(t, "fake-dns-s1", []string{"example.com"})

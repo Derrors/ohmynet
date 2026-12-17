@@ -404,3 +404,69 @@ func TestMDNSAllowlistedTXTModelExtractionAndSecretDrop(t *testing.T) {
 		t.Fatalf("unexpected Cast obs: %+v", obs[2])
 	}
 }
+
+// mDNS 主机名中的控制字符（ESC、换行）不得原样进入观测 Hostname。
+func TestMDNSHostnameRejectsControlChars(t *testing.T) {
+	pkt := make([]byte, 12)
+	binary.BigEndian.PutUint16(pkt[2:4], 0x8400)
+	binary.BigEndian.PutUint16(pkt[6:8], 1)
+	labels := []string{"\x1b[2Jevil\nhost", "local"}
+	for _, l := range labels {
+		pkt = append(pkt, byte(len(l)))
+		pkt = append(pkt, l...)
+	}
+	pkt = append(pkt, 0)
+	rr := make([]byte, 10)
+	binary.BigEndian.PutUint16(rr[0:2], 1)
+	binary.BigEndian.PutUint16(rr[2:4], 1)
+	binary.BigEndian.PutUint16(rr[8:10], 4)
+	pkt = append(pkt, rr...)
+	pkt = append(pkt, 192, 168, 1, 77)
+
+	conn := &fakePacketConn{
+		local:    &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50001},
+		incoming: []fakePacket{{data: pkt, from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 77), Port: 5353}}},
+	}
+	netMgr := netx.NewManager(netx.Config{Sys: newLANSysNetFixture()})
+	cli := discovery.NewMDNSClient(netMgr, discovery.MDNSOptions{
+		CollectWindow: 50 * time.Millisecond,
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+	})
+	obs, _, err := cli.Discover(context.Background(), "", time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range obs {
+		if strings.ContainsAny(o.Hostname, "\x1b\n") {
+			t.Fatalf("hostname with control characters accepted: %q", o.Hostname)
+		}
+	}
+}
+
+// mDNS 须按 RFC 6762 §11 仅接受本链路来源，拒绝非本链路公网来源的伪造应答。
+func TestMDNSRejectsOffLinkResponder(t *testing.T) {
+	pkt := make([]byte, 12)
+	binary.BigEndian.PutUint16(pkt[2:4], 0x8400)
+	binary.BigEndian.PutUint16(pkt[6:8], 1)
+	pkt = append(pkt, encodeTestDNSName("spoof.local")...)
+	rr := make([]byte, 10)
+	binary.BigEndian.PutUint16(rr[0:2], 1)
+	binary.BigEndian.PutUint16(rr[2:4], 1)
+	binary.BigEndian.PutUint16(rr[8:10], 4)
+	pkt = append(pkt, rr...)
+	pkt = append(pkt, 192, 168, 1, 1)
+
+	conn := &fakePacketConn{
+		local:    &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50002},
+		incoming: []fakePacket{{data: pkt, from: &net.UDPAddr{IP: net.IPv4(203, 0, 113, 9), Port: 5353}}},
+	}
+	netMgr := netx.NewManager(netx.Config{Sys: newLANSysNetFixture()})
+	cli := discovery.NewMDNSClient(netMgr, discovery.MDNSOptions{
+		CollectWindow: 50 * time.Millisecond,
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+	})
+	obs, _, _ := cli.Discover(context.Background(), "", time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC))
+	if len(obs) != 0 {
+		t.Fatalf("off-link responder 203.0.113.9 accepted, produced %+v", obs)
+	}
+}

@@ -119,10 +119,10 @@ func TestGlobalSwitchSecondLineBlocksWritesWithZeroRequests(t *testing.T) {
 	}
 }
 
-// TestFixedParametersD3AndPortValidation 验证 M6b D3 / §7 #1：
+// TestFixedParametersAndPortValidation 验证：
 // NewRemoteHost=""、NewProtocol="TCP"、NewInternalClient 强制取物理网卡 IPv4 源地址、
 // 端口范围 1024–65535 且拒绝管理界面端口、描述必须以 ohmynet: 开头。
-func TestFixedParametersD3AndPortValidation(t *testing.T) {
+func TestFixedParametersAndPortValidation(t *testing.T) {
 	mock := igdmock.New(igdmock.Config{WANIPv4: "203.0.113.10"})
 	defer mock.Close()
 	loc := mock.Locator("192.168.1.42", "192.168.1.1")

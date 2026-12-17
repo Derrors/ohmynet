@@ -1,6 +1,7 @@
 package proxy_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -395,4 +396,124 @@ rules:
 			t.Fatalf("expected disallowed diff when unknown group field is dropped, got %+v", rt)
 		}
 	})
+}
+
+// local_file provider 的 path 试图指向配置目录之外（相对 ../、绝对路径、目录符号链接）时必须拒绝导入。
+func TestImportRejectsLocalFilePathEscape(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, mode := range []string{"dotdot", "abs", "dirsymlink"} {
+		h := newTestProxyHarness(t, "mixed-port: 7890\n")
+		cfgDir := filepath.Dir(h.configPath)
+		outside := filepath.Join(filepath.Dir(cfgDir), "outside")
+		_ = os.MkdirAll(outside, 0o750)
+		secretFile := filepath.Join(outside, "secret.yaml")
+		_ = os.WriteFile(secretFile, []byte("proxies:\n  - {name: LEAK, type: ss, server: 203.0.113.9, port: 1, cipher: x, password: OUTSIDESENTINEL}\n"), 0o600)
+		var p string
+		switch mode {
+		case "dotdot":
+			p = "../outside/secret.yaml"
+		case "abs":
+			p = secretFile
+		case "dirsymlink":
+			_ = os.Symlink(outside, filepath.Join(cfgDir, "providers"))
+			p = "./providers/secret.yaml"
+		}
+		cfg := "mixed-port: 7890\nproxy-providers:\n  F:\n    type: file\n    path: " + p + "\nproxy-groups:\n  - {name: G, type: select, use: [F]}\nrules:\n  - MATCH,G\n"
+		_ = os.WriteFile(h.configPath, []byte(cfg), 0o640)
+		imp, err := h.svc.ImportInstanceConfig(ctx, "a", "192.0.2.1", h.instanceID, proxy.ImportOptions{})
+		if err == nil {
+			t.Errorf("[%s] import read file outside config dir (path=%q, round_trip_ok=%v)", mode, p, imp.RoundTripOK)
+		}
+	}
+}
+
+// 多种常见 YAML 写法导入后，首次预览必须为 noop；含 YAML 锚点的配置必须拒绝导入。
+func TestImportFirstApplyNoopAcrossYAMLStyles(t *testing.T) {
+	t.Parallel()
+	cases := map[string]string{
+		"flow_and_comments": `mixed-port: 7890
+# 节点
+proxies:
+  - {name: "SS-A", type: ss, server: 198.51.100.10, port: 8388, cipher: aes-128-gcm, password: "pw-a"}  # 行尾注释
+  - name: 'SS-B'
+    type: ss
+    server: 198.51.100.11
+    port: "8389"
+    cipher: aes-128-gcm
+    password: pw-b
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [SS-A, SS-B, DIRECT]}
+rules:
+  # 注释
+  - DOMAIN-SUFFIX,example.com,Proxy
+  - "MATCH,DIRECT"
+dns:
+  enable: true
+`,
+		"anchors_merge": `proxies:
+  - name: SS-A
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: pw-a
+base: &base
+  type: url-test
+  url: http://example.com/204
+  interval: 300
+proxy-groups:
+  - <<: *base
+    name: Auto
+    proxies: [SS-A]
+  - name: Proxy
+    type: select
+    proxies:
+      - Auto
+      - DIRECT
+rules:
+  - MATCH,Proxy
+`,
+		"managed_keys_interleaved_and_nulls": `rules:
+  - MATCH,Proxy
+port: 7890
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - DIRECT
+proxies:
+rule-providers:
+log-level: info
+`,
+	}
+	for name, raw := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			h := newTestProxyHarness(t, raw)
+			imp, err := h.svc.ImportInstanceConfig(ctx, "admin", "127.0.0.1", h.instanceID, proxy.ImportOptions{})
+			if name == "anchors_merge" {
+				if err == nil || !strings.Contains(strings.ToLower(err.Error()), "anchor") {
+					t.Fatalf("expected anchors_merge rejected for YAML anchors, got imp=%+v err=%v", imp, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("import: %v", err)
+			}
+			if !imp.RoundTripOK {
+				t.Fatalf("round trip not ok: %+v", *imp.Report.RoundTrip)
+			}
+			if _, err := h.svc.SwitchProxyMode(ctx, "admin", "127.0.0.1", h.instanceID, proxy.ProxyModeFull); err != nil {
+				t.Fatalf("switch: %v", err)
+			}
+			prev, err := h.svc.PreviewApply(ctx, h.instanceID)
+			if err != nil {
+				t.Fatalf("preview: %v", err)
+			}
+			if !prev.Noop || prev.RedactedConfigDiff != "" || len(prev.Summary.GroupsChanged) != 0 {
+				t.Fatalf("expected noop first preview, got noop=%v groups_changed=%v diff:\n%s", prev.Noop, prev.Summary.GroupsChanged, prev.RedactedConfigDiff)
+			}
+		})
+	}
 }

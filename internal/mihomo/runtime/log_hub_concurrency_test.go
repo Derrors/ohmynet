@@ -14,8 +14,8 @@ import (
 	"github.com/coder/websocket"
 )
 
-// 审阅探针：并发订阅/退订 + 极短空闲断连，检查 (1) 同一时刻每实例最多 1 条上游 WS；(2) 全部退订后 runner 清理；(3) 无 goroutine 泄漏。
-func TestReviewLogHubConcurrentSubUnsub(t *testing.T) {
+// 并发订阅/退订 + 极短空闲断连，验证：(1) 同一时刻每实例最多 1 条上游 WS；(2) 全部退订后 runner 清理；(3) 无 goroutine 泄漏。
+func TestLogHubConcurrentSubUnsub(t *testing.T) {
 	var live, maxLive atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
@@ -43,7 +43,7 @@ func TestReviewLogHubConcurrentSubUnsub(t *testing.T) {
 	before := goruntime.NumGoroutine()
 	hub := mruntime.NewLogHub(mruntime.LogHubOptions{
 		Client:         mruntime.NewClient(netx.NewManager(netx.Config{})),
-		Resolver:       &reviewResolver{url: srv.URL},
+		Resolver:       &staticLogHubResolver{url: srv.URL},
 		IdleDisconnect: time.Millisecond,
 	})
 

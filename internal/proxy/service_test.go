@@ -596,8 +596,8 @@ rules:
 	}
 }
 
-// TestProxyD6AutoApplySubscriptionsAllConditions 验证 D6 订阅自动应用的默认关闭与全部 3 个条件 + 空节点边界。
-func TestProxyD6AutoApplySubscriptionsAllConditions(t *testing.T) {
+// TestProxyAutoApplySubscriptionsAllConditions 验证订阅自动应用的默认关闭与全部 3 个条件 + 空节点边界。
+func TestProxyAutoApplySubscriptionsAllConditions(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	var subBody atomic.Value

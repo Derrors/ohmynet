@@ -660,3 +660,161 @@ func TestOwnerManagedStatusInFullModePendingBeforeAndSyncedAfterApply(t *testing
 		t.Fatalf("expected SyncedInstances=1 after proxy_full apply, got: %+v (cfg=%s)", stAfter, cfgPath)
 	}
 }
+
+type applyEdgeCtrl struct {
+	reloads    atomic.Int32
+	failReload atomic.Bool
+}
+
+func (c *applyEdgeCtrl) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/proxies":
+			_ = json.NewEncoder(w).Encode(map[string]any{"proxies": map[string]any{}})
+		case r.Method == http.MethodPut && r.URL.Path == "/configs":
+			c.reloads.Add(1)
+			if c.failReload.Load() {
+				http.Error(w, "bad", http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/rules":
+			_ = json.NewEncoder(w).Encode(map[string]any{"rules": []any{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/providers/proxies":
+			_ = json.NewEncoder(w).Encode(map[string]any{"providers": map[string]any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+func buildProxyApplyEdgeSpec(svc *managed.Service, t *testing.T, instID string, newCfg string, provs map[string][]byte) managed.ProxyFullApplySpec {
+	t.Helper()
+	_, sha, _, psha, err := svc.ReadConfigAndProviders(context.Background(), instID)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	return managed.ProxyFullApplySpec{
+		InstanceID: instID, Mode: managed.ChangeKindProxyFull,
+		ExpectedConfigSHA256: sha, ExpectedProviderSHA256: psha,
+		NewConfigBytes: []byte(newCfg), DesiredProviderFiles: provs, ExpectedRuleCount: -1,
+	}
+}
+
+// ohmynet-providers 本身是指向外部目录的符号链接时必须拒绝读取和写入。
+func TestProxyApplyRejectsSymlinkProviderDir(t *testing.T) {
+	c := &applyEdgeCtrl{}
+	_, svc, _, instID, cfgPath, _ := setupProxyManagedTestEnv(t, c.handler())
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(filepath.Dir(cfgPath), managed.ManagedProvidersDirName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := svc.ReadConfigAndProviders(context.Background(), instID); err == nil {
+		t.Errorf("expected symlinked provider dir rejected")
+	}
+	ents, _ := os.ReadDir(outside)
+	if len(ents) != 0 {
+		t.Errorf("files written outside: %v", ents)
+	}
+}
+
+// provider 目录原本不存在，第一个 provider 文件写入即失败时：回滚不应重载，并应清理新建的空目录。
+func TestProxyApplyFirstWriteFailureSkipsReloadAndRemovesEmptyDir(t *testing.T) {
+	c := &applyEdgeCtrl{}
+	_, svc, _, instID, cfgPath, _ := setupProxyManagedTestEnv(t, c.handler())
+	rfs := &recordingFS{failOnWrite: map[string]error{"a.yaml": errors.New("injected")}}
+	svc.SetFileSystem(rfs)
+	spec := buildProxyApplyEdgeSpec(svc, t, instID, "mixed-port: 7890\nrules:\n  - MATCH,PROXY\n", map[string][]byte{"a.yaml": []byte("proxies: []\n")})
+	if _, err := svc.ExecuteProxyFull(context.Background(), "admin", "127.0.0.1", spec); err == nil {
+		t.Fatalf("expected ExecuteProxyFull to fail on first write")
+	}
+	provDir := filepath.Join(filepath.Dir(cfgPath), managed.ManagedProvidersDirName)
+	if _, stErr := os.Stat(provDir); stErr == nil {
+		t.Errorf("newly created empty ohmynet-providers directory should be removed on first-write failure")
+	}
+	if c.reloads.Load() != 0 {
+		t.Errorf("revert reloaded mihomo although nothing was written (reloads=%d)", c.reloads.Load())
+	}
+}
+
+// 只改 provider（config.yaml 字节不变）且重载失败时：回滚不应触碰未修改文件，并应恢复原 provider 后再重载。
+func TestProxyApplyProviderOnlyReloadFailureRollsBackMinimally(t *testing.T) {
+	c := &applyEdgeCtrl{}
+	_, svc, _, instID, cfgPath, _ := setupProxyManagedTestEnv(t, c.handler())
+	provDir := filepath.Join(filepath.Dir(cfgPath), managed.ManagedProvidersDirName)
+	_ = os.MkdirAll(provDir, 0o750)
+	_ = os.WriteFile(filepath.Join(provDir, "a.yaml"), []byte("proxies: [old]\n"), 0o640)
+	_ = os.WriteFile(filepath.Join(provDir, "untouched.yaml"), []byte("proxies: [u]\n"), 0o640)
+	cur, _ := os.ReadFile(cfgPath)
+	rfs := &recordingFS{failOnWrite: map[string]error{}}
+	svc.SetFileSystem(rfs)
+	c.failReload.Store(true)
+	spec := buildProxyApplyEdgeSpec(svc, t, instID, string(cur), map[string][]byte{
+		"a.yaml": []byte("proxies: [new]\n"), "untouched.yaml": []byte("proxies: [u]\n"), "b.yaml": []byte("proxies: [b]\n"),
+	})
+	if _, err := svc.ExecuteProxyFull(context.Background(), "admin", "127.0.0.1", spec); err == nil {
+		t.Fatalf("expected ExecuteProxyFull to fail when reload fails")
+	}
+	a, _ := os.ReadFile(filepath.Join(provDir, "a.yaml"))
+	_, bErr := os.Stat(filepath.Join(provDir, "b.yaml"))
+	for _, op := range rfs.ops {
+		if op == "write:config.yaml" || op == "write:untouched.yaml" {
+			t.Errorf("revert/apply touched file not written in this step: %s", op)
+		}
+	}
+	if string(a) != "proxies: [old]\n" || bErr == nil || c.reloads.Load() != 2 {
+		t.Errorf("unexpected rollback outcome: a=%q bExists=%v reloads=%d", a, bErr == nil, c.reloads.Load())
+	}
+}
+
+// 用户手工放入 ohmynet-providers/ 的未知文件在成功 Apply 后不得被删除，并在预览中列为未知文件。
+func TestProxyApplyPreservesUserPlacedFilesInProviderDir(t *testing.T) {
+	c := &applyEdgeCtrl{}
+	_, svc, _, instID, cfgPath, _ := setupProxyManagedTestEnv(t, c.handler())
+	provDir := filepath.Join(filepath.Dir(cfgPath), managed.ManagedProvidersDirName)
+	_ = os.MkdirAll(provDir, 0o750)
+	_ = os.WriteFile(filepath.Join(provDir, "my-own.yaml"), []byte("payload: [x]\n"), 0o640)
+	_ = os.WriteFile(filepath.Join(provDir, "my own.yaml"), []byte("payload: [y]\n"), 0o640)
+	spec := buildProxyApplyEdgeSpec(svc, t, instID, "mixed-port: 7890\nrules:\n  - MATCH,X\n", map[string][]byte{"a.yaml": []byte("proxies: []\n")})
+	if _, err := svc.ExecuteProxyFull(context.Background(), "admin", "127.0.0.1", spec); err != nil {
+		t.Fatal(err)
+	}
+	_, e1 := os.Stat(filepath.Join(provDir, "my-own.yaml"))
+	_, e2 := os.Stat(filepath.Join(provDir, "my own.yaml"))
+	if e1 != nil || e2 != nil {
+		t.Errorf("user-placed files in ohmynet-providers/ must not be deleted (my-own=%v, 'my own'=%v)", e1, e2)
+	}
+	unknown, uErr := svc.ListUnknownProviderFiles(context.Background(), instID, map[string]bool{"a.yaml": true})
+	if uErr != nil || len(unknown) != 2 {
+		t.Errorf("expected 2 unknown files reported for preview warning, got unknown=%v err=%v", unknown, uErr)
+	}
+}
+
+// 同一实例并发提交两个基于同一哈希的 Apply，仅允许一个成功，另一个必须返回 ErrConfigModifiedExternally。
+func TestProxyApplyConcurrentSameHashRejectsSecond(t *testing.T) {
+	c := &applyEdgeCtrl{}
+	_, svc, _, instID, _, _ := setupProxyManagedTestEnv(t, c.handler())
+	s1 := buildProxyApplyEdgeSpec(svc, t, instID, "mixed-port: 7890\nrules:\n  - MATCH,A\n", nil)
+	s2 := buildProxyApplyEdgeSpec(svc, t, instID, "mixed-port: 7890\nrules:\n  - MATCH,B\n", nil)
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i, s := range []managed.ProxyFullApplySpec{s1, s2} {
+		wg.Add(1)
+		go func(i int, s managed.ProxyFullApplySpec) {
+			defer wg.Done()
+			_, errs[i] = svc.ExecuteProxyFull(context.Background(), "admin", "127.0.0.1", s)
+		}(i, s)
+	}
+	wg.Wait()
+	ok := 0
+	for _, e := range errs {
+		if e == nil {
+			ok++
+		} else if !errors.Is(e, managed.ErrConfigModifiedExternally) {
+			t.Errorf("unexpected err %v", e)
+		}
+	}
+	if ok != 1 {
+		t.Errorf("expected exactly one success, got %d (errs=%v)", ok, errs)
+	}
+}

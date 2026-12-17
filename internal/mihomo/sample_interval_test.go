@@ -27,7 +27,7 @@ import (
 //  3. secret 仅出现在 Authorization: Bearer 请求头中，绝不出现在 URL query 中；
 //  4. checkReadOnlyEndpoint 仅放行 GET /connections?interval=500，拒绝所有其他 query（含 interval=250/1000、token 等）及其他路径带 query；
 //  5. HTTP 回退 GetConnections 不受 500ms 影响，始终请求无 query 的 GET /connections。
-func TestD1SampleIntervalWhitelistAndByteExactWSURL(t *testing.T) {
+func TestSampleIntervalWhitelistAndByteExactWSURL(t *testing.T) {
 	const testSecret = "super-secret-m7-token"
 	var (
 		mu              sync.Mutex
@@ -160,11 +160,11 @@ func TestD1SampleIntervalWhitelistAndByteExactWSURL(t *testing.T) {
 	}
 }
 
-// TestD1SampleIntervalCRUDLegacyNormalizationAndReconnect 验证 M7 D1：
+// TestSampleIntervalCRUDLegacyNormalizationAndReconnect 验证采样周期 CRUD 与重连：
 //  1. 存量记录 sample_interval_ms=0 读出归一化为 1000；
 //  2. Create/Update 仅接受 1000/500，拒绝其他值（ErrInvalidInput -> 400）；
 //  3. UpdateInstance 修改 sample_interval_ms（1000 → 500 → 1000）经 NotifyInstanceChanged 自动重连并发送精确 WS URL。
-func TestD1SampleIntervalCRUDLegacyNormalizationAndReconnect(t *testing.T) {
+func TestSampleIntervalCRUDLegacyNormalizationAndReconnect(t *testing.T) {
 	tmpDir := t.TempDir()
 	app := core.NewBaseApp(core.BaseAppConfig{
 		DataDir: filepath.Join(tmpDir, "pb_data"),

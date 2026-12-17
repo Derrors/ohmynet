@@ -260,7 +260,7 @@ func TestBuildClientCommonConfigValidationAndWhitelist(t *testing.T) {
 	}
 }
 
-func TestBuildProxyAndVisitorQ1Restrictions(t *testing.T) {
+func TestBuildProxyAndVisitorRuntimeRestrictions(t *testing.T) {
 	// 1. xtcp 代理与访问者运行期禁用
 	if _, err := BuildProxyConfig(ProxySpec{
 		ID: "p1", Name: "p2p", ProxyType: "xtcp", LocalIP: "127.0.0.1", LocalPort: 22, SecretKey: "sk",

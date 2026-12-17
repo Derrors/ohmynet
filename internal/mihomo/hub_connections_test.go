@@ -222,3 +222,57 @@ func TestValidateSpeedtestURLA2(t *testing.T) {
 		}
 	}
 }
+
+type switchingConnConfigResolver struct {
+	mu  sync.Mutex
+	url string
+}
+
+func (r *switchingConnConfigResolver) set(u string) { r.mu.Lock(); r.url = u; r.mu.Unlock() }
+func (r *switchingConnConfigResolver) ResolveConnectionConfig(_ context.Context, id string) (*mihomo.ConnectionConfig, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return &mihomo.ConnectionConfig{InstanceID: id, ControllerURL: r.url, Enabled: true}, nil
+}
+
+// controller 地址变更发生在 HTTP 回退请求飞行期间时，旧 controller 的结果不得在失效之后回填缓存。
+func TestFallbackCacheInvalidationDuringInflight(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	oldSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		<-release
+		_ = json.NewEncoder(w).Encode(mihomo.ConnectionsData{Connections: []mihomo.Connection{{ID: "old-ctrl-conn"}}})
+	}))
+	defer oldSrv.Close()
+	newSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(mihomo.ConnectionsData{Connections: []mihomo.Connection{{ID: "new-ctrl-conn"}}})
+	}))
+	defer newSrv.Close()
+
+	res := &switchingConnConfigResolver{url: oldSrv.URL}
+	hub := mihomo.NewHub(mihomo.HubOptions{
+		Client:   mihomo.NewReadOnlyClient(netx.NewManager(netx.Config{})),
+		Resolver: res,
+	})
+	defer hub.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = hub.GetConnectionsSnapshot(context.Background(), "inst1")
+	}()
+	<-started
+	res.set(newSrv.URL)
+	hub.NotifyInstanceChanged("inst1")
+	close(release)
+	<-done
+
+	snap, err := hub.GetConnectionsForDeleteCheck(context.Background(), "inst1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Data.Connections) != 1 || snap.Data.Connections[0].ID != "new-ctrl-conn" {
+		t.Errorf("expected fresh snapshot from new controller after invalidation, got: %+v", snap.Data.Connections)
+	}
+}

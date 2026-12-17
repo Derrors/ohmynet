@@ -2,12 +2,14 @@ package proxy_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/x509"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -253,5 +255,87 @@ func TestSubscriptionFetcherSSRFRedirectsTimeoutLimitAndUserInfo(t *testing.T) {
 	})
 	if !errors.Is(err, proxy.ErrHTTPSDowngrade) {
 		t.Fatalf("expected ErrHTTPSDowngrade on https->http redirect, got %v", err)
+	}
+}
+
+func loopbackFetchResolver(_ context.Context, _ string, _ int) ([]netip.Addr, error) {
+	return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+}
+
+// 跨源重定向时不得把自定义认证请求头带到第三方主机。
+func TestSubscriptionFetchStripsAuthHeadersOnCrossOriginRedirect(t *testing.T) {
+	var gotB http.Header
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotB = r.Header.Clone()
+		_, _ = w.Write([]byte("proxies: []\n"))
+	}))
+	defer b.Close()
+	bu, _ := url.Parse(b.URL)
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://third-party.example.org:"+bu.Port()+"/x", http.StatusFound)
+	}))
+	defer a.Close()
+	au, _ := url.Parse(a.URL)
+
+	f := proxy.NewSubscriptionFetcher(netx.NewManager(netx.Config{Sys: noRouteTestSysNet{}}), loopbackFetchResolver)
+	_, err := f.Fetch(context.Background(), proxy.FetchRequest{
+		URL:          "http://sub.example.com:" + au.Port() + "/s",
+		Headers:      map[string]string{"X-Token": "SENTINEL-HDR", "Authorization": "Bearer SENTINEL-AUTH", "Proxy-Authorization": "Basic SENTINEL-PA"},
+		AllowPrivate: true,
+	})
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	for _, k := range []string{"X-Token", "Authorization", "Proxy-Authorization"} {
+		if v := gotB.Get(k); v != "" {
+			t.Errorf("cross-origin redirect target received %s=%q", k, v)
+		}
+	}
+}
+
+// gzip 压缩炸弹（解压后超过响应体积上限）必须被拒绝。
+func TestSubscriptionFetchRejectsGzipBomb(t *testing.T) {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	chunk := make([]byte, 1<<20)
+	for i := range chunk {
+		chunk[i] = 'a'
+	}
+	_, _ = zw.Write([]byte("proxies:\n# "))
+	for i := 0; i < 64; i++ {
+		_, _ = zw.Write(chunk)
+	}
+	_ = zw.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(buf.Bytes())
+	}))
+	defer srv.Close()
+	f := proxy.NewSubscriptionFetcher(netx.NewManager(netx.Config{Sys: noRouteTestSysNet{}}), nil)
+	_, err := f.Fetch(context.Background(), proxy.FetchRequest{URL: srv.URL, AllowPrivate: true})
+	if !errors.Is(err, proxy.ErrResponseTooLarge) {
+		t.Errorf("gzip bomb not rejected as too large: %v", err)
+	}
+}
+
+// 十进制/八进制/十六进制 IPv4 与回环 IPv6 变体主机写法均须被拒绝，绝不能连接到本地回环。
+func TestSubscriptionFetchRejectsNumericLoopbackHostForms(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write([]byte("proxies: []\n"))
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	f := proxy.NewSubscriptionFetcher(netx.NewManager(netx.Config{Sys: noRouteTestSysNet{}, DNSUpstreams: []string{"127.0.0.1:1"}, LocalHostLookup: func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return nil, errors.New("blocked in test")
+	}}), nil)
+	for _, h := range []string{"2130706433", "0177.0.0.1", "0x7f.1", "[::ffff:127.0.0.1]", "[::1]", "127.1"} {
+		if _, err := f.Fetch(context.Background(), proxy.FetchRequest{URL: "http://" + h + ":" + u.Port() + "/"}); err == nil {
+			t.Errorf("expected numeric/loopback host %q rejected, got nil", h)
+		}
+	}
+	if hits != 0 {
+		t.Errorf("loopback reached %d times via numeric host forms", hits)
 	}
 }

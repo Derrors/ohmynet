@@ -208,7 +208,7 @@ dns:
 	}
 }
 
-func TestCompileDeviceSubscriptionD4D5PruningPoliciesAndDeterminism(t *testing.T) {
+func TestCompileDeviceSubscriptionPruningPoliciesAndDeterminism(t *testing.T) {
 	art, ctrlSecret := buildRichTestArtifact(t)
 
 	// 1. 默认编译（include_upstream_urls=false）

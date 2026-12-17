@@ -26,7 +26,7 @@ import (
 // - 拒绝 http:// 到公网地址与公网域名，允许回环、RFC1918、ULA 与 https://；
 // - 拒绝权限宽于 0600 的 token 文件，接受 0600 与环境变量 OHMYNET_MCP_TOKEN；
 // - 拒绝服务端 3xx 重定向且不泄露 token。
-func TestCLIFlagPolicyAndValidationD11(t *testing.T) {
+func TestCLIFlagPolicyAndValidation(t *testing.T) {
 	cmd := stdio.NewCommand(nil)
 	if cmd.Flags().Lookup("token") != nil {
 		t.Fatalf("D11 violation: ohmynet mcp must NOT expose a --token CLI flag")

@@ -222,8 +222,8 @@ bindPort = 6101
 	}
 }
 
-// TestImportQ1UnsupportedAutoDisabled 验证 M3b Q1 & §6 不支持项导入自动禁用。
-func TestImportQ1UnsupportedAutoDisabled(t *testing.T) {
+// TestImportUnsupportedFeaturesAutoDisabled 验证不支持项在导入时自动禁用。
+func TestImportUnsupportedFeaturesAutoDisabled(t *testing.T) {
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
@@ -714,11 +714,11 @@ crtPath = "certs/key.pem"
 
 // TestImportZipSymlinkM1CaseM7SuffixQ5TLSS7Skip 回归 review-1 M1、M2、M7、Q5 #4、S7：
 //   - M1：导入中 plugin.LocalAddr 大小写变体域名必须自动禁用并标注原因；
-//   - M2：zip 中符号链接条目（fs.ModeSymlink）必须被拒绝；
-//   - M7：混合命名（如 ssh-homeassistant01 与 ssh）不得误剥离 podux 后缀；
-//   - Q5 #4：开启 TLS 但无 CA 时导入设为禁用且 tls_insecure_skip_verify=false，预览注明原因；
-//   - S7：skip 模式仅名称+地址+端口全相同时才复用，名称冲突但地址不同时报错拒绝。
-func TestImportZipSymlinkM1CaseM7SuffixQ5TLSS7Skip(t *testing.T) {
+//   - zip 中符号链接条目（fs.ModeSymlink）必须被拒绝；
+//   - 混合命名（如 ssh-homeassistant01 与 ssh）不得误剥离 podux 后缀；
+//   - 开启 TLS 但无 CA 时导入设为禁用且 tls_insecure_skip_verify=false，预览注明原因；
+//   - skip 模式仅名称+地址+端口全相同时才复用，名称冲突但地址不同时报错拒绝。
+func TestImportZipSymlinkCaseSuffixTLSAndSkipConflict(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("M2 zip symlink entry rejected", func(t *testing.T) {

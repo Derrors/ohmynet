@@ -1049,7 +1049,7 @@ func TestStreamServicesRequireUserLookup(t *testing.T) {
 // mihomo.proxy_apply_state_save_failed（同时存在于 warning_codes 与 reconcile_result.steps[].warning_codes）。
 func TestProxyApplyPlanSurfacesStructuredWarningWhenStateSaveFails(t *testing.T) {
 	t.Parallel()
-	e := zzSetupFull(t)
+	e := setupFullModeServerEnv(t)
 
 	if _, err := e.svcs.Proxy.CreateRule(e.ctx, "admin1", "192.0.2.1", e.instID, proxy.RuleInput{
 		Raw: "DOMAIN-SUFFIX,warn-state-save.example.com,DIRECT",

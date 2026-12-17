@@ -16,7 +16,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-func zzNodes(n int, pwSalt string) string {
+func buildFixtureNodesYAML(n int, pwSalt string) string {
 	if n == 0 {
 		return "proxies: []\n"
 	}
@@ -28,7 +28,7 @@ func zzNodes(n int, pwSalt string) string {
 	return sb.String()
 }
 
-const zzBaseCfg = `mixed-port: 7890
+const autoApplyBaseCfg = `mixed-port: 7890
 proxy-groups:
   - name: Proxy
     type: select
@@ -38,7 +38,7 @@ rules:
   - MATCH,Proxy
 `
 
-func zzSetupFull(t *testing.T, h *testProxyHarness, srvURLs map[string]string) map[string]string {
+func setupFullAutoApplyHarness(t *testing.T, h *testProxyHarness, srvURLs map[string]string) map[string]string {
 	ctx := context.Background()
 	if _, err := h.svc.ImportInstanceConfig(ctx, "a", "192.0.2.1", h.instanceID, proxy.ImportOptions{}); err != nil {
 		t.Fatal(err)
@@ -83,47 +83,51 @@ func zzSetupFull(t *testing.T, h *testProxyHarness, srvURLs map[string]string) m
 	return ids
 }
 
-// 探针：D6 的 50% 基准取「上一份快照」而非「当前已部署」——被拦截一次后，第二次刷新即可自动应用大幅缩水的节点集。
-func TestZZReviewD6BaselineBypass(t *testing.T) {
+// 自动应用 50% 节点骤降阈值基准必须取「当前已部署节点数」而非「上一份未部署快照」，防止二次刷新绕过拦截。
+func TestAutoApplyThresholdUsesDeployedBaseline(t *testing.T) {
 	t.Parallel()
 	var body atomic.Value
-	body.Store(zzNodes(10, ""))
+	body.Store(buildFixtureNodesYAML(10, ""))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body.Load().(string))) }))
 	defer srv.Close()
-	h := newTestProxyHarness(t, zzBaseCfg)
-	ids := zzSetupFull(t, h, map[string]string{"sub": srv.URL + "/s"})
+	h := newTestProxyHarness(t, autoApplyBaseCfg)
+	ids := setupFullAutoApplyHarness(t, h, map[string]string{"sub": srv.URL + "/s"})
 	ctx := context.Background()
 	base := h.bridge.applyCount
 
-	body.Store(zzNodes(2, ""))
+	body.Store(buildFixtureNodesYAML(2, ""))
 	r1, err := h.svc.RefreshSource(ctx, "a", "192.0.2.1", ids["sub"])
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("10->2: applied=%v reason=%q", r1.AutoApply.Applied, r1.AutoApply.Reason)
-	body.Store(zzNodes(2, "-x")) // 内容变化，节点数仍为 2
+	if r1.AutoApply.Applied {
+		t.Fatalf("expected 10->2 node drop blocked from auto-apply, got applied=true")
+	}
+	body.Store(buildFixtureNodesYAML(2, "-x"))
 	r2, err := h.svc.RefreshSource(ctx, "a", "192.0.2.1", ids["sub"])
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("2->2: applied=%v reason=%q", r2.AutoApply.Applied, r2.AutoApply.Reason)
+	if r2.AutoApply.Applied {
+		t.Fatalf("expected second refresh still blocked against deployed 10-node baseline, got applied=true")
+	}
 	if h.bridge.applyCount != base {
-		t.Errorf("D6 bypass: deployed 10 -> 2 nodes (80%% drop) without confirmation after second refresh")
+		t.Errorf("deployed 10 -> 2 nodes (80%% drop) auto-applied without confirmation after second refresh")
 	}
 }
 
-// 探针：D6 只看触发刷新的那个源；另一个源此前被拦截的 0 节点快照会被捎带自动应用。
-func TestZZReviewD6CrossSourceBundling(t *testing.T) {
+// 另一订阅源此前被阈值拦截的空快照，不得在当前订阅源刷新时被捎带自动应用。
+func TestAutoApplyDoesNotBundleOtherBlockedSource(t *testing.T) {
 	t.Parallel()
 	var bodyA, bodyB atomic.Value
-	bodyA.Store(zzNodes(10, ""))
-	bodyB.Store(strings.ReplaceAll(zzNodes(5, ""), "N-", "B-"))
+	bodyA.Store(buildFixtureNodesYAML(10, ""))
+	bodyB.Store(strings.ReplaceAll(buildFixtureNodesYAML(5, ""), "N-", "B-"))
 	sa := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(bodyA.Load().(string))) }))
 	defer sa.Close()
 	sb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(bodyB.Load().(string))) }))
 	defer sb.Close()
-	h := newTestProxyHarness(t, zzBaseCfg)
-	ids := zzSetupFull(t, h, map[string]string{"subA": sa.URL + "/a", "subB": sb.URL + "/b"})
+	h := newTestProxyHarness(t, autoApplyBaseCfg)
+	ids := setupFullAutoApplyHarness(t, h, map[string]string{"subA": sa.URL + "/a", "subB": sb.URL + "/b"})
 	ctx := context.Background()
 	base := h.bridge.applyCount
 
@@ -132,20 +136,20 @@ func TestZZReviewD6CrossSourceBundling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("B 5->0: status=%s applied=%v reason=%q", rb.Status, rb.AutoApply.Applied, rb.AutoApply.Reason)
-	bodyA.Store(zzNodes(11, ""))
-	ra, err := h.svc.RefreshSource(ctx, "a", "192.0.2.1", ids["subA"])
-	if err != nil {
+	if rb.AutoApply.Applied {
+		t.Fatalf("expected subB 5->0 blocked from auto-apply, got applied=true")
+	}
+	bodyA.Store(buildFixtureNodesYAML(11, ""))
+	if _, err := h.svc.RefreshSource(ctx, "a", "192.0.2.1", ids["subA"]); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("A 10->11: applied=%v reason=%q", ra.AutoApply.Applied, ra.AutoApply.Reason)
 	raw, _ := os.ReadFile(filepath.Join(h.bridge.providerDir, ids["subB"]+".yaml"))
 	if h.bridge.applyCount != base && !strings.Contains(string(raw), "B-1") {
-		t.Errorf("D6 bypass: B's empty provider auto-applied alongside A; B file now:\n%s", raw)
+		t.Errorf("B's empty provider auto-applied alongside A; B file now:\n%s", raw)
 	}
 }
 
-const zzImportCfg = `mixed-port: 7890
+const persistFidelityImportCfg = `mixed-port: 7890
 proxies:
   - name: M1
     type: vmess
@@ -167,12 +171,12 @@ proxies:
 proxy-providers:
   P1:
     type: http
-    url: https://sub.example.com/s?token=ZZSENTINELURL
+    url: https://sub.example.com/s?token=SENTINELURL
     interval: 3600
     path: ./providers/p1.yaml
     header:
       User-Agent: [clash.meta]
-      Authorization: [Bearer ZZSENTINELHDR]
+      Authorization: [Bearer SENTINELHDR]
     health-check: {enable: true, url: https://www.example.com/generate_204, interval: 300, timeout: 5000, lazy: true}
     override: {skip-cert-verify: true, additional-prefix: "[P1] "}
     size-limit: 0
@@ -191,7 +195,7 @@ rule-providers:
     type: http
     behavior: domain
     format: mrs
-    url: https://rules.example.com/r.mrs?k=ZZSENTINELRP
+    url: https://rules.example.com/r.mrs?k=SENTINELRP
     path: ./rules/rp1.mrs
     interval: 86400
 rules:
@@ -200,18 +204,17 @@ rules:
   - MATCH,G1
 `
 
-// 探针：往返比较用的是内存中的导入结果；落库后（JSON 字段、加密 JSON 定义）再编译出的结果是否仍与原文件等价。
-func TestZZReviewImportPersistFidelity(t *testing.T) {
+// 导入结果持久化到数据库（JSON 字段与加密 JSON 定义）后再编译写回磁盘，必须仍与原配置文件等价。
+func TestImportPersistCompileFidelity(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	h := newTestProxyHarness(t, zzImportCfg)
+	h := newTestProxyHarness(t, persistFidelityImportCfg)
 	imp, err := h.svc.ImportInstanceConfig(ctx, "a", "192.0.2.1", h.instanceID, proxy.ImportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("round_trip_ok=%v disallowed=%+v", imp.RoundTripOK, imp.Report.RoundTrip.DisallowedDiffs)
 	if !imp.RoundTripOK {
-		t.Skip("fixture not equivalent in-memory; skip persisted comparison")
+		t.Fatalf("expected fixture equivalent in-memory before persisted comparison, disallowed=%+v", imp.Report.RoundTrip.DisallowedDiffs)
 	}
 	if _, err := h.svc.SwitchProxyMode(ctx, "a", "192.0.2.1", h.instanceID, proxy.ProxyModeFull); err != nil {
 		t.Fatal(err)
@@ -220,7 +223,7 @@ func TestZZReviewImportPersistFidelity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{"ZZSENTINELURL", "ZZSENTINELHDR", "ZZSENTINELRP", "11111111-1111"} {
+	for _, s := range []string{"SENTINELURL", "SENTINELHDR", "SENTINELRP", "11111111-1111"} {
 		if strings.Contains(pv.RedactedConfigDiff, s) {
 			t.Errorf("preview diff leaks %s", s)
 		}
@@ -230,7 +233,7 @@ func TestZZReviewImportPersistFidelity(t *testing.T) {
 	}
 	after, _ := os.ReadFile(h.configPath)
 	var a, b map[string]any
-	_ = yaml.Unmarshal([]byte(zzImportCfg), &a)
+	_ = yaml.Unmarshal([]byte(persistFidelityImportCfg), &a)
 	_ = yaml.Unmarshal(after, &b)
 	for _, k := range proxy.ManagedTopLevelKeys {
 		if !reflect.DeepEqual(a[k], b[k]) {
@@ -239,34 +242,34 @@ func TestZZReviewImportPersistFidelity(t *testing.T) {
 	}
 }
 
-// 探针：预览脱敏覆盖面。
-func TestZZReviewRedactCoverage(t *testing.T) {
-	in := `# old: https://sub.example.com/s?token=ZZC1
+// 预览脱敏覆盖面：注释 URL、authentication、secret、流式节点密码、下划线凭据键与 DoH 路径均须脱敏。
+func TestPreviewYAMLRedactionCoverage(t *testing.T) {
+	in := `# old: https://sub.example.com/s?token=SC1
 authentication:
-  - "user:ZZAUTHPASS"
-secret: ZZCTRL # rotated from ZZOLD
+  - "user:SAUTHPASS"
+secret: SCTRL # rotated from SOLD
 proxies:
-  - {name: a, type: ss, server: 192.0.2.1, port: 1, cipher: x, password: ZZFLOW, plugin-opts: {mode: tls, password: ZZPLUG}}
+  - {name: a, type: ss, server: 192.0.2.1, port: 1, cipher: x, password: SFLOW, plugin-opts: {mode: tls, password: SPLUG}}
   - name: b
     type: hysteria
-    auth_str: ZZUNDERSCORE
-    obfs_password: ZZUNDER2
-    Password: ZZCASE
-    reality-opts: {public-key: ZZPUB, short-id: ZZSID}
+    auth_str: SUNDERSCORE
+    obfs_password: SUNDER2
+    Password: SCASE
+    reality-opts: {public-key: SPUB, short-id: SSID}
 proxy-providers:
   p:
     type: http
-    url: https://sub.example.com/api/v1/client/subscribe/ZZPATHTOKEN
+    url: https://sub.example.com/api/v1/client/subscribe/SPATHTOKEN
 dns:
   nameserver:
-    - https://dns.example.com/dns-query/ZZDOHPATH
+    - https://dns.example.com/dns-query/SDOHPATH
 `
 	redactKey := []byte("0123456789abcdef0123456789abcdef")
 	out, err := proxy.RedactYAMLForPreviewWithKey(redactKey, []byte(in))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{"ZZC1", "ZZAUTHPASS", "ZZCTRL", "ZZOLD", "ZZFLOW", "ZZPLUG", "ZZUNDERSCORE", "ZZUNDER2", "ZZCASE", "ZZPUB", "ZZSID", "ZZPATHTOKEN", "ZZDOHPATH"} {
+	for _, s := range []string{"SC1", "SAUTHPASS", "SCTRL", "SOLD", "SFLOW", "SPLUG", "SUNDERSCORE", "SUNDER2", "SCASE", "SPUB", "SSID", "SPATHTOKEN", "SDOHPATH"} {
 		if strings.Contains(out, s) {
 			t.Errorf("redacted preview still contains %s", s)
 		}

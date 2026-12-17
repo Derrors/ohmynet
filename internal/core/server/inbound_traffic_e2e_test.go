@@ -168,15 +168,15 @@ func m7EncodeProxyProtoV2(t *testing.T, srcIP string, srcPort uint16) []byte {
 	return buf.Bytes()
 }
 
-// TestM7InboundFullIsolatedE2EAndD8Privacy 验证 M7 C2、C3、C4（D8 隐私）：
+// TestInboundTrafficFullIsolatedE2EAndPrivacy 验证入站流量统计全链路隔离端到端与访客 IP 零落盘隐私约束：
 //  1. 进程内启动真实 frps + 完整 server.Services（含内嵌 frpc + ingress direct/frp 监听 + traffic.db v2）；
 //  2. 访客使用 192.0.2.10 与 2001:db8::10 发起：
 //     - direct 监听上的 HTTP POST（4096B）+ WebSocket 回显（1536B）；
 //     - frp 监听上的 HTTPS 请求（2048B，带 PROXY protocol v2 访客 IP 192.0.2.10 与 2001:db8::10）；
 //     - 经真实 frps → 内嵌 frpc 转发的 3 条 TCP 短连接（每条 1024B 入 / 2048B 出）；
 //  3. 刷盘后核对：路由分钟/小时表、隧道分钟/小时表与实际传输载荷逐字节一致；API 返回正确且 XTCP 代理带 p2p_not_counted=true；
-//  4. D8 隐私全库扫描：遍历 traffic.db 每一张表的每一行、所有 /api/traffic/inbound/* 响应以及服务日志，断言 192.0.2.10 与 2001:db8::10 零出现。
-func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
+//  4. 隐私全库扫描：遍历 traffic.db 每一张表的每一行、所有 /api/traffic/inbound/* 响应以及服务日志，断言 192.0.2.10 与 2001:db8::10 零出现。
+func TestInboundTrafficFullIsolatedE2EAndPrivacy(t *testing.T) {
 	t.Parallel()
 	tmpDir := t.TempDir()
 	app := pbtest.NewAppAt(t, filepath.Join(tmpDir, "pb_data"))

@@ -12,53 +12,47 @@ import (
 	"github.com/Derrors/ohmynet/internal/netx"
 )
 
-type reviewRecorded struct {
+type recordedWhitelistReq struct {
 	method string
 	path   string
 	query  string
 }
 
-const reviewTestSecret = "zz-review-whitelist-secret"
+const whitelistTestSecret = "runtime-whitelist-test-secret"
 
-func newReviewRecorder(t *testing.T, expectedSecret string) (*httptest.Server, func() []reviewRecorded) {
+func newWhitelistRecorder(t *testing.T, expectedSecret string) (*httptest.Server, func() []recordedWhitelistReq) {
 	t.Helper()
 	var mu sync.Mutex
-	var got []reviewRecorded
+	var got []recordedWhitelistReq
 	wantAuth := "Bearer " + expectedSecret
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != wantAuth {
-			t.Logf("ignoring external probe without test secret: %s %s", r.Method, r.URL.RequestURI())
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		mu.Lock()
-		got = append(got, reviewRecorded{r.Method, r.URL.Path, r.URL.RawQuery})
+		got = append(got, recordedWhitelistReq{r.Method, r.URL.Path, r.URL.RawQuery})
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	t.Cleanup(srv.Close)
-	return srv, func() []reviewRecorded {
+	return srv, func() []recordedWhitelistReq {
 		mu.Lock()
 		defer mu.Unlock()
-		return append([]reviewRecorded(nil), got...)
+		return append([]recordedWhitelistReq(nil), got...)
 	}
 }
 
-// 审阅探针：controller_url 中携带 query（ValidateControllerURL 只拒绝 token/secret/auth 等键名）时，
-// doWhitelistedJSON 以字符串拼接 baseURL+pathWithQuery，白名单路径被吞进 query，实际请求打到 controller_url 自身的路径。
-// 期望：任何运行时调用都不得到达白名单以外的路径（尤其是 PUT /configs）。
-func TestReviewControllerURLQueryEscapesWhitelist(t *testing.T) {
-	srv, recorded := newReviewRecorder(t, reviewTestSecret)
+// controller_url 携带路径或 query 时，任何运行时调用都不得到达白名单以外的路径（尤其是 PUT /configs）。
+func TestControllerURLQueryCannotEscapeWhitelist(t *testing.T) {
+	srv, recorded := newWhitelistRecorder(t, whitelistTestSecret)
 	c := mruntime.NewClient(netx.NewManager(netx.Config{}))
 	ctx := context.Background()
 
-	// 1) SelectProxy（PUT）→ 实际为 PUT /configs，mihomo 收到空 path/payload 时会从默认路径重载配置。
-	_ = c.SelectProxy(ctx, srv.URL+"/configs?x=", reviewTestSecret, "PROXY", "HK-01")
-	// 2) UpdateProxyProvider（PUT）同理。
-	_ = c.UpdateProxyProvider(ctx, srv.URL+"/configs?force=true&x=", reviewTestSecret, "sub-a")
-	// 3) GET 型调用可被引到 /dns/query 等非白名单只读接口。
-	_, _ = c.GetProxies(ctx, srv.URL+"/dns/query?name=example.com&x=", reviewTestSecret)
+	_ = c.SelectProxy(ctx, srv.URL+"/configs?x=", whitelistTestSecret, "PROXY", "HK-01")
+	_ = c.UpdateProxyProvider(ctx, srv.URL+"/configs?force=true&x=", whitelistTestSecret, "sub-a")
+	_, _ = c.GetProxies(ctx, srv.URL+"/dns/query?name=example.com&x=", whitelistTestSecret)
 
 	for _, r := range recorded() {
 		switch r.path {
@@ -72,14 +66,13 @@ func TestReviewControllerURLQueryEscapesWhitelist(t *testing.T) {
 	}
 }
 
-// 审阅探针：mihomo 返回 3xx 时不得跟随到白名单以外（预期通过，作为已检查项证据）。
-func TestReviewRuntimeRedirectNotFollowed(t *testing.T) {
+// mihomo 返回 3xx 时不得跟随重定向到白名单以外的路径。
+func TestRuntimeRedirectNotFollowed(t *testing.T) {
 	var hitConfigs bool
 	var mu sync.Mutex
-	wantAuth := "Bearer " + reviewTestSecret
+	wantAuth := "Bearer " + whitelistTestSecret
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != wantAuth {
-			t.Logf("ignoring external probe without test secret: %s %s", r.Method, r.URL.RequestURI())
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -94,11 +87,11 @@ func TestReviewRuntimeRedirectNotFollowed(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := mruntime.NewClient(netx.NewManager(netx.Config{}))
-	err := c.SelectProxy(context.Background(), srv.URL, reviewTestSecret, "PROXY", "HK-01")
+	err := c.SelectProxy(context.Background(), srv.URL, whitelistTestSecret, "PROXY", "HK-01")
 	if err == nil {
 		t.Error("expected error on 307 redirect")
 	}
-	if _, err := c.DialLogsWS(context.Background(), srv.URL, reviewTestSecret, "info"); err == nil {
+	if _, err := c.DialLogsWS(context.Background(), srv.URL, whitelistTestSecret, "info"); err == nil {
 		t.Error("expected logs WS dial to fail on redirect")
 	}
 	mu.Lock()
@@ -108,15 +101,15 @@ func TestReviewRuntimeRedirectNotFollowed(t *testing.T) {
 	}
 }
 
-// 审阅探针：名称中的特殊字符经 PathEscape 后不会拼出其他端点（预期通过）。
-func TestReviewSegmentEscaping(t *testing.T) {
-	srv, recorded := newReviewRecorder(t, reviewTestSecret)
+// 名称中的特殊字符经 PathEscape 后不会拼出白名单外的端点。
+func TestRuntimeSegmentEscaping(t *testing.T) {
+	srv, recorded := newWhitelistRecorder(t, whitelistTestSecret)
 	c := mruntime.NewClient(netx.NewManager(netx.Config{}))
 	ctx := context.Background()
 	names := []string{"a?b=c", "a#frag", "a;b", "%2e%2e", "%252F", "a b", "香港 01", "..", ".", "", "a/../../configs", "a%2Fb", "x\x00"}
 	for _, n := range names {
-		_ = c.SelectProxy(ctx, srv.URL, reviewTestSecret, n, "m")
-		_, _ = c.DelayProxy(ctx, srv.URL, reviewTestSecret, n, "http://example.com/204", 1000)
+		_ = c.SelectProxy(ctx, srv.URL, whitelistTestSecret, n, "m")
+		_, _ = c.DelayProxy(ctx, srv.URL, whitelistTestSecret, n, "http://example.com/204", 1000)
 	}
 	for _, r := range recorded() {
 		segs := strings.Split(strings.TrimPrefix(r.path, "/"), "/")

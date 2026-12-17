@@ -713,8 +713,8 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 	}
 }
 
-// TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts 覆盖 §7 #7、#4 哨兵、Q1 #6 TLS 握手（正确 CA 通过/换 CA 失败）与 frps_port 过滤。
-func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
+// TestEmbeddedFRPSConfigRollbackTLSAndGenPorts 覆盖配置失败回滚、日志脱敏哨兵、独立 CA TLS 握手与 frps_port 代次端口过滤。
+func TestEmbeddedFRPSConfigRollbackTLSAndGenPorts(t *testing.T) {
 	var logBuf syncedBuffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 

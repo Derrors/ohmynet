@@ -46,13 +46,13 @@ func countDeployedSecrets(t *testing.T, svcs *server.Services) int {
 	return n
 }
 
-// TestM4bB2UpdateAndRotateDisjointColumnsAndNoFetchAuditOnReject 覆盖 B2：
+// TestDeviceSubUpdateAndRotateDisjointColumnsAndNoFetchAuditOnReject 验证：
 //  1. 并发 UpdateDeviceSubscription（改 template/enabled）与 RotateDeviceSubscription 互不覆盖各自列；
 //  2. 编译期间被轮换导致定向 UPDATE 影响 0 行的并发拉取返回 404 且绝不写 proxy.device_sub.fetch 审计。
-func TestM4bB2UpdateAndRotateDisjointColumnsAndNoFetchAuditOnReject(t *testing.T) {
+func TestDeviceSubUpdateAndRotateDisjointColumnsAndNoFetchAuditOnReject(t *testing.T) {
 	t.Parallel()
-	e := zzSetupFull(t)
-	sub := zzM4bCreateSub(t, e, "b2-disjoint")
+	e := setupFullModeServerEnv(t)
+	sub := createTestDeviceSub(t, e, "b2-disjoint")
 	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 
 	// 1. 并发 Update 与 Rotate，验证彼此修改的列全部保留。
@@ -87,10 +87,10 @@ func TestM4bB2UpdateAndRotateDisjointColumnsAndNoFetchAuditOnReject(t *testing.T
 	if rec.GetString("template") != wantTemplate {
 		t.Fatalf("B2: template overwritten by concurrent rotate: got %q", rec.GetString("template"))
 	}
-	if code, _ := zzM4bFetchFromIP(t, h, sub.Token, "192.168.1.71:40000"); code != http.StatusNotFound {
+	if code, _ := fetchDeviceSubFromIP(t, h, sub.Token, "192.168.1.71:40000"); code != http.StatusNotFound {
 		t.Fatalf("B2: old token expected 404, got %d", code)
 	}
-	if code, body := zzM4bFetchFromIP(t, h, rotRes.Token, "192.168.1.72:40000"); code != http.StatusOK || !strings.Contains(body, "mixed-port: 17890") {
+	if code, body := fetchDeviceSubFromIP(t, h, rotRes.Token, "192.168.1.72:40000"); code != http.StatusOK || !strings.Contains(body, "mixed-port: 17890") {
 		t.Fatalf("B2: new token expected 200 with updated template, got code=%d", code)
 	}
 
@@ -107,7 +107,7 @@ func TestM4bB2UpdateAndRotateDisjointColumnsAndNoFetchAuditOnReject(t *testing.T
 	})
 	defer e.svcs.Proxy.SetBeforeSubFetchUpdateHookForTest(nil)
 
-	if code, _ := zzM4bFetchFromIP(t, h, rotRes.Token, "192.168.1.73:40000"); code != http.StatusNotFound {
+	if code, _ := fetchDeviceSubFromIP(t, h, rotRes.Token, "192.168.1.73:40000"); code != http.StatusNotFound {
 		t.Fatalf("expected 404 on rejected racing fetch, got %d", code)
 	}
 	afterAudits := countAuditByAction(t, e.svcs, "proxy.device_sub.fetch")
@@ -116,15 +116,15 @@ func TestM4bB2UpdateAndRotateDisjointColumnsAndNoFetchAuditOnReject(t *testing.T
 	}
 }
 
-// TestM4bDeployedArtifactSaveFailureAllFourPaths 覆盖 M2 全部 4 条路径：
+// TestDeployedArtifactSaveFailureAllFourPaths 验证 4 条写入路径：
 // 手动 Apply、历史回滚、订阅自动应用、托管规则自动应用在写入已部署记录失败时：
 //   - 清空 deployed_ref 并写 proxy.deployed_artifact.save_failed 审计；
 //   - 响应/结果带告警；
 //   - 故障恢复后 /sub 立即经由哈希补建下发最新配置（绝不永久下发旧内容）。
-func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
+func TestDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 	t.Parallel()
-	e := zzSetupFull(t)
-	sub := zzM4bCreateSub(t, e, "m2-all-four")
+	e := setupFullModeServerEnv(t)
+	sub := createTestDeviceSub(t, e, "m2-all-four")
 	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 
 	// 准备一个由本地 httptest 提供的 subscription 来源用于路径 3（订阅自动应用）。
@@ -217,7 +217,7 @@ func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 		t.Fatalf("path1: expected warning on ApplyResponse when deployed artifact save fails")
 	}
 	assertClearedAndAudited("path1-manual", auditsBefore)
-	if code, body := zzM4bFetchFromIP(t, h, sub.Token, "192.168.1.81:40000"); code != http.StatusOK || !strings.Contains(body, marker1) {
+	if code, body := fetchDeviceSubFromIP(t, h, sub.Token, "192.168.1.81:40000"); code != http.StatusOK || !strings.Contains(body, marker1) {
 		t.Fatalf("path1 backfill failed: code=%d hasMarker=%v", code, strings.Contains(body, marker1))
 	}
 
@@ -241,7 +241,7 @@ func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 		t.Fatalf("path2: expected warning on rollback ApplyResponse when deployed artifact save fails")
 	}
 	assertClearedAndAudited("path2-rollback", auditsBefore)
-	if code, body := zzM4bFetchFromIP(t, h, sub.Token, "192.168.1.82:40000"); code != http.StatusOK || strings.Contains(body, marker1) {
+	if code, body := fetchDeviceSubFromIP(t, h, sub.Token, "192.168.1.82:40000"); code != http.StatusOK || strings.Contains(body, marker1) {
 		t.Fatalf("path2 rollback backfill failed: code=%d stillHasMarker1=%v", code, strings.Contains(body, marker1))
 	}
 
@@ -273,7 +273,7 @@ func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 		t.Fatalf("path3: expected AutoApply.Warnings when deployed artifact save fails")
 	}
 	assertClearedAndAudited("path3-sub-auto-apply", auditsBefore)
-	if code, body := zzM4bFetchFromIP(t, h, sub.Token, "192.168.1.83:40000"); code != http.StatusOK || !strings.Contains(body, "SubNode-M2-Path3") {
+	if code, body := fetchDeviceSubFromIP(t, h, sub.Token, "192.168.1.83:40000"); code != http.StatusOK || !strings.Contains(body, "SubNode-M2-Path3") {
 		t.Fatalf("path3 backfill failed: code=%d hasNewNode=%v", code, strings.Contains(body, "SubNode-M2-Path3"))
 	}
 
@@ -289,19 +289,19 @@ func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 		t.Fatalf("path4 owned auto-apply failed: err=%v res=%+v", err, ownerRes)
 	}
 	assertClearedAndAudited("path4-owned-auto-apply", auditsBefore)
-	if code, body := zzM4bFetchFromIP(t, h, sub.Token, "192.168.1.84:40000"); code != http.StatusOK || !strings.Contains(body, marker4) {
+	if code, body := fetchDeviceSubFromIP(t, h, sub.Token, "192.168.1.84:40000"); code != http.StatusOK || !strings.Contains(body, marker4) {
 		t.Fatalf("path4 backfill failed: code=%d hasMarker4=%v", code, strings.Contains(body, marker4))
 	}
 }
 
-// TestM4bM3DeployedArtifactInterleavingCASGuard 覆盖 M3：
+// TestDeployedArtifactInterleavingCASGuard 验证：
 // 通过 SetBeforeSaveDeployedHookForTest 模拟在保存 C1 的已部署记录前，实例的 last_proxy_apply_sha256
 // 已被并发推进到更新的 C2 -> saveDeployedArtifactLocked 拒绝用 C1 覆盖，清空 deployed_ref 并写审计，
 // 后续 /sub 通过哈希补建拿到 C2 而非旧的 C1。
-func TestM4bM3DeployedArtifactInterleavingCASGuard(t *testing.T) {
+func TestDeployedArtifactInterleavingCASGuard(t *testing.T) {
 	t.Parallel()
-	e := zzSetupFull(t)
-	sub := zzM4bCreateSub(t, e, "m3-cas")
+	e := setupFullModeServerEnv(t)
+	sub := createTestDeviceSub(t, e, "m3-cas")
 	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 
 	const markerC1 = "m3-c1-older.example.com"
@@ -358,7 +358,7 @@ func TestM4bM3DeployedArtifactInterleavingCASGuard(t *testing.T) {
 	}
 
 	// /sub 应通过哈希补建返回 C2，而非旧的 C1！
-	code, body := zzM4bFetchFromIP(t, h, sub.Token, "192.168.1.85:40000")
+	code, body := fetchDeviceSubFromIP(t, h, sub.Token, "192.168.1.85:40000")
 	if code != http.StatusOK {
 		t.Fatalf("fetch after CAS mismatch expected 200 (backfill C2), got %d", code)
 	}
@@ -367,16 +367,16 @@ func TestM4bM3DeployedArtifactInterleavingCASGuard(t *testing.T) {
 	}
 }
 
-// TestM4bM9SecretCountMatchesInstancesAndM10ReimportNoopApply 覆盖 M9 与 M10：
-//   - M9：多实例创建、多次 Apply、切出/重导/noop Apply、删除实例全周期中，
+// TestDeployedSecretCountMatchesInstancesAndReimportNoopApply 验证：
+//   - 多实例创建、多次 Apply、切出/重导/noop Apply、删除实例全周期中，
 //     密钥库 kind="proxy"、名称前缀 "proxy-deployed-" 的数量始终与存活已部署实例数严格一致；
-//   - M10：full -> off -> 修改磁盘并重导 -> full 时，/sub 返回 404 且 Preview 报 ErrDeployedArtifactMissing；
+//   - full -> off -> 修改磁盘并重导 -> full 时，/sub 返回 404 且 Preview 报 ErrDeployedArtifactMissing；
 //     执行 noop Apply 后写出新记录，/sub 返回 200 且含新规则。
-func TestM4bM9SecretCountMatchesInstancesAndM10ReimportNoopApply(t *testing.T) {
+func TestDeployedSecretCountMatchesInstancesAndReimportNoopApply(t *testing.T) {
 	t.Parallel()
-	e := zzSetupFull(t)
+	e := setupFullModeServerEnv(t)
 	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
-	sub1 := zzM4bCreateSub(t, e, "m9-inst1")
+	sub1 := createTestDeviceSub(t, e, "m9-inst1")
 
 	if got := countDeployedSecrets(t, e.svcs); got != 1 {
 		t.Fatalf("M9: expected 1 deployed secret for 1 instance, got %d", got)
@@ -452,7 +452,7 @@ rules:
 	if _, err := e.svcs.Proxy.SwitchProxyMode(e.ctx, "admin1", "192.0.2.1", e.instID, proxy.ProxyModeFull); err != nil {
 		t.Fatal(err)
 	}
-	if code, _ := zzM4bFetchFromIP(t, h, sub1.Token, "192.168.1.91:40000"); code != http.StatusNotFound {
+	if code, _ := fetchDeviceSubFromIP(t, h, sub1.Token, "192.168.1.91:40000"); code != http.StatusNotFound {
 		t.Fatalf("M10: expected 404 after reimport+full before Apply, got %d", code)
 	}
 	if _, pErr := e.svcs.Proxy.PreviewDeviceSubscription(e.ctx, sub1.ID, nil); !errors.Is(pErr, proxy.ErrDeployedArtifactMissing) {
@@ -473,7 +473,7 @@ rules:
 	if got := countDeployedSecrets(t, e.svcs); got != 2 {
 		t.Fatalf("M9: expected 2 deployed secrets after inst1 noop apply, got %d", got)
 	}
-	if code, body := zzM4bFetchFromIP(t, h, sub1.Token, "192.168.1.92:40000"); code != http.StatusOK || !strings.Contains(body, m10Marker) {
+	if code, body := fetchDeviceSubFromIP(t, h, sub1.Token, "192.168.1.92:40000"); code != http.StatusOK || !strings.Contains(body, m10Marker) {
 		t.Fatalf("M10: expected 200 with %q after noop apply, got code=%d hasMarker=%v", m10Marker, code, strings.Contains(body, m10Marker))
 	}
 
@@ -492,12 +492,12 @@ rules:
 	}
 }
 
-// TestM4bS5RateLimiterDistinctIPv4ChurnAndIPv6Slash64Bucketing 覆盖 S5：
+// TestDeviceSubRateLimiterDistinctIPv4ChurnAndIPv6Slash64Bucketing 验证：
 //  1. 即使遭遇 4096 个互不相同的 IPv4 地址灌入，已被封禁的条目绝不被淘汰且键表总数 <= 4096；
 //  2. 同一 IPv6 /64 子网内不同主机地址共享同一限速键，第 11 次起返回 429。
-func TestM4bS5RateLimiterDistinctIPv4ChurnAndIPv6Slash64Bucketing(t *testing.T) {
+func TestDeviceSubRateLimiterDistinctIPv4ChurnAndIPv6Slash64Bucketing(t *testing.T) {
 	t.Parallel()
-	e := zzSetupFull(t)
+	e := setupFullModeServerEnv(t)
 	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 	hit := func(ip string) int {
 		req := httptest.NewRequest(http.MethodGet, "/sub/s5-unknown-token", nil)

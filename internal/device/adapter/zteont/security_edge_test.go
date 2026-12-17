@@ -1,6 +1,6 @@
 package zteont
 
-// 审阅探针（M5 review）：均调用真实代码路径，假光猫只用 httptest。
+// 中兴光猫只读适配器的登录失败分类、IPv6 zone、光功率单位与字段边界测试。
 
 import (
 	"bytes"
@@ -16,7 +16,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/netx"
 )
 
-func reviewNewAdapter(t *testing.T, url, pass string) *Adapter {
+func newTestZTEAdapter(t *testing.T, url, pass string) *Adapter {
 	t.Helper()
 	adp, err := NewAdapter(Config{
 		NetMgr:               netx.NewManager(netx.Config{}),
@@ -31,9 +31,9 @@ func reviewNewAdapter(t *testing.T, url, pass string) *Adapter {
 	return adp
 }
 
-// D8：光猫拒绝登录（响应不是带 loginErrMsg 的 XML）时，必须归类为 auth_failed 以暂停自动轮询；
-// 否则下一轮会再次登录，连续失败导致光猫锁定。
-func TestReviewLoginRejectedMustBeAuthFailed(t *testing.T) {
+// 光猫拒绝登录（响应不是带 loginErrMsg 的 XML）时，必须归类为 auth_failed 以暂停自动轮询，
+// 避免下一轮重复登录触发账号锁定。
+func TestLoginRejectedClassifiedAsAuthFailed(t *testing.T) {
 	cases := []struct {
 		name      string
 		loginBody string
@@ -81,7 +81,7 @@ func TestReviewLoginRejectedMustBeAuthFailed(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			_, err := reviewNewAdapter(t, srv.URL, "wrong").ReadSnapshot(context.Background())
+			_, err := newTestZTEAdapter(t, srv.URL, "wrong").ReadSnapshot(context.Background())
 			if logins.Load() != 1 {
 				t.Fatalf("expected exactly one login POST, got %d", logins.Load())
 			}
@@ -93,7 +93,7 @@ func TestReviewLoginRejectedMustBeAuthFailed(t *testing.T) {
 }
 
 // 管理地址不得带 IPv6 zone。
-func TestReviewManagementAddressRejectsIPv6Zone(t *testing.T) {
+func TestManagementAddressRejectsIPv6Zone(t *testing.T) {
 	for _, a := range []string{"fd00::1%eth0", "http://[fd00::1%25eth0]/", "http://[fd00::1%25eth0]:8080"} {
 		if u, ip, err := ValidateManagementAddress(a); err == nil {
 			t.Errorf("address with IPv6 zone accepted: %q -> url=%s ip=%s zone=%q", a, u, ip, ip.Zone())
@@ -101,8 +101,8 @@ func TestReviewManagementAddressRejectsIPv6Zone(t *testing.T) {
 	}
 }
 
-// 单位换算：以 mW 标注的光功率被当作 dBm，得到落在合法范围内的错误值（且不会触发低光告警）。
-func TestReviewOpticalPowerMilliwattUnit(t *testing.T) {
+// 以 mW 标注的光功率必须按对数换算为 dBm，不得直接当 dBm 解析。
+func TestOpticalPowerMilliwattUnitConversion(t *testing.T) {
 	opt, _ := ParseOpticalFromParams(map[string]string{"RxPower": "0.0158 mW"}) // 真值约 -18.01 dBm
 	if opt == nil || opt.RxPowerDBm == nil {
 		t.Fatalf("expected value or explicit clear, got %+v", opt)
@@ -112,8 +112,8 @@ func TestReviewOpticalPowerMilliwattUnit(t *testing.T) {
 	}
 }
 
-// 合并键时先到先得：status_dev_info 中的 LAN IPAddress 覆盖了 wan_status 的 WAN 地址。
-func TestReviewWANAddressShadowedByDevInfo(t *testing.T) {
+// status_dev_info 中的 LAN IPAddress 不得遮蔽 wan_status 中的真实 WAN IPv4 地址。
+func TestWANAddressNotShadowedByDevInfo(t *testing.T) {
 	devInfo := []byte(`<ajax_response_xml_root><ID_DEV_INFO><Instance>
 <ParaName>ModelName</ParaName><ParaValue>ZXHN EXAMPLE</ParaValue>
 <ParaName>IPAddress</ParaName><ParaValue>192.168.1.1</ParaValue>
@@ -138,7 +138,7 @@ func TestReviewWANAddressShadowedByDevInfo(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	snap, err := reviewNewAdapter(t, srv.URL, "p").ReadSnapshot(context.Background())
+	snap, err := newTestZTEAdapter(t, srv.URL, "p").ReadSnapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,8 +147,8 @@ func TestReviewWANAddressShadowedByDevInfo(t *testing.T) {
 	}
 }
 
-// 登录令牌缺失时，密码以明文 POST（实际上是第二种登录方式的猜测）。
-func TestReviewLuaLoginWithoutTokenSendsPlaintextPassword(t *testing.T) {
+// 登录令牌缺失时，Lua 登录路径绝不得以明文发送密码。
+func TestLuaLoginWithoutTokenNeverSendsPlaintextPassword(t *testing.T) {
 	const pass = "PLAINTEXT_SENTINEL_123"
 	var gotPwd atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -167,14 +167,14 @@ func TestReviewLuaLoginWithoutTokenSendsPlaintextPassword(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	_, _ = reviewNewAdapter(t, srv.URL, pass).ReadSnapshot(context.Background())
+	_, _ = newTestZTEAdapter(t, srv.URL, pass).ReadSnapshot(context.Background())
 	if v, _ := gotPwd.Load().(string); v == pass {
 		t.Fatalf("Lua login sent plaintext password when login token was missing (should stop with parse_failed/unsupported_firmware)")
 	}
 }
 
-// 页面字段长度没有上限：超长 PON 状态原样进入快照（随后进入 DB、通知消息与 slog）。
-func TestReviewUnboundedPageStringIntoSnapshot(t *testing.T) {
+// 页面提取字段必须执行长度上限截断，避免超长文本进入快照与数据库。
+func TestPageStringLengthCappedInSnapshot(t *testing.T) {
 	huge := strings.Repeat("A", 100*1024)
 	opt, _ := ParseOpticalFromParams(map[string]string{"RegStatus": huge, "RxPower": "-20 dBm"})
 	b, _ := json.Marshal(opt)

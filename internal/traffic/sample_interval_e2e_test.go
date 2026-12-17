@@ -30,7 +30,7 @@ import (
 //  2. 1000 → 500 → 1000 重连期间同一活动连接持续累加的字节既不重复计数、也不丢失，
 //     最终落库总量严格等于假服务端推送的真实增量；
 //  3. 每次 WS 握手 URL 严格匹配 "/connections" -> "/connections?interval=500" -> "/connections"。
-func TestD1SampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
+func TestSampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 	tmpDir := t.TempDir()
 	app := core.NewBaseApp(core.BaseAppConfig{
 		DataDir: filepath.Join(tmpDir, "pb_data"),

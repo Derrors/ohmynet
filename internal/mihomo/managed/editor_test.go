@@ -644,8 +644,8 @@ func TestEditorRandomizedSpecialCharsAndMultilineInvariant(t *testing.T) {
 	}
 }
 
-// 附录：审阅方提供的 3 个复现测试（B1 + M1）。
-func TestReviewerLineBreakMisalignment(t *testing.T) {
+// 边界场景回归测试（非标准换行、多行引号项、白名单模式清理与无尾换行往返）。
+func TestEditorLineBreakMisalignment(t *testing.T) {
 	orig := "proxies:\n  - {name: \"a\u0085b\", type: direct}\nrules:\n  - DOMAIN,keep-a.example.com,DIRECT\n  - DOMAIN,keep-b.example.com,DIRECT\n  - MATCH,DIRECT\n"
 	add, err := managed.EditConfig([]byte(orig), []managed.Entry{{Kind: managed.KindRuleDirect, Value: "managed.example.com", Enabled: true}})
 	if err != nil {
@@ -660,7 +660,7 @@ func TestReviewerLineBreakMisalignment(t *testing.T) {
 	}
 }
 
-func TestReviewerMultilineQuotedLastItem(t *testing.T) {
+func TestEditorMultilineQuotedLastItem(t *testing.T) {
 	orig := "dns:\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - '*.lan'\n    - \"a.example.com\n      b\"\n  nameserver:\n    - 192.0.2.53\n"
 	add, err := managed.EditConfig([]byte(orig), []managed.Entry{{Kind: managed.KindFakeIPFilter, Value: "+.svc.example.com", Enabled: true}})
 	if err != nil {
@@ -671,7 +671,7 @@ func TestReviewerMultilineQuotedLastItem(t *testing.T) {
 	}
 }
 
-func TestReviewerWhitelistRemovesManaged(t *testing.T) {
+func TestEditorWhitelistRemovesManaged(t *testing.T) {
 	orig := "dns:\n  enhanced-mode: fake-ip\n  fake-ip-filter-mode: whitelist\n  fake-ip-filter:\n    - '*.lan'\n    - '+.svc.example.com' # ohmynet:managed\n"
 	res, err := managed.EditConfig([]byte(orig), nil)
 	if err != nil {
@@ -682,10 +682,10 @@ func TestReviewerWhitelistRemovesManaged(t *testing.T) {
 	}
 }
 
-// TestReviewerNoTrailingNewlineRoundTrip 验证 R5：
+// TestEditorNoTrailingNewlineRoundTrip 验证：
 // 原文件末尾无换行（如 tun.route-exclude-address 为最后一段、或末尾新建托管段）时，
 // 添加托管条目后再删除必须逐字节还原（不多出末尾 \n），且添加态本身也不带额外尾换行。
-func TestReviewerNoTrailingNewlineRoundTrip(t *testing.T) {
+func TestEditorNoTrailingNewlineRoundTrip(t *testing.T) {
 	cases := []struct {
 		name    string
 		orig    string

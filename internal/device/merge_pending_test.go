@@ -448,7 +448,7 @@ func TestPendingConfirmMergeIgnoreAndRBAC(t *testing.T) {
 //  3. 用户手动编辑待确认/已确认设备的名称、类型或型号后，后续发现绝不覆盖（D1）；
 //  4. reset_model_auto 恢复从观测记录中识别的型号；
 //  5. 主机名优先级严格满足 mDNS > SSDP > PTR。
-func TestSmartPendingNamingModelExtractionKindInferenceAndD1Protection(t *testing.T) {
+func TestSmartPendingNamingModelExtractionKindInferenceAndManualProtection(t *testing.T) {
 	t.Parallel()
 	env := setupDeviceTestEnv(t)
 	ctx := context.Background()

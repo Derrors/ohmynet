@@ -686,7 +686,7 @@ func TestPortForwardHTTPAPIEndToEndWithIGDMock(t *testing.T) {
 // - D3 端口范围与禁止管理界面端口（8787）；
 // - D9 auto 绝不选择 port_forward（即使 port_forward 完全可用）；
 // - D5 direct_listen 仅绑定 IPv6 时 Plan 返回 internal_port_ipv6_only 且写请求数为 0。
-func TestPortForwardConstraintsD10AutoExclusionD9AndIPv6OnlyDirectPortD5(t *testing.T) {
+func TestPortForwardConstraintsAutoExclusionAndIPv6OnlyDirectPort(t *testing.T) {
 	env := setupPortForwardE2EEnv(t)
 
 	// 开启全局开关

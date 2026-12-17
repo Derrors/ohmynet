@@ -936,7 +936,7 @@ func TestZTEONTCaptureDirScrubbingAndEndpointStatsLog(t *testing.T) {
 //     account_type 显式区分 user(Right=2,_cu_url=0) / admin(Right=1,_cu_url=1,accountType=adm)，
 //     页面处于 3 次失败锁定期时返回 rate_limited 且 0 POST，登录后仍返回登录表单 fail-closed 归 auth_failed；
 //  4. ScrubCaptureBytes 覆盖 JS getElementById/getObj .value = "..." 与 var/let/const 敏感赋值（含 checktoken、randomnum）。
-func TestZTEONTReviewONT1GCHRootSHA256AndPersistence(t *testing.T) {
+func TestZTEONTGCHRootSHA256LoginAndPersistence(t *testing.T) {
 	// 独立预计算的已知 SHA-256 向量：sha256("sandbox-ont-pass" + "12345678")
 	const (
 		knownPass      = "sandbox-ont-pass"
@@ -1411,7 +1411,7 @@ var Code = "305";
 //  2. POST /menu.gch 表单严格锁定为 logout=&menuSucc=status，任何其他菜单/字段/方法一律拒绝且零网络发出；
 //  3. 已登录状态下的 GET 请求必须携带同源 Referer（/menu.gch 导航后携带 http://<host>/menu.gch）；
 //  4. MaxSessionRequests=4 时完整执行「GET / → POST / → POST /menu.gch(status) → POST /(logout=1)」精确 4 个请求并验证登出。
-func TestZTEONTReviewONT5RootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
+func TestZTEONTRootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
 	// 1. ValidatePostForm 正反表格测试（含 POST / 与 POST /menu.gch）
 	t.Run("validate_post_form_whitelist_matrix", func(t *testing.T) {
 		allowed := []struct {
@@ -1834,7 +1834,7 @@ func TestZTEONTReviewONT5RootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
 //  2. 拒绝同源重定向返回独立错误 ErrDisallowedSameOriginRedirect 并归类为 unsupported_firmware（非 ErrCrossHostRedirect / unreachable）；
 //  3. MaxSessionRequests=5 精确执行 5 步：GET / -> POST / -> POST /menu.gch -> 302 GET /unicom.html -> POST / [logout]；
 //  4. ScrubCaptureBytes 额外覆盖正文中的序列号、LOID、MAC、WAN IPv4/IPv6 与 HTML 表格单元格脱敏。
-func TestZTEONTReviewA4UnicomRedirectAndCaptureScrubbing(t *testing.T) {
+func TestZTEONTUnicomRedirectAndCaptureScrubbing(t *testing.T) {
 	// 1. 禁止直接 GET /unicom.html（无论是否带 query）
 	t.Run("direct_get_unicom_html_forbidden", func(t *testing.T) {
 		for _, target := range []string{"/unicom.html", "/unicom.html?a=1"} {
@@ -2114,7 +2114,7 @@ var link = "getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch";
 //  3. 即使会话已满足前提，仍拒绝带 query/fragment/非 GET/缺失或错误 Referer，以及重定向到 /template.gch；
 //  4. MaxSessionRequests=6 精确执行 6 步：GET / -> POST / -> POST /menu.gch (302) -> GET /unicom.html (200) -> GET /template.gch (200) -> POST / [logout] (302 不跟进)；
 //  5. 登出 3xx 不跟进且落盘无值 0600 诊断头；预算用尽中止的重定向同样统一落盘无值 0600 诊断头；跨主机登出 302 不泄露外域；GB2312 中文敏感表项可可靠脱敏。
-func TestZTEONTReviewA5TemplateFrameAndRedirectDiagnostics(t *testing.T) {
+func TestZTEONTTemplateFrameAndRedirectDiagnostics(t *testing.T) {
 	// 1. 直接请求 /template.gch 必须被拒绝（0 网络请求）
 	t.Run("reject_direct_get_template_gch", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -2537,7 +2537,7 @@ func TestZTEONTReviewA5TemplateFrameAndRedirectDiagnostics(t *testing.T) {
 //  4. 精确 9 步端到端读取（MaxSessionRequests=9）：复用了 template.gch 的 TABLE_DEV（仅型号/软硬件版本/PON 模式，不解析 Frm_SerialNumber，uptime 为空），
 //     合并 IPv4/IPv6 WAN 白名单字段（过滤 TR069，不读取/存储 PPPoE 用户名、MAC、DNS，且抓包落盘全部脱敏），登出 302 不跟进；
 //  5. 任意子页出错立即停止（不再发后续子页），且 S8 defer 登出照常执行。
-func TestZTEONTReviewA6TemplateStatusPagesAndWANWhitelist(t *testing.T) {
+func TestZTEONTTemplateStatusPagesAndWANWhitelist(t *testing.T) {
 	const (
 		epOpt   = "/getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch"
 		epWAN4  = "/getpage.gch?pid=1002&nextpage=status_ethwan_if_t.gch"

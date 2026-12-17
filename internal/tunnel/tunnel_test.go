@@ -248,8 +248,8 @@ func (e *tunnelTestEnv) createMihomoInstance(t *testing.T, name string, manageCo
 
 func boolPtr(v bool) *bool { return &v }
 
-// TestQ1RestrictionsAndLocalTargetLiteralValidation 覆盖 M3b Q1 全部运行期禁用项与本地目标地址校验。
-func TestQ1RestrictionsAndLocalTargetLiteralValidation(t *testing.T) {
+// TestRuntimeRestrictionsAndLocalTargetLiteralValidation 覆盖运行期禁用项与本地目标地址校验。
+func TestRuntimeRestrictionsAndLocalTargetLiteralValidation(t *testing.T) {
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
@@ -321,8 +321,8 @@ func TestQ1RestrictionsAndLocalTargetLiteralValidation(t *testing.T) {
 	}
 }
 
-// TestQ3PlaintextSecretSentinelRejectionRefCheckerAndCascadeCleanup 验证 M3b Q3 全部要求。
-func TestQ3PlaintextSecretSentinelRejectionRefCheckerAndCascadeCleanup(t *testing.T) {
+// TestPlaintextSecretSentinelRejectionRefCheckerAndCascadeCleanup 验证明文密钥拒绝、引用检查与级联清理。
+func TestPlaintextSecretSentinelRejectionRefCheckerAndCascadeCleanup(t *testing.T) {
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 	const sentinel = "Q3-SUPER-SECRET-SENTINEL-998877"
@@ -468,8 +468,8 @@ func TestQ3PlaintextSecretSentinelRejectionRefCheckerAndCascadeCleanup(t *testin
 	}
 }
 
-// TestQ4AndSection5TUNExcludeSyncLifecycle 覆盖 M3b §5 与 Q4 全部联动要求。
-func TestQ4AndSection5TUNExcludeSyncLifecycle(t *testing.T) {
+// TestTUNExcludeSyncLifecycle 覆盖隧道服务器与 mihomo TUN 排除条目的全生命周期联动。
+func TestTUNExcludeSyncLifecycle(t *testing.T) {
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
@@ -936,8 +936,8 @@ func countManagedOwnerEntries(t *testing.T, env *tunnelTestEnv, instID, owner st
 //   - TLS 开启但无 CA 且 tls_insecure_skip_verify=false 时拒绝启动并写明 last_error；
 //   - 同时填写 CA 与 tls_insecure_skip_verify=true 时，保存返回提示（以 CA 校验为准）；
 //   - 开启或关闭 tls_insecure_skip_verify 均记录 tunnel.server.tls_insecure_changed 审计日志；
-//   - API 校验拒绝插件 LocalAddr 大小写变体域名（M1）。
-func TestQ5TLSCAValidationAndInsecureAudit(t *testing.T) {
+//   - API 校验拒绝插件 LocalAddr 大小写变体域名。
+func TestTLSCAValidationAndInsecureAudit(t *testing.T) {
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 

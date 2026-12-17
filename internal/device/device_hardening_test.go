@@ -21,13 +21,13 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// TestM5ReviewFixesB2AliasMACsM11M12S3 覆盖 B2、M11、M12 与 S3 的完整端到端行为：
-//   - B2：合并到已有主 MAC 设备后保留 alias_macs；再跑两轮发现不产生新待确认设备、IP 留在目标设备、观测仍可查；
+// TestAliasMACsMergeVendorResetAndIgnoreMAC 覆盖别名 MAC 合并、禁止合并已确认源设备、手动清空厂商与 IgnoreMAC 清理语义：
+//   - 合并到已有主 MAC 设备后保留 alias_macs；再跑两轮发现不产生新待确认设备、IP 留在目标设备、观测仍可查；
 //     任意其他设备创建或编辑占用 alias_macs 均返回 409；可通过 Update 移除 alias_macs；
-//   - M11：MergeInto 拒绝 confirmed=true 的源设备（返回 ErrConflict）；
-//   - M12：清空 vendor 保持 vendor_source=manual 不被 OUI 回填；ResetVendorAuto=true 恢复 oui 并回填；
-//   - S3：IgnoreMAC 同时删除同 MAC 的 confirmed=false 待确认设备，不删除 confirmed=true 设备。
-func TestM5ReviewFixesB2AliasMACsM11M12S3(t *testing.T) {
+//   - MergeInto 拒绝 confirmed=true 的源设备（返回 ErrConflict）；
+//   - 清空 vendor 保持 vendor_source=manual 不被 OUI 回填；ResetVendorAuto=true 恢复 oui 并回填；
+//   - IgnoreMAC 同时删除同 MAC 的 confirmed=false 待确认设备，不删除 confirmed=true 设备。
+func TestAliasMACsMergeVendorResetAndIgnoreMAC(t *testing.T) {
 	t.Parallel()
 	env := setupDeviceTestEnv(t)
 	ctx := context.Background()
@@ -179,10 +179,10 @@ func TestM5ReviewFixesB2AliasMACsM11M12S3(t *testing.T) {
 	}
 }
 
-// TestM5ReviewFixesM3SecretRollbackAndS9ViewerRedaction 覆盖 M3（Configure 失败回滚新建密钥）与 S9（非管理员隐藏光猫管理地址与账号）。
-func TestM5ReviewFixesM3SecretRollbackAndS9ViewerRedaction(t *testing.T) {
+// TestONTSecretRollbackAndViewerRedaction 覆盖配置失败回滚新建密钥与非管理员隐藏光猫管理地址及账号。
+func TestONTSecretRollbackAndViewerRedaction(t *testing.T) {
 	t.Parallel()
-	env := newReviewEnv(t)
+	env := newONTLifecycleEnv(t)
 	ctx := context.Background()
 	svc := env.newSvc(t)
 
@@ -325,11 +325,11 @@ func TestM5ReviewFixesM3SecretRollbackAndS9ViewerRedaction(t *testing.T) {
 	}
 }
 
-// TestM5ReviewFixesPersistedFirmwareAndAuthPause 验证 qa.md A1 #1-#2（持久化 firmware_family 与 resolved_endpoints）
-// 以及 B1/M1（auth_failed 立即暂停自动轮询，重启后不再发起登录）。
-func TestM5ReviewFixesPersistedFirmwareAndAuthPause(t *testing.T) {
+// TestONTPersistedFirmwareAndAuthFailedAutoPollPause 验证持久化 firmware_family 与 resolved_endpoints，
+// 以及 auth_failed 立即暂停自动轮询且重启后不再发起登录。
+func TestONTPersistedFirmwareAndAuthFailedAutoPollPause(t *testing.T) {
 	t.Parallel()
-	env := newReviewEnv(t)
+	env := newONTLifecycleEnv(t)
 	ctx := context.Background()
 	svc := env.newSvc(t)
 	id := env.setupONT(t, svc)
@@ -376,13 +376,13 @@ func TestM5ReviewFixesPersistedFirmwareAndAuthPause(t *testing.T) {
 	}
 }
 
-// TestM5ReviewONT1AccountTypeLoginPathAndUnsupportedFirmwarePause 覆盖 review-ont-1 #1/#2/#4：
+// TestONTAccountTypeLoginPathAndUnsupportedFirmwarePause 覆盖：
 //   - account_type 默认 user，拒绝非法值，支持 admin，非管理员隐藏 account_type；
 //   - unsupported_firmware 同样置 auto_poll_paused=true 并停止自动轮询；
 //   - 重新保存变更 account_type 可解除暂停；login_path 持久化并在地址变更时重置。
-func TestM5ReviewONT1AccountTypeLoginPathAndUnsupportedFirmwarePause(t *testing.T) {
+func TestONTAccountTypeLoginPathAndUnsupportedFirmwarePause(t *testing.T) {
 	t.Parallel()
-	env := newReviewEnv(t)
+	env := newONTLifecycleEnv(t)
 	ctx := context.Background()
 	svc := env.newSvc(t)
 

@@ -976,7 +976,7 @@ func TestMigrationBackfillSecretKindsAndMultiModuleConflict(t *testing.T) {
 	}
 }
 
-func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
+func TestACMEAndIngressCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 	app := newTestApp(t)
 
 	// 1. 验证 snapshots 与 mihomo_instances 新增字段。
@@ -1125,7 +1125,7 @@ func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 	}
 }
 
-func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
+func TestMigrationExposureDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	app := newTestApp(t)
 
 	ipCol, err := app.FindCollectionByNameOrId(collections.CollectionIPSources)
@@ -1164,10 +1164,10 @@ func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	}
 }
 
-// TestMigrationM5ExistingDevicesBackfilledAndConstraints 覆盖 M5 §7 #10：
+// TestMigrationDeviceDiscoveryBackfillsExistingDevicesAndConstraints 验证：
 // 现有设备在 1700000012 迁移后自动回填 source=manual、confirmed=true（且已有 vendor 标为 manual）；
 // 同时验证 device_observations (mac, ip, source) 与 device_ignored_macs (mac) 唯一约束。
-func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
+func TestMigrationDeviceDiscoveryBackfillsExistingDevicesAndConstraints(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
@@ -1266,9 +1266,9 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 	}
 }
 
-// TestMigrationM7MihomoSampleInterval 验证 M7 迁移为 mihomo_instances 新增 sample_interval_ms 字段，
+// TestMigrationMihomoSampleInterval 验证迁移为 mihomo_instances 新增 sample_interval_ms 字段，
 // 存量记录升级后可读且默认 0（由上层按 1000 处理），支持双向迁移。
-func TestMigrationM7MihomoSampleInterval(t *testing.T) {
+func TestMigrationMihomoSampleInterval(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 

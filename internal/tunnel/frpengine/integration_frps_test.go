@@ -1088,7 +1088,7 @@ func (p staticIngressCertProvider) ListIngressCertificates(_ context.Context) ([
 //  3. 提供不匹配 CA -> 握手失败，无法进入 running；
 //  4. 无 CA 且显式 tls_insecure_skip_verify=true -> 允许连接成功；
 //  5. 同时提供不匹配 CA 与 tls_insecure_skip_verify=true -> 以 CA 校验为准（Q5 #3），连接失败。
-func TestQ5TLSCAAndInsecureSkipVerifyAgainstInProcessFRPS(t *testing.T) {
+func TestTLSCAAndInsecureSkipVerifyAgainstInProcessFRPS(t *testing.T) {
 	goodCA, leafCert, leafKey := generateTestCAAndLeaf(t, []string{"frps-q5.example.test"}, []net.IP{net.ParseIP("127.0.0.1")})
 	wrongCA, _, _ := generateTestCAAndLeaf(t, []string{"other-ca.example.test"}, []net.IP{net.ParseIP("127.0.0.1")})
 

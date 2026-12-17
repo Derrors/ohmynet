@@ -106,12 +106,12 @@ func queryAllPBLogsText(t *testing.T, app core.App) (int, string) {
 	return len(rows), b.String()
 }
 
-// TestM4bDeviceSubscriptionE2EAndLogsRedaction 覆盖 M4b 按设备订阅端到端验收：
-//   - A3：noop Apply 建已部署记录、未 Apply 编辑不影响下发、Apply 后更新、Rollback 后回退、M4a 补建路径、漂移告警、加密不落明文哨兵；
-//   - §3.4 / §3.5 / §6 #9：相同 404、响应头齐全、Host/X-Forwarded-* 忽略、轮换、删设备保留订阅、失败限速 429、fetch 审计；
-//   - A4：PocketBase _logs 表实查（200/404/429、/extra、/、/SUB/、/Sub/、/%73ub/、/sub%2F、?x=、panic/500、Referer）及 slog/audit/panic 哨兵；
-//   - §6 #11：RBAC（viewer 403 管理接口、200 设备页摘要，/sub/ 免登录）。
-func TestM4bDeviceSubscriptionE2EAndLogsRedaction(t *testing.T) {
+// TestDeviceSubscriptionE2EAndLogsRedaction 覆盖按设备订阅端到端验收：
+//   - 已部署记录：noop Apply 建记录、未 Apply 编辑不影响下发、Apply 后更新、Rollback 后回退、补建路径、漂移告警、加密不落明文哨兵；
+//   - 端点约束：相同 404、响应头齐全、Host/X-Forwarded-* 忽略、轮换、删设备保留订阅、失败限速 429、fetch 审计；
+//   - 日志脱敏：PocketBase _logs 表实查（200/404/429、/extra、/、/SUB/、/Sub/、/%73ub/、/sub%2F、?x=、panic/500、Referer）及 slog/audit/panic 哨兵；
+//   - RBAC（viewer 403 管理接口、200 设备页摘要，/sub/ 免登录）。
+func TestDeviceSubscriptionE2EAndLogsRedaction(t *testing.T) {
 	t.Parallel()
 	const (
 		sentinelCtrlSecret = "SENTINEL_E2E_CTRL_SECRET_5511"
@@ -710,9 +710,9 @@ rules:
 	}
 }
 
-// TestM4bDeviceSubscriptionUserInfoHeaderE2E 验证多订阅来源的 subscription-userinfo 响应头端到端聚合：
-// 经 Apply 写入加密 DeployedArtifact 后，GET /sub/{token} 返回最早到期时间与最小剩余流量（§3.4 / §6 #9 / A3）。
-func TestM4bDeviceSubscriptionUserInfoHeaderE2E(t *testing.T) {
+// TestDeviceSubscriptionUserInfoHeaderE2E 验证多订阅来源的 subscription-userinfo 响应头端到端聚合：
+// 经 Apply 写入加密 DeployedArtifact 后，GET /sub/{token} 返回最早到期时间与最小剩余流量。
+func TestDeviceSubscriptionUserInfoHeaderE2E(t *testing.T) {
 	t.Parallel()
 	tmpDir := t.TempDir()
 	cfgDir := filepath.Join(tmpDir, "mihomo")

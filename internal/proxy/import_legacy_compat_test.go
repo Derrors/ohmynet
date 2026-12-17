@@ -8,12 +8,12 @@ import (
 	"github.com/Derrors/ohmynet/internal/proxy"
 )
 
-// TestM4aLegacyImportFirstPreviewNoopAndEmptySections 验证 M4b §4 #1（review-1 建议 1）：
-//  1. M4a 参考结构 fixture 导入并切入 full 模式后，立即执行 PreviewApply：Plan 为 noop，redacted_config_diff 为空，groups_changed 为空；
+// TestLegacyImportFirstPreviewNoopAndEmptySections 验证：
+//  1. 参考结构 fixture 导入并切入 full 模式后，立即执行 PreviewApply：Plan 为 noop，redacted_config_diff 为空，groups_changed 为空；
 //  2. 包含空接管键（proxies: []、rule-providers: {}）与自定义键序的配置导入后，首次预览同样为 noop；
 //  3. 后续修改某对象新增字段时，原有字段保持导入时的键序，新增字段按固定顺序排在后面；
 //  4. 预览摘要的 groups_changed 仅按语义比较，键序/引号差异不会误报。
-func TestM4aLegacyImportFirstPreviewNoopAndEmptySections(t *testing.T) {
+func TestLegacyImportFirstPreviewNoopAndEmptySections(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
@@ -148,11 +148,11 @@ rules:
 	})
 }
 
-// TestM4aLegacyHealthCheckURLRedactionRules 验证 M4b §4 #2（review-1 建议 2）：
+// TestHealthCheckURLRedactionRules 验证：
 //   - 无 userinfo 且无 query 的 proxy-providers.*.health-check.url 与 proxy-groups[].url 照常明文显示；
 //   - 带 userinfo 或 query 的 health-check.url / 组 url 仍必须脱敏；
 //   - proxy-providers.*.url、rule-providers.*.url 与 dns.nameserver DoH 路径 URL 仍必须脱敏。
-func TestM4aLegacyHealthCheckURLRedactionRules(t *testing.T) {
+func TestHealthCheckURLRedactionRules(t *testing.T) {
 	raw := `dns:
   enable: true
   nameserver:

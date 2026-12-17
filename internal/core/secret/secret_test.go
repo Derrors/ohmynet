@@ -792,7 +792,7 @@ func TestSecretKindEnumValidationAndAllowedKindsAPI(t *testing.T) {
 	}
 }
 
-func TestM3aSecretScopesAndBasicAuthBcrypt(t *testing.T) {
+func TestSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 	_, _, secSvc, _, _ := setupSecretTestEnv(t)
 	ctx := context.Background()
 

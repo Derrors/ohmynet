@@ -1,6 +1,6 @@
 package device_test
 
-// 审阅探针（M5 review）：真实 device.Service + PocketBase 临时目录 + 桩适配器。
+// 光猫适配器多轮重启、告警去重、并发刷新与密钥生命周期测试。
 
 import (
 	"context"
@@ -20,7 +20,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-type reviewEnv struct {
+type ontLifecycleEnv struct {
 	app      core.App
 	secSvc   *secret.Service
 	auditSvc *audit.Service
@@ -31,15 +31,15 @@ type reviewEnv struct {
 	notifier *recordingNotifier
 }
 
-func (e *reviewEnv) clock() time.Time { e.mu.Lock(); defer e.mu.Unlock(); return e.now }
-func (e *reviewEnv) advance(d time.Duration) {
+func (e *ontLifecycleEnv) clock() time.Time { e.mu.Lock(); defer e.mu.Unlock(); return e.now }
+func (e *ontLifecycleEnv) advance(d time.Duration) {
 	e.mu.Lock()
 	e.now = e.now.Add(d)
 	e.mu.Unlock()
 }
 
 // newSvc 模拟一次进程启动（同一数据目录、同一通知器，新的 Service 实例）。
-func (e *reviewEnv) newSvc(t *testing.T) *device.Service {
+func (e *ontLifecycleEnv) newSvc(t *testing.T) *device.Service {
 	t.Helper()
 	svc, err := device.NewService(device.ServiceConfig{
 		App:      e.app,
@@ -58,7 +58,7 @@ func (e *reviewEnv) newSvc(t *testing.T) *device.Service {
 	return svc
 }
 
-func newReviewEnv(t *testing.T) *reviewEnv {
+func newONTLifecycleEnv(t *testing.T) *ontLifecycleEnv {
 	t.Helper()
 	tmpDir := t.TempDir()
 	app := pbtest.NewAppAt(t, tmpDir)
@@ -72,7 +72,7 @@ func newReviewEnv(t *testing.T) *reviewEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &reviewEnv{
+	return &ontLifecycleEnv{
 		app: app, secSvc: secSvc, auditSvc: auditSvc, logger: logger,
 		now:      time.Date(2026, 12, 12, 16, 0, 0, 0, time.UTC),
 		stub:     &stubONTAdapter{},
@@ -80,7 +80,7 @@ func newReviewEnv(t *testing.T) *reviewEnv {
 	}
 }
 
-func (e *reviewEnv) setupONT(t *testing.T, svc *device.Service) string {
+func (e *ontLifecycleEnv) setupONT(t *testing.T, svc *device.Service) string {
 	t.Helper()
 	ctx := context.Background()
 	d, err := svc.Create(ctx, "admin1", "192.0.2.1", device.CreateInput{Name: "ONT", Kind: device.KindONT})
@@ -96,14 +96,14 @@ func (e *reviewEnv) setupONT(t *testing.T, svc *device.Service) string {
 	return d.ID
 }
 
-func (e *reviewEnv) setSnap(rx float64) {
+func (e *ontLifecycleEnv) setSnap(rx float64) {
 	e.stub.mu.Lock()
 	e.stub.err = nil
 	e.stub.snap = &adapter.ONTSnapshot{Optical: &adapter.OpticalStatus{PONStatus: "O5", PONRegistered: ptrBool(true), RxPowerDBm: ptrFloat(rx)}}
 	e.stub.mu.Unlock()
 }
 
-func (e *reviewEnv) setErr(cat string) {
+func (e *ontLifecycleEnv) setErr(cat string) {
 	e.stub.mu.Lock()
 	e.stub.snap = nil
 	e.stub.err = &adapter.AdapterError{Category: cat, Message: "x"}
@@ -120,10 +120,10 @@ func countEvents(n *recordingNotifier, name string) int {
 	return c
 }
 
-// §4.3 #6：低光告警 → 一次读取失败（unreachable）→ 进程重启 → 仍然低光：不应再次告警。
-func TestReviewONTAlertDuplicatedAfterRestartFollowingReadError(t *testing.T) {
+// 低光告警 → 一次读取失败（unreachable）→ 进程重启 → 仍然低光：不应再次告警。
+func TestONTAlertNotDuplicatedAfterRestartFollowingReadError(t *testing.T) {
 	t.Parallel()
-	env := newReviewEnv(t)
+	env := newONTLifecycleEnv(t)
 	ctx := context.Background()
 	svc1 := env.newSvc(t)
 	id := env.setupONT(t, svc1)
@@ -148,9 +148,9 @@ func TestReviewONTAlertDuplicatedAfterRestartFollowingReadError(t *testing.T) {
 }
 
 // 对称情形：低光告警 → 读取失败 → 重启 → 恢复：应发一次恢复通知。
-func TestReviewONTRecoveryLostAfterRestartFollowingReadError(t *testing.T) {
+func TestONTRecoveryPreservedAfterRestartFollowingReadError(t *testing.T) {
 	t.Parallel()
-	env := newReviewEnv(t)
+	env := newONTLifecycleEnv(t)
 	ctx := context.Background()
 	svc1 := env.newSvc(t)
 	id := env.setupONT(t, svc1)
@@ -170,10 +170,10 @@ func TestReviewONTRecoveryLostAfterRestartFollowingReadError(t *testing.T) {
 	}
 }
 
-// 成功读取但本次没有光模块数据时，上一次的光功率仍作为「本次成功读取」的结果展示。
-func TestReviewONTStaleOpticalCarriedIntoNewSuccess(t *testing.T) {
+// 成功读取但本次没有光模块数据时，不得将上一次光功率作为本次成功结果展示。
+func TestONTStaleOpticalClearedOnNewSuccessWithoutOpticalData(t *testing.T) {
 	t.Parallel()
-	env := newReviewEnv(t)
+	env := newONTLifecycleEnv(t)
 	ctx := context.Background()
 	svc := env.newSvc(t)
 	id := env.setupONT(t, svc)
@@ -193,10 +193,10 @@ func TestReviewONTStaleOpticalCarriedIntoNewSuccess(t *testing.T) {
 	}
 }
 
-// §8 第 8 条：删除 ONT 设备后，其 kind=device 密钥应被清理。
-func TestReviewDeleteDeviceLeavesDeviceSecret(t *testing.T) {
+// 删除 ONT 设备后，其 kind=device 密钥应被清理。
+func TestDeleteONTDeviceCleansUpDeviceSecret(t *testing.T) {
 	t.Parallel()
-	env := newReviewEnv(t)
+	env := newONTLifecycleEnv(t)
 	ctx := context.Background()
 	svc := env.newSvc(t)
 	id := env.setupONT(t, svc)
@@ -215,9 +215,9 @@ func TestReviewDeleteDeviceLeavesDeviceSecret(t *testing.T) {
 }
 
 // 并发手动刷新：同一窗口内只允许一次登录（读取）。
-func TestReviewConcurrentManualRefreshSingleRead(t *testing.T) {
+func TestONTConcurrentManualRefreshSingleRead(t *testing.T) {
 	t.Parallel()
-	env := newReviewEnv(t)
+	env := newONTLifecycleEnv(t)
 	ctx := context.Background()
 	svc := env.newSvc(t)
 	id := env.setupONT(t, svc)
@@ -237,9 +237,9 @@ func TestReviewConcurrentManualRefreshSingleRead(t *testing.T) {
 }
 
 // auth_failed 暂停状态在重启后保持，自动轮询不再登录。
-func TestReviewAuthFailedPersistsAcrossRestart(t *testing.T) {
+func TestONTAuthFailedPausePersistsAcrossRestart(t *testing.T) {
 	t.Parallel()
-	env := newReviewEnv(t)
+	env := newONTLifecycleEnv(t)
 	ctx := context.Background()
 	svc1 := env.newSvc(t)
 	id := env.setupONT(t, svc1)

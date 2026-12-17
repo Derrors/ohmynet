@@ -8,11 +8,11 @@ import (
 	"github.com/Derrors/ohmynet/internal/proxy"
 )
 
-// TestM4cR4RuleDefaultInsertionOrder 覆盖 M4c R4 #1–#2、#6：
+// TestRuleDefaultInsertionOrder 覆盖规则默认插入顺序：
 //   - 有 MATCH 时默认插到第一条 MATCH 之前，后面的规则顺序依次后移；
 //   - 没有 MATCH 时追加到末尾；
 //   - 显式指定 order 时按用户指定值保存，不改变既有规则顺序。
-func TestM4cR4RuleDefaultInsertionOrder(t *testing.T) {
+func TestRuleDefaultInsertionOrder(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 
@@ -147,12 +147,12 @@ rules:
 	})
 }
 
-// TestM4cR4UnreachableAfterMatchWarningsAndImportNoop 覆盖 M4c R4 #3–#4、#6：
+// TestUnreachableAfterMatchWarningsAndImportNoop 覆盖 MATCH 后不可达规则告警与导入无差异语义：
 //   - 导入含 MATCH 之后规则的现有配置时保留原样；
 //   - 首次 NAS 预览仍为 noop=true 且 redacted_config_diff == ""，同时输出 rule_unreachable_after_match 告警；
 //   - Apply 后设备订阅预览同样输出 rule_unreachable_after_match 告警，不自动删除这些规则；
 //   - 托管 rule_direct 仍在最前面不受影响。
-func TestM4cR4UnreachableAfterMatchWarningsAndImportNoop(t *testing.T) {
+func TestUnreachableAfterMatchWarningsAndImportNoop(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	raw := `mixed-port: 7890

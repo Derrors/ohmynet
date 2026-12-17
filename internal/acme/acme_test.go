@@ -1195,11 +1195,11 @@ func TestPeriodicCleanupSkipsActiveIssueLockAndFreshTXT(t *testing.T) {
 	}
 }
 
-// TestR2DomainChangeFailureKeyTypeRetentionAndConcurrentKeyChange 验证 R2 裁定全部场景：
+// TestDomainChangeFailureKeyTypeRetentionAndConcurrentKeyChange 验证证书变更边界场景：
 // 1. 改 domains 后签发失败，状态不得回到 valid（保留 pending；从未成功签发过为 failed）；
 // 2. 只改 key_type 后保持 valid，签发失败也保持 valid；
 // 3. 签发期间并发修改 key_type，签发结束后状态必须为 pending（不得为 valid）。
-func TestR2DomainChangeFailureKeyTypeRetentionAndConcurrentKeyChange(t *testing.T) {
+func TestDomainChangeFailureKeyTypeRetentionAndConcurrentKeyChange(t *testing.T) {
 	env := newACMETestEnv(t, nil)
 	dnsProvID := env.createFakeDNSProvider(t, "fake-r2")
 
@@ -1347,11 +1347,11 @@ func TestR2DomainChangeFailureKeyTypeRetentionAndConcurrentKeyChange(t *testing.
 	}
 }
 
-// TestM9DeleteDuringIssueAndSchedulerSkipAlreadyRenewed 验证建议 1 与建议 7（M9 另外两个并发场景）：
+// TestDeleteDuringIssueAndSchedulerSkipAlreadyRenewed 验证并发删除与调度去重：
 //  1. 签发期间删除证书，结束后不产生孤儿 tls_key 且不复活已删除记录；
 //  2. 调度器在进入签发锁前证书已被并发续签为 90 天有效期，调度器重检后返回 StatusSkipped，
 //     不重复签发，summary.Skipped 计数且 summary.Succeeded == 0。
-func TestM9DeleteDuringIssueAndSchedulerSkipAlreadyRenewed(t *testing.T) {
+func TestDeleteDuringIssueAndSchedulerSkipAlreadyRenewed(t *testing.T) {
 	env := newACMETestEnv(t, nil)
 	dnsProvID := env.createFakeDNSProvider(t, "fake-m9-extra")
 

@@ -8,8 +8,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// TestM1LogURLRedactionSentinelAllFiveBypasses 覆盖 M1 的全部 5 种绕过写法哨兵测试。
-func TestM1LogURLRedactionSentinelAllFiveBypasses(t *testing.T) {
+// TestLogURLRedactionSentinelAllFiveBypasses 覆盖 5 种 URL 脱敏绕过写法哨兵测试。
+func TestLogURLRedactionSentinelAllFiveBypasses(t *testing.T) {
 	key := []byte("0123456789abcdef0123456789abcdef")
 	cases := []struct {
 		name     string
@@ -35,9 +35,9 @@ func TestM1LogURLRedactionSentinelAllFiveBypasses(t *testing.T) {
 	}
 }
 
-// TestM6M7M11S8DeviceSubCompilerHardening 覆盖 M6（SUB-RULE）、M7（dialer-proxy/proxy 悬空引用）、
-// M11（无效 filter/exclude-filter 正则不放宽 + 反引号多段顺序）、S8（type: inline provider 内联）。
-func TestM6M7M11S8DeviceSubCompilerHardening(t *testing.T) {
+// TestDeviceSubCompilerHardening 覆盖 SUB-RULE、dialer-proxy/proxy 悬空引用、
+// 无效 filter/exclude-filter 正则不放宽 + 反引号多段顺序，以及 type: inline provider 内联。
+func TestDeviceSubCompilerHardening(t *testing.T) {
 	cfgYAML := `mixed-port: 7890
 proxies:
   - name: Manual-A
@@ -206,7 +206,7 @@ rules:
 	}
 }
 
-func TestM4bGroupCRUDAndCompileSupportRegexp2Lookahead(t *testing.T) {
+func TestGroupCRUDAndCompileSupportRegexp2Lookahead(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	raw := `mixed-port: 7890

@@ -386,7 +386,7 @@ func TestCORSDisabledByDefaultAndExplicitOriginsWork(t *testing.T) {
 	}
 }
 
-func TestM1RoutesRegisteredAndFakeProviderVisibility(t *testing.T) {
+func TestCoreRoutesRegisteredAndFakeProviderVisibility(t *testing.T) {
 	t.Parallel()
 	rootDir := t.TempDir()
 	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
@@ -1373,7 +1373,7 @@ func TestAPICreatedMihomoInstanceExactReconciliation(t *testing.T) {
 //   - M12：DELETE /api/ddns/providers/{id} 在被 ACME 证书或待清理 TXT 引用时返回 409 并列出引用对象；
 //   - S2：系统托管密钥（acme_account / tls_key）禁止通过 API 修改 kind/value（403），普通密钥禁止改为这两种 kind（403）；
 //   - S13：被 mihomo / ddns / acme / ingress 引用的密钥通过 DELETE /api/secrets/{id} 删除时返回 409。
-func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
+func TestCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 	t.Parallel()
 	app, svcs, mux := setupServerTestEnv(t)
 	ctx := context.Background()
@@ -1587,7 +1587,7 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 //   - GET /api/tunnel/servers/{id}/export?include_secrets=true 对 viewer 返回 403、对 admin 返回 200；
 //   - DELETE /api/secrets/{id} 对被 tunnel 引用的 frp 密钥返回 409；
 //   - SSE ticket 接口签发一次性票据，重复使用返回 401。
-func TestM3bTunnelHTTPRoutesRBACAndSentinelNoLeak(t *testing.T) {
+func TestTunnelHTTPRoutesRBACAndSentinelNoLeak(t *testing.T) {
 	t.Parallel()
 	app, svcs, mux := setupServerTestEnv(t)
 	ctx := context.Background()

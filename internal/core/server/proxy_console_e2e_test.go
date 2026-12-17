@@ -78,12 +78,12 @@ func doJSONReq(t *testing.T, baseURL, method, path, bearer string, body any) (*h
 	return resp, raw
 }
 
-// TestM4bConsoleFullStackWhitelistRBACLogsAndSelectApply 覆盖 M4b 控制台全栈验收点：
-//   - §6 #2: full 模式下通过控制台切换 Selector 后再执行 Apply，新选中的节点保持不变；
-//   - §6 #5: 实时日志 WS 票据、同源、禁 ?token=、级别校验、URL 脱敏哨兵、会话吊销断连；
-//   - §6 #6: 响应字段白名单哨兵（server、password、uuid、upstream provider URL、controller secret 绝不出现）；
-//   - §6 #11: RBAC（viewer 可读、所有写接口 403；admin 正常操作）。
-func TestM4bConsoleFullStackWhitelistRBACLogsAndSelectApply(t *testing.T) {
+// TestProxyConsoleFullStackWhitelistRBACLogsAndSelectApply 覆盖代理控制台全栈验收点：
+//   - full 模式下通过控制台切换 Selector 后再执行 Apply，新选中的节点保持不变；
+//   - 实时日志 WS 票据、同源、禁 ?token=、级别校验、URL 脱敏哨兵、会话吊销断连；
+//   - 响应字段白名单哨兵（server、password、uuid、upstream provider URL、controller secret 绝不出现）；
+//   - RBAC（viewer 可读、所有写接口 403；admin 正常操作）。
+func TestProxyConsoleFullStackWhitelistRBACLogsAndSelectApply(t *testing.T) {
 	t.Parallel()
 	const (
 		sentinelCtrlSecret  = "SENTINEL_CTRL_SECRET_9911"

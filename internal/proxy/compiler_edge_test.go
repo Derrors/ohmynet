@@ -1,10 +1,9 @@
 package proxy_test
 
-// 审阅探针（M4b 后端预审）：设备订阅编译器 CompileDeviceSubscription / ValidateDeviceSubTemplate。
-// 全部调用真实代码路径；mihomoLoadCheck 只复刻 mihomo 加载时会报错的几条结构约束：
-//   - proxies 名称、proxy-groups 名称与内置策略（DIRECT/REJECT/...）不得重复（mihomo config.go: "duplicate name"）；
-//   - 组在展开 include-all* 之后必须至少有 proxies 或 use（mihomo outboundgroup/parser.go: errMissProxy）；
-//   - 规则（含 AND/OR/NOT 内层）引用的 RULE-SET 必须存在于 rule-providers（mihomo rules/provider: "rule set %s not found"）。
+// 设备订阅编译器（CompileDeviceSubscription / ValidateDeviceSubTemplate）边界条件与安全测试：
+//   - proxies 名称、proxy-groups 名称与内置策略（DIRECT/REJECT/...）不得重复；
+//   - 组在展开 include-all* 之后必须至少有 proxies 或 use；
+//   - 规则（含 AND/OR/NOT 内层）引用的 RULE-SET 必须存在于 rule-providers。
 
 import (
 	"regexp"
@@ -15,7 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-func zzM4bLoadCheck(t *testing.T, out []byte) []string {
+func verifyCompiledMihomoLoadable(t *testing.T, out []byte) []string {
 	t.Helper()
 	var cfg struct {
 		Proxies        []map[string]any          `yaml:"proxies"`
@@ -69,9 +68,8 @@ func zzM4bLoadCheck(t *testing.T, out []byte) []string {
 	return problems
 }
 
-// 探针 C1：file provider 的节点名与策略组同名（上游订阅节点名由第三方控制）。NAS 上 provider 节点与顶层组不在同一命名空间，
-// 可以加载；内联到设备 profile 的 proxies 后与组重名，客户端 mihomo 拒绝加载。
-func TestZZReviewM4bInlinedNodeCollidesWithGroupOrBuiltin(t *testing.T) {
+// file provider 的节点名与策略组或内置策略同名时，内联到设备 profile 必须避免重名冲突。
+func TestDeviceSubInlinedNodeAvoidsGroupAndBuiltinCollision(t *testing.T) {
 	art, err := proxy.ExtractDeployedArtifactFromFiles([]byte(`proxies: []
 proxy-providers:
   sub-file:
@@ -98,14 +96,13 @@ rules:
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
-	if probs := zzM4bLoadCheck(t, out.YAML); len(probs) > 0 {
+	if probs := verifyCompiledMihomoLoadable(t, out.YAML); len(probs) > 0 {
 		t.Errorf("compiled device profile would fail to load in mihomo: %v\n---\n%s", probs, out.YAML)
 	}
 }
 
-// 探针 C2：组只靠 include-all-providers 取成员，唯一的 provider 是被默认省略的 http provider。
-// 输出组既无 proxies 也无 use，且没有补 DIRECT（§3.3：空组补 DIRECT，下发的配置必须能加载）。
-func TestZZReviewM4bIncludeAllProvidersWithOnlyOmittedHTTPProvider(t *testing.T) {
+// 组仅靠 include-all-providers 取成员且唯一的 http provider 被默认省略时，必须回退补 DIRECT 保证可加载。
+func TestDeviceSubIncludeAllProvidersWithOmittedHTTPProviderFallsBackToDirect(t *testing.T) {
 	art, err := proxy.ExtractDeployedArtifactFromFiles([]byte(`proxy-providers:
   up:
     type: http
@@ -125,14 +122,13 @@ rules:
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
-	if probs := zzM4bLoadCheck(t, out.YAML); len(probs) > 0 {
+	if probs := verifyCompiledMihomoLoadable(t, out.YAML); len(probs) > 0 {
 		t.Errorf("compiled device profile would fail to load in mihomo: %v\n---\n%s", probs, out.YAML)
 	}
 }
 
-// 探针 C3：AND/OR/NOT 逻辑规则内部引用了被省略的 rule-provider（file 类型、或带凭据且未开启 include_upstream_urls）。
-// 只检查了顶层 RULE-SET，逻辑规则原样下发，客户端报 "rule set ... not found"。
-func TestZZReviewM4bLogicRuleReferencingOmittedRuleProvider(t *testing.T) {
+// AND/OR/NOT 逻辑规则内部引用被省略的 rule-provider 时，必须剔除或安全处理，确保下发配置可加载。
+func TestDeviceSubLogicRuleReferencingOmittedRuleProviderDropped(t *testing.T) {
 	art, err := proxy.ExtractDeployedArtifactFromFiles([]byte(`rule-providers:
   local-rp:
     type: file
@@ -156,14 +152,13 @@ rules:
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
-	if probs := zzM4bLoadCheck(t, out.YAML); len(probs) > 0 {
+	if probs := verifyCompiledMihomoLoadable(t, out.YAML); len(probs) > 0 {
 		t.Errorf("compiled device profile would fail to load in mihomo: %v\n---\n%s", probs, out.YAML)
 	}
 }
 
-// 探针 C4：include_upstream_urls=true 时保留的 http proxy-provider 原样复制全部字段，
-// 包括 override.interface-name / override.routing-mark（NAS 本机出口绑定），违反 D4。
-func TestZZReviewM4bKeptHTTPProviderOverrideLeaksInterfaceName(t *testing.T) {
+// include_upstream_urls=true 时保留的 http proxy-provider 仍须剥离 override.interface-name 与 routing-mark 等 NAS 本机绑定字段。
+func TestDeviceSubKeptHTTPProviderStripsHostSpecificOverride(t *testing.T) {
 	art, err := proxy.ExtractDeployedArtifactFromFiles([]byte(`proxy-providers:
   up:
     type: http
@@ -194,9 +189,8 @@ rules:
 	}
 }
 
-// 探针 C5：模板合并键 `<<` 的内联映射绕过禁止键检查。yaml 解码（mihomo 同样用 yaml 解码顶层）时合并展开，
-// 客户端拿到 external-controller / secret。
-func TestZZReviewM4bTemplateMergeKeyBypass(t *testing.T) {
+// 模板合并键 `<<` 不得绕过禁止键检查注入 external-controller/secret/interface-name。
+func TestDeviceSubTemplateRejectsMergeKeyBypass(t *testing.T) {
 	tpl := "mixed-port: 7890\n<<: {external-controller: 0.0.0.0:9090, secret: zz-merge-secret, interface-name: eth9}\n"
 	if _, err := proxy.ValidateDeviceSubTemplate(tpl); err == nil {
 		art, _ := proxy.ExtractDeployedArtifactFromFiles([]byte("rules:\n  - MATCH,DIRECT\n"), nil, nil, "2026-12-11T00:00:00Z")
@@ -213,8 +207,8 @@ func TestZZReviewM4bTemplateMergeKeyBypass(t *testing.T) {
 	}
 }
 
-// 探针 C6：`!!binary` 标签的键。Node.Value 是 base64 文本，规范化后不命中禁止键；解码后键名是 "secret"。
-func TestZZReviewM4bTemplateBinaryTaggedKeyBypass(t *testing.T) {
+// `!!binary` 标签键不得绕过禁止键检查注入 secret 或 external-controller。
+func TestDeviceSubTemplateRejectsBinaryTaggedKeyBypass(t *testing.T) {
 	// c2VjcmV0 = "secret"，ZXh0ZXJuYWwtY29udHJvbGxlcg== = "external-controller"
 	tpl := "mixed-port: 7890\n!!binary c2VjcmV0: zz-bin-secret\n!!binary ZXh0ZXJuYWwtY29udHJvbGxlcg==: 0.0.0.0:9090\n"
 	if _, err := proxy.ValidateDeviceSubTemplate(tpl); err == nil {
@@ -231,9 +225,8 @@ func TestZZReviewM4bTemplateBinaryTaggedKeyBypass(t *testing.T) {
 	}
 }
 
-// 探针 C7：exclude-filter 使用 mihomo 支持（regexp2）、Go regexp 不支持的写法（负向前瞻）时，
-// filterNodeNamesForGroup 编译失败后静默视为「不过滤」，被排除的节点进入设备组。
-func TestZZReviewM4bExcludeFilterUnsupportedRegexIncludesExcludedNodes(t *testing.T) {
+// filter / exclude-filter 使用 mihomo 支持的 regexp2 负向前瞻语法时，编译设备订阅必须准确排除目标节点。
+func TestDeviceSubFilterSupportsRegexp2Lookahead(t *testing.T) {
 	art, err := proxy.ExtractDeployedArtifactFromFiles([]byte(`proxy-providers:
   sub-file:
     type: file

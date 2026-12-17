@@ -22,13 +22,13 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// TestM4bReview1B1ControllerUpstreamErrorsRedactedEverywhere 覆盖 review-1 B1：
+// TestControllerUpstreamErrorsRedactedEverywhere 验证 mihomo 控制器上游错误在全链路脱敏：
 //   - 运行时客户端 4 个端点（PUT /providers/proxies/x、GET /providers/proxies/x/healthcheck、
 //     PUT /proxies/x、GET /proxies/x/delay）返回 503 且 body 带明文订阅 URL token；
 //   - 配置写客户端 PUT /configs 返回 400 且 body 带明文订阅 URL token；
 //   - 只读客户端 GET /version 返回 503 且 body 带明文订阅 URL token；
 //   - 断言全部哨兵绝不出现在 HTTP 响应、slog 缓冲、audit_logs 中，且对外错误保留 HTTP 状态与脱敏后的 URL 片段。
-func TestM4bReview1B1ControllerUpstreamErrorsRedactedEverywhere(t *testing.T) {
+func TestControllerUpstreamErrorsRedactedEverywhere(t *testing.T) {
 	t.Parallel()
 	const (
 		sentinelRuntime  = "SENTINEL_B1_RUNTIME_TOK_901"

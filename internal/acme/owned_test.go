@@ -172,3 +172,59 @@ func TestFindCoveringCertificateAndOwnedLifecycleRollback(t *testing.T) {
 		}
 	}
 }
+
+// TestOwnedCertRevertPreservesPreexistingValidCert 验证第二次 Apply 的 acme OpCreate 命中已有效幂等分支时，
+// 后续步骤失败触发回滚不得删除本步未创建也未签发的既有有效证书。
+func TestOwnedCertRevertPreservesPreexistingValidCert(t *testing.T) {
+	ctx := context.Background()
+	env := newACMETestEnv(t, nil)
+	provCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
+	provRec := core.NewRecord(provCol)
+	provRec.Set("name", "fake-acme")
+	provRec.Set("type", provider.TypeFake)
+	provRec.Set("enabled", true)
+	if err := env.app.Save(provRec); err != nil {
+		t.Fatal(err)
+	}
+	issues := 0
+	svc, err := acme.NewService(acme.ServiceConfig{
+		App: env.app, NetMgr: env.netMgr, Secrets: env.secrets, Audit: env.auditSvc, Reconciler: env.reconciler,
+		Registry: env.registry, DNSProviders: dbTestDNSProviderReader{app: env.app}, IngressHostnames: dbTestIngressHostnameReader{app: env.app}, Now: func() time.Time { return env.now },
+		OnCertUpdated: func(context.Context) error { return nil },
+		RegisterAccountFunc: func(context.Context, string, string, string, crypto.PrivateKey) (string, error) {
+			return "https://acme.test/acct/1", nil
+		},
+		IssueFunc: func(_ context.Context, req acme.IssueRequest) (*acme.IssueResult, error) {
+			issues++
+			c, k := makeTestLeafPEM(t, req.Domains, env.now.Add(-time.Hour), env.now.Add(90*24*time.Hour))
+			return &acme.IssueResult{CertPEM: c, KeyPEM: k}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, err := svc.CreateAccount(ctx, "admin", "127.0.0.1", acme.AccountInput{CA: acme.CACustom, DirectoryURL: "https://127.0.0.1:14000/dir", Email: "test@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func() reconcile.Change {
+		return reconcile.Change{Module: acme.ModuleName, Target: "acme:app.example.com", Op: reconcile.OpCreate, Reversible: true,
+			After: &acme.OwnedCertChangeState{Owner: "exposure:e1", Domains: []string{"app.example.com"}, AccountID: acc.ID, DNSProviderID: provRec.Id}}
+	}
+	if err := svc.ApplyChange(ctx, mk()); err != nil {
+		t.Fatal(err)
+	}
+	ch2 := mk()
+	if err := svc.ApplyChange(ctx, ch2); err != nil {
+		t.Fatal(err)
+	}
+	if issues != 1 {
+		t.Fatalf("expected exactly 1 certificate issuance across idempotent re-apply, got %d", issues)
+	}
+	if err := svc.RevertChange(ctx, ch2); err != nil {
+		t.Fatalf("RevertChange on idempotent step: %v", err)
+	}
+	if owned, _ := svc.ListOwned(ctx, "exposure:e1"); len(owned) == 0 {
+		t.Fatalf("RevertChange deleted the valid owned cert although this step did not create or issue it")
+	}
+}

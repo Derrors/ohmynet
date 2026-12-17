@@ -16,15 +16,14 @@ import (
 	"github.com/coder/websocket"
 )
 
-type reviewResolver struct{ url string }
+type staticLogHubResolver struct{ url string }
 
-func (r *reviewResolver) ResolveConnectionConfig(_ context.Context, id string) (*mihomo.ConnectionConfig, error) {
+func (r *staticLogHubResolver) ResolveConnectionConfig(_ context.Context, id string) (*mihomo.ConnectionConfig, error) {
 	return &mihomo.ConnectionConfig{InstanceID: id, ControllerURL: r.url, Enabled: true}, nil
 }
 
-// 审阅探针：经由真实 LogHub + 生产环境注入的 proxy.RedactStringURLsWithKey（与 server.go 相同接线），
-// 检查各类日志行在进入环形缓冲后是否仍残留哨兵 token。
-func TestReviewLogHubRedactionBypass(t *testing.T) {
+// 经由真实 LogHub + 生产环境注入的 proxy.RedactStringURLsWithKey，验证各类日志行在进入环形缓冲后不残留哨兵 token。
+func TestLogHubRedactionBypassPrevention(t *testing.T) {
 	const tok = "SENTINELTOKEN42"
 	lines := map[string]string{
 		"https_query":        "pull error: Get \"https://sub.example.com/api?token=" + tok + "\": EOF",
@@ -64,7 +63,7 @@ func TestReviewLogHubRedactionBypass(t *testing.T) {
 	key := proxy.DeriveRedactHMACKey(nil)
 	hub := mruntime.NewLogHub(mruntime.LogHubOptions{
 		Client:   mruntime.NewClient(netx.NewManager(netx.Config{})),
-		Resolver: &reviewResolver{url: srv.URL},
+		Resolver: &staticLogHubResolver{url: srv.URL},
 		RedactPayload: func(line string) string {
 			return proxy.RedactStringURLsWithKey(key, line)
 		},
@@ -76,9 +75,7 @@ func TestReviewLogHubRedactionBypass(t *testing.T) {
 	}
 	defer sub.Unsubscribe()
 
-	names := make([]string, 0, len(lines))
 	for n, l := range lines {
-		names = append(names, n)
 		sendCh <- [2]string{n, l}
 	}
 	deadline := time.After(5 * time.Second)
@@ -100,5 +97,4 @@ func TestReviewLogHubRedactionBypass(t *testing.T) {
 			t.Errorf("token survived redaction in ring buffer: %q", p)
 		}
 	}
-	_ = names
 }

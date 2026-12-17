@@ -433,3 +433,19 @@ func TestRuntimeClientRejectsControllerURLQueryAndFragment(t *testing.T) {
 		t.Fatalf("expected 0 requests sent to server for invalid controller URLs, got %d", got)
 	}
 }
+
+// 传输层错误不得将 controller 地址、查询参数或 secret 泄漏到返回错误文本中。
+func TestRuntimeErrorRedactsControllerAddressAndSecret(t *testing.T) {
+	c := mruntime.NewClient(netx.NewManager(netx.Config{}))
+	ctrl := "http://127.0.0.1:1/?k=CTRLQUERYSENTINEL"
+	_, err := c.GetProxies(context.Background(), ctrl, "SECRETSENTINEL")
+	if err == nil {
+		t.Fatal("expected dial error")
+	}
+	if strings.Contains(err.Error(), "SECRETSENTINEL") {
+		t.Errorf("controller secret leaked in error: %v", err)
+	}
+	if strings.Contains(err.Error(), "127.0.0.1:1") || strings.Contains(err.Error(), "CTRLQUERYSENTINEL") {
+		t.Errorf("controller address leaked in error text: %v", err)
+	}
+}
