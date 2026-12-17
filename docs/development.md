@@ -40,7 +40,7 @@ go version
 | `make build-agent-amd64` | 交叉编译 `linux/amd64` VPS Agent → `bin/ohmynet-agent-linux-amd64` |
 | `make build-agent-arm64` | 交叉编译 `linux/arm64` VPS Agent → `bin/ohmynet-agent-linux-arm64` |
 | `make test` | 运行全量 Go 测试（`CGO_ENABLED=0 go test -count=1 ./...`）与前端 Vitest（`cd web && pnpm test`）；在 Linux 上推荐通过 `./tools/ns-run.sh make test` 在无外网隔离命名空间运行 |
-| `./tools/ns-run.sh <cmd>` | 在仅有 `lo` 与假网卡 `d0` 的隔离网络命名空间中运行命令；任何离开回环的流量计入 `d0` TX（不离开宿主机），外发 `delta != 0` 硬失败。优先无特权 `unshare -rn`（零 `sudo`），CI Runner 上在无特权 userns 受限时回退 `sudo -n unshare -n` 并经 `setpriv` 降权回非 root |
+| `./tools/ns-run.sh <cmd>` | 在仅有 `lo` 与假网卡 `d0` 的隔离网络命名空间中运行命令；离开回环的 IP 流量计入 `d0` TX（不离开宿主机），`delta != 0` 硬失败。默认/本机模式只使用无特权 `unshare -rn`（零 `sudo`，失败即退出）；仅显式传入 `OHMYNET_NS_RUN_ALLOW_SUDO=1`（专用于无特权 userns 受限的 CI Runner）时才允许 `sudo -n` 创建隔离 netns 并在降权后加载调用方环境执行。注意：`delta=0` 仅证明观察到的 `d0` 外发包增量为 0，不代表文件系统、宿主 Unix socket 或本地 DNS 缓存服务隔离，测试不得依赖宿主解析代理 |
 | `make lint` | 依次执行 `gofmt` 检查、`go mod tidy -diff`、`go vet`、`staticcheck`、`deadcode`、`tools/ns-run.sh` 语法/shellcheck、`tools/check-fixtures` 隐私/私钥扫描、`pnpm typecheck` 与 `pnpm lint`（含 `check-i18n.mjs`） |
 | `make dev` | 打印前后端联合开发启动说明 |
 | `make clean` | 清理 `bin/`、`web/dist/` 与 `internal/webui/dist/` |

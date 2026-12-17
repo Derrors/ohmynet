@@ -26,7 +26,9 @@ make web-install
 make lint
 
 # 3. Run all Go unit/integration tests (including AST architecture guards) and Vitest frontend tests
-#    On Linux, wrap with ./tools/ns-run.sh to enforce zero outbound packets (delta=0) in an isolated netns:
+#    On Linux, wrap with ./tools/ns-run.sh to verify zero outbound packets (d0 TX delta=0) in an isolated netns.
+#    Default local mode uses unprivileged `unshare -rn` only (zero sudo). Note: delta=0 checks d0 TX only,
+#    not filesystem/Unix-socket/host-DNS-cache isolation; tests must not rely on host resolver proxies.
 ./tools/ns-run.sh make test
 
 # 4. Run race detector on packages you touched (also recommended inside ./tools/ns-run.sh on Linux)

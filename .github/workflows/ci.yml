@@ -39,9 +39,13 @@ jobs:
           make lint
 
       - name: Test (isolated network namespace)
+        env:
+          OHMYNET_NS_RUN_ALLOW_SUDO: "1"
         run: ./tools/ns-run.sh make test
 
       - name: Race tests (isolated network namespace)
+        env:
+          OHMYNET_NS_RUN_ALLOW_SUDO: "1"
         run: |
           ./tools/ns-run.sh env CGO_ENABLED=1 go test -race -count=1 \
             ./internal/core/... \
