@@ -443,3 +443,116 @@ func TestScanRootsHandlesLongLinesLargeTextSymlinksAndFIFOs(t *testing.T) {
 		}
 	})
 }
+
+func TestScanRootsBoundedStreamingAndExplicitLimits(t *testing.T) {
+	// 1. 注入极小滑动窗口，验证跨块边界的单行 IP/CIDR/MAC/UUID/私钥头既不漏检也不重复上报。
+	t.Run("chunk_boundary_straddling_tokens_no_miss_no_dup", func(t *testing.T) {
+		smallLim := scanLimits{
+			streamChunkBytes:   256,
+			streamTailMargin:   64,
+			maxStreamFileBytes: 1024 * 1024,
+			maxASTFileBytes:    1024 * 1024,
+		}
+		// 构造一条不含换行符的长行，使违规与合法标记均精确跨越 256B / 192B 窗口边界。
+		pad := func(n int) string { return strings.Repeat("x", n) }
+		singleLine := strings.Join([]string{
+			pad(185), " 100.64.12.34 ",
+			pad(180), " 100.64.0.0/10 ",
+			pad(180), " 11111111-2222-3333-4444-AA5CC38C5382 ",
+			pad(180), " aa:bb:cc:dd:ee:ff ",
+			pad(180), " -----BEGIN OPENSSH PRIVATE KEY----- ",
+			pad(120),
+		}, "")
+
+		tmp := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tmp, "minified.json"), []byte(singleLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		v, checked, err := scanRootsWithLimits([]string{tmp}, smallLim)
+		if err != nil {
+			t.Fatalf("scanRootsWithLimits: %v", err)
+		}
+		if checked != 1 {
+			t.Fatalf("expected 1 file checked, got %d", checked)
+		}
+		if len(v) != 3 {
+			t.Fatalf("expected exactly 3 violations (ipv4 + mac + private-key) with zero boundary duplicates/false positives, got %d: %+v", len(v), v)
+		}
+		kinds := map[string]string{}
+		for _, item := range v {
+			if item.Line != 1 {
+				t.Fatalf("expected all single-line violations on line 1, got %+v", item)
+			}
+			kinds[item.Kind] = item.Value
+		}
+		if kinds["ipv4"] != "100.64.12.34" || kinds["mac"] != "aa:bb:cc:dd:ee:ff" || kinds["private-key"] == "" {
+			t.Fatalf("unexpected violation set: %+v", v)
+		}
+	})
+
+	// 2. 通用文本超出流式扫描文件上限时必须返回显式错误（绝不静默返回 0）。
+	t.Run("stream_file_exceeding_limit_returns_explicit_error", func(t *testing.T) {
+		tmp := t.TempDir()
+		body := strings.Repeat("safe docs text\n", 80) // > 512 bytes
+		if err := os.WriteFile(filepath.Join(tmp, "oversized.md"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lim := scanLimits{
+			streamChunkBytes:   256,
+			streamTailMargin:   64,
+			maxStreamFileBytes: 512,
+			maxASTFileBytes:    512,
+		}
+		_, _, err := scanRootsWithLimits([]string{tmp}, lim)
+		if err == nil || !strings.Contains(err.Error(), "exceeds stream scan size limit") {
+			t.Fatalf("expected explicit stream scan size limit error, got err=%v", err)
+		}
+	})
+
+	// 3. Go/TS 测试整文件解析分支超出上限时在读取前/读取中显式失败，绝不无界读入或静默放行。
+	t.Run("ast_test_files_exceeding_limit_return_explicit_error", func(t *testing.T) {
+		lim := scanLimits{
+			streamChunkBytes:   256,
+			streamTailMargin:   64,
+			maxStreamFileBytes: 4096,
+			maxASTFileBytes:    256,
+		}
+
+		goTmp := t.TempDir()
+		goBody := "package demo_test\n// " + strings.Repeat("a", 400) + "\n"
+		if err := os.WriteFile(filepath.Join(goTmp, "big_test.go"), []byte(goBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := scanRootsWithLimits([]string{goTmp}, lim); err == nil || !strings.Contains(err.Error(), "exceeds whole-file parse size limit") {
+			t.Fatalf("expected explicit whole-file parse size limit error for *_test.go, got err=%v", err)
+		}
+
+		tsTmp := t.TempDir()
+		tsBody := "// " + strings.Repeat("b", 400) + "\nexport const ok = true;\n"
+		if err := os.WriteFile(filepath.Join(tsTmp, "big.test.tsx"), []byte(tsBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := scanRootsWithLimits([]string{tsTmp}, lim); err == nil || !strings.Contains(err.Error(), "exceeds whole-file parse size limit") {
+			t.Fatalf("expected explicit whole-file parse size limit error for *.test.tsx, got err=%v", err)
+		}
+	})
+
+	// 4. UUID 前缀 O(1) 定长校验：同一行大量 UUID 不触发误报，紧随其后的裸 MAC 精确命中。
+	t.Run("uuid_prefix_o1_window_handles_many_uuids_and_bare_mac", func(t *testing.T) {
+		if !isUUIDPrefix24("11111111-2222-3333-4444-") {
+			t.Fatal("expected valid 24-byte UUID prefix accepted")
+		}
+		if isUUIDPrefix24("1111111-2222-3333-4444-") || isUUIDPrefix24("11111111_2222-3333-4444-") {
+			t.Fatal("expected malformed UUID prefix rejected")
+		}
+		var b strings.Builder
+		for i := 0; i < 200; i++ {
+			b.WriteString("11111111-2222-3333-4444-AA5CC38C5382 ")
+		}
+		b.WriteString("A4B1C2D3E4F5")
+		v := ScanContent("uuids.txt", b.String())
+		if len(v) != 1 || v[0].Kind != "mac" || v[0].Value != "A4B1C2D3E4F5" {
+			t.Fatalf("expected exactly 1 bare MAC violation after 200 UUIDs, got %+v", v)
+		}
+	})
+}

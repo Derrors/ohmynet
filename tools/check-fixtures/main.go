@@ -5,7 +5,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/base64"
 	"fmt"
@@ -22,6 +21,20 @@ import (
 	"strings"
 	"syscall"
 )
+
+type scanLimits struct {
+	streamChunkBytes   int
+	streamTailMargin   int
+	maxStreamFileBytes int64
+	maxASTFileBytes    int64
+}
+
+var defaultScanLimits = scanLimits{
+	streamChunkBytes:   64 * 1024,
+	streamTailMargin:   128,
+	maxStreamFileBytes: 64 * 1024 * 1024,
+	maxASTFileBytes:    16 * 1024 * 1024,
+}
 
 type scanPolicy int
 
@@ -55,7 +68,6 @@ var (
 	// 前尾边界在代码中显式检查，避免单字符分隔的相邻 MAC 漏检。
 	macSepPattern   = regexp.MustCompile(`(?i)([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4})`)
 	macNoSepPattern = regexp.MustCompile(`([0-9A-F]{12})`)
-	uuidPrefixRe    = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-$`)
 
 	// 匹配纯时间 HH:MM:SS（如 12:34:56），避免被误判为 IPv6。
 	clockTimePattern = regexp.MustCompile(`^\d{1,2}:\d{2}:\d{2}$`)
@@ -286,50 +298,171 @@ func isAllowedTestNonFixtureMAC(raw string) bool {
 	return (b0&0x02) != 0 && (b0&0x01) == 0
 }
 
-// scanLinesFromReader 流式逐行读取任意长度文本行（无 1 MiB 截断上限），并完整传播任何底层读取错误。
-func scanLinesFromReader(r io.Reader, baseLine int, fn func(lineNo int, line string)) error {
-	br := bufio.NewReaderSize(r, 64*1024)
+// streamWindowFunc 在有界滑动窗口上回调：仅对结束偏移落入 (minEmitEnd, maxEmitEnd] 的匹配产生报告，
+// 保证跨块边界的 IP/CIDR/MAC/UUID/私钥头既不漏检也不重复报告。
+type streamWindowFunc func(lineNo int, window string, baseOff, minEmitEnd, maxEmitEnd int64)
+
+// scanBoundedStream 使用固定大小的滑动窗口流式扫描任意行长的文本输入，避免单行过长导致无界内存增长；
+// 当文件总字节数超过 lim.maxStreamFileBytes 时返回显式错误，绝不静默跳过。
+func scanBoundedStream(r io.Reader, baseLine int, lim scanLimits, fn streamWindowFunc) error {
+	chunkBytes := lim.streamChunkBytes
+	if chunkBytes <= 0 {
+		chunkBytes = defaultScanLimits.streamChunkBytes
+	}
+	tailMargin := lim.streamTailMargin
+	if tailMargin <= 0 {
+		tailMargin = defaultScanLimits.streamTailMargin
+	}
+	keep := 2 * tailMargin
+	if chunkBytes <= keep {
+		chunkBytes = keep + 64
+	}
+
+	backing := make([]byte, 0, chunkBytes*2)
+	buf := backing[:0]
+	readTmp := make([]byte, chunkBytes)
 	lineNo := baseLine
+	var lineBaseOff int64
+	var emittedEnd int64
+	var totalRead int64
+
 	for {
-		line, err := br.ReadString('\n')
-		if len(line) > 0 {
-			fn(lineNo, strings.TrimRight(line, "\r\n"))
-			lineNo++
+		n, readErr := r.Read(readTmp)
+		if n > 0 {
+			totalRead += int64(n)
+			if lim.maxStreamFileBytes > 0 && totalRead > lim.maxStreamFileBytes {
+				return fmt.Errorf("exceeds stream scan size limit (%d bytes)", lim.maxStreamFileBytes)
+			}
+			buf = append(buf, readTmp[:n]...)
+
+			for {
+				if nl := bytes.IndexByte(buf, '\n'); nl >= 0 {
+					lineBytes := buf[:nl]
+					if len(lineBytes) > 0 && lineBytes[len(lineBytes)-1] == '\r' {
+						lineBytes = lineBytes[:len(lineBytes)-1]
+					}
+					maxEnd := lineBaseOff + int64(len(lineBytes))
+					fn(lineNo, string(lineBytes), lineBaseOff, emittedEnd, maxEnd)
+					buf = buf[nl+1:]
+					lineNo++
+					lineBaseOff = 0
+					emittedEnd = 0
+					continue
+				}
+				if len(buf) >= chunkBytes {
+					finalizeLen := len(buf) - tailMargin
+					maxEnd := lineBaseOff + int64(finalizeLen)
+					fn(lineNo, string(buf), lineBaseOff, emittedEnd, maxEnd)
+					emittedEnd = maxEnd
+					drop := len(buf) - keep
+					if drop > 0 {
+						nKeep := copy(backing[:cap(backing)], buf[drop:])
+						buf = backing[:nKeep]
+						lineBaseOff += int64(drop)
+					}
+				}
+				break
+			}
+
+			// 将未完结行残余搬回 backing 头部，保证底层数组永不超出固定上限。
+			if len(buf) == 0 {
+				buf = backing[:0]
+			} else if &buf[0] != &backing[:cap(backing)][0] {
+				nLeft := copy(backing[:cap(backing)], buf)
+				buf = backing[:nLeft]
+			}
 		}
-		if err == io.EOF {
+
+		if readErr == io.EOF {
+			if len(buf) > 0 {
+				lineBytes := buf
+				if lineBytes[len(lineBytes)-1] == '\r' {
+					lineBytes = lineBytes[:len(lineBytes)-1]
+				}
+				maxEnd := lineBaseOff + int64(len(lineBytes))
+				fn(lineNo, string(lineBytes), lineBaseOff, emittedEnd, maxEnd)
+			}
 			return nil
 		}
-		if err != nil {
-			return err
+		if readErr != nil {
+			return readErr
 		}
 	}
 }
 
+// isUUIDPrefix24 检查恰好 24 字节是否匹配标准 UUID 前四段（8-4-4-4-），O(1) 避免在长行上反复扫描行首。
+func isUUIDPrefix24(s string) bool {
+	if len(s) != 24 {
+		return false
+	}
+	for i := 0; i < 24; i++ {
+		switch i {
+		case 8, 13, 18, 23:
+			if s[i] != '-' {
+				return false
+			}
+		default:
+			if !isASCIIHex(s[i]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func scanContentWithPolicy(path, content string, baseLine int, policy scanPolicy, ignoredLines map[int]bool) []Violation {
 	var out []Violation
-	// strings.Reader 永不返回非 EOF 错误。
-	_ = scanLinesFromReader(strings.NewReader(content), baseLine, func(lineNo int, line string) {
-		out = append(out, scanLineWithPolicy(path, lineNo, line, policy, ignoredLines)...)
-	})
+	lineNo := baseLine
+	for {
+		nl := strings.IndexByte(content, '\n')
+		var line string
+		if nl >= 0 {
+			line = strings.TrimRight(content[:nl], "\r")
+		} else {
+			line = strings.TrimRight(content, "\r")
+		}
+		if len(line) > 0 || nl >= 0 {
+			out = append(out, scanLineWithPolicy(path, lineNo, line, policy, ignoredLines)...)
+		}
+		if nl < 0 {
+			break
+		}
+		content = content[nl+1:]
+		lineNo++
+	}
 	return out
 }
 
 func scanLineWithPolicy(path string, lineNo int, line string, policy scanPolicy, ignoredLines map[int]bool) []Violation {
+	return scanLineWindowWithPolicy(path, lineNo, line, 0, -1, int64(len(line)), policy, ignoredLines)
+}
+
+func scanLineWindowWithPolicy(path string, lineNo int, line string, baseOff, minEmitEnd, maxEmitEnd int64, policy scanPolicy, ignoredLines map[int]bool) []Violation {
 	// 仅单行测试向量（policyTestVector）允许同行 check-fixtures:ignore 豁免；
 	// 严格 fixture（policyStrictFixture）与非测试文本（policyGeneralText）绝不接受整行豁免。
 	if policy == policyTestVector && ignoredLines[lineNo] {
 		return nil
 	}
 
+	inEmitWindow := func(end int) bool {
+		absEnd := baseOff + int64(end)
+		return absEnd > minEmitEnd && absEnd <= maxEmitEnd
+	}
+
 	var out []Violation
 
-	// 1. 先收集本行所有 MAC 形态（冒号/横杠、Cisco 点分、无分隔大写 12 位十六进制），避免被 IPv6 正则重复匹配。
-	macSet := make(map[string]bool)
-	checkMAC := func(val string) {
-		if macSet[val] {
+	// 1. 先收集窗口内所有 MAC 形态供 IPv6 去重（macAllInWindow），仅对落入发射区间的结果去重上报（macEmitted）。
+	macAllInWindow := make(map[string]bool)
+	macEmitted := make(map[string]bool)
+	checkMAC := func(val string, end int) {
+		macAllInWindow[val] = true
+		if !inEmitWindow(end) {
 			return
 		}
-		macSet[val] = true
+		if macEmitted[val] {
+			return
+		}
+		macEmitted[val] = true
 		ok := IsAllowedFixtureMAC(val)
 		if !ok && policy == policyTestVector {
 			ok = isAllowedTestNonFixtureMAC(val)
@@ -353,7 +486,7 @@ func scanLineWithPolicy(path string, lineNo int, line string, policy scanPolicy,
 		if end < len(line) && isASCIIHex(line[end]) {
 			continue
 		}
-		checkMAC(line[start:end])
+		checkMAC(line[start:end], end)
 	}
 	for _, idx := range macNoSepPattern.FindAllStringSubmatchIndex(line, -1) {
 		start, end := idx[2], idx[3]
@@ -367,16 +500,19 @@ func scanLineWithPolicy(path string, lineNo int, line string, policy scanPolicy,
 		if !hasDigitAndHexLetter(val) {
 			continue
 		}
-		// 排除标准 UUID（8-4-4-4-12）末尾 12 位十六进制，避免 Aliyun RequestId 等误报。
-		if start >= 24 && uuidPrefixRe.MatchString(line[:start]) {
+		// 仅检查紧邻的 24 字节固定范围（标准 UUID 8-4-4-4- 前缀），O(1) 排除 Aliyun RequestId 等误报。
+		if start >= 24 && isUUIDPrefix24(line[start-24:start]) {
 			continue
 		}
-		checkMAC(val)
+		checkMAC(val, end)
 	}
 
 	// 2. IPv4 匹配：前边界排除数字或点号，尾边界排除紧跟数字或「点后面跟数字」。
 	for _, idx := range ipv4Pattern.FindAllStringSubmatchIndex(line, -1) {
 		start, end := idx[2], idx[3]
+		if !inEmitWindow(end) {
+			continue
+		}
 		if start > 0 && (isASCIIDigit(line[start-1]) || line[start-1] == '.') {
 			continue
 		}
@@ -412,6 +548,9 @@ func scanLineWithPolicy(path string, lineNo int, line string, policy scanPolicy,
 	// 3. IPv6 匹配（含 ::ffff:a.b.c.d IPv4-mapped 与大写 2001:DB8:...）。
 	for _, idx := range ipv6Pattern.FindAllStringSubmatchIndex(line, -1) {
 		start, end := idx[2], idx[3]
+		if !inEmitWindow(end) {
+			continue
+		}
 		if start > 0 && (isASCIIHex(line[start-1]) || line[start-1] == ':') {
 			continue
 		}
@@ -419,7 +558,7 @@ func scanLineWithPolicy(path string, lineNo int, line string, policy scanPolicy,
 			continue
 		}
 		val := line[start:end]
-		if macSet[val] || clockTimePattern.MatchString(val) {
+		if macAllInWindow[val] || clockTimePattern.MatchString(val) {
 			continue
 		}
 		if !strings.Contains(val, "::") && strings.Count(val, ":") < 3 {
@@ -912,18 +1051,22 @@ func ScanPrivateKeys(path string, raw []byte, isGoTestFile bool) []Violation {
 	return out
 }
 
-func scanPrivateKeyLineNonTest(path string, lineNo int, line string) []Violation {
-	match := privateKeyHeaderPattern.FindString(line)
-	if match == "" {
-		return nil
+func scanPrivateKeyWindowNonTest(path string, lineNo int, window string, baseOff, minEmitEnd, maxEmitEnd int64) []Violation {
+	var out []Violation
+	for _, idx := range privateKeyHeaderPattern.FindAllStringIndex(window, -1) {
+		absEnd := baseOff + int64(idx[1])
+		if absEnd <= minEmitEnd || absEnd > maxEmitEnd {
+			continue
+		}
+		out = append(out, Violation{
+			Path:   path,
+			Line:   lineNo,
+			Kind:   "private-key",
+			Value:  window[idx[0]:idx[1]],
+			Reason: "PEM/OpenSSH private key header is forbidden in repository",
+		})
 	}
-	return []Violation{{
-		Path:   path,
-		Line:   lineNo,
-		Kind:   "private-key",
-		Value:  match,
-		Reason: "PEM/OpenSSH private key header is forbidden in repository",
-	}}
+	return out
 }
 
 func hasRealKeyPayload(expanded string) bool {
@@ -961,27 +1104,48 @@ func isLikelyBinary(raw []byte) bool {
 	return bytes.IndexByte(raw[:checkLen], 0) >= 0
 }
 
-func openRegularNoFollow(path string) (*os.File, error) {
+func openRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	if !info.Mode().IsRegular() {
 		_ = f.Close()
-		return nil, fmt.Errorf("non-regular file %s (%s)", path, info.Mode().String())
+		return nil, nil, fmt.Errorf("non-regular file %s (%s)", path, info.Mode().String())
 	}
-	return f, nil
+	return f, info, nil
+}
+
+func readBoundedWholeFile(r io.Reader, knownSize, maxBytes int64, path string) ([]byte, error) {
+	if maxBytes > 0 && knownSize > maxBytes {
+		return nil, fmt.Errorf("file %s (%d bytes) exceeds whole-file parse size limit (%d bytes)", path, knownSize, maxBytes)
+	}
+	if maxBytes <= 0 {
+		return io.ReadAll(r)
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds whole-file parse size limit (%d bytes)", path, maxBytes)
+	}
+	return raw, nil
 }
 
 // ScanRoots 递归扫描给定根目录下的全仓非二进制文本文件（按 fixture / 测试向量 / 非测试文本 / 锁文件私钥头分层策略）。
-// 对符号链接不跟随（直接按路径报违规），不打开 FIFO/设备等非普通文件；对所有纳入扫描的文本文件完整流式扫描，
-// 不因单行长度或文件大小静默截断跳过。
+// 对符号链接不跟随（直接按路径报违规），不打开 FIFO/设备等非普通文件；通用文本采用有界滑动窗口完整流式扫描，
+// AST/词法整文件解析分支在读取前与读取过程中均强制校验上限，超限时返回显式错误，绝不静默跳过。
 func ScanRoots(roots []string) ([]Violation, int, error) {
+	return scanRootsWithLimits(roots, defaultScanLimits)
+}
+
+func scanRootsWithLimits(roots []string, lim scanLimits) ([]Violation, int, error) {
 	var violations []Violation
 	filesChecked := 0
 
@@ -1041,13 +1205,13 @@ func ScanRoots(roots []string) ([]Violation, int, error) {
 				return nil
 			}
 
-			f, oErr := openRegularNoFollow(path)
+			f, info, oErr := openRegularNoFollow(path)
 			if oErr != nil {
 				return fmt.Errorf("open %s: %w", path, oErr)
 			}
 			defer f.Close()
 
-			// 先嗅探前 8 KiB 判断是否为二进制文件；二进制文件无论体积大小均跳过，文本文件无论体积大小均完整扫描。
+			// 先嗅探前 8 KiB 判断是否为二进制文件；二进制文件跳过，文本文件按有界策略完整扫描或显式报超限错。
 			head := make([]byte, 8192)
 			n, rErr := io.ReadFull(f, head)
 			if rErr != nil && rErr != io.EOF && rErr != io.ErrUnexpectedEOF {
@@ -1064,20 +1228,26 @@ func ScanRoots(roots []string) ([]Violation, int, error) {
 			switch {
 			case isLockfile(sl):
 				// 依赖锁文件跳过哈希引发的 IP/MAC 误报，但仍完整执行私钥头零容忍检查。
-				if sErr := scanLinesFromReader(fullReader, 1, func(lineNo int, line string) {
-					violations = append(violations, scanPrivateKeyLineNonTest(path, lineNo, line)...)
+				if lim.maxStreamFileBytes > 0 && info.Size() > lim.maxStreamFileBytes {
+					return fmt.Errorf("scan %s: exceeds stream scan size limit (%d bytes)", path, lim.maxStreamFileBytes)
+				}
+				if sErr := scanBoundedStream(fullReader, 1, lim, func(lineNo int, window string, baseOff, minEmitEnd, maxEmitEnd int64) {
+					violations = append(violations, scanPrivateKeyWindowNonTest(path, lineNo, window, baseOff, minEmitEnd, maxEmitEnd)...)
 				}); sErr != nil {
 					return fmt.Errorf("scan %s: %w", path, sErr)
 				}
 			case isUnderFixtureDir(sl):
-				if sErr := scanLinesFromReader(fullReader, 1, func(lineNo int, line string) {
-					violations = append(violations, scanLineWithPolicy(path, lineNo, line, policyStrictFixture, nil)...)
-					violations = append(violations, scanPrivateKeyLineNonTest(path, lineNo, line)...)
+				if lim.maxStreamFileBytes > 0 && info.Size() > lim.maxStreamFileBytes {
+					return fmt.Errorf("scan %s: exceeds stream scan size limit (%d bytes)", path, lim.maxStreamFileBytes)
+				}
+				if sErr := scanBoundedStream(fullReader, 1, lim, func(lineNo int, window string, baseOff, minEmitEnd, maxEmitEnd int64) {
+					violations = append(violations, scanLineWindowWithPolicy(path, lineNo, window, baseOff, minEmitEnd, maxEmitEnd, policyStrictFixture, nil)...)
+					violations = append(violations, scanPrivateKeyWindowNonTest(path, lineNo, window, baseOff, minEmitEnd, maxEmitEnd)...)
 				}); sErr != nil {
 					return fmt.Errorf("scan %s: %w", path, sErr)
 				}
 			case strings.HasSuffix(sl, "_test.go"):
-				raw, readErr := io.ReadAll(fullReader)
+				raw, readErr := readBoundedWholeFile(fullReader, info.Size(), lim.maxASTFileBytes, path)
 				if readErr != nil {
 					return fmt.Errorf("read %s: %w", path, readErr)
 				}
@@ -1088,16 +1258,19 @@ func ScanRoots(roots []string) ([]Violation, int, error) {
 				violations = append(violations, v...)
 				violations = append(violations, ScanPrivateKeys(path, raw, true)...)
 			case isTSTestFile(sl):
-				raw, readErr := io.ReadAll(fullReader)
+				raw, readErr := readBoundedWholeFile(fullReader, info.Size(), lim.maxASTFileBytes, path)
 				if readErr != nil {
 					return fmt.Errorf("read %s: %w", path, readErr)
 				}
 				violations = append(violations, ScanTSTestFile(path, raw)...)
 				violations = append(violations, ScanPrivateKeys(path, raw, false)...)
 			default:
-				if sErr := scanLinesFromReader(fullReader, 1, func(lineNo int, line string) {
-					violations = append(violations, scanLineWithPolicy(path, lineNo, line, policyGeneralText, nil)...)
-					violations = append(violations, scanPrivateKeyLineNonTest(path, lineNo, line)...)
+				if lim.maxStreamFileBytes > 0 && info.Size() > lim.maxStreamFileBytes {
+					return fmt.Errorf("scan %s: exceeds stream scan size limit (%d bytes)", path, lim.maxStreamFileBytes)
+				}
+				if sErr := scanBoundedStream(fullReader, 1, lim, func(lineNo int, window string, baseOff, minEmitEnd, maxEmitEnd int64) {
+					violations = append(violations, scanLineWindowWithPolicy(path, lineNo, window, baseOff, minEmitEnd, maxEmitEnd, policyGeneralText, nil)...)
+					violations = append(violations, scanPrivateKeyWindowNonTest(path, lineNo, window, baseOff, minEmitEnd, maxEmitEnd)...)
 				}); sErr != nil {
 					return fmt.Errorf("scan %s: %w", path, sErr)
 				}
