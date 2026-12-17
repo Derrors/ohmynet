@@ -292,9 +292,10 @@ type Service struct {
 	logger      *slog.Logger
 	keyMismatch bool
 
-	refCheckersMu    sync.RWMutex
-	refCheckers      []RefChecker
-	refCheckerCounts map[string]int
+	refCheckersMu      sync.RWMutex
+	refCheckers        []RefChecker
+	unnamedRefCheckers int
+	refCheckerCounts   map[string]int
 }
 
 // SetLogger 注入日志记录器（供审计写入失败等路径记录脱敏告警）。
@@ -304,27 +305,35 @@ func (s *Service) SetLogger(logger *slog.Logger) {
 	}
 }
 
-// RegisterRefChecker 注册删除密钥前的跨模块引用检查回调。
+// RegisterRefChecker 注册匿名跨模块引用检查回调（仅供单元测试使用；生产组合根须使用 RegisterNamedRefChecker）。
 func (s *Service) RegisterRefChecker(fn RefChecker) {
-	s.RegisterNamedRefChecker("", fn)
-}
-
-// RegisterNamedRefChecker 按模块名注册删除密钥前的跨模块引用检查回调，
-// 供组合根校验全量必需模块均已注册且无同名重复注册。
-func (s *Service) RegisterNamedRefChecker(module string, fn RefChecker) {
 	if fn == nil {
 		return
 	}
-	mod := strings.TrimSpace(module)
 	s.refCheckersMu.Lock()
 	s.refCheckers = append(s.refCheckers, fn)
-	if mod != "" {
-		if s.refCheckerCounts == nil {
-			s.refCheckerCounts = make(map[string]int)
-		}
-		s.refCheckerCounts[mod]++
-	}
+	s.unnamedRefCheckers++
 	s.refCheckersMu.Unlock()
+}
+
+// RegisterNamedRefChecker 按模块名注册删除密钥前的跨模块引用检查回调，
+// 拒绝空模块名或空回调，供组合根核对全部必需模块均已具名注册且无遗漏、多余或重复。
+func (s *Service) RegisterNamedRefChecker(module string, fn RefChecker) error {
+	mod := strings.TrimSpace(module)
+	if mod == "" {
+		return fmt.Errorf("%w: RefChecker module name must not be empty", ErrInvalidInput)
+	}
+	if fn == nil {
+		return fmt.Errorf("%w: nil RefChecker for module %q", ErrDependencyMissing, mod)
+	}
+	s.refCheckersMu.Lock()
+	s.refCheckers = append(s.refCheckers, fn)
+	if s.refCheckerCounts == nil {
+		s.refCheckerCounts = make(map[string]int)
+	}
+	s.refCheckerCounts[mod]++
+	s.refCheckersMu.Unlock()
+	return nil
 }
 
 // ValidateRequiredDeps 校验删除密钥前所需的跨模块引用检查器已注册且不存在同名重复注册。
@@ -353,13 +362,14 @@ func (s *Service) ValidateRequiredDeps() error {
 	return errors.Join(errs...)
 }
 
-// ValidateNamedRefCheckers 校验给定必需模块全集均已通过 RegisterNamedRefChecker 注册且无同名重复。
+// ValidateNamedRefCheckers 校验给定非空必需模块全集与已注册模块集合严格双向相等、无未命名注册项且无同名重复。
 func (s *Service) ValidateNamedRefCheckers(requiredModules ...string) error {
 	if s == nil {
 		return nil
 	}
 	s.refCheckersMu.RLock()
 	total := len(s.refCheckers)
+	unnamed := s.unnamedRefCheckers
 	counts := make(map[string]int, len(s.refCheckerCounts))
 	for mod, n := range s.refCheckerCounts {
 		counts[mod] = n
@@ -367,18 +377,33 @@ func (s *Service) ValidateNamedRefCheckers(requiredModules ...string) error {
 	s.refCheckersMu.RUnlock()
 
 	var errs []error
-	if total == 0 {
-		errs = append(errs, fmt.Errorf("%w: RefChecker", ErrDependencyMissing))
-	}
-	var missing []string
-	var dupes []string
 	reqSet := make(map[string]bool, len(requiredModules))
 	for _, raw := range requiredModules {
 		mod := strings.TrimSpace(raw)
 		if mod == "" {
+			errs = append(errs, fmt.Errorf("%w: empty required RefChecker module name", ErrDependencyMissing))
+			continue
+		}
+		if reqSet[mod] {
+			errs = append(errs, fmt.Errorf("%w: duplicate required RefChecker module %q", ErrDependencyMissing, mod))
 			continue
 		}
 		reqSet[mod] = true
+	}
+	if len(reqSet) == 0 {
+		errs = append(errs, fmt.Errorf("%w: required RefChecker modules must not be empty", ErrDependencyMissing))
+	}
+	if total == 0 {
+		errs = append(errs, fmt.Errorf("%w: RefChecker", ErrDependencyMissing))
+	}
+	if unnamed > 0 {
+		errs = append(errs, fmt.Errorf("%w: unnamed RefChecker registration(s) (%d) not allowed", ErrDependencyMissing, unnamed))
+	}
+
+	var missing []string
+	var unexpected []string
+	var dupes []string
+	for mod := range reqSet {
 		n := counts[mod]
 		if n == 0 {
 			missing = append(missing, mod)
@@ -387,13 +412,20 @@ func (s *Service) ValidateNamedRefCheckers(requiredModules ...string) error {
 		}
 	}
 	for mod, n := range counts {
-		if !reqSet[mod] && n > 1 {
-			dupes = append(dupes, fmt.Sprintf("%s(%d)", mod, n))
+		if !reqSet[mod] {
+			unexpected = append(unexpected, mod)
+			if n > 1 {
+				dupes = append(dupes, fmt.Sprintf("%s(%d)", mod, n))
+			}
 		}
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)
 		errs = append(errs, fmt.Errorf("%w: missing RefChecker for module(s): %s", ErrDependencyMissing, strings.Join(missing, ", ")))
+	}
+	if len(unexpected) > 0 {
+		sort.Strings(unexpected)
+		errs = append(errs, fmt.Errorf("%w: unexpected RefChecker for module(s): %s", ErrDependencyMissing, strings.Join(unexpected, ", ")))
 	}
 	if len(dupes) > 0 {
 		sort.Strings(dupes)

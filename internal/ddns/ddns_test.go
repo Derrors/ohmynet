@@ -934,3 +934,87 @@ func TestValidateProviderFailureAuditRedacted(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateNamedProviderRefCheckersEnforcesBidirectionalSetAndNoUnnamed(t *testing.T) {
+	app := pbtest.NewApp(t)
+	auditSvc := audit.NewService(app, nil)
+	noop := func(context.Context, string) ([]ddns.RefRecord, error) { return nil, nil }
+
+	newDDNS := func(t *testing.T) *ddns.Service {
+		t.Helper()
+		svc, err := ddns.NewService(ddns.ServiceConfig{
+			App:        app,
+			Audit:      auditSvc,
+			Reconciler: reconcile.NewExecutor(auditSvc),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(svc.Stop)
+		return svc
+	}
+
+	t.Run("empty_module_name_and_nil_checker_rejected", func(t *testing.T) {
+		svc := newDDNS(t)
+		if err := svc.RegisterNamedProviderRefChecker("", noop); !errors.Is(err, ddns.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for empty module name, got %v", err)
+		}
+		if err := svc.RegisterNamedProviderRefChecker("   ", noop); !errors.Is(err, ddns.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for whitespace module name, got %v", err)
+		}
+		if err := svc.RegisterNamedProviderRefChecker("acme", nil); !errors.Is(err, ddns.ErrDependencyMissing) {
+			t.Fatalf("expected ErrDependencyMissing for nil callback, got %v", err)
+		}
+		if err := svc.ValidateRequiredDeps(); !errors.Is(err, ddns.ErrDependencyMissing) {
+			t.Fatalf("expected rejected registrations not to satisfy ValidateRequiredDeps, got %v", err)
+		}
+	})
+
+	t.Run("empty_required_modules_rejected", func(t *testing.T) {
+		svc := newDDNS(t)
+		if err := svc.RegisterNamedProviderRefChecker("acme", noop); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.ValidateNamedProviderRefCheckers(); !errors.Is(err, ddns.ErrDependencyMissing) {
+			t.Fatalf("expected ErrDependencyMissing for empty requiredModules, got %v", err)
+		}
+	})
+
+	t.Run("unnamed_checker_mixed_with_named_rejected", func(t *testing.T) {
+		svc := newDDNS(t)
+		if err := svc.RegisterNamedProviderRefChecker("acme", noop); err != nil {
+			t.Fatal(err)
+		}
+		svc.RegisterProviderRefChecker(noop)
+		if err := svc.ValidateNamedProviderRefCheckers("acme"); !errors.Is(err, ddns.ErrDependencyMissing) {
+			t.Fatalf("expected ErrDependencyMissing when unnamed provider checker is present, got %v", err)
+		}
+	})
+
+	t.Run("unexpected_extra_module_rejected", func(t *testing.T) {
+		svc := newDDNS(t)
+		if err := svc.RegisterNamedProviderRefChecker("acme", noop); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedProviderRefChecker("undeclared_extra", noop); err != nil {
+			t.Fatal(err)
+		}
+		err := svc.ValidateNamedProviderRefCheckers("acme")
+		if !errors.Is(err, ddns.ErrDependencyMissing) || !strings.Contains(err.Error(), "undeclared_extra") {
+			t.Fatalf("expected ErrDependencyMissing mentioning undeclared_extra, got %v", err)
+		}
+	})
+
+	t.Run("exact_named_set_succeeds", func(t *testing.T) {
+		svc := newDDNS(t)
+		if err := svc.RegisterNamedProviderRefChecker("acme", noop); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedProviderRefChecker("exposure", noop); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.ValidateNamedProviderRefCheckers("acme", "exposure"); err != nil {
+			t.Fatalf("expected exact named set to succeed, got %v", err)
+		}
+	})
+}

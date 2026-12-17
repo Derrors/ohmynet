@@ -599,12 +599,15 @@ func (s *Service) GeoIP() *geoip.Service { return s.geo }
 // WS 返回 WebSocket 推送与一次性票据服务。
 func (s *Service) WS() *WSServer { return s.ws }
 
-// Start 启动所有已启用采集的 mihomo 实例采集器以及分层保留清理后台任务。
-func (s *Service) Start(ctx context.Context) {
+// Start 校验必需依赖后启动所有已启用采集的 mihomo 实例采集器以及分层保留清理后台任务。
+func (s *Service) Start(ctx context.Context) error {
+	if err := s.ValidateRequiredDeps(); err != nil {
+		return err
+	}
 	s.colMu.Lock()
 	if s.started || s.stopped {
 		s.colMu.Unlock()
-		return
+		return nil
 	}
 	s.started = true
 	s.colMu.Unlock()
@@ -623,6 +626,7 @@ func (s *Service) Start(ctx context.Context) {
 			}
 		}
 	}
+	return nil
 }
 
 func (s *Service) recoverPendingInstanceCleanups(ctx context.Context, existingInstances []mihomo.InstanceDTO) {

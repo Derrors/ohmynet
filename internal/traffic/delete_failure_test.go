@@ -104,6 +104,9 @@ func setupDeleteLifecycleEnv(t *testing.T) *testDeleteEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	trafficSvc.SetDeviceIPIndexReader(func(context.Context) (map[string]traffic.DeviceIPSummary, error) {
+		return nil, nil
+	})
 	t.Cleanup(trafficSvc.Stop)
 
 	return &testDeleteEnv{
@@ -194,7 +197,9 @@ func TestDeleteMihomoInstanceFailurePreservesHistoryAndRestoresCollection(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	env.trafficSvc.Start(ctx)
+	if err := env.trafficSvc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 	env.waitForConnCount(t, 1)
 
 	// 1. 写入第一批流量（删除前置刷盘会将其落库）
@@ -262,7 +267,9 @@ func TestDeleteMihomoInstanceCleanupCompletesWhenRequestCtxCanceled(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	env.trafficSvc.Start(ctx)
+	if err := env.trafficSvc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 	env.waitForConnCount(t, 1)
 	env.pushAndWaitRealtime(t, inst.ID, "ctx-cancel", 500, 1200)
 
@@ -315,7 +322,9 @@ func TestDeleteMihomoInstanceCleanupFailureSurfacesErrorAndRecoversOnRestart(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	env.trafficSvc.Start(ctx)
+	if err := env.trafficSvc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 	env.waitForConnCount(t, 1)
 	env.pushAndWaitRealtime(t, instDel.ID, "fail-cleanup", 500, 1200)
 
@@ -389,9 +398,14 @@ func TestDeleteMihomoInstanceCleanupFailureSurfacesErrorAndRecoversOnRestart(t *
 	if err != nil {
 		t.Fatal(err)
 	}
+	trafficSvc2.SetDeviceIPIndexReader(func(context.Context) (map[string]traffic.DeviceIPSummary, error) {
+		return nil, nil
+	})
 	defer trafficSvc2.Stop()
 
-	trafficSvc2.Start(ctx)
+	if err := trafficSvc2.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	// 重启恢复后：已删实例的历史与标记均已彻底清掉；存活实例的陈旧标记已丢弃且历史完好。
 	if up, down := queryStoredDomainTraffic(t, trafficSvc2, instDel.ID); up != 0 || down != 0 {
@@ -425,7 +439,9 @@ func TestDeleteMihomoInstanceConcurrentUpdateLeavesNoCollectorAndAbortReloadsFre
 		if err != nil {
 			t.Fatal(err)
 		}
-		env.trafficSvc.Start(ctx)
+		if err := env.trafficSvc.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
 		env.waitForConnCount(t, 1)
 
 		// 在 OnBeforeDelete 停止采集器后、app.Delete 提交前，模拟并发 UpdateInstance 重新开启/触发采集器，
@@ -478,7 +494,9 @@ func TestDeleteMihomoInstanceConcurrentUpdateLeavesNoCollectorAndAbortReloadsFre
 		if err != nil {
 			t.Fatal(err)
 		}
-		env.trafficSvc.Start(ctx)
+		if err := env.trafficSvc.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
 		env.waitForConnCount(t, 1)
 
 		// 在删除窗口内并发把该实例更新为 collect_traffic=false，随后让 app.Delete 失败；

@@ -396,38 +396,61 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	})
 
 	// 删除 DNS 服务商、IP 来源、ACME 账户、frp_server 前通过注入接口检查跨模块引用（遵守 design §9 模块边界）。
-	ddnsSvc.RegisterNamedProviderRefChecker("acme", func(ctx context.Context, providerID string) ([]ddns.RefRecord, error) {
-		acmeRefs, err := acmeSvc.FindDNSProviderReferences(ctx, providerID)
-		if err != nil {
-			return nil, err
+	ddnsProviderRefRegistrations := []struct {
+		module  string
+		checker ddns.ProviderRefChecker
+	}{
+		{
+			module: refModACME,
+			checker: func(ctx context.Context, providerID string) ([]ddns.RefRecord, error) {
+				acmeRefs, err := acmeSvc.FindDNSProviderReferences(ctx, providerID)
+				if err != nil {
+					return nil, err
+				}
+				out := make([]ddns.RefRecord, 0, len(acmeRefs))
+				for _, r := range acmeRefs {
+					out = append(out, ddns.RefRecord{
+						ID:   r.ID,
+						Zone: r.Zone,
+						Name: r.Name,
+						Type: r.Type,
+					})
+				}
+				return out, nil
+			},
+		},
+		{module: refModExposure, checker: exposureSvc.CheckDNSProviderReferences},
+	}
+	for _, reg := range ddnsProviderRefRegistrations {
+		if err := ddnsSvc.RegisterNamedProviderRefChecker(reg.module, reg.checker); err != nil {
+			return nil, fmt.Errorf("register ddns provider ref checker %q: %w", reg.module, err)
 		}
-		out := make([]ddns.RefRecord, 0, len(acmeRefs))
-		for _, r := range acmeRefs {
-			out = append(out, ddns.RefRecord{
-				ID:   r.ID,
-				Zone: r.Zone,
-				Name: r.Name,
-				Type: r.Type,
-			})
-		}
-		return out, nil
-	})
-	ddnsSvc.RegisterNamedProviderRefChecker("exposure", exposureSvc.CheckDNSProviderReferences)
+	}
 	ddnsSvc.RegisterIPSourceRefChecker(exposureSvc.CheckIPSourceReferences)
 	acmeSvc.RegisterAccountRefChecker(exposureSvc.CheckACMEAccountReferences)
 	tunnelSvc.RegisterServerRefChecker(exposureSvc.CheckFRPServerReferences)
 
 	// 删除密钥前具名注册全部 10 个业务模块的引用检查器（含 traffic GeoIP MaxMind 密钥），有引用时返回 409。
-	secretSvc.RegisterNamedRefChecker("mihomo", mihomoSvc.FindSecretReferences)
-	secretSvc.RegisterNamedRefChecker("ddns", ddnsSvc.FindSecretReferences)
-	secretSvc.RegisterNamedRefChecker("acme", acmeSvc.FindSecretReferences)
-	secretSvc.RegisterNamedRefChecker("ingress", ingressSvc.FindSecretReferences)
-	secretSvc.RegisterNamedRefChecker("tunnel", tunnelSvc.FindSecretReferences)
-	secretSvc.RegisterNamedRefChecker("agent", agentSvc.CheckSecretReferences)
-	secretSvc.RegisterNamedRefChecker("exposure", exposureSvc.FindSecretReferences)
-	secretSvc.RegisterNamedRefChecker("proxy", proxySvc.FindSecretReferences)
-	secretSvc.RegisterNamedRefChecker("device", deviceSvc.CheckSecretReferences)
-	secretSvc.RegisterNamedRefChecker("traffic", trafficSvc.FindSecretReferences)
+	secretRefRegistrations := []struct {
+		module  string
+		checker secret.RefChecker
+	}{
+		{module: refModMihomo, checker: mihomoSvc.FindSecretReferences},
+		{module: refModDDNS, checker: ddnsSvc.FindSecretReferences},
+		{module: refModACME, checker: acmeSvc.FindSecretReferences},
+		{module: refModIngress, checker: ingressSvc.FindSecretReferences},
+		{module: refModTunnel, checker: tunnelSvc.FindSecretReferences},
+		{module: refModAgent, checker: agentSvc.CheckSecretReferences},
+		{module: refModExposure, checker: exposureSvc.FindSecretReferences},
+		{module: refModProxy, checker: proxySvc.FindSecretReferences},
+		{module: refModDevice, checker: deviceSvc.CheckSecretReferences},
+		{module: refModTraffic, checker: trafficSvc.FindSecretReferences},
+	}
+	for _, reg := range secretRefRegistrations {
+		if err := secretSvc.RegisterNamedRefChecker(reg.module, reg.checker); err != nil {
+			return nil, fmt.Errorf("register secret ref checker %q: %w", reg.module, err)
+		}
+	}
 
 	mcpSvc, err := mcp.NewService(mcp.ServiceConfig{
 		App:       app,

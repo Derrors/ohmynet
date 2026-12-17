@@ -784,8 +784,12 @@ func TestServicesStartFailsWhenRequiredDependencyMissing(t *testing.T) {
 					t.Fatalf("ddns.NewService: %v", err)
 				}
 				t.Cleanup(bareDDNS.Stop)
-				bareDDNS.RegisterNamedProviderRefChecker("acme", func(context.Context, string) ([]ddns.RefRecord, error) { return nil, nil })
-				bareDDNS.RegisterNamedProviderRefChecker("exposure", svcs.Exposure.CheckDNSProviderReferences)
+				if err := bareDDNS.RegisterNamedProviderRefChecker("acme", func(context.Context, string) ([]ddns.RefRecord, error) { return nil, nil }); err != nil {
+					t.Fatalf("register acme provider ref checker: %v", err)
+				}
+				if err := bareDDNS.RegisterNamedProviderRefChecker("exposure", svcs.Exposure.CheckDNSProviderReferences); err != nil {
+					t.Fatalf("register exposure provider ref checker: %v", err)
+				}
 				svcs.DDNS = bareDDNS
 			},
 			wantErr:    ddns.ErrDependencyMissing,
@@ -799,15 +803,24 @@ func TestServicesStartFailsWhenRequiredDependencyMissing(t *testing.T) {
 					t.Fatalf("secret.NewService: %v", err)
 				}
 				// 仅注册 10 个必需模块中的 9 个（刻意漏掉 traffic）
-				bareSecret.RegisterNamedRefChecker("mihomo", svcs.Mihomo.FindSecretReferences)
-				bareSecret.RegisterNamedRefChecker("ddns", svcs.DDNS.FindSecretReferences)
-				bareSecret.RegisterNamedRefChecker("acme", svcs.ACME.FindSecretReferences)
-				bareSecret.RegisterNamedRefChecker("ingress", svcs.Ingress.FindSecretReferences)
-				bareSecret.RegisterNamedRefChecker("tunnel", svcs.Tunnel.FindSecretReferences)
-				bareSecret.RegisterNamedRefChecker("agent", svcs.Agent.CheckSecretReferences)
-				bareSecret.RegisterNamedRefChecker("exposure", svcs.Exposure.FindSecretReferences)
-				bareSecret.RegisterNamedRefChecker("proxy", svcs.Proxy.FindSecretReferences)
-				bareSecret.RegisterNamedRefChecker("device", svcs.Device.CheckSecretReferences)
+				for _, reg := range []struct {
+					mod string
+					fn  secret.RefChecker
+				}{
+					{"mihomo", svcs.Mihomo.FindSecretReferences},
+					{"ddns", svcs.DDNS.FindSecretReferences},
+					{"acme", svcs.ACME.FindSecretReferences},
+					{"ingress", svcs.Ingress.FindSecretReferences},
+					{"tunnel", svcs.Tunnel.FindSecretReferences},
+					{"agent", svcs.Agent.CheckSecretReferences},
+					{"exposure", svcs.Exposure.FindSecretReferences},
+					{"proxy", svcs.Proxy.FindSecretReferences},
+					{"device", svcs.Device.CheckSecretReferences},
+				} {
+					if err := bareSecret.RegisterNamedRefChecker(reg.mod, reg.fn); err != nil {
+						t.Fatalf("register secret ref checker %s: %v", reg.mod, err)
+					}
+				}
 				svcs.Secret = bareSecret
 			},
 			wantErr:    secret.ErrDependencyMissing,
@@ -815,8 +828,10 @@ func TestServicesStartFailsWhenRequiredDependencyMissing(t *testing.T) {
 		},
 		{
 			name: "duplicate_secret_ref_checker_module",
-			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
-				svcs.Secret.RegisterNamedRefChecker("mihomo", svcs.Mihomo.FindSecretReferences)
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				if err := svcs.Secret.RegisterNamedRefChecker("mihomo", svcs.Mihomo.FindSecretReferences); err != nil {
+					t.Fatalf("register duplicate mihomo ref checker: %v", err)
+				}
 			},
 			wantErr:    secret.ErrDependencyMissing,
 			wantSubstr: "duplicate RefChecker",
@@ -835,7 +850,9 @@ func TestServicesStartFailsWhenRequiredDependencyMissing(t *testing.T) {
 					t.Fatalf("ddns.NewService: %v", err)
 				}
 				t.Cleanup(bareDDNS.Stop)
-				bareDDNS.RegisterNamedProviderRefChecker("exposure", svcs.Exposure.CheckDNSProviderReferences)
+				if err := bareDDNS.RegisterNamedProviderRefChecker("exposure", svcs.Exposure.CheckDNSProviderReferences); err != nil {
+					t.Fatalf("register exposure provider ref checker: %v", err)
+				}
 				bareDDNS.RegisterIPSourceRefChecker(svcs.Exposure.CheckIPSourceReferences)
 				svcs.DDNS = bareDDNS
 			},
@@ -844,11 +861,49 @@ func TestServicesStartFailsWhenRequiredDependencyMissing(t *testing.T) {
 		},
 		{
 			name: "duplicate_ddns_provider_ref_checker_module",
-			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
-				svcs.DDNS.RegisterNamedProviderRefChecker("exposure", svcs.Exposure.CheckDNSProviderReferences)
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				if err := svcs.DDNS.RegisterNamedProviderRefChecker("exposure", svcs.Exposure.CheckDNSProviderReferences); err != nil {
+					t.Fatalf("register duplicate exposure provider ref checker: %v", err)
+				}
 			},
 			wantErr:    ddns.ErrDependencyMissing,
 			wantSubstr: "duplicate ProviderRefChecker",
+		},
+		{
+			name: "extra_undeclared_secret_ref_checker_module",
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				if err := svcs.Secret.RegisterNamedRefChecker("undeclared_extra", svcs.Mihomo.FindSecretReferences); err != nil {
+					t.Fatalf("register extra secret ref checker: %v", err)
+				}
+			},
+			wantErr:    secret.ErrDependencyMissing,
+			wantSubstr: "undeclared_extra",
+		},
+		{
+			name: "unnamed_secret_ref_checker_mixed_with_named",
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				svcs.Secret.RegisterRefChecker(svcs.Mihomo.FindSecretReferences)
+			},
+			wantErr:    secret.ErrDependencyMissing,
+			wantSubstr: "unnamed",
+		},
+		{
+			name: "extra_undeclared_ddns_provider_ref_checker_module",
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				if err := svcs.DDNS.RegisterNamedProviderRefChecker("undeclared_extra", svcs.Exposure.CheckDNSProviderReferences); err != nil {
+					t.Fatalf("register extra ddns provider ref checker: %v", err)
+				}
+			},
+			wantErr:    ddns.ErrDependencyMissing,
+			wantSubstr: "undeclared_extra",
+		},
+		{
+			name: "unnamed_ddns_provider_ref_checker_mixed_with_named",
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				svcs.DDNS.RegisterProviderRefChecker(svcs.Exposure.CheckDNSProviderReferences)
+			},
+			wantErr:    ddns.ErrDependencyMissing,
+			wantSubstr: "unnamed",
 		},
 		{
 			name: "missing_traffic_device_ip_index_reader",
@@ -906,6 +961,11 @@ func TestServicesStartFailsWhenRequiredDependencyMissing(t *testing.T) {
 			}
 			if tc.wantSubstr != "" && !strings.Contains(err.Error(), tc.wantSubstr) {
 				t.Fatalf("expected Services.Start error to mention %q, got %v", tc.wantSubstr, err)
+			}
+			if tc.name == "duplicate_ddns_provider_ref_checker_module" {
+				if cnt := strings.Count(err.Error(), "duplicate ProviderRefChecker"); cnt != 1 {
+					t.Fatalf("expected DDNS duplicate error once without duplication, got count=%d err=%v", cnt, err)
+				}
 			}
 		})
 	}

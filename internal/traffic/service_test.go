@@ -1231,3 +1231,29 @@ func TestWSConcurrentSlotReservationPreventsAcceptRace(t *testing.T) {
 	}
 	conns = append(conns, cReplacement)
 }
+
+func TestTrafficRequiresDeviceIPIndexReaderForStartAndDeviceTop(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	env := newTrafficTestEnv(t, now)
+
+	// 1. DeviceIPIndexReader 未配置时，Start 与 GetTopStored(dimension="device") 均必须返回 ErrDependencyMissing。
+	env.trafficSvc.SetDeviceIPIndexReader(nil)
+	if err := env.trafficSvc.Start(ctx); !errors.Is(err, traffic.ErrDependencyMissing) {
+		t.Fatalf("expected Start without DeviceIPIndexReader to return ErrDependencyMissing, got %v", err)
+	}
+	if _, err := env.trafficSvc.GetTopStored(ctx, env.instID, "device", nil, nil, 10); !errors.Is(err, traffic.ErrDependencyMissing) {
+		t.Fatalf("expected GetTopStored(device) without DeviceIPIndexReader to return ErrDependencyMissing, got %v", err)
+	}
+
+	// 2. 注入最小设备 IP 索引桩后，Start 与 GetTopStored(dimension="device") 均正常返回 nil 错误。
+	env.trafficSvc.SetDeviceIPIndexReader(func(context.Context) (map[string]traffic.DeviceIPSummary, error) {
+		return map[string]traffic.DeviceIPSummary{}, nil
+	})
+	if err := env.trafficSvc.Start(ctx); err != nil {
+		t.Fatalf("expected Start with DeviceIPIndexReader to succeed, got %v", err)
+	}
+	if _, err := env.trafficSvc.GetTopStored(ctx, env.instID, "device", nil, nil, 10); err != nil {
+		t.Fatalf("expected GetTopStored(device) with DeviceIPIndexReader to succeed, got %v", err)
+	}
+}

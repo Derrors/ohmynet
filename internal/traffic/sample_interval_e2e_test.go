@@ -178,7 +178,12 @@ func TestD1SampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 	if err != nil {
 		t.Fatalf("traffic svc: %v", err)
 	}
-	trafficSvc.Start(context.Background())
+	trafficSvc.SetDeviceIPIndexReader(func(context.Context) (map[string]traffic.DeviceIPSummary, error) {
+		return nil, nil
+	})
+	if err := trafficSvc.Start(context.Background()); err != nil {
+		t.Fatalf("traffic start: %v", err)
+	}
 	stopped := false
 	t.Cleanup(func() {
 		if !stopped {

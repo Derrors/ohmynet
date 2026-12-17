@@ -994,3 +994,92 @@ func TestM3aSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 		t.Fatalf("expected ErrInUse deleting referenced secret, got %v", err)
 	}
 }
+
+func TestValidateNamedRefCheckersEnforcesBidirectionalSetAndNoUnnamed(t *testing.T) {
+	app := pbtest.NewApp(t)
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("load master key: %v", err)
+	}
+	auditSvc := audit.NewService(app, nil)
+	noop := func(context.Context, string) ([]string, error) { return nil, nil }
+
+	t.Run("empty_module_name_and_nil_checker_rejected", func(t *testing.T) {
+		svc, err := secret.NewService(app, mk, auditSvc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedRefChecker("", noop); !errors.Is(err, secret.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for empty module name, got %v", err)
+		}
+		if err := svc.RegisterNamedRefChecker("   ", noop); !errors.Is(err, secret.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for whitespace module name, got %v", err)
+		}
+		if err := svc.RegisterNamedRefChecker("mihomo", nil); !errors.Is(err, secret.ErrDependencyMissing) {
+			t.Fatalf("expected ErrDependencyMissing for nil callback, got %v", err)
+		}
+		if err := svc.ValidateRequiredDeps(); !errors.Is(err, secret.ErrDependencyMissing) {
+			t.Fatalf("expected rejected registrations not to satisfy ValidateRequiredDeps, got %v", err)
+		}
+	})
+
+	t.Run("empty_required_modules_rejected", func(t *testing.T) {
+		svc, err := secret.NewService(app, mk, auditSvc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedRefChecker("mihomo", noop); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.ValidateNamedRefCheckers(); !errors.Is(err, secret.ErrDependencyMissing) {
+			t.Fatalf("expected ErrDependencyMissing for empty requiredModules, got %v", err)
+		}
+	})
+
+	t.Run("unnamed_checker_mixed_with_named_rejected", func(t *testing.T) {
+		svc, err := secret.NewService(app, mk, auditSvc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedRefChecker("mihomo", noop); err != nil {
+			t.Fatal(err)
+		}
+		svc.RegisterRefChecker(noop)
+		if err := svc.ValidateNamedRefCheckers("mihomo"); !errors.Is(err, secret.ErrDependencyMissing) {
+			t.Fatalf("expected ErrDependencyMissing when unnamed checker is present, got %v", err)
+		}
+	})
+
+	t.Run("unexpected_extra_module_rejected", func(t *testing.T) {
+		svc, err := secret.NewService(app, mk, auditSvc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedRefChecker("mihomo", noop); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedRefChecker("undeclared_extra", noop); err != nil {
+			t.Fatal(err)
+		}
+		err = svc.ValidateNamedRefCheckers("mihomo")
+		if !errors.Is(err, secret.ErrDependencyMissing) || !strings.Contains(err.Error(), "undeclared_extra") {
+			t.Fatalf("expected ErrDependencyMissing mentioning undeclared_extra, got %v", err)
+		}
+	})
+
+	t.Run("exact_named_set_succeeds", func(t *testing.T) {
+		svc, err := secret.NewService(app, mk, auditSvc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedRefChecker("mihomo", noop); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedRefChecker("ddns", noop); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.ValidateNamedRefCheckers("mihomo", "ddns"); err != nil {
+			t.Fatalf("expected exact named set to succeed, got %v", err)
+		}
+	})
+}

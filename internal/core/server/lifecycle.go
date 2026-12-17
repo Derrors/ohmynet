@@ -70,22 +70,35 @@ type Services struct {
 	auditDrain  schedule.Runner
 }
 
+const (
+	refModMihomo   = "mihomo"
+	refModDDNS     = "ddns"
+	refModACME     = "acme"
+	refModIngress  = "ingress"
+	refModTunnel   = "tunnel"
+	refModAgent    = "agent"
+	refModExposure = "exposure"
+	refModProxy    = "proxy"
+	refModDevice   = "device"
+	refModTraffic  = "traffic"
+)
+
 var (
 	requiredSecretRefModules = []string{
-		"mihomo",
-		"ddns",
-		"acme",
-		"ingress",
-		"tunnel",
-		"agent",
-		"exposure",
-		"proxy",
-		"device",
-		"traffic",
+		refModMihomo,
+		refModDDNS,
+		refModACME,
+		refModIngress,
+		refModTunnel,
+		refModAgent,
+		refModExposure,
+		refModProxy,
+		refModDevice,
+		refModTraffic,
 	}
 	requiredDDNSProviderRefModules = []string{
-		"acme",
-		"exposure",
+		refModACME,
+		refModExposure,
 	}
 )
 
@@ -101,10 +114,10 @@ func (s *Services) ValidateRequiredDeps() error {
 		}
 	}
 	if s.DDNS != nil {
-		if err := s.DDNS.ValidateRequiredDeps(); err != nil {
+		if err := s.DDNS.ValidateNamedProviderRefCheckers(requiredDDNSProviderRefModules...); err != nil {
 			errs = append(errs, err)
 		}
-		if err := s.DDNS.ValidateNamedProviderRefCheckers(requiredDDNSProviderRefModules...); err != nil {
+		if err := s.DDNS.ValidateIPSourceRefChecker(); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -177,7 +190,10 @@ func (s *Services) Start(ctx context.Context) error {
 		}
 	}
 	if s.Traffic != nil {
-		s.Traffic.Start(runCtx)
+		if err := s.Traffic.Start(runCtx); err != nil {
+			s.Stop()
+			return err
+		}
 	}
 	if s.ACME != nil {
 		if err := s.ACME.Start(runCtx); err != nil {

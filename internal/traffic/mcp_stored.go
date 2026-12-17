@@ -309,8 +309,12 @@ func (s *Service) GetTopStored(ctx context.Context, instanceRef, dimension strin
 		return nil, fmt.Errorf("unsupported traffic top dimension %q", dimension)
 	}
 
-	if dim == "device" && len(res.Items) > 0 {
-		if idxFn := s.getDeviceIPIndexReader(); idxFn != nil {
+	if dim == "device" {
+		idxFn := s.getDeviceIPIndexReader()
+		if idxFn == nil {
+			return nil, fmt.Errorf("%w: DeviceIPIndexReader", ErrDependencyMissing)
+		}
+		if len(res.Items) > 0 {
 			byIP, dErr := idxFn(ctx)
 			if dErr != nil {
 				s.logger.Warn("enrich top device traffic with stored device names failed", "error", dErr)

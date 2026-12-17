@@ -205,23 +205,24 @@ type boundaryGuardImporter struct {
 
 func getBoundaryGuardImporter(repoRoot string) (types.Importer, error) {
 	guardImporterOnce.Do(func() {
+		std := importer.Default()
 		colPkg, err := buildCollectionsTypesPkg(repoRoot)
 		if err != nil {
 			guardImporterErr = err
 			return
 		}
-		dbxPkg, err := buildDBXStubPkg()
+		dbxPkg, err := buildDBXStubPkg(std)
 		if err != nil {
 			guardImporterErr = err
 			return
 		}
-		pbCorePkg, err := buildPBCoreStubPkg(dbxPkg)
+		pbCorePkg, err := buildPBCoreStubPkg(std, dbxPkg)
 		if err != nil {
 			guardImporterErr = err
 			return
 		}
 		guardImporterInst = &boundaryGuardImporter{
-			std: importer.Default(),
+			std: std,
 			builtinPk: map[string]*types.Package{
 				collectionsImportPath: colPkg,
 				pbDBXImportPath:       dbxPkg,
@@ -280,19 +281,49 @@ func buildCollectionsTypesPkg(repoRoot string) (*types.Package, error) {
 	return conf.Check(collectionsImportPath, fset, files, nil)
 }
 
-func buildDBXStubPkg() (*types.Package, error) {
+type stubPkgImporter struct {
+	std   types.Importer
+	extra map[string]*types.Package
+}
+
+func (m stubPkgImporter) Import(path string) (*types.Package, error) {
+	if p, ok := m.extra[path]; ok {
+		return p, nil
+	}
+	if !strings.Contains(path, ".") && m.std != nil {
+		return m.std.Import(path)
+	}
+	return nil, fmt.Errorf("unexpected stub import %s", path)
+}
+
+func buildDBXStubPkg(std types.Importer) (*types.Package, error) {
 	const stubSrc = `package dbx
+import "context"
 type Expression interface{}
 type Params map[string]any
 type HashExp map[string]any
+type Rows struct{}
 type Query struct{}
 func (*Query) Bind(Params) *Query { return nil }
+func (*Query) WithContext(context.Context) *Query { return nil }
+func (*Query) Context() context.Context { return nil }
+func (*Query) Prepare() *Query { return nil }
+func (*Query) WithAllHook(any) *Query { return nil }
+func (*Query) WithOneHook(any) *Query { return nil }
+func (*Query) WithExecHook(any) *Query { return nil }
 func (*Query) Execute() (any, error) { return nil, nil }
 func (*Query) All(any) error { return nil }
 func (*Query) One(any) error { return nil }
 func (*Query) Row(...any) error { return nil }
 func (*Query) Column(any) error { return nil }
+func (*Query) Rows() (*Rows, error) { return nil, nil }
+func (*Query) Close() error { return nil }
+func (*Query) SQL() string { return "" }
+func (*Query) Params() Params { return nil }
 type SelectQuery struct{}
+func (*SelectQuery) Select(...string) *SelectQuery { return nil }
+func (*SelectQuery) AndSelect(...string) *SelectQuery { return nil }
+func (*SelectQuery) SelectOption(string) *SelectQuery { return nil }
 func (*SelectQuery) From(...string) *SelectQuery { return nil }
 func (*SelectQuery) Join(string, string, Expression) *SelectQuery { return nil }
 func (*SelectQuery) InnerJoin(string, Expression) *SelectQuery { return nil }
@@ -302,36 +333,84 @@ func (*SelectQuery) Where(Expression) *SelectQuery { return nil }
 func (*SelectQuery) AndWhere(Expression) *SelectQuery { return nil }
 func (*SelectQuery) OrWhere(Expression) *SelectQuery { return nil }
 func (*SelectQuery) OrderBy(...string) *SelectQuery { return nil }
+func (*SelectQuery) AndOrderBy(...string) *SelectQuery { return nil }
 func (*SelectQuery) GroupBy(...string) *SelectQuery { return nil }
+func (*SelectQuery) AndGroupBy(...string) *SelectQuery { return nil }
+func (*SelectQuery) Having(Expression) *SelectQuery { return nil }
+func (*SelectQuery) AndHaving(Expression) *SelectQuery { return nil }
+func (*SelectQuery) OrHaving(Expression) *SelectQuery { return nil }
 func (*SelectQuery) Limit(int64) *SelectQuery { return nil }
 func (*SelectQuery) Offset(int64) *SelectQuery { return nil }
 func (*SelectQuery) Distinct(bool) *SelectQuery { return nil }
+func (*SelectQuery) Bind(Params) *SelectQuery { return nil }
+func (*SelectQuery) AndBind(Params) *SelectQuery { return nil }
+func (*SelectQuery) WithContext(context.Context) *SelectQuery { return nil }
+func (*SelectQuery) Context() context.Context { return nil }
+func (*SelectQuery) WithBuildHook(any) *SelectQuery { return nil }
+func (*SelectQuery) PreFragment(string) *SelectQuery { return nil }
+func (*SelectQuery) PostFragment(string) *SelectQuery { return nil }
+func (*SelectQuery) Union(*Query) *SelectQuery { return nil }
+func (*SelectQuery) UnionAll(*Query) *SelectQuery { return nil }
+func (*SelectQuery) Build() *Query { return nil }
 func (*SelectQuery) All(any) error { return nil }
 func (*SelectQuery) One(any) error { return nil }
 func (*SelectQuery) Row(...any) error { return nil }
 func (*SelectQuery) Column(any) error { return nil }
+func (*SelectQuery) Rows() (*Rows, error) { return nil, nil }
+func (*SelectQuery) Model(any, any) error { return nil }
 type Builder interface {
+	Unwrap() Builder
 	NewQuery(string) *Query
 	Select(...string) *SelectQuery
 	Insert(string, Params) *Query
 	Upsert(string, Params, ...string) *Query
 	Update(string, Params, Expression) *Query
 	Delete(string, Expression) *Query
+	CreateTable(string, map[string]string, ...string) *Query
+	RenameTable(string, string) *Query
+	DropTable(string) *Query
+	TruncateTable(string) *Query
+	Quote(string) string
+	QuoteSimpleTableName(string) string
+	QuoteSimpleColumnName(string) string
 }
 type DB struct{}
+func (*DB) Unwrap() Builder { return nil }
+func (*DB) WithContext(context.Context) *DB { return nil }
 func (*DB) NewQuery(string) *Query { return nil }
 func (*DB) Select(...string) *SelectQuery { return nil }
 func (*DB) Insert(string, Params) *Query { return nil }
 func (*DB) Upsert(string, Params, ...string) *Query { return nil }
 func (*DB) Update(string, Params, Expression) *Query { return nil }
 func (*DB) Delete(string, Expression) *Query { return nil }
+func (*DB) CreateTable(string, map[string]string, ...string) *Query { return nil }
+func (*DB) RenameTable(string, string) *Query { return nil }
+func (*DB) DropTable(string) *Query { return nil }
+func (*DB) TruncateTable(string) *Query { return nil }
+func (*DB) Quote(string) string { return "" }
+func (*DB) QuoteSimpleTableName(string) string { return "" }
+func (*DB) QuoteSimpleColumnName(string) string { return "" }
+func (*DB) Begin() (*Tx, error) { return nil, nil }
+func (*DB) Transactional(func(*Tx) error) error { return nil }
+func (*DB) TransactionalContext(context.Context, any, func(*Tx) error) error { return nil }
 type Tx struct{}
+func (*Tx) Unwrap() Builder { return nil }
+func (*Tx) WithContext(context.Context) *Tx { return nil }
 func (*Tx) NewQuery(string) *Query { return nil }
 func (*Tx) Select(...string) *SelectQuery { return nil }
 func (*Tx) Insert(string, Params) *Query { return nil }
 func (*Tx) Upsert(string, Params, ...string) *Query { return nil }
 func (*Tx) Update(string, Params, Expression) *Query { return nil }
 func (*Tx) Delete(string, Expression) *Query { return nil }
+func (*Tx) CreateTable(string, map[string]string, ...string) *Query { return nil }
+func (*Tx) RenameTable(string, string) *Query { return nil }
+func (*Tx) DropTable(string) *Query { return nil }
+func (*Tx) TruncateTable(string) *Query { return nil }
+func (*Tx) Quote(string) string { return "" }
+func (*Tx) QuoteSimpleTableName(string) string { return "" }
+func (*Tx) QuoteSimpleColumnName(string) string { return "" }
+func (*Tx) Commit() error { return nil }
+func (*Tx) Rollback() error { return nil }
 func NewExp(string, ...Params) Expression { return nil }
 func In(string, ...any) Expression { return nil }
 func NotIn(string, ...any) Expression { return nil }
@@ -349,22 +428,18 @@ func Like(string, ...string) Expression { return nil }
 	if err != nil {
 		return nil, err
 	}
-	conf := types.Config{}
+	conf := types.Config{
+		Importer: stubPkgImporter{std: std},
+	}
 	return conf.Check(pbDBXImportPath, fset, []*ast.File{f}, nil)
 }
 
-type singlePkgImporter map[string]*types.Package
-
-func (m singlePkgImporter) Import(path string) (*types.Package, error) {
-	if p, ok := m[path]; ok {
-		return p, nil
-	}
-	return nil, fmt.Errorf("unexpected stub import %s", path)
-}
-
-func buildPBCoreStubPkg(dbxPkg *types.Package) (*types.Package, error) {
+func buildPBCoreStubPkg(std types.Importer, dbxPkg *types.Package) (*types.Package, error) {
 	const stubSrc = `package core
-import "ganigeorgiev.com/pocketbase/dbx"
+import (
+	"context"
+	"ganigeorgiev.com/pocketbase/dbx"
+)
 type Collection struct {
 	Id   string
 	Name string
@@ -381,6 +456,8 @@ func NewAuthCollection(string, ...string) *Collection { return nil }
 func NewViewCollection(string, ...string) *Collection { return nil }
 func NewCollection(string, string, ...string) *Collection { return nil }
 type App interface {
+	WithContext(context.Context) App
+	UnsafeWithoutHooks() App
 	DB() dbx.Builder
 	ConcurrentDB() dbx.Builder
 	NonconcurrentDB() dbx.Builder
@@ -388,6 +465,11 @@ type App interface {
 	AuxConcurrentDB() dbx.Builder
 	AuxNonconcurrentDB() dbx.Builder
 	RecordQuery(any) *dbx.SelectQuery
+	ModelQuery(any) *dbx.SelectQuery
+	AuxModelQuery(any) *dbx.SelectQuery
+	CollectionQuery() *dbx.SelectQuery
+	LogQuery() *dbx.SelectQuery
+	FindAllCollections(...string) ([]*Collection, error)
 	FindCollectionByNameOrId(string) (*Collection, error)
 	FindCachedCollectionByNameOrId(string) (*Collection, error)
 	FindRecordById(any, string, ...any) (*Record, error)
@@ -398,17 +480,21 @@ type App interface {
 	FindRecordsByFilter(any, string, string, int, int, ...dbx.Params) ([]*Record, error)
 	CountRecords(any, ...dbx.Expression) (int64, error)
 	FindAuthRecordByEmail(any, string) (*Record, error)
+	FindAuthRecordByToken(string, ...string) (*Record, error)
 	FindRecordByViewFile(any, string, string) (*Record, error)
 	TruncateCollection(*Collection) error
 	HasTable(string) bool
 	AuxHasTable(string) bool
 	DeleteTable(string) error
+	DeleteView(string) error
 	TableColumns(string) ([]string, error)
 	TableInfo(string) ([]*TableInfoRow, error)
 	TableIndexes(string) (map[string]string, error)
 	RunInTransaction(func(App) error) error
+	AuxRunInTransaction(func(App) error) error
 	Delete(any) error
 	Save(any) error
+	SaveNoValidate(any) error
 	OnRecordEnrich(...string) *TaggedHook
 	OnRecordValidate(...string) *TaggedHook
 	OnRecordCreate(...string) *TaggedHook
@@ -441,7 +527,117 @@ type App interface {
 	OnRecordUpdateRequest(...string) *TaggedHook
 	OnRecordDeleteRequest(...string) *TaggedHook
 }
-type BaseApp struct{}
+type BaseApp struct {
+	App
+}
+type RequestEvent struct {
+	App  App
+	Auth *Record
+}
+func (*RequestEvent) Next() error { return nil }
+type RecordEvent struct {
+	App     App
+	Record  *Record
+	Context context.Context
+}
+func (*RecordEvent) Next() error { return nil }
+type RecordErrorEvent struct {
+	RecordEvent
+	Error error
+}
+type RecordEnrichEvent struct {
+	App    App
+	Record *Record
+}
+func (*RecordEnrichEvent) Next() error { return nil }
+type RecordRequestEvent struct {
+	RequestEvent
+	Record *Record
+}
+type RecordsListRequestEvent struct {
+	RequestEvent
+	Collection *Collection
+	Records    []*Record
+}
+type RecordAuthRequestEvent struct {
+	RequestEvent
+	Record *Record
+	Token  string
+}
+type RecordAuthWithPasswordRequestEvent struct {
+	RequestEvent
+	Collection *Collection
+	Record     *Record
+}
+type RecordAuthWithOAuth2RequestEvent struct {
+	RequestEvent
+	Collection *Collection
+	Record     *Record
+}
+type RecordAuthRefreshRequestEvent struct {
+	RequestEvent
+	Record *Record
+}
+type ServeEvent struct {
+	App App
+}
+func (*ServeEvent) Next() error { return nil }
+type BootstrapEvent struct {
+	App App
+}
+func (*BootstrapEvent) Next() error { return nil }
+type TerminateEvent struct {
+	App       App
+	IsRestart bool
+}
+func (*TerminateEvent) Next() error { return nil }
+type CollectionEvent struct {
+	App        App
+	Collection *Collection
+	Context    context.Context
+}
+func (*CollectionEvent) Next() error { return nil }
+type CollectionErrorEvent struct {
+	CollectionEvent
+	Error error
+}
+type CollectionRequestEvent struct {
+	RequestEvent
+	Collection *Collection
+}
+type CollectionsListRequestEvent struct {
+	RequestEvent
+	Collections []*Collection
+}
+type ModelEvent struct {
+	App     App
+	Model   any
+	Context context.Context
+}
+func (*ModelEvent) Next() error { return nil }
+type ModelErrorEvent struct {
+	ModelEvent
+	Error error
+}
+type BackupEvent struct {
+	App     App
+	Name    string
+	Context context.Context
+}
+func (*BackupEvent) Next() error { return nil }
+type BatchRequestEvent struct {
+	RequestEvent
+}
+type SettingsReloadEvent struct {
+	App App
+}
+func (*SettingsReloadEvent) Next() error { return nil }
+type SettingsListRequestEvent struct {
+	RequestEvent
+}
+type SettingsUpdateRequestEvent struct {
+	RequestEvent
+}
 `
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "pbcore_stub.go", stubSrc, 0)
@@ -449,7 +645,10 @@ type BaseApp struct{}
 		return nil, err
 	}
 	conf := types.Config{
-		Importer: singlePkgImporter{pbDBXImportPath: dbxPkg},
+		Importer: stubPkgImporter{
+			std:   std,
+			extra: map[string]*types.Package{pbDBXImportPath: dbxPkg},
+		},
 	}
 	return conf.Check(pbCoreImportPath, fset, []*ast.File{f}, nil)
 }
@@ -1102,6 +1301,46 @@ func f(app core.App) {
 }
 `,
 			wantViolations: true,
+		},
+		{
+			name:    "allow_owner_request_event_and_base_app_chained_queries",
+			relPath: "internal/device/http.go",
+			src: `package device
+import (
+	"context"
+	"github.com/Derrors/ohmynet/internal/core/collections"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+func handle(e *core.RequestEvent, recEvt *core.RecordEvent, base *core.BaseApp, ctx context.Context) {
+	col, _ := e.App.FindCollectionByNameOrId(collections.CollectionDevices)
+	_, _ = e.App.FindAllRecords(col)
+	col2, _ := recEvt.App.WithContext(ctx).FindCollectionByNameOrId(collections.CollectionDevices)
+	_, _ = recEvt.App.UnsafeWithoutHooks().FindAllRecords(col2)
+	col3, _ := base.FindCollectionByNameOrId(collections.CollectionDevices)
+	_, _ = base.FindAllRecords(col3)
+}
+`,
+			wantViolations: false,
+		},
+		{
+			name:    "reject_dbx_bind_chain_inner_join_and_event_app_db_cross_module",
+			relPath: "internal/device/query.go",
+			src: `package device
+import (
+	"context"
+	"github.com/Derrors/ohmynet/internal/core/collections"
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+func bad(e *core.RequestEvent, recEvt *core.RecordEvent, base *core.BaseApp, ctx context.Context) {
+	_ = e.App.DB().Select("*").AndSelect("id").From(collections.CollectionDevices).Bind(dbx.Params{"a": 1}).AndBind(dbx.Params{"b": 2}).WithContext(ctx).Having(nil).InnerJoin("secrets", nil)
+	_ = e.App.DB().Delete("secrets", nil)
+	_ = recEvt.App.WithContext(ctx).DB().Update("users", nil, nil)
+	_ = base.UnsafeWithoutHooks().DB().Insert("audit_logs", nil)
+}
+`,
+			wantViolations:    true,
+			wantMinViolations: 4,
 		},
 	}
 

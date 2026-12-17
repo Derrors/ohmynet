@@ -992,7 +992,9 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 		t.Fatal(err)
 	}
 
-	svcs.Traffic.Start(ctx)
+	if err := svcs.Traffic.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	// 3. 轮询验证：
 	//    - instRec（迁移补写后）正常建连并采到 4096B 下载流量；
@@ -1241,7 +1243,9 @@ func TestAPICreatedMihomoInstanceExactReconciliation(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	svcs.Traffic.Start(ctx)
+	if err := svcs.Traffic.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	// 1. 通过 HTTP API 动态创建并启用 mihomo 实例
 	createBody := `{"name":"API Created Mock","controller_url":"` + mockSrv.URL + `","enabled":true,"collect_traffic":true}`
