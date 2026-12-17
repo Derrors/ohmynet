@@ -2,7 +2,10 @@ package tools_test
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -14,25 +17,73 @@ import (
 	"testing"
 )
 
-const nsRunHelperEnv = "OHMYNET_NS_RUN_HELPER_MODE"
+const (
+	nsRunLegacyHelperModeEnv = "OHMYNET_NS_RUN_HELPER_MODE"
+	nsRunHelperNonceEnv      = "OHMYNET_NS_RUN_HELPER_NONCE"
+)
 
-// TestNSRunHelperProcess 为 TestNSRunScript 的子进程入口，只在设置特定环境变量时执行。
-func TestNSRunHelperProcess(t *testing.T) {
-	mode := os.Getenv(nsRunHelperEnv)
-	if mode == "" {
-		return
+var (
+	nsRunHelperModeFlag  = flag.String("ns-run-helper-mode", "", "internal ns-run.sh test helper mode")
+	nsRunParentNetNSFlag = flag.String("ns-run-parent-netns", "", "parent /proc/self/ns/net link target for isolation verification")
+	nsRunHelperNonceFlag = flag.String("ns-run-helper-nonce", "", "per-invocation nonce matching "+nsRunHelperNonceEnv)
+)
+
+// TestMain 将顶层测试进程与受控子助手进程彻底隔离：
+//   - 子助手必须同时提供显式命令行参数（-ns-run-helper-mode / -ns-run-helper-nonce）与匹配的单次环境变量 nonce，
+//     绝不因单个继承环境变量而误触发；
+//   - 顶层普通测试启动时主动清除任何遗留的 helper 环境变量，避免意外继承跳过断言或在宿主网络发包。
+func TestMain(m *testing.M) {
+	flag.Parse()
+
+	if *nsRunHelperModeFlag != "" {
+		envNonce := os.Getenv(nsRunHelperNonceEnv)
+		if *nsRunHelperNonceFlag == "" || envNonce == "" || envNonce != *nsRunHelperNonceFlag {
+			fmt.Fprintln(os.Stderr, "refusing helper mode: missing or mismatched invocation nonce")
+			os.Exit(19)
+		}
+		os.Exit(runHelperMode(*nsRunHelperModeFlag, *nsRunParentNetNSFlag))
 	}
 
+	// 顶层正常启动：清除任何可能被继承的 helper 环境变量，确保全量测试按正常流程执行。
+	_ = os.Unsetenv(nsRunLegacyHelperModeEnv)
+	_ = os.Unsetenv(nsRunHelperNonceEnv)
+	os.Exit(m.Run())
+}
+
+// verifyIsolatedNetNS 在网络类子助手创建任何 socket 之前，核验当前进程已处于与父进程不同的网络命名空间，
+// 且存在隔离脚本创建的 dummy 接口 d0；无法证明时立即失败且绝不创建 socket。
+func verifyIsolatedNetNS(parentNetNS string) error {
+	if parentNetNS == "" {
+		return errors.New("missing parent network namespace identifier; refusing to create sockets")
+	}
+	curNetNS, err := os.Readlink("/proc/self/ns/net")
+	if err != nil {
+		return fmt.Errorf("read current /proc/self/ns/net: %w", err)
+	}
+	if curNetNS == parentNetNS {
+		return fmt.Errorf("helper is still in parent network namespace (%s); refusing to create sockets", curNetNS)
+	}
+	if _, err := net.InterfaceByName("d0"); err != nil {
+		return fmt.Errorf("isolated dummy interface d0 not present in netns (%s): %w; refusing to create sockets", curNetNS, err)
+	}
+	return nil
+}
+
+func runHelperMode(mode, parentNetNS string) int {
 	switch mode {
 	case "loopback_ok":
 		if os.Geteuid() == 0 {
 			fmt.Fprintln(os.Stderr, "expected non-root euid inside ns-run.sh, got 0")
-			os.Exit(21)
+			return 21
+		}
+		if err := verifyIsolatedNetNS(parentNetNS); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 20
 		}
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "listen loopback failed: %v\n", err)
-			os.Exit(22)
+			return 22
 		}
 		defer ln.Close()
 
@@ -56,50 +107,63 @@ func TestNSRunHelperProcess(t *testing.T) {
 		conn, err := net.Dial("tcp", ln.Addr().String())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "dial loopback failed: %v\n", err)
-			os.Exit(23)
+			return 23
 		}
 		defer conn.Close()
 		if _, err := conn.Write([]byte("ping")); err != nil {
 			fmt.Fprintf(os.Stderr, "write loopback failed: %v\n", err)
-			os.Exit(24)
+			return 24
 		}
 		resp := make([]byte, 4)
 		if _, err := io.ReadFull(conn, resp); err != nil {
 			fmt.Fprintf(os.Stderr, "read loopback failed: %v\n", err)
-			os.Exit(25)
+			return 25
 		}
 		if err := <-errCh; err != nil {
 			fmt.Fprintf(os.Stderr, "server loopback failed: %v\n", err)
-			os.Exit(26)
+			return 26
 		}
 		if string(resp) != "ping" {
 			fmt.Fprintf(os.Stderr, "unexpected loopback payload: %q\n", string(resp))
-			os.Exit(27)
+			return 27
 		}
 		fmt.Printf("HELPER_OK euid=%d\n", os.Geteuid())
-		os.Exit(0)
+		return 0
 
 	case "udp_leak":
+		if err := verifyIsolatedNetNS(parentNetNS); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 20
+		}
 		conn, err := net.Dial("udp4", "192.0.2.99:9")
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "dial udp failed: %v\n", err)
-			os.Exit(31)
+			return 31
 		}
 		defer conn.Close()
 		if _, err := conn.Write([]byte("leak-probe")); err != nil {
 			fmt.Fprintf(os.Stderr, "write udp failed: %v\n", err)
-			os.Exit(32)
+			return 32
 		}
 		// 子进程自身以 0 退出，验证 ns-run.sh 会因 d0 TX delta > 0 而硬失败。
-		os.Exit(0)
+		return 0
 
 	case "exit_seven":
-		os.Exit(7)
+		return 7
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown helper mode: %s\n", mode)
-		os.Exit(99)
+		return 99
 	}
+}
+
+func newHelperNonce(t *testing.T) string {
+	t.Helper()
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		t.Fatalf("generate helper nonce: %v", err)
+	}
+	return hex.EncodeToString(buf[:])
 }
 
 func runNSRunWithHelper(t *testing.T, mode string) (string, int) {
@@ -112,9 +176,23 @@ func runNSRunWithHelper(t *testing.T, mode string) (string, int) {
 	if err != nil {
 		t.Fatalf("resolve test binary: %v", err)
 	}
+	parentNetNS, err := os.Readlink("/proc/self/ns/net")
+	if err != nil {
+		t.Fatalf("read parent /proc/self/ns/net: %v", err)
+	}
+	nonce := newHelperNonce(t)
 
-	cmd := exec.Command(scriptPath, testBin, "-test.run=^TestNSRunHelperProcess$")
-	cmd.Env = append(os.Environ(), nsRunHelperEnv+"="+mode)
+	cmd := exec.Command(
+		scriptPath,
+		testBin,
+		"-ns-run-helper-mode="+mode,
+		"-ns-run-parent-netns="+parentNetNS,
+		"-ns-run-helper-nonce="+nonce,
+	)
+	cmd.Env = append(
+		filterEnv(os.Environ(), nsRunLegacyHelperModeEnv, nsRunHelperNonceEnv),
+		nsRunHelperNonceEnv+"="+nonce,
+	)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -130,12 +208,21 @@ func runNSRunWithHelper(t *testing.T, mode string) (string, int) {
 	return "", -1
 }
 
+// TestNSRunTopLevelSentinel 供外部子进程定向运行，证明即使继承了旧 helper 环境变量，
+// 顶层测试二进制仍会正常进入并执行断言，而不会被误触发或跳过。
+func TestNSRunTopLevelSentinel(t *testing.T) {
+	if got := os.Getenv(nsRunLegacyHelperModeEnv); got != "" {
+		t.Fatalf("expected TestMain to clear inherited %s, got %q", nsRunLegacyHelperModeEnv, got)
+	}
+	if got := os.Getenv(nsRunHelperNonceEnv); got != "" {
+		t.Fatalf("expected TestMain to clear inherited %s, got %q", nsRunHelperNonceEnv, got)
+	}
+	fmt.Println("TOPLEVEL_SENTINEL_EXECUTED")
+}
+
 func TestNSRunScript(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("ns-run.sh requires Linux network namespaces")
-	}
-	if os.Getenv(nsRunHelperEnv) != "" {
-		return
 	}
 
 	t.Run("non_root_loopback_zero_leak_succeeds", func(t *testing.T) {
@@ -171,6 +258,129 @@ func TestNSRunScript(t *testing.T) {
 		}
 		if !strings.Contains(out, "LEAK-AFTER tx_packets=") || !strings.Contains(out, "delta=0") {
 			t.Fatalf("expected LEAK-AFTER delta=0 on clean child failure, got:\n%s", out)
+		}
+	})
+
+	t.Run("stale_inherited_helper_env_does_not_hijack_toplevel_tests", func(t *testing.T) {
+		testBin, err := os.Executable()
+		if err != nil {
+			t.Fatalf("resolve test binary: %v", err)
+		}
+		for _, staleMode := range []string{"exit_seven", "udp_leak", "loopback_ok"} {
+			t.Run(staleMode, func(t *testing.T) {
+				cmd := exec.Command(testBin, "-test.v", "-test.run=^TestNSRunTopLevelSentinel$")
+				cmd.Env = append(
+					filterEnv(os.Environ(), nsRunLegacyHelperModeEnv, nsRunHelperNonceEnv),
+					nsRunLegacyHelperModeEnv+"="+staleMode,
+					nsRunHelperNonceEnv+"=stale-inherited-nonce",
+				)
+				out, runErr := cmd.CombinedOutput()
+				if runErr != nil {
+					t.Fatalf("inherited %s=%s hijacked top-level test (err=%v):\n%s", nsRunLegacyHelperModeEnv, staleMode, runErr, string(out))
+				}
+				if !strings.Contains(string(out), "TOPLEVEL_SENTINEL_EXECUTED") {
+					t.Fatalf("expected top-level sentinel test to execute, got:\n%s", string(out))
+				}
+			})
+		}
+	})
+
+	t.Run("helper_requires_both_flag_and_matching_nonce", func(t *testing.T) {
+		testBin, err := os.Executable()
+		if err != nil {
+			t.Fatalf("resolve test binary: %v", err)
+		}
+		cmd := exec.Command(testBin, "-ns-run-helper-mode=exit_seven", "-ns-run-helper-nonce=expected-nonce")
+		cmd.Env = append(
+			filterEnv(os.Environ(), nsRunLegacyHelperModeEnv, nsRunHelperNonceEnv),
+			nsRunHelperNonceEnv+"=wrong-nonce",
+		)
+		out, runErr := cmd.CombinedOutput()
+		var exitErr *exec.ExitError
+		if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 19 {
+			t.Fatalf("expected nonce mismatch to fail with exit 19 (not 7), got err=%v\noutput:\n%s", runErr, string(out))
+		}
+		if !strings.Contains(string(out), "missing or mismatched invocation nonce") {
+			t.Fatalf("expected nonce mismatch message, got:\n%s", string(out))
+		}
+	})
+
+	t.Run("network_helper_refuses_without_isolated_netns_and_creates_no_socket", func(t *testing.T) {
+		testBin, err := os.Executable()
+		if err != nil {
+			t.Fatalf("resolve test binary: %v", err)
+		}
+		curNetNS, err := os.Readlink("/proc/self/ns/net")
+		if err != nil {
+			t.Fatalf("read /proc/self/ns/net: %v", err)
+		}
+		for _, tc := range []struct {
+			name        string
+			mode        string
+			parentNetNS string
+			wantMsg     string
+		}{
+			{
+				name:        "udp_leak_same_netns",
+				mode:        "udp_leak",
+				parentNetNS: curNetNS,
+				wantMsg:     "still in parent network namespace",
+			},
+			{
+				name:        "udp_leak_missing_parent_netns",
+				mode:        "udp_leak",
+				parentNetNS: "",
+				wantMsg:     "missing parent network namespace identifier",
+			},
+			{
+				name:        "loopback_ok_same_netns",
+				mode:        "loopback_ok",
+				parentNetNS: curNetNS,
+				wantMsg:     "still in parent network namespace",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				nonce := newHelperNonce(t)
+				cmd := exec.Command(
+					testBin,
+					"-ns-run-helper-mode="+tc.mode,
+					"-ns-run-parent-netns="+tc.parentNetNS,
+					"-ns-run-helper-nonce="+nonce,
+				)
+				cmd.Env = append(
+					filterEnv(os.Environ(), nsRunLegacyHelperModeEnv, nsRunHelperNonceEnv),
+					nsRunHelperNonceEnv+"="+nonce,
+				)
+				out, runErr := cmd.CombinedOutput()
+				var exitErr *exec.ExitError
+				if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 20 {
+					t.Fatalf("expected exit 20 refusing socket creation, got err=%v\noutput:\n%s", runErr, string(out))
+				}
+				if !strings.Contains(string(out), tc.wantMsg) || !strings.Contains(string(out), "refusing to create sockets") {
+					t.Fatalf("expected isolation refusal message (%q), got:\n%s", tc.wantMsg, string(out))
+				}
+			})
+		}
+	})
+
+	t.Run("direct_internal_entrypoint_invocation_rejected", func(t *testing.T) {
+		scriptPath, err := filepath.Abs("ns-run.sh")
+		if err != nil {
+			t.Fatalf("resolve ns-run.sh path: %v", err)
+		}
+		for _, args := range [][]string{
+			{"--__ns_run_exec_child__", filepath.Join(t.TempDir(), "x.env"), "--", "true"},
+			{"--__ns_run_inner__", "userns", "1000", "1000", "/usr/bin:/bin", "/tmp", "true"},
+		} {
+			cmd := exec.Command(scriptPath, args...)
+			cmd.Env = filterEnv(os.Environ(), "NS_RUN_INNER_MODE")
+			out, runErr := cmd.CombinedOutput()
+			if runErr == nil {
+				t.Fatalf("expected direct invocation of %s rejected, got exit 0:\n%s", args[0], string(out))
+			}
+			if !strings.Contains(string(out), "internal ns-run.sh helper entrypoint") {
+				t.Fatalf("expected clear internal entrypoint boundary error, got:\n%s", string(out))
+			}
 		}
 	})
 
@@ -241,6 +451,7 @@ func TestNSRunScript(t *testing.T) {
 
 		const proxySentinel = "http://proxy-user:synthetic-proxy-marker@192.0.2.55:8080"
 		const noProxySentinel = "127.0.0.1,localhost"
+		const nonceSentinel = "synthetic-nonce-marker-01"
 
 		// 模拟不支持非特权 userns 的受限 CI Runner。
 		writeStub("unshare", "exit 1")
@@ -271,32 +482,34 @@ fi
 file_perm=$(stat -c '%%a' "${env_file}")
 dir_perm=$(stat -c '%%a' "$(dirname -- "${env_file}")")
 printf 'PERMS:dir=%%s file=%%s\n' "${dir_perm}" "${file_perm}" >> %q
-exec /usr/bin/env -i -- /bin/bash %q --__ns_run_exec_child__ "${env_file}" -- "$@"`, sudoLog, permLog, scriptPath)
+exec /usr/bin/env -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash %q --__ns_run_exec_child__ "${env_file}" -- "$@"`, sudoLog, permLog, scriptPath)
 		writeStub("sudo", sudoBody)
 
 		grandChild := writeStub("grand-child.sh", fmt.Sprintf(`set -euo pipefail
 [ "${HTTP_PROXY:-}" = %q ] || { echo "grandchild missing HTTP_PROXY" >&2; exit 41; }
 [ "${HTTPS_PROXY:-}" = %q ] || { echo "grandchild missing HTTPS_PROXY" >&2; exit 42; }
 [ "${NO_PROXY:-}" = %q ] || { echo "grandchild missing NO_PROXY" >&2; exit 43; }
-[ "${OHMYNET_NS_RUN_HELPER_MODE:-}" = "loopback_ok" ] || { echo "grandchild missing helper mode" >&2; exit 44; }
+[ "${OHMYNET_NS_RUN_HELPER_NONCE:-}" = %q ] || { echo "grandchild missing helper nonce" >&2; exit 44; }
 [ "${OHMYNET_NS_RUN_ALLOW_SUDO:-}" = "1" ] || { echo "grandchild missing allow sudo" >&2; exit 45; }
 [ -z "${BASH_ENV+x}" ] || { echo "grandchild unexpectedly saw BASH_ENV" >&2; exit 46; }
-printf 'INNER_OK\n' >> %q`, proxySentinel, proxySentinel, noProxySentinel, resultLog))
+[ -z "${NS_RUN_INNER_MODE+x}" ] || { echo "grandchild unexpectedly saw NS_RUN_INNER_MODE" >&2; exit 47; }
+printf 'INNER_OK\n' >> %q`, proxySentinel, proxySentinel, noProxySentinel, nonceSentinel, resultLog))
 
 		outerChild := writeStub("outer-child.sh", fmt.Sprintf(`set -euo pipefail
 [ "${HTTP_PROXY:-}" = %q ] || { echo "outer child missing HTTP_PROXY" >&2; exit 31; }
 [ "${HTTPS_PROXY:-}" = %q ] || { echo "outer child missing HTTPS_PROXY" >&2; exit 32; }
 [ "${NO_PROXY:-}" = %q ] || { echo "outer child missing NO_PROXY" >&2; exit 33; }
-[ "${OHMYNET_NS_RUN_HELPER_MODE:-}" = "loopback_ok" ] || { echo "outer child missing helper mode" >&2; exit 34; }
+[ "${OHMYNET_NS_RUN_HELPER_NONCE:-}" = %q ] || { echo "outer child missing helper nonce" >&2; exit 34; }
 [ "${OHMYNET_NS_RUN_ALLOW_SUDO:-}" = "1" ] || { echo "outer child missing allow sudo" >&2; exit 35; }
 [ -z "${BASH_ENV+x}" ] || { echo "outer child unexpectedly saw BASH_ENV" >&2; exit 36; }
+[ -z "${NS_RUN_INNER_MODE+x}" ] || { echo "outer child unexpectedly saw NS_RUN_INNER_MODE" >&2; exit 37; }
 printf 'OUTER_OK\n' >> %q
 # 在降权后的子环境中再次启动内层 ns-run.sh，验证「外层 → 降权环境 → 内层」嵌套链路。
-exec %q %q`, proxySentinel, proxySentinel, noProxySentinel, resultLog, scriptPath, grandChild))
+exec %q %q`, proxySentinel, proxySentinel, noProxySentinel, nonceSentinel, resultLog, scriptPath, grandChild))
 
 		callerPath := stubDir + ":/usr/local/bin:/usr/bin:/bin"
 		baseEnv := filterEnv(os.Environ(),
-			"OHMYNET_NS_RUN_ALLOW_SUDO", "OHMYNET_NS_RUN_HELPER_MODE", "BASH_ENV", "PATH",
+			"OHMYNET_NS_RUN_ALLOW_SUDO", nsRunLegacyHelperModeEnv, nsRunHelperNonceEnv, "BASH_ENV", "PATH",
 			"TMPDIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
 			"http_proxy", "https_proxy", "no_proxy", "ALL_PROXY", "all_proxy",
 		)
@@ -304,7 +517,7 @@ exec %q %q`, proxySentinel, proxySentinel, noProxySentinel, resultLog, scriptPat
 			"PATH="+callerPath,
 			"TMPDIR="+tmpRoot,
 			"OHMYNET_NS_RUN_ALLOW_SUDO=1",
-			"OHMYNET_NS_RUN_HELPER_MODE=loopback_ok",
+			nsRunHelperNonceEnv+"="+nonceSentinel,
 			"HTTP_PROXY="+proxySentinel,
 			"HTTPS_PROXY="+proxySentinel,
 			"NO_PROXY="+noProxySentinel,
@@ -340,7 +553,7 @@ exec %q %q`, proxySentinel, proxySentinel, noProxySentinel, resultLog, scriptPat
 			t.Fatalf("CI privileged mode must run bootstrap bash with minimal env -i and trusted PATH:\n%s", logStr)
 		}
 		// 代理值与环境变量值绝不得出现在 sudo 命令行参数或诊断输出中。
-		for _, forbidden := range []string{"synthetic-proxy-marker", "192.0.2.55", "HTTP_PROXY=", "HTTPS_PROXY=", "OHMYNET_NS_RUN_HELPER_MODE=", "BASH_ENV", "controlled-bash-env"} {
+		for _, forbidden := range []string{"synthetic-proxy-marker", "192.0.2.55", "HTTP_PROXY=", "HTTPS_PROXY=", nonceSentinel, "BASH_ENV", "controlled-bash-env"} {
 			if strings.Contains(logStr, forbidden) {
 				t.Fatalf("sudo argv leaked forbidden string %q:\n%s", forbidden, logStr)
 			}
@@ -383,6 +596,7 @@ exec %q %q`, proxySentinel, proxySentinel, noProxySentinel, resultLog, scriptPat
 			t.Fatalf("write bad env file: %v", err)
 		}
 		cmd := exec.Command(scriptPath, "--__ns_run_exec_child__", badEnv, "--", "true")
+		cmd.Env = append(filterEnv(os.Environ(), "NS_RUN_INNER_MODE"), "NS_RUN_INNER_MODE=exec_child")
 		out, runErr := cmd.CombinedOutput()
 		if runErr == nil {
 			t.Fatalf("expected disallowed key BASH_ENV rejected, got exit 0:\n%s", string(out))

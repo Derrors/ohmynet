@@ -31,7 +31,7 @@ is_allowed_child_env_key() {
     HTTP_PROXY|HTTPS_PROXY|NO_PROXY|http_proxy|https_proxy|no_proxy|ALL_PROXY|all_proxy|\
     TMPDIR|USER|LOGNAME|PNPM_HOME|COREPACK_HOME|\
     XDG_CACHE_HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|CI|GITHUB_ACTIONS|\
-    OHMYNET_NS_RUN_ALLOW_SUDO|OHMYNET_NS_RUN_HELPER_MODE)
+    OHMYNET_NS_RUN_ALLOW_SUDO|OHMYNET_NS_RUN_HELPER_MODE|OHMYNET_NS_RUN_HELPER_NONCE)
       return 0
       ;;
     *)
@@ -41,6 +41,7 @@ is_allowed_child_env_key() {
 }
 
 exec_child() {
+  unset NS_RUN_INNER_MODE
   if [ "$#" -lt 3 ]; then
     echo "ERROR: malformed internal ns-run child invocation" >&2
     exit 2
@@ -266,11 +267,11 @@ run_inner() {
     fi
     local inner_script_path
     inner_script_path=$(resolve_script_path)
-    # 一次性降权至调用方非 root UID/GID，降权后以空环境启动子进程再从 0600 私有文件加载白名单环境；
+    # 一次性降权至调用方非 root UID/GID，降权后以最小环境启动内部加载入口再从 0600 私有文件加载白名单环境；
     # 特权父进程不读取该文件，且任何环境变量值（含 *_PROXY）绝不进入命令行参数。
     set +e
     "${setpriv_bin}" --reuid="${uid}" --regid="${gid}" --init-groups -- \
-      "${env_bin}" -i -- /bin/bash "${inner_script_path}" --__ns_run_exec_child__ "${env_file}" -- "$@"
+      "${env_bin}" -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash "${inner_script_path}" --__ns_run_exec_child__ "${env_file}" -- "$@"
     rc=$?
     set -e
   fi
@@ -291,15 +292,22 @@ run_inner() {
   exit "${rc}"
 }
 
-if [ "${1:-}" = "--__ns_run_exec_child__" ]; then
+if [ "${1:-}" = "--__ns_run_exec_child__" ] && [ "${NS_RUN_INNER_MODE:-}" = "exec_child" ]; then
   shift
   exec_child "$@"
 fi
 
-if [ "${1:-}" = "--__ns_run_inner__" ] && [ -n "${NS_RUN_INNER_MODE:-}" ]; then
+if [ "${1:-}" = "--__ns_run_inner__" ] && { [ "${NS_RUN_INNER_MODE:-}" = "userns" ] || [ "${NS_RUN_INNER_MODE:-}" = "rootns" ]; }; then
   shift
   run_inner "$@"
 fi
+
+case "${1:-}" in
+  --__ns_run_*)
+    echo "ERROR: internal ns-run.sh helper entrypoint '$1' cannot be invoked directly" >&2
+    exit 2
+    ;;
+esac
 
 if [ "$#" -eq 0 ]; then
   echo "usage: $0 <command> [args...]" >&2
@@ -367,7 +375,7 @@ if sudo -n -- /usr/bin/env -i -- "PATH=${TRUSTED_SYSTEM_PATH}" unshare -n true >
         HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy ALL_PROXY all_proxy \
         TMPDIR USER LOGNAME PNPM_HOME COREPACK_HOME \
         XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME CI GITHUB_ACTIONS \
-        OHMYNET_NS_RUN_ALLOW_SUDO OHMYNET_NS_RUN_HELPER_MODE; do
+        OHMYNET_NS_RUN_ALLOW_SUDO OHMYNET_NS_RUN_HELPER_MODE OHMYNET_NS_RUN_HELPER_NONCE; do
         if [ -n "${!var+x}" ]; then
           printf '%s=%s\0' "${var}" "${!var}"
         fi
