@@ -383,4 +383,57 @@ func TestManagedApplyStateSaveFailureReturnsStructuredWarning(t *testing.T) {
 			t.Fatalf("expected manual ApplyPlan to persist step warning %q, got %+v", managed.WarnProxyApplyStateSaveFailed, recordedWarns)
 		}
 	})
+
+	t.Run("owner_sync_merged_warnings_requires_full_mode_baseline", func(t *testing.T) {
+		app, svc, _, proxyState, instID, cfgPath, _ := setupProxyManagedTestEnvWithState(t, handler)
+		baseYAML := "mixed-port: 7890\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - '*.lan'\nrules:\n  - MATCH,DIRECT\n"
+		if err := os.WriteFile(cfgPath, []byte(baseYAML), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		instRec, err := app.FindRecordById(collections.CollectionMihomoInstances, instID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		instRec.Set("auto_apply_owned", true)
+		if err := app.Save(instRec); err != nil {
+			t.Fatal(err)
+		}
+		proxyState.setState(instID, managed.ProxyInstanceState{
+			ProxyMode:       "full",
+			LastApplySHA256: managed.SHA256Hex([]byte(baseYAML)),
+		})
+		svc.SetFullModeProxyBridge(&stubFullModeProxyBridge{
+			res: &managed.FullModeOwnerSyncResult{
+				AutoApplied: true,
+				WarningCodes: []reconcile.StepWarning{
+					{Code: "mihomo.selector_restore_failed", Params: map[string]any{"group": "PROXY", "option": "NodeA", "error": "timeout"}},
+				},
+			},
+		})
+
+		syncRes, err := svc.OwnerSync(ctx, "system:exposure", "exposure:dual-apply", []managed.OwnerEntrySpec{
+			{Kind: managed.KindFakeIPFilter, Value: "dual.example.com", Note: "test"},
+		})
+		if err != nil {
+			t.Fatalf("OwnerSync: %v", err)
+		}
+		if len(syncRes.Instances) != 1 || !syncRes.Instances[0].AutoApplied {
+			t.Fatalf("expected OwnerSync dual auto-apply to succeed, got %+v", syncRes)
+		}
+		proxyState.mu.Lock()
+		gotBaseline := proxyState.lastBaselines[instID]
+		proxyState.mu.Unlock()
+		if !gotBaseline.CheckPaths || !gotBaseline.RequireFullMode {
+			t.Fatalf("expected merged OwnerSync RecordApplyWarnings baseline to enforce CheckPaths=true and RequireFullMode=true, got %+v", gotBaseline)
+		}
+	})
+}
+
+type stubFullModeProxyBridge struct {
+	res *managed.FullModeOwnerSyncResult
+	err error
+}
+
+func (b *stubFullModeProxyBridge) OnManagedDirectRulesChanged(_ context.Context, _, _, _ string, _ bool) (*managed.FullModeOwnerSyncResult, error) {
+	return b.res, b.err
 }

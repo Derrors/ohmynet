@@ -82,24 +82,38 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		}
 	}
 
-	// 将导入凭据存入密钥库（kind=proxy），再在单事务内替换该实例在 proxy_* 业务表中的基线数据。
+	// 将导入凭据存入密钥库（kind=proxy），再在单事务内替换该实例在 proxy_* 业务表中的基线数据；
+	// 若循环中途创建失败或第一事务回滚，立即清理本次预先创建的密钥以免残留孤儿密钥。
+	var createdSecretIDs []string
+	rollbackCreatedSecrets := func() {
+		if s.secrets == nil || len(createdSecretIDs) == 0 {
+			return
+		}
+		for _, sid := range createdSecretIDs {
+			_ = s.secrets.Delete(ctx, actor, ip, sid)
+		}
+	}
 	sourceURLSecrets := make([]string, len(bundle.Sources))
 	sourceHdrSecrets := make([]string, len(bundle.Sources))
 	for i, src := range bundle.Sources {
 		if src.RawURL != "" {
 			sid, sErr := s.createOrUpdateManagedSecret(ctx, actor, ip, "", "proxy-imp-url-"+src.Name, src.RawURL)
 			if sErr != nil {
+				rollbackCreatedSecrets()
 				return nil, fmt.Errorf("store imported source %q url secret: %w", src.Name, sErr)
 			}
 			sourceURLSecrets[i] = sid
+			createdSecretIDs = append(createdSecretIDs, sid)
 		}
 		if len(src.RawHeaders) > 0 {
 			rawHdr, _ := json.Marshal(src.RawHeaders)
 			sid, sErr := s.createOrUpdateManagedSecret(ctx, actor, ip, "", "proxy-imp-hdr-"+src.Name, string(rawHdr))
 			if sErr != nil {
+				rollbackCreatedSecrets()
 				return nil, fmt.Errorf("store imported source %q headers secret: %w", src.Name, sErr)
 			}
 			sourceHdrSecrets[i] = sid
+			createdSecretIDs = append(createdSecretIDs, sid)
 		}
 	}
 	rpURLSecrets := make([]string, len(bundle.RuleProviders))
@@ -108,17 +122,21 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		if rp.RawURL != "" {
 			sid, sErr := s.createOrUpdateManagedSecret(ctx, actor, ip, "", "proxy-imp-rp-url-"+rp.Name, rp.RawURL)
 			if sErr != nil {
+				rollbackCreatedSecrets()
 				return nil, fmt.Errorf("store imported rule-provider %q url secret: %w", rp.Name, sErr)
 			}
 			rpURLSecrets[i] = sid
+			createdSecretIDs = append(createdSecretIDs, sid)
 		}
 		if len(rp.RawHeaders) > 0 {
 			rawHdr, _ := json.Marshal(rp.RawHeaders)
 			sid, sErr := s.createOrUpdateManagedSecret(ctx, actor, ip, "", "proxy-imp-rp-hdr-"+rp.Name, string(rawHdr))
 			if sErr != nil {
+				rollbackCreatedSecrets()
 				return nil, fmt.Errorf("store imported rule-provider %q headers secret: %w", rp.Name, sErr)
 			}
 			rpHdrSecrets[i] = sid
+			createdSecretIDs = append(createdSecretIDs, sid)
 		}
 	}
 
@@ -346,6 +364,7 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		impRec.Set("report", bundle.Report)
 		return txApp.Save(impRec)
 	}); err != nil {
+		rollbackCreatedSecrets()
 		return nil, fmt.Errorf("persist imported proxy baseline: %w", err)
 	}
 

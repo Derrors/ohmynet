@@ -1397,9 +1397,68 @@ rules:
 		t.Fatal("expected beforeImportRoundTripSaveHook to fire")
 	}
 
-	// 旧来源已在第一事务中被删除，其对应的 supersededSecretID 必须被清理，不能成为孤儿密钥。
+	// 旧来源已在第一事务中被删除，其对应的 supersededSecretID 必须被清理，不能成为孤儿密钥；
+	// 同时第一事务新落库的来源凭据密钥必须保持正常可读，不得被误删。
 	if _, err := h.secretSvc.Get(ctx, oldSecretID); !errors.Is(err, secret.ErrNotFound) {
 		t.Fatalf("superseded source secret %s leaked after second import tx conflict (Get err=%v)", oldSecretID, err)
+	}
+	var srcsAfter []*core.Record
+	if err := h.app.RecordQuery(srcCol).All(&srcsAfter); err != nil {
+		t.Fatal(err)
+	}
+	if len(srcsAfter) != 1 {
+		t.Fatalf("expected 1 persisted source after first import tx committed, got %d", len(srcsAfter))
+	}
+	newSecretID := strings.TrimSpace(srcsAfter[0].GetString("url_secret"))
+	if newSecretID == "" || newSecretID == oldSecretID {
+		t.Fatalf("expected distinct new url_secret after re-import, got %q (old=%q)", newSecretID, oldSecretID)
+	}
+	if _, err := h.secretSvc.Get(ctx, newSecretID); err != nil {
+		t.Fatalf("newly persisted source secret %s must remain readable after second import tx conflict: %v", newSecretID, err)
+	}
+}
+
+// TestImportFailureRollsBackPreCreatedSecrets 验证导入第一事务前提前创建的凭据密钥，
+// 若第一事务回滚失败必须立即回滚清理，不得在密钥库中残留孤儿 proxy-imp-* 密钥。
+func TestImportFailureRollsBackPreCreatedSecrets(t *testing.T) {
+	ctx := context.Background()
+	h, _ := setupInstanceSettingsTest(t)
+
+	providerYAML := `mixed-port: 7890
+proxy-providers:
+  airport-rollback:
+    type: http
+    url: "https://sub.example.com/rollback.yaml?token=rollback-secret-tok"
+    path: ./proxy_providers/airport-rollback.yaml
+    interval: 3600
+proxy-groups:
+  - name: PROXY
+    type: select
+    use:
+      - airport-rollback
+rules:
+  - MATCH,PROXY
+`
+	if err := os.WriteFile(h.configPath, []byte(providerYAML), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	h.app.OnRecordCreate(collections.CollectionProxyImports).BindFunc(func(e *core.RecordEvent) error {
+		return errors.New("simulated tx1 failure while saving proxy_imports")
+	})
+
+	if _, err := h.svc.ImportInstanceConfig(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ImportOptions{}); err == nil {
+		t.Fatal("expected ImportInstanceConfig to fail when proxy_imports create fails")
+	}
+
+	metas, err := h.secretSvc.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range metas {
+		if strings.HasPrefix(m.Name, "proxy-imp-") {
+			t.Fatalf("pre-created import secret %s (%s) leaked after tx1 rollback", m.ID, m.Name)
+		}
 	}
 }
 

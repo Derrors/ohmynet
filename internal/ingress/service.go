@@ -412,12 +412,13 @@ func (s *Service) reloadCertificates(ctx context.Context, fromRetry bool) error 
 	s.lockCertReload()
 	defer s.certReloadMu.Unlock()
 
-	// 若由后台重试发起且在拿锁前已被取消或服务已停机，直接退出，绝不覆写已成功的快照或 certLoadErr。
-	if fromRetry && (ctx.Err() != nil || s.isStopped()) {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+	// 服务已停机时无论重试还是外部调用均直接短路退出，绝不覆写既有快照或 certLoadErr。
+	if s.isStopped() {
 		return context.Canceled
+	}
+	// 调用方或后台重试上下文在拿锁前已取消/超时时直接退出，不得污染或覆写既有 certLoadErr。
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	s.certProviderMu.RLock()
@@ -433,10 +434,11 @@ func (s *Service) reloadCertificates(ctx context.Context, fromRetry bool) error 
 
 	err := s.certStore.ReloadFromProvider(ctx, provider, s.secrets, s.logger)
 	if err != nil {
-		if fromRetry && (ctx.Err() != nil || errors.Is(err, context.Canceled) || s.isStopped()) {
+		if s.isStopped() {
 			return err
 		}
-		if s.isStopped() && errors.Is(err, context.Canceled) {
+		isCtxAbort := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+		if (ctx.Err() != nil || fromRetry) && isCtxAbort {
 			return err
 		}
 		s.setCertLoadError(err)

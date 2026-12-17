@@ -383,12 +383,13 @@ func (s *Service) syncOwnerForInstance(
 		}
 	}
 	// 当托管块与代理全量两段均执行了自动应用时，将合并后的结构化告警统一写入实例状态（单段自动应用已在各自持锁执行内记录/清除），
-	// 并附带路径基线防止覆盖并发实例复位。
+	// 并附带路径及 full 模式基线防止覆盖并发实例复位或模式切换。
 	if m3aAutoApplied && proxyAutoApplied {
 		if recErr := ps.RecordApplyWarnings(ctx, inst.Id, applyStepWarns, ApplyWarningsBaseline{
-			CheckPaths: true,
-			ConfigPath: strings.TrimSpace(inst.GetString("config_path")),
-			ReloadPath: strings.TrimSpace(inst.GetString("reload_path")),
+			CheckPaths:      true,
+			ConfigPath:      strings.TrimSpace(inst.GetString("config_path")),
+			ReloadPath:      strings.TrimSpace(inst.GetString("reload_path")),
+			RequireFullMode: true,
 		}); recErr != nil {
 			s.logger.Warn("failed to persist merged auto-apply warnings to proxy instance settings", "instance_id", inst.Id, "error", recErr)
 		}

@@ -952,3 +952,151 @@ func TestIngressCertReloadConcurrencyAndStopSafety(t *testing.T) {
 		}
 	})
 }
+
+// TestReloadCertificatesIsolatesCanceledCallerCtxAndStoppedState 验证：
+//  1. 外部调用 ReloadCertificates 时若调用方传入已取消或已超时的 callerCtx，不得将健康的 CertLoadError 污染为 context canceled/deadline exceeded，也不得覆写已有的真实加载故障；
+//  2. Stop() 完成后外部调用 ReloadCertificates 必须直接短路且不得改写 CertLoadError。
+func TestReloadCertificatesIsolatesCanceledCallerCtxAndStoppedState(t *testing.T) {
+	t.Run("canceled_or_timed_out_caller_ctx_preserves_healthy_and_existing_error", func(t *testing.T) {
+		app, secSvc := newInternalTestApp(t)
+		certPEM, keyPEM := generateSelfSignedCertPEM(t, []string{"caller-ctx.example.com"})
+
+		var providerErr atomic.Pointer[error]
+		provider := &hookCertProvider{
+			fn: func(ctx context.Context) ([]CertificateMaterial, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if p := providerErr.Load(); p != nil && *p != nil {
+					return nil, *p
+				}
+				return []CertificateMaterial{{
+					ID:      "c1",
+					CertPEM: certPEM,
+					KeyPEM:  keyPEM,
+				}}, nil
+			},
+		}
+
+		svc, err := NewService(ServiceConfig{
+			App:           app,
+			NetMgr:        netx.NewManager(netx.Config{Sys: staticIngressInternalSysNet{}}),
+			Secrets:       secSvc,
+			CertProvider:  provider,
+			AdminHTTPAddr: "127.0.0.1:8787",
+			Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer svc.Stop()
+
+		// 初始健康状态：1 张已加载证书，CertLoadError 为空。
+		st0, err := svc.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st0.LoadedCerts != 1 || st0.CertLoadError != "" {
+			t.Fatalf("unexpected initial status: %+v", st0)
+		}
+
+		// 传入已取消的 callerCtx 调用 ReloadCertificates：不得污染健康的 CertLoadError。
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_ = svc.ReloadCertificates(canceledCtx)
+		st, err := svc.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.CertLoadError != "" || st.LoadedCerts != 1 {
+			t.Fatalf("canceled callerCtx polluted healthy CertLoadError: %+v", st)
+		}
+
+		// 传入已超时的 callerCtx 调用 ReloadCertificates：同样不得污染健康的 CertLoadError。
+		expiredCtx, expCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer expCancel()
+		_ = svc.ReloadCertificates(expiredCtx)
+		st, err = svc.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.CertLoadError != "" || st.LoadedCerts != 1 {
+			t.Fatalf("expired callerCtx polluted healthy CertLoadError: %+v", st)
+		}
+
+		// 先触发一次真实加载错误，再以已取消 callerCtx 调用，真实故障诊断不得被 context canceled 覆写。
+		realErr := errors.New("certificate storage temporarily unavailable")
+		providerErr.Store(&realErr)
+		if err := svc.ReloadCertificates(context.Background()); err == nil {
+			t.Fatal("expected real provider failure")
+		}
+		st, err = svc.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.CertLoadError != realErr.Error() {
+			t.Fatalf("expected CertLoadError=%q, got %q", realErr.Error(), st.CertLoadError)
+		}
+		_ = svc.ReloadCertificates(canceledCtx)
+		st, err = svc.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.CertLoadError != realErr.Error() {
+			t.Fatalf("canceled callerCtx overwrote real CertLoadError: got %q, want %q", st.CertLoadError, realErr.Error())
+		}
+	})
+
+	t.Run("stopped_service_external_reload_short_circuits_without_mutating_cert_load_error", func(t *testing.T) {
+		app, secSvc := newInternalTestApp(t)
+		certPEM, keyPEM := generateSelfSignedCertPEM(t, []string{"stopped-reload.example.com"})
+
+		var failAfterStop atomic.Bool
+		var providerCallsAfterStop atomic.Int32
+		provider := &hookCertProvider{
+			fn: func(ctx context.Context) ([]CertificateMaterial, error) {
+				if failAfterStop.Load() {
+					providerCallsAfterStop.Add(1)
+					return nil, context.DeadlineExceeded
+				}
+				return []CertificateMaterial{{
+					ID:      "c1",
+					CertPEM: certPEM,
+					KeyPEM:  keyPEM,
+				}}, nil
+			},
+		}
+
+		svc, err := NewService(ServiceConfig{
+			App:           app,
+			NetMgr:        netx.NewManager(netx.Config{Sys: staticIngressInternalSysNet{}}),
+			Secrets:       secSvc,
+			CertProvider:  provider,
+			AdminHTTPAddr: "127.0.0.1:8787",
+			Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		svc.Stop()
+
+		failAfterStop.Store(true)
+		_ = svc.ReloadCertificates(context.Background())
+		st, err := svc.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.CertLoadError != "" {
+			t.Fatalf("ReloadCertificates after Stop() mutated CertLoadError: %q", st.CertLoadError)
+		}
+		if got := providerCallsAfterStop.Load(); got != 0 {
+			t.Fatalf("expected stopped service ReloadCertificates to short-circuit before provider query, got %d calls", got)
+		}
+	})
+}

@@ -136,6 +136,9 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
     void queryClient.invalidateQueries({
       queryKey: ["mihomo", "managed", "status"],
     });
+    void queryClient.invalidateQueries({
+      queryKey: ["proxy", "status", instance.id],
+    });
   };
 
   const openCreateEntry = () => {
@@ -864,9 +867,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
                   applyPlanMutation.mutate(preview.plan_id);
                 }
               }}
-              disabled={
-                !preview || preview.noop || applyPlanMutation.isPending
-              }
+              disabled={!preview || applyPlanMutation.isPending}
             >
               {applyPlanMutation.isPending && (
                 <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" />
