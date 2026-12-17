@@ -30,8 +30,11 @@ type SecretStore interface {
 type InstanceHooks struct {
 	// OnInstanceChanged 在实例创建或更新提交之后调用（仅执行内存缓存失效或异步通知）。
 	OnInstanceChanged func(dto InstanceDTO)
+	// OnInstanceUpdated 在 UpdateInstance 事务成功提交之后调用，携带已提交前后的实例快照，
+	// 供下游模块在严守事务边界（不在未提交事务内修改内存）的前提下执行精准提交后清理。
+	OnInstanceUpdated func(before, after InstanceDTO)
 	// OnInstanceUpdatedInTx 在 UpdateInstance 的同一数据库事务内、保存实例记录之后调用。
-	// 钩子必须使用传入的 txApp 执行同事务写操作，且严禁获取任何模块的进程内锁（避免与「持有模块锁再等 SQLite 写锁」的路径构成死锁）。
+	// 钩子必须使用传入的 txApp 执行同事务写操作，且严禁修改进程内状态或获取任何模块的进程内锁（避免事务回滚残留与死锁）。
 	// 任一钩子返回错误时，整个实例更新事务回滚。
 	OnInstanceUpdatedInTx func(ctx context.Context, txApp core.App, before, after InstanceDTO) error
 	// OnBeforeDelete 在删除实例记录前调用：仅执行可逆准备（如停止采集并等待最后一次刷盘完成），
@@ -577,6 +580,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 		}
 		s.hub.NotifyInstanceChanged(afterDTO.ID)
 		s.notifyChanged(dto)
+		s.notifyUpdated(beforeDTO, dto)
 	}
 	unlockNotify()
 	auditDetail := map[string]any{
@@ -824,6 +828,17 @@ func (s *Service) notifyChanged(dto InstanceDTO) {
 	for _, h := range hooks {
 		if h.OnInstanceChanged != nil {
 			h.OnInstanceChanged(dto)
+		}
+	}
+}
+
+func (s *Service) notifyUpdated(before, after InstanceDTO) {
+	s.hooksMu.RLock()
+	hooks := append([]InstanceHooks(nil), s.hooks...)
+	s.hooksMu.RUnlock()
+	for _, h := range hooks {
+		if h.OnInstanceUpdated != nil {
+			h.OnInstanceUpdated(before, after)
 		}
 	}
 }

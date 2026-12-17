@@ -394,6 +394,7 @@ func newTestProxyHarness(t *testing.T, initialConfigYAML string) *testProxyHarne
 	bridge.proxySvc = svc
 	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
 		OnInstanceUpdatedInTx: svc.OnMihomoInstanceUpdatedInTx,
+		OnInstanceUpdated:     svc.OnMihomoInstanceUpdated,
 		OnInstanceChanged:     svc.OnMihomoInstanceChanged,
 	})
 	secretSvc.RegisterRefChecker(svc.FindSecretReferences)

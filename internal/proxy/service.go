@@ -175,9 +175,6 @@ type Service struct {
 	applyWarningsMu sync.RWMutex
 	applyWarnings   map[string]applyWarningsEntry
 
-	orphanDeployedRefsMu sync.Mutex
-	orphanDeployedRefs   map[string][]string
-
 	pendingCleanupMu sync.Mutex
 
 	dirtyMu    sync.RWMutex
@@ -245,7 +242,6 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		subCache:            newDeviceSubCache(deviceSubCacheMaxEntries, deviceSubCacheMaxBytes),
 		instLocks:           make(map[string]*sync.Mutex),
 		applyWarnings:       make(map[string]applyWarningsEntry),
-		orphanDeployedRefs:  make(map[string][]string),
 		dirtyInst:           make(map[string]bool),
 		cleanKnown:          make(map[string]bool),
 		plans: planstore.New(planstore.Config[*pendingProxyPlan]{

@@ -366,6 +366,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	//   - 删除钩子：先登记可逆准备，删库成功后级联清理托管条目、快照、日志流与代理数据。
 	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
 		OnInstanceUpdatedInTx: proxySvc.OnMihomoInstanceUpdatedInTx,
+		OnInstanceUpdated:     proxySvc.OnMihomoInstanceUpdated,
 		OnInstanceChanged: func(dto mihomo.InstanceDTO) {
 			mihomoLogHub.NotifyInstanceChanged(dto.ID)
 			proxySvc.OnMihomoInstanceChanged(dto)

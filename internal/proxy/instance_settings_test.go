@@ -45,6 +45,7 @@ func setupInstanceSettingsTest(t *testing.T) (*testProxyHarness, *mihomo.Service
 	mihomoSvc := newTestMihomoService(t, h.app)
 	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
 		OnInstanceUpdatedInTx: h.svc.OnMihomoInstanceUpdatedInTx,
+		OnInstanceUpdated:     h.svc.OnMihomoInstanceUpdated,
 		OnInstanceChanged:     h.svc.OnMihomoInstanceChanged,
 	})
 	return h, mihomoSvc
@@ -762,6 +763,94 @@ func TestAdvanceProxyApplySHADoesNotAdvanceWhenHashChangedWhileStillFull(t *test
 	}
 	if stAfter.LastProxyApplySHA256 != stBefore.LastProxyApplySHA256 {
 		t.Fatalf("CAS violated while still full: got %q, want unchanged %q", stAfter.LastProxyApplySHA256, stBefore.LastProxyApplySHA256)
+	}
+}
+
+// TestPathResetTxRollbackDoesNotPolluteSubsequentBenignUpdate 验证路径变更更新在事务内回滚后，
+// 不会在进程内存中残留待删除 DeployedRef 队列，从而在随后的良性更新提交时误删活跃密钥或误清有效内存告警。
+func TestPathResetTxRollbackDoesNotPolluteSubsequentBenignUpdate(t *testing.T) {
+	ctx := context.Background()
+	h, mihomoSvc := setupInstanceSettingsTest(t)
+	importAndEnableFull(t, h)
+
+	prev, err := h.svc.PreviewApply(ctx, h.instanceID)
+	if err != nil {
+		t.Fatalf("PreviewApply: %v", err)
+	}
+	if _, err := h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, prev.PlanID); err != nil {
+		t.Fatalf("ApplyPlan: %v", err)
+	}
+
+	snapBefore, err := h.svc.GetProxyInstanceState(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deployedRef := snapBefore.LastApplyState.DeployedRef
+	if deployedRef == "" {
+		t.Fatal("expected non-empty DeployedRef after full ApplyPlan")
+	}
+
+	// 制造一条仅驻留在内存中的有效告警（模拟写库暂时失败，仅内存保留，使误清内存告警立即可见）。
+	var blockSettingsSave atomic.Bool
+	blockSettingsSave.Store(true)
+	h.app.OnRecordUpdate(collections.CollectionProxyInstanceSettings).BindFunc(func(e *core.RecordEvent) error {
+		if blockSettingsSave.Load() {
+			return errors.New("simulated settings DB write failure")
+		}
+		return e.Next()
+	})
+	_ = h.svc.RecordApplyWarnings(ctx, h.instanceID, []reconcile.StepWarning{
+		{Code: "mihomo.proxy_apply_state_save_failed", Params: map[string]any{"error": "transient"}},
+	})
+	blockSettingsSave.Store(false)
+
+	// 注册后置事务钩子，在 OnMihomoInstanceUpdatedInTx 执行之后触发事务回滚。
+	var failUpdateTx atomic.Bool
+	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
+		OnInstanceUpdatedInTx: func(_ context.Context, _ core.App, _, _ mihomo.InstanceDTO) error {
+			if failUpdateTx.Load() {
+				return errors.New("simulated downstream tx failure causing rollback")
+			}
+			return nil
+		},
+	})
+
+	instOrig, err := mihomoSvc.GetInstance(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPath := filepath.Join(filepath.Dir(h.configPath), "config-rollback.yaml")
+	if err := os.WriteFile(newPath, []byte(instanceSettingsTestBaseYAML), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 修改 ConfigPath 的更新在事务提交前失败回滚。
+	failUpdateTx.Store(true)
+	if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+		Name:       instOrig.Name,
+		ConfigPath: mihomo.StringOpt(newPath),
+	}); err == nil {
+		t.Fatal("expected UpdateInstance(config_path) to fail and roll back")
+	}
+	failUpdateTx.Store(false)
+
+	// 2. 紧接着执行一次良性更新（仅修改实例名称），提交成功。
+	if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+		Name: instOrig.Name + "-renamed",
+	}); err != nil {
+		t.Fatalf("benign UpdateInstance(name): %v", err)
+	}
+
+	// 3. 活跃 DeployedRef 密钥与有效内存告警都必须完好无损。
+	if _, err := h.secretSvc.Get(ctx, deployedRef); err != nil {
+		t.Fatalf("active DeployedRef secret %s was wrongly deleted after rolled-back path update + benign update: %v", deployedRef, err)
+	}
+	stAfter, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stAfter.LastApplyWarnings) == 0 {
+		t.Fatalf("valid in-memory apply warning was wrongly cleared by rolled-back path update + benign update")
 	}
 }
 

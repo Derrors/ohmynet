@@ -11,7 +11,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
-	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -118,32 +117,6 @@ func (s *Service) setMemoryApplyWarnings(instanceID string, warnings []reconcile
 		warnings: cloneStepWarnings(warnings),
 		at:       at,
 	}
-}
-
-func (s *Service) recordOrphanDeployedRef(instanceID, secretID string) {
-	id := strings.TrimSpace(instanceID)
-	sid := strings.TrimSpace(secretID)
-	if id == "" || sid == "" {
-		return
-	}
-	s.orphanDeployedRefsMu.Lock()
-	defer s.orphanDeployedRefsMu.Unlock()
-	if s.orphanDeployedRefs == nil {
-		s.orphanDeployedRefs = make(map[string][]string)
-	}
-	s.orphanDeployedRefs[id] = append(s.orphanDeployedRefs[id], sid)
-}
-
-func (s *Service) takeOrphanDeployedRefs(instanceID string) []string {
-	id := strings.TrimSpace(instanceID)
-	if id == "" {
-		return nil
-	}
-	s.orphanDeployedRefsMu.Lock()
-	defer s.orphanDeployedRefsMu.Unlock()
-	refs := s.orphanDeployedRefs[id]
-	delete(s.orphanDeployedRefs, id)
-	return refs
 }
 
 // findInstanceSettingsRecord 按实例 ID 查找 proxy_instance_settings 记录；不存在时返回 nil, nil。
@@ -422,9 +395,6 @@ func (s *Service) OnMihomoInstanceUpdatedInTx(_ context.Context, txApp core.App,
 				rec.Set("last_apply_sha256", "")
 				dirty = true
 			}
-			if oldRef := strings.TrimSpace(cur.LastApplyState.DeployedRef); oldRef != "" {
-				s.recordOrphanDeployedRef(id, oldRef)
-			}
 			if cur.LastApplyState.DeployedRef != "" ||
 				cur.LastApplyState.DeployedAt != "" ||
 				len(cur.LastApplyState.ManagedProviderFiles) > 0 ||
@@ -465,7 +435,7 @@ func (s *Service) OnMihomoInstanceUpdatedInTx(_ context.Context, txApp core.App,
 	return nil
 }
 
-// OnMihomoInstanceChanged 在实例更新事务提交后执行内存缓存失效并清理路径变更复位留下的孤儿已部署密钥
+// OnMihomoInstanceChanged 在实例创建或更新事务提交后执行内存缓存失效
 // （仅触碰叶子锁，不获取 proxy 实例锁，确保与 mihomo.notifyLock 及并发设置更新无锁序环）。
 func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 	id := strings.TrimSpace(dto.ID)
@@ -474,17 +444,32 @@ func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 	}
 	s.markInstanceModelChanged(id)
 	s.invalidateDeviceSubCacheForInstance(id)
-	if refs := s.takeOrphanDeployedRefs(id); len(refs) > 0 {
-		s.setMemoryApplyWarnings(id, nil, "")
-		if s.secrets != nil {
-			for _, ref := range refs {
-				if delErr := s.secrets.Delete(context.Background(), audit.SystemActor(ModuleName), "127.0.0.1", ref); delErr != nil && !errors.Is(delErr, secret.ErrNotFound) && !errors.Is(delErr, secret.ErrInUse) {
-					if s.logger != nil {
-						s.logger.Warn("failed to delete orphaned proxy deployed artifact secret after instance update", "instance_id", id, "secret_id", ref, "error", delErr)
-					}
-				}
-			}
-		}
+}
+
+// OnMihomoInstanceUpdated 在 UpdateInstance 事务成功提交后执行：
+// 严格比较已提交的 before/after 实例状态，仅在 config_path 或 reload_path 实际变更提交后
+// 清理内存告警与已脱离数据库引用的孤儿 proxy-deployed-* 密钥（不获取 proxy 实例锁，无锁序环）。
+func (s *Service) OnMihomoInstanceUpdated(before, after mihomo.InstanceDTO) {
+	id := strings.TrimSpace(after.ID)
+	if id == "" {
+		return
+	}
+	configPathChanged := strings.TrimSpace(before.ConfigPath) != strings.TrimSpace(after.ConfigPath) ||
+		strings.TrimSpace(before.ReloadPath) != strings.TrimSpace(after.ReloadPath)
+	if !configPathChanged {
+		return
+	}
+	s.setMemoryApplyWarnings(id, nil, "")
+	if s.secrets == nil {
+		return
+	}
+	// 以已提交数据库中的当前 DeployedRef 为准，保护任何并发已生效的新密钥，仅清理脱离引用的旧孤儿密钥。
+	keepRef := ""
+	if cur, err := s.getInstanceSettings(s.app, id); err == nil {
+		keepRef = strings.TrimSpace(cur.LastApplyState.DeployedRef)
+	}
+	if cleanErr := s.cleanupDeployedArtifactSecrets(context.Background(), audit.SystemActor(ModuleName), "127.0.0.1", id, keepRef); cleanErr != nil && s.logger != nil {
+		s.logger.Warn("failed to delete orphaned proxy deployed artifact secrets after instance path change", "instance_id", id, "error", cleanErr)
 	}
 }
 
