@@ -24,11 +24,11 @@ import (
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
 	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd"
-	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd/igdmock"
 	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/igdmock"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"

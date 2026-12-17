@@ -241,7 +241,8 @@ func checkUPnPStringPolicy(relPath, content string) []string {
 	}
 
 	relSlash := filepath.ToSlash(relPath)
-	inUPnPIGD := strings.HasPrefix(relSlash, "internal/device/adapter/upnpigd/")
+	inUPnPIGD := strings.HasPrefix(relSlash, "internal/device/adapter/upnpigd/") ||
+		strings.HasPrefix(relSlash, "internal/testutil/igdmock/")
 
 	var violations []string
 	if !inUPnPIGD {
@@ -1108,7 +1109,7 @@ func TestUPnPStringPolicyGuard(t *testing.T) {
 	if v := checkUPnPStringPolicy("internal/device/adapter/upnpigd/client.go", "AddPortMapping DeletePortMapping"); len(v) != 0 {
 		t.Fatalf("expected AddPortMapping/DeletePortMapping allowed inside upnpigd, got: %v", v)
 	}
-	if v := checkUPnPStringPolicy("internal/device/adapter/upnpigd/igdmock/igdmock.go", "AddPortMapping DeletePortMapping"); len(v) != 0 {
+	if v := checkUPnPStringPolicy("internal/testutil/igdmock/igdmock.go", "AddPortMapping DeletePortMapping"); len(v) != 0 {
 		t.Fatalf("expected AddPortMapping/DeletePortMapping allowed inside igdmock, got: %v", v)
 	}
 	for _, rel := range []string{
@@ -1125,7 +1126,7 @@ func TestUPnPStringPolicyGuard(t *testing.T) {
 	}
 	for _, rel := range []string{
 		"internal/device/adapter/upnpigd/client.go",
-		"internal/device/adapter/upnpigd/igdmock/igdmock.go",
+		"internal/testutil/igdmock/igdmock.go",
 		"internal/device/port_mapping.go",
 	} {
 		for _, forbidden := range []string{

@@ -28,7 +28,7 @@ func TestSingleProductionIGDLocatorASTGuard(t *testing.T) {
 			}
 			if d.IsDir() {
 				rel, _ := filepath.Rel(repoRoot, path)
-				if filepath.ToSlash(rel) == "internal/device/adapter/upnpigd/igdmock" {
+				if filepath.ToSlash(rel) == "internal/testutil/igdmock" {
 					return filepath.SkipDir
 				}
 				return nil
@@ -160,7 +160,8 @@ func TestNoDirectSOAPConstructionOutsideUPnPIGDGuard(t *testing.T) {
 			}
 			if d.IsDir() {
 				rel, _ := filepath.Rel(repoRoot, path)
-				if filepath.ToSlash(rel) == "internal/device/adapter/upnpigd" {
+				relSlash := filepath.ToSlash(rel)
+				if relSlash == "internal/device/adapter/upnpigd" || relSlash == "internal/testutil/igdmock" {
 					return filepath.SkipDir
 				}
 				return nil

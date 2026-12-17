@@ -11,8 +11,8 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/device/adapter"
 	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd"
-	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd/igdmock"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/igdmock"
 )
 
 func newTestClient(mock *igdmock.Server, loc upnpigd.IGDLocator, enabled *atomic.Bool, adminPort int, minInterval time.Duration) *upnpigd.Client {

@@ -1,4 +1,4 @@
-// Package igdmock 提供用于 device 与 exposure 端到端测试的进程内有状态模拟 UPnP IGD SOAP 服务（M6b §3 #1）。
+// Package igdmock 提供用于 device 与 exposure 端到端测试的进程内有状态模拟 UPnP IGD SOAP 服务。
 // 仅监听 127.0.0.1，绝不连接真实路由器。
 package igdmock
 
