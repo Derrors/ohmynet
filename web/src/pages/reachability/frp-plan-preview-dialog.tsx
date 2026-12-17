@@ -23,6 +23,7 @@ function formatFieldVal(v: unknown): string {
 export interface FRPPlanPreviewDialogProps {
   preview: FRPTunnelPlanPreview | null;
   planDrifted: boolean;
+  planInvalidated?: boolean;
   manualActions?: ReconcileManualAction[];
   previewPending: boolean;
   applyPending: boolean;
@@ -35,6 +36,7 @@ export interface FRPPlanPreviewDialogProps {
 export function FRPPlanPreviewDialog({
   preview,
   planDrifted,
+  planInvalidated = false,
   manualActions = [],
   previewPending,
   applyPending,
@@ -55,6 +57,9 @@ export function FRPPlanPreviewDialog({
       planDrifted={planDrifted}
       driftedTitle={t("tunnel.plan.driftedTitle")}
       driftedBody={t("tunnel.plan.driftedBody")}
+      planInvalidated={planInvalidated}
+      invalidatedTitle={t("tunnel.plan.invalidatedTitle")}
+      invalidatedBody={t("tunnel.plan.invalidatedBody")}
       manualActions={manualActions}
       manualActionTitle={t("tunnel.plan.manualActionTitle")}
       expiresAtLabel={t("tunnel.plan.expiresAt")}
@@ -64,7 +69,9 @@ export function FRPPlanPreviewDialog({
           : undefined
       }
       canRepreview
-      canApply={Boolean(preview && !preview.noop && preview.has_changes)}
+      canApply={Boolean(
+        preview && !preview.noop && preview.has_changes && !planInvalidated,
+      )}
       previewPending={previewPending}
       applyPending={applyPending}
       cancelLabel={t("common.cancel")}
@@ -91,11 +98,23 @@ export function FRPPlanPreviewDialog({
                   <span className="font-semibold text-sm">
                     {srv.server_name}
                   </span>
-                  <Badge variant="outline" className={planOpBadgeClass(srv.op)}>
-                    {t(`tunnel.plan.actions.${srv.op}`, {
-                      defaultValue: srv.op,
-                    })}
-                  </Badge>
+                  {srv.validation_error ? (
+                    <Badge
+                      variant="destructive"
+                      data-testid={`frp-plan-skipped-badge-${srv.server_id}`}
+                    >
+                      {t("tunnel.plan.skippedBadge")}
+                    </Badge>
+                  ) : (
+                    <Badge
+                      variant="outline"
+                      className={planOpBadgeClass(srv.op)}
+                    >
+                      {t(`tunnel.plan.actions.${srv.op}`, {
+                        defaultValue: srv.op,
+                      })}
+                    </Badge>
+                  )}
                 </div>
 
                 {srv.validation_error && (

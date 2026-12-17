@@ -346,4 +346,25 @@ describe("IngressPage & route validation", () => {
     );
     expect(l2Banner.textContent).not.toMatch(/改写为 172|rewrite external IPs/);
   });
+
+  it("displays cert_load_error alert banner when ingress certificate loading fails", async () => {
+    vi.spyOn(m3aApi, "listIngressRoutes").mockResolvedValue({ items: [] });
+    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(m3aApi, "getIngressStatus").mockResolvedValue({
+      settings: {
+        direct_listen: ["[::]:8443"],
+        frp_listen: "",
+      },
+      listeners: [],
+      loaded_certs: 0,
+      cert_load_error: "decrypt private key failed: keyring locked",
+      route_count: 0,
+    });
+
+    renderIngress();
+    const banner = await screen.findByTestId("ingress-cert-load-error");
+    expect(banner.textContent).toContain(
+      "decrypt private key failed: keyring locked",
+    );
+  });
 });

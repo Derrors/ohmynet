@@ -18,6 +18,7 @@ import {
   type FRPServerDTO,
   type FRPVisitorDTO,
 } from "@/lib/tunnel-api";
+import { formatTunnelAPIError } from "./frp-dialog-shared";
 import { FRPPage } from "./frp-page";
 
 function mockAdminAuth() {
@@ -550,18 +551,54 @@ describe("FRPPage", () => {
       .spyOn(tunnelApi, "applyPlan")
       .mockRejectedValueOnce(
         new APIError("server changed since preview", 409, undefined, {
+          code: 409,
           reason: "plan_drifted",
         }),
       )
       .mockRejectedValueOnce(
-        new APIError("apply failed", 500, undefined, {
-          manual_actions: [{ reason: "Inspect running frpc for srv1" }],
+        new APIError("apply frp configuration changes failed", 500, undefined, {
+          code: 500,
+          error: "tunnel_apply_failed",
+          plan_id: "plan-2",
+          success: false,
+          servers_applied: 0,
+          manual_actions: [
+            {
+              change: {
+                module: "tunnel",
+                target: "frp_server:srv1",
+                op: "update",
+                reversible: true,
+              },
+              reason: "rollback of failed step failed: disk I/O error",
+            },
+          ],
           result: {
+            plan_id: "plan-2",
+            source: "tunnel",
+            success: false,
             steps: [
               {
-                target: "frp_server:srv1",
-                status: "rollback_failed",
+                change: {
+                  module: "tunnel",
+                  target: "frp_server:srv1",
+                  op: "update",
+                  reversible: true,
+                },
+                status: "revert_failed",
+                error: "reload failed",
                 rollback_error: "disk I/O error",
+              },
+            ],
+            manual_actions: [
+              {
+                change: {
+                  module: "tunnel",
+                  target: "frp_server:srv1",
+                  op: "update",
+                  reversible: true,
+                },
+                reason: "rollback of failed step failed: disk I/O error",
               },
             ],
           },
@@ -571,10 +608,16 @@ describe("FRPPage", () => {
     renderFRPPage();
     await screen.findByTestId("frp-pending-banner");
 
+    const listServersCallsBeforeApply = vi.mocked(tunnelApi.listServers).mock
+      .calls.length;
+
     fireEvent.click(screen.getByRole("button", { name: /预览并应用/ }));
     expect(
       await screen.findByTestId("frp-plan-validation-error-srv-bad"),
     ).toHaveTextContent(/exposure:e1/);
+    expect(
+      screen.getByTestId("frp-plan-skipped-badge-srv-bad"),
+    ).toHaveTextContent(/已跳过/);
 
     fireEvent.click(screen.getByRole("button", { name: /确认应用/ }));
     expect(await screen.findByTestId("plan-drifted-alert")).toHaveTextContent(
@@ -593,10 +636,22 @@ describe("FRPPage", () => {
       await screen.findByText(/应用失败且存在需要人工介入处理的事项/),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/Inspect running frpc for srv1/),
+      screen.getByText(/步骤 frp_server:srv1 自动回滚失败：disk I\/O error/),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/步骤 frp_server:srv1 自动回滚失败：disk I\/O error/),
+      screen.queryByText(/rollback of failed step failed/),
+    ).not.toBeInTheDocument();
+    // 500 失败后必须刷新服务端列表并禁止复用已消耗的 plan_id 再次点击「确认应用」
+    await waitFor(() => {
+      expect(
+        vi.mocked(tunnelApi.listServers).mock.calls.length,
+      ).toBeGreaterThan(listServersCallsBeforeApply);
+    });
+    expect(
+      screen.queryByRole("button", { name: /确认应用/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /重新预览/ }),
     ).toBeInTheDocument();
   });
 
@@ -947,7 +1002,9 @@ describe("FRPPage", () => {
           id: "snap-1",
           target: "frp_server:srv1",
           content_hash: "abcdef0123456789",
-          created_by: "admin",
+          created_by: "u1234567890abcd",
+          actor_kind: "admin",
+          actor_label: "Alice Admin",
           applied_at: "2026-12-16T01:00:00Z",
           note: "raw english note that should not appear",
           action: "applied",
@@ -956,14 +1013,30 @@ describe("FRPPage", () => {
           proxy_count: 1,
           visitor_count: 0,
         },
+        {
+          id: "snap-2",
+          target: "frp_server:srv1",
+          content_hash: "1122334455667788",
+          created_by: "u99988877766655",
+          actor_kind: "deleted_user",
+          note: "historical baseline",
+          action: "baseline",
+          created: "2026-12-15T01:00:00Z",
+          server_name: "edge-frps",
+          proxy_count: 0,
+          visitor_count: 0,
+        },
       ],
     });
     const rollbackSpy = vi
       .spyOn(tunnelApi, "rollbackServerSnapshot")
       .mockRejectedValueOnce(
         new APIError("raw backend conflict message", 409, undefined, {
+          code: 409,
           reason: "owner_conflict",
-          resource: "web-shared",
+          resource: "frp_proxy",
+          conflict_name: "web-shared",
+          conflict_field: "name",
           conflict_owner: "exposure:exp-9",
           conflict_id: "pxy-9",
         }),
@@ -983,13 +1056,19 @@ describe("FRPPage", () => {
     fireEvent.click(snapTab);
 
     expect(await screen.findByText("发布快照")).toBeInTheDocument();
-    expect(screen.getByText("管理员")).toBeInTheDocument();
+    expect(screen.getByText(/Alice Admin/)).toBeInTheDocument();
+    expect(screen.getByText(/已删除用户/)).toBeInTheDocument();
+    expect(screen.queryByText(/u1234567890abcd/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/u99988877766655/)).not.toBeInTheDocument();
     expect(
       screen.queryByText("raw english note that should not appear"),
     ).not.toBeInTheDocument();
 
-    // 首次回滚触发 409 owner_conflict -> toast 应为本地化结构化提示而非后端英文原文
-    fireEvent.click(screen.getByRole("button", { name: /回滚至此快照/ }));
+    // 首次回滚触发 409 owner_conflict -> toast 应使用快照回滚专属文案并展示具体冲突名而非 frp_proxy
+    const rowRollbackBtns = screen.getAllByRole("button", {
+      name: /回滚至此快照/,
+    });
+    fireEvent.click(rowRollbackBtns[0]);
     expect(await screen.findByText(/确认载入快照配置/)).toBeInTheDocument();
     let confirmBtns = screen.getAllByRole("button", { name: /回滚至此快照/ });
     fireEvent.click(confirmBtns[confirmBtns.length - 1]);
@@ -1003,17 +1082,418 @@ describe("FRPPage", () => {
     expect(toastErrorSpy).toHaveBeenCalledWith(
       expect.stringContaining("exposure:exp-9"),
     );
+    expect(toastErrorSpy).toHaveBeenCalledWith(
+      expect.stringContaining("快照"),
+    );
+    expect(toastErrorSpy).not.toHaveBeenCalledWith(
+      expect.stringContaining("frp_proxy"),
+    );
+    expect(toastErrorSpy).not.toHaveBeenCalledWith(
+      expect.stringContaining("请修改名称"),
+    );
     expect(toastErrorSpy).not.toHaveBeenCalledWith(
       "raw backend conflict message",
     );
 
-    // 二次回滚成功（先重新点击表格回滚按钮打开确认对话框）
-    fireEvent.click(screen.getByRole("button", { name: /回滚至此快照/ }));
+    // 二次回滚成功
+    fireEvent.click(screen.getAllByRole("button", { name: /回滚至此快照/ })[0]);
     expect(await screen.findByText(/确认载入快照配置/)).toBeInTheDocument();
     confirmBtns = screen.getAllByRole("button", { name: /回滚至此快照/ });
     fireEvent.click(confirmBtns[confirmBtns.length - 1]);
     await waitFor(() => {
       expect(rollbackSpy).toHaveBeenCalledTimes(2);
     });
+  });
+
+  it("disables single pending-delete child rows, keeps start enabled for draft unsupported protocol, and prunes batch selection when server becomes pending-delete", async () => {
+    mockAdminAuth();
+    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
+      total_instances: 1,
+      managed_instances: 1,
+      unmanaged_instances: 0,
+      pending_instances: 0,
+      has_any_pending_changes: false,
+      instances: [],
+    });
+    const baseServer: FRPServerDTO = {
+      id: "srv1",
+      name: "edge-frps",
+      server_addr: "frps.example.test",
+      server_port: 7000,
+      user: "",
+      auth_method: "none",
+      auth_secret: "",
+      auth_config: {},
+      transport: { protocol: "kcp", tls: { enable: false } },
+      log_config: { level: "info", max_days: 3 },
+      metadatas: {},
+      tls_client_key: "",
+      tls_client_cert: "",
+      tls_trusted_ca: "",
+      tls_insecure_skip_verify: false,
+      tls_unverified: false,
+      description: "",
+      enabled: false,
+      published_enabled: true,
+      auto_start: false,
+      status: "stopped",
+      last_error: "",
+      resolved_ips: ["198.51.100.10"],
+      resolved_at: "2026-12-16T00:00:00Z",
+      bound_local_ip: "192.0.2.10",
+      proxy_count: 2,
+      online_proxy_count: 0,
+      visitor_count: 2,
+      published: true,
+      pending_action: "",
+      pending_changes_count: 2,
+      unsupported_reason: 'transport.protocol "kcp" is disabled at runtime',
+      published_unsupported_reason: "",
+      created: "2026-12-16T00:00:00Z",
+      updated: "2026-12-16T00:00:00Z",
+    };
+    const listServersSpy = vi
+      .spyOn(tunnelApi, "listServers")
+      .mockResolvedValue({
+        pending_changes_count: 2,
+        items: [baseServer],
+      });
+    vi.spyOn(tunnelApi, "listProxies").mockResolvedValue({
+      items: [
+        {
+          id: "px-ok",
+          server: "srv1",
+          name: "proxy-active",
+          proxy_type: "tcp",
+          local_ip: "127.0.0.1",
+          local_port: 8080,
+          remote_port: 18080,
+          subdomain: "",
+          custom_domains: [],
+          allow_users: [],
+          transport: {},
+          plugin: {},
+          health_check: {},
+          options: {},
+          secret_key: "",
+          http_password: "",
+          plugin_password: "",
+          plugin_tls_key: "",
+          description: "",
+          owned_by: "",
+          enabled: true,
+          boot_status: "offline",
+          last_error: "",
+          published: true,
+          pending_action: "",
+          created: "2026-12-16T00:00:00Z",
+          updated: "2026-12-16T00:00:00Z",
+        },
+        {
+          id: "px-del",
+          server: "srv1",
+          name: "proxy-removing",
+          proxy_type: "tcp",
+          local_ip: "127.0.0.1",
+          local_port: 8081,
+          remote_port: 18081,
+          subdomain: "",
+          custom_domains: [],
+          allow_users: [],
+          transport: {},
+          plugin: {},
+          health_check: {},
+          options: {},
+          secret_key: "",
+          http_password: "",
+          plugin_password: "",
+          plugin_tls_key: "",
+          description: "",
+          owned_by: "",
+          enabled: true,
+          boot_status: "offline",
+          last_error: "",
+          published: true,
+          pending_action: "delete",
+          created: "2026-12-16T00:00:00Z",
+          updated: "2026-12-16T00:00:00Z",
+        },
+      ],
+    });
+    vi.spyOn(tunnelApi, "listVisitors").mockResolvedValue({
+      items: [
+        {
+          id: "vis-ok",
+          server: "srv1",
+          name: "visitor-active",
+          visitor_type: "stcp",
+          server_name: "remote-a",
+          server_user: "",
+          secret_key: "sec-1",
+          bind_addr: "127.0.0.1",
+          bind_port: 16000,
+          keep_tunnel_open: false,
+          fallback_to: "",
+          fallback_timeout_ms: 0,
+          transport: {},
+          description: "",
+          enabled: true,
+          published: true,
+          pending_action: "",
+          created: "2026-12-16T00:00:00Z",
+          updated: "2026-12-16T00:00:00Z",
+        },
+        {
+          id: "vis-del",
+          server: "srv1",
+          name: "visitor-removing",
+          visitor_type: "stcp",
+          server_name: "remote-b",
+          server_user: "",
+          secret_key: "sec-1",
+          bind_addr: "127.0.0.1",
+          bind_port: 16001,
+          keep_tunnel_open: false,
+          fallback_to: "",
+          fallback_timeout_ms: 0,
+          transport: {},
+          description: "",
+          enabled: true,
+          published: true,
+          pending_action: "delete",
+          created: "2026-12-16T00:00:00Z",
+          updated: "2026-12-16T00:00:00Z",
+        },
+      ],
+    });
+    vi.spyOn(tunnelApi, "listServerSnapshots").mockResolvedValue({ items: [] });
+    vi.spyOn(tunnelApi, "deleteServer").mockResolvedValue({
+      deleted: true,
+      pending_delete: true,
+    } as never);
+
+    renderFRPPage();
+    await screen.findByText("proxy-removing");
+
+    // 1. 已发布 tcp 服务器仅草稿含 kcp，启动按钮必须保持可用（依据 published_unsupported_reason）
+    const startBtn = screen.getByTitle("启动");
+    expect(startBtn).not.toBeDisabled();
+
+    // 2. 正常服务器下，单条 pending_action="delete" 的代理行：勾选/编辑/删除按钮均禁用，正常兄弟行可用
+    const activeProxyCheckbox = screen.getByLabelText("proxy-active");
+    const delProxyCheckbox = screen.getByLabelText("proxy-removing");
+    expect(activeProxyCheckbox).not.toBeDisabled();
+    expect(delProxyCheckbox).toBeDisabled();
+
+    const delProxyRow = delProxyCheckbox.closest("tr")!;
+    const delProxyButtons = Array.from(delProxyRow.querySelectorAll("button"));
+    expect(delProxyButtons.length).toBeGreaterThanOrEqual(2);
+    for (const btn of delProxyButtons) {
+      expect(btn).toBeDisabled();
+    }
+    const activeProxyRow = activeProxyCheckbox.closest("tr")!;
+    const activeProxyButtons = Array.from(
+      activeProxyRow.querySelectorAll("button"),
+    );
+    expect(activeProxyButtons.every((b) => !b.disabled)).toBe(true);
+
+    // 勾选 proxy-active 后批量启停按钮出现；随后将服务器标记待删除，批量选择必须自动清空（不再可点击）
+    fireEvent.click(activeProxyCheckbox);
+    expect(
+      screen.getByRole("button", { name: /批量启用 \(1\)/ }),
+    ).toBeInTheDocument();
+
+    listServersSpy.mockResolvedValue({
+      pending_changes_count: 3,
+      items: [{ ...baseServer, pending_action: "delete" }],
+    });
+    fireEvent.click(screen.getAllByTitle("删除")[0]);
+    const confirmDeleteServerBtns = await screen.findAllByRole("button", {
+      name: /^删除$/,
+    });
+    fireEvent.click(
+      confirmDeleteServerBtns[confirmDeleteServerBtns.length - 1],
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: /批量启用/ }),
+      ).not.toBeInTheDocument();
+    });
+
+    // 3. 切到访问者 tab 验证单条 pending_action="delete" 访问者行（勾选/编辑/删除）同样禁用
+    listServersSpy.mockResolvedValue({
+      pending_changes_count: 2,
+      items: [baseServer],
+    });
+    const visTab = screen.getByRole("tab", { name: /访问者/ });
+    fireEvent.mouseDown(visTab);
+    fireEvent.click(visTab);
+    const delVisCheckbox = await screen.findByLabelText("visitor-removing");
+    expect(delVisCheckbox).toBeDisabled();
+    const delVisRow = delVisCheckbox.closest("tr")!;
+    const delVisButtons = Array.from(delVisRow.querySelectorAll("button"));
+    expect(delVisButtons.length).toBeGreaterThanOrEqual(2);
+    for (const btn of delVisButtons) {
+      expect(btn).toBeDisabled();
+    }
+  });
+
+  it("formats structured validation conflicts and routes VisitorFormDialog errors through formatTunnelAPIError", async () => {
+    await i18n.changeLanguage("zh");
+    const t = i18n.t.bind(i18n);
+
+    expect(
+      formatTunnelAPIError(
+        new APIError("Remote tcp port 8080 is already used by proxy \"web\".", 409, undefined, {
+          code: 409,
+          field: "remote_port",
+          reason: "validation_port_conflict",
+          params: { name: "web" },
+        }),
+        t,
+      ),
+    ).toContain("远程端口已被代理「web」占用");
+
+    expect(
+      formatTunnelAPIError(
+        new APIError("Subdomain \"app\" is already used by proxy \"web\".", 409, undefined, {
+          code: 409,
+          field: "subdomain",
+          reason: "validation_domain_conflict",
+          params: { name: "web" },
+        }),
+        t,
+      ),
+    ).toContain("子域名已被代理「web」占用");
+
+    expect(
+      formatTunnelAPIError(
+        new APIError("Domain \"app.example.com\" is already used by proxy \"web\".", 409, undefined, {
+          code: 409,
+          field: "custom_domains",
+          reason: "validation_domain_conflict",
+          params: { name: "web" },
+        }),
+        t,
+      ),
+    ).toContain("自定义域名已被代理「web」占用");
+
+    expect(
+      formatTunnelAPIError(
+        new APIError("Local port 6000 is already used by visitor \"vis-a\".", 409, undefined, {
+          code: 409,
+          field: "bind_port",
+          reason: "validation_bind_conflict",
+          params: { name: "vis-a" },
+        }),
+        t,
+      ),
+    ).toContain("本地监听端口已被访问者「vis-a」占用");
+
+    // 验证编辑冲突场景下 owner_conflict 展示具体冲突名（不展示 frp_proxy）
+    const editOwnerMsg = formatTunnelAPIError(
+      new APIError("raw", 409, undefined, {
+        code: 409,
+        reason: "owner_conflict",
+        resource: "frp_proxy",
+        conflict_name: "app.example.com",
+        conflict_field: "custom_domains",
+        conflict_owner: "exposure:exp-2",
+        conflict_id: "pxy-2",
+      }),
+      t,
+    );
+    expect(editOwnerMsg).toContain("app.example.com");
+    expect(editOwnerMsg).toContain("exposure:exp-2");
+    expect(editOwnerMsg).not.toContain("frp_proxy");
+
+    // 端到端验证 VisitorFormDialog 保存遇 409 validation_bind_conflict 时渲染本地化文案而非后端英文原文
+    mockAdminAuth();
+    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
+      total_instances: 1,
+      managed_instances: 1,
+      unmanaged_instances: 0,
+      pending_instances: 0,
+      has_any_pending_changes: false,
+      instances: [],
+    });
+    vi.spyOn(tunnelApi, "listServers").mockResolvedValue({
+      pending_changes_count: 0,
+      items: [
+        {
+          id: "srv1",
+          name: "edge-frps",
+          server_addr: "frps.example.test",
+          server_port: 7000,
+          user: "",
+          auth_method: "none",
+          auth_secret: "",
+          auth_config: {},
+          transport: { protocol: "tcp", tls: { enable: false } },
+          log_config: { level: "info", max_days: 3 },
+          metadatas: {},
+          tls_client_key: "",
+          tls_client_cert: "",
+          tls_trusted_ca: "",
+          tls_insecure_skip_verify: false,
+          tls_unverified: false,
+          description: "",
+          enabled: true,
+          published_enabled: true,
+          auto_start: false,
+          status: "stopped",
+          last_error: "",
+          resolved_ips: [],
+          resolved_at: "",
+          bound_local_ip: "",
+          proxy_count: 0,
+          online_proxy_count: 0,
+          visitor_count: 0,
+          published: true,
+          pending_action: "",
+          pending_changes_count: 0,
+          created: "2026-12-16T00:00:00Z",
+          updated: "2026-12-16T00:00:00Z",
+        },
+      ],
+    });
+    vi.spyOn(tunnelApi, "listProxies").mockResolvedValue({ items: [] });
+    vi.spyOn(tunnelApi, "listVisitors").mockResolvedValue({ items: [] });
+    vi.spyOn(tunnelApi, "listServerSnapshots").mockResolvedValue({ items: [] });
+    vi.spyOn(tunnelApi, "createVisitor").mockRejectedValueOnce(
+      new APIError(
+        'Local port 6000 is already used by visitor "vis-existing".',
+        409,
+        undefined,
+        {
+          code: 409,
+          field: "bind_port",
+          reason: "validation_bind_conflict",
+          params: { name: "vis-existing" },
+        },
+      ),
+    );
+
+    renderFRPPage();
+    await screen.findByText("edge-frps");
+
+    const visTab = screen.getByRole("tab", { name: /访问者/ });
+    fireEvent.mouseDown(visTab);
+    fireEvent.click(visTab);
+    fireEvent.click(await screen.findByRole("button", { name: /新增访问者/ }));
+
+    fireEvent.change(await screen.findByLabelText("名称"), {
+      target: { value: "vis-new" },
+    });
+    fireEvent.change(screen.getByLabelText(/目标代理名/), {
+      target: { value: "remote-svc" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
+
+    expect(
+      await screen.findByText(/本地监听端口已被访问者「vis-existing」占用/),
+    ).toBeInTheDocument();
   });
 });

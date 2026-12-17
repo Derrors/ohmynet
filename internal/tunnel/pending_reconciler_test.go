@@ -54,16 +54,30 @@ func waitCondition(t *testing.T, timeout time.Duration, desc string, cond func()
 func setupLoopbackTunnelService(t *testing.T, env *tunnelTestEnv, agentProv tunnel.AgentProvider) *tunnel.Service {
 	t.Helper()
 	svc, err := tunnel.NewService(tunnel.ServiceConfig{
-		App:                 env.app,
-		DataRootDir:         env.dataRoot,
-		NetMgr:              env.netMgr,
-		Secrets:             env.secretSvc,
-		Snapshots:           env.snapshotSvc,
-		MihomoManaged:       env.managedSvc,
-		AgentProvider:       agentProv,
-		Reconciler:          reconcile.NewExecutor(env.auditSvc),
-		Audit:               env.auditSvc,
-		UserLookup:          func(string) (string, bool, error) { return "", true, nil },
+		App:           env.app,
+		DataRootDir:   env.dataRoot,
+		NetMgr:        env.netMgr,
+		Secrets:       env.secretSvc,
+		Snapshots:     env.snapshotSvc,
+		MihomoManaged: env.managedSvc,
+		AgentProvider: agentProv,
+		Reconciler:    reconcile.NewExecutor(env.auditSvc),
+		Audit:         env.auditSvc,
+		UserLookup:    func(string) (string, bool, error) { return "", true, nil },
+		ActorDisplayLookup: func(userID string) (string, string, bool, error) {
+			if env.authSvc == nil {
+				return "", "", false, nil
+			}
+			info, found, err := env.authSvc.LookupUserInfo(userID)
+			if err != nil || !found {
+				return "", "", found, err
+			}
+			label := strings.TrimSpace(info.Name)
+			if label == "" {
+				label = strings.TrimSpace(info.Email)
+			}
+			return label, info.Role, true, nil
+		},
 		ResolveTimeout:      2 * time.Second,
 		ResolveInterval:     time.Hour,
 		StartupStableWindow: 50 * time.Millisecond,

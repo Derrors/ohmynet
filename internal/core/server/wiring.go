@@ -238,7 +238,18 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		Reconciler:    reconciler,
 		Audit:         auditSvc,
 		UserLookup:    authSvc.LookupUserTokenKey,
-		Logger:        logger,
+		ActorDisplayLookup: func(userID string) (string, string, bool, error) {
+			info, found, err := authSvc.LookupUserInfo(userID)
+			if err != nil || !found {
+				return "", "", found, err
+			}
+			label := strings.TrimSpace(info.Name)
+			if label == "" {
+				label = strings.TrimSpace(info.Email)
+			}
+			return label, info.Role, true, nil
+		},
+		Logger: logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init tunnel service: %w", err)

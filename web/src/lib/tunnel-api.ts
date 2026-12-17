@@ -97,6 +97,7 @@ export interface FRPServerDTO {
   pending_action?: FRPPendingAction;
   pending_changes_count?: number;
   unsupported_reason?: string;
+  published_unsupported_reason?: string;
   created: string;
   updated: string;
 }
@@ -361,15 +362,32 @@ export interface FRPTunnelPlanPreview {
   warnings?: string[];
 }
 
+export interface FRPTunnelPlanStepChange {
+  module: string;
+  target: string;
+  op: string;
+  reversible?: boolean;
+}
+
 export interface FRPTunnelPlanStepResult {
-  target?: string;
-  status?: string;
+  change?: FRPTunnelPlanStepChange;
+  status:
+    | "applied"
+    | "failed"
+    | "reverted"
+    | "revert_failed"
+    | "skipped"
+    | string;
   error?: string;
+  error_code?: string;
+  error_params?: Record<string, string | number>;
   rollback_error?: string;
+  warnings?: string[];
   warning_codes?: WarningItem[];
 }
 
 export interface FRPTunnelManualAction {
+  change?: FRPTunnelPlanStepChange;
   reason: string;
   code?: string;
   params?: Record<string, string | number>;
@@ -382,6 +400,9 @@ export interface FRPTunnelPlanApplyResponse {
   snapshot_ids?: Record<string, string>;
   manual_actions?: FRPTunnelManualAction[];
   result?: {
+    plan_id?: string;
+    source?: string;
+    success?: boolean;
     steps?: FRPTunnelPlanStepResult[];
     manual_actions?: FRPTunnelManualAction[];
   };
@@ -399,6 +420,8 @@ export interface FRPServerSnapshotSummary {
   content_hash: string;
   parent?: string;
   created_by?: string;
+  actor_kind?: "system" | "admin" | "user" | "deleted_user" | "unknown" | string;
+  actor_label?: string;
   applied_at?: string;
   note?: string;
   action?: "baseline" | "applied" | "deleted";

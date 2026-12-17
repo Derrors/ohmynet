@@ -1787,6 +1787,7 @@
     "updatedEffectiveNextIssueToast": "证书配置已更新，将在下次签发时生效",
     "effectiveOnNextIssueTitle": "配置已保存，将在下次签发时生效",
     "effectiveOnNextIssueBody": "证书（{{domains}}）的域名、密钥算法或账户变更将在下次签发时生效；在重新签发前，已生效的旧证书将继续服务其原覆盖域名。",
+    "operationWarningsTitle": "证书操作已完成，但存在附加告警",
     "reissueNow": "立即重新签发",
     "dismiss": "关闭",
     "deletedToast": "证书已删除",
@@ -1872,7 +1873,9 @@
     "lanOnlyHostNetworkNotice": "提示：仅局域网 (lan_only) 与设备订阅 /sub 共用局域网直连判定（拒绝回环、本机地址、虚拟网卡前缀、容器上联默认网关及 frp 监听）。容器化部署请使用 network_mode: host 或原生安装；在 Docker 桥接网络中，同一桥接网络内的其他容器会被当作局域网对端放行。",
     "fallbackUplinkWarningTitle": "容器 / LXC 网络命名空间告警（lan_only 边界提示）",
     "fallbackUplinkWarningVeth": "检测到当前运行在容器或 LXC 独立网络命名空间中，出口已回退至 {{kind}} 上联口（{{iface}}）。经默认网关转发进入的请求（如 docker-proxy 或宿主机反向代理）会被 lan_only 拒绝，但同一桥接网络中的其他容器在拓扑上无法与局域网设备区分，会被当作局域网对端放行；当 LXC 桥接到局域网时，同网桥上的局域网设备和其他容器都会被放行。如需可靠使用 lan_only，请改用 network_mode: host 或原生安装。",
-    "fallbackUplinkWarningL2Virtual": "检测到当前运行在容器或 LXC 独立网络命名空间中，出口已回退至 {{kind}} 上联口（{{iface}}）。虽然 {{kind}} 会保留对端原始源 IP、不会改写源地址，但当前命名空间内看不到宿主机网卡与网桥拓扑：同网段对端仅按当前命名空间拓扑判定，且该上联口的默认网关地址会被 lan_only 拒绝。如需完整宿主机拓扑判定，请使用 network_mode: host 或原生安装。"
+    "fallbackUplinkWarningL2Virtual": "检测到当前运行在容器或 LXC 独立网络命名空间中，出口已回退至 {{kind}} 上联口（{{iface}}）。虽然 {{kind}} 会保留对端原始源 IP、不会改写源地址，但当前命名空间内看不到宿主机网卡与网桥拓扑：同网段对端仅按当前命名空间拓扑判定，且该上联口的默认网关地址会被 lan_only 拒绝。如需完整宿主机拓扑判定，请使用 network_mode: host 或原生安装。",
+    "certLoadErrorTitle": "TLS 证书加载失败",
+    "certLoadErrorHint": "后台将自动退避重试，直至证书重新加载成功。当前错误：{{error}}"
   },
   "m3aWarnings": {
     "mihomo": {
@@ -1902,7 +1905,7 @@
     "acme": {
       "le_production_rate_limit": "正在使用 Let's Encrypt 正式环境（Production），请留意每周 50 张/注册域与每日 5 次重复证书速率限制；测试建议优先使用 Staging 或 Pebble。",
       "export_root_not_set": "证书配置了导出目录「{{export_dir}}」，但服务端尚未设置环境变量 {{env_var}}，签发后不会写入导出文件。",
-      "ingress_reload_failed": "证书已入库，但通知入口热更新失败：{{error}}",
+      "ingress_reload_failed": "证书变更已保存，但通知入口热更新失败：{{error}}",
       "export_failed": "证书已入库，但导出到目录「{{export_dir}}」失败：{{error}}"
     },
     "reconcile": {
@@ -2123,6 +2126,16 @@
     "errors": {
       "ownerConflict": "资源「{{resource}}」与受管所有者「{{owner}}」冲突，请修改名称、端口或域名后重试。",
       "ownerConflictWithId": "资源「{{resource}}」与受管所有者「{{owner}}」（ID: {{conflictId}}）冲突，请修改名称、端口或域名后重试。",
+      "rollbackOwnerConflict": "快照中的资源「{{resource}}」与现有受管所有者「{{owner}}」冲突，无法载入此快照；请先调整或移除对应的受管暴露项，或选择其他快照。",
+      "rollbackOwnerConflictWithId": "快照中的资源「{{resource}}」与现有受管所有者「{{owner}}」（ID: {{conflictId}}）冲突，无法载入此快照；请先调整或移除对应的受管暴露项，或选择其他快照。",
+      "validationPortConflict": "远程端口已被代理「{{name}}」占用，请更换端口或调整负载均衡配置。",
+      "validationPortConflictGeneric": "远程端口已被同服务器下的其他启用代理占用，请更换端口后重试。",
+      "validationSubdomainConflict": "子域名已被代理「{{name}}」占用，请修改子域名后重试。",
+      "validationSubdomainConflictGeneric": "子域名已被同服务器下的其他启用代理占用，请修改子域名后重试。",
+      "validationDomainConflict": "自定义域名已被代理「{{name}}」占用，请修改域名后重试。",
+      "validationDomainConflictGeneric": "自定义域名已被同服务器下的其他启用代理占用，请修改域名后重试。",
+      "validationBindConflict": "本地监听端口已被访问者「{{name}}」占用，请修改绑定地址或端口后重试。",
+      "validationBindConflictGeneric": "本地监听端口已被其他已启用访问者占用，请修改绑定地址或端口后重试。",
       "planExpired": "变更计划已过期，请重新预览后再应用。"
     },
     "plan": {
@@ -2130,8 +2143,11 @@
       "description": "确认下方逐项差异后再应用到运行中的 frpc 实例；应用失败将自动回滚至变更前状态。",
       "driftedTitle": "配置已在预览后发生变化",
       "driftedBody": "待发布的期望配置或已发布状态与本次预览不一致，请重新预览确认最新差异后再应用。",
+      "invalidatedTitle": "当前变更计划已失效",
+      "invalidatedBody": "本次应用失败后原计划已被消耗，列表状态已自动刷新；请重新预览确认最新差异后再应用。",
       "manualActionTitle": "应用失败且存在需要人工介入处理的事项",
       "stepRollbackFailed": "步骤 {{target}} 自动回滚失败：{{error}}",
+      "skippedBadge": "已跳过（校验失败）",
       "validationErrorTitle": "该服务器配置校验未通过（本次计划已跳过，不影响其他合法服务器）",
       "repreview": "重新预览",
       "confirmApply": "确认应用",
@@ -2167,8 +2183,10 @@
       },
       "actors": {
         "admin": "管理员",
+        "adminNamed": "管理员（{{name}}）",
         "system": "系统（{{module}}）",
-        "user": "用户 {{id}}"
+        "deletedUser": "已删除用户",
+        "unknown": "未知操作者"
       },
       "counts": "{{proxies}} 代理 / {{visitors}} 访问者",
       "deletedMarker": "删除快照",

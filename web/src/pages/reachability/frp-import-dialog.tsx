@@ -8,7 +8,6 @@ import {
   Loader2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError } from "@/lib/api";
 import {
   tunnelApi,
   type FRPImportConflictMode,
@@ -34,6 +33,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  formatTunnelAPIError,
   textareaClass,
 } from "./frp-dialog-shared";
 
@@ -83,7 +83,7 @@ export function ImportPoduxDialog({
       setErrorMsg("");
     },
     onError: (err) => {
-      setErrorMsg(err instanceof APIError ? err.message : String(err));
+      setErrorMsg(formatTunnelAPIError(err, t));
     },
   });
 
@@ -109,7 +109,7 @@ export function ImportPoduxDialog({
       onOpenChange(false);
     },
     onError: (err) => {
-      setErrorMsg(err instanceof APIError ? err.message : String(err));
+      setErrorMsg(formatTunnelAPIError(err, t));
     },
   });
 

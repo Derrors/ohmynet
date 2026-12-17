@@ -100,17 +100,21 @@ func (s *Service) ListServerSnapshots(ctx context.Context, serverID string) ([]S
 	if err != nil {
 		return nil, err
 	}
+	actorCache := make(map[string][2]string)
 	out := make([]ServerSnapshotSummary, 0, len(snaps))
 	for _, sn := range snaps {
 		if sn.Module != ModuleName {
 			continue
 		}
+		actorKind, actorLabel := s.resolveSnapshotActor(sn.CreatedBy, actorCache)
 		summary := ServerSnapshotSummary{
 			ID:          sn.ID,
 			Target:      sn.Target,
 			ContentHash: sn.ContentHash,
 			Parent:      sn.Parent,
 			CreatedBy:   sn.CreatedBy,
+			ActorKind:   actorKind,
+			ActorLabel:  actorLabel,
 			Note:        sn.Note,
 			Action:      "baseline",
 			Created:     sn.Created.UTC().Format(time.RFC3339),
@@ -133,6 +137,49 @@ func (s *Service) ListServerSnapshots(ctx context.Context, serverID string) ([]S
 		out = append(out, summary)
 	}
 	return out, nil
+}
+
+// resolveSnapshotActor 将快照 created_by 解析为结构化操作者类型与可读展示名，绝不向前端暴露裸用户记录 ID。
+func (s *Service) resolveSnapshotActor(createdBy string, cache map[string][2]string) (string, string) {
+	raw := strings.TrimSpace(createdBy)
+	if raw == "" || raw == "anonymous" {
+		return "unknown", ""
+	}
+	if cached, ok := cache[raw]; ok {
+		return cached[0], cached[1]
+	}
+	var kind, label string
+	switch {
+	case strings.HasPrefix(raw, "system:"):
+		kind = "system"
+		label = strings.TrimSpace(strings.TrimPrefix(raw, "system:"))
+		if label == "" {
+			label = ModuleName
+		}
+	case raw == "admin":
+		kind = "admin"
+	default:
+		if s.actorDisplayLookup != nil {
+			disp, role, found, err := s.actorDisplayLookup(raw)
+			if err != nil {
+				s.logger.Warn("lookup snapshot actor display failed", "error", err)
+				kind = "unknown"
+			} else if !found {
+				kind = "deleted_user"
+			} else {
+				if strings.EqualFold(strings.TrimSpace(role), "admin") {
+					kind = "admin"
+				} else {
+					kind = "user"
+				}
+				label = strings.TrimSpace(disp)
+			}
+		} else {
+			kind = "unknown"
+		}
+	}
+	cache[raw] = [2]string{kind, label}
+	return kind, label
 }
 
 // checkSnapshotSecretsExist 校验快照中所有仍需使用的密钥在密钥库中均存在；
@@ -341,6 +388,8 @@ func (s *Service) RollbackServerFromSnapshot(ctx context.Context, actor, ip, ser
 					ConflictID:    op.Id,
 					ConflictOwner: owner,
 					Resource:      "frp_proxy",
+					ConflictName:  sp.Config.Name,
+					ConflictField: "name",
 					Detail:        fmt.Sprintf("snapshot proxy %q conflicts with existing owned proxy %q (owned by %s)", sp.Config.Name, op.GetString("name"), owner),
 				}
 			}
@@ -352,6 +401,8 @@ func (s *Service) RollbackServerFromSnapshot(ctx context.Context, actor, ip, ser
 							ConflictID:    op.Id,
 							ConflictOwner: owner,
 							Resource:      "frp_proxy",
+							ConflictName:  d,
+							ConflictField: "custom_domains",
 							Detail:        fmt.Sprintf("snapshot proxy %q domain %q conflicts with existing owned proxy %q (owned by %s)", sp.Config.Name, d, op.GetString("name"), owner),
 						}
 					}

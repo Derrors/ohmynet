@@ -180,5 +180,8 @@ describe("MihomoSettingsPage controller_url_needs_resave notice (M4b B1)", () =>
         queryKey: ["proxy", "status", "inst-clean"],
       }),
     );
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["proxy", "imports", "inst-clean"],
+    });
   });
 });

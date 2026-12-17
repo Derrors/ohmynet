@@ -691,14 +691,21 @@ func (s *Service) writeTunnelError(e *core.RequestEvent, err error) error {
 
 	var ownerConflict *OwnerConflictError
 	if errors.As(err, &ownerConflict) {
-		return e.JSON(http.StatusConflict, map[string]any{
+		payload := map[string]any{
 			"code":           http.StatusConflict,
 			"reason":         "owner_conflict",
 			"message":        ownerConflict.Detail,
 			"conflict_id":    ownerConflict.ConflictID,
 			"conflict_owner": ownerConflict.ConflictOwner,
 			"resource":       ownerConflict.Resource,
-		})
+		}
+		if ownerConflict.ConflictName != "" {
+			payload["conflict_name"] = ownerConflict.ConflictName
+		}
+		if ownerConflict.ConflictField != "" {
+			payload["conflict_field"] = ownerConflict.ConflictField
+		}
+		return e.JSON(http.StatusConflict, payload)
 	}
 
 	switch {

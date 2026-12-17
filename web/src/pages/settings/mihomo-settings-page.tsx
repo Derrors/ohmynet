@@ -228,6 +228,9 @@ export function MihomoSettingsPage() {
       void queryClient.invalidateQueries({
         queryKey: ["proxy", "status", variables.id],
       });
+      void queryClient.invalidateQueries({
+        queryKey: ["proxy", "imports", variables.id],
+      });
       toast.success(t("settings.mihomo.updatedToast"));
       setDialogOpen(false);
     },
@@ -246,6 +249,9 @@ export function MihomoSettingsPage() {
       void queryClient.invalidateQueries({ queryKey: ["traffic", "status"] });
       void queryClient.invalidateQueries({
         queryKey: ["proxy", "status", variables.id],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["proxy", "imports", variables.id],
       });
       toast.success(t("settings.mihomo.deletedToast"));
       setDeleting(null);

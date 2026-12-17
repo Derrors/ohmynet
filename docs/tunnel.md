@@ -57,8 +57,8 @@
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /api/tunnel/servers` | 列出所有 frp 服务器，返回 `items`（含 `published`、`pending_action`、`pending_changes_count`）与全局 `pending_changes_count` |
-| `GET /api/tunnel/servers/{id}` | 获取单个服务器详情 |
+| `GET /api/tunnel/servers` | 列出所有 frp 服务器，返回 `items`（含 `published`、`published_enabled`、`published_unsupported_reason`、`pending_action`、`pending_changes_count`、`unsupported_reason`）与全局 `pending_changes_count` |
+| `GET /api/tunnel/servers/{id}` | 获取单个服务器详情（字段同上，区分期望态 `enabled`/`unsupported_reason` 与已发布态 `published_enabled`/`published_unsupported_reason`） |
 | `POST /api/tunnel/servers` | 创建服务器期望配置（待发布） |
 | `PUT /api/tunnel/servers/{id}` | 更新服务器期望配置（待发布） |
 | `DELETE /api/tunnel/servers/{id}` | 未发布服务器立即删除；已发布服务器标记 `pending_delete` |
@@ -71,5 +71,5 @@
 | `POST /api/tunnel/plans/preview` | 预览全部（或通过 `?server_id=...` 查询参数 / 请求体 `{"server_id": "..."}` 指定单台）服务器的待发布变更并缓存 Plan；请求体非法、含未知字段或与查询参数 `server_id` 冲突时返回 `400` |
 | `POST /api/tunnel/plans/{id}/apply` | 应用指定 Plan；指纹漂移返回 `409`（`reason: "plan_drifted"`），过期返回 `409`（`reason: "plan_expired"`），跨操作者返回 `403`；执行失败时返回 `500` 并附带脱敏后的结构化 `result` 与 `manual_actions` |
 | `POST /api/tunnel/pending/discard` | 放弃全部（或通过 `?server_id=...` 查询参数 / 请求体 `{"server_id": "..."}` 指定单台）服务器的待发布手动变更；请求体非法、含未知字段或与查询参数 `server_id` 冲突时返回 `400` |
-| `GET /api/tunnel/servers/{id}/snapshots` | 列出指定服务器的配置快照摘要（不含明文凭据） |
-| `POST /api/tunnel/servers/{id}/snapshots/{snapId}/rollback` | 将选中快照载入手动行期望配置；与现有 `owned` 代理冲突时返回 `409`（`reason: "owner_conflict"`） |
+| `GET /api/tunnel/servers/{id}/snapshots` | 列出指定服务器的配置快照摘要（不含明文凭据；含结构化字段 `action`（`baseline`\|`applied`\|`deleted`）、`actor_kind`（`system`\|`admin`\|`user`\|`deleted_user`\|`unknown`）、`actor_label`、`server_name`、`proxy_count`、`visitor_count`、`deleted`） |
+| `POST /api/tunnel/servers/{id}/snapshots/{snapId}/rollback` | 将选中快照载入手动行期望配置；与现有 `owned` 代理冲突时返回 `409`（`reason: "owner_conflict"`，含具体冲突标识 `conflict_name` 与 `conflict_field`） |

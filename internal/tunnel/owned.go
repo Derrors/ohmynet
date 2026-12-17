@@ -17,11 +17,13 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// OwnerConflictError 携带同名或同域名冲突的既有代理 ID 与所有者，供 Exposure 预检返回 409（M3d §3 / §4.2）。
+// OwnerConflictError 携带同名或同域名冲突的既有代理 ID、所有者与具体冲突标识，供 Exposure 预检与回滚冲突返回 409。
 type OwnerConflictError struct {
 	ConflictID    string `json:"conflict_id"`
 	ConflictOwner string `json:"conflict_owner,omitempty"`
 	Resource      string `json:"resource"`
+	ConflictName  string `json:"conflict_name,omitempty"`
+	ConflictField string `json:"conflict_field,omitempty"`
 	Detail        string `json:"detail"`
 }
 
@@ -287,14 +289,20 @@ func (s *Service) CheckManualProxyConflict(serverID, proxyName, hostname, owner 
 			if existingOwner != "" {
 				ownerDesc = fmt.Sprintf("owner %q", existingOwner)
 			}
+			conflictName := wantDomain
+			conflictField := "custom_domains"
 			detail := fmt.Sprintf("frp proxy custom_domain %q on server %s conflicts with existing %s %q (id=%s)", wantDomain, srvID, ownerDesc, p.GetString("name"), p.Id)
 			if nameConflict {
+				conflictName = wantName
+				conflictField = "name"
 				detail = fmt.Sprintf("frp proxy name %q on server %s conflicts with existing %s %q (id=%s)", wantName, srvID, ownerDesc, p.GetString("name"), p.Id)
 			}
 			return &OwnerConflictError{
 				ConflictID:    p.Id,
 				ConflictOwner: existingOwner,
 				Resource:      "frp_proxy",
+				ConflictName:  conflictName,
+				ConflictField: conflictField,
 				Detail:        detail,
 			}, nil
 		}
@@ -443,6 +451,8 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 						ConflictID:    other.Id,
 						ConflictOwner: existingOwner,
 						Resource:      "frp_proxy",
+						ConflictName:  norm.Name,
+						ConflictField: "name",
 						Detail:        fmt.Sprintf("frp proxy name %q on server %s conflicts with existing %s (id=%s)", norm.Name, srv.Id, ownerDesc, other.Id),
 					}
 				}
@@ -573,6 +583,8 @@ func (s *Service) DeleteOwnedProxy(ctx context.Context, owner, serverID, name st
 				ConflictID:    rec.Id,
 				ConflictOwner: existingOwner,
 				Resource:      "frp_proxy",
+				ConflictName:  cleanName,
+				ConflictField: "name",
 				Detail:        fmt.Sprintf("cannot delete frp proxy %q: owned by %q, not %q", cleanName, existingOwner, cleanOwner),
 			}
 		}

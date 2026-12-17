@@ -28,6 +28,7 @@ import {
   type CertificateInput,
   type CertificateIssuePreview,
   type CertificateStatus,
+  type WarningItem,
 } from "@/lib/m3a-api";
 import { formatTimestamp } from "@/lib/utils";
 import { OwnedByBadge } from "@/components/reachability/owned-by-badge";
@@ -167,6 +168,9 @@ export function CertificatesPage() {
     id: string;
     domains: string[];
   } | null>(null);
+  const [operationWarnings, setOperationWarnings] = React.useState<
+    WarningItem[]
+  >([]);
   const [deleting, setDeleting] = React.useState<CertificateDTO | null>(null);
 
   const exportEnabled = Boolean(certsQuery.data?.export_enabled);
@@ -223,6 +227,14 @@ export function CertificatesPage() {
       } else {
         toast.success(t("certificates.updatedToast"));
       }
+      if (updated.warnings && updated.warnings.length > 0) {
+        setOperationWarnings(updated.warnings);
+        for (const w of updated.warnings) {
+          toast.warning(formatM3aWarning(t, w));
+        }
+      } else {
+        setOperationWarnings([]);
+      }
       setDialogOpen(false);
     },
     onError: (err) => {
@@ -243,6 +255,14 @@ export function CertificatesPage() {
         );
       } else {
         toast.success(t("certificates.deletedToast"));
+      }
+      if (res.warnings && res.warnings.length > 0) {
+        setOperationWarnings(res.warnings);
+        for (const w of res.warnings) {
+          toast.warning(formatM3aWarning(t, w));
+        }
+      } else {
+        setOperationWarnings([]);
       }
       setDeleting(null);
     },
@@ -365,6 +385,37 @@ export function CertificatesPage() {
           )}
         </div>
       </div>
+
+      {operationWarnings.length > 0 && (
+        <div
+          role="alert"
+          data-testid="certificate-operation-warnings"
+          className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="space-y-1 min-w-0">
+              <div className="font-semibold">
+                {t("certificates.operationWarningsTitle")}
+              </div>
+              {operationWarnings.map((w, idx) => (
+                <div key={`${w.code}-${idx}`} className="break-words">
+                  {formatM3aWarning(t, w)}
+                </div>
+              ))}
+            </div>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 text-xs shrink-0"
+            onClick={() => setOperationWarnings([])}
+          >
+            {t("certificates.dismiss")}
+          </Button>
+        </div>
+      )}
 
       {reissueNoticeCert && isAdmin && (
         <div

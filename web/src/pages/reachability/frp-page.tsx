@@ -219,6 +219,7 @@ export function FRPPage() {
     string | undefined
   >(undefined);
   const [planDrifted, setPlanDrifted] = React.useState(false);
+  const [planInvalidated, setPlanInvalidated] = React.useState(false);
   const [manualActions, setManualActions] = React.useState<
     ReconcileManualAction[]
   >([]);
@@ -366,6 +367,7 @@ export function FRPPage() {
       setPlanScopeServerId(serverId);
       setPlanPreview(preview);
       setPlanDrifted(false);
+      setPlanInvalidated(false);
       setManualActions([]);
     },
     onError: (err) => toast.error(formatTunnelAPIError(err, t)),
@@ -385,6 +387,7 @@ export function FRPPage() {
       }
       setPlanPreview(null);
       setPlanDrifted(false);
+      setPlanInvalidated(false);
       setManualActions([]);
       invalidateAll();
     },
@@ -397,6 +400,10 @@ export function FRPPage() {
         if (reason === "plan_drifted" || reason === "plan_expired") {
           setPlanDrifted(true);
         }
+      } else if (err instanceof APIError && err.status >= 500) {
+        // ApplyPendingPlan 在执行前已消耗 plan_id；500 失败后立即失效当前计划并刷新服务端列表。
+        setPlanInvalidated(true);
+        invalidateAll();
       }
       const actions = extractTunnelManualActions(err, t);
       if (actions.length > 0) {
@@ -418,6 +425,7 @@ export function FRPPage() {
       setDiscardConfirmOpen(false);
       setPlanPreview(null);
       setPlanDrifted(false);
+      setPlanInvalidated(false);
       setManualActions([]);
       invalidateAll();
     },
@@ -441,7 +449,10 @@ export function FRPPage() {
       setRollbackTarget(null);
       invalidateAll();
     },
-    onError: (err) => toast.error(formatTunnelAPIError(err, t)),
+    onError: (err) =>
+      toast.error(
+        formatTunnelAPIError(err, t, { context: "snapshot_rollback" }),
+      ),
   });
 
   const totalPendingChanges = React.useMemo(() => {
@@ -462,14 +473,73 @@ export function FRPPage() {
   );
   const showPendingBanner = Boolean(managedStatus?.has_any_pending_changes);
 
-  const proxies = proxiesQuery.data?.items ?? [];
-  const visitors = visitorsQuery.data?.items ?? [];
+  const proxies = React.useMemo(
+    () => proxiesQuery.data?.items ?? [],
+    [proxiesQuery.data?.items],
+  );
+  const visitors = React.useMemo(
+    () => visitorsQuery.data?.items ?? [],
+    [visitorsQuery.data?.items],
+  );
   const snapshots = snapshotsQuery.data?.items ?? [];
   const selectedServerPendingDelete =
     selectedServer?.pending_action === "delete";
 
-  const formatSnapshotActor = (createdBy?: string) => {
-    const raw = (createdBy ?? "").trim();
+  React.useEffect(() => {
+    if (selectedServerPendingDelete) {
+      setSelectedProxyIds((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    const selectable = new Set(
+      proxies
+        .filter((p) => !p.owned_by && p.pending_action !== "delete")
+        .map((p) => p.id),
+    );
+    setSelectedProxyIds((prev) => {
+      const next = prev.filter((id) => selectable.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [proxies, selectedServerPendingDelete]);
+
+  React.useEffect(() => {
+    if (selectedServerPendingDelete) {
+      setSelectedVisitorIds((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    const selectable = new Set(
+      visitors
+        .filter((v) => v.pending_action !== "delete")
+        .map((v) => v.id),
+    );
+    setSelectedVisitorIds((prev) => {
+      const next = prev.filter((id) => selectable.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [visitors, selectedServerPendingDelete]);
+
+  const formatSnapshotActor = (snap: FRPServerSnapshotSummary) => {
+    const kind = (snap.actor_kind ?? "").trim();
+    const label = (snap.actor_label ?? "").trim();
+    if (kind === "system") {
+      return t("tunnel.snapshots.actors.system", {
+        module: label || "tunnel",
+      });
+    }
+    if (kind === "admin") {
+      return label
+        ? t("tunnel.snapshots.actors.adminNamed", { name: label })
+        : t("tunnel.snapshots.actors.admin");
+    }
+    if (kind === "user") {
+      return label || t("tunnel.snapshots.actors.unknown");
+    }
+    if (kind === "deleted_user") {
+      return t("tunnel.snapshots.actors.deletedUser");
+    }
+    if (kind === "unknown") {
+      return t("tunnel.snapshots.actors.unknown");
+    }
+    const raw = (snap.created_by ?? "").trim();
     if (!raw) return "—";
     if (raw === "admin") {
       return t("tunnel.snapshots.actors.admin");
@@ -479,7 +549,7 @@ export function FRPPage() {
         module: raw.slice("system:".length) || "tunnel",
       });
     }
-    return t("tunnel.snapshots.actors.user", { id: raw });
+    return t("tunnel.snapshots.actors.unknown");
   };
 
   const renderPendingBadge = (action?: FRPPendingAction) => {
@@ -830,7 +900,7 @@ export function FRPPage() {
                                 ? srv.enabled
                                   ? t("tunnel.startDisabledPendingEnable")
                                   : t("tunnel.startDisabledNotEnabled")
-                                : srv.unsupported_reason || undefined;
+                                : srv.published_unsupported_reason || undefined;
                           return (
                             <Button
                               type="button"
@@ -1101,6 +1171,15 @@ export function FRPPage() {
                             type="button"
                             variant="outline"
                             size="sm"
+                            disabled={
+                              selectedServerPendingDelete ||
+                              batchProxyMutation.isPending
+                            }
+                            title={
+                              selectedServerPendingDelete
+                                ? t("tunnel.pending.serverPendingDeleteDisabledHint")
+                                : undefined
+                            }
                             onClick={() =>
                               batchProxyMutation.mutate({
                                 ids: selectedProxyIds,
@@ -1114,6 +1193,15 @@ export function FRPPage() {
                             type="button"
                             variant="outline"
                             size="sm"
+                            disabled={
+                              selectedServerPendingDelete ||
+                              batchProxyMutation.isPending
+                            }
+                            title={
+                              selectedServerPendingDelete
+                                ? t("tunnel.pending.serverPendingDeleteDisabledHint")
+                                : undefined
+                            }
                             onClick={() =>
                               batchProxyMutation.mutate({
                                 ids: selectedProxyIds,
@@ -1392,6 +1480,15 @@ export function FRPPage() {
                             type="button"
                             variant="outline"
                             size="sm"
+                            disabled={
+                              selectedServerPendingDelete ||
+                              batchVisitorMutation.isPending
+                            }
+                            title={
+                              selectedServerPendingDelete
+                                ? t("tunnel.pending.serverPendingDeleteDisabledHint")
+                                : undefined
+                            }
                             onClick={() =>
                               batchVisitorMutation.mutate({
                                 ids: selectedVisitorIds,
@@ -1406,6 +1503,15 @@ export function FRPPage() {
                             type="button"
                             variant="outline"
                             size="sm"
+                            disabled={
+                              selectedServerPendingDelete ||
+                              batchVisitorMutation.isPending
+                            }
+                            title={
+                              selectedServerPendingDelete
+                                ? t("tunnel.pending.serverPendingDeleteDisabledHint")
+                                : undefined
+                            }
                             onClick={() =>
                               batchVisitorMutation.mutate({
                                 ids: selectedVisitorIds,
@@ -1640,7 +1746,7 @@ export function FRPPage() {
                                 </Badge>
                               </TableCell>
                               <TableCell className="text-xs text-muted-foreground">
-                                {formatSnapshotActor(snap.created_by)}
+                                {formatSnapshotActor(snap)}
                               </TableCell>
                               {isAdmin && (
                                 <TableCell className="text-right">
@@ -1722,6 +1828,7 @@ export function FRPPage() {
       <FRPPlanPreviewDialog
         preview={planPreview}
         planDrifted={planDrifted}
+        planInvalidated={planInvalidated}
         manualActions={manualActions}
         previewPending={previewPlanMutation.isPending}
         applyPending={applyPlanMutation.isPending}
@@ -1729,6 +1836,7 @@ export function FRPPage() {
         onClose={() => {
           setPlanPreview(null);
           setPlanDrifted(false);
+          setPlanInvalidated(false);
           setManualActions([]);
         }}
         onRepreview={() => previewPlanMutation.mutate(planScopeServerId)}

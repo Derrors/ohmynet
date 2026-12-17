@@ -177,6 +177,29 @@ func (s *Service) LookupUserTokenKey(userID string) (string, bool, error) {
 	return rec.TokenKey(), true, nil
 }
 
+// LookupUserInfo 按用户 ID 查询最小只读用户展示信息（姓名、邮箱与角色），
+// 供其他模块将审计/快照中的用户记录 ID 转换为可读名称而不直接访问 users 表。
+func (s *Service) LookupUserInfo(userID string) (UserInfo, bool, error) {
+	if s == nil || s.app == nil {
+		return UserInfo{}, false, errors.New("auth service app is nil")
+	}
+	cleanID := strings.TrimSpace(userID)
+	if cleanID == "" {
+		return UserInfo{}, false, nil
+	}
+	rec, err := s.app.FindRecordById(collections.CollectionUsers, cleanID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return UserInfo{}, false, nil
+		}
+		return UserInfo{}, false, err
+	}
+	if rec == nil {
+		return UserInfo{}, false, nil
+	}
+	return recordToUserInfo(rec), true, nil
+}
+
 // SetSetupLimiter 允许替换初始化接口专用按 IP 限流器（供测试或自定义限流策略使用）。
 func (s *Service) SetSetupLimiter(limiter *LoginLimiter) {
 	if limiter == nil {

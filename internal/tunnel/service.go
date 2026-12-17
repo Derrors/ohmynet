@@ -58,6 +58,9 @@ type AgentProvider interface {
 	LockAgentLink(agentID string) func()
 }
 
+// ActorDisplayFunc 按快照或审计中的用户记录 ID 查询可读展示名与角色（由组合根从 core/auth 注入，不直接访问 users 表）。
+type ActorDisplayFunc func(userID string) (label string, role string, found bool, err error)
+
 // ServiceConfig 配置 tunnel 业务服务。
 type ServiceConfig struct {
 	App                         core.App
@@ -70,6 +73,7 @@ type ServiceConfig struct {
 	Reconciler                  *reconcile.Executor
 	Audit                       audit.Recorder
 	UserLookup                  streamguard.UserLookupFunc
+	ActorDisplayLookup          ActorDisplayFunc
 	Logger                      *slog.Logger
 	ResolveTimeout              time.Duration
 	ResolveInterval             time.Duration
@@ -92,23 +96,24 @@ type ServiceConfig struct {
 // Service 管理 frp_servers / frp_proxies / frp_visitors CRUD、netx 出站绑定与解析、
 // frpengine 运行期调度、TUN 排除自动同步、podux 导入导出与日志 SSE 流。
 type Service struct {
-	app             core.App
-	dataDir         string
-	netMgr          *netx.Manager
-	secrets         SecretStore
-	snapshots       snapshot.Store
-	reconciler      *reconcile.Executor
-	mihomoManaged   ManagedSyncer
-	agentProviderMu sync.RWMutex
-	agentProvider   AgentProvider
-	audit           audit.Recorder
-	logger          *slog.Logger
-	engine          *frpengine.Engine
-	plans           *planstore.Store[*pendingTunnelPlan]
-	resolveTimeout  time.Duration
-	resolveInterval time.Duration
-	resolveHostFn   func(ctx context.Context, host string) ([]netip.Addr, error)
-	selectLocalIPFn func(target netip.Addr) (netip.Addr, error)
+	app                core.App
+	dataDir            string
+	netMgr             *netx.Manager
+	secrets            SecretStore
+	snapshots          snapshot.Store
+	reconciler         *reconcile.Executor
+	mihomoManaged      ManagedSyncer
+	agentProviderMu    sync.RWMutex
+	agentProvider      AgentProvider
+	audit              audit.Recorder
+	logger             *slog.Logger
+	actorDisplayLookup ActorDisplayFunc
+	engine             *frpengine.Engine
+	plans              *planstore.Store[*pendingTunnelPlan]
+	resolveTimeout     time.Duration
+	resolveInterval    time.Duration
+	resolveHostFn      func(ctx context.Context, host string) ([]netip.Addr, error)
+	selectLocalIPFn    func(target netip.Addr) (netip.Addr, error)
 
 	// serverLocks 按 server ID 串行化 UpdateServer、DeleteServer 与解析结果写回/TUN 同步（review-1 B2/B3）。
 	// 网络 DNS 解析始终在锁外执行，避免慢解析阻塞其他操作；采用引用计数在无人持有/等待时自动释放（M3b review-2 §2 #2）。
@@ -392,16 +397,17 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	app := cfg.App
 	userLookup := cfg.UserLookup
 	svc := &Service{
-		app:           app,
-		dataDir:       tunnelDataDir,
-		netMgr:        cfg.NetMgr,
-		secrets:       cfg.Secrets,
-		snapshots:     cfg.Snapshots,
-		reconciler:    cfg.Reconciler,
-		mihomoManaged: cfg.MihomoManaged,
-		agentProvider: cfg.AgentProvider,
-		audit:         cfg.Audit,
-		logger:        logger,
+		app:                app,
+		dataDir:            tunnelDataDir,
+		netMgr:             cfg.NetMgr,
+		secrets:            cfg.Secrets,
+		snapshots:          cfg.Snapshots,
+		reconciler:         cfg.Reconciler,
+		mihomoManaged:      cfg.MihomoManaged,
+		agentProvider:      cfg.AgentProvider,
+		audit:              cfg.Audit,
+		logger:             logger,
+		actorDisplayLookup: cfg.ActorDisplayLookup,
 		plans: planstore.New[*pendingTunnelPlan](planstore.Config[*pendingTunnelPlan]{
 			TTL:           tunnelPlanTTL,
 			MaxEntries:    tunnelPlanMaxEntries,

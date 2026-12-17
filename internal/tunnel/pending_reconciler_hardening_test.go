@@ -15,6 +15,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
 
@@ -1510,5 +1511,352 @@ func TestFullPreviewReportsPerServerValidationErrorWithoutBlockingOthers(t *test
 	gotGood, err := svc.GetServer(ctx, srvGood.ID)
 	if err != nil || !gotGood.Published {
 		t.Fatalf("expected srvGood published, got %+v err=%v", gotGood, err)
+	}
+}
+
+func setupAdminUserForTunnelHTTP(t *testing.T, env *tunnelTestEnv) *auth.AuthResult {
+	t.Helper()
+	env.authSvc.SetSetupToken("setup-tok-tunnel-http", "test")
+	res, _, err := env.authSvc.Setup(context.Background(), "127.0.0.1", auth.SetupInput{
+		Token:    "setup-tok-tunnel-http",
+		Email:    "admin@example.com",
+		Password: "StrongPassword123!",
+		Name:     "Alice Admin",
+	})
+	if err != nil {
+		t.Fatalf("auth setup: %v", err)
+	}
+	return res
+}
+
+// TestOwnerConflictHTTPResponseIncludesConcreteConflictName 验证快照回滚遇到 owned 代理名称或域名冲突时，
+// HTTP 409 结构化响应包含具体冲突标识 conflict_name 与冲突字段 conflict_field（同时保留 resource="frp_proxy"）。
+func TestOwnerConflictHTTPResponseIncludesConcreteConflictName(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+	svc := setupLoopbackTunnelService(t, env, nil)
+	adminRes := setupAdminUserForTunnelHTTP(t, env)
+
+	srv := newTestTunnelServer(t, svc, "rb-http-conflict", false)
+	en := true
+	p, err := svc.CreateProxy(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ProxyInput{
+		Name:          "shared-web",
+		ProxyType:     "http",
+		LocalIP:       "127.0.0.1",
+		LocalPort:     8080,
+		CustomDomains: []string{"shared.example.com"},
+		Enabled:       &en,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply1 := publishTunnelChanges(t, svc, srv.ID)
+	snapID := apply1.SnapshotIDs[srv.ID]
+
+	if err := svc.DeleteProxy(ctx, "admin", "127.0.0.1", p.ID); err != nil {
+		t.Fatal(err)
+	}
+	publishTunnelChanges(t, svc, srv.ID)
+
+	router, err := apis.NewRouter(env.app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	se := &core.ServeEvent{App: env.app, Router: router}
+	svc.RegisterRoutes(se)
+	handler, err := router.BuildMux()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	callRollback := func() (int, map[string]any, string) {
+		req := httptest.NewRequest(http.MethodPost, "/api/tunnel/servers/"+srv.ID+"/snapshots/"+snapID+"/rollback", nil)
+		req.Header.Set("Authorization", "Bearer "+adminRes.Token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var body map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		return rec.Code, body, rec.Body.String()
+	}
+
+	t.Run("name_conflict", func(t *testing.T) {
+		if _, err := svc.UpsertOwnedProxy(ctx, "exposure:exp-name", srv.ID, tunnel.OwnedProxySpec{
+			Name:          "shared-web",
+			ProxyType:     "http",
+			LocalIP:       "127.0.0.1",
+			LocalPort:     8081,
+			CustomDomains: []string{"other.example.com"},
+			Enabled:       true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = svc.DeleteOwnedProxy(ctx, "exposure:exp-name", srv.ID, "shared-web")
+		}()
+
+		code, body, raw := callRollback()
+		if code != http.StatusConflict {
+			t.Fatalf("expected 409, got %d: %s", code, raw)
+		}
+		if body["resource"] != "frp_proxy" {
+			t.Fatalf("expected resource=frp_proxy, got %v (raw=%s)", body["resource"], raw)
+		}
+		if body["conflict_name"] != "shared-web" || body["conflict_field"] != "name" {
+			t.Fatalf("expected conflict_name=shared-web conflict_field=name, got name=%v field=%v (raw=%s)", body["conflict_name"], body["conflict_field"], raw)
+		}
+	})
+
+	t.Run("domain_conflict", func(t *testing.T) {
+		if _, err := svc.UpsertOwnedProxy(ctx, "exposure:exp-dom", srv.ID, tunnel.OwnedProxySpec{
+			Name:          "exp-other-name",
+			ProxyType:     "http",
+			LocalIP:       "127.0.0.1",
+			LocalPort:     8082,
+			CustomDomains: []string{"shared.example.com"},
+			Enabled:       true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = svc.DeleteOwnedProxy(ctx, "exposure:exp-dom", srv.ID, "exp-other-name")
+		}()
+
+		code, body, raw := callRollback()
+		if code != http.StatusConflict {
+			t.Fatalf("expected 409, got %d: %s", code, raw)
+		}
+		if body["conflict_name"] != "shared.example.com" || body["conflict_field"] != "custom_domains" {
+			t.Fatalf("expected conflict_name=shared.example.com conflict_field=custom_domains, got name=%v field=%v (raw=%s)", body["conflict_name"], body["conflict_field"], raw)
+		}
+	})
+}
+
+// TestGlobalPreviewSkippedServerOmitsDuplicateEnglishWarning 验证全局预览跳过校验失败的服务器时，
+// 服务器条目已有 ValidationError，顶层 Warnings 不应重复塞入未国际化的英文字符串。
+func TestGlobalPreviewSkippedServerOmitsDuplicateEnglishWarning(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+	svc := setupLoopbackTunnelService(t, env, nil)
+
+	srvBad := newTestTunnelServer(t, svc, "srv-warn-bad", false)
+	srvGood := newTestTunnelServer(t, svc, "srv-warn-good", false)
+	publishTunnelChanges(t, svc, srvBad.ID)
+
+	if err := svc.DeleteServer(ctx, "admin", "127.0.0.1", srvBad.ID); err != nil {
+		t.Fatal(err)
+	}
+	svc.RegisterServerRefChecker(func(_ context.Context, serverID string) ([]string, error) {
+		if serverID == srvBad.ID {
+			return []string{"exposure:still-bound"}, nil
+		}
+		return nil, nil
+	})
+
+	prev, err := svc.PreviewPendingChanges(ctx, "admin", "")
+	if err != nil {
+		t.Fatalf("PreviewPendingChanges: %v", err)
+	}
+	if len(prev.Servers) != 2 {
+		t.Fatalf("expected 2 servers in preview (bad + good), got %d", len(prev.Servers))
+	}
+	for _, w := range prev.Warnings {
+		if strings.Contains(w, "skipped from plan due to validation error") {
+			t.Fatalf("preview.Warnings should not duplicate skipped server validation error as raw English: %q", w)
+		}
+	}
+	_ = srvGood
+}
+
+// TestListServerSnapshotsHTTPResolvesStructuredActorWithoutRawID 验证快照列表 HTTP 响应返回结构化
+// actor_kind 与可读 actor_label，且对已删除用户或系统动作绝不向前端暴露裸用户记录 ID。
+func TestListServerSnapshotsHTTPResolvesStructuredActorWithoutRawID(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+	svc := setupLoopbackTunnelService(t, env, nil)
+	adminRes := setupAdminUserForTunnelHTTP(t, env)
+
+	srv := newTestTunnelServer(t, svc, "snap-actor-srv", false)
+	publishTunnelChanges(t, svc, srv.ID)
+
+	// 追加一条系统基线快照、一条真实 15 位管理员用户 ID 快照和一条模拟已删除用户的 15 位 ID 快照。
+	if _, _, err := env.snapshotSvc.Save(ctx, snapshot.SaveInput{
+		Module:    tunnel.ModuleName,
+		Target:    "frp_server:" + srv.ID,
+		Content:   `{"proxies":[],"visitors":[]}`,
+		CreatedBy: "system:tunnel",
+		Note:      "baseline",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := env.snapshotSvc.Save(ctx, snapshot.SaveInput{
+		Module:    tunnel.ModuleName,
+		Target:    "frp_server:" + srv.ID,
+		Content:   `{"server":{"name":"snap-actor-srv","server_port":7001},"proxies":[],"visitors":[]}`,
+		CreatedBy: adminRes.User.ID,
+		Note:      "real admin id test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deletedUserID := "u99988877766655"
+	if _, _, err := env.snapshotSvc.Save(ctx, snapshot.SaveInput{
+		Module:    tunnel.ModuleName,
+		Target:    "frp_server:" + srv.ID,
+		Content:   `{"server":{"name":"snap-actor-srv","server_port":7002},"proxies":[],"visitors":[]}`,
+		CreatedBy: deletedUserID,
+		Note:      "deleted actor test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	router, err := apis.NewRouter(env.app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	se := &core.ServeEvent{App: env.app, Router: router}
+	svc.RegisterRoutes(se)
+	handler, err := router.BuildMux()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/tunnel/servers/"+srv.ID+"/snapshots", nil)
+	req.Header.Set("Authorization", "Bearer "+adminRes.Token)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode snapshots: %v", err)
+	}
+	if len(payload.Items) < 4 {
+		t.Fatalf("expected at least 4 snapshots, got %d", len(payload.Items))
+	}
+	byCreatedBy := make(map[string]map[string]any)
+	for _, it := range payload.Items {
+		cb, _ := it["created_by"].(string)
+		byCreatedBy[cb] = it
+	}
+	sysSnap := byCreatedBy["system:tunnel"]
+	if sysSnap == nil || sysSnap["actor_kind"] != "system" || sysSnap["actor_label"] != "tunnel" {
+		t.Fatalf("expected system snapshot actor_kind=system actor_label=tunnel, got %#v", sysSnap)
+	}
+	adminSnap := byCreatedBy["admin"]
+	if adminSnap == nil || adminSnap["actor_kind"] != "admin" {
+		t.Fatalf("expected admin snapshot actor_kind=admin, got %#v", adminSnap)
+	}
+	realUserSnap := byCreatedBy[adminRes.User.ID]
+	if realUserSnap == nil || realUserSnap["actor_kind"] != "admin" || realUserSnap["actor_label"] != "Alice Admin" {
+		t.Fatalf("expected real admin user ID snapshot resolved to actor_kind=admin actor_label='Alice Admin', got %#v", realUserSnap)
+	}
+	delSnap := byCreatedBy[deletedUserID]
+	if delSnap == nil || delSnap["actor_kind"] != "deleted_user" {
+		t.Fatalf("expected deleted user snapshot actor_kind=deleted_user, got %#v", delSnap)
+	}
+	if lbl, _ := delSnap["actor_label"].(string); lbl != "" {
+		t.Fatalf("expected empty actor_label for deleted user (must not leak raw ID), got %q", lbl)
+	}
+}
+
+// TestServerDTOJSONDistinguishesPublishedAndDesiredUnsupportedReason 验证 ServerDTO 区分已发布配置与期望草稿的
+// unsupported_reason，确保草稿切到禁用协议不会误置 published_unsupported_reason，反之亦然。
+func TestServerDTOJSONDistinguishesPublishedAndDesiredUnsupportedReason(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+	svc := setupLoopbackTunnelService(t, env, nil)
+	adminRes := setupAdminUserForTunnelHTTP(t, env)
+
+	// 先发布合法的 tcp 服务器（已启用）。
+	srv := newTestTunnelServer(t, svc, "proto-split-srv", true)
+	publishTunnelChanges(t, svc, srv.ID)
+
+	// 将期望草稿改为禁用且协议为 kcp（未发布）：desired unsupported_reason 非空，但 published_unsupported_reason 必须为空。
+	enFalse := false
+	if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
+		Name:       "proto-split-srv",
+		ServerAddr: "198.51.100.10",
+		ServerPort: 7000,
+		AuthMethod: "none",
+		Transport:  frpengine.TransportSpec{Protocol: "kcp"},
+		Enabled:    &enFalse,
+	}); err != nil {
+		t.Fatalf("UpdateServer draft kcp: %v", err)
+	}
+
+	router, err := apis.NewRouter(env.app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	se := &core.ServeEvent{App: env.app, Router: router}
+	svc.RegisterRoutes(se)
+	handler, err := router.BuildMux()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	getServerJSON := func() map[string]any {
+		req := httptest.NewRequest(http.MethodGet, "/api/tunnel/servers/"+srv.ID, nil)
+		req.Header.Set("Authorization", "Bearer "+adminRes.Token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET server: %d %s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal server: %v", err)
+		}
+		return out
+	}
+
+	body1 := getServerJSON()
+	if reason, _ := body1["unsupported_reason"].(string); reason == "" {
+		t.Fatalf("expected non-empty desired unsupported_reason for kcp draft, got %#v", body1["unsupported_reason"])
+	}
+	if pubReason, _ := body1["published_unsupported_reason"].(string); pubReason != "" {
+		t.Fatalf("expected empty published_unsupported_reason for published tcp server, got %q", pubReason)
+	}
+
+	// 反向场景：已发布 applied 为 quic，但期望草稿切回 tcp（启用）：desired unsupported_reason 为空，published_unsupported_reason 必须非空。
+	enTrue := true
+	if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
+		Name:       "proto-split-srv",
+		ServerAddr: "198.51.100.10",
+		ServerPort: 7000,
+		AuthMethod: "none",
+		Transport:  frpengine.TransportSpec{Protocol: "tcp"},
+		Enabled:    &enTrue,
+	}); err != nil {
+		t.Fatalf("UpdateServer draft tcp: %v", err)
+	}
+	recSrv, err := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appliedQuic, err := json.Marshal(tunnel.AppliedServerConfig{
+		Name:       "proto-split-srv",
+		ServerAddr: "198.51.100.10",
+		ServerPort: 7000,
+		AuthMethod: "none",
+		Transport:  frpengine.TransportSpec{Protocol: "quic"},
+		Enabled:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recSrv.Set("applied", string(appliedQuic))
+	if err := env.app.Save(recSrv); err != nil {
+		t.Fatal(err)
+	}
+
+	body2 := getServerJSON()
+	if reason, _ := body2["unsupported_reason"].(string); reason != "" {
+		t.Fatalf("expected empty desired unsupported_reason for tcp draft, got %q", reason)
+	}
+	if pubReason, _ := body2["published_unsupported_reason"].(string); pubReason == "" {
+		t.Fatalf("expected non-empty published_unsupported_reason for published quic server, got %#v", body2["published_unsupported_reason"])
 	}
 }

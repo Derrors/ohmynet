@@ -1787,6 +1787,7 @@
     "updatedEffectiveNextIssueToast": "Certificate updated; changes will take effect on the next issuance",
     "effectiveOnNextIssueTitle": "Changes Saved — Effective on Next Issuance",
     "effectiveOnNextIssueBody": "Updated domains, key type, or ACME account for ({{domains}}) will take effect on the next issuance. The existing valid certificate continues serving its covered domains until reissued.",
+    "operationWarningsTitle": "Certificate change saved with warning(s)",
     "reissueNow": "Reissue Now",
     "dismiss": "Dismiss",
     "deletedToast": "Certificate deleted",
@@ -1872,7 +1873,9 @@
     "lanOnlyHostNetworkNotice": "Note: lan_only shares direct-LAN checks with /sub (rejecting loopback, host addresses, virtual interface prefixes, container uplink default gateways, and frp listeners). Use network_mode: host or native installation; in Docker bridge mode, other containers on the same bridge network are treated as LAN peers.",
     "fallbackUplinkWarningTitle": "Container / LXC Network Namespace Warning (lan_only Boundary)",
     "fallbackUplinkWarningVeth": "Detected isolated container or LXC network namespace using fallback {{kind}} uplink ({{iface}}). Traffic forwarded via the default gateway (such as docker-proxy or a host reverse proxy) is rejected by lan_only, but other containers on the same bridge network cannot be distinguished from LAN peers and will be allowed; when LXC is bridged to the LAN, both LAN devices and other containers on the same bridge are allowed. Use network_mode: host or native installation if you rely on lan_only.",
-    "fallbackUplinkWarningL2Virtual": "Detected isolated container or LXC network namespace using fallback {{kind}} uplink ({{iface}}). Although {{kind}} preserves peer source IPs without NAT rewriting, host interfaces and bridges are not visible in this namespace: peers on the same segment are evaluated against this namespace topology and the uplink default gateway is denied for lan_only. Use network_mode: host or native installation for full host topology checks."
+    "fallbackUplinkWarningL2Virtual": "Detected isolated container or LXC network namespace using fallback {{kind}} uplink ({{iface}}). Although {{kind}} preserves peer source IPs without NAT rewriting, host interfaces and bridges are not visible in this namespace: peers on the same segment are evaluated against this namespace topology and the uplink default gateway is denied for lan_only. Use network_mode: host or native installation for full host topology checks.",
+    "certLoadErrorTitle": "Failed to load TLS certificates",
+    "certLoadErrorHint": "Background retries will continue automatically until certificates load cleanly. Last error: {{error}}"
   },
   "m3aWarnings": {
     "mihomo": {
@@ -1902,7 +1905,7 @@
     "acme": {
       "le_production_rate_limit": "Using Let's Encrypt Production CA; mind rate limits (50 certs/registered domain/week, 5 duplicate certs/week). Use Staging or Pebble for testing.",
       "export_root_not_set": "Certificate specifies export directory \"{{export_dir}}\", but {{env_var}} is not configured on the server; files will not be exported.",
-      "ingress_reload_failed": "Certificate was stored, but hot-reloading ingress failed: {{error}}",
+      "ingress_reload_failed": "Certificate change was saved, but hot-reloading ingress failed: {{error}}",
       "export_failed": "Certificate was stored, but exporting files to \"{{export_dir}}\" failed: {{error}}"
     },
     "reconcile": {
@@ -2123,6 +2126,16 @@
     "errors": {
       "ownerConflict": "Resource \"{{resource}}\" conflicts with managed owner \"{{owner}}\". Change the name, port, or domain and retry.",
       "ownerConflictWithId": "Resource \"{{resource}}\" conflicts with managed owner \"{{owner}}\" (ID: {{conflictId}}). Change the name, port, or domain and retry.",
+      "rollbackOwnerConflict": "Snapshot resource \"{{resource}}\" conflicts with managed owner \"{{owner}}\" and cannot be loaded. Adjust or remove the conflicting managed exposure first, or choose another snapshot.",
+      "rollbackOwnerConflictWithId": "Snapshot resource \"{{resource}}\" conflicts with managed owner \"{{owner}}\" (ID: {{conflictId}}) and cannot be loaded. Adjust or remove the conflicting managed exposure first, or choose another snapshot.",
+      "validationPortConflict": "Remote port is already used by proxy \"{{name}}\". Choose another port or adjust load-balancing settings.",
+      "validationPortConflictGeneric": "Remote port is already used by another enabled proxy on this server. Choose another port and retry.",
+      "validationSubdomainConflict": "Subdomain is already used by proxy \"{{name}}\". Change the subdomain and retry.",
+      "validationSubdomainConflictGeneric": "Subdomain is already used by another enabled proxy on this server. Change the subdomain and retry.",
+      "validationDomainConflict": "Custom domain is already used by proxy \"{{name}}\". Change the domain and retry.",
+      "validationDomainConflictGeneric": "Custom domain is already used by another enabled proxy on this server. Change the domain and retry.",
+      "validationBindConflict": "Local bind port is already used by visitor \"{{name}}\". Change the bind address or port and retry.",
+      "validationBindConflictGeneric": "Local bind port is already used by another enabled visitor. Change the bind address or port and retry.",
       "planExpired": "This plan has expired. Please re-preview before applying."
     },
     "plan": {
@@ -2130,8 +2143,11 @@
       "description": "Review each change below before applying to running frpc instances. Failures roll back automatically.",
       "driftedTitle": "Configuration changed since preview",
       "driftedBody": "The desired or applied state has changed since this plan was generated. Re-preview to review the latest diff before applying.",
+      "invalidatedTitle": "Plan is no longer valid",
+      "invalidatedBody": "The plan was consumed when apply failed and the server list has been refreshed. Re-preview to review the latest diff before applying again.",
       "manualActionTitle": "Apply failed and requires manual follow-up",
       "stepRollbackFailed": "Automatic rollback failed for {{target}}: {{error}}",
+      "skippedBadge": "Skipped (Validation failed)",
       "validationErrorTitle": "Validation failed for this server (skipped from plan; other valid servers remain previewable)",
       "repreview": "Re-preview",
       "confirmApply": "Confirm & Apply",
@@ -2167,8 +2183,10 @@
       },
       "actors": {
         "admin": "Admin",
+        "adminNamed": "Admin ({{name}})",
         "system": "System ({{module}})",
-        "user": "User {{id}}"
+        "deletedUser": "Deleted user",
+        "unknown": "Unknown actor"
       },
       "counts": "{{proxies}} proxies / {{visitors}} visitors",
       "deletedMarker": "Deletion snapshot",

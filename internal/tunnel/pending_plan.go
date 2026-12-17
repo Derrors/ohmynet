@@ -400,7 +400,6 @@ func (s *Service) PreviewPendingChanges(ctx context.Context, actor, serverID str
 				Items:           []TunnelDiffItem{},
 				ValidationError: safeMsg,
 			})
-			warnings = append(warnings, fmt.Sprintf("server %q skipped from plan due to validation error: %s", inv.name, safeMsg))
 			continue
 		}
 		if !validSet[sid] {

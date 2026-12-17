@@ -24,6 +24,9 @@ export interface ReconcilePlanPreviewDialogProps {
   planDrifted: boolean;
   driftedTitle: string;
   driftedBody: string;
+  planInvalidated?: boolean;
+  invalidatedTitle?: string;
+  invalidatedBody?: string;
   manualActions?: ReconcileManualAction[];
   manualActionTitle?: string;
   expiresAtLabel?: string;
@@ -52,6 +55,9 @@ export function ReconcilePlanPreviewDialog({
   planDrifted,
   driftedTitle,
   driftedBody,
+  planInvalidated = false,
+  invalidatedTitle,
+  invalidatedBody,
   manualActions = [],
   manualActionTitle,
   expiresAtLabel,
@@ -104,6 +110,17 @@ export function ReconcilePlanPreviewDialog({
             </div>
           )}
 
+          {!planDrifted && planInvalidated && invalidatedTitle && (
+            <div
+              role="alert"
+              data-testid="plan-invalidated-alert"
+              className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-800 dark:text-amber-300 space-y-1.5"
+            >
+              <div className="font-semibold">{invalidatedTitle}</div>
+              {invalidatedBody && <p>{invalidatedBody}</p>}
+            </div>
+          )}
+
           {manualActions.length > 0 && (
             <div
               role="alert"
@@ -131,7 +148,7 @@ export function ReconcilePlanPreviewDialog({
           <Button type="button" variant="outline" onClick={onClose}>
             {cancelLabel}
           </Button>
-          {planDrifted && canRepreview ? (
+          {(planDrifted || planInvalidated) && canRepreview ? (
             <Button
               type="button"
               onClick={onRepreview}
@@ -144,7 +161,7 @@ export function ReconcilePlanPreviewDialog({
             <Button
               type="button"
               onClick={onApply}
-              disabled={applyPending || !canApply}
+              disabled={applyPending || !canApply || planInvalidated}
             >
               {applyPending ? (
                 <Loader2 className="w-4 h-4 animate-spin" />

@@ -200,44 +200,45 @@ func Capabilities() CapabilitiesDTO {
 
 // ServerDTO 描述对外返回的 frp_servers 视图（绝不包含密钥明文）。
 type ServerDTO struct {
-	ID                    string                  `json:"id"`
-	Name                  string                  `json:"name"`
-	ServerAddr            string                  `json:"server_addr"`
-	ServerPort            int                     `json:"server_port"`
-	User                  string                  `json:"user"`
-	AuthMethod            string                  `json:"auth_method"`
-	AuthSecret            string                  `json:"auth_secret"`
-	AuthConfig            map[string]any          `json:"auth_config"`
-	Transport             frpengine.TransportSpec `json:"transport"`
-	LogConfig             frpengine.LogSpec       `json:"log_config"`
-	Metadatas             map[string]string       `json:"metadatas"`
-	TLSClientKey          string                  `json:"tls_client_key"`
-	TLSClientCert         string                  `json:"tls_client_cert"`
-	TLSTrustedCA          string                  `json:"tls_trusted_ca"`
-	TLSInsecureSkipVerify bool                    `json:"tls_insecure_skip_verify"`
-	TLSUnverified         bool                    `json:"tls_unverified"`
-	Warnings              []string                `json:"warnings,omitempty"`
-	Description           string                  `json:"description"`
-	Enabled               bool                    `json:"enabled"`
-	AutoStart             bool                    `json:"auto_start"`
-	AgentID               string                  `json:"agent_id,omitempty"`
-	AgentName             string                  `json:"agent_name,omitempty"`
-	AgentFRPSCAChangedAt  string                  `json:"agent_frps_ca_changed_at,omitempty"`
-	Status                string                  `json:"status"`
-	LastError             string                  `json:"last_error"`
-	ResolvedIPs           []string                `json:"resolved_ips"`
-	ResolvedAt            string                  `json:"resolved_at"`
-	BoundLocalIP          string                  `json:"bound_local_ip"`
-	ProxyCount            int                     `json:"proxy_count"`
-	OnlineProxyCount      int                     `json:"online_proxy_count"`
-	VisitorCount          int                     `json:"visitor_count"`
-	Published             bool                    `json:"published"`
-	PublishedEnabled      bool                    `json:"published_enabled"`
-	PendingAction         string                  `json:"pending_action,omitempty"`
-	PendingChangesCount   int                     `json:"pending_changes_count"`
-	UnsupportedReason     string                  `json:"unsupported_reason,omitempty"`
-	Created               string                  `json:"created"`
-	Updated               string                  `json:"updated"`
+	ID                         string                  `json:"id"`
+	Name                       string                  `json:"name"`
+	ServerAddr                 string                  `json:"server_addr"`
+	ServerPort                 int                     `json:"server_port"`
+	User                       string                  `json:"user"`
+	AuthMethod                 string                  `json:"auth_method"`
+	AuthSecret                 string                  `json:"auth_secret"`
+	AuthConfig                 map[string]any          `json:"auth_config"`
+	Transport                  frpengine.TransportSpec `json:"transport"`
+	LogConfig                  frpengine.LogSpec       `json:"log_config"`
+	Metadatas                  map[string]string       `json:"metadatas"`
+	TLSClientKey               string                  `json:"tls_client_key"`
+	TLSClientCert              string                  `json:"tls_client_cert"`
+	TLSTrustedCA               string                  `json:"tls_trusted_ca"`
+	TLSInsecureSkipVerify      bool                    `json:"tls_insecure_skip_verify"`
+	TLSUnverified              bool                    `json:"tls_unverified"`
+	Warnings                   []string                `json:"warnings,omitempty"`
+	Description                string                  `json:"description"`
+	Enabled                    bool                    `json:"enabled"`
+	AutoStart                  bool                    `json:"auto_start"`
+	AgentID                    string                  `json:"agent_id,omitempty"`
+	AgentName                  string                  `json:"agent_name,omitempty"`
+	AgentFRPSCAChangedAt       string                  `json:"agent_frps_ca_changed_at,omitempty"`
+	Status                     string                  `json:"status"`
+	LastError                  string                  `json:"last_error"`
+	ResolvedIPs                []string                `json:"resolved_ips"`
+	ResolvedAt                 string                  `json:"resolved_at"`
+	BoundLocalIP               string                  `json:"bound_local_ip"`
+	ProxyCount                 int                     `json:"proxy_count"`
+	OnlineProxyCount           int                     `json:"online_proxy_count"`
+	VisitorCount               int                     `json:"visitor_count"`
+	Published                  bool                    `json:"published"`
+	PublishedEnabled           bool                    `json:"published_enabled"`
+	PendingAction              string                  `json:"pending_action,omitempty"`
+	PendingChangesCount        int                     `json:"pending_changes_count"`
+	UnsupportedReason          string                  `json:"unsupported_reason,omitempty"`
+	PublishedUnsupportedReason string                  `json:"published_unsupported_reason,omitempty"`
+	Created                    string                  `json:"created"`
+	Updated                    string                  `json:"updated"`
 }
 
 // ServerInput 描述创建/更新 frp_servers 的输入参数。
@@ -709,6 +710,8 @@ type ServerSnapshotSummary struct {
 	ContentHash  string `json:"content_hash"`
 	Parent       string `json:"parent"`
 	CreatedBy    string `json:"created_by"`
+	ActorKind    string `json:"actor_kind"`
+	ActorLabel   string `json:"actor_label,omitempty"`
 	AppliedAt    string `json:"applied_at,omitempty"`
 	Note         string `json:"note"`
 	Action       string `json:"action"` // "baseline" | "applied" | "deleted"
