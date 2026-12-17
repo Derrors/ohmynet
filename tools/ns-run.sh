@@ -17,6 +17,59 @@
 set -euo pipefail
 
 TRUSTED_SYSTEM_PATH="/usr/sbin:/sbin:/usr/bin:/bin"
+supervised_pid=""
+supervised_pgid=""
+supervised_cancel_sig=""
+
+forward_supervised_signal() {
+  local sig=$1
+  supervised_cancel_sig="${sig}"
+  if [ -n "${supervised_pgid}" ]; then
+    kill -s "${sig}" -- "-${supervised_pgid}" 2>/dev/null || \
+      kill -s "${sig}" "${supervised_pid}" 2>/dev/null || true
+  elif [ -n "${supervised_pid}" ]; then
+    kill -s "${sig}" "${supervised_pid}" 2>/dev/null || true
+  fi
+}
+
+# run_supervised 在独立子进程组中启动目标命令并保留调用方标准输入，
+# 收到 TERM/INT/HUP 时仅向本次启动的子进程组转发终止信号并等待完全回收。
+run_supervised() {
+  supervised_pid=""
+  supervised_pgid=""
+  supervised_cancel_sig=""
+  trap 'forward_supervised_signal TERM' TERM
+  trap 'forward_supervised_signal INT' INT
+  trap 'forward_supervised_signal HUP' HUP
+
+  exec 3<&0
+  set -m
+  "$@" <&3 3<&- &
+  supervised_pid=$!
+  supervised_pgid="${supervised_pid}"
+  set +m
+  exec 3<&-
+
+  local rc=0 wait_rc=0
+  while true; do
+    set +e
+    wait "${supervised_pid}"
+    wait_rc=$?
+    set -e
+    if [ -n "${supervised_cancel_sig}" ] && kill -0 "${supervised_pid}" 2>/dev/null; then
+      continue
+    fi
+    rc=${wait_rc}
+    break
+  done
+  if [ -n "${supervised_cancel_sig}" ] && [ -n "${supervised_pgid}" ]; then
+    kill -s "${supervised_cancel_sig}" -- "-${supervised_pgid}" 2>/dev/null || true
+  fi
+  supervised_pid=""
+  supervised_pgid=""
+  trap - TERM INT HUP
+  return "${rc}"
+}
 
 resolve_script_path() {
   local self_dir self_base
@@ -254,11 +307,8 @@ run_inner() {
     if [ -n "${caller_home}" ]; then
       user_env+=("HOME=${caller_home}")
     fi
-    set +e
-    "${unshare_bin}" --user --map-user="${uid}" --map-group="${gid}" -- \
-      "${env_bin}" -- "${user_env[@]}" "$@"
-    rc=$?
-    set -e
+    run_supervised "${unshare_bin}" --user --map-user="${uid}" --map-group="${gid}" -- \
+      "${env_bin}" -- "${user_env[@]}" "$@" || rc=$?
   else
     setpriv_bin=$(PATH="${TRUSTED_SYSTEM_PATH}" command -v setpriv || true)
     if [ -z "${setpriv_bin}" ]; then
@@ -269,11 +319,8 @@ run_inner() {
     inner_script_path=$(resolve_script_path)
     # 一次性降权至调用方非 root UID/GID，降权后以最小环境启动内部加载入口再从 0600 私有文件加载白名单环境；
     # 特权父进程不读取该文件，且任何环境变量值（含 *_PROXY）绝不进入命令行参数。
-    set +e
-    "${setpriv_bin}" --reuid="${uid}" --regid="${gid}" --init-groups -- \
-      "${env_bin}" -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash "${inner_script_path}" --__ns_run_exec_child__ "${env_file}" -- "$@"
-    rc=$?
-    set -e
+    run_supervised "${setpriv_bin}" --reuid="${uid}" --regid="${gid}" --init-groups -- \
+      "${env_bin}" -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash "${inner_script_path}" --__ns_run_exec_child__ "${env_file}" -- "$@" || rc=$?
   fi
 
   local after delta
@@ -289,6 +336,10 @@ run_inner() {
     exit "${rc}"
   fi
 
+  if [ -n "${supervised_cancel_sig}" ]; then
+    trap - "${supervised_cancel_sig}"
+    kill -s "${supervised_cancel_sig}" "$$"
+  fi
   exit "${rc}"
 }
 
@@ -357,9 +408,13 @@ env_dir=""
 cleanup_env_dir() {
   if [ -n "${env_dir}" ]; then
     rm -rf -- "${env_dir}" 2>/dev/null || true
+    env_dir=""
   fi
 }
 trap cleanup_env_dir EXIT
+trap 'cleanup_env_dir; trap - TERM EXIT; kill -s TERM "$$"' TERM
+trap 'cleanup_env_dir; trap - INT EXIT; kill -s INT "$$"' INT
+trap 'cleanup_env_dir; trap - HUP EXIT; kill -s HUP "$$"' HUP
 
 # 提权阶段严禁使用 sudo -E、严禁将代理或环境变量值写入命令行 argv，亦不向特权解释器传入调用方环境；
 # 白名单环境变量以 NUL 分隔写入 0600 仅属主可读的私有文件，由 setpriv 降权后的子进程读取后立即销毁。
@@ -384,11 +439,16 @@ if sudo -n -- /usr/bin/env -i -- "PATH=${TRUSTED_SYSTEM_PATH}" unshare -n true >
   )
 
   rc=0
-  sudo -n -- /usr/bin/env -i -- \
+  run_supervised sudo -n -- /usr/bin/env -i -- \
     "PATH=${TRUSTED_SYSTEM_PATH}" \
     "NS_RUN_INNER_MODE=rootns" \
     unshare -n /bin/bash "${script_path}" --__ns_run_inner__ \
     "rootns" "${caller_uid}" "${caller_gid}" "${env_file}" -- "$@" || rc=$?
+  cleanup_env_dir
+  if [ -n "${supervised_cancel_sig}" ]; then
+    trap - "${supervised_cancel_sig}" EXIT
+    kill -s "${supervised_cancel_sig}" "$$"
+  fi
   exit "${rc}"
 fi
 

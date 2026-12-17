@@ -1,6 +1,7 @@
 package tools_test
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
@@ -13,8 +14,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 const (
@@ -583,6 +587,252 @@ exec %q %q`, proxySentinel, proxySentinel, noProxySentinel, nonceSentinel, resul
 		}
 		if len(entries) != 0 {
 			t.Fatalf("expected TMPDIR cleaned up after exit, found %d leftover entries", len(entries))
+		}
+	})
+
+	t.Run("rootns_cancellation_propagates_sigterm_reaps_workload_and_cleans_env", func(t *testing.T) {
+		scriptPath, err := filepath.Abs("ns-run.sh")
+		if err != nil {
+			t.Fatalf("resolve ns-run.sh path: %v", err)
+		}
+		const proxySentinel = "http://proxy-user:synthetic-cancel-marker@192.0.2.56:8080"
+
+		for _, tc := range []struct {
+			name    string
+			useExec bool
+		}{
+			{name: "exec_stub", useExec: true},
+			{name: "non_exec_wrapper_stub", useExec: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stubDir := t.TempDir()
+				tmpRoot := t.TempDir()
+				sudoLog := filepath.Join(stubDir, "sudo-args.log")
+				processedLog := filepath.Join(stubDir, "processed.log")
+
+				writeStub := func(name, body string) string {
+					t.Helper()
+					p := filepath.Join(stubDir, name)
+					if err := os.WriteFile(p, []byte("#!/usr/bin/env bash\n"+body+"\n"), 0o755); err != nil {
+						t.Fatalf("write stub %s: %v", name, err)
+					}
+					return p
+				}
+
+				writeStub("unshare", "exit 1")
+				invokePrefix := "exec "
+				if !tc.useExec {
+					invokePrefix = ""
+				}
+				sudoBody := fmt.Sprintf(`set -euo pipefail
+printf 'CALL:%%s\n' "$*" >> %q
+if [[ "$*" == *"unshare -n true"* ]]; then
+  exit 0
+fi
+while [ "$#" -gt 0 ] && [ "$1" != "--__ns_run_inner__" ]; do
+  shift
+done
+shift
+env_file=$4
+shift 5
+%s/usr/bin/env -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash %q --__ns_run_exec_child__ "${env_file}" -- "$@"`, sudoLog, invokePrefix, scriptPath)
+				writeStub("sudo", sudoBody)
+
+				// 仅等待标准输入的工作进程（不触网），验证代理值到位后输出自身 PID，再阻塞读取 stdin。
+				workload := writeStub("stdin-workload.sh", fmt.Sprintf(`set -euo pipefail
+[ "${HTTP_PROXY:-}" = %q ] || { echo "workload missing HTTP_PROXY" >&2; exit 51; }
+printf 'WORKLOAD_READY pid=%%d\n' "$$"
+if IFS= read -r line; then
+  printf 'PROCESSED:%%s\n' "${line}" >> %q
+fi`, proxySentinel, processedLog))
+
+				callerPath := stubDir + ":/usr/local/bin:/usr/bin:/bin"
+				baseEnv := filterEnv(os.Environ(),
+					"OHMYNET_NS_RUN_ALLOW_SUDO", "PATH", "TMPDIR",
+					"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+					"http_proxy", "https_proxy", "no_proxy", "ALL_PROXY", "all_proxy",
+				)
+				baseEnv = append(baseEnv,
+					"PATH="+callerPath,
+					"TMPDIR="+tmpRoot,
+					"OHMYNET_NS_RUN_ALLOW_SUDO=1",
+					"HTTP_PROXY="+proxySentinel,
+				)
+
+				cmd := exec.Command(scriptPath, workload)
+				cmd.Env = baseEnv
+				stdinPipe, err := cmd.StdinPipe()
+				if err != nil {
+					t.Fatalf("stdin pipe: %v", err)
+				}
+				stdoutPipe, err := cmd.StdoutPipe()
+				if err != nil {
+					t.Fatalf("stdout pipe: %v", err)
+				}
+				var stderrBuf bytes.Buffer
+				cmd.Stderr = &stderrBuf
+
+				if err := cmd.Start(); err != nil {
+					t.Fatalf("start ns-run.sh: %v", err)
+				}
+				t.Cleanup(func() {
+					_ = stdinPipe.Close()
+					if cmd.Process != nil {
+						_ = cmd.Process.Kill()
+					}
+				})
+
+				readyCh := make(chan string, 1)
+				go func() {
+					sc := bufio.NewScanner(stdoutPipe)
+					if sc.Scan() {
+						readyCh <- sc.Text()
+					}
+					close(readyCh)
+				}()
+
+				var readyLine string
+				select {
+				case line, ok := <-readyCh:
+					if !ok {
+						t.Fatalf("workload exited before signaling ready; stderr:\n%s", stderrBuf.String())
+					}
+					readyLine = line
+				case <-time.After(5 * time.Second):
+					t.Fatalf("timed out waiting for workload ready signal; stderr:\n%s", stderrBuf.String())
+				}
+
+				if !strings.HasPrefix(readyLine, "WORKLOAD_READY pid=") {
+					t.Fatalf("unexpected ready line: %q", readyLine)
+				}
+				workloadPID, err := strconv.Atoi(strings.TrimPrefix(readyLine, "WORKLOAD_READY pid="))
+				if err != nil || workloadPID <= 0 {
+					t.Fatalf("parse workload pid from %q: %v", readyLine, err)
+				}
+
+				// 仅向本次测试启动的外层 ns-run.sh PID 发送 SIGTERM。
+				if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+					t.Fatalf("send SIGTERM to outer ns-run.sh: %v", err)
+				}
+
+				waitCh := make(chan error, 1)
+				go func() {
+					waitCh <- cmd.Wait()
+				}()
+				var waitErr error
+				select {
+				case waitErr = <-waitCh:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("timed out waiting for outer ns-run.sh to exit after SIGTERM")
+				}
+				if waitErr == nil {
+					t.Fatalf("expected non-zero exit / SIGTERM status after cancellation, got exit 0")
+				}
+
+				// 外层退出后立刻向原管道写入数据并关闭，确认工作进程已被取消且无法再处理后续输入。
+				_, _ = io.WriteString(stdinPipe, "AFTER_CANCEL\n")
+				_ = stdinPipe.Close()
+
+				deadline := time.Now().Add(2 * time.Second)
+				for {
+					err := syscall.Kill(workloadPID, 0)
+					if errors.Is(err, syscall.ESRCH) {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("workload pid %d still alive after outer ns-run.sh exited on SIGTERM (kill err=%v)", workloadPID, err)
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+
+				if rawProc, readErr := os.ReadFile(processedLog); readErr == nil {
+					t.Fatalf("cancelled workload unexpectedly processed post-cancel stdin:\n%s", string(rawProc))
+				}
+
+				entries, err := os.ReadDir(tmpRoot)
+				if err != nil {
+					t.Fatalf("read TMPDIR after cancellation: %v", err)
+				}
+				if len(entries) != 0 {
+					t.Fatalf("expected private env dir cleaned up on cancellation, found %d leftover entries", len(entries))
+				}
+
+				rawSudo, err := os.ReadFile(sudoLog)
+				if err != nil {
+					t.Fatalf("read sudo log: %v", err)
+				}
+				for _, forbidden := range []string{"synthetic-cancel-marker", "192.0.2.56", "HTTP_PROXY="} {
+					if strings.Contains(string(rawSudo), forbidden) || strings.Contains(stderrBuf.String(), forbidden) {
+						t.Fatalf("proxy sentinel %q leaked into argv/stderr", forbidden)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("rootns_error_exit_propagates_code_and_cleans_env", func(t *testing.T) {
+		scriptPath, err := filepath.Abs("ns-run.sh")
+		if err != nil {
+			t.Fatalf("resolve ns-run.sh path: %v", err)
+		}
+		stubDir := t.TempDir()
+		tmpRoot := t.TempDir()
+		sudoLog := filepath.Join(stubDir, "sudo-args.log")
+		const proxySentinel = "http://proxy-user:synthetic-error-marker@192.0.2.57:8080"
+
+		writeStub := func(name, body string) string {
+			t.Helper()
+			p := filepath.Join(stubDir, name)
+			if err := os.WriteFile(p, []byte("#!/usr/bin/env bash\n"+body+"\n"), 0o755); err != nil {
+				t.Fatalf("write stub %s: %v", name, err)
+			}
+			return p
+		}
+		writeStub("unshare", "exit 1")
+		sudoBody := fmt.Sprintf(`set -euo pipefail
+printf 'CALL:%%s\n' "$*" >> %q
+if [[ "$*" == *"unshare -n true"* ]]; then
+  exit 0
+fi
+while [ "$#" -gt 0 ] && [ "$1" != "--__ns_run_inner__" ]; do
+  shift
+done
+shift
+env_file=$4
+shift 5
+exec /usr/bin/env -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash %q --__ns_run_exec_child__ "${env_file}" -- "$@"`, sudoLog, scriptPath)
+		writeStub("sudo", sudoBody)
+
+		failChild := writeStub("fail-child.sh", fmt.Sprintf(`set -euo pipefail
+[ "${HTTP_PROXY:-}" = %q ] || exit 61
+exit 19`, proxySentinel))
+
+		cmd := exec.Command(scriptPath, failChild)
+		cmd.Env = append(
+			filterEnv(os.Environ(), "OHMYNET_NS_RUN_ALLOW_SUDO", "PATH", "TMPDIR", "HTTP_PROXY"),
+			"PATH="+stubDir+":/usr/local/bin:/usr/bin:/bin",
+			"TMPDIR="+tmpRoot,
+			"OHMYNET_NS_RUN_ALLOW_SUDO=1",
+			"HTTP_PROXY="+proxySentinel,
+		)
+		out, runErr := cmd.CombinedOutput()
+		var exitErr *exec.ExitError
+		if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 19 {
+			t.Fatalf("expected child exit code 19 propagated, got err=%v\noutput:\n%s", runErr, string(out))
+		}
+		entries, err := os.ReadDir(tmpRoot)
+		if err != nil {
+			t.Fatalf("read TMPDIR after error exit: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected private env dir cleaned up on error exit, found %d leftover entries", len(entries))
+		}
+		rawSudo, err := os.ReadFile(sudoLog)
+		if err != nil {
+			t.Fatalf("read sudo log: %v", err)
+		}
+		if strings.Contains(string(rawSudo), "synthetic-error-marker") || strings.Contains(string(out), "synthetic-error-marker") {
+			t.Fatalf("proxy sentinel leaked into sudo argv or output")
 		}
 	})
 
