@@ -305,8 +305,8 @@ func (s *Service) SetLogger(logger *slog.Logger) {
 	}
 }
 
-// RegisterRefChecker 注册匿名跨模块引用检查回调（仅供单元测试使用；生产组合根须使用 RegisterNamedRefChecker）。
-func (s *Service) RegisterRefChecker(fn RefChecker) {
+// RegisterRefCheckerForTest 注册匿名跨模块引用检查回调（仅供单元测试使用；生产组合根须使用 RegisterNamedRefChecker）。
+func (s *Service) RegisterRefCheckerForTest(fn RefChecker) {
 	if fn == nil {
 		return
 	}

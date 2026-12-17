@@ -177,8 +177,8 @@ func setupTunnelTestEnv(t *testing.T) *tunnelTestEnv {
 		OnInstanceChanged: tunSvc.OnMihomoInstanceChanged,
 		OnAfterDelete:     managedSvc.OnAfterDeleteInstance,
 	})
-	secSvc.RegisterRefChecker(mihomoSvc.FindSecretReferences)
-	secSvc.RegisterRefChecker(tunSvc.FindSecretReferences)
+	secSvc.RegisterRefCheckerForTest(mihomoSvc.FindSecretReferences)
+	secSvc.RegisterRefCheckerForTest(tunSvc.FindSecretReferences)
 
 	return env
 }

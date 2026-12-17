@@ -654,11 +654,11 @@ func newExposureTestEnv(t *testing.T) *exposureTestEnv {
 	expSvc.SetOnOwnDomainsChanged(func() {
 		env.ownDomainsInvalidated.Add(1)
 	})
-	ddnsSvc.RegisterProviderRefChecker(expSvc.CheckDNSProviderReferences)
+	ddnsSvc.RegisterProviderRefCheckerForTest(expSvc.CheckDNSProviderReferences)
 	ddnsSvc.RegisterIPSourceRefChecker(expSvc.CheckIPSourceReferences)
 	acmeSvc.RegisterAccountRefChecker(expSvc.CheckACMEAccountReferences)
 	tunnelSvc.RegisterServerRefChecker(expSvc.CheckFRPServerReferences)
-	secSvc.RegisterRefChecker(expSvc.FindSecretReferences)
+	secSvc.RegisterRefCheckerForTest(expSvc.FindSecretReferences)
 
 	t.Cleanup(expSvc.Stop)
 	env.expSvc = expSvc

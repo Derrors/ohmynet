@@ -258,8 +258,8 @@ func setupAgentTestEnv(t *testing.T, netCfg *netx.Config, resolveFn func(context
 	tunnelSvc.SetAgentProvider(&tunnelAgentAdapter{svc: agentSvc})
 	agentSvc.SetFRPServerRefChecker(tunnelSvc.CheckAgentReferences)
 	agentSvc.SetOnFRPSConfigApplied(tunnelSvc.OnAgentFRPSConfigApplied)
-	secretSvc.RegisterRefChecker(tunnelSvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(agentSvc.CheckSecretReferences)
+	secretSvc.RegisterRefCheckerForTest(tunnelSvc.FindSecretReferences)
+	secretSvc.RegisterRefCheckerForTest(agentSvc.CheckSecretReferences)
 
 	return &agentTestEnv{
 		app:         app,

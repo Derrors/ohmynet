@@ -154,13 +154,13 @@ func NewReadOnlyUPnPClient(netMgr *netx.Manager, logger *slog.Logger) *ReadOnlyU
 	}
 }
 
-// SetSOAPCallHook 注册只读 SOAP 请求日志回调（供测试断言无非白名单动作发出）。
-func (c *ReadOnlyUPnPClient) SetSOAPCallHook(fn func(SOAPCallLog)) {
+// SetSOAPCallHookForTest 注册只读 SOAP 请求日志回调（供测试断言无非白名单动作发出）。
+func (c *ReadOnlyUPnPClient) SetSOAPCallHookForTest(fn func(SOAPCallLog)) {
 	c.onSOAPCall = fn
 }
 
-// SetHTTPClientFactory 仅用于单元测试注入自定义 HTTP 客户端（仍会强制禁用重定向）。
-func (c *ReadOnlyUPnPClient) SetHTTPClientFactory(fn func(srcV4 netip.Addr) *http.Client) {
+// SetHTTPClientFactoryForTest 仅用于单元测试注入自定义 HTTP 客户端（仍会强制禁用重定向）。
+func (c *ReadOnlyUPnPClient) SetHTTPClientFactoryForTest(fn func(srcV4 netip.Addr) *http.Client) {
 	c.httpClientFactory = fn
 }
 

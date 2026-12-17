@@ -415,11 +415,11 @@ func TestReadOnlyUPnPWhitelistAndSOAPAudit(t *testing.T) {
 	}
 	mgr := netx.NewManager(netx.Config{Sys: referenceSysNet()})
 	client := netdiag.NewReadOnlyUPnPClient(mgr, nil)
-	client.SetHTTPClientFactory(func(netip.Addr) *http.Client {
+	client.SetHTTPClientFactoryForTest(func(netip.Addr) *http.Client {
 		return &http.Client{Transport: handlerRoundTripper{h: handler}}
 	})
 	var logged []netdiag.SOAPCallLog
-	client.SetSOAPCallHook(func(l netdiag.SOAPCallLog) {
+	client.SetSOAPCallHookForTest(func(l netdiag.SOAPCallLog) {
 		logged = append(logged, l)
 	})
 

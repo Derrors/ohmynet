@@ -200,7 +200,7 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 
 	t.Run("mid-transaction failure rolls back every table atomically", func(t *testing.T) {
 		db, w := newTestWriter(t)
-		w.SetBeforeCommitHook(func(_ *sql.Tx) error {
+		w.SetBeforeCommitHookForTest(func(_ *sql.Tx) error {
 			return errors.New("simulated disk failure before commit")
 		})
 		err := w.WriteTrafficBatch(ctx, testInst, []writer.TrafficUpdate{{
@@ -227,7 +227,7 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 		}
 
 		// 清除故障后重试应干净落库且无双倍计数
-		w.SetBeforeCommitHook(nil)
+		w.SetBeforeCommitHookForTest(nil)
 		if err := w.WriteTrafficBatch(ctx, testInst, []writer.TrafficUpdate{{
 			Domain:      "atomic.example.com",
 			IP:          "203.0.113.20",
@@ -286,7 +286,7 @@ func TestWriterEnqueueTimeoutDuringCommitNeverDoubleWrites(t *testing.T) {
 
 	hookEntered := make(chan struct{})
 	releaseCommit := make(chan struct{})
-	w.SetBeforeCommitHook(func(_ *sql.Tx) error {
+	w.SetBeforeCommitHookForTest(func(_ *sql.Tx) error {
 		close(hookEntered)
 		<-releaseCommit
 		return nil
@@ -339,7 +339,7 @@ func TestWriterEnqueueCanceledBeforeStartSkipsWrite(t *testing.T) {
 	blockFirst := make(chan struct{})
 	firstEntered := make(chan struct{})
 	firstOnce := true
-	w.SetBeforeCommitHook(func(_ *sql.Tx) error {
+	w.SetBeforeCommitHookForTest(func(_ *sql.Tx) error {
 		if firstOnce {
 			firstOnce = false
 			close(firstEntered)

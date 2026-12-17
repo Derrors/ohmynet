@@ -68,6 +68,29 @@ lint: web/node_modules
 		echo "$$dead"; \
 		exit 1; \
 	fi
+	@set -euo pipefail; \
+	allowed=$$(printf '%s\n' \
+		'internal/agentd/state.go: unreachable func: StateStore.RotateFRPSCACertForTest' \
+		'internal/netx/dial_guard.go: unreachable func: SetOutboundDialGuardForTest' \
+		'internal/traffic/importer/importer.go: unreachable func: SetStageHooksForTest'); \
+	dead_prod=$$(CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod deadcode ./cmd/... ./tools/...); \
+	unexpected=""; \
+	while IFS= read -r line; do \
+		[ -z "$$line" ] && continue; \
+		norm=$$(printf '%s' "$$line" | sed -E 's/^([^:]+):[0-9]+:[0-9]+:/\1:/'); \
+		case "$$norm" in \
+			*ForTest) ;; \
+			*) unexpected="$${unexpected}$${line}"$$'\n'; continue ;; \
+		esac; \
+		if ! printf '%s\n' "$$allowed" | grep -Fxq -- "$$norm"; then \
+			unexpected="$${unexpected}$${line}"$$'\n'; \
+		fi; \
+	done <<< "$$dead_prod"; \
+	if [ -n "$$unexpected" ]; then \
+		echo "The following Go functions are unreachable from production binaries (deadcode ./cmd/... ./tools/...):"; \
+		printf '%s' "$$unexpected"; \
+		exit 1; \
+	fi
 	bash -n tools/ns-run.sh
 	@if command -v shellcheck >/dev/null 2>&1; then shellcheck tools/ns-run.sh; fi
 	CGO_ENABLED=0 go run ./tools/check-fixtures .

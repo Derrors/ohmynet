@@ -989,7 +989,7 @@ func TestValidateNamedProviderRefCheckersEnforcesBidirectionalSetAndNoUnnamed(t 
 		if err := svc.RegisterNamedProviderRefChecker("acme", noop); err != nil {
 			t.Fatal(err)
 		}
-		svc.RegisterProviderRefChecker(noop)
+		svc.RegisterProviderRefCheckerForTest(noop)
 		if err := svc.ValidateNamedProviderRefCheckers("acme"); !errors.Is(err, ddns.ErrDependencyMissing) {
 			t.Fatalf("expected ErrDependencyMissing when unnamed provider checker is present, got %v", err)
 		}

@@ -202,7 +202,7 @@ func TestInboundFlushFailureRetainsAndMergesDeltasWithoutLoss(t *testing.T) {
 	env.trafficSvc.SetInboundSources(routeSrc, tunnelSrc)
 
 	// 1. 注入一次写失败：DrainInboundStats 已经把增量取出，但提交失败。
-	env.trafficSvc.Writer().SetBeforeCommitHook(func(_ *sql.Tx) error {
+	env.trafficSvc.Writer().SetBeforeCommitHookForTest(func(_ *sql.Tx) error {
 		return errors.New("simulated inbound disk error")
 	})
 	if err := env.trafficSvc.FlushInboundNow(ctx); err == nil {
@@ -210,7 +210,7 @@ func TestInboundFlushFailureRetainsAndMergesDeltasWithoutLoss(t *testing.T) {
 	}
 
 	// 2. 解除故障，时间前进 1 分钟并追加第二批新增量，再刷盘。
-	env.trafficSvc.Writer().SetBeforeCommitHook(nil)
+	env.trafficSvc.Writer().SetBeforeCommitHookForTest(nil)
 	env.setNow(now.Add(1 * time.Minute))
 	routeSrc.deltas = []writer.InboundRouteDelta{
 		{
@@ -419,7 +419,7 @@ func TestInboundPendingBufferCapEvictsOldestMinuteOnRepeatedFailures(t *testing.
 	routeSrc := &stubInboundRouteSource{}
 	env.trafficSvc.SetInboundSources(routeSrc, nil)
 
-	env.trafficSvc.Writer().SetBeforeCommitHook(func(_ *sql.Tx) error {
+	env.trafficSvc.Writer().SetBeforeCommitHookForTest(func(_ *sql.Tx) error {
 		return errors.New("simulated persistent write failure")
 	})
 
@@ -446,7 +446,7 @@ func TestInboundPendingBufferCapEvictsOldestMinuteOnRepeatedFailures(t *testing.
 	}
 
 	// 恢复写入后，应只落盘较新的 2 个分钟（rt-min-1 和 rt-min-2），总请求 = 2 + 3 = 5。
-	env.trafficSvc.Writer().SetBeforeCommitHook(nil)
+	env.trafficSvc.Writer().SetBeforeCommitHookForTest(nil)
 	if err := env.trafficSvc.FlushInboundNow(ctx); err != nil {
 		t.Fatalf("recovery FlushInboundNow failed: %v", err)
 	}

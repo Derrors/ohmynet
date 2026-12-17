@@ -984,7 +984,7 @@ func TestM3aSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 	}
 
 	// S13: 删除被业务模块引用的密钥必须返回 ErrInUse
-	secSvc.RegisterRefChecker(func(_ context.Context, secretID string) ([]string, error) {
+	secSvc.RegisterRefCheckerForTest(func(_ context.Context, secretID string) ([]string, error) {
 		if secretID == created.ID {
 			return []string{"ingress_route:portal.example.com"}, nil
 		}
@@ -1044,7 +1044,7 @@ func TestValidateNamedRefCheckersEnforcesBidirectionalSetAndNoUnnamed(t *testing
 		if err := svc.RegisterNamedRefChecker("mihomo", noop); err != nil {
 			t.Fatal(err)
 		}
-		svc.RegisterRefChecker(noop)
+		svc.RegisterRefCheckerForTest(noop)
 		if err := svc.ValidateNamedRefCheckers("mihomo"); !errors.Is(err, secret.ErrDependencyMissing) {
 			t.Fatalf("expected ErrDependencyMissing when unnamed checker is present, got %v", err)
 		}

@@ -653,11 +653,11 @@ func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
 
 		entered := make(chan struct{})
 		release := make(chan struct{})
-		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+		svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(func(_ string) {
 			close(entered)
 			<-release
 		})
-		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+		defer svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(nil)
 
 		conn := dialWS(ticket)
 		defer conn.CloseNow()
@@ -700,11 +700,11 @@ func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
 
 		entered := make(chan struct{})
 		release := make(chan struct{})
-		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+		svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(func(_ string) {
 			close(entered)
 			<-release
 		})
-		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+		defer svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(nil)
 
 		conn := dialWS(ticket)
 		defer conn.CloseNow()
@@ -733,11 +733,11 @@ func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
 
 		entered := make(chan struct{})
 		release := make(chan struct{})
-		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+		svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(func(_ string) {
 			close(entered)
 			<-release
 		})
-		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+		defer svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(nil)
 
 		conn := dialWS(ticket)
 		defer conn.CloseNow()
@@ -769,11 +769,11 @@ func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
 
 		entered := make(chan struct{})
 		release := make(chan struct{})
-		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+		svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(func(_ string) {
 			close(entered)
 			<-release
 		})
-		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+		defer svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(nil)
 
 		conn := dialWS(ticket)
 		defer conn.CloseNow()

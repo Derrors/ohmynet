@@ -517,8 +517,8 @@ func (g *Guard) SSEHeartbeatInterval() time.Duration {
 	return d
 }
 
-// SetAfterAcceptHook 仅供测试在握手 Accept 之后、登记活跃连接之前注入确定性同步点。
-func (g *Guard) SetAfterAcceptHook(fn func(userID string)) {
+// SetAfterAcceptHookForTest 仅供测试在握手 Accept 之后、登记活跃连接之前注入确定性同步点。
+func (g *Guard) SetAfterAcceptHookForTest(fn func(userID string)) {
 	g.mu.Lock()
 	g.afterAcceptHook = fn
 	g.mu.Unlock()

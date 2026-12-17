@@ -1019,7 +1019,7 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	ddnsSvc.RegisterProviderRefChecker(func(c context.Context, pid string) ([]ddns.RefRecord, error) {
+	ddnsSvc.RegisterProviderRefCheckerForTest(func(c context.Context, pid string) ([]ddns.RefRecord, error) {
 		refs, rErr := svc.FindDNSProviderReferences(c, pid)
 		if rErr != nil {
 			return nil, rErr

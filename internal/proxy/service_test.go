@@ -397,7 +397,7 @@ func newTestProxyHarness(t *testing.T, initialConfigYAML string) *testProxyHarne
 		OnInstanceUpdated:     svc.OnMihomoInstanceUpdated,
 		OnInstanceChanged:     svc.OnMihomoInstanceChanged,
 	})
-	secretSvc.RegisterRefChecker(svc.FindSecretReferences)
+	secretSvc.RegisterRefCheckerForTest(svc.FindSecretReferences)
 	h.svc = svc
 	return h
 }

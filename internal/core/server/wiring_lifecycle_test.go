@@ -882,7 +882,7 @@ func TestServicesStartFailsWhenRequiredDependencyMissing(t *testing.T) {
 		{
 			name: "unnamed_secret_ref_checker_mixed_with_named",
 			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
-				svcs.Secret.RegisterRefChecker(svcs.Mihomo.FindSecretReferences)
+				svcs.Secret.RegisterRefCheckerForTest(svcs.Mihomo.FindSecretReferences)
 			},
 			wantErr:    secret.ErrDependencyMissing,
 			wantSubstr: "unnamed",
@@ -900,7 +900,7 @@ func TestServicesStartFailsWhenRequiredDependencyMissing(t *testing.T) {
 		{
 			name: "unnamed_ddns_provider_ref_checker_mixed_with_named",
 			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
-				svcs.DDNS.RegisterProviderRefChecker(svcs.Exposure.CheckDNSProviderReferences)
+				svcs.DDNS.RegisterProviderRefCheckerForTest(svcs.Exposure.CheckDNSProviderReferences)
 			},
 			wantErr:    ddns.ErrDependencyMissing,
 			wantSubstr: "unnamed",

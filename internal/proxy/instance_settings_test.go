@@ -761,7 +761,7 @@ func TestImportRoundTripSaveDoesNotClobberConcurrentPathReset(t *testing.T) {
 func TestPathChangeResetCleansUpOrphanDeployedArtifactSecret(t *testing.T) {
 	ctx := context.Background()
 	h, mihomoSvc := setupInstanceSettingsTest(t)
-	h.secretSvc.RegisterRefChecker(h.svc.FindSecretReferences)
+	h.secretSvc.RegisterRefCheckerForTest(h.svc.FindSecretReferences)
 	importAndEnableFull(t, h)
 
 	prev, err := h.svc.PreviewApply(ctx, h.instanceID)

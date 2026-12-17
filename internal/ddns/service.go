@@ -165,8 +165,8 @@ func (s *Service) Registry() *provider.Registry {
 	return s.registry
 }
 
-// RegisterProviderRefChecker 注册匿名 DNS 服务商引用检查器（仅供单元测试使用；生产组合根须使用 RegisterNamedProviderRefChecker）。
-func (s *Service) RegisterProviderRefChecker(fn ProviderRefChecker) {
+// RegisterProviderRefCheckerForTest 注册匿名 DNS 服务商引用检查器（仅供单元测试使用；生产组合根须使用 RegisterNamedProviderRefChecker）。
+func (s *Service) RegisterProviderRefCheckerForTest(fn ProviderRefChecker) {
 	if fn == nil {
 		return
 	}

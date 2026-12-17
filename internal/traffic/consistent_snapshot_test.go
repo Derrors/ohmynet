@@ -251,7 +251,7 @@ func TestBatchBufferEvictionSyncsRealtimeSummaryWithDB(t *testing.T) {
 	defer col.Stop(ctx)
 
 	// 阻塞写库，模拟持续写失败触发硬容量按最旧分钟驱逐。
-	svc.Writer().SetBeforeCommitHook(func(_ *sql.Tx) error {
+	svc.Writer().SetBeforeCommitHookForTest(func(_ *sql.Tx) error {
 		return errors.New("simulated disk full")
 	})
 
@@ -308,7 +308,7 @@ func TestBatchBufferEvictionSyncsRealtimeSummaryWithDB(t *testing.T) {
 	}
 
 	// 恢复写库并刷盘后，GetSummary 仍与落库结果严格一致。
-	svc.Writer().SetBeforeCommitHook(nil)
+	svc.Writer().SetBeforeCommitHookForTest(nil)
 	out := col.FlushNow(ctx)
 	if !out.TrafficOK {
 		t.Fatalf("FlushNow after recovery failed: %v", out.TrafficErr)

@@ -1405,7 +1405,7 @@ func TestSecretReferencedOnlyByAppliedBlocksDeletion(t *testing.T) {
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
-	env.secretSvc.RegisterRefChecker(svc.FindSecretReferences)
+	env.secretSvc.RegisterRefCheckerForTest(svc.FindSecretReferences)
 
 	_, keyPEM1 := generateTestSelfSignedCertAndKey(t)
 	_, keyPEM2 := generateTestSelfSignedCertAndKey(t)

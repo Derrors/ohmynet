@@ -134,8 +134,8 @@ func New(db *storage.DB, nowFn func() time.Time) *Writer {
 	return w
 }
 
-// SetBeforeCommitHook 仅供单元测试在批量写事务 Commit 前注入错误。
-func (w *Writer) SetBeforeCommitHook(fn func(tx *sql.Tx) error) {
+// SetBeforeCommitHookForTest 仅供单元测试在批量写事务 Commit 前注入错误。
+func (w *Writer) SetBeforeCommitHookForTest(fn func(tx *sql.Tx) error) {
 	w.hookMu.Lock()
 	w.beforeCommitHook = fn
 	w.hookMu.Unlock()

@@ -22,7 +22,7 @@ func (s *Service) SetConsoleWSAfterAcceptHook(fn func(userID string)) {
 	if s.console == nil || s.console.logGuard == nil {
 		return
 	}
-	s.console.logGuard.SetAfterAcceptHook(fn)
+	s.console.logGuard.SetAfterAcceptHookForTest(fn)
 }
 
 // SetBeforeRecordApplyWarningsTxHookForTest 仅供并发测试在 RecordApplyWarnings 进入写事务前注入同步点。

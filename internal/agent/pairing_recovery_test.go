@@ -160,7 +160,7 @@ func TestResolveActiveTokenPendingErrorHandling(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				secSvc.RegisterRefChecker(svc.CheckSecretReferences)
+				secSvc.RegisterRefCheckerForTest(svc.CheckSecretReferences)
 
 				created, err := secSvc.Create(context.Background(), "admin", "127.0.0.1", secret.CreateInput{
 					Name:  "probe-ref-err-" + tc.name,

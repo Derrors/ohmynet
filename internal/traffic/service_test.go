@@ -940,7 +940,7 @@ func TestFindSecretReferencesBlocksMaxMindLicenseDeletion(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
 
-	env.secretSvc.RegisterRefChecker(env.trafficSvc.FindSecretReferences)
+	env.secretSvc.RegisterRefCheckerForTest(env.trafficSvc.FindSecretReferences)
 
 	sec, err := env.secretSvc.Create(ctx, env.adminID, "127.0.0.1", secret.CreateInput{
 		Name:  "maxmind-license-test",
@@ -1169,13 +1169,13 @@ func TestWSConcurrentSlotReservationPreventsAcceptRace(t *testing.T) {
 	hookEntered := make(chan struct{})
 	releaseHook := make(chan struct{})
 	var hookOnce sync.Once
-	env.trafficSvc.WS().SetAfterAcceptHook(func(_ string) {
+	env.trafficSvc.WS().GuardForTest().SetAfterAcceptHookForTest(func(_ string) {
 		hookOnce.Do(func() {
 			close(hookEntered)
 			<-releaseHook
 		})
 	})
-	defer env.trafficSvc.WS().SetAfterAcceptHook(nil)
+	defer env.trafficSvc.WS().GuardForTest().SetAfterAcceptHookForTest(nil)
 
 	c8, _, err := dialOne()
 	if err != nil {
@@ -1203,7 +1203,7 @@ func TestWSConcurrentSlotReservationPreventsAcceptRace(t *testing.T) {
 
 	// 放行第 8 条并确认其顺利登记；随后关闭第 8 条，验证释放后可再建立新连接（无槽位泄漏）。
 	close(releaseHook)
-	env.trafficSvc.WS().SetAfterAcceptHook(nil)
+	env.trafficSvc.WS().GuardForTest().SetAfterAcceptHookForTest(nil)
 	deadline := time.Now().Add(3 * time.Second)
 	for env.trafficSvc.WS().ClientCount() < 8 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)

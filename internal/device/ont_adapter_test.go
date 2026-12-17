@@ -157,7 +157,7 @@ func TestONTAdapterAuthFailPauseMinIntervalNotificationsAndZeroLeakSentinel(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	secSvc.RegisterRefChecker(svc.CheckSecretReferences)
+	secSvc.RegisterRefCheckerForTest(svc.CheckSecretReferences)
 
 	router, _ := apis.NewRouter(app)
 	svc.RegisterRoutes(&core.ServeEvent{App: app, Router: router})
