@@ -9,7 +9,7 @@ LDFLAGS := -s -w \
 	-X github.com/Derrors/ohmynet/internal/core/version.Commit=$(COMMIT) \
 	-X github.com/Derrors/ohmynet/internal/core/version.BuildTime=$(BUILD_TIME)
 
-.PHONY: web-install web-build build build-arm64 build-agent build-agent-amd64 build-agent-arm64 test lint dev clean
+.PHONY: web-install web-build build build-arm64 build-agent build-agent-amd64 build-agent-arm64 test test-ns-runner test-app lint dev clean
 
 web/node_modules: web/package.json web/pnpm-lock.yaml
 	cd web && pnpm install --frozen-lockfile
@@ -45,9 +45,16 @@ build-agent-arm64:
 	mkdir -p bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/ohmynet-agent-linux-arm64 ./cmd/ohmynet-agent
 
-test: web/node_modules
-	CGO_ENABLED=0 go test -count=1 ./...
+test-ns-runner:
+	CGO_ENABLED=0 go test -count=1 ./tools
+
+test-app: web/node_modules
+	@set -euo pipefail; \
+	pkgs=$$(CGO_ENABLED=0 go list ./... | grep -vx 'github.com/Derrors/ohmynet/tools'); \
+	CGO_ENABLED=0 go test -count=1 $$pkgs
 	cd web && pnpm test
+
+test: test-ns-runner test-app
 
 lint: web/node_modules
 	@set -euo pipefail; \

@@ -213,54 +213,182 @@ func TestNSRunScript(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit_ci_mode_isolates_privileged_env_and_forwards_helper_mode", func(t *testing.T) {
+	t.Run("explicit_ci_mode_isolates_privileged_env_hides_proxy_values_and_supports_nested_invocation", func(t *testing.T) {
 		scriptPath, err := filepath.Abs("ns-run.sh")
 		if err != nil {
 			t.Fatalf("resolve ns-run.sh path: %v", err)
 		}
 		stubDir := t.TempDir()
+		tmpRoot := t.TempDir()
 		sudoLog := filepath.Join(stubDir, "sudo-args.log")
-		writeStub := func(name, body string) {
+		permLog := filepath.Join(stubDir, "env-perms.log")
+		resultLog := filepath.Join(stubDir, "child-result.log")
+		bashEnvLog := filepath.Join(stubDir, "bash-env.log")
+		// 仅在测试私有临时目录下创建受控 BASH_ENV 文件，绝不引用公共 /tmp 固定路径。
+		bashEnvScript := filepath.Join(stubDir, "controlled-bash-env.sh")
+		if err := os.WriteFile(bashEnvScript, []byte(fmt.Sprintf("printf 'BASH_ENV_EXEC mode=%%s\\n' \"${NS_RUN_INNER_MODE:-outer}\" >> %q\n", bashEnvLog)), 0o600); err != nil {
+			t.Fatalf("write controlled bash env script: %v", err)
+		}
+
+		writeStub := func(name, body string) string {
 			t.Helper()
 			p := filepath.Join(stubDir, name)
 			if err := os.WriteFile(p, []byte("#!/usr/bin/env bash\n"+body+"\n"), 0o755); err != nil {
 				t.Fatalf("write stub %s: %v", name, err)
 			}
+			return p
 		}
+
+		const proxySentinel = "http://proxy-user:synthetic-proxy-marker@192.0.2.55:8080"
+		const noProxySentinel = "127.0.0.1,localhost"
+
+		// 模拟不支持非特权 userns 的受限 CI Runner。
 		writeStub("unshare", "exit 1")
-		// 记录每次 sudo 替身调用的参数（不执行真实提权）。
-		writeStub("sudo", fmt.Sprintf("printf 'CALL:%%s\\n' \"$*\" >> %q\nexit 0", sudoLog))
+
+		// 无特权 sudo 替身：记录完整 argv，校验 0600/0700 私有 env 文件权限，
+		// 并模拟 setpriv 降权后以 env -i 执行真实的 --__ns_run_exec_child__ 逻辑（不调用真实 sudo）。
+		sudoBody := fmt.Sprintf(`set -euo pipefail
+printf 'CALL:%%s\n' "$*" >> %q
+if [[ "$*" == *"unshare -n true"* ]]; then
+  exit 0
+fi
+while [ "$#" -gt 0 ] && [ "$1" != "--__ns_run_inner__" ]; do
+  shift
+done
+if [ "$#" -lt 7 ]; then
+  echo "malformed inner invocation in sudo stub: $*" >&2
+  exit 91
+fi
+shift
+mode=$1
+env_file=$4
+delim=$5
+shift 5
+if [ "${mode}" != "rootns" ] || [ "${delim}" != "--" ]; then
+  echo "unexpected rootns args in sudo stub: mode=${mode} delim=${delim}" >&2
+  exit 92
+fi
+file_perm=$(stat -c '%%a' "${env_file}")
+dir_perm=$(stat -c '%%a' "$(dirname -- "${env_file}")")
+printf 'PERMS:dir=%%s file=%%s\n' "${dir_perm}" "${file_perm}" >> %q
+exec /usr/bin/env -i -- /bin/bash %q --__ns_run_exec_child__ "${env_file}" -- "$@"`, sudoLog, permLog, scriptPath)
+		writeStub("sudo", sudoBody)
+
+		grandChild := writeStub("grand-child.sh", fmt.Sprintf(`set -euo pipefail
+[ "${HTTP_PROXY:-}" = %q ] || { echo "grandchild missing HTTP_PROXY" >&2; exit 41; }
+[ "${HTTPS_PROXY:-}" = %q ] || { echo "grandchild missing HTTPS_PROXY" >&2; exit 42; }
+[ "${NO_PROXY:-}" = %q ] || { echo "grandchild missing NO_PROXY" >&2; exit 43; }
+[ "${OHMYNET_NS_RUN_HELPER_MODE:-}" = "loopback_ok" ] || { echo "grandchild missing helper mode" >&2; exit 44; }
+[ "${OHMYNET_NS_RUN_ALLOW_SUDO:-}" = "1" ] || { echo "grandchild missing allow sudo" >&2; exit 45; }
+[ -z "${BASH_ENV+x}" ] || { echo "grandchild unexpectedly saw BASH_ENV" >&2; exit 46; }
+printf 'INNER_OK\n' >> %q`, proxySentinel, proxySentinel, noProxySentinel, resultLog))
+
+		outerChild := writeStub("outer-child.sh", fmt.Sprintf(`set -euo pipefail
+[ "${HTTP_PROXY:-}" = %q ] || { echo "outer child missing HTTP_PROXY" >&2; exit 31; }
+[ "${HTTPS_PROXY:-}" = %q ] || { echo "outer child missing HTTPS_PROXY" >&2; exit 32; }
+[ "${NO_PROXY:-}" = %q ] || { echo "outer child missing NO_PROXY" >&2; exit 33; }
+[ "${OHMYNET_NS_RUN_HELPER_MODE:-}" = "loopback_ok" ] || { echo "outer child missing helper mode" >&2; exit 34; }
+[ "${OHMYNET_NS_RUN_ALLOW_SUDO:-}" = "1" ] || { echo "outer child missing allow sudo" >&2; exit 35; }
+[ -z "${BASH_ENV+x}" ] || { echo "outer child unexpectedly saw BASH_ENV" >&2; exit 36; }
+printf 'OUTER_OK\n' >> %q
+# 在降权后的子环境中再次启动内层 ns-run.sh，验证「外层 → 降权环境 → 内层」嵌套链路。
+exec %q %q`, proxySentinel, proxySentinel, noProxySentinel, resultLog, scriptPath, grandChild))
 
 		callerPath := stubDir + ":/usr/local/bin:/usr/bin:/bin"
-		baseEnv := filterEnv(os.Environ(), "OHMYNET_NS_RUN_ALLOW_SUDO", "OHMYNET_NS_RUN_HELPER_MODE", "BASH_ENV", "PATH")
+		baseEnv := filterEnv(os.Environ(),
+			"OHMYNET_NS_RUN_ALLOW_SUDO", "OHMYNET_NS_RUN_HELPER_MODE", "BASH_ENV", "PATH",
+			"TMPDIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+			"http_proxy", "https_proxy", "no_proxy", "ALL_PROXY", "all_proxy",
+		)
 		baseEnv = append(baseEnv,
 			"PATH="+callerPath,
+			"TMPDIR="+tmpRoot,
 			"OHMYNET_NS_RUN_ALLOW_SUDO=1",
 			"OHMYNET_NS_RUN_HELPER_MODE=loopback_ok",
-			"BASH_ENV=/tmp/untrusted-bash-env.sh",
+			"HTTP_PROXY="+proxySentinel,
+			"HTTPS_PROXY="+proxySentinel,
+			"NO_PROXY="+noProxySentinel,
+			"BASH_ENV="+bashEnvScript,
 		)
-		cmd := exec.Command(scriptPath, "true")
+		cmd := exec.Command(scriptPath, outerChild)
 		cmd.Env = baseEnv
 		out, runErr := cmd.CombinedOutput()
 		if runErr != nil {
-			t.Fatalf("expected stubbed explicit CI mode to exit 0, got %v:\n%s", runErr, string(out))
+			t.Fatalf("expected outer->dropped->inner CI flow to exit 0, got %v:\n%s", runErr, string(out))
 		}
+
+		rawResult, err := os.ReadFile(resultLog)
+		if err != nil {
+			t.Fatalf("read child result log: %v", err)
+		}
+		if !strings.Contains(string(rawResult), "OUTER_OK") || !strings.Contains(string(rawResult), "INNER_OK") {
+			t.Fatalf("expected both OUTER_OK and INNER_OK from nested CI flow, got:\n%s", string(rawResult))
+		}
+
 		rawLog, err := os.ReadFile(sudoLog)
 		if err != nil {
 			t.Fatalf("read sudo stub log: %v", err)
 		}
 		logStr := string(rawLog)
+		if gotCalls := strings.Count(logStr, "CALL:"); gotCalls != 4 {
+			t.Fatalf("expected 4 sudo stub calls (outer probe+exec and inner probe+exec), got %d:\n%s", gotCalls, logStr)
+		}
 		if strings.Contains(logStr, " -E ") {
 			t.Fatalf("CI privileged mode must not pass -E to sudo:\n%s", logStr)
 		}
 		if !strings.Contains(logStr, "/usr/bin/env -i -- PATH=/usr/sbin:/sbin:/usr/bin:/bin NS_RUN_INNER_MODE=rootns unshare -n /bin/bash") {
 			t.Fatalf("CI privileged mode must run bootstrap bash with minimal env -i and trusted PATH:\n%s", logStr)
 		}
-		if !strings.Contains(logStr, "OHMYNET_NS_RUN_HELPER_MODE=loopback_ok") {
-			t.Fatalf("CI privileged mode must forward OHMYNET_NS_RUN_HELPER_MODE to post-drop child env:\n%s", logStr)
+		// 代理值与环境变量值绝不得出现在 sudo 命令行参数或诊断输出中。
+		for _, forbidden := range []string{"synthetic-proxy-marker", "192.0.2.55", "HTTP_PROXY=", "HTTPS_PROXY=", "OHMYNET_NS_RUN_HELPER_MODE=", "BASH_ENV", "controlled-bash-env"} {
+			if strings.Contains(logStr, forbidden) {
+				t.Fatalf("sudo argv leaked forbidden string %q:\n%s", forbidden, logStr)
+			}
+			if strings.Contains(string(out), forbidden) {
+				t.Fatalf("diagnostic output leaked forbidden string %q:\n%s", forbidden, string(out))
+			}
 		}
-		if strings.Contains(logStr, "BASH_ENV") || strings.Contains(logStr, "untrusted-bash-env") {
-			t.Fatalf("CI privileged mode must not forward untrusted BASH_ENV:\n%s", logStr)
+
+		rawPerms, err := os.ReadFile(permLog)
+		if err != nil {
+			t.Fatalf("read env perms log: %v", err)
+		}
+		if strings.Count(string(rawPerms), "PERMS:dir=700 file=600") != 2 {
+			t.Fatalf("expected both outer and inner child.env files to have 700/600 perms, got:\n%s", string(rawPerms))
+		}
+
+		if rawBashEnv, readErr := os.ReadFile(bashEnvLog); readErr == nil {
+			if strings.Contains(string(rawBashEnv), "mode=rootns") {
+				t.Fatalf("BASH_ENV must never execute in privileged rootns mode:\n%s", string(rawBashEnv))
+			}
+		}
+
+		// 退出后私有临时目录应被完全清理，不残留 env 文件。
+		entries, err := os.ReadDir(tmpRoot)
+		if err != nil {
+			t.Fatalf("read TMPDIR: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected TMPDIR cleaned up after exit, found %d leftover entries", len(entries))
+		}
+	})
+
+	t.Run("exec_child_rejects_disallowed_env_keys", func(t *testing.T) {
+		scriptPath, err := filepath.Abs("ns-run.sh")
+		if err != nil {
+			t.Fatalf("resolve ns-run.sh path: %v", err)
+		}
+		badEnv := filepath.Join(t.TempDir(), "bad.env")
+		if err := os.WriteFile(badEnv, []byte("BASH_ENV=/nonexistent\x00"), 0o600); err != nil {
+			t.Fatalf("write bad env file: %v", err)
+		}
+		cmd := exec.Command(scriptPath, "--__ns_run_exec_child__", badEnv, "--", "true")
+		out, runErr := cmd.CombinedOutput()
+		if runErr == nil {
+			t.Fatalf("expected disallowed key BASH_ENV rejected, got exit 0:\n%s", string(out))
+		}
+		if !strings.Contains(string(out), "disallowed child environment key 'BASH_ENV'") {
+			t.Fatalf("expected disallowed key error message, got:\n%s", string(out))
 		}
 	})
 
@@ -269,6 +397,7 @@ func TestNSRunScript(t *testing.T) {
 		if err != nil {
 			t.Fatalf("resolve ns-run.sh path: %v", err)
 		}
+		unusedEnv := filepath.Join(t.TempDir(), "unused.env")
 		for _, tc := range []struct {
 			name string
 			mode string
@@ -282,7 +411,7 @@ func TestNSRunScript(t *testing.T) {
 			{
 				name: "rootns_uid_zero",
 				mode: "rootns",
-				args: []string{"--__ns_run_inner__", "rootns", "0", "0", "1", "PATH=/usr/bin:/bin", "--", "true"},
+				args: []string{"--__ns_run_inner__", "rootns", "0", "0", unusedEnv, "--", "true"},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

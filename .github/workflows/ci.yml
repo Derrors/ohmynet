@@ -38,10 +38,15 @@ jobs:
           shellcheck tools/ns-run.sh
           make lint
 
+      - name: Test ns-run.sh (isolated runner self-tests)
+        env:
+          OHMYNET_NS_RUN_ALLOW_SUDO: "1"
+        run: make test-ns-runner
+
       - name: Test (isolated network namespace)
         env:
           OHMYNET_NS_RUN_ALLOW_SUDO: "1"
-        run: ./tools/ns-run.sh make test
+        run: ./tools/ns-run.sh make test-app
 
       - name: Race tests (isolated network namespace)
         env:

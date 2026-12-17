@@ -10,12 +10,92 @@
 # - 默认/本机模式仅使用无特权用户与网络命名空间（unshare -rn），绝不探测或调用 sudo，失败即退出；
 # - 仅当显式设置 OHMYNET_NS_RUN_ALLOW_SUDO=1（专用于无特权 userns 受限的 CI Runner）时，
 #   才允许使用 sudo -n 以最小可信环境创建隔离网络命名空间，并在配置完成后通过 setpriv
-#   一次性降权回非 root UID/GID 后再加载调用方环境执行测试命令；
+#   一次性降权回非 root UID/GID；调用方白名单环境变量（含 *_PROXY）经 0600 仅属主可读的
+#   私有临时文件仅在降权后的子进程中加载，绝不进入 sudo/setpriv/env 的命令行参数或诊断日志；
 # - 两种模式均拒绝以 uid 0 执行测试。
 
 set -euo pipefail
 
 TRUSTED_SYSTEM_PATH="/usr/sbin:/sbin:/usr/bin:/bin"
+
+resolve_script_path() {
+  local self_dir self_base
+  self_dir=$(cd -- "$(PATH="${TRUSTED_SYSTEM_PATH}" dirname -- "$0")" && pwd)
+  self_base=$(PATH="${TRUSTED_SYSTEM_PATH}" basename -- "$0")
+  printf '%s/%s\n' "${self_dir}" "${self_base}"
+}
+
+is_allowed_child_env_key() {
+  case "$1" in
+    PATH|HOME|GOPATH|GOCACHE|GOMODCACHE|GOROOT|GOTOOLCHAIN|CGO_ENABLED|\
+    HTTP_PROXY|HTTPS_PROXY|NO_PROXY|http_proxy|https_proxy|no_proxy|ALL_PROXY|all_proxy|\
+    TMPDIR|USER|LOGNAME|PNPM_HOME|COREPACK_HOME|\
+    XDG_CACHE_HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|CI|GITHUB_ACTIONS|\
+    OHMYNET_NS_RUN_ALLOW_SUDO|OHMYNET_NS_RUN_HELPER_MODE)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+exec_child() {
+  if [ "$#" -lt 3 ]; then
+    echo "ERROR: malformed internal ns-run child invocation" >&2
+    exit 2
+  fi
+  local env_file=$1
+  shift
+  if [ "${1:-}" != "--" ]; then
+    echo "ERROR: missing '--' command separator in child invocation" >&2
+    exit 2
+  fi
+  shift
+  if [ "$#" -eq 0 ]; then
+    echo "ERROR: missing command in child invocation" >&2
+    exit 2
+  fi
+
+  local cur_uid
+  cur_uid=$(PATH="${TRUSTED_SYSTEM_PATH}" id -u)
+  if [ "${cur_uid}" -eq 0 ]; then
+    echo "ERROR: refusing to load child environment as uid 0" >&2
+    exit 1
+  fi
+
+  if [ -L "${env_file}" ] || [ ! -f "${env_file}" ] || [ ! -O "${env_file}" ]; then
+    echo "ERROR: invalid or unowned child environment file" >&2
+    exit 1
+  fi
+
+  local rm_bin
+  rm_bin=$(PATH="${TRUSTED_SYSTEM_PATH}" command -v rm || true)
+
+  local entry key val
+  while IFS= read -r -d '' entry; do
+    case "${entry}" in
+      *=*) ;;
+      *)
+        echo "ERROR: malformed child environment entry" >&2
+        exit 2
+        ;;
+    esac
+    key=${entry%%=*}
+    val=${entry#*=}
+    if ! is_allowed_child_env_key "${key}"; then
+      echo "ERROR: disallowed child environment key '${key}'" >&2
+      exit 2
+    fi
+    export "${key}=${val}"
+  done < "${env_file}"
+
+  if [ -n "${rm_bin}" ]; then
+    "${rm_bin}" -f -- "${env_file}" 2>/dev/null || true
+  fi
+  hash -r
+  exec "$@"
+}
 
 read_tx_packets() {
   local ip_bin=$1
@@ -126,8 +206,7 @@ run_inner() {
     exit 127
   fi
 
-  local caller_path="" caller_home=""
-  local -a child_env=()
+  local caller_path="" caller_home="" env_file=""
   if [ "${mode}" = "userns" ]; then
     if [ "$#" -lt 3 ]; then
       echo "ERROR: malformed userns invocation" >&2
@@ -137,28 +216,21 @@ run_inner() {
     caller_home=$2
     shift 2
   elif [ "${mode}" = "rootns" ]; then
-    local env_count=$1
-    shift
-    case "${env_count}" in
-      ''|*[!0-9]*)
-        echo "ERROR: invalid child env count '${env_count}'" >&2
-        exit 2
-        ;;
-    esac
-    if [ "$#" -lt $((env_count + 2)) ]; then
-      echo "ERROR: malformed rootns env arguments" >&2
+    if [ "$#" -lt 3 ]; then
+      echo "ERROR: malformed rootns invocation" >&2
       exit 2
     fi
-    local idx
-    for ((idx = 0; idx < env_count; idx++)); do
-      child_env+=("$1")
-      shift
-    done
+    env_file=$1
+    shift
     if [ "${1:-}" != "--" ]; then
       echo "ERROR: missing '--' command separator in rootns mode" >&2
       exit 2
     fi
     shift
+    if [ "$#" -eq 0 ]; then
+      echo "ERROR: missing command in rootns mode" >&2
+      exit 2
+    fi
   else
     echo "ERROR: unknown inner mode '${mode}'" >&2
     exit 2
@@ -192,10 +264,13 @@ run_inner() {
       echo "ERROR: setpriv is required to drop privileges in root netns mode" >&2
       exit 127
     fi
-    # 一次性降权至调用方非 root UID/GID，调用方环境仅在降权后的子进程中生效。
+    local inner_script_path
+    inner_script_path=$(resolve_script_path)
+    # 一次性降权至调用方非 root UID/GID，降权后以空环境启动子进程再从 0600 私有文件加载白名单环境；
+    # 特权父进程不读取该文件，且任何环境变量值（含 *_PROXY）绝不进入命令行参数。
     set +e
     "${setpriv_bin}" --reuid="${uid}" --regid="${gid}" --init-groups -- \
-      "${env_bin}" -i -- "${child_env[@]}" "$@"
+      "${env_bin}" -i -- /bin/bash "${inner_script_path}" --__ns_run_exec_child__ "${env_file}" -- "$@"
     rc=$?
     set -e
   fi
@@ -215,6 +290,11 @@ run_inner() {
 
   exit "${rc}"
 }
+
+if [ "${1:-}" = "--__ns_run_exec_child__" ]; then
+  shift
+  exec_child "$@"
+fi
 
 if [ "${1:-}" = "--__ns_run_inner__" ] && [ -n "${NS_RUN_INNER_MODE:-}" ]; then
   shift
@@ -243,8 +323,7 @@ if ! PATH="${PATH}:${TRUSTED_SYSTEM_PATH}" command -v ip >/dev/null 2>&1; then
   exit 127
 fi
 
-script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
-script_path="${script_dir}/$(basename -- "$0")"
+script_path=$(resolve_script_path)
 caller_path=${PATH}
 caller_home=${HOME:-}
 
@@ -266,26 +345,43 @@ if ! command -v sudo >/dev/null 2>&1; then
   exit 1
 fi
 
-child_env=("PATH=${caller_path}")
-for var in \
-  HOME GOPATH GOCACHE GOMODCACHE GOROOT GOTOOLCHAIN CGO_ENABLED \
-  HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy ALL_PROXY all_proxy \
-  TMPDIR USER LOGNAME PNPM_HOME COREPACK_HOME \
-  XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME CI GITHUB_ACTIONS \
-  OHMYNET_NS_RUN_HELPER_MODE; do
-  if [ -n "${!var+x}" ]; then
-    child_env+=("${var}=${!var}")
+env_dir=""
+cleanup_env_dir() {
+  if [ -n "${env_dir}" ]; then
+    rm -rf -- "${env_dir}" 2>/dev/null || true
   fi
-done
+}
+trap cleanup_env_dir EXIT
 
-# 提权阶段严禁使用 sudo -E 或向特权解释器传入调用方环境；
-# 通过 /usr/bin/env -i 将特权阶段限制为最小可信环境，调用方环境仅经参数透传至 setpriv 降权后的子进程。
+# 提权阶段严禁使用 sudo -E、严禁将代理或环境变量值写入命令行 argv，亦不向特权解释器传入调用方环境；
+# 白名单环境变量以 NUL 分隔写入 0600 仅属主可读的私有文件，由 setpriv 降权后的子进程读取后立即销毁。
 if sudo -n -- /usr/bin/env -i -- "PATH=${TRUSTED_SYSTEM_PATH}" unshare -n true >/dev/null 2>&1; then
-  exec sudo -n -- /usr/bin/env -i -- \
+  env_dir=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/ohmynet-ns-run.XXXXXX")
+  env_file="${env_dir}/child.env"
+  (
+    umask 077
+    {
+      printf 'PATH=%s\0' "${caller_path}"
+      for var in \
+        HOME GOPATH GOCACHE GOMODCACHE GOROOT GOTOOLCHAIN CGO_ENABLED \
+        HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy ALL_PROXY all_proxy \
+        TMPDIR USER LOGNAME PNPM_HOME COREPACK_HOME \
+        XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME CI GITHUB_ACTIONS \
+        OHMYNET_NS_RUN_ALLOW_SUDO OHMYNET_NS_RUN_HELPER_MODE; do
+        if [ -n "${!var+x}" ]; then
+          printf '%s=%s\0' "${var}" "${!var}"
+        fi
+      done
+    } > "${env_file}"
+  )
+
+  rc=0
+  sudo -n -- /usr/bin/env -i -- \
     "PATH=${TRUSTED_SYSTEM_PATH}" \
     "NS_RUN_INNER_MODE=rootns" \
     unshare -n /bin/bash "${script_path}" --__ns_run_inner__ \
-    "rootns" "${caller_uid}" "${caller_gid}" "${#child_env[@]}" "${child_env[@]}" -- "$@"
+    "rootns" "${caller_uid}" "${caller_gid}" "${env_file}" -- "$@" || rc=$?
+  exit "${rc}"
 fi
 
 echo "ERROR: unable to create isolated network namespace (unprivileged 'unshare -rn' failed and 'sudo -n unshare -n' is unavailable); refusing to run on host network" >&2
