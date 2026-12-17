@@ -23,7 +23,7 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 	if name == "" || len(name) > 128 {
 		return nil, fmt.Errorf("%w: agent name is required (max 128 chars)", ErrInvalidInput)
 	}
-	normURL, host, err := ValidateAgentURL(in.URL)
+	normURL, _, err := ValidateAgentURL(in.URL)
 	if err != nil {
 		return nil, err
 	}
@@ -162,8 +162,7 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 		return nil, err
 	}
 
-	// 立即解析 agent 地址并触发 D7 TUN 排除同步（解析失败不阻塞保存）。
-	_ = host
+	// 立即解析 agent 地址并触发 TUN 排除同步（解析失败不阻塞保存）。
 	_ = s.RefreshAgentDNS(ctx, agentRec.Id)
 	if fresh, fErr := s.findAgentRecord(agentRec.Id); fErr == nil {
 		agentRec = fresh
@@ -279,9 +278,7 @@ func (s *Service) UpdateAgent(ctx context.Context, actor, ip, id string, in Upda
 	return &dto, nil
 }
 
-// SaveDesiredFRPSConfig 保存 ohmynet 侧期望的 frps 白名单配置与 auth_token 密钥引用（尚未推送到 agent，需经预览确认与 Apply）。
-
-// RotateToken 执行两阶段 token 换发（Q4 #3）：
+// RotateToken 执行两阶段 token 换发：
 // 1. 调 POST /v1/token/rotate 获取待确认新 token（10 分钟有效，旧 token 仍有效）；
 // 2. 先将新 token 写入密钥库（kind=agent）并记为 pending_token；若写库失败直接返回，旧 token 完好无损；
 // 3. 用新 token 调 POST /v1/token/confirm；成功后切换正式 token 并立即删除旧密钥；
@@ -520,8 +517,6 @@ func (s *Service) DeleteAgent(ctx context.Context, actor, ip, agentID string, fo
 	})
 	return nil
 }
-
-// PollAllAgents 拉取所有已启用 agent 的 /v1/info 与 /v1/frps/status（§5.3）。
 
 func (s *Service) resolveActiveTokenWithRecoveryLocked(ctx context.Context, rec *core.Record) (string, error) {
 	agentID := rec.Id

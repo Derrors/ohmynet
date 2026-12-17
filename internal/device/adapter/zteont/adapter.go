@@ -430,7 +430,7 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 
 	// 1. 光模块与 PON 状态页
 	for _, ep := range opticalEndpoints {
-		resp, kv, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep, loginConfirmed && hasParsedStatusPage(snap))
+		_, kv, ok, authOrFatalErr := fetchLuaStatusPage(ctx, cli, ep, loginConfirmed && hasParsedStatusPage(snap))
 		if authOrFatalErr != nil {
 			return nil, authOrFatalErr
 		}
@@ -445,7 +445,6 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 			snap.ResolvedEndpoints["optical"] = ep
 			break
 		}
-		_ = resp
 	}
 
 	// 2. 设备信息与在线时长页

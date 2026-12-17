@@ -667,7 +667,6 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 		if err != nil {
 			return err
 		}
-		createdVisitorRecs := make([]*core.Record, 0, len(plannedVisitors))
 		visitorIDByFinalName := make(map[string]string, len(plannedVisitors))
 		// 先收集目标服务器上已有访问者名 -> ID，供 fallback_to 解析
 		if existingVisitors, err := txApp.FindAllRecords(collections.CollectionFRPVisitors, dbx.HashExp{"server": targetServerID}); err == nil {
@@ -704,7 +703,6 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			if err := txApp.Save(vRec); err != nil {
 				return err
 			}
-			createdVisitorRecs = append(createdVisitorRecs, vRec)
 			visitorIDByFinalName[pv.finalName] = vRec.Id
 			if pv.item.fallbackTo != "" {
 				pendingFallbacks = append(pendingFallbacks, struct {
@@ -731,7 +729,6 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 				}
 			}
 		}
-		_ = createdVisitorRecs
 		return nil
 	}); err != nil {
 		unlockTarget()
@@ -965,7 +962,7 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 		srv.metadatas = map[string]string{}
 	}
 
-	// TLS 默认 enable=true（与 frp v0.71.1 及 podux 一致）
+	// TLS 默认 enable=true（与 frp v0.72.0 及 podux 一致）
 	tlsEnable := true
 	if cfg.Transport.TLS.Enable != nil {
 		tlsEnable = *cfg.Transport.TLS.Enable

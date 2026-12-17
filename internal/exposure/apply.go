@@ -1178,5 +1178,3 @@ func (s *Service) RetryMihomoSync(ctx context.Context, actor, ip, exposureID str
 	}
 	return &dto, nil
 }
-
-var _ = errors.New

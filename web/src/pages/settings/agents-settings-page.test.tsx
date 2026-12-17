@@ -56,7 +56,7 @@ const SAMPLE_AGENTS: AgentDTO[] = [
     status: "online",
     last_seen: "2026-12-11T09:00:00Z",
     version: "v0.1.0",
-    frp_version: "0.71.1",
+    frp_version: "0.72.0",
     public_ips: { ipv4: ["203.0.113.10"], ipv4_available: true, ipv6_available: false },
     allow_private_probe_targets: true,
     self_addr_configured: false,

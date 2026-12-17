@@ -1203,7 +1203,8 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 	dt := dialTraceFromContext(ctx)
 	var ips []netip.Addr
 	trimmedHost := strings.TrimSpace(strings.TrimSuffix(host, "."))
-	_, isIPLiteral := netip.ParseAddr(trimmedHost)
+	_, parseErr := netip.ParseAddr(trimmedHost)
+	isIPLiteral := parseErr == nil
 	dnsStart := time.Now()
 	if opts.ResolveHost != nil {
 		ips, err = opts.ResolveHost(ctx, trimmedHost, opts.Family)
@@ -1213,8 +1214,8 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 			}
 			return nil, fmt.Errorf("%w: resolve %q: %w", ErrDNSResolve, host, err)
 		}
-	} else if isIPLiteral != nil && !strings.Contains(trimmedHost, ".") {
-		// M7：单标签本地主机名（如 localhost 或 Docker Compose 桥接网络内的容器名，无公网 TLD）：
+	} else if !isIPLiteral && !strings.Contains(trimmedHost, ".") {
+		// 单标签本地主机名（如 localhost 或 Docker Compose 桥接网络内的容器名，无公网 TLD）：
 		// 仅此类无点号主机名允许走系统/容器内嵌 DNS，记录 OHMYNET_NET_TRACE 追踪事件，且下方仍强制拦截 fake-ip 段。
 		lookupFn := m.localHostLookup
 		if lookupFn == nil {
@@ -1253,7 +1254,7 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 			})
 		}
 	} else {
-		if isIPLiteral != nil {
+		if !isIPLiteral {
 			ensureSources()
 		}
 		upstreams := opts.DNSUpstreams
@@ -1269,7 +1270,7 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 			return nil, fmt.Errorf("%w: resolve %q: %w", ErrDNSResolve, host, err)
 		}
 	}
-	if dt != nil && isIPLiteral != nil {
+	if dt != nil && !isIPLiteral {
 		dt.DNSDuration = time.Since(dnsStart)
 	}
 

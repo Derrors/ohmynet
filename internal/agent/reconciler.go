@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/agentproto"
-	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
@@ -73,11 +72,10 @@ func (s *Service) Plan(ctx context.Context, desired any) (*reconcile.Plan, error
 	if !ok || strings.TrimSpace(agentID) == "" {
 		return nil, fmt.Errorf("%w: desired must be agent ID string", ErrInvalidInput)
 	}
-	preview, plan, err := s.buildApplyPlan(ctx, agentID)
+	_, plan, err := s.buildApplyPlan(ctx, agentID)
 	if err != nil {
 		return nil, err
 	}
-	_ = preview
 	return plan, nil
 }
 
@@ -773,6 +771,3 @@ func (s *Service) hasSnapshotForVersion(ctx context.Context, agentID, version st
 func frpsSnapshotTarget(agentID string) string {
 	return "agent_frps:" + strings.TrimSpace(agentID)
 }
-
-// ensureCollectionConstUsed 防止未使用 migrations 导入误报（服务文件也依赖它）。
-var _ = collections.CollectionAgents

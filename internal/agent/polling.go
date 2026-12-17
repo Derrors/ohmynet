@@ -247,10 +247,6 @@ func (s *Service) RefreshAgentDNS(ctx context.Context, agentID string) error {
 	return nil
 }
 
-// ResolveLinkedServerConfig 实现供 tunnel 模块读取的关联配置接口（design §9、Q1 #3、§7 #8）：
-// 始终读取「已成功 Apply 到 agent」的 applied_config 与 applied_auth_token，
-// 确保尚未 Apply 或 Apply 失败的期望配置绝不会提前切入关联的 frp_server。
-
 // ListProbeAgents 返回可用于 netdiag 入站探测的已启用 agent 摘要列表。
 func (s *Service) ListProbeAgents(_ context.Context) ([]ProbeAgentSummary, error) {
 	recs, err := s.app.FindAllRecords(collections.CollectionAgents)
@@ -298,12 +294,6 @@ func (s *Service) ProbeTargets(ctx context.Context, agentID string, targets []ag
 	}
 	return resp, nil
 }
-
-// resolveActiveTokenWithRecoveryLocked 实现 Q4 #3 挂起待确认 token 的自动恢复逻辑：
-// 若存在 pending_token，先用 pending_token 尝试调 POST /v1/token/confirm：
-// - 确认成功 -> 切换为正式 token，删除旧 token；
-// - agent 返回 ErrPendingTokenInvalid（超时/已失效）-> 丢弃 pending_token，继续用旧 token；
-// - 网络暂时不可达 -> 保留 pending_token 以便下次继续重试，返回错误。
 
 func (s *Service) syncAgentTUNExclude(ctx context.Context, agentID, name, rawURL string, enabled bool, ips []string) {
 	if s.mihomoManaged == nil {

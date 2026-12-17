@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Derrors/ohmynet/internal/acme"
 	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
@@ -495,5 +494,3 @@ func (s *Service) checkMihomoHealth(ctx context.Context, owner, hostname string,
 	}
 	return &ComponentHealth{Status: "ok", Message: fmt.Sprintf("applied across %d managed mihomo instance(s)", st.SyncedInstances)}
 }
-
-var _ = acme.StatusValid
