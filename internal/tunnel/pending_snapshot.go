@@ -21,17 +21,17 @@ import (
 // 服务器快照归档、列表与回滚载入期望状态
 // -----------------------------------------------------------------------------
 
-func (s *Service) saveServerSnapshot(ctx context.Context, actor, serverID string, content ServerSnapshotContent, appliedAt *time.Time, note string) (*snapshot.Snapshot, error) {
+func (s *Service) saveServerSnapshot(ctx context.Context, actor, serverID string, content ServerSnapshotContent, appliedAt *time.Time, note string) (*snapshot.Snapshot, bool, error) {
 	if s.snapshots == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	content.Version = tunnelSnapshotVersion
 	content.ServerID = serverID
 	raw, err := json.Marshal(content)
 	if err != nil {
-		return nil, fmt.Errorf("marshal tunnel server snapshot: %w", err)
+		return nil, false, fmt.Errorf("marshal tunnel server snapshot: %w", err)
 	}
-	snap, _, err := s.snapshots.Save(ctx, snapshot.SaveInput{
+	snap, created, err := s.snapshots.Save(ctx, snapshot.SaveInput{
 		Module:    ModuleName,
 		Target:    serverTarget(serverID),
 		Content:   string(raw),
@@ -41,9 +41,9 @@ func (s *Service) saveServerSnapshot(ctx context.Context, actor, serverID string
 		Note:      note,
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return snap, nil
+	return snap, created, nil
 }
 
 func (s *Service) ensureBaselineSnapshot(ctx context.Context, actor, serverID string, before *ManualServerChangeState) {
@@ -75,7 +75,7 @@ func (s *Service) ensureBaselineSnapshot(ctx context.Context, actor, serverID st
 			FallbackToName: v.FallbackToName,
 		})
 	}
-	if _, err := s.saveServerSnapshot(ctx, actor, serverID, ServerSnapshotContent{
+	if _, _, err := s.saveServerSnapshot(ctx, actor, serverID, ServerSnapshotContent{
 		Server:   before.Server,
 		Proxies:  proxies,
 		Visitors: visitors,

@@ -63,7 +63,7 @@ type Store interface {
 	Get(ctx context.Context, id string) (*Snapshot, error)
 	GetDecrypted(ctx context.Context, id string) (*Snapshot, string, error)
 	List(ctx context.Context, target string) ([]Snapshot, error)
-	Delete(ctx context.Context, id string) error
+	Delete(ctx context.Context, module, target, id string) error
 	DeleteByTarget(ctx context.Context, module, target string) (int, error)
 	Diff(a, b Snapshot) string
 }
@@ -225,8 +225,14 @@ func (s *Service) GetDecrypted(_ context.Context, id string) (*Snapshot, string,
 	return &snap, plain, nil
 }
 
-// Delete 按 ID 删除单条快照（用于撤销已逆序回滚步骤产生的 applied 快照）。
-func (s *Service) Delete(_ context.Context, id string) error {
+// Delete 按 (module, target, id) 删除单条快照（用于撤销已逆序回滚步骤产生的 applied 快照）。
+// 强制校验记录归属 (module, target)，防止跨模块或跨目标误删历史快照。
+func (s *Service) Delete(_ context.Context, module, target, id string) error {
+	module = strings.TrimSpace(module)
+	target = strings.TrimSpace(target)
+	if module == "" || target == "" {
+		return fmt.Errorf("%w: module and target are required", ErrInvalidInput)
+	}
 	cleanID := strings.TrimSpace(id)
 	if cleanID == "" {
 		return nil
@@ -240,6 +246,9 @@ func (s *Service) Delete(_ context.Context, id string) error {
 			return nil
 		}
 		return fmt.Errorf("find snapshot %q for deletion: %w", cleanID, err)
+	}
+	if rec.GetString("module") != module || rec.GetString("target") != target {
+		return fmt.Errorf("%w: snapshot %q does not belong to (%s, %s)", ErrNotFound, cleanID, module, target)
 	}
 	if err := s.app.Delete(rec); err != nil {
 		return fmt.Errorf("delete snapshot %q: %w", cleanID, err)

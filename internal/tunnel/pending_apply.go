@@ -457,7 +457,7 @@ func (s *Service) applyManualServerDelete(
 	}
 
 	appliedNow := time.Now().UTC()
-	snap, snapErr := s.saveServerSnapshot(ctx, actor, serverID, ServerSnapshotContent{
+	snap, snapCreated, snapErr := s.saveServerSnapshot(ctx, actor, serverID, ServerSnapshotContent{
 		Server:   nil,
 		Proxies:  []ManualProxySnapshotEntry{},
 		Visitors: []ManualVisitorSnapshotEntry{},
@@ -471,9 +471,11 @@ func (s *Service) applyManualServerDelete(
 	} else if snap != nil {
 		reconcile.SetStepDetail(ctx, "snapshot_id", snap.ID)
 		if payload != nil {
-			payload.mu.Lock()
-			payload.AppliedSnapshotID = snap.ID
-			payload.mu.Unlock()
+			if snapCreated {
+				payload.mu.Lock()
+				payload.AppliedSnapshotID = snap.ID
+				payload.mu.Unlock()
+			}
 			if payload.SnapshotIDs != nil && payload.SnapshotMu != nil {
 				payload.SnapshotMu.Lock()
 				payload.SnapshotIDs[serverID] = snap.ID
@@ -802,7 +804,7 @@ func (s *Service) applyManualServerUpsert(
 
 	appliedNow := time.Now().UTC()
 	desiredSrvCopy := desiredSrv
-	snap, snapErr := s.saveServerSnapshot(ctx, actor, serverID, ServerSnapshotContent{
+	snap, snapCreated, snapErr := s.saveServerSnapshot(ctx, actor, serverID, ServerSnapshotContent{
 		Server:   &desiredSrvCopy,
 		Proxies:  snapshotProxies,
 		Visitors: snapshotVisitors,
@@ -816,9 +818,11 @@ func (s *Service) applyManualServerUpsert(
 	} else if snap != nil {
 		reconcile.SetStepDetail(ctx, "snapshot_id", snap.ID)
 		if payload != nil {
-			payload.mu.Lock()
-			payload.AppliedSnapshotID = snap.ID
-			payload.mu.Unlock()
+			if snapCreated {
+				payload.mu.Lock()
+				payload.AppliedSnapshotID = snap.ID
+				payload.mu.Unlock()
+			}
 			if payload.SnapshotIDs != nil && payload.SnapshotMu != nil {
 				payload.SnapshotMu.Lock()
 				payload.SnapshotIDs[serverID] = snap.ID
@@ -1045,9 +1049,9 @@ func (s *Service) revertManualServerChange(ctx context.Context, c reconcile.Chan
 	}
 	unlock()
 
-	// 删除被逆序回滚的本步已写入 applied 快照，避免快照列表中残留未真正生效的记录。
+	// 仅删除确系本步新建的 applied 快照（校验归属 module 与 target），避免误删去重命中的既有历史快照。
 	if appliedSnapID != "" && s.snapshots != nil {
-		if delErr := s.snapshots.Delete(ctx, appliedSnapID); delErr != nil && s.logger != nil {
+		if delErr := s.snapshots.Delete(ctx, ModuleName, serverTarget(serverID), appliedSnapID); delErr != nil && s.logger != nil {
 			s.logger.Warn("failed to delete rolled-back frp applied snapshot", "server_id", serverID, "snapshot_id", appliedSnapID, "error", delErr)
 		}
 		if payload != nil && payload.SnapshotIDs != nil && payload.SnapshotMu != nil {

@@ -346,10 +346,16 @@ func TestPostApplySnapshotFailureWarnsAndRevertDeletesRolledBackSnapshot(t *test
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
 
-	srv1 := newTestTunnelServer(t, svc, "snap-rev-1", false)
-	srv2 := newTestTunnelServer(t, svc, "snap-rev-2", false)
-	publishTunnelChanges(t, svc, srv1.ID)
-	publishTunnelChanges(t, svc, srv2.ID)
+	srvA := newTestTunnelServer(t, svc, "snap-rev-1", false)
+	srvB := newTestTunnelServer(t, svc, "snap-rev-2", false)
+	publishTunnelChanges(t, svc, srvA.ID)
+	publishTunnelChanges(t, svc, srvB.ID)
+
+	// PreviewPendingChanges 按 server ID 升序编排步骤；固定 srv1 < srv2 确保 srv1 必为步骤 0、srv2 必为步骤 1。
+	srv1, srv2 := srvA, srvB
+	if srv1.ID > srv2.ID {
+		srv1, srv2 = srv2, srv1
+	}
 
 	snapsBefore, err := svc.ListServerSnapshots(ctx, srv1.ID)
 	if err != nil {
@@ -358,12 +364,12 @@ func TestPostApplySnapshotFailureWarnsAndRevertDeletesRolledBackSnapshot(t *test
 
 	en := false
 	if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srv1.ID, tunnel.ServerInput{
-		Name: "snap-rev-1", ServerAddr: "127.0.0.1", ServerPort: 7000, AuthMethod: "none", Description: "v2", Enabled: &en,
+		Name: srv1.Name, ServerAddr: "127.0.0.1", ServerPort: 7000, AuthMethod: "none", Description: "v2", Enabled: &en,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srv2.ID, tunnel.ServerInput{
-		Name: "snap-rev-2", ServerAddr: "127.0.0.1", ServerPort: 7000, AuthMethod: "none", Description: "v2", Enabled: &en,
+		Name: srv2.Name, ServerAddr: "127.0.0.1", ServerPort: 7000, AuthMethod: "none", Description: "v2", Enabled: &en,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -392,10 +398,73 @@ func TestPostApplySnapshotFailureWarnsAndRevertDeletesRolledBackSnapshot(t *test
 		t.Fatalf("expected rolled-back applied snapshot for srv1 to be deleted, before=%d after=%d", len(snapsBefore), len(snapsAfter))
 	}
 
+	// 去重场景：当本步快照内容与最新历史快照哈希一致触发去重（created=false）时，
+	// 后续步骤失败触发回滚绝不得删除原本已存在的历史快照。
+	svc.SetBeforeManualApplyReloadHookForTest(nil)
+	if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srv1.ID, tunnel.ServerInput{
+		Name: srv1.Name, ServerAddr: "127.0.0.1", ServerPort: 7000, AuthMethod: "none", Description: "v2-dedup", Enabled: &en,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	publishTunnelChanges(t, svc, srv1.ID)
+	histSnaps, err := svc.ListServerSnapshots(ctx, srv1.ID)
+	if err != nil || len(histSnaps) == 0 {
+		t.Fatalf("ListServerSnapshots: got %+v err=%v", histSnaps, err)
+	}
+	latestHistID := histSnaps[0].ID
+
+	// 模拟 srv1 的 applied 停留在旧版本 v1，而期望仍为 v2-dedup（且最新历史快照已是 v2-dedup），
+	// 使本步重新发布 srv1 时 snapshot.Save 命中去重（created=false）返回 latestHistID。
+	srv1Rec, err := env.app.FindRecordById(collections.CollectionFRPServers, srv1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var appliedObj map[string]any
+	if err := json.Unmarshal([]byte(srv1Rec.GetString("applied")), &appliedObj); err != nil {
+		t.Fatal(err)
+	}
+	appliedObj["description"] = "v1-before-dedup"
+	rawPrevApplied, err := json.Marshal(appliedObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv1Rec.Set("applied", string(rawPrevApplied))
+	if err := env.app.Save(srv1Rec); err != nil {
+		t.Fatal(err)
+	}
+
+	prevDedup, err := svc.PreviewPendingChanges(ctx, "admin", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SetBeforeManualApplyReloadHookForTest(func(serverID string) error {
+		if serverID == srv2.ID {
+			return errors.New("injected srv2 failure to test dedup snapshot preservation")
+		}
+		return nil
+	})
+	if _, err := svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", prevDedup.PlanID); err == nil {
+		t.Fatal("expected multi-server apply to fail on srv2")
+	}
+	afterDedupSnaps, err := svc.ListServerSnapshots(ctx, srv1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundHist := false
+	for _, s := range afterDedupSnaps {
+		if s.ID == latestHistID {
+			foundHist = true
+			break
+		}
+	}
+	if !foundHist {
+		t.Fatalf("revert deleted pre-existing deduplicated historical snapshot %s (before=%d after=%d)", latestHistID, len(histSnaps), len(afterDedupSnaps))
+	}
+
 	// 场景 B：单服务器应用成功但快照保存失败时，步骤结果必须携带结构化告警码 WarnSnapshotSaveFailed。
 	svc.SetBeforeManualApplyReloadHookForTest(nil)
 	if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srv1.ID, tunnel.ServerInput{
-		Name: "snap-rev-1", ServerAddr: "127.0.0.1", ServerPort: 7000, AuthMethod: "none", Description: "v3-snap-fail", Enabled: &en,
+		Name: srv1.Name, ServerAddr: "127.0.0.1", ServerPort: 7000, AuthMethod: "none", Description: "v3-snap-fail", Enabled: &en,
 	}); err != nil {
 		t.Fatal(err)
 	}
