@@ -135,10 +135,9 @@ ohmynet/
 ├── tools/
 │   ├── release/           # 可复现双平台签名发布构建（ohmynet + ohmynet-agent + install.sh + SHA256SUMS）
 │   ├── check-fixtures/    # 隐私 IP/MAC 与 PEM/OpenSSH/PGP 私钥头扫描工具
-│   ├── traffic-compare/   # neko-master 与 ohmynet 并行对照工具
+│   ├── lint/              # 独立静态检查工具模块（staticcheck、deadcode）
+│   ├── ns-run.sh          # 隔离网络命名空间测试运行器（外发零包门禁）
 │   ├── mock-mihomo/       # 合成流量模拟 mihomo controller（压测与精确对账）
-│   ├── collect-bench/     # 流量采集基准测试工具
-│   ├── inbound-bench/     # 入站计数基准测试
 │   └── gen-oui/           # IEEE OUI 厂商前缀生成工具
 ├── web/                   # Vite + React 19 + TypeScript + Tailwind 4 前端与质量校验脚本
 ├── deploy/                # docker-compose.yml、systemd 单元模板与 arm64 隔离测试脚本
@@ -281,33 +280,21 @@ sqlite3 /tmp/neko-snapshot/stats.db "SELECT id, name FROM backend_configs;"
 # 若目标实例已有历史流量，默认拒绝覆盖；确需覆盖时显式传 --force
 ```
 
-### 8.2 与 neko-master 并行对照（`tools/traffic-compare`）
+### 8.2 历史并行对照与评估工具（归档标签 `archive/eval-tools`）
 
-`tools/traffic-compare` 用于将 `neko-master` 副本数据库与 `ohmynet` 的 `traffic.db` 按指定时区窗口（默认 `Asia/Shanghai`）逐项比对，输出总上传/总下载/连接数、六大维度（`domain`、`ip`、`chain`、`rule`、`source_ip`、`country`）Top 50 重合率与主要项偏差、国家维度「未知国家」占比及剔除未知 IP 后的偏差，以及小时级参考表：
+原用于并行对照与流量采集评估的一次性工具（`tools/traffic-compare`、`tools/collect-bench`、`tools/inbound-bench`）已随评估结项从主干移除，并保留在归档标签 `archive/eval-tools` 中；生产流量采集、500 ms 采样与入站计数实现位于 `internal/traffic/`、`internal/ingress/` 与 `internal/tunnel/`。
+
+如需在本地临时复现历史对照或基准测试，可使用独立工作树检出归档标签后运行：
 
 ```bash
-# 按完整自然日（Asia/Shanghai）对照
-go run ./tools/traffic-compare \
-  --neko /tmp/neko-snapshot/stats.db \
-  --backend-id 1 \
-  --ohmynet ~/ohmynet-compare/traffic.db \
-  --instance <ohmynet-instance-id> \
-  --date 2026-12-10 \
-  --tz Asia/Shanghai \
-  --out-json .local/compare-2026-12-10.json \
-  --out-text .local/compare-2026-12-10.txt
-
-# 或按显式起止时间（例如 6 小时窗口）对照
-go run ./tools/traffic-compare \
-  --neko /tmp/neko-snapshot/stats.db \
-  --backend-id 1 \
-  --ohmynet ~/ohmynet-compare/traffic.db \
-  --instance <ohmynet-instance-id> \
-  --start 2026-12-10T04:00:00+08:00 \
-  --end 2026-12-10T10:00:00+08:00
+git worktree add /tmp/ohmynet-eval archive/eval-tools
+cd /tmp/ohmynet-eval
+go run ./tools/traffic-compare --help
+# 使用完毕后清理工作树
+git worktree remove /tmp/ohmynet-eval
 ```
 
-> **隐私提示**：真实环境下的对照报告包含真实域名与 IP，只允许保存在 `.local/` 或宿主机临时目录中，绝不可提交进仓库。对照时应先确保双方已连续运行至少 1 小时（跨过预存连接基线窗口），且窗口内双方无重启。
+> **隐私提示**：真实环境下的对照报告包含真实域名与 IP，只允许保存在仓库外临时目录中，绝不可提交进仓库。
 
 ### 8.3 模拟 mihomo 压力测试（`tools/mock-mihomo`）
 
