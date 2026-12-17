@@ -28,8 +28,9 @@ type certSnapshot struct {
 
 // CertStore 维护 ingress 在内存中加载的 TLS 证书集合，支持原子热更新与严格 SNI 匹配（绝不提供默认证书）。
 type CertStore struct {
-	snap atomic.Pointer[certSnapshot]
-	now  func() time.Time
+	snap            atomic.Pointer[certSnapshot]
+	now             func() time.Time
+	beforeStoreHook func(total int) // 仅包内测试用于确定性卡住快照切换前窗口
 }
 
 // NewCertStore 创建空的内存证书存储。
@@ -159,6 +160,9 @@ func (cs *CertStore) loadMaterials(ctx context.Context, materials []CertificateM
 		}
 	}
 
+	if cs.beforeStoreHook != nil {
+		cs.beforeStoreHook(next.total)
+	}
 	cs.snap.Store(next)
 	return nil
 }

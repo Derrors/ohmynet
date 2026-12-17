@@ -94,14 +94,19 @@ type Service struct {
 	certProviderMu sync.RWMutex
 	certProvider   CertificateProvider
 
-	certLoadErrMu      sync.RWMutex
-	certLoadErr        string
-	certRetryBaseDelay time.Duration
-	certRetryMaxDelay  time.Duration
-	certRetryWaitFn    func(ctx context.Context, delay time.Duration) error
-	certRetryMu        sync.Mutex
-	certRetryCancel    context.CancelFunc
-	certRetryWG        sync.WaitGroup
+	certReloadMu             sync.Mutex
+	certLoadErrMu            sync.RWMutex
+	certLoadErr              string
+	certRetryBaseDelay       time.Duration
+	certRetryMaxDelay        time.Duration
+	certRetryWaitFn          func(ctx context.Context, delay time.Duration) error
+	beforeStartCertRetryHook func() // 仅包内测试用于卡住 Start 与 startCertRetry 之间的窗口
+	onRetryBeforeReloadHook  func() // 仅包内测试用于确定性观测重试协程已离开 waitCertRetry
+	onCertReloadContended    func() // 仅包内测试用于确定性观测并发 ReloadCertificates 锁竞争
+	certRetryMu              sync.Mutex
+	stopped                  bool
+	certRetryCancel          context.CancelFunc
+	certRetryWG              sync.WaitGroup
 
 	certStore                  *CertStore
 	rateLimiter                *BasicAuthRateLimiter
@@ -245,9 +250,18 @@ func (s *Service) Start(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if s.isStopped() {
+		return nil
+	}
 	if err := s.ReloadCertificates(ctx); err != nil {
 		s.logger.Warn("initial ingress certificate load failed; scheduling retry with exponential backoff", "error", err)
+		if s.beforeStartCertRetryHook != nil {
+			s.beforeStartCertRetryHook()
+		}
 		s.startCertRetry(ctx)
+	}
+	if s.isStopped() {
+		return nil
 	}
 	if err := s.ReloadRoutes(ctx); err != nil {
 		s.logger.Warn("initial ingress route load failed", "error", err)
@@ -255,6 +269,9 @@ func (s *Service) Start(ctx context.Context) error {
 
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
+	if s.isStopped() {
+		return nil
+	}
 
 	st, err := s.GetSettings(ctx)
 	if err != nil {
@@ -315,7 +332,14 @@ func (s *Service) ingressProtoTokenValue() string {
 
 // Stop 优雅关闭所有运行中的 ingress 监听器、停止启动期证书重试协程并释放连接池。
 func (s *Service) Stop() {
-	s.cancelCertRetry()
+	s.certRetryMu.Lock()
+	s.stopped = true
+	cancel := s.certRetryCancel
+	s.certRetryCancel = nil
+	s.certRetryMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	s.certRetryWG.Wait()
 
 	s.reloadMu.Lock()
@@ -359,22 +383,69 @@ func (s *Service) ValidateRequiredDeps() error {
 	return nil
 }
 
-// ReloadCertificates 从已注入的证书提供者热重载所有可部署证书（不重启监听器）。
+// ReloadCertificates 从已注入的证书提供者串行热重载所有可部署证书（不重启监听器）。
 func (s *Service) ReloadCertificates(ctx context.Context) error {
+	return s.reloadCertificates(ctx, false)
+}
+
+func (s *Service) lockCertReload() {
+	if s.certReloadMu.TryLock() {
+		return
+	}
+	if s.onCertReloadContended != nil {
+		s.onCertReloadContended()
+	}
+	s.certReloadMu.Lock()
+}
+
+func (s *Service) isStopped() bool {
+	s.certRetryMu.Lock()
+	stopped := s.stopped
+	s.certRetryMu.Unlock()
+	return stopped
+}
+
+func (s *Service) reloadCertificates(ctx context.Context, fromRetry bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.lockCertReload()
+	defer s.certReloadMu.Unlock()
+
+	// 若由后台重试发起且在拿锁前已被取消或服务已停机，直接退出，绝不覆写已成功的快照或 certLoadErr。
+	if fromRetry && (ctx.Err() != nil || s.isStopped()) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return context.Canceled
+	}
+
 	s.certProviderMu.RLock()
 	provider := s.certProvider
 	s.certProviderMu.RUnlock()
 	if provider == nil {
 		err := fmt.Errorf("%w: CertificateProvider", ErrDependencyMissing)
+		if !fromRetry {
+			s.setCertLoadError(err)
+		}
+		return err
+	}
+
+	err := s.certStore.ReloadFromProvider(ctx, provider, s.secrets, s.logger)
+	if err != nil {
+		if fromRetry && (ctx.Err() != nil || errors.Is(err, context.Canceled) || s.isStopped()) {
+			return err
+		}
+		if s.isStopped() && errors.Is(err, context.Canceled) {
+			return err
+		}
 		s.setCertLoadError(err)
 		return err
 	}
-	err := s.certStore.ReloadFromProvider(ctx, provider, s.secrets, s.logger)
-	s.setCertLoadError(err)
-	if err == nil {
-		s.cancelCertRetry()
-	}
-	return err
+
+	s.setCertLoadError(nil)
+	s.cancelCertRetry()
+	return nil
 }
 
 func (s *Service) setCertLoadError(err error) {
@@ -423,6 +494,10 @@ func (s *Service) startCertRetry(parentCtx context.Context) {
 		parentCtx = context.Background()
 	}
 	s.certRetryMu.Lock()
+	if s.stopped {
+		s.certRetryMu.Unlock()
+		return
+	}
 	if s.certRetryCancel != nil {
 		s.certRetryCancel()
 	}
@@ -448,10 +523,13 @@ func (s *Service) startCertRetry(parentCtx context.Context) {
 			if err := s.waitCertRetry(retryCtx, delay); err != nil {
 				return
 			}
-			if err := s.ReloadCertificates(retryCtx); err == nil {
+			if s.onRetryBeforeReloadHook != nil {
+				s.onRetryBeforeReloadHook()
+			}
+			if err := s.reloadCertificates(retryCtx, true); err == nil {
 				s.logger.Info("ingress startup certificate retry succeeded", "loaded_certs", s.certStore.LoadedCount())
 				return
-			} else if retryCtx.Err() != nil {
+			} else if retryCtx.Err() != nil || s.isStopped() {
 				return
 			} else {
 				s.logger.Warn("ingress startup certificate retry failed; backing off",
