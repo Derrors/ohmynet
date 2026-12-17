@@ -364,9 +364,19 @@ func TestSubForwardedViaIngressRejectedAndNoTokenLeak(t *testing.T) {
 		t.Fatalf("expected redacted /sub path in ingress/proxy logs, got:\n%s", logsText)
 	}
 
-	// 任何日志（_logs、slog/ingress、audit_logs）中均不得出现明文 token。
-	flushPBLogs(t, app)
-	_, pbLogs := queryAllPBLogsText(t, app)
+	// 在转发请求完成后再发送一条必落 _logs 的正向哨兵请求，同步确认日志落盘后再断言无明文 token 泄漏。
+	const postCanary = "sub-direct-post-canary-99202"
+	postCanaryReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, adminSrv.URL+"/api/proxy/instances/"+postCanary+"/status", nil)
+	postCanaryReq.Header.Set("Authorization", "Bearer "+adminTok)
+	postCanaryResp, err := adminSrv.Client().Do(postCanaryReq)
+	if err != nil {
+		t.Fatalf("post-forwarded canary request failed: %v", err)
+	}
+	_ = postCanaryResp.Body.Close()
+	postCnt, pbLogs := waitForPBLogContaining(t, app, postCanary, 5*time.Second)
+	if postCnt == 0 || !strings.Contains(pbLogs, postCanary) {
+		t.Fatalf("post-forwarded canary %q did not land in PocketBase _logs (count=%d)", postCanary, postCnt)
+	}
 	audits, err := svcs.Audit.Query(ctx, audit.QueryFilter{PerPage: 200})
 	if err != nil {
 		t.Fatalf("query audits: %v", err)

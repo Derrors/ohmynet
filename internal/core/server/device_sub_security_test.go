@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/server"
@@ -333,8 +334,21 @@ func TestDeviceSubLogsScrubPathVariants(t *testing.T) {
 			t.Errorf("variant %s unexpectedly returned 200", name)
 		}
 	}
-	flushPBLogs(t, e.app)
-	_, text := queryAllPBLogsText(t, e.app)
+	// 在所有变体请求之后发送一条必定写入 PocketBase _logs 的正向哨兵请求，
+	// 确认日志通道活跃且已落盘，再断言前述 9 个令牌哨兵均未泄漏。
+	const postCanary = "sub-variants-post-canary-99101"
+	_, adminTok := createStreamTestUserWithToken(t, e.app, "sub-variants-admin@example.com", "admin")
+	canaryReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/proxy/instances/"+postCanary+"/status", nil)
+	canaryReq.Header.Set("Authorization", "Bearer "+adminTok)
+	canaryResp, err := srv.Client().Do(canaryReq)
+	if err != nil {
+		t.Fatalf("post-variant canary request failed: %v", err)
+	}
+	_ = canaryResp.Body.Close()
+	cnt, text := waitForPBLogContaining(t, e.app, postCanary, 5*time.Second)
+	if cnt == 0 || !strings.Contains(text, postCanary) {
+		t.Fatalf("post-variant canary %q did not land in PocketBase _logs (count=%d)", postCanary, cnt)
+	}
 	for name, target := range variants {
 		tok := target[strings.Index(target, "SENTINEL_"):]
 		tok = strings.TrimSuffix(tok, "#x")

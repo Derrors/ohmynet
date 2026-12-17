@@ -36,14 +36,14 @@ type pbLogFlusher interface {
 
 func flushPBLogs(t *testing.T, app core.App) {
 	t.Helper()
-	if h, ok := app.Logger().Handler().(pbLogFlusher); ok {
-		ctx := context.WithValue(context.Background(), pblogger.BlockKey, true)
-		if err := h.WriteAll(ctx); err != nil {
-			t.Fatalf("flush PocketBase logs: %v", err)
-		}
-		return
+	h, ok := app.Logger().Handler().(pbLogFlusher)
+	if !ok {
+		t.Fatalf("PocketBase logger handler %T does not implement WriteAll; cannot flush logs deterministically", app.Logger().Handler())
 	}
-	time.Sleep(150 * time.Millisecond)
+	ctx := context.WithValue(context.Background(), pblogger.BlockKey, true)
+	if err := h.WriteAll(ctx); err != nil {
+		t.Fatalf("flush PocketBase logs: %v", err)
+	}
 }
 
 // waitForPBLogContaining 轮询刷盘并等待指定标记写入 PocketBase _logs 表，

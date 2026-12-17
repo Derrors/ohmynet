@@ -961,3 +961,116 @@ func TestConfirmTokenIdempotentAfterCommit(t *testing.T) {
 		t.Fatalf("expected superseded old token confirm to fail, got %v", err)
 	}
 }
+
+// TestNewServerEnforcesSingleConsistentStateStore 验证 ServerConfig.Store 与 ServerConfig.FRPS
+// 绝不会造成 GET/CA 与 PUT 读写两份不同 StateStore 的分裂状态。
+func TestNewServerEnforcesSingleConsistentStateStore(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	storeA, _, err := agentd.OpenStateStore(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeB, initCodeB, err := agentd.OpenStateStore(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frpsB := agentd.NewFRPSManager(storeB, "127.0.0.1", logger)
+
+	// 1. 传入指向不同 StateStore 的 Store 与 FRPS 时，NewServer 必须直接报错拒绝。
+	if _, err := agentd.NewServer(agentd.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Logger:     logger,
+		Store:      storeA,
+		FRPS:       frpsB,
+	}); err == nil {
+		t.Fatalf("expected NewServer to reject mismatched Store and FRPS StateStore")
+	}
+
+	// 2. 传入内部 store 为 nil 的零值 FRPSManager 时，NewServer 必须拒绝。
+	if _, err := agentd.NewServer(agentd.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Logger:     logger,
+		FRPS:       &agentd.FRPSManager{},
+	}); err == nil {
+		t.Fatalf("expected NewServer to reject FRPSManager with nil StateStore")
+	}
+
+	// 3. 仅传入 FRPS（不传 Store，且 DataDir 指向另一空目录）时，NewServer 必须派生复用 FRPS 的同一 StateStore，
+	//    保证 GET /v1/frps/config 与 PUT /v1/frps/config 读写完全一致。
+	srv, err := agentd.NewServer(agentd.ServerConfig{
+		DataDir:      t.TempDir(),
+		ListenAddr:   "127.0.0.1:0",
+		FRPSBindAddr: "127.0.0.1",
+		Logger:       logger,
+		OwnIPsFn:     func() []netip.Addr { return nil },
+		HasFamilyFn:  func(ipv6 bool) bool { return !ipv6 },
+		FRPS:         frpsB,
+	})
+	if err != nil {
+		t.Fatalf("NewServer with FRPS only failed: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = srv.Close(ctx)
+	}()
+
+	if srv.SPKIFingerprint() != storeB.SPKIFingerprint() {
+		t.Fatalf("expected server to reuse FRPS StateStore SPKI %q, got %q", storeB.SPKIFingerprint(), srv.SPKIFingerprint())
+	}
+
+	client := newPinnedTestClient(t, srv.SPKIFingerprint())
+	defer client.CloseIdleConnections()
+	baseURL := "https://" + srv.Addr()
+	pairBody, _ := json.Marshal(agentproto.PairRequest{PairCode: initCodeB})
+	resp, err := client.Post(baseURL+agentproto.PathPair, "application/json", bytes.NewReader(pairBody))
+	if err != nil {
+		t.Fatalf("pair against derived store failed: %v", err)
+	}
+	var pr agentproto.PairResponse
+	_ = json.NewDecoder(resp.Body).Decode(&pr)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || pr.Token == "" {
+		t.Fatalf("expected pair with storeB initCode to succeed, got status=%d", resp.StatusCode)
+	}
+
+	freeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	frpsPort := freeLn.Addr().(*net.TCPAddr).Port
+	_ = freeLn.Close()
+
+	authTok := "consistent-store-token-01"
+	putBody, _ := json.Marshal(agentproto.PutFRPSConfigRequest{
+		Config:    agentproto.FRPSConfig{BindPort: frpsPort, LogLevel: "info"},
+		AuthToken: &authTok,
+	})
+	putReq, _ := http.NewRequest(http.MethodPut, baseURL+agentproto.PathFRPSConfig, bytes.NewReader(putBody))
+	putReq.Header.Set("Authorization", "Bearer "+pr.Token)
+	putReq.Header.Set("If-Match", `"0"`)
+	putResp, err := client.Do(putReq)
+	if err != nil {
+		t.Fatalf("PUT frps config failed: %v", err)
+	}
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected PUT frps config 200, got %d", putResp.StatusCode)
+	}
+
+	getReq, _ := http.NewRequest(http.MethodGet, baseURL+agentproto.PathFRPSConfig, nil)
+	getReq.Header.Set("Authorization", "Bearer "+pr.Token)
+	getResp, err := client.Do(getReq)
+	if err != nil {
+		t.Fatalf("GET frps config failed: %v", err)
+	}
+	var gotCfg agentproto.GetFRPSConfigResponse
+	_ = json.NewDecoder(getResp.Body).Decode(&gotCfg)
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK || !gotCfg.Configured || !gotCfg.AuthTokenSet || gotCfg.Config.BindPort != frpsPort || gotCfg.Version != "1" {
+		t.Fatalf("expected GET frps config to reflect PUT on same store (port=%d ver=1), got status=%d resp=%+v", frpsPort, getResp.StatusCode, gotCfg)
+	}
+}

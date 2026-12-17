@@ -104,9 +104,21 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		inContainerFn = defaultInContainer
 	}
 
-	store := cfg.Store
+	var store *StateStore
 	var initialCode string
-	if store == nil {
+	frpsMgr := cfg.FRPS
+	if frpsMgr != nil {
+		if frpsMgr.store == nil {
+			return nil, errors.New("agentd: ServerConfig.FRPS has nil StateStore")
+		}
+		if cfg.Store != nil && cfg.Store != frpsMgr.store {
+			return nil, errors.New("agentd: ServerConfig.Store and ServerConfig.FRPS must share the same StateStore")
+		}
+		store = frpsMgr.store
+	} else if cfg.Store != nil {
+		store = cfg.Store
+		frpsMgr = NewFRPSManager(store, cfg.FRPSBindAddr, cfg.Logger)
+	} else {
 		var err error
 		store, initialCode, err = OpenStateStore(cfg.DataDir, cfg.Now)
 		if err != nil {
@@ -115,10 +127,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		if initialCode != "" {
 			RegisterLogScrubSecret(initialCode)
 		}
-	}
-
-	frpsMgr := cfg.FRPS
-	if frpsMgr == nil {
 		frpsMgr = NewFRPSManager(store, cfg.FRPSBindAddr, cfg.Logger)
 	}
 	prober := NewProber(ProberConfig{
