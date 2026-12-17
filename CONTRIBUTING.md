@@ -26,10 +26,11 @@ make web-install
 make lint
 
 # 3. Run all Go unit/integration tests (including AST architecture guards) and Vitest frontend tests
-make test
+#    On Linux, wrap with ./tools/ns-run.sh to enforce zero outbound packets (delta=0) in an isolated netns:
+./tools/ns-run.sh make test
 
-# 4. Run race detector on packages you touched
-CGO_ENABLED=1 go test -race -count=1 ./internal/...
+# 4. Run race detector on packages you touched (also recommended inside ./tools/ns-run.sh on Linux)
+./tools/ns-run.sh env CGO_ENABLED=1 go test -race -count=1 ./internal/...
 
 # 5. Build single-binary control plane (with embedded frontend) and VPS agent
 make build

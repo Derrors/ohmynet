@@ -39,8 +39,9 @@ go version
 | `make build-agent` | 构建本机架构 VPS Agent 单二进制 → `bin/ohmynet-agent` |
 | `make build-agent-amd64` | 交叉编译 `linux/amd64` VPS Agent → `bin/ohmynet-agent-linux-amd64` |
 | `make build-agent-arm64` | 交叉编译 `linux/arm64` VPS Agent → `bin/ohmynet-agent-linux-arm64` |
-| `make test` | 运行全量 Go 测试（`CGO_ENABLED=0 go test -count=1 ./...`）与前端 Vitest（`cd web && pnpm test`） |
-| `make lint` | 依次执行 `gofmt` 检查、`go mod tidy -diff`、`go vet`、`tools/check-fixtures` 隐私/私钥扫描、`pnpm typecheck` 与 `pnpm lint`（含 `check-i18n.mjs`） |
+| `make test` | 运行全量 Go 测试（`CGO_ENABLED=0 go test -count=1 ./...`）与前端 Vitest（`cd web && pnpm test`）；在 Linux 上推荐通过 `./tools/ns-run.sh make test` 在无外网隔离命名空间运行 |
+| `./tools/ns-run.sh <cmd>` | 在仅有 `lo` 与假网卡 `d0` 的隔离网络命名空间中运行命令；任何离开回环的流量计入 `d0` TX（不离开宿主机），外发 `delta != 0` 硬失败。优先无特权 `unshare -rn`（零 `sudo`），CI Runner 上在无特权 userns 受限时回退 `sudo -n unshare -n` 并经 `setpriv` 降权回非 root |
+| `make lint` | 依次执行 `gofmt` 检查、`go mod tidy -diff`、`go vet`、`staticcheck`、`deadcode`、`tools/ns-run.sh` 语法/shellcheck、`tools/check-fixtures` 隐私/私钥扫描、`pnpm typecheck` 与 `pnpm lint`（含 `check-i18n.mjs`） |
 | `make dev` | 打印前后端联合开发启动说明 |
 | `make clean` | 清理 `bin/`、`web/dist/` 与 `internal/webui/dist/` |
 

@@ -68,6 +68,8 @@ lint: web/node_modules
 		echo "$$dead"; \
 		exit 1; \
 	fi
+	bash -n tools/ns-run.sh
+	@if command -v shellcheck >/dev/null 2>&1; then shellcheck tools/ns-run.sh; fi
 	CGO_ENABLED=0 go run ./tools/check-fixtures .
 	cd web && pnpm typecheck && pnpm lint
 
