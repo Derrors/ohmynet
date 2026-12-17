@@ -62,9 +62,11 @@ lint: web/node_modules
 	CGO_ENABLED=0 go vet ./...
 	CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod staticcheck ./...
 	@set -euo pipefail; \
-	dead=$$(CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod deadcode -test ./...); \
+	if ! dead=$$(CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod deadcode -test ./...); then \
+		exit 1; \
+	fi; \
 	if [ -n "$$dead" ]; then \
-		echo "The following Go functions are unreachable (deadcode -test):"; \
+		echo "The following Go functions are unreachable (deadcode -test ./...):"; \
 		echo "$$dead"; \
 		exit 1; \
 	fi
@@ -73,12 +75,15 @@ lint: web/node_modules
 		'internal/agentd/state.go: unreachable func: StateStore.RotateFRPSCACertForTest' \
 		'internal/netx/dial_guard.go: unreachable func: SetOutboundDialGuardForTest' \
 		'internal/traffic/importer/importer.go: unreachable func: SetStageHooksForTest'); \
-	dead_prod=$$(CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod deadcode ./cmd/... ./tools/...); \
+	if ! dead_prod=$$(CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod deadcode ./...); then \
+		exit 1; \
+	fi; \
 	unexpected=""; \
 	while IFS= read -r line; do \
 		[ -z "$$line" ] && continue; \
 		norm=$$(printf '%s' "$$line" | sed -E 's/^([^:]+):[0-9]+:[0-9]+:/\1:/'); \
 		case "$$norm" in \
+			internal/testutil/igdmock/*|internal/testutil/netxguard/*|internal/testutil/pbtest/*) continue ;; \
 			*ForTest) ;; \
 			*) unexpected="$${unexpected}$${line}"$$'\n'; continue ;; \
 		esac; \
@@ -87,7 +92,7 @@ lint: web/node_modules
 		fi; \
 	done <<< "$$dead_prod"; \
 	if [ -n "$$unexpected" ]; then \
-		echo "The following Go functions are unreachable from production binaries (deadcode ./cmd/... ./tools/...):"; \
+		echo "The following Go functions are unreachable from production binaries (deadcode ./...):"; \
 		printf '%s' "$$unexpected"; \
 		exit 1; \
 	fi
