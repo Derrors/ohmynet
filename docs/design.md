@@ -564,16 +564,16 @@ ohmynet/
 │   ├── agent/              # ohmynet 控制面侧 VPS Agent 客户端与 Reconciler
 │   ├── agentd/             # VPS 端 ohmynet-agent 服务与内嵌 frps 管理
 │   ├── agentproto/         # ohmynet ↔ agent 通信协议与 SPKI 指纹校验
+│   ├── testutil/           # 跨包测试辅助（pbtest、igdmock；禁止非测试代码导入）
 │   └── webui/              # embed.FS 嵌入的前端静态构建产物
 ├── migrations/             # PocketBase 集合迁移（表结构唯一来源）
 ├── tools/
 │   ├── release/            # 可复现双平台签名发布构建（ohmynet + ohmynet-agent + install.sh + SHA256SUMS）
-│   ├── check-fixtures/     # 隐私 IP/MAC 与私钥头扫描工具
-│   ├── traffic-compare/    # neko-master 与 ohmynet 并行对照工具
+│   ├── check-fixtures/     # 全仓隐私 IP/MAC 与私钥头扫描工具
+│   ├── lint/               # Go 静态检查工具锁定（staticcheck、deadcode）
 │   ├── mock-mihomo/        # 合成流量模拟 mihomo 压测服务
-│   ├── collect-bench/      # 采集性能基准工具
-│   ├── inbound-bench/      # 入站计数基准测试
-│   └── gen-oui/            # IEEE OUI 厂商数据表生成工具
+│   ├── gen-oui/            # IEEE OUI 厂商数据表生成工具
+│   └── ns-run.sh           # 隔离网络命名空间零外发测试运行器
 ├── deploy/                 # docker-compose.yml、systemd 单元模板与 arm-test 隔离验证脚本
 ├── web/                    # Vite + React 19 + TypeScript + Tailwind 4 前端
 ├── docs/                   # 设计、部署、开发、暴露、Agent、流量 API、MCP 与评估文档
