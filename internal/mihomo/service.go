@@ -580,7 +580,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 		}
 		s.hub.NotifyInstanceChanged(afterDTO.ID)
 		s.notifyChanged(dto)
-		s.notifyUpdated(beforeDTO, dto)
+		s.notifyUpdated(beforeDTO, afterDTO)
 	}
 	unlockNotify()
 	auditDetail := map[string]any{

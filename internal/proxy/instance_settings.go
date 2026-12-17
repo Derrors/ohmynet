@@ -548,11 +548,11 @@ func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 }
 
 // OnMihomoInstanceUpdated 在 UpdateInstance 事务成功提交后执行：
-// 严格比较已提交的 before/after 实例状态：
+// 严格比较本事务提交的 before/after 实例状态：
 //   - 当 config_path/reload_path 实际变更或 manage_config 关闭时清理内存告警兜底；
-//   - 当 config_path 或 reload_path 实际变更时清理已脱离数据库引用的孤儿 proxy-deployed-* 密钥。
-//
-// 不获取 proxy 实例锁，无锁序环。
+//   - 当 config_path 或 reload_path 实际变更时，按全局锁序（mihomo.notifyLock < proxy.instanceLock）
+//     获取 proxy 实例锁，与 saveDeployedArtifactLocked 严格串行后读取最新 DeployedRef，
+//     仅清理已脱离数据库引用的孤儿 proxy-deployed-* 密钥。
 func (s *Service) OnMihomoInstanceUpdated(before, after mihomo.InstanceDTO) {
 	id := strings.TrimSpace(after.ID)
 	if id == "" {
@@ -564,13 +564,14 @@ func (s *Service) OnMihomoInstanceUpdated(before, after mihomo.InstanceDTO) {
 	if configPathChanged || manageDisabled {
 		s.clearMemoryApplyWarnings(id)
 	}
-	if !configPathChanged {
+	if !configPathChanged || s.secrets == nil {
 		return
 	}
-	if s.secrets == nil {
-		return
-	}
-	// 以已提交数据库中的当前 DeployedRef 为准，保护任何并发已生效的新密钥，仅清理脱离引用的旧孤儿密钥。
+	lock := s.instanceLock(id)
+	s.acquireInstanceLock(id, lock)
+	defer lock.Unlock()
+
+	// 在 proxy 实例锁内读取已提交的当前 DeployedRef，保护任何并发已生效或正在保存的新密钥，仅清理脱离引用的旧孤儿密钥。
 	keepRef := ""
 	if cur, err := s.getInstanceSettings(s.app, id); err == nil {
 		keepRef = strings.TrimSpace(cur.LastApplyState.DeployedRef)

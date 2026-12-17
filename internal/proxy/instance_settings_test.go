@@ -372,6 +372,15 @@ func TestApplyInstanceSettingsConcurrentWithMihomoUpdateReset(t *testing.T) {
 		if err := os.WriteFile(newCfgPath, []byte(instanceSettingsTestBaseYAML), 0o640); err != nil {
 			t.Fatal(err)
 		}
+		// 事务内复位不持 proxy 实例锁，会立即提交；提交后 OnMihomoInstanceUpdated 需获取 proxy 实例锁清理孤儿密钥。
+		resetTxCommitted := make(chan struct{})
+		var txHookFired atomic.Bool
+		h.app.OnRecordAfterUpdateSuccess(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+			if e.Record != nil && e.Record.Id == h.instanceID && txHookFired.CompareAndSwap(false, true) {
+				close(resetTxCommitted)
+			}
+			return e.Next()
+		})
 		resetDone := make(chan error, 1)
 		go func() {
 			_, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
@@ -382,18 +391,23 @@ func TestApplyInstanceSettingsConcurrentWithMihomoUpdateReset(t *testing.T) {
 		}()
 
 		select {
-		case err := <-resetDone:
-			if err != nil {
-				t.Fatalf("UpdateInstance(config_path) failed: %v", err)
-			}
+		case <-resetTxCommitted:
 		case <-time.After(3 * time.Second):
 			close(release)
-			t.Fatal("deadlock detected: UpdateInstance(config_path) blocked on proxy instance lock")
+			t.Fatal("deadlock detected: UpdateInstance(config_path) tx blocked on proxy instance lock")
 		}
 
 		close(release)
 		if err := <-g1Done; err != nil {
 			t.Fatalf("ApplyInstanceSettings(speedtest_url) failed: %v", err)
+		}
+		select {
+		case err := <-resetDone:
+			if err != nil {
+				t.Fatalf("UpdateInstance(config_path) failed: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for UpdateInstance(config_path) post-commit hook to finish")
 		}
 
 		st, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
@@ -601,19 +615,38 @@ func TestImportRoundTripSaveDoesNotClobberConcurrentPathReset(t *testing.T) {
 	}()
 
 	<-entered
-	// 并发修改 reload_path 触发同事务复位（清空 import_layout、失效导入记录）。
-	if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
-		Name:       "test-mihomo",
-		ReloadPath: mihomo.StringOpt("/etc/mihomo/reloaded-concurrent.yaml"),
-	}); err != nil {
+	// 并发修改 reload_path 触发同事务复位（清空 import_layout、失效导入记录）；
+	// 事务立即提交，随后的 OnMihomoInstanceUpdated 在 ImportInstanceConfig 释放 proxy 实例锁后完成。
+	resetTxCommitted := make(chan struct{})
+	var txHookFired atomic.Bool
+	h.app.OnRecordAfterUpdateSuccess(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+		if e.Record != nil && e.Record.Id == h.instanceID && txHookFired.CompareAndSwap(false, true) {
+			close(resetTxCommitted)
+		}
+		return e.Next()
+	})
+	updateDone := make(chan error, 1)
+	go func() {
+		_, uErr := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+			Name:       "test-mihomo",
+			ReloadPath: mihomo.StringOpt("/etc/mihomo/reloaded-concurrent.yaml"),
+		})
+		updateDone <- uErr
+	}()
+	select {
+	case <-resetTxCommitted:
+	case <-time.After(3 * time.Second):
 		close(release)
-		t.Fatalf("UpdateInstance(reload_path): %v", err)
+		t.Fatal("timed out waiting for UpdateInstance(reload_path) tx commit")
 	}
 
 	close(release)
 	res := <-impCh
 	if !errors.Is(res.err, proxy.ErrConflict) {
 		t.Fatalf("expected ErrConflict when path changed before round-trip save, got dto=%+v err=%v", res.dto, res.err)
+	}
+	if err := <-updateDone; err != nil {
+		t.Fatalf("UpdateInstance(reload_path): %v", err)
 	}
 
 	// 数据库中导入记录不得被覆写为 round_trip_ok=true，import_layout 仍为空。
@@ -661,23 +694,57 @@ func TestImportRoundTripSaveDoesNotClobberConcurrentPathReset(t *testing.T) {
 			impCh2 <- iErr
 		}()
 		<-entered2
-		if _, err := mihomoSvc2.UpdateInstance(ctx, "admin1", "192.0.2.1", h2.instanceID, mihomo.InstanceInput{
-			Name:       instOrig.Name,
-			ReloadPath: mihomo.StringOpt("/etc/mihomo/temp-other.yaml"),
-		}); err != nil {
+		tx1Committed := make(chan struct{})
+		tx2Committed := make(chan struct{})
+		var txCount atomic.Int32
+		h2.app.OnRecordAfterUpdateSuccess(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+			if e.Record != nil && e.Record.Id == h2.instanceID {
+				switch txCount.Add(1) {
+				case 1:
+					close(tx1Committed)
+				case 2:
+					close(tx2Committed)
+				}
+			}
+			return e.Next()
+		})
+		u1Done := make(chan error, 1)
+		go func() {
+			_, uErr := mihomoSvc2.UpdateInstance(ctx, "admin1", "192.0.2.1", h2.instanceID, mihomo.InstanceInput{
+				Name:       instOrig.Name,
+				ReloadPath: mihomo.StringOpt("/etc/mihomo/temp-other.yaml"),
+			})
+			u1Done <- uErr
+		}()
+		select {
+		case <-tx1Committed:
+		case <-time.After(3 * time.Second):
 			close(release2)
-			t.Fatal(err)
+			t.Fatal("timed out waiting for ABA step 1 tx commit")
 		}
-		if _, err := mihomoSvc2.UpdateInstance(ctx, "admin1", "192.0.2.1", h2.instanceID, mihomo.InstanceInput{
-			Name:       instOrig.Name,
-			ReloadPath: mihomo.StringOpt(instOrig.ReloadPath),
-		}); err != nil {
+		u2Done := make(chan error, 1)
+		go func() {
+			_, uErr := mihomoSvc2.UpdateInstance(ctx, "admin1", "192.0.2.1", h2.instanceID, mihomo.InstanceInput{
+				Name:       instOrig.Name,
+				ReloadPath: mihomo.StringOpt(instOrig.ReloadPath),
+			})
+			u2Done <- uErr
+		}()
+		select {
+		case <-tx2Committed:
+		case <-time.After(3 * time.Second):
 			close(release2)
-			t.Fatal(err)
+			t.Fatal("timed out waiting for ABA step 2 tx commit")
 		}
 		close(release2)
 		if err := <-impCh2; !errors.Is(err, proxy.ErrConflict) {
 			t.Fatalf("expected ErrConflict on ABA reload_path reset, got: %v", err)
+		}
+		if err := <-u1Done; err != nil {
+			t.Fatalf("ABA step 1 UpdateInstance: %v", err)
+		}
+		if err := <-u2Done; err != nil {
+			t.Fatalf("ABA step 2 UpdateInstance: %v", err)
 		}
 		st2, err := h2.svc.GetInstanceStatus(ctx, h2.instanceID)
 		if err != nil {
@@ -1334,4 +1401,344 @@ rules:
 	if _, err := h.secretSvc.Get(ctx, oldSecretID); !errors.Is(err, secret.ErrNotFound) {
 		t.Fatalf("superseded source secret %s leaked after second import tx conflict (Get err=%v)", oldSecretID, err)
 	}
+}
+
+// TestOnMihomoInstanceUpdatedAcquiresInstanceLockAndProtectsActiveDeployedSecret 验证：
+// 路径变更提交后、OnMihomoInstanceUpdated 尚未执行孤儿密钥清理期间，若并发的新路径 ApplyPlan
+// 已持有 proxy.instanceLock 创建新密钥但尚未把 deployed_ref 写回数据库，
+// OnMihomoInstanceUpdated 必须通过获取 proxy.instanceLock 串行等待，不得物理误删正在创建的新活跃密钥。
+func TestOnMihomoInstanceUpdatedAcquiresInstanceLockAndProtectsActiveDeployedSecret(t *testing.T) {
+	ctx := context.Background()
+	h, mihomoSvc := setupInstanceSettingsTest(t)
+	importAndEnableFull(t, h)
+
+	prev1, err := h.svc.PreviewApply(ctx, h.instanceID)
+	if err != nil {
+		t.Fatalf("first PreviewApply: %v", err)
+	}
+	if _, err := h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, prev1.PlanID); err != nil {
+		t.Fatalf("first ApplyPlan: %v", err)
+	}
+	st1, err := h.svc.GetProxyInstanceState(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldDeployedRef := strings.TrimSpace(st1.LastApplyState.DeployedRef)
+	if oldDeployedRef == "" {
+		t.Fatal("expected non-empty old deployed_ref after first ApplyPlan")
+	}
+
+	instOrig, err := mihomoSvc.GetInstance(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPath := filepath.Join(filepath.Dir(h.configPath), "config-moved-deployed-race.yaml")
+	if err := os.WriteFile(newPath, []byte(instanceSettingsTestBaseYAML), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	pathTxCommitted := make(chan struct{})
+	releasePathNotify := make(chan struct{})
+	var pathHookFired atomic.Bool
+	h.app.OnRecordAfterUpdateSuccess(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+		if e.Record != nil && e.Record.Id == h.instanceID && pathHookFired.CompareAndSwap(false, true) {
+			close(pathTxCommitted)
+			<-releasePathNotify
+		}
+		return e.Next()
+	})
+
+	g1Done := make(chan error, 1)
+	go func() {
+		_, uErr := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+			Name:       instOrig.Name,
+			ConfigPath: mihomo.StringOpt(newPath),
+		})
+		g1Done <- uErr
+	}()
+
+	select {
+	case <-pathTxCommitted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for UpdateInstance(config_path) tx commit")
+	}
+
+	// 新路径下重新导入并切回 full 模式，准备执行 ApplyPlan。
+	if _, err := h.svc.ImportInstanceConfig(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ImportOptions{}); err != nil {
+		close(releasePathNotify)
+		t.Fatalf("re-import on new path: %v", err)
+	}
+	if _, err := h.svc.SwitchProxyMode(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ProxyModeFull); err != nil {
+		close(releasePathNotify)
+		t.Fatalf("SwitchProxyMode(full) on new path: %v", err)
+	}
+	prev2, err := h.svc.PreviewApply(ctx, h.instanceID)
+	if err != nil {
+		close(releasePathNotify)
+		t.Fatalf("second PreviewApply: %v", err)
+	}
+
+	// 在 saveDeployedArtifactLocked 创建新密钥后、尚未把 deployed_ref 写回数据库前暂停 G2（此时 G2 持有 proxy.instanceLock）。
+	var (
+		newSecID         string
+		secHookOnce      sync.Once
+		contendedOnce    sync.Once
+		newSecretCreated = make(chan struct{})
+		releaseSaveTx    = make(chan struct{})
+		lockContended    = make(chan struct{})
+	)
+	h.app.OnRecordAfterCreateSuccess(collections.CollectionSecrets).BindFunc(func(e *core.RecordEvent) error {
+		if e.Record != nil && strings.HasPrefix(e.Record.GetString("name"), "proxy-deployed-"+h.instanceID) {
+			secHookOnce.Do(func() {
+				newSecID = e.Record.Id
+				close(newSecretCreated)
+				<-releaseSaveTx
+			})
+		}
+		return e.Next()
+	})
+	h.svc.SetOnInstanceLockContendedHookForTest(func(instID string) {
+		if instID == h.instanceID {
+			contendedOnce.Do(func() {
+				close(lockContended)
+			})
+		}
+	})
+	defer h.svc.SetOnInstanceLockContendedHookForTest(nil)
+
+	g2Done := make(chan error, 1)
+	go func() {
+		_, aErr := h.svc.ApplyPlan(ctx, "admin1", "192.0.2.1", h.instanceID, prev2.PlanID)
+		g2Done <- aErr
+	}()
+
+	select {
+	case <-newSecretCreated:
+	case <-time.After(3 * time.Second):
+		close(releasePathNotify)
+		close(releaseSaveTx)
+		t.Fatal("timed out waiting for new deployed artifact secret creation")
+	}
+
+	// 放行迟到的路径变更后置回调。
+	close(releasePathNotify)
+
+	var (
+		g1Err          error
+		g1AlreadyDone  bool
+		sawLockContend bool
+	)
+	select {
+	case <-lockContended:
+		sawLockContend = true
+		close(releaseSaveTx)
+	case g1Err = <-g1Done:
+		g1AlreadyDone = true
+		close(releaseSaveTx)
+	case <-time.After(3 * time.Second):
+		close(releaseSaveTx)
+		t.Fatal("timed out waiting for OnMihomoInstanceUpdated to contend on instance lock or complete")
+	}
+
+	if err := <-g2Done; err != nil {
+		t.Fatalf("second ApplyPlan: %v", err)
+	}
+	if !g1AlreadyDone {
+		g1Err = <-g1Done
+	}
+	if g1Err != nil {
+		t.Fatalf("UpdateInstance(config_path): %v", g1Err)
+	}
+
+	if _, err := h.secretSvc.Get(ctx, oldDeployedRef); !errors.Is(err, secret.ErrNotFound) {
+		t.Fatalf("expected old orphaned deployed secret %s to be deleted, got err=%v", oldDeployedRef, err)
+	}
+	if _, err := h.secretSvc.Get(ctx, newSecID); err != nil {
+		t.Fatalf("active deployed secret %s was wrongly deleted by concurrent OnMihomoInstanceUpdated (dangling deployed_ref): %v", newSecID, err)
+	}
+	st2, err := h.svc.GetProxyInstanceState(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.LastApplyState.DeployedRef != newSecID {
+		t.Fatalf("deployed_ref = %q, want %q", st2.LastApplyState.DeployedRef, newSecID)
+	}
+	if art, _, err := h.svc.LoadOrBackfillDeployedArtifact(ctx, h.instanceID); err != nil || art == nil {
+		t.Fatalf("LoadOrBackfillDeployedArtifact failed after concurrent path notify: art=%v err=%v", art, err)
+	}
+	if !sawLockContend {
+		t.Fatal("expected OnMihomoInstanceUpdated to contend on proxy.instanceLock while ApplyPlan held it")
+	}
+}
+
+// TestUpdateInstancePassesExactTxAfterDTOToOnInstanceUpdated 验证：
+// mihomo.UpdateInstance 必须向 OnInstanceUpdated 传入本事务精确提交的 (beforeDTO, afterDTO)，
+// 而非事务外重读的最新记录：
+//  1. 并发依次提交 ManageConfig: true->false（TX1）与 false->true（TX2）时，TX1 仍须清理旧内存告警；
+//  2. 仅改名的 TX1 若晚于改路径的 TX2 进入后置通知，不得误判 configPathChanged 清理新路径上的内存告警。
+func TestUpdateInstancePassesExactTxAfterDTOToOnInstanceUpdated(t *testing.T) {
+	sampleWarn := []reconcile.StepWarning{
+		{Code: "mihomo.proxy_apply_state_save_failed", Params: map[string]any{"error": "transient"}},
+	}
+
+	t.Run("manage_config_false_then_true_clears_stale_memory_warning", func(t *testing.T) {
+		ctx := context.Background()
+		h, mihomoSvc := setupInstanceSettingsTest(t)
+		importAndEnableFull(t, h)
+
+		// 制造仅驻留内存的旧告警。
+		var blockSave atomic.Bool
+		blockSave.Store(true)
+		h.app.OnRecordUpdate(collections.CollectionProxyInstanceSettings).BindFunc(func(e *core.RecordEvent) error {
+			if blockSave.Load() {
+				return errors.New("simulated db write error")
+			}
+			return e.Next()
+		})
+		_ = h.svc.RecordApplyWarnings(ctx, h.instanceID, sampleWarn)
+		blockSave.Store(false)
+
+		stInit, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+		if err != nil || len(stInit.LastApplyWarnings) != 1 {
+			t.Fatalf("expected 1 in-memory warning before concurrent updates, got st=%+v err=%v", stInit, err)
+		}
+
+		instOrig, err := mihomoSvc.GetInstance(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		tx1Committed := make(chan struct{})
+		releaseTX1 := make(chan struct{})
+		var paused atomic.Bool
+		h.app.OnRecordAfterUpdateSuccess(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+			if e.Record != nil && e.Record.Id == h.instanceID && paused.CompareAndSwap(false, true) {
+				close(tx1Committed)
+				<-releaseTX1
+			}
+			return e.Next()
+		})
+
+		manageOff := false
+		tx1Done := make(chan error, 1)
+		go func() {
+			_, uErr := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+				Name:         instOrig.Name,
+				ManageConfig: &manageOff,
+			})
+			tx1Done <- uErr
+		}()
+
+		select {
+		case <-tx1Committed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for TX1 commit")
+		}
+
+		// TX2 将 ManageConfig 切回 true 并先完成。
+		manageOn := true
+		if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+			Name:         instOrig.Name,
+			ManageConfig: &manageOn,
+		}); err != nil {
+			close(releaseTX1)
+			t.Fatalf("TX2 UpdateInstance(manage_config=true): %v", err)
+		}
+
+		close(releaseTX1)
+		if err := <-tx1Done; err != nil {
+			t.Fatalf("TX1 UpdateInstance(manage_config=false): %v", err)
+		}
+
+		stAfter, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stAfter.LastApplyWarnings) != 0 {
+			t.Fatalf("TX1 (manage_config true->false) failed to clear stale in-memory warning after TX2 re-enabled manage_config: got %+v", stAfter.LastApplyWarnings)
+		}
+	})
+
+	t.Run("benign_rename_after_path_change_preserves_new_path_memory_warning", func(t *testing.T) {
+		ctx := context.Background()
+		h, mihomoSvc := setupInstanceSettingsTest(t)
+		importAndEnableFull(t, h)
+
+		instOrig, err := mihomoSvc.GetInstance(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		tx1Committed := make(chan struct{})
+		releaseTX1 := make(chan struct{})
+		var paused atomic.Bool
+		h.app.OnRecordAfterUpdateSuccess(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+			if e.Record != nil && e.Record.Id == h.instanceID && paused.CompareAndSwap(false, true) {
+				close(tx1Committed)
+				<-releaseTX1
+			}
+			return e.Next()
+		})
+
+		// TX1 仅修改实例名称（路径不变）。
+		tx1Done := make(chan error, 1)
+		go func() {
+			_, uErr := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+				Name: instOrig.Name + "-renamed",
+			})
+			tx1Done <- uErr
+		}()
+
+		select {
+		case <-tx1Committed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for rename TX1 commit")
+		}
+
+		// TX2 修改配置路径为新路径并先完成。
+		newPath := filepath.Join(filepath.Dir(h.configPath), "config-path-b.yaml")
+		if err := os.WriteFile(newPath, []byte(instanceSettingsTestBaseYAML), 0o640); err != nil {
+			close(releaseTX1)
+			t.Fatal(err)
+		}
+		if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+			Name:       instOrig.Name + "-renamed",
+			ConfigPath: mihomo.StringOpt(newPath),
+		}); err != nil {
+			close(releaseTX1)
+			t.Fatalf("TX2 UpdateInstance(config_path): %v", err)
+		}
+
+		// 在新路径上记录新的内存告警。
+		var blockSave atomic.Bool
+		blockSave.Store(true)
+		h.app.OnRecordUpdate(collections.CollectionProxyInstanceSettings).BindFunc(func(e *core.RecordEvent) error {
+			if blockSave.Load() {
+				return errors.New("simulated db write error")
+			}
+			return e.Next()
+		})
+		_ = h.svc.RecordApplyWarnings(ctx, h.instanceID, sampleWarn)
+		blockSave.Store(false)
+
+		stNew, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+		if err != nil || len(stNew.LastApplyWarnings) != 1 {
+			close(releaseTX1)
+			t.Fatalf("expected 1 new-path in-memory warning before releasing TX1, got st=%+v err=%v", stNew, err)
+		}
+
+		// 放行仅改名的 TX1 后置通知：不得误判 configPathChanged 而清除新路径上的告警。
+		close(releaseTX1)
+		if err := <-tx1Done; err != nil {
+			t.Fatalf("TX1 UpdateInstance(rename): %v", err)
+		}
+
+		stAfter, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stAfter.LastApplyWarnings) != 1 {
+			t.Fatalf("benign rename TX1 wrongly cleared new-path in-memory warning: got %+v", stAfter.LastApplyWarnings)
+		}
+	})
 }
