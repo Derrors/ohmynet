@@ -459,3 +459,64 @@ func TestSSDPDiscoverNonTimeoutReadErrorReturnsEmptyNil(t *testing.T) {
 		t.Fatalf("expected empty result on immediate non-timeout read failure, got obs=%+v stats=%+v", obs, stats)
 	}
 }
+
+type partialThenErrPacketConn struct {
+	local    net.Addr
+	packets  []fakePacket
+	idx      int
+	afterErr error
+}
+
+func (c *partialThenErrPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if c.idx < len(c.packets) {
+		pkt := c.packets[c.idx]
+		c.idx++
+		n := copy(p, pkt.data)
+		return n, pkt.from, nil
+	}
+	return 0, nil, c.afterErr
+}
+func (c *partialThenErrPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+func (c *partialThenErrPacketConn) Close() error                              { return nil }
+func (c *partialThenErrPacketConn) LocalAddr() net.Addr                       { return c.local }
+func (c *partialThenErrPacketConn) SetDeadline(time.Time) error               { return nil }
+func (c *partialThenErrPacketConn) SetReadDeadline(time.Time) error           { return nil }
+func (c *partialThenErrPacketConn) SetWriteDeadline(time.Time) error          { return nil }
+
+func TestSSDPDiscoverPreservesTwoValidPacketsBeforeNonTimeoutReadError(t *testing.T) {
+	sys := &fakeSysNet{
+		links:  []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}},
+		routes: []netx.RouteInfo{{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1")}},
+		addrs:  []netx.IPAddrInfo{{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.2"), PrefixLen: 24}},
+	}
+	netMgr := netx.NewManager(netx.Config{Sys: sys})
+	conn := &partialThenErrPacketConn{
+		local: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50226},
+		packets: []fakePacket{
+			{
+				data: []byte("HTTP/1.1 200 OK\r\nSERVER: Linux/5.0 UPnP/1.1 NAS-A/1.0\r\nST: ssdp:all\r\n\r\n"),
+				from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 21), Port: 1900},
+			},
+			{
+				data: []byte("HTTP/1.1 200 OK\r\nSERVER: Linux/5.0 UPnP/1.1 TV-B/2.0\r\nST: ssdp:all\r\n\r\n"),
+				from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 22), Port: 1900},
+			},
+		},
+		afterErr: errors.New("simulated third read non-timeout failure"),
+	}
+	cli := discovery.NewSSDPClient(netMgr, discovery.SSDPOptions{
+		CollectWindow: 50 * time.Millisecond,
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+	})
+
+	obs, stats, err := cli.Discover(context.Background(), "", time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("expected nil error after 2 valid packets + 3rd non-timeout read error, got: %v", err)
+	}
+	if stats.PacketsReceived != 2 || len(obs) != 2 {
+		t.Fatalf("expected 2 preserved observations and 2 received packets, got len(obs)=%d stats=%+v obs=%+v", len(obs), stats, obs)
+	}
+	if obs[0].IP != "192.168.1.21" || obs[1].IP != "192.168.1.22" {
+		t.Fatalf("expected observations for 192.168.1.21 and 192.168.1.22, got %+v", obs)
+	}
+}

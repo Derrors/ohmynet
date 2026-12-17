@@ -21,6 +21,7 @@ import (
 const (
 	collectionsImportPath = "github.com/Derrors/ohmynet/internal/core/collections"
 	pbCoreImportPath      = "ganigeorgiev.com/pocketbase/pocketbase/core"
+	pbDBXImportPath       = "ganigeorgiev.com/pocketbase/dbx"
 )
 
 // collectionOwnerSpec 定义每个集合常量对应的属主模块（与 docs/design.md §9 严格对应）。
@@ -105,7 +106,42 @@ var collectionConstByName = func() map[string]string {
 	return m
 }()
 
-// pbCollectionStringArgMethods 列出接收集合名（collectionNameOrId / modelName）的 PocketBase 方法。
+// pbRecordHookMethods 列出 PocketBase core.App 上按集合名绑定记录钩子的全部 OnRecord* / OnRecords* 方法。
+var pbRecordHookMethods = map[string]bool{
+	"OnRecordEnrich":                      true,
+	"OnRecordValidate":                    true,
+	"OnRecordCreate":                      true,
+	"OnRecordCreateExecute":               true,
+	"OnRecordAfterCreateSuccess":          true,
+	"OnRecordAfterCreateError":            true,
+	"OnRecordUpdate":                      true,
+	"OnRecordUpdateExecute":               true,
+	"OnRecordAfterUpdateSuccess":          true,
+	"OnRecordAfterUpdateError":            true,
+	"OnRecordDelete":                      true,
+	"OnRecordDeleteExecute":               true,
+	"OnRecordAfterDeleteSuccess":          true,
+	"OnRecordAfterDeleteError":            true,
+	"OnRecordAuthRequest":                 true,
+	"OnRecordAuthWithPasswordRequest":     true,
+	"OnRecordAuthWithOAuth2Request":       true,
+	"OnRecordAuthRefreshRequest":          true,
+	"OnRecordRequestPasswordResetRequest": true,
+	"OnRecordConfirmPasswordResetRequest": true,
+	"OnRecordRequestVerificationRequest":  true,
+	"OnRecordConfirmVerificationRequest":  true,
+	"OnRecordRequestEmailChangeRequest":   true,
+	"OnRecordConfirmEmailChangeRequest":   true,
+	"OnRecordRequestOTPRequest":           true,
+	"OnRecordAuthWithOTPRequest":          true,
+	"OnRecordsListRequest":                true,
+	"OnRecordViewRequest":                 true,
+	"OnRecordCreateRequest":               true,
+	"OnRecordUpdateRequest":               true,
+	"OnRecordDeleteRequest":               true,
+}
+
+// pbCollectionStringArgMethods 列出接收集合名/表名（首个参数，或 OnRecord*/OnRecords* 变参）的 PocketBase 方法。
 var pbCollectionStringArgMethods = map[string]bool{
 	"FindRecordById":                 true,
 	"FindRecordsByIds":               true,
@@ -118,36 +154,35 @@ var pbCollectionStringArgMethods = map[string]bool{
 	"FindRecordsByFilter":            true,
 	"CountRecords":                   true,
 	"FindAuthRecordByEmail":          true,
-	"FindAuthRecordByToken":          true,
+	"FindRecordByViewFile":           true,
 	"TruncateCollection":             true,
-	"OnRecordCreate":                 true,
-	"OnRecordCreateExecute":          true,
-	"OnRecordAfterCreateSuccess":     true,
-	"OnRecordAfterCreateError":       true,
-	"OnRecordUpdate":                 true,
-	"OnRecordUpdateExecute":          true,
-	"OnRecordAfterUpdateSuccess":     true,
-	"OnRecordAfterUpdateError":       true,
-	"OnRecordDelete":                 true,
-	"OnRecordDeleteExecute":          true,
-	"OnRecordAfterDeleteSuccess":     true,
-	"OnRecordAfterDeleteError":       true,
-	"OnRecordValidate":               true,
+	"HasTable":                       true,
+	"AuxHasTable":                    true,
+	"DeleteTable":                    true,
+	"TableColumns":                   true,
+	"TableInfo":                      true,
+	"TableIndexes":                   true,
 }
 
-// dbxTableArgMethods 列出 dbx 查询构造器中第一个参数为表名字符串的方法。
+// dbxTableArgMethods 列出 dbx 查询构造器中接收表名参数的方法（需经 go/types 确认接收者属于 dbx）。
 var dbxTableArgMethods = map[string]bool{
-	"From":   true,
-	"Delete": true,
-	"Update": true,
-	"Insert": true,
+	"From":      true,
+	"Delete":    true,
+	"Update":    true,
+	"Insert":    true,
+	"Upsert":    true,
+	"InnerJoin": true,
+	"LeftJoin":  true,
+	"RightJoin": true,
+	"Join":      true,
 }
 
-// migrationCollectionConstructors 列出迁移脚本中创建新集合的构造函数，必须传入 collections.Collection* 常量。
-var migrationCollectionConstructors = map[string]bool{
-	"NewBaseCollection": true,
-	"NewAuthCollection": true,
-	"NewViewCollection": true,
+// migrationCollectionConstructors 列出迁移脚本中创建新集合的构造函数及集合名所在参数索引。
+var migrationCollectionConstructors = map[string]int{
+	"NewBaseCollection": 0,
+	"NewAuthCollection": 0,
+	"NewViewCollection": 0,
+	"NewCollection":     1,
 }
 
 var (
@@ -158,7 +193,7 @@ var (
 
 // boundaryGuardImporter 为 go/types 提供轻量高效的包导入解析：
 //   - internal/core/collections：直接从源码类型检查，保留全部真实 Collection* 常量值；
-//   - pocketbase/core：提供最小类型存根，确保 *core.Collection 与 string 准确区分；
+//   - pocketbase/dbx 与 pocketbase/core：提供最小类型存根，确保 core.App、*core.Collection 与 dbx 接收者精确识别；
 //   - 标准库：走 importer.Default()；
 //   - 其余第三方/同仓包：返回空存根包，配合 Error 回调静默跳过无关符号，专注精确求值常量与表达式类型。
 type boundaryGuardImporter struct {
@@ -175,7 +210,12 @@ func getBoundaryGuardImporter(repoRoot string) (types.Importer, error) {
 			guardImporterErr = err
 			return
 		}
-		pbCorePkg, err := buildPBCoreStubPkg()
+		dbxPkg, err := buildDBXStubPkg()
+		if err != nil {
+			guardImporterErr = err
+			return
+		}
+		pbCorePkg, err := buildPBCoreStubPkg(dbxPkg)
 		if err != nil {
 			guardImporterErr = err
 			return
@@ -184,6 +224,7 @@ func getBoundaryGuardImporter(repoRoot string) (types.Importer, error) {
 			std: importer.Default(),
 			builtinPk: map[string]*types.Package{
 				collectionsImportPath: colPkg,
+				pbDBXImportPath:       dbxPkg,
 				pbCoreImportPath:      pbCorePkg,
 			},
 			stubs: make(map[string]*types.Package),
@@ -239,8 +280,91 @@ func buildCollectionsTypesPkg(repoRoot string) (*types.Package, error) {
 	return conf.Check(collectionsImportPath, fset, files, nil)
 }
 
-func buildPBCoreStubPkg() (*types.Package, error) {
+func buildDBXStubPkg() (*types.Package, error) {
+	const stubSrc = `package dbx
+type Expression interface{}
+type Params map[string]any
+type HashExp map[string]any
+type Query struct{}
+func (*Query) Bind(Params) *Query { return nil }
+func (*Query) Execute() (any, error) { return nil, nil }
+func (*Query) All(any) error { return nil }
+func (*Query) One(any) error { return nil }
+func (*Query) Row(...any) error { return nil }
+func (*Query) Column(any) error { return nil }
+type SelectQuery struct{}
+func (*SelectQuery) From(...string) *SelectQuery { return nil }
+func (*SelectQuery) Join(string, string, Expression) *SelectQuery { return nil }
+func (*SelectQuery) InnerJoin(string, Expression) *SelectQuery { return nil }
+func (*SelectQuery) LeftJoin(string, Expression) *SelectQuery { return nil }
+func (*SelectQuery) RightJoin(string, Expression) *SelectQuery { return nil }
+func (*SelectQuery) Where(Expression) *SelectQuery { return nil }
+func (*SelectQuery) AndWhere(Expression) *SelectQuery { return nil }
+func (*SelectQuery) OrWhere(Expression) *SelectQuery { return nil }
+func (*SelectQuery) OrderBy(...string) *SelectQuery { return nil }
+func (*SelectQuery) GroupBy(...string) *SelectQuery { return nil }
+func (*SelectQuery) Limit(int64) *SelectQuery { return nil }
+func (*SelectQuery) Offset(int64) *SelectQuery { return nil }
+func (*SelectQuery) Distinct(bool) *SelectQuery { return nil }
+func (*SelectQuery) All(any) error { return nil }
+func (*SelectQuery) One(any) error { return nil }
+func (*SelectQuery) Row(...any) error { return nil }
+func (*SelectQuery) Column(any) error { return nil }
+type Builder interface {
+	NewQuery(string) *Query
+	Select(...string) *SelectQuery
+	Insert(string, Params) *Query
+	Upsert(string, Params, ...string) *Query
+	Update(string, Params, Expression) *Query
+	Delete(string, Expression) *Query
+}
+type DB struct{}
+func (*DB) NewQuery(string) *Query { return nil }
+func (*DB) Select(...string) *SelectQuery { return nil }
+func (*DB) Insert(string, Params) *Query { return nil }
+func (*DB) Upsert(string, Params, ...string) *Query { return nil }
+func (*DB) Update(string, Params, Expression) *Query { return nil }
+func (*DB) Delete(string, Expression) *Query { return nil }
+type Tx struct{}
+func (*Tx) NewQuery(string) *Query { return nil }
+func (*Tx) Select(...string) *SelectQuery { return nil }
+func (*Tx) Insert(string, Params) *Query { return nil }
+func (*Tx) Upsert(string, Params, ...string) *Query { return nil }
+func (*Tx) Update(string, Params, Expression) *Query { return nil }
+func (*Tx) Delete(string, Expression) *Query { return nil }
+func NewExp(string, ...Params) Expression { return nil }
+func In(string, ...any) Expression { return nil }
+func NotIn(string, ...any) Expression { return nil }
+func And(...Expression) Expression { return nil }
+func Or(...Expression) Expression { return nil }
+func Not(Expression) Expression { return nil }
+func Exists(Expression) Expression { return nil }
+func NotExists(Expression) Expression { return nil }
+func Between(string, any, any) Expression { return nil }
+func NotBetween(string, any, any) Expression { return nil }
+func Like(string, ...string) Expression { return nil }
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "pbdbx_stub.go", stubSrc, 0)
+	if err != nil {
+		return nil, err
+	}
+	conf := types.Config{}
+	return conf.Check(pbDBXImportPath, fset, []*ast.File{f}, nil)
+}
+
+type singlePkgImporter map[string]*types.Package
+
+func (m singlePkgImporter) Import(path string) (*types.Package, error) {
+	if p, ok := m[path]; ok {
+		return p, nil
+	}
+	return nil, fmt.Errorf("unexpected stub import %s", path)
+}
+
+func buildPBCoreStubPkg(dbxPkg *types.Package) (*types.Package, error) {
 	const stubSrc = `package core
+import "ganigeorgiev.com/pocketbase/dbx"
 type Collection struct {
 	Id   string
 	Name string
@@ -249,19 +373,84 @@ type Record struct {
 	Id string
 }
 func (*Record) Collection() *Collection { return nil }
+type TableInfoRow struct{}
+type TaggedHook struct{}
+func (*TaggedHook) BindFunc(any) string { return "" }
+func NewBaseCollection(string, ...string) *Collection { return nil }
+func NewAuthCollection(string, ...string) *Collection { return nil }
+func NewViewCollection(string, ...string) *Collection { return nil }
+func NewCollection(string, string, ...string) *Collection { return nil }
 type App interface {
+	DB() dbx.Builder
+	ConcurrentDB() dbx.Builder
+	NonconcurrentDB() dbx.Builder
+	AuxDB() dbx.Builder
+	AuxConcurrentDB() dbx.Builder
+	AuxNonconcurrentDB() dbx.Builder
+	RecordQuery(any) *dbx.SelectQuery
 	FindCollectionByNameOrId(string) (*Collection, error)
 	FindCachedCollectionByNameOrId(string) (*Collection, error)
 	FindRecordById(any, string, ...any) (*Record, error)
+	FindRecordsByIds(any, []string, ...any) ([]*Record, error)
+	FindAllRecords(any, ...dbx.Expression) ([]*Record, error)
+	FindFirstRecordByData(any, string, any) (*Record, error)
+	FindFirstRecordByFilter(any, string, ...dbx.Params) (*Record, error)
+	FindRecordsByFilter(any, string, string, int, int, ...dbx.Params) ([]*Record, error)
+	CountRecords(any, ...dbx.Expression) (int64, error)
+	FindAuthRecordByEmail(any, string) (*Record, error)
+	FindRecordByViewFile(any, string, string) (*Record, error)
+	TruncateCollection(*Collection) error
+	HasTable(string) bool
+	AuxHasTable(string) bool
+	DeleteTable(string) error
+	TableColumns(string) ([]string, error)
+	TableInfo(string) ([]*TableInfoRow, error)
+	TableIndexes(string) (map[string]string, error)
+	RunInTransaction(func(App) error) error
 	Delete(any) error
+	Save(any) error
+	OnRecordEnrich(...string) *TaggedHook
+	OnRecordValidate(...string) *TaggedHook
+	OnRecordCreate(...string) *TaggedHook
+	OnRecordCreateExecute(...string) *TaggedHook
+	OnRecordAfterCreateSuccess(...string) *TaggedHook
+	OnRecordAfterCreateError(...string) *TaggedHook
+	OnRecordUpdate(...string) *TaggedHook
+	OnRecordUpdateExecute(...string) *TaggedHook
+	OnRecordAfterUpdateSuccess(...string) *TaggedHook
+	OnRecordAfterUpdateError(...string) *TaggedHook
+	OnRecordDelete(...string) *TaggedHook
+	OnRecordDeleteExecute(...string) *TaggedHook
+	OnRecordAfterDeleteSuccess(...string) *TaggedHook
+	OnRecordAfterDeleteError(...string) *TaggedHook
+	OnRecordAuthRequest(...string) *TaggedHook
+	OnRecordAuthWithPasswordRequest(...string) *TaggedHook
+	OnRecordAuthWithOAuth2Request(...string) *TaggedHook
+	OnRecordAuthRefreshRequest(...string) *TaggedHook
+	OnRecordRequestPasswordResetRequest(...string) *TaggedHook
+	OnRecordConfirmPasswordResetRequest(...string) *TaggedHook
+	OnRecordRequestVerificationRequest(...string) *TaggedHook
+	OnRecordConfirmVerificationRequest(...string) *TaggedHook
+	OnRecordRequestEmailChangeRequest(...string) *TaggedHook
+	OnRecordConfirmEmailChangeRequest(...string) *TaggedHook
+	OnRecordRequestOTPRequest(...string) *TaggedHook
+	OnRecordAuthWithOTPRequest(...string) *TaggedHook
+	OnRecordsListRequest(...string) *TaggedHook
+	OnRecordViewRequest(...string) *TaggedHook
+	OnRecordCreateRequest(...string) *TaggedHook
+	OnRecordUpdateRequest(...string) *TaggedHook
+	OnRecordDeleteRequest(...string) *TaggedHook
 }
+type BaseApp struct{}
 `
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "pbcore_stub.go", stubSrc, 0)
 	if err != nil {
 		return nil, err
 	}
-	conf := types.Config{}
+	conf := types.Config{
+		Importer: singlePkgImporter{pbDBXImportPath: dbxPkg},
+	}
 	return conf.Check(pbCoreImportPath, fset, []*ast.File{f}, nil)
 }
 
@@ -526,9 +715,11 @@ func f(app appIface) { app.FindRecordById(collections.CollectionUsers, "u1") }
 			name:    "allow_core_server_referencing_core_collection_for_hooks",
 			relPath: "internal/core/server/hooks.go",
 			src: `package server
-import "github.com/Derrors/ohmynet/internal/core/collections"
-type appIface interface { OnRecordAfterDeleteSuccess(...string) }
-func f(app appIface) { app.OnRecordAfterDeleteSuccess(collections.CollectionSecrets) }
+import (
+	"github.com/Derrors/ohmynet/internal/core/collections"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+func f(app core.App) { app.OnRecordAfterDeleteSuccess(collections.CollectionSecrets) }
 `,
 			wantViolations: false,
 		},
@@ -620,18 +811,12 @@ func f(db dbIface) {
 			name:    "reject_cross_module_dbx_from_delete_update_insert",
 			relPath: "internal/traffic/ws.go",
 			src: `package traffic
-type qIface interface { From(string) }
-type dbIface interface {
-	Select(...string) qIface
-	Delete(string, any)
-	Update(string, any, any)
-	Insert(string, any)
-}
-func f(db dbIface) {
-	db.Select("id").From("devices AS d")
-	db.Delete("secrets", nil)
-	db.Update("frp_servers", nil, nil)
-	db.Insert("audit_logs", nil)
+import "ganigeorgiev.com/pocketbase/dbx"
+func f(db dbx.Builder) {
+	_ = db.Select("id").From("devices AS d")
+	_ = db.Delete("secrets", nil)
+	_ = db.Update("frp_servers", nil, nil)
+	_ = db.Insert("audit_logs", nil)
 }
 `,
 			wantViolations:    true,
@@ -705,10 +890,17 @@ func f(core corePkg) { _ = core.NewBaseCollection("unregistered_table") }
 			name:    "allow_migration_registered_collections_constant",
 			relPath: "migrations/1700000099_ok.go",
 			src: `package migrations
-import "github.com/Derrors/ohmynet/internal/core/collections"
-type corePkg struct{}
-func (corePkg) NewBaseCollection(string) any { return nil }
-func f(core corePkg) { _ = core.NewBaseCollection(collections.CollectionDevices) }
+import (
+	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+func f(app core.App) {
+	_ = core.NewBaseCollection(collections.CollectionDevices)
+	_ = core.NewCollection("base", collections.CollectionDevices)
+	_ = &core.Collection{Name: collections.CollectionDevices}
+	_ = app.DB().NewQuery(fmt.Sprintf("UPDATE %s SET x = 1", collections.CollectionDevices))
+}
 `,
 			wantViolations: false,
 		},
@@ -722,6 +914,194 @@ type rec interface { Collection() *col }
 func f(r rec) bool { return r.Collection().Name == CollectionUsers }
 `,
 			wantViolations: false,
+		},
+		{
+			name:    "allow_non_dbx_delete_in_non_owner_module",
+			relPath: "internal/traffic/ws.go",
+			src: `package traffic
+import "sync"
+type planStore struct{}
+func (*planStore) Delete(string) {}
+func f(m *sync.Map, ps *planStore) {
+	m.Delete("users")
+	ps.Delete("secrets")
+}
+`,
+			wantViolations: false,
+		},
+		{
+			name:    "reject_owner_module_string_var_collection_arg",
+			relPath: "internal/proxy/helper.go",
+			src: `package proxy
+import "ganigeorgiev.com/pocketbase/pocketbase/core"
+func f(app core.App, colName string) {
+	_, _ = app.FindRecordById(colName, "id1")
+}
+`,
+			wantViolations: true,
+		},
+		{
+			name:    "reject_any_var_collection_arg",
+			relPath: "internal/proxy/helper.go",
+			src: `package proxy
+import "ganigeorgiev.com/pocketbase/pocketbase/core"
+func f(app core.App) {
+	var target any = "users"
+	_, _ = app.FindRecordById(target, "id1")
+}
+`,
+			wantViolations: true,
+		},
+		{
+			name:    "reject_uppercase_raw_sql_table",
+			relPath: "internal/traffic/query.go",
+			src: `package traffic
+type q interface { NewQuery(string) }
+func f(db q) { db.NewQuery("SELECT * FROM USERS") }
+`,
+			wantViolations: true,
+		},
+		{
+			name:    "reject_dbx_joins_and_multi_arg_from",
+			relPath: "internal/device/query.go",
+			src: `package device
+import (
+	"github.com/Derrors/ohmynet/internal/core/collections"
+	"ganigeorgiev.com/pocketbase/dbx"
+)
+func f(db dbx.Builder) {
+	_ = db.Select("*").From(collections.CollectionDevices, "users")
+	_ = db.Select("*").From(collections.CollectionDevices).LeftJoin("secrets", nil)
+	_ = db.Select("*").From(collections.CollectionDevices).InnerJoin("users", nil)
+	_ = db.Select("*").From(collections.CollectionDevices).RightJoin("audit_logs", nil)
+	_ = db.Select("*").From(collections.CollectionDevices).Join("LEFT JOIN", "snapshots", nil)
+}
+`,
+			wantViolations:    true,
+			wantMinViolations: 5,
+		},
+		{
+			name:    "reject_raw_sql_comma_join_update_or_modifiers_and_mixed_hardcoded_table",
+			relPath: "internal/device/query.go",
+			src: `package device
+import (
+	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
+)
+type q interface { NewQuery(string) }
+func f(db q) {
+	db.NewQuery(fmt.Sprintf("SELECT * FROM %s, users", collections.CollectionDevices))
+	db.NewQuery(fmt.Sprintf("SELECT * FROM %s JOIN device_observations ON 1=1", collections.CollectionDevices))
+	db.NewQuery("UPDATE OR ABORT devices SET x = 1")
+	db.NewQuery("UPDATE OR FAIL devices SET x = 1")
+	db.NewQuery("UPDATE OR ROLLBACK devices SET x = 1")
+}
+`,
+			wantViolations:    true,
+			wantMinViolations: 5,
+		},
+		{
+			name:    "reject_collection_name_switch_equalfold_and_local_var",
+			relPath: "internal/traffic/check.go",
+			src: `package traffic
+import (
+	"strings"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+func f(r *core.Record) bool {
+	switch r.Collection().Name {
+	case "users":
+		return true
+	}
+	if strings.EqualFold(r.Collection().Name, "secrets") {
+		return true
+	}
+	col := r.Collection()
+	return col.Name == "devices"
+}
+`,
+			wantViolations:    true,
+			wantMinViolations: 3,
+		},
+		{
+			name:    "reject_core_server_custom_non_app_onrecord_receiver",
+			relPath: "internal/core/server/hooks.go",
+			src: `package server
+import "github.com/Derrors/ohmynet/internal/core/collections"
+type fakeHook struct{}
+func (fakeHook) OnRecordAfterDeleteSuccess(string) {}
+func f() { fakeHook{}.OnRecordAfterDeleteSuccess(collections.CollectionSecrets) }
+`,
+			wantViolations: true,
+		},
+		{
+			name:    "reject_pb_table_and_onrecords_methods",
+			relPath: "internal/traffic/table.go",
+			src: `package traffic
+import "ganigeorgiev.com/pocketbase/pocketbase/core"
+func f(app core.App) {
+	_ = app.HasTable("users")
+	_ = app.DeleteTable("secrets")
+	_, _ = app.TableColumns("devices")
+	_, _ = app.TableInfo("agents")
+	_, _ = app.TableIndexes("snapshots")
+	_ = app.OnRecordsListRequest("users")
+}
+`,
+			wantViolations:    true,
+			wantMinViolations: 6,
+		},
+		{
+			name:    "reject_migration_newcollection_struct_literal_and_hardcoded_query",
+			relPath: "migrations/1700000099_bad_variants.go",
+			src: `package migrations
+import "ganigeorgiev.com/pocketbase/pocketbase/core"
+func f(app core.App) {
+	_ = core.NewCollection("base", "unregistered_tbl")
+	_ = &core.Collection{Name: "unregistered_tbl2"}
+	_ = app.DB().NewQuery("UPDATE devices SET x = 1")
+}
+`,
+			wantViolations:    true,
+			wantMinViolations: 3,
+		},
+		{
+			name:    "allow_owner_range_over_literal_owned_const_slice",
+			relPath: "internal/proxy/cleanup.go",
+			src: `package proxy
+import (
+	"github.com/Derrors/ohmynet/internal/core/collections"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+func f(app core.App) {
+	for _, colName := range []string{
+		collections.CollectionProxyGroups,
+		collections.CollectionProxyRules,
+	} {
+		_, _ = app.FindCollectionByNameOrId(colName)
+	}
+}
+`,
+			wantViolations: false,
+		},
+		{
+			name:    "reject_owner_range_over_slice_with_hardcoded_string",
+			relPath: "internal/proxy/cleanup.go",
+			src: `package proxy
+import (
+	"github.com/Derrors/ohmynet/internal/core/collections"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+func f(app core.App) {
+	for _, colName := range []string{
+		collections.CollectionProxyGroups,
+		"users",
+	} {
+		_, _ = app.FindCollectionByNameOrId(colName)
+	}
+}
+`,
+			wantViolations: true,
 		},
 	}
 
@@ -801,24 +1181,141 @@ func isCollectionOwnerForDir(constName, relDir string) (allowed bool, ownerDesc 
 	return false, formatOwnerDesc(spec)
 }
 
-func dirOwnsAnyCollection(relDir string) bool {
-	for constName := range collectionOwnershipTable {
-		if ok, _ := isCollectionOwnerForDir(constName, relDir); ok {
+func isCoreCollectionAllowedInServerHook(constName, relDir, methodName string) bool {
+	if relDir != "internal/core/server" {
+		return false
+	}
+	if !pbRecordHookMethods[methodName] {
+		return false
+	}
+	spec, ok := collectionOwnershipTable[constName]
+	return ok && spec.owner == "core"
+}
+
+func isCoreAppReceiver(expr ast.Expr, info *types.Info) bool {
+	if expr == nil || info == nil {
+		return false
+	}
+	tv, ok := info.Types[expr]
+	if !ok || tv.Type == nil {
+		return false
+	}
+	return typeIsOrEmbeds(tv.Type, pbCoreImportPath, func(name string) bool {
+		return name == "App" || name == "BaseApp"
+	})
+}
+
+func isDBXReceiver(expr ast.Expr, info *types.Info) bool {
+	if expr == nil || info == nil {
+		return false
+	}
+	tv, ok := info.Types[expr]
+	if !ok || tv.Type == nil {
+		return false
+	}
+	return typeIsOrEmbeds(tv.Type, pbDBXImportPath, func(name string) bool {
+		switch name {
+		case "Builder", "DB", "Tx", "SelectQuery", "Query":
 			return true
+		default:
+			return false
+		}
+	})
+}
+
+func typeIsOrEmbeds(t types.Type, wantPkg string, wantName func(string) bool) bool {
+	return typeIsOrEmbedsDepth(t, wantPkg, wantName, 0)
+}
+
+func typeIsOrEmbedsDepth(t types.Type, wantPkg string, wantName func(string) bool, depth int) bool {
+	if t == nil || depth > 4 {
+		return false
+	}
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = ptr.Elem()
+	}
+	if named, ok := t.(*types.Named); ok && named.Obj() != nil {
+		if pkg := named.Obj().Pkg(); pkg != nil && pkg.Path() == wantPkg && wantName(named.Obj().Name()) {
+			return true
+		}
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			f := u.Field(i)
+			if f.Embedded() && typeIsOrEmbedsDepth(f.Type(), wantPkg, wantName, depth+1) {
+				return true
+			}
+		}
+	case *types.Interface:
+		for i := 0; i < u.NumEmbeddeds(); i++ {
+			if typeIsOrEmbedsDepth(u.EmbeddedType(i), wantPkg, wantName, depth+1) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func isCoreCollectionAllowedInServerHook(constName, relDir, methodName string) bool {
-	if relDir != "internal/core/server" {
+func isStringsEqualFoldCall(call *ast.CallExpr, info *types.Info) bool {
+	if call == nil || len(call.Args) != 2 {
 		return false
 	}
-	if !strings.HasPrefix(methodName, "OnRecord") {
+	sel, ok := unwrapParens(call.Fun).(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil || sel.Sel.Name != "EqualFold" {
 		return false
 	}
-	spec, ok := collectionOwnershipTable[constName]
-	return ok && spec.owner == "core"
+	if info != nil {
+		if ident, ok := unwrapParens(sel.X).(*ast.Ident); ok {
+			if pkgName, ok := info.Uses[ident].(*types.PkgName); ok && pkgName.Imported() != nil {
+				return pkgName.Imported().Path() == "strings"
+			}
+		}
+	}
+	ident, ok := unwrapParens(sel.X).(*ast.Ident)
+	return ok && ident.Name == "strings"
+}
+
+func isAnyCollectionNameExpr(expr ast.Expr, info *types.Info) bool {
+	return isCollectionDotNameExpr(expr) || isCollectionNameFieldExpr(expr, info)
+}
+
+// collectConstSliceRangeVars 仅记录 `for _, v := range []string{collections.Collection...}` 形式的循环变量，
+// 仅当切片字面量中每个元素都严格是 collections.Collection* 常量时才登记其常量列表。
+func collectConstSliceRangeVars(f *ast.File, info *types.Info, colAliases map[string]bool, isDotImport bool) map[*types.Var][]string {
+	out := make(map[*types.Var][]string)
+	if info == nil {
+		return out
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		rs, ok := n.(*ast.RangeStmt)
+		if !ok || rs.Value == nil {
+			return true
+		}
+		valIdent, ok := unwrapParens(rs.Value).(*ast.Ident)
+		if !ok || valIdent.Name == "_" {
+			return true
+		}
+		lit, ok := unwrapParens(rs.X).(*ast.CompositeLit)
+		if !ok || len(lit.Elts) == 0 {
+			return true
+		}
+		constNames := make([]string, 0, len(lit.Elts))
+		for _, elt := range lit.Elts {
+			cName, isCol := isCollectionsConstExpr(elt, info, colAliases, isDotImport)
+			if !isCol {
+				return true
+			}
+			constNames = append(constNames, cName)
+		}
+		if v, ok := info.Defs[valIdent].(*types.Var); ok {
+			out[v] = constNames
+		} else if v, ok := info.Uses[valIdent].(*types.Var); ok {
+			out[v] = constNames
+		}
+		return true
+	})
+	return out
 }
 
 func formatOwnerDesc(spec collectionOwnerSpec) string {
@@ -882,25 +1379,6 @@ func isCollectionsConstExpr(expr ast.Expr, info *types.Info, colAliases map[stri
 	return "", false
 }
 
-func exprContainsCollectionsConst(expr ast.Expr, info *types.Info, colAliases map[string]bool, isDotImport bool) bool {
-	found := false
-	ast.Inspect(expr, func(n ast.Node) bool {
-		if found {
-			return false
-		}
-		e, ok := n.(ast.Expr)
-		if !ok {
-			return true
-		}
-		if _, ok := isCollectionsConstExpr(e, info, colAliases, isDotImport); ok {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
-}
-
 func isCoreCollectionType(expr ast.Expr, info *types.Info) bool {
 	if expr == nil || info == nil {
 		return false
@@ -922,21 +1400,6 @@ func isCoreCollectionType(expr ast.Expr, info *types.Info) bool {
 	}
 	pkg := named.Obj().Pkg()
 	return pkg != nil && pkg.Path() == pbCoreImportPath
-}
-
-func isStringLikeExpr(expr ast.Expr, info *types.Info) bool {
-	if expr == nil || info == nil {
-		return false
-	}
-	tv, ok := info.Types[expr]
-	if !ok || tv.Type == nil {
-		return false
-	}
-	basic, ok := tv.Type.Underlying().(*types.Basic)
-	if !ok {
-		return false
-	}
-	return basic.Info()&types.IsString != 0
 }
 
 func isCollectionDotNameExpr(expr ast.Expr) bool {
@@ -995,25 +1458,40 @@ func collectLocalVarAssigns(f *ast.File, info *types.Info) map[*types.Var]ast.Ex
 	return assigns
 }
 
-func evalSQLExpr(
+// evalSQLExprWithPlaceholders 同时求出真实 SQL 文本与「将所有 collections.Collection* 常量替换为哨兵占位符」后的 SQL 文本：
+//   - realSQL 用于按表名核对跨模块属主；
+//   - placeholderSQL 中若仍出现任何已知集合表名，说明该表名是硬编码字面量，不会被同一 SQL 中的其他常量豁免。
+func evalSQLExprWithPlaceholders(
 	expr ast.Expr,
 	info *types.Info,
 	localAssigns map[*types.Var]ast.Expr,
 	colAliases map[string]bool,
 	isDotImport bool,
 	depth int,
-) (sqlStr string, ok bool, usesColConst bool) {
-	if expr == nil || depth > 4 {
-		return "", false, false
+) (realSQL string, placeholderSQL string, ok bool) {
+	if expr == nil || depth > 5 {
+		return "", "", false
 	}
 	expr = unwrapParens(expr)
+	if constName, isCol := isCollectionsConstExpr(expr, info, colAliases, isDotImport); isCol {
+		if spec, known := collectionOwnershipTable[constName]; known {
+			return spec.name, "__col_const_" + strings.ToLower(constName) + "__", true
+		}
+	}
+	if bin, isBin := expr.(*ast.BinaryExpr); isBin && bin.Op == token.ADD {
+		rX, pX, okX := evalSQLExprWithPlaceholders(bin.X, info, localAssigns, colAliases, isDotImport, depth+1)
+		rY, pY, okY := evalSQLExprWithPlaceholders(bin.Y, info, localAssigns, colAliases, isDotImport, depth+1)
+		if okX && okY {
+			return rX + rY, pX + pY, true
+		}
+	}
 	if val, isConst := evalConstString(expr, info); isConst {
-		return val, true, exprContainsCollectionsConst(expr, info, colAliases, isDotImport)
+		return val, val, true
 	}
 	if ident, isIdent := expr.(*ast.Ident); isIdent && info != nil {
 		if v, isVar := info.Uses[ident].(*types.Var); isVar {
 			if rhs, hasRHS := localAssigns[v]; hasRHS {
-				return evalSQLExpr(rhs, info, localAssigns, colAliases, isDotImport, depth+1)
+				return evalSQLExprWithPlaceholders(rhs, info, localAssigns, colAliases, isDotImport, depth+1)
 			}
 		}
 	}
@@ -1021,69 +1499,145 @@ func evalSQLExpr(
 		if sel, isSel := call.Fun.(*ast.SelectorExpr); isSel && sel.Sel != nil && sel.Sel.Name == "Sprintf" && len(call.Args) >= 1 {
 			fmtStr, fmtOK := evalConstString(call.Args[0], info)
 			if !fmtOK {
-				return "", false, false
+				return "", "", false
 			}
-			args := make([]any, 0, len(call.Args)-1)
-			usesConst := false
+			realArgs := make([]any, 0, len(call.Args)-1)
+			phArgs := make([]any, 0, len(call.Args)-1)
 			for _, a := range call.Args[1:] {
-				if exprContainsCollectionsConst(a, info, colAliases, isDotImport) {
-					usesConst = true
-				}
-				if s, sOK := evalConstString(a, info); sOK {
-					args = append(args, s)
-				} else if s, sOK, subConst := evalSQLExpr(a, info, localAssigns, colAliases, isDotImport, depth+1); sOK {
-					args = append(args, s)
-					if subConst {
-						usesConst = true
-					}
+				if rA, pA, okA := evalSQLExprWithPlaceholders(a, info, localAssigns, colAliases, isDotImport, depth+1); okA {
+					realArgs = append(realArgs, rA)
+					phArgs = append(phArgs, pA)
 				} else {
-					args = append(args, "<dynamic>")
+					realArgs = append(realArgs, "<dynamic>")
+					phArgs = append(phArgs, "<dynamic>")
 				}
 			}
-			return fmt.Sprintf(fmtStr, args...), true, usesConst
+			return fmt.Sprintf(fmtStr, realArgs...), fmt.Sprintf(fmtStr, phArgs...), true
 		}
 	}
-	return "", false, false
+	return "", "", false
 }
 
-// extractSQLTableNames 从 SQL 文本的 FROM/JOIN/INTO/UPDATE/TABLE 子句提取候选表名。
+var sqlClauseStopWords = map[string]bool{
+	"WHERE":     true,
+	"JOIN":      true,
+	"INNER":     true,
+	"LEFT":      true,
+	"RIGHT":     true,
+	"CROSS":     true,
+	"FULL":      true,
+	"NATURAL":   true,
+	"ON":        true,
+	"USING":     true,
+	"GROUP":     true,
+	"ORDER":     true,
+	"HAVING":    true,
+	"LIMIT":     true,
+	"OFFSET":    true,
+	"UNION":     true,
+	"EXCEPT":    true,
+	"INTERSECT": true,
+	"SET":       true,
+	"VALUES":    true,
+	"RETURNING": true,
+	"WINDOW":    true,
+}
+
+func isSQLDelimiterOrClause(tok string) bool {
+	if tok == "," || tok == ";" || tok == "(" || tok == ")" {
+		return true
+	}
+	return sqlClauseStopWords[strings.ToUpper(tok)]
+}
+
+func normalizeSQLTableToken(raw string) string {
+	tok := cleanSQLIdent(raw)
+	if tok == "" || tok == "," || tok == ";" || tok == "(" || tok == ")" {
+		return ""
+	}
+	if dot := strings.LastIndex(tok, "."); dot >= 0 {
+		tok = cleanSQLIdent(tok[dot+1:])
+	}
+	return tok
+}
+
+// extractSQLTableNames 从 SQL 文本的 FROM（含逗号连接多表）、JOIN、INTO、UPDATE（含 OR ABORT/FAIL/ROLLBACK/IGNORE/REPLACE）
+// 与 TABLE 子句提取候选表名（统一小写）。
 func extractSQLTableNames(sqlStr string) []string {
 	cleaned := stripSQLCommentsAndStrings(sqlStr)
 	fields := tokenizeSQL(cleaned)
 	var tables []string
 	seen := make(map[string]struct{})
+	addTable := func(raw string) {
+		tok := normalizeSQLTableToken(raw)
+		if tok == "" {
+			return
+		}
+		if _, dup := seen[tok]; !dup {
+			seen[tok] = struct{}{}
+			tables = append(tables, tok)
+		}
+	}
+
 	for i := 0; i < len(fields); i++ {
 		kw := strings.ToUpper(fields[i])
 		switch kw {
-		case "FROM", "JOIN", "INTO", "UPDATE", "TABLE":
+		case "FROM":
 			j := i + 1
-			// 跳过可选 SQL 修饰词，如 INSERT OR REPLACE INTO / DELETE FROM ONLY / CREATE TABLE IF NOT EXISTS。
 			for j < len(fields) {
-				u := strings.ToUpper(fields[j])
-				if u == "ONLY" || u == "IF" || u == "NOT" || u == "EXISTS" || u == "OR" || u == "IGNORE" || u == "REPLACE" {
+				for j < len(fields) && strings.EqualFold(fields[j], "ONLY") {
+					j++
+				}
+				if j >= len(fields) {
+					break
+				}
+				if fields[j] == "(" {
+					// 跳过平衡括号内的子查询以继续检查逗号后的外层表名；子查询内部由外层主循环单独扫描。
+					depth := 1
+					j++
+					for j < len(fields) && depth > 0 {
+						switch fields[j] {
+						case "(":
+							depth++
+						case ")":
+							depth--
+						}
+						j++
+					}
+				} else if isSQLDelimiterOrClause(fields[j]) {
+					break
+				} else {
+					addTable(fields[j])
+					j++
+				}
+				// 跳过可选表别名（AS alias 或裸 alias）。
+				if j < len(fields) && strings.EqualFold(fields[j], "AS") {
+					j += 2
+				} else if j < len(fields) && !isSQLDelimiterOrClause(fields[j]) {
+					j++
+				}
+				if j < len(fields) && fields[j] == "," {
 					j++
 					continue
 				}
 				break
 			}
-			if j >= len(fields) {
+		case "JOIN", "INTO", "UPDATE", "TABLE":
+			j := i + 1
+			// 跳过可选 SQL 修饰词，如 UPDATE OR ABORT/FAIL/ROLLBACK/IGNORE/REPLACE / CREATE TABLE IF NOT EXISTS。
+			for j < len(fields) {
+				u := strings.ToUpper(fields[j])
+				if u == "ONLY" || u == "IF" || u == "NOT" || u == "EXISTS" || u == "OR" ||
+					u == "IGNORE" || u == "REPLACE" || u == "ABORT" || u == "FAIL" || u == "ROLLBACK" {
+					j++
+					continue
+				}
+				break
+			}
+			if j >= len(fields) || fields[j] == "(" {
 				continue
 			}
-			tok := cleanSQLIdent(fields[j])
-			if tok == "" || strings.HasPrefix(tok, "(") {
-				continue
-			}
-			// 支持 schema.table 形式，取最后一段表名。
-			if dot := strings.LastIndex(tok, "."); dot >= 0 {
-				tok = cleanSQLIdent(tok[dot+1:])
-			}
-			if tok == "" {
-				continue
-			}
-			if _, dup := seen[tok]; !dup {
-				seen[tok] = struct{}{}
-				tables = append(tables, tok)
-			}
+			addTable(fields[j])
 		}
 	}
 	return tables
@@ -1145,8 +1699,11 @@ func tokenizeSQL(s string) []string {
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
 		switch ch {
-		case ' ', '\t', '\r', '\n', ',', ';', '(', ')':
+		case ' ', '\t', '\r', '\n':
 			flush()
+		case ',', ';', '(', ')':
+			flush()
+			out = append(out, string(ch))
 		default:
 			cur.WriteByte(ch)
 		}
@@ -1168,7 +1725,7 @@ func cleanSQLIdent(tok string) string {
 			break
 		}
 	}
-	return strings.TrimSpace(tok)
+	return strings.ToLower(strings.TrimSpace(tok))
 }
 
 func inspectModuleCollectionBoundary(fset *token.FileSet, relPath, relDir string, f *ast.File, info *types.Info) []string {
@@ -1176,8 +1733,9 @@ func inspectModuleCollectionBoundary(fset *token.FileSet, relPath, relDir string
 	colAliases, isDotImport := collectionsAliasesForFile(f)
 	inMigrations := isMigrationDir(relDir)
 	localAssigns := collectLocalVarAssigns(f, info)
+	constSliceRangeVars := collectConstSliceRangeVars(f, info, colAliases, isDotImport)
 
-	// 预先收集 internal/core/server（严格精确匹配目录，不含子包）在 OnRecord* 钩子注册中合法引用的 core 集合常量节点。
+	// 预先收集 internal/core/server（严格精确匹配目录，不含子包）在 core.App.OnRecord* / OnRecords* 钩子注册中合法引用的 core 集合常量节点。
 	allowedServerHookNodes := make(map[ast.Node]bool)
 	if relDir == "internal/core/server" {
 		ast.Inspect(f, func(n ast.Node) bool {
@@ -1185,8 +1743,11 @@ func inspectModuleCollectionBoundary(fset *token.FileSet, relPath, relDir string
 			if !ok {
 				return true
 			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || sel.Sel == nil || !strings.HasPrefix(sel.Sel.Name, "OnRecord") {
+			sel, ok := unwrapParens(call.Fun).(*ast.SelectorExpr)
+			if !ok || sel.Sel == nil || !pbRecordHookMethods[sel.Sel.Name] {
+				return true
+			}
+			if !isCoreAppReceiver(sel.X, info) {
 				return true
 			}
 			for _, arg := range call.Args {
@@ -1213,36 +1774,117 @@ func inspectModuleCollectionBoundary(fset *token.FileSet, relPath, relDir string
 		return true
 	})
 
+	lookupConstSliceVar := func(arg ast.Expr) ([]string, bool) {
+		ident, ok := unwrapParens(arg).(*ast.Ident)
+		if !ok || info == nil {
+			return nil, false
+		}
+		v, ok := info.Uses[ident].(*types.Var)
+		if !ok {
+			return nil, false
+		}
+		names, ok := constSliceRangeVars[v]
+		return names, ok
+	}
+
+	checkConstNameAllowed := func(arg ast.Expr, constName, methodName string, allowServerHook bool) {
+		if inMigrations {
+			if _, registered := collectionOwnershipTable[constName]; !registered {
+				pos := fset.Position(arg.Pos())
+				violations = append(violations, fmt.Sprintf("%s:%d: migration %s references unregistered collection constant %s", relPath, pos.Line, methodName, constName))
+			}
+			return
+		}
+		if allowServerHook && isCoreCollectionAllowedInServerHook(constName, relDir, methodName) {
+			return
+		}
+		if allowed, ownerDesc := isCollectionOwnerForDir(constName, relDir); !allowed {
+			pos := fset.Position(arg.Pos())
+			violations = append(violations, fmt.Sprintf("%s:%d: cross-module collection collections.%s passed to %s (owned by %s)", relPath, pos.Line, constName, methodName, ownerDesc))
+		}
+	}
+
 	checkCollectionArg := func(arg ast.Expr, methodName string, allowServerHook bool) {
 		if isCoreCollectionType(arg, info) {
 			return
 		}
+		if constNames, ok := lookupConstSliceVar(arg); ok {
+			for _, cn := range constNames {
+				checkConstNameAllowed(arg, cn, methodName, allowServerHook)
+			}
+			return
+		}
 		if val, isConst := evalConstString(arg, info); isConst {
 			if constName, isColConst := isCollectionsConstExpr(arg, info, colAliases, isDotImport); isColConst {
-				if allowServerHook && isCoreCollectionAllowedInServerHook(constName, relDir, methodName) {
-					return
-				}
-				if allowed, ownerDesc := isCollectionOwnerForDir(constName, relDir); !allowed {
-					pos := fset.Position(arg.Pos())
-					violations = append(violations, fmt.Sprintf("%s:%d: cross-module collection collections.%s passed to %s (owned by %s)", relPath, pos.Line, constName, methodName, ownerDesc))
-				}
+				checkConstNameAllowed(arg, constName, methodName, allowServerHook)
 				return
 			}
 			pos := fset.Position(arg.Pos())
-			violations = append(violations, fmt.Sprintf("%s:%d: constant string %q passed as collection name to %s (must use collections.Collection* owned by this module)", relPath, pos.Line, val, methodName))
+			violations = append(violations, fmt.Sprintf("%s:%d: constant string %q passed as collection name to %s (must use collections.Collection* constant)", relPath, pos.Line, val, methodName))
 			return
 		}
-		if isStringLikeExpr(arg, info) {
-			if !dirOwnsAnyCollection(relDir) {
-				pos := fset.Position(arg.Pos())
-				violations = append(violations, fmt.Sprintf("%s:%d: non-constant collection name passed to %s in non-owner module %s", relPath, pos.Line, methodName, relDir))
+		pos := fset.Position(arg.Pos())
+		violations = append(violations, fmt.Sprintf("%s:%d: non-constant collection identifier passed to %s (must be *core.Collection or owned collections.Collection* constant)", relPath, pos.Line, methodName))
+	}
+
+	checkCollectionNameComparison := func(other ast.Expr) {
+		if other == nil {
+			return
+		}
+		if val, isConst := evalConstString(other, info); isConst {
+			if constName, isColConst := isCollectionsConstExpr(other, info, colAliases, isDotImport); isColConst {
+				if allowed, ownerDesc := isCollectionOwnerForDir(constName, relDir); !allowed {
+					pos := fset.Position(other.Pos())
+					violations = append(violations, fmt.Sprintf("%s:%d: cross-module Collection().Name comparison against collections.%s (owned by %s)", relPath, pos.Line, constName, ownerDesc))
+				}
 				return
 			}
-			if _, isCall := unwrapParens(arg).(*ast.CallExpr); isCall {
-				pos := fset.Position(arg.Pos())
-				violations = append(violations, fmt.Sprintf("%s:%d: dynamic function result passed as collection name to %s", relPath, pos.Line, methodName))
+			if constName, known := collectionConstByName[strings.ToLower(strings.TrimSpace(val))]; known {
+				pos := fset.Position(other.Pos())
+				violations = append(violations, fmt.Sprintf("%s:%d: Collection().Name compared with string %q (must use collections.%s owned by this module)", relPath, pos.Line, val, constName))
 			}
+			return
 		}
+		pos := fset.Position(other.Pos())
+		violations = append(violations, fmt.Sprintf("%s:%d: Collection().Name compared with non-constant expression in %s", relPath, pos.Line, relDir))
+	}
+
+	checkDBXTableArg := func(arg ast.Expr, methodName string) {
+		if isCollectionNameFieldExpr(arg, info) {
+			return
+		}
+		if constNames, ok := lookupConstSliceVar(arg); ok {
+			for _, cn := range constNames {
+				checkConstNameAllowed(arg, cn, methodName, false)
+			}
+			return
+		}
+		if realVal, phVal, ok := evalSQLExprWithPlaceholders(arg, info, localAssigns, colAliases, isDotImport, 0); ok {
+			realToks := tokenizeSQL(stripSQLCommentsAndStrings(realVal))
+			phToks := tokenizeSQL(stripSQLCommentsAndStrings(phVal))
+			realTbl := ""
+			if len(realToks) > 0 {
+				realTbl = normalizeSQLTableToken(realToks[0])
+			}
+			phTbl := ""
+			if len(phToks) > 0 {
+				phTbl = normalizeSQLTableToken(phToks[0])
+			}
+			if constName, known := collectionConstByName[realTbl]; known {
+				if phTbl == realTbl {
+					pos := fset.Position(arg.Pos())
+					violations = append(violations, fmt.Sprintf("%s:%d: SQL builder %s hardcodes collection table %q (must use collections.%s)", relPath, pos.Line, methodName, realTbl, constName))
+				} else if !inMigrations {
+					if allowed, ownerDesc := isCollectionOwnerForDir(constName, relDir); !allowed {
+						pos := fset.Position(arg.Pos())
+						violations = append(violations, fmt.Sprintf("%s:%d: cross-module SQL builder %s references collections.%s (owned by %s)", relPath, pos.Line, methodName, constName, ownerDesc))
+					}
+				}
+			}
+			return
+		}
+		pos := fset.Position(arg.Pos())
+		violations = append(violations, fmt.Sprintf("%s:%d: non-constant table name passed to dbx %s", relPath, pos.Line, methodName))
 	}
 
 	ast.Inspect(f, func(n ast.Node) bool {
@@ -1274,35 +1916,68 @@ func inspectModuleCollectionBoundary(fset *token.FileSet, relPath, relDir string
 					violations = append(violations, fmt.Sprintf("%s:%d: cross-module reference to %s (owned by %s)", relPath, pos.Line, constName, ownerDesc))
 				}
 			}
+		case *ast.CompositeLit:
+			if !inMigrations {
+				return true
+			}
+			if isCoreCollectionType(node, info) {
+				for _, elt := range node.Elts {
+					kv, ok := elt.(*ast.KeyValueExpr)
+					if !ok {
+						continue
+					}
+					keyIdent, ok := kv.Key.(*ast.Ident)
+					if !ok || keyIdent.Name != "Name" {
+						continue
+					}
+					constName, isCol := isCollectionsConstExpr(kv.Value, info, colAliases, isDotImport)
+					if !isCol {
+						pos := fset.Position(kv.Value.Pos())
+						violations = append(violations, fmt.Sprintf("%s:%d: migration core.Collection{Name: ...} must use a collections.Collection* constant", relPath, pos.Line))
+					} else if _, registered := collectionOwnershipTable[constName]; !registered {
+						pos := fset.Position(kv.Value.Pos())
+						violations = append(violations, fmt.Sprintf("%s:%d: migration core.Collection{Name: ...} references unregistered collection constant %s", relPath, pos.Line, constName))
+					}
+				}
+			}
 		case *ast.BinaryExpr:
 			if inMigrations || (node.Op != token.EQL && node.Op != token.NEQ) {
 				return true
 			}
-			var other ast.Expr
 			switch {
-			case isCollectionDotNameExpr(node.X):
-				other = node.Y
-			case isCollectionDotNameExpr(node.Y):
-				other = node.X
-			default:
+			case isAnyCollectionNameExpr(node.X, info):
+				checkCollectionNameComparison(node.Y)
+			case isAnyCollectionNameExpr(node.Y, info):
+				checkCollectionNameComparison(node.X)
+			}
+		case *ast.SwitchStmt:
+			if inMigrations || node.Tag == nil || !isAnyCollectionNameExpr(node.Tag, info) {
 				return true
 			}
-			if val, isConst := evalConstString(other, info); isConst {
-				if constName, isColConst := isCollectionsConstExpr(other, info, colAliases, isDotImport); isColConst {
-					if allowed, ownerDesc := isCollectionOwnerForDir(constName, relDir); !allowed {
-						pos := fset.Position(other.Pos())
-						violations = append(violations, fmt.Sprintf("%s:%d: cross-module Collection().Name comparison against collections.%s (owned by %s)", relPath, pos.Line, constName, ownerDesc))
+			if node.Body != nil {
+				for _, stmt := range node.Body.List {
+					cc, ok := stmt.(*ast.CaseClause)
+					if !ok {
+						continue
 					}
-				} else if constName, known := collectionConstByName[val]; known {
-					pos := fset.Position(other.Pos())
-					violations = append(violations, fmt.Sprintf("%s:%d: Collection().Name compared with string %q (must use collections.%s owned by this module)", relPath, pos.Line, val, constName))
+					for _, caseExpr := range cc.List {
+						checkCollectionNameComparison(caseExpr)
+					}
 				}
-			} else if isStringLikeExpr(other, info) && !dirOwnsAnyCollection(relDir) {
-				pos := fset.Position(other.Pos())
-				violations = append(violations, fmt.Sprintf("%s:%d: Collection().Name compared with non-constant string in non-owner module %s", relPath, pos.Line, relDir))
 			}
 		case *ast.CallExpr:
-			// 1. migrations/ 中新建集合必须使用已登记的 collections.Collection* 常量。
+			// 0. strings.EqualFold(rec.Collection().Name, ...) / strings.EqualFold(col.Name, ...)
+			if !inMigrations && isStringsEqualFoldCall(node, info) {
+				switch {
+				case isAnyCollectionNameExpr(node.Args[0], info):
+					checkCollectionNameComparison(node.Args[1])
+				case isAnyCollectionNameExpr(node.Args[1], info):
+					checkCollectionNameComparison(node.Args[0])
+				}
+				return true
+			}
+
+			// 1. migrations/ 中新建集合构造函数：NewBaseCollection / NewAuthCollection / NewViewCollection / NewCollection。
 			if inMigrations {
 				var ctorName string
 				switch fn := unwrapParens(node.Fun).(type) {
@@ -1313,17 +1988,18 @@ func inspectModuleCollectionBoundary(fset *token.FileSet, relPath, relDir string
 				case *ast.Ident:
 					ctorName = fn.Name
 				}
-				if migrationCollectionConstructors[ctorName] && len(node.Args) > 0 {
-					constName, isCol := isCollectionsConstExpr(node.Args[0], info, colAliases, isDotImport)
+				if nameArgIdx, isCtor := migrationCollectionConstructors[ctorName]; isCtor && len(node.Args) > nameArgIdx {
+					nameArg := node.Args[nameArgIdx]
+					constName, isCol := isCollectionsConstExpr(nameArg, info, colAliases, isDotImport)
 					if !isCol {
-						pos := fset.Position(node.Args[0].Pos())
+						pos := fset.Position(nameArg.Pos())
 						violations = append(violations, fmt.Sprintf("%s:%d: migration %s must use a collections.Collection* constant", relPath, pos.Line, ctorName))
 					} else if _, registered := collectionOwnershipTable[constName]; !registered {
-						pos := fset.Position(node.Args[0].Pos())
+						pos := fset.Position(nameArg.Pos())
 						violations = append(violations, fmt.Sprintf("%s:%d: migration %s references unregistered collection constant %s", relPath, pos.Line, ctorName, constName))
 					}
+					return true
 				}
-				return true
 			}
 
 			sel, ok := unwrapParens(node.Fun).(*ast.SelectorExpr)
@@ -1332,67 +2008,64 @@ func inspectModuleCollectionBoundary(fset *token.FileSet, relPath, relDir string
 			}
 			methodName := sel.Sel.Name
 
-			// 2. PocketBase 集合名方法（含 OnRecord* 变参）。
-			if pbCollectionStringArgMethods[methodName] {
-				if strings.HasPrefix(methodName, "OnRecord") {
-					for _, arg := range node.Args {
-						checkCollectionArg(arg, methodName, true)
-					}
-				} else {
-					checkCollectionArg(node.Args[0], methodName, false)
+			// 2. PocketBase OnRecord* / OnRecords* 变参钩子与集合名/表名方法。
+			if pbRecordHookMethods[methodName] {
+				allowHook := isCoreAppReceiver(sel.X, info)
+				for _, arg := range node.Args {
+					checkCollectionArg(arg, methodName, allowHook)
 				}
 				return true
 			}
+			if pbCollectionStringArgMethods[methodName] {
+				checkCollectionArg(node.Args[0], methodName, false)
+				return true
+			}
 
-			// 3. 原生 SQL：NewQuery(sqlStr) 表名扫描。
+			// 3. 原生 SQL：NewQuery(sqlStr) 逐表名核对属主与常量引用（覆盖 migrations/ 与全部业务包）。
 			if methodName == "NewQuery" {
-				sqlStr, ok, usesColConst := evalSQLExpr(node.Args[0], info, localAssigns, colAliases, isDotImport, 0)
-				if ok {
-					for _, tbl := range extractSQLTableNames(sqlStr) {
+				realSQL, phSQL, evalOK := evalSQLExprWithPlaceholders(node.Args[0], info, localAssigns, colAliases, isDotImport, 0)
+				if evalOK {
+					phTables := make(map[string]bool)
+					for _, t := range extractSQLTableNames(phSQL) {
+						phTables[t] = true
+					}
+					for _, tbl := range extractSQLTableNames(realSQL) {
 						constName, known := collectionConstByName[tbl]
 						if !known {
 							continue
 						}
-						if allowed, ownerDesc := isCollectionOwnerForDir(constName, relDir); !allowed {
-							pos := fset.Position(node.Args[0].Pos())
-							violations = append(violations, fmt.Sprintf("%s:%d: cross-module raw SQL references collection table %q (owned by %s)", relPath, pos.Line, tbl, ownerDesc))
-						} else if !usesColConst {
+						if !inMigrations {
+							if allowed, ownerDesc := isCollectionOwnerForDir(constName, relDir); !allowed {
+								pos := fset.Position(node.Args[0].Pos())
+								violations = append(violations, fmt.Sprintf("%s:%d: cross-module raw SQL references collection table %q (owned by %s)", relPath, pos.Line, tbl, ownerDesc))
+								continue
+							}
+						}
+						if phTables[tbl] {
 							pos := fset.Position(node.Args[0].Pos())
 							violations = append(violations, fmt.Sprintf("%s:%d: raw SQL hardcodes collection table %q (must build with collections.%s)", relPath, pos.Line, tbl, constName))
 						}
 					}
-				} else if isStringLikeExpr(node.Args[0], info) && !dirOwnsAnyCollection(relDir) {
+				} else if isDBXReceiver(sel.X, info) {
 					pos := fset.Position(node.Args[0].Pos())
-					violations = append(violations, fmt.Sprintf("%s:%d: non-constant raw SQL passed to NewQuery in non-owner module %s", relPath, pos.Line, relDir))
+					violations = append(violations, fmt.Sprintf("%s:%d: non-constant raw SQL passed to NewQuery in %s", relPath, pos.Line, relDir))
 				}
 				return true
 			}
 
-			// 4. dbx 表名构造器：From / Delete / Update / Insert（仅检查字符串表名实参，排除 app.Delete(rec) / svc.Update(ctx, ...)）。
-			if dbxTableArgMethods[methodName] && isStringLikeExpr(node.Args[0], info) {
-				arg := node.Args[0]
-				if val, isConst := evalConstString(arg, info); isConst {
-					tblName := val
-					if toks := tokenizeSQL(stripSQLCommentsAndStrings(val)); len(toks) > 0 {
-						tblName = cleanSQLIdent(toks[0])
+			// 4. dbx 表名构造器（仅当 go/types 确认接收者属于 dbx 时触发，避免 sync.Map.Delete / planStore.Delete 假阳性）。
+			if dbxTableArgMethods[methodName] && isDBXReceiver(sel.X, info) {
+				switch methodName {
+				case "From":
+					for _, arg := range node.Args {
+						checkDBXTableArg(arg, methodName)
 					}
-					if constName, known := collectionConstByName[tblName]; known {
-						if !exprContainsCollectionsConst(arg, info, colAliases, isDotImport) {
-							pos := fset.Position(arg.Pos())
-							violations = append(violations, fmt.Sprintf("%s:%d: SQL builder %s hardcodes collection table %q (must use collections.%s)", relPath, pos.Line, methodName, tblName, constName))
-						} else if allowed, ownerDesc := isCollectionOwnerForDir(constName, relDir); !allowed {
-							pos := fset.Position(arg.Pos())
-							violations = append(violations, fmt.Sprintf("%s:%d: cross-module SQL builder %s references collections.%s (owned by %s)", relPath, pos.Line, methodName, constName, ownerDesc))
-						}
+				case "Join":
+					if len(node.Args) >= 2 {
+						checkDBXTableArg(node.Args[1], methodName)
 					}
-				} else if !isCollectionNameFieldExpr(arg, info) {
-					if !dirOwnsAnyCollection(relDir) {
-						pos := fset.Position(arg.Pos())
-						violations = append(violations, fmt.Sprintf("%s:%d: non-constant table name passed to %s in non-owner module %s", relPath, pos.Line, methodName, relDir))
-					} else if _, isCall := unwrapParens(arg).(*ast.CallExpr); isCall {
-						pos := fset.Position(arg.Pos())
-						violations = append(violations, fmt.Sprintf("%s:%d: dynamic function result passed as table name to %s", relPath, pos.Line, methodName))
-					}
+				default:
+					checkDBXTableArg(node.Args[0], methodName)
 				}
 			}
 		}

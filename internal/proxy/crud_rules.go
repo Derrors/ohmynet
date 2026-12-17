@@ -437,7 +437,11 @@ func (s *Service) DeleteRule(ctx context.Context, actor, ip, ruleID string) erro
 }
 
 func (s *Service) ReorderRules(ctx context.Context, actor, ip, instanceID string, orderedIDs []string) error {
-	return s.reorderRecords(ctx, actor, ip, instanceID, collections.CollectionProxyRules, "proxy.rule.reorder", orderedIDs)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyRules)
+	if err != nil {
+		return err
+	}
+	return s.reorderRecords(ctx, actor, ip, instanceID, col, "proxy.rule.reorder", orderedIDs)
 }
 
 func (s *Service) listRuleProviderRecords(instanceID string) ([]*core.Record, error) {

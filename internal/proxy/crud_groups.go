@@ -164,7 +164,11 @@ func (s *Service) DeleteGroup(ctx context.Context, actor, ip, groupID string) er
 }
 
 func (s *Service) ReorderGroups(ctx context.Context, actor, ip, instanceID string, orderedIDs []string) error {
-	return s.reorderRecords(ctx, actor, ip, instanceID, collections.CollectionProxyGroups, "proxy.group.reorder", orderedIDs)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyGroups)
+	if err != nil {
+		return err
+	}
+	return s.reorderRecords(ctx, actor, ip, instanceID, col, "proxy.group.reorder", orderedIDs)
 }
 
 // PreviewGroupMembers 按 use + filter + exclude_filter 计算策略组实际会匹配到的节点名列表（供 UI 组预览，§8）。
@@ -262,14 +266,14 @@ func recordToGroupDTO(r *core.Record) GroupDTO {
 	}
 }
 
-func (s *Service) reorderRecords(ctx context.Context, actor, ip, instanceID, colName, auditAction string, orderedIDs []string) error {
+func (s *Service) reorderRecords(ctx context.Context, actor, ip, instanceID string, col *core.Collection, auditAction string, orderedIDs []string) error {
 	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return err
 	}
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		for idx, id := range orderedIDs {
-			rec, err := txApp.FindRecordById(colName, strings.TrimSpace(id))
+			rec, err := txApp.FindRecordById(col, strings.TrimSpace(id))
 			if err != nil {
 				return fmt.Errorf("%w: record %q not found", ErrNotFound, id)
 			}

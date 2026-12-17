@@ -70,6 +70,25 @@ type Services struct {
 	auditDrain  schedule.Runner
 }
 
+var (
+	requiredSecretRefModules = []string{
+		"mihomo",
+		"ddns",
+		"acme",
+		"ingress",
+		"tunnel",
+		"agent",
+		"exposure",
+		"proxy",
+		"device",
+		"traffic",
+	}
+	requiredDDNSProviderRefModules = []string{
+		"acme",
+		"exposure",
+	}
+)
+
 // ValidateRequiredDeps 校验全部依赖延迟注入或引用检查器注册的子服务均已完成必需依赖装配。
 func (s *Services) ValidateRequiredDeps() error {
 	if s == nil {
@@ -77,12 +96,15 @@ func (s *Services) ValidateRequiredDeps() error {
 	}
 	var errs []error
 	if s.Secret != nil {
-		if err := s.Secret.ValidateRequiredDeps(); err != nil {
+		if err := s.Secret.ValidateNamedRefCheckers(requiredSecretRefModules...); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	if s.DDNS != nil {
 		if err := s.DDNS.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+		if err := s.DDNS.ValidateNamedProviderRefCheckers(requiredDDNSProviderRefModules...); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -113,6 +135,11 @@ func (s *Services) ValidateRequiredDeps() error {
 	}
 	if s.Proxy != nil {
 		if err := s.Proxy.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.Traffic != nil {
+		if err := s.Traffic.ValidateRequiredDeps(); err != nil {
 			errs = append(errs, err)
 		}
 	}

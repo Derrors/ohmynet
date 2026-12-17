@@ -151,6 +151,7 @@ func SearchSSDP(ctx context.Context, opts SSDPSearchOptions) (*SSDPSearchResult,
 	res := &SSDPSearchResult{
 		Responses: make([]SSDPResponse, 0, 8),
 	}
+	validHTTPResponses := 0
 	seen := make(map[string]struct{})
 	buf := make([]byte, maxPacketBytes)
 
@@ -169,7 +170,7 @@ func SearchSSDP(ctx context.Context, opts SSDPSearchOptions) (*SSDPSearchResult,
 			if errors.As(rErr, &ne) && ne.Timeout() {
 				break
 			}
-			if len(res.Responses) > 0 || opts.IgnoreReadErrors {
+			if validHTTPResponses > 0 || opts.IgnoreReadErrors {
 				break
 			}
 			return res, fmt.Errorf("read SSDP response: %w", rErr)
@@ -196,6 +197,9 @@ func SearchSSDP(ctx context.Context, opts SSDPSearchOptions) (*SSDPSearchResult,
 			continue
 		}
 		seen[key] = struct{}{}
+		if isValidSSDPLocationScheme(loc) {
+			validHTTPResponses++
+		}
 		res.Responses = append(res.Responses, SSDPResponse{
 			SenderIP: senderIP,
 			Location: loc,

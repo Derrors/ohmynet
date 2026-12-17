@@ -1196,3 +1196,48 @@ func TestValidateAndNormalizeSettingsRedactsDNSUpstreamURLs(t *testing.T) {
 		t.Fatalf("ValidateAndNormalizeLinkSettings leaked proxy URL credentials/query: %s", err.Error())
 	}
 }
+
+// TestStoredReportSummaryAlwaysSerializesEmptyArrays 验证 StoredReportSummary 在空暴露路径与空建议时
+// 始终序列化出非 null 空数组字段 "exposure_paths":[] 与 "recommendations":[]，避免 omitempty 省略键。
+func TestStoredReportSummaryAlwaysSerializesEmptyArrays(t *testing.T) {
+	app := pbtest.NewApp(t)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionNetdiagReports)
+	if err != nil {
+		t.Fatalf("find netdiag_reports: %v", err)
+	}
+	rec := core.NewRecord(col)
+	rec.Set("trigger", "manual")
+	rec.Set("duration_ms", 12)
+	rec.Set("nat_type", "unknown")
+	rec.Set("report_json", `{"generated_at":"2026-12-16T00:00:00Z"}`)
+	if err := app.Save(rec); err != nil {
+		t.Fatalf("save report: %v", err)
+	}
+
+	svc := netdiag.NewService(netdiag.ServiceConfig{App: app})
+	summaries, total, err := svc.ListReportSummariesStored(10)
+	if err != nil {
+		t.Fatalf("ListReportSummariesStored: %v", err)
+	}
+	if total != 1 || len(summaries) != 1 {
+		t.Fatalf("expected 1 summary, got total=%d len=%d", total, len(summaries))
+	}
+	raw, err := json.Marshal(summaries[0])
+	if err != nil {
+		t.Fatalf("marshal summary: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal summary: %v", err)
+	}
+	for _, key := range []string{"exposure_paths", "recommendations"} {
+		val, exists := decoded[key]
+		if !exists {
+			t.Fatalf("expected JSON key %q to always be serialized as [], got %s", key, string(raw))
+		}
+		arr, ok := val.([]any)
+		if !ok || len(arr) != 0 {
+			t.Fatalf("expected JSON key %q to be empty array [], got %#v (raw=%s)", key, val, string(raw))
+		}
+	}
+}

@@ -23,11 +23,25 @@ type DeviceIPSummary struct {
 // DeviceIPIndexReader 只读提供「规范化 IP -> 设备摘要」索引（由组合根注入，避免 traffic 直查 devices 表）。
 type DeviceIPIndexReader func(ctx context.Context) (map[string]DeviceIPSummary, error)
 
+// ErrDependencyMissing 表示流量服务必需的跨模块延迟依赖尚未注入。
+var ErrDependencyMissing = errors.New("traffic required dependency not configured")
+
 // SetDeviceIPIndexReader 注入设备 IP 索引只读数据源，供 dimension=device 排行补全设备名。
 func (s *Service) SetDeviceIPIndexReader(fn DeviceIPIndexReader) {
 	s.inboundMu.Lock()
 	s.deviceIPIndex = fn
 	s.inboundMu.Unlock()
+}
+
+// ValidateRequiredDeps 校验流量服务必需的延迟注入依赖均已就绪。
+func (s *Service) ValidateRequiredDeps() error {
+	if s == nil {
+		return nil
+	}
+	if s.getDeviceIPIndexReader() == nil {
+		return fmt.Errorf("%w: DeviceIPIndexReader", ErrDependencyMissing)
+	}
+	return nil
 }
 
 func (s *Service) getDeviceIPIndexReader() DeviceIPIndexReader {

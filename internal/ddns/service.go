@@ -85,9 +85,10 @@ type Service struct {
 
 	schedRunner schedule.Runner
 
-	refCheckersMu       sync.RWMutex
-	providerRefCheckers []ProviderRefChecker
-	ipSourceRefCheckers []ProviderRefChecker
+	refCheckersMu            sync.RWMutex
+	providerRefCheckers      []ProviderRefChecker
+	providerRefCheckerCounts map[string]int
+	ipSourceRefCheckers      []ProviderRefChecker
 
 	zoneCacheMu sync.RWMutex
 	zoneCache   map[string]cachedProviderZones
@@ -190,17 +191,30 @@ func (s *Service) Registry() *provider.Registry {
 	return s.registry
 }
 
-// RegisterProviderRefChecker 注册删除 DNS 服务商前的跨模块引用检查器（供 acme / exposure 检查引用，M12 / M3d）。
+// RegisterProviderRefChecker 注册删除 DNS 服务商前的跨模块引用检查器。
 func (s *Service) RegisterProviderRefChecker(fn ProviderRefChecker) {
+	s.RegisterNamedProviderRefChecker("", fn)
+}
+
+// RegisterNamedProviderRefChecker 按模块名注册删除 DNS 服务商前的跨模块引用检查器，
+// 供组合根核对全部必需模块均已注册且无同名重复注册。
+func (s *Service) RegisterNamedProviderRefChecker(module string, fn ProviderRefChecker) {
 	if fn == nil {
 		return
 	}
+	mod := strings.TrimSpace(module)
 	s.refCheckersMu.Lock()
 	s.providerRefCheckers = append(s.providerRefCheckers, fn)
+	if mod != "" {
+		if s.providerRefCheckerCounts == nil {
+			s.providerRefCheckerCounts = make(map[string]int)
+		}
+		s.providerRefCheckerCounts[mod]++
+	}
 	s.refCheckersMu.Unlock()
 }
 
-// RegisterIPSourceRefChecker 注册删除 IP 来源前的跨模块引用检查器（供 exposure 检查 ipv6_ip_source 引用，M3d A2）。
+// RegisterIPSourceRefChecker 注册删除 IP 来源前的跨模块引用检查器。
 func (s *Service) RegisterIPSourceRefChecker(fn ProviderRefChecker) {
 	if fn == nil {
 		return
@@ -210,7 +224,7 @@ func (s *Service) RegisterIPSourceRefChecker(fn ProviderRefChecker) {
 	s.refCheckersMu.Unlock()
 }
 
-// ValidateRequiredDeps 校验删除 DNS 服务商与 IP 来源所需的跨模块引用检查器均已注册。
+// ValidateRequiredDeps 校验删除 DNS 服务商与 IP 来源所需的跨模块引用检查器均已注册且无同名重复。
 func (s *Service) ValidateRequiredDeps() error {
 	if s == nil {
 		return nil
@@ -218,13 +232,72 @@ func (s *Service) ValidateRequiredDeps() error {
 	s.refCheckersMu.RLock()
 	provCount := len(s.providerRefCheckers)
 	ipCount := len(s.ipSourceRefCheckers)
+	var dupes []string
+	for mod, n := range s.providerRefCheckerCounts {
+		if n > 1 {
+			dupes = append(dupes, fmt.Sprintf("%s(%d)", mod, n))
+		}
+	}
 	s.refCheckersMu.RUnlock()
 	var errs []error
 	if provCount == 0 {
 		errs = append(errs, fmt.Errorf("%w: ProviderRefChecker", ErrDependencyMissing))
 	}
+	if len(dupes) > 0 {
+		sort.Strings(dupes)
+		errs = append(errs, fmt.Errorf("%w: duplicate ProviderRefChecker for module(s): %s", ErrDependencyMissing, strings.Join(dupes, ", ")))
+	}
 	if ipCount == 0 {
 		errs = append(errs, fmt.Errorf("%w: IPSourceRefChecker", ErrDependencyMissing))
+	}
+	return errors.Join(errs...)
+}
+
+// ValidateNamedProviderRefCheckers 校验给定必需模块全集均已通过 RegisterNamedProviderRefChecker 注册且无同名重复。
+func (s *Service) ValidateNamedProviderRefCheckers(requiredModules ...string) error {
+	if s == nil {
+		return nil
+	}
+	s.refCheckersMu.RLock()
+	provCount := len(s.providerRefCheckers)
+	counts := make(map[string]int, len(s.providerRefCheckerCounts))
+	for mod, n := range s.providerRefCheckerCounts {
+		counts[mod] = n
+	}
+	s.refCheckersMu.RUnlock()
+
+	var errs []error
+	if provCount == 0 {
+		errs = append(errs, fmt.Errorf("%w: ProviderRefChecker", ErrDependencyMissing))
+	}
+	var missing []string
+	var dupes []string
+	reqSet := make(map[string]bool, len(requiredModules))
+	for _, raw := range requiredModules {
+		mod := strings.TrimSpace(raw)
+		if mod == "" {
+			continue
+		}
+		reqSet[mod] = true
+		n := counts[mod]
+		if n == 0 {
+			missing = append(missing, mod)
+		} else if n > 1 {
+			dupes = append(dupes, fmt.Sprintf("%s(%d)", mod, n))
+		}
+	}
+	for mod, n := range counts {
+		if !reqSet[mod] && n > 1 {
+			dupes = append(dupes, fmt.Sprintf("%s(%d)", mod, n))
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		errs = append(errs, fmt.Errorf("%w: missing ProviderRefChecker for module(s): %s", ErrDependencyMissing, strings.Join(missing, ", ")))
+	}
+	if len(dupes) > 0 {
+		sort.Strings(dupes)
+		errs = append(errs, fmt.Errorf("%w: duplicate ProviderRefChecker for module(s): %s", ErrDependencyMissing, strings.Join(dupes, ", ")))
 	}
 	return errors.Join(errs...)
 }

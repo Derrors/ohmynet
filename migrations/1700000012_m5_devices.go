@@ -177,18 +177,18 @@ func upgradeDevicesForM5(app core.App) error {
 
 	// M5 §2 / §7 #10：现有设备迁移后统一标记为 source="manual"、confirmed=true；
 	// 已有非空 vendor 标记为 vendor_source="manual" 防止被 OUI 覆盖（D1）。
-	if _, err := app.DB().NewQuery(`
-		UPDATE {{devices}}
+	if _, err := app.DB().NewQuery(fmt.Sprintf(`
+		UPDATE {{%s}}
 		SET [[source]] = {:src}, [[confirmed]] = 1
 		WHERE [[source]] = '' OR [[source]] IS NULL
-	`).Bind(dbx.Params{"src": "manual"}).Execute(); err != nil {
+	`, collections.CollectionDevices)).Bind(dbx.Params{"src": "manual"}).Execute(); err != nil {
 		return fmt.Errorf("backfill existing devices source/confirmed: %w", err)
 	}
-	if _, err := app.DB().NewQuery(`
-		UPDATE {{devices}}
+	if _, err := app.DB().NewQuery(fmt.Sprintf(`
+		UPDATE {{%s}}
 		SET [[vendor_source]] = {:vsrc}
 		WHERE [[vendor]] != '' AND ([[vendor_source]] = '' OR [[vendor_source]] IS NULL)
-	`).Bind(dbx.Params{"vsrc": "manual"}).Execute(); err != nil {
+	`, collections.CollectionDevices)).Bind(dbx.Params{"vsrc": "manual"}).Execute(); err != nil {
 		return fmt.Errorf("backfill existing devices vendor_source: %w", err)
 	}
 

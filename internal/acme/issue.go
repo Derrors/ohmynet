@@ -245,6 +245,10 @@ func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr er
 	// 2. 热更新 ingress 内存证书表
 	if deployIngress {
 		if hookErr := s.notifyCertUpdated(ctx); hookErr != nil {
+			s.logger.Warn("reload ingress certificates after issuance failed",
+				"cert_id", freshRec.Id,
+				"error", hookErr,
+			)
 			reconcile.AddStepWarningCode(ctx, WarnIngressReloadFailed, map[string]any{
 				"error": hookErr.Error(),
 			})

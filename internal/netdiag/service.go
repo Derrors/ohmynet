@@ -370,8 +370,8 @@ type StoredReportSummary struct {
 	HasIPv6         bool             `json:"has_ipv6"`
 	Error           string           `json:"error"`
 	GeneratedAt     *time.Time       `json:"generated_at,omitempty"`
-	ExposurePaths   []ExposurePath   `json:"exposure_paths,omitempty"`
-	Recommendations []Recommendation `json:"recommendations,omitempty"`
+	ExposurePaths   []ExposurePath   `json:"exposure_paths"`
+	Recommendations []Recommendation `json:"recommendations"`
 }
 
 // StoredNetworkProfileView 表示供只读接口返回的最新网络诊断画像（无报告时 Available=false）。
@@ -477,20 +477,26 @@ func (s *Service) ListReportSummariesStored(limit int) ([]StoredReportSummary, i
 	items := make([]StoredReportSummary, 0, len(reports))
 	for _, r := range reports {
 		entry := StoredReportSummary{
-			ID:            r.ID,
-			Created:       r.Created,
-			Trigger:       r.Trigger,
-			DurationMS:    r.DurationMS,
-			NATType:       r.NATType,
-			HasPublicIPv4: r.HasPublicIPv4,
-			HasIPv6:       r.HasIPv6,
-			Error:         r.Error,
+			ID:              r.ID,
+			Created:         r.Created,
+			Trigger:         r.Trigger,
+			DurationMS:      r.DurationMS,
+			NATType:         r.NATType,
+			HasPublicIPv4:   r.HasPublicIPv4,
+			HasIPv6:         r.HasIPv6,
+			Error:           r.Error,
+			ExposurePaths:   []ExposurePath{},
+			Recommendations: []Recommendation{},
 		}
 		if r.Profile != nil {
 			genAt := r.Profile.GeneratedAt
 			entry.GeneratedAt = &genAt
-			entry.ExposurePaths = r.Profile.ExposurePaths
-			entry.Recommendations = r.Profile.Recommendations
+			if r.Profile.ExposurePaths != nil {
+				entry.ExposurePaths = r.Profile.ExposurePaths
+			}
+			if r.Profile.Recommendations != nil {
+				entry.Recommendations = r.Profile.Recommendations
+			}
 		}
 		items = append(items, entry)
 	}

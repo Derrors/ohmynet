@@ -396,23 +396,38 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	})
 
 	// 删除 DNS 服务商、IP 来源、ACME 账户、frp_server 前通过注入接口检查跨模块引用（遵守 design §9 模块边界）。
-	ddnsSvc.RegisterProviderRefChecker(acmeSvc.CheckDNSProviderReferences)
-	ddnsSvc.RegisterProviderRefChecker(exposureSvc.CheckDNSProviderReferences)
+	ddnsSvc.RegisterNamedProviderRefChecker("acme", func(ctx context.Context, providerID string) ([]ddns.RefRecord, error) {
+		acmeRefs, err := acmeSvc.FindDNSProviderReferences(ctx, providerID)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]ddns.RefRecord, 0, len(acmeRefs))
+		for _, r := range acmeRefs {
+			out = append(out, ddns.RefRecord{
+				ID:   r.ID,
+				Zone: r.Zone,
+				Name: r.Name,
+				Type: r.Type,
+			})
+		}
+		return out, nil
+	})
+	ddnsSvc.RegisterNamedProviderRefChecker("exposure", exposureSvc.CheckDNSProviderReferences)
 	ddnsSvc.RegisterIPSourceRefChecker(exposureSvc.CheckIPSourceReferences)
 	acmeSvc.RegisterAccountRefChecker(exposureSvc.CheckACMEAccountReferences)
 	tunnelSvc.RegisterServerRefChecker(exposureSvc.CheckFRPServerReferences)
 
-	// M3a S13 / M3b Q3 / M3c §5.1 / M3d / M4a / M9 P0 #4：删除密钥前检查所有业务模块（含 traffic GeoIP MaxMind 密钥）的引用关系，有引用时返回 409。
-	secretSvc.RegisterRefChecker(mihomoSvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(ddnsSvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(acmeSvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(ingressSvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(tunnelSvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(agentSvc.CheckSecretReferences)
-	secretSvc.RegisterRefChecker(exposureSvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(proxySvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(deviceSvc.CheckSecretReferences)
-	secretSvc.RegisterRefChecker(trafficSvc.FindSecretReferences)
+	// 删除密钥前具名注册全部 10 个业务模块的引用检查器（含 traffic GeoIP MaxMind 密钥），有引用时返回 409。
+	secretSvc.RegisterNamedRefChecker("mihomo", mihomoSvc.FindSecretReferences)
+	secretSvc.RegisterNamedRefChecker("ddns", ddnsSvc.FindSecretReferences)
+	secretSvc.RegisterNamedRefChecker("acme", acmeSvc.FindSecretReferences)
+	secretSvc.RegisterNamedRefChecker("ingress", ingressSvc.FindSecretReferences)
+	secretSvc.RegisterNamedRefChecker("tunnel", tunnelSvc.FindSecretReferences)
+	secretSvc.RegisterNamedRefChecker("agent", agentSvc.CheckSecretReferences)
+	secretSvc.RegisterNamedRefChecker("exposure", exposureSvc.FindSecretReferences)
+	secretSvc.RegisterNamedRefChecker("proxy", proxySvc.FindSecretReferences)
+	secretSvc.RegisterNamedRefChecker("device", deviceSvc.CheckSecretReferences)
+	secretSvc.RegisterNamedRefChecker("traffic", trafficSvc.FindSecretReferences)
 
 	mcpSvc, err := mcp.NewService(mcp.ServiceConfig{
 		App:       app,

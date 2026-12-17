@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -291,8 +292,9 @@ type Service struct {
 	logger      *slog.Logger
 	keyMismatch bool
 
-	refCheckersMu sync.RWMutex
-	refCheckers   []RefChecker
+	refCheckersMu    sync.RWMutex
+	refCheckers      []RefChecker
+	refCheckerCounts map[string]int
 }
 
 // SetLogger 注入日志记录器（供审计写入失败等路径记录脱敏告警）。
@@ -302,28 +304,102 @@ func (s *Service) SetLogger(logger *slog.Logger) {
 	}
 }
 
-// RegisterRefChecker 注册删除密钥前的跨模块引用检查回调（M3a S13）。
+// RegisterRefChecker 注册删除密钥前的跨模块引用检查回调。
 func (s *Service) RegisterRefChecker(fn RefChecker) {
+	s.RegisterNamedRefChecker("", fn)
+}
+
+// RegisterNamedRefChecker 按模块名注册删除密钥前的跨模块引用检查回调，
+// 供组合根校验全量必需模块均已注册且无同名重复注册。
+func (s *Service) RegisterNamedRefChecker(module string, fn RefChecker) {
 	if fn == nil {
 		return
 	}
+	mod := strings.TrimSpace(module)
 	s.refCheckersMu.Lock()
 	s.refCheckers = append(s.refCheckers, fn)
+	if mod != "" {
+		if s.refCheckerCounts == nil {
+			s.refCheckerCounts = make(map[string]int)
+		}
+		s.refCheckerCounts[mod]++
+	}
 	s.refCheckersMu.Unlock()
 }
 
-// ValidateRequiredDeps 校验删除密钥前所需的跨模块引用检查器已注册。
+// ValidateRequiredDeps 校验删除密钥前所需的跨模块引用检查器已注册且不存在同名重复注册。
 func (s *Service) ValidateRequiredDeps() error {
 	if s == nil {
 		return nil
 	}
 	s.refCheckersMu.RLock()
 	count := len(s.refCheckers)
-	s.refCheckersMu.RUnlock()
-	if count == 0 {
-		return fmt.Errorf("%w: RefChecker", ErrDependencyMissing)
+	var dupes []string
+	for mod, n := range s.refCheckerCounts {
+		if n > 1 {
+			dupes = append(dupes, fmt.Sprintf("%s(%d)", mod, n))
+		}
 	}
-	return nil
+	s.refCheckersMu.RUnlock()
+
+	var errs []error
+	if count == 0 {
+		errs = append(errs, fmt.Errorf("%w: RefChecker", ErrDependencyMissing))
+	}
+	if len(dupes) > 0 {
+		sort.Strings(dupes)
+		errs = append(errs, fmt.Errorf("%w: duplicate RefChecker for module(s): %s", ErrDependencyMissing, strings.Join(dupes, ", ")))
+	}
+	return errors.Join(errs...)
+}
+
+// ValidateNamedRefCheckers 校验给定必需模块全集均已通过 RegisterNamedRefChecker 注册且无同名重复。
+func (s *Service) ValidateNamedRefCheckers(requiredModules ...string) error {
+	if s == nil {
+		return nil
+	}
+	s.refCheckersMu.RLock()
+	total := len(s.refCheckers)
+	counts := make(map[string]int, len(s.refCheckerCounts))
+	for mod, n := range s.refCheckerCounts {
+		counts[mod] = n
+	}
+	s.refCheckersMu.RUnlock()
+
+	var errs []error
+	if total == 0 {
+		errs = append(errs, fmt.Errorf("%w: RefChecker", ErrDependencyMissing))
+	}
+	var missing []string
+	var dupes []string
+	reqSet := make(map[string]bool, len(requiredModules))
+	for _, raw := range requiredModules {
+		mod := strings.TrimSpace(raw)
+		if mod == "" {
+			continue
+		}
+		reqSet[mod] = true
+		n := counts[mod]
+		if n == 0 {
+			missing = append(missing, mod)
+		} else if n > 1 {
+			dupes = append(dupes, fmt.Sprintf("%s(%d)", mod, n))
+		}
+	}
+	for mod, n := range counts {
+		if !reqSet[mod] && n > 1 {
+			dupes = append(dupes, fmt.Sprintf("%s(%d)", mod, n))
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		errs = append(errs, fmt.Errorf("%w: missing RefChecker for module(s): %s", ErrDependencyMissing, strings.Join(missing, ", ")))
+	}
+	if len(dupes) > 0 {
+		sort.Strings(dupes)
+		errs = append(errs, fmt.Errorf("%w: duplicate RefChecker for module(s): %s", ErrDependencyMissing, strings.Join(dupes, ", ")))
+	}
+	return errors.Join(errs...)
 }
 
 // NewService 创建密钥库服务实例，并校验或初始化主密钥指纹。

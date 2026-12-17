@@ -368,3 +368,81 @@ func TestSearchSSDPHardeningNonHTTPStatusAndDefaultMaxResponses(t *testing.T) {
 		t.Fatalf("expected default MaxResponses cap=%d, got %d", DefaultSSDPMaxResponses, res.PacketsReceived)
 	}
 }
+
+// TestSearchSSDPDoesNotSwallowReadErrorAfterOnlyInvalidLocationPacket 验证在 IgnoreReadErrors=false 时，
+// 若前面仅收到无 LOCATION 或非法 scheme（如 ftp://）的应答包，紧接着 ReadFrom 返回非超时错误时，
+// SearchSSDP / discoverSSDP 不得吞掉该读错误。
+func TestSearchSSDPDoesNotSwallowReadErrorAfterOnlyInvalidLocationPacket(t *testing.T) {
+	readErr := errors.New("simulated socket I/O error")
+	conn := &errAfterPacketsConn{
+		local: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 51005},
+		incoming: []stubPacket{
+			{
+				data: []byte("HTTP/1.1 200 OK\r\nSERVER: Noise/1.0\r\nST: ssdp:all\r\n\r\n"),
+				from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 10), Port: 1900},
+			},
+			{
+				data: []byte("HTTP/1.1 200 OK\r\nLOCATION: ftp://192.168.1.1:21/igd.xml\r\nSERVER: BadScheme/1.0\r\n\r\n"),
+				from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 11), Port: 1900},
+			},
+		},
+		afterErr: readErr,
+	}
+
+	_, err := SearchSSDP(context.Background(), SSDPSearchOptions{
+		SourceIP: netip.MustParseAddr("192.168.1.2"),
+		Targets:  []string{SSDPTargetIGD1},
+		Timeout:  200 * time.Millisecond,
+		OpenUDP4: func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+	})
+	if err == nil || !errors.Is(err, readErr) {
+		t.Fatalf("expected non-timeout read error propagated when no valid HTTP/HTTPS location was collected, got: %v", err)
+	}
+
+	// 对照：若此前已收集到至少 1 个合法 HTTP 候选，再遇非超时读错误才允许截断返回已收集结果。
+	connWithValid := &errAfterPacketsConn{
+		local: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 51006},
+		incoming: []stubPacket{
+			{
+				data: []byte("HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:1900/igd.xml\r\nSERVER: Router/1.0\r\n\r\n"),
+				from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 1900},
+			},
+		},
+		afterErr: readErr,
+	}
+	res, err := SearchSSDP(context.Background(), SSDPSearchOptions{
+		SourceIP: netip.MustParseAddr("192.168.1.2"),
+		Targets:  []string{SSDPTargetIGD1},
+		Timeout:  200 * time.Millisecond,
+		OpenUDP4: func(netip.Addr) (net.PacketConn, error) { return connWithValid, nil },
+	})
+	if err != nil {
+		t.Fatalf("expected nil error when at least one valid HTTP/HTTPS location was already collected, got: %v", err)
+	}
+	if len(res.Responses) != 1 || res.Responses[0].Location != "http://192.168.1.1:1900/igd.xml" {
+		t.Fatalf("expected 1 valid response preserved, got %+v", res.Responses)
+	}
+}
+
+type errAfterPacketsConn struct {
+	local    net.Addr
+	incoming []stubPacket
+	idx      int
+	afterErr error
+}
+
+func (c *errAfterPacketsConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if c.idx < len(c.incoming) {
+		pkt := c.incoming[c.idx]
+		c.idx++
+		n := copy(p, pkt.data)
+		return n, pkt.from, nil
+	}
+	return 0, nil, c.afterErr
+}
+func (c *errAfterPacketsConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+func (c *errAfterPacketsConn) Close() error                              { return nil }
+func (c *errAfterPacketsConn) LocalAddr() net.Addr                       { return c.local }
+func (c *errAfterPacketsConn) SetDeadline(time.Time) error               { return nil }
+func (c *errAfterPacketsConn) SetReadDeadline(time.Time) error           { return nil }
+func (c *errAfterPacketsConn) SetWriteDeadline(time.Time) error          { return nil }
