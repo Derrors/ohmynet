@@ -566,6 +566,8 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 				}
 			}
 		}
+		// 在 SQLite 写事务提交点采样单调序号（不修改任何进程内映射；若事务回滚则不会派发后置通知）。
+		afterDTO.MutationSeq = NextInstanceMutationSeq()
 		return nil
 	}); err != nil {
 		return nil, err

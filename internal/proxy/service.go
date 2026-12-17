@@ -115,6 +115,7 @@ type ProxyApplyState struct {
 type applyWarningsEntry struct {
 	warnings []reconcile.StepWarning
 	at       string
+	seq      uint64
 }
 
 // ServiceConfig 配置 proxy 模块服务。
@@ -173,9 +174,9 @@ type Service struct {
 	instLocksMu sync.Mutex
 	instLocks   map[string]*sync.Mutex
 
-	applyWarningsMu  sync.RWMutex
-	applyWarnings    map[string]applyWarningsEntry
-	applyWarningsGen map[string]uint64
+	applyWarningsMu          sync.RWMutex
+	applyWarnings            map[string]applyWarningsEntry
+	applyWarningsClearedUpTo map[string]uint64
 
 	pendingCleanupMu sync.Mutex
 
@@ -222,30 +223,31 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		notifier = notify.NewAuditLogNotifier(cfg.Audit, logger)
 	}
 	return &Service{
-		app:                 cfg.App,
-		masterKey:           cfg.MasterKey,
-		netMgr:              cfg.NetMgr,
-		redactKey:           DeriveRedactHMACKey(cfg.MasterKey),
-		secrets:             cfg.Secrets,
-		audit:               cfg.Audit,
-		instances:           cfg.MihomoInstances,
-		mihomoConfig:        cfg.MihomoConfig,
-		runtimeConsole:      cfg.RuntimeConsole,
-		deviceLookup:        cfg.DeviceLookup,
-		notifier:            notifier,
-		fetcher:             fetcher,
-		placeholderKeywords: append([]string(nil), cfg.PlaceholderKeywords...),
-		logger:              logger,
-		planTTL:             planTTL,
-		now:                 nowFn,
-		console:             newConsoleState(cfg.UserLookup, nowFn),
-		subLimit:            newSubFailRateLimiter(subRateLimiterMaxKeys),
-		subLocalWarn:        netx.NewPeerWarnDeduper(subLocalWarnWindow, subLocalWarnMaxKeys),
-		subCache:            newDeviceSubCache(deviceSubCacheMaxEntries, deviceSubCacheMaxBytes),
-		instLocks:           make(map[string]*sync.Mutex),
-		applyWarnings:       make(map[string]applyWarningsEntry),
-		dirtyInst:           make(map[string]bool),
-		cleanKnown:          make(map[string]bool),
+		app:                      cfg.App,
+		masterKey:                cfg.MasterKey,
+		netMgr:                   cfg.NetMgr,
+		redactKey:                DeriveRedactHMACKey(cfg.MasterKey),
+		secrets:                  cfg.Secrets,
+		audit:                    cfg.Audit,
+		instances:                cfg.MihomoInstances,
+		mihomoConfig:             cfg.MihomoConfig,
+		runtimeConsole:           cfg.RuntimeConsole,
+		deviceLookup:             cfg.DeviceLookup,
+		notifier:                 notifier,
+		fetcher:                  fetcher,
+		placeholderKeywords:      append([]string(nil), cfg.PlaceholderKeywords...),
+		logger:                   logger,
+		planTTL:                  planTTL,
+		now:                      nowFn,
+		console:                  newConsoleState(cfg.UserLookup, nowFn),
+		subLimit:                 newSubFailRateLimiter(subRateLimiterMaxKeys),
+		subLocalWarn:             netx.NewPeerWarnDeduper(subLocalWarnWindow, subLocalWarnMaxKeys),
+		subCache:                 newDeviceSubCache(deviceSubCacheMaxEntries, deviceSubCacheMaxBytes),
+		instLocks:                make(map[string]*sync.Mutex),
+		applyWarnings:            make(map[string]applyWarningsEntry),
+		applyWarningsClearedUpTo: make(map[string]uint64),
+		dirtyInst:                make(map[string]bool),
+		cleanKnown:               make(map[string]bool),
 		plans: planstore.New(planstore.Config[*pendingProxyPlan]{
 			TTL:           planTTL,
 			MaxEntries:    maxPlanEntries,
@@ -437,9 +439,10 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 	}
 
 	var (
-		prevMode       string
-		oldDeployedRef string
-		instName       = inst.Name
+		prevMode        string
+		oldDeployedRef  string
+		modeOffResetSeq uint64
+		instName        = inst.Name
 	)
 	if txErr := s.app.RunInTransaction(func(txApp core.App) error {
 		txInst, iErr := s.getInstanceInTx(ctx, txApp, inst.ID)
@@ -484,6 +487,7 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 					st.LastApplyWarningsAt = ""
 					rec.Set("last_apply_state", st)
 				}
+				modeOffResetSeq = mihomo.NextInstanceMutationSeq()
 			}
 			return true, nil
 		})
@@ -494,7 +498,7 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 	}
 
 	if mode == ProxyModeOff {
-		s.clearMemoryApplyWarnings(inst.ID)
+		s.clearMemoryApplyWarningsUpTo(inst.ID, modeOffResetSeq)
 		if oldDeployedRef != "" && s.secrets != nil {
 			_ = s.secrets.Delete(ctx, actor, ip, oldDeployedRef)
 		}
@@ -774,7 +778,7 @@ func (s *Service) cleanupInstanceData(ctx context.Context, id, trigger string) e
 	}
 
 	s.plans.DeleteScope(id)
-	s.clearMemoryApplyWarnings(id)
+	s.clearMemoryApplyWarningsUpTo(id, mihomo.NextInstanceMutationSeq())
 	s.invalidateDeviceSubCacheForInstance(id)
 	s.clearInstanceDirty(id)
 

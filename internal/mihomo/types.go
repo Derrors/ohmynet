@@ -12,8 +12,17 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+var instanceMutationSeqCounter atomic.Uint64
+
+// NextInstanceMutationSeq 返回进程内单调递增的实例写事务逻辑序号，
+// 供实例更新事务与下游内存告警回退在事务边界严格偏序对齐（事务内仅原子递增，不修改任何内存映射）。
+func NextInstanceMutationSeq() uint64 {
+	return instanceMutationSeqCounter.Add(1)
+}
 
 const (
 	// ModuleName 为 mihomo 模块名称（用于审计与密钥库调用方标记）。
@@ -68,6 +77,8 @@ type InstanceDTO struct {
 	SampleIntervalMS         int    `json:"sample_interval_ms"`
 	Created                  string `json:"created"`
 	Updated                  string `json:"updated"`
+	// MutationSeq 记录产生本快照的 SQLite 写事务单调序号（仅内部后置钩子使用，不序列化到 API JSON）。
+	MutationSeq uint64 `json:"-"`
 }
 
 // OptionalString 区分 JSON 字段「未传（保留原值）」「显式传 null 或空串（清空）」与「显式传非空串（更新）」（M6）。

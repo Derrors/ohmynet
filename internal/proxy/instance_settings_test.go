@@ -1860,3 +1860,164 @@ func TestRecordApplyWarningsEmptyClearsRespectBaseline(t *testing.T) {
 		t.Fatalf("matching baseline clear should remove DB warning: st=%+v err=%v", st3, err)
 	}
 }
+
+func TestLateResetNotificationDoesNotClearNewerMemoryApplyWarning(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("late_path_change_notification_preserves_new_path_memory_warning", func(t *testing.T) {
+		h, mihomoSvc := setupInstanceSettingsTest(t)
+		importAndEnableFull(t, h)
+
+		instOrig, err := mihomoSvc.GetInstance(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newPath := filepath.Join(filepath.Dir(h.configPath), "config-late-b.yaml")
+		if err := os.WriteFile(newPath, []byte(instanceSettingsTestBaseYAML), 0o640); err != nil {
+			t.Fatal(err)
+		}
+
+		// 暂停 TX1（改路径 A->B）在事务提交之后、进入 OnMihomoInstanceUpdated 之前。
+		tx1Committed := make(chan struct{})
+		releaseTX1 := make(chan struct{})
+		var paused atomic.Bool
+		h.app.OnRecordAfterUpdateSuccess(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+			if e.Record != nil && e.Record.Id == h.instanceID && paused.CompareAndSwap(false, true) {
+				close(tx1Committed)
+				<-releaseTX1
+			}
+			return e.Next()
+		})
+
+		tx1Done := make(chan error, 1)
+		go func() {
+			_, uErr := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+				Name:       instOrig.Name,
+				ConfigPath: mihomo.StringOpt(newPath),
+			})
+			tx1Done <- uErr
+		}()
+
+		select {
+		case <-tx1Committed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for TX1 path change commit")
+		}
+
+		// TX1 提交后、迟到通知尚未执行前，新路径 B 上应用落库失败产生新的内存回退告警。
+		var blockSave atomic.Bool
+		blockSave.Store(true)
+		h.app.OnRecordUpdate(collections.CollectionProxyInstanceSettings).BindFunc(func(e *core.RecordEvent) error {
+			if blockSave.Load() {
+				return errors.New("simulated transient db error on path B")
+			}
+			return e.Next()
+		})
+		newWarnB := []reconcile.StepWarning{{Code: "mihomo.proxy_apply_state_save_failed", Params: map[string]any{"error": "path-B-warning"}}}
+		_ = h.svc.RecordApplyWarnings(ctx, h.instanceID, newWarnB, proxy.ApplyWarningsBaseline{
+			CheckPaths: true,
+			ConfigPath: newPath,
+			ReloadPath: instOrig.ReloadPath,
+		})
+		blockSave.Store(false)
+
+		stBeforeRelease, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+		if err != nil || len(stBeforeRelease.LastApplyWarnings) != 1 {
+			close(releaseTX1)
+			t.Fatalf("expected new path-B memory warning before releasing TX1, got st=%+v err=%v", stBeforeRelease, err)
+		}
+
+		// 放行 TX1 迟到的 OnMihomoInstanceUpdated：其复位序号早于 newWarnB，绝不得误清新告警。
+		close(releaseTX1)
+		if err := <-tx1Done; err != nil {
+			t.Fatalf("TX1 UpdateInstance(config_path): %v", err)
+		}
+
+		stAfter, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stAfter.LastApplyWarnings) != 1 || stAfter.LastApplyWarnings[0].Params["error"] != "path-B-warning" {
+			t.Fatalf("late path-change notification wrongly cleared newer path-B memory warning: got %+v", stAfter.LastApplyWarnings)
+		}
+	})
+
+	t.Run("late_manage_disable_notification_preserves_reenabled_memory_warning", func(t *testing.T) {
+		h, mihomoSvc := setupInstanceSettingsTest(t)
+		importAndEnableFull(t, h)
+
+		instOrig, err := mihomoSvc.GetInstance(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		tx1Committed := make(chan struct{})
+		releaseTX1 := make(chan struct{})
+		var paused atomic.Bool
+		h.app.OnRecordAfterUpdateSuccess(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+			if e.Record != nil && e.Record.Id == h.instanceID && paused.CompareAndSwap(false, true) {
+				close(tx1Committed)
+				<-releaseTX1
+			}
+			return e.Next()
+		})
+
+		manageOff := false
+		tx1Done := make(chan error, 1)
+		go func() {
+			_, uErr := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+				Name:         instOrig.Name,
+				ManageConfig: &manageOff,
+			})
+			tx1Done <- uErr
+		}()
+
+		select {
+		case <-tx1Committed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for TX1 manage_config=false commit")
+		}
+
+		// TX2 立即重新开启 manage_config=true，随后新状态下应用落库失败写入新的内存告警。
+		manageOn := true
+		if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+			Name:         instOrig.Name,
+			ManageConfig: &manageOn,
+		}); err != nil {
+			close(releaseTX1)
+			t.Fatalf("TX2 UpdateInstance(manage_config=true): %v", err)
+		}
+
+		var blockSave atomic.Bool
+		blockSave.Store(true)
+		h.app.OnRecordUpdate(collections.CollectionProxyInstanceSettings).BindFunc(func(e *core.RecordEvent) error {
+			if blockSave.Load() {
+				return errors.New("simulated transient db error after re-enable")
+			}
+			return e.Next()
+		})
+		newWarn := []reconcile.StepWarning{{Code: "mihomo.proxy_apply_state_save_failed", Params: map[string]any{"error": "reenabled-warning"}}}
+		_ = h.svc.RecordApplyWarnings(ctx, h.instanceID, newWarn)
+		blockSave.Store(false)
+
+		stBeforeRelease, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+		if err != nil || len(stBeforeRelease.LastApplyWarnings) != 1 {
+			close(releaseTX1)
+			t.Fatalf("expected re-enabled memory warning before releasing TX1, got st=%+v err=%v", stBeforeRelease, err)
+		}
+
+		// 放行迟到的 TX1（manage_config=false）通知：绝不得误清 TX2 重开后产生的新内存告警。
+		close(releaseTX1)
+		if err := <-tx1Done; err != nil {
+			t.Fatalf("TX1 UpdateInstance(manage_config=false): %v", err)
+		}
+
+		stAfter, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stAfter.LastApplyWarnings) != 1 || stAfter.LastApplyWarnings[0].Params["error"] != "reenabled-warning" {
+			t.Fatalf("late manage_config=false notification wrongly cleared newer re-enabled memory warning: got %+v", stAfter.LastApplyWarnings)
+		}
+	})
+}

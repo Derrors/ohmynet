@@ -109,47 +109,35 @@ func (s *Service) getMemoryApplyWarnings(instanceID string) ([]reconcile.StepWar
 	return cloneStepWarnings(ent.warnings), ent.at
 }
 
-func (s *Service) getMemoryApplyWarningsGen(instanceID string) uint64 {
-	s.applyWarningsMu.RLock()
-	defer s.applyWarningsMu.RUnlock()
-	return s.applyWarningsGen[strings.TrimSpace(instanceID)]
-}
-
-func (s *Service) clearMemoryApplyWarnings(instanceID string) {
+func (s *Service) clearMemoryApplyWarningsUpTo(instanceID string, upToSeq uint64) {
 	id := strings.TrimSpace(instanceID)
-	if id == "" {
+	if id == "" || upToSeq == 0 {
 		return
 	}
 	s.applyWarningsMu.Lock()
 	defer s.applyWarningsMu.Unlock()
-	if s.applyWarningsGen == nil {
-		s.applyWarningsGen = make(map[string]uint64)
+	if s.applyWarningsClearedUpTo == nil {
+		s.applyWarningsClearedUpTo = make(map[string]uint64)
 	}
-	s.applyWarningsGen[id]++
-	delete(s.applyWarnings, id)
+	if upToSeq > s.applyWarningsClearedUpTo[id] {
+		s.applyWarningsClearedUpTo[id] = upToSeq
+	}
+	if cur, ok := s.applyWarnings[id]; ok && cur.seq <= upToSeq {
+		delete(s.applyWarnings, id)
+	}
 }
 
-func (s *Service) clearMemoryApplyWarningsIfGen(instanceID string, expectedGen uint64) {
+func (s *Service) setMemoryApplyWarnings(instanceID string, seq uint64, warnings []reconcile.StepWarning, at string) {
 	id := strings.TrimSpace(instanceID)
-	if id == "" {
+	if id == "" || seq == 0 {
 		return
 	}
 	s.applyWarningsMu.Lock()
 	defer s.applyWarningsMu.Unlock()
-	if s.applyWarningsGen[id] != expectedGen {
+	if seq <= s.applyWarningsClearedUpTo[id] {
 		return
 	}
-	delete(s.applyWarnings, id)
-}
-
-func (s *Service) setMemoryApplyWarningsIfGen(instanceID string, expectedGen uint64, warnings []reconcile.StepWarning, at string) {
-	id := strings.TrimSpace(instanceID)
-	if id == "" {
-		return
-	}
-	s.applyWarningsMu.Lock()
-	defer s.applyWarningsMu.Unlock()
-	if s.applyWarningsGen[id] != expectedGen {
+	if cur, ok := s.applyWarnings[id]; ok && seq < cur.seq {
 		return
 	}
 	if s.applyWarnings == nil {
@@ -162,6 +150,7 @@ func (s *Service) setMemoryApplyWarningsIfGen(instanceID string, expectedGen uin
 	s.applyWarnings[id] = applyWarningsEntry{
 		warnings: cloneStepWarnings(warnings),
 		at:       at,
+		seq:      seq,
 	}
 }
 
@@ -379,8 +368,8 @@ func (s *Service) RecordApplyWarnings(ctx context.Context, instanceID string, wa
 	}
 	cleaned := cloneStepWarnings(warnings)
 	if len(cleaned) == 0 {
-		startGen := s.getMemoryApplyWarningsGen(id)
 		baselineRejected := false
+		var opSeq uint64
 		err := s.app.RunInTransaction(func(txApp core.App) error {
 			if base.CheckPaths || base.RequireFullMode {
 				txInst, iErr := s.getInstanceInTx(ctx, txApp, id)
@@ -420,25 +409,28 @@ func (s *Service) RecordApplyWarnings(ctx context.Context, instanceID string, wa
 			if uErr == nil && !found && base.RequireFullMode {
 				baselineRejected = true
 			}
+			if uErr == nil && !baselineRejected {
+				opSeq = mihomo.NextInstanceMutationSeq()
+			}
 			return uErr
 		})
 		if baselineRejected {
 			return nil
 		}
 		if err == nil {
-			s.clearMemoryApplyWarningsIfGen(id, startGen)
+			s.clearMemoryApplyWarningsUpTo(id, opSeq)
 		}
 		return err
 	}
 
 	nowStr := s.now().UTC().Format(time.RFC3339)
-	startGen := s.getMemoryApplyWarningsGen(id)
 	if s.beforeRecordApplyWarningsTxHook != nil {
 		s.beforeRecordApplyWarningsTxHook(id)
 	}
 
 	baselineRejected := false
 	baselineVerified := false
+	var opSeq uint64
 	txErr := s.app.RunInTransaction(func(txApp core.App) error {
 		txInst, iErr := s.getInstanceInTx(ctx, txApp, id)
 		if iErr != nil {
@@ -465,6 +457,7 @@ func (s *Service) RecordApplyWarnings(ctx context.Context, instanceID string, wa
 				return false, nil
 			}
 			baselineVerified = true
+			opSeq = mihomo.NextInstanceMutationSeq()
 			st := cur.LastApplyState
 			st.LastApplyWarnings = cleaned
 			st.LastApplyWarningsAt = nowStr
@@ -478,11 +471,11 @@ func (s *Service) RecordApplyWarnings(ctx context.Context, instanceID string, wa
 	}
 	if txErr != nil {
 		if baselineVerified {
-			s.setMemoryApplyWarningsIfGen(id, startGen, cleaned, nowStr)
+			s.setMemoryApplyWarnings(id, opSeq, cleaned, nowStr)
 		}
 		return txErr
 	}
-	s.clearMemoryApplyWarningsIfGen(id, startGen)
+	s.clearMemoryApplyWarningsUpTo(id, opSeq)
 	return nil
 }
 
@@ -597,7 +590,11 @@ func (s *Service) OnMihomoInstanceUpdated(before, after mihomo.InstanceDTO) {
 		strings.TrimSpace(before.ReloadPath) != strings.TrimSpace(after.ReloadPath)
 	manageDisabled := !after.ManageConfig
 	if configPathChanged || manageDisabled {
-		s.clearMemoryApplyWarnings(id)
+		upToSeq := after.MutationSeq
+		if upToSeq == 0 {
+			upToSeq = mihomo.NextInstanceMutationSeq()
+		}
+		s.clearMemoryApplyWarningsUpTo(id, upToSeq)
 	}
 	if !configPathChanged || s.secrets == nil {
 		return
