@@ -234,12 +234,13 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 	}
 }
 
-// CheckManualProxyConflict 检查同一 frp_server 上是否已有手动代理或其他所有者代理使用了相同 custom_domain（覆盖期望状态与已发布 applied 状态）。
-func (s *Service) CheckManualProxyConflict(serverID, hostname, owner string) (*OwnerConflictError, error) {
+// CheckManualProxyConflict 检查同一 frp_server 上是否已有手动代理或其他所有者代理使用了相同代理名称或相同 custom_domain（覆盖期望状态与已发布 applied 状态）。
+func (s *Service) CheckManualProxyConflict(serverID, proxyName, hostname, owner string) (*OwnerConflictError, error) {
 	srvID := strings.TrimSpace(serverID)
-	wantDomain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
+	wantName := strings.TrimSpace(proxyName)
+	wantDomain := strings.TrimRight(strings.ToLower(strings.TrimSpace(hostname)), ".")
 	cleanOwner := strings.TrimSpace(owner)
-	if srvID == "" || wantDomain == "" {
+	if srvID == "" || (wantName == "" && wantDomain == "") {
 		return nil, nil
 	}
 	proxies, err := s.listProxyRecords(srvID)
@@ -251,35 +252,50 @@ func (s *Service) CheckManualProxyConflict(serverID, hostname, owner string) (*O
 		if existingOwner == cleanOwner {
 			continue
 		}
-		conflict := false
+		nameConflict := false
+		domainConflict := false
 		if !p.GetBool("pending_delete") {
-			domains := lowerNonEmpty(decodeStringSlice(p, "custom_domains"))
-			if slices.Contains(domains, wantDomain) {
-				conflict = true
+			if wantName != "" && strings.TrimSpace(p.GetString("name")) == wantName {
+				nameConflict = true
+			}
+			if wantDomain != "" {
+				domains := lowerNonEmpty(decodeStringSlice(p, "custom_domains"))
+				if slices.Contains(domains, wantDomain) {
+					domainConflict = true
+				}
 			}
 		}
-		if !conflict {
+		if !nameConflict && !domainConflict {
 			ap, decErr := decodeAppliedProxy(p)
 			if decErr != nil {
 				return nil, decErr
 			}
 			if ap != nil {
-				appliedDomains := lowerNonEmpty(ap.CustomDomains)
-				if slices.Contains(appliedDomains, wantDomain) {
-					conflict = true
+				if wantName != "" && strings.TrimSpace(ap.Name) == wantName {
+					nameConflict = true
+				}
+				if wantDomain != "" {
+					appliedDomains := lowerNonEmpty(ap.CustomDomains)
+					if slices.Contains(appliedDomains, wantDomain) {
+						domainConflict = true
+					}
 				}
 			}
 		}
-		if conflict {
+		if nameConflict || domainConflict {
 			ownerDesc := "manual frp proxy"
 			if existingOwner != "" {
 				ownerDesc = fmt.Sprintf("owner %q", existingOwner)
+			}
+			detail := fmt.Sprintf("frp proxy custom_domain %q on server %s conflicts with existing %s %q (id=%s)", wantDomain, srvID, ownerDesc, p.GetString("name"), p.Id)
+			if nameConflict {
+				detail = fmt.Sprintf("frp proxy name %q on server %s conflicts with existing %s %q (id=%s)", wantName, srvID, ownerDesc, p.GetString("name"), p.Id)
 			}
 			return &OwnerConflictError{
 				ConflictID:    p.Id,
 				ConflictOwner: existingOwner,
 				Resource:      "frp_proxy",
-				Detail:        fmt.Sprintf("frp proxy custom_domain %q on server %s conflicts with existing %s %q (id=%s)", wantDomain, srvID, ownerDesc, p.GetString("name"), p.Id),
+				Detail:        detail,
 			}, nil
 		}
 	}
@@ -354,7 +370,7 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 		return nil, fmt.Errorf("%w: server %s is not published or is pending deletion", ErrServerUnavailable, srv.Id)
 	}
 	for _, d := range spec.CustomDomains {
-		if conflict, cErr := s.CheckManualProxyConflict(srv.Id, d, cleanOwner); cErr != nil {
+		if conflict, cErr := s.CheckManualProxyConflict(srv.Id, spec.Name, d, cleanOwner); cErr != nil {
 			unlock()
 			return nil, cErr
 		} else if conflict != nil {

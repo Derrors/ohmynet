@@ -241,7 +241,7 @@ type PortMappingManager interface {
 type TunnelManager interface {
 	GetPublishedServer(ctx context.Context, id string) (*tunnel.PublishedServerView, error)
 	IsServerRunning(serverID string) bool
-	CheckManualProxyConflict(serverID, hostname, owner string) (*tunnel.OwnerConflictError, error)
+	CheckManualProxyConflict(serverID, proxyName, hostname, owner string) (*tunnel.OwnerConflictError, error)
 	ListOwned(ctx context.Context, owner string) ([]tunnel.ProxyDTO, error)
 	ListAllOwnedByPrefix(ctx context.Context, prefix string) ([]tunnel.ProxyDTO, error)
 }

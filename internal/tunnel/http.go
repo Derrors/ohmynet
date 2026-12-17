@@ -489,7 +489,14 @@ type tunnelScopePayload struct {
 // parseTunnelScopeRequest 严格解析 preview/discard 请求的 server_id 范围：
 // 请求体非空时必须为合法 JSON（禁止类型错误、未知字段与尾随数据），且若 query 与 body 同时指定 server_id 但不一致则返回 400。
 func parseTunnelScopeRequest(e *core.RequestEvent) (string, error) {
-	queryID := strings.TrimSpace(e.Request.URL.Query().Get("server_id"))
+	qVals := e.Request.URL.Query()["server_id"]
+	if len(qVals) > 1 {
+		return "", fmt.Errorf("%w: duplicate server_id query parameter", ErrInvalidInput)
+	}
+	queryID := ""
+	if len(qVals) == 1 {
+		queryID = strings.TrimSpace(qVals[0])
+	}
 	var bodyID string
 	if e.Request.Body != nil {
 		const maxScopeBodyBytes = 64 * 1024
@@ -501,6 +508,9 @@ func parseTunnelScopeRequest(e *core.RequestEvent) (string, error) {
 			return "", fmt.Errorf("%w: request body too large", ErrInvalidInput)
 		}
 		if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 {
+			if trimmed[0] != '{' {
+				return "", fmt.Errorf("%w: JSON request body must be an object", ErrInvalidInput)
+			}
 			var in tunnelScopePayload
 			dec := json.NewDecoder(bytes.NewReader(trimmed))
 			dec.DisallowUnknownFields()

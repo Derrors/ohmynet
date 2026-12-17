@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -100,6 +101,13 @@ func (s *Service) ListServerStatuses(_ context.Context) ([]ServerStatusSummary, 
 
 	out := make([]ServerStatusSummary, 0, len(srvs))
 	for _, srv := range srvs {
+		ap, decErr := decodeAppliedServer(srv)
+		if decErr != nil {
+			return nil, decErr
+		}
+		if ap == nil {
+			continue
+		}
 		state := strings.TrimSpace(srv.GetString("status"))
 		if state == "" {
 			state = string(frpengine.ServerStateStopped)
@@ -114,25 +122,21 @@ func (s *Service) ListServerStatuses(_ context.Context) ([]ServerStatusSummary, 
 		} else if upd := srv.GetDateTime("updated").Time(); !upd.IsZero() {
 			changedAt = upd.UTC().Format(time.RFC3339)
 		}
-		name := srv.GetString("name")
-		enabled := false
-		ap, decErr := decodeAppliedServer(srv)
-		if decErr != nil {
-			return nil, decErr
-		}
-		if ap != nil {
-			name = ap.Name
-			enabled = ap.Enabled
-		}
 		out = append(out, ServerStatusSummary{
 			ID:                srv.Id,
-			Name:              name,
-			Enabled:           enabled,
+			Name:              ap.Name,
+			Enabled:           ap.Enabled,
 			State:             state,
 			LastError:         lastErr,
 			LastStateChangeAt: changedAt,
 		})
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out, nil
 }
 
@@ -271,7 +275,13 @@ func (s *Service) OnAgentFRPSConfigApplied(ctx context.Context, agentID string) 
 			updatedApplied.Transport.TLS.Enable = &tlsOn
 			updatedApplied.Transport.TLS.ServerName = spec.FRPSServerName
 			updatedApplied = normalizeAppliedServer(updatedApplied)
-			cols["applied"] = canonicalJSONString(updatedApplied)
+			encodedApplied, encErr := encodeAppliedJSON(updatedApplied)
+			if encErr != nil {
+				s.logger.Warn("encode synced frp_server applied config failed", "server_id", fresh.Id, "agent_id", cleanID, "error", encErr)
+				unlock()
+				continue
+			}
+			cols["applied"] = encodedApplied
 			if addrChanged {
 				cols["resolved_ips"] = "[]"
 				cols["resolved_at"] = ""

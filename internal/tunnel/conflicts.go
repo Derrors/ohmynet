@@ -222,7 +222,7 @@ func bindAddrsOverlap(a, b string) bool {
 func lowerNonEmpty(values []string) []string {
 	out := make([]string, 0, len(values))
 	for _, v := range values {
-		if v = strings.ToLower(strings.TrimSpace(v)); v != "" {
+		if v = strings.TrimRight(strings.ToLower(strings.TrimSpace(v)), "."); v != "" {
 			out = append(out, v)
 		}
 	}

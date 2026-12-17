@@ -145,6 +145,7 @@ type Service struct {
 	beforeManualApplyLockHook   func(serverID string)
 	afterManualApplyDBHook      func(serverID string)
 	beforeManualApplyReloadHook func(serverID string) error
+	beforeManualRevertHook      func(serverID string) error
 	beforeOwnedUpsertLockHook   func(serverID string)
 }
 
@@ -258,6 +259,16 @@ func (s *Service) releaseManualPublish(planID string) []string {
 	s.pendingAgentSync = nil
 	sort.Strings(agentIDs)
 	return agentIDs
+}
+
+func (s *Service) ensureNoManualPublishActive() error {
+	s.publishMu.Lock()
+	activePlan := s.activeManualPlanID
+	s.publishMu.Unlock()
+	if activePlan != "" {
+		return fmt.Errorf("%w: another frp publish plan is currently in progress", ErrConflict)
+	}
+	return nil
 }
 
 func (s *Service) ensureServerNotPublishing(serverID string) error {

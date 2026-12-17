@@ -22,6 +22,17 @@ type renamePair struct {
 	targetName string
 }
 
+func twoPhaseRenameServersTx(txApp core.App, pairs []renamePair) error {
+	for _, item := range pairs {
+		if item.record != nil && strings.TrimSpace(item.record.GetString("name")) != item.targetName {
+			if err := updateServerColsTx(txApp, item.record.Id, map[string]any{"name": tempRestoreNamePrefix + item.record.Id}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func twoPhaseRenameProxiesTx(txApp core.App, pairs []renamePair) error {
 	for _, item := range pairs {
 		if item.record != nil && strings.TrimSpace(item.record.GetString("name")) != item.targetName {
@@ -228,27 +239,93 @@ func (s *Service) DiscardPendingChanges(ctx context.Context, actor, ip, serverID
 		return out, nil
 	}
 
-	// 2. 在单个数据库事务中原子提交全部服务器的放弃操作。
+	// 2. 在单个数据库事务中原子提交全部服务器的放弃操作：
+	//    先删除所有未发布服务器（释放其占用的服务器名），再核对范围外服务器名冲突并对需恢复的已发布服务器执行两阶段改名，
+	//    最后恢复每台服务器的代理与访问者，避免服务器互换改名或新建草稿重用原名触发唯一索引 500 错误。
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
+		deletedServerIDs := make(map[string]bool)
+		restoringServerIDs := make(map[string]bool)
+
+		// 阶段 1：优先删除全部未发布服务器及其子资源。
 		for _, sp := range plans {
-			if sp.deleteServer {
-				for _, v := range sp.allVisitors {
-					if err := txApp.Delete(v); err != nil {
-						return fmt.Errorf("discard unpublished visitor %s: %w", v.Id, err)
-					}
-					out.DeletedItems++
-				}
-				for _, p := range sp.allProxies {
-					if err := txApp.Delete(p); err != nil {
-						return fmt.Errorf("discard unpublished proxy %s: %w", p.Id, err)
-					}
-					out.DeletedItems++
-				}
-				if err := txApp.Delete(sp.srv); err != nil {
-					return fmt.Errorf("discard unpublished server %s: %w", sp.srv.Id, err)
+			if !sp.deleteServer {
+				continue
+			}
+			for _, v := range sp.allVisitors {
+				if err := txApp.Delete(v); err != nil {
+					return fmt.Errorf("discard unpublished visitor %s: %w", v.Id, err)
 				}
 				out.DeletedItems++
-				out.DiscardedServers++
+			}
+			for _, p := range sp.allProxies {
+				if err := txApp.Delete(p); err != nil {
+					return fmt.Errorf("discard unpublished proxy %s: %w", p.Id, err)
+				}
+				out.DeletedItems++
+			}
+			if err := txApp.Delete(sp.srv); err != nil {
+				return fmt.Errorf("discard unpublished server %s: %w", sp.srv.Id, err)
+			}
+			deletedServerIDs[sp.srv.Id] = true
+			out.DeletedItems++
+			out.DiscardedServers++
+		}
+
+		// 阶段 2：校验范围外是否存在服务器名冲突（单服务器放弃时，原名可能被另一台范围外草稿服务器占用 -> 返回 409 ErrConflict）。
+		serverPairs := make([]renamePair, 0, len(plans))
+		for _, sp := range plans {
+			if sp.deleteServer || !sp.srvChanged {
+				continue
+			}
+			restoringServerIDs[sp.srv.Id] = true
+			serverPairs = append(serverPairs, renamePair{record: sp.srv, targetName: sp.appliedSrv.Name})
+		}
+		if len(serverPairs) > 0 {
+			srvCol, err := txApp.FindCollectionByNameOrId(collections.CollectionFRPServers)
+			if err != nil {
+				return err
+			}
+			var allRemaining []*core.Record
+			if err := txApp.RecordQuery(srvCol).All(&allRemaining); err != nil {
+				return err
+			}
+			occupiedByOutside := make(map[string]string, len(allRemaining))
+			for _, r := range allRemaining {
+				if deletedServerIDs[r.Id] || restoringServerIDs[r.Id] {
+					continue
+				}
+				occupiedByOutside[strings.ToLower(strings.TrimSpace(r.GetString("name")))] = r.GetString("name")
+			}
+			for _, sp := range plans {
+				if sp.deleteServer || !sp.srvChanged {
+					continue
+				}
+				targetLower := strings.ToLower(strings.TrimSpace(sp.appliedSrv.Name))
+				if conflictName, taken := occupiedByOutside[targetLower]; taken {
+					return fmt.Errorf("%w: cannot restore frp server name %q because it is currently used by another server %q", ErrConflict, sp.appliedSrv.Name, conflictName)
+				}
+			}
+		}
+
+		// 阶段 3：两阶段重命名并恢复所有需还原的已发布服务器配置。
+		if err := twoPhaseRenameServersTx(txApp, serverPairs); err != nil {
+			return fmt.Errorf("two-phase rename servers: %w", err)
+		}
+		for _, sp := range plans {
+			if sp.deleteServer || !sp.srvChanged {
+				continue
+			}
+			cols := serverConfigCols(appliedServerToInput(*sp.appliedSrv), sp.appliedSrv.Enabled, sp.appliedSrv.AutoStart, false)
+			cols["pending_delete"] = false
+			if err := updateServerColsTx(txApp, sp.srv.Id, cols); err != nil {
+				return fmt.Errorf("restore server %s: %w", sp.srv.Id, err)
+			}
+			out.RestoredItems++
+		}
+
+		// 阶段 4：删除未发布代理/访问者，并对已发布代理/访问者执行两阶段重命名与恢复。
+		for _, sp := range plans {
+			if sp.deleteServer {
 				continue
 			}
 
@@ -263,15 +340,6 @@ func (s *Service) DiscardPendingChanges(ctx context.Context, actor, ip, serverID
 					return fmt.Errorf("discard unpublished visitor %s: %w", v.Id, err)
 				}
 				out.DeletedItems++
-			}
-
-			if sp.srvChanged {
-				cols := serverConfigCols(appliedServerToInput(*sp.appliedSrv), sp.appliedSrv.Enabled, sp.appliedSrv.AutoStart, false)
-				cols["pending_delete"] = false
-				if err := updateServerColsTx(txApp, sp.srv.Id, cols); err != nil {
-					return fmt.Errorf("restore server %s: %w", sp.srv.Id, err)
-				}
-				out.RestoredItems++
 			}
 
 			proxyPairs := make([]renamePair, 0, len(sp.restoreProxies))

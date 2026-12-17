@@ -599,7 +599,19 @@ func (s *Service) RollbackServerFromSnapshot(ctx context.Context, actor, ip, ser
 		if err != nil {
 			return err
 		}
-		return s.validateServerDesiredState(ctx, txApp, reloadedSrv, reloadedProxies, reloadedVisitors, map[string]bool{srv.Id: true})
+		if err := s.validateServerDesiredState(ctx, txApp, reloadedSrv, reloadedProxies, reloadedVisitors, map[string]bool{srv.Id: true}); err != nil {
+			return err
+		}
+		// 与手动编辑访问者路径对齐：同步校验与全库其他服务器未发布草稿访问者的本地监听端口冲突。
+		for _, v := range reloadedVisitors {
+			if v.GetBool("pending_delete") {
+				continue
+			}
+			if err := checkVisitorConflicts(txApp, v); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return nil, err
 	}

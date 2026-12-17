@@ -57,9 +57,28 @@ func TestOwnedProxyReconcilerProtectionAndIdempotency(t *testing.T) {
 		t.Fatalf("ApplyPendingPlan: %v", err)
 	}
 
-	conflict, err := env.tunnelSvc.CheckManualProxyConflict(srv.ID, "manual.example.com", "exposure:e1")
+	conflict, err := env.tunnelSvc.CheckManualProxyConflict(srv.ID, "", "manual.example.com", "exposure:e1")
 	if err != nil || conflict == nil || conflict.ConflictID != manualProxy.ID {
 		t.Fatalf("expected conflict with manual proxy %s, got %+v err=%v", manualProxy.ID, conflict, err)
+	}
+	nameConflict, err := env.tunnelSvc.CheckManualProxyConflict(srv.ID, "manual-https", "unrelated.example.com", "exposure:e1")
+	if err != nil || nameConflict == nil || nameConflict.ConflictID != manualProxy.ID {
+		t.Fatalf("expected name conflict with manual proxy %s, got %+v err=%v", manualProxy.ID, nameConflict, err)
+	}
+	// 验证存储带尾点的自定义域名时同样能按规范化域名检出冲突。
+	dotProxy, err := env.tunnelSvc.CreateProxy(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ProxyInput{
+		Name:          "manual-trailing-dot",
+		ProxyType:     "https",
+		LocalIP:       "127.0.0.1",
+		LocalPort:     18444,
+		CustomDomains: []string{"dot.example.com."},
+	})
+	if err != nil {
+		t.Fatalf("CreateProxy trailing dot: %v", err)
+	}
+	dotConflict, err := env.tunnelSvc.CheckManualProxyConflict(srv.ID, "", "dot.example.com", "exposure:e1")
+	if err != nil || dotConflict == nil || dotConflict.ConflictID != dotProxy.ID {
+		t.Fatalf("expected conflict with trailing-dot manual proxy %s, got %+v err=%v", dotProxy.ID, dotConflict, err)
 	}
 	if _, err := env.tunnelSvc.UpsertOwnedProxy(ctx, "exposure:e1", srv.ID, tunnel.OwnedProxySpec{
 		Name:          "exp-e1-https",

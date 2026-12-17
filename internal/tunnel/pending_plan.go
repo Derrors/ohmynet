@@ -264,6 +264,9 @@ func (s *Service) validateServerDesiredState(ctx context.Context, dbApp core.App
 //   - 单服务器预览时，校验失败直接返回错误；
 //   - 全量预览时，若单台服务器校验失败，在对应 ServerPlanPreview.ValidationError 中报告，其余合法服务器仍可正常预览并生成可执行 Plan。
 func (s *Service) PreviewPendingChanges(ctx context.Context, actor, serverID string) (*TunnelPlanPreview, error) {
+	if err := s.ensureNoManualPublishActive(); err != nil {
+		return nil, err
+	}
 	scopeID := strings.TrimSpace(serverID)
 	var srvIDs []string
 	if scopeID != "" {
@@ -449,6 +452,9 @@ func (s *Service) PreviewPendingChanges(ctx context.Context, actor, serverID str
 		affectedIDs = append(affectedIDs, sid)
 	}
 
+	if err := s.ensureNoManualPublishActive(); err != nil {
+		return nil, err
+	}
 	if len(plan.Changes) == 0 {
 		return &TunnelPlanPreview{
 			PlanID:     planID,

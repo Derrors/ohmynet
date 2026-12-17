@@ -416,9 +416,13 @@ func TestPreviewAndDiscardRejectMalformedOrConflictingScopeInput(t *testing.T) {
 	}{
 		{"discard_wrong_type", "/api/tunnel/pending/discard", `{"server_id":123}`},
 		{"discard_not_json", "/api/tunnel/pending/discard", `not-json`},
+		{"discard_null_body", "/api/tunnel/pending/discard", `null`},
+		{"discard_duplicate_query_server_id", "/api/tunnel/pending/discard?server_id=" + srvA.ID + "&server_id=" + srvB.ID, ""},
 		{"discard_conflict_query_body", "/api/tunnel/pending/discard?server_id=" + srvA.ID, `{"server_id":"` + srvB.ID + `"}`},
 		{"preview_wrong_type", "/api/tunnel/plans/preview", `{"server_id":123}`},
 		{"preview_not_json", "/api/tunnel/plans/preview", `not-json`},
+		{"preview_null_body", "/api/tunnel/plans/preview", `null`},
+		{"preview_duplicate_query_server_id", "/api/tunnel/plans/preview?server_id=" + srvA.ID + "&server_id=" + srvB.ID, ""},
 		{"preview_conflict_query_body", "/api/tunnel/plans/preview?server_id=" + srvA.ID, `{"server_id":"` + srvB.ID + `"}`},
 	}
 
@@ -859,5 +863,89 @@ func TestCrossServerConcurrentPublishSerializedToPreventVisitorPortOverlap(t *te
 	}
 	if !errors.Is(planBPreviewErr, tunnel.ErrConflict) && !errors.Is(planBApplyErr, tunnel.ErrConflict) {
 		t.Fatalf("expected ErrConflict blocking concurrent cross-server publish/preview, got previewErr=%v applyErr=%v", planBPreviewErr, planBApplyErr)
+	}
+}
+
+// TestListServerStatusesSkipsUnpublishedDraftsAndSortsByPublishedName 验证 ListServerStatuses：
+//  1. 跳过从未发布（applied 为空）的草稿服务器，不向 netdiag/MCP 泄露草稿状态；
+//  2. 保留已发布但 ap.Enabled == false 的服务器；
+//  3. 按已发布名称 ap.Name 排序，不受未发布改名草稿干扰。
+func TestListServerStatusesSkipsUnpublishedDraftsAndSortsByPublishedName(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+	svc := setupLoopbackTunnelService(t, env, nil)
+
+	// 1. 未发布草稿服务器（永远不应出现在外部状态视图）。
+	_ = newTestTunnelServer(t, svc, "aaa-unpublished-draft", false)
+
+	// 2. 已发布禁用服务器 zzz-published，随后草稿改名为 000-draft-rename（排序仍须按已发布名 zzz-published）。
+	srvZ := newTestTunnelServer(t, svc, "zzz-published", false)
+	publishTunnelChanges(t, svc, srvZ.ID)
+	if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srvZ.ID, tunnel.ServerInput{
+		Name: "000-draft-rename", ServerAddr: "127.0.0.1", ServerPort: 7000, AuthMethod: "none",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. 已发布启用服务器 mmm-published。
+	srvM := newTestTunnelServer(t, svc, "mmm-published", true)
+	publishTunnelChanges(t, svc, srvM.ID)
+
+	statuses, err := svc.ListServerStatuses(ctx)
+	if err != nil {
+		t.Fatalf("ListServerStatuses: %v", err)
+	}
+	if len(statuses) != 2 {
+		t.Fatalf("expected only 2 published servers (skipping unpublished draft), got %d: %+v", len(statuses), statuses)
+	}
+	if statuses[0].Name != "mmm-published" || !statuses[0].Enabled {
+		t.Fatalf("expected statuses[0] to be published enabled mmm-published, got %+v", statuses[0])
+	}
+	if statuses[1].Name != "zzz-published" || statuses[1].Enabled {
+		t.Fatalf("expected statuses[1] to be published disabled zzz-published sorted by published name, got %+v", statuses[1])
+	}
+}
+
+// TestPreviewPendingChangesRejectedDuringInFlightPublish 验证在手动发布 DB 提交到热加载间隙内，
+// 单服务器与全量 PreviewPendingChanges 均返回 ErrConflict，绝不读取中间态并谎报 Noop: true。
+func TestPreviewPendingChangesRejectedDuringInFlightPublish(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+	svc := setupLoopbackTunnelService(t, env, nil)
+
+	srv := newTestTunnelServer(t, svc, "preview-gap-srv", false)
+	plan, err := svc.PreviewPendingChanges(ctx, "admin", srv.ID)
+	if err != nil {
+		t.Fatalf("PreviewPendingChanges: %v", err)
+	}
+
+	var singleErr, globalErr error
+	var singleNoop, globalNoop bool
+	svc.SetBeforeManualApplyReloadHookForTest(func(sid string) error {
+		if sid != srv.ID {
+			return nil
+		}
+		if p1, e1 := svc.PreviewPendingChanges(ctx, "admin", srv.ID); e1 != nil {
+			singleErr = e1
+		} else if p1 != nil {
+			singleNoop = p1.Noop
+		}
+		if p2, e2 := svc.PreviewPendingChanges(ctx, "admin", ""); e2 != nil {
+			globalErr = e2
+		} else if p2 != nil {
+			globalNoop = p2.Noop
+		}
+		return nil
+	})
+	defer svc.SetBeforeManualApplyReloadHookForTest(nil)
+
+	if _, err := svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", plan.PlanID); err != nil {
+		t.Fatalf("ApplyPendingPlan: %v", err)
+	}
+	if !errors.Is(singleErr, tunnel.ErrConflict) {
+		t.Fatalf("expected single-server PreviewPendingChanges during in-flight publish to return ErrConflict, got err=%v noop=%v", singleErr, singleNoop)
+	}
+	if !errors.Is(globalErr, tunnel.ErrConflict) {
+		t.Fatalf("expected global PreviewPendingChanges during in-flight publish to return ErrConflict, got err=%v noop=%v", globalErr, globalNoop)
 	}
 }

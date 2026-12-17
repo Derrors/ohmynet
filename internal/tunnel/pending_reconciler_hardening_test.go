@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -45,13 +46,25 @@ func TestHandleApplyPlanReturnsStructuredResultOnFailure(t *testing.T) {
 		t.Fatalf("PreviewPendingChanges: %v", err)
 	}
 
+	const (
+		applySecretPass  = "ApplySuperSecretPass987"
+		revertSecretPass = "RevertSuperSecretPass654"
+		pemSecretBody    = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCsecretKeyBody"
+	)
 	svc.SetBeforeManualApplyReloadHookForTest(func(serverID string) error {
 		if serverID == srv.ID {
-			return errors.New("simulated reload failure for structured response")
+			return errors.New("reload failed against https://ops:" + applySecretPass + "@198.51.100.99:8443/api with key -----BEGIN PRIVATE KEY-----\n" + pemSecretBody + "\n-----END PRIVATE KEY-----")
 		}
 		return nil
 	})
 	defer svc.SetBeforeManualApplyReloadHookForTest(nil)
+	svc.SetBeforeManualRevertHookForTest(func(serverID string) error {
+		if serverID == srv.ID {
+			return errors.New("revert failed against https://ops:" + revertSecretPass + "@198.51.100.99:8443/revert with key -----BEGIN PRIVATE KEY-----\n" + pemSecretBody + "\n-----END PRIVATE KEY-----")
+		}
+		return nil
+	})
+	defer svc.SetBeforeManualRevertHookForTest(nil)
 	router, err := apis.NewRouter(env.app)
 	if err != nil {
 		t.Fatal(err)
@@ -71,17 +84,42 @@ func TestHandleApplyPlanReturnsStructuredResultOnFailure(t *testing.T) {
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected HTTP 500 on apply failure, got %d: %s", rec.Code, rec.Body.String())
 	}
+	rawBody := rec.Body.String()
+	for _, sentinel := range []string{applySecretPass, revertSecretPass, pemSecretBody} {
+		if strings.Contains(rawBody, sentinel) {
+			t.Fatalf("HTTP 500 structured apply failure leaked secret sentinel %q: body=%s", sentinel, rawBody)
+		}
+	}
+
 	var body map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode response JSON: %v (raw=%s)", err, rec.Body.String())
+		t.Fatalf("decode response JSON: %v (raw=%s)", err, rawBody)
 	}
 	resMap, ok := body["result"].(map[string]any)
 	if !ok || resMap == nil {
-		t.Fatalf("expected structured result object in HTTP 500 response, got body=%s", rec.Body.String())
+		t.Fatalf("expected structured result object in HTTP 500 response, got body=%s", rawBody)
 	}
 	steps, ok := resMap["steps"].([]any)
 	if !ok || len(steps) != 1 {
 		t.Fatalf("expected 1 structured step in HTTP 500 result, got %#v", resMap["steps"])
+	}
+	step0, _ := steps[0].(map[string]any)
+	stepErr, _ := step0["error"].(string)
+	rollbackErr, _ := step0["rollback_error"].(string)
+	if stepErr == "" || !strings.Contains(stepErr, "«redacted:") {
+		t.Fatalf("expected redacted non-empty steps[0].error, got %q", stepErr)
+	}
+	if rollbackErr == "" || !strings.Contains(rollbackErr, "«redacted:") {
+		t.Fatalf("expected redacted non-empty steps[0].rollback_error, got %q", rollbackErr)
+	}
+	manualActions, ok := body["manual_actions"].([]any)
+	if !ok || len(manualActions) == 0 {
+		t.Fatalf("expected non-empty manual_actions in HTTP 500 response, got %#v", body["manual_actions"])
+	}
+	ma0, _ := manualActions[0].(map[string]any)
+	maReason, _ := ma0["reason"].(string)
+	if maReason == "" || !strings.Contains(maReason, "«redacted:") {
+		t.Fatalf("expected redacted non-empty manual_actions[0].reason, got %q", maReason)
 	}
 }
 
@@ -945,6 +983,366 @@ func TestManualApplyDetectsPendingDeleteDriftInFingerprint(t *testing.T) {
 	_, err = svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", prev.PlanID)
 	if !errors.Is(err, tunnel.ErrPlanDrifted) {
 		t.Fatalf("expected ErrPlanDrifted when pending_delete flipped after preview, got: %v", err)
+	}
+}
+
+// TestDiscardPendingChangesHandlesServerNameSwapReuseAndSingleScopeConflict 验证放弃待发布变更的服务器级名称恢复：
+//  1. 全局放弃支持两台已发布服务器草稿互换名称（两阶段改名，不报 500 唯一约束冲突）；
+//  2. 全局放弃支持已发布服务器改名后新建的未发布服务器占用原名（先删未发布服务器再恢复）；
+//  3. 单服务器放弃遇范围外另一台草稿服务器占用原名时返回 ErrConflict（HTTP 409）。
+func TestDiscardPendingChangesHandlesServerNameSwapReuseAndSingleScopeConflict(t *testing.T) {
+	t.Run("global_discard_handles_server_name_swap", func(t *testing.T) {
+		ctx := context.Background()
+		env := setupTunnelTestEnv(t)
+		svc := setupLoopbackTunnelService(t, env, nil)
+
+		srv1 := newTestTunnelServer(t, svc, "alpha-srv", false)
+		srv2 := newTestTunnelServer(t, svc, "beta-srv", false)
+		publishTunnelChanges(t, svc, "")
+
+		// 在草稿中互换两台已发布服务器的名称。
+		if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srv1.ID, tunnel.ServerInput{
+			Name: "tmp-swap-srv", ServerAddr: "127.0.0.1", ServerPort: 7000, AuthMethod: "none",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srv2.ID, tunnel.ServerInput{
+			Name: "alpha-srv", ServerAddr: "127.0.0.1", ServerPort: 7000, AuthMethod: "none",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srv1.ID, tunnel.ServerInput{
+			Name: "beta-srv", ServerAddr: "127.0.0.1", ServerPort: 7000, AuthMethod: "none",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := svc.DiscardPendingChanges(ctx, "admin", "127.0.0.1", ""); err != nil {
+			t.Fatalf("DiscardPendingChanges (server name swap): %v", err)
+		}
+		got1, err := svc.GetServer(ctx, srv1.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got2, err := svc.GetServer(ctx, srv2.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got1.Name != "alpha-srv" || got2.Name != "beta-srv" {
+			t.Fatalf("expected original names restored (alpha-srv, beta-srv), got (%q, %q)", got1.Name, got2.Name)
+		}
+	})
+
+	t.Run("global_discard_deletes_unpublished_reusing_original_name_first", func(t *testing.T) {
+		ctx := context.Background()
+		env := setupTunnelTestEnv(t)
+		svc := setupLoopbackTunnelService(t, env, nil)
+
+		// 准备两台候选服务器，确保被改名的已发布服务器 ID 严格小于新创建的未发布服务器 ID，
+		// 以稳定覆盖未先删除未发布服务器时触发唯一索引冲突的顺序。
+		candA := newTestTunnelServer(t, svc, "reuse-a", false)
+		candB := newTestTunnelServer(t, svc, "reuse-b", false)
+		pubSrv := candA
+		otherCand := candB
+		if candB.ID < candA.ID {
+			pubSrv = candB
+			otherCand = candA
+		}
+		if err := svc.DeleteServer(ctx, "admin", "127.0.0.1", otherCand.ID); err != nil {
+			t.Fatal(err)
+		}
+		publishTunnelChanges(t, svc, pubSrv.ID)
+
+		origName := pubSrv.Name
+		if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", pubSrv.ID, tunnel.ServerInput{
+			Name: origName + "-renamed", ServerAddr: "127.0.0.1", ServerPort: 7000, AuthMethod: "none",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 新建未发布服务器占用 origName，并确保其 ID 大于 pubSrv.ID。
+		var draftSrv *tunnel.ServerDTO
+		for i := 0; i < 32; i++ {
+			tmp := newTestTunnelServer(t, svc, origName, false)
+			if tmp.ID > pubSrv.ID {
+				draftSrv = tmp
+				break
+			}
+			if err := svc.DeleteServer(ctx, "admin", "127.0.0.1", tmp.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if draftSrv == nil {
+			t.Fatal("failed to allocate draft server with ID > pubSrv.ID")
+		}
+
+		if _, err := svc.DiscardPendingChanges(ctx, "admin", "127.0.0.1", ""); err != nil {
+			t.Fatalf("DiscardPendingChanges (unpublished reusing original name): %v", err)
+		}
+		gotPub, err := svc.GetServer(ctx, pubSrv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotPub.Name != origName {
+			t.Fatalf("expected published server name restored to %q, got %q", origName, gotPub.Name)
+		}
+		if _, err := svc.GetServer(ctx, draftSrv.ID); !errors.Is(err, tunnel.ErrNotFound) {
+			t.Fatalf("expected unpublished draft server deleted, got err=%v", err)
+		}
+	})
+
+	t.Run("single_server_discard_out_of_scope_name_conflict_returns_conflict", func(t *testing.T) {
+		ctx := context.Background()
+		env := setupTunnelTestEnv(t)
+		svc := setupLoopbackTunnelService(t, env, nil)
+
+		pubSrv := newTestTunnelServer(t, svc, "single-orig", false)
+		publishTunnelChanges(t, svc, pubSrv.ID)
+
+		if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", pubSrv.ID, tunnel.ServerInput{
+			Name: "single-renamed", ServerAddr: "127.0.0.1", ServerPort: 7000, AuthMethod: "none",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_ = newTestTunnelServer(t, svc, "single-orig", false)
+
+		_, err := svc.DiscardPendingChanges(ctx, "admin", "127.0.0.1", pubSrv.ID)
+		if !errors.Is(err, tunnel.ErrConflict) {
+			t.Fatalf("expected ErrConflict (HTTP 409) when single-server discard name is occupied outside scope, got: %v", err)
+		}
+	})
+}
+
+// TestRevertClearsNewlyResolvedIPsAndTUNExcludeWhenPrevEmpty 验证回滚前服务器 resolved_ips 为空、
+// 本步解析写入新 IP 与 mihomo TUN 排除条目后因后续步骤失败触发回滚时，新写入的 resolved_ips 与 TUN 排除条目均被清空。
+func TestRevertClearsNewlyResolvedIPsAndTUNExcludeWhenPrevEmpty(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+	inst, _ := env.createMihomoInstance(t, "tun-revert-mihomo", true, false)
+
+	// 让 env.tunnelSvc 使用可动态切换的 DNS 映射（初始返回空，Apply 阶段返回新公网 IP）。
+	svc := env.tunnelSvc
+	env.dnsMu.Lock()
+	env.dnsMap["revert-tun.example.test"] = []netip.Addr{}
+	env.dnsMu.Unlock()
+
+	en := true
+	tlsOff := false
+	sA, err := svc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+		Name: "tun-rev-a", ServerAddr: "revert-tun.example.test", ServerPort: 7000, AuthMethod: "none",
+		Enabled: &en, Transport: frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: &tlsOff}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sB, err := svc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+		Name: "tun-rev-b", ServerAddr: "198.51.100.88", ServerPort: 7001, AuthMethod: "none",
+		Enabled: &en, Transport: frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: &tlsOff}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 确保 step 0 为要验证回滚的服务器，step 1 为触发失败的服务器（Preview 按 server ID 升序编排步骤）。
+	firstSrv, secondSrv := sA, sB
+	if sB.ID < sA.ID {
+		firstSrv, secondSrv = sB, sA
+		if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", firstSrv.ID, tunnel.ServerInput{
+			Name: firstSrv.Name, ServerAddr: "revert-tun.example.test", ServerPort: 7000, AuthMethod: "none",
+			Enabled: &en, Transport: frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: &tlsOff}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", secondSrv.ID, tunnel.ServerInput{
+			Name: secondSrv.Name, ServerAddr: "198.51.100.88", ServerPort: 7001, AuthMethod: "none",
+			Enabled: &en, Transport: frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: &tlsOff}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 先将 firstSrv 发布为已启用但 resolved_ips 为空的状态（模拟首次发布时 DNS 暂未解析出 IP）。
+	env.dnsMu.Lock()
+	env.dnsErrs["revert-tun.example.test"] = errors.New("temporary dns miss")
+	env.dnsMu.Unlock()
+	publishTunnelChanges(t, svc, firstSrv.ID)
+
+	recBefore, err := env.app.FindRecordById(collections.CollectionFRPServers, firstSrv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var beforeIPs []string
+	_ = recBefore.UnmarshalJSONField("resolved_ips", &beforeIPs)
+	if len(beforeIPs) != 0 {
+		t.Fatalf("expected empty resolved_ips before second apply, got %v", beforeIPs)
+	}
+
+	// 现在让 DNS 解析返回 198.51.100.77，并对 firstSrv 做一项普通修改 + secondSrv 待新建，生成双步 Plan。
+	env.dnsMu.Lock()
+	delete(env.dnsErrs, "revert-tun.example.test")
+	env.dnsMap["revert-tun.example.test"] = []netip.Addr{netip.MustParseAddr("198.51.100.77")}
+	env.dnsMu.Unlock()
+
+	if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", firstSrv.ID, tunnel.ServerInput{
+		Name: firstSrv.Name, ServerAddr: "revert-tun.example.test", ServerPort: 7002, AuthMethod: "none",
+		Enabled: &en, Transport: frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: &tlsOff}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	prev, err := svc.PreviewPendingChanges(ctx, "admin", "")
+	if err != nil {
+		t.Fatalf("PreviewPendingChanges: %v", err)
+	}
+	if len(prev.Servers) != 2 {
+		t.Fatalf("expected 2 servers in plan, got %d", len(prev.Servers))
+	}
+
+	// step 0（firstSrv）成功解析并写入 198.51.100.77 + TUN 排除；step 1（secondSrv）热加载失败触发逆序回滚。
+	svc.SetBeforeManualApplyReloadHookForTest(func(sid string) error {
+		if sid == secondSrv.ID {
+			return errors.New("simulated step 2 failure forcing revert of step 1")
+		}
+		return nil
+	})
+	defer svc.SetBeforeManualApplyReloadHookForTest(nil)
+
+	if _, err := svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", prev.PlanID); err == nil {
+		t.Fatal("expected multi-server ApplyPendingPlan to fail on step 2 and revert step 1")
+	}
+
+	recAfter, err := env.app.FindRecordById(collections.CollectionFRPServers, firstSrv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var afterIPs []string
+	_ = recAfter.UnmarshalJSONField("resolved_ips", &afterIPs)
+	if len(afterIPs) != 0 {
+		t.Fatalf("revert left newly resolved IPs behind when prevResolvedIPs was empty: got %v", afterIPs)
+	}
+
+	entries, err := env.managedSvc.ListEntries(ctx, inst.ID)
+	if err != nil {
+		t.Fatalf("ListEntries: %v", err)
+	}
+	ownerKey := "frp_server:" + firstSrv.ID
+	for _, ent := range entries {
+		if ent.OwnedBy == ownerKey {
+			t.Fatalf("revert left stale TUN exclude entry %+v behind when prevResolvedIPs was empty", ent)
+		}
+	}
+}
+
+// TestRollbackServerFromSnapshotRejectsCrossServerDesiredVisitorPortConflict 验证快照回滚与手动编辑一致，
+// 会拦截与另一台服务器上未发布草稿访问者的本地监听端口冲突。
+func TestRollbackServerFromSnapshotRejectsCrossServerDesiredVisitorPortConflict(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+	svc := setupLoopbackTunnelService(t, env, nil)
+
+	srv1 := newTestTunnelServer(t, svc, "rb-vis-s1", false)
+	sk1 := env.createFRPSecret(t, "rb-vis-sk1", "secret-key-1")
+	sk2 := env.createFRPSecret(t, "rb-vis-sk2", "secret-key-2")
+	en := true
+	v1, err := svc.CreateVisitor(ctx, "admin", "127.0.0.1", srv1.ID, tunnel.VisitorInput{
+		Name: "vis-1", VisitorType: "stcp", ServerName: "remote-1",
+		BindAddr: "127.0.0.1", BindPort: 17100, SecretKey: sk1, Enabled: &en,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishTunnelChanges(t, svc, srv1.ID)
+
+	snaps, err := svc.ListServerSnapshots(ctx, srv1.ID)
+	if err != nil || len(snaps) == 0 {
+		t.Fatalf("ListServerSnapshots: snaps=%d err=%v", len(snaps), err)
+	}
+	snapWithPort17100 := snaps[0].ID
+
+	// 修改 srv1 上 v1 的端口到 17101 并发布，释放 17100。
+	if _, err := svc.UpdateVisitor(ctx, "admin", "127.0.0.1", v1.ID, tunnel.VisitorInput{
+		Name: "vis-1", VisitorType: "stcp", ServerName: "remote-1",
+		BindAddr: "127.0.0.1", BindPort: 17101, SecretKey: sk1, Enabled: &en,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	publishTunnelChanges(t, svc, srv1.ID)
+
+	// 在另一台服务器 srv2 上创建未发布草稿访问者占用 17100。
+	srv2 := newTestTunnelServer(t, svc, "rb-vis-s2", false)
+	if _, err := svc.CreateVisitor(ctx, "admin", "127.0.0.1", srv2.ID, tunnel.VisitorInput{
+		Name: "vis-2-draft", VisitorType: "stcp", ServerName: "remote-2",
+		BindAddr: "127.0.0.1", BindPort: 17100, SecretKey: sk2, Enabled: &en,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = svc.RollbackServerFromSnapshot(ctx, "admin", "127.0.0.1", srv1.ID, snapWithPort17100)
+	var vErr *tunnel.ValidationError
+	if !errors.As(err, &vErr) || vErr.Code != tunnel.CodeBindConflict {
+		t.Fatalf("expected ValidationError(%s) rejecting cross-server draft visitor port conflict on snapshot rollback, got: %v", tunnel.CodeBindConflict, err)
+	}
+}
+
+// TestOnAgentFRPSConfigAppliedEnforcesAppliedJSONSizeLimit 验证 Agent 热同步写回 applied 列时同样遵守 2 MiB 体积上限。
+func TestOnAgentFRPSConfigAppliedEnforcesAppliedJSONSizeLimit(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+
+	agentCol, err := env.app.FindCollectionByNameOrId(collections.CollectionAgents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentRec := core.NewRecord(agentCol)
+	agentRec.Set("name", "oversize-agent")
+	agentRec.Set("url", "https://198.51.100.90:9443")
+	agentRec.Set("spki_sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	agentRec.Set("enabled", true)
+	agentRec.Set("status", "online")
+	if err := env.app.Save(agentRec); err != nil {
+		t.Fatal(err)
+	}
+	agentID := agentRec.Id
+	secID := env.createFRPSecret(t, "oversize-agent-sec", "tok-oversize")
+	caPEM, _ := generateTestSelfSignedCertAndKey(t)
+
+	spec := &tunnel.AgentLinkedServerSpec{
+		AgentID:        agentID,
+		AgentName:      "oversize-agent",
+		ServerAddr:     "198.51.100.90",
+		ServerPort:     7000,
+		AuthSecretID:   secID,
+		FRPSCACertPEM:  caPEM,
+		FRPSServerName: "frps.example.com",
+	}
+	prov := &stubAgentProvider{spec: spec}
+	svc := setupLoopbackTunnelService(t, env, prov)
+
+	en := false
+	srv, err := svc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+		Name: "oversize-agent-srv", AgentID: agentID, Enabled: &en,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishTunnelChanges(t, svc, srv.ID)
+
+	recBefore, err := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appliedBefore := recBefore.GetString("applied")
+
+	// 将 Agent CA 载荷扩大到超过 2 MiB 后触发热同步，applied 列不得被写入超限 JSON。
+	spec.FRPSCACertPEM = strings.Repeat("A", (2<<20)+1024)
+	svc.OnAgentFRPSConfigApplied(ctx, agentID)
+
+	recAfter, err := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appliedAfter := recAfter.GetString("applied")
+	if len(appliedAfter) > (2<<20) || appliedAfter != appliedBefore {
+		t.Fatalf("OnAgentFRPSConfigApplied bypassed 2 MiB applied JSON limit: len(applied)=%d (changed=%v)", len(appliedAfter), appliedAfter != appliedBefore)
 	}
 }
 

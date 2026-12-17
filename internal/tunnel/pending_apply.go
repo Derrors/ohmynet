@@ -886,7 +886,17 @@ func (s *Service) revertManualServerChange(ctx context.Context, c reconcile.Chan
 		payload.mu.Unlock()
 	}
 
+	if hook := s.getBeforeManualRevertHook(); hook != nil {
+		if err := hook(serverID); err != nil {
+			return err
+		}
+	}
+
 	unlock := s.lockServer(serverID)
+	var curResolvedIPs []string
+	if existingSrv, err := s.findServerRecord(serverID); err == nil && existingSrv != nil {
+		curResolvedIPs = decodeStringSlice(existingSrv, "resolved_ips")
+	}
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		// 1. 恢复服务器记录（若此前被删除则按原 ID 重建，并还原 applied 与 pending_delete）。
 		srvCol, err := txApp.FindCollectionByNameOrId(collections.CollectionFRPServers)
@@ -931,6 +941,10 @@ func (s *Service) revertManualServerChange(ctx context.Context, c reconcile.Chan
 			}
 			if len(prevResolvedIPs) > 0 {
 				cols["resolved_ips"] = mustJSON(prevResolvedIPs)
+			} else {
+				cols["resolved_ips"] = "[]"
+				cols["resolved_at"] = ""
+				cols["bound_local_ip"] = ""
 			}
 			if err := updateServerColsTx(txApp, serverID, cols); err != nil {
 				return fmt.Errorf("restore frp server %s applied during revert: %w", serverID, err)
@@ -1042,12 +1056,16 @@ func (s *Service) revertManualServerChange(ctx context.Context, c reconcile.Chan
 		return err
 	}
 
+	var droppedForHandoff []string
 	if effectiveBefore.Server == nil || !effectiveBefore.Server.Enabled {
-		_ = s.syncServerTUNExcludeOwnedLocked(ctx, serverID, "", "", false, nil, nil)
-	} else if len(prevResolvedIPs) > 0 {
-		_ = s.syncServerTUNExcludeOwnedLocked(ctx, serverID, effectiveBefore.Server.Name, effectiveBefore.Server.ServerAddr, true, prevResolvedIPs, nil)
+		droppedForHandoff = s.syncServerTUNExcludeOwnedLocked(ctx, serverID, "", "", false, nil, curResolvedIPs)
+	} else {
+		droppedForHandoff = s.syncServerTUNExcludeOwnedLocked(ctx, serverID, effectiveBefore.Server.Name, effectiveBefore.Server.ServerAddr, true, prevResolvedIPs, curResolvedIPs)
 	}
 	unlock()
+	if len(droppedForHandoff) > 0 {
+		s.handoffSharedIPs(ctx, serverID, droppedForHandoff)
+	}
 
 	// 仅删除确系本步新建的 applied 快照（校验归属 module 与 target），避免误删去重命中的既有历史快照。
 	if appliedSnapID != "" && s.snapshots != nil {
@@ -1134,6 +1152,20 @@ func (s *Service) getAfterManualApplyDBHook() func(serverID string) {
 	s.testHooksMu.RLock()
 	defer s.testHooksMu.RUnlock()
 	return s.afterManualApplyDBHook
+}
+
+// SetBeforeManualRevertHookForTest 仅供测试在手动服务器 Revert 阶段注入故障以验证回滚失败处理与错误脱敏。
+func (s *Service) SetBeforeManualRevertHookForTest(fn func(serverID string) error) {
+	s.testHooksMu.Lock()
+	s.beforeManualRevertHook = fn
+	s.testHooksMu.Unlock()
+}
+
+func (s *Service) getBeforeManualRevertHook() func(serverID string) error {
+	s.testHooksMu.RLock()
+	fn := s.beforeManualRevertHook
+	s.testHooksMu.RUnlock()
+	return fn
 }
 
 func (s *Service) getBeforeManualApplyReloadHook() func(serverID string) error {
