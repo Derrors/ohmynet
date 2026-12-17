@@ -1177,6 +1177,32 @@ func (s *Service) SetBeforeOwnedUpsertLockHookForTest(fn func(serverID string)) 
 	s.testHooksMu.Unlock()
 }
 
+// SetBeforeAgentSyncScanHookForTest 仅供并发测试在 OnAgentFRPSConfigApplied 查询 frp_servers 表前注入同步点。
+func (s *Service) SetBeforeAgentSyncScanHookForTest(fn func(agentID string)) {
+	s.testHooksMu.Lock()
+	s.beforeAgentSyncScanHook = fn
+	s.testHooksMu.Unlock()
+}
+
+// SetOnAgentSyncLockContendedHookForTest 仅供并发测试观察同 Agent 并发热同步进入按 agentID 串行锁等待。
+func (s *Service) SetOnAgentSyncLockContendedHookForTest(fn func(agentID string)) {
+	s.testHooksMu.Lock()
+	s.onAgentSyncLockContendedHook = fn
+	s.testHooksMu.Unlock()
+}
+
+func (s *Service) getBeforeAgentSyncScanHook() func(agentID string) {
+	s.testHooksMu.RLock()
+	defer s.testHooksMu.RUnlock()
+	return s.beforeAgentSyncScanHook
+}
+
+func (s *Service) getOnAgentSyncLockContendedHook() func(agentID string) {
+	s.testHooksMu.RLock()
+	defer s.testHooksMu.RUnlock()
+	return s.onAgentSyncLockContendedHook
+}
+
 func (s *Service) getBeforeManualApplyLockHook() func(serverID string) {
 	s.testHooksMu.RLock()
 	defer s.testHooksMu.RUnlock()

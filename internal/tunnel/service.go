@@ -115,6 +115,11 @@ type Service struct {
 	resolveHostFn      func(ctx context.Context, host string) ([]netip.Addr, error)
 	selectLocalIPFn    func(target netip.Addr) (netip.Addr, error)
 
+	// agentSyncLocks 按 agentID 串行化 OnAgentFRPSConfigApplied（含 ResolveLinkedServerConfig 与写库），
+	// 严格位于 serverLocks 之外（锁序：agentSyncLock < serverLock < publishMu），消除延后重放与实时热同步并发造成的 ABA 旧配置覆盖。
+	agentSyncLocksMu sync.Mutex
+	agentSyncLocks   map[string]*refMutex
+
 	// serverLocks 按 server ID 串行化 UpdateServer、DeleteServer 与解析结果写回/TUN 同步（review-1 B2/B3）。
 	// 网络 DNS 解析始终在锁外执行，避免慢解析阻塞其他操作；采用引用计数在无人持有/等待时自动释放（M3b review-2 §2 #2）。
 	serverLocksMu sync.Mutex
@@ -149,12 +154,14 @@ type Service struct {
 	targetIPMu   sync.RWMutex
 	lastTargetIP map[string]netip.Addr
 
-	testHooksMu                 sync.RWMutex
-	beforeManualApplyLockHook   func(serverID string)
-	afterManualApplyDBHook      func(serverID string)
-	beforeManualApplyReloadHook func(serverID string) error
-	beforeManualRevertHook      func(serverID string) error
-	beforeOwnedUpsertLockHook   func(serverID string)
+	testHooksMu                  sync.RWMutex
+	beforeManualApplyLockHook    func(serverID string)
+	afterManualApplyDBHook       func(serverID string)
+	beforeManualApplyReloadHook  func(serverID string) error
+	beforeManualRevertHook       func(serverID string) error
+	beforeOwnedUpsertLockHook    func(serverID string)
+	beforeAgentSyncScanHook      func(agentID string)
+	onAgentSyncLockContendedHook func(agentID string)
 }
 
 // ServerStatusSummary 描述单个 FrpServer 的只读运行状态摘要（供 netdiag M6a D10/§6 读取，绝不触发新连接）。
@@ -381,19 +388,52 @@ func (s *Service) snapshotPublishingServerNames() []string {
 	return out
 }
 
-func (s *Service) recordDeferredAgentSyncIfManualPublishActive(agentID string) {
-	clean := strings.TrimSpace(agentID)
-	if clean == "" {
-		return
+func (s *Service) lockAgentSync(agentID string) func() {
+	s.agentSyncLocksMu.Lock()
+	if s.agentSyncLocks == nil {
+		s.agentSyncLocks = make(map[string]*refMutex)
 	}
+	rm, ok := s.agentSyncLocks[agentID]
+	if !ok {
+		rm = &refMutex{}
+		s.agentSyncLocks[agentID] = rm
+	}
+	rm.refs++
+	s.agentSyncLocksMu.Unlock()
+
+	if !rm.mu.TryLock() {
+		if hook := s.getOnAgentSyncLockContendedHook(); hook != nil {
+			hook(agentID)
+		}
+		rm.mu.Lock()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			rm.mu.Unlock()
+			s.agentSyncLocksMu.Lock()
+			rm.refs--
+			if rm.refs <= 0 && s.agentSyncLocks[agentID] == rm {
+				delete(s.agentSyncLocks, agentID)
+			}
+			s.agentSyncLocksMu.Unlock()
+		})
+	}
+}
+
+func (s *Service) recordDeferredAgentSyncAndCheckGen(agentID string) (uint64, bool) {
+	clean := strings.TrimSpace(agentID)
 	s.publishMu.Lock()
-	if s.activeManualPlanID != "" {
+	gen := s.publishGen
+	active := s.activeManualPlanID != ""
+	if active && clean != "" {
 		if s.pendingAgentSync == nil {
 			s.pendingAgentSync = make(map[string]struct{})
 		}
 		s.pendingAgentSync[clean] = struct{}{}
 	}
 	s.publishMu.Unlock()
+	return gen, active
 }
 
 func (s *Service) deferAgentSyncIfServerPublishing(serverID, agentID string) bool {

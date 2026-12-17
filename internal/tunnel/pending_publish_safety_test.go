@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/collections"
@@ -1257,6 +1259,300 @@ func TestInFlightManualPublishProtectsReferencedAgentAndSecrets(t *testing.T) {
 		}
 		if _, err := env.secretSvc.Get(ctx, pxySec); err != nil {
 			t.Fatalf("pxySec must still exist after OpDelete revert: %v", err)
+		}
+	})
+}
+
+type hookedAgentProvider struct {
+	mu        sync.Mutex
+	spec      *tunnel.AgentLinkedServerSpec
+	onResolve func(spec *tunnel.AgentLinkedServerSpec)
+}
+
+func (p *hookedAgentProvider) LockAgentLink(string) func() {
+	return func() {}
+}
+
+func (p *hookedAgentProvider) ResolveLinkedServerConfig(_ context.Context, _ string) (*tunnel.AgentLinkedServerSpec, error) {
+	p.mu.Lock()
+	cp := *p.spec
+	cb := p.onResolve
+	p.mu.Unlock()
+	if cb != nil {
+		cb(&cp)
+	}
+	return &cp, nil
+}
+
+// TestAgentFRPSHotSyncSerializesConcurrentABAAndOpDeleteTOCTOU 验证：
+//  1. 同一 Agent 的延后重放与实时热同步必须按 agentID 串行化且在锁内读取最新配置，绝不发生 ABA 旧端口倒退覆盖；
+//  2. 热同步通过初始检查后、扫描 frp_servers 前发生并发 OpDelete 与回滚，仍能准确感知在途发布/代次推进并同步最新配置。
+func TestAgentFRPSHotSyncSerializesConcurrentABAAndOpDeleteTOCTOU(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("concurrent_replay_and_realtime_sync_prevent_aba_port_regression", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		tok7443 := env.createFRPSecret(t, "agent-tok-7443", "tok-7443")
+		tok8443 := env.createFRPSecret(t, "agent-tok-8443", "tok-8443")
+		caPEM, _ := generateTestSelfSignedCertAndKey(t)
+
+		agentsCol, err := env.app.FindCollectionByNameOrId(collections.CollectionAgents)
+		if err != nil {
+			t.Fatal(err)
+		}
+		agentRec := core.NewRecord(agentsCol)
+		agentRec.Set("name", "VPS-Sync-ABA")
+		agentRec.Set("url", "https://127.0.0.1:9443")
+		agentRec.Set("spki_sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+		agentRec.Set("enabled", true)
+		agentRec.Set("status", "online")
+		if err := env.app.Save(agentRec); err != nil {
+			t.Fatal(err)
+		}
+		agentID := agentRec.Id
+
+		call1Entered := make(chan struct{})
+		releaseCall1 := make(chan struct{})
+		contendedCh := make(chan struct{})
+		var call1Fired, contendedOnce atomic.Bool
+
+		prov := &hookedAgentProvider{
+			spec: &tunnel.AgentLinkedServerSpec{
+				AgentID:        agentID,
+				AgentName:      "VPS-Sync-ABA",
+				ServerAddr:     "127.0.0.1",
+				ServerPort:     7000,
+				AuthSecretID:   tok7443,
+				FRPSCACertPEM:  caPEM,
+				FRPSServerName: "frps.example.com",
+			},
+		}
+		svc := setupLoopbackTunnelService(t, env, prov)
+
+		dis := false
+		srv, err := svc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+			Name:    "agent-aba-srv",
+			AgentID: agentID,
+			Enabled: &dis,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		publishTunnelChanges(t, svc, srv.ID)
+
+		// 切换到 7443 并在首次 ResolveLinkedServerConfig 返回前暂停协程 1（模拟重放协程）。
+		prov.mu.Lock()
+		prov.spec.ServerPort = 7443
+		prov.onResolve = func(_ *tunnel.AgentLinkedServerSpec) {
+			if call1Fired.CompareAndSwap(false, true) {
+				close(call1Entered)
+				<-releaseCall1
+			}
+		}
+		prov.mu.Unlock()
+
+		svc.SetOnAgentSyncLockContendedHookForTest(func(aid string) {
+			if aid == agentID && contendedOnce.CompareAndSwap(false, true) {
+				close(contendedCh)
+			}
+		})
+		defer svc.SetOnAgentSyncLockContendedHookForTest(nil)
+
+		g1Done := make(chan struct{})
+		go func() {
+			svc.OnAgentFRPSConfigApplied(ctx, agentID)
+			close(g1Done)
+		}()
+
+		select {
+		case <-call1Entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for first OnAgentFRPSConfigApplied to resolve spec")
+		}
+
+		// Agent 配置此时进一步更新为 8443 + tok8443，发起实时热同步（协程 2）。
+		prov.mu.Lock()
+		prov.spec.ServerPort = 8443
+		prov.spec.AuthSecretID = tok8443
+		prov.mu.Unlock()
+
+		g2Done := make(chan struct{})
+		go func() {
+			svc.OnAgentFRPSConfigApplied(ctx, agentID)
+			close(g2Done)
+		}()
+
+		// 修复后协程 2 在按 agentID 串行锁上等待（触发 contendedCh）；修复前协程 2 直接落库 8443 并结束。
+		var sawContention bool
+		select {
+		case <-contendedCh:
+			sawContention = true
+			close(releaseCall1)
+		case <-g2Done:
+			close(releaseCall1)
+		case <-time.After(3 * time.Second):
+			close(releaseCall1)
+			t.Fatal("timed out waiting for concurrent OnAgentFRPSConfigApplied to contend or finish")
+		}
+
+		<-g1Done
+		<-g2Done
+
+		rec, err := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.GetInt("server_port") != 8443 || rec.GetString("auth_secret") != tok8443 {
+			t.Fatalf("stale replay clobbered newer agent config (ABA regression): desired port=%d secret=%s, want 8443/%s",
+				rec.GetInt("server_port"), rec.GetString("auth_secret"), tok8443)
+		}
+		var appliedMap map[string]any
+		if err := json.Unmarshal([]byte(rec.GetString("applied")), &appliedMap); err != nil {
+			t.Fatal(err)
+		}
+		if gotPort, _ := appliedMap["server_port"].(float64); int(gotPort) != 8443 {
+			t.Fatalf("stale replay clobbered applied agent port (ABA regression): got %v, want 8443", appliedMap["server_port"])
+		}
+		if !sawContention {
+			t.Fatal("expected concurrent OnAgentFRPSConfigApplied calls on same agentID to serialize on per-agent sync lock")
+		}
+	})
+
+	t.Run("op_delete_started_between_initial_check_and_scan_does_not_drop_agent_sync", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		oldTok := env.createFRPSecret(t, "agent-tok-toctou-old", "tok-old")
+		newTok := env.createFRPSecret(t, "agent-tok-toctou-new", "tok-new")
+		caPEM, _ := generateTestSelfSignedCertAndKey(t)
+
+		agentsCol, err := env.app.FindCollectionByNameOrId(collections.CollectionAgents)
+		if err != nil {
+			t.Fatal(err)
+		}
+		agentRec := core.NewRecord(agentsCol)
+		agentRec.Set("name", "VPS-Sync-TOCTOU")
+		agentRec.Set("url", "https://127.0.0.1:9443")
+		agentRec.Set("spki_sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+		agentRec.Set("enabled", true)
+		agentRec.Set("status", "online")
+		if err := env.app.Save(agentRec); err != nil {
+			t.Fatal(err)
+		}
+		agentID := agentRec.Id
+
+		prov := &hookedAgentProvider{
+			spec: &tunnel.AgentLinkedServerSpec{
+				AgentID:        agentID,
+				AgentName:      "VPS-Sync-TOCTOU",
+				ServerAddr:     "127.0.0.1",
+				ServerPort:     7000,
+				AuthSecretID:   oldTok,
+				FRPSCACertPEM:  caPEM,
+				FRPSServerName: "frps.example.com",
+			},
+		}
+		svc := setupLoopbackTunnelService(t, env, prov)
+
+		dis := false
+		srv, err := svc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+			Name:    "agent-toctou-srv",
+			AgentID: agentID,
+			Enabled: &dis,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		publishTunnelChanges(t, svc, srv.ID)
+
+		// 标记待删并预览 OpDelete Plan。
+		if err := svc.DeleteServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
+			t.Fatal(err)
+		}
+		delPlan, err := svc.PreviewPendingChanges(ctx, "admin", srv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Agent 配置更新为 8443 + newTok。
+		prov.mu.Lock()
+		prov.spec.ServerPort = 8443
+		prov.spec.AuthSecretID = newTok
+		prov.mu.Unlock()
+
+		syncBeforeScan := make(chan struct{})
+		releaseSyncScan := make(chan struct{})
+		opDeleteAppliedDB := make(chan struct{})
+		releaseOpDeleteRevert := make(chan struct{})
+		var scanPaused atomic.Bool
+
+		svc.SetBeforeAgentSyncScanHookForTest(func(aid string) {
+			if aid == agentID && scanPaused.CompareAndSwap(false, true) {
+				close(syncBeforeScan)
+				<-releaseSyncScan
+			}
+		})
+		svc.SetAfterManualApplyDBHookForTest(func(sid string) {
+			if sid == srv.ID {
+				close(opDeleteAppliedDB)
+				<-releaseOpDeleteRevert
+			}
+		})
+		svc.SetBeforeManualApplyReloadHookForTest(func(sid string) error {
+			if sid == srv.ID {
+				return errors.New("simulated failure forcing OpDelete revert")
+			}
+			return nil
+		})
+		t.Cleanup(func() {
+			svc.SetBeforeAgentSyncScanHookForTest(nil)
+			svc.SetAfterManualApplyDBHookForTest(nil)
+			svc.SetBeforeManualApplyReloadHookForTest(nil)
+		})
+
+		// 1. 启动热同步：此时尚无在途手动发布，通过入口检查后停在 FindAllRecords 之前。
+		syncDone := make(chan struct{})
+		go func() {
+			svc.OnAgentFRPSConfigApplied(ctx, agentID)
+			close(syncDone)
+		}()
+		select {
+		case <-syncBeforeScan:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for OnAgentFRPSConfigApplied before scan")
+		}
+
+		// 2. 在此精确窗口内启动 OpDelete 并完成物理删库，停在回滚之前。
+		planDone := make(chan struct{})
+		go func() {
+			_, _ = svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", delPlan.PlanID)
+			close(planDone)
+		}()
+		select {
+		case <-opDeleteAppliedDB:
+		case <-time.After(3 * time.Second):
+			close(releaseSyncScan)
+			t.Fatal("timed out waiting for OpDelete DB commit")
+		}
+
+		// 3. 放行热同步执行 FindAllRecords（此时 srv 已临时不在表中），随后放行 OpDelete 回滚重建 srv。
+		close(releaseSyncScan)
+		<-syncDone
+		close(releaseOpDeleteRevert)
+		<-planDone
+
+		rec, err := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID)
+		if err != nil {
+			t.Fatalf("expected srv recreated on revert: %v", err)
+		}
+		if rec.GetInt("server_port") != 8443 || rec.GetString("auth_secret") != newTok {
+			t.Fatalf("TOCTOU dropped agent sync across OpDelete+revert: desired port=%d secret=%s, want 8443/%s",
+				rec.GetInt("server_port"), rec.GetString("auth_secret"), newTok)
+		}
+		var appliedMap map[string]any
+		if err := json.Unmarshal([]byte(rec.GetString("applied")), &appliedMap); err != nil {
+			t.Fatal(err)
+		}
+		if gotPort, _ := appliedMap["server_port"].(float64); int(gotPort) != 8443 {
+			t.Fatalf("TOCTOU dropped agent sync on applied port: got %v, want 8443", appliedMap["server_port"])
 		}
 	})
 }
