@@ -194,9 +194,10 @@ rule-providers:
     type: http
     url: https://rules.example.com/private/ruleset.yaml
 `
-	redacted, err := proxy.RedactYAMLForPreview([]byte(raw))
+	redactKey := []byte("0123456789abcdef0123456789abcdef")
+	redacted, err := proxy.RedactYAMLForPreviewWithKey(redactKey, []byte(raw))
 	if err != nil {
-		t.Fatalf("RedactYAMLForPreview: %v", err)
+		t.Fatalf("RedactYAMLForPreviewWithKey: %v", err)
 	}
 
 	// 1. 公开无凭据探测 URL 应明文保留

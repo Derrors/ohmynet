@@ -6,7 +6,6 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"gopkg.in/yaml.v3"
 )
 
@@ -80,11 +79,6 @@ func redactParsedYAMLDocInPlace(key []byte, doc *yaml.Node) (string, error) {
 		return "", fmt.Errorf("encode redacted YAML: %w", err)
 	}
 	return string(out), nil
-}
-
-// RedactYAMLForPreview 使用默认 HMAC 密钥执行预览 YAML 脱敏。
-func RedactYAMLForPreview(raw []byte) (string, error) {
-	return RedactYAMLForPreviewWithKey(defaultRedactHMACKey, raw)
 }
 
 func stripCommentsRecursive(n *yaml.Node) {
@@ -188,24 +182,6 @@ func redactSubtreeScalars(key []byte, n *yaml.Node) {
 	}
 }
 
-// RedactedUnifiedDiffWithKey 使用指定 HMAC 密钥先分别脱敏前后 YAML，再计算行级 unified diff（§7、B2）。
-func RedactedUnifiedDiffWithKey(key []byte, beforeName string, beforeRaw []byte, afterName string, afterRaw []byte) (string, error) {
-	beforeRedacted, err := RedactYAMLForPreviewWithKey(key, beforeRaw)
-	if err != nil {
-		return "", fmt.Errorf("redact before config: %w", err)
-	}
-	afterRedacted, err := RedactYAMLForPreviewWithKey(key, afterRaw)
-	if err != nil {
-		return "", fmt.Errorf("redact after config: %w", err)
-	}
-	return snapshot.UnifiedDiff(beforeName, beforeRedacted, afterName, afterRedacted), nil
-}
-
-// RedactedUnifiedDiff 使用默认 HMAC 密钥计算脱敏后的行级 unified diff（§7）。
-func RedactedUnifiedDiff(beforeName string, beforeRaw []byte, afterName string, afterRaw []byte) (string, error) {
-	return RedactedUnifiedDiffWithKey(defaultRedactHMACKey, beforeName, beforeRaw, afterName, afterRaw)
-}
-
 // RedactProxyNodeForAPIWithKey 返回可安全通过 HTTP API 展示的节点副本（使用安装级 HMAC 密钥脱敏）。
 func RedactProxyNodeForAPIWithKey(key []byte, node ProxyNode) ProxyNode {
 	if node == nil {
@@ -213,11 +189,6 @@ func RedactProxyNodeForAPIWithKey(key []byte, node ProxyNode) ProxyNode {
 	}
 	redacted, _ := redactAnyMap(key, map[string]any(node), false).(map[string]any)
 	return ProxyNode(redacted)
-}
-
-// RedactProxyNodeForAPI 返回可安全通过 HTTP API 展示的节点副本：所有敏感字段替换为 «redacted:<hmac8>»。
-func RedactProxyNodeForAPI(node ProxyNode) ProxyNode {
-	return RedactProxyNodeForAPIWithKey(defaultRedactHMACKey, node)
 }
 
 func redactAnyMap(key []byte, v any, redactAll bool) any {

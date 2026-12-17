@@ -1,6 +1,7 @@
 package proxy_test
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
@@ -186,9 +187,17 @@ func TestRegionKeywordWordBoundary(t *testing.T) {
 		{"UK-London", "UK", true},
 		{"Ukraine-Kyiv", "UK", false},
 	}
+	compiled := make(map[string]*regexp.Regexp, len(proxy.RegionPresets))
+	for _, p := range proxy.RegionPresets {
+		compiled[p.Code] = regexp.MustCompile(p.Regex)
+	}
 	for _, tc := range cases {
-		if got := proxy.MatchRegion(tc.name, tc.region); got != tc.want {
-			t.Errorf("MatchRegion(%q, %q) = %v, want %v", tc.name, tc.region, got, tc.want)
+		re, ok := compiled[tc.region]
+		if !ok {
+			t.Fatalf("missing region preset %q", tc.region)
+		}
+		if got := re.MatchString(tc.name); got != tc.want {
+			t.Errorf("RegionPresets[%q].MatchString(%q) = %v, want %v", tc.region, tc.name, got, tc.want)
 		}
 	}
 }

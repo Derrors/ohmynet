@@ -596,7 +596,7 @@ func newExposureTestEnv(t *testing.T) *exposureTestEnv {
 		DataRootDir: dir,
 		NetMgr:      netMgr,
 		Secrets:     secSvc,
-		Snapshots:   snapshot.NewService(app),
+		Snapshots:   snapshot.NewServiceWithKey(app, nil),
 		Reconciler:  reconcile.NewExecutor(auditSvc),
 		Audit:       auditSvc,
 		UserLookup:  func(string) (string, bool, error) { return "", true, nil },

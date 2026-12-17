@@ -161,8 +161,8 @@ func TestGatewayReadOnlyEndpointsCacheSanitizationAndRBAC(t *testing.T) {
 	inst, err := svc.CreateInstance(context.Background(), "admin", "127.0.0.1", mihomo.InstanceInput{
 		Name:          "home",
 		ControllerURL: fakeCtrl.URL,
-		Secret:        mihomo.StringOpt(secMeta.ID),
-		ConfigPath:    mihomo.StringOpt("/etc/mihomo/private.yaml"),
+		Secret:        mihomo.OptionalString{Set: true, Value: secMeta.ID},
+		ConfigPath:    mihomo.OptionalString{Set: true, Value: "/etc/mihomo/private.yaml"},
 	})
 	if err != nil {
 		t.Fatal(err)

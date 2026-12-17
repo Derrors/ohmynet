@@ -291,9 +291,9 @@ func setupManagedTestEnv(t *testing.T, manageConfig bool) *managedTestEnv {
 	inst, err := mihomoSvc.CreateInstance(context.Background(), "admin1", "192.0.2.1", mihomo.InstanceInput{
 		Name:          "lab",
 		ControllerURL: srv.URL,
-		Secret:        mihomo.StringOpt(secMeta.ID),
-		ConfigPath:    mihomo.StringOpt(cfgPath),
-		ReloadPath:    mihomo.StringOpt("/etc/mihomo/config.yaml"),
+		Secret:        mihomo.OptionalString{Set: true, Value: secMeta.ID},
+		ConfigPath:    mihomo.OptionalString{Set: true, Value: cfgPath},
+		ReloadPath:    mihomo.OptionalString{Set: true, Value: "/etc/mihomo/config.yaml"},
 		ManageConfig:  &manageConfig,
 		Enabled:       &enabled,
 	})
@@ -788,7 +788,7 @@ func TestSnapshotScopedByInstanceIDRenameAndDeleteCascade(t *testing.T) {
 	instB, err := env.mihomoSvc.CreateInstance(ctx, "admin1", "192.0.2.1", mihomo.InstanceInput{
 		Name:          "lab-renamed",
 		ControllerURL: env.ctrlSrv.URL,
-		ConfigPath:    mihomo.StringOpt(cfgB),
+		ConfigPath:    mihomo.OptionalString{Set: true, Value: cfgB},
 		ManageConfig:  &mcTrue,
 		Enabled:       &enabled,
 	})
@@ -813,7 +813,7 @@ func TestConfigPathSymlinkRejected(t *testing.T) {
 		t.Fatalf("create symlink: %v", err)
 	}
 	if _, err := env.mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", env.instanceID, mihomo.InstanceInput{
-		ConfigPath: mihomo.StringOpt(symPath),
+		ConfigPath: mihomo.OptionalString{Set: true, Value: symPath},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -836,7 +836,7 @@ func TestOwnerSyncManagedUnmanagedAutoApplyAndConflict(t *testing.T) {
 	unmanagedInst, err := env.mihomoSvc.CreateInstance(ctx, "admin1", "192.0.2.1", mihomo.InstanceInput{
 		Name:          "unmanaged-lab",
 		ControllerURL: env.ctrlSrv.URL,
-		ConfigPath:    mihomo.StringOpt(unmanagedCfg),
+		ConfigPath:    mihomo.OptionalString{Set: true, Value: unmanagedCfg},
 		ManageConfig:  &mcFalse,
 		Enabled:       &enabled,
 	})

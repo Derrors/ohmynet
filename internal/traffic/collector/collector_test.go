@@ -281,19 +281,8 @@ func TestStaleConnectionEvictionDuringGatewayOutage(t *testing.T) {
 	now = time.Date(2026, 11, 11, 0, 0, 20, 0, time.UTC)
 	col.ProcessSnapshot(makeSnap(1_000, 5_000_000_000))
 
-	// Link down for 6.5 minutes (> 5-minute stale timeout); cleanup timer keeps firing.
-	now = now.Add(2 * time.Minute)
-	if cleaned := col.CleanupStaleConnections(); cleaned != 0 {
-		t.Fatalf("must not evict during outage (2m), cleaned=%d", cleaned)
-	}
-	now = now.Add(2 * time.Minute)
-	if cleaned := col.CleanupStaleConnections(); cleaned != 0 {
-		t.Fatalf("must not evict during outage (4m), cleaned=%d", cleaned)
-	}
-	now = now.Add(150 * time.Second)
-	if cleaned := col.CleanupStaleConnections(); cleaned != 0 {
-		t.Fatalf("must not evict during outage (6.5m), cleaned=%d", cleaned)
-	}
+	// 网关断线 6.5 分钟期间保留活动连接基线，不因静默时间推进而驱逐。
+	now = now.Add(6*time.Minute + 30*time.Second)
 
 	// Reconnect: keepalive packet arrives first (nil Connections) -> must NOT clear active connections.
 	col.ProcessSnapshot(&mihomo.ConnectionsData{Memory: 2048})

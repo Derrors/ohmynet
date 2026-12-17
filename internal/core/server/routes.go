@@ -21,11 +21,6 @@ type RouteOptions struct {
 	AllowedOrigins []string
 }
 
-// RegisterRoutes 使用默认选项（不启用 CORS）注册健康检查增强、核心业务路由与嵌入式 SPA 静态资源。
-func RegisterRoutes(se *core.ServeEvent, svcs *Services, webFS fs.FS) {
-	RegisterRoutesWithOptions(se, svcs, webFS, RouteOptions{})
-}
-
 // RegisterRoutesWithOptions 注册路由并根据选项配置 CORS：
 // 先卸载 PocketBase apis.Serve 默认绑定的通配 CORS 中间件，仅在显式配置非空 AllowedOrigins 时启用 CORS。
 func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS, opts RouteOptions) {

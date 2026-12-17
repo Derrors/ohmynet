@@ -983,7 +983,7 @@ func TestStreamServicesRequireUserLookup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("secret.NewService: %v", err)
 	}
-	snapSvc := snapshot.NewService(app)
+	snapSvc := snapshot.NewServiceWithKey(app, nil)
 	rec := reconcile.NewExecutor(auditSvc)
 	netMgr := netx.NewManager(netx.Config{Sys: staticMCPTestSysNet{}})
 	mihomoSvc, err := mihomo.NewService(mihomo.ServiceConfig{App: app, Audit: auditSvc})

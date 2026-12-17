@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/proxy"
 )
 
@@ -346,10 +347,16 @@ proxy-providers:
 `
 	afterYAML := strings.ReplaceAll(beforeYAML, nodePass1, nodePass2)
 
-	diff, err := proxy.RedactedUnifiedDiff("before.yaml", []byte(beforeYAML), "after.yaml", []byte(afterYAML))
+	redactKey := []byte("0123456789abcdef0123456789abcdef")
+	beforeRedacted, err := proxy.RedactYAMLForPreviewWithKey(redactKey, []byte(beforeYAML))
 	if err != nil {
-		t.Fatalf("RedactedUnifiedDiff: %v", err)
+		t.Fatalf("RedactYAMLForPreviewWithKey(before): %v", err)
 	}
+	afterRedacted, err := proxy.RedactYAMLForPreviewWithKey(redactKey, []byte(afterYAML))
+	if err != nil {
+		t.Fatalf("RedactYAMLForPreviewWithKey(after): %v", err)
+	}
+	diff := snapshot.UnifiedDiff("before.yaml", beforeRedacted, "after.yaml", afterRedacted)
 
 	// 1. 所有哨兵明文绝不能出现在脱敏 diff 中。
 	for _, sentinel := range []string{
@@ -362,8 +369,8 @@ proxy-providers:
 	}
 
 	// 2. 密码变动应体现为两个不同的 «redacted:<hash8>» 行。
-	oldTok := proxy.RedactToken(nodePass1)
-	newTok := proxy.RedactToken(nodePass2)
+	oldTok := proxy.RedactTokenWithKey(redactKey, nodePass1)
+	newTok := proxy.RedactTokenWithKey(redactKey, nodePass2)
 	if oldTok == newTok {
 		t.Fatalf("expected different redaction hashes for different secrets")
 	}

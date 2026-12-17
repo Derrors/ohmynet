@@ -196,14 +196,6 @@ func (d *DB) WithWriteTxCommit(ctx context.Context, fn func(tx *sql.Tx) error, c
 	return nil
 }
 
-// Vacuum 在写锁保护下执行 SQLite VACUUM 回收空间（仅供离线或手动维护调用，日常定时清理避免在写锁下全库重写）。
-func (d *DB) Vacuum(ctx context.Context) error {
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
-	_, err := d.writeDB.ExecContext(ctx, `VACUUM`)
-	return err
-}
-
 // IncrementalVacuum 在写锁下执行 PRAGMA incremental_vacuum(pages)，在开启 INCREMENTAL auto_vacuum 时
 // 渐进回收空闲页到操作系统，避免全库 VACUUM 带来的长时间停顿。
 func (d *DB) IncrementalVacuum(ctx context.Context, pages int) error {

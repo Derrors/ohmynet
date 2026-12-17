@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,7 +27,10 @@ func setupMihomoHTTPTest(t *testing.T) (*core.BaseApp, *mihomo.Service, http.Han
 	app := pbtest.NewApp(t)
 	auditSvc := audit.NewService(app, nil)
 	authSvc := auth.NewService(app, auditSvc, nil)
-	authSvc.SetSetupToken("setup-tok", "")
+	setupTok, _, setupTokErr := authSvc.EnsureSetupToken(context.Background(), t.TempDir(), "127.0.0.1:8787", slog.New(slog.DiscardHandler))
+	if setupTokErr != nil {
+		t.Fatalf("EnsureSetupToken: %v", setupTokErr)
+	}
 	mihomoSvc, err := mihomo.NewService(mihomo.ServiceConfig{
 		App:   app,
 		Audit: auditSvc,
@@ -37,7 +41,7 @@ func setupMihomoHTTPTest(t *testing.T) (*core.BaseApp, *mihomo.Service, http.Han
 	t.Cleanup(mihomoSvc.Stop)
 
 	adminRes, _, err := authSvc.Setup(context.Background(), "127.0.0.1", auth.SetupInput{
-		Token:    "setup-tok",
+		Token:    setupTok,
 		Email:    "admin@example.com",
 		Password: "StrongPassword!123",
 		Name:     "Admin",
@@ -168,7 +172,7 @@ func TestMihomoUpdateInstanceRollsBackWhenInTxHookFails(t *testing.T) {
 	created, err := mihomoSvc.CreateInstance(ctx, "admin", "127.0.0.1", mihomo.InstanceInput{
 		Name:          "tx-inst",
 		ControllerURL: "http://127.0.0.1:9090",
-		ConfigPath:    mihomo.StringOpt("/tmp/old-config.yaml"),
+		ConfigPath:    mihomo.OptionalString{Set: true, Value: "/tmp/old-config.yaml"},
 		ManageConfig:  &manageOn,
 	})
 	if err != nil {
@@ -192,7 +196,7 @@ func TestMihomoUpdateInstanceRollsBackWhenInTxHookFails(t *testing.T) {
 	manageOff := false
 	_, err = mihomoSvc.UpdateInstance(ctx, "admin", "127.0.0.1", created.ID, mihomo.InstanceInput{
 		Name:         "tx-inst-renamed",
-		ConfigPath:   mihomo.StringOpt("/tmp/new-config.yaml"),
+		ConfigPath:   mihomo.OptionalString{Set: true, Value: "/tmp/new-config.yaml"},
 		ManageConfig: &manageOff,
 	})
 	if !errors.Is(err, hookErr) {

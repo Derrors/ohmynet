@@ -45,6 +45,8 @@ type ServerConfig struct {
 	ProbeLimitPerMin    int
 	OwnIPsFn            func() []netip.Addr  // 可注入本机地址枚举函数（为空时枚举宿主网卡，测试应注入静态实现）
 	HasFamilyFn         func(ipv6 bool) bool // 可注入出网地址族探测函数（为空时枚举宿主网卡，测试应注入静态实现）
+	Store               *StateStore          // 可选：复用外部已打开的 StateStore；为空时按 DataDir 自动打开
+	FRPS                *FRPSManager         // 可选：复用外部创建的 FRPSManager；为空时自动创建
 }
 
 // Server 为 ohmynet-agent 的完整运行实例（HTTPS TLS 1.3 API + 内嵌 frps + 入站探测）。
@@ -102,15 +104,23 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		inContainerFn = defaultInContainer
 	}
 
-	store, initialCode, err := OpenStateStore(cfg.DataDir, cfg.Now)
-	if err != nil {
-		return nil, err
-	}
-	if initialCode != "" {
-		RegisterLogScrubSecret(initialCode)
+	store := cfg.Store
+	var initialCode string
+	if store == nil {
+		var err error
+		store, initialCode, err = OpenStateStore(cfg.DataDir, cfg.Now)
+		if err != nil {
+			return nil, err
+		}
+		if initialCode != "" {
+			RegisterLogScrubSecret(initialCode)
+		}
 	}
 
-	frpsMgr := NewFRPSManager(store, cfg.FRPSBindAddr, cfg.Logger)
+	frpsMgr := cfg.FRPS
+	if frpsMgr == nil {
+		frpsMgr = NewFRPSManager(store, cfg.FRPSBindAddr, cfg.Logger)
+	}
 	prober := NewProber(ProberConfig{
 		AllowPrivateTargets: cfg.AllowPrivateTargets,
 		FRPS:                frpsMgr,
@@ -165,16 +175,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 // InitialPairCode 返回首次初始化生成的一次性配对码（若从已有状态文件启动则为空）。
 func (s *Server) InitialPairCode() string {
 	return s.initialPairCode
-}
-
-// Store 返回状态存储（供测试与诊断使用）。
-func (s *Server) Store() *StateStore {
-	return s.store
-}
-
-// FRPS 返回内嵌 frps 管理器。
-func (s *Server) FRPS() *FRPSManager {
-	return s.frps
 }
 
 // SPKIFingerprint 返回本 agent 的 SPKI SHA-256 公钥指纹。

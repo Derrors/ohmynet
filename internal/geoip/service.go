@@ -492,45 +492,6 @@ func (s *Service) Lookup(ctx context.Context, rawIP string) *Location {
 	return s.lookupOnlineSingleflight(ctx, ip)
 }
 
-// LookupAsync 异步查询单个 IP，绝不阻塞调用方（供流量采集器调用）。
-func (s *Service) LookupAsync(ip string, cb func(*Location)) {
-	if cb == nil {
-		return
-	}
-	cls, _ := ClassifyIP(ip)
-	switch cls {
-	case IPClassInvalid:
-		return
-	case IPClassLocal:
-		cb(LocalLocation())
-		return
-	case IPClassReserved:
-		cb(ReservedLocation())
-		return
-	}
-
-	// 内存缓存快路径：避免为热点 IP 创建多余 goroutine。
-	cfg := s.Config()
-	if loc := s.getMemCache(ip); loc != nil && (cfg.Mode == ModeLocal || !isUnknownCountry(loc)) {
-		cb(loc)
-		return
-	}
-	if cfg.Mode != ModeLocal {
-		if loc := s.getUnknownCache(ip); loc != nil {
-			cb(loc)
-			return
-		}
-	}
-
-	s.workerWG.Add(1)
-	go func() {
-		defer s.workerWG.Done()
-		if loc := s.Lookup(s.workerCtx, ip); loc != nil {
-			cb(loc)
-		}
-	}()
-}
-
 // Close 停止在线 worker、自动下载循环并释放本地 MMDB 句柄。
 func (s *Service) Close() {
 	s.workerCancel()

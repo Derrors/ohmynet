@@ -290,11 +290,6 @@ func (w *Writer) recordFlushMetric(dur time.Duration, ok bool) {
 	}
 }
 
-// WriteSingle 为单条更新便捷封装（统一走批量实现保证单路径一致性）。
-func (w *Writer) WriteSingle(ctx context.Context, instanceID string, upd TrafficUpdate) error {
-	return w.WriteTrafficBatch(ctx, instanceID, []TrafficUpdate{upd})
-}
-
 // WriteTrafficBatch 将一批流量更新经由单写协程在单个事务中 upsert 到所有聚合表与事实表。
 func (w *Writer) WriteTrafficBatch(ctx context.Context, instanceID string, updates []TrafficUpdate) error {
 	return w.WriteTrafficBatchWithCommit(ctx, instanceID, updates, nil)

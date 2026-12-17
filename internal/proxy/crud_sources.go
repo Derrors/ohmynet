@@ -824,11 +824,7 @@ func normalizeManualNodeInput(in ManualNodeInput) (ProxyNode, string, error) {
 	return node, name, nil
 }
 
-func mergeRedactedNodeFields(orig, incoming ProxyNode) ProxyNode {
-	return mergeRedactedNodeFieldsWithKey(defaultRedactHMACKey, orig, incoming)
-}
-
-// mergeRedactedNodeFieldsWithKey 递归比对 incoming 与经同一 HMAC 密钥脱敏后的 orig（M8）：
+// mergeRedactedNodeFieldsWithKey 递归比对 incoming 与经同一 HMAC 密钥脱敏后的 orig：
 // 只要任意层级（含 plugin-opts.password、ws-opts.headers.Host 等嵌套 map/slice）的值等于对应的脱敏占位符，
 // 即还原为 orig 中的原始明文值，确保前端原样回传编辑表单不会把 «redacted:...» 字面量写入密文。
 func mergeRedactedNodeFieldsWithKey(key []byte, orig, incoming ProxyNode) ProxyNode {

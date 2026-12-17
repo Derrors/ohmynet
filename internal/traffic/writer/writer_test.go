@@ -35,7 +35,7 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 
 	t.Run("single update writes domain, IP, proxy, rule, hourly, and device stats", func(t *testing.T) {
 		db, w := newTestWriter(t)
-		err := w.WriteSingle(ctx, testInst, writer.TrafficUpdate{
+		err := w.WriteTrafficBatch(ctx, testInst, []writer.TrafficUpdate{{
 			Domain:      "example.com",
 			IP:          "203.0.113.4",
 			Chain:       "ProxyA",
@@ -46,7 +46,7 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 			Download:    200,
 			SourceIP:    "192.168.1.10",
 			TimestampMS: time.Now().UnixMilli(),
-		})
+		}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -78,14 +78,14 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 
 	t.Run("skips zero-traffic updates", func(t *testing.T) {
 		db, w := newTestWriter(t)
-		if err := w.WriteSingle(ctx, testInst, writer.TrafficUpdate{
+		if err := w.WriteTrafficBatch(ctx, testInst, []writer.TrafficUpdate{{
 			Domain: "zero.example.com",
 			IP:     "0.0.0.0",
 			Chain:  "DIRECT",
 			Chains: []string{"DIRECT"},
 			Rule:   "Match",
 			Upload: 0, Download: 0,
-		}); err != nil {
+		}}); err != nil {
 			t.Fatal(err)
 		}
 		var cnt int
@@ -203,7 +203,7 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 		w.SetBeforeCommitHook(func(_ *sql.Tx) error {
 			return errors.New("simulated disk failure before commit")
 		})
-		err := w.WriteSingle(ctx, testInst, writer.TrafficUpdate{
+		err := w.WriteTrafficBatch(ctx, testInst, []writer.TrafficUpdate{{
 			Domain:      "atomic.example.com",
 			IP:          "203.0.113.20",
 			Chain:       "DIRECT",
@@ -213,7 +213,7 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 			Download:    1000,
 			SourceIP:    "192.168.1.50",
 			TimestampMS: time.Now().UnixMilli(),
-		})
+		}})
 		if err == nil {
 			t.Fatalf("expected simulated commit error")
 		}
@@ -228,7 +228,7 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 
 		// 清除故障后重试应干净落库且无双倍计数
 		w.SetBeforeCommitHook(nil)
-		if err := w.WriteSingle(ctx, testInst, writer.TrafficUpdate{
+		if err := w.WriteTrafficBatch(ctx, testInst, []writer.TrafficUpdate{{
 			Domain:      "atomic.example.com",
 			IP:          "203.0.113.20",
 			Chain:       "DIRECT",
@@ -238,7 +238,7 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 			Download:    1000,
 			SourceIP:    "192.168.1.50",
 			TimestampMS: time.Now().UnixMilli(),
-		}); err != nil {
+		}}); err != nil {
 			t.Fatal(err)
 		}
 		var up, down int64
@@ -255,8 +255,8 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 			Domain: "shared.example.com", IP: "203.0.113.5", Chain: "DIRECT", Chains: []string{"DIRECT"},
 			Rule: "Match", Upload: 100, Download: 200, SourceIP: "192.168.1.2", TimestampMS: nowMS,
 		}
-		_ = w.WriteSingle(ctx, "inst-A", upd)
-		_ = w.WriteSingle(ctx, "inst-B", upd)
+		_ = w.WriteTrafficBatch(ctx, "inst-A", []writer.TrafficUpdate{upd})
+		_ = w.WriteTrafficBatch(ctx, "inst-B", []writer.TrafficUpdate{upd})
 		_ = w.WriteCountryBatch(ctx, "inst-A", []writer.CountryUpdate{{Country: "US", CountryName: "United States", Continent: "NA", Upload: 100, Download: 200, TimestampMS: nowMS}})
 		_ = w.WriteCountryBatch(ctx, "inst-B", []writer.CountryUpdate{{Country: "US", CountryName: "United States", Continent: "NA", Upload: 100, Download: 200, TimestampMS: nowMS}})
 

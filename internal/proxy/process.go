@@ -486,25 +486,8 @@ var RegionPresets = []RegionPreset{
 	{Code: "RU", DisplayName: "俄罗斯", Regex: `(?i)(?:俄罗斯|俄羅斯|莫斯科|🇷🇺|(?:^|[^A-Za-z])(?:RU|Russia|Moscow)(?:[^A-Za-z]|$))`},
 }
 
-var compiledRegionPresets = func() map[string]*regexp.Regexp {
-	m := make(map[string]*regexp.Regexp, len(RegionPresets))
-	for _, p := range RegionPresets {
-		m[p.Code] = regexp.MustCompile(p.Regex)
-	}
-	return m
-}()
-
-// MatchRegion 判断节点名称是否匹配指定地域代码（按词边界匹配，避免 Russia/Australia 误匹配 US）。
-func MatchRegion(nodeName, regionCode string) bool {
-	re, ok := compiledRegionPresets[strings.ToUpper(strings.TrimSpace(regionCode))]
-	if !ok {
-		return false
-	}
-	return re.MatchString(nodeName)
-}
-
 // stripForbiddenSubscriptionKeysRecursive 按 mihomo 键名规范化（大小写不敏感、_ 等同于 -）
-// 递归剥离节点顶层及嵌套 map/slice 中的 interface-name、routing-mark、dialer-proxy 字段（B3）。
+// 递归剥离节点顶层及嵌套 map/slice 中的 interface-name、routing-mark、dialer-proxy 字段。
 func stripForbiddenSubscriptionKeysRecursive(m map[string]any, prefix string) []string {
 	var stripped []string
 	for k, v := range m {

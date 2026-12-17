@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -379,9 +380,12 @@ func TestPreviewAndDiscardRejectMalformedOrConflictingScopeInput(t *testing.T) {
 	srvA := newTestTunnelServer(t, svc, "scope-a", false)
 	srvB := newTestTunnelServer(t, svc, "scope-b", false)
 
-	env.authSvc.SetSetupToken("setup-tok-scope", "test")
+	setupTok, _, setupTokErr := env.authSvc.EnsureSetupToken(context.Background(), t.TempDir(), "127.0.0.1:8787", slog.New(slog.DiscardHandler))
+	if setupTokErr != nil {
+		t.Fatalf("EnsureSetupToken: %v", setupTokErr)
+	}
 	adminRes, _, err := env.authSvc.Setup(ctx, "127.0.0.1", auth.SetupInput{
-		Token:    "setup-tok-scope",
+		Token:    setupTok,
 		Email:    "admin@example.com",
 		Password: "StrongPassword123!",
 		Name:     "Admin",

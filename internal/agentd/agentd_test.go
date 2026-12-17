@@ -225,8 +225,16 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 	var logBuf syncedBuffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
+	dataDir := filepath.Join(t.TempDir(), "agent")
+	store, initCode, err := agentd.OpenStateStore(dataDir, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if initCode != "" {
+		agentd.RegisterLogScrubSecret(initCode)
+	}
 	srv, err := agentd.NewServer(agentd.ServerConfig{
-		DataDir:             filepath.Join(t.TempDir(), "agent"),
+		DataDir:             dataDir,
 		ListenAddr:          "127.0.0.1:0",
 		FRPSBindAddr:        "127.0.0.1",
 		Version:             "test-v1",
@@ -235,6 +243,7 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 		AuthFailLimitPerMin: 12,
 		OwnIPsFn:            func() []netip.Addr { return nil },
 		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
+		Store:               store,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -275,17 +284,17 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 		}
 	}
 	// 5 次错码后（未达限流 12）初始配对码仍有效，可直接配对成功；随后二次复用返回与错码一致的 401。
-	stInitOK, _ := doPair(srv.InitialPairCode())
+	stInitOK, _ := doPair(initCode)
 	if stInitOK != http.StatusOK {
 		t.Fatalf("expected initial pair code to remain valid after 5 wrong attempts within rate limit, got %d", stInitOK)
 	}
-	stInitReuse, bodyInitReuse := doPair(srv.InitialPairCode())
+	stInitReuse, bodyInitReuse := doPair(initCode)
 	if stInitReuse != http.StatusUnauthorized || string(bodyInitReuse) != string(bodyWrong) {
 		t.Fatalf("expected identical 401 after successful single-use consumption, got %d %s vs %s", stInitReuse, bodyInitReuse, bodyWrong)
 	}
 
 	// 2. 通过在线刷新（模拟 pair-code 子命令）签发新码 -> 过期返回相同错误。
-	_, expCode, _, err := srv.Store().IssuePairCode()
+	_, expCode, _, err := store.IssuePairCode()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +305,7 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 	}
 
 	// 3. 正确配对两个客户端（A、B），且同一配对码二次复用返回相同错误。
-	_, codeA, _, err := srv.Store().IssuePairCode()
+	_, codeA, _, err := store.IssuePairCode()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +322,7 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 		t.Fatalf("expected identical 401 on reused pair code, got %d %s", stReuse, bodyReuse)
 	}
 
-	_, codeB, _, err := srv.Store().IssuePairCode()
+	_, codeB, _, err := store.IssuePairCode()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -709,14 +718,25 @@ func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
 	var logBuf syncedBuffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
+	frpsDir := filepath.Join(t.TempDir(), "frps-agent")
+	frpsStore, frpsInitCode, err := agentd.OpenStateStore(frpsDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frpsInitCode != "" {
+		agentd.RegisterLogScrubSecret(frpsInitCode)
+	}
+	frpsMgr := agentd.NewFRPSManager(frpsStore, "127.0.0.1", logger)
 	srv, err := agentd.NewServer(agentd.ServerConfig{
-		DataDir:             filepath.Join(t.TempDir(), "frps-agent"),
+		DataDir:             frpsDir,
 		ListenAddr:          "127.0.0.1:0",
 		FRPSBindAddr:        "127.0.0.1",
 		AllowPrivateTargets: false, // frps_port 例外在关闭测试开关时也必须工作！
 		Logger:              logger,
 		OwnIPsFn:            func() []netip.Addr { return nil },
 		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
+		Store:               frpsStore,
+		FRPS:                frpsMgr,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -733,7 +753,7 @@ func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
 	client := newPinnedTestClient(t, srv.SPKIFingerprint())
 	defer client.CloseIdleConnections()
 	baseURL := "https://" + srv.Addr()
-	pairBody, _ := json.Marshal(agentproto.PairRequest{PairCode: srv.InitialPairCode()})
+	pairBody, _ := json.Marshal(agentproto.PairRequest{PairCode: frpsInitCode})
 	resp, err := client.Post(baseURL+agentproto.PathPair, "application/json", bytes.NewReader(pairBody))
 	if err != nil {
 		t.Fatal(err)
@@ -892,7 +912,7 @@ func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
 		t.Fatalf("expected 500 on occupied bindPort apply failure, got %d", resFail.StatusCode)
 	}
 	// 验证已自动回滚回 frpsPort 仍在运行且版本号仍为 1
-	stAfter := srv.FRPS().Status()
+	stAfter := frpsMgr.Status()
 	if !stAfter.Running || stAfter.BindPort != frpsPort || stAfter.ConfigVersion != "1" {
 		t.Fatalf("expected auto-rollback to running port %d version 1, got %+v", frpsPort, stAfter)
 	}

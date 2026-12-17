@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -504,7 +505,10 @@ func TestMihomoInstancesServiceCRUDResolveAndDeleteHooks(t *testing.T) {
 
 	auditSvc := audit.NewService(app, nil)
 	authSvc := auth.NewService(app, auditSvc, nil)
-	authSvc.SetSetupToken("setup-tok", "")
+	setupTok, _, setupTokErr := authSvc.EnsureSetupToken(context.Background(), t.TempDir(), "127.0.0.1:8787", slog.New(slog.DiscardHandler))
+	if setupTokErr != nil {
+		t.Fatalf("EnsureSetupToken: %v", setupTokErr)
+	}
 	km, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{DataRootDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
@@ -516,7 +520,7 @@ func TestMihomoInstancesServiceCRUDResolveAndDeleteHooks(t *testing.T) {
 
 	ctx := context.Background()
 	adminRes, _, err := authSvc.Setup(ctx, "127.0.0.1", auth.SetupInput{
-		Token:    "setup-tok",
+		Token:    setupTok,
 		Email:    "admin@example.com",
 		Password: "StrongPassword123!",
 		Name:     "Admin",

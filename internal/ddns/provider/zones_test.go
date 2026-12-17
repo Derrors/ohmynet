@@ -108,7 +108,10 @@ func TestProviderListZonesAndLongestMatch(t *testing.T) {
 	emptyRec := provider.Record{Zone: "example.com", Name: "app.example.com", Type: "A"}
 	fakeStore := provider.NewFakeStore()
 	seeded := fakeStore.Seed("p-fake", provider.Record{Zone: "example.com", Name: "app.example.com", Type: "A", Value: "203.0.113.9"})
-	fakeProv := provider.NewFakeProvider("p-fake", fakeStore)
+	fakeProv := provider.NewFakeProviderWithOptions(provider.FakeProviderOptions{
+		ProviderID: "p-fake",
+		Store:      fakeStore,
+	})
 	if err := fakeProv.Delete(ctx, emptyRec); err != provider.ErrRecordIDRequired {
 		t.Fatalf("fake Delete(empty ID) expected ErrRecordIDRequired, got: %v", err)
 	}

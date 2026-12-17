@@ -261,7 +261,8 @@ dns:
   nameserver:
     - https://dns.example.com/dns-query/ZZDOHPATH
 `
-	out, err := proxy.RedactYAMLForPreview([]byte(in))
+	redactKey := []byte("0123456789abcdef0123456789abcdef")
+	out, err := proxy.RedactYAMLForPreviewWithKey(redactKey, []byte(in))
 	if err != nil {
 		t.Fatal(err)
 	}

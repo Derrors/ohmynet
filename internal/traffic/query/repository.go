@@ -142,11 +142,6 @@ func (r *Repository) GetGlobalSummary(ctx context.Context, instanceCount int) (r
 	return out, nil
 }
 
-// GetRecentConnections 已废弃接口（neko-master 已停写 connection_logs），恒返回空切片保持兼容。
-func (r *Repository) GetRecentConnections(_ context.Context, _ string, _ int) []any {
-	return []any{}
-}
-
 // -----------------------------------------------------------------------------
 // Domain Queries
 // -----------------------------------------------------------------------------

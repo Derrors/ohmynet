@@ -35,12 +35,12 @@ func TestSanitizeSubRequestPathAndError(t *testing.T) {
 			URL: "http://127.0.0.1:8787" + target,
 			Err: errors.New("connection refused"),
 		}
-		gotErr := SanitizeSubError(req, urlErr)
+		gotErr := SanitizeSubErrorWithBase(nil, req, urlErr)
 		if strings.Contains(gotErr, tok) {
-			t.Fatalf("SanitizeSubError(%q) leaked token: %q", target, gotErr)
+			t.Fatalf("SanitizeSubErrorWithBase(%q) leaked token: %q", target, gotErr)
 		}
 		if !strings.Contains(gotErr, SubRedactedPath) {
-			t.Fatalf("SanitizeSubError(%q) missing %q: %q", target, SubRedactedPath, gotErr)
+			t.Fatalf("SanitizeSubErrorWithBase(%q) missing %q: %q", target, SubRedactedPath, gotErr)
 		}
 	}
 

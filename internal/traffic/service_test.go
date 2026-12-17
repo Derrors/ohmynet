@@ -322,17 +322,11 @@ func TestStatsControllerLocalDailyBucketsAndSummaryAPIs(t *testing.T) {
 		"/api/traffic/devices/ips?sourceIP=192.168.1.10",
 		"/api/traffic/hourly?hours=24",
 		"/api/traffic/trend?minutes=60",
-		"/api/traffic/connections",
 	} {
 		rec := env.doReq(http.MethodGet, ep, env.viewerTok, "")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s failed: %d %s", ep, rec.Code, rec.Body.String())
 		}
-	}
-
-	// /api/traffic/connections must return []
-	if rec := env.doReq(http.MethodGet, "/api/traffic/connections", env.viewerTok, ""); strings.TrimSpace(rec.Body.String()) != "[]" {
-		t.Fatalf("expected /api/traffic/connections to return [], got %s", rec.Body.String())
 	}
 
 	// Invalid time range (start without end) -> 400

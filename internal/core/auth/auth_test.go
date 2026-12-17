@@ -224,9 +224,18 @@ func TestFirstTimeSetupRequiresOneTimeToken(t *testing.T) {
 	}
 }
 
+func ensureTestSetupToken(t *testing.T, authSvc *auth.Service, rootDir string) string {
+	t.Helper()
+	tok, _, err := authSvc.EnsureSetupToken(context.Background(), rootDir, "127.0.0.1:8787", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("EnsureSetupToken: %v", err)
+	}
+	return tok
+}
+
 func TestConcurrentSetupOnlyCreatesOneAdmin(t *testing.T) {
-	_, _, authSvc, _, _ := setupAuthTestEnv(t, nil)
-	authSvc.SetSetupToken("concurrent-test-token", "")
+	_, _, authSvc, _, rootDir := setupAuthTestEnv(t, nil)
+	setupTok := ensureTestSetupToken(t, authSvc, rootDir)
 
 	var okCount atomic.Int32
 	var wg sync.WaitGroup
@@ -235,7 +244,7 @@ func TestConcurrentSetupOnlyCreatesOneAdmin(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			_, _, err := authSvc.Setup(context.Background(), "192.0.2.1", auth.SetupInput{
-				Token:    "concurrent-test-token",
+				Token:    setupTok,
 				Email:    "admin@example.com",
 				Password: "StrongPassword123!",
 				Name:     "Admin",
@@ -253,8 +262,8 @@ func TestConcurrentSetupOnlyCreatesOneAdmin(t *testing.T) {
 }
 
 func TestSetupRateLimitPerIP(t *testing.T) {
-	_, _, authSvc, mux, _ := setupAuthTestEnv(t, nil)
-	authSvc.SetSetupToken("valid-setup-token", "")
+	_, _, authSvc, mux, rootDir := setupAuthTestEnv(t, nil)
+	setupTok := ensureTestSetupToken(t, authSvc, rootDir)
 	authSvc.SetSetupLimiter(auth.NewLoginLimiter(auth.LimiterConfig{
 		MaxIPFailures:   3,
 		FailureWindow:   10 * time.Minute,
@@ -297,7 +306,7 @@ func TestSetupRateLimitPerIP(t *testing.T) {
 	}
 
 	// 另一来源 IP 仍可凭正确 token 完成初始化。
-	req := httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"token":"valid-setup-token","email":"admin@example.com","password":"StrongPassword123!"}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"token":"`+setupTok+`","email":"admin@example.com","password":"StrongPassword123!"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "192.0.2.89:5555"
 	rec := httptest.NewRecorder()
@@ -315,11 +324,11 @@ func TestConcurrentLoginRateLimitIsAtomic(t *testing.T) {
 		FailureWindow:      15 * time.Minute,
 		LockoutDuration:    15 * time.Minute,
 	})
-	_, _, authSvc, mux, _ := setupAuthTestEnv(t, limiter)
-	authSvc.SetSetupToken("tok", "")
+	_, _, authSvc, mux, rootDir := setupAuthTestEnv(t, limiter)
+	setupTok := ensureTestSetupToken(t, authSvc, rootDir)
 
 	if _, _, err := authSvc.Setup(context.Background(), "192.0.2.1", auth.SetupInput{
-		Token:    "tok",
+		Token:    setupTok,
 		Email:    "admin@example.com",
 		Password: "CorrectPassword123!",
 		Name:     "Admin",
@@ -373,11 +382,11 @@ func TestLoginLockoutExpiryAndLogoutRevokesToken(t *testing.T) {
 		Now:                func() time.Time { return now },
 	})
 
-	_, auditSvc, authSvc, mux, _ := setupAuthTestEnv(t, limiter)
-	authSvc.SetSetupToken("tok", "")
+	_, auditSvc, authSvc, mux, rootDir := setupAuthTestEnv(t, limiter)
+	setupTok := ensureTestSetupToken(t, authSvc, rootDir)
 
 	if _, _, err := authSvc.Setup(context.Background(), "192.0.2.10", auth.SetupInput{
-		Token:    "tok",
+		Token:    setupTok,
 		Email:    "admin@example.com",
 		Password: "CorrectPassword123!",
 		Name:     "Admin",

@@ -392,7 +392,18 @@ func reserveDistinctLoopbackPorts(t *testing.T, n int) []int {
 	return ports
 }
 
-func startLocalAgentD(t *testing.T, dataDir string, listenAddr string, nowFn func() time.Time, allowPrivate bool) *agentd.Server {
+type testAgentD struct {
+	*agentd.Server
+	store           *agentd.StateStore
+	frps            *agentd.FRPSManager
+	initialPairCode string
+}
+
+func (a *testAgentD) InitialPairCode() string   { return a.initialPairCode }
+func (a *testAgentD) Store() *agentd.StateStore { return a.store }
+func (a *testAgentD) FRPS() *agentd.FRPSManager { return a.frps }
+
+func startLocalAgentD(t *testing.T, dataDir string, listenAddr string, nowFn func() time.Time, allowPrivate bool) *testAgentD {
 	t.Helper()
 	if dataDir == "" {
 		dataDir = t.TempDir()
@@ -400,6 +411,15 @@ func startLocalAgentD(t *testing.T, dataDir string, listenAddr string, nowFn fun
 	if listenAddr == "" {
 		listenAddr = "127.0.0.1:0"
 	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	store, initialCode, err := agentd.OpenStateStore(dataDir, nowFn)
+	if err != nil {
+		t.Fatalf("agentd.OpenStateStore: %v", err)
+	}
+	if initialCode != "" {
+		agentd.RegisterLogScrubSecret(initialCode)
+	}
+	frpsMgr := agentd.NewFRPSManager(store, "127.0.0.1", logger)
 	srv, err := agentd.NewServer(agentd.ServerConfig{
 		DataDir:             dataDir,
 		ListenAddr:          listenAddr,
@@ -407,9 +427,11 @@ func startLocalAgentD(t *testing.T, dataDir string, listenAddr string, nowFn fun
 		Version:             "test-v1",
 		AllowPrivateTargets: allowPrivate,
 		Now:                 nowFn,
-		Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:              logger,
 		OwnIPsFn:            func() []netip.Addr { return nil },
 		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
+		Store:               store,
+		FRPS:                frpsMgr,
 	})
 	if err != nil {
 		t.Fatalf("agentd.NewServer: %v", err)
@@ -422,7 +444,12 @@ func startLocalAgentD(t *testing.T, dataDir string, listenAddr string, nowFn fun
 		defer cancel()
 		_ = srv.Close(ctx)
 	})
-	return srv
+	return &testAgentD{
+		Server:          srv,
+		store:           store,
+		frps:            frpsMgr,
+		initialPairCode: initialCode,
+	}
 }
 
 func generateSelfSignedTLS(t *testing.T) tls.Certificate {

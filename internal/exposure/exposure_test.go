@@ -1056,7 +1056,10 @@ func TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery(t *testing.T)
 	if p4.OverwriteExisting {
 		t.Fatalf("expected OverwriteExisting=false initially")
 	}
-	fakeProv := provider.NewFakeProvider(provID, env.fakeStore)
+	fakeProv := provider.NewFakeProviderWithOptions(provider.FakeProviderOptions{
+		ProviderID: provID,
+		Store:      env.fakeStore,
+	})
 	if _, err := fakeProv.Upsert(ctx, provider.Record{Zone: "example.com", Name: "val.example.com", Type: "A", Value: "203.0.113.77", TTL: 120}); err != nil {
 		t.Fatal(err)
 	}

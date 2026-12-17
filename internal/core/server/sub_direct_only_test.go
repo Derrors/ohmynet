@@ -155,7 +155,7 @@ rules:
 		t.Fatalf("new router: %v", err)
 	}
 	se := &core.ServeEvent{App: app, Router: pbRouter}
-	server.RegisterRoutes(se, svcs, nil)
+	server.RegisterRoutesWithOptions(se, svcs, nil, server.RouteOptions{})
 	mux, err := pbRouter.BuildMux()
 	if err != nil {
 		t.Fatalf("build mux: %v", err)

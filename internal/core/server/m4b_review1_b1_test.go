@@ -152,7 +152,7 @@ rules:
 		t.Fatal(err)
 	}
 	se := &core.ServeEvent{App: app, Router: pbRouter}
-	server.RegisterRoutes(se, svcs, nil)
+	server.RegisterRoutesWithOptions(se, svcs, nil, server.RouteOptions{})
 	mux, err := pbRouter.BuildMux()
 	if err != nil {
 		t.Fatal(err)

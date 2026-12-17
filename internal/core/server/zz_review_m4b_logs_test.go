@@ -26,7 +26,7 @@ func TestZZReviewM4bLogsPathVariants(t *testing.T) {
 		t.Fatal(err)
 	}
 	se := &core.ServeEvent{App: e.app, Router: pbRouter}
-	server.RegisterRoutes(se, e.svcs, nil)
+	server.RegisterRoutesWithOptions(se, e.svcs, nil, server.RouteOptions{})
 	mux, err := pbRouter.BuildMux()
 	if err != nil {
 		t.Fatal(err)

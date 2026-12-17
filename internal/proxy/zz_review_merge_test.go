@@ -12,7 +12,8 @@ func TestZZReviewMergeRedactedNested(t *testing.T) {
 		"plugin": "shadow-tls", "plugin-opts": map[string]any{"host": "a.example.com", "password": "nested", "version": 3},
 		"ws-opts": map[string]any{"headers": map[string]any{"Host": "cdn.example.com"}},
 	}
-	back := mergeRedactedNodeFields(orig, RedactProxyNodeForAPI(orig))
+	key := []byte("0123456789abcdef0123456789abcdef")
+	back := mergeRedactedNodeFieldsWithKey(key, orig, RedactProxyNodeForAPIWithKey(key, orig))
 	if !reflect.DeepEqual(map[string]any(orig), map[string]any(back)) {
 		t.Errorf("round-trip through API redaction corrupts node:\norig=%v\nback=%v", orig, back)
 	}

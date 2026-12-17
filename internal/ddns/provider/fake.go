@@ -167,14 +167,6 @@ type FakeProvider struct {
 	httpClient      *http.Client
 }
 
-// NewFakeProvider 创建指向共享 FakeStore 的模拟服务商。
-func NewFakeProvider(providerID string, store *FakeStore) *FakeProvider {
-	return NewFakeProviderWithOptions(FakeProviderOptions{
-		ProviderID: providerID,
-		Store:      store,
-	})
-}
-
 // NewFakeProviderWithOptions 创建带可选 challtestsrv 同步能力的模拟服务商。
 func NewFakeProviderWithOptions(opts FakeProviderOptions) *FakeProvider {
 	store := opts.Store

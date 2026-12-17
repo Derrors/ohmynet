@@ -61,7 +61,7 @@ func setupServerTestEnv(t *testing.T) (core.App, *server.Services, http.Handler)
 		"assets/app.js": {Data: []byte("console.log('ok');")},
 	}
 	se := &core.ServeEvent{App: app, Router: pbRouter}
-	server.RegisterRoutes(se, svcs, webFS)
+	server.RegisterRoutesWithOptions(se, svcs, webFS, server.RouteOptions{})
 
 	mux, err := pbRouter.BuildMux()
 	if err != nil {
@@ -197,7 +197,7 @@ func TestHealthReportsMasterKeyMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.RegisterRoutes(&core.ServeEvent{App: app, Router: pbRouter}, svcs2, nil)
+	server.RegisterRoutesWithOptions(&core.ServeEvent{App: app, Router: pbRouter}, svcs2, nil, server.RouteOptions{})
 	mux, err := pbRouter.BuildMux()
 	if err != nil {
 		t.Fatal(err)
@@ -329,7 +329,7 @@ func TestCORSDisabledByDefaultAndExplicitOriginsWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	pbRouter.Bind(apis.CORS(apis.CORSConfig{}))
-	server.RegisterRoutes(&core.ServeEvent{App: app, Router: pbRouter}, svcs, nil)
+	server.RegisterRoutesWithOptions(&core.ServeEvent{App: app, Router: pbRouter}, svcs, nil, server.RouteOptions{})
 	mux, err := pbRouter.BuildMux()
 	if err != nil {
 		t.Fatal(err)
@@ -412,7 +412,7 @@ func TestM1RoutesRegisteredAndFakeProviderVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.RegisterRoutes(&core.ServeEvent{App: app, Router: r1}, svcsDefault, nil)
+	server.RegisterRoutesWithOptions(&core.ServeEvent{App: app, Router: r1}, svcsDefault, nil, server.RouteOptions{})
 	mux1, err := r1.BuildMux()
 	if err != nil {
 		t.Fatal(err)
@@ -972,7 +972,7 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 		t.Fatal(err)
 	}
 	se := &core.ServeEvent{App: app, Router: pbRouter}
-	server.RegisterRoutes(se, svcs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+	server.RegisterRoutesWithOptions(se, svcs, fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.RouteOptions{})
 	mux, err := pbRouter.BuildMux()
 	if err != nil {
 		t.Fatal(err)

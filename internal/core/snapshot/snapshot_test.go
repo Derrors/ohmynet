@@ -20,7 +20,7 @@ import (
 func newSnapshotTestSvc(t *testing.T) *snapshot.Service {
 	t.Helper()
 	app := pbtest.NewApp(t)
-	return snapshot.NewService(app)
+	return snapshot.NewServiceWithKey(app, nil)
 }
 
 func TestSnapshotSaveDeduplicationAndHistory(t *testing.T) {
@@ -339,7 +339,7 @@ func TestEncryptedSnapshotStorageRedactionAndDiffGuard(t *testing.T) {
 	}
 
 	// 6. 无主密钥时拒绝保存加密快照
-	noKeySvc := snapshot.NewService(app)
+	noKeySvc := snapshot.NewServiceWithKey(app, nil)
 	if _, _, err := noKeySvc.Save(ctx, snapshot.SaveInput{
 		Module:    "mihomo_config",
 		Target:    "mihomo:demo:config",

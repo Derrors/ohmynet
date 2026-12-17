@@ -81,15 +81,10 @@ type InstanceDTO struct {
 	MutationSeq uint64 `json:"-"`
 }
 
-// OptionalString 区分 JSON 字段「未传（保留原值）」「显式传 null 或空串（清空）」与「显式传非空串（更新）」（M6）。
+// OptionalString 区分 JSON 字段「未传（保留原值）」「显式传 null 或空串（清空）」与「显式传非空串（更新）」。
 type OptionalString struct {
 	Set   bool
 	Value string
-}
-
-// StringOpt 构造显式赋值的 OptionalString（便于 Go 测试与调用方使用）。
-func StringOpt(v string) OptionalString {
-	return OptionalString{Set: true, Value: v}
 }
 
 // UnmarshalJSON 在字段出现在 JSON 对象中时将 Set 置为 true；null 与 "" 均解码为空字符串。

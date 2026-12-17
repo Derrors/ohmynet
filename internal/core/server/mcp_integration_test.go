@@ -157,7 +157,7 @@ func setupFullMCPServerEnv(t *testing.T, onOutbound func(netx.TraceEvent)) (core
 		t.Fatalf("create router: %v", err)
 	}
 	se := &core.ServeEvent{App: app, Router: router}
-	server.RegisterRoutes(se, svcs, nil)
+	server.RegisterRoutesWithOptions(se, svcs, nil, server.RouteOptions{})
 	mux, err := router.BuildMux()
 	if err != nil {
 		t.Fatalf("build mux: %v", err)

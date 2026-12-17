@@ -40,15 +40,6 @@ type Config struct {
 	AutoCleanup bool `json:"auto_cleanup"`
 }
 
-// DefaultConfig 返回默认保留配置（7 天分钟级、30 天小时级、默认开启自动清理）。
-func DefaultConfig() Config {
-	return Config{
-		MinuteDays:  DefaultMinuteRetentionDays,
-		HourlyDays:  DefaultHourlyRetentionDays,
-		AutoCleanup: true,
-	}
-}
-
 // CleanupResult 记录单次清理删除的明细行数。
 type CleanupResult struct {
 	MinuteStatsDeleted         int64
