@@ -172,7 +172,7 @@ rules:
 		}
 	}
 
-	// M11：反引号多段按顺序输出（JP 在 HK 前）；无效 filter / exclude-filter 绝不放宽为全部节点，必须回退 DIRECT 并告警。
+	// 反引号多段按顺序输出（JP 在 HK 前）；无效 filter / exclude-filter 绝不放宽为全部节点，必须回退 DIRECT 并告警。
 	groupByName := make(map[string]map[string]any)
 	for _, g := range parsed.ProxyGroups {
 		name, _ := g["name"].(string)
@@ -180,12 +180,12 @@ rules:
 	}
 	ordMembers := toStringList(groupByName["OrderedMultiFilter"]["proxies"])
 	if len(ordMembers) != 2 || ordMembers[0] != "Inline-JP" || ordMembers[1] != "Inline-HK" {
-		t.Fatalf("M11: expected OrderedMultiFilter=[Inline-JP, Inline-HK], got %v", ordMembers)
+		t.Fatalf("expected OrderedMultiFilter=[Inline-JP, Inline-HK], got %v", ordMembers)
 	}
 	for _, badGroup := range []string{"BadFilterGroup", "BadExcludeGroup"} {
 		members := toStringList(groupByName[badGroup]["proxies"])
 		if len(members) != 1 || members[0] != "DIRECT" {
-			t.Fatalf("M11: invalid regex in %s must fall back to [DIRECT] (never relax to all nodes), got %v", badGroup, members)
+			t.Fatalf("invalid regex in %s must fall back to [DIRECT] (never relax to all nodes), got %v", badGroup, members)
 		}
 	}
 
@@ -228,7 +228,7 @@ rules:
 	if _, err := h.svc.SwitchProxyMode(ctx, "admin", "192.0.2.1", h.instanceID, proxy.ProxyModeFull); err != nil {
 		t.Fatalf("switch full: %v", err)
 	}
-	// M11：通过 CRUD 创建含负向前瞻 exclude-filter 的策略组，验证 CRUD 校验与 Compile 均支持 mihomo regexp2 语法。
+	// 通过 CRUD 创建含负向前瞻 exclude-filter 的策略组，验证 CRUD 校验与 Compile 均支持 mihomo regexp2 语法。
 	if _, err := h.svc.CreateGroup(ctx, "admin", "192.0.2.1", h.instanceID, proxy.GroupInput{
 		Name:          "LookaheadOnlyHK",
 		Type:          "select",

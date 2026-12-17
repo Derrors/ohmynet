@@ -119,7 +119,7 @@ type UpdateTokenInput struct {
 	ClearExpiresAt bool      `json:"clear_expires_at,omitempty"`
 }
 
-// ToolAnnotations 对应 MCP 协议 ToolAnnotations（D3(a) 全部只读）。
+// ToolAnnotations 对应 MCP 协议 ToolAnnotations（全部工具只读）。
 type ToolAnnotations struct {
 	ReadOnlyHint    bool  `json:"readOnlyHint"`
 	DestructiveHint *bool `json:"destructiveHint"`
@@ -149,7 +149,7 @@ type CallOutcome struct {
 }
 
 // -----------------------------------------------------------------------------
-// D3(b) 窄只读 Reader 接口（仅包含 Get/List/Query 只读查询方法，禁止任何写方法）
+// 窄只读 Reader 接口（仅包含 Get/List/Query 只读查询方法，禁止任何写方法）
 // -----------------------------------------------------------------------------
 
 // DiagnosticsReader 只读访问 netdiag 已存储报告与环境画像（不触发诊断）。

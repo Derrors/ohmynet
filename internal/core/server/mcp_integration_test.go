@@ -901,7 +901,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	gotOutbound := append([]netx.TraceEvent(nil), outbound...)
 	traceMu.Unlock()
 	if len(gotOutbound) != 0 {
-		t.Fatalf("D3(c) violation: expected 0 outbound network events during all 14 MCP tool calls, got %d: %+v", len(gotOutbound), gotOutbound)
+		t.Fatalf("read-only MCP isolation violation: expected 0 outbound network events during all 14 MCP tool calls, got %d: %+v", len(gotOutbound), gotOutbound)
 	}
 
 	afterSnap := snapshotBusinessCollections(t, app)

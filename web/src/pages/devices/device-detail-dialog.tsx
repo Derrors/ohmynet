@@ -355,7 +355,7 @@ export function DeviceDetailDialog({
             </div>
           )}
 
-          {/* M12：手动维护厂商（含手动清空）时提供「恢复自动识别」操作 */}
+          {/* 手动维护厂商（含手动清空）时提供「恢复自动识别」操作 */}
           {isAdmin &&
             device.vendor_source === "manual" &&
             device.mac &&

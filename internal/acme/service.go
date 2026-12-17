@@ -416,7 +416,7 @@ func (s *Service) recordLockForCert(certID string) *sync.Mutex {
 	return mu
 }
 
-// ProviderReference 描述引用某 DNS 服务商的 ACME 资源（证书或待清理 TXT），供 ddns 删除前检查（M12）。
+// ProviderReference 描述引用某 DNS 服务商的 ACME 资源（证书或待清理 TXT），供 ddns 删除前执行跨模块引用检查。
 type ProviderReference struct {
 	ID   string
 	Zone string
@@ -424,7 +424,7 @@ type ProviderReference struct {
 	Type string
 }
 
-// FindDNSProviderReferences 检查指定 DNS 服务商是否仍被任何证书或待清理 TXT 引用（M12）。
+// FindDNSProviderReferences 检查指定 DNS 服务商是否仍被任何证书或待清理 TXT 引用。
 func (s *Service) FindDNSProviderReferences(_ context.Context, providerID string) ([]ProviderReference, error) {
 	pid := strings.TrimSpace(providerID)
 	if pid == "" || s.app == nil {

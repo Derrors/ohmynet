@@ -197,8 +197,8 @@ func TestSSDPDiscoverRejectsUntrustedLocations(t *testing.T) {
 	}
 }
 
-// TestSSDPControlCharSanitizationFetchBudgetAndCtxCancel 覆盖 S1（SSDP friendlyName 控制字符过滤）、
-// M13（每轮总预算）与 S2（ctx 取消立刻退出）。
+// TestSSDPControlCharSanitizationFetchBudgetAndCtxCancel 验证 SSDP friendlyName 控制字符过滤、
+// 每轮总预算上限与 ctx 取消立刻退出。
 func TestSSDPControlCharSanitizationFetchBudgetAndCtxCancel(t *testing.T) {
 	// 1. friendlyName 中的 C0（\n/\t）、DEL（0x7F）与 C1（U+0085/U+009B）控制字符必须被过滤
 	desc, err := discovery.ParseSSDPDeviceXML([]byte("<root><device><friendlyName>TV\n\t\x7f\u0085\u009bRoom</friendlyName><modelName>M1</modelName></device></root>"))

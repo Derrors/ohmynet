@@ -24,7 +24,7 @@ const (
 	MinDeviceSubUpdateIntervalHours = 1
 	MaxDeviceSubUpdateIntervalHours = 720
 
-	// deviceFilterMatchTimeout 为 regexp2 单次匹配超时上限，防止病态正则导致 CPU 饥饿（M11）。
+	// deviceFilterMatchTimeout 为 regexp2 单次匹配超时上限，防止病态正则导致 CPU 饥饿。
 	deviceFilterMatchTimeout = 100 * time.Millisecond
 )
 
@@ -468,7 +468,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		}
 	}
 
-	// 5. 按 include_groups 裁剪策略组、展开已内联的 provider（使用 regexp2，M11）、处理 include-all*、
+	// 5. 按 include_groups 裁剪策略组、展开已内联的 provider（使用 regexp2）、处理 include-all*、
 	//    剔除被去掉的组引用并为空组补 DIRECT。
 	includeGroupSet := make(map[string]bool)
 	for _, g := range in.IncludeGroups {
@@ -549,7 +549,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		includeAllProxies := mapBoolVal(gc, "include-all-proxies")
 		includeAllProviders := mapBoolVal(gc, "include-all-providers")
 
-		// M11：按 mihomo 语义使用 regexp2 预编译 filter / exclude-filter（反引号拆分、regexp2.None）。
+		// 按 mihomo 语义使用 regexp2 预编译 filter / exclude-filter（反引号拆分、regexp2.None）。
 		// 若任一正则编译失败，按「不确定」处理：绝不放宽为全量展开，不展开 provider 节点，必要时回退 DIRECT 并告警。
 		compiledFilter, filterErr := compileMihomoGroupFilter(filterExpr, excludeExpr, excludeTypeExpr)
 		filterUncertain := filterErr != nil
@@ -963,7 +963,7 @@ func ExtractDeployedGroupNames(art *DeployedArtifact) []string {
 }
 
 // -----------------------------------------------------------------------------
-// M11：与 mihomo 一致的 regexp2 组过滤器（反引号拆分、regexp2.None、超时保护）
+// 与 mihomo 一致的 regexp2 组过滤器（反引号拆分、regexp2.None、超时保护）
 // -----------------------------------------------------------------------------
 
 type mihomoGroupFilter struct {

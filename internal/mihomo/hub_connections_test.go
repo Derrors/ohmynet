@@ -139,7 +139,7 @@ func TestHubConnectionsAllPathsSingleflightAndSizeLimit(t *testing.T) {
 		t.Fatalf("cached snapshot failed: %v", err)
 	}
 	if got := httpGetCount.Load(); got != 1 {
-		t.Fatalf("A1 expected 10s cache hit, got %d HTTP calls", got)
+		t.Fatalf("expected 10s cache hit, got %d HTTP calls", got)
 	}
 
 	// 超过 10 秒缓存失效，触发第 2 次 HTTP 请求
@@ -192,7 +192,7 @@ func TestHubConnectionsAllPathsSingleflightAndSizeLimit(t *testing.T) {
 	hub.InvalidateConnectionsCache("inst1")
 	sendOversized.Store(true)
 	if _, err := hub.GetConnectionsSnapshot(ctx, "inst1"); err == nil || !strings.Contains(err.Error(), "exceeds size limit") {
-		t.Fatalf("A1 expected size limit error for >16 MiB response, got: %v", err)
+		t.Fatalf("expected size limit error for >16 MiB response, got: %v", err)
 	}
 }
 

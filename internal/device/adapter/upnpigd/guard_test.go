@@ -73,7 +73,7 @@ func inspectIGDLocatorFile(fset *token.FileSet, fileAST *ast.File, relSlash stri
 			if !isLocatorDef && node.Recv != nil && node.Name.Name == "Locate" && node.Type.Results != nil {
 				if returnsGatewayEndpoint(node.Type.Results) {
 					pos := fset.Position(node.Pos())
-					violations = append(violations, fmt.Sprintf("%s:%d: alternative production IGDLocator implementation is forbidden (M6b §3 #2)", relSlash, pos.Line))
+					violations = append(violations, fmt.Sprintf("%s:%d: alternative production IGDLocator implementation is forbidden", relSlash, pos.Line))
 				}
 			}
 		case *ast.CallExpr:
@@ -83,7 +83,7 @@ func inspectIGDLocatorFile(fset *token.FileSet, fileAST *ast.File, relSlash stri
 					loc := fmt.Sprintf("%s:%d", relSlash, pos.Line)
 					*constructs = append(*constructs, loc)
 					if !isServerPkg {
-						violations = append(violations, fmt.Sprintf("%s: IGDLocator constructor must only be called in internal/core/server/ (M6b §3 #2)", loc))
+						violations = append(violations, fmt.Sprintf("%s: IGDLocator constructor must only be called in internal/core/server/", loc))
 					}
 				}
 			}
@@ -94,7 +94,7 @@ func inspectIGDLocatorFile(fset *token.FileSet, fileAST *ast.File, relSlash stri
 					loc := fmt.Sprintf("%s:%d", relSlash, pos.Line)
 					*constructs = append(*constructs, loc)
 					if !isServerPkg {
-						violations = append(violations, fmt.Sprintf("%s: NetdiagIGDLocator composite literal must only be constructed in internal/core/server/ (M6b §3 #2)", loc))
+						violations = append(violations, fmt.Sprintf("%s: NetdiagIGDLocator composite literal must only be constructed in internal/core/server/", loc))
 					}
 				}
 			}
@@ -113,7 +113,7 @@ func inspectIGDLocatorFile(fset *token.FileSet, fileAST *ast.File, relSlash stri
 					for _, badKey := range []string{`json:"control_url`, `json:"igd_url`, `json:"igd_control_url`, `json:"igd_location_url`} {
 						if strings.Contains(tag, badKey) {
 							pos := fset.Position(f.Pos())
-							violations = append(violations, fmt.Sprintf("%s:%d: manual IGD URL/control_url field %s is forbidden (M6b §3 #2)", relSlash, pos.Line, badKey))
+							violations = append(violations, fmt.Sprintf("%s:%d: manual IGD URL/control_url field %s is forbidden", relSlash, pos.Line, badKey))
 						}
 					}
 				}
@@ -218,13 +218,13 @@ func inspectForDirectSOAPConstruction(fset *token.FileSet, fileAST *ast.File, re
 		pos := fset.Position(lit.Pos())
 		for _, tok := range portMapLiterals {
 			if strings.Contains(val, tok) {
-				violations = append(violations, fmt.Sprintf("%s:%d: port-mapping SOAP literal %q is forbidden outside internal/device/adapter/upnpigd (M6b §3 #6)", relSlash, pos.Line, tok))
+				violations = append(violations, fmt.Sprintf("%s:%d: port-mapping SOAP literal %q is forbidden outside internal/device/adapter/upnpigd", relSlash, pos.Line, tok))
 			}
 		}
 		if !isReadOnlyUPnP {
 			for _, tok := range soapConstructionLiterals {
 				if strings.Contains(val, tok) {
-					violations = append(violations, fmt.Sprintf("%s:%d: direct UPnP SOAP construction literal %q is forbidden outside internal/device/adapter/upnpigd (M6b §3 #6)", relSlash, pos.Line, tok))
+					violations = append(violations, fmt.Sprintf("%s:%d: direct UPnP SOAP construction literal %q is forbidden outside internal/device/adapter/upnpigd", relSlash, pos.Line, tok))
 				}
 			}
 		}

@@ -1004,35 +1004,35 @@ func f(ctx context.Context) {
 `,
 		},
 		{
-			name: "syscall.Socket outside netx (M6a A4)",
+			name: "syscall.Socket outside netx",
 			src: `package sample
 import "syscall"
 func f() { _, _ = syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, syscall.IPPROTO_ICMP) }
 `,
 		},
 		{
-			name: "unix.Socket outside netx (M6a A4)",
+			name: "unix.Socket outside netx",
 			src: `package sample
 import "golang.org/x/sys/unix"
 func f() { _, _ = unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, unix.IPPROTO_ICMP) }
 `,
 		},
 		{
-			name: "icmp.ListenPacket outside netx (M6a A4)",
+			name: "icmp.ListenPacket outside netx",
 			src: `package sample
 import "golang.org/x/net/icmp"
 func f() { _, _ = icmp.ListenPacket("udp4", "192.168.1.2") }
 `,
 		},
 		{
-			name: "x/net/proxy.SOCKS5 outside netx (M6a D5)",
+			name: "x/net/proxy.SOCKS5 outside netx",
 			src: `package sample
 import "golang.org/x/net/proxy"
 func f() { _, _ = proxy.SOCKS5("tcp", "127.0.0.1:7890", nil, proxy.Direct) }
 `,
 		},
 		{
-			name: "x/net/proxy.FromEnvironment outside netx (M6a D5)",
+			name: "x/net/proxy.FromEnvironment outside netx",
 			src: `package sample
 import "golang.org/x/net/proxy"
 func f() { _ = proxy.FromEnvironment() }

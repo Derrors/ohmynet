@@ -46,7 +46,7 @@ func (s *Service) PreviewIssue(ctx context.Context, certID string) (*IssuePrevie
 	return pending.preview, nil
 }
 
-// ApplyIssue 执行已预览的证书签发 Plan；M11：必须携带非空且有效的 plan_id，禁止跳过预览直接签发。
+// ApplyIssue 执行已预览的证书签发 Plan；必须携带非空且有效的 plan_id，禁止跳过预览直接签发。
 func (s *Service) ApplyIssue(ctx context.Context, actor, _ /*ip*/, certID, planID string) (*reconcile.Result, error) {
 	if strings.TrimSpace(planID) == "" {
 		return nil, fmt.Errorf("%w: plan_id is required; preview issuance first", ErrInvalidInput)
@@ -58,7 +58,7 @@ func (s *Service) ApplyIssue(ctx context.Context, actor, _ /*ip*/, certID, planI
 	return s.reconciler.Execute(ctx, actor, p.plan)
 }
 
-// RenewNow 立即续签指定证书（无需事先预览，仅供 /renew 接口使用；M11）。
+// RenewNow 立即续签指定证书（无需事先预览，仅供 /renew 接口使用）。
 func (s *Service) RenewNow(ctx context.Context, actor, _ /*ip*/, certID string) (*reconcile.Result, error) {
 	p, err := s.buildIssuePlan(ctx, strings.TrimSpace(certID))
 	if err != nil {

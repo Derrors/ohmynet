@@ -108,7 +108,7 @@ func TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken(t *t
 	}
 	_, liveVer, liveCfg, liveTok := agSrv.Store().SnapshotFRPS()
 	if liveVer != "2" || liveCfg.BindPort != port2 || liveTok != "token-two-222222" {
-		t.Fatalf("B3 violated on If-Match conflict: agent mutated to ver=%s port=%d tok=%q (want ver=2 port=%d)", liveVer, liveCfg.BindPort, liveTok, port2)
+		t.Fatalf("optimistic lock violated on If-Match conflict: agent mutated to ver=%s port=%d tok=%q (want ver=2 port=%d)", liveVer, liveCfg.BindPort, liveTok, port2)
 	}
 	srvAfterStale, err := env.tunnelSvc.GetServer(ctx, srvDTO.ID)
 	if err != nil {
@@ -132,7 +132,7 @@ func TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken(t *t
 	}
 	_, liveVer, liveCfg, liveTok = agSrv.Store().SnapshotFRPS()
 	if liveVer != "2" || liveCfg.BindPort != port2 || liveTok != "token-two-222222" {
-		t.Fatalf("B3 violated on agent startup failure rollback: agent mutated to ver=%s port=%d tok=%q (want ver=2 port=%d)", liveVer, liveCfg.BindPort, liveTok, port2)
+		t.Fatalf("rollback violated on agent startup failure: agent mutated to ver=%s port=%d tok=%q (want ver=2 port=%d)", liveVer, liveCfg.BindPort, liveTok, port2)
 	}
 	srvAfterBad, err := env.tunnelSvc.GetServer(ctx, srvDTO.ID)
 	if err != nil {

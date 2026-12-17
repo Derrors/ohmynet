@@ -570,7 +570,7 @@ func TestGoldenPlansAllValidCombosAndAutoBranches(t *testing.T) {
 		t.Fatalf("auto must NEVER auto-switch strategy after apply, got %q", afterHealth.ResolvedStrategy)
 	}
 	if afterHealth.StatusDetail == nil || !strings.Contains(afterHealth.StatusDetail.SuggestReplan, "hybrid") {
-		t.Fatalf("D5 expected suggest_replan mentioning hybrid, got detail=%+v", afterHealth.StatusDetail)
+		t.Fatalf("expected suggest_replan mentioning hybrid, got detail=%+v", afterHealth.StatusDetail)
 	}
 
 	// 分支 E：仅 IPv6 可用（frp 停止）-> ipv6 + 告警「IPv4 访客不可达」
@@ -1124,7 +1124,7 @@ func TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery(t *testing.T)
 	}
 	gotConc, _ := env.expSvc.GetExposure(ctx, expConc.ID)
 	if gotConc.Status != exposure.StatusPending || gotConc.StatusDetail == nil || gotConc.StatusDetail.NeedsReplan != "service_changed" {
-		t.Fatalf("A4 expected applying exposure modified via Service to end in pending/service_changed, got status=%s detail=%+v", gotConc.Status, gotConc.StatusDetail)
+		t.Fatalf("expected applying exposure modified via Service to end in pending/service_changed, got status=%s detail=%+v", gotConc.Status, gotConc.StatusDetail)
 	}
 
 	// 6. 进程重启恢复：遗留的 running job 标为 failed，applying exposure 标为 error
@@ -1277,7 +1277,7 @@ func TestMihomoLinkageOrphanCleanupAndCredentialSentinels(t *testing.T) {
 	for where, content := range blobs {
 		for sName, sVal := range sentinels {
 			if sVal != "" && strings.Contains(content, sVal) {
-				t.Fatalf("C6 SENTINEL LEAK: %s found in %s", sName, where)
+				t.Fatalf("secret sentinel leak: %s found in %s", sName, where)
 			}
 		}
 	}
@@ -1525,7 +1525,7 @@ func TestRepeatedApplyRevertIdempotencyOwnedFingerprintAndStaticIPv6Source(t *te
 		}
 	}
 	if !foundStaticWarn {
-		t.Fatalf("A2 expected static IPv6 source warning in preview, got %v", pV6.Warnings)
+		t.Fatalf("expected static IPv6 source warning in preview, got %v", pV6.Warnings)
 	}
 	// 删除被引用的 ipv6_ip_source 必须返回冲突
 	if err := env.ddnsSvc.DeleteIPSource(ctx, "admin", "127.0.0.1", staticV6.ID); err == nil {

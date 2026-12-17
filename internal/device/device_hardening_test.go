@@ -122,9 +122,9 @@ func TestAliasMACsMergeVendorResetAndIgnoreMAC(t *testing.T) {
 		t.Fatalf("expected ErrConflict when assigning duplicate alias MAC via Update, got %v", err)
 	}
 
-	// M11：确认设备不得作为 MergeInto 源，返回 ErrConflict (409)
+	// 已确认设备不得作为 MergeInto 源，返回 ErrConflict (409)
 	if _, err := env.svc.MergeInto(ctx, "admin1", "192.0.2.1", other.ID, target.ID); !errors.Is(err, device.ErrConflict) {
-		t.Fatalf("M11: expected ErrConflict when merging confirmed source, got %v", err)
+		t.Fatalf("expected ErrConflict when merging confirmed source, got %v", err)
 	}
 
 	// 允许从目标设备移除 alias_macs
@@ -134,23 +134,23 @@ func TestAliasMACsMergeVendorResetAndIgnoreMAC(t *testing.T) {
 		t.Fatalf("expected alias_macs removed via Update, got %v err=%v", cleared, err)
 	}
 
-	// 2. M12：用户清空 vendor 后保持 manual 不被 OUI 回填；ResetVendorAuto=true 后恢复 oui 并重新填充
+	// 2. 用户清空 vendor 后保持 manual 不被 OUI 回填；ResetVendorAuto=true 后恢复 oui 并重新填充
 	emptyVendor := ""
 	afterClear, err := env.svc.Update(ctx, "admin1", "192.0.2.1", target.ID, device.UpdateInput{Vendor: &emptyVendor})
 	if err != nil || afterClear.Vendor != "" || afterClear.VendorSource != device.VendorSourceManual {
-		t.Fatalf("M12: clearing vendor must keep vendor_source=manual, got %+v", afterClear)
+		t.Fatalf("clearing vendor must keep vendor_source=manual, got %+v", afterClear)
 	}
 	_, _ = env.svc.ApplyObservations(ctx, []device.ObservationInput{
 		{MAC: "00:00:5e:00:53:01", IP: "192.168.1.51", Source: device.ObsSourceNeighbor, ObservedAt: t0.Add(5 * time.Minute)},
 	}, device.MergeOptions{Now: t0.Add(5 * time.Minute)})
 	stillEmpty, _ := env.svc.Get(ctx, target.ID)
 	if stillEmpty.Vendor != "" || stillEmpty.VendorSource != device.VendorSourceManual {
-		t.Fatalf("M12: discovery overwrote user-cleared vendor: %+v", stillEmpty)
+		t.Fatalf("discovery overwrote user-cleared vendor: %+v", stillEmpty)
 	}
 	restore := true
 	restored, err := env.svc.Update(ctx, "admin1", "192.0.2.1", target.ID, device.UpdateInput{ResetVendorAuto: &restore})
 	if err != nil || restored.Vendor != "Example OUI Corp" || restored.VendorSource != device.VendorSourceOUI {
-		t.Fatalf("M12: ResetVendorAuto must restore OUI vendor, got %+v err=%v", restored, err)
+		t.Fatalf("ResetVendorAuto must restore OUI vendor, got %+v err=%v", restored, err)
 	}
 
 	// 3. IgnoreMAC 删除同 MAC 的待确认设备，不删除已确认设备
@@ -445,7 +445,7 @@ func TestONTAccountTypeLoginPathAndUnsupportedFirmwarePause(t *testing.T) {
 	env.setErr(adapter.ErrCategoryUnsupportedFirmware)
 	st, cached, err := svc.RefreshONTAdapter(ctx, "admin1", "192.0.2.1", ont.ID, false)
 	if err != nil || cached || st == nil || st.State != adapter.ErrCategoryUnsupportedFirmware || !st.AutoPollPaused {
-		t.Fatalf("review-ont-1 #2: expected unsupported_firmware + auto_poll_paused=true, got st=%+v cached=%v err=%v", st, cached, err)
+		t.Fatalf("expected unsupported_firmware + auto_poll_paused=true, got st=%+v cached=%v err=%v", st, cached, err)
 	}
 	callsBefore := env.stub.calls.Load()
 	env.advance(10 * time.Minute)

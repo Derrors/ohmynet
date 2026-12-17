@@ -237,7 +237,7 @@ func TestLinkDebounceStateMachineAndProxyError(t *testing.T) {
 	}
 	mixedSt := netdiag.EvaluateRawPathWindow(linkprobe.PathProxy, true, mixedErrs, nil)
 	if mixedSt.RawState != netdiag.LinkPathStateDown {
-		t.Fatalf("mixed proxy+timeout errors want down (normal D7), got %+v", mixedSt)
+		t.Fatalf("mixed proxy+timeout errors want down, got %+v", mixedSt)
 	}
 }
 

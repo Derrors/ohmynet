@@ -82,7 +82,7 @@ export const mcpApi = {
 };
 
 /**
- * 与 CLI D11（ValidateServerURL）保持一致：判断给定 origin 作为 --server 时是否会被
+ * 与 CLI ValidateServerURL 策略保持一致：判断给定 origin 作为 --server 时是否会被
  * `ohmynet mcp` 因明文 HTTP 策略拒绝（带点域名或非回环/非 RFC1918/非 ULA IP）。
  */
 export function isPlaintextHttpDisallowedByCLI(origin: string): boolean {

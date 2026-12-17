@@ -31,7 +31,7 @@ type SecretStore interface {
 	Resolve(ctx context.Context, id string) (string, error)
 }
 
-// ProviderRefChecker 由外部模块（如 acme）注入，在删除 DNS 服务商前检查跨模块引用，遵循模块边界（M12）。
+// ProviderRefChecker 由外部模块（如 acme）注入，在删除 DNS 服务商前检查跨模块引用，遵循 docs/design.md §9 模块边界。
 type ProviderRefChecker func(ctx context.Context, providerID string) ([]RefRecord, error)
 
 // ServiceConfig 配置 DDNS 业务服务。

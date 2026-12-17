@@ -594,7 +594,7 @@ func TestSmartPendingNamingModelExtractionKindInferenceAndManualProtection(t *te
 	}
 	nasAfterEdit, _ := env.svc.Get(ctx, nas.ID)
 	if nasAfterEdit.Name != customName || nasAfterEdit.Model != customModel || nasAfterEdit.ModelSource != device.ModelSourceManual {
-		t.Fatalf("D1 violated on user-edited pending device: %+v", nasAfterEdit)
+		t.Fatalf("manual field precedence violated on user-edited pending device: %+v", nasAfterEdit)
 	}
 
 	// 验证 reset_model_auto 恢复为最近观测到的型号（DS923+）

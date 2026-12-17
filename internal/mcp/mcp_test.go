@@ -266,7 +266,7 @@ func TestMCPTokenLifecycleAuthAndCategoryFiltering(t *testing.T) {
 		}
 	}
 
-	// 2. 查看者无权管理 MCP token（403）；D10 未勾选 acknowledge_data_sharing 返回 400
+	// 2. 查看者无权管理 MCP token（403）；未勾选 acknowledge_data_sharing 返回 400
 	if rec := env.doJSON(http.MethodGet, "/api/mcp/tokens", env.viewerTok, nil); rec.Code != http.StatusForbidden {
 		t.Fatalf("viewer list tokens = %d, want 403", rec.Code)
 	}
@@ -422,7 +422,7 @@ func TestMCPRateLimitSizeTruncationParamBoundsRedactionAndAudit(t *testing.T) {
 	bodyStr := bigRec.Body.String()
 	for _, secret := range []string{"ONT-SUPER-SECRET-PASSWORD", "SUBSECRET999", "JWTSECRET8888", "toppass", "Q999", "omn_sub_LEAKEDTOKEN123456"} {
 		if strings.Contains(bodyStr, secret) {
-			t.Fatalf("D9 redaction failed: leaked %q in response", secret)
+			t.Fatalf("redaction failed: leaked %q in response", secret)
 		}
 	}
 	var parsed map[string]any

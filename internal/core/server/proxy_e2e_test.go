@@ -531,7 +531,7 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 	subMode.Store(1)
 	refAuto, err := svcs.Proxy.RefreshSource(ctx, "admin1", "192.0.2.1", srcA.ID)
 	if err != nil || refAuto.AutoApply == nil || !refAuto.AutoApply.Applied {
-		t.Fatalf("expected D6 auto-apply for 4->5 nodes, got err=%v res=%+v", err, refAuto)
+		t.Fatalf("expected subscription auto-apply for 4->5 nodes, got err=%v res=%+v", err, refAuto)
 	}
 	snapsAfterAuto, _ := svcs.Proxy.ListConfigSnapshots(ctx, inst.Id)
 	if len(snapsAfterAuto) == 0 {

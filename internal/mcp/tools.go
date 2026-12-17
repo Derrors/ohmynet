@@ -58,7 +58,7 @@ func (s *Service) registerAllTools() {
 			descriptor: ToolDescriptor{
 				Name:        "get_link_status",
 				Category:    CategoryLink,
-				Description: "Get current M6a link probe statuses, recent window loss/latency percentiles, composite diagnosis conclusion and rule number, and stored frpc status. Read-only; does not send probes.",
+				Description: "Get current link probe statuses, recent window loss/latency percentiles, composite diagnosis conclusion and rule number, and stored frpc status. Read-only; does not send probes.",
 				InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
 				Annotations: readOnlyAnnotations(),
 			},

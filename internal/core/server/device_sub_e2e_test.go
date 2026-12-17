@@ -384,7 +384,7 @@ rules:
 		t.Errorf("Cache-Control = %q, want no-store", cc)
 	}
 	if strings.Contains(string(body1), sentinelCtrlSecret) || strings.Contains(string(body1), sentinelUpSubTok) {
-		t.Fatalf("D4/D5 violation in /sub/ output:\n%s", string(body1))
+		t.Fatalf("redaction/isolation violation in /sub/ output:\n%s", string(body1))
 	}
 
 	// 伪造 Host / X-Forwarded-Host / X-Forwarded-Proto 输出必须逐字节一致
@@ -515,11 +515,11 @@ rules:
 	}
 	rDrift, _ := fetchSub(origToken, "Clash", nil)
 	if rDrift.StatusCode != http.StatusOK {
-		t.Fatalf("A3 drift: expected /sub/ to continue serving 200, got %d", rDrift.StatusCode)
+		t.Fatalf("config drift: expected /sub/ to continue serving 200, got %d", rDrift.StatusCode)
 	}
 	pResp, pRaw := doJSONReq(t, apiSrv.URL, http.MethodPost, fmt.Sprintf("/api/proxy/device-subscriptions/%s/preview", created.ID), adminTok, nil)
 	if pResp.StatusCode != http.StatusOK || !strings.Contains(string(pRaw), "NAS 当前配置与已部署记录不一致") {
-		t.Fatalf("A3 drift preview expected drift warning, got %d %s", pResp.StatusCode, string(pRaw))
+		t.Fatalf("config drift preview expected drift warning, got %d %s", pResp.StatusCode, string(pRaw))
 	}
 	// 恢复磁盘文件
 	if err := os.WriteFile(cfgPath, origDiskCfg, 0o600); err != nil {
@@ -676,10 +676,10 @@ rules:
 	allTokenSentinels := []string{origToken, newToken, "UNKNOWN_TOKEN_SENTINEL_1111", rateLimitToken}
 	for _, tok := range allTokenSentinels {
 		if strings.Contains(finalLogsDump, tok) {
-			t.Fatalf("A4 LEAK: token %q appeared in PocketBase _logs table!", tok)
+			t.Fatalf("token leak: token %q appeared in PocketBase _logs table!", tok)
 		}
 		if strings.Contains(logBuf.String(), tok) {
-			t.Fatalf("A4 LEAK: token %q appeared in ohmynet slog/panic output!", tok)
+			t.Fatalf("token leak: token %q appeared in ohmynet slog/panic output!", tok)
 		}
 	}
 
@@ -705,7 +705,7 @@ rules:
 	auditJSON, _ := json.Marshal(allAudits.Items)
 	for _, tok := range allTokenSentinels {
 		if strings.Contains(string(auditJSON), tok) {
-			t.Fatalf("A4 LEAK: token %q appeared in audit_logs!", tok)
+			t.Fatalf("token leak: token %q appeared in audit_logs!", tok)
 		}
 	}
 }

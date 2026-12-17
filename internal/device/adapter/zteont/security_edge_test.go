@@ -86,7 +86,7 @@ func TestLoginRejectedClassifiedAsAuthFailed(t *testing.T) {
 				t.Fatalf("expected exactly one login POST, got %d", logins.Load())
 			}
 			if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryAuthFailed {
-				t.Fatalf("D8 fail-open: rejected login classified as %q (err=%v); service will NOT pause auto-poll and will log in again next cycle", got, err)
+				t.Fatalf("fail-open login classification: rejected login classified as %q (err=%v); service will NOT pause auto-poll and will log in again next cycle", got, err)
 			}
 		})
 	}

@@ -161,7 +161,7 @@ describe("MihomoManagedPanel", () => {
 
     renderPanel();
 
-    // Entries loaded and drift alert shown in English (M13: no hardcoded Chinese!)
+    // Entries loaded and drift alert shown in English (structured codes, no hardcoded Chinese)
     expect(await screen.findByText("app.example.com")).toBeInTheDocument();
     expect(screen.getByText("+.nas.example.com")).toBeInTheDocument();
     expect(screen.getByText(/exposure:exp-1/)).toBeInTheDocument();

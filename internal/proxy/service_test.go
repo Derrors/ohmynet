@@ -699,7 +699,7 @@ rules:
 		t.Fatal(err)
 	}
 	if resOK.AutoApply == nil || !resOK.AutoApply.Applied || !resOK.AutoApply.Eligible {
-		t.Fatalf("expected D6 auto-apply to succeed, got: %+v", resOK.AutoApply)
+		t.Fatalf("expected subscription auto-apply to succeed, got: %+v", resOK.AutoApply)
 	}
 	if h.bridge.applyCount != baseApplies+1 {
 		t.Fatalf("expected applyCount=%d, got %d", baseApplies+1, h.bridge.applyCount)

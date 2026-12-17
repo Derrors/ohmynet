@@ -193,7 +193,7 @@ func TestMDNSOneShotQuerySemanticsBoundsAndMalformed(t *testing.T) {
 	}
 }
 
-// TestMDNSRejectsCrossHostSpoofedARecordAndRespectsCtxCancel 覆盖 M14（本链路主机不得冒充他机 IP）与 S2（ctx 取消立刻返回）。
+// TestMDNSRejectsCrossHostSpoofedARecordAndRespectsCtxCancel 验证本链路主机不得冒充他机 IP 且 ctx 取消时立刻返回。
 func TestMDNSRejectsCrossHostSpoofedARecordAndRespectsCtxCancel(t *testing.T) {
 	sys := &fakeSysNet{
 		links:  []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}},
@@ -202,7 +202,7 @@ func TestMDNSRejectsCrossHostSpoofedARecordAndRespectsCtxCancel(t *testing.T) {
 	}
 	netMgr := netx.NewManager(netx.Config{Sys: sys})
 
-	// 1. M14：192.168.1.50（本链路内）发送 A 记录声称自己是网关 192.168.1.1 -> 必须丢弃该 A 记录，192.168.1.1 不得获得主机名。
+	// 1. 跨主机 A 记录防伪造：192.168.1.50（本链路内）发送 A 记录声称自己是网关 192.168.1.1 -> 必须丢弃该 A 记录，192.168.1.1 不得获得主机名。
 	spoofPkt := buildTestMDNSResponse("FakeGateway.local.", "_http._tcp.local.", "FakeGateway._http._tcp.local.", [4]byte{192, 168, 1, 1})
 	conn := &fakePacketConn{
 		local:    &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50010},
@@ -219,7 +219,7 @@ func TestMDNSRejectsCrossHostSpoofedARecordAndRespectsCtxCancel(t *testing.T) {
 	}
 	for _, o := range obs {
 		if o.IP == "192.168.1.1" {
-			t.Fatalf("M14: on-link host 192.168.1.50 spoofed A record for gateway 192.168.1.1: %+v", obs)
+			t.Fatalf("cross-host spoof check failed: on-link host 192.168.1.50 spoofed A record for gateway 192.168.1.1: %+v", obs)
 		}
 	}
 

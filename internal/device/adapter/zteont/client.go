@@ -979,7 +979,7 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		// 精确门控 /getpage.gch?pid=1002&nextpage=<file> 的会话顺序与允许清单。
 		if c.hasEnteredTemplateFrame() {
 			if !allowedTemplateGCHNextPages[getpageNextPage] {
-				return nil, fmt.Errorf("%w: /getpage.gch nextpage %q is not in A6 template status whitelist", ErrEndpointNotAllowed, getpageNextPage)
+				return nil, fmt.Errorf("%w: /getpage.gch nextpage %q is not in allowed status template whitelist", ErrEndpointNotAllowed, getpageNextPage)
 			}
 			requireTemplateReferer = true
 		} else {

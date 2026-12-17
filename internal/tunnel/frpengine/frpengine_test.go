@@ -365,7 +365,7 @@ func TestBuildProxyAndVisitorRuntimeRestrictions(t *testing.T) {
 		IncludeSecrets: false,
 	})
 	if err != nil {
-		t.Fatalf("B5 export defense: %v", err)
+		t.Fatalf("TLS PEM export defense: %v", err)
 	}
 	for _, cf := range expDefense.CertFiles {
 		if strings.Contains(cf.Content, "LEAK-DEFENSE-SENTINEL") {

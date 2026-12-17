@@ -82,7 +82,7 @@ func ValidateDiscoverySettings(in DiscoverySettings) (DiscoverySettings, error) 
 		out.ActiveIntervalSec = defaultActiveIntSec
 	}
 	if out.ActiveIntervalSec < MinActiveIntervalSec || out.ActiveIntervalSec > maxActiveIntervalSec {
-		return out, fmt.Errorf("%w: active_interval_sec must be between %d and %d (D5 rate limit)", ErrInvalidInput, MinActiveIntervalSec, maxActiveIntervalSec)
+		return out, fmt.Errorf("%w: active_interval_sec must be between %d and %d", ErrInvalidInput, MinActiveIntervalSec, maxActiveIntervalSec)
 	}
 	if out.IPv4TTLHours == 0 {
 		out.IPv4TTLHours = defaultIPv4TTLHours

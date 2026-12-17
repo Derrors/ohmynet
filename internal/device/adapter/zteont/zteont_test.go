@@ -279,7 +279,7 @@ func TestZTEONTLuaXMLFullFlowLoginReadLogoutAndZeroLeakSentinel(t *testing.T) {
 	}
 	for _, secretVal := range []string{sentinelPass, sentinelCookie, sentinelToken, "SANDBOX_LOGIN_SALT_123456"} {
 		if strings.Contains(err.Error(), secretVal) {
-			t.Fatalf("C4 sentinel violation: secret %q leaked in error %q", secretVal, err.Error())
+			t.Fatalf("redaction violation: secret %q leaked in error %q", secretVal, err.Error())
 		}
 	}
 }
@@ -2968,7 +2968,7 @@ func TestZTEONTTemplateStatusPagesAndWANWhitelist(t *testing.T) {
 			t.Fatalf("must stop immediately after first subpage error, got %d subsequent WAN hits", wanHits.Load())
 		}
 		if !loggedOut.Load() {
-			t.Fatal("expected S8 deferred logout to still execute after subpage error")
+			t.Fatal("expected deferred logout to still execute after subpage error")
 		}
 	})
 }

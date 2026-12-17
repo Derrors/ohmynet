@@ -62,7 +62,7 @@ var allowedSOAPActions = map[string]struct{}{
 
 var (
 	// ErrActionNotAllowed 表示尝试调用动作白名单之外的 UPnP SOAP 动作（发包前拒绝）。
-	ErrActionNotAllowed = errors.New("upnp soap action is not in M6b D2 whitelist")
+	ErrActionNotAllowed = errors.New("upnp soap action is not in allowed port-mapping whitelist")
 	// ErrServiceTypeNotAllowed 表示 IGD 服务类型不属于 WANIPConnection:1/2 或 WANPPPConnection:1。
 	ErrServiceTypeNotAllowed = errors.New("upnp service type is not supported for port mapping")
 	// ErrPortMappingDisabled 表示端口映射全局开关关闭（第二道防线，发包前拒绝）。

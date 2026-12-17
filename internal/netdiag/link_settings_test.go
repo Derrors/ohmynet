@@ -205,7 +205,7 @@ func TestLinkSettingsDefaultsValidationAndBackwardCompat(t *testing.T) {
 	}
 	viewerCfg := getSettings(viewerToken)
 	if viewerCfg.Link == nil || viewerCfg.Link.ProxyURL != "" {
-		t.Fatalf("viewer must NOT see link.proxy_url (A3 #2), got %+v", viewerCfg.Link)
+		t.Fatalf("viewer must NOT see link.proxy_url, got %+v", viewerCfg.Link)
 	}
 
 	// 验证审计日志不记录 proxy_url 明文（包括端口号）。

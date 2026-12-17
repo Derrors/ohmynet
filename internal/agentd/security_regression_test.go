@@ -729,7 +729,7 @@ func TestPairConcurrentRaceAndRODirFailureCounter(t *testing.T) {
 	}
 }
 
-// TestFRPSPortDialsSpecificBindAddrAndErrorNoEcho 回归验证 S5（具体 bindAddr 探测）与 S7（不回显用户输入）。
+// TestFRPSPortDialsSpecificBindAddrAndErrorNoEcho 回归验证 frps 端口按具体 bindAddr 探测且错误响应不回显用户输入。
 func TestFRPSPortDialsSpecificBindAddrAndErrorNoEcho(t *testing.T) {
 	// log_level 校验错误不回显原始提交值
 	_, err := agentproto.NormalizeAndValidateFRPSConfig(agentproto.FRPSConfig{

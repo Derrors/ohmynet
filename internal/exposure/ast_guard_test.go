@@ -83,7 +83,7 @@ func TestModuleBoundaryASTGuard(t *testing.T) {
 			case *ast.CallExpr:
 				if sel, ok := node.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Resolve" {
 					pos := fset.Position(node.Pos())
-					t.Errorf("C6 secret boundary violation at %s:%d: exposure must never call Resolve() to read secret plaintext", pos.Filename, pos.Line)
+					t.Errorf("secret boundary violation at %s:%d: exposure must never call Resolve() to read secret plaintext", pos.Filename, pos.Line)
 				}
 			}
 			return true

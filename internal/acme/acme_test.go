@@ -923,7 +923,7 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 		t.Fatal(err)
 	}
 
-	// M11: ApplyIssue 不带 plan_id 必须报错，绝不跳过预览
+	// ApplyIssue 不带 plan_id 必须报错，绝不跳过预览
 	if _, err := svc.ApplyIssue(ctx, "admin", "127.0.0.1", cert.ID, ""); !errors.Is(err, acme.ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput when ApplyIssue called without plan_id, got %v", err)
 	}
@@ -986,7 +986,7 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 		t.Fatalf("expected status=pending and effective_on_next_issue=true after changing domains, got status=%q eff=%v", reUpd.Status, reUpd.EffectiveOnNextIssue)
 	}
 
-	// M11: RenewNow 可以不经预览直接执行签发
+	// RenewNow 可以不经预览直接执行签发
 	blockIssue.Store(false)
 	if rep, err := svc.RenewNow(ctx, "admin", "127.0.0.1", cert.ID); err != nil || rep == nil || !rep.Success {
 		t.Fatalf("expected RenewNow to succeed without plan_id, got rep=%+v err=%v", rep, err)
@@ -1007,7 +1007,7 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 		t.Fatalf("changing only key_type must not trigger ingress unload/reload")
 	}
 
-	// M12: 通过 ddns.Service 删除被证书或 pending TXT 引用的 DNS 服务商必须被拒绝
+	// 通过 ddns.Service 删除被证书或 pending TXT 引用的 DNS 服务商必须被拒绝
 	ddnsSvc, err := ddns.NewService(ddns.ServiceConfig{
 		App:        env.app,
 		NetMgr:     env.netMgr,

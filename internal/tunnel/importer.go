@@ -1052,7 +1052,7 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 		}
 	}
 
-	// 服务器 TLS 证书与私钥（私钥仅进入密钥库，不落明文字段；B5：zip 与内联 PEM 同等校验 CERTIFICATE 块）
+	// 服务器 TLS 证书与私钥（私钥仅进入密钥库，不落明文字段；zip 与内联 PEM 同等校验 CERTIFICATE 块）
 	if certPEM, ignored, invalidErr := resolveImportedPEM(cfg.Transport.TLS.CertFile, zipCerts, false); invalidErr != nil {
 		reason := fmt.Sprintf("transport.tls.certFile: %v", invalidErr)
 		srv.willReject = true

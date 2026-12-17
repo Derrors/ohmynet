@@ -238,7 +238,7 @@ func TestCompileDeviceSubscriptionPruningPoliciesAndDeterminism(t *testing.T) {
 	// NAS 非接管键与 controller secret 哨兵绝不出现，节点 NAS 绑定字段已剥离
 	for _, forbidden := range []string{ctrlSecret, "external-controller", "192.0.2.53", "interface-name", "routing-mark", "UPSTREAM_SECRET_TOK", "RP_QUERY_SECRET", "RP_HEADER_SECRET"} {
 		if strings.Contains(text, forbidden) {
-			t.Fatalf("LEAK/D4/D5 violation: output contains forbidden token %q:\n%s", forbidden, text)
+			t.Fatalf("leak/isolation violation: output contains forbidden token %q:\n%s", forbidden, text)
 		}
 	}
 

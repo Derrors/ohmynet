@@ -330,7 +330,7 @@ func (c *MDNSClient) queryFamily(
 		}
 		stats.PacketsReceived++
 
-		// M14（RFC 6762 §11）：只接受来源 IP 位于出口网卡 IPv4 前缀或 IPv6 链路本地/本链路前缀内的应答，非本链路应答一律丢弃。
+		// 按 RFC 6762 §11 同链路限制：只接受来源 IP 位于出口网卡 IPv4 前缀或 IPv6 链路本地/本链路前缀内的应答，非本链路应答一律丢弃。
 		var senderAddr netip.Addr
 		if ua, ok := raddr.(*net.UDPAddr); ok && ua != nil {
 			if addr, aOK := netip.AddrFromSlice(ua.IP); aOK {
@@ -624,7 +624,7 @@ func decodeDNSName(pkt []byte, offset int) (string, int, error) {
 	return strings.Join(labels, "."), nextOff, nil
 }
 
-// isOnLinkMDNSSender 按 RFC 6762 §11 与 M14 校验 mDNS 应答来源是否位于出口网卡本链路前缀内：
+// isOnLinkMDNSSender 按 RFC 6762 §11 校验 mDNS 应答来源是否位于出口网卡本链路前缀内：
 //   - IPv4：必须落入出口网卡任一 IPv4 前缀内；
 //   - IPv6：必须是链路本地（fe80::/10）或落入出口网卡任一 IPv6 前缀内。
 func isOnLinkMDNSSender(sender netip.Addr, egress *netx.EgressInfo) bool {
@@ -702,7 +702,7 @@ func mergeMDNSPacket(perIP map[string]*mdnsHostAggregate, msg *ParsedMDNSMessage
 			if !ok || isLL {
 				continue
 			}
-			// M14：A/AAAA 记录只接受与应答来源 IP 相同的地址，防止局域网内伪造他机或网关的主机名归属。
+			// 同源防伪造：A/AAAA 记录只接受与应答来源 IP 相同的地址，防止局域网内伪造他机或网关的主机名归属。
 			rrAddr, err := netip.ParseAddr(ipNorm)
 			if err != nil || rrAddr.Unmap() != senderAddr {
 				continue

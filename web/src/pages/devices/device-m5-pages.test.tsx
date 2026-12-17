@@ -232,7 +232,7 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
       });
     });
 
-    // 验证 M12「恢复自动识别」调用 reset_vendor_auto: true
+    // 验证「恢复自动识别」调用 reset_vendor_auto: true
     fireEvent.click(screen.getByRole("button", { name: /恢复自动识别/ }));
     await waitFor(() => {
       expect(updateSpy).toHaveBeenCalledWith("dev-ont-1", {

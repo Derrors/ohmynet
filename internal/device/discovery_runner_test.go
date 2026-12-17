@@ -172,7 +172,7 @@ func TestDiscoverySettingsHTTPRBAC(t *testing.T) {
 		t.Fatalf("viewer POST discovery run expected 403, got %d", r.Code)
 	}
 	if r := env.doReq(http.MethodGet, "/api/devices/discovery/status", env.viewerTok, ""); r.Code != http.StatusForbidden {
-		t.Fatalf("viewer GET discovery status expected 403 (S4), got %d %s", r.Code, r.Body.String())
+		t.Fatalf("viewer GET discovery status expected 403, got %d %s", r.Code, r.Body.String())
 	}
 
 	// admin 可读写设置与状态

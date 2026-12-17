@@ -694,12 +694,12 @@ crtPath = "certs/key.pem"
 
 		gotSrv, _ := env.tunnelSvc.GetServer(ctx, srv.ID)
 		if strings.Contains(gotSrv.TLSTrustedCA, sentinel) || gotSrv.TLSTrustedCA != frpengine.RedactedValue {
-			t.Fatalf("B5 defense: GetServer leaked private key in TLSTrustedCA: %q", gotSrv.TLSTrustedCA)
+			t.Fatalf("TLS PEM defense: GetServer leaked private key in TLSTrustedCA: %q", gotSrv.TLSTrustedCA)
 		}
 		gotProxies, _ := env.tunnelSvc.ListProxies(ctx, srv.ID)
 		pb, _ := json.Marshal(gotProxies)
 		if strings.Contains(string(pb), sentinel) {
-			t.Fatalf("B5 defense: ListProxies leaked private key: %s", string(pb))
+			t.Fatalf("TLS PEM defense: ListProxies leaked private key: %s", string(pb))
 		}
 		expOut, err := env.tunnelSvc.ExportServerToml(ctx, "viewer", "127.0.0.1", srv.ID, false)
 		if err != nil {
@@ -707,7 +707,7 @@ crtPath = "certs/key.pem"
 		}
 		eb, _ := json.Marshal(expOut)
 		if strings.Contains(string(eb), sentinel) {
-			t.Fatalf("B5 defense: redacted export leaked private key: %s", string(eb))
+			t.Fatalf("TLS PEM defense: redacted export leaked private key: %s", string(eb))
 		}
 	})
 }

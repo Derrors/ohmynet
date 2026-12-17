@@ -584,7 +584,7 @@ func TestInboundTrafficFullIsolatedE2EAndPrivacy(t *testing.T) {
 		}
 		// 所有入站 API 响应绝不含测试访客 IP
 		if strings.Contains(string(body), visitorV4) || strings.Contains(string(body), visitorV6) {
-			t.Fatalf("D8 PRIVACY VIOLATION: visitor IP leaked in %s response: %s", path, string(body))
+			t.Fatalf("privacy violation: visitor IP leaked in %s response: %s", path, string(body))
 		}
 		return body
 	}
@@ -675,7 +675,7 @@ func TestInboundTrafficFullIsolatedE2EAndPrivacy(t *testing.T) {
 			continue
 		}
 		if strings.Contains(line, visitorV4) || strings.Contains(line, visitorV6) {
-			t.Fatalf("D8 PRIVACY VIOLATION: visitor IP leaked in non-access service log: %s", line)
+			t.Fatalf("privacy violation: visitor IP leaked in non-access service log: %s", line)
 		}
 	}
 }
@@ -730,7 +730,7 @@ func scanDBForSentinels(t *testing.T, db *sql.DB, sentinels []string) {
 				for _, sen := range sentinels {
 					if strings.Contains(s, sen) {
 						rows.Close()
-						t.Fatalf("D8 PRIVACY VIOLATION: sentinel %q found in traffic.db table %s column %s (value=%q)", sen, tbl, cols[i], s)
+						t.Fatalf("privacy violation: sentinel %q found in traffic.db table %s column %s (value=%q)", sen, tbl, cols[i], s)
 					}
 				}
 			}

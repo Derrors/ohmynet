@@ -64,7 +64,7 @@ type SSDPDeviceDesc struct {
 
 type ssdpCacheEntry struct {
 	desc      *SSDPDeviceDesc
-	err       error // M13：负缓存（失败结果在 TTL 内不再重复 GET）
+	err       error // 负缓存（失败结果在 TTL 内不再重复 GET）
 	fetchedAt time.Time
 }
 
@@ -337,7 +337,7 @@ func (c *SSDPClient) FetchDescription(ctx context.Context, locURL *url.URL, srcV
 	c.cacheMu.Unlock()
 
 	cacheFailure := func(fetchErr error) (*SSDPDeviceDesc, bool, error) {
-		// M13：仅当非上层 ctx 取消（关机或整轮预算耗尽）时记录 1 小时负缓存，避免坏设备每轮重复 GET。
+		// 仅当非上层 ctx 取消（关机或整轮预算耗尽）时记录 1 小时负缓存，避免坏设备每轮重复 GET。
 		if ctx.Err() == nil {
 			c.putCache(cacheKey, ssdpCacheEntry{err: fetchErr, fetchedAt: now}, now)
 		}

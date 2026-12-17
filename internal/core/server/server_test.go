@@ -1369,8 +1369,8 @@ func TestAPICreatedMihomoInstanceExactReconciliation(t *testing.T) {
 
 // TestCrossModuleWiringAndHTTPEndpoints 验证跨模块装配与 HTTP 合约：
 //   - 删除 mihomo 实例经由 InstanceHooks 级联清理 mihomo_managed_entries 与 snapshots；
-//   - M11：POST /api/acme/certificates/{id}/apply 畸形 JSON 或空 plan_id 均返回 400；
-//   - M12：DELETE /api/ddns/providers/{id} 在被 ACME 证书或待清理 TXT 引用时返回 409 并列出引用对象；
+//   - POST /api/acme/certificates/{id}/apply 畸形 JSON 或空 plan_id 均返回 400；
+//   - DELETE /api/ddns/providers/{id} 在被 ACME 证书或待清理 TXT 引用时返回 409 并列出引用对象；
 //   - 系统托管密钥（acme_account / tls_key）禁止通过 API 修改 kind/value（403），普通密钥禁止改为这两种 kind（403）；
 //   - 被 mihomo / ddns / acme / ingress 引用的密钥通过 DELETE /api/secrets/{id} 删除时返回 409。
 func TestCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
@@ -1536,18 +1536,18 @@ func TestCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// M11：POST /api/acme/certificates/{id}/apply 畸形 JSON 或缺失 plan_id 返回 400
+	// POST /api/acme/certificates/{id}/apply 畸形 JSON 或缺失 plan_id 返回 400
 	if rec := doJSON(http.MethodPost, "/api/acme/certificates/"+certRec.Id+"/apply", `{bad-json`); rec.Code != http.StatusBadRequest {
-		t.Fatalf("M11: expected 400 for malformed JSON body on /apply, got %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 400 for malformed JSON body on /apply, got %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := doJSON(http.MethodPost, "/api/acme/certificates/"+certRec.Id+"/apply", `{}`); rec.Code != http.StatusBadRequest {
-		t.Fatalf("M11: expected 400 for empty plan_id on /apply, got %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 400 for empty plan_id on /apply, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// M12：删除被 ACME 证书引用的 DNS 服务商 -> 409 且响应含 acme_certificate
+	// 删除被 ACME 证书引用的 DNS 服务商 -> 409 且响应含 acme_certificate
 	recProv409 := doJSON(http.MethodDelete, "/api/ddns/providers/"+provRec.Id, "")
 	if recProv409.Code != http.StatusConflict || !strings.Contains(recProv409.Body.String(), "acme_certificate") {
-		t.Fatalf("M12: expected 409 with acme_certificate reference, got %d %s", recProv409.Code, recProv409.Body.String())
+		t.Fatalf("expected 409 with acme_certificate reference, got %d %s", recProv409.Code, recProv409.Body.String())
 	}
 
 	// 仍被引用的 tls_key、ddns、acme_account、ingress basic_auth 密钥均返回 409
@@ -1577,7 +1577,7 @@ func TestCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 	}
 	recProvTXT409 := doJSON(http.MethodDelete, "/api/ddns/providers/"+provRec.Id, "")
 	if recProvTXT409.Code != http.StatusConflict || !strings.Contains(recProvTXT409.Body.String(), "acme_pending_txt") {
-		t.Fatalf("M12: expected 409 with acme_pending_txt reference, got %d %s", recProvTXT409.Code, recProvTXT409.Body.String())
+		t.Fatalf("expected 409 with acme_pending_txt reference, got %d %s", recProvTXT409.Code, recProvTXT409.Body.String())
 	}
 }
 

@@ -431,7 +431,7 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		ips = normIPs
 	}
 	if in.ResetVendorAuto != nil && *in.ResetVendorAuto {
-		// M12：用户主动点击「恢复自动识别」将 vendor_source 改回 oui 并立即尝试用 OUI 填充。
+		// 用户主动点击「恢复自动识别」将 vendor_source 改回 oui 并立即尝试用 OUI 填充。
 		vendor = ""
 		vendorSource = VendorSourceOUI
 		if mac != "" && !IsRandomizedMAC(mac) {
@@ -444,7 +444,7 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		if utf8.RuneCountInString(v) > maxVendorLength {
 			return nil, fmt.Errorf("%w: vendor exceeds %d characters", ErrInvalidInput, maxVendorLength)
 		}
-		// M12 裁定：用户清空 vendor 也算编辑，vendor_source 保持 manual，OUI 不再回填。
+		// 用户清空 vendor 也视为手动编辑，vendor_source 保持 manual，OUI 不再回填。
 		vendor = v
 		vendorSource = VendorSourceManual
 	}

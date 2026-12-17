@@ -54,7 +54,7 @@ var (
 	ErrDependencyMissing = errors.New("mihomo managed required dependency not configured")
 )
 
-// 结构化告警码与漂移码（M13：由前端按当前语言环境翻译，后端不再输出写死中文）。
+// 结构化告警码与漂移码（由前端按当前语言环境翻译，后端不再输出写死中文）。
 const (
 	WarnReloadTunInterrupt       = "mihomo.reload_tun_interrupt"
 	WarnStoreSelectedDisabled    = "mihomo.store_selected_disabled"
@@ -138,7 +138,7 @@ type ManagedItem struct {
 	Line     int    `json:"line"`
 }
 
-// DriftItem 表示配置文件与数据库对比发现的单条漂移项（使用结构化 code + params 由前端翻译，M13）。
+// DriftItem 表示配置文件与数据库对比发现的单条漂移项（使用结构化 code + params 由前端按语言环境翻译）。
 type DriftItem struct {
 	Type     string         `json:"type"` // missing_in_file | modified_externally | orphan_in_file
 	Section  string         `json:"section"`

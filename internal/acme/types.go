@@ -65,7 +65,7 @@ const (
 	WarnExportFailed          = "acme.export_failed"
 )
 
-// WarningItem 表示 ACME 签发预览中的结构化告警（告警码 + 参数，M13）。
+// WarningItem 表示 ACME 签发预览中的结构化告警（告警码 + 参数，由前端按语言环境翻译）。
 type WarningItem struct {
 	Code   string         `json:"code"`
 	Params map[string]any `json:"params,omitempty"`
