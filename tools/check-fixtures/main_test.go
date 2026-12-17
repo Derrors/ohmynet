@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
 )
 
 func ScanContent(path, content string) []Violation {
@@ -126,12 +128,12 @@ func TestScanPrivateKeysBlocksPEMAndOpenSSHHeaders(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tmp, "release.key"), privPEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	v, _, err := ScanRoots([]string{tmp})
+	rep, err := ScanRoots([]string{tmp})
 	if err != nil {
 		t.Fatalf("ScanRoots: %v", err)
 	}
-	if len(v) != 1 || v[0].Kind != "private-key" {
-		t.Fatalf("expected 1 private-key violation from ScanRoots, got %+v", v)
+	if rep.TotalViolations != 1 || len(rep.Samples) != 1 || rep.Samples[0].Kind != "private-key" {
+		t.Fatalf("expected 1 private-key violation from ScanRoots, got %+v", rep)
 	}
 }
 
@@ -322,18 +324,18 @@ func TestScanRootsCoversFullRepoRetainsLockfileKeyScanAndSkipsGitFile(t *testing
 	mustWrite("go.sum", "example.com/pkg v1.2.3 h1:1.2.3.4\n")
 	mustWrite("web/pnpm-lock.yaml", "resolution:\n  integrity: aa:bb:cc:dd:ee:ff\n  leaked: -----BEGIN RSA PRIVATE KEY-----\n")
 
-	v, checked, err := ScanRoots([]string{tmp})
+	rep, err := ScanRoots([]string{tmp})
 	if err != nil {
 		t.Fatalf("ScanRoots: %v", err)
 	}
-	if checked != 5 {
-		t.Fatalf("expected 5 scanned files (3 source/doc + 2 lockfiles, excluding .git pointer file), got %d", checked)
+	if rep.FilesChecked != 5 {
+		t.Fatalf("expected 5 scanned files (3 source/doc + 2 lockfiles, excluding .git pointer file), got %d", rep.FilesChecked)
 	}
-	if len(v) != 5 {
-		t.Fatalf("expected 5 violations (4 IP/MAC + 1 lockfile private-key), got %d: %+v", len(v), v)
+	if rep.TotalViolations != 5 || len(rep.Samples) != 5 {
+		t.Fatalf("expected 5 violations (4 IP/MAC + 1 lockfile private-key), got %+v", rep)
 	}
 	foundLockKey := false
-	for _, item := range v {
+	for _, item := range rep.Samples {
 		if strings.HasSuffix(filepath.ToSlash(item.Path), "web/pnpm-lock.yaml") && item.Kind == "private-key" {
 			foundLockKey = true
 		}
@@ -342,7 +344,7 @@ func TestScanRootsCoversFullRepoRetainsLockfileKeyScanAndSkipsGitFile(t *testing
 		}
 	}
 	if !foundLockKey {
-		t.Fatalf("expected private-key violation in web/pnpm-lock.yaml, got %+v", v)
+		t.Fatalf("expected private-key violation in web/pnpm-lock.yaml, got %+v", rep.Samples)
 	}
 }
 
@@ -354,12 +356,12 @@ func TestScanRootsHandlesLongLinesLargeTextSymlinksAndFIFOs(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(tmp, "long.md"), []byte(longLine), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		v, checked, err := ScanRoots([]string{tmp})
+		rep, err := ScanRoots([]string{tmp})
 		if err != nil {
 			t.Fatalf("ScanRoots: %v", err)
 		}
-		if checked != 1 || len(v) != 1 || v[0].Value != "192.168.100.2" {
-			t.Fatalf("expected 1 violation after >1MiB line, got checked=%d v=%+v", checked, v)
+		if rep.FilesChecked != 1 || rep.TotalViolations != 1 || len(rep.Samples) != 1 || rep.Samples[0].Value != "192.168.100.2" {
+			t.Fatalf("expected 1 violation after >1MiB line, got %+v", rep)
 		}
 	})
 
@@ -386,12 +388,12 @@ func TestScanRootsHandlesLongLinesLargeTextSymlinksAndFIFOs(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		v, checked, err := ScanRoots([]string{tmp})
+		rep, err := ScanRoots([]string{tmp})
 		if err != nil {
 			t.Fatalf("ScanRoots: %v", err)
 		}
-		if checked != 1 || len(v) != 1 || v[0].Value != "10.20.30.40" {
-			t.Fatalf("expected 1 violation in >10MiB text file, got checked=%d v=%+v", checked, v)
+		if rep.FilesChecked != 1 || rep.TotalViolations != 1 || len(rep.Samples) != 1 || rep.Samples[0].Value != "10.20.30.40" {
+			t.Fatalf("expected 1 violation in >10MiB text file, got %+v", rep)
 		}
 	})
 
@@ -409,18 +411,18 @@ func TestScanRootsHandlesLongLinesLargeTextSymlinksAndFIFOs(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		v, checked, err := ScanRoots([]string{scanRoot})
+		rep, err := ScanRoots([]string{scanRoot})
 		if err != nil {
 			t.Fatalf("ScanRoots: %v", err)
 		}
-		if checked != 0 {
-			t.Fatalf("symlink must not be opened/counted as scanned text, got checked=%d", checked)
+		if rep.FilesChecked != 0 {
+			t.Fatalf("symlink must not be opened/counted as scanned text, got checked=%d", rep.FilesChecked)
 		}
-		if len(v) != 1 || v[0].Kind != "symlink" {
-			t.Fatalf("expected exactly 1 symlink violation, got %+v", v)
+		if rep.TotalViolations != 1 || len(rep.Samples) != 1 || rep.Samples[0].Kind != "symlink" {
+			t.Fatalf("expected exactly 1 symlink violation, got %+v", rep)
 		}
-		if strings.Contains(v[0].String(), "192.168.100.77") {
-			t.Fatalf("symlink target content leaked into violation output: %s", v[0].String())
+		if strings.Contains(rep.Samples[0].String(), "192.168.100.77") {
+			t.Fatalf("symlink target content leaked into violation output: %s", rep.Samples[0].String())
 		}
 	})
 
@@ -434,12 +436,12 @@ func TestScanRootsHandlesLongLinesLargeTextSymlinksAndFIFOs(t *testing.T) {
 		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
 			t.Fatalf("mkfifo: %v", err)
 		}
-		v, checked, err := ScanRoots([]string{scanRoot})
+		rep, err := ScanRoots([]string{scanRoot})
 		if err != nil {
 			t.Fatalf("ScanRoots: %v", err)
 		}
-		if checked != 0 || len(v) != 1 || v[0].Kind != "special-file" {
-			t.Fatalf("expected 1 special-file violation with checked=0, got checked=%d v=%+v", checked, v)
+		if rep.FilesChecked != 0 || rep.TotalViolations != 1 || len(rep.Samples) != 1 || rep.Samples[0].Kind != "special-file" {
+			t.Fatalf("expected 1 special-file violation with checked=0, got %+v", rep)
 		}
 	})
 }
@@ -448,10 +450,11 @@ func TestScanRootsBoundedStreamingAndExplicitLimits(t *testing.T) {
 	// 1. 注入极小滑动窗口，验证跨块边界的单行 IP/CIDR/MAC/UUID/私钥头既不漏检也不重复上报。
 	t.Run("chunk_boundary_straddling_tokens_no_miss_no_dup", func(t *testing.T) {
 		smallLim := scanLimits{
-			streamChunkBytes:   256,
-			streamTailMargin:   64,
-			maxStreamFileBytes: 1024 * 1024,
-			maxASTFileBytes:    1024 * 1024,
+			streamChunkBytes:     256,
+			streamTailMargin:     64,
+			maxStreamFileBytes:   1024 * 1024,
+			maxASTFileBytes:      1024 * 1024,
+			maxDiagnosticSamples: 50,
 		}
 		// 构造一条不含换行符的长行，使违规与合法标记均精确跨越 256B / 192B 窗口边界。
 		pad := func(n int) string { return strings.Repeat("x", n) }
@@ -468,25 +471,25 @@ func TestScanRootsBoundedStreamingAndExplicitLimits(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(tmp, "minified.json"), []byte(singleLine), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		v, checked, err := scanRootsWithLimits([]string{tmp}, smallLim)
+		rep, err := scanRootsWithLimits([]string{tmp}, smallLim)
 		if err != nil {
 			t.Fatalf("scanRootsWithLimits: %v", err)
 		}
-		if checked != 1 {
-			t.Fatalf("expected 1 file checked, got %d", checked)
+		if rep.FilesChecked != 1 {
+			t.Fatalf("expected 1 file checked, got %d", rep.FilesChecked)
 		}
-		if len(v) != 3 {
-			t.Fatalf("expected exactly 3 violations (ipv4 + mac + private-key) with zero boundary duplicates/false positives, got %d: %+v", len(v), v)
+		if rep.TotalViolations != 3 || len(rep.Samples) != 3 || rep.Truncated {
+			t.Fatalf("expected exactly 3 violations (ipv4 + mac + private-key) with zero boundary duplicates/false positives, got %+v", rep)
 		}
 		kinds := map[string]string{}
-		for _, item := range v {
+		for _, item := range rep.Samples {
 			if item.Line != 1 {
 				t.Fatalf("expected all single-line violations on line 1, got %+v", item)
 			}
 			kinds[item.Kind] = item.Value
 		}
 		if kinds["ipv4"] != "100.64.12.34" || kinds["mac"] != "aa:bb:cc:dd:ee:ff" || kinds["private-key"] == "" {
-			t.Fatalf("unexpected violation set: %+v", v)
+			t.Fatalf("unexpected violation set: %+v", rep.Samples)
 		}
 	})
 
@@ -498,12 +501,13 @@ func TestScanRootsBoundedStreamingAndExplicitLimits(t *testing.T) {
 			t.Fatal(err)
 		}
 		lim := scanLimits{
-			streamChunkBytes:   256,
-			streamTailMargin:   64,
-			maxStreamFileBytes: 512,
-			maxASTFileBytes:    512,
+			streamChunkBytes:     256,
+			streamTailMargin:     64,
+			maxStreamFileBytes:   512,
+			maxASTFileBytes:      512,
+			maxDiagnosticSamples: 50,
 		}
-		_, _, err := scanRootsWithLimits([]string{tmp}, lim)
+		_, err := scanRootsWithLimits([]string{tmp}, lim)
 		if err == nil || !strings.Contains(err.Error(), "exceeds stream scan size limit") {
 			t.Fatalf("expected explicit stream scan size limit error, got err=%v", err)
 		}
@@ -512,10 +516,11 @@ func TestScanRootsBoundedStreamingAndExplicitLimits(t *testing.T) {
 	// 3. Go/TS 测试整文件解析分支超出上限时在读取前/读取中显式失败，绝不无界读入或静默放行。
 	t.Run("ast_test_files_exceeding_limit_return_explicit_error", func(t *testing.T) {
 		lim := scanLimits{
-			streamChunkBytes:   256,
-			streamTailMargin:   64,
-			maxStreamFileBytes: 4096,
-			maxASTFileBytes:    256,
+			streamChunkBytes:     256,
+			streamTailMargin:     64,
+			maxStreamFileBytes:   4096,
+			maxASTFileBytes:      256,
+			maxDiagnosticSamples: 50,
 		}
 
 		goTmp := t.TempDir()
@@ -523,7 +528,7 @@ func TestScanRootsBoundedStreamingAndExplicitLimits(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(goTmp, "big_test.go"), []byte(goBody), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := scanRootsWithLimits([]string{goTmp}, lim); err == nil || !strings.Contains(err.Error(), "exceeds whole-file parse size limit") {
+		if _, err := scanRootsWithLimits([]string{goTmp}, lim); err == nil || !strings.Contains(err.Error(), "exceeds whole-file parse size limit") {
 			t.Fatalf("expected explicit whole-file parse size limit error for *_test.go, got err=%v", err)
 		}
 
@@ -532,12 +537,85 @@ func TestScanRootsBoundedStreamingAndExplicitLimits(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(tsTmp, "big.test.tsx"), []byte(tsBody), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := scanRootsWithLimits([]string{tsTmp}, lim); err == nil || !strings.Contains(err.Error(), "exceeds whole-file parse size limit") {
+		if _, err := scanRootsWithLimits([]string{tsTmp}, lim); err == nil || !strings.Contains(err.Error(), "exceeds whole-file parse size limit") {
 			t.Fatalf("expected explicit whole-file parse size limit error for *.test.tsx, got err=%v", err)
 		}
 	})
 
-	// 4. UUID 前缀 O(1) 定长校验：同一行大量 UUID 不触发误报，紧随其后的裸 MAC 精确命中。
+	// 4. 诊断样本数超限时有界保留短样本、准确统计总数、输出截断提示并保持非 0 退出。
+	t.Run("bounded_diagnostic_samples_truncates_with_exact_total_and_nonzero_exit", func(t *testing.T) {
+		tmp := t.TempDir()
+		f1 := strings.Join([]string{
+			"host1: 10.0.0.1",
+			"host2: 10.0.0.2",
+			"host3: 10.0.0.3",
+			"host4: 10.0.0.4",
+			"mac1: aa:bb:cc:dd:ee:01",
+			"mac2: aa:bb:cc:dd:ee:02",
+		}, "\n") + "\n"
+		f2 := strings.Join([]string{
+			"host5: 10.0.0.5",
+			"host6: 10.0.0.6",
+			"mac3: aa:bb:cc:dd:ee:03",
+			"key: -----BEGIN OPENSSH PRIVATE KEY-----",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(tmp, "a.md"), []byte(f1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmp, "b.md"), []byte(f2), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lim := scanLimits{
+			streamChunkBytes:     256,
+			streamTailMargin:     64,
+			maxStreamFileBytes:   64 * 1024,
+			maxASTFileBytes:      64 * 1024,
+			maxDiagnosticSamples: 3,
+		}
+		rep, err := scanRootsWithLimits([]string{tmp}, lim)
+		if err != nil {
+			t.Fatalf("scanRootsWithLimits: %v", err)
+		}
+		if rep.FilesChecked != 2 {
+			t.Fatalf("expected 2 files checked, got %d", rep.FilesChecked)
+		}
+		if len(rep.Samples) != 3 || rep.TotalViolations != 10 || !rep.Truncated {
+			t.Fatalf("expected 3 retained samples out of 10 total with Truncated=true, got %+v", rep)
+		}
+
+		var outBuf, errBuf bytes.Buffer
+		exitCode := writeScanResult(&outBuf, &errBuf, rep)
+		if exitCode != 1 {
+			t.Fatalf("expected non-zero exit code 1 when truncated violations exist, got %d", exitCode)
+		}
+		errText := errBuf.String()
+		if !strings.Contains(errText, "truncated: showing 3 of 10 total privacy violation(s) (sample limit=3)") {
+			t.Fatalf("expected clear truncation notice in stderr, got:\n%s", errText)
+		}
+		if !strings.Contains(errText, "FAIL: 10 privacy violation(s) found across 2 file(s)") {
+			t.Fatalf("expected exact total count in FAIL summary, got:\n%s", errText)
+		}
+	})
+
+	// 5. 诊断值独立拷贝且限制长度，短样本不钉住大窗口底层字节数组。
+	t.Run("diagnostic_value_cloned_and_bounded", func(t *testing.T) {
+		bigWindow := strings.Repeat("x", 64*1024) + "10.20.30.40" + strings.Repeat("y", 1024)
+		sub := bigWindow[64*1024 : 64*1024+len("10.20.30.40")]
+		cloned := cloneBoundedDiagnosticValue(sub, defaultMaxDiagnosticValueBytes)
+		if cloned != "10.20.30.40" {
+			t.Fatalf("unexpected cloned value: %q", cloned)
+		}
+		if unsafe.StringData(cloned) == unsafe.StringData(sub) {
+			t.Fatal("cloned diagnostic value still aliases original window backing array")
+		}
+		longVal := strings.Repeat("A", 300)
+		bounded := cloneBoundedDiagnosticValue(longVal, defaultMaxDiagnosticValueBytes)
+		if len(bounded) != defaultMaxDiagnosticValueBytes+3 || !strings.HasSuffix(bounded, "...") {
+			t.Fatalf("expected bounded value length %d with '...', got len=%d %q", defaultMaxDiagnosticValueBytes+3, len(bounded), bounded)
+		}
+	})
+
+	// 6. UUID 前缀 O(1) 定长校验：同一行大量 UUID 不触发误报，紧随其后的裸 MAC 精确命中。
 	t.Run("uuid_prefix_o1_window_handles_many_uuids_and_bare_mac", func(t *testing.T) {
 		if !isUUIDPrefix24("11111111-2222-3333-4444-") {
 			t.Fatal("expected valid 24-byte UUID prefix accepted")

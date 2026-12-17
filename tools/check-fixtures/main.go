@@ -22,18 +22,48 @@ import (
 	"syscall"
 )
 
+const defaultMaxDiagnosticValueBytes = 128
+
 type scanLimits struct {
-	streamChunkBytes   int
-	streamTailMargin   int
-	maxStreamFileBytes int64
-	maxASTFileBytes    int64
+	streamChunkBytes     int
+	streamTailMargin     int
+	maxStreamFileBytes   int64
+	maxASTFileBytes      int64
+	maxDiagnosticSamples int
 }
 
 var defaultScanLimits = scanLimits{
-	streamChunkBytes:   64 * 1024,
-	streamTailMargin:   128,
-	maxStreamFileBytes: 64 * 1024 * 1024,
-	maxASTFileBytes:    16 * 1024 * 1024,
+	streamChunkBytes:     64 * 1024,
+	streamTailMargin:     128,
+	maxStreamFileBytes:   64 * 1024 * 1024,
+	maxASTFileBytes:      16 * 1024 * 1024,
+	maxDiagnosticSamples: 200,
+}
+
+// ScanReport 保存有界诊断样本、精确总违规数与截断状态，防止多违规大文件导致结果集与输出无界增长。
+type ScanReport struct {
+	Samples         []Violation
+	TotalViolations int
+	Truncated       bool
+	SampleLimit     int
+	FilesChecked    int
+}
+
+func cloneBoundedDiagnosticValue(s string, maxBytes int) string {
+	if maxBytes > 0 && len(s) > maxBytes {
+		return strings.Clone(s[:maxBytes]) + "..."
+	}
+	return strings.Clone(s)
+}
+
+func (r *ScanReport) record(v Violation) {
+	r.TotalViolations++
+	if r.SampleLimit > 0 && len(r.Samples) >= r.SampleLimit {
+		r.Truncated = true
+		return
+	}
+	v.Value = cloneBoundedDiagnosticValue(v.Value, defaultMaxDiagnosticValueBytes)
+	r.Samples = append(r.Samples, v)
 }
 
 type scanPolicy int
@@ -434,22 +464,25 @@ func scanContentWithPolicy(path, content string, baseLine int, policy scanPolicy
 }
 
 func scanLineWithPolicy(path string, lineNo int, line string, policy scanPolicy, ignoredLines map[int]bool) []Violation {
-	return scanLineWindowWithPolicy(path, lineNo, line, 0, -1, int64(len(line)), policy, ignoredLines)
+	var out []Violation
+	emitScanLineWindowWithPolicy(path, lineNo, line, 0, -1, int64(len(line)), policy, ignoredLines, func(v Violation) {
+		v.Value = cloneBoundedDiagnosticValue(v.Value, defaultMaxDiagnosticValueBytes)
+		out = append(out, v)
+	})
+	return out
 }
 
-func scanLineWindowWithPolicy(path string, lineNo int, line string, baseOff, minEmitEnd, maxEmitEnd int64, policy scanPolicy, ignoredLines map[int]bool) []Violation {
+func emitScanLineWindowWithPolicy(path string, lineNo int, line string, baseOff, minEmitEnd, maxEmitEnd int64, policy scanPolicy, ignoredLines map[int]bool, emit func(Violation)) {
 	// 仅单行测试向量（policyTestVector）允许同行 check-fixtures:ignore 豁免；
 	// 严格 fixture（policyStrictFixture）与非测试文本（policyGeneralText）绝不接受整行豁免。
 	if policy == policyTestVector && ignoredLines[lineNo] {
-		return nil
+		return
 	}
 
 	inEmitWindow := func(end int) bool {
 		absEnd := baseOff + int64(end)
 		return absEnd > minEmitEnd && absEnd <= maxEmitEnd
 	}
-
-	var out []Violation
 
 	// 1. 先收集窗口内所有 MAC 形态供 IPv6 去重（macAllInWindow），仅对落入发射区间的结果去重上报（macEmitted）。
 	macAllInWindow := make(map[string]bool)
@@ -468,7 +501,7 @@ func scanLineWindowWithPolicy(path string, lineNo int, line string, baseOff, min
 			ok = isAllowedTestNonFixtureMAC(val)
 		}
 		if !ok {
-			out = append(out, Violation{
+			emit(Violation{
 				Path:   path,
 				Line:   lineNo,
 				Kind:   "mac",
@@ -534,7 +567,7 @@ func scanLineWindowWithPolicy(path string, lineNo int, line string, baseOff, min
 				}
 			}
 			if !ok {
-				out = append(out, Violation{
+				emit(Violation{
 					Path:   path,
 					Line:   lineNo,
 					Kind:   "ipv4",
@@ -583,7 +616,7 @@ func scanLineWindowWithPolicy(path string, lineNo int, line string, baseOff, min
 				}
 			}
 			if !ok {
-				out = append(out, Violation{
+				emit(Violation{
 					Path:   path,
 					Line:   lineNo,
 					Kind:   "ipv6",
@@ -593,8 +626,6 @@ func scanLineWindowWithPolicy(path string, lineNo int, line string, baseOff, min
 			}
 		}
 	}
-
-	return out
 }
 
 func isASCIIDigit(b byte) bool {
@@ -1051,14 +1082,13 @@ func ScanPrivateKeys(path string, raw []byte, isGoTestFile bool) []Violation {
 	return out
 }
 
-func scanPrivateKeyWindowNonTest(path string, lineNo int, window string, baseOff, minEmitEnd, maxEmitEnd int64) []Violation {
-	var out []Violation
+func emitPrivateKeyWindowNonTest(path string, lineNo int, window string, baseOff, minEmitEnd, maxEmitEnd int64, emit func(Violation)) {
 	for _, idx := range privateKeyHeaderPattern.FindAllStringIndex(window, -1) {
 		absEnd := baseOff + int64(idx[1])
 		if absEnd <= minEmitEnd || absEnd > maxEmitEnd {
 			continue
 		}
-		out = append(out, Violation{
+		emit(Violation{
 			Path:   path,
 			Line:   lineNo,
 			Kind:   "private-key",
@@ -1066,7 +1096,6 @@ func scanPrivateKeyWindowNonTest(path string, lineNo int, window string, baseOff
 			Reason: "PEM/OpenSSH private key header is forbidden in repository",
 		})
 	}
-	return out
 }
 
 func hasRealKeyPayload(expanded string) bool {
@@ -1140,14 +1169,15 @@ func readBoundedWholeFile(r io.Reader, knownSize, maxBytes int64, path string) (
 
 // ScanRoots 递归扫描给定根目录下的全仓非二进制文本文件（按 fixture / 测试向量 / 非测试文本 / 锁文件私钥头分层策略）。
 // 对符号链接不跟随（直接按路径报违规），不打开 FIFO/设备等非普通文件；通用文本采用有界滑动窗口完整流式扫描，
-// AST/词法整文件解析分支在读取前与读取过程中均强制校验上限，超限时返回显式错误，绝不静默跳过。
-func ScanRoots(roots []string) ([]Violation, int, error) {
+// AST/词法整文件解析分支在读取前与读取过程中均强制校验上限，诊断结果仅保留有限短样本并统计总数，绝不静默跳过。
+func ScanRoots(roots []string) (ScanReport, error) {
 	return scanRootsWithLimits(roots, defaultScanLimits)
 }
 
-func scanRootsWithLimits(roots []string, lim scanLimits) ([]Violation, int, error) {
-	var violations []Violation
-	filesChecked := 0
+func scanRootsWithLimits(roots []string, lim scanLimits) (ScanReport, error) {
+	report := ScanReport{
+		SampleLimit: lim.maxDiagnosticSamples,
+	}
 
 	for _, root := range roots {
 		if _, err := os.Stat(root); os.IsNotExist(err) {
@@ -1180,7 +1210,7 @@ func scanRootsWithLimits(roots []string, lim scanLimits) ([]Violation, int, erro
 			// 打开前严格按 lstat 类型判定，禁止跟随符号链接或打开 FIFO/socket/设备文件。
 			mode := d.Type()
 			if path != cleanRoot && mode&os.ModeSymlink != 0 {
-				violations = append(violations, Violation{
+				report.record(Violation{
 					Path:   path,
 					Line:   1,
 					Kind:   "symlink",
@@ -1190,7 +1220,7 @@ func scanRootsWithLimits(roots []string, lim scanLimits) ([]Violation, int, erro
 				return nil
 			}
 			if !mode.IsRegular() {
-				violations = append(violations, Violation{
+				report.record(Violation{
 					Path:   path,
 					Line:   1,
 					Kind:   "special-file",
@@ -1223,7 +1253,7 @@ func scanRootsWithLimits(roots []string, lim scanLimits) ([]Violation, int, erro
 			}
 
 			fullReader := io.MultiReader(bytes.NewReader(head), f)
-			filesChecked++
+			report.FilesChecked++
 
 			switch {
 			case isLockfile(sl):
@@ -1232,7 +1262,7 @@ func scanRootsWithLimits(roots []string, lim scanLimits) ([]Violation, int, erro
 					return fmt.Errorf("scan %s: exceeds stream scan size limit (%d bytes)", path, lim.maxStreamFileBytes)
 				}
 				if sErr := scanBoundedStream(fullReader, 1, lim, func(lineNo int, window string, baseOff, minEmitEnd, maxEmitEnd int64) {
-					violations = append(violations, scanPrivateKeyWindowNonTest(path, lineNo, window, baseOff, minEmitEnd, maxEmitEnd)...)
+					emitPrivateKeyWindowNonTest(path, lineNo, window, baseOff, minEmitEnd, maxEmitEnd, report.record)
 				}); sErr != nil {
 					return fmt.Errorf("scan %s: %w", path, sErr)
 				}
@@ -1241,8 +1271,8 @@ func scanRootsWithLimits(roots []string, lim scanLimits) ([]Violation, int, erro
 					return fmt.Errorf("scan %s: exceeds stream scan size limit (%d bytes)", path, lim.maxStreamFileBytes)
 				}
 				if sErr := scanBoundedStream(fullReader, 1, lim, func(lineNo int, window string, baseOff, minEmitEnd, maxEmitEnd int64) {
-					violations = append(violations, scanLineWindowWithPolicy(path, lineNo, window, baseOff, minEmitEnd, maxEmitEnd, policyStrictFixture, nil)...)
-					violations = append(violations, scanPrivateKeyWindowNonTest(path, lineNo, window, baseOff, minEmitEnd, maxEmitEnd)...)
+					emitScanLineWindowWithPolicy(path, lineNo, window, baseOff, minEmitEnd, maxEmitEnd, policyStrictFixture, nil, report.record)
+					emitPrivateKeyWindowNonTest(path, lineNo, window, baseOff, minEmitEnd, maxEmitEnd, report.record)
 				}); sErr != nil {
 					return fmt.Errorf("scan %s: %w", path, sErr)
 				}
@@ -1255,22 +1285,30 @@ func scanRootsWithLimits(roots []string, lim scanLimits) ([]Violation, int, erro
 				if pErr != nil {
 					return fmt.Errorf("parse %s: %w", path, pErr)
 				}
-				violations = append(violations, v...)
-				violations = append(violations, ScanPrivateKeys(path, raw, true)...)
+				for _, item := range v {
+					report.record(item)
+				}
+				for _, item := range ScanPrivateKeys(path, raw, true) {
+					report.record(item)
+				}
 			case isTSTestFile(sl):
 				raw, readErr := readBoundedWholeFile(fullReader, info.Size(), lim.maxASTFileBytes, path)
 				if readErr != nil {
 					return fmt.Errorf("read %s: %w", path, readErr)
 				}
-				violations = append(violations, ScanTSTestFile(path, raw)...)
-				violations = append(violations, ScanPrivateKeys(path, raw, false)...)
+				for _, item := range ScanTSTestFile(path, raw) {
+					report.record(item)
+				}
+				for _, item := range ScanPrivateKeys(path, raw, false) {
+					report.record(item)
+				}
 			default:
 				if lim.maxStreamFileBytes > 0 && info.Size() > lim.maxStreamFileBytes {
 					return fmt.Errorf("scan %s: exceeds stream scan size limit (%d bytes)", path, lim.maxStreamFileBytes)
 				}
 				if sErr := scanBoundedStream(fullReader, 1, lim, func(lineNo int, window string, baseOff, minEmitEnd, maxEmitEnd int64) {
-					violations = append(violations, scanLineWindowWithPolicy(path, lineNo, window, baseOff, minEmitEnd, maxEmitEnd, policyGeneralText, nil)...)
-					violations = append(violations, scanPrivateKeyWindowNonTest(path, lineNo, window, baseOff, minEmitEnd, maxEmitEnd)...)
+					emitScanLineWindowWithPolicy(path, lineNo, window, baseOff, minEmitEnd, maxEmitEnd, policyGeneralText, nil, report.record)
+					emitPrivateKeyWindowNonTest(path, lineNo, window, baseOff, minEmitEnd, maxEmitEnd, report.record)
 				}); sErr != nil {
 					return fmt.Errorf("scan %s: %w", path, sErr)
 				}
@@ -1278,10 +1316,10 @@ func scanRootsWithLimits(roots []string, lim scanLimits) ([]Violation, int, erro
 			return nil
 		})
 		if err != nil {
-			return nil, filesChecked, err
+			return report, err
 		}
 	}
-	return violations, filesChecked, nil
+	return report, nil
 }
 
 func isUnderFixtureDir(slashPath string) bool {
@@ -1307,22 +1345,31 @@ func isCheckFixturesSelfTest(slashPath string) bool {
 	return strings.Contains(slashPath, "tools/check-fixtures/") && strings.HasSuffix(slashPath, "_test.go")
 }
 
+func writeScanResult(stdout, stderr io.Writer, report ScanReport) int {
+	if report.TotalViolations > 0 {
+		for _, v := range report.Samples {
+			fmt.Fprintln(stderr, v.String())
+		}
+		if report.Truncated {
+			fmt.Fprintf(stderr, "... truncated: showing %d of %d total privacy violation(s) (sample limit=%d)\n",
+				len(report.Samples), report.TotalViolations, report.SampleLimit)
+		}
+		fmt.Fprintf(stderr, "FAIL: %d privacy violation(s) found across %d file(s)\n", report.TotalViolations, report.FilesChecked)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Fixture privacy check OK: %d file(s) scanned, 0 violations.\n", report.FilesChecked)
+	return 0
+}
+
 func main() {
 	roots := os.Args[1:]
 	if len(roots) == 0 {
 		roots = []string{"."}
 	}
-	violations, checked, err := ScanRoots(roots)
+	report, err := ScanRoots(roots)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "check-fixtures error: %v\n", err)
 		os.Exit(1)
 	}
-	if len(violations) > 0 {
-		for _, v := range violations {
-			fmt.Fprintln(os.Stderr, v.String())
-		}
-		fmt.Fprintf(os.Stderr, "FAIL: %d privacy violation(s) found across %d file(s)\n", len(violations), checked)
-		os.Exit(1)
-	}
-	fmt.Printf("Fixture privacy check OK: %d file(s) scanned, 0 violations.\n", checked)
+	os.Exit(writeScanResult(os.Stdout, os.Stderr, report))
 }
