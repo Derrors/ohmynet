@@ -313,7 +313,17 @@ func TestDeviceSubLogsScrubPathVariants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(proxy.WrapSubHTTPHandler(mux, e.svcs.Proxy, nil))
+	var muxHits atomic.Int64
+	var muxMu sync.Mutex
+	var muxPaths []string
+	observedMux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		muxHits.Add(1)
+		muxMu.Lock()
+		muxPaths = append(muxPaths, r.RequestURI)
+		muxMu.Unlock()
+		mux.ServeHTTP(w, r)
+	})
+	srv := httptest.NewServer(proxy.WrapSubHTTPHandler(observedMux, e.svcs.Proxy, nil))
 	defer srv.Close()
 	addr := strings.TrimPrefix(srv.URL, "http://")
 
@@ -334,20 +344,30 @@ func TestDeviceSubLogsScrubPathVariants(t *testing.T) {
 			t.Errorf("variant %s unexpectedly returned 200", name)
 		}
 	}
-	// 在所有变体请求之后发送一条必定写入 PocketBase _logs 的正向哨兵请求，
-	// 确认日志通道活跃且已落盘，再断言前述 9 个令牌哨兵均未泄漏。
-	const postCanary = "sub-variants-post-canary-99101"
+	// 同步边界断言：所有 /sub 路径变体必须在 PocketBase mux / activityLogger 之前被 WrapSubHTTPHandler 拦截，
+	// 从根源证明不会触发异步 logRequest，而非依赖后置日志刷盘竞态。
+	if hits := muxHits.Load(); hits != 0 {
+		muxMu.Lock()
+		leakedPaths := append([]string(nil), muxPaths...)
+		muxMu.Unlock()
+		t.Fatalf("expected WrapSubHTTPHandler to intercept all /sub path variants before PocketBase mux, got %d mux hit(s): %v", hits, leakedPaths)
+	}
+	// 正对照：发送一条正常 API 请求验证 observedMux 与 PocketBase _logs 链路确实连通并落盘。
+	const canary = "sub-variants-control-canary-99101"
 	_, adminTok := createStreamTestUserWithToken(t, e.app, "sub-variants-admin@example.com", "admin")
-	canaryReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/proxy/instances/"+postCanary+"/status", nil)
+	canaryReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/proxy/instances/"+canary+"/status", nil)
 	canaryReq.Header.Set("Authorization", "Bearer "+adminTok)
 	canaryResp, err := srv.Client().Do(canaryReq)
 	if err != nil {
-		t.Fatalf("post-variant canary request failed: %v", err)
+		t.Fatalf("control canary request failed: %v", err)
 	}
 	_ = canaryResp.Body.Close()
-	cnt, text := waitForPBLogContaining(t, e.app, postCanary, 5*time.Second)
-	if cnt == 0 || !strings.Contains(text, postCanary) {
-		t.Fatalf("post-variant canary %q did not land in PocketBase _logs (count=%d)", postCanary, cnt)
+	if hits := muxHits.Load(); hits != 1 {
+		t.Fatalf("expected normal control API request to reach PocketBase mux once, got %d", hits)
+	}
+	cnt, text := waitForPBLogContaining(t, e.app, canary, 5*time.Second)
+	if cnt == 0 || !strings.Contains(text, canary) {
+		t.Fatalf("control canary %q did not land in PocketBase _logs (count=%d)", canary, cnt)
 	}
 	for name, target := range variants {
 		tok := target[strings.Index(target, "SENTINEL_"):]

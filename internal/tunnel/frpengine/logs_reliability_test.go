@@ -7,8 +7,10 @@ import (
 	"io/fs"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fatedier/frp/client"
@@ -112,106 +114,115 @@ func TestValidatePublicCertificatePEMDelegatesToTLSUtil(t *testing.T) {
 }
 
 func TestEngineStopAllWaitsForInFlightReloadCallback(t *testing.T) {
-	inLoader := make(chan struct{})
-	loaderSawCancel := make(chan struct{})
-	releaseLoader := make(chan struct{})
-	var loaderFinished atomic.Bool
+	// 预先在 bubble 外创建数据目录并完成一次性全局代理工厂安装，确保 synctest bubble 内状态完全封闭。
+	dataDir := t.TempDir()
+	EnsureInboundProxyFactoriesInstalled()
 
-	eng, err := New(Options{
-		DataDir:              t.TempDir(),
-		ReloadDelay:          10 * time.Millisecond,
-		ObserverDrainTimeout: 2 * time.Second,
-		Loader: func(ctx context.Context, _ string) (*RuntimeBundle, error) {
-			select {
-			case <-inLoader:
-			default:
-				close(inLoader)
-			}
-			// 等待 StopAll 取消引擎 ctx，确保 StopAll 已进入停机路径并正等待在途 reload 回调结束。
-			<-ctx.Done()
-			select {
-			case <-loaderSawCancel:
-			default:
-				close(loaderSawCancel)
-			}
-			<-releaseLoader
-			loaderFinished.Store(true)
-			return nil, ErrInvalidConfig
-		},
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	synctest.Test(t, func(t *testing.T) {
+		inLoader := make(chan struct{})
+		loaderSawCancel := make(chan struct{})
+		releaseLoader := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseLoader) }) }
+		defer release()
+		var loaderFinished atomic.Bool
+		var finishedAtStopReturn atomic.Bool
+
+		eng, err := New(Options{
+			DataDir:              dataDir,
+			ReloadDelay:          10 * time.Millisecond,
+			ObserverDrainTimeout: 2 * time.Second,
+			Loader: func(ctx context.Context, _ string) (*RuntimeBundle, error) {
+				select {
+				case <-inLoader:
+				default:
+					close(inLoader)
+				}
+				<-ctx.Done()
+				select {
+				case <-loaderSawCancel:
+				default:
+					close(loaderSawCancel)
+				}
+				<-releaseLoader
+				loaderFinished.Store(true)
+				return nil, ErrInvalidConfig
+			},
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 构造真实初始化的 frp client.Service（非 nil），使 RequestReload 触发的 Reconcile 真正进入 Loader。
+		common := &v1.ClientCommonConfig{
+			ServerAddr: "127.0.0.1",
+			ServerPort: 7000,
+		}
+		if err := common.Complete(); err != nil {
+			t.Fatalf("complete client common config: %v", err)
+		}
+		cfgSrc := frpcsource.NewConfigSource()
+		svr, err := client.NewService(client.ServiceOptions{
+			Common:                 common,
+			ConfigSourceAggregator: frpcsource.NewAggregator(cfgSrc),
+		})
+		if err != nil {
+			t.Fatalf("create frp client.Service: %v", err)
+		}
+
+		inst := &instance{
+			svr:     svr,
+			common:  common,
+			stopped: make(chan struct{}),
+			stopCh:  make(chan struct{}),
+		}
+		eng.mu.Lock()
+		eng.instances["srvreload01"] = inst
+		eng.mu.Unlock()
+
+		// 1. 触发防抖热加载并等待回调真正进入 Loader（synctest 虚拟时钟自动推进 ReloadDelay）。
+		eng.RequestReload("srvreload01")
+		<-inLoader
+
+		// 2. 闭合实例 stopped（模拟 frpc 运行循环退出）并在 Loader 阻塞期间并发启动 StopAll；
+		// 在 StopAll 返回点原子记录 loaderFinished，用于证明返回发生在回调完成之后。
+		close(inst.stopped)
+		stopDone := make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			eng.StopAll()
+			finishedAtStopReturn.Store(loaderFinished.Load())
+		}()
+
+		// 3. 等待 Loader 观察到 StopAll 发出的 ctx.Done()，随后调用 synctest.Wait() 推进 bubble 内全部协程
+		// 至稳定阻塞态（不推进虚拟时钟），确定性验证 StopAll 阻塞在 observerWG.Wait() 而未提前返回。
+		<-loaderSawCancel
+		synctest.Wait()
+
+		select {
+		case <-stopDone:
+			t.Fatal("StopAll returned before in-flight reload callback finished")
+		default:
+		}
+		if loaderFinished.Load() {
+			t.Fatal("loader unexpectedly finished before releaseLoader was closed")
+		}
+
+		// 4. 解除 Loader 阻塞后等待所有协程收敛，断言 StopAll 返回且返回瞬间 loaderFinished 已为 true。
+		release()
+		synctest.Wait()
+
+		select {
+		case <-stopDone:
+		default:
+			t.Fatal("StopAll did not return after releasing in-flight reload callback")
+		}
+		if !finishedAtStopReturn.Load() {
+			t.Fatal("expected loaderFinished to already be true at the moment StopAll returned")
+		}
+		if !loaderFinished.Load() {
+			t.Fatal("expected in-flight reload callback to finish before StopAll returned")
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// 构造真实初始化的 frp client.Service（非 nil），使 RequestReload 触发的 Reconcile 真正进入 Loader。
-	common := &v1.ClientCommonConfig{
-		ServerAddr: "127.0.0.1",
-		ServerPort: 7000,
-	}
-	if err := common.Complete(); err != nil {
-		t.Fatalf("complete client common config: %v", err)
-	}
-	cfgSrc := frpcsource.NewConfigSource()
-	svr, err := client.NewService(client.ServiceOptions{
-		Common:                 common,
-		ConfigSourceAggregator: frpcsource.NewAggregator(cfgSrc),
-	})
-	if err != nil {
-		t.Fatalf("create frp client.Service: %v", err)
-	}
-
-	inst := &instance{
-		svr:     svr,
-		common:  common,
-		stopped: make(chan struct{}),
-		stopCh:  make(chan struct{}),
-	}
-	eng.mu.Lock()
-	eng.instances["srvreload01"] = inst
-	eng.mu.Unlock()
-
-	// 1. 触发防抖热加载并确认回调已真正进入 Loader。
-	eng.RequestReload("srvreload01")
-	select {
-	case <-inLoader:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for in-flight reload callback to enter Loader")
-	}
-
-	// 2. 闭合实例 stopped（模拟 frpc 运行循环退出）并在 Loader 仍阻塞期间并发启动 StopAll。
-	close(inst.stopped)
-	stopDone := make(chan struct{})
-	go func() {
-		defer close(stopDone)
-		eng.StopAll()
-	}()
-
-	// 3. 等待 Loader 观察到 StopAll 发出的 ctx.Done()，证明 StopAll 已越过实例关闭进入 observerWG.Wait()。
-	select {
-	case <-loaderSawCancel:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for StopAll to cancel engine context")
-	}
-
-	// 4. 在未解除 releaseLoader 之前，StopAll 绝不得提前返回。
-	select {
-	case <-stopDone:
-		t.Fatal("StopAll returned before in-flight reload callback finished")
-	case <-time.After(50 * time.Millisecond):
-	}
-	if loaderFinished.Load() {
-		t.Fatal("loader unexpectedly finished before releaseLoader was closed")
-	}
-
-	// 5. 解除 Loader 阻塞后，StopAll 必须在限定时间内完成返回，且回调确实执行完毕。
-	close(releaseLoader)
-	select {
-	case <-stopDone:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for StopAll to return after releasing reload callback")
-	}
-	if !loaderFinished.Load() {
-		t.Fatal("expected in-flight reload callback to finish before StopAll returned")
-	}
 }

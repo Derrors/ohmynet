@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -94,6 +95,7 @@ func setupSubDirectTestEnv(t *testing.T, sys netx.SysNet) (
 	app core.App,
 	svcs *server.Services,
 	wrapped http.Handler,
+	muxHits *atomic.Int64,
 	logBuf *syncLogBuffer,
 	sub proxy.DeviceSubscriptionWithTokenDTO,
 ) {
@@ -160,7 +162,12 @@ rules:
 	if err != nil {
 		t.Fatalf("build mux: %v", err)
 	}
-	wrapped = proxy.WrapSubHTTPHandler(mux, svcs.Proxy, logger)
+	muxHits = &atomic.Int64{}
+	observedMux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		muxHits.Add(1)
+		mux.ServeHTTP(w, r)
+	})
+	wrapped = proxy.WrapSubHTTPHandler(observedMux, svcs.Proxy, logger)
 
 	ctx := context.Background()
 	secMeta, err := svcs.Secret.Create(ctx, "admin", "192.0.2.1", secret.CreateInput{
@@ -207,7 +214,7 @@ rules:
 	if err != nil {
 		t.Fatalf("CreateDeviceSubscription: %v", err)
 	}
-	return app, svcs, wrapped, logBuf, *created
+	return app, svcs, wrapped, muxHits, logBuf, *created
 }
 
 // TestSubForwardedViaIngressRejectedAndNoTokenLeak 验证经本机 ingress 转发访问 /sub/{token} 时：
@@ -222,13 +229,13 @@ func TestSubForwardedViaIngressRejectedAndNoTokenLeak(t *testing.T) {
 			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
 		},
 	}
-	app, svcs, wrapped, logBuf, sub := setupSubDirectTestEnv(t, sys)
+	app, svcs, wrapped, muxHits, logBuf, sub := setupSubDirectTestEnv(t, sys)
 
 	adminSrv := httptest.NewServer(wrapped)
 	defer adminSrv.Close()
 	svcs.Ingress.SetAdminHTTPAddr(adminSrv.Listener.Addr().String())
 
-	// 先触发一条金丝雀请求确保 PocketBase _logs 落库活跃，防止空表误通过。
+	// 正对照：先触发一条正常 API 金丝雀请求，验证 observedMux 与 PocketBase _logs 链路连通并落盘。
 	_, adminTok := createStreamTestUserWithToken(t, app, "sub-ingress-admin@example.com", "admin")
 	canaryReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, adminSrv.URL+"/api/proxy/instances/canary-sub-direct-9911/status", nil)
 	canaryReq.Header.Set("Authorization", "Bearer "+adminTok)
@@ -237,6 +244,9 @@ func TestSubForwardedViaIngressRejectedAndNoTokenLeak(t *testing.T) {
 		t.Fatalf("canary request failed: %v", err)
 	}
 	_ = canaryResp.Body.Close()
+	if hits := muxHits.Load(); hits != 1 {
+		t.Fatalf("expected control canary request to reach PocketBase mux once, got %d", hits)
+	}
 	if cnt, dump := waitForPBLogContaining(t, app, "canary-sub-direct-9911", 5*time.Second); cnt == 0 || !strings.Contains(dump, "canary-sub-direct-9911") {
 		t.Fatalf("canary did not land in _logs (count=%d)", cnt)
 	}
@@ -364,19 +374,15 @@ func TestSubForwardedViaIngressRejectedAndNoTokenLeak(t *testing.T) {
 		t.Fatalf("expected redacted /sub path in ingress/proxy logs, got:\n%s", logsText)
 	}
 
-	// 在转发请求完成后再发送一条必落 _logs 的正向哨兵请求，同步确认日志落盘后再断言无明文 token 泄漏。
-	const postCanary = "sub-direct-post-canary-99202"
-	postCanaryReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, adminSrv.URL+"/api/proxy/instances/"+postCanary+"/status", nil)
-	postCanaryReq.Header.Set("Authorization", "Bearer "+adminTok)
-	postCanaryResp, err := adminSrv.Client().Do(postCanaryReq)
-	if err != nil {
-		t.Fatalf("post-forwarded canary request failed: %v", err)
+	// 同步边界断言：6 次经 ingress 转发的 /sub/{token} 请求全部在 WrapSubHTTPHandler 层被拦截，
+	// 无一进入 PocketBase mux / activityLogger（muxHits 保持为前置金丝雀的 1 次）。
+	if hits := muxHits.Load(); hits != 1 {
+		t.Fatalf("expected all 6 forwarded /sub requests intercepted before PocketBase mux (hits=1), got %d", hits)
 	}
-	_ = postCanaryResp.Body.Close()
-	postCnt, pbLogs := waitForPBLogContaining(t, app, postCanary, 5*time.Second)
-	if postCnt == 0 || !strings.Contains(pbLogs, postCanary) {
-		t.Fatalf("post-forwarded canary %q did not land in PocketBase _logs (count=%d)", postCanary, postCnt)
-	}
+
+	// 刷盘核验 _logs、slog/ingress 日志与审计表均不含明文 token。
+	flushPBLogs(t, app)
+	_, pbLogs := queryAllPBLogsText(t, app)
 	audits, err := svcs.Audit.Query(ctx, audit.QueryFilter{PerPage: 200})
 	if err != nil {
 		t.Fatalf("query audits: %v", err)
@@ -441,7 +447,7 @@ func TestSubDirectLANWorksAndLocalInterfaceOrForgedXFFHandled(t *testing.T) {
 			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8::10"), PrefixLen: 64, Scope: netx.ScopeGlobal},
 		},
 	}
-	app, svcs, wrapped, logBuf, sub := setupSubDirectTestEnv(t, sys)
+	app, svcs, wrapped, _, logBuf, sub := setupSubDirectTestEnv(t, sys)
 
 	doReq := func(path, remoteAddr string, headers map[string]string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
@@ -554,7 +560,7 @@ func TestSubDirectLANCriteriaZoneAndBanOrder(t *testing.T) {
 			{LinkIndex: 3, LinkName: "docker0", IP: netip.MustParseAddr("fe80::42"), PrefixLen: 64, Scope: 0x20},
 		},
 	}
-	_, svcs, wrapped, _, sub := setupSubDirectTestEnv(t, sys)
+	_, svcs, wrapped, _, _, sub := setupSubDirectTestEnv(t, sys)
 
 	doReq := func(path, remoteAddr string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
